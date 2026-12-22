@@ -4955,6 +4955,15 @@ int RGWInitMultipart_ObjStore_S3::prepare_encryption(map<string, bufferlist>& at
 {
   int res = 0;
   res = rgw_s3_prepare_encrypt(s, s->yield, attrs, nullptr, crypt_http_responses);
+  if (res == 0 && attrs.contains(RGW_ATTR_CRYPT_KEYID)) {
+    // Capture the upload's setting, since the bucket default may change.
+    const auto& headers = s->info.crypt_attribute_map;
+    auto i = headers.find("x-amz-server-side-encryption-bucket-key-enabled");
+    if (i != headers.end()) {
+      attrs[RGW_ATTR_CRYPT_BUCKET_KEY_ENABLED].append(
+          boost::algorithm::iequals(i->second, "true") ? "true" : "false");
+    }
+  }
   return res;
 }
 
@@ -5049,6 +5058,81 @@ void RGWAbortMultipart_ObjStore_S3::send_response()
   set_req_state_err(s, r);
   dump_errno(s);
   end_header(s, this);
+}
+
+int RGWGetPart_ObjStore_S3::get_params(optional_yield y)
+{
+  // GetPart selects the version by upload ID alone.
+  if (s->info.args.exists("versionId")) {
+    return -EINVAL;
+  }
+  auto mode = s->info.env->get_optional("HTTP_X_AMZ_CHECKSUM_MODE");
+  checksum_mode = mode && boost::algorithm::iequals(*mode, "ENABLED");
+  return RGWGetPart_ObjStore::get_params(y);
+}
+
+void RGWGetPart_ObjStore_S3::send_response()
+{
+  if (sent_header) {
+    return;
+  }
+  sent_header = true;
+  set_req_state_err(s, partial_content && !op_ret ? STATUS_PARTIAL_CONTENT
+                                                  : op_ret);
+  dump_errno(s);
+  if (op_ret < 0) {
+    end_header(s, this);
+    return;
+  }
+
+  if (partial_content) {
+    dump_range(s, ofs, end, part_size);
+  }
+  dump_header(s, "x-amz-multipart-upload-status",
+              rgw::get_part::status_name(*upload_status));
+  dump_etag(s, part_etag);
+  dump_header(s, "x-amz-storage-class", storage_class);
+  if (!version_id.empty()) {
+    dump_header(s, "x-amz-version-id", version_id);
+  }
+  for (const auto& [name, value] : crypt_http_responses) {
+    dump_header(s, name, value);
+  }
+  if (crypt_http_responses.contains(
+          "x-amz-server-side-encryption-aws-kms-key-id")) {
+    const auto enabled = get_str_attribute(attrs,
+                                           RGW_ATTR_CRYPT_BUCKET_KEY_ENABLED);
+    dump_header(s, "x-amz-server-side-encryption-bucket-key-enabled",
+                enabled == "true" ? "true" : "false");
+  }
+  if (checksum_mode && part_cksum &&
+      part_cksum->type != rgw::cksum::Type::none) {
+    dump_header(s, part_cksum->header_name(), part_cksum->to_armor());
+  }
+  // end_header handles Content-Length, Accept-Ranges and Requester Pays.
+  end_header(s, this, "application/octet-stream", total_len);
+}
+
+int RGWGetPart_ObjStore_S3::send_response_data(bufferlist& bl, off_t offset,
+                                               off_t len)
+{
+  if (!sent_header) {
+    send_response();
+  }
+  if (!len) {
+    return 0;
+  }
+  int ret = dump_body(s, bl.c_str() + offset, len);
+  return ret < 0 ? ret : 0;
+}
+
+int RGWGetPart_ObjStore_S3::get_decrypt_filter(
+    std::unique_ptr<RGWGetObj_Filter>* filter, RGWGetObj_Filter* cb,
+    bufferlist* manifest_bl)
+{
+  return ::get_decrypt_filter(filter, cb, s, attrs, manifest_bl,
+                              &crypt_http_responses, false, part_number,
+                              encrypted_part_size);
 }
 
 void RGWListMultipart_ObjStore_S3::send_response()
@@ -5767,6 +5851,10 @@ RGWOp *RGWHandler_REST_Obj_S3::op_get()
 {
   if (is_acl_op()) {
     return new RGWGetACLs_ObjStore_S3;
+  } else if (s->info.args.exists("part") ||
+             (s->info.args.exists("uploadId") &&
+              s->info.args.exists("partNumber"))) {
+    return new RGWGetPart_ObjStore_S3;
   } else if (s->info.args.exists("uploadId")) {
     return new RGWListMultipart_ObjStore_S3;
   } else if (s->info.args.exists("layout")) {

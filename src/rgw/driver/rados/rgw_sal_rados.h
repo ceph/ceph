@@ -516,6 +516,9 @@ class RadosObject : public StoreObject {
 
     public:
       RadosReadOp(RadosObject *_source, RGWObjectCtx *_rctx);
+      int prepare_part(const DoutPrefixProvider* dpp, optional_yield y,
+                       uint32_t number, const RGWUploadPartInfo* active,
+                       Attrs& attrs, uint64_t& size) override;
 
       virtual int prepare(optional_yield y, const DoutPrefixProvider* dpp) override;
 
@@ -864,6 +867,8 @@ protected:
 public:
   RadosMultipartPart() = default;
   virtual ~RadosMultipartPart() = default;
+
+  const RGWUploadPartInfo* get_read_info() const override { return &info; }
 
   virtual uint32_t get_num() { return info.num; }
   virtual uint64_t get_size() { return info.accounted_size; }

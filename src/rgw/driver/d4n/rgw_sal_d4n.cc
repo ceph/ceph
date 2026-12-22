@@ -2168,6 +2168,11 @@ int D4NFilterObject::D4NFilterReadOp::flush(const DoutPrefixProvider* dpp, rgw::
 int D4NFilterObject::D4NFilterReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs, int64_t end,
                         RGWGetDataCB* cb, optional_yield y) 
 {
+  // Whole-object cache keys cannot identify an upload or part-relative range.
+  if (reading_part) {
+    return next->iterate(dpp, ofs, end, cb, y);
+  }
+
   //special handling in case object size is zero
   if (source->get_size() == 0) {
     return 0;

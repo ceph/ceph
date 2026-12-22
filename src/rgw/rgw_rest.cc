@@ -29,6 +29,7 @@
 #include "rgw_resolve.h"
 
 #include "rgw_ratelimit.h"
+#include <charconv>
 #include <numeric>
 
 #define dout_subsys ceph_subsys_rgw
@@ -1565,6 +1566,19 @@ int RGWCompleteMultipart_ObjStore::get_params(optional_yield y)
   if (op_ret < 0)
     return op_ret;
 
+  return 0;
+}
+
+int RGWGetPart_ObjStore::get_params(optional_yield y)
+{
+  upload_id = s->info.args.get("uploadId");
+  const auto& number = s->info.args.get("partNumber");
+  const auto end = number.data() + number.size();
+  const auto [ptr, ec] = std::from_chars(number.data(), end, part_number);
+  if (ec != std::errc{} || ptr != end) {
+    return -EINVAL;
+  }
+  range_str = s->info.env->get("HTTP_RANGE");
   return 0;
 }
 

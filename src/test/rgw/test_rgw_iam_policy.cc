@@ -66,6 +66,7 @@ using rgw::IAM::s3GetBucketTagging;
 using rgw::IAM::s3GetBucketVersioning;
 using rgw::IAM::s3GetBucketWebsite;
 using rgw::IAM::s3GetLifecycleConfiguration;
+using rgw::IAM::s3GetIncompleteUpload;
 using rgw::IAM::s3GetObject;
 using rgw::IAM::s3GetObjectAcl;
 using rgw::IAM::s3GetObjectVersionAcl;
@@ -299,6 +300,26 @@ TEST_F(PolicyTest, Eval2) {
   }
 }
 
+TEST_F(PolicyTest, GetIncompleteUpload)
+{
+  const Policy policy(cct.get(), &arbitrary_tenant, R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Action": "s3:GetIncompleteUpload",
+      "Resource": "*"
+    }]
+  })",
+                      true);
+  ASSERT_EQ(1u, policy.statements.size());
+  Action_t expected;
+  expected[s3GetIncompleteUpload] = 1;
+  EXPECT_EQ(expected, policy.statements.front().action);
+  EXPECT_EQ("s3:GetIncompleteUpload",
+            rgw::IAM::action_bit_string(s3GetIncompleteUpload));
+  EXPECT_EQ(RGW_PERM_READ, rgw::IAM::op_to_perm(s3GetIncompleteUpload));
+}
+
 TEST_F(PolicyTest, Parse3) {
   boost::optional<Policy> p;
 
@@ -357,6 +378,7 @@ TEST_F(PolicyTest, Parse3) {
   act2[s3ListBucketVersions] = 1;
   act2[s3ListAllMyBuckets] = 1;
   act2[s3ListBucketMultipartUploads] = 1;
+  act2[s3GetIncompleteUpload] = 1;
   act2[s3GetObject] = 1;
   act2[s3GetObjectVersion] = 1;
   act2[s3GetObjectAcl] = 1;
@@ -433,6 +455,7 @@ TEST_F(PolicyTest, Eval3) {
   s3allow[s3ListBucketVersions] = 1;
   s3allow[s3ListAllMyBuckets] = 1;
   s3allow[s3ListBucketMultipartUploads] = 1;
+  s3allow[s3GetIncompleteUpload] = 1;
   s3allow[s3GetObject] = 1;
   s3allow[s3GetObjectVersion] = 1;
   s3allow[s3GetObjectAcl] = 1;
@@ -843,6 +866,7 @@ TEST_F(ManagedPolicyTest, AmazonS3ReadOnlyAccess)
 
   Action_t act;
   // s3:Get*
+  act[s3GetIncompleteUpload] = 1;
   act[s3GetObject] = 1;
   act[s3GetObjectVersion] = 1;
   act[s3GetObjectAcl] = 1;
