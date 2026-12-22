@@ -177,6 +177,31 @@ target_link_libraries(unittest_mgr_mgroprequest
   Python3::Python
 )
 
+# unittest_mgr_perfcounterinstance
+add_executable(unittest_mgr_perfcounterinstance
+  test_perfcounterinstance.cc
+  $<TARGET_OBJECTS:unittest_mgr_daemonstate_obj>
+  $<TARGET_OBJECTS:unittest_mgr_daemonkey_obj>
+)
+add_ceph_unittest(unittest_mgr_perfcounterinstance)
+target_link_libraries(unittest_mgr_perfcounterinstance
+  ceph-common
+)
+
+# unittest_mgr_daemonperfcounters
+add_executable(unittest_mgr_daemonperfcounters
+  test_daemonperfcounters.cc
+  $<TARGET_OBJECTS:unittest_mgr_clusterstate_obj>
+  $<TARGET_OBJECTS:unittest_mgr_daemonstate_obj>
+  $<TARGET_OBJECTS:unittest_mgr_daemonkey_obj>
+)
+add_ceph_unittest(unittest_mgr_daemonperfcounters)
+target_link_libraries(unittest_mgr_daemonperfcounters
+  ceph-common
+  global
+  Python3::Python
+)
+
 #scripts
 if(WITH_MGR_DASHBOARD_FRONTEND)
   if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|arm|ARM")
