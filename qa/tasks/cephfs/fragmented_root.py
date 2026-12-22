@@ -8,7 +8,10 @@ entries, and only the root inode object 1.00000000.inode holds the fragment
 tree of the root.
 """
 
+from io import BytesIO
+import json
 import logging
+import struct
 
 from teuthology.contextutil import safe_while
 
@@ -69,6 +72,35 @@ class FragmentedRoot(object):
                 if len(self.leaves) == 2 ** self.bits and splits() > before:
                     break
         log.info(f"leaves of the root: {[f['str'] for f in self.leaves]}")
+
+    def inode_object_leaves(self):
+        """
+        Read the root inode object 1.00000000.inode from the metadata pool,
+        and return the leaves of its fragment tree in the format of
+        "dirfrag ls", for example ["0/0"] or ["0/3", "200000/3", ...].
+        """
+        # Give a new buffer: the default buffer of radosmo() keeps the
+        # output of earlier calls.
+        blob = self.fs.radosmo(["get", "1.00000000.inode", "-"],
+                               stdout=BytesIO())
+        # The object starts with the magic string of the on-disk format.
+        (length,) = struct.unpack("<I", blob[:4])
+        inode = json.loads(self.fs.dencoder("InodeStore", blob[4 + length:]))
+        # The keys are the frags as bits, for example "*" or "010*".
+        splits = {s['frag']: s['children']
+                  for s in inode['dirfragtree']['splits']}
+        leaves = []
+
+        def walk(prefix):
+            children = splits.get(prefix + "*", 0)
+            if children == 0:
+                value = int(prefix, 2) << (24 - len(prefix)) if prefix else 0
+                leaves.append(f"{value:x}/{len(prefix)}")
+                return
+            for n in range(2 ** children):
+                walk(prefix + format(n, f"0{children}b"))
+        walk("")
+        return leaves
 
     @staticmethod
     def check_compat(test, fs):
