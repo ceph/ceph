@@ -1155,6 +1155,60 @@ touch pin/placeholder
 
         self.await_data_pool_empty()
 
+    def test_snapshot_remove_reloaded_stray(self):
+        """
+        That a stray which was trimmed from the cache while a snapshot kept
+        it is purged once the snapshot is gone and the stray is loaded again
+        and released, here by a scrub of ~mdsdir.
+        """
+        self.fs.set_allow_new_snaps(True)
+
+        # A hard link gives the file its own snaprealm, so that the
+        # snapshot keeps the stray of the file.
+        size = 1024 * 1024
+        self.mount_a.run_shell(["mkdir", "snapdir"])
+        self.mount_a.write_n_mb("snapdir/file_a", 1)
+        self.mount_a.run_shell(["ln", "snapdir/file_a", "snapdir/file_b"])
+        file_a_ino = self.mount_a.path_to_ino("snapdir/file_a")
+        self.mount_a.run_shell(["mkdir", "snapdir/.snap/snap1"])
+        self.mount_a.run_shell(["rm", "-f", "snapdir/file_b"])
+        self.mount_a.run_shell(["rm", "-f", "snapdir/file_a"])
+        self.mount_a.umount_wait()
+
+        # The snapshot keeps the stray; only its head objects are truncated.
+        self._wait_for_counter("mds_cache", "strays_enqueued", 1)
+        self._wait_for_counter("purge_queue", "pq_executed", 1)
+        self.assertEqual(self.get_mdc_stat("num_strays"), 1)
+
+        # Trim the clean stray from the cache.
+        self.fs.rank_asok(["flush", "journal"])
+        self.fs.rank_tell(["cache", "drop"])
+        self.assertFalse(self.fs.rank_asok(["dump", "inode", str(file_a_ino)]))
+
+        # Nothing evaluates a stray that is not in the cache.
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["rmdir", "snapdir/.snap/snap1"])
+        self.fs.rank_asok(["flush", "journal"])
+        self.assertEqual(self.get_mdc_stat("num_strays"), 1)
+        self.assertEqual(self.get_mdc_stat("strays_enqueued"), 1)
+
+        # The scrub loads the stray and lets go of it again.
+        self.fs.run_scrub(["start", "~mdsdir", "recursive"])
+        self.assertTrue(self.fs.wait_until_scrub_complete(sleep=5, timeout=60))
+        self.assertTrue(self.fs.rank_asok(["dump", "inode", str(file_a_ino)])
+                        or self.get_mdc_stat("num_strays") == 0)
+
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays"),
+            expect_val=0, timeout=60
+        )
+        self.assertEqual(self.get_mdc_stat("strays_enqueued"), 2)
+        self.fs.rank_asok(["flush", "journal"])
+        self.wait_until_true(
+            lambda: self.fs.data_objects_absent(file_a_ino, size),
+            timeout=60
+        )
+
     def test_stale_snap_remote_dentry_purging_stray(self):
         """
         That a stale remote snap dentry is not loaded and linked to a stray
