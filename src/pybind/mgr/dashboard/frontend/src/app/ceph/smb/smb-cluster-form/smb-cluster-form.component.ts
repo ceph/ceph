@@ -37,6 +37,7 @@ import { SmbService } from '~/app/shared/api/smb.service';
 import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
 import { SmbDomainSettingModalComponent } from '../smb-domain-setting-modal/smb-domain-setting-modal.component';
 import { CephServicePlacement } from '~/app/shared/models/service.interface';
+import { ComboBoxItem } from '~/app/shared/models/combo-box.model';
 import { UpperFirstPipe } from '~/app/shared/pipes/upper-first.pipe';
 import { Host } from '~/app/shared/models/host.interface';
 
@@ -57,7 +58,6 @@ export class SmbClusterFormComponent extends CdForm implements OnInit {
   allClustering: string[] = [];
   CLUSTERING = CLUSTERING;
   AUTHMODE = AUTHMODE;
-  selectedLabels: string[] = [];
   selectedHosts: string[] = [];
   action: string;
   resource: string;
@@ -228,9 +228,8 @@ export class SmbClusterFormComponent extends CdForm implements OnInit {
     });
   }
 
-  multiSelector(event: any, field: 'label' | 'hosts') {
-    if (field === PLACEMENT.host) this.selectedHosts = event.map((host: any) => host.content);
-    else this.selectedLabels = event.map((label: any) => label.content);
+  multiSelector(event: ComboBoxItem[]) {
+    this.selectedHosts = event.map((host: ComboBoxItem) => host.content);
   }
 
   onAuthModeChange() {
@@ -278,21 +277,6 @@ export class SmbClusterFormComponent extends CdForm implements OnInit {
   submitAction() {
     const domainSettingsControl = this.smbForm.get('domain_settings');
     const authMode = this.smbForm.get('auth_mode').value;
-
-    const values = this.smbForm.getRawValue();
-    const serviceSpec: object = {
-      placement: {}
-    };
-    switch (values['placement']) {
-      case PLACEMENT.host:
-        if (values['hosts'].length > 0) {
-          serviceSpec['placement']['hosts'] = this.selectedHosts;
-        }
-        break;
-      case PLACEMENT.label:
-        serviceSpec['placement']['label'] = this.selectedLabels;
-        break;
-    }
 
     // Domain Setting should be mandatory if authMode is "Active Directory"
     if (authMode === AUTHMODE.ActiveDirectory && !domainSettingsControl.value) {
@@ -370,6 +354,10 @@ export class SmbClusterFormComponent extends CdForm implements OnInit {
       );
     }
 
+    // cds-combo-box may return { content: string }; PlacementSpec.label must be a string
+    if (values.label && typeof values.label === 'object' && 'content' in values.label) {
+      values.label = values.label.content;
+    }
     const serviceSpec = this.getPlacementSpec(values);
     if (serviceSpec) {
       requestModel.cluster_resource.placement = serviceSpec;
@@ -404,26 +392,25 @@ export class SmbClusterFormComponent extends CdForm implements OnInit {
   }
 
   getPlacementSpec(values: CephServicePlacement) {
-    const serviceSpec = {
-      placement: {}
+    const placement: CephServicePlacement = {
+      count: values.count
     };
 
-    serviceSpec['placement']['count'] = values.count;
-
-    switch (values['placement']) {
+    switch (values.placement) {
       case 'hosts':
-        if (values['hosts'].length > 0) {
-          serviceSpec['placement']['hosts'] = this.selectedHosts;
-          serviceSpec['placement']['count'] = values.count;
+        if (values.hosts?.length > 0) {
+          placement.hosts = this.selectedHosts;
         }
         break;
       case 'label':
-        serviceSpec['placement']['label'] = this.selectedLabels;
-        serviceSpec['placement']['count'] = values.count;
+        // PlacementSpec.label must be a single string (not a list)
+        if (values.label) {
+          placement.label = Array.isArray(values.label) ? values.label[0] : values.label;
+        }
         break;
     }
 
-    return serviceSpec.placement;
+    return placement;
   }
 
   editDomainSettingsModal() {
