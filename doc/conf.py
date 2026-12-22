@@ -141,6 +141,7 @@ extensions = [
     'ceph_doc_mocks',
     'ceph_commands',
     'ceph_releases',
+    'ceph_release_notes',
     'ceph_confval',
     'sphinxcontrib.mermaid',
     'sphinxcontrib.openapi',
