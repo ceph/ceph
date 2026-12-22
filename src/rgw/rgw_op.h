@@ -1342,6 +1342,7 @@ protected:
   int multipart_part_num = 0;
   rgw::cksum::Type multipart_cksum_type{rgw::cksum::Type::none};
   uint16_t multipart_cksum_flags{rgw::cksum::Cksum::FLAG_CKSUM_NONE};
+  rgw::cksum::Type multipart_sys_cksum_type{rgw::cksum::Type::none};
   jspan_ptr multipart_trace;
 
   boost::optional<ceph::real_time> delete_at;
@@ -1656,6 +1657,11 @@ protected:
   rgw::sal::AttrsMod attrs_mod;
   std::string source_zone;
   std::string etag;
+
+  // checksum to recompute for the copy, and the result to return
+  rgw::cksum::Type req_cksum_type{rgw::cksum::Type::none};
+  std::optional<rgw::cksum::Cksum> result_cksum;
+  int result_parts_count{0};
 
   off_t last_ofs;
 

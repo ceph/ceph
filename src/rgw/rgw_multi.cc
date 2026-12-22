@@ -84,6 +84,12 @@ list<RGWUploadPartInfo> RGWUploadPartInfo::generate_test_instances()
   i.num = 1;
   i.size = 10 * 1024 * 1024;
   i.etag = "etag";
+  static constexpr char raw4[4] = {0x01, 0x02, 0x03, 0x04};
+  static constexpr char raw8[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+  i.cksum = rgw::cksum::Cksum(rgw::cksum::Type::crc32c, raw4,
+                              rgw::cksum::Cksum::CtorStyle::raw);
+  i.sys_cksum = rgw::cksum::Cksum(rgw::cksum::Type::crc64nvme, raw8,
+                                  rgw::cksum::Cksum::CtorStyle::raw);
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -98,5 +104,11 @@ void RGWUploadPartInfo::dump(Formatter *f) const
   encode_json("modified", ut, f);
   encode_json("past_prefixes", past_prefixes, f);
   encode_json("crypt_salt", crypt_salt, f);
+  if (cksum) {
+    f->dump_string("cksum", cksum->to_string());
+  }
+  if (sys_cksum) {
+    f->dump_string("sys_cksum", sys_cksum->to_string());
+  }
 }
 

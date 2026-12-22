@@ -90,6 +90,7 @@ using ceph::crypto::MD5;
 #define RGW_ATTR_CORS		RGW_ATTR_PREFIX "cors"
 #define RGW_ATTR_ETAG RGW_ATTR_PREFIX "etag"
 #define RGW_ATTR_CKSUM          RGW_ATTR_PREFIX "cksum"
+#define RGW_ATTR_SYS_CKSUM      RGW_ATTR_PREFIX "sys_cksum"
 #define RGW_ATTR_BLAKE3         RGW_ATTR_PREFIX "blake3"
 #define RGW_ATTR_BUCKETS	RGW_ATTR_PREFIX "buckets"
 #define RGW_ATTR_META_PREFIX	RGW_ATTR_PREFIX RGW_AMZ_META_PREFIX
@@ -1600,9 +1601,10 @@ struct multipart_upload_info
   RGWObjectLegalHold obj_legal_hold;
   rgw::cksum::Type cksum_type {rgw::cksum::Type::none};
   uint16_t cksum_flags{rgw::cksum::Cksum::FLAG_CKSUM_NONE};
+  rgw::cksum::Type sys_cksum_type {rgw::cksum::Type::none};
 
   void encode(bufferlist& bl) const {
-    ENCODE_START(4, 1, bl);
+    ENCODE_START(5, 1, bl);
     encode(dest_placement, bl);
     encode(obj_retention_exist, bl);
     encode(obj_legal_hold_exist, bl);
@@ -1611,11 +1613,13 @@ struct multipart_upload_info
     uint16_t ct{uint16_t(cksum_type)};
     encode(ct, bl);
     encode(cksum_flags, bl);
+    uint16_t sct{uint16_t(sys_cksum_type)};
+    encode(sct, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START_LEGACY_COMPAT_LEN(4, 1, 1, bl);
+    DECODE_START_LEGACY_COMPAT_LEN(5, 1, 1, bl);
     decode(dest_placement, bl);
     if (struct_v >= 2) {
       decode(obj_retention_exist, bl);
@@ -1629,6 +1633,11 @@ struct multipart_upload_info
 	if (struct_v >= 4) {
 	  decode(cksum_flags, bl);
 	}
+	if (struct_v >= 5) {
+	  uint16_t sct;
+	  decode(sct, bl);
+	  sys_cksum_type = rgw::cksum::Type(sct);
+	}
       }
     } else {
       obj_retention_exist = false;
@@ -1639,6 +1648,13 @@ struct multipart_upload_info
 
   void dump(Formatter *f) const {
     dest_placement.dump(f);
+    if (cksum_type != rgw::cksum::Type::none) {
+      f->dump_string("cksum_type", rgw::cksum::to_string(cksum_type));
+      f->dump_unsigned("cksum_flags", cksum_flags);
+    }
+    if (sys_cksum_type != rgw::cksum::Type::none) {
+      f->dump_string("sys_cksum_type", rgw::cksum::to_string(sys_cksum_type));
+    }
   }
 
   static std::list<multipart_upload_info> generate_test_instances() {
@@ -1647,6 +1663,9 @@ struct multipart_upload_info
     o.emplace_back();
     o.back().dest_placement.name = "dest_placement";
     o.back().dest_placement.storage_class = "dest_storage_class";
+    o.back().cksum_type = rgw::cksum::Type::sha256;
+    o.back().cksum_flags = rgw::cksum::Cksum::FLAG_COMPOSITE;
+    o.back().sys_cksum_type = rgw::cksum::Type::crc64nvme;
     return o;
   }
 };

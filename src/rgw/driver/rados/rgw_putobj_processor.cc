@@ -590,6 +590,19 @@ int MultipartObjectProcessor::complete(
   info.num = part_num;
   info.etag = etag;
   info.cksum = cksum;
+  if (auto siter = attrs.find(RGW_ATTR_SYS_CKSUM); siter != attrs.end()) {
+    try {
+      rgw::cksum::Cksum sck;
+      auto bliter = siter->second.cbegin();
+      sck.decode(bliter);
+      if (sck.type != rgw::cksum::Type::none) {
+        info.sys_cksum = std::move(sck);
+      }
+    } catch (const buffer::error&) {
+      ldpp_dout(rctx.dpp, 4) << "WARN: could not decode " << RGW_ATTR_SYS_CKSUM
+                             << " for part " << part_num << dendl;
+    }
+  }
   info.size = actual_size;
   info.accounted_size = accounted_size;
   info.modified = real_clock::now();

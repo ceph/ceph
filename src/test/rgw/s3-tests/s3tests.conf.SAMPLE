@@ -62,6 +62,9 @@ secret_key = h7GhxuBLTrlhVUyxSPUKUV8r/2EI4ngqJxD7iBdBYLhwluN30JaT3Q==
 ## Restore debug interval (default: 100)
 #rgw_restore_debug_interval = 60
 #rgw_restore_processor_period = 60
+## The RGW's rgw_default_checksum_algorithm, for the default_checksum tests
+## (default: none, which skips them)
+#default_checksum_algorithm = crc64nvme
 
 [s3 alt]
 # alt display_name set in vstart.sh
