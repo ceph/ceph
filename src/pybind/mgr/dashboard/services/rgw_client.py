@@ -16,15 +16,12 @@ import xml.etree.ElementTree as ET  # noqa: N814
 from collections import defaultdict
 from enum import Enum
 from subprocess import SubprocessError
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse, urlunparse
 from xml.sax.saxutils import escape
 
 import requests
-
-try:
-    import xmltodict  # type: ignore
-except ModuleNotFoundError:
-    logging.error("Module 'xmltodict' is not installed.")
+import xmltodict
 
 from mgr_util import build_url, name_to_config_section
 
@@ -39,11 +36,6 @@ from ..tools import dict_contains_path, dict_get, json_str_to_object, str_to_boo
 from .ceph_service import CephService
 from .orchestrator import OrchClient
 from .service import RgwServiceManager
-
-try:
-    from typing import Any, Dict, List, Optional, Tuple, Union
-except ImportError:
-    pass  # For typing only
 
 logger = logging.getLogger(__name__)
 
@@ -635,6 +627,58 @@ class RgwClient(RestClient):
         """
         response = request({'format': 'json'})
         return [bucket['Name'] for bucket in response[1]]
+
+    @RestClient.api_get('/{bucket_name}')
+    def list_objects(self, bucket_name, prefix=None, delimiter=None,
+                     max_keys=1000, continuation_token=None, request=None):
+        """
+        List the objects of a bucket using the S3 ListObjectsV2 API.
+        S3 always returns the keys in ascending lexicographic order, there is
+        no server-side sorting.
+        :param bucket_name: The S3 name of the bucket ([<tenant>:]<bucket>).
+        :param prefix: Only return keys starting with this prefix.
+        :param delimiter: Group keys sharing the prefix up to the delimiter
+            into common prefixes.
+        :param max_keys: Maximum number of entries (keys + common prefixes).
+        :param continuation_token: Token returned by a previous truncated call.
+        :return: A dict with the keys 'objects', 'common_prefixes',
+            'is_truncated', 'key_count', 'prefix' and
+            'next_continuation_token'.
+        """
+        # pylint: disable=unused-argument
+        params = {'list-type': 2, 'max-keys': max_keys}
+        if prefix:
+            params['prefix'] = prefix
+        if delimiter:
+            params['delimiter'] = delimiter
+        if continuation_token:
+            params['continuation-token'] = continuation_token
+
+        try:
+            content = request(params=params, raw_content=True,
+                              headers={'Accept': 'text/xml'}).decode()  # type: ignore
+        except RequestException as e:
+            raise DashboardException(msg=str(e), http_status_code=e.status_code,
+                                     component='rgw')
+
+        result = xmltodict.parse(
+            content, force_list=('Contents', 'CommonPrefixes')
+        ).get('ListBucketResult') or {}
+
+        return {
+            'objects': [{
+                'key': obj.get('Key'),
+                'size': int(obj.get('Size') or 0),
+                'last_modified': obj.get('LastModified'),
+                'etag': (obj.get('ETag') or '').strip('"'),
+                'storage_class': obj.get('StorageClass'),
+            } for obj in result.get('Contents') or []],
+            'common_prefixes': [p.get('Prefix') for p in result.get('CommonPrefixes') or []],
+            'is_truncated': str_to_bool(result.get('IsTruncated', 'false')),
+            'key_count': int(result.get('KeyCount') or 0),
+            'prefix': result.get('Prefix') or '',
+            'next_continuation_token': result.get('NextContinuationToken'),
+        }
 
     @RestClient.api_get('/{bucket_name}')
     def bucket_exists(self, bucket_name, userid, request=None):
