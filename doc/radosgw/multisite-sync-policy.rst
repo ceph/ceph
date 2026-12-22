@@ -189,7 +189,7 @@ To create sync group pipe, or update its parameters:
                                           [--dest-bucket=<dest_buckets>] \
                                           [--dest-bucket-id=<dest_bucket_id>] \
                                           [--prefix=<source_prefix>] \
-                                          [--prefix-rm] \
+                                          [--prefix-rm=1] \
                                           [--tags-add=<tags>] \
                                           [--tags-rm=<tags>] \
                                           [--dest-owner=<owner>] \
@@ -201,6 +201,8 @@ To create sync group pipe, or update its parameters:
 Zones are either a list of zones, or '*' (wildcard). Wildcard zones mean any zone that matches the sync flow rules.
 Buckets are either a bucket name, or '*' (wildcard). Wildcard bucket means the current bucket
 Prefix can be defined to filter source objects.
+To remove the prefix filter, pass ``--prefix-rm=1`` without ``--prefix``.
+The option needs a value, and the value is ignored.
 Tags are passed by a comma separated list of 'key=value'.
 Destination owner can be set to force a destination owner of the objects. If user mode is selected, only the destination bucket owner can be set.
 Destination storage class can also be configured.
