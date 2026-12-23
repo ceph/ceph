@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "rgw_role.h"
+#include "sal/role.h"
 #include "rgw_auth.h"
 #include "rgw_web_idp.h"
 

@@ -25,7 +25,7 @@
 #include "services/svc_zone.h"
 #include "rgw_common.h"
 #include "rgw_perf_counters.h"
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #include "rgw_zone_features.h"
 
 

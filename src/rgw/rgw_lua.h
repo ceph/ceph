@@ -6,7 +6,7 @@
 #include "rgw_lua_types.h"
 #include "common/async/yield_context.h"
 #include "common/dout.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 class DoutPrefixProvider;
 class lua_State;

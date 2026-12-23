@@ -22,7 +22,7 @@
 #include "rgw_client_io.h"
 #include "rgw_mdlog_types.h"
 #ifdef WITH_RADOSGW_RADOS
-#include "driver/rados/rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #endif
 #include "common/errno.h"
 #include "common/strtol.h"

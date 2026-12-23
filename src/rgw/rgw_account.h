@@ -21,7 +21,7 @@
 
 #include "include/common_fwd.h"
 
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 class DoutPrefixProvider;
 class RGWFormatterFlusher;

@@ -7,8 +7,8 @@
 #include "common/ceph_argparse.h"
 #include "common/async/blocked_completion.h"
 #include "rgw_auth_registry.h"
-#include "rgw_cache_driver.h"
-#include "driver/d4n/d4n_policy.h"
+#include "sal/drivers/d4n/rgw_cache_driver.h"
+#include "sal/drivers/d4n/d4n_policy.h"
 
 #define dout_subsys ceph_subsys_rgw
 

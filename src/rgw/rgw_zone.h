@@ -6,7 +6,7 @@
 #include <ostream>
 #include "rgw_zone_types.h"
 #include "rgw_common.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 #include "rgw_sync_policy.h"
 
 

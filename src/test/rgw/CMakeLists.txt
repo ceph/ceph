@@ -42,7 +42,7 @@ add_executable(ceph_test_rgw_d4n_filter
   test_d4n_filter.cc
   )
 target_include_directories(ceph_test_rgw_d4n_filter
-  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/driver/d4n")
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/sal/drivers/d4n")
 target_link_libraries(ceph_test_rgw_d4n_filter PRIVATE
   rgw_common
   librados
@@ -57,7 +57,7 @@ add_executable(ceph_test_rgw_d4n_directory
   test_d4n_directory.cc
   )
 target_include_directories(ceph_test_rgw_d4n_directory
-  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/driver/d4n")
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/sal/drivers/d4n")
 target_link_libraries(ceph_test_rgw_d4n_directory PRIVATE
   rgw_common
   librados
@@ -491,7 +491,7 @@ if(WITH_RADOSGW_POSIX)
   target_compile_definitions(unittest_posix_bucket_cache PUBLIC LMDB_SAFE_NO_CPP_UTILITIES)
   target_include_directories(unittest_posix_bucket_cache
     SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw"
-    SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/driver/posix")
+    SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/sal/drivers/posix")
   target_link_libraries(unittest_posix_bucket_cache  ${UNITTEST_LIBS}
     ${rgw_libs} ${LMDB_LIBRARIES})
 
@@ -502,7 +502,7 @@ add_ceph_unittest(unittest_rgw_posix_driver)
 target_compile_definitions(unittest_rgw_posix_driver PUBLIC LMDB_SAFE_NO_CPP_UTILITIES)
 target_include_directories(unittest_rgw_posix_driver
   SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw"
-  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/driver/posix")
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/sal/drivers/posix")
 target_link_libraries(unittest_rgw_posix_driver
   ${UNITTEST_LIBS}
   ${rgw_libs}

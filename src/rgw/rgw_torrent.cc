@@ -5,7 +5,7 @@
 #include <ctime>
 #include <fmt/format.h>
 #include "common/split.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #define ANNOUNCE           "announce"
 #define ANNOUNCE_LIST      "announce-list"

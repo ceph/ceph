@@ -27,7 +27,7 @@
 #include "rgw_cr_tools.h"
 #include "rgw_data_sync.h"
 #include "rgw_metadata.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_zone.h"
 #include "rgw_sync.h"
 #include "rgw_bucket.h"

@@ -1,11 +1,11 @@
 #include <gtest/gtest.h>
 #include "rgw_common.h"
 #include "rgw_process_env.h"
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #include "rgw_lua_request.h"
 #include "rgw_lua_background.h"
 #include "rgw_lua_data_filter.h"
-#include "rgw_sal_config.h"
+#include "sal/config.h"
 #include "rgw_perf_counters.h"
 #include "rgw_tag.h"
 

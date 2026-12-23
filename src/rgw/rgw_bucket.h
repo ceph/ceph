@@ -12,7 +12,7 @@
 
 #include "include/types.h"
 #include "rgw_common.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 /*
  * Defined Bucket Index Namespaces

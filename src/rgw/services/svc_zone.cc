@@ -10,8 +10,8 @@
 #include "rgw_zone.h"
 #include "rgw_rest_conn.h"
 #include "rgw_bucket_sync.h"
-#include "rgw_sal.h"
-#include "rgw_sal_config.h"
+#include "sal/rgw_sal.h"
+#include "sal/config.h"
 
 #include "common/errno.h"
 #include "include/random.h"

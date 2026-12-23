@@ -13,7 +13,7 @@
 #include "rgw_http_client.h"
 #include "rgw_iam_managed_policy.h"
 #include "rgw_keystone.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_log.h"
 
 #include "include/function2.hpp"

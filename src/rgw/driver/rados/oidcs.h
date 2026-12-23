@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 #include "include/rados/librados_fwd.hpp"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 class DoutPrefixProvider;
 class optional_yield;

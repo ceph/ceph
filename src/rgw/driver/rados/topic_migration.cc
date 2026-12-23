@@ -15,7 +15,7 @@
 
 #include "topic_migration.h"
 #include "services/svc_zone.h"
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 
 namespace rgwrados::topic_migration {
 
