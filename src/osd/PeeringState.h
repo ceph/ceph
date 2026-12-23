@@ -2193,7 +2193,8 @@ public:
     const PastIntervals& pi,
     ObjectStore::Transaction &t);
 
-  /// Init pg instance from disk state
+  /// Init pg instance from disk state. pg_log_init reads the log: at once, or
+  /// in crimson in the future it returns, which is then returned from here.
   template <typename F>
   auto init_from_disk_state(
     pg_info_t &&info_from_disk,
@@ -2203,8 +2204,16 @@ public:
     last_written_info = info;
     past_intervals = std::move(past_intervals_from_disk);
     auto ret = pg_log_init(pg_log);
-    log_weirdness();
-    return ret;
+#ifdef WITH_CRIMSON
+    if constexpr (seastar::is_future<decltype(ret)>::value) {
+      // the log is empty until it has been read
+      return std::move(ret).then([this] { log_weirdness(); });
+    } else
+#endif
+    {
+      log_weirdness();
+      return ret;
+    }
   }
 
   /// Std::set initial primary/acting
