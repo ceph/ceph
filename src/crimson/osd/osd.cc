@@ -597,7 +597,8 @@ seastar::future<> OSD::start()
         osd_singleton_state.local().perf,
         osd_singleton_state.local().recoverystate_perf,
         std::ref(store),
-        std::ref(osd_states));
+        std::ref(osd_states),
+        ceph::mono_clock::now());
   heartbeat = std::make_unique<Heartbeat>(
     whoami, get_shard_services(),
     *monc, *hb_front_msgr, *hb_back_msgr);

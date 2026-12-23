@@ -288,6 +288,12 @@ seastar::future<> Heartbeat::handle_osd_ping(crimson::net::ConnectionRef conn,
 seastar::future<> Heartbeat::handle_ping(crimson::net::ConnectionRef conn,
                                          Ref<MOSDPing> m)
 {
+  const osd_id_t from = m->get_source().num();
+  const auto mnow = service.get_mnow();
+  ceph::signedspan sender_delta_ub{};
+  service.get_hb_stamps(from)->got_ping(
+    m->up_from, mnow, m->mono_send_stamp, m->delta_ub, &sender_delta_ub);
+
   auto min_message = static_cast<uint32_t>(
     local_conf()->osd_heartbeat_min_size);
   auto reply =
@@ -297,11 +303,14 @@ seastar::future<> Heartbeat::handle_ping(crimson::net::ConnectionRef conn,
       MOSDPing::PING_REPLY,
       m->ping_stamp,
       m->mono_ping_stamp,
-      service.get_mnow(),
+      mnow,
       service.get_up_epoch(),
-      min_message);
+      min_message,
+      sender_delta_ub);
   return conn->send(std::move(reply)
-  ).then([this, m, conn] {
+  ).then([this, from] {
+    return service.share_hb_stamps(from);
+  }).then([this, m, conn] {
     return maybe_share_osdmap(conn, m);
   });
 }
@@ -353,9 +362,13 @@ seastar::future<> Heartbeat::handle_reply(crimson::net::ConnectionRef conn,
     // stale reply
     return seastar::now();
   }
+  service.get_hb_stamps(from)->got_ping_reply(
+    service.get_mnow(), m->mono_send_stamp, m->delta_ub);
   auto& peer = found->second;
   return peer.handle_reply(conn, m
-  ).then([this, conn, m] {
+  ).then([this, from] {
+    return service.share_hb_stamps(from);
+  }).then([this, conn, m] {
     return maybe_share_osdmap(conn, m);
   });
 }
@@ -754,6 +767,8 @@ void Heartbeat::Peer::do_send_heartbeat(
   const auto deadline =
     now + std::chrono::seconds(local_conf()->osd_heartbeat_grace);
   session.on_ping(sent_stamp, deadline);
+  std::optional<ceph::signedspan> delta_ub;
+  heartbeat.service.get_hb_stamps(peer)->sent_ping(&delta_ub);
   for_each_conn([&, this] (auto& conn) {
     auto min_message = static_cast<uint32_t>(
       local_conf()->osd_heartbeat_min_size);
@@ -765,7 +780,8 @@ void Heartbeat::Peer::do_send_heartbeat(
       mnow,
       mnow,
       heartbeat.service.get_up_epoch(),
-      min_message);
+      min_message,
+      delta_ub);
     if (futures) {
       futures->push_back(conn.send(std::move(ping)));
     }
