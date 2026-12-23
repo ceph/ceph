@@ -1082,6 +1082,23 @@ void PG::drop_purged_snaps(const OSDMap &osdmap)
            *this, it->second, peering_state.get_info().purged_snaps);
 }
 
+bool PG::try_reserve_recovery_space(
+  int64_t primary_num_bytes, int64_t local_num_bytes, int64_t num_objects,
+  bool pool_migration)
+{
+  LOG_PREFIX(PG::try_reserve_recovery_space);
+  if (local_conf()->osd_debug_skip_full_check_in_backfill_reservation) {
+    return true;
+  }
+  // TODO: count what this backfill and those that are already accepted will
+  // bring in, see OSDService::tentative_backfill_full()
+  if (is_backfill_full()) {
+    INFODPP("backfill reservation rejected: too full", *this);
+    return false;
+  }
+  return true;
+}
+
 bool PG::waits_for_recovery(const hobject_t& soid, bool also_async) const
 {
   if (is_unreadable_object(soid)) {
