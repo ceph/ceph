@@ -9,6 +9,8 @@ OSDS="0 1 2"
 STORE=bluestore
 SEASTORE_SIZE=${SEASTORE_SIZE:-8G}
 REACTORS=1
+# for the OSDs that have another number of them
+declare -A OSD_REACTORS
 OSD_ARGS=
 
 # the OSD's command line, as run_crimson_osd built it
@@ -28,21 +30,27 @@ function start_cluster() {
     # a scrub would repair a snap mapper that lost keys
     ceph osd set noscrub || return 1
     ceph osd set nodeep-scrub || return 1
-    local -a store_args=(--osd-objectstore=$STORE)
-    if [ $STORE = seastore ]; then
-        store_args+=(--seastore-device-size=$SEASTORE_SIZE)
-    fi
     local id
     for id in $OSDS; do
-        run_crimson_osd $dir $id "${store_args[@]}" $OSD_ARGS \
-            --crimson_cpu_num=$REACTORS \
-            --crimson-reactor-backend=epoll || return 1
+        create_osd $dir $id || return 1
     done
     if [ $type = erasure ]; then
         ceph osd erasure-code-profile set ecprofile k=2 m=1 \
             crush-failure-domain=osd || return 1
     fi
     create_test_pool $type $pg_num $pgp_num || return 1
+}
+
+function create_osd() {
+    local dir=$1
+    local id=$2
+    local -a store_args=(--osd-objectstore=$STORE)
+    if [ $STORE = seastore ]; then
+        store_args+=(--seastore-device-size=$SEASTORE_SIZE)
+    fi
+    run_crimson_osd $dir $id "${store_args[@]}" $OSD_ARGS \
+        --crimson_cpu_num=${OSD_REACTORS[$id]:-$REACTORS} \
+        --crimson-reactor-backend=epoll || return 1
 }
 
 function create_test_pool() {

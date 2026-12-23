@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # PG merges on crimson OSDs that get the maps with several splits and merges at
-# once, that have only some of the PGs of a merge, or that are busy.
+# once, that have only some of the PGs of a merge, that can not merge them, or
+# that are busy.
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/pg-merge.sh
 
@@ -251,6 +252,70 @@ function TEST_replicated_merge_missing_target_seastore() {
 function TEST_ec_merge_missing_target() {
     local REACTORS=2
     merge_missing_test $1 erasure 0
+}
+
+# waits until an OSD made the monitor stop the merges in the pool
+function wait_for_refusal() {
+    local try pool
+    for try in $(seq 1 60); do
+        pool=$(ceph osd pool ls detail -f json |
+            jq -c ".[] | select(.pool_name == \"$POOL\")")
+        if jq -e '.flags_names | contains("crimson_allow_pg_merge") | not' \
+                <<< "$pool" > /dev/null; then
+            wait_for_clean || return 1
+            [ "$(jq '.pg_num_target' <<< "$pool")" = $1 ] && return 0
+            break
+        fi
+        sleep 2
+    done
+    echo "the merge was not refused: $pool"
+    return 1
+}
+
+# SeaStore can only merge PGs that are on the same core. The two PGs of the new
+# pool are not on osd.2, the only OSD with two cores. As long as it is up, the
+# pool must keep both. When the others have merged them without it, it must take
+# what it has for incomplete. Its PG 1 must be gone, as a split would find it.
+function TEST_replicated_merge_across_cores_seastore() {
+    local dir=$1
+    local STORE=seastore
+    local OSDS="0 1 2"
+    local -A OSD_REACTORS=([2]=2)
+
+    start_cluster $dir replicated 2 1 || return 1
+    write_objects $dir old 1 $OBJECTS || return 1
+    ceph osd pool mksnap $POOL snap1 || return 1
+    write_objects $dir new 1 $OBJECTS || return 1
+
+    ceph osd pool set $POOL crimson_allow_pg_merge true || return 1
+    ceph osd pool set $POOL pg_num 1 || return 1
+    wait_for_refusal 2 || return 1
+    check_clones $OBJECTS || return 1
+    check_objects $dir old snap1 || return 1
+    check_objects $dir new || return 1
+
+    # the same with osd.3 in the place of osd.2
+    leave_behind $dir 2 || return 1
+    OSDS="0 1 2 3"
+    create_osd $dir 3 || return 1
+    change_pg_num 1 || return 1
+    ceph osd out 3 || return 1
+    catch_up 2 || return 1
+    if ! grep 'another shard of the store, removing the pg' $dir/osd.2.log; then
+        echo "SETUP FAILED: osd.2 could merge the PGs"
+        return 1
+    fi
+    make_primary 2 || return 1
+    check_clones $OBJECTS || return 1
+    check_objects $dir old snap1 || return 1
+    check_objects $dir new || return 1
+
+    set_pg_num 2 || return 1
+    wait_for_clean || return 1
+    check_clones $OBJECTS || return 1
+    remove_snap snap1 || return 1
+    check_objects $dir new || return 1
+    check_no_crash $dir || return 1
 }
 
 # Writes until the file $2 exists, and some more after that. Fails if a write
