@@ -138,6 +138,9 @@ public:
     uint64_t size, shard_id_t shard) const final {
     return sinfo.object_size_to_shard_size(size, shard);
   }
+  const ECUtil::stripe_info_t *get_stripe_info() const final {
+    return &sinfo;
+  }
 
   IsPGRecoverablePredicate *get_is_recoverable_predicate() const final {
     return new ECRecPred(&sinfo, ec_impl);

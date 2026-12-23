@@ -293,6 +293,10 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
   auto &entry = ret.objects[obj.hobj];
   auto progress_ref = std::make_unique<obj_scrub_progress_t>();
   auto &progress = *progress_ref;
+  if (!pg.get_pool().supports_omap()) {
+    progress.header_done = true;
+    progress.keys_done = true;
+  }
 
   co_await interruptor::repeat(
     [FNAME, this, &progress, &obj, &entry, &pg]()
