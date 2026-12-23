@@ -193,6 +193,11 @@ ObjectContextLoader::load_obc(
 {
   LOG_PREFIX(ObjectContextLoader::load_obc);
   auto md = co_await std::move(_md);
+  if (obc->is_loaded()) {
+    // The recovery has set the state in the meantime. What we read is older.
+    DEBUGDPP("obc {} has been set while it was loaded", dpp, obc->get_oid());
+    co_return;
+  }
   if (md->os.oi.soid.is_head() && !md->ssc) {
 	  ERRORDPP("oid {} missing snapsetcontext",
                dpp, md->os.oi.soid);

@@ -143,6 +143,32 @@ public:
     ssc = head_ssc;
   }
 
+  /**
+   * set_does_not_exist
+   *
+   * Set the state of an object that this OSD does not have, or no longer
+   * has: what loading it would give. For an object that is lost, or that is
+   * to be recovered from other OSDs.
+   *
+   * Use this and do not evict the obc. Requests that wait for the recovery
+   * of the object keep a reference to its obc. If the next request got
+   * another one, the two would not share the pipeline and the lock, and
+   * would run at the same time.
+   *
+   * It does not matter whether the obc has been loaded, is being loaded (see
+   * ObjectContextLoader::load_obc()) or failed to load.
+   */
+  void set_does_not_exist() {
+    obs = ObjectState(object_info_t(get_oid()), false);
+    if (is_head()) {
+      ssc = new SnapSetContext(get_oid());
+    }
+    attr_cache.clear();
+    omap_header.reset();
+    loading_started = true;
+    fully_loaded = true;
+  }
+
   /// pass the provided exception to any waiting consumers of this ObjectContext
   template<typename Exception>
   void interrupt(Exception ex) {

@@ -62,13 +62,44 @@ ECRecoveryBackend::recover_object(
     continue_recovery_op(recovery_ops[soid], &m);
     dispatch_recovery_messages(m, 0/* FIXME: priority */);
     return seastar::now();
-  }).handle_error_interruptible(
-    crimson::osd::PG::load_obc_ertr::all_same_way([soid](auto& code) {
-    // TODO: may need eio handling?
-    logger().error("recover_object saw error code {}, ignoring object {}",
-                   code, soid);
+  }, /* resolve_clone = */ false).handle_error_interruptible(
+    crimson::osd::PG::load_obc_ertr::all_same_way([this, soid, need](auto& code) {
+    logger().error("recover_object saw error code {} for the primary's own "
+                   "copy of {}", code, soid);
+    on_load_failure(soid, need);
     return seastar::now();
   }));
+}
+
+void ECRecoveryBackend::on_load_failure(
+  const hobject_t& soid,
+  eversion_t need)
+{
+  hobject_t bad = soid;
+  if (soid.is_snap()) {
+    // The head is loaded before the clone, and only if that works the clone.
+    // The recovery of another clone may have been here before us.
+    const auto head = pg.obc_registry.maybe_get_cached_obc(soid.get_head());
+    if (!head || !head->is_loaded() ||
+	pg.is_missing_object(soid.get_head())) {
+      bad = soid.get_head();
+      const auto& objects = pg.get_log().get_log().objects;
+      if (auto it = objects.find(bad); it != objects.end()) {
+	need = it->second->version;
+      }
+    }
+  }
+  // From now on the primary has no copy of the object. Without this the obc
+  // would fail for the rest of the interval. Client requests can wait for its
+  // lock: they check for missing objects again when they have it.
+  if (auto obc = pg.obc_registry.get_cached_obc(bad).first; !obc->is_loaded()) {
+    obc->set_does_not_exist();
+  }
+  if (!pg.is_missing_object(bad)) {
+    pg.get_peering_state().force_object_missing(
+      pg.get_pg_whoami(), bad, need);
+  }
+  pg.get_recovery_handler()->abandon_recovery(soid);
 }
 
 void ECRecoveryBackend::commit_txn_send_replies(

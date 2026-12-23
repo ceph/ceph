@@ -1132,6 +1132,32 @@ PG::interruptible_future<bool> PG::do_recover_missing(
   }
 }
 
+PG::interruptible_future<bool> PG::recovers_failed_load(hobject_t soid)
+{
+  LOG_PREFIX(PG::recovers_failed_load);
+  // On a replicated pool nothing repairs an object that the primary cannot
+  // load, see do_recover_missing().
+  if (!is_primary() || !get_pgpool().info.is_erasure()) {
+    co_return false;
+  }
+  const hobject_t head = soid.get_head();
+  if (is_unreadable_object(head) || is_unreadable_object(soid)) {
+    DEBUGDPP("{} has become missing", *this, soid);
+    co_return true;
+  }
+  // The recovery loads the object too. It fails as we did, but may not have
+  // got to marking the object as missing yet.
+  const hobject_t recovering =
+    recovery_backend->is_recovering(head) ? head : soid;
+  if (!recovery_backend->is_recovering(recovering)) {
+    co_return false;
+  }
+  DEBUGDPP("{} is being recovered", *this, recovering);
+  co_await interruptor::make_interruptible(
+    recovery_backend->get_recovering(recovering).wait_for_recovered());
+  co_return true;
+}
+
 seastar::future<scrub::schedule_result_t> PG::start_scrubbing(
     const scrub::SchedEntry& candidate,
     scrub::OSDRestrictions osd_restrictions)

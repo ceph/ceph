@@ -1273,6 +1273,10 @@ private:
 public:
   PeeringState peering_state;
 
+  /// Call this when soid, or the head of it, could not be loaded. Returns
+  /// true if recovery replaces the primary's copy: then wait for that with
+  /// do_recover_missing() and load it again.
+  interruptible_future<bool> recovers_failed_load(hobject_t soid);
   interruptible_future<bool> do_recover_missing(
     const hobject_t& soid,
     const osd_reqid_t& reqid);
