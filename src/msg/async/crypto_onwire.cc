@@ -6,6 +6,7 @@
 #include "common/debug.h"
 #include "common/ceph_crypto.h"
 #include "include/buffer.h"
+#include "include/scope_guard.h"
 #include "include/types.h"
 
 #include <openssl/core_names.h>
@@ -27,6 +28,14 @@
 #define dout_subsys ceph_subsys_ms
 
 namespace ceph::crypto::onwire {
+
+// The error queue belongs to the thread: do not leave entries behind for
+// the next user of OpenSSL.
+[[noreturn]] static void throw_openssl_error(const std::string& what)
+{
+  ERR_clear_error();
+  throw CryptoError(what);
+}
 
 using ::TOPNSPC::crypto::zeroize_for_security;
 
@@ -86,7 +95,7 @@ class AESGCM_OnWireHandler : public Handler {
   void cipher_init(const EVP_CIPHER* type, const unsigned char* key,
                    const unsigned char* iv) {
     if (1 != EVP_CipherInit_ex(ectx.get(), type, nullptr, key, iv, encrypt)) {
-      throw std::runtime_error("EVP_CipherInit_ex failed");
+      throw_openssl_error("EVP_CipherInit_ex failed");
     }
   }
 
@@ -94,6 +103,11 @@ protected:
   std::unique_ptr<EVP_CIPHER_CTX, decltype(&::EVP_CIPHER_CTX_free)> ectx;
   nonce_t nonce;
   static_assert(sizeof(nonce) == AESGCM_IV_LEN);
+
+  void wipe() {
+    zeroize_for_security(&nonce, sizeof(nonce));
+    zeroize_for_security(key.data(), key.size());
+  }
 
   // starts a frame with the current nonce and advances the nonce
   void start_frame() {
@@ -122,13 +136,17 @@ public:
     ceph_assert_always(cipher.key_len <= key.size());
     ceph_assert_always(static_cast<int>(cipher.key_len) ==
                        EVP_CIPHER_key_length(cipher.evp()));
-    cipher_init(cipher.evp(), nullptr, nullptr);
-    cipher_init(nullptr, key.data(), nullptr);
+    try {
+      cipher_init(cipher.evp(), nullptr, nullptr);
+      cipher_init(nullptr, this->key.data(), nullptr);
+    } catch (...) {
+      wipe();  // the destructor will not run
+      throw;
+    }
   }
 
   ~AESGCM_OnWireHandler() override {
-    zeroize_for_security(&nonce, sizeof(nonce));
-    zeroize_for_security(key.data(), key.size());
+    wipe();
   }
 
   std::string_view cipher_name() const override {
@@ -206,7 +224,7 @@ void AESGCM_OnWireTxHandler::authenticated_encrypt_update(
 	&update_len,
 	reinterpret_cast<const unsigned char*>(plainbuf.c_str()),
 	plainbuf.length())) {
-      throw std::runtime_error("EVP_EncryptUpdate failed");
+      throw_openssl_error("EVP_EncryptUpdate failed");
     }
     ceph_assert_always(update_len >= 0);
     ceph_assert(static_cast<unsigned>(update_len) == plainbuf.length());
@@ -228,7 +246,7 @@ ceph::bufferlist AESGCM_OnWireTxHandler::authenticated_encrypt_final()
   if(1 != EVP_EncryptFinal_ex(ectx.get(),
 	reinterpret_cast<unsigned char*>(filler.c_str()),
 	&final_len)) {
-    throw std::runtime_error("EVP_EncryptFinal_ex failed");
+    throw_openssl_error("EVP_EncryptFinal_ex failed");
   }
   ceph_assert_always(final_len == 0);
 
@@ -236,7 +254,7 @@ ceph::bufferlist AESGCM_OnWireTxHandler::authenticated_encrypt_final()
   if(1 != EVP_CIPHER_CTX_ctrl(ectx.get(),
 	EVP_CTRL_GCM_GET_TAG, AESGCM_TAG_LEN,
 	filler.c_str())) {
-    throw std::runtime_error("EVP_CIPHER_CTX_ctrl failed");
+    throw_openssl_error("EVP_CIPHER_CTX_ctrl failed");
   }
 
   ldout(cct, 15) << __func__
@@ -274,7 +292,7 @@ void AESGCM_OnWireRxHandler::authenticated_decrypt_update(
     int update_len = 0;
 
     if (1 != EVP_DecryptUpdate(ectx.get(), p, &update_len, p, buf.length())) {
-      throw std::runtime_error("EVP_DecryptUpdate failed");
+      throw_openssl_error("EVP_DecryptUpdate failed");
     }
     ceph_assert_always(update_len >= 0);
     ceph_assert(static_cast<unsigned>(update_len) == buf.length());
@@ -299,7 +317,7 @@ void AESGCM_OnWireRxHandler::authenticated_decrypt_update_final(
   // we need to ensure the tag is stored in continuous memory.
   if (1 != EVP_CIPHER_CTX_ctrl(ectx.get(), EVP_CTRL_GCM_SET_TAG,
 	AESGCM_TAG_LEN, auth_tag.c_str())) {
-    throw std::runtime_error("EVP_CIPHER_CTX_ctrl failed");
+    throw_openssl_error("EVP_CIPHER_CTX_ctrl failed");
   }
 
   // I expect that 0 bytes will be appended. The call is supposed solely to
@@ -337,8 +355,7 @@ static void hkdf(const EVP_MD* md, std::string_view ikm,
     OSSL_PARAM_construct_end()
   };
   if (!ctx || EVP_KDF_derive(ctx.get(), out, out_len, params) != 1) {
-    ERR_clear_error();
-    throw std::runtime_error("HKDF failed");
+    throw_openssl_error("HKDF failed");
   }
 }
 
@@ -352,6 +369,10 @@ void derive_next_key(unsigned char* key, std::size_t key_len,
     throw std::invalid_argument("bad key update parameters");
   }
 
+  auto wipe_next = make_scope_guard([&] {
+    zeroize_for_security(next, sizeof(next));
+  });
+
   std::string info(label);
   info.push_back(server_to_client ? 1 : 0);
   const ceph_le64 t{period};
@@ -361,7 +382,6 @@ void derive_next_key(unsigned char* key, std::size_t key_len,
        {reinterpret_cast<const char*>(key), key_len}, salt, info,
        next, key_len);
   ::memcpy(key, next, key_len);
-  zeroize_for_security(next, sizeof(next));
 }
 
 void derive_first_key(unsigned char* key, std::size_t key_len,
@@ -388,13 +408,19 @@ ceph::crypto::onwire::rxtx_t ceph::crypto::onwire::rxtx_t::create_handler_pair(
 
   // The connection secret is laid out as key || rx nonce || tx nonce;
   // the key length depends on the cipher.
-  ceph_assert_always(auth_meta.connection_secret.length() >=
-		     cipher.key_len + 2 * sizeof(nonce_t));
+  if (auth_meta.connection_secret.length() <
+      cipher.key_len + 2 * sizeof(nonce_t)) {
+    throw CryptoError("connection secret too short");
+  }
   const char* secbuf = auth_meta.connection_secret.c_str();
 
   key_t rx_key{};
   ::memcpy(rx_key.data(), secbuf, cipher.key_len);
   key_t tx_key = rx_key;
+  auto wipe_keys = make_scope_guard([&] {
+    zeroize_for_security(rx_key.data(), rx_key.size());
+    zeroize_for_security(tx_key.data(), tx_key.size());
+  });
   secbuf += cipher.key_len;
 
   nonce_t rx_nonce;
@@ -415,7 +441,7 @@ ceph::crypto::onwire::rxtx_t ceph::crypto::onwire::rxtx_t::create_handler_pair(
     derive_first_key(tx_key.data(), cipher.key_len, tx_server_to_client);
   }
 
-  rxtx_t ret{
+  return {
     std::make_unique<AESGCM_OnWireRxHandler>(
       cipher, rx_key, crossed ? tx_nonce : rx_nonce, new_nonce_format,
       rx_server_to_client),
@@ -423,9 +449,6 @@ ceph::crypto::onwire::rxtx_t ceph::crypto::onwire::rxtx_t::create_handler_pair(
       cct, cipher, tx_key, crossed ? rx_nonce : tx_nonce, new_nonce_format,
       tx_server_to_client)
   };
-  zeroize_for_security(rx_key.data(), rx_key.size());
-  zeroize_for_security(tx_key.data(), tx_key.size());
-  return ret;
 }
 
 void KeyExchange::evp_pkey_deleter::operator()(::evp_pkey_st* p) const
@@ -536,6 +559,15 @@ bool KeyExchange::self_test(std::uint16_t group)
       client.set_server_key_share(server.get_key_share()) &&
       client.z_len == server.z_len &&
       CRYPTO_memcmp(client.z, server.z, client.z_len) == 0;
+    if (ok) {
+      // the shared secret is no use without the KDF
+      const std::string psk(64, 's');
+      std::string client_secret = psk;
+      std::string server_secret = psk;
+      client.derive(&client_secret, true);
+      server.derive(&server_secret, true);
+      ok = client_secret == server_secret && client_secret != psk;
+    }
   } catch (const std::exception&) {
     ok = false;
   }
@@ -599,7 +631,7 @@ void KeyExchange::start_kem()
   EVP_PKEY* p = nullptr;
   if (!pctx || EVP_PKEY_keygen_init(pctx.get()) != 1 ||
       EVP_PKEY_keygen(pctx.get(), &p) != 1) {
-    throw std::runtime_error(name + " keygen failed");
+    throw_openssl_error(name + " keygen failed");
   }
   mlkem_key.reset(p);
   // for the hybrids the uncompressed EC point followed by the ML-KEM
@@ -610,7 +642,7 @@ void KeyExchange::start_kem()
   const auto free_pub = [](unsigned char* b) { OPENSSL_free(b); };
   std::unique_ptr<unsigned char, decltype(free_pub)> guard(pub, free_pub);
   if (!pub || len == 0) {
-    throw std::runtime_error(name + " get public key failed");
+    throw_openssl_error(name + " get public key failed");
   }
   set_key_share(pub, len);
 #else
@@ -796,7 +828,7 @@ void KeyExchange::catkdf(bool sha384, std::string_view psk,
         EVP_DigestUpdate(ctx.get(), v.data(), v.size()) == 1;
     }
     if (!ok || EVP_DigestFinal_ex(ctx.get(), context, &context_len) != 1) {
-      throw std::runtime_error("CatKDF context hash failed");
+      throw_openssl_error("CatKDF context hash failed");
     }
   }
 
@@ -826,7 +858,8 @@ void KeyExchange::derive(std::string* connection_secret, bool aes256)
   const std::size_t hash_len =
     EVP_MD_get_size(sha384 ? EVP_sha384() : EVP_sha256());
   if (connection_secret->size() < hash_len) {
-    throw std::logic_error("KeyExchange::derive: connection secret too short");
+    // the peer decides about it: see CephxClientHandler::handle_response()
+    throw CryptoError("connection secret too short");
   }
 
   // info = "ceph msgr2 key share" || group id (u16 little-endian)
