@@ -451,6 +451,14 @@ void PGMap::pg_creation_canceled(spg_t pgid)
   );
 }
 
+void PGMap::cancel_waiters(spg_t pgid)
+{
+  if (auto iter = pgs_creating.find(pgid); iter != pgs_creating.end()) {
+    ceph_assert(!iter->second.creating);
+    pg_creation_canceled(pgid);
+  }
+}
+
 PGMap::~PGMap() {}
 
 }

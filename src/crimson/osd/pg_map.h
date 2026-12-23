@@ -180,6 +180,11 @@ public:
    */
   void pg_creation_canceled(spg_t pgid);
 
+  /**
+   * Drop the operations that wait for pgid, which nobody is creating.
+   */
+  void cancel_waiters(spg_t pgid);
+
   void remove_pg(spg_t pgid);
 
   pgs_t& get_pgs() { return pgs; }
