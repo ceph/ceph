@@ -1220,8 +1220,8 @@ private:
   using snap_mapper_entries_t = std::map<std::string, ceph::bufferlist>;
   /// Reads a snap mapper object, which may be the one of another PG, in
   /// chunks. 'f' is called with each chunk, and adds to the transaction what
-  /// is to be changed in this PG's collection. The transaction is committed
-  /// before the next chunk is read.
+  /// is to be changed in this PG's collection. The next chunk is read without
+  /// waiting for the commit, so a crash can lose the last few transactions.
   seastar::future<> rewrite_snap_mapper(
     crimson::os::BackendStore store,
     crimson::os::CollectionRef coll,

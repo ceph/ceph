@@ -16,6 +16,7 @@
 #include <fmt/ostream.h>
 #include <fmt/ranges.h>
 
+#include <seastar/core/when_all.hh>
 #include <seastar/util/defer.hh>
 
 #include "include/utime_fmt.h"
@@ -2896,6 +2897,15 @@ seastar::future<> PG::rewrite_snap_mapper(
   using omap_iter_seek_t = ObjectStore::omap_iter_seek_t;
   constexpr std::size_t max_entries = 512;
   constexpr std::size_t max_bytes = 256 << 10;
+  constexpr std::size_t max_group = 16;
+
+  // The PG serves no I/O until this is done, and the OSD holds back client
+  // requests with a newer map for all PGs. So do not wait for each commit:
+  // submit the transactions in groups, each while the next group is read. A
+  // group is read before it is submitted, as BlueStore makes a read wait for
+  // the commits of all changes to the object.
+  std::vector<ceph::os::Transaction> group;
+  seastar::future<> committed = seastar::now();
 
   std::string last_key;
   for (bool more = true; more;) {
@@ -2928,18 +2938,26 @@ seastar::future<> PG::rewrite_snap_mapper(
       }),
       crimson::ct_error::assert_all("snap-mapper omap_iterate error"));
     more = ret == omap_iter_ret_t::STOP;
-    if (entries.empty()) {
-      break;
+    if (!entries.empty()) {
+      last_key = entries.rbegin()->first;
+      ceph::os::Transaction t;
+      f(entries, t);
+      if (!t.empty()) {
+        group.push_back(std::move(t));
+      }
     }
-    last_key = entries.rbegin()->first;
-
-    ceph::os::Transaction t;
-    f(entries, t);
-    if (!t.empty()) {
-      co_await crimson::os::with_store_do_transaction(
-        shard_services.get_store(store_index), coll_ref, std::move(t));
+    if (group.size() == max_group || !more) {
+      co_await std::move(committed);
+      std::vector<seastar::future<>> commits;
+      for (auto &t : group) {
+        commits.push_back(crimson::os::with_store_do_transaction(
+          shard_services.get_store(store_index), coll_ref, std::move(t)));
+      }
+      group.clear();
+      committed = seastar::when_all_succeed(commits.begin(), commits.end());
     }
   }
+  co_await std::move(committed);
 }
 
 seastar::future<> PG::split_snap_mapper(const std::set<spg_t> &children)
@@ -2947,7 +2965,7 @@ seastar::future<> PG::split_snap_mapper(const std::set<spg_t> &children)
   LOG_PREFIX(PG::split_snap_mapper);
   const auto cid = coll_ref->get_cid();
   const auto snapmapper_oid = pgid.make_snapmapper_oid();
-  std::size_t moved = 0, stale = 0, malformed = 0;
+  std::size_t moved = 0, malformed = 0;
   co_await rewrite_snap_mapper(
     shard_services.get_store(store_index), coll_ref, snapmapper_oid,
     [&](snap_mapper_entries_t &entries, ceph::os::Transaction &t) {
@@ -2963,17 +2981,14 @@ seastar::future<> PG::split_snap_mapper(const std::set<spg_t> &children)
           get_pgpool().info.raw_pg_to_pg(
             pg_t(clone->get_hash(), pgid.pool())),
           pgid.shard);
-        if (owner == pgid) {
+        // Neither ours nor a child's: left behind when an earlier version
+        // split this PG. A merge with the PG that has the clone needs it.
+        if (!children.contains(owner)) {
           continue;
         }
         to_remove.insert(key);
-        if (children.contains(owner)) {
-          to_children[owner].emplace(key, std::move(value));
-          ++moved;
-        } else {
-          // left behind when an earlier version split this PG
-          ++stale;
-        }
+        to_children[owner].emplace(key, std::move(value));
+        ++moved;
       }
       for (const auto &[child, child_entries] : to_children) {
         t.omap_setkeys(cid, child.make_snapmapper_oid(), child_entries);
@@ -2985,8 +3000,8 @@ seastar::future<> PG::split_snap_mapper(const std::set<spg_t> &children)
   if (malformed > 0) {
     WARNDPP("ignored {} malformed snap mapper entries", *this, malformed);
   }
-  DEBUGDPP("moved {} snap mapper entries to {} children, removed {} stale",
-           *this, moved, children.size(), stale);
+  DEBUGDPP("moved {} snap mapper entries to {} children",
+           *this, moved, children.size());
 }
 
 seastar::future<> PG::merge_snap_mappers(
