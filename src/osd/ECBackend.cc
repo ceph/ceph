@@ -1144,6 +1144,17 @@ void ECBackend::submit_transaction(
   rmw_pipeline.start_rmw(std::move(op));
 }
 
+bool ECBackend::check_rmw_reads(
+  PGTransaction &t,
+  const object_info_t &new_oi,
+  std::function<void(int)> &&on_checked)
+{
+  return rmw_pipeline.check_reads(
+    get_write_plan(sinfo, t, read_pipeline, rmw_pipeline,
+                   get_parent()->get_dpp(), &new_oi),
+    std::move(on_checked));
+}
+
 int ECBackend::objects_read_sync(
   const hobject_t &hoid,
   uint64_t object_size,

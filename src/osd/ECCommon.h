@@ -23,6 +23,7 @@
 #include <fmt/ostream.h>
 #endif
 
+#include "common/ceph_time.h"
 #include "common/sharedptr_registry.hpp"
 #include "erasure-code/ErasureCodeInterface.h"
 #include "ECUtil.h"
@@ -825,6 +826,55 @@ struct ECCommon {
     // https://tracker.ceph.com/issues/73891
     bool first_write_in_interval = false;
 
+    /* Read errors
+     *
+     * A write that has to read first already has its version when it reads,
+     * and later writes build on it. If too few shards can be read, it can
+     * neither be done nor fail. No shard has seen it yet, so read_failed()
+     * asks for a new interval: on_change() drops the write and all that are
+     * queued behind it, and the clients' ops are executed again.
+     *
+     * The op would only fail again. So for some time after an error the
+     * primary checks each write before it gets a version: it reads what the
+     * write needs (check_reads()), and if that fails, so does the op, with
+     * nothing but an error entry in the log.
+     *
+     * The check is for all objects of the PG, not only for those that had an
+     * error. Bad objects seldom come alone, and each one that is not known
+     * yet would cost a new interval, which stops all I/O of the PG.
+     *
+     * It is limited in time (osd_ec_rmw_read_check_period) because it is not
+     * free: such a write reads twice, and has its object for itself
+     * meanwhile. The time starts with the first write after the new interval,
+     * and again with every error that a check finds. So a PG has at most one
+     * new interval per period, however many of its objects are bad. The
+     * exceptions are a shard that fails between the check and the write, a
+     * write of the OSD itself, which nothing checks, and a new primary, which
+     * does not know of the errors.
+     */
+    /// max() until the first write after a new interval that this asked for
+    ceph::coarse_mono_time check_reads_until;
+    // Set by read_failed(): the writes of this interval are lost, so there
+    // is nothing to check, and no reason to ask for a new interval again.
+    bool new_interval_requested = false;
+
+    void start_checking_reads();
+
+    /// Must a write be checked before it gets a version? It then needs an
+    /// exclusive lock: a check does not see the writes that are in flight.
+    bool reads_must_be_checked() const {
+      return !new_interval_requested &&
+        ceph::coarse_mono_clock::now() < check_reads_until;
+    }
+
+    /// Read what the writes of the plan have to read first, and drop the
+    /// data. on_checked gets 0 or a negative error, as other reads do: in
+    /// the order of the calls, after this returned, and never if the
+    /// interval changes before.
+    /// @return false if they do not read; on_checked is then not called
+    bool check_reads(const ECTransaction::WritePlan &plan,
+                     std::function<void(int)> &&on_checked);
+
     RMWPipeline(CephContext *cct,
                 ceph::ErasureCodeInterfaceRef ec_impl,
                 const ECUtil::stripe_info_t &sinfo,
@@ -1023,12 +1073,15 @@ struct ECCommon {
       ObjectContextRef &obc_map
     );
 
+  /// new_oi: the object_info of its object after t, if the object's context
+  /// does not have it yet
   static ECTransaction::WritePlan get_write_plan(
     const ECUtil::stripe_info_t &sinfo,
     PGTransaction &t,
     ECCommon::ReadPipeline &read_pipeline,
     ECCommon::RMWPipeline &rmw_pipeline,
-    DoutPrefixProvider *dpp);
+    DoutPrefixProvider *dpp,
+    const object_info_t *new_oi = nullptr);
 };
 
 struct RecoveryMessages {

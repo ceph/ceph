@@ -1873,7 +1873,10 @@ bool PrimaryLogPG::get_rw_locks(bool write_ordered, OpContext *ctx)
    * this (read or write) if we get the first we will be guaranteed
    * to get the second.
    */
-  if (write_ordered && ctx->op->may_read()) {
+  if (write_ordered && pgbackend->rmw_reads_must_be_checked()) {
+    // check_rmw_reads() must not run while the object has writes in flight
+    ctx->lock_type = RWState::RWEXCL;
+  } else if (write_ordered && ctx->op->may_read()) {
     // In EC, reads can overtake writes unless the RWEXCL lock is held
     if (ctx->op->may_read_data() ||
         (pool.info.is_erasure() && ctx->op->may_read_data_for_ec())) {
@@ -4679,11 +4682,34 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
     });
 }
 
+SnapContext PrimaryLogPG::get_write_snapc(const MOSDOp &m)
+{
+  if (!(m.has_flag(CEPH_OSD_FLAG_ENFORCE_SNAPC)) &&
+      // MAP_SNAP_CLONE is a snapset-mirroring copy (which can only be pool migration
+      // on this path) that must keep the source object's snapset.seq. Using pool.snapc
+      // lets make_writeable fast-forward it to the pool's seq and lose intervening snaps.
+      // E.g. object seq 3, pool seq 10: seq would jump to 10 and snaps 4-9 then have no clone,
+      // so they're lost.
+      !(m.has_flag(CEPH_OSD_FLAG_MAP_SNAP_CLONE)) &&
+      pool.pool_snaps_mode) {
+    // use pool's snapc
+    return pool.snapc;
+  }
+  // client specified snapc
+  SnapContext snapc(m.get_snap_seq(), m.get_snaps());
+  filter_snapc(snapc.snaps);
+  return snapc;
+}
+
 void PrimaryLogPG::execute_ctx(OpContext *ctx)
 {
   FUNCTRACE(cct);
   dout(10) << __func__ << " " << ctx << dendl;
-  ctx->reset_obs(ctx->obc);
+  // the op has waited for check_rmw_reads() and goes on after its ops
+  const bool ops_done = ctx->rmw_check.has_value();
+  if (!ops_done) {
+    ctx->reset_obs(ctx->obc);
+  }
   ctx->update_log_only = false; // reset in case finish_copyfrom() is re-running execute_ctx
   OpRequestRef op = ctx->op;
   auto m = op->get_req<MOSDOp>();
@@ -4692,26 +4718,56 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
 
   // this method must be idempotent since we may call it several times
   // before we finally apply the resulting transaction.
-  ctx->op_t.reset(new PGTransaction);
+  if (!ops_done) {
+    ctx->op_t.reset(new PGTransaction);
+  }
 
-  if (op->may_write() || op->may_cache()) {
-    // snap
-    if (!(m->has_flag(CEPH_OSD_FLAG_ENFORCE_SNAPC)) &&
-	// MAP_SNAP_CLONE is a snapset-mirroring copy (which can only be pool migration
-	// on this path) that must keep the source object's snapset.seq. Using pool.snapc
-	// lets make_writeable fast-forward it to the pool's seq and lose intervening snaps.
-	// E.g. object seq 3, pool seq 10: seq would jump to 10 and snaps 4-9 then have no clone,
-	// so they're lost.
-	!(m->has_flag(CEPH_OSD_FLAG_MAP_SNAP_CLONE)) &&
-	pool.pool_snaps_mode) {
-      // use pool's snapc
-      ctx->snapc = pool.snapc;
-    } else {
-      // client specified snapc
-      ctx->snapc.seq = m->get_snap_seq();
-      ctx->snapc.snaps = m->get_snaps();
-      filter_snapc(ctx->snapc.snaps);
+  if (ops_done) {
+    const hobject_t head = soid.get_head();
+    if (is_unreadable_object(head) || is_degraded_or_backfilling_object(head)) {
+      // A repair has found a bad copy while the op waited. Recovery does not
+      // expect new writes of the object, so start again and wait for it. The
+      // ops that came after the repair wait for it already: start them again
+      // too, behind this one and those that wait for its lock.
+      dout(10) << __func__ << ": " << soid << " is missing on a shard now"
+	       << dendl;
+      for (auto waiting : {&waiting_for_degraded_object,
+			   &waiting_for_unreadable_object}) {
+	if (auto p = waiting->find(head); p != waiting->end()) {
+	  requeue_ops(p->second, OpWaitingList::DEGRADED_OBJECT);
+	  waiting->erase(p);
+	}
+      }
+      close_op_ctx(ctx);
+      requeue_op(op, OpWaitingList::IN_PROGRESS);
+      return;
     }
+    if (m_scrubber->write_blocked_by_scrub(head)) {
+      // The scrub started while the op waited. Nothing has changed yet, so
+      // start again after it, before the ops that waited for this one.
+      dout(20) << __func__ << ": waiting for scrub" << dendl;
+      close_op_ctx(ctx);
+      waiting_for_scrub.push_front(op);
+      op->mark_delayed("waiting for scrub");
+      return;
+    }
+    const SnapContext snapc = get_write_snapc(*m);
+    if (obc->obs.oi.version != ctx->rmw_check->obj_version ||
+	snapc.seq != ctx->snapc.seq || snapc.snaps != ctx->snapc.snaps) {
+      // What the ops have prepared is out of date, so start again, before the
+      // ops that waited for this one. The lock of the object does not keep out
+      // handle_watch_timeout(), but new watchers. So their number falls each
+      // time, and this comes to an end.
+      dout(10) << __func__ << ": " << soid << " or its snaps have changed: "
+	       << ctx->rmw_check->obj_version << " " << ctx->snapc << " -> "
+	       << obc->obs.oi.version << " " << snapc << dendl;
+      close_op_ctx(ctx);
+      requeue_op(op, OpWaitingList::IN_PROGRESS);
+      return;
+    }
+  } else if (op->may_write() || op->may_cache()) {
+    // snap
+    ctx->snapc = get_write_snapc(*m);
     if ((m->has_flag(CEPH_OSD_FLAG_ORDERSNAP)) &&
 	ctx->snapc.seq < obc->ssc->snapset.seq) {
       dout(10) << " ORDERSNAP flag set and snapc seq " << ctx->snapc.seq
@@ -9644,7 +9700,20 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
   }
 
   // prepare the actual mutation
-  int result = do_osd_ops(ctx, *ctx->ops);
+  int result;
+  if (ctx->rmw_check) {
+    result = ctx->rmw_check->ops_result;
+    if (const int r = ctx->rmw_check->result.value(); r < 0) {
+      result = r;
+      // the ops themselves have worked, but the client must not take that for
+      // an answer
+      for (auto &osd_op : *ctx->ops) {
+	osd_op.outdata.clear();
+      }
+    }
+  } else {
+    result = do_osd_ops(ctx, *ctx->ops);
+  }
   if (ctx->op->may_write() || ctx->op->may_cache()) {
     // an EC CALL can yield in do_osd_ops, so take the version after it
     ctx->at_version = get_next_version();
@@ -9691,6 +9760,10 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
     }
   }
 
+  if (!ctx->rmw_check && check_rmw_reads(ctx, result)) {
+    return -EINPROGRESS;
+  }
+
   const hobject_t& soid = ctx->obs->oi.soid;
   // clone, if necessary
   if (soid.snap == CEPH_NOSNAP)
@@ -9712,6 +9785,39 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
   finish_ctx(ctx, log_op_type, result);
 
   return result;
+}
+
+bool PrimaryLogPG::check_rmw_reads(OpContext *ctx, int ops_result)
+{
+  // An op that got its lock before the error is not checked.
+  if (ctx->lock_type != RWState::RWEXCL ||
+      !pgbackend->rmw_reads_must_be_checked()) {
+    return false;
+  }
+  ctx->op_t->add_obc(ctx->obc);
+  if (!pgbackend->check_rmw_reads(
+        *ctx->op_t, ctx->new_obs.oi,
+        [this, ctx](int r) {
+          ctx->rmw_check->result = r;
+          ctx->finish_read(this);
+        })) {
+    return false;
+  }
+  dout(10) << __func__ << " " << ctx << " waits" << dendl;
+  ctx->rmw_check = OpContext::RMWCheck{
+    ops_result, ctx->obc->obs.oi.version, std::nullopt};
+  ctx->inflightreads = 1;
+  in_progress_async_reads.emplace_back(ctx->op, ctx);
+  return true;
+}
+
+void PrimaryLogPG::request_new_interval()
+{
+  const auto want = recovery_state.get_acting_for_new_interval();
+  dout(10) << __func__ << ": pg_temp " << want << dendl;
+  osd->queue_want_pg_temp(info.pgid.pgid, want);
+  // OSD::dequeue_peering_evt() sends it
+  queue_null(get_osdmap_epoch(), get_osdmap_epoch());
 }
 
 void PrimaryLogPG::finish_ctx(OpContext *ctx, int log_op_type, int result)

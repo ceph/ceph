@@ -1067,20 +1067,66 @@ void ECCommon::RMWPipeline::start_rmw(OpRef op) {
   extent_cache.execute(op->cache_ops);
 }
 
-/* Too few shards could be read to update the parity of oid. The ops waiting
- * for the read already have a version, and later ops build on them, so they
- * cannot be failed, and writing without the data would corrupt the object.
- * Leave them, and with them every later write of the PG, as if the read were
- * still in flight: on_change() drops them, and the clients' ops are redone in
- * the new interval, where the data may be readable.
+/* Too few shards could be read to update the parity of oid. Do not complete
+ * the read: writing without the data would corrupt the object. The ops that
+ * wait for it, and every later write of the PG, stay until on_change() drops
+ * them. See "Read errors" in the header.
  */
 void ECCommon::RMWPipeline::read_failed(const hobject_t &oid, int err) {
   get_parent()->clog_error() << get_info().pgid
-    << " writes are blocked until the next interval: error "
-    << cpp_strerror(err) << " reading " << oid << " to update its parity";
-  derr << __func__ << " writes are blocked until the next interval: error "
-       << cpp_strerror(err) << " reading " << oid << " to update its parity"
-       << dendl;
+    << " needs a new interval: error " << cpp_strerror(err)
+    << " reading " << oid << " to update its parity";
+  derr << __func__ << " needs a new interval: error " << cpp_strerror(err)
+       << " reading " << oid << " to update its parity" << dendl;
+  start_checking_reads();
+  if (!new_interval_requested) {
+    new_interval_requested = true;
+    get_parent()->request_new_interval();
+  }
+}
+
+void ECCommon::RMWPipeline::start_checking_reads() {
+  check_reads_until = ceph::coarse_mono_clock::now() +
+    cct->_conf.get_val<std::chrono::seconds>("osd_ec_rmw_read_check_period");
+}
+
+bool ECCommon::RMWPipeline::check_reads(
+    const ECTransaction::WritePlan &plan,
+    std::function<void(int)> &&on_checked) {
+  if (check_reads_until == ceph::coarse_mono_time::max()) {
+    start_checking_reads();
+  }
+  map<hobject_t, read_request_t> reads;
+  for (auto &&obj_plan: plan.plans) {
+    if (obj_plan.to_read && !obj_plan.to_read->empty()) {
+      reads.emplace(
+        obj_plan.hoid,
+        read_request_t(
+          *obj_plan.to_read, WantAttrs::No, WantOmapHeader::No,
+          WantOmapKeys::No, "", 0, obj_plan.orig_size));
+    }
+  }
+  if (reads.empty()) {
+    return false;
+  }
+  dout(10) << __func__ << " " << reads << dendl;
+  objects_read_async_no_cache(
+    std::move(reads),
+    [this, on_checked = std::move(on_checked)](ec_extents_t &&results) {
+      int r = 0;
+      for (auto &&[oid, result]: results) {
+        if (result.err) {
+          dout(5) << "check_reads: error " << cpp_strerror(result.err)
+                  << " reading " << oid << dendl;
+          r = result.err;
+        }
+      }
+      if (r) {
+        start_checking_reads();
+      }
+      on_checked(r);
+    });
+  return true;
 }
 
 void ECCommon::RMWPipeline::cache_ready(Op &op) {
@@ -1372,6 +1418,12 @@ void ECCommon::RMWPipeline::on_change() {
   waiting_commit.clear();
   next_write_all_shards = false;
   first_write_in_interval = true;
+  if (new_interval_requested) {
+    new_interval_requested = false;
+    // The next write starts the time. If peering took longer than that, the
+    // PG would otherwise end up here again and again.
+    check_reads_until = ceph::coarse_mono_time::max();
+  }
 }
 
 void ECCommon::RMWPipeline::on_change2() {
@@ -2128,7 +2180,8 @@ ECTransaction::WritePlan ECCommon::get_write_plan(
   PGTransaction &t,
   ECCommon::ReadPipeline &read_pipeline,
   ECCommon::RMWPipeline &rmw_pipeline,
-  DoutPrefixProvider *dpp) {
+  DoutPrefixProvider *dpp,
+  const object_info_t *new_oi) {
   ECTransaction::WritePlan plans;
   auto obc_map = t.obc_map;
   t.safe_create_traverse(
@@ -2138,7 +2191,7 @@ ECTransaction::WritePlan ECCommon::get_write_plan(
       object_info_t oi(oid);
       if (auto obc_iter = obc_map.find(oid); obc_iter != obc_map.end()) {
         obc = obc_iter->second;
-        oi = obc->obs.oi;
+        oi = new_oi && new_oi->soid == oid ? *new_oi : obc->obs.oi;
       } else {
         // PGTransaction::remove() of an object that a temp object was renamed
         // to removes the temp object, which has no obc here.

@@ -166,6 +166,8 @@ struct ECListener {
   virtual const PGLog &get_log() const = 0;
   virtual PerfCounters &get_perf_logger() = 0;
   virtual OstreamTemp clog_error() = 0;
+  /// Ask the monitors for a new interval of this PG, with the same primary.
+  virtual void request_new_interval() = 0;
   virtual DoutPrefixProvider *get_dpp() = 0;
   // XXX
   virtual void apply_stats(

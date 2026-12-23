@@ -660,6 +660,8 @@ public:
   OstreamTemp clog_error() override { return osd->clog->error(); }
   OstreamTemp clog_warn() override { return osd->clog->warn(); }
 
+  void request_new_interval() override;
+
   /**
    * a scrub-map arrived from a replica
    */
@@ -787,6 +789,13 @@ public:
     std::list<std::pair<boost::tuple<uint64_t, uint64_t, unsigned>,
 	      std::pair<ceph::buffer::list*, Context*> > > pending_async_reads;
     int inflightreads;
+    /// Set once the op waits for check_rmw_reads()
+    struct RMWCheck {
+      int ops_result;            ///< what do_osd_ops() returned before that
+      eversion_t obj_version;    ///< the version of the object then
+      std::optional<int> result; ///< of the check, once it is done
+    };
+    std::optional<RMWCheck> rmw_check;
     friend struct OnReadComplete;
     void start_async_reads(PrimaryLogPG *pg);
     void finish_read(PrimaryLogPG *pg);
@@ -963,6 +972,21 @@ protected:
    * @return true on success, false if we are queued
    */
   bool get_rw_locks(bool write_ordered, OpContext *ctx);
+
+  /**
+   * After a read error on an EC pool: check that the op can read what it has
+   * to read before it writes, as long as it can still fail.
+   * @see ECCommon::RMWPipeline
+   *
+   * The op then goes on in execute_ctx() and prepare_transaction() after its
+   * ops, which are not executed again: they have added to delta_stats, to
+   * the output and to other things that nothing resets.
+   *
+   * @param ops_result [in] what do_osd_ops() returned
+   * @return true if the op waits for the check
+   */
+  bool check_rmw_reads(OpContext *ctx, int ops_result);
+  SnapContext get_write_snapc(const MOSDOp &m);
 
   /**
    * Cleans up OpContext

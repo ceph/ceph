@@ -268,6 +268,20 @@ public:
     }
   }
 
+  bool rmw_reads_must_be_checked() const override
+  {
+    return is_optimized() && optimized.rmw_reads_must_be_checked();
+  }
+
+  bool check_rmw_reads(
+    PGTransaction &t,
+    const object_info_t &new_oi,
+    std::function<void(int)> &&on_checked) override
+  {
+    return is_optimized() &&
+      optimized.check_rmw_reads(t, new_oi, std::move(on_checked));
+  }
+
   int objects_read_sync(const hobject_t &hoid, uint64_t off, uint64_t len,
                         uint32_t op_flags, ceph::buffer::list *bl, uint64_t object_size,
                         std::optional<CoroHandles> coro) override

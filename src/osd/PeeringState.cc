@@ -1517,6 +1517,14 @@ bool PeeringState::adjust_need_up_thru(const OSDMapRef osdmap)
   return false;
 }
 
+vector<int> PeeringState::get_acting_for_new_interval() const
+{
+  ceph_assert(is_primary() && pool.info.is_erasure());
+  vector<int> want(pool.info.size, CRUSH_ITEM_NONE);
+  want[pg_whoami.shard.id] = pg_whoami.osd;
+  return want;
+}
+
 PastIntervals::PriorSet PeeringState::build_prior()
 {
   if (1) {
