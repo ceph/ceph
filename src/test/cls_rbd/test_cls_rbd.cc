@@ -92,6 +92,49 @@ static bool is_sparse_read_supported(librados::IoCtx &ioctx,
           outbl.contents_equal(expected_outbl));
 }
 
+// Whether a sparse read on an EC pool can be served by a shard as a direct
+// read. The client sends direct reads only with balanced (or localized)
+// reads, and never to a crimson pool. Otherwise the primary serves every
+// read, and an EC sparse read always gets the whole range as one extent.
+static bool ec_direct_reads_possible(librados::Rados &rados) {
+  if (is_crimson_cluster()) {
+    return false;
+  }
+  std::string policy;
+  if (rados.conf_get("rados_replica_read_policy", policy) < 0) {
+    return true;
+  }
+  return policy == "balance" || policy == "localize";
+}
+
+// Expect the extents sparse_m holding sparse_bl if sparse reads are supported,
+// else the whole object as one extent, holes zero-filled.
+//
+// If either_answer, accept either of the two, each exact. Both are correct
+// sparse read results: librados lets a sparse read return a zero-filled range
+// as data. An EC pool gets either one, depending on the OSD that serves the
+// read. A shard serving a direct read returns the extents from fiemap. The
+// primary serving a normal read turns the sparse read into a plain read and
+// returns the whole range. A shard refuses a direct read with -EAGAIN until it
+// knows that the object's last write committed, and the client then sends the
+// read to the primary, so one probe cannot tell which answer a later read
+// gets.
+static void check_sparse_read(librados::IoCtx &ioctx, const std::string &oid,
+                              uint64_t len, bool sparse_read_supported,
+                              bool either_answer,
+                              const std::map<uint64_t, uint64_t> &sparse_m,
+                              const bufferlist &sparse_bl,
+                              const bufferlist &whole_bl) {
+  std::map<uint64_t, uint64_t> whole_m = {{0, whole_bl.length()}};
+  std::map<uint64_t, uint64_t> m;
+  bufferlist bl;
+  int r = ioctx.sparse_read(oid, m, bl, len, 0);
+  bool sparse = either_answer ? m != whole_m : sparse_read_supported;
+  ASSERT_EQ(sparse ? sparse_m : whole_m, m);
+  ASSERT_EQ((int)m.size(), r);
+  ASSERT_TRUE(bl.contents_equal(sparse ? sparse_bl : whole_bl));
+}
+
 class TestClsRbd : public ceph::test::ClsTestFixture {
   // Inherits: rados, ioctx, pool_name, pool_type, SetUp(), TearDown()
 public:
@@ -199,18 +242,14 @@ TEST_P(TestClsRbd, sparse_copyup)
   ASSERT_EQ((int)expected_outbl.length(),
             ioctx.read(oid, outbl, expected_outbl.length() + 1, 0));
   ASSERT_TRUE(outbl.contents_equal(expected_outbl));
-  std::map<uint64_t, uint64_t> expected_m;
-  if (sparse_read_supported) {
-    expected_m = m;
-    expected_outbl = inbl;
-  } else {
-    expected_m = {{0, expected_outbl.length()}};
-  }
-  m.clear();
-  outbl.clear();
-  ASSERT_EQ((int)expected_m.size(), ioctx.sparse_read(oid, m, outbl, 65536, 0));
-  ASSERT_EQ(m, expected_m);
-  ASSERT_TRUE(outbl.contents_equal(expected_outbl));
+  // a replicated pool, and an EC pool with no direct reads, always give the
+  // answer of the probe
+  bool either_answer = pool_type != PoolType::REPLICATED &&
+                       ec_direct_reads_possible(rados);
+  ASSERT_NO_FATAL_FAILURE(check_sparse_read(ioctx, oid, 65536,
+                                            sparse_read_supported,
+                                            either_answer,
+                                            m, inbl, expected_outbl));
 
   // now send different data, but with a preexisting object
   bufferlist inbl2;
@@ -219,11 +258,10 @@ TEST_P(TestClsRbd, sparse_copyup)
   // should still succeed
   ASSERT_EQ(0, sparse_copyup(&ioctx, oid, {{0, 1024}}, inbl2));
   // but contents should not have changed
-  m.clear();
-  outbl.clear();
-  ASSERT_EQ((int)expected_m.size(), ioctx.sparse_read(oid, m, outbl, 65536, 0));
-  ASSERT_EQ(m, expected_m);
-  ASSERT_TRUE(outbl.contents_equal(expected_outbl));
+  ASSERT_NO_FATAL_FAILURE(check_sparse_read(ioctx, oid, 65536,
+                                            sparse_read_supported,
+                                            either_answer,
+                                            m, inbl, expected_outbl));
 
   ASSERT_EQ(0, ioctx.remove(oid));
 }
@@ -3362,35 +3400,31 @@ TEST_P(TestClsRbd, sparsify)
             ioctx.read(oid, outbl, inbl.length(), 0));
   outbl.append(std::string(4096, '\0'));
   ASSERT_TRUE(outbl.contents_equal(expected_outbl));
-  if (sparse_read_supported) {
-    expected_m = {{4096 * 1, 4096}, {4096 * 3, 4096}};
-    expected_outbl.clear();
-    expected_outbl.append(std::string(4096, '1'));
-    expected_outbl.append(std::string(4096, '2'));
-  } else {
-    expected_m = {{0, 4 * 4096}};
-    expected_outbl.clear();
-    expected_outbl.append(std::string(4096, '\0'));
-    expected_outbl.append(std::string(4096, '1'));
-    expected_outbl.append(std::string(4096, '\0'));
-    expected_outbl.append(std::string(4096, '2'));
-  }
-  m.clear();
-  outbl.clear();
-  ASSERT_EQ((int)expected_m.size(),
-            ioctx.sparse_read(oid, m, outbl, inbl.length(), 0));
-  ASSERT_EQ(m, expected_m);
-  ASSERT_TRUE(outbl.contents_equal(expected_outbl));
+  std::map<uint64_t, uint64_t> sparse_m = {{4096 * 1, 4096}, {4096 * 3, 4096}};
+  bufferlist sparse_bl;
+  sparse_bl.append(std::string(4096, '1'));
+  sparse_bl.append(std::string(4096, '2'));
+  bufferlist whole_bl;
+  whole_bl.append(std::string(4096, '\0'));
+  whole_bl.append(std::string(4096, '1'));
+  whole_bl.append(std::string(4096, '\0'));
+  whole_bl.append(std::string(4096, '2'));
+  // a replicated pool, and an EC pool with no direct reads, always give the
+  // answer of the probe
+  bool either_answer = pool_type != PoolType::REPLICATED &&
+                       ec_direct_reads_possible(rados);
+  ASSERT_NO_FATAL_FAILURE(check_sparse_read(ioctx, oid, inbl.length(),
+                                            sparse_read_supported,
+                                            either_answer,
+                                            sparse_m, sparse_bl, whole_bl));
 
   // test it is the same after yet another sparsify
 
   ASSERT_EQ(0, sparsify(&ioctx, oid, 16, true));
-  m.clear();
-  outbl.clear();
-  ASSERT_EQ((int)expected_m.size(),
-            ioctx.sparse_read(oid, m, outbl, inbl.length(), 0));
-  ASSERT_EQ(m, expected_m);
-  ASSERT_TRUE(outbl.contents_equal(expected_outbl));
+  ASSERT_NO_FATAL_FAILURE(check_sparse_read(ioctx, oid, inbl.length(),
+                                            sparse_read_supported,
+                                            either_answer,
+                                            sparse_m, sparse_bl, whole_bl));
 
   ASSERT_EQ(0, ioctx.remove(oid));
 }
