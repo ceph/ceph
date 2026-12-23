@@ -847,7 +847,9 @@ ECTransaction::Generate::Generate(PGTransaction &t,
 
   if (size_change || clear_whiteout || first_write_in_interval) {
     all_shards_written();
-    first_write_in_interval = false;
+    if (entry) {
+      first_write_in_interval = false;
+    }
   } else {
     // All primary shards must always be written, regardless of the write plan.
     shards_written(sinfo.get_parity_shards());
