@@ -2834,6 +2834,20 @@ TEST_P(tm_multi_tier_device_test_t, evict)
   test_evict();
 }
 
+// Each cleaner only checks the space of its own tier
+TEST_P(tm_multi_tier_device_test_t, check_usage)
+{
+  run_async([this] {
+    {
+      auto t = create_transaction();
+      alloc_extent(t, get_laddr_hint(0), 4096);
+      submit_transaction(std::move(t));
+    }
+    check_mappings();
+    EXPECT_TRUE(check_usage());
+  });
+}
+
 TEST_P(tm_single_device_test_t, parallel_extent_read)
 {
   test_parallel_extent_read();
