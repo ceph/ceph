@@ -354,6 +354,11 @@ protected:
     up[offset] = pg_pool_t::pg_CRUSH_ITEM_NONE;
     ceph_assert(acting[offset] == osd);
     acting[offset] = pg_pool_t::pg_CRUSH_ITEM_NONE;
+    former_osd_down(osd);
+  }
+
+  // Helper - take OSD down that is no longer in the up/acting set
+  void former_osd_down(int osd) {
     up_acting.erase(remove(up_acting.begin(), up_acting.end(), osd), up_acting.end());
     // Mark the OSD down+out in the OSDMap
     OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
@@ -1098,6 +1103,51 @@ protected:
       PeeringState::PoolMigrationStoppedRevoked());
 
     get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
+  }
+
+  // Helper - no OSD of the acting set has a good copy of the object any more
+  hobject_t test_force_missing_on_acting(eversion_t v, const std::string &name)
+  {
+    dout(0) << "= test_force_missing_on_acting " << name << " " << v << " ="
+	    << dendl;
+    object_t oid(name);
+    hobject_t soid(oid, oid.name, 0, 1234, pool_id, "");
+    std::set<pg_shard_t> shards;
+    for (int shard = 0; shard < std::ssize(acting); ++shard) {
+      if (acting[shard] != pg_pool_t::pg_CRUSH_ITEM_NONE) {
+        shards.emplace(acting[shard], shard_id_t(shard));
+      }
+    }
+    get_ps(acting_primary)->force_object_missing(shards, soid, v);
+    return soid;
+  }
+
+  // Helper - none of the OSDs has a good copy of the object any more
+  hobject_t test_force_missing_everywhere(eversion_t v)
+  {
+    hobject_t soid = test_force_missing_on_acting(v, "foo");
+    // have_unfound() does not tell: here any set of OSDs is recoverable
+    EXPECT_TRUE(get_ps(acting_primary)->get_missing_loc().get_locations(
+      soid).empty());
+    return soid;
+  }
+
+  // Helper - an OSD outside of the acting set tells the primary that it has the
+  // PG. It has the same as the OSD of the acting set with this shard.
+  void test_event_notify_from_stray(pg_shard_t stray)
+  {
+    dout(0) << "= test_event_notify_from_stray " << stray << " =" << dendl;
+    PeeringState *copy = get_ps(acting[int(stray.shard)]);
+    const epoch_t e = osdmap->get_epoch();
+    const pg_shard_t to = get_listener(acting_primary)->pg_whoami;
+    deliver_peering_event(acting_primary, std::make_shared<PGPeeringEvent>(
+      e, e,
+      MNotifyRec(
+        spg_t(pg_t(0, pool_id), to.shard),
+        stray,
+        pg_notify_t(to.shard, stray.shard, e, e, copy->get_info(),
+                    PastIntervals(), copy->get_local_pg_features()),
+        CEPH_FEATURES_ALL)));
   }
 
   // Helper - the same OSD sends its log. It misses the given object.
@@ -2861,6 +2911,60 @@ TEST_F(PeeringStateTest, MissingAfterActivationMayBeOnDownOSD) {
   inc.fsid = osdmap->get_fsid();
   inc.new_lost[3] = osdmap->get_epoch();
   apply_incremental(inc);
+  EXPECT_TRUE(ps->all_unfound_are_queried_or_lost(osdmap));
+}
+
+// Once the PG is clean, it does not need the OSDs that had it before. An object
+// that gets unfound after that must not wait for them.
+TEST_F(PeeringStateTest, UnfoundAfterCleanIsNotOnFormerOSD) {
+  dout(0) << "== UnfoundAfterCleanIsNotOnFormerOSD ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t version = test_append_log_entry();
+  test_peering();
+  // Swap out OSD 1 for OSD 9, then OSD 1 goes down
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  former_osd_down(1);
+  test_peering();
+  verify_primary_active_recovering(acting_primary);
+  auto ps = get_ps(acting_primary);
+  EXPECT_FALSE(ps->all_unfound_are_queried_or_lost(osdmap));
+  // Now recover the object
+  test_begin_peer_recover(9, 1);
+  test_on_peer_recover(9, 1, version);
+  test_recover_got(9, version);
+  test_object_recovered();
+  test_event_all_replicas_recovered();
+  verify_primary_active_clean(acting_primary);
+
+  test_force_missing_everywhere(version);
+  EXPECT_TRUE(ps->all_unfound_are_queried_or_lost(osdmap));
+}
+
+// The same for an OSD that comes back when the PG is clean, and is told to
+// remove its copy.
+TEST_F(PeeringStateTest, UnfoundAfterCleanIsNotOnPurgedStray) {
+  dout(0) << "== UnfoundAfterCleanIsNotOnPurgedStray ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t version = test_append_log_entry();
+  test_peering();
+  verify_primary_active_clean(acting_primary);
+
+  const pg_shard_t stray(9, shard_id_t(1));
+  test_event_notify_from_stray(stray);
+  auto ps = get_ps(acting_primary);
+  EXPECT_FALSE(ps->has_peer_info(stray));
+  EXPECT_EQ(get_listener(acting_primary)->messages[stray.osd].size(), 1u);
+
+  test_force_missing_everywhere(version);
   EXPECT_TRUE(ps->all_unfound_are_queried_or_lost(osdmap));
 }
 

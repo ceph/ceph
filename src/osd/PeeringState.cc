@@ -304,6 +304,7 @@ void PeeringState::purge_strays()
     peer_missing.erase(*p);
     peer_info.erase(*p);
     infos_for_strays.erase(*p);
+    might_have_unfound.erase(*p);
     missing_loc.remove_stray_recovery_sources(*p);
     peer_purged.insert(*p);
     removed = true;
@@ -4294,6 +4295,9 @@ void PeeringState::try_mark_clean()
     info.history.last_epoch_clean = get_osdmap_epoch();
     info.history.last_interval_clean = info.history.same_interval_since;
     past_intervals.clear();
+    // or an object that gets unfound later would wait for OSDs that nobody
+    // is going to ask any more
+    might_have_unfound.clear();
     dirty_big_info = true;
     dirty_info = true;
   }
