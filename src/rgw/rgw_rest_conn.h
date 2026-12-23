@@ -153,6 +153,11 @@ struct ResolvedEndpoint {
   ResolvedEndpoint& operator=(const ResolvedEndpoint&) = delete;
 };
 
+// Mark connect_to (every IP if empty) down in 'seen' and in the endpoint's
+// current list.
+void mark_unconnectable(const ResolvedEndpoint& res_ep, const ResolvedIPsRef& seen,
+                        const std::string& connect_to);
+
 class RGWRESTConn
 {
   CephContext *cct;

@@ -136,11 +136,15 @@ TEST(RGWRESTConn, set_endpoint_unconnectable_with_unknown_ip)
   EXPECT_EQ("127.0.0.1:8000:127.0.0.1:8000", ep.get_connect_to());
 }
 
-TEST_F(RefreshTest, reresolves)
+TEST_F(RefreshTest, reresolves_and_keeps_ip_health)
 {
   auto conn = make_conn({EP1});
   const auto resolved_at_startup = only_endpoint(conn).last_resolved.load();
   ASSERT_FALSE(ceph::real_clock::is_zero(resolved_at_startup));
+
+  RGWEndpoint ep;
+  ASSERT_EQ(0, conn.get_endpoint(ep));
+  conn.set_endpoint_unconnectable(ep);
   const auto ips_at_startup = only_endpoint(conn).resolved_ips.load();
 
   refresh(conn);
@@ -149,6 +153,22 @@ TEST_F(RefreshTest, reresolves)
   auto ips = only_endpoint(conn).resolved_ips.load();
   EXPECT_NE(ips_at_startup, ips);
   ASSERT_EQ(1u, ips->size());
+  EXPECT_FALSE(ceph::real_clock::is_zero(ips->front().last_failure.load()));
+}
+
+TEST_F(RefreshTest, failure_on_replaced_list_reaches_current_one)
+{
+  auto conn = make_conn({EP1});
+  const auto& res_ep = only_endpoint(conn);
+  const auto seen = res_ep.resolved_ips.load();
+
+  refresh(conn);
+  ASSERT_NE(seen, res_ep.resolved_ips.load());
+
+  // as if a refresh landed between a failure report's load and its mark
+  mark_unconnectable(res_ep, seen, seen->front().connect_to);
+  EXPECT_FALSE(ceph::real_clock::is_zero(
+      res_ep.resolved_ips.load()->front().last_failure.load()));
 }
 
 TEST_F(RefreshTest, skipped_without_connect_to_resolved_ips)

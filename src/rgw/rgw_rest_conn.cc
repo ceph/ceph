@@ -40,6 +40,17 @@ static const ResolvedIP* find_ip(const ResolvedIPs& ips, const std::string& conn
   return nullptr;
 }
 
+static void carry_over_health(const ResolvedIPs& from, const ResolvedIPs& to)
+{
+  for (const auto& ip : to) {
+    if (const ResolvedIP* was = find_ip(from, ip.connect_to); was) {
+      const auto failed = was->last_failure.load();
+      auto cur = ip.last_failure.load();
+      while (failed > cur && !ip.last_failure.compare_exchange_weak(cur, failed)) {}
+    }
+  }
+}
+
 using IPAddresses = std::vector<boost::asio::ip::address>;
 
 static IPAddresses resolve_blocking(const std::string& host, boost::system::error_code& ec)
@@ -126,6 +137,7 @@ resolve_detached(const std::string& host, std::chrono::seconds timeout,
 static void store_resolved_ips(CephContext *cct, ResolvedEndpoint& res_ep,
                                const IPAddresses& addrs)
 {
+  auto prev = res_ep.resolved_ips.load();
   auto ips = std::make_shared<ResolvedIPs>();
   ips->reserve(addrs.size());
   for (const auto& addr : addrs) {
@@ -134,8 +146,11 @@ static void store_resolved_ips(CephContext *cct, ResolvedEndpoint& res_ep,
   }
   ldout(cct, 2) << "endpoint=" << res_ep.url << " resolved to "
                 << ips->size() << " IP addresses" << dendl;
+  carry_over_health(*prev, *ips);
   res_ep.resolved_ips.store(ips);
   res_ep.last_resolved.store(ceph::real_clock::now());
+  // again, for IPs marked on prev before the new list became visible
+  carry_over_health(*prev, *ips);
 }
 
 void RGWRESTConn::resolve_endpoints() {
@@ -191,6 +206,24 @@ void RGWRESTConn::resolve_endpoints() {
       ldout(cct, 0) << "WARNING: RGWRESTConn no IP addresses found for endpoint=" << ep_url
                     << (ec ? " err=" + ec.message() : "") << dendl;
     }
+  }
+}
+
+void mark_unconnectable(const ResolvedEndpoint& res_ep, const ResolvedIPsRef& seen,
+                        const std::string& connect_to)
+{
+  // Without a connect_to hint, blame the endpoint as a whole
+  auto mark_down = [&connect_to] (const ResolvedIPs& list) {
+    for (const auto& ip : list) {
+      if (connect_to.empty() || ip.connect_to == connect_to) {
+        ip.mark_down();
+      }
+    }
+  };
+  mark_down(*seen);
+  // a refresh may have published a new list after 'seen' was loaded
+  if (auto cur = res_ep.resolved_ips.load(); cur != seen) {
+    mark_down(*cur);
   }
 }
 
@@ -470,15 +503,7 @@ void RGWRESTConn::set_endpoint_unconnectable(const RGWEndpoint& endpoint)
   auto now = ceph::real_clock::now();
   res_ep->last_failure_time.store(now);
 
-  // Without a connect_to hint, blame the endpoint as a whole
-  auto mark_down = [&connect_to] (const ResolvedIPs& list) {
-    for (const auto& ip : list) {
-      if (connect_to.empty() || ip.connect_to == connect_to) {
-        ip.mark_down();
-      }
-    }
-  };
-  mark_down(*ips);
+  mark_unconnectable(*res_ep, ips, connect_to);
   ldout(cct, 10) << "set unconnectable: "
                  << (connect_to.empty() ? endpoint.get_url() : connect_to) << dendl;
 }
