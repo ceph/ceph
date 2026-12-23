@@ -674,6 +674,16 @@ BackfillState::BudgetBlocked::BudgetBlocked(my_context ctx)
 }
 
 boost::statechart::result
+BackfillState::BudgetBlocked::react(ObjectPushed evt)
+{
+  LOG_PREFIX(BackfillState::BudgetBlocked::react::ObjectPushed);
+  DEBUGDPP("BudgetBlocked::react() on ObjectPushed; evt.object={}",
+    pg(), evt.object);
+  backfill_state().progress_tracker->complete_to(evt.object, evt.stat, false);
+  return discard_event();
+}
+
+boost::statechart::result
 BackfillState::BudgetBlocked::react(SuspendBackfill evt)
 {
   LOG_PREFIX(BackfillState::BudgetBlocked::react::SuspendBackfill);
