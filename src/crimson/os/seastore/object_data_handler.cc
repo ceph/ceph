@@ -1335,9 +1335,7 @@ ObjectDataHandler::clone_ret ObjectDataHandler::clone_range(
     srcoff, len);
   // doesn't support inconsistent range clone yet
   ceph_assert(srcoff == destoff);
-  if (len == 0) {
-    return clone_iertr::now();
-  }
+  ceph_assert(len > 0);
   return with_objects_data(
     ctx,
     [ctx, this, srcoff, len](auto &object_data, auto &d_object_data)

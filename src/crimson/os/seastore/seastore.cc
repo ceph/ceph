@@ -3104,6 +3104,11 @@ SeaStore::Shard::_clone_range(
   LOG_PREFIX(SeaStore::_clone_range);
   DEBUGT("src_onode={}, dst_onode={}, src {}~{}, dst {}",
     *ctx.transaction, *src_onode, *dst_onode, srcoff, length, dstoff);
+  if (length == 0) {
+    // nothing to clone, but the destination has to exist afterwards
+    co_await _touch(ctx, *dst_onode);
+    co_return;
+  }
   const uint64_t src_object_size = src_onode->get_layout().size;
   if (uint64_t(srcoff) + length > src_object_size) {
     ERRORT("0x{:x}~0x{:x} is past the end of the source, size 0x{:x}, "

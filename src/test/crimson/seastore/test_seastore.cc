@@ -2346,6 +2346,40 @@ TEST_P(seastore_test_t, clone_range_with_delta_based_overwrite)
   });
 }
 
+// Without any data to clone, the destination is created like by a touch, and an
+// existing one is not changed.
+TEST_P(seastore_test_t, clone_range_empty)
+{
+  run_async([this] {
+    const auto data = make_pattern(0x8000, 'a');
+    const auto oid = make_oid(0);
+    const auto gen_oid = make_gen_oid(oid, 1);
+    const auto other_oid = make_oid(1);
+    for (auto &[o, len] : {std::make_pair(oid, 0x8000),
+                           std::make_pair(other_oid, 0x2000)}) {
+      CTransaction t;
+      t.write(coll_name, o, 0, len, to_bl(data.substr(0, len)));
+      do_transaction(std::move(t));
+    }
+    {
+      CTransaction t;
+      t.clone_range(coll_name, oid, gen_oid, 0x4000, 0, 0x4000);
+      t.clone_range(coll_name, oid, other_oid, 0x4000, 0, 0x4000);
+      do_transaction(std::move(t));
+    }
+    EXPECT_TRUE(object_exists(gen_oid));
+    check_contents(gen_oid, std::string());
+    check_contents(other_oid, data.substr(0, 0x2000));
+    {
+      CTransaction t;
+      t.clone_range(coll_name, oid, gen_oid, 0, 0x8000, 0);
+      do_transaction(std::move(t));
+    }
+    check_contents(gen_oid, data);
+    check_contents(oid, data);
+  });
+}
+
 // The destination of the clone_range() shares its extents with a clone,
 // which must keep its data.
 TEST_P(seastore_test_t, clone_range_onto_cloned_object)
