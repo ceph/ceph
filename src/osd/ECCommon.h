@@ -1130,9 +1130,9 @@ void ECCommon::ReadPipeline::filter_read_op(
   if (op.in_progress.empty()) {
     /* This case is odd.  filter_read_op gets called while processing
      * an OSDMap.  Normal, non-recovery reads only happen from acting
-     * set osds.  For this op to have had a read source go down and
-     * there not be an interval change, it must be part of a pull during
-     * log-based recovery.
+     * set osds and backfill targets.  For this op to have had a read source
+     * go down and there not be an interval change, it must be part of a pull
+     * during log-based recovery.
      *
      * This callback delays calling complete_read_op until later to avoid
      * dealing with recovery while handling an OSDMap.  We assign a

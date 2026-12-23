@@ -222,7 +222,9 @@ void ECCommon::ReadPipeline::get_all_avail_shards(
       }
     }
 
-    if (!for_recovery) {
+    // Once a shard has failed, every read may use a backfill target that has
+    // the object already: it gets all writes of the object, as acting shards do.
+    if (!for_recovery && !error_shards) {
       continue;
     }
 
@@ -259,6 +261,12 @@ void ECCommon::ReadPipeline::get_all_avail_shards(
                  << " last_backfill=" << info.last_backfill
                  << " is_missing=" << get_parent()->get_shard_missing(pg_shard).is_missing(hoid) << dendl;
       }
+    }
+
+    // Only recovery can use the other OSDs: one of them can go down without
+    // a new interval, and then filter_read_op() drops the read.
+    if (!for_recovery) {
+      continue;
     }
 
     auto miter = get_parent()->get_missing_loc_shards().find(hoid);
@@ -460,8 +468,8 @@ int ECCommon::ReadPipeline::get_remaining_shards(
     error_shards.insert(shard);
   }
 
-  /* fast-reads should already have scheduled reads to everything, so
-   * this function is irrelevant. */
+  /* Fast reads have already asked for all shards, but not for the copies of
+   * a shard on other OSDs. */
   const int r = get_min_avail_to_read_shards(
     hoid,
     for_recovery,
