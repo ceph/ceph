@@ -53,9 +53,15 @@ struct MsgAuthError : public std::runtime_error {
   }
 };
 
-struct TxHandlerError : public std::runtime_error {
+// OpenSSL failed, or the peer left us without a usable connection secret:
+// the connection cannot go on, but the process can
+struct CryptoError : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+struct TxHandlerError : public CryptoError {
   TxHandlerError(const char* what)
-    : std::runtime_error(std::string("tx handler error: ") + what) {}
+    : CryptoError(std::string("tx handler error: ") + what) {}
 };
 
 struct TxHandler {

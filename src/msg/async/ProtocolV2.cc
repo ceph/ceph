@@ -63,6 +63,9 @@ void ProtocolV2::run_continuation(CtRef continuation) {
   } catch (const ceph::crypto::onwire::MsgAuthError &e) {
     lderr(cct) << __func__ << " " << e.what() << dendl;
     _fault();
+  } catch (const ceph::crypto::onwire::CryptoError &e) {
+    lderr(cct) << __func__ << " " << e.what() << dendl;
+    _fault();
   } catch (const DecryptionError &) {
     lderr(cct) << __func__ << " failed to decrypt frame payload" << dendl;
   }
@@ -186,7 +189,7 @@ bool ProtocolV2::maybe_update_tx_key(uint64_t len) {
   tx_key_bytes += len;
   const auto bytes = kex_conf.key_update_bytes;
   const auto interval = kex_conf.key_update_interval;
-  // this runs for every frame: read the clock only if there is a time limit
+  // this runs for every frame: without a time limit, do not read the clock
   if (!(bytes && tx_key_bytes >= bytes) &&
       !(interval != interval.zero() &&
         ceph::coarse_mono_clock::now() - tx_key_stamp >= interval)) {
@@ -816,7 +819,7 @@ bool ProtocolV2::append_frame(F& frame) {
   ceph::bufferlist bl;
   try {
     bl = frame.get_buffer(tx_frame_asm);
-  } catch (ceph::crypto::onwire::TxHandlerError &e) {
+  } catch (const ceph::crypto::onwire::CryptoError &e) {
     ldout(cct, 1) << __func__ << " " << e.what() << dendl;
     return false;
   }
@@ -1092,7 +1095,7 @@ CtPtr ProtocolV2::write(std::string_view desc,
   ceph::bufferlist bl;
   try {
     bl = frame.get_buffer(tx_frame_asm);
-  } catch (ceph::crypto::onwire::TxHandlerError &e) {
+  } catch (const ceph::crypto::onwire::CryptoError &e) {
     ldout(cct, 1) << __func__ << " " << e.what() << dendl;
     return _fault();
   }
