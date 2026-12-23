@@ -3144,6 +3144,41 @@ TEST_P(seastore_test_t, ec_rollback_overwrites)
   });
 }
 
+// After an overwrite was undone, the object has several mappings that share one
+// extent. The first read of the whole object loads the extent in pieces.
+TEST_P(seastore_test_t, ec_rollback_then_cold_read)
+{
+  run_async([this] {
+    const auto data = make_pattern(0x8000, 'a');
+    const auto oid = make_oid(0);
+    {
+      CTransaction t;
+      t.write(coll_name, oid, 0, data.size(), to_bl(data));
+      do_transaction(std::move(t));
+    }
+    ec_overwrite(oid, 1, 0x1000, 0x1000, 'x');
+    {
+      CTransaction t;
+      const auto gen_oid = make_gen_oid(oid, 1);
+      t.clone_range(coll_name, gen_oid, oid, 0x1000, 0x1000, 0x1000);
+      t.remove(coll_name, gen_oid);
+      do_transaction(std::move(t));
+    }
+    restart();
+    coll = sharded_seastore->open_collection(coll_name).get();
+    ASSERT_TRUE(coll);
+    // memory that is freed here and used again must not have the right data
+    for (auto len : {0x1000, 0x6000, 0x8000}) {
+      std::vector<ceph::bufferptr> bufs;
+      for (int i = 0; i < 64; ++i) {
+        bufs.push_back(ceph::buffer::create_page_aligned(len));
+        memset(bufs.back().c_str(), 0xff, len);
+      }
+    }
+    check_contents(oid, data);
+  });
+}
+
 // The rollback object of an object with a locator key shares its extents,
 // and so do its clones.
 TEST_P(seastore_test_t, clones_of_object_with_locator_key)
