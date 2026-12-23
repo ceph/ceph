@@ -11931,6 +11931,76 @@ def test_encryption_sse_c_post_object_authenticated_request():
     body = _get_body(response)
     assert body == 'bar'
 
+def _post_object_with_fields(bucket_name, fields, conditions, body='bar'):
+    """POST foo.txt with the given form fields, which the signed policy
+    must cover with the given conditions"""
+    url = _get_post_url(bucket_name)
+    utc = pytz.utc
+    expires = datetime.datetime.now(utc) + datetime.timedelta(seconds=+6000)
+
+    policy_document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),\
+    "conditions": [\
+    {"bucket": bucket_name},\
+    ["starts-with", "$key", "foo"],\
+    {"acl": "private"},\
+    ["starts-with", "$Content-Type", "text/plain"],\
+    ["content-length-range", 0, 1024]\
+    ] + conditions\
+    }
+
+    json_policy_document = json.JSONEncoder().encode(policy_document)
+    bytes_json_policy_document = bytes(json_policy_document, 'utf-8')
+    policy = base64.b64encode(bytes_json_policy_document)
+    aws_secret_access_key = get_main_aws_secret_key()
+    aws_access_key_id = get_main_aws_access_key()
+
+    signature = base64.b64encode(hmac.new(bytes(aws_secret_access_key, 'utf-8'), policy, hashlib.sha1).digest())
+
+    payload = OrderedDict([ ("key" , "foo.txt"),("AWSAccessKeyId" , aws_access_key_id),\
+    ("acl" , "private"),("signature" , signature),("policy" , policy),\
+    ("Content-Type" , "text/plain")] + fields + [('file', (body))])
+
+    return requests.post(url, files=payload, verify=get_config_ssl_verify())
+
+@pytest.mark.encryption
+@pytest.mark.fails_on_dbstore
+def test_encryption_sse_c_post_object_field_case():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    key = bytes(range(32))
+    key_b64 = base64.b64encode(key).decode()
+    key_md5 = base64.b64encode(hashlib.md5(key).digest()).decode()
+
+    # form field names are case-insensitive: mixed case, upper case, and
+    # the -key-MD5 spelling of the SSE-C request headers
+    conditions = [\
+    ["starts-with", "$x-amz-server-side-encryption-customer-algorithm", ""], \
+    ["starts-with", "$x-amz-server-side-encryption-customer-key", ""], \
+    ["starts-with", "$x-amz-server-side-encryption-customer-key-md5", ""]]
+    fields = [\
+    ('X-Amz-Server-Side-Encryption-Customer-Algorithm', 'AES256'), \
+    ('X-AMZ-SERVER-SIDE-ENCRYPTION-CUSTOMER-KEY', key_b64), \
+    ('x-amz-server-side-encryption-customer-key-MD5', key_md5)]
+
+    r = _post_object_with_fields(bucket_name, fields, conditions)
+    assert r.status_code == 204
+
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key='foo.txt')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+
+    get_headers = {
+        'x-amz-server-side-encryption-customer-algorithm': 'AES256',
+        'x-amz-server-side-encryption-customer-key': key_b64,
+        'x-amz-server-side-encryption-customer-key-md5': key_md5
+    }
+    lf = (lambda **kwargs: kwargs['params']['headers'].update(get_headers))
+    client.meta.events.register('before-call.s3.GetObject', lf)
+    response = client.get_object(Bucket=bucket_name, Key='foo.txt')
+    body = _get_body(response)
+    assert body == 'bar'
+
 
 @pytest.mark.encryption
 @pytest.mark.fails_on_dbstore
@@ -12257,6 +12327,34 @@ def test_sse_kms_post_object_authenticated_request():
     assert r.status_code == 204
 
     response = client.get_object(Bucket=bucket_name, Key='foo.txt')
+    body = _get_body(response)
+    assert body == 'bar'
+
+@pytest.mark.encryption
+@pytest.mark.fails_on_dbstore
+def test_sse_kms_post_object_policy_requires_encryption_field_case():
+    kms_keyid = get_main_kms_keyid()
+    if kms_keyid is None:
+        pytest.skip('[s3 main] section missing kms_keyid')
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    # the policy requires aws:kms, and the form field names, which are
+    # case-insensitive, are not in lower case
+    conditions = [\
+    {"x-amz-server-side-encryption": "aws:kms"}, \
+    {"x-amz-server-side-encryption-aws-kms-key-id": kms_keyid}]
+    fields = [\
+    ('X-Amz-Server-Side-Encryption', 'aws:kms'), \
+    ('X-AMZ-SERVER-SIDE-ENCRYPTION-AWS-KMS-KEY-ID', kms_keyid)]
+
+    r = _post_object_with_fields(bucket_name, fields, conditions)
+    assert r.status_code == 204
+
+    response = client.get_object(Bucket=bucket_name, Key='foo.txt')
+    headers = response['ResponseMetadata']['HTTPHeaders']
+    assert headers.get('x-amz-server-side-encryption') == 'aws:kms'
+    assert headers.get('x-amz-server-side-encryption-aws-kms-key-id') == kms_keyid
     body = _get_body(response)
     assert body == 'bar'
 
@@ -15794,6 +15892,27 @@ def test_sse_s3_default_post_object_authenticated_request():
     assert body == 'bar'
 
 @pytest.mark.encryption
+@pytest.mark.sse_s3
+@pytest.mark.fails_on_dbstore
+def test_sse_s3_post_object_policy_requires_encryption_field_case():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    # the policy requires AES256, and the form field name, which is
+    # case-insensitive, is not in lower case
+    conditions = [{"x-amz-server-side-encryption": "AES256"}]
+    fields = [('X-Amz-Server-Side-Encryption', 'AES256')]
+
+    r = _post_object_with_fields(bucket_name, fields, conditions)
+    assert r.status_code == 204
+
+    response = client.get_object(Bucket=bucket_name, Key='foo.txt')
+    headers = response['ResponseMetadata']['HTTPHeaders']
+    assert headers.get('x-amz-server-side-encryption') == 'AES256'
+    body = _get_body(response)
+    assert body == 'bar'
+
+@pytest.mark.encryption
 @pytest.mark.bucket_encryption
 @pytest.mark.fails_on_dbstore
 def test_sse_kms_default_post_object_authenticated_request():
@@ -16404,6 +16523,24 @@ def test_post_object_upload_checksum():
     ('file', (test_payload)),])
 
     r = requests.post(url, files=payload, verify=get_config_ssl_verify())
+    assert r.status_code == 400
+
+@pytest.mark.checksum
+def test_post_object_upload_checksum_field_case():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    good = base64.b64encode(hashlib.sha256(b'bar').digest()).decode()
+    bad = base64.b64encode(hashlib.sha256(b'baz').digest()).decode()
+
+    # form field names are case-insensitive: the checksum field is verified,
+    # and needs no policy condition, in any case
+    r = _post_object_with_fields(bucket_name, [('X-Amz-Checksum-Sha256', good)], [])
+    assert r.status_code == 204
+    response = client.head_object(Bucket=bucket_name, Key='foo.txt', ChecksumMode='ENABLED')
+    assert response.get('ChecksumSHA256') == good
+
+    r = _post_object_with_fields(bucket_name, [('X-AMZ-CHECKSUM-SHA256', bad)], [])
     assert r.status_code == 400
 
 
