@@ -39,6 +39,7 @@
 
 #include "crimson/common/coroutine.h"
 #include "crimson/common/exception.h"
+#include "crimson/common/failsafe_full_ratio.h"
 #include "crimson/common/log.h"
 #include "crimson/net/Connection.h"
 #include "crimson/net/Messenger.h"
@@ -1135,16 +1136,74 @@ bool PG::try_reserve_recovery_space(
   bool pool_migration)
 {
   LOG_PREFIX(PG::try_reserve_recovery_space);
+  unreserve_recovery_space();
   if (local_conf()->osd_debug_skip_full_check_in_backfill_reservation) {
     return true;
   }
-  // TODO: count what this backfill and those that are already accepted will
-  // bring in, see OSDService::tentative_backfill_full()
   if (is_backfill_full()) {
     INFODPP("backfill reservation rejected: too full", *this);
     return false;
   }
+  if (pool_migration) {
+    // Its data arrives as writes, which add_backfilled_bytes() does not see.
+    // Crimson does not migrate pools yet.
+    return true;
+  }
+
+  // As OSDService::tentative_backfill_full() of classic: the osdmap does not
+  // show yet what this backfill and those that are accepted will bring in.
+  // It also has only the average of all shards of the store.
+  if (!num_objects) {
+    num_objects = get_info().stats.stats.sum.num_objects;
+  }
+  const auto expected = get_shard_num_bytes(primary_num_bytes, num_objects);
+  const auto present = get_shard_num_bytes(local_num_bytes, num_objects);
+  // the same ratio as in OSD::calc_full_state()
+  const auto osdmap = get_osdmap();
+  double max_ratio = std::max<double>(
+    osdmap->get_backfillfull_ratio(), osdmap->get_nearfull_ratio());
+  if (osdmap->get_nearfull_ratio() <= 0) {
+    max_ratio = std::max<double>(
+      crimson::common::get_failsafe_full_ratio(), osdmap->get_full_ratio());
+  }
+  auto& space = shard_services.get_store_space(get_store_index());
+  if (!backfill_reservation.try_reserve(space, expected, present, max_ratio)) {
+    INFODPP("backfill reservation rejected: too full for this backfill, "
+            "{} of {} bytes are here, {} bytes are reserved for others",
+            *this, present, expected, space.get_reserved());
+    return false;
+  }
+  DEBUGDPP("{} of {} bytes are here, now {} bytes are reserved",
+           *this, present, expected, space.get_reserved());
   return true;
+}
+
+int64_t PG::get_shard_num_bytes(int64_t num_bytes, int64_t num_objects) const
+{
+  const auto* sinfo = get_backend().get_stripe_info();
+  if (!sinfo) {
+    return num_bytes;
+  }
+  // As in classic, one more chunk for each object: it is not known how each
+  // of them is rounded up
+  return num_bytes / static_cast<int64_t>(sinfo->get_k()) +
+    static_cast<int64_t>(sinfo->get_chunk_size()) * num_objects;
+}
+
+void PG::add_backfilled_bytes(int64_t stored_bytes)
+{
+  if (!is_remote_backfilling() || !stored_bytes) {
+    return;
+  }
+  backfill_reservation.add_present(stored_bytes);
+  const auto* sinfo = get_backend().get_stripe_info();
+  const int64_t num_bytes = stored_bytes *
+    (sinfo ? static_cast<int64_t>(sinfo->get_k()) : 1);
+  peering_state.update_stats([num_bytes](auto&, auto& stats) {
+    auto& sum = stats.stats.sum;
+    sum.num_bytes = std::max<int64_t>(0, sum.num_bytes + num_bytes);
+    return false;
+  });
 }
 
 bool PG::waits_for_recovery(const hobject_t& soid, bool also_async) const

@@ -298,6 +298,16 @@ public:
     return seastar::make_ready_future<bool>(false);
   }
 
+  /// The space of each part of the store that fills up on its own: one
+  /// for each store shard, where shard i is the one with store index
+  /// i / (number of reactors) on reactor i % (number of reactors), or only
+  /// one if all PGs share the space.
+  virtual seastar::future<std::vector<store_statfs_t>> stat_by_shard() const {
+    return stat().then([](store_statfs_t st) {
+      return std::vector<store_statfs_t>{st};
+    });
+  }
+
   virtual seastar::future<> report_stats() { return seastar::now(); }
 
   virtual uuid_d get_fsid() const  = 0;

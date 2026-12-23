@@ -1159,6 +1159,22 @@ seastar::future<bool> SeaStore::is_any_shard_storage_full() const
     std::logical_or<bool>());
 }
 
+seastar::future<std::vector<store_statfs_t>> SeaStore::stat_by_shard() const
+{
+  ceph_assert(seastar::this_shard_id() == primary_core);
+  std::vector<store_statfs_t> ret;
+  for (uint32_t i = 0; i < store_shard_nums; ++i) {
+    const auto store_index = i / seastar::this_smp_shard_count();
+    auto st = co_await seastar::smp::submit_to(
+      i % seastar::this_smp_shard_count(),
+      [this, store_index] {
+        return shard_stores.local().mshard_stores.at(store_index)->stat();
+      });
+    ret.push_back(st);
+  }
+  co_return ret;
+}
+
 seastar::future<store_statfs_t> SeaStore::pool_statfs(int64_t pool_id) const
 {
   LOG_PREFIX(SeaStore::pool_statfs);

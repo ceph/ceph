@@ -803,7 +803,17 @@ public:
   bool try_reserve_recovery_space(
     int64_t primary_num_bytes, int64_t local_num_bytes, int64_t num_objects,
     bool pool_migration) final;
-  void unreserve_recovery_space() final {}
+  void unreserve_recovery_space() final {
+    backfill_reservation.release();
+  }
+  /// Whether another OSD backfills this copy, and space is reserved for that
+  bool is_remote_backfilling() const {
+    return backfill_reservation.is_active();
+  }
+  /// A backfill has changed what this copy has by so many bytes in the store.
+  /// Counts them against the reserved space, and in the stats: they tell the
+  /// next backfill how much of the PG is here.
+  void add_backfilled_bytes(int64_t stored_bytes);
 
   void remove_maybe_snapmapped_object(
     ceph::os::Transaction &t,
@@ -1475,6 +1485,10 @@ public:
     const object_stat_sum_t &delta_stats) final;
 
 private:
+  /// the size of this copy, or shard, of so much data of clients
+  int64_t get_shard_num_bytes(int64_t num_bytes, int64_t num_objects) const;
+  BackfillReservation backfill_reservation;
+
   std::optional<pg_stat_t> pg_stats;
   DynamicPerfStats dp_stats;
 

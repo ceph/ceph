@@ -1254,6 +1254,12 @@ ReplicatedRecoveryBackend::handle_push(
 	md->first,
 	md->second,
 	push_op.attrset);
+    if (pg.is_remote_backfilling()) {
+      // the whole object, although more pushes may follow
+      const auto had = co_await get_stored_size(push_op.recovery_info.soid);
+      pg.add_backfilled_bytes(
+	static_cast<int64_t>(push_op.recovery_info.size) - had);
+    }
   }
 
   co_await submit_push_data(
@@ -1477,7 +1483,6 @@ ReplicatedRecoveryBackend::prep_push_target(
       // clone_range() calls and complete the recovery with a holed object.
       crimson::ct_error::assert_all("stat failed during recovery clone")));
 
-  // TODO: pg num bytes counting
   uint64_t local_size = std::min(recovery_info.size, (uint64_t)st.st_size);
   interval_set<uint64_t> local_intervals_included, local_intervals_excluded;
   if (local_size) {

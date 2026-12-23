@@ -252,6 +252,24 @@ RecoveryBackend::handle_backfill(
   }
 }
 
+RecoveryBackend::interruptible_future<int64_t>
+RecoveryBackend::get_stored_size(hobject_t soid)
+{
+  const auto st = co_await interruptor::make_interruptible(
+    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::stat>(
+      store,
+      coll,
+      ghobject_t{soid, ghobject_t::NO_GEN, pg.get_pg_whoami().shard},
+      0
+    ).handle_error(
+      crimson::ct_error::all_same_way([](const std::error_code&) {
+	struct stat none{};
+	return none;
+      })
+    ));
+  co_return st.st_size;
+}
+
 static hobject_t without_key(hobject_t soid)
 {
   soid.set_key("");
@@ -287,7 +305,6 @@ RecoveryBackend::handle_backfill_remove(
 
   ObjectStore::Transaction t;
   for (const auto& [soid, ver] : m.ls) {
-    // TODO: the reserved space management. PG::try_reserve_recovery_space().
     // SeaStore only has a locator key in the object info. If that was damaged
     // when we listed the object, we did so without the key. To the primary
     // this is an object to remove, while it pushes the one with the key: but
@@ -319,6 +336,10 @@ RecoveryBackend::handle_backfill_remove(
       WARNDPP("not removing {} v {}, it is v {} now",
 	      pg, soid, ver, found.oi->version);
       continue;
+    }
+    if (pg.is_remote_backfilling()) {
+      const auto had = co_await get_stored_size(soid);
+      pg.add_backfilled_bytes(-had);
     }
     co_await interruptor::async([this, soid=soid, &t] {
       pg.remove_maybe_snapmapped_object(t, soid);

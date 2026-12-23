@@ -178,6 +178,8 @@ class OSD final : public crimson::net::Dispatcher,
   seastar::sharded<PGShardMapping> pg_to_shard_mappings;
   seastar::sharded<OSDSingletonState> osd_singleton_state;
   seastar::sharded<OSDState> osd_states;
+  /// used by the PGs of all cores, so it has to outlive shard_services
+  StoreSpaces store_spaces;
   seastar::sharded<ShardServices> shard_services;
 
   OSDMapService::cached_map_t osdmap;

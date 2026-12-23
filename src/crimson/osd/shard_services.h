@@ -31,6 +31,7 @@
 #include "crimson/osd/object_context.h"
 #include "crimson/osd/pg_map.h"
 #include "crimson/osd/state.h"
+#include "crimson/osd/store_space.h"
 #include "crimson/osd/scrub/scrub_scheduler.h"
 #include "common/AsyncReserver.h"
 #include "crimson/net/Connection.h"
@@ -481,6 +482,7 @@ class ShardServices : public OSDMapService,
   seastar::sharded<OSDSingletonState> &osd_singleton_state;
   PGShardMapping& pg_to_shard_mapping;
   uint32_t store_shard_nums = 0;
+  StoreSpaces& store_spaces;
 
   seastar::timer<seastar::lowres_clock> scrub_timer;
   /// Keeps prepare_scrub() alive across stop(): it is a coroutine capturing
@@ -615,11 +617,13 @@ public:
     seastar::sharded<OSDSingletonState> &osd_singleton_state,
     PGShardMapping& pg_to_shard_mapping,
     uint32_t store_shard_nums,
+    StoreSpaces& store_spaces,
     PSSArgs&&... args)
     : local_state(std::forward<PSSArgs>(args)...),
       osd_singleton_state(osd_singleton_state),
       pg_to_shard_mapping(pg_to_shard_mapping),
       store_shard_nums(store_shard_nums),
+      store_spaces(store_spaces),
       scrub_timer{[this] {
         if (!scrub_gate.is_closed()) {
           std::ignore = seastar::with_gate(scrub_gate, [this] {
@@ -689,6 +693,14 @@ public:
     auto store = local_state.b_store;
     store.store_index = store_index;
     return store;
+  }
+
+  /// The space of the store that holds this PG's data. Also for a store that
+  /// is on another reactor.
+  StoreSpace& get_store_space(store_index_t store_index) {
+    return store_spaces.get(
+      local_state.b_store.shard_id +
+      std::size_t{store_index} * seastar::this_smp_shard_count());
   }
 
   // Fullness when this reactor hosts the store. nullopt when the store

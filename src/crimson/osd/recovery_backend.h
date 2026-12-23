@@ -409,6 +409,10 @@ protected:
     ceph::os::Transaction&& txn,
     epoch_t epoch_to_freeze,
     bool is_repair);
+
+  /// The size of the copy of soid that this OSD has. 0 if there is none, or
+  /// if the store cannot tell.
+  interruptible_future<int64_t> get_stored_size(hobject_t soid);
 private:
   struct listed_object_t {
     bool exists = true;

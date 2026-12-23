@@ -297,6 +297,16 @@ ECRecoveryBackend::handle_push(
 {
   logger().debug("{}: {}", __func__, *m);
   for (const auto& push_op : m->pushes) {
+    if (pg.is_remote_backfilling()) {
+      int64_t bytes = push_op.data.length();
+      if (push_op.after_progress.data_complete &&
+	  push_op.after_progress.omap_complete) {
+	// it replaces what is here
+	const auto had = co_await get_stored_size(push_op.soid);
+	bytes -= had;
+      }
+      pg.add_backfilled_bytes(bytes);
+    }
     // Each push has its own transaction and reply. The transaction of the
     // push that completes an object has the PG info of that moment, see
     // PGRecovery::on_local_recover(): it is submitted, by

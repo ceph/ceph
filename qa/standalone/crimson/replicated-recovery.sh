@@ -1141,6 +1141,200 @@ function set_max_backfills() {
     done
 }
 
+# set_ratio_for <osd> <KiB>: an OSD that has this much more than osd.$1 now is
+# too full for a backfill
+function set_ratio_for() {
+    local id=$1
+    local more=$2
+    flush_pg_stats || return 1
+    local ratio=$(ceph osd df -f json | jq -r ".nodes[] | \
+        select(.id == $id) | (.kb_used + $more) / .kb")
+    echo "osd.$id is too full for a backfill at $ratio"
+    ceph osd set-backfillfull-ratio $ratio || return 1
+    # Any OSD is more than this full, and says so when it has the new map
+    ceph osd set-nearfull-ratio 0.0000001 || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        ceph osd dump -f json | jq -e 'all(.osds[].state;
+            index("nearfull") or index("backfillfull"))' && return 0
+        sleep 1
+    done
+    echo "the OSDs do not have the new ratios"
+    return 1
+}
+
+# the PGs $PGS that are in state $1
+function pgs_in_state() {
+    local id
+    for id in $PGS; do
+        [[ "$(PG=$id pg_state)" == *$1* ]] && echo $id
+    done
+}
+
+# Two PGs are backfilled to the same OSD, which has space for one of them only.
+# It accepts one, and refuses the other although it is not too full yet.
+function TEST_backfill_too_full_for_another() {
+    local dir=$1
+
+    # trim the log, so that it is a backfill
+    local OSD_ARGS="--osd-backfill-retry-interval=3"
+    OSD_ARGS+=" --osd-min-pg-log-entries=5 --osd-max-pg-log-entries=10"
+    OSD_ARGS+=" --osd-pg-log-trim-min=1"
+    setup_cluster $dir || return 1
+    ceph osd out 2 || return 1
+    create_pool other 1 1 replicated || return 1
+    ceph osd pool set other size 2 || return 1
+    ceph osd pool set other min_size 1 || return 1
+    wait_for_clean || return 1
+    local PGS="$PG $(ceph osd map other obj -f json | jq -r .pgid)"
+
+    # 128 MiB in each of them
+    local size=$((128 * 1024))
+    local name pool
+    for name in $(seq -f obj%g 1 32); do
+        make_file $dir/$name.data 4096
+        for pool in $POOL other; do
+            timeout 120 rados -p $pool put $name $dir/$name.data || return 1
+        done
+    done
+    wait_for_clean || return 1
+
+    # Move a copy of each to osd.2, but not yet
+    set_max_backfills 0 || return 1
+    ceph osd out 1 || return 1
+    ceph osd in 2 || return 1
+    local id i
+    for id in $PGS; do
+        for ((i = 0; i < 60; i++)); do
+            timeout 60 ceph pg $id query | jq -e '(.up | index(2)) and
+                (.up | index(1) | not) and
+                (.state | contains("backfill_wait"))' && break
+            sleep 1
+        done
+        if [ $i = 60 ]; then
+            echo "SETUP FAILED: no backfill of $id to osd.2"
+            timeout 60 ceph pg ls
+            return 1
+        fi
+    done
+    set_ratio_for 2 $((size * 3 / 2)) || return 1
+    # The sources can go on. Now osd.2 has to decide about both, before any
+    # data comes.
+    OSDS="0 1" set_max_backfills 4 || return 1
+    local refused
+    for ((i = 0; i < 60; i++)); do
+        refused=$(pgs_in_state backfill_toofull)
+        [ -n "$refused" ] && break
+        sleep 1
+    done
+    if [ $(wc -w <<< $refused) != 1 ]; then
+        echo "WRONG: osd.2 should refuse one of $PGS, and not '$refused'"
+        return 1
+    fi
+    grep -q 'too full for this backfill' $dir/osd.2.log || return 1
+
+    # The other one is backfilled. Then osd.2 has the data, and nothing is
+    # reserved any more.
+    OSDS="2" set_max_backfills 4 || return 1
+    for ((i = 0; i < 90; i++)); do
+        [ -n "$(pgs_in_state clean)" ] && break
+        sleep 1
+    done
+    if [ $i = 90 ]; then
+        echo "osd.2 accepted a backfill, but none of $PGS gets clean"
+        timeout 60 ceph pg ls
+        return 1
+    fi
+    for ((i = 0; i < 60; i++)); do
+        grep -q 'too full for this backfill.* 0 bytes are reserved for others' \
+            $dir/osd.2.log && break
+        sleep 1
+    done
+    if [ $i = 60 ] || [ -n "$(PGS=$refused pgs_in_state clean)" ]; then
+        echo "osd.2 should still refuse $refused, with nothing reserved"
+        timeout 60 ceph pg ls
+        return 1
+    fi
+    if ceph osd dump -f json | jq -e '.osds[] | select(.osd == 2) |
+            .state | index("backfillfull")'; then
+        echo "osd.2 got too full"
+        return 1
+    fi
+
+    ceph osd set-backfillfull-ratio 0.9 || return 1
+    ceph osd set-nearfull-ratio 0.85 || return 1
+    wait_for_clean || return 1
+    check_every_copy $dir || return 1
+    POOL=other check_objects $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
+# The target of a backfill goes down when it has a part of the PG. When it is
+# back it knows how much it has, so that only the rest needs space. It begins
+# with old copies of half of the objects, and what replaces these does not count.
+function TEST_interrupted_backfill_needs_space_for_the_rest() {
+    local dir=$1
+
+    # Small steps, and as in SLOW_BACKFILL a limit for their number, here 100 in
+    # a second. When osd.2 has 600 of the 2020 objects, there are more than 10
+    # seconds left to interrupt it.
+    local OSD_ARGS="--osd-backfill-scan-min=4 --osd-backfill-scan-max=8"
+    OSD_ARGS+=" --osd-min-pg-log-entries=5 --osd-max-pg-log-entries=10"
+    OSD_ARGS+=" --osd-pg-log-trim-min=1"
+    OSD_ARGS+=" --osd-op-queue=mclock_scheduler --osd-mclock-profile=custom"
+    OSD_ARGS+=" --osd-mclock-scheduler-background-best-effort-lim=1"
+    OSD_ARGS+=" --osd-mclock-max-capacity-iops-hdd=100"
+    OSD_ARGS+=" --osd-mclock-max-capacity-iops-ssd=100"
+    setup_cluster $dir || return 1
+    ceph osd out 1 || return 1
+    wait_until_moved $POOL 1 || return 1
+    local bench="timeout 300 rados -p $POOL bench 60 write -b 65536 -t 16"
+    bench+=" --max-objects 1000 --no-cleanup"
+    $bench --run-name old > /dev/null || return 1
+    put_objects $dir $(seq -f obj%g 1 20) || return 1
+    stop_osd $dir 2 || return 1
+    wait_for_peered || return 1
+    $bench --run-name old --reuse-bench > /dev/null || return 1
+    $bench --run-name cold > /dev/null || return 1
+    put_objects $dir $(seq -f obj%g 1 20) || return 1
+
+    start_osd 2 || return 1
+    # Clients write as well. The primary sends its stats with each write, and
+    # osd.2 must not take them for its own.
+    local i pushed=0
+    for ((i = 0; i < 600; i++)); do
+        pushed=$(grep -c 'handle_push: submitting transaction' $dir/osd.2.log)
+        [ $pushed -gt 600 ] && break
+        sleep 0.1
+    done
+    put_objects $dir obj$((RANDOM % 20 + 1)) || return 1
+    stop_osd $dir 2 || return 1
+    pushed=$(grep -c 'handle_push: submitting transaction' $dir/osd.2.log)
+    echo "osd.2 went down after $pushed pushes"
+    start_osd 2 || return 1
+    wait_for_clean || return 1
+
+    # one line for each time that the backfill was accepted
+    grep -o '[0-9]* of [0-9]* bytes are here' $dir/osd.2.log > $dir/accepted
+    cat $dir/accepted
+    local had total
+    read had _ total _ <<< $(tail -n 1 $dir/accepted)
+    if [ $(wc -l < $dir/accepted) -lt 2 ]; then
+        echo "SETUP FAILED: the backfill was not interrupted"
+        return 1
+    fi
+    # All objects have the same size. About half of the pushes were for objects
+    # that osd.2 did not have. If all of them count, it has 1020 + $pushed.
+    local objects=$((had * 2020 / total))
+    if [ $objects -lt $((1020 + pushed / 4)) ] ||
+            [ $objects -gt $((1020 + pushed * 3 / 4)) ]; then
+        echo "WRONG: osd.2 had about $((1020 + pushed / 2)) objects, not $objects"
+        return 1
+    fi
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # Clients delete, create and roll back the same few objects all the time while
 # a copy is backfilled. The backfill is held back until they run.
 function TEST_backfill_with_rollbacks_and_deletes() {

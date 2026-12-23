@@ -877,4 +877,91 @@ function TEST_backfill_with_clones_of_queued_objects() {
     return $result
 }
 
+function check_kept_objects() {
+    local dir=$1
+    local result=0
+    local file
+    for file in $dir/kept*.data; do
+        same_data $file $(basename $file .data) || result=1
+    done
+    return $result
+}
+
+function pushes_received() {
+    grep -c ' handle_push: MOSDPGPush' $1/osd.$2.log
+}
+
+# The target of a backfill goes down when it has a part of its shard. When it is
+# back it knows how much that is, so that only the rest needs space. See the
+# test of the same name in replicated-recovery.sh.
+function TEST_interrupted_backfill_needs_space_for_the_rest() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    # Small steps, and not more than 100 in a second: there are more than 5
+    # seconds left to interrupt the backfill.
+    local OSD_ARGS="--osd-backfill-scan-min=4 --osd-backfill-scan-max=8"
+    OSD_ARGS+=" --osd-min-pg-log-entries=5 --osd-max-pg-log-entries=10"
+    OSD_ARGS+=" --osd-pg-log-trim-min=1"
+    OSD_ARGS+=" --osd-op-queue=mclock_scheduler --osd-mclock-profile=custom"
+    OSD_ARGS+=" --osd-mclock-scheduler-background-best-effort-lim=1"
+    OSD_ARGS+=" --osd-mclock-max-capacity-iops-hdd=100"
+    OSD_ARGS+=" --osd-mclock-max-capacity-iops-ssd=100"
+    setup_cluster $dir || return 1
+    # all objects have the same size, and 32 KiB of each are for the target
+    local objects=1020
+    timeout 300 rados -p $POOL bench 60 write -b 65536 -t 16 \
+        --max-objects 1000 --no-cleanup > /dev/null || return 1
+    local n
+    for n in $(seq 1 20); do
+        make_file $dir/kept$n.data 64
+        timeout 120 rados -p $POOL put kept$n $dir/kept$n.data || return 1
+    done
+
+    local -a acting=($(get_osds $POOL obj))
+    local id target
+    for id in $OSDS; do
+        [[ " ${acting[*]} " == *" $id "* ]] || target=$id
+    done
+    move_shard 1 || return 1
+    local i
+    for ((i = 0; i < 1200; i++)); do
+        [ $(pushes_received $dir $target) -gt 400 ] && break
+        sleep 0.1
+    done
+    # The primary sends its stats with a write, and the target must not take
+    # them for its own.
+    n=$((RANDOM % 20 + 1))
+    make_file $dir/kept$n.data 64
+    timeout 120 rados -p $POOL put kept$n $dir/kept$n.data || return 1
+    kill_osd $dir $target || return 1
+    local pushed=$(pushes_received $dir $target)
+    echo "osd.$target went down after $pushed pushes"
+    start_osd $target || return 1
+    wait_for_clean || return 1
+
+    # one line for each time that the backfill was accepted
+    grep -o '[0-9]* of [0-9]* bytes are here' $dir/osd.$target.log > $dir/accepted
+    cat $dir/accepted
+    if [ $(wc -l < $dir/accepted) -lt 2 ] || [ $pushed -lt 200 ] ||
+           [ $pushed -gt $((objects - 100)) ]; then
+        echo "SETUP FAILED: the backfill was not interrupted"
+        return 1
+    fi
+    local had total
+    read had _ total _ <<< $(tail -n 1 $dir/accepted)
+    local rest=$(((total - had) / 32768))
+    local expected=$((objects - pushed))
+    echo "space for $rest objects, and $expected were not there"
+    if [ $rest -gt $((expected + pushed / 2)) ] ||
+           [ $rest -lt $((expected - pushed / 2)) ]; then
+        echo "WRONG: osd.$target needs space for about $expected objects, not $rest"
+        return 1
+    fi
+    local result=0
+    check_on_every_shard $dir check_kept_objects || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 main ec-backfill "$@"
