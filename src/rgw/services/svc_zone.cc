@@ -16,6 +16,16 @@
 #include "common/errno.h"
 #include "include/random.h"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/bind_executor.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/dispatch.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/use_future.hpp>
+
 #define dout_subsys ceph_subsys_rgw
 
 using namespace std;
@@ -403,12 +413,84 @@ int RGWSI_Zone::do_start(optional_yield y, const DoutPrefixProvider *dpp)
   return 0;
 }
 
+void RGWSI_Zone::start_endpoint_refresh(boost::asio::io_context& io_ctx)
+{
+  if (cct->_conf->rgw_rest_conn_dns_refresh_interval_secs == 0) {
+    return;
+  }
+  refresh_strand.emplace(boost::asio::make_strand(io_ctx));
+  refresh_future = boost::asio::co_spawn(
+      *refresh_strand, refresh_endpoints(),
+      boost::asio::bind_cancellation_slot(
+          refresh_signal.slot(),
+          boost::asio::bind_executor(*refresh_strand, boost::asio::use_future)));
+}
+
+// Unless the loop has ended, must run while the io_context is running.
+void RGWSI_Zone::stop_endpoint_refresh()
+{
+  if (!refresh_future.valid()) {
+    return;
+  }
+  if (refresh_future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+    boost::asio::dispatch(*refresh_strand, boost::asio::use_future([this] {
+      refresh_signal.emit(boost::asio::cancellation_type::terminal);
+    })).wait();
+    refresh_future.wait();
+  }
+  refresh_future = {};
+}
+
+boost::asio::awaitable<void> RGWSI_Zone::refresh_endpoints()
+{
+  std::vector<RGWRESTConn*> conns;
+  for (const auto& [_, conn] : zone_conn_map) {
+    conns.push_back(conn);
+  }
+  for (const auto& [_, conn] : zonegroup_conn_map) {
+    conns.push_back(conn);
+  }
+  if (rest_master_conn) {
+    conns.push_back(rest_master_conn);
+  }
+
+  boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+  for (;;) {
+    const auto interval = cct->_conf->rgw_rest_conn_dns_refresh_interval_secs;
+    if (interval == 0) {
+      co_return;
+    }
+    timer.expires_after(std::chrono::seconds(interval));
+    boost::system::error_code ec;
+    co_await timer.async_wait(
+        boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+    if (ec) {
+      co_return;  // cancelled
+    }
+    for (auto conn : conns) {
+      try {
+        co_await conn->refresh();
+      } catch (const boost::system::system_error& e) {
+        if (e.code() == boost::asio::error::operation_aborted) {
+          co_return;
+        }
+        ldout(cct, 1) << "WARNING: endpoint refresh failed: " << e.what() << dendl;
+      } catch (const std::exception& e) {
+        ldout(cct, 1) << "WARNING: endpoint refresh failed: " << e.what() << dendl;
+      }
+    }
+  }
+}
+
 void RGWSI_Zone::shutdown()
 {
   // Shutdown admin socket hook
   if (asocket_hook) {
     asocket_hook->shutdown();
   }
+
+  // a no-op unless the driver was closed without RadosStore::shutdown()
+  stop_endpoint_refresh();
 
   delete rest_master_conn;
 

@@ -138,6 +138,10 @@ int RGWServices_Def::init(CephContext *cct,
       return r;
     }
 
+    if (background_tasks) {
+      zone->start_endpoint_refresh(driver->get_io_context());
+    }
+
     r = datalog_rados->start(dpp, &zone->get_zone(),
 			     zone->get_zone_params(),
 			     background_tasks);
