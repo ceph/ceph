@@ -22,8 +22,13 @@ function run() {
 
 POOL=ecpool
 OSDS="0 1 2"
+# parity shards
+M=1
+# more options for each OSD
+OSD_ARGS=
 
-# Three crimson OSDs and a k=2 m=1 pool with one PG
+# Crimson OSDs, three if the test does not say otherwise, and a k=2 pool with
+# one PG
 function setup_cluster() {
     local dir=$1
 
@@ -31,9 +36,9 @@ function setup_cluster() {
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
-        run_store_osd $dir $id --debug-osd=20 || return 1
+        run_store_osd $dir $id --debug-osd=20 $OSD_ARGS || return 1
     done
-    ceph osd erasure-code-profile set ecprofile k=2 m=1 \
+    ceph osd erasure-code-profile set ecprofile k=2 m=$M \
         crush-failure-domain=osd || return 1
     create_pool $POOL 1 1 erasure ecprofile || return 1
     ceph osd pool set $POOL allow_ec_overwrites true || return 1
@@ -312,6 +317,75 @@ function TEST_deleted_while_parity_shard_is_down() {
 
 function TEST_deleted_while_primary_is_down() {
     deleted_while_down $1 0
+}
+
+# A backfill pushes a clone and its head, and the primary cannot load the head:
+# its snapset is damaged. It adds the head to what it misses itself, with the
+# version that the backfill target misses. That of the clone is older. A
+# recovery that ends with it brings the OSD down, as the target needs a later
+# one. The PG log does not go back to these writes.
+#
+# The first recovery of the head can have begun with the right version. So let
+# it fail, and there is a second one: it reads from a shard with the same
+# damage, and OSD_ARGS has the option with which one bad shard is an error even
+# if there are enough others.
+function TEST_backfill_clone_of_damaged_head() {
+    local dir=$1
+
+    local OSDS="0 1 2 3 4"
+    local M=2
+    local OSD_ARGS="$SHORT_PG_LOG --osd-read-ec-check-for-errors=true"
+    setup_cluster $dir || return 1
+    make_file $dir/clone.old 100
+    make_file $dir/clone.new 80
+    timeout 120 rados -p $POOL put obj $dir/clone.old || return 1
+    timeout 120 rados -p $POOL mksnap snap1 || return 1
+    timeout 120 rados -p $POOL put obj $dir/clone.new || return 1
+    # these move the log on
+    local i
+    for ((i = 0; i < 10; i++)); do
+        timeout 120 rados -p $POOL put other$i $dir/clone.old || return 1
+    done
+    # let the roll-forward of the writes finish
+    sleep 5
+
+    # Shards 0 and 3 are made from shards 1 and 2. Shard 1 has no snapset, so
+    # the attributes come from shard 2.
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} source=${acting[2]} away=${acting[3]}
+    echo "acting ${acting[*]}: osd.$p and osd.$source have the damage, osd.$away is left"
+    ceph osd set noout || return 1
+    kill_daemons $dir TERM osd || return 1
+    ceph osd down $OSDS || return 1
+    printf '\377\001\377\377\377\377\377' > $dir/garbage
+    local id head
+    for id in $p $source; do
+        head=$(store_op $dir $id --head --op list obj) || return 1
+        store_op $dir $id --force "$head" set-attr snapset $dir/garbage || return 1
+    done
+    start_osds $OSDS || return 1
+    wait_for_clean || return 1
+
+    ceph osd out $away || return 1
+    if ! wait_until_moved $POOL $away; then
+        no_osd_crashed $dir
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+    if ! grep -q 'enter .*BackfillState::PrimaryScanning' $dir/osd.$p.log; then
+        echo "SETUP FAILED: osd.$p did no backfill"
+        return 1
+    fi
+    if ! grep -q "for the primary's own copy of .*:obj:[0-9a-f]*\$" $dir/osd.$p.log; then
+        echo "SETUP FAILED: the push of the clone did not find the damage"
+        return 1
+    fi
+    if ! grep -q 'hoid=.*:obj:head not ignoring errors' $dir/osd.$p.log; then
+        echo "SETUP FAILED: no recovery of the head failed"
+        return 1
+    fi
+    check_on_every_shard $dir check_clone || return 1
+    no_osd_crashed $dir || return 1
 }
 
 WRITERS="1 2 3"

@@ -274,8 +274,48 @@ RecoveryBackend::get_known_version(const hobject_t& soid) const
     if (const auto* entry = log.objects.at(soid); !entry->is_delete()) {
       return entry->version;
     }
+    return std::nullopt;
+  }
+  // missing_loc does not have the objects that only backfill recovers
+  for (const auto& shard : pg.get_acting_recovery_backfill()) {
+    const auto missing = pg.get_shard_missing().find(shard);
+    if (pg_missing_item item;
+        missing != pg.get_shard_missing().end() &&
+        missing->second.is_missing(soid, &item)) {
+      return item.need;
+    }
   }
   return std::nullopt;
+}
+
+void RecoveryBackend::on_load_failure(
+  const hobject_t& soid,
+  eversion_t need)
+{
+  hobject_t bad = soid;
+  if (soid.is_snap()) {
+    // The head is loaded before the clone, and only if that works the clone.
+    // The recovery of another clone may have been here before us.
+    const auto head = pg.obc_registry.maybe_get_cached_obc(soid.get_head());
+    if (!head || !head->is_loaded() ||
+        pg.is_missing_object(soid.get_head())) {
+      bad = soid.get_head();
+      // If neither the log nor a missing set knows it, the version of the
+      // clone does: it is older, and any copy of the head will be accepted.
+      need = get_known_version(bad).value_or(need);
+    }
+  }
+  // From now on the primary has no copy of the object. Without this the obc
+  // would fail for the rest of the interval. Client requests can wait for its
+  // lock: they check for missing objects again when they have it.
+  if (auto obc = pg.obc_registry.get_cached_obc(bad).first; !obc->is_loaded()) {
+    obc->set_does_not_exist();
+  }
+  if (!pg.is_missing_object(bad)) {
+    pg.get_peering_state().force_object_missing(
+      pg.get_pg_whoami(), bad, need);
+  }
+  pg.get_recovery_handler()->abandon_recovery(soid);
 }
 
 RecoveryBackend::interruptible_future<RecoveryBackend::listed_object_t>

@@ -721,7 +721,6 @@ PGRecovery::push_for_backfill(hobject_t obj)
   auto &peering_state = pg->get_peering_state();
   auto &missing_loc = peering_state.get_missing_loc();
   auto *recovery_backend = pg->get_recovery_backend();
-  const bool is_erasure = peering_state.get_pgpool().info.is_erasure();
   try {
     while (true) {
       auto it = backfill_pushes.find(obj);
@@ -731,7 +730,7 @@ PGRecovery::push_for_backfill(hobject_t obj)
       }
       hobject_t soid = obj;
       eversion_t need = it->second.version;
-      if (is_erasure && obj.is_snap() &&
+      if (obj.is_snap() &&
           peering_state.get_pg_log().get_missing().is_missing(obj.get_head())) {
         // the snaps of a clone come from the snap set of its head
         soid = obj.get_head();
@@ -748,7 +747,6 @@ PGRecovery::push_for_backfill(hobject_t obj)
         co_return;
       }
 
-      bool completed = false;
       auto [recovering, added] = recovery_backend->add_recovering(soid);
       if (added) {
         RecoveryBackend::WaitForObjectRecoveryRef attempt = &recovering;
@@ -758,13 +756,11 @@ PGRecovery::push_for_backfill(hobject_t obj)
         auto fut = missing_loc.is_deleted(soid)
           ? recovery_backend->recover_delete(soid, need)
           : recover_object_with_throttle(soid, need);
-        completed = co_await std::move(fut).then_interruptible([] {
-          return seastar::make_ready_future<bool>(true);
-        }).handle_exception_interruptible(
+        co_await std::move(fut).handle_exception_interruptible(
           [FNAME, this, soid, attempt] (std::exception_ptr e) {
           ERRORDPP("push of {} failed: {}", *pg->get_dpp(), soid, e);
           abandon_recovery(soid, attempt.get());
-          return seastar::make_ready_future<bool>(false);
+          return seastar::make_ready_future<>();
         });
       } else {
         // the recovery that is running has a slot of its own
@@ -783,11 +779,9 @@ PGRecovery::push_for_backfill(hobject_t obj)
         DEBUGDPP("{}: backfill has been reset", *pg->get_dpp(), obj);
         co_return;
       }
-      // The replicated backend comes back only when it is done with the
-      // object, also if there was nothing to push. An EC recovery can end
-      // without success, and the peers then still miss the object.
-      if ((completed && !is_erasure) ||
-          std::none_of(
+      // A recovery can end without success, and the peers then still miss the
+      // object.
+      if (std::none_of(
             it->second.peers.begin(), it->second.peers.end(),
             [&peering_state, &obj](const auto& peer) {
             return peering_state.get_peer_missing(peer).is_missing(obj);

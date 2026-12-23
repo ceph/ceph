@@ -346,6 +346,12 @@ protected:
    */
   std::map<hobject_t, crimson::osd::ObjectContextRef> replica_push_targets;
 
+  /// The primary could not load soid, or the head of the clone soid: mark it
+  /// as missing on the primary and end the attempt to recover soid
+  void on_load_failure(
+    const hobject_t& soid,
+    eversion_t need);
+
   /// Submit txn, which writes (or removes) an object that this OSD misses,
   /// together with the change of the missing set, and wait for the commit
   interruptible_future<> on_local_recover_persist(

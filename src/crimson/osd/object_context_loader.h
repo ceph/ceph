@@ -184,6 +184,10 @@ public:
       target_state.lock_excl_sync();
     }
 
+    auto lock_excl() {
+      return target_state.lock_to(RWState::RWEXCL);
+    }
+
     /// the object to be loaded: once a clone has been resolved, that clone
     const hobject_t &get_target() const {
       return target;

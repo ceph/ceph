@@ -45,13 +45,23 @@ ReplicatedRecoveryBackend::recover_object(
   return maybe_pull_missing_obj(soid, need).then_interruptible([FNAME, this, soid, need] {
     DEBUGDPP("loading obc: {}", pg, soid);
     return pg.obc_loader.with_obc<RWState::RWREAD>(soid,
-      [FNAME, this, soid, need](auto head, auto obc) {
+      [FNAME, this, soid, need](auto head, auto obc)
+      -> interruptible_future<> {
+      if (soid.is_snap() && pg.is_missing_object(soid.get_head())) {
+	// The primary has lost the head since this recovery was started, and
+	// with it the snaps of the clone. All callers recover the head first
+	// when they try again.
+	DEBUGDPP("the head of {} is missing", pg, soid);
+	pg.get_recovery_handler()->abandon_recovery(soid);
+	return interruptor::now();
+      }
       if (!obc->obs.exists) {
 	// XXX: this recovery must be triggered by backfills and the corresponding
 	//      object must have been deleted by some client request after the object
 	//      is enqueued for push but before the lock is acquired by the recovery.
 	if (is_lost_on_primary(soid)) {
 	  ERRORDPP("obj={}, v={} not found on primary", pg, soid, need);
+	  on_load_failure(soid, need);
 	  return interruptor::now();
 	}
 	DEBUGDPP("obj={}, v={} not found on primary, removing it from the peers",
@@ -64,9 +74,11 @@ ReplicatedRecoveryBackend::recover_object(
       recovery_waiter.obc->wait_recovery_read();
       return maybe_push_shards(head, soid, need);
     }, false).handle_error_interruptible(
-      crimson::osd::PG::load_obc_ertr::all_same_way([FNAME, this, soid](auto& code) {
-      // TODO: may need eio handling?
-      ERRORDPP("saw error code {}, ignoring object {}", pg, code, soid);
+      crimson::osd::PG::load_obc_ertr::all_same_way(
+	[FNAME, this, soid, need](auto& code) {
+      ERRORDPP("saw error code {} for the primary's own copy of {}",
+	       pg, code, soid);
+      on_load_failure(soid, need);
       return seastar::now();
     }));
   });
@@ -78,6 +90,8 @@ ReplicatedRecoveryBackend::maybe_push_shards(
   const hobject_t& soid,
   eversion_t need)
 {
+  LOG_PREFIX(ReplicatedRecoveryBackend::maybe_push_shards);
+  const eversion_t version = get_recovering(soid).obc->obs.oi.version;
   return seastar::do_with(
     get_shards_to_push(soid),
     [this, need, soid, head_obc](auto &shards) {
@@ -105,7 +119,7 @@ ReplicatedRecoveryBackend::maybe_push_shards(
         });
       });
     });
-  }).then_interruptible([this, soid] {
+  }).then_interruptible([FNAME, this, soid] {
     auto &recovery = get_recovering(soid);
     if (auto push_info = recovery.pushing.begin();
         push_info != recovery.pushing.end()) {
@@ -118,12 +132,19 @@ ReplicatedRecoveryBackend::maybe_push_shards(
                                                    recovery.pull_info->stat,
                                                    false);
     } else {
-      // no pulls, no pushes
+      DEBUGDPP("no shard misses {} any more", pg, soid);
+      pg.get_recovery_handler()->abandon_recovery(soid);
     }
     return seastar::make_ready_future<>();
-  }).handle_exception_interruptible([this, soid](auto e) {
-    pg.get_recovery_handler()->abandon_recovery(soid);
-    return seastar::make_exception_future<>(e);
+  }).handle_exception_interruptible([FNAME, this, soid, version](auto e) {
+    // This is not called if the interval has changed, so what failed is a read
+    // of the primary's own copy. Trying again would not help. As in the
+    // classic OSD, the primary misses the object from now on.
+    ERRORDPP("cannot read the primary's own copy of {}: {}", pg, soid, e);
+    pg.get_clog_error() << pg.get_pgid() << " missing primary copy of "
+                        << soid << ", will try copies on other OSDs";
+    on_load_failure(soid, version);
+    return seastar::now();
   });
 }
 
@@ -154,8 +175,15 @@ ReplicatedRecoveryBackend::maybe_pull_missing_obj(
         })
       );
       if (!loaded) {
-        ERRORDPP("cannot load the head of {}", pg, soid);
-        ceph_abort_msg("cannot load the head of a clone that is missing");
+        // marks the head as missing, and the next attempt starts with that
+        on_load_failure(soid, need);
+        throw std::runtime_error(
+          fmt::format("cannot load the head of {}", soid));
+      }
+      if (pg.is_missing_object(soid.get_head())) {
+        // since this recovery was started
+        throw std::runtime_error(
+          fmt::format("the head of {} is missing", soid));
       }
       head = head_manager.get_head_obc();
     }
@@ -1024,7 +1052,9 @@ ReplicatedRecoveryBackend::_handle_pull_response(
     pull_info.clone_locks.clear();
     auto manager = pg.obc_loader.get_obc_manager(
       recovery_waiter.obc);
-    manager.lock_excl_sync(); /* cannot already be locked */
+    // Wait for reads that began before the primary lost its copy of the
+    // object, and for the recovery of another clone that uses this one.
+    co_await manager.lock_excl();
     DEBUGDPP("submitting transaction, complete", pg);
     co_await on_local_recover_persist(
       push_op.soid, pull_info.recovery_info, false, std::move(t),
