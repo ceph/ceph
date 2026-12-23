@@ -1351,10 +1351,10 @@ RandomBlockOolWriter::do_write(
       paddr = ex->get_paddr() + offset;
     } else {
       bp = ex->get_bptr();
-      auto& trans_stats = get_by_src(w_stats.stats_by_src, t.get_src());
-      trans_stats.data_bytes += ex->get_length();
-      w_stats.data_bytes += ex->get_length();
     }
+    auto& trans_stats = get_by_src(w_stats.stats_by_src, t.get_src());
+    trans_stats.data_bytes += bp.length();
+    w_stats.data_bytes += bp.length();
 
     if (ex->is_initial_pending()) {
       t.mark_allocated_extent_ool(ex);
@@ -1412,13 +1412,19 @@ RandomBlockOolWriter::do_write(
       auto& trans_stats = get_by_src(w_stats.stats_by_src, t.get_src());
       trans_stats.num_records += writes.size();
       return alloc_write_ertr::parallel_for_each(writes,
-        [](auto& info) {
+        [this](auto& info) {
+        ++num_outstanding_io;
+        w_stats.io_depth_stats.increment(num_outstanding_io);
+        // there are no records to group
+        w_stats.record_batch_stats.increment(1);
         return info.rbm->write(info.offset, std::move(info.bp)
         ).handle_error(
           alloc_write_ertr::pass_further{},
           crimson::ct_error::assert_all(
             "Invalid error when writing record")
-        );
+        ).finally([this] {
+          --num_outstanding_io;
+        });
       });
     })
   );

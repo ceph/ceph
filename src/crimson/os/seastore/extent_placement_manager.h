@@ -308,6 +308,7 @@ private:
 
   RBMCleaner* rb_cleaner;
   seastar::gate write_guard;
+  uint64_t num_outstanding_io = 0;
   writer_stats_t w_stats;
   mutable writer_stats_t last_w_stats;
   TokenBucket &token_bucket;

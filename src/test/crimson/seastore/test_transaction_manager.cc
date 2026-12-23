@@ -1207,6 +1207,73 @@ struct transaction_manager_test_t :
       }
       EXPECT_GE(tm->get_device_stats(true, 1).total_bytes, SIZE);
       EXPECT_EQ(tm->get_device_stats(true, 1).total_bytes, 0U);
+
+      // the same without the journal
+      {
+	auto t = create_transaction();
+	alloc_extents(t, (addr + SIZE).checked_to_laddr(), SIZE);
+	submit_transaction(std::move(t));
+      }
+      writer_stats_t stats;
+      for (auto &writer : epm->writer_refs) {
+	stats.add(writer->get_stats());
+      }
+      EXPECT_GE(stats.data_bytes, SIZE);
+      EXPECT_GT(stats.io_depth_stats.num_io, 0U);
+    });
+  }
+
+  // A random block device gets a change of an extent in place, when the
+  // journal is trimmed
+  void test_inplace_write_stats() {
+    run_async([this] {
+      constexpr extent_len_t SIZE = 4 << 10;
+      auto addr = get_laddr_hint(0);
+      {
+	auto t = create_transaction();
+	alloc_extent(t, addr, SIZE);
+	submit_transaction(std::move(t));
+      }
+      {
+	auto t = create_transaction();
+	mutate_addr(t, addr, SIZE);
+	submit_transaction(std::move(t));
+      }
+      // what was written since the last call
+      auto get_data_bytes = [this] {
+	uint64_t ret = 0;
+	for (auto &writer : epm->writer_refs) {
+	  ret += writer->get_stats().data_bytes;
+	}
+	return ret;
+      };
+      std::ignore = get_data_bytes();
+
+      std::vector<CachedExtentRef> extents;
+      {
+	auto t = create_read_test_transaction();
+	extents.emplace_back(get_extent(t, addr, SIZE));
+      }
+      ASSERT_TRUE(extents.front()->is_stable_dirty());
+      // like JournalTrimmerImpl::trim_dirty()
+      auto t = tm->create_transaction(
+	Transaction::src_t::TRIM_DIRTY,
+	"test_inplace_write_stats",
+	CACHE_HINT_NOCACHE);
+      with_trans_intr(*t, [&](auto &trans) {
+	return tm->rewrite_extents(
+	  trans,
+	  extents,
+	  INIT_GENERATION,
+	  PLACEMENT_HINT_NULL,
+	  NULL_TIME
+	).si_then([this, &trans] {
+	  return tm->submit_transaction_direct(trans);
+	});
+      }).unsafe_get();
+      EXPECT_FALSE(extents.front()->is_stable_dirty());
+      EXPECT_EQ(get_data_bytes(), SIZE);
+      check();
     });
   }
 
@@ -2070,6 +2137,11 @@ TEST_P(tm_single_device_test_t, device_stats)
 TEST_P(tm_multi_tier_device_test_t, device_stats)
 {
   test_device_stats();
+}
+
+TEST_P(tm_random_block_device_test_t, inplace_write_stats)
+{
+  test_inplace_write_stats();
 }
 
 TEST_P(tm_single_device_test_t, basic)
