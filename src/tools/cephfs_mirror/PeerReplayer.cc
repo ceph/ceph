@@ -1840,11 +1840,14 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
 
 // Sync the data of a regular file: its changed blocks and its size. The
 // blocks can come in more than one batch (blockdiff), so the two files are
-// opened here once and not for each batch.
+// opened here once and not for each batch. With @sync_attrs the owner, mode
+// and times are set too, while the remote file is still open.
 int PeerReplayer::sync_file_data(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
                                  const std::string &epath, const struct ceph_statx &stx,
-                                 bool sync_check, const FHandles &fh, char *iobuf) {
-  dout(10) << ": dir_root=" << dir_root << ", epath=" << epath << dendl;
+                                 bool sync_check, const FHandles &fh, bool sync_attrs,
+                                 char *iobuf) {
+  dout(10) << ": dir_root=" << dir_root << ", epath=" << epath << ", sync_attrs="
+           << sync_attrs << dendl;
 
   inc_files_started(dir_root);
   int l_fd = ceph_openat(m_local_mount, fh.c_fd, epath.c_str(), O_RDONLY | O_NOFOLLOW, 0);
@@ -1882,6 +1885,25 @@ int PeerReplayer::sync_file_data(std::shared_ptr<SyncMechanism>& syncm, const st
     }
   }
 
+  if (r >= 0 && sync_attrs) {
+    // one call on the open file, not a chown, chmod and utimes by path. It
+    // has to come after the writes, they update mtime.
+    struct ceph_statx attrs;
+    memset(&attrs, 0, sizeof(attrs));
+    attrs.stx_uid = stx.stx_uid;
+    attrs.stx_gid = stx.stx_gid;
+    attrs.stx_mode = stx.stx_mode & ~S_IFMT;
+    attrs.stx_atime = stx.stx_atime;
+    attrs.stx_mtime = stx.stx_mtime;
+    r = ceph_fsetattrx(m_remote_mount, r_fd, &attrs,
+                       CEPH_SETATTR_UID | CEPH_SETATTR_GID | CEPH_SETATTR_MODE |
+                       CEPH_SETATTR_ATIME | CEPH_SETATTR_MTIME);
+    if (r < 0) {
+      derr << ": failed to set attributes of remote file path=" << epath << ": "
+           << cpp_strerror(r) << dendl;
+    }
+  }
+
   int rc = ceph_close(m_remote_mount, r_fd);
   if (rc < 0) {
     derr << ": failed to close remote fd path=" << epath << ": " << cpp_strerror(rc)
@@ -1912,12 +1934,15 @@ int PeerReplayer::remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const st
            << ", need_attr_sync=" << need_attr_sync << dendl;
 
   int r;
+  bool attrs_synced = false;
   if (need_data_sync) {
     if (S_ISREG(stx.stx_mode)) {
-      r = sync_file_data(syncm, dir_root, epath, stx, sync_check, fh, iobuf);
+      r = sync_file_data(syncm, dir_root, epath, stx, sync_check, fh,
+                         need_attr_sync, iobuf);
       if (r < 0) {
         return r;
       }
+      attrs_synced = need_attr_sync;
       if (m_perf_counters) {
         m_perf_counters->inc(l_cephfs_mirror_peer_replayer_sync_bytes, stx.stx_size);
       }
@@ -1951,7 +1976,7 @@ int PeerReplayer::remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const st
     }
   }
 
-  if (need_attr_sync) {
+  if (need_attr_sync && !attrs_synced) {
     r = ceph_chownat(m_remote_mount, fh.r_fd_dir_root, epath.c_str(), stx.stx_uid, stx.stx_gid,
                      AT_SYMLINK_NOFOLLOW);
     if (r < 0) {

@@ -839,7 +839,7 @@ private:
                      char *iobuf);
   int sync_file_data(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
                      const std::string &epath, const struct ceph_statx &stx,
-                     bool sync_check, const FHandles &fh, char *iobuf);
+                     bool sync_check, const FHandles &fh, bool sync_attrs, char *iobuf);
   int copy_to_remote(const std::string &dir_root, const std::string &epath,
                      int l_fd, int r_fd, char *iobuf, uint64_t num_blocks, struct cblock *b);
   int sync_perms(const std::string& path);
