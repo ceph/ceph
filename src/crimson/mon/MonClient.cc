@@ -571,10 +571,11 @@ seastar::future<> Client::wait_for_send_log() {
 
 seastar::future<> Client::send_log(log_flushing_t flush_flag) {
   if (log_client) {
-    if (auto lm = log_client->get_mon_log_message(flush_flag); lm) {
+    auto lm = log_client->get_mon_log_message(flush_flag);
+    more_log_pending = log_client->are_pending();
+    if (lm) {
       return send_message(std::move(lm));
     }
-    more_log_pending = log_client->are_pending();
   }
   return seastar::now();
 }
@@ -1309,6 +1310,11 @@ seastar::future<> Client::on_session_opened()
     [this](auto &command) {
     return send_message(crimson::make_message<MMonCommand>(*command.req));
   });
+  if (active_con != con) {
+    co_return;
+  }
+  // what the last monitor has not acknowledged may be lost
+  co_await send_log(log_flushing_t::FLUSH);
 }
 
 bool Client::sub_want(const std::string& what, version_t start, unsigned flags)

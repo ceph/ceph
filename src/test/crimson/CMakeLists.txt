@@ -199,6 +199,16 @@ target_link_libraries(
   GTest::Main)
 add_ceph_unittest(unittest-crimson-writes-in-flight)
 
+add_executable(unittest-crimson-logclient
+  test_logclient.cc)
+target_link_libraries(
+  unittest-crimson-logclient
+  crimson
+  crimson-common
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-logclient
+  --memory 256M --smp 1)
+
 add_executable(unittest-crimson-ec-read-reply
   test_ec_read_reply.cc
   ${PROJECT_SOURCE_DIR}/src/osd/ECReadReply.cc

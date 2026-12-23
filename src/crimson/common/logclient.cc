@@ -241,8 +241,8 @@ MessageURef LogClient::get_mon_log_message(log_flushing_t flush_flag)
     if (log_queue.empty()) {
       return {};
     }
-    // reset session
-    last_log_sent = log_queue.front().seq;
+    // reset session: send all that is not acknowledged, with the first one
+    last_log_sent = log_queue.front().seq - 1;
   }
   return _get_mon_log_message();
 }
@@ -258,9 +258,14 @@ MessageURef LogClient::_get_mon_log_message()
     return {};
   }
 
+  if (m_fsid.is_zero()) {
+    // before set_fsid(). A monitor drops what is not of its cluster.
+    return {};
+  }
+
   // only send entries that haven't been sent yet during this mon
-  // session!  monclient needs to call reset_session() on mon session
-  // reset for this to work right.
+  // session!  monclient needs to flush on mon session reset for this
+  // to work right.
 
   if (last_log_sent == last_log) {
     return {};
