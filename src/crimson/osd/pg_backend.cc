@@ -1051,13 +1051,15 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
       os.oi.clear_data_digest();
     }
 
+    // update_size_and_usage() changes the size
+    const uint64_t offset = os.oi.size;
     txn.write(coll->get_cid(), ghobject_t{os.oi.soid},
-              os.oi.size /* offset */, op.extent.length,
+              offset, op.extent.length,
               std::move(osd_op.indata), op.flags);
     update_size_and_usage(delta_stats,
                           osd_op_params.modified_ranges,
-                          os.oi, os.oi.size, op.extent.length);
-    osd_op_params.clean_regions.mark_data_region_dirty(os.oi.size,
+                          os.oi, offset, op.extent.length);
+    osd_op_params.clean_regions.mark_data_region_dirty(offset,
                                                        op.extent.length);
   }
   return seastar::now();
