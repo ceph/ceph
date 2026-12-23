@@ -916,6 +916,39 @@ struct transaction_manager_test_t :
     return get_pin(t, addr).get_val();
   }
 
+  // Allocates an extent whose pieces all have different contents
+  void alloc_extent_of_pieces(
+    laddr_t addr, extent_len_t piece_size, unsigned num_pieces) {
+    auto t = create_transaction();
+    auto extent = alloc_extent(t, addr, piece_size * num_pieces);
+    for (unsigned i = 0; i < num_pieces; ++i) {
+      extent->set_contents('a' + i, i * piece_size, piece_size);
+    }
+    test_mappings.update(addr, extent->get_desc(), t.mapping_delta);
+    submit_transaction(std::move(t));
+  }
+
+  // A rewrite has split that extent into its pieces
+  void expect_split_into_pieces(
+    laddr_t addr, extent_len_t piece_size, unsigned num_pieces) {
+    test_mappings.erase(addr);
+    for (unsigned i = 0; i < num_pieces; ++i) {
+      std::string contents(piece_size, static_cast<char>('a' + i));
+      auto piece_addr = (addr + i * piece_size).checked_to_laddr();
+      test_mappings[piece_addr] = test_extent_record_t{
+	test_extent_desc_t{
+	  piece_size,
+	  ceph_crc32c(
+	    1,
+	    reinterpret_cast<const unsigned char*>(contents.data()),
+	    contents.size())},
+	1};
+      auto t = create_read_test_transaction();
+      auto piece = get_extent(t, piece_addr, piece_size);
+      EXPECT_EQ(piece->get_desc(), test_mappings[piece_addr].desc);
+    }
+  }
+
   // The LBA leaf that has the mapping at addr
   lba::LBALeafNodeRef get_lba_leaf(test_transaction_t &t, laddr_t addr) {
     return get_pin(t, addr).direct_cursor->parent;
@@ -2587,15 +2620,7 @@ TEST_P(tm_single_device_test_t, rewrite_and_split_extent)
 
     auto addr = get_laddr_hint(0);
     disable_max_extent_size();
-    {
-      auto t = create_transaction();
-      auto extent = alloc_extent(t, addr, SIZE);
-      for (unsigned i = 0; i < NUM_PIECES; ++i) {
-	extent->set_contents('a' + i, i * PIECE_SIZE, PIECE_SIZE);
-      }
-      test_mappings.update(addr, extent->get_desc(), t.mapping_delta);
-      submit_transaction(std::move(t));
-    }
+    alloc_extent_of_pieces(addr, PIECE_SIZE, NUM_PIECES);
     enable_max_extent_size();
     {
       auto t = create_transaction();
@@ -2627,22 +2652,7 @@ TEST_P(tm_single_device_test_t, rewrite_and_split_extent)
       EXPECT_NE(get_lba_leaf(t, small_addr).get(), leaf.get());
     }
 
-    test_mappings.erase(addr);
-    for (unsigned i = 0; i < NUM_PIECES; ++i) {
-      std::string contents(PIECE_SIZE, static_cast<char>('a' + i));
-      auto piece_addr = (addr + i * PIECE_SIZE).checked_to_laddr();
-      test_mappings[piece_addr] = test_extent_record_t{
-	test_extent_desc_t{
-	  PIECE_SIZE,
-	  ceph_crc32c(
-	    1,
-	    reinterpret_cast<const unsigned char*>(contents.data()),
-	    contents.size())},
-	1};
-      auto t = create_read_test_transaction();
-      auto piece = get_extent(t, piece_addr, PIECE_SIZE);
-      EXPECT_EQ(piece->get_desc(), test_mappings[piece_addr].desc);
-    }
+    expect_split_into_pieces(addr, PIECE_SIZE, NUM_PIECES);
     check();
 
     {
@@ -2774,6 +2784,53 @@ TEST_P(tm_multi_tier_device_test_t, move_promoted_extent)
     replay();
     check();
     enable_max_extent_size();
+  });
+}
+
+// An object has a promoted extent, and another one that is split when it is
+// rewritten to the cold tier.
+TEST_P(tm_multi_tier_device_test_t, demote_and_split_extent)
+{
+  run_async([this] {
+    constexpr extent_len_t PIECE_SIZE = 8192; // see enable_max_extent_size()
+    constexpr unsigned NUM_PIECES = 8;
+    constexpr extent_len_t SIZE = PIECE_SIZE * NUM_PIECES;
+
+    auto promoted = get_laddr_hint(0);
+    auto hot = get_laddr_hint(SIZE);
+    disable_max_extent_size();
+    {
+      auto t = create_transaction();
+      alloc_extent(t, promoted, SIZE);
+      submit_transaction(std::move(t));
+    }
+    demote_region(promoted);
+    promote_extent(promoted, SIZE);
+    alloc_extent_of_pieces(hot, PIECE_SIZE, NUM_PIECES);
+    enable_max_extent_size();
+
+    // it takes one transaction for each of them
+    auto bucket = epm->get_logical_bucket();
+    auto prefix = promoted.get_object_prefix();
+    unsigned rounds = 0;
+    while (bucket->is_cached(prefix)) {
+      ASSERT_LT(rounds, 5U);
+      bucket->demote().get();
+      ++rounds;
+    }
+    EXPECT_GE(rounds, 2U);
+
+    expect_split_into_pieces(hot, PIECE_SIZE, NUM_PIECES);
+    {
+      auto t = create_read_test_transaction();
+      expect_cold(t, promoted);
+      for (unsigned i = 0; i < NUM_PIECES; ++i) {
+	expect_cold(t, (hot + i * PIECE_SIZE).checked_to_laddr());
+      }
+    }
+    check();
+    replay();
+    check();
   });
 }
 
