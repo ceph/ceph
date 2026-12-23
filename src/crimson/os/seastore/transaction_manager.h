@@ -528,7 +528,27 @@ public:
     extent_len_t partial_len,
     lextent_init_func_t<T> maybe_init = [](T&) {})
   {
-    LOG_PREFIX(TransactionManager::read_pin);
+    auto ret = co_await read_pin_maybe_damaged<T>(
+      t, std::move(pin), partial_off, partial_len, std::move(maybe_init));
+    if (ret.extent->is_damaged()) {
+      LOG_PREFIX(TransactionManager::read_pin);
+      SUBDEBUGT(seastore_tm, "EIO, damaged -- {}", t, *ret.extent);
+      co_await base_iertr::future<>(
+	crimson::ct_error::input_output_error::make());
+    }
+    co_return ret;
+  }
+
+  /// read_pin() for those who do not use the content, but pass it on
+  template <typename T>
+  base_iertr::future<maybe_indirect_extent_t<T>> read_pin_maybe_damaged(
+    Transaction &t,
+    LBAMapping pin,
+    extent_len_t partial_off,
+    extent_len_t partial_len,
+    lextent_init_func_t<T> maybe_init = [](T&) {})
+  {
+    LOG_PREFIX(TransactionManager::read_pin_maybe_damaged);
     static_assert(is_logical_type(T::TYPE));
     assert(is_aligned(partial_off, get_block_size()));
     assert(is_aligned(partial_len, get_block_size()));
@@ -946,14 +966,16 @@ public:
    * alloc_and_copy_data_extents
    *
    * Same as alloc_and_copy_non_data_extent(), for OBJECT_DATA_BLOCK,
-   * which may span multiple destination extents.
+   * which may span multiple destination extents. bl is the content of
+   * src_extent, or a part of it.
    */
   move_region_iertr::future<> alloc_and_copy_data_extents(
     Transaction &t,
     laddr_t dst_key,
     extent_len_t length,
     LBAMapping &dst,
-    ceph::bufferlist bl);
+    ceph::bufferlist bl,
+    LogicalChildNodeRef src_extent);
 
   /* alloc_extents
    *
@@ -1476,6 +1498,17 @@ public:
 
   ~TransactionManager();
 
+  /// Whether an extent that keeps some of the data of this one can be written.
+  ///
+  /// If the device cannot read this one, zeros take the place of the data, and
+  /// CachedExtent::copy_damage() lets reads fail until the object is repaired.
+  /// This needs a checksum at the new place that each read compares, also one
+  /// that needs a part of the extent only. Otherwise, the write has to fail.
+  bool can_copy(const CachedExtent &extent) const {
+    return !extent.is_unreadable() ||
+      (full_extent_integrity_check && cache->is_new_data_checked());
+  }
+
 private:
   friend class Transaction;
 
@@ -1590,7 +1623,11 @@ private:
     return v;
   }
 
-  /// Returns EIO if the extent is damaged, see Cache::finish_load()
+  /// Read an extent to write it to another place.
+  ///
+  /// An extent with a bad checksum is returned: it may well belong to an object
+  /// that nobody reads before it is repaired. It must stay damaged at the new
+  /// place, see CachedExtent::copy_damage(). Returns EIO if there is no content.
   base_iertr::future<LogicalChildNodeRef> read_cursor_by_type(
     Transaction &t,
     LBACursorRef cursor,
@@ -1613,7 +1650,7 @@ private:
       ext = co_await cursor_to_extent_by_type(
 	t, cursor, v.get_child_pos(), type);
     }
-    if (ext->is_damaged()) {
+    if (ext->is_unreadable()) {
       co_await base_iertr::future<>(
 	crimson::ct_error::input_output_error::make());
     }
@@ -1684,7 +1721,8 @@ private:
       if (full_extent_integrity_check) {
         SUBTRACET(seastore_tm, "{} reading pin...", t, pin);
         // read the entire extent from disk (See: pin_to_extent)
-        auto maybe_indirect_extent = co_await read_pin<T>(t, pin);
+        auto maybe_indirect_extent = co_await read_pin_maybe_damaged<T>(
+          t, pin, 0, original_len);
         assert(!maybe_indirect_extent.is_indirect());
         assert(!maybe_indirect_extent.is_clone);
         extent = maybe_indirect_extent.extent;
@@ -1731,7 +1769,8 @@ private:
         }
       }
 
-      if (full_extent_integrity_check) {
+      const bool damaged = extent && extent->is_damaged();
+      if (full_extent_integrity_check && !damaged) {
         ceph_assert(extent && extent->is_fully_loaded());
         // CRC_NULL shouldn't be possible when full extent
         // integrity checks are enabled.
@@ -1740,7 +1779,7 @@ private:
 
       std::optional<ceph::bufferptr> original_bptr;
       // TODO: preserve the bufferspace if partially loaded
-      if (extent && extent->is_fully_loaded()) {
+      if (extent && extent->is_fully_loaded() && !damaged) {
         SUBDEBUGT(seastore_tm, "extent fully loaded...", t);
         ceph_assert(extent->is_data_stable());
         ceph_assert(extent->get_length() >= original_len);
@@ -1810,6 +1849,13 @@ private:
             LogicalChildNode&>(*remapped_extent);
           auto lcold_ext = cold_ext->template cast<LogicalChildNode>();
           lremapped.set_shadow(lcold_ext);
+        }
+        if (damaged) {
+          // It is not known which piece has the damage. All of them get the
+          // checksum of the whole, which none matches: reads must go on to
+          // fail until the object is repaired. See remap_mappings().
+          remapped_extent->set_last_committed_crc(
+            extent->get_last_committed_crc());
         }
         // user must initialize the logical extent themselves.
         remapped_extent->set_seen_by_users();

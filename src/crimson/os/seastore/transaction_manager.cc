@@ -735,7 +735,7 @@ TransactionManager::update_lba_mappings(
         // CLEANER trnasactions, because the crc of the original extent may
         // be reused.
         // also see rewrite_logical_extent()
-	if (!extent->get_last_committed_crc()) {
+	if (!extent->get_last_committed_crc() && !extent->is_damaged()) {
 	  if (get_checksum_needed(extent->get_paddr())) {
 	    extent->set_last_committed_crc(extent->calc_crc32c());
 	  } else {
@@ -743,7 +743,9 @@ TransactionManager::update_lba_mappings(
 	  }
 	}
 #ifndef NDEBUG
-	if (get_checksum_needed(extent->get_paddr())) {
+	if (extent->is_damaged()) {
+	  // keeps the checksum that it should have
+	} else if (get_checksum_needed(extent->get_paddr())) {
 	  assert(extent->get_last_committed_crc() == extent->calc_crc32c());
 	} else {
 	  assert(extent->get_last_committed_crc() == CRC_NULL);
@@ -1042,8 +1044,23 @@ TransactionManager::rewrite_logical_extent(
     assert(get_extent_category(extent->get_type()) == data_category_t::DATA);
 
     auto length = extent->get_length();
+    checksum_t pin_crc = CRC_NULL;
+    if (!extent->is_fully_loaded()) {
+      auto cursor = co_await lba_manager->get_cursor(
+	t, *extent
+      ).handle_error_interruptible(
+	rewrite_extent_iertr::pass_further{},
+	crimson::ct_error::assert_all("unexpected enoent")
+      );
+      pin_crc = cursor->get_checksum();
+    }
+    // waits for the io of an extent that is being loaded, too
     extent = co_await cache->read_extent_maybe_partial(
-      t, std::move(extent), 0, length);
+      t, std::move(extent), 0, length, pin_crc);
+    if (extent->is_unreadable()) {
+      co_await rewrite_extent_iertr::future<>(
+	crimson::ct_error::input_output_error::make());
+    }
     assert(extent->is_fully_loaded());
     cache->retire_extent(t, extent);
     std::vector<CachedExtentRef> extents;
@@ -1211,7 +1228,8 @@ TransactionManager::alloc_and_copy_data_extents(
   laddr_t dst_key,
   extent_len_t length,
   LBAMapping &dst,
-  ceph::bufferlist bl)
+  ceph::bufferlist bl,
+  LogicalChildNodeRef src_extent)
 {
   auto extents = co_await alloc_data_extents<ObjectDataBlock>(
     t, laddr_hint_t::create_as_fixed(dst_key), length, dst
@@ -1225,6 +1243,9 @@ TransactionManager::alloc_and_copy_data_extents(
     assert(off + ext.get_length() <= length);
     iter.copy(ext.get_length(), ext.get_bptr().c_str());
     off += ext.get_length();
+    if (src_extent->is_damaged()) {
+      ext.copy_damage(*src_extent);
+    }
   }
 }
 
@@ -1264,11 +1285,22 @@ TransactionManager::move_region(
         switch (src.get_extent_type()) {
         case extent_types_t::OBJECT_DATA_BLOCK:
           {
-            auto maybe_indirect_extent = co_await read_pin<ObjectDataBlock>(
-              t, src);
+            auto maybe_indirect_extent =
+              co_await read_pin_maybe_damaged<ObjectDataBlock>(
+                t, src, 0, src.get_length());
+            if (!can_copy(*maybe_indirect_extent.extent)) {
+              co_await move_region_iertr::future<>(
+                crimson::ct_error::input_output_error::make());
+            }
+            ceph::bufferlist bl;
+            if (maybe_indirect_extent.extent->is_unreadable()) {
+              bl.append_zero(src.get_length());
+            } else {
+              bl = maybe_indirect_extent.get_bl();
+            }
             co_await alloc_and_copy_data_extents(
-              t, this_dst_key, src.get_length(), dst,
-              maybe_indirect_extent.get_bl());
+              t, this_dst_key, src.get_length(), dst, std::move(bl),
+              maybe_indirect_extent.extent);
             // alloc_and_copy_data_extents() above inserted a new mapping
             src = co_await src.refresh();
           }
@@ -1329,7 +1361,7 @@ TransactionManager::move_region(
             ceph::bufferlist bl;
             bl.append(loaded_extent->get_bptr());
             co_await alloc_and_copy_data_extents(
-              t, this_dst_key, src.get_length(), dst, bl);
+              t, this_dst_key, src.get_length(), dst, bl, loaded_extent);
           }
           break;
         case extent_types_t::OMAP_LEAF:
@@ -1411,8 +1443,18 @@ TransactionManager::promote_extent(
   // fill extent if it's not fully loaded
   if (!extent->is_fully_loaded()) {
     ceph_assert(extent->get_type() == extent_types_t::OBJECT_DATA_BLOCK);
+    auto cursor = co_await lba_manager->get_cursor(
+      t, *orig_ext
+    ).handle_error_interruptible(
+      promote_extent_iertr::pass_further(),
+      crimson::ct_error::assert_all("invalid error"));
     extent = co_await cache->read_extent_maybe_partial(
-      t, extent->cast<ObjectDataBlock>(), 0, extent->get_length());
+      t, extent->cast<ObjectDataBlock>(), 0, extent->get_length(),
+      cursor->get_checksum());
+  }
+  if (extent->is_damaged()) {
+    WARNT("not promoting a damaged extent -- {}", t, *extent);
+    co_return;
   }
 
   cache->retire_extent(t, extent);
@@ -2144,9 +2186,18 @@ TransactionManager::copy_extent_range(
   SUBDEBUGT(seastore_tm,
     "copy {} 0x{:x}~0x{:x} -> {}",
     t, mapping, clone_offset, clone_len, dst_laddr);
-  auto read = co_await read_pin<ObjectDataBlock>(
+  auto read = co_await read_pin_maybe_damaged<ObjectDataBlock>(
     t, mapping, clone_offset, clone_len);
-  auto bl = read.get_range(clone_offset, clone_len);
+  if (!can_copy(*read.extent)) {
+    co_await clone_iertr::future<>(
+      crimson::ct_error::input_output_error::make());
+  }
+  ceph::bufferlist bl;
+  if (read.extent->is_unreadable()) {
+    bl.append_zero(clone_len);
+  } else {
+    bl = read.get_range(clone_offset, clone_len);
+  }
   ceph_assert(bl.length() == clone_len);
   auto exts = co_await alloc_data_extents<ObjectDataBlock>(
     t,
@@ -2165,6 +2216,9 @@ TransactionManager::copy_extent_range(
                 (dst_laddr + copied).checked_to_laddr());
     iter.copy(extent->get_length(), extent->get_bptr().c_str());
     copied += extent->get_length();
+    if (read.extent->is_damaged()) {
+      extent->copy_damage(*read.extent);
+    }
   }
   ceph_assert(copied == clone_len);
   auto last = co_await get_pin(t, *exts.back()

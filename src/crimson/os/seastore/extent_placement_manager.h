@@ -758,6 +758,16 @@ public:
     return !devices_by_id[addr.get_device_id()]->is_end_to_end_data_protection();
   }
 
+  /// Returns true if get_checksum_needed() is, for all the devices
+  bool is_checksum_needed_everywhere() const {
+    for (auto *device : devices_by_id) {
+      if (device && device->is_end_to_end_data_protection()) {
+	return false;
+      }
+    }
+    return true;
+  }
+
   rewrite_gen_t get_max_hot_gen() const {
     return hot_tier_generations - 1;
   }

@@ -49,8 +49,10 @@ public:
     laddr_hint_t hint;
     hint.addr = laddr_t::from_byte_offset(0);
     hint.addr.set_pool(1);
-    hint.condition = laddr_conflict_condition_t::all_at_object_content;
-    hint.policy = laddr_conflict_policy_t::linear_search;
+    // The first object gets this address, any other one a random address, as
+    // laddr_hint_t::create_fresh_object_data_hint() does it.
+    hint.condition = laddr_conflict_condition_t::object_prefix_at_object_id;
+    hint.policy = laddr_conflict_policy_t::gen_random;
     hint.block_size = laddr_t::UNIT_SIZE;
     return hint;
   }
@@ -239,6 +241,27 @@ struct object_data_handler_test_t:
       })).unsafe_get();
   }
 
+  // clone_range() from the object of snap to head
+  void clone_range(
+    Transaction &t, objaddr_t offset, extent_len_t len, snapid_t snap) {
+    auto &src = get_object(snap);
+    memcpy(
+      head.known_contents.c_str() + offset,
+      src.known_contents.c_str() + offset,
+      len);
+    head.size = std::max<extent_len_t>(head.size, offset + len);
+    with_trans_intr(
+      t, seastar::coroutine::lambda([&](auto &t)
+				    -> ObjectDataHandler::clone_ret {
+	ObjectDataHandler objhandler(MAX_OBJECT_SIZE);
+	co_await objhandler.clone_range(
+	  ObjectDataHandler::context_t{
+	    *tm, t, *src.onode, &*head.onode
+	  },
+	  offset, len, offset);
+      })).unsafe_get();
+  }
+
   void write(
     Transaction &t, objaddr_t offset, extent_len_t len,
     char fill, snapid_t snap = CEPH_NOSNAP) {
@@ -280,17 +303,17 @@ struct object_data_handler_test_t:
     return submit_transaction(std::move(t));
   }
 
-  laddr_t get_laddr(objaddr_t offset) {
-    auto odata = head.onode->get_layout().object_data.get();
+  laddr_t get_laddr(objaddr_t offset, snapid_t snap = CEPH_NOSNAP) {
+    auto odata = get_object(snap).onode->get_layout().object_data.get();
     return (odata.get_reserved_data_base() + offset).checked_to_laddr();
   }
 
   // offset is the start of an extent
-  paddr_t get_paddr(objaddr_t offset) {
+  paddr_t get_paddr(objaddr_t offset, snapid_t snap = CEPH_NOSNAP) {
     auto t = create_read_transaction();
-    auto pins = get_mappings(*t, offset, epm->get_block_size());
+    auto pins = get_mappings(*t, offset, epm->get_block_size(), snap);
     EXPECT_EQ(pins.size(), 1);
-    EXPECT_EQ(pins.front().get_key(), get_laddr(offset));
+    EXPECT_EQ(pins.front().get_key(), get_laddr(offset, snap));
     return pins.front().get_val();
   }
 
@@ -318,10 +341,12 @@ struct object_data_handler_test_t:
   // Returns true if the read fails with EIO. The object data handler reads the
   // extents in one batch.
   seastar::future<bool> batch_is_eio(
-    Transaction &t, objaddr_t offset, extent_len_t len) {
-    return with_trans_intr(t, [this, offset, len](auto &t) {
+    Transaction &t, objaddr_t offset, extent_len_t len,
+    snapid_t snap = CEPH_NOSNAP) {
+    auto &onode = *get_object(snap).onode;
+    return with_trans_intr(t, [this, offset, len, &onode](auto &t) {
       return ObjectDataHandler(MAX_OBJECT_SIZE).read(
-	ObjectDataHandler::context_t{*tm, t, *head.onode}, offset, len);
+	ObjectDataHandler::context_t{*tm, t, onode}, offset, len);
     }).safe_then([](auto) {
       return seastar::make_ready_future<bool>(false);
     }).handle_error(
@@ -399,6 +424,131 @@ struct object_data_handler_test_t:
     EXPECT_TRUE(eio3);
   }
 
+  // Rewrites the extent at offset like the cleaner does
+  void rewrite_extent(objaddr_t offset) {
+    auto t = tm->create_transaction(
+      Transaction::src_t::CLEANER_MAIN,
+      "test_rewrite_extent",
+      CACHE_HINT_NOCACHE);
+    std::vector<CachedExtentRef> extents;
+    with_trans_intr(*t, [&, this](auto &t) {
+      return lba_manager->get_cursor(t, get_laddr(offset)
+      ).si_then([&, this](auto cursor) {
+	return tm->read_cursor_by_type(
+	  t, std::move(cursor), extent_types_t::OBJECT_DATA_BLOCK);
+      }).si_then([&, this](auto extent) {
+	extents.emplace_back(std::move(extent));
+	return tm->rewrite_extents(
+	  t,
+	  extents,
+	  MIN_REWRITE_GENERATION,
+	  PLACEMENT_HINT_NULL,
+	  seastar::lowres_system_clock::now());
+      }).si_then([&, this] {
+	return tm->submit_transaction_direct(t);
+      });
+    }).unsafe_get();
+  }
+
+  // Unaligned writes to a damaged extent: they must not fail, and they must
+  // not give the bytes that they keep of it a good checksum.
+  void test_unaligned_overwrite_bad_checksum() {
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    restart();
+    // far away from what is written
+    flip_byte(get_paddr(base) + (8 << 10));
+
+    // see overwrite_bad_checksum
+    auto reader = create_read_transaction();
+    if (!is_full_check()) {
+      EXPECT_TRUE(batch_is_eio(*reader, base, len).get());
+    }
+    {
+      auto t = create_mutate_transaction();
+      write(*t, base + (32 << 10) + 512, 1 << 10, 'b');
+      // goes into the new block of the first write
+      write(*t, base + (32 << 10) + (2 << 10), 1 << 10, 'c');
+      submit_transaction(std::move(t));
+    }
+    reader.reset();
+
+    auto check = [&, this] {
+      EXPECT_EQ(get_mappings(base, len).size(), 3);
+      EXPECT_TRUE(batch_is_eio(base, 32 << 10));
+      EXPECT_TRUE(batch_is_eio(base + (32 << 10), 4 << 10));
+      EXPECT_TRUE(batch_is_eio(base + (36 << 10), 28 << 10));
+    };
+    check();
+    restart();
+    check();
+
+    // new data is good
+    write(base, len, 'd');
+    read(base, len);
+    restart();
+    read(base, len);
+    enable_max_extent_size();
+  }
+
+  // An unaligned clone_range() from an object with one damaged extent: only
+  // what comes from that extent is damaged in the destination.
+  void test_clone_range_bad_source(bool device_error, bool onto_pending) {
+    enable_max_extent_size();
+    const snapid_t src = 1;
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    const extent_len_t piece = 8 << 10;
+    write(base, len, 'a', src);
+    // like a snapshot or a rollback object of the source
+    head.onode->set_sibling_object_id(get_laddr(0, src).get_local_object_id());
+    write(base, len, 'b');
+    restart();
+    const auto damaged = get_paddr(base + piece, src);
+    auto reader = create_read_transaction();
+    if (device_error) {
+      get_segment_device()->set_unreadable(damaged);
+    } else {
+      flip_byte(damaged);
+      // see overwrite_bad_checksum
+      if (!is_full_check()) {
+	EXPECT_TRUE(batch_is_eio(*reader, base, len, src).get());
+      }
+    }
+    {
+      auto t = create_mutate_transaction();
+      if (onto_pending) {
+	write(*t, base + piece, 4 << 10, 'c');
+      }
+      if (device_error && !is_full_check()) {
+	// a read of a part of the copy would not find the damage
+	EXPECT_TRUE(
+	  clone_range_is_eio(*t, base + piece + 512, 2 * piece, src));
+	return;
+      }
+      clone_range(*t, base + piece + 512, 2 * piece, src);
+      submit_transaction(std::move(t));
+    }
+    reader.reset();
+
+    auto check = [&, this] {
+      read(base, piece);
+      EXPECT_TRUE(batch_is_eio(base + (8 << 10), 4 << 10));
+      if (onto_pending) {
+	EXPECT_TRUE(batch_is_eio(base + (12 << 10), 4 << 10));
+      } // else it shares the extent of the source
+      read(base + (16 << 10), len - (16 << 10));
+    };
+    check();
+    if (device_error) {
+      get_segment_device()->clear_unreadable();
+    }
+    restart();
+    check();
+  }
+
   bool is_full_check() const {
     return std::get<1>(GetParam()) == integrity_check_t::FULL_CHECK;
   }
@@ -472,9 +622,10 @@ struct object_data_handler_test_t:
   std::list<LBAMapping> get_mappings(
     Transaction &t,
     objaddr_t offset,
-    extent_len_t length) {
+    extent_len_t length,
+    snapid_t snap = CEPH_NOSNAP) {
     auto ret = with_trans_intr(t, [&](auto &t) {
-      auto &layout = head.onode->get_layout();
+      auto &layout = get_object(snap).onode->get_layout();
       auto odata = layout.object_data.get();
       auto obase = odata.get_reserved_data_base();
       return tm->get_pins(t, (obase + offset).checked_to_laddr(), length);
@@ -1362,6 +1513,346 @@ TEST_P(object_data_handler_test_t, read_wrong_once_shared_extent) {
       read(base, len);
       read(base, len, snap);
     }
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, rewrite_bad_checksum) {
+  run_async([this] {
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    const extent_len_t piece = 8 << 10;
+    write(base, len, 'a');
+    restart();
+    const auto paddr = get_paddr(base);
+    flip_byte(paddr + (8 << 10));
+
+    // the damage must be found at the new place, too
+    rewrite_extent(base);
+    EXPECT_NE(get_paddr(base), paddr);
+    EXPECT_TRUE(batch_is_eio(base, len));
+    restart();
+    EXPECT_TRUE(batch_is_eio(base, len));
+
+    // It is not known which piece has the damage. The size of the extents
+    // is limited to that of a piece from here on.
+    enable_max_extent_size();
+    rewrite_extent(base);
+    restart();
+    for (extent_len_t off = 0; off < len; off += piece) {
+      EXPECT_TRUE(batch_is_eio(base + off, piece));
+    }
+
+    // new data is good
+    write(base, len, 'b');
+    read(base, len);
+  });
+}
+
+TEST_P(object_data_handler_test_t, overwrite_bad_checksum) {
+  run_async([this] {
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    restart();
+    flip_byte(get_paddr(base) + (8 << 10));
+
+    // Without the full check, the overwrite does not load the extent. It only
+    // knows of the damage if another transaction has the extent.
+    auto reader = create_read_transaction();
+    if (!is_full_check()) {
+      EXPECT_TRUE(batch_is_eio(*reader, base, len).get());
+    }
+    write(base + (32 << 10), 4 << 10, 'b');
+    reader.reset();
+
+    // what is left of the old extent is still bad
+    auto check = [&, this] {
+      EXPECT_EQ(get_mappings(base, len).size(), 3);
+      EXPECT_TRUE(batch_is_eio(base, 32 << 10));
+      EXPECT_TRUE(batch_is_eio(base + (36 << 10), 28 << 10));
+      read(base + (32 << 10), 4 << 10);
+    };
+    check();
+    restart();
+    check();
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, unaligned_overwrite_bad_checksum) {
+  run_async([this] {
+    test_unaligned_overwrite_bad_checksum();
+  });
+}
+
+TEST_P(object_data_handler_test_t, delta_unaligned_overwrite_bad_checksum) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // there, the data has no checksum with delta based overwrites
+    }
+    enable_delta_based_overwrite();
+    test_unaligned_overwrite_bad_checksum();
+    disable_delta_based_overwrite();
+  });
+}
+
+TEST_P(object_data_handler_test_t, unaligned_overwrite_bad_edges) {
+  run_async([this] {
+    enable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    const extent_len_t piece = 8 << 10;
+    write(base, len, 'a');
+    restart();
+    flip_byte(get_paddr(base + (8 << 10)));
+    flip_byte(get_paddr(base + (48 << 10)));
+
+    // see overwrite_bad_checksum
+    auto reader = create_read_transaction();
+    if (!is_full_check()) {
+      EXPECT_TRUE(batch_is_eio(*reader, base, len).get());
+    }
+    write(base + (8 << 10) + 512, 40 << 10, 'b');
+    reader.reset();
+
+    // only the first and the last new block have bytes of a damaged extent
+    auto check = [&, this] {
+      read(base, piece);
+      EXPECT_TRUE(batch_is_eio(base + (8 << 10), 4 << 10));
+      read(base + (12 << 10), 36 << 10);
+      EXPECT_TRUE(batch_is_eio(base + (48 << 10), 4 << 10));
+      EXPECT_TRUE(batch_is_eio(base + (52 << 10), 4 << 10));
+      read(base + (56 << 10), piece);
+    };
+    check();
+    restart();
+    check();
+  });
+}
+
+TEST_P(object_data_handler_test_t, unaligned_append_bad_checksum) {
+  run_async([this] {
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    write(base, 62 << 10, 'a');
+    restart();
+    flip_byte(get_paddr(base) + (8 << 10));
+
+    // see overwrite_bad_checksum
+    auto reader = create_read_transaction();
+    if (!is_full_check()) {
+      EXPECT_TRUE(batch_is_eio(*reader, base, 64 << 10).get());
+    }
+    write(base + (62 << 10), 5 << 10, 'b');
+    write(base + (67 << 10), 8 << 10, 'c');
+    reader.reset();
+
+    // the damage does not go on with the appends
+    auto check = [&, this] {
+      EXPECT_TRUE(batch_is_eio(base, 60 << 10));
+      EXPECT_TRUE(batch_is_eio(base + (60 << 10), 4 << 10));
+      read(base + (64 << 10), 12 << 10);
+    };
+    check();
+    restart();
+    check();
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, unaligned_overwrite_device_error) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot fail
+    }
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    restart();
+    // in the block that is written, so that it is read without the full check
+    get_segment_device()->set_unreadable(get_paddr(base) + (32 << 10));
+    if (!is_full_check()) {
+      // a read of a part of the new data would not find the damage
+      auto t = create_mutate_transaction();
+      EXPECT_TRUE(write_is_eio(*t, base + (32 << 10) + 512, 1 << 10));
+      enable_max_extent_size();
+      return;
+    }
+    write(base + (32 << 10) + 512, 1 << 10, 'b');
+
+    auto check = [&, this] {
+      EXPECT_TRUE(batch_is_eio(base, 32 << 10));
+      EXPECT_TRUE(batch_is_eio(base + (32 << 10), 4 << 10));
+      EXPECT_TRUE(batch_is_eio(base + (36 << 10), 28 << 10));
+    };
+    check();
+    // the new block has zeros where the old bytes could not be read
+    get_segment_device()->clear_unreadable();
+    restart();
+    check();
+
+    // new data is good
+    write(base, len, 'c');
+    read(base, len);
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, clone_range_bad_checksum) {
+  run_async([this] {
+    test_clone_range_bad_source(false, false);
+  });
+}
+
+TEST_P(object_data_handler_test_t, clone_range_bad_checksum_onto_pending) {
+  run_async([this] {
+    test_clone_range_bad_source(false, true);
+  });
+}
+
+TEST_P(object_data_handler_test_t, clone_range_device_error) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot fail
+    }
+    test_clone_range_bad_source(true, false);
+  });
+}
+
+TEST_P(object_data_handler_test_t, clone_range_device_error_onto_pending) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot fail
+    }
+    test_clone_range_bad_source(true, true);
+  });
+}
+
+// Two different objects do not share extents, so all of the data is copied.
+TEST_P(object_data_handler_test_t, clone_range_device_error_other_object) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot fail
+    }
+    enable_max_extent_size();
+    const snapid_t src = 1;
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 32 << 10;
+    const extent_len_t piece = 8 << 10;
+    write(base, len, 'a', src);
+    write(base, len, 'b');
+    EXPECT_NE(get_laddr(0, src).get_object_prefix(),
+	      get_laddr(0).get_object_prefix());
+    restart();
+    get_segment_device()->set_unreadable(get_paddr(base + piece, src));
+    {
+      auto t = create_mutate_transaction();
+      if (!is_full_check()) {
+	// a read of a part of the copy would not find the damage
+	EXPECT_TRUE(clone_range_is_eio(*t, base, 2 * piece, src));
+	return;
+      }
+      clone_range(*t, base, 2 * piece, src);
+      submit_transaction(std::move(t));
+    }
+
+    auto check = [&, this] {
+      read(base, piece);
+      EXPECT_TRUE(batch_is_eio(base + piece, piece));
+      read(base + 2 * piece, len - 2 * piece);
+    };
+    check();
+    // the copy has zeros
+    get_segment_device()->clear_unreadable();
+    restart();
+    check();
+    read(base, len, src);
+  });
+}
+
+// A rename to another object copies what the object shares with its clones
+TEST_P(object_data_handler_test_t, rename_device_error) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot fail
+    }
+    enable_max_extent_size();
+    const snapid_t snap = 1;
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 32 << 10;
+    const extent_len_t piece = 8 << 10;
+    write(base, len, 'a');
+    {
+      auto t = create_mutate_transaction();
+      clone(*t, snap);
+      submit_transaction(std::move(t));
+    }
+    restart();
+    get_segment_device()->set_unreadable(get_paddr(base + piece, snap));
+
+    test_object_t dst;
+    dst.reset();
+    {
+      auto t = create_mutate_transaction();
+      ObjectDataHandler objhandler(MAX_OBJECT_SIZE);
+      const bool eio = step_is_eio(*t, [&, this](auto &t) {
+	return objhandler.rename(
+	  ObjectDataHandler::context_t{*tm, t, *head.onode, &*dst.onode});
+      });
+      // a read of a part of the copy would not find the damage
+      EXPECT_EQ(eio, !is_full_check());
+      if (eio) {
+	return;
+      }
+      submit_transaction(std::move(t));
+    }
+    head.onode = dst.onode;
+    EXPECT_NE(get_laddr(0, snap).get_object_prefix(),
+	      get_laddr(0).get_object_prefix());
+
+    auto check = [&, this] {
+      read(base, piece);
+      EXPECT_TRUE(batch_is_eio(base + piece, piece));
+      read(base + 2 * piece, len - 2 * piece);
+    };
+    check();
+    // the copy has zeros
+    get_segment_device()->clear_unreadable();
+    restart();
+    check();
+    read(base, len, snap);
+  });
+}
+
+TEST_P(object_data_handler_test_t, truncate_bad_checksum) {
+  run_async([this] {
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    restart();
+    flip_byte(get_paddr(base) + (8 << 10));
+
+    // see overwrite_bad_checksum
+    auto reader = create_read_transaction();
+    if (!is_full_check()) {
+      EXPECT_TRUE(batch_is_eio(*reader, base, len).get());
+    }
+    truncate(base + (32 << 10) + 512);
+    reader.reset();
+
+    auto check = [&, this] {
+      EXPECT_TRUE(batch_is_eio(base, 32 << 10));
+      EXPECT_TRUE(batch_is_eio(base + (32 << 10), 4 << 10));
+      read(base + (36 << 10), 28 << 10);
+    };
+    check();
+    restart();
+    check();
     enable_max_extent_size();
   });
 }

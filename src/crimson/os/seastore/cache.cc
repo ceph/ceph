@@ -2367,7 +2367,10 @@ void Cache::complete_commit(
       i->set_paddr(final_block_start.add_relative(i->get_paddr()));
     }
 #ifndef NDEBUG
-    if (i->get_paddr().is_root() || epm.get_checksum_needed(i->get_paddr())) {
+    if (i->is_damaged()) {
+      // rewritten as it was, see CachedExtent::copy_damage()
+    } else if (i->get_paddr().is_root() ||
+               epm.get_checksum_needed(i->get_paddr())) {
       assert(i->get_last_committed_crc() == i->calc_crc32c());
     } else {
       assert(i->get_last_committed_crc() == CRC_NULL);

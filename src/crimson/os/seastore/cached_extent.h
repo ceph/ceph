@@ -505,7 +505,9 @@ public:
       get_length(),
       get_bptr().c_str());
     set_modify_time(e.get_modify_time());
-    if (!may_modify) {
+    if (e.is_damaged()) {
+      copy_damage(e);
+    } else if (!may_modify) {
       set_last_committed_crc(e.get_last_committed_crc());
     }
     on_rewrite(t, e, o);
@@ -679,6 +681,19 @@ public:
   /// Returns true if the device could not read the content
   bool is_unreadable() const {
     return damage == damage_t::UNREADABLE;
+  }
+
+  /// Some of the content is a copy of other's. It must not get a checksum that
+  /// matches, which would hide the damage.
+  ///
+  /// If other is unreadable, there are zeros instead of its content, see
+  /// TransactionManager::can_copy(). This extent itself can be read.
+  void copy_damage(const CachedExtent &other) {
+    assert(other.is_damaged());
+    damage = damage_t::BAD_CHECKSUM;
+    // CRC_NULL would mean that there is no checksum to compare with
+    last_committed_crc = other.last_committed_crc != CRC_NULL ?
+      other.last_committed_crc : ~CRC_NULL;
   }
 
   /// Return journal location of oldest relevant delta, only valid while DIRTY

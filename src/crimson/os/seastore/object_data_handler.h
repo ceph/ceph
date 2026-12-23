@@ -203,8 +203,27 @@ struct data_t {
   std::optional<bufferlist> bl;
   std::optional<bufferlist> tailbl;
   std::optional<bufferlist> tail_padding;
+
+  // The damaged extent that headbl or head_padding, bl, or tailbl or
+  // tail_padding was read from, if it is damaged. The extent that these bytes
+  // are written to must be damaged, too, see CachedExtent::copy_damage().
+  LogicalChildNodeRef head_damage;
+  LogicalChildNodeRef bl_damage;
+  LogicalChildNodeRef tail_damage;
+
   data_t() = default;
-  data_t(std::optional<bufferlist> &&_bl) : bl(std::move(_bl)) {}
+  data_t(
+    std::optional<bufferlist> &&_bl,
+    LogicalChildNodeRef _bl_damage = nullptr)
+    : bl(std::move(_bl)), bl_damage(std::move(_bl_damage)) {}
+  // headbl and tailbl have become a part of bl
+  void merge_damage() {
+    if (!bl_damage) {
+      bl_damage = head_damage ? head_damage : tail_damage;
+    }
+    head_damage.reset();
+    tail_damage.reset();
+  }
   void merge_head(extent_len_t block_size) {
     assert(head_padding.has_value());
     if (headbl) {
@@ -426,7 +445,8 @@ private:
     objaddr_t offset,
     extent_len_t len,
     std::optional<bufferlist> &&bl,
-    LBAMapping first_mapping);
+    LBAMapping first_mapping,
+    LogicalChildNodeRef bl_damage = nullptr);
 
   /**
    * do_clone

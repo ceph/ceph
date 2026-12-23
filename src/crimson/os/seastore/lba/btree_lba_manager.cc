@@ -1452,8 +1452,10 @@ BtreeLBAManager::remap_mappings(
       }
       val.len = remap.len;
       val.refcount = EXTENT_DEFAULT_REF_COUNT;
-      // Checksum will be updated when the committing the transaction
-      val.checksum = CRC_NULL;
+      // Checksum will be updated when the committing the transaction,
+      // but for a piece of a damaged extent, which already has one
+      val.checksum =
+        remap.extent ? remap.extent->get_last_committed_crc() : CRC_NULL;
       val.type = type;
       return val;
     };
