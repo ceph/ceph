@@ -624,7 +624,7 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
       std::move(txn), std::move(obc), std::move(new_clone),
       std::move(rollback_to), std::move(head_obc), pg_log, rmw_pipeline);
   op->hoid = hoid;
-  //op->delta_stats = delta_stats;
+  op->delta_stats = osd_op_p.delta_stats;
   op->version = osd_op_p.at_version;
   op->trim_to = osd_op_p.pg_trim_to;
   op->pg_committed_to = std::max(

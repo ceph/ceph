@@ -17,6 +17,9 @@ struct osd_op_params_t {
   bool user_modify = false;
   ObjectCleanRegions clean_regions;
   interval_set<uint64_t> modified_ranges;
-  //TODO: Move delta_stats to osd_op_params_t
+  /// What the op changes in the stats of the PG. The backend adds it when it
+  /// sends the op: until then an interval change can drop the op, and the
+  /// client's request is then executed again.
+  object_stat_sum_t delta_stats;
   osd_op_params_t() = default;
 };

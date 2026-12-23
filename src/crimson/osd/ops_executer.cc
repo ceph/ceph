@@ -963,7 +963,7 @@ OpsExecuter::flush_changes_and_submit(
 
     // must follow prepare_head_update(): it accounts for the bytes the newest
     // clone now holds on to.
-    apply_stats();
+    osd_op_params->delta_stats = delta_stats;
 
     if (auto log_rit = log_entries.rbegin(); log_rit != log_entries.rend()) {
       ceph_assert(log_rit->version == osd_op_params->at_version);

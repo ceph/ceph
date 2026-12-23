@@ -116,6 +116,7 @@ ReplicatedBackend::submit_transaction(
   auto txn = std::move(t);
   auto osd_op_p = std::move(opp);
   auto _new_clone = std::move(new_clone);
+  pg.apply_stats(hoid, osd_op_p.delta_stats);
 
   // before the first suspension point, so that the next request on these
   // obcs sees the new xattrs and omap header
