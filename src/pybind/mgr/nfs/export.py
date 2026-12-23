@@ -1365,6 +1365,14 @@ class ExportMgr:
         new_export_dict['path'] = normalize_path(new_export_dict['path'])
         new_export_dict['pseudo'] = normalize_path(new_export_dict['pseudo'])
 
+        export_id = new_export_dict.get('export_id')
+        if export_id is not None:
+            if isinstance(export_id, bool) or not isinstance(export_id, int):
+                raise NFSInvalidOperation(f'Export ID {export_id!r} must be an integer')
+            if export_id < 0:
+                raise NFSInvalidOperation(
+                    f'Export ID {export_id} is invalid, it cannot be negative')
+
         old_export = self._fetch_export(cluster_id, new_export_dict['pseudo'])
         if old_export:
             # Check if export id matches
@@ -1373,14 +1381,11 @@ class ExportMgr:
                     raise NFSInvalidOperation('Export ID changed, Cannot update export')
             else:
                 new_export_dict['export_id'] = old_export.export_id
-        elif new_export_dict.get('export_id'):
-            old_export = self._fetch_export_obj(cluster_id, new_export_dict['export_id'])
-            if old_export:
-                # re-fetch via old pseudo
-                old_export = self._fetch_export(cluster_id, old_export.pseudo)
-                assert old_export
-                log.debug("export %s pseudo %s -> %s",
-                          old_export.export_id, old_export.pseudo, new_export_dict['pseudo'])
+        elif export_id is not None:
+            # The pseudo path is not in use but the export id is: this updates
+            # that export, moving it to the new pseudo path. The export left
+            # behind is named in the result so the move is not silent.
+            old_export = self._fetch_export_id(cluster_id, export_id)
 
         fsal_dict = new_export_dict.get('fsal')
         if fsal_dict and fsal_dict['name'] == NFS_GANESHA_SUPPORTED_FSALS[0]:
@@ -1420,9 +1425,12 @@ class ExportMgr:
             return {"pseudo": new_export.pseudo, "state": "added"}
 
         need_nfs_service_restart = True
+        result = {"pseudo": new_export.pseudo, "state": "updated"}
         if old_export.pseudo != new_export.pseudo:
-            log.debug('export %s pseudo %s -> %s',
-                      new_export.export_id, old_export.pseudo, new_export.pseudo)
+            log.info('export %s pseudo %s -> %s',
+                     new_export.export_id, old_export.pseudo, new_export.pseudo)
+            result["msg"] = (f'export {new_export.export_id} moved from pseudo path '
+                             f'{old_export.pseudo}, which no longer exists')
 
         if old_export.fsal.name == NFS_GANESHA_SUPPORTED_FSALS[0]:
             old_fsal = cast(CephFSFSAL, old_export.fsal)
@@ -1464,7 +1472,7 @@ class ExportMgr:
 
         if orphaned_pool_fs is None:
             self._update_export(cluster_id, new_export, need_nfs_service_restart)
-            return {"pseudo": new_export.pseudo, "state": "updated"}
+            return result
 
         # Write the replacement export before revoking the pool it is moving
         # away from. The export object on disk still carries the old pool's
@@ -1479,7 +1487,7 @@ class ExportMgr:
         finally:
             self._reload_nfs_service(cluster_id, need_nfs_service_restart)
 
-        return {"pseudo": new_export.pseudo, "state": "updated"}
+        return result
 
     def _rados(self, cluster_id: str) -> NFSRados:
         """Return a new NFSRados object for the given cluster id."""

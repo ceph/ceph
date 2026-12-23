@@ -791,6 +791,11 @@ NFS_CORE_PARAM {
             }
         }))
         assert len(r.changes) == 1
+        # the export id is that of /rgw, so this moves that export: the result
+        # says so rather than leaving the disappearance of /rgw unreported
+        assert r.changes[0]['state'] == 'updated'
+        assert '/rgw' in r.changes[0]['msg']
+        assert conf._fetch_export('foo', '/rgw') is None
 
         export = conf._fetch_export('foo', '/rgw/bucket')
         assert export.export_id == 2
@@ -832,6 +837,8 @@ NFS_CORE_PARAM {
             }
         }))
         assert len(r.changes) == 1
+        # same pseudo path, so nothing moved and there is nothing to report
+        assert 'msg' not in r.changes[0]
 
         export = conf._fetch_export('foo', '/rgw/bucket')
         assert export.export_id == 2
@@ -1129,7 +1136,57 @@ NFS_CORE_PARAM {
         assert export.fsal.cmount_path == "/"
         assert export.fsal.user_id == "nfs.foo.c.02de2980"
         assert export.cluster_id == self.cluster_id
-    
+
+    def test_apply_export_validation(self):
+        self._do_mock_test(self._do_test_apply_export_validation)
+
+    def _do_test_apply_export_validation(self):
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        def rgw_export(**kwargs):
+            ex = {
+                'path': 'bucket',
+                'pseudo': '/rgw/new',
+                'cluster_id': self.cluster_id,
+                'access_type': 'RW',
+                'squash': 'root',
+                'security_label': False,
+                'protocols': [4],
+                'transports': ['TCP'],
+                'clients': [],
+                'fsal': {
+                    'name': 'RGW',
+                    'user_id': 'nfs.foo.bucket',
+                    'access_key_id': 'the_access_key',
+                    'secret_access_key': 'the_secret_key',
+                }
+            }
+            ex.update(kwargs)
+            return json.dumps(ex)
+
+        def apply_error(cfg):
+            r = conf.apply_export(self.cluster_id, cfg)
+            assert len(r.changes) == 1
+            assert r.changes[0]['state'] == 'error'
+            return r.changes[0]['msg']
+
+        # UDP as the only transport leaves an NFSv4-only export unmountable
+        assert 'UDP' in apply_error(rgw_export(transports=['UDP']))
+        assert 'negative' in apply_error(rgw_export(export_id=-5))
+        assert 'must be an integer' in apply_error(rgw_export(export_id='2'))
+
+        # ... but NFSv4 over TCP is still there when UDP is merely offered
+        # alongside it, and NFSv3 can use UDP on its own
+        r = conf.apply_export(self.cluster_id, rgw_export(transports=['TCP', 'UDP']))
+        assert not r.has_error
+        assert r.changes[0]['state'] == 'added'
+
+        r = conf.apply_export(self.cluster_id, rgw_export(
+            pseudo='/rgw/v3', protocols=[4, 3], transports=['UDP']))
+        assert not r.has_error
+        assert r.changes[0]['state'] == 'added'
+
     def test_remove_export(self) -> None:
         self._do_mock_test(self._do_test_remove_export)
 
