@@ -266,6 +266,15 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     co_return;
   }
 
+  // Only the primary can order a read with the writes, so a client must not
+  // leave it open where the read goes. Refuse it wherever it went.
+  if (m->has_flag(CEPH_OSD_FLAGS_DIRECT_READ) && op_info.rwordered()) {
+    DEBUGDPP("{}.{}: balanced or localized read with rwordered",
+	     pg, *this, this_instance_id);
+    co_await reply_op_error(pgref, -EINVAL);
+    co_return;
+  }
+
   if (pg.is_primary()) {
     co_await wait_for_readable(ihref, pg);
   } else {
@@ -309,6 +318,30 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
 	       pg, *this, this_instance_id, m->get_hobj());
       pg.get_perf_logger().inc(l_osd_replica_read_served);
     }
+  }
+
+  // A clone never changes, and of the snapdir one can only get the list of
+  // the clones.
+  const auto snapid = m->get_snapid();
+  if (!is_pg_op() &&
+      ((op_info.may_write() && snapid != CEPH_NOSNAP) ||
+       (snapid == CEPH_SNAPDIR &&
+	std::ranges::any_of(m->ops, [](const auto &osd_op) {
+	  return osd_op.op.op != CEPH_OSD_OP_LIST_SNAPS;
+	})))) {
+    DEBUGDPP("{}.{}: not valid for snap {}",
+	     pg, *this, this_instance_id, snapid);
+    co_await reply_op_error(pgref, -EINVAL);
+    co_return;
+  }
+
+  if (const uint64_t max_size =
+	crimson::common::local_conf()->osd_max_write_size << 20;
+      op_info.may_write() && max_size && m->get_data_len() > max_size) {
+    ERRORDPP("{}.{}: {} bytes are more than osd_max_write_size {}",
+	     pg, *this, this_instance_id, m->get_data_len(), max_size);
+    co_await reply_op_error(pgref, -OSD_WRITETOOBIG);
+    co_return;
   }
 
   DEBUGDPP("{}.{}: pg active, entering process[_pg]_op",
@@ -671,7 +704,10 @@ ClientRequest::do_process(
     co_return;
   }
 
-  if (!obc->obs.exists && !op_info.may_write()) {
+  // A removed object that still has clones leaves a whiteout.
+  if (!op_info.may_write() &&
+      (!obc->obs.exists ||
+       (obc->obs.oi.is_whiteout() && m->get_snapid() != CEPH_SNAPDIR))) {
     co_await reply_op_error(
       pg, overtaken_by_write(*pg, read_version) ? -EAGAIN : -ENOENT);
     co_return;
@@ -879,10 +915,6 @@ bool ClientRequest::is_misdirected_replica_read(const PG& pg) const
   if (const int flags = m->get_flags();
       flags & CEPH_OSD_FLAG_BALANCE_READS ||
       flags & CEPH_OSD_FLAG_LOCALIZE_READS) {
-    if (op_info.rwordered()) {
-      DEBUGDPP("dropping - reordered with balanced/localize read {}", pg, *this);
-      return true;
-    }
     if (!op_info.may_read()) {
       DEBUGDPP("{}: dropping - no read found with balanced/localize read", pg, *this);
       return true;

@@ -234,6 +234,15 @@ target_link_libraries(ceph_test_crimson_scrub_scheduling
 )
 install(TARGETS ceph_test_crimson_scrub_scheduling DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+add_executable(ceph_test_crimson_old_client
+  test_old_client.cc
+)
+target_link_libraries(ceph_test_crimson_old_client
+  global
+  ceph-common
+)
+install(TARGETS ceph_test_crimson_old_client DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 add_executable(unittest-crimson-pg-shard-mapping
   test_pg_shard_mapping.cc
   ${PROJECT_SOURCE_DIR}/src/crimson/osd/pg_map.cc)
