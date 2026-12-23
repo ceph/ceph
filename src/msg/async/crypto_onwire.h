@@ -21,6 +21,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <string_view>
 
 #include "include/buffer.h"
@@ -244,6 +245,8 @@ public:
   // Whether OpenSSL offers the group here: all groups need ML-KEM
   // (OpenSSL >= 3.5).  Checked once per group by a full key exchange.
   static bool is_group_supported(std::uint16_t group);
+  /// all of them that this OpenSSL offers
+  static std::vector<std::uint16_t> get_supported_groups();
 
   // Client side: a fresh key pair of the given group.  Throws if the
   // group is not supported.

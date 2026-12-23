@@ -5,15 +5,16 @@
 #define CEPH_MSG_ASYNC_MSGR2_KEX_CONFIG_H
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "common/ceph_time.h"
 #include "include/common_fwd.h"
 
 // The msgr2 key exchange and key update options (ms_pfs, ms_pfs_groups,
-// ms_key_update_bytes, ms_key_update_interval).  They are startup
-// options, so an AsyncMessenger parses them once, when it is created, and
-// its connections share the result.
+// ms_key_update_bytes, ms_key_update_interval).  An
+// AsyncMessenger parses them once and again after a change; every
+// connection attempt takes the current result.
 struct Msgr2KexConfig {
   enum class pfs_mode_t { OFF, PREFER, REQUIRE };
   pfs_mode_t pfs_mode = pfs_mode_t::OFF;
@@ -24,6 +25,11 @@ struct Msgr2KexConfig {
   ceph::coarse_mono_clock::duration key_update_interval{};
 
   explicit Msgr2KexConfig(CephContext* cct);
+
+  static std::vector<std::string> get_tracked_keys() {
+    return {"ms_pfs", "ms_pfs_groups",
+            "ms_key_update_bytes", "ms_key_update_interval"};
+  }
 };
 
 #endif
