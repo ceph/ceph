@@ -423,12 +423,9 @@ void PG::on_local_recover(
   ceph::os::Transaction *t)
 {
   // Only the EC recovery backend gets here, from
-  // ECCommon::RecoveryBackend::handle_recovery_push(), which cannot wait.
-  // Hand the future to the backend: it waits for it while recovery_info and
-  // *t are still alive, before it commits *t and replies to the push.
-  static_cast<ECRecoveryBackend&>(*recovery_backend).add_local_recover(
-    get_recovery_handler()->on_local_recover(
-      oid, recovery_info, is_delete, *t));
+  // ECCommon::RecoveryBackend::handle_recovery_push().
+  static_cast<ECRecoveryBackend&>(*recovery_backend).on_local_recover(
+    oid, recovery_info, is_delete, *t);
 }
 
 void PG::on_activate(interval_set<snapid_t> snaps)
@@ -2680,9 +2677,9 @@ void PG::send_message_osd_cluster(int osd, MOSDPGPush* msg, epoch_t from_epoch)
   logger().debug("{}: MOSDPGPush from_epoch {} to osd.{}",
                  __func__, from_epoch, osd);
   if (whoami_shard().osd == osd) {
-    // handle_push() may wait for on_local_recover() of the object the push
-    // completes, and then commits the push and replies: that part runs on
-    // after this returns, and nothing here needs it done
+    // If the push completes a clone, handle_push() may wait for the snap
+    // mapper before it applies the push. That part, the commit and the reply
+    // run on after this returns, and nothing here needs them done
     std::ignore =
       static_cast<ECRecoveryBackend&>(*recovery_backend).handle_push(msg);
   } else {

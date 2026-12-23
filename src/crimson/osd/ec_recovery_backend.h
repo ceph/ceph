@@ -59,17 +59,18 @@ public:
   interruptible_future<> handle_push(
     Ref<MOSDPGPush> m);
 
-  /// PG::on_local_recover() starts PGRecovery::on_local_recover() for an
-  /// object that handle_recovery_push() completed, and cannot wait for it.
-  /// It hands the future over here, and handle_push() waits for it.
-  void add_local_recover(interruptible_future<>&& f) {
-    // one per push, which handle_push() waits for before the next
-    ceph_assert(!local_recover);
-    local_recover.emplace(std::move(f));
-  }
+  /// handle_recovery_push() has put soid into t, which completes the object
+  void on_local_recover(
+    const hobject_t& soid,
+    const ObjectRecoveryInfo& recovery_info,
+    bool is_delete,
+    ceph::os::Transaction& t);
 
 private:
-  std::optional<interruptible_future<>> local_recover;
+  /// The version of the object that the transaction which is submitted next
+  /// completes, from on_local_recover() for commit_txn_send_replies(). The
+  /// two run in one step.
+  std::optional<eversion_t> recovered_version;
 
   /// The primary could not load soid, or the head of the clone soid: mark it
   /// as missing on the primary and end the attempt to recover soid

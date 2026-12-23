@@ -394,8 +394,32 @@ RecoveryBackend::interruptible_future<> PGRecovery::prep_object_replica_pushes(
   }
 }
 
-RecoveryBackend::interruptible_future<>
-PGRecovery::on_local_recover(
+void PGRecovery::update_snap_mapper(
+  const hobject_t& soid,
+  const ObjectRecoveryInfo& recovery_info,
+  const bool is_delete,
+  ceph::os::Transaction& t)
+{
+  LOG_PREFIX(PGRecovery::update_snap_mapper);
+  DEBUGDPP("{}", *pg->get_dpp(), soid);
+  ceph_assert(soid.is_snap());
+  OSDriver::OSTransaction _t(pg->get_osdriver().get_transaction(&t));
+  [[maybe_unused]] int r = pg->get_snap_mapper().remove_oid(soid, &_t);
+  assert(r == 0 || r == -ENOENT);
+
+  if (!is_delete) {
+    set<snapid_t> snaps;
+    auto p = recovery_info.ss.clone_snaps.find(soid.snap);
+    if (p != recovery_info.ss.clone_snaps.end()) {
+      snaps.insert(p->second.begin(), p->second.end());
+      pg->get_snap_mapper().add_oid(recovery_info.soid, snaps, &_t);
+    } else {
+      ERRORDPP("{} had no clone_snaps", *pg->get_dpp(), soid);
+    }
+  }
+}
+
+void PGRecovery::on_local_recover(
   const hobject_t& soid,
   const ObjectRecoveryInfo& recovery_info,
   const bool is_delete,
@@ -415,45 +439,24 @@ PGRecovery::on_local_recover(
     }
   }
 
-  return RecoveryBackend::interruptor::async(
-    [soid, &recovery_info, is_delete, &t, is_repair, FNAME, this] {
-    if (soid.is_snap()) {
-      OSDriver::OSTransaction _t(pg->get_osdriver().get_transaction(&t));
-      [[maybe_unused]] int r = pg->get_snap_mapper().remove_oid(soid, &_t);
-      assert(r == 0 || r == -ENOENT);
+  pg->get_peering_state().recover_got(soid,
+    recovery_info.version, is_delete, t);
 
-      if (!is_delete) {
-        set<snapid_t> snaps;
-        auto p = recovery_info.ss.clone_snaps.find(soid.snap);
-        if (p != recovery_info.ss.clone_snaps.end()) {
-          snaps.insert(p->second.begin(), p->second.end());
-          pg->get_snap_mapper().add_oid(recovery_info.soid, snaps, &_t);
-        } else {
-          ERRORDPP("{} had no clone_snaps", *pg->get_dpp(), soid);
-        }
-      }
+  // Increment OSD-level repair counter when this OSD recovers an object during repair
+  if (is_repair) {
+    pg->inc_osd_stat_repaired();
+  }
+
+  if (pg->is_primary()) {
+    if (!is_delete) {
+      auto& obc = pg->get_recovery_backend()->get_recovering(soid).obc; //TODO: move to pg backend?
+      obc->obs.exists = true;
+      obc->obs.oi = recovery_info.oi;
     }
-
-    pg->get_peering_state().recover_got(soid,
-      recovery_info.version, is_delete, t);
-
-    // Increment OSD-level repair counter when this OSD recovers an object during repair
-    if (is_repair) {
-      pg->inc_osd_stat_repaired();
+    if (!pg->is_unreadable_object(soid)) {
+      pg->get_recovery_backend()->get_recovering(soid).set_readable();
     }
-
-    if (pg->is_primary()) {
-      if (!is_delete) {
-        auto& obc = pg->get_recovery_backend()->get_recovering(soid).obc; //TODO: move to pg backend?
-        obc->obs.exists = true;
-        obc->obs.oi = recovery_info.oi;
-      }
-      if (!pg->is_unreadable_object(soid)) {
-        pg->get_recovery_backend()->get_recovering(soid).set_readable();
-      }
-      pg->publish_stats_to_osd();
-    }
-  });
+  }
 }
 
 void PGRecovery::on_global_recover (

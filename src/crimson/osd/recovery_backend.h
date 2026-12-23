@@ -342,13 +342,17 @@ protected:
    * ReplicatedRecoveryBackend::handle_push
    */
   std::map<hobject_t, crimson::osd::ObjectContextRef> replica_push_targets;
-private:
+
+  /// Submit txn, which writes (or removes) an object that this OSD misses,
+  /// together with the change of the missing set, and wait for the commit
   interruptible_future<> on_local_recover_persist(
-    const hobject_t& soid,
-    const ObjectRecoveryInfo& _recovery_info,
+    hobject_t soid,
+    const ObjectRecoveryInfo& recovery_info,
     bool is_delete,
     ceph::os::Transaction&& txn,
-    epoch_t epoch_to_freeze);
+    epoch_t epoch_to_freeze,
+    bool is_repair);
+private:
   struct listed_object_t {
     bool exists = true;
     /// not set if the object has no info, or one that does not decode

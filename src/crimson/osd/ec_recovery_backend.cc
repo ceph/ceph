@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 smarttab expandtab
 
+#include <utility>
+
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <seastar/core/future.hh>
@@ -136,24 +138,37 @@ void ECRecoveryBackend::commit_txn_send_replies(
     to_send.emplace(osd, Ref<MOSDPGPushReply>{msg, false});
   }
   const epoch_t epoch = pg.get_osdmap_epoch();
-  std::ignore = crimson::os::with_store_do_transaction(
+  const auto recovered = std::exchange(recovered_version, std::nullopt);
+  // what is durable once txn is
+  const eversion_t last_complete = pg.get_info().last_complete;
+  auto committed = crimson::os::with_store_do_transaction(
     shard_services.get_store(pg.get_store_index()),
     crimson::osd::RecoveryBackend::coll,
-    std::move(txn)
-  ).then([] {
+    std::move(txn));
+  // this can write the PG info too, so only after txn
+  if (recovered && pg.is_primary()) {
+    pg.publish_stats_to_osd();
+  }
+  std::ignore = std::move(committed).then([] {
     // Some stores commit at once, and we would still be in the interruption
     // context of our caller, which must not be nested with the one below.
     return seastar::yield();
-  }).then([to_send=std::move(to_send), epoch, pgref=Ref<PG>{&pg},
-	   this]() mutable {
+  }).then([to_send=std::move(to_send), epoch, recovered, last_complete,
+	   pgref=Ref<PG>{&pg}, this]() mutable {
     return interruptor::with_interruption(
-      [to_send=std::move(to_send), epoch, this]() mutable
-      -> interruptible_future<> {
+      [to_send=std::move(to_send), epoch, recovered, last_complete,
+       this]() mutable -> interruptible_future<> {
       if (pg.has_reset_since(epoch)) {
 	// The recovery these replies belong to ended with the interval.
 	logger().debug("commit_txn_send_replies: dropping the replies of "
 		       "epoch {}", epoch);
 	return seastar::now();
+      }
+      if (recovered) {
+	// a scrub of this shard can wait for the object to be durable
+	pg.scrubber.on_log_update(*recovered);
+	pg.get_recovery_handler()->_committed_pushed_object(
+	  epoch, last_complete);
       }
       // A plain loop: seastar::do_for_each() moves on in a later task when
       // the reactor needs to preempt, and would then go on with iterators
@@ -236,27 +251,45 @@ void ECRecoveryBackend::maybe_load_obc(
   logger().debug("{}: filled obc. oi.size={}", __func__, op.obc->obs.oi.size);
 }
 
+void ECRecoveryBackend::on_local_recover(
+  const hobject_t& soid,
+  const ObjectRecoveryInfo& recovery_info,
+  bool is_delete,
+  ceph::os::Transaction& t)
+{
+  pg.get_recovery_handler()->on_local_recover(
+    soid, recovery_info, is_delete, t);
+  ceph_assert(!recovered_version);
+  recovered_version = recovery_info.version;
+}
+
 RecoveryBackend::interruptible_future<>
 ECRecoveryBackend::handle_push(
   Ref<MOSDPGPush> m)
 {
   logger().debug("{}: {}", __func__, *m);
-  RecoveryMessages rm;
   for (const auto& push_op : m->pushes) {
-    ceph_assert(!local_recover);
-    handle_recovery_push(push_op, &rm, m->is_repair);
-    // A push that completes an object starts on_local_recover(). It reads
-    // push_op.recovery_info, adds the snap mapper and missing set updates
-    // to rm.t, and can suspend on the store. Finish it before the next push,
-    // and before rm.t is committed and the replies are sent, as
-    // ReplicatedRecoveryBackend::handle_push() does.
-    if (local_recover) {
-      auto pending = std::move(*local_recover);
-      local_recover.reset();
-      co_await std::move(pending);
+    // Each push has its own transaction and reply. The transaction of the
+    // push that completes an object has the PG info of that moment, see
+    // PGRecovery::on_local_recover(): it is submitted, by
+    // dispatch_recovery_messages(), before anything here can wait.
+    RecoveryMessages rm;
+    auto apply = [&] {
+      handle_recovery_push(push_op, &rm, m->is_repair);
+      dispatch_recovery_messages(rm, m->get_priority());
+    };
+    if (push_op.soid.is_snap() &&
+	push_op.after_progress.data_complete &&
+	push_op.after_progress.omap_complete) {
+      co_await interruptor::async([&] {
+	pg.get_recovery_handler()->update_snap_mapper(
+	  push_op.soid, push_op.recovery_info, false, rm.t);
+	apply();
+      });
+    } else {
+      apply();
     }
   }
-  dispatch_recovery_messages(rm, m->get_priority());
 }
 
 RecoveryBackend::interruptible_future<>

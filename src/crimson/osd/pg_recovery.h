@@ -89,7 +89,29 @@ private:
     const hobject_t& soid,
     eversion_t need);
 
-  RecoveryBackend::interruptible_future<> on_local_recover(
+  /**
+   * Set the snaps that the snap mapper has for soid, which this OSD recovers
+   * or, if is_delete, removes
+   *
+   * Only for clones. Needs a seastar::thread, as the snap mapper reads the
+   * store. It does so before it changes its cache, so nothing else runs
+   * between that change and what the thread does next. Call
+   * on_local_recover() and submit t then: an interval change writes the cache
+   * to the store, also if t is never submitted.
+   */
+  void update_snap_mapper(
+    const hobject_t& soid,
+    const ObjectRecoveryInfo& recovery_info,
+    bool is_delete,
+    ceph::os::Transaction& t);
+  /**
+   * Take soid out of the missing set, in memory and in t
+   *
+   * Submit t before anything that can wait. t has the PG info as it is now:
+   * a write that is submitted before t would lose its own. And the missing
+   * set must not run ahead of the store if t is dropped.
+   */
+  void on_local_recover(
     const hobject_t& soid,
     const ObjectRecoveryInfo& recovery_info,
     bool is_delete,
