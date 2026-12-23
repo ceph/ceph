@@ -60,10 +60,10 @@ overloaded(Ts...) -> overloaded<Ts...>;
 ECRepRequest::interruptible_future<bool>
 ECRepRequest::wait_and_check_stale(Ref<PG> pg)
 {
-  // with_interruption() compares with the epoch the PG had when it got the
-  // message, so it does not notice a message that was sent in an earlier
-  // interval and arrives after the PG moved on. To apply a sub-write then
-  // would add an entry to a log that peering has already settled.
+  // with_interruption() already drops a message sent before the interval the
+  // PG is in: to apply a sub-write then would add an entry to a log that
+  // peering has settled. It does not know about messages from an osd that is
+  // down, nor about a peering reset, so those are checked here.
   co_await interruptor::make_interruptible(this->template with_blocking_event<
     PG_OSDMapGate::OSDMapBlocker::BlockingEvent
     >([this, pg](auto &&trigger) {
@@ -193,6 +193,9 @@ seastar::future<> ECRepRequest::with_pg(
   logger().debug("{}: ECRepRequest::with_pg", *this);
 
   IRef ref = this;
+  // The epoch of the message, not that of the PG: when the PG still has to
+  // enter the interval of the message, doing so must not interrupt the wait
+  // for its map in wait_and_check_stale().
   return interruptor::with_interruption(
     [this, pg, ec_backend=dynamic_cast<ECBackend*>(&pg->get_backend()), &shard_services] {
     assert(ec_backend);
@@ -200,7 +203,7 @@ seastar::future<> ECRepRequest::with_pg(
   }, [ref, this](std::exception_ptr) {
     logger().debug("{}: ECRepRequest::exception handling", *this);
     return seastar::now();
-  }, pg, pg->get_osdmap_epoch()
+  }, pg, get_epoch_sent_at()
   ).finally([this, pg, ref]() mutable {
     // leave the PG's pipeline stages while the PG is still alive
     return handle.complete().finally([ref, pg=std::move(pg)] {});
