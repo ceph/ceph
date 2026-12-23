@@ -4103,6 +4103,38 @@ TEST_F(PeeringStateTest, RebuildSpanPauseSharesWithReplicasImmediately) {
 }
 
 // ============================================================================
+// Clock offsets between OSDs, which the read leases depend on
+// ============================================================================
+
+// An OSD that was marked down sends pings with up_from 0 until it is up again.
+// It uses the replies, so they must not say that the clocks are the same.
+TEST(HeartbeatStamps, ping_of_an_osd_that_is_not_up) {
+  using namespace std::chrono_literals;
+  // the clock of osd.1 is 1000s ahead, and each message takes 1s
+  auto osd0 = ceph::make_ref<HeartbeatStamps>(1);
+  auto osd1 = ceph::make_ref<HeartbeatStamps>(0);
+  const auto ping = [&](epoch_t up_from, ceph::signedspan now) {
+    std::optional<ceph::signedspan> delta_ub;
+    osd0->sent_ping(&delta_ub);
+    ceph::signedspan reply_delta_ub{};
+    osd1->got_ping(up_from, now + 1001s, now, delta_ub, &reply_delta_ub);
+    osd0->got_ping_reply(now + 2s, now + 1001s, reply_delta_ub);
+  };
+  const auto check = [&] {
+    std::optional<ceph::signedspan> lb, ub;
+    osd0->get_peer_clock_delta(&lb, &ub);
+    ASSERT_TRUE(lb);
+    ASSERT_TRUE(ub);
+    EXPECT_TRUE(*lb <= 1000s);
+    EXPECT_TRUE(*ub >= 1000s);
+  };
+  ping(10, 100s);
+  check();
+  ping(0, 106s);
+  check();
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 

@@ -190,6 +190,8 @@ struct HeartbeatStamps : public RefCountedObject {
 		std::optional<ceph::signedspan> delta_ub,
 		ceph::signedspan *out_delta_ub) {
     std::lock_guard l(lock);
+    // this holds for any sender, also for one that is not up (up_from 0)
+    *out_delta_ub = now - peer_send_stamp;
     if (this_up_from < up_from) {
       return;
     }
@@ -198,7 +200,6 @@ struct HeartbeatStamps : public RefCountedObject {
     }
     peer_clock_delta_lb = peer_send_stamp - now;
     peer_clock_delta_ub = delta_ub;
-    *out_delta_ub = - *peer_clock_delta_lb;
   }
 
   void got_ping_reply(ceph::signedspan now,
