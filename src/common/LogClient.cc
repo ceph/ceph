@@ -218,8 +218,8 @@ ceph::ref_t<Message> LogClient::get_mon_log_message(bool flush)
   if (flush) {
     if (log_queue.empty())
       return nullptr;
-    // reset session
-    last_log_sent = log_queue.front().seq;
+    // reset session: send all that is not acknowledged, with the first one
+    last_log_sent = log_queue.front().seq - 1;
   }
   return _get_mon_log_message();
 }

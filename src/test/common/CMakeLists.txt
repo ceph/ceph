@@ -520,6 +520,13 @@ set_tests_properties(unittest_decode_start_v_checker_expect_failure
   PROPERTIES WILL_FAIL TRUE)
 endif(0)
 
+# unittest_log_client
+add_executable(unittest_log_client
+  test_log_client.cc
+  $<TARGET_OBJECTS:unit-main>)
+target_link_libraries(unittest_log_client global)
+add_ceph_unittest(unittest_log_client)
+
 add_executable(unittest_async_call test_async_call.cc)
 target_link_libraries(unittest_async_call ceph-common Boost::boost
   GTest::GTest)
