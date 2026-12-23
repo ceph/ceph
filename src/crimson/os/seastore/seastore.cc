@@ -2575,6 +2575,7 @@ SeaStore::Shard::_do_transaction_step(
     }
     if (op->op == Transaction::OP_CLONE
 	|| op->op == Transaction::OP_COLL_MOVE_RENAME
+	|| op->op == Transaction::OP_TRY_RENAME
 	|| op->op == Transaction::OP_CLONERANGE2) {
       OnodeRef& d_onode = onodes.slot(op->cid, op->dest_oid);
       if (!d_onode) {
@@ -2840,9 +2841,14 @@ SeaStore::Shard::_do_transaction_step(
           dstoff);
       }
       case Transaction::OP_COLL_MOVE_RENAME:
+      case Transaction::OP_TRY_RENAME:
       {
-        DEBUGT("op COLL_MOVE_RENAME, oid={}, dest oid={} ...",
-               *ctx.transaction, oid, i.get_oid(op->dest_oid));
+        // without a source object, its get_onode() returns enoent, see below
+        DEBUGT("op {}, oid={}, dest oid={} ...",
+               *ctx.transaction,
+               op->op == Transaction::OP_TRY_RENAME ?
+                 "TRY_RENAME" : "COLL_MOVE_RENAME",
+               oid, i.get_oid(op->dest_oid));
 	ceph_assert(op->cid == op->dest_cid);
         auto &target_onode = onodes.slot(op->cid, op->dest_oid);
 	return _rename(

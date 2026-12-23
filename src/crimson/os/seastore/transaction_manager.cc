@@ -564,12 +564,12 @@ TransactionManager::relocate_logical_extent(
     if (extent->is_stable_clean()) {
       cache->retire_extent(t, extent);
     } else {
-      // A stable-dirty extent may hold un-flushed deltas -- callers must
-      // relocate it via move_region()'s alloc-and-copy path instead.
-      assert(!extent->is_stable_dirty());
-      //TODO: relocating logical extents doesn't support
-      //      mutation pending extents yet.
-      assert(extent->is_initial_pending() || extent->is_exist_clean());
+      // A stable-dirty or mutation-pending extent can have deltas for its old
+      // laddr: callers must take the alloc-and-copy path of move_region(). The
+      // others belong to this transaction alone, so changing the laddr will do.
+      assert(extent->is_initial_pending() ||
+             extent->is_exist_clean() ||
+             extent->is_exist_mutation_pending());
       extent->set_laddr(new_laddr);
       if (mapping.has_shadow_val()) {
         assert(extent->get_shadow());
@@ -1312,17 +1312,18 @@ TransactionManager::move_region(
         dst = co_await fresh_dst.next();
       }
     } else if (!src.is_zero_reserved()) {
-      // A loaded, stable-dirty extent may hold un-flushed deltas -- copy
-      // its current content into a fresh extent rather than relocate paddr.
+      // A stable-dirty or mutated extent can have un-flushed deltas: copy its
+      // content into a fresh extent rather than relocate the paddr.
       auto v = get_extent_if_linked(t, *(src.direct_cursor));
       LogicalChildNodeRef loaded_extent;
       if (v.has_child()) {
         loaded_extent = co_await v.get_child_fut_as<LogicalChildNode>();
       }
-      if (loaded_extent && loaded_extent->is_stable_dirty()) {
+      if (loaded_extent &&
+          (loaded_extent->is_stable_dirty() ||
+           loaded_extent->is_mutation_pending())) {
         using namespace crimson::os::seastore::omap_manager;
         using namespace crimson::os::seastore::log_manager;
-        ceph_assert(!src.has_shadow_val());
         auto this_dst_key = calc_dst_key();
         auto category = get_extent_category(src.get_extent_type());
         if (!loaded_extent->is_fully_loaded()) {
