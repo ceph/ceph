@@ -1534,6 +1534,7 @@ private:
   friend class ReplicatedBackend;
   struct log_update_t {
     std::set<pg_shard_t> waiting_on;
+    eversion_t version;
     seastar::shared_promise<> all_committed;
   };
 

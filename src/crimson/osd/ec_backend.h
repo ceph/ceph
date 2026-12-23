@@ -102,9 +102,7 @@ private:
        std::vector<pg_log_entry_t>&& log_entries,
        const PGLog &pg_log) final;
   seastar::future<> request_committed(const osd_reqid_t& reqid,
-				       const eversion_t& version) final {
-    return seastar::now();
-  }
+				       const eversion_t& version) final;
 
   // snap_txn: the snap mapper keys to apply with the sub-write, if any
   write_iertr::future<> handle_sub_write(
