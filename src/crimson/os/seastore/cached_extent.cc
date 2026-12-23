@@ -548,12 +548,18 @@ void ExtentCommitter::commit_and_share_paddr() {
     prior.set_paddr(extent.get_paddr());
     return;
   }
+  // The transactions keep their extents sorted by paddr, so all of them must
+  // take the prior out before its paddr changes.
+  std::vector<bool> retired_by_trans;
   for (auto &item : prior.read_transactions) {
     auto [removed, retired] = item.t->pre_stable_extent_paddr_mod(item);
-    if (prior.get_paddr() != extent.get_paddr()) {
-      prior.set_paddr(extent.get_paddr());
-    }
-    item.t->post_stable_extent_paddr_mod(item, retired);
+    retired_by_trans.push_back(retired);
+  }
+  prior.set_paddr(extent.get_paddr());
+  auto retired = retired_by_trans.begin();
+  for (auto &item : prior.read_transactions) {
+    item.t->post_stable_extent_paddr_mod(item, *retired);
+    ++retired;
     item.t->maybe_update_pending_paddr(
       old_paddr, extent.get_paddr(), extent.get_length());
   }
