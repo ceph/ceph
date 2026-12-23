@@ -70,6 +70,16 @@ CONF = f"{BUILD}/ceph.conf"
 # snapshot of a fixed build (its lib/ must be first in LD_LIBRARY_PATH).
 BIN = os.environ.get("CHAOS_BIN_DIR", f"{BUILD}/bin")
 CRUSH_ITEM_NONE = 2147483647
+WORKLOADS = {"rados", "ioseq", "ioseqrec", "rbd", "probe"}
+
+
+def parse_workloads(arg):
+    names = set(arg.split(",")) - {""}
+    unknown = names - WORKLOADS
+    if unknown:
+        sys.exit(f"unknown workloads {','.join(sorted(unknown))}; "
+                 f"known: {','.join(sorted(WORKLOADS))}")
+    return names
 
 
 def log(msg):
@@ -352,7 +362,7 @@ class Workloads:
         self.cluster = cluster
         self.args = args
         self.rundir = rundir
-        self.workloads = {w.strip() for w in args.workloads.split(",") if w.strip()}
+        self.workloads = set(args.workloads)
         if self.args.crimson and "ioseqrec" in self.workloads:
             log("  skipping ioseqrec workload on Crimson (requires BlueStore read-error injection)")
         self.procs = {}
@@ -1328,6 +1338,7 @@ def main():
                          "match the BlueStore::umount() assert of a slow OSD "
                          "shutdown, https://tracker.ceph.com/issues/82196")
     args = ap.parse_args()
+    args.workloads = parse_workloads(args.workloads)
     if args.seed is None:
         args.seed = random.randint(1, 1 << 30)
     random.seed(args.seed)

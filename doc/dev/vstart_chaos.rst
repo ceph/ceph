@@ -269,7 +269,8 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
 .. option:: --workloads LIST
 
    Default: ``rados,ioseq,rbd,probe``. ``ioseqrec`` adds a
-   ``ceph_test_rados_io_sequence --testrecovery`` client.
+   ``ceph_test_rados_io_sequence --testrecovery`` client. ``chaos.py``
+   refuses unknown workload names.
 
 .. option:: --read-policies LIST
 
