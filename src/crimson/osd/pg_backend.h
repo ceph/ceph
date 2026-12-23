@@ -142,9 +142,10 @@ public:
       checksum_errorator>;
   checksum_ierrorator::future<> checksum(
     const ObjectState& os,
-    uint64_t stored_size,
+    stored_object_t stored,
     OSDOp& osd_op);
   using cmp_ext_errorator = ll_read_errorator::extend<
+    crimson::ct_error::object_corrupted,
     crimson::ct_error::invarg,
     crimson::ct_error::cmp_fail>;
   using cmp_ext_ierrorator =
@@ -153,7 +154,7 @@ public:
       cmp_ext_errorator>;
   cmp_ext_ierrorator::future<> cmp_ext(
     const ObjectState& os,
-    uint64_t stored_size,
+    stored_object_t stored,
     OSDOp& osd_op);
   using stat_errorator = crimson::errorator<crimson::ct_error::enoent>;
   using stat_ierrorator =

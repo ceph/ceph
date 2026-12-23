@@ -446,7 +446,7 @@ namespace {
 }
 
 PGBackend::checksum_ierrorator::future<>
-PGBackend::checksum(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op)
+PGBackend::checksum(const ObjectState& os, stored_object_t stored, OSDOp& osd_op)
 {
   // sanity tests and normalize the argments
   auto& checksum = osd_op.op.checksum;
@@ -486,10 +486,13 @@ PGBackend::checksum(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op)
   }
 
   // read the chunk to be checksum'ed
-  return _read(os.oi.soid, stored_size, checksum.offset, checksum.length, osd_op.op.flags)
-  .safe_then_interruptible(
-    [&osd_op](auto&& read_bl) mutable -> checksum_errorator::future<> {
+  return _read(os.oi.soid, stored.size, checksum.offset, checksum.length, osd_op.op.flags)
+  .safe_then_interruptible_tuple(
+    [&os, &osd_op, stored](auto&& read_bl) mutable -> checksum_errorator::future<> {
     auto& checksum = osd_op.op.checksum;
+    if (!_read_verify_data(os.oi, read_bl, stored)) {
+      return crimson::ct_error::object_corrupted::make();
+    }
     if (read_bl.length() != checksum.length) {
       logger().warn("checksum: bytes read {} != {}",
                         read_bl.length(), (uint64_t)checksum.length);
@@ -517,11 +520,14 @@ PGBackend::checksum(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op)
 		    static_cast<uint32_t>(checksum.type));
       return crimson::ct_error::invarg::make();
     }
-  });
+  }, crimson::ct_error::input_output_error::handle([] {
+    return checksum_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+  }),
+  checksum_errorator::pass_further{});
 }
 
 PGBackend::cmp_ext_ierrorator::future<>
-PGBackend::cmp_ext(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op)
+PGBackend::cmp_ext(const ObjectState& os, stored_object_t stored, OSDOp& osd_op)
 {
   const ceph_osd_op& op = osd_op.op;
   uint64_t obj_size = os.oi.size;
@@ -540,13 +546,16 @@ PGBackend::cmp_ext(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op)
   auto read_ext = ll_read_ierrorator::make_ready_future<ceph::bufferlist>();
   if (ext_len == 0) {
     logger().debug("{}: zero length extent", __func__);
-  } else if (op.extent.offset >= stored_size) {
+  } else if (op.extent.offset >= stored.size) {
     logger().debug("{}: {} not in the store", __func__, os.oi.soid);
   } else {
-    read_ext = _read(os.oi.soid, stored_size, op.extent.offset, ext_len, 0);
+    read_ext = _read(os.oi.soid, stored.size, op.extent.offset, ext_len, 0);
   }
-  return read_ext.safe_then_interruptible([&osd_op](auto&& read_bl)
+  return read_ext.safe_then_interruptible_tuple([&os, &osd_op, stored](auto&& read_bl)
     -> cmp_ext_errorator::future<> {
+    if (read_bl.length() && !_read_verify_data(os.oi, read_bl, stored)) {
+      return crimson::ct_error::object_corrupted::make();
+    }
     for (unsigned index = 0; index < osd_op.indata.length(); index++) {
       char byte_in_op = osd_op.indata[index];
       char byte_from_disk = (index < read_bl.length() ? read_bl[index] : 0);
@@ -560,7 +569,10 @@ PGBackend::cmp_ext(const ObjectState& os, uint64_t stored_size, OSDOp& osd_op)
     }
     osd_op.rval = 0;
     return cmp_ext_errorator::make_ready_future<>();
-  });
+  }, crimson::ct_error::input_output_error::handle([] {
+    return cmp_ext_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+  }),
+  cmp_ext_errorator::pass_further{});
 }
 
 PGBackend::stat_ierrorator::future<>

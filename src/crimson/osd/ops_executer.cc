@@ -1202,11 +1202,11 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     });
   case CEPH_OSD_OP_CHECKSUM:
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
-      return backend.checksum(os, initial_obs_stored.size, osd_op);
+      return backend.checksum(os, initial_obs_stored, osd_op);
     });
   case CEPH_OSD_OP_CMPEXT:
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
-      return backend.cmp_ext(os, initial_obs_stored.size, osd_op);
+      return backend.cmp_ext(os, initial_obs_stored, osd_op);
     });
   case CEPH_OSD_OP_GETXATTR:
     return do_read_attr_cache([this, &osd_op](auto& backend,

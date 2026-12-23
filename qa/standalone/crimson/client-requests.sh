@@ -279,6 +279,111 @@ EOF
     return $result
 }
 
+# while_down <dir> <osd> <command>...: run the command while the OSD is down
+function while_down() {
+    local dir=$1
+    local id=$2
+    shift 2
+    local -a cmd
+    mapfile -d '' -t cmd < /proc/$(cat $dir/osd.$id.pid)/cmdline
+    kill_daemons $dir KILL osd.$id || return 1
+    ceph osd down $id || return 1
+    wait_for_osd down $id || return 1
+    "$@" || return 1
+    "${cmd[@]}" &
+    wait_for_osd up $id || return 1
+    wait_for_clean || return 1
+}
+
+# The data of an object does not match its digest: whatever reads all of it has
+# to fail. A read behind a write of the same request gets the old data, so it
+# has to find that as well.
+function TEST_damaged_data() {
+    local dir=$1
+    if ! setup_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    # hello.replay reads the whole object, if it is not larger than 1100 bytes
+    run_client $dir <<'EOF' || return 1
+ioctx.write_full('good', b'g' * 1024)
+ioctx.write_full('bad', b'b' * 1024)
+EOF
+    local id=$(get_primary $POOL bad)
+    printf 'x%.0s' {1..1024} > $dir/wrong
+    # the store takes it as good, and the digest in the object info stays
+    while_down $dir $id \
+        store_op $dir $id --force bad set-bytes $dir/wrong || return 1
+    if [ "$(get_primary $POOL bad)" != $id ]; then
+        echo "SETUP FAILED: the damaged copy is not that of the primary"
+        return 1
+    fi
+
+    run_client $dir <<'EOF'
+import ctypes
+
+NEW = b'n' * 1024
+
+
+def write_and_read(name):
+    with rados.WriteOpCtx() as op:
+        op.write_full(NEW)
+        op.execute('hello', 'replay', b'')
+        ioctx.operate_write_op(op, name)
+
+
+def compare(name, data):
+    with rados.ReadOpCtx() as op:
+        op.cmpext(data)
+        ioctx.operate_read_op(op, name)
+
+
+# python-rados has no function for this
+librados = ctypes.CDLL('librados.so.2')
+handle = ctypes.c_void_p()
+io = ctypes.c_void_p()
+must_be('create', librados.rados_create(ctypes.byref(handle), None), 0)
+must_be('parse', librados.rados_conf_parse_env(handle, None), 0)
+must_be('connect', librados.rados_connect(handle), 0)
+must_be('ioctx', librados.rados_ioctx_create(
+    handle, sys.argv[1].encode(), ctypes.byref(io)), 0)
+
+
+def checksum(name):
+    CRC32C = 2
+    result = ctypes.create_string_buffer(8)
+    return librados.rados_checksum(
+        io, name, CRC32C, bytes(4), ctypes.c_size_t(4), ctypes.c_size_t(1024),
+        ctypes.c_uint64(0), ctypes.c_size_t(0), result, ctypes.c_size_t(8))
+
+
+compare('good', b'g' * 1024)
+must_be('the checksum of the good object', checksum(b'good'), 0)
+# with the right data, and with what is there
+must_fail('a compare of damaged data', errno.EIO, compare, 'bad', b'b' * 1024)
+must_fail('a compare of damaged data', errno.EIO, compare, 'bad', b'x' * 1024)
+must_be('the checksum of damaged data', checksum(b'bad'), -errno.EIO)
+
+write_and_read('good')
+must_be('the good object', ioctx.read('good'), NEW)
+must_fail('a read of damaged data behind a write', errno.EIO,
+          write_and_read, 'bad')
+# The request did not change the object. A read can fail, or repair it.
+try:
+    data = ioctx.read('bad')
+except rados.Error as e:
+    must_be('the error of a read', e.errno, errno.EIO)
+else:
+    must_be('the damaged object', data, b'b' * 1024)
+# new data has a new digest
+ioctx.write_full('bad', NEW)
+must_be('the object with new data', ioctx.read('bad'), NEW)
+
+librados.rados_ioctx_destroy(io)
+librados.rados_shutdown(handle)
+EOF
+}
+
 # A client older than Tentacle, and the kernel, give their requests the position
 # of the primary in the pg_temp as the shard. In an EC pool that is another one
 # than that of the primary, if the OSD of the first shard is down. The OSD has
