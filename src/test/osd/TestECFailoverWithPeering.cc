@@ -1887,6 +1887,70 @@ TEST_P(TestECFailoverWithPeering, MultiObjectParallelRecoveryCrash) {
   SUCCEED() << "Multi-object parallel recovery completed without crash";
 }
 
+// An OSD that a recovery reads from goes down, so check_recovery_sources()
+// drops the object from the read, which still waits for the other sources. One
+// of these then replies that it cannot read the object. The primary has to
+// ignore that; it threw std::out_of_range.
+TEST_P(TestECFailoverWithPeering, ReadErrorAfterRecoverySourceDown) {
+  if (k < 4 || num_zones > 1) {
+    GTEST_SKIP() << "needs two sources that are not the primary";
+  }
+  const std::string obj_name = "test_recovery_source_down";
+  const hobject_t hoid = make_test_object(obj_name);
+  const size_t object_size = k * stripe_unit;
+  const int target = get_shard(1);
+  const int failing_source = get_shard(2);
+  const int down_source = get_shard(3);
+
+  ASSERT_NO_FATAL_FAILURE(
+    create_and_write_verify(obj_name, random_data(object_size)));
+  mark_osd_down(target);
+  const std::string new_data = random_data(object_size);
+  ASSERT_NO_FATAL_FAILURE(write_verify(obj_name, 0, new_data, object_size));
+  mark_osd_up(target);
+
+  TestPG* primary = get_primary_test_pg();
+  ASSERT_TRUE(primary->get_peering_state()->is_active());
+  pg_missing_item missing;
+  ASSERT_TRUE(primary->get_peering_state()->get_peer_missing().at(
+    pg_shard_t(target, shard_id_t(target))).is_missing(hoid, &missing));
+
+  // The replies of these two sources wait.
+  suspend_osd(failing_source);
+  suspend_osd(down_source);
+  get_primary_listener()->sent_messages_with_dest.clear();
+  event_loop->run_in_pg(primary->pg_whoami.osd, primary, [&] {
+    PGBackend* backend = get_primary_backend();
+    PGBackend::RecoveryHandle* h = backend->open_recovery_op();
+    EXPECT_EQ(0, backend->recover_object(
+      hoid, missing.need, ObjectContextRef(), get_object_context(hoid, false),
+      h));
+    backend->run_recovery_op(h, 10);
+  });
+  event_loop->run_until_idle();
+  const std::set<shard_id_t> sources = ec_read_shards();
+  ASSERT_TRUE(sources.contains(shard_id_t(failing_source)));
+  ASSERT_TRUE(sources.contains(shard_id_t(down_source)));
+
+  // As PeeringState::Active does for a map that does not start a new interval.
+  auto next_osdmap = std::make_shared<OSDMap>();
+  next_osdmap->deepish_copy_from(*osdmap);
+  OSDMapTestHelpers::mark_osd_down(next_osdmap, down_source);
+  event_loop->run_in_pg(primary->pg_whoami.osd, primary, [&] {
+    get_primary_backend()->check_recovery_sources(next_osdmap);
+  });
+
+  inject_read_error_for_shard(obj_name, failing_source, -EIO);
+  unsuspend_osd(failing_source);
+  event_loop->run_until_idle();
+
+  // That was the last reply the read waited for: this one is too late.
+  unsuspend_osd(down_source);
+  event_loop->run_until_idle();
+
+  run_recovery(obj_name, false, new_data);
+}
+
 // The tests below make the read that a partial write needs fail on more shards
 // than there are parity shards. The errors are gone right after, so all data
 // can still be read: verify_object() expects the new data only if the write

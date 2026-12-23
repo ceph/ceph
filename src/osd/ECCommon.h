@@ -1154,11 +1154,9 @@ void ECCommon::ReadPipeline::filter_read_op(
   for (auto iter = op.source_to_obj.begin();
        iter != op.source_to_obj.end();) {
     auto &[pg_shard, hoid_set] = *iter;
-    for (auto &hoid : hoid_set) {
-      if (to_cancel.contains(hoid)) {
-        hoid_set.erase(hoid);
-      }
-    }
+    std::erase_if(hoid_set, [&to_cancel](const hobject_t &hoid) {
+      return to_cancel.contains(hoid);
+    });
     if (hoid_set.empty()) {
       op.source_to_obj.erase(iter++);
     } else {

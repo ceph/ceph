@@ -119,6 +119,12 @@ void ECCommon::merge_sub_read_reply(
   }
   // 4. errors
   for (auto &&[hoid, err]: reply.errors) {
+    if (!to_read.contains(hoid)) {
+      // We canceled this read! @see filter_read_op
+      ldpp_dout(dpp, 20) << __func__ << " tid=" << reply.tid << " " << hoid
+                         << " to_read skipping" << dendl;
+      continue;
+    }
     auto &complete = result_of(hoid);
     complete.errors.emplace(from, err);
     debug_log.emplace_back(ECUtil::ERROR, from, complete.buffers_read);

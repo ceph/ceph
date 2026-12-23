@@ -245,4 +245,17 @@ TEST_F(ECReadReply, cancelled_object)
   EXPECT_TRUE(processed(0));
 }
 
+// So is an error for such an object.
+TEST_F(ECReadReply, error_for_cancelled_object)
+{
+  plan_read(0);
+  hobject_t other{object_t("other"), "", CEPH_NOSNAP, 0x5678, 1, ""};
+
+  ECSubReadReply reply = data_reply(abs_shard(0, 0));
+  reply.errors[other] = -EIO;
+  merge(std::move(reply));
+  EXPECT_FALSE(complete.contains(other));
+  EXPECT_TRUE(processed(0));
+}
+
 } // anonymous namespace
