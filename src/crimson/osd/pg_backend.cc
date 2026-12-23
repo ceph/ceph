@@ -126,6 +126,13 @@ PGBackend::decode_metadata2(
   const hobject_t& oid,
   crimson::os::FuturizedStore::Shard::attrs_t attrs)
 {
+  // An error that all who load an object handle. An exception would end the
+  // request of a client without a reply, and leave the obc half loaded.
+  auto corrupted = [] {
+    return tl::unexpected(
+      ErrorHelper<load_metadata_ertr>::to_error(
+        crimson::ct_error::object_corrupted::make()));
+  };
   loaded_object_md_t::ref ret(new loaded_object_md_t());
   if (auto oiiter = attrs.find(OI_ATTR); oiiter != attrs.end()) {
     // keep the encoded OI in attr_cache too
@@ -133,17 +140,21 @@ PGBackend::decode_metadata2(
     try {
       ret->os = ObjectState(object_info_t(bl), true);
       ceph_assert(oid == ret->os.oi.soid);
-    } catch (const buffer::error&) {
-      logger().warn("unable to decode ObjectState");
-      throw crimson::osd::invalid_argument();
+    } catch (const buffer::error& e) {
+      logger().error(
+        "load_metadata: unable to decode the object info of {}: {}",
+        oid, e.what());
+      return corrupted();
     }
   } else {
+    // Whatever creates an object sets this in the same transaction. Only temp
+    // objects can be without, and those are not loaded. Do not say that the
+    // object does not exist: a client could then create it, on top of the old
+    // data.
     logger().error(
       "load_metadata: object {} present but missing object info",
       oid);
-    return tl::unexpected(
-      ErrorHelper<load_metadata_ertr>::to_error(
-        crimson::ct_error::enoent::make()));
+    return corrupted();
   }
 
   if (oid.is_head()) {
@@ -161,9 +172,11 @@ PGBackend::decode_metadata2(
           logger().debug(
             "load_metadata: object {} and snapset {} present",
              oid, ret->ssc->snapset);
-        } catch (const buffer::error&) {
-          logger().warn("unable to decode SnapSet");
-          throw crimson::osd::invalid_argument();
+        } catch (const buffer::error& e) {
+          logger().error(
+            "load_metadata: unable to decode the snapset of {}: {}",
+            oid, e.what());
+          return corrupted();
         }
       } else {
         object_corrupted = true;
@@ -173,9 +186,7 @@ PGBackend::decode_metadata2(
       logger().error(
         "load_metadata: object {} present but missing snapset",
         oid);
-      return tl::unexpected(
-        ErrorHelper<load_metadata_ertr>::to_error(
-          crimson::ct_error::object_corrupted::make()));
+      return corrupted();
     }
   }
   // A store that keeps the omap header with the xattrs gives it to us
@@ -246,17 +257,6 @@ static inline bool _read_verify_data(
   return true;
 }
 
-// The data of an object cannot be read, or does not match its digest. An EC
-// pool has no other copy to turn to, so tell the client EIO, as the classic
-// OSD does.
-static PGBackend::read_errorator::future<> unreadable(bool is_erasure)
-{
-  if (is_erasure) {
-    return crimson::ct_error::input_output_error::make();
-  }
-  return crimson::ct_error::object_corrupted::make();
-}
-
 PGBackend::read_ierrorator::future<>
 PGBackend::read(const ObjectState& os, OSDOp& osd_op,
                 object_stat_sum_t& delta_stats)
@@ -292,11 +292,11 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
       return read_errorator::now();
     }
   }
-  return _read(oi.soid, oi.size, offset, length, op.flags).safe_then_interruptible_tuple(
-    [&delta_stats, &oi, &osd_op, this](auto&& bl) -> read_errorator::future<> {
+  return _read(oi.soid, oi.size, offset, length, op.flags).safe_then_interruptible(
+    [&delta_stats, &oi, &osd_op](auto&& bl) -> read_errorator::future<> {
     if (!_read_verify_data(oi, bl)) {
       // crc mismatches
-      return unreadable(is_erasure());
+      return crimson::ct_error::input_output_error::make();
     }
     logger().debug("read: data length: {}", bl.length());
     osd_op.op.extent.length = bl.length();
@@ -305,10 +305,7 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
     delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
     osd_op.outdata = std::move(bl);
     return read_errorator::now();
-  }, crimson::ct_error::input_output_error::handle([this] {
-    return unreadable(is_erasure());
-  }),
-  read_errorator::pass_further{});
+  });
 }
 
 PGBackend::read_ierrorator::future<>
@@ -352,10 +349,11 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
       return read_errorator::now();
     }
     return _read(os.oi.soid, os.oi.size, offset, adjusted_length, op.flags
-    ).safe_then_interruptible_tuple(
+    ).safe_then_interruptible(
       [&delta_stats, &os, &osd_op, offset](auto&& bl) -> read_errorator::future<> {
       if (!_read_verify_data(os.oi, bl)) {
-        return unreadable(true);
+        // crc mismatches
+        return crimson::ct_error::input_output_error::make();
       }
       osd_op.op.extent.length = bl.length();
       std::map<uint64_t, uint64_t> extents = {{offset, bl.length()}};
@@ -366,10 +364,7 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
       delta_stats.num_rd++;
       delta_stats.num_rd_kb += shift_round_up(osd_op.op.extent.length, 10);
       return read_errorator::make_ready_future<>();
-    }, crimson::ct_error::input_output_error::handle([] {
-      return unreadable(true);
-    }),
-    read_errorator::pass_further{});
+    });
   }
 
   return interruptor::make_interruptible(
@@ -383,7 +378,7 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
       return interruptor::make_interruptible(
         crimson::os::with_store<&crimson::os::FuturizedStore::Shard::readv>(
           store, coll, ghobject_t{os.oi.soid},
-          std::ref(extents), osd_op.op.flags)).safe_then_interruptible_tuple(
+          std::ref(extents), osd_op.op.flags)).safe_then_interruptible(
         [&delta_stats, &os, &osd_op, &extents](auto&& bl) -> read_errorator::future<> {
         if (_read_verify_data(os.oi, bl)) {
           osd_op.op.extent.length = bl.length();
@@ -397,12 +392,9 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
           return read_errorator::make_ready_future<>();
         } else {
           // crc mismatches
-          return crimson::ct_error::object_corrupted::make();
+          return crimson::ct_error::input_output_error::make();
         }
-      }, crimson::ct_error::input_output_error::handle([] {
-        return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
-      }),
-      read_errorator::pass_further{});
+      });
     });
   });
 }
@@ -930,6 +922,7 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
                   __func__, os.oi.soid ,snapid);
   hobject_t target_coid = os.oi.soid;
   target_coid.snap = snapid;
+  using load_obc_iertr = crimson::osd::ObjectContextLoader::load_obc_iertr;
   return obc_loader.with_clone_obc_only<RWState::RWWRITE>(
     head, target_coid,
     [this, &os, &txn, &delta_stats, &osd_op_params, snapid, &rollback_to]
@@ -939,13 +932,13 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
       logger().debug("PGBackend::rollback: loaded head_obc: {}"
                      " do nothing",
                      resolved_obc->obs.oi.soid);
-      return rollback_iertr::now();
+      return load_obc_iertr::now();
     }
     if (!resolved_obc->obs.exists) {
       // the clone was lost, and deleted with mark_unfound_lost
       logger().debug("PGBackend::rollback: {} does not exist",
                      resolved_obc->obs.oi.soid);
-      return rollback_iertr::future<>(crimson::ct_error::enoent::make());
+      return load_obc_iertr::future<>(crimson::ct_error::enoent::make());
     }
     /* TODO: https://tracker.ceph.com/issues/59114 This implementation will not
      * behave correctly for a rados operation consisting of a mutation followed
@@ -1006,7 +999,7 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
       modified.subtract(overlaps);
       osd_op_params.modified_ranges.union_of(modified);
     }
-    return rollback_iertr::now();
+    return load_obc_iertr::now();
   }).safe_then_interruptible([] {
     logger().debug("PGBackend::rollback succefully");
     return rollback_iertr::now();
@@ -1028,6 +1021,13 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
 	  return rollback_iertr::now();
 	})
       );
+    }),
+    crimson::ct_error::object_corrupted::handle([snapid, oid=os.oi.soid] {
+      logger().error("PGBackend::rollback: cannot roll {} back to snap {},"
+                     " as the metadata of its clone is damaged",
+                     oid, snapid);
+      return rollback_iertr::future<>(
+	crimson::ct_error::input_output_error::make());
     }),
     rollback_ertr::pass_further{},
     crimson::ct_error::assert_all("unexpected error in rollback")
@@ -2180,7 +2180,7 @@ PGBackend::read_ierrorator::future<> PGBackend::tmapget(
     return crimson::ct_error::enoent::make();
   }
 
-  return _read(oi.soid, os.oi.size, 0, oi.size, 0).safe_then_interruptible_tuple(
+  return _read(oi.soid, os.oi.size, 0, oi.size, 0).safe_then_interruptible(
     [&delta_stats, &osd_op](auto&& bl) -> read_errorator::future<> {
       logger().debug("PGBackend::tmapget: data length: {}", bl.length());
       osd_op.op.extent.length = bl.length();
@@ -2189,10 +2189,7 @@ PGBackend::read_ierrorator::future<> PGBackend::tmapget(
       delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
       osd_op.outdata = std::move(bl);
       return read_errorator::now();
-    }, crimson::ct_error::input_output_error::handle([this] {
-      return unreadable(is_erasure());
-    }),
-    read_errorator::pass_further{});
+    });
 }
 
 void PGBackend::set_metadata(
