@@ -1082,7 +1082,9 @@ TransactionManager::rewrite_logical_extent(
       assert(nextent->get_write_policy() != write_policy_t::WRITE_THROUGH);
       bool first_extent = (off == 0);
       ceph_assert(left >= nextent->get_length());
-      nextent->rewrite(t, *extent, off, false);
+      // the checksum of the extent isn't the one of its pieces, leave them
+      // to update_lba_mappings()
+      nextent->rewrite(t, *extent, off, extents.size() > 1);
       DEBUGT("rewriting data -- {} to {}", t, *extent, *nextent);
 
       /* This update_mapping is, strictly speaking, unnecessary for delayed_alloc
