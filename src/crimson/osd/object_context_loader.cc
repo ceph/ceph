@@ -186,6 +186,35 @@ ObjectContextLoader::load_and_lock(Manager &manager, RWState::State lock_type)
   }
 }
 
+interruptible::interruptible_future<IOInterruptCondition>
+ObjectContextLoader::lock_and_set_from_push_data(
+  Manager &manager, push_data_t data)
+{
+  LOG_PREFIX(ObjectContextLoader::lock_and_set_from_push_data);
+  auto releaser = manager.get_releaser();
+  auto &state = manager.target_state;
+  while (true) {
+    manager.set_state_obc(
+      state, obc_registry.get_cached_obc(manager.target).first);
+    if (!state.obc->loading_started) {
+      // new: those who load an obc lock it first, so nobody has the lock
+      state.lock_excl_sync();
+      break;
+    }
+    if (state.obc->is_request_pending()) {
+      DEBUGDPP("waiting for the reads of {}", dpp, manager.target);
+    }
+    co_await state.lock_to(RWState::RWEXCL);
+    if (state.obc->is_valid()) {
+      break;
+    }
+    // dropped from the registry while we waited, others use a new one
+    manager.release_state(state);
+  }
+  set_from_push_data(state.obc, std::move(data));
+  releaser.cancel();
+}
+
 ObjectContextLoader::load_obc_iertr::future<>
 ObjectContextLoader::load_obc(
   ObjectContextRef obc,

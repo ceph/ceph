@@ -1255,17 +1255,31 @@ ReplicatedRecoveryBackend::handle_push(
       // the primary has an obc of the object, from the same attributes
       throw crimson::osd::invalid_argument();
     }
-    replica_push_targets[push_op.recovery_info.soid] =
-      pg.obc_loader.create_cached_obc_from_push_data(
-	md->first,
-	md->second,
-	push_op.attrset);
+    // The obc stays as it is until all of the object is there: we may still
+    // serve reads of the old one.
+    replica_push_targets.insert_or_assign(
+      push_op.recovery_info.soid,
+      ObjectContextLoader::push_data_t{
+	std::move(md->first), std::move(md->second), push_op.attrset});
     if (pg.is_remote_backfilling()) {
       // the whole object, although more pushes may follow
       const auto had = co_await get_stored_size(push_op.recovery_info.soid);
       pg.add_backfilled_bytes(
 	static_cast<int64_t>(push_op.recovery_info.size) - had);
     }
+  }
+
+  std::optional<ObjectContextLoader::Manager> manager;
+  if (complete) {
+    auto target = replica_push_targets.extract(push_op.recovery_info.soid);
+    ceph_assert(!target.empty());
+    // This can have to wait: only the primary knows that a scrub has found
+    // our copy to be damaged. We have gone on to serve balanced reads of the
+    // object.
+    manager.emplace(pg.obc_loader.get_obc_manager(
+      push_op.recovery_info.soid, /* resolve_clone = */ false));
+    co_await pg.obc_loader.lock_and_set_from_push_data(
+      *manager, std::move(target.mapped()));
   }
 
   co_await submit_push_data(
@@ -1280,15 +1294,10 @@ ReplicatedRecoveryBackend::handle_push(
   DEBUGDPP("submitting transaction", pg);
 
   if (complete) {
-    auto ptiter = replica_push_targets.find(push_op.recovery_info.soid);
-    ceph_assert(ptiter != replica_push_targets.end());
-    auto manager = pg.obc_loader.get_obc_manager(ptiter->second);
-    manager.lock_excl_sync(); /* cannot already be locked */
-
     co_await on_local_recover_persist(
       push_op.recovery_info.soid, push_op.recovery_info,
       false, std::move(t), pg.get_osdmap_epoch(), m->is_repair);
-    replica_push_targets.erase(ptiter);
+    manager.reset();
   } else {
     co_await interruptor::make_interruptible(
       crimson::os::with_store_do_transaction(

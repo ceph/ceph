@@ -180,10 +180,6 @@ public:
       return *this;
     }
 
-    void lock_excl_sync() {
-      target_state.lock_excl_sync();
-    }
-
     auto lock_excl() {
       return target_state.lock_to(RWState::RWEXCL);
     }
@@ -251,27 +247,56 @@ public:
    * will fix the ssc member if null, but users of any other
    * access mechanism must be aware that ssc on a clone obc may be
    * null.
+   *
+   * Does not take the lock, so the object must be one that nobody can use
+   * now, because it is missing. See also lock_and_set_from_push_data().
    */
   ObjectContextRef create_cached_obc_from_push_data(
     const object_info_t &oi,
     SnapSetContextRef ssc,
     const ObjectContext::attr_cache_t &attrs) {
     auto obc = obc_registry.get_cached_obc(oi.soid).first;
+    set_from_push_data(obc, {oi, std::move(ssc), attrs});
+    return obc;
+  }
+
+  /// what a push says about an object, see create_cached_obc_from_push_data()
+  struct push_data_t {
+    object_info_t oi;
+    SnapSetContextRef ssc;
+    ObjectContext::attr_cache_t attrs;
+  };
+
+  /**
+   * lock_and_set_from_push_data
+   *
+   * As create_cached_obc_from_push_data(), for an object that may be in use:
+   * waits until it is not, and returns with the obc in manager locked
+   * exclusively. The caller writes the object before it releases manager.
+   * So those who read the object have the old obc and the old data, or both
+   * new.
+   */
+  interruptible::interruptible_future<IOInterruptCondition>
+  lock_and_set_from_push_data(Manager &manager, push_data_t data);
+
+private:
+  void set_from_push_data(ObjectContextRef &obc, push_data_t &&data) {
+    auto &[oi, ssc, attrs] = data;
     if (oi.soid.is_head()) {
       ceph_assert(ssc); // head, ssc may not be null
-      obc->set_head_state(ObjectState(oi, true), SnapSetContextRef(ssc));
+      obc->set_head_state(ObjectState(oi, true), std::move(ssc));
       on_head_loaded(obc);
     } else {
       // clone, ssc may be null
       obc->set_clone_state(ObjectState(oi, true));
-      obc->set_clone_ssc(SnapSetContextRef(ssc));
+      obc->set_clone_ssc(std::move(ssc));
     }
-    obc->attr_cache = attrs;
+    obc->attr_cache = std::move(attrs);
     // the OSD does not know the omap header of the pushed object
     obc->omap_header.reset();
-    return obc;
   }
 
+public:
   Orderer get_obc_orderer(const hobject_t &oid) {
     Orderer ret;
     std::tie(ret.orderer_obc, std::ignore) =

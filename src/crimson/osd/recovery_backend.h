@@ -389,10 +389,11 @@ protected:
   /**
    * replica_push_targets
    *
-   * Holds obc on replica for in-progress pushes, see
-   * ReplicatedRecoveryBackend::handle_push
+   * Holds what the first message of a push says about the object, until the
+   * last one is there, see ReplicatedRecoveryBackend::handle_push
    */
-  std::map<hobject_t, crimson::osd::ObjectContextRef> replica_push_targets;
+  std::map<hobject_t, crimson::osd::ObjectContextLoader::push_data_t>
+    replica_push_targets;
 
   /// The primary could not load soid, or the head of the clone soid: mark it
   /// as missing on the primary and end the attempt to recover soid
