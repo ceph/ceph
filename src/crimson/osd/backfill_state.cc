@@ -402,8 +402,10 @@ BackfillState::Enqueuing::Enqueuing(my_context ctx)
 
   do {
     if (!backfill_listener().budget_available()) {
-      if (backfill_state().progress_tracker->tracked_objects_completed()) {
-        INFODPP("backfill budget unavailable with nothing in flight, "
+      // Only the completion of a push gets us out of Waiting. Drops are not
+      // answered, they stay in the registry until a later push completes.
+      if (backfill_state().progress_tracker->tracked_pushes_completed()) {
+        INFODPP("backfill budget unavailable with no push in flight, "
                 "entering BudgetBlocked", pg());
         post_event(RequestBudgetBlocked{});
       } else {
