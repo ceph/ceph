@@ -84,7 +84,7 @@ IOHandler::sweep_out_pending_msgs_to_sent(
 {
   std::size_t num_msgs = out_pending_msgs.size();
   const unsigned max_bufs =
-      local_conf().get_val<uint64_t>("crimson_osd_max_send_buffers");
+      local_conf().get_val<uint64_t>("crimson_osd_max_send_buffers"_ckey);
   ceph::bufferlist bl;
 
 #ifdef UNIT_TESTS_BUILT
