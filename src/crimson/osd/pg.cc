@@ -1178,6 +1178,34 @@ bool PG::try_reserve_recovery_space(
   return true;
 }
 
+/// Whether the store is so full that data of a recovery must not be written
+/// any more. As in classic, the OSD aborts then: the store has no better way
+/// out when it has no space at all.
+///
+/// Only the part of the store that has this PG's data counts. The full state
+/// that the OSD reports, see OSD::calc_full_state(), is failsafe as soon as one
+/// shard of SeaStore is full, and others may have a lot of space left.
+bool PG::check_failsafe_full()
+{
+  LOG_PREFIX(PG::check_failsafe_full);
+  // the same ratio as in OSD::calc_full_state()
+  const auto osdmap = get_osdmap();
+  const double max_ratio = std::max<double>({
+    crimson::common::get_failsafe_full_ratio(),
+    osdmap->get_full_ratio(),
+    osdmap->get_backfillfull_ratio(),
+    osdmap->get_nearfull_ratio()});
+  const double ratio =
+    shard_services.get_store_space(get_store_index()).get_used_ratio();
+  if (ratio <= max_ratio) {
+    return false;
+  }
+  ERRORDPP("{:.2f}% of the store, or of this shard of it, are in use, "
+           "the limit is {:.2f}%",
+           *this, ratio * 100, max_ratio * 100);
+  return true;
+}
+
 int64_t PG::get_shard_num_bytes(int64_t num_bytes, int64_t num_objects) const
 {
   const auto* sinfo = get_backend().get_stripe_info();

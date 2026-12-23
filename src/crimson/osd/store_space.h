@@ -61,6 +61,14 @@ public:
   int64_t get_reserved() const {
     return reserved.load(std::memory_order_relaxed);
   }
+
+  /// The part of the space that was in use at the last update(), without what
+  /// is reserved. 0 if the store has not been asked yet.
+  double get_used_ratio() const {
+    const auto all = static_cast<double>(total.load(std::memory_order_relaxed));
+    const auto now = static_cast<double>(used.load(std::memory_order_relaxed));
+    return all > 0 ? now / all : 0;
+  }
 };
 
 /// The StoreSpace of each part of the store that fills up on its own, see

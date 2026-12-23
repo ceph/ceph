@@ -242,10 +242,7 @@ public:
     return get_peering_state().is_repair();
   }
 
-  bool check_failsafe_full() final {
-    // not implemented yet
-    return false;
-  }
+  bool check_failsafe_full() final;
 
   // nullopt when this PG's data lives on another reactor.
   std::optional<bool> resident_store_full() const {

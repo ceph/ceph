@@ -1186,6 +1186,9 @@ ReplicatedRecoveryBackend::handle_pull_response(
   }
 
   DEBUGDPP("{}", pg, *m);
+  if (pg.check_failsafe_full()) {
+    ceph_abort_msg("Out of space (failsafe) processing pull response (push).");
+  }
   PullOp response;
 
   pg_shard_t from = m->from;
@@ -1222,6 +1225,9 @@ ReplicatedRecoveryBackend::handle_push(
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::handle_push);
   DEBUGDPP("{}", pg, *m);
+  if (pg.check_failsafe_full()) {
+    ceph_abort_msg("Out of space (failsafe) processing push request");
+  }
 
   PushReplyOp response;
   ceph::os::Transaction t;

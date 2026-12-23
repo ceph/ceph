@@ -111,6 +111,22 @@ TEST(StoreSpace, OneForEachShardOfTheStore)
   EXPECT_TRUE(second.try_reserve(spaces.get(1), 200, 0, max_ratio));
 }
 
+// PG::check_failsafe_full() aborts the OSD: it must not count what is only
+// reserved, nor another shard of the store.
+TEST(StoreSpace, UsedRatio)
+{
+  StoreSpaces spaces;
+  StoreSpace not_asked_yet;
+  EXPECT_EQ(not_asked_yet.get_used_ratio(), 0);
+
+  spaces.update({make_statfs(1000, 100), make_statfs(1000, 980)});
+  EXPECT_DOUBLE_EQ(spaces.get(0).get_used_ratio(), 0.1);
+  EXPECT_DOUBLE_EQ(spaces.get(1).get_used_ratio(), 0.98);
+
+  spaces.get(0).adjust(900);
+  EXPECT_DOUBLE_EQ(spaces.get(0).get_used_ratio(), 0.1);
+}
+
 TEST(StoreSpace, OneForAll)
 {
   StoreSpaces spaces;
