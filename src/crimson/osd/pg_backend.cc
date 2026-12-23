@@ -925,19 +925,22 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     //    backend copies the xattrs of the clone obc to the attr_cache of
     //    the head.
     rollback_to = resolved_obc;
-    //    Copy clone obc.os.oi to os.oi
+    //    Copy clone obc.os.oi to os.oi, including the size
+    const uint64_t old_size = os.oi.size;
+    if (os.oi.is_whiteout()) {
+      delta_stats.num_whiteouts--;
+    }
     if (os.oi.is_omap()) {
       delta_stats.num_objects_omap--;
     }
     if (resolved_obc->obs.oi.is_omap()) {
       delta_stats.num_objects_omap++;
     }
-    os.oi.clear_flag(object_info_t::FLAG_WHITEOUT);
     os.oi.copy_user_bits(resolved_obc->obs.oi);
-    delta_stats.num_bytes -= os.oi.size;
-    delta_stats.num_bytes += resolved_obc->obs.oi.size;
+    delta_stats.num_bytes -= old_size;
+    delta_stats.num_bytes += os.oi.size;
     osd_op_params.clean_regions.mark_data_region_dirty(0,
-      std::max(os.oi.size, resolved_obc->obs.oi.size));
+      std::max(old_size, os.oi.size));
     osd_op_params.clean_regions.mark_omap_dirty();
 
     // 3) Calculate clone_overlaps by following overlaps
@@ -946,13 +949,13 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     auto iter = clone_overlap.lower_bound(snapid);
     ceph_assert(iter != clone_overlap.end());
     interval_set<uint64_t> overlaps = iter->second;
-    for (const auto&i: clone_overlap) {
-      overlaps.intersection_of(i.second);
+    for (; iter != clone_overlap.end(); ++iter) {
+      overlaps.intersection_of(iter->second);
     }
 
-    if (os.oi.size > 0) {
+    if (old_size > 0) {
       interval_set<uint64_t> modified;
-      modified.insert(0, os.oi.size);
+      modified.insert(0, old_size);
       overlaps.intersection_of(modified);
       modified.subtract(overlaps);
       osd_op_params.modified_ranges.union_of(modified);
