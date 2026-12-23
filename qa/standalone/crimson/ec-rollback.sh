@@ -9,6 +9,9 @@
 # committed it, then kill every OSD with SIGKILL. The stopped ones never get
 # to read it from their sockets.
 #
+# A write that does not touch a data shard completes without it. The shard
+# then looks as if it had missed the write, but the write must be kept.
+#
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-rollback.sh
 
@@ -33,6 +36,9 @@ function run() {
 
 POOL=ecpool
 OSDS="0 1 2"
+OSD_ARGS=
+# writes that complete while some shards are stopped
+KEPT_WRITES=
 
 # Three crimson OSDs on object store $2 and a k=2 m=1 pool with one PG, so
 # that all objects have the same primary and one log.
@@ -48,7 +54,7 @@ function setup_cluster() {
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
-        run_crimson_osd $dir $id "${store_args[@]}" \
+        run_crimson_osd $dir $id "${store_args[@]}" $OSD_ARGS \
             --crimson-reactor-backend=epoll --debug-osd=20 || return 1
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=1 \
@@ -115,6 +121,8 @@ function commits() {
 # the given positions of the acting set ("0" is the primary) apply the
 # writes, in this order. The others never see them. No client may get a
 # reply: the first write must need a shard that does not apply it.
+#
+# Before that, run the functions in $KEPT_WRITES. These writes must complete.
 function interrupted_writes() {
     local dir=$1
     local positions=$2
@@ -148,6 +156,14 @@ function interrupted_writes() {
     local -a clients=()
     local result=0
     local func
+    for func in $KEPT_WRITES; do
+        # at least the last one is not rolled forward yet when the OSDs die
+        sleep 3
+        if ! (export -f $func; timeout 60 bash -c "POOL=$POOL; $func $dir"); then
+            echo "$func: it needs a shard that is stopped"
+            result=1
+        fi
+    done
     for func in "$@"; do
         local before=$(commits $dir $primary)
         $func $dir &
@@ -254,6 +270,53 @@ function check_old() {
         timeout 60 rados -p $POOL listsnaps snapped
         result=1
     fi
+    if [ -n "$KEPT_WRITES" ]; then
+        check_kept $dir || result=1
+    fi
+    return $result
+}
+
+# 4 KiB in the first chunk of a stripe: only that data shard and the parity
+# take part. The last one follows another write to the same object.
+KEPT_OBJECTS="kept1 kept2 kept3"
+function write_kept1() { exec rados -p $POOL put kept1 $1/new.4 --offset 8192; }
+function write_kept2() { exec rados -p $POOL put kept2 $1/new.4 --offset 32768; }
+function write_kept3() { exec rados -p $POOL put kept3 $1/new.4 --offset 4096; }
+function write_kept3_again() { exec rados -p $POOL put kept3 $1/new.4 --offset 40960; }
+
+function make_kept_objects() {
+    local dir=$1
+    local name
+    for name in $KEPT_OBJECTS; do
+        make_file $dir/$name.new 64
+        rados -p $POOL put $name $dir/$name.new || return 1
+    done
+    # what they have after the writes
+    patch_file $dir/kept1.new $dir/new.4 8 || return 1
+    patch_file $dir/kept2.new $dir/new.4 32 || return 1
+    patch_file $dir/kept3.new $dir/new.4 4 || return 1
+    patch_file $dir/kept3.new $dir/new.4 40 || return 1
+}
+
+# patch_file <file> <data> <offset in KiB>
+function patch_file() {
+    dd if=$2 of=$1 bs=1024 seek=$3 conv=notrunc 2>/dev/null
+}
+
+function check_kept() {
+    local dir=$1
+    local result=0
+    local name
+    for name in $KEPT_OBJECTS; do
+        rm -f $dir/$name.out
+        if ! timeout 60 rados -p $POOL get $name $dir/$name.out; then
+            echo "WRONG $name: cannot read it"
+            result=1
+        elif ! cmp $dir/$name.new $dir/$name.out; then
+            echo "WRONG $name: a completed write is lost"
+            result=1
+        fi
+    done
     return $result
 }
 
@@ -311,6 +374,9 @@ function rollback_test() {
 
     setup_cluster $dir $store || return 1
     make_objects $dir || return 1
+    if [ -n "$KEPT_WRITES" ]; then
+        make_kept_objects $dir || return 1
+    fi
     interrupted_writes $dir "$positions" $WRITES || return 1
     local result=0
     check_old_on_every_shard $dir || result=1
@@ -352,6 +418,23 @@ function TEST_rollback_no_shard_1_bluestore() {
 
 function TEST_rollback_no_shard_1_seastore() {
     rollback_test $1 seastore "0 2"
+}
+
+# The second data shard misses writes that completed without it, and then
+# writes that did not complete: keep the first and undo the others.
+function kept_and_rollback_test() {
+    # do not read the second data shard to work out the parity
+    local OSD_ARGS=--ec-pdw-write-mode=2
+    local KEPT_WRITES="write_kept1 write_kept2 write_kept3 write_kept3_again"
+    rollback_test $1 $2 "0 2"
+}
+
+function TEST_kept_and_rollback_bluestore() {
+    kept_and_rollback_test $1 bluestore
+}
+
+function TEST_kept_and_rollback_seastore() {
+    kept_and_rollback_test $1 seastore
 }
 
 # Writes that completed stay after every OSD was killed, and leave nothing.
