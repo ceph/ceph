@@ -325,13 +325,24 @@ SegmentedJournal::replay_ret SegmentedJournal::replay(
   INFO("got {} segments", segment_headers.size());
   co_await prep_replay_segments(std::move(segment_headers));
   alloc_map_t alloc_map;
+  bool has_alloc_map = false;
   if (scan_alloc_on_startup) {
     alloc_map = co_await scan_alloc_map();
+    has_alloc_map = true;
   }
-  auto d_handler = [&handler, this, &alloc_map](
-    const record_locator_t &locator,
+  // a copy of the locator: the caller does not keep it until we are done
+  auto d_handler = [&handler, this, &alloc_map, &has_alloc_map](
+    record_locator_t locator,
     const delta_info_t &delta,
     sea_time_point modify_time) -> replay_ertr::future<bool> {
+    if (!has_alloc_map &&
+        delta.paddr.is_absolute_segmented() &&
+        delta.ext_seq == NULL_SEG_SEQ) {
+      // Written by a version that didn't record the segment, so
+      // Cache::replay_delta() can't see if the segment was released since.
+      alloc_map = co_await scan_alloc_map();
+      has_alloc_map = true;
+    }
     if (auto it = alloc_map.find(delta.paddr);
         it != alloc_map.end() &&
         it->second > locator.write_result.start_seq) {
