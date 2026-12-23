@@ -9,6 +9,7 @@
 #   ../qa/run-standalone.sh crimson/ec-unfound-object.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -19,12 +20,7 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
-    done
+    run_on_stores $dir "$@"
 }
 
 POOL=ecpool
@@ -33,14 +29,11 @@ POOL=ecpool
 function setup_cluster() {
     local dir=$1
 
-    run_mon $dir a --osd_pool_default_crimson=true || return 1
+    run_mon $dir a --osd_pool_default_crimson=true $STORE_MON_ARGS || return 1
     run_mgr $dir x || return 1
     local id
     for id in 0 1 2; do
-        # BlueStore: CyanStore persists only at umount, so an OSD that is
-        # KILLed restarts empty.
-        run_crimson_osd $dir $id --osd-objectstore=bluestore \
-            --crimson-reactor-backend=epoll --debug-osd=20 || return 1
+        run_store_osd $dir $id --debug-osd=20 || return 1
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=1 \
         crush-failure-domain=osd || return 1

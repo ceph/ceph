@@ -6,6 +6,7 @@
 #   ../qa/run-standalone.sh crimson/ec-recovery.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -16,12 +17,7 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
-    done
+    run_on_stores $dir "$@"
 }
 
 POOL=ecpool
@@ -31,12 +27,11 @@ OSDS="0 1 2"
 function setup_cluster() {
     local dir=$1
 
-    run_mon $dir a --osd_pool_default_crimson=true || return 1
+    run_mon $dir a --osd_pool_default_crimson=true $STORE_MON_ARGS || return 1
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
-        run_crimson_osd $dir $id --osd-objectstore=bluestore \
-            --crimson-reactor-backend=epoll --debug-osd=20 || return 1
+        run_store_osd $dir $id --debug-osd=20 || return 1
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=1 \
         crush-failure-domain=osd || return 1
@@ -274,8 +269,7 @@ function deleted_while_down() {
 
     kill_daemons $dir TERM osd || return 1
     for id in $OSDS; do
-        ceph-objectstore-tool --type bluestore --data-path $dir/$id --op list \
-            > $dir/list.$id || return 1
+        store_op $dir $id --op list > $dir/list.$id || return 1
         if ! grep -q '"oid":"obj"' $dir/list.$id; then
             echo "osd.$id: obj is not listed"
             return 1
@@ -370,7 +364,11 @@ function info_matches_log_on() {
     local id=$2
     local result=0
     local pgid
-    local tool="timeout 120 ceph-objectstore-tool --type bluestore --data-path $dir/$id"
+    local tool="store_op $dir $id"
+    if [ $STORE = seastore ]; then
+        echo "crimson-objectstore-tool cannot show the log: not checked"
+        return 0
+    fi
     for pgid in $($tool --op list-pgs); do
         local updated=$($tool --pgid $pgid --op info |
                             jq -r '.last_update' | sed "s/.*'//")

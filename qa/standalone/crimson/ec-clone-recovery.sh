@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Recover clones onto shards of an EC pool of crimson OSDs on BlueStore. A
+# Recover clones onto shards of an EC pool of crimson OSDs. A
 # shard that gets a clone pushed updates its snap mapper, which reads the
 # store and so suspends: https://tracker.ceph.com/issues/84440
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-clone-recovery.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -16,12 +17,7 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
-    done
+    run_on_stores $dir "$@"
 }
 
 OBJECTS=16
@@ -30,12 +26,11 @@ function start_cluster() {
     local dir=$1
     local osds=$2
 
-    run_mon $dir a --osd_pool_default_crimson=true || return 1
+    run_mon $dir a --osd_pool_default_crimson=true $STORE_MON_ARGS || return 1
     run_mgr $dir x || return 1
     local id
     for id in $(seq 0 $((osds - 1))); do
-        run_crimson_osd $dir $id --osd-objectstore=bluestore \
-            --crimson-reactor-backend=epoll || return 1
+        run_store_osd $dir $id || return 1
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=1 \
         crush-failure-domain=osd || return 1

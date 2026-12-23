@@ -9,6 +9,7 @@
 #   ../qa/run-standalone.sh crimson/replicated-recovery.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -19,12 +20,7 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
-    done
+    run_on_stores $dir "$@"
 }
 
 POOL=testpool
@@ -37,14 +33,11 @@ OSD_ARGS=
 function setup_cluster() {
     local dir=$1
 
-    run_mon $dir a --osd_pool_default_crimson=true || return 1
+    run_mon $dir a --osd_pool_default_crimson=true $STORE_MON_ARGS || return 1
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
-        # BlueStore: CyanStore persists only at umount, so an OSD that is
-        # KILLed restarts empty.
-        run_crimson_osd $dir $id --osd-objectstore=bluestore $OSD_ARGS \
-            --crimson-reactor-backend=epoll --debug-osd=20 || return 1
+        run_store_osd $dir $id $OSD_ARGS --debug-osd=20 || return 1
     done
     create_pool $POOL 1 1 replicated || return 1
     ceph osd pool set $POOL size $SIZE || return 1
@@ -87,8 +80,7 @@ function store_tool() {
     local dir=$1
     local id=$2
     shift 2
-    timeout 120 ceph-objectstore-tool --type bluestore --data-path $dir/$id \
-        --force "$@"
+    store_op $dir $id --force "$@"
 }
 
 function no_osd_crashed() {

@@ -9,6 +9,7 @@
 #   ../qa/run-standalone.sh crimson/mark-unfound-lost.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -19,12 +20,7 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
-    done
+    run_on_stores $dir "$@"
 }
 
 POOL=testpool
@@ -36,14 +32,11 @@ function setup_cluster() {
     local dir=$1
     local type=$2
 
-    run_mon $dir a --osd_pool_default_crimson=true || return 1
+    run_mon $dir a --osd_pool_default_crimson=true $STORE_MON_ARGS || return 1
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
-        # BlueStore: CyanStore persists only at umount, so an OSD that is
-        # KILLed restarts empty.
-        run_crimson_osd $dir $id --osd-objectstore=bluestore $OSD_ARGS \
-            --crimson-reactor-backend=epoll --debug-osd=20 || return 1
+        run_store_osd $dir $id $OSD_ARGS --debug-osd=20 || return 1
     done
     if [ $type = erasure ]; then
         ceph osd erasure-code-profile set ecprofile k=2 m=1 \
@@ -334,8 +327,7 @@ function mark_unfound_lost_test() {
 
     kill_daemons $dir TERM osd || return 1
     for id in $OSDS; do
-        timeout 120 ceph-objectstore-tool --type bluestore --data-path $dir/$id --op list \
-            > $dir/list.$id || return 1
+        store_op $dir $id --op list > $dir/list.$id || return 1
         grep -q '"oid":"kept1"' $dir/list.$id || return 1
         if grep '"oid":"lost1"' $dir/list.$id; then
             echo "osd.$id still has the lost object"
@@ -378,10 +370,10 @@ function TEST_mark_unfound_lost_in_backfill() {
     local dir=$1
 
     local OSDS="0 1 2 3"
-    # BlueStore gets a copy of the configuration when the OSD starts. The log
+    # BlueStore gets a copy of the configuration when the OSD starts. The PG log
     # is short, so that it does not go back to the first write: the new OSD
     # would only need log recovery then.
-    local OSD_ARGS="--bluestore-debug-inject-read-err=true"
+    local OSD_ARGS="--$STORE-debug-inject-read-err=true"
     OSD_ARGS+=" --osd-min-pg-log-entries=1 --osd-max-pg-log-entries=2 --osd-pg-log-trim-min=1"
     setup_cluster $dir erasure || return 1
     local pgid=$(ceph osd map $POOL lost1 -f json | jq -r .pgid)
