@@ -89,6 +89,20 @@ TEST(RGWRESTConn, get_endpoint_when_all_ips_are_down)
   EXPECT_TRUE(ep.get_connect_to().empty());
 }
 
+TEST(RGWRESTConn, set_endpoint_unconnectable_with_unknown_ip)
+{
+  auto conn = make_conn({EP1});
+
+  // an IP the endpoint no longer resolves to, as after a re-resolution
+  RGWEndpoint stale(EP1, "127.0.0.1:8000:10.0.0.1:8000");
+  conn.set_endpoint_unconnectable(stale);
+
+  RGWEndpoint ep;
+  ASSERT_EQ(0, conn.get_endpoint(ep));
+  // Without the fix, the unknown IP marks the endpoint's only IP down.
+  EXPECT_EQ("127.0.0.1:8000:127.0.0.1:8000", ep.get_connect_to());
+}
+
 int main(int argc, char** argv)
 {
   auto args = argv_to_vec(argc, argv);
