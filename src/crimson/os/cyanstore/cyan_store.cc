@@ -627,6 +627,24 @@ seastar::future<> CyanStore::Shard::do_transaction_no_callbacks(
         r = _clone(cid, oid, noid);
       }
       break;
+      case Transaction::OP_CLONERANGE2:
+      {
+        const coll_t &cid = i.get_cid(op->cid);
+        const ghobject_t &oid = i.get_oid(op->oid);
+        const ghobject_t &noid = i.get_oid(op->dest_oid);
+        r = _clone_range(cid, oid, noid, op->off, op->len, op->dest_off);
+      }
+      break;
+      case Transaction::OP_COLL_MOVE_RENAME:
+      case Transaction::OP_TRY_RENAME:
+      {
+        ceph_assert(op->cid == op->dest_cid);
+        const coll_t &cid = i.get_cid(op->cid);
+        const ghobject_t &oid = i.get_oid(op->oid);
+        const ghobject_t &noid = i.get_oid(op->dest_oid);
+        r = _rename(cid, oid, noid);
+      }
+      break;
       case Transaction::OP_SETATTR:
       {
         coll_t cid = i.get_cid(op->cid);
@@ -680,6 +698,19 @@ seastar::future<> CyanStore::Shard::do_transaction_no_callbacks(
         coll_t cid = i.get_cid(op->cid);
         coll_t dest_cid = i.get_cid(op->dest_cid);
         r = _merge_collection(cid, dest_cid, op->split_bits);
+      }
+      break;
+      case Transaction::OP_SPLIT_COLLECTION2:
+      {
+        const coll_t &cid = i.get_cid(op->cid);
+        const coll_t &dest_cid = i.get_cid(op->dest_cid);
+        r = _split_collection(cid, dest_cid, op->split_bits, op->split_rem);
+      }
+      break;
+      case Transaction::OP_COLL_SET_BITS:
+      {
+        const coll_t &cid = i.get_cid(op->cid);
+        r = _set_collection_bits(cid, op->split_bits);
       }
       break;
       case Transaction::OP_SETALLOCHINT:
@@ -752,6 +783,8 @@ seastar::future<> CyanStore::Shard::do_transaction_no_callbacks(
 	case Transaction::OP_TRUNCATE:
 	case Transaction::OP_RMATTRS:
 	case Transaction::OP_OMAP_CLEAR:
+	case Transaction::OP_COLL_MOVE_RENAME:
+	case Transaction::OP_TRY_RENAME:
 	  r = 0;
 	  break;
 	default:
@@ -1005,6 +1038,59 @@ int CyanStore::Shard::_clone(
   return 0;
 }
 
+int CyanStore::Shard::_clone_range(
+  const coll_t& cid,
+  const ghobject_t& oid,
+  const ghobject_t& noid,
+  uint64_t srcoff,
+  uint64_t len,
+  uint64_t dstoff)
+{
+  logger().debug("{} cid={} oid={} noid={} {}~{} -> {}",
+                __func__, cid, oid, noid, srcoff, len, dstoff);
+  auto c = _get_collection(cid);
+  if (!c)
+    return -ENOENT;
+
+  ObjectRef oo = c->get_object(oid);
+  if (!oo)
+    return -ENOENT;
+  ObjectRef no = c->get_or_create_object(noid);
+  if (len == 0 || local_conf()->memstore_debug_omit_block_device_write)
+    return 0;
+  if (srcoff + len > oo->get_size())
+    return -EINVAL;
+  const ssize_t old_size = no->get_size();
+  // not Object::clone(), which replaces all of the destination if the
+  // range is the whole source
+  no->write(dstoff, oo->read(srcoff, len));
+  used_bytes += (no->get_size() - old_size);
+  return 0;
+}
+
+int CyanStore::Shard::_rename(
+  const coll_t& cid,
+  const ghobject_t& oid,
+  const ghobject_t& noid)
+{
+  logger().debug("{} cid={} oid={} noid={}",
+                __func__, cid, oid, noid);
+  auto c = _get_collection(cid);
+  if (!c)
+    return -ENOENT;
+
+  ObjectRef o = c->get_object(oid);
+  if (!o)
+    return -ENOENT;
+  if (c->get_object(noid))
+    return -EEXIST;
+  c->object_hash.erase(oid);
+  c->object_map.erase(oid);
+  c->object_hash.emplace(noid, o);
+  c->object_map.emplace(noid, o);
+  return 0;
+}
+
 int CyanStore::Shard::_setattrs(
   const coll_t& cid,
   const ghobject_t& oid,
@@ -1077,6 +1163,37 @@ int CyanStore::Shard::_create_collection(const coll_t& cid, int bits)
   return 0;
 }
 
+int CyanStore::Shard::_split_collection(
+  const coll_t& cid,
+  const coll_t& dest_cid,
+  int bits,
+  int rem)
+{
+  logger().debug("{} cid={} dest_cid={} bits={} rem={}",
+                __func__, cid, dest_cid, bits, rem);
+  auto src = _get_collection(cid);
+  if (!src) {
+    return -ENOENT;
+  }
+  auto dest = _get_collection(dest_cid);
+  if (!dest) {
+    return -ENOENT;
+  }
+  for (auto i = src->object_map.begin(); i != src->object_map.end();) {
+    if (!i->first.match(bits, rem)) {
+      ++i;
+      continue;
+    }
+    dest->object_hash.emplace(i->first, i->second);
+    dest->object_map.emplace(i->first, i->second);
+    src->object_hash.erase(i->first);
+    i = src->object_map.erase(i);
+  }
+  src->bits = bits;
+  dest->bits = bits;
+  return 0;
+}
+
 int CyanStore::Shard::_merge_collection(
   const coll_t& cid,
   const coll_t& dest_cid,
@@ -1097,6 +1214,17 @@ int CyanStore::Shard::_merge_collection(
   }
   dest->bits = bits;
   coll_map.erase(cid);
+  return 0;
+}
+
+int CyanStore::Shard::_set_collection_bits(const coll_t& cid, int bits)
+{
+  logger().debug("{} cid={} bits={}", __func__, cid, bits);
+  auto c = _get_collection(cid);
+  if (!c) {
+    return -ENOENT;
+  }
+  c->bits = bits;
   return 0;
 }
 
