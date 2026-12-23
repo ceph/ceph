@@ -1701,6 +1701,13 @@ PG::delete_unfound_objects()
       if (!missing_loc.is_unfound(oid)) {
 	continue;
       }
+      if (auto obc = obc_registry.maybe_get_cached_obc(oid);
+	  obc && obc->is_request_pending()) {
+	// From before the object was lost. The request must not write the
+	// object after we have logged the delete.
+	DEBUGDPP("{} is in use", *this, oid);
+	continue;
+      }
       // Until all shards have the entries, a copy can still turn up, and
       // the primary logs them later than it sends them. Keep everyone from
       // recovering the object until then, be it with the copy or by deleting
@@ -1725,16 +1732,11 @@ PG::delete_unfound_objects()
     }
     if (lost.empty()) {
       co_return result_t{
-	-EAGAIN, "the unfound objects are being recovered, try again"};
+	-EAGAIN, "the unfound objects are being recovered or in use, "
+	"try again"};
     }
-    for (const auto& object : lost) {
-      // Load it again when it is needed next. Whoever has the obc now must
-      // not bring the object back.
-      if (auto obc = obc_registry.maybe_get_cached_obc(object.oid)) {
-	obc->obs.exists = false;
-      }
-      obc_registry.clear_range(object.oid, object.oid);
-    }
+    // The object contexts stay: requests that wait for the objects have a
+    // reference to them. See RecoveryBackend::local_recover_delete().
 
     // the next scrub counts the objects again
     peering_state.update_stats([](auto&, auto& stats) {
