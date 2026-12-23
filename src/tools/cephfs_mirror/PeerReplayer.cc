@@ -2170,14 +2170,15 @@ int PeerReplayer::propagate_deleted_entries(const std::string &dir_root,
     return r;
   }
 
-  struct dirent *dire = (struct dirent *)alloca(512 * sizeof(struct dirent));
+  const int dire_len = 512 * sizeof(struct dirent);
+  struct dirent *dire = (struct dirent *)alloca(dire_len);
   while (true) {
     if (should_backoff(dir_root, &r)) {
       dout(0) << ": backing off r=" << r << dendl;
       break;
     }
 
-    int len = ceph_getdents(fh.p_mnt, dirp, (char *)dire, 512);
+    int len = ceph_getdents(fh.p_mnt, dirp, (char *)dire, dire_len);
     if (len < 0) {
       derr << ": failed to read directory entries: " << cpp_strerror(len) << dendl;
       r = len;
