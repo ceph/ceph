@@ -304,6 +304,7 @@ int NativeFormat<I>::create_image_ctx(
                    << cpp_strerror(r) << dendl;
         return r;
       }
+      util::copy_connection_modes(cct, remote_cct);
     }
 
     remote_cct->_conf.apply_changes(nullptr);
