@@ -330,6 +330,7 @@ public:
       iov.emplace_back(ptr.c_str(), ptr.length());
     }
     return device.dma_read(offset, std::move(iov)
+    ).finally([ptrs=std::move(ptrs)] {}
     ).handle_exception(
       [FNAME](auto e) -> read_ertr::future<size_t> {
         ERROR("read: dma_read got error{}", e);

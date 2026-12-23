@@ -171,6 +171,7 @@ static read_ertr::future<> do_readv(
   TRACE("{} poffset=0x{:x}~0x{:x} {} buffers",
     device_id_printer_t{device_id}, offset, len, ptrs.size());
   return device.dma_read(offset, std::move(iov)
+  ).finally([ptrs=std::move(ptrs)] {}
   ).handle_exception(
     [FNAME, device_id, offset, len](auto e) -> read_ertr::future<size_t>
   {
