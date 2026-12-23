@@ -273,6 +273,67 @@ function TEST_only_source_goes_down_during_pull() {
     no_osd_crashed $dir || return 1
 }
 
+# The only OSD that has the objects is marked down while the primary writes what
+# it got from it. It is still running, so it comes up again, and is marked down
+# again. The primary must neither pull an object again that it has already, nor
+# forget the pull that it is still working on.
+function TEST_source_marked_down_while_answers_are_applied() {
+    local dir=$1
+
+    local OSDS="0 1"
+    # Many pulls at a time, and each has one answer. An OSD that is marked down
+    # often stops.
+    local OSD_ARGS="--osd-recovery-max-single-start=50 --osd-max-markdown-count=1000"
+    # or the OSD that has the objects is made the primary
+    OSD_ARGS+=" --osd-force-auth-primary-missing-objects=100000"
+    setup_cluster $dir || return 1
+    put_objects $dir kept || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local source=${acting[0]} p=${acting[1]}
+    echo "acting ${acting[*]}: only osd.$source gets the objects"
+    stop_osd $dir $p || return 1
+    wait_for_peered || return 1
+    timeout 300 rados -p $POOL bench 120 write -b 16384 -t 32 \
+        --max-objects 4000 --no-cleanup --run-name many > /dev/null || return 1
+
+    # see TEST_only_source_goes_down_during_pull
+    ceph osd pool set $POOL size 1 --yes-i-really-mean-it || return 1
+    ceph osd out $source || return 1
+    start_osd $p --osd-max-backfills=0 || return 1
+    wait_for_pg_state recovery_wait || return 1
+    if [ "$(get_osds $POOL obj)" != $p ]; then
+        echo "SETUP FAILED: acting is $(get_osds $POOL obj), not $p"
+        return 1
+    fi
+    set_max_backfills 1 || return 1
+    local round
+    for ((round = 0; round < 40; round++)); do
+        ceph osd down $source || return 1
+        wait_for_osd up $source || return 1
+        no_osd_crashed $dir || return 1
+        [[ "$(pg_state)" == *clean* ]] && break
+    done
+    local hits=$(grep -c 'is down, its answer for .* is being applied' $dir/osd.$p.log)
+    echo "$round rounds: osd.$source went down while $hits answers were being applied"
+    if ! wait_for_clean; then
+        echo "WRONG: the recovery does not end"
+        no_osd_crashed $dir
+        return 1
+    fi
+    check_objects $dir || return 1
+    # this compares the data
+    if ! timeout 300 rados -p $POOL bench 120 seq -t 16 --run-name many > $dir/seq.out; then
+        tail -20 $dir/seq.out
+        echo "WRONG: an object is not there, or has not the right data"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+    if [ $hits = 0 ]; then
+        echo "SETUP FAILED: no answer was being applied: this test says nothing"
+        return 1
+    fi
+}
+
 DAMAGED="noinfo badinfo badsnaps"
 
 # damage_copies <dir> <osd>: its copies of $DAMAGED, while it is stopped
@@ -1074,6 +1135,159 @@ function TEST_backfill_of_cloned_objects() {
     wait_for_pg_state backfill || return 1
     wait_for_clean || return 1
     check_cloned_objects $dir || return 1
+}
+
+function check_located_objects() {
+    local dir=$1
+    local result=0
+    local i
+    for i in $(seq 1 10); do
+        rm -f $dir/out
+        timeout 120 rados -p $POOL --object-locator key$i get located$i $dir/out
+        if ! cmp $dir/located$i $dir/out; then
+            echo "WRONG located$i: not the right data"
+            result=1
+        fi
+    done
+    return $result
+}
+
+# backfill_of_located_objects <dir> <store>
+#
+# Backfill objects with a locator key to a new OSD that has this store. RGW
+# uses such a key if the name of an object starts with an underscore. SeaStore
+# has no place for it in its index of the objects.
+function backfill_of_located_objects() {
+    local dir=$1
+    local store=$2
+
+    # trim the log, so that it is a backfill
+    local OSD_ARGS="--osd-min-pg-log-entries=5 --osd-max-pg-log-entries=10"
+    OSD_ARGS+=" --osd-pg-log-trim-min=1"
+    local OSDS="0 1"
+    setup_cluster $dir || return 1
+    local i
+    for i in $(seq 1 10); do
+        make_file $dir/located$i 64
+        timeout 120 rados -p $POOL --object-locator key$i \
+            put located$i $dir/located$i || return 1
+    done
+    put_objects $dir $(seq -f obj%g 1 20) || return 1
+
+    STORE=$store run_store_osd $dir 2 $OSD_ARGS --debug-osd=20 || return 1
+    save_cmdline $dir 2 || return 1
+    ceph osd out 1 || return 1
+    for ((i = 0; i < 90; i++)); do
+        case "$(get_osds $POOL obj)" in
+            "0 2"|"2 0") break;;
+        esac
+        sleep 1
+    done
+    no_osd_crashed $dir || return 1
+    if [ $i = 90 ]; then
+        echo "osd.2 did not replace osd.1"
+        timeout 60 ceph pg ls-by-pool $POOL
+        return 1
+    fi
+    wait_for_clean || return 1
+    if ! grep -q 'enter .*BackfillState::PrimaryScanning' $dir/osd.*.log; then
+        echo "there was no backfill: this test says nothing"
+        return 1
+    fi
+
+    local result=0
+    local listed=$(timeout 120 rados -p $POOL ls |
+        grep -c $'^located[0-9]*\tkey[0-9]*$')
+    if [ "$listed" != 10 ]; then
+        echo "WRONG: $listed of 10 objects are listed with their key"
+        result=1
+    fi
+    pg_deep_scrub $PG || return 1
+    timeout 120 rados list-inconsistent-obj $PG --format=json \
+        > $dir/inconsistent || return 1
+    if ! jq -e '.inconsistents == []' $dir/inconsistent; then
+        echo "WRONG: the scrub found differences"
+        cat $dir/inconsistent
+        result=1
+    fi
+    local id
+    for id in 0 2; do
+        echo "without osd.$id"
+        stop_osd $dir $id || return 1
+        wait_for_peered || return 1
+        check_located_objects $dir || result=1
+        check_objects $dir || result=1
+        start_osd $id || return 1
+        wait_for_clean || return 1
+    done
+    no_osd_crashed $dir || return 1
+    return $result
+}
+
+function TEST_backfill_of_located_objects() {
+    backfill_of_located_objects $1 $STORE || return 1
+}
+
+# The two OSDs have to agree about the name and the place of an object.
+function TEST_backfill_of_located_objects_to_another_store() {
+    local store=bluestore
+    [ $STORE = bluestore ] && store=seastore
+    backfill_of_located_objects $1 $store || return 1
+}
+
+# The primary finds out during the backfill that its copy of an object is
+# damaged: a clone, which comes first, cannot be pushed without the snap set of
+# its head. From then on it misses the head, until it has got that from the third
+# OSD. The scan comes to the head in that time, and must not take it for an
+# object that is gone, which the target has to remove.
+function TEST_backfill_finds_heads_missing() {
+    local dir=$1
+
+    local SIZE=3
+    # one object in each scan, so that the head is not listed with its clone
+    local OSD_ARGS="$SHORT_PG_LOG --osd-backfill-scan-min=1 --osd-backfill-scan-max=1"
+    setup_cluster $dir || return 1
+    local names=$(seq -f snapped%g 1 15)
+    put_objects $dir $names || return 1
+    timeout 120 rados -p $POOL mksnap snap || return 1
+    local name
+    for name in $names; do
+        cp $dir/$name.data $dir/$name.at.snap
+    done
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} other=${acting[1]} target=${acting[2]}
+    echo "acting ${acting[*]}: osd.$p has the damage, osd.$target the backfill"
+    # the target has the old objects, and no clones
+    stop_osd $dir $target || return 1
+    wait_for_peered || return 1
+    put_objects $dir $names || return 1
+    # these move the log on
+    put_objects $dir $(seq -f obj%g 1 10) || return 1
+    sleep 5
+    stop_osd $dir $p || return 1
+    printf '\377\001\377\377\377\377\377' > $dir/garbage
+    local head
+    for name in $names; do
+        # the name alone could be the clone as well
+        head=$(store_tool $dir $p --head --op list $name) || return 1
+        store_tool $dir $p "$head" set-attr snapset $dir/garbage || return 1
+    done
+    start_osd $p || return 1
+    wait_for_peered || return 1
+    start_osd $target || return 1
+    wait_for_clean || return 1
+    if ! grep -q 'enter .*BackfillState::PrimaryScanning' $dir/osd.$p.log; then
+        echo "SETUP FAILED: there was no backfill"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+
+    # what the target has got
+    stop_osd $dir $p || return 1
+    stop_osd $dir $other || return 1
+    wait_for_peered || return 1
+    check_objects $dir || return 1
+    no_osd_crashed $dir || return 1
 }
 
 main replicated-recovery "$@"
