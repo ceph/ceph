@@ -127,3 +127,55 @@ function store_op() {
     [ $STORE = seastore ] && tool=crimson-objectstore-tool
     timeout 120 $tool --type $STORE --data-path $dir/$id "$@"
 }
+
+# BlueStore writes little data to its log first, and from there to its place on
+# the device. It can do the second step again when it is mounted, and would undo
+# what damage_device did. With this option of the OSD there is no first step.
+WRITE_IN_PLACE=--bluestore-prefer-deferred-size-hdd=0
+
+# damage_device <dir> <id> <file>: change one byte of the data that begins as
+# the file does, on the device of the OSD. Not with the offline tool: it stores
+# the checksum of what it writes, so the store takes that data as good.
+function damage_device() {
+    local dir=$1
+    local id=$2
+    local file=$3
+    python3 - $dir/$id/block $file << 'EOF'
+import os
+import sys
+
+BLOCK = 4096
+CHUNK = 256 * BLOCK
+
+with open(sys.argv[2], 'rb') as f:
+    start = f.read(64)
+if len(start) != 64:
+    sys.exit('the file is too short')
+
+found = 0
+fd = os.open(sys.argv[1], os.O_RDWR)
+pos = 0
+while True:
+    try:
+        # most of the device is a hole
+        pos = os.lseek(fd, pos, os.SEEK_DATA)
+    except OSError:
+        break
+    pos -= pos % BLOCK
+    chunk = os.pread(fd, CHUNK, pos)
+    if not chunk:
+        break
+    at = chunk.find(start)
+    while at >= 0:
+        # BlueStore can have another copy in its log, but not at a block
+        if at % BLOCK == 0:
+            os.pwrite(fd, bytes([start[32] ^ 0xff]), pos + at + 32)
+            found += 1
+        at = chunk.find(start, at + 1)
+    pos += len(chunk)
+os.fsync(fd)
+os.close(fd)
+print('damaged the data at %d places of %s' % (found, sys.argv[1]))
+sys.exit(found == 0)
+EOF
+}

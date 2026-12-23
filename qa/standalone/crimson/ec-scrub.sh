@@ -2,12 +2,13 @@
 # The shards of an erasure coded object differ: in their data, often in
 # their size, and in their object info if the last write did not touch all
 # of them. A scrub must take that as clean, and must still find a shard that
-# is lost, has the wrong data or missed a write.
+# is lost, is damaged on the disk, has the wrong data or missed a write.
 #
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-scrub.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -554,12 +555,19 @@ function damage_named() {
                     store_tool $dir $shard $name rm-attr _colour || return 1
                     ;;
                 bad$shard)
+                    rm -f $dir/$name.good
                     store_tool $dir $shard $name get-bytes $dir/$name.good || return 1
                     [ -s $dir/$name.good ] || return 1
                     cp $dir/$name.good $dir/$name.bad || return 1
                     dd if=/dev/urandom of=$dir/$name.bad bs=16 count=1 seek=10 \
                         conv=notrunc 2>/dev/null || return 1
                     store_tool $dir $shard $name set-bytes $dir/$name.bad || return 1
+                    ;;
+                rot$shard)
+                    # the classic tool does not write to a file that exists
+                    rm -f $dir/$name.shard
+                    store_tool $dir $shard $name get-bytes $dir/$name.shard || return 1
+                    damage_device $dir ${ACTING[$shard]} $dir/$name.shard || return 1
                     ;;
             esac
         done
@@ -591,12 +599,16 @@ function expect_named_errors() {
                 lost?) expected+=(${part: -1} missing) ;;
                 noinfo?) expected+=(${part: -1} info_missing) ;;
                 badinfo?) expected+=(${part: -1} info_corrupted) ;;
+                rot?) expected+=(${part: -1} read_error) ;;
             esac
         done
         expect_shard_errors $dir $name "${expected[@]}" || result=1
     done
     return $result
 }
+
+# READABLE: the objects that a client can read before the repair
+READABLE=
 
 # repair_test <dir> <object store> <object>...
 #
@@ -620,6 +632,16 @@ function repair_test() {
     done
 
     local result=0
+    # The OSDs have just started: this is from the disk. With small reads, as
+    # the checksum can be that of more data.
+    for name in $READABLE; do
+        rm -f $dir/out
+        if ! timeout 60 rados -p $POOL -b 4096 get $name $dir/out ||
+                ! cmp $dir/$name $dir/out; then
+            echo "WRONG $name: not the data that was written, before the repair"
+            result=1
+        fi
+    done
     pg_deep_scrub $PG || return 1
     expect_objects $dir $DAMAGED || result=1
     expect_named_errors $dir || result=1
@@ -669,6 +691,96 @@ function TEST_two_shards_bluestore() {
 
 function TEST_two_shards_seastore() {
     two_shards_test $1 seastore
+}
+
+# The data of a shard does not match its checksum in the store. Unlike with
+# wrong data, it is known which shard is bad: clients get the data from the
+# others, and it can be repaired.
+function bad_checksum_test() {
+    local OSDS="0 1 2 3"
+    local EC_PROFILE="k=2 m=2"
+    local OSD_ARGS=$WRITE_IN_PLACE
+    local READABLE="rot0 rot1 rot2 rot0_rot1 rot1_rot3"
+    local DAMAGED="$READABLE rot0_lost2 lost1_rot3"
+    repair_test $1 $2
+}
+
+function TEST_bad_checksum_bluestore() {
+    bad_checksum_test $1 bluestore
+}
+
+function TEST_bad_checksum_seastore() {
+    bad_checksum_test $1 seastore
+}
+
+# The disk goes bad while the OSD has the right data in its cache. Clients
+# still get that, but a deep scrub has to look at the disk.
+function bad_checksum_cached_test() {
+    local dir=$1
+    local OSD_ARGS=$WRITE_IN_PLACE
+    setup_cluster $dir $2 || return 1
+    local shard name
+    for shard in 0 1; do
+        make_file $dir/cached$shard 64
+        timeout 120 rados -p $POOL put cached$shard $dir/cached$shard || return 1
+        timeout 120 rados -p $POOL setxattr cached$shard colour green || return 1
+    done
+    scrub_is_clean $dir pg_deep_scrub || return 1
+    # BlueStore keeps the data of a small write in memory until it is on the
+    # device and another transaction has come. Until then it does not count as
+    # cached data, and a deep scrub gets it too.
+    # Not with the data of another object: damage_device would find that too.
+    make_file $dir/later 64
+    for name in 1 2; do
+        sleep 5
+        timeout 120 rados -p $POOL put later $dir/later || return 1
+    done
+    sleep 1
+    # BlueStore caches what it reads, not what it writes
+    for name in cached0 cached1; do
+        timeout 60 rados -p $POOL get $name $dir/out || return 1
+        cmp $dir/$name $dir/out || return 1
+    done
+    # let the OSDs finish what they do after the last write
+    sleep 5
+    for shard in 0 1; do
+        # the first chunk of the shard
+        dd if=$dir/cached$shard of=$dir/chunk bs=16K skip=$shard count=1 \
+            2>/dev/null || return 1
+        damage_device $dir ${ACTING[$shard]} $dir/chunk || return 1
+    done
+
+    local result=0
+    pg_deep_scrub $PG || return 1
+    expect_objects $dir cached0 cached1 || result=1
+    expect_shard_errors $dir cached0 0 read_error || result=1
+    expect_shard_errors $dir cached1 1 read_error || result=1
+    for name in cached0 cached1; do
+        timeout 60 rados -p $POOL get $name $dir/out || result=1
+        cmp $dir/$name $dir/out || result=1
+    done
+    no_osd_crashed $dir || result=1
+    [ $result = 0 ] || return 1
+
+    repair $PG || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        expect_objects $dir > /dev/null && break
+        sleep 5
+    done
+    wait_for_clean || return 1
+    scrub_is_clean $dir pg_deep_scrub || result=1
+    read_without_each_shard $dir cached0 cached1 || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_bad_checksum_cached_bluestore() {
+    bad_checksum_cached_test $1 bluestore
+}
+
+function TEST_bad_checksum_cached_seastore() {
+    bad_checksum_cached_test $1 seastore
 }
 
 # Shard 2 lacks an xattr and shard 1 has the wrong data, which only the parity
@@ -802,7 +914,10 @@ function TEST_refused_request() {
         cat $dir/out
         return 1
     fi
-    grep 'was not clean' $dir/out || return 1
+    if ! grep 'was not clean' $dir/out; then
+        echo "WRONG: the answer does not say why: $(tail -1 $dir/out)"
+        return 1
+    fi
     ceph pg deep-scrub $PG || return 1
     in_cluster_log "pg $PG.*: deep-scrub request refused: .*was not clean" \
         info || return 1

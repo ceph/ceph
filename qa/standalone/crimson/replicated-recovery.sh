@@ -494,6 +494,60 @@ function TEST_repair_of_damaged_primary() {
     no_osd_crashed $dir || return 1
 }
 
+# copies_with_errors <dir>: what the last scrub found, one line for each copy
+function copies_with_errors() {
+    local dir=$1
+    timeout 120 rados list-inconsistent-obj $PG --format=json \
+        > $dir/inconsistent || return 1
+    jq -r '.inconsistents[] | .object.name as $name | .shards[]
+        | select(.errors | length > 0)
+        | "\($name) osd.\(.osd) \(.errors | join(","))"' $dir/inconsistent | sort
+}
+
+# The data of a copy does not match its checksum in the store. Scrub must say
+# which copy that is, and a repair must get the data from the other one.
+function TEST_bad_checksum() {
+    local dir=$1
+    local OSD_ARGS=$WRITE_IN_PLACE
+
+    setup_cluster $dir || return 1
+    put_objects $dir kept rot0 rot1 || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local n
+    for n in 0 1; do
+        sleep 5
+        stop_osd $dir ${acting[$n]} || return 1
+        damage_device $dir ${acting[$n]} $dir/rot$n.data || return 1
+        start_osd ${acting[$n]} || return 1
+        wait_for_clean || return 1
+    done
+
+    pg_deep_scrub $PG || return 1
+    local expected="rot0 osd.${acting[0]} read_error
+rot1 osd.${acting[1]} read_error"
+    local found=$(copies_with_errors $dir)
+    if [ "$found" != "$expected" ]; then
+        echo "WRONG: the scrub found '$found', not '$expected'"
+        return 1
+    fi
+
+    repair $PG || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        sleep 5
+        found=$(copies_with_errors $dir) && [ -z "$found" ] && break
+    done
+    wait_for_clean || return 1
+    pg_deep_scrub $PG || return 1
+    found=$(copies_with_errors $dir) || return 1
+    if [ -n "$found" ]; then
+        echo "WRONG: not repaired: '$found'"
+        return 1
+    fi
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # wait_for_backfillfull <0 or 1>: until the osdmap has all or none of $OSDS
 # as too full for a backfill
 function wait_for_backfillfull() {
