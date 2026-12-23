@@ -424,9 +424,8 @@ public:
   update_mapping_ret update_mapping(
     Transaction& t,
     LBACursorRef cursor,
-    extent_len_t prev_len,
-    paddr_t prev_addr,
-    LogicalChildNode&) final;
+    LogicalChildNode& extent,
+    LogicalChildNode& nextent) final;
 
   /**
    * Batch version of update_mapping for multiple extents.  For each

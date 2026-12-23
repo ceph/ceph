@@ -1945,6 +1945,14 @@ struct transaction_manager_test_t :
     return overlap;
   }
 
+  // Commits a rewrite transaction
+  seastar::future<> start_submit(Transaction &t) {
+    return with_trans_intr(t, [this](auto &trans) {
+      return tm->submit_transaction_direct(trans);
+    }).handle_error(
+      crimson::ct_error::assert_all("the rewrite hit invalid error"));
+  }
+
   // The commit of a rewrite transaction corrects the addresses in the LBA leaf
   // nodes of the other open transactions, it doesn't restart them. Let the
   // rewrite of the extent at addr commit at each step of change(), and compare
@@ -1975,12 +1983,6 @@ struct transaction_manager_test_t :
 	  return seastar::make_ready_future<bool>(false);
 	},
 	crimson::ct_error::assert_all("the change hit invalid error"));
-    };
-    auto start_submit = [this](Transaction &t) -> seastar::future<> {
-      return with_trans_intr(t, [this](auto &trans) {
-	return tm->submit_transaction_direct(trans);
-      }).handle_error(
-	crimson::ct_error::assert_all("the rewrite hit invalid error"));
     };
 
     bool leaf_full = false;
@@ -2128,6 +2130,183 @@ struct transaction_manager_test_t :
 	[this, dst](Transaction &t, paddr_t paddr) {
 	  EXPECT_EQ(lookup_pin(t, dst).get_val(), paddr);
 	});
+    });
+  }
+
+  // Rewrites an extent like the cleaner, an eviction or ExtentPromoter does.
+  // Leaves the transaction open.
+  TransactionRef start_rewrite(CachedExtentRef extent, Transaction::src_t src) {
+    auto t = tm->create_transaction(
+      src, "test_start_rewrite", CACHE_HINT_NOCACHE);
+    if (src == Transaction::src_t::PROMOTE) {
+      cache->get_extent_pinboard()->remove(*extent);
+      extent->set_pin_state(extent_pin_state_t::Promoting);
+      with_trans_intr(*t, [&](auto &trans) {
+	trans.add_to_read_set(extent);
+	return tm->promote_extent(trans, extent);
+      }).unsafe_get();
+      return t;
+    }
+    const bool evict = (src == Transaction::src_t::DEMOTE);
+    std::vector<CachedExtentRef> extents{extent};
+    with_trans_intr(*t, [&](auto &trans) {
+      return tm->rewrite_extents(
+	trans,
+	extents,
+	evict ? epm->get_max_hot_gen() + 1 : MIN_REWRITE_GENERATION,
+	evict ? placement_hint_t::COLD : PLACEMENT_HINT_NULL,
+	seastar::lowres_system_clock::now());
+    }).unsafe_get();
+    return t;
+  }
+
+  // Two rewrite transactions can have the same extent. The commit of one of
+  // them doesn't restart the other one, it corrects the address of the extent
+  // and the mapping. Let first commit at each step of update_mapping() in
+  // second.
+  void test_update_mapping_during_commit(
+    Transaction::src_t first, Transaction::src_t second, laddr_t begin) {
+    using src_t = Transaction::src_t;
+    constexpr extent_len_t LEN = 4 << 10;
+    auto run_both = [&](laddr_t addr, unsigned steps) {
+      {
+	auto t = create_transaction();
+	alloc_extent(t, addr, LEN);
+	submit_transaction(std::move(t));
+      }
+      CachedExtentRef extent;
+      {
+	auto t = create_read_test_transaction();
+	extent = get_extent(t, addr, LEN);
+      }
+      if (first == src_t::PROMOTE) {
+	auto t = start_rewrite(extent, src_t::DEMOTE);
+	start_submit(*t).get();
+      }
+      auto t = start_rewrite(extent, first);
+
+      // the same as rewrite_logical_extent()
+      auto t2 = tm->create_transaction(
+	second, "test_update_mapping_during_commit", CACHE_HINT_NOCACHE);
+      auto lextent = cache->update_extent_from_transaction(
+	*t2, extent)->cast<LogicalChildNode>();
+      cache->retire_extent(*t2, lextent);
+      const bool to_cold = (second != src_t::CLEANER_MAIN);
+      const rewrite_gen_t gen =
+	to_cold ? epm->get_max_hot_gen() + 1 : MIN_REWRITE_GENERATION;
+      auto nextents = cache->alloc_new_data_extents<TestBlock>(
+	*t2, LEN,
+	{to_cold ? placement_hint_t::COLD : placement_hint_t::REWRITE,
+	 gen, false});
+      ceph_assert(nextents.size() == 1);
+      auto nextent = nextents.front();
+      nextent->rewrite(*t2, *lextent, 0, false);
+      auto cursor = with_trans_intr(*t2, [&](auto &trans) {
+	return lba_manager->get_cursor(trans, *lextent);
+      }).unsafe_get();
+
+      const bool overlap = run_overlapped(
+	steps,
+	[&] { return start_submit(*t); },
+	[&] {
+	  return with_trans_intr(*t2, [&](auto &trans) {
+	    return lba_manager->update_mapping(
+	      trans, cursor, *lextent, *nextent
+	    ).discard_result();
+	  }).handle_error(
+	    crimson::ct_error::assert_all("update_mapping hit invalid error"));
+	});
+
+      SCOPED_TRACE(fmt::format(
+	"first={}, second={}, steps={}", first, second, steps));
+      EXPECT_FALSE(t2->is_conflicted());
+      {
+	auto pin = lookup_pin(*t2, addr);
+	EXPECT_EQ(pin.get_val(), nextent->get_paddr());
+	EXPECT_FALSE(pin.has_shadow_val());
+      }
+      if (first != src_t::PROMOTE) {
+	start_submit(*t2).get();
+	auto read_t = create_read_transaction();
+	EXPECT_EQ(lookup_pin(*read_t, addr).get_val(), extent->get_paddr());
+      }
+      t.reset();
+      t2.reset();
+      epm->run_background_work_until_halt().get();
+      return overlap;
+    };
+    for (unsigned steps = 0; run_both(begin, steps); ++steps) {
+      begin = (begin + LEN).checked_to_laddr();
+    }
+  }
+
+  void test_update_mapping_during_commit() {
+    run_async([this] {
+      using src_t = Transaction::src_t;
+      constexpr extent_len_t SPACE = 4 << 20;
+      test_update_mapping_during_commit(
+	src_t::DEMOTE, src_t::CLEANER_MAIN, get_laddr_hint(0));
+      test_update_mapping_during_commit(
+	src_t::CLEANER_MAIN, src_t::DEMOTE, get_laddr_hint(SPACE));
+      check();
+      test_update_mapping_during_commit(
+	src_t::PROMOTE, src_t::CLEANER_COLD, get_laddr_hint(2 * SPACE));
+      check_mappings();
+    });
+  }
+
+  // The cleaner moves an extent while a client remaps it. Let the cleaner
+  // commit at each step of update_mappings(), which the submit of the client
+  // calls with the remaining piece.
+  void test_update_mappings_during_commit() {
+    run_async([this] {
+      disable_max_extent_size();
+      constexpr extent_len_t LEN = 12 << 10;
+      constexpr extent_len_t PIECE = 4 << 10;
+      auto run_both = [&](laddr_t addr, unsigned steps) {
+	{
+	  auto t = create_transaction();
+	  alloc_extent(t, addr, LEN);
+	  submit_transaction(std::move(t));
+	}
+	CachedExtentRef extent;
+	{
+	  auto t = create_read_test_transaction();
+	  extent = get_extent(t, addr, LEN);
+	}
+	auto rewrite = start_rewrite(
+	  extent, Transaction::src_t::CLEANER_MAIN);
+
+	const laddr_t piece_addr = (addr + PIECE).checked_to_laddr();
+	auto t = create_transaction();
+	std::ignore = remap_pin(t, get_pin(t, addr), PIECE, PIECE);
+	auto piece = get_extent(t, piece_addr, PIECE);
+	std::list<LogicalChildNodeRef> pieces{piece};
+	const bool overlap = run_overlapped(
+	  steps,
+	  [&] { return start_submit(*rewrite); },
+	  [&] {
+	    return with_trans_intr(*t.t, [&](auto &trans) {
+	      return lba_manager->update_mappings(trans, pieces);
+	    }).handle_error(
+	      crimson::ct_error::assert_all(
+		"update_mappings hit invalid error"));
+	  });
+
+	SCOPED_TRACE(fmt::format("steps={}", steps));
+	EXPECT_EQ(piece->get_paddr(), extent->get_paddr().add_offset(PIECE));
+	EXPECT_EQ(
+	  lookup_pin(*t.t, piece_addr).get_val(), piece->get_paddr());
+	rewrite.reset();
+	submit_transaction(std::move(t));
+	return overlap;
+      };
+      laddr_t addr = get_laddr_hint(0);
+      for (unsigned steps = 0; run_both(addr, steps); ++steps) {
+	addr = (addr + LEN).checked_to_laddr();
+      }
+      enable_max_extent_size();
+      check();
     });
   }
 
@@ -3416,6 +3595,11 @@ TEST_P(tm_multi_tier_device_test_t, evict)
   test_evict();
 }
 
+TEST_P(tm_multi_tier_device_test_t, test_update_mapping_during_commit)
+{
+  test_update_mapping_during_commit();
+}
+
 TEST_P(tm_single_device_test_t, parallel_extent_read)
 {
   test_parallel_extent_read();
@@ -3454,6 +3638,11 @@ TEST_P(tm_single_device_test_t, test_move_pin_during_rewrite)
 TEST_P(tm_single_device_test_t, test_move_pin_to_end_during_rewrite)
 {
   test_move_pin_during_rewrite(/* to_end: */ true);
+}
+
+TEST_P(tm_single_device_test_t, test_update_mappings_during_commit)
+{
+  test_update_mappings_during_commit();
 }
 
 TEST_P(tm_single_device_test_t, test_overwrite_pin_concurrent)

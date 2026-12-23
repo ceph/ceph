@@ -1042,8 +1042,7 @@ BtreeLBAManager::update_mapping_ret
 BtreeLBAManager::update_mapping(
   Transaction& t,
   LBACursorRef cursor,
-  extent_len_t prev_len,
-  paddr_t prev_addr,
+  LogicalChildNode& extent,
   LogicalChildNode& nextent)
 {
   LOG_PREFIX(BtreeLBAManager::update_mapping);
@@ -1052,29 +1051,35 @@ BtreeLBAManager::update_mapping(
   auto len = nextent.get_length();
   auto checksum = nextent.get_last_committed_crc();
   TRACET("laddr={}, paddr {}~0x{:x} => {}~0x{:x}, crc=0x{:x}",
-         t, laddr, prev_addr, prev_len, addr, len, checksum);
+         t, laddr, extent.get_paddr(), extent.get_length(),
+         addr, len, checksum);
   assert(laddr == nextent.get_laddr());
   assert(!addr.is_null());
   auto res = co_await _update_mapping(
     t,
     *cursor,
-    [prev_addr, addr, prev_len, len, checksum](
+    [&t, &extent, addr, len, checksum](
       const lba_map_val_t &in) {
       assert(!addr.is_null());
       lba_map_val_t ret = in;
       ceph_assert(in.pladdr.is_paddr());
-      ceph_assert(in.len == prev_len);
-      if (prev_addr == in.pladdr.get_paddr()) {
-        ret.pladdr = addr;
-        ret.len = len;
-        ret.checksum = checksum;
-        if (ret.shadow_paddr != P_ADDR_NULL) {
+      ceph_assert(in.len == extent.get_length());
+      // Another rewrite transaction may commit while _update_mapping() waits,
+      // and move the extent and its mapping. So take the paddr from the extent
+      // here, not before.
+      ceph_assert(in.pladdr.get_paddr() == extent.get_paddr());
+      ret.pladdr = addr;
+      ret.len = len;
+      ret.checksum = checksum;
+      if (ret.shadow_paddr != P_ADDR_NULL) {
+        if (t.is_stable_extent_retired(ret.shadow_paddr, in.len)) {
+          // The extent was promoted after t had retired it, so t frees both
+          // copies, see ExtentCommitter::commit_shadow_promote().
+          ret.shadow_paddr = P_ADDR_NULL;
+        } else {
           ceph_assert(
             addr.get_device_id() != ret.shadow_paddr.get_device_id());
         }
-      } else {
-        ceph_assert(in.shadow_paddr == prev_addr);
-        ret.shadow_paddr = addr;
       }
       return ret;
     },
@@ -1087,7 +1092,8 @@ BtreeLBAManager::update_mapping(
     )
   );
   DEBUGT("laddr={}, paddr {}~0x{:x} => {}~0x{:x}, crc=0x{:x} done -- {}",
-	 t, laddr, prev_addr, prev_len, addr, len, checksum, *cursor);
+	 t, laddr, extent.get_paddr(), extent.get_length(),
+	 addr, len, checksum, *cursor);
   co_return res->get_refcount();
 }
 
@@ -1122,47 +1128,38 @@ BtreeLBAManager::update_mappings(
 	  [this, c, &extent, FNAME](auto &cursor) {
 	  assert(!cursor->is_end() &&
 	    cursor->get_laddr() == extent->get_laddr());
-	  auto prev_addr = extent->get_prior_paddr_and_reset();
-	  auto len = extent->get_length();
-	  auto addr = extent->get_paddr();
-	  auto checksum = extent->get_last_committed_crc();
-	  TRACET("cursor={}, paddr {}~0x{:x} => {}, crc=0x{:x}",
-		 c.trans, *cursor, prev_addr, len, addr, checksum);
-	  assert(!addr.is_null());
+	  TRACET("cursor={}, {}", c.trans, *cursor, *extent);
 	  return this->_update_mapping(
 	    c.trans,
 	    *cursor,
-	    [prev_addr, addr, len, checksum, extent, c](
-	      const lba_map_val_t &in) {
+	    [extent, c, FNAME](const lba_map_val_t &in) {
+	      // A rewrite transaction may commit while _update_mapping() waits,
+	      // and move an EXIST_CLEAN extent and its mapping. So read the
+	      // paddr here, not before.
+	      auto prev_addr = extent->get_prior_paddr_and_reset();
+	      auto len = extent->get_length();
+	      auto addr = extent->get_paddr();
+	      auto checksum = extent->get_last_committed_crc();
+	      DEBUGT("paddr {}~0x{:x} => {}, crc=0x{:x}",
+		     c.trans, prev_addr, len, addr, checksum);
+	      assert(!addr.is_null());
 	      lba_map_val_t ret = in;
 	      ceph_assert(in.pladdr.is_paddr());
 	      ceph_assert(in.len == len);
-	      if (likely(in.pladdr.get_paddr() == prev_addr)) {
-                ret.pladdr = addr;
-                if (c.trans.get_src() == transaction_type_t::TRIM_DIRTY) {
-                  // This is a dirty onode/omap extent that are rewritten,
-                  // the shadow extent should be removed.
-                  ret.shadow_paddr = P_ADDR_NULL;
-                }
-              } else {
-                // this can only happen when the extent is EXIST_CLEAN
-                // and is demoted onto the cold tier by a DEMOTE trans.
-                assert(in.shadow_paddr == P_ADDR_NULL);
-                assert(extent->is_exist_clean());
-                assert(extent->get_paddr() == in.pladdr.get_paddr());
-                assert(c.cache.is_on_cold_tier(extent->get_paddr()));
-                assert(!c.cache.is_on_cold_tier(prev_addr));
-              }
+	      ceph_assert(in.pladdr.get_paddr() == prev_addr);
+	      ret.pladdr = addr;
+	      if (c.trans.get_src() == transaction_type_t::TRIM_DIRTY) {
+		// This is a dirty onode/omap extent that are rewritten,
+		// the shadow extent should be removed.
+		ret.shadow_paddr = P_ADDR_NULL;
+	      }
 	      ret.checksum = checksum;
 	      return ret;
 	    },
 	    nullptr   // all the extents should have already been
 		      // added to the fixed_kv_btree
-	  ).si_then([c, prev_addr, len, addr,
-		    checksum, FNAME](auto res) {
-	      DEBUGT("paddr {}~0x{:x} => {}, crc=0x{:x} done -- {}",
-		     c.trans, prev_addr, len,
-		     addr, checksum, *res);
+	  ).si_then([c, FNAME](auto res) {
+	      DEBUGT("done -- {}", c.trans, *res);
 	      return update_mapping_iertr::make_ready_future();
 	    },
 	    update_mapping_iertr::pass_further{},

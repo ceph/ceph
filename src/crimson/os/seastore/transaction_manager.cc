@@ -1034,8 +1034,7 @@ TransactionManager::rewrite_logical_extent(
     co_await lba_manager->update_mapping(
       t,
       std::move(cursor),
-      extent->get_length(),
-      extent->get_paddr(),
+      *extent,
       *nextent
     );
     co_return std::vector<CachedExtentRef>{nextent};
@@ -1105,8 +1104,7 @@ TransactionManager::rewrite_logical_extent(
 	refcount = co_await lba_manager->update_mapping(
 	  t,
 	  std::move(cursor),
-	  extent->get_length(),
-	  extent->get_paddr(),
+	  *extent,
 	  *nextent
 	).handle_error_interruptible(
 	  rewrite_extent_iertr::pass_further{},

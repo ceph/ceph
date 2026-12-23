@@ -295,15 +295,14 @@ public:
   /**
    * update_mapping
    *
-   * update lba mapping for rewrite
+   * update lba mapping for rewrite: let the one of extent point to nextent
    */
   using update_mapping_iertr = base_iertr;
   using update_mapping_ret = base_iertr::future<extent_ref_count_t>;
   virtual update_mapping_ret update_mapping(
     Transaction& t,
     LBACursorRef cursor,
-    extent_len_t prev_len,
-    paddr_t prev_addr,
+    LogicalChildNode& extent,
     LogicalChildNode& nextent) = 0;
 
   /**
