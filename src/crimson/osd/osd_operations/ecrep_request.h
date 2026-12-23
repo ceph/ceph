@@ -105,6 +105,7 @@ public:
     PGRepopPipeline::Process::BlockingEvent,
     PGRepopPipeline::WaitCommit::BlockingEvent,
     PGRepopPipeline::SendReply::BlockingEvent,
+    PG_OSDMapGate::OSDMapBlocker::BlockingEvent,
     PGMap::PGCreationBlockingEvent,
     OSD_OSDMapGate::OSDMapBlocker::BlockingEvent
   > tracking_events;
@@ -120,6 +121,9 @@ private:
     Ref<MOSDECSubOpRead>,
     Ref<MOSDECSubOpReadReply>
   > req;
+  /// Wait until the PG has the map the message needs. Resolves to true if
+  /// the message is of an earlier interval and must be dropped.
+  interruptible_future<bool> wait_and_check_stale(Ref<PG> pg);
   interruptible_future<> with_pg_interruptible(
     ShardServices &shard_services,
     Ref<PG> pg,

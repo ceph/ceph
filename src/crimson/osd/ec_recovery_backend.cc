@@ -75,29 +75,50 @@ void ECRecoveryBackend::commit_txn_send_replies(
   ceph::os::Transaction&& txn,
   std::map<int, MOSDPGPushReply*> replies)
 {
-  std::ignore = do_commit_txn_send_replies(std::move(txn), std::move(replies));
-}
-
-seastar::future<> ECRecoveryBackend::do_commit_txn_send_replies(
-  ceph::os::Transaction txn,
-  std::map<int, MOSDPGPushReply*> replies)
-{
-  co_await crimson::os::with_store_do_transaction(
+  // the replies come with one reference each, which is ours
+  std::map<int, Ref<MOSDPGPushReply>> to_send;
+  for (auto& [osd, msg] : replies) {
+    to_send.emplace(osd, Ref<MOSDPGPushReply>{msg, false});
+  }
+  const epoch_t epoch = pg.get_osdmap_epoch();
+  std::ignore = crimson::os::with_store_do_transaction(
     shard_services.get_store(pg.get_store_index()),
     crimson::osd::RecoveryBackend::coll,
-    std::move(txn));
-  if (auto msgit = replies.find(get_parent()->whoami_shard().osd);
-      msgit != std::end(replies)) {
-    std::ignore = handle_push_reply(Ref<MOSDPGPushReply>{msgit->second});
-    replies.erase(msgit);
-  }
-  // all in a plain loop, as PG::send_message_osd_cluster() does
-  for (auto& [osd, msg] : replies) {
-    std::ignore = pg.get_shard_services().send_to_osd(
-      osd,
-      MessageURef{msg},
-      pg.get_osdmap_epoch());
-  }
+    std::move(txn)
+  ).then([] {
+    // Some stores commit at once, and we would still be in the interruption
+    // context of our caller, which must not be nested with the one below.
+    return seastar::yield();
+  }).then([to_send=std::move(to_send), epoch, pgref=Ref<PG>{&pg},
+	   this]() mutable {
+    return interruptor::with_interruption(
+      [to_send=std::move(to_send), epoch, this]() mutable
+      -> interruptible_future<> {
+      if (pg.has_reset_since(epoch)) {
+	// The recovery these replies belong to ended with the interval.
+	logger().debug("commit_txn_send_replies: dropping the replies of "
+		       "epoch {}", epoch);
+	return seastar::now();
+      }
+      // A plain loop: seastar::do_for_each() moves on in a later task when
+      // the reactor needs to preempt, and would then go on with iterators
+      // into to_send, which goes with this lambda when it returns.
+      const int whoami = get_parent()->whoami_shard().osd;
+      auto own = to_send.extract(whoami);
+      for (auto& [osd, msg] : to_send) {
+	std::ignore = pg.get_shard_services().send_to_osd(
+	  osd,
+	  MessageURef{msg.detach()},
+	  pg.get_osdmap_epoch());
+      }
+      if (own) {
+	return handle_push_reply(std::move(own.mapped()));
+      }
+      return seastar::now();
+    }, [](std::exception_ptr) {
+      return seastar::now();
+    }, pgref, epoch).finally([pgref] {});
+  });
 }
 
 void ECRecoveryBackend::maybe_load_obc(
@@ -201,6 +222,10 @@ ECRecoveryBackend::handle_recovery_op(
   Ref<MOSDFastDispatchOp> m,
   crimson::net::ConnectionXcoreRef conn)
 {
+  if (pg.can_discard_replica_op(*m)) {
+    logger().debug("{}: discarding {}", __func__, *m);
+    return seastar::now();
+  }
   switch (m->get_header().type) {
   case MSG_OSD_PG_PUSH:
     return handle_push(boost::static_pointer_cast<MOSDPGPush>(m));

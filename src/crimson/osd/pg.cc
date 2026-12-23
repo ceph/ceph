@@ -2100,9 +2100,8 @@ PG::interruptible_future<> PG::do_update_log_missing_reply(
       log_entry_update_waiting_on.erase(it);
     }
   } else {
-   ceph_abort_msg(fmt::format(
-     "{} : {} got reply {} on unknown tid {}",
-     __func__, peering_state.get_info().pgid, *m, m->get_tid()));
+    logger().error("{} : {} got reply {} on unknown tid {}",
+      __func__, peering_state.get_info().pgid, *m, m->get_tid());
   }
   return seastar::now();
 }

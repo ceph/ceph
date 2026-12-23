@@ -50,6 +50,12 @@ public:
     return seastar::now();
   }
 
+  /// Forget the recoveries in progress: their messages belong to the
+  /// interval that ended, and they hold obcs that are no longer valid.
+  void drop_recovery_ops() final {
+    recovery_ops.clear();
+  }
+
   interruptible_future<> handle_push(
     Ref<MOSDPGPush> m);
 
@@ -68,9 +74,6 @@ private:
   void commit_txn_send_replies(
     ceph::os::Transaction&& txn,
     std::map<int, MOSDPGPushReply*> replies) override;
-  seastar::future<> do_commit_txn_send_replies(
-    ceph::os::Transaction txn,
-    std::map<int, MOSDPGPushReply*> replies);
 
   void maybe_load_obc(
     const std::map<std::string, ceph::bufferlist, std::less<>>& raw_attrs,
