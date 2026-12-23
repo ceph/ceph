@@ -464,6 +464,10 @@ private:
   template <class Func>
   auto do_write_op(Func&& f, modified_by m = modified_by::user);
 
+  /// An EC pool without allow_ec_overwrites takes data only at the end of an
+  /// object, and only if this is also the end of a stripe.
+  bool may_write_at(uint64_t offset) const;
+
   decltype(auto) dont_do_legacy_op() {
     return crimson::ct_error::operation_not_supported::make();
   }

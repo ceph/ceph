@@ -1492,6 +1492,27 @@ TEST_P(LibRadosMiscPP, WriteSameAfterTrimTrunc) {
   ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
 }
 
+TEST_P(LibRadosMiscECPP, TrimTruncWithoutOverwrites) {
+  bufferlist bl = bl_of(std::string(alignment, 'x'));
+  ASSERT_EQ(0, write_full_copy(ioctx, "foo", bl));
+  {
+    CephFSWriteOperation op;
+    op.trimtrunc(2, 0);
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &op));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, "foo", bl.to_str()));
+
+  // An OSD that does not know the op says the same. So check that the pool was
+  // the reason.
+  ASSERT_NO_FATAL_FAILURE(set_allow_ec_overwrites());
+  {
+    CephFSWriteOperation op;
+    op.trimtrunc(2, 0);
+    ASSERT_EQ(0, ioctx.operate("foo", &op));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, "foo", ""));
+}
+
 // A truncate to the size that the object has changes only its truncate_seq.
 // Check that it is stored: the new interval drops what the OSD has in memory.
 static void check_trimtrunc_same_size(Rados& cluster, IoCtx& ioctx,

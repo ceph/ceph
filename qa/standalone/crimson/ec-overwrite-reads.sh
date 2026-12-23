@@ -41,6 +41,7 @@ function TEST_ec_overwrite_head_and_tail() {
     ceph osd erasure-code-profile set ecprofile k=2 m=1 stripe_unit=16K \
         crush-failure-domain=osd || return 1
     create_pool ecpool 8 8 erasure ecprofile || return 1
+    ceph osd pool set ecpool allow_ec_overwrites true || return 1
     wait_for_clean || return 1
     ceph osd pool ls detail
 

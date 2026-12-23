@@ -734,18 +734,10 @@ TEST_P(LibRadosIoECPP, OverlappingWriteRoundTripPP) {
   bufferlist bl2;
   bl2.append(buf2, bsize);
   bufferlist bl3;
-  if (is_crimson_cluster()) {
-    // crimson EC pools always allow overwrites.
-    ASSERT_EQ(0, ioctx.write("foo", bl2, bsize, 0));
-    ASSERT_EQ(dbsize, ioctx.read("foo", bl3, dbsize, 0));
-    ASSERT_EQ(0, memcmp(bl3.c_str(), buf2, bsize));
-    ASSERT_EQ(0, memcmp(bl3.c_str() + bsize, buf + bsize, bsize));
-  } else {
-    ASSERT_EQ(-EOPNOTSUPP, ioctx.write("foo", bl2, bsize, 0));
-    ASSERT_EQ(dbsize, ioctx.read("foo", bl3, dbsize, 0));
-    // Read the same as first write
-    ASSERT_EQ(0, memcmp(bl3.c_str(), buf, dbsize));
-  }
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.write("foo", bl2, bsize, 0));
+  ASSERT_EQ(dbsize, ioctx.read("foo", bl3, dbsize, 0));
+  // Read the same as first write
+  ASSERT_EQ(0, memcmp(bl3.c_str(), buf, dbsize));
 }
 
 TEST_P(LibRadosIoECPP, WriteFullRoundTripPP) {
@@ -811,19 +803,43 @@ TEST_P(LibRadosIoECPP, TruncTestPP) {
   bl.append(buf, sizeof(buf));
   ASSERT_EQ(0, ioctx.append("foo", bl, sizeof(buf)));
   bufferlist bl2;
-  if (is_crimson_cluster()) {
-    // crimson EC pools always allow overwrites.
-    ASSERT_EQ(0, ioctx.trunc("foo", sizeof(buf) / 2));
-    // Half size
-    ASSERT_EQ((int)sizeof(buf) / 2, ioctx.read("foo", bl2, sizeof(buf), 0));
-    ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf) / 2));
-  } else {
-    ASSERT_EQ(-EOPNOTSUPP, ioctx.trunc("foo", sizeof(buf) / 2));
-    // Same size
-    ASSERT_EQ((int)sizeof(buf), ioctx.read("foo", bl2, sizeof(buf), 0));
-    // No change
-    ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf)));
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.trunc("foo", sizeof(buf) / 2));
+  // Same size
+  ASSERT_EQ((int)sizeof(buf), ioctx.read("foo", bl2, sizeof(buf), 0));
+  // No change
+  ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf)));
+}
+
+// Without allow_ec_overwrites an EC pool takes data only at the end of an
+// object, in whole stripes.
+TEST_P(LibRadosIoECPP, NoOverwritesPP) {
+  bufferlist bl;
+  bl.append(std::string(alignment, 'x'));
+  ASSERT_EQ(0, write_full_copy(ioctx, "foo", bl));
+
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.writesame("foo", bl, alignment, 0));
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.write("foo", bl, alignment, alignment * 2));
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.write("bar", bl, alignment, alignment));
+  {
+    ObjectWriteOperation op;
+    op.zero(0, alignment / 2);
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo", &op));
   }
+  {
+    // there is nothing to zero
+    ObjectWriteOperation op;
+    op.zero(alignment, alignment);
+    ASSERT_EQ(0, ioctx.operate("foo", &op));
+  }
+  ASSERT_EQ(0, ioctx.writesame("foo", bl, alignment, alignment));
+  ASSERT_EQ(0, ioctx.write("foo", bl, alignment, alignment * 2));
+
+  bufferlist out;
+  ASSERT_EQ((int)alignment * 3, ioctx.read("foo", out, alignment * 4, 0));
+  ASSERT_EQ(std::string(alignment * 3, 'x'), out.to_str());
+  uint64_t size;
+  time_t mtime;
+  ASSERT_EQ(-ENOENT, ioctx.stat("bar", &size, &mtime));
 }
 
 TEST_P(LibRadosIoECPP, RemoveTestPP) {

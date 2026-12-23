@@ -19,7 +19,6 @@
 #include "gtest/gtest.h"
 
 #include "test.h"
-#include "crimson_utils.h"
 
 using std::ostringstream;
 
@@ -1273,15 +1272,8 @@ TEST_P(LibRadosAioEC, RoundTripAppend) {
     TestAlarm alarm;
     ASSERT_EQ(0, rados_aio_wait_for_complete(my_completion3));
   }
-  // crimson-osd supports only FastEC, which allows overwrites, so it
-  // accepts an unaligned append
+  EXPECT_EQ(-EOPNOTSUPP, rados_aio_get_return_value(my_completion3));
   int tbsize = bsize + hbsize;
-  if (is_crimson_cluster()) {
-    ASSERT_EQ(0, rados_aio_get_return_value(my_completion3));
-    tbsize += hbsize;
-  } else {
-    EXPECT_EQ(-EOPNOTSUPP, rados_aio_get_return_value(my_completion3));
-  }
 
   int rbsize = bsize * 3;
   char *buf3 = (char *)new char[rbsize];
@@ -1297,9 +1289,6 @@ TEST_P(LibRadosAioEC, RoundTripAppend) {
   ASSERT_EQ(tbsize, rados_aio_get_return_value(my_completion4));
   ASSERT_EQ(0, memcmp(buf3, buf, bsize));
   ASSERT_EQ(0, memcmp(buf3 + bsize, buf2, hbsize));
-  if (is_crimson_cluster()) {
-    ASSERT_EQ(0, memcmp(buf3 + bsize + hbsize, buf2, hbsize));
-  }
   rados_aio_release(my_completion);
   rados_aio_release(my_completion2);
   rados_aio_release(my_completion3);
@@ -1753,15 +1742,7 @@ TEST_P(LibRadosAioEC, MultiWrite) {
     TestAlarm alarm;
     ASSERT_EQ(0, rados_aio_wait_for_complete(my_completion2));
   }
-  // crimson-osd supports only FastEC, which allows overwrites, so it
-  // accepts an unaligned write
-  int expected_size = sizeof(buf);
-  if (is_crimson_cluster()) {
-    ASSERT_EQ(0, rados_aio_get_return_value(my_completion2));
-    expected_size += sizeof(buf2);
-  } else {
-    ASSERT_EQ(-EOPNOTSUPP, rados_aio_get_return_value(my_completion2));
-  }
+  ASSERT_EQ(-EOPNOTSUPP, rados_aio_get_return_value(my_completion2));
 
   char buf3[(sizeof(buf) + sizeof(buf2)) * 3];
   memset(buf3, 0, sizeof(buf3));
@@ -1773,11 +1754,8 @@ TEST_P(LibRadosAioEC, MultiWrite) {
     TestAlarm alarm;
     ASSERT_EQ(0, rados_aio_wait_for_complete(my_completion3));
   }
-  ASSERT_EQ(expected_size, rados_aio_get_return_value(my_completion3));
+  ASSERT_EQ((int)sizeof(buf), rados_aio_get_return_value(my_completion3));
   ASSERT_EQ(0, memcmp(buf3, buf, sizeof(buf)));
-  if (is_crimson_cluster()) {
-    ASSERT_EQ(0, memcmp(buf3 + sizeof(buf), buf2, sizeof(buf2)));
-  }
   rados_aio_release(my_completion);
   rados_aio_release(my_completion2);
   rados_aio_release(my_completion3);
