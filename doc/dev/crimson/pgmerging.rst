@@ -63,6 +63,37 @@ registry:
 shard, extracts the source locally, and uses ``invoke_on`` to call
 ``add_merge_source()`` on the target PG.
 
+.. _missing_participants:
+
+Missing Participants
+~~~~~~~~~~~~~~~~~~~~
+The target waits for all sources, and a source is handed to a target that has
+to exist, but an OSD may have only some of the PGs of a merge. When
+``pgp_num`` drops, a source moves to the OSDs of its target. An OSD that is
+still removing its old copy of the source has no target, and an OSD that was
+down in the meantime has a target without the source.
+
+As the classic OSD does in ``OSDShard::prime_merges()``, crimson creates an
+empty PG for each one that is missing, at the epoch before the merge. The merge
+then finds all of its PGs. ``PeeringState::merge_from()`` marks the merged PG as
+incomplete, so that it is backfilled or removed later.
+
+* ``PGShardManager::create_missing_merge_pgs()`` does this each time that
+  ``OSD::committed_osd_maps()`` broadcasts a map, before any PG starts to
+  advance. It takes the PGs of all shards through the changes of ``pg_num`` up
+  to the new map, so it knows of the PGs that a split will create on the way.
+  The empty PG goes to the core of the PG that it merges with. It is written to
+  the store like any other PG: after a restart, the merge finds it there.
+* The PGs of a merge must not come or go between that point and the merge:
+
+  * A PG that a message creates starts at an old epoch and catches up on its
+    own. ``PGShardManager::run_with_pg_maybe_create()`` does not create it if it
+    would go through a merge on the way. The merge begins a new interval, in
+    which the peers send new messages. ``create_missing_merge_pgs()`` waits for
+    the PGs that are already being created.
+  * ``PG::do_delete_work()`` does not remove the collection of a PG that a newer
+    map merges. The PG stays, without objects, and takes part in the merge.
+
 .. _map_consistency:
 
 Map Advancement and Pipeline Stalling

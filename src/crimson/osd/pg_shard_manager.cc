@@ -3,7 +3,11 @@
 
 #include "crimson/osd/pg_shard_manager.h"
 
+#include <algorithm>
 #include <functional>
+#include <map>
+#include <ranges>
+#include <set>
 
 #include "crimson/osd/pg.h"
 
@@ -84,13 +88,147 @@ PGShardManager::get_pg_stats() const
     });
 }
 
+/// Takes pgs, which are the PGs of one pool that the OSD has, from one pg_num
+/// to another. Returns the PGs that merge with one of them, but that the OSD
+/// does not have, each with the location of the one that it merges with.
+static pg_locations_t change_pg_num(
+  pg_locations_t &pgs,
+  unsigned old_pg_num,
+  unsigned new_pg_num)
+{
+  pg_locations_t missing;
+  pg_locations_t children;
+  pg_locations_t targets;
+  for (const auto &[pgid, location] : pgs) {
+    std::set<spg_t> split_children;
+    spg_t target;
+    if (pgid.is_split(old_pg_num, new_pg_num, &split_children)) {
+      for (const auto &child : split_children) {
+        children.emplace(child, location);
+      }
+    } else if (pgid.is_merge_source(old_pg_num, new_pg_num, &target)) {
+      targets.emplace(target, location);
+    } else if (pgid.is_merge_target(old_pg_num, new_pg_num)) {
+      targets.insert_or_assign(pgid, location);
+    }
+  }
+  pgs.merge(children);
+  for (const auto &[target, location] : targets) {
+    if (pgs.emplace(target, location).second) {
+      missing.emplace(target, location);
+    }
+    std::set<spg_t> sources;
+    target.is_split(new_pg_num, old_pg_num, &sources);
+    for (const auto &source : sources) {
+      if (pgs.erase(source) == 0) {
+        missing.emplace(source, location);
+      }
+    }
+  }
+  return missing;
+}
+
+seastar::future<> PGShardManager::create_missing_merge_pgs(epoch_t last)
+{
+  ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
+  auto &services = get_shard_services();
+  // This waits for the PGs that are being created. The ones whose creation
+  // began before the newest map came do not get it otherwise.
+  const pg_locations_t all_pgs = co_await shard_services.map_reduce0(
+    [](auto &local) {
+      return local.local_state.get_pg_locations();
+    },
+    pg_locations_t(),
+    [](auto &&left, auto &&right) {
+      left.merge(std::move(right));
+      return std::move(left);
+    });
+
+  // Most maps do not change a pool. Only look at the maps since the oldest PG
+  // of a pool that has changed.
+  std::map<int64_t, epoch_t> first_epochs;
+  for (const auto &[pgid, location] : all_pgs) {
+    auto &first = first_epochs.try_emplace(pgid.pool(), last).first->second;
+    first = std::min(first, location.epoch);
+  }
+  auto map = co_await services.get_map(last);
+  std::erase_if(first_epochs, [&map](const auto &entry) {
+    const auto &[pool_id, first] = entry;
+    const pg_pool_t *pool = map->get_pg_pool(pool_id);
+    return pool && pool->get_last_change() <= first;
+  });
+  if (first_epochs.empty()) {
+    co_return;
+  }
+
+  // Go through the maps as the PGs will do, see
+  // PGAdvanceMap::advance_to_last_map().
+  const epoch_t first = std::ranges::min(first_epochs | std::views::values);
+  const auto stored_epochs = get_local_state().get_stored_osdmap_epochs();
+  std::map<int64_t, pg_locations_t> pools;
+  pg_locations_t missing;
+  epoch_t old_epoch = 0;
+  map = co_await services.get_map(first);
+  for (epoch_t epoch = first + 1; epoch <= last; ++epoch) {
+    if (epoch < last && !stored_epochs.contains(epoch)) {
+      continue;
+    }
+    for (const auto &[pgid, location] : all_pgs) {
+      if (location.epoch > old_epoch && location.epoch < epoch &&
+          first_epochs.contains(pgid.pool())) {
+        pools[pgid.pool()].emplace(pgid, location);
+      }
+    }
+    old_epoch = map->get_epoch();
+    auto next_map = co_await services.get_map(epoch);
+    for (auto &[pool_id, pgs] : pools) {
+      if (!map->have_pg_pool(pool_id) || !next_map->have_pg_pool(pool_id)) {
+        continue;
+      }
+      const unsigned old_pg_num = map->get_pg_num(pool_id);
+      const unsigned new_pg_num = next_map->get_pg_num(pool_id);
+      if (old_pg_num == new_pg_num) {
+        continue;
+      }
+      for (const auto &[pgid, location] :
+             change_pg_num(pgs, old_pg_num, new_pg_num)) {
+        missing.emplace(
+          pgid,
+          pg_location_t{old_epoch, location.core, location.store_index});
+      }
+    }
+    map = std::move(next_map);
+  }
+
+  for (const auto &[pgid, location] : missing) {
+    if (all_pgs.contains(pgid)) {
+      logger().error("PGShardManager::create_missing_merge_pgs: "
+                     "pg {} is newer than the merge that needs it at e{}",
+                     pgid, location.epoch);
+      continue;
+    }
+    logger().info("PGShardManager::create_missing_merge_pgs: "
+                  "creating empty pg {} at e{} for a merge",
+                  pgid, location.epoch);
+    const auto [core, store_index] = co_await services.map_new_pg(
+      pgid, location.core, location.store_index);
+    co_await shard_services.invoke_on(
+      core,
+      [pgid=pgid, epoch=location.epoch, store_index=store_index](auto &local) {
+        return local.create_empty_pg(pgid, epoch, store_index);
+      });
+  }
+}
+
 seastar::future<> PGShardManager::broadcast_map_to_pgs(epoch_t epoch)
 {
   ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
-  return shard_services.invoke_on_all([epoch](auto &local_service) {
-    return local_service.local_state.broadcast_map_to_pgs(
-      local_service, epoch
-    );
+  return create_missing_merge_pgs(epoch).then([this, epoch] {
+    return shard_services.invoke_on_all([epoch](auto &local_service) {
+      return local_service.local_state.broadcast_map_to_pgs(
+        local_service, epoch
+      );
+    });
   }).then([this, epoch] {
     logger().debug("PGShardManager::broadcast_map_to_pgs "
                    "broadcasted up to {}",
