@@ -457,6 +457,23 @@ public:
       write_set.insert(mextent);
     }
   }
+  // Calls f for each extent that this transaction has made from the stable
+  // extent at paddr~len, which it has retired, without writing the data again.
+  template <typename F>
+  void for_each_remapped_extent(
+    const paddr_t &paddr, extent_len_t len, F &&f) {
+    for (auto [bottom, top] = write_set.get_overlap(paddr, len);
+         bottom != top;
+         bottom++) {
+      auto &extent = *bottom;
+      if (!extent.is_initial_pending()) {
+        std::invoke(f, extent);
+      }
+    }
+  }
+  // The space of the shadow belongs to the demoted extent now. The extents
+  // that this transaction has made from the shadow must not be committed, they
+  // are at the same paddr as the ones made from the demoted extent.
   void remove_shadow_from_write_set(
     const paddr_t &shadow_paddr, extent_len_t len) {
     std::vector<CachedExtent*> exts;
@@ -471,7 +488,9 @@ public:
       assert(mextent.is_shadow_extent() && mextent.is_exist_clean());
       exts.emplace_back(&mextent);
     }
-    for (auto i :exts) {
+    for (auto i : exts) {
+      existing_block_stats.dec(CachedExtentRef(i));
+      i->set_invalid(*this);
       write_set.erase(*i);
     }
   }
