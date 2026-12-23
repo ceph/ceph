@@ -1232,6 +1232,31 @@ static void make_truncated_object(IoCtx& ioctx, const std::string& oid,
   ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, *data));
 }
 
+// A write without data makes the object longer, so the object has another
+// digest afterwards, or none.
+TEST_P(LibRadosMiscPP, WriteNothingBehindEnd) {
+  const std::string oid = "nothing";
+  std::string data(100, 'x');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  bufferlist nothing;
+  ASSERT_EQ(0, ioctx.write(oid, nothing, 0, 200));
+  data.resize(200, '\0');
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+// All of the write is cut off, and what is left must not make the object
+// longer again.
+TEST_P(LibRadosMiscPP, WriteOlderThanTruncateBehindEnd) {
+  const std::string oid = "old_write_behind_end";
+  std::string data;
+  ASSERT_NO_FATAL_FAILURE(make_truncated_object(ioctx, oid, &data));
+  CephFSWriteOperation op;
+  op.write_seq(6000, std::string(1000, 'y'), 1, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
 // Only the part before the end of the object is written.
 TEST_P(LibRadosMiscPP, WriteOlderThanTruncate) {
   const std::string oid = "old_write";
@@ -1242,6 +1267,26 @@ TEST_P(LibRadosMiscPP, WriteOlderThanTruncate) {
   ASSERT_EQ(0, ioctx.operate(oid, &op));
   data.replace(4000, 1000, 1000, 'y');
   ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+// Not a test of its own: qa/standalone/crimson/recover-clones.sh changes an
+// object with it, and checks the result. The client knows of a truncate to
+// 120 KiB before the OSD does, and the second write leaves a hole behind that.
+TEST(LibRadosMiscScript, WriteBeforeTruncate) {
+  const char* pool = getenv("CEPH_TEST_POOL");
+  const char* oid = getenv("CEPH_TEST_OBJECT");
+  if (!pool || !oid) {
+    GTEST_SKIP() << "CEPH_TEST_POOL and CEPH_TEST_OBJECT are not set";
+  }
+  Rados cluster;
+  ASSERT_EQ("", connect_cluster_pp(cluster));
+  IoCtx ioctx;
+  ASSERT_EQ(0, cluster.ioctx_create(pool, ioctx));
+  for (uint64_t off : {0, 180 * 1024}) {
+    CephFSWriteOperation op;
+    op.write_seq(off, std::string(4096, 'w'), 2, 120 * 1024);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
 }
 
 TEST_P(LibRadosMiscECPP, CompareExtentRange) {
