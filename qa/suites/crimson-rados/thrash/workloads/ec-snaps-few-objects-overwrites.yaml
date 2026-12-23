@@ -1,0 +1,30 @@
+# Few objects with many writes each: long runs of log entries for one object
+# to roll back or forward. There are only four OSDs: the PGs have a shard less
+# while one is out, and recover it when the OSD is back.
+tasks:
+- rados:
+    clients: [client.0]
+    ops: 4000
+    objects: 50
+    # SeaStore takes 16 KiB for the name and the value of an attribute at most
+    max_attr_len: 8192
+    ec_pool: true
+    erasure_code_use_overwrites: true
+    # an EC pool of crimson OSDs has no omap
+    no_omap: true
+    erasure_code_profile:
+      name: crimsonprofile
+      k: 2
+      m: 2
+      crush-failure-domain: osd
+    op_weights:
+      read: 100
+      write: 100
+      append: 50
+      delete: 50
+      snap_create: 50
+      snap_remove: 50
+      setattr: 25
+      rmattr: 25
+      rollback: 50
+      copy_from: 50

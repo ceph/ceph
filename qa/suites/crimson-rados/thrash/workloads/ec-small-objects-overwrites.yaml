@@ -1,0 +1,32 @@
+# Many small objects: writes to one chunk, which leave out the other data
+# shards, while OSDs go down and come back. A shard of an OSD that is out has
+# another OSD to move to.
+tasks:
+- rados:
+    clients: [client.0]
+    ops: 400000
+    max_seconds: 600
+    max_in_flight: 64
+    objects: 1024
+    size: 16384
+    max_attr_len: 8192
+    ec_pool: true
+    erasure_code_use_overwrites: true
+    # an EC pool of crimson OSDs has no omap
+    no_omap: true
+    erasure_code_profile:
+      name: crimsonprofile
+      k: 2
+      m: 1
+      crush-failure-domain: osd
+    op_weights:
+      read: 100
+      write: 100
+      append: 50
+      delete: 50
+      snap_create: 50
+      snap_remove: 50
+      setattr: 25
+      rmattr: 25
+      rollback: 50
+      copy_from: 50
