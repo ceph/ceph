@@ -2382,7 +2382,7 @@ void stage_visibility_handoff(Transaction& t,
     }
 #endif
     struct range_to_read_t {
-      paddr_t addr = P_ADDR_NULL;
+      TCachedExtentRef<T> extent;
       load_range_t range;
     };
     struct extent_read_t {
@@ -2422,8 +2422,7 @@ void stage_visibility_handoff(Transaction& t,
         ceph_assert(to_read.ranges.empty());
       }
       for (auto &range : to_read.ranges) {
-	auto range_paddr = extent->get_paddr() + range.offset;
-	ranges_to_read.emplace_back(range_to_read_t{range_paddr, range});
+	ranges_to_read.emplace_back(range_to_read_t{extent, range});
       }
       extents_read.back().fully_loaded = extent->is_fully_loaded();
     }
@@ -2433,19 +2432,29 @@ void stage_visibility_handoff(Transaction& t,
     std::vector<bufferptr> batch;
     // load ranges that are successive in the paddr space with
     // a single readv request
-    for (auto &range : ranges_to_read) {
+    for (auto &[extent, range] : ranges_to_read) {
+      auto addr = extent->get_paddr() + range.offset;
+      auto range_len = range.get_length();
+      auto ptr = std::move(range.ptr);
+      if (extent->is_fully_loaded()) {
+	// Several ranges of one extent can be wanted, one for each mapping of
+	// it. The range that completes the extent moves it to a new buffer, so
+	// the buffers of the ranges before it are not the extent's any more.
+	ptr = ceph::bufferptr(extent->get_bptr(), range.offset, range_len);
+      }
       if (off == P_ADDR_NULL) {
-	off = range.addr;
-	len += range.range.ptr.length();
-	batch.emplace_back(std::move(range.range.ptr));
-      } else if (off + len == range.addr) {
-	len += range.range.ptr.length();
-	batch.emplace_back(std::move(range.range.ptr));
+	off = addr;
+	len += range_len;
+	batch.emplace_back(std::move(ptr));
+      } else if (off + len == addr) {
+	len += range_len;
+	batch.emplace_back(std::move(ptr));
       } else {
 	futs.emplace_back(epm.readv(off, std::move(batch)));
-	len = range.range.ptr.length();
-	off = range.addr;
-	batch.emplace_back(std::move(range.range.ptr));
+	batch.clear();
+	len = range_len;
+	off = addr;
+	batch.emplace_back(std::move(ptr));
       }
     }
     if (!batch.empty()) {

@@ -161,6 +161,17 @@ struct seastore_test_t :
     EXPECT_EQ(ret, to_bl(expected));
   }
 
+  // memory that is freed here and used again must not have the right data
+  static void fill_freed_memory() {
+    for (auto len : {0x1000, 0x6000, 0x8000}) {
+      std::vector<ceph::bufferptr> bufs;
+      for (int i = 0; i < 64; ++i) {
+        bufs.push_back(ceph::buffer::create_page_aligned(len));
+        memset(bufs.back().c_str(), 0xff, len);
+      }
+    }
+  }
+
   bool object_exists(const ghobject_t &oid) {
     return sharded_seastore->exists(coll, oid).unsafe_get();
   }
@@ -2721,6 +2732,73 @@ TEST_P(seastore_test_t, ec_rollback_overwrites)
       }
       EXPECT_EQ(get_lba_counts().total(), empty.total());
     }
+  });
+}
+
+// After an overwrite was undone, the object has several mappings that share one
+// extent. The first read of the whole object loads the extent in pieces.
+TEST_P(seastore_test_t, ec_rollback_then_cold_read)
+{
+  run_async([this] {
+    const auto data = make_pattern(0x8000, 'a');
+    const auto oid = make_oid(0);
+    {
+      CTransaction t;
+      t.write(coll_name, oid, 0, data.size(), to_bl(data));
+      do_transaction(std::move(t));
+    }
+    ec_overwrite(oid, 1, 0x1000, 0x1000, 'x');
+    {
+      CTransaction t;
+      const auto gen_oid = make_gen_oid(oid, 1);
+      t.clone_range(coll_name, gen_oid, oid, 0x1000, 0x1000, 0x1000);
+      t.remove(coll_name, gen_oid);
+      do_transaction(std::move(t));
+    }
+    restart();
+    coll = sharded_seastore->open_collection(coll_name).get();
+    ASSERT_TRUE(coll);
+    fill_freed_memory();
+    check_contents(oid, data);
+  });
+}
+
+// An overwrite after a snapshot leads to the same, if a read of the snapshot
+// has loaded a part of the shared extent before.
+TEST_P(seastore_test_t, cow_then_cold_read)
+{
+  run_async([this] {
+    const auto snap_data = make_pattern(0x8000, 'a');
+    auto data = snap_data;
+    const auto oid = make_oid(0);
+    auto snap_oid = oid;
+    snap_oid.hobj.snap = 10;
+    {
+      CTransaction t;
+      t.write(coll_name, oid, 0, data.size(), to_bl(data));
+      do_transaction(std::move(t));
+    }
+    {
+      CTransaction t;
+      t.clone(coll_name, oid, snap_oid);
+      do_transaction(std::move(t));
+    }
+    {
+      const std::string with(0x1000, 'x');
+      CTransaction t;
+      t.write(coll_name, oid, 0x1000, with.size(), to_bl(with));
+      do_transaction(std::move(t));
+      overwrite_data(data, 0x1000, with);
+    }
+    restart();
+    coll = sharded_seastore->open_collection(coll_name).get();
+    ASSERT_TRUE(coll);
+    auto part = sharded_seastore->read(
+      coll, snap_oid, 0x1000, 0x1000).unsafe_get();
+    EXPECT_EQ(part, to_bl(snap_data.substr(0x1000, 0x1000)));
+    fill_freed_memory();
+    check_contents(oid, data);
+    check_contents(snap_oid, snap_data);
   });
 }
 
