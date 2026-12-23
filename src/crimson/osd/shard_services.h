@@ -869,6 +869,8 @@ public:
   FORWARD_TO_LOCAL_CONST(get_stored_osdmap_epochs)
 
   FORWARD(pg_created, pg_created, local_state.pg_map)
+  FORWARD(
+    pg_creation_canceled, pg_creation_canceled, local_state.pg_map)
 
   FORWARD_TO_OSD_SINGLETON_TARGET(
     snap_dump_reservations,

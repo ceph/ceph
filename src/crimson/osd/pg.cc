@@ -2406,6 +2406,10 @@ bool PG::can_discard_replica_op(const Message& m, epoch_t m_map_epoch) const
 seastar::future<> PG::stop()
 {
   logger().info("PG {} {}", pgid, __func__);
+  if (stopping) {
+    // by the PGAdvanceMap that the shutdown of the OSD made fail
+    co_return;
+  }
   stopping = true;
 
   context_registry_on_change();
@@ -2911,6 +2915,10 @@ seastar::future<> PG::rewrite_snap_mapper(
 
   std::string last_key;
   for (bool more = true; more;) {
+    if (shard_services.is_stopping()) {
+      co_await std::move(committed);
+      throw crimson::common::system_shutdown_exception();
+    }
     snap_mapper_entries_t entries;
     std::size_t bytes = 0;
     // May run on the store's core or thread. If a read of SeaStore conflicts

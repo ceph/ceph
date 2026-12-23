@@ -80,6 +80,10 @@ public:
   }
 
 private:
+  /// Takes the PG through the maps up to 'to'. Returns whether it was merged
+  /// into another PG on the way. Fails when the OSD shuts down before the PG
+  /// has done what a map asks for.
+  seastar::future<bool> advance_to_last_map();
   /// Commit what earlier epochs left in rctx, along with the PG's epoch.
   /// Its messages stay in rctx.
   seastar::future<> commit_pending(PeeringCtx &rctx);
@@ -88,10 +92,14 @@ private:
                                            unsigned old_pg_num,
                                            PeeringCtx &rctx);
   PGPeeringPipeline &peering_pp(PG &pg);
-  seastar::future<Ref<PG>> handle_split_pg_creation(
+  /// The PG object of a child, without anything in the store
+  seastar::future<Ref<PG>> make_split_pg(
     spg_t child_pgid,
-    cached_map_t next_map,
-    const object_stat_sum_t& stats);
+    cached_map_t next_map);
+  /// Start a child that is complete in the store, at the epoch of the split
+  seastar::future<> start_split_pg(
+    Ref<PG> child_pg,
+    epoch_t epoch);
   seastar::future<> finish_merge_source(
     spg_t parent,
     PeeringCtx &rctx);

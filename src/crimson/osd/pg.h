@@ -643,14 +643,14 @@ public:
   /// this PG's snap mapper object to the child's. Call it when the PG has
   /// the osdmap with the split, but still has all objects in its collection,
   /// and so also the (existing) snap mapper objects of the children.
-  /// It can be repeated if it did not complete.
+  /// It can be repeated if it did not complete. Fails when the OSD shuts down.
   seastar::future<> split_snap_mapper(const std::set<spg_t> &children);
 
   /// Copies the snap mapper keys of the sources to this PG's snap mapper
   /// object, and removes keys there that the merge would make wrong. Call it
   /// before merge_from(), which removes the sources' objects. Until then the
   /// copies are outside of this PG's prefixes. It can be repeated if the
-  /// merge did not complete.
+  /// merge did not complete. Fails when the OSD shuts down.
   seastar::future<> merge_snap_mappers(
     merge_source_map_t &sources,
     unsigned old_pg_num);
@@ -926,6 +926,11 @@ public:
   bool is_deleted() const {
     return peering_state.is_deleted();
   }
+  /// stop() was called: the OSD is shutting down, or the PG was merged into
+  /// another one
+  bool is_stopping() const {
+    return stopping;
+  }
   uint64_t get_last_user_version() const {
     return get_info().last_user_version;
   }
@@ -1001,7 +1006,7 @@ public:
     peering_state.finish_split_stats(stats, t);
   }
 
-  seastar::future<> split_colls(
+  void split_colls(
     spg_t child,
     int split_bits,
     int seed,
@@ -1016,9 +1021,6 @@ public:
       seed,
       target);
     init_pg_ondisk(t, child, pool);
-    return crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
-      coll_ref, std::move(t));
   }
 
   void split_into(pg_t child_pgid, Ref<PG> child, unsigned split_bits) {
