@@ -96,6 +96,8 @@ int WebTokenEngine::load_provider(const DoutPrefixProvider* dpp, optional_yield 
   string tenant = get_role_tenant(role_arn);
   is_global_oidc = false;
 
+  // Providers are stored under url_remove_prefix() of their url, so this is
+  // only the key to look up: get_from_jwt() then requires iss to be that url.
   string idp_url = iss;
   auto pos = idp_url.find("http://");
   if (pos == std::string::npos) {
@@ -297,11 +299,19 @@ WebTokenEngine::get_from_jwt(const DoutPrefixProvider* dpp, const std::string& t
         throw std::system_error(EACCES, std::system_category());
       }
     }
+    if (!is_oidc_provider_issuer(provider, iss)) {
+      ldpp_dout(dpp, 0) << "Issuer " << iss << " in token is not the url "
+          << provider.provider_url << " of oidc provider " << provider.arn
+          << ", which must be registered with the exact url of its issuer,"
+             " starting with https:// or http://" << dendl;
+      throw std::system_error(EACCES, std::system_category());
+    }
     //Validate signature
     if (decoded.has_algorithm()) {
       auto& algorithm = decoded.get_algorithm();
       try {
-        validate_signature(dpp, decoded, algorithm, iss, provider.thumbprints, y);
+        validate_signature(dpp, decoded, algorithm, provider.provider_url,
+                           provider.thumbprints, y);
       } catch (const std::exception& e) {
         throw std::system_error(EACCES, std::system_category());
       }
