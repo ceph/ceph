@@ -4082,7 +4082,8 @@ int main(int argc, char **argv)
     ret = fs->read(ch, superblock_oid, 0, 0, bl);
     if (ret == -ENOENT) {
       // a crimson OSD keeps it in the head of the object
-      superblock_oid.hobj.snap = CEPH_NOSNAP;
+      superblock_oid = ghobject_t(hobject_t(
+	sobject_t(object_t("osd_superblock"), CEPH_NOSNAP)));
       ret = fs->read(ch, superblock_oid, 0, 0, bl);
     }
     if (ret < 0) {
