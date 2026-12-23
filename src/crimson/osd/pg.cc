@@ -1992,11 +1992,10 @@ PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
   r->pgid = spg_t(peering_state.get_info().pgid.pgid, m->op.from.shard);
   r->map_epoch = m->map_epoch;
   r->min_epoch = m->min_epoch;
-  auto [committed] = co_await ec_backend->handle_rep_write_op(
+  auto [committed, last_complete] = co_await ec_backend->handle_rep_write_op(
     std::move(m),
     *this);
-  // as handle_rep_op() does, once this sub-write is in the log
-  const auto then_lcod = peering_state.get_info().last_complete;
+  const eversion_t then_lcod = last_complete;
   r->op.tid = tid;
   r->op.last_complete = then_lcod;
   r->op.committed = true;

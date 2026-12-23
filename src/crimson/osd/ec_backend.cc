@@ -609,15 +609,17 @@ ECBackend::handle_rep_write_op(
     snap_txn.emplace(m->op.t.get_data_features());
     co_await pg.update_snap_map(m->op.log_entries, *snap_txn);
   }
-  co_return rep_write_ret_t(
-    handle_sub_write(
-      m->op.from, std::move(m->op), pg, std::move(snap_txn)
-    ).handle_error_interruptible(
-      crimson::ct_error::assert_all("unexpected error")
-    ).then_interruptible([&pg] {
-      std::ignore = pg;
-      assert(!pg.pgb_is_primary());
-    }));
+  const pg_shard_t from = m->op.from;
+  auto committed = handle_sub_write(
+    from, std::move(m->op), pg, std::move(snap_txn)
+  ).handle_error_interruptible(
+    crimson::ct_error::assert_all("unexpected error")
+  ).then_interruptible([&pg] {
+    std::ignore = pg;
+    assert(!pg.pgb_is_primary());
+  });
+  const eversion_t last_complete = pg.get_last_complete();
+  co_return rep_write_ret_t(std::move(committed), last_complete);
 }
 
 ECBackend::write_iertr::future<>

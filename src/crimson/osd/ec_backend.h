@@ -46,8 +46,9 @@ public:
   void on_actingset_changed(bool same_primary) final;
 
   // the outer future resolves once the sub-write is in the log and
-  // submitted to the store, the inner one once it is committed
-  using rep_write_ret_t = std::tuple<interruptible_future<>>;
+  // submitted to the store, the inner one once it is committed. The version
+  // is the last_complete that is durable once the sub-write is.
+  using rep_write_ret_t = std::tuple<interruptible_future<>, eversion_t>;
   interruptible_future<rep_write_ret_t> handle_rep_write_op(
     Ref<MOSDECSubOpWrite>,
     crimson::osd::PG& pg);
