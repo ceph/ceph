@@ -1333,6 +1333,10 @@ void ECTransaction::generate_transactions(
         } else if (op.is_delete()) {
           temp_removed->insert(oid);
         }
+      } else if (hobject_t temp; op.is_rename() && op.has_source(&temp)) {
+        // A backfill target that does not get this transaction has to remove
+        // its copy, and all shards stop tracking it.
+        temp_removed->insert(temp);
       }
 
       // Transactions must be submitted in the same order that they were planned in.

@@ -1802,6 +1802,188 @@ TEST_F(TestECStretchBackend, FastReadZone1PrimaryWithReadsInFlight) {
 // ---------------------------------------------------------------------------
 
 /*
+ * A copy_from of a large object writes all but the last part to a temp object,
+ * in transactions without a log entry. The last transaction renames that to
+ * the target.
+ */
+class TestECTempObject : public PGBackendTestFixture {
+public:
+  TestECTempObject() : PGBackendTestFixture(PGBackendTestFixture::EC) {
+    k = 2;
+    m = 1;
+    stripe_unit = 16384;
+    ec_plugin = "jerasure";
+  }
+
+  void SetUp() override {
+    PGBackendTestFixture::SetUp();
+    initialize_scrub_infra();
+  }
+
+  static hobject_t temp_for(const hobject_t& target) {
+    return target.make_temp_hobject("temp_copyfrom_" + target.oid.name);
+  }
+
+  void write_temp(const hobject_t& temp, const std::string& data) {
+    const int r = run_primary_op([&](std::shared_ptr<int> result) {
+      auto t = std::make_unique<PGTransaction>();
+      t->obc_map[temp] = make_object_context(temp, true);
+      t->create(temp);
+      bufferlist bl;
+      bl.append(data);
+      t->write(temp, 0, bl.length(), bl);
+      do_transaction(temp, std::move(t), object_stat_sum_t(), eversion_t(), {},
+                     [result](int r) { *result = r; });
+    });
+    ASSERT_EQ(r, 0);
+  }
+
+  // Rename temp, which has temp_data, to the new object obj_name, and add
+  // tail. With remove, delete the object again in the same transaction.
+  void finish_copy(const std::string& obj_name, const hobject_t& temp,
+                   const std::string& temp_data, const std::string& tail,
+                   bool remove) {
+    const hobject_t target = make_test_object(obj_name);
+    const eversion_t version = get_next_version();
+    const int r = run_primary_op([&](std::shared_ptr<int> result) {
+      auto t = std::make_unique<PGTransaction>();
+      ObjectContextRef obc = get_object_context(target, true);
+      t->obc_map[target] = obc;
+      bufferlist bl;
+      bl.append(tail);
+      t->write(temp, temp_data.size(), bl.length(), bl);
+      t->rename(target, temp);
+      if (remove) {
+        t->remove(target);
+      } else {
+        obc->obs.exists = true;
+        obc->obs.oi.version = version;
+        obc->obs.oi.size = temp_data.size() + tail.size();
+        bufferlist oi_bl, ss_bl;
+        obc->obs.oi.encode(
+          oi_bl, osdmap->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
+        t->setattr(target, OI_ATTR, oi_bl);
+        encode(SnapSet(), ss_bl);
+        t->setattr(target, SS_ATTR, ss_bl);
+      }
+
+      pg_log_entry_t entry;
+      entry.mark_unrollbackable();
+      entry.op = remove ? pg_log_entry_t::DELETE : pg_log_entry_t::MODIFY;
+      entry.soid = target;
+      entry.version = version;
+      do_transaction(target, std::move(t), object_stat_sum_t(), version,
+                     {entry}, [result](int r) { *result = r; });
+    });
+    ASSERT_EQ(r, 0);
+    if (!remove) {
+      record_truncate_and_write(
+        obj_name, std::nullopt, {{0, temp_data + tail}}, version);
+    }
+  }
+
+  // No shard has the temp object, or would remove it in the next interval.
+  void check_temp_is_gone(const hobject_t& temp) {
+    for_each_test_pg([&](int osd, TestPG* test_pg) {
+      const ghobject_t goid(
+        temp, ghobject_t::NO_GEN, test_pg->pg_whoami.shard);
+      EXPECT_FALSE(get_osd_fixture(osd)->store->exists(test_pg->ch, goid))
+        << "osd." << osd;
+      ObjectStore::Transaction t;
+      test_pg->get_backend()->on_change_cleanup(&t);
+      EXPECT_TRUE(t.empty()) << "osd." << osd;
+    });
+  }
+};
+
+TEST_F(TestECTempObject, Rename) {
+  const std::string obj = "target";
+  const hobject_t temp = temp_for(make_test_object(obj));
+  const std::string data(4 * stripe_unit, 'a');
+  const std::string tail(1000, 'b');
+  ASSERT_NO_FATAL_FAILURE(write_temp(temp, data));
+  ASSERT_NO_FATAL_FAILURE(finish_copy(obj, temp, data, tail, false));
+  verify_object(obj);
+  check_temp_is_gone(temp);
+}
+
+// A backfill target that has not got to the target object gets the writes to
+// the temp object, but not the rename. It has to remove its copy.
+TEST_F(TestECTempObject, RenameNotSentToBackfillTarget) {
+  const std::string obj = "target";
+  const hobject_t target = make_test_object(obj);
+  const hobject_t temp = temp_for(target);
+  const std::string data(4 * stripe_unit, 'a');
+  const std::string tail(1000, 'b');
+  const pg_shard_t backfill(2, shard_id_t(2));
+  auto has_object = [&](int osd, TestPG* test_pg, const hobject_t& hoid) {
+    return get_osd_fixture(osd)->store->exists(
+      test_pg->ch,
+      ghobject_t(hoid, ghobject_t::NO_GEN, test_pg->pg_whoami.shard));
+  };
+
+  get_primary_listener()->last_backfill[backfill] = hobject_t();
+  ASSERT_NO_FATAL_FAILURE(write_temp(temp, data));
+  for_each_test_pg([&](int osd, TestPG* test_pg) {
+    EXPECT_TRUE(has_object(osd, test_pg, temp)) << "osd." << osd;
+  });
+
+  ASSERT_NO_FATAL_FAILURE(finish_copy(obj, temp, data, tail, false));
+  for_each_test_pg([&](int osd, TestPG* test_pg) {
+    EXPECT_EQ(has_object(osd, test_pg, target), osd != backfill.osd)
+      << "osd." << osd;
+  });
+  check_temp_is_gone(temp);
+
+  // The fixture scrubs what is left, and one shard does not have the object.
+  for_each_test_pg([&](int osd, TestPG* test_pg) {
+    if (osd != backfill.osd) {
+      ObjectStore::Transaction t;
+      t.remove(test_pg->coll, ghobject_t(
+        target, ghobject_t::NO_GEN, test_pg->pg_whoami.shard));
+      EXPECT_EQ(get_osd_fixture(osd)->store->queue_transaction(
+        test_pg->ch, std::move(t)), 0);
+    }
+  });
+}
+
+// All that is left in the transaction is the removal of the temp object, of
+// which it has no object context.
+TEST_F(TestECTempObject, RenameAndRemove) {
+  const std::string obj = "target";
+  const hobject_t temp = temp_for(make_test_object(obj));
+  const std::string data(4 * stripe_unit, 'a');
+  const std::string tail(1000, 'b');
+  ASSERT_NO_FATAL_FAILURE(write_temp(temp, data));
+  ASSERT_NO_FATAL_FAILURE(finish_copy(obj, temp, data, tail, true));
+  check_temp_is_gone(temp);
+}
+
+// The first write of an interval with a log entry goes to all shards, also if
+// a write to a temp object came before it.
+TEST_F(TestECTempObject, FirstLoggedWriteOfInterval) {
+  const std::string obj = "obj";
+  const std::string data(2 * stripe_unit, 'a');
+  create_and_write_verify(obj, data);
+  get_primary_backend()->on_change();
+
+  ASSERT_NO_FATAL_FAILURE(
+    write_temp(temp_for(make_test_object("other")), data));
+  // The data is only in shard 0.
+  ASSERT_EQ(write(obj, 0, std::string(4096, 'b'), data.size()), 0);
+  const eversion_t first = read_shard_object_info(obj, 0).version;
+  for (int shard = 0; shard < k + m; shard++) {
+    EXPECT_EQ(read_shard_object_info(obj, shard).version, first)
+      << "shard " << shard;
+  }
+
+  // A later one like it leaves out shard 1.
+  ASSERT_EQ(write(obj, 0, std::string(4096, 'c'), data.size()), 0);
+  EXPECT_LT(first, read_shard_object_info(obj, 0).version);
+  EXPECT_EQ(read_shard_object_info(obj, 1).version, first);
+}
+
+/*
  * k=2 m=1 with a 16 KiB chunk. A 9306-byte object ends in chunk 0, short of
  * its last page. Rounded to a whole stripe, a read asked the pipeline for
  * more than the shards hold, and the OSD aborted.

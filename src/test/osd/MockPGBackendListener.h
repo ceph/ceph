@@ -55,6 +55,8 @@ public:
   shard_id_set acting_recovery_backfill_shard_id_set;
   std::map<pg_shard_t, pg_info_t> shard_info;
   std::map<pg_shard_t, pg_missing_t> shard_missing;
+  // How far backfill targets have got, for tests without a PeeringState
+  std::map<pg_shard_t, hobject_t> last_backfill;
   std::map<hobject_t, std::set<pg_shard_t>> missing_loc_shards;
   pg_missing_tracker_t local_missing;
   
@@ -523,7 +525,11 @@ public:
       }
     }
 
-    return true;
+    // As in PrimaryLogPG, objects of another pool are always sent. Temp
+    // objects are.
+    auto target = last_backfill.find(peer);
+    return target == last_backfill.end() || hoid.pool != pool_id ||
+      hoid <= target->second;
   }
 
   bool pg_is_undersized() const override {
