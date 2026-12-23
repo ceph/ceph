@@ -240,6 +240,9 @@ public:
 
   int set_rank(const std::string& name, int rank);
 
+  /// Compare maps from the same cluster for probing, election and join.
+  bool equivalent_for_bootstrap(const MonMap& other) const;
+
   bool contains(const std::string& name) const;
 
   /**
@@ -274,7 +277,7 @@ public:
   void set_weight(const std::string& n, uint16_t v);
 
   void encode(ceph::buffer::list& blist, uint64_t con_features) const;
-  void decode(ceph::buffer::list& blist) {
+  void decode(const ceph::buffer::list& blist) {
     auto p = std::cbegin(blist);
     decode(p);
   }

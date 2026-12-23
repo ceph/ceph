@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <limits>
 #include <sstream>
+#include <tuple>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -257,6 +258,25 @@ int MonMap::set_rank(const std::string& name, int rank) {
     ranks.insert(ranks.begin() + rank, name);
   }
   return 0;
+}
+
+bool MonMap::equivalent_for_bootstrap(const MonMap& other) const
+{
+  // Older encodings can omit unrelated fields such as auth_epoch and
+  // time_added. Compare only the fields used to probe, elect and join.
+  auto policy = [](const MonMap& m) {
+    return std::tie(m.strategy, m.disallowed_leaders,
+                    m.stretch_mode_enabled, m.tiebreaker_mon,
+                    m.stretch_marked_down_mons, m.min_mon_release);
+  };
+  auto member = [](const auto& entry) {
+    const auto& [name, info] = entry;
+    return std::tie(name, info.public_addrs, info.crush_loc);
+  };
+  return epoch == other.epoch && ranks == other.ranks &&
+    policy(*this) == policy(other) &&
+    get_required_features() == other.get_required_features() &&
+    std::ranges::equal(mon_info, other.mon_info, {}, member, member);
 }
 
 bool MonMap::contains(const std::string& name) const {
