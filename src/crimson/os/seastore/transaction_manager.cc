@@ -572,6 +572,7 @@ TransactionManager::relocate_logical_extent(
       assert(extent->is_initial_pending() ||
              extent->is_exist_clean() ||
              extent->is_exist_mutation_pending());
+      t.drop_omap_root(extent->get_laddr());
       extent->set_laddr(new_laddr);
       extent->on_moved_in_place(t);
       if (mapping.has_shadow_val()) {
