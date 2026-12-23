@@ -2278,7 +2278,7 @@ void Cache::complete_commit(
       if (i->is_logical()) {
         committer.maybe_sync_copied_lba_key();
         if (t.get_src() == transaction_type_t::PROMOTE) {
-          committer.commit_shadow_promote(t);
+          committer.commit_shadow_promote(t, *this);
         }
       }
       touch_extent_fully(prior, &t_src, t.get_cache_hint());
