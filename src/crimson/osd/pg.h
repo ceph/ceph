@@ -41,6 +41,7 @@
 #include "crimson/common/type_helpers.h"
 #include "crimson/os/futurized_collection.h"
 #include "crimson/osd/backfill_state.h"
+#include "crimson/osd/cluster_log.h"
 #include "crimson/osd/pg_interval_interrupt_condition.h"
 #include "crimson/osd/ops_executer.h"
 #include "crimson/osd/osd_operations/client_request.h"
@@ -856,20 +857,16 @@ public:
   }
 
   OstreamTemp get_clog_info() final {
-    // not needed yet: replace with not a stub (needs to be wired up to monc)
-    return OstreamTemp(CLOG_INFO, nullptr);
+    return OstreamTemp(CLOG_INFO, &ClusterLog::get());
   }
   OstreamTemp get_clog_debug() final {
-    // not needed yet: replace with not a stub (needs to be wired up to monc)
-    return OstreamTemp(CLOG_DEBUG, nullptr);
+    return OstreamTemp(CLOG_DEBUG, &ClusterLog::get());
   }
   OstreamTemp get_clog_warn() {
-    // not needed yet: replace with not a stub (needs to be wired up to monc)
-    return OstreamTemp(CLOG_WARN, nullptr);
+    return OstreamTemp(CLOG_WARN, &ClusterLog::get());
   }
   OstreamTemp get_clog_error() final {
-    // not needed yet: replace with not a stub (needs to be wired up to monc)
-    return OstreamTemp(CLOG_ERROR, nullptr);
+    return OstreamTemp(CLOG_ERROR, &ClusterLog::get());
   }
   OstreamTemp clog_error() final {
     return get_clog_error();

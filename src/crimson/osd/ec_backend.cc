@@ -1057,7 +1057,8 @@ ECBackend::handle_rep_read_op(ECSubRead& op)
           INFODPP("tid={} hoid={} ENOENT reading, fast read, probably ok", dpp, reply.tid, obj);
         } else {
           ERRORDPP("tid={} hoid={} error={} reading", dpp, reply.tid, obj, e.value());
-          // TODO: clog error logging
+          pg.get_clog_error() << "Error " << -e.value()
+                              << " reading object " << obj;
         }
         // either way the shard has no data for the object, as classic
         // handle_sub_read() reports it, with the first error

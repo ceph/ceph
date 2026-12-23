@@ -64,6 +64,7 @@
 #include "crimson/mon/MonClient.h"
 #include "crimson/net/Connection.h"
 #include "crimson/net/Messenger.h"
+#include "crimson/osd/cluster_log.h"
 #include "crimson/os/futurized_collection.h"
 #include "crimson/os/futurized_store.h"
 #include "crimson/osd/heartbeat.h"
@@ -195,6 +196,7 @@ OSD::OSD(int id, uint32_t nonce,
   INFO("nonce is {}", nonce);
   monc->set_log_client(&log_client);
   clog->set_log_to_monitors(true);
+  ClusterLog::get().set_channel(clog.get());
 }
 
 OSD::~OSD()
@@ -203,6 +205,7 @@ OSD::~OSD()
   // raw pointer to the observer, so leaving it registered lets a later config
   // change dereference a destroyed OSD.
   crimson::common::local_conf().remove_observer(this);
+  ClusterLog::get().set_channel(nullptr);
 }
 
 namespace {
