@@ -496,11 +496,23 @@ ClientRequest::process_op(
   // load it. So check again with the object locked, and if need be go back to
   // waiting for the recovery. The order of the requests for one object stays,
   // as this one does not leave the process stage.
+  eversion_t read_version;
   while (true) {
     if (!pg->is_primary()) {
       DEBUGDPP(
 	"Skipping recover_missings on non primary pg for soid {}",
 	*pg, m->get_hobj());
+      // Again, as this may have waited since: from here on no write may come
+      // in, see overtaken_by_write().
+      if (!pg->get_peering_state().can_serve_read(m->get_hobj())) {
+	pg->get_perf_logger().inc(l_osd_replica_read_redirect_conflict);
+	co_await reply_op_error(pg, -EAGAIN);
+	co_return;
+      }
+      read_version = pg->get_info().last_update;
+      // The one that was cached when this came in may be older than that: a
+      // replica does not update it with a write, but drops it from the cache.
+      obc_manager = pg->obc_loader.get_obc_manager(m->get_hobj());
     } else {
       co_await wait_for_readable(ihref, *pg);
       auto unfound = co_await pg->do_recover_missing(
@@ -599,7 +611,7 @@ ClientRequest::process_op(
   DEBUGDPP("{}.{}: obc {} loaded and locked, calling do_process",
 	   *pg, *this, this_instance_id, obc_manager.get_obc()->obs);
   co_await do_process(
-    ihref, pg, obc_manager.get_obc(), this_instance_id
+    ihref, pg, obc_manager.get_obc(), this_instance_id, read_version
   );
 }
 
@@ -607,7 +619,7 @@ ClientRequest::interruptible_future<>
 ClientRequest::do_process(
   instance_handle_t &ihref,
   Ref<PG> pg, crimson::osd::ObjectContextRef obc,
-  unsigned this_instance_id)
+  unsigned this_instance_id, eversion_t read_version)
 {
   LOG_PREFIX(ClientRequest::do_process);
   if (m->has_flag(CEPH_OSD_FLAG_PARALLELEXEC)) {
@@ -659,7 +671,8 @@ ClientRequest::do_process(
   }
 
   if (!obc->obs.exists && !op_info.may_write()) {
-    co_await reply_op_error(pg, -ENOENT);
+    co_await reply_op_error(
+      pg, overtaken_by_write(*pg, read_version) ? -EAGAIN : -ENOENT);
     co_return;
   }
 
@@ -691,6 +704,14 @@ ClientRequest::do_process(
       return e;
     })
   );
+
+  if (overtaken_by_write(*pg, read_version)) {
+    DEBUGDPP("{}.{}: write during the read, bouncing to primary",
+	     *pg, *this, this_instance_id);
+    pg->get_perf_logger().inc(l_osd_replica_read_redirect_conflict);
+    co_await reply_op_error(pg, -EAGAIN);
+    co_return;
+  }
 
   auto should_log_error = [](std::error_code e) -> bool {
     switch (e.value()) {
@@ -815,6 +836,17 @@ ClientRequest::do_process(
       get_foreign_connection().send_with_throttling(std::move(reply))
     );
   }
+}
+
+bool ClientRequest::overtaken_by_write(
+  const PG &pg, eversion_t version) const
+{
+  if (pg.is_primary()) {
+    return false;
+  }
+  const auto &log = pg.get_peering_state().get_pg_log().get_log();
+  // if the log was trimmed beyond version, it does not tell
+  return log.tail > version || log.has_write_since(m->get_hobj(), version);
 }
 
 bool ClientRequest::is_misdirected_replica_read(const PG& pg) const
