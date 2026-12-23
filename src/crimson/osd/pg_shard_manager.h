@@ -259,17 +259,18 @@ public:
     auto info = opref.get_create_info();
     if (info && !target_shard_services.get_pg(pgid)) {
       // A new PG catches up on its own, from the epoch of info. The PGs that it
-      // would have to merge with on the way may be long gone. The merge started
-      // a new interval, in which the sender will ask again.
+      // would have to merge with on the way may be long gone, and the ones that
+      // it would split into may be here already. The split or merge started a
+      // new interval, in which the sender will ask again.
       bool stale = !target_shard_services.is_pg_mapped_here(pgid);
       epoch_t checked = info->epoch;
       while (!stale && checked != target_shard_services.get_map()->get_epoch()) {
         checked = target_shard_services.get_map()->get_epoch();
         stale = co_await target_shard_services.takes_part_in_merge(
-          pgid, info->epoch, checked);
+          pgid, info->epoch, checked, /* or_splits */ true);
       }
       if (stale && !target_shard_services.get_pg(pgid)) {
-        logger.debug("{}: not creating the pg, it has moved or merged since e{}",
+        logger.debug("{}: not creating the pg, it has moved, split or merged since e{}",
                      opref, info->epoch);
         co_await opref.with_pg(target_shard_services, Ref<PG>{});
         co_return;

@@ -766,9 +766,9 @@ public:
     spg_t pgid, epoch_t epoch, store_index_t store_index);
 
   /// Whether a map in (from, to] merges pgid into another PG, or another PG
-  /// into pgid
+  /// into pgid, or, with or_splits, splits pgid
   seastar::future<bool> takes_part_in_merge(
-    spg_t pgid, epoch_t from, epoch_t to);
+    spg_t pgid, epoch_t from, epoch_t to, bool or_splits = false);
 
   using get_or_create_pg_ertr = PGMap::wait_for_pg_ertr;
   using get_or_create_pg_ret = get_or_create_pg_ertr::future<Ref<PG>>;

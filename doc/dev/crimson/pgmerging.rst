@@ -86,9 +86,10 @@ incomplete, so that it is backfilled or removed later.
 
   * A PG that a message creates starts at an old epoch and catches up on its
     own. ``PGShardManager::run_with_pg_maybe_create()`` does not create it if it
-    would go through a merge on the way. The merge begins a new interval, in
-    which the peers send new messages. ``create_missing_merge_pgs()`` waits for
-    the PGs that are already being created.
+    would go through a merge on the way, or through a split, whose children the
+    OSD may have already. Both begin a new interval, in which the peers send new
+    messages. ``create_missing_merge_pgs()`` waits for the PGs that are already
+    being created.
   * ``PG::do_delete_work()`` does not remove the collection of a PG that a newer
     map merges. The PG stays, without objects, and takes part in the merge.
 

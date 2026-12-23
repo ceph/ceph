@@ -1152,7 +1152,7 @@ seastar::future<Ref<PG>> ShardServices::make_pg(
 }
 
 seastar::future<bool> ShardServices::takes_part_in_merge(
-  spg_t pgid, epoch_t from, epoch_t to)
+  spg_t pgid, epoch_t from, epoch_t to, bool or_splits)
 {
   if (from >= to) {
     co_return false;
@@ -1174,7 +1174,8 @@ seastar::future<bool> ShardServices::takes_part_in_merge(
       map->get_pg_num(pgid.pool()) : 0;
     if (pg_num && next_pg_num &&
         (pgid.is_merge_source(pg_num, next_pg_num, nullptr) ||
-         pgid.is_merge_target(pg_num, next_pg_num))) {
+         pgid.is_merge_target(pg_num, next_pg_num) ||
+         (or_splits && pgid.is_split(pg_num, next_pg_num, nullptr)))) {
       co_return true;
     }
     pg_num = next_pg_num;
