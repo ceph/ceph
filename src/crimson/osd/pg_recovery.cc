@@ -188,7 +188,11 @@ size_t PGRecovery::start_primary_recovery_ops(
       ++p;
       continue;
     }
-    if (pg->get_peering_state().get_missing_loc().is_unfound(head)) {
+    // a clone that has been deleted does not need the snap set of its head
+    const bool is_deleted =
+      pg->get_peering_state().get_missing_loc().is_deleted(soid);
+    if (!is_deleted &&
+	pg->get_peering_state().get_missing_loc().is_unfound(head)) {
       DEBUGDPP("head object {} unfound", *pg->get_dpp(), soid);
       ++skipped;
       ++p;
@@ -198,7 +202,7 @@ size_t PGRecovery::start_primary_recovery_ops(
     const pg_missing_item& item = missing.get_items().find(p->second)->second;
     ++p;
 
-    bool head_missing = missing.is_missing(head);
+    bool head_missing = !is_deleted && missing.is_missing(head);
     DEBUGDPP(
       "{} item.need {} {} {} {} {}",
       *pg->get_dpp(),
@@ -292,6 +296,12 @@ size_t PGRecovery::start_replica_recovery_ops(
 	continue;
       }
 
+      if (pg->get_peering_state().get_pg_log().get_missing().is_missing(soid)) {
+	// if it is a delete, the primary sends it when it has done its own
+	DEBUGDPP("soid {} still missing on primary", *pg->get_dpp(), soid);
+	continue;
+      }
+
       if (pg->get_peering_state().get_missing_loc().is_deleted(soid)) {
 	DEBUGDPP("soid {} is a delete, removing", *pg->get_dpp(), soid);
 	map<hobject_t,pg_missing_item>::const_iterator r =
@@ -306,11 +316,6 @@ size_t PGRecovery::start_replica_recovery_ops(
 	  pg->get_peering_state().get_pg_log().get_missing().is_missing(
 	    soid.get_head())) {
 	DEBUGDPP("head {} still missing on primary", *pg->get_dpp(), soid.get_head());
-	continue;
-      }
-
-      if (pg->get_peering_state().get_pg_log().get_missing().is_missing(soid)) {
-	DEBUGDPP("soid {} still missing on primary", *pg->get_dpp(), soid);
 	continue;
       }
 
@@ -372,6 +377,7 @@ RecoveryBackend::interruptible_future<> PGRecovery::prep_object_replica_deletes(
   auto [recovering, added] = pg->get_recovery_backend()->add_recovering(soid);
   if (added) {
     DEBUGDPP("soid {} v {}, new recovery", *pg->get_dpp(), soid, need);
+    RecoveryBackend::WaitForObjectRecoveryRef attempt = &recovering;
     return recovering.wait_track_blocking(
       trigger,
       pg->get_recovery_backend()->push_delete(soid, need).then_interruptible(
@@ -380,6 +386,9 @@ RecoveryBackend::interruptible_future<> PGRecovery::prep_object_replica_deletes(
           object_stat_sum_t stat_diff;
           stat_diff.num_objects_recovered = 1;
           on_global_recover(soid, stat_diff, true);
+        } else {
+          // or everyone would wait for this recovery forever
+          abandon_recovery(soid, attempt.get());
         }
 	return seastar::make_ready_future<>();
       })

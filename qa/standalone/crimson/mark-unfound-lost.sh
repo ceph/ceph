@@ -335,6 +335,81 @@ function TEST_mark_unfound_lost_replicated() {
     mark_unfound_lost_test $1 replicated "not supported by crimson-osd"
 }
 
+# A clone and its head are both unfound. Each OSD that is left has to delete
+# both. The primary has room for more recoveries than its own deletes need, and
+# must not send the delete of a clone before it has done its own: that recovery
+# would never end.
+function TEST_mark_unfound_lost_clone_and_head() {
+    local dir=$1
+
+    local OSD_ARGS="--osd-recovery-max-single-start=10"
+    setup_cluster $dir erasure || return 1
+    local pgid=$(ceph osd map $POOL lost -f json | jq -r .pgid)
+    local -a acting=($(get_osds $POOL lost))
+    local p=${acting[0]} s1=${acting[1]} s2=${acting[2]}
+    echo "pg $pgid: primary osd.$p, then osd.$s1 and osd.$s2"
+    local id
+    for id in $OSDS; do
+        save_cmdline $dir $id || return 1
+    done
+    dd if=/dev/urandom of=$dir/data bs=1024 count=64 2>/dev/null
+    dd if=/dev/urandom of=$dir/new bs=1024 count=32 2>/dev/null
+    local oid
+    for oid in lost lost_too kept; do
+        timeout 120 rados -p $POOL put $oid $dir/data || return 1
+    done
+    timeout 120 rados -p $POOL mksnap snap || return 1
+
+    # the primary and s1 make the clones, then s1 is gone
+    stop_osd $dir $s2 || return 1
+    for oid in lost lost_too; do
+        timeout 120 rados -p $POOL put $oid $dir/new || return 1
+    done
+    stop_osd $dir $s1 || return 1
+    # see ec-unfound-object.sh
+    ceph osd lost $s1 --yes-i-really-mean-it || return 1
+    start_osd $s2 || return 1
+    wait_for_pg_active $pgid || return 1
+    wait_for_unfound $pgid lost || return 1
+    if ! timeout 60 ceph pg $pgid list_unfound | jq -e '.num_unfound == 4'; then
+        timeout 60 ceph pg $pgid list_unfound
+        echo "SETUP FAILED: not two clones and two heads"
+        return 1
+    fi
+
+    timeout 120 ceph pg $pgid mark_unfound_lost delete || return 1
+    local i missing
+    for ((i = 0; i < 60; i++)); do
+        missing=$(timeout 60 ceph pg $pgid list_unfound | jq .num_missing)
+        [ "$missing" = 0 ] && break
+        sleep 1
+    done
+    no_osd_crashed $dir || return 1
+    if [ "$missing" != 0 ]; then
+        echo "WRONG: the recovery of $missing deletes does not end"
+        return 1
+    fi
+
+    start_osd $s1 || return 1
+    wait_for_clean || return 1
+    for oid in lost lost_too; do
+        is_gone $oid || return 1
+        timeout 60 rados -p $POOL -s snap get $oid $dir/out > $dir/get.out 2>&1
+        if ! grep -q 'No such file' $dir/get.out; then
+            cat $dir/get.out
+            echo "WRONG $oid: it is there at the snapshot, or the read hangs"
+            return 1
+        fi
+        # a new object of the same name
+        timeout 120 rados -p $POOL put $oid $dir/data || return 1
+        timeout 120 rados -p $POOL get $oid $dir/out || return 1
+        cmp $dir/data $dir/out || return 1
+    done
+    timeout 120 rados -p $POOL -s snap get kept $dir/out || return 1
+    cmp $dir/data $dir/out || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # fail_shards <object> <shard>...: reads of these shards fail from now on
 function fail_shards() {
     local name=$1
