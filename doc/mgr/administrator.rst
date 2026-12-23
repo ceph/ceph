@@ -200,10 +200,35 @@ Automatic tuning never raises the stats period above 60 seconds. If you set
 and is not capped.
 
 The tuned period is sent to the daemons directly and is not written to the
-configuration, so ``ceph config get`` and ``ceph tell mgr config get`` always
-show the configured value. Each change is logged in the Manager log.
+configuration, so ``ceph config get`` and ``ceph tell mgr config get`` show
+only the configured value, not the tuned one. Each change is logged in the
+Manager log.
 Disabling :confval:`mgr_stats_period_autotune` sends the configured value to
 the daemons right away; each daemon switches to it after its next report.
+
+To see the tuned period, run the following command:
+
+.. prompt:: bash #
+
+   ceph tell mgr mgr_status
+
+The ``stats_period`` section shows the period currently sent to the daemons
+(``current``), the configured value (``configured``), and whether automatic
+tuning is enabled (``autotune``). In this example, automatic tuning has raised
+the period from 5 to 20 seconds:
+
+.. code-block:: console
+
+   {
+       "mgrmap_epoch": 4,
+       "initialized": true,
+       "stats_period": {
+           "current": 20,
+           "configured": 5,
+           "autotune": true
+       },
+       "pending_modules": []
+   }
 
 
 Using Modules

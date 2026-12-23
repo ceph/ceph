@@ -319,6 +319,16 @@ entity_addrvec_t DaemonServer::get_myaddrs() const
   return msgr->get_myaddrs();
 }
 
+void DaemonServer::dump_stats_period(ceph::Formatter *f)
+{
+  std::lock_guard l(lock);
+  f->open_object_section("stats_period");
+  f->dump_int("current", stats_autotuner->get_period());
+  f->dump_int("configured", stats_autotuner->get_baseline_period());
+  f->dump_bool("autotune", g_conf().get_val<bool>("mgr_stats_period_autotune"));
+  f->close_section();
+}
+
 bool DaemonServer::ms_handle_fast_authentication(Connection *con)
 {
   auto s = ceph::make_ref<MgrSession>(cct);

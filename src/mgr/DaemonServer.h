@@ -316,6 +316,7 @@ public:
   int init(uint64_t gid, entity_addrvec_t client_addrs);
 
   entity_addrvec_t get_myaddrs() const;
+  void dump_stats_period(ceph::Formatter *f);
 
   DaemonServer(MonClient *monc_,
                Finisher &finisher_,
@@ -400,6 +401,7 @@ public:
   }
 
   int64_t get_period() const { return current_period; }
+  int64_t get_baseline_period() const { return baseline_period; }
   void set_period(int64_t period) { current_period = period; }
   
   bool should_check_now(utime_t now, double tick_period) {
