@@ -82,6 +82,11 @@ void merge_ec_sub_read_reply(
   }
   // 3. errors
   for (auto &&[hoid, err]: mop.errors) {
+    if (!to_read.contains(hoid)) {
+      // we canceled this read! @see filter_read_op
+      DEBUGDPP("tid={} hoid={} to_read skipping", dpp, mop.tid, hoid);
+      continue;
+    }
     if (!complete_map.contains(hoid)) {
       complete_map.emplace(hoid, &sinfo);
     }
