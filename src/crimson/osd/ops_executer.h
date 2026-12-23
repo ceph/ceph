@@ -489,6 +489,9 @@ public:
     cloning_ctx.reset();
   }
 
+  /// To call after all ops, @see PGBackend::check_rmw_reads()
+  interruptible_future<int> check_rmw_reads();
+
   ObjectContextRef prepare_clone(
     const hobject_t& coid,
     const ObjectState& initial_obs);

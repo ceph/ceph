@@ -4,6 +4,8 @@
 # running. An OSD that aborts leaves the read to the next primary, which
 # aborts too: one bad object then takes down the whole PG.
 #
+# The same goes for a write that has to read first, to update the parity.
+#
 # injectdataerr makes every read of one shard of one object fail, from the
 # command on. The other shards and the other objects are not affected.
 #
@@ -271,6 +273,247 @@ function TEST_tmapup_bluestore() {
 
 function TEST_tmapup_seastore() {
     tmapup_test $1 seastore
+}
+
+function interval() {
+    timeout 60 ceph --format json pg $1 query | jq '.info.history.same_interval_since'
+}
+
+# Without this the next partial write finds what it needs in the cache of the
+# primary, as the object was just written.
+function new_interval() {
+    local pg=$1
+    local before=$(interval $pg)
+    ceph pg repeer $pg || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        [ "$(interval $pg)" -gt "$before" ] && break
+        sleep 1
+    done
+    [ $i -lt 60 ] || return 1
+    wait_for_clean || return 1
+}
+
+# clones <pool> <object>: how many clones the object has
+function clones() {
+    timeout 60 rados -p $1 listsnaps $2 --format json |
+        jq '[.clones[] | select(.id != "head")] | length'
+}
+
+# how many requests the OSDs got again after they had failed or were done
+function answered_again() {
+    cat $1/osd.*.log | grep -c 'already completed, sending reply'
+}
+
+# fail_sockets <osd> <n>: the OSD loses a connection with every nth thing that it
+# sends or receives, on average. 0 is never.
+function fail_sockets() {
+    CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.$1) \
+        config set ms_inject_socket_failures $2
+}
+
+function write_test() {
+    local dir=$1
+    local store=$2
+    # connections that fail again and again are tried again soon
+    local CEPH_ARGS="$CEPH_ARGS --ms-max-backoff=1 "
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about read errors"
+        return 1
+    fi
+    local name
+    for name in good one_bad bad1 bad2; do
+        dd if=/dev/urandom of=$dir/$name.in bs=1024 count=64 2>/dev/null
+        timeout 120 rados -p $POOL put $name $dir/$name.in || return 1
+    done
+    # The new data is on shard 0. The parity needs shard 1 as well, or the old
+    # data of shard 0 and the old parity.
+    dd if=/dev/urandom of=$dir/patch bs=4096 count=1 2>/dev/null
+    for name in good one_bad; do
+        cp $dir/$name.in $dir/$name.new
+        dd if=$dir/patch of=$dir/$name.new bs=4096 seek=1 conv=notrunc 2>/dev/null
+    done
+    fail_shards one_bad 1 || return 1
+    fail_shards bad1 1 2 || return 1
+    fail_shards bad2 1 2 || return 1
+    if ! new_interval $(get_pg $POOL good); then
+        echo "SETUP FAILED: no new interval"
+        return 1
+    fi
+
+    local result=0
+    for name in bad1 bad2 bad1; do
+        expect_eio $dir "$name, partial write" \
+            rados -p $POOL put $name $dir/patch --offset 4096 || result=1
+        # without its OSDs the PG lets every other write time out
+        all_osds_run $dir || return 1
+    done
+    if [ $(shard_errors $dir bad1) = 0 ]; then
+        echo "SETUP FAILED: no shard returned the injected error"
+        return 1
+    fi
+
+    # FAILOK is for an error of the write itself, not of the request.
+    cat > $dir/failok.py <<'EOF'
+import sys
+import rados
+
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env('CEPH_ARGS')
+cluster.connect()
+ioctx = cluster.open_ioctx(sys.argv[1])
+with rados.WriteOpCtx() as op:
+    op.write(b'x' * 4096, 4096)
+    op.set_flags(rados.LIBRADOS_OP_FLAG_FAILOK)
+    try:
+        ioctx.operate_write_op(op, sys.argv[2])
+    except rados.Error as e:
+        sys.exit('(5) Input/output error' if e.errno == 5 else repr(e))
+EOF
+    expect_eio $dir "bad1, partial write with FAILOK" \
+        python3 $dir/failok.py $POOL bad1 || result=1
+
+    # the other objects, and one with a single bad shard
+    for name in good one_bad; do
+        if ! timeout 60 rados -p $POOL put $name $dir/patch --offset 4096; then
+            echo "WRONG $name: the partial write failed"
+            result=1
+        fi
+        expect_data $dir $name $dir/$name.new || result=1
+    done
+
+    # The primary loses a connection now and then, and some replies with it.
+    # The client sends these requests again, and they must fail again.
+    local primary=$(get_primary $POOL bad1)
+    local before=$(answered_again $dir)
+    local i
+    fail_sockets $primary 20 || return 1
+    for ((i = 0; i < 200; i++)); do
+        expect_eio $dir "bad1, partial write with a bad connection" \
+            rados -p $POOL put bad1 $dir/patch --offset 4096 || { result=1; break; }
+        [ $(answered_again $dir) -gt $before ] && break
+    done
+    fail_sockets $primary 0 || return 1
+    if [ $i = 200 ]; then
+        echo "SETUP FAILED: the client sent no request again"
+        result=1
+    fi
+
+    # A write that fails must not leave the clone that it would have made.
+    ceph osd pool mksnap $POOL snap1 || return 1
+    expect_eio $dir "bad2, partial write after a snapshot" \
+        rados -p $POOL put bad2 $dir/patch --offset 4096 || result=1
+    if [ "$(clones $POOL bad2)" != 0 ]; then
+        echo "WRONG bad2: the failed write left a clone"
+        result=1
+    fi
+
+    # A write of the whole object does not read.
+    for name in bad1 bad2; do
+        if ! timeout 60 rados -p $POOL put $name $dir/good.in; then
+            echo "WRONG $name: cannot overwrite the whole object"
+            result=1
+        fi
+        if [ "$(clones $POOL $name)" != 1 ]; then
+            echo "WRONG $name: no clone after a write that worked"
+            result=1
+        fi
+    done
+
+    # The first error stops the PG for a moment, the others do not.
+    local intervals=$(cat $dir/osd.*.log | grep -c 'read_failed needs a new interval')
+    if [ $intervals != 1 ]; then
+        echo "WRONG the PG had $intervals new intervals because of read errors, not 1"
+        result=1
+    fi
+    all_osds_run $dir || result=1
+    return $result
+}
+
+function TEST_write_bluestore() {
+    write_test $1 bluestore
+}
+
+function TEST_write_seastore() {
+    write_test $1 seastore
+}
+
+# If the interval changes while a request reads what it needs, it is executed
+# again. The client must not get the output of a class method twice.
+function output_once_test() {
+    local dir=$1
+    local store=$2
+
+    local ORIG_ARGS=$CEPH_ARGS
+    CEPH_ARGS+=' --osd_class_load_list=* --osd_class_default_list=* '
+    setup_cluster $dir $store
+    local rc=$?
+    CEPH_ARGS=$ORIG_ARGS
+    if [ $rc != 0 ]; then
+        echo "SETUP FAILED: this says nothing about read errors"
+        return 1
+    fi
+    dd if=/dev/urandom of=$dir/data bs=1024 count=64 2>/dev/null
+    dd if=/dev/urandom of=$dir/patch bs=4096 count=1 2>/dev/null
+    local name
+    for name in obj bad; do
+        timeout 120 rados -p $POOL put $name $dir/data || return 1
+    done
+    fail_shards bad 1 2 || return 1
+    local pg=$(get_pg $POOL obj)
+    new_interval $pg || return 1
+    # from now on the reads are checked first
+    expect_eio $dir "bad, partial write" \
+        rados -p $POOL put bad $dir/patch --offset 4096 || return 1
+
+    # a stopped OSD misses its heartbeats
+    ceph osd set nodown || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local log=$dir/osd.${acting[0]}.log
+    local stopped=$(cat $dir/osd.${acting[1]}.pid)
+    kill -STOP $stopped || return 1
+    timeout 200 python3 $CEPH_ROOT/qa/standalone/erasure-code/returnvec.py \
+        $POOL obj 4096 > $dir/answer &
+    local client=$!
+    local i
+    for ((i = 0; i < 60; i++)); do
+        grep -q 'check_reads .*:::obj:head' $log && break
+        sleep 1
+    done
+    if [ $i = 60 ] || ! kill -0 $client; then
+        kill -CONT $stopped
+        echo "SETUP FAILED: the request does not wait for the stopped shard"
+        return 1
+    fi
+    ceph pg repeer $pg || return 1
+    # the OSDs get the new map while the shard still does not answer
+    sleep 5
+    kill -CONT $stopped || return 1
+
+    local result=0
+    if ! wait $client; then
+        echo "WRONG obj: the request failed"
+        result=1
+    fi
+    cat $dir/answer
+    if [ "$(cat $dir/answer)" != "0 0 answer" ]; then
+        echo "WRONG obj: not the output of one call"
+        result=1
+    fi
+    head -c 4096 /dev/zero | tr '\0' x |
+        dd of=$dir/data bs=4096 seek=1 conv=notrunc iflag=fullblock 2>/dev/null
+    expect_data $dir obj $dir/data || result=1
+    all_osds_run $dir || result=1
+    return $result
+}
+
+function TEST_output_once_bluestore() {
+    output_once_test $1 bluestore
+}
+
+function TEST_output_once_seastore() {
+    output_once_test $1 seastore
 }
 
 # With fast_read the primary asks all shards, and takes the first answers that are

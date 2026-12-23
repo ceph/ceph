@@ -1657,7 +1657,41 @@ PG::run_executer_fut PG::run_executer(
 	crimson::ct_error::eagain::make());
     }
   }
+
+  // After a read error on an EC pool: can the request read what it has to
+  // read before it writes? This is the last moment at which it can fail. A
+  // request that got its lock before the error is not checked.
+  //
+  // A scrub that reserves the object meanwhile does not know of the request,
+  // as after any other wait between wait_scrub() and the log entry. Do not
+  // wait for it here: it may need the object's lock to update the digests.
+  if (backend->rmw_reads_must_be_checked() && obc->is_locked_for_excl()) {
+    const int r = co_await ox.check_rmw_reads();
+    if (r < 0) {
+      INFODPP("object {} cannot be read for a partial write: error {}",
+	      *this, ox.get_target(), r);
+      // the ops themselves have worked, but the client must not take that for
+      // an answer
+      for (auto &op : ops) {
+	op.outdata.clear();
+      }
+      co_await run_executer_fut(
+	crimson::ct_error::input_output_error::make());
+    }
+  }
   rollback_on_error.cancel();
+}
+
+void PG::request_new_interval()
+{
+  LOG_PREFIX(PG::request_new_interval);
+  const auto want = peering_state.get_acting_for_new_interval();
+  INFODPP("pg_temp {}", *this, want);
+  // Not with the PG's own orderer: only the end of a peering event runs that.
+  ShardServices::singleton_orderer_t o;
+  shard_services.queue_want_pg_temp(o, pgid.pgid, want);
+  shard_services.send_pg_temp(o);
+  std::ignore = shard_services.run_orderer(std::move(o));
 }
 
 PG::submit_executer_fut PG::submit_executer(
@@ -1752,10 +1786,13 @@ hobject_t PG::get_oid(const hobject_t& hobj)
   return hobj.snap == CEPH_SNAPDIR ? hobj.get_head() : hobj;
 }
 
-RWState::State PG::get_lock_type(const OpInfo &op_info)
+RWState::State PG::get_lock_type(const OpInfo &op_info) const
 {
   ceph_assert(op_info.get_flags());
-  if (op_info.rwordered() && op_info.may_read()) {
+  if (op_info.rwordered() && backend->rmw_reads_must_be_checked()) {
+    // the check must not run while the object has writes in flight
+    return RWState::RWEXCL;
+  } else if (op_info.rwordered() && op_info.may_read()) {
     return RWState::RWEXCL;
   } else if (op_info.rwordered()) {
     return RWState::RWWRITE;

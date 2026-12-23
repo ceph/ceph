@@ -121,6 +121,14 @@ public:
   void call_write_ordered(std::function<void()> &&cb) final {
     rmw_pipeline.call_write_ordered(std::move(cb));
   }
+  bool rmw_reads_must_be_checked() const final {
+    return rmw_pipeline.reads_must_be_checked();
+  }
+  interruptible_future<int> check_rmw_reads(
+    crimson::osd::ObjectContextRef obc,
+    crimson::osd::ObjectContextRef new_clone,
+    crimson::osd::ObjectContextRef rollback_to,
+    const ceph::os::Transaction& txn) final;
   // Resolves once every earlier local sub-write is in the log. Hold the
   // units while adding entries to the log another way, to keep the
   // entries in order.

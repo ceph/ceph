@@ -867,8 +867,7 @@ public:
   OstreamTemp clog_error() final {
     return get_clog_error();
   }
-  // Not yet: the writes wait for the next interval.
-  void request_new_interval() final {}
+  void request_new_interval() final;
 
   ceph::signedspan get_mnow() const final;
   HeartbeatStampsRef get_hb_stamps(int peer) final;
@@ -1015,7 +1014,7 @@ public:
   }
 
   static hobject_t get_oid(const hobject_t& hobj);
-  static RWState::State get_lock_type(const OpInfo &op_info);
+  RWState::State get_lock_type(const OpInfo &op_info) const;
 
   using load_obc_ertr = crimson::errorator<
     crimson::ct_error::enoent,

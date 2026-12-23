@@ -920,6 +920,15 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
   }
 }
 
+OpsExecuter::interruptible_future<int> OpsExecuter::check_rmw_reads()
+{
+  if (txn.empty()) {
+    return interruptor::make_ready_future<int>(0);
+  }
+  return pg->get_backend().check_rmw_reads(
+    obc, cloning_ctx ? cloning_ctx->clone_obc : nullptr, rollback_to, txn);
+}
+
 OpsExecuter::rep_op_fut_t
 OpsExecuter::flush_changes_and_submit(
   const std::vector<OSDOp>& ops,

@@ -582,6 +582,28 @@ void ECBackend::on_actingset_changed(bool same_primary)
   rmw_pipeline.on_change2();
 }
 
+ECBackend::interruptible_future<int>
+ECBackend::check_rmw_reads(crimson::osd::ObjectContextRef obc,
+			   crimson::osd::ObjectContextRef new_clone,
+			   crimson::osd::ObjectContextRef rollback_to,
+			   const ceph::os::Transaction& txn)
+{
+  auto t = ECCrimsonOp::translate_transaction(
+    ceph::os::Transaction(txn), std::move(obc), std::move(new_clone),
+    std::move(rollback_to), nullptr);
+  // If the interval changes, the promise is dropped with the read, and the
+  // interruption covers the broken promise.
+  auto promise = seastar::make_lw_shared<seastar::promise<int>>();
+  auto checked = promise->get_future();
+  const bool reads = rmw_pipeline.check_reads(
+    ECCommon::get_write_plan(sinfo, *t, read_pipeline, rmw_pipeline, &dpp),
+    [promise](int r) { promise->set_value(r); });
+  if (!reads) {
+    promise->set_value(0);
+  }
+  return interruptor::make_interruptible(std::move(checked));
+}
+
 ECBackend::rep_op_fut_t
 ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
                               crimson::osd::ObjectContextRef&& obc,

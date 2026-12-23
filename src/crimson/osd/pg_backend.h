@@ -497,6 +497,20 @@ public:
   virtual void call_write_ordered(std::function<void()> &&cb) {
     cb();
   }
+
+  /// Must a write be checked with check_rmw_reads() before it is submitted?
+  /// @see ECCommon::RMWPipeline
+  virtual bool rmw_reads_must_be_checked() const { return false; }
+  /// Check that everything can be read that txn has to read first. The
+  /// objects are those that submit_transaction() will get.
+  /// @return 0 or a negative error
+  virtual interruptible_future<int> check_rmw_reads(
+    crimson::osd::ObjectContextRef obc,
+    crimson::osd::ObjectContextRef new_clone,
+    crimson::osd::ObjectContextRef rollback_to,
+    const ceph::os::Transaction& txn) {
+    return interruptor::make_ready_future<int>(0);
+  }
   virtual seastar::future<> stop() = 0;
   virtual void on_actingset_changed(bool same_primary) = 0;
   virtual bool auto_repair_supported() const { return false; }
