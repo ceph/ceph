@@ -24696,6 +24696,482 @@ TEST_F(NSFSFillThreadsTest, TheFillThreadsBuildAVersionedBucketsRows)
   EXPECT_EQ(rows(true), walked);
 }
 
+/* Listings made while the cache is filled in the background.  `hold`
+ * stops the fill before it reads, or once it has read and before it has
+ * stored, so that what a listing gives meanwhile is seen. */
+class NSFSBackgroundFillTest : public NSFSFillThreadsTest {
+protected:
+  ConfSetting trust{"rgw_nsfs_listing_revalidate", "false"};
+  ConfSetting at_once{"rgw_nsfs_listing_fill_wait", "0"};
+
+  struct Gate {
+    std::mutex m;
+    std::condition_variable cv;
+    int stage{-1};		/* where a fill is to stop */
+    int reached{0};
+  };
+  std::shared_ptr<Gate> gate = std::make_shared<Gate>();
+
+  void SetUp() override {
+    NSFSFillThreadsTest::SetUp();
+    hook();
+  }
+  void TearDown() override {
+    release();
+    NSFSFillThreadsTest::TearDown();
+  }
+  void hook() {
+    driver->get_bucket_cache()->fill_hook = [g = gate](int stage) {
+      std::unique_lock l{g->m};
+      if (stage == g->stage) {
+	++g->reached;
+	g->cv.notify_all();
+	g->cv.wait(l, [&] { return g->stage != stage; });
+      }
+    };
+  }
+  /* an empty cache, whose next fill stops at `stage` */
+  void hold(int stage) {
+    {
+      std::lock_guard l{gate->m};
+      gate->stage = stage;
+      gate->reached = 0;
+    }
+    driver->get_bucket_cache()->invalidate_bucket(env->dpp, testname);
+  }
+  void reached() {
+    std::unique_lock l{gate->m};
+    ASSERT_TRUE(gate->cv.wait_for(l, std::chrono::seconds(20),
+				  [&] { return gate->reached > 0; }));
+  }
+  void release() {
+    std::lock_guard l{gate->m};
+    gate->stage = -1;
+    gate->cv.notify_all();
+  }
+  bool filled() {
+    return driver->get_bucket_cache()->filled(env->dpp, testname);
+  }
+  void wait_filled() {
+    for (int i = 0; (i < 2000) && !filled(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(filled());
+  }
+  void remove_object(const std::string& key) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    ASSERT_EQ(obj->load_obj_state(env->dpp, null_yield), 0);
+    auto del = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    ASSERT_EQ(del->delete_obj(env->dpp, null_yield, 0), 0);
+  }
+  /* names and common prefixes, by every prefix and size of page */
+  std::vector<std::string> delimited(const std::vector<std::string>& prefixes) {
+    std::vector<std::string> out;
+    for (const auto& prefix : prefixes) {
+      for (const int max : {1, 2, 3, 7, 1000}) {
+	std::vector<std::string> got;
+	walk_delimited(bucket.get(), env->dpp, false, prefix, max, got);
+	out.push_back(fmt::format("prefix '{}' max {}: {}", prefix, max,
+				  fmt::join(got, ", ")));
+      }
+    }
+    return out;
+  }
+};
+
+/* The tree gives, row for row and page for page, what the cache gives. */
+TEST_F(NSFSBackgroundFillTest, TheTreeListsAsTheCacheDoes)
+{
+  for (const char* key : {"a/1", "a/b/1", "a/b/2", "a/b0", "a/c/1", "a.b",
+			  "a0", "a-/x", "ab/1", "b/1", "b/c/d/1", "b/c/d/2",
+			  "z", "_u/1", "_u/2", "_v", "__w", "A/1", "dir/",
+			  "dir/in", "empty/", "\xc3\xa9t\xc3\xa9/1"}) {
+    put_object(driver.get(), bucket.get(), env->dpp, acl_owner, key, "body",
+	       "text/plain");
+  }
+  for (int i = 0; i < 250; ++i) {
+    sideload(bucket_path(), fmt::format("m/f{:03}", i), "m");
+  }
+  for (int i = 0; i < 40; ++i) {
+    sideload(bucket_path(), fmt::format("n/d{}/f", i), "n");
+  }
+  sf::create_directory(bucket_path() / "nothing");
+  ASSERT_EQ(::symlink("z", (bucket_path() / "link").c_str()), 0);
+  const std::vector<std::string> prefixes{
+    "", "a", "a/", "a/b", "a/b/", "b/c/", "_", "_u/", "dir/", "dir", "empty/",
+    "m/", "m/f1", "n/", "nothing/", "zz"};
+
+  for (const unsigned threads : {0u, 8u}) {
+    SCOPED_TRACE(fmt::format("{} fill threads", threads));
+    if (threads) {
+      ASSERT_NO_FATAL_FAILURE(start_fill_threads(threads));
+    }
+    hold(0);
+    const auto direct = rows(false);
+    const auto direct_delimited = delimited(prefixes);
+    ASSERT_NO_FATAL_FAILURE(reached());
+    ASSERT_FALSE(filled());
+    release();
+    ASSERT_NO_FATAL_FAILURE(wait_filled());
+    EXPECT_EQ(direct.size(), 22u + 250 + 40);
+    EXPECT_EQ(rows(false), direct);
+    EXPECT_EQ(delimited(prefixes), direct_delimited);
+  }
+}
+
+/* What RGW changes during a fill is listed at once, and is in the cache
+ * when the fill is done, whether the fill read before the change or
+ * after it. */
+TEST_F(NSFSBackgroundFillTest, ChangesDuringAFillAreListed)
+{
+  ASSERT_NO_FATAL_FAILURE(start_fill_threads(4));
+  const auto put = [&](const std::string& key, const std::string& body) {
+    put_object(driver.get(), bucket.get(), env->dpp, acl_owner, key, body,
+	       "text/plain");
+  };
+  for (const int stage : {0, 1}) {
+    SCOPED_TRACE(fmt::format("stage {}", stage));
+    const auto k = [stage](const char* name) {
+      return fmt::format("s{}/{}", stage, name);
+    };
+    /* enough that a page keeps the names it read */
+    for (int i = 0; i < 5000; ++i) {
+      sideload(bucket_path(), fmt::format("s{}/many/f{:04}", stage, i), "x");
+    }
+    for (const char* name : {"over", "gone", "moved", "d/only"}) {
+      put(k(name), "before");
+    }
+    hold(stage);
+    const auto before = rows(false);
+    ASSERT_NO_FATAL_FAILURE(reached());
+
+    put(k("over"), "after it");
+    put(k("new"), "new");
+    put(k("many/f0007x"), "new");
+    put(k("many/a/b"), "new");
+    put(k("newdir/x/y"), "new");
+    put(k("newdir/x/z"), "new");
+    put(k("newobj/"), "");
+    ASSERT_NO_FATAL_FAILURE(remove_object(k("gone")));
+    ASSERT_NO_FATAL_FAILURE(remove_object(k("d/only")));
+    ASSERT_NO_FATAL_FAILURE(remove_object(k("many/f0007")));
+    {
+      auto obj = bucket->get_object(rgw_obj_key(k("moved")));
+      ASSERT_EQ(obj->load_obj_state(env->dpp, null_yield), 0);
+      const int ret = obj->rename(env->dpp, null_yield, bucket.get(),
+				  rgw_obj_key(k("landed")),
+				  rgw::sal::Object::FLAG_RENAME_NONE,
+				  rgw::sal::no_authenticated_user);
+      if (ret == -ENOTSUP) {
+	/* not on GPFS */
+	put(k("landed"), "before");
+	ASSERT_NO_FATAL_FAILURE(remove_object(k("moved")));
+      } else {
+	ASSERT_EQ(ret, 0);
+      }
+    }
+    ASSERT_FALSE(filled());
+    const auto during = rows(false);
+    EXPECT_EQ(during.size(), before.size() + 6 - 3);
+    EXPECT_TRUE(during.at(k("over") + " []").starts_with("size 8 "));
+    EXPECT_TRUE(during.contains(k("new") + " []"));
+    EXPECT_TRUE(during.contains(k("many/f0007x") + " []"));
+    EXPECT_TRUE(during.contains(k("many/a/b") + " []"));
+    EXPECT_TRUE(during.contains(k("newdir/x/y") + " []"));
+    EXPECT_TRUE(during.contains(k("newobj/") + " []"));
+    EXPECT_TRUE(during.contains(k("landed") + " []"));
+    for (const char* name : {"gone", "moved", "d/only", "many/f0007"}) {
+      EXPECT_FALSE(during.contains(k(name) + " []")) << name;
+    }
+    const auto during_delimited = delimited({"", k(""), k("n"), k("newdir/")});
+
+    release();
+    ASSERT_NO_FATAL_FAILURE(wait_filled());
+    EXPECT_EQ(rows(false), during);
+    EXPECT_EQ(delimited({"", k(""), k("n"), k("newdir/")}), during_delimited);
+    /* and a whole fill agrees */
+    ConfSetting whole("rgw_nsfs_listing_fill_wait", "-1");
+    driver->get_bucket_cache()->invalidate_bucket(env->dpp, testname);
+    EXPECT_EQ(rows(false), during);
+  }
+}
+
+/* The same of a bucket with versions, whose keys have a row for each. */
+class NSFSBackgroundFillVersionsTest : public NSFSBackgroundFillTest {
+protected:
+  void put(const std::string& key, const std::string& body) {
+    put_object(driver.get(), bucket.get(), env->dpp, acl_owner, key, body,
+	       "text/plain");
+  }
+  void enable_versions() {
+    bucket->get_info().flags |= BUCKET_VERSIONED;
+    ASSERT_EQ(bucket->put_info(env->dpp, false, real_time(), null_yield), 0);
+  }
+  /* a delete marker, or with `version` that version gone */
+  void remove_version(const std::string& key, const std::string& version = {}) {
+    auto obj = bucket->get_object(version.empty() ? rgw_obj_key(key)
+				  : rgw_obj_key(key, version));
+    auto del = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    del->params.versioning_status = bucket->get_info().versioning_status();
+    ASSERT_EQ(del->delete_obj(env->dpp, null_yield, 0), 0);
+  }
+  /* the versions of `key`, newest first */
+  std::vector<std::string> versions_of(const std::string& key) {
+    rgw::sal::Bucket::ListParams params;
+    params.list_versions = true;
+    params.prefix = key;
+    rgw::sal::Bucket::ListResults results;
+    EXPECT_EQ(bucket->list(env->dpp, params, 1000, results, null_yield), 0);
+    std::vector<std::string> out;
+    for (const auto& e : results.objs) {
+      if (rgw_obj_key(e.key).name == key) {
+	out.push_back(e.key.instance);
+      }
+    }
+    return out;
+  }
+  /* the listings a client can make, in the order it is given them */
+  std::vector<std::string> listings(const std::vector<std::string>& prefixes) {
+    std::vector<std::string> out;
+    for (const bool versions : {false, true}) {
+      for (const auto& [k, v] : rows(versions)) {
+	out.push_back(fmt::format("{} {}: {}", versions, k, v));
+      }
+      for (const auto& prefix : prefixes) {
+	for (const int max : {1, 2, 5, 1000}) {
+	  std::vector<std::string> got;
+	  walk_delimited(bucket.get(), env->dpp, versions, prefix, max, got);
+	  out.push_back(fmt::format("{} prefix '{}' max {}: {}", versions,
+				    prefix, max, fmt::join(got, ", ")));
+	}
+      }
+    }
+    for (const int max : {1, 2, 3, 7, 64, 1000}) {
+      std::vector<std::string> got;
+      walk_versions(bucket.get(), env->dpp, max, got);
+      out.push_back(fmt::format("versions max {}: {}", max,
+				fmt::join(got, ", ")));
+    }
+    return out;
+  }
+  /* the rows only one of them has */
+  using Rows = std::map<std::string, std::string>;
+  static std::vector<std::string> differ(Rows got, Rows want) {
+    /* a delete marker has no etag, and a fill makes one up */
+    for (auto* rows : {&got, &want}) {
+      for (auto& [k, v] : *rows) {
+	if (v.ends_with("flags 0x7") || v.ends_with("flags 0x5")) {
+	  const auto etag = v.find(" etag ");
+	  v.erase(etag, v.find(" owner ") - etag);
+	}
+      }
+    }
+    std::vector<std::string> out;
+    for (const auto& [k, v] : got) {
+      if (auto it = want.find(k); (it == want.end()) || (it->second != v)) {
+	out.push_back(fmt::format("got {}: {}", k, v));
+      }
+    }
+    for (const auto& [k, v] : want) {
+      if (auto it = got.find(k); (it == got.end()) || (it->second != v)) {
+	out.push_back(fmt::format("want {}: {}", k, v));
+      }
+    }
+    return out;
+  }
+  static void expect_same(const std::vector<std::string>& got,
+			  const std::vector<std::string>& want) {
+    ASSERT_EQ(got.size(), want.size());
+    for (size_t i = 0; i < got.size(); ++i) {
+      EXPECT_EQ(got[i], want[i]);
+    }
+  }
+};
+
+TEST_F(NSFSBackgroundFillVersionsTest, TheTreeListsAsTheCacheDoes)
+{
+  for (const char* key : {"null/only", "null/under", "b"}) {
+    put(key, "before versioning");
+  }
+  ASSERT_NO_FATAL_FAILURE(enable_versions());
+  for (int round = 0; round < 3; ++round) {
+    for (const char* key : {"a0", "a/1", "a/b/1", "a.b", "a_null", "_u/1", "__w",
+			    "b", "c/gone", "c/marked", "dir/", "dir/in",
+			    "null/under", "only/marked/x"}) {
+      put(key, fmt::format("round {}", round));
+    }
+  }
+  for (int i = 0; i < 90; ++i) {
+    put("many", std::string(i + 1, 'm'));
+  }
+  ASSERT_NO_FATAL_FAILURE(remove_version("c/marked"));
+  ASSERT_NO_FATAL_FAILURE(remove_version("dir/"));
+  ASSERT_NO_FATAL_FAILURE(remove_version("never/there"));
+  ASSERT_NO_FATAL_FAILURE(remove_version("many"));
+  /* markers with nothing else, two of them, the newest current */
+  ASSERT_NO_FATAL_FAILURE(remove_version("only/marked/x"));
+  ASSERT_NO_FATAL_FAILURE(remove_version("only/marked/x"));
+  /* a marker under a later version */
+  ASSERT_NO_FATAL_FAILURE(remove_version("a0"));
+  put("a0", "back");
+  for (const auto& v : versions_of("c/gone")) {
+    ASSERT_NO_FATAL_FAILURE(remove_version("c/gone", v));
+  }
+  const std::vector<std::string> prefixes{"", "a", "a/", "c/", "dir/", "null/",
+					  "only/", "_u/", "many"};
+
+  for (const unsigned threads : {0u, 8u}) {
+    SCOPED_TRACE(fmt::format("{} fill threads", threads));
+    if (threads) {
+      ASSERT_NO_FATAL_FAILURE(start_fill_threads(threads));
+    }
+    hold(0);
+    const auto direct = listings(prefixes);
+    ASSERT_NO_FATAL_FAILURE(reached());
+    ASSERT_FALSE(filled());
+    release();
+    ASSERT_NO_FATAL_FAILURE(wait_filled());
+    ASSERT_NO_FATAL_FAILURE(expect_same(listings(prefixes), direct));
+    /* and the fill a listing makes itself */
+    ConfSetting whole("rgw_nsfs_listing_fill_wait", "-1");
+    driver->get_bucket_cache()->invalidate_bucket(env->dpp, testname);
+    ASSERT_NO_FATAL_FAILURE(expect_same(listings(prefixes), direct));
+  }
+}
+
+TEST_F(NSFSBackgroundFillVersionsTest, ChangesDuringAFillAreListed)
+{
+  ASSERT_NO_FATAL_FAILURE(start_fill_threads(4));
+  ASSERT_NO_FATAL_FAILURE(enable_versions());
+  for (const int stage : {0, 1}) {
+    SCOPED_TRACE(fmt::format("stage {}", stage));
+    const auto k = [stage](const char* name) {
+      return fmt::format("s{}/{}", stage, name);
+    };
+    /* enough that a page keeps the names it read */
+    for (int i = 0; i < 4200; ++i) {
+      sideload(bucket_path(), fmt::format("s{}/f{:04}", stage, i), "x");
+    }
+    for (int round = 0; round < 3; ++round) {
+      for (const char* name : {"over", "marked", "older", "newest", "undone",
+			       "still"}) {
+	put(k(name), fmt::format("round {}", round));
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(remove_version(k("undone")));
+    const auto older = versions_of(k("older"));
+    const auto newest = versions_of(k("newest"));
+    const auto undone = versions_of(k("undone"));
+    ASSERT_EQ(older.size(), 3u);
+    ASSERT_EQ(undone.size(), 4u);
+
+    hold(stage);
+    const auto before = rows(true);
+    ASSERT_NO_FATAL_FAILURE(reached());
+
+    put(k("over"), "after it");
+    put(k("over"), "after that");
+    put(k("new/x"), "new");
+    put(k("f0007"), "over a null version");
+    ASSERT_NO_FATAL_FAILURE(remove_version(k("marked")));
+    ASSERT_NO_FATAL_FAILURE(remove_version(k("older"), older.back()));
+    ASSERT_NO_FATAL_FAILURE(remove_version(k("newest"), newest.front()));
+    ASSERT_NO_FATAL_FAILURE(remove_version(k("undone"), undone.front()));
+    ASSERT_FALSE(filled());
+
+    EXPECT_EQ(rows(true).size(), before.size() + 5 - 3);
+    EXPECT_EQ(versions_of(k("over")).size(), 5u);
+    EXPECT_EQ(versions_of(k("marked")).size(), 4u);
+    EXPECT_EQ(versions_of(k("still")).size(), 3u);
+    EXPECT_EQ(versions_of(k("f0007")).size(), 2u);
+    EXPECT_EQ(versions_of(k("undone")),
+	      std::vector<std::string>(undone.begin() + 1, undone.end()));
+    const auto during = rows(true);
+    const auto objects = rows(false);
+    ASSERT_FALSE(filled());
+
+    release();
+    ASSERT_NO_FATAL_FAILURE(wait_filled());
+    EXPECT_EQ(differ(rows(true), during), std::vector<std::string>{});
+    EXPECT_EQ(differ(rows(false), objects), std::vector<std::string>{});
+    ConfSetting whole("rgw_nsfs_listing_fill_wait", "-1");
+    driver->get_bucket_cache()->invalidate_bucket(env->dpp, testname);
+    EXPECT_EQ(differ(rows(true), during), std::vector<std::string>{});
+    EXPECT_EQ(differ(rows(false), objects), std::vector<std::string>{});
+  }
+}
+
+/* A rename moves versions without saying which:  they are read again. */
+TEST_F(NSFSBackgroundFillVersionsTest, ARenameDuringAFillIsListed)
+{
+  ASSERT_NO_FATAL_FAILURE(enable_versions());
+  for (const int stage : {0, 1}) {
+    SCOPED_TRACE(fmt::format("stage {}", stage));
+    const auto k = [stage](const char* name) {
+      return fmt::format("s{}/{}", stage, name);
+    };
+    for (int round = 0; round < 3; ++round) {
+      put(k("moved"), fmt::format("round {}", round));
+      put(k("landed"), fmt::format("round {}", round));
+    }
+    hold(stage);
+    (void) rows(true);
+    ASSERT_NO_FATAL_FAILURE(reached());
+    auto obj = bucket->get_object(rgw_obj_key(k("moved")));
+    ASSERT_EQ(obj->load_obj_state(env->dpp, null_yield), 0);
+    const int ret = obj->rename(env->dpp, null_yield, bucket.get(),
+				rgw_obj_key(k("landed")),
+				rgw::sal::Object::FLAG_RENAME_NONE,
+				rgw::sal::no_authenticated_user);
+    if (ret == -ENOTSUP) {
+      GTEST_SKIP() << "no rename on this filesystem";
+    }
+    ASSERT_EQ(ret, 0);
+    ASSERT_FALSE(filled());
+    const auto during = rows(true);
+    release();
+    ASSERT_NO_FATAL_FAILURE(wait_filled());
+    EXPECT_EQ(differ(rows(true), during), std::vector<std::string>{});
+    ConfSetting whole("rgw_nsfs_listing_fill_wait", "-1");
+    driver->get_bucket_cache()->invalidate_bucket(env->dpp, testname);
+    EXPECT_EQ(differ(rows(true), during), std::vector<std::string>{});
+  }
+}
+
+/* A cache emptied under a fill is filled again, by a fill that owes the
+ * first nothing;  and a gateway stops with a fill under way. */
+TEST_F(NSFSBackgroundFillTest, AFillEndsWithItsCache)
+{
+  for (int i = 0; i < 300; ++i) {
+    sideload(bucket_path(), fmt::format("f{:03}", i), "x");
+  }
+  hold(1);
+  ASSERT_EQ(rows(false).size(), 300u);
+  ASSERT_NO_FATAL_FAILURE(reached());
+  driver->get_bucket_cache()->invalidate_bucket(env->dpp, testname);
+  sf::remove(bucket_path() / "f000");
+  ASSERT_EQ(rows(false).size(), 299u);
+  release();
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  EXPECT_EQ(rows(false).size(), 299u);
+
+  hold(1);
+  ASSERT_EQ(rows(false).size(), 299u);
+  ASSERT_NO_FATAL_FAILURE(reached());
+  auto freed = std::thread([this] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    release();
+  });
+  bucket.reset();
+  driver.reset();
+  freed.join();
+  driver = std::make_unique<TestDriver>(bp);
+  ASSERT_EQ(driver->init(env->dpp), 0);
+  ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &bucket,
+				null_yield), 0);
+  EXPECT_EQ(rows(false).size(), 299u);
+}
+
 int main(int argc, char *argv[]) {
   auto args = argv_to_vec(argc, argv);
   env_to_vec(args);

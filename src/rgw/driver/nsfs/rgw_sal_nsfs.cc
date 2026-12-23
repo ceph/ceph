@@ -737,6 +737,8 @@ static int inherit_ids(const DoutPrefixProvider* dpp, int fd,
 }
 
 
+static int version_order(std::string_view inst_a, std::string_view inst_b);
+
 /* LMDB comparator for versioned bucket listing.
  * Key format: name \0 instance.
  * Sort: name ascending, then instance descending (newest version first).
@@ -762,7 +764,11 @@ static int nsfs_lmdb_cmp(const MDB_val *a, const MDB_val *b)
     ? sa.substr(sep_a + 1) : std::string_view{};
   std::string_view inst_b = (sep_b != std::string_view::npos)
     ? sb.substr(sep_b + 1) : std::string_view{};
+  return version_order(inst_a, inst_b);
+}
 
+static int version_order(std::string_view inst_a, std::string_view inst_b)
+{
   /* empty instance (non-versioned) sorts before any version */
   if (inst_a.empty() && inst_b.empty()) { return 0; }
   if (inst_a.empty()) { return -1; }
@@ -5201,6 +5207,728 @@ static std::string index_name(const std::string& fname)
   return k.get_index_key_name();
 }
 
+/* Where the object's name ends in an entry of .versions/,
+ * "<leaf>_null" or "<leaf>_mtime-...":  nullopt where it is neither. */
+static std::optional<size_t> version_entry_leaf(std::string_view entry)
+{
+  size_t at;
+  if (entry.ends_with("_null")) {
+    at = entry.size() - 5;
+  } else {
+    at = entry.rfind("_mtime-");
+  }
+  if ((at == std::string_view::npos) || (at == 0)) {
+    return std::nullopt;
+  }
+  return at;
+}
+
+bool Directory::version_row(const DoutPrefixProvider* dpp, optional_yield y,
+			    int vfd, const std::string& entry, size_t leaf_len,
+			    const ACLOwner& bucket_owner,
+			    const std::string& path_prefix,
+			    rgw_bucket_dir_entry& bde)
+{
+  struct statx vstx;
+  if (nsfs::statx(vfd, entry.c_str(), AT_SYMLINK_NOFOLLOW,
+            STATX_ALL, &vstx) < 0) {
+    return false;
+  }
+
+  /* a directory object's versions are its sentinel's, and list
+   * under the directory's key, as its current entry does above;
+   * the root's are the root object's, which is never listed */
+  const std::string obj_name = entry.substr(0, leaf_len);
+  std::string full_key = path_prefix + obj_name;
+  if (path_strategy->names_directory_object(obj_name)) {
+    if (path_prefix.empty()) {
+      return false;
+    }
+    full_key = path_prefix;
+  }
+
+  /* obj_name came off a file name, so it has to go back through
+   * the path strategy to become a key -- every other path fills
+   * bde.key from get_index_key(), and a cache entry keyed the
+   * other way is one the removal path cannot find.  The two
+   * agreed only while both doubled a leading underscore. */
+  rgw_obj_key vkey = path_strategy->key_from_name(full_key);
+  vkey.get_index_key(&bde.key);
+  bde.key.instance = entry.substr(leaf_len + 1);
+  bde.ver.pool = 1;
+  bde.ver.epoch = 1;
+  bde.exists = true;
+  bde.flags = rgw_bucket_dir_entry::FLAG_VER;
+
+  /* check delete marker */
+  int tfd = ::openat(vfd, entry.c_str(), O_RDONLY | O_NOFOLLOW);
+  if (tfd >= 0) {
+    char buf[8];
+    std::string dm_xattr = xattr_strategy->disk_name(RGW_NSFS_ATTR_DELETE_MARKER);
+    ssize_t xlen = nsfs::fgetxattr(tfd, dm_xattr.c_str(), buf,
+                                   sizeof(buf));
+    if (xlen > 0) {
+      bde.flags |= rgw_bucket_dir_entry::FLAG_DELETE_MARKER;
+      /* FLAG_CURRENT for orphaned DMs (no top-level file) is
+       * resolved by a fixup pass over LMDB after fill_cache
+       * completes — see bucket_cache.h fixup_current_flags() */
+    }
+
+    Attrs attrs;
+    (void) get_x_attrs(y, dpp, tfd, attrs, entry, xattr_strategy,
+			      xattr_fallback);
+
+    ACLOwner acl_owner;
+    set_dir_entry_owner(bde,
+                        xattr_strategy->object_owner(attrs, acl_owner),
+                        acl_owner, bucket_owner);
+
+    bufferlist etag_bl;
+    if (rgw::sal::get_attr(attrs, RGW_ATTR_ETAG, etag_bl)) {
+      bde.meta.etag = etag_bl.to_str();
+    }
+
+    /* Set here, with the other attribute-derived fields,
+     * because `attrs` does not outlive this block.  A version
+     * entry we could not open keeps the default below. */
+    bde.meta.storage_class = listed_storage_class(attrs);
+
+    ::close(tfd);
+  }
+
+  bde.meta.category = RGWObjCategory::Main;
+  bde.meta.size = vstx.stx_size;
+  bde.meta.accounted_size = vstx.stx_size;
+  bde.meta.mtime = from_statx_timestamp(vstx.stx_mtime);
+  if (bde.meta.storage_class.empty()) {
+    bde.meta.storage_class = RGW_STORAGE_CLASS_STANDARD;
+  }
+
+  if (bde.meta.etag.empty()) {
+    bde.meta.etag = synthesize_etag(vstx);
+  }
+  return true;
+}
+
+/* Where a listing answered from the tree is, across its directories. */
+struct DirectWalk {
+  const fu2::unique_function<bool(const rgw_bucket_dir_entry&) const>& each;
+  file::listing::Filling& f;
+  size_t expect;		/* rows the caller is likely to take, or 0 */
+  std::string* skip_to;
+  /* the next row's index name is this or after it, or after it only */
+  std::string pos;
+  bool after{false};
+  /* a listing of versions, in a bucket which has them:  and where it goes
+   * on inside a name, the cache's key of a row, or after that row */
+  bool versions{false};
+  std::string resume{};
+  bool resume_after{false};
+  size_t seen{0};
+
+  bool wants(const std::string& key) const {
+    return after ? (key > pos) : (key >= pos);
+  }
+  /* false where the listing wants no more */
+  bool emit(const rgw_bucket_dir_entry& bde) {
+    pos = bde.key.name;
+    after = true;
+    ++seen;
+    if (!each(bde)) {
+      return false;
+    }
+    if (skip_to && !skip_to->empty()) {
+      pos = std::exchange(*skip_to, {});
+      after = false;
+    }
+    return true;
+  }
+};
+
+/* A file's name in a directory, as list_direct_versions() takes it. */
+struct DirectName {
+  std::string key;		/* index name */
+  std::string leaf;
+  /* a directory's object, whose current row is the caller's to make */
+  bool made{false};
+  std::optional<rgw_bucket_dir_entry> current{};
+};
+
+/* The entries of the open directory `fd`'s .versions/. */
+static int read_version_names(int fd, file::listing::DirNames& out)
+{
+  const int vfd = ::openat(fd, HIDDEN_VERSIONS_PATH.c_str(),
+			   O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+  if (vfd < 0) {
+    /* the fill lists none where it cannot open it */
+    return 0;
+  }
+  DIR* d = ::fdopendir(vfd);
+  if (!d) {
+    const int err = errno;
+    ::close(vfd);
+    return -err;
+  }
+  auto close_d = make_scope_guard([d] { ::closedir(d); });
+  for (;;) {
+    errno = 0;
+    struct dirent* de = ::readdir(d);
+    if (!de) {
+      return -errno;
+    }
+    const std::string_view entry{de->d_name};
+    if (const auto leaf_len = version_entry_leaf(entry)) {
+      out.add_version(entry, *leaf_len);
+    }
+  }
+}
+
+/* The names a listing looks at in the open directory `fd`, sorted. */
+static int read_dir_names(int fd, const ReservedNames& rn,
+			  file::listing::DirNames& out)
+{
+  /* its own open, not a dup:  a dup shares the offset */
+  const int dfd = ::openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) {
+    return -errno;
+  }
+  DIR* d = ::fdopendir(dfd);
+  if (!d) {
+    const int err = errno;
+    ::close(dfd);
+    return -err;
+  }
+  auto close_d = make_scope_guard([d] { ::closedir(d); });
+  for (;;) {
+    errno = 0;
+    struct dirent* de = ::readdir(d);
+    if (!de) {
+      if (errno) {
+	return -errno;
+      }
+      break;
+    }
+    const std::string_view name{de->d_name};
+    /* the directory object's sentinel among the reserved:  its row is the
+     * directory's (Directory::list_direct()) */
+    if ((name == ".") || (name == "..") || is_reserved_name(name, rn)) {
+      continue;
+    }
+    unsigned type = de->d_type;
+    if (type == DT_UNKNOWN) {
+      struct statx stx;
+      if (nsfs::statx(dfd, de->d_name, AT_SYMLINK_NOFOLLOW, STATX_TYPE,
+		      &stx) < 0) {
+	continue;
+      }
+      type = S_ISDIR(stx.stx_mode) ? DT_DIR
+	: S_ISREG(stx.stx_mode) ? DT_REG : DT_UNKNOWN;
+    }
+    if ((type == DT_DIR) || (type == DT_REG)) {
+      out.add(name, type == DT_DIR);
+    }
+  }
+  return 0;
+}
+
+int Directory::list_direct_versions(const DoutPrefixProvider* dpp,
+				    optional_yield y, DirectWalk& w,
+				    uint32_t flags,
+				    const ACLOwner& bucket_owner,
+				    const std::string& path_prefix,
+				    const file::listing::DirNames& names,
+				    std::vector<DirectName>& chunk)
+{
+  static constexpr size_t MAX_ROWS = 1024;
+  const size_t limit = (w.expect > w.seen)
+    ? std::min(w.expect - w.seen, MAX_ROWS) : 64;
+  const auto row_key = [](const std::string& name, const std::string& id) {
+    return fmt::format("{}{}{}", name, '\0', id);
+  };
+  const auto cmp = [](const std::string& a, const std::string& b) {
+    const MDB_val va{a.size(), const_cast<char*>(a.data())};
+    const MDB_val vb{b.size(), const_cast<char*>(b.data())};
+    return nsfs_lmdb_cmp(&va, &vb);
+  };
+  const auto id_less = [](const std::string& a, const std::string& b) {
+    return version_order(a, b) < 0;
+  };
+
+  /* what is read, each on any thread:  a name's file, then its versions */
+  struct Unit {
+    const DirectName* name;
+    std::string id;		/* empty:  the file */
+    FillBuilt built{};
+  };
+  struct Group {
+    size_t first, end;		/* its units */
+    std::vector<std::string> ids;	/* all, where not all are read */
+    bool cut{false};		/* more follow the last one read */
+  };
+  std::vector<Unit> units;
+  std::vector<Group> groups;
+  bool any_versions = false;
+  for (const auto& c : chunk) {
+    if (units.size() >= limit) {
+      break;
+    }
+    auto ids = names.versions_of(c.leaf);
+    if (auto more = w.f.changed_versions(c.key); !more.empty()) {
+      ids.insert(ids.end(), more.begin(), more.end());
+      std::sort(ids.begin(), ids.end(), id_less);
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    }
+    Group g{units.size(), 0};
+    units.push_back({&c, {}});
+    size_t from = 0;
+    if (w.resume.starts_with(row_key(c.key, {}))) {
+      from = std::lower_bound(ids.begin(), ids.end(),
+			      w.resume.substr(c.key.size() + 1), id_less) -
+	ids.begin();
+    }
+    const size_t to = std::min(ids.size(), from + limit);
+    for (size_t i = from; i < to; ++i) {
+      units.push_back({&c, ids[i]});
+    }
+    any_versions |= (to > from);
+    g.end = units.size();
+    g.cut = (to < ids.size());
+    if (g.cut || (from > 0)) {
+      g.ids = std::move(ids);
+    }
+    groups.push_back(std::move(g));
+  }
+
+  /* opened here, once:  the threads only use it */
+  int vfd = -1;
+  if (any_versions) {
+    vfd = ::openat(get_fd(), HIDDEN_VERSIONS_PATH.c_str(),
+		   O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+  }
+  auto close_v = make_scope_guard([vfd] {
+    if (vfd >= 0) {
+      ::close(vfd);
+    }
+  });
+  const auto version = [&](const DirectName& n, const std::string& id,
+			   rgw_bucket_dir_entry& bde) {
+    return (vfd >= 0) &&
+      version_row(dpp, null_yield, vfd, fmt::format("{}_{}", n.leaf, id),
+		  n.leaf.size(), bucket_owner, path_prefix, bde);
+  };
+  const auto one = [&](size_t i) {
+    Unit& u = units[i];
+    try {
+      if (!u.id.empty()) {
+	if (version(*u.name, u.id, u.built.bde)) {
+	  u.built.kind = FillBuilt::Kind::entry;
+	}
+      } else if (!u.name->made) {
+	fill_build(dpp, u.name->leaf, flags, bucket_owner, path_prefix, false,
+		   u.built);
+      } else if (u.name->current) {
+	u.built.bde = *u.name->current;
+	u.built.kind = FillBuilt::Kind::entry;
+      }
+    } catch (const std::exception&) {
+      u.built.kind = FillBuilt::Kind::error;
+      u.built.ret = -EIO;
+    }
+  };
+  FillPool& pool = fill_pool();
+  if ((pool.size() > 0) && !nsfs::thread_impersonating()) {
+    pooled_for_each(pool, units.size(), 8, one);
+  } else {
+    for (size_t i = 0; i < units.size(); ++i) {
+      one(i);
+    }
+  }
+
+  for (const auto& g : groups) {
+    const DirectName& n = *units[g.first].name;
+    if (!w.wants(n.key)) {
+      continue;		/* passed over */
+    }
+    std::vector<std::pair<std::string, rgw_bucket_dir_entry>> rows;
+    const bool current =
+      (units[g.first].built.kind == FillBuilt::Kind::entry);
+    for (size_t i = g.first; i < g.end; ++i) {
+      auto& b = units[i].built;
+      if (b.kind == FillBuilt::Kind::error) {
+	return b.ret;
+      }
+      if (b.kind != FillBuilt::Kind::entry) {
+	continue;	/* gone, or no file now */
+      }
+      std::string k = row_key(b.bde.key.name, b.bde.key.instance);
+      /* moved here while this read:  under both names, once */
+      if ((i > g.first) && current && (rows.front().first == k)) {
+	continue;
+      }
+      rows.emplace_back(std::move(k), std::move(b.bde));
+    }
+
+    /* with no file, the newest delete marker is the current version, as
+     * the cache's fill has it */
+    if (!current) {
+      std::string newest;
+      if (g.ids.empty()) {
+	for (const auto& [k, bde] : rows) {
+	  if (bde.flags & rgw_bucket_dir_entry::FLAG_DELETE_MARKER) {
+	    newest = std::max(newest, bde.key.instance);
+	  }
+	}
+      } else {
+	auto ids = g.ids;
+	std::sort(ids.begin(), ids.end(), std::greater<>{});
+	for (const auto& id : ids) {
+	  rgw_bucket_dir_entry bde{};
+	  if (version(n, id, bde) &&
+	      (bde.flags & rgw_bucket_dir_entry::FLAG_DELETE_MARKER)) {
+	    newest = id;
+	    break;
+	  }
+	}
+      }
+      for (auto& [k, bde] : rows) {
+	if (!newest.empty() && (bde.key.instance == newest)) {
+	  bde.flags |= rgw_bucket_dir_entry::FLAG_CURRENT;
+	}
+      }
+    }
+
+    std::sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
+      return cmp(a.first, b.first) < 0;
+    });
+    const bool resumes = w.resume.starts_with(row_key(n.key, {}));
+    const std::string last = g.cut
+      ? row_key(n.key, units[g.end - 1].id) : std::string{};
+    bool skipped = false;
+    for (const auto& [k, bde] : rows) {
+      if (resumes) {
+	const int c = cmp(k, w.resume);
+	if ((c < 0) || ((c == 0) && w.resume_after)) {
+	  continue;
+	}
+      }
+      if (g.cut && (cmp(k, last) > 0)) {
+	break;		/* the file's, among the versions not read yet */
+      }
+      if (!w.emit(bde)) {
+	return 1;
+      }
+      if (w.pos != n.key) {
+	skipped = true;
+	break;
+      }
+    }
+    if (skipped) {
+      continue;
+    }
+    w.pos = n.key;
+    w.after = !g.cut;
+    if (g.cut) {
+      w.resume = last;
+      w.resume_after = true;
+      return 0;
+    }
+  }
+  return 0;
+}
+
+int Directory::list_direct(const DoutPrefixProvider* dpp, optional_yield y,
+			   DirectWalk& w, uint32_t flags,
+			   const ACLOwner& bucket_owner,
+			   const std::string& path_prefix)
+{
+  using file::listing::DirNames;
+  /* a page reads a directory of fewer names again */
+  static constexpr size_t KEEP_NAMES = 4096;
+  static constexpr size_t MAX_CHUNK = 1024;
+
+  int ret = open(dpp);
+  if (ret < 0) {
+    return ret;
+  }
+  const std::string dir_key = path_prefix.empty() ? std::string{}
+    : index_name(path_prefix);
+
+  std::shared_ptr<const DirNames> names;
+  const auto load_names = [&]() -> int {
+    if (names) {
+      return 0;
+    }
+    const std::string kept = w.versions
+      ? path_prefix + '\0' : path_prefix;
+    uint64_t gen;
+    {
+      std::lock_guard l{w.f.m};
+      if (auto it = w.f.dirs.find(kept); it != w.f.dirs.end()) {
+	names = it->second;
+	return 0;
+      }
+      gen = w.f.dirs_gen;
+    }
+    auto n = std::make_shared<DirNames>();
+    int r = read_dir_names(get_fd(), reserved_or_none(reserved_names), *n);
+    if ((r == 0) && w.versions) {
+      r = read_version_names(get_fd(), *n);
+    }
+    if (r < 0) {
+      return r;
+    }
+    if (w.versions) {
+      n->sort_versions(version_order, [this](std::string_view leaf) {
+	return !path_strategy->names_directory_object(std::string{leaf});
+      });
+    } else {
+      n->sort();
+    }
+    names = n;
+    std::lock_guard l{w.f.m};
+    if ((names->entries() >= KEEP_NAMES) && !w.f.done &&
+	(w.f.dirs_gen == gen)) {
+      w.f.dirs.try_emplace(kept, names);
+    }
+    return 0;
+  };
+
+  /* the directory's own object, which sorts before all it holds:  as
+   * fill_one() makes it, of the marked directory or of the sentinel */
+  if (!path_prefix.empty() && w.wants(dir_key)) {
+    std::vector<rgw_bucket_dir_entry> rows;
+    PathStrategy::DirectoryObject dobj{};
+    if (directory_object(dpp, dobj)) {
+      NooBaaDirectoryObject dent(path_strategy->folder_object_name(), this,
+				 dobj, ctx);
+      rgw_bucket_dir_entry bde{};
+      ret = dent.stat(dpp);
+      if (ret == 0) {
+	ret = dent.make_dir_entry(dpp, y,
+				  path_strategy->key_from_name(path_prefix),
+				  flags, bucket_owner, bde);
+      }
+      if (ret < 0) {
+	ldpp_dout_fmt(dpp, 1, "nsfs: not listing the directory object {}:  {}",
+		      path_prefix, cpp_strerror(-ret));
+      } else {
+	rows.push_back(std::move(bde));
+      }
+    } else {
+      fill_cache_cb_t cb = [&rows](const DoutPrefixProvider*,
+				   rgw_bucket_dir_entry& bde) {
+	rows.push_back(bde);
+	return 0;
+      };
+      ret = fill_one(dpp, y, path_strategy->folder_object_name().c_str(), cb,
+		     flags, bucket_owner, path_prefix, nullptr);
+      if (ret < 0) {
+	return ret;
+      }
+    }
+    if (w.versions) {
+      ret = load_names();
+      if (ret < 0) {
+	return ret;
+      }
+      std::vector<DirectName> dobj_name(1);
+      dobj_name[0] = {dir_key, path_strategy->folder_object_name(), true};
+      if (!rows.empty()) {
+	dobj_name[0].current = std::move(rows.front());
+      }
+      while (w.wants(dir_key)) {
+	ret = list_direct_versions(dpp, y, w, flags, bucket_owner, path_prefix,
+				   *names, dobj_name);
+	if (ret != 0) {
+	  return ret;
+	}
+      }
+    } else {
+      for (const auto& bde : rows) {
+	if (!w.emit(bde)) {
+	  return 1;
+	}
+      }
+    }
+  }
+
+  ret = load_names();
+  if (ret < 0) {
+    return ret;
+  }
+
+  const auto key_of = [&](std::string_view child) {
+    return index_name(fmt::format("{}{}", path_prefix, child));
+  };
+  struct Child {
+    std::string key;	/* index name, a directory's with its '/' */
+    std::string name;	/* in this directory, without */
+    bool dir;
+  };
+
+  /* The files next in order, up to `n` and to the first directory;  or
+   * that directory, where it is next. */
+  const auto gather = [&](size_t n, std::vector<Child>& out) {
+    /* the first name at or after the position, or the directory it is in */
+    size_t lo = 0, hi = names->size();
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo) / 2;
+      if (w.wants(key_of((*names)[mid]))) {
+	hi = mid;
+      } else {
+	lo = mid + 1;
+      }
+    }
+    if (lo > 0) {
+      const std::string k = key_of((*names)[lo - 1]);
+      if ((k.back() == '/') && w.pos.starts_with(k)) {
+	--lo;
+      }
+    }
+    /* and what RGW wrote here since the names were read */
+    const auto changed_child = [&](std::string from, bool after)
+      -> std::optional<Child> {
+      if (from <= dir_key) {
+	from = dir_key;
+	after = !dir_key.empty();
+      }
+      auto c = w.f.next_changed(from, after);
+      if (!c || !c->starts_with(dir_key)) {
+	return std::nullopt;
+      }
+      const auto slash = c->find('/', dir_key.size());
+      const bool dir = (slash != std::string::npos);
+      Child ch{dir ? c->substr(0, slash + 1) : *c, {}, dir};
+      std::string fname, ns;
+      rgw_obj_key::parse_index_key(ch.key, &fname, &ns);
+      ch.name = fname.substr(std::min(path_prefix.size(), fname.size()));
+      if (dir && !ch.name.empty()) {
+	ch.name.pop_back();
+      }
+      return ch;
+    };
+    auto changed = changed_child(w.pos, w.after);
+    while (out.size() < n) {
+      std::optional<Child> next;
+      if (lo < names->size()) {
+	std::string_view v = (*names)[lo];
+	const bool dir = v.ends_with('/');
+	next = Child{key_of(v), std::string{v.substr(0, v.size() - dir)}, dir};
+      }
+      if (changed && (!next || (changed->key <= next->key))) {
+	if (next && (changed->key == next->key)) {
+	  ++lo;
+	}
+	next = changed;
+	changed = next->dir
+	  ? changed_child(file::listing::past_prefix(next->key), false)
+	  : changed_child(next->key, true);
+      } else if (next) {
+	++lo;
+      } else {
+	return;
+      }
+      if (next->name.empty()) {
+	continue;
+      }
+      if (next->dir) {
+	if (out.empty()) {
+	  out.push_back(std::move(*next));
+	}
+	return;
+      }
+      out.push_back(std::move(*next));
+    }
+  };
+
+  FillPool& pool = fill_pool();
+  for (;;) {
+    std::vector<Child> chunk;
+    gather((w.expect > w.seen) ? std::min(w.expect - w.seen, MAX_CHUNK) : 64,
+	   chunk);
+    if (chunk.empty()) {
+      return 0;
+    }
+
+    if (chunk.front().dir) {
+      const Child& c = chunk.front();
+      std::unique_ptr<FSEnt> ent;
+      ret = get_ent(dpp, y, c.name, std::string(), ent);
+      if (ret == 0) {
+	if (ent->get_type() == ObjectType::DIRECTORY) {
+	  ret = static_cast<Directory*>(ent.get())->list_direct(
+	    dpp, y, w, flags, bucket_owner,
+	    fmt::format("{}{}/", path_prefix, c.name));
+	} else {
+	  ldpp_dout_fmt(dpp, 10, "nsfs: listing skips {}, a directory when "
+				 "read", c.key);
+	}
+      }
+      if ((ret < 0) && (ret != -ENOENT) && (ret != -EINVAL)) {
+	return ret;
+      }
+      if (ret > 0) {
+	return ret;
+      }
+      std::string past = file::listing::past_prefix(c.key);
+      if (w.pos < past) {
+	w.pos = std::move(past);
+	w.after = false;
+      }
+      continue;
+    }
+
+    if (w.versions) {
+      std::vector<DirectName> files;
+      files.reserve(chunk.size());
+      for (auto& c : chunk) {
+	files.push_back({std::move(c.key), std::move(c.name)});
+      }
+      ret = list_direct_versions(dpp, y, w, flags, bucket_owner, path_prefix,
+				 *names, files);
+      if (ret != 0) {
+	return ret;
+      }
+      continue;
+    }
+
+    std::vector<FillBuilt> built(chunk.size());
+    const auto one = [&](size_t i) {
+      try {
+	fill_build(dpp, chunk[i].name, flags, bucket_owner, path_prefix,
+		   false, built[i]);
+      } catch (const std::exception&) {
+	built[i].kind = FillBuilt::Kind::error;
+	built[i].ret = -EIO;
+      }
+    };
+    if ((pool.size() > 0) && !nsfs::thread_impersonating()) {
+      pooled_for_each(pool, chunk.size(), 8, one);
+    } else {
+      for (size_t i = 0; i < chunk.size(); ++i) {
+	one(i);
+      }
+    }
+    for (size_t i = 0; i < chunk.size(); ++i) {
+      if (!w.wants(chunk[i].key)) {
+	continue;	/* passed over */
+      }
+      if (built[i].kind == FillBuilt::Kind::error) {
+	return built[i].ret;
+      }
+      if (built[i].kind != FillBuilt::Kind::entry) {
+	/* gone, or no file now */
+	w.pos = chunk[i].key;
+	w.after = true;
+	continue;
+      }
+      if (!w.emit(built[i].bde)) {
+	return 1;
+      }
+    }
+  }
+}
+
 int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
                           fill_cache_cb_t &cb, uint32_t flags,
                           const ACLOwner& bucket_owner,
@@ -5272,102 +6000,15 @@ int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
           /* no dot filter:  the parse below rejects ".", ".." and
            * .lock, and filtering on the dot would hide the versions of
            * an object whose own name begins with one */
-          std::string vname(de->d_name);
-          /* parse "key_version_id" — find the last '_mtime-' or '_null' */
-          std::string obj_name;
-          std::string ver_id;
-          auto null_pos = vname.rfind("_null");
-          if (null_pos != std::string::npos &&
-              null_pos + 5 == vname.size()) {
-            obj_name = vname.substr(0, null_pos);
-            ver_id = NULL_VERSION_ID;
-          } else {
-            auto mtime_pos = vname.rfind("_mtime-");
-            if (mtime_pos != std::string::npos) {
-              obj_name = vname.substr(0, mtime_pos);
-              ver_id = vname.substr(mtime_pos + 1);
-            } else {
-              continue;
-            }
-          }
-
-          struct statx vstx;
-          if (nsfs::statx(vfd, de->d_name, AT_SYMLINK_NOFOLLOW,
-                    STATX_ALL, &vstx) < 0) {
+          const std::string vname(de->d_name);
+          const auto leaf_len = version_entry_leaf(vname);
+          if (!leaf_len) {
             continue;
           }
-
-          /* a directory object's versions are its sentinel's, and list
-           * under the directory's key, as its current entry does above;
-           * the root's are the root object's, which is never listed */
-          std::string full_key = path_prefix + obj_name;
-          if (path_strategy->names_directory_object(obj_name)) {
-            if (path_prefix.empty()) {
-              continue;
-            }
-            full_key = path_prefix;
-          }
-
           rgw_bucket_dir_entry bde{};
-          /* obj_name came off a file name, so it has to go back through
-           * the path strategy to become a key -- every other path fills
-           * bde.key from get_index_key(), and a cache entry keyed the
-           * other way is one the removal path cannot find.  The two
-           * agreed only while both doubled a leading underscore. */
-          rgw_obj_key vkey = path_strategy->key_from_name(full_key);
-          vkey.get_index_key(&bde.key);
-          bde.key.instance = ver_id;
-          bde.ver.pool = 1;
-          bde.ver.epoch = 1;
-          bde.exists = true;
-          bde.flags = rgw_bucket_dir_entry::FLAG_VER;
-
-          /* check delete marker */
-          int tfd = ::openat(vfd, de->d_name, O_RDONLY | O_NOFOLLOW);
-          if (tfd >= 0) {
-            char buf[8];
-            std::string dm_xattr = xattr_strategy->disk_name(RGW_NSFS_ATTR_DELETE_MARKER);
-            ssize_t xlen = nsfs::fgetxattr(tfd, dm_xattr.c_str(), buf,
-                                           sizeof(buf));
-            if (xlen > 0) {
-              bde.flags |= rgw_bucket_dir_entry::FLAG_DELETE_MARKER;
-              /* FLAG_CURRENT for orphaned DMs (no top-level file) is
-               * resolved by a fixup pass over LMDB after fill_cache
-               * completes — see bucket_cache.h fixup_current_flags() */
-            }
-
-            Attrs attrs;
-            ret = get_x_attrs(y, dpp, tfd, attrs, vname, xattr_strategy,
-			      xattr_fallback);
-
-            ACLOwner acl_owner;
-            set_dir_entry_owner(bde,
-                                xattr_strategy->object_owner(attrs, acl_owner),
-                                acl_owner, bucket_owner);
-
-            bufferlist etag_bl;
-            if (rgw::sal::get_attr(attrs, RGW_ATTR_ETAG, etag_bl)) {
-              bde.meta.etag = etag_bl.to_str();
-            }
-
-            /* Set here, with the other attribute-derived fields,
-             * because `attrs` does not outlive this block.  A version
-             * entry we could not open keeps the default below. */
-            bde.meta.storage_class = listed_storage_class(attrs);
-
-            ::close(tfd);
-          }
-
-          bde.meta.category = RGWObjCategory::Main;
-          bde.meta.size = vstx.stx_size;
-          bde.meta.accounted_size = vstx.stx_size;
-          bde.meta.mtime = from_statx_timestamp(vstx.stx_mtime);
-          if (bde.meta.storage_class.empty()) {
-            bde.meta.storage_class = RGW_STORAGE_CLASS_STANDARD;
-          }
-
-          if (bde.meta.etag.empty()) {
-            bde.meta.etag = synthesize_etag(vstx);
+          if (!version_row(dpp, y, vfd, vname, *leaf_len, bucket_owner,
+			   path_prefix, bde)) {
+            continue;
           }
 
           ret = cb(dpp, bde);
@@ -6322,6 +6963,10 @@ void NSFSDriver::finalize()
   delete lc;
   lc = nullptr;
 
+  /* the background fills use the fill threads, and the tree */
+  if (bucket_cache) {
+    bucket_cache->stop_fills();
+  }
   if (fill_pool_started) {
     nsfs::fill_pool().stop();
     fill_pool_started = false;
@@ -8423,6 +9068,61 @@ public:
     return std::chrono::seconds(std::max<int64_t>(s, 0));
   }
 
+  std::optional<std::chrono::milliseconds>
+  fill_wait(NSFSBucket* b) const override {
+    const auto ms = driver->ctx()->_conf.get_val<int64_t>(
+      "rgw_nsfs_listing_fill_wait");
+    if ((ms < 0) || b->get_ns()) {
+      return std::nullopt;
+    }
+    return std::chrono::milliseconds(ms);
+  }
+
+  std::unique_ptr<NSFSBucket> detach(NSFSBucket* b) override {
+    return std::make_unique<NSFSBucket>(*b);
+  }
+
+  int fill_detached(const DoutPrefixProvider* dpp, NSFSBucket* b,
+		    nsfs::fill_cache_cb_t& cb) override {
+    const int ret = bucket_fd(dpp, b);
+    if (ret < 0) {
+      return ret;
+    }
+    hold(dpp);
+    return b->fill_cache(dpp, null_yield, cb);
+  }
+
+  int list_direct(const DoutPrefixProvider* dpp, optional_yield y,
+		  NSFSBucket* b, file::listing::Filling& f,
+		  const std::string& marker,
+		  const fu2::unique_function<
+		    bool(const rgw_bucket_dir_entry&) const>& each_func,
+		  size_t expect, std::string* skip_to,
+		  bool versions) override {
+    int ret = bucket_fd(dpp, b);
+    if (ret < 0) {
+      return ret;
+    }
+    hold(dpp);
+    /* A marker with an instance is a row of a listing of versions.  Where
+     * a name has one row, the walk goes on after the name. */
+    const auto nul = marker.find('\0');
+    const bool versioned = b->get_info().versioned();
+    versions = versions && versioned;
+    nsfs::DirectWalk w{.each = each_func, .f = f, .expect = expect,
+		       .skip_to = skip_to, .pos = marker.substr(0, nul),
+		       .after = (nul != std::string::npos) && !versions,
+		       .versions = versions};
+    if (versions && (nul != std::string::npos)) {
+      w.resume = marker;
+    }
+    ret = b->get_dir()->list_direct(dpp, y, w,
+				    versioned ? nsfs::FSEnt::FLAG_LIST_VERSIONS
+				    : nsfs::FSEnt::FLAG_NONE,
+				    b->default_object_owner(dpp, y), "");
+    return std::min(ret, 0);
+  }
+
   int fill(const DoutPrefixProvider* dpp, optional_yield y, NSFSBucket* b,
 	   nsfs::fill_cache_cb_t& cb,
 	   file::listing::FillRecorder& rec) override {
@@ -8950,7 +9650,8 @@ if (max <= 0) {
           return false;
         }
         return true;
-    }, size_t(max) + 1 /* and the marker's */, &skip_to);
+    }, size_t(max) + 1 /* and the marker's */, &skip_to,
+    params.list_versions);
 
   if (ret < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: could not list bucket {}: {}", get_name(),

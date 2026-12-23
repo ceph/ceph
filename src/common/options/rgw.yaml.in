@@ -5301,6 +5301,23 @@ options:
   - rgw
   see_also:
   - rgw_nsfs_listing_revalidate
+- name: rgw_nsfs_listing_fill_wait
+  type: int
+  level: advanced
+  desc: Milliseconds a listing waits for its bucket's listing cache to be filled
+  long_desc: The listing cache of a bucket is filled in the background, by the
+    first listing that finds it empty.  A listing waits for the fill until it
+    has run this long, and from then until the fill is done is answered from
+    the bucket's directories, reading the files of its own page only.  -1 makes
+    the listing wait for the whole fill, as does rgw_nsfs_listing_revalidate
+    whatever this says.
+  default: 500
+  min: -1
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_fill_threads
+  - rgw_nsfs_listing_revalidate
 - name: rgw_nsfs_read_fadvise
   type: int
   level: advanced
