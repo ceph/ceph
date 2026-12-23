@@ -106,21 +106,34 @@ public:
     DEBUGT("start demote {} buckets", t, pending_buckets.size());
     std::size_t demoted_size = 0;
     std::size_t evicted_size = 0;
+    std::size_t skipped_size = 0;
+    // The first region with something to do decides for the whole transaction,
+    // the rest is left to the next ones.
+    using demote_kind_t = ExtentCallbackInterface::demote_kind_t;
+    auto kind = demote_kind_t::ANY;
     for (auto &bucket : pending_buckets) {
       TRACET("start demote {}", t, bucket);
       auto res = co_await ecb->demote_region(
 	t,
 	bucket,
-	demote_size_per_cycle - demoted_size - evicted_size);
+	demote_size_per_cycle - demoted_size - evicted_size - skipped_size,
+	kind);
+      assert(res.demoted_size == 0 || res.evicted_size == 0);
+      if (res.demoted_size != 0) {
+	kind = demote_kind_t::DEMOTE;
+      } else if (res.evicted_size != 0) {
+	kind = demote_kind_t::EVICT;
+      }
 
-      TRACET("demote_size: {}, evicted_size: {}, complete: {}",
-	     t, res.demoted_size, res.evicted_size, res.complete);
+      TRACET("demote_size: {}, evicted_size: {}, skipped_size: {}, complete: {}",
+	     t, res.demoted_size, res.evicted_size, res.skipped_size, res.complete);
       demoted_size += res.demoted_size;
       evicted_size += res.evicted_size;
+      skipped_size += res.skipped_size;
       if (res.complete) {
 	completed_buckets.push_back(bucket);
       }
-      if (demoted_size + evicted_size >= demote_size_per_cycle) {
+      if (demoted_size + evicted_size + skipped_size >= demote_size_per_cycle) {
 	break;
       }
     }
@@ -137,7 +150,7 @@ public:
     }
     auto old_count = pending_buckets_target;
     if (demoted_size != 0 && !completed_buckets.empty()) {
-      auto demote_ratio = (double)(demoted_size + evicted_size) /
+      auto demote_ratio = (double)(demoted_size + evicted_size + skipped_size) /
 	  (double)completed_buckets.size();
       assert(!std::isnan(demote_ratio));
       pending_buckets_target = (demote_size_per_cycle / demote_ratio) + 1;

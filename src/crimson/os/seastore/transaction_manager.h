@@ -1117,12 +1117,14 @@ public:
     Transaction &t,
     paddr_t paddr) final;
 
+  using ExtentCallbackInterface::demote_kind_t;
   using ExtentCallbackInterface::demote_region_res_t;
   using ExtentCallbackInterface::demote_region_ret;
   demote_region_ret demote_region(
     Transaction &t,
     laddr_t start,
-    std::size_t max_proceed_size) final;
+    std::size_t max_proceed_size,
+    demote_kind_t kind) final;
 
   maybe_remove_shadow_ret maybe_remove_shadow(
     Transaction &t,

@@ -1740,7 +1740,8 @@ TransactionManager::demote_region_ret
 TransactionManager::demote_region(
   Transaction &t,
   laddr_t start,
-  loffset_t max_proceed_size)
+  std::size_t max_proceed_size,
+  demote_kind_t kind)
 {
   LOG_PREFIX(TransactionManager::demote_region);
   auto prefix = start.get_object_prefix();
@@ -1757,16 +1758,16 @@ TransactionManager::demote_region(
     }),
     demote_region_iertr::pass_further{},
     crimson::ct_error::assert_all("unexpected enoent"));
-  demote_region_res_t ret{0, 0, false};
+  demote_region_res_t ret;
   if (!cursor) {
     ret.complete = true;
     co_return ret;
   }
   auto it = co_await resolve_cursor_to_mapping(t, std::move(cursor));
   std::vector<CachedExtentRef> extents;
-  while ((ret.demoted_size + ret.evicted_size) < max_proceed_size) {
+  while (ret.get_total_size() < max_proceed_size) {
     if (it.is_end() || it.get_key().get_object_prefix() != prefix) {
-      ret.complete = true;
+      ret.complete = (ret.skipped_size == 0);
       break;
     }
     if (it.is_indirect()) {
@@ -1774,6 +1775,12 @@ TransactionManager::demote_region(
       continue;
     }
     if (it.has_shadow_val()) {
+      if (kind == demote_kind_t::EVICT) {
+        DEBUGT("leave shadow to another transaction {}", t, it);
+        ret.skipped_size += it.get_length();
+        it = co_await it.next();
+        continue;
+      }
       DEBUGT("demote shadow {}", t, it);
       auto extent = co_await relocate_shadow_extent(t, it);
       if (!extent) {
@@ -1781,6 +1788,7 @@ TransactionManager::demote_region(
         it = co_await it.next();
         continue;
       }
+      kind = demote_kind_t::DEMOTE;
       ret.demoted_size += extent->get_length();
       auto cursor = co_await lba_manager->demote_extent(
         t, *it.direct_cursor, *extent);
@@ -1788,7 +1796,14 @@ TransactionManager::demote_region(
       it = co_await nit.next();
     } else if (!it.is_indirect() && !it.is_zero_reserved() &&
       !epm->is_cold_device(it.get_val().get_device_id())) {
+      if (kind == demote_kind_t::DEMOTE) {
+        DEBUGT("leave hot to another transaction {}", t, it);
+        ret.skipped_size += it.get_length();
+        it = co_await it.next();
+        continue;
+      }
       DEBUGT("demote hot {}", t, it);
+      kind = demote_kind_t::EVICT;
       auto extent = co_await read_cursor_by_type(
         t, it.direct_cursor, it.get_extent_type());
       ret.evicted_size += extent->get_length();

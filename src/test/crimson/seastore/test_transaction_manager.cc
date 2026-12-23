@@ -960,6 +960,7 @@ struct transaction_manager_test_t :
     expect_promoted(addr);
   }
 
+  using demote_kind_t = TransactionManager::demote_kind_t;
   using demote_region_res_t = TransactionManager::demote_region_res_t;
 
   // Moves extents of the object at addr to the cold tier in one transaction,
@@ -975,7 +976,8 @@ struct transaction_manager_test_t :
 	trans,
 	// the root meta block has the same prefix as the first object
 	std::max(addr.get_object_prefix(), get_laddr_hint(0)),
-	std::numeric_limits<std::size_t>::max()
+	std::numeric_limits<std::size_t>::max(),
+	demote_kind_t::ANY
       ).si_then([this, &trans, &ret](auto res) {
 	ret = res;
 	return tm->submit_transaction_direct(trans);
@@ -3782,6 +3784,54 @@ TEST_P(tm_multi_tier_device_test_t, move_promoted_extent)
     replay();
     check();
     enable_max_extent_size();
+  });
+}
+
+// An object has a promoted extent, and another one that is split when it is
+// rewritten to the cold tier.
+TEST_P(tm_multi_tier_device_test_t, demote_and_split_extent)
+{
+  run_async([this] {
+    constexpr extent_len_t PIECE_SIZE = 8192; // see enable_max_extent_size()
+    constexpr unsigned NUM_PIECES = 8;
+    constexpr extent_len_t SIZE = PIECE_SIZE * NUM_PIECES;
+
+    auto promoted = get_laddr_hint(0);
+    auto hot = get_laddr_hint(SIZE);
+    disable_max_extent_size();
+    {
+      auto t = create_transaction();
+      alloc_extent(t, promoted, SIZE);
+      submit_transaction(std::move(t));
+    }
+    demote_region(promoted);
+    promote_extent(promoted, SIZE);
+    alloc_extent_of_pieces(hot, PIECE_SIZE, NUM_PIECES);
+    enable_max_extent_size();
+
+    // it takes one transaction for each of them
+    auto bucket = epm->get_logical_bucket();
+    auto prefix = promoted.get_object_prefix();
+    unsigned rounds = 0;
+    while (bucket->is_cached(prefix)) {
+      ASSERT_LT(rounds, 5U);
+      bucket->demote().get();
+      ++rounds;
+    }
+    EXPECT_GE(rounds, 2U);
+
+    expect_split_into_pieces(hot, PIECE_SIZE, NUM_PIECES);
+    {
+      auto t = create_read_test_transaction();
+      expect_cold(t, promoted);
+      for (unsigned i = 0; i < NUM_PIECES; ++i) {
+	expect_cold(t, (hot + i * PIECE_SIZE).checked_to_laddr());
+      }
+    }
+    check();
+    check_backrefs();
+    replay();
+    check();
   });
 }
 
