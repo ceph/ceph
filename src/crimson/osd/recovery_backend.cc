@@ -329,20 +329,26 @@ RecoveryBackend::scan_for_backfill_replica(
     seastar::coroutine::lambda([FNAME, this, version_map]
     (const hobject_t& object) -> interruptible_future<> {
     DEBUGDPP("querying obj:{}", pg, object);
-    auto obc_manager = pg.obc_loader.get_obc_manager(
-      object, /* resolve_clone = */ false);
-
-    auto found = co_await pg.obc_loader.load_and_lock(
-      obc_manager, RWState::RWREAD
-    ).si_then([] {
-      return true;
-    }).handle_error_interruptible(
-      crimson::ct_error::enoent::handle([](auto) {
-	return false;
-      }),
-      crimson::ct_error::assert_all("{} {} error when loading obc",
-                                        std::cref(pg), FNAME)
-    );
+    // Only the version is needed, and a non-primary shard of an EC pool
+    // has nothing but OI_ATTR on its head objects: no obc can be loaded
+    // from that.
+    bool found = true;
+    auto bl = co_await interruptor::make_interruptible(
+      crimson::os::with_store<&crimson::os::FuturizedStore::Shard::get_attr>(
+	store,
+	coll,
+	ghobject_t{object, ghobject_t::NO_GEN, pg.get_pg_whoami().shard},
+	OI_ATTR,
+	0
+      ).handle_error(
+	crimson::ct_error::enoent::handle([&found](auto) {
+	  found = false;
+	  return ceph::bufferlist{};
+	}),
+	crimson::ct_error::enodata::handle([](auto) {
+	  return ceph::bufferlist{};
+	})
+      ));
     if (!found) {
       // if the object does not exist here, it must have been removed
       // between the collection_list_partial and here.  This can happen
@@ -350,18 +356,16 @@ RecoveryBackend::scan_for_backfill_replica(
       co_return;
     }
 
-    if (obc_manager.get_obc()->obs.exists) {
-      auto version = obc_manager.get_obc()->obs.oi.version;
-      version_map->emplace(object, version);
-      DEBUGDPP("found: {}  {}", pg,
-               object, version);
-      co_return;
-    } else {
-      // if the object does not exist here, it must have been removed
-      // between the collection_list_partial and here.  This can happen
-      // for the first item in the range, which is usually last_backfill.
-      co_return;
+    // An object whose info is not readable is reported with version 0, so
+    // that the primary replaces or removes it.
+    eversion_t version;
+    try {
+      version = object_info_t(bl).version;
+    } catch (const ceph::buffer::error& e) {
+      ERRORDPP("cannot decode the object info of {}: {}", pg, object, e.what());
     }
+    version_map->emplace(object, version);
+    DEBUGDPP("found: {}  {}", pg, object, version);
   }));
   ReplicaBackfillInterval bi;
   bi.begin = std::move(start);
