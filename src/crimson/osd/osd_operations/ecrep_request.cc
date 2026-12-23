@@ -154,7 +154,7 @@ ECRepRequest::with_write(
   ShardServices &shard_services, Ref<PG> pg,
   Ref<MOSDECSubOpWrite> m)
 {
-  // handle_rep_write_op() can wait for update_snap_map(). Hold the PG's
+  // handle_rep_write_op() can wait for the snap mapper. Hold the PG's
   // process stage until the sub-write is in the log, as RepRequest does,
   // so the sub-writes and MOSDPGUpdateLogMissing reach the log in the
   // order they arrive. Take the throttle after it, or it could reorder
