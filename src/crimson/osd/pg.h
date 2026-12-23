@@ -31,6 +31,7 @@
 #include "osd/purged_snaps.h"
 #include "crimson/osd/object_context.h"
 #include "osd/PeeringState.h"
+#include "osd/PGLogRollback.h"
 #include "osd/SnapMapper.h"
 #include "osd/DynamicPerfStats.h"
 
@@ -736,6 +737,56 @@ public:
   void remove_maybe_snapmapped_object(
     ceph::os::Transaction &t,
     const hobject_t &soid);
+  /// Reads the snap mapper, so call this in a seastar thread
+  void clear_object_snap_mapping(
+    ceph::os::Transaction &t,
+    const hobject_t &soid);
+
+  /// What the log entry rollback shared with the classic OSD needs from us
+  class LogRollback final : public PGLogRollback {
+    PG &pg;
+  public:
+    explicit LogRollback(PG &pg) : pg(pg) {}
+
+    uint64_t object_size_to_shard_size(
+      const uint64_t size, shard_id_t shard) const final;
+
+    // The mon does not enable omap on crimson's EC pools.
+    std::pair<gen_t, bool> omap_get_generation(const hobject_t&) final {
+      ceph_abort_msg("no omap on EC pools");
+    }
+    bool remove_ec_omap_journal_entry(
+      const hobject_t&, const ECOmapJournalEntry&) final {
+      ceph_abort_msg("no omap on EC pools");
+    }
+    void omap_trim_delete_from_journal(
+      const hobject_t&, const version_t) final {
+      ceph_abort_msg("no omap on EC pools");
+    }
+
+  protected:
+    DoutPrefixProvider *rollback_get_dpp() const final { return &pg; }
+    coll_t rollback_get_coll() const final;
+    pg_shard_t rollback_whoami() const final { return pg.pg_whoami; }
+    bool rollback_is_primary() const final { return pg.is_primary(); }
+    const pg_pool_t &rollback_get_pool() const final { return pg.get_pool(); }
+    epoch_t rollback_get_osdmap_epoch() const final {
+      return pg.get_osdmap_epoch();
+    }
+    uint64_t rollback_get_osd_features() const final;
+    bool rollback_object_exists(const ghobject_t&) const final {
+      // only for EC omap, see above; and it would have to wait for the store
+      ceph_abort_msg("no omap on EC pools");
+    }
+    void rollback_set_snap_mapping(
+      const hobject_t &hoid,
+      const std::set<snapid_t> &snaps,
+      ceph::os::Transaction *t) final;
+    void rollback_clear_snap_mapping(
+      const hobject_t &hoid,
+      ceph::os::Transaction *t) final;
+  };
+  LogRollback log_rollback{*this};
 
   struct PGLogEntryHandler : public PGLog::LogEntryHandler {
     PG *pg;
@@ -743,26 +794,35 @@ public:
     PGLogEntryHandler(PG *pg, ceph::os::Transaction *t) : pg(pg), t(t) {}
 
     // LogEntryHandler
-    void remove(const hobject_t &soid) override;
+    //
+    // rollback(), remove() and trim_after_remove() are only called while
+    // peering, in a seastar thread. The others are also called when a
+    // sub-write is logged, so they must not wait for the store.
+    void remove(const hobject_t &soid) override {
+      pg->log_rollback.remove(soid, t);
+    }
     void try_stash(const hobject_t &hoid, version_t v) override {
-      // TODO
+      pg->log_rollback.try_stash(hoid, v, t);
     }
     void rollback(const pg_log_entry_t &entry) override {
-      // TODO
+      ceph_assert(entry.can_rollback());
+      pg->log_rollback.rollback(entry, t);
     }
     void rollforward(const pg_log_entry_t &entry) override {
-      // TODO
+      pg->log_rollback.rollforward(entry, t);
     }
     void trim(const pg_log_entry_t &entry) override {
-      // TODO
+      pg->log_rollback.trim(entry, t);
     }
     void trim_after_remove(const pg_log_entry_t &entry) override {
-      // TODO
+      pg->log_rollback.trim_after_remove(entry, t);
     }
     void partial_write(pg_info_t *info,
                        eversion_t previous_version,
                        const pg_log_entry_t &entry
-      ) override;
+      ) override {
+      pg->log_rollback.partial_write(info, previous_version, entry);
+    }
   };
   PGLog::LogEntryHandlerRef get_log_handler(
     ceph::os::Transaction &t) final {
