@@ -144,8 +144,12 @@ class PerShardState {
     logger.info("PerShardState::{}", __func__);
     stopping = true;
 
-    // First throttler stop and then call registry stop
-    return throttler.stop().then([this, &logger] {
+    // The messengers are stopped, so the map that an operation waits for may
+    // never come.
+    return osdmap_gate.stop().then([this] {
+      // First throttler stop and then call registry stop
+      return throttler.stop();
+    }).then([this, &logger] {
       logger.debug("Throttler stopped for shard {}", seastar::this_shard_id());
       return registry.stop();
     });
@@ -895,6 +899,8 @@ public:
   FORWARD_TO_LOCAL_CONST(get_stored_osdmap_epochs)
 
   FORWARD(pg_created, pg_created, local_state.pg_map)
+  FORWARD(
+    pg_creation_canceled, pg_creation_canceled, local_state.pg_map)
 
   FORWARD_TO_OSD_SINGLETON_TARGET(
     snap_dump_reservations,

@@ -98,6 +98,8 @@ seastar::future<> OSDMapGate<OSDMapGateTypeV>::stop() {
     blocked_requests.second.promise.set_exception(
 	crimson::common::system_shutdown_exception());
   });
+  // got_map() may still follow
+  waiting_peering.clear();
   return seastar::now();
 }
 
