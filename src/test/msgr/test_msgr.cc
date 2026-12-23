@@ -2898,6 +2898,10 @@ int main(int argc, char **argv) {
   g_ceph_context->_conf.set_val("ms_die_on_bad_msg", "true");
   g_ceph_context->_conf.set_val("ms_die_on_old_message", "true");
   g_ceph_context->_conf.set_val("ms_max_backoff", "1");
+  // TestInterceptor pauses a connection by blocking its worker thread: with
+  // more workers than a test has connections, the stack never gives a new
+  // connection the worker of a paused one
+  g_ceph_context->_conf.set_val("ms_async_op_threads", "16");
   common_init_finish(g_ceph_context);
 
   ::testing::InitGoogleTest(&argc, argv);
