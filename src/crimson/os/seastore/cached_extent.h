@@ -300,8 +300,9 @@ private:
   CachedExtent &extent;
   Transaction &t;
 
-  void _share_prior_data_to_mutations();
-  void _share_prior_data_to_pending_versions();
+  // old_bptr is the content of the prior before this commit
+  void _share_prior_data_to_mutations(ceph::bufferptr &old_bptr);
+  void _share_prior_data_to_pending_versions(ceph::bufferptr &old_bptr);
 
   template <typename T>
   void _set_invalidaters(Transaction &t);

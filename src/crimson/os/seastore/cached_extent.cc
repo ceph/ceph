@@ -470,10 +470,11 @@ void ExtentCommitter::commit_data() {
   assert(extent.prior_instance);
   // extent and its prior are sharing the same bptr content
   auto &prior = *extent.prior_instance;
+  auto old_bptr = prior.get_bptr();
   prior.set_bptr(extent.get_bptr());
   prior.on_data_commit();
-  _share_prior_data_to_mutations();
-  _share_prior_data_to_pending_versions();
+  _share_prior_data_to_mutations(old_bptr);
+  _share_prior_data_to_pending_versions(old_bptr);
 }
 
 void ExtentCommitter::commit_state() {
@@ -558,7 +559,9 @@ void ExtentCommitter::commit_and_share_paddr() {
   }
 }
 
-void ExtentCommitter::_share_prior_data_to_mutations() {
+void ExtentCommitter::_share_prior_data_to_mutations(
+  ceph::bufferptr &old_bptr)
+{
   LOG_PREFIX(ExtentCommitter::_share_prior_data_to_mutations);
   ceph_assert(is_lba_backref_node(extent.get_type()));
   auto &prior = *extent.prior_instance;
@@ -571,8 +574,10 @@ void ExtentCommitter::_share_prior_data_to_mutations() {
       auto &mextent = static_cast<lba::LBALeafNode&>(mext);
       auto &me = static_cast<lba::LBALeafNode&>(extent);
       TRACE("{} -> {}", me, mextent);
+      lba::LBALeafNode::node_layout_t old;
+      old.set_layout_buf(old_bptr.c_str());
       auto iter = me.begin();
-      auto merged = me.merge_content_to(t, mextent, iter);
+      auto merged = me.merge_content_to(t, old, mextent, iter);
       mextent.adjust_delta([&](auto &buf) {
         if (buf.op == lba::LBALeafNode::delta_t::op_t::UPDATE ||
             // only remapping extents can create a delta with op
@@ -586,6 +591,11 @@ void ExtentCommitter::_share_prior_data_to_mutations() {
           }
         }
       });
+      // The crc also covers bytes behind the last mapping, e.g. what is left
+      // of removed ones. The replay applies the delta to "me", so do the same.
+      me.get_bptr().copy_out(
+        0, me.get_length(), mextent.get_bptr().c_str());
+      mextent.reapply_delta();
       // "me" is the actual prev of mextent, so before mextent enters
       // the "prepare" pipeline phase, its last_committed_crc should be
       // that of "me"'s
@@ -602,15 +612,20 @@ void ExtentCommitter::_share_prior_data_to_mutations() {
   }
 }
 
-void ExtentCommitter::_share_prior_data_to_pending_versions()
+void ExtentCommitter::_share_prior_data_to_pending_versions(
+  ceph::bufferptr &old_bptr)
 {
   ceph_assert(is_lba_backref_node(extent.get_type()));
   auto &prior = *extent.prior_instance;
   switch (extent.get_type()) {
   case extent_types_t::LADDR_LEAF:
-    static_cast<lba::LBALeafNode&>(
-      prior).merge_content_to_pending_versions(t);
-    break;
+    {
+      lba::LBALeafNode::node_layout_t old;
+      old.set_layout_buf(old_bptr.c_str());
+      static_cast<lba::LBALeafNode&>(
+        prior).merge_content_to_pending_versions(t, old);
+      break;
+    }
   case extent_types_t::LADDR_INTERNAL:
     static_cast<lba::LBAInternalNode&>(prior
       ).merge_content_to_pending_versions(t);

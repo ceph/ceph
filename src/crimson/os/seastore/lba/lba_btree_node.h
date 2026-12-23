@@ -320,8 +320,11 @@ struct LBALeafNode
 
   std::ostream &print_detail(std::ostream &out) const final;
 
+  // Hands what a rewrite has changed in this leaf over to pending_version. old
+  // is the content before the rewrite, it has the same keys.
   std::map<laddr_t, lba_map_val_t> merge_content_to(
     Transaction &t,
+    const node_layout_t &old,
     LBALeafNode &pending_version,
     iterator &iter)
   {
@@ -348,8 +351,10 @@ struct LBALeafNode
         ceph_abort();
       }
       if (is_valid_child_ptr(child)) {
-        if (// skip the ones that the pending version is also modifying
-           (child->_is_mutable() || child->_is_pending_io()) ||
+        if (// skip the ones that the pending version is also modifying.
+           // EXIST_MUTATION_PENDING ones are still part of the stable extent.
+           (child->_is_mutable() && !child->_is_exist_mutation_pending()) ||
+           child->_is_pending_io() ||
            // EXIST_CLEAN extents created by DEMOTE transactions also
            // updates their paddrs, so they should also be skpped.
            (pending_version.t->get_src() == transaction_type_t::DEMOTE)) {
@@ -370,34 +375,45 @@ struct LBALeafNode
       auto stable_key = iter->get_key();
       auto stable_end = stable_key + v1.len;
       if (pending_key < stable_end && pending_key >= stable_key) {
+        auto off = pending_key.get_byte_distance<extent_len_t>(stable_key);
+        auto old_iter = old.iter_idx(iter->get_offset());
+        assert(old_iter->get_key() == stable_key);
+        const auto v0 = old_iter->get_val();
+        if (is_valid_child_ptr(child) &&
+            v2.pladdr.get_paddr() != v0.pladdr.get_paddr() + off) {
+          // An extent that was moved here. If it is the rewritten one, see
+          // BtreeLBAManager::update_paddr_sync()
+          it++;
+          continue;
+        }
         auto pending_end = pending_key + v2.len;
         assert(pending_end <= stable_end);
         if (pending_key != stable_key) {
-          assert(v2.pladdr != v1.pladdr);
           assert(is_valid_child_ptr(child));
-          assert(child->_is_exist_clean());
+          assert(child->_is_exist_clean() ||
+                 child->_is_exist_mutation_pending() ||
+                 !child->_is_valid());
         }
-        if (v2.pladdr != v1.pladdr) {
-          auto m_v2 = v2;
-          auto off = pending_key.get_byte_distance<extent_len_t>(stable_key);
-          auto paddr = v1.pladdr.get_paddr();
-          paddr = paddr + off;
-          SUBTRACET(seastore_lba, "merging to {}, paddr: {} -> {}",
-            t, pending_version, m_v2.pladdr, paddr);
-          m_v2.pladdr = paddr;
-          if (v1.shadow_paddr == P_ADDR_NULL) {
-            m_v2.shadow_paddr = P_ADDR_NULL;
-          } else {
-            m_v2.shadow_paddr = (v1.shadow_paddr + off);
-          }
-          SUBTRACET(seastore_lba, "merging to {}, paddr: {} -> {}",
-            t, pending_version, m_v2.pladdr, paddr);
-          if (!is_valid_child_ptr(child)) {
-            // exclude the mappings whose children are EXIST_CLEAN ones
-            SUBTRACET(seastore_lba, "merging to {}, checksum: {} -> {}",
-              t, pending_version, m_v2.checksum, v1.checksum);
-            m_v2.checksum = v1.checksum;
-          }
+        // Only take what t has changed. If the pending version belongs to a
+        // rewrite too, it may have changed the rest itself, e.g. the checksum
+        // of an extent that it rewrites inplace.
+        auto m_v2 = v2;
+        if (v1.pladdr != v0.pladdr) {
+          m_v2.pladdr = v1.pladdr.get_paddr() + off;
+        }
+        if (v1.shadow_paddr != v0.shadow_paddr) {
+          m_v2.shadow_paddr = v1.shadow_paddr == P_ADDR_NULL
+            ? P_ADDR_NULL
+            : v1.shadow_paddr + off;
+        }
+        if (v1.checksum != v0.checksum &&
+            // exclude the mappings whose children are EXIST_* ones
+            !is_valid_child_ptr(child)) {
+          m_v2.checksum = v1.checksum;
+        }
+        if (m_v2 != v2) {
+          SUBTRACET(seastore_lba, "merging to {}, {} -> {}",
+            t, pending_version, v2, m_v2);
           it->set_val(m_v2);
           auto [_it, inserted] = modified.emplace(it->get_key(), m_v2);
           ceph_assert(inserted);
@@ -424,23 +440,30 @@ struct LBALeafNode
   }
 
   template <template <typename...> typename Container, typename... T>
-  void merge_content_to(Transaction &t, Container<T...> &container) {
+  void merge_content_to(
+    Transaction &t,
+    const node_layout_t &old,
+    Container<T...> &container)
+  {
     auto iter = this->begin();
     for (auto &copy_dest : container) {
       auto &pending_version = static_cast<LBALeafNode&>(*copy_dest);
-      std::ignore = this->merge_content_to(t, pending_version, iter);
+      std::ignore = this->merge_content_to(t, old, pending_version, iter);
     }
   }
 
-  void merge_content_to_pending_versions(Transaction &t) {
-    this->for_each_copy_dest_set(t, [this, &t](auto &copy_dests) {
+  void merge_content_to_pending_versions(
+    Transaction &t,
+    const node_layout_t &old)
+  {
+    this->for_each_copy_dest_set(t, [this, &t, &old](auto &copy_dests) {
 #ifndef NDEBUG
       for (auto &copy_dest : copy_dests.dests_by_key) {
         auto &pending_version = static_cast<LBALeafNode&>(*copy_dest);
         assert(pending_version.is_pending());
       }
 #endif
-      this->merge_content_to(t, copy_dests.dests_by_key);
+      this->merge_content_to(t, old, copy_dests.dests_by_key);
     });
   }
 
