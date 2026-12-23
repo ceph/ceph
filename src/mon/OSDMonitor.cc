@@ -2274,12 +2274,12 @@ int OSDMonitor::get_osd_objectstore_type(int osd, string *type)
 }
 
 
-bool OSDMonitor::is_pool_currently_all_bluestore(int64_t pool_id,
-						 const pg_pool_t &pool,
-						 ostream *err)
+bool OSDMonitor::pool_stores_have_checksums(int64_t pool_id,
+					    const pg_pool_t &pool,
+					    ostream *err)
 {
   // just check a few pgs for efficiency - this can't give a guarantee anyway,
-  // since filestore osds could always join the pool later
+  // since osds with another store could always join the pool later
   set<int> checked_osds;
   for (unsigned ps = 0; ps < std::min(8u, pool.get_pg_num()); ++ps) {
     vector<int> up, acting;
@@ -2291,7 +2291,9 @@ bool OSDMonitor::is_pool_currently_all_bluestore(int64_t pool_id,
       string objectstore_type;
       int r = get_osd_objectstore_type(osd, &objectstore_type);
       // allow with missing metadata, e.g. due to an osd never booting yet
-      if (r < 0 || objectstore_type == "bluestore") {
+      if (r < 0 ||
+	  objectstore_type == "bluestore" ||
+	  objectstore_type == "seastore") {
 	checked_osds.insert(osd);
 	continue;
       }
@@ -11487,8 +11489,8 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     }
     stringstream err;
     if (!g_conf()->mon_debug_no_require_bluestore_for_ec_overwrites &&
-	!is_pool_currently_all_bluestore(pool, p, &err)) {
-      ss << "pool must only be stored on bluestore for scrubbing to work: " << err.str();
+	!pool_stores_have_checksums(pool, p, &err)) {
+      ss << "pool must only be stored on bluestore or seastore for scrubbing to work: " << err.str();
       return -EINVAL;
     }
     if (val == "true" || (interr.empty() && n == 1)) {
