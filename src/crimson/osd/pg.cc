@@ -646,6 +646,63 @@ seastar::future<> PG::clear_temp_objects()
   }
 }
 
+PG::interruptible_future<> PG::remove_obsolete_rollback_objs(
+  const hobject_t begin, const hobject_t end)
+{
+  LOG_PREFIX(PG::remove_obsolete_rollback_objs);
+  // Until the PG is active, the version is that of an earlier interval, and
+  // peering may have rewound the log to before it.
+  if (!get_pool().require_rollback() || !is_active()) {
+    co_return;
+  }
+  const version_t trimmed_to =
+    peering_state.get_last_rollback_info_trimmed_to_applied().version;
+  constexpr uint64_t max_listed = 512;
+  const uint64_t max_ops = local_conf()->osd_target_transaction_size;
+
+  auto cursor = begin.is_min() ?
+    ghobject_t{} : ghobject_t{begin, 0, pgid.shard};
+  const auto gend = end.is_max() ?
+    ghobject_t::get_max() : ghobject_t{end, 0, pgid.shard};
+  ceph::os::Transaction t;
+  uint64_t removed = 0;
+  while (cursor < gend) {
+    auto [objs, next] = co_await interruptor::make_interruptible(
+      crimson::os::with_store<&crimson::os::FuturizedStore::Shard::list_objects>(
+        shard_services.get_store(store_index),
+        coll_ref, cursor, gend, max_listed, 0));
+    if (objs.empty()) {
+      break;
+    }
+    for (const auto &obj : objs) {
+      if (obj.is_no_gen() || obj.hobj.is_temp() ||
+          obj.generation >= trimmed_to) {
+        continue;
+      }
+      DEBUGDPP("removing {}, trimmed to {}", *this, obj, trimmed_to);
+      t.remove(coll_ref->get_cid(), obj);
+      ++removed;
+      if (t.get_num_ops() >= max_ops) {
+        co_await interruptor::make_interruptible(
+          crimson::os::with_store_do_transaction(
+            shard_services.get_store(store_index),
+            coll_ref, t.claim_and_reset()));
+      }
+    }
+    if (!t.empty()) {
+      co_await interruptor::make_interruptible(
+        crimson::os::with_store_do_transaction(
+          shard_services.get_store(store_index),
+          coll_ref, t.claim_and_reset()));
+    }
+    cursor = next;
+  }
+  if (removed) {
+    INFODPP("removed {} obsolete rollback objects in [{}, {}), trimmed to {}",
+            *this, removed, begin, end, trimmed_to);
+  }
+}
+
 PG::interruptible_future<seastar::stop_iteration> PG::trim_snap(
   snapid_t to_trim,
   bool needs_pause)
