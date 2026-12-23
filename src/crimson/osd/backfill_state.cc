@@ -455,6 +455,13 @@ BackfillState::Enqueuing::Enqueuing(my_context ctx)
     DEBUGDPP("reached end for current local chunk", pg());
     post_event(RequestPrimaryScanning{});
     return;
+  } else if (should_rescan_replicas(backfill_state().peer_backfill_info,
+				    primary_bi)) {
+    // The loop has ended with the last object of this chunk. If that was
+    // removed, there may be no push whose completion brings us back here.
+    DEBUGDPP("reached end for current chunk of a replica", pg());
+    post_event(RequestReplicasScanning{});
+    return;
   } else {
     if (backfill_state().progress_tracker->tracked_pushes_completed()
 	&& Enqueuing::all_enqueued(peering_state(),
