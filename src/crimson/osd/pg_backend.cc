@@ -923,6 +923,7 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
                   __func__, os.oi.soid ,snapid);
   hobject_t target_coid = os.oi.soid;
   target_coid.snap = snapid;
+  using load_obc_iertr = crimson::osd::ObjectContextLoader::load_obc_iertr;
   return obc_loader.with_clone_obc_only<RWState::RWWRITE>(
     head, target_coid,
     [this, &os, &txn, &delta_stats, &osd_op_params, snapid, &rollback_to]
@@ -932,13 +933,13 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
       logger().debug("PGBackend::rollback: loaded head_obc: {}"
                      " do nothing",
                      resolved_obc->obs.oi.soid);
-      return rollback_iertr::now();
+      return load_obc_iertr::now();
     }
     if (!resolved_obc->obs.exists) {
       // the clone was lost, and deleted with mark_unfound_lost
       logger().debug("PGBackend::rollback: {} does not exist",
                      resolved_obc->obs.oi.soid);
-      return rollback_iertr::future<>(crimson::ct_error::enoent::make());
+      return load_obc_iertr::future<>(crimson::ct_error::enoent::make());
     }
     /* TODO: https://tracker.ceph.com/issues/59114 This implementation will not
      * behave correctly for a rados operation consisting of a mutation followed
@@ -990,7 +991,7 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
       modified.subtract(overlaps);
       osd_op_params.modified_ranges.union_of(modified);
     }
-    return rollback_iertr::now();
+    return load_obc_iertr::now();
   }).safe_then_interruptible([] {
     logger().debug("PGBackend::rollback succefully");
     return rollback_iertr::now();
@@ -1012,6 +1013,13 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
 	  return rollback_iertr::now();
 	})
       );
+    }),
+    crimson::ct_error::object_corrupted::handle([snapid, oid=os.oi.soid] {
+      logger().error("PGBackend::rollback: cannot roll {} back to snap {},"
+                     " as the metadata of its clone is damaged",
+                     oid, snapid);
+      return rollback_iertr::future<>(
+	crimson::ct_error::input_output_error::make());
     }),
     rollback_ertr::pass_further{},
     crimson::ct_error::assert_all("unexpected error in rollback")
