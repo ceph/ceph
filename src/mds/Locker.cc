@@ -4373,7 +4373,9 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
        // in answer to a revoke: the change waits for the wrlock held
        // above until this update is journaled.  Dirty Fx/Fw is covered
        // by _need_flush_mdlog(), as that wrlock is already taken.
-       (change_max && !in->filelock.is_stable())))
+       (change_max && !in->filelock.is_stable()) ||
+       // a freeze, e.g. a peer rename, waits for this update's auth pin
+       in->is_freezing_inode()))
     *need_flush = true;
 
   return true;
