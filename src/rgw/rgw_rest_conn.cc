@@ -135,14 +135,22 @@ resolve_detached(const std::string& host, std::chrono::seconds timeout,
 }
 
 static void store_resolved_ips(CephContext *cct, ResolvedEndpoint& res_ep,
-                               const IPAddresses& addrs)
+                               const IPAddresses& addrs, bool log_changes)
 {
   auto prev = res_ep.resolved_ips.load();
   auto ips = std::make_shared<ResolvedIPs>();
   ips->reserve(addrs.size());
   for (const auto& addr : addrs) {
-    ips->emplace_back(make_connect_to(res_ep.host, res_ep.port, addr));
+    const auto& ip = ips->emplace_back(make_connect_to(res_ep.host, res_ep.port, addr));
+    if (log_changes && !find_ip(*prev, ip.connect_to)) {
+      ldout(cct, 1) << "endpoint=" << res_ep.url << " added " << ip.connect_to << dendl;
+    }
     ldout(cct, 2) << "endpoint_url=" << res_ep.url << " resolved to ip=" << addr << dendl;
+  }
+  for (const auto& ip : *prev) {
+    if (!find_ip(*ips, ip.connect_to)) {
+      ldout(cct, 1) << "endpoint=" << res_ep.url << " removed " << ip.connect_to << dendl;
+    }
   }
   ldout(cct, 2) << "endpoint=" << res_ep.url << " resolved to "
                 << ips->size() << " IP addresses" << dendl;
@@ -201,7 +209,7 @@ void RGWRESTConn::resolve_endpoints() {
     boost::system::error_code ec;
     auto addrs = resolve_blocking(res_ep.host, ec);
     if (!ec && !addrs.empty()) {
-      store_resolved_ips(cct, res_ep, addrs);
+      store_resolved_ips(cct, res_ep, addrs, false);
     } else {
       ldout(cct, 0) << "WARNING: RGWRESTConn no IP addresses found for endpoint=" << ep_url
                     << (ec ? " err=" + ec.message() : "") << dendl;
@@ -258,7 +266,9 @@ boost::asio::awaitable<void> RGWRESTConn::refresh()
                     << ", keeping previous IPs" << dendl;
       continue;
     }
-    store_resolved_ips(cct, res_ep, addrs);
+    store_resolved_ips(cct, res_ep, addrs, true);
+    ldout(cct, 1) << "refreshed endpoint=" << res_ep.url << ": "
+                  << addrs.size() << " IP addresses" << dendl;
   }
 }
 
