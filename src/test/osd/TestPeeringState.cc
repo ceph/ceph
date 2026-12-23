@@ -41,6 +41,7 @@
 #include "global/global_init.h"
 #include "log/Log.h"
 #include "messages/MOSDPeeringOp.h"
+#include "messages/MOSDPGInfo2.h"
 #include "messages/MOSDPGLog.h"
 #include "msg/Connection.h"
 #include "os/ObjectStore.h"
@@ -1097,6 +1098,22 @@ protected:
       PeeringState::PoolMigrationStoppedRevoked());
 
     get_ps(acting_primary)->handle_event(evt, get_ctx(acting_primary));
+  }
+
+  // Helper - the same OSD sends its log. It misses the given object.
+  void test_event_log_from_stray(
+    pg_shard_t stray, const hobject_t &missing, eversion_t v)
+  {
+    dout(0) << "= test_event_log_from_stray " << stray << " =" << dendl;
+    PeeringState *copy = get_ps(acting[int(stray.shard)]);
+    const epoch_t e = osdmap->get_epoch();
+    auto m = TOPNSPC::make_message<MOSDPGLog>(
+      get_listener(acting_primary)->pg_whoami.shard, stray.shard, e,
+      copy->get_info(), e);
+    m->log = copy->get_pg_log().get_log();
+    m->missing.add(missing, v, eversion_t(), false);
+    deliver_peering_event(acting_primary, std::make_shared<PGPeeringEvent>(
+      e, e, MLogRec(stray, m.get())));
   }
 
   // Helper - run peering cycle with new epochs if required for upthru or pgtemp
@@ -2774,6 +2791,116 @@ TEST_F(PeeringStateTest, Issue71493) {
   test_peering();
   // Verify that we got to active+clean and that log entries were kept
   verify_all_active_clean(expected, expected_tail);
+}
+
+// Objects can also get missing when the PG has been active for a while, for
+// example because their copies are damaged. The PG must know then that an OSD
+// which is down can have them, also if nothing was missing when it was
+// activated. Otherwise it gives them up.
+TEST_F(PeeringStateTest, MissingAfterActivationMayBeOnDownOSD) {
+  dout(0) << "== MissingAfterActivationMayBeOnDownOSD ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t version = test_append_log_entry();
+  test_peering();
+  // OSD 3 down, run peering. The other OSDs have everything
+  osd_down(3, 3);
+  test_peering();
+  auto ps = get_ps(acting_primary);
+  ASSERT_TRUE(ps->is_active());
+  ASSERT_FALSE(ps->needs_recovery());
+
+  object_t oid("foo");
+  hobject_t soid(oid, oid.name, 0, 1234, pool_id, "");
+  for (int osd : {0, 1, 2}) {
+    ps->force_object_missing(
+      pg_shard_t(osd, shard_id_t(osd)), soid, version);
+  }
+  EXPECT_FALSE(ps->all_unfound_are_queried_or_lost(osdmap));
+
+  OSDMap::Incremental inc(osdmap->get_epoch() + 1);
+  inc.fsid = osdmap->get_fsid();
+  inc.new_lost[3] = osdmap->get_epoch();
+  apply_incremental(inc);
+  EXPECT_TRUE(ps->all_unfound_are_queried_or_lost(osdmap));
+}
+
+// An OSD that had the PG before was asked for its log, but had nothing that the
+// PG needed. When it becomes the source of an object later, it has to activate
+// first, as any other source: it may have writes to undo.
+TEST_F(PeeringStateTest, StrayIsActivatedWhenItBecomesASource) {
+  dout(0) << "== StrayIsActivatedWhenItBecomesASource ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t version = test_append_log_entry();
+  test_peering();
+  verify_primary_active_clean(acting_primary);
+
+  const hobject_t foo = test_force_missing_everywhere(version);
+  const pg_shard_t stray(9, shard_id_t(1));
+  test_event_notify_from_stray(stray);
+  test_event_log_from_stray(stray, foo, version);
+  auto ps = get_ps(acting_primary);
+  const auto &loc = ps->get_missing_loc();
+  EXPECT_TRUE(loc.get_locations(foo).empty());
+  auto &messages = get_listener(acting_primary)->messages;
+  EXPECT_FALSE(messages.contains(stray.osd));
+
+  const hobject_t bar = test_force_missing_on_acting(version, "bar");
+  EXPECT_TRUE(loc.get_locations(bar).contains(stray));
+  ASSERT_EQ(messages[stray.osd].size(), 1u);
+  MessageRef m = messages[stray.osd].front();
+  ASSERT_EQ(m->get_type(), MSG_OSD_PG_INFO2);
+  EXPECT_EQ(static_cast<MOSDPGInfo2&>(*m).info.last_update, version);
+
+  // once is enough
+  const hobject_t baz = test_force_missing_on_acting(version, "baz");
+  EXPECT_TRUE(loc.get_locations(baz).contains(stray));
+  EXPECT_EQ(messages[stray.osd].size(), 1u);
+}
+
+// The same with writes between the log of the stray and the message. The stray
+// did not get the last write before its log, as it was a partial one that skips
+// its shard. The primary tells it so with the range of these writes. A later
+// write of all shards starts a new range, which would not fit.
+TEST_F(PeeringStateTest, StrayBecomesASourceAfterMoreWrites) {
+  dout(0) << "== StrayBecomesASourceAfterMoreWrites ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_append_log_entry();
+  test_peering();
+  verify_primary_active_clean(acting_primary);
+  const eversion_t full = test_append_log_entry();
+  const eversion_t partial = test_append_log_entry(ss({0, 2, 3}));
+  ASSERT_EQ(get_ps(acting[1])->get_info().last_update, full);
+
+  const hobject_t foo = test_force_missing_everywhere(partial);
+  const pg_shard_t stray(9, shard_id_t(1));
+  test_event_notify_from_stray(stray);
+  test_event_log_from_stray(stray, foo, full);
+  auto &messages = get_listener(acting_primary)->messages;
+  EXPECT_FALSE(messages.contains(stray.osd));
+
+  test_append_log_entry();
+  const hobject_t bar = test_force_missing_on_acting(full, "bar");
+  auto ps = get_ps(acting_primary);
+  EXPECT_TRUE(ps->get_missing_loc().get_locations(bar).contains(stray));
+  ASSERT_EQ(messages[stray.osd].size(), 1u);
+  MessageRef m = messages[stray.osd].front();
+  ASSERT_EQ(m->get_type(), MSG_OSD_PG_INFO2);
+  // what Stray::react(const MInfoRec&) insists on
+  const pg_info_t &info = static_cast<MOSDPGInfo2&>(*m).info;
+  EXPECT_EQ(info.last_update, partial);
+  ASSERT_TRUE(info.partial_writes_last_complete.contains(stray.shard));
+  const auto &pwlc = info.partial_writes_last_complete.at(stray.shard);
+  EXPECT_LE(pwlc.first, full);
+  EXPECT_EQ(pwlc.second, partial);
 }
 
 // Multi-OSD test of peering for fix for https://tracker.ceph.com/issues/73891

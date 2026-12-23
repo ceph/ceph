@@ -1889,6 +1889,9 @@ public:
 
   /// I deleted these strays; ignore racing PGInfo from them
   std::set<pg_shard_t> peer_activated;
+  /// what to send to an OSD outside of the acting set if it becomes a source
+  /// later, as it was when we got its log
+  std::map<pg_shard_t, pg_info_t> infos_for_strays;
 
   std::set<pg_shard_t> backfill_targets;       ///< osds to be backfilled
   shard_id_set backfill_target_shard_id_set;
@@ -2129,7 +2132,10 @@ private:
     const pg_info_t &oinfo, const pg_missing_t &omissing,
     pg_shard_t fromosd,
     PeeringCtxWrapper &rctx);
+  pg_info_t get_info_for_source(pg_shard_t from, const pg_info_t &oinfo);
+  void rebuild_missing_loc(const hobject_t &soid);
   void build_might_have_unfound();
+  void add_might_have_unfound();
   void log_weirdness();
   void activate(
     ObjectStore::Transaction& t,

@@ -303,6 +303,7 @@ void PeeringState::purge_strays()
     }
     peer_missing.erase(*p);
     peer_info.erase(*p);
+    infos_for_strays.erase(*p);
     missing_loc.remove_stray_recovery_sources(*p);
     peer_purged.insert(*p);
     removed = true;
@@ -536,6 +537,7 @@ void PeeringState::remove_down_peer_info(const OSDMapRef &osdmap)
       peer_missing.erase(p->first);
       peer_log_requested.erase(p->first);
       peer_missing_requested.erase(p->first);
+      infos_for_strays.erase(p->first);
       peer_info.erase(p++);
       removed = true;
     } else
@@ -1101,6 +1103,7 @@ void PeeringState::clear_primary_state()
   peer_missing.clear();
   peer_last_complete_ondisk.clear();
   peer_activated.clear();
+  infos_for_strays.clear();
   // the next activation shares our full info (history included) anyway
   rebuild_stats_unshared = false;
   min_last_complete_ondisk = eversion_t();
@@ -3258,31 +3261,80 @@ bool PeeringState::search_for_missing(
   // to avoid doing something rash if add_source_info() above
   // incorrectly decided we found something new. (if the peer has
   // last_update=0'0 that's impossible.)
-  if (found_missing &&
-      oinfo.last_update != eversion_t()) {
-    pg_info_t tinfo(oinfo);
-    tinfo.pgid.shard = pg_whoami.shard;
-    // add partial write from our info
-    tinfo.partial_writes_last_complete = info.partial_writes_last_complete;
-    tinfo.partial_writes_last_complete_epoch = info.partial_writes_last_complete_epoch;
-    if (info.partial_writes_last_complete.contains(from.shard)) {
-      apply_pwlc(info.partial_writes_last_complete[from.shard], from, tinfo);
+  if (oinfo.last_update != eversion_t()) {
+    pg_info_t tinfo = get_info_for_source(from, oinfo);
+    if (found_missing) {
+      ctx.send_info(
+	from.osd,
+	spg_t(info.pgid.pgid, from.shard),
+	get_osdmap_epoch(),  // fixme: use lower epoch?
+	get_osdmap_epoch(),
+	tinfo);
+      infos_for_strays.erase(from);
+    } else {
+      // It may become a source later, see rebuild_missing_loc(). By then our
+      // partial_writes_last_complete can start after its last_update.
+      infos_for_strays.insert_or_assign(from, std::move(tinfo));
     }
-    if (!tinfo.partial_writes_last_complete.empty()) {
-      psdout(20) << "sending info to " << from
-		 << " pwlc=e" << tinfo.partial_writes_last_complete_epoch
-		 << ":" << tinfo.partial_writes_last_complete
-		 << " info=" << tinfo
-		 << dendl;
-    }
-    ctx.send_info(
-      from.osd,
-      spg_t(info.pgid.pgid, from.shard),
-      get_osdmap_epoch(),  // fixme: use lower epoch?
-      get_osdmap_epoch(),
-      tinfo);
   }
   return found_missing;
+}
+
+/// The info that makes a stray undo its divergent writes and activate
+pg_info_t PeeringState::get_info_for_source(
+  pg_shard_t from, const pg_info_t &oinfo)
+{
+  pg_info_t tinfo(oinfo);
+  tinfo.pgid.shard = pg_whoami.shard;
+  // add partial write from our info
+  tinfo.partial_writes_last_complete = info.partial_writes_last_complete;
+  tinfo.partial_writes_last_complete_epoch = info.partial_writes_last_complete_epoch;
+  if (info.partial_writes_last_complete.contains(from.shard)) {
+    apply_pwlc(info.partial_writes_last_complete[from.shard], from, tinfo);
+  }
+  if (!tinfo.partial_writes_last_complete.empty()) {
+    psdout(20) << "info for " << from
+	       << " pwlc=e" << tinfo.partial_writes_last_complete_epoch
+	       << ":" << tinfo.partial_writes_last_complete
+	       << " info=" << tinfo
+	       << dendl;
+  }
+  return tinfo;
+}
+
+/// Work out again who has the object, when the PG is active already
+void PeeringState::rebuild_missing_loc(const hobject_t &soid)
+{
+  missing_loc.rebuild(
+    soid,
+    pg_whoami,
+    acting_recovery_backfill,
+    info,
+    pg_log.get_missing(),
+    peer_missing,
+    peer_info);
+
+  // A stray may be a source now that did not have anything we needed when it
+  // sent its log, see search_for_missing().
+  for (const auto &from : missing_loc.get_locations(soid)) {
+    auto to_send = infos_for_strays.extract(from);
+    if (!to_send) {
+      continue;
+    }
+    psdout(10) << soid << " is on " << from
+	       << ", which has not been activated: sending "
+	       << to_send.mapped() << dendl;
+    pl->send_cluster_message(
+      from.osd,
+      TOPNSPC::make_message<MOSDPGInfo2>(
+	spg_t{info.pgid.pgid, from.shard},
+	to_send.mapped(),
+	get_osdmap_epoch(),
+	get_osdmap_epoch(),
+	std::nullopt,
+	std::nullopt),
+      get_osdmap_epoch());
+  }
 }
 
 bool PeeringState::discover_all_missing(
@@ -3370,15 +3422,21 @@ void PeeringState::build_might_have_unfound()
 
   check_past_interval_bounds();
 
-  might_have_unfound = past_intervals.get_might_have_unfound(
+  add_might_have_unfound();
+
+  psdout(15) << ": built " << might_have_unfound << dendl;
+}
+
+/// Add the OSDs that may have objects of this PG as far as we know now
+void PeeringState::add_might_have_unfound()
+{
+  might_have_unfound.merge(past_intervals.get_might_have_unfound(
     pg_whoami,
-    pool.info.is_erasure());
+    pool.info.is_erasure()));
 
   // include any (stray) peers
   for (auto p = peer_info.begin(); p != peer_info.end(); ++p)
     might_have_unfound.insert(p->first);
-
-  psdout(15) << ": built " << might_have_unfound << dendl;
 }
 
 void PeeringState::activate(
@@ -3714,18 +3772,19 @@ void PeeringState::activate(
             ctx.handle);
         }
       }
-      for (auto i = peer_missing.begin(); i != peer_missing.end(); ++i) {
-	if (is_acting_recovery_backfill(i->first))
-	  continue;
-	auto pi_it = peer_info.find(i->first);
-	ceph_assert(pi_it != peer_info.end());
-	search_for_missing(
-	  pi_it->second,
-	  i->second,
-	  i->first,
-	  ctx);
-      }
-
+    }
+    for (auto i = peer_missing.begin(); i != peer_missing.end(); ++i) {
+      if (is_acting_recovery_backfill(i->first))
+	continue;
+      auto pi_it = peer_info.find(i->first);
+      ceph_assert(pi_it != peer_info.end());
+      search_for_missing(
+	pi_it->second,
+	i->second,
+	i->first,
+	ctx);
+    }
+    if (needs_recovery()) {
       build_might_have_unfound();
 
       // Always call now so update_calc_stats() will be accurate
@@ -5387,14 +5446,7 @@ void PeeringState::merge_new_log_entries(
   }
 
   for (auto &&i: entries) {
-    missing_loc.rebuild(
-      i.soid,
-      pg_whoami,
-      acting_recovery_backfill,
-      info,
-      pg_log.get_missing(),
-      peer_missing,
-      peer_info);
+    rebuild_missing_loc(i.soid);
   }
 }
 
@@ -5639,14 +5691,11 @@ void PeeringState::force_object_missing(
     }
   }
 
-  missing_loc.rebuild(
-    soid,
-    pg_whoami,
-    acting_recovery_backfill,
-    info,
-    pg_log.get_missing(),
-    peer_missing,
-    peer_info);
+  rebuild_missing_loc(soid);
+
+  // The object may be unfound now. If the PG was activated without missing
+  // objects, no one has looked yet which other OSDs may have it.
+  add_might_have_unfound();
 }
 
 void PeeringState::pre_submit_op(
