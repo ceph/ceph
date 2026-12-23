@@ -517,7 +517,8 @@ ClientRequest::process_op(
     }).handle_error_interruptible(
       PG::load_obc_ertr::all_same_way(
 	[](const auto &code) -> int {
-	  return -code.value();
+	  // clients expect EIO, not object_corrupted, which is EILSEQ
+	  return code.value() == EILSEQ ? -EIO : -code.value();
 	})
     );
     if (load_err) {
