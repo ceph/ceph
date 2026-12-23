@@ -32,6 +32,7 @@
 #include "messages/MMonGetPurgedSnapsReply.h"
 #include "messages/MOSDBeacon.h"
 #include "messages/MOSDBoot.h"
+#include "messages/MOSDForceRecovery.h"
 #include "messages/MOSDFull.h"
 #include "messages/MOSDMap.h"
 #include "messages/MOSDMarkMeDown.h"
@@ -1224,6 +1225,9 @@ OSD::do_ms_dispatch(
   case MSG_OSD_SCRUB2:
     return handle_scrub_command(
       conn, boost::static_pointer_cast<MOSDScrub2>(m));
+  case MSG_OSD_FORCE_RECOVERY:
+    return handle_force_recovery(
+      conn, boost::static_pointer_cast<MOSDForceRecovery>(m));
   case MSG_OSD_REP_SCRUB:
   case MSG_OSD_REP_SCRUBMAP:
   case MSG_OSD_SCRUB_RESERVE:
@@ -2446,6 +2450,43 @@ seastar::future<> OSD::handle_pg_remove(
 	m->get_epoch(),
 	m->get_epoch(),
 	PeeringState::DeleteStart()).second);
+  }
+  return seastar::when_all_succeed(std::move(futs));
+}
+
+seastar::future<> OSD::handle_force_recovery(
+  crimson::net::ConnectionRef conn,
+  Ref<MOSDForceRecovery> m)
+{
+  LOG_PREFIX(OSD::handle_force_recovery);
+  if (!conn->peer_is_mon() && !conn->peer_is_mgr()) {
+    WARN("ignoring {} from {}", *m, conn->get_peer_name());
+    return seastar::now();
+  }
+  DEBUG("{}", *m);
+  // the message has no epoch
+  const epoch_t epoch = get_shard_services().get_map()->get_epoch();
+  std::vector<seastar::future<>> futs;
+  auto send_to_pgs = [&](const auto& evt) {
+    for (const auto& pgid : m->forced_pgs) {
+      futs.emplace_back(
+        pg_shard_manager.start_pg_operation<RemotePeeringEvent>(
+          conn, pg_shard_t{}, pgid, epoch, epoch, evt).second);
+    }
+  };
+  const bool cancel = m->options & OFR_CANCEL;
+  if (m->options & OFR_BACKFILL) {
+    if (cancel) {
+      send_to_pgs(PeeringState::UnsetForceBackfill());
+    } else {
+      send_to_pgs(PeeringState::SetForceBackfill());
+    }
+  } else if (m->options & OFR_RECOVERY) {
+    if (cancel) {
+      send_to_pgs(PeeringState::UnsetForceRecovery());
+    } else {
+      send_to_pgs(PeeringState::SetForceRecovery());
+    }
   }
   return seastar::when_all_succeed(std::move(futs));
 }

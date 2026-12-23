@@ -129,6 +129,7 @@ PGRecovery::start_recovery_ops(
       request_backfill();
     } else {
       DEBUGDPP("recovery done, no backfill", *pg->get_dpp());
+      pg->get_peering_state().state_clear(PG_STATE_FORCED_BACKFILL);
       all_replicas_recovered();
     }
     pg->reset_pglog_based_recovery_op();
