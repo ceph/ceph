@@ -564,12 +564,14 @@ TransactionManager::relocate_logical_extent(
     if (extent->is_stable_clean()) {
       cache->retire_extent(t, extent);
     } else {
-      // A stable-dirty extent may hold un-flushed deltas -- callers must
-      // relocate it via move_region()'s alloc-and-copy path instead.
-      assert(!extent->is_stable_dirty());
-      //TODO: relocating logical extents doesn't support
-      //      mutation pending extents yet.
-      assert(extent->is_initial_pending() || extent->is_exist_clean());
+      // A stable-dirty extent may hold un-flushed deltas, and the delta of
+      // a mutation-pending extent is for the laddr of its prior instance --
+      // callers must relocate both via move_region()'s alloc-and-copy path
+      // instead. The other pending extents belong to this transaction
+      // alone, so it is enough to change their laddr.
+      assert(extent->is_initial_pending() ||
+             extent->is_exist_clean() ||
+             extent->is_exist_mutation_pending());
       extent->set_laddr(new_laddr);
       if (mapping.has_shadow_val()) {
         assert(extent->get_shadow());
@@ -1312,17 +1314,20 @@ TransactionManager::move_region(
         dst = co_await fresh_dst.next();
       }
     } else if (!src.is_zero_reserved()) {
-      // A loaded, stable-dirty extent may hold un-flushed deltas -- copy
-      // its current content into a fresh extent rather than relocate paddr.
+      // A loaded, stable-dirty extent may hold un-flushed deltas, and an
+      // extent mutated earlier in this transaction has a delta that is not
+      // even in the journal yet -- copy the current content into a fresh
+      // extent rather than relocate paddr.
       auto v = get_extent_if_linked(t, *(src.direct_cursor));
       LogicalChildNodeRef loaded_extent;
       if (v.has_child()) {
         loaded_extent = co_await v.get_child_fut_as<LogicalChildNode>();
       }
-      if (loaded_extent && loaded_extent->is_stable_dirty()) {
+      if (loaded_extent &&
+          (loaded_extent->is_stable_dirty() ||
+           loaded_extent->is_mutation_pending())) {
         using namespace crimson::os::seastore::omap_manager;
         using namespace crimson::os::seastore::log_manager;
-        ceph_assert(!src.has_shadow_val());
         auto this_dst_key = calc_dst_key();
         auto category = get_extent_category(src.get_extent_type());
         if (!loaded_extent->is_fully_loaded()) {
