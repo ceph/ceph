@@ -1916,6 +1916,17 @@ public:
       read_extent_futs, [](auto &fut) { return std::move(fut); });
   }
 
+  /// Compares the device with pin_crc for an extent that is loaded already.
+  /// Returns EIO if it does not match. That does not change the extent, its
+  /// content is still good. pin_paddr and pin_crc are what the LBA leaf had at
+  /// one time. If the extent is elsewhere now, or was rewritten in place,
+  /// pin_crc is not its checksum: what was dirty then may have been written to
+  /// the device since.
+  get_extent_ertr::future<> check_on_device(
+    CachedExtentRef extent,
+    paddr_t pin_paddr,
+    uint32_t pin_crc);
+
   /// Whether a read of new data compares it with the checksum in the LBA leaf,
   /// wherever it is written to, see has_leaf_checksum()
   bool is_new_data_checked() const {

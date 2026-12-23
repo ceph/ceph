@@ -54,6 +54,12 @@ public:
 	unlikely(flags & CEPH_OSD_OP_FLAG_FADVISE_NOCACHE)) {
       hint = NOCACHE;
     }
+    scrub = flags & CEPH_OSD_OP_FLAG_SCRUB;
+  }
+  /// Returns true for the reads of scrub. They have to find damage on the
+  /// device, so good data in the cache is not enough.
+  bool is_scrub() const {
+    return scrub;
   }
   bool operator==(const cache_hint_t &other) const {
     return hint == other.hint;
@@ -64,6 +70,7 @@ public:
 private:
   constexpr cache_hint_t(hint_t hint) : hint(hint) {}
   hint_t hint = hint_t::TOUCH;
+  bool scrub = false;
 };
 
 inline constexpr cache_hint_t CACHE_HINT_TOUCH = cache_hint_t::get_touch();

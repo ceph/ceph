@@ -323,7 +323,9 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
         obj,
         *(progress.offset),
         stride,
-        0
+        CEPH_OSD_OP_FLAG_FADVISE_SEQUENTIAL |
+        CEPH_OSD_OP_FLAG_FADVISE_DONTNEED |
+        CEPH_OSD_OP_FLAG_SCRUB
       ).safe_then([this, FNAME, stride, &obj, &progress, &entry, &pg](auto bl) {
         size_t offset = *progress.offset;
         DEBUGDPP("op: {}, obj: {}, progress: {} got offset {}",

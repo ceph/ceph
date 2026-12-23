@@ -1433,6 +1433,40 @@ seastar::future<> Cache::find_unreadable(
   });
 }
 
+Cache::get_extent_ertr::future<> Cache::check_on_device(
+  CachedExtentRef extent, paddr_t pin_paddr, uint32_t pin_crc)
+{
+  LOG_PREFIX(Cache::check_on_device);
+  auto is_current = [&] {
+    if (!extent->is_valid() || extent->get_paddr() != pin_paddr) {
+      return false;
+    }
+    // an in-place rewrite changes the checksum, but not the paddr
+    return !pin_paddr.is_absolute_random_block() ||
+      !extent->is_fully_loaded() ||
+      extent->get_last_committed_crc() == pin_crc;
+  };
+  if (!is_current() || !extent->is_stable_clean() ||
+      !has_leaf_checksum(*extent, pin_crc)) {
+    co_return;
+  }
+  auto ptr = create_extent_ptr_rand(extent->get_length());
+  // twice if it is bad, see finish_load()
+  for (int tries = 0; tries < 2; ++tries) {
+    const bool good = co_await read_and_verify(pin_paddr, ptr, pin_crc);
+    if (good) {
+      co_return;
+    }
+    if (!is_current()) {
+      DEBUG("moved or changed since -- {}", *extent);
+      co_return;
+    }
+  }
+  ERROR("damaged on the device -- {}", *extent);
+  co_await get_extent_ertr::future<>(
+    crimson::ct_error::input_output_error::make());
+}
+
 CachedExtentRef Cache::alloc_remapped_extent_by_type(
   Transaction &t,
   extent_types_t type,

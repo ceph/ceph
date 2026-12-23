@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <seastar/util/later.hh>
+
 #include "test/crimson/gtest_seastar.h"
 #include "test/crimson/seastore/transaction_manager_test_state.h"
 
@@ -425,9 +427,11 @@ struct object_data_handler_test_t:
   }
 
   // Rewrites the extent at offset like the cleaner does
-  void rewrite_extent(objaddr_t offset) {
+  void rewrite_extent(
+    objaddr_t offset,
+    Transaction::src_t src = Transaction::src_t::CLEANER_MAIN) {
     auto t = tm->create_transaction(
-      Transaction::src_t::CLEANER_MAIN,
+      src,
       "test_rewrite_extent",
       CACHE_HINT_NOCACHE);
     std::vector<CachedExtentRef> extents;
@@ -448,6 +452,15 @@ struct object_data_handler_test_t:
 	return tm->submit_transaction_direct(t);
       });
     }).unsafe_get();
+  }
+
+  bool scrub_is_eio(objaddr_t offset, extent_len_t len) {
+    auto t = tm->create_transaction(
+      Transaction::src_t::READ,
+      "test_scrub",
+      cache_hint_t(CEPH_OSD_OP_FLAG_FADVISE_DONTNEED |
+		   CEPH_OSD_OP_FLAG_SCRUB));
+    return batch_is_eio(*t, offset, len).get();
   }
 
   // Unaligned writes to a damaged extent: they must not fail, and they must
@@ -1513,6 +1526,170 @@ TEST_P(object_data_handler_test_t, read_wrong_once_shared_extent) {
       read(base, len);
       read(base, len, snap);
     }
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, scrub_bad_checksum) {
+  run_async([this] {
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    read(base, len);
+    EXPECT_FALSE(scrub_is_eio(base, len));
+
+    const auto damaged = get_paddr(base) + (8 << 10);
+    flip_byte(damaged);
+    // the data in the cache is good, only scrub must look at the device
+    read(base, len);
+    EXPECT_TRUE(scrub_is_eio(base, len));
+    read(base, len);
+
+    flip_byte(damaged);
+    EXPECT_FALSE(scrub_is_eio(base, len));
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, scrub_bad_checksum_partly_cached) {
+  run_async([this] {
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    restart();
+    // without the full check, this loads only a part of the extent
+    read(base, 4 << 10);
+    const auto damaged = get_paddr(base);
+    flip_byte(damaged);
+
+    // the rest comes from the device, the damaged part from the cache
+    EXPECT_TRUE(scrub_is_eio(base, len));
+    flip_byte(damaged);
+    EXPECT_FALSE(scrub_is_eio(base, len));
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, scrub_wrong_once) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot do that
+    }
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    read(base, len);
+    const auto paddr = get_paddr(base) + (8 << 10);
+    get_segment_device()->set_misread(paddr, 1);
+    EXPECT_FALSE(scrub_is_eio(base, len));
+    get_segment_device()->set_misread(paddr, 2);
+    EXPECT_TRUE(scrub_is_eio(base, len));
+    EXPECT_FALSE(scrub_is_eio(base, len));
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, scrub_moved_extent) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // there, the extent is written to where it was
+    }
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    auto get_crc = [&, this] {
+      auto t = create_read_transaction();
+      return get_extent(*t, base, len)->get_last_committed_crc();
+    };
+    write(base, len, 'a');
+    const auto old_paddr = get_paddr(base);
+    const auto old_crc = get_crc();
+
+    // scrub looked the extent up when it was dirty, before it was moved
+    enable_delta_based_overwrite();
+    write(base + (8 << 10), 4 << 10, 'b');
+    disable_delta_based_overwrite();
+    EXPECT_EQ(get_paddr(base), old_paddr);
+    rewrite_extent(base);
+    const auto new_paddr = get_paddr(base);
+    EXPECT_NE(new_paddr, old_paddr);
+    const auto new_crc = get_crc();
+    EXPECT_NE(new_crc, old_crc);
+
+    auto check_is_eio = [&, this](paddr_t paddr, checksum_t crc) {
+      auto t = create_read_transaction();
+      return cache->check_on_device(
+	get_extent(*t, base, len), paddr, crc
+      ).safe_then([] {
+	return seastar::make_ready_future<bool>(false);
+      }).handle_error(
+	crimson::ct_error::input_output_error::handle([] {
+	  return seastar::make_ready_future<bool>(true);
+	}),
+	crimson::ct_error::assert_all("unexpected error")
+      ).get();
+    };
+    EXPECT_FALSE(check_is_eio(old_paddr, old_crc));
+    EXPECT_FALSE(check_is_eio(new_paddr, new_crc));
+    EXPECT_TRUE(check_is_eio(new_paddr, old_crc));
+    EXPECT_FALSE(scrub_is_eio(base, len));
+    read(base, len);
+    enable_max_extent_size();
+  });
+}
+
+// Scrub has looked up the mapping of a dirty extent when it is written back
+// inplace: then only the checksum changes, not the address.
+TEST_P(object_data_handler_test_t, scrub_inplace_rewritten_extent) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) == "segmented") {
+      return; // there, the extent moves, see scrub_moved_extent
+    }
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    auto get_crc = [&, this] {
+      auto t = create_read_transaction();
+      return get_extent(*t, base, len)->get_last_committed_crc();
+    };
+    write(base, len, 'a');
+    const auto paddr = get_paddr(base);
+    const auto old_crc = get_crc();
+
+    enable_delta_based_overwrite();
+    write(base + (8 << 10), 4 << 10, 'b');
+    disable_delta_based_overwrite();
+    rewrite_extent(base, Transaction::src_t::TRIM_DIRTY);
+    EXPECT_EQ(get_paddr(base), paddr);
+    const auto new_crc = get_crc();
+    EXPECT_NE(new_crc, old_crc);
+
+    auto check_is_eio = [&, this](checksum_t crc) {
+      auto t = create_read_transaction();
+      return cache->check_on_device(
+	get_extent(*t, base, len), paddr, crc
+      ).safe_then([] {
+	return seastar::make_ready_future<bool>(false);
+      }).handle_error(
+	crimson::ct_error::input_output_error::handle([] {
+	  return seastar::make_ready_future<bool>(true);
+	}),
+	crimson::ct_error::assert_all("unexpected error")
+      ).get();
+    };
+    // the object is good
+    EXPECT_FALSE(check_is_eio(old_crc));
+    EXPECT_FALSE(check_is_eio(new_crc));
+    EXPECT_FALSE(scrub_is_eio(base, len));
+    // the check does look at the device
+    flip_byte(paddr + (8 << 10));
+    EXPECT_TRUE(check_is_eio(new_crc));
+    EXPECT_TRUE(scrub_is_eio(base, len));
+    flip_byte(paddr + (8 << 10));
+    read(base, len);
     enable_max_extent_size();
   });
 }

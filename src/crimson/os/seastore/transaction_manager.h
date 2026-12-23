@@ -409,6 +409,8 @@ public:
     }
   private:
     TCachedExtentRef<T> extent;
+    // what the LBA leaf had when the extent was looked up
+    paddr_t pin_paddr = P_ADDR_NULL;
     checksum_t pin_crc = CRC_NULL;
     std::function<void (T &)> on_read;
 
@@ -463,6 +465,7 @@ public:
 	}
 	SUBTRACET(seastore_tm, "{} {}~{}",
 	  t, pin.mapping, pin.partial_off, pin.partial_len);
+	pin.pin_paddr = pin.mapping.get_val();
 	pin.pin_crc = pin.mapping.get_checksum();
 	auto ret = get_extent_if_linked(t, *(pin.mapping.direct_cursor));
 	if (ret.has_child() == 1) {
@@ -506,6 +509,16 @@ public:
       extents.emplace_back(pin.get_read_extent_param(
 	full_extent_integrity_check));
     }
+    // What is not in the cache is read from the device below. Of an extent that
+    // is partly in the cache, that is only the rest.
+    std::vector<const U*> cached_pins;
+    if (t.get_cache_hint().is_scrub()) {
+      for (auto &pin : pins) {
+	if (pin.extent && pin.extent->get_loaded_length() > 0) {
+	  cached_pins.push_back(&pin);
+	}
+      }
+    }
     co_await cache->read_extents_maybe_partial(t, std::move(extents));
     for (auto &pin : pins) {
       pin.read_succeeded();
@@ -516,6 +529,14 @@ public:
 	co_await base_iertr::future<>(
 	  crimson::ct_error::input_output_error::make());
       }
+    }
+    if (!cached_pins.empty()) {
+      co_await trans_intr::parallel_for_each(
+	cached_pins, [this](auto &pin) {
+	return trans_intr::make_interruptible(
+	  cache->check_on_device(
+	    pin->extent, pin->pin_paddr, pin->pin_crc));
+      });
     }
   }
 
