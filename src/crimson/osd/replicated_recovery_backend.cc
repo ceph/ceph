@@ -129,69 +129,70 @@ ReplicatedRecoveryBackend::maybe_push_shards(
 
 RecoveryBackend::interruptible_future<>
 ReplicatedRecoveryBackend::maybe_pull_missing_obj(
-  const hobject_t& soid,
+  hobject_t soid,
   eversion_t need)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::maybe_pull_missing_obj);
   DEBUGDPP("{}, {}", pg, soid, need);
-  pg_missing_tracker_t local_missing = pg.get_local_missing();
-  if (!local_missing.is_missing(soid)) {
-    // object is not missing, don't pull
-    return seastar::make_ready_future<>();
-  }
-  return interruptor::repeat_eagain([FNAME, this, soid, need] {
-    using prepare_pull_iertr =
-      crimson::osd::ObjectContextLoader::load_obc_iertr::extend<
-        crimson::ct_error::eagain>;
+  // if the object is not missing, there is nothing to pull
+  bool pulled = !pg.is_missing_object(soid);
+  while (!pulled) {
+    // Only a clone needs its head, for the snap set. Do not load a head that
+    // is to be pulled: the primary may have an old or damaged copy of it.
+    auto head_manager = pg.obc_loader.get_obc_manager(
+      soid.get_head(), false /* resolve_clone */);
+    crimson::osd::ObjectContextRef head;
+    if (soid.is_snap()) {
+      const bool loaded = co_await pg.obc_loader.load_and_lock(
+        head_manager, RWState::RWREAD
+      ).si_then([]() -> bool {
+        return true;
+      }).handle_error_interruptible(
+        crimson::osd::PG::load_obc_ertr::all_same_way(
+          [](const auto&) -> bool {
+          return false;
+        })
+      );
+      if (!loaded) {
+        ERRORDPP("cannot load the head of {}", pg, soid);
+        ceph_abort_msg("cannot load the head of a clone that is missing");
+      }
+      head = head_manager.get_head_obc();
+    }
+    if (pg.get_peering_state().get_missing_loc()
+          .get_locations(soid).empty()) {
+      // The source of the last attempt has gone down, or does not have the
+      // object after all, and there is no other. Fail, so that our caller
+      // ends the recovery: the object is unfound now, which everyone who
+      // needs it checks before starting another one.
+      WARNDPP("no source is left for {}", pg, soid);
+      throw std::runtime_error(
+        fmt::format("no source is left for {}", soid));
+    }
+    auto& recovery_waiter = get_recovering(soid);
+    // from the last attempt, if that was answered at all
+    recovery_waiter.obc.reset();
+    auto& pull_info = recovery_waiter.pull_info.emplace();
+    PullOp pull_op;
+    prepare_pull(head, pull_op, pull_info, soid, need);
+    head_manager.release();
+    // Wait from now on. The answer, or the news that the source has gone
+    // down, can come before the send returns.
+    auto answered = recovery_waiter.wait_for_pull();
+    const int source = pull_info.from.osd;
 
-    return seastar::do_with(
-      PullOp{},
-      std::optional<seastar::future<>>{},
-      [FNAME, this, soid, need](PullOp &pull_op,
-				std::optional<seastar::future<>> &pulled) {
-        return pg.obc_loader.with_obc<RWState::RWREAD>(soid.get_head(),
-          [FNAME, this, soid, need, &pull_op, &pulled](auto head, auto) {
-          if (pg.get_peering_state().get_missing_loc()
-                .get_locations(soid).empty()) {
-            // The source of the last attempt has gone down, or does not have
-            // the object after all, and there is no other. Fail, so that our
-            // caller ends the recovery: the object is unfound now, which
-            // everyone who needs it checks before starting another one.
-            WARNDPP("no source is left for {}", pg, soid);
-            throw std::runtime_error(
-              fmt::format("no source is left for {}", soid));
-          }
-          auto& recovery_waiter = get_recovering(soid);
-          recovery_waiter.pull_info.emplace();
-          auto &pull_info = *recovery_waiter.pull_info;
-          prepare_pull(head, pull_op, pull_info, soid, need);
-          // Wait from now on. The answer, or the news that the source has gone
-          // down, can come before the send returns.
-          pulled = recovery_waiter.wait_for_pull();
-          return seastar::now();
-        }).si_then([this, soid, &pull_op, &pulled]() {
-            auto& recovery_waiter = get_recovering(soid);
-            auto &pull_info = *recovery_waiter.pull_info;
-            auto msg = crimson::make_message<MOSDPGPull>();
-            msg->from = pg.get_pg_whoami();
-            msg->set_priority(pg.get_recovery_op_priority());
-            msg->pgid = pg.get_pgid();
-            msg->map_epoch = pg.get_osdmap_epoch();
-            msg->min_epoch = pg.get_last_peering_reset();
-            msg->set_pulls({std::move(pull_op)});
-            return shard_services.send_to_osd(
-              pull_info.from.osd,
-              std::move(msg),
-              pg.get_osdmap_epoch()
-            ).then([&pulled]() -> prepare_pull_iertr::future<> {
-                return std::move(*pulled);
-              });
-           });
-       });
-  }).handle_error_interruptible(
-    crimson::ct_error::assert_all("{} {} error with {} need {}",
-                                      std::cref(pg), FNAME, soid, need)
-  );
+    auto msg = crimson::make_message<MOSDPGPull>();
+    msg->from = pg.get_pg_whoami();
+    msg->set_priority(pg.get_recovery_op_priority());
+    msg->pgid = pg.get_pgid();
+    msg->map_epoch = pg.get_osdmap_epoch();
+    msg->min_epoch = pg.get_last_peering_reset();
+    msg->set_pulls({std::move(pull_op)});
+    co_await interruptor::make_interruptible(
+      shard_services.send_to_osd(
+        source, std::move(msg), pg.get_osdmap_epoch()));
+    pulled = co_await interruptor::make_interruptible(std::move(answered));
+  }
 }
 
 RecoveryBackend::interruptible_future<>
@@ -543,8 +544,8 @@ void ReplicatedRecoveryBackend::prepare_pull(
   ceph_assert(!locs.empty());
   pg_shard_t fromshard = *(locs.begin());
 
-  auto [recovery_info, clone_locks] =
-    set_recovery_info(soid, head_obc->ssc);
+  auto [recovery_info, clone_locks] = set_recovery_info(
+    soid, head_obc ? head_obc->ssc : crimson::osd::SnapSetContextRef{});
   pull_op.recovery_info = std::move(recovery_info);
   pull_info.clone_locks = std::move(clone_locks);
   pull_op.soid = soid;
@@ -1146,9 +1147,9 @@ ReplicatedRecoveryBackend::handle_pull_response(
     // it does not resolve the 'pulled' promise that maybe_pull_missing_obj()
     // is parked on.  Fail that wait explicitly, or the puller - and every
     // client op blocked behind it - hangs until the next peering interval.
-    // repeat_pull() completes it with eagain so recovery retries, and since
-    // the peer has just been marked missing the retry picks another shard,
-    // or ends the recovery if there is none.
+    // repeat_pull() completes it so that recovery retries, and since the
+    // peer has just been marked missing the retry picks another shard, or
+    // ends the recovery if there is none.
     // Classic does the same via _failed_pull() -> on_failed_pull()+clear_pull().
     waiter->repeat_pull();
     co_return;

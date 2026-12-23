@@ -202,7 +202,8 @@ public:
       WaitForObjectRecovery, boost::thread_unsafe_counter>,
     public crimson::BlockerT<WaitForObjectRecovery> {
       crimson::osd::PG &pg;
-    std::optional<seastar::shared_promise<>> readable, recovered, pulled;
+    std::optional<seastar::shared_promise<>> readable, recovered;
+    std::optional<seastar::shared_promise<bool>> pulled;
     std::map<pg_shard_t, seastar::shared_promise<>> pushes;
   public:
     static constexpr const char* type_name = "WaitForObjectRecovery";
@@ -256,9 +257,11 @@ public:
       }
       return wait_track_blocking(trigger, recovered->get_shared_future());
     }
-    seastar::future<> wait_for_pull() {
+    /// true if the object has been pulled, false if the pull is to be
+    /// repeated
+    seastar::future<bool> wait_for_pull() {
       if (!pulled) {
-	pulled = seastar::shared_promise<>();
+	pulled = seastar::shared_promise<bool>();
       }
       return pulled->get_shared_future();
     }
@@ -282,15 +285,14 @@ public:
     }
     void set_pulled() {
       if (pulled) {
-	pulled->set_value();
+	pulled->set_value(true);
 	pulled.reset();
       }
     }
     void repeat_pull() {
       ceph_assert(pulled);
-      pulled->set_exception(crimson::ct_error::eagain::exception_ptr());
-      // Drop the failed promise so the retry's wait_for_pull() creates a
-      // fresh one instead of getting the already-failed future back.
+      pulled->set_value(false);
+      // Drop the promise so the retry's wait_for_pull() creates a fresh one.
       pulled.reset();
     }
     bool is_pulling() const {
