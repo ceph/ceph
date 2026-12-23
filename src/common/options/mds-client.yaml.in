@@ -1,6 +1,9 @@
 # -*- mode: YAML -*-
 ---
 
+headers: |
+  #include <cstdint>
+  #include "common/strtol.h"
 options:
 - name: client_cache_size
   type: size
@@ -11,6 +14,41 @@ options:
   services:
   - mds_client
   with_legacy: true
+- name: client_report_file_blksize
+  type: size
+  level: advanced
+  desc: Override the file block size reported by stat/statx
+  long_desc: If non-zero, the userspace client reports this value as st_blksize /
+    stx_blksize. The value must be a power of two and at most UINT32_MAX. If
+    zero (the default), the reported block size is the larger of the file stripe
+    unit and 4KiB. This does not change I/O or layout behavior.
+  fmt_desc: If set (non-zero), report this block size from ``stat``/``statx``
+    instead of ``max(stripe_unit, 4096)``. Must be 0 or a power of two.
+  default: 0
+  min: 0
+  max: 4_G
+  services:
+  - mds_client
+  flags:
+  - runtime
+  validator: |
+    [](std::string *value, std::string *error_message) {
+      std::string parse_err;
+      uint64_t v = strict_iecstrtoll(*value, &parse_err);
+      if (!parse_err.empty()) {
+        *error_message = parse_err;
+        return -EINVAL;
+      }
+      if (v > UINT32_MAX) {
+        *error_message = "value exceeds UINT32_MAX";
+        return -EINVAL;
+      }
+      if (v != 0 && (v & (v - 1)) != 0) {
+        *error_message = "value must be 0 or a power of two";
+        return -EINVAL;
+      }
+      return 0;
+    }
 - name: client_cache_mid
   type: float
   level: advanced
