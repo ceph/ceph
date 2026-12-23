@@ -269,6 +269,9 @@ public:
   bool is_locked_for_excl() const {
     return lock.is_excl_acquired();
   }
+  bool is_write_pending() const {
+    return lock.get_writers() > 0 || lock.is_excl_acquired();
+  }
 
   bool get_recovery_read() {
     if (lock.try_lock_for_read()) {

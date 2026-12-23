@@ -621,6 +621,221 @@ function TEST_repair_of_copies_that_differ() {
     no_osd_crashed $dir || return 1
 }
 
+# The data of the only copy that is left does not match the digest in its object
+# info, and there is nothing to compare it with. A repair must leave it alone and
+# say so, and not take the data as good and copy it.
+function TEST_repair_of_the_only_copy_left() {
+    local dir=$1
+
+    local SIZE=3
+    setup_cluster $dir || return 1
+    # writing the whole object puts its digest in the object info
+    put_objects $dir kept last || return 1
+    local -a acting=($(get_osds $POOL obj))
+    echo "acting ${acting[*]}: only osd.${acting[0]} keeps a copy, a wrong one"
+    make_file $dir/wrong 64
+    sleep 5
+    local id
+    for id in ${acting[*]}; do
+        stop_osd $dir $id || return 1
+        if [ $id = ${acting[0]} ]; then
+            store_tool $dir $id last set-bytes $dir/wrong || return 1
+        else
+            store_tool $dir $id last remove || return 1
+        fi
+        start_osd $id || return 1
+        wait_for_clean || return 1
+    done
+
+    pg_deep_scrub $PG || return 1
+    wait_for_pg_state inconsistent || return 1
+    ceph pg repair $PG || return 1
+    wait_for_pg_state failed_repair || return 1
+    local i
+    for ((i = 0; i < 30; i++)); do
+        timeout 60 ceph log last 1000 error cluster |
+            grep -q ':last:head : can not repair, every copy has an error' && break
+        sleep 1
+    done
+    if [ $i = 30 ]; then
+        echo "WRONG last: the cluster log does not say that it was not repaired"
+        return 1
+    fi
+    if [ $(count_in_logs $dir 'repairing object info data_digest') != 0 ] ||
+            [ $(count_in_logs $dir 'Marked object .* as missing') != 0 ]; then
+        echo "WRONG last: the wrong data was taken as good"
+        return 1
+    fi
+
+    pg_deep_scrub $PG || return 1
+    copies_with_errors $dir > $dir/errors || return 1
+    cat $dir/errors
+    if ! grep -q "last osd.${acting[0]} .*data_digest_mismatch_info" $dir/errors ||
+            [ $(grep -c '^last .*missing' $dir/errors) != 2 ]; then
+        echo "WRONG last: a scrub does not find the damage any more"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+
+    # the right data is found in some other place
+    stop_osd $dir ${acting[0]} || return 1
+    store_tool $dir ${acting[0]} last set-bytes $dir/last.data || return 1
+    start_osd ${acting[0]} || return 1
+    wait_for_clean || return 1
+    repair $PG || return 1
+    wait_for_clean || return 1
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
+# A deep scrub as the OSD starts it by itself: only such a scrub repairs
+# automatically if there are few errors.
+function periodic_deep_scrub() {
+    # from the primary: what 'ceph pg dump' shows is some seconds old
+    local last_scrub=$(get_last_scrub_stamp $PG last_scrub_stamp query)
+    [ -n "$last_scrub" ] || return 1
+    timeout 60 ceph pg $PG schedule-deep-scrub || return 1
+    wait_for_scrub $PG "$last_scrub"
+}
+
+# An automatic repair repairs all errors, or nothing if there are more than
+# osd_scrub_auto_repair_num_errors: also if a scrub finds them one by one.
+function TEST_auto_repair_has_a_limit() {
+    local dir=$1
+
+    local SIZE=3
+    local OSD_ARGS="--osd-scrub-auto-repair=true --osd-scrub-chunk-max=1"
+    OSD_ARGS+=" --osd-scrub-auto-repair-num-errors=2"
+    setup_cluster $dir || return 1
+    put_objects $dir lost1 lost2 lost3 kept || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local id=${acting[1]}
+    sleep 5
+    stop_osd $dir $id || return 1
+    local name
+    for name in lost1 lost2 lost3; do
+        store_tool $dir $id $name remove || return 1
+    done
+    start_osd $id || return 1
+    wait_for_clean || return 1
+
+    periodic_deep_scrub || return 1
+    wait_for_pg_state inconsistent || return 1
+    if [ $(count_in_logs $dir 'Marked object .* as missing') != 0 ]; then
+        echo "WRONG $PG: there was a repair in spite of 3 damaged objects"
+        return 1
+    fi
+    if [ $(count_in_logs $dir 'no automatic repair: 3 damaged') = 0 ]; then
+        echo "WRONG $PG: the log does not say why there was no repair"
+        return 1
+    fi
+
+    for id in $OSDS; do
+        set_config osd $id osd_scrub_auto_repair_num_errors 3 || return 1
+    done
+    periodic_deep_scrub || return 1
+    wait_for_clean || return 1
+    check_every_copy $dir || return 1
+    if [[ "$(pg_state)" == *inconsistent* ]]; then
+        echo "WRONG $PG: it is still inconsistent"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+}
+
+# A shallow scrub finds two damaged objects, with two errors each. That is not
+# too much for the limit of two objects, so a deep scrub follows and repairs.
+function TEST_auto_repair_after_a_shallow_scrub() {
+    local dir=$1
+
+    local SIZE=3
+    local OSD_ARGS="--osd-scrub-auto-repair=true"
+    OSD_ARGS+=" --osd-scrub-auto-repair-num-errors=2"
+    setup_cluster $dir || return 1
+    put_objects $dir damaged1 damaged2 kept || return 1
+    local -a acting=($(get_osds $POOL obj))
+    sleep 5
+    local name
+    stop_osd $dir ${acting[1]} || return 1
+    for name in damaged1 damaged2; do
+        store_tool $dir ${acting[1]} $name remove || return 1
+    done
+    start_osd ${acting[1]} || return 1
+    wait_for_clean || return 1
+    stop_osd $dir ${acting[2]} || return 1
+    for name in damaged1 damaged2; do
+        store_tool $dir ${acting[2]} $name rm-attr _ || return 1
+    done
+    start_osd ${acting[2]} || return 1
+    wait_for_clean || return 1
+
+    timeout 60 ceph pg $PG schedule-scrub || return 1
+    local i
+    for ((i = 0; i < 90; i++)); do
+        [ $(count_in_logs $dir 'Marked object .* as missing') = 4 ] && break
+        sleep 1
+    done
+    if [ $i = 90 ]; then
+        echo "WRONG $PG: the two objects were not repaired"
+        return 1
+    fi
+    wait_for_clean || return 1
+    pg_deep_scrub $PG || return 1
+    if [[ "$(pg_state)" == *inconsistent* ]]; then
+        echo "WRONG $PG: it is still inconsistent"
+        return 1
+    fi
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
+# The object is written again and again after its own scrub, and so also at the
+# end of the scrub of the PG, when the repair starts. A copy that a write is on
+# its way to must not be marked as missing. So the repair waits for a scrub
+# without such writes.
+function TEST_auto_repair_of_an_object_in_use() {
+    local dir=$1
+
+    local SIZE=3
+    local OSD_ARGS="--osd-scrub-auto-repair=true --osd-scrub-chunk-max=1"
+    OSD_ARGS+=" --osd-scrub-sleep=1"
+    setup_cluster $dir || return 1
+    put_unnoticed $dir || return 1
+    # by their hashes, 6 of the objects are scrubbed after otherattr
+    put_objects $dir $(seq -f obj%g 1 8) || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local id=${acting[1]}
+    sleep 5
+    stop_osd $dir $id || return 1
+    echo -n red > $dir/red
+    store_tool $dir $id otherattr set-attr _colour $dir/red || return 1
+    start_osd $id || return 1
+    wait_for_clean || return 1
+
+    timeout 60 ceph pg $PG schedule-deep-scrub || return 1
+    # there is a second scrub right after the first one
+    local i skipped
+    for ((i = 0; i < 600; i++)); do
+        timeout 60 rados -p $POOL put otherattr $dir/part --offset 4096 || return 1
+        skipped=$(count_in_logs $dir 'not repairing .*:otherattr:head')
+        [ $skipped -ge 2 ] && break
+        sleep 0.2
+    done
+    if [ $i = 600 ]; then
+        echo "WRONG otherattr: $skipped scrubs have left it alone, not 2"
+        return 1
+    fi
+    dd if=$dir/part of=$dir/otherattr.data bs=1024 seek=4 conv=notrunc \
+        2>/dev/null || return 1
+    no_osd_crashed $dir || return 1
+
+    periodic_deep_scrub || return 1
+    wait_for_clean || return 1
+    is_repaired $dir $id || return 1
+    check_objects $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 # wait_for_backfillfull <0 or 1>: until the osdmap has all or none of $OSDS
 # as too full for a backfill
 function wait_for_backfillfull() {
