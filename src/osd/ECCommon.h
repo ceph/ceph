@@ -747,7 +747,11 @@ struct ECCommon {
         std::move(to_read),
         [this](ec_extents_t &&results) {
           for (auto &&[oid, result]: results) {
-            extent_cache.read_done(oid, std::move(result.shard_extent_map));
+            if (result.err) {
+              read_failed(oid, result.err);
+            } else {
+              extent_cache.read_done(oid, std::move(result.shard_extent_map));
+            }
           }
         });
     }
@@ -760,6 +764,7 @@ struct ECCommon {
     eversion_t completed_to;
     eversion_t committed_to;
     void start_rmw(OpRef op);
+    void read_failed(const hobject_t &oid, int err);
     void cache_ready(Op &op);
     void try_finish_rmw();
     void finish_rmw(OpRef const &op);

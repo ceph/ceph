@@ -804,6 +804,9 @@ public:
     // not needed yet: replace with not a stub (needs to be wired up to monc)
     return OstreamTemp(CLOG_ERROR, nullptr);
   }
+  OstreamTemp clog_error() final {
+    return get_clog_error();
+  }
 
   ceph::signedspan get_mnow() const final;
   HeartbeatStampsRef get_hb_stamps(int peer) final;

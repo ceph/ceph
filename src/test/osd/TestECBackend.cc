@@ -270,6 +270,10 @@ public:
     return *perf_logger;
   }
 
+  OstreamTemp clog_error() override {
+    return OstreamTemp(CLOG_ERROR, nullptr);
+  }
+
   DoutPrefixProvider *get_dpp() override {
     return nullptr;
   }

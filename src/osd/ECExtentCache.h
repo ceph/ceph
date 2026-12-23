@@ -65,6 +65,9 @@
  * must not call read_done() from inside backend_read(): the read must complete
  * later. The cache issues reads while it iterates its op lists (for example in
  * Object::invalidate()), and read_done() can complete and remove those ops.
+ * If the read fails, the client must not call read_done(): data missing from
+ * the buffers would be taken for zeros. The ops that wait for the read, and
+ * those behind them, then stay queued until on_change().
  *
  * When the cache is ready, it will call back the lambda passed to execute.
  * The client is expected to populate the write data, including any parity
