@@ -966,6 +966,12 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     //    the head.
     rollback_to = resolved_obc;
     //    Copy clone obc.os.oi to os.oi
+    if (os.oi.is_omap()) {
+      delta_stats.num_objects_omap--;
+    }
+    if (resolved_obc->obs.oi.is_omap()) {
+      delta_stats.num_objects_omap++;
+    }
     os.oi.clear_flag(object_info_t::FLAG_WHITEOUT);
     os.oi.copy_user_bits(resolved_obc->obs.oi);
     delta_stats.num_bytes -= os.oi.size;
@@ -2054,6 +2060,7 @@ PGBackend::omap_clear(
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
   os.oi.clear_flag(object_info_t::FLAG_OMAP);
+  delta_stats.num_objects_omap--;
   return omap_clear_ertr::now();
 }
 
