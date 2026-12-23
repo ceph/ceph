@@ -152,9 +152,10 @@ void ECRecoveryBackend::finish_read_later(ceph_tid_t tid)
 {
   const epoch_t epoch = pg.get_osdmap_epoch();
   gate.dispatch_in_background("finish_read_later", pg,
-    [tid, epoch, pgref=Ref<PG>{&pg}, this] {
+    [tid, epoch, pgref=Ref<PG>{&pg}, this]() mutable {
     // The caller goes through the reads, and handles a new osdmap.
-    return seastar::yield().then([tid, epoch, pgref, this]() mutable {
+    return seastar::yield().then(
+      [tid, epoch, pgref=std::move(pgref), this]() mutable {
       return interruptor::with_interruption([tid, epoch, this]
         -> interruptible_future<> {
 	auto& reads = read_pipeline.tid_to_read_map;
