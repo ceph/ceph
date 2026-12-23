@@ -2358,15 +2358,17 @@ bool DaemonServer::_handle_command(
       return true;
     }
     // Validate ceph_version format. The pattern is generic and  matches
-    // the upstream and downstream version formats. Note that the suffix
-    // matches either the upstream Git format or the downstream OS format.
+    // the upstream and downstream version formats. Note that the optional
+    // suffix matches either the upstream Git format or the downstream OS
+    // format. Release builds have no suffix.
     std::regex ceph_version_pattern
-      (R"(^(\d+)\.(\d+)\.(\d+)-(\d+)(-g[0-9a-f]+|\.el\d+[a-z]+)$)");
+      (R"(^(\d+)\.(\d+)\.(\d+)(-(\d+)(-g[0-9a-f]+|(\.\w+)*\.el\d+[a-z]+))?$)");
     std::smatch matches;
     if (!std::regex_match(ceph_version, matches, ceph_version_pattern)) {
       ss << "Invalid Ceph version (short) format. The format to use is the"
          << " same as 'ceph_version_short' found in OSD metadata."
-         << " Examples: \"20.3.0-3803-g63ca1ffb5a2\", \"20.1.0-144.el9cp\".";
+         << " Examples: \"20.2.1\", \"20.3.0-3803-g63ca1ffb5a2\","
+         << " \"20.1.0-144.el9cp\".";
       cmdctx->reply(-EINVAL, ss);
       return true;
     }
