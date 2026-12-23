@@ -870,7 +870,9 @@ int ObjectStoreTool::export_file(ObjectStore *store, coll_t cid, ghobject_t &obj
     bufferptr bp;
     bufferlist bl;
     ret = store->getattr(ch, obj, OI_ATTR, bp);
-    if (ret < 0) {
+    if (ret == -ENODATA && !obj.is_no_gen()) {
+      // parts of an object, kept to roll back an EC write
+    } else if (ret < 0) {
       cerr << "getattr failure: " << cpp_strerror(ret)
            << " at obj:" << obj
            << (force ? " IGNORED" : "")
@@ -1026,7 +1028,9 @@ int ObjectStoreTool::export_files(ObjectStore *store, coll_t coll, bool force)
 	 i != objects.end();
 	 ++i) {
       ceph_assert(!i->hobj.is_meta());
-      if (i->is_pgmeta() || i->hobj.is_temp() || !i->is_no_gen()) {
+      // This includes the objects that an EC PG needs to roll back the last
+      // entries of its log.
+      if (i->is_pgmeta() || i->hobj.is_temp()) {
 	continue;
       }
       r = export_file(store, coll, *i, force);
