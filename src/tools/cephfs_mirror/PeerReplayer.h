@@ -764,7 +764,7 @@ private:
     return m_active_datasync_threads.load(std::memory_order_relaxed);
   }
   void mark_and_notify_syncms_to_backoff(int err);
-  void mark_all_syncms_to_backoff_unlocked(int err);
+  void mark_all_syncms_to_backoff(int err);
   void notify_all_syncms_to_backoff();
 
   boost::optional<std::string> pick_directory();
@@ -842,9 +842,6 @@ private:
 
   // add syncm to syncm_q
   void enqueue_syncm(const std::shared_ptr<SyncMechanism>& item);
-  ceph::mutex& get_smq_lock() {
-    return smq_lock;
-  }
   int get_num_queued_snapshots_unlocked() {
     return syncm_q.size();
   }

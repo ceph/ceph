@@ -2408,7 +2408,9 @@ void PeerReplayer::SyncMechanism::push_dataq_entry(SyncEntry e) {
 }
 
 bool PeerReplayer::SyncMechanism::pop_dataq_entry(SyncEntry &out_entry) {
-  std::unique_lock smq_lock(m_peer_replayer.get_smq_lock());
+  // smq_lock is not taken here. This waits for the crawler to queue entries,
+  // which can take long, and smq_lock is needed by every data sync thread and
+  // crawler of the peer.
   std::unique_lock lock(sdq_lock);
   dout(20) << ": snapshot data replayer waiting on m_sync_dataq, syncm=" << this << dendl;
   while (true) {
@@ -2428,7 +2430,9 @@ bool PeerReplayer::SyncMechanism::pop_dataq_entry(SyncEntry &out_entry) {
         set_datasync_error_unlocked(r);
         dout(5) << ": snapshot data replayer, mirroring cancelled for syncm=" << this << dendl;
       } else { //shutdown/blocklist
-        m_peer_replayer.mark_all_syncms_to_backoff_unlocked(r);
+        // takes smq_lock and the sdq_lock of each syncm
+        lock.unlock();
+        m_peer_replayer.mark_all_syncms_to_backoff(r);
       }
       return false;
     }
@@ -3601,22 +3605,22 @@ void PeerReplayer::mark_and_notify_syncms_to_backoff(int err) {
   smq_cv.notify_all();
 }
 
-void PeerReplayer::mark_all_syncms_to_backoff_unlocked(int err) {
-  // caller holds the smq_lock and sdq_lock
-  ceph_assert(ceph_mutex_is_locked_by_me(smq_lock));
+void PeerReplayer::mark_all_syncms_to_backoff(int err) {
+  // caller holds neither the smq_lock nor any sdq_lock
+  std::unique_lock smq_l(smq_lock);
   for (auto& syncm : syncm_q) {
-    ceph_assert(ceph_mutex_is_locked_by_me(syncm->get_sdq_lock()));
+    std::unique_lock sdq_l(syncm->get_sdq_lock());
     syncm->set_datasync_error_unlocked(err);
     syncm->mark_backoff_unlocked();
   }
 }
 
 void PeerReplayer::notify_all_syncms_to_backoff() {
-  // caller holds the smq_lock and sdq_lock
+  // caller holds the smq_lock, but no sdq_lock
   ceph_assert(ceph_mutex_is_locked_by_me(smq_lock));
   if (get_active_datasync_threads() == 1) { //Last thread
     for (auto& syncm : syncm_q) {
-      ceph_assert(ceph_mutex_is_locked_by_me(syncm->get_sdq_lock()));
+      std::unique_lock sdq_l(syncm->get_sdq_lock());
       // To wake up crawler thread
       syncm->sdq_cv_notify_all_unlocked();
     }
@@ -3741,6 +3745,7 @@ void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
       const bool syncm_backoff = syncm->get_backoff_unlocked();
       int syncm_errno = syncm->get_datasync_errno_unlocked();
       if (syncm_backoff && syncm_errno != -ECANCELED) {
+        sdq_l1.unlock();
         notify_all_syncms_to_backoff(); //shutdown/blocklist
         dout(5) << ": exiting snapshot data replayer=" << data_replayer
                 << " as client is blocklisted or mirroring is shutting down, error=" << syncm_errno << dendl;
