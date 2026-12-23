@@ -7709,6 +7709,51 @@ options:
   see_also:
   - osd_pg_log_single_delete
   with_legacy: true
+- name: bluestore_onode_single_delete
+  type: str
+  level: advanced
+  desc: Which onodes may be removed with a RocksDB SingleDelete
+  long_desc: Experimental, for testing; leave it off in production. off disables it.
+    gen covers EC rollback generation objects, gen_temp also covers temporary
+    objects, all covers every object. An onode key is single-deleted
+    only if BlueStore knows its RocksDB history is a single Put (see
+    bluestore_onode_single_delete_rewrite and bluestore_onode_single_delete_probe).
+  default: "off"
+  enum_values:
+  - "off"
+  - gen
+  - gen_temp
+  - all
+  flags:
+  - startup
+  see_also:
+  - bluestore_onode_single_delete_rewrite
+  - bluestore_onode_single_delete_probe
+- name: bluestore_onode_single_delete_rewrite
+  type: str
+  level: advanced
+  desc: How to rewrite an onode that is still eligible for SingleDelete
+  long_desc: sd_put rewrites the key as a SingleDelete followed by a Put so the key
+    stays eligible. clear writes a plain Put and makes the onode ineligible, so the
+    object is later removed with a regular delete.
+  default: sd_put
+  enum_values:
+  - sd_put
+  - clear
+  flags:
+  - startup
+- name: bluestore_onode_single_delete_probe
+  type: bool
+  level: dev
+  desc: Check RocksDB for an earlier regular delete before making a new onode eligible
+    for SingleDelete; unsafe when false, for testing only
+  long_desc: An object re-created under the name of an object that was removed with a
+    regular delete must never be single-deleted, or the earlier onode can reappear.
+    When true BlueStore reads the key's versions still in the LSM the first time it
+    writes a new onode in scope. When false new onodes are assumed safe.
+  default: true
+  flags:
+  - startup
 - name: bluestore_onode_segment_size
   type: size
   level: advanced

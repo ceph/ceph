@@ -1375,6 +1375,7 @@ bluestore::Onode* bluestore::Onode::create_decode(
   if (v.length()) {
     BlueStore::ExtentMap::ExtentDecoderFull edecoder(on->extent_map);
     decode_raw(on.get(), v, edecoder, use_onode_segmentation);
+    on->kv_present = true;
 
     for (auto& i : on->onode.attrs) {
       i.second.reassign_to_mempool(mempool::mempool_bluestore_cache_meta);

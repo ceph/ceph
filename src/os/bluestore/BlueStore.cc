@@ -2725,6 +2725,16 @@ void BlueStore::_init_logger()
   //****************************************
   b.add_u64_counter(l_bluestore_onode_reshard, "onode_reshard",
 		    "Onode extent map reshard events");
+  b.add_u64_counter(l_bluestore_onode_single_delete, "onode_single_delete",
+                    "Onode keys removed with a single delete");
+  b.add_u64_counter(l_bluestore_onode_sd_rewrite, "onode_sd_rewrite",
+                    "Onode rewrites done as single delete then put");
+  b.add_u64_counter(l_bluestore_onode_sd_cleared, "onode_sd_cleared",
+                    "Onode rewrites that made the key ineligible for a single delete");
+  b.add_u64_counter(l_bluestore_onode_sd_probe, "onode_sd_probe",
+                    "Key history probes at onode creation");
+  b.add_u64_counter(l_bluestore_onode_sd_ineligible, "onode_sd_ineligible",
+                    "Onodes created in scope whose key history rules out a single delete");
   b.add_u64_counter(l_bluestore_blob_split, "blob_split",
 		    "Sum for blob splitting due to resharding");
   b.add_u64_counter(l_bluestore_extent_compress, "extent_compress",
@@ -5875,6 +5885,18 @@ int BlueStore::_mount()
   if (cct->_conf.get_val<bool>("bluestore_write_v2_random")) {
     srand(time(NULL) * 11 + 3);
     use_write_v2 = rand() % 2;
+  }
+  {
+    auto scope = cct->_conf.get_val<string>("bluestore_onode_single_delete");
+    onode_sd_scope = scope == "gen" ? onode_sd_scope_t::GEN :
+      scope == "gen_temp" ? onode_sd_scope_t::GEN_TEMP :
+      scope == "all" ? onode_sd_scope_t::ALL : onode_sd_scope_t::OFF;
+    onode_sd_rewrite_clear =
+      cct->_conf.get_val<string>("bluestore_onode_single_delete_rewrite") == "clear";
+    onode_sd_probe = cct->_conf.get_val<bool>("bluestore_onode_single_delete_probe");
+    dout(5) << __func__ << " onode single delete scope " << scope
+            << " rewrite_clear " << onode_sd_rewrite_clear
+            << " probe " << onode_sd_probe << dendl;
   }
   segment_size = (cct->_conf.get_val<Option::size_t>("bluestore_onode_segment_size"));
   if (cct->_conf.get_val<bool>("bluestore_debug_onode_segmentation_random")) {
@@ -14705,6 +14727,26 @@ int BlueStore::_truncate(TransContext *txc,
   return r;
 }
 
+uint8_t BlueStore::_rm_onode_key(TransContext *txc, OnodeRef& o)
+{
+  uint8_t hist;
+  if (o->kv_present && o->onode.is_sd_safe() && _onode_sd_in_scope(o->oid)) {
+    txc->t->rm_single_key(PREFIX_OBJ, o->key.c_str(), o->key.size());
+    logger->inc(l_bluestore_onode_single_delete);
+    hist = Onode::KV_HIST_CLEAN;
+  } else {
+    // a delete with no put left under it does not change the history
+    txc->t->rmkey(PREFIX_OBJ, o->key.c_str(), o->key.size());
+    hist = o->kv_present ? Onode::KV_HIST_POISONED : o->kv_hist;
+  }
+  dout(20) << __func__ << " " << o->oid << " kv_present " << o->kv_present
+           << " sd_flags " << (int)o->onode.sd_flags
+           << " kv_hist " << (int)hist << dendl;
+  o->kv_present = false;
+  o->kv_hist = hist;
+  return hist;
+}
+
 int BlueStore::_do_remove(
   TransContext *txc,
   CollectionRef& c,
@@ -14729,7 +14771,7 @@ int BlueStore::_do_remove(
       }
     );
   }
-  txc->t->rmkey(PREFIX_OBJ, o->key.c_str(), o->key.size());
+  _rm_onode_key(txc, o);
   txc->note_removed_object(o);
   o->extent_map.clear();
   o->onode = bluestore_onode_t();
@@ -15369,15 +15411,19 @@ int BlueStore::_rename(TransContext *txc,
   ghobject_t old_oid = oldo->oid;
   mempool::bluestore_cache_meta::string new_okey;
 
+  uint8_t old_key_hist, new_key_hist;
   if (newo) {
     if (newo->exists) {
       r = -EEXIST;
       goto out;
     }
     ceph_assert(txc->onodes.count(newo) == 0);
+    new_key_hist = newo->kv_present ? Onode::KV_HIST_POISONED : newo->kv_hist;
+  } else {
+    new_key_hist = Onode::KV_HIST_UNKNOWN;
   }
 
-  txc->t->rmkey(PREFIX_OBJ, oldo->key.c_str(), oldo->key.size());
+  old_key_hist = _rm_onode_key(txc, oldo);
 
   // rewrite shards
   {
@@ -15395,11 +15441,13 @@ int BlueStore::_rename(TransContext *txc,
   }
 
   newo = oldo;
+  newo->kv_hist = new_key_hist;
   txc->write_onode(newo);
 
   // this adjusts oldo->{oid,key}, and reset oldo to a fresh empty
   // Onode in the old slot
   c->onode_space.rename(oldo, old_oid, new_oid, new_okey);
+  oldo->kv_hist = old_key_hist;
   r = 0;
 
   // hold a ref to new Onode in old name position, to ensure we don't drop
@@ -16182,8 +16230,61 @@ void BlueStore::_apply_padding(uint64_t head_pad,
   }
 }
 
+bool BlueStore::_onode_sd_in_scope(const ghobject_t& oid) const
+{
+  switch (onode_sd_scope) {
+  case onode_sd_scope_t::OFF:
+    return false;
+  case onode_sd_scope_t::GEN:
+    return !oid.is_no_gen();
+  case onode_sd_scope_t::GEN_TEMP:
+    return !oid.is_no_gen() || oid.hobj.is_temp();
+  case onode_sd_scope_t::ALL:
+    return true;
+  }
+  return false;
+}
+
 void BlueStore::_record_onode(OnodeRef& o, KeyValueDB::Transaction &txn)
 {
+  // Keep the onode key eligible for a single delete only while every put of
+  // it is paired: the first put of an incarnation needs a clean key history,
+  // and a rewrite is a single delete then a put (or ends the eligibility).
+  if (!o->kv_present) {
+    o->onode.sd_flags = 0;
+    if (_onode_sd_in_scope(o->oid)) {
+      auto hist = o->kv_hist;
+      if (hist == Onode::KV_HIST_UNKNOWN) {
+        if (onode_sd_probe) {
+          logger->inc(l_bluestore_onode_sd_probe);
+          hist = db->get_key_history(PREFIX_OBJ, o->key.c_str(), o->key.size()) ==
+            KeyValueDB::key_history_t::CLEAN ?
+            Onode::KV_HIST_CLEAN : Onode::KV_HIST_POISONED;
+          dout(20) << __func__ << " " << o->oid << " probe " << (int)hist << dendl;
+        } else {
+          hist = Onode::KV_HIST_CLEAN;
+        }
+      }
+      if (hist == Onode::KV_HIST_CLEAN) {
+        o->onode.sd_flags = bluestore_onode_t::SD_SAFE;
+      } else {
+        logger->inc(l_bluestore_onode_sd_ineligible);
+      }
+    }
+  } else if (o->onode.is_sd_safe()) {
+    if (onode_sd_rewrite_clear || !_onode_sd_in_scope(o->oid)) {
+      o->onode.sd_flags = 0;
+      logger->inc(l_bluestore_onode_sd_cleared);
+    } else {
+      txn->rm_single_key(PREFIX_OBJ, o->key.c_str(), o->key.size());
+      logger->inc(l_bluestore_onode_sd_rewrite);
+    }
+  }
+  dout(20) << __func__ << " " << o->oid << " kv_present " << o->kv_present
+           << " kv_hist " << (int)o->kv_hist
+           << " sd_flags " << (int)o->onode.sd_flags << dendl;
+  o->kv_present = true;
+
   // finalize extent_map shards
   o->extent_map.update(txn, false);
   if (o->extent_map.needs_reshard()) {

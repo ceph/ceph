@@ -1481,6 +1481,9 @@ void bluestore_onode_t::dump(Formatter *f) const
   f->dump_unsigned("expected_object_size", expected_object_size);
   f->dump_unsigned("expected_write_size", expected_write_size);
   f->dump_unsigned("alloc_hint_flags", alloc_hint_flags);
+  if (sd_flags) {
+    f->dump_unsigned("sd_flags", sd_flags);
+  }
 }
 
 list<bluestore_onode_t> bluestore_onode_t::generate_test_instances()
@@ -1514,6 +1517,7 @@ list<bluestore_onode_t> bluestore_onode_t::generate_test_instances()
   onode2.attrs["glitch_attr"] = buf2;
 
   onode2.extent_map_shards.push_back({.offset = 333, .bytes = 444});
+  onode2.sd_flags = SD_SAFE;
 
   o.push_back(std::move(onode2));
 
