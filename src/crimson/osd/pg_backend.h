@@ -361,6 +361,7 @@ public:
 
   using tmapup_ertr = write_ertr::extend<
     crimson::ct_error::enoent,
+    crimson::ct_error::input_output_error,
     crimson::ct_error::eexist>;
   using tmapup_iertr = ::crimson::interruptible::interruptible_errorator<
     ::crimson::osd::IOInterruptCondition,
