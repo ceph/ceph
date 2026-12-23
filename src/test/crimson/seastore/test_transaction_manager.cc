@@ -811,6 +811,63 @@ struct transaction_manager_test_t :
     return get_pin(t, addr).get_val();
   }
 
+  // Rewrites stable extents like the cleaner does
+  void rewrite_extents(std::vector<CachedExtentRef> extents) {
+    auto t = tm->create_transaction(
+      Transaction::src_t::CLEANER_MAIN,
+      "test_rewrite_extents",
+      CACHE_HINT_NOCACHE);
+    with_trans_intr(*t, [&](auto& trans) {
+      return tm->rewrite_extents(
+	trans,
+	extents,
+	MIN_REWRITE_GENERATION,
+	PLACEMENT_HINT_NULL,
+	seastar::lowres_system_clock::now()
+      ).si_then([this, &trans] {
+	return tm->submit_transaction_direct(trans);
+      });
+    }).unsafe_get();
+  }
+
+  // Allocates an extent whose pieces all have different contents
+  void alloc_extent_of_pieces(
+    laddr_t addr, extent_len_t piece_size, unsigned num_pieces) {
+    auto t = create_transaction();
+    auto extent = alloc_extent(t, addr, piece_size * num_pieces);
+    for (unsigned i = 0; i < num_pieces; ++i) {
+      extent->set_contents('a' + i, i * piece_size, piece_size);
+    }
+    test_mappings.update(addr, extent->get_desc(), t.mapping_delta);
+    submit_transaction(std::move(t));
+  }
+
+  // A rewrite has split that extent into its pieces
+  void expect_split_into_pieces(
+    laddr_t addr, extent_len_t piece_size, unsigned num_pieces) {
+    test_mappings.erase(addr);
+    for (unsigned i = 0; i < num_pieces; ++i) {
+      std::string contents(piece_size, static_cast<char>('a' + i));
+      auto piece_addr = (addr + i * piece_size).checked_to_laddr();
+      test_mappings[piece_addr] = test_extent_record_t{
+	test_extent_desc_t{
+	  piece_size,
+	  ceph_crc32c(
+	    1,
+	    reinterpret_cast<const unsigned char*>(contents.data()),
+	    contents.size())},
+	1};
+      auto t = create_read_test_transaction();
+      auto piece = get_extent(t, piece_addr, piece_size);
+      EXPECT_EQ(piece->get_desc(), test_mappings[piece_addr].desc);
+    }
+  }
+
+  // The LBA leaf that has the mapping at addr
+  lba::LBALeafNodeRef get_lba_leaf(test_transaction_t &t, laddr_t addr) {
+    return get_pin(t, addr).direct_cursor->parent;
+  }
+
   void check_mappings(test_transaction_t &t) {
     auto overlay = test_mappings.get_overlay(t.mapping_delta);
     for (const auto &i: overlay) {
@@ -2517,6 +2574,68 @@ TEST_P(tm_single_device_test_t, invalid_lba_mapping_detect)
   });
 }
 
+// A rewrite splits a data extent, and rewrites an LBA leaf in the same
+// transaction.
+TEST_P(tm_single_device_test_t, rewrite_and_split_extent)
+{
+  run_async([this] {
+    using namespace crimson::os::seastore::lba;
+    constexpr extent_len_t SIZE = 64 << 10;
+    constexpr extent_len_t PIECE_SIZE = 8192; // see enable_max_extent_size()
+    constexpr extent_len_t SMALL_SIZE = 4096;
+    constexpr unsigned NUM_PIECES = SIZE / PIECE_SIZE;
+    // enough for more than one LBA leaf
+    constexpr unsigned NUM_SMALL = LEAF_NODE_CAPACITY * 2;
+
+    auto addr = get_laddr_hint(0);
+    disable_max_extent_size();
+    alloc_extent_of_pieces(addr, PIECE_SIZE, NUM_PIECES);
+    enable_max_extent_size();
+    {
+      auto t = create_transaction();
+      for (unsigned i = 0; i < NUM_SMALL; ++i) {
+	alloc_extent(t, get_laddr_hint(SIZE + i * SMALL_SIZE), SMALL_SIZE);
+      }
+      submit_transaction(std::move(t));
+    }
+
+    // Rewrite the large extent, and the second LBA leaf with one of its
+    // extents.
+    laddr_t small_addr = L_ADDR_NULL;
+    {
+      LBALeafNodeRef leaf;
+      std::vector<CachedExtentRef> extents;
+      {
+	auto t = create_read_test_transaction();
+	small_addr = get_lba_leaf(t, addr)->get_node_meta().end;
+	leaf = get_lba_leaf(t, small_addr);
+	EXPECT_TRUE(leaf->is_stable_clean());
+	extents.emplace_back(leaf);
+	extents.emplace_back(get_extent(t, small_addr, SMALL_SIZE));
+	extents.emplace_back(get_extent(t, addr, SIZE));
+      }
+      rewrite_extents(std::move(extents));
+
+      auto t = create_read_test_transaction();
+      EXPECT_FALSE(leaf->is_valid());
+      EXPECT_NE(get_lba_leaf(t, small_addr).get(), leaf.get());
+    }
+
+    expect_split_into_pieces(addr, PIECE_SIZE, NUM_PIECES);
+    check();
+
+    {
+      auto t = create_transaction();
+      mutate_addr(t, (addr + PIECE_SIZE).checked_to_laddr(), PIECE_SIZE);
+      mutate_addr(t, small_addr, SMALL_SIZE);
+      submit_transaction(std::move(t));
+      check();
+    }
+    replay();
+    check();
+  });
+}
+
 // The journal may still have a change of an extent that is gone, and whose
 // segment is released and used again. Here, the journal was written by a version
 // that didn't record the segments.
@@ -2620,6 +2739,83 @@ TEST_P(tm_single_device_test_t, replay_change_in_released_segment)
     replay();
     check();
     EXPECT_GT(num_released, 0);
+  });
+}
+
+// The pieces of a rewritten extent do not fit into the LBA leaf, which is also
+// the root of the tree.
+TEST_P(tm_single_device_test_t, rewrite_and_split_lba_root)
+{
+  run_async([this] {
+    using namespace crimson::os::seastore::lba;
+    constexpr extent_len_t SIZE = 64 << 10;
+    constexpr extent_len_t PIECE_SIZE = 8192; // see enable_max_extent_size()
+    constexpr extent_len_t SMALL_SIZE = 4096;
+    constexpr unsigned NUM_PIECES = SIZE / PIECE_SIZE;
+
+    auto addr = get_laddr_hint(0);
+    disable_max_extent_size();
+    alloc_extent_of_pieces(addr, PIECE_SIZE, NUM_PIECES);
+    enable_max_extent_size();
+
+    // fill the leaf
+    unsigned num_small = 0;
+    {
+      auto t = create_read_test_transaction();
+      num_small = LEAF_NODE_CAPACITY - get_lba_leaf(t, addr)->get_size();
+    }
+    auto get_small_addr = [](unsigned i) {
+      return get_laddr_hint(SIZE + i * SMALL_SIZE);
+    };
+    {
+      auto t = create_transaction();
+      for (unsigned i = 0; i < num_small; ++i) {
+	alloc_extent(t, get_small_addr(i), SMALL_SIZE);
+      }
+      submit_transaction(std::move(t));
+    }
+
+    LBALeafNodeRef leaf;
+    std::vector<TestBlockRef> small_extents;
+    std::vector<CachedExtentRef> to_rewrite;
+    {
+      auto t = create_read_test_transaction();
+      leaf = get_lba_leaf(t, addr);
+      ASSERT_TRUE(leaf->get_node_meta().is_root());
+      ASSERT_EQ(leaf->get_size(), LEAF_NODE_CAPACITY);
+      for (unsigned i = 0; i < num_small; ++i) {
+	small_extents.emplace_back(
+	  get_extent(t, get_small_addr(i), SMALL_SIZE));
+      }
+      to_rewrite.emplace_back(get_extent(t, addr, SIZE));
+    }
+    rewrite_extents(std::move(to_rewrite));
+
+    EXPECT_FALSE(leaf->is_valid());
+    {
+      auto t = create_read_test_transaction();
+      EXPECT_FALSE(get_lba_leaf(t, addr)->get_node_meta().is_root());
+      // the new leaves know the extents that were in the cache
+      for (unsigned i = 0; i < num_small; ++i) {
+	EXPECT_EQ(
+	  get_extent(t, get_small_addr(i), SMALL_SIZE).get(),
+	  small_extents[i].get());
+      }
+    }
+    expect_split_into_pieces(addr, PIECE_SIZE, NUM_PIECES);
+    check();
+
+    leaf.reset();
+    small_extents.clear();
+    {
+      auto t = create_transaction();
+      mutate_addr(t, (addr + PIECE_SIZE).checked_to_laddr(), PIECE_SIZE);
+      mutate_addr(t, get_small_addr(num_small - 1), SMALL_SIZE);
+      submit_transaction(std::move(t));
+      check();
+    }
+    replay();
+    check();
   });
 }
 

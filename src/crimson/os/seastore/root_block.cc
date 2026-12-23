@@ -10,11 +10,10 @@ namespace crimson::os::seastore {
 
 void RootBlock::on_replace_prior(Transaction &t) {
   if (!lba_root_node ||
-      // for rewrite transactions, we keep the prior extents instead of
-      // the new ones.
-      // A rewritten root is a fresh extent, so this link is stale, see
-      // RootChildNode::set_root_parent_from_rewritten_prior().
-      is_rewrite_transaction(t.get_src())) {
+      // A rewritten root still needs the link of its prior, see
+      // RootChildNode::set_root_parent_from_rewritten_prior(). A root that
+      // was added because the tree has grown has no prior.
+      lba_root_node->is_rewrite()) {
     auto &prior = static_cast<RootBlock&>(*get_prior_instance());
     if (prior.lba_root_node) {
       RootBlockRef this_ref = this;
@@ -35,9 +34,8 @@ void RootBlock::on_replace_prior(Transaction &t) {
     }
   }
   if (!backref_root_node ||
-      // for rewrite transactions, we keep the prior extents instead of
-      // the new ones.
-      is_rewrite_transaction(t.get_src())) {
+      // see above
+      backref_root_node->is_rewrite()) {
     auto &prior = static_cast<RootBlock&>(*get_prior_instance());
     if (prior.backref_root_node) {
       RootBlockRef this_ref = this;

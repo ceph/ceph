@@ -282,7 +282,8 @@ public:
   {
     // The real checksum will be updated upon transaction commit
     assert(ext.get_last_committed_crc() == 0);
-    assert(!ext.has_laddr());
+    // a piece of a rewritten extent already has its laddr
+    assert(!ext.has_laddr() || ext.get_laddr() == hint.addr);
     std::vector<alloc_mapping_info_t> alloc_infos = {
       alloc_mapping_info_t::create_direct(
 	L_ADDR_NULL,
