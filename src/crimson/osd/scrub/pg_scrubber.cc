@@ -2197,18 +2197,6 @@ int PGScrubber::scrub_process_inconsistent(
       }
 
       if (shard_info.has_errors() || is_stale) {
-        // Repairing a primary-local object that is present but has missing/
-        // corrupted OI metadata can currently abort in recovery metadata load.
-        // Skip marking that local copy missing; keep repairing other shards.
-        // An EC primary must be marked: only for an object that it is missing
-        // does recovery take the attributes from the other shards.
-        if (!pool.is_erasure() &&
-            pg_shard == pg.get_pg_whoami() &&
-            (shard_info.has_info_missing() || shard_info.has_info_corrupted())) {
-          DEBUGDPP("Skipping unsafe local repair mark for {} on shard {} (info missing/corrupted)",
-                   pg, oid, pg_shard);
-          continue;
-        }
         bad_shards.insert(pg_shard);
       }
     }
