@@ -1,9 +1,10 @@
 tasks:
 - install:
-    # the aws CLI creates the test bucket for rgw/run-radosgw-admin-exit-codes.sh
+    # the aws CLI creates the test buckets for rgw/run-radosgw-admin-exit-codes.sh
+    # and rgw/test_rgw_restore_bucket_index.sh; rgw-restore-bucket-index needs jq
     extra_system_packages:
-      deb: ['awscli']
-      rpm: ['awscli2']
+      deb: ['awscli', 'jq']
+      rpm: ['awscli2', 'jq']
 - ceph:
 - rgw:
     client.0:
@@ -16,10 +17,12 @@ tasks:
            - rgw/test_rgw_orphan_list.sh
            - rgw/test_rgw_heap_profiler.sh
            - rgw/run-radosgw-admin-exit-codes.sh
+           - rgw/test_rgw_restore_bucket_index.sh
     env:
-      # rgw/run-radosgw-admin-exit-codes.sh creates a bucket with the aws CLI,
-      # which sends the region as the LocationConstraint. The rgw task above
-      # runs with its default zonegroup, whose api name is 'default'.
+      # rgw/run-radosgw-admin-exit-codes.sh and rgw/test_rgw_restore_bucket_index.sh
+      # create buckets with the aws CLI, which sends the region as the
+      # LocationConstraint. The rgw task above runs with its default zonegroup,
+      # whose api name is 'default'.
       AWS_DEFAULT_REGION: default
 overrides:
   ceph:
