@@ -1386,7 +1386,6 @@ TEST_P(LibRadosMiscECPP, ReadAndChange) {
 // A request that changes something can return only little data. If it would
 // return more, the object stays as it is, also for the requests that follow.
 TEST_P(LibRadosMiscPP, LongReadInWriteWithReturnVec) {
-  SKIP_IF_CRIMSON();
   const std::string oid = "long_read_in_write";
   const std::string data(4000, 'a');
   bufferlist bl = bl_of(data);
@@ -1589,6 +1588,68 @@ TEST_P(LibRadosMiscPP, TrimTrunc) {
 TEST_P(LibRadosMiscECPP, TrimTrunc) {
   ASSERT_NO_FATAL_FAILURE(set_allow_ec_overwrites());
   check_trimtrunc(ioctx);
+}
+
+// The read gets the data from before the request, so the OSD must not check it
+// against the digest of the new data.
+static void check_read_behind_write_full(IoCtx& ioctx)
+{
+  if (!is_crimson_cluster()) {
+    GTEST_SKIP() << "checks how crimson reads behind a write";
+  }
+  const std::string oid = "read_behind_write_full";
+  // small, as a write request returns little data
+  std::string data(32, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  char c = 'a';
+  for (size_t size : {32, 20, 32}) {
+    for (bool sparse : {false, true}) {
+      SCOPED_TRACE((sparse ? "sparse read, size " : "read, size ") +
+                   std::to_string(size));
+      const std::string old_data = data;
+      data.assign(size, ++c);
+      ReadingWriteOperation op;
+      op.write_full(bl_of(data));
+      bufferlist read_bl;
+      std::map<uint64_t, uint64_t> extents;
+      int rval = -1;
+      if (sparse) {
+        op.sparse_read(0, size, &extents, &read_bl, &rval);
+      } else {
+        op.read(0, size, &read_bl, &rval);
+      }
+      ASSERT_EQ(0, ioctx.operate(oid, &op, librados::OPERATION_RETURNVEC));
+      EXPECT_EQ(0, rval);
+      EXPECT_EQ(old_data.substr(0, size), read_bl.to_str());
+      ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadBehindWriteFull) {
+  check_read_behind_write_full(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, ReadBehindWriteFull) {
+  check_read_behind_write_full(ioctx);
+}
+
+// What a read returns is treated like the output of a class method, see
+// ExecWriteMethodReturnsPP: a request that has changed something returns it
+// only with RETURNVEC, and then it must be small.
+TEST_P(LibRadosMiscPP, ReadInWriteWithoutReturnVec) {
+  const std::string oid = "read_in_write";
+  bufferlist bl = bl_of(std::string(4000, 'a'));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ReadingWriteOperation op;
+  bufferlist read_bl;
+  int rval = 0;
+  op.read(0, 4000, &read_bl, &rval);
+  op.write_full(bl_of("new"));
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  EXPECT_EQ(0u, read_bl.length());
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, "new"));
 }
 
 // WRITESAME has no truncate_seq, so it counts as older than any truncate that

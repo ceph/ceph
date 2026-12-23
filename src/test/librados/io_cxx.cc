@@ -1356,5 +1356,57 @@ TEST_P(LibRadosIoECPP, FailokHidesNoOtherError) {
   check_failok_hides_no_other_error(ioctx);
 }
 
+// A CMPEXT behind a write of the same request sees the object as it was before
+// the request. The data that the write adds is not there yet: it is compared
+// as zeros.
+static void check_cmpext_behind_write(IoCtx& ioctx, size_t size)
+{
+  const std::string oid = "cmpext_behind_write";
+  bufferlist bl;
+  bl.append(std::string(size, 'x'));
+  bufferlist zeros;
+  zeros.append_zero(size);
+  ASSERT_EQ(0, write_full_copy(ioctx, oid, bl));
+
+  uint64_t stat_size;
+  time_t mtime;
+  {
+    ObjectWriteOperation op;
+    op.append(bl);
+    op.cmpext(size, bl, nullptr);
+    ASSERT_EQ(-MAX_ERRNO, ioctx.operate(oid, &op));
+    ASSERT_EQ(0, ioctx.stat(oid, &stat_size, &mtime));
+    ASSERT_EQ(size, stat_size);
+  }
+  {
+    ObjectWriteOperation op;
+    op.append(bl);
+    op.cmpext(size, zeros, nullptr);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    ASSERT_EQ(0, ioctx.stat(oid, &stat_size, &mtime));
+    ASSERT_EQ(size * 2, stat_size);
+  }
+  {
+    const std::string new_oid = "cmpext_behind_create";
+    ObjectWriteOperation op;
+    op.append(bl);
+    op.cmpext(0, bl, nullptr);
+    ASSERT_EQ(-MAX_ERRNO, ioctx.operate(new_oid, &op));
+    ASSERT_EQ(-ENOENT, ioctx.stat(new_oid, &stat_size, &mtime));
+  }
+}
+
+TEST_P(LibRadosIoPP, CmpExtBehindWrite) {
+  check_cmpext_behind_write(ioctx, 4096);
+}
+
+TEST_P(LibRadosIoECPP, CmpExtBehindWrite) {
+  if (!fast_ec && !is_crimson_cluster()) {
+    // crimson pools always have EC optimizations
+    GTEST_SKIP() << "only for pools with EC optimizations";
+  }
+  check_cmpext_behind_write(ioctx, alignment);
+}
+
 INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosIoPP);
 INSTANTIATE_TEST_SUITE_P_EC(LibRadosIoECPP);

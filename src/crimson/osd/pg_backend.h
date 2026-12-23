@@ -5,6 +5,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <boost/container/flat_set.hpp>
 
@@ -107,12 +108,29 @@ public:
     ::crimson::interruptible::interruptible_errorator<
       ::crimson::osd::IOInterruptCondition,
       read_errorator>;
+  // The ops of a request change os, but not the store: a read behind a write
+  // of the same request gets the old data. This is what the store has. For
+  // some reads the size is enough, they take it as stored_size.
+  struct stored_object_t {
+    /// 0 if the object does not exist. A read must not ask for more.
+    uint64_t size;
+    /// the digest of all its data, if it has one
+    std::optional<uint32_t> data_digest;
+
+    explicit stored_object_t(const object_info_t& oi) : size(oi.size) {
+      if (oi.is_data_digest()) {
+	data_digest = oi.data_digest;
+      }
+    }
+  };
   read_ierrorator::future<> read(
     const ObjectState& os,
+    stored_object_t stored,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
   read_ierrorator::future<> sparse_read(
     const ObjectState& os,
+    stored_object_t stored,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
   using checksum_errorator = ll_read_errorator::extend<
@@ -124,6 +142,7 @@ public:
       checksum_errorator>;
   checksum_ierrorator::future<> checksum(
     const ObjectState& os,
+    uint64_t stored_size,
     OSDOp& osd_op);
   using cmp_ext_errorator = ll_read_errorator::extend<
     crimson::ct_error::invarg,
@@ -134,6 +153,7 @@ public:
       cmp_ext_errorator>;
   cmp_ext_ierrorator::future<> cmp_ext(
     const ObjectState& os,
+    uint64_t stored_size,
     OSDOp& osd_op);
   using stat_errorator = crimson::errorator<crimson::ct_error::enoent>;
   using stat_ierrorator =
@@ -386,6 +406,7 @@ public:
     tmapup_ertr>;
   tmapup_iertr::future<> tmapup(
     ObjectState& os,
+    uint64_t stored_size,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
     object_stat_sum_t& delta_stats,
@@ -393,6 +414,7 @@ public:
 
   read_ierrorator::future<> tmapget(
     const ObjectState& os,
+    uint64_t stored_size,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
 
@@ -630,6 +652,7 @@ private:
   bool is_offset_and_length_valid(
     std::uint64_t offset, std::uint64_t length) const;
 
+  /// object_size is the size of the object in the store
   virtual ll_read_ierrorator::future<ceph::bufferlist> _read(
     const hobject_t& hoid,
     size_t object_size,

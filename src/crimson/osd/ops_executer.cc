@@ -1194,19 +1194,19 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     [[fallthrough]];
   case CEPH_OSD_OP_READ:
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
-      return backend.read(os, osd_op, delta_stats);
+      return backend.read(os, initial_obs_stored, osd_op, delta_stats);
     });
   case CEPH_OSD_OP_SPARSE_READ:
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
-      return backend.sparse_read(os, osd_op, delta_stats);
+      return backend.sparse_read(os, initial_obs_stored, osd_op, delta_stats);
     });
   case CEPH_OSD_OP_CHECKSUM:
-    return do_read_op([&osd_op](auto& backend, const auto& os) {
-      return backend.checksum(os, osd_op);
+    return do_read_op([this, &osd_op](auto& backend, const auto& os) {
+      return backend.checksum(os, initial_obs_stored.size, osd_op);
     });
   case CEPH_OSD_OP_CMPEXT:
-    return do_read_op([&osd_op](auto& backend, const auto& os) {
-      return backend.cmp_ext(os, osd_op);
+    return do_read_op([this, &osd_op](auto& backend, const auto& os) {
+      return backend.cmp_ext(os, initial_obs_stored.size, osd_op);
     });
   case CEPH_OSD_OP_GETXATTR:
     return do_read_attr_cache([this, &osd_op](auto& backend,
@@ -1365,11 +1365,12 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     });
   case CEPH_OSD_OP_TMAPUP:
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto &txn) {
-      return backend.tmapup(os, osd_op, txn, delta_stats, *osd_op_params);
+      return backend.tmapup(
+	os, initial_obs_stored.size, osd_op, txn, delta_stats, *osd_op_params);
     });
   case CEPH_OSD_OP_TMAPGET:
     return do_read_op([this, &osd_op](auto& backend, const auto& os) {
-      return backend.tmapget(os, osd_op, delta_stats);
+      return backend.tmapget(os, initial_obs_stored.size, osd_op, delta_stats);
     });
 
   // OMAP
@@ -1868,6 +1869,7 @@ OpsExecuter::OpsExecuter(Ref<PG> _pg,
     txn(pg->min_peer_features()),
     initial_obs_dirty(obc->obs.oi.is_dirty()),
     initial_obs_exists(obc->obs.exists),
+    initial_obs_stored(obc->obs.oi),
     snapc(_snapc)
 {
   // The ops use it too: a removed object stays as a whiteout for its clones.
