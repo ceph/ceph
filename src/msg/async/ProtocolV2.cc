@@ -559,7 +559,8 @@ ssize_t ProtocolV2::write_message(const MessageRef& m, bool more) {
 			     m->get_middle(),
 			     m->get_data());
   if (!append_frame(message)) {
-    m->put();
+    // the caller, and for lossless connections also the sent list, hold
+    // the references
     return -EILSEQ;
   }
 
