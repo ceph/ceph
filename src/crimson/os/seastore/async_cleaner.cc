@@ -1515,6 +1515,13 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
           stats.reclaimed_segment_bytes += segments.get_segment_size();
           stats.reclaiming_bytes = 0;
           reclaim_state.reset();
+          // must be checked before the data is gone
+          if (auto usage = calc_utilization(segment_to_release);
+              unlikely(usage != 0)) {
+            space_tracker->dump_usage(segment_to_release);
+            ERROR("segment {} usage {} != 0", segment_to_release, usage);
+            ceph_abort();
+          }
           return sm_group->release_segment(segment_to_release
           ).handle_error(
             clean_space_ertr::pass_further{},
@@ -1523,12 +1530,7 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
             )
           ).safe_then([this, FNAME, segment_to_release] {
             auto old_usage = calc_utilization(segment_to_release);
-            if(unlikely(old_usage != 0)) {
-              space_tracker->dump_usage(segment_to_release);
-              ERROR("segment {} old_usage {} != 0",
-                     segment_to_release, old_usage);
-              ceph_abort();
-            }
+            ceph_assert(old_usage == 0);
             segments.mark_empty(segment_to_release);
             auto new_usage = calc_utilization(segment_to_release);
             adjust_segment_util(old_usage, new_usage);

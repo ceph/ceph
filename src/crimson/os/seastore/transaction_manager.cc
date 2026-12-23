@@ -1,6 +1,9 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab expandtab
 
+#include <algorithm>
+#include <set>
+
 #include "include/denc.h"
 #include "include/intarith.h"
 
@@ -1772,6 +1775,41 @@ TransactionManager::get_extents_if_live(
       laddr,
       len
     );
+    // The caller got the backref before the lba leaf was read. In between, a
+    // transaction may have moved the extent, or a part of it, to another
+    // laddr. The new backrefs are visible as soon as the new lba mappings are.
+    // If there is one more move later, this transaction conflicts.
+    std::set<laddr_t> searched{laddr};
+    while (true) {
+      laddr_t moved_laddr = L_ADDR_NULL;
+      extent_len_t moved_len = 0;
+      const auto entries = backref_manager->get_cached_backref_entries_in_range(
+	paddr, paddr.add_offset(len));
+      for (auto it = entries.begin(); it != entries.end(); ++it) {
+	auto next = std::next(it);
+	if (next != entries.end() && next->paddr == it->paddr) {
+	  // only the last entry of a paddr is up to date
+	  continue;
+	}
+	if (it->laddr != L_ADDR_NULL &&
+	    !searched.contains(it->laddr) &&
+	    std::ranges::none_of(pin_list, [&it](auto &pin) {
+	      return pin->is_direct() && pin->get_paddr() == it->paddr;
+	    })) {
+	  DEBUGT("{}~0x{:x} was moved to {}", t, it->paddr, it->len, it->laddr);
+	  moved_laddr = it->laddr;
+	  moved_len = it->len;
+	  break;
+	}
+      }
+      if (moved_laddr == L_ADDR_NULL) {
+	break;
+      }
+      searched.insert(moved_laddr);
+      auto moved_pins = co_await lba_manager->get_cursors(
+	t, moved_laddr, moved_len);
+      pin_list.splice(pin_list.end(), moved_pins);
+    }
     auto paddr_seg_id = paddr.as_seg_paddr().get_segment_id();
     for (auto &pin : pin_list) {
       if (!pin->is_direct()) {

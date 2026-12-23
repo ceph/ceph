@@ -2770,6 +2770,94 @@ TEST_P(tm_single_device_test_t, reclaim_extent_replaced_by_clone)
   });
 }
 
+// The cleaner may still have the old laddr of an extent that was moved
+TEST_P(tm_single_device_test_t, reclaim_moved_extent)
+{
+  if (epm->get_main_backend_type() != backend_type_t::SEGMENTED) {
+    GTEST_SKIP() << "only segments are reclaimed";
+  }
+  run_async([this] {
+    static constexpr extent_len_t SIZE = 16 << 10;
+    static constexpr extent_len_t BLOCK = 4 << 10;
+    static constexpr unsigned NUM = 5;
+    // there is room for another extent after each of them
+    auto get_addr = [](unsigned i) {
+      return get_laddr_hint(uint64_t(i) * SIZE * 2);
+    };
+    auto get_free_addr = [&get_addr](unsigned i) {
+      return (get_addr(i) + SIZE).checked_to_laddr();
+    };
+    auto expect_live = [this](
+      paddr_t paddr, laddr_t old_laddr, paddr_t new_paddr, laddr_t new_laddr) {
+      auto t = tm->create_transaction(
+	Transaction::src_t::CLEANER_MAIN,
+	"test_reclaim_moved_extent",
+	CACHE_HINT_NOCACHE);
+      auto extents = with_trans_intr(*t, [&](auto& trans) {
+	return tm->get_extents_if_live(
+	  trans, extent_types_t::TEST_BLOCK, paddr, old_laddr, SIZE);
+      }).unsafe_get();
+      auto it = std::ranges::find_if(extents, [&](auto &extent) {
+	return extent->get_paddr() == new_paddr;
+      });
+      ASSERT_TRUE(it != extents.end());
+      auto extent = (*it)->cast<TestBlock>();
+      EXPECT_EQ(extent->get_laddr(), new_laddr);
+      EXPECT_EQ(extent->get_desc(), test_mappings[new_laddr].desc);
+    };
+    disable_max_extent_size();
+    std::vector<paddr_t> paddrs;
+    {
+      auto t = create_transaction();
+      for (unsigned i = 0; i < NUM; ++i) {
+	alloc_extent(t, get_addr(i), SIZE);
+      }
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_read_test_transaction();
+      for (unsigned i = 0; i < NUM; ++i) {
+	paddrs.push_back(get_mapping_paddr(t, get_addr(i)));
+      }
+    }
+    {
+      auto t = create_transaction();
+      move_extent(t, get_addr(0), get_free_addr(0), get_addr(1));
+      submit_transaction(std::move(t));
+    }
+    expect_live(paddrs[0], get_addr(0), paddrs[0], get_free_addr(0));
+    {
+      // once more
+      auto t = create_transaction();
+      move_extent(t, get_free_addr(0), get_free_addr(1), get_addr(2));
+      submit_transaction(std::move(t));
+    }
+    expect_live(paddrs[0], get_addr(0), paddrs[0], get_free_addr(1));
+    {
+      // another one takes its first place
+      auto t = create_transaction();
+      move_extent(t, get_addr(3), get_addr(0), get_addr(1));
+      submit_transaction(std::move(t));
+    }
+    expect_live(paddrs[0], get_addr(0), paddrs[0], get_free_addr(1));
+    expect_live(paddrs[3], get_addr(3), paddrs[3], get_addr(0));
+    {
+      // only a part of it is left, and that is moved
+      auto src = (get_addr(2) + BLOCK).checked_to_laddr();
+      auto t = create_transaction();
+      ASSERT_TRUE(remap_pin(t, get_pin(t, get_addr(2)), BLOCK, BLOCK * 2));
+      move_extent(t, src, get_free_addr(2), get_addr(4));
+      submit_transaction(std::move(t));
+    }
+    expect_live(
+      paddrs[2], get_addr(2), paddrs[2].add_offset(BLOCK), get_free_addr(2));
+    check();
+    replay();
+    check();
+    enable_max_extent_size();
+  });
+}
+
 TEST_P(tm_single_device_test_t, random_writes_concurrent)
 {
   test_random_writes_concurrent();
