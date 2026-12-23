@@ -1734,13 +1734,13 @@ int PeerReplayer::SyncMechanism::remote_mkdir(const std::string &epath, const st
 
 #define NR_IOVECS 8 // # iovecs
 #define IOVEC_SIZE (8 * 1024 * 1024) // buffer size for each iovec
+// copy the given blocks from the local file to the remote file
 int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string &epath,
-                                 const struct ceph_statx &stx, const FHandles &fh,
+                                 int l_fd, int r_fd,
                                  uint64_t num_blocks, struct cblock *b) {
   dout(10) << ": dir_root=" << dir_root << ", epath=" << epath << ", num_blocks="
            << num_blocks << dendl;
-  int l_fd;
-  int r_fd;
+  int r = 0;
   void *ptr;
   struct iovec iov[NR_IOVECS];
 
@@ -1750,29 +1750,10 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
   sec_duration write_time{0};
   uint64_t discovered_delta = 0;
 
-  inc_files_started(dir_root);
-  int r = ceph_openat(m_local_mount, fh.c_fd, epath.c_str(), O_RDONLY | O_NOFOLLOW, 0);
-  if (r < 0) {
-    derr << ": failed to open local file path=" << epath << ": "
-         << cpp_strerror(r) << dendl;
-    return r;
-  }
-
-  l_fd = r;
-  r = ceph_openat(m_remote_mount, fh.r_fd_dir_root, epath.c_str(),
-                  O_CREAT | O_WRONLY | O_NOFOLLOW, stx.stx_mode);
-  if (r < 0) {
-    derr << ": failed to create remote file path=" << epath << ": "
-         << cpp_strerror(r) << dendl;
-    goto close_local_fd;
-  }
-
-  r_fd = r;
   ptr = malloc(NR_IOVECS * IOVEC_SIZE);
   if (!ptr) {
-    r = -ENOMEM;
     derr << ": failed to allocate memory" << dendl;
-    goto close_remote_fd;
+    return -ENOMEM;
   }
 
   while (num_blocks > 0) {
@@ -1860,37 +1841,74 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
   //io accounting for metrics
   add_io(dir_root, bytes_read, bytes_written, read_time.count(), write_time.count());
 
-  if (num_blocks == 0 && r >= 0) { // handle blocklist case
+  free(ptr);
+  return r < 0 ? r : 0;
+}
+
+// Sync the data of a regular file: its changed blocks and its size. The
+// blocks can come in more than one batch (blockdiff), so the two files are
+// opened here once and not for each batch.
+int PeerReplayer::sync_file_data(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
+                                 const std::string &epath, const struct ceph_statx &stx,
+                                 bool sync_check, const FHandles &fh) {
+  dout(10) << ": dir_root=" << dir_root << ", epath=" << epath << dendl;
+
+  inc_files_started(dir_root);
+  int l_fd = ceph_openat(m_local_mount, fh.c_fd, epath.c_str(), O_RDONLY | O_NOFOLLOW, 0);
+  if (l_fd < 0) {
+    derr << ": failed to open local file path=" << epath << ": "
+         << cpp_strerror(l_fd) << dendl;
+    return l_fd;
+  }
+
+  int r_fd = ceph_openat(m_remote_mount, fh.r_fd_dir_root, epath.c_str(),
+                         O_CREAT | O_WRONLY | O_NOFOLLOW, stx.stx_mode);
+  if (r_fd < 0) {
+    derr << ": failed to create remote file path=" << epath << ": "
+         << cpp_strerror(r_fd) << dendl;
+    ceph_close(m_local_mount, l_fd);
+    return r_fd;
+  }
+
+  int r = syncm->get_changed_blocks(epath, stx, sync_check,
+                                    [this, &dir_root, &epath, l_fd, r_fd](uint64_t num_blocks, struct cblock *b) {
+                                      int ret = copy_to_remote(dir_root, epath, l_fd, r_fd, num_blocks, b);
+                                      if (ret < 0) {
+                                        derr << ": failed to copy path=" << epath << ": " << ret << dendl;
+                                      }
+                                      return ret;
+                                    });
+  if (r >= 0) {
+    // also covers a size change that came with no changed blocks
     dout(20) << ": truncating epath=" << epath << " to " << stx.stx_size << " bytes"
              << dendl;
     r = ceph_ftruncate(m_remote_mount, r_fd, stx.stx_size);
     if (r < 0) {
       derr << ": failed to truncate remote file path=" << epath << ": "
            << cpp_strerror(r) << dendl;
-      goto freeptr;
     }
   }
 
-freeptr:
-  free(ptr);
-
-close_remote_fd:
-  if (ceph_close(m_remote_mount, r_fd) < 0) {
-    derr << ": failed to close remote fd path=" << epath << ": " << cpp_strerror(r)
+  int rc = ceph_close(m_remote_mount, r_fd);
+  if (rc < 0) {
+    derr << ": failed to close remote fd path=" << epath << ": " << cpp_strerror(rc)
          << dendl;
-    return -EINVAL;
+    if (r >= 0) {
+      r = rc;
+    }
   }
 
-close_local_fd:
-  if (ceph_close(m_local_mount, l_fd) < 0) {
-    derr << ": failed to close local fd path=" << epath << ": " << cpp_strerror(r)
+  rc = ceph_close(m_local_mount, l_fd);
+  if (rc < 0) {
+    derr << ": failed to close local fd path=" << epath << ": " << cpp_strerror(rc)
          << dendl;
-    return -EINVAL;
+    if (r >= 0) {
+      r = rc;
+    }
   }
 
   dout(20) << ": dir_root=" << dir_root << ", epath=" << epath << " error=" << r << " synced" << dendl;
-
-  return r == 0 ? 0 : r;
+  return r < 0 ? r : 0;
 }
 
 int PeerReplayer::remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
@@ -1902,14 +1920,7 @@ int PeerReplayer::remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const st
   int r;
   if (need_data_sync) {
     if (S_ISREG(stx.stx_mode)) {
-      r = syncm->get_changed_blocks(epath, stx, sync_check,
-                                    [this, &dir_root, &epath, &stx, &fh](uint64_t num_blocks, struct cblock *b) {
-                                      int ret = copy_to_remote(dir_root, epath, stx, fh, num_blocks, b);
-                                      if (ret < 0) {
-                                        derr << ": failed to copy path=" << epath << ": " << ret << dendl;
-                                      }
-                                      return ret;
-                                    });
+      r = sync_file_data(syncm, dir_root, epath, stx, sync_check, fh);
       if (r < 0) {
         return r;
       }
@@ -2878,7 +2889,6 @@ int PeerReplayer::SnapDiffSync::get_changed_blocks(const std::string &epath,
   }
 
   r = 1;
-  bool callback_invoked = false;
   auto bd_s = clock::now();
   while (true) {
     ceph_file_blockdiff_changedblocks blocks;
@@ -2892,7 +2902,6 @@ int PeerReplayer::SnapDiffSync::get_changed_blocks(const std::string &epath,
     if (blocks.num_blocks) {
       auto bd_num_blocks = blocks.num_blocks;
       auto bd_cblock = blocks.b;
-      callback_invoked = true;
       r = callback(blocks.num_blocks, blocks.b);
       if (r < 0) {
         ceph_free_file_blockdiff_buffer(&blocks);
@@ -2911,15 +2920,6 @@ int PeerReplayer::SnapDiffSync::get_changed_blocks(const std::string &epath,
       break;
     }
     // else fetch next changed blocks
-  }
-
-  // A size-only change can produce no changed data blocks. Still invoke the
-  // callback so copy_to_remote() can update the remote file size.
-  if (r == 0 && !callback_invoked) {
-    r = callback(0, nullptr);
-    if (r < 0) {
-      derr << ": blockdiff callback returned error: r=" << r << dendl;
-    }
   }
 
   // blockdiff throughput

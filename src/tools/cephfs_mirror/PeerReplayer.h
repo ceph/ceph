@@ -836,8 +836,11 @@ private:
   int remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
                      const std::string &epath, const struct ceph_statx &stx,
                      bool sync_check, const FHandles &fh, bool need_data_sync, bool need_attr_sync);
-  int copy_to_remote(const std::string &dir_root, const std::string &epath, const struct ceph_statx &stx,
-                     const FHandles &fh, uint64_t num_blocks, struct cblock *b);
+  int sync_file_data(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
+                     const std::string &epath, const struct ceph_statx &stx,
+                     bool sync_check, const FHandles &fh);
+  int copy_to_remote(const std::string &dir_root, const std::string &epath,
+                     int l_fd, int r_fd, uint64_t num_blocks, struct cblock *b);
   int sync_perms(const std::string& path);
 
   // add syncm to syncm_q
