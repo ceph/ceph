@@ -243,3 +243,13 @@ add_executable(unittest-crimson-operation-throttler
 target_link_libraries(unittest-crimson-operation-throttler
   crimson::gtest crimson-common Boost::MPL dmclock::dmclock)
 add_ceph_unittest(unittest-crimson-operation-throttler --memory 256M --smp 1)
+
+if(WITH_EC_ISA_PLUGIN)
+  add_executable(unittest-crimson-isa-table-cache
+    test_isa_table_cache.cc)
+  target_link_libraries(unittest-crimson-isa-table-cache
+    ec_isa_crimson
+    crimson::gtest)
+  add_ceph_unittest(unittest-crimson-isa-table-cache
+    --memory 256M --smp 4)
+endif()

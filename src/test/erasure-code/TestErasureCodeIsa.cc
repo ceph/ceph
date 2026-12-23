@@ -18,12 +18,18 @@
 #include <errno.h>
 #include <stdlib.h>
 
+#include <barrier>
+#include <memory>
+#include <thread>
+#include <vector>
+
 #include "crush/CrushWrapper.h"
 #include "include/stringify.h"
 #include "erasure-code/isa/ErasureCodeIsa.h"
 #include "global/global_context.h"
 #include "common/config.h"
 #include "gtest/gtest.h"
+#include "IsaTableCacheTester.h"
 
 using namespace std;
 
@@ -953,6 +959,22 @@ TEST_F(IsaErasureCodeTest, create_rule)
     isa.init(profile, &cerr);
     EXPECT_EQ(-EINVAL, isa.create_rule("otherrule", *c, &ss));
     EXPECT_EQ("unknown type WORSE", ss.str());
+  }
+}
+
+TEST_F(IsaErasureCodeTest, threads_share_table_caches)
+{
+  constexpr int num_threads = 8;
+  auto tester = std::make_unique<IsaTableCacheTester>();
+  std::barrier all_arrived(num_threads);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < num_threads; ++i) {
+    threads.emplace_back([&tester, &all_arrived] {
+      tester->run([&all_arrived](int) { all_arrived.arrive_and_wait(); });
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
   }
 }
 
