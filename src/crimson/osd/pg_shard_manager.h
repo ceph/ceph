@@ -471,6 +471,9 @@ public:
       return opref.template enter_stage<>(
 	opref.get_connection_pipeline().get_pg_mapping);
     }).then([this, &opref] {
+      if constexpr (std::is_same_v<T, ClientRequest>) {
+        opref.correct_shard(*get_shard_services().get_map());
+      }
       const auto pgid = opref.get_pgid();
       auto &mapping = get_pg_to_shard_mapping();
       const bool is_mapped = mapping.get_pg_mapping(pgid) != NULL_CORE;
