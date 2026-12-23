@@ -90,6 +90,7 @@ differently:
 .. confval:: rgw_verify_ssl
 .. confval:: rgw_rest_conn_connect_to_resolved_ips
 .. confval:: rgw_rest_conn_ip_fail_timeout_secs
+.. confval:: rgw_rest_conn_dns_refresh_interval_secs
 .. confval:: rgw_max_chunk_size
 .. confval:: rgw_multi_obj_del_max_aio
 .. confval:: rgw_smb_frontends
