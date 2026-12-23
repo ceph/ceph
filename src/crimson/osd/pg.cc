@@ -908,9 +908,10 @@ seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
   constexpr std::size_t keys_per_chunk = 1024;
   // The snap-mapper object may hold keys of clones that are not in this
   // PG: earlier versions left the keys of the clones that a PG split moved
-  // to the child in the parent's object. Snap trimming never sees such keys
-  // (it only looks under the PG's hash prefixes), so they must not be
-  // reported.
+  // to the child in the parent's object, and a merge copies the keys of the
+  // sources before their clones are in this PG. Snap trimming never sees
+  // such keys (it only looks under the PG's hash prefixes), so they must not
+  // be reported.
   // Hence, a snap is a stray only if one of its keys is under one of the
   // PG's prefixes.
   struct snap_state_t {
@@ -2830,6 +2831,59 @@ seastar::future<> PG::split_snap_mapper(const std::set<spg_t> &children)
   }
   DEBUGDPP("moved {} snap mapper entries to {} children, removed {} stale",
            *this, moved, children.size(), stale);
+}
+
+seastar::future<> PG::merge_snap_mappers(
+  merge_source_map_t &sources,
+  unsigned old_pg_num)
+{
+  LOG_PREFIX(PG::merge_snap_mappers);
+  const auto cid = coll_ref->get_cid();
+  const auto snapmapper_oid = pgid.make_snapmapper_oid();
+  std::size_t stale = 0;
+  // Keys that an earlier version left behind when it split this PG would be
+  // under our prefixes again after the merge. Their clones may be long gone,
+  // and snap trimming stops with an error at a clone that does not exist.
+  const auto own_bits = pgid.get_split_bits(old_pg_num);
+  co_await rewrite_snap_mapper(
+    shard_services.get_store(store_index), coll_ref, snapmapper_oid,
+    [&](snap_mapper_entries_t &entries, ceph::os::Transaction &t) {
+      std::set<std::string> to_remove;
+      for (const auto &[key, value] : entries) {
+        const auto clone = get_mapped_clone(key, value);
+        if (clone && !clone->match(own_bits, pgid.ps())) {
+          to_remove.insert(key);
+        }
+      }
+      if (!to_remove.empty()) {
+        stale += to_remove.size();
+        t.omap_rmkeys(cid, snapmapper_oid, to_remove);
+      }
+    });
+
+  for (auto &source : sources) {
+    const spg_t src_pgid = source.first;
+    auto &src_pg = source.second.second;
+    const auto src_bits = src_pgid.get_split_bits(old_pg_num);
+    std::size_t copied = 0, skipped = 0;
+    co_await rewrite_snap_mapper(
+      shard_services.get_store(src_pg->get_store_index()),
+      src_pg->get_collection_ref(),
+      src_pgid.make_snapmapper_oid(),
+      [&](snap_mapper_entries_t &entries, ceph::os::Transaction &t) {
+        skipped += std::erase_if(entries, [&](const auto &e) {
+          const auto clone = get_mapped_clone(e.first, e.second);
+          return !clone || !clone->match(src_bits, src_pgid.ps());
+        });
+        if (!entries.empty()) {
+          copied += entries.size();
+          t.omap_setkeys(cid, snapmapper_oid, entries);
+        }
+      });
+    DEBUGDPP("copied {} snap mapper entries of {}, skipped {}",
+             *this, copied, src_pgid, skipped);
+  }
+  DEBUGDPP("removed {} stale snap mapper entries", *this, stale);
 }
 
 std::optional<hobject_t> PG::consider_updating_migration_watermark(

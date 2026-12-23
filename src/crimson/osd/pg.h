@@ -659,6 +659,14 @@ public:
   /// It can be repeated if it did not complete.
   seastar::future<> split_snap_mapper(const std::set<spg_t> &children);
 
+  /// Copies the snap mapper keys of the sources to this PG's snap mapper
+  /// object. Call it before merge_from(), which removes the sources' objects.
+  /// Until then the copies are outside of this PG's prefixes. It can be
+  /// repeated if the merge did not complete.
+  seastar::future<> merge_snap_mappers(
+    merge_source_map_t &sources,
+    unsigned old_pg_num);
+
   void clear_ready_to_merge() final {
     LOG_PREFIX(PG::clear_ready_to_merge);
     SUBDEBUGDPP(osd, "", *this);
