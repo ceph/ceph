@@ -134,6 +134,10 @@ private:
     hobject_t soid,
     eversion_t need);
 
+  /// Push obj to the peers in backfill_pushes, and tell backfill_state when
+  /// they have it
+  interruptible_future<> push_for_backfill(hobject_t obj);
+
   interruptible_future<> do_request_primary_scan(hobject_t begin);
   interruptible_future<> do_request_replica_scan(
     pg_shard_t target,
@@ -157,6 +161,14 @@ private:
   std::map<pg_shard_t,
            OperationThrottler::ThrottleReleaser> replica_scan_throttle_releasers;
   std::optional<OperationThrottler::ThrottleReleaser> budget_retry_releaser;
+  struct backfill_push_t {
+    eversion_t version;
+    std::set<pg_shard_t> peers;
+    /// stopped at an unfound object, until backfill is resumed
+    bool on_hold = false;
+  };
+  /// the pushes that backfill_state waits for
+  std::map<hobject_t, backfill_push_t> backfill_pushes;
   template <class EventT>
   void start_backfill_recovery(
     const EventT& evt);
