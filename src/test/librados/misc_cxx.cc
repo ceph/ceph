@@ -1652,6 +1652,39 @@ TEST_P(LibRadosMiscPP, ReadInWriteWithoutReturnVec) {
   ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, "new"));
 }
 
+static bufferlist tmap_set(const std::string& key, const std::string& val)
+{
+  bufferlist bl;
+  encode((__u8)CEPH_OSD_TMAP_SET, bl);
+  encode(key, bl);
+  encode(bl_of(val), bl);
+  return bl;
+}
+
+// A TMAPUP behind a write that makes the object empty begins with an empty map.
+TEST_P(LibRadosMiscPP, TmapUpdateAfterEmptyWrite) {
+  const std::string oid = "tmap_after_empty_write";
+  ObjectWriteOperation first;
+  first.tmap_update(tmap_set("old", "1"));
+  ASSERT_EQ(0, ioctx.operate(oid, &first));
+
+  ObjectWriteOperation second;
+  second.write_full(bufferlist{});
+  second.tmap_update(tmap_set("new", "2"));
+  ASSERT_EQ(0, ioctx.operate(oid, &second));
+
+  bufferlist bl;
+  ASSERT_LT(0, ioctx.read(oid, bl, 4096, 0));
+  auto p = bl.cbegin();
+  bufferlist header;
+  std::map<std::string, bufferlist> keys;
+  decode(header, p);
+  decode(keys, p);
+  ASSERT_EQ(1u, keys.size());
+  ASSERT_EQ(1u, keys.count("new"));
+  ASSERT_EQ("2", keys["new"].to_str());
+}
+
 // WRITESAME has no truncate_seq, so it counts as older than any truncate that
 // has one, as a write by librados does.
 TEST_P(LibRadosMiscPP, WriteSameAfterTrimTrunc) {

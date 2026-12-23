@@ -346,15 +346,17 @@ PGBackend::sparse_read(const ObjectState& os, stored_object_t stored, OSDOp& osd
   logger().trace("sparse_read: {} {}~{}",
                  os.oi.soid, (uint64_t)op.extent.offset, (uint64_t)op.extent.length);
 
+  if (!adjusted_length) {
+    // To the store, a length of 0 means up to the end of the object.
+    std::map<uint64_t, uint64_t> extents;
+    ceph::encode(extents, osd_op.outdata);
+    ceph::encode(ceph::bufferlist{}, osd_op.outdata);
+    osd_op.op.extent.length = 0;
+    return read_errorator::now();
+  }
+
   if (is_erasure()) {
     // TODO: implement sparse read properly for EC pools with direct reads.
-    if (!adjusted_length) {
-      std::map<uint64_t, uint64_t> extents;
-      ceph::encode(extents, osd_op.outdata);
-      ceph::encode(ceph::bufferlist{}, osd_op.outdata);
-      osd_op.op.extent.length = 0;
-      return read_errorator::now();
-    }
     return _read(os.oi.soid, stored.size, offset, adjusted_length, op.flags
     ).safe_then_interruptible(
       [&delta_stats, &os, &osd_op, offset, stored](auto&& bl) -> read_errorator::future<> {

@@ -49,6 +49,10 @@ ReplicatedBackend::_read(const hobject_t& hoid,
                          const uint32_t flags)
 {
   std::ignore = object_size;
+  if (len == 0) {
+    // for the store this would be the whole object
+    return ll_read_ierrorator::make_ready_future<ceph::bufferlist>();
+  }
   return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::read>(
     store, coll, ghobject_t{hoid}, off, len, flags);
 }

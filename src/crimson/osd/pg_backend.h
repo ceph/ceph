@@ -652,7 +652,8 @@ private:
   bool is_offset_and_length_valid(
     std::uint64_t offset, std::uint64_t length) const;
 
-  /// object_size is the size of the object in the store
+  /// object_size is the size of the object in the store. With length 0
+  /// nothing is read.
   virtual ll_read_ierrorator::future<ceph::bufferlist> _read(
     const hobject_t& hoid,
     size_t object_size,

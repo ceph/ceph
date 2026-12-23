@@ -218,6 +218,18 @@ TEST_P(LibRadosIoPP, SparseReadOpPP) {
     ASSERT_EQ(0, rval);
     assert_eq_sparse(bl, extents, read_bl);
   }
+  {
+    // all of it is behind the end of the truncate
+    bufferlist nothing;
+    std::map<uint64_t, uint64_t> extents;
+    bufferlist read_bl;
+    int rval = -1;
+    ObjectReadOperation op;
+    op.sparse_read(sizeof(buf) / 2, sizeof(buf) / 2, &extents, &read_bl, &rval, sizeof(buf) / 2, 1);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, nullptr, librados::OPERATION_BALANCE_READS));
+    ASSERT_EQ(0, rval);
+    assert_eq_sparse(nothing, extents, read_bl);
+  }
 }
 
 TEST_P(LibRadosIoPP, SparseReadExtentArrayOpPP) {
