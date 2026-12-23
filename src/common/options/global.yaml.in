@@ -7670,6 +7670,14 @@ options:
   desc: How long the BlueStore cleaner should sleep before re-checking utilization
   default: 5
   with_legacy: true
+- name: bluestore_omap_single_delete
+  type: bool
+  level: advanced
+  desc: Honour the single-delete hint on omap key removals
+  long_desc: The OSD marks removals of PG log keys that were written exactly once.
+    When this is true BlueStore removes those keys with a RocksDB SingleDelete.
+  default: true
+  with_legacy: true
 - name: bluestore_onode_segment_size
   type: size
   level: advanced

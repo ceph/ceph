@@ -230,6 +230,7 @@ enum {
   //****************************************
   l_bluestore_omap_iterator_count,
   l_bluestore_omap_rmkeys_count,
+  l_bluestore_omap_single_delete_count,
   l_bluestore_omap_rmkey_ranges_count,
   l_bluestore_omap_setheader_count,
   l_bluestore_omap_setheader_bytes,
@@ -2540,7 +2541,8 @@ private:
   int _omap_rmkeys(TransContext *txc,
 		   CollectionRef& c,
 		   OnodeRef& o,
-		   ceph::buffer::list& bl);
+                   ceph::buffer::list& bl,
+                   bool single_delete = false);
   int _omap_rmkey_range(TransContext *txc,
 			CollectionRef& c,
 			OnodeRef& o,

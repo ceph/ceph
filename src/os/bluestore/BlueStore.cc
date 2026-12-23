@@ -2749,6 +2749,8 @@ void BlueStore::_init_logger()
     "amount of bytes set by omap setkeys calls");
   b.add_u64_counter(l_bluestore_omap_rmkeys_count, "omap_rmkeys_count",
     "amount of omap keys removed via rmkeys");
+  b.add_u64_counter(l_bluestore_omap_single_delete_count, "omap_single_delete_count",
+    "amount of omap keys removed with a single delete");
   b.add_u64_counter(l_bluestore_omap_rmkey_ranges_count, "omap_rmkey_range_count",
     "amount of omap key ranges removed via rmkeys");
 
@@ -12887,7 +12889,9 @@ void BlueStore::_txc_add_transaction(TransContext *txc, Transaction *t)
       {
 	bufferlist keys_bl;
         i.decode_keyset_bl(&keys_bl);
-	r = _omap_rmkeys(txc, c, o, keys_bl);
+        r = _omap_rmkeys(txc, c, o, keys_bl,
+          op->hint == Transaction::OMAP_RMKEYS_HINT_SINGLE_DELETE &&
+          cct->_conf->bluestore_omap_single_delete);
       }
       break;
     case Transaction::OP_OMAP_RMKEYRANGE:
@@ -15084,7 +15088,8 @@ int BlueStore::_omap_setheader(TransContext *txc,
 int BlueStore::_omap_rmkeys(TransContext *txc,
 			    CollectionRef& c,
 			    OnodeRef& o,
-			    bufferlist& bl)
+                            bufferlist& bl,
+                            bool single_delete)
 {
   dout(15) << __func__ << " " << c->cid << " " << o->oid << dendl;
   auto start = mono_clock::now();
@@ -15101,14 +15106,22 @@ int BlueStore::_omap_rmkeys(TransContext *txc,
     size_t base_key_len = final_key.size();
     decode(num, p);
     logger->inc(l_bluestore_omap_rmkeys_count, num);
+    const __u32 num_keys = num;
     while (num--) {
       string key;
       decode(key, p);
       final_key.resize(base_key_len); // keep prefix
       final_key += key;
       dout(20) << __func__ << "  rm " << pretty_binary_string(final_key)
-	       << " <- " << key << dendl;
-      txc->t->rmkey(prefix, final_key);
+               << " <- " << key << (single_delete ? " (single)" : "") << dendl;
+      if (single_delete) {
+        txc->t->rm_single_key(prefix, final_key);
+      } else {
+        txc->t->rmkey(prefix, final_key);
+      }
+    }
+    if (single_delete) {
+      logger->inc(l_bluestore_omap_single_delete_count, num_keys);
     }
   }
   txc->note_modified_object(o);
