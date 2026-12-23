@@ -1158,13 +1158,6 @@ PG::interruptible_future<bool> PG::do_recover_missing(
 	shard_services.start_operation<UrgentRecovery>(
 	  soid, ver, this, shard_services, get_osdmap_epoch());
       co_await PG::interruptor::make_interruptible(std::move(fut));
-      if (!get_pgpool().info.is_erasure() &&
-	  recovery_backend->is_recovering(soid)) {
-	// The replicated backend is done with the object but could not load
-	// it. It leaves the object recovering for the rest of the interval,
-	// so do not wait for it: the request runs into the same error.
-	co_return false;
-      }
     }
   }
 }
@@ -1172,9 +1165,7 @@ PG::interruptible_future<bool> PG::do_recover_missing(
 PG::interruptible_future<bool> PG::recovers_failed_load(hobject_t soid)
 {
   LOG_PREFIX(PG::recovers_failed_load);
-  // On a replicated pool nothing repairs an object that the primary cannot
-  // load, see do_recover_missing().
-  if (!is_primary() || !get_pgpool().info.is_erasure()) {
+  if (!is_primary()) {
     co_return false;
   }
   const hobject_t head = soid.get_head();
