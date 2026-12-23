@@ -40,6 +40,12 @@ public:
   void on_activate_complete();
   /// There is a new osdmap: its flags may stop or resume recovery and backfill
   void on_active_actmap();
+  /// Call this before the log of the primary is trimmed up to trim_to
+  void on_log_trim(const eversion_t& trim_to) {
+    if (backfill_state) {
+      backfill_state->on_log_trim(trim_to);
+    }
+  }
   void on_backfill_reserved();
   void on_pool_migration_source_suspended();
   void on_pool_migration_source_reserved();

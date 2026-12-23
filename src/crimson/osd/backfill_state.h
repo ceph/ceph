@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <vector>
 
 #include <boost/statechart/custom_reaction.hpp>
 #include <boost/statechart/event.hpp>
@@ -346,6 +347,12 @@ public:
   /// enqueue_standalone_push() follows
   void expect_standalone_push(const hobject_t &obj);
 
+  /// Call this before the PG log is trimmed up to trim_to. Our list of the
+  /// primary's objects is brought up to date with the entries of the log. This
+  /// takes from it what the list does not have yet, before it is gone. A
+  /// suspended backfill does not do that, it scans the primary again later.
+  void on_log_trim(const eversion_t& trim_to);
+
   void post_event(boost::intrusive_ptr<const sc::event_base> evt) {
     backfill_machine.post_event(*std::move(evt));
   }
@@ -387,8 +394,18 @@ private:
     ceph_assert(is_suspended());
     backfill_suspend_state.should_go_enqueuing = true;
   }
+  /// brings backfill_info up to date with the entries of the PG log and of the
+  /// projected log, or adds them to changes_during_scan
+  void take_log_entries();
+  /// changes backfill_info as the log entry says
+  void apply_log_entry(const pg_log_entry_t& e);
+
   hobject_t last_backfill_started;
   PrimaryBackfillInterval backfill_info;
+  /// Set while the primary is being scanned: the log entries that the new list
+  /// may miss and that are not in the log any more. backfill_info.version is
+  /// that of the last one.
+  std::optional<std::vector<pg_log_entry_t>> changes_during_scan;
   std::map<pg_shard_t, ReplicaBackfillInterval> peer_backfill_info;
   BackfillMachine backfill_machine;
   std::unique_ptr<ProgressTracker> progress_tracker;
@@ -441,7 +458,6 @@ struct BackfillState::PeeringFacade {
   virtual hobject_t earliest_backfill() const = 0;
   virtual const std::set<pg_shard_t>& get_backfill_targets() const = 0;
   virtual const hobject_t& get_peer_last_backfill(pg_shard_t peer) const = 0;
-  virtual const PGLog& get_pg_log() const = 0;
   virtual eversion_t get_pg_committed_to() const = 0;
   virtual const eversion_t& get_log_tail() const = 0;
 

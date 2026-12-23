@@ -2011,8 +2011,10 @@ seastar::future<> PG::log_error_locally(
   // in memory and puts the same change in t, so if an interval change
   // interrupted us in between, the log on disk would miss the entry.
   ceph::os::Transaction t;
+  const eversion_t trim_to = peering_state.get_pg_trim_to();
+  recovery_handler->on_log_trim(trim_to);
   peering_state.merge_new_log_entries(
-    log_entries, t, peering_state.get_pg_trim_to(),
+    log_entries, t, trim_to,
     peering_state.get_pg_committed_to());
   auto committed = crimson::os::with_store_do_transaction(
     shard_services.get_store(store_index),
@@ -2420,6 +2422,8 @@ void PG::log_operation(
   DEBUGDPP("", *this);
   if (is_primary()) {
     ceph_assert(trim_to <= peering_state.get_pg_committed_to());
+    // while all entries are in one of the two logs
+    recovery_handler->on_log_trim(trim_to);
   }
   if (hset_history) {
     peering_state.update_hset(*hset_history);

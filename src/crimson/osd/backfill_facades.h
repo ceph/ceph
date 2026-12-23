@@ -36,10 +36,6 @@ struct PeeringFacade final : BackfillState::PeeringFacade {
     return peering_state.get_info().log_tail;
   }
 
-  const PGLog& get_pg_log() const override {
-    return peering_state.get_pg_log();
-  }
-
   void scan_log_after(eversion_t v, scan_log_func_t f) const override {
     peering_state.get_pg_log().get_log().scan_log_after(v, std::move(f));
   }
