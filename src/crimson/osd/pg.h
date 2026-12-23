@@ -144,7 +144,7 @@ public:
     return get_osdmap_epoch();
   }
   void cancel_pull(const hobject_t &soid) override {
-    // TODO
+    get_recovery_handler()->abandon_recovery(soid);
   }
   const std::set<pg_shard_t> &get_acting_shards() const override {
     return get_actingset();
@@ -230,7 +230,7 @@ public:
     const hobject_t &soid,
     const eversion_t &v
     ) final {
-    get_recovery_handler()->on_failed_recover(from, soid, v);
+    get_recovery_handler()->on_failed_pull(from, soid, v);
   }
 
   bool pg_is_repair() const override {

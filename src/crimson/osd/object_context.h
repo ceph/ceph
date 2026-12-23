@@ -260,6 +260,9 @@ public:
     assert(recovery_read_marker);
     recovery_read_marker = false;
   }
+  bool has_recovery_read() const {
+    return recovery_read_marker;
+  }
 };
 using ObjectContextRef = ObjectContext::Ref;
 

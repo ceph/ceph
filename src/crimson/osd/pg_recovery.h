@@ -101,6 +101,22 @@ private:
     const std::set<pg_shard_t>& from,
     const hobject_t& soid,
     const eversion_t& v);
+  /**
+   * End the current attempt to recover soid without success
+   *
+   * Everyone who waits for the recovery is woken up as after a success, and
+   * has to look at the state of the object again. That happens in a later
+   * task, so this can be called from the middle of the recovery code. It
+   * does nothing if the attempt given is not the current one any more.
+   */
+  void abandon_recovery(
+    const hobject_t& soid,
+    const RecoveryBackend::WaitForObjectRecovery* attempt = nullptr);
+  /// The shards `from` cannot provide soid: the recovery that read it failed
+  void on_failed_pull(
+    const std::set<pg_shard_t>& from,
+    const hobject_t& soid,
+    const eversion_t& v);
   void on_peer_recover(
     pg_shard_t peer,
     const hobject_t &oid,

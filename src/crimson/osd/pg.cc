@@ -1067,57 +1067,68 @@ PG::interruptible_future<bool> PG::do_recover_missing(
     "reqid {} check for recovery, {}",
     *this, reqid, soid);
   assert(is_primary());
-  eversion_t ver;
   auto &missing_loc = peering_state.get_missing_loc();
-  bool needs_recovery_or_backfill = false;
 
-  if (is_unreadable_object(soid)) {
-    DEBUGDPP(
-      "reqid {}, {} is unreadable",
-      *this, reqid, soid);
-    ceph_assert(missing_loc.needs_recovery(soid, &ver));
-    needs_recovery_or_backfill = true;
-  }
+  // The end of a recovery does not mean that the object has been recovered:
+  // it can also fail or be cancelled. So look at the object again after each
+  // wait.
+  while (true) {
+    eversion_t ver;
+    bool needs_recovery_or_backfill = false;
 
-  if (is_degraded_or_backfilling_object(soid)) {
-    DEBUGDPP(
-      "reqid {}, {} is degraded or backfilling",
-      *this, reqid, soid);
-    if (missing_loc.needs_recovery(soid, &ver)) {
+    if (is_unreadable_object(soid)) {
+      DEBUGDPP(
+	"reqid {}, {} is unreadable",
+	*this, reqid, soid);
+      ceph_assert(missing_loc.needs_recovery(soid, &ver));
       needs_recovery_or_backfill = true;
     }
-  }
 
-  if (!needs_recovery_or_backfill) {
-    DEBUGDPP(
-      "reqid {} nothing to recover {}",
-      *this, reqid, soid);
-    co_return false;
-  }
+    if (is_degraded_or_backfilling_object(soid)) {
+      DEBUGDPP(
+	"reqid {}, {} is degraded or backfilling",
+	*this, reqid, soid);
+      if (missing_loc.needs_recovery(soid, &ver)) {
+	needs_recovery_or_backfill = true;
+      }
+    }
 
-  if (peering_state.get_missing_loc().is_unfound(soid)) {
-    co_return true;
-  }
-  DEBUGDPP(
-    "reqid {} need to wait for recovery, {} version {}",
-    *this, reqid, soid, ver);
-  if (recovery_backend->is_recovering(soid)) {
+    if (!needs_recovery_or_backfill) {
+      DEBUGDPP(
+	"reqid {} nothing to recover {}",
+	*this, reqid, soid);
+      co_return false;
+    }
+
+    if (missing_loc.is_unfound(soid)) {
+      co_return true;
+    }
     DEBUGDPP(
-      "reqid {} object {} version {}, already recovering",
+      "reqid {} need to wait for recovery, {} version {}",
       *this, reqid, soid, ver);
-    co_await PG::interruptor::make_interruptible(
-      recovery_backend->get_recovering(
-	soid).wait_for_recovered());
-    co_return false;
-  } else {
-    DEBUGDPP(
-      "reqid {} object {} version {}, starting recovery",
-      *this, reqid, soid, ver);
-    auto [op, fut] =
-      shard_services.start_operation<UrgentRecovery>(
-        soid, ver, this, shard_services, get_osdmap_epoch());
-    co_await PG::interruptor::make_interruptible(std::move(fut));
-    co_return false;
+    if (recovery_backend->is_recovering(soid)) {
+      DEBUGDPP(
+	"reqid {} object {} version {}, already recovering",
+	*this, reqid, soid, ver);
+      co_await PG::interruptor::make_interruptible(
+	recovery_backend->get_recovering(
+	  soid).wait_for_recovered());
+    } else {
+      DEBUGDPP(
+	"reqid {} object {} version {}, starting recovery",
+	*this, reqid, soid, ver);
+      auto [op, fut] =
+	shard_services.start_operation<UrgentRecovery>(
+	  soid, ver, this, shard_services, get_osdmap_epoch());
+      co_await PG::interruptor::make_interruptible(std::move(fut));
+      if (!get_pgpool().info.is_erasure() &&
+	  recovery_backend->is_recovering(soid)) {
+	// The replicated backend is done with the object but could not load
+	// it. It leaves the object recovering for the rest of the interval,
+	// so do not wait for it: the request runs into the same error.
+	co_return false;
+      }
+    }
   }
 }
 
