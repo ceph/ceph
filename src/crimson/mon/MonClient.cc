@@ -177,6 +177,8 @@ void Connection::_wipe_secrets_and_tickets() {
   logger().info("{}: wiping rotating secrets and invalidating tickets", __func__);
   rotating_keyring->wipe();
   auth->invalidate_all_tickets();
+  // renew_rotating_keyring() must not find that it is too early for that
+  last_rotating_renew_sent = {};
 }
 
 seastar::future<> Connection::renew_rotating_keyring()
@@ -494,6 +496,7 @@ Client::~Client() = default;
 seastar::future<> Client::start() {
   entity_name = crimson::common::local_conf()->name;
   auth_registry.refresh_config();
+  sub.want("monmap", monmap.get_epoch() ? monmap.get_epoch() + 1 : 0, 0);
   sub.want("config", 0, 0);
   std::exception_ptr ep;
   try {

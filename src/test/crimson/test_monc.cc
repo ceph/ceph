@@ -482,3 +482,61 @@ TEST_F(monc_test_t, start_fails_when_refused)
     }
   });
 }
+
+// The client asks for keys at most once a second. That must not keep it from
+// asking when it has to throw away those that it has just got.
+TEST_F(monc_test_t, asks_for_new_keys_after_a_wipe)
+{
+  run_async([this] {
+    auto& mon = start_mon();
+    MonMap monmap;
+    monmap.epoch = 1;
+    monmap.auth_epoch = 1;
+    monmap.add("a", entity_addrvec_t{mon.get_addr()});
+    mon.monmap = monmap;
+    start_client({&mon});
+    ASSERT_TRUE(wait_for_session(1)) << "SETUP FAILED: no session";
+    // The clock that it uses may stand still for 10 ms.
+    seastar::sleep(300ms).get();
+    const auto before = mon.key_requests;
+    ASSERT_GE(before, 1u) << "SETUP FAILED: the client has no keys";
+
+    mon.monmap->epoch = 2;
+    mon.monmap->auth_epoch = 2;
+    mon.send_monmap();
+    // by itself, it asks 10 seconds after the start of the session
+    EXPECT_TRUE(eventually(5s, [&mon, before] {
+      return mon.key_requests > before;
+    })) << "WRONG: the client does not ask for new keys";
+  });
+}
+
+// When a reply has come, the client looks if it needs more keys or tickets. A
+// reactor that is busy does that later, and a reset of the connection may be
+// handled first. Without a check for that, the client crashes here.
+TEST_F(monc_test_t, reset_right_after_a_reply)
+{
+  run_async([this] {
+    auto& mon = start_mon();
+    start_client({&mon});
+    ASSERT_TRUE(wait_for_session(1)) << "SETUP FAILED: no session";
+    ASSERT_TRUE(client->spy.conn) << "SETUP FAILED: no connection";
+
+    // what the messenger calls
+    crimson::net::Dispatcher& dispatcher = *client->monc;
+    const auto conn = client->spy.conn;
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (!seastar::need_preempt() &&
+           std::chrono::steady_clock::now() < deadline) {
+      // be busy
+    }
+    ASSERT_TRUE(seastar::need_preempt())
+      << "SETUP FAILED: the reactor does not notice that it is busy";
+    const auto handled = dispatcher.ms_dispatch(
+      conn, ceph::make_message<MAuthReply>(CEPH_AUTH_NONE));
+    dispatcher.ms_handle_reset(conn, false);
+    ASSERT_TRUE(handled.has_value()) << "SETUP FAILED: the reply was ignored";
+
+    EXPECT_TRUE(wait_for_session(2)) << "WRONG: no new session";
+  });
+}

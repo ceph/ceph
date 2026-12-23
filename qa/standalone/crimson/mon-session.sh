@@ -16,6 +16,10 @@ declare -A MONS=(
     [a]=v2:127.0.0.1:7371 # git grep '\<7371\>' : there must be only one
     [b]=v2:127.0.0.1:7372 # git grep '\<7372\>' : there must be only one
     [c]=v2:127.0.0.1:7373 # git grep '\<7373\>' : there must be only one
+    # only for TEST_monitors_replaced
+    [d]=v2:127.0.0.1:7381 # git grep '\<7381\>' : there must be only one
+    [e]=v2:127.0.0.1:7382 # git grep '\<7382\>' : there must be only one
+    [f]=v2:127.0.0.1:7383 # git grep '\<7383\>' : there must be only one
 )
 
 function run() {
@@ -270,6 +274,71 @@ function TEST_monitor_hangs() {
         return 1
     fi
     no_osd_crashed $dir || return 1
+}
+
+# Replace a, b and c by d, e and f. The OSDs have their session with mon.a,
+# which goes last. It has the lowest rank, so its rank does not change, and it
+# keeps its connections until then. An OSD that does not follow the monmap knows
+# only monitors that are gone after that.
+#
+# Returns 2 if this shows nothing, because every OSD has had to open a new
+# session, and got the monmap with it.
+function replace_monitors() {
+    local dir=$1
+    local mon id
+    # A monitor drops a client when an election lasts for twice this time, or
+    # when a message of the client has waited for longer than this.
+    local MON_ARGS="$MON_ARGS --mon_lease=20"
+    start_cluster $dir a a a || return 1
+
+    local quorum=3
+    for mon in d e f; do
+        # it joins the others by itself
+        run_mon $dir $mon --public-addr=${MONS[$mon]} $MON_ARGS || return 1
+        wait_for_quorum 120 $((++quorum)) || return 1
+    done
+    local -x CEPH_ARGS="$CEPH_ARGS --mon-host=${MONS[d]},${MONS[e]},${MONS[f]}"
+    for mon in c b a; do
+        if [ $mon = a ] && ! grep -L 'active conn reset' $dir/osd.[0-2].log |
+                grep osd; then
+            return 2
+        fi
+        # the monitor ends when it sees this
+        ceph mon rm $mon || return 1
+        wait_for_quorum 120 $((--quorum)) || return 1
+    done
+
+    for id in 0 1 2; do
+        comes_up_again $id || return 1
+        if ! has_session d $id && ! has_session e $id && ! has_session f $id; then
+            echo "WRONG: osd.$id has no session with a new monitor"
+            return 1
+        fi
+    done
+    if ! wait_for_clean; then
+        echo "WRONG: the PG is not clean"
+        return 1
+    fi
+    if ! timeout 60 rados -p $POOL put obj2 /etc/hosts; then
+        echo "WRONG: a client cannot write"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+}
+
+function TEST_monitors_replaced() {
+    local dir=$1
+    local result i
+    for i in 1 2 3; do
+        result=0
+        replace_monitors $dir || result=$?
+        [ $result != 2 ] && return $result
+        echo "every OSD has had to open a new session, starting over"
+        teardown $dir || return 1
+        setup $dir || return 1
+    done
+    echo "SETUP FAILED: no OSD keeps its session for long enough"
+    return 1
 }
 
 # read_without_mons <pool> <object> <pid of a monitor>...: a client that has no

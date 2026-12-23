@@ -340,6 +340,44 @@ function TEST_monitors_away() {
     no_osd_crashed $dir || return 1
 }
 
+# The monitors throw away the keys for the OSDs and make new ones, which new
+# clients use at once. The OSDs learn that from the monmap.
+function TEST_keys_wiped() {
+    local dir=$1
+    local id
+    start_cluster $dir 3 || return 1
+    create_pool $POOL 1 1 || return 1
+    wait_for_clean || return 1
+    start_client $dir || return 1
+
+    mark_logs $dir
+    timeout 60 ceph auth wipe-rotating-service-keys || return 1
+    for id in 0 1 2; do
+        if ! wait_for_log $dir $id 30 'auth epoch has changed'; then
+            echo "WRONG: osd.$id does not notice that its keys were wiped"
+            return 1
+        fi
+    done
+    # each command is a new client
+    if ! timeout 120 rados -p $POOL put obj2 /etc/hosts; then
+        echo "WRONG: a new client cannot write"
+        return 1
+    fi
+    for id in 0 1 2; do
+        if ! timeout 120 ceph tell osd.$id version; then
+            echo "WRONG: osd.$id has no new keys"
+            return 1
+        fi
+        comes_up_again $id || return 1
+    done
+    if ! client write idle obj3 || ! client read connected obj3; then
+        echo "WRONG: the clients from before cannot go on"
+        return 1
+    fi
+    stop_client
+    no_osd_crashed $dir || return 1
+}
+
 function stop_osd() {
     local dir=$1
     kill_daemons $dir TERM osd.0 || return 1
