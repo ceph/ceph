@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -56,10 +57,14 @@ struct FakeStore {
     objs.erase(it);
   }
 
+  static constexpr auto no_limit = std::numeric_limits<std::uint64_t>::max();
+
   template <class Func>
-  hobject_t list(const hobject_t& start, Func&& per_entry) const {
+  hobject_t list(const hobject_t& start,
+                 Func&& per_entry,
+                 std::uint64_t max = no_limit) const {
     auto it = objs.lower_bound(start);
-    for (auto max = std::numeric_limits<std::uint64_t>::max();
+    for (;
          it != std::end(objs) && max > 0;
          ++it, --max) {
       per_entry(*it);
@@ -132,6 +137,11 @@ class BackfillFixture : public crimson::osd::BackfillState::BackfillListener {
   std::deque<
     boost::intrusive_ptr<
       const boost::statechart::event_base>> events_to_dispatch;
+  // how many times budget_available() returns true before it returns false
+  // until the backfill asks for a retry. Always true if not set.
+  mutable std::optional<std::size_t> budget;
+  // how many objects a scan of a replica returns at most
+  std::uint64_t replica_scan_max = FakeStore::no_limit;
   crimson::osd::BackfillState backfill_state;
 
   BackfillFixture(FakePrimary&& backfill_source,
@@ -200,6 +210,14 @@ public:
     ceph_assert(typeid(front_event) == typeid(EventT));
     backfill_state.process_event(std::move(events_to_dispatch.front()));
     events_to_dispatch.pop_front();
+  }
+
+  void limit_budget(std::size_t checks) {
+    budget = checks;
+  }
+
+  void limit_replica_scan(std::uint64_t max) {
+    replica_scan_max = max;
   }
 
   void next_till_done() {
@@ -344,7 +362,7 @@ void BackfillFixture::request_replica_scan(
   ReplicaBackfillInterval bi;
   bi.end = backfill_targets.at(target).store.list(begin, [&bi](auto kv) {
     bi.objects.insert(std::move(kv));
-  });
+  }, replica_scan_max);
   bi.begin = begin;
   bi.version = backfill_source.last_update;
 
@@ -436,14 +454,22 @@ void BackfillFixture::update_peers_last_backfill(
 
 bool BackfillFixture::budget_available() const
 {
+  if (!budget) {
+    return true;
+  }
+  if (*budget == 0) {
+    return false;
+  }
+  --*budget;
   return true;
 }
 
 void BackfillFixture::request_budget_retry()
 {
-  // budget_available() always returns true in tests so BudgetBlocked
-  // should never be entered and this should never be called
-  ceph_abort_msg("request_budget_retry called unexpectedly in test");
+  // BudgetBlocked must only be entered when there is no budget
+  ceph_assert(budget && *budget == 0);
+  budget.reset();
+  schedule_event(crimson::osd::BackfillState::BudgetAvailable{});
 }
 
 struct BackfillFixtureBuilder {
@@ -628,6 +654,70 @@ TEST(backfill, one_object_damaged_everywhere)
   // the only one
   cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
   cluster_fixture.next_round2<crimson::osd::BackfillState::RequestDone>();
+  cluster_fixture.next_till_done();
+
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// The budget runs out when the backfill has removed an object from the
+// replica but has not pushed anything yet, so there is no push to wait for.
+TEST(backfill, no_budget_after_drop)
+{
+  const auto reference_store = FakeStore{ {
+    //"1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", deleted
+    { "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head", {10, 196} },
+    { "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head", {10, 169} },
+  }};
+  const auto behind_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {8, 234} },
+    //"1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head"  missing
+    { "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head", {10, 169} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    reference_store.objs
+  ).add_target(
+    behind_store.objs
+  ).get_result();
+
+  // one for the scan of the replica, one for the removal
+  cluster_fixture.limit_budget(2);
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::BudgetAvailable>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.next_till_done();
+
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// The replica has more objects behind the last one of the primary than one
+// scan returns. All of them are to be removed, and nothing is pushed.
+TEST(backfill, removals_in_more_than_one_scan)
+{
+  const auto reference_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+    { "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head", {10, 196} },
+    //"1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head", deleted
+    //"1:0256710c:::rbd_data.1018ac3e755.00000000000000b1:head", deleted
+  }};
+  const auto behind_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+    { "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head", {10, 196} },
+    { "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head", {8, 165} },
+    { "1:0256710c:::rbd_data.1018ac3e755.00000000000000b1:head", {8, 169} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    reference_store.objs
+  ).add_target(
+    behind_store.objs
+  ).get_result();
+
+  cluster_fixture.limit_replica_scan(3);
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));

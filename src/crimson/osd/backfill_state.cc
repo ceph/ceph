@@ -405,8 +405,10 @@ BackfillState::Enqueuing::Enqueuing(my_context ctx)
 
   do {
     if (!backfill_listener().budget_available()) {
-      if (backfill_state().progress_tracker->tracked_objects_completed()) {
-        INFODPP("backfill budget unavailable with nothing in flight, "
+      // Only the completion of a push gets us out of Waiting. Drops are not
+      // answered, they stay in the registry until a later push completes.
+      if (backfill_state().progress_tracker->tracked_pushes_completed()) {
+        INFODPP("backfill budget unavailable with no push in flight, "
                 "entering BudgetBlocked", pg());
         post_event(RequestBudgetBlocked{});
       } else {
@@ -455,6 +457,13 @@ BackfillState::Enqueuing::Enqueuing(my_context ctx)
     // the queueing.
     DEBUGDPP("reached end for current local chunk", pg());
     post_event(RequestPrimaryScanning{});
+    return;
+  } else if (should_rescan_replicas(backfill_state().peer_backfill_info,
+				    primary_bi)) {
+    // The loop has ended with the last object of this chunk. If that was
+    // removed, there may be no push whose completion brings us back here.
+    DEBUGDPP("reached end for current chunk of a replica", pg());
+    post_event(RequestReplicasScanning{});
     return;
   } else {
     if (backfill_state().progress_tracker->tracked_pushes_completed()
