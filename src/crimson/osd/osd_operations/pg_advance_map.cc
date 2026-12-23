@@ -288,6 +288,7 @@ seastar::future<> PGAdvanceMap::split_pg(
     pg->split_colls(child_pgid, split_bits, child_pgid.ps(),
                     &child_pg->get_pgpool().info, rctx.transaction);
     pg->split_into(child_pgid.pgid, child_pg, split_bits);
+    child_pg->init_collection_pool_opts();
     child_pg->finish_split_stats(*stat_iter, rctx.transaction);
     ++stat_iter;
   }

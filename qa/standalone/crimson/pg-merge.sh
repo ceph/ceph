@@ -109,11 +109,6 @@ function make_primary() {
     return 1
 }
 
-# the primary of all PGs, as pgp_num is 1
-function get_pool_primary() {
-    ceph pg ls-by-pool $POOL -f json | jq '.pg_stats[0].acting_primary'
-}
-
 # A PG waits at the merge for the PGs that were split from it.
 function TEST_replicated_split_merge_behind() {
     local dir=$1

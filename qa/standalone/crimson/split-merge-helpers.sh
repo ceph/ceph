@@ -97,6 +97,11 @@ function get_pool_id() {
         jq ".[] | select(.pool_name == \"$POOL\") | .pool_id"
 }
 
+# the primary of all PGs, if pgp_num is 1
+function get_pool_primary() {
+    ceph pg ls-by-pool $POOL -f json | jq '.pg_stats[0].acting_primary'
+}
+
 function save_command_lines() {
     local dir=$1
     local id
