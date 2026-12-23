@@ -367,6 +367,102 @@ function TEST_lost_write_seastore() {
     lost_write_test $1 seastore
 }
 
+# A client that sends three writes at once: the first half of an object, zeros
+# for the second half, which change nothing as the object ends there, and the
+# second half.
+function no_change_client() {
+    cat > $1 <<'EOF_CLIENT'
+import sys
+import rados
+
+pool, obj = sys.argv[1:]
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.conf_set('ms_connection_idle_timeout', '2')
+cluster.connect()
+ioctx = cluster.open_ioctx(pool)
+with rados.WriteOpCtx() as zero:
+    zero.zero(4096, 4096)
+    writes = [ioctx.aio_write_full(obj, b'a' * 4096),
+              ioctx.operate_aio_write_op(zero, obj),
+              ioctx.aio_write(obj, b'b' * 4096, 4096)]
+    for write in writes:
+        write.wait_for_complete()
+    results = [write.get_return_value() for write in writes]
+print(f'results {results}')
+if results != [0, 0, 0]:
+    sys.exit('WRONG a write failed')
+EOF_CLIENT
+}
+
+function has_looked_up() {
+    [ $(looked_up $1 $2 $3) -ge $4 ]
+}
+
+# resent_no_change <dir>
+#
+# All three writes wait for the OSD that is stopped, and so the client sends
+# them all again. The zeros must not be written then: the second half of the
+# object is there by now.
+function resent_no_change() {
+    local dir=$1
+    local name=nochange
+    local -a acting=($(get_osds $POOL $name))
+    local primary=${acting[0]}
+    # EC: it has the parity, so no write has to read from it
+    local frozen=${acting[2]}
+    local before=$(looked_up $dir $primary $name)
+
+    rm -f $dir/$name.rc
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    (
+        timeout 240 python3 $dir/no_change.py $POOL $name > $dir/$name.err 2>&1
+        echo $? > $dir/$name.rc.new
+        mv $dir/$name.rc.new $dir/$name.rc
+    ) &
+    if ! wait_until 90 has_looked_up $dir $primary $name $((before + 6)); then
+        echo "SETUP FAILED: the client did not send its requests again"
+        return 1
+    fi
+    local result=0
+    not_done_yet $dir $name || result=1
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    wait_for_client $dir $name 0 || result=1
+    check_data $dir $name $dir/expected || result=1
+    return $result
+}
+
+function resent_no_change_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store ||
+       ! create_pool replpool 1 1 replicated ||
+       ! ceph osd pool set replpool size 3 ||
+       ! wait_for_clean; then
+        echo "SETUP FAILED: this says nothing about resent writes"
+        return 1
+    fi
+    no_change_client $dir/no_change.py
+    head -c 4096 /dev/zero | tr '\0' a > $dir/expected
+    head -c 4096 /dev/zero | tr '\0' b >> $dir/expected
+    local result=0
+    resent_no_change $dir || result=1
+    # for the functions that this calls, too
+    local POOL=replpool
+    resent_no_change $dir || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_resent_no_change_bluestore() {
+    resent_no_change_test $1 bluestore
+}
+
+function TEST_resent_no_change_seastore() {
+    resent_no_change_test $1 seastore
+}
+
 # An operation that fails is logged without a write. The shards must have that
 # log entry as well before the client gets the error.
 function resent_error_test() {

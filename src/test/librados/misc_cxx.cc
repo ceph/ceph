@@ -25,6 +25,7 @@
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
 #include "cls/hello/cls_hello_ops.h"
+#include "cls/lua/cls_lua_ops.h"
 #include "cls/version/cls_version_ops.h"
 #include "cls/rbd/cls_rbd_types.h"
 #include "erasure-code/consistency/RadosCommands.h"
@@ -162,6 +163,128 @@ TEST_P(LibRadosMiscPP, ExecPP) {
   decode(all_features, iter);
   // make sure *some* features are specified; don't care which ones
   ASSERT_NE(all_features, (unsigned)0);
+}
+
+// A method that may write returns its result and its data if it has changed
+// nothing. If it has, the client gets them only if it asks for them. The OSD
+// must be allowed to load the class lua.
+TEST_P(LibRadosMiscPP, ExecWriteMethodReturnsPP) {
+  const string script = R"(
+function look(input, output)
+  output:append('data')
+  return 7
+end
+function change(input, output)
+  objclass.write_full(input)
+  output:append('data')
+  return 7
+end
+function write(data)
+  local bl = bufferlist.new()
+  bl:append(data)
+  objclass.write_full(bl)
+end
+function look_long(input, output)
+  output:append(string.rep('data', 1000))
+  return 7
+end
+function change_long(input, output)
+  write('long')
+  output:append(string.rep('data', 1000))
+  return 7
+end
+function fail(input, output)
+  write('failed')
+  output:append('data')
+  return -39
+end
+objclass.register(look)
+objclass.register(change)
+objclass.register(look_long)
+objclass.register(change_long)
+objclass.register(fail)
+)";
+  auto exec = [&](const string& handler, int flags, bufferlist *out,
+		  int *rval) {
+    cls_lua_eval_op call;
+    call.script = script;
+    call.handler = handler;
+    call.input.append("hello");
+    bufferlist in;
+    encode(call, in);
+    ObjectWriteOperation op;
+    op.exec(cls::lua::method::eval_bufferlist, in, out, rval);
+    return ioctx.operate("foo", &op, flags);
+  };
+  // If the connection was lost, the client gets the reply to a resent request.
+  // Without RETURNVEC this has the result, but the output can be missing, and
+  // so can rval. For a method that changes nothing, just call it again.
+  auto exec_until_output = [&](const string& handler, int flags,
+			       bufferlist *out, int *rval) {
+    int r = 0;
+    for (int i = 0; i < 10; ++i) {
+      out->clear();
+      *rval = 0;
+      r = exec(handler, flags, out, rval);
+      if (r != 7 || out->length() > 0 || (flags & OPERATION_RETURNVEC)) {
+	break;
+      }
+    }
+    return r;
+  };
+
+  {
+    bufferlist out;
+    int rval = 0;
+    EXPECT_EQ(7, exec_until_output("look", 0, &out, &rval));
+    EXPECT_EQ(7, rval);
+    EXPECT_EQ("data", out.to_str());
+    EXPECT_EQ(-ENOENT, ioctx.stat("foo", nullptr, nullptr));
+  }
+  {
+    bufferlist out;
+    int rval = 0;
+    EXPECT_EQ(0, exec("change", 0, &out, &rval));
+    // 0 is from the reply to a resent request
+    EXPECT_TRUE(rval == 7 || rval == 0) << rval;
+    EXPECT_EQ("", out.to_str());
+    bufferlist content;
+    EXPECT_EQ(5, ioctx.read("foo", content, 0, 0));
+    EXPECT_EQ("hello", content.to_str());
+  }
+  {
+    bufferlist out;
+    int rval = 0;
+    EXPECT_EQ(7, exec("change", OPERATION_RETURNVEC, &out, &rval));
+    EXPECT_EQ(7, rval);
+    EXPECT_EQ("data", out.to_str());
+  }
+  for (int flags : {0, (int)OPERATION_RETURNVEC}) {
+    SCOPED_TRACE(flags);
+    // only the output of a request that changes something is limited
+    bufferlist out;
+    int rval = 0;
+    EXPECT_EQ(7, exec_until_output("look_long", flags, &out, &rval));
+    EXPECT_EQ(7, rval);
+    EXPECT_EQ(4000u, out.length());
+
+    out.clear();
+    EXPECT_EQ(-39, exec("fail", flags, &out, &rval));
+    EXPECT_EQ(-39, rval);
+    EXPECT_EQ("data", out.to_str());
+  }
+  {
+    bufferlist out;
+    int rval = 0;
+    EXPECT_EQ(-EOVERFLOW,
+	      exec("change_long", OPERATION_RETURNVEC, &out, &rval));
+    EXPECT_EQ(-EOVERFLOW, rval);
+    EXPECT_EQ("", out.to_str());
+  }
+  // the last three have not written anything
+  bufferlist content;
+  EXPECT_EQ(5, ioctx.read("foo", content, 0, 0));
+  EXPECT_EQ("hello", content.to_str());
 }
 
 void set_completion_complete(rados_completion_t cb, void *arg)

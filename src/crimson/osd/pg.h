@@ -1134,11 +1134,13 @@ public:
   void dump_primary(Formatter*);
   interruptible_future<> complete_error_log(const ceph_tid_t& rep_tid,
                                        const eversion_t& version);
+  /// Log a write that has failed or that changes nothing, for the reply to a
+  /// resent request.
   interruptible_future<eversion_t> submit_error_log(
     Ref<MOSDOp> m,
     const OpInfo &op_info,
     ObjectContextRef obc,
-    const std::error_code e,
+    int result,
     ceph_tid_t rep_tid);
   /// Add entries that come without a transaction to the log of all shards.
   /// Hold submit_lock from get_next_version() until this has ended. Then

@@ -826,44 +826,72 @@ ClientRequest::do_process(
   }
 
   size_t inb = 0, outb = 0;
+  int result = 0;
   // the versions that the reply to a write tells
   std::optional<std::pair<eversion_t, version_t>> written;
+  // As on the classic OSD: a request that has changed something only gets the
+  // output of its ops, and a result > 0, with RETURNVEC. One that has not is
+  // answered like a read.
+  bool ignore_out_data = false;
   {
     auto all_completed = interruptor::now();
+    // for a write that changes nothing: its log entry
+    auto logged = interruptor::now();
     if (ret) {
       assert(should_log_error(*ret));
       if (op_info.may_write()) {
 	auto rep_tid = pg->shard_services.get_tid();
 	auto version = co_await pg->submit_error_log(
-	  m, op_info, obc, *ret, rep_tid);
+	  m, op_info, obc, -ret->value(), rep_tid);
 
 	all_completed = pg->complete_error_log(
 	  rep_tid, version);
       }
       // simply return the error below, leaving all_completed alone
     } else {
+      result = m->ops.empty() ? 0 : m->ops.back().rval.code;
+      if (op_info.may_read() && result >= 0) {
+	for (auto &osdop : m->ops) {
+	  if (osdop.rval < 0 && !(osdop.op.flags & CEPH_OSD_OP_FLAG_FAILOK)) {
+	    result = osdop.rval.code;
+	    break;
+	  }
+	}
+      } else if (result < 0 &&
+		 (m->ops.empty() ?
+		  0 : m->ops.back().op.flags & CEPH_OSD_OP_FLAG_FAILOK)) {
+	result = 0;
+      }
       auto submitted = interruptor::now();
       inb = ox.get_bytes_written();
+      const bool changed = ox.has_changes();
+      ignore_out_data = changed && !op_info.allows_returnvec();
+      if (result > 0 && ignore_out_data) {
+	result = 0;
+      }
       std::tie(submitted, all_completed) = co_await pg->submit_executer(
 	std::move(ox), m->ops);
       co_await std::move(submitted);
       // Not later: once this leaves the process stage, another write can give
       // the object a newer version before this one is complete.
-      if (op_info.may_write()) {
+      if (op_info.may_write() && changed) {
 	eversion_t version;
 	version_t user_version;
 	int return_code;
 	std::vector<pg_log_op_return_item_t> op_returns;
-	if (!pg->check_in_progress_op(
+	if (pg->check_in_progress_op(
 	      m->get_reqid(), &version, &user_version, &return_code,
 	      &op_returns)) {
-	  // it did not change anything, so the log has no entry for it
-	  const auto &info = pg->peering_state.get_info();
-	  version = info.last_update;
-	  user_version = obc->obs.exists ?
-	    obc->obs.oi.user_version : info.last_user_version;
+	  written.emplace(version, user_version);
 	}
-	written.emplace(version, user_version);
+      } else if (op_info.may_write()) {
+	// It has to be in the log as well. If the client sends it again, it
+	// must not run after a later write: it could change something then.
+	auto rep_tid = pg->shard_services.get_tid();
+	auto version = co_await pg->submit_error_log(
+	  m, op_info, obc, result, rep_tid);
+	logged = pg->complete_error_log(rep_tid, version);
+	written.emplace(version, obc->obs.oi.user_version);
       }
     }
     co_await ihref.enter_stage<interruptor>(
@@ -871,6 +899,7 @@ ClientRequest::do_process(
     ihref.admission_turn.reset();
 
     co_await std::move(all_completed);
+    co_await std::move(logged);
   }
 
   co_await ihref.enter_stage<interruptor>(
@@ -914,28 +943,12 @@ ClientRequest::do_process(
     co_await interruptor::make_interruptible(
       get_foreign_connection().send_with_throttling(std::move(reply)));
   } else {
-    int result = m->ops.empty() ? 0 : m->ops.back().rval.code;
-    if (op_info.may_read() && result >= 0) {
-      for (auto &osdop : m->ops) {
-	if (osdop.rval < 0 && !(osdop.op.flags & CEPH_OSD_OP_FLAG_FAILOK)) {
-	  result = osdop.rval.code;
-	  break;
-	}
-      }
-    } else if (result < 0 &&
-	     (m->ops.empty() ?
-	      0 : m->ops.back().op.flags & CEPH_OSD_OP_FLAG_FAILOK)) {
-      result = 0;
-    }
-    if (result > 0 && op_info.may_write() && !op_info.allows_returnvec()) {
-      result = 0;
-    }
     auto reply = crimson::make_message<MOSDOpReply>(
       m.get(),
       result,
       pg->get_osdmap_epoch(),
       0,
-      false);
+      ignore_out_data);
     reply->add_flags(CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK);
     if (written) {
       reply->set_reply_versions(written->first, written->second);

@@ -177,6 +177,12 @@ public:
     return txn.get_num_bytes();
   }
 
+  /// Is there anything to write? If not, submitting this logs nothing, and
+  /// the caller has to do that with PG::submit_error_log().
+  bool has_changes() {
+    return !txn.empty();
+  }
+
   /// The source of a COPY_FROM or COPY_FROM2, as the client names it
   struct copy_source_t {
     object_t oid;

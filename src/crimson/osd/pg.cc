@@ -1692,7 +1692,7 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   Ref<MOSDOp> m,
   const OpInfo &op_info,
   ObjectContextRef obc,
-  const std::error_code e,
+  int result,
   ceph_tid_t rep_tid)
 {
   auto unlocker = seastar::defer([this] {
@@ -1702,8 +1702,8 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   // are atomic
   co_await interruptor::make_interruptible(submit_lock.lock());
   LOG_PREFIX(PG::submit_error_log);
-  DEBUGDPP("{} rep_tid: {} error: {}",
-	   *this, *m, rep_tid, e);
+  DEBUGDPP("{} rep_tid: {} result: {}",
+	   *this, *m, rep_tid, result);
   const osd_reqid_t &reqid = m->get_reqid();
   mempool::osd_pglog::list<pg_log_entry_t> log_entries;
   log_entries.push_back(pg_log_entry_t(pg_log_entry_t::ERROR,
@@ -1711,7 +1711,7 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
                                        get_next_version(),
                                        eversion_t(), 0,
                                        reqid, utime_t(),
-                                       -e.value()));
+                                       result));
   if (op_info.allows_returnvec()) {
     log_entries.back().set_op_returns(m->ops);
   }
@@ -2043,6 +2043,26 @@ PG::run_executer_fut PG::run_executer(
       }
       co_await run_executer_fut(
 	crimson::ct_error::input_output_error::make());
+    }
+  }
+
+  // The output of a write goes into the log, for the reply to a resent
+  // request. So it must not be large. This holds for each op of a request that
+  // has changed something. See also PrimaryLogPG::execute_ctx().
+  if (op_info.may_write() && op_info.allows_returnvec() && ox.has_changes()) {
+    bool overflow = false;
+    for (auto &op : ops) {
+      if (op.outdata.length() > local_conf()->osd_max_write_op_reply_len) {
+	DEBUGDPP("object {} op {} outdata overflow",
+		 *this, ox.get_target(), op);
+	op.rval = -EOVERFLOW;
+	op.outdata.clear();
+	overflow = true;
+      }
+    }
+    if (overflow) {
+      co_await run_executer_fut(
+	crimson::ct_error::value_too_large::make());
     }
   }
   rollback_on_error.cancel();
