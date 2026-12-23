@@ -1123,12 +1123,8 @@ class Chaos:
             return False
         ceph("osd unset noscrub", quiet=True)
         ceph("osd unset nodeep-scrub", quiet=True)
-        skip_ec_scrub = self.args.crimson and self.cluster.erasure
-        if skip_ec_scrub:
-            log("  skipping deep-scrub on Crimson EC pool (scrub not yet implemented for Crimson EC)")
-        scrub_pgs = [p for p in self.cluster.all_pgs()
-                     if not (skip_ec_scrub and p["pgid"].startswith(f"{self.cluster.pool_id}."))]
-        stamps = {p["pgid"]: p.get("last_deep_scrub_stamp") for p in scrub_pgs}
+        stamps = {p["pgid"]: p.get("last_deep_scrub_stamp")
+                  for p in self.cluster.all_pgs()}
         for pgid in stamps:
             ceph(f"pg deep-scrub {pgid}", quiet=True)
         deadline = time.time() + self.args.clean_timeout
@@ -1254,11 +1250,6 @@ def stretch_mode(cluster):
         bool((cluster.stretch() or {}).get("stretch_mode_enabled"))
 
 
-def scrub_supported(cluster):
-    # Crimson does not yet register erasure-coded PGs with PGScrubber.
-    return not (cluster.crimson and cluster.erasure)
-
-
 # Chaos.a_<name>: (default weight, whether it applies to the pool)
 ACTIONS = {
     "mark_down": (3, any_pool),
@@ -1271,7 +1262,7 @@ ACTIONS = {
     "upmap_items": (2, any_pool),
     "rm_upmap": (2, any_pool),
     "repeer": (1, any_pool),
-    "deep_scrub": (1, scrub_supported),
+    "deep_scrub": (1, any_pool),
     "reweight": (2, spare_osd),
     "primary_affinity": (1, any_pool),
     "pg_num": (1, any_pool),
