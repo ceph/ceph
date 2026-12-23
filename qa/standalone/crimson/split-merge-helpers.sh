@@ -8,7 +8,8 @@ OBJECTS=32
 # a test can set its own as local variables
 OSDS="0 1 2"
 STORE=bluestore
-SEASTORE_SIZE=${SEASTORE_SIZE:-8G}
+# each reactor gets a part, and its journal alone takes 5 GiB
+SEASTORE_SIZE=${SEASTORE_SIZE:-16G}
 REACTORS=1
 # for the OSDs that have another number of them
 declare -A OSD_REACTORS
