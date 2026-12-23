@@ -449,7 +449,9 @@ public:
       osd_op_params.emplace();
       osd_op_params->req_id = msg->get_reqid();
       osd_op_params->mtime = msg->get_mtime();
-      osd_op_params->user_modify = (m == modified_by::user);
+    }
+    if (m == modified_by::user) {
+      osd_op_params->user_modify = true;
     }
   }
 

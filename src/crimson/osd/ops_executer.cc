@@ -1099,14 +1099,22 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
      obc->ssc->snapset.seq = snapc.seq;
   }
 
+  version_t user_version = obc->obs.oi.user_version;
+  if (osd_op_params->user_modify) {
+    // as PrimaryLogPG::finish_ctx() does. The user_version of an object can
+    // be ahead of the versions of the PG, and a user must not see it go back.
+    user_version = std::max<version_t>(
+      std::max<version_t>(pg->get_last_user_version(), user_version) + 1,
+      osd_op_params->at_version.version);
+  }
+
   pg_log_entry_t ret{
     obc->obs.exists ?
       pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE,
     obc->obs.oi.soid,
     osd_op_params->at_version,
     obc->obs.oi.version,
-    osd_op_params->user_modify ?
-      osd_op_params->at_version.version : obc->obs.oi.user_version,
+    user_version,
     osd_op_params->req_id,
     osd_op_params->mtime,
     op_info.allows_returnvec() && !ops.empty() ? ops.back().rval.code : 0};
@@ -1122,8 +1130,7 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
   if (obc->obs.exists) {
     obc->obs.oi.prior_version = obc->obs.oi.version;
     obc->obs.oi.version = osd_op_params->at_version;
-    if (osd_op_params->user_modify)
-      obc->obs.oi.user_version = osd_op_params->at_version.version;
+    obc->obs.oi.user_version = user_version;
     obc->obs.oi.last_reqid = osd_op_params->req_id;
     obc->obs.oi.mtime = osd_op_params->mtime;
     obc->obs.oi.local_mtime = ceph_clock_now();
@@ -1357,7 +1364,7 @@ OpsExecuter::OpsExecuter(Ref<PG> _pg,
 	std::as_const(obc->ssc->snapset),
 	backend,
 	txn);
-    });
+    }, modified_by::sys);
   }
 }
 
