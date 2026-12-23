@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Functions for the tests that split and merge the PGs of crimson OSDs:
-# snap-trim-split.sh, pg-split-stop.sh and pg-merge.sh.
+# snap-trim-split.sh, pg-split-stop.sh and pg-merge.sh. ec-shared-osd.sh and
+# objectstore-tool.sh use some of them, too.
 
 POOL=trimpool
 OBJECTS=32
