@@ -8,6 +8,7 @@
 #include <optional>
 
 #include <boost/intrusive_ptr.hpp>
+#include <seastar/core/condition-variable.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/metrics.hh>
@@ -74,6 +75,17 @@ class PerShardState {
   crimson::os::BackendStore b_store;
   crimson::common::CephContext cct;
 
+  // This is an extent cache for the erasure coding. Specifically, this acts as
+  // a least-recently-used cache invalidator, allowing for cache shards to last
+  // longer than the most recent IO in each object.
+  //
+  // Every EC PG's ECExtentCache keeps a reference to it, and ~ECExtentCache()
+  // clears it (the lines of every PG on this reactor). The last reference to
+  // a PG may be dropped by a member declared below (pg_map, an operation in
+  // registry), when PerShardState is destroyed, so it is declared before
+  // them: members are destroyed in the reverse order.
+  ECExtentCache::LRU ec_extent_cache_lru;
+
   OSDState &osd_state;
   OSD_OSDMapGate osdmap_gate;
 
@@ -126,16 +138,35 @@ class PerShardState {
     auto& logger = crimson::get_logger(ceph_subsys_osd);
     logger.info("PerShardState::{}", __func__);
     stopping = true;
+    break_merge_waits();
 
-    // First throttler stop and then call registry stop
-    return throttler.stop().then([this, &logger] {
+    // The messengers are stopped, so the map that an operation waits for may
+    // never come.
+    return osdmap_gate.stop().then([this] {
+      // First throttler stop and then call registry stop
+      return throttler.stop();
+    }).then([this, &logger] {
       logger.debug("Throttler stopped for shard {}", seastar::this_shard_id());
       return registry.stop();
     });
   }
 
+  /// Releases the PGs that wait for merge sources: with the OSD shutting
+  /// down, a source may have given up before it got to the merge.
+  void break_merge_waits();
+
   // PGMap state
   PGMap pg_map;
+
+  /// The number of PGs that a message is creating, until they have caught up
+  /// with the map that was the newest one at the start, and of those that are
+  /// being removed
+  unsigned pg_changes = 0;
+  seastar::condition_variable pg_changes_done;
+  void track_pg_change(seastar::future<> &&change);
+  /// The PGs of this shard, at a time when none of them is being created or
+  /// removed
+  seastar::future<pg_locations_t> get_pg_locations();
 
   seastar::future<> stop_pgs();
   std::map<pg_t, pg_stat_t> get_pg_stats();
@@ -216,11 +247,6 @@ class PerShardState {
   OSDSuperblock per_shard_superblock;
   std::list<OSDPerfMetricQuery> m_perf_queries;
   std::map<OSDPerfMetricQuery, OSDPerfMetricLimits> m_perf_limits;
-
-  // This is an extent cache for the erasure coding. Specifically, this acts as
-  // a least-recently-used cache invalidator, allowing for cache shards to last
-  // longer than the most recent IO in each object.
-  ECExtentCache::LRU ec_extent_cache_lru;
 
 public:
   PerShardState(
@@ -664,17 +690,13 @@ public:
   /// primary shard), according to the current osdmap. Used to place the pg.
   bool is_mapping_primary(spg_t pgid) const;
 
-  auto create_split_pg_mapping(spg_t pgid, core_id_t core, store_index_t store_index) {
-    return pg_to_shard_mapping.get_or_create_pg_mapping(
-      pgid, core, store_index, is_mapping_primary(pgid));
-  }
+  /// Maps a PG that is about to be created next to another one, by a split or
+  /// for a merge, to the core and the store of that one.
+  seastar::future<std::pair<core_id_t, store_index_t>> map_new_pg(
+    spg_t pgid, core_id_t core, store_index_t store_index);
 
-  seastar::future<core_id_t> get_pg_mapping(spg_t pgid) {
-    return pg_to_shard_mapping.get_or_create_pg_mapping(
-      pgid, NULL_CORE, NULL_STORE_INDEX, false).then(
-      [](std::pair<core_id_t, store_index_t> mapping) {
-        return mapping.first;
-      });
+  bool is_pg_mapped_here(spg_t pgid) const {
+    return pg_to_shard_mapping.get_pg_mapping(pgid) == seastar::this_shard_id();
   }
 
   /// Returns the (core_id, store_index) mapping for the PG that owns pgid.
@@ -731,9 +753,21 @@ public:
     spg_t pgid,
     store_index_t store_index,
     bool do_create);
+  /// Creates a PG at the epoch of info, and takes it to the map of epoch to
   seastar::future<Ref<PG>> handle_pg_create_info(
     store_index_t store_index,
-    std::unique_ptr<PGCreateInfo> info);
+    std::unique_ptr<PGCreateInfo> info,
+    epoch_t to);
+
+  /// Creates an empty PG at epoch, for a merge that needs one. pgid must be
+  /// mapped to this core.
+  seastar::future<> create_empty_pg(
+    spg_t pgid, epoch_t epoch, store_index_t store_index);
+
+  /// Whether a map in (from, to] merges pgid into another PG, or another PG
+  /// into pgid, or, with or_splits, splits pgid
+  seastar::future<bool> takes_part_in_merge(
+    spg_t pgid, epoch_t from, epoch_t to, bool or_splits = false);
 
   using get_or_create_pg_ertr = PGMap::wait_for_pg_ertr;
   using get_or_create_pg_ret = get_or_create_pg_ertr::future<Ref<PG>>;
@@ -819,15 +853,24 @@ public:
   // if needed. The consumer side (target PG) waits via
   // PG::collect_merge_sources(); cleanup happens when the target drops the
   // local_shared_foreign_ptr it received.
-  seastar::future<> register_merge_source(spg_t target, spg_t source);
+  // epoch is that of the map which merges them.
+  seastar::future<> register_merge_source(
+    epoch_t epoch, spg_t target, spg_t source);
 
   static bool is_seastore_objectstore();
 
-  // True if every merge source is co-located on the target PG's shard
-  // (Seastore only). Uses the full sibling set so one source cannot commit
-  // while another would abort.
-  seastar::future<bool> seastore_merge_shards_ok(
-    spg_t target, const std::set<spg_t>& merge_sources);
+  /// Whether the OSD can merge any two of its PGs. SeaStore can only do it
+  /// within one of its shards.
+  bool can_merge_all_pgs() const {
+    return store_shard_nums == 1 || !is_seastore_objectstore();
+  }
+  /// The same for a and b. True if one of them has no core yet.
+  bool can_merge_pgs(spg_t a, spg_t b) const {
+    return can_merge_all_pgs() ||
+      !pg_to_shard_mapping.in_different_stores(a, b);
+  }
+  /// Asks the monitor to stop merging PGs in the pool of source_pgid
+  seastar::future<> send_stop_pool_merge(pg_t source_pgid);
 
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_source)
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_target)
@@ -861,8 +904,11 @@ public:
   FORWARD_TO_LOCAL(update_shard_superblock)
   FORWARD_TO_LOCAL(get_osdmap_tlb)
   FORWARD_TO_LOCAL_CONST(get_stored_osdmap_epochs)
+  FORWARD_TO_LOCAL(track_pg_change)
 
   FORWARD(pg_created, pg_created, local_state.pg_map)
+  FORWARD(
+    pg_creation_canceled, pg_creation_canceled, local_state.pg_map)
 
   FORWARD_TO_OSD_SINGLETON_TARGET(
     snap_dump_reservations,
@@ -1061,13 +1107,14 @@ public:
   }
 
 private:
-  seastar::future<> reset_target_merge_rendezvous(spg_t target);
-  seastar::future<> send_stop_pool_merge(pg_t source_pgid);
-  seastar::future<> abort_seastore_cross_shard_merge(
-    spg_t target,
-    pg_t source_pgid,
-    const std::set<spg_t>* all_sources,
-    bool reset_target_rendezvous);
+  /// Writes the new pg to the store and takes it from startmap to the map of
+  /// epoch to
+  seastar::future<> start_new_pg(
+    Ref<PG> pg,
+    cached_map_t startmap,
+    const pg_history_t &history,
+    const PastIntervals &past_intervals,
+    epoch_t to);
 
 #undef FORWARD_CONST
 #undef FORWARD

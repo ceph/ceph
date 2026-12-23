@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <boost/iterator/counting_iterator.hpp>
+
 #include "test/crimson/gtest_seastar.h"
 
 #include "crimson/common/log.h"
@@ -290,9 +292,11 @@ struct lba_btree_test : btree_test_base {
   }
 
   template <typename F>
-  auto lba_btree_read(F &&f) {
+  auto lba_btree_read(
+    F &&f,
+    Transaction::src_t src = Transaction::src_t::READ) {
     auto t = cache->create_transaction(
-      Transaction::src_t::READ,
+      src,
       "test_btree_read",
       CACHE_HINT_TOUCH,
       false);
@@ -393,6 +397,112 @@ struct lba_btree_test : btree_test_base {
       EXPECT_EQ(to_check, *result);
     }
   }
+
+  // The keys of insert_reserved(). There is one free block after each mapping.
+  static laddr_t get_reserved_key(unsigned i) {
+    return laddr_t::from_raw_uint(2 * i);
+  }
+
+  // Adds num mappings without an extent in one transaction
+  void insert_reserved(unsigned first, unsigned num) {
+    lba_btree_update([=, this](auto &btree, auto &t) {
+      return trans_intr::do_for_each(
+	boost::make_counting_iterator(first),
+	boost::make_counting_iterator(first + num),
+	[this, &btree, &t](auto i) {
+	return btree.insert(
+	  get_op_context(t),
+	  get_reserved_key(i),
+	  lba_map_val_t(
+	    laddr_t::UNIT_SIZE,
+	    pladdr_t(P_ADDR_ZERO),
+	    P_ADDR_NULL,
+	    EXTENT_DEFAULT_REF_COUNT,
+	    0,
+	    TestBlock::TYPE),
+	  get_reserved_ptr<LBALeafNode, laddr_t>()
+	).si_then([](auto p) {
+	  EXPECT_TRUE(p.second);
+	});
+      });
+    });
+  }
+
+  // The ends of the leaf that has the mapping at addr, and of the inner node
+  // above it
+  std::pair<laddr_t, laddr_t> get_node_ends(laddr_t addr) {
+    return lba_btree_read([=, this](auto &btree, auto &t) {
+      return btree.lower_bound(
+	get_op_context(t), addr
+      ).si_then([](auto iter) {
+	auto leaf = iter.get_leaf_node();
+	auto parent = leaf->peek_parent_node();
+	return std::make_pair(
+	  laddr_t(leaf->get_node_meta().end),
+	  laddr_t(parent->get_node_meta().end));
+      });
+    });
+  }
+
+  // Each of ends is the end of a leaf. Go there from the last mapping of the
+  // leaf without waiting, which only works if the next leaf is in memory.
+  void expect_sync_walk(
+    LBABtree &btree,
+    Transaction &t,
+    const std::vector<laddr_t> &ends,
+    bool in_memory) {
+    auto c = get_op_context(t);
+    for (auto &end : ends) {
+      auto last = (end - 2 * laddr_t::UNIT_SIZE).checked_to_laddr();
+      auto iter = btree.lower_bound_sync(c, last);
+      EXPECT_FALSE(iter.is_end());
+      EXPECT_EQ(iter.get_key(), last);
+      EXPECT_EQ(iter.next_sync(c), in_memory);
+      EXPECT_EQ(iter.is_end(), !in_memory);
+      if (!iter.is_end()) {
+	EXPECT_EQ(iter.get_key(), end);
+      }
+
+      // the free block after the last mapping still belongs to the leaf
+      auto hole = (last + laddr_t::UNIT_SIZE).checked_to_laddr();
+      iter = btree.lower_bound_sync(c, hole);
+      EXPECT_EQ(iter.is_end(), !in_memory);
+      if (!iter.is_end()) {
+	EXPECT_EQ(iter.get_key(), end);
+      }
+    }
+  }
+
+  // With evict, only the leaves before ends and the nodes above them stay in
+  // memory.
+  void check_sync_walk(const std::vector<laddr_t> &ends, bool evict) {
+    lba_btree_read([&ends, evict, this](auto &btree, auto &t) {
+      return trans_intr::do_for_each(
+	ends,
+	[this, &btree, &t](auto &end) {
+	return btree.lower_bound(
+	  get_op_context(t),
+	  (end - 2 * laddr_t::UNIT_SIZE).checked_to_laddr()
+	).discard_result();
+      }).si_then([&ends, evict, this, &btree, &t] {
+	if (evict) {
+	  cache->get_extent_pinboard()->clear();
+	}
+	expect_sync_walk(btree, t, ends, !evict);
+
+	// the same if the transaction has changed the inner nodes
+	for (auto &end : ends) {
+	  auto iter = btree.lower_bound_sync(
+	    get_op_context(t),
+	    (end - 2 * laddr_t::UNIT_SIZE).checked_to_laddr());
+	  for (depth_t depth = 2; depth <= iter.get_depth(); ++depth) {
+	    cache->duplicate_for_write(t, iter.get_internal(depth).node);
+	  }
+	}
+	expect_sync_walk(btree, t, ends, !evict);
+      });
+    }, Transaction::src_t::MUTATE);
+  }
 };
 
 TEST_F(lba_btree_test, basic)
@@ -409,6 +519,38 @@ TEST_F(lba_btree_test, basic)
       check_lower_bound(laddr_t::from_raw_uint(i + 8));
       check_lower_bound(laddr_t::from_raw_uint(i + 12));
     }
+  });
+}
+
+// The transaction commit goes through the LBA tree without waiting, to patch
+// the new mappings of an extent that was moved, see update_paddr_sync().
+TEST_F(lba_btree_test, sync_walk_to_next_leaf)
+{
+  run_async([this] {
+    // enough for a root with more than two inner nodes
+    constexpr unsigned total = 16000;
+    constexpr unsigned per_transaction = 100;
+    for (unsigned i = 0; i < total; i += per_transaction) {
+      insert_reserved(i, per_transaction);
+    }
+
+    std::vector<laddr_t> leaf_ends;
+    std::vector<laddr_t> inner_ends;
+    auto ends = get_node_ends(get_reserved_key(0));
+    while (ends.first != L_ADDR_MAX) {
+      leaf_ends.push_back(ends.first);
+      if (ends.first == ends.second) {
+	inner_ends.push_back(ends.first);
+      }
+      ends = get_node_ends(ends.first);
+    }
+    ASSERT_GE(inner_ends.size(), 2u);
+
+    check_sync_walk(leaf_ends, false);
+
+    // Only the last leaf and the last inner node are dirty, the others can be
+    // evicted.
+    check_sync_walk({leaf_ends[10], inner_ends[0]}, true);
   });
 }
 

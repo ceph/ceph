@@ -70,7 +70,15 @@ ScrubRequested::ifut<> ScrubRequested::handle_event(PG &pg)
   // for the scheduler to pick up, not started immediately.
   // The scheduler will call start_scrub() which sets m_active_target before
   // calling handle_scrub_requested().
-  pg.scrubber.enqueue_scrub_requested(deep, repair);
+  const auto result = pg.scrubber.enqueue_scrub_requested(deep, repair);
+  if (!result.reason.empty()) {
+    *notice = fmt::format(
+      "pg {}: {} request {}: {}",
+      pg.get_pgid(),
+      repair ? "repair" : (deep ? "deep-scrub" : "scrub"),
+      result.accepted ? "has to wait" : "refused",
+      result.reason);
+  }
   return seastar::now();
 }
 
@@ -162,12 +170,13 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   // the committed log.  This mirrors classic OSD's search_log_for_updates()
   // and ensures we wait for any in-flight write in the scrub range before
   // starting the scan, closing the race between wait_scrub() and log_operation().
+  // An error entry records a failed request.  It changes no object, and no
+  // on_log_update() follows it, so a scan must not wait for one.
+  auto in_range = [this](const pg_log_entry_t& e) {
+    return !e.is_error() && e.soid >= begin && e.soid < end;
+  };
   auto& projected = pg.projected_log.log;
-  auto pi = find_if(
-    projected.crbegin(), projected.crend(),
-    [this](const auto& e) -> bool {
-	return e.soid >= begin && e.soid < end;
-    });
+  auto pi = find_if(projected.crbegin(), projected.crend(), in_range);
   if (pi != projected.crend()) {
     scrubber.machine.process_event(
 	scrub::ScrubContext::reserve_range_complete_t{pi->version});
@@ -175,11 +184,7 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   }
 
   auto& log = pg.peering_state.get_pg_log().get_log().log;
-  auto p = find_if(
-    log.crbegin(), log.crend(),
-    [this](const auto& e) -> bool {
-	return e.soid >= begin && e.soid < end;
-    });
+  auto p = find_if(log.crbegin(), log.crend(), in_range);
 
   if (p == log.crend()) {
     scrubber.machine.process_event(
@@ -199,6 +204,8 @@ ScrubScan::ifut<> ScrubScan::run(PG &pg)
   ret.valid_through = pg.get_info().last_update;
 
   DEBUGDPP("begin: {}, end: {}", pg, begin, end);
+  co_await pg.remove_obsolete_rollback_objs(begin, end);
+
   auto [objects, _] = co_await pg.backend->list_objects(begin, end);
 
   DEBUGDPP("listed {} objects", pg, objects);
@@ -294,6 +301,10 @@ ScrubScan::ifut<> ScrubScan::deep_scan_object(
   auto &entry = ret.objects[obj.hobj];
   auto progress_ref = std::make_unique<obj_scrub_progress_t>();
   auto &progress = *progress_ref;
+  if (!pg.get_pool().supports_omap()) {
+    progress.header_done = true;
+    progress.keys_done = true;
+  }
 
   co_await interruptor::repeat(
     [FNAME, this, &progress, &obj, &entry, &pg]()
@@ -573,6 +584,7 @@ ScrubDigestUpdate::ifut<> ScrubDigestUpdate::run(PG &pg)
     ObjectContextRef(obc),
     nullptr,  // new_clone: a digest fixup never creates a clone
     nullptr,  // rollback_to: nor does it roll back to one
+    nullptr,  // head_obc: nor does it change another object
     std::move(txn),
     std::move(osd_op_p),
     std::move(log_entries));

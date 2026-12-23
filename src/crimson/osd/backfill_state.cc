@@ -151,9 +151,13 @@ void BackfillState::Enqueuing::maybe_update_range()
 		versions[shard] = version;
 	      }
 	      // Update entries in map that are modified by log entry
+	      // backfill_targets and versions are keyed by absolute shard id,
+	      // but written_shards holds relative ids (as in classic
+	      // PrimaryLogPG::update_range()).
 	      bool uses_default = false;
+	      const pg_pool_t &pool = peering_state().get_pool();
 	      for (const auto & shard : peering_state().get_backfill_targets()) {
-		if (e.is_written_shard(shard.shard)) {
+		if (e.is_written_shard(pool.get_relative_shard(shard.shard))) {
 		  versions.erase(shard.shard);
 		  uses_default = true;
 		} else {
@@ -318,7 +322,10 @@ BackfillState::Enqueuing::update_on_peers(const hobject_t& check)
       } else {
 	replicaobj_v = versions.at(shard_id_t::NO_SHARD);
       }
-      if (peer_bi.objects.begin()->second != replicaobj_v) {
+      // Version 0 means that the object info could not be read. If neither
+      // side can read its own, the copies are not the same, but damaged.
+      if (peer_bi.objects.begin()->second != replicaobj_v ||
+	  replicaobj_v == eversion_t{}) {
 	std::ignore = backfill_state().progress_tracker->enqueue_push(
 	  primary_bi.begin);
 	auto &[v, peers] = backfills[primary_bi.begin];
@@ -398,8 +405,10 @@ BackfillState::Enqueuing::Enqueuing(my_context ctx)
 
   do {
     if (!backfill_listener().budget_available()) {
-      if (backfill_state().progress_tracker->tracked_objects_completed()) {
-        INFODPP("backfill budget unavailable with nothing in flight, "
+      // Only the completion of a push gets us out of Waiting. Drops are not
+      // answered, they stay in the registry until a later push completes.
+      if (backfill_state().progress_tracker->tracked_pushes_completed()) {
+        INFODPP("backfill budget unavailable with no push in flight, "
                 "entering BudgetBlocked", pg());
         post_event(RequestBudgetBlocked{});
       } else {
@@ -448,6 +457,13 @@ BackfillState::Enqueuing::Enqueuing(my_context ctx)
     // the queueing.
     DEBUGDPP("reached end for current local chunk", pg());
     post_event(RequestPrimaryScanning{});
+    return;
+  } else if (should_rescan_replicas(backfill_state().peer_backfill_info,
+				    primary_bi)) {
+    // The loop has ended with the last object of this chunk. If that was
+    // removed, there may be no push whose completion brings us back here.
+    DEBUGDPP("reached end for current chunk of a replica", pg());
+    post_event(RequestReplicasScanning{});
     return;
   } else {
     if (backfill_state().progress_tracker->tracked_pushes_completed()
@@ -565,17 +581,19 @@ BackfillState::ReplicasScanning::react(ReplicaScanned evt)
   // TODO: maybe we'll be able to move waiting_on_backfill from
   // the machine to the state.
   ceph_assert(peering_state().is_backfill_target(evt.from));
+  if (waiting_on_backfill.contains(evt.from) &&
+      evt.result.begin != backfill_state().peer_backfill_info[evt.from].end) {
+    // We asked twice for the range before this one, see SuspendBackfill
+    DEBUGDPP("not the answer to our last request", pg());
+    return discard_event();
+  }
   if (waiting_on_backfill.erase(evt.from)) {
     backfill_state().peer_backfill_info[evt.from] = std::move(evt.result);
     if (waiting_on_backfill.empty()) {
       ceph_assert(backfill_state().peer_backfill_info.size() == \
                   peering_state().get_backfill_targets().size());
-      if (!backfill_state().is_suspended()) {
-	return transit<Enqueuing>();
-      } else {
-	DEBUGDPP("backfill suspended, not going Enqueuing", pg());
-	backfill_state().go_enqueuing_on_resume();
-      }
+      ceph_assert(!backfill_state().is_suspended());
+      return transit<Enqueuing>();
     }
   } else {
     // we suspended backfill for a while due to a too full, and this
@@ -590,7 +608,14 @@ BackfillState::ReplicasScanning::react(SuspendBackfill evt)
 {
   LOG_PREFIX(BackfillState::ReplicasScanning::react::SuspendBackfill);
   DEBUGDPP("suspended within ReplicasScanning", pg());
+  // A target that is too full does not answer: it gives its reservation back,
+  // and that is what suspends us. So stop waiting, and ask again on resume.
+  // The other targets may still answer the old request then, and once more
+  // later. The first answer will do, as a target does not change beyond
+  // last_backfill_started. The second one is ignored.
+  waiting_on_backfill.clear();
   backfill_state().on_suspended();
+  backfill_state().go_enqueuing_on_resume();
   return discard_event();
 }
 
@@ -670,6 +695,16 @@ BackfillState::BudgetBlocked::BudgetBlocked(my_context ctx)
 }
 
 boost::statechart::result
+BackfillState::BudgetBlocked::react(ObjectPushed evt)
+{
+  LOG_PREFIX(BackfillState::BudgetBlocked::react::ObjectPushed);
+  DEBUGDPP("BudgetBlocked::react() on ObjectPushed; evt.object={}",
+    pg(), evt.object);
+  backfill_state().progress_tracker->complete_to(evt.object, evt.stat, false);
+  return discard_event();
+}
+
+boost::statechart::result
 BackfillState::BudgetBlocked::react(SuspendBackfill evt)
 {
   LOG_PREFIX(BackfillState::BudgetBlocked::react::SuspendBackfill);
@@ -736,10 +771,16 @@ bool BackfillState::ProgressTracker::tracked_objects_completed() const
 
 bool BackfillState::ProgressTracker::enqueue_push(const hobject_t& obj)
 {
-  [[maybe_unused]] const auto [it, first_seen] = registry.try_emplace(
+  const auto [it, first_seen] = registry.try_emplace(
     obj, registry_item_t{op_stage_t::enqueued_push, std::nullopt});
   if (first_seen) {
     // multiple targets may enqueue the same object; only count it once
+    ++num_pending_pushes;
+  } else if (it->second.stage != op_stage_t::enqueued_push) {
+    // It has been pushed or dropped before, and is still in here because an
+    // earlier object is not done yet. A client write made another push
+    // necessary, see expect_standalone_push().
+    it->second = registry_item_t{op_stage_t::enqueued_push, std::nullopt};
     ++num_pending_pushes;
   }
   return first_seen;
@@ -823,12 +864,9 @@ void BackfillState::enqueue_standalone_push(
   backfill_machine.backfill_listener.enqueue_push(obj, v, peers);
 }
 
-void BackfillState::enqueue_standalone_delete(
-  const hobject_t &obj,
-  const eversion_t &v,
-  const std::vector<pg_shard_t> &peers)
+void BackfillState::expect_standalone_push(const hobject_t &obj)
 {
-  backfill_machine.backfill_listener.send_recovery_deletes(obj, peers);
+  progress_tracker->enqueue_push(obj);
 }
 
 std::ostream &operator<<(std::ostream &out, const BackfillState::PGFacade &pg) {

@@ -63,7 +63,7 @@ PGBackend::create(pg_t pgid,
 					       coll, shard_services,
 					       dpp);
   case pg_pool_t::TYPE_ERASURE:
-    return std::make_unique<ECBackend>(whoami, coll, shard_services, pg.get_store_index(),
+    return std::make_unique<ECBackend>(whoami, pg, coll, shard_services, pg.get_store_index(),
                                        std::move(ec_profile),
                                        pool.stripe_width,
 				       pool.fast_read,
@@ -74,6 +74,38 @@ PGBackend::create(pg_t pgid,
     throw runtime_error(seastar::format("unsupported pool type '{}'",
                                         pool.type));
   }
+}
+
+namespace {
+
+// The replicated rules: an object is recoverable if any shard has it and
+// readable if this OSD has it.
+class RecoverablePredicate : public IsPGRecoverablePredicate {
+public:
+  bool operator()(const std::set<pg_shard_t> &have) const override {
+    return !have.empty();
+  }
+};
+
+class ReadablePredicate : public IsPGReadablePredicate {
+  pg_shard_t whoami;
+public:
+  explicit ReadablePredicate(pg_shard_t whoami) : whoami(whoami) {}
+  bool operator()(const std::set<pg_shard_t> &have) const override {
+    return have.count(whoami);
+  }
+};
+
+}
+
+IsPGRecoverablePredicate *PGBackend::get_is_recoverable_predicate() const
+{
+  return new RecoverablePredicate();
+}
+
+IsPGReadablePredicate *PGBackend::get_is_readable_predicate() const
+{
+  return new ReadablePredicate(whoami);
 }
 
 PGBackend::PGBackend(pg_shard_t whoami,
@@ -94,6 +126,13 @@ PGBackend::decode_metadata2(
   const hobject_t& oid,
   crimson::os::FuturizedStore::Shard::attrs_t attrs)
 {
+  // An error that all who load an object handle. An exception would end the
+  // request of a client without a reply, and leave the obc half loaded.
+  auto corrupted = [] {
+    return tl::unexpected(
+      ErrorHelper<load_metadata_ertr>::to_error(
+        crimson::ct_error::object_corrupted::make()));
+  };
   loaded_object_md_t::ref ret(new loaded_object_md_t());
   if (auto oiiter = attrs.find(OI_ATTR); oiiter != attrs.end()) {
     // keep the encoded OI in attr_cache too
@@ -101,9 +140,11 @@ PGBackend::decode_metadata2(
     try {
       ret->os = ObjectState(object_info_t(bl), true);
       ceph_assert(oid == ret->os.oi.soid);
-    } catch (const buffer::error&) {
-      logger().warn("unable to decode ObjectState");
-      throw crimson::osd::invalid_argument();
+    } catch (const buffer::error& e) {
+      logger().error(
+        "load_metadata: unable to decode the object info of {}: {}",
+        oid, e.what());
+      return corrupted();
     }
   } else {
     logger().error(
@@ -129,9 +170,11 @@ PGBackend::decode_metadata2(
           logger().debug(
             "load_metadata: object {} and snapset {} present",
              oid, ret->ssc->snapset);
-        } catch (const buffer::error&) {
-          logger().warn("unable to decode SnapSet");
-          throw crimson::osd::invalid_argument();
+        } catch (const buffer::error& e) {
+          logger().error(
+            "load_metadata: unable to decode the snapset of {}: {}",
+            oid, e.what());
+          return corrupted();
         }
       } else {
         object_corrupted = true;
@@ -141,9 +184,7 @@ PGBackend::decode_metadata2(
       logger().error(
         "load_metadata: object {} present but missing snapset",
         oid);
-      return tl::unexpected(
-        ErrorHelper<load_metadata_ertr>::to_error(
-          crimson::ct_error::object_corrupted::make()));
+      return corrupted();
     }
   }
   // A store that keeps the omap header with the xattrs gives it to us
@@ -249,11 +290,11 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
       return read_errorator::now();
     }
   }
-  return _read(oi.soid, oi.size, offset, length, op.flags).safe_then_interruptible_tuple(
+  return _read(oi.soid, oi.size, offset, length, op.flags).safe_then_interruptible(
     [&delta_stats, &oi, &osd_op](auto&& bl) -> read_errorator::future<> {
     if (!_read_verify_data(oi, bl)) {
       // crc mismatches
-      return crimson::ct_error::object_corrupted::make();
+      return crimson::ct_error::input_output_error::make();
     }
     logger().debug("read: data length: {}", bl.length());
     osd_op.op.extent.length = bl.length();
@@ -262,10 +303,7 @@ PGBackend::read(const ObjectState& os, OSDOp& osd_op,
     delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
     osd_op.outdata = std::move(bl);
     return read_errorator::now();
-  }, crimson::ct_error::input_output_error::handle([] {
-    return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
-  }),
-  read_errorator::pass_further{});
+  });
 }
 
 PGBackend::read_ierrorator::future<>
@@ -309,10 +347,11 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
       return read_errorator::now();
     }
     return _read(os.oi.soid, os.oi.size, offset, adjusted_length, op.flags
-    ).safe_then_interruptible_tuple(
+    ).safe_then_interruptible(
       [&delta_stats, &os, &osd_op, offset](auto&& bl) -> read_errorator::future<> {
       if (!_read_verify_data(os.oi, bl)) {
-        return crimson::ct_error::object_corrupted::make();
+        // crc mismatches
+        return crimson::ct_error::input_output_error::make();
       }
       osd_op.op.extent.length = bl.length();
       std::map<uint64_t, uint64_t> extents = {{offset, bl.length()}};
@@ -323,10 +362,7 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
       delta_stats.num_rd++;
       delta_stats.num_rd_kb += shift_round_up(osd_op.op.extent.length, 10);
       return read_errorator::make_ready_future<>();
-    }, crimson::ct_error::input_output_error::handle([] {
-      return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
-    }),
-    read_errorator::pass_further{});
+    });
   }
 
   return interruptor::make_interruptible(
@@ -340,7 +376,7 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
       return interruptor::make_interruptible(
         crimson::os::with_store<&crimson::os::FuturizedStore::Shard::readv>(
           store, coll, ghobject_t{os.oi.soid},
-          std::ref(extents), osd_op.op.flags)).safe_then_interruptible_tuple(
+          std::ref(extents), osd_op.op.flags)).safe_then_interruptible(
         [&delta_stats, &os, &osd_op, &extents](auto&& bl) -> read_errorator::future<> {
         if (_read_verify_data(os.oi, bl)) {
           osd_op.op.extent.length = bl.length();
@@ -354,12 +390,9 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
           return read_errorator::make_ready_future<>();
         } else {
           // crc mismatches
-          return crimson::ct_error::object_corrupted::make();
+          return crimson::ct_error::input_output_error::make();
         }
-      }, crimson::ct_error::input_output_error::handle([] {
-        return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
-      }),
-      read_errorator::pass_further{});
+      });
     });
   });
 }
@@ -507,7 +540,7 @@ PGBackend::stat(
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats)
 {
-  if (os.exists/* TODO: && !os.is_whiteout() */) {
+  if (os.exists && !os.oi.is_whiteout()) {
     logger().debug("stat os.oi.size={}, os.oi.mtime={}", os.oi.size, os.oi.mtime);
     encode(os.oi.size, osd_op.outdata);
     encode(os.oi.mtime, osd_op.outdata);
@@ -521,7 +554,6 @@ PGBackend::stat(
 
 PGBackend::write_iertr::future<> PGBackend::_writefull(
   ObjectState& os,
-  off_t truncate_size,
   const bufferlist& bl,
   ceph::os::Transaction& txn,
   osd_op_params_t& osd_op_params,
@@ -532,13 +564,8 @@ PGBackend::write_iertr::future<> PGBackend::_writefull(
   if (existing && is_erasure()) {
     txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, 0);
   } else if (existing && bl.length() < os.oi.size) {
-
+    // update_size_and_usage() below needs the old size
     txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, bl.length());
-    truncate_update_size_and_usage(delta_stats, os.oi, truncate_size);
-
-    osd_op_params.clean_regions.mark_data_region_dirty(
-      bl.length(),
-      os.oi.size - bl.length());
   }
   if (bl.length()) {
     txn.write(
@@ -732,7 +759,7 @@ PGBackend::write_iertr::future<> PGBackend::write(
       } else {
 	// truncate
 	auto len = os.oi.size - offset;
-	buf.splice(len, length);
+	buf.splice(len, length - len);
 	length = len;
       }
     }
@@ -741,28 +768,30 @@ PGBackend::write_iertr::future<> PGBackend::write(
     if (os.exists && !os.oi.is_whiteout()) {
       txn.truncate(coll->get_cid(),
                    ghobject_t{os.oi.soid}, op.extent.truncate_size);
-      if (op.extent.truncate_size != os.oi.size) {
-        os.oi.size = length;
-        if (op.extent.truncate_size < os.oi.size) {
-          interval_set<uint64_t> trim;
-          trim.insert(op.extent.truncate_size,
-            os.oi.size - op.extent.truncate_size);
-          osd_op_params.modified_ranges.union_of(trim);
-          osd_op_params.clean_regions.mark_data_region_dirty(
-            op.extent.truncate_size, os.oi.size - op.extent.truncate_size);
-          os.oi.clear_data_digest();
-        }
+      if (op.extent.truncate_size < os.oi.size) {
+        interval_set<uint64_t> trim;
+        trim.insert(op.extent.truncate_size,
+          os.oi.size - op.extent.truncate_size);
+        osd_op_params.modified_ranges.union_of(trim);
+        osd_op_params.clean_regions.mark_data_region_dirty(
+          op.extent.truncate_size, os.oi.size - op.extent.truncate_size);
       }
-      truncate_update_size_and_usage(delta_stats, os.oi, op.extent.truncate_size);
+      if (op.extent.truncate_size != os.oi.size) {
+        truncate_update_size_and_usage(
+          delta_stats, os.oi, op.extent.truncate_size);
+        os.oi.clear_data_digest();
+      }
     }
     os.oi.truncate_seq = op.extent.truncate_seq;
     os.oi.truncate_size = op.extent.truncate_size;
   }
   maybe_create_new_object(os, txn, delta_stats);
   if (length == 0) {
-    if (offset > os.oi.size) {
+    // an old write that arrives after a truncate must not extend the object
+    if (offset > os.oi.size && op.extent.truncate_seq >= os.oi.truncate_seq) {
       txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, op.extent.offset);
       truncate_update_size_and_usage(delta_stats, os.oi, op.extent.offset);
+      os.oi.clear_data_digest();
     } else {
       txn.nop();
     }
@@ -863,7 +892,6 @@ PGBackend::write_iertr::future<> PGBackend::writefull(
 
   return _writefull(
     os,
-    op.extent.truncate_size,
     osd_op.indata,
     txn,
     osd_op_params,
@@ -890,6 +918,7 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
                   __func__, os.oi.soid ,snapid);
   hobject_t target_coid = os.oi.soid;
   target_coid.snap = snapid;
+  using load_obc_iertr = crimson::osd::ObjectContextLoader::load_obc_iertr;
   return obc_loader.with_clone_obc_only<RWState::RWWRITE>(
     head, target_coid,
     [this, &os, &txn, &delta_stats, &osd_op_params, snapid, &rollback_to]
@@ -899,7 +928,13 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
       logger().debug("PGBackend::rollback: loaded head_obc: {}"
                      " do nothing",
                      resolved_obc->obs.oi.soid);
-      return rollback_iertr::now();
+      return load_obc_iertr::now();
+    }
+    if (!resolved_obc->obs.exists) {
+      // the clone was lost, and deleted with mark_unfound_lost
+      logger().debug("PGBackend::rollback: {} does not exist",
+                     resolved_obc->obs.oi.soid);
+      return load_obc_iertr::future<>(crimson::ct_error::enoent::make());
     }
     /* TODO: https://tracker.ceph.com/issues/59114 This implementation will not
      * behave correctly for a rados operation consisting of a mutation followed
@@ -925,13 +960,22 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     //    backend copies the xattrs of the clone obc to the attr_cache of
     //    the head.
     rollback_to = resolved_obc;
-    //    Copy clone obc.os.oi to os.oi
-    os.oi.clear_flag(object_info_t::FLAG_WHITEOUT);
+    //    Copy clone obc.os.oi to os.oi, including the size
+    const uint64_t old_size = os.oi.size;
+    if (os.oi.is_whiteout()) {
+      delta_stats.num_whiteouts--;
+    }
+    if (os.oi.is_omap()) {
+      delta_stats.num_objects_omap--;
+    }
+    if (resolved_obc->obs.oi.is_omap()) {
+      delta_stats.num_objects_omap++;
+    }
     os.oi.copy_user_bits(resolved_obc->obs.oi);
-    delta_stats.num_bytes -= os.oi.size;
-    delta_stats.num_bytes += resolved_obc->obs.oi.size;
+    delta_stats.num_bytes -= old_size;
+    delta_stats.num_bytes += os.oi.size;
     osd_op_params.clean_regions.mark_data_region_dirty(0,
-      std::max(os.oi.size, resolved_obc->obs.oi.size));
+      std::max(old_size, os.oi.size));
     osd_op_params.clean_regions.mark_omap_dirty();
 
     // 3) Calculate clone_overlaps by following overlaps
@@ -940,18 +984,18 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     auto iter = clone_overlap.lower_bound(snapid);
     ceph_assert(iter != clone_overlap.end());
     interval_set<uint64_t> overlaps = iter->second;
-    for (const auto&i: clone_overlap) {
-      overlaps.intersection_of(i.second);
+    for (; iter != clone_overlap.end(); ++iter) {
+      overlaps.intersection_of(iter->second);
     }
 
-    if (os.oi.size > 0) {
+    if (old_size > 0) {
       interval_set<uint64_t> modified;
-      modified.insert(0, os.oi.size);
+      modified.insert(0, old_size);
       overlaps.intersection_of(modified);
       modified.subtract(overlaps);
       osd_op_params.modified_ranges.union_of(modified);
     }
-    return rollback_iertr::now();
+    return load_obc_iertr::now();
   }).safe_then_interruptible([] {
     logger().debug("PGBackend::rollback succefully");
     return rollback_iertr::now();
@@ -973,6 +1017,13 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
 	  return rollback_iertr::now();
 	})
       );
+    }),
+    crimson::ct_error::object_corrupted::handle([snapid, oid=os.oi.soid] {
+      logger().error("PGBackend::rollback: cannot roll {} back to snap {},"
+                     " as the metadata of its clone is damaged",
+                     oid, snapid);
+      return rollback_iertr::future<>(
+	crimson::ct_error::input_output_error::make());
     }),
     rollback_ertr::pass_further{},
     crimson::ct_error::assert_all("unexpected error in rollback")
@@ -1004,13 +1055,15 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
       os.oi.clear_data_digest();
     }
 
+    // update_size_and_usage() changes the size
+    const uint64_t offset = os.oi.size;
     txn.write(coll->get_cid(), ghobject_t{os.oi.soid},
-              os.oi.size /* offset */, op.extent.length,
+              offset, op.extent.length,
               std::move(osd_op.indata), op.flags);
     update_size_and_usage(delta_stats,
                           osd_op_params.modified_ranges,
-                          os.oi, os.oi.size, op.extent.length);
-    osd_op_params.clean_regions.mark_data_region_dirty(os.oi.size,
+                          os.oi, offset, op.extent.length);
+    osd_op_params.clean_regions.mark_data_region_dirty(offset,
                                                        op.extent.length);
   }
   return seastar::now();
@@ -1183,29 +1236,48 @@ PGBackend::remove(ObjectState& os, ceph::os::Transaction& txn,
 
 PGBackend::interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>>
 PGBackend::list_objects(
-  const hobject_t& start, const hobject_t &end, uint64_t limit) const
+  const hobject_t& start, const hobject_t &end,
+  uint64_t min, uint64_t max) const
 {
-  auto gstart = start.is_min() ? ghobject_t{} : ghobject_t{start, 0, get_shard()};
-  auto gend = end.is_max() ? ghobject_t::get_max() : ghobject_t{end, 0, get_shard()};
-  auto [gobjects, next] = co_await interruptor::make_interruptible(
-    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::list_objects>(
-      store, coll, gstart, gend, limit, 0));
+  // start and end may be temporaries of the caller: do not use them after
+  // the first suspension.
+  auto cursor = start.is_min() ? ghobject_t{} : ghobject_t{start, 0, get_shard()};
+  const auto gend = end.is_max() ? ghobject_t::get_max() : ghobject_t{end, 0, get_shard()};
 
   std::vector<hobject_t> objects;
-  objects.reserve(gobjects.size());
-  for (const auto& o : gobjects) {
-    if (o.is_pgmeta()) {
-      continue;
-    } else if (o.hobj.is_temp()) {
-      continue;
-    } else if (o.is_internal_pg_local()) {
-      continue;
-    } else if (!o.is_no_gen()) {
-      continue;
-    }
-    objects.push_back(o.hobj);
+  if (max == 0) {
+    co_return std::make_tuple(std::move(objects), std::move(cursor.hobj));
   }
-  co_return std::make_tuple(objects, next.hobj);
+  min = std::clamp<uint64_t>(min, 1, max);
+
+  // The rollback objects of an object sort before the object itself, and
+  // the caller can only continue from an hobject_t, which is in front of
+  // all of them. So a page without any eligible object must be followed
+  // here, where the generation is part of the cursor.
+  while (objects.size() < min && cursor < gend) {
+    auto [page, next] = co_await interruptor::make_interruptible(
+      crimson::os::with_store<&crimson::os::FuturizedStore::Shard::list_objects>(
+        store, coll, cursor, gend, max - objects.size(), 0));
+    if (page.empty()) {
+      cursor = gend;
+      break;
+    }
+    for (const auto& o : page) {
+      if (o.is_pgmeta()) {
+        continue;
+      } else if (o.hobj.is_temp()) {
+        continue;
+      } else if (o.is_internal_pg_local()) {
+        continue;
+      } else if (!o.is_no_gen()) {
+        continue;
+      }
+      objects.push_back(o.hobj);
+    }
+    cursor = next;
+  }
+  co_return std::make_tuple(
+    std::move(objects), std::min(cursor, gend).hobj);
 }
 
 PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
@@ -1986,6 +2058,7 @@ PGBackend::omap_clear(
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
   os.oi.clear_flag(object_info_t::FLAG_OMAP);
+  delta_stats.num_objects_omap--;
   return omap_clear_ertr::now();
 }
 
@@ -2027,7 +2100,6 @@ PGBackend::write_iertr::future<> PGBackend::tmapput(
     auto bl = std::move(ret.value());
     return _writefull(
       os,
-      bl.length(),
       std::move(bl),
       txn,
       osd_op_params,
@@ -2051,9 +2123,8 @@ PGBackend::tmapup_iertr::future<> PGBackend::tmapup(
     crimson::ct_error::enoent::handle([](auto &) {
       return seastar::make_ready_future<bufferlist>();
     }),
-    PGBackend::write_iertr::pass_further{},
-    crimson::ct_error::assert_all(
-      "read error in mutate_object_contents of {}", os.oi.soid)).si_then([this, &os, &osd_op, &txn,
+    PGBackend::tmapup_iertr::pass_further{}
+  ).si_then([this, &os, &osd_op, &txn,
 	     &delta_stats, &osd_op_params]
 	    (auto &&bl) mutable -> PGBackend::tmapup_iertr::future<> {
     auto result = crimson::common::do_tmap_up(
@@ -2080,7 +2151,6 @@ PGBackend::tmapup_iertr::future<> PGBackend::tmapup(
       os.oi.soid, result.value().length());
     return _writefull(
       os,
-      result.value().length(),
       result.value(),
       txn,
       osd_op_params,
@@ -2102,7 +2172,7 @@ PGBackend::read_ierrorator::future<> PGBackend::tmapget(
     return crimson::ct_error::enoent::make();
   }
 
-  return _read(oi.soid, os.oi.size, 0, oi.size, 0).safe_then_interruptible_tuple(
+  return _read(oi.soid, os.oi.size, 0, oi.size, 0).safe_then_interruptible(
     [&delta_stats, &osd_op](auto&& bl) -> read_errorator::future<> {
       logger().debug("PGBackend::tmapget: data length: {}", bl.length());
       osd_op.op.extent.length = bl.length();
@@ -2111,10 +2181,7 @@ PGBackend::read_ierrorator::future<> PGBackend::tmapget(
       delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
       osd_op.outdata = std::move(bl);
       return read_errorator::now();
-    }, crimson::ct_error::input_output_error::handle([] {
-      return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
-    }),
-    read_errorator::pass_further{});
+    });
 }
 
 void PGBackend::set_metadata(

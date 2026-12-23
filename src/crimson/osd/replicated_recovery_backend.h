@@ -51,6 +51,7 @@ protected:
     const crimson::osd::subsets_t& subsets,
     const SnapSet push_info_ss,
     std::vector<ObjectContextLoader::Manager>&& clone_locks = {});
+  /// @param head_obc the head of the clone soid, not set if soid is a head
   void prepare_pull(
     const crimson::osd::ObjectContextRef &head_obc,
     PullOp& pull_op,
@@ -77,11 +78,15 @@ protected:
     const ObjectRecoveryInfo& recovery_info,
     const ObjectRecoveryProgress& progress,
     object_stat_sum_t* stat);
+  using pushed_md_t =
+    std::pair<object_info_t, crimson::osd::SnapSetContextRef>;
+  /// @param md the metadata in push_op, which the first one of a pull has
   /// @returns true if this push op is the last push op for
   ///          recovery @c pop.soid
   interruptible_future<bool> _handle_pull_response(
     pg_shard_t from,
     PushOp& push_op,
+    std::optional<pushed_md_t> md,
     PullOp* response);
   void recalc_subsets(
     pull_info_t& pull_info,
@@ -114,7 +119,7 @@ protected:
 private:
   /// pull missing object from peer
   interruptible_future<> maybe_pull_missing_obj(
-    const hobject_t& soid,
+    hobject_t soid,
     eversion_t need);
 
   /// load object context for recovery if it is not ready yet
@@ -170,8 +175,8 @@ private:
   using interruptor = crimson::interruptible::interruptor<
     crimson::osd::IOInterruptCondition>;
 
-  std::pair<object_info_t, crimson::osd::SnapSetContextRef>
-  get_md_from_push_op(PushOp &push_op);
+  /// std::nullopt if the metadata does not decode
+  std::optional<pushed_md_t> get_md_from_push_op(PushOp &push_op);
 };
 
 }

@@ -16,6 +16,7 @@
 #include "crimson/osd/scrub/scrub_machine.h"
 #include "crimson/osd/scrub/scrub_validator.h"
 
+#include "osd/ECUtil.h"
 #include "osd/osd_types_fmt.h"
 
 constexpr static size_t TEST_MAX_OBJECT_SIZE = 128<<20;
@@ -2078,6 +2079,525 @@ TEST(ReplicaSnapsetErrors, SkippedWhenReplicaHasOtherErrors) {
 
   // The stat_error is still captured in object_errors.
   EXPECT_GE(ret.object_errors.size(), 1u);
+}
+
+// ============================================================================
+// Tests for erasure-coded pools
+// ============================================================================
+
+/**
+ * TestECObject
+ *
+ * A single object in a k=2, m=2 pool with one zone. Shard 1 is the only shard
+ * that can not become the primary. The object ends in the first chunk of the
+ * second stripe, so shard 1 is shorter than the others.
+ *
+ * The last write changed the data of shard 0 only. It updated shards 0, 2 and
+ * 3, and left shard 1 with the object info of the write before it.
+ */
+class TestECObject : public ::testing::Test {
+protected:
+  using err_t = librados::err_t;
+  using obj_err_t = librados::obj_err_t;
+
+  constexpr static unsigned K = 2;
+  constexpr static unsigned M = 2;
+  constexpr static uint64_t CHUNK_SIZE = 4096;
+  constexpr static uint64_t OBJECT_SIZE = K * CHUNK_SIZE + 100;
+
+  const eversion_t older_write{5, 8};
+  const eversion_t full_write{5, 10};
+  const eversion_t last_write{5, 12};
+
+  explicit TestECObject(unsigned num_zones = 1)
+    : pool(make_pool(num_zones)) {}
+
+  static pg_pool_t make_pool(unsigned num_zones) {
+    pg_pool_t ret;
+    ret.type = pg_pool_t::TYPE_ERASURE;
+    ret.num_zones = num_zones;
+    ret.size = num_zones * (K + M);
+    for (unsigned zone = 0; zone < num_zones; ++zone) {
+      ret.nonprimary_shards.insert(shard_id_t(zone * (K + M) + 1));
+    }
+    return ret;
+  }
+  const pg_pool_t pool;
+  const ECUtil::stripe_info_t sinfo{K, M, K * CHUNK_SIZE, &pool};
+
+  const hobject_t hoid = so_builder_t::make_hoid("ec_obj");
+  std::map<int, so_builder_t> shards;
+  bool is_repair = false;
+
+  static pg_shard_t make_pg_shard(int id) {
+    return pg_shard_t(10 + id, shard_id_t(id));
+  }
+
+  object_info_t make_oi(
+    eversion_t version, std::map<shard_id_t, eversion_t> shard_versions = {},
+    uint64_t size = OBJECT_SIZE) const
+  {
+    object_info_t oi(hoid);
+    oi.version = version;
+    oi.size = size;
+    oi.shard_versions = std::move(shard_versions);
+    return oi;
+  }
+
+  /// the copy of shard id as left by the write that made oi
+  so_builder_t make_shard(int id, const object_info_t &oi) const {
+    so_builder_t ret;
+    ret.size = sinfo.object_size_to_shard_size(oi.size, shard_id_t(id));
+    ret.set_attr_encoded(OI_ATTR, std::make_optional(oi));
+    if (!pool.is_nonprimary_shard(shard_id_t(id))) {
+      if (oi.soid.is_head()) {
+        ret.set_attr_encoded(SS_ATTR, std::make_optional<SnapSet>());
+      }
+      ret.set_attr_len("_user_attr", 8);
+    }
+    return ret;
+  }
+
+  void SetUp() override {
+    const auto oi = make_oi(last_write, {{shard_id_t(1), full_write}});
+    for (int id : {0, 2, 3}) {
+      shards[id] = make_shard(id, oi);
+    }
+    shards[1] = make_shard(1, make_oi(full_write));
+    ASSERT_NE(shards[0].size, shards[1].size);
+  }
+
+  /// Sets the digests that a deep scrub computes for some data. The first
+  /// parity shard is the xor of the data shards.
+  void set_digests() {
+    std::string parity(shards.at(2).size, '\0');
+    auto set_digest = [this](int id, const std::string &data) {
+      bufferlist bl;
+      bl.append(data);
+      shards.at(id).digest = bl.crc32c(-1);
+      shards.at(id).digest_present = true;
+    };
+    for (int id : {0, 1}) {
+      std::string data(shards.at(id).size, '\0');
+      for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<char>(i * 7 + i / 256 + id * 31);
+        parity.at(i) ^= data[i];
+      }
+      set_digest(id, data);
+    }
+    set_digest(2, parity);
+    set_digest(3, std::string(shards.at(3).size, 'q'));
+  }
+
+  crimson::osd::scrub::chunk_validation_policy_t make_policy() const {
+    crimson::osd::scrub::chunk_validation_policy_t policy {
+      make_pg_shard(0),
+      TEST_MAX_OBJECT_SIZE,
+      std::string{TEST_INTERNAL_NAMESPACE},
+      TEST_OMAP_KEY_LIMIT,
+      TEST_OMAP_BYTES_LIMIT,
+      spg_t{},
+      "deep-scrub"
+    };
+    policy.is_repair = is_repair;
+    policy.ec_sinfo = &sinfo;
+    return policy;
+  }
+
+  /// scrub the object, which is missing on those of the shards not in shards
+  crimson::osd::scrub::chunk_result_t scrub() const {
+    crimson::osd::scrub::scrub_map_set_t maps;
+    for (unsigned id = 0; id < pool.size; ++id) {
+      auto &map = maps[make_pg_shard(id)];
+      if (auto it = shards.find(id); it != shards.end()) {
+        map.objects[hoid] = it->second.get();
+      }
+    }
+    DoutPrefix dpp(nullptr, ceph_subsys_test, "test_crimson_scrub");
+    return crimson::osd::scrub::validate_chunk(dpp, make_policy(), maps);
+  }
+
+  static void expect_clean(const crimson::osd::scrub::chunk_result_t &ret) {
+    EXPECT_TRUE(ret.object_errors.empty()) << fmt::format(
+      "{}", ret.object_errors);
+    EXPECT_TRUE(ret.snapset_errors.empty()) << fmt::format(
+      "{}", ret.snapset_errors);
+    EXPECT_TRUE(ret.replica_snapset_errors.empty());
+    EXPECT_TRUE(ret.shard_mismatches.empty());
+    EXPECT_TRUE(ret.missing_digest.empty());
+    EXPECT_EQ(ret.stats.num_scrub_errors, 0);
+  }
+
+  /// expects one inconsistent object with these object level errors, and
+  /// these errors on the shards listed, by shard id, and none on the others
+  void expect_errors(
+    const crimson::osd::scrub::chunk_result_t &ret,
+    uint64_t object_errors,
+    const std::map<int, uint64_t> &shard_errors) const
+  {
+    ASSERT_EQ(ret.object_errors.size(), 1u);
+    const auto &obj_error = ret.object_errors.front();
+    EXPECT_EQ(obj_error.errors, object_errors);
+    EXPECT_EQ(obj_error.shards.size(), size_t(pool.size));
+    for (const auto &[id, info] : obj_error.shards) {
+      auto it = shard_errors.find(id.shard);
+      const uint64_t expected = it == shard_errors.end() ? 0 : it->second;
+      EXPECT_EQ(info.errors, expected) << "shard " << int(id.shard);
+    }
+    EXPECT_GT(ret.stats.num_scrub_errors, 0);
+    EXPECT_TRUE(ret.missing_digest.empty());
+  }
+
+  /// expects the authoritative copy to differ from these shards only
+  void expect_mismatches(
+    const crimson::osd::scrub::chunk_result_t &ret,
+    const std::map<int, uint64_t> &expected) const
+  {
+    std::map<int, uint64_t> found;
+    if (auto it = ret.shard_mismatches.find(hoid);
+        it != ret.shard_mismatches.end()) {
+      for (const auto &[shard, err] : it->second) {
+        found[shard.shard.id] = err.errors;
+      }
+    }
+    EXPECT_EQ(found, expected);
+  }
+};
+
+TEST_F(TestECObject, PartialWriteIsClean) {
+  const auto ret = scrub();
+  expect_clean(ret);
+  EXPECT_EQ(ret.stats.num_objects, 1);
+  EXPECT_EQ(ret.stats.num_bytes, static_cast<int64_t>(OBJECT_SIZE));
+}
+
+TEST_F(TestECObject, FullWriteIsClean) {
+  for (int id : {0, 1, 2, 3}) {
+    shards[id] = make_shard(id, make_oi(full_write));
+  }
+  expect_clean(scrub());
+}
+
+TEST_F(TestECObject, EmptyObjectIsClean) {
+  for (int id : {0, 1, 2, 3}) {
+    shards[id] = make_shard(id, make_oi(full_write, {}, 0));
+  }
+  expect_clean(scrub());
+}
+
+/* The digest of a shard is not the digest in the object info, and there is no
+ * omap to have a digest of. A repair must not write any of them back. */
+TEST_F(TestECObject, DigestsAreNotCompared) {
+  auto oi = make_oi(full_write);
+  oi.set_data_digest(1234);
+  oi.set_omap_digest(5678);
+  for (int id : {0, 1, 2, 3}) {
+    shards[id] = make_shard(id, oi);
+    shards[id].omap_digest_present = true;
+    shards[id].omap_digest = 200 + id;
+  }
+  set_digests();
+  expect_clean(scrub());
+  is_repair = true;
+  expect_clean(scrub());
+}
+
+TEST_F(TestECObject, MissingShard) {
+  const auto all_shards = shards;
+  for (int id : {0, 1, 2, 3}) {
+    SCOPED_TRACE(id);
+    shards = all_shards;
+    shards.erase(id);
+    const auto ret = scrub();
+    expect_errors(ret, 0, {{id, err_t::SHARD_MISSING}});
+    expect_mismatches(ret, {});
+  }
+}
+
+TEST_F(TestECObject, WrongSize) {
+  const auto all_shards = shards;
+  for (int id : {0, 1, 2, 3}) {
+    for (int64_t change : {-int64_t(CHUNK_SIZE), int64_t(CHUNK_SIZE)}) {
+      SCOPED_TRACE(fmt::format("shard {} change {}", id, change));
+      shards = all_shards;
+      shards[id].size += change;
+      const auto ret = scrub();
+      expect_errors(
+        ret, 0,
+        {{id, err_t::OBJ_SIZE_INFO_MISMATCH | err_t::SIZE_MISMATCH_INFO}});
+      expect_mismatches(ret, {});
+    }
+  }
+}
+
+/* A shard that missed the last write, although that write was for it. */
+TEST_F(TestECObject, StaleParityShard) {
+  shards[3] = make_shard(3, make_oi(full_write));
+  const auto ret = scrub();
+  expect_errors(ret, obj_err_t::OBJECT_INFO_INCONSISTENCY, {});
+  expect_mismatches(ret, {{3, obj_err_t::OBJECT_INFO_INCONSISTENCY}});
+}
+
+TEST_F(TestECObject, StalePrimary) {
+  shards[0] = make_shard(0, make_oi(full_write));
+  const auto ret = scrub();
+  expect_errors(ret, obj_err_t::OBJECT_INFO_INCONSISTENCY, {});
+  expect_mismatches(ret, {{0, obj_err_t::OBJECT_INFO_INCONSISTENCY}});
+}
+
+TEST_F(TestECObject, StaleDataShard) {
+  // this last write was for all shards
+  for (int id : {0, 2, 3}) {
+    shards[id] = make_shard(id, make_oi(last_write));
+  }
+  const auto ret = scrub();
+  expect_errors(ret, obj_err_t::OBJECT_INFO_INCONSISTENCY, {});
+  expect_mismatches(ret, {{1, obj_err_t::OBJECT_INFO_INCONSISTENCY}});
+}
+
+/* The object info of the other shards says that shard 1 has full_write. */
+TEST_F(TestECObject, SkippedShardWithWrongVersion) {
+  for (const auto &version : {older_write, last_write}) {
+    SCOPED_TRACE(fmt::format("{}", version));
+    shards[1] = make_shard(1, make_oi(version));
+    const auto ret = scrub();
+    expect_errors(ret, obj_err_t::OBJECT_INFO_INCONSISTENCY, {});
+    expect_mismatches(ret, {{1, obj_err_t::OBJECT_INFO_INCONSISTENCY}});
+  }
+}
+
+TEST_F(TestECObject, CorruptInfoOnSkippedShard) {
+  shards[1].set_attr_len(OI_ATTR, 10);
+  const auto ret = scrub();
+  expect_errors(ret, 0, {{1, err_t::INFO_CORRUPTED}});
+  expect_mismatches(ret, {});
+}
+
+TEST_F(TestECObject, AttributesOfParityShard) {
+  shards[2].attrs_raw.erase("_user_attr");
+  const auto ret = scrub();
+  expect_errors(ret, obj_err_t::ATTR_NAME_MISMATCH, {});
+  expect_mismatches(ret, {{2, obj_err_t::ATTR_NAME_MISMATCH}});
+}
+
+TEST_F(TestECObject, MissingSnapSetOnParityShard) {
+  shards[2].attrs_raw.erase(SS_ATTR);
+  const auto ret = scrub();
+  expect_errors(ret, 0, {{2, err_t::SNAPSET_MISSING}});
+}
+
+/* Shard 1 lacks most of the attributes, so it is not good enough to compare
+ * the others with. */
+TEST_F(TestECObject, OnlySkippedShardIsLeft) {
+  for (int id : {0, 2, 3}) {
+    shards.erase(id);
+  }
+  const auto ret = scrub();
+  expect_errors(
+    ret, 0,
+    {{0, err_t::SHARD_MISSING},
+     {2, err_t::SHARD_MISSING},
+     {3, err_t::SHARD_MISSING}});
+  for (const auto &[id, info] : ret.object_errors.front().shards) {
+    EXPECT_FALSE(info.selected_oi) << "shard " << int(id.shard);
+  }
+}
+
+TEST_F(TestECObject, ParityMatchesData) {
+  set_digests();
+  expect_clean(scrub());
+}
+
+TEST_F(TestECObject, ParityMismatch) {
+  set_digests();
+  const auto all_shards = shards;
+  for (int id : {0, 1, 2}) {
+    SCOPED_TRACE(id);
+    shards = all_shards;
+    shards[id].digest ^= 0x100;
+    const auto ret = scrub();
+    expect_errors(ret, obj_err_t::DATA_DIGEST_MISMATCH, {});
+    // it can not be told which shard is wrong
+    expect_mismatches(ret, {});
+    EXPECT_EQ(ret.stats.num_deep_scrub_errors, 1);
+    EXPECT_EQ(ret.stats.num_shallow_scrub_errors, 0);
+  }
+}
+
+/* The parity can not be checked without all of the shards it is made of, and
+ * a shard with the wrong size is reported as such only. */
+TEST_F(TestECObject, ParityOfDamagedObject) {
+  set_digests();
+  const auto all_shards = shards;
+  for (int id : {0, 1, 2}) {
+    SCOPED_TRACE(id);
+    shards = all_shards;
+    shards.erase(id);
+    expect_errors(scrub(), 0, {{id, err_t::SHARD_MISSING}});
+
+    shards = all_shards;
+    shards[id].size += CHUNK_SIZE;
+    expect_errors(
+      scrub(), 0,
+      {{id, err_t::OBJ_SIZE_INFO_MISMATCH | err_t::SIZE_MISMATCH_INFO}});
+  }
+}
+
+/* A shard that missed a write has the data from before it, which does not
+ * match the other shards. Repair must know that nothing else is wrong. */
+TEST_F(TestECObject, ParityOfStaleObject) {
+  const auto all_shards = shards;
+  for (int id : {0, 1, 2}) {
+    SCOPED_TRACE(id);
+    shards = all_shards;
+    shards[id] = make_shard(id, make_oi(id == 1 ? older_write : full_write));
+    set_digests();
+    shards[id].digest ^= 0x100;
+    const auto ret = scrub();
+    expect_errors(ret, obj_err_t::OBJECT_INFO_INCONSISTENCY, {});
+    expect_mismatches(ret, {{id, obj_err_t::OBJECT_INFO_INCONSISTENCY}});
+  }
+}
+
+/* The other way round: repair must know that shard 1 may be wrong when it is
+ * about to rebuild shard 2. */
+TEST_F(TestECObject, ParityMismatchAndDamagedAttributes) {
+  set_digests();
+  shards[1].digest ^= 0x100;
+  shards[2].attrs_raw.erase("_user_attr");
+  const auto ret = scrub();
+  expect_errors(
+    ret, obj_err_t::DATA_DIGEST_MISMATCH | obj_err_t::ATTR_NAME_MISMATCH, {});
+  expect_mismatches(ret, {{2, obj_err_t::ATTR_NAME_MISMATCH}});
+}
+
+/// The same object in a pool with several zones, each with all of the shards.
+class TestECZones : public TestECObject {
+protected:
+  explicit TestECZones(unsigned num_zones = 2) : TestECObject(num_zones) {}
+
+  void SetUp() override {
+    TestECObject::SetUp();
+    set_digests();
+    for (unsigned id = K + M; id < pool.size; ++id) {
+      shards[id] = shards.at(id % (K + M));
+    }
+  }
+};
+
+TEST_F(TestECZones, Clean) {
+  expect_clean(scrub());
+}
+
+/* The zone with the good copy matches its parity. */
+TEST_F(TestECZones, DamagedCopy) {
+  const auto all_shards = shards;
+  for (int id : {0, 1, 2, 4, 5, 6}) {
+    SCOPED_TRACE(id);
+    shards = all_shards;
+    shards[id].digest ^= 0x100;
+    const auto ret = scrub();
+    expect_errors(ret, 0, {{id, err_t::SHARD_EC_HASH_MISMATCH}});
+    expect_mismatches(ret, {});
+    EXPECT_EQ(ret.stats.num_deep_scrub_errors, 1);
+  }
+}
+
+/* Nothing tells which copy is good. The other shards are, so both copies can
+ * be rebuilt. */
+TEST_F(TestECZones, DamagedCopyWithoutParity) {
+  const auto all_shards = shards;
+  for (int id : {3, 7}) {
+    // not the parity shard that is checked
+    SCOPED_TRACE(id);
+    shards = all_shards;
+    shards[id].digest ^= 0x100;
+    expect_errors(
+      scrub(), 0,
+      {{3, err_t::SHARD_EC_HASH_MISMATCH},
+       {7, err_t::SHARD_EC_HASH_MISMATCH}});
+  }
+
+  shards = all_shards;
+  shards.erase(2);
+  shards.erase(6);
+  shards[1].digest ^= 0x100;
+  expect_errors(
+    scrub(), 0,
+    {{1, err_t::SHARD_EC_HASH_MISMATCH},
+     {5, err_t::SHARD_EC_HASH_MISMATCH},
+     {2, err_t::SHARD_MISSING},
+     {6, err_t::SHARD_MISSING}});
+}
+
+TEST_F(TestECZones, SameDamageInAllZones) {
+  shards[1].digest ^= 0x100;
+  shards[5].digest ^= 0x100;
+  const auto ret = scrub();
+  expect_errors(ret, obj_err_t::DATA_DIGEST_MISMATCH, {});
+  expect_mismatches(ret, {});
+}
+
+class TestECThreeZones : public TestECZones {
+protected:
+  TestECThreeZones() : TestECZones(3) {}
+};
+
+/* Without a parity to check, the copy that most zones have is good. */
+TEST_F(TestECThreeZones, DamagedCopyWithoutParity) {
+  const auto all_shards = shards;
+  for (int id : {3, 7, 11}) {
+    SCOPED_TRACE(id);
+    shards = all_shards;
+    shards[id].digest ^= 0x100;
+    expect_errors(scrub(), 0, {{id, err_t::SHARD_EC_HASH_MISMATCH}});
+  }
+}
+
+class TestECClone : public TestECObject {
+protected:
+  constexpr static snapid_t CLONE_SNAP = 10;
+
+  crimson::osd::scrub::chunk_result_t scrub_with_clone(uint64_t clone_size) {
+    const hobject_t clone = so_builder_t::make_hoid("ec_obj", CLONE_SNAP);
+    object_info_t clone_oi(clone);
+    clone_oi.version = full_write;
+    clone_oi.size = OBJECT_SIZE;
+
+    crimson::osd::scrub::scrub_map_set_t maps;
+    for (unsigned id = 0; id < K + M; ++id) {
+      auto &objects = maps[make_pg_shard(id)].objects;
+      objects[clone] = make_shard(id, clone_oi).get();
+      auto head = shards.at(id);
+      if (!pool.is_nonprimary_shard(shard_id_t(id))) {
+        head.set_attr_encoded(
+          SS_ATTR,
+          std::make_optional(make_snapset({{CLONE_SNAP, clone_size}})));
+      }
+      objects[hoid] = head.get();
+    }
+    DoutPrefix dpp(nullptr, ceph_subsys_test, "test_crimson_scrub");
+    return crimson::osd::scrub::validate_chunk(dpp, make_policy(), maps);
+  }
+};
+
+TEST_F(TestECClone, Clean) {
+  const auto ret = scrub_with_clone(OBJECT_SIZE);
+  expect_clean(ret);
+  EXPECT_EQ(ret.stats.num_objects, 2);
+  EXPECT_EQ(ret.stats.num_object_clones, 1);
+}
+
+/* The size in the snapset is wrong, but the shards of an object of that size
+ * would have the same size on disk. */
+TEST_F(TestECClone, WrongCloneSize) {
+  const auto ret = scrub_with_clone(OBJECT_SIZE + 1);
+  EXPECT_TRUE(ret.object_errors.empty());
+  const auto clone_error = std::find_if(
+    ret.snapset_errors.begin(), ret.snapset_errors.end(),
+    [](const auto &e) { return e.object.snap == CLONE_SNAP; });
+  ASSERT_NE(clone_error, ret.snapset_errors.end());
+  EXPECT_TRUE(clone_error->size_mismatch());
 }
 
 // Stub definitions for scrub_machine.cc / scrub_reservations.cc symbols that

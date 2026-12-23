@@ -194,8 +194,14 @@ public:
   /// handle scrub request (called by start_scrub when scheduler picks up a job)
   void handle_scrub_requested(bool deep);
 
+  struct request_result_t {
+    bool accepted = false;
+    /// why the request was refused, or why the scrub can not start yet
+    std::string reason;
+  };
   /// enqueue a manually requested scrub (called by admin command)
-  void enqueue_scrub_requested(bool deep, bool repair = false);
+  [[nodiscard]] request_result_t enqueue_scrub_requested(
+    bool deep, bool repair = false);
 
   /// handle schedule-scrub command (test/debug only)
   void handle_schedule_scrub(bool deep, int64_t offset);
@@ -362,6 +368,24 @@ private:
   void request_range(const hobject_t &start) override;
   void reserve_range(const hobject_t &start, const hobject_t &end) override;
   void release_range() override;
+
+  /**
+   * version_to_await
+   *
+   * An EC write that changes only part of a stripe is not sent to the data
+   * shards it leaves alone.  Such a shard never sees the version of that
+   * write, so it must wait for the last write to [start, end) that it took
+   * part in.
+   *
+   * @param target  the shard about to be scanned
+   * @param version the newest write to [start, end)
+   * @return the version target has to apply before it scans the range
+   */
+  eversion_t version_to_await(
+    pg_shard_t target,
+    const eversion_t &version,
+    const hobject_t &start,
+    const hobject_t &end) const;
   void scan_range(
     pg_shard_t target,
     eversion_t version,
@@ -390,9 +414,12 @@ private:
    * @param obj_error The inconsistent object with error details
    * @param hoid      Full hobject_t (with hash) for the object — used to
    *                  produce the canonical oid string in log messages.
+   * @param mismatches The shards that differ from the authoritative copy
    */
-  void log_object_errors(const inconsistent_obj_wrapper& obj_error,
-                         const hobject_t& hoid);
+  void log_object_errors(
+    const inconsistent_obj_wrapper& obj_error,
+    const hobject_t& hoid,
+    const chunk_result_t::shard_mismatches_t& mismatches);
 
   /**
    * log_snapset_errors
@@ -416,11 +443,14 @@ private:
    *
    * @param object_errors Vector of inconsistent objects with error details
    * @param object_hoids Map from full hobject_t to hobject_t with correct hash
-   * @return Number of object copies being repaired
+   * @param shard_mismatches The shards that differ from the authoritative copy
+   * @return Number of errors being repaired, counted as validate_chunk() does
    */
   int scrub_process_inconsistent(
     const std::vector<inconsistent_obj_wrapper>& object_errors,
-    const std::map<hobject_t, hobject_t>& object_hoids);
+    const std::map<hobject_t, hobject_t>& object_hoids,
+    const std::map<hobject_t, chunk_result_t::shard_mismatches_t>&
+      shard_mismatches);
 
   /**
    * repair_object

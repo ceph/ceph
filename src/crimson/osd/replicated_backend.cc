@@ -102,6 +102,7 @@ ReplicatedBackend::submit_transaction(
   crimson::osd::ObjectContextRef &&obc,
   crimson::osd::ObjectContextRef &&new_clone,
   crimson::osd::ObjectContextRef &&rollback_to,
+  crimson::osd::ObjectContextRef &&head_obc,
   ceph::os::Transaction&& t,
   osd_op_params_t&& opp,
   epoch_t min_epoch, epoch_t map_epoch,
@@ -115,14 +116,19 @@ ReplicatedBackend::submit_transaction(
   auto txn = std::move(t);
   auto osd_op_p = std::move(opp);
   auto _new_clone = std::move(new_clone);
+  std::optional<hobject_t> rollback_source;
+  if (rollback_to) {
+    rollback_source = rollback_to->get_oid();
+  }
 
   // before the first suspension point, so that the next request on these
   // obcs sees the new xattrs and omap header
   {
     static_assert(std::is_same_v<ObjectContext::attr_cache_t, attr_map_t>);
-    std::array<tracked_attrs_t, 3> objs;
+    std::array<tracked_attrs_t, 4> objs;
     size_t num_objs = 0;
-    for (auto o : {obc.get(), _new_clone.get(), rollback_to.get()}) {
+    for (auto o : {obc.get(), _new_clone.get(), rollback_to.get(),
+                   head_obc.get()}) {
       if (o) {
         objs[num_objs++] = {&o->get_oid(), &o->attr_cache, &o->omap_header};
       }
@@ -142,89 +148,90 @@ ReplicatedBackend::submit_transaction(
   bufferlist encoded_txn_p_bl, encoded_txn_d_bl;
   txn.encode(encoded_txn_p_bl, encoded_txn_d_bl, pg.min_peer_features());
 
-  bool is_delete = false;
   for (auto &le : log_entries) {
     le.mark_unrollbackable();
-    if (le.is_delete()) {
-      is_delete = true;
-    }
   }
 
-  co_await pg.update_snap_map(log_entries, txn);
-
   std::vector<pg_shard_t> to_push_clone;
-  std::vector<pg_shard_t> to_push_delete;
+  std::vector<pg_shard_t> to_push_head;
   auto sends = std::make_unique<std::vector<seastar::future<>>>();
-  for (auto &pg_shard : pg_shards) {
-    if (pg_shard == whoami) {
-      continue;
+  auto submit = [&] {
+    if (rollback_source) {
+      to_push_head = pg.skip_rollback_on_backfill_targets(
+	hoid, osd_op_p.at_version, *rollback_source);
     }
-    MURef<MOSDRepOp> m;
-    // should_send_op() decides based on the backfill scan watermark
-    // (last_backfill_started/last_backfill), which can race ahead of a
-    // freshly created head object if the backfill scan already passed
-    // this hoid's position before the object existed. When that happens,
-    // peer_missing is the authoritative record that the peer never
-    // actually received the head object. Shipping a real op containing
-    // an OP_CLONE whose source the peer doesn't have would make the
-    // peer's local _do_transaction_step() abort with ENOENT, so fall
-    // back to the safe "empty op + explicit push" path in that case.
-    if (pg.should_send_op(pg_shard, hoid) &&
-	!(_new_clone && pg.is_missing_on_peer(pg_shard, hoid))) {
-      m = new_repop_msg(
-	pg_shard, hoid, encoded_txn_p_bl, encoded_txn_d_bl, osd_op_p,
-	min_epoch, map_epoch, log_entries, true, tid);
-    } else {
-      m = new_repop_msg(
-	pg_shard, hoid, encoded_txn_p_bl, encoded_txn_d_bl, osd_op_p,
-	min_epoch, map_epoch, log_entries, false, tid);
-      // Explicit pushes/deletes are only needed for backfill targets.
-      // Async recovery targets already got these log entries added to
-      // their peer_missing (and missing_loc) by pre_submit_op().
-      if (pg.is_backfill_target(pg_shard) &&
-        pg.is_missing_on_peer(pg_shard, hoid)) {
-	if (_new_clone) {
+    for (auto &pg_shard : pg_shards) {
+      if (pg_shard == whoami) {
+	continue;
+      }
+      MURef<MOSDRepOp> m;
+      // should_send_op() decides based on the backfill scan watermark
+      // (last_backfill_started/last_backfill), which can race ahead of a
+      // freshly created head object if the backfill scan already passed
+      // this hoid's position before the object existed. When that happens,
+      // peer_missing is the authoritative record that the peer never
+      // actually received the head object. Shipping a real op containing
+      // an OP_CLONE whose source the peer doesn't have would make the
+      // peer's local _do_transaction_step() abort with ENOENT, so fall
+      // back to the safe "empty op + explicit push" path in that case.
+      if (pg.should_send_op(pg_shard, hoid) &&
+	  !(_new_clone && pg.is_missing_on_peer(pg_shard, hoid))) {
+	m = new_repop_msg(
+	  pg_shard, hoid, encoded_txn_p_bl, encoded_txn_d_bl, osd_op_p,
+	  min_epoch, map_epoch, log_entries, true, tid);
+      } else {
+	m = new_repop_msg(
+	  pg_shard, hoid, encoded_txn_p_bl, encoded_txn_d_bl, osd_op_p,
+	  min_epoch, map_epoch, log_entries, false, tid);
+	// Explicit pushes are only needed for backfill targets.
+	// Async recovery targets already got these log entries added to
+	// their peer_missing (and missing_loc) by pre_submit_op().
+	if (_new_clone && pg.is_backfill_target(pg_shard) &&
+	    pg.is_missing_on_peer(pg_shard, hoid)) {
 	  // The head is in the push queue but hasn't been pushed yet.
 	  // We need to ensure that the newly created clone will be
 	  // pushed as well, otherwise we might skip it.
 	  // See: https://tracker.ceph.com/issues/68808
 	  to_push_clone.push_back(pg_shard);
 	}
-	if (is_delete) {
-	  to_push_delete.push_back(pg_shard);
-	}
+	// If this op deletes the head, the queued push removes it from the
+	// target: it looks at the object once it holds the lock.
       }
+      pending_txn->second.acked_peers.push_back({pg_shard, eversion_t{}});
+      // TODO: set more stuff. e.g., pg_states
+      sends->emplace_back(
+	shard_services.send_to_osd(
+	  pg_shard.osd, std::move(m), map_epoch));
     }
-    pending_txn->second.acked_peers.push_back({pg_shard, eversion_t{}});
-    // TODO: set more stuff. e.g., pg_states
-    sends->emplace_back(
-      shard_services.send_to_osd(
-	pg_shard.osd, std::move(m), map_epoch));
-  }
 
-  pg.log_operation(
-    std::move(log_entries),
-    std::nullopt,
-    osd_op_p.pg_trim_to,
-    osd_op_p.at_version,
-    osd_op_p.pg_committed_to,
-    true,
-    txn,
-    false);
+    pg.log_operation(
+      std::move(log_entries),
+      std::nullopt,
+      osd_op_p.pg_trim_to,
+      osd_op_p.at_version,
+      osd_op_p.pg_committed_to,
+      true,
+      txn,
+      false);
 
-  // Notify the scrubber that this (primary) transaction is in-flight before
-  // submitting it.  on_rep_op_submitted() records the version in
-  // pending_writes so that await_update() cannot be satisfied by a
-  // later-versioned commit until this write is also durable.  Without this,
-  // ScrubReserveRange can find the log entry in projected_log and release
-  // the scan while the primary's objectstore transaction is still in-flight,
-  // causing the scrub to see SHARD_MISSING for the object on the primary.
-  pg.scrubber.on_rep_op_submitted(osd_op_p.at_version);
+    // Notify the scrubber that this (primary) transaction is in-flight before
+    // submitting it.  on_rep_op_submitted() records the version in
+    // pending_writes so that await_update() cannot be satisfied by a
+    // later-versioned commit until this write is also durable.  Without this,
+    // ScrubReserveRange can find the log entry in projected_log and release
+    // the scan while the primary's objectstore transaction is still in-flight,
+    // causing the scrub to see SHARD_MISSING for the object on the primary.
+    pg.scrubber.on_rep_op_submitted(osd_op_p.at_version);
+
+    return crimson::os::with_store_do_transaction(
+      shard_services.get_store(pg.get_store_index()),
+      coll, std::move(txn));
+  };
+  auto [committed] = co_await pg.update_snap_map_and_submit(
+    log_entries, txn, submit);
 
   auto all_completed = interruptor::make_interruptible(
-    crimson::os::with_store_do_transaction(
-      shard_services.get_store(pg.get_store_index()),
-      coll, std::move(txn))
+    std::move(committed)
    ).then_interruptible([FNAME, this,
 			peers=pending_txn->second.weak_from_this()] {
     if (!peers) {
@@ -246,7 +253,8 @@ ReplicatedBackend::submit_transaction(
     // wait for all peers to ack (ReplicatedBackend::got_rep_op_reply)
     return peers->all_committed.get_shared_future();
   }).then_interruptible([pending_txn, this, _new_clone, hoid,
-			to_push_delete=std::move(to_push_delete),
+			version=osd_op_p.at_version,
+			to_push_head=std::move(to_push_head),
 			to_push_clone=std::move(to_push_clone)] {
     auto acked_peers = std::move(pending_txn->second.acked_peers);
     pending_trans.erase(pending_txn);
@@ -256,8 +264,8 @@ ReplicatedBackend::submit_transaction(
 	_new_clone->obs.oi.version,
 	to_push_clone);
     }
-    if (!to_push_delete.empty()) {
-      pg.enqueue_delete_for_backfill(hoid, {}, to_push_delete);
+    if (!to_push_head.empty()) {
+      pg.enqueue_push_for_backfill(hoid, version, to_push_head);
     }
     maybe_kick_pct_update();
     return seastar::now();

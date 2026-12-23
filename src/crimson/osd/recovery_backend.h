@@ -17,6 +17,7 @@
 #include "messages/MOSDPGBackfill.h"
 #include "messages/MOSDPGBackfillRemove.h"
 #include "messages/MOSDPGScan.h"
+#include "osd/OSDMap.h"
 #include "osd/recovery_types.h"
 #include "osd/osd_types.h"
 
@@ -100,6 +101,20 @@ public:
   interruptible_future<> push_delete(
     const hobject_t& soid,
     eversion_t need);
+  /// True if soid should exist, going by the log. Use it for an object that
+  /// the primary does not have although it is not in its missing set.
+  bool is_lost_on_primary(const hobject_t& soid) const;
+  /// Ends the recovery of an object that a client has deleted since the
+  /// recovery was queued. Call it with the object locked, so that no client
+  /// creates it again in the meantime.
+  interruptible_future<> recover_deleted_by_client(
+    hobject_t soid,
+    eversion_t need);
+
+  /// The version that soid should have, for when the primary cannot tell from
+  /// its own copy. std::nullopt if neither the missing sets nor the PG log
+  /// know the object.
+  std::optional<eversion_t> get_known_version(const hobject_t& soid) const;
 
   interruptible_future<PrimaryBackfillInterval> scan_for_backfill_primary(
     const hobject_t from,
@@ -122,24 +137,28 @@ public:
 
   seastar::future<> stop() {
     for (auto& [soid, recovery_waiter] : recovering) {
-      // release now: obc_loader is destroyed before this backend, so
-      // the Manager dtors must not run after it
-      recovery_waiter->drop_clone_locks();
       recovery_waiter->stop();
+      // release now: obc_loader and obc_registry are destroyed before this
+      // backend, so nothing may drop a lock or an obc after that. A blocked
+      // op can hold recovery_waiter, so forgetting that is not enough.
+      recovery_waiter->drop_clone_locks();
+      recovery_waiter->pull_info.reset();
+      recovery_waiter->pushing.clear();
+      recovery_waiter->obc.reset();
     }
+    recovering.clear();
+    replica_push_targets.clear();
     for (auto& [soid, promise] : unfound) {
       promise.set_exception(
 	crimson::common::system_shutdown_exception());
     }
+    drop_recovery_ops();
     return on_stop();
   }
 
-  template <typename Func>
-  void for_each_recovery_waiter(Func &&f) {
-    for (auto &[soid, recovery_waiter] : recovering) {
-      std::forward<Func>(f)(soid, recovery_waiter);
-    }
-  }
+  /// Called with each new osdmap: start over the recoveries that read from
+  /// an OSD which is down now
+  virtual void check_recovery_sources(const OSDMapRef& newmap);
 protected:
   crimson::osd::PG& pg;
   crimson::osd::ShardServices& shard_services;
@@ -157,6 +176,12 @@ protected:
     object_stat_sum_t stat;
     // locks on neighbor clones used as clone-overlap sources
     std::vector<ObjectContextLoader::Manager> clone_locks;
+    /// An answer is being applied, which uses this struct. It is replaced when
+    /// the pull is repeated, so do not repeat the pull now. Stays set once the
+    /// last answer has been applied.
+    bool applying = false;
+    /// the source went down while its answer was being applied
+    bool source_lost = false;
     bool is_complete() const {
       return recovery_progress.is_complete(recovery_info);
     }
@@ -177,7 +202,8 @@ public:
       WaitForObjectRecovery, boost::thread_unsafe_counter>,
     public crimson::BlockerT<WaitForObjectRecovery> {
       crimson::osd::PG &pg;
-    std::optional<seastar::shared_promise<>> readable, recovered, pulled;
+    std::optional<seastar::shared_promise<>> readable, recovered;
+    std::optional<seastar::shared_promise<bool>> pulled;
     std::map<pg_shard_t, seastar::shared_promise<>> pushes;
   public:
     static constexpr const char* type_name = "WaitForObjectRecovery";
@@ -209,15 +235,6 @@ public:
     seastar::future<> wait_for_pushes(pg_shard_t shard) {
       return pushes[shard].get_shared_future();
     }
-    bool has_pushes() const {
-      return !pushes.empty();
-    }
-    seastar::future<> wait_for_all_pushes() {
-      return seastar::parallel_for_each(pushes,
-	[](auto& entry) {
-	  return entry.second.get_shared_future();
-	});
-    }
     seastar::future<> wait_for_recovered() {
       if (!recovered) {
 	recovered = seastar::shared_promise<>();
@@ -240,9 +257,11 @@ public:
       }
       return wait_track_blocking(trigger, recovered->get_shared_future());
     }
-    seastar::future<> wait_for_pull() {
+    /// true if the object has been pulled, false if the pull is to be
+    /// repeated
+    seastar::future<bool> wait_for_pull() {
       if (!pulled) {
-	pulled = seastar::shared_promise<>();
+	pulled = seastar::shared_promise<bool>();
       }
       return pulled->get_shared_future();
     }
@@ -266,15 +285,14 @@ public:
     }
     void set_pulled() {
       if (pulled) {
-	pulled->set_value();
+	pulled->set_value(true);
 	pulled.reset();
       }
     }
     void repeat_pull() {
       ceph_assert(pulled);
-      pulled->set_exception(crimson::ct_error::eagain::exception_ptr());
-      // Drop the failed promise so the retry's wait_for_pull() creates a
-      // fresh one instead of getting the already-failed future back.
+      pulled->set_value(false);
+      // Drop the promise so the retry's wait_for_pull() creates a fresh one.
       pulled.reset();
     }
     bool is_pulling() const {
@@ -317,6 +335,8 @@ protected:
 
   void clean_up(ceph::os::Transaction& t, interrupt_cause_t why);
   virtual seastar::future<> on_stop() = 0;
+  /// Drop what the backend keeps about recoveries besides `recovering`
+  virtual void drop_recovery_ops() {}
 
   /**
    * replica_push_targets
@@ -325,14 +345,33 @@ protected:
    * ReplicatedRecoveryBackend::handle_push
    */
   std::map<hobject_t, crimson::osd::ObjectContextRef> replica_push_targets;
-private:
+
+  /// The primary could not load soid, or the head of the clone soid: mark it
+  /// as missing on the primary and end the attempt to recover soid
+  void on_load_failure(
+    const hobject_t& soid,
+    eversion_t need);
+
+  /// Submit txn, which writes (or removes) an object that this OSD misses,
+  /// together with the change of the missing set, and wait for the commit
   interruptible_future<> on_local_recover_persist(
-    const hobject_t& soid,
-    const ObjectRecoveryInfo& _recovery_info,
+    hobject_t soid,
+    const ObjectRecoveryInfo& recovery_info,
     bool is_delete,
-    epoch_t epoch_to_freeze);
+    ceph::os::Transaction&& txn,
+    epoch_t epoch_to_freeze,
+    bool is_repair);
+private:
+  struct listed_object_t {
+    bool exists = true;
+    /// not set if the object has no info, or one that does not decode
+    std::optional<object_info_t> oi;
+  };
+  /// Reads the info of an object that a backfill scan has listed
+  interruptible_future<listed_object_t> read_listed_object(hobject_t soid);
+
   interruptible_future<> local_recover_delete(
-    const hobject_t& soid,
+    hobject_t soid,
     eversion_t need,
     epoch_t epoch_frozen);
   interruptible_future<> handle_recovery_delete(

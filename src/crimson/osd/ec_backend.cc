@@ -1,3 +1,7 @@
+#include <vector>
+
+#include <seastar/core/shared_ptr.hh>
+
 #include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
@@ -34,6 +38,7 @@ ceph::ErasureCodeInterfaceRef ECBackend::create_ec_impl(
 }
 
 ECBackend::ECBackend(pg_shard_t whoami,
+                     crimson::osd::PG& pg,
                      ECBackend::CollectionRef coll,
                      crimson::osd::ShardServices& shard_services,
                      store_index_t store_index,
@@ -45,6 +50,7 @@ ECBackend::ECBackend(pg_shard_t whoami,
 		     ECListener &eclistener)
   : PGBackend{whoami, coll, shard_services, store_index, dpp},
     ECCommon(dpp),
+    pg{pg},
     ec_impl{create_ec_impl(ec_profile)},
     sinfo(ec_impl, &(eclistener.get_pool()), stripe_width),
     fast_read{fast_read},
@@ -58,15 +64,18 @@ ECBackend::ll_read_ierrorator::future<ceph::bufferlist>
 ECBackend::_read(const hobject_t& hoid,
                  const uint64_t object_size,
                  const uint64_t off,
-                 const uint64_t len,
+                 const uint64_t req_len,
                  const uint32_t flags)
 {
   LOG_PREFIX(ECBackend::_read);
-  const auto [aligned_off, aligned_len] =
-    sinfo.ro_offset_len_to_stripe_ro_offset_len(off, len);
+  // As a store read: nothing past the end of the object.
+  const uint64_t len =
+    off < object_size ? std::min(req_len, object_size - off) : 0;
+  if (len == 0) {
+    return ll_read_ierrorator::make_ready_future<ceph::bufferlist>();
+  }
   std::map<hobject_t, std::list<ec_align_t>> reads;
-  reads[hoid].emplace_back(
-    ec_align_t{aligned_off, aligned_len, flags});
+  reads[hoid].emplace_back(ec_align_t{off, len, flags});
   seastar::promise<ceph::bufferlist> promise;
   auto ret = promise.get_future();
   objects_read_and_reconstruct(
@@ -80,7 +89,12 @@ ECBackend::_read(const hobject_t& hoid,
         ceph_assert(results.count(hoid) == 1);
         auto& got = results.at(hoid);
         if (got.err < 0) {
-          ceph_abort_msg("implement error handling");
+          // Too few shards could be read. Whatever they answered, the object
+          // exists: do not let the client take this for an ENOENT.
+          ERRORDPP("hoid={} {}~{} cannot be read, err={}",
+                   dpp, hoid, off, len, got.err);
+          promise.set_exception(
+            crimson::ct_error::input_output_error::exception_ptr());
           return;
         }
 	auto range = got.emap.get_containing_range(off, len);
@@ -106,6 +120,18 @@ ECBackend::_read(const hobject_t& hoid,
 struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
   PGTransactionUPtr t;
   const PGLog &pg_log;
+  crimson::osd::PG &pg;
+  // what this op rolls its object back to
+  const std::optional<hobject_t> rollback_source;
+  // The backfill targets that only get the log entries of this op, as they
+  // still wait for the push of its object. Outlives the op.
+  using peers_t = std::vector<pg_shard_t>;
+  const seastar::lw_shared_ptr<peers_t> awaiting_push =
+    seastar::make_lw_shared<peers_t>();
+  // those of them that nobody else pushes the object to, see
+  // PG::skip_rollback_on_backfill_targets()
+  const seastar::lw_shared_ptr<peers_t> skipped_rollback =
+    seastar::make_lw_shared<peers_t>();
 
   std::optional<hobject_t> consider_updating_migration_watermark(ECListener *parent) override {
     // TODO: Implement migration watermark logic
@@ -116,7 +142,8 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
     ceph::os::Transaction&& t,
     crimson::osd::ObjectContextRef &&obc,
     crimson::osd::ObjectContextRef &&new_clone,
-    crimson::osd::ObjectContextRef &&rollback_to)
+    crimson::osd::ObjectContextRef &&rollback_to,
+    crimson::osd::ObjectContextRef &&head_obc)
   {
     auto t_pg = std::make_unique<PGTransaction>();
     t_pg->add_obc(std::move(obc));
@@ -129,6 +156,11 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
     // can read the OI and the xattrs of the source of the clone op
     if (rollback_to) {
       t_pg->add_obc(std::move(rollback_to));
+    }
+    // as PrimaryLogPG::issue_repop() does with ctx->head_obc, so that
+    // ECTransaction finds the obc of the head and updates its attr_cache
+    if (head_obc) {
+      t_pg->add_obc(std::move(head_obc));
     }
     auto i = std::begin(t);
     while (i.have_op()) {
@@ -264,13 +296,19 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
               crimson::osd::ObjectContextRef &&obc,
               crimson::osd::ObjectContextRef &&new_clone,
               crimson::osd::ObjectContextRef &&rollback_to,
+              crimson::osd::ObjectContextRef &&head_obc,
               const PGLog &pg_log,
+              crimson::osd::PG &pg,
+              std::optional<hobject_t> rollback_source,
        ECCommon::RMWPipeline& rmw_pipeline)
     : Op(rmw_pipeline),
       t(translate_transaction(std::move(t), std::move(obc),
                               std::move(new_clone),
-                              std::move(rollback_to))),
-      pg_log(pg_log) {
+                              std::move(rollback_to),
+                              std::move(head_obc))),
+      pg_log(pg_log),
+      pg(pg),
+      rollback_source(std::move(rollback_source)) {
   }
 
   void generate_transactions(
@@ -302,6 +340,17 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
       first_write_in_interval,
       ec_omap_journal,
       pg_log);
+    // Our caller sends the op next, and decides then who gets the data. That
+    // can be long after submit_transaction(), when the op had to read first.
+    if (rollback_source) {
+      *skipped_rollback = pg.skip_rollback_on_backfill_targets(
+	hoid, version, *rollback_source);
+    }
+    for (const auto& peer : pg.get_backfill_shards()) {
+      if (pg.get_shard_missing(peer).is_missing(hoid)) {
+	awaiting_push->push_back(peer);
+      }
+    }
   }
 
   bool skip_transaction(
@@ -317,24 +366,122 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
 };
 
 class C_AllSubWritesCommited : public Context {
-  seastar::promise<> on_complete;
+  crimson::osd::PG& pg;
+  eversion_t at_version;
+  eversion_t last_complete;
+  // shared: a resent request waits for it too
+  seastar::shared_promise<> on_complete;
 public:
-  C_AllSubWritesCommited() = default;
+  C_AllSubWritesCommited(
+    crimson::osd::PG& pg,
+    eversion_t at_version,
+    eversion_t last_complete)
+    : pg{pg}, at_version{at_version}, last_complete{last_complete} {}
 
   void finish(int) override {
+    if (at_version != eversion_t()) {
+      pg.complete_write(at_version, last_complete);
+    }
     on_complete.set_value();
   }
 
-  PGBackend::interruptible_future<> get_future() {
-    return on_complete.get_future();
+  template <typename Exception>
+  void cancel(Exception&& e) {
+    on_complete.set_exception(std::forward<Exception>(e));
+  }
+
+  seastar::future<> get_future() {
+    return on_complete.get_shared_future();
   }
 };
+
+// As the classic log_operation() does for each transaction it applies:
+// each shard's snap mapper must know the clones, or snap trim never
+// removes them.
+static bool updates_snap_map(const ECSubWrite &op)
+{
+  return !op.backfill_or_async_recovery &&
+    crimson::osd::PG::has_clone_entries(op.log_entries);
+}
+
+ECBackend::uncommitted_sub_write_t::uncommitted_sub_write_t(
+  ECBackend& backend,
+  const ECSubWrite& op)
+  : uncommitted{backend.uncommitted}
+{
+  if (op.t.get_num_ops() == 0) {
+    // only the log changes
+    return;
+  }
+  // a write can also make a clone, which has its own log entry
+  std::set<hobject_t> objects{op.soid};
+  for (const auto& e : op.log_entries) {
+    objects.insert(e.soid);
+  }
+  for (const auto& obj : objects) {
+    entries.push_back(
+      uncommitted.emplace(obj, seastar::shared_promise<>{}));
+  }
+}
+
+void ECBackend::uncommitted_sub_write_t::release()
+{
+  for (auto& entry : entries) {
+    entry->second.set_value();
+    uncommitted.erase(entry);
+  }
+  entries.clear();
+}
+
+seastar::future<>
+ECBackend::wait_for_sub_writes(const ECSubRead& op) const
+{
+  LOG_PREFIX(ECBackend::wait_for_sub_writes);
+  std::vector<seastar::future<>> writes;
+  auto add_writes_to = [this, &writes](const hobject_t& obj) {
+    auto [it, end] = uncommitted.equal_range(obj);
+    for (; it != end; ++it) {
+      writes.push_back(it->second.get_shared_future());
+    }
+  };
+  for (const auto& [obj, extents] : op.to_read) {
+    add_writes_to(obj);
+  }
+  for (const auto& obj : op.attrs_to_read) {
+    if (!op.to_read.contains(obj)) {
+      add_writes_to(obj);
+    }
+  }
+  if (writes.empty()) {
+    return seastar::now();
+  }
+  DEBUGDPP("tid={} waiting for {} sub-writes", dpp, op.tid, writes.size());
+  return seastar::when_all_succeed(writes.begin(), writes.end());
+}
+
+void ECBackend::on_actingset_changed(bool same_primary)
+{
+  crimson::common::actingset_changed e_actingset_changed{same_primary};
+  for (auto& [tid, op] : rmw_pipeline.tid_to_op_map) {
+    if (auto* cb = dynamic_cast<C_AllSubWritesCommited*>(op->on_all_commit)) {
+      cb->cancel(e_actingset_changed);
+      op->on_all_commit = nullptr;
+      delete cb;
+    }
+  }
+  ec_omap_journal.clear_all();
+  rmw_pipeline.on_change();
+  rmw_pipeline.pending_roll_forward.clear();
+  read_pipeline.on_change();
+  rmw_pipeline.on_change2();
+}
 
 ECBackend::rep_op_fut_t
 ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
                               crimson::osd::ObjectContextRef&& obc,
 			      crimson::osd::ObjectContextRef&& new_clone,
 			      crimson::osd::ObjectContextRef&& rollback_to,
+			      crimson::osd::ObjectContextRef&& head_obc,
                               ceph::os::Transaction&& txn,
                               osd_op_params_t&& osd_op_p,
                               epoch_t min_epoch, epoch_t max_epoch,
@@ -344,19 +491,32 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
   LOG_PREFIX(ECBackend::submit_transaction);
   const hobject_t& hoid = obc->obs.oi.soid;
   DEBUGDPP("hoid={} attr_cache={}", dpp, hoid, obc->attr_cache);
+  crimson::osd::ObjectContextRef clone = new_clone;
+  std::optional<hobject_t> rollback_source;
+  if (rollback_to) {
+    rollback_source = rollback_to->get_oid();
+  }
+  const hobject_t head = hoid;
+  const eversion_t version = osd_op_p.at_version;
   auto op =
     std::make_unique<ECCrimsonOp>(
       std::move(txn), std::move(obc), std::move(new_clone),
-      std::move(rollback_to), pg_log, rmw_pipeline);
+      std::move(rollback_to), std::move(head_obc), pg_log, pg,
+      std::move(rollback_source), rmw_pipeline);
+  auto awaiting_push = op->awaiting_push;
+  auto skipped_rollback = op->skipped_rollback;
   op->hoid = hoid;
   //op->delta_stats = delta_stats;
   op->version = osd_op_p.at_version;
   op->trim_to = osd_op_p.pg_trim_to;
-  op->pg_committed_to =
-    std::max(osd_op_p.pg_committed_to, rmw_pipeline.committed_to);
+  op->pg_committed_to = std::max(
+    {osd_op_p.pg_committed_to,
+     pg.get_pg_committed_to(),
+     rmw_pipeline.committed_to});
   op->log_entries = std::move(log_entries);
   //std::swap(op->updated_hit_set_history, hset_history);
-  auto on_all_commit = new C_AllSubWritesCommited;
+  auto on_all_commit = new C_AllSubWritesCommited(
+    pg, op->version, pg.get_last_complete());
   op->on_all_commit = on_all_commit;
   op->tid = shard_services.get_tid();
   op->reqid = osd_op_p.req_id;
@@ -376,26 +536,70 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
   DEBUGDPP("tid={} started ec op", dpp, tid);
   return make_ready_future<rep_op_ret_t>(
     seastar::now(),
-    on_all_commit->get_future().then_interruptible([FNAME, tid, &dpp=this->dpp] {
+    interruptor::make_interruptible(
+      on_all_commit->get_future()
+    ).then_interruptible([FNAME, tid, clone, awaiting_push, skipped_rollback,
+			  head, version, this] {
       DEBUGDPP("tid={} finished completely", dpp, tid);
+      if (clone && !awaiting_push->empty() && pg.has_backfill_state()) {
+	// Backfill has passed the place of the clone, which sorts before the
+	// head: nobody else pushes it. See ReplicatedBackend and
+	// https://tracker.ceph.com/issues/68808. If the op deleted the head,
+	// the push that is queued for the head removes it from the peers.
+	pg.enqueue_push_for_backfill(
+	  clone->obs.oi.soid, clone->obs.oi.version, *awaiting_push);
+      }
+      if (!skipped_rollback->empty() && pg.has_backfill_state()) {
+	pg.enqueue_push_for_backfill(head, version, *skipped_rollback);
+      }
       return seastar::now();
     })
   );
+}
+
+seastar::future<>
+ECBackend::request_committed(const osd_reqid_t& reqid,
+			     const eversion_t& version)
+{
+  LOG_PREFIX(ECBackend::request_committed);
+  for (const auto& [tid, op] : rmw_pipeline.tid_to_op_map) {
+    // a write that rolls the log forward has no callback
+    auto* cb = dynamic_cast<C_AllSubWritesCommited*>(op->on_all_commit);
+    if (cb && std::any_of(
+	  op->log_entries.begin(), op->log_entries.end(),
+	  [&version](const pg_log_entry_t& e) {
+	    return e.version == version;
+	  })) {
+      DEBUGDPP("reqid={} version={} waiting for tid={}",
+	       dpp, reqid, version, tid);
+      return cb->get_future();
+    }
+  }
+  // not in flight, so every shard has it, or peering has settled it
+  return seastar::now();
 }
 
 ECBackend::write_iertr::future<>
 ECBackend::handle_sub_write(
   pg_shard_t from,
   ECSubWrite &&op,
-  ECListener& pg)
+  ECListener& pg,
+  std::optional<ceph::os::Transaction> &&snap_txn)
 {
   LOG_PREFIX(ECBackend::handle_sub_write);
   INFODPP("tid={} hoid={} from={}", dpp, op.tid, op.soid, from);
   if (!op.temp_added.empty()) {
     add_temp_obj(std::begin(op.temp_added), std::end(op.temp_added));
   }
-  // txn.append(op.t) below requires matching data_features
-  ceph::os::Transaction txn{op.t.get_data_features()};
+  // The operations on the object go first, and those of the log after them,
+  // as in the classic OSD: a shard that is not in the acting set rolls the
+  // new entry forward as soon as it is logged, and that removes the
+  // rollback object that op.t makes.
+  ceph::os::Transaction txn = std::move(op.t);
+  if (snap_txn) {
+    // append() requires matching data_features
+    txn.append(*snap_txn);
+  }
   if (op.backfill_or_async_recovery) {
     for (const auto& obj : op.temp_removed) {
       INFODPP("tid={} hoid={} removing object since we won't get the transaction",
@@ -427,31 +631,34 @@ ECBackend::handle_sub_write(
     !op.backfill_or_async_recovery,
     txn,
     async);
-  txn.append(op.t); // hack warn
-  DEBUGDPP("line={}", dpp, __LINE__);
   if (op.at_version != eversion_t()) {
     // dummy rollforward transaction doesn't get at_version
     // (and doesn't advance it)
     pg.op_applied(op.at_version);
+    // log_operation() has already moved last_complete past this write, so
+    // without this a scrub would scan the object before the write commits.
+    this->pg.scrubber.on_rep_op_submitted(op.at_version);
   }
   DEBUGDPP("line={}", dpp, __LINE__);
-  return crimson::os::with_store_do_transaction(
-      store, coll, std::move(txn)).then(
-      [FNAME, tid=op.tid, at_version=op.at_version, &dpp=this->dpp, &pg] {
-    DEBUGDPP("tid={} transaction commited!", dpp, tid);
-    // Only now is the write (including backfill/async-recovery sub-writes)
-    // actually durable in the local object store; let a waiting scrub
-    // chunk scan on this shard proceed against it.
-    if (at_version != eversion_t()) {
-      pg.on_sub_write_applied(at_version);
-    }
-    return write_iertr::now();
-  });
+  // op is the caller's: copy what is needed after the commit
+  const auto tid = op.tid;
+  const auto at_version = op.at_version;
+  // submitted before the first suspension, as the callers count on
+  co_await interruptor::make_interruptible(
+    crimson::os::with_store_do_transaction(store, coll, std::move(txn)));
+  DEBUGDPP("tid={} transaction commited!", dpp, tid);
+  // Only now is the write (including backfill/async-recovery sub-writes)
+  // actually durable in the local object store; let a waiting scrub
+  // chunk scan on this shard proceed against it.
+  if (at_version != eversion_t()) {
+    pg.on_sub_write_applied(at_version);
+  }
 }
 
 ECBackend::ll_read_ierrorator::future<>
 ECBackend::local_sub_read(ECSubRead op)
 {
+  co_await interruptor::make_interruptible(wait_for_sub_writes(op));
   auto read = handle_rep_read_op(op);
   const bool ready = read.available();
   auto reply = co_await std::move(read);
@@ -481,22 +688,90 @@ void ECBackend::handle_sub_write(
   LOG_PREFIX(ECBackend::handle_sub_write);
   const auto tid = op.tid;
   DEBUGDPP("tid={} hoid={}", dpp, tid, op.soid);
-  std::ignore = handle_sub_write(
-    from, std::move(op), eclistener
-  ).si_then([tid, &eclistener, FNAME, this] {
-    assert(eclistener.pgb_is_primary());
-    ECSubWriteReply reply;
-    reply.tid = tid;
-    //reply.last_complete = last_complete;
-    reply.committed = true;
-    reply.applied = true;
-    reply.from = eclistener.whoami_shard();
-    DEBUGDPP("tid={} reply_from={}", dpp, tid, reply.from);
-    return handle_rep_write_reply(std::move(reply));
-  }, crimson::ct_error::assert_all("unexpected error"));
+  // ECCommon's listener is the PG (PGBackend::create())
+  std::ignore = handle_local_sub_write(
+    from, op, static_cast<crimson::osd::PG&>(eclistener)
+  ).handle_error_interruptible(
+    crimson::ct_error::assert_all("unexpected error"));
 }
 
 ECBackend::write_iertr::future<>
+ECBackend::handle_local_sub_write(
+  pg_shard_t from,
+  ECSubWrite &op,
+  crimson::osd::PG& pg)
+{
+  LOG_PREFIX(ECBackend::handle_local_sub_write);
+  const auto tid = op.tid;
+  uncommitted_sub_write_t uncommitted_write{*this, op};
+  std::optional<seastar::semaphore_units<>> in_order;
+  if (!updates_snap_map(op)) {
+    in_order = seastar::try_get_units(local_log_order, 1);
+  }
+  if (in_order) {
+    // none waits: apply it at once, as before
+    auto committed = handle_sub_write(from, std::move(op), pg, std::nullopt);
+    in_order->return_all();
+    co_await std::move(committed);
+  } else {
+    // The snap mapper reads the store, so it can wait, and the sub-writes
+    // must reach the log in order. op is on the caller's stack.
+    ECSubWrite held;
+    held.claim(op);
+    in_order = co_await interruptor::make_interruptible(
+      seastar::get_units(local_log_order, 1));
+    auto [committed, last_complete] = co_await submit_sub_write(
+      from, std::move(held), pg);
+    in_order->return_all();
+    co_await std::move(committed);
+  }
+  // the reply can start the next op, which may read what this one wrote
+  uncommitted_write.release();
+  ECListener& listener = pg;
+  assert(listener.pgb_is_primary());
+  ECSubWriteReply reply;
+  reply.tid = tid;
+  //reply.last_complete = last_complete;
+  reply.committed = true;
+  reply.applied = true;
+  reply.from = listener.whoami_shard();
+  DEBUGDPP("tid={} reply_from={}", dpp, tid, reply.from);
+  co_await handle_rep_write_reply(std::move(reply));
+}
+
+ECBackend::interruptible_future<ECBackend::rep_write_ret_t>
+ECBackend::submit_sub_write(
+  pg_shard_t from,
+  ECSubWrite &&op,
+  crimson::osd::PG& pg)
+{
+  std::optional<ceph::os::Transaction> snap_txn;
+  eversion_t last_complete;
+  auto submit = [&]() -> interruptible_future<> {
+    auto committed = handle_sub_write(
+      from, std::move(op), pg, std::move(snap_txn)
+    ).handle_error_interruptible(
+      crimson::ct_error::assert_all("unexpected error"));
+    last_complete = pg.get_last_complete();
+    return committed;
+  };
+  if (!updates_snap_map(op)) {
+    auto committed = submit();
+    co_return rep_write_ret_t(std::move(committed), last_complete);
+  }
+  snap_txn.emplace(op.t.get_data_features());
+  auto [committed] = co_await pg.update_snap_map_and_submit(
+    op.log_entries, *snap_txn, submit);
+  co_return rep_write_ret_t(std::move(committed), last_complete);
+}
+
+seastar::future<seastar::semaphore_units<>>
+ECBackend::order_local_log()
+{
+  return seastar::get_units(local_log_order, 1);
+}
+
+ECBackend::interruptible_future<ECBackend::rep_write_ret_t>
 ECBackend::handle_rep_write_op(
   Ref<MOSDECSubOpWrite> m,
   crimson::osd::PG& pg)
@@ -504,13 +779,17 @@ ECBackend::handle_rep_write_op(
   LOG_PREFIX(ECBackend::handle_rep_write_op);
   const auto tid = m->op.tid;
   DEBUGDPP("tid={} hoid={} from={}", dpp, tid, m->op.soid, m->op.from);
-  return handle_sub_write(
-    m->op.from, std::move(m->op), pg
-  ).si_then([&pg] {
-    std::ignore = pg;
-    assert(!pg.pgb_is_primary());
-    return write_iertr::now();
-  }, crimson::ct_error::assert_all("unexpected error"));
+  // The snap mapper reads the store, so this can wait. ECRepRequest holds
+  // the PG's repop_pipeline process stage until this returns, so sub-writes
+  // and log updates still reach the log in order.
+  auto [committed, last_complete] = co_await submit_sub_write(
+    m->op.from, std::move(m->op), pg);
+  co_return rep_write_ret_t(
+    std::move(committed).then_interruptible([&pg] {
+      std::ignore = pg;
+      assert(!pg.pgb_is_primary());
+    }),
+    last_complete);
 }
 
 ECBackend::write_iertr::future<>
@@ -518,9 +797,14 @@ ECBackend::handle_rep_write_reply(ECSubWriteReply&& op)
 {
   LOG_PREFIX(ECBackend::handle_rep_write_reply);
   DEBUGDPP("tid={} handling reply from osd={}", dpp, op.tid, op.from.osd);
-  assert(rmw_pipeline.tid_to_op_map.contains(op.tid));
+  auto it = rmw_pipeline.tid_to_op_map.find(op.tid);
+  if (it == rmw_pipeline.tid_to_op_map.end()) {
+    WARNDPP("tid={} not found in tid_to_op_map (cancelled by interval change)",
+            dpp, op.tid);
+    return write_iertr::now();
+  }
   const auto& from = op.from;
-  auto& wop = *rmw_pipeline.tid_to_op_map.at(op.tid);
+  auto& wop = *it->second;
   if (op.committed) {
     // TODO: trace.event("sub write committed");
     DEBUGDPP("tid={} hoid={} from={} pending_commits={}",
@@ -580,63 +864,70 @@ ECBackend::ll_read_ierrorator::future<ECSubReadReply>
 ECBackend::handle_rep_read_op(ECSubRead& op)
 {
   LOG_PREFIX(ECBackend::handle_rep_read_op);
-  return seastar::do_with(ECSubReadReply{},
-		          [&op, FNAME, this] (auto&& reply) {
-    reply.from = whoami;
-    reply.tid = op.tid;
-    using read_ertr = crimson::os::FuturizedStore::Shard::read_errorator;
-    DEBUGDPP("tid={} to_read={}", dpp, op.tid, op.to_read);
-    return interruptor::do_for_each(op.to_read, [FNAME, &op, &reply, this] (auto read_item) {
-      const auto& [obj, op_list] = read_item;
+  using read_ertr = crimson::os::FuturizedStore::Shard::read_errorator;
+  ECSubReadReply reply;
+  reply.from = whoami;
+  reply.tid = op.tid;
+  DEBUGDPP("tid={} to_read={}", dpp, op.tid, op.to_read);
+  // The reads suspend (AlienStore completes them on its own threads), so
+  // op, which holds the extent lists, must outlive the loops. It does: the
+  // caller keeps it until the returned future resolves.
+  for (const auto& [obj, op_list] : op.to_read) {
+    for (const auto& [off, size, flags] : op_list) {
       // `obj=obj` is workaround for Clang's bug:
       // https://www.reddit.com/r/LLVM/comments/s0ykcj/why_does_clang_fail_with_error_reference_to_local/?rdt=36162
-      return interruptor::do_for_each(op_list, [FNAME, &op, &reply, obj=obj, this] (auto op_spec) {
-        const auto& [off, size, flags] = op_spec;
-        return maybe_chunked_read(
-          obj, op, off, size, flags
-        ).safe_then([&reply, obj, off=off, size=size, FNAME,
-		     &dpp=this->dpp] (auto&& result_bl) {
-	  DEBUGDPP("tid={} hoid={} requested={} len={}", dpp, reply.tid, obj, size, result_bl.length());
-	  reply.buffers_read[obj].emplace_back(off, std::move(result_bl));
-	  return read_ertr::now();
-	}).handle_error(read_ertr::all_same_way([&reply, obj, FNAME, this] (const auto& e) {
-          assert(e.value() > 0);
-	  if (e.value() == ENOENT && fast_read) {
-	    INFODPP("tid={} hoid={} ENOENT reading, fast read, probably ok", dpp, reply.tid, obj);
-	  } else {
-	    ERRORDPP("tid={} hoid={} error={} reading", dpp, reply.tid, obj, e.value());
-	    // TODO: clog error logging
-            reply.buffers_read.erase(obj);
-            reply.errors[obj] = -e.value();
-	  }
+      co_await interruptor::make_interruptible(maybe_chunked_read(
+        obj, op, off, size, flags
+      ).safe_then([&reply, obj=obj, off=off, size=size, FNAME,
+                   &dpp=this->dpp] (auto&& result_bl) {
+        DEBUGDPP("tid={} hoid={} requested={} len={}", dpp, reply.tid, obj, size, result_bl.length());
+        if (reply.errors.contains(obj)) {
+          // another extent of the object failed: the reply carries the error
+          // and no data for it, as classic handle_sub_read() does
           return read_ertr::now();
-        }));
-      });
-    }).si_then([&op, &reply, FNAME, this] {
-      DEBUGDPP("tid={} attrs_to_read={}", dpp, op.tid, op.attrs_to_read.size());
-      return interruptor::do_for_each(op.attrs_to_read,
-		                      [&reply, FNAME, this] (auto obj_attr) {
-	DEBUGDPP("tid={} hoid={} fulfilling attr request", dpp, reply.tid, obj_attr);
-	if (reply.errors.count(obj_attr)) {
-          return read_ertr::now();
-	}
-        return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::get_attrs>(
-          store, coll, ghobject_t{obj_attr, ghobject_t::NO_GEN, get_shard()}, 0
-	).safe_then([&reply, obj_attr] (auto&& attrs) {
-	  reply.attrs_read[obj_attr] = std::move(attrs);
-          return read_ertr::now();
-        }, read_ertr::all_same_way([&reply, obj_attr] (const auto& e) {
-          assert(e.value() > 0);
-          reply.attrs_read.erase(obj_attr);
-          reply.buffers_read.erase(obj_attr);
-          reply.errors[obj_attr] = -e.value();
-          return read_ertr::now();
-	}));
-      });
-    }).si_then([&reply] {
-      return read_ertr::make_ready_future<ECSubReadReply>(std::move(reply));
-    });
-  });
+        }
+        reply.buffers_read[obj].emplace_back(off, std::move(result_bl));
+        return read_ertr::now();
+      }).handle_error(read_ertr::all_same_way([&reply, obj=obj, FNAME, this] (const auto& e) {
+        assert(e.value() > 0);
+        if (e.value() == ENOENT && fast_read) {
+          // a fast read asks every shard, and one being recovered may not
+          // have the object yet
+          INFODPP("tid={} hoid={} ENOENT reading, fast read, probably ok", dpp, reply.tid, obj);
+        } else {
+          ERRORDPP("tid={} hoid={} error={} reading", dpp, reply.tid, obj, e.value());
+          pg.get_clog_error() << "Error " << -e.value()
+                              << " reading object " << obj;
+        }
+        // either way the shard has no data for the object, as classic
+        // handle_sub_read() reports it, with the first error
+        reply.buffers_read.erase(obj);
+        reply.errors.emplace(obj, -e.value());
+        return read_ertr::now();
+      })));
+    }
+  }
+  DEBUGDPP("tid={} attrs_to_read={}", dpp, op.tid, op.attrs_to_read.size());
+  for (const auto& obj_attr : op.attrs_to_read) {
+    DEBUGDPP("tid={} hoid={} fulfilling attr request", dpp, reply.tid, obj_attr);
+    if (reply.errors.count(obj_attr)) {
+      continue;
+    }
+    co_await interruptor::make_interruptible(
+      crimson::os::with_store<&crimson::os::FuturizedStore::Shard::get_attrs>(
+        store, coll, ghobject_t{obj_attr, ghobject_t::NO_GEN, get_shard()}, 0
+      ).safe_then([&reply, obj_attr] (auto&& attrs) {
+        reply.attrs_read[obj_attr] = std::move(attrs);
+        return read_ertr::now();
+      }, read_ertr::all_same_way([&reply, obj_attr] (const auto& e) {
+        assert(e.value() > 0);
+        reply.attrs_read.erase(obj_attr);
+        reply.buffers_read.erase(obj_attr);
+        reply.errors[obj_attr] = -e.value();
+        return read_ertr::now();
+      })));
+  }
+  co_return std::move(reply);
 }
 
 ECBackend::ll_read_ierrorator::future<>
@@ -657,78 +948,9 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
     return ll_read_ierrorator::now();
   }
   auto& rop = read_pipeline.tid_to_read_map.at(mop.tid);
-
-  // 1. data
-  for (auto& [obj, offset_buffer_map] : mop.buffers_read) {
-    // if attribute error we better not have sent a buffer
-    assert(!mop.errors.contains(obj));
-    if (!rop.to_read.contains(obj)) {
-      // We canceled this read! @see filter_read_op
-      DEBUGDPP("tid={} hoid={} to_read skipping", dpp, mop.tid, obj);
-      continue;
-    }
-    if (!rop.complete.contains(obj)) {
-      rop.complete.emplace(obj, &sinfo);
-    }
-    auto &buffers_read = rop.complete.at(obj).buffers_read;
-    for (auto &&[offset, buffer_list]: offset_buffer_map) {
-      buffers_read.insert_in_shard(from.shard, offset, buffer_list);
-    }
-  }
-  for (auto &&[hoid, req]: rop.to_read) {
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-    auto &complete = rop.complete.at(hoid);
-    for (auto &&[shard, read]: std::as_const(req.shard_reads)) {
-      if (complete.errors.contains(read.pg_shard)) continue;
-
-      complete.processed_read_requests[shard].union_of(read.extents);
-
-      if (!rop.complete.contains(hoid) ||
-        !complete.buffers_read.contains(shard)) {
-        if (!read.extents.empty()) continue; // Complete the actual read first.
-
-        // If we are first here, populate the completion.
-        if (!rop.complete.contains(hoid)) {
-          rop.complete.emplace(hoid, read_result_t(&sinfo));
-        }
-      }
-    }
-  }
-  // 2. attrs
-  for (auto &&[hoid, attr]: mop.attrs_read) {
-    assert(!mop.errors.count(hoid));
-    // if read error better not have sent an attribute
-    if (!rop.to_read.count(hoid)) {
-      // we canceled this read! @see filter_read_op
-      DEBUGDPP("tid={} hoid={} to_read skipping", dpp, mop.tid, hoid);
-      continue;
-    }
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-    rop.complete.at(hoid).attrs.emplace();
-    (*(rop.complete.at(hoid).attrs)).swap(attr);
-  }
-  // 3. errors
-  for (auto &&[hoid, err]: mop.errors) {
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-    auto &complete = rop.complete.at(hoid);
-    complete.errors.emplace(from, err);
-    complete.buffers_read.erase_shard(from.shard);
-    // If we are doing redundant reads, then we must take care that any failed
-    // reads are not replaced with a zero buffer. When fast_reads are disabled,
-    // the send_all_remaining_reads() call will replace the zeros_for_decode
-    // based on the recovery read.
-    if (rop.do_redundant_reads) {
-      rop.to_read.at(hoid).zeros_for_decode.erase(from.shard);
-    }
-    complete.processed_read_requests.erase(from.shard);
-    DEBUGDPP("tid={} hoid={} shard={} error={}", dpp, mop.tid, hoid, from, err);
-  }
+  merge_sub_read_reply(
+    sinfo, read_pipeline.get_parent()->get_pool().supports_omap(), mop,
+    rop.to_read, rop.complete, rop.debug_log, &dpp);
   {
     auto it = read_pipeline.shard_to_read_map.find(from);
     assert(it != std::end(read_pipeline.shard_to_read_map));
@@ -823,7 +1045,7 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
      */
     for (auto pg_shard : rop.in_progress) {
       for (auto &&[oid, read] : rop.to_read) {
-        read.zeros_for_decode.erase(pg_shard.shard);
+        read.zeros_for_decode.erase(sinfo.get_rel_shard(pg_shard.shard));
       }
     }
     read_pipeline.complete_read_op(std::move(rop));
@@ -838,8 +1060,12 @@ ECBackend::getxattr(
   const hobject_t& soid,
   std::string&& key) const
 {
-  // ENOSUPP! ECBackend reads xattr solely from the ObjectContext::attr_cache
-  return crimson::ct_error::enodata::make();
+  // every shard that can be the primary has all the xattrs of the object
+  return seastar::do_with(std::move(key), [this, &soid](auto &key) {
+    return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::get_attr>(
+      store, coll,
+      ghobject_t{soid, ghobject_t::NO_GEN, get_shard()}, key, 0);
+  });
 }
 
 } // namespace crimson::osd

@@ -878,6 +878,23 @@ public:
     LBAMapping mapping,
     bool updateref);
 
+  /**
+   * copy_extent_range
+   *
+   * Copy clone_len bytes of mapping, starting at clone_offset, into a new
+   * direct mapping at dst_laddr. Used when clone_range cannot share the
+   * source extent, because an indirect mapping can only name another
+   * snapshot or generation of the same object. Returns the mapping after
+   * the copy.
+   */
+  clone_iertr::future<LBAMapping> copy_extent_range(
+    Transaction &t,
+    LBAMapping mapping,
+    LBAMapping pos,
+    laddr_t dst_laddr,
+    extent_len_t clone_offset,
+    extent_len_t clone_len);
+
   using move_region_iertr = base_iertr;
   using move_region_ret = move_region_iertr::future<>;
   move_region_ret move_region(
@@ -891,7 +908,7 @@ public:
    * alloc_and_copy_non_data_extent
    *
    * Used by move_region() to relocate a single-extent metadata mapping
-   * (OMAP_LEAF/OMAP_INNER) by content rather than by paddr.
+   * (OMAP_LEAF/OMAP_INNER/LOG_NODE) by content rather than by paddr.
    */
   template <typename T>
   move_region_iertr::future<> alloc_and_copy_non_data_extent(
@@ -904,8 +921,8 @@ public:
     ).handle_error_interruptible(
       move_region_iertr::pass_further(),
       crimson::ct_error::assert_all("invalid error"));
-    extent->rewrite(t, src_extent, 0, true);
-    extent->set_laddr(dst_key);
+    assert(extent->get_laddr() == dst_key);
+    extent->copy_moved(src_extent);
   }
 
   /**
@@ -1040,12 +1057,14 @@ public:
     Transaction &t,
     paddr_t paddr) final;
 
+  using ExtentCallbackInterface::demote_kind_t;
   using ExtentCallbackInterface::demote_region_res_t;
   using ExtentCallbackInterface::demote_region_ret;
   demote_region_ret demote_region(
     Transaction &t,
     laddr_t start,
-    std::size_t max_proceed_size) final;
+    std::size_t max_proceed_size,
+    demote_kind_t kind) final;
 
   maybe_remove_shadow_ret maybe_remove_shadow(
     Transaction &t,

@@ -7,6 +7,7 @@
 #include <seastar/core/shared_future.hh>
 #include <seastar/core/sharded.hh>
 
+#include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 
 #include "crimson/osd/osd_connection_priv.h"
@@ -230,6 +231,20 @@ public:
     });
   }
 
+  /// Answers or drops opref, whose pg is not here
+  template <typename T>
+  seastar::future<> run_without_pg(
+    typename T::IRef op,
+    ShardServices &local_shard_services
+  ) {
+    if constexpr (T::can_create()) {
+      // a peer may wait for the reply that it does not exist
+      co_await op->with_pg(local_shard_services, Ref<PG>{});
+    } else {
+      co_await run_with_pg_maybe_wait<T>(op, local_shard_services);
+    }
+  }
+
   /// Runs opref on the appropriate core, creating the pg as necessary.
   template <typename T>
   seastar::future<> run_with_pg_maybe_create(
@@ -240,14 +255,35 @@ public:
     static_assert(T::can_create());
     auto &logger = crimson::get_logger(ceph_subsys_osd);
     auto &opref = *op;
-    return opref.template with_blocking_event<
+    const spg_t pgid = opref.get_pgid();
+    auto info = opref.get_create_info();
+    if (info && !target_shard_services.get_pg(pgid)) {
+      // A new PG catches up on its own, from the epoch of info. The PGs that it
+      // would have to merge with on the way may be long gone, and the ones that
+      // it would split into may be here already. The split or merge started a
+      // new interval, in which the sender will ask again.
+      bool stale = !target_shard_services.is_pg_mapped_here(pgid);
+      epoch_t checked = info->epoch;
+      while (!stale && checked != target_shard_services.get_map()->get_epoch()) {
+        checked = target_shard_services.get_map()->get_epoch();
+        stale = co_await target_shard_services.takes_part_in_merge(
+          pgid, info->epoch, checked, /* or_splits */ true);
+      }
+      if (stale && !target_shard_services.get_pg(pgid)) {
+        logger.debug("{}: not creating the pg, it has moved, split or merged since e{}",
+                     opref, info->epoch);
+        co_await opref.with_pg(target_shard_services, Ref<PG>{});
+        co_return;
+      }
+    }
+    co_await opref.template with_blocking_event<
       PGMap::PGCreationBlockingEvent
-    >([&target_shard_services, &opref, store_index](auto &&trigger) {
+    >([&target_shard_services, &pgid, store_index, &info](auto &&trigger) {
       return target_shard_services.get_or_create_pg(
         std::move(trigger),
-        opref.get_pgid(),
+        pgid,
         store_index,
-        opref.get_create_info()
+        std::move(info)
       );
     }).safe_then([&logger, &target_shard_services, &opref](Ref<PG> pgref) {
       logger.debug("{}: have_pg", opref);
@@ -257,7 +293,7 @@ public:
         logger.debug("{}: pg creation canceled, dropping", opref);
         return seastar::now();
       })
-    ).then([op=std::move(op)] {});
+    );
   }
 
   /// Runs opref on the appropriate core, waiting for pg as necessary
@@ -277,7 +313,8 @@ public:
       if (!pg) {
 	if (opref.requires_pg()) {
 	  auto osdmap = target_shard_services.get_map();
-	  if (!osdmap->is_up_acting_osd_shard(
+	  if (!target_shard_services.is_pg_mapped_here(opref.get_pgid()) ||
+	      !osdmap->is_up_acting_osd_shard(
 		opref.get_pgid(), target_shard_services.local_state.whoami)) {
 	    logger.debug(
 	      "pg {} for {} is no longer here, discarding",
@@ -368,6 +405,11 @@ public:
 
   seastar::future<> broadcast_map_to_pgs(epoch_t epoch);
 
+  /// Creates an empty PG for each PG that the OSD does not have, but that one
+  /// of its PGs merges with in a map up to epoch, the newest one. Call it when
+  /// no PG is handling a map.
+  seastar::future<> create_missing_merge_pgs(epoch_t epoch);
+
   template <typename F>
   auto with_pg(spg_t pgid, F &&f) {
     core_id_t core = get_pg_to_shard_mapping().get_pg_mapping(pgid);
@@ -420,8 +462,17 @@ public:
     }).then([this, &opref] {
       const auto pgid = opref.get_pgid();
       auto &mapping = get_pg_to_shard_mapping();
+      const bool is_mapped = mapping.get_pg_mapping(pgid) != NULL_CORE;
+      if (!is_mapped &&
+          !get_shard_services().get_map()->is_up_acting_osd_shard(
+            pgid, get_local_state().whoami)) {
+        // The PG is gone, or never was here, and will not be created. Do not
+        // map it: a split that brings it back chooses the core.
+        return seastar::make_ready_future<std::pair<core_id_t, store_index_t>>(
+          std::make_pair(NULL_CORE, NULL_STORE_INDEX));
+      }
       // the role only matters when the pg is first mapped
-      const bool is_primary = mapping.get_pg_mapping(pgid) == NULL_CORE &&
+      const bool is_primary = !is_mapped &&
         get_shard_services().is_mapping_primary(pgid);
       return mapping.get_or_create_pg_mapping(
         pgid, NULL_CORE, NULL_STORE_INDEX, is_primary);
@@ -435,6 +486,15 @@ public:
       auto core_store = fut.get();
       logger.debug("{}: can_create={}, target-core={}",
                    *op, T::can_create(), core_store.first);
+      if (core_store.first == NULL_CORE) {
+        return this->template with_remote_shard_state_and_op<T>(
+          seastar::this_shard_id(), std::move(op),
+          [this](ShardServices &local_shard_services,
+                 typename T::IRef op) {
+          return this->template run_without_pg<T>(
+            std::move(op), local_shard_services);
+        });
+      }
       return this->template with_remote_shard_state_and_op<T>(
         core_store.first, std::move(op),
         [this, core_store](ShardServices &target_shard_services,

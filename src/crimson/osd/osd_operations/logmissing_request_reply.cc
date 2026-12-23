@@ -62,7 +62,13 @@ seastar::future<> LogMissingRequestReply::with_pg(
   logger().debug("{}: LogMissingRequestReply::with_pg", *this);
 
   IRef ref = this;
-  return interruptor::with_interruption([this, pg] {
+  return interruptor::with_interruption([this, pg]
+    -> interruptible_future<> {
+    if (pg->can_discard_replica_op(*req)) {
+      // on_change() has forgotten what this is a reply to
+      logger().debug("{}: dropping a reply of an earlier interval", *this);
+      return seastar::now();
+    }
     return pg->do_update_log_missing_reply(req
     ).then_interruptible([this] {
       logger().debug("{}: complete", *this);

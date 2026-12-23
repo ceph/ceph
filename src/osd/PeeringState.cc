@@ -918,7 +918,7 @@ void PeeringState::on_new_interval()
   // initialize features
   acting_features = CEPH_FEATURES_SUPPORTED_DEFAULT;
   upacting_features = CEPH_FEATURES_SUPPORTED_DEFAULT;
-  pg_acting_features = local_pg_acting_features;
+  pg_acting_features = get_local_pg_features();
   for (auto p = acting.begin(); p != acting.end(); ++p) {
     if (*p == CRUSH_ITEM_NONE)
       continue;
@@ -4127,7 +4127,7 @@ void PeeringState::fulfill_query(const MQuery& query, PeeringCtxWrapper &rctx)
 	get_osdmap_epoch(),
 	notify_info.second,
 	past_intervals,
-	local_pg_acting_features));
+	get_local_pg_features()));
   } else {
     update_history(query.query.history);
     fulfill_log(query.from, query.query, query.query_epoch);
@@ -4405,7 +4405,11 @@ void PeeringState::merge_from(
   if (info.history.epoch_created == 0) {
     // start with (a) source's history, since these PGs *should* have been
     // remapped in concert with each other...
-    info.history = sources.begin()->second->info.history;
+    const auto source = std::find_if(
+      sources.begin(), sources.end(),
+      [](const auto &entry) { return entry.second != nullptr; });
+    ceph_assert(source != sources.end());
+    info.history = source->second->info.history;
 
     // we use the last_epoch_{started,clean} we got from
     // the caller, which are the epochs that were reported by the PGs were
@@ -4417,7 +4421,7 @@ void PeeringState::merge_from(
 	       << last_pg_merge_meta.last_epoch_started << "/"
 	       << last_pg_merge_meta.last_epoch_clean
 	       << " from pool last_dec_*, source pg history was "
-	       << sources.begin()->second->info.history
+	       << source->second->info.history
 	       << dendl;
 
     // above we have pulled down source's history and we need to check
@@ -6014,7 +6018,7 @@ boost::statechart::result PeeringState::Reset::react(const ActMap&)
 	ps->get_osdmap_epoch(),
 	ps->info,
 	ps->past_intervals,
-	ps->local_pg_acting_features));
+	ps->get_local_pg_features()));
   }
 
   ps->update_heartbeat_peers();
@@ -8594,7 +8598,7 @@ boost::statechart::result PeeringState::ReplicaActive::react(const ActMap&)
 	ps->get_osdmap_epoch(),
 	ps->info,
 	ps->past_intervals,
-	ps->local_pg_acting_features));
+	ps->get_local_pg_features()));
   }
   return discard_event();
 }
@@ -8767,7 +8771,7 @@ boost::statechart::result PeeringState::Stray::react(const ActMap&)
 	ps->get_osdmap_epoch(),
 	ps->info,
 	ps->past_intervals,
-	ps->local_pg_acting_features));
+	ps->get_local_pg_features()));
   }
   return discard_event();
 }

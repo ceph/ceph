@@ -28,6 +28,10 @@ struct hobject_t;
 struct ECListener;
 class PGLog;
 
+namespace ECUtil {
+  class stripe_info_t;
+}
+
 namespace ceph::os {
   class Transaction;
 }
@@ -82,6 +86,19 @@ public:
 					   const ec_profile_t& ec_profile,
 					   DoutPrefixProvider &dpp,
 					   ECListener &eclistener);
+  /// Size on the given shard of an object with this size
+  virtual uint64_t object_size_to_shard_size(
+    uint64_t size, shard_id_t shard) const {
+    return size;
+  }
+  /// The stripe layout of an erasure coded pool, or nullptr
+  virtual const ECUtil::stripe_info_t *get_stripe_info() const {
+    return nullptr;
+  }
+  // The predicates MissingLoc uses to decide whether an object is
+  // recoverable and readable from a set of shards. The caller owns them.
+  virtual IsPGRecoverablePredicate *get_is_recoverable_predicate() const;
+  virtual IsPGReadablePredicate *get_is_readable_predicate() const;
   using attrs_t =
     std::map<std::string, ceph::bufferptr, std::less<>>;
   using read_errorator = ll_read_errorator::extend<
@@ -200,7 +217,8 @@ public:
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
   using rollback_ertr = crimson::errorator<
-    crimson::ct_error::enoent>;
+    crimson::ct_error::enoent,
+    crimson::ct_error::input_output_error>;
   using rollback_iertr =
     ::crimson::interruptible::interruptible_errorator<
       ::crimson::osd::IOInterruptCondition,
@@ -232,8 +250,12 @@ public:
   /**
    * list_objects
    *
-   * List a prefix of length up to limit of the ordered set of logical
-   * librados objects in [start, end) stored by the PG.
+   * List a prefix of the ordered set of logical librados objects in
+   * [start, end) stored by the PG. The prefix has at most max objects, and
+   * fewer than min only if there are no more in the range. min is raised to
+   * 1 and lowered to max if needed, so that a caller that continues from
+   * next always makes progress, unless max is 0: then the list is empty and
+   * next is start.
    *
    * Output excludes objects maintained locally on each pg instance such as:
    * - pg_meta object (see hobject_t::is_pgmeta, ghobject_t::make_pgmeta)
@@ -244,7 +266,8 @@ public:
    *
    * @param [in] start inclusive beginning of range
    * @param [in] end exclusive end of range
-   * @param [in] limit upper bound on number of objects to return
+   * @param [in] min lower bound on number of objects to return
+   * @param [in] max upper bound on number of objects to return
    * @return pair<object_list, next> where object_list is the output list
    *         above and next is > the elements in object_list and <= the
    *         least eligible object in the pg > the elements in object_list
@@ -252,16 +275,18 @@ public:
   interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>> list_objects(
     const hobject_t& start,
     const hobject_t& end,
-    uint64_t limit) const;
+    uint64_t min,
+    uint64_t max) const;
   interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>> list_objects(
     const hobject_t& start,
     uint64_t limit) const {
-    return list_objects(start, hobject_t::get_max(), limit);
+    return list_objects(start, hobject_t::get_max(), 1, limit);
   }
   interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>> list_objects(
     const hobject_t& start,
-    const hobject_t& end) {
-    return list_objects(start, end, std::numeric_limits<uint64_t>::max());
+    const hobject_t& end) const {
+    constexpr auto unlimited = std::numeric_limits<uint64_t>::max();
+    return list_objects(start, end, unlimited, unlimited);
   }
 
   using setxattr_errorator = crimson::errorator<
@@ -352,6 +377,7 @@ public:
 
   using tmapup_ertr = write_ertr::extend<
     crimson::ct_error::enoent,
+    crimson::ct_error::input_output_error,
     crimson::ct_error::eexist>;
   using tmapup_iertr = ::crimson::interruptible::interruptible_errorator<
     ::crimson::osd::IOInterruptCondition,
@@ -462,12 +488,19 @@ public:
     ceph::os::Transaction& trans);
 
   /// Also applies the xattr changes of txn to the attr_cache of obc,
-  /// new_clone and rollback_to, before the first suspension point.
+  /// new_clone, rollback_to and head_obc, before the first suspension
+  /// point.
+  ///
+  /// new_clone: the clone that txn creates, if any.
+  /// rollback_to: the clone that txn rolls obc back to, if any.
+  /// head_obc: the head of obc, if obc is a clone and txn also changes or
+  /// removes its head, as a snap trim does (classic's ctx->head_obc).
   virtual rep_op_fut_t
   submit_transaction(const std::set<pg_shard_t> &pg_shards,
        crimson::osd::ObjectContextRef&& obc,
        crimson::osd::ObjectContextRef&& new_clone,
        crimson::osd::ObjectContextRef&& rollback_to,
+       crimson::osd::ObjectContextRef&& head_obc,
        ceph::os::Transaction&& txn,
        osd_op_params_t&& osd_op_p,
        epoch_t min_epoch, epoch_t max_epoch,
@@ -475,6 +508,11 @@ public:
        const PGLog &pg_log) = 0;
 
   virtual void got_rep_op_reply(const MOSDRepOpReply&) {}
+  /// Call cb once the writes submitted before it have been sent to the
+  /// shards, and before a later one is. Dropped if the interval changes.
+  virtual void call_write_ordered(std::function<void()> &&cb) {
+    cb();
+  }
   virtual seastar::future<> stop() = 0;
   virtual void on_actingset_changed(bool same_primary) = 0;
   virtual bool auto_repair_supported() const { return false; }
@@ -531,7 +569,6 @@ private:
     uint32_t flags) = 0;
   write_iertr::future<> _writefull(
     ObjectState& os,
-    off_t truncate_size,
     const bufferlist& bl,
     ceph::os::Transaction& txn,
     osd_op_params_t& osd_op_params,

@@ -268,6 +268,12 @@ public:
 
     cache_stats_t get_cache_stats(bool report_detail, double seconds) const;
 
+#ifdef UNIT_TESTS_BUILT
+    TransactionManager &get_transaction_manager() {
+      return *transaction_manager;
+    }
+#endif
+
     unsigned int get_store_index() const {
       return store_index;
     }

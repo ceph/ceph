@@ -285,24 +285,8 @@ void PGScrubber::update_targets(utime_t scrub_clock_now)
 
 void PGScrubber::schedule_scrub_with_osd()
 {
-  LOG_PREFIX(PGScrubber::schedule_scrub_with_osd);
   ceph_assert(pg.is_primary());
   ceph_assert(m_scrub_job);
-
-  // Erasure-coded pools are not scrubbed yet.  chunk_validation_policy_t
-  // still hardwires is_ec() to false and logical_to_ondisk_size() to the
-  // identity (see the FIXMEs there), while classic's equivalent is
-  // shard-aware and derives the on-disk size from the pool's stripe info.
-  // On an EC pool each shard holds a chunk whose size differs from the
-  // object's logical size, so evaluate_object_shard() sets
-  // OBJ_SIZE_INFO_MISMATCH on practically every object and the entire pool
-  // is reported inconsistent.  Keep the PG out of the scrub queue until EC
-  // support is implemented.
-  if (pg.get_pool().is_erasure()) {
-    DEBUGDPP("erasure-coded pool, scrub not supported yet - not registering",
-             pg);
-    return;
-  }
 
   m_scrub_job->registered = true;
   update_scrub_job();
@@ -907,14 +891,18 @@ void PGScrubber::handle_scrub_requested(bool deep)
   handle_event(events::start_scrub_t{deep});
 }
 
-void PGScrubber::enqueue_scrub_requested(bool deep, bool repair)
+PGScrubber::request_result_t PGScrubber::enqueue_scrub_requested(
+  bool deep, bool repair)
 {
   LOG_PREFIX(PGScrubber::enqueue_scrub_requested);
   DEBUGDPP("deep: {}, repair: {}", pg, deep, repair);
 
   if (!m_scrub_job->is_registered()) {
-    DEBUGDPP("PG not registered for scrubbing on this OSD", pg);
-    return;
+    INFODPP("PG not registered for scrubbing on this OSD", pg);
+    return {
+      false,
+      fmt::format("the PG was not clean since it last peered, its state is {}",
+                  pg.get_peering_state().get_pg_state_string())};
   }
 
   // Abort an ongoing scrub if it's of the lowest priority and stuck in replica reservations
@@ -941,6 +929,18 @@ void PGScrubber::enqueue_scrub_requested(bool deep, bool repair)
 
   DEBUGDPP("enqueued operator-requested {} {}", pg,
     deep_requested ? "deep" : "shallow", repair ? "repair" : "scrub");
+
+  // start_scrub() puts the request back into the queue while this is so
+  request_result_t ret{true, {}};
+  if (!pg.is_active_clean()) {
+    ret.reason = fmt::format(
+      "the PG is not clean, its state is {}",
+      pg.get_peering_state().get_pg_state_string());
+  } else if (pg.state_test(PG_STATE_SNAPTRIM) ||
+             pg.state_test(PG_STATE_SNAPTRIM_WAIT)) {
+    ret.reason = "the PG is trimming snapshots";
+  }
+  return ret;
 }
 
 void PGScrubber::handle_schedule_scrub(bool deep, int64_t offset)
@@ -1207,7 +1207,8 @@ chunk_validation_policy_t PGScrubber::get_policy() const
     .deep_scrub_update_digest_min_age =
       crimson::common::local_conf().get_val<int64_t>(
 	"osd_deep_scrub_update_digest_min_age"),
-    .chunk_started = ceph_clock_now()
+    .chunk_started = ceph_clock_now(),
+    .ec_sinfo = pg.get_backend().get_stripe_info()
   };
 }
 
@@ -1243,6 +1244,29 @@ void PGScrubber::release_range()
   blocked = std::nullopt;
 }
 
+eversion_t PGScrubber::version_to_await(
+  pg_shard_t target,
+  const eversion_t &version,
+  const hobject_t &start,
+  const hobject_t &end) const
+{
+  const auto &pool = pg.get_pgpool().info;
+  if (version == eversion_t{} || !pool.is_nonprimary_shard(target.shard)) {
+    return version;
+  }
+  // The local writes up to version have been applied, so their entries are
+  // in the pg log and written_shards has been filled in.
+  const auto rel_shard = pool.get_relative_shard(target.shard);
+  const auto &log = pg.peering_state.get_pg_log().get_log().log;
+  auto p = std::find_if(
+    log.crbegin(), log.crend(),
+    [&](const pg_log_entry_t &e) {
+      return !e.is_error() && e.soid >= start && e.soid < end &&
+        e.is_written_shard(rel_shard);
+    });
+  return p == log.crend() ? eversion_t{} : p->version;
+}
+
 void PGScrubber::scan_range(
   pg_shard_t target,
   eversion_t version,
@@ -1262,7 +1286,7 @@ void PGScrubber::scan_range(
       target.osd,
       crimson::make_message<MOSDRepScrub>(
 	spg_t(pg.get_pgid().pgid, target.shard),
-	version,
+	version_to_await(target, version, start, end),
 	pg.get_osdmap_epoch(),
 	pg.get_osdmap_epoch(),
 	start,
@@ -1321,11 +1345,14 @@ void PGScrubber::generate_and_submit_chunk_result(
     pg.get_clog_error() << "pg " << pg.get_pgid() << ": " << errorstr;	\
   }
 
-void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
-                                    const hobject_t& hoid)
+void PGScrubber::log_object_errors(
+  const inconsistent_obj_wrapper& obj_error,
+  const hobject_t& hoid,
+  const chunk_result_t::shard_mismatches_t& mismatches)
 {
   LOG_PREFIX(PGScrubber::log_object_errors);
   const auto pgid = pg.get_pgid();
+  const bool is_ec = pg.get_pool().is_erasure();
 
   // Identify auth shard for digest and size comparisons.
   // The auth shard has selected_oi=true; decode its object_info_t for message text.
@@ -1441,11 +1468,13 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
       pg.get_clog_error() << errorstr;
       // Classic: also emits "on disk size (X) does not match object info size (Y)
       // adjusted for ondisk to (Z)" from log_object_errors.
-      // For replicated pools Z == Y; EC is not yet supported (FIXME).
+      // For replicated pools Z == Y.
       auto errorstr2 = fmt::format(
         "{} {} {} : on disk size ({}) does not match object info size ({}) adjusted for ondisk to ({})",
         m_mode_desc, pgid, hoid,
-        shard_info.size, own_oi_size, own_oi_size);
+        shard_info.size, own_oi_size,
+        pg.get_backend().object_size_to_shard_size(
+          own_oi_size, pg_shard.shard));
       ERRORDPP("{}", pg, errorstr2);
       pg.get_clog_error() << errorstr2;
     }
@@ -1460,6 +1489,14 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
     if (shard_info.has_info_corrupted()) {
       auto errorstr = fmt::format("{} shard {} soid {} : candidate had a corrupt info",
                                   pgid, pg_shard, hoid);
+      ERRORDPP("{}", pg, errorstr);
+      pg.get_clog_error() << errorstr;
+    }
+
+    if (shard_info.has_ec_hash_error()) {
+      auto errorstr = fmt::format(
+        "{} shard {} soid {} : data digest differs from other zones",
+        pgid, pg_shard, hoid);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
     }
@@ -1480,7 +1517,7 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
 
       // Cross-shard data digest mismatch (only for non-auth shards since auth
       // compared against itself would always match).
-      if (!is_auth &&
+      if (!is_auth && !is_ec &&
           obj_error.has_data_digest_mismatch() &&
           shard_info.data_digest_present &&
           auth_si->data_digest_present &&
@@ -1539,20 +1576,31 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
                        "{}size {} != size {} from auth oi {}",
                        discrepancy ? ", " : "",
                        shard_info.size,
-                       auth_oi_size,
+                       pg.get_backend().object_size_to_shard_size(
+                         auth_oi_size, pg_shard.shard),
                        auth_oi_str);
         discrepancy = true;
         // Also emit "from shard N" for the cross-shard physical size difference.
-        fmt::format_to(std::back_inserter(out),
-                       ", size {} != size {} from shard {}",
-                       shard_info.size,
-                       auth_si->size,
-                       auth_pg_shard);
+        // The shards of an EC object can rightly differ in size.
+        if (!is_ec) {
+          fmt::format_to(std::back_inserter(out),
+                         ", size {} != size {} from shard {}",
+                         shard_info.size,
+                         auth_si->size,
+                         auth_pg_shard);
+        }
       }
 
       // Object info inconsistent (only for non-auth shards — the discrepancy is
       // that this shard's OI doesn't match the auth shard's OI).
-      if (!is_auth && obj_error.has_object_info_inconsistency()) {
+      // For EC, name only the shards that are wrong: they tell the operator
+      // which OSD missed a write.
+      const auto mismatch = mismatches.find(pg_shard);
+      const bool info_inconsistent = !is_ec ?
+        obj_error.has_object_info_inconsistency() :
+        (mismatch != mismatches.end() &&
+         mismatch->second.has_object_info_inconsistency());
+      if (!is_auth && info_inconsistent) {
         fmt::format_to(std::back_inserter(out),
                        "{}object info inconsistent ",
                        discrepancy ? ", " : "");
@@ -1619,6 +1667,14 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
     }
   }
 
+  if (is_ec && obj_error.has_data_digest_mismatch()) {
+    // classic check_ec_stripe_digests()
+    auto errorstr = fmt::format("{} {}: data digests are inconsistent",
+                                pgid, hoid);
+    ERRORDPP("{}", pg, errorstr);
+    pg.get_clog_error() << errorstr;
+  }
+
   // "failed to pick suitable auth object" — classic for_empty_auth_list() message
   // when all shards have errors so auth_list is empty AND object_errors is empty.
   // In crimson: all shards have shard_info.errors != 0 (none has clean errors=0).
@@ -1683,6 +1739,9 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
     if (auth_si_ptr) {
       for (const auto& [shard_id, cand_si] : obj_error.shards) {
         if (cand_si.selected_oi) continue;
+        if (pg.get_pool().is_nonprimary_shard(shard_id_t(shard_id.shard))) {
+          continue;  // holds the object info only
+        }
         // obj_error.shards carries every evaluated shard, including ones that
         // do not hold the object at all, whose attrs map is simply empty.
         // Comparing those would synthesise an "attr name mismatch" for every
@@ -1738,7 +1797,7 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
     // Get actual size from any shard that has it.
     for (const auto& [shard_id, shard_info] : obj_error.shards) {
       if (!shard_info.has_shard_missing()) {
-        obj_size = shard_info.size;
+        obj_size = is_ec ? auth_oi_size : shard_info.size;
         break;
       }
     }
@@ -1870,7 +1929,11 @@ void PGScrubber::emit_chunk_result(
                  kv.first.get_key() == obj_error.object.locator;
         });
       if (hoid_it != result.object_hoids.end()) {
-        log_object_errors(obj_error, hoid_it->second);
+        auto mismatches = result.shard_mismatches.find(hoid_it->second);
+        log_object_errors(
+          obj_error, hoid_it->second,
+          mismatches == result.shard_mismatches.end() ?
+            chunk_result_t::shard_mismatches_t{} : mismatches->second);
       }
     }
 
@@ -1972,7 +2035,8 @@ void PGScrubber::emit_chunk_result(
     // If this is a repair scrub, initiate repairs for inconsistent objects
     // Use the object_hoids map which has the correct hobject_t with hash
     if (m_is_repair) {
-      int fixed = scrub_process_inconsistent(result.object_errors, result.object_hoids);
+      int fixed = scrub_process_inconsistent(
+        result.object_errors, result.object_hoids, result.shard_mismatches);
       m_fixed_count += fixed;
       m_objects_repaired += fixed;
       DEBUGDPP("Initiated repair for {} object copies", pg, fixed);
@@ -2041,12 +2105,15 @@ void PGScrubber::on_digest_update_complete(uint64_t generation)
 
 int PGScrubber::scrub_process_inconsistent(
   const std::vector<inconsistent_obj_wrapper>& object_errors,
-  const std::map<hobject_t, hobject_t>& object_hoids)
+  const std::map<hobject_t, hobject_t>& object_hoids,
+  const std::map<hobject_t, chunk_result_t::shard_mismatches_t>&
+    shard_mismatches)
 {
   LOG_PREFIX(PGScrubber::scrub_process_inconsistent);
   DEBUGDPP("Processing {} inconsistent objects for repair",
            pg, object_errors.size());
 
+  const pg_pool_t& pool = pg.get_pool();
   int fixed_count = 0;
 
   for (const auto& obj_error : object_errors) {
@@ -2068,6 +2135,18 @@ int PGScrubber::scrub_process_inconsistent(
     const hobject_t& oid = it->second;
     DEBUGDPP("Found object {} with hash {:x}", pg, oid, oid.get_hash());
 
+    if (pool.is_erasure() && obj_error.has_data_digest_mismatch()) {
+      // One of the shards that look good has the wrong data. Rebuilding
+      // another shard from it would make them agree, and the right data could
+      // not be recovered any more.
+      auto msg = fmt::format(
+        "{} {} : can not repair, the data does not match the parity and it is "
+        "not known which shard is wrong", pg.get_pgid(), oid);
+      ERRORDPP("{}", pg, msg);
+      pg.get_clog_error() << msg;
+      continue;
+    }
+
     // Find the authoritative shard and the shards with errors.
     pg_shard_t auth_shard;
     const librados::shard_info_t* auth_shard_info = nullptr;
@@ -2078,9 +2157,23 @@ int PGScrubber::scrub_process_inconsistent(
     pg_shard_t clean_shard;
     const librados::shard_info_t* clean_shard_info = nullptr;
 
+    // An EC shard that missed a write has no error of its own, but differs
+    // from the authoritative copy.
+    std::set<pg_shard_t> stale_shards;
+    if (pool.is_erasure()) {
+      if (auto m = shard_mismatches.find(oid); m != shard_mismatches.end()) {
+        for (const auto& [shard, _] : m->second) {
+          stale_shards.insert(shard);
+        }
+      }
+    }
+    std::set<pg_shard_t> good_shards;
+    std::set<pg_shard_t> shards_with_errors;
+
     // Iterate through all shards to find auth and bad ones
     for (const auto& [shard_id, shard_info] : obj_error.shards) {
       pg_shard_t pg_shard(shard_id.osd, shard_id_t(shard_id.shard));
+      const bool is_stale = stale_shards.contains(pg_shard);
 
       if (shard_info.selected_oi) {
         // This is the authoritative shard
@@ -2088,22 +2181,22 @@ int PGScrubber::scrub_process_inconsistent(
         auth_shard_info = &shard_info;
       }
 
-      if (!shard_info.has_errors() && !clean_shard_info) {
-        // Track the first clean shard as a potential fallback repair source
-        clean_shard = pg_shard;
-        clean_shard_info = &shard_info;
+      if (!shard_info.has_errors() && !is_stale) {
+        good_shards.insert(pg_shard);
+        // Track the first clean shard as a potential fallback repair source.
+        // The object info of a nonprimary shard can be that of an older
+        // write.
+        if (!clean_shard_info && !pool.is_nonprimary_shard(pg_shard.shard)) {
+          clean_shard = pg_shard;
+          clean_shard_info = &shard_info;
+        }
       }
 
       if (shard_info.has_errors()) {
-        // Repairing a primary-local object that is present but has missing/
-        // corrupted OI metadata can currently abort in recovery metadata load.
-        // Skip marking that local copy missing; keep repairing other shards.
-        if (pg_shard == pg.get_pg_whoami() &&
-            (shard_info.has_info_missing() || shard_info.has_info_corrupted())) {
-          DEBUGDPP("Skipping unsafe local repair mark for {} on shard {} (info missing/corrupted)",
-                   pg, oid, pg_shard);
-          continue;
-        }
+        shards_with_errors.insert(pg_shard);
+      }
+
+      if (shard_info.has_errors() || is_stale) {
         bad_shards.insert(pg_shard);
       }
     }
@@ -2122,6 +2215,21 @@ int PGScrubber::scrub_process_inconsistent(
       }
       // Never mark the repair source shard as missing.
       bad_shards.erase(auth_shard);
+    }
+
+    if (pool.is_erasure() && !bad_shards.empty()) {
+      // Marking more shards as missing than the code can rebuild would make
+      // the object unfound, and I/O to it would hang.
+      std::unique_ptr<IsPGRecoverablePredicate> is_recoverable{
+        pg.get_backend().get_is_recoverable_predicate()};
+      if (!(*is_recoverable)(good_shards)) {
+        auto msg = fmt::format(
+          "{} {} : can not repair, too few good shards ({})",
+          pg.get_pgid(), oid, good_shards);
+        ERRORDPP("{}", pg, msg);
+        pg.get_clog_error() << msg;
+        continue;
+      }
     }
 
     if (!bad_shards.empty() && auth_shard_info) {
@@ -2164,7 +2272,19 @@ int PGScrubber::scrub_process_inconsistent(
         DEBUGDPP("Marked object {} as missing on shard {} with version {}",
                  pg, oid, bad_shard, *repair_version);
       }
-      fixed_count += bad_shards.size();
+      // Count as the validator counts the errors: one for each shard that has
+      // errors, and one for the object if any shards differ from the
+      // authoritative copy.
+      fixed_count += std::ranges::count_if(
+        bad_shards, [&shards_with_errors](const auto& shard) {
+          return shards_with_errors.contains(shard);
+        });
+      if (std::ranges::any_of(
+            bad_shards, [&stale_shards](const auto& shard) {
+              return stale_shards.contains(shard);
+            })) {
+        ++fixed_count;
+      }
     }
   }
 

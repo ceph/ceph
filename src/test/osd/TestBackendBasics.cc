@@ -1647,3 +1647,152 @@ TEST_F(TestECStretchBackend, FastReadZone1PrimaryWithReadsInFlight) {
   ASSERT_GE(read_object(obj, 0, data.size(), out, data.size(), true), 0);
   ASSERT_EQ(out.to_str(), data);
 }
+
+// ---------------------------------------------------------------------------
+// TestECReadPastEnd: osd_ec_partial_reads=false must not round reads past the
+// end of the object (tracker 84502)
+// ---------------------------------------------------------------------------
+
+/*
+ * k=2 m=1 with a 16 KiB chunk. A 9306-byte object ends in chunk 0, short of
+ * its last page. Rounded to a whole stripe, a read asked the pipeline for
+ * more than the shards hold, and the OSD aborted.
+ */
+class TestECReadPastEnd : public PGBackendTestFixture {
+public:
+  TestECReadPastEnd() : PGBackendTestFixture(PGBackendTestFixture::EC) {
+    k = 2;
+    m = 1;
+    stripe_unit = 16384;
+    ec_plugin = "jerasure";
+  }
+
+  void SetUp() override {
+    PGBackendTestFixture::SetUp();
+    initialize_scrub_infra();
+  }
+
+  static std::string make_data(size_t size) {
+    std::string data(size, '\0');
+    for (size_t i = 0; i < size; i++) {
+      data[i] = 'a' + (i * 7 + i / 4096) % 26;
+    }
+    return data;
+  }
+
+  // read off~len of an object of data.size() bytes, clamped to the object
+  // size first, as the OSD's do_read() does
+  void check_read(const std::string& obj, const std::string& data,
+                  uint64_t off, uint64_t len) {
+    if (off >= data.size()) {
+      return;  // the OSD returns nothing without reading
+    }
+    len = std::min<uint64_t>(len, data.size() - off);
+    bufferlist out;
+    ASSERT_GE(read_object(obj, off, len, out, data.size()), 0)
+      << obj << " " << off << "~" << len;
+    ASSERT_EQ(out.length(), len) << obj << " " << off << "~" << len;
+    ASSERT_EQ(out.to_str(), data.substr(off, len))
+      << obj << " " << off << "~" << len;
+  }
+
+  void check_reads(const std::string& obj, const std::string& data) {
+    ASSERT_NO_FATAL_FAILURE(check_read(obj, data, 0, 1));
+    ASSERT_NO_FATAL_FAILURE(check_read(obj, data, 0, data.size()));
+    ASSERT_NO_FATAL_FAILURE(check_read(obj, data, 4096, 4096));
+    ASSERT_NO_FATAL_FAILURE(check_read(obj, data, data.size() - 1, 1));
+  }
+};
+
+// Each test writes with the default and reads with osd_ec_partial_reads=false.
+
+TEST_F(TestECReadPastEnd, PartialReadsOff) {
+  // tails in chunk 0 that stop short of its last page, and, for comparison,
+  // tails that reach it or chunk 1
+  for (size_t size : {1ul, 4096ul, 9306ul, 12288ul, 12289ul, 16384ul,
+                      20000ul, 32768ul + 9306ul}) {
+    const std::string obj = "past_end_" + std::to_string(size);
+    const std::string data = make_data(size);
+    create_and_write_verify(obj, data);
+    ScopedConfig no_partial("osd_ec_partial_reads", "false");
+    ASSERT_NO_FATAL_FAILURE(check_reads(obj, data));
+  }
+}
+
+TEST_F(TestECReadPastEnd, PartialReadsOffDegraded) {
+  const std::vector<size_t> sizes = {9306, 12289, 32768 + 9306};
+  std::vector<std::string> data;
+  for (size_t size : sizes) {
+    data.push_back(make_data(size));
+    create_and_write_verify("degraded_" + std::to_string(size), data.back());
+  }
+  // shard 0 holds the data being read: it must be decoded from shards 1, 2
+  simulate_multiple_osd_failures({0});
+  ScopedConfig no_partial("osd_ec_partial_reads", "false");
+  for (size_t i = 0; i < sizes.size(); i++) {
+    ASSERT_NO_FATAL_FAILURE(
+      check_reads("degraded_" + std::to_string(sizes[i]), data[i]));
+  }
+}
+
+// The read pipeline itself stops a read at the end of the object, as a
+// store read does: a caller that does not clamp gets the part the object
+// holds, and nothing for an extent past its end.
+class TestECReadPastEndUnclamped : public TestECReadPastEnd {
+public:
+  void check_unclamped_read(const std::string& obj, const std::string& data,
+                            uint64_t off, uint64_t len) {
+    const uint64_t expect =
+      off < data.size() ? std::min<uint64_t>(len, data.size() - off) : 0;
+    bufferlist out;
+    ASSERT_EQ(read_object(obj, off, len, out, data.size()), (int)expect)
+      << obj << " " << off << "~" << len;
+    ASSERT_EQ(out.length(), expect) << obj << " " << off << "~" << len;
+    if (expect) {
+      ASSERT_EQ(out.to_str(), data.substr(off, expect))
+        << obj << " " << off << "~" << len;
+    }
+  }
+
+  void check_unclamped_reads(const std::string& obj, const std::string& data) {
+    // to the end of the last stripe, as a read rounded to whole stripes
+    const uint64_t stripe = k * stripe_unit;
+    const uint64_t stripe_end = (data.size() + stripe - 1) / stripe * stripe;
+    ASSERT_NO_FATAL_FAILURE(check_unclamped_read(obj, data, 0, stripe_end));
+    ASSERT_NO_FATAL_FAILURE(
+      check_unclamped_read(obj, data, data.size() - 1, 4096));
+    // far past the end, and wholly past it
+    ASSERT_NO_FATAL_FAILURE(
+      check_unclamped_read(obj, data, 0, data.size() + 1024 * 1024));
+    ASSERT_NO_FATAL_FAILURE(
+      check_unclamped_read(obj, data, data.size(), 4096));
+    ASSERT_NO_FATAL_FAILURE(
+      check_unclamped_read(obj, data, stripe_end + 4096, 4096));
+  }
+};
+
+TEST_F(TestECReadPastEndUnclamped, Healthy) {
+  for (size_t size : {1ul, 9306ul, 12289ul, 16384ul, 32768ul + 9306ul}) {
+    const std::string obj = "unclamped_" + std::to_string(size);
+    const std::string data = make_data(size);
+    create_and_write_verify(obj, data);
+    ASSERT_NO_FATAL_FAILURE(check_unclamped_reads(obj, data));
+  }
+}
+
+TEST_F(TestECReadPastEndUnclamped, Degraded) {
+  const std::vector<size_t> sizes = {9306, 12289, 32768 + 9306};
+  std::vector<std::string> data;
+  for (size_t size : sizes) {
+    data.push_back(make_data(size));
+    create_and_write_verify("unclamped_degraded_" + std::to_string(size),
+                            data.back());
+  }
+  // shard 0 holds the end of each object: it must be decoded from 1 and 2
+  simulate_multiple_osd_failures({0});
+  for (size_t i = 0; i < sizes.size(); i++) {
+    ASSERT_NO_FATAL_FAILURE(
+      check_unclamped_reads("unclamped_degraded_" + std::to_string(sizes[i]),
+                            data[i]));
+  }
+}

@@ -684,6 +684,44 @@ protected:
     return get_osd_fixture(shard)->store->stat(test_pg->ch, ghoid, &st) == 0;
   }
 
+  // Make the next read of obj fail on the given relative shards of all zones.
+  void inject_read_errors(const std::string& obj_name, const std::vector<int>& shards) {
+    for (int zone = 0; zone < num_zones; ++zone) {
+      for (int shard : shards) {
+        inject_read_error_for_shard(obj_name, zone * (k + m) + shard, -EIO);
+      }
+    }
+  }
+
+  void clear_read_errors() {
+    for (auto& [osd, osd_fixture] : osd_fixtures) {
+      osd_fixture->store->clear_all_read_errors();
+    }
+  }
+
+  // shard and all parity shards: one more than the code can make up for.
+  std::vector<int> with_all_parity(int shard) {
+    std::vector<int> shards{shard};
+    for (int i = 0; i < m; ++i) {
+      shards.push_back(get_shard(k + i));
+    }
+    return shards;
+  }
+
+  // A new interval without a write in between: drops the extent cache, so that
+  // the next partial write has to read, and the ops in flight.
+  void start_new_interval() {
+    mark_osd_down(get_shard(k + m - 1));
+    mark_osd_up(get_shard(k + m - 1));
+    // The next write reuses the version of a dropped one, like PrimaryLogPG.
+    set_next_version(get_primary_test_pg()->get_peering_state()
+                     ->get_info().last_update.version + 1);
+  }
+
+  std::string random_data(size_t size) {
+    return create_random_buffer(size).to_str();
+  }
+
   std::set<shard_id_t> ec_read_shards() {
     std::set<shard_id_t> shards;
     for (auto& [osd, msg] : get_primary_listener()->sent_messages_with_dest) {
@@ -1794,6 +1832,110 @@ TEST_P(TestECFailoverWithPeering, MultiObjectParallelRecoveryCrash) {
   std::cout << "Parallel recovery completed for all objects" << std::endl;
 
   SUCCEED() << "Multi-object parallel recovery completed without crash";
+}
+
+// The tests below make the read that a partial write needs fail on more shards
+// than there are parity shards. The errors are gone right after, so all data
+// can still be read: verify_object() expects the new data only if the write
+// was acknowledged. Depending on k and m the write is a parity delta write
+// (k=4 m=2, k=8 m=3) or a conventional one (k=2 m=1).
+
+// A data shard the write does not touch is lost after the write. It must not
+// be rebuilt from a parity that was computed without the unreadable data.
+TEST_P(TestECFailoverWithPeering, ReadErrorsDuringWriteThenShardLoss) {
+  const std::string obj_name = "test_rmw_read_errors";
+  const size_t object_size = k * stripe_unit;
+  const int lost_shard = get_shard(1);
+  ASSERT_NO_FATAL_FAILURE(
+    create_and_write_verify(obj_name, random_data(object_size)));
+  start_new_interval();
+
+  const std::string new_data = random_data(stripe_unit);
+  inject_read_errors(obj_name, with_all_parity(lost_shard));
+  const int result = write(obj_name, 0, new_data, object_size);
+  clear_read_errors();
+
+  mark_osd_down(lost_shard);
+  ASSERT_NO_FATAL_FAILURE(verify_object(obj_name));
+  ASSERT_EQ(-EINPROGRESS, result);
+
+  mark_osd_up(lost_shard);
+  start_new_interval();
+  ASSERT_NO_FATAL_FAILURE(verify_object(obj_name));
+  write_verify(obj_name, 0, new_data, object_size);
+}
+
+// As above with the data shard already down, so that m read errors are enough,
+// and its good copy comes back after the write.
+TEST_P(TestECFailoverWithPeering, ReadErrorsDuringDegradedWrite) {
+  const std::string obj_name = "test_degraded_rmw_read_errors";
+  const size_t object_size = k * stripe_unit;
+  const int down_shard = get_shard(1);
+  ASSERT_NO_FATAL_FAILURE(
+    create_and_write_verify(obj_name, random_data(object_size)));
+  mark_osd_down(down_shard);
+
+  const std::string new_data = random_data(stripe_unit);
+  inject_read_errors(obj_name, with_all_parity(down_shard));
+  const int result = write(obj_name, 0, new_data, object_size);
+  clear_read_errors();
+  ASSERT_NO_FATAL_FAILURE(verify_object(obj_name));
+  ASSERT_EQ(-EINPROGRESS, result);
+
+  mark_osd_up(down_shard);
+  start_new_interval();
+  ASSERT_NO_FATAL_FAILURE(verify_object(obj_name));
+  write_verify(obj_name, 0, new_data, object_size);
+}
+
+// A write of a part of a page must not replace the rest of the page, which
+// could not be read, with zeros.
+TEST_P(TestECFailoverWithPeering, ReadErrorsDuringUnalignedWrite) {
+  const std::string obj_name = "test_unaligned_rmw_read_errors";
+  const size_t object_size = k * stripe_unit;
+  ASSERT_NO_FATAL_FAILURE(
+    create_and_write_verify(obj_name, random_data(object_size)));
+  start_new_interval();
+
+  const std::string new_data = random_data(1024);
+  inject_read_errors(obj_name, with_all_parity(get_shard(0)));
+  const int result = write(obj_name, 512, new_data, object_size);
+  clear_read_errors();
+  ASSERT_NO_FATAL_FAILURE(verify_object(obj_name));
+  ASSERT_EQ(-EINPROGRESS, result);
+
+  start_new_interval();
+  ASSERT_NO_FATAL_FAILURE(verify_object(obj_name));
+  write_verify(obj_name, 512, new_data, object_size);
+}
+
+// Writes queued behind one whose read failed wait too, on the same object and
+// on others. None is applied, and all succeed when sent again in a new
+// interval.
+TEST_P(TestECFailoverWithPeering, WritesQueuedBehindFailedRead) {
+  const std::string obj_name = "test_rmw_read_errors_queue";
+  const std::string other_name = "test_rmw_read_errors_queue_other";
+  const size_t object_size = k * stripe_unit;
+  for (const auto& name : {obj_name, other_name}) {
+    ASSERT_NO_FATAL_FAILURE(
+      create_and_write_verify(name, random_data(object_size)));
+  }
+  start_new_interval();
+
+  const std::string data0 = random_data(stripe_unit);
+  const std::string data1 = random_data(stripe_unit);
+  inject_read_errors(obj_name, with_all_parity(get_shard(1)));
+  EXPECT_EQ(-EINPROGRESS, write(obj_name, 0, data0, object_size));
+  clear_read_errors();
+  EXPECT_EQ(-EINPROGRESS, write(obj_name, stripe_unit, data1, object_size));
+  EXPECT_EQ(-EINPROGRESS, write(other_name, 0, data0, object_size));
+
+  start_new_interval();
+  ASSERT_NO_FATAL_FAILURE(verify_object(obj_name));
+  ASSERT_NO_FATAL_FAILURE(verify_object(other_name));
+  write_verify(obj_name, 0, data0, object_size);
+  write_verify(obj_name, stripe_unit, data1, object_size);
+  write_verify(other_name, 0, data0, object_size);
 }
 
 /**

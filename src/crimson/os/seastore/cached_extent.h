@@ -26,6 +26,7 @@ struct cache_test_t;
 
 namespace crimson::os::seastore {
 
+class Cache;
 class ExtentCommitter;
 class Transaction;
 class CachedExtent;
@@ -294,7 +295,7 @@ public:
 
   void maybe_sync_copied_lba_key();
   void commit_shadow_demote(Transaction&);
-  void commit_shadow_promote(Transaction&);
+  void commit_shadow_promote(Transaction&, Cache&);
 private:
   // the rewritten extent
   CachedExtent &extent;
@@ -1546,6 +1547,35 @@ public:
   }
 
   virtual void do_on_rewrite(Transaction &t, LogicalCachedExtent &extent) {}
+
+  /**
+   * copy_moved
+   *
+   * Fill this fresh extent with the content of src, which this transaction
+   * moves to the laddr of this extent. Unlike after rewrite(), there is no
+   * prior instance: src is retired, and this extent is not seen by users until
+   * it is looked up, like an extent that was read from the device.
+   */
+  void copy_moved(LogicalCachedExtent &src) {
+    assert(is_initial_pending());
+    assert(!get_prior_instance());
+    assert(src.is_valid());
+    assert(get_type() == src.get_type());
+    assert(get_length() == src.get_length());
+    src.get_bptr().copy_out(0, get_length(), get_bptr().c_str());
+    set_modify_time(src.get_modify_time());
+    seen_by_users = false;
+    on_copy_moved(src);
+  }
+
+  virtual void on_copy_moved(LogicalCachedExtent &src) {}
+
+  /**
+   * on_moved_in_place
+   *
+   * Called when this extent, which is pending in t, got another laddr.
+   */
+  virtual void on_moved_in_place(Transaction &t) {}
 
   bool is_seen_by_users() const {
     return seen_by_users;

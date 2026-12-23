@@ -26,6 +26,7 @@
 #include "messages/MOSDECSubOpWrite.h"
 #include "messages/MOSDECSubOpRead.h"
 #include "common/debug.h"
+#include "common/errno.h"
 #include "crush/CrushWrapper.h"
 #include "ECMsgTypes.h"
 #include "PGLog.h"
@@ -883,7 +884,25 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct(
   }
 
   map<hobject_t, read_request_t> for_read_op;
-  for (auto &&[hoid, to_read]: reads) {
+  for (auto &&[hoid, to_read_asked]: reads) {
+    // As a store read: nothing past the end of the object. The shard reads
+    // and the zero padding for decode stop there (read_mask, zero_mask),
+    // so the pipeline could not return more than this.
+    std::list<ec_align_t> to_read;
+    for (const auto &read: to_read_asked) {
+      if (read.offset < object_size && read.size > 0) {
+        to_read.emplace_back(ec_align_t{
+          read.offset, std::min(read.size, object_size - read.offset),
+          read.flags});
+      }
+    }
+    if (to_read.empty()) {
+      dout(20) << __func__ << ": nothing to read for " << hoid
+               << " below object_size " << object_size << dendl;
+      in_progress_client_reads.back().complete_object(
+        hoid, 0, extent_map(), ECUtil::shard_extent_map_t(&sinfo));
+      continue;
+    }
     ECUtil::shard_extent_set_t want_shard_reads(sinfo.get_k_plus_m());
 #ifndef WITH_CRIMSON
     if (cct->_conf->bluestore_debug_inject_read_err &&
@@ -907,6 +926,10 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct(
     ceph_assert(r == 0);
 
     for_read_op.insert(make_pair(hoid, read_request));
+  }
+  if (for_read_op.empty()) {
+    kick_reads();
+    return;
   }
 
   start_read_op(
@@ -1036,6 +1059,22 @@ void ECCommon::RMWPipeline::start_rmw(OpRef op) {
   extent_cache.execute(op->cache_ops);
 }
 
+/* Too few shards could be read to update the parity of oid. The ops waiting
+ * for the read already have a version, and later ops build on them, so they
+ * cannot be failed, and writing without the data would corrupt the object.
+ * Leave them, and with them every later write of the PG, as if the read were
+ * still in flight: on_change() drops them, and the clients' ops are redone in
+ * the new interval, where the data may be readable.
+ */
+void ECCommon::RMWPipeline::read_failed(const hobject_t &oid, int err) {
+  get_parent()->clog_error() << get_info().pgid
+    << " writes are blocked until the next interval: error "
+    << cpp_strerror(err) << " reading " << oid << " to update its parity";
+  derr << __func__ << " writes are blocked until the next interval: error "
+       << cpp_strerror(err) << " reading " << oid << " to update its parity"
+       << dendl;
+}
+
 void ECCommon::RMWPipeline::cache_ready(Op &op) {
   get_parent()->apply_stats(
     op.hoid,
@@ -1120,11 +1159,24 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
      * As such we must never skip a transaction completely.  Note that if
      * should_send is false, then an empty transaction is sent.
      */
-    if (!next_write_all_shards && should_send && op.skip_transaction(pending_roll_forward, pg_shard.shard, transaction)) {
+    /* Ask even when the op has to go to every shard: skip_transaction() also
+     * keeps the record of which shards must be told to roll forward once the
+     * cache is idle.
+     */
+    const bool skip = should_send &&
+      op.skip_transaction(pending_roll_forward, pg_shard.shard, transaction);
+    if (skip && !next_write_all_shards) {
       // Must be an empty transaction
       ceph_assert(transaction.empty());
       dout(20) << __func__ << " Skipping transaction for shard " << pg_shard.shard << dendl;
       continue;
+    }
+    if (skip && !op.log_entries.empty()) {
+      /* next_write_all_shards: this shard has nothing to write, but it does get
+       * the log entries, so it must be told to roll them forward too. An op
+       * without log entries is the one that tells the shards to do so.
+       */
+      pending_roll_forward.insert(pg_shard.shard);
     }
     if (!should_send || transaction.empty()) {
       dout(20) << __func__ << " Sending empty transaction for shard " << pg_shard.shard << dendl;
@@ -1332,8 +1384,11 @@ void ECCommon::RMWPipeline::on_change2() {
 }
 
 void ECCommon::RMWPipeline::call_write_ordered(std::function<void(void)> &&cb) {
-  next_write_all_shards = true;
-  extent_cache.add_on_write(std::move(cb));
+  extent_cache.add_on_write([this, cb = std::move(cb)] {
+    // Not before: writes already queued would be sent first and use the flag.
+    next_write_all_shards = true;
+    cb();
+  });
 }
 
 ECCommon::RecoveryBackend::RecoveryBackend(
@@ -1578,8 +1633,9 @@ void ECCommon::RecoveryBackend::handle_recovery_read_complete(
 
   if (res.attrs) {
     op.xattrs.swap(*(res.attrs));
-    const auto empty_obc = !op.obc;
+    const auto empty_obc = !op.obc_current;
     maybe_load_obc(op.xattrs, op);
+    op.obc_current = true;
 #ifdef WITH_CRIMSON
     ceph_assert(hoid == op.hoid);
 #endif
@@ -1750,7 +1806,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
        */
       uint64_t available = get_recovery_chunk_size();
       uint64_t read_size = available;
-      if (op.obc) {
+      if (op.obc_current) {
         uint64_t aligned_size = ECUtil::align_next(op.obc->obs.oi.size);
         uint64_t read_to_end = 0;
 
@@ -1775,7 +1831,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
         want.erase(shard);
       }
 
-      if (op.recovery_progress.first && op.obc) {
+      if (op.recovery_progress.first && op.obc_current) {
         op.xattrs = op.obc->attr_cache;
       }
 
@@ -1783,7 +1839,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
 #ifdef WITH_CRIMSON
         op.recovery_progress.first && op.xattrs.count(OI_ATTR) == 0
 #else
-        op.recovery_progress.first && !op.obc
+        op.recovery_progress.first && !op.obc_current
 #endif
       ) ? WantAttrs::Yes : WantAttrs::No;
       const auto want_omap_header = (op.recovery_progress.first && !op.recovery_progress.omap_complete)
@@ -1798,7 +1854,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
       if (want_omap_keys == WantOmapKeys::Yes) {
         ceph_assert(get_parent()->get_pool().supports_omap());
       }
-      const auto chunk_size = op.obc ? op.obc->obs.oi.size : get_recovery_chunk_size();
+      const auto chunk_size = op.obc_current ? op.obc->obs.oi.size : get_recovery_chunk_size();
       read_request_t read_request(
         std::move(want),
         want_attrs,
@@ -1814,7 +1870,12 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
 
       if (r != 0) {
         // we must have lost a recovery source
+#ifndef WITH_CRIMSON
         ceph_assert(!op.recovery_progress.first);
+#else
+        // Nor is it unexpected for the first chunk: crimson looks for the
+        // sources before it waits for a recovery slot and the object lock.
+#endif
         dout(10) << __func__ << ": canceling recovery op for obj " << op.hoid
                  << dendl;
         // in crimson
@@ -1996,9 +2057,14 @@ ECCommon::RecoveryBackend::recover_object(
   op.v = v;
   op.hoid = hoid;
   op.obc = obc;
+  // The classic OSD passes no obc when the primary is missing the object.
+  // crimson always passes the primary's own obc, which then describes an
+  // older version of the object or none at all: the object info, the attrs
+  // and the size must then come from the shards, as without an obc.
+  op.obc_current = obc && !get_parent()->is_missing_object(hoid);
   op.recovery_info.soid = hoid;
   op.recovery_info.version = v;
-  if (obc) {
+  if (op.obc_current) {
     op.recovery_info.size = obc->obs.oi.size;
     op.recovery_info.oi = obc->obs.oi;
   }
@@ -2038,7 +2104,7 @@ ECCommon::RecoveryBackend::recover_object(
   if (!get_parent()->get_pool().supports_omap()) {
     op.recovery_progress.omap_complete = true;
   } else {
-    if (!obc) {
+    if (!op.obc_current) {
       op.recovery_progress.omap_complete = false;
     } else {
       op.recovery_progress.omap_complete = !(

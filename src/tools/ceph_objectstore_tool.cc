@@ -4075,10 +4075,17 @@ int main(int argc, char **argv)
   bufferlist bl;
   auto ch = fs->open_collection(coll_t::meta());
   std::unique_ptr<OSDSuperblock> superblock;
+  ghobject_t superblock_oid = OSD_SUPERBLOCK_GOBJECT;
   if (!no_superblock) {
     superblock.reset(new OSDSuperblock);
     bufferlist::const_iterator p;
-    ret = fs->read(ch, OSD_SUPERBLOCK_GOBJECT, 0, 0, bl);
+    ret = fs->read(ch, superblock_oid, 0, 0, bl);
+    if (ret == -ENOENT) {
+      // a crimson OSD keeps it in the head of the object
+      superblock_oid = ghobject_t(hobject_t(
+	sobject_t(object_t("osd_superblock"), CEPH_NOSNAP)));
+      ret = fs->read(ch, superblock_oid, 0, 0, bl);
+    }
     if (ret < 0) {
       cerr << "Failure to read OSD superblock: " << cpp_strerror(ret) << std::endl;
       goto out;
@@ -4339,10 +4346,10 @@ int main(int argc, char **argv)
     } else {
       // OSD::write_superblock
       ObjectStore::Transaction t;
-      t.write(coll_t::meta(), OSD_SUPERBLOCK_GOBJECT, 0, bl.length(), bl);
+      t.write(coll_t::meta(), superblock_oid, 0, bl.length(), bl);
       std::map<std::string, ceph::buffer::list> attrs;
       attrs.emplace(OSD_SUPERBLOCK_OMAP_KEY, bl);
-      t.omap_setkeys(coll_t::meta(), OSD_SUPERBLOCK_GOBJECT, attrs);
+      t.omap_setkeys(coll_t::meta(), superblock_oid, attrs);
       auto ch = fs.get()->open_collection(coll_t::meta());
       ret = fs.get()->queue_transaction(ch, std::move(t));
       if (ret < 0) {

@@ -508,6 +508,9 @@ Pool migration is experimental: ``poolmigration`` must be listed in the
 ``enable_experimental_unrecoverable_data_corrupting_features`` option before
 a pool can be migrated.
 
+Crimson OSDs do not support pool migration. The command fails if the pool is a
+crimson pool, or if the new pool would be one.
+
 .. _pool_migration_clients:
 
 Every client must be able to follow a pool migration. Clients of earlier

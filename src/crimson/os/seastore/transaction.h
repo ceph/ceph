@@ -413,6 +413,12 @@ public:
   void post_stable_extent_paddr_mod(
     read_set_item_t<Transaction> &item,
     bool retired) {
+    // An extent that was read at the new paddr isn't there any more, for
+    // example the shadow of an extent that is demoted.
+    auto it = read_set.find(item.ref->get_paddr(), extent_cmp_t{});
+    if (it != read_set.end() && &*it != &item) {
+      read_set.erase(it);
+    }
     read_set.insert(item);
     if (retired) {
       retired_set.emplace(item.ref, *this);
@@ -437,26 +443,50 @@ public:
     for (auto i : exts) {
       auto &mextent = *i;
       write_set.erase(mextent);
-      extent_len_t off = 0;
-      if (old_paddr.is_absolute_segmented()) {
-        assert(mextent.get_paddr().as_seg_paddr().get_segment_id() ==
-          old_paddr.as_seg_paddr().get_segment_id());
-        assert(mextent.get_paddr().as_seg_paddr().get_segment_off() >=
-          old_paddr.as_seg_paddr().get_segment_off());
-        assert(mextent.get_paddr().as_seg_paddr().get_segment_off()
-                + mextent.get_length() <=
-          old_paddr.as_seg_paddr().get_segment_off() + len);
-        off = mextent.get_paddr().as_seg_paddr().get_segment_off() -
-          old_paddr.as_seg_paddr().get_segment_off();
-      } else {
-        assert(mextent.get_paddr().is_absolute_random_block());
-        off = mextent.get_paddr().as_blk_paddr().get_device_off() -
-          old_paddr.as_blk_paddr().get_device_off();
-      }
+      auto off = get_remapped_offset(mextent, old_paddr, len);
       mextent.set_paddr(new_paddr + off);
       write_set.insert(mextent);
     }
   }
+  // The offset of mextent in the stable extent at paddr~len that it was made
+  // from
+  static extent_len_t get_remapped_offset(
+    const CachedExtent &mextent,
+    const paddr_t &paddr,
+    [[maybe_unused]] extent_len_t len) {
+    if (paddr.is_absolute_segmented()) {
+      assert(mextent.get_paddr().as_seg_paddr().get_segment_id() ==
+        paddr.as_seg_paddr().get_segment_id());
+      assert(mextent.get_paddr().as_seg_paddr().get_segment_off() >=
+        paddr.as_seg_paddr().get_segment_off());
+      assert(mextent.get_paddr().as_seg_paddr().get_segment_off()
+              + mextent.get_length() <=
+        paddr.as_seg_paddr().get_segment_off() + len);
+      return mextent.get_paddr().as_seg_paddr().get_segment_off() -
+        paddr.as_seg_paddr().get_segment_off();
+    } else {
+      assert(mextent.get_paddr().is_absolute_random_block());
+      return mextent.get_paddr().as_blk_paddr().get_device_off() -
+        paddr.as_blk_paddr().get_device_off();
+    }
+  }
+  // Calls f for each extent that this transaction has made from the stable
+  // extent at paddr~len, which it has retired, without writing the data again.
+  template <typename F>
+  void for_each_remapped_extent(
+    const paddr_t &paddr, extent_len_t len, F &&f) {
+    for (auto [bottom, top] = write_set.get_overlap(paddr, len);
+         bottom != top;
+         bottom++) {
+      auto &extent = *bottom;
+      if (!extent.is_initial_pending()) {
+        std::invoke(f, extent);
+      }
+    }
+  }
+  // The space of the shadow belongs to the demoted extent now. The extents
+  // that this transaction has made from the shadow must not be committed, they
+  // are at the same paddr as the ones made from the demoted extent.
   void remove_shadow_from_write_set(
     const paddr_t &shadow_paddr, extent_len_t len) {
     std::vector<CachedExtent*> exts;
@@ -471,7 +501,9 @@ public:
       assert(mextent.is_shadow_extent() && mextent.is_exist_clean());
       exts.emplace_back(&mextent);
     }
-    for (auto i :exts) {
+    for (auto i : exts) {
+      existing_block_stats.dec(CachedExtentRef(i));
+      i->set_invalid(*this);
       write_set.erase(*i);
     }
   }
@@ -629,6 +661,7 @@ public:
     get_handle().exit();
     views.clear();
     copied_lba_keys.clear();
+    copied_lba_key_sources.clear();
     update_copied_lba_key = nullptr;
     touched_prefix.clear();
   }
@@ -766,7 +799,7 @@ public:
   bool force_rewrite_conflict = false;
 
   struct lmapping_t {
-    laddr_t dest = L_ADDR_NULL;
+    laddr_t laddr = L_ADDR_NULL;
     extent_len_t len = 0;
   };
   using update_copied_lba_key_func_t =
@@ -777,24 +810,47 @@ public:
     laddr_t dest,
     extent_len_t len,
     update_copied_lba_key_func_t &&func) {
-    copied_lba_keys.emplace(src, lmapping_t{dest, len});
+    // If this transaction moves a mapping again, src is a copy itself. Other
+    // transactions only know the laddr that the first copy was made from.
+    auto stable_src = src;
+    auto it = copied_lba_key_sources.upper_bound(src);
+    if (it != copied_lba_key_sources.begin()) {
+      --it;
+      const auto &[copy, source] = *it;
+      if (src < copy + source.len) {
+        // the copy may have been split since then
+        auto off = src.get_byte_distance<extent_len_t>(copy);
+        stable_src = (source.laddr + off).checked_to_laddr();
+      }
+    }
+    copied_lba_keys.emplace(stable_src, lmapping_t{dest, len});
+    copied_lba_key_sources.insert_or_assign(dest, lmapping_t{stable_src, len});
     if (!update_copied_lba_key) {
       update_copied_lba_key = std::move(func);
     }
   }
+  // the stable extent at laddr was rewritten to paddr
   void maybe_sync_copied_lba_key(
-    laddr_t laddr, paddr_t paddr, std::optional<paddr_t> shadow) {
+    laddr_t laddr,
+    extent_len_t len,
+    paddr_t paddr,
+    std::optional<paddr_t> shadow) {
     if (likely(copied_lba_keys.empty())) {
       return;
     }
     assert(update_copied_lba_key);
-    auto it = copied_lba_keys.find(laddr);
-    if (it == copied_lba_keys.end()) {
-      return;
+    // the extent may have been split before its pieces were moved
+    for (auto it = copied_lba_keys.lower_bound(laddr);
+         it != copied_lba_keys.end() && it->first < laddr + len;
+         ++it) {
+      auto off = it->first.get_byte_distance<extent_len_t>(laddr);
+      auto copy_shadow = shadow;
+      if (copy_shadow && *copy_shadow != P_ADDR_NULL) {
+        copy_shadow = *copy_shadow + off;
+      }
+      update_copied_lba_key(
+        it->second.laddr, paddr + off, it->second.len, copy_shadow);
     }
-    laddr_t key = it->second.dest;
-    extent_len_t len = it->second.len;
-    update_copied_lba_key(key, paddr, len, shadow);
   }
   RootBlockRef peek_root() {
     return root;
@@ -1082,7 +1138,11 @@ private:
 
   cache_hint_t cache_hint = CACHE_HINT_TOUCH;
 
-  std::map<laddr_t, lmapping_t> copied_lba_keys;
+  // stable laddr -> each place that this transaction copied the mapping to,
+  // also those that it left again
+  std::multimap<laddr_t, lmapping_t> copied_lba_keys;
+  // the reverse: laddr of a copy -> stable laddr
+  std::map<laddr_t, lmapping_t> copied_lba_key_sources;
   update_copied_lba_key_func_t update_copied_lba_key;
 };
 using TransactionRef = Transaction::Ref;
@@ -1112,7 +1172,17 @@ inline TransactionRef make_test_transaction() {
  *  To be expanded to:
  *  - user (txn_manager) transactions that mutate LBA nodes
  *  - Onode/Omap nodes
+ *
+ * Without ext_type, for the hooks of the extents: whether the prior extents
+ * of all types but ROOT stay in the cache, with their parents and children.
+ * If not, the new extents must take over these links.
  */
+constexpr bool should_use_no_conflict_publish(const Transaction &t) {
+  // TODO: Extend this as support grows (e.g. Onode/OMAP nodes).
+  //       is_user_transaction(txn_type) && is_lba_node(ext_type)
+
+  return !t.force_rewrite_conflict && is_rewrite_transaction(t.get_src());
+}
 constexpr bool should_use_no_conflict_publish(const Transaction &t,
                                               extent_types_t ext_type) {
   // keep classic handling for ROOT
@@ -1120,10 +1190,7 @@ constexpr bool should_use_no_conflict_publish(const Transaction &t,
     return false;
   }
 
-  // TODO: Extend this as support grows (e.g. Onode/OMAP nodes).
-  //       is_user_transaction(txn_type) && is_lba_node(ext_type)
-
-  return !t.force_rewrite_conflict && is_rewrite_transaction(t.get_src());
+  return should_use_no_conflict_publish(t);
 }
 
 }

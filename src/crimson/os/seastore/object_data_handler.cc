@@ -1223,8 +1223,8 @@ ObjectDataHandler::read_edge_for_clone_range(
   auto end = base + offset + len;
   auto aligned_offset = begin.get_aligned_laddr(block_size);
   auto aligned_end = end.get_aligned_laddr(block_size);
-  if (aligned_offset == aligned_end) {
-    // the cloned range is strictly within the same block, read the
+  if (end.get_roundup_laddr(block_size) == aligned_offset + block_size) {
+    // the cloned range is a part of a single block, read the
     // data from src and put it in data.bl. The clone range is effectively
     // turned into an overwrite
     return ctx.tm.get_containing_pin(ctx.t, aligned_offset
@@ -1286,6 +1286,40 @@ ObjectDataHandler::read_edge_for_clone_range(
   );
 }
 
+// read the range offset~len of the object whose reserved region starts at
+// base, holes are read as zeros
+ObjectDataHandler::read_iertr::future<bufferlist> read_range(
+  ObjectDataHandler::context_t ctx,
+  laddr_t base,
+  extent_len_t offset,
+  extent_len_t len)
+{
+  LOG_PREFIX(ObjectDataHandler::read_range);
+  DEBUGT("base={}, 0x{:x}~0x{:x}", ctx.t, base, offset, len);
+  auto block_size = ctx.tm.get_block_size();
+  laddr_offset_t current = base + offset;
+  laddr_offset_t end = current + len;
+  auto aligned_begin = current.get_aligned_laddr(block_size);
+  auto aligned_len = end.get_roundup_laddr(block_size
+    ).get_byte_distance<extent_len_t>(aligned_begin);
+  auto pins = co_await ctx.tm.get_pins(ctx.t, aligned_begin, aligned_len);
+  bufferlist ret;
+  for (auto &pin : pins) {
+    laddr_offset_t pin_end = pin.get_key() + pin.get_length();
+    auto read_end = std::min(pin_end, end);
+    auto bl = co_await read_mapping(
+      ctx, pin,
+      current.get_byte_distance<extent_len_t>(pin.get_key()),
+      read_end.get_byte_distance<extent_len_t>(current),
+      false);
+    ceph_assert(bl.has_value());
+    ret.append(*bl);
+    current = read_end;
+  }
+  ceph_assert(ret.length() == len);
+  co_return ret;
+}
+
 ObjectDataHandler::clone_ret ObjectDataHandler::clone_range(
   context_t ctx,
   extent_len_t srcoff,
@@ -1301,6 +1335,7 @@ ObjectDataHandler::clone_ret ObjectDataHandler::clone_range(
     srcoff, len);
   // doesn't support inconsistent range clone yet
   ceph_assert(srcoff == destoff);
+  ceph_assert(len > 0);
   return with_objects_data(
     ctx,
     [ctx, this, srcoff, len](auto &object_data, auto &d_object_data)
@@ -1310,14 +1345,33 @@ ObjectDataHandler::clone_ret ObjectDataHandler::clone_range(
     auto dest_mapping = co_await prepare_data_reservation(
       ctx, *ctx.d_onode, d_object_data, object_data.get_reserved_data_len());
     if (!dest_mapping) {
-      auto d_base = d_object_data.get_reserved_data_base();
-      auto laddr = (d_base + srcoff).get_aligned_laddr(
+      laddr_t d_base = d_object_data.get_reserved_data_base();
+      laddr_offset_t d_begin = d_base + srcoff;
+      laddr_offset_t d_end = d_begin + len;
+      auto d_aligned_begin = d_begin.get_aligned_laddr(
 	ctx.tm.get_block_size());
-      dest_mapping = co_await ctx.tm.get_containing_pin(ctx.t, laddr
-      ).handle_error_interruptible(
-	clone_iertr::pass_further{},
-	crimson::ct_error::assert_all("unexpected enoent")
-      );
+      auto d_aligned_end = d_end.get_roundup_laddr(
+	ctx.tm.get_block_size());
+      auto dest_pins = co_await ctx.tm.get_pins(
+	ctx.t, d_aligned_begin,
+	d_aligned_end.template get_byte_distance<
+	  extent_len_t>(d_aligned_begin));
+      ceph_assert(!dest_pins.empty());
+      const LBAMapping &left = dest_pins.front();
+      const LBAMapping &right = dest_pins.back();
+      if ((left.is_real() && left.is_pending()) ||
+	  (right.is_real() && right.is_pending())) {
+	// An extent that this transaction has written can't be remapped,
+	// its overlapped part is overwritten in place instead. That
+	// needs the bytes of the source.
+	auto bl = co_await read_range(
+	  ctx, object_data.get_reserved_data_base(), srcoff, len);
+	co_await overwrite(
+	  ctx, d_base, srcoff, len,
+	  std::move(bl), std::move(dest_pins.front()));
+	co_return;
+      }
+      dest_mapping = std::move(dest_pins.front());
     }
     // For unaligned range cloning, we need to read data.head_padding
     // and data.tail_padding from the src range, and later write into
@@ -1725,19 +1779,35 @@ ObjectDataHandler::truncate_ret ObjectDataHandler::truncate(
 ObjectDataHandler::clear_ret ObjectDataHandler::clear(
   context_t ctx)
 {
+  LOG_PREFIX(ObjectDataHandler::clear);
   return with_object_data(
     ctx,
-    [this, ctx](auto &object_data) {
-      LOG_PREFIX(ObjectDataHandler::clear);
-      DEBUGT("clearing: {}~{}",
-	     ctx.t,
-	     object_data.get_reserved_data_base(),
-	     object_data.get_reserved_data_len());
-      if (object_data.is_null()) {
-	return clear_iertr::now();
-      }
-      return trim_data_reservation(ctx, object_data, 0);
-    });
+    [FNAME, ctx](auto &object_data) -> clear_ret
+  {
+    DEBUGT("clearing: {}~{}",
+      ctx.t,
+      object_data.get_reserved_data_base(),
+      object_data.get_reserved_data_len());
+    if (object_data.is_null()) {
+      co_return;
+    }
+    // Unlike a truncate to zero, this must not leave a reserved region
+    // behind: no onode refers to it once the object is removed.
+    auto base = object_data.get_reserved_data_base();
+    auto len = object_data.get_reserved_data_len();
+    auto mapping = co_await ctx.tm.get_pin(ctx.t, base
+    ).handle_error_interruptible(
+      clear_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected enoent")
+    );
+    co_await ctx.tm.remove_mappings_in_range(
+      ctx.t, base, len, std::move(mapping), {true, false}
+    ).handle_error_interruptible(
+      clear_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected enoent")
+    ).discard_result();
+    object_data.clear();
+  });
 }
 
 ObjectDataHandler::clone_ret
@@ -1848,23 +1918,23 @@ ObjectDataHandler::clone_ret ObjectDataHandler::clone(
 ObjectDataHandler::rename_ret
 ObjectDataHandler::rename(context_t ctx)
 {
-  bool move_indirect = true;
-  if (!ctx.onode.get_hobj().is_temp()) {
-    // we are moving an object in a logical pool
-    // to another object, we should copy the content
-    // of indirect mappings to the new location
-    // instead of moving indirect mappings directly
-    move_indirect = false;
-  }
   return with_objects_data(
     ctx,
-    [ctx, this, move_indirect](object_data_t &src, object_data_t &dst)
+    [ctx, this](object_data_t &src, object_data_t &dst)
     -> rename_ret {
     ceph_assert(!src.is_null());
     ceph_assert(dst.is_null());
     auto dst_mapping = co_await prepare_data_reservation(
       ctx, *ctx.d_onode, dst, src.get_reserved_data_len());
     assert(dst_mapping);
+    // An indirect mapping names another clone of its own object. If
+    // we are moving an object in a logical pool to another object, we
+    // should copy the content of indirect mappings to the new location
+    // instead of moving indirect mappings directly. An object and its
+    // clones and rollback objects have the same object prefix.
+    bool move_indirect = ctx.onode.get_hobj().is_temp() ||
+      src.get_reserved_data_base().get_object_prefix() ==
+      dst.get_reserved_data_base().get_object_prefix();
     auto src_mapping = co_await ctx.tm.get_pin(
       ctx.t, src.get_reserved_data_base()
     ).handle_error_interruptible(

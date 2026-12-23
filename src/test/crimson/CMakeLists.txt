@@ -136,6 +136,25 @@ target_link_libraries(
   unittest-seastar-errorator-abort
   crimson::gtest)
 
+add_executable(unittest-crimson-cyan-store
+  test_cyan_store.cc)
+target_link_libraries(
+  unittest-crimson-cyan-store
+  crimson-cyanstore
+  crimson-os
+  crimson-common
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-cyan-store
+  --memory 256M --smp 1)
+
+add_executable(unittest-crimson-send-in-order
+  test_send_in_order.cc)
+target_link_libraries(
+  unittest-crimson-send-in-order
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-send-in-order
+  --memory 256M --smp 1)
+
 add_executable(unittest-crimson-coroutine
   test_crimson_coroutine.cc)
 target_link_libraries(
@@ -147,11 +166,7 @@ add_ceph_unittest(unittest-crimson-coroutine
 add_executable(unittest-crimson-scrub
   test_crimson_scrub.cc
   ${PROJECT_SOURCE_DIR}/src/crimson/osd/scrub/scrub_validator.cc
-  # scrub_validator.cc references ECLegacy::ECUtilL::get_hinfo_key() from its
-  # (currently unreachable) EC branches; those are defined out of line, so the
-  # test has to compile them in.  Dropping them only links with compilers that
-  # fold the "if (policy.is_ec())" branch away.
-  ${PROJECT_SOURCE_DIR}/src/osd/ECUtilL.cc
+  # for ECUtil::stripe_info_t
   ${PROJECT_SOURCE_DIR}/src/osd/ECUtil.cc)
 target_link_libraries(
   unittest-crimson-scrub
@@ -159,6 +174,18 @@ target_link_libraries(
   crimson-common
   crimson::gtest)
 add_ceph_unittest(unittest-crimson-scrub
+  --memory 256M --smp 1)
+
+add_executable(unittest-crimson-ec-read-reply
+  test_ec_read_reply.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/ECReadReply.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/ECUtil.cc)
+target_link_libraries(
+  unittest-crimson-ec-read-reply
+  crimson
+  crimson-common
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-ec-read-reply
   --memory 256M --smp 1)
 
 add_executable(unittest-crimson-watch-notify

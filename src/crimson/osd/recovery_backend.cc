@@ -1,7 +1,10 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <utility>
+
 #include <fmt/format.h>
+#include <seastar/core/when_all.hh>
 
 #include "crimson/common/coroutine.h"
 #include "crimson/common/exception.h"
@@ -48,6 +51,28 @@ void RecoveryBackend::clear_temp_obj(const hobject_t &oid)
   backend->clear_temp_obj(oid);
 }
 
+void RecoveryBackend::check_recovery_sources(const OSDMapRef& newmap)
+{
+  LOG_PREFIX(RecoveryBackend::check_recovery_sources);
+  for (auto& [soid, waiter] : recovering) {
+    if (!waiter->is_pulling() ||
+	!waiter->pull_info ||
+	!newmap->is_down(waiter->pull_info->from.osd)) {
+      continue;
+    }
+    if (waiter->pull_info->applying) {
+      // whoever applies the answer repeats the pull if there is more to come
+      DEBUGDPP("osd {} is down, its answer for {} is being applied",
+	       pg, waiter->pull_info->from.osd, soid);
+      waiter->pull_info->source_lost = true;
+      continue;
+    }
+    DEBUGDPP("repeating pulling for {}, due to osd {} down",
+	     pg, waiter->pull_info->soid, waiter->pull_info->from.osd);
+    waiter->repeat_pull();
+  }
+}
+
 void RecoveryBackend::clean_up(ceph::os::Transaction& t,
 			       interrupt_cause_t why)
 {
@@ -69,6 +94,14 @@ void RecoveryBackend::clean_up(ceph::os::Transaction& t,
     recovery_waiter->interrupt(why);
   }
   recovering.clear();
+  drop_recovery_ops();
+
+  // Client requests wait for these. Each is started again in the new
+  // interval, and what waits here is the instance of the old one.
+  for (auto& [soid, promise] : std::exchange(unfound, {})) {
+    promise.set_exception(
+      crimson::common::actingset_changed(pg.is_primary()));
+  }
 }
 
 void RecoveryBackend::WaitForObjectRecovery::interrupt(interrupt_cause_t why) {
@@ -215,24 +248,119 @@ RecoveryBackend::handle_backfill_remove(
   DEBUGDPP("m.ls={}", pg, m.ls);
   assert(m.get_type() == MSG_OSD_PG_BACKFILL_REMOVE);
 
-  ObjectStore::Transaction t;
+  std::vector<seastar::future<>> commits;
   for ([[maybe_unused]] const auto& [soid, ver] : m.ls) {
     // TODO: the reserved space management. PG::try_reserve_recovery_space().
-    co_await interruptor::async([this, soid=soid, &t] {
+    // Submit each removal before the snap mapper reads for the next one: its
+    // cache has changed, and an interval change writes that to the store.
+    auto [committed] = co_await interruptor::async([FNAME, this, soid=soid] {
+      ceph::os::Transaction t;
       pg.remove_maybe_snapmapped_object(t, soid);
+      DEBUGDPP("submitting transaction for {}", pg, soid);
+      return std::make_tuple(
+	crimson::os::with_store_do_transaction(
+	  shard_services.get_store(pg.get_store_index()),
+	  pg.get_collection_ref(), std::move(t)));
     });
+    commits.push_back(std::move(committed));
   }
-  DEBUGDPP("submitting transaction", pg);
   co_await interruptor::make_interruptible(
-    crimson::os::with_store_do_transaction(
-      shard_services.get_store(pg.get_store_index()),
-      pg.get_collection_ref(), std::move(t)).or_terminate());
+    seastar::when_all_succeed(
+      commits.begin(), commits.end()).or_terminate());
+}
+
+std::optional<eversion_t>
+RecoveryBackend::get_known_version(const hobject_t& soid) const
+{
+  const auto& peering_state = pg.get_peering_state();
+  if (eversion_t need;
+      peering_state.get_missing_loc().needs_recovery(soid, &need)) {
+    return need;
+  }
+  const auto& log = peering_state.get_pg_log().get_log();
+  if (log.logged_object(soid)) {
+    if (const auto* entry = log.objects.at(soid); !entry->is_delete()) {
+      return entry->version;
+    }
+    return std::nullopt;
+  }
+  // missing_loc does not have the objects that only backfill recovers
+  for (const auto& shard : pg.get_acting_recovery_backfill()) {
+    const auto missing = pg.get_shard_missing().find(shard);
+    if (pg_missing_item item;
+        missing != pg.get_shard_missing().end() &&
+        missing->second.is_missing(soid, &item)) {
+      return item.need;
+    }
+  }
+  return std::nullopt;
+}
+
+void RecoveryBackend::on_load_failure(
+  const hobject_t& soid,
+  eversion_t need)
+{
+  hobject_t bad = soid;
+  if (soid.is_snap()) {
+    // The head is loaded before the clone, and only if that works the clone.
+    // The recovery of another clone may have been here before us.
+    const auto head = pg.obc_registry.maybe_get_cached_obc(soid.get_head());
+    if (!head || !head->is_loaded() ||
+        pg.is_missing_object(soid.get_head())) {
+      bad = soid.get_head();
+      // If neither the log nor a missing set knows it, the version of the
+      // clone does: it is older, and any copy of the head will be accepted.
+      need = get_known_version(bad).value_or(need);
+    }
+  }
+  // From now on the primary has no copy of the object. Without this the obc
+  // would fail for the rest of the interval. Client requests can wait for its
+  // lock: they check for missing objects again when they have it.
+  if (auto obc = pg.obc_registry.get_cached_obc(bad).first; !obc->is_loaded()) {
+    obc->set_does_not_exist();
+  }
+  if (!pg.is_missing_object(bad)) {
+    pg.get_peering_state().force_object_missing(
+      pg.get_pg_whoami(), bad, need);
+  }
+  pg.get_recovery_handler()->abandon_recovery(soid);
+}
+
+RecoveryBackend::interruptible_future<RecoveryBackend::listed_object_t>
+RecoveryBackend::read_listed_object(hobject_t soid)
+{
+  LOG_PREFIX(RecoveryBackend::read_listed_object);
+  listed_object_t ret;
+  auto bl = co_await interruptor::make_interruptible(
+    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::get_attr>(
+      store,
+      coll,
+      ghobject_t{soid, ghobject_t::NO_GEN, pg.get_pg_whoami().shard},
+      OI_ATTR,
+      0
+    ).handle_error(
+      crimson::ct_error::enoent::handle([&ret](auto) {
+	ret.exists = false;
+	return ceph::bufferlist{};
+      }),
+      crimson::ct_error::enodata::handle([](auto) {
+	return ceph::bufferlist{};
+      })
+    ));
+  if (ret.exists) {
+    try {
+      ret.oi.emplace(bl);
+    } catch (const ceph::buffer::error& e) {
+      ERRORDPP("cannot decode the object info of {}: {}", pg, soid, e.what());
+    }
+  }
+  co_return ret;
 }
 
 RecoveryBackend::interruptible_future<PrimaryBackfillInterval>
 RecoveryBackend::scan_for_backfill_primary(
   const hobject_t start,
-  [[maybe_unused]] const std::int64_t min,
+  const std::int64_t min,
   const std::int64_t max,
   const std::set<pg_shard_t> &backfill_targets)
 {
@@ -240,62 +368,79 @@ RecoveryBackend::scan_for_backfill_primary(
   DEBUGDPP("starting from {}", pg, start);
   auto version_map = seastar::make_lw_shared<std::multimap<hobject_t,
 		       std::pair<shard_id_t,eversion_t>>>();
-  auto&& [objects, next] = co_await backend->list_objects(start, max);
+  auto&& [objects, next] = co_await backend->list_objects(
+    start, hobject_t::get_max(), min, max);
   co_await interruptor::parallel_for_each(objects,
     seastar::coroutine::lambda([FNAME, this, version_map, backfill_targets]
     (const hobject_t& object) -> interruptible_future<> {
     DEBUGDPP("querying obj:{}", pg, object);
-    auto obc_manager = pg.obc_loader.get_obc_manager(
-      object, /* resolve_clone = */ false);
-
-    auto found = co_await pg.obc_loader.load_and_lock(
-      obc_manager, RWState::RWREAD
-    ).si_then([] {
-      return true;
-    }).handle_error_interruptible(
-      crimson::ct_error::enoent::handle([](auto) {
-	return false;
-      }),
-      crimson::ct_error::assert_all("{} {} error when loading obc",
-                                        std::cref(pg), FNAME)
-    );
-    if (!found) {
-      // if the object does not exist here, it must have been removed
-      // between the collection_list_partial and here.  This can happen
-      // for the first item in the range, which is usually last_backfill.
-      co_return;
+    eversion_t version;
+    std::map<shard_id_t, eversion_t> shard_versions;
+    if (pg_missing_item missing;
+	pg.get_local_missing().is_missing(object, &missing)) {
+      // What the primary has cannot be used, but the object exists. Report the
+      // version that it is going to be recovered to.
+      if (missing.is_delete()) {
+	co_return;
+      }
+      version = missing.need;
+    } else {
+      // Read the store and nothing else, as the scan of a replica does. A
+      // write that is not there yet is not lost: the state machine goes
+      // through the log entries that are newer than the start of the scan.
+      auto found = co_await read_listed_object(object);
+      if (!found.exists) {
+	// if the object does not exist here, it must have been removed
+	// between the collection_list_partial and here.  This can happen
+	// for the first item in the range, which is usually last_backfill.
+	co_return;
+      }
+      if (found.oi) {
+	version = found.oi->version;
+	shard_versions = std::move(found.oi->shard_versions);
+      } else {
+	// Leaving the object out would remove it from the targets. The push
+	// finds that the primary cannot load it, and has it repaired.
+	version = get_known_version(object).value_or(eversion_t{});
+      }
     }
 
-    if (obc_manager.get_obc()->obs.exists) {
-      auto version = obc_manager.get_obc()->obs.oi.version;
-      auto shard_versions = obc_manager.get_obc()->obs.oi.shard_versions;
-      if (shard_versions.empty()) {
-	version_map->emplace(object, std::make_pair(shard_id_t::NO_SHARD,
-						    version));
-      } else {
-	bool added_default = false;
-	for (auto & shard: backfill_targets) {
-	  if (shard_versions.contains(shard.shard)) {
-	    auto shard_version = shard_versions.at(shard.shard);
-	    version_map->emplace(object, std::make_pair(shard.shard,
-							shard_version));
-	  } else if (!added_default) {
-	    version_map->emplace(object, std::make_pair(shard_id_t::NO_SHARD,
-							version));
-	    added_default = true;
-	  }
+    if (shard_versions.empty()) {
+      version_map->emplace(object, std::make_pair(shard_id_t::NO_SHARD,
+						  version));
+    } else {
+      bool added_default = false;
+      for (auto & shard: backfill_targets) {
+	// backfill_targets and version_map are keyed by absolute shard id,
+	// but shard_versions holds relative ids (as in classic
+	// PrimaryLogPG::scan_range_primary()).
+	const shard_id_t rel_shard =
+	  pg.get_pool().get_relative_shard(shard.shard);
+	if (shard_versions.contains(rel_shard)) {
+	  auto shard_version = shard_versions.at(rel_shard);
+	  version_map->emplace(object, std::make_pair(shard.shard,
+						      shard_version));
+	} else if (!added_default) {
+	  version_map->emplace(object, std::make_pair(shard_id_t::NO_SHARD,
+						      version));
+	  added_default = true;
 	}
       }
-      DEBUGDPP("found: {}  {}", pg,
-               object, version);
-      co_return;
-    } else {
-      // if the object does not exist here, it must have been removed
-      // between the collection_list_partial and here.  This can happen
-      // for the first item in the range, which is usually last_backfill.
-      co_return;
     }
+    DEBUGDPP("found: {}  {}", pg, object, version);
   }));
+  // The store does not list an object of which nothing is left here.
+  const auto& local_missing = pg.get_local_missing().get_items();
+  for (auto it = local_missing.lower_bound(start);
+       it != local_missing.end() && it->first < next;
+       ++it) {
+    if (const auto& [soid, item] = *it;
+	!item.is_delete() && !version_map->contains(soid)) {
+      DEBUGDPP("missing here: {}  {}", pg, soid, item.need);
+      version_map->emplace(soid, std::make_pair(shard_id_t::NO_SHARD,
+						item.need));
+    }
+  }
   PrimaryBackfillInterval bi;
   bi.begin = std::move(start);
   bi.end = std::move(next);
@@ -309,51 +454,35 @@ RecoveryBackend::scan_for_backfill_primary(
 RecoveryBackend::interruptible_future<ReplicaBackfillInterval>
 RecoveryBackend::scan_for_backfill_replica(
   const hobject_t start,
-  [[maybe_unused]] const std::int64_t min,
+  const std::int64_t min,
   const std::int64_t max)
 {
   LOG_PREFIX(RecoveryBackend::scan_for_backfill_replica);
   DEBUGDPP("starting from {}", pg, start);
   auto version_map = seastar::make_lw_shared<std::map<hobject_t,
 						      eversion_t>>();
-  auto&& [objects, next] = co_await backend->list_objects(start, max);
+  auto&& [objects, next] = co_await backend->list_objects(
+    start, hobject_t::get_max(), min, max);
   co_await interruptor::parallel_for_each(objects,
     seastar::coroutine::lambda([FNAME, this, version_map]
     (const hobject_t& object) -> interruptible_future<> {
     DEBUGDPP("querying obj:{}", pg, object);
-    auto obc_manager = pg.obc_loader.get_obc_manager(
-      object, /* resolve_clone = */ false);
-
-    auto found = co_await pg.obc_loader.load_and_lock(
-      obc_manager, RWState::RWREAD
-    ).si_then([] {
-      return true;
-    }).handle_error_interruptible(
-      crimson::ct_error::enoent::handle([](auto) {
-	return false;
-      }),
-      crimson::ct_error::assert_all("{} {} error when loading obc",
-                                        std::cref(pg), FNAME)
-    );
-    if (!found) {
+    // Only the version is needed, and a non-primary shard of an EC pool
+    // has nothing but OI_ATTR on its head objects: no obc can be loaded
+    // from that.
+    const auto found = co_await read_listed_object(object);
+    if (!found.exists) {
       // if the object does not exist here, it must have been removed
       // between the collection_list_partial and here.  This can happen
       // for the first item in the range, which is usually last_backfill.
       co_return;
     }
 
-    if (obc_manager.get_obc()->obs.exists) {
-      auto version = obc_manager.get_obc()->obs.oi.version;
-      version_map->emplace(object, version);
-      DEBUGDPP("found: {}  {}", pg,
-               object, version);
-      co_return;
-    } else {
-      // if the object does not exist here, it must have been removed
-      // between the collection_list_partial and here.  This can happen
-      // for the first item in the range, which is usually last_backfill.
-      co_return;
-    }
+    // An object whose info is not readable is reported with version 0, so
+    // that the primary replaces or removes it.
+    const eversion_t version = found.oi ? found.oi->version : eversion_t{};
+    version_map->emplace(object, version);
+    DEBUGDPP("found: {}  {}", pg, object, version);
   }));
   ReplicaBackfillInterval bi;
   bi.begin = std::move(start);
@@ -372,7 +501,8 @@ RecoveryBackend::handle_scan_get_digest(
 {
   LOG_PREFIX(RecoveryBackend::handle_scan_get_digest);
   DEBUGDPP("", pg);
-  if (false /* FIXME: check for backfill too full */) {
+  if (pg.is_backfill_full()) {
+    INFODPP("canceling backfill: too full", pg);
     std::ignore = shard_services.start_operation<crimson::osd::LocalPeeringEvent>(
       // TODO: abstract start_background_recovery
       static_cast<crimson::osd::PG*>(&pg),

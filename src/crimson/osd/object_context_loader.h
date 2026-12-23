@@ -184,6 +184,15 @@ public:
       target_state.lock_excl_sync();
     }
 
+    auto lock_excl() {
+      return target_state.lock_to(RWState::RWEXCL);
+    }
+
+    /// the object to be loaded: once a clone has been resolved, that clone
+    const hobject_t &get_target() const {
+      return target;
+    }
+
     ObjectContextRef &get_obc() {
       ceph_assert(!target_state.is_empty());
       ceph_assert(target_state.obc->is_loaded());
@@ -284,7 +293,8 @@ public:
 
   // Try a non-blocking read lock on an already-cached obc, without
   // loading it. Returns nullopt if the obc isn't cached or can't be
-  // locked right now.
+  // locked right now, or if there is no such object: a clone that was
+  // deleted as lost is still in the snapset.
   std::optional<Manager> try_lock_cached_obc_for_read(const hobject_t &oid) {
     auto obc = obc_registry.maybe_get_cached_obc(oid);
     if (!obc) {
@@ -294,6 +304,9 @@ public:
     manager.options.resolve_clone = false;
     manager.set_state_obc(manager.target_state, obc);
     if (!manager.target_state.try_lock_for_read()) {
+      return std::nullopt;
+    }
+    if (!obc->is_loaded() || !obc->obs.exists) {
       return std::nullopt;
     }
     return manager;

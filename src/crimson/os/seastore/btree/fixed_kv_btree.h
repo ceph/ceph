@@ -535,7 +535,26 @@ public:
       });
     }
 
-    // return true if reached the next mapping and false otherwise
+    // Returns the child that parent points at, or null if using it would need
+    // a wait: it isn't in memory, or its IO isn't finished.
+    template <typename child_t>
+    TCachedExtentRef<child_t> get_ready_child_sync(
+      op_context_t c,
+      node_position_t<internal_node_t> &parent)
+    {
+      auto it = parent.get_iter();
+      auto child = parent.node->template get_child_sync<child_t>(
+        c.trans, c.cache, parent.pos, it.get_key());
+      if (child && child->is_stable() && !child->is_stable_ready()) {
+        return TCachedExtentRef<child_t>();
+      }
+      return child;
+    }
+
+    // Returns true if reached the next mapping. Otherwise the iterator stays
+    // at the end of its leaf, so is_end() is true: there is no next leaf, or
+    // it can't be used without a wait. c.trans has changed nothing in a leaf
+    // like that.
     bool handle_boundary_sync(op_context_t c) {
       assert(at_boundary());
       assert(is_full());
@@ -554,11 +573,9 @@ public:
       // step to the right sibling at that level, then descend leftmost to the leaf
       get_internal(depth).pos++;
       while (depth > 2) {
-        auto &internal = get_internal(depth);
-        auto it = get_internal(depth).node->iter_idx(internal.pos);
-        auto child = get_internal(depth).node->template get_child_sync<
-          internal_node_t>(c.trans, c.cache, internal.pos, it.get_key());
-        if (!is_valid_child_ptr(child.get())) {
+        auto child = get_ready_child_sync<internal_node_t>(
+          c, get_internal(depth));
+        if (!child) {
           return false;
         }
         depth--;
@@ -567,11 +584,8 @@ public:
       }
       assert(depth == 2);
       // position `leaf` at the next leaf
-      auto &parent = get_internal(depth);
-      auto it = parent.node->begin();
-      auto child = parent.node->template get_child_sync<
-        leaf_node_t>(c.trans, c.cache, parent.pos, it.get_key());
-      if (!is_valid_child_ptr(child.get())) {
+      auto child = get_ready_child_sync<leaf_node_t>(c, get_internal(depth));
+      if (!child) {
         return false;
       }
       leaf.node = child;
@@ -781,6 +795,8 @@ public:
    * Synchronous lower_bound - requires all nodes along the path to already
    * be in cache.  Used on hot paths where blocking is unacceptable (e.g.
    * transaction commit).  Walks from root to leaf using get_child_sync().
+   * If the first key >= addr is in the next leaf and that one can't be used
+   * without a wait, the result is_end().
    */
   iterator lower_bound_sync(
     op_context_t c,
@@ -841,6 +857,9 @@ public:
       it.get_offset(),
       iter.leaf.node->get_size(),
       it == iter.leaf.node->end());
+    if (iter.at_boundary()) {
+      iter.handle_boundary_sync(c);
+    }
     return iter;
   }
 

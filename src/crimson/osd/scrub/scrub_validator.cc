@@ -11,12 +11,31 @@
 
 #include "crimson/common/log.h"
 #include "crimson/osd/scrub/scrub_validator.h"
+#include "include/crc32c.h"
 #include "osd/ECUtil.h"
-#include "osd/ECUtilL.h"
 
 SET_SUBSYS(osd);
 
 namespace crimson::osd::scrub {
+
+uint64_t chunk_validation_policy_t::logical_to_ondisk_size(
+  uint64_t size, shard_id_t shard) const
+{
+  return is_ec() ? ec_sinfo->object_size_to_shard_size(size, shard) : size;
+}
+
+bool chunk_validation_policy_t::is_nonprimary_shard(shard_id_t shard) const
+{
+  return is_ec() && ec_sinfo->is_nonprimary_shard(shard);
+}
+
+eversion_t chunk_validation_policy_t::get_expected_version(
+  const object_info_t &auth_oi, shard_id_t shard) const
+{
+  return is_ec() ?
+    auth_oi.get_version_for_shard(ec_sinfo->get_rel_shard(shard)) :
+    auth_oi.version;
+}
 
 using object_set_t = std::set<hobject_t>;
 object_set_t get_object_set(const scrub_map_set_t &in)
@@ -40,11 +59,14 @@ struct shard_evaluation_t {
   pg_shard_t source;
   shard_info_wrapper shard_info;
 
+  // false for an EC shard that does not hold all attributes, and whose
+  // object info may be from an earlier write
+  bool can_be_auth{true};
+
   std::optional<object_info_t> object_info;
   std::optional<SnapSet> snapset;
   snapset_status_t snapset_status{snapset_status_t::OK};
   ceph::buffer::list snapset_bl;  // Raw snapset buffer for error reporting
-  std::optional<ECLegacy::ECUtilL::HashInfo> hinfo;
 
   size_t omap_keys{0};
   size_t omap_bytes{0};
@@ -58,8 +80,8 @@ struct shard_evaluation_t {
   }
 
   std::weak_ordering operator<=>(const shard_evaluation_t &rhs) const {
-    return std::make_tuple(!has_errors(), is_primary()) <=>
-      std::make_tuple(!rhs.has_errors(), rhs.is_primary());
+    return std::make_tuple(can_be_auth, !has_errors(), is_primary()) <=>
+      std::make_tuple(rhs.can_be_auth, !rhs.has_errors(), rhs.is_primary());
   }
 };
 shard_evaluation_t evaluate_object_shard(
@@ -73,6 +95,7 @@ shard_evaluation_t evaluate_object_shard(
   if (from == policy.primary) {
     ret.shard_info.primary = true;
   }
+  ret.can_be_auth = !policy.is_nonprimary_shard(from.shard);
 
   if (!maybe_obj) {
     ret.shard_info.set_missing();
@@ -138,14 +161,15 @@ shard_evaluation_t evaluate_object_shard(
 
   ret.shard_info.size = obj.size;
   if (ret.object_info &&
-      obj.size != policy.logical_to_ondisk_size(ret.object_info->size)) {
+      obj.size != policy.logical_to_ondisk_size(
+        ret.object_info->size, from.shard)) {
     // OBJ_SIZE_INFO_MISMATCH: this shard's physical size doesn't match its own OI size.
     // SIZE_MISMATCH_INFO is only set during cross-shard comparison (when the
     // candidate's physical size differs from the auth's physical size).
     ret.shard_info.set_obj_size_info_mismatch();
   }
 
-  if (oid.is_head()) {
+  if (oid.is_head() && !policy.is_nonprimary_shard(from.shard)) {
     auto xiter = obj.attrs.find(SS_ATTR);
     if (xiter == obj.attrs.end()) {
       ret.snapset = std::nullopt;
@@ -168,22 +192,6 @@ shard_evaluation_t evaluate_object_shard(
         ret.snapset = std::nullopt;
         ret.snapset_status = snapset_status_t::CORRUPTED;
         ret.shard_info.set_snapset_corrupted();
-      }
-    }
-  }
-
-  if (policy.is_ec()) {
-    auto xiter = obj.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
-    if (xiter == obj.attrs.end()) {
-      ret.shard_info.set_hinfo_missing();
-    } else {
-      ret.hinfo = ECLegacy::ECUtilL::HashInfo{};
-      try {
-	auto bliter = xiter->second.cbegin();
-	decode(*(ret.hinfo), bliter);
-      } catch (...) {
-	ret.shard_info.set_hinfo_corrupted();
-	ret.hinfo = std::nullopt;
       }
     }
   }
@@ -218,11 +226,13 @@ librados::obj_err_t compare_candidate_to_authoritative(
   const auto &auth_si = auth.shard_info;
   auto &cand_si = cand.shard_info;
 
-  if (auth_si.data_digest != cand_si.data_digest) {
+  // EC shards hold different data, so their digests differ, and the digest in
+  // the object info is that of the whole object.  EC objects have no omap.
+  if (!policy.is_ec() && auth_si.data_digest != cand_si.data_digest) {
     ret.errors |= obj_err_t::DATA_DIGEST_MISMATCH;
   }
 
-  if (auth_si.omap_digest != cand_si.omap_digest) {
+  if (!policy.is_ec() && auth_si.omap_digest != cand_si.omap_digest) {
     ret.errors |= obj_err_t::OMAP_DIGEST_MISMATCH;
   }
 
@@ -234,7 +244,7 @@ librados::obj_err_t compare_candidate_to_authoritative(
   //     shard_result.set_data_digest_mismatch_info();
   // Note: we use auth OI (not the candidate's own OI) as the reference, so a
   // candidate whose own OI is stale but whose data is correct is not flagged.
-  if (auth.object_info) {
+  if (!policy.is_ec() && auth.object_info) {
     if (cand_si.data_digest_present &&
         auth.object_info->is_data_digest() &&
         auth.object_info->data_digest != cand_si.data_digest) {
@@ -253,7 +263,24 @@ librados::obj_err_t compare_candidate_to_authoritative(
   // error bits already capture the problem).  This matches classic
   // scrub_backend.cc which guards its OI comparison at line 1564:
   //   if (!shard_result.has_info_missing() && !shard_result.has_info_corrupted())
-  if (!cand_si.has_info_missing() && !cand_si.has_info_corrupted()) {
+  const bool cand_has_info =
+    !cand_si.has_info_missing() && !cand_si.has_info_corrupted();
+  if (cand_has_info && auth.object_info && cand.object_info &&
+      policy.get_expected_version(*auth.object_info, cand.source.shard) !=
+      auth.object_info->version) {
+    // The last EC writes did not change this shard, so it rightly has the
+    // object info of an earlier write.  As in classic compare_obj_details(),
+    // the version and the size are all that can be compared: a write that
+    // changes the size updates every shard.
+    const auto &auth_oi = *auth.object_info;
+    const auto &cand_oi = *cand.object_info;
+    if (cand_oi.version !=
+          policy.get_expected_version(auth_oi, cand.source.shard) ||
+        cand_oi.size != auth_oi.size) {
+      DEBUG("incorrect oi version, auth: {}, cand: {}", auth_oi, cand_oi);
+      ret.errors |= obj_err_t::OBJECT_INFO_INCONSISTENCY;
+    }
+  } else if (cand_has_info) {
     auto aiter = auth_si.attrs.find(OI_ATTR);
     ceph_assert(aiter != auth_si.attrs.end());
 
@@ -267,7 +294,7 @@ librados::obj_err_t compare_candidate_to_authoritative(
     }
   }
 
-  if (oid.is_head()) {
+  if (oid.is_head() && cand.can_be_auth) {
     // Compare snapsets between shards for SNAPSET_INCONSISTENCY in object_errors
     // This is separate from snapshot validation which adds errors to snapset_errors
     bool auth_bad = (auth.snapset_status != snapset_status_t::OK);
@@ -293,30 +320,31 @@ librados::obj_err_t compare_candidate_to_authoritative(
   }
 
   if (policy.is_ec()) {
-    auto aiter = auth_si.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
-    ceph_assert(aiter != auth_si.attrs.end());
-
-    auto citer = cand_si.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
-    if (citer == cand_si.attrs.end() ||
-	!aiter->second.contents_equal(citer->second)) {
-      ret.errors |= obj_err_t::HINFO_INCONSISTENCY;
+    // The shards of an object can differ in size, so compare with the size
+    // that this shard should have.
+    if (auth.object_info &&
+        cand_si.size != policy.logical_to_ondisk_size(
+          auth.object_info->size, cand.source.shard)) {
+      cand_si.set_size_mismatch_info();
     }
-  }
-
-  if (auth_si.size != cand_si.size) {
+  } else if (auth_si.size != cand_si.size) {
     ret.errors |= obj_err_t::SIZE_MISMATCH;
     // SIZE_MISMATCH_INFO: candidate's physical size differs from auth's physical size.
     cand_si.set_size_mismatch_info();
+  }
+
+  if (!cand.can_be_auth) {
+    // the object info is the only attribute of such a shard
+    return ret;
   }
 
   // "omap_header" is a seastore-specific xattr used internally to store the
   // omap header (seastore_types.h: OMAP_HEADER_XATTR_KEY).  Exclude it from
   // user-attr comparisons to avoid spurious ATTR_VALUE_MISMATCH when the omap
   // header differs between shards in a shallow scrub.
-  auto is_sys_attr = [&policy](const auto &str) {
+  auto is_sys_attr = [](const auto &str) {
     return str == OI_ATTR || str == SS_ATTR ||
-      str == "omap_header" ||
-      (policy.is_ec() && str == ECLegacy::ECUtilL::get_hinfo_key());
+      str == "omap_header";
   };
   for (auto aiter = auth_si.attrs.begin(); aiter != auth_si.attrs.end(); ++aiter) {
     if (is_sys_attr(aiter->first)) continue;
@@ -347,6 +375,10 @@ struct object_evaluation_t {
   snapset_status_t snapset_status{snapset_status_t::OK};
   ceph::buffer::list snapset_bl;  // Raw snapset buffer for error reporting
   uint64_t size{0};  // Actual size from scrub map
+  shard_id_t size_shard{shard_id_t::NO_SHARD};  // the shard with this size
+
+  // the shards that differ from the authoritative one, and how
+  chunk_result_t::shard_mismatches_t mismatches;
 
   size_t omap_keys{0};
   size_t omap_bytes{0};
@@ -365,6 +397,139 @@ struct object_evaluation_t {
   // Matches classic ScrubBackend::m_current_obj.fix_digest.
   bool fix_digest{false};
 };
+
+/// some shards of an EC object, by their id within a zone
+using ec_stripe_t = std::map<shard_id_t, shard_evaluation_t*>;
+
+/**
+ * matches_parity
+ *
+ * Whether the data shards of an EC object match the first parity shard, by
+ * the digests that a deep scrub computed.  Nothing if that can not be told
+ * from these shards.
+ *
+ * If supports_encode_decode_crcs(), the first parity shard is the xor of the
+ * data shards.  A crc without its seed is linear: the xor of the crcs is the
+ * crc of the xor, provided that all shards are equally long.  Encoding takes
+ * a shard that is shorter as followed by zeros.
+ */
+std::optional<bool> matches_parity(
+  const ECUtil::stripe_info_t &sinfo,
+  uint64_t object_size,
+  const ec_stripe_t &stripe)
+{
+  if (!sinfo.supports_encode_decode_crcs()) {
+    return std::nullopt;
+  }
+  const shard_id_t parity_shard =
+    sinfo.get_shard(raw_shard_id_t(sinfo.get_k()));
+  // no data shard is longer
+  const uint64_t length =
+    sinfo.object_size_to_shard_size(object_size, parity_shard);
+  if (length == 0) {
+    return std::nullopt;
+  }
+
+  shard_id_set needed = sinfo.get_data_shards();
+  needed.insert(parity_shard);
+  const uint32_t seed_crc = ceph_crc32c_zeros(-1, length);
+  uint32_t stripe_crc = 0;
+  for (const shard_id_t shard : needed) {
+    const auto it = stripe.find(shard);
+    if (it == stripe.end()) {
+      return std::nullopt;
+    }
+    const auto &info = it->second->shard_info;
+    uint32_t crc = info.data_digest;
+    if (info.size < length) {
+      crc = ceph_crc32c_zeros(crc, length - info.size);
+    }
+    stripe_crc ^= crc ^ seed_crc;
+  }
+  return stripe_crc == 0;
+}
+
+/**
+ * has_ec_data_mismatch
+ *
+ * Checks the data that a deep scrub has read of an EC object.
+ *
+ * Each zone of the pool has a copy of every shard.  Where these differ, the
+ * right one is taken from a zone that matches its parity, or else is the one
+ * that most zones have.  The others get an error, or all of them if there is
+ * no such choice.
+ *
+ * Returns true if the data shards without an error do not match the parity.
+ * That does not tell which of them is wrong.
+ */
+bool has_ec_data_mismatch(
+  const chunk_validation_policy_t &policy,
+  const object_info_t &auth_oi,
+  std::vector<shard_evaluation_t> &shards)
+{
+  const ECUtil::stripe_info_t &sinfo = *policy.ec_sinfo;
+  std::vector<ec_stripe_t> zones(sinfo.get_num_zones());
+  for (auto &shard : shards) {
+    // Without an error the shard has an object info and the right size.  If
+    // it missed a write, its data is not what the others were made from.
+    if (shard.has_errors() ||
+        !shard.shard_info.data_digest_present ||
+        shard.object_info->version !=
+          policy.get_expected_version(auth_oi, shard.source.shard)) {
+      continue;
+    }
+    const auto [rel_shard, zone] =
+      sinfo.get_rel_shard_and_zone(shard.source.shard);
+    zones.at(zone).emplace(rel_shard, &shard);
+  }
+
+  std::vector<bool> zone_is_good;
+  for (const auto &zone : zones) {
+    zone_is_good.push_back(
+      matches_parity(sinfo, auth_oi.size, zone).value_or(false));
+  }
+
+  ec_stripe_t good_shards;
+  for (const shard_id_t rel_shard : sinfo.get_all_shards()) {
+    // for each digest, whether a good zone has it, and how many zones do
+    std::map<uint32_t, std::pair<bool, unsigned>> digests;
+    for (size_t zone = 0; zone < zones.size(); ++zone) {
+      if (auto it = zones[zone].find(rel_shard); it != zones[zone].end()) {
+        auto &[in_good_zone, num_zones] =
+          digests[it->second->shard_info.data_digest];
+        in_good_zone = in_good_zone || zone_is_good[zone];
+        ++num_zones;
+      }
+    }
+    if (digests.empty()) {
+      continue;
+    }
+    const auto best = std::max_element(
+      digests.begin(), digests.end(),
+      [](const auto &lhs, const auto &rhs) {
+        return lhs.second < rhs.second;
+      });
+    const bool is_tie = std::count_if(
+      digests.begin(), digests.end(),
+      [&best](const auto &digest) {
+        return digest.second == best->second;
+      }) > 1;
+    for (auto &zone : zones) {
+      auto it = zone.find(rel_shard);
+      if (it == zone.end()) {
+        continue;
+      }
+      auto &info = it->second->shard_info;
+      if (is_tie || info.data_digest != best->first) {
+        info.set_ec_hash_mismatch();
+      } else {
+        good_shards.emplace(rel_shard, it->second);
+      }
+    }
+  }
+  return !matches_parity(sinfo, auth_oi.size, good_shards).value_or(true);
+}
+
 object_evaluation_t evaluate_object(
   const chunk_validation_policy_t &policy,
   const hobject_t &hoid,
@@ -407,7 +572,8 @@ object_evaluation_t evaluate_object(
   // digest richness as a tie-breaker.
   shard_evaluation_t* preferred_auth = nullptr;
   for (auto& cand : shards) {
-    if (has_auth_blocking_errors(cand.shard_info) ||
+    if (!cand.can_be_auth ||
+      has_auth_blocking_errors(cand.shard_info) ||
       !cand.object_info.has_value()) {
       continue;
     }
@@ -437,10 +603,12 @@ object_evaluation_t evaluate_object(
 
   // Get actual size from authoritative shard
   ret.size = auth_eval.shard_info.size;
+  ret.size_shard = auth_eval.source.shard;
 
   // Match classic behavior: only an error-free shard is eligible as
   // authoritative source. If no such shard exists, comparisons are skipped.
-  bool use_auth = !has_auth_blocking_errors(auth_eval.shard_info);
+  bool use_auth = auth_eval.can_be_auth &&
+    !has_auth_blocking_errors(auth_eval.shard_info);
   // For head objects, if auth_eval doesn't have a snapset but another shard does,
   // we must still re-evaluate to pick the correct authority.
   if (hoid.is_head() && use_auth && !auth_eval.snapset.has_value() &&
@@ -470,11 +638,12 @@ object_evaluation_t evaluate_object(
 
     // Record auth shard's computed digests so validate_chunk can decide
     // whether to write them back to the object_info_t (missing_digest).
-    if (actual_auth->shard_info.data_digest_present) {
+    // The digest of one EC shard says nothing about the whole object.
+    if (!policy.is_ec() && actual_auth->shard_info.data_digest_present) {
       ret.auth_data_digest_present = true;
       ret.auth_data_digest = actual_auth->shard_info.data_digest;
     }
-    if (actual_auth->shard_info.omap_digest_present) {
+    if (!policy.is_ec() && actual_auth->shard_info.omap_digest_present) {
       ret.auth_omap_digest_present = true;
       ret.auth_omap_digest = actual_auth->shard_info.omap_digest;
     }
@@ -486,7 +655,7 @@ object_evaluation_t evaluate_object(
     // digest differs from its own freshly-computed data (e.g. ROBJ17 where
     // all replicas have identical corrupted data so the primary is selected
     // as auth but its OI digest is stale).
-    if (actual_auth->object_info) {
+    if (!policy.is_ec() && actual_auth->object_info) {
       auto &auth_si = actual_auth->shard_info;
       if (auth_si.data_digest_present &&
           actual_auth->object_info->is_data_digest() &&
@@ -507,16 +676,27 @@ object_evaluation_t evaluate_object(
     bool digest_match = true;
     std::for_each(
       shards.begin(), shards.end(),
-      [&policy, &hoid, actual_auth, &iow, &digest_match](auto &cand_eval) {
+      [&policy, &hoid, actual_auth, &iow, &digest_match, &ret](
+        auto &cand_eval) {
         if (&cand_eval != actual_auth) {
           auto err = compare_candidate_to_authoritative(
             policy, hoid, *actual_auth, cand_eval);
           iow.merge(err);
+          if (err.errors) {
+            ret.mismatches.emplace(cand_eval.source, err);
+          }
           if (err.errors & librados::obj_err_t::DATA_DIGEST_MISMATCH) {
             digest_match = false;
           }
         }
       });
+
+    // Unlike classic, set the object-level error only if it is not known which
+    // shard is wrong: repair leaves such an object alone.
+    if (policy.is_ec() && actual_auth->object_info &&
+        has_ec_data_mismatch(policy, *actual_auth->object_info, shards)) {
+      iow.set_data_digest_mismatch();
+    }
 
     // Classic fix_digest path (scrub_backend.cc lines 1318-1331):
     // In repair mode, for a replicated pool with >1 shard, when all shards
@@ -646,6 +826,7 @@ struct clone_info_t {
   hobject_t hoid;
   std::optional<object_info_t> oi;
   std::optional<uint64_t> size;
+  shard_id_t size_shard{shard_id_t::NO_SHARD};  // the shard with this size
   bool has_info() const { return oi.has_value(); }
 };
 
@@ -662,17 +843,19 @@ struct snapset_evaluation_result_t {
 
 snapset_evaluation_result_t evaluate_snapset(
   DoutPrefixProvider &dpp,
-  const spg_t &pgid,
-  const std::string &mode_desc,
+  const chunk_validation_policy_t &policy,
   const hobject_t &hoid,
   const std::optional<SnapSet> &maybe_snapset,
   snapset_status_t snapset_status,
   const ceph::buffer::list &snapset_bl,
   const all_clones_list_t &clones,
   const std::optional<object_info_t> &head_oi,
-  uint64_t head_actual_size)
+  uint64_t head_actual_size,
+  shard_id_t head_size_shard)
 {
   LOG_PREFIX(evaluate_snapset);
+  const spg_t &pgid = policy.pgid;
+  const std::string &mode_desc = policy.mode_desc;
   snapset_evaluation_result_t result;
   inconsistent_snapset_wrapper ret{hoid};
 
@@ -729,13 +912,15 @@ snapset_evaluation_result_t evaluate_snapset(
 
   // Check head size mismatch vs OI-recorded size.
   // Classic: "on disk size (X) does not match object info size (Y) adjusted for ondisk to (Z)"
-  if (head_oi && head_actual_size != head_oi->size) {
+  const uint64_t head_ondisk_size = head_oi ?
+    policy.logical_to_ondisk_size(head_oi->size, head_size_shard) : 0;
+  if (head_oi && head_actual_size != head_ondisk_size) {
     ret.set_size_mismatch();
     result.log_messages.emplace_back('E',
       fmt::format("{} {} {} : on disk size ({}) does not match object info size ({}) "
                   "adjusted for ondisk to ({})",
                   mode_desc, pgid, hoid,
-                  head_actual_size, head_oi->size, head_oi->size));
+                  head_actual_size, head_oi->size, head_ondisk_size));
   }
 
   // When snapset exists but clones list is empty while clones exist,
@@ -759,6 +944,10 @@ snapset_evaluation_result_t evaluate_snapset(
   // Normalize dump payload for head snapset reporting to match the standalone
   // oracle: malformed overlap metadata that fully covers the clone/head payload
   // should be rendered as an empty overlap in the dumped snapset.
+  // The overlaps are in terms of the logical size of the head, which an EC
+  // shard has only in its object info.
+  const uint64_t head_size = !policy.is_ec() ? head_actual_size :
+    (head_oi ? head_oi->size : 0);
   bool normalized_dump = false;
   for (auto clone : snapset.clones) {
     auto overlap_it = snapset.clone_overlap.find(clone);
@@ -775,15 +964,15 @@ snapset_evaluation_result_t evaluate_snapset(
       if (interval_start == 0 &&
           ((size_it != snapset.clone_size.end() &&
             interval_len + 1 >= size_it->second) ||
-           (head_actual_size > 0 &&
-            interval_len + 1 >= head_actual_size))) {
+           (head_size > 0 &&
+            interval_len + 1 >= head_size))) {
         clear_overlap_for_dump = true;
       }
     } else if (size_it != snapset.clone_size.end() &&
                overlap_it->second.size() + 1 >= size_it->second) {
       clear_overlap_for_dump = true;
-    } else if (head_actual_size > 0 &&
-               overlap_it->second.size() + 1 >= head_actual_size) {
+    } else if (head_size > 0 &&
+               overlap_it->second.size() + 1 >= head_size) {
       clear_overlap_for_dump = true;
     }
 
@@ -867,15 +1056,21 @@ snapset_evaluation_result_t evaluate_snapset(
       if (it->size.has_value()) {
         // Classic: "on disk size (X) does not match object info size (Y)..."
         // emitted when the on-disk size differs from the OI-recorded size.
-        if (it->oi && *it->size != it->oi->size) {
+        const uint64_t oi_ondisk_size = it->oi ?
+          policy.logical_to_ondisk_size(it->oi->size, it->size_shard) : 0;
+        if (it->oi && *it->size != oi_ondisk_size) {
           size_mismatch = true;
           result.log_messages.emplace_back('E',
             fmt::format("{} {} {} : on disk size ({}) does not match object info size ({}) "
                         "adjusted for ondisk to ({})",
                         mode_desc, pgid, it->hoid,
-                        *it->size, it->oi->size, it->oi->size));
+                        *it->size, it->oi->size, oi_ondisk_size));
         }
-        if (size_it->second != *it->size) {
+        // Different logical sizes can give an EC shard the same size on disk,
+        // so compare the logical sizes as well.
+        if (policy.logical_to_ondisk_size(size_it->second, it->size_shard) !=
+              *it->size ||
+            (policy.is_ec() && it->oi && it->oi->size != size_it->second)) {
           size_mismatch = true;
           // Classic: "size X != clone_size Y" (using oi->size as classic does)
           uint64_t oi_size = it->oi ? it->oi->size : *it->size;
@@ -1044,6 +1239,9 @@ chunk_result_t validate_chunk(
     if (eval.inconsistency) {
       ret.object_errors.push_back(*eval.inconsistency);
       ret.object_hoids[oid] = oid;
+      if (!eval.mismatches.empty()) {
+        ret.shard_mismatches.emplace(oid, eval.mismatches);
+      }
     }
 
     // Check whether we need to write back computed digests to oi.
@@ -1162,6 +1360,9 @@ chunk_result_t validate_chunk(
 
     for (const auto &[shard, scrub_map] : in) {
       const bool is_primary = (shard == policy.primary);
+      if (policy.is_nonprimary_shard(shard.shard)) {
+        continue;  // has no SnapSet
+      }
 
       // Obtain SnapSet, OI, and size for the head object on this shard.
       // For the primary shard we reuse the already-computed eval (which applied
@@ -1173,6 +1374,7 @@ chunk_result_t validate_chunk(
       ceph::buffer::list shard_snapset_bl;
       std::optional<object_info_t> shard_head_oi;
       uint64_t shard_head_size = 0;
+      shard_id_t shard_head_size_shard = shard.shard;
 
       const auto &head_eval = evals.at(oid);
       if (is_primary) {
@@ -1182,6 +1384,7 @@ chunk_result_t validate_chunk(
         shard_snapset_bl     = head_eval.snapset_bl;
         shard_head_oi        = head_eval.object_info;
         shard_head_size      = head_eval.size;
+        shard_head_size_shard = head_eval.size_shard;
       } else {
         // Replica shard: decode directly from this shard's scrub map.
         auto head_it = scrub_map.objects.find(oid);
@@ -1257,7 +1460,8 @@ chunk_result_t validate_chunk(
           // Include all clones (with eval OI) — same as old code.
           const auto &clone_eval = evals.at(coid);
           shard_clones.push_back(
-            clone_info_t{coid, clone_eval.object_info, clone_eval.size});
+            clone_info_t{coid, clone_eval.object_info, clone_eval.size,
+                         clone_eval.size_shard});
           // Track whether this clone is locally present on the primary.
           if (scrub_map.objects.count(coid)) {
             primary_local_clones.insert(coid);
@@ -1281,21 +1485,22 @@ chunk_result_t validate_chunk(
             }
           }
           ci.size = clone_it->second.size;
+          ci.size_shard = shard.shard;
           shard_clones.push_back(std::move(ci));
         }
       }
 
       auto result = evaluate_snapset(
         dpp,
-        policy.pgid,
-        policy.mode_desc,
+        policy,
         oid,
         shard_snapset,
         shard_snapset_status,
         shard_snapset_bl,
         shard_clones,
         shard_head_oi,
-        shard_head_size);
+        shard_head_size,
+        shard_head_size_shard);
       // Accumulate classic-format log messages only from the primary shard
       // (replica shard messages would be duplicates and are not expected by tests)
       if (is_primary) {

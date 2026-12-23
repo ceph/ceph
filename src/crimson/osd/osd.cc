@@ -64,6 +64,7 @@
 #include "crimson/mon/MonClient.h"
 #include "crimson/net/Connection.h"
 #include "crimson/net/Messenger.h"
+#include "crimson/osd/cluster_log.h"
 #include "crimson/os/futurized_collection.h"
 #include "crimson/os/futurized_store.h"
 #include "crimson/osd/heartbeat.h"
@@ -195,6 +196,7 @@ OSD::OSD(int id, uint32_t nonce,
   INFO("nonce is {}", nonce);
   monc->set_log_client(&log_client);
   clog->set_log_to_monitors(true);
+  ClusterLog::get().set_channel(clog.get());
 }
 
 OSD::~OSD()
@@ -203,6 +205,7 @@ OSD::~OSD()
   // raw pointer to the observer, so leaving it registered lets a later config
   // change dereference a destroyed OSD.
   crimson::common::local_conf().remove_observer(this);
+  ClusterLog::get().set_channel(nullptr);
 }
 
 namespace {
@@ -2050,9 +2053,22 @@ seastar::future<> OSD::handle_scrub_command(
   }
   co_await seastar::parallel_for_each(std::move(m->scrub_pgs),
     [m, conn, this](spg_t pgid) {
-    return pg_shard_manager.start_pg_operation<
-      crimson::osd::ScrubRequested
-      >(m->deep, m->repair, conn, m->epoch, pgid).second;
+    return seastar::do_with(
+      std::string{}, [m, conn, pgid, this](std::string &notice) {
+      return pg_shard_manager.start_pg_operation<
+        crimson::osd::ScrubRequested
+        >(m->deep, m->repair, &notice, conn, m->epoch, pgid
+      ).second.then([&notice, this] {
+        if (notice.empty()) {
+          return seastar::now();
+        }
+        // The mgr does not wait for an answer, so the cluster log is the only
+        // way to tell the operator.
+        return seastar::smp::submit_to(PRIMARY_CORE, [&notice, this] {
+          clog->info() << notice;
+        });
+      });
+    });
   });
 }
 
@@ -2189,7 +2205,9 @@ OSD::handle_some_ec_messages(crimson::net::ConnectionRef conn, MessageRefT&& m)
 {
   m->decode_payload();
   //m->set_features(conn->get_features());
-  (void) pg_shard_manager.start_pg_operation<ECRepRequest>(
+  // The same way as MOSDPGUpdateLogMissing: both add to the log, so neither
+  // may overtake the other. ECRepRequest waits for the map it needs itself.
+  (void) pg_shard_manager.start_pg_operation_active<ECRepRequest>(
     std::move(conn),
     std::forward<MessageRefT>(m));
   co_return;

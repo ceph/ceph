@@ -46,7 +46,9 @@ public:
   void dispatch_backfill_event(
     boost::intrusive_ptr<const boost::statechart::event_base> evt);
   void backfill_target_finished() {
-    backfill_state->backfill_target_done();
+    if (backfill_state) {
+      backfill_state->backfill_target_done();
+    }
   }
 
   seastar::future<> stop() { return seastar::now(); }
@@ -87,7 +89,29 @@ private:
     const hobject_t& soid,
     eversion_t need);
 
-  RecoveryBackend::interruptible_future<> on_local_recover(
+  /**
+   * Set the snaps that the snap mapper has for soid, which this OSD recovers
+   * or, if is_delete, removes
+   *
+   * Only for clones. Needs a seastar::thread, as the snap mapper reads the
+   * store. It does so before it changes its cache, so nothing else runs
+   * between that change and what the thread does next. Call
+   * on_local_recover() and submit t then: an interval change writes the cache
+   * to the store, also if t is never submitted.
+   */
+  void update_snap_mapper(
+    const hobject_t& soid,
+    const ObjectRecoveryInfo& recovery_info,
+    bool is_delete,
+    ceph::os::Transaction& t);
+  /**
+   * Take soid out of the missing set, in memory and in t
+   *
+   * Submit t before anything that can wait. t has the PG info as it is now:
+   * a write that is submitted before t would lose its own. And the missing
+   * set must not run ahead of the store if t is dropped.
+   */
+  void on_local_recover(
     const hobject_t& soid,
     const ObjectRecoveryInfo& recovery_info,
     bool is_delete,
@@ -101,6 +125,22 @@ private:
     const std::set<pg_shard_t>& from,
     const hobject_t& soid,
     const eversion_t& v);
+  /**
+   * End the current attempt to recover soid without success
+   *
+   * Everyone who waits for the recovery is woken up as after a success, and
+   * has to look at the state of the object again. That happens in a later
+   * task, so this can be called from the middle of the recovery code. It
+   * does nothing if the attempt given is not the current one any more.
+   */
+  void abandon_recovery(
+    const hobject_t& soid,
+    const RecoveryBackend::WaitForObjectRecovery* attempt = nullptr);
+  /// The shards `from` cannot provide soid: the recovery that read it failed
+  void on_failed_pull(
+    const std::set<pg_shard_t>& from,
+    const hobject_t& soid,
+    const eversion_t& v);
   void on_peer_recover(
     pg_shard_t peer,
     const hobject_t &oid,
@@ -109,6 +149,7 @@ private:
 				eversion_t last_complete);
   friend class RecoveryBackend;
   friend class ReplicatedRecoveryBackend;
+  friend class ECRecoveryBackend;
   friend class crimson::osd::UrgentRecovery;
 
   interruptible_future<OperationThrottler::ThrottleReleaser>
@@ -117,6 +158,10 @@ private:
   interruptible_future<> recover_object_with_throttle(
     hobject_t soid,
     eversion_t need);
+
+  /// Push obj to the peers in backfill_pushes, and tell backfill_state when
+  /// they have it
+  interruptible_future<> push_for_backfill(hobject_t obj);
 
   interruptible_future<> do_request_primary_scan(hobject_t begin);
   interruptible_future<> do_request_replica_scan(
@@ -141,6 +186,14 @@ private:
   std::map<pg_shard_t,
            OperationThrottler::ThrottleReleaser> replica_scan_throttle_releasers;
   std::optional<OperationThrottler::ThrottleReleaser> budget_retry_releaser;
+  struct backfill_push_t {
+    eversion_t version;
+    std::set<pg_shard_t> peers;
+    /// stopped at an unfound object, until backfill is resumed
+    bool on_hold = false;
+  };
+  /// the pushes that backfill_state waits for
+  std::map<hobject_t, backfill_push_t> backfill_pushes;
   template <class EventT>
   void start_backfill_recovery(
     const EventT& evt);
@@ -155,9 +208,6 @@ private:
     const pg_shard_t& target,
     const hobject_t& obj,
     const eversion_t& v) final;
-  void send_recovery_deletes(
-    const hobject_t& obj,
-    const std::vector<pg_shard_t>& peers) final;
   void maybe_flush() final;
   void update_peers_last_backfill(
     const hobject_t& new_last_backfill) final;

@@ -19,6 +19,14 @@
 namespace crimson::osd {
 class PG;
 
+/// Where to find a PG of this OSD, and how far it has got
+struct pg_location_t {
+  epoch_t epoch;
+  core_id_t core;
+  store_index_t store_index;
+};
+using pg_locations_t = std::map<spg_t, pg_location_t>;
+
 /**
  * PGShardMapping
  *
@@ -35,15 +43,36 @@ public:
     return iter == pg_to_core.end() ? NULL_CORE : iter->second.first;
   }
 
+  /// Whether two pgs are in different shards of the store, and will stay
+  /// there: several cores may share a shard, and that changes when the OSD
+  /// starts with another number of cores. False if a pg has no mapping.
+  bool in_different_stores(spg_t a, spg_t b) const {
+    const auto a_iter = pg_to_core.find(a);
+    const auto b_iter = pg_to_core.find(b);
+    if (a_iter == pg_to_core.end() || b_iter == pg_to_core.end()) {
+      return false;
+    }
+    const auto &[a_core, a_index] = a_iter->second;
+    const auto &[b_core, b_index] = b_iter->second;
+    return a_core % store_shard_nums != b_core % store_shard_nums ||
+      a_index != b_index;
+  }
+
   /// Returns mapping for pgid, creates new one if it doesn't already exist.
   /// is_primary only matters for a new mapping: it is counted as a primary
   /// and, if core_expected is NULL_CORE, placed on the core with the fewest
   /// primary PGs.
+  /// If several cores share a shard of the store, core_expected only tells the
+  /// shard, and the pg can be mapped to any of these cores.
+  /// With replaced_core, the pg is mapped to exactly core_expected. A mapping
+  /// to another place is replaced, and its core is stored there. Others see
+  /// either the old mapping or the new one.
   seastar::future<std::pair<core_id_t, store_index_t>> get_or_create_pg_mapping(
     spg_t pgid,
     core_id_t core_expected = NULL_CORE,
     store_index_t store_index = NULL_STORE_INDEX,
-    bool is_primary = false);
+    bool is_primary = false,
+    core_id_t *replaced_core = nullptr);
 
   /// Remove pgid mapping
   seastar::future<> remove_pg_mapping(spg_t pgid);
@@ -88,6 +117,8 @@ public:
   }
 
 private:
+  /// Removes pgid from the mapping and the counters of core 0
+  void erase_primary_mapping(spg_t pgid);
 
   uint32_t store_shard_nums;
   // only in shard 0
@@ -166,6 +197,12 @@ public:
   void set_creating(spg_t pgid);
 
   /**
+   * Set creating, for a creation that no operation waits for. Returns false
+   * if the pg exists or is already being created.
+   */
+  bool try_set_creating(spg_t pgid);
+
+  /**
    * Set newly created pg
    */
   void pg_created(spg_t pgid, Ref<PG> pg);
@@ -179,6 +216,11 @@ public:
    * Cancel pending creation of pgid.
    */
   void pg_creation_canceled(spg_t pgid);
+
+  /**
+   * Drop the operations that wait for pgid, which nobody is creating.
+   */
+  void cancel_waiters(spg_t pgid);
 
   void remove_pg(spg_t pgid);
 

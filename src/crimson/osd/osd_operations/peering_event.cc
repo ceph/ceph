@@ -156,6 +156,11 @@ void RemotePeeringEvent::on_pg_absent(ShardServices &shard_services)
       shard_services.get_map()->get_epoch();
     const auto& q = static_cast<const MQuery&>(e);
     const pg_info_t empty{spg_t{pgid.pgid, q.query.to}};
+    // If the PG gets created, then maybe where it can not merge, and the
+    // primary does not ask again in this interval.
+    const pg_feature_vec_t missing_features =
+      shard_services.can_merge_all_pgs() ?
+      PG_FEATURE_NONE : PG_FEATURE_CAN_MERGE;
     if (q.query.type == q.query.LOG ||
 	q.query.type == q.query.FULLLOG)  {
       auto m = crimson::make_message<MOSDPGLog>(q.query.from, q.query.to,
@@ -167,7 +172,8 @@ void RemotePeeringEvent::on_pg_absent(ShardServices &shard_services)
 				   q.query.epoch_sent,
 				   map_epoch, empty,
 				   PastIntervals{},
-				   PG_FEATURE_CRIMSON_ALL});
+				   PG_FEATURE_CRIMSON_ALL &
+				     ~missing_features});
     }
   }
 }

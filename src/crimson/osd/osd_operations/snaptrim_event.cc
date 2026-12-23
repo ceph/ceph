@@ -157,6 +157,7 @@ SnapTrimObjSubEvent::snap_trim_obj_subevent_ret_t
 SnapTrimObjSubEvent::remove_clone(
   ObjectContextRef obc,
   ObjectContextRef head_obc,
+  const std::set<snapid_t>& old_snaps,
   ceph::os::Transaction& txn
 ) {
   const auto p = std::find(
@@ -204,7 +205,7 @@ SnapTrimObjSubEvent::remove_clone(
   head_obc->ssc->snapset.clone_size.erase(last);
   head_obc->ssc->snapset.clone_snaps.erase(last);
 
-  add_log_entry(
+  auto &loge = add_log_entry(
     pg_log_entry_t::DELETE,
     coid,
     obc->obs.oi.version,
@@ -212,6 +213,9 @@ SnapTrimObjSubEvent::remove_clone(
     osd_reqid_t(),
     obc->obs.oi.mtime, // will be replaced in `apply_to()`
     0);
+  // To roll the entry back on an EC pool. It has to come before what
+  // ECTransaction records for the remove, which ends the description.
+  loge.mod_desc.update_snaps(old_snaps);
   txn.remove(
     pg->get_collection_ref()->get_cid(),
     ghobject_t{coid, ghobject_t::NO_GEN, shard_id_t::NO_SHARD});
@@ -257,17 +261,15 @@ void SnapTrimObjSubEvent::remove_head_whiteout(
   head_obc->obs.oi = object_info_t(head_oid);
   txn.remove(pg->get_collection_ref()->get_cid(),
              ghobject_t{head_oid, ghobject_t::NO_GEN, shard_id_t::NO_SHARD});
-  // The backend updates the attr_cache of the obc given to
-  // PG::submit_transaction() (the clone obc) only, so update the head
-  // here, as this event does with head_obc->obs and head_obc->ssc.
-  head_obc->attr_cache.clear();
-  head_obc->omap_header.reset();
+  // the backend clears head_obc->attr_cache: start() passes head_obc to
+  // PG::submit_transaction()
 }
 
 SnapTrimObjSubEvent::interruptible_future<>
 SnapTrimObjSubEvent::adjust_snaps(
   ObjectContextRef obc,
   ObjectContextRef head_obc,
+  const std::set<snapid_t>& old_snaps,
   const std::set<snapid_t>& new_snaps,
   ceph::os::Transaction& txn
 ) {
@@ -298,6 +300,8 @@ SnapTrimObjSubEvent::adjust_snaps(
   bufferlist snapsbl;
   encode(new_snaps, snapsbl);
   loge.snaps.swap(snapsbl);
+  // to roll the entry back on an EC pool
+  loge.mod_desc.update_snaps(old_snaps);
   return interruptor::now();
 }
 
@@ -353,7 +357,9 @@ SnapTrimObjSubEvent::remove_or_update(
                    *this, head_obc->ssc->snapset, coid);
     return crimson::ct_error::enoent::make();
   }
-  const auto& old_snaps = citer->second;
+  // a copy: remove_clone() and adjust_snaps() change clone_snaps
+  const std::set<snapid_t> old_snaps(
+    citer->second.begin(), citer->second.end());
   if (old_snaps.empty()) {
     logger().error("{}: no object info snaps for object {}",
                    *this, coid);
@@ -381,12 +387,12 @@ SnapTrimObjSubEvent::remove_or_update(
       // remove clone from snapset
       logger().info("{}: {} snaps {} -> {} ... deleting",
 		    *this, coid, old_snaps, new_snaps);
-      ret = remove_clone(obc, head_obc, txn);
+      ret = remove_clone(obc, head_obc, old_snaps, txn);
     } else {
       // save adjusted snaps for this object
       logger().info("{}: {} snaps {} -> {}",
 		    *this, coid, old_snaps, new_snaps);
-      ret = adjust_snaps(obc, head_obc, new_snaps, txn);
+      ret = adjust_snaps(obc, head_obc, old_snaps, new_snaps, txn);
     }
     return std::move(ret).si_then(
       [&txn, obc, head_obc=std::move(head_obc), this]() mutable {
@@ -497,11 +503,17 @@ SnapTrimObjSubEvent::start()
     auto txn = co_await remove_or_update(
       obc_manager.get_obc(), obc_manager.get_head_obc());
 
+    // The transaction also changes or removes the head, so give its obc
+    // too, as classic sets ctx->head_obc: the backend updates its
+    // attr_cache, and on EC pools ECCommon::get_write_plan() needs the obc
+    // of every object the transaction touches.
+    ObjectContextRef head_obc = obc_manager.get_head_obc();
     auto submitted = interruptor::now();
     std::tie(submitted, all_completed) = co_await pg->submit_transaction(
       ObjectContextRef(obc_manager.get_obc()),
       nullptr,
       nullptr,
+      std::move(head_obc),
       std::move(txn),
       std::move(osd_op_p),
       std::move(log_entries)

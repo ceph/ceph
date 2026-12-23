@@ -50,6 +50,17 @@ struct mapping_t {
   void remove(uint32_t seed) {
     sharded.local().remove_pg_mapping(make_pgid(seed)).get();
   }
+  // map a pg to core even if it is mapped, returns the core it was on
+  core_id_t replace(uint32_t seed, core_id_t core, bool is_primary) {
+    core_id_t replaced = NULL_CORE;
+    auto mapping = sharded.local().get_or_create_pg_mapping(
+      make_pgid(seed), core, 0, is_primary, &replaced).get();
+    EXPECT_EQ(mapping.first, core);
+    sharded.invoke_on_all([seed, core](auto &local) {
+      EXPECT_EQ(local.get_pg_mapping(make_pgid(seed)), core);
+    }).get();
+    return replaced;
+  }
 };
 
 } // anonymous namespace
@@ -125,6 +136,26 @@ TEST_F(pg_shard_mapping_test_t, demoted_and_removed_pg_are_not_counted)
   });
 }
 
+// All cores see the new mapping, and the pg counts for its new core only.
+TEST_F(pg_shard_mapping_test_t, replaced_mapping_moves_the_count)
+{
+  run_async([] {
+    if (seastar::this_smp_shard_count() != NUM_CORES) {
+      GTEST_SKIP() << "needs --smp " << NUM_CORES;
+    }
+    mapping_t m(NUM_CORES);
+    std::vector<core_id_t> cores;
+    for (uint32_t seed = 0; seed < NUM_CORES; ++seed) {
+      cores.push_back(m.add(seed, true));
+    }
+    EXPECT_EQ(m.replace(1, cores[1], true), NULL_CORE);
+    EXPECT_EQ(m.replace(1, cores[2], true), cores[1]);
+    EXPECT_EQ(m.add(10, true), cores[1]);
+    // not mapped before
+    EXPECT_EQ(m.replace(11, cores[3], false), NULL_CORE);
+  });
+}
+
 // With more cores than store shards, a pg is remapped to an alien core, which
 // is counted under the core it came from. Demoting such a pg must lower
 // that core's count: after demoting pg 3, its core is the least loaded.
@@ -152,6 +183,37 @@ TEST_F(pg_shard_mapping_test_t, alien_core_primaries_are_counted)
       m.set_primary(3, false);
       EXPECT_EQ(m.add(10, true) % store_shard_nums,
                 cores[3] % store_shard_nums);
+    }
+    crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "true").get();
+  });
+}
+
+// A split creates the child on the core of its parent, which can be an alien
+// core. The child must be mapped to that core, even if another one that shares
+// the store shard has fewer pgs, and must count for it and for the store shard.
+TEST_F(pg_shard_mapping_test_t, pg_is_mapped_to_the_given_alien_core)
+{
+  run_async([] {
+    if (seastar::this_smp_shard_count() != NUM_CORES) {
+      GTEST_SKIP() << "needs --smp " << NUM_CORES;
+    }
+    // cores 0 and 2 share a store shard, and so do 1 and 3
+    static_assert(NUM_CORES == 4);
+    constexpr uint32_t store_shard_nums = NUM_CORES / 2;
+    crimson::common::sharded_conf().invoke_on(
+      0, &crimson::common::ConfigProxy::start).get();
+    crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "false").get();
+    {
+      mapping_t m(store_shard_nums);
+      EXPECT_EQ(m.replace(0, 0, false), NULL_CORE);
+      EXPECT_EQ(m.replace(1, 0, false), NULL_CORE);
+      EXPECT_EQ(m.replace(2, 3, false), NULL_CORE);
+      // the pgs per core are now 2, 0, 0, 1
+      EXPECT_EQ(m.add(10, false), 1u);
+      EXPECT_EQ(m.add(11, false), 2u);
+      EXPECT_EQ(m.replace(2, 0, false), 3u);
+      // 3, 1, 1, 0
+      EXPECT_EQ(m.add(12, false), 3u);
     }
     crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "true").get();
   });

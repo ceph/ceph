@@ -44,7 +44,7 @@ Comparison between `osd-scrub-test.sh` (classic) and `osd-scrub-test-crimson.sh`
 
 ### 3. `ceph tell` vs `ceph pg` / `ceph config set`
 
-Crimson does not support `ceph tell <pgid>` for scrub scheduling or
+The crimson scripts use `ceph pg` for scrub scheduling. Crimson does not support
 `ceph tell osd.* config set` for global config changes.
 
 | Classic | Crimson |
@@ -53,6 +53,12 @@ Crimson does not support `ceph tell <pgid>` for scrub scheduling or
 | `ceph tell $pgid schedule-deep-scrub` | `ceph pg $pgid schedule-deep-scrub` |
 | `ceph tell $pgid deep-scrub` | `ceph pg deep-scrub $pgid` |
 | `ceph tell osd.* config set osd_X Y` | `ceph config set osd osd_X Y` |
+
+`ceph tell $pgid` works with crimson as well, for `scrub`, `deep-scrub`,
+`schedule-scrub` and `schedule-deep-scrub`. If a requested scrub can not run, for
+example because the PG is not clean, `ceph tell $pgid scrub` and `deep-scrub` fail
+with `EBUSY` and the reason. `ceph pg deep-scrub $pgid` goes through the mgr and
+reports success; the reason is then in the cluster log.
 
 ### 4. `_scrub_abort` — Scrub-Start Detection
 

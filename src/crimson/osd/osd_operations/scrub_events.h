@@ -80,16 +80,20 @@ public:
 class ScrubRequested final : public RemoteScrubEventBaseT<ScrubRequested> {
   bool deep = false;
   bool repair = false;
+  std::string *notice = nullptr;
 protected:
   ifut<> handle_event(PG &pg) final;
 
 public:
   static constexpr OperationTypeCode type = OperationTypeCode::scrub_requested;
 
+  // notice: gets what to tell the operator if the scrub can not start. Belongs
+  // to the core that starts the operation, and must outlive the operation.
   template <typename... Args>
-  ScrubRequested(bool deep, bool repair, Args&&... base_args)
+  ScrubRequested(
+    bool deep, bool repair, std::string *notice, Args&&... base_args)
     : RemoteScrubEventBaseT<ScrubRequested>(std::forward<Args>(base_args)...),
-      deep(deep), repair(repair) {}
+      deep(deep), repair(repair), notice(notice) {}
 
   epoch_t get_epoch_sent_at() const {
     return epoch;

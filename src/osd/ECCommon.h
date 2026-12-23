@@ -53,6 +53,7 @@ typedef crimson::osd::ObjectContextRef ObjectContextRef;
 struct ECBackend;
 struct ECSubWrite;
 struct ECSubRead;
+struct ECSubReadReply;
 struct PGLog;
 struct RecoveryMessages;
 
@@ -60,6 +61,54 @@ struct ECCommon {
   ECOmapJournal ec_omap_journal;
 
   explicit ECCommon(const DoutPrefixProvider& dpp) : ec_omap_journal(dpp) {}
+
+  /**
+   * ECRecPred
+   *
+   * Determines whether _have is sufficient to recover an object
+   */
+  class ECRecPred : public IsPGRecoverablePredicate {
+    shard_id_set want;
+    const ECUtil::stripe_info_t *sinfo;
+    ceph::ErasureCodeInterfaceRef ec_impl;
+
+   public:
+    explicit ECRecPred(const ECUtil::stripe_info_t *sinfo,
+                       ceph::ErasureCodeInterfaceRef ec_impl) :
+      sinfo(sinfo), ec_impl(ec_impl) {
+      want.insert_range(shard_id_t(0), sinfo->get_k_plus_m());
+    }
+
+    bool operator()(const std::set<pg_shard_t> &_have) const override {
+      shard_id_set have;
+      for (pg_shard_t p: _have) {
+        have.insert(sinfo->get_rel_shard(p.shard));
+      }
+      shard_id_set min;
+
+      return ec_impl->minimum_to_decode(want, have, min) == 0;
+    }
+  };
+
+  /**
+   * ECReadPred
+   *
+   * Determines the whether _have is sufficient to read an object
+   */
+  class ECReadPred : public IsPGReadablePredicate {
+    pg_shard_t whoami;
+    ECRecPred rec_pred;
+
+   public:
+    ECReadPred(
+        pg_shard_t whoami,
+        const ECUtil::stripe_info_t *sinfo,
+        ceph::ErasureCodeInterfaceRef ec_impl) : whoami(whoami), rec_pred(sinfo, ec_impl) {}
+
+    bool operator()(const std::set<pg_shard_t> &_have) const override {
+      return _have.count(whoami) && rec_pred(_have);
+    }
+  };
 
   struct ec_extent_t {
     int err;
@@ -357,6 +406,23 @@ struct ECCommon {
           << ", debug_log=" << debug_log << ")";
     }
   };
+
+  /**
+   * Fold one shard's reply to an EC sub-read into the results of its read
+   * op: the buffers read, the extents read, the attrs, the omap and the
+   * errors. The caller then decides whether the op has what it needs to
+   * complete. Shared by the classic and the crimson OSD, so that their
+   * reply handlers cannot drift apart. Defined in ECReadReply.cc, which
+   * needs nothing else from ECCommon.cc.
+   */
+  static void merge_sub_read_reply(
+    const ECUtil::stripe_info_t &sinfo,
+    bool supports_omap,
+    ECSubReadReply &reply,
+    std::map<hobject_t, read_request_t> &to_read,
+    std::map<hobject_t, read_result_t> &complete,
+    std::list<ECUtil::log_entry_t> &debug_log,
+    const DoutPrefixProvider *dpp);
 
   struct ReadPipeline {
     void objects_read_and_reconstruct(
@@ -681,7 +747,11 @@ struct ECCommon {
         std::move(to_read),
         [this](ec_extents_t &&results) {
           for (auto &&[oid, result]: results) {
-            extent_cache.read_done(oid, std::move(result.shard_extent_map));
+            if (result.err) {
+              read_failed(oid, result.err);
+            } else {
+              extent_cache.read_done(oid, std::move(result.shard_extent_map));
+            }
           }
         });
     }
@@ -694,6 +764,7 @@ struct ECCommon {
     eversion_t completed_to;
     eversion_t committed_to;
     void start_rmw(OpRef op);
+    void read_failed(const hobject_t &oid, int err);
     void cache_ready(Op &op);
     void try_finish_rmw();
     void finish_rmw(OpRef const &op);
@@ -868,6 +939,12 @@ struct ECCommon {
       std::optional<std::map<std::string, ceph::buffer::list>> omap_entries;
       
       ObjectContextRef obc;
+      // obc holds the object info of the version being recovered. The
+      // classic OSD passes no obc when the primary is missing the object;
+      // crimson passes the primary's own, which then describes an older
+      // version or no object at all, until the first read brings the
+      // attrs.
+      bool obc_current = false;
       std::set<pg_shard_t> waiting_on_pushes;
 
       // Dispatch time per cross-zone shard push, recorded at send for latency tracking
@@ -890,6 +967,7 @@ struct ECCommon {
 #else
             << " obc refcount=" << obc->get_use_count()
 #endif
+            << " obc_current=" << obc_current
             << " state=" << ECCommon::RecoveryBackend::RecoveryOp::tostr(state)
             << " waiting_on_pushes=" << waiting_on_pushes
             << ")";
@@ -1027,11 +1105,9 @@ void ECCommon::ReadPipeline::filter_read_op(
   for (auto iter = op.source_to_obj.begin();
        iter != op.source_to_obj.end();) {
     auto &[pg_shard, hoid_set] = *iter;
-    for (auto &hoid : hoid_set) {
-      if (to_cancel.contains(hoid)) {
-        hoid_set.erase(hoid);
-      }
-    }
+    std::erase_if(hoid_set, [&to_cancel](const hobject_t &hoid) {
+      return to_cancel.contains(hoid);
+    });
     if (hoid_set.empty()) {
       op.source_to_obj.erase(iter++);
     } else {

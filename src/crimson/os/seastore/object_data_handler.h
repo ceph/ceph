@@ -502,8 +502,11 @@ private:
 
     // TODO: allow TRIM to do delta based overwrites. We forbid it
     // 	     now because it violate unit tests.
+    //
+    // OP_CLONERANGE doesn't have the bytes that a delta would need.
     if (op_type == op_type_t::TRIM ||
 	op_type == op_type_t::ZERO ||
+	op_type == op_type_t::OP_CLONERANGE ||
 	len > delta_based_overwrite_max_extent_size ||
 	edge_mapping.is_zero_reserved() ||
 	edge_mapping.is_indirect()) {

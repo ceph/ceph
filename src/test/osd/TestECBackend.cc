@@ -270,6 +270,10 @@ public:
     return *perf_logger;
   }
 
+  OstreamTemp clog_error() override {
+    return OstreamTemp(CLOG_ERROR, nullptr);
+  }
+
   DoutPrefixProvider *get_dpp() override {
     return nullptr;
   }
@@ -2581,6 +2585,72 @@ TEST(ECCommon, cache_ready_writes_both_zone_copies_and_rolls_forward)
   std::set<int> expected_rf_shards = {0, 6};
   EXPECT_EQ(rf_shards, expected_rf_shards);
   EXPECT_TRUE(pipeline.pending_roll_forward.empty());
+}
+
+// After call_write_ordered() a write goes to every shard. The shards that it
+// does not change log it too, so the roll-forward must reach all of them.
+TEST(ECCommon, cache_ready_rolls_forward_shards_that_only_log)
+{
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+  const uint64_t swidth = EC_ALIGN_SIZE * k;
+
+  pg_pool_t pool;
+  pool.size = k + m;
+  ECUtil::stripe_info_t sinfo(k, m, swidth, &pool);
+
+  ECListenerStub listenerStub;
+  std::set<shard_id_t> all_shards;
+  for (unsigned int i = 0; i < k + m; i++) {
+    const shard_id_t shard(i);
+    all_shards.insert(shard);
+    listenerStub.acting_recovery_backfill_shards.insert(pg_shard_t(i, shard));
+    listenerStub.acting_recovery_backfill_shard_id_set.insert(shard);
+  }
+  listenerStub.whoami = pg_shard_t(99, shard_id_t(0));
+  listenerStub.should_send_op_result = true;
+
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+  TestDpp dpp;
+  FakeECBackendForRMW ec_backend(dpp);
+  ECExtentCache::LRU lru(0);
+  ECCommon::RMWPipeline pipeline(
+    g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend, lru);
+
+  auto send_write = [&] {
+    listenerStub.sent_messages.clear();
+    auto op = std::make_shared<ECShard0WriteTestOp>(pipeline);
+    op->hoid = hobject_t(sobject_t("log-only", CEPH_NOSNAP));
+    op->track_roll_forward = true;
+    op->log_entries.emplace_back();
+    pipeline.cache_ready(*op);
+    return op->pending_commits;
+  };
+  auto send_roll_forward = [&] {
+    listenerStub.sent_messages.clear();
+    auto op = std::make_shared<ECRollForwardTestOp>(pipeline);
+    op->hoid = hobject_t(sobject_t("log-only", CEPH_NOSNAP));
+    pipeline.cache_ready(*op);
+    std::set<shard_id_t> shards;
+    for (auto &[osd, msg] : listenerStub.sent_messages) {
+      shards.insert(static_cast<MOSDECSubOpWrite*>(msg.get())->pgid.shard);
+    }
+    EXPECT_TRUE(pipeline.pending_roll_forward.empty());
+    return shards;
+  };
+
+  // a write to one shard
+  EXPECT_EQ(send_write(), 1);
+  EXPECT_EQ(send_roll_forward(), std::set<shard_id_t>{shard_id_t(0)});
+
+  // the same write, after an entry that was only logged
+  pipeline.call_write_ordered([] {});
+  EXPECT_EQ(send_write(), int(k + m));
+  EXPECT_EQ(pipeline.pending_roll_forward, all_shards);
+  EXPECT_EQ(send_roll_forward(), all_shards);
+
+  // only the first write after it goes to every shard
+  EXPECT_EQ(send_write(), 1);
 }
 
 // A zone-1 backfill target that should not be sent the op still gets an

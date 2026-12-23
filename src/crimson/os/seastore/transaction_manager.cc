@@ -563,14 +563,39 @@ TransactionManager::relocate_logical_extent(
 
     if (extent->is_stable_clean()) {
       cache->retire_extent(t, extent);
+      if (mapping.has_shadow_val()) {
+        if (auto shadow = extent->get_shadow()) {
+          cache->retire_extent(t, shadow);
+        } else {
+          auto laddr = mapping.get_key();
+          std::ignore = cache->retire_absent_extent_addr_by_type(
+            t, laddr,
+            mapping.get_shadow_val(),
+            mapping.get_intermediate_length(),
+            mapping.get_extent_type(),
+            [extent, laddr](auto &ext) {
+              auto lextent = ext.template cast<LogicalChildNode>();
+              assert(ext.is_logical());
+              assert(!lextent->has_laddr());
+              assert(!ext.has_been_invalidated());
+              lextent->set_laddr(laddr);
+              ext.set_shadow_extent(true);
+              extent->set_shadow(lextent);
+            });
+        }
+      }
     } else {
-      // A stable-dirty extent may hold un-flushed deltas -- callers must
-      // relocate it via move_region()'s alloc-and-copy path instead.
-      assert(!extent->is_stable_dirty());
-      //TODO: relocating logical extents doesn't support
-      //      mutation pending extents yet.
-      assert(extent->is_initial_pending() || extent->is_exist_clean());
+      // A stable-dirty extent may hold un-flushed deltas, and the delta of
+      // a mutation-pending extent is for the laddr of its prior instance --
+      // callers must relocate both via move_region()'s alloc-and-copy path
+      // instead. The other pending extents belong to this transaction
+      // alone, so it is enough to change their laddr.
+      assert(extent->is_initial_pending() ||
+             extent->is_exist_clean() ||
+             extent->is_exist_mutation_pending());
+      t.drop_omap_root(extent->get_laddr());
       extent->set_laddr(new_laddr);
+      extent->on_moved_in_place(t);
       if (mapping.has_shadow_val()) {
         assert(extent->get_shadow());
         extent->get_shadow()->set_laddr(new_laddr);
@@ -1078,7 +1103,9 @@ TransactionManager::rewrite_logical_extent(
       assert(nextent->get_write_policy() != write_policy_t::WRITE_THROUGH);
       bool first_extent = (off == 0);
       ceph_assert(left >= nextent->get_length());
-      nextent->rewrite(t, *extent, off, false);
+      // the checksum of the extent isn't the one of its pieces, leave them
+      // to update_lba_mappings()
+      nextent->rewrite(t, *extent, off, extents.size() > 1);
       DEBUGT("rewriting data -- {} to {}", t, *extent, *nextent);
 
       /* This update_mapping is, strictly speaking, unnecessary for delayed_alloc
@@ -1253,7 +1280,6 @@ TransactionManager::move_region(
         src = co_await resolve_cursor_to_mapping(t, std::move(ret.src));
         dst = co_await resolve_cursor_to_mapping(t, std::move(ret.dest));
       } else {
-        using namespace crimson::os::seastore::omap_manager;
         auto this_dst_key = calc_dst_key();
         switch (src.get_extent_type()) {
         case extent_types_t::OBJECT_DATA_BLOCK:
@@ -1267,26 +1293,8 @@ TransactionManager::move_region(
             src = co_await src.refresh();
           }
           break;
-        case extent_types_t::OMAP_LEAF:
-          {
-            auto maybe_indirect_extent = co_await read_pin<OMapLeafNode>(
-              t, src);
-            co_await alloc_and_copy_non_data_extent<OMapLeafNode>(
-              t, this_dst_key, src.get_length(),
-              *maybe_indirect_extent.extent);
-          }
-          break;
-        case extent_types_t::OMAP_INNER:
-          {
-            auto maybe_indirect_extent = co_await read_pin<OMapInnerNode>(
-              t, src);
-            co_await alloc_and_copy_non_data_extent<OMapInnerNode>(
-              t, this_dst_key, src.get_length(),
-              *maybe_indirect_extent.extent);
-          }
-          break;
         default:
-          ceph_abort("unexpected extent type");
+          ceph_abort("only object data has indirect mappings");
           break;
         }
         auto cursor = co_await lba_manager->update_mapping_refcount(
@@ -1312,17 +1320,20 @@ TransactionManager::move_region(
         dst = co_await fresh_dst.next();
       }
     } else if (!src.is_zero_reserved()) {
-      // A loaded, stable-dirty extent may hold un-flushed deltas -- copy
-      // its current content into a fresh extent rather than relocate paddr.
+      // A loaded, stable-dirty extent may hold un-flushed deltas, and an
+      // extent mutated earlier in this transaction has a delta that is not
+      // even in the journal yet -- copy the current content into a fresh
+      // extent rather than relocate paddr.
       auto v = get_extent_if_linked(t, *(src.direct_cursor));
       LogicalChildNodeRef loaded_extent;
       if (v.has_child()) {
         loaded_extent = co_await v.get_child_fut_as<LogicalChildNode>();
       }
-      if (loaded_extent && loaded_extent->is_stable_dirty()) {
+      if (loaded_extent &&
+          (loaded_extent->is_stable_dirty() ||
+           loaded_extent->is_mutation_pending())) {
         using namespace crimson::os::seastore::omap_manager;
         using namespace crimson::os::seastore::log_manager;
-        ceph_assert(!src.has_shadow_val());
         auto this_dst_key = calc_dst_key();
         auto category = get_extent_category(src.get_extent_type());
         if (!loaded_extent->is_fully_loaded()) {
@@ -1567,13 +1578,13 @@ TransactionManager::promote_extents_from_disk(
         crimson::ct_error::pass_further_all{}
       );
     if (!cursor || cursor->is_end() ||
+        !cursor->is_direct() ||
         !cursor->get_paddr().is_absolute() ||
         !cache->is_on_cold_tier(cursor->get_paddr())) {
       // the mapping has been modified and the extent is
       // either removed or already on the hot tier, skip it.
       co_return seastar::stop_iteration::no;
     }
-    assert(cursor->is_direct());
     assert(!cursor->has_shadow_paddr());
     auto extent = co_await read_cursor_by_type(t, std::move(cursor), type);
     if (extent->is_stable_dirty()) {
@@ -1686,7 +1697,8 @@ TransactionManager::demote_region_ret
 TransactionManager::demote_region(
   Transaction &t,
   laddr_t start,
-  loffset_t max_proceed_size)
+  std::size_t max_proceed_size,
+  demote_kind_t kind)
 {
   LOG_PREFIX(TransactionManager::demote_region);
   auto prefix = start.get_object_prefix();
@@ -1703,16 +1715,16 @@ TransactionManager::demote_region(
     }),
     demote_region_iertr::pass_further{},
     crimson::ct_error::assert_all("unexpected enoent"));
-  demote_region_res_t ret{0, 0, false};
+  demote_region_res_t ret;
   if (!cursor) {
     ret.complete = true;
     co_return ret;
   }
   auto it = co_await resolve_cursor_to_mapping(t, std::move(cursor));
   std::vector<CachedExtentRef> extents;
-  while ((ret.demoted_size + ret.evicted_size) < max_proceed_size) {
+  while (ret.get_total_size() < max_proceed_size) {
     if (it.is_end() || it.get_key().get_object_prefix() != prefix) {
-      ret.complete = true;
+      ret.complete = (ret.skipped_size == 0);
       break;
     }
     if (it.is_indirect()) {
@@ -1720,6 +1732,12 @@ TransactionManager::demote_region(
       continue;
     }
     if (it.has_shadow_val()) {
+      if (kind == demote_kind_t::EVICT) {
+        DEBUGT("leave shadow to another transaction {}", t, it);
+        ret.skipped_size += it.get_length();
+        it = co_await it.next();
+        continue;
+      }
       DEBUGT("demote shadow {}", t, it);
       auto extent = co_await relocate_shadow_extent(t, it);
       if (!extent) {
@@ -1727,6 +1745,7 @@ TransactionManager::demote_region(
         it = co_await it.next();
         continue;
       }
+      kind = demote_kind_t::DEMOTE;
       ret.demoted_size += extent->get_length();
       auto cursor = co_await lba_manager->demote_extent(
         t, *it.direct_cursor, *extent);
@@ -1734,7 +1753,14 @@ TransactionManager::demote_region(
       it = co_await nit.next();
     } else if (!it.is_indirect() && !it.is_zero_reserved() &&
       !epm->is_cold_device(it.get_val().get_device_id())) {
+      if (kind == demote_kind_t::DEMOTE) {
+        DEBUGT("leave hot to another transaction {}", t, it);
+        ret.skipped_size += it.get_length();
+        it = co_await it.next();
+        continue;
+      }
       DEBUGT("demote hot {}", t, it);
+      kind = demote_kind_t::EVICT;
       auto extent = co_await read_cursor_by_type(
         t, it.direct_cursor, it.get_extent_type());
       ret.evicted_size += extent->get_length();
@@ -1784,7 +1810,12 @@ TransactionManager::get_extents_if_live(
     );
     auto paddr_seg_id = paddr.as_seg_paddr().get_segment_id();
     for (auto &pin : pin_list) {
-      ceph_assert(pin->is_direct());
+      if (!pin->is_direct()) {
+	// A clone took the place of the extent, e.g. to undo a write. Its
+	// data is an extent of another laddr, with a backref of its own.
+	DEBUGT("got indirect pin, skipping -- {}", t, *pin);
+	continue;
+      }
       DEBUGT("got pin, try read in parallel ... -- {}", t, *pin);
       auto pin_paddr = pin->get_paddr();
       if (!pin_paddr.is_absolute_segmented()) {
@@ -2094,6 +2125,54 @@ TransactionManagerRef make_transaction_manager(
     shard_stats);
 }
 
+TransactionManager::clone_iertr::future<LBAMapping>
+TransactionManager::copy_extent_range(
+  Transaction &t,
+  LBAMapping mapping,
+  LBAMapping pos,
+  laddr_t dst_laddr,
+  extent_len_t clone_offset,
+  extent_len_t clone_len)
+{
+  LOG_PREFIX(TransactionManager::copy_extent_range);
+  ceph_assert(mapping.get_extent_type() ==
+              extent_types_t::OBJECT_DATA_BLOCK);
+  ceph_assert(clone_offset + clone_len <= mapping.get_length());
+  SUBDEBUGT(seastore_tm,
+    "copy {} 0x{:x}~0x{:x} -> {}",
+    t, mapping, clone_offset, clone_len, dst_laddr);
+  auto read = co_await read_pin<ObjectDataBlock>(
+    t, mapping, clone_offset, clone_len);
+  auto bl = read.get_range(clone_offset, clone_len);
+  ceph_assert(bl.length() == clone_len);
+  auto exts = co_await alloc_data_extents<ObjectDataBlock>(
+    t,
+    laddr_hint_t::create_as_fixed(dst_laddr, get_block_size()),
+    clone_len,
+    std::move(pos)
+  ).handle_error_interruptible(
+    clone_iertr::pass_further{},
+    crimson::ct_error::enospc::assert_failure(
+      "unexpected enospc during cross-object clone_range")
+  );
+  auto iter = bl.cbegin();
+  extent_len_t copied = 0;
+  for (auto &extent : exts) {
+    ceph_assert(extent->get_laddr() ==
+                (dst_laddr + copied).checked_to_laddr());
+    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+    copied += extent->get_length();
+  }
+  ceph_assert(copied == clone_len);
+  auto last = co_await get_pin(t, *exts.back()
+  ).handle_error_interruptible(
+    clone_iertr::pass_further{},
+    crimson::ct_error::enoent::assert_failure(
+      "cloned extent missing")
+  );
+  co_return co_await last.next();
+}
+
 TransactionManager::clone_ret TransactionManager::clone_range(
   Transaction &t,
   laddr_t src_base,
@@ -2121,20 +2200,36 @@ TransactionManager::clone_ret TransactionManager::clone_range(
     extent_len_t clone_len = mapping.get_length() - clone_offset;
     clone_len = std::min(clone_len, left);
     left -= clone_len;
+    auto dst_laddr = (dst_base + cloned_to).checked_to_laddr();
     if (!mapping.is_indirect() && mapping.get_val().is_zero()) {
       auto r = co_await reserve_region(
- t,
- std::move(pos),
- (dst_base + cloned_to).checked_to_laddr(),
- clone_len,
- mapping.get_extent_type()
+        t,
+        std::move(pos),
+        dst_laddr,
+        clone_len,
+        mapping.get_extent_type()
       ).handle_error_interruptible(
- clone_iertr::pass_further{},
- crimson::ct_error::assert_all("unexpected error")
+        clone_iertr::pass_further{},
+        crimson::ct_error::assert_all("unexpected error")
       );
-      assert((dst_base + cloned_to).checked_to_laddr() == r.get_key());
+      assert(dst_laddr == r.get_key());
       cloned_to += clone_len;
       pos = co_await r.next();
+      mapping = co_await mapping.next();
+      continue;
+    }
+    // An indirect mapping records only a local_clone_id. Rebuilding its
+    // source laddr (pladdr_t::build_laddr) keeps the destination's object
+    // id, so it can point at another snapshot or generation of the same
+    // object and at nothing else. For two objects without a common object
+    // prefix the rebuilt key falls outside the source extent
+    // (get_intermediate_offset asserts). Copy the bytes into a direct
+    // mapping instead of sharing.
+    if (mapping.get_key().get_object_prefix() !=
+        dst_laddr.get_object_prefix()) {
+      pos = co_await copy_extent_range(
+        t, mapping, std::move(pos), dst_laddr, clone_offset, clone_len);
+      cloned_to += clone_len;
       mapping = co_await mapping.next();
       continue;
     }

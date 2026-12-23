@@ -181,12 +181,15 @@ struct ghobj_cmp_t {
   bool same_object;
   bool equal;
 };
-ghobj_cmp_t compare_ghobj(ghobject_t &identity, const ghobject_t &base) {
+// identity comes from the tree, which neither stores nor compares the
+// locator key: take it from base, or an object with a key would never match.
+ghobj_cmp_t compare_ghobj(const ghobject_t &identity, const ghobject_t &base) {
   auto normalized = identity;
+  normalized.hobj.set_key(base.hobj.get_key());
+  bool equal = (normalized == base);
   normalized.hobj.snap = base.hobj.snap;
   normalized.generation = base.generation;
   bool same_object = (normalized == base);
-  bool equal = (identity == base);
   return {same_object, equal};
 }
 }
@@ -295,6 +298,9 @@ FLTreeOnodeManager::list_onodes_ret FLTreeOnodeManager::list_onodes(
   LOG_PREFIX(FLTreeOnodeManager::list_onodes);
   DEBUGT("start {}, end {}, limit {}", trans, start, end, limit);
   auto &tree = tree_for(cid);
+  // compare in the order of the tree, which has no locator key
+  auto tree_end = end;
+  tree_end.hobj.set_key(std::string());
   std::vector<ghobject_t> objects;
   auto cursor = co_await tree.lower_bound(trans, start);
   for (auto to_list = limit; ; --to_list) {
@@ -303,7 +309,7 @@ FLTreeOnodeManager::list_onodes_ret FLTreeOnodeManager::list_onodes(
       co_return list_onodes_bare_ret{std::move(objects), ghobject_t::get_max()};
     }
     auto ghobj = cursor.get_ghobj();
-    if (ghobj >= end) {
+    if (ghobj >= tree_end) {
       DEBUGT("reached the end {} >= {}", trans, ghobj, end);
       co_return list_onodes_bare_ret{std::move(objects), end};
     }

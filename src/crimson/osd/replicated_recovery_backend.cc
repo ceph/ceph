@@ -1,6 +1,9 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab expandtab
 
+#include <optional>
+#include <stdexcept>
+
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <seastar/core/future.hh>
@@ -42,40 +45,40 @@ ReplicatedRecoveryBackend::recover_object(
   return maybe_pull_missing_obj(soid, need).then_interruptible([FNAME, this, soid, need] {
     DEBUGDPP("loading obc: {}", pg, soid);
     return pg.obc_loader.with_obc<RWState::RWREAD>(soid,
-      [FNAME, this, soid, need](auto head, auto obc) {
-	    if (!obc->obs.exists) {
-	      // XXX: this recovery must be triggered by backfills and the corresponding
-	      //      object must have been deleted by some client request after the object
-	      //      is enqueued for push but before the lock is acquired by the recovery.
-	      //
-	      //      Abort the recovery in this case. A MOSDPGRecoveryDelete must have been
-	      //      sent, for this object to peers, by the client request that deleted it.
-	      DEBUGDPP("obj={}, v={} not found on primary, aborting backfill", pg, soid, need);
-      
-	      // if client delete request sent MOSDPGRecoveryDelete, we need to wait 
-	      // for MOSDPGRecoveryDeleteReply from peers. 
-	      auto& recovery_waiter = get_recovering(soid);
-	      if (recovery_waiter.has_pushes()) {
-	    	DEBUGDPP("obj={}, v={} waiting for pushes", pg, soid, need);
-	        return interruptor::make_interruptible(
-	          recovery_waiter.wait_for_all_pushes()
-	        ).then_interruptible([this, soid] {
-	          object_stat_sum_t stat_diff;
-	          stat_diff.num_objects_recovered = 1;
-	          pg.get_recovery_handler()->on_global_recover(soid, stat_diff, true);
-	        });
-	      }
-	      return interruptor::now();
-	    }
+      [FNAME, this, soid, need](auto head, auto obc)
+      -> interruptible_future<> {
+      if (soid.is_snap() && pg.is_missing_object(soid.get_head())) {
+	// The primary has lost the head since this recovery was started, and
+	// with it the snaps of the clone. All callers recover the head first
+	// when they try again.
+	DEBUGDPP("the head of {} is missing", pg, soid);
+	pg.get_recovery_handler()->abandon_recovery(soid);
+	return interruptor::now();
+      }
+      if (!obc->obs.exists) {
+	// XXX: this recovery must be triggered by backfills and the corresponding
+	//      object must have been deleted by some client request after the object
+	//      is enqueued for push but before the lock is acquired by the recovery.
+	if (is_lost_on_primary(soid)) {
+	  ERRORDPP("obj={}, v={} not found on primary", pg, soid, need);
+	  on_load_failure(soid, need);
+	  return interruptor::now();
+	}
+	DEBUGDPP("obj={}, v={} not found on primary, removing it from the peers",
+		 pg, soid, need);
+	return recover_deleted_by_client(soid, need);
+      }
       DEBUGDPP("loaded obc: {}", pg, obc->obs.oi.soid);
       auto& recovery_waiter = get_recovering(soid);
       recovery_waiter.obc = obc;
       recovery_waiter.obc->wait_recovery_read();
       return maybe_push_shards(head, soid, need);
     }, false).handle_error_interruptible(
-      crimson::osd::PG::load_obc_ertr::all_same_way([FNAME, this, soid](auto& code) {
-      // TODO: may need eio handling?
-      ERRORDPP("saw error code {}, ignoring object {}", pg, code, soid);
+      crimson::osd::PG::load_obc_ertr::all_same_way(
+	[FNAME, this, soid, need](auto& code) {
+      ERRORDPP("saw error code {} for the primary's own copy of {}",
+	       pg, code, soid);
+      on_load_failure(soid, need);
       return seastar::now();
     }));
   });
@@ -87,6 +90,8 @@ ReplicatedRecoveryBackend::maybe_push_shards(
   const hobject_t& soid,
   eversion_t need)
 {
+  LOG_PREFIX(ReplicatedRecoveryBackend::maybe_push_shards);
+  const eversion_t version = get_recovering(soid).obc->obs.oi.version;
   return seastar::do_with(
     get_shards_to_push(soid),
     [this, need, soid, head_obc](auto &shards) {
@@ -114,7 +119,7 @@ ReplicatedRecoveryBackend::maybe_push_shards(
         });
       });
     });
-  }).then_interruptible([this, soid] {
+  }).then_interruptible([FNAME, this, soid] {
     auto &recovery = get_recovering(soid);
     if (auto push_info = recovery.pushing.begin();
         push_info != recovery.pushing.end()) {
@@ -127,71 +132,95 @@ ReplicatedRecoveryBackend::maybe_push_shards(
                                                    recovery.pull_info->stat,
                                                    false);
     } else {
-      // no pulls, no pushes
+      DEBUGDPP("no shard misses {} any more", pg, soid);
+      pg.get_recovery_handler()->abandon_recovery(soid);
     }
     return seastar::make_ready_future<>();
-  }).handle_exception_interruptible([this, soid](auto e) {
-    auto &recovery = get_recovering(soid);
-    if (recovery.obc) {
-      recovery.obc->drop_recovery_read();
-    }
-    recovery.drop_clone_locks();
-    recovering.erase(soid);
-    return seastar::make_exception_future<>(e);
+  }).handle_exception_interruptible([FNAME, this, soid, version](auto e) {
+    // This is not called if the interval has changed, so what failed is a read
+    // of the primary's own copy. Trying again would not help. As in the
+    // classic OSD, the primary misses the object from now on.
+    ERRORDPP("cannot read the primary's own copy of {}: {}", pg, soid, e);
+    pg.get_clog_error() << pg.get_pgid() << " missing primary copy of "
+                        << soid << ", will try copies on other OSDs";
+    on_load_failure(soid, version);
+    return seastar::now();
   });
 }
 
 RecoveryBackend::interruptible_future<>
 ReplicatedRecoveryBackend::maybe_pull_missing_obj(
-  const hobject_t& soid,
+  hobject_t soid,
   eversion_t need)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::maybe_pull_missing_obj);
   DEBUGDPP("{}, {}", pg, soid, need);
-  pg_missing_tracker_t local_missing = pg.get_local_missing();
-  if (!local_missing.is_missing(soid)) {
-    // object is not missing, don't pull
-    return seastar::make_ready_future<>();
-  }
-  return interruptor::repeat_eagain([this, soid, need] {
-    using prepare_pull_iertr =
-      crimson::osd::ObjectContextLoader::load_obc_iertr::extend<
-        crimson::ct_error::eagain>;
+  // if the object is not missing, there is nothing to pull
+  bool pulled = !pg.is_missing_object(soid);
+  while (!pulled) {
+    // Only a clone needs its head, for the snap set. Do not load a head that
+    // is to be pulled: the primary may have an old or damaged copy of it.
+    auto head_manager = pg.obc_loader.get_obc_manager(
+      soid.get_head(), false /* resolve_clone */);
+    crimson::osd::ObjectContextRef head;
+    if (soid.is_snap()) {
+      const bool loaded = co_await pg.obc_loader.load_and_lock(
+        head_manager, RWState::RWREAD
+      ).si_then([]() -> bool {
+        return true;
+      }).handle_error_interruptible(
+        crimson::osd::PG::load_obc_ertr::all_same_way(
+          [](const auto&) -> bool {
+          return false;
+        })
+      );
+      if (!loaded) {
+        // marks the head as missing, and the next attempt starts with that
+        on_load_failure(soid, need);
+        throw std::runtime_error(
+          fmt::format("cannot load the head of {}", soid));
+      }
+      if (pg.is_missing_object(soid.get_head())) {
+        // since this recovery was started
+        throw std::runtime_error(
+          fmt::format("the head of {} is missing", soid));
+      }
+      head = head_manager.get_head_obc();
+    }
+    if (pg.get_peering_state().get_missing_loc()
+          .get_locations(soid).empty()) {
+      // The source of the last attempt has gone down, or does not have the
+      // object after all, and there is no other. Fail, so that our caller
+      // ends the recovery: the object is unfound now, which everyone who
+      // needs it checks before starting another one.
+      WARNDPP("no source is left for {}", pg, soid);
+      throw std::runtime_error(
+        fmt::format("no source is left for {}", soid));
+    }
+    auto& recovery_waiter = get_recovering(soid);
+    // from the last attempt, if that was answered at all
+    recovery_waiter.obc.reset();
+    auto& pull_info = recovery_waiter.pull_info.emplace();
+    PullOp pull_op;
+    prepare_pull(head, pull_op, pull_info, soid, need);
+    head_manager.release();
+    // Wait from now on. The answer, or the news that the source has gone
+    // down, can come before the send returns.
+    auto answered = recovery_waiter.wait_for_pull();
+    const int source = pull_info.from.osd;
 
-    return seastar::do_with(
-      PullOp{},
-      [this, soid, need](PullOp &pull_op) {
-        return pg.obc_loader.with_obc<RWState::RWREAD>(soid.get_head(),
-          [this, soid, need, &pull_op](auto head, auto) {
-          auto& recovery_waiter = get_recovering(soid);
-          recovery_waiter.pull_info.emplace();
-          auto &pull_info = *recovery_waiter.pull_info;
-          prepare_pull(head, pull_op, pull_info, soid, need);
-          return seastar::now();
-        }).si_then([this, soid, &pull_op]() {
-            auto& recovery_waiter = get_recovering(soid);
-            auto &pull_info = *recovery_waiter.pull_info;
-            auto msg = crimson::make_message<MOSDPGPull>();
-            msg->from = pg.get_pg_whoami();
-            msg->set_priority(pg.get_recovery_op_priority());
-            msg->pgid = pg.get_pgid();
-            msg->map_epoch = pg.get_osdmap_epoch();
-            msg->min_epoch = pg.get_last_peering_reset();
-            msg->set_pulls({std::move(pull_op)});
-            return shard_services.send_to_osd(
-              pull_info.from.osd,
-              std::move(msg),
-              pg.get_osdmap_epoch()
-            ).then([this, soid]() -> prepare_pull_iertr::future<> {
-                auto& recovery_waiter = get_recovering(soid);
-                return recovery_waiter.wait_for_pull();
-              });
-           });
-       });
-  }).handle_error_interruptible(
-    crimson::ct_error::assert_all("{} {} error with {} need {}",
-                                      std::cref(pg), FNAME, soid, need)
-  );
+    auto msg = crimson::make_message<MOSDPGPull>();
+    msg->from = pg.get_pg_whoami();
+    msg->set_priority(pg.get_recovery_op_priority());
+    msg->pgid = pg.get_pgid();
+    msg->map_epoch = pg.get_osdmap_epoch();
+    msg->min_epoch = pg.get_last_peering_reset();
+    msg->set_pulls({std::move(pull_op)});
+    co_await interruptor::make_interruptible(
+      shard_services.send_to_osd(
+        source, std::move(msg), pg.get_osdmap_epoch()));
+    pulled = co_await interruptor::make_interruptible(std::move(answered));
+  }
 }
 
 RecoveryBackend::interruptible_future<>
@@ -232,6 +261,28 @@ RecoveryBackend::push_delete(
   });
 }
 
+bool RecoveryBackend::is_lost_on_primary(const hobject_t& soid) const
+{
+  // The delete of an object that some shard misses is in here as such. An
+  // object that only backfill recovers is not, and existed when backfill
+  // listed it.
+  const auto& missing_loc = pg.get_peering_state().get_missing_loc();
+  return missing_loc.needs_recovery(soid) && !missing_loc.is_deleted(soid);
+}
+
+RecoveryBackend::interruptible_future<>
+RecoveryBackend::recover_deleted_by_client(
+  hobject_t soid,
+  eversion_t need)
+{
+  LOG_PREFIX(RecoveryBackend::recover_deleted_by_client);
+  DEBUGDPP("{}, {}", pg, soid, need);
+  co_await push_delete(soid, need);
+  object_stat_sum_t stat_diff;
+  stat_diff.num_objects_recovered = 1;
+  pg.get_recovery_handler()->on_global_recover(soid, stat_diff, true);
+}
+
 RecoveryBackend::interruptible_future<>
 RecoveryBackend::handle_recovery_delete(
   Ref<MOSDPGRecoveryDelete> m)
@@ -256,83 +307,88 @@ RecoveryBackend::handle_recovery_delete(
 
 RecoveryBackend::interruptible_future<>
 RecoveryBackend::on_local_recover_persist(
-  const hobject_t& soid,
-  const ObjectRecoveryInfo& _recovery_info,
+  hobject_t soid,
+  const ObjectRecoveryInfo& recovery_info,
   bool is_delete,
-  epoch_t epoch_frozen)
+  ceph::os::Transaction&& txn,
+  epoch_t epoch_frozen,
+  bool is_repair)
 {
-  LOG_PREFIX(ReplicatedRecoveryBackend::on_local_recover_persist);
-  DEBUGDPP("", pg);
-  return seastar::do_with(
-    ceph::os::Transaction(),
-    [FNAME, this, soid, &_recovery_info, is_delete, epoch_frozen](auto &t) {
-    return pg.get_recovery_handler()->on_local_recover(
-      soid, _recovery_info, is_delete, t,
-      pg.get_peering_state().is_repair()
-    ).then_interruptible([FNAME, this, &t] {
-      DEBUGDPP("submitting transaction", pg);
-      return crimson::os::with_store_do_transaction(
-        shard_services.get_store(pg.get_store_index()),
-        coll, std::move(t));
-    }).then_interruptible(
-      [this, epoch_frozen, last_complete = pg.get_info().last_complete,
-       version = _recovery_info.version] {
-      // Only now is the recovered/deleted object actually durable in the
-      // local object store; let a waiting scrub chunk scan proceed against it.
-      pg.scrubber.on_log_update(version);
-      pg.get_recovery_handler()->_committed_pushed_object(epoch_frozen, last_complete);
-      return seastar::make_ready_future<>();
+  LOG_PREFIX(RecoveryBackend::on_local_recover_persist);
+  DEBUGDPP("{}", pg, soid);
+  ceph::os::Transaction t = std::move(txn);
+  const eversion_t version = recovery_info.version;
+  auto* recovery_handler = pg.get_recovery_handler();
+
+  // the commit, and the last_complete that is durable then
+  using submitted_t = std::tuple<seastar::future<>, eversion_t>;
+  auto submit = [&]() -> submitted_t {
+    recovery_handler->on_local_recover(
+      soid, recovery_info, is_delete, t, is_repair);
+    const eversion_t last_complete = pg.get_info().last_complete;
+    DEBUGDPP("submitting transaction", pg);
+    auto committed = crimson::os::with_store_do_transaction(
+      shard_services.get_store(pg.get_store_index()),
+      coll, std::move(t));
+    // this can write the PG info too, so only after t
+    if (pg.is_primary()) {
+      pg.publish_stats_to_osd();
+    }
+    return submitted_t{std::move(committed), last_complete};
+  };
+  std::optional<submitted_t> submitted;
+  if (soid.is_snap()) {
+    // TODO: avoid seastar::async https://tracker.ceph.com/issues/67704
+    auto res = co_await interruptor::async([&]() -> submitted_t {
+      recovery_handler->update_snap_mapper(soid, recovery_info, is_delete, t);
+      return submit();
     });
-  });
+    submitted.emplace(std::move(res));
+  } else {
+    submitted.emplace(submit());
+  }
+  auto& [committed, last_complete] = *submitted;
+  co_await interruptor::make_interruptible(std::move(committed));
+
+  // Only now is the recovered/deleted object actually durable in the
+  // local object store; let a waiting scrub chunk scan proceed against it.
+  pg.scrubber.on_log_update(version);
+  recovery_handler->_committed_pushed_object(epoch_frozen, last_complete);
 }
 
 RecoveryBackend::interruptible_future<>
 RecoveryBackend::local_recover_delete(
-  const hobject_t& soid,
+  hobject_t soid,
   eversion_t need,
   epoch_t epoch_to_freeze)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::local_recover_delete);
   DEBUGDPP("{}, {}", pg, soid, need);
-  return backend->load_metadata(soid).safe_then_interruptible([FNAME, this]
-    (auto lomt) -> interruptible_future<> {
-    if (lomt->os.exists) {
-      return seastar::do_with(ceph::os::Transaction(),
-        [FNAME, this, lomt = std::move(lomt)](auto& txn) mutable {
-        return interruptor::async([this, lomt=std::move(lomt), &txn] {
-          pg.remove_maybe_snapmapped_object(txn, lomt->os.oi.soid);
-        }).then_interruptible(
-	  [FNAME, this, &txn]() mutable {
-	  DEBUGDPP("submitting transaction", pg);
-	  return crimson::os::with_store_do_transaction(
-      shard_services.get_store(pg.get_store_index()),
-      coll,
-      std::move(txn));
-	});
-      });
+  // Do not look at the object first. A non-primary shard of an EC pool has
+  // no snap set on its head objects, so they cannot be loaded there, and
+  // the store accepts the removal of an object that does not exist.
+  ceph::os::Transaction txn;
+  txn.remove(
+    coll->get_cid(),
+    ghobject_t{soid, ghobject_t::NO_GEN, pg.get_pg_whoami().shard});
+  ObjectRecoveryInfo recovery_info;
+  recovery_info.soid = soid;
+  recovery_info.version = need;
+  const bool was_missing = pg.is_primary() && pg.is_missing_object(soid);
+  // removes the object and its snap mapping, and takes it out of the missing
+  // set, in one transaction
+  co_await on_local_recover_persist(
+    soid, recovery_info, true, std::move(txn), epoch_to_freeze,
+    pg.get_peering_state().is_repair());
+  if (was_missing) {
+    // The obc can be from before the primary lost the object. Client requests
+    // still wait for the end of this recovery, and must then find that the
+    // object is gone. If the primary did not miss the object, they do not
+    // wait, and can have created it again by now.
+    if (auto obc = pg.obc_registry.maybe_get_cached_obc(soid)) {
+      obc->set_does_not_exist();
     }
-    return seastar::make_ready_future<>();
-  }).safe_then_interruptible([this, soid, epoch_to_freeze, need] {
-    return seastar::do_with(
-      ObjectRecoveryInfo(),
-      [soid, need, this, epoch_to_freeze](auto &recovery_info) {
-      recovery_info.soid = soid;
-      recovery_info.version = need;
-      return on_local_recover_persist(soid, recovery_info,
-                                      true, epoch_to_freeze);
-    });
-  }, PGBackend::load_metadata_ertr::all_same_way(
-      [this, soid, epoch_to_freeze, need] (auto e) {
-      return seastar::do_with(
-        ObjectRecoveryInfo(),
-        [soid, need, this, epoch_to_freeze](auto &recovery_info) {
-        recovery_info.soid = soid;
-        recovery_info.version = need;
-        return on_local_recover_persist(soid, recovery_info,
-                                        true, epoch_to_freeze);
-      });
-    })
-  );
+  }
 }
 
 RecoveryBackend::interruptible_future<>
@@ -510,15 +566,14 @@ void ReplicatedRecoveryBackend::prepare_pull(
 
   pg_missing_tracker_t local_missing = pg.get_local_missing();
   const auto missing_iter = local_missing.get_items().find(soid);
-  auto &m = pg.get_missing_loc_shards();
-  assert(m.contains(soid));
-  auto &locs = m.at(soid);
-  auto iter = locs.begin();
-  assert(iter != locs.end());
-  pg_shard_t fromshard = *(iter);
+  const auto &locs =
+    pg.get_peering_state().get_missing_loc().get_locations(soid);
+  // maybe_pull_missing_obj() has checked that there is one
+  ceph_assert(!locs.empty());
+  pg_shard_t fromshard = *(locs.begin());
 
-  auto [recovery_info, clone_locks] =
-    set_recovery_info(soid, head_obc->ssc);
+  auto [recovery_info, clone_locks] = set_recovery_info(
+    soid, head_obc ? head_obc->ssc : crimson::osd::SnapSetContextRef{});
   pull_op.recovery_info = std::move(recovery_info);
   pull_info.clone_locks = std::move(clone_locks);
   pull_op.soid = soid;
@@ -830,6 +885,16 @@ ReplicatedRecoveryBackend::get_shards_to_push(const hobject_t& soid) const
   return shards;
 }
 
+/// The answer to a pull of an object that this OSD cannot provide
+static PushOp make_blank_push_op(const hobject_t& soid)
+{
+  PushOp push_op;
+  push_op.soid = soid;
+  push_op.version = eversion_t();
+  push_op.recovery_info.version = eversion_t();
+  return push_op;
+}
+
 RecoveryBackend::interruptible_future<>
 ReplicatedRecoveryBackend::handle_pull(Ref<MOSDPGPull> m)
 {
@@ -870,13 +935,21 @@ ReplicatedRecoveryBackend::handle_pull(Ref<MOSDPGPull> m)
           pg.get_clog_error() << pg.get_pgid() << " " << from
                               << " tried to pull " << pull_op.soid
                               << " but got " << e.message();
-          PushOp push_op;
-          push_op.soid = pull_op.soid;
-          push_op.version = eversion_t();
-          push_op.recovery_info.version = eversion_t();
-          return interruptor::make_ready_future<PushOp>(std::move(push_op));
+          return interruptor::make_ready_future<PushOp>(
+            make_blank_push_op(pull_op.soid));
         })
-      ).then_interruptible([this, from](auto push_op) {
+      ).handle_exception_interruptible(
+        [FNAME, this, from, &pull_op](std::exception_ptr e) {
+        // It cannot be read, or its metadata does not decode. Without an
+        // answer the primary would wait for the rest of the interval.
+        ERRORDPP("{} tried to pull {} but reading it failed: {}",
+                 pg, from, pull_op.soid, e);
+        pg.get_clog_error() << pg.get_pgid() << " " << from
+                            << " tried to pull " << pull_op.soid
+                            << " but it could not be read";
+        return seastar::make_ready_future<PushOp>(
+          make_blank_push_op(pull_op.soid));
+      }).then_interruptible([this, from](auto push_op) {
         auto msg = crimson::make_message<MOSDPGPush>();
         msg->from = pg.get_pg_whoami();
         msg->pgid = pg.get_pgid();
@@ -896,6 +969,7 @@ RecoveryBackend::interruptible_future<bool>
 ReplicatedRecoveryBackend::_handle_pull_response(
   pg_shard_t from,
   PushOp& push_op,
+  std::optional<pushed_md_t> md,
   PullOp* response)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::handle_pull);
@@ -918,7 +992,8 @@ ReplicatedRecoveryBackend::_handle_pull_response(
     pull_info.recovery_info.version = push_op.version;
 
   if (pull_info.recovery_progress.first) {
-    auto [oi, ssc] = get_md_from_push_op(push_op);
+    ceph_assert(md);
+    auto& [oi, ssc] = *md;
 
     // If clone, head has the ssc
     if (!pull_info.recovery_info.soid.is_head()) {
@@ -977,20 +1052,13 @@ ReplicatedRecoveryBackend::_handle_pull_response(
     pull_info.clone_locks.clear();
     auto manager = pg.obc_loader.get_obc_manager(
       recovery_waiter.obc);
-    manager.lock_excl_sync(); /* cannot already be locked */
-    co_await pg.get_recovery_handler()->on_local_recover(
-      push_op.soid, get_recovering(push_op.soid).pull_info->recovery_info,
-      false, t,
-      pg.get_peering_state().is_repair()
-    );
+    // Wait for reads that began before the primary lost its copy of the
+    // object, and for the recovery of another clone that uses this one.
+    co_await manager.lock_excl();
     DEBUGDPP("submitting transaction, complete", pg);
-    co_await interruptor::make_interruptible(
-      crimson::os::with_store_do_transaction(
-        shard_services.get_store(pg.get_store_index()),
-        coll, std::move(t)));
-    // Only now is the pulled object actually durable in the local object
-    // store; let a waiting scrub chunk scan on this shard proceed against it.
-    pg.scrubber.on_log_update(pull_info.recovery_info.version);
+    co_await on_local_recover_persist(
+      push_op.soid, pull_info.recovery_info, false, std::move(t),
+      pg.get_osdmap_epoch(), pg.get_peering_state().is_repair());
   } else {
     response->soid = push_op.soid;
     response->recovery_info = pull_info.recovery_info;
@@ -1077,20 +1145,43 @@ ReplicatedRecoveryBackend::handle_pull_response(
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::handle_pull_response);
   PushOp& push_op = m->pushes[0]; //TODO: only one push per message for now.
-  if (push_op.version == eversion_t()) {
-    // replica doesn't have it!
+  WaitForObjectRecoveryRef waiter;
+  if (is_recovering(push_op.soid)) {
+    waiter = &get_recovering(push_op.soid);
+  }
+  if (!waiter || !waiter->is_pulling() ||
+      !waiter->pull_info ||
+      waiter->pull_info->from != m->from ||
+      waiter->pull_info->applying) {
+    // The source was reported down after it had answered, and the pull has
+    // been repeated from another OSD, and may have ended since.
+    DEBUGDPP("dropping a late answer of {} for {}",
+	     pg, m->from, push_op.soid);
+    co_return;
+  }
+  std::optional<pushed_md_t> md;
+  const bool first = waiter->pull_info->recovery_progress.first;
+  if (push_op.version != eversion_t() && first) {
+    md = get_md_from_push_op(push_op);
+  }
+  if (push_op.version == eversion_t() || (first && !md)) {
+    // replica doesn't have it, or its copy is damaged!
     ERRORDPP("{} does not have {}, failing the pull", pg, m->from, push_op.soid);
-    auto &recovery_waiter = get_recovering(push_op.soid);
-    pg.get_recovery_handler()->on_failed_recover({ m->from }, push_op.soid,
-	recovery_waiter.pull_info->recovery_info.version);
+    // the pull itself does not know the version before the first answer
+    eversion_t need;
+    pg.get_peering_state().get_missing_loc().needs_recovery(
+      push_op.soid, &need);
+    pg.get_recovery_handler()->on_failed_recover(
+      { m->from }, push_op.soid, need);
     // on_failed_recover() only marks the object missing on the sending peer;
     // it does not resolve the 'pulled' promise that maybe_pull_missing_obj()
     // is parked on.  Fail that wait explicitly, or the puller - and every
     // client op blocked behind it - hangs until the next peering interval.
-    // repeat_pull() completes it with eagain so recovery retries, and since
-    // the peer has just been marked missing the retry picks another shard.
+    // repeat_pull() completes it so that recovery retries, and since the
+    // peer has just been marked missing the retry picks another shard, or
+    // ends the recovery if there is none.
     // Classic does the same via _failed_pull() -> on_failed_pull()+clear_pull().
-    recovery_waiter.repeat_pull();
+    waiter->repeat_pull();
     co_return;
   }
 
@@ -1099,14 +1190,18 @@ ReplicatedRecoveryBackend::handle_pull_response(
 
   pg_shard_t from = m->from;
 
-  epoch_t epoch_frozen = pg.get_osdmap_epoch();
+  waiter->pull_info->applying = true;
   const bool complete = co_await _handle_pull_response(
-    from, push_op, &response);
+    from, push_op, std::move(md), &response);
 
   if (complete) {
-    pg.get_recovery_handler()->_committed_pushed_object(
-      epoch_frozen, pg.get_info().last_complete);
-    get_recovering(push_op.soid).set_pulled();
+    waiter->set_pulled();
+    co_return;
+  }
+  waiter->pull_info->applying = false;
+  if (waiter->pull_info->source_lost) {
+    DEBUGDPP("{} is down, pulling {} again", pg, from, push_op.soid);
+    waiter->repeat_pull();
   } else {
     auto reply = crimson::make_message<MOSDPGPull>();
     reply->from = pg.get_pg_whoami();
@@ -1149,11 +1244,15 @@ ReplicatedRecoveryBackend::handle_push(
   response.soid = push_op.recovery_info.soid;
 
   if (first) {
-    auto [oi, ssc] = get_md_from_push_op(push_op);
+    auto md = get_md_from_push_op(push_op);
+    if (!md) {
+      // the primary has an obc of the object, from the same attributes
+      throw crimson::osd::invalid_argument();
+    }
     replica_push_targets[push_op.recovery_info.soid] =
       pg.obc_loader.create_cached_obc_from_push_data(
-	oi,
-	ssc,
+	md->first,
+	md->second,
 	push_op.attrset);
   }
 
@@ -1166,7 +1265,6 @@ ReplicatedRecoveryBackend::handle_push(
     push_op.attrset,
     std::move(push_op.omap_entries), &t);
 
-  epoch_t epoch_frozen = pg.get_osdmap_epoch();
   DEBUGDPP("submitting transaction", pg);
 
   if (complete) {
@@ -1175,21 +1273,10 @@ ReplicatedRecoveryBackend::handle_push(
     auto manager = pg.obc_loader.get_obc_manager(ptiter->second);
     manager.lock_excl_sync(); /* cannot already be locked */
 
-    co_await pg.get_recovery_handler()->on_local_recover(
+    co_await on_local_recover_persist(
       push_op.recovery_info.soid, push_op.recovery_info,
-      false, t, m->is_repair);
-
-    co_await interruptor::make_interruptible(
-      crimson::os::with_store_do_transaction(
-        shard_services.get_store(pg.get_store_index()),
-        coll, std::move(t)));
+      false, std::move(t), pg.get_osdmap_epoch(), m->is_repair);
     replica_push_targets.erase(ptiter);
-
-    // Only now is the pushed object actually durable in the local object
-    // store; let a waiting scrub chunk scan on this shard proceed against it.
-    pg.scrubber.on_log_update(push_op.recovery_info.version);
-    pg.get_recovery_handler()->_committed_pushed_object(
-      epoch_frozen, pg.get_info().last_complete);
   } else {
     co_await interruptor::make_interruptible(
       crimson::os::with_store_do_transaction(
@@ -1491,6 +1578,10 @@ RecoveryBackend::handle_recovery_delete_reply(
 {
   auto& p = m->objects.front();
   hobject_t soid = p.first;
+  if (!is_recovering(soid)) {
+    // that attempt has ended, and the next one sends the delete again
+    return seastar::now();
+  }
   ObjectRecoveryInfo recovery_info;
   recovery_info.version = p.second;
   pg.get_recovery_handler()->on_peer_recover(m->from, soid, recovery_info);
@@ -1528,28 +1619,34 @@ ReplicatedRecoveryBackend::handle_recovery_op(
   }
 }
 
-std::pair<object_info_t, crimson::osd::SnapSetContextRef>
+std::optional<ReplicatedRecoveryBackend::pushed_md_t>
 ReplicatedRecoveryBackend::get_md_from_push_op(PushOp &push_op)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::get_md_from_push_op);
-  object_info_t oi;
-  oi.decode(push_op.attrset.at(OI_ATTR));
-  assert(oi.soid == push_op.soid);
+  const auto oi_attr_iter = push_op.attrset.find(OI_ATTR);
+  const auto ss_attr_iter = push_op.attrset.find(SS_ATTR);
+  if (oi_attr_iter == push_op.attrset.end() ||
+      (push_op.soid.is_head() && ss_attr_iter == push_op.attrset.end())) {
+    ERRORDPP("{} without an object info or a snapset", pg, push_op.soid);
+    return std::nullopt;
+  }
+  try {
+    object_info_t oi(oi_attr_iter->second);
+    assert(oi.soid == push_op.soid);
 
-  crimson::osd::SnapSetContextRef ssc;
-  if (auto ss_attr_iter = push_op.attrset.find(SS_ATTR);
-      ss_attr_iter != push_op.attrset.end()) {
-    try {
+    crimson::osd::SnapSetContextRef ssc;
+    if (ss_attr_iter != push_op.attrset.end()) {
       ssc = new crimson::osd::SnapSetContext(
 	push_op.soid.get_snapdir());
       ssc->snapset = SnapSet(ss_attr_iter->second);
       ssc->exists = true;
-    } catch (const buffer::error&) {
-      WARNDPP("unable to decode SnapSet", pg);
-      throw crimson::osd::invalid_argument();
     }
+    return pushed_md_t{std::move(oi), std::move(ssc)};
+  } catch (const buffer::error& e) {
+    ERRORDPP("unable to decode the metadata of {}: {}",
+	     pg, push_op.soid, e.what());
+    return std::nullopt;
   }
-  return std::make_pair(std::move(oi), std::move(ssc));
 }
 
 }

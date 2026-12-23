@@ -1,11 +1,16 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
+#include <chrono>
 #include <utility>
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <fmt/ranges.h>
+
+#include <seastar/core/sleep.hh>
+#include <seastar/util/later.hh>
 
 #include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
@@ -17,7 +22,6 @@
 #include "crimson/osd/pg_backend.h"
 #include "crimson/osd/pg_recovery.h"
 
-#include "messages/MOSDPGRecoveryDelete.h"
 #include "osd/osd_types.h"
 #include "osd/PeeringState.h"
 
@@ -75,6 +79,20 @@ PGRecovery::start_recovery_ops(
   max_to_start -= start_primary_recovery_ops(trigger, max_to_start, &started);
   if (max_to_start > 0) {
     max_to_start -= start_replica_recovery_ops(trigger, max_to_start, &started);
+  }
+  if (started.empty() && pg->get_peering_state().needs_recovery()) {
+    // All that is left waits for something else, and our caller tries again
+    // as soon as we return. Wait for one of the recoveries in progress, such
+    // as that of a head which a client needs, or else for the peers to tell
+    // what they have of the unfound objects.
+    auto& recovering = pg->get_recovery_backend()->recovering;
+    if (auto it = recovering.begin(); it != recovering.end()) {
+      DEBUGDPP("nothing to start, waiting for {}", *pg->get_dpp(), it->first);
+      started.emplace_back(it->second->wait_for_recovered(trigger));
+    } else {
+      DEBUGDPP("nothing to start", *pg->get_dpp());
+      started.emplace_back(seastar::sleep(std::chrono::milliseconds(10)));
+    }
   }
 
   co_await interruptor::when_all_succeed(std::move(started));
@@ -314,6 +332,7 @@ PGRecovery::recover_missing(
   auto [recovering, added] = pg->get_recovery_backend()->add_recovering(soid);
   if (added) {
     DEBUGDPP("{} v {}, new recovery", *pg->get_dpp(), soid, need);
+    RecoveryBackend::WaitForObjectRecoveryRef attempt = &recovering;
     if (pg->get_peering_state().get_missing_loc().is_deleted(soid)) {
       return recovering.wait_track_blocking(
 	trigger,
@@ -325,8 +344,9 @@ PGRecovery::recover_missing(
 	  ? recover_object_with_throttle(soid, need)
 	  : recover_object(soid, need)
 	).handle_exception_interruptible(
-	  [=, this, soid = std::move(soid)] (auto e) {
-	  on_failed_recover({ pg->get_pg_whoami() }, soid, need);
+	  [FNAME, this, soid, attempt] (std::exception_ptr e) {
+	  ERRORDPP("recovery of {} failed: {}", *pg->get_dpp(), soid, e);
+	  abandon_recovery(soid, attempt.get());
 	  return seastar::make_ready_future<>();
 	})
       );
@@ -373,12 +393,14 @@ RecoveryBackend::interruptible_future<> PGRecovery::prep_object_replica_pushes(
   auto [recovering, added] = pg->get_recovery_backend()->add_recovering(soid);
   if (added) {
     DEBUGDPP("soid {} v {}, new recovery", *pg->get_dpp(), soid, need);
+    RecoveryBackend::WaitForObjectRecoveryRef attempt = &recovering;
     return recovering.wait_track_blocking(
       trigger,
       recover_object_with_throttle(soid, need)
       .handle_exception_interruptible(
-	[=, this, soid = std::move(soid)] (auto e) {
-	on_failed_recover({ pg->get_pg_whoami() }, soid, need);
+	[FNAME, this, soid, attempt] (std::exception_ptr e) {
+	ERRORDPP("recovery of {} failed: {}", *pg->get_dpp(), soid, e);
+	abandon_recovery(soid, attempt.get());
 	return seastar::make_ready_future<>();
       })
     );
@@ -387,8 +409,32 @@ RecoveryBackend::interruptible_future<> PGRecovery::prep_object_replica_pushes(
   }
 }
 
-RecoveryBackend::interruptible_future<>
-PGRecovery::on_local_recover(
+void PGRecovery::update_snap_mapper(
+  const hobject_t& soid,
+  const ObjectRecoveryInfo& recovery_info,
+  const bool is_delete,
+  ceph::os::Transaction& t)
+{
+  LOG_PREFIX(PGRecovery::update_snap_mapper);
+  DEBUGDPP("{}", *pg->get_dpp(), soid);
+  ceph_assert(soid.is_snap());
+  OSDriver::OSTransaction _t(pg->get_osdriver().get_transaction(&t));
+  [[maybe_unused]] int r = pg->get_snap_mapper().remove_oid(soid, &_t);
+  assert(r == 0 || r == -ENOENT);
+
+  if (!is_delete) {
+    set<snapid_t> snaps;
+    auto p = recovery_info.ss.clone_snaps.find(soid.snap);
+    if (p != recovery_info.ss.clone_snaps.end()) {
+      snaps.insert(p->second.begin(), p->second.end());
+      pg->get_snap_mapper().add_oid(recovery_info.soid, snaps, &_t);
+    } else {
+      ERRORDPP("{} had no clone_snaps", *pg->get_dpp(), soid);
+    }
+  }
+}
+
+void PGRecovery::on_local_recover(
   const hobject_t& soid,
   const ObjectRecoveryInfo& recovery_info,
   const bool is_delete,
@@ -408,45 +454,24 @@ PGRecovery::on_local_recover(
     }
   }
 
-  return RecoveryBackend::interruptor::async(
-    [soid, &recovery_info, is_delete, &t, is_repair, FNAME, this] {
-    if (soid.is_snap()) {
-      OSDriver::OSTransaction _t(pg->get_osdriver().get_transaction(&t));
-      [[maybe_unused]] int r = pg->get_snap_mapper().remove_oid(soid, &_t);
-      assert(r == 0 || r == -ENOENT);
+  pg->get_peering_state().recover_got(soid,
+    recovery_info.version, is_delete, t);
 
-      if (!is_delete) {
-        set<snapid_t> snaps;
-        auto p = recovery_info.ss.clone_snaps.find(soid.snap);
-        if (p != recovery_info.ss.clone_snaps.end()) {
-          snaps.insert(p->second.begin(), p->second.end());
-          pg->get_snap_mapper().add_oid(recovery_info.soid, snaps, &_t);
-        } else {
-          ERRORDPP("{} had no clone_snaps", *pg->get_dpp(), soid);
-        }
-      }
+  // Increment OSD-level repair counter when this OSD recovers an object during repair
+  if (is_repair) {
+    pg->inc_osd_stat_repaired();
+  }
+
+  if (pg->is_primary()) {
+    if (!is_delete) {
+      auto& obc = pg->get_recovery_backend()->get_recovering(soid).obc; //TODO: move to pg backend?
+      obc->obs.exists = true;
+      obc->obs.oi = recovery_info.oi;
     }
-
-    pg->get_peering_state().recover_got(soid,
-      recovery_info.version, is_delete, t);
-
-    // Increment OSD-level repair counter when this OSD recovers an object during repair
-    if (is_repair) {
-      pg->inc_osd_stat_repaired();
+    if (!pg->is_unreadable_object(soid)) {
+      pg->get_recovery_backend()->get_recovering(soid).set_readable();
     }
-
-    if (pg->is_primary()) {
-      if (!is_delete) {
-        auto& obc = pg->get_recovery_backend()->get_recovering(soid).obc; //TODO: move to pg backend?
-        obc->obs.exists = true;
-        obc->obs.oi = recovery_info.oi;
-      }
-      if (!pg->is_unreadable_object(soid)) {
-        pg->get_recovery_backend()->get_recovering(soid).set_readable();
-      }
-      pg->publish_stats_to_osd();
-    }
-  });
+  }
 }
 
 void PGRecovery::on_global_recover (
@@ -485,6 +510,62 @@ void PGRecovery::on_failed_recover(
   }
 }
 
+void PGRecovery::abandon_recovery(
+  const hobject_t& soid,
+  const RecoveryBackend::WaitForObjectRecovery* attempt)
+{
+  LOG_PREFIX(PGRecovery::abandon_recovery);
+  auto* recovery_backend = pg->get_recovery_backend();
+  if (!recovery_backend->is_recovering(soid)) {
+    return;
+  }
+  RecoveryBackend::WaitForObjectRecoveryRef waiter =
+    &recovery_backend->get_recovering(soid);
+  if (attempt && attempt != waiter.get()) {
+    DEBUGDPP("{} is being recovered again", *pg->get_dpp(), soid);
+    return;
+  }
+  DEBUGDPP("{}", *pg->get_dpp(), soid);
+  if (waiter->obc) {
+    // A pull sets the obc with its first answer. The recovery read begins
+    // later, when all of the object is there.
+    if (waiter->obc->has_recovery_read()) {
+      waiter->obc->drop_recovery_read();
+    }
+    waiter->obc.reset();
+  }
+  waiter->drop_clone_locks();
+  recovery_backend->remove_recovering(soid);
+  waiter->set_recovered();
+  // start over from the oldest missing object, or this one is not tried again
+  pg->get_peering_state().set_last_requested(0);
+}
+
+void PGRecovery::on_failed_pull(
+  const set<pg_shard_t>& from,
+  const hobject_t& soid,
+  const eversion_t& v)
+{
+  LOG_PREFIX(PGRecovery::on_failed_pull);
+  auto& peering_state = pg->get_peering_state();
+  abandon_recovery(soid);
+  for (auto pg_shard : from) {
+    // The primary itself can be one of them. A stray that went down since it
+    // failed has been forgotten already.
+    if (pg_shard != pg->get_pg_whoami() &&
+        !peering_state.has_peer_info(pg_shard)) {
+      continue;
+    }
+    if (!peering_state.get_peer_missing(pg_shard).is_missing(soid)) {
+      peering_state.force_object_missing(pg_shard, soid, v);
+    }
+  }
+  ERRORDPP("{} v {} from shards {}, reps on {}, unfound? {}",
+           *pg->get_dpp(), soid, v, from,
+           peering_state.get_missing_loc().get_locations(soid),
+           peering_state.get_missing_loc().is_unfound(soid));
+}
+
 void PGRecovery::on_peer_recover(
   pg_shard_t peer,
   const hobject_t &oid,
@@ -519,6 +600,11 @@ PGRecovery::do_request_replica_scan(
   DEBUGDPP("target.osd={}", *pg->get_dpp(), target.osd);
   try {
     auto releaser = co_await get_backfill_throttle();
+    if (!backfill_state || backfill_state->is_suspended()) {
+      DEBUGDPP("backfill has ended or is suspended, not scanning osd.{}",
+               *pg->get_dpp(), target.osd);
+      co_return;
+    }
     replica_scan_throttle_releasers.erase(target);
     replica_scan_throttle_releasers.emplace(target, std::move(releaser));
     std::ignore = pg->get_shard_services().send_to_osd(
@@ -625,28 +711,114 @@ void PGRecovery::enqueue_push(
   LOG_PREFIX(PGRecovery::enqueue_push);
   DEBUGDPP("obj={} v={} peers={}", *pg->get_dpp(), obj, v, peers);
   auto &peering_state = pg->get_peering_state();
-  auto [recovering, added] = pg->get_recovery_backend()->add_recovering(obj);
-  if (!added)
-    return;
-  peering_state.prepare_backfill_for_missing(obj, v, peers);
-  // get_backfill_throttle() transfers any retry reservation to this push.
-  // Releasing it here would make the same work acquire and pay for QoS twice.
-  std::ignore = recover_object_with_throttle(obj, v).\
-  handle_exception_interruptible([] (auto) {
-    ceph_abort_msg("got exception on backfill's push");
-    return seastar::make_ready_future<>();
-  }).then_interruptible([this, FNAME, obj] {
-
-    DEBUGDPP("enqueue_push", *pg->get_dpp());
-    using BackfillState = crimson::osd::BackfillState;
-    if (backfill_state->is_triggered()) {
-      backfill_state->post_event(
-       BackfillState::ObjectPushed(std::move(obj)).intrusive_from_this());
-    } else {
-      backfill_state->process_event(
-       BackfillState::ObjectPushed(std::move(obj)).intrusive_from_this());
+  std::vector<pg_shard_t> not_missing;
+  for (const auto& peer : peers) {
+    if (!peering_state.get_peer_missing(peer).is_missing(obj)) {
+      not_missing.push_back(peer);
     }
-  });
+  }
+  peering_state.prepare_backfill_for_missing(obj, v, not_missing);
+
+  auto [it, added] = backfill_pushes.try_emplace(obj);
+  auto& push = it->second;
+  push.version = std::max(push.version, v);
+  push.peers.insert(peers.begin(), peers.end());
+  if (added || std::exchange(push.on_hold, false)) {
+    // marks the object as recovering before it waits for anything
+    std::ignore = push_for_backfill(obj);
+  }
+}
+
+PGRecovery::interruptible_future<>
+PGRecovery::push_for_backfill(hobject_t obj)
+{
+  LOG_PREFIX(PGRecovery::push_for_backfill);
+  using BackfillState = crimson::osd::BackfillState;
+  auto &peering_state = pg->get_peering_state();
+  auto &missing_loc = peering_state.get_missing_loc();
+  auto *recovery_backend = pg->get_recovery_backend();
+  try {
+    while (true) {
+      auto it = backfill_pushes.find(obj);
+      if (it == backfill_pushes.end()) {
+        DEBUGDPP("{}: backfill has been reset", *pg->get_dpp(), obj);
+        co_return;
+      }
+      hobject_t soid = obj;
+      eversion_t need = it->second.version;
+      if (obj.is_snap() &&
+          peering_state.get_pg_log().get_missing().is_missing(obj.get_head())) {
+        // the snaps of a clone come from the snap set of its head
+        soid = obj.get_head();
+      }
+      missing_loc.needs_recovery(soid, &need);
+      if (missing_loc.is_unfound(soid)) {
+        // Keep the push. As long as the state machine is not told that the
+        // object has been pushed, last_backfill does not move past it.
+        WARNDPP("{} is unfound, backfill cannot push {}",
+                *pg->get_dpp(), soid, obj);
+        it->second.on_hold = true;
+        start_peering_event_operation_listener(
+          PeeringState::UnfoundBackfill());
+        co_return;
+      }
+
+      auto [recovering, added] = recovery_backend->add_recovering(soid);
+      if (added) {
+        RecoveryBackend::WaitForObjectRecoveryRef attempt = &recovering;
+        // get_backfill_throttle() transfers any retry reservation to this
+        // push. Releasing it here would make the same work acquire and pay
+        // for QoS twice.
+        auto fut = missing_loc.is_deleted(soid)
+          ? recovery_backend->recover_delete(soid, need)
+          : recover_object_with_throttle(soid, need);
+        co_await std::move(fut).handle_exception_interruptible(
+          [FNAME, this, soid, attempt] (std::exception_ptr e) {
+          ERRORDPP("push of {} failed: {}", *pg->get_dpp(), soid, e);
+          abandon_recovery(soid, attempt.get());
+          return seastar::make_ready_future<>();
+        });
+      } else {
+        // the recovery that is running has a slot of its own
+        budget_retry_releaser.reset();
+        co_await interruptor::make_interruptible(
+          recovering.wait_for_recovered());
+      }
+
+      if (backfill_state && backfill_state->is_triggered()) {
+        // Nothing had to wait, so the state machine is still handling the
+        // event that led here. It must not get another one before it is done.
+        co_await interruptor::make_interruptible(seastar::yield());
+      }
+      it = backfill_pushes.find(obj);
+      if (!backfill_state || it == backfill_pushes.end()) {
+        DEBUGDPP("{}: backfill has been reset", *pg->get_dpp(), obj);
+        co_return;
+      }
+      // A recovery can end without success, and the peers then still miss the
+      // object.
+      if (std::none_of(
+            it->second.peers.begin(), it->second.peers.end(),
+            [&peering_state, &obj](const auto& peer) {
+            return peering_state.get_peer_missing(peer).is_missing(obj);
+          })) {
+        backfill_pushes.erase(it);
+        break;
+      }
+      DEBUGDPP("{} has not been pushed yet, trying again",
+               *pg->get_dpp(), obj);
+      co_await interruptor::make_interruptible(seastar::yield());
+    }
+    DEBUGDPP("{} pushed", *pg->get_dpp(), obj);
+    backfill_state->process_event(
+      BackfillState::ObjectPushed(std::move(obj)).intrusive_from_this());
+  } catch (const crimson::common::interruption& e) {
+    DEBUGDPP("push of {} interrupted: {}", *pg->get_dpp(), obj, e.what());
+  } catch (...) {
+    ceph_abort_msg(fmt::format(
+      "got unexpected exception on backfill's push of {} for {}: {}",
+      obj, pg->get_pgid(), std::current_exception()));
+  }
 }
 
 void PGRecovery::enqueue_drop(
@@ -667,33 +839,6 @@ void PGRecovery::enqueue_drop(
       spg_t(pg->get_pgid().pgid, target.shard), pg->get_osdmap_epoch());
   }
   req->ls.emplace_back(obj, v);
-}
-
-void PGRecovery::send_recovery_deletes(
-  const hobject_t& obj,
-  const std::vector<pg_shard_t>& peers)
-{
-  LOG_PREFIX(PGRecovery::send_recovery_deletes);
-  DEBUGDPP("obj={}", *pg->get_dpp(), obj);
-  if (!pg->get_recovery_backend()->is_recovering(obj)) {
-    DEBUGDPP("obj={} is not recovering, exiting early", *pg->get_dpp(), obj); 
-    return;
-  }
-  auto& peering_state = pg->get_peering_state();
-  epoch_t min_epoch = pg->get_last_peering_reset();
-  auto& recovering = pg->get_recovery_backend()->get_recovering(obj);
-  for (const auto& peer : peers) {
-    pg_missing_item item;
-    if (peering_state.get_peer_missing(peer).is_missing(obj, &item)) {
-      std::ignore = recovering.wait_for_pushes(peer);
-      spg_t target_pg(pg->get_pgid().pgid, peer.shard);
-      auto msg = crimson::make_message<MOSDPGRecoveryDelete>(
-        pg->get_pg_whoami(), target_pg, pg->get_osdmap_epoch(), min_epoch);
-      msg->objects.push_back(std::make_pair(obj, item.need));
-      std::ignore = pg->get_shard_services().send_to_osd(
-        peer.osd, std::move(msg), pg->get_osdmap_epoch());
-    }
-  }
 }
 
 void PGRecovery::maybe_flush()
@@ -793,6 +938,7 @@ void PGRecovery::reset_backfill_state()
   replica_scan_throttle_releasers.clear();
   budget_retry_releaser.reset();
   budget_retry_in_flight = false;
+  backfill_pushes.clear();
   backfill_state.reset();
 }
 
@@ -848,6 +994,8 @@ void PGRecovery::backfill_suspended()
   using BackfillState = crimson::osd::BackfillState;
   backfill_state->process_event(
     BackfillState::SuspendBackfill{}.intrusive_from_this());
+  // a target that is too full does not answer its scan request
+  replica_scan_throttle_releasers.clear();
 }
 
 void PGRecovery::dispatch_backfill_event(
@@ -855,7 +1003,10 @@ void PGRecovery::dispatch_backfill_event(
 {
   LOG_PREFIX(PGRecovery::dispatch_backfill_event);
   DEBUGDPP("", *pg->get_dpp());
-  assert(backfill_state);
+  if (!backfill_state) {
+    DEBUGDPP("backfill has ended", *pg->get_dpp());
+    return;
+  }
   if (auto* scanned =
         dynamic_cast<const BackfillState::ReplicaScanned*>(evt.get())) {
     replica_scan_throttle_releasers.erase(scanned->from);
@@ -875,6 +1026,7 @@ void PGRecovery::on_activate_complete()
   replica_scan_throttle_releasers.clear();
   budget_retry_releaser.reset();
   budget_retry_in_flight = false;
+  backfill_pushes.clear();
   backfill_state.reset();
 }
 
@@ -899,6 +1051,17 @@ void PGRecovery::on_backfill_reserved()
   // (but stopped one).
   backfill_state->process_event(
     BackfillState::Triggered{}.intrusive_from_this());
+
+  // the pushes that stopped at an unfound object, which made us suspend
+  std::vector<hobject_t> held;
+  for (auto& [obj, push] : backfill_pushes) {
+    if (std::exchange(push.on_hold, false)) {
+      held.push_back(obj);
+    }
+  }
+  for (const auto& obj : held) {
+    std::ignore = push_for_backfill(obj);
+  }
 }
 
 hobject_t PGRecovery::get_temp_recovery_object(

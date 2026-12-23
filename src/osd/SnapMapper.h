@@ -273,8 +273,6 @@ private:
   static std::pair<snapid_t, hobject_t> from_raw(
     const ceph::buffer::list& image);
 
-  std::string to_object_key(const hobject_t &hoid) const;
-
   int get_snaps(const hobject_t &oid, object_snaps *out) const;
 
   std::set<std::string> to_raw_keys(
@@ -327,6 +325,9 @@ private:
 
   static bool is_mapping(const std::string &to_test);
 
+  /// The key of the entry that lists the snaps of an object
+  std::string to_object_key(const hobject_t &hoid) const;
+
   uint32_t mask_bits;
   const uint32_t match;
   std::string last_key_checked;
@@ -352,7 +353,8 @@ private:
    * key, the prefix follows the pool and the snap (see
    * ceph::osd::purged_snaps::mapping_key_object()).
    * Crimson keeps a snap-mapper object per PG, and that object may hold
-   * keys of objects that are no longer in the PG (following a PG split).
+   * keys of objects that are no longer in the PG (following a PG split by an
+   * earlier version).
    */
   const std::set<std::string>& get_object_prefixes() const {
     return prefixes;

@@ -117,6 +117,7 @@ private:
   snap_trim_obj_subevent_ret_t remove_clone(
     ObjectContextRef obc,
     ObjectContextRef head_obc,
+    const std::set<snapid_t>& old_snaps,
     ceph::os::Transaction& txn);
   void remove_head_whiteout(
     ObjectContextRef obc,
@@ -125,6 +126,7 @@ private:
   interruptible_future<> adjust_snaps(
     ObjectContextRef obc,
     ObjectContextRef head_obc,
+    const std::set<snapid_t>& old_snaps,
     const std::set<snapid_t>& new_snaps,
     ceph::os::Transaction& txn);
   void update_head(

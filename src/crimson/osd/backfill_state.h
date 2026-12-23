@@ -223,6 +223,7 @@ public:
     using reactions = boost::mpl::list<
       sc::custom_reaction<ObjectPushed>,
       sc::custom_reaction<PrimaryScanned>,
+      sc::custom_reaction<ReplicaScanned>,
       sc::transition<RequestDone, Done>,
       sc::custom_reaction<SuspendBackfill>,
       sc::custom_reaction<Triggered>,
@@ -231,6 +232,10 @@ public:
     sc::result react(ObjectPushed);
     // collect scanning result and transit to Enqueuing.
     sc::result react(PrimaryScanned);
+    // late, see ReplicasScanning::react(SuspendBackfill)
+    sc::result react(const ReplicaScanned&) {
+      return discard_event();
+    }
     sc::result react(SuspendBackfill);
     sc::result react(Triggered);
   };
@@ -268,12 +273,17 @@ public:
                    StateHelper<Waiting> {
     using reactions = boost::mpl::list<
       sc::custom_reaction<ObjectPushed>,
+      sc::custom_reaction<ReplicaScanned>,
       sc::transition<RequestDone, Done>,
       sc::custom_reaction<SuspendBackfill>,
       sc::custom_reaction<Triggered>,
       sc::transition<sc::event_base, Crashed>>;
     explicit Waiting(my_context);
     sc::result react(ObjectPushed);
+    // late, see ReplicasScanning::react(SuspendBackfill)
+    sc::result react(const ReplicaScanned&) {
+      return discard_event();
+    }
     sc::result react(SuspendBackfill);
     sc::result react(Triggered);
   };
@@ -281,9 +291,14 @@ public:
   struct Done : sc::state<Done, BackfillMachine>,
                 StateHelper<Done> {
     using reactions = boost::mpl::list<
+      sc::custom_reaction<ReplicaScanned>,
       sc::custom_reaction<SuspendBackfill>,
       sc::transition<sc::event_base, Crashed>>;
     explicit Done(my_context);
+    // late, see ReplicasScanning::react(SuspendBackfill)
+    sc::result react(const ReplicaScanned&) {
+      return discard_event();
+    }
     sc::result react(SuspendBackfill) {
       return discard_event();
     }
@@ -292,11 +307,19 @@ public:
   struct BudgetBlocked : sc::state<BudgetBlocked, BackfillMachine>,
                          StateHelper<BudgetBlocked> {
     using reactions = boost::mpl::list<
+      sc::custom_reaction<ObjectPushed>,
+      sc::custom_reaction<ReplicaScanned>,
       sc::custom_reaction<BudgetAvailable>,
       sc::custom_reaction<SuspendBackfill>,
       sc::custom_reaction<Triggered>,
       sc::transition<sc::event_base, Crashed>>;
     explicit BudgetBlocked(my_context ctx);
+    // of a push that a client write started, see enqueue_standalone_push()
+    sc::result react(ObjectPushed);
+    // late, see ReplicasScanning::react(SuspendBackfill)
+    sc::result react(const ReplicaScanned&) {
+      return discard_event();
+    }
     sc::result react(BudgetAvailable);
     sc::result react(SuspendBackfill);
     sc::result react(Triggered);
@@ -316,11 +339,9 @@ public:
     const hobject_t &obj,
     const eversion_t &v,
     const std::vector<pg_shard_t> &peers);
-  void enqueue_standalone_delete(
-    const hobject_t &obj,
-    const eversion_t &v,
-    const std::vector<pg_shard_t> &peers);
-
+  /// Do not move last_backfill past obj before it has been pushed: a call of
+  /// enqueue_standalone_push() follows
+  void expect_standalone_push(const hobject_t &obj);
 
   void post_event(boost::intrusive_ptr<const sc::event_base> evt) {
     backfill_machine.post_event(*std::move(evt));
@@ -328,6 +349,10 @@ public:
 
   bool is_triggered() const {
     return backfill_machine.triggering_event() != nullptr;
+  }
+
+  bool is_suspended() const {
+    return backfill_suspend_state.suspended;
   }
 
   hobject_t get_last_backfill_started() const {
@@ -346,9 +371,6 @@ private:
     bool suspended = false;
     bool should_go_enqueuing = false;
   } backfill_suspend_state;
-  bool is_suspended() const {
-    return backfill_suspend_state.suspended;
-  }
   void on_suspended() {
     ceph_assert(!is_suspended());
     backfill_suspend_state = {true, false};
@@ -394,10 +416,6 @@ struct BackfillState::BackfillListener {
     const pg_shard_t& target,
     const hobject_t& obj,
     const eversion_t& v) = 0;
-
-  virtual void send_recovery_deletes(
-    const hobject_t& obj,
-    const std::vector<pg_shard_t>& peers) = 0;
 
   virtual void maybe_flush() = 0;
 

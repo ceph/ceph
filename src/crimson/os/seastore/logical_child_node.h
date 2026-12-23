@@ -61,7 +61,7 @@ public:
 protected:
   void on_replace_prior(Transaction &t) final {
     assert(is_seen_by_users());
-    if (!is_rewrite_transaction(t.get_src())) {
+    if (!should_use_no_conflict_publish(t)) {
       lba_child_node_t::on_replace_prior();
     }
     do_on_replace_prior(t);

@@ -1432,8 +1432,12 @@ SeaStore::Shard::list_objects(CollectionRef ch,
     RetType(std::vector<ghobject_t>(), start),
     std::move(limit),
     [this, ch, start, end, op_flags](auto& ret, auto& limit) {
-    return repeat_eagain([this, ch, start, end, &limit, &ret, op_flags] {
+    return repeat_eagain([this, ch, start, end, max=limit, &limit, &ret,
+			  op_flags] {
       ++(shard_stats.repeat_read_num);
+      // drop what an attempt that hit a conflict has collected
+      ret = RetType(std::vector<ghobject_t>(), start);
+      limit = max;
 
       return transaction_manager->with_transaction_intr(
         Transaction::src_t::READ,
@@ -2494,6 +2498,7 @@ SeaStore::Shard::_do_transaction_step(
     OnodeRef& d_onode = onodes[dest_oid_idx];
     if ((op->op == Transaction::OP_CLONE
 	  || op->op == Transaction::OP_COLL_MOVE_RENAME
+	  || op->op == Transaction::OP_TRY_RENAME
 	  || op->op == Transaction::OP_CLONERANGE2)
 	&& !d_onode) {
       const ghobject_t& dest_oid = i.get_oid(op->dest_oid);
@@ -2744,9 +2749,15 @@ SeaStore::Shard::_do_transaction_step(
           dstoff);
       }
       case Transaction::OP_COLL_MOVE_RENAME:
+      case Transaction::OP_TRY_RENAME:
       {
-        DEBUGT("op COLL_MOVE_RENAME, oid={}, dest oid={} ...",
-               *ctx.transaction, oid, i.get_oid(op->dest_oid));
+        // Neither fails if there is no source object: its get_onode()
+        // returns enoent before the destination is created, see below.
+        DEBUGT("op {}, oid={}, dest oid={} ...",
+               *ctx.transaction,
+               op->op == Transaction::OP_TRY_RENAME ?
+                 "TRY_RENAME" : "COLL_MOVE_RENAME",
+               oid, i.get_oid(op->dest_oid));
 	ceph_assert(op->cid == op->dest_cid);
         auto &target_onode = onodes[dest_oid_idx];
 	return _rename(
@@ -2765,7 +2776,7 @@ SeaStore::Shard::_do_transaction_step(
     }
   }).handle_error_interruptible(
     tm_iertr::pass_further{},
-    crimson::ct_error::enoent::handle([FNAME, op, &i] {
+    crimson::ct_error::enoent::handle([&ctx, FNAME, op, &i] {
       using ceph::os::Transaction;
       //OMAP_CLEAR, TRUNCATE, REMOVE etc ops will tolerate absent onode.
       if (op->op == Transaction::OP_CLONERANGE ||
@@ -2776,22 +2787,34 @@ SeaStore::Shard::_do_transaction_step(
           op->op == Transaction::OP_OMAP_RMKEYS ||
           op->op == Transaction::OP_OMAP_RMKEYRANGE ||
           op->op == Transaction::OP_OMAP_SETHEADER) {
+        ERRORT("op {} on missing object, cid={}, oid={}",
+               *ctx.transaction, (uint32_t)op->op,
+               i.get_cid(op->cid), i.get_oid(op->oid));
         ceph_abort_msg("unexpected enoent error");
       }
       // For SETATTR, SETATTRS, RMATTR operations, log error but don't abort
       // This can happen during snapshot trimming when objects are in corrupted state
       // We must decode and skip the operation parameters to keep the iterator in sync
+      if (op->op == Transaction::OP_SETATTR ||
+          op->op == Transaction::OP_SETATTRS ||
+          op->op == Transaction::OP_RMATTR) {
+        ERRORT("skipping op {} on missing object, cid={}, oid={} - "
+               "object may be in corrupted state",
+               *ctx.transaction, (uint32_t)op->op,
+               i.get_cid(op->cid), i.get_oid(op->oid));
+      } else {
+        DEBUGT("skipping op {} on missing object, cid={}, oid={}",
+               *ctx.transaction, (uint32_t)op->op,
+               i.get_cid(op->cid), i.get_oid(op->oid));
+      }
       if (op->op == Transaction::OP_SETATTR) {
-        ERROR("OP_SETATTR encountered ENOENT - object may be in corrupted state, skipping");
         std::string name = i.decode_string();
         ceph::bufferlist bl;
         i.decode_bl(bl);
       } else if (op->op == Transaction::OP_SETATTRS) {
-        ERROR("OP_SETATTRS encountered ENOENT - object may be in corrupted state, skipping");
         std::map<std::string, bufferlist> to_set;
         i.decode_attrset(to_set);
       } else if (op->op == Transaction::OP_RMATTR) {
-        ERROR("OP_RMATTR encountered ENOENT - object may be in corrupted state, skipping");
         std::string name = i.decode_string();
       }
       return seastar::now();
@@ -3081,25 +3104,35 @@ SeaStore::Shard::_clone_range(
   LOG_PREFIX(SeaStore::_clone_range);
   DEBUGT("src_onode={}, dst_onode={}, src {}~{}, dst {}",
     *ctx.transaction, *src_onode, *dst_onode, srcoff, length, dstoff);
+  if (length == 0) {
+    // nothing to clone, but the destination has to exist afterwards
+    co_await _touch(ctx, *dst_onode);
+    co_return;
+  }
+  const uint64_t src_object_size = src_onode->get_layout().size;
+  if (uint64_t(srcoff) + length > src_object_size) {
+    ERRORT("0x{:x}~0x{:x} is past the end of the source, size 0x{:x}, "
+           "src_onode={}, dst_onode={}",
+           *ctx.transaction, srcoff, length, src_object_size,
+           *src_onode, *dst_onode);
+  }
   const auto &d_object_size = dst_onode->get_layout().size;
   if (srcoff + length > d_object_size) {
     dst_onode->update_onode_size(
       *ctx.transaction,
       std::max<uint64_t>(srcoff + length, d_object_size));
   }
-  return seastar::do_with(
-    ObjectDataHandler(max_object_size),
-    [=, this, &ctx](auto &objHandler) {
-    return objHandler.clone_range(
-      ObjectDataHandler::context_t{
-	*transaction_manager,
-	*ctx.transaction,
-	*src_onode,
-	dst_onode.get()},
-      srcoff,
-      length,
-      dstoff);
-  });
+  ObjectDataHandler objHandler(max_object_size);
+  co_await _maybe_copy_on_write(ctx, *dst_onode, objHandler);
+  co_await objHandler.clone_range(
+    ObjectDataHandler::context_t{
+      *transaction_manager,
+      *ctx.transaction,
+      *src_onode,
+      dst_onode.get()},
+    srcoff,
+    length,
+    dstoff);
 }
 
 SeaStore::Shard::tm_ret

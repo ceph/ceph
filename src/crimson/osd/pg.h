@@ -31,6 +31,7 @@
 #include "osd/purged_snaps.h"
 #include "crimson/osd/object_context.h"
 #include "osd/PeeringState.h"
+#include "osd/PGLogRollback.h"
 #include "osd/SnapMapper.h"
 #include "osd/DynamicPerfStats.h"
 
@@ -40,6 +41,7 @@
 #include "crimson/common/type_helpers.h"
 #include "crimson/os/futurized_collection.h"
 #include "crimson/osd/backfill_state.h"
+#include "crimson/osd/cluster_log.h"
 #include "crimson/osd/pg_interval_interrupt_condition.h"
 #include "crimson/osd/ops_executer.h"
 #include "crimson/osd/osd_operations/client_request.h"
@@ -55,10 +57,10 @@
 #include "crimson/osd/recovery_backend.h"
 #include "crimson/osd/object_context_loader.h"
 #include "crimson/osd/scrub/pg_scrubber.h"
+#include "crimson/osd/send_in_order.h"
 
 class MQuery;
 class OSDMap;
-class ECBackend;
 class PGPeeringEvent;
 class osd_op_params_t;
 
@@ -89,6 +91,7 @@ class OpsExecuter;
 class SnapTrimEvent;
 class PglogBasedRecovery;
 class PGBackend;
+class ECBackend;
 class ReplicatedBackend;
 
 class PG
@@ -142,7 +145,7 @@ public:
     return get_osdmap_epoch();
   }
   void cancel_pull(const hobject_t &soid) override {
-    // TODO
+    get_recovery_handler()->abandon_recovery(soid);
   }
   const std::set<pg_shard_t> &get_acting_shards() const override {
     return get_actingset();
@@ -171,12 +174,10 @@ public:
   }
   void send_message_osd_cluster(std::vector<std::pair<int, Message*>>& messages,
 				epoch_t from_epoch) override final {
-    std::ignore = seastar::do_with(std::move(messages),
-                                   [this, from_epoch](auto&& messages) {
-      return seastar::do_for_each(messages, [this, from_epoch] (auto&& im) {
-        auto& [osd_id, msg] = im;
-        return shard_services.send_to_osd(osd_id, MessageURef{msg}, from_epoch);
-      });
+    // ECCommon sends an op's sub-writes as one batch; the whole batch must go
+    // out before the next op's, see send_all_in_order()
+    send_all_in_order(messages, [this, from_epoch](int osd_id, Message* msg) {
+      return shard_services.send_to_osd(osd_id, MessageURef{msg}, from_epoch);
     });
   }
   void send_message_osd_cluster(
@@ -210,10 +211,7 @@ public:
     ObjectContextRef obc,
     bool is_delete,
     ceph::os::Transaction *t
-    ) final {
-    std::ignore = get_recovery_handler()->on_local_recover(
-      oid, recovery_info, is_delete, *t);
-  }
+    ) final;
   void on_global_recover(
     const hobject_t &oid,
     const object_stat_sum_t &stat_diff,
@@ -233,7 +231,7 @@ public:
     const hobject_t &soid,
     const eversion_t &v
     ) final {
-    get_recovery_handler()->on_failed_recover(from, soid, v);
+    get_recovery_handler()->on_failed_pull(from, soid, v);
   }
 
   bool pg_is_repair() const override {
@@ -252,6 +250,13 @@ public:
   // May submit to the reactor that owns the store.
   seastar::future<bool> is_store_full() const {
     return shard_services.is_storage_full(get_store_index());
+  }
+  /// Whether this OSD is too full to be a backfill target. The OSD reports
+  /// that to the monitor (see OSD::send_full_update()), and every shard finds
+  /// it in the osdmap.
+  bool is_backfill_full() const {
+    return get_osdmap()->get_state(pg_whoami.osd) &
+      (CEPH_OSD_BACKFILLFULL | CEPH_OSD_FULL);
   }
 
   epoch_t get_last_peering_reset_epoch() const final {
@@ -545,20 +550,7 @@ public:
                                          pgid.pgid);
   }
   void check_recovery_sources(const OSDMapRef& newmap) final {
-    LOG_PREFIX(PG::check_recovery_sources);
-    recovery_backend->for_each_recovery_waiter(
-      [newmap, FNAME, this](auto &, auto &waiter) {
-        if (waiter->is_pulling() &&
-            newmap->is_down(waiter->pull_info->from.osd)) {
-          SUBDEBUGDPP(
-            osd,
-            " repeating pulling for {}, due to osd {} down",
-            *this,
-            waiter->pull_info->soid,
-            waiter->pull_info->from.osd);
-          waiter->repeat_pull();
-        }
-      });
+    recovery_backend->check_recovery_sources(newmap);
   }
   void check_blocklisted_watchers() final;
   void clear_primary_state() final {
@@ -607,10 +599,28 @@ public:
   std::pair<ghobject_t, bool>
   do_delete_work(ceph::os::Transaction &t, ghobject_t _next) final;
 
+  /**
+   * remove_obsolete_rollback_objs
+   *
+   * Remove the rollback objects in [begin, end) that this shard no longer
+   * needs, but that no log entry removes any more. A build without support
+   * for the rollback of EC writes never removed the ones that it made.
+   *
+   * The generation of a rollback object is the version of its log entry.
+   * Obsolete are those before last_rollback_info_trimmed_to_applied, as in
+   * PG::_scan_rollback_obs() of the classic OSD. While the PG is active this
+   * is never above can_rollback_to of this shard, and peering only rolls back
+   * entries above can_rollback_to.
+   */
+  interruptible_future<> remove_obsolete_rollback_objs(
+    const hobject_t begin, const hobject_t end);
+
   // Per-PG rendezvous used to collect source PGs converging on this PG
   // during a merge. Producers (source-side coroutines on other shards)
   // push entries via add_merge_source(); the target-side coroutine waits
-  // via collect_merge_sources(n).
+  // via collect_merge_sources(). There is one rendezvous for each epoch that
+  // merges PGs: when several merges are caught up with, a source of a later
+  // one may arrive before the target got that far.
   using merge_source_entry_t =
     std::pair<core_id_t, crimson::local_shared_foreign_ptr<Ref<PG>>>;
   using merge_source_map_t = std::map<spg_t, merge_source_entry_t>;
@@ -619,19 +629,25 @@ public:
   // already wrapped. The first registration for a given source signals
   // the semaphore; duplicate registrations (e.g. from replay) are no-ops.
   void add_merge_source(
+    epoch_t epoch,
     spg_t source,
     core_id_t birth_shard,
     seastar::foreign_ptr<Ref<PG>> source_pg);
 
-  // Consumer side: wait until `n` distinct sources have arrived, then
-  // return them and clear the rendezvous state.  Returns an empty map if
-  // reset_merge_rendezvous() breaks the wait (e.g. PG stop or merge cancel).
-  seastar::future<merge_source_map_t> collect_merge_sources(std::size_t n);
+  // Consumer side: wait until all `expected` sources of the merge in `epoch`
+  // have arrived, then return them and drop the rendezvous. Fails when the OSD
+  // shuts down.
+  seastar::future<merge_source_map_t> collect_merge_sources(
+    epoch_t epoch, std::set<spg_t> expected);
 
-  // Drop in-flight handoffs and reset the semaphore.  Call on PG stop or
-  // after Seastore cross-shard cancel so a failed try cannot leave stale
-  // sources for the next epoch.
+  // Drop all in-flight handoffs.  Call on PG or OSD stop.
   void reset_merge_rendezvous();
+
+  /// Removes the PG from the store, but not from the PG map. Call it when the
+  /// PG is stopped, for a merge source that is_deleted() from then on: the
+  /// target takes it as missing, and is incomplete after the merge. It can be
+  /// repeated if it did not complete. Fails when the OSD shuts down.
+  seastar::future<> remove_from_store();
 
   void merge_from(
       merge_source_map_t& sources,
@@ -639,6 +655,33 @@ public:
       unsigned split_bits,
       const pg_merge_meta_t& last_pg_merge_meta);
 
+  /// Moves the snap mapper keys of the clones that belong to a child from
+  /// this PG's snap mapper object to the child's. Call it when the PG has
+  /// the osdmap with the split, but still has all objects in its collection,
+  /// and so also the (existing) snap mapper objects of the children.
+  /// It can be repeated if it did not complete. Fails when the OSD shuts down.
+  seastar::future<> split_snap_mapper(const std::set<spg_t> &children);
+
+  /// Copies the snap mapper keys of the sources to this PG's snap mapper
+  /// object, and removes keys there that the merge would make wrong. Call it
+  /// before merge_from(), which removes the sources' objects. Until then the
+  /// copies are outside of this PG's prefixes. It can be repeated if the
+  /// merge did not complete. Fails when the OSD shuts down.
+  seastar::future<> merge_snap_mappers(
+    merge_source_map_t &sources,
+    unsigned old_pg_num);
+
+  /// Whether this OSD can do the merge that is pending for the PG, if any.
+  /// The primary has to know before it reports that the PG is ready: once
+  /// pg_num has dropped, the monitor does not take it back.
+  bool can_merge() const;
+  /// Asks the monitor to stop merging PGs in the pool unless can_merge()
+  void check_pending_merge();
+  void stop_merges_in_pool();
+
+  pg_feature_vec_t get_missing_pg_features() const final {
+    return can_merge() ? PG_FEATURE_NONE : PG_FEATURE_CAN_MERGE;
+  }
   void clear_ready_to_merge() final {
     LOG_PREFIX(PG::clear_ready_to_merge);
     SUBDEBUGDPP(osd, "", *this);
@@ -668,6 +711,15 @@ public:
   }
   void set_ready_to_merge_target(eversion_t lu, epoch_t les, epoch_t lec) final {
     LOG_PREFIX(PG::set_ready_to_merge_target);
+    if (!PG_HAVE_FEATURE(peering_state.get_pg_acting_features(), CAN_MERGE)) {
+      SUBINFODPP(osd, "an acting OSD can not merge", *this);
+      pg_t source = pgid.pgid;
+      source.set_ps(get_pgpool().info.get_pg_num_pending());
+      set_not_ready_to_merge_target(pgid.pgid, source);
+      // that OSD may be too old to do it
+      stop_merges_in_pool();
+      return;
+    }
     SUBDEBUGDPP(osd, "", *this);
     merge_notify_gate.dispatch_in_background(
       "set_ready_to_merge_target", *this,
@@ -677,6 +729,13 @@ public:
   }
   void set_ready_to_merge_source(eversion_t lu) final {
     LOG_PREFIX(PG::set_ready_to_merge_source);
+    if (!PG_HAVE_FEATURE(peering_state.get_pg_acting_features(), CAN_MERGE)) {
+      SUBINFODPP(osd, "an acting OSD can not merge", *this);
+      set_not_ready_to_merge_source(pgid.pgid);
+      // that OSD may be too old to do it
+      stop_merges_in_pool();
+      return;
+    }
     SUBDEBUGDPP(osd, "", *this);
     merge_notify_gate.dispatch_in_background(
       "set_ready_to_merge_source", *this,
@@ -731,15 +790,62 @@ public:
 
   bool try_reserve_recovery_space(
     int64_t primary_num_bytes, int64_t local_num_bytes, int64_t num_objects,
-    bool pool_migration) final {
-    // TODO
-    return true;
-  }
+    bool pool_migration) final;
   void unreserve_recovery_space() final {}
 
   void remove_maybe_snapmapped_object(
     ceph::os::Transaction &t,
     const hobject_t &soid);
+  /// Reads the snap mapper, so call this in a seastar thread
+  void clear_object_snap_mapping(
+    ceph::os::Transaction &t,
+    const hobject_t &soid);
+
+  /// What the log entry rollback shared with the classic OSD needs from us
+  class LogRollback final : public PGLogRollback {
+    PG &pg;
+  public:
+    explicit LogRollback(PG &pg) : pg(pg) {}
+
+    uint64_t object_size_to_shard_size(
+      const uint64_t size, shard_id_t shard) const final;
+
+    // The mon does not enable omap on crimson's EC pools.
+    std::pair<gen_t, bool> omap_get_generation(const hobject_t&) final {
+      ceph_abort_msg("no omap on EC pools");
+    }
+    bool remove_ec_omap_journal_entry(
+      const hobject_t&, const ECOmapJournalEntry&) final {
+      ceph_abort_msg("no omap on EC pools");
+    }
+    void omap_trim_delete_from_journal(
+      const hobject_t&, const version_t) final {
+      ceph_abort_msg("no omap on EC pools");
+    }
+
+  protected:
+    DoutPrefixProvider *rollback_get_dpp() const final { return &pg; }
+    coll_t rollback_get_coll() const final;
+    pg_shard_t rollback_whoami() const final { return pg.pg_whoami; }
+    bool rollback_is_primary() const final { return pg.is_primary(); }
+    const pg_pool_t &rollback_get_pool() const final { return pg.get_pool(); }
+    epoch_t rollback_get_osdmap_epoch() const final {
+      return pg.get_osdmap_epoch();
+    }
+    uint64_t rollback_get_osd_features() const final;
+    bool rollback_object_exists(const ghobject_t&) const final {
+      // only for EC omap, see above; and it would have to wait for the store
+      ceph_abort_msg("no omap on EC pools");
+    }
+    void rollback_set_snap_mapping(
+      const hobject_t &hoid,
+      const std::set<snapid_t> &snaps,
+      ceph::os::Transaction *t) final;
+    void rollback_clear_snap_mapping(
+      const hobject_t &hoid,
+      ceph::os::Transaction *t) final;
+  };
+  LogRollback log_rollback{*this};
 
   struct PGLogEntryHandler : public PGLog::LogEntryHandler {
     PG *pg;
@@ -747,26 +853,35 @@ public:
     PGLogEntryHandler(PG *pg, ceph::os::Transaction *t) : pg(pg), t(t) {}
 
     // LogEntryHandler
-    void remove(const hobject_t &soid) override;
+    //
+    // rollback(), remove() and trim_after_remove() are only called while
+    // peering, in a seastar thread. The others are also called when a
+    // sub-write is logged, so they must not wait for the store.
+    void remove(const hobject_t &soid) override {
+      pg->log_rollback.remove(soid, t);
+    }
     void try_stash(const hobject_t &hoid, version_t v) override {
-      // TODO
+      pg->log_rollback.try_stash(hoid, v, t);
     }
     void rollback(const pg_log_entry_t &entry) override {
-      // TODO
+      ceph_assert(entry.can_rollback());
+      pg->log_rollback.rollback(entry, t);
     }
     void rollforward(const pg_log_entry_t &entry) override {
-      // TODO
+      pg->log_rollback.rollforward(entry, t);
     }
     void trim(const pg_log_entry_t &entry) override {
-      // TODO
+      pg->log_rollback.trim(entry, t);
     }
     void trim_after_remove(const pg_log_entry_t &entry) override {
-      // TODO
+      pg->log_rollback.trim_after_remove(entry, t);
     }
     void partial_write(pg_info_t *info,
                        eversion_t previous_version,
                        const pg_log_entry_t &entry
-      ) override;
+      ) override {
+      pg->log_rollback.partial_write(info, previous_version, entry);
+    }
   };
   PGLog::LogEntryHandlerRef get_log_handler(
     ceph::os::Transaction &t) final {
@@ -793,20 +908,19 @@ public:
   }
 
   OstreamTemp get_clog_info() final {
-    // not needed yet: replace with not a stub (needs to be wired up to monc)
-    return OstreamTemp(CLOG_INFO, nullptr);
+    return OstreamTemp(CLOG_INFO, &ClusterLog::get());
   }
   OstreamTemp get_clog_debug() final {
-    // not needed yet: replace with not a stub (needs to be wired up to monc)
-    return OstreamTemp(CLOG_DEBUG, nullptr);
+    return OstreamTemp(CLOG_DEBUG, &ClusterLog::get());
   }
   OstreamTemp get_clog_warn() {
-    // not needed yet: replace with not a stub (needs to be wired up to monc)
-    return OstreamTemp(CLOG_WARN, nullptr);
+    return OstreamTemp(CLOG_WARN, &ClusterLog::get());
   }
   OstreamTemp get_clog_error() final {
-    // not needed yet: replace with not a stub (needs to be wired up to monc)
-    return OstreamTemp(CLOG_ERROR, nullptr);
+    return OstreamTemp(CLOG_ERROR, &ClusterLog::get());
+  }
+  OstreamTemp clog_error() final {
+    return get_clog_error();
   }
 
   ceph::signedspan get_mnow() const final;
@@ -851,6 +965,11 @@ public:
   bool is_deleted() const {
     return peering_state.is_deleted();
   }
+  /// stop() was called: the OSD is shutting down, or the PG was merged into
+  /// another one
+  bool is_stopping() const {
+    return stopping;
+  }
   uint64_t get_last_user_version() const {
     return get_info().last_user_version;
   }
@@ -858,6 +977,21 @@ public:
     return peering_state.get_need_up_thru();
   }
   bool should_send_op(pg_shard_t peer, const hobject_t &hoid) final;
+
+  /**
+   * Call this just before a write is sent that makes version v of head from
+   * clone. A backfill target that still waits for the push of the clone
+   * cannot apply it, and is to get the head by a push instead. From now on
+   * the head counts as missing there, so that the target only gets the log
+   * entry, see should_send_op().
+   *
+   * @returns these targets. Once the write has committed, call
+   *          enqueue_push_for_backfill() for them.
+   */
+  std::vector<pg_shard_t> skip_rollback_on_backfill_targets(
+    const hobject_t &head,
+    const eversion_t &v,
+    const hobject_t &clone);
   epoch_t get_same_interval_since() const {
     return get_info().history.same_interval_since;
   }
@@ -926,7 +1060,7 @@ public:
     peering_state.finish_split_stats(stats, t);
   }
 
-  seastar::future<> split_colls(
+  void split_colls(
     spg_t child,
     int split_bits,
     int seed,
@@ -941,9 +1075,6 @@ public:
       seed,
       target);
     init_pg_ondisk(t, child, pool);
-    return crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
-      coll_ref, std::move(t));
   }
 
   void split_into(pg_t child_pgid, Ref<PG> child, unsigned split_bits) {
@@ -978,9 +1109,37 @@ public:
   using handle_rep_op_fut = interruptible_future<handle_rep_op_ret>;
   handle_rep_op_fut handle_rep_op(Ref<MOSDRepOp> m);
   void update_stats(const pg_stat_t &stat);
-  interruptible_future<> update_snap_map(
+  /// Whether the snap mapper has to know about any of the entries
+  static bool has_clone_entries(
+    const std::vector<pg_log_entry_t> &log_entries);
+  /// Add the snap mapper's keys for the entries to t, and call submit, which
+  /// adds the entries to the log and submits t, without waiting.
+  ///
+  /// on_change() writes the keys the snap mapper has in its cache to the
+  /// store. An interval change must not get in between the keys and the log,
+  /// or the shard keeps the snap mappings of a write that it does not have.
+  ///
+  /// Resolves to the future that submit returned, without waiting for it.
+  template <typename Submit>
+  auto update_snap_map_and_submit(
     const std::vector<pg_log_entry_t> &log_entries,
-    ObjectStore::Transaction& t);
+    ObjectStore::Transaction& t,
+    Submit&& submit)
+    -> interruptible_future<std::tuple<std::invoke_result_t<Submit>>>
+  {
+    using ret_t = std::tuple<std::invoke_result_t<Submit>>;
+    if (!has_clone_entries(log_entries)) {
+      return interruptor::make_ready_future<ret_t>(submit());
+    }
+    // The snap mapper reads the store before it changes its cache, and waits
+    // for that in the thread.
+    // TODO: avoid seastar::async https://tracker.ceph.com/issues/67704
+    return interruptor::async(
+      [this, &log_entries, &t, submit=std::forward<Submit>(submit)]() mutable {
+	update_snap_map(log_entries, t);
+	return ret_t(submit());
+      });
+  }
   void log_operation(
     std::vector<pg_log_entry_t>&& logv,
     const std::optional<pg_hit_set_history_t> &hset_history,
@@ -1010,13 +1169,39 @@ public:
     ObjectContextRef obc,
     const std::error_code e,
     ceph_tid_t rep_tid);
+  /// Add entries that come without a transaction to the log of all shards.
+  /// Hold submit_lock from get_next_version() until this has ended. Then
+  /// wait with complete_error_log() for the other shards.
+  interruptible_future<> submit_log_entries(
+    mempool::osd_pglog::list<pg_log_entry_t> log_entries,
+    ceph_tid_t rep_tid);
+  /// See mark_unfound_lost()
+  interruptible_future<std::pair<int, std::string>> delete_unfound_objects();
+  /// Send the entries to the other shards, and expect their replies
+  void send_log_missing(
+    const mempool::osd_pglog::list<pg_log_entry_t> &log_entries,
+    ceph_tid_t rep_tid);
+  /// Add the entries to our own log. Resolves once they are committed, or
+  /// if the interval changed before they could be added.
+  seastar::future<> log_error_locally(
+    mempool::osd_pglog::list<pg_log_entry_t> log_entries);
   seastar::future<> clear_temp_objects();
 
-  interruptible_future<> handle_rep_write_op(Ref<MOSDECSubOpWrite>);
+  using handle_rep_write_op_ret = std::tuple<
+    interruptible_future<>,          // resolves upon commit
+    MURef<MOSDECSubOpWriteReply>     // reply message
+    >;
+  // outer future resolves once the sub-write is in the log
+  interruptible_future<handle_rep_write_op_ret> handle_rep_write_op(
+    Ref<MOSDECSubOpWrite>);
   interruptible_future<> handle_rep_write_reply(Ref<MOSDECSubOpWriteReply>);
   interruptible_future<> handle_rep_read_op(Ref<MOSDECSubOpRead>);
 
 private:
+  /// Needs a seastar::thread, see update_snap_map_and_submit()
+  void update_snap_map(
+    const std::vector<pg_log_entry_t> &log_entries,
+    ObjectStore::Transaction& t);
 
   struct BackgroundProcessLock {
     struct Wait : OrderedConcurrentPhaseT<Wait> {
@@ -1073,6 +1258,7 @@ public:
     ObjectContextRef&& obc,
     ObjectContextRef&& new_clone,
     ObjectContextRef&& rollback_to,
+    ObjectContextRef&& head_obc,
     ceph::os::Transaction&& txn,
     osd_op_params_t&& oop,
     std::vector<pg_log_entry_t>&& log_entries);
@@ -1084,11 +1270,22 @@ public:
   /// the snaps that were purged (according to 'purged'), but still have
   /// clones mapped to them in this PG's snap-mapper. Sorted and unique.
   /// Mappings of clones that are not in this PG (left behind by a PG
-  /// split) are ignored.
+  /// split of an earlier version) are ignored.
   seastar::future<std::vector<snapid_t>> find_purged_strays(
     const ceph::osd::purged_snaps::index_t& purged);
 
 private:
+  using snap_mapper_entries_t = std::map<std::string, ceph::bufferlist>;
+  /// Reads a snap mapper object, which may be the one of another PG, in
+  /// chunks. 'f' is called with each chunk, and adds to the transaction what
+  /// is to be changed in this PG's collection. The next chunk is read without
+  /// waiting for the commit, so a crash can lose the last few transactions.
+  seastar::future<> rewrite_snap_mapper(
+    crimson::os::BackendStore store,
+    crimson::os::CollectionRef coll,
+    ghobject_t oid,
+    std::function<
+      seastar::future<>(snap_mapper_entries_t&, ceph::os::Transaction&)> f);
   interruptible_future<> repair_object(
     const hobject_t& oid,
     eversion_t& v);
@@ -1150,9 +1347,19 @@ private:
 public:
   PeeringState peering_state;
 
+  /// Call this when soid, or the head of it, could not be loaded. Returns
+  /// true if recovery replaces the primary's copy: then wait for that with
+  /// do_recover_missing() and load it again.
+  interruptible_future<bool> recovers_failed_load(hobject_t soid);
+  /// @param also_async also wait if only an async recovery target misses soid
   interruptible_future<bool> do_recover_missing(
     const hobject_t& soid,
-    const osd_reqid_t& reqid);
+    const osd_reqid_t& reqid,
+    bool also_async = false);
+  /// Whether do_recover_missing() would wait for the recovery of soid
+  bool waits_for_recovery(
+    const hobject_t& soid,
+    bool also_async = false) const;
 
   // scrub state
   friend class ScrubScan;
@@ -1321,10 +1528,9 @@ public:
 
     return num_bytes / num_objects;
   }
-  seastar::future<> mark_unfound_lost(int) {
-    // TODO: see PrimaryLogPG::mark_all_unfound_lost()
-    return seastar::now();
-  }
+  /// Give up the unfound objects. `what` is pg_log_entry_t::LOST_DELETE or
+  /// LOST_REVERT. Resolves to an errno (or 0) and a message for the user.
+  seastar::future<std::pair<int, std::string>> mark_unfound_lost(int what);
   interruptible_future<> find_unfound(epoch_t epoch_started);
   bool have_unfound() const {
     return peering_state.have_unfound();
@@ -1354,7 +1560,7 @@ private:
     merge_source_map_t sources;
     seastar::semaphore arrivals{0};
   };
-  merge_rendezvous_t merge_rendezvous;
+  std::map<epoch_t, merge_rendezvous_t> merge_rendezvous;
 
   // PeeringListener merge callbacks must remain void, but they trigger async
   // mon notifies in ShardServices. Gate them here so failures are logged and
@@ -1382,14 +1588,10 @@ private:
   friend class SnapTrimEvent;
   friend class SnapTrimObjSubEvent;
   friend class SnapTrimInitiate;
-  friend ECBackend;
+  friend class ECBackend;
 private:
 
   void enqueue_push_for_backfill(
-    const hobject_t &obj,
-    const eversion_t &v,
-    const std::vector<pg_shard_t> &peers);
-  void enqueue_delete_for_backfill(
     const hobject_t &obj,
     const eversion_t &v,
     const std::vector<pg_shard_t> &peers);
@@ -1397,6 +1599,7 @@ private:
   bool can_discard_replica_op(const Message& m, epoch_t m_map_epoch) const;
   bool can_discard_op(const MOSDOp& m) const;
   void context_registry_on_change();
+public:
   bool is_missing_object(const hobject_t& soid) const final {
     return get_local_missing().is_missing(soid);
   }
@@ -1407,6 +1610,7 @@ private:
 	oid, get_actingset(), v);
   }
 
+private:
   // check if any head or clone of this object is missing
   bool is_missing_head_and_clones(const hobject_t &hoid);
 
@@ -1432,6 +1636,7 @@ private:
   friend class ReplicatedBackend;
   struct log_update_t {
     std::set<pg_shard_t> waiting_on;
+    eversion_t version;
     seastar::shared_promise<> all_committed;
   };
 
