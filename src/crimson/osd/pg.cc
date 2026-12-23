@@ -2944,16 +2944,11 @@ PG::collect_merge_sources(epoch_t epoch, std::set<spg_t> expected)
   try {
     co_await rendezvous.arrivals.wait(expected.size());
   } catch (const seastar::broken_semaphore&) {
-    if (shard_services.is_stopping()) {
-      throw crimson::common::system_shutdown_exception();
-    }
-    DEBUG("target {} merge rendezvous broken, aborting wait", get_pgid());
-    co_return merge_source_map_t{};
+    throw crimson::common::system_shutdown_exception();
   }
   auto node = merge_rendezvous.extract(epoch);
   if (node.empty()) {
-    DEBUG("target {} merge rendezvous was reset", get_pgid());
-    co_return merge_source_map_t{};
+    throw crimson::common::system_shutdown_exception();
   }
   auto sources = std::move(node.mapped().sources);
   ceph_assert(sources.size() == expected.size());
@@ -2963,19 +2958,65 @@ PG::collect_merge_sources(epoch_t epoch, std::set<spg_t> expected)
   co_return sources;
 }
 
-void PG::reset_merge_rendezvous(epoch_t epoch)
+void PG::reset_merge_rendezvous()
 {
-  if (auto node = merge_rendezvous.extract(epoch); !node.empty()) {
+  while (!merge_rendezvous.empty()) {
+    auto node = merge_rendezvous.extract(merge_rendezvous.begin());
     // Unblock a waiter in collect_merge_sources()
     node.mapped().arrivals.broken();
   }
 }
 
-void PG::reset_merge_rendezvous()
+seastar::future<> PG::remove_from_store()
 {
-  while (!merge_rendezvous.empty()) {
-    reset_merge_rendezvous(merge_rendezvous.begin()->first);
+  LOG_PREFIX(PG::remove_from_store);
+  constexpr std::size_t max_commits = 16;
+  const auto cid = coll_ref->get_cid();
+  const auto snapmapper_oid = pgid.make_snapmapper_oid();
+  const uint64_t max_objects = local_conf()->osd_target_transaction_size;
+
+  std::size_t removed = 0;
+  std::vector<seastar::future<>> commits;
+  ghobject_t next;
+  while (true) {
+    auto [objects, after] = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::list_objects>(
+        shard_services.get_store(store_index),
+        coll_ref, next, ghobject_t::get_max(), max_objects, 0);
+    const bool stopping = shard_services.is_stopping();
+    if (stopping || objects.empty() || commits.size() == max_commits) {
+      co_await seastar::when_all_succeed(commits.begin(), commits.end());
+      commits.clear();
+    }
+    if (stopping) {
+      throw crimson::common::system_shutdown_exception();
+    }
+    if (objects.empty()) {
+      break;
+    }
+    // As long as the collection is there, a start of the OSD loads the PG.
+    ceph::os::Transaction t;
+    for (const auto &obj : objects) {
+      if (obj != pgmeta_oid && obj != snapmapper_oid) {
+        t.remove(cid, obj);
+        ++removed;
+      }
+    }
+    if (!t.empty()) {
+      commits.push_back(crimson::os::with_store_do_transaction(
+        shard_services.get_store(store_index), coll_ref, std::move(t)));
+    }
+    next = after;
   }
+
+  ceph::os::Transaction t;
+  t.remove(cid, snapmapper_oid);
+  t.remove(cid, pgmeta_oid);
+  t.remove_collection(cid);
+  co_await crimson::os::with_store_do_transaction(
+    shard_services.get_store(store_index), coll_ref, std::move(t));
+  peering_state.set_delete_complete();
+  INFODPP("removed the pg with {} objects", *this, removed);
 }
 
 void PG::merge_from(
@@ -2990,7 +3031,8 @@ void PG::merge_from(
   std::map<spg_t, PeeringState*> source_states;
   for (auto& [pgid, entry] : sources) {
     auto& src_pg = entry.second;
-    source_states.emplace(pgid, &src_pg->peering_state);
+    source_states.emplace(
+      pgid, src_pg->is_deleted() ? nullptr : &src_pg->peering_state);
   }
 
   // Updates the target's PeeringState and stats (Synchronous)
@@ -2999,6 +3041,10 @@ void PG::merge_from(
   // We iterate through each source and move its objects into the target collection
   for (auto& [pgid, entry] : sources) {
     auto& src_pg = entry.second;
+    if (src_pg->is_deleted()) {
+      WARN("source {} is missing", pgid);
+      continue;
+    }
     auto src_coll = src_pg->get_collection_ref()->get_cid();
     auto dst_coll = coll_ref->get_cid();
     DEBUG("merging source {}", pgid);
@@ -3186,6 +3232,8 @@ struct merging_pg_t {
   unsigned split_bits;
   crimson::os::BackendStore store;
   crimson::os::CollectionRef coll;
+  /// see PG::remove_from_store()
+  bool removed = false;
 
   bool has(const hobject_t &clone) const {
     return clone.match(split_bits, pgid.ps());
@@ -3226,6 +3274,12 @@ static seastar::future<std::set<std::string>> find_obsolete_keys(
 
   std::set<std::string> obsolete;
   for (const auto &[pg, clones] : left_behind) {
+    if (pg->removed) {
+      for (const auto &[clone, keys] : clones) {
+        obsolete.insert(keys.begin(), keys.end());
+      }
+      continue;
+    }
     std::set<std::string> object_keys;
     for (const auto &[clone, keys] : clones) {
       object_keys.insert(snap_mapper.to_object_key(clone));
@@ -3287,7 +3341,7 @@ seastar::future<> PG::merge_snap_mappers(
     pgs.push_back({
       src_pgid, src_pgid.get_split_bits(old_pg_num),
       shard_services.get_store(src_pg->get_store_index()),
-      src_pg->get_collection_ref()});
+      src_pg->get_collection_ref(), src_pg->is_deleted()});
   }
 
   // Snap trimming stops with an error at a clone that does not exist.
@@ -3308,6 +3362,9 @@ seastar::future<> PG::merge_snap_mappers(
 
   for (std::size_t i = 1; i < pgs.size(); ++i) {
     const auto &source = pgs[i];
+    if (source.removed) {
+      continue;
+    }
     std::size_t copied = 0, skipped = 0;
     co_await rewrite_snap_mapper(
       source.store, source.coll, source.pgid.make_snapmapper_oid(),

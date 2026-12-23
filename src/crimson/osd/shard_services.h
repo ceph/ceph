@@ -873,12 +873,6 @@ public:
   /// Asks the monitor to stop merging PGs in the pool of source_pgid
   seastar::future<> send_stop_pool_merge(pg_t source_pgid);
 
-  // True if every merge source is co-located on the target PG's shard
-  // (Seastore only). Uses the full sibling set so one source cannot commit
-  // while another would abort.
-  seastar::future<bool> seastore_merge_shards_ok(
-    epoch_t epoch, spg_t target, const std::set<spg_t>& merge_sources);
-
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_source)
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_target)
   FORWARD_TO_OSD_SINGLETON(set_not_ready_to_merge_source)
@@ -1122,15 +1116,6 @@ private:
     const pg_history_t &history,
     const PastIntervals &past_intervals,
     epoch_t to);
-
-  seastar::future<> reset_target_merge_rendezvous(
-    epoch_t epoch, spg_t target);
-  seastar::future<> abort_seastore_cross_shard_merge(
-    epoch_t epoch,
-    spg_t target,
-    pg_t source_pgid,
-    const std::set<spg_t>* all_sources,
-    bool reset_target_rendezvous);
 
 #undef FORWARD_CONST
 #undef FORWARD

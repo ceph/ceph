@@ -326,97 +326,12 @@ bool ShardServices::is_seastore_objectstore()
     "osd_objectstore") == "seastore";
 }
 
-seastar::future<> ShardServices::reset_target_merge_rendezvous(
-  epoch_t epoch,
-  spg_t target)
-{
-  const core_id_t target_core = pg_to_shard_mapping.get_pg_mapping(target);
-  if (target_core == NULL_CORE) {
-    // it has gone on to a later map, which merged it into another PG
-    co_return;
-  }
-  co_await container().invoke_on(
-    target_core,
-    [epoch, target](ShardServices& target_svc) {
-      if (auto target_pg = target_svc.local_state.pg_map.get_pg(target)) {
-        target_pg->reset_merge_rendezvous(epoch);
-      }
-    });
-}
-
 seastar::future<> ShardServices::send_stop_pool_merge(pg_t source_pgid)
 {
   co_await with_singleton(
     [pool = source_pgid.pool(), source_pgid](OSDSingletonState& singleton) {
       return singleton.send_stop_pool_pg_merge(pool, source_pgid);
     });
-}
-
-seastar::future<> ShardServices::abort_seastore_cross_shard_merge(
-  epoch_t epoch,
-  spg_t target,
-  pg_t source_pgid,
-  const std::set<spg_t>* all_sources,
-  bool reset_target_rendezvous)
-{
-  if (all_sources) {
-    for (const auto& src : *all_sources) {
-      co_await clear_ready_to_merge(src.pgid);
-    }
-  } else {
-    co_await clear_ready_to_merge(source_pgid);
-  }
-  co_await clear_ready_to_merge(target.pgid);
-
-  // Ensure the monitor backs off before it can commit a pg_num decrement
-  // for this source.  "Stop merge" is permanent policy; "not ready" prevents
-  // an already-in-flight decrement decision from being committed.
-  co_await set_not_ready_to_merge_source(source_pgid);
-  co_await send_stop_pool_merge(source_pgid);
-  if (reset_target_rendezvous) {
-    co_await reset_target_merge_rendezvous(epoch, target);
-  }
-}
-
-
-seastar::future<bool> ShardServices::seastore_merge_shards_ok(
-  epoch_t epoch,
-  spg_t target,
-  const std::set<spg_t>& merge_sources)
-{
-  LOG_PREFIX(ShardServices::seastore_merge_shards_ok);
-  if (!is_seastore_objectstore()) {
-    co_return true;
-  }
-  const core_id_t target_core = pg_to_shard_mapping.get_pg_mapping(target);
-  std::optional<pg_t> cross_shard_source;
-  // The target waits for its sources, unless it found one on another core. It
-  // can only be gone, merged into another PG by a later map, after it did.
-  if (target_core == NULL_CORE) {
-    cross_shard_source = merge_sources.begin()->pgid;
-  }
-  // null if the target is on another core
-  const auto target_pg = local_state.pg_map.get_pg(target);
-  for (const auto& src : merge_sources) {
-    // A source that has no core was already handed over to the target, after
-    // it found the same here, or it is yet to be split off another source,
-    // on the core of that one. It may have a core again after it was handed
-    // over: a late message for it maps it if the newest map brings it back.
-    const core_id_t src_core = pg_to_shard_mapping.get_pg_mapping(src);
-    if (src_core != NULL_CORE && src_core != target_core &&
-        !(target_pg && target_pg->has_merge_source(epoch, src))) {
-      cross_shard_source = src.pgid;
-      break;
-    }
-  }
-  if (!cross_shard_source) {
-    co_return true;
-  }
-  DEBUG("seastore: target {} has a cross-shard merge source {}; stop pool merge",
-        target, *cross_shard_source);
-  co_await abort_seastore_cross_shard_merge(
-    epoch, target, *cross_shard_source, &merge_sources, true);
-  co_return false;
 }
 
 Ref<PG> PerShardState::get_pg(spg_t pgid)
