@@ -50,7 +50,9 @@ function setup_cluster() {
     if [ $store = seastore ]; then
         store_args+=(--seastore-device-size=8G)
     fi
-    run_mon $dir a --osd_pool_default_crimson=true || return 1
+    # the monitors take overwrites on BlueStore only
+    run_mon $dir a --osd_pool_default_crimson=true \
+        --mon-debug-no-require-bluestore-for-ec-overwrites=true || return 1
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
@@ -372,7 +374,10 @@ function rollback_test() {
     local store=$2
     local positions=$3
 
-    setup_cluster $dir $store || return 1
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about rollback"
+        return 1
+    fi
     make_objects $dir || return 1
     if [ -n "$KEPT_WRITES" ]; then
         make_kept_objects $dir || return 1
@@ -442,7 +447,10 @@ function rollforward_test() {
     local dir=$1
     local store=$2
 
-    setup_cluster $dir $store || return 1
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about rollback"
+        return 1
+    fi
     make_objects $dir || return 1
     save_command_lines $dir
     ceph osd set noout || return 1
