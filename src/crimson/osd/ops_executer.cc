@@ -1261,10 +1261,17 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     return do_write_op([this, &head=obc, &osd_op](
       auto& backend, auto& os, auto& txn) {
       ceph_assert(obc->ssc);
+      const auto num_ops = txn.get_num_ops();
       return backend.rollback(os, obc->ssc->snapset,
 			      osd_op, txn, *osd_op_params, delta_stats,
-                              head, pg->obc_loader, snapc, rollback_to);
-      const auto num_ops = txn.get_num_ops();
+                              head, pg->obc_loader, snapc, rollback_to
+      ).safe_then_interruptible([this, &os, &txn, num_ops] {
+	// it does nothing if the snapshot has the head
+	if (txn.get_num_ops() != num_ops) {
+	  data_not_in_txn = os.exists && !os.oi.is_whiteout();
+	}
+	return PGBackend::rollback_iertr::now();
+      });
     });
   case CEPH_OSD_OP_APPEND:
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
@@ -1397,7 +1404,7 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
       return crimson::ct_error::operation_not_supported::make();
     }
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
-      return backend.omap_remove_range(os, osd_op, txn, delta_stats);
+      return backend.omap_remove_range(os, osd_op, txn, *osd_op_params, delta_stats);
     });
   case CEPH_OSD_OP_OMAPRMKEYS:
     if (!pg->get_pgpool().info.supports_omap()) {

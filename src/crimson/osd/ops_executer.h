@@ -165,6 +165,7 @@ public:
     write_ertr,
     get_attr_errorator,
     watch_errorator,
+    PGBackend::rollback_ertr,
     PGBackend::stat_errorator>;
   using osd_op_ierrorator =
     ::crimson::interruptible::interruptible_errorator<

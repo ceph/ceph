@@ -1575,6 +1575,16 @@ TEST_P(LibRadosMiscPP, HitSetListWithoutHitSets) {
   c->release();
 }
 
+TEST_P(LibRadosMiscPP, OmapRemoveFromMissingObject) {
+  ObjectWriteOperation rm_keys;
+  rm_keys.omap_rm_keys({"key"});
+  EXPECT_EQ(-ENOENT, ioctx.operate("foo", &rm_keys));
+  ObjectWriteOperation rm_range;
+  rm_range.omap_rm_range("a", "z");
+  EXPECT_EQ(-ENOENT, ioctx.operate("foo", &rm_range));
+  EXPECT_EQ(-ENOENT, ioctx.stat("foo", nullptr, nullptr));
+}
+
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));

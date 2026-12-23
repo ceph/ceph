@@ -215,6 +215,52 @@ function TEST_last_source_lost_its_copy() {
     no_osd_crashed $dir || return 1
 }
 
+# An OSD misses the write that removes a range of omap keys, and has to remove
+# them when it is back.
+function TEST_recovery_of_removed_omap_range() {
+    local dir=$1
+
+    setup_cluster $dir || return 1
+    local key
+    for key in a b c d; do
+        timeout 120 rados -p $POOL setomapval obj $key value || return 1
+    done
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} replica=${acting[1]}
+    stop_osd $dir $replica || return 1
+    wait_for_peered || return 1
+    timeout 120 python3 - $POOL <<'EOF' || return 1
+import sys
+import rados
+
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.connect()
+with cluster.open_ioctx(sys.argv[1]) as ioctx, rados.WriteOpCtx() as op:
+    ioctx.remove_omap_range2(op, 'b', 'd')
+    ioctx.operate_write_op(op, 'obj')
+cluster.shutdown()
+EOF
+    start_osd $replica || return 1
+    wait_for_clean || return 1
+
+    local result=0
+    local id keys
+    for id in $p $replica; do
+        stop_osd $dir $id || return 1
+        wait_for_peered || return 1
+        keys=$(timeout 120 rados -p $POOL listomapkeys obj | xargs)
+        if [ "$keys" != "a d" ]; then
+            echo "WRONG without osd.$id: the omap keys are $keys, not a d"
+            result=1
+        fi
+        start_osd $id || return 1
+        wait_for_clean || return 1
+    done
+    no_osd_crashed $dir || return 1
+    return $result
+}
+
 # The only OSD that has an object goes down when a part of it has been pulled.
 # It is not in the acting set, so the interval goes on, and the primary has to
 # end the recovery by itself. It gets the object when the OSD is back.

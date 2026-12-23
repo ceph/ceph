@@ -1,6 +1,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <semaphore.h>
+#include <functional>
+#include <list>
 #include <set>
 #include <map>
 
@@ -322,6 +324,88 @@ TEST_P(LibRadosWatchNotifyPP, AioNotify) {
   ASSERT_EQ(0u, timeouts.size());
   ASSERT_GT(ioctx.watch_check(handle), 0);
   ioctx.unwatch2(handle);
+  cluster.watch_flush();
+}
+
+// --
+
+class IgnoringWatchCtx : public WatchCtx2
+{
+public:
+  void handle_notify(uint64_t, uint64_t, uint64_t, bufferlist&) override {}
+  void handle_error(uint64_t, int) override {}
+};
+
+// The watch must end with the object: the client is told, and the object has
+// no watcher when it is created again.
+static void check_watch_ends(IoCtx& ioctx, const std::string& oid,
+			     const std::function<int()>& remove)
+{
+  bufferlist bl;
+  bl.append("ceph");
+  ASSERT_EQ(0, write_full_copy(ioctx, oid, bl));
+  uint64_t handle;
+  IgnoringWatchCtx ctx;
+  ASSERT_EQ(0, ioctx.watch2(oid, &handle, &ctx));
+  EXPECT_EQ(0, remove());
+  EXPECT_EQ(0, write_full_copy(ioctx, oid, bl));
+  std::list<obj_watch_t> watches;
+  EXPECT_EQ(0, ioctx.list_watchers(oid, &watches));
+  EXPECT_TRUE(watches.empty());
+  for (int i = 0; i < 30 && ioctx.watch_check(handle) >= 0; i++) {
+    sleep(1);
+  }
+  EXPECT_EQ(-ENOTCONN, ioctx.watch_check(handle));
+  ioctx.unwatch2(handle);
+}
+
+TEST_P(LibRadosWatchNotifyPP, WatchEndsWithObject) {
+  if (GetParam() == std::string("cache")) {
+    GTEST_SKIP() << "the snapshots are not for a cache tier";
+  }
+  // the object is there again at the end of the request
+  check_watch_ends(ioctx, "recreated", [this] {
+    ObjectWriteOperation op;
+    op.remove();
+    op.create(false);
+    return ioctx.operate("recreated", &op);
+  });
+  ASSERT_EQ(0, ioctx.snap_create("snap"));
+  // the object leaves a whiteout
+  check_watch_ends(ioctx, "removed", [this] {
+    return ioctx.remove("removed");
+  });
+  EXPECT_EQ(0, ioctx.snap_remove("snap"));
+  cluster.watch_flush();
+}
+
+// A rollback to a snapshot at which the object did not exist removes the
+// object, so it must fail while the object is watched.
+TEST_P(LibRadosWatchNotifyPP, RollbackOfWatchedObject) {
+  if (GetParam() == std::string("cache")) {
+    GTEST_SKIP() << "the snapshots are not for a cache tier";
+  }
+  const std::string oid = "rollback_watched";
+  bufferlist bl;
+  bl.append("ceph");
+  ASSERT_EQ(0, ioctx.snap_create("snap"));
+  ASSERT_EQ(0, write_full_copy(ioctx, oid, bl));
+  uint64_t handle;
+  IgnoringWatchCtx ctx;
+  ASSERT_EQ(0, ioctx.watch2(oid, &handle, &ctx));
+
+  EXPECT_EQ(-EBUSY, ioctx.snap_rollback(oid, "snap"));
+  bufferlist got;
+  EXPECT_EQ((int)bl.length(), ioctx.read(oid, got, 0, 0));
+  std::list<obj_watch_t> watches;
+  EXPECT_EQ(0, ioctx.list_watchers(oid, &watches));
+  EXPECT_EQ(1u, watches.size());
+  EXPECT_GE(ioctx.watch_check(handle), 0);
+
+  EXPECT_EQ(0, ioctx.unwatch2(handle));
+  EXPECT_EQ(0, ioctx.snap_rollback(oid, "snap"));
+  EXPECT_EQ(-ENOENT, ioctx.stat(oid, nullptr, nullptr));
+  EXPECT_EQ(0, ioctx.snap_remove("snap"));
   cluster.watch_flush();
 }
 
