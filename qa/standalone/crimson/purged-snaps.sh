@@ -210,6 +210,63 @@ function TEST_stray_clone_is_retrimmed() {
     test "$(count_strays_reported $dir)" = "$before" || return 1
 }
 
+# wait for osd.0 to have the cluster's current OSDMap
+function wait_for_osd_epoch() {
+    local epoch=$(ceph osd dump -f json | jq .epoch)
+    local i
+
+    for ((i=0; i < $TIMEOUT; i++)); do
+        if [ "$(ceph tell osd.0 status | jq -r .newest_map)" -ge "$epoch" ]; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+# While 'nosnaptrim' is set, the OSD does not trim the snaps that were
+# removed: their clones stay, and the monitor does not purge them (the
+# PGs have not trimmed them). Once the flag is cleared, they are trimmed.
+function TEST_nosnaptrim() {
+    local dir=$1
+    local obj=obj
+    local i
+
+    setup_cluster $dir || return 1
+    rados -p $POOL put $obj /etc/hosts || return 1
+    ceph osd pool mksnap $POOL s1 || return 1
+    rados -p $POOL put $obj /etc/hostname || return 1
+    local snap=$(clone_ids $obj)
+    test -n "$snap" || return 1
+
+    ceph osd set nosnaptrim || return 1
+    ceph osd pool rmsnap $POOL s1 || return 1
+    wait_for_osd_epoch || return 1
+    # (a trim, when not paused, takes a second or two)
+    sleep 10
+    test "$(clone_ids $obj)" = "$snap" || {
+        echo "the clone of snap $snap was trimmed while nosnaptrim is set" >&2
+        return 1
+    }
+    test "$(ceph osd dump -f json | jq '.removed_snaps_queue | length')" != 0 || return 1
+
+    ceph osd unset nosnaptrim || return 1
+    for ((i=0; i < $TIMEOUT; i++)); do
+        test -z "$(clone_ids $obj)" && break
+        sleep 1
+    done
+    test -z "$(clone_ids $obj)" || {
+        echo "the clone of snap $snap was not trimmed once nosnaptrim was cleared" >&2
+        return 1
+    }
+    # and the monitor purges the snap
+    for ((i=0; i < $TIMEOUT; i++)); do
+        test "$(ceph osd dump -f json | jq '.removed_snaps_queue | length')" = 0 && break
+        sleep 1
+    done
+    test "$(ceph osd dump -f json | jq '.removed_snaps_queue | length')" = 0 || return 1
+}
+
 main purged-snaps "$@"
 
 # Local Variables:
