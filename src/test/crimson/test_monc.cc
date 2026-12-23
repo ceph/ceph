@@ -1,86 +1,343 @@
-#include <seastar/core/app-template.hh>
-#include "common/ceph_argparse.h"
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+// The monitor client against fake monitors. They do only what the client needs
+// for a session, and what a test tells them: refuse the client, take their
+// time, or go away. There is no cephx here, see
+// qa/standalone/crimson/mon-cephx.sh for that.
+
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <fmt/format.h>
+#include <seastar/core/lowres_clock.hh>
+#include <seastar/core/preempt.hh>
+#include <seastar/core/sleep.hh>
+#include <seastar/core/thread.hh>
+
+#include "include/ceph_fs.h" // for CEPH_MSG_*
+#include "messages/MAuthReply.h"
+#include "messages/MMonMap.h"
+#include "mon/MonMap.h"
+
+#include "crimson/auth/DummyAuth.h"
 #include "crimson/common/auth_handler.h"
 #include "crimson/common/config_proxy.h"
-#include "crimson/common/perf_counters_collection.h"
+#include "crimson/common/log.h"
 #include "crimson/mon/MonClient.h"
 #include "crimson/net/Connection.h"
+#include "crimson/net/Dispatcher.h"
+#include "crimson/net/Interceptor.h"
 #include "crimson/net/Messenger.h"
-#include "test/crimson/ctest_utils.h"
 
-using Config = crimson::common::ConfigProxy;
-using MonClient = crimson::mon::Client;
+#include "test/crimson/gtest_seastar.h"
+
+using namespace std::chrono_literals;
+using crimson::common::local_conf;
 
 namespace {
 
-class DummyAuthHandler : public crimson::common::AuthHandler {
-public:
-  void handle_authentication(const EntityName& name,
-                             const AuthCapsInfo& caps) final
-  {}
+// not outside: msg/Connection.h has another Messenger there
+using crimson::net::ConnectionRef;
+using crimson::net::Messenger;
+using crimson::net::MessengerRef;
+using crimson::net::SocketPolicy;
+
+seastar::logger& logger()
+{
+  return crimson::get_logger(ceph_subsys_test);
+}
+
+// Everything here that waits has to run in a seastar::thread.
+
+template <typename Condition>
+bool eventually(std::chrono::seconds limit, Condition condition)
+{
+  const auto deadline = seastar::lowres_clock::now() + limit;
+  while (!condition()) {
+    if (seastar::lowres_clock::now() > deadline) {
+      return false;
+    }
+    seastar::sleep(20ms).get();
+  }
+  return true;
+}
+
+void set_option(const std::string& key, const std::string& value)
+{
+  local_conf().set_val(key, value).get();
+}
+
+// lets a monitor take its time before it accepts a client
+struct SlowAuth final : public crimson::net::Interceptor {
+  std::chrono::milliseconds delay{0};
+  // A connection calls register_conn() in its constructor. Nobody else has a
+  // reference at that time: without this one, it would be deleted there.
+  std::vector<ConnectionRef> registered;
+
+  void register_conn(ConnectionRef conn) override {
+    registered.push_back(conn);
+  }
+  void register_conn_ready(ConnectionRef) override {}
+  void register_conn_closed(ConnectionRef) override {}
+  void register_conn_replaced(ConnectionRef) override {}
+
+  seastar::future<crimson::net::bp_action_t>
+  intercept(crimson::net::Connection&,
+            std::vector<crimson::net::Breakpoint> bps) override {
+    using crimson::net::bp_action_t;
+    const crimson::net::Breakpoint accepts{
+      ceph::msgr::v2::Tag::AUTH_DONE, crimson::net::bp_type_t::WRITE};
+    if (delay == 0ms || bps.size() != 1 || bps.front() != accepts) {
+      return seastar::make_ready_future<bp_action_t>(bp_action_t::CONTINUE);
+    }
+    return seastar::sleep(delay).then([] {
+      return bp_action_t::CONTINUE;
+    });
+  }
 };
 
-DummyAuthHandler dummy_handler;
+class FakeMon final : public crimson::net::Dispatcher,
+                      public crimson::auth::DummyAuthClientServer {
+  SlowAuth slow_auth;
+  MessengerRef msgr;
+  std::vector<ConnectionRef> connections;
 
-}
+public:
+  // what it does
+  bool refuse = false;
+  std::optional<MonMap> monmap;
+  void set_auth_delay(std::chrono::milliseconds delay) {
+    slow_auth.delay = delay;
+  }
 
-using namespace std::literals;
+  // what it has seen: attempts to connect, and requests for keys after that
+  unsigned auth_requests = 0;
+  unsigned key_requests = 0;
 
-static seastar::future<> test_monc()
+  void start() {
+    // The nonce of a monitor is 0. The client checks that.
+    msgr = Messenger::create(entity_name_t::MON(0), "fake-mon", 0, true);
+    msgr->set_default_policy(SocketPolicy::stateless_server(0));
+    msgr->set_auth_client(this);
+    msgr->set_auth_server(this);
+    msgr->set_interceptor(&slow_auth);
+    // without a port: takes one that is free
+    entity_addr_t addr;
+    addr.parse("127.0.0.1", nullptr);
+    seastar::future<> started = msgr->bind(entity_addrvec_t{addr}
+    ).safe_then([this] {
+      return msgr->start({this});
+    }, Messenger::bind_ertr::assert_all_func([](const std::error_code&) {
+      logger().error("no free port for a monitor");
+    }));
+    started.get();
+  }
+
+  void stop() {
+    if (!msgr) {
+      return;
+    }
+    connections.clear();
+    msgr->stop();
+    msgr->shutdown().get();
+    slow_auth.registered.clear();
+    msgr = nullptr;
+  }
+
+  entity_addr_t get_addr() const {
+    return msgr->get_myaddr();
+  }
+
+  void drop_connections() {
+    for (auto& conn : connections) {
+      conn->mark_down();
+    }
+    connections.clear();
+  }
+
+  void send_monmap() {
+    for (auto& conn : connections) {
+      send_monmap(*conn);
+    }
+  }
+
+private:
+  void send_monmap(crimson::net::Connection& conn) {
+    ceph::bufferlist bl;
+    monmap->encode(bl, CEPH_FEATURES_ALL);
+    (void) conn.send(crimson::make_message<MMonMap>(bl));
+  }
+
+  // Dispatcher
+  std::optional<seastar::future<>>
+  ms_dispatch(ConnectionRef conn, MessageRef m) override {
+    switch (m->get_type()) {
+    case CEPH_MSG_MON_GET_MAP:
+      if (monmap) {
+        send_monmap(*conn);
+      }
+      break;
+    case CEPH_MSG_AUTH:
+      ++key_requests;
+      (void) conn->send(crimson::make_message<MAuthReply>(CEPH_AUTH_NONE));
+      break;
+    }
+    return seastar::now();
+  }
+
+  void ms_handle_accept(ConnectionRef conn,
+                        seastar::shard_id,
+                        bool) override {
+    connections.push_back(conn);
+  }
+
+  // AuthServer
+  int handle_auth_request(crimson::net::Connection&,
+                          AuthConnectionMeta&,
+                          bool,
+                          uint32_t,
+                          const ceph::bufferlist&,
+                          uint64_t*,
+                          ceph::bufferlist*) override {
+    ++auth_requests;
+    return refuse ? -EACCES : 1;
+  }
+};
+
+class DummyAuthHandler final : public crimson::common::AuthHandler {
+  void handle_authentication(const EntityName&, const AuthCapsInfo&) override {}
+};
+
+// remembers the last connection, and leaves the messages to the client
+struct ConnectionSpy final : public crimson::net::Dispatcher {
+  ConnectionRef conn;
+
+  std::optional<seastar::future<>>
+  ms_dispatch(ConnectionRef, MessageRef) override {
+    return std::nullopt;
+  }
+  void ms_handle_connect(ConnectionRef c, seastar::shard_id) override {
+    conn = c;
+  }
+};
+
+// the client, set up as the OSD does it
+struct TestClient {
+  DummyAuthHandler auth_handler;
+  ConnectionSpy spy;
+  MessengerRef msgr;
+  std::unique_ptr<crimson::mon::Client> monc;
+  std::optional<seastar::future<>> start_ended;
+
+  // whether start() succeeded, once it has ended
+  std::optional<bool> started;
+  unsigned sessions = 0;
+
+  void start() {
+    msgr = Messenger::create(entity_name_t::OSD(0), "monc", 1, true);
+    monc = std::make_unique<crimson::mon::Client>(*msgr, auth_handler);
+    monc->set_session_opened_handler([this] { ++sessions; });
+    msgr->set_policy(CEPH_ENTITY_TYPE_MON, SocketPolicy::lossy_client(0));
+    msgr->set_auth_client(monc.get());
+    msgr->set_auth_server(monc.get());
+    msgr->start({&spy, monc.get()}).get();
+    start_ended.emplace(
+      monc->start().then_wrapped([this](seastar::future<> result) {
+        started = !result.failed();
+        if (result.failed()) {
+          logger().info("start() failed: {}", result.get_exception());
+        }
+      }));
+  }
+
+  void stop() {
+    msgr->stop();
+    monc->stop().get();
+    std::move(*start_ended).get();
+    spy.conn.reset();
+    msgr->shutdown().get();
+  }
+};
+
+} // anonymous namespace
+
+struct monc_test_t : public seastar_test_suite_t {
+  std::vector<std::unique_ptr<FakeMon>> mons;
+  std::unique_ptr<TestClient> client;
+
+  seastar::future<> set_up_fut() override {
+    return seastar::async([] {
+      local_conf()->name.set(CEPH_ENTITY_TYPE_OSD, "0");
+      for (auto option : {"auth_cluster_required",
+                          "auth_service_required",
+                          "auth_client_required"}) {
+        set_option(option, "none");
+      }
+      // a test may have changed them
+      set_option("auth_exit_on_failure", "-1");
+      set_option("mon_client_hunt_interval", "3");
+      set_option("mon_client_ping_interval", "10");
+      set_option("mon_client_ping_timeout", "30");
+    });
+  }
+
+  seastar::future<> tear_down_fut() override {
+    return seastar::async([this] {
+      stop_client();
+      for (auto& mon : mons) {
+        mon->stop();
+      }
+      mons.clear();
+    });
+  }
+
+  FakeMon& start_mon() {
+    auto& mon = mons.emplace_back(std::make_unique<FakeMon>());
+    mon->start();
+    return *mon;
+  }
+
+  // a client that has these monitors in its mon_host
+  void start_client(const std::vector<const FakeMon*>& known) {
+    std::string mon_host;
+    for (auto mon : known) {
+      mon_host += fmt::format("{}{}", mon_host.empty() ? "" : ",",
+                              mon->get_addr());
+    }
+    set_option("mon_host", mon_host);
+    client = std::make_unique<TestClient>();
+    client->start();
+  }
+
+  void stop_client() {
+    if (client) {
+      client->stop();
+      client.reset();
+    }
+  }
+
+  bool wait_for_start() {
+    return eventually(10s, [this] { return client->started.has_value(); });
+  }
+
+  bool wait_for_session(unsigned n) {
+    return eventually(10s, [this, n] { return client->sessions >= n; });
+  }
+};
+
+TEST_F(monc_test_t, opens_a_session)
 {
-  return crimson::common::sharded_conf().start(EntityName{}, "ceph"sv).then([] {
-    std::vector<const char*> args;
-    std::string cluster;
-    std::string conf_file_list;
-    auto init_params = ceph_argparse_early_args(args,
-                                                CEPH_ENTITY_TYPE_CLIENT,
-                                                &cluster,
-                                                &conf_file_list);
-    auto& conf = crimson::common::local_conf();
-    conf->name = init_params.name;
-    conf->cluster = cluster;
-    return conf.parse_config_files(conf_file_list);
-  }).then([] {
-    return crimson::common::sharded_perf_coll().start();
-  }).then([]() mutable {
-    auto msgr = crimson::net::Messenger::create(entity_name_t::OSD(0), "monc", 0, true);
-    return seastar::do_with(MonClient{*msgr, dummy_handler},
-                            [msgr](auto& monc) mutable {
-      return msgr->start({&monc}).then([&monc] {
-        return seastar::with_timeout(
-          seastar::lowres_clock::now() + std::chrono::seconds{10},
-          monc.start());
-      }).then([&monc] {
-        return monc.stop();
-      });
-    }).finally([msgr] {
-      return msgr->shutdown();
-    });
-  }).finally([] {
-    return crimson::common::sharded_perf_coll().stop().then([] {
-      return crimson::common::sharded_conf().stop();
-    });
+  run_async([this] {
+    auto& mon = start_mon();
+    start_client({&mon});
+    ASSERT_TRUE(wait_for_start());
+    EXPECT_TRUE(*client->started);
+    EXPECT_EQ(client->sessions, 1u);
+    EXPECT_EQ(mon.auth_requests, 1u);
   });
 }
-
-int main(int argc, char** argv)
-{
-  seastar::app_template app{get_smp_opts_from_ctest()};
-  return app.run(argc, argv, [&] {
-    return test_monc().then([] {
-      std::cout << "All tests succeeded" << std::endl;
-    }).handle_exception([] (auto eptr) {
-      std::cout << "Test failure" << std::endl;
-      return seastar::make_exception_future<>(eptr);
-    });
-  });
-}
-
-
-/*
- * Local Variables:
- * compile-command: "make -j4 \
- * -C ../../../build \
- * unittest_seastar_monc"
- * End:
- */
