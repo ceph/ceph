@@ -134,7 +134,9 @@ function same_data() {
 # check_on_every_shard <dir> <function>
 #
 # Run the function with all OSDs up, and with each OSD down in turn. Look at
-# all of them before failing.
+# all of them before failing. With two parity shards, also stop two OSDs: a read
+# takes the first two shards that are left, and that is never the last one if
+# only one OSD is down.
 function check_on_every_shard() {
     local dir=$1
     local func=$2
@@ -150,6 +152,17 @@ function check_on_every_shard() {
         start_osds $id || return 1
         wait_for_clean || return 1
     done
+    if [ $M = 2 ]; then
+        # the pool has one PG, so any object will do
+        local -a acting=($(get_osds $POOL kept))
+        echo "without osd.${acting[1]} and osd.${acting[2]}"
+        kill_osd $dir ${acting[1]} || return 1
+        kill_osd $dir ${acting[2]} || return 1
+        wait_for_peered || return 1
+        $func $dir || result=1
+        start_osds ${acting[1]} ${acting[2]} || return 1
+        wait_for_clean || return 1
+    fi
     ceph osd unset noout || return 1
     return $result
 }
@@ -317,6 +330,312 @@ function TEST_deleted_while_parity_shard_is_down() {
 
 function TEST_deleted_while_primary_is_down() {
     deleted_while_down $1 0
+}
+
+# wait_until <seconds> <command>...
+function wait_until() {
+    local end=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        [ $SECONDS -ge $end ] && return 1
+        sleep 0.2
+    done
+}
+
+# Is this jq expression true for the answer of the primary to a query? $PG is
+# the PG.
+function pg_is() {
+    timeout 60 ceph pg $PG query 2>/dev/null | jq -e "$1" > /dev/null
+}
+
+function has_unfound() {
+    timeout 60 ceph pg $PG list_unfound 2>/dev/null |
+        jq -e ".num_unfound == $1" > /dev/null
+}
+
+# set_max_backfills <osd> <number>: with 0, the PGs that it is the primary of
+# do not start to recover, except for the objects that a client needs
+function set_max_backfills() {
+    CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.$1) \
+        config set osd_max_backfills $2 || return 1
+}
+
+# Has osd.$2 sent $4 reads to osd.$3?
+function has_read_from() {
+    [ $(grep -c "do_read_op: will send msg .* to osd\.$3\$" $1/osd.$2.log) -ge $4 ]
+}
+
+# Has osd.$2 sent $4 pushes to osd.$3?
+function has_pushed_to() {
+    [ $(grep -c "pop shard=$3([0-9]*), oid=" $1/osd.$2.log) -ge $4 ]
+}
+
+# Has osd.$2 recovered $3 objects?
+function has_recovered() {
+    [ $(grep -c 'PGRecovery::on_global_recover: ' $1/osd.$2.log) -ge $3 ]
+}
+
+# Do $3 recoveries of osd.$2 wait for a slot?
+function wait_for_slots() {
+    local log=$1/osd.$2.log
+    local all=$(grep -c 'PGRecovery::recover_object_with_throttle: ' $log)
+    local started=$(grep -c 'PGRecovery::recover_object_with_throttle: got throttle' $log)
+    [ $((all - 2 * started)) -ge $3 ]
+}
+
+MISSED="missed1 missed2 missed3 missed4 missed5"
+
+# miss_writes <dir> <osd>: the OSD is down while $MISSED are written
+function miss_writes() {
+    local dir=$1
+    local id=$2
+    local name
+    kill_osd $dir $id || return 1
+    wait_for_peered || return 1
+    for name in $MISSED; do
+        make_file $dir/$name.data 200
+        timeout 120 rados -p $POOL put $name $dir/$name.data || return 1
+    done
+    start_osds $id || return 1
+    if ! wait_until 120 pg_is '.state | contains("recovery_wait")'; then
+        echo "SETUP FAILED: the recovery was not held back"
+        return 1
+    fi
+}
+
+function check_missed() {
+    local dir=$1
+    local result=0
+    local name
+    for name in kept $MISSED; do
+        same_data $dir/$name.data $POOL $name || result=1
+    done
+    return $result
+}
+
+# An OSD that is out but up still has its shard, and recovery reads from it.
+# It goes down when some objects wait for what it sends, and others for a slot,
+# so that their recovery has not read anything yet. This is no new interval.
+# What can be recovered without this OSD must be recovered, and the rest is
+# unfound until it is back. A client that needs such an object waits for that.
+function TEST_source_goes_down_during_recovery() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    # all objects start at once, and three get a slot
+    local OSD_ARGS="--osd-recovery-max-single-start=8 --crimson-osd-scheduler-concurrency=4"
+    setup_cluster $dir || return 1
+    make_file $dir/kept.data 200
+    timeout 120 rados -p $POOL put kept $dir/kept.data || return 1
+    local PG=$(get_pg $POOL kept)
+    local -a acting=($(get_osds $POOL kept))
+    local p=${acting[0]} behind=${acting[1]} source=${acting[2]}
+    ceph osd set noout || return 1
+    set_max_backfills $p 0 || return 1
+    miss_writes $dir $behind || return 1
+
+    # With its shard and that of osd.$behind missing, osd.$source is needed for
+    # all but the first object.
+    ceph osd out $source || return 1
+    if ! wait_until 120 pg_is "(.acting | index($source) == null) and
+            (.state | contains(\"recovery_wait\"))" ||
+       ! wait_until 60 has_unfound 0; then
+        timeout 60 ceph pg $PG query
+        echo "SETUP FAILED: osd.$source is no source outside of the acting set"
+        return 1
+    fi
+    echo "acting was ${acting[*]}, is $(get_osds $POOL kept):" \
+        "osd.$behind misses objects, osd.$source is out"
+    # a stopped OSD misses its heartbeats
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$source.pid) || return 1
+    timeout 400 rados -p $POOL get missed1 $dir/client.out &
+    local client=$!
+    if ! wait_until 60 has_read_from $dir $p $source 1; then
+        echo "SETUP FAILED: the client does not wait for a recovery"
+        return 1
+    fi
+    set_max_backfills $p 1 || return 1
+    if ! wait_until 60 has_read_from $dir $p $source 3 ||
+       ! wait_until 60 wait_for_slots $dir $p 2; then
+        echo "SETUP FAILED: too few recoveries have started"
+        return 1
+    fi
+    kill -KILL $(cat $dir/osd.$source.pid)
+    ceph osd unset nodown || return 1
+    ceph osd down $source || return 1
+    wait_for_osd down $source || return 1
+
+    local result=0
+    if ! wait_until 120 pg_is '.state | contains("recovery_unfound")' ||
+       ! has_unfound 5; then
+        timeout 60 ceph pg $PG query | jq '.state, .recovery_state'
+        echo "WRONG: the primary still waits for osd.$source"
+        result=1
+    fi
+    no_osd_crashed $dir || return 1
+    [ $result = 0 ] || return 1
+    same_data $dir/kept.data $POOL kept || return 1
+    if ! kill -0 $client; then
+        echo "WRONG missed1: the client did not wait for the object"
+        return 1
+    fi
+
+    start_osds $source || return 1
+    if ! wait $client || ! cmp $dir/missed1.data $dir/client.out; then
+        echo "WRONG missed1: the client did not get the object in the end"
+        result=1
+    fi
+    no_osd_crashed $dir || return 1
+    wait_for_clean || return 1
+    ceph osd unset noout || return 1
+    check_on_every_shard $dir check_missed || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+# The PG gets into a new interval while its primary recovers objects. It has to
+# start again with them, although nothing has ended their first recovery, and
+# what arrives late from the first interval does not count.
+#
+# start_recovery_that_waits_for <dir> <position> <function>
+#
+# Stop the OSD at this position of the acting set with SIGSTOP, and let the
+# primary recover $MISSED. The function says whether it has got as far as to
+# wait for the stopped OSD.
+#
+# The stopped OSD cannot grant a reservation, so there is no recovery in the
+# background. But clients that write to an object that a shard misses have it
+# recovered at once.
+#
+# Sets PG, acting, p, behind, source, other and clients of the caller
+function start_recovery_that_waits_for() {
+    local dir=$1
+    local position=$2
+    local started=$3
+
+    setup_cluster $dir || return 1
+    make_file $dir/kept.data 200
+    timeout 120 rados -p $POOL put kept $dir/kept.data || return 1
+    PG=$(get_pg $POOL kept)
+    acting=($(get_osds $POOL kept))
+    p=${acting[0]} behind=${acting[1]} source=${acting[2]} other=${acting[3]}
+    echo "acting ${acting[*]}: osd.$behind misses objects," \
+        "osd.${acting[$position]} stops during the recovery"
+    ceph osd set noout || return 1
+    set_max_backfills $p 0 || return 1
+    miss_writes $dir $behind || return 1
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.${acting[$position]}.pid) || return 1
+    local name
+    clients=()
+    for name in $MISSED; do
+        make_file $dir/$name.piece 4
+        dd if=$dir/$name.piece of=$dir/$name.data bs=1024 seek=100 \
+            conv=notrunc 2>/dev/null || return 1
+        timeout 400 rados -p $POOL put $name $dir/$name.piece --offset 102400 &
+        clients+=($!)
+    done
+    if ! wait_until 60 $started $dir $p ${acting[$position]} 5; then
+        echo "SETUP FAILED: the recovery does not wait for osd.${acting[$position]}"
+        return 1
+    fi
+    # from the next interval on
+    set_max_backfills $p 1 || return 1
+}
+
+function wait_for_clients() {
+    local result=0
+    local pid
+    for pid in "$@"; do
+        if ! wait $pid; then
+            echo "WRONG: a client could not write"
+            result=1
+        fi
+    done
+    return $result
+}
+
+function TEST_source_leaves_the_acting_set_during_recovery() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local M=2
+    local PG p behind source other
+    local -a acting clients
+    start_recovery_that_waits_for $dir 2 has_read_from || return 1
+
+    # this works with nodown, too
+    local before=$(up_from $source)
+    ceph osd down $source || return 1
+    wait_for_osd down $source || return 1
+    if ! wait_until 120 pg_is "(.acting | index($source) == null) and
+            (.state | startswith(\"active\"))" ||
+       ! wait_until 60 has_recovered $dir $p 5; then
+        no_osd_crashed $dir || return 1
+        timeout 60 ceph pg $PG query | jq '.state, .recovery_state'
+        echo "WRONG: the PG does not recover without osd.$source"
+        return 1
+    fi
+    wait_for_clients ${clients[@]} || return 1
+    # now it answers the reads of the old interval
+    kill -CONT $(cat $dir/osd.$source.pid) || return 1
+    if ! wait_until 90 has_booted $source "$before"; then
+        echo "osd.$source did not boot again"
+        return 1
+    fi
+    ceph osd unset nodown || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+    check_on_every_shard $dir check_missed || return 1
+    no_osd_crashed $dir || return 1
+}
+
+function TEST_late_push_of_an_earlier_interval() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local M=2
+    local PG p behind source other
+    local -a acting clients
+    start_recovery_that_waits_for $dir 1 has_pushed_to || return 1
+
+    # An OSD that has nothing to do with the recovery. The PG cannot peer
+    # before osd.$behind goes on, and that has the pushes first.
+    kill -KILL $(cat $dir/osd.$other.pid)
+    ceph osd down $other || return 1
+    wait_for_osd down $other || return 1
+    sleep 2
+    kill -CONT $(cat $dir/osd.$behind.pid) || return 1
+    if ! wait_until 120 pg_is "(.acting | index($other) == null) and
+            (.state | startswith(\"active\")) and
+            (.state | test(\"recover\") | not)"; then
+        no_osd_crashed $dir || return 1
+        timeout 60 ceph pg $PG query | jq '.state, .recovery_state'
+        echo "WRONG: the PG does not recover without osd.$other"
+        return 1
+    fi
+    wait_for_clients ${clients[@]} || return 1
+    check_missed $dir || return 1
+    # The primary is in the new interval before osd.$behind goes on. So what
+    # osd.$behind gets with an epoch of the earlier one is late. It drops the
+    # push, or applies it, and then the reply does not count.
+    local ended=$(ceph osd dump -f json |
+        jq ".osds[] | select(.osd == $other).down_at")
+    local late=$(sed -n -E \
+        's/.*(discarding|handle_push:) MOSDPGPush\([^ ]+ ([0-9]+)\/.*/\2/p' \
+        $dir/osd.$behind.log | awk -v ended=$ended '$1 < ended' | wc -l)
+    echo "$late pushes came after the interval had ended with epoch $ended"
+    if [ $late = 0 ]; then
+        echo "SETUP FAILED: no push was of the earlier interval"
+        return 1
+    fi
+    ceph osd unset nodown || return 1
+    start_osds $other || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+    check_on_every_shard $dir check_missed || return 1
+    no_osd_crashed $dir || return 1
 }
 
 # A backfill pushes a clone and its head, and the primary cannot load the head:

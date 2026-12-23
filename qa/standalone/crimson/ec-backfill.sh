@@ -568,4 +568,269 @@ function TEST_backfill_of_an_old_primary() {
     backfill_of_an_old_shard $1 0
 }
 
+# The backfill scans the PG once, queues the pushes of all objects, and then does
+# 10 of them in a second, see
+# TEST_backfill_with_rollback_to_a_missing_clone().
+SLOW_BACKFILL="$SHORT_PG_LOG --osd-backfill-scan-min=1000 --osd-backfill-scan-max=1000 \
+--osd-op-queue=mclock_scheduler --osd-mclock-profile=custom \
+--osd-mclock-scheduler-background-best-effort-lim=1 \
+--osd-mclock-max-capacity-iops-hdd=10 --osd-mclock-max-capacity-iops-ssd=10"
+
+QUEUED=$(seq -f queued%g 1 24)
+
+# Clients overwrite each of these objects at the same time, always with the same
+# length: an old shard then has wrong data, and not too little of it.
+function put_new_data() {
+    local dir=$1
+    shift
+    local -a clients=()
+    local result=0
+    local oid client
+    for oid in "$@"; do
+        make_file $dir/$oid 40
+        timeout 120 rados -p $POOL put $oid $dir/$oid &
+        clients+=($!)
+    done
+    for client in ${clients[@]}; do
+        wait $client || result=1
+    done
+    if [ $result != 0 ]; then
+        echo "a write failed"
+        no_osd_crashed $dir
+    fi
+    return $result
+}
+
+# objects that are neither changed nor looked at. The pushes of the others are
+# somewhere between theirs.
+function put_cold_objects() {
+    timeout 300 rados -p $POOL bench 120 write -b 4096 -t 16 \
+        --max-objects 200 --no-cleanup --run-name cold > /dev/null
+}
+
+# until the backfill has queued all pushes, of the cold objects and of $QUEUED
+function wait_for_queued_pushes() {
+    local dir=$1
+    local queued i
+    for ((i = 0; i < 120; i++)); do
+        queued=$(count_in_logs $dir 'PGRecovery::enqueue_push: obj=')
+        [ $queued -ge 224 ] && return 0
+        sleep 0.5
+    done
+    echo "SETUP FAILED: $queued pushes are queued, not 224"
+    return 1
+}
+
+# wait_for_clean() waits long for a PG that has lost its primary
+function wait_for_clean_or_crash() {
+    local dir=$1
+    local i
+    for ((i = 0; i < 150; i++)); do
+        no_osd_crashed $dir || return 1
+        [[ "$(pg_state)" == *clean* ]] && break
+        sleep 2
+    done
+    wait_for_clean || return 1
+}
+
+# $dir/<object>.last says whether the last change deleted the object
+function check_queued() {
+    local dir=$1
+    local result=0
+    local oid
+    for oid in $QUEUED; do
+        if grep -qs deleted $dir/$oid.last; then
+            is_gone $oid || result=1
+        else
+            same_data $dir/$oid $oid || result=1
+        fi
+    done
+    return $result
+}
+
+# A backfill has two targets. One was down for a while and has most objects. The
+# other one is new, and its push of an object is queued when a client overwrites
+# the object. Only the new one can wait for the push, the other one needs the
+# write.
+function TEST_backfill_with_writes_that_one_target_has_to_get() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local OSD_ARGS=$SLOW_BACKFILL
+    setup_cluster $dir || return 1
+    put_cold_objects || return 1
+    put_new_data $dir $QUEUED || return 1
+
+    local -a acting=($(get_osds $POOL obj))
+    local back=${acting[1]}
+    local id new
+    for id in $OSDS; do
+        [[ " ${acting[*]} " == *" $id "* ]] || new=$id
+    done
+    echo "acting ${acting[*]}: osd.$back misses some writes, osd.$new is new"
+    ceph osd set noout || return 1
+    ceph osd set nobackfill || return 1
+    kill_osd $dir $back || return 1
+    wait_for_peered || return 1
+    # more than the PG log keeps, also when it is not trimmed for some writes
+    put_new_data $dir $(seq -f other%g 1 20) || return 1
+    move_shard 2 || return 1
+    start_osd $back || return 1
+    local pgid=$(ceph osd map $POOL obj -f json | jq -r .pgid)
+    local expected=$(jq -nc --arg a "$back(1)" --arg b "$new(2)" '[$a, $b] | sort')
+    local targets i
+    for ((i = 0; i < 60; i++)); do
+        targets=$(timeout 60 ceph pg $pgid query | jq -c '.backfill_targets | sort')
+        [ "$targets" = "$expected" ] && break
+        sleep 1
+    done
+    if [ $i = 60 ]; then
+        echo "SETUP FAILED: the backfill targets are $targets, not $expected"
+        return 1
+    fi
+    ceph osd unset nobackfill || return 1
+    wait_for_queued_pushes $dir || return 1
+
+    put_new_data $dir $QUEUED || return 1
+    local waiting=$(count_in_logs $dir \
+        "shipping empty opt to osd\.$new(2), object .*:::queued")
+    echo "$waiting writes before the push of their object to osd.$new"
+    if [ $waiting = 0 ]; then
+        echo "SETUP FAILED: all objects were pushed before the writes"
+        return 1
+    fi
+    wait_for_clean_or_crash $dir || return 1
+    local result=0
+    check_on_every_shard $dir check_queued || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+# change_queued <dir> <object> <change>...: one after the other. The file that
+# has the data of the object is changed, too, and $dir/<object>.last says what
+# the last change was, for check_queued().
+function change_queued() {
+    local dir=$1
+    local oid=$2
+    local change
+    shift 2
+    for change in "$@"; do
+        make_file $dir/$oid.write 40
+        case $change in
+            put)
+                timeout 120 rados -p $POOL put $oid $dir/$oid.write || return 1
+                cp $dir/$oid.write $dir/$oid
+                echo written > $dir/$oid.last
+                ;;
+            append)
+                timeout 120 rados -p $POOL append $oid $dir/$oid.write || return 1
+                cat $dir/$oid.write >> $dir/$oid
+                echo written > $dir/$oid.last
+                ;;
+            delete)
+                timeout 120 rados -p $POOL rm $oid || return 1
+                echo deleted > $dir/$oid.last
+                ;;
+        esac
+    done
+}
+
+# Clients delete objects, and create some of them again, while the push of these
+# is queued. The push then finds the last one of these changes. There is no
+# snapshot, with which a deleted object would leave a whiteout to push.
+function TEST_backfill_with_deletes_and_creates() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local OSD_ARGS=$SLOW_BACKFILL
+    setup_cluster $dir || return 1
+    put_cold_objects || return 1
+    put_new_data $dir $QUEUED || return 1
+    move_shard 1 || return 1
+    wait_for_queued_pushes $dir || return 1
+
+    local -a clients=()
+    local n client
+    for n in $(seq 1 4 24); do
+        change_queued $dir queued$n delete &
+        clients+=($!)
+        change_queued $dir queued$((n + 1)) delete put &
+        clients+=($!)
+        change_queued $dir queued$((n + 2)) delete put delete &
+        clients+=($!)
+        change_queued $dir queued$((n + 3)) delete put append &
+        clients+=($!)
+    done
+    local result=0
+    for client in ${clients[@]}; do
+        wait $client || result=1
+    done
+    if [ $result != 0 ]; then
+        echo "a write failed"
+        no_osd_crashed $dir
+        return 1
+    fi
+    wait_for_clean_or_crash $dir || return 1
+    local deleted=$(count_in_logs $dir 'recover_object: .*:::queued.* has been deleted')
+    echo "$deleted pushes found that the object had been deleted"
+    if [ $deleted = 0 ]; then
+        echo "SETUP FAILED: all objects were pushed before they were deleted"
+        return 1
+    fi
+    check_on_every_shard $dir check_queued || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function check_queued_and_clones() {
+    local dir=$1
+    local result=0
+    check_queued $dir || result=1
+    local oid
+    for oid in $QUEUED; do
+        same_data $dir/at.snap.$oid $oid snap || result=1
+    done
+    return $result
+}
+
+# Clients overwrite objects after a snapshot, while the pushes of these objects
+# are queued. The backfill has passed the place of the clones that this makes, so
+# each of them needs a push of its own. Nothing is rolled back to the clones: the
+# test is about them only.
+function TEST_backfill_with_clones_of_queued_objects() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local OSD_ARGS=$SLOW_BACKFILL
+    setup_cluster $dir || return 1
+    put_cold_objects || return 1
+    put_new_data $dir $QUEUED || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local id new
+    for id in $OSDS; do
+        [[ " ${acting[*]} " == *" $id "* ]] || new=$id
+    done
+    move_shard 1 || return 1
+    wait_for_queued_pushes $dir || return 1
+
+    timeout 120 rados -p $POOL mksnap snap || return 1
+    local oid
+    for oid in $QUEUED; do
+        cp $dir/$oid $dir/at.snap.$oid
+    done
+    put_new_data $dir $QUEUED || return 1
+    local waiting=$(count_in_logs $dir \
+        "shipping empty opt to osd\.$new(1), object .*:::queued")
+    echo "$waiting writes before the push of their object to osd.$new"
+    if [ $waiting = 0 ]; then
+        echo "SETUP FAILED: all objects were pushed before the writes"
+        return 1
+    fi
+    wait_for_clean_or_crash $dir || return 1
+    local result=0
+    check_on_every_shard $dir check_queued_and_clones || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 main ec-backfill "$@"
