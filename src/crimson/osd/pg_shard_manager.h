@@ -143,6 +143,9 @@ public:
 
   seastar::future<> set_up_epoch(epoch_t e);
 
+  /// Serve no more client requests, on any core
+  seastar::future<> give_up_leases();
+
   seastar::future<> set_superblock(OSDSuperblock superblock);
 
   template <typename F>

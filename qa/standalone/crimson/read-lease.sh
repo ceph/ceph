@@ -315,4 +315,27 @@ function TEST_lapsed_lease_erasure() {
     lapsed_lease_test $1 erasure
 }
 
+# An OSD that is stopped in an orderly way tells the monitor that it is dead.
+# Then nobody has to wait until its lease is over, here for minutes.
+function TEST_stopped_primary() {
+    local dir=$1
+
+    if ! setup_cluster $dir replicated \
+            --osd_pool_default_read_lease_ratio=10; then
+        echo "SETUP FAILED: this says nothing about read leases"
+        return 1
+    fi
+    make_file $dir/data
+    timeout 60 rados -p $POOL put obj $dir/data || return 1
+    local -a acting=($(get_osds $POOL obj))
+    kill_daemons $dir TERM osd.${acting[0]} || return 1
+    wait_for_osd down ${acting[0]} || return 1
+    if ! timeout 60 rados -p $POOL get obj $dir/out; then
+        echo "WRONG no read after osd.${acting[0]} was stopped"
+        ceph pg dump pgs
+        return 1
+    fi
+    cmp $dir/data $dir/out || return 1
+}
+
 main read-lease "$@"

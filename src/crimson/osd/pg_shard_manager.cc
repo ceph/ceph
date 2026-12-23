@@ -112,6 +112,14 @@ seastar::future<> PGShardManager::set_up_epoch(epoch_t e) {
     });
 }
 
+seastar::future<> PGShardManager::give_up_leases()
+{
+  ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
+  return shard_services.invoke_on_all([](auto &local_service) {
+    local_service.local_state.leases_given_up = true;
+  });
+}
+
 seastar::future<> PGShardManager::set_superblock(OSDSuperblock superblock) {
   ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
   get_osd_singleton_state().set_singleton_superblock(superblock);

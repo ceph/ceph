@@ -132,6 +132,11 @@ class PerShardState {
   // creats and waits on a new and may-never-resolve future, in which
   // case the shutdown may never succeed.
   bool stopping = false;
+
+  /// The OSD is about to tell the monitor that it is dead. The other OSDs
+  /// then do not wait until the read leases that it has are over.
+  bool leases_given_up = false;
+
   seastar::future<> stop_registry() {
     assert_core();
     auto& logger = crimson::get_logger(ceph_subsys_osd);
@@ -645,6 +650,11 @@ public:
   // Fullness of the store that holds this PG's data. May submit to the
   // owning reactor.
   seastar::future<bool> is_storage_full(store_index_t store_index) const;
+
+  /// the OSD is about to shut down: no client request may be served any more
+  bool are_leases_given_up() const {
+    return local_state.leases_given_up;
+  }
 
   /// the OSD is shutting down
   bool is_stopping() const {

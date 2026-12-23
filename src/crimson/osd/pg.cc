@@ -377,6 +377,9 @@ void PG::recheck_readable()
 
 bool PG::check_readable()
 {
+  if (shard_services.are_leases_given_up()) {
+    return false;
+  }
   if (peering_state.state_test(PG_STATE_WAIT) ||
       peering_state.state_test(PG_STATE_LAGGY)) {
     return false;

@@ -565,7 +565,8 @@ public:
   /// True if the PG may serve client requests now. If not, either an OSD of
   /// an earlier interval may still do so (PG_STATE_WAIT), or the read lease
   /// has run out (PG_STATE_LAGGY): then another OSD may be the primary of a
-  /// newer interval, and have written what this one does not know of.
+  /// newer interval, and have written what this one does not know of. An OSD
+  /// that is about to stop does not serve client requests either.
   /// wait_for_readable_blocker tells the primary when to try again.
   /// See doc/dev/osd_internals/stale_read.rst
   bool check_readable();

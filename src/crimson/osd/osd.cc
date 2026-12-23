@@ -2468,6 +2468,8 @@ seastar::future<> OSD::prepare_to_stop()
 {
   if (osdmap && osdmap->is_up(whoami)) {
     pg_shard_manager.set_prestop();
+    // the message below ends our read leases
+    co_await pg_shard_manager.give_up_leases();
     const auto timeout =
       std::chrono::duration_cast<std::chrono::milliseconds>(
 	std::chrono::duration<double>(
@@ -2482,7 +2484,9 @@ seastar::future<> OSD::prepare_to_stop()
 	    whoami,
 	    osdmap->get_addrs(whoami),
 	    osdmap->get_epoch(),
-	    true)).then([this] {
+	    true,    // request ack
+	    true     // down and dead: no need to wait for our read leases
+	    )).then([this] {
 	return stop_acked.get_shared_future();
       }));
     } catch (seastar::timed_out_error&) {}
