@@ -2244,7 +2244,9 @@ OSD::handle_some_ec_messages(crimson::net::ConnectionRef conn, MessageRefT&& m)
 {
   m->decode_payload();
   //m->set_features(conn->get_features());
-  (void) pg_shard_manager.start_pg_operation<ECRepRequest>(
+  // The same way as MOSDPGUpdateLogMissing: both add to the log, so neither
+  // may overtake the other. ECRepRequest waits for the map it needs itself.
+  (void) pg_shard_manager.start_pg_operation_active<ECRepRequest>(
     std::move(conn),
     std::forward<MessageRefT>(m));
   co_return;

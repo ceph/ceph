@@ -2050,8 +2050,7 @@ PG::interruptible_future<> PG::handle_rep_read_op(Ref<MOSDECSubOpRead> m)
   assert(ec_backend);
   return ec_backend->handle_rep_read_op(
     std::move(m)
-  ).si_then([then_lcod=peering_state.get_info().last_complete,
-             this](auto&& rep) {
+  ).si_then([this](auto&& rep) {
     auto reply = crimson::make_message<MOSDECSubOpReadReply>();
     reply->pgid = spg_t(peering_state.get_info().pgid.pgid, get_primary().shard);
     reply->map_epoch = get_osdmap_epoch();

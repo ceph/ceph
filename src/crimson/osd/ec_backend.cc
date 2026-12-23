@@ -1,3 +1,4 @@
+#include <limits>
 #include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
@@ -368,6 +369,197 @@ static bool updates_snap_map(const ECSubWrite &op)
     crimson::osd::PG::has_clone_entries(op.log_entries);
 }
 
+static std::set<hobject_t> get_objects(const ECSubWrite& op)
+{
+  if (op.t.get_num_ops() == 0) {
+    // only the log changes
+    return {};
+  }
+  // a write can also make a clone, which has its own log entry
+  std::set<hobject_t> objects{op.soid};
+  for (const auto& e : op.log_entries) {
+    objects.insert(e.soid);
+  }
+  return objects;
+}
+
+static std::set<hobject_t> get_objects(const ECSubRead& op)
+{
+  std::set<hobject_t> objects = op.attrs_to_read;
+  for (const auto& [obj, extents] : op.to_read) {
+    objects.insert(obj);
+  }
+  return objects;
+}
+
+ECBackend::pending_sub_op_t::pending_sub_op_t(
+  ECBackend& backend,
+  const ECSubWrite& op)
+  : pending{backend.uncommitted}
+{
+  for (const auto& obj : get_objects(op)) {
+    add(obj);
+  }
+}
+
+ECBackend::pending_sub_op_t::pending_sub_op_t(
+  ECBackend& backend,
+  const ECSubRead& op)
+  : pending{backend.unread}
+{
+  for (const auto& obj : get_objects(op)) {
+    if (op.attrs_to_read.contains(obj)) {
+      add(obj);
+    } else {
+      add(obj, op.to_read.at(obj));
+    }
+  }
+}
+
+void ECBackend::pending_sub_op_t::add(
+  const hobject_t& obj,
+  std::optional<extents_t> extents)
+{
+  entries.push_back(
+    pending.emplace(
+      obj, sub_op_t{seastar::shared_promise<>{}, std::move(extents)}));
+}
+
+void ECBackend::pending_sub_op_t::release()
+{
+  for (auto& entry : entries) {
+    entry->second.done.set_value();
+    pending.erase(entry);
+  }
+  entries.clear();
+}
+
+// Does txn change what a read of these extents of obj returns?
+//
+// Not if it only makes the object longer. A read that goes past the old end
+// then gets zeros for what was missing before, and the primary takes missing
+// data for zeros.
+bool ECBackend::changes_data(
+  ceph::os::Transaction& txn,
+  const hobject_t& obj,
+  const extents_t& extents)
+{
+  using ceph::os::Transaction;
+  // Not the copies that are kept to undo a write: they have a generation.
+  const auto is_obj = [&obj](const ghobject_t& oid) {
+    return oid.hobj == obj && oid.is_no_gen();
+  };
+  const auto is_read = [&extents](uint64_t begin, uint64_t end) {
+    for (const auto& [off, len, flags] : extents) {
+      if (begin < off + len && off < end) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto i = txn.begin();
+  while (i.have_op()) {
+    const auto* op = i.decode_op();
+    const uint64_t off = op->off;
+    const uint64_t len = op->len;
+    const uint64_t dest_off = op->dest_off;
+    switch (op->op) {
+    case Transaction::OP_NOP:
+    case Transaction::OP_SETATTR:
+    case Transaction::OP_SETATTRS:
+    case Transaction::OP_RMATTR:
+    case Transaction::OP_RMATTRS:
+    case Transaction::OP_OMAP_CLEAR:
+    case Transaction::OP_OMAP_SETKEYS:
+    case Transaction::OP_OMAP_RMKEYS:
+    case Transaction::OP_OMAP_RMKEYRANGE:
+    case Transaction::OP_OMAP_SETHEADER:
+    case Transaction::OP_SETALLOCHINT:
+      break;
+    case Transaction::OP_WRITE:
+    case Transaction::OP_ZERO:
+      if (is_obj(i.get_oid(op->oid)) && is_read(off, off + len)) {
+        return true;
+      }
+      break;
+    case Transaction::OP_TRUNCATE:
+      if (is_obj(i.get_oid(op->oid)) &&
+          is_read(off, std::numeric_limits<uint64_t>::max())) {
+        return true;
+      }
+      break;
+    case Transaction::OP_CLONERANGE2:
+      if (is_obj(i.get_oid(op->dest_oid)) &&
+          is_read(dest_off, dest_off + len)) {
+        return true;
+      }
+      break;
+    case Transaction::OP_CLONE:
+      if (is_obj(i.get_oid(op->dest_oid))) {
+        return true;
+      }
+      break;
+    case Transaction::OP_COLL_MOVE_RENAME:
+    case Transaction::OP_TRY_RENAME:
+      if (is_obj(i.get_oid(op->oid)) || is_obj(i.get_oid(op->dest_oid))) {
+        return true;
+      }
+      break;
+    default:
+      // it is removed or new, or this does not know what happens to it
+      if (is_obj(i.get_oid(op->oid))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+seastar::future<>
+ECBackend::wait_for_sub_ops(
+  const sub_ops_t& pending,
+  const std::set<hobject_t>& objects,
+  ceph::os::Transaction* txn)
+{
+  std::vector<seastar::future<>> sub_ops;
+  for (const auto& obj : objects) {
+    auto [it, end] = pending.equal_range(obj);
+    for (; it != end; ++it) {
+      const auto& extents = it->second.extents;
+      if (txn && extents && !changes_data(*txn, obj, *extents)) {
+        continue;
+      }
+      sub_ops.push_back(it->second.done.get_shared_future());
+    }
+  }
+  if (sub_ops.empty()) {
+    return seastar::now();
+  }
+  return seastar::when_all_succeed(sub_ops.begin(), sub_ops.end());
+}
+
+seastar::future<>
+ECBackend::wait_for_sub_writes(const ECSubRead& op) const
+{
+  LOG_PREFIX(ECBackend::wait_for_sub_writes);
+  auto writes = wait_for_sub_ops(uncommitted, get_objects(op));
+  if (!writes.available()) {
+    DEBUGDPP("tid={} waiting for earlier sub-writes", dpp, op.tid);
+  }
+  return writes;
+}
+
+seastar::future<>
+ECBackend::wait_for_sub_reads(ECSubWrite& op) const
+{
+  LOG_PREFIX(ECBackend::wait_for_sub_reads);
+  auto reads = wait_for_sub_ops(unread, get_objects(op), &op.t);
+  if (!reads.available()) {
+    DEBUGDPP("tid={} waiting for earlier sub-reads", dpp, op.tid);
+  }
+  return reads;
+}
+
 void ECBackend::on_actingset_changed(bool same_primary)
 {
   crimson::common::actingset_changed e_actingset_changed{same_primary};
@@ -542,9 +734,14 @@ ECBackend::handle_sub_write(
 ECBackend::ll_read_ierrorator::future<>
 ECBackend::local_sub_read(ECSubRead op)
 {
+  auto earlier_writes = wait_for_sub_writes(op);
+  pending_sub_op_t unread_op{*this, op};
+  co_await interruptor::make_interruptible(std::move(earlier_writes));
   auto read = handle_rep_read_op(op);
   const bool ready = read.available();
   auto reply = co_await std::move(read);
+  // the reply can start the next op, which may write what this one read
+  unread_op.release();
   if (ready) {
     // Don't reply on the caller's stack: ECExtentCache may still be
     // iterating its ops.
@@ -586,8 +783,10 @@ ECBackend::handle_local_sub_write(
 {
   LOG_PREFIX(ECBackend::handle_local_sub_write);
   const auto tid = op.tid;
+  auto earlier_reads = wait_for_sub_reads(op);
+  pending_sub_op_t uncommitted_write{*this, op};
   std::optional<seastar::semaphore_units<>> in_order;
-  if (!updates_snap_map(op)) {
+  if (!updates_snap_map(op) && earlier_reads.available()) {
     in_order = seastar::try_get_units(local_log_order, 1);
   }
   if (in_order) {
@@ -596,17 +795,21 @@ ECBackend::handle_local_sub_write(
     in_order->return_all();
     co_await std::move(committed);
   } else {
-    // The snap mapper reads the store, so it can wait, and the sub-writes
-    // must reach the log in order. op is on the caller's stack.
+    // The snap mapper reads the store, so it can wait, and so can the earlier
+    // reads. The sub-writes must reach the log in order. op is on the caller's
+    // stack.
     ECSubWrite held;
     held.claim(op);
     in_order = co_await interruptor::make_interruptible(
       seastar::get_units(local_log_order, 1));
+    co_await interruptor::make_interruptible(std::move(earlier_reads));
     auto [committed] = co_await submit_sub_write(
       from, std::move(held), pg);
     in_order->return_all();
     co_await std::move(committed);
   }
+  // the reply can start the next op, which may read what this one wrote
+  uncommitted_write.release();
   ECListener& listener = pg;
   assert(listener.pgb_is_primary());
   ECSubWriteReply reply;
