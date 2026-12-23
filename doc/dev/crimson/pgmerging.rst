@@ -41,18 +41,23 @@ Synchronization state lives on the **target PG**, not in a per-shard
 registry:
 
 * **``merge_rendezvous_t``**: A map of arrived sources plus a
-  ``seastar::semaphore`` counting first-time registrations.
+  ``seastar::semaphore`` counting first-time registrations. The target has
+  one for each epoch that merges PGs into it. An OSD that was down may have
+  to catch up with several merges, and the PGs do not advance at the same
+  speed: a source of a later merge can arrive before the sources of the
+  merge that the target is waiting for.
 * **``PG::add_merge_source()``**: Called on the target's shard when
   ``ShardServices::register_merge_source()`` delivers a source PG.
   Duplicate source pgids are ignored (idempotent under replay).
-* **``PG::collect_merge_sources(n)``**: Waits on the rendezvous semaphore
-  for ``n`` arrivals (one signal per first insert), asserts the map has
-  ``n`` entries, then returns sources and clears the rendezvous.  If
-  ``reset_merge_rendezvous()`` breaks the wait, returns an empty map.
-* **``PG::reset_merge_rendezvous()``**: Clears in-flight handoffs and
-  resets the semaphore. Called on ``PG::stop()`` or after a Seastore
-  cross-shard abort so a failed try cannot leave stale sources for a
-  later epoch.
+* **``PG::collect_merge_sources(epoch, expected)``**: Waits on the
+  rendezvous of ``epoch`` until all ``expected`` sources have arrived (one
+  semaphore signal per first insert), then returns them and drops the
+  rendezvous.  If ``reset_merge_rendezvous()`` breaks the wait, returns an
+  empty map, or fails if the OSD is shutting down.
+* **``PG::reset_merge_rendezvous()``**: Drops in-flight handoffs, of one
+  epoch after a Seastore cross-shard abort, or of all epochs on
+  ``PG::stop()`` and when the OSD shuts down: a source that has not arrived
+  by then may never come.
 
 **Cross-shard handoff**: ``register_merge_source()`` resolves the target
 shard, extracts the source locally, and uses ``invoke_on`` to call
@@ -75,10 +80,15 @@ To ensure the merge occurs between PGs at the same logical time:
   and calls ``register_merge_source()``. A **merge target** runs
   ``merge_from()`` at the merge epoch, then continues advancing through
   the remaining epochs up to ``to`` (matching classic OSD behavior).
-  Normal completion at the end of ``start()`` activates the final map
+  Normal completion at the end of ``advance()`` activates the final map
   and commits ``rctx`` (also covering a completed merge target).
 * The target does not call ``merge_from()`` until sources frozen at the
   merge epoch have arrived on its rendezvous.
+* When one of the epochs splits the PG, each child gets a ``PGAdvanceMap``
+  operation of its own for the epochs that follow, and the PG goes on without
+  waiting for them. A later epoch of the same batch may merge a child back,
+  and then the PG waits for it on its rendezvous. The operation of the PG
+  completes when those of its children have completed.
 * Each PG has a snap mapper object of its own. ``merge_snap_mappers()``
   copies the keys of the sources to the target's object, in transactions
   that are committed before the one of ``merge_from()``. The target ignores

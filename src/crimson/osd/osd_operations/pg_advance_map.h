@@ -37,6 +37,9 @@ protected:
   PeeringCtx rctx;
   const bool do_init;
 
+  /// The operations that take the children of a split from there to 'to'
+  std::vector<seastar::future<>> child_advances;
+
 public:
   PGAdvanceMap(
     Ref<PG> pg, ShardServices &shard_services, epoch_t to,
@@ -45,6 +48,7 @@ public:
 
   void print(std::ostream &) const final;
   void dump_detail(ceph::Formatter *f) const final;
+  /// Completes when the PG and all PGs that were split from it are at 'to'
   seastar::future<> start();
   PipelineHandle &get_handle() { return handle; }
 
@@ -80,6 +84,7 @@ public:
   }
 
 private:
+  seastar::future<> advance();
   /// Takes the PG through the maps up to 'to'. Returns whether it was merged
   /// into another PG on the way. Fails when the OSD shuts down before the PG
   /// has done what a map asks for.
@@ -101,6 +106,7 @@ private:
     Ref<PG> child_pg,
     epoch_t epoch);
   seastar::future<> finish_merge_source(
+    epoch_t epoch,
     spg_t parent,
     PeeringCtx &rctx);
 };

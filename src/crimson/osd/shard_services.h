@@ -143,6 +143,7 @@ class PerShardState {
     auto& logger = crimson::get_logger(ceph_subsys_osd);
     logger.info("PerShardState::{}", __func__);
     stopping = true;
+    break_merge_waits();
 
     // The messengers are stopped, so the map that an operation waits for may
     // never come.
@@ -154,6 +155,10 @@ class PerShardState {
       return registry.stop();
     });
   }
+
+  /// Releases the PGs that wait for merge sources: with the OSD shutting
+  /// down, a source may have given up before it got to the merge.
+  void break_merge_waits();
 
   // PGMap state
   PGMap pg_map;
@@ -851,7 +856,9 @@ public:
   // if needed. The consumer side (target PG) waits via
   // PG::collect_merge_sources(); cleanup happens when the target drops the
   // local_shared_foreign_ptr it received.
-  seastar::future<> register_merge_source(spg_t target, spg_t source);
+  // epoch is that of the map which merges them.
+  seastar::future<> register_merge_source(
+    epoch_t epoch, spg_t target, spg_t source);
 
   static bool is_seastore_objectstore();
 
@@ -859,7 +866,7 @@ public:
   // (Seastore only). Uses the full sibling set so one source cannot commit
   // while another would abort.
   seastar::future<bool> seastore_merge_shards_ok(
-    spg_t target, const std::set<spg_t>& merge_sources);
+    epoch_t epoch, spg_t target, const std::set<spg_t>& merge_sources);
 
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_source)
   FORWARD_TO_OSD_SINGLETON(set_ready_to_merge_target)
@@ -1099,9 +1106,11 @@ public:
   }
 
 private:
-  seastar::future<> reset_target_merge_rendezvous(spg_t target);
+  seastar::future<> reset_target_merge_rendezvous(
+    epoch_t epoch, spg_t target);
   seastar::future<> send_stop_pool_merge(pg_t source_pgid);
   seastar::future<> abort_seastore_cross_shard_merge(
+    epoch_t epoch,
     spg_t target,
     pg_t source_pgid,
     const std::set<spg_t>* all_sources,

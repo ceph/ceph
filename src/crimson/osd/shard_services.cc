@@ -73,6 +73,13 @@ seastar::future<> PerShardState::dump_ops_in_flight(Formatter *f) const
   return seastar::now();
 }
 
+void PerShardState::break_merge_waits()
+{
+  for_each_pg([](const auto &, const auto &pg) {
+    pg->reset_merge_rendezvous();
+  });
+}
+
 seastar::future<> PerShardState::stop_pgs()
 {
   assert_core();
@@ -229,6 +236,7 @@ seastar::future<Ref<PG>> ShardServices::extract_pg(spg_t pgid) {
 }
 
 seastar::future<> ShardServices::register_merge_source(
+    epoch_t epoch,
     spg_t target,
     spg_t source)
 {
@@ -251,14 +259,14 @@ seastar::future<> ShardServices::register_merge_source(
 
   co_await container().invoke_on(
     target_core,
-    [target, source, birth_shard, foreign_pg = std::move(foreign_pg)]
+    [epoch, target, source, birth_shard, foreign_pg = std::move(foreign_pg)]
     (ShardServices& target_svc) mutable {
       auto target_pg = target_svc.local_state.pg_map.get_pg(target);
       // PGAdvanceMap on the target shard is expected to have instantiated
       // the target PG by this point in the merge protocol.
       ceph_assert(target_pg);
       target_pg->add_merge_source(
-        source, birth_shard, std::move(foreign_pg));
+        epoch, source, birth_shard, std::move(foreign_pg));
     });
 }
 
@@ -287,14 +295,16 @@ bool ShardServices::is_seastore_objectstore()
     "osd_objectstore") == "seastore";
 }
 
-seastar::future<> ShardServices::reset_target_merge_rendezvous(spg_t target)
+seastar::future<> ShardServices::reset_target_merge_rendezvous(
+  epoch_t epoch,
+  spg_t target)
 {
   const core_id_t target_core = co_await get_pg_mapping(target);
   co_await container().invoke_on(
     target_core,
-    [target](ShardServices& target_svc) {
+    [epoch, target](ShardServices& target_svc) {
       if (auto target_pg = target_svc.local_state.pg_map.get_pg(target)) {
-        target_pg->reset_merge_rendezvous();
+        target_pg->reset_merge_rendezvous(epoch);
       }
     });
 }
@@ -308,6 +318,7 @@ seastar::future<> ShardServices::send_stop_pool_merge(pg_t source_pgid)
 }
 
 seastar::future<> ShardServices::abort_seastore_cross_shard_merge(
+  epoch_t epoch,
   spg_t target,
   pg_t source_pgid,
   const std::set<spg_t>* all_sources,
@@ -328,12 +339,13 @@ seastar::future<> ShardServices::abort_seastore_cross_shard_merge(
   co_await set_not_ready_to_merge_source(source_pgid);
   co_await send_stop_pool_merge(source_pgid);
   if (reset_target_rendezvous) {
-    co_await reset_target_merge_rendezvous(target);
+    co_await reset_target_merge_rendezvous(epoch, target);
   }
 }
 
 
 seastar::future<bool> ShardServices::seastore_merge_shards_ok(
+  epoch_t epoch,
   spg_t target,
   const std::set<spg_t>& merge_sources)
 {
@@ -355,7 +367,7 @@ seastar::future<bool> ShardServices::seastore_merge_shards_ok(
   DEBUG("seastore: target {} has a cross-shard merge source {}; stop pool merge",
         target, *cross_shard_source);
   co_await abort_seastore_cross_shard_merge(
-    target, *cross_shard_source, &merge_sources, true);
+    epoch, target, *cross_shard_source, &merge_sources, true);
   co_return false;
 }
 

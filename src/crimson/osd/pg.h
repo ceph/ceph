@@ -627,7 +627,9 @@ public:
   // Per-PG rendezvous used to collect source PGs converging on this PG
   // during a merge. Producers (source-side coroutines on other shards)
   // push entries via add_merge_source(); the target-side coroutine waits
-  // via collect_merge_sources(n).
+  // via collect_merge_sources(). There is one rendezvous for each epoch that
+  // merges PGs: when several merges are caught up with, a source of a later
+  // one may arrive before the target got that far.
   using merge_source_entry_t =
     std::pair<core_id_t, crimson::local_shared_foreign_ptr<Ref<PG>>>;
   using merge_source_map_t = std::map<spg_t, merge_source_entry_t>;
@@ -636,18 +638,22 @@ public:
   // already wrapped. The first registration for a given source signals
   // the semaphore; duplicate registrations (e.g. from replay) are no-ops.
   void add_merge_source(
+    epoch_t epoch,
     spg_t source,
     core_id_t birth_shard,
     seastar::foreign_ptr<Ref<PG>> source_pg);
 
-  // Consumer side: wait until `n` distinct sources have arrived, then
-  // return them and clear the rendezvous state.  Returns an empty map if
-  // reset_merge_rendezvous() breaks the wait (e.g. PG stop or merge cancel).
-  seastar::future<merge_source_map_t> collect_merge_sources(std::size_t n);
+  // Consumer side: wait until all `expected` sources of the merge in `epoch`
+  // have arrived, then return them and drop the rendezvous.  Returns an empty
+  // map if reset_merge_rendezvous() breaks the wait (merge cancel). Fails when
+  // the OSD shuts down.
+  seastar::future<merge_source_map_t> collect_merge_sources(
+    epoch_t epoch, std::set<spg_t> expected);
 
-  // Drop in-flight handoffs and reset the semaphore.  Call on PG stop or
-  // after Seastore cross-shard cancel so a failed try cannot leave stale
-  // sources for the next epoch.
+  // Drop the in-flight handoffs of the merge in `epoch`.  Call after Seastore
+  // cross-shard cancel so a failed try cannot leave stale sources.
+  void reset_merge_rendezvous(epoch_t epoch);
+  // Drop all in-flight handoffs.  Call on PG or OSD stop.
   void reset_merge_rendezvous();
 
   void merge_from(
@@ -1581,7 +1587,7 @@ private:
     merge_source_map_t sources;
     seastar::semaphore arrivals{0};
   };
-  merge_rendezvous_t merge_rendezvous;
+  std::map<epoch_t, merge_rendezvous_t> merge_rendezvous;
 
   // PeeringListener merge callbacks must remain void, but they trigger async
   // mon notifies in ShardServices. Gate them here so failures are logged and
