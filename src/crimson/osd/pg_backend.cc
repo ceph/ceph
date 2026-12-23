@@ -2094,9 +2094,8 @@ PGBackend::tmapup_iertr::future<> PGBackend::tmapup(
     crimson::ct_error::enoent::handle([](auto &) {
       return seastar::make_ready_future<bufferlist>();
     }),
-    PGBackend::write_iertr::pass_further{},
-    crimson::ct_error::assert_all(
-      "read error in mutate_object_contents of {}", os.oi.soid)).si_then([this, &os, &osd_op, &txn,
+    PGBackend::tmapup_iertr::pass_further{}
+  ).si_then([this, &os, &osd_op, &txn,
 	     &delta_stats, &osd_op_params]
 	    (auto &&bl) mutable -> PGBackend::tmapup_iertr::future<> {
     auto result = crimson::common::do_tmap_up(
