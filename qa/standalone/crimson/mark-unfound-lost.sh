@@ -378,8 +378,11 @@ function TEST_mark_unfound_lost_in_backfill() {
     local dir=$1
 
     local OSDS="0 1 2 3"
-    # BlueStore gets a copy of the configuration when the OSD starts
+    # BlueStore gets a copy of the configuration when the OSD starts. The log
+    # is short, so that it does not go back to the first write: the new OSD
+    # would only need log recovery then.
     local OSD_ARGS="--bluestore-debug-inject-read-err=true"
+    OSD_ARGS+=" --osd-min-pg-log-entries=1 --osd-max-pg-log-entries=2 --osd-pg-log-trim-min=1"
     setup_cluster $dir erasure || return 1
     local pgid=$(ceph osd map $POOL lost1 -f json | jq -r .pgid)
     local -a acting=($(get_osds $POOL lost1))
