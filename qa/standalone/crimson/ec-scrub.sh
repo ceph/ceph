@@ -160,7 +160,7 @@ function scrub_errors() {
 # them in $dir/inconsistent.
 function inconsistent_objects() {
     local dir=$1
-    rados list-inconsistent-obj $PG --format=json > $dir/inconsistent || return 1
+    timeout 120 rados list-inconsistent-obj $PG --format=json > $dir/inconsistent || return 1
     jq -r '.inconsistents[].object.name' $dir/inconsistent | sort | xargs
 }
 
@@ -192,38 +192,38 @@ function make_objects() {
     local name
     for name in first second both twice full append unaligned shrink cut grow \
                 attrs removed snapped snapped_part snapped_removed; do
-        rados -p $POOL put $name $dir/data.64 || return 1
+        timeout 120 rados -p $POOL put $name $dir/data.64 || return 1
     done
-    rados -p $POOL put tiny $dir/data.tiny || return 1
-    rados -p $POOL create empty || return 1
+    timeout 120 rados -p $POOL put tiny $dir/data.tiny || return 1
+    timeout 120 rados -p $POOL create empty || return 1
     # begins with a hole in both data shards
-    rados -p $POOL put hole $dir/data.4 --offset 40960 || return 1
+    timeout 120 rados -p $POOL put hole $dir/data.4 --offset 40960 || return 1
 
     # in the first or the second data shard, or in both
-    rados -p $POOL put first $dir/data.4 --offset 8192 || return 1
-    rados -p $POOL put second $dir/data.4 --offset 20480 || return 1
-    rados -p $POOL put both $dir/data.4 --offset 14336 || return 1
-    rados -p $POOL put twice $dir/data.4 --offset 20480 || return 1
-    rados -p $POOL put twice $dir/data.4 --offset 4096 || return 1
-    rados -p $POOL put twice $dir/data.4 --offset 32768 || return 1
-    rados -p $POOL put unaligned $dir/data.tiny --offset 12345 || return 1
-    rados -p $POOL put full $dir/data.4 || return 1
-    rados -p $POOL append append $dir/data.tiny || return 1
-    rados -p $POOL append append $dir/data.64 || return 1
+    timeout 120 rados -p $POOL put first $dir/data.4 --offset 8192 || return 1
+    timeout 120 rados -p $POOL put second $dir/data.4 --offset 20480 || return 1
+    timeout 120 rados -p $POOL put both $dir/data.4 --offset 14336 || return 1
+    timeout 120 rados -p $POOL put twice $dir/data.4 --offset 20480 || return 1
+    timeout 120 rados -p $POOL put twice $dir/data.4 --offset 4096 || return 1
+    timeout 120 rados -p $POOL put twice $dir/data.4 --offset 32768 || return 1
+    timeout 120 rados -p $POOL put unaligned $dir/data.tiny --offset 12345 || return 1
+    timeout 120 rados -p $POOL put full $dir/data.4 || return 1
+    timeout 120 rados -p $POOL append append $dir/data.tiny || return 1
+    timeout 120 rados -p $POOL append append $dir/data.64 || return 1
     # to the middle of a page of the first shard, and of the second one
-    rados -p $POOL truncate shrink 5000 || return 1
-    rados -p $POOL truncate cut 21000 || return 1
-    rados -p $POOL truncate grow 100000 || return 1
-    rados -p $POOL setxattr attrs colour green || return 1
-    rados -p $POOL rm removed || return 1
+    timeout 120 rados -p $POOL truncate shrink 5000 || return 1
+    timeout 120 rados -p $POOL truncate cut 21000 || return 1
+    timeout 120 rados -p $POOL truncate grow 100000 || return 1
+    timeout 120 rados -p $POOL setxattr attrs colour green || return 1
+    timeout 120 rados -p $POOL rm removed || return 1
 
-    rados -p $POOL mksnap snap1 || return 1
-    rados -p $POOL put snapped $dir/data.4 || return 1
-    rados -p $POOL put snapped_part $dir/data.4 --offset 8192 || return 1
-    rados -p $POOL rm snapped_removed || return 1
-    rados -p $POOL mksnap snap2 || return 1
-    rados -p $POOL put snapped_part $dir/data.4 --offset 20480 || return 1
-    rados -p $POOL append snapped $dir/data.64 || return 1
+    timeout 120 rados -p $POOL mksnap snap1 || return 1
+    timeout 120 rados -p $POOL put snapped $dir/data.4 || return 1
+    timeout 120 rados -p $POOL put snapped_part $dir/data.4 --offset 8192 || return 1
+    timeout 120 rados -p $POOL rm snapped_removed || return 1
+    timeout 120 rados -p $POOL mksnap snap2 || return 1
+    timeout 120 rados -p $POOL put snapped_part $dir/data.4 --offset 20480 || return 1
+    timeout 120 rados -p $POOL append snapped $dir/data.64 || return 1
 }
 
 function clean_test() {
@@ -239,9 +239,9 @@ function clean_test() {
     wait_for_peered || return 1
     local name
     for name in first second full snapped; do
-        rados -p $POOL put $name $dir/data.4 --offset 4096 || return 1
+        timeout 120 rados -p $POOL put $name $dir/data.4 --offset 4096 || return 1
     done
-    rados -p $POOL put recovered $dir/data.64 || return 1
+    timeout 120 rados -p $POOL put recovered $dir/data.64 || return 1
     start_osd ${ACTING[1]} || return 1
     wait_for_clean || return 1
     scrub_is_clean $dir pg_scrub || result=1
@@ -266,7 +266,7 @@ function scrub_during_writes_test() {
     make_file $dir/data.4 4
     local name
     for name in 0 1 2 3 4 5 6 7; do
-        rados -p $POOL put busy$name $dir/data.64 || return 1
+        timeout 120 rados -p $POOL put busy$name $dir/data.64 || return 1
     done
 
     local -a writers=()
@@ -439,15 +439,15 @@ function damage_test() {
     local name
     for name in $LOST $NOINFO $STALE $BAD good; do
         make_file $dir/$name 64
-        rados -p $POOL put $name $dir/$name || return 1
-        rados -p $POOL setxattr $name colour green || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name || return 1
+        timeout 120 rados -p $POOL setxattr $name colour green || return 1
     done
     with_shard_stopped $dir 1 save_info || return 1
     with_shard_stopped $dir 2 save_info || return 1
     # in the second data shard, so that it takes part
     make_file $dir/data.4 4
     for name in $STALE; do
-        rados -p $POOL put $name $dir/data.4 --offset 20480 || return 1
+        timeout 120 rados -p $POOL put $name $dir/data.4 --offset 20480 || return 1
         dd if=$dir/data.4 of=$dir/$name bs=1024 seek=20 conv=notrunc \
             2>/dev/null || return 1
     done
@@ -487,7 +487,7 @@ function damage_test() {
     expect_objects $dir $BAD || return 1
 
     for name in $BAD; do
-        rados -p $POOL put $name $dir/$name || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name || return 1
     done
     scrub_is_clean $dir pg_deep_scrub || result=1
 
@@ -586,8 +586,8 @@ function repair_test() {
     local name
     for name in $DAMAGED good; do
         make_file $dir/$name 64
-        rados -p $POOL put $name $dir/$name || return 1
-        rados -p $POOL setxattr $name colour green || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name || return 1
+        timeout 120 rados -p $POOL setxattr $name colour green || return 1
     done
     scrub_is_clean $dir pg_deep_scrub || return 1
     local shard
@@ -721,14 +721,14 @@ function old_rollback_objects_test() {
     make_file $dir/data.4 4
     local name
     for name in 0 1 2 3 4 5 6 7 obj; do
-        rados -p $POOL put $name $dir/data.4 || return 1
+        timeout 120 rados -p $POOL put $name $dir/data.4 || return 1
     done
     local shard
     for shard in 0 1 2; do
         with_shard_stopped $dir $shard plant_rollback_objects || return 1
     done
     # so that every shard has seen a write commit since it started
-    rados -p $POOL put last $dir/data.4 || return 1
+    timeout 120 rados -p $POOL put last $dir/data.4 || return 1
     sleep 5
 
     scrub_is_clean $dir pg_scrub || return 1
@@ -753,7 +753,7 @@ function TEST_refused_request() {
     local dir=$1
     setup_cluster $dir bluestore || return 1
     make_file $dir/data.64 64
-    rados -p $POOL put obj $dir/data.64 || return 1
+    timeout 120 rados -p $POOL put obj $dir/data.64 || return 1
     stop_osd $dir ${ACTING[2]} || return 1
     wait_for_peered || return 1
 
