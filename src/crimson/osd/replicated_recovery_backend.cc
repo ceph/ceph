@@ -856,6 +856,16 @@ ReplicatedRecoveryBackend::get_shards_to_push(const hobject_t& soid) const
   return shards;
 }
 
+/// The answer to a pull of an object that this OSD cannot provide
+static PushOp make_blank_push_op(const hobject_t& soid)
+{
+  PushOp push_op;
+  push_op.soid = soid;
+  push_op.version = eversion_t();
+  push_op.recovery_info.version = eversion_t();
+  return push_op;
+}
+
 RecoveryBackend::interruptible_future<>
 ReplicatedRecoveryBackend::handle_pull(Ref<MOSDPGPull> m)
 {
@@ -896,13 +906,21 @@ ReplicatedRecoveryBackend::handle_pull(Ref<MOSDPGPull> m)
           pg.get_clog_error() << pg.get_pgid() << " " << from
                               << " tried to pull " << pull_op.soid
                               << " but got " << e.message();
-          PushOp push_op;
-          push_op.soid = pull_op.soid;
-          push_op.version = eversion_t();
-          push_op.recovery_info.version = eversion_t();
-          return interruptor::make_ready_future<PushOp>(std::move(push_op));
+          return interruptor::make_ready_future<PushOp>(
+            make_blank_push_op(pull_op.soid));
         })
-      ).then_interruptible([this, from](auto push_op) {
+      ).handle_exception_interruptible(
+        [FNAME, this, from, &pull_op](std::exception_ptr e) {
+        // It cannot be read, or its metadata does not decode. Without an
+        // answer the primary would wait for the rest of the interval.
+        ERRORDPP("{} tried to pull {} but reading it failed: {}",
+                 pg, from, pull_op.soid, e);
+        pg.get_clog_error() << pg.get_pgid() << " " << from
+                            << " tried to pull " << pull_op.soid
+                            << " but it could not be read";
+        return seastar::make_ready_future<PushOp>(
+          make_blank_push_op(pull_op.soid));
+      }).then_interruptible([this, from](auto push_op) {
         auto msg = crimson::make_message<MOSDPGPush>();
         msg->from = pg.get_pg_whoami();
         msg->pgid = pg.get_pgid();
@@ -922,6 +940,7 @@ RecoveryBackend::interruptible_future<bool>
 ReplicatedRecoveryBackend::_handle_pull_response(
   pg_shard_t from,
   PushOp& push_op,
+  std::optional<pushed_md_t> md,
   PullOp* response)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::handle_pull);
@@ -944,7 +963,8 @@ ReplicatedRecoveryBackend::_handle_pull_response(
     pull_info.recovery_info.version = push_op.version;
 
   if (pull_info.recovery_progress.first) {
-    auto [oi, ssc] = get_md_from_push_op(push_op);
+    ceph_assert(md);
+    auto& [oi, ssc] = *md;
 
     // If clone, head has the ssc
     if (!pull_info.recovery_info.soid.is_head()) {
@@ -1108,8 +1128,13 @@ ReplicatedRecoveryBackend::handle_pull_response(
 	     pg, m->from, push_op.soid);
     co_return;
   }
-  if (push_op.version == eversion_t()) {
-    // replica doesn't have it!
+  std::optional<pushed_md_t> md;
+  const bool first = waiter->pull_info->recovery_progress.first;
+  if (push_op.version != eversion_t() && first) {
+    md = get_md_from_push_op(push_op);
+  }
+  if (push_op.version == eversion_t() || (first && !md)) {
+    // replica doesn't have it, or its copy is damaged!
     ERRORDPP("{} does not have {}, failing the pull", pg, m->from, push_op.soid);
     // the pull itself does not know the version before the first answer
     eversion_t need;
@@ -1136,7 +1161,7 @@ ReplicatedRecoveryBackend::handle_pull_response(
 
   waiter->pull_info->applying = true;
   const bool complete = co_await _handle_pull_response(
-    from, push_op, &response);
+    from, push_op, std::move(md), &response);
 
   if (complete) {
     waiter->set_pulled();
@@ -1188,11 +1213,15 @@ ReplicatedRecoveryBackend::handle_push(
   response.soid = push_op.recovery_info.soid;
 
   if (first) {
-    auto [oi, ssc] = get_md_from_push_op(push_op);
+    auto md = get_md_from_push_op(push_op);
+    if (!md) {
+      // the primary has an obc of the object, from the same attributes
+      throw crimson::osd::invalid_argument();
+    }
     replica_push_targets[push_op.recovery_info.soid] =
       pg.obc_loader.create_cached_obc_from_push_data(
-	oi,
-	ssc,
+	md->first,
+	md->second,
 	push_op.attrset);
   }
 
@@ -1559,28 +1588,34 @@ ReplicatedRecoveryBackend::handle_recovery_op(
   }
 }
 
-std::pair<object_info_t, crimson::osd::SnapSetContextRef>
+std::optional<ReplicatedRecoveryBackend::pushed_md_t>
 ReplicatedRecoveryBackend::get_md_from_push_op(PushOp &push_op)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::get_md_from_push_op);
-  object_info_t oi;
-  oi.decode(push_op.attrset.at(OI_ATTR));
-  assert(oi.soid == push_op.soid);
+  const auto oi_attr_iter = push_op.attrset.find(OI_ATTR);
+  const auto ss_attr_iter = push_op.attrset.find(SS_ATTR);
+  if (oi_attr_iter == push_op.attrset.end() ||
+      (push_op.soid.is_head() && ss_attr_iter == push_op.attrset.end())) {
+    ERRORDPP("{} without an object info or a snapset", pg, push_op.soid);
+    return std::nullopt;
+  }
+  try {
+    object_info_t oi(oi_attr_iter->second);
+    assert(oi.soid == push_op.soid);
 
-  crimson::osd::SnapSetContextRef ssc;
-  if (auto ss_attr_iter = push_op.attrset.find(SS_ATTR);
-      ss_attr_iter != push_op.attrset.end()) {
-    try {
+    crimson::osd::SnapSetContextRef ssc;
+    if (ss_attr_iter != push_op.attrset.end()) {
       ssc = new crimson::osd::SnapSetContext(
 	push_op.soid.get_snapdir());
       ssc->snapset = SnapSet(ss_attr_iter->second);
       ssc->exists = true;
-    } catch (const buffer::error&) {
-      WARNDPP("unable to decode SnapSet", pg);
-      throw crimson::osd::invalid_argument();
     }
+    return pushed_md_t{std::move(oi), std::move(ssc)};
+  } catch (const buffer::error& e) {
+    ERRORDPP("unable to decode the metadata of {}: {}",
+	     pg, push_op.soid, e.what());
+    return std::nullopt;
   }
-  return std::make_pair(std::move(oi), std::move(ssc));
 }
 
 }
