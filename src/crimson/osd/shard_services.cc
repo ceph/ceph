@@ -335,12 +335,16 @@ seastar::future<bool> ShardServices::seastore_merge_shards_ok(
   }
   const core_id_t target_core = co_await get_pg_mapping(target);
   std::optional<pg_t> cross_shard_source;
+  // null if the target is on another core
+  const auto target_pg = local_state.pg_map.get_pg(target);
   for (const auto& src : merge_sources) {
     // A source that has no core was already handed over to the target, after
     // it found the same here, or it is yet to be split off another source,
-    // on the core of that one. Do not map it: get_pg_mapping() would.
+    // on the core of that one. Do not map it: get_pg_mapping() would. It may
+    // have a core again after it was handed over: a late message maps it.
     const core_id_t src_core = pg_to_shard_mapping.get_pg_mapping(src);
-    if (src_core != NULL_CORE && src_core != target_core) {
+    if (src_core != NULL_CORE && src_core != target_core &&
+        !(target_pg && target_pg->has_merge_source(epoch, src))) {
       cross_shard_source = src.pgid;
       break;
     }
