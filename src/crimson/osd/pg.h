@@ -1143,8 +1143,9 @@ public:
     int result,
     ceph_tid_t rep_tid);
   /// Add entries that come without a transaction to the log of all shards.
-  /// Hold submit_lock from get_next_version() until this has ended. Then
-  /// wait with complete_error_log() for the other shards.
+  /// Hold submit_lock from get_next_version() until this has returned its
+  /// future, which resolves once they are committed here. Then wait with
+  /// complete_error_log() for the other shards.
   interruptible_future<> submit_log_entries(
     mempool::osd_pglog::list<pg_log_entry_t> log_entries,
     ceph_tid_t rep_tid);

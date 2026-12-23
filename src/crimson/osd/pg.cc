@@ -1670,7 +1670,9 @@ PG::interruptible_future<> PG::complete_error_log(const ceph_tid_t& rep_tid,
                                          const eversion_t& version)
 {
   auto result = interruptor::now();
-  auto last_complete = peering_state.get_info().last_complete;
+  // Later writes can be in the log already. They may not be committed yet.
+  auto last_complete = std::min(
+    peering_state.get_info().last_complete, version);
   ceph_assert(log_entry_update_waiting_on.contains(rep_tid));
   auto& log_update = log_entry_update_waiting_on[rep_tid];
   ceph_assert(log_update.waiting_on.contains(pg_whoami));
@@ -1738,7 +1740,10 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
     }
   }
   const eversion_t version = log_entries.rbegin()->version;
-  co_await submit_log_entries(std::move(log_entries), rep_tid);
+  auto logged = submit_log_entries(std::move(log_entries), rep_tid);
+  // Our place in the log is taken, so other writes of the PG can go on.
+  lock.unlock();
+  co_await std::move(logged);
   co_return version;
 }
 

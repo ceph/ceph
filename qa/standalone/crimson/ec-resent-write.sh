@@ -8,8 +8,13 @@
 # its connection because it is told to drop connections that were idle for two
 # seconds, and nothing comes in while it waits for the write.
 #
-# TEST_late_* are about the messages between the OSDs: what arrives after the PG
-# has got into a new interval must be ignored.
+# TEST_error_between_writes is about the order of the log: an operation that
+# fails comes between two writes, and the first of them has to read before it
+# can be sent.
+#
+# TEST_late_messages and TEST_late_writes are about the messages between the
+# OSDs: what arrives after the PG has got into a new interval must be ignored.
+# TEST_errors_behind_writes is about the order of these messages.
 #
 # TEST_failed_copy_runs_again is about a request that fails the first time, and
 # succeeds when the primary runs it again after a new interval.
@@ -614,6 +619,137 @@ function has_logged_errors() {
     [ $(logged_errors $1 $2) -ge $3 ]
 }
 
+# how many log entries without a write osd.$2 has sent to the other shards
+function log_updates_sent() {
+    grep -c 'PG::send_log_missing: inserting rep_tid' $1/osd.$2.log
+}
+
+# has osd.$2 asked another shard for data of object $3?
+function has_sent_read() {
+    grep 'do_read_op: will send msg' $1/osd.$2.log | grep -q ":::$3:head"
+}
+
+# has the EC backend of osd.$2 got a write to object $3?
+function has_submitted() {
+    grep -q "ECBackend::submit_transaction: tid=.*:::$3:head starting" \
+        $1/osd.$2.log
+}
+
+function interval() {
+    timeout 60 ceph --format json pg $1 query |
+        jq '.info.history.same_interval_since'
+}
+
+function is_after_interval() {
+    local now=$(interval $1)
+    [ -n "$now" ] && [ -n "$2" ] && [ "$now" -gt "$2" ]
+}
+
+function check_error_between_writes() {
+    local dir=$1
+    local result=0
+    check_data $dir reads_first $dir/reads_first.new || result=1
+    check_data $dir behind $dir/behind.data || result=1
+    return $result
+}
+
+# 1. Write a part of a stripe. The primary needs the data of shard 1 for the
+#    new parity, and that shard stands still.
+# 2. Remove an object that does not exist. This is only logged, but every shard
+#    must log it after the write of step 1.
+# 3. Write another object. This does not wait until the error is logged, but
+#    it must not be sent before it either.
+#
+# When shard 1 goes on, all of them are sent, one right after the other.
+function error_between_writes_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about the order of the log"
+        return 1
+    fi
+    make_file $dir/old
+    make_file $dir/behind.data
+    dd if=/dev/urandom of=$dir/piece bs=4096 count=1 2>/dev/null
+    cp $dir/old $dir/reads_first.new
+    dd if=$dir/piece of=$dir/reads_first.new bs=4096 seek=2 conv=notrunc \
+        2>/dev/null || return 1
+    timeout 120 rados -p $POOL put reads_first $dir/old || return 1
+
+    # The primary has the data in its cache. A new interval empties that.
+    local pg=$(get_pg $POOL reads_first)
+    local before=$(interval $pg)
+    ceph pg repeer $pg || return 1
+    if ! wait_until 60 is_after_interval $pg "$before"; then
+        echo "SETUP FAILED: no new interval"
+        return 1
+    fi
+    wait_for_clean || return 1
+
+    local -a acting=($(get_osds $POOL reads_first))
+    local primary=${acting[0]}
+    local frozen=${acting[1]}
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    local errors=$(logged_errors $dir $primary)
+    local updates=$(log_updates_sent $dir $primary)
+
+    # 4 KiB of shard 0
+    start_client $dir reads_first put reads_first $dir/piece --offset 8192
+    if ! wait_until 60 has_sent_read $dir $primary reads_first; then
+        echo "SETUP FAILED: the first write does not read from another shard"
+        return 1
+    fi
+    start_client $dir missing rm missing
+    if ! wait_until 60 has_logged_errors $dir $primary $((errors + 1)); then
+        echo "SETUP FAILED: the PG did not get to the error"
+        return 1
+    fi
+    start_client $dir behind put behind $dir/behind.data
+    if ! wait_until 60 has_submitted $dir $primary behind; then
+        echo "WRONG behind: the write waits until the error before it is logged"
+        return 1
+    fi
+
+    local result=0
+    if [ $(log_updates_sent $dir $primary) != $updates ]; then
+        echo "WRONG missing: the error is logged before the earlier write"
+        result=1
+    fi
+    local name
+    for name in reads_first missing behind; do
+        not_done_yet $dir $name || result=1
+    done
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    wait_for_client $dir reads_first 0 || result=1
+    wait_for_client $dir missing 1 || result=1
+    if ! grep -q '(2) No such file or directory' $dir/missing.err; then
+        echo "WRONG missing: the error is not ENOENT"
+        result=1
+    fi
+    wait_for_client $dir behind 0 || result=1
+    if [ $(log_updates_sent $dir $primary) = $updates ]; then
+        # then the check above cannot have seen it either
+        echo "SETUP FAILED: the OSD log does not tell when the error is sent"
+        result=1
+    fi
+    no_osd_crashed $dir || result=1
+    [ $result = 0 ] || return 1
+
+    wait_for_clean || return 1
+    on_every_shard $dir check_error_between_writes $dir || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_error_between_writes_bluestore() {
+    error_between_writes_test $1 bluestore
+}
+
+function TEST_error_between_writes_seastore() {
+    error_between_writes_test $1 seastore
+}
+
 LATE=$(seq -f late%g 1 32)
 
 # start_late_writes <dir> <primary> <osd to stop> <the other osd>
@@ -815,6 +951,105 @@ function TEST_late_writes_bluestore() {
 
 function TEST_late_writes_seastore() {
     late_writes_test $1 seastore
+}
+
+PAIRS=100
+
+# A client that sends many writes, and after each of them the delete of an object
+# that does not exist, without waiting for any of them. Its arguments are the
+# pool, how many of these pairs, and a number that no other client has.
+function pairs_client() {
+    cat > $1 <<'EOF_CLIENT'
+import errno
+import sys
+import rados
+
+pool, pairs, run = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.connect()
+ioctx = cluster.open_ioctx(pool)
+data = {f'pair{run}.{i}': f'{run:>3}.{i:>4}'.encode() * 8192
+        for i in range(pairs)}
+ops = []
+for name, content in data.items():
+    ops.append((name, 0, ioctx.aio_write_full(name, content)))
+    ops.append((f'not.{name}', -errno.ENOENT, ioctx.aio_remove(f'not.{name}')))
+wrong = 0
+for name, expected, op in ops:
+    op.wait_for_complete()
+    result = op.get_return_value()
+    if result != expected:
+        print(f'WRONG {name}: the result is {result}, not {expected}')
+        wrong += 1
+for name, content in data.items():
+    if ioctx.read(name, len(content) + 1) != content:
+        print(f'WRONG {name}: wrong data')
+        wrong += 1
+sys.exit(wrong != 0)
+EOF_CLIENT
+}
+
+function has_sent_log_updates() {
+    [ $(log_updates_sent $1 $2) -ge $3 ]
+}
+
+# An operation that fails is only logged, and the primary tells the other shards
+# with a message of its own. A shard that stood still has many writes and such
+# messages to handle at once, and must add them to its log in the order they
+# come in.
+#
+# What gets ahead of what depends on where the reactor stops to do something
+# else. So let it do that all the time, and try it more than once.
+function errors_behind_writes_test() {
+    local dir=$1
+    local store=$2
+
+    local CRIMSON_EXTRA_OPTS="${CRIMSON_EXTRA_OPTS:-} --crimson-reactor-task-quota-ms=0.01 --crimson-reactor-io-latency-goal-ms=0.75"
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about the order of the log"
+        return 1
+    fi
+    pairs_client $dir/pairs.py
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]}
+    local frozen=${acting[1]}
+    local round name updates i
+    for round in 1 2 3 4 5; do
+        name=round$round
+        updates=$(log_updates_sent $dir $primary)
+        kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+        (
+            timeout 240 python3 $dir/pairs.py $POOL $PAIRS $round > $dir/$name.err 2>&1
+            echo $? > $dir/$name.rc.new
+            mv $dir/$name.rc.new $dir/$name.rc
+        ) &
+        wait_until 90 has_sent_log_updates $dir $primary $((updates + PAIRS))
+        local sent=$?
+        # also after an error, or it cannot be terminated
+        kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+        if [ $sent != 0 ]; then
+            echo "SETUP FAILED: the primary did not send $PAIRS log updates"
+            return 1
+        fi
+        # the clients wait for an OSD that has crashed, as nodown is set
+        for ((i = 0; i < 120; i++)); do
+            no_osd_crashed $dir || return 1
+            client_done $dir $name && break
+            sleep 1
+        done
+        wait_for_client $dir $name 0 || return 1
+    done
+    wait_for_clean || return 1
+    no_osd_crashed $dir || return 1
+}
+
+function TEST_errors_behind_writes_bluestore() {
+    errors_behind_writes_test $1 bluestore
+}
+
+function TEST_errors_behind_writes_seastore() {
+    errors_behind_writes_test $1 seastore
 }
 
 # how often osd.$2 has begun to read the source of a copy
