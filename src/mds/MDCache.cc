@@ -6004,11 +6004,12 @@ static void send_realm_split(MDSRank *mds,
 			     const bufferlist& trace,
 			     bool can_chunk)
 {
+  const size_t limit = g_conf().get_val<Option::size_t>("mds_client_snap_max_size");
   vector<MClientSnap::chunk_t> chunks;
   const auto plan = MClientSnap::plan_split(split_inos.size(),
 					    split_realms.size(),
 					    trace.length(),
-					    chunks);
+					    chunks, limit);
   if (plan != MClientSnap::split_plan_t::SINGLE &&
       (plan == MClientSnap::split_plan_t::UNSPLITTABLE || !can_chunk)) {
     // Send it anyway, only kernel clients have this limit.
@@ -6018,9 +6019,8 @@ static void send_realm_split(MDSRank *mds,
 						split_realms.size(),
 						trace.length())
 		      << " bytes (" << split_inos.size() << " inodes, "
-		      << split_realms.size() << " child realms), kernel clients"
-		      << " reject messages over " << MClientSnap::MAX_FRONT_LEN
-		      << " bytes";
+		      << split_realms.size() << " child realms), over the limit of "
+		      << limit << " bytes, kernel clients may reject it";
     chunks.clear();
   }
   if (chunks.empty()) {
