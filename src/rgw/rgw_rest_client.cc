@@ -382,6 +382,10 @@ auto RGWRESTSimpleRequest::forward_request(const DoutPrefixProvider *dpp, const 
                                                          false);
   }
 
+  // the request line carries only the parameters that are not system
+  // parameters, and the connection's own; the request's system parameters
+  // would otherwise be signed without being sent
+  new_info.args.get_sys_params().clear();
   for (auto& param : params) {
     new_info.args.append(param.first, param.second);
   }
