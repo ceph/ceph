@@ -1759,7 +1759,7 @@ class ListUsersOp: virtual public DBOp {
                           System, PlacementName, PlacementStorageClass, PlacementTags, \
                           BucketQuota, TempURLKeys, UserQuota, Type, MfaIDs, AssumedRoleARN, \
                           AccountID, UserPath, UserCreateDate, UserAttrs, UserVersion, UserVersionTag from '{}' where \
-                          UserID >= {} ORDER BY UserID ASC LIMIT {} ";
+                          UserID > {} ORDER BY UserID ASC LIMIT {} ";
 
   public:
     virtual ~ListUsersOp() {}
