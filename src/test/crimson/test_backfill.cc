@@ -157,6 +157,8 @@ class BackfillFixture : public crimson::osd::BackfillState::BackfillListener {
   // how many times budget_available() returns true before it returns false
   // until the backfill asks for a retry. Always true if not set.
   mutable std::optional<std::size_t> budget;
+  // enqueue_drop() refuses to remove this one
+  std::optional<hobject_t> kept_object;
   // how many objects a scan of a replica returns at most
   std::uint64_t replica_scan_max = FakeStore::no_limit;
   std::size_t primary_scans = 0;
@@ -191,7 +193,7 @@ class BackfillFixture : public crimson::osd::BackfillState::BackfillListener {
     const eversion_t& v,
     const std::vector<pg_shard_t> &peers) override;
 
-  void enqueue_drop(
+  bool enqueue_drop(
     const pg_shard_t& target,
     const hobject_t& obj,
     const eversion_t& v) override;
@@ -257,6 +259,10 @@ public:
 
   void limit_budget(std::size_t checks) {
     budget = checks;
+  }
+
+  void keep_object(const hobject_t& obj) {
+    kept_object = obj;
   }
 
   void limit_replica_scan(std::uint64_t max) {
@@ -560,12 +566,16 @@ void BackfillFixture::enqueue_push(
   schedule_event(crimson::osd::BackfillState::ObjectPushed{ obj });
 }
 
-void BackfillFixture::enqueue_drop(
+bool BackfillFixture::enqueue_drop(
   const pg_shard_t& target,
   const hobject_t& obj,
   const eversion_t& v)
 {
+  if (kept_object && obj == *kept_object) {
+    return false;
+  }
   enqueued_drops[target].emplace_back(obj, v);
+  return true;
 }
 
 void BackfillFixture::maybe_flush()
@@ -824,6 +834,32 @@ TEST(backfill, no_budget_after_drop)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// The replica has to keep an object that the primary does not list, see
+// PGRecovery::enqueue_drop(). last_backfill does not pass it before a later
+// object is done, and the backfill does not wait for it.
+TEST(backfill, kept_object_is_not_done)
+{
+  const improved_hobject_t kept{
+    "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head"};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source({
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+    { "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head", {10, 169} },
+  }).add_target({
+    { kept, {8, 196} },
+  }).get_result();
+
+  cluster_fixture.keep_object(kept);
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  // of the first object. The other one is still on its way.
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  EXPECT_TRUE(cluster_fixture.last_backfill_is_before(kept));
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  EXPECT_FALSE(cluster_fixture.last_backfill_is_before(kept));
+  cluster_fixture.next_till_done();
 }
 
 // The replica has more objects behind the last one of the primary than one

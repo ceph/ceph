@@ -1632,7 +1632,11 @@ ReplicatedRecoveryBackend::get_md_from_push_op(PushOp &push_op)
   }
   try {
     object_info_t oi(oi_attr_iter->second);
-    assert(oi.soid == push_op.soid);
+    if (oi.soid != push_op.soid) {
+      ERRORDPP("the object info of {} is that of {}",
+	       pg, push_op.soid, oi.soid);
+      return std::nullopt;
+    }
 
     crimson::osd::SnapSetContextRef ssc;
     if (ss_attr_iter != push_op.attrset.end()) {

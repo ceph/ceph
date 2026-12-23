@@ -1,9 +1,12 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <chrono>
 #include <utility>
 
 #include <fmt/format.h>
+#include <seastar/core/lowres_clock.hh>
+#include <seastar/core/with_timeout.hh>
 
 #include "crimson/common/coroutine.h"
 #include "crimson/common/exception.h"
@@ -100,6 +103,16 @@ void RecoveryBackend::clean_up(ceph::os::Transaction& t,
   for (auto& [soid, promise] : std::exchange(unfound, {})) {
     promise.set_exception(
       crimson::common::actingset_changed(pg.is_primary()));
+  }
+  end_name_lookups();
+  listed_names.clear();
+}
+
+void RecoveryBackend::end_name_lookups()
+{
+  for (auto& [begin, lookup] : std::exchange(name_lookups, {})) {
+    // who waits for it finds that the interval is over, or the PG is stopping
+    lookup->answered.set_value();
   }
 }
 
@@ -418,6 +431,145 @@ RecoveryBackend::has_another_name(hobject_t soid)
   co_return objects.empty() || objects.front() != soid;
 }
 
+// The scans that get_right_name() asks for begin at such a name. No object is
+// called so, and neither a store nor the backfill begins a scan there.
+static bool is_name_lookup(const hobject_t& begin)
+{
+  return begin.oid.name.empty() && begin.snap == snapid_t(1);
+}
+
+RecoveryBackend::interruptible_future<hobject_t>
+RecoveryBackend::get_right_name(hobject_t soid)
+{
+  LOG_PREFIX(RecoveryBackend::get_right_name);
+  // The hash is that of the key if there is one, else that of the name.
+  if (!soid.get_key().empty() ||
+      pg.get_pool().hash_key(soid.oid.name, soid.nspace) == soid.get_hash()) {
+    co_return soid;
+  }
+  if (const auto it = listed_names.find(soid);
+      it != listed_names.end() && it->second != soid) {
+    co_return it->second;
+  }
+  const auto found = co_await read_listed_object(soid);
+  if (!found.exists) {
+    listed_names.erase(soid);
+    co_return soid;
+  }
+  if (found.oi) {
+    // it has been repaired by now, or the client has chosen the hash
+    listed_names.erase(soid);
+    co_return without_key(found.oi->soid) == soid ? found.oi->soid : soid;
+  }
+
+  const hobject_t begin{
+    object_t{}, std::string{}, snapid_t(1), soid.get_hash(), soid.pool,
+    soid.nspace};
+  auto& entry = name_lookups[begin];
+  const bool added = !entry;
+  if (added) {
+    entry = seastar::make_lw_shared<name_lookup_t>();
+  }
+  // the entry can be gone when we have waited
+  const auto lookup = entry;
+  if (added) {
+    // Older OSDs can crash when they scan damaged objects, and older crimson
+    // OSDs also for each head on a non-primary shard of an EC pool. A backfill
+    // target gets scans anyway. The others only get this one if all OSDs of
+    // the acting set are crimson OSDs that have CAN_MERGE: these are new
+    // enough.
+    const auto& peering_state = pg.get_peering_state();
+    const bool acting_can_scan = PG_HAVE_FEATURE(
+      peering_state.get_pg_acting_features(), CAN_MERGE);
+    for (const auto& shard : pg.get_acting_recovery_backfill()) {
+      if (shard == pg.get_pg_whoami()) {
+	continue;
+      }
+      if (!pg.is_backfill_target(shard) &&
+	  !(acting_can_scan && peering_state.is_acting(shard))) {
+	DEBUGDPP("not asking osd.{} for the name of {}", pg, shard, soid);
+	continue;
+      }
+      lookup->waiting_for.insert(shard);
+      std::ignore = shard_services.send_to_osd(
+	shard.osd,
+	crimson::make_message<MOSDPGScan>(
+	  MOSDPGScan::OP_SCAN_GET_DIGEST,
+	  pg.get_pg_whoami(),
+	  pg.get_osdmap_epoch(),
+	  pg.get_last_peering_reset(),
+	  spg_t(pg.get_info().pgid.pgid, shard.shard),
+	  begin,
+	  hobject_t{}),
+	pg.get_osdmap_epoch());
+    }
+  }
+  // An older OSD that is too full does not answer a scan.
+  co_await interruptor::make_interruptible(
+    seastar::with_timeout(
+      seastar::lowres_clock::now() + std::chrono::seconds(10),
+      lookup->answered.get_shared_future()
+    ).handle_exception_type([](const seastar::timed_out_error&) {}));
+  if (const auto it = name_lookups.find(begin);
+      it != name_lookups.end() && it->second == lookup) {
+    // What answers after this comes too late for our list. The next scan asks
+    // again.
+    INFODPP("no answer from {} about {}", pg, lookup->waiting_for, soid);
+    name_lookups.erase(it);
+    lookup->answered.set_value();
+  }
+  if (const auto it = lookup->names.find(soid); it != lookup->names.end()) {
+    WARNDPP("the object info of {} is damaged, the name is {}",
+	    pg, soid, it->second);
+    listed_names.insert_or_assign(soid, it->second);
+    co_return it->second;
+  }
+  listed_names.insert_or_assign(soid, soid);
+  ERRORDPP("nobody knows the locator key of {}", pg, soid);
+  pg.get_clog_error() << pg.get_pgid() << " the object info of " << soid
+		      << " is damaged, and no other OSD knows its locator key";
+  co_return soid;
+}
+
+void RecoveryBackend::handle_name_lookup_reply(MOSDPGScan& m)
+{
+  LOG_PREFIX(RecoveryBackend::handle_name_lookup_reply);
+  const auto it = name_lookups.find(m.begin);
+  if (it == name_lookups.end()) {
+    // The scan did not wait for it any longer, and has listed the object.
+    INFODPP("the answer of osd.{} is too late", pg, m.from);
+    return;
+  }
+  auto& lookup = *it->second;
+  std::map<hobject_t, eversion_t> objects;
+  auto p = m.get_data().cbegin();
+  ::decode_noclear(objects, p);
+  // the scan goes on with the objects of other hashes
+  for (const auto& [soid, version] : objects) {
+    if (soid.get_hash() == m.begin.get_hash() && !soid.get_key().empty()) {
+      DEBUGDPP("osd.{} has {}", pg, m.from, soid);
+      lookup.names.emplace(without_key(soid), soid);
+    }
+  }
+  lookup.waiting_for.erase(m.from);
+  if (lookup.waiting_for.empty()) {
+    lookup.answered.set_value();
+    name_lookups.erase(it);
+  }
+}
+
+bool RecoveryBackend::is_listed_without_key(const hobject_t& soid) const
+{
+  const auto it = listed_names.find(without_key(soid));
+  return !soid.get_key().empty() &&
+    it != listed_names.end() && it->second == it->first;
+}
+
+void RecoveryBackend::on_delete_logged(const hobject_t& soid)
+{
+  listed_names.erase(without_key(soid));
+}
+
 RecoveryBackend::interruptible_future<PrimaryBackfillInterval>
 RecoveryBackend::scan_for_backfill_primary(
   const hobject_t start,
@@ -432,8 +584,19 @@ RecoveryBackend::scan_for_backfill_primary(
   auto&& [objects, next] = co_await backend->list_objects(
     start, hobject_t::get_max(), min, max);
   co_await interruptor::parallel_for_each(objects,
-    seastar::coroutine::lambda([FNAME, this, version_map, backfill_targets]
-    (const hobject_t& object) -> interruptible_future<> {
+    seastar::coroutine::lambda([FNAME, this, version_map, backfill_targets,
+				begin=start, end=next]
+    (const hobject_t& listed) -> interruptible_future<> {
+    // The backfill must not use a wrong name: what it would push, mark as
+    // missing or delete is no object of its own for SeaStore.
+    hobject_t object = co_await get_right_name(listed);
+    if (object < begin || object >= end) {
+      // It belongs to another part of the list, which may be done already.
+      // This needs other objects with the same hash.
+      WARNDPP("{} is not in {}-{}", pg, object, begin, end);
+      listed_names.insert_or_assign(listed, listed);
+      object = listed;
+    }
     DEBUGDPP("querying obj:{}", pg, object);
     eversion_t version;
     std::map<shard_id_t, eversion_t> shard_versions;
@@ -454,6 +617,7 @@ RecoveryBackend::scan_for_backfill_primary(
 	// if the object does not exist here, it must have been removed
 	// between the collection_list_partial and here.  This can happen
 	// for the first item in the range, which is usually last_backfill.
+	listed_names.erase(listed);
 	co_return;
       }
       if (found.oi) {
@@ -490,6 +654,14 @@ RecoveryBackend::scan_for_backfill_primary(
     }
     DEBUGDPP("found: {}  {}", pg, object, version);
   }));
+  // The list can end right at an object that has lost its key. If the right
+  // name belongs into this list, a target seems to have an object to remove.
+  if (!next.is_max()) {
+    const auto object = co_await get_right_name(next);
+    if (object < next) {
+      listed_names.insert_or_assign(next, next);
+    }
+  }
   // The store does not list an object of which nothing is left here.
   const auto& local_missing = pg.get_local_missing().get_items();
   for (auto it = local_missing.lower_bound(start);
@@ -562,7 +734,7 @@ RecoveryBackend::handle_scan_get_digest(
 {
   LOG_PREFIX(RecoveryBackend::handle_scan_get_digest);
   DEBUGDPP("", pg);
-  if (pg.is_backfill_full()) {
+  if (pg.is_backfill_full() && !is_name_lookup(m.begin)) {
     INFODPP("canceling backfill: too full", pg);
     std::ignore = shard_services.start_operation<crimson::osd::LocalPeeringEvent>(
       // TODO: abstract start_background_recovery
@@ -600,6 +772,10 @@ RecoveryBackend::handle_scan_digest(
 {
   LOG_PREFIX(RecoveryBackend::handle_scan_digest);
   DEBUGDPP("", pg);
+  if (is_name_lookup(m.begin)) {
+    handle_name_lookup_reply(m);
+    co_return;
+  }
   if (!pg.is_backfill_target(m.from)) {
     // A backfill that was suspended during a scan asks twice, and can be over
     // before the second answer comes. The PG is clean then.
@@ -621,11 +797,16 @@ RecoveryBackend::handle_scan_digest(
   // If our copy of an object has lost its key, the target seems to have an
   // object that does not exist here. Removing that would remove what may be the
   // last good copy. Leave it out: the target then misses what is listed here,
-  // and that is pushed. handle_backfill_remove() handles the other way round,
-  // that the copy of the target has lost its key.
+  // and that is pushed. If our scan has found the key and listed the object
+  // with it, there is nothing to do. handle_backfill_remove() handles the other
+  // way round, that the copy of the target has lost its key.
   std::vector<hobject_t> unsure;
   for (const auto& [soid, version] : bi.objects) {
-    if (!soid.get_key().empty()) {
+    if (soid.get_key().empty()) {
+      continue;
+    }
+    if (const auto it = listed_names.find(without_key(soid));
+	it == listed_names.end() || it->second != soid) {
       unsure.push_back(soid);
     }
   }

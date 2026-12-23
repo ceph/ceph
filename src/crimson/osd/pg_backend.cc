@@ -140,7 +140,12 @@ PGBackend::decode_metadata2(
     bufferlist bl = oiiter->second;
     try {
       ret->os = ObjectState(object_info_t(bl), true);
-      ceph_assert(oid == ret->os.oi.soid);
+      if (ret->os.oi.soid != oid) {
+        logger().error(
+          "load_metadata: the object info of {} is that of {}",
+          oid, ret->os.oi.soid);
+        return corrupted();
+      }
     } catch (const buffer::error& e) {
       logger().error(
         "load_metadata: unable to decode the object info of {}: {}",

@@ -912,7 +912,7 @@ PGRecovery::push_for_backfill(hobject_t obj)
   }
 }
 
-void PGRecovery::enqueue_drop(
+bool PGRecovery::enqueue_drop(
   const pg_shard_t& target,
   const hobject_t& obj,
   const eversion_t& v)
@@ -923,6 +923,13 @@ void PGRecovery::enqueue_drop(
   // (same as enqueue_push) -- slot was held to guarantee Enqueuing
   // found budget available, drops don't need their own throttle slot
   budget_retry_releaser.reset();
+  // The list of the target was checked for this when it came. But we can have
+  // scanned our objects again since.
+  if (pg->get_recovery_backend()->is_listed_without_key(obj)) {
+    WARNDPP("not removing {} from osd.{}, it has lost its key here",
+            *pg->get_dpp(), obj, target);
+    return false;
+  }
   // allocate a pair if target is seen for the first time
   auto& req = backfill_drop_requests[target];
   if (!req) {
@@ -930,6 +937,7 @@ void PGRecovery::enqueue_drop(
       spg_t(pg->get_pgid().pgid, target.shard), pg->get_osdmap_epoch());
   }
   req->ls.emplace_back(obj, v);
+  return true;
 }
 
 void PGRecovery::maybe_flush()

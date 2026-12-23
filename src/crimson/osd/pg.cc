@@ -1586,6 +1586,9 @@ PG::submit_transaction(
 
   for (const auto& entry: log_entries) {
     projected_log.add(entry);
+    if (entry.is_delete()) {
+      recovery_backend->on_delete_logged(entry.soid);
+    }
   }
 
   auto [submitted, all_completed] = co_await backend->submit_transaction(
@@ -1925,6 +1928,7 @@ PG::delete_unfound_objects()
   if (has_backfill_state()) {
     // before the client requests that wait for the objects can go on
     for (const auto& object : lost) {
+      recovery_backend->on_delete_logged(object.oid);
       recovery_handler->backfill_state->on_lost_delete_logged(
 	object.oid, object.version);
     }

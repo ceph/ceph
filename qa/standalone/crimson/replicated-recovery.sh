@@ -1899,6 +1899,151 @@ function TEST_backfill_finds_heads_missing() {
     no_osd_crashed $dir || return 1
 }
 
+# The same, but the target is too slow to tell the primary the key: the primary
+# has listed the object without it when the answer comes. That answer must not
+# make the primary take the copy of the target for one to remove. BlueStore has
+# the key in the name of the object, and nothing asks for it.
+function TEST_backfill_gets_locator_key_too_late() {
+    local dir=$1
+    [ $STORE = seastore ] || return 0
+
+    local OSDS="0 1"
+    local OSD_ARGS=$SHORT_PG_LOG
+    setup_cluster $dir || return 1
+    make_file $dir/located 64
+    timeout 120 rados -p $POOL --object-locator key1 \
+        put located1 $dir/located || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} target=${acting[1]}
+    local log=$dir/osd.$p.log
+    echo "acting ${acting[*]}: osd.$p has the damage, osd.$target the backfill"
+    sleep 5
+    stop_osd $dir $target || return 1
+    wait_for_peered || return 1
+    # these move the log on
+    put_objects $dir $(seq -f obj%g 1 10) || return 1
+    sleep 5
+    stop_osd $dir $p || return 1
+    store_tool $dir $p located1 rm-attr _ || return 1
+    start_osd $p || return 1
+    wait_for_peered || return 1
+    ceph osd set nobackfill || return 1
+    start_osd $target || return 1
+    wait_for_log_lines $log "$PG(.*on hold because of an osdmap flag" 1 || return 1
+
+    # the stopped OSD misses its heartbeats
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$target.pid) || return 1
+    local result=0
+    ceph osd unset nobackfill || result=1
+    # after 10 seconds
+    wait_for_log_lines $log 'nobody knows the locator key of' 1 || result=1
+    # also after an error, or it cannot be terminated
+    kill -CONT $(cat $dir/osd.$target.pid)
+    [ $result = 0 ] || return 1
+    # The backfill gets to this after it has told the target what to remove.
+    wait_for_log_lines $log "$PG(.*enqueue_push: obj=.*located1" 1 || return 1
+    if ! grep "$PG(.*\(handle_scan_digest\|handle_name_lookup_reply\):" $log |
+            sed -n 2p | grep -q 'handle_name_lookup_reply:'; then
+        echo "SETUP FAILED: the late answer came after the one to the next scan"
+        return 1
+    fi
+    sleep 5
+    ceph osd unset nodown || return 1
+    no_osd_crashed $dir || return 1
+    stop_osd $dir $target || return 1
+    if ! store_tool $dir $target located1 get-bytes $dir/bytes ||
+            ! cmp $dir/located $dir/bytes; then
+        echo "WRONG located1: osd.$target has lost the last good copy"
+        return 1
+    fi
+}
+
+function check_located_versions() {
+    local dir=$1
+    local result=0
+    local version snap
+    for version in new old; do
+        snap=
+        [ $version = old ] && snap="-s snap1"
+        rm -f $dir/out
+        timeout 120 rados -p $POOL --object-locator key1 $snap \
+            get located1 $dir/out
+        if ! cmp $dir/located.$version $dir/out; then
+            echo "WRONG located1 $snap: not the right data"
+            result=1
+        fi
+    done
+    if ! timeout 120 rados -p $POOL ls | grep -q $'^located1\tkey1$'; then
+        echo "WRONG located1: it is not listed with its key"
+        result=1
+    fi
+    return $result
+}
+
+# The same with a third OSD that has a good copy, so the primary gets one, and
+# the backfill has to push that. The object has a clone, whose key is not lost.
+# To push the clone, the primary needs the head and has it repaired. From then
+# on the head has its key again, whatever the backfill has listed before.
+function TEST_backfill_repairs_damaged_located_object() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local SIZE=3
+    local OSD_ARGS=$SHORT_PG_LOG
+    setup_cluster $dir || return 1
+    make_file $dir/located.old 64
+    timeout 120 rados -p $POOL --object-locator key1 \
+        put located1 $dir/located.old || return 1
+    timeout 120 rados -p $POOL mksnap snap1 || return 1
+    make_file $dir/located.new 64
+    timeout 120 rados -p $POOL --object-locator key1 \
+        put located1 $dir/located.new || return 1
+    # these move the log on
+    put_objects $dir $(seq -f obj%g 1 10) || return 1
+
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} away=${acting[2]}
+    echo "acting ${acting[*]}: osd.$p has the damage, osd.$away is left"
+    sleep 5
+    stop_osd $dir $p || return 1
+    local head
+    head=$(store_tool $dir $p --head --op list located1) || return 1
+    store_tool $dir $p "$head" rm-attr _ || return 1
+    start_osd $p || return 1
+    wait_for_clean || return 1
+
+    ceph osd out $away || return 1
+    if ! wait_until_moved $POOL $away; then
+        no_osd_crashed $dir
+        echo "WRONG located1: osd.$p cannot backfill it"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+    if ! grep -q 'enter .*BackfillState::PrimaryScanning' $dir/osd.$p.log; then
+        echo "SETUP FAILED: osd.$p did no backfill"
+        return 1
+    fi
+    if [ $STORE = seastore ] &&
+            ! grep -q 'is damaged, the name is .*key1' $dir/osd.$p.log; then
+        echo "SETUP FAILED: the key was not lost"
+        return 1
+    fi
+
+    local result=0
+    local id
+    for id in $(get_osds $POOL obj); do
+        echo "without osd.$id"
+        stop_osd $dir $id || return 1
+        wait_for_peered || return 1
+        check_located_versions $dir || result=1
+        start_osd $id || return 1
+        wait_for_clean || return 1
+    done
+    no_osd_crashed $dir || return 1
+    return $result
+}
+
 # The other way round: the backfill target has the damage, and lists its copies
 # without their key. So the primary has these removed, and pushes the ones with
 # the key. The target has SeaStore, for which the two are the same object, and

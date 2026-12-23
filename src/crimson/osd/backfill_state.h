@@ -444,7 +444,8 @@ struct BackfillState::BackfillListener {
     const eversion_t& v,
     const std::vector<pg_shard_t> &peers) = 0;
 
-  virtual void enqueue_drop(
+  /// Returns false if the target has to keep the object
+  virtual bool enqueue_drop(
     const pg_shard_t& target,
     const hobject_t& obj,
     const eversion_t& v) = 0;

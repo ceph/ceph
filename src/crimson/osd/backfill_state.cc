@@ -313,8 +313,11 @@ BackfillState::Enqueuing::remove_on_peers(const hobject_t& check)
     if (pbi.begin == check) {
       result.pbi_targets.insert(bt);
       const auto& version = pbi.objects.begin()->second;
-      backfill_state().progress_tracker->enqueue_drop(pbi.begin);
-      backfill_listener().enqueue_drop(bt, pbi.begin, version);
+      // An object that stays is not done. Nothing waits for it, but it must
+      // not take last_backfill past itself.
+      if (backfill_listener().enqueue_drop(bt, pbi.begin, version)) {
+        backfill_state().progress_tracker->enqueue_drop(pbi.begin);
+      }
     }
   }
   DEBUGDPP("BACKFILL removing {} from peers {}",
