@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Recover clones onto shards of an EC pool of crimson OSDs on BlueStore. A
+# Recover clones onto shards of an EC pool of crimson OSDs. A
 # shard that gets a clone pushed updates its snap mapper, which reads the
 # store and so suspends: https://tracker.ceph.com/issues/84440
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-clone-recovery.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -16,15 +17,12 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
-    done
+    run_on_stores $dir "$@"
 }
 
 OBJECTS=16
+# a test can have its own
+OSD_ARGS=
 
 function start_cluster() {
     local dir=$1
@@ -34,8 +32,7 @@ function start_cluster() {
     run_mgr $dir x || return 1
     local id
     for id in $(seq 0 $((osds - 1))); do
-        run_crimson_osd $dir $id --osd-objectstore=bluestore \
-            --crimson-reactor-backend=epoll || return 1
+        run_store_osd $dir $id $OSD_ARGS --debug-osd=20 || return 1
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=1 \
         crush-failure-domain=osd || return 1
@@ -85,11 +82,18 @@ function check_objects_and_osds() {
 function TEST_ec_clone_backfill() {
     local dir=$1
 
+    local OSD_ARGS=$SHORT_PG_LOG
     start_cluster $dir 4 || return 1
     make_clones $dir || return 1
     ceph osd out 0 || return 1
-    wait_for_clean || return 1
+    wait_until_moved ecpool 0 || return 1
+    if ! cat $dir/osd.*.log |
+            grep 'PGRecovery::enqueue_push: obj=[^ ]*:::obj[0-9]*:[0-9a-f]* '; then
+        echo "no clone was backfilled: this test says nothing"
+        return 1
+    fi
     check_objects_and_osds $dir 4 || return 1
+    without_each_osd $dir "1 2 3" check_objects_and_osds $dir 4 || return 1
 }
 
 # the primary of obj1's PG misses the clones and recovers them onto itself
@@ -108,7 +112,12 @@ function TEST_ec_clone_primary_recovery() {
     ceph osd rm-noup osd.$primary || return 1
     wait_for_osd up $primary || return 1
     wait_for_clean || return 1
+    if ! grep 'recover_object: [^ ]*:::obj1:[0-9a-f]*, ' $dir/osd.$primary.log; then
+        echo "the clone of obj1 was not recovered: this test says nothing"
+        return 1
+    fi
     check_objects_and_osds $dir 3 || return 1
+    without_each_osd $dir "0 1 2" check_objects_and_osds $dir 3 || return 1
 }
 
 main ec-clone-recovery "$@"

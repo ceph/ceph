@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Snap trim on an EC pool of crimson OSDs on BlueStore: removing a snapshot
+# Snap trim on an EC pool of crimson OSDs: removing a snapshot
 # removes its clones. Each shard's snap mapper must know them, and the trim
 # of a clone also changes or removes the head.
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-snap-trim.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -16,12 +17,7 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
-    done
+    run_on_stores $dir "$@"
 }
 
 OBJECTS=16
@@ -33,8 +29,7 @@ function start_cluster() {
     run_mgr $dir x || return 1
     local id
     for id in 0 1 2; do
-        run_crimson_osd $dir $id --osd-objectstore=bluestore \
-            --crimson-reactor-backend=epoll || return 1
+        run_store_osd $dir $id || return 1
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=1 \
         crush-failure-domain=osd || return 1
@@ -90,18 +85,20 @@ function check_objects() {
     done
 }
 
-# waits until each clone of obj1..objN belongs to snapshot $2 only
+# waits until obj1..objN have one clone each, and that belongs to snapshot $2
+# only
 function wait_for_clone_snaps() {
     local last=$1
     local snap=$2
     local snapid try i ok
     snapid=$(rados -p ecpool lssnap | awk -v s=$snap '$2 == s {print $1}')
+    [ -n "$snapid" ] || return 1
     for try in $(seq 1 60); do
         ok=yes
         for i in $(seq 1 $last); do
-            if rados -p ecpool listsnaps obj$i |
-                    awk -v id=$snapid '$1 ~ /^[0-9]+$/ && $2 != id {bad=1}
-                                       END {exit !bad}'; then
+            if ! timeout 60 rados -p ecpool listsnaps obj$i |
+                    awk -v id=$snapid '$1 ~ /^[0-9]+$/ {n++; if ($2 == id) good++}
+                                       END {exit !(n == 1 && good == 1)}'; then
                 ok=no
                 break
             fi
@@ -119,9 +116,13 @@ function wait_for_clone_snaps() {
 # counts the clones of obj1..objN: listsnaps lines that start with a clone id
 function count_clones() {
     local last=$1
-    local i n=0
+    local i out n=0
     for i in $(seq 1 $last); do
-        n=$((n + $(rados -p ecpool listsnaps obj$i | grep -c '^[0-9]')))
+        if ! out=$(timeout 60 rados -p ecpool listsnaps obj$i); then
+            echo "cannot list the clones of obj$i" >&2
+            return 1
+        fi
+        n=$((n + $(grep -c '^[0-9]' <<< "$out")))
     done
     echo $n
 }
@@ -161,6 +162,8 @@ function TEST_ec_snap_trim() {
     # missing before the trim already
     wait_for_trim $((OBJECTS - 4)) || return 1
     check_objects $dir new 1 $((OBJECTS - 4)) || return 1
+    without_each_osd $dir "0 1 2" \
+        check_objects $dir new 1 $((OBJECTS - 4)) || return 1
     local clones
     clones=$(count_clones $((OBJECTS - 4)))
     if [ "$clones" != 0 ]; then
@@ -188,6 +191,8 @@ function TEST_ec_snap_trim_shared_clone() {
     wait_for_clone_snaps $OBJECTS snap2 || return 1
     wait_for_trim $((OBJECTS * 2)) || return 1
     check_objects $dir old 1 $OBJECTS snap2 || return 1
+    without_each_osd $dir "0 1 2" \
+        check_objects $dir old 1 $OBJECTS snap2 || return 1
 
     ceph osd pool rmsnap ecpool snap2 || return 1
     wait_for_trim $OBJECTS || return 1

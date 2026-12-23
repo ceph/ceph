@@ -5,6 +5,7 @@
 #   ../qa/run-standalone.sh crimson/ec-read-past-eof.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -15,11 +16,20 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
+    run_on_stores $dir "$@"
+}
+
+SIZES="1 9306 12288 12289 20000 42074"
+
+function check_objects() {
+    local dir=$1
+    local size
+    for size in $SIZES; do
+        timeout 60 rados -p ecpool get obj$size $dir/actual || return 1
+        if ! cmp $dir/expected$size $dir/actual; then
+            echo "obj$size differs"
+            return 1
+        fi
     done
 }
 
@@ -30,8 +40,7 @@ function TEST_ec_read_short_tail() {
     run_mgr $dir x || return 1
     local id
     for id in 0 1 2; do
-        run_crimson_osd $dir $id --osd-objectstore=bluestore \
-            --crimson-reactor-backend=epoll || return 1
+        run_store_osd $dir $id || return 1
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=1 stripe_unit=16K \
         crush-failure-domain=osd || return 1
@@ -42,15 +51,13 @@ function TEST_ec_read_short_tail() {
     # stripes of two 16 KiB chunks: tails that end in chunk 0 short of its
     # last page, and, for comparison, tails that reach it or chunk 1
     local size
-    for size in 1 9306 12288 12289 20000 $((32768 + 9306)); do
-        head -c $size /dev/urandom > $dir/expected
-        timeout 60 rados -p ecpool put obj$size $dir/expected || return 1
-        timeout 60 rados -p ecpool get obj$size $dir/actual || return 1
-        if ! cmp $dir/expected $dir/actual; then
-            echo "obj$size differs"
-            return 1
-        fi
+    for size in $SIZES; do
+        head -c $size /dev/urandom > $dir/expected$size
+        timeout 60 rados -p ecpool put obj$size $dir/expected$size || return 1
     done
+    check_objects $dir || return 1
+    # with the tail worked out from the parity
+    without_each_osd $dir "0 1 2" check_objects $dir || return 1
 
     for id in 0 1 2; do
         # a fatal signal, a failed assert included, logs "Aborting Got

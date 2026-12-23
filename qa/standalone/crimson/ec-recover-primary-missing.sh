@@ -8,6 +8,7 @@
 #   ../qa/run-standalone.sh crimson/ec-recover-primary-missing.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -18,12 +19,7 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
-    done
+    run_on_stores $dir "$@"
 }
 
 POOL=ecpool
@@ -37,14 +33,14 @@ function setup_cluster() {
     run_mgr $dir x || return 1
     local id
     for id in 0 1 2; do
-        # BlueStore: CyanStore cannot apply some EC sub-write transactions.
         # A small recovery chunk, so that a large object takes several
         # rounds of recovery.
-        run_crimson_osd $dir $id --osd-objectstore=bluestore \
-            --crimson-reactor-backend=epoll --debug-osd=20 \
+        run_store_osd $dir $id --debug-osd=20 \
             --osd-recovery-max-chunk=65536 || return 1
     done
+    # a plugin and technique for which a deep scrub can check the parity
     ceph osd erasure-code-profile set ecprofile k=2 m=1 \
+        plugin=isa technique=reed_sol_van stripe_unit=16K \
         crush-failure-domain=osd || return 1
     create_pool $POOL 1 1 erasure ecprofile || return 1
     ceph osd pool set $POOL min_size 2 || return 1
@@ -123,13 +119,37 @@ function check_objects() {
     done
 }
 
-function report_scrub() {
-    # only reported: a deep scrub of a crimson EC PG may not complete
+# Each object must have been recovered, and by the primary.
+function check_recovered() {
+    local dir=$1
+    shift
+    local primary=$(get_primary $POOL obj)
+    local name
+    for name in "$@"; do
+        if ! grep "recover_object: [^ ]*:::$name:head, " $dir/osd.$primary.log; then
+            echo "$name was not recovered: this test says nothing"
+            return 1
+        fi
+    done
+}
+
+# A deep scrub compares the attrs of the shards and their data with the
+# parity, so it finds a shard that recovery has left wrong.
+function check_scrub() {
+    local dir=$1
     local pgid=$(ceph osd map $POOL obj -f json | jq -r .pgid)
-    if timeout 300 bash -c "source $CEPH_ROOT/qa/standalone/ceph-helpers.sh; pg_deep_scrub $pgid"; then
-        rados list-inconsistent-obj $pgid
-    else
-        echo "deep scrub of $pgid did not complete"
+    if ! pg_deep_scrub $pgid; then
+        echo "WRONG: the deep scrub of $pgid did not complete"
+        return 1
+    fi
+    local errors=$(ceph pg ls-by-pool $POOL -f json |
+        jq '.pg_stats[0].stat_sum.num_scrub_errors')
+    timeout 60 rados list-inconsistent-obj $pgid > $dir/inconsistent || return 1
+    if [ "$errors" != 0 ] ||
+            ! jq -e '.inconsistents == []' $dir/inconsistent > /dev/null; then
+        echo "WRONG: $errors scrub errors"
+        jq . $dir/inconsistent
+        return 1
     fi
 }
 
@@ -146,8 +166,9 @@ function TEST_recover_objects_the_primary_never_had() {
     make_file $dir/medium.new 8
     make_file $dir/large.new 1024
     with_primary_down $dir put_objects $dir new $OBJECTS || return 1
+    check_recovered $dir $OBJECTS || return 1
     check_objects $dir new $OBJECTS || return 1
-    report_scrub
+    check_scrub $dir || return 1
 }
 
 # the objects are rewritten while the primary is down
@@ -164,8 +185,9 @@ function TEST_recover_objects_the_primary_has_an_older_version_of() {
     make_file $dir/medium.v2 8
     make_file $dir/large.v2 1024
     with_primary_down $dir put_objects $dir v2 $OBJECTS || return 1
+    check_recovered $dir $OBJECTS || return 1
     check_objects $dir v2 $OBJECTS || return 1
-    report_scrub
+    check_scrub $dir || return 1
 }
 
 main ec-recover-primary-missing "$@"

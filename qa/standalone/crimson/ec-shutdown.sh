@@ -5,6 +5,7 @@
 #   ../qa/run-standalone.sh crimson/ec-shutdown.sh
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+source $CEPH_ROOT/qa/standalone/crimson/store-helpers.sh
 
 function run() {
     local dir=$1
@@ -15,12 +16,7 @@ function run() {
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
-    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
-    for func in $funcs; do
-        setup $dir || return 1
-        $func $dir || return 1
-        teardown $dir || return 1
-    done
+    run_on_stores $dir "$@"
 }
 
 function TEST_ec_primary_sigterm() {
@@ -30,11 +26,9 @@ function TEST_ec_primary_sigterm() {
     run_mgr $dir x || return 1
     local id
     for id in 0 1 2; do
-        # BlueStore: CyanStore cannot apply some EC sub-write transactions.
         # One reactor (crimson_cpu_num 1), so its LRU has the lines of every
         # EC PG the OSD is primary for.
-        run_crimson_osd $dir $id --osd-objectstore=bluestore \
-            --crimson-reactor-backend=epoll || return 1
+        run_store_osd $dir $id || return 1
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=1 \
         crush-failure-domain=osd || return 1
