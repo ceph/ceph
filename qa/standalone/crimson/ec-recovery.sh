@@ -484,7 +484,7 @@ function killed_during_recovery() {
         remember_logs $dir
         # This has to run before the OSD boots: the recovery can be over when
         # start_osds returns.
-        kill_during_recovery $dir $((1 + RANDOM % (missing * 2 / 3))) &
+        kill_during_recovery $dir $((1 + RANDOM % (missing / 3))) &
         local killer=$!
         if ! start_osds $id; then
             touch $dir/stop
