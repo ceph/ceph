@@ -168,10 +168,14 @@ public:
   ~PausyAsyncMap() override {
     doer.join();
   }
+  /// how often the cache asked for keys
+  unsigned get_keys_calls = 0;
+
   int get_keys(
     const set<string> &keys,
     map<string, bufferlist> *out) override {
     std::lock_guard l{lock};
+    ++get_keys_calls;
     for (set<string>::const_iterator i = keys.begin();
 	 i != keys.end();
 	 ++i) {
@@ -420,6 +424,34 @@ TEST_F(MapCacherTest, Simple)
   got.clear();
   cache->get_keys(truth_keys, &got);
   assert_bl_map_eq(got, truth);
+}
+
+// In crimson a call of the driver can wait for the store, so there must be
+// none if the cache knows all keys.
+TEST_F(MapCacherTest, CachedKeysDoNotReadTheStore)
+{
+  driver->pause();
+  map<string, bufferlist> to_set;
+  to_set["set"].append("value");
+  {
+    PausyAsyncMap::Transaction t;
+    cache->set_keys(to_set, &t);
+    cache->remove_keys({"removed"}, &t);
+    driver->submit(&t);
+  }
+
+  map<string, bufferlist> got;
+  EXPECT_EQ(0, cache->get_keys({"set", "removed"}, &got));
+  assert_bl_map_eq(got, to_set);
+  EXPECT_EQ(0u, driver->get_keys_calls);
+
+  // one that it does not know has to be read
+  got.clear();
+  EXPECT_EQ(0, cache->get_keys({"set", "unknown"}, &got));
+  assert_bl_map_eq(got, to_set);
+  EXPECT_EQ(1u, driver->get_keys_calls);
+
+  driver->resume();
 }
 
 TEST_F(MapCacherTest, Random)
