@@ -62,7 +62,7 @@ ECRecoveryBackend::recover_object(
     continue_recovery_op(recovery_ops[soid], &m);
     dispatch_recovery_messages(m, 0/* FIXME: priority */);
     return seastar::now();
-  }).handle_error_interruptible(
+  }, /* resolve_clone = */ false).handle_error_interruptible(
     crimson::osd::PG::load_obc_ertr::all_same_way([soid](auto& code) {
     // TODO: may need eio handling?
     logger().error("recover_object saw error code {}, ignoring object {}",
