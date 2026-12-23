@@ -71,6 +71,12 @@ public:
 private:
   std::optional<interruptible_future<>> local_recover;
 
+  /// The primary could not load soid, or the head of the clone soid: mark it
+  /// as missing on the primary and end the attempt to recover soid
+  void on_load_failure(
+    const hobject_t& soid,
+    eversion_t need);
+
   void commit_txn_send_replies(
     ceph::os::Transaction&& txn,
     std::map<int, MOSDPGPushReply*> replies) override;

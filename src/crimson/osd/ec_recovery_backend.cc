@@ -63,12 +63,47 @@ ECRecoveryBackend::recover_object(
     dispatch_recovery_messages(m, 0/* FIXME: priority */);
     return seastar::now();
   }, /* resolve_clone = */ false).handle_error_interruptible(
-    crimson::osd::PG::load_obc_ertr::all_same_way([soid](auto& code) {
-    // TODO: may need eio handling?
-    logger().error("recover_object saw error code {}, ignoring object {}",
-                   code, soid);
+    crimson::osd::PG::load_obc_ertr::all_same_way([this, soid, need](auto& code) {
+    logger().error("recover_object saw error code {} for the primary's own "
+                   "copy of {}", code, soid);
+    on_load_failure(soid, need);
     return seastar::now();
   }));
+}
+
+void ECRecoveryBackend::on_load_failure(
+  const hobject_t& soid,
+  eversion_t need)
+{
+  hobject_t bad = soid;
+  if (soid.is_snap()) {
+    // the head is loaded before the clone, and only if that works the clone
+    const auto head = pg.obc_registry.maybe_get_cached_obc(soid.get_head());
+    if (!head || !head->is_loaded()) {
+      bad = soid.get_head();
+      const auto& objects = pg.get_log().get_log().objects;
+      if (auto it = objects.find(bad); it != objects.end()) {
+	need = it->second->version;
+      }
+    }
+  }
+  // From now on the primary has no copy of the object. The obc that failed to
+  // load would fail for ever. Do not fill that one in: a request that has
+  // passed the check for missing objects may hold it, and must get an error
+  // and not an object that does not exist.
+  pg.obc_registry.clear_range(bad, bad);
+  pg.obc_loader.load_obc(
+    pg.obc_registry.get_cached_obc(bad).first,
+    PGBackend::loaded_object_md_t::ref(
+      new PGBackend::loaded_object_md_t{
+	ObjectState(object_info_t(bad), false),
+	bad.is_head() ? (new crimson::osd::SnapSetContext(bad)) : nullptr
+      }));
+  if (!pg.is_missing_object(bad)) {
+    pg.get_peering_state().force_object_missing(
+      pg.get_pg_whoami(), bad, need);
+  }
+  pg.get_recovery_handler()->abandon_recovery(soid);
 }
 
 void ECRecoveryBackend::commit_txn_send_replies(
