@@ -792,6 +792,71 @@ struct transaction_manager_test_t :
       logger().debug("dec_ref: {} at refcount 0", offset);
   }
 
+  // Moves the mapping at src to dst like move_region() does. next is the
+  // mapping after dst.
+  void move_extent(
+    test_transaction_t &t,
+    laddr_t src,
+    laddr_t dst,
+    laddr_t next) {
+    auto src_pin = get_pin(t, src);
+    auto next_pin = get_pin(t, next);
+    auto ret = with_trans_intr(*(t.t), [&](auto& trans) {
+      return tm->relocate_logical_extent(trans, src_pin, dst
+      ).si_then([this, &trans, &src_pin, &next_pin, dst](auto extent) {
+	EXPECT_EQ(extent->get_laddr(), dst);
+	return lba_manager->move_direct_mapping(
+	  trans,
+	  src_pin.get_effective_cursor_ref(),
+	  dst,
+	  next_pin.get_effective_cursor_ref(),
+	  *extent);
+      });
+    }).unsafe_get();
+    EXPECT_EQ(ret.dest->get_laddr(), next);
+
+    auto record = test_mappings.get(src, t.mapping_delta);
+    t.mapping_delta[src] = std::nullopt;
+    t.mapping_delta[dst] = record;
+  }
+
+  // Rewrites stable extents like the cleaner does
+  void rewrite_extents(std::vector<CachedExtentRef> extents) {
+    auto t = tm->create_transaction(
+      Transaction::src_t::CLEANER_MAIN,
+      "test_rewrite_extents",
+      CACHE_HINT_NOCACHE);
+    with_trans_intr(*t, [&](auto& trans) {
+      return tm->rewrite_extents(
+	trans,
+	extents,
+	MIN_REWRITE_GENERATION,
+	PLACEMENT_HINT_NULL,
+	seastar::lowres_system_clock::now()
+      ).si_then([this, &trans] {
+	return tm->submit_transaction_direct(trans);
+      });
+    }).unsafe_get();
+  }
+
+  void rewrite_extent(laddr_t addr, extent_len_t len) {
+    std::vector<CachedExtentRef> extents;
+    {
+      auto t = create_read_test_transaction();
+      extents.emplace_back(get_extent(t, addr, len));
+    }
+    rewrite_extents(std::move(extents));
+  }
+
+  paddr_t get_mapping_paddr(test_transaction_t &t, laddr_t addr) {
+    return get_pin(t, addr).get_val();
+  }
+
+  // The LBA leaf that has the mapping at addr
+  lba::LBALeafNodeRef get_lba_leaf(test_transaction_t &t, laddr_t addr) {
+    return get_pin(t, addr).direct_cursor->parent;
+  }
+
   void check_mappings(test_transaction_t &t) {
     auto overlay = test_mappings.get_overlay(t.mapping_delta);
     for (const auto &i: overlay) {
@@ -2336,6 +2401,110 @@ TEST_P(tm_single_device_test_t, invalid_lba_mapping_detect)
       assert(extent.get() == extent2.get());
       submit_transaction(std::move(t));
     }
+  });
+}
+
+// An extent is rewritten while another transaction that has moved its mapping
+// is still open.
+TEST_P(tm_single_device_test_t, rewrite_moved_extent)
+{
+  run_async([this] {
+    using namespace crimson::os::seastore::lba;
+    constexpr extent_len_t SIZE = 4096;
+    // Several LBA leaves, the last one three quarters full. There is a free
+    // block after each extent.
+    constexpr unsigned NUM =
+      LEAF_NODE_CAPACITY / 2 * 7 + LEAF_NODE_CAPACITY / 4 * 3;
+    auto get_addr = [](unsigned i) {
+      return get_laddr_hint(uint64_t(i) * SIZE * 2);
+    };
+    for (unsigned i = 0; i < NUM;) {
+      auto t = create_transaction();
+      for (unsigned j = 0; j < 100 && i < NUM; ++i, ++j) {
+	alloc_extent(t, get_addr(i), SIZE);
+      }
+      submit_transaction(std::move(t));
+    }
+
+    // Returns another leaf end each time, it is also the first mapping of the
+    // next leaf. The extents to move are taken from the last leaf.
+    auto leaf_end = get_addr(0);
+    auto get_next_leaf_end = [this, &leaf_end] {
+      auto t = create_read_test_transaction();
+      leaf_end = get_lba_leaf(t, leaf_end)->get_node_meta().end;
+      return leaf_end;
+    };
+    // Rewrites the extent at src, which t has moved, and returns its new paddr
+    auto rewrite_moved = [this](test_transaction_t &t, laddr_t src) {
+      auto old_paddr = [this, src] {
+	auto t = create_read_test_transaction();
+	return get_mapping_paddr(t, src);
+      }();
+      rewrite_extent(src, SIZE);
+      EXPECT_FALSE(t.t->is_conflicted());
+      auto t2 = create_read_test_transaction();
+      auto new_paddr = get_mapping_paddr(t2, src);
+      EXPECT_NE(old_paddr, new_paddr);
+      return new_paddr;
+    };
+
+    {
+      // the new mapping is the last one of its leaf
+      auto src = get_addr(NUM - 2);
+      auto next = get_next_leaf_end();
+      auto dst = (next - SIZE).checked_to_laddr();
+      auto t = create_transaction();
+      move_extent(t, src, dst, next);
+      EXPECT_EQ(get_lba_leaf(t, dst)->get_node_meta().end, next);
+      auto paddr = rewrite_moved(t, src);
+      EXPECT_EQ(get_mapping_paddr(t, dst), paddr);
+      submit_transaction(std::move(t));
+      check();
+    }
+    {
+      // the same, but the new mapping is gone again
+      auto src = get_addr(NUM - 4);
+      auto next = get_next_leaf_end();
+      auto dst = (next - SIZE).checked_to_laddr();
+      auto t = create_transaction();
+      move_extent(t, src, dst, next);
+      remove(t, dst);
+      rewrite_moved(t, src);
+      submit_transaction(std::move(t));
+      check();
+    }
+    {
+      // the extent is changed after the move
+      auto src = get_addr(NUM - 6);
+      auto next = get_next_leaf_end();
+      auto dst = (next - SIZE).checked_to_laddr();
+      auto t = create_transaction();
+      move_extent(t, src, dst, next);
+      mutate_addr(t, dst, SIZE);
+      auto paddr = rewrite_moved(t, src);
+      EXPECT_EQ(get_mapping_paddr(t, dst), paddr);
+      submit_transaction(std::move(t));
+      check();
+    }
+    {
+      // the extent is moved again, and another one takes its first new place
+      auto src = get_addr(NUM - 8);
+      auto src2 = get_addr(NUM - 10);
+      auto dst = (get_addr(20) + SIZE).checked_to_laddr();
+      auto dst2 = (get_addr(30) + SIZE).checked_to_laddr();
+      auto t = create_transaction();
+      move_extent(t, src, dst, get_addr(21));
+      move_extent(t, dst, dst2, get_addr(31));
+      move_extent(t, src2, dst, get_addr(21));
+      auto paddr2 = get_mapping_paddr(t, dst);
+      auto paddr = rewrite_moved(t, src);
+      EXPECT_EQ(get_mapping_paddr(t, dst), paddr2);
+      EXPECT_EQ(get_mapping_paddr(t, dst2), paddr);
+      submit_transaction(std::move(t));
+      check();
+    }
+    replay();
+    check();
   });
 }
 
