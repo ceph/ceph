@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+# Recovery from the PG log in EC pools of crimson OSDs: a clone whose newest
+# snapshot is gone, deleted objects, and OSDs that die while they recover.
+#
+# Run from build/:
+#   ../qa/run-standalone.sh crimson/ec-recovery.sh
+
+source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+
+function run() {
+    local dir=$1
+    shift
+
+    export CEPH_MON="127.0.0.1:7294" # git grep '\<7294\>' : there must be only one
+    export CEPH_ARGS
+    CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
+    CEPH_ARGS+="--mon-host=$CEPH_MON "
+
+    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
+    for func in $funcs; do
+        setup $dir || return 1
+        $func $dir || return 1
+        teardown $dir || return 1
+    done
+}
+
+POOL=ecpool
+OSDS="0 1 2"
+
+# Three crimson OSDs and a k=2 m=1 pool with one PG
+function setup_cluster() {
+    local dir=$1
+
+    run_mon $dir a --osd_pool_default_crimson=true || return 1
+    run_mgr $dir x || return 1
+    local id
+    for id in $OSDS; do
+        run_crimson_osd $dir $id --osd-objectstore=bluestore \
+            --crimson-reactor-backend=epoll --debug-osd=20 || return 1
+    done
+    ceph osd erasure-code-profile set ecprofile k=2 m=1 \
+        crush-failure-domain=osd || return 1
+    create_pool $POOL 1 1 erasure ecprofile || return 1
+    ceph osd pool set $POOL allow_ec_overwrites true || return 1
+    ceph osd pool set $POOL min_size 2 || return 1
+    wait_for_clean || return 1
+    save_command_lines $dir
+}
+
+# the OSD's command line, as run_crimson_osd built it
+declare -A OSD_CMDLINE
+
+function save_command_lines() {
+    local dir=$1
+    local id
+    for id in $OSDS; do
+        local -a cmd
+        mapfile -d '' cmd < /proc/$(cat $dir/osd.$id.pid)/cmdline
+        OSD_CMDLINE[$id]=$(printf '%q ' "${cmd[@]}")
+    done
+}
+
+function up_from() {
+    ceph osd dump -f json | jq ".osds[] | select(.osd == $1) | .up_from"
+}
+
+# Wait for each to boot: the map can call it up although it was killed.
+function start_osds() {
+    local -A before
+    local id
+    for id in "$@"; do
+        before[$id]=$(up_from $id)
+        eval "${OSD_CMDLINE[$id]}" '&'
+    done
+    for id in "$@"; do
+        local i
+        for ((i = 0; i < 90; i++)); do
+            [ "$(up_from $id)" != ${before[$id]} ] && break
+            sleep 1
+        done
+        if [ $i = 90 ]; then
+            echo "osd.$id did not boot"
+            return 1
+        fi
+    done
+}
+
+function kill_osd() {
+    local dir=$1
+    local id=$2
+    kill_daemons $dir KILL osd.$id || return 1
+    ceph osd down $id || return 1
+    wait_for_osd down $id || return 1
+}
+
+function no_osd_crashed() {
+    local dir=$1
+    if grep -l 'Stopping all shards\|ceph_assert\|Assertion .* failed' $dir/osd.*.log; then
+        echo "an OSD crashed"
+        return 1
+    fi
+}
+
+function make_file() {
+    dd if=/dev/urandom of=$1 bs=1024 count=$2 2>/dev/null
+}
+
+# same_data <file> <pool> <object> [<snapshot>]
+function same_data() {
+    local file=$1
+    local pool=$2
+    local oid=$3
+    local snap=$4
+    local out=$(mktemp)
+    local result=0
+    if ! timeout 120 rados -p $pool ${snap:+-s $snap} get $oid $out; then
+        echo "WRONG $pool/$oid ${snap:+at $snap}: cannot read it"
+        result=1
+    elif ! cmp $file $out; then
+        echo "WRONG $pool/$oid ${snap:+at $snap}: not the right data"
+        result=1
+    fi
+    rm -f $out
+    return $result
+}
+
+# check_on_every_shard <dir> <function>
+#
+# Run the function with all OSDs up, and with each OSD down in turn. Look at
+# all of them before failing.
+function check_on_every_shard() {
+    local dir=$1
+    local func=$2
+    local result=0
+    $func $dir || result=1
+    ceph osd set noout || return 1
+    local id
+    for id in $OSDS; do
+        echo "without osd.$id"
+        kill_osd $dir $id || return 1
+        wait_for_peered || return 1
+        $func $dir || result=1
+        start_osds $id || return 1
+        wait_for_clean || return 1
+    done
+    ceph osd unset noout || return 1
+    return $result
+}
+
+function commits() {
+    grep -c 'transaction commited!' $1/osd.$2.log
+}
+
+function check_clone() {
+    local dir=$1
+    local result=0
+    same_data $dir/clone.old $POOL obj snap1 || result=1
+    same_data $dir/clone.new $POOL obj || result=1
+    return $result
+}
+
+# A clone is named after its newest snapshot. A shard misses the change that
+# the trim of this snapshot makes to the clone: the shard is stopped with
+# SIGSTOP, and killed when the others have made the change. PGs are not
+# trimmed while an OSD is down, so there is no simpler way. The PG gets
+# active without the shard before the shard comes back, so the change stays.
+function clone_without_its_newest_snap() {
+    local dir=$1
+    local position=$2
+
+    setup_cluster $dir || return 1
+    make_file $dir/clone.old 100
+    make_file $dir/clone.new 80
+    rados -p $POOL put obj $dir/clone.old || return 1
+    rados -p $POOL mksnap snap1 || return 1
+    rados -p $POOL mksnap snap2 || return 1
+    rados -p $POOL put obj $dir/clone.new || return 1
+    wait_for_clean || return 1
+    # let the roll-forward of the writes finish
+    sleep 5
+
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]} id=${acting[$position]}
+    [ $primary = $(get_primary $POOL obj) ] || return 1
+    echo "acting ${acting[*]}: osd.$id misses the trim"
+    ceph osd set noout || return 1
+    ceph osd set nodown || return 1
+    kill -STOP $(cat $dir/osd.$id.pid) || return 1
+    local before=$(commits $dir $primary)
+    rados -p $POOL rmsnap snap2 || return 1
+    local i
+    for ((i = 0; i < 100; i++)); do
+        [ $(commits $dir $primary) -gt $before ] && break
+        sleep 0.2
+    done
+    # the other shard
+    sleep 2
+    kill -KILL $(cat $dir/osd.$id.pid)
+    if [ $i = 100 ]; then
+        echo "the primary did not trim the snapshot"
+        return 1
+    fi
+    ceph osd unset nodown || return 1
+    ceph osd down $id || return 1
+    wait_for_osd down $id || return 1
+    timeout 120 rados -p $POOL put other $dir/clone.new || return 1
+
+    start_osds $id || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+    if ! grep -q 'recover_object: .*:::obj:[0-9a-f]*,' $dir/osd.$primary.log; then
+        echo "the clone was not recovered: this test says nothing"
+        return 1
+    fi
+    local result=0
+    check_on_every_shard $dir check_clone || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_clone_without_its_newest_snap_data_shard() {
+    clone_without_its_newest_snap $1 1
+}
+
+function TEST_clone_without_its_newest_snap_parity_shard() {
+    clone_without_its_newest_snap $1 2
+}
+
+function check_created_again() {
+    local dir=$1
+    local result=0
+    local n
+    for n in $(seq 6 10); do
+        same_data $dir/again $POOL gone$n || result=1
+    done
+    return $result
+}
+
+# Objects are deleted while a shard is down. Recovery has to delete them on
+# this shard, or their old data turns up in new objects of the same name.
+function deleted_while_down() {
+    local dir=$1
+    local position=$2
+
+    setup_cluster $dir || return 1
+    make_file $dir/old 100
+    local n
+    for n in $(seq 1 10); do
+        rados -p $POOL put gone$n $dir/old || return 1
+    done
+    rados -p $POOL put obj $dir/old || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local id=${acting[$position]}
+    echo "acting ${acting[*]}: osd.$id misses the deletes"
+    ceph osd set noout || return 1
+    kill_osd $dir $id || return 1
+    for n in $(seq 1 10); do
+        timeout 120 rados -p $POOL rm gone$n || return 1
+    done
+    start_osds $id || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+
+    # 4 KiB after a hole of 80 KiB
+    make_file $dir/new 4
+    dd if=/dev/zero of=$dir/again bs=1024 count=80 2>/dev/null
+    cat $dir/new >> $dir/again
+    for n in $(seq 6 10); do
+        timeout 120 rados -p $POOL put gone$n $dir/new --offset 81920 || return 1
+    done
+    local result=0
+    check_on_every_shard $dir check_created_again || result=1
+    no_osd_crashed $dir || result=1
+
+    kill_daemons $dir TERM osd || return 1
+    for id in $OSDS; do
+        ceph-objectstore-tool --type bluestore --data-path $dir/$id --op list \
+            > $dir/list.$id || return 1
+        if ! grep -q '"oid":"obj"' $dir/list.$id; then
+            echo "osd.$id: obj is not listed"
+            return 1
+        fi
+        if grep '"oid":"gone[1-5]"' $dir/list.$id; then
+            echo "WRONG osd.$id: it still has deleted objects"
+            result=1
+        fi
+    done
+    return $result
+}
+
+function TEST_deleted_while_data_shard_is_down() {
+    deleted_while_down $1 1
+}
+
+function TEST_deleted_while_parity_shard_is_down() {
+    deleted_while_down $1 2
+}
+
+function TEST_deleted_while_primary_is_down() {
+    deleted_while_down $1 0
+}
+
+POOLS="$POOL reppool"
+WRITERS="1 2 3"
+
+# Overwrite one object until $dir/stop exists. $dir/<pool>.busy<n> is what
+# the last write put there. A write that is under way when the OSDs die ends
+# when they are back.
+function writer() {
+    local dir=$1
+    local pool=$2
+    local n=$3
+    local file=$dir/$pool.busy$n
+    while [ ! -e $dir/stop ]; do
+        make_file $file.next $((4 + RANDOM % 60))
+        timeout 300 rados -p $pool put busy$n $file.next || return 1
+        mv $file.next $file
+    done
+}
+
+# The PG info on disk must not be older than the log: what is newer than
+# last_update is dropped when the OSD starts.
+function info_matches_log() {
+    local dir=$1
+    local result=0
+    local id pgid
+    for id in $OSDS; do
+        local tool="ceph-objectstore-tool --type bluestore --data-path $dir/$id"
+        for pgid in $($tool --op list-pgs); do
+            local updated=$($tool --pgid $pgid --op info |
+                                jq -r '.last_update' | sed "s/.*'//")
+            local logged=$($tool --pgid $pgid --op log |
+                               jq -r '.pg_log_t.log[-1].version // empty' | sed "s/.*'//")
+            echo "osd.$id $pgid: last_update $updated, log up to $logged"
+            [ -n "$updated" ] || return 1
+            if [ "${logged:-0}" -gt $updated ]; then
+                echo "WRONG osd.$id $pgid: the PG info is older than the log"
+                result=1
+            fi
+        done
+    done
+    return $result
+}
+
+function check_all() {
+    local dir=$1
+    local result=0
+    local pool n
+    for pool in $POOLS; do
+        for n in $WRITERS; do
+            same_data $dir/$pool.busy$n $pool busy$n || result=1
+        done
+        for n in $(seq 1 40); do
+            same_data $dir/new $pool obj$n || result=1
+            same_data $dir/old $pool obj$n snap || result=1
+        done
+    done
+    return $result
+}
+
+# All OSDs die at some moment while objects and clones are recovered and
+# clients write to other objects of the same PG. When they are back, no
+# write that completed may be lost. What can go wrong depends on the moment,
+# so try several.
+function TEST_killed_during_recovery() {
+    local dir=$1
+
+    setup_cluster $dir || return 1
+    create_pool reppool 1 1 replicated || return 1
+    ceph osd pool set reppool size 3 || return 1
+    ceph osd pool set reppool min_size 2 || return 1
+    wait_for_clean || return 1
+    ceph osd set noout || return 1
+
+    local pool n round
+    for round in $(seq 1 6); do
+        make_file $dir/old 64
+        make_file $dir/new 48
+        for pool in $POOLS; do
+            [ $round = 1 ] || rados -p $pool rmsnap snap || return 1
+            for n in $(seq 1 40); do
+                rados -p $pool put obj$n $dir/old || return 1
+            done
+            rados -p $pool mksnap snap || return 1
+        done
+        wait_for_clean || return 1
+
+        # every OSD in turn: they are different shards
+        local id=$((round % 3))
+        kill_osd $dir $id || return 1
+        for pool in $POOLS; do
+            for n in $(seq 1 40); do
+                timeout 120 rados -p $pool put obj$n $dir/new || return 1
+            done
+        done
+        rm -f $dir/stop
+        local -a writers=()
+        for pool in $POOLS; do
+            for n in $WRITERS; do
+                writer $dir $pool $n &
+                writers+=($!)
+            done
+        done
+        local before=$(cat $dir/osd.*.log | grep -c 'recover_object: ')
+        local count=$((1 + RANDOM % 60))
+        start_osds $id || return 1
+        local i
+        for ((i = 0; i < 300; i++)); do
+            [ $(cat $dir/osd.*.log | grep -c 'recover_object: ') -ge $((before + count)) ] && break
+            sleep 0.1
+        done
+        touch $dir/stop
+        kill_daemons $dir KILL osd || return 1
+        if [ $i = 300 ]; then
+            echo "there was no recovery: this test says nothing"
+            return 1
+        fi
+        info_matches_log $dir || return 1
+        start_osds $OSDS || return 1
+        local pid
+        for pid in ${writers[@]}; do
+            if ! wait $pid; then
+                echo "a write failed"
+                no_osd_crashed $dir
+                return 1
+            fi
+        done
+        wait_for_clean || return 1
+        check_all $dir || return 1
+        no_osd_crashed $dir || return 1
+    done
+    check_on_every_shard $dir check_all || return 1
+    no_osd_crashed $dir || return 1
+}
+
+main ec-recovery "$@"
