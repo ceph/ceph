@@ -2272,6 +2272,16 @@ int RGWREST::preprocess(req_state *s, rgw::io::BasicClient* cio)
   }
   s->op = op_from_method(info.method);
 
+  // RFC 9112 3.2: the request target is in origin form or, for OPTIONS, in
+  // asterisk form; req_info has already reduced an absolute-form target to
+  // origin form. Everything that reads the path assumes it begins with '/'.
+  if (!info.request_uri.starts_with('/') &&
+      !(info.request_uri == "*" && s->op == OP_OPTIONS)) {
+    ldpp_dout(s, 5) << "request target is not in origin form: "
+        << info.request_uri << dendl;
+    return -ERR_INVALID_REQUEST;
+  }
+
   return 0;
 }
 

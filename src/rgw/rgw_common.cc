@@ -224,11 +224,15 @@ static string get_abs_path(const string& request_uri) {
   if (!isAbs) {  // it is not a valid absolute uri
     return request_uri;
   }
-  size_t beg_pos = request_uri.find("://") + 3;
-  size_t len = request_uri.size();
-  beg_pos = request_uri.find('/', beg_pos);
-  if (beg_pos == string::npos) return request_uri;
-  return request_uri.substr(beg_pos, len - beg_pos);
+  // the path follows the authority, and an empty path is "/" (RFC 9110 4.2.3)
+  const size_t pos = request_uri.find_first_of("/?", request_uri.find("://") + 3);
+  if (pos == string::npos) {
+    return "/";
+  }
+  if (request_uri[pos] == '?') {
+    return "/" + request_uri.substr(pos);
+  }
+  return request_uri.substr(pos);
 }
 
 static std::string to_expected_bucket_owner(const rgw_owner &o)
