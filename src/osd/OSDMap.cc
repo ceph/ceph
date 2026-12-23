@@ -3478,6 +3478,25 @@ void OSDMap::pg_to_raw_up(pg_t pg, vector<int> *up, int *primary) const
   _apply_primary_affinity(pps, *pool, up, primary);
 }
 
+shard_id_t OSDMap::find_primary_shard(const pg_pool_t& pool, const pg_t& pgid,
+				      const std::vector<int>& acting,
+				      int primary) const
+{
+  // An OSD can have several shards of the PG. If there is a pg_temp then its
+  // order, with the shards that may be primary first, says which of them is
+  // the primary, as in PeeringState::init_primary_up_acting() and
+  // Objecter::_calc_target().
+  const bool has_temp = has_pgtemp(pool.raw_pg_to_pg(pgid));
+  const std::vector<int> osds =
+    has_temp ? pgtemp_primaryfirst(pool, acting) : acting;
+  for (uint8_t i = 0; i < osds.size(); ++i) {
+    if (osds[i] == primary) {
+      return pgtemp_undo_primaryfirst(pool, pgid, shard_id_t(i));
+    }
+  }
+  return shard_id_t::NO_SHARD;
+}
+
 bool OSDMap::get_primary_shard(const pg_t& pgid, spg_t *out) const {
   auto i = get_pools().find(pgid.pool());
   if (i == get_pools().end()) {
@@ -3490,13 +3509,12 @@ bool OSDMap::get_primary_shard(const pg_t& pgid, spg_t *out) const {
   int primary;
   std::vector<int> acting;
   pg_to_acting_osds(pgid, &acting, &primary);
-  for (uint8_t i = 0; i < acting.size(); ++i) {
-    if (acting[i] == primary) {
-      *out = spg_t(pgid, shard_id_t(i));
-      return true;
-    }
+  const shard_id_t shard = find_primary_shard(i->second, pgid, acting, primary);
+  if (shard == shard_id_t::NO_SHARD) {
+    return false;
   }
-  return false;
+  *out = spg_t(pgid, shard);
+  return true;
 }
 
 bool OSDMap::get_primary_shard(const pg_t& pgid, int *primary, spg_t *out) const {
@@ -3507,17 +3525,16 @@ bool OSDMap::get_primary_shard(const pg_t& pgid, int *primary, spg_t *out) const
   std::vector<int> acting;
   pg_to_acting_osds(pgid, &acting, primary);
   if (poolit->second.is_erasure()) {
-    for (uint8_t i = 0; i < acting.size(); ++i) {
-      if (acting[i] == *primary) {
-        *out = spg_t(pgid, shard_id_t(i));
-	return true;
-      }
+    const shard_id_t shard =
+      find_primary_shard(poolit->second, pgid, acting, *primary);
+    if (shard == shard_id_t::NO_SHARD) {
+      return false;
     }
+    *out = spg_t(pgid, shard);
   } else {
     *out = spg_t(pgid);
-    return true;
   }
-  return false;
+  return true;
 }
 
 int64_t OSDMap::lookup_pg_pool_name(std::string_view name) const {

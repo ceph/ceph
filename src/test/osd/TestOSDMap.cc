@@ -3959,6 +3959,68 @@ TEST_F(OSDMapTest, undo_pre_tentacle_primaryfirst) {
   EXPECT_FALSE(osdmap.undo_pre_tentacle_primaryfirst(&spgid));
 }
 
+// An OSD with two shards of a PG of an optimized EC pool. With a pg_temp the
+// primary is the one that may be primary, as PeeringState and the clients
+// work it out, not the first one.
+TEST_F(OSDMapTest, get_primary_shard_of_osd_with_two_shards) {
+  set_up_map();
+
+  pg_pool_t pool = *osdmap.get_pg_pool(my_ec_pool);
+  pool.size = 4;
+  pool.set_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS);
+  pool.nonprimary_shards = {shard_id_t(1)};
+  const pg_t pgid = osdmap.raw_pg_to_pg(pg_t(0, my_ec_pool));
+  {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.fsid = osdmap.get_fsid();
+    inc.new_pools[my_ec_pool] = pool;
+    inc.new_pg_upmap[pgid] = mempool::osdmap::vector<int>{0, 1, 0, 1};
+    ASSERT_EQ(0, osdmap.apply_incremental(inc));
+  }
+  const auto check = [&](int osd, int shard) {
+    const spg_t expected(pgid, shard_id_t(shard));
+    spg_t spgid;
+    ASSERT_TRUE(osdmap.get_primary_shard(pgid, &spgid));
+    EXPECT_EQ(expected, spgid);
+    int primary = -1;
+    spgid = spg_t();
+    ASSERT_TRUE(osdmap.get_primary_shard(pgid, &primary, &spgid));
+    EXPECT_EQ(osd, primary);
+    EXPECT_EQ(expected, spgid);
+  };
+  check(0, 0);
+
+  {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.fsid = osdmap.get_fsid();
+    inc.new_state[0] = CEPH_OSD_UP;
+    ASSERT_EQ(0, osdmap.apply_incremental(inc));
+  }
+  check(1, 1);
+
+  // The acting set stays the same, but now shard 3 is the primary, so the
+  // monitor must not drop this pg_temp although it is like up.
+  const vector<int> up{CRUSH_ITEM_NONE, 1, CRUSH_ITEM_NONE, 1};
+  const vector<int> pg_temp = osdmap.pgtemp_primaryfirst(pool, up);
+  {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.fsid = osdmap.get_fsid();
+    inc.new_pg_temp[pgid] =
+      mempool::osdmap::vector<int>(pg_temp.begin(), pg_temp.end());
+    OSDMap next;
+    next.deepish_copy_from(osdmap);
+    ASSERT_EQ(0, next.apply_incremental(inc));
+    OSDMap::clean_temps(g_ceph_context, osdmap, next, &inc);
+    ASSERT_EQ(0, osdmap.apply_incremental(inc));
+  }
+  ASSERT_TRUE(osdmap.has_pgtemp(pgid));
+  vector<int> acting;
+  int primary = -1;
+  osdmap.pg_to_acting_osds(pgid, &acting, &primary);
+  EXPECT_EQ(up, acting);
+  check(1, 3);
+}
+
 // Helper function to test primaryfirst mapping with an OSD-per-shard array
 // (osd_vec[i] is the OSD holding shard i).
 // Verifies forward and reverse mapping consistency
