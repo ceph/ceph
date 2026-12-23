@@ -1902,6 +1902,9 @@ PG::delete_unfound_objects()
       DEBUGDPP("{}", *this, e);
       log_entries.push_back(std::move(e));
       lost.push_back(lost_object_t{oid, version, &recovering});
+      if (has_backfill_state()) {
+	recovery_handler->backfill_state->expect_lost_delete(oid);
+      }
       ++version.version;
     }
     if (lost.empty()) {
@@ -1918,6 +1921,13 @@ PG::delete_unfound_objects()
       return false;
     });
     co_await submit_log_entries(std::move(log_entries), rep_tid);
+  }
+  if (has_backfill_state()) {
+    // before the client requests that wait for the objects can go on
+    for (const auto& object : lost) {
+      recovery_handler->backfill_state->on_lost_delete_logged(
+	object.oid, object.version);
+    }
   }
   co_await complete_error_log(rep_tid, lost.back().version);
   for (const auto& object : lost) {

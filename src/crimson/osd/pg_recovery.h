@@ -170,6 +170,9 @@ private:
   interruptible_future<> recover_object_with_throttle(
     hobject_t soid,
     eversion_t need);
+  interruptible_future<> recover_delete_with_throttle(
+    hobject_t soid,
+    eversion_t need);
 
   /// Push obj to the peers in backfill_pushes, and tell backfill_state when
   /// they have it

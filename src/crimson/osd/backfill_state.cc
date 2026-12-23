@@ -341,6 +341,11 @@ BackfillState::Enqueuing::update_on_peers(const hobject_t& check)
     versions[it->second.first] = it->second.second;
     ++it;
   }
+  if (backfill_state().expected_lost_deletes.contains(primary_bi.begin)) {
+    // on_lost_delete_logged() pushes the delete, also to those targets that
+    // have the right version now
+    backfill_state().progress_tracker->enqueue_push(primary_bi.begin);
+  }
 
   for (const auto& bt : peering_state().get_backfill_targets()) {
     const auto& peer_bi = backfill_state().peer_backfill_info.at(bt);
@@ -918,6 +923,40 @@ void BackfillState::enqueue_standalone_push(
 void BackfillState::expect_standalone_push(const hobject_t &obj)
 {
   progress_tracker->enqueue_push(obj);
+}
+
+void BackfillState::expect_lost_delete(const hobject_t &obj)
+{
+  if (obj > last_backfill_started) {
+    expected_lost_deletes.insert(obj);
+  } else if (obj > backfill_machine.peering_state->earliest_backfill()) {
+    progress_tracker->enqueue_push(obj);
+  }
+}
+
+void BackfillState::on_lost_delete_logged(
+  const hobject_t &obj,
+  const eversion_t &v)
+{
+  LOG_PREFIX(BackfillState::on_lost_delete_logged);
+  expected_lost_deletes.erase(obj);
+  if (obj > last_backfill_started) {
+    return;
+  }
+  const auto& peering_state = *backfill_machine.peering_state;
+  std::vector<pg_shard_t> peers;
+  for (const auto& bt : peering_state.get_backfill_targets()) {
+    if (obj > peering_state.get_peer_last_backfill(bt)) {
+      peers.push_back(bt);
+    }
+  }
+  if (!peers.empty()) {
+    // Not enqueue_drop(): the targets do not answer that, and older OSDs do
+    // not order it with the writes that follow. A client could create the
+    // object again before it is gone. It waits for the end of a push.
+    DEBUGDPP("deleting {} v {} from {}", *backfill_machine.pg, obj, v, peers);
+    enqueue_standalone_push(obj, v, peers);
+  }
 }
 
 std::ostream &operator<<(std::ostream &out, const BackfillState::PGFacade &pg) {

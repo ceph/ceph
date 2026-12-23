@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <set>
 #include <vector>
 
 #include <boost/statechart/custom_reaction.hpp>
@@ -346,6 +347,15 @@ public:
   /// Do not move last_backfill past obj before it has been pushed: a call of
   /// enqueue_standalone_push() follows
   void expect_standalone_push(const hobject_t &obj);
+  /// An unfound object is going to be deleted. A target ignores the log entry
+  /// (LOST_DELETE) if the object is beyond its last_backfill, and keeps the
+  /// copy that it may have. So do not move last_backfill past obj, not even
+  /// if Enqueuing comes to it meanwhile. Call this before the entry is sent,
+  /// and on_lost_delete_logged() once it is in the PG log.
+  void expect_lost_delete(const hobject_t &obj);
+  /// Delete obj from the targets that have ignored the entry, unless
+  /// Enqueuing still has to come to it, and does that itself
+  void on_lost_delete_logged(const hobject_t &obj, const eversion_t &v);
 
   /// Call this before the PG log is trimmed up to trim_to. Our list of the
   /// primary's objects is brought up to date with the entries of the log. This
@@ -406,6 +416,8 @@ private:
   /// may miss and that are not in the log any more. backfill_info.version is
   /// that of the last one.
   std::optional<std::vector<pg_log_entry_t>> changes_during_scan;
+  /// see expect_lost_delete(): those that Enqueuing had not come to by then
+  std::set<hobject_t> expected_lost_deletes;
   std::map<pg_shard_t, ReplicaBackfillInterval> peer_backfill_info;
   BackfillMachine backfill_machine;
   std::unique_ptr<ProgressTracker> progress_tracker;
