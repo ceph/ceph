@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <fmt/format.h>
+#include <seastar/core/when_all.hh>
 
 #include "crimson/common/coroutine.h"
 #include "crimson/common/exception.h"
@@ -216,18 +217,25 @@ RecoveryBackend::handle_backfill_remove(
   DEBUGDPP("m.ls={}", pg, m.ls);
   assert(m.get_type() == MSG_OSD_PG_BACKFILL_REMOVE);
 
-  ObjectStore::Transaction t;
+  std::vector<seastar::future<>> commits;
   for ([[maybe_unused]] const auto& [soid, ver] : m.ls) {
     // TODO: the reserved space management. PG::try_reserve_recovery_space().
-    co_await interruptor::async([this, soid=soid, &t] {
+    // Submit each removal before the snap mapper reads for the next one: its
+    // cache has changed, and an interval change writes that to the store.
+    auto [committed] = co_await interruptor::async([FNAME, this, soid=soid] {
+      ceph::os::Transaction t;
       pg.remove_maybe_snapmapped_object(t, soid);
+      DEBUGDPP("submitting transaction for {}", pg, soid);
+      return std::make_tuple(
+	crimson::os::with_store_do_transaction(
+	  shard_services.get_store(pg.get_store_index()),
+	  pg.get_collection_ref(), std::move(t)));
     });
+    commits.push_back(std::move(committed));
   }
-  DEBUGDPP("submitting transaction", pg);
   co_await interruptor::make_interruptible(
-    crimson::os::with_store_do_transaction(
-      shard_services.get_store(pg.get_store_index()),
-      pg.get_collection_ref(), std::move(t)).or_terminate());
+    seastar::when_all_succeed(
+      commits.begin(), commits.end()).or_terminate());
 }
 
 RecoveryBackend::interruptible_future<PrimaryBackfillInterval>
