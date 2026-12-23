@@ -1344,13 +1344,13 @@ SeaStore::Shard::get_coll_bits(CollectionRef ch, Transaction &t) const
 }
 
 col_obj_ranges_t
-SeaStore::get_objs_range(CollectionRef ch, unsigned bits)
+SeaStore::get_objs_range(const coll_t &cid, unsigned bits)
 {
   col_obj_ranges_t obj_ranges;
   spg_t pgid;
   constexpr uint32_t MAX_HASH = std::numeric_limits<uint32_t>::max();
   const std::string_view MAX_NSPACE = "\xff";
-  if (ch->get_cid().is_pg(&pgid)) {
+  if (cid.is_pg(&pgid)) {
     obj_ranges.obj_begin.shard_id = pgid.shard;
     obj_ranges.temp_begin = obj_ranges.obj_begin;
 
@@ -1606,7 +1606,7 @@ SeaStore::Shard::list_objects(CollectionRef ch,
 		  ghobject_t::get_max()));
           } else {
 	    DEBUGT("bits={} ...", t, *bits);
-            auto filter = SeaStore::get_objs_range(ch, *bits);
+            auto filter = SeaStore::get_objs_range(ch->get_cid(), *bits);
 	    using list_iertr = OnodeManager::list_onodes_iertr;
 	    using repeat_ret = list_iertr::future<seastar::stop_iteration>;
             return trans_intr::repeat(
@@ -3070,6 +3070,44 @@ SeaStore::Shard::_migrate_onode(
 }
 
 SeaStore::Shard::tm_ret
+SeaStore::Shard::_move_onode(
+  Transaction &t,
+  coll_t src_cid,
+  OnodeRef &onode,
+  OnodeRef &d_onode)
+{
+  LOG_PREFIX(SeaStoreS::_move_onode);
+  // The logical addresses of an object do not depend on its collection, so its
+  // data and omap can stay where they are, unlike in a rename.
+  onode_layout_t layout = onode->get_layout();
+  DEBUGT("src_cid={} onode hobj={} need_cow={}",
+         t, src_cid, onode->get_hobj(), layout.need_cow);
+  ceph_assert(d_onode->get_layout().object_data.get().is_null());
+
+  auto object_data = layout.object_data.get();
+  auto omap_root = layout.omap_root.get(LADDR_HINT_NULL);
+  auto xattr_root = layout.xattr_root.get(LADDR_HINT_NULL);
+  d_onode->update_onode_size(t, layout.size);
+  d_onode->update_object_data(t, object_data);
+  d_onode->update_omap_root(t, omap_root);
+  d_onode->update_xattr_root(t, xattr_root);
+  if (layout.oi_size > 0) {
+    auto oi_bl = ceph::bufferlist::static_from_mem(
+      &layout.oi[0], (uint32_t)layout.oi_size);
+    d_onode->update_object_info(t, oi_bl);
+  }
+  if (layout.ss_size > 0) {
+    auto ss_bl = ceph::bufferlist::static_from_mem(
+      &layout.ss[0], (uint32_t)layout.ss_size);
+    d_onode->update_snapset(t, ss_bl);
+  }
+  if (layout.need_cow) {
+    d_onode->set_need_cow(t);
+  }
+  co_await onode_manager->erase_onode(t, src_cid, onode);
+}
+
+SeaStore::Shard::tm_ret
 SeaStore::Shard::_remove(
   internal_context_t &ctx,
   const coll_t &cid,
@@ -3486,6 +3524,67 @@ SeaStore::Shard::_rmattrs(
     onode);
 }
 
+SeaStore::Shard::onode_move_t
+SeaStore::Shard::make_split_move(
+  const coll_t &cid,
+  int bits,
+  int rem,
+  const coll_t &dest_cid)
+{
+  // The new PG has a part of the hash range of the one that splits, so its
+  // objects are next to each other in the onode tree.
+  spg_t pgid;
+  const bool is_pg = dest_cid.is_pg(&pgid);
+  ceph_assert(is_pg);
+  pgid.pgid.set_ps(rem);
+  const auto ranges = SeaStore::get_objs_range(coll_t{pgid}, bits);
+  return onode_move_t{
+    cid, dest_cid,
+    {{ranges.temp_begin, ranges.temp_end}, {ranges.obj_begin, ranges.obj_end}}};
+}
+
+SeaStore::Shard::onode_move_t
+SeaStore::Shard::make_merge_move(
+  const coll_t &cid,
+  const coll_t &dest_cid)
+{
+  return onode_move_t{
+    cid, dest_cid, {{ghobject_t(), ghobject_t::get_max()}}};
+}
+
+SeaStore::Shard::tm_iertr::future<std::size_t>
+SeaStore::Shard::_move_onodes(
+  Transaction &t,
+  const onode_move_t &move)
+{
+  std::size_t moved = 0;
+  for (const auto &[begin, end] : move.ranges) {
+    auto next = begin;
+    while (next < end) {
+      auto [objects, cursor] = co_await onode_manager->list_onodes(
+        t, move.cid, next, end, 4096);
+      for (auto &oid : objects) {
+        auto onode = co_await onode_manager->get_onode(t, move.cid, oid
+        ).handle_error_interruptible(
+          tm_iertr::pass_further{},
+          crimson::ct_error::assert_all(
+            "Invalid error in SeaStoreS::_move_onodes: onode listed but "
+            "not found"));
+        auto d_onode = co_await onode_manager->get_or_create_onode(
+          t, move.dest_cid, oid
+        ).handle_error_interruptible(
+          tm_iertr::pass_further{},
+          crimson::ct_error::assert_all(
+            "Invalid error in SeaStoreS::_move_onodes: create dest onode"));
+        co_await _move_onode(t, move.cid, onode, d_onode);
+        ++moved;
+      }
+      next = cursor;
+    }
+  }
+  co_return moved;
+}
+
 SeaStore::Shard::tm_ret
 SeaStore::Shard::_split_collection(
   internal_context_t &ctx,
@@ -3505,32 +3604,8 @@ SeaStore::Shard::_split_collection(
       "Invalid error in SeaStoreS::_split_collection reading collection node"));
   ceph_assert(coll_node->contains(dest_cid));
 
-  uint64_t moved = 0;
-  ghobject_t next;
-  do {
-    auto [objects, cursor] = co_await onode_manager->list_onodes(
-      *ctx.transaction, cid, next, ghobject_t::get_max(), 4096);
-    for (auto &oid : objects) {
-      if (!oid.match(bits, rem)) {
-        continue;
-      }
-      auto onode = co_await onode_manager->get_onode(*ctx.transaction, cid, oid
-      ).handle_error_interruptible(
-        tm_iertr::pass_further{},
-        crimson::ct_error::assert_all(
-          "Invalid error in SeaStoreS::_split_collection: onode listed but "
-          "not found"));
-      auto d_onode = co_await onode_manager->get_or_create_onode(
-        *ctx.transaction, dest_cid, oid
-      ).handle_error_interruptible(
-        tm_iertr::pass_further{},
-        crimson::ct_error::assert_all(
-          "Invalid error in SeaStoreS::_split_collection: create dest onode"));
-      co_await _migrate_onode(ctx, cid, onode, d_onode);
-      ++moved;
-    }
-    next = cursor;
-  } while (next != ghobject_t::get_max());
+  const auto move = make_split_move(cid, bits, rem, dest_cid);
+  const auto moved = co_await _move_onodes(*ctx.transaction, move);
   DEBUGT("split {} -> {} bits={} rem={} moved {} onodes",
          *ctx.transaction, cid, dest_cid, bits, rem, moved);
 
@@ -3575,29 +3650,8 @@ SeaStore::Shard::_merge_collection(
   ceph_assert(coll_node->contains(cid));
   ceph_assert(coll_node->contains(dest_cid));
 
-  uint64_t moved = 0;
-  ghobject_t next;
-  do {
-    auto [objects, cursor] = co_await onode_manager->list_onodes(
-      *ctx.transaction, cid, next, ghobject_t::get_max(), 4096);
-    for (auto &oid : objects) {
-      auto onode = co_await onode_manager->get_onode(*ctx.transaction, cid, oid
-      ).handle_error_interruptible(
-        tm_iertr::pass_further{},
-        crimson::ct_error::assert_all(
-          "Invalid error in SeaStoreS::_merge_collection: onode listed but "
-          "not found"));
-      auto d_onode = co_await onode_manager->get_or_create_onode(
-        *ctx.transaction, dest_cid, oid
-      ).handle_error_interruptible(
-        tm_iertr::pass_further{},
-        crimson::ct_error::assert_all(
-          "Invalid error in SeaStoreS::_merge_collection: create dest onode"));
-      co_await _migrate_onode(ctx, cid, onode, d_onode);
-      ++moved;
-    }
-    next = cursor;
-  } while (next != ghobject_t::get_max());
+  const auto move = make_merge_move(cid, dest_cid);
+  const auto moved = co_await _move_onodes(*ctx.transaction, move);
   DEBUGT("merge {} -> {} bits={} moved {} onodes",
          *ctx.transaction, cid, dest_cid, bits, moved);
 

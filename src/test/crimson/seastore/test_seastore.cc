@@ -1,6 +1,9 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <limits>
+#include <set>
+#include <span>
 #include <string>
 #include <iostream>
 #include <sstream>
@@ -61,6 +64,14 @@ ghobject_t make_temp_oid(int i) {
 ghobject_t make_gen_oid(const ghobject_t &oid, gen_t gen) {
   auto ret = oid;
   ret.generation = gen;
+  return ret;
+}
+
+// an object of a pool with several PGs, the hashes are spread out
+ghobject_t make_hashed_oid(int64_t pool, int i) {
+  auto ret = make_oid(i);
+  ret.hobj.pool = pool;
+  ret.hobj.set_hash(static_cast<uint32_t>(i) * 2654435761u);
   return ret;
 }
 
@@ -179,6 +190,50 @@ struct seastore_test_t :
     }
   }
 
+  static coll_t make_coll(int64_t pool, unsigned ps) {
+    return coll_t{spg_t{pg_t{ps, static_cast<uint64_t>(pool)}}};
+  }
+
+  CollectionRef create_collection(const coll_t &cid, int bits) {
+    auto ret = sharded_seastore->create_new_collection(cid).get();
+    CTransaction t;
+    t.create_collection(cid, bits);
+    do_transaction(std::move(t));
+    return ret;
+  }
+
+  void touch_all(const coll_t &cid, const std::set<ghobject_t> &oids) {
+    CTransaction t;
+    for (const auto &oid : oids) {
+      t.touch(cid, oid);
+      if (t.get_num_ops() == 64) {
+        do_transaction(std::move(t));
+        t = CTransaction{};
+      }
+    }
+    do_transaction(std::move(t));
+  }
+
+  std::set<ghobject_t> list_all(const CollectionRef &c) {
+    const auto [objects, next] = sharded_seastore->list_objects(
+      c, ghobject_t(), ghobject_t::get_max(),
+      std::numeric_limits<int32_t>::max()).get();
+    EXPECT_EQ(next, ghobject_t::get_max());
+    return std::set<ghobject_t>(objects.begin(), objects.end());
+  }
+
+  // those of the given objects whose hash is in a PG
+  static std::set<ghobject_t> select_objects(
+    const std::set<ghobject_t> &oids, int bits, unsigned ps) {
+    std::set<ghobject_t> ret;
+    for (const auto &oid : oids) {
+      if (oid.match(bits, ps)) {
+        ret.insert(oid);
+      }
+    }
+    return ret;
+  }
+
   bool object_exists(const ghobject_t &oid) {
     return sharded_seastore->exists(coll, oid).unsafe_get();
   }
@@ -188,6 +243,7 @@ struct seastore_test_t :
     uint64_t direct = 0;
     uint64_t indirect = 0;
     uint64_t reserved = 0;
+    std::vector<laddr_t> addresses;
 
     uint64_t total() const {
       return direct + indirect + reserved;
@@ -201,6 +257,7 @@ struct seastore_test_t :
     auto mapping = co_await tm.lower_bound_pin(t, L_ADDR_MIN);
     while (!mapping.is_end()) {
       if (mapping.get_key().is_object_address()) {
+        counts.addresses.push_back(mapping.get_key());
         if (mapping.is_indirect()) {
           ++counts.indirect;
         } else if (mapping.is_zero_reserved()) {
@@ -1077,9 +1134,9 @@ struct seastore_test_t :
       case type_t::TEMP:
 	return make_temp_oid(index);
       case type_t::TEMP_END:
-	return seastore.get_objs_range(coll, 0).temp_end;
+	return seastore.get_objs_range(coll->get_cid(), 0).temp_end;
       case type_t::NORMAL_BEGIN:
-	return seastore.get_objs_range(coll, 0).obj_begin;
+	return seastore.get_objs_range(coll->get_cid(), 0).obj_begin;
       case type_t::NORMAL:
 	return make_oid(index);
       default:
@@ -1306,8 +1363,7 @@ TEST_P(seastore_test_t, collection_split_with_omap)
     }
 
     auto src_obj = object_state_t{test_coll, src_coll, make_oid(0)};
-    // No write -- isolates the metadata-region move from the data-region
-    // move that collection_split_with_clone already covers.
+    // No write: collection_split_with_clone covers an object with data.
     src_obj.touch(*sharded_seastore);
     for (int i = 0; i < 10; i++) {
       bufferlist bl;
@@ -1333,6 +1389,141 @@ TEST_P(seastore_test_t, collection_split_with_omap)
       ASSERT_NE(it, kvs.end()) << "missing omap key " << k;
       EXPECT_EQ(it->second, v) << "wrong value for omap key " << k;
     }
+  });
+}
+
+// The new PG has the objects at the same addresses, so that a split does not
+// change the mapping of each extent.
+TEST_P(seastore_test_t, collection_split_keeps_addresses)
+{
+  run_async([this] {
+    coll_t test_coll{spg_t{pg_t{1, 0}}};
+    coll_t test_coll2{spg_t{pg_t{17, 0}}};
+    auto src_coll = sharded_seastore->create_new_collection(test_coll).get();
+    auto dst_coll = sharded_seastore->create_new_collection(test_coll2).get();
+    {
+      CTransaction t;
+      t.create_collection(test_coll, 0);
+      t.create_collection(test_coll2, 0);
+      do_transaction(std::move(t));
+    }
+
+    const auto empty = get_lba_counts();
+    auto src_obj = object_state_t{test_coll, src_coll, make_oid(0)};
+    src_obj.write(*sharded_seastore, 0, 0x10000, 'a');
+    src_obj.write(*sharded_seastore, 0x4000, 0x1000, 'b');
+    // one that fits into the onode, and one that does not
+    auto oi = to_bl(std::string(200, 'o'));
+    auto ss = to_bl(std::string(1000, 's'));
+    src_obj.set_attr(*sharded_seastore, OI_ATTR, oi);
+    src_obj.set_attr(*sharded_seastore, SS_ATTR, ss);
+    {
+      CTransaction t;
+      std::map<string, bufferlist> kvs;
+      for (int i = 0; i < 200; ++i) {
+        kvs[fmt::format("key{:03}", i)] = to_bl(std::string(1024, 'v'));
+      }
+      src_obj.set_omaps(t, kvs);
+      do_transaction(std::move(t));
+    }
+    // the clone and the object share their data
+    src_obj.clone(*sharded_seastore, 10);
+
+    const auto before = get_lba_counts();
+    ASSERT_GT(before.total(), empty.total());
+    {
+      CTransaction t;
+      t.split_collection(test_coll, 0, 0, test_coll2);
+      do_transaction(std::move(t));
+    }
+    EXPECT_TRUE(get_lba_counts().addresses == before.addresses);
+    EXPECT_FALSE(sharded_seastore->exists(
+      src_coll, src_obj.oid).unsafe_get());
+
+    auto dst_obj = object_state_t{test_coll2, dst_coll, src_obj.oid};
+    dst_obj.contents = src_obj.contents;
+    dst_obj.omap = src_obj.omap;
+    dst_obj.clone_contents = src_obj.clone_contents;
+    auto check = [&] {
+      dst_obj.check_size(*sharded_seastore);
+      dst_obj.read(*sharded_seastore, 0, 0x10000);
+      EXPECT_EQ(dst_obj.get_attr(*sharded_seastore, OI_ATTR), oi);
+      EXPECT_EQ(dst_obj.get_attr(*sharded_seastore, SS_ATTR), ss);
+      EXPECT_EQ(
+        dst_obj.get_omaps(*sharded_seastore, std::string()), dst_obj.omap);
+    };
+    check();
+    // the write has to leave the data of the clone alone
+    dst_obj.write(*sharded_seastore, 0, 0x2000, 'c');
+    dst_obj.set_omap(*sharded_seastore, "key_new", to_bl("new"));
+    check();
+    dst_obj.get_clone(10).read(*sharded_seastore, 0, 0x10000);
+
+    // free all of it
+    dst_obj.get_clone(10).remove(*sharded_seastore);
+    dst_obj.remove(*sharded_seastore);
+    EXPECT_EQ(get_lba_counts().total(), empty.total());
+  });
+}
+
+// One transaction splits a PG into three more, which do not all have the same
+// number of bits, and merges them again.
+TEST_P(seastore_test_t, collection_split_into_several)
+{
+  run_async([this] {
+    constexpr int64_t POOL = 7;
+    std::set<ghobject_t> oids;
+    for (int i = 0; i < 300; ++i) {
+      const auto oid = make_hashed_oid(POOL, i);
+      oids.insert(oid);
+      if (i % 10 == 0) {
+        auto clone = oid;
+        clone.hobj.snap = 4;
+        oids.insert(clone);
+        oids.insert(make_gen_oid(oid, 5));
+        auto temp = oid;
+        temp.hobj.pool = hobject_t::get_temp_pool(POOL);
+        oids.insert(temp);
+      }
+    }
+    const auto parent = create_collection(make_coll(POOL, 0), 0);
+    touch_all(parent->get_cid(), oids);
+    ASSERT_EQ(list_all(parent), oids);
+
+    // {number of bits, ps} for a pg_num of 5
+    const std::vector<std::pair<int, unsigned>> pgs{
+      {3, 0}, {2, 1}, {2, 2}, {2, 3}, {3, 4}};
+    std::vector<CollectionRef> colls{parent};
+    {
+      CTransaction t;
+      for (auto [bits, ps] : std::span(pgs).subspan(1)) {
+        const auto cid = make_coll(POOL, ps);
+        colls.push_back(sharded_seastore->create_new_collection(cid).get());
+        t.create_collection(cid, bits);
+        t.split_collection(parent->get_cid(), bits, ps, cid);
+      }
+      do_transaction(std::move(t));
+    }
+    for (size_t i = 0; i < pgs.size(); ++i) {
+      const auto [bits, ps] = pgs[i];
+      const auto expected = select_objects(oids, bits, ps);
+      EXPECT_FALSE(expected.empty());
+      EXPECT_EQ(list_all(colls[i]), expected);
+      if (i > 0) {
+        for (const auto &oid : expected) {
+          EXPECT_FALSE(sharded_seastore->exists(parent, oid).unsafe_get());
+        }
+      }
+    }
+
+    {
+      CTransaction t;
+      for (size_t i = 1; i < colls.size(); ++i) {
+        t.merge_collection(colls[i]->get_cid(), parent->get_cid(), 0);
+      }
+      do_transaction(std::move(t));
+    }
+    EXPECT_EQ(list_all(parent), oids);
   });
 }
 
@@ -2110,6 +2301,55 @@ TEST_P(seastore_test_t, omap_iterate_conflict)
     }
     // or this test has shown nothing
     EXPECT_GT(num_dropped, 0);
+  });
+}
+
+// A listing that hits a conflict starts again. What it has found before that
+// must not stay in the result, nor count towards the limit.
+TEST_P(seastore_test_t, list_objects_conflict)
+{
+  run_async([this] {
+    // The temporary objects are listed first. The others fill many leaves, so
+    // that a write can run after that and before the end.
+    std::set<ghobject_t> objs;
+    for (int i = 0; i < 8; ++i) {
+      objs.insert(make_temp_oid(i));
+    }
+    for (int i = 0; i < 400; ++i) {
+      objs.insert(make_oid(i));
+    }
+    touch_all(coll_name, objs);
+    const std::vector<ghobject_t> expected(objs.begin(), objs.end());
+
+    uint64_t num_conflicts = 0;
+    for (int round = 0; round < 30; ++round) {
+      // the nodes are then read from the device, one after the other
+      clean_and_restart();
+      coll = sharded_seastore->open_collection(coll_name).get();
+      ASSERT_TRUE(coll);
+      // the statistics from here on
+      (void)seastore_shard().get_io_stats(false, 0);
+
+      auto listing = sharded_seastore->list_objects(
+        coll, ghobject_t(), ghobject_t::get_max(), expected.size());
+      // change the first leaf, a little later in each round
+      for (int i = 0; i < round; ++i) {
+        seastar::yield().get();
+      }
+      bufferlist value = to_bl(std::string(8, 'a' + round % 26));
+      CTransaction t;
+      t.setattr(coll_name, make_temp_oid(0), SS_ATTR, value);
+      do_transaction(std::move(t));
+      const auto [listed, next] = std::move(listing).get();
+
+      const auto stats = seastore_shard().get_io_stats(false, 0);
+      num_conflicts += stats.repeat_read_num - stats.read_num;
+      EXPECT_EQ(listed.size(), expected.size()) << "round " << round;
+      EXPECT_TRUE(listed == expected) << "round " << round;
+      EXPECT_EQ(next, ghobject_t::get_max()) << "round " << round;
+    }
+    // or this test has shown nothing
+    EXPECT_GT(num_conflicts, 0u);
   });
 }
 
