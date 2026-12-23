@@ -1257,7 +1257,6 @@ TransactionManager::move_region(
         src = co_await resolve_cursor_to_mapping(t, std::move(ret.src));
         dst = co_await resolve_cursor_to_mapping(t, std::move(ret.dest));
       } else {
-        using namespace crimson::os::seastore::omap_manager;
         auto this_dst_key = calc_dst_key();
         switch (src.get_extent_type()) {
         case extent_types_t::OBJECT_DATA_BLOCK:
@@ -1271,26 +1270,8 @@ TransactionManager::move_region(
             src = co_await src.refresh();
           }
           break;
-        case extent_types_t::OMAP_LEAF:
-          {
-            auto maybe_indirect_extent = co_await read_pin<OMapLeafNode>(
-              t, src);
-            co_await alloc_and_copy_non_data_extent<OMapLeafNode>(
-              t, this_dst_key, src.get_length(),
-              *maybe_indirect_extent.extent);
-          }
-          break;
-        case extent_types_t::OMAP_INNER:
-          {
-            auto maybe_indirect_extent = co_await read_pin<OMapInnerNode>(
-              t, src);
-            co_await alloc_and_copy_non_data_extent<OMapInnerNode>(
-              t, this_dst_key, src.get_length(),
-              *maybe_indirect_extent.extent);
-          }
-          break;
         default:
-          ceph_abort("unexpected extent type");
+          ceph_abort("only object data has indirect mappings");
           break;
         }
         auto cursor = co_await lba_manager->update_mapping_refcount(
