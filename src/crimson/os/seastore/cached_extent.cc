@@ -176,6 +176,7 @@ std::ostream &CachedExtent::print(std::ostream &out) const {
       << ", state=" << state
       << ", pin_state=" << pin_state
       << ", last_committed_crc=" << last_committed_crc
+      << (is_unreadable() ? ", UNREADABLE" : is_damaged() ? ", DAMAGED" : "")
       << ", refcount=" << use_count()
       << ", user_hint=" << user_hint
       << ", write_policy=" << write_policy

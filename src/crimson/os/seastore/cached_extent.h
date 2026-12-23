@@ -670,6 +670,17 @@ public:
     return io_wait.has_value();
   }
 
+  /// Returns true if the content is not what was written. No user may get it.
+  /// Only data extents can be damaged, see Cache::finish_load().
+  bool is_damaged() const {
+    return damage != damage_t::NONE;
+  }
+
+  /// Returns true if the device could not read the content
+  bool is_unreadable() const {
+    return damage == damage_t::UNREADABLE;
+  }
+
   /// Return journal location of oldest relevant delta, only valid while DIRTY
   auto get_dirty_from() const {
     ceph_assert(is_stable_dirty());
@@ -988,6 +999,14 @@ private:
   };
 
   std::optional<io_wait_t> io_wait;
+
+  /// If set, last_committed_crc is the checksum that the content should have
+  enum class damage_t : uint8_t {
+    NONE,
+    BAD_CHECKSUM, /// the device returned something else
+    UNREADABLE    /// the device returned an error
+  };
+  damage_t damage = damage_t::NONE;
 
   void set_io_wait(extent_state_t new_state, bool stable_view) {
     ceph_assert(!io_wait);

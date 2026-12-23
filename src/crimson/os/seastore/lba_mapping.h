@@ -15,6 +15,7 @@ class tm_single_device_test_t;
 class tm_multi_device_test_t;
 class tm_multi_tier_device_test_t;
 class tm_random_block_device_test_t;
+struct object_data_handler_test_t;
 
 namespace crimson::os::seastore {
 
@@ -232,6 +233,7 @@ private:
   friend class ::tm_multi_device_test_t;
   friend class ::tm_multi_tier_device_test_t;
   friend class ::tm_random_block_device_test_t;
+  friend struct ::object_data_handler_test_t;
   friend std::ostream &operator<<(std::ostream&, const LBAMapping&);
 
   paddr_t get_val() const {

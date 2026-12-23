@@ -263,6 +263,7 @@ SegmentManager::read_ertr::future<> EphemeralSegmentManager::read(
   }
 
   out.copy_in(0, len, buffer + get_offset(addr));
+  maybe_misread(get_offset(addr), out);
 
   bufferlist bl;
   bl.push_back(out);
@@ -275,8 +276,33 @@ SegmentManager::read_ertr::future<> EphemeralSegmentManager::read(
     len,
     bl.begin().crc32c(len, 1));
 
+  return finish_read(get_offset(addr), len);
+}
+
+void EphemeralSegmentManager::maybe_misread(
+  size_t offset,
+  ceph::bufferptr &out)
+{
+  if (misreads > 0 &&
+      misread_offset >= offset && misread_offset < offset + out.length()) {
+    out.c_str()[misread_offset - offset] ^= 1;
+    --misreads;
+  }
+}
+
+SegmentManager::read_ertr::future<> EphemeralSegmentManager::finish_read(
+  size_t offset,
+  size_t len)
+{
+  const bool unreadable = unreadable_offset &&
+    *unreadable_offset >= offset && *unreadable_offset < offset + len;
   return read_ertr::now().safe_then([] {
     return seastar::yield();
+  }).safe_then([unreadable]() -> read_ertr::future<> {
+    if (unreadable) {
+      return crimson::ct_error::input_output_error::make();
+    }
+    return read_ertr::now();
   });
 }
 
@@ -307,6 +333,7 @@ SegmentManager::read_ertr::future<> EphemeralSegmentManager::readv(
   auto offset = get_offset(addr);
   for (auto &ptr : ptrs) {
     ptr.copy_in(0, ptr.length(), buffer + offset);
+    maybe_misread(offset, ptr);
     offset += ptr.length();
   }
 
@@ -318,9 +345,7 @@ SegmentManager::read_ertr::future<> EphemeralSegmentManager::readv(
     get_offset(addr),
     len);
 
-  return read_ertr::now().safe_then([] {
-    return seastar::yield();
-  });
+  return finish_read(get_offset(addr), len);
 }
 
 }

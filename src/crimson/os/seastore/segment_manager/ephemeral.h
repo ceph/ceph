@@ -86,6 +86,16 @@ class EphemeralSegmentManager final : public SegmentManager {
 
   char *buffer = nullptr;
 
+  // set by tests
+  std::optional<size_t> unreadable_offset;
+
+  // returns EIO if the range has the unreadable byte
+  read_ertr::future<> finish_read(size_t offset, size_t len);
+
+  size_t misread_offset = 0;
+  unsigned misreads = 0;
+  void maybe_misread(size_t offset, ceph::bufferptr &out);
+
   Segment::close_ertr::future<> segment_close(segment_id_t id);
 
 public:
@@ -163,6 +173,19 @@ public:
     paddr_t addr,
     ceph::bufferlist bl,
     bool ignore_check=false);
+
+  // reads of this byte fail from now on
+  void set_unreadable(paddr_t addr) {
+    unreadable_offset = get_offset(addr);
+  }
+  void clear_unreadable() {
+    unreadable_offset.reset();
+  }
+  // the next reads of this byte, as many as times, return a wrong value
+  void set_misread(paddr_t addr, unsigned times) {
+    misread_offset = get_offset(addr);
+    misreads = times;
+  }
 };
 
 }

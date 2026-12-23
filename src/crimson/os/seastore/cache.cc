@@ -1303,19 +1303,134 @@ void Cache::on_transaction_destruct(Transaction& t)
   }
 }
 
-void Cache::check_full_extent_integrity(
-  uint32_t ref_crc, uint32_t pin_crc)
+bool Cache::has_leaf_checksum(
+  const CachedExtent &extent, uint32_t pin_crc) const
 {
-  LOG_PREFIX(Cache::check_full_extent_integrity);;
-  DEBUG("checksum in the lba tree: 0x{:x}, actual checksum: 0x{:x}",
-    pin_crc,
-    ref_crc);
-  if (unlikely(pin_crc != ref_crc)) {
-    ERROR("extent checksum inconsistent, recorded: 0x{:x}, actual: 0x{:x}",
-      pin_crc,
-      ref_crc);
-      ceph_abort_msg("extent checksum inconsistent");
+  if (pin_crc == CRC_NULL || !epm.get_checksum_needed(extent.get_paddr())) {
+    return false;
   }
+  // a RANDOM_BLOCK data extent that delta-based overwrite may have
+  // mutated in place has a stale LBA-leaf crc: its content and its
+  // leaf crc are updated through separate, non-atomic paths, so a
+  // cold read can see the new content against the old leaf crc.
+  // such extents are verified via the delta chain instead (see
+  // replay_delta()), so skip the leaf-crc check for them.
+  const bool inplace_delta_overwrite =
+    delta_based_overwrite_enabled &&
+    extent.get_paddr().is_absolute_random_block() &&
+    can_inplace_rewrite(extent.get_type());
+  return !inplace_delta_overwrite;
+}
+
+seastar::future<> Cache::finish_load(
+  CachedExtentRef extent_ref, bool readable, uint32_t pin_crc)
+{
+  LOG_PREFIX(Cache::finish_load);
+  auto &extent = *extent_ref;
+  if (!extent.is_valid()) {
+    DEBUG("done (invalidated) -- {}", extent);
+    co_return;
+  }
+  if (extent.is_damaged()) {
+    DEBUG("done (damaged before) -- {}", extent);
+    co_return;
+  }
+  auto damaged = CachedExtent::damage_t::NONE;
+  if (!readable) {
+    ERROR("the device cannot read the extent -- {}", extent);
+    damaged = CachedExtent::damage_t::UNREADABLE;
+  } else if (!extent.is_fully_loaded()) {
+    extent.last_committed_crc = CRC_NULL;
+    DEBUG("done (partial) -- {}", extent);
+  } else {
+    auto crc = epm.get_checksum_needed(extent.get_paddr())
+      ? extent.calc_crc32c() : CRC_NULL;
+    if (has_leaf_checksum(extent, pin_crc) && unlikely(crc != pin_crc)) {
+      ERROR("extent checksum inconsistent, recorded: 0x{:x}, actual: 0x{:x}"
+            " -- {}", pin_crc, crc, extent);
+      // The device may be good and only this read wrong. An overwrite of a part
+      // of the extent would make the damage permanent, so read it again, like
+      // BlueStore does (bluestore_retry_disk_reads).
+      auto ptr = create_extent_ptr_rand(extent.get_length());
+      const bool good = co_await read_and_verify(
+	extent.get_paddr(), ptr, pin_crc);
+      if (!extent.is_valid()) {
+	DEBUG("done (invalidated) -- {}", extent);
+	co_return;
+      }
+      if (good) {
+	ptr.copy_out(0, extent.get_length(), extent.get_bptr().c_str());
+	crc = pin_crc;
+      } else {
+	damaged = CachedExtent::damage_t::BAD_CHECKSUM;
+      }
+    }
+    extent.last_committed_crc = crc;
+    // on_clean_read() may change the content, call after calc_crc32c()
+    extent.on_clean_read();
+    DEBUG("done -- {}", extent);
+  }
+  if (likely(damaged == CachedExtent::damage_t::NONE)) {
+    co_return;
+  }
+  if (!is_data_type(extent.get_type())) {
+    ceph_abort_msg("damaged metadata extent");
+  }
+  extent.damage = damaged;
+  extent.last_committed_crc = pin_crc;
+  // Whoever uses the extent now has a reference and sees the damage. After
+  // that it is gone, so the next read asks the device again.
+  pinboard->remove(extent);
+}
+
+seastar::future<bool> Cache::read_and_verify(
+  paddr_t paddr, ceph::bufferptr ptr, uint32_t crc)
+{
+  LOG_PREFIX(Cache::read_and_verify);
+  const auto length = ptr.length();
+  const bool readable = co_await epm.read(paddr, length, ptr
+  ).safe_then([] {
+    return seastar::make_ready_future<bool>(true);
+  }).handle_error(
+    crimson::ct_error::input_output_error::handle([] {
+      return seastar::make_ready_future<bool>(false);
+    }),
+    crimson::ct_error::assert_all(
+      "Cache::read_and_verify: invalid error"
+    )
+  );
+  const auto actual = ceph_crc32c(
+    1, reinterpret_cast<const unsigned char *>(ptr.c_str()), length);
+  if (readable && actual == crc) {
+    co_return true;
+  }
+  WARN("{}~0x{:x} is bad, readable: {}, recorded: 0x{:x}, actual: 0x{:x}",
+       paddr, length, readable, crc, actual);
+  co_return false;
+}
+
+seastar::future<> Cache::find_unreadable(
+  std::vector<batched_read_t> reads,
+  std::set<CachedExtent*> &unreadable)
+{
+  if (reads.size() == 1) {
+    unreadable.insert(reads.front().extent);
+    co_return;
+  }
+  // at the same time, each of them may take long to time out
+  co_await seastar::parallel_for_each(reads, [this, &unreadable](auto &read) {
+    return epm.read(read.addr, read.ptr.length(), read.ptr
+    ).handle_error(
+      crimson::ct_error::input_output_error::handle(
+	[&unreadable, extent=read.extent] {
+	unreadable.insert(extent);
+	return seastar::now();
+      }),
+      crimson::ct_error::assert_all(
+	"Cache::find_unreadable: invalid error"
+      )
+    );
+  });
 }
 
 CachedExtentRef Cache::alloc_remapped_extent_by_type(
@@ -1505,6 +1620,7 @@ CachedExtentRef Cache::duplicate_for_write(
   LOG_PREFIX(Cache::duplicate_for_write);
   ceph_assert(i->is_valid());
   assert(i->is_fully_loaded());
+  assert(!i->is_damaged());
 
 #ifndef NDEBUG
   if (i->is_logical()) {
@@ -2679,6 +2795,12 @@ Cache::replay_delta(
 	assert(delta.pversion > 0);
 	return replay_delta_ertr::make_ready_future<std::pair<bool, CachedExtentRef>>(
 	  std::make_pair(false, nullptr));
+      }
+      if (extent->is_damaged()) {
+	ERROR("cannot replay extent delta at {} {} -- {}, extent={}",
+	      journal_seq, record_base, delta, *extent);
+	return replay_delta_ertr::future<std::pair<bool, CachedExtentRef>>(
+	  crimson::ct_error::input_output_error::make());
       }
 
       DEBUG("replay extent delta at {} {} ... -- {}, prv_extent={}",

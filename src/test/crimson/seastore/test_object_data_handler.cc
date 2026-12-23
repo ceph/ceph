@@ -280,6 +280,129 @@ struct object_data_handler_test_t:
     return submit_transaction(std::move(t));
   }
 
+  laddr_t get_laddr(objaddr_t offset) {
+    auto odata = head.onode->get_layout().object_data.get();
+    return (odata.get_reserved_data_base() + offset).checked_to_laddr();
+  }
+
+  // offset is the start of an extent
+  paddr_t get_paddr(objaddr_t offset) {
+    auto t = create_read_transaction();
+    auto pins = get_mappings(*t, offset, epm->get_block_size());
+    EXPECT_EQ(pins.size(), 1);
+    EXPECT_EQ(pins.front().get_key(), get_laddr(offset));
+    return pins.front().get_val();
+  }
+
+  // Damages a byte on the device, or repairs it if it is damaged
+  void flip_byte(paddr_t paddr) {
+    auto dev = devices->get_primary_device();
+    auto bptr = dev->read(paddr, dev->get_block_size()).unsafe_get();
+    bptr.c_str()[0] ^= 1;
+    if (paddr.is_absolute_segmented()) {
+      bufferlist bl;
+      bl.append(bptr);
+      static_cast<segment_manager::EphemeralSegmentManager*>(dev)
+	->segment_write(paddr, std::move(bl), true).unsafe_get();
+    } else {
+      static_cast<random_block_device::RBMDevice*>(dev)
+	->write(convert_paddr_to_abs_addr(paddr), bptr).unsafe_get();
+    }
+  }
+
+  segment_manager::EphemeralSegmentManager *get_segment_device() {
+    return static_cast<segment_manager::EphemeralSegmentManager*>(
+      devices->get_primary_device());
+  }
+
+  // Returns true if the read fails with EIO. The object data handler reads the
+  // extents in one batch.
+  seastar::future<bool> batch_is_eio(
+    Transaction &t, objaddr_t offset, extent_len_t len) {
+    return with_trans_intr(t, [this, offset, len](auto &t) {
+      return ObjectDataHandler(MAX_OBJECT_SIZE).read(
+	ObjectDataHandler::context_t{*tm, t, *head.onode}, offset, len);
+    }).safe_then([](auto) {
+      return seastar::make_ready_future<bool>(false);
+    }).handle_error(
+      crimson::ct_error::input_output_error::handle([] {
+	return seastar::make_ready_future<bool>(true);
+      }),
+      crimson::ct_error::assert_all("unexpected error")
+    );
+  }
+  bool batch_is_eio(objaddr_t offset, extent_len_t len) {
+    auto t = create_read_transaction();
+    return batch_is_eio(*t, offset, len).get();
+  }
+
+  // The same for an extent that is read alone, by its address
+  bool single_is_eio(objaddr_t offset, extent_len_t len) {
+    auto t = create_read_transaction();
+    return with_trans_intr(*t, [this, offset, len](auto &t) {
+      return tm->read_extent<ObjectDataBlock>(t, get_laddr(offset), len);
+    }).safe_then([](auto) {
+      return seastar::make_ready_future<bool>(false);
+    }).handle_error(
+      crimson::ct_error::input_output_error::handle([] {
+	return seastar::make_ready_future<bool>(true);
+      }),
+      crimson::ct_error::assert_all("unexpected error")
+    ).get();
+  }
+
+  // Returns true if a step of a transaction fails with EIO. The transaction must
+  // not be submitted then.
+  template <typename Func>
+  bool step_is_eio(Transaction &t, Func &&func) {
+    return with_trans_intr(t, std::forward<Func>(func)
+    ).safe_then([] {
+      return seastar::make_ready_future<bool>(false);
+    }).handle_error(
+      crimson::ct_error::input_output_error::handle([] {
+	return seastar::make_ready_future<bool>(true);
+      }),
+      crimson::ct_error::assert_all("unexpected error")
+    ).get();
+  }
+  bool write_is_eio(Transaction &t, objaddr_t offset, extent_len_t len) {
+    bufferlist bl;
+    bl.append_zero(len);
+    ObjectDataHandler objhandler(MAX_OBJECT_SIZE);
+    return step_is_eio(t, [&, this](auto &t) {
+      return objhandler.write(
+	ObjectDataHandler::context_t{*tm, t, *head.onode}, offset, bl);
+    });
+  }
+  bool clone_range_is_eio(
+    Transaction &t, objaddr_t offset, extent_len_t len, snapid_t snap) {
+    auto &src = get_object(snap);
+    ObjectDataHandler objhandler(MAX_OBJECT_SIZE);
+    return step_is_eio(t, [&, this](auto &t) {
+      return objhandler.clone_range(
+	ObjectDataHandler::context_t{*tm, t, *src.onode, &*head.onode},
+	offset, len, offset);
+    });
+  }
+
+  // Several transactions wait for the same extent, all of them must get EIO
+  void check_parallel_eio(objaddr_t offset, extent_len_t len) {
+    auto t1 = create_read_transaction();
+    auto t2 = create_read_transaction();
+    auto t3 = create_read_transaction();
+    auto [eio1, eio2, eio3] = seastar::when_all_succeed(
+      batch_is_eio(*t1, offset, len),
+      batch_is_eio(*t2, offset, len),
+      batch_is_eio(*t3, offset, len)).get();
+    EXPECT_TRUE(eio1);
+    EXPECT_TRUE(eio2);
+    EXPECT_TRUE(eio3);
+  }
+
+  bool is_full_check() const {
+    return std::get<1>(GetParam()) == integrity_check_t::FULL_CHECK;
+  }
+
   void truncate(Transaction &t, objaddr_t offset, snapid_t snap = CEPH_NOSNAP) {
     auto &obj = get_object(snap);
     if (obj.size > offset) {
@@ -1072,6 +1195,174 @@ TEST_P(object_data_handler_test_t, aggregate_read) {
     write(*t, 1024 * 1024, 2048, 'd');
     submit_transaction(std::move(t));
     read(0, 2048 * 1024);
+  });
+}
+
+TEST_P(object_data_handler_test_t, read_bad_checksum) {
+  run_async([this] {
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    // the cache is empty after a restart
+    restart();
+    const auto damaged = get_paddr(base) + (8 << 10);
+    flip_byte(damaged);
+
+    EXPECT_TRUE(batch_is_eio(base, len));
+    EXPECT_TRUE(single_is_eio(base, len));
+    check_parallel_eio(base, len);
+    // the checksum is that of the whole extent
+    EXPECT_EQ(batch_is_eio(base, 4 << 10), is_full_check());
+
+    // the damaged content did not stay in the cache
+    flip_byte(damaged);
+    EXPECT_FALSE(single_is_eio(base, len));
+    read(base, len);
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, read_device_error) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot fail
+    }
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    restart();
+    auto dev = static_cast<segment_manager::EphemeralSegmentManager*>(
+      devices->get_primary_device());
+    dev->set_unreadable(get_paddr(base) + (8 << 10));
+
+    EXPECT_TRUE(batch_is_eio(base, len));
+    EXPECT_TRUE(single_is_eio(base, len));
+    check_parallel_eio(base, len);
+    check_parallel_eio(base + (8 << 10), 4 << 10);
+
+    dev->clear_unreadable();
+    EXPECT_FALSE(single_is_eio(base, len));
+    read(base, len);
+    enable_max_extent_size();
+  });
+}
+
+TEST_P(object_data_handler_test_t, read_next_to_device_error) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot fail
+    }
+    enable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t piece = 8 << 10;
+    write(base, 2 * piece, 'a');
+    restart();
+    // both are read by one readv()
+    EXPECT_EQ(get_paddr(base + piece), get_paddr(base) + piece);
+    auto dev = static_cast<segment_manager::EphemeralSegmentManager*>(
+      devices->get_primary_device());
+    dev->set_unreadable(get_paddr(base));
+
+    // the second transaction waits for the read of the first one
+    auto t1 = create_read_transaction();
+    auto t2 = create_read_transaction();
+    auto [both, good] = seastar::when_all_succeed(
+      batch_is_eio(*t1, base, 2 * piece),
+      batch_is_eio(*t2, base + piece, piece)).get();
+    EXPECT_TRUE(both);
+    EXPECT_FALSE(good);
+    read(base + piece, piece);
+
+    // they keep the unreadable extent in the cache
+    t1.reset();
+    t2.reset();
+    dev->clear_unreadable();
+    read(base, 2 * piece);
+  });
+}
+
+TEST_P(object_data_handler_test_t, read_wrong_once) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot do that
+    }
+    disable_max_extent_size();
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 64 << 10;
+    write(base, len, 'a');
+    restart();
+    // the device is good, only one read of it is wrong
+    get_segment_device()->set_misread(get_paddr(base) + (8 << 10), 1);
+    EXPECT_FALSE(batch_is_eio(base, len));
+    read(base, len);
+
+    restart();
+    get_segment_device()->set_misread(get_paddr(base) + (8 << 10), 1);
+    EXPECT_FALSE(single_is_eio(base, len));
+    read(base, len);
+
+    restart();
+    get_segment_device()->set_misread(get_paddr(base) + (8 << 10), 2);
+    EXPECT_TRUE(batch_is_eio(base, len));
+    read(base, len);
+    enable_max_extent_size();
+  });
+}
+
+// An extent can be in a batch twice, with another one in between. When the
+// batch reads the other one again, a client may already load the rest of the
+// first. The batch must not take that read for its own.
+TEST_P(object_data_handler_test_t, read_wrong_once_shared_extent) {
+  run_async([this] {
+    if (std::string(std::get<0>(GetParam())) != "segmented") {
+      return; // the other device cannot do that
+    }
+    disable_max_extent_size();
+    const snapid_t snap = 1;
+    const objaddr_t base = 1 << 20;
+    const extent_len_t len = 144 << 10;
+    const extent_len_t edge = 8 << 10;
+    const extent_len_t block = 4 << 10;
+    write(base, len, 'a');
+    {
+      auto t = create_mutate_transaction();
+      clone(*t, snap);
+      submit_transaction(std::move(t));
+    }
+    // the head shares both ends of the clone's extent, this goes in between
+    write(base + edge, len - 2 * edge, 'b');
+    EXPECT_EQ(get_mappings(base, len).size(), 3);
+
+    for (int round = 0; round < 4; ++round) {
+      restart();
+      // This also loads the LBA nodes, so the reads below start with the data.
+      const auto paddr = get_paddr(base + edge);
+      EXPECT_NE(paddr, get_paddr(base, snap));
+      get_segment_device()->set_misread(paddr, 1);
+
+      auto batch = create_read_transaction();
+      auto batch_eio = batch_is_eio(*batch, base, len);
+      // These load the rest of the clone's extent, without the full check. They
+      // start one after the other, so that some of them do that between the
+      // first and the last read of the batch.
+      std::vector<TransactionRef> readers;
+      std::vector<seastar::future<bool>> reader_eios;
+      for (extent_len_t off = edge; off < len - edge; off += block) {
+	readers.push_back(create_read_transaction());
+	reader_eios.push_back(
+	  batch_is_eio(*readers.back(), base + off, block, snap));
+	seastar::yield().get();
+      }
+      EXPECT_FALSE(std::move(batch_eio).get());
+      for (auto &eio : reader_eios) {
+	EXPECT_FALSE(std::move(eio).get());
+      }
+      read(base, len);
+      read(base, len, snap);
+    }
+    enable_max_extent_size();
   });
 }
 

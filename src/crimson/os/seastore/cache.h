@@ -716,15 +716,19 @@ public:
   }
 
   // wait extent io or do partial reads
+  //
+  // The extent may be damaged, see CachedExtent::is_damaged().
   template <typename T>
   get_extent_iertr::future<TCachedExtentRef<T>>
   read_extent_maybe_partial(
     Transaction &t,
     TCachedExtentRef<T> extent,
     extent_len_t partial_off,
-    extent_len_t partial_len) {
+    extent_len_t partial_len,
+    uint32_t pin_crc = CRC_NULL) {
     assert(is_logical_type(extent->get_type()));
-    if (!extent->is_range_loaded(partial_off, partial_len)) {
+    if (!extent->is_damaged() &&
+        !extent->is_range_loaded(partial_off, partial_len)) {
       LOG_PREFIX(Cache::read_extent_maybe_partial);
       SUBDEBUGT(seastore_cache,
         "{} {}~0x{:x} is present on t without range 0x{:x}~0x{:x}, reading ... -- {}",
@@ -738,7 +742,7 @@ public:
       ++stats.access.load_present;
       return trans_intr::make_interruptible(
         do_read_extent_maybe_partial(
-          std::move(extent), partial_off, partial_len, &t_src));
+          std::move(extent), partial_off, partial_len, &t_src, pin_crc));
     } else {
       // TODO(implement fine-grained-wait):
       // the range might be already loaded, but we don't know
@@ -942,7 +946,8 @@ private:
     TCachedExtentRef<T>&& extent,
     extent_len_t partial_off,
     extent_len_t partial_len,
-    const Transaction::src_t* p_src)
+    const Transaction::src_t* p_src,
+    uint32_t pin_crc = CRC_NULL)
   {
     LOG_PREFIX(Cache::do_read_extent_maybe_partial);
     // They must be atomic:
@@ -960,9 +965,10 @@ private:
       }
       auto* p_extent = extent.get();
       return p_extent->wait_io(
-      ).then([extent=std::move(extent), partial_off, partial_len, this, FNAME, src]() mutable
+      ).then([extent=std::move(extent), partial_off, partial_len, this, FNAME, src, pin_crc]() mutable
              -> read_extent_ret<T> {
-        if (extent->is_range_loaded(partial_off, partial_len)) {
+        if (extent->is_damaged() ||
+            extent->is_range_loaded(partial_off, partial_len)) {
           SUBDEBUG(seastore_cache,
             "{} {}~0x{:x} got range 0x{:x}~0x{:x} ... -- {}",
             extent->get_type(), extent->get_paddr(), extent->get_length(),
@@ -984,7 +990,7 @@ private:
             partial_off, partial_len, *extent);
           Transaction::src_t* p_src = (src.has_value() ? &src.value() : nullptr);
           return do_read_extent_maybe_partial(
-              std::move(extent), partial_off, partial_len, p_src);
+              std::move(extent), partial_off, partial_len, p_src, pin_crc);
         }
       });
     } else {
@@ -993,7 +999,7 @@ private:
         extent->get_type(), extent->get_paddr(), extent->get_length(),
         partial_off, partial_len, *extent);
       return read_extent<T>(
-        std::move(extent), partial_off, partial_len, p_src);
+        std::move(extent), partial_off, partial_len, p_src, pin_crc);
     }
   }
 
@@ -1863,7 +1869,9 @@ public:
     TCachedExtentRef<T> extent;
     const extent_len_t offset = 0;
     const extent_len_t length = 0;
+    const uint32_t pin_crc = CRC_NULL;
   };
+  /// Batched read_extent_maybe_partial(): here, too, extents may be damaged
   template <typename T>
   get_extent_iertr::future<> read_extents_maybe_partial(
     Transaction &t,
@@ -1880,7 +1888,8 @@ public:
       assert(is_aligned(ext.offset, get_block_size()));
       assert(is_aligned(ext.length, get_block_size()));
       assert(extent->get_paddr().is_absolute());
-      if (extent->is_range_loaded(ext.offset, ext.length)) {
+      if (extent->is_damaged() ||
+	  extent->is_range_loaded(ext.offset, ext.length)) {
 	// the range of the extent has already been loaded, just do wait_io
 	SUBDEBUG(seastore_cache, "extent loaded");
 	read_extent_futs.emplace_back(
@@ -1893,7 +1902,8 @@ public:
 	// the extent is pending on an outstanding io,
 	// fallback to single extent loading
 	read_extent_futs.emplace_back(
-	  read_extent_maybe_partial(t, extent, ext.offset, ext.length
+	  read_extent_maybe_partial(
+	    t, extent, ext.offset, ext.length, ext.pin_crc
 	  ).discard_result());
 	continue;
       }
@@ -1931,6 +1941,10 @@ private:
   {
     assert(ext.get_paddr().is_absolute());
     if (ext.is_shadow_extent()) {
+      return;
+    }
+    if (ext.is_damaged()) {
+      // do not keep it: the next read must ask the device again
       return;
     }
     if (hint == CACHE_HINT_NOCACHE && is_logical_type(ext.get_type())) {
@@ -2252,14 +2266,35 @@ void stage_visibility_handoff(Transaction& t,
   /// Introspect transaction when it is being destructed
   void on_transaction_destruct(Transaction& t);
 
-  static void check_full_extent_integrity(
-    uint32_t ref_crc, uint32_t pin_crc);
+  /// Returns true if the content must match pin_crc, which is the checksum in
+  /// the LBA leaf
+  bool has_leaf_checksum(const CachedExtent &extent, uint32_t pin_crc) const;
+
+  /// Check the extent after I/O, before complete_io() shows it to others.
+  ///
+  /// readable is false if the device returned an error. pin_crc is the checksum
+  /// in the LBA leaf. It is that of the whole extent, so it is only of use when
+  /// the last missing part was read.
+  ///
+  /// If the checksum does not match, the extent is read once more.
+  ///
+  /// A data extent that fails is marked as damaged and leaves the pinboard.
+  /// Damaged metadata stops the OSD: it could belong to any object, and nothing
+  /// can be read or removed without it.
+  seastar::future<> finish_load(
+    CachedExtentRef extent, bool readable, uint32_t pin_crc);
+
+  /// Fills ptr from paddr. Returns false if the device can't read that, or if
+  /// it does not match crc.
+  seastar::future<bool> read_and_verify(
+    paddr_t paddr, ceph::bufferptr ptr, uint32_t crc);
 
   /// Read the extent in range offset~length,
   /// must be called exclusively for an extent,
   /// also see do_read_extent_maybe_partial().
   ///
-  /// May return an invalid extent due to transaction conflict.
+  /// May return an invalid extent due to transaction conflict, or a damaged
+  /// one, see finish_load().
   get_extent_ertr::future<CachedExtentRef> _read_extent(
     CachedExtentRef &&extent,
     extent_len_t offset,
@@ -2278,7 +2313,6 @@ void stage_visibility_handoff(Transaction& t,
     auto old_length = extent->get_loaded_length();
     load_ranges_t to_read = extent->load_ranges(offset, length);
     auto new_length = extent->get_loaded_length();
-    bool extent_fully_loaded = extent->is_fully_loaded();
     assert(new_length > old_length);
     pinboard->increase_cached_size(*extent, new_length - old_length, p_src);
     return seastar::do_with(to_read.ranges, [extent, this, FNAME](auto &read_ranges) {
@@ -2293,66 +2327,31 @@ void stage_visibility_handoff(Transaction& t,
           read_range.get_length(),
           read_range.ptr);
       });
-    }).safe_then(
-      [this, FNAME, extent=std::move(extent), offset, length,
-      pin_crc, extent_fully_loaded]() mutable {
-        ceph_assert(extent->state == CachedExtent::extent_state_t::EXIST_CLEAN
-          || extent->state == CachedExtent::extent_state_t::CLEAN
-          || !extent->is_valid());
-        if (extent->is_valid()) {
-          if (extent_fully_loaded) {
-            // crc will be checked against LBA leaf entry for logical extents,
-            // or check against in-extent crc for physical extents.
-            if (epm.get_checksum_needed(extent->get_paddr())) {
-              extent->last_committed_crc = extent->calc_crc32c();
-            } else {
-              extent->last_committed_crc = CRC_NULL;
-            }
-            // on_clean_read() may change the content, call after calc_crc32c()
-            extent->on_clean_read();
-            SUBDEBUG(seastore_cache, "read extent 0x{:x}~0x{:x} done -- {}",
-              offset, length, *extent);
-
-            if (pin_crc != CRC_NULL) {
-              // a RANDOM_BLOCK data extent that delta-based overwrite may have
-              // mutated in place has a stale LBA-leaf crc: its content and its
-              // leaf crc are updated through separate, non-atomic paths, so a
-              // cold read can see the new content against the old leaf crc.
-              // such extents are verified via the delta chain instead (see
-              // replay_delta()), so skip the leaf-crc check for them.
-              bool inplace_delta_overwrite =
-                delta_based_overwrite_enabled &&
-                extent->get_paddr().is_absolute_random_block() &&
-                can_inplace_rewrite(extent->get_type());
-              if (!inplace_delta_overwrite) {
-                SUBDEBUG(seastore_cache, "read extent 0x{:x}~0x{:x} verifying integrity -- {}",
-                  offset, length, *extent);
-                // We must check the integrity here prior to complete_io.
-                // Previously, concurrent transaction could have checked
-                // crc of non matching extent data.
-                // See: https://tracker.ceph.com/issues/73790
-                assert(extent->is_fully_loaded());
-                check_full_extent_integrity(extent->last_committed_crc, pin_crc);
-              }
-            }
-          } else {
-            extent->last_committed_crc = CRC_NULL;
-            SUBDEBUG(seastore_cache, "read extent 0x{:x}~0x{:x} done (partial) -- {}",
-              offset, length, *extent);
-          }
-        } else {
-          SUBDEBUG(seastore_cache, "read extent 0x{:x}~0x{:x} done (invalidated) -- {}",
-            offset, length, *extent);
-        }
-        extent->complete_io();
-        return get_extent_ertr::make_ready_future<CachedExtentRef>(
-          std::move(extent));
-      },
-      get_extent_ertr::pass_further{},
+    }).safe_then([] {
+      return seastar::make_ready_future<bool>(true);
+    }).handle_error(
+      // the waiters of the extent must learn of the error, too
+      crimson::ct_error::input_output_error::handle([] {
+        return seastar::make_ready_future<bool>(false);
+      }),
       crimson::ct_error::assert_all(
         "Cache::read_extent: invalid error"
       )
-    );
+    ).then([this, extent=std::move(extent), pin_crc](bool readable) mutable {
+      ceph_assert(extent->state == CachedExtent::extent_state_t::EXIST_CLEAN
+        || extent->state == CachedExtent::extent_state_t::CLEAN
+        || !extent->is_valid());
+      // We must check the integrity here prior to complete_io.
+      // Previously, concurrent transaction could have checked
+      // crc of non matching extent data.
+      // See: https://tracker.ceph.com/issues/73790
+      return finish_load(extent, readable, pin_crc
+      ).then([extent]() mutable {
+        extent->complete_io();
+        return get_extent_ertr::make_ready_future<CachedExtentRef>(
+          std::move(extent));
+      });
+    });
   }
 
   template <typename T>
@@ -2368,6 +2367,17 @@ void stage_visibility_handoff(Transaction& t,
       return extent->template cast<T>();
     });
   }
+
+  struct batched_read_t {
+    CachedExtent *extent;
+    paddr_t addr;
+    bufferptr ptr;
+  };
+  /// A readv() of reads failed. Adds the extents to unreadable that the device
+  /// can't read, the others must not suffer from being next to them.
+  seastar::future<> find_unreadable(
+    std::vector<batched_read_t> reads,
+    std::set<CachedExtent*> &unreadable);
 
   template <typename T>
   get_extent_ertr::future<> read_absent_extents_maybe_partial(
@@ -2387,7 +2397,7 @@ void stage_visibility_handoff(Transaction& t,
     };
     struct extent_read_t {
       TCachedExtentRef<T> extent;
-      bool fully_loaded = false;
+      uint32_t pin_crc = CRC_NULL;
     };
     std::vector<range_to_read_t> ranges_to_read;
     std::vector<extent_read_t> extents_read;
@@ -2400,16 +2410,13 @@ void stage_visibility_handoff(Transaction& t,
 	       t, *extent, ext.offset, ext.length);
       assert(extent->state == CachedExtent::extent_state_t::EXIST_CLEAN ||
 	     extent->state == CachedExtent::extent_state_t::CLEAN);
-      if (extents_read.empty() ||
-          extents_read.back().extent != extent) {
-        extents_read.emplace_back(extent, false);
-      }
       if (extent->is_range_loaded(ext.offset, ext.length)) {
-        extents_read.back().fully_loaded = extent->is_fully_loaded();
         continue;
       }
       if (!extent->is_pending_io()) {
         extent->set_io_wait(extent->state, false);
+        // once for each extent, even if more than one part of it is wanted
+        extents_read.emplace_back(extent, ext.pin_crc);
       }
       auto old_length = extent->get_loaded_length();
       load_ranges_t to_read = extent->load_ranges(ext.offset, ext.length);
@@ -2424,12 +2431,30 @@ void stage_visibility_handoff(Transaction& t,
       for (auto &range : to_read.ranges) {
 	ranges_to_read.emplace_back(range_to_read_t{extent, range});
       }
-      extents_read.back().fully_loaded = extent->is_fully_loaded();
     }
     paddr_t off = P_ADDR_NULL;
     extent_len_t len = 0;
-    std::vector<ExtentPlacementManager::read_ertr::future<>> futs;
-    std::vector<bufferptr> batch;
+    std::vector<seastar::future<>> futs;
+    std::vector<batched_read_t> batch;
+    std::set<CachedExtent*> unreadable;
+    auto submit_batch = [&] {
+      std::vector<bufferptr> ptrs;
+      for (auto &read : batch) {
+	ptrs.emplace_back(read.ptr);
+      }
+      futs.emplace_back(epm.readv(off, std::move(ptrs)
+      ).handle_error(
+	// the waiters of these extents must learn of the error, too
+	crimson::ct_error::input_output_error::handle(
+	  [this, &unreadable, batch=std::move(batch)]() mutable {
+	  return find_unreadable(std::move(batch), unreadable);
+	}),
+	crimson::ct_error::assert_all(
+	  "Cache::read_extent: invalid error"
+	)
+      ));
+      batch.clear();
+    };
     // load ranges that are successive in the paddr space with
     // a single readv request
     for (auto &[extent, range] : ranges_to_read) {
@@ -2445,64 +2470,27 @@ void stage_visibility_handoff(Transaction& t,
       if (off == P_ADDR_NULL) {
 	off = addr;
 	len += range_len;
-	batch.emplace_back(std::move(ptr));
       } else if (off + len == addr) {
 	len += range_len;
-	batch.emplace_back(std::move(ptr));
       } else {
-	futs.emplace_back(epm.readv(off, std::move(batch)));
-	batch.clear();
+	submit_batch();
 	len = range_len;
 	off = addr;
-	batch.emplace_back(std::move(ptr));
       }
+      batch.push_back(batched_read_t{extent.get(), addr, std::move(ptr)});
     }
     if (!batch.empty()) {
-      futs.emplace_back(epm.readv(off, std::move(batch)));
-      len = 0;
-      off = P_ADDR_NULL;
+      submit_batch();
     }
 
-    // TODO: when_all_succeed should be utilized here, however, it doesn't
-    // 	   actually work with interruptible errorated futures for now.
-    co_await ExtentPlacementManager::read_ertr::parallel_for_each(
-      futs, [](auto &fut) { return std::move(fut);
-    }).handle_error(
-      get_extent_ertr::pass_further{},
-      crimson::ct_error::assert_all(
-	"Cache::read_extent: invalid error"
-      )
-    );
-    for (auto &ext : extents_read) {
-      auto &extent = ext.extent;
+    co_await seastar::when_all_succeed(futs.begin(), futs.end());
+    for (auto &[extent, pin_crc] : extents_read) {
       ceph_assert(extent->state == CachedExtent::extent_state_t::EXIST_CLEAN
 	|| extent->state == CachedExtent::extent_state_t::CLEAN
 	|| !extent->is_valid());
-      if (ext.fully_loaded) {
-	if (extent->is_fully_loaded()) {
-	  // crc will be checked against LBA leaf entry for logical extents,
-	  // or check against in-extent crc for physical extents.
-	  if (epm.get_checksum_needed(extent->get_paddr())) {
-	    extent->last_committed_crc = extent->calc_crc32c();
-	  } else {
-	    extent->last_committed_crc = CRC_NULL;
-	  }
-	  // on_clean_read() may change the content,
-	  // call after calc_crc32c()
-	  extent->on_clean_read();
-	  SUBDEBUGT(seastore_cache, "read extent done -- {}", t, *extent);
-	} else {
-	  extent->last_committed_crc = CRC_NULL;
-	  SUBDEBUGT(seastore_cache,
-	    "read extent done (partial) -- {}", t, *extent);
-	}
-      } else {
-	SUBDEBUGT(seastore_cache,
-	  "read extent done (invalidated) -- {}", t, *extent);
-      }
-      if (extent->is_pending_io()) {
-        extent->complete_io();
-      }
+      co_await finish_load(
+	extent, !unreadable.contains(extent.get()), pin_crc);
+      extent->complete_io();
     }
   }
 
