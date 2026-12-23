@@ -2380,6 +2380,13 @@ void PG::remove_maybe_snapmapped_object(
   t.remove(
     coll_ref->get_cid(),
     ghobject_t{soid, ghobject_t::NO_GEN, pg_whoami.shard});
+  clear_object_snap_mapping(t, soid);
+}
+
+void PG::clear_object_snap_mapping(
+  ceph::os::Transaction &t,
+  const hobject_t &soid)
+{
   if (soid.snap < CEPH_MAXSNAP) {
     OSDriver::OSTransaction _t(osdriver.get_transaction(&t));
     int r = snap_mapper.remove_oid(soid, &_t);
@@ -2390,10 +2397,38 @@ void PG::remove_maybe_snapmapped_object(
   }
 }
 
-void PG::PGLogEntryHandler::remove(const hobject_t &soid) {
-  LOG_PREFIX(PG::PGLogEntryHandler::remove);
-  DEBUGDPP("remove {} on pglog rollback", *pg, soid);
-  pg->remove_maybe_snapmapped_object(*t, soid);
+uint64_t PG::LogRollback::object_size_to_shard_size(
+  const uint64_t size, shard_id_t shard) const
+{
+  return pg.get_backend().object_size_to_shard_size(size, shard);
+}
+
+coll_t PG::LogRollback::rollback_get_coll() const
+{
+  return pg.coll_ref->get_cid();
+}
+
+uint64_t PG::LogRollback::rollback_get_osd_features() const
+{
+  return pg.get_osdmap()->get_features(CEPH_ENTITY_TYPE_OSD, nullptr);
+}
+
+void PG::LogRollback::rollback_set_snap_mapping(
+  const hobject_t &hoid,
+  const std::set<snapid_t> &snaps,
+  ceph::os::Transaction *t)
+{
+  ceph_assert(hoid.snap < CEPH_MAXSNAP);
+  pg.clear_object_snap_mapping(*t, hoid);
+  OSDriver::OSTransaction _t(pg.osdriver.get_transaction(t));
+  pg.snap_mapper.add_oid(hoid, snaps, &_t);
+}
+
+void PG::LogRollback::rollback_clear_snap_mapping(
+  const hobject_t &hoid,
+  ceph::os::Transaction *t)
+{
+  pg.clear_object_snap_mapping(*t, hoid);
 }
 
 void PG::set_pglog_based_recovery_op(PglogBasedRecovery *op) {
@@ -2458,77 +2493,6 @@ void PG::send_message_osd_cluster(int osd, MOSDPGPush* msg, epoch_t from_epoch)
     };
     send_message_osd_cluster(wrapped_msg, from_epoch);
   }
-}
-
-void PG::PGLogEntryHandler::partial_write(pg_info_t *info,
-                                          eversion_t previous_version,
-                                          const pg_log_entry_t &entry)
-{
-  assert(info != nullptr);
-  if (entry.written_shards.empty() && info->partial_writes_last_complete.empty()) {
-    return;
-  }
-  logger().debug("{}: version version={} written_shards={}"
-                 " pwlc={} previous_version={}",
-                 __func__,
-                 entry.version,
-                 entry.written_shards,
-                 info->partial_writes_last_complete,
-                 previous_version);
-  const pg_pool_t &pool = pg->get_pool();
-  for (shard_id_t shard : pool.nonprimary_shards) {
-    // nonprimary_shards and partial_writes_last_complete are keyed by absolute
-    // shard id, but written_shards holds relative ids (as in classic
-    // PGBackend::partial_write()).
-    auto pwlc_iter = info->partial_writes_last_complete.find(shard);
-    if (!entry.is_written_shard(pool.get_relative_shard(shard))) {
-      if (pwlc_iter == info->partial_writes_last_complete.end()) {
-	// 1st partial write since all logs were updated
-	info->partial_writes_last_complete[shard] =
-	  std::pair(previous_version, entry.version);
-
-	continue;
-      }
-      auto &&[old_v,  new_v] = pwlc_iter->second;
-      if (old_v == new_v) {
-        if (old_v.version == eversion_t::max().version) {
-	  // shard is backfilling or in async recovery, pwlc is
-	  // invalid
-          logger().debug("{}: pwlc invalid {}", __func__, shard);
-	} else if (old_v.version >= entry.version.version) {
-	  // Abnormal case - consider_adjusting_pwlc may advance pwlc
-	  // during peering because all shards have updates but these
-	  // have not been marked complete. At the end of peering
-	  // partial_write catches up with these entries - these need
-	  // to be ignored to preserve old_v.epoch
-          logger().debug("{}: pwlc is ahead of entry {}", __func__, shard);
-	} else {
-	  old_v = previous_version;
-	  new_v = entry.version;
-	}
-      } else if (new_v == previous_version) {
-	// Subsequent partial write, contiguous versions
-	new_v = entry.version;
-      } else {
-	// Subsequent partial write, discontiguous versions
-        logger().debug("{}: cannot update shard {}", __func__, shard);
-      }
-    } else if (pwlc_iter != info->partial_writes_last_complete.end()) {
-      auto &&[old_v,  new_v] = pwlc_iter->second;
-      // Log updated or shard absent, partial write entry is a no-op
-      if (old_v.version == eversion_t::max().version) {
-	// shard is backfilling or in async recovery, pwlc is invalid
-        logger().debug("{}: pwlc invalid {}", __func__, shard);
-      } else if (old_v.version >= entry.version.version) {
-	// Abnormal case - see above
-        logger().debug("{}: pwlc is ahead of entry {}", __func__, shard);
-      } else {
-	old_v = new_v = entry.version;
-      }
-    }
-  }
-  logger().debug("{}: after pwlc={}",
-                 __func__, info->partial_writes_last_complete);
 }
 
 unsigned PG::get_scrub_priority()

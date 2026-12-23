@@ -378,6 +378,7 @@ void ECBackend::on_actingset_changed(bool same_primary)
       delete cb;
     }
   }
+  ec_omap_journal.clear_all();
   rmw_pipeline.on_change();
   rmw_pipeline.pending_roll_forward.clear();
   read_pipeline.on_change();
@@ -453,8 +454,15 @@ ECBackend::handle_sub_write(
   if (!op.temp_added.empty()) {
     add_temp_obj(std::begin(op.temp_added), std::end(op.temp_added));
   }
-  // txn.append(op.t) below requires matching data_features
-  ceph::os::Transaction txn{op.t.get_data_features()};
+  // The operations on the object go first, and those of the log after them,
+  // as in the classic OSD: a shard that is not in the acting set rolls the
+  // new entry forward as soon as it is logged, and that removes the
+  // rollback object that op.t makes.
+  ceph::os::Transaction txn = std::move(op.t);
+  if (snap_txn) {
+    // append() requires matching data_features
+    txn.append(*snap_txn);
+  }
   if (op.backfill_or_async_recovery) {
     for (const auto& obj : op.temp_removed) {
       INFODPP("tid={} hoid={} removing object since we won't get the transaction",
@@ -486,12 +494,6 @@ ECBackend::handle_sub_write(
     !op.backfill_or_async_recovery,
     txn,
     async);
-  // after log_operation(), which takes a non-empty txn as applied
-  if (snap_txn) {
-    txn.append(*snap_txn);
-  }
-  txn.append(op.t); // hack warn
-  DEBUGDPP("line={}", dpp, __LINE__);
   if (op.at_version != eversion_t()) {
     // dummy rollforward transaction doesn't get at_version
     // (and doesn't advance it)

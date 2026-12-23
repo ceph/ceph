@@ -82,6 +82,11 @@ public:
 					   const ec_profile_t& ec_profile,
 					   DoutPrefixProvider &dpp,
 					   ECListener &eclistener);
+  /// Size on the given shard of an object with this size
+  virtual uint64_t object_size_to_shard_size(
+    uint64_t size, shard_id_t shard) const {
+    return size;
+  }
   // The predicates MissingLoc uses to decide whether an object is
   // recoverable and readable from a set of shards. The caller owns them.
   virtual IsPGRecoverablePredicate *get_is_recoverable_predicate() const;
