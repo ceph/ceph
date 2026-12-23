@@ -489,12 +489,19 @@ Automatic Checks
 
 The workflow ``.github/workflows/release-notes-compiler.yml`` on ``main``
 runs the ``check`` command. It runs for each pull request to a branch in
-the list of the workflow that changes ``ReleaseNotes/``,
-``PendingReleaseNotes`` or ``doc/_ext/ceph_release_notes.py``. The list is
-``branches`` of the ``pull_request_target`` trigger in the workflow file.
-It has ``main`` and the release branches. A release branch does not need
-its own copy of the workflow. A pull request to an older branch that is
-not in the list gets no check.
+the list of the workflow. The list is ``branches`` of the
+``pull_request_target`` trigger in the workflow file. It has ``main`` and
+the release branches. A release branch does not need its own copy of the
+workflow. A pull request to an older branch that is not in the list gets
+no check.
+
+``Check release notes`` is a required status check, so the workflow must
+report a status for each pull request. Thus the workflow has no ``paths``
+filter. Its first step lists the files that the pull request changes. If
+none of them is in ``ReleaseNotes/``, ``PendingReleaseNotes`` or
+``doc/_ext/ceph_release_notes.py``, the job runs no check and passes. A
+renamed file counts for its old path too. A pull request of 3000 or more
+files, more than the GitHub API lists, is always checked.
 
 The workflow uses the script and ``ReleaseNotes/requirements.txt`` of the
 base branch. It runs the ``check`` command once on the merge of the pull
@@ -506,8 +513,9 @@ example, a changelog file in ``ReleaseNotes/release/`` is an error. A
 branch without ``ReleaseNotes/release/`` or ``ReleaseNotes/changelog/``
 passes. The workflow does not run a file of
 the pull request. GitHub makes the merge commit only for a pull request
-without a merge conflict. If the pull request has a merge conflict, the
-check fails. Rebase the pull request, and the check runs at the next push.
+without a merge conflict. If a pull request that changes a release note
+file has a merge conflict, the check fails. Rebase the pull request, and
+the check runs at the next push.
 
 The Jenkins ``make check`` job runs the ctest ``run-tox-release-notes``.
 The test runs ``ReleaseNotes/generate-release-doc.py check`` and
@@ -563,10 +571,10 @@ the workflow.
 Two pull requests that are each valid can conflict after both merge. For
 example, one pull request removes a key from the section list, and the
 other adds a note file with that key. Then ``check`` fails in each later
-pull request, and names the note file. If ``check`` reports a
-note file that your pull request did not change, do not change that file in
-your pull request. Correct the note file in a separate pull request, or
-tell its author.
+pull request that changes a release note file, and names the note file. If
+``check`` reports a note file that your pull request did not change, do not
+change that file in your pull request. Correct the note file in a separate
+pull request, or tell its author.
 
 An open pull request that changes ``PendingReleaseNotes`` gets a merge
 conflict, because that file no longer exists. Move the note to a new note

@@ -48,6 +48,10 @@ pip install -r ReleaseNotes/requirements.txt
 ReleaseNotes/generate-release-doc.py check
 ```
 
+In CI, the required check "Check release notes" runs for each pull request.
+It checks the note files only if the pull request changes a file in this
+directory, `PendingReleaseNotes` or `doc/_ext/ceph_release_notes.py`.
+
 ## More information
 
 The page [Release Notes](https://docs.ceph.com/en/latest/dev/release-notes/)

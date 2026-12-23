@@ -12,10 +12,9 @@ on:
       - opened
       - synchronize
       - reopened
-    paths:
-      - 'ReleaseNotes/**'
-      - 'PendingReleaseNotes'
-      - 'doc/_ext/ceph_release_notes.py'
+# No "paths" filter: "Check release notes" is a required check. A filter
+# skips the whole workflow, then GitHub reports no status and waits for the
+# check forever. The first step finds out if a release note file changed.
 permissions:
   contents: read
   pull-requests: read
@@ -35,12 +34,41 @@ jobs:
     if: github.repository == 'ceph/ceph'
     timeout-minutes: 10
     steps:
+      # These are the paths of the former "paths" filter. A rename counts
+      # for its old path too. Each later step runs only if
+      # steps.changes.outputs.check is 'yes': a skipped step gives empty
+      # outputs, so a condition on its outputs alone is not enough.
+      - name: Find the changed release note files
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          # The API lists at most 3000 files. Check a larger pull request.
+          if [ "$CHANGED_FILES" -ge 3000 ]; then
+            echo "check=yes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
+                    --jq '.[] | .filename, (.previous_filename // empty)')
+          pattern='^(ReleaseNotes(/|$)|PendingReleaseNotes$|doc/_ext/ceph_release_notes\.py$)'
+          if grep -qE "$pattern" <<< "$files"; then
+            echo "check=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::This pull request changes no release note file," \
+                 "so this job runs no check."
+            echo "check=no" >> "$GITHUB_OUTPUT"
+          fi
+
       # GitHub makes the merge commit of the pull request into its base
       # branch after some time. "mergeable" is null until then. After a
       # push, GitHub can still give the merge commit of an earlier head for
       # some time. Thus parent 2 of the merge commit must be the head.
       - name: Find the merge commit
         id: merge
+        if: steps.changes.outputs.check == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -79,6 +107,7 @@ jobs:
           echo "head=$head" >> "$GITHUB_OUTPUT"
 
       - name: Checkout the note files of the merge commit
+        if: steps.changes.outputs.check == 'yes'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ steps.merge.outputs.merge }}
@@ -97,6 +126,7 @@ jobs:
       # head of the pull request.
       - name: Find the format of the base branch
         id: format
+        if: steps.changes.outputs.check == 'yes'
         working-directory: pr
         env:
           HEAD_SHA: ${{ steps.merge.outputs.head }}
@@ -145,7 +175,7 @@ jobs:
           fi
 
       - name: Check a base branch without the release notes script
-        if: steps.format.outputs.format != 'new'
+        if: steps.changes.outputs.check == 'yes' && steps.format.outputs.format != 'new'
         working-directory: pr
         env:
           FORMAT: ${{ steps.format.outputs.format }}
@@ -172,7 +202,7 @@ jobs:
           fi
 
       - name: Checkout the release notes script of the base branch
-        if: steps.format.outputs.format == 'new'
+        if: steps.changes.outputs.check == 'yes' && steps.format.outputs.format == 'new'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ steps.format.outputs.sha }}
@@ -185,7 +215,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Set up Python
-        if: steps.format.outputs.format == 'new'
+        if: steps.changes.outputs.check == 'yes' && steps.format.outputs.format == 'new'
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
@@ -196,7 +226,7 @@ jobs:
       # an unexpected file. A branch without a release directory or a
       # changelog directory passes.
       - name: Check the note files
-        if: steps.format.outputs.format == 'new'
+        if: steps.changes.outputs.check == 'yes' && steps.format.outputs.format == 'new'
         run: |
           if [ -e pr/PendingReleaseNotes ]; then
             echo "::error file=PendingReleaseNotes::Do not add PendingReleaseNotes." \
