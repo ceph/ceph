@@ -908,7 +908,7 @@ public:
    * alloc_and_copy_non_data_extent
    *
    * Used by move_region() to relocate a single-extent metadata mapping
-   * (OMAP_LEAF/OMAP_INNER) by content rather than by paddr.
+   * (OMAP_LEAF/OMAP_INNER/LOG_NODE) by content rather than by paddr.
    */
   template <typename T>
   move_region_iertr::future<> alloc_and_copy_non_data_extent(
@@ -921,8 +921,8 @@ public:
     ).handle_error_interruptible(
       move_region_iertr::pass_further(),
       crimson::ct_error::assert_all("invalid error"));
-    extent->rewrite(t, src_extent, 0, true);
-    extent->set_laddr(dst_key);
+    assert(extent->get_laddr() == dst_key);
+    extent->copy_moved(src_extent);
   }
 
   /**

@@ -573,6 +573,7 @@ TransactionManager::relocate_logical_extent(
              extent->is_exist_clean() ||
              extent->is_exist_mutation_pending());
       extent->set_laddr(new_laddr);
+      extent->on_moved_in_place(t);
       if (mapping.has_shadow_val()) {
         assert(extent->get_shadow());
         extent->get_shadow()->set_laddr(new_laddr);
