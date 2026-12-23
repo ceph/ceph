@@ -1267,17 +1267,24 @@ public:
    * @param c [in] op context
    * @param iter [in] hint, insertion constant if immediately prior to iter
    * @param laddr [in] addr at which to insert
-   * @param val [in] val to insert
+   * @param get_val [in] returns the val to insert. Called when all waits are
+   *        over, just before the val is stored. Rewrite transactions don't
+   *        invalidate this one: they correct the vals in its leaf nodes, but
+   *        not a val that was taken from the tree and isn't stored yet. So a
+   *        val that depends on another mapping must be read in get_val, and
+   *        by key (see lower_bound_sync()): an iterator may point to a leaf
+   *        that step 3 has split.
    * @return pair<iter, bool> where iter points to element at addr, bool true
    *         iff element at laddr did not exist.
    */
   using insert_iertr = base_iertr;
   using insert_ret = insert_iertr::future<std::pair<iterator, bool>>;
+  using get_val_func_t = std::function<node_val_t ()>;
   insert_ret insert(
     op_context_t c,
     iterator iter,
     node_key_t laddr,
-    node_val_t val,
+    get_val_func_t get_val,
     BaseChildNode<leaf_node_t, node_key_t> *child
   ) {
     LOG_PREFIX(FixedKVBtree::insert);
@@ -1287,16 +1294,13 @@ public:
       c.trans,
       laddr,
       iter.is_end() ? min_max_t<node_key_t>::max : iter.get_key());
-    if constexpr (std::is_same_v<node_key_t, laddr_t>) {
-      // avoid unexpect default extent type for lba btree
-      assert(val.type != extent_types_t::ROOT);
-    }
     return seastar::do_with(
       iter,
-      [this, c, laddr, val, child](auto &ret) {
+      std::move(get_val),
+      [this, c, laddr, child](auto &ret, auto &get_val) {
         return find_insertion(
           c, laddr, ret
-        ).si_then([this, c, laddr, val, &ret, child] {
+        ).si_then([this, c, laddr, &get_val, &ret, child] {
           if (!ret.at_boundary() && ret.get_key() == laddr) {
             return insert_ret(
               interruptible::ready_future_marker{},
@@ -1305,7 +1309,7 @@ public:
             ++(get_tree_stats<self_type>(c.trans).num_inserts);
             return handle_split(
               c, ret
-            ).si_then([c, laddr, val, &ret, child] {
+            ).si_then([c, laddr, &get_val, &ret, child] {
               if (!ret.leaf.node->is_mutable()) {
                 CachedExtentRef mut = c.cache.duplicate_for_write(
                   c.trans, ret.leaf.node
@@ -1318,6 +1322,11 @@ public:
               assert(iter == ret.leaf.node->end() || iter->get_key() > laddr);
               assert(laddr >= ret.leaf.node->get_meta().begin &&
                      laddr < ret.leaf.node->get_meta().end);
+              auto val = get_val();
+              if constexpr (std::is_same_v<node_key_t, laddr_t>) {
+                // avoid unexpect default extent type for lba btree
+                assert(val.type != extent_types_t::ROOT);
+              }
               ret.leaf.node->insert(iter, laddr, val);
               if constexpr (std::is_base_of_v<
                   ParentNode<leaf_node_t, node_key_t>, leaf_node_t>) {
@@ -1335,6 +1344,20 @@ public:
   }
 
   /**
+   * Convenience overload: insert a val that doesn't depend on other mappings.
+   */
+  insert_ret insert(
+    op_context_t c,
+    iterator iter,
+    node_key_t laddr,
+    node_val_t val,
+    BaseChildNode<leaf_node_t, node_key_t> *child
+  ) {
+    return insert(
+      c, std::move(iter), laddr, get_val_func_t([val] { return val; }), child);
+  }
+
+  /**
    * copy
    *
    * Copy is pretty similar as Insert, the difference is that it's
@@ -1345,6 +1368,8 @@ public:
    * transactions are not invalidating other ones, we can't allow
    * the val retrieved from one iterator be passed across the boundary
    * of continuations, we must pass the iterator to be copied instead.
+   * For the same reason the val is looked up again by its key at the end:
+   * the leaf that src_iter points to may be split on the way.
    */
   using copy_iertr = base_iertr;
   using copy_ret = copy_iertr::future<std::pair<iterator, bool>>;
@@ -1381,7 +1406,7 @@ public:
             ++(get_tree_stats<self_type>(c.trans).num_inserts);
             return handle_split(
               c, ret
-            ).si_then([c, laddr, &ret, child, &src_iter] {
+            ).si_then([this, c, laddr, &ret, child, &src_iter] {
               if (!ret.leaf.node->is_mutable()) {
                 CachedExtentRef mut = c.cache.duplicate_for_write(
                   c.trans, ret.leaf.node
@@ -1394,7 +1419,9 @@ public:
               assert(iter == ret.leaf.node->end() || iter->get_key() > laddr);
               assert(laddr >= ret.leaf.node->get_meta().begin &&
                      laddr < ret.leaf.node->get_meta().end);
-              ret.leaf.node->insert(iter, laddr, src_iter.get_val());
+              auto src = lower_bound_sync(c, src_iter.get_key());
+              assert(src.get_key() == src_iter.get_key());
+              ret.leaf.node->insert(iter, laddr, src.get_val());
               if constexpr (std::is_base_of_v<
                   ParentNode<leaf_node_t, node_key_t>, leaf_node_t>) {
                 ret.leaf.node->insert_child_ptr(
@@ -1495,7 +1522,6 @@ public:
    */
   using replace_iertr = base_iertr;
   using replace_ret = replace_iertr::future<iterator>;
-  using get_val_func_t = std::function<node_val_t ()>;
   replace_ret replace(
     op_context_t c,
     iterator iter,

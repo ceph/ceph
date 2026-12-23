@@ -1427,12 +1427,18 @@ BtreeLBAManager::remap_mappings(
 	  orig_val.pladdr.get_paddr().is_absolute()));
   auto type = cursor->get_extent_type();
   auto off = 0;
-  auto last_iter = iter;
+  // the mapping that holds the original mapping's paddrs for the next piece
+  auto last_key = iter.get_key();
   for (auto &remap : remaps) {
     assert(remap.offset + remap.len <= orig_len);
     assert((bool)remap.extent == !orig_indirect);
     auto new_key = (orig_laddr + remap.offset).checked_to_laddr();
-    auto f = [&last_iter, &remap, &off, &t, FNAME, type] {
+    // Rewrite transactions may move the extent while replace() or insert()
+    // wait, and correct what is in the tree by then. So this is called after
+    // the wait, and reads the tree as it is at that time.
+    auto f = [&btree, c, &last_key, &remap, &off, &t, FNAME, type] {
+      auto last_iter = btree.lower_bound_sync(c, last_key);
+      ceph_assert(last_iter.get_key() == last_key);
       lba_map_val_t val = last_iter.get_val();
       auto cur_off = remap.offset - off;
       if (val.pladdr.is_laddr()) {
@@ -1466,16 +1472,17 @@ BtreeLBAManager::remap_mappings(
       iter = co_await iter.next(c);
     } else {
       auto p = co_await btree.insert(
-        c, iter, new_key, f(),
+        c, iter, new_key,
+        std::move(f),
         orig_indirect
           ? get_reserved_ptr<LBALeafNode, laddr_t>()
           : remap.extent);
       auto &[it, inserted] = p;
       ceph_assert(inserted);
       ret.push_back(it.get_cursor(c));
-      last_iter = it;
       iter = co_await it.next(c);
     }
+    last_key = new_key;
     off = remap.offset;
   }
   co_await trans_intr::parallel_for_each(
