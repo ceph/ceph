@@ -1,7 +1,10 @@
 #include <algorithm>
 #include <errno.h>
 #include <functional>
+#include <map>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -885,6 +888,79 @@ TEST_P(LibRadosSnapshotsSelfManagedPP, Xattrs) {
 
 TEST_P(LibRadosSnapshotsSelfManagedECPP, Xattrs) {
   check_snap_xattrs(ioctx);
+}
+
+// A removed object that has a clone leaves a whiteout. A write brings the
+// object back, also one without any data. That has to be stored as well.
+static void check_empty_write_on_whiteout(IoCtx& ioctx)
+{
+  // all objects are in one PG
+  ioctx.locator_set_key("whiteout");
+  bufferlist empty;
+  const std::map<std::string, std::function<int(const std::string&)>> writes{
+    {"create", [&](const std::string& oid) {
+      return ioctx.create(oid, true);
+    }},
+    {"write", [&](const std::string& oid) {
+      return ioctx.write(oid, empty, 0, 0);
+    }},
+    {"write_full", [&](const std::string& oid) {
+      return ioctx.write_full(oid, empty);
+    }},
+    {"append", [&](const std::string& oid) {
+      return ioctx.append(oid, empty, 0);
+    }}};
+  for (const auto& [oid, write] : writes) {
+    bufferlist bl;
+    bl.append("data");
+    ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  }
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+
+  uint64_t size;
+  time_t mtime;
+  for (const auto& [oid, write] : writes) {
+    SCOPED_TRACE(oid);
+    ASSERT_EQ(0, ioctx.remove(oid));
+    const uint64_t removed = ioctx.get_last_version();
+    ASSERT_EQ(-ENOENT, ioctx.stat(oid, &size, &mtime));
+    ASSERT_EQ(0, write(oid));
+    EXPECT_LT(removed, ioctx.get_last_version());
+  }
+
+  // So many others that the OSD drops the objects from its cache, and has to
+  // read them from the store again.
+  std::vector<std::unique_ptr<AioCompletion>> completions;
+  for (int i = 0; i < 600; ++i) {
+    bufferlist bl;
+    bl.append("data");
+    completions.emplace_back(Rados::aio_create_completion());
+    ASSERT_EQ(0, ioctx.aio_write_full(
+      "other" + std::to_string(i), completions.back().get(), bl));
+  }
+  for (auto& completion : completions) {
+    ASSERT_EQ(0, completion->wait_for_complete());
+    ASSERT_EQ(0, completion->get_return_value());
+  }
+  for (const auto& [oid, write] : writes) {
+    SCOPED_TRACE(oid);
+    size = 1;
+    EXPECT_EQ(0, ioctx.stat(oid, &size, &mtime));
+    EXPECT_EQ(0u, size);
+  }
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  ioctx.locator_set_key("");
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedPP, EmptyWriteOnWhiteout) {
+  check_empty_write_on_whiteout(ioctx);
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedECPP, EmptyWriteOnWhiteout) {
+  check_empty_write_on_whiteout(ioctx);
 }
 
 // A change of the data after a rollback in the same request. EC pools cannot

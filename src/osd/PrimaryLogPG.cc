@@ -6072,6 +6072,9 @@ void PrimaryLogPG::maybe_create_new_object(
     dout(10) << __func__ << " clearing whiteout on " << obs.oi.soid << dendl;
     ctx->new_obs.oi.clear_flag(object_info_t::FLAG_WHITEOUT);
     --ctx->delta_stats.num_whiteouts;
+    // the flag must be stored, even if there is no data
+    if (!ignore_transaction)
+      ctx->op_t->nop(obs.oi.soid);
   }
 }
 
