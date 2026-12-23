@@ -1859,6 +1859,7 @@ public:
   }
 
   void get_db_statistics(ceph::Formatter *f) override;
+  void get_db_lsm_statistics(ceph::Formatter *f) override;
   void generate_db_histogram(ceph::Formatter *f) override;
   void _shutdown_cache();
   int flush_cache(std::ostream *os = NULL) override;

@@ -11025,6 +11025,14 @@ void BlueStore::get_db_statistics(Formatter *f)
   db->get_statistics(f);
 }
 
+void BlueStore::get_db_lsm_statistics(Formatter *f)
+{
+  if (db == nullptr) {
+    return;
+  }
+  db->get_lsm_statistics(f);
+}
+
 BlueStore::TransContext *BlueStore::_txc_create(
   Collection *c, OpSequencer *osr, //FIXME: osr is redundant, could be taken from c
   list<Context*> *on_commits,
