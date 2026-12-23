@@ -126,6 +126,13 @@ PGBackend::decode_metadata2(
   const hobject_t& oid,
   crimson::os::FuturizedStore::Shard::attrs_t attrs)
 {
+  // An error that all who load an object handle. An exception would end the
+  // request of a client without a reply, and leave the obc half loaded.
+  auto corrupted = [] {
+    return tl::unexpected(
+      ErrorHelper<load_metadata_ertr>::to_error(
+        crimson::ct_error::object_corrupted::make()));
+  };
   loaded_object_md_t::ref ret(new loaded_object_md_t());
   if (auto oiiter = attrs.find(OI_ATTR); oiiter != attrs.end()) {
     // keep the encoded OI in attr_cache too
@@ -133,9 +140,11 @@ PGBackend::decode_metadata2(
     try {
       ret->os = ObjectState(object_info_t(bl), true);
       ceph_assert(oid == ret->os.oi.soid);
-    } catch (const buffer::error&) {
-      logger().warn("unable to decode ObjectState");
-      throw crimson::osd::invalid_argument();
+    } catch (const buffer::error& e) {
+      logger().error(
+        "load_metadata: unable to decode the object info of {}: {}",
+        oid, e.what());
+      return corrupted();
     }
   } else {
     logger().error(
@@ -161,9 +170,11 @@ PGBackend::decode_metadata2(
           logger().debug(
             "load_metadata: object {} and snapset {} present",
              oid, ret->ssc->snapset);
-        } catch (const buffer::error&) {
-          logger().warn("unable to decode SnapSet");
-          throw crimson::osd::invalid_argument();
+        } catch (const buffer::error& e) {
+          logger().error(
+            "load_metadata: unable to decode the snapset of {}: {}",
+            oid, e.what());
+          return corrupted();
         }
       } else {
         object_corrupted = true;
@@ -173,9 +184,7 @@ PGBackend::decode_metadata2(
       logger().error(
         "load_metadata: object {} present but missing snapset",
         oid);
-      return tl::unexpected(
-        ErrorHelper<load_metadata_ertr>::to_error(
-          crimson::ct_error::object_corrupted::make()));
+      return corrupted();
     }
   }
   // A store that keeps the omap header with the xattrs gives it to us
