@@ -1695,6 +1695,8 @@ PG::delete_unfound_objects()
     RecoveryBackend::WaitForObjectRecoveryRef hold;
   };
   std::vector<lost_object_t> lost;
+  // unfound objects that have to wait for another call
+  unsigned skipped = 0;
   const ceph_tid_t rep_tid = shard_services.get_tid();
   {
     auto unlocker = seastar::defer([this] {
@@ -1732,6 +1734,7 @@ PG::delete_unfound_objects()
 	// From before the object was lost. The request must not write the
 	// object after we have logged the delete.
 	DEBUGDPP("{} is in use", *this, oid);
+	++skipped;
 	continue;
       }
       // Until all shards have the entries, a copy can still turn up, and
@@ -1741,6 +1744,7 @@ PG::delete_unfound_objects()
       auto [recovering, added] = recovery_backend->add_recovering(oid);
       if (!added) {
 	DEBUGDPP("{} is being recovered", *this, oid);
+	++skipped;
 	continue;
       }
       pg_log_entry_t e(
@@ -1799,6 +1803,10 @@ PG::delete_unfound_objects()
 
   auto msg = fmt::format(
     "pg has {} objects unfound and apparently lost marking", lost.size());
+  if (skipped) {
+    msg += fmt::format(
+      "; {} more are in use or being recovered, try again", skipped);
+  }
   INFODPP("{}", *this, msg);
   co_return result_t{0, std::move(msg)};
 }
