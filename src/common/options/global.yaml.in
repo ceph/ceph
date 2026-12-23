@@ -2244,7 +2244,8 @@ options:
 - name: mon_debug_no_require_bluestore_for_ec_overwrites
   type: bool
   level: dev
-  desc: Do not require BlueStore OSDs to enable EC overwrites within a RADOS pool
+  desc: Do not require OSDs with BlueStore or SeaStore to enable EC overwrites
+    within a RADOS pool
   default: false
   services:
   - mon

@@ -958,6 +958,26 @@ function TEST_pool_migrate_again_to_layout() {
     test "$(ceph osd pool ls --show-all | grep -c 'migrate-')" = 2 || return 1
 }
 
+# scrub relies on the checksums of the store to find damage in EC pools with
+# overwrites, so all OSDs of the pool need a store that has them
+function TEST_ec_overwrites_need_store_with_checksums() {
+    local dir=$1
+    run_mon $dir a || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 --osd-objectstore=memstore || return 1
+    ceph osd count-metadata osd_objectstore | grep memstore || return 1
+    ceph osd erasure-code-profile set prof k=2 m=1 crush-failure-domain=osd || return 1
+    ceph osd pool create ecpool 4 4 erasure prof || return 1
+
+    ! ceph osd pool set ecpool allow_ec_overwrites true 2> $dir/err || return 1
+    grep "stored on bluestore or seastore.*osd.0 uses memstore" $dir/err || return 1
+    ! ceph osd dump | grep "'ecpool'.*ec_overwrites" || return 1
+
+    ceph tell mon.a config set mon_debug_no_require_bluestore_for_ec_overwrites true || return 1
+    ceph osd pool set ecpool allow_ec_overwrites true || return 1
+    ceph osd dump | grep "'ecpool'.*ec_overwrites" || return 1
+}
+
 # --enable_ec_optimizations must give a pool what osd_pool_default_flag_ec_optimizations does
 function TEST_enable_ec_optimizations() {
   local dir=$1

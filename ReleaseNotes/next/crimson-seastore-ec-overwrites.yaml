@@ -1,0 +1,7 @@
+release-notes:
+  section:
+    crimson:
+      notes:
+        - |
+          The monitors now accept `allow_ec_overwrites` for erasure-coded pools
+          on Crimson OSDs with SeaStore.

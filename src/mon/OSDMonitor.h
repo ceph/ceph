@@ -813,8 +813,10 @@ public:
   void get_versions(std::map<std::string, std::list<std::string>> &versions);
 protected:
   int get_osd_objectstore_type(int osd, std::string *type);
-  bool is_pool_currently_all_bluestore(int64_t pool_id, const pg_pool_t &pool,
-				       std::ostream *err);
+  /// whether the OSDs of the pool have stores that find bit rot when they are
+  /// read, as the scrub of an EC pool with overwrites relies on
+  bool pool_stores_have_checksums(int64_t pool_id, const pg_pool_t &pool,
+				  std::ostream *err);
 
   // when we last received PG stats from each osd and the osd's osd_beacon_report_interval
   std::map<int, std::pair<utime_t, int>> last_osd_report;
