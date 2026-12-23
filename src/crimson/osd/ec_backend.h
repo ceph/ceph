@@ -127,7 +127,6 @@ public:
   }
   interruptible_future<int> check_rmw_reads(
     crimson::osd::ObjectContextRef obc,
-    crimson::osd::ObjectContextRef new_clone,
     crimson::osd::ObjectContextRef rollback_to,
     const ceph::os::Transaction& txn) final;
   // Resolves once every earlier local sub-write is in the log. Hold the

@@ -619,12 +619,11 @@ void ECBackend::on_actingset_changed(bool same_primary)
 
 ECBackend::interruptible_future<int>
 ECBackend::check_rmw_reads(crimson::osd::ObjectContextRef obc,
-			   crimson::osd::ObjectContextRef new_clone,
 			   crimson::osd::ObjectContextRef rollback_to,
 			   const ceph::os::Transaction& txn)
 {
   auto t = ECCrimsonOp::translate_transaction(
-    ceph::os::Transaction(txn), std::move(obc), std::move(new_clone),
+    ceph::os::Transaction(txn), std::move(obc), nullptr,
     std::move(rollback_to), nullptr);
   // If the interval changes, the promise is dropped with the read, and the
   // interruption covers the broken promise.

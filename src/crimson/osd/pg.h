@@ -1255,6 +1255,11 @@ public:
   /// has removed it.
   void remove_temp_object(const hobject_t& temp_oid, epoch_t epoch_created);
 
+  /// Drop the snaps that were removed and that this PG trims or has trimmed:
+  /// a new clone for one of them would never go. @see
+  /// PrimaryLogPG::filter_snapc()
+  void filter_snapc(std::vector<snapid_t>& snaps) const;
+
   /// Trim again snaps that were already purged, but still have clones
   /// mapped to them (as found by the OSD's purged-snaps scrub).
   /// Ignored unless the PG is an active primary.

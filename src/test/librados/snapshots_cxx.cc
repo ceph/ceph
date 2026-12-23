@@ -888,6 +888,55 @@ TEST_P(LibRadosSnapshotsSelfManagedECPP, Xattrs) {
   check_snap_xattrs(ioctx);
 }
 
+// A write can name a snap that was removed. Nothing would trim a clone for it.
+static void check_write_with_removed_snap(Rados& cluster, IoCtx& ioctx)
+{
+  const std::string oid = "removed_snap";
+  bufferlist before, after, got;
+  before.append("before");
+  after.append("after");
+  ASSERT_EQ(0, ioctx.write_full(oid, before));
+
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  std::vector<uint64_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_remove(snap));
+  // The OSD gets the map in which the snap is gone before it does the write.
+  ASSERT_EQ(0, cluster.wait_for_latest_osdmap());
+  // A trim of the snap that still runs would find a wrong clone and remove it,
+  // but not before the write is committed. So do not wait for the write to ask
+  // for the clones: the OSD then lists them before the trim gets the object.
+  const std::unique_ptr<AioCompletion> written{cluster.aio_create_completion()};
+  const std::unique_ptr<AioCompletion> listed{cluster.aio_create_completion()};
+  snap_set_t ss;
+  int list_result = 0;
+  ObjectReadOperation list;
+  list.list_snaps(&ss, &list_result);
+  ASSERT_EQ(0, ioctx.aio_write_full(oid, written.get(), after));
+  ioctx.snap_set_read(LIBRADOS_SNAP_DIR);
+  const int sent = ioctx.aio_operate(oid, listed.get(), &list, nullptr);
+  ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+  ASSERT_EQ(0, written->wait_for_complete());
+  ASSERT_EQ(0, sent);
+  ASSERT_EQ(0, listed->wait_for_complete());
+  ASSERT_EQ(0, written->get_return_value());
+  ASSERT_EQ(0, listed->get_return_value());
+  ASSERT_EQ(0, list_result);
+  ASSERT_EQ(1u, ss.clones.size());
+  ASSERT_EQ((snap_t)SNAP_HEAD, ss.clones[0].cloneid);
+  ASSERT_EQ((int)after.length(), ioctx.read(oid, got, after.length(), 0));
+  ASSERT_TRUE(got.contents_equal(after));
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedPP, WriteWithRemovedSnap) {
+  check_write_with_removed_snap(cluster, ioctx);
+}
+
+TEST_P(LibRadosSnapshotsSelfManagedECPP, WriteWithRemovedSnap) {
+  check_write_with_removed_snap(cluster, ioctx);
+}
+
 // A removed object that has a clone leaves a whiteout. A write brings the
 // object back, also one without any data. That has to be stored as well.
 static void check_empty_write_on_whiteout(IoCtx& ioctx)

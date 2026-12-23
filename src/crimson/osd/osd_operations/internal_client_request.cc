@@ -127,6 +127,7 @@ InternalClientRequest::with_interruption()
   OpsExecuter ox(
     pg, obc_manager.get_obc(), op_info, params, params.get_connection(),
     SnapContext{});
+  ox.set_internal();
   co_await pg->run_executer(
     ox, obc_manager.get_obc(), op_info, osd_ops
   ).handle_error_interruptible(

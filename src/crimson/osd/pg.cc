@@ -882,6 +882,14 @@ void PG::kick_snap_trim(std::string_view reason)
   }
 }
 
+void PG::filter_snapc(std::vector<snapid_t>& snaps) const
+{
+  const auto& purged_snaps = peering_state.get_info().purged_snaps;
+  std::erase_if(snaps, [this, &purged_snaps](snapid_t snap) {
+    return snap_trimq.contains(snap) || purged_snaps.contains(snap);
+  });
+}
+
 void PG::queue_snap_retrim(std::span<const snapid_t> snaps)
 {
   if (stopping || !is_active() || !is_primary()) {
@@ -1991,19 +1999,8 @@ PG::run_executer_fut PG::run_executer(
 {
   LOG_PREFIX(PG::run_executer);
   auto rollbacker = ox.create_rollbacker(
-    [FNAME, obc_data = duplicate_obc_data(obc), &ox, this](auto &obc) mutable {
-      // First, revert the OBC state
+    [obc_data = duplicate_obc_data(obc)](auto &obc) {
       obc->update_from(obc_data);
-      // Then clean up any prepared clone OBCs
-      if (ox.has_cloning_ctx()) {
-        const auto coid = ox.get_cloning_coid();
-        DEBUGDPP("cleaning up clone OBC for {} reqid={}",
-        FNAME, coid, ox.get_message().get_reqid());
-        // Use single-key clear by passing [coid, coid] to avoid impacting other clones
-        this->obc_registry.clear_range(coid, coid);
-        // Reset the cloning context directly
-        ox.reset_cloning_ctx();
-      }
     });
   auto rollback_on_error = seastar::defer([&rollbacker] {
     rollbacker.rollback_obc_if_modified();

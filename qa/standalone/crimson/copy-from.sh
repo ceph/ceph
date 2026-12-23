@@ -477,6 +477,96 @@ function TEST_copy_and_snapshots() {
     return $result
 }
 
+# how often the PG of $2/target has trimmed the last of its removed snapshots
+function trims_finished() {
+    local dir=$1
+    local pgid=$(get_pg $2 target)
+    cat $dir/osd.*.log | grep "pg\[$pgid[s(]" |
+        grep -c 'purged_snaps now .*, snap_trimq now \[\]'
+}
+
+# A snapshot is removed or made while the copy reads its source. Nothing would
+# trim a clone for a snapshot that has gone, and a new one has the target as
+# it was before the copy, also if the request then deletes it and makes a new
+# one.
+function TEST_copy_while_snapshots_change() {
+    local dir=$1
+    local OSDS="0 1 2 3"
+
+    setup_source_on_osd_3 $dir || return 1
+    make_file $dir/old 1021
+    make_file $dir/target 300
+    timeout 60 rados -p other put src $dir/old || return 1
+    # the stopped OSD misses its heartbeats
+    ceph osd set nodown || return 1
+    head -c 100 /dev/zero | tr '\0' w > $dir/w100
+    local result=0
+    local pool change snap copied client clones before started i
+    for pool in rep ec; do
+        # replace comes before there are clones: with some, the delete leaves
+        # a whiteout, which is still an object
+        for change in rmsnap replace mksnap; do
+            snap=snap1
+            copied=$dir/old
+            timeout 60 rados -p $pool put target $dir/target || return 1
+            if [ $change = rmsnap ]; then
+                timeout 60 rados -p $pool mksnap snap1 || return 1
+            fi
+            before=$(trims_finished $dir $pool)
+            started=$(copies_started $dir)
+            kill -STOP $(cat $dir/osd.3.pid) || return 1
+            if [ $change = replace ]; then
+                snap=snap2
+                copied=$dir/w100
+                request $pool target copy:src:other delete writefull:100 &
+            else
+                copy other src $pool target &
+            fi
+            client=$!
+            wait_for_more_than $started copies_started $dir || return 1
+            if [ $change = rmsnap ]; then
+                timeout 60 rados -p $pool rmsnap snap1 || return 1
+            else
+                timeout 60 rados -p $pool mksnap $snap || return 1
+            fi
+            # when this is done, the PG has the new map
+            timeout 60 rados -p $pool put third $dir/target || return 1
+            if [ $change = rmsnap ]; then
+                # there is no clone yet, so nothing removes one after this
+                for ((i = 0; i < 60; i++)); do
+                    [ $(trims_finished $dir $pool) -gt $before ] && break
+                    sleep 1
+                done
+                if [ $i = 60 ]; then
+                    echo "SETUP FAILED: $pool has not trimmed the snapshot"
+                    result=1
+                fi
+            fi
+            if ! kill -0 $client; then
+                echo "SETUP FAILED: the copy did not wait for osd.3"
+                result=1
+            fi
+            kill -CONT $(cat $dir/osd.3.pid) || return 1
+            if ! wait $client; then
+                echo "WRONG $pool: the copy failed"
+                result=1
+            fi
+            same_data $copied $pool target || result=1
+            clones=$(timeout 60 rados -p $pool listsnaps target | grep -c '^[0-9]')
+            if [ $change != rmsnap ]; then
+                same_data $dir/target $pool target $snap || result=1
+            elif [ $clones != 0 ]; then
+                echo "WRONG $pool/target: a clone for a snapshot that has gone"
+                result=1
+            fi
+        done
+    done
+    scrub_is_clean rep ec || result=1
+    no_osd_crashed $dir || result=1
+    no_temp_objects $dir || result=1
+    return $result
+}
+
 # request <pool> <object> <op>...: all in one request, see
 # src/test/crimson/test_copy_from.cc
 function request() {
