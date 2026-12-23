@@ -594,6 +594,77 @@ OpsExecuter::list_snaps_iertr::future<> OpsExecuter::do_list_snaps(
   return read_ierrorator::now();
 }
 
+OpsExecuter::copy_get_iertr::future<> OpsExecuter::do_copy_get(
+  OSDOp& osd_op)
+{
+  // the source side of a copy_from: see PrimaryLogPG::do_copy_get()
+  object_copy_data_t reply;
+  uint64_t max_len = 0;
+  bool decoded = false;
+  try {
+    auto p = osd_op.indata.cbegin();
+    decode(reply.cursor, p);
+    decode(max_len, p);
+    decoded = true;
+  } catch (const ceph::buffer::error&) {
+    logger().warn("do_copy_get: cannot decode the cursor");
+  }
+  if (!decoded) {
+    co_await copy_get_iertr::future<>(crimson::ct_error::invarg::make());
+  }
+  co_await read_copy_chunk(obc, max_len, osd_op.op.flags, reply);
+  encode(reply, osd_op.outdata, get_message().get_features());
+}
+
+OpsExecuter::copy_get_iertr::future<> OpsExecuter::read_copy_chunk(
+  ObjectContextRef src,
+  uint64_t max_len,
+  uint32_t flags,
+  object_copy_data_t& reply)
+{
+  const object_info_t& oi = src->obs.oi;
+  co_await pg->get_backend().copy_get(
+    src->obs, src->attr_cache, max_len, flags, reply);
+
+  reply.size = oi.size;
+  reply.mtime = oi.mtime;
+  ceph_assert(src->ssc);
+  if (oi.soid.is_snap()) {
+    const auto& clone_snaps = src->ssc->snapset.clone_snaps;
+    if (auto p = clone_snaps.find(oi.soid.snap); p != clone_snaps.end()) {
+      reply.snaps = p->second;
+    } else {
+      logger().error("read_copy_chunk: {} is not in snapset {}",
+		     oi.soid, src->ssc->snapset);
+      co_await copy_get_iertr::future<>(
+	crimson::ct_error::input_output_error::make());
+    }
+  } else {
+    reply.snap_seq = src->ssc->snapset.seq;
+  }
+  if (oi.is_data_digest()) {
+    reply.flags |= object_copy_data_t::FLAG_DATA_DIGEST;
+    reply.data_digest = oi.data_digest;
+  }
+  if (oi.is_omap_digest()) {
+    reply.flags |= object_copy_data_t::FLAG_OMAP_DIGEST;
+    reply.omap_digest = oi.omap_digest;
+  }
+  reply.truncate_seq = oi.truncate_seq;
+  reply.truncate_size = oi.truncate_size;
+  reply.watchers = oi.watchers;
+  if (reply.cursor.is_complete()) {
+    // The target puts them in its log, so that a request that the source
+    // has executed is not executed again there.
+    pg->get_log().get_log().get_object_reqids(
+      oi.soid, 10, &reply.reqids, &reply.reqid_return_codes);
+  }
+  logger().debug(
+    "read_copy_chunk: {} size={} data={} omap={} attrs={} offset={} complete={}",
+    oi.soid, reply.size, reply.data.length(), reply.omap_data.length(),
+    reply.attrs.size(), reply.cursor.data_offset, reply.cursor.is_complete());
+}
+
 OpsExecuter::interruptible_errorated_future<OpsExecuter::osd_op_errorator>
 OpsExecuter::execute_op(OSDOp& osd_op)
 {
@@ -916,6 +987,10 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
   case CEPH_OSD_OP_LIST_SNAPS:
     return do_snapset_op([this, &osd_op](const auto &os, const auto &ss) {
       return do_list_snaps(osd_op, os, ss);
+    });
+  case CEPH_OSD_OP_COPY_GET:
+    return do_read_op([this, &osd_op](auto&, const auto&) {
+      return do_copy_get(osd_op);
     });
 
   default:

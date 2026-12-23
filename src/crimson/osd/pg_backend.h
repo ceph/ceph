@@ -394,6 +394,20 @@ public:
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
 
+  /**
+   * copy_get
+   *
+   * Read the part of an object that a COPY_GET returns: the xattrs, the data
+   * and the omap from reply.cursor on, about max_len bytes in all. Moves
+   * reply.cursor on. The caller fills in the rest of reply.
+   */
+  read_ierrorator::future<> copy_get(
+    const ObjectState& os,
+    const ObjectContext::attr_cache_t& attr_cache,
+    uint64_t max_len,
+    uint32_t flags,
+    object_copy_data_t& reply);
+
   // OMAP
   ll_read_ierrorator::future<> omap_get_keys(
     const ObjectState& os,

@@ -4,6 +4,7 @@
 #include "pg_backend.h"
 
 #include <charconv>
+#include <limits>
 #include <optional>
 #include <fmt/format.h>
 #include <fmt/ostream.h>
@@ -1703,6 +1704,115 @@ PGBackend::omap_get_keys(
     }),
     ll_read_errorator::pass_further{}
   );
+}
+
+PGBackend::read_ierrorator::future<>
+PGBackend::copy_get(
+  const ObjectState& os,
+  const ObjectContext::attr_cache_t& attr_cache,
+  const uint64_t max_len,
+  const uint32_t flags,
+  object_copy_data_t& reply)
+{
+  const object_info_t& oi = os.oi;
+  object_copy_cursor_t& cursor = reply.cursor;
+  if (!os.exists || oi.is_whiteout()) {
+    logger().debug("{}: {} DNE", __func__, oi.soid);
+    co_await read_ierrorator::future<>(crimson::ct_error::enoent::make());
+  }
+
+  if (!cursor.attr_complete) {
+    for (const auto& [name, val] : attr_cache) {
+      if (name.size() > 1 && name[0] == '_') {
+	reply.attrs.emplace(name.substr(1), val);
+      }
+    }
+    cursor.attr_complete = true;
+  }
+
+  // signed: the last omap entry can take more than what is left
+  int64_t left = std::min<uint64_t>(
+    max_len, std::numeric_limits<int64_t>::max());
+
+  if (left > 0 && !cursor.data_complete) {
+    if (cursor.data_offset < oi.size) {
+      const uint64_t len =
+	std::min<uint64_t>(oi.size - cursor.data_offset, left);
+      co_await _read(
+	oi.soid, oi.size, cursor.data_offset, len, flags
+      ).safe_then_interruptible_tuple(
+	[&reply](auto&& bl) -> read_errorator::future<> {
+	  reply.data = std::move(bl);
+	  return read_errorator::now();
+	}, crimson::ct_error::input_output_error::handle([] {
+	  return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+	}),
+	read_errorator::pass_further{});
+      if (reply.data.length() != len) {
+	logger().error("{}: {} read {} of {} bytes at {}",
+		       __func__, oi.soid, reply.data.length(), len,
+		       cursor.data_offset);
+	co_await read_ierrorator::future<>(
+	  crimson::ct_error::object_corrupted::make());
+      }
+      if (!_read_verify_data(oi, reply.data)) {
+	co_await read_ierrorator::future<>(
+	  crimson::ct_error::object_corrupted::make());
+      }
+      left -= len;
+      cursor.data_offset += len;
+    }
+    if (cursor.data_offset >= oi.size) {
+      cursor.data_complete = true;
+    }
+  }
+
+  if (!oi.is_omap()) {
+    cursor.omap_complete = true;
+  } else if (left > 0 && cursor.data_complete && !cursor.omap_complete) {
+    if (cursor.omap_offset.empty()) {
+      reply.omap_header = co_await omap_get_header(
+	coll, ghobject_t{oi.soid}, flags);
+    }
+    const ObjectStore::omap_iter_seek_t start_from{
+      cursor.omap_offset, ObjectStore::omap_iter_seek_t::UPPER_BOUND};
+    const int64_t left_for_omap = left;
+    std::string last_key;
+    uint32_t num = 0;
+    ceph::bufferlist entries;
+    omap_iterate_cb_t callback = [&](
+      std::string_view key, std::string_view value) {
+      ++num;
+      encode(key, entries);
+      encode(value, entries);
+      left -= key.length() + 4 + value.length() + 4;
+      if (left <= 0) {
+	last_key = key;
+	return ObjectStore::omap_iter_ret_t::STOP;
+      }
+      return ObjectStore::omap_iter_ret_t::NEXT;
+    };
+    // SeaStore starts again if its transaction conflicts with another one
+    auto on_conflict = [&] {
+      num = 0;
+      entries.clear();
+      left = left_for_omap;
+      return ObjectStore::omap_iter_ret_t::NEXT;
+    };
+    const auto ret = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::omap_iterate>(
+	store, coll, ghobject_t{oi.soid}, start_from, callback, flags,
+	on_conflict);
+    if (ret == ObjectStore::omap_iter_ret_t::STOP) {
+      cursor.omap_offset = last_key;
+    } else {
+      cursor.omap_complete = true;
+    }
+    if (num > 0) {
+      encode(num, reply.omap_data);
+      reply.omap_data.claim_append(entries);
+    }
+  }
 }
 
 static
