@@ -529,6 +529,12 @@ target_link_libraries(ceph_test_bilog
 install(TARGETS ceph_test_bilog DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
+# unittest_rgw_form_params
+add_executable(unittest_rgw_form_params test_rgw_form_params.cc)
+add_ceph_unittest(unittest_rgw_form_params)
+target_link_libraries(unittest_rgw_form_params
+  rgw_common ${rgw_libs} ${UNITTEST_LIBS})
+
 add_executable(unittest_rgw_async_utils test_rgw_async_utils.cc)
 add_ceph_unittest(unittest_rgw_async_utils)
 target_link_libraries(unittest_rgw_async_utils ${rgw_libs} ${UNITTEST_LIBS})
