@@ -296,9 +296,14 @@ function names_test() {
         put_object $dir ns1 n$i || return 1
         put_object $dir 'ns 2' n$i || return 1
     done
-    # rados ls shows the key after the name
+    # rados ls shows the key after the name. SeaStore does not keep the key, so
+    # there the name comes without it.
     timeout 60 rados -p $POOL --object-locator key put located $dir/data || return 1
-    printf '\tlocated\tkey\n' >> $dir/names
+    if [ $store = seastore ]; then
+        printf '\tlocated\n' >> $dir/names
+    else
+        printf '\tlocated\tkey\n' >> $dir/names
+    fi
 
     # deleted objects, among those that stay
     for ((i = 1; i <= 8; i++)); do
