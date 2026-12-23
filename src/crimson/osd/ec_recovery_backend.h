@@ -7,6 +7,7 @@
 
 #include <seastar/core/future.hh>
 
+#include "crimson/common/gated.h"
 #include "crimson/common/type_helpers.h"
 #include "crimson/os/futurized_store.h"
 #include "crimson/os/futurized_collection.h"
@@ -47,7 +48,7 @@ public:
     eversion_t need) final;
 
   seastar::future<> on_stop() final {
-    return seastar::now();
+    return gate.close();
   }
 
   /// Forget the recoveries in progress: their messages belong to the
@@ -67,6 +68,9 @@ public:
     ceph::os::Transaction& t);
 
 private:
+  /// Work that nobody else waits for: stop() has to
+  crimson::common::Gated gate;
+
   /// The version of the object that the transaction which is submitted next
   /// completes, from on_local_recover() for commit_txn_send_replies(). The
   /// two run in one step.
@@ -81,6 +85,12 @@ private:
   void commit_txn_send_replies(
     ceph::os::Transaction&& txn,
     std::map<int, MOSDPGPushReply*> replies) override;
+
+  interruptible_future<> after_commit(
+    std::map<int, Ref<MOSDPGPushReply>> to_send,
+    epoch_t epoch,
+    std::optional<eversion_t> recovered,
+    eversion_t last_complete);
 
   void maybe_load_obc(
     const std::map<std::string, ceph::bufferlist, std::less<>>& raw_attrs,

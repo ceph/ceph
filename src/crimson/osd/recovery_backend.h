@@ -136,11 +136,17 @@ public:
 
   seastar::future<> stop() {
     for (auto& [soid, recovery_waiter] : recovering) {
-      // release now: obc_loader is destroyed before this backend, so
-      // the Manager dtors must not run after it
-      recovery_waiter->drop_clone_locks();
       recovery_waiter->stop();
+      // release now: obc_loader and obc_registry are destroyed before this
+      // backend, so nothing may drop a lock or an obc after that. A blocked
+      // op can hold recovery_waiter, so forgetting that is not enough.
+      recovery_waiter->drop_clone_locks();
+      recovery_waiter->pull_info.reset();
+      recovery_waiter->pushing.clear();
+      recovery_waiter->obc.reset();
     }
+    recovering.clear();
+    replica_push_targets.clear();
     for (auto& [soid, promise] : unfound) {
       promise.set_exception(
 	crimson::common::system_shutdown_exception());

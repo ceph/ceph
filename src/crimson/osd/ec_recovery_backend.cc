@@ -149,46 +149,59 @@ void ECRecoveryBackend::commit_txn_send_replies(
   if (recovered && pg.is_primary()) {
     pg.publish_stats_to_osd();
   }
-  std::ignore = std::move(committed).then([] {
-    // Some stores commit at once, and we would still be in the interruption
-    // context of our caller, which must not be nested with the one below.
-    return seastar::yield();
-  }).then([to_send=std::move(to_send), epoch, recovered, last_complete,
-	   pgref=Ref<PG>{&pg}, this]() mutable {
-    return interruptor::with_interruption(
-      [to_send=std::move(to_send), epoch, recovered, last_complete,
-       this]() mutable -> interruptible_future<> {
-      if (pg.has_reset_since(epoch)) {
-	// The recovery these replies belong to ended with the interval.
-	logger().debug("commit_txn_send_replies: dropping the replies of "
-		       "epoch {}", epoch);
+  gate.dispatch_in_background("commit_txn_send_replies", pg,
+    [committed=std::move(committed), to_send=std::move(to_send), epoch,
+     recovered, last_complete, pgref=Ref<PG>{&pg}, this]() mutable {
+    return std::move(committed).then([] {
+      // Some stores commit at once, and we would still be in the interruption
+      // context of our caller, which must not be nested with the one below.
+      return seastar::yield();
+    }).then([to_send=std::move(to_send), epoch, recovered, last_complete,
+	     pgref=std::move(pgref), this]() mutable {
+      return interruptor::with_interruption(
+	[to_send=std::move(to_send), epoch, recovered, last_complete,
+	 this]() mutable {
+	return after_commit(
+	  std::move(to_send), epoch, recovered, last_complete);
+      }, [](std::exception_ptr) {
 	return seastar::now();
-      }
-      if (recovered) {
-	// a scrub of this shard can wait for the object to be durable
-	pg.scrubber.on_log_update(*recovered);
-	pg.get_recovery_handler()->_committed_pushed_object(
-	  epoch, last_complete);
-      }
-      // A plain loop: seastar::do_for_each() moves on in a later task when
-      // the reactor needs to preempt, and would then go on with iterators
-      // into to_send, which goes with this lambda when it returns.
-      const int whoami = get_parent()->whoami_shard().osd;
-      auto own = to_send.extract(whoami);
-      for (auto& [osd, msg] : to_send) {
-	std::ignore = pg.get_shard_services().send_to_osd(
-	  osd,
-	  MessageURef{msg.detach()},
-	  pg.get_osdmap_epoch());
-      }
-      if (own) {
-	return handle_push_reply(std::move(own.mapped()));
-      }
-      return seastar::now();
-    }, [](std::exception_ptr) {
-      return seastar::now();
-    }, pgref, epoch).finally([pgref] {});
+      }, pgref, epoch).finally([pgref] {});
+    });
   });
+}
+
+RecoveryBackend::interruptible_future<>
+ECRecoveryBackend::after_commit(
+  std::map<int, Ref<MOSDPGPushReply>> to_send,
+  epoch_t epoch,
+  std::optional<eversion_t> recovered,
+  eversion_t last_complete)
+{
+  if (pg.has_reset_since(epoch)) {
+    // The recovery these replies belong to ended with the interval.
+    logger().debug("{}: dropping the replies of epoch {}", __func__, epoch);
+    return seastar::now();
+  }
+  if (recovered) {
+    // a scrub of this shard can wait for the object to be durable
+    pg.scrubber.on_log_update(*recovered);
+    pg.get_recovery_handler()->_committed_pushed_object(epoch, last_complete);
+  }
+  // A plain loop: seastar::do_for_each() moves on in a later task when
+  // the reactor needs to preempt, and would then go on with iterators
+  // into to_send, which goes when we return.
+  const int whoami = get_parent()->whoami_shard().osd;
+  auto own = to_send.extract(whoami);
+  for (auto& [osd, msg] : to_send) {
+    std::ignore = pg.get_shard_services().send_to_osd(
+      osd,
+      MessageURef{msg.detach()},
+      pg.get_osdmap_epoch());
+  }
+  if (own) {
+    return handle_push_reply(std::move(own.mapped()));
+  }
+  return seastar::now();
 }
 
 void ECRecoveryBackend::maybe_load_obc(
