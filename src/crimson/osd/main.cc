@@ -122,6 +122,16 @@ int main(int argc, const char* argv[])
 
           FatalSignal fatal_signal;
           seastar_apps_lib::stop_signal should_stop;
+          // OSD::stop() can only stop an OSD that has started, and without a
+          // monitor that may never happen. Until then a signal ends the
+          // process at once, as it does with a classic OSD. For the object
+          // store this is like a crash.
+          const bool is_osd = !config.count("mkkey") && !config.count("mkfs");
+          auto end_at_once = should_stop.abort_source().subscribe(
+            [is_osd]() noexcept {
+            logger().warn("told to stop before the startup was completed");
+            _exit(is_osd ? EXIT_SUCCESS : EXIT_FAILURE);
+          });
 
           if (config.count("debug")) {
             INFO("enabling debug logging");
@@ -298,6 +308,7 @@ int main(int argc, const char* argv[])
             DEBUG("starting OSD services");
             osd.start().get();
           }
+          end_at_once = std::nullopt;
           INFO("crimson startup completed");
 
           should_stop.wait().get();
