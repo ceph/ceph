@@ -256,6 +256,8 @@ public:
 	to_get.insert(*i);
       }
     }
+    if (to_get.empty())
+      return 0;
     int r = driver->get_keys(to_get, &_got);
     if (r < 0)
       return r;
