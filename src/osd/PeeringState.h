@@ -463,6 +463,10 @@ public:
       ObjectStore::Transaction &t, ghobject_t _next) = 0;
 
     // ======================= PG Merge =========================
+    /// Those of the PG features of this OSD that this PG lacks at the moment
+    virtual pg_feature_vec_t get_missing_pg_features() const {
+      return PG_FEATURE_NONE;
+    }
     virtual void clear_ready_to_merge() = 0;
     virtual void set_not_ready_to_merge_target(pg_t pgid, pg_t src) = 0;
     virtual void set_not_ready_to_merge_source(pg_t pgid) = 0;
@@ -2952,6 +2956,11 @@ public:
 
   /// Get pg features common to acting set
   pg_feature_vec_t get_pg_acting_features() const { return pg_acting_features; }
+
+  /// The PG features that this OSD reports to the primary
+  pg_feature_vec_t get_local_pg_features() const {
+    return local_pg_acting_features & ~pl->get_missing_pg_features();
+  }
 
   // Flush control interface
 private:

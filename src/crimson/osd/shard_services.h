@@ -882,6 +882,19 @@ public:
 
   static bool is_seastore_objectstore();
 
+  /// Whether the OSD can merge any two of its PGs. SeaStore can only do it
+  /// within one of its shards.
+  bool can_merge_all_pgs() const {
+    return store_shard_nums == 1 || !is_seastore_objectstore();
+  }
+  /// The same for a and b. True if one of them has no core yet.
+  bool can_merge_pgs(spg_t a, spg_t b) const {
+    return can_merge_all_pgs() ||
+      !pg_to_shard_mapping.in_different_stores(a, b);
+  }
+  /// Asks the monitor to stop merging PGs in the pool of source_pgid
+  seastar::future<> send_stop_pool_merge(pg_t source_pgid);
+
   // True if every merge source is co-located on the target PG's shard
   // (Seastore only). Uses the full sibling set so one source cannot commit
   // while another would abort.
@@ -1138,7 +1151,6 @@ private:
 
   seastar::future<> reset_target_merge_rendezvous(
     epoch_t epoch, spg_t target);
-  seastar::future<> send_stop_pool_merge(pg_t source_pgid);
   seastar::future<> abort_seastore_cross_shard_merge(
     epoch_t epoch,
     spg_t target,

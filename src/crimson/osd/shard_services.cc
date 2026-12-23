@@ -877,7 +877,7 @@ seastar::future<> OSDSingletonState::send_stop_pool_pg_merge(int64_t pool, pg_t 
   if (!pools_merge_stopped_reported.insert(pool).second) {
     co_return;
   }
-  DEBUG("seastore: asking monitor to stop PG merge for pool {} (pg {})",
+  DEBUG("asking monitor to stop PG merge for pool {} (pg {})",
         pool, pgid);
   co_await monc.send_message(crimson::make_message<MOSDPGStopMerge>(
     pool, pgid, MOSDPGStopMerge::REASON_CROSS_SHARD, osdmap->get_epoch()));

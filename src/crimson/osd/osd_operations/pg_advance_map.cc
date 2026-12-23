@@ -131,6 +131,7 @@ seastar::future<> PGAdvanceMap::advance()
   // fully advanced to `to`, so just activate the final map and commit.
   pg->handle_activate_map(rctx);
   DEBUG("{}: map activated", *this);
+  pg->check_pending_merge();
   if (do_init) {
     shard_services.pg_created(pg->get_pgid(), pg);
     INFO("PGAdvanceMap::start new pg {}", *pg);

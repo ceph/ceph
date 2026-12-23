@@ -928,7 +928,7 @@ void PeeringState::on_new_interval()
   // initialize features
   acting_features = CEPH_FEATURES_SUPPORTED_DEFAULT;
   upacting_features = CEPH_FEATURES_SUPPORTED_DEFAULT;
-  pg_acting_features = local_pg_acting_features;
+  pg_acting_features = get_local_pg_features();
   for (auto p = acting.begin(); p != acting.end(); ++p) {
     if (*p == CRUSH_ITEM_NONE)
       continue;
@@ -4160,7 +4160,7 @@ void PeeringState::fulfill_query(const MQuery& query, PeeringCtxWrapper &rctx)
 	get_osdmap_epoch(),
 	notify_info.second,
 	past_intervals,
-	local_pg_acting_features));
+	get_local_pg_features()));
   } else {
     update_history(query.query.history);
     fulfill_log(query.from, query.query, query.query_epoch);
@@ -6053,7 +6053,7 @@ boost::statechart::result PeeringState::Reset::react(const ActMap&)
 	ps->get_osdmap_epoch(),
 	ps->info,
 	ps->past_intervals,
-	ps->local_pg_acting_features));
+	ps->get_local_pg_features()));
   }
 
   ps->update_heartbeat_peers();
@@ -8633,7 +8633,7 @@ boost::statechart::result PeeringState::ReplicaActive::react(const ActMap&)
 	ps->get_osdmap_epoch(),
 	ps->info,
 	ps->past_intervals,
-	ps->local_pg_acting_features));
+	ps->get_local_pg_features()));
   }
   return discard_event();
 }
@@ -8806,7 +8806,7 @@ boost::statechart::result PeeringState::Stray::react(const ActMap&)
 	ps->get_osdmap_epoch(),
 	ps->info,
 	ps->past_intervals,
-	ps->local_pg_acting_features));
+	ps->get_local_pg_features()));
   }
   return discard_event();
 }
