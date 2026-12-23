@@ -124,10 +124,12 @@ struct ResolvedEndpoint {
   std::atomic<ResolvedIPsRef> resolved_ips;  // Per-IP connect_to strings with health status
   mutable std::atomic<size_t> ip_rr_index{0};    // round-robin index for IPs
   mutable std::atomic<ceph::real_time> last_failure_time; // most recent IP failure seen on this endpoint
+  std::atomic<ceph::real_time> last_resolved;    // when resolved_ips was last filled in
 
   ResolvedEndpoint()
     : resolved_ips(std::make_shared<ResolvedIPs>()),
-      last_failure_time(ceph::real_clock::zero()) {}
+      last_failure_time(ceph::real_clock::zero()),
+      last_resolved(ceph::real_clock::zero()) {}
 
   // Custom move constructor (required because of atomics)
   ResolvedEndpoint(ResolvedEndpoint&& other) noexcept
@@ -137,7 +139,8 @@ struct ResolvedEndpoint {
       port(other.port),
       resolved_ips(other.resolved_ips.load()),
       ip_rr_index(other.ip_rr_index.load()),
-      last_failure_time(other.last_failure_time.load())
+      last_failure_time(other.last_failure_time.load()),
+      last_resolved(other.last_resolved.load())
   {}
 
   // Delete copy operations

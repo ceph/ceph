@@ -55,6 +55,7 @@ static void store_resolved_ips(CephContext *cct, ResolvedEndpoint& res_ep,
   ldout(cct, 2) << "endpoint=" << res_ep.url << " resolved to "
                 << ips->size() << " IP addresses" << dendl;
   res_ep.resolved_ips.store(ips);
+  res_ep.last_resolved.store(ceph::real_clock::now());
 }
 
 void RGWRESTConn::resolve_endpoints() {
