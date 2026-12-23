@@ -31,6 +31,7 @@
 #include "osd/scrubber_common.h"
 #include "common/LogClient.h"
 #include <string>
+#include "PGLogRollback.h"
 #include "PGTransaction.h"
 #include "common/ostream_temp.h"
 #include "Coroutines.h"
@@ -61,7 +62,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
   * 3) Handling object access
   * 4) Handling scrub, deep-scrub, repair
   */
- class PGBackend {
+ class PGBackend : public PGLogRollback {
  public:
   virtual int object_stat(const hobject_t &hoid, struct stat* st) { return -1;};
    CephContext* cct;
@@ -444,7 +445,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    virtual unsigned int get_ec_data_chunk_count() const { return 0; };
    virtual int get_ec_stripe_chunk_size() const { return 0; };
    virtual bool get_ec_supports_crc_encode_decode() const = 0;
-   virtual uint64_t object_size_to_shard_size(const uint64_t size, shard_id_t shard) const { return size; };
+   uint64_t object_size_to_shard_size(const uint64_t size, shard_id_t shard) const override { return size; };
    virtual void dump_recovery_info(ceph::Formatter *f) const = 0;
    virtual bool get_is_nonprimary_shard(shard_id_t shard) const {
      return false; // Only EC has nonprimary shards.
@@ -461,13 +462,13 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    virtual shard_id_map<bufferlist> ec_decode_acting_set(
        const shard_id_map<bufferlist> &shard_map, int chunk_size) const = 0;
    virtual ECUtil::stripe_info_t ec_get_sinfo() const = 0;
-   virtual bool remove_ec_omap_journal_entry(const hobject_t &hoid, const ECOmapJournalEntry &entry) {
+   bool remove_ec_omap_journal_entry(const hobject_t &hoid, const ECOmapJournalEntry &entry) override {
      return false; // Only EC uses ec_omap_journal
    };
-   virtual std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid) {
+   std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid) override {
      return {0, false}; // Only EC uses ec_omap_journal
    };
-   virtual void omap_trim_delete_from_journal(const hobject_t &hoid, const version_t version) {};
+   void omap_trim_delete_from_journal(const hobject_t &hoid, const version_t version) override {};
    using OmapIterFunction = std::function<ObjectStore::omap_iter_ret_t(std::string_view, std::string_view)>;
    virtual int omap_iterate(
      ObjectStore::CollectionHandle &c_, ///< [in] collection
@@ -544,37 +545,6 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    /// submit callback to be called in order with pending writes
    virtual void call_write_ordered(std::function<void(void)> &&cb) = 0;
 
-   void try_stash(
-     const hobject_t &hoid,
-     version_t v,
-     ObjectStore::Transaction *t);
-
-   void rollback(
-     const pg_log_entry_t &entry,
-     ObjectStore::Transaction *t);
-
-   friend class LRBTrimmer;
-   void rollforward(
-     const pg_log_entry_t &entry,
-     ObjectStore::Transaction *t);
-
-   void trim(
-     const pg_log_entry_t &entry,
-     ObjectStore::Transaction *t);
-
-   void trim_after_remove(
-     const pg_log_entry_t &entry,
-     ObjectStore::Transaction *t);
-
-   void partial_write(
-     pg_info_t *info,
-     eversion_t previous_version,
-     const pg_log_entry_t &entry);
-
-   void remove(
-     const hobject_t &hoid,
-     ObjectStore::Transaction *t);
-
    /// Must a write be checked with check_rmw_reads() before it gets a version?
    /// @see ECCommon::RMWPipeline
    virtual bool rmw_reads_must_be_checked() const { return false; }
@@ -598,54 +568,36 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    void handle_recovery_delete(OpRequestRef op);
    void handle_recovery_delete_reply(OpRequestRef op);
 
-   /// Reapply old attributes
-   void rollback_setattrs(
+   // PGLogRollback
+   DoutPrefixProvider *rollback_get_dpp() const final {
+     return get_parent()->get_dpp();
+   }
+   coll_t rollback_get_coll() const final { return coll; }
+   pg_shard_t rollback_whoami() const final {
+     return get_parent()->whoami_shard();
+   }
+   bool rollback_is_primary() const final { return is_primary(); }
+   const pg_pool_t &rollback_get_pool() const final {
+     return get_parent()->get_pool();
+   }
+   epoch_t rollback_get_osdmap_epoch() const final {
+     return get_osdmap_epoch();
+   }
+   uint64_t rollback_get_osd_features() const final;
+   bool rollback_object_exists(const ghobject_t &oid) const final;
+   void rollback_set_snap_mapping(
      const hobject_t &hoid,
-     std::map<std::string, std::optional<ceph::buffer::list> > &old_attrs,
-     ObjectStore::Transaction *t,
-     bool only_oi);
-
-   /// Truncate object to rollback append
-   void rollback_append(
+     const std::set<snapid_t> &snaps,
+     ObjectStore::Transaction *t) final {
+     get_parent()->pgb_set_object_snap_mapping(hoid, snaps, t);
+   }
+   void rollback_clear_snap_mapping(
      const hobject_t &hoid,
-     uint64_t old_shard_size,
-     ObjectStore::Transaction *t);
-
-   /// Unstash object to rollback stash
-   void rollback_stash(
-     const hobject_t &hoid,
-     version_t old_version,
-     ObjectStore::Transaction *t);
-
-   /// Unstash object to rollback stash
-   void rollback_try_stash(
-     const hobject_t &hoid,
-     version_t old_version,
-     ObjectStore::Transaction *t);
-
-   /// Delete object to rollback create
-   void rollback_create(
-     const hobject_t &hoid,
-     ObjectStore::Transaction *t) {
-     remove(hoid, t);
+     ObjectStore::Transaction *t) final {
+     get_parent()->pgb_clear_object_snap_mapping(hoid, t);
    }
 
-   /// Clone the extents back into place
-   void rollback_extents(
-     version_t gen,
-     const uint64_t offset,
-     uint64_t length,
-     const hobject_t &hoid,
-     const uint64_t shard_size,
-     ObjectStore::Transaction *t);
  public:
-
-   /// Trim object stashed at version
-   void trim_rollback_object(
-     const hobject_t &hoid,
-     version_t gen,
-     ObjectStore::Transaction *t);
-
    /// Std::list objects in collection
    int objects_list_partial(
      const hobject_t &begin,
