@@ -643,6 +643,9 @@ int PeerReplayer::init() {
   auto nr_data_replayers = g_ceph_context->_conf.get_val<uint64_t>(
     "cephfs_mirror_max_datasync_threads");
   dout(20) << ": spawning " << nr_data_replayers << " snapshot data replayer(s)" << dendl;
+  // counted here and not when a thread starts running: a thread that exits
+  // early must not take itself for the last one.
+  m_active_datasync_threads = nr_data_replayers;
   while (nr_data_replayers-- > 0) {
     std::unique_ptr<SnapshotDataSyncThread> data_replayer(
       new SnapshotDataSyncThread(this));
@@ -2519,7 +2522,16 @@ bool PeerReplayer::SyncMechanism::wait_for_sync() {
   dout(20) << ": Waiting for data sync to be done to take snapshot - dir_root=" << m_dir_root
            << " current=" << m_current << " prev=" << (m_prev ? stringify(m_prev) : "")
 	   << " syncm=" << this << dendl;
-  sdq_cv.wait(lock, [this]{return m_sync_done || m_datasync_error;});
+  sdq_cv.wait(lock, [this] {
+    return m_sync_done || m_datasync_error ||
+           m_peer_replayer.get_active_datasync_threads() == 0;
+  });
+  if (!m_sync_done && !m_datasync_error) {
+    // The data sync threads exited (shutdown or blocklist) before they got
+    // to mark this syncm, nothing is going to process it.
+    m_datasync_error = true;
+    m_datasync_errno = m_peer_replayer.is_stopping() ? -EINPROGRESS : -EBLOCKLISTED;
+  }
   dout(20) << ": Woke up to take snapshot - dir_root=" << m_dir_root
            << " current=" << m_current << " prev=" << (m_prev ? stringify(m_prev) : "")
 	   << " syncm=" << this << dendl;
@@ -3596,12 +3608,9 @@ void PeerReplayer::mark_and_notify_syncms_to_backoff(int err) {
     std::unique_lock sdq_lock(syncm->get_sdq_lock());
     syncm->set_datasync_error_unlocked(err);
     syncm->mark_backoff_unlocked();
-    if (get_active_datasync_threads() == 1) { //Last thread
-      // To wake up crawler thread whose dataq process is not started
-      syncm->sdq_cv_notify_all_unlocked();
-    }
   }
-  // To wake up other datasync threads to speed up exit
+  // To wake up other datasync threads to speed up exit. The crawlers are
+  // woken up when the last datasync thread exits, see run_datasync().
   smq_cv.notify_all();
 }
 
@@ -3613,20 +3622,6 @@ void PeerReplayer::mark_all_syncms_to_backoff(int err) {
     syncm->set_datasync_error_unlocked(err);
     syncm->mark_backoff_unlocked();
   }
-}
-
-void PeerReplayer::notify_all_syncms_to_backoff() {
-  // caller holds the smq_lock, but no sdq_lock
-  ceph_assert(ceph_mutex_is_locked_by_me(smq_lock));
-  if (get_active_datasync_threads() == 1) { //Last thread
-    for (auto& syncm : syncm_q) {
-      std::unique_lock sdq_l(syncm->get_sdq_lock());
-      // To wake up crawler thread
-      syncm->sdq_cv_notify_all_unlocked();
-    }
-  }
-  // To wake up other datasync threads to speed up exit
-  smq_cv.notify_all();
 }
 
 void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
@@ -3745,8 +3740,8 @@ void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
       const bool syncm_backoff = syncm->get_backoff_unlocked();
       int syncm_errno = syncm->get_datasync_errno_unlocked();
       if (syncm_backoff && syncm_errno != -ECANCELED) {
-        sdq_l1.unlock();
-        notify_all_syncms_to_backoff(); //shutdown/blocklist
+        // shutdown/blocklist: wake up other datasync threads to speed up exit
+        smq_cv.notify_all();
         dout(5) << ": exiting snapshot data replayer=" << data_replayer
                 << " as client is blocklisted or mirroring is shutting down, error=" << syncm_errno << dendl;
         break; // exit
@@ -3775,6 +3770,21 @@ void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
       syncm->dec_in_flight_unlocked();
     }
   } // outer while
+
+  // This thread is exiting (shutdown or blocklist). A crawler waiting in
+  // wait_for_sync() can go on only when no datasync thread is left to use
+  // its syncm, so the last thread out wakes the crawlers up. The count is
+  // dropped under smq_lock: two threads exiting together cannot both see
+  // the other one as still running.
+  {
+    std::unique_lock smq_l(smq_lock);
+    if (--m_active_datasync_threads == 0) {
+      for (auto& syncm : syncm_q) {
+        std::unique_lock sdq_l(syncm->get_sdq_lock());
+        syncm->sdq_cv_notify_all_unlocked();
+      }
+    }
+  }
 }
 
 std::string PeerReplayer::format_time(double total_seconds_d) {
