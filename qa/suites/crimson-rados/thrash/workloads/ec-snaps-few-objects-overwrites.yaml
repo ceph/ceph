@@ -1,0 +1,34 @@
+# Few objects with many writes each: long runs of log entries for one object
+# to roll back or forward
+overrides:
+  ceph:
+    conf:
+      mon:
+        # the monitors take overwrites on BlueStore only
+        mon debug no require bluestore for ec overwrites: true
+tasks:
+- rados:
+    clients: [client.0]
+    ops: 4000
+    objects: 50
+    ec_pool: true
+    erasure_code_use_overwrites: true
+    # an EC pool of crimson OSDs has no omap
+    no_omap: true
+    erasure_code_profile:
+      name: crimsonprofile
+      k: 2
+      m: 2
+      crush-failure-domain: osd
+    op_weights:
+      read: 100
+      write: 100
+      append: 50
+      delete: 50
+      snap_create: 50
+      snap_remove: 50
+      setattr: 25
+      rmattr: 25
+      rollback: 0
+      # TODO: CEPH_OSD_OP_COPY_FROM
+      copy_from: 0
