@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# A write to an EC pool that only some of the shards applied must be undone
+# on the shards that did, once the PG has peered again: the PG log says how.
+# A write that every shard applied must be kept, and what was kept to undo
+# it must go.
+#
+# To get such a write without any help from the OSDs: stop the shards that
+# must miss it with SIGSTOP, send it, wait until the other shards have
+# committed it, then kill every OSD with SIGKILL. The stopped ones never get
+# to read it from their sockets.
+#
+# Run from build/:
+#   ../qa/run-standalone.sh crimson/ec-rollback.sh
+
+source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
+
+function run() {
+    local dir=$1
+    shift
+
+    export CEPH_MON="127.0.0.1:7223" # git grep '\<7223\>' : there must be only one
+    export CEPH_ARGS
+    CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
+    CEPH_ARGS+="--mon-host=$CEPH_MON "
+
+    local funcs=${@:-$(set | sed -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
+    for func in $funcs; do
+        setup $dir || return 1
+        $func $dir || return 1
+        teardown $dir || return 1
+    done
+}
+
+POOL=ecpool
+OSDS="0 1 2"
+
+# Three crimson OSDs on object store $2 and a k=2 m=1 pool with one PG, so
+# that all objects have the same primary and one log.
+function setup_cluster() {
+    local dir=$1
+    local store=$2
+
+    local -a store_args=(--osd-objectstore=$store)
+    if [ $store = seastore ]; then
+        store_args+=(--seastore-device-size=8G)
+    fi
+    run_mon $dir a --osd_pool_default_crimson=true || return 1
+    run_mgr $dir x || return 1
+    local id
+    for id in $OSDS; do
+        run_crimson_osd $dir $id "${store_args[@]}" \
+            --crimson-reactor-backend=epoll --debug-osd=20 || return 1
+    done
+    ceph osd erasure-code-profile set ecprofile k=2 m=1 \
+        crush-failure-domain=osd || return 1
+    create_pool $POOL 1 1 erasure ecprofile || return 1
+    ceph osd pool set $POOL allow_ec_overwrites true || return 1
+    ceph osd pool set $POOL min_size 2 || return 1
+    wait_for_clean || return 1
+}
+
+# the OSD's command line, as run_crimson_osd built it
+declare -A OSD_CMDLINE
+
+function save_command_lines() {
+    local dir=$1
+    local id
+    for id in $OSDS; do
+        local -a cmd
+        mapfile -d '' cmd < /proc/$(cat $dir/osd.$id.pid)/cmdline
+        OSD_CMDLINE[$id]=$(printf '%q ' "${cmd[@]}")
+    done
+}
+
+function up_from() {
+    ceph osd dump -f json | jq ".osds[] | select(.osd == $1) | .up_from"
+}
+
+# Wait for each to boot: with nodown set, the map calls it up all along.
+function start_osds() {
+    local -A before
+    local id
+    for id in "$@"; do
+        before[$id]=$(up_from $id)
+        eval "${OSD_CMDLINE[$id]}" '&'
+    done
+    for id in "$@"; do
+        local i
+        for ((i = 0; i < 90; i++)); do
+            [ "$(up_from $id)" != ${before[$id]} ] && break
+            sleep 1
+        done
+        if [ $i = 90 ]; then
+            echo "osd.$id did not boot"
+            return 1
+        fi
+    done
+}
+
+function no_osd_crashed() {
+    local dir=$1
+    if grep -l 'Stopping all shards\|ceph_assert\|Assertion .* failed' $dir/osd.*.log; then
+        echo "an OSD crashed"
+        return 1
+    fi
+}
+
+function commits() {
+    grep -c 'transaction commited!' $1/osd.$2.log
+}
+
+# interrupted_writes <dir> <positions> <function>...
+#
+# Run each function in the background: each sends one write. The shards at
+# the given positions of the acting set ("0" is the primary) apply the
+# writes, in this order. The others never see them. No client may get a
+# reply: the first write must need a shard that does not apply it.
+function interrupted_writes() {
+    local dir=$1
+    local positions=$2
+    shift 2
+
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]}
+    [ $primary = $(get_primary $POOL obj) ] || return 1
+    local -a appliers=() frozen=()
+    local i
+    for i in ${!acting[@]}; do
+        if [[ " $positions " == *" $i "* ]]; then
+            appliers+=(${acting[$i]})
+        else
+            frozen+=(${acting[$i]})
+        fi
+    done
+    echo "acting ${acting[*]}, applied by ${appliers[*]}, not by ${frozen[*]}"
+
+    save_command_lines $dir
+    ceph osd set noout || return 1
+    # the stopped OSDs miss their heartbeats
+    ceph osd set nodown || return 1
+    # let the roll-forward of earlier writes finish
+    sleep 5
+
+    local id
+    for id in ${frozen[@]}; do
+        kill -STOP $(cat $dir/osd.$id.pid) || return 1
+    done
+    local -a clients=()
+    local result=0
+    local func
+    for func in "$@"; do
+        local before=$(commits $dir $primary)
+        $func $dir &
+        clients+=($!)
+        for ((i = 0; i < 100; i++)); do
+            [ $(commits $dir $primary) -gt $before ] && break
+            sleep 0.2
+        done
+        if [ $i = 100 ]; then
+            echo "$func: the primary did not commit it"
+            result=1
+        fi
+    done
+    # the other shards that apply the writes: a write can skip a shard, so
+    # there is no number to wait for
+    sleep 2
+    # The stopped OSDs first: a client must not see its write complete, and
+    # must not send it again after the restart.
+    for id in ${frozen[@]}; do
+        kill -KILL $(cat $dir/osd.$id.pid)
+    done
+    for id in ${clients[@]}; do
+        if ! kill -KILL $id; then
+            echo "a client got a reply"
+            result=1
+        fi
+    done
+    for id in ${appliers[@]}; do
+        kill -KILL $(cat $dir/osd.$id.pid)
+    done
+    wait ${clients[@]} 2>/dev/null
+    [ $result = 0 ] || return 1
+
+    start_osds $OSDS || return 1
+    ceph osd unset nodown || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+}
+
+function make_file() {
+    dd if=/dev/urandom of=$1 bs=1024 count=$2 2>/dev/null
+}
+
+# One object for each kind of write. $dir/<object>.old holds what it has
+# before the write. 64 KiB is two whole stripes and more on a 16 KiB chunk.
+OBJECTS="full part append trunc remove attrs snapped"
+
+function make_objects() {
+    local dir=$1
+    local name
+    for name in $OBJECTS; do
+        make_file $dir/$name.old 64
+        rados -p $POOL put $name $dir/$name.old || return 1
+        rados -p $POOL setxattr $name colour old || return 1
+    done
+    rados -p $POOL mksnap snap1 || return 1
+    # the write to "snapped" makes a clone; the others must not
+    for name in full part append trunc remove attrs; do
+        make_file $dir/$name.old 64
+        rados -p $POOL put $name $dir/$name.old || return 1
+    done
+    make_file $dir/new.64 64
+    make_file $dir/new.4 4
+}
+
+function write_full()    { exec rados -p $POOL put full $1/new.64; }
+function write_part()    { exec rados -p $POOL put part $1/new.4 --offset 8192; }
+function write_append()  { exec rados -p $POOL append append $1/new.64; }
+function write_trunc()   { exec rados -p $POOL truncate trunc 5000; }
+function write_remove()  { exec rados -p $POOL rm remove; }
+function write_attrs()   { exec rados -p $POOL setxattr attrs colour new; }
+function write_create()  { exec rados -p $POOL put created $1/new.64; }
+function write_snapped() { exec rados -p $POOL put snapped $1/new.64; }
+WRITES="write_full write_part write_append write_trunc write_remove write_attrs write_create write_snapped"
+
+# Every object is as it was before the interrupted writes. Look at all of
+# them before failing: which ones are wrong says what is broken.
+function check_old() {
+    local dir=$1
+    local result=0
+    local name
+    for name in $OBJECTS; do
+        rm -f $dir/$name.out
+        if ! timeout 60 rados -p $POOL get $name $dir/$name.out; then
+            echo "WRONG $name: cannot read it"
+            result=1
+        elif ! cmp $dir/$name.old $dir/$name.out; then
+            echo "WRONG $name: not the old data"
+            result=1
+        fi
+        local colour=$(timeout 60 rados -p $POOL getxattr $name colour)
+        if [ "$colour" != old ]; then
+            echo "WRONG $name: xattr is '$colour'"
+            result=1
+        fi
+    done
+    timeout 60 rados -p $POOL stat created
+    case $? in
+        0) echo "WRONG created: it exists"; result=1;;
+        124) echo "WRONG created: stat hangs"; result=1;;
+    esac
+    if [ "$(timeout 60 rados -p $POOL listsnaps snapped | grep -c '^[0-9]')" != 0 ]; then
+        echo "WRONG snapped: it still has a clone"
+        timeout 60 rados -p $POOL listsnaps snapped
+        result=1
+    fi
+    return $result
+}
+
+# With each OSD down in turn, so that every shard's data is used
+function check_old_on_every_shard() {
+    local dir=$1
+    local result=0
+    check_old $dir || result=1
+    ceph osd set noout || return 1
+    local id
+    for id in $OSDS; do
+        echo "without osd.$id"
+        kill_daemons $dir KILL osd.$id || return 1
+        ceph osd down $id || return 1
+        wait_for_osd down $id || return 1
+        wait_for_peered || return 1
+        check_old $dir || result=1
+        start_osds $id || return 1
+        wait_for_clean || return 1
+    done
+    ceph osd unset noout || return 1
+    return $result
+}
+
+# Stop the OSDs and look in their stores for objects kept to undo a write.
+function no_rollback_objects() {
+    local dir=$1
+    local store=$2
+    local tool=ceph-objectstore-tool
+    [ $store = seastore ] && tool=crimson-objectstore-tool
+
+    # let the roll-forward of the last writes finish
+    sleep 5
+    kill_daemons $dir TERM osd || return 1
+    local result=0
+    local id
+    for id in $OSDS; do
+        $tool --type $store --data-path $dir/$id --op list > $dir/list.$id || return 1
+        if ! grep -q '"oid"' $dir/list.$id; then
+            echo "osd.$id: nothing listed"
+            return 1
+        fi
+        if grep '"generation"' $dir/list.$id; then
+            echo "WRONG osd.$id: rollback objects are left"
+            result=1
+        fi
+    done
+    return $result
+}
+
+function rollback_test() {
+    local dir=$1
+    local store=$2
+    local positions=$3
+
+    setup_cluster $dir $store || return 1
+    make_objects $dir || return 1
+    interrupted_writes $dir "$positions" $WRITES || return 1
+    local result=0
+    check_old_on_every_shard $dir || result=1
+    no_osd_crashed $dir || result=1
+    [ $result = 0 ] || return 1
+
+    # the PG takes the same writes now
+    local func
+    for func in $WRITES; do
+        ($func $dir) || return 1
+    done
+    rados -p $POOL get full $dir/full.out || return 1
+    cmp $dir/new.64 $dir/full.out || return 1
+    rados -p $POOL get snapped $dir/snapped.out -s snap1 || return 1
+    cmp $dir/snapped.old $dir/snapped.out || return 1
+    no_osd_crashed $dir || return 1
+    no_rollback_objects $dir $store || return 1
+}
+
+function TEST_rollback_primary_only_bluestore() {
+    rollback_test $1 bluestore "0"
+}
+
+function TEST_rollback_primary_only_seastore() {
+    rollback_test $1 seastore "0"
+}
+
+function TEST_rollback_no_parity_bluestore() {
+    rollback_test $1 bluestore "0 1"
+}
+
+function TEST_rollback_no_parity_seastore() {
+    rollback_test $1 seastore "0 1"
+}
+
+function TEST_rollback_no_shard_1_bluestore() {
+    rollback_test $1 bluestore "0 2"
+}
+
+function TEST_rollback_no_shard_1_seastore() {
+    rollback_test $1 seastore "0 2"
+}
+
+# Writes that completed stay after every OSD was killed, and leave nothing.
+function rollforward_test() {
+    local dir=$1
+    local store=$2
+
+    setup_cluster $dir $store || return 1
+    make_objects $dir || return 1
+    save_command_lines $dir
+    ceph osd set noout || return 1
+    local func
+    for func in $WRITES; do
+        ($func $dir) || return 1
+    done
+    local id
+    for id in $OSDS; do
+        kill -KILL $(cat $dir/osd.$id.pid)
+    done
+    start_osds $OSDS || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+
+    cp $dir/part.old $dir/part.new
+    dd if=$dir/new.4 of=$dir/part.new bs=1024 seek=8 conv=notrunc || return 1
+    cat $dir/append.old $dir/new.64 > $dir/append.new
+    head -c 5000 $dir/trunc.old > $dir/trunc.new
+    cp $dir/new.64 $dir/full.new
+    cp $dir/new.64 $dir/created.new
+    cp $dir/new.64 $dir/snapped.new
+    local name
+    for name in full part append trunc created snapped; do
+        rados -p $POOL get $name $dir/$name.out || return 1
+        cmp $dir/$name.new $dir/$name.out || return 1
+    done
+    [ "$(rados -p $POOL getxattr attrs colour)" = new ] || return 1
+    ! rados -p $POOL stat remove || return 1
+    no_osd_crashed $dir || return 1
+    no_rollback_objects $dir $store || return 1
+}
+
+function TEST_rollforward_bluestore() {
+    rollforward_test $1 bluestore
+}
+
+function TEST_rollforward_seastore() {
+    rollforward_test $1 seastore
+}
+
+main ec-rollback "$@"
