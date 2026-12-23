@@ -472,6 +472,15 @@ private:
     if ((state & fullbit::STATE_DIRTY) && pi->is_backtrace_updated())
       state |= fullbit::STATE_DIRTYPARENT;
 
+    // While the inode is dirty-pool the backtrace has not reached its old
+    // pools. The event that said so can be trimmed before the backtrace is
+    // stored, when a later event moves the inode to its own segment. Say it
+    // again, or a replay that starts after the first event stores the
+    // backtrace to the inode's own pool only.
+    if ((state & fullbit::STATE_DIRTYPARENT) && in->is_dirty_pool()) {
+      state |= fullbit::STATE_DIRTYPOOL;
+    }
+
     bufferlist snapbl;
     const sr_t *sr = in->get_projected_srnode();
     if (sr)
