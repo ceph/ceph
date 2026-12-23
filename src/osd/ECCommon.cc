@@ -16,6 +16,7 @@
 #include "ECCommon.h"
 #include "osd_perf_counters.h"
 
+#include <algorithm>
 #include <iostream>
 #include <sstream>
 #include <ranges>
@@ -688,6 +689,14 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
   }
   ceph_assert(reads_sent);
 
+#ifdef WITH_CRIMSON
+  const bool read_own_shard_now = true;
+#else
+  // All shards must read before later writes. The primary writes at once, see
+  // cache_ready(), so a message to itself would be too late.
+  const bool read_own_shard_now = std::ranges::any_of(
+    rop.to_read, [](const auto &r) { return r.second.overlaps_writes; });
+#endif
   std::optional<ECSubRead> local_read_op;
   std::vector<std::pair<int, Message*>> m;
   m.reserve(messages.size());
@@ -697,12 +706,10 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
     rop.in_progress.insert(pg_shard);
     shard_to_read_map[pg_shard].insert(rop.tid);
     read.tid = tid;
-#ifdef WITH_CRIMSON // crimson only
-    if (pg_shard == get_parent()->whoami_shard()) {
+    if (read_own_shard_now && pg_shard == get_parent()->whoami_shard()) {
       local_read_op = std::move(read);
       continue;
     }
-#endif
     auto *msg = new MOSDECSubOpRead;
     msg->set_priority(priority);
     msg->pgid = spg_t(get_info().pgid.pgid, pg_shard.shard);
@@ -739,7 +746,6 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
 
   dout(10) << __func__ << ": started " << rop << dendl;
 
-#if WITH_CRIMSON
   if (local_read_op) {
     dout(10) << __func__ << ": doing local read for " << rop << dendl;
     handle_sub_read_n_reply(
@@ -747,7 +753,6 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
       *local_read_op,
       rop.trace);
   }
-#endif
 }
 
 void ECCommon::ReadPipeline::get_want_to_read_shards(
@@ -958,6 +963,7 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct_for_rmw(
 
   map<hobject_t, read_request_t> for_read_op;
   for (auto &&[hoid, read_request]: to_read) {
+    read_request.overlaps_writes = true;
     const int r =
         get_min_avail_to_read_shards(hoid, false, false, read_request);
     ceph_assert(r == 0);
@@ -1005,7 +1011,18 @@ int ECCommon::ReadPipeline::send_all_remaining_reads(
   read_request_t &read_request = rop.to_read.at(hoid);
   // reset the old shard reads, we are going to read them again.
   read_request.shard_reads.clear();
-  return get_remaining_shards(hoid, rop.complete.at(hoid), read_request,
+  read_result_t &read_result = rop.complete.at(hoid);
+  if (read_request.overlaps_writes &&
+      read_result.errors.size() > read_request.started_over_for) {
+    // Earlier writes may have reached the shards since they answered. They do
+    // not change the extents of this read, but may change others that are read
+    // to decode a missing shard, and old data does not decode with new parity.
+    // So ask all shards again except those that failed.
+    read_request.started_over_for = read_result.errors.size();
+    read_result.buffers_read.clear();
+    read_result.processed_read_requests.clear();
+  }
+  return get_remaining_shards(hoid, read_result, read_request,
                               rop.for_recovery, want_attrs, want_omap_header,
                               want_omap_keys);
 }
