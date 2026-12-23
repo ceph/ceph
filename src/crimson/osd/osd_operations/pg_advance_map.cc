@@ -114,13 +114,20 @@ seastar::future<> PGAdvanceMap::start()
     // and the no-merge case both advance this epoch and keep iterating, so
     // the PG advances all the way to `to`, matching the classic OSD instead
     // of stalling at an intermediate epoch.
-    DEBUG("{}: advancing map to {}", *this, next_map->get_epoch());
-    // Baseline epoch for split detection: PG map epoch before advancing to next_map.
-    epoch_t split_epoch = pg->get_osdmap_epoch();
-    pg->handle_advance_map(next_map, rctx);
     DEBUG("{}: checking for splits between {} and {}",
-          *this, split_epoch, next_map->get_epoch());
-    co_await check_for_splits(split_epoch, std::move(next_map));
+          *this, current_epoch, next_map->get_epoch());
+    const auto split_children =
+      co_await check_for_splits(current_epoch, next_map);
+    if (!split_children.empty()) {
+      // The split commits transactions of its own. What is in rctx came
+      // before it, and may be about objects that the split moves away.
+      co_await commit_pending(rctx);
+    }
+    DEBUG("{}: advancing map to {}", *this, next_map->get_epoch());
+    pg->handle_advance_map(next_map, rctx);
+    if (!split_children.empty()) {
+      co_await split_pg(split_children, next_map);
+    }
   }
 
   // Normal completion, which also covers a completed merge target: the PG was
@@ -139,35 +146,40 @@ seastar::future<> PGAdvanceMap::start()
   exit_handle.cancel();
 }
 
-seastar::future<> PGAdvanceMap::check_for_splits(
+seastar::future<> PGAdvanceMap::commit_pending(PeeringCtx &rctx)
+{
+  // Without the epoch, a restart would do a merge again whose sources are
+  // already gone.
+  pg->get_peering_state().write_if_dirty(rctx.transaction);
+  co_await shard_services.dispatch_context_transaction(
+    pg->get_collection_ref(), rctx, pg->get_store_index());
+}
+
+seastar::future<std::set<spg_t>> PGAdvanceMap::check_for_splits(
     epoch_t old_epoch,
     cached_map_t next_map)
 {
   LOG_PREFIX(PGAdvanceMap::check_for_splits);
+  std::set<spg_t> children;
   cached_map_t old_map = co_await shard_services.get_map(old_epoch);
   if (!old_map->have_pg_pool(pg->get_pgid().pool())) {
     DEBUG("{} pool doesn't exist in epoch {}", pg->get_pgid(),
 	old_epoch);
-    co_return;
+    co_return children;
   }
   auto old_pg_num = old_map->get_pg_num(pg->get_pgid().pool());
   if (!next_map->have_pg_pool(pg->get_pgid().pool())) {
     DEBUG("{} pool doesn't exist in epoch {}", pg->get_pgid(),
         next_map->get_epoch());
-    co_return;
+    co_return children;
   }
   auto new_pg_num = next_map->get_pg_num(pg->get_pgid().pool());
   DEBUG(" pg_num change in e{} {} -> {}", next_map->get_epoch(),
                  old_pg_num, new_pg_num);
-  std::set<spg_t> children;
   if (new_pg_num && new_pg_num > old_pg_num) {
-    if (pg->pgid.is_split(
-	    old_pg_num,
-	    new_pg_num,
-	    &children)) {
-      co_await split_pg(children, next_map);
-    }
+    pg->pgid.is_split(old_pg_num, new_pg_num, &children);
   }
+  co_return children;
 }
 
 seastar::future<> PGAdvanceMap::split_pg(
@@ -178,6 +190,12 @@ seastar::future<> PGAdvanceMap::split_pg(
   DEBUG("{}: start", *this);
   auto pg_epoch = next_map->get_epoch();
   DEBUG("{}: epoch: {}", *this, pg_epoch);
+
+  // What handle_advance_map() left in rctx, such as the removal of temporary
+  // objects, is still about the whole PG. It does not include the new epoch,
+  // so a crash from here on repeats the split.
+  co_await shard_services.dispatch_context_transaction(
+    pg->get_collection_ref(), rctx, pg->get_store_index());
 
   unsigned new_pg_num = next_map->get_pg_num(pg->get_pgid().pool());
   pg->update_snap_mapper_bits(pg->get_pgid().get_split_bits(new_pg_num));
@@ -319,6 +337,7 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
     if (sources.empty()) {
       co_return merge_result_t{};
     }
+    co_await commit_pending(rctx);
 
     unsigned split_bits = pg->get_pgid().get_split_bits(new_pg_num);
     const auto& merge_meta =
@@ -337,6 +356,8 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
 {
   LOG_PREFIX(PGAdvanceMap::finish_merge_source);
   DEBUG("{}: committing rctx before handoff to target {}", *this, parent);
+  // see commit_pending()
+  pg->get_peering_state().write_if_dirty(rctx.transaction);
   co_await pg->complete_rctx(std::move(rctx));
   co_await pg->stop();
   co_await shard_services.register_merge_source(parent, pg->get_pgid());

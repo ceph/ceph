@@ -4,6 +4,7 @@
 #pragma once
 
 #include <iostream>
+#include <set>
 #include <seastar/core/future.hh>
 
 #include "crimson/osd/osd_operation.h"
@@ -60,8 +61,9 @@ public:
     spg_t parent;
   };
 
-  seastar::future<> check_for_splits(epoch_t old_epoch,
-                                     cached_map_t next_map);
+  /// The PGs that pg splits into when it advances to next_map, if any
+  seastar::future<std::set<spg_t>> check_for_splits(epoch_t old_epoch,
+                                                    cached_map_t next_map);
   seastar::future<merge_result_t> check_for_merges(epoch_t old_epoch,
                                                    cached_map_t next_map,
                                                    PeeringCtx &rctx);
@@ -78,6 +80,9 @@ public:
   }
 
 private:
+  /// Commit what earlier epochs left in rctx, along with the PG's epoch.
+  /// Its messages stay in rctx.
+  seastar::future<> commit_pending(PeeringCtx &rctx);
   seastar::future<merge_result_t> merge_pg(cached_map_t next_map,
                                            unsigned new_pg_num,
                                            unsigned old_pg_num,
