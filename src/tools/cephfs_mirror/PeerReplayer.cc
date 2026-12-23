@@ -1856,6 +1856,11 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
       offset += r;
     }
 
+    // do not go on to the next block, its result would hide the error
+    if (r < 0) {
+      break;
+    }
+
     --num_blocks;
     ++b;
   }
