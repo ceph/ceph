@@ -270,6 +270,24 @@ function check_created_again() {
     return $result
 }
 
+# primary_was_told_of_recovery <dir> <primary> <osd>
+#
+# An OSD that has recovered all it missed tells the primary, which has to take
+# this message. It makes no difference to an EC pool what it says.
+function primary_was_told_of_recovery() {
+    local dir=$1
+    local p=$2
+    local id=$3
+    local i
+    for ((i = 0; i < 20; i++)); do
+        grep -q "replica osd.$id lcod" $dir/osd.$p.log && return 0
+        sleep 1
+    done
+    echo "WRONG: osd.$p did not take the message that osd.$id has recovered"
+    grep 'unhandled message' $dir/osd.$p.log | head -5
+    return 1
+}
+
 # Objects are deleted while a shard is down. Recovery has to delete them on
 # this shard, or their old data turns up in new objects of the same name.
 function deleted_while_down() {
@@ -294,6 +312,10 @@ function deleted_while_down() {
     start_osds $id || return 1
     ceph osd unset noout || return 1
     wait_for_clean || return 1
+    # the primary itself has nobody to tell
+    if [ $position != 0 ]; then
+        primary_was_told_of_recovery $dir ${acting[0]} $id || return 1
+    fi
 
     # 4 KiB after a hole of 80 KiB
     make_file $dir/new 4
