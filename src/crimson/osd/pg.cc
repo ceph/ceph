@@ -2676,12 +2676,15 @@ void PG::send_message_osd_cluster(int osd, MOSDPGPush* msg, epoch_t from_epoch)
 {
   logger().debug("{}: MOSDPGPush from_epoch {} to osd.{}",
                  __func__, from_epoch, osd);
-  if (whoami_shard().osd == osd) {
+  // another shard of this PG can be on this OSD
+  if (whoami_shard() == pg_shard_t(osd, msg->pgid.shard)) {
     // If the push completes a clone, handle_push() may wait for the snap
     // mapper before it applies the push. That part, the commit and the reply
-    // run on after this returns, and nothing here needs them done
+    // run on after this returns, and nothing here needs them done.
+    // The message comes with one reference, which is ours.
     std::ignore =
-      static_cast<ECRecoveryBackend&>(*recovery_backend).handle_push(msg);
+      static_cast<ECRecoveryBackend&>(*recovery_backend).handle_push(
+	Ref<MOSDPGPush>{msg, false});
   } else {
     std::vector wrapped_msg {
       std::make_pair(osd, static_cast<Message*>(msg))

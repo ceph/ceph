@@ -227,11 +227,16 @@ ECRecoveryBackend::after_commit(
     pg.scrubber.on_log_update(*recovered);
     pg.get_recovery_handler()->_committed_pushed_object(epoch, last_complete);
   }
+  // All replies are for the primary. If that is not us, it can still be on
+  // this OSD, with another shard of the PG.
+  decltype(to_send)::node_type own;
+  if (const auto whoami = get_parent()->whoami_shard();
+      whoami == get_parent()->primary_shard()) {
+    own = to_send.extract(whoami.osd);
+  }
   // A plain loop: seastar::do_for_each() moves on in a later task when
   // the reactor needs to preempt, and would then go on with iterators
   // into to_send, which goes when we return.
-  const int whoami = get_parent()->whoami_shard().osd;
-  auto own = to_send.extract(whoami);
   for (auto& [osd, msg] : to_send) {
     std::ignore = pg.get_shard_services().send_to_osd(
       osd,
