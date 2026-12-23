@@ -66,6 +66,9 @@
 #   -x        stop the cluster after the run (default: leave it for inspection)
 #   -y        do not ask before destroying the existing cluster
 # Extra arguments after -- are passed to chaos.py.
+#
+# To run several at once on one host, give each its own CEPH_BUILD and its own
+# CEPH_PORT (first monitor port, default 30000).
 set -e
 . "$(dirname "$0")/env.sh"
 B=$CEPH_BUILD
@@ -177,9 +180,14 @@ CONFIG="$CONFIG zones=$ZONES"
 [ "$CRIMSON" = 1 ] && CONFIG="$CONFIG crimson($CRIMSON_STORE,smp=$CRIMSON_SMP,mem=$CRIMSON_MEM)"
 [ "$PG_LOG_DEBUG" = 1 ] && CONFIG="$CONFIG pg-log-debug"
 CONFIG="$CONFIG osds=$OSD logs=$LOG_LEVELS${DEBUG_LEVELS:+ debug=$DEBUG_LEVELS}"
-if pgrep -f '^python3 [c]haos.py' >/dev/null; then
-    echo "a chaos run is already in progress"; exit 1
-fi
+for p in $(pgrep -f '^python3 [c]haos.py' || true); do
+    # a run on the cluster of another build dir is no problem, if CEPH_PORT
+    # keeps their monitors apart; one that cannot be read may be on this one
+    other=$(tr '\0' '\n' 2>/dev/null < "/proc/$p/environ" | sed -n 's/^CEPH_BUILD=//p' || true)
+    if [ -z "$other" ] || [ "$(realpath -q "$other")" = "$(realpath "$B")" ]; then
+        echo "a chaos run is already in progress (pid $p)"; exit 1
+    fi
+done
 ver=$($B/bin/ceph-mon --version 2>/dev/null | head -1)
 top=$(git -C $B rev-parse --show-toplevel 2>/dev/null || true)
 WHERE="CEPH_BUILD=$B: ${ver:-ceph-mon --version failed}; source $top at $(git -C $B log -1 --format='%h %s' 2>/dev/null || true)"
