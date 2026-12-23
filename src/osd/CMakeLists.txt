@@ -46,6 +46,7 @@ set(osd_srcs
   ECTransactionL.cc
   ECUtilL.cc
   ECCommon.cc
+  ECReadReply.cc
   ECBackend.cc
   ECExtentCache.cc
   ECTransaction.cc

@@ -1519,6 +1519,7 @@ PG::submit_transaction(
   ObjectContextRef&& obc,
   ObjectContextRef&& new_clone,
   ObjectContextRef&& rollback_to,
+  ObjectContextRef&& head_obc,
   ceph::os::Transaction&& txn,
   osd_op_params_t&& osd_op_p,
   std::vector<pg_log_entry_t>&& log_entries)
@@ -1552,6 +1553,7 @@ PG::submit_transaction(
       std::move(obc),
       std::move(new_clone),
       std::move(rollback_to),
+      std::move(head_obc),
       std::move(txn),
       std::move(osd_op_p),
       peering_state.get_last_peering_reset(),

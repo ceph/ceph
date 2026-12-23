@@ -1,10 +1,12 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
-// Tests of crimson::osd::merge_ec_sub_read_reply(): how the crimson OSD folds
-// one shard's reply to an EC sub-read into the results of its read op.
+// Tests of ECCommon::merge_sub_read_reply(): how the crimson OSD (and the
+// classic one) folds one shard's reply to an EC sub-read into the results of
+// its read op.
 
 #include <cerrno>
+#include <list>
 #include <map>
 #include <ostream>
 
@@ -12,12 +14,12 @@
 
 #include "common/dout.h"
 #include "common/hobject.h"
-#include "crimson/osd/ec_read_reply.h"
 #include "include/buffer.h"
 #include "osd/ECCommon.h"
 #include "osd/ECMsgTypes.h"
 #include "osd/ECUtil.h"
 #include "osd/osd_types.h"
+#include "test/crimson/gtest_seastar.h"
 
 namespace {
 
@@ -43,6 +45,7 @@ struct ECReadReply : public ::testing::Test {
   std::map<hobject_t, read_request_t> to_read;
   std::map<hobject_t, read_result_t> complete;
   TestDpp dpp;
+  std::list<ECUtil::log_entry_t> debug_log;
 
   /**
    * A read of the first chunk of every shard (k + m of them), as a fast read
@@ -96,8 +99,13 @@ struct ECReadReply : public ::testing::Test {
     return reply;
   }
 
+  // on the reactor: the crimson dout reads the config of its shard
   void merge(ECSubReadReply reply) {
-    crimson::osd::merge_ec_sub_read_reply(sinfo, reply, to_read, complete, dpp);
+    seastar_test_suite_t::seastar_env.run([&] {
+      ECCommon::merge_sub_read_reply(
+        sinfo, false, reply, to_read, complete, debug_log, &dpp);
+      return seastar::now();
+    });
   }
 
   const read_result_t &result() const { return complete.at(hoid); }

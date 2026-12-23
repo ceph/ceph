@@ -127,6 +127,7 @@ private:
        crimson::osd::ObjectContextRef&& obc,
        crimson::osd::ObjectContextRef&& new_clone,
        crimson::osd::ObjectContextRef&& rollback_to,
+       crimson::osd::ObjectContextRef&& head_obc,
        ceph::os::Transaction&& txn,
        osd_op_params_t&& req,
        epoch_t min_epoch, epoch_t max_epoch,
@@ -147,7 +148,7 @@ private:
     pg_shard_t from,
     ECSubWrite &&op,
     crimson::osd::PG& pg);
-  // the primary's own sub-write
+  // the primary's own sub-write, and its reply to itself
   write_iertr::future<> handle_local_sub_write(
     pg_shard_t from,
     ECSubWrite &op,

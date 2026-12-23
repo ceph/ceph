@@ -26,9 +26,11 @@ namespace crimson::osd {
  * reactor needs to preempt, even when the future is already available, and
  * then() waits whenever send()'s future is not available yet.
  *
- * send(osd, msg) takes msg, and must send it before it returns, as
- * ShardServices::send_to_osd() does on the cluster lane that the PG uses.
- * Its futures are not waited for.
+ * send(osd, msg) takes msg, and must hand it on in order before it
+ * returns. ShardServices::send_to_osd() does: on the PG's cluster lane it
+ * sends msg before it returns; without one it submits msg to the core of
+ * the OSD singleton, and smp's FIFO keeps the order. Its futures are not
+ * waited for.
  */
 template <typename SendFunc>
 void send_all_in_order(

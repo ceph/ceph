@@ -1258,6 +1258,7 @@ public:
     ObjectContextRef&& obc,
     ObjectContextRef&& new_clone,
     ObjectContextRef&& rollback_to,
+    ObjectContextRef&& head_obc,
     ceph::os::Transaction&& txn,
     osd_op_params_t&& oop,
     std::vector<pg_log_entry_t>&& log_entries);
