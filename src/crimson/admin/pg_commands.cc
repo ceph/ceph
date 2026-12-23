@@ -308,20 +308,35 @@ public:
   {
     LOG_PREFIX(ScrubCommand::do_command);
     DEBUGDPP("deep: {}", *pg, deep);
-    return PG::interruptor::with_interruption([pg] {
-      pg->scrubber.enqueue_scrub_requested(deep);
-      return PG::interruptor::now();
-    }, [FNAME, pg](std::exception_ptr ep) {
-      DEBUGDPP("interrupted with {}", *pg, ep);
-    }, pg, pg->get_osdmap_epoch()).then([format] {
-      std::unique_ptr<Formatter> f{
-	Formatter::create(format, "json-pretty", "json-pretty")
-      };
-      f->open_object_section("scrub");
-      f->dump_bool("deep", deep);
-      f->dump_stream("stamp") << ceph_clock_now();
-      f->close_section();
-      return seastar::make_ready_future<tell_result_t>(std::move(f));
+    using result_t = crimson::osd::scrub::PGScrubber::request_result_t;
+    return seastar::do_with(
+      result_t{false, "the PG is peering"},
+      [FNAME, pg, format](result_t &result) mutable {
+      return PG::interruptor::with_interruption([pg, &result] {
+        result = pg->scrubber.enqueue_scrub_requested(deep);
+        return PG::interruptor::now();
+      }, [FNAME, pg](std::exception_ptr ep) {
+        DEBUGDPP("interrupted with {}", *pg, ep);
+      }, pg, pg->get_osdmap_epoch()).then([pg, format, &result] {
+        if (!result.accepted) {
+          // not EAGAIN: clients send the command again until it succeeds
+          return seastar::make_ready_future<tell_result_t>(tell_result_t{
+            -EBUSY,
+            fmt::format("can not scrub pg {}: {}",
+                        pg->get_pgid(), result.reason)});
+        }
+        std::unique_ptr<Formatter> f{
+          Formatter::create(format, "json-pretty", "json-pretty")
+        };
+        f->open_object_section("scrub");
+        f->dump_bool("deep", deep);
+        f->dump_stream("stamp") << ceph_clock_now();
+        if (!result.reason.empty()) {
+          f->dump_string("waiting_because", result.reason);
+        }
+        f->close_section();
+        return seastar::make_ready_future<tell_result_t>(std::move(f));
+      });
     });
   }
 };

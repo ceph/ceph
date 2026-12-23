@@ -2105,9 +2105,22 @@ seastar::future<> OSD::handle_scrub_command(
   }
   co_await seastar::parallel_for_each(std::move(m->scrub_pgs),
     [m, conn, this](spg_t pgid) {
-    return pg_shard_manager.start_pg_operation<
-      crimson::osd::ScrubRequested
-      >(m->deep, m->repair, conn, m->epoch, pgid).second;
+    return seastar::do_with(
+      std::string{}, [m, conn, pgid, this](std::string &notice) {
+      return pg_shard_manager.start_pg_operation<
+        crimson::osd::ScrubRequested
+        >(m->deep, m->repair, &notice, conn, m->epoch, pgid
+      ).second.then([&notice, this] {
+        if (notice.empty()) {
+          return seastar::now();
+        }
+        // The mgr does not wait for an answer, so the cluster log is the only
+        // way to tell the operator.
+        return seastar::smp::submit_to(PRIMARY_CORE, [&notice, this] {
+          clog->info() << notice;
+        });
+      });
+    });
   });
 }
 

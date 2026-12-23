@@ -70,7 +70,15 @@ ScrubRequested::ifut<> ScrubRequested::handle_event(PG &pg)
   // for the scheduler to pick up, not started immediately.
   // The scheduler will call start_scrub() which sets m_active_target before
   // calling handle_scrub_requested().
-  pg.scrubber.enqueue_scrub_requested(deep, repair);
+  const auto result = pg.scrubber.enqueue_scrub_requested(deep, repair);
+  if (!result.reason.empty()) {
+    *notice = fmt::format(
+      "pg {}: {} request {}: {}",
+      pg.get_pgid(),
+      repair ? "repair" : (deep ? "deep-scrub" : "scrub"),
+      result.accepted ? "has to wait" : "refused",
+      result.reason);
+  }
   return seastar::now();
 }
 

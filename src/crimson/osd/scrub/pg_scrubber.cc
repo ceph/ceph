@@ -891,14 +891,18 @@ void PGScrubber::handle_scrub_requested(bool deep)
   handle_event(events::start_scrub_t{deep});
 }
 
-void PGScrubber::enqueue_scrub_requested(bool deep, bool repair)
+PGScrubber::request_result_t PGScrubber::enqueue_scrub_requested(
+  bool deep, bool repair)
 {
   LOG_PREFIX(PGScrubber::enqueue_scrub_requested);
   DEBUGDPP("deep: {}, repair: {}", pg, deep, repair);
 
   if (!m_scrub_job->is_registered()) {
-    DEBUGDPP("PG not registered for scrubbing on this OSD", pg);
-    return;
+    INFODPP("PG not registered for scrubbing on this OSD", pg);
+    return {
+      false,
+      fmt::format("the PG was not clean since it last peered, its state is {}",
+                  pg.get_peering_state().get_pg_state_string())};
   }
 
   // Abort an ongoing scrub if it's of the lowest priority and stuck in replica reservations
@@ -925,6 +929,18 @@ void PGScrubber::enqueue_scrub_requested(bool deep, bool repair)
 
   DEBUGDPP("enqueued operator-requested {} {}", pg,
     deep_requested ? "deep" : "shallow", repair ? "repair" : "scrub");
+
+  // start_scrub() puts the request back into the queue while this is so
+  request_result_t ret{true, {}};
+  if (!pg.is_active_clean()) {
+    ret.reason = fmt::format(
+      "the PG is not clean, its state is {}",
+      pg.get_peering_state().get_pg_state_string());
+  } else if (pg.state_test(PG_STATE_SNAPTRIM) ||
+             pg.state_test(PG_STATE_SNAPTRIM_WAIT)) {
+    ret.reason = "the PG is trimming snapshots";
+  }
+  return ret;
 }
 
 void PGScrubber::handle_schedule_scrub(bool deep, int64_t offset)
