@@ -44,9 +44,9 @@ public:
   {
     // we have "ceph tell <pgid> <cmd>". and it is the ceph cli's responsibility
     // to add "pgid" to the cmd dict. as rados_pg_command() does not set it for
-    // us. moreover, and "pgid" is not listed in the command description, as user
-    // command format does not follow the convention of "<prefix> [<args>,...]"
-    // so we have to verify it on the server side.
+    // us. moreover, "pgid" is optional in the command descriptions, as in those
+    // of the classic osd: the cli adds it only after it has checked what the
+    // user typed. so we have to verify it on the server side.
     std::string pgid_str;
     pg_t pgid;
     if (!cmd_getval(cmdmap, "pgid", pgid_str)) {
@@ -101,7 +101,7 @@ public:
   explicit LogCommand(crimson::osd::OSD& osd) :
     PGCommand{osd,
               "log",
-              "name=pgid,type=CephPgid",
+              "name=pgid,type=CephPgid,req=false",
               "dump pg_log of a specific pg"}
   {}
 private:
@@ -149,7 +149,7 @@ public:
   explicit QueryCommand(crimson::osd::OSD& osd) :
     PGCommand{osd,
               "query",
-              "name=pgid,type=CephPgid",
+              "name=pgid,type=CephPgid,req=false",
               "show details of a specific pg"}
   {}
 private:
@@ -174,7 +174,7 @@ public:
   explicit ListUnfoundCommand(crimson::osd::OSD& osd) :
     PGCommand{osd,
               "list_unfound",
-              "name=pgid,type=CephPgid"
+              "name=pgid,type=CephPgid,req=false"
               " name=offset,type=CephString,req=false",
               "list unfound objects on this pg, perhaps starting at an offset given in JSON"}
   {}
@@ -296,7 +296,7 @@ public:
     PGCommand{
       osd,
       name,
-      "name=pgid,type=CephPgid",
+      "name=pgid,type=CephPgid,req=false",
       deep ? "deep scrub pg" : "scrub pg"}
   {}
 
@@ -349,7 +349,7 @@ public:
     PGCommand{
       osd,
       name,
-      "name=pgid,type=CephPgid "
+      "name=pgid,type=CephPgid,req=false "
       "name=time,type=CephInt,req=false",
       deep ? "Schedule a deep scrub by faking the scrub timestamps"
            : "Schedule a scrub by faking the scrub timestamps"}
@@ -395,7 +395,7 @@ public:
   explicit ScrubMetricsCommand(crimson::osd::OSD& osd) :
     PGCommand{osd,
               "scrub_metrics",
-              "name=pgid,type=CephPgid",
+              "name=pgid,type=CephPgid,req=false",
               "dump scrub metrics for a specific pg"}
   {}
 private:
@@ -434,7 +434,7 @@ public:
   explicit ScrubDebugCommand(crimson::osd::OSD& osd) :
     PGCommand{osd,
               "scrubdebug",
-              "name=pgid,type=CephPgid "
+              "name=pgid,type=CephPgid,req=false "
               "name=cmd,type=CephChoices,strings=block|unblock|set|unset "
               "name=value,type=CephString,req=false",
               "debug the scrubber"}

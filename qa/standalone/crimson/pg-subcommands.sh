@@ -118,7 +118,7 @@ function run() {
     elif [ -n "$PG_SUBCOMMANDS_FUNCS" ]; then
         funcs="$PG_SUBCOMMANDS_FUNCS"
     else
-        funcs="TEST_a_classic_save_outputs TEST_b_crimson_save_and_compare"
+        funcs="TEST_a_classic_save_outputs TEST_b_crimson_save_and_compare TEST_c_crimson_tell_pg"
     fi
     for func in $funcs ; do
         setup $dir || return 1
@@ -203,6 +203,35 @@ function TEST_b_crimson_save_and_compare() {
     done
 
     delete_pool $poolname
+}
+
+# "ceph tell <pgid> <command>": the client checks the command with the
+# description from the OSD, and adds the PG id only after that
+function TEST_c_crimson_tell_pg() {
+    local dir=$1
+
+    run_mon $dir a --osd_pool_default_size=1 --mon_allow_pool_size_one=true \
+      --osd_pool_default_crimson=true || return 1
+    run_mgr $dir x || return 1
+    run_crimson_osd $dir 0 || return 1
+
+    create_pool foo 1 1 || return 1
+    wait_for_clean || return 1
+    local pgid
+    pgid=$(get_pg foo obj) || return 1
+
+    local result=0
+    local cmd
+    for cmd in query log list_unfound scrub_metrics \
+            scrub deep-scrub schedule-scrub schedule-deep-scrub; do
+        if ! ceph --format json tell $pgid $cmd > $dir/out 2> $dir/err; then
+            echo "WRONG $cmd: $(tail -1 $dir/err)"
+            result=1
+        fi
+    done
+    ceph --format json tell $pgid query |
+        jq -e --arg pgid $pgid '.info.pgid == $pgid or .pgid == $pgid' || result=1
+    return $result
 }
 
 # Run cd build && ../qa/run-standalone.sh crimson/pg-subcommands.sh
