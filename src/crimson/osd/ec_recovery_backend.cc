@@ -53,15 +53,30 @@ ECRecoveryBackend::recover_object(
     auto& recovery_waiter = get_recovering(soid);
     recovery_waiter.obc = obc;
     recovery_waiter.obc->wait_recovery_read();
-    //logger().info("{}: starting {}", __func__, rop);
+    // An async recovery target may have missed another write while we waited
+    // for the lock. What we push is the object as it is now.
+    const eversion_t version = pg.is_missing_object(soid)
+      ? need : std::max(need, obc->obs.oi.version);
+    // The recovery only starts here. Its end, successful or not, is the end
+    // of what we return, so that the lock keeps writes away until then: a
+    // write between the reads and the push would be undone on the target.
+    // The recovery may end before continue_recovery_op() returns, and
+    // recovery_waiter and the recovery op are gone then.
+    auto recovered = recovery_waiter.wait_for_recovered();
     assert(!recovery_ops.count(soid));
-    recovery_ops[soid] =
-      ECCommon::RecoveryBackend::recover_object(soid, need, head, obc);
-    assert(soid == recovery_ops[soid].hoid);
+    auto& op = recovery_ops[soid];
+    op = ECCommon::RecoveryBackend::recover_object(soid, version, head, obc);
+    assert(soid == op.hoid);
+    if (op.missing_on.empty()) {
+      logger().debug("recover_object: no shard misses {} any more", soid);
+      recovery_ops.erase(soid);
+      pg.get_recovery_handler()->abandon_recovery(soid);
+      return interruptor::now();
+    }
     RecoveryMessages m;
-    continue_recovery_op(recovery_ops[soid], &m);
-    dispatch_recovery_messages(m, 0/* FIXME: priority */);
-    return seastar::now();
+    continue_recovery_op(op, &m);
+    dispatch_recovery_messages(m, pg.get_recovery_op_priority());
+    return interruptor::make_interruptible(std::move(recovered));
   }, /* resolve_clone = */ false).handle_error_interruptible(
     crimson::osd::PG::load_obc_ertr::all_same_way([this, soid, need](auto& code) {
     logger().error("recover_object saw error code {} for the primary's own "

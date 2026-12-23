@@ -1950,7 +1950,12 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
 
       if (r != 0) {
         // we must have lost a recovery source
+#ifndef WITH_CRIMSON
         ceph_assert(!op.recovery_progress.first);
+#else
+        // Nor is it unexpected for the first chunk: crimson looks for the
+        // sources before it waits for a recovery slot and the object lock.
+#endif
         dout(10) << __func__ << ": canceling recovery op for obj " << op.hoid
                  << dendl;
         // in crimson

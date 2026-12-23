@@ -1524,6 +1524,7 @@ private:
   bool can_discard_replica_op(const Message& m, epoch_t m_map_epoch) const;
   bool can_discard_op(const MOSDOp& m) const;
   void context_registry_on_change();
+public:
   bool is_missing_object(const hobject_t& soid) const final {
     return get_local_missing().is_missing(soid);
   }
@@ -1534,6 +1535,7 @@ private:
 	oid, get_actingset(), v);
   }
 
+private:
   // check if any head or clone of this object is missing
   bool is_missing_head_and_clones(const hobject_t &hoid);
 
