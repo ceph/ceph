@@ -20,6 +20,7 @@
 
 #include "include/utime_fmt.h"
 
+#include "common/Clock.h"
 #include "common/hobject.h"
 
 #include "messages/MOSDOp.h"
@@ -1607,14 +1608,22 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   if (op_info.allows_returnvec()) {
     log_entries.back().set_op_returns(m->ops);
   }
+  const eversion_t version = log_entries.rbegin()->version;
+  co_await submit_log_entries(std::move(log_entries), rep_tid);
+  co_return version;
+}
+
+PG::interruptible_future<> PG::submit_log_entries(
+  mempool::osd_pglog::list<pg_log_entry_t> log_entries,
+  ceph_tid_t rep_tid)
+{
   ceph_assert(is_primary());
   ceph_assert(!log_entries.empty());
   ceph_assert(log_entries.rbegin()->version >= projected_last_update);
-  const eversion_t version = log_entries.rbegin()->version;
-  projected_last_update = version;
+  projected_last_update = log_entries.rbegin()->version;
 
   // On an EC pool, writes with an earlier version can still be waiting for
-  // the reads they need. Every shard has to log this entry after those of
+  // the reads they need. Every shard has to log our entries after those of
   // the earlier writes and before those of later ones, so let the backend
   // call this when it is our turn. It must not wait: the next write can be
   // sent as soon as it returns.
@@ -1634,7 +1643,152 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   co_await interruptor::make_interruptible(std::move(logged_fut));
 
   peering_state.update_trim_to();
-  co_return version;
+}
+
+seastar::future<std::pair<int, std::string>> PG::mark_unfound_lost(int what)
+{
+  using result_t = std::pair<int, std::string>;
+  if (what != pg_log_entry_t::LOST_DELETE) {
+    return seastar::make_ready_future<result_t>(
+      get_pgpool().info.is_erasure()
+      ? result_t{-EINVAL, "mode must be 'delete' for ec pool"}
+      : result_t{-EOPNOTSUPP, "mode 'revert' is not supported by crimson-osd"});
+  }
+  Ref<PG> ref{this};
+  return interruptor::with_interruption([this] {
+    return delete_unfound_objects();
+  }, [](std::exception_ptr) {
+    return seastar::make_ready_future<result_t>(
+      result_t{-EAGAIN, "the pg is peering again, not marking lost"});
+  }, ref, get_osdmap_epoch()).finally([ref] {});
+}
+
+PG::interruptible_future<std::pair<int, std::string>>
+PG::delete_unfound_objects()
+{
+  // see also PrimaryLogPG::mark_all_unfound_lost()
+  LOG_PREFIX(PG::delete_unfound_objects);
+  using result_t = std::pair<int, std::string>;
+  struct lost_object_t {
+    hobject_t oid;
+    eversion_t version;
+    RecoveryBackend::WaitForObjectRecoveryRef hold;
+  };
+  std::vector<lost_object_t> lost;
+  // unfound objects that have to wait for another call
+  unsigned skipped = 0;
+  const ceph_tid_t rep_tid = shard_services.get_tid();
+  {
+    auto unlocker = seastar::defer([this] {
+      submit_lock.unlock();
+    });
+    co_await interruptor::make_interruptible(submit_lock.lock());
+
+    if (!peering_state.is_active()) {
+      co_return result_t{-EAGAIN, "the pg is not active, try again"};
+    }
+    const auto& missing_loc = peering_state.get_missing_loc();
+    const auto num_unfound = missing_loc.num_unfound();
+    if (num_unfound == 0) {
+      co_return result_t{0, "pg has no unfound objects"};
+    }
+    if (!peering_state.all_unfound_are_queried_or_lost(get_osdmap())) {
+      co_return result_t{-EINVAL, fmt::format(
+	"pg has {} unfound objects but we haven't probed all sources, "
+	"not marking lost", num_unfound)};
+    }
+    if (peering_state.perform_deletes_during_peering()) {
+      co_return result_t{
+	-EOPNOTSUPP, "the osdmap does not have the recovery_deletes flag"};
+    }
+
+    mempool::osd_pglog::list<pg_log_entry_t> log_entries;
+    const utime_t mtime = ceph_clock_now();
+    eversion_t version = get_next_version();
+    for (const auto& [oid, item] : missing_loc.get_needs_recovery()) {
+      if (!missing_loc.is_unfound(oid)) {
+	continue;
+      }
+      if (auto obc = obc_registry.maybe_get_cached_obc(oid);
+	  obc && obc->is_request_pending()) {
+	// From before the object was lost. The request must not write the
+	// object after we have logged the delete.
+	DEBUGDPP("{} is in use", *this, oid);
+	++skipped;
+	continue;
+      }
+      // Until all shards have the entries, a copy can still turn up, and
+      // the primary logs them later than it sends them. Keep everyone from
+      // recovering the object until then, be it with the copy or by deleting
+      // it on a shard that does not have the entry yet.
+      auto [recovering, added] = recovery_backend->add_recovering(oid);
+      if (!added) {
+	DEBUGDPP("{} is being recovered", *this, oid);
+	++skipped;
+	continue;
+      }
+      pg_log_entry_t e(
+	pg_log_entry_t::LOST_DELETE, oid, version, item.need,
+	0, osd_reqid_t(), mtime, 0);
+      if (get_pgpool().info.require_rollback()) {
+	e.mod_desc.try_rmobject(version.version);
+      } else {
+	e.mark_unrollbackable();
+      }
+      DEBUGDPP("{}", *this, e);
+      log_entries.push_back(std::move(e));
+      lost.push_back(lost_object_t{oid, version, &recovering});
+      ++version.version;
+    }
+    if (lost.empty()) {
+      co_return result_t{
+	-EAGAIN, "the unfound objects are being recovered or in use, "
+	"try again"};
+    }
+    // The object contexts stay: requests that wait for the objects have a
+    // reference to them. See RecoveryBackend::local_recover_delete().
+
+    // the next scrub counts the objects again
+    peering_state.update_stats([](auto&, auto& stats) {
+      stats.stats_invalid = true;
+      return false;
+    });
+    co_await submit_log_entries(std::move(log_entries), rep_tid);
+  }
+  co_await complete_error_log(rep_tid, lost.back().version);
+  for (const auto& object : lost) {
+    recovery_handler->abandon_recovery(object.oid, object.hold.get());
+  }
+
+  // What is left to do is to recover the deletes. This also wakes up the
+  // client requests that wait for the objects.
+  if (peering_state.is_backfilling() || peering_state.is_backfill_unfound()) {
+    // backfill recovers only the objects that it pushes
+    for (const auto& object : lost) {
+      auto [op, recovered] = shard_services.start_operation<UrgentRecovery>(
+	object.oid, object.version, this, shard_services, get_osdmap_epoch());
+      co_await interruptor::make_interruptible(std::move(recovered));
+    }
+  }
+  if (peering_state.is_backfill_unfound()) {
+    std::ignore = shard_services.start_operation<LocalPeeringEvent>(
+      this, pg_whoami, pgid, get_osdmap_epoch(), get_osdmap_epoch(),
+      PeeringState::RequestBackfill{});
+  } else {
+    // ignored if recovery is running: it goes on with the new entries
+    std::ignore = shard_services.start_operation<LocalPeeringEvent>(
+      this, pg_whoami, pgid, get_osdmap_epoch(), get_osdmap_epoch(),
+      PeeringState::DoRecovery{});
+  }
+
+  auto msg = fmt::format(
+    "pg has {} objects unfound and apparently lost marking", lost.size());
+  if (skipped) {
+    msg += fmt::format(
+      "; {} more are in use or being recovered, try again", skipped);
+  }
+  INFODPP("{}", *this, msg);
+  co_return result_t{0, std::move(msg)};
 }
 
 void PG::send_log_missing(

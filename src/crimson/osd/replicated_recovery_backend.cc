@@ -351,11 +351,21 @@ RecoveryBackend::local_recover_delete(
   ObjectRecoveryInfo recovery_info;
   recovery_info.soid = soid;
   recovery_info.version = need;
+  const bool was_missing = pg.is_primary() && pg.is_missing_object(soid);
   // removes the object and its snap mapping, and takes it out of the missing
   // set, in one transaction
   co_await on_local_recover_persist(
     soid, recovery_info, true, std::move(txn), epoch_to_freeze,
     pg.get_peering_state().is_repair());
+  if (was_missing) {
+    // The obc can be from before the primary lost the object. Client requests
+    // still wait for the end of this recovery, and must then find that the
+    // object is gone. If the primary did not miss the object, they do not
+    // wait, and can have created it again by now.
+    if (auto obc = pg.obc_registry.maybe_get_cached_obc(soid)) {
+      obc->set_does_not_exist();
+    }
+  }
 }
 
 RecoveryBackend::interruptible_future<>

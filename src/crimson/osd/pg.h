@@ -1105,6 +1105,14 @@ public:
     ObjectContextRef obc,
     const std::error_code e,
     ceph_tid_t rep_tid);
+  /// Add entries that come without a transaction to the log of all shards.
+  /// Hold submit_lock from get_next_version() until this has ended. Then
+  /// wait with complete_error_log() for the other shards.
+  interruptible_future<> submit_log_entries(
+    mempool::osd_pglog::list<pg_log_entry_t> log_entries,
+    ceph_tid_t rep_tid);
+  /// See mark_unfound_lost()
+  interruptible_future<std::pair<int, std::string>> delete_unfound_objects();
   /// Send the entries to the other shards, and expect their replies
   void send_log_missing(
     const mempool::osd_pglog::list<pg_log_entry_t> &log_entries,
@@ -1439,10 +1447,9 @@ public:
 
     return num_bytes / num_objects;
   }
-  seastar::future<> mark_unfound_lost(int) {
-    // TODO: see PrimaryLogPG::mark_all_unfound_lost()
-    return seastar::now();
-  }
+  /// Give up the unfound objects. `what` is pg_log_entry_t::LOST_DELETE or
+  /// LOST_REVERT. Resolves to an errno (or 0) and a message for the user.
+  seastar::future<std::pair<int, std::string>> mark_unfound_lost(int what);
   interruptible_future<> find_unfound(epoch_t epoch_started);
   bool have_unfound() const {
     return peering_state.have_unfound();

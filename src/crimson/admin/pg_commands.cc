@@ -281,9 +281,9 @@ public:
       return seastar::make_ready_future<tell_result_t>(tell_result_t{
         -EINVAL, "mode must be 'revert' or 'delete'; mark not yet implemented"});
     }
-    return pg->mark_unfound_lost(op).then([] {
-      // TODO
-      return seastar::make_ready_future<tell_result_t>();
+    return pg->mark_unfound_lost(op).then([](auto&& result) {
+      auto& [r, msg] = result;
+      return tell_result_t{r, std::move(msg)};
     });
   }
 };
