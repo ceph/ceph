@@ -4400,6 +4400,12 @@ void PeeringState::merge_from(
     // combine stats
     info.stats.add(source->info.stats);
 
+    // The merged PG has purged only the snaps that all of its parts have
+    // purged. It has to trim the others again. If it reported them as purged,
+    // the monitor would drop them, and their clones in the other parts would
+    // stay.
+    info.purged_snaps.intersection_of(source->info.purged_snaps);
+
     // pull up last_update
     info.last_update = std::max(info.last_update, source->info.last_update);
 

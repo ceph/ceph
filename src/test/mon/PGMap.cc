@@ -19,7 +19,9 @@
 #include "gtest/gtest.h"
 
 #include "common/TextTable.h"
+#include "global/global_context.h"
 #include "include/stringify.h"
+#include "osd/OSDMap.h"
 
 using namespace std;
 
@@ -168,4 +170,156 @@ TEST(pgmap, dump_object_stat_sum_2)
   ASSERT_EQ(stringify(byte_u_t(0)), tbl.get(0, col++));
   ASSERT_EQ(percentify(0), tbl.get(0, col++));
   ASSERT_EQ(stringify(byte_u_t(avail/pool.size)), tbl.get(0, col++));
+}
+
+// When a PG has been merged into another one, a snap that only one of them had
+// purged does not count as purged until the merged PG says so.
+TEST(pgmap, purged_snaps_after_merge)
+{
+  constexpr int64_t POOL = 1;
+  OSDMap osdmap;
+  uuid_d fsid;
+  osdmap.build_simple(g_ceph_context, 0, fsid, 1);
+  auto set_pg_num = [&](unsigned pg_num, pg_merge_meta_t merge_meta = {}) {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.fsid = osdmap.get_fsid();
+    inc.new_pool_max = POOL;
+    pg_pool_t pool;
+    pool.type = pg_pool_t::TYPE_REPLICATED;
+    pool.size = 1;
+    pool.set_pg_num(pg_num);
+    pool.set_pgp_num(1);
+    pool.last_change = inc.epoch;
+    pool.last_pg_merge_meta = merge_meta;
+    inc.new_pools[POOL] = pool;
+    inc.new_pool_names[POOL] = "pool";
+    osdmap.apply_incremental(inc);
+  };
+
+  PGMap pgmap;
+  auto apply = [&](PGMap::Incremental &inc) {
+    inc.version = pgmap.version + 1;
+    pgmap.apply_incremental(g_ceph_context, inc);
+    pgmap.calc_purged_snaps();
+  };
+  auto is_purged = [&](snapid_t snap) {
+    auto p = pgmap.purged_snaps.find(POOL);
+    return p != pgmap.purged_snaps.end() && p->second.contains(snap);
+  };
+
+  // all PGs have purged snap 1, but only the targets 0 and 1 have purged 2
+  set_pg_num(4);
+  {
+    PGMap::Incremental inc;
+    for (unsigned ps = 0; ps < 4; ++ps) {
+      auto &stat = inc.pg_stat_updates[pg_t(ps, POOL)];
+      stat.state = PG_STATE_ACTIVE | PG_STATE_CLEAN;
+      stat.reported_epoch = osdmap.get_epoch();
+      stat.reported_seq = 5;
+      stat.purged_snaps.insert(1);
+      if (ps < 2) {
+	stat.purged_snaps.insert(2);
+      }
+    }
+    apply(inc);
+  }
+  EXPECT_TRUE(is_purged(1));
+  EXPECT_FALSE(is_purged(2));
+
+  // PG 3 and then PG 2 merge. The mgr gets both maps, and one more, at once.
+  pg_merge_meta_t merge_meta;
+  merge_meta.source_pgid = pg_t(2, POOL);
+  merge_meta.ready_epoch = osdmap.get_epoch() + 2;
+  set_pg_num(3);
+  set_pg_num(2, merge_meta);
+  set_pg_num(2, merge_meta);
+  ASSERT_LT(merge_meta.ready_epoch, osdmap.get_epoch());
+  {
+    PGMap::Incremental inc;
+    // reported, but not applied yet
+    auto &stat = inc.pg_stat_updates[pg_t(3, POOL)];
+    stat.state = PG_STATE_ACTIVE | PG_STATE_CLEAN;
+    stat.purged_snaps.insert(1);
+    PGMapUpdater::check_osd_map(g_ceph_context, osdmap, pgmap, &inc);
+    apply(inc);
+  }
+  EXPECT_EQ(pgmap.pg_stat.size(), 2u);
+  EXPECT_TRUE(is_purged(1));
+  EXPECT_FALSE(is_purged(2));
+  // A report from before the merge is older, and one of the merged PG newer,
+  // also if the PG has not seen the newest map.
+  const std::pair<epoch_t, version_t> merge_version(merge_meta.ready_epoch, 0);
+  for (const auto &[pgid, stat] : pgmap.pg_stat) {
+    EXPECT_EQ(stat.get_version_pair(), merge_version) << pgid;
+  }
+
+  // PG 1 merges, and the merge after that is stopped: the pool does not have
+  // the epoch of the merge any more.
+  set_pg_num(1);
+  {
+    PGMap::Incremental inc;
+    PGMapUpdater::check_osd_map(g_ceph_context, osdmap, pgmap, &inc);
+    apply(inc);
+  }
+  ASSERT_EQ(pgmap.pg_stat.size(), 1u);
+  EXPECT_EQ(pgmap.pg_stat.begin()->second.get_version_pair(),
+	    std::make_pair(osdmap.get_epoch(), version_t(0)));
+}
+
+// The last report of a merge target has no purged snaps. A later one, which is
+// also from before the merge, must be ignored all the same.
+TEST(pgmap, version_of_merge_target_without_purged_snaps)
+{
+  constexpr int64_t POOL = 1;
+  const pg_t target(0, POOL);
+  const pg_t source(1, POOL);
+  // whether the merged PG has reported before the mgr handles the map
+  for (bool reported : {false, true}) {
+    OSDMap osdmap;
+    uuid_d fsid;
+    osdmap.build_simple(g_ceph_context, 0, fsid, 1);
+    const epoch_t merge_epoch = osdmap.get_epoch() + 1;
+    OSDMap::Incremental osdmap_inc(merge_epoch);
+    osdmap_inc.fsid = osdmap.get_fsid();
+    osdmap_inc.new_pool_max = POOL;
+    pg_pool_t pool;
+    pool.type = pg_pool_t::TYPE_REPLICATED;
+    pool.size = 1;
+    pool.set_pg_num(1);
+    pool.set_pgp_num(1);
+    pool.last_change = merge_epoch;
+    pool.last_pg_merge_meta.source_pgid = source;
+    pool.last_pg_merge_meta.ready_epoch = merge_epoch;
+    osdmap_inc.new_pools[POOL] = pool;
+    osdmap_inc.new_pool_names[POOL] = "pool";
+    osdmap.apply_incremental(osdmap_inc);
+
+    PGMap pgmap;
+    PGMap::Incremental inc;
+    inc.version = 1;
+    for (pg_t pgid : {target, source}) {
+      auto &stat = inc.pg_stat_updates[pgid];
+      stat.state = PG_STATE_ACTIVE | PG_STATE_CLEAN;
+      stat.reported_epoch = merge_epoch - 1;
+      stat.reported_seq = 5;
+    }
+    if (reported) {
+      auto &stat = inc.pg_stat_updates[target];
+      stat.reported_epoch = merge_epoch;
+      stat.reported_seq = 1;
+      stat.purged_snaps.insert(1);
+    }
+    pgmap.apply_incremental(g_ceph_context, inc);
+
+    PGMap::Incremental merge_inc;
+    merge_inc.version = 2;
+    PGMapUpdater::check_osd_map(g_ceph_context, osdmap, pgmap, &merge_inc);
+    pgmap.apply_incremental(g_ceph_context, merge_inc);
+
+    ASSERT_EQ(pgmap.pg_stat.size(), 1u);
+    const auto &stat = pgmap.pg_stat.at(target);
+    EXPECT_EQ(stat.reported_epoch, merge_epoch);
+    EXPECT_EQ(stat.reported_seq, reported ? 1u : 0u);
+    EXPECT_EQ(stat.purged_snaps.contains(1), reported);
+  }
 }

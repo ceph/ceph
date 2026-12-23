@@ -144,6 +144,74 @@ function TEST_replicated_merge_seastore_reactors() {
     merge_test $1 replicated
 }
 
+# waits until PG 0 has purged the snapshot, while PG 1 is still trimming it
+function wait_for_half_trimmed() {
+    local try pool
+    pool=$(get_pool_id) || return 1
+    for try in $(seq 1 60); do
+        if ceph pg ls-by-pool $POOL -f json |
+                jq -e "[.pg_stats[] |
+                        select((.pgid == \"$pool.0\" and
+                                (.purged_snaps | length) > 0) or
+                               (.pgid == \"$pool.1\" and
+                                (.state | contains(\"snaptrim\"))))] |
+                       length == 2" > /dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    ceph pg ls-by-pool $POOL
+    echo "PG 0 has not purged the snapshot, or PG 1 is not trimming"
+    return 1
+}
+
+# PG 1 is merged into PG 0 before it has trimmed a snapshot that PG 0 has
+# purged. All clones are in PG 1. The merged PG has to trim the rest.
+function merge_while_trimming_test() {
+    local dir=$1
+    local type=$2
+    local BULK=200
+    local BULK_SNAPS=1
+    local BULK_SAMPLE=$(seq -f 'bulk%g' 1 4 $BULK)
+
+    start_cluster $dir $type 2 1 || return 1
+    local LOCATOR
+    LOCATOR=$(find_locator 1) || return 1
+    make_bulk $dir || return 1
+    ceph osd pool set $POOL crimson_allow_pg_merge true || return 1
+
+    # two clones each second
+    local id n
+    for id in $OSDS; do
+        ceph tell osd.$id config set osd_snap_trim_sleep 1 || return 1
+    done
+    ceph osd pool rmsnap $POOL bulksnap1 || return 1
+    wait_for_half_trimmed || return 1
+    set_pg_num 1 || return 1
+    wait_for_clean || return 1
+    n=$(count_clones $BULK_SAMPLE) || return 1
+    if [ "$n" = 0 ]; then
+        echo "SETUP FAILED: PG 1 has trimmed all clones before the merge"
+        return 1
+    fi
+
+    for id in $OSDS; do
+        ceph tell osd.$id config set osd_snap_trim_sleep 0 || return 1
+    done
+    wait_for_trim $BULK_SAMPLE || return 1
+    check_bulk $dir new || return 1
+    check_no_crash $dir || return 1
+}
+
+function TEST_replicated_merge_while_trimming() {
+    merge_while_trimming_test $1 replicated
+}
+
+function TEST_ec_merge_while_trimming_seastore() {
+    local STORE=seastore
+    merge_while_trimming_test $1 erasure
+}
+
 # The OSDs load the new PGs from their stores.
 function split_restart_test() {
     local dir=$1

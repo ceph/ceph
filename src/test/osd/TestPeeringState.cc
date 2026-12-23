@@ -4102,6 +4102,31 @@ TEST_F(PeeringStateTest, RebuildSpanPauseSharesWithReplicasImmediately) {
   }
 }
 
+// A snap that only one of two PGs has purged is not purged in the merged PG
+TEST_F(PeeringStateTest, MergePurgedSnaps) {
+  dout(0) << "== MergePurgedSnaps ==" << dendl;
+  create_rep_pool(2);
+  // osd.0 has the target, and the PG of osd.1 stands in for the source
+  test_create_peering_state();
+  test_init();
+  get_ps(0)->adjust_purged_snaps([](auto &purged_snaps) {
+    purged_snaps.insert(2, 3); // 2, 3, 4
+    purged_snaps.insert(8, 1);
+  });
+  get_ps(1)->adjust_purged_snaps([](auto &purged_snaps) {
+    purged_snaps.insert(3, 4); // 3, 4, 5, 6
+  });
+
+  std::map<spg_t, PeeringState *> sources{
+    {spg_t(pg_t(1, pool_id)), get_ps(1)}};
+  get_ps(0)->merge_from(sources, *get_ctx(0), 0, pg_merge_meta_t());
+
+  interval_set<snapid_t> expected;
+  expected.insert(3, 2);
+  const auto &purged_snaps = get_ps(0)->get_info().purged_snaps;
+  EXPECT_TRUE(purged_snaps == expected) << purged_snaps;
+}
+
 // ============================================================================
 // Clock offsets between OSDs, which the read leases depend on
 // ============================================================================
