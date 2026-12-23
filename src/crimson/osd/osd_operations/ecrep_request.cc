@@ -57,6 +57,29 @@ struct overloaded : Ts... { using Ts::operator()...; };
 template<class... Ts>
 overloaded(Ts...) -> overloaded<Ts...>;
 
+ECRepRequest::interruptible_future<bool>
+ECRepRequest::wait_and_check_stale(Ref<PG> pg)
+{
+  // with_interruption() compares with the epoch the PG had when it got the
+  // message, so it does not notice a message that was sent in an earlier
+  // interval and arrives after the PG moved on. To apply a sub-write then
+  // would add an entry to a log that peering has already settled.
+  co_await interruptor::make_interruptible(this->template with_blocking_event<
+    PG_OSDMapGate::OSDMapBlocker::BlockingEvent
+    >([this, pg](auto &&trigger) {
+      return pg->osdmap_gate.wait_for_map(std::move(trigger), get_epoch());
+    }));
+  const bool stale = std::visit([&pg](const auto& m) {
+    return pg->can_discard_replica_op(*m);
+  }, req);
+  if (stale) {
+    logger().debug("{}: dropping a message of epoch {}, from before the "
+		   "last peering reset or from an osd that is down",
+		   *this, get_epoch_sent_at());
+  }
+  co_return stale;
+}
+
 ECRepRequest::interruptible_future<>
 ECRepRequest::with_pg_interruptible(
   ShardServices &shard_services, Ref<PG> pg,
@@ -72,7 +95,11 @@ ECRepRequest::with_pg_interruptible(
   if (auto* write = std::get_if<Ref<MOSDECSubOpWrite>>(&req)) {
     co_await with_write(shard_services, pg, *write);
     co_return;
-  } else if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
+  }
+  if (co_await wait_and_check_stale(pg)) {
+    co_return;
+  }
+  if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
     // EC reads: distinguish client vs recovery generated via priority
     // matching classic: priority_to_scheduler_class for recovery EC reads
     cost = std::max<int>((*read)->get_cost(), 1);
@@ -133,6 +160,9 @@ ECRepRequest::with_write(
   // order they arrive. Take the throttle after it, or it could reorder
   // them.
   co_await this->template enter_stage<interruptor>(pg->repop_pipeline.process);
+  if (co_await wait_and_check_stale(pg)) {
+    co_return;
+  }
   // classic OSD uses SchedulerClass::immediate for EC write sub-ops
   // immediate bypasses mClock and goes directly to high_priority queue
   auto throttle = co_await interruptor::make_interruptible(
