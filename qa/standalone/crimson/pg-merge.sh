@@ -186,6 +186,55 @@ function TEST_replicated_merges_behind() {
     check_no_crash $dir || return 1
 }
 
+# An OSD is killed during overwrites, and merges the PGs when it is back. It
+# has kept what it needs to roll back the last of these writes. The merge must
+# remove that, also when SeaStore moves the objects of the source ahead of it,
+# which it does if there are more than 1024.
+function TEST_ec_merge_many_after_kill_seastore() {
+    local dir=$1
+    local STORE=seastore
+    local OSDS="0 1 2 3"
+    local WAIT_FOR_CLEAN_TIMEOUT=600
+    # half of them are in the source
+    local objects=6000
+
+    start_cluster $dir erasure 2 1 || return 1
+    ceph osd pool set $POOL allow_ec_overwrites true || return 1
+    write_many $objects || return 1
+    wait_for_clean || return 1
+
+    local pool osd try
+    pool=$(get_pool_id) || return 1
+    osd=$(get_pool_primary) || return 1
+    save_command_lines $dir
+    rm $dir/bench.out
+    write_many $objects --reuse-bench &
+    local writer=$!
+    # a line with the seconds, and the writes in flight
+    for try in $(seq 1 600); do
+        grep -qs '^ *[1-9][0-9]* \+[1-9][0-9] ' $dir/bench.out && break
+        sleep 0.1
+    done
+    kill_daemons $dir KILL osd.$osd || return 1
+    ceph osd down $osd || return 1
+    wait_for_osd down $osd || return 1
+    ceph osd out $osd || return 1
+    wait $writer || return 1
+
+    local kept
+    kept=$(list_rollback_objects $dir $osd) || return 1
+    if ! grep "\"$pool\.1[s\"]" <<< "$kept" > /dev/null; then
+        echo "SETUP FAILED: osd.$osd has nothing to roll back in PG 1"
+        return 1
+    fi
+
+    change_pg_num 1 || return 1
+    catch_up $osd || return 1
+    check_many $objects || return 1
+    check_no_crash $dir || return 1
+    no_rollback_objects $dir $osd || return 1
+}
+
 # waits until PG $1 is clean with osd.$2 and without osd.$3, which has removed
 # its copy
 function wait_for_move() {

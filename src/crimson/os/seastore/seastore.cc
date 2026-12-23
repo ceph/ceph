@@ -2420,6 +2420,8 @@ seastar::future<> SeaStore::Shard::move_onodes_ahead(
   if (moves.empty()) {
     co_return;
   }
+  // it is wrong with a few objects as well, but does no harm then
+  assert(!uses_moved_objects(ext_t, moves));
 
   std::size_t count = 0;
   ++(shard_stats.read_num);
@@ -2445,6 +2447,7 @@ seastar::future<> SeaStore::Shard::move_onodes_ahead(
     // ext_t itself can do it
     co_return;
   }
+  ceph_assert(!uses_moved_objects(ext_t, moves));
 
   std::size_t total = 0;
   for (const auto &move : moves) {
@@ -3667,6 +3670,54 @@ SeaStore::Shard::make_merge_move(
     cid, dest_cid, std::nullopt, {{ghobject_t(), ghobject_t::get_max()}}};
 }
 
+bool SeaStore::Shard::uses_moved_objects(
+  ceph::os::Transaction &ext_t,
+  const std::vector<onode_move_t> &moves)
+{
+  using ceph::os::Transaction;
+  // the objects of the ops so far, each with its collection
+  std::vector<std::pair<coll_t, ghobject_t>> used;
+  auto move = moves.begin();
+  for (auto i = ext_t.begin(); i.have_op();) {
+    auto op = i.decode_op();
+    switch (op->op) {
+    case Transaction::OP_SPLIT_COLLECTION2:
+    case Transaction::OP_MERGE_COLLECTION:
+      ceph_assert(move != moves.end());
+      for (const auto &[cid, oid] : used) {
+        if (cid != move->cid || is_moved_last(oid)) {
+          continue;
+        }
+        for (const auto &[begin, end] : move->ranges) {
+          if (begin <= oid && oid < end) {
+            return true;
+          }
+        }
+      }
+      ++move;
+      break;
+    case Transaction::OP_NOP:
+    case Transaction::OP_MKCOLL:
+    case Transaction::OP_RMCOLL:
+    case Transaction::OP_COLL_HINT:
+    case Transaction::OP_COLL_SET_BITS:
+      // these have no object
+      break;
+    case Transaction::OP_CLONE:
+    case Transaction::OP_CLONERANGE2:
+    case Transaction::OP_COLL_MOVE_RENAME:
+    case Transaction::OP_TRY_RENAME:
+      // both objects are in the same collection
+      used.emplace_back(i.get_cid(op->cid), i.get_oid(op->dest_oid));
+      [[fallthrough]];
+    default:
+      used.emplace_back(i.get_cid(op->cid), i.get_oid(op->oid));
+      break;
+    }
+  }
+  return false;
+}
+
 SeaStore::Shard::tm_iertr::future<std::size_t>
 SeaStore::Shard::_move_onodes(
   Transaction &t,
@@ -3681,9 +3732,7 @@ SeaStore::Shard::_move_onodes(
       auto [objects, cursor] = co_await onode_manager->list_onodes(
         t, move.cid, next, end, std::min<std::size_t>(max - moved, 4096));
       for (auto &oid : objects) {
-        if (!all &&
-            (oid.is_pgmeta() || oid.is_internal_pg_local() ||
-             oid.hobj.is_temp())) {
+        if (!all && is_moved_last(oid)) {
           continue;
         }
         auto onode = co_await onode_manager->get_onode(t, move.cid, oid

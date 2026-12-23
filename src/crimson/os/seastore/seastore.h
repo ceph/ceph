@@ -280,6 +280,8 @@ public:
      * are used. Until then, the new collection of a split has no pgmeta object.
      * Only ext_t moves the metadata objects of the PGs, which are needed to
      * submit it again, and temporary objects, which are deleted before that.
+     * Before the split or the merge, ext_t must not have an op on any other
+     * object that moves: the op would look for it in the old collection.
      *
      * @param max_steps for tests: return after that many transactions
      */
@@ -559,6 +561,16 @@ public:
     static onode_move_t make_merge_move(
       const coll_t &cid,
       const coll_t &dest_cid);
+    /// Whether move_onodes_ahead() leaves the object to ext_t
+    static bool is_moved_last(const ghobject_t &oid) {
+      return oid.is_pgmeta() || oid.is_internal_pg_local() ||
+        oid.hobj.is_temp();
+    }
+    /// Whether ext_t has an op on an object that would have moved already, see
+    /// move_onodes_ahead(). moves are those of ext_t, in its order.
+    static bool uses_moved_objects(
+      ceph::os::Transaction &ext_t,
+      const std::vector<onode_move_t> &moves);
     /// Moves up to max objects, returns how many it has moved. Unless all is
     /// set, leaves the metadata objects of the PG and temporary objects.
     tm_iertr::future<std::size_t> _move_onodes(

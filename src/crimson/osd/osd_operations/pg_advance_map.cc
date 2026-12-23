@@ -454,6 +454,10 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
          *this, parent);
     pg->get_peering_state().update_backfill_progress(
       hobject_t(), pg->get_info().stats, true, rctx.transaction);
+  } else {
+    // This removes objects by the name of our collection. SeaStore may have
+    // moved them out of it before it runs the transaction of the merge.
+    pg->get_peering_state().roll_forward_log(rctx.transaction);
   }
   // see commit_pending()
   pg->get_peering_state().force_write_state(rctx.transaction);

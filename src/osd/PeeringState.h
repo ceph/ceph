@@ -2516,6 +2516,14 @@ public:
     deleted = true;
   }
 
+  /// Rolls all entries of the log forward, which removes what is kept to roll
+  /// them back. merge_from() does it for all sources. This is for a source
+  /// whose objects may move before the transaction of the merge runs.
+  void roll_forward_log(ObjectStore::Transaction &t) {
+    PGLog::LogEntryHandlerRef handler{pl->get_log_handler(t)};
+    pg_log.roll_forward(&info, handler.get());
+  }
+
   /// Dirty info and write out
   void force_write_state(ObjectStore::Transaction &t) {
     dirty_info = true;

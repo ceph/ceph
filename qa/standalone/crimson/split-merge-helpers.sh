@@ -310,10 +310,14 @@ function check_and_trim_bulk() {
     check_bulk $dir new || return 1
 }
 
-# writes $1 small objects, each with content of its own
+# writes $1 small objects, each with content of its own. With --reuse-bench,
+# writes the same to the same objects again.
 function write_many() {
+    local objects=$1
+    shift
     timeout 7200 rados -p $POOL bench 7200 write -b 4096 -t 64 \
-        --max-objects $1 --run-name many --no-cleanup > $dir/bench.out
+        --max-objects $objects --run-name many --no-cleanup "$@" \
+        > $dir/bench.out
 }
 
 # checks that the $1 objects are there, and their content
@@ -326,4 +330,38 @@ function check_many() {
     fi
     timeout 7200 rados -p $POOL bench 7200 seq -t 64 --run-name many \
         > $dir/bench.out
+}
+
+# lists the objects that osd.$2 keeps to roll back EC writes. It must be down.
+function list_rollback_objects() {
+    local dir=$1
+    local id=$2
+    local tool=ceph-objectstore-tool
+    [ $STORE = seastore ] && tool=crimson-objectstore-tool
+    $tool --type $STORE --data-path $dir/$id --op list > $dir/list.$id ||
+        return 1
+    if ! grep -q '"oid"' $dir/list.$id; then
+        echo "osd.$id: nothing listed" >&2
+        return 1
+    fi
+    grep '"generation"' $dir/list.$id || true
+}
+
+# Stops all OSDs, and checks that the given ones keep nothing to roll back
+# writes that are complete. A scrub would remove it, see start_cluster.
+function no_rollback_objects() {
+    local dir=$1
+    shift
+    local id objects
+    # let the roll-forward of the last writes finish
+    sleep 5
+    kill_daemons $dir TERM osd || return 1
+    for id in "$@"; do
+        objects=$(list_rollback_objects $dir $id) || return 1
+        if [ -n "$objects" ]; then
+            head -5 <<< "$objects"
+            echo "WRONG: osd.$id has $(wc -l <<< "$objects") rollback objects left"
+            return 1
+        fi
+    done
 }
