@@ -638,15 +638,10 @@ void
 ErasureCodeIsaDefault::prepare()
 {
   // setup shared encoding table and coefficients
-  unsigned char** p_enc_table =
-    tcache.getEncodingTable(matrixtype, k, m);
-  ceph_assert(p_enc_table);
+  encode_tbls = tcache.getEncodingTable(matrixtype, k, m);
+  encode_coeff = tcache.getEncodingCoefficient(matrixtype, k, m);
 
-  unsigned char** p_enc_coeff =
-    tcache.getEncodingCoefficient(matrixtype, k, m);
-  ceph_assert(p_enc_coeff);
-
-  if (!*p_enc_coeff) {
+  if (!encode_coeff) {
     dout(10) << "[ cache tables ] creating coeff for k=" <<
       k << " m=" << m << dendl;
     // build encoding coefficients which need to be computed once for each (k,m)
@@ -664,12 +659,10 @@ ErasureCodeIsaDefault::prepare()
       // created in the meanwhile the locally allocated coefficients will be
       // freed by setEncodingCoefficient
     encode_coeff = tcache.setEncodingCoefficient(matrixtype, k, m, encode_coeff);
-  } else {
-    encode_coeff = *p_enc_coeff;
   }
   ceph_assert(encode_coeff);
 
-  if (!*p_enc_table) {
+  if (!encode_tbls) {
     dout(10) << "[ cache tables ] creating tables for k=" <<
       k << " m=" << m << dendl;
     // build encoding table which needs to be computed once for each (k,m)
@@ -680,8 +673,6 @@ ErasureCodeIsaDefault::prepare()
     // created in the meanwhile the locally allocated table will be
     // freed by setEncodingTable
     encode_tbls = tcache.setEncodingTable(matrixtype, k, m, encode_tbls);
-  } else {
-    encode_tbls = *p_enc_table;
   }
   ceph_assert(encode_tbls);
 

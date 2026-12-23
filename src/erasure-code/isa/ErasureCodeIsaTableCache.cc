@@ -140,11 +140,11 @@ ErasureCodeIsaTableCache::getDecodingTablesLru(int matrix_type)
 
 // -----------------------------------------------------------------------------
 
-unsigned char**
+unsigned char*
 ErasureCodeIsaTableCache::getEncodingTable(int matrix, int k, int m)
 {
   std::lock_guard lock{codec_tables_guard};
-  return getEncodingTableNoLock(matrix,k,m);
+  return *getEncodingTableNoLock(matrix,k,m);
 }
 
 // -----------------------------------------------------------------------------
@@ -162,11 +162,11 @@ ErasureCodeIsaTableCache::getEncodingTableNoLock(int matrix, int k, int m)
 
 // -----------------------------------------------------------------------------
 
-unsigned char**
+unsigned char*
 ErasureCodeIsaTableCache::getEncodingCoefficient(int matrix, int k, int m)
 {
   std::lock_guard lock{codec_tables_guard};
-  return getEncodingCoefficientNoLock(matrix,k,m);
+  return *getEncodingCoefficientNoLock(matrix,k,m);
 }
 
 // -----------------------------------------------------------------------------

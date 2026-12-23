@@ -78,8 +78,9 @@ public:
                                int k,
                                int m);
 
-  unsigned char** getEncodingTable(int matrix, int k, int m);
-  unsigned char** getEncodingCoefficient(int matrix, int k, int m);
+  // these return nullptr if there is no table yet
+  unsigned char* getEncodingTable(int matrix, int k, int m);
+  unsigned char* getEncodingCoefficient(int matrix, int k, int m);
 
   unsigned char** getEncodingTableNoLock(int matrix, int k, int m);
   unsigned char** getEncodingCoefficientNoLock(int matrix, int k, int m);
