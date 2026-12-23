@@ -521,7 +521,6 @@ PGBackend::stat(
 
 PGBackend::write_iertr::future<> PGBackend::_writefull(
   ObjectState& os,
-  off_t truncate_size,
   const bufferlist& bl,
   ceph::os::Transaction& txn,
   osd_op_params_t& osd_op_params,
@@ -532,13 +531,8 @@ PGBackend::write_iertr::future<> PGBackend::_writefull(
   if (existing && is_erasure()) {
     txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, 0);
   } else if (existing && bl.length() < os.oi.size) {
-
+    // update_size_and_usage() below needs the old size
     txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, bl.length());
-    truncate_update_size_and_usage(delta_stats, os.oi, truncate_size);
-
-    osd_op_params.clean_regions.mark_data_region_dirty(
-      bl.length(),
-      os.oi.size - bl.length());
   }
   if (bl.length()) {
     txn.write(
@@ -741,19 +735,19 @@ PGBackend::write_iertr::future<> PGBackend::write(
     if (os.exists && !os.oi.is_whiteout()) {
       txn.truncate(coll->get_cid(),
                    ghobject_t{os.oi.soid}, op.extent.truncate_size);
-      if (op.extent.truncate_size != os.oi.size) {
-        os.oi.size = length;
-        if (op.extent.truncate_size < os.oi.size) {
-          interval_set<uint64_t> trim;
-          trim.insert(op.extent.truncate_size,
-            os.oi.size - op.extent.truncate_size);
-          osd_op_params.modified_ranges.union_of(trim);
-          osd_op_params.clean_regions.mark_data_region_dirty(
-            op.extent.truncate_size, os.oi.size - op.extent.truncate_size);
-          os.oi.clear_data_digest();
-        }
+      if (op.extent.truncate_size < os.oi.size) {
+        interval_set<uint64_t> trim;
+        trim.insert(op.extent.truncate_size,
+          os.oi.size - op.extent.truncate_size);
+        osd_op_params.modified_ranges.union_of(trim);
+        osd_op_params.clean_regions.mark_data_region_dirty(
+          op.extent.truncate_size, os.oi.size - op.extent.truncate_size);
       }
-      truncate_update_size_and_usage(delta_stats, os.oi, op.extent.truncate_size);
+      if (op.extent.truncate_size != os.oi.size) {
+        truncate_update_size_and_usage(
+          delta_stats, os.oi, op.extent.truncate_size);
+        os.oi.clear_data_digest();
+      }
     }
     os.oi.truncate_seq = op.extent.truncate_seq;
     os.oi.truncate_size = op.extent.truncate_size;
@@ -863,7 +857,6 @@ PGBackend::write_iertr::future<> PGBackend::writefull(
 
   return _writefull(
     os,
-    op.extent.truncate_size,
     osd_op.indata,
     txn,
     osd_op_params,
@@ -1013,13 +1006,15 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
       os.oi.clear_data_digest();
     }
 
+    // update_size_and_usage() changes the size
+    const uint64_t offset = os.oi.size;
     txn.write(coll->get_cid(), ghobject_t{os.oi.soid},
-              os.oi.size /* offset */, op.extent.length,
+              offset, op.extent.length,
               std::move(osd_op.indata), op.flags);
     update_size_and_usage(delta_stats,
                           osd_op_params.modified_ranges,
-                          os.oi, os.oi.size, op.extent.length);
-    osd_op_params.clean_regions.mark_data_region_dirty(os.oi.size,
+                          os.oi, offset, op.extent.length);
+    osd_op_params.clean_regions.mark_data_region_dirty(offset,
                                                        op.extent.length);
   }
   return seastar::now();
@@ -2047,7 +2042,6 @@ PGBackend::write_iertr::future<> PGBackend::tmapput(
     auto bl = std::move(ret.value());
     return _writefull(
       os,
-      bl.length(),
       std::move(bl),
       txn,
       osd_op_params,
@@ -2100,7 +2094,6 @@ PGBackend::tmapup_iertr::future<> PGBackend::tmapup(
       os.oi.soid, result.value().length());
     return _writefull(
       os,
-      result.value().length(),
       result.value(),
       txn,
       osd_op_params,
