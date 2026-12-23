@@ -333,9 +333,10 @@ private:
     const hobject_t& soid,
     const ObjectRecoveryInfo& _recovery_info,
     bool is_delete,
+    ceph::os::Transaction&& txn,
     epoch_t epoch_to_freeze);
   interruptible_future<> local_recover_delete(
-    const hobject_t& soid,
+    hobject_t soid,
     eversion_t need,
     epoch_t epoch_frozen);
   interruptible_future<> handle_recovery_delete(

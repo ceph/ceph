@@ -259,12 +259,13 @@ RecoveryBackend::on_local_recover_persist(
   const hobject_t& soid,
   const ObjectRecoveryInfo& _recovery_info,
   bool is_delete,
+  ceph::os::Transaction&& txn,
   epoch_t epoch_frozen)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::on_local_recover_persist);
   DEBUGDPP("", pg);
   return seastar::do_with(
-    ceph::os::Transaction(),
+    std::move(txn),
     [FNAME, this, soid, &_recovery_info, is_delete, epoch_frozen](auto &t) {
     return pg.get_recovery_handler()->on_local_recover(
       soid, _recovery_info, is_delete, t,
@@ -288,51 +289,25 @@ RecoveryBackend::on_local_recover_persist(
 
 RecoveryBackend::interruptible_future<>
 RecoveryBackend::local_recover_delete(
-  const hobject_t& soid,
+  hobject_t soid,
   eversion_t need,
   epoch_t epoch_to_freeze)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::local_recover_delete);
   DEBUGDPP("{}, {}", pg, soid, need);
-  return backend->load_metadata(soid).safe_then_interruptible([FNAME, this]
-    (auto lomt) -> interruptible_future<> {
-    if (lomt->os.exists) {
-      return seastar::do_with(ceph::os::Transaction(),
-        [FNAME, this, lomt = std::move(lomt)](auto& txn) mutable {
-        return interruptor::async([this, lomt=std::move(lomt), &txn] {
-          pg.remove_maybe_snapmapped_object(txn, lomt->os.oi.soid);
-        }).then_interruptible(
-	  [FNAME, this, &txn]() mutable {
-	  DEBUGDPP("submitting transaction", pg);
-	  return crimson::os::with_store_do_transaction(
-      shard_services.get_store(pg.get_store_index()),
-      coll,
-      std::move(txn));
-	});
-      });
-    }
-    return seastar::make_ready_future<>();
-  }).safe_then_interruptible([this, soid, epoch_to_freeze, need] {
-    return seastar::do_with(
-      ObjectRecoveryInfo(),
-      [soid, need, this, epoch_to_freeze](auto &recovery_info) {
-      recovery_info.soid = soid;
-      recovery_info.version = need;
-      return on_local_recover_persist(soid, recovery_info,
-                                      true, epoch_to_freeze);
-    });
-  }, PGBackend::load_metadata_ertr::all_same_way(
-      [this, soid, epoch_to_freeze, need] (auto e) {
-      return seastar::do_with(
-        ObjectRecoveryInfo(),
-        [soid, need, this, epoch_to_freeze](auto &recovery_info) {
-        recovery_info.soid = soid;
-        recovery_info.version = need;
-        return on_local_recover_persist(soid, recovery_info,
-                                        true, epoch_to_freeze);
-      });
-    })
-  );
+  // Do not look at the object first. A non-primary shard of an EC pool has
+  // no snap set on its head objects, so they cannot be loaded there, and
+  // the store accepts the removal of an object that does not exist.
+  ceph::os::Transaction txn;
+  co_await interruptor::async([this, &soid, &txn] {
+    pg.remove_maybe_snapmapped_object(txn, soid);
+  });
+  ObjectRecoveryInfo recovery_info;
+  recovery_info.soid = soid;
+  recovery_info.version = need;
+  // removes the object and takes it out of the missing set in one transaction
+  co_await on_local_recover_persist(
+    soid, recovery_info, true, std::move(txn), epoch_to_freeze);
 }
 
 RecoveryBackend::interruptible_future<>
