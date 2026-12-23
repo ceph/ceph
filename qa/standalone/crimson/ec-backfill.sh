@@ -343,6 +343,115 @@ function TEST_backfill_with_writes_primary() {
     backfill_with_writes $1 0
 }
 
+# how many times the OSDs have logged $2
+function count_in_logs() {
+    local dir=$1
+    cat $dir/osd.*.log | grep -c -- "$2"
+}
+
+ROLLED=$(seq -f rolled%g 1 24)
+
+function check_rolled_back() {
+    local dir=$1
+    local result=0
+    local oid
+    for oid in $ROLLED; do
+        same_data $dir/$oid $oid || result=1
+        same_data $dir/at.snap.$oid $oid snap || result=1
+    done
+    return $result
+}
+
+# One write to each of $ROLLED at a time: put, append, or rollback to the
+# snapshot "snap". The files that have their data are changed, too.
+function change_rolled_back() {
+    local dir=$1
+    local change=$2
+    local result=0
+    local -a clients=()
+    local oid client
+    for oid in $ROLLED; do
+        [ $change = rollback ] || make_file $dir/$oid.write $((8 + RANDOM % 60))
+        case $change in
+            put) timeout 120 rados -p $POOL put $oid $dir/$oid.write &;;
+            append) timeout 120 rados -p $POOL append $oid $dir/$oid.write &;;
+            rollback) timeout 120 rados -p $POOL rollback $oid snap &;;
+        esac
+        clients+=($!)
+    done
+    for client in ${clients[@]}; do
+        wait $client || result=1
+    done
+    if [ $result != 0 ]; then
+        echo "a write failed"
+        return 1
+    fi
+    for oid in $ROLLED; do
+        case $change in
+            put) cp $dir/$oid.write $dir/$oid;;
+            append) cat $dir/$oid.write >> $dir/$oid;;
+            rollback) cp $dir/at.snap.$oid $dir/$oid;;
+        esac
+    done
+}
+
+# A write makes a clone while the push of the head is queued. The push of the
+# clone goes to the end of the queue, so for some time the target has the head
+# and not the clone. It cannot do a rollback to the clone then.
+function TEST_backfill_with_rollback_to_a_missing_clone() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    # The backfill scans the PG once, queues the pushes of all objects, and
+    # then does 10 of them in a second. There is no osd_recovery_sleep in
+    # crimson, but mClock can limit a class to a part of the capacity.
+    local OSD_ARGS="--osd-backfill-scan-min=1000 --osd-backfill-scan-max=1000 \
+--osd-op-queue=mclock_scheduler --osd-mclock-profile=custom \
+--osd-mclock-scheduler-background-best-effort-lim=1 \
+--osd-mclock-max-capacity-iops-hdd=10 --osd-mclock-max-capacity-iops-ssd=10"
+    setup_cluster $dir || return 1
+    timeout 300 rados -p $POOL bench 120 write -b 4096 -t 16 \
+        --max-objects 200 --no-cleanup --run-name cold > /dev/null || return 1
+    change_rolled_back $dir put || return 1
+    move_shard 1 || return 1
+    local queued i
+    for ((i = 0; i < 120; i++)); do
+        queued=$(count_in_logs $dir 'PGRecovery::enqueue_push: obj=')
+        [ $queued -ge 224 ] && break
+        sleep 0.5
+    done
+    if [ $i = 120 ]; then
+        echo "SETUP FAILED: $queued pushes are queued, not 224"
+        return 1
+    fi
+
+    local oid
+    timeout 120 rados -p $POOL mksnap snap || return 1
+    for oid in $ROLLED; do
+        cp $dir/$oid $dir/at.snap.$oid
+    done
+    change_rolled_back $dir put || return 1
+    local round skipped=0
+    for ((round = 1; round <= 60; round++)); do
+        change_rolled_back $dir rollback || return 1
+        skipped=$(count_in_logs $dir 'is rolled back to .* still miss')
+        # enough: more writes would only hide what went wrong before
+        [ $skipped -ge 12 ] && break
+        [[ "$(pg_state)" == *backfilling* ]] || break
+        change_rolled_back $dir append || return 1
+    done
+    echo "$skipped rollbacks to a clone that the target missed, in $round rounds"
+    if [ $skipped = 0 ]; then
+        echo "SETUP FAILED: the target had all clones before the rollbacks"
+        return 1
+    fi
+    wait_for_clean || return 1
+    local result=0
+    check_on_every_shard $dir check_rolled_back || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 function check_clone() {
     local dir=$1
     local result=0
