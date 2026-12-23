@@ -45,6 +45,18 @@ std::string gen_random_string(size_t size) {
   return s;
 }
 
+// A run that was killed leaves its database behind, and a test that opened it
+// would find another test's column families in it.
+static int make_kv_test_temp_dir() {
+  std::filesystem::remove_all("kv_test_temp_dir");
+  if (::mkdir("kv_test_temp_dir", 0777) < 0) {
+    int r = -errno;
+    cerr << "unable to create kv_test_temp_dir: " << cpp_strerror(r) << std::endl;
+    return r;
+  }
+  return 0;
+}
+
 class KVTest : public ::testing::TestWithParam<const char*> {
 public:
   boost::scoped_ptr<KeyValueDB> db;
@@ -140,13 +152,7 @@ public:
   }
 
   void SetUp() override {
-    int r = ::mkdir("kv_test_temp_dir", 0777);
-    if (r < 0 && errno != EEXIST) {
-      r = -errno;
-      cerr << __func__ << ": unable to create kv_test_temp_dir: "
-	   << cpp_strerror(r) << std::endl;
-      return;
-    }
+    ASSERT_EQ(0, make_kv_test_temp_dir());
     init();
   }
   void TearDown() override {
@@ -908,13 +914,7 @@ public:
   void SetUp() override {
     verbose = getenv("VERBOSE") && strcmp(getenv("VERBOSE"), "1") == 0;
 
-    int r = ::mkdir("kv_test_temp_dir", 0777);
-    if (r < 0 && errno != EEXIST) {
-      r = -errno;
-      cerr << __func__ << ": unable to create kv_test_temp_dir: "
-	   << cpp_strerror(r) << std::endl;
-      return;
-    }
+    ASSERT_EQ(0, make_kv_test_temp_dir());
     db.reset(KeyValueDB::create(g_ceph_context, "rocksdb",
 				"kv_test_temp_dir"));
     ASSERT_EQ(0, db->init(g_conf()->bluestore_rocksdb_options));
@@ -1229,13 +1229,7 @@ public:
   void SetUp() override {
     verbose = getenv("VERBOSE") && strcmp(getenv("VERBOSE"), "1") == 0;
 
-    int r = ::mkdir("kv_test_temp_dir", 0777);
-    if (r < 0 && errno != EEXIST) {
-      r = -errno;
-      cerr << __func__ << ": unable to create kv_test_temp_dir: "
-	   << cpp_strerror(r) << std::endl;
-      return;
-    }
+    ASSERT_EQ(0, make_kv_test_temp_dir());
 
     KeyValueDB* db_kv = KeyValueDB::create(g_ceph_context, "rocksdb",
 					 "kv_test_temp_dir");
@@ -1516,13 +1510,7 @@ public:
   void SetUp() override {
     verbose = getenv("VERBOSE") && strcmp(getenv("VERBOSE"), "1") == 0;
 
-    int r = ::mkdir("kv_test_temp_dir", 0777);
-    if (r < 0 && errno != EEXIST) {
-      r = -errno;
-      cerr << __func__ << ": unable to create kv_test_temp_dir: "
-        << cpp_strerror(r) << std::endl;
-      return;
-    }
+    ASSERT_EQ(0, make_kv_test_temp_dir());
 
     KeyValueDB* db_kv = KeyValueDB::create(g_ceph_context, "rocksdb", "kv_test_temp_dir");
     RocksDBStore* db_rocks = dynamic_cast<RocksDBStore*>(db_kv);
