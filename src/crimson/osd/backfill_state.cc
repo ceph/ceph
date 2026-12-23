@@ -581,6 +581,12 @@ BackfillState::ReplicasScanning::react(ReplicaScanned evt)
   // TODO: maybe we'll be able to move waiting_on_backfill from
   // the machine to the state.
   ceph_assert(peering_state().is_backfill_target(evt.from));
+  if (waiting_on_backfill.contains(evt.from) &&
+      evt.result.begin != backfill_state().peer_backfill_info[evt.from].end) {
+    // We asked twice for the range before this one, see SuspendBackfill
+    DEBUGDPP("not the answer to our last request", pg());
+    return discard_event();
+  }
   if (waiting_on_backfill.erase(evt.from)) {
     backfill_state().peer_backfill_info[evt.from] = std::move(evt.result);
     if (waiting_on_backfill.empty()) {
@@ -605,8 +611,8 @@ BackfillState::ReplicasScanning::react(SuspendBackfill evt)
   // A target that is too full does not answer: it gives its reservation back,
   // and that is what suspends us. So stop waiting, and ask again on resume.
   // The other targets may still answer the old request then, and once more
-  // later. Either answer will do, as a target does not change beyond
-  // last_backfill_started.
+  // later. The first answer will do, as a target does not change beyond
+  // last_backfill_started. The second one is ignored.
   waiting_on_backfill.clear();
   backfill_state().on_suspended();
   backfill_state().go_enqueuing_on_resume();
