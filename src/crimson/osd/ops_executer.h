@@ -424,7 +424,8 @@ private:
   void drop_copy_temp();
 
   /// The target gets its data from another object in the store: txn renames
-  /// copy_temp to it, and has only the last chunk of the data.
+  /// copy_temp to it, and has only the last chunk of the data, or clones what
+  /// a ROLLBACK goes back to.
   bool data_not_in_txn = false;
 
   /// The requests that the source of a COPY_FROM has executed, for the log

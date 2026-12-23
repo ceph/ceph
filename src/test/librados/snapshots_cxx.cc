@@ -13,8 +13,6 @@
 #include "test/librados/test_cxx.h"
 #include "test/librados/testcase_cxx.h"
 
-#include "crimson_utils.h"
-
 using namespace librados;
 
 typedef RadosTestPP LibRadosSnapshotsPP;
@@ -1029,7 +1027,6 @@ TEST_P(LibRadosSnapshotsSelfManagedPP, ChangeAfterRollback) {
 }
 
 TEST_P(LibRadosSnapshotsSelfManagedECPP, ChangeAfterRollback) {
-  SKIP_IF_CRIMSON();
   set_allow_ec_overwrites();
   check_change_after_rollback(ioctx, true);
 }

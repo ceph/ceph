@@ -636,7 +636,6 @@ TEST_P(LibRadosMiscPP, VersionAfterCopyPP) {
 // more than one chunk, so the OSD collects the copy in a temporary object. EC
 // pools must refuse the change and leave the target as it is.
 TEST_P(LibRadosMiscECPP, ChangeAfterLargeCopyFrom) {
-  SKIP_IF_CRIMSON();
   set_allow_ec_overwrites();
   bufferlist big, small;
   big.append(std::string(g_conf()->osd_copyfrom_max_chunk + 10000, 'a'));

@@ -1154,13 +1154,13 @@ OpsExecuter::do_execute_op(OSDOp& osd_op)
     op.extent.truncate_size = 0;
     op.extent.truncate_seq = 0;
   }
-  // The transaction has only the last chunk of a large copy_from. A change of
-  // a part of a stripe needs the rest of the stripe for the parity, which the
-  // backend can neither find in the transaction nor read from the target.
+  // A change of a part of a stripe needs the rest of the stripe for the
+  // parity. After a large copy_from or a rollback the backend can neither find
+  // it in the transaction nor read it from the target.
   if (data_not_in_txn && pg->get_pgpool().info.is_erasure() &&
       op_modifies_data(osd_op.op.op)) {
     logger().info(
-      "{} of {} after a large copy_from in one request",
+      "{} of {} after a large copy_from or a rollback in one request",
       ceph_osd_op_name(osd_op.op.op),
       get_target());
     return crimson::ct_error::operation_not_supported::make();
@@ -1264,6 +1264,7 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
       return backend.rollback(os, obc->ssc->snapset,
 			      osd_op, txn, *osd_op_params, delta_stats,
                               head, pg->obc_loader, snapc, rollback_to);
+      const auto num_ops = txn.get_num_ops();
     });
   case CEPH_OSD_OP_APPEND:
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
