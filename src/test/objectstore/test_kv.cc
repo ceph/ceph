@@ -1721,6 +1721,45 @@ TEST_F(RocksDBResharding, change_reshard) {
   }
 }
 
+// Resharding moves a key with a Delete in its old column family and a Put in
+// the new one. Moving it out of a column family that is kept and back leaves
+// Put, Delete, Put there, so the single delete its user may still issue (the
+// key was put once) could bring back the first Put.
+TEST_F(RocksDBResharding, single_delete_after_move_and_back) {
+  g_conf().set_val_or_die("rocksdb_single_delete_check", "true");
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(0, db->create_and_open(cout, "O(3)"));
+  std::vector<std::string> keys;
+  {
+    bufferlist v;
+    v.append("value");
+    auto t = db->get_transaction();
+    for (int i = 0; i < 64; ++i) {
+      keys.push_back("key" + std::to_string(i));
+      t->set("O", keys.back(), v);
+    }
+    ASSERT_EQ(0, db->submit_transaction_sync(t));
+  }
+  db->close();
+  ASSERT_EQ(0, db->reshard("O(5)"));
+  ASSERT_EQ(0, db->reshard("O(3)"));
+  ASSERT_EQ(0, db->open(cout));
+  auto t = db->get_transaction();
+  for (auto& k : keys) {
+    t->rm_single_key("O", k);
+  }
+  ASSERT_EQ(0, db->submit_transaction_sync(t));
+  EXPECT_EQ(0u, lsm_counter(db.get(), "single_delete_violations"));
+  db->compact();
+  for (auto& k : keys) {
+    bufferlist v;
+    EXPECT_EQ(-ENOENT, db->get("O", k, &v)) << k;
+  }
+  db->close();
+  g_conf().set_val_or_die("rocksdb_single_delete_check", "false");
+  g_conf().apply_changes(nullptr);
+}
+
 typedef std::mt19937 gen_type;
 
 class RocksDBSplitRange : public ::testing::Test {

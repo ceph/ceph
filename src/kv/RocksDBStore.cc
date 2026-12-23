@@ -4494,6 +4494,22 @@ int RocksDBStore::reshard(const std::string& new_sharding, const RocksDBStore::r
     return r;
   }
 
+  // A key moved out of a column family and back (by this or an interrupted
+  // earlier pass) has Put, Delete, Put there, which a single delete of it
+  // would get wrong. A full compaction leaves only its newest Put.
+  {
+    rocksdb::CompactRangeOptions cro;
+    cro.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForce;
+    for (auto h : all_cf_handles()) {
+      dout(5) << "compacting column " << h->GetName() << dendl;
+      if (auto status = db->CompactRange(cro, h, nullptr, nullptr); !status.ok()) {
+        derr << __func__ << " failed to compact column " << h->GetName()
+             << ": " << status.ToString() << dendl;
+        return -EIO;
+      }
+    }
+  }
+
   if (ctrl.unittest_fail_after_successful_processing) {
     return -1002;
   }

@@ -420,6 +420,9 @@ OSD and run the following command:
         --sharding="m(3) p(3,0-12) O(3,0-13)=block_cache={type=binned_lru} L P" \
         reshard
 
+Resharding ends with a full compaction of every column family, so it takes
+longer on a large database.
+
 .. confval:: bluestore_rocksdb_cf
 .. confval:: bluestore_rocksdb_cfs
 

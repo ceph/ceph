@@ -239,6 +239,8 @@ Commands
    Interrupted resharding will prevent OSD from running.
    Interrupted resharding does not corrupt data. It is always possible to continue previous resharding,
    or select any other sharding scheme, including reverting to original one.
+   Resharding ends with a full compaction of every column family, which leaves one version of
+   each key and removes the tombstones that moving keys leaves.
 
 :command:`show-sharding` --path *osd path*
 
