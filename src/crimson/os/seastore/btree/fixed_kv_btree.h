@@ -795,6 +795,8 @@ public:
    * Synchronous lower_bound - requires all nodes along the path to already
    * be in cache.  Used on hot paths where blocking is unacceptable (e.g.
    * transaction commit).  Walks from root to leaf using get_child_sync().
+   * If the first key >= addr is in the next leaf and that one can't be used
+   * without a wait, the result is_end().
    */
   iterator lower_bound_sync(
     op_context_t c,
@@ -855,6 +857,9 @@ public:
       it.get_offset(),
       iter.leaf.node->get_size(),
       it == iter.leaf.node->end());
+    if (iter.at_boundary()) {
+      iter.handle_boundary_sync(c);
+    }
     return iter;
   }
 
