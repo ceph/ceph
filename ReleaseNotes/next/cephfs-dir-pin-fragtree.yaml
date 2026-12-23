@@ -18,3 +18,6 @@ release-notes:
           [issue 81952](https://tracker.ceph.com/issues/81952) in directories
           spread this way, and kernel clients its MDS side. See
           doc/cephfs/multimds.rst.
+        - |
+          `ceph fs subvolume pin` and `ceph fs subvolumegroup pin` accept the
+          `fragtree` pin type, which sets `ceph.dir.pin.fragtree`.

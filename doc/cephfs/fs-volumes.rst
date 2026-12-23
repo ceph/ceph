@@ -1415,9 +1415,9 @@ Run a command of the following form to configure pinning for subvolumes:
    ceph fs subvolume pin <vol_name> <subvol_name> <pin_type> <pin_setting> [--group_name <subvol_group_name>]
 
 Under most circumstances, you will want to set subvolume group pins. The
-``pin_type`` may be ``export``, ``distributed``, or ``random``. The
-``pin_setting`` corresponds to the extended attributed "value" as in the
-pinning documentation referenced above.
+``pin_type`` may be ``export``, ``distributed``, ``random``, or
+``fragtree``. The ``pin_setting`` corresponds to the extended attributed
+"value" as in the pinning documentation referenced above.
 
 Here is an example of setting a distributed pinning strategy on a subvolume
 group:
@@ -1429,6 +1429,15 @@ group:
 This enables distributed subtree partitioning policy for the "csi" subvolume
 group. This will cause every subvolume within the group to be automatically
 pinned to one of the available ranks on the file system.
+
+Here is an example of spreading the large directories that the subvolumes of
+a subvolume group hold, such as a directory that many clients create files in,
+across the ranks with the ``fragtree`` pin type (see
+:ref:`cephfs-ephemeral-pinning`):
+
+.. prompt:: bash #
+
+   ceph fs subvolumegroup pin cephfilesystem-a scratch fragtree 1
 
 .. note:: Setting pins on the default group i.e. ``_nogroup`` is allowed.
 
