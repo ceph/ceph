@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab expandtab
 
 #include <optional>
+#include <stdexcept>
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
@@ -138,7 +139,7 @@ ReplicatedRecoveryBackend::maybe_pull_missing_obj(
     // object is not missing, don't pull
     return seastar::make_ready_future<>();
   }
-  return interruptor::repeat_eagain([this, soid, need] {
+  return interruptor::repeat_eagain([FNAME, this, soid, need] {
     using prepare_pull_iertr =
       crimson::osd::ObjectContextLoader::load_obc_iertr::extend<
         crimson::ct_error::eagain>;
@@ -146,10 +147,20 @@ ReplicatedRecoveryBackend::maybe_pull_missing_obj(
     return seastar::do_with(
       PullOp{},
       std::optional<seastar::future<>>{},
-      [this, soid, need](PullOp &pull_op,
-			 std::optional<seastar::future<>> &pulled) {
+      [FNAME, this, soid, need](PullOp &pull_op,
+				std::optional<seastar::future<>> &pulled) {
         return pg.obc_loader.with_obc<RWState::RWREAD>(soid.get_head(),
-          [this, soid, need, &pull_op, &pulled](auto head, auto) {
+          [FNAME, this, soid, need, &pull_op, &pulled](auto head, auto) {
+          if (pg.get_peering_state().get_missing_loc()
+                .get_locations(soid).empty()) {
+            // The source of the last attempt has gone down, or does not have
+            // the object after all, and there is no other. Fail, so that our
+            // caller ends the recovery: the object is unfound now, which
+            // everyone who needs it checks before starting another one.
+            WARNDPP("no source is left for {}", pg, soid);
+            throw std::runtime_error(
+              fmt::format("no source is left for {}", soid));
+          }
           auto& recovery_waiter = get_recovering(soid);
           recovery_waiter.pull_info.emplace();
           auto &pull_info = *recovery_waiter.pull_info;
@@ -532,12 +543,11 @@ void ReplicatedRecoveryBackend::prepare_pull(
 
   pg_missing_tracker_t local_missing = pg.get_local_missing();
   const auto missing_iter = local_missing.get_items().find(soid);
-  auto &m = pg.get_missing_loc_shards();
-  assert(m.contains(soid));
-  auto &locs = m.at(soid);
-  auto iter = locs.begin();
-  assert(iter != locs.end());
-  pg_shard_t fromshard = *(iter);
+  const auto &locs =
+    pg.get_peering_state().get_missing_loc().get_locations(soid);
+  // maybe_pull_missing_obj() has checked that there is one
+  ceph_assert(!locs.empty());
+  pg_shard_t fromshard = *(locs.begin());
 
   auto [recovery_info, clone_locks] =
     set_recovery_info(soid, head_obc->ssc);
@@ -1107,14 +1117,19 @@ ReplicatedRecoveryBackend::handle_pull_response(
   if (push_op.version == eversion_t()) {
     // replica doesn't have it!
     ERRORDPP("{} does not have {}, failing the pull", pg, m->from, push_op.soid);
-    pg.get_recovery_handler()->on_failed_recover({ m->from }, push_op.soid,
-	waiter->pull_info->recovery_info.version);
+    // the pull itself does not know the version before the first answer
+    eversion_t need;
+    pg.get_peering_state().get_missing_loc().needs_recovery(
+      push_op.soid, &need);
+    pg.get_recovery_handler()->on_failed_recover(
+      { m->from }, push_op.soid, need);
     // on_failed_recover() only marks the object missing on the sending peer;
     // it does not resolve the 'pulled' promise that maybe_pull_missing_obj()
     // is parked on.  Fail that wait explicitly, or the puller - and every
     // client op blocked behind it - hangs until the next peering interval.
     // repeat_pull() completes it with eagain so recovery retries, and since
-    // the peer has just been marked missing the retry picks another shard.
+    // the peer has just been marked missing the retry picks another shard,
+    // or ends the recovery if there is none.
     // Classic does the same via _failed_pull() -> on_failed_pull()+clear_pull().
     waiter->repeat_pull();
     co_return;
