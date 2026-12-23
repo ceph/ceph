@@ -16,9 +16,10 @@ std::string make_connect_to(const std::string& host, uint16_t port,
                             const boost::asio::ip::address& addr)
 {
   const std::string port_str = std::to_string(port);
+  const std::string host_str = host.find(':') != std::string::npos ? "[" + host + "]" : host;
   const std::string addr_str = addr.is_v6() ? "[" + addr.to_string() + "]"
                                             : addr.to_string();
-  return host + ":" + port_str + ":" + addr_str + ":" + port_str;
+  return host_str + ":" + port_str + ":" + addr_str + ":" + port_str;
 }
 
 void RGWRESTConn::resolve_endpoints() {
@@ -46,7 +47,7 @@ void RGWRESTConn::resolve_endpoints() {
     res_ep.scheme = scheme;
 
     // host
-    res_ep.host = std::string(u.host());
+    res_ep.host = std::string(u.host_address());
     if (res_ep.host.empty()) {
       ldout(cct, 0) << "RGWRESTConn: endpoint url=" << ep_url
                     << " has empty host" << dendl;

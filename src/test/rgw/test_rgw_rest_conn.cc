@@ -19,6 +19,11 @@ static RGWRESTConn make_conn(const list<string>& endpoints)
                      RGWAccessKey("access", "secret"), "zonegroup", nullopt);
 }
 
+static const ResolvedEndpoint& only_endpoint(const RGWRESTConn& conn)
+{
+  return conn.get_resolved_endpoints().front();
+}
+
 TEST(RGWRESTConn, get_endpoint_uses_resolved_ip)
 {
   auto conn = make_conn({EP1});
@@ -43,6 +48,19 @@ TEST(RGWRESTConn, make_connect_to_ipv6)
   EXPECT_EQ("zone.example.com:8000:[2001:db8::1]:8000",
             make_connect_to("zone.example.com", 8000,
                             boost::asio::ip::make_address("2001:db8::1")));
+}
+
+TEST(RGWRESTConn, make_connect_to_ipv6_host)
+{
+  EXPECT_EQ("[2001:db8::1]:8000:[2001:db8::1]:8000",
+            make_connect_to("2001:db8::1", 8000,
+                            boost::asio::ip::make_address("2001:db8::1")));
+}
+
+TEST(RGWRESTConn, ipv6_literal_host_without_brackets)
+{
+  auto conn = make_conn({"http://[::1]:8000"});
+  EXPECT_EQ("::1", only_endpoint(conn).host);
 }
 
 TEST(RGWRESTConn, get_endpoint_without_endpoints)
