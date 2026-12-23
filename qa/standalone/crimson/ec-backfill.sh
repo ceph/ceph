@@ -178,12 +178,14 @@ function move_shard() {
 
 HOT="hot1 hot2 hot3 hot4 hot5 hot6 hot7 hot8"
 
-# One write to a hot object, and the same to the file that has its data
+# One write to a hot object, and the same to the file that has its data. $3
+# is the last snapshot, if there is one.
 function hot_write() {
     local dir=$1
     local oid=$2
+    local snap=$3
     local file=$dir/$oid
-    case $((RANDOM % 4)) in
+    case $((RANDOM % (${#snap} > 0 ? 5 : 4))) in
         0)
             make_file $file.write $((8 + RANDOM % 120))
             timeout 120 rados -p $POOL put $oid $file.write || return 1
@@ -193,6 +195,12 @@ function hot_write() {
             make_file $file.write 5
             timeout 120 rados -p $POOL append $oid $file.write || return 1
             cat $file.write >> $file
+            ;;
+        4)
+            # also right after the clone has been made, and before the
+            # backfill has pushed it
+            timeout 120 rados -p $POOL rollback $oid $snap || return 1
+            cp $dir/at.$snap.$oid $file
             ;;
         *)
             local offset=$((1 + RANDOM % ($(stat -c %s $file) / 1024 - 1)))
@@ -232,9 +240,9 @@ function check_hot_objects() {
     return $result
 }
 
-# Clients overwrite the same few objects, make clones of them, and create and
-# remove others, all the time while a shard is backfilled. The backfill is
-# held back until they run.
+# Clients overwrite the same few objects, make clones of them, roll them back,
+# and create and remove others, all the time while a shard is backfilled. The
+# backfill is held back until they run.
 function backfill_with_writes() {
     local dir=$1
     local position=$2
@@ -267,6 +275,7 @@ function backfill_with_writes() {
         return 1
     fi
     local round=0 in_backfill=0
+    local snap=
     while true; do
         case "$(pg_state)" in
             *backfilling*) in_backfill=$((in_backfill + 1));;
@@ -280,14 +289,15 @@ function backfill_with_writes() {
             return 1
         fi
         if [ $((round % 4)) = 2 ] && [ $round -lt 40 ]; then
-            timeout 120 rados -p $POOL mksnap snap$round || return 1
+            snap=snap$round
+            timeout 120 rados -p $POOL mksnap $snap || return 1
             for oid in $HOT; do
-                cp $dir/$oid $dir/at.snap$round.$oid
+                cp $dir/$oid $dir/at.$snap.$oid
             done
         fi
         local -a clients=()
         for oid in $HOT; do
-            hot_write $dir $oid &
+            hot_write $dir $oid $snap &
             clients+=($!)
         done
         if [ $round = 4 ]; then
