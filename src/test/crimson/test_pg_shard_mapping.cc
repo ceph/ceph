@@ -50,6 +50,17 @@ struct mapping_t {
   void remove(uint32_t seed) {
     sharded.local().remove_pg_mapping(make_pgid(seed)).get();
   }
+  // map a pg to core even if it is mapped, returns the core it was on
+  core_id_t replace(uint32_t seed, core_id_t core, bool is_primary) {
+    core_id_t replaced = NULL_CORE;
+    auto mapping = sharded.local().get_or_create_pg_mapping(
+      make_pgid(seed), core, 0, is_primary, &replaced).get();
+    EXPECT_EQ(mapping.first, core);
+    sharded.invoke_on_all([seed, core](auto &local) {
+      EXPECT_EQ(local.get_pg_mapping(make_pgid(seed)), core);
+    }).get();
+    return replaced;
+  }
 };
 
 } // anonymous namespace
@@ -122,6 +133,26 @@ TEST_F(pg_shard_mapping_test_t, demoted_and_removed_pg_are_not_counted)
     EXPECT_EQ(m.add(10, true), cores[1]);
     m.remove(3);
     EXPECT_EQ(m.add(11, true), cores[3]);
+  });
+}
+
+// All cores see the new mapping, and the pg counts for its new core only.
+TEST_F(pg_shard_mapping_test_t, replaced_mapping_moves_the_count)
+{
+  run_async([] {
+    if (seastar::this_smp_shard_count() != NUM_CORES) {
+      GTEST_SKIP() << "needs --smp " << NUM_CORES;
+    }
+    mapping_t m(NUM_CORES);
+    std::vector<core_id_t> cores;
+    for (uint32_t seed = 0; seed < NUM_CORES; ++seed) {
+      cores.push_back(m.add(seed, true));
+    }
+    EXPECT_EQ(m.replace(1, cores[1], true), NULL_CORE);
+    EXPECT_EQ(m.replace(1, cores[2], true), cores[1]);
+    EXPECT_EQ(m.add(10, true), cores[1]);
+    // not mapped before
+    EXPECT_EQ(m.replace(11, cores[3], false), NULL_CORE);
   });
 }
 

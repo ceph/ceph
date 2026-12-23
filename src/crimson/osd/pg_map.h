@@ -47,11 +47,15 @@ public:
   /// is_primary only matters for a new mapping: it is counted as a primary
   /// and, if core_expected is NULL_CORE, placed on the core with the fewest
   /// primary PGs.
+  /// With replaced_core, a mapping to another place than the expected one is
+  /// replaced, and its core is stored there. Others see either the old mapping
+  /// or the new one.
   seastar::future<std::pair<core_id_t, store_index_t>> get_or_create_pg_mapping(
     spg_t pgid,
     core_id_t core_expected = NULL_CORE,
     store_index_t store_index = NULL_STORE_INDEX,
-    bool is_primary = false);
+    bool is_primary = false,
+    core_id_t *replaced_core = nullptr);
 
   /// Remove pgid mapping
   seastar::future<> remove_pg_mapping(spg_t pgid);
@@ -96,6 +100,8 @@ public:
   }
 
 private:
+  /// Removes pgid from the mapping and the counters of core 0
+  void erase_primary_mapping(spg_t pgid);
 
   uint32_t store_shard_nums;
   // only in shard 0

@@ -238,25 +238,23 @@ ShardServices::map_new_pg(
   spg_t pgid, core_id_t core, store_index_t store_index)
 {
   LOG_PREFIX(ShardServices::map_new_pg);
-  if (pg_to_shard_mapping.get_pg_mapping(pgid) != NULL_CORE) {
-    // There is no such PG yet: an operation that expected the PG here has
-    // mapped it.
-    const auto unused = co_await get_pg_core_and_store(pgid);
-    if (unused != std::make_pair(core, store_index)) {
-      DEBUG("pg {} is mapped to core {}, but was never created there",
-            pgid, unused.first);
-      // Operations that arrive there from now on find that it has moved.
-      co_await pg_to_shard_mapping.remove_pg_mapping(pgid);
-      co_await container().invoke_on(
-        unused.first,
-        [pgid](ShardServices &services) {
-          ceph_assert(!services.local_state.pg_map.get_pg(pgid));
-          services.local_state.pg_map.cancel_waiters(pgid);
-        });
-    }
+  // There is no such PG yet. If it is mapped already, then by an operation
+  // that expected the PG here.
+  core_id_t replaced_core = NULL_CORE;
+  const auto mapping = co_await pg_to_shard_mapping.get_or_create_pg_mapping(
+    pgid, core, store_index, is_mapping_primary(pgid), &replaced_core);
+  if (replaced_core != NULL_CORE) {
+    DEBUG("pg {} was mapped to core {}, but was never created there",
+          pgid, replaced_core);
+    // Operations that arrive there from now on find that it has moved.
+    co_await container().invoke_on(
+      replaced_core,
+      [pgid](ShardServices &services) {
+        ceph_assert(!services.local_state.pg_map.get_pg(pgid));
+        services.local_state.pg_map.cancel_waiters(pgid);
+      });
   }
-  co_return co_await pg_to_shard_mapping.get_or_create_pg_mapping(
-    pgid, core, store_index, is_mapping_primary(pgid));
+  co_return mapping;
 }
 
 std::optional<bool>
