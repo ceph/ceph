@@ -1420,3 +1420,37 @@ TEST(Transaction, RemapShard)
     EXPECT_EQ(result_pgid.shard, old_shard);
   }
 }
+
+TEST(Transaction, TryRenameStaysInCollection)
+{
+  coll_t first(spg_t(pg_t(1, 2), shard_id_t(0)));
+  coll_t second(spg_t(pg_t(3, 2), shard_id_t(0)));
+  ghobject_t from(hobject_t("from", "", CEPH_NOSNAP, 3, 2, ""));
+  ghobject_t to(hobject_t("to", "", CEPH_NOSNAP, 3, 2, ""));
+
+  // the rename is not in the first collection of its transaction
+  ObjectStore::Transaction direct;
+  direct.create_collection(first, 0);
+  direct.try_rename(second, from, to);
+
+  // the same, but the second collection gets a new number in append()
+  ObjectStore::Transaction appended;
+  ObjectStore::Transaction rename;
+  appended.create_collection(first, 0);
+  rename.try_rename(second, from, to);
+  appended.append(rename);
+
+  for (auto t : {&direct, &appended}) {
+    auto i = t->begin();
+    ASSERT_TRUE(i.have_op());
+    ASSERT_EQ(ObjectStore::Transaction::OP_MKCOLL, i.decode_op()->op);
+    ASSERT_TRUE(i.have_op());
+    auto op = i.decode_op();
+    ASSERT_EQ(ObjectStore::Transaction::OP_TRY_RENAME, op->op);
+    EXPECT_EQ(second, i.get_cid(op->cid));
+    EXPECT_EQ(second, i.get_cid(op->dest_cid));
+    EXPECT_EQ(from, i.get_oid(op->oid));
+    EXPECT_EQ(to, i.get_oid(op->dest_oid));
+    EXPECT_FALSE(i.have_op());
+  }
+}
