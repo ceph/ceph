@@ -2727,7 +2727,7 @@ void PG::op_applied(const eversion_t &applied_version)
 #endif
 }
 
-PG::interruptible_future<std::optional<PG::complete_op_t>>
+std::optional<PG::complete_op_t>
 PG::already_complete(const osd_reqid_t& reqid)
 {
   eversion_t version;
@@ -2735,27 +2735,23 @@ PG::already_complete(const osd_reqid_t& reqid)
   int ret;
   std::vector<pg_log_op_return_item_t> op_returns;
 
-  if (check_in_progress_op(
+  if (!check_in_progress_op(
         reqid, &version, &user_version, &ret, &op_returns)) {
-    complete_op_t dupinfo{
-      user_version,
-      version,
-      ret};
-    // The backend does not know the errors that are only logged.
-    auto logged = std::find_if(
-      log_entry_update_waiting_on.begin(), log_entry_update_waiting_on.end(),
-      [&version](const auto& update) {
-        return update.second.version == version;
-      });
-    auto committed = logged != log_entry_update_waiting_on.end()
-      ? logged->second.all_committed.get_shared_future()
-      : backend->request_committed(reqid, version);
-    return std::move(committed).then([dupinfo] {
-      return seastar::make_ready_future<std::optional<complete_op_t>>(dupinfo);
-    });
-  } else {
-    return seastar::make_ready_future<std::optional<complete_op_t>>(std::nullopt);
+    return std::nullopt;
   }
+  // The backend does not know the errors that are only logged.
+  auto logged = std::find_if(
+    log_entry_update_waiting_on.begin(), log_entry_update_waiting_on.end(),
+    [&version](const auto& update) {
+      return update.second.version == version;
+    });
+  return complete_op_t{
+    user_version,
+    version,
+    ret,
+    logged != log_entry_update_waiting_on.end()
+      ? logged->second.all_committed.get_shared_future()
+      : backend->request_committed(reqid, version)};
 }
 
 void PG::remove_maybe_snapmapped_object(

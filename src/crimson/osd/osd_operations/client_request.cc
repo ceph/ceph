@@ -230,7 +230,6 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
   // The shard pipeline has been released, so there is no exit barrier
   // to drain and entering OrderedConcurrent wait_pg_ready cannot block.
   ihref.enter_stage_sync(client_pp(pg).wait_pg_ready, *this);
-  ihref.admission_turn.reset();
 
   if (pg.can_discard_op(*m)) {
     co_await interruptor::make_interruptible(
@@ -316,7 +315,7 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
 	   *pgref, *this, this_instance_id);
 
   co_await (is_pg_op() ? process_pg_op(pgref) :
-	    process_op(ihref, pgref, this_instance_id));
+	    process_op(ihref, pgref, this_instance_id, throttle));
 
   DEBUGDPP("{}.{}: process[_pg]_op complete, completing handle",
 	   *pgref, *this, this_instance_id);
@@ -471,13 +470,22 @@ bool ClientRequest::needs_recovery(
 
 ClientRequest::interruptible_future<>
 ClientRequest::process_op(
-  instance_handle_t &ihref, Ref<PG> pg, unsigned this_instance_id)
+  instance_handle_t &ihref, Ref<PG> pg, unsigned this_instance_id,
+  std::optional<OperationThrottler::ThrottleReleaser> &throttle)
 {
   LOG_PREFIX(ClientRequest::process_op);
   ihref.obc_orderer = pg->obc_loader.get_obc_orderer(m->get_hobj());
   auto obc_manager = pg->obc_loader.get_obc_manager(
     *(ihref.obc_orderer),
     m->get_hobj());
+
+  // The process stage may be taken for long: by a request that waits for the
+  // recovery of the object, or for a lock that a write holds until all shards
+  // have it. All requests of the PG go through get_obc, so do not keep it
+  // meanwhile. The requests for one object stay in order, as they come here
+  // one at a time: the next one gets its turn when this one leaves the
+  // process stage.
+  co_await interruptor::make_interruptible(ihref.handle.complete());
   co_await ihref.enter_stage<interruptor>(
     ihref.obc_orderer->obc_pp().process, *this);
 
@@ -510,9 +518,23 @@ ClientRequest::process_op(
 
     DEBUGDPP("{}.{}: checking already_complete",
 	     *pg, *this, this_instance_id);
-    auto completed = co_await pg->already_complete(m->get_reqid());
+    auto completed = pg->already_complete(m->get_reqid());
 
     if (completed) {
+      // The first try can still be in wait_repop, and so can other writes that
+      // came before this request. Follow them there: the replies stay in
+      // order, and neither the other requests for the object nor those that
+      // wait for a slot have to wait for the commit.
+      DEBUGDPP("{}.{}: waiting for the first try to commit",
+	       *pg, *this, this_instance_id);
+      co_await ihref.enter_stage<interruptor>(
+	ihref.obc_orderer->obc_pp().wait_repop, *this);
+      ihref.admission_turn.reset();
+      throttle.reset();
+      co_await interruptor::make_interruptible(
+	std::move(completed->committed));
+      co_await ihref.enter_stage<interruptor>(
+	ihref.obc_orderer->obc_pp().send_reply, *this);
       DEBUGDPP("{}.{}: already completed, sending reply",
 	       *pg, *this, this_instance_id);
       auto reply = crimson::make_message<MOSDOpReply>(
@@ -709,6 +731,7 @@ ClientRequest::do_process(
     }
     co_await ihref.enter_stage<interruptor>(
       ihref.obc_orderer->obc_pp().wait_repop, *this);
+    ihref.admission_turn.reset();
 
     co_await std::move(all_completed);
   }

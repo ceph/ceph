@@ -170,8 +170,7 @@ function commits() {
     grep -c 'transaction commited!' $1/osd.$2.log
 }
 
-# How often osd.$2 got the request for object $3. A resent request that waits
-# keeps the next one from getting further than this.
+# how often osd.$2 got the request for object $3
 function received() {
     grep 'waited for active, entering get_obc stage' $1/osd.$2.log | \
         grep -c ":::$3:head"

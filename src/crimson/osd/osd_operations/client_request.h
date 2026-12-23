@@ -96,6 +96,7 @@ public:
     std::optional<ObjectContextLoader::Orderer> obc_orderer;
     PipelineHandle handle;
     seastar::abort_source admission_abort;
+    /// held until this leaves the process stage of the object, or ends
     std::optional<RequestOrderer<hobject_t>::Turn> admission_turn;
     seastar::shared_future<> admission_ready;
 
@@ -281,7 +282,8 @@ private:
     ::crimson::osd::IOInterruptCondition> process_op(
       instance_handle_t &ihref,
       Ref<PG> pg,
-      unsigned this_instance_id);
+      unsigned this_instance_id,
+      std::optional<OperationThrottler::ThrottleReleaser> &throttle);
   bool is_pg_op() const;
 
   CommonPGPipeline &client_pp(PG &pg);

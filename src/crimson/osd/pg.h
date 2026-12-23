@@ -1450,10 +1450,12 @@ public:
     const version_t user_version;
     const eversion_t version;
     const int err;
+    /// resolves when every shard has it: the client must not be told before
+    seastar::future<> committed;
   };
   PGLog::IndexedLog projected_log;
-  interruptible_future<std::optional<complete_op_t>>
-  already_complete(const osd_reqid_t& reqid);
+  /// The outcome of the op with this reqid, if it is in the log
+  std::optional<complete_op_t> already_complete(const osd_reqid_t& reqid);
   bool check_in_progress_op(
     const osd_reqid_t& reqid,
     eversion_t *version,
