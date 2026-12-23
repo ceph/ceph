@@ -19,9 +19,13 @@ static constexpr pg_feature_vec_t PG_FEATURE_INCARNATION_1 = 0ull;
   (((x) & (PG_FEATUREMASK_##name)) == (PG_FEATUREMASK_##name))
 
 DEFINE_PG_FEATURE(0, 1, PCT)
+/* This one depends on the PG, not only on the version of the OSD: the OSD can
+ * do the merge that is pending for the PG. See crimson's PG::can_merge(). */
+DEFINE_PG_FEATURE(1, 1, CAN_MERGE)
 
 static constexpr pg_feature_vec_t PG_FEATURE_NONE = 0ull;
 static constexpr pg_feature_vec_t PG_FEATURE_CRIMSON_ALL =
-  PG_FEATURE_PCT;
+  PG_FEATURE_PCT |
+  PG_FEATURE_CAN_MERGE;
 static constexpr pg_feature_vec_t PG_FEATURE_CLASSIC_ALL =
   PG_FEATURE_PCT;

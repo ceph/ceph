@@ -2871,6 +2871,42 @@ unsigned PG::get_scrub_priority()
     crimson::common::local_conf().get_val<uint64_t>("osd_scrub_priority");
 }
 
+bool PG::can_merge() const
+{
+  const auto &pool = get_pgpool().info;
+  const unsigned pg_num = pool.get_pg_num();
+  const unsigned pg_num_pending = pool.get_pg_num_pending();
+  if (pg_num_pending >= pg_num || shard_services.can_merge_all_pgs()) {
+    return true;
+  }
+  if (spg_t target;
+      pgid.is_merge_source(pg_num, pg_num_pending, &target)) {
+    return shard_services.can_merge_pgs(target, pgid);
+  }
+  std::set<spg_t> sources;
+  pgid.is_split(pg_num_pending, pg_num, &sources);
+  // One that is not here yet will find us here.
+  return std::ranges::all_of(sources, [this](const spg_t &source) {
+    return shard_services.can_merge_pgs(pgid, source);
+  });
+}
+
+void PG::check_pending_merge()
+{
+  LOG_PREFIX(PG::check_pending_merge);
+  if (!peering_state.is_acting(pg_whoami) || can_merge()) {
+    return;
+  }
+  DEBUGDPP("asking the monitor to stop PG merges in the pool", *this);
+  // the monitor merges one PG at a time
+  const pg_t source(get_pgpool().info.get_pg_num_pending(), pgid.pool());
+  merge_notify_gate.dispatch_in_background(
+    "check_pending_merge", *this,
+    [this, source] {
+      return shard_services.send_stop_pool_merge(source);
+    });
+}
+
 void PG::add_merge_source(
     epoch_t epoch,
     spg_t source,
