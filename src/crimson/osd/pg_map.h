@@ -62,9 +62,11 @@ public:
   /// is_primary only matters for a new mapping: it is counted as a primary
   /// and, if core_expected is NULL_CORE, placed on the core with the fewest
   /// primary PGs.
-  /// With replaced_core, a mapping to another place than the expected one is
-  /// replaced, and its core is stored there. Others see either the old mapping
-  /// or the new one.
+  /// If several cores share a shard of the store, core_expected only tells the
+  /// shard, and the pg can be mapped to any of these cores.
+  /// With replaced_core, the pg is mapped to exactly core_expected. A mapping
+  /// to another place is replaced, and its core is stored there. Others see
+  /// either the old mapping or the new one.
   seastar::future<std::pair<core_id_t, store_index_t>> get_or_create_pg_mapping(
     spg_t pgid,
     core_id_t core_expected = NULL_CORE,

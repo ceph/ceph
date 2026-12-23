@@ -159,7 +159,9 @@ seastar::future<std::pair<core_id_t, store_index_t>> PGShardMapping::get_or_crea
           );
           core_to_update = count_iter->first;
         } else { // core_expected != NULL_CORE
-          count_iter = primary_mapping.core_to_num_pgs.find(core_to_update);
+          // may be an alien core, which is counted under its store core
+          count_iter = primary_mapping.core_to_num_pgs.find(
+            core_to_update % store_shard_nums);
         }
         ceph_assert_always(primary_mapping.core_to_num_pgs.end() != count_iter);
         ++(count_iter->second);
@@ -168,14 +170,18 @@ seastar::future<std::pair<core_id_t, store_index_t>> PGShardMapping::get_or_crea
           shard_index_update = 0;
         } else {
           if (seastar::this_smp_shard_count() > store_shard_nums ) {
-            auto alien_iter = primary_mapping.core_alien_to_num_pgs.find(core_to_update);
-            auto core_iter = std::min_element(
-              alien_iter->second.begin(),
-              alien_iter->second.end(),
-              [](const auto &left, const auto &right) {
-                return left.second < right.second;
-              }
-            );
+            auto alien_iter = primary_mapping.core_alien_to_num_pgs.find(count_iter->first);
+            // with replaced_core, the pg has to be on the expected core
+            auto core_iter = replaced_core ?
+              alien_iter->second.find(core_to_update) :
+              std::min_element(
+                alien_iter->second.begin(),
+                alien_iter->second.end(),
+                [](const auto &left, const auto &right) {
+                  return left.second < right.second;
+                }
+              );
+            ceph_assert_always(core_iter != alien_iter->second.end());
             core_iter->second++;
             core_to_update = core_iter->first;
           }

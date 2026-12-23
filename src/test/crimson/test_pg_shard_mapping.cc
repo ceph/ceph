@@ -187,3 +187,34 @@ TEST_F(pg_shard_mapping_test_t, alien_core_primaries_are_counted)
     crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "true").get();
   });
 }
+
+// A split creates the child on the core of its parent, which can be an alien
+// core. The child must be mapped to that core, even if another one that shares
+// the store shard has fewer pgs, and must count for it and for the store shard.
+TEST_F(pg_shard_mapping_test_t, pg_is_mapped_to_the_given_alien_core)
+{
+  run_async([] {
+    if (seastar::this_smp_shard_count() != NUM_CORES) {
+      GTEST_SKIP() << "needs --smp " << NUM_CORES;
+    }
+    // cores 0 and 2 share a store shard, and so do 1 and 3
+    static_assert(NUM_CORES == 4);
+    constexpr uint32_t store_shard_nums = NUM_CORES / 2;
+    crimson::common::sharded_conf().invoke_on(
+      0, &crimson::common::ConfigProxy::start).get();
+    crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "false").get();
+    {
+      mapping_t m(store_shard_nums);
+      EXPECT_EQ(m.replace(0, 0, false), NULL_CORE);
+      EXPECT_EQ(m.replace(1, 0, false), NULL_CORE);
+      EXPECT_EQ(m.replace(2, 3, false), NULL_CORE);
+      // the pgs per core are now 2, 0, 0, 1
+      EXPECT_EQ(m.add(10, false), 1u);
+      EXPECT_EQ(m.add(11, false), 2u);
+      EXPECT_EQ(m.replace(2, 0, false), 3u);
+      // 3, 1, 1, 0
+      EXPECT_EQ(m.add(12, false), 3u);
+    }
+    crimson::common::local_conf().set_val(REQUIRE_MATCH_OPT, "true").get();
+  });
+}

@@ -691,8 +691,7 @@ public:
   bool is_mapping_primary(spg_t pgid) const;
 
   /// Maps a PG that is about to be created next to another one, by a split or
-  /// for a merge. The mapping can differ from core if several cores share a
-  /// store.
+  /// for a merge, to the core and the store of that one.
   seastar::future<std::pair<core_id_t, store_index_t>> map_new_pg(
     spg_t pgid, core_id_t core, store_index_t store_index);
 
