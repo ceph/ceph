@@ -70,7 +70,7 @@ function setup_cluster() {
     add_shared_rule $dir || return 1
     # a plugin and technique for which a deep scrub can check the parity
     ceph osd erasure-code-profile set ecprofile \
-        plugin=isa technique=reed_sol_van $EC_PROFILE \
+        plugin=isa technique=reed_sol_van stripe_unit=16K $EC_PROFILE \
         crush-failure-domain=osd || return 1
     create_pool $POOL 2 1 erasure ecprofile shared || return 1
     ceph osd pool set $POOL allow_ec_overwrites true || return 1
