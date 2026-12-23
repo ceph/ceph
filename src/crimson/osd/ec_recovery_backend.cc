@@ -243,6 +243,7 @@ void ECRecoveryBackend::maybe_load_obc(
       maybe_decoded.has_value()) {
     pg.obc_loader.load_obc(op.obc, std::move(*maybe_decoded));
   } else {
+    // ECSubReadReply::reject_bad_attrs() has not let them through
     ceph_abort_msg("cannot decode obc from attrs");
   }
   op.obc->obs.oi.decode(op.xattrs.at(OI_ATTR));

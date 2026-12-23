@@ -1267,6 +1267,10 @@ void ECBackendL::handle_sub_read_reply(
 
     }
   }
+  for (const auto &hoid : op.reject_bad_attrs()) {
+    derr << __func__ << ": bad object info or snapset of " << hoid
+         << " on shard " << from << dendl;
+  }
   for (auto i = op.buffers_read.begin();
        i != op.buffers_read.end();
        ++i) {

@@ -29,6 +29,12 @@ void ECCommon::merge_sub_read_reply(
     -> read_result_t & {
     return complete_map.try_emplace(hoid, &sinfo).first->second;
   };
+  // Only recovery reads attributes. It makes the object context from them.
+  for (const auto &hoid : reply.reject_bad_attrs()) {
+    ldpp_dout(dpp, -1) << __func__ << " tid=" << reply.tid
+                       << " bad object info or snapset of " << hoid
+                       << " on shard " << from << dendl;
+  }
   // 1. data
   for (auto &&[hoid, offset_buffer_map]: reply.buffers_read) {
     // if attribute error we better not have sent a buffer

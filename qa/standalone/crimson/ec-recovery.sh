@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Recovery from the PG log in EC pools of crimson OSDs: a clone whose newest
-# snapshot is gone, deleted objects, and OSDs that die while they recover.
+# snapshot is gone, deleted objects, damaged attributes, and OSDs that die while
+# they recover.
 #
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-recovery.sh
@@ -636,6 +637,68 @@ function TEST_late_push_of_an_earlier_interval() {
     wait_for_clean || return 1
     check_on_every_shard $dir check_missed || return 1
     no_osd_crashed $dir || return 1
+}
+
+# Recovery takes the object info and the snapset from one of the shards that it
+# reads. If they are damaged there, it has to use another shard. If there is no
+# other one, the object is unfound. It must not bring the OSD down.
+function TEST_damaged_attributes_on_a_source() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local M=2
+    setup_cluster $dir || return 1
+    local pgid=$(ceph osd map $POOL good -f json | jq -r .pgid)
+    local -a acting=($(get_osds $POOL good))
+    local p=${acting[0]}
+    echo "acting ${acting[*]}: osd.$p misses the objects"
+    ceph osd set noout || return 1
+    kill_osd $dir $p || return 1
+    wait_for_peered || return 1
+    make_file $dir/data 100
+    local oid
+    for oid in good badinfo badsnaps allbad; do
+        timeout 120 rados -p $POOL put $oid $dir/data || return 1
+    done
+
+    # Shard 0 is made from shards 1 and 2 if they are good. Shard 1 has no
+    # snapset, so the attributes come from shard 2.
+    kill_daemons $dir TERM osd || return 1
+    ceph osd down $OSDS || return 1
+    printf '\377\001\377\377\377\377\377' > $dir/garbage
+    store_op $dir ${acting[2]} --force badinfo set-attr _ $dir/garbage || return 1
+    store_op $dir ${acting[2]} --force badsnaps set-attr snapset $dir/garbage || return 1
+    local shard
+    for shard in 2 3; do
+        store_op $dir ${acting[$shard]} --force allbad set-attr _ $dir/garbage || return 1
+    done
+    start_osds $OSDS || return 1
+
+    local i
+    for ((i = 0; i < 90; i++)); do
+        no_osd_crashed $dir || return 1
+        timeout 60 ceph pg $pgid query 2>/dev/null |
+            jq -e '.state | test("recovery_unfound")' > /dev/null && break
+        sleep 1
+    done
+    timeout 60 ceph pg $pgid list_unfound > $dir/unfound || return 1
+    cat $dir/unfound
+    local result=0
+    if ! jq -e '[.objects[].oid.oid] == ["allbad"]' $dir/unfound > /dev/null; then
+        echo "WRONG: allbad is not the only unfound object"
+        result=1
+    fi
+    for oid in good badinfo badsnaps; do
+        same_data $dir/data $POOL $oid || result=1
+    done
+    for oid in badinfo badsnaps allbad; do
+        if ! grep -q "bad object info or snapset of .*:$oid:head" $dir/osd.$p.log; then
+            echo "SETUP FAILED: osd.$p did not read the damaged copy of $oid"
+            result=1
+        fi
+    done
+    no_osd_crashed $dir || result=1
+    return $result
 }
 
 # A backfill pushes a clone and its head, and the primary cannot load the head:

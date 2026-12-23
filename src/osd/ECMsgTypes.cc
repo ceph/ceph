@@ -14,6 +14,9 @@
  */
 
 #include "ECMsgTypes.h"
+
+#include <cerrno>
+
 #include "common/Formatter.h"
 
 #include "common/ceph_context.h"
@@ -420,6 +423,50 @@ list<ECSubRead> ECSubRead::generate_test_instances()
   o.back().to_read[hoid2].push_back(boost::make_tuple(2000, 600, 0));
   o.back().attrs_to_read.insert(hoid2);
   return o;
+}
+
+static bool are_attrs_usable(
+  const hobject_t &hoid,
+  const map<std::string, bufferlist, std::less<>> &attrs)
+{
+  const auto oi_attr = attrs.find(OI_ATTR);
+  const auto ss_attr = attrs.find(SS_ATTR);
+  if (oi_attr == attrs.end() || (hoid.is_head() && ss_attr == attrs.end())) {
+    return false;
+  }
+  try {
+    if (object_info_t(oi_attr->second).soid != hoid) {
+      return false;
+    }
+    if (ss_attr != attrs.end()) {
+      SnapSet snapset;
+      auto p = ss_attr->second.cbegin();
+      snapset.decode(p);
+    }
+  } catch (...) {
+    // bad data can make more than a buffer::error, as in ScrubBackend
+    return false;
+  }
+  return true;
+}
+
+std::vector<hobject_t> ECSubReadReply::reject_bad_attrs()
+{
+  std::vector<hobject_t> rejected;
+  for (const auto &[hoid, attrs] : attrs_read) {
+    if (!are_attrs_usable(hoid, attrs)) {
+      rejected.push_back(hoid);
+    }
+  }
+  for (const auto &hoid : rejected) {
+    buffers_read.erase(hoid);
+    attrs_read.erase(hoid);
+    omap_headers_read.erase(hoid);
+    omap_entries_read.erase(hoid);
+    omaps_complete.erase(hoid);
+    errors[hoid] = -EIO;
+  }
+  return rejected;
 }
 
 void ECSubReadReply::encode(bufferlist &bl) const

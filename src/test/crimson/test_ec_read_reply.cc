@@ -9,6 +9,7 @@
 #include <list>
 #include <map>
 #include <ostream>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -256,6 +257,96 @@ TEST_F(ECReadReply, error_for_cancelled_object)
   merge(std::move(reply));
   EXPECT_FALSE(complete.contains(other));
   EXPECT_TRUE(processed(0));
+}
+
+// the attributes of an object, as recovery reads them from a shard
+std::map<std::string, ceph::buffer::list, std::less<>> make_attrs(
+  const hobject_t &hoid)
+{
+  std::map<std::string, ceph::buffer::list, std::less<>> attrs;
+  object_info_t oi(hoid);
+  oi.size = K * CHUNK;
+  oi.encode(attrs[OI_ATTR], CEPH_FEATURES_ALL);
+  if (hoid.is_head()) {
+    SnapSet().encode(attrs[SS_ATTR]);
+  }
+  return attrs;
+}
+
+TEST_F(ECReadReply, good_attrs)
+{
+  plan_read(0);
+
+  ECSubReadReply reply = data_reply(abs_shard(0, 0));
+  reply.attrs_read[hoid] = make_attrs(hoid);
+  merge(std::move(reply));
+  EXPECT_TRUE(processed(0));
+  EXPECT_TRUE(result().errors.empty());
+  ASSERT_TRUE(result().attrs);
+  EXPECT_EQ(make_attrs(hoid), *result().attrs);
+}
+
+// A clone has no snapset.
+TEST_F(ECReadReply, good_attrs_of_a_clone)
+{
+  const hobject_t clone{object_t("obj"), "", 4, 0x1234, 1, ""};
+  ECSubReadReply reply;
+  reply.attrs_read[clone] = make_attrs(clone);
+  EXPECT_FALSE(reply.attrs_read[clone].contains(SS_ATTR));
+  EXPECT_TRUE(reply.reject_bad_attrs().empty());
+  EXPECT_TRUE(reply.attrs_read.contains(clone));
+  EXPECT_TRUE(reply.errors.empty());
+}
+
+// Recovery makes the object context from the attributes. If it can not, the
+// shard has failed: another one is read then, and the data of this one is not
+// used either.
+TEST_F(ECReadReply, bad_attrs_are_an_error_of_the_shard)
+{
+  ceph::buffer::list garbage;
+  garbage.append("\377\001\377\377\377\377\377");
+  const hobject_t other{object_t("other"), "", CEPH_NOSNAP, 0x5678, 1, ""};
+
+  std::map<std::string,
+           std::map<std::string, ceph::buffer::list, std::less<>>> bad;
+  bad["nothing"];
+  bad["no object info"] = make_attrs(hoid);
+  bad["no object info"].erase(OI_ATTR);
+  bad["bad object info"] = make_attrs(hoid);
+  bad["bad object info"][OI_ATTR] = garbage;
+  bad["empty object info"] = make_attrs(hoid);
+  bad["empty object info"][OI_ATTR].clear();
+  bad["another object's info"] = make_attrs(other);
+  bad["no snapset"] = make_attrs(hoid);
+  bad["no snapset"].erase(SS_ATTR);
+  bad["bad snapset"] = make_attrs(hoid);
+  bad["bad snapset"][SS_ATTR] = garbage;
+
+  for (const auto &[what, attrs] : bad) {
+    SCOPED_TRACE(what);
+    to_read.clear();
+    complete.clear();
+    auto &req = plan_read(0);
+    merge(data_reply(abs_shard(0, 1)));
+    ECSubReadReply reply = data_reply(abs_shard(0, 0));
+    reply.attrs_read[hoid] = attrs;
+    merge(std::move(reply));
+    EXPECT_FALSE(result().attrs);
+    EXPECT_FALSE(processed(0));
+    EXPECT_TRUE(processed(1));
+    EXPECT_FALSE(result().buffers_read.contains_shard(shard_id_t(0)));
+    EXPECT_FALSE(req.zeros_for_decode.contains(shard_id_t(0)));
+    ASSERT_EQ(1u, result().errors.size());
+    EXPECT_EQ(-EIO, result().errors.at(abs_shard(0, 0)));
+
+    // the next shard has good ones
+    reply = data_reply(abs_shard(0, 2));
+    reply.attrs_read[hoid] = make_attrs(hoid);
+    merge(std::move(reply));
+    EXPECT_TRUE(processed(2));
+    ASSERT_TRUE(result().attrs);
+    EXPECT_EQ(make_attrs(hoid), *result().attrs);
+  }
 }
 
 } // anonymous namespace
