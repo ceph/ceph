@@ -16665,6 +16665,20 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         err = -EINVAL;
         goto reply_no_propose;
       }
+      if (src->is_crimson()) {
+        ss << "Cannot migrate pool '" << poolstr << "': it is a crimson pool, "
+           << "and crimson-osd does not support pool migration.";
+        err = -ENOTSUP;
+        goto reply_no_propose;
+      }
+      if (cmd_getval_or<bool>(cmdmap, "crimson", false) ||
+          cct->_conf.get_val<bool>("osd_pool_default_crimson")) {
+        ss << "Cannot migrate pool '" << poolstr << "' to a crimson pool "
+           << "(--crimson specified or osd_pool_default_crimson set): "
+           << "crimson-osd does not support pool migration.";
+        err = -ENOTSUP;
+        goto reply_no_propose;
+      }
       // the target of a migration is compared with the command below
       migrating_to = src->is_migration_target();
 
