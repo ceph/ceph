@@ -2515,6 +2515,37 @@ TEST_P(log_manager_large_value_test_t, remove_key_with_old_values)
   });
 }
 
+// omap_clear() is what removes the log when a PG is removed
+TEST_P(log_manager_large_value_test_t, clear_frees_all_nodes)
+{
+  run_async([this] {
+    ASSERT_EQ(count_log_nodes(), 0u);
+    auto root = init_root();
+    for (int i = 0; i < 20; ++i) {
+      kvs_t kvs;
+      for (int j = 0; j < 100; ++j) {
+        const auto key = log_key(++head);
+        kvs[key] = rand_buffer(LOG_VAL);
+        kvs["dup_" + key] = rand_buffer(LOG_VAL);
+      }
+      set(root, kvs);
+    }
+    set(root, log_write(max_val_length(root, log_key(0)) + 1));
+    check_reads(root);
+    ASSERT_GT(count_log_nodes(), 20u);
+    replay_log();
+    auto t = create_mutate_transaction();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_clear(root, t);
+    }).unsafe_get();
+    EXPECT_TRUE(root.is_null());
+    submit_transaction(std::move(t));
+    EXPECT_EQ(count_log_nodes(), 0u);
+    replay_log();
+    EXPECT_EQ(count_log_nodes(), 0u);
+  });
+}
+
 // More than BATCH_CREATE_SIZE keys in one call. The dup entry of several chunks
 // changes the log head, and the missing/ keys after it go into the log head.
 TEST_P(log_manager_large_value_test_t, large_dup_in_many_keys)

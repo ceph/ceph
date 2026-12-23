@@ -886,23 +886,24 @@ LogManager::omap_clear(omap_root_t &root, Transaction &t)
   LOG_PREFIX(LogManager::omap_clear);
   DEBUGT("enter", t);
   assert(root.get_type() == omap_type_t::LOG);
-  co_await remove_kvs(t, root.addr,
-    std::optional<std::string>(),
-    std::optional<std::string>(std::nullopt), nullptr);
-  co_await remove_kvs(t, 
-    co_await get_dup_addr_from_root(t, root.addr),
-    std::optional<std::string>(),
-    std::optional<std::string>(std::nullopt), nullptr);
-  co_await tm.remove(t, co_await get_dup_addr_from_root(t, root.addr)
-  ).handle_error_interruptible(
-    omap_clear_iertr::pass_further{},
-    crimson::ct_error::assert_all("Invalid error in omap_clear")
-  );
-  co_await tm.remove(t, root.get_location()
-  ).handle_error_interruptible(
-    omap_clear_iertr::pass_further{},
-    crimson::ct_error::assert_all("Invalid error in omap_clear")
-  );
+  auto free_list = [&](laddr_t addr) -> omap_clear_ret {
+    while (addr != L_ADDR_NULL) {
+      auto extent = co_await log_load_extent<LogNode>(
+	t, addr, BEGIN_KEY, END_KEY);
+      // only this LogNode knows the address of the next older one
+      const laddr_t prev_addr = extent->get_prev_addr();
+      co_await tm.remove(t, addr
+      ).handle_error_interruptible(
+	omap_clear_iertr::pass_further{},
+	crimson::ct_error::assert_all("Invalid error in omap_clear")
+      );
+      addr = prev_addr;
+    }
+  };
+  // the dup list first: its address is in the head of the log list
+  const laddr_t dup_addr = co_await get_dup_addr_from_root(t, root.addr);
+  co_await free_list(dup_addr);
+  co_await free_list(root.addr);
   root.update(
     L_ADDR_NULL,
     0,
