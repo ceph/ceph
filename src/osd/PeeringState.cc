@@ -285,6 +285,14 @@ void PeeringState::purge_strays()
   if (cct->_conf.get_val<bool>("osd_debug_no_purge_strays")) {
     return;
   }
+  if (needs_recovery()) {
+    // The PG can still be in the state clean when an object gets missing, and
+    // a stray may have the only good copy. It is purged when the PG has
+    // recovered and gets clean again.
+    psdout(10) << "purge_strays " << stray_set << " but objects are missing,"
+	       << " doing nothing" << dendl;
+    return;
+  }
   psdout(10) << "purge_strays " << stray_set << dendl;
 
   bool removed = false;

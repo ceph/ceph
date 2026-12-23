@@ -2968,6 +2968,40 @@ TEST_F(PeeringStateTest, UnfoundAfterCleanIsNotOnPurgedStray) {
   EXPECT_TRUE(ps->all_unfound_are_queried_or_lost(osdmap));
 }
 
+// An object gets missing, and an OSD that had the PG before comes back when the
+// PG has not left the state clean yet. It may have the only good copy, so it
+// must not be told to remove it.
+TEST_F(PeeringStateTest, StrayIsNotPurgedWhileObjectIsMissing) {
+  dout(0) << "== StrayIsNotPurgedWhileObjectIsMissing ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  eversion_t version = test_append_log_entry();
+  test_peering();
+  verify_primary_active_clean(acting_primary);
+
+  test_force_missing_everywhere(version);
+  const pg_shard_t stray(9, shard_id_t(1));
+  test_event_notify_from_stray(stray);
+  auto ps = get_ps(acting_primary);
+  EXPECT_TRUE(ps->has_peer_info(stray));
+  EXPECT_FALSE(get_listener(acting_primary)->messages.contains(stray.osd));
+  // it has not told yet whether it misses the object as well
+  EXPECT_FALSE(ps->all_unfound_are_queried_or_lost(osdmap));
+
+  // Now recover the object
+  test_recover_got(acting_primary, version);
+  for (int osd : {1, 2, 3}) {
+    test_on_peer_recover(osd, osd, version);
+  }
+  test_object_recovered();
+  ASSERT_FALSE(ps->needs_recovery());
+  ps->purge_strays();
+  EXPECT_FALSE(ps->has_peer_info(stray));
+  EXPECT_EQ(get_listener(acting_primary)->messages[stray.osd].size(), 1u);
+}
+
 // An OSD that had the PG before was asked for its log, but had nothing that the
 // PG needed. When it becomes the source of an object later, it has to activate
 // first, as any other source: it may have writes to undo.
