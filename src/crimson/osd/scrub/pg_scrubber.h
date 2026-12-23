@@ -334,11 +334,14 @@ public:
    *
    * Validate the local SnapMapper against the authoritative snapset stored
    * in each head object's SS_ATTR, and repair any discrepancies.
-   * Called on the primary after each local scrub map is built.
+   * Called on each shard after its scrub map is built, and before the primary
+   * has the map: from then on a snap trim can change the clones of the chunk.
    *
-   * @param map  The local shard's scrub map for the current chunk
+   * @param map  The local shard's scrub map for the current chunk. Must live
+   *             until the future is done.
+   * @return resolves when all repairs are committed
    */
-  void scan_snaps(const ScrubMap &map);
+  ifut<> scan_snaps(const ScrubMap &map);
 
   /// Metrics for the last or current scrub session
   /// Persists across state transitions so it can be queried after scrub completes

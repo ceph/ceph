@@ -235,7 +235,9 @@ ScrubScan::ifut<> ScrubScan::run(PG &pg)
   // Always run scan_snaps on every OSD (both primary and replica) so that
   // snap-mapper inconsistencies are detected and repaired locally regardless
   // of which shard holds the corrupt mapper entries.
-  pg.scrubber.scan_snaps(ret);
+  // Wait for the repairs. Writes and snap trims are held back by the primary,
+  // for all shards, until it has the maps of all of them.
+  co_await pg.scrubber.scan_snaps(ret);
 
   if (local) {
     DEBUGDPP("complete, submitting local event", pg);

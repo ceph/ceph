@@ -295,9 +295,12 @@ protected:
  * ScrubSnapMapperRepair
  *
  * Background operation that validates and repairs a single clone's snap mapper
- * entry.  Spawned by PGScrubber::scan_snaps() for each clone found in the
+ * entry.  Run by PGScrubber::scan_snaps() for each clone found in the
  * scrub map.  All blocking KV reads and writes happen inside interruptor::async
  * so they never run on the Seastar reactor thread.
+ *
+ * Not scheduled: the ScrubScan that waits for it has a leaf slot already, and
+ * must not wait for another one.
  */
 class ScrubSnapMapperRepair : public ScrubAsyncOpT<ScrubSnapMapperRepair> {
   hobject_t hoid;
@@ -311,7 +314,7 @@ public:
     Ref<PG> pg,
     const hobject_t &hoid,
     const std::set<snapid_t> &expected_snaps)
-    : ScrubAsyncOpT(pg), hoid(hoid), expected_snaps(expected_snaps) {}
+    : ScrubAsyncOpT(pg, false), hoid(hoid), expected_snaps(expected_snaps) {}
 
   void print(std::ostream &out) const final {
     out << "(hoid=" << hoid << ")";

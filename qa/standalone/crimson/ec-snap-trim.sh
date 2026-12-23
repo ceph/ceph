@@ -22,8 +22,10 @@ function run() {
 
 OBJECTS=16
 
+# start_cluster <dir> [<number of PGs>]
 function start_cluster() {
     local dir=$1
+    local pgs=${2:-8}
 
     run_mon $dir a --osd_pool_default_crimson=true || return 1
     run_mgr $dir x || return 1
@@ -33,7 +35,7 @@ function start_cluster() {
     done
     ceph osd erasure-code-profile set ecprofile k=2 m=1 \
         crush-failure-domain=osd || return 1
-    create_pool ecpool 8 8 erasure ecprofile || return 1
+    create_pool ecpool $pgs $pgs erasure ecprofile || return 1
     wait_for_clean || return 1
 }
 
@@ -251,6 +253,74 @@ function TEST_ec_snap_trim_new_primary() {
 
     ceph osd pool rmsnap ecpool snap1 || return 1
     wait_for_trim $OBJECTS || return 1
+    check_objects $dir new 1 $OBJECTS || return 1
+    local clones
+    clones=$(count_clones $OBJECTS)
+    if [ "$clones" != 0 ]; then
+        echo "$clones clones left"
+        return 1
+    fi
+    check_no_crash $dir || return 1
+}
+
+# scrubs the only PG of the pool, and removes a snapshot while that runs
+function rmsnap_during_scrub() {
+    local snap=$1
+    local pgid try
+    pgid=$(ceph pg ls-by-pool ecpool -f json | jq -r '.pg_stats[0].pgid')
+    wait_for_clean || return 1
+    ceph pg scrub $pgid || return 1
+    for try in $(seq 1 120); do
+        if timeout 60 ceph pg $pgid query | jq -r .state | grep scrubbing; then
+            ceph osd pool rmsnap ecpool $snap || return 1
+            return 0
+        fi
+        sleep 1
+    done
+    echo "$pgid was not scrubbed"
+    return 1
+}
+
+function snap_mapper_is_fine() {
+    local dir=$1
+    if grep 'found snap mapper error' $dir/osd.*.log; then
+        echo "a scrub repaired a snap mapper that was right"
+        return 1
+    fi
+}
+
+# A snapshot that goes during a scrub is trimmed as soon as the scrub ends.
+# The scrub compares the snap mapper with the clones. That has to be over by
+# then: else it takes a clone that was just trimmed for an error, and maps it
+# to the old snapshots again.
+function TEST_ec_snap_trim_after_scrub() {
+    local dir=$1
+    # the objects and their clones have to fit in one chunk of the scrub
+    local OBJECTS=30
+
+    start_cluster $dir 1 || return 1
+    # The scrub sleeps before the chunk, which is the time to remove the
+    # snapshot. With few slots, all that the scrub starts takes longer.
+    ceph config set osd osd_scrub_sleep 20 || return 1
+    ceph config set osd crimson_osd_scheduler_concurrency 3 || return 1
+
+    write_objects $dir old || return 1
+    ceph osd pool mksnap ecpool snap1 || return 1
+    ceph osd pool mksnap ecpool snap2 || return 1
+    write_objects $dir new || return 1
+    wait_for_trim $((OBJECTS * 2)) || return 1
+
+    # changes the snapshots of every clone
+    rmsnap_during_scrub snap1 || return 1
+    wait_for_clone_snaps $OBJECTS snap2 || return 1
+    wait_for_trim $((OBJECTS * 2)) || return 1
+    snap_mapper_is_fine $dir || return 1
+    check_objects $dir old 1 $OBJECTS snap2 || return 1
+
+    # removes every clone
+    rmsnap_during_scrub snap2 || return 1
+    wait_for_trim $OBJECTS || return 1
+    snap_mapper_is_fine $dir || return 1
     check_objects $dir new 1 $OBJECTS || return 1
     local clones
     clones=$(count_clones $OBJECTS)

@@ -6,6 +6,7 @@
 #include <fmt/ranges.h>
 #include <seastar/core/sleep.hh>
 
+#include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/osd_operations/scrub_events.h"
@@ -2645,13 +2646,13 @@ void PGScrubber::emit_scrub_result(
     pg.kick_snap_trim("scrub results emitted");
 }
 
-void PGScrubber::scan_snaps(const ScrubMap &map)
+PGScrubber::ifut<> PGScrubber::scan_snaps(const ScrubMap &map)
 {
   LOG_PREFIX(PGScrubber::scan_snaps);
   INFODPP("_scan_snaps start", pg);
-  // Parse the scrub map and spawn one ScrubSnapMapperRepair per clone.
+  // Parse the scrub map and run one ScrubSnapMapperRepair per clone.
   // The repair op does the blocking KV read + compare + write inside
-  // interruptor::async(), keeping this reactor-thread function non-blocking.
+  // interruptor::async(), as this does not run in a seastar::thread.
 
   hobject_t head;
   SnapSet snapset;
@@ -2692,11 +2693,14 @@ void PGScrubber::scan_snaps(const ScrubMap &map)
       }
       std::set<snapid_t> obj_snaps{p->second.begin(), p->second.end()};
 
-      DEBUGDPP("spawning snap mapper check for {} expected snaps: {}",
+      DEBUGDPP("snap mapper check for {} expected snaps: {}",
                pg, hoid, obj_snaps);
-      std::ignore = pg.get_shard_services().start_operation_may_interrupt<
+      // One after the other: a chunk can have many clones, and each check
+      // needs a thread.
+      auto repair = pg.get_shard_services().start_operation_may_interrupt<
         interruptor, ScrubSnapMapperRepair>(
           &pg, hoid, obj_snaps);
+      co_await std::move(repair.second);
     }
   }
 }
