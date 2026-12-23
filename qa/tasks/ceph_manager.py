@@ -991,6 +991,9 @@ class OSDThrasher(Thrasher):
         if pool is None:
             return
         _ = self.ceph_manager.get_pool_pg_num(pool)
+        if self.config.get('crimson_allow_pg_merge', False):
+            self.ceph_manager.set_pool_property(
+                pool, 'crimson_allow_pg_merge', 1)
         self.log("Shrinking pool %s" % (pool,))
         if self.ceph_manager.contract_pool(
                 pool,

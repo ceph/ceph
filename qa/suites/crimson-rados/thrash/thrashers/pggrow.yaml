@@ -1,4 +1,8 @@
 overrides:
+  thrashosds:
+    # one of the four OSDs can be out. An override, as 3-size-2-min-size.yaml
+    # has one for larger clusters, with which no OSD is ever out.
+    min_in: 3
   ceph:
     log-ignorelist:
     - but it is still running
@@ -23,7 +27,6 @@ tasks:
     timeout: 2400
     dump_ops_enable: false
     sighup_delay: 0
-    min_in: 2
     noscrub_toggle_delay: 0
     chance_thrash_pg_upmap: 0
     reweight_osd: 0
