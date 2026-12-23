@@ -5886,9 +5886,6 @@ int RGWHandler_REST_S3::init(rgw::sal::Driver* driver, req_state *s,
 
 int RGWHandler_REST_S3::authorize(const DoutPrefixProvider *dpp, optional_yield y)
 {
-  if (s->info.args.exists("Action") && s->info.args.get("Action") == "AssumeRoleWithWebIdentity") {
-    return RGW_Auth_STS::authorize(dpp, driver, auth_registry, s, y);
-  }
   return RGW_Auth_S3::authorize(dpp, driver, auth_registry, s, y);
 }
 
