@@ -11,6 +11,21 @@ Crimson utilizes a shared-nothing memory model where each PG is owned by
 a specific CPU core. Merging requires cross-core coordination while
 maintaining memory safety and epoch consistency.
 
+Upgrades
+--------
+The PGs of a pool only merge if the pool has the flag
+``crimson_allow_pg_merge``. Leave it unset until all OSDs of the cluster are
+upgraded.
+
+An OSD on Seastore may not be able to merge two PGs (see
+:ref:`seastore_cross_shard`), and the primary has to find that out before
+``pg_num`` drops. A primary with an older version does not check it. An OSD that
+has the two PGs in different shards then loses the objects of the source PG, and
+if it had the last good copy, they are gone.
+
+If only another acting OSD has an older version, the primary refuses the merge,
+and the monitor clears the flag. Set it again after the upgrade.
+
 Core Concepts
 -------------
 

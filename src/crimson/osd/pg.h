@@ -677,6 +677,7 @@ public:
   bool can_merge() const;
   /// Asks the monitor to stop merging PGs in the pool unless can_merge()
   void check_pending_merge();
+  void stop_merges_in_pool();
 
   pg_feature_vec_t get_missing_pg_features() const final {
     return can_merge() ? PG_FEATURE_NONE : PG_FEATURE_CAN_MERGE;
@@ -711,10 +712,12 @@ public:
   void set_ready_to_merge_target(eversion_t lu, epoch_t les, epoch_t lec) final {
     LOG_PREFIX(PG::set_ready_to_merge_target);
     if (!PG_HAVE_FEATURE(peering_state.get_pg_acting_features(), CAN_MERGE)) {
-      SUBDEBUGDPP(osd, "an acting OSD can not merge", *this);
+      SUBINFODPP(osd, "an acting OSD can not merge", *this);
       pg_t source = pgid.pgid;
       source.set_ps(get_pgpool().info.get_pg_num_pending());
       set_not_ready_to_merge_target(pgid.pgid, source);
+      // that OSD may be too old to do it
+      stop_merges_in_pool();
       return;
     }
     SUBDEBUGDPP(osd, "", *this);
@@ -727,8 +730,10 @@ public:
   void set_ready_to_merge_source(eversion_t lu) final {
     LOG_PREFIX(PG::set_ready_to_merge_source);
     if (!PG_HAVE_FEATURE(peering_state.get_pg_acting_features(), CAN_MERGE)) {
-      SUBDEBUGDPP(osd, "an acting OSD can not merge", *this);
+      SUBINFODPP(osd, "an acting OSD can not merge", *this);
       set_not_ready_to_merge_source(pgid.pgid);
+      // that OSD may be too old to do it
+      stop_merges_in_pool();
       return;
     }
     SUBDEBUGDPP(osd, "", *this);

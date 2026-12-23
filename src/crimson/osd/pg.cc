@@ -2893,15 +2893,19 @@ bool PG::can_merge() const
 
 void PG::check_pending_merge()
 {
-  LOG_PREFIX(PG::check_pending_merge);
-  if (!peering_state.is_acting(pg_whoami) || can_merge()) {
-    return;
+  if (peering_state.is_acting(pg_whoami) && !can_merge()) {
+    stop_merges_in_pool();
   }
-  DEBUGDPP("asking the monitor to stop PG merges in the pool", *this);
+}
+
+void PG::stop_merges_in_pool()
+{
+  LOG_PREFIX(PG::stop_merges_in_pool);
+  DEBUGDPP("asking the monitor", *this);
   // the monitor merges one PG at a time
   const pg_t source(get_pgpool().info.get_pg_num_pending(), pgid.pool());
   merge_notify_gate.dispatch_in_background(
-    "check_pending_merge", *this,
+    "stop_merges_in_pool", *this,
     [this, source] {
       return shard_services.send_stop_pool_merge(source);
     });
