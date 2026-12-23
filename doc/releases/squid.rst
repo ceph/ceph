@@ -7,20 +7,24 @@ Squid is the 19th stable release of Ceph.
 v19.2.9 Squid
 =============
 
-This is the ninth backport release in the Squid series.
+This is the ninth and final backport release in the Squid series. With this
+release, Squid reaches its end of life (EOL), and no further updates are planned,
+including security fixes. Squid users should plan an upgrade to a supported
+release: Tentacle (20.2.z) or Umbrella (21.2.z).
 
 Release Date
 ------------
 
-TBD
+December 28, 2026
 
 Notable Changes
 ---------------
 
 * OSD: Fixed a data corruption bug in erasure-coded pools that could occur when a
   single client request contains both a write and a truncate.
-* RGW: S3 Select is deprecated and now disabled by default. To keep using it, set
-  ``rgw_disable_s3select`` to ``false``.
+* RGW: S3 Select is deprecated and now disabled by default. After the upgrade,
+  S3 Select requests fail with an error. If you still use it, set
+  ``rgw_disable_s3select`` to ``false`` before upgrading.
 * Cephadm: Upgrades are now refused or paused if a host's CPU cannot run the target
   release. Official builds of 21.x and later require ``x86-64-v3``.
 * CephX: Service ticket verification is stricter.
@@ -28,6 +32,7 @@ Notable Changes
 Security
 --------
 
+- RGW: Includes the security fix released in 19.2.8 for a vulnerability in Swift TempURLs, where a user with a write grant could read another user's objects by adding an ``X-Copy-From`` header. See `GHSA-hx7p-2crw-hxhc <https://github.com/ceph/ceph/security/advisories/GHSA-hx7p-2crw-hxhc>`_.
 - Hardened ``cephx`` service ticket verification.
 
 CephFS
@@ -97,8 +102,8 @@ RBD (RADOS Block Device)
 ------------------------
 
 - ``librbd`` no longer requires the exclusive lock for image-meta set and remove.
-- Snapshot purge in ``rbd`` now retains a valid iterator.
-- Fixed ``encryption_load2()`` not working with ``str`` passphrases in ``pybind/rbd``.
+- ``rbd snap purge`` command now retains a valid iterator when a protected snapshot is encountered.
+- Fixed Python ``Image.encryption_load2()`` not working with ``str`` passphrases.
 - Reduced repetitive INFO logs from ``mgr/rbd_support`` schedule handlers.
 - ``ceph-rbdnamer`` no longer emits a name when the device is gone and is no longer run on udev remove events.
 
