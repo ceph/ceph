@@ -333,7 +333,10 @@ seastar::future<> ShardServices::reset_target_merge_rendezvous(
   spg_t target)
 {
   const core_id_t target_core = pg_to_shard_mapping.get_pg_mapping(target);
-  ceph_assert(target_core != NULL_CORE);
+  if (target_core == NULL_CORE) {
+    // it has gone on to a later map, which merged it into another PG
+    co_return;
+  }
   co_await container().invoke_on(
     target_core,
     [epoch, target](ShardServices& target_svc) {
@@ -388,8 +391,12 @@ seastar::future<bool> ShardServices::seastore_merge_shards_ok(
     co_return true;
   }
   const core_id_t target_core = pg_to_shard_mapping.get_pg_mapping(target);
-  ceph_assert(target_core != NULL_CORE);
   std::optional<pg_t> cross_shard_source;
+  // The target waits for its sources, unless it found one on another core. It
+  // can only be gone, merged into another PG by a later map, after it did.
+  if (target_core == NULL_CORE) {
+    cross_shard_source = merge_sources.begin()->pgid;
+  }
   // null if the target is on another core
   const auto target_pg = local_state.pg_map.get_pg(target);
   for (const auto& src : merge_sources) {
