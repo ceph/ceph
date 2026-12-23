@@ -578,10 +578,13 @@ class PipelineHandle {
     assert(!barrier);
     if constexpr (!T::is_enter_sync) {
       auto fut = t.maybe_record_blocking(stage.enter(t), stage);
+      // Leave the previous stage now that the op is in the queue of this one,
+      // which keeps the order. If the op stayed there until this stage is
+      // free, one that has to wait would stop all those behind it, also the
+      // ones that go to another stage: a busy object would stop its PG.
+      moved_barrier.reset();
       return std::move(fut
-      ).then([this, t=std::move(t),
-              moved_barrier=std::move(moved_barrier)](auto &&barrier_ref) {
-        // destruct moved_barrier and unlock after entered
+      ).then([this, t=std::move(t)](auto &&barrier_ref) {
         assert(!barrier);
         barrier = std::move(barrier_ref);
         return seastar::now();

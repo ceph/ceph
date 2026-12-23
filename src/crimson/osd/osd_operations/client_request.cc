@@ -481,11 +481,10 @@ ClientRequest::process_op(
 
   // The process stage may be taken for long: by a request that waits for the
   // recovery of the object, or for a lock that a write holds until all shards
-  // have it. All requests of the PG go through get_obc, so do not keep it
-  // meanwhile. The requests for one object stay in order, as they come here
-  // one at a time: the next one gets its turn when this one leaves the
-  // process stage.
-  co_await interruptor::make_interruptible(ihref.handle.complete());
+  // have it. All requests of the PG go through get_obc, which enter_stage()
+  // leaves before it waits. The requests for one object stay in order, as they
+  // come here one at a time: the next one gets its turn when this one leaves
+  // the process stage.
   co_await ihref.enter_stage<interruptor>(
     ihref.obc_orderer->obc_pp().process, *this);
 

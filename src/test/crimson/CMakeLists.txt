@@ -151,6 +151,14 @@ target_link_libraries(
 add_ceph_unittest(unittest-crimson-send-in-order
   --memory 256M --smp 1)
 
+add_executable(unittest-crimson-pipeline
+  test_pipeline.cc)
+target_link_libraries(
+  unittest-crimson-pipeline
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-pipeline
+  --memory 256M --smp 1)
+
 add_executable(unittest-crimson-coroutine
   test_crimson_coroutine.cc)
 target_link_libraries(
