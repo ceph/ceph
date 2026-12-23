@@ -2672,6 +2672,7 @@ TEST_P(seastore_test_t, rename_after_omap_split)
       auto gen = object_state_t{coll_name, coll, make_gen_oid(head.oid, 1)};
       for (int i = 0; i < 8; ++i) {
         CTransaction t;
+        head.touch(t);
         add_keys(head, t, 40);
         do_transaction(std::move(t));
       }
