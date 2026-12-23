@@ -18,6 +18,7 @@ set(osd_srcs
   PrimaryLogPG.cc
   ReplicatedBackend.cc
   PGBackend.cc
+  PGLogRollback.cc
   OSDCap.cc
   scrubber/pg_scrubber.cc
   scrubber/osd_scrub.cc
