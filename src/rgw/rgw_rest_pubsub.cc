@@ -237,6 +237,18 @@ bool should_forward_request_to_master(req_state* s, rgw::sal::Driver* driver) {
                                       rgw::zone_features::notification_v2));
 }
 
+// a topic action is named by its parameters, never by the request's path, so
+// it is forwarded to the service root whatever path the client sent
+static int forward_topic_request_to_master(const DoutPrefixProvider* dpp,
+                                           req_state* s, bufferlist* indata,
+                                           optional_yield y)
+{
+  req_info info = s->info;
+  info.effective_uri = "/";
+  return rgw_forward_request_to_master(dpp, *s->penv.site, s->owner.id,
+                                       indata, nullptr, info, s->err, y);
+}
+
 // command (AWS compliant):
 // POST
 // Action=CreateTopic&Name=<topic-name>[&OpaqueData=data][&push-endpoint=<endpoint>[&persistent][&<arg1>=<value1>]]
@@ -403,8 +415,7 @@ class RGWPSCreateTopicOp : public RGWOp {
 void RGWPSCreateTopicOp::execute(optional_yield y) {
   // master request will replicate the topic creation.
   if (should_forward_request_to_master(s, driver)) {
-    op_ret = rgw_forward_request_to_master(
-        this, *s->penv.site, s->owner.id, &bl_post_body, nullptr, s->info, s->err, y);
+    op_ret = forward_topic_request_to_master(this, s, &bl_post_body, y);
     if (op_ret < 0) {
       ldpp_dout(this, 4)
           << "CreateTopic forward_request_to_master returned ret = " << op_ret
@@ -894,8 +905,7 @@ class RGWPSSetTopicAttributesOp : public RGWOp {
 
 void RGWPSSetTopicAttributesOp::execute(optional_yield y) {
   if (should_forward_request_to_master(s, driver)) {
-    op_ret = rgw_forward_request_to_master(
-        this, *s->penv.site, s->owner.id, &bl_post_body, nullptr, s->info, s->err, y);
+    op_ret = forward_topic_request_to_master(this, s, &bl_post_body, y);
     if (op_ret < 0) {
       ldpp_dout(this, 4)
           << "SetTopicAttributes forward_request_to_master returned ret = "
@@ -1049,8 +1059,7 @@ class RGWPSDeleteTopicOp : public RGWOp {
 
 void RGWPSDeleteTopicOp::execute(optional_yield y) {
   if (should_forward_request_to_master(s, driver)) {
-    op_ret = rgw_forward_request_to_master(
-        this, *s->penv.site, s->owner.id, &bl_post_body, nullptr, s->info, s->err, y);
+    op_ret = forward_topic_request_to_master(this, s, &bl_post_body, y);
 
     if (op_ret < 0) {
       ldpp_dout(this, 1)
