@@ -234,7 +234,7 @@ public:
   /**
    * omap_clear
    *
-   * clear all entires in object's LOG list 
+   * Remove all entries and free every LogNode of both lists, also the heads.
    *
    * @param root       LOG root the higher layer passed in.
    * @param t          Transaction context 
