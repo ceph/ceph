@@ -1927,16 +1927,11 @@ PG::delete_unfound_objects()
       co_await interruptor::make_interruptible(std::move(recovered));
     }
   }
-  if (peering_state.is_backfill_unfound()) {
-    std::ignore = shard_services.start_operation<LocalPeeringEvent>(
-      this, pg_whoami, pgid, get_osdmap_epoch(), get_osdmap_epoch(),
-      PeeringState::RequestBackfill{});
-  } else {
-    // ignored if recovery is running: it goes on with the new entries
-    std::ignore = shard_services.start_operation<LocalPeeringEvent>(
-      this, pg_whoami, pgid, get_osdmap_epoch(), get_osdmap_epoch(),
-      PeeringState::DoRecovery{});
-  }
+  // Recovery or backfill goes on if the unfound objects have stopped it, or
+  // are about to.
+  std::ignore = shard_services.start_operation<LocalPeeringEvent>(
+    this, pg_whoami, pgid, get_osdmap_epoch(), get_osdmap_epoch(),
+    PeeringState::DoRecovery{});
 
   auto msg = fmt::format(
     "pg has {} objects unfound and apparently lost marking", lost.size());

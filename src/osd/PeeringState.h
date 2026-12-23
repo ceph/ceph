@@ -1116,9 +1116,13 @@ public:
       boost::statechart::custom_reaction< RemoteReservationRejectedTooFull >,
       boost::statechart::custom_reaction< RemoteReservationRevokedTooFull>,
       boost::statechart::custom_reaction< RemoteReservationRevoked>,
+      boost::statechart::custom_reaction< DoRecovery >,
       boost::statechart::custom_reaction< DoPoolMigration >
       > reactions;
     explicit Backfilling(my_context ctx);
+    /// An unfound object was found or given up since backfill has started.
+    /// The UnfoundBackfill that comes next can be from before that.
+    bool try_again = false;
     boost::statechart::result react(const RemoteReservationRejectedTooFull& evt) {
       // for compat with old peers
       post_event(RemoteReservationRevokedTooFull());
@@ -1130,6 +1134,10 @@ public:
     boost::statechart::result react(const RemoteReservationRevoked& evt);
     boost::statechart::result react(const DeferBackfill& evt);
     boost::statechart::result react(const UnfoundBackfill& evt);
+    boost::statechart::result react(const DoRecovery&) {
+      try_again = true;
+      return discard_event();
+    }
     boost::statechart::result react(const DoPoolMigration& evt);
     void suspend_backfill();
     void exit();
@@ -1244,12 +1252,14 @@ public:
     typedef boost::mpl::list<
       boost::statechart::custom_reaction< QueryUnfound >,
       boost::statechart::transition< RequestBackfill, WaitLocalBackfillReserved>,
+      boost::statechart::custom_reaction< DoRecovery >,
       boost::statechart::custom_reaction< RemoteBackfillReserved >,
       boost::statechart::custom_reaction< RemoteReservationRejectedTooFull >
       > reactions;
     explicit NotBackfilling(my_context ctx);
     void exit();
     boost::statechart::result react(const QueryUnfound& q);
+    boost::statechart::result react(const DoRecovery& evt);
     boost::statechart::result react(const RemoteBackfillReserved& evt);
     boost::statechart::result react(const RemoteReservationRejectedTooFull& evt);
   };
@@ -1479,15 +1489,22 @@ public:
       boost::statechart::custom_reaction< AllReplicasRecovered >,
       boost::statechart::custom_reaction< DeferRecovery >,
       boost::statechart::custom_reaction< UnfoundRecovery >,
+      boost::statechart::custom_reaction< DoRecovery >,
       boost::statechart::custom_reaction< RequestBackfill >,
       boost::statechart::custom_reaction< DoPoolMigration >
       > reactions;
     explicit Recovering(my_context ctx);
+    /// see Backfilling::try_again
+    bool try_again = false;
     void exit();
     void release_reservations(bool cancel = false);
     boost::statechart::result react(const AllReplicasRecovered &evt);
     boost::statechart::result react(const DeferRecovery& evt);
     boost::statechart::result react(const UnfoundRecovery& evt);
+    boost::statechart::result react(const DoRecovery&) {
+      try_again = true;
+      return discard_event();
+    }
     boost::statechart::result react(const RequestBackfill &evt);
     boost::statechart::result react(const DoPoolMigration &evt);
   };
