@@ -66,14 +66,15 @@ function TEST_boot_through_mon_resets() {
     # debug-ms 1: the mon logs every message at the default debug-ms 20
     run_mon $dir a --debug-ms=1 || return 1
     run_mgr $dir x || return 1
-    # mon-client-ping-interval: while hunting, the mon client starts a new
-    # hunt on each tick, so a failed handshake is retried after 1s, not 10s.
+    # mon-client-hunt-interval: a failed handshake is retried after 1.5s, not
+    # 4.5s. mon-client-ping-interval: more messages that can fail.
     # osd-max-markdown-count: the OSD is marked down once per round
     # debug-osd and debug-monc 1: log the boots, the session resets and what
     # is sent again
     run_crimson_osd $dir 0 --osd-objectstore=cyanstore \
         --crimson-memory=512M --crimson-reactor-backend=epoll \
-        --mon-client-ping-interval=1 --osd-max-markdown-count=1000 \
+        --mon-client-hunt-interval=1 --mon-client-ping-interval=1 \
+        --osd-max-markdown-count=1000 \
         --debug-osd=1 --debug-monc=1 || return 1
     local pid=$(cat $dir/osd.0.pid)
 

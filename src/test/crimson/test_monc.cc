@@ -341,3 +341,65 @@ TEST_F(monc_test_t, opens_a_session)
     EXPECT_EQ(mon.auth_requests, 1u);
   });
 }
+
+// The session is with a monitor that has the best priority. When it goes away,
+// only one with a lower priority is left.
+TEST_F(monc_test_t, tries_monitors_with_a_lower_priority)
+{
+  run_async([this] {
+    set_option("mon_client_hunt_interval", "1");
+    set_option("mon_client_ping_interval", "2");
+    auto& a = start_mon();
+    auto& b = start_mon();
+    MonMap monmap;
+    monmap.epoch = 1;
+    monmap.add("a", entity_addrvec_t{a.get_addr()}, 0);
+    monmap.add("b", entity_addrvec_t{b.get_addr()}, 10);
+    a.monmap = monmap;
+    b.monmap = monmap;
+    // it learns of mon.b from mon.a
+    start_client({&a});
+    ASSERT_TRUE(wait_for_session(1)) << "SETUP FAILED: no session";
+
+    a.stop();
+    EXPECT_TRUE(wait_for_session(2))
+      << "WRONG: no session with mon.b, which was tried "
+      << b.auth_requests << " times";
+  });
+}
+
+// The monitor needs twice as long as the first hunt lasts. A client that never
+// gives it more time starts over for ever.
+TEST_F(monc_test_t, gives_a_slow_monitor_more_time)
+{
+  run_async([this] {
+    set_option("mon_client_hunt_interval", "1");
+    set_option("mon_client_ping_interval", "1");
+    auto& mon = start_mon();
+    mon.set_auth_delay(3s);
+    start_client({&mon});
+    EXPECT_TRUE(eventually(20s, [this] { return client->sessions > 0; }))
+      << "WRONG: no session after " << mon.auth_requests << " attempts";
+  });
+}
+
+// The authentication and the time until the first ping are together longer than
+// a monitor may be silent. But it was not silent: it has just accepted us.
+TEST_F(monc_test_t, keeps_the_session_with_a_slow_monitor)
+{
+  run_async([this] {
+    set_option("mon_client_hunt_interval", "10");
+    set_option("mon_client_ping_interval", "2");
+    set_option("mon_client_ping_timeout", "3.5");
+    auto& mon = start_mon();
+    mon.set_auth_delay(3s);
+    start_client({&mon});
+    ASSERT_TRUE(wait_for_session(1)) << "SETUP FAILED: no session";
+    ASSERT_EQ(mon.auth_requests, 1u) << "SETUP FAILED: more than one attempt";
+
+    // two pings
+    seastar::sleep(5s).get();
+    EXPECT_EQ(mon.auth_requests, 1u)
+      << "WRONG: the client has left a monitor that answers";
+  });
+}

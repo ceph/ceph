@@ -44,11 +44,11 @@ function TEST_start_with_mon_down() {
     run_mon $dir c --public-addr=$CEPH_MON_C || return 1
     wait_for_quorum 60 3 || return 1
     run_mgr $dir x || return 1
-    # mon-client-ping-interval 2: a hunt stuck on mon.c is replaced after 2s
+    # mon-client-hunt-interval 2: a hunt stuck on mon.c is replaced after 3s
     # debug-monc 1: log the hunts
     run_crimson_osd $dir 0 --osd-objectstore=cyanstore \
         --crimson-memory=512M --crimson-reactor-backend=epoll \
-        --mon-client-hunt-parallel=1 --mon-client-ping-interval=2 \
+        --mon-client-hunt-parallel=1 --mon-client-hunt-interval=2 \
         --debug-monc=1 || return 1
 
     kill_daemons $dir TERM mon.c || return 1

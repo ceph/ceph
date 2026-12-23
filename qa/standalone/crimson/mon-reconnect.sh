@@ -34,11 +34,13 @@ function TEST_mon_session_resets() {
     run_mgr $dir x || return 1
     local id
     for id in 0 1 2; do
-        # mon-client-ping-interval: while it hunts, the mon client starts a
-        # new hunt on every tick, so hunts overlap
+        # mon-client-hunt-interval: the mon client starts a new hunt before
+        # the monitor could answer, so hunts overlap. Each one gets more time,
+        # up to 0.1s, until one succeeds.
+        # mon-client-ping-interval: more messages that can fail
         # debug-monc 1: log the session resets
-        run_crimson_osd $dir $id --mon-client-ping-interval=0.02 \
-            --debug-monc=1 || return 1
+        run_crimson_osd $dir $id --mon-client-hunt-interval=0.01 \
+            --mon-client-ping-interval=0.02 --debug-monc=1 || return 1
     done
     # Sleep 1 ms after a socket read, before the protocol handles what it
     # read: an auth frame that arrives just before a new hunt closes its
