@@ -1012,6 +1012,95 @@ function TEST_backfill_too_full_for_scan() {
     backfill_too_full $1 'canceling backfill: too full'
 }
 
+# wait_for_log <dir> <osd> <pattern>
+function wait_for_log() {
+    local i
+    for ((i = 0; i < 90; i++)); do
+        grep -q -- "$3" $1/osd.$2.log && return 0
+        sleep 1
+    done
+    echo "osd.$2 does not log '$3'"
+    return 1
+}
+
+# How many slots of the throttle osd.$2 has given to recovery and backfill,
+# and did not get back. Only for an OSD that was not restarted.
+function recovery_slots() {
+    local log=$1/osd.$2.log
+    local taken=$(grep -c 'Waking up a work item at level 1:' $log)
+    local released=$(grep -c 'release_throttle: level=1,' $log)
+    echo $((taken - released))
+}
+
+# A primary that waits for the answer to a backfill scan is not the primary any
+# more in the next interval. It must not keep the throttle slot of the scan:
+# other PGs need it.
+function TEST_backfill_primary_loses_its_role() {
+    local dir=$1
+
+    # with a short PG log a new OSD needs a backfill, not only log recovery
+    local OSD_ARGS="--osd-min-pg-log-entries=1 --osd-max-pg-log-entries=2 --osd-pg-log-trim-min=1"
+    # Two OSDs are stopped for some time, and must not be reported as failed.
+    # The read lease is a part of the grace, and a new primary waits for it.
+    OSD_ARGS+=" --osd-heartbeat-grace=120 --osd-pool-default-read-lease-ratio=.1"
+    setup_cluster $dir || return 1
+    put_objects $dir $(seq -f obj%g 1 20) || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} target id
+    for id in $OSDS; do
+        [[ " ${acting[*]} " == *" $id "* ]] || target=$id
+    done
+    echo "acting ${acting[*]}: osd.$p backfills osd.$target"
+
+    # The target has to stop after it has agreed to the backfill and before it
+    # gets the scan. So stop the primary while the target agrees.
+    set_max_backfills 5 || return 1
+    OSDS=$target set_max_backfills 0 || return 1
+    ceph osd out ${acting[1]} || return 1
+    wait_for_log $dir $p \
+        "$PG(.*enter Started/Primary/Active/WaitRemoteBackfillReserved" || return 1
+    sleep 1
+    kill -STOP $(cat $dir/osd.$p.pid) || return 1
+    local result=0
+    OSDS=$target set_max_backfills 5 || result=1
+    wait_for_log $dir $target \
+        "$PG(.*enter Started/ReplicaActive/RepRecovering" || result=1
+    sleep 1
+    kill -STOP $(cat $dir/osd.$target.pid) || result=1
+    kill -CONT $(cat $dir/osd.$p.pid) || result=1
+    if [ $result = 0 ]; then
+        wait_for_log $dir $p "$PG(.*do_request_replica_scan: target.osd=$target" ||
+            result=1
+        sleep 1
+        if [ $(recovery_slots $dir $p) -lt 1 ]; then
+            echo "SETUP FAILED: osd.$p has no slot for the scan"
+            result=1
+        fi
+    fi
+
+    if [ $result = 0 ]; then
+        # The new primary waits for an answer of osd.$target as well, so it
+        # does not change anything before that goes on.
+        ceph osd pg-temp $PG ${acting[1]} $p || result=1
+        wait_for_log $dir $p "$PG(.*enter Started/Stray" || result=1
+        local i
+        for ((i = 0; i < 20; i++)); do
+            [ $(recovery_slots $dir $p) = 0 ] && break
+            sleep 1
+        done
+        if [ $i = 20 ]; then
+            echo "WRONG: osd.$p still has $(recovery_slots $dir $p) slots"
+            result=1
+        fi
+    fi
+    kill -CONT $(cat $dir/osd.$target.pid) || result=1
+    [ $result = 0 ] || return 1
+
+    wait_for_clean || return 1
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 HOT="hot1 hot2 hot3 hot4 hot5 hot6 hot7 hot8"
 
 # One change of a hot object, and the same to the file that has its data. $3

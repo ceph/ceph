@@ -2747,9 +2747,9 @@ void PG::on_change(ceph::os::Transaction &t) {
   auto _t = osdriver.get_transaction(&t);
   snap_mapper.flush_and_reset_backend(&_t);
   reset_pglog_based_recovery_op();
-  if (is_primary()) {
-    recovery_handler->cancel_backfill();
-  }
+  // is_primary() is about the new interval already. If we were the primary
+  // until now, the backfill has to give back its throttle slots all the same.
+  recovery_handler->cancel_backfill();
 }
 
 void PG::context_registry_on_change() {
