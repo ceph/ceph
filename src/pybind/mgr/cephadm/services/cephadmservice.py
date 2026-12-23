@@ -1104,18 +1104,40 @@ class CephadmService(metaclass=ABCMeta):
 
 class CephService(CephadmService):
 
+    # daemon types that expose a stable, per-instance identifier via
+    # PerfCounters (service_unique_id). Currently RGW only, extend as needed.
+    SERVICE_UNIQUE_ID_TYPES = {'rgw'}
+
     def generate_config(
             self,
             deploy_ctx: DaemonDeployContext,
     ) -> Tuple[Dict[str, Any], List[str]]:
         daemon_spec = deploy_ctx.daemon_spec
         spec = deploy_ctx.service_spec
+
+        extra_ceph_config = daemon_spec.ceph_conf
+        if daemon_spec.daemon_type in self.SERVICE_UNIQUE_ID_TYPES:
+            # Give the daemon a stable, cluster-wide unique id that it reads from
+            # its local ceph.conf at startup (the option is no_mon_update) and
+            # exposes via PerfCounters. Deriving it from the fsid and the daemon
+            # name keeps it identical across restarts and redeploys, and unique
+            # across clusters, without having to persist it separately. Write it
+            # under the daemon's own section so it is not swallowed by whatever
+            # section the preceding config happens to end in.
+            unique_id = f'{self.mgr._cluster_fsid}.{daemon_spec.name()}'
+            section = utils.name_to_config_section(daemon_spec.name())
+            extra_ceph_config = (
+                f'{extra_ceph_config or ""}\n'
+                f'[{section}]\n'
+                f'service_unique_id = {unique_id}\n'
+            )
+
         cephadm_config = self.get_config_and_keyring(
             daemon_spec.daemon_type,
             daemon_spec.daemon_id,
             host=daemon_spec.host,
             keyring=daemon_spec.keyring,
-            extra_ceph_config=daemon_spec.ceph_conf)
+            extra_ceph_config=extra_ceph_config)
 
         if daemon_spec.config_get_files():
             cephadm_config.update({'files': daemon_spec.config_get_files()})
