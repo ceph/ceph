@@ -138,8 +138,12 @@ class PerShardState {
     logger.info("PerShardState::{}", __func__);
     stopping = true;
 
-    // First throttler stop and then call registry stop
-    return throttler.stop().then([this, &logger] {
+    // The messengers are stopped, so the map that an operation waits for may
+    // never come.
+    return osdmap_gate.stop().then([this] {
+      // First throttler stop and then call registry stop
+      return throttler.stop();
+    }).then([this, &logger] {
       logger.debug("Throttler stopped for shard {}", seastar::this_shard_id());
       return registry.stop();
     });
