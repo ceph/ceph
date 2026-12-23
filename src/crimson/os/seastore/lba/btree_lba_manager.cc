@@ -1522,8 +1522,14 @@ void BtreeLBAManager::update_paddr_sync(
     auto child = iter.get_leaf_node()->get_child_sync<LogicalChildNode>(
       c.trans, c.cache, iter.get_leaf_pos(), iter.get_key());
     ceph_assert(is_valid_child_ptr(child.get()));
-    if (child->is_initial_pending()) {
-      TRACET("{} is initial_pending, skipping", t, *child);
+    const extent_len_t off =
+      iter.get_key().get_byte_distance<extent_len_t>(laddr);
+    // The moved extent may have left laddr again, and another one may have
+    // taken its place. The moved one already has the new paddr, see
+    // ExtentCommitter::commit_and_share_paddr().
+    if (child->is_initial_pending() ||
+        child->get_paddr() != paddr + off) {
+      TRACET("{} is not the moved extent, skipping", t, *child);
       if (!iter.next_sync(c)) {
         // can't reach the next mapping, which means the next
         // mapping mustn't have been touched by the current
@@ -1535,8 +1541,6 @@ void BtreeLBAManager::update_paddr_sync(
     ceph_assert(child->is_exist_clean() ||
                 child->is_exist_mutation_pending());
     auto cursor = iter.get_cursor(c);
-    extent_len_t off = cursor->get_laddr().get_byte_distance<
-      extent_len_t>(laddr);
     paddr_t shadow_paddr;
     if (shadow) {
       // the committing txn changed the shadow
