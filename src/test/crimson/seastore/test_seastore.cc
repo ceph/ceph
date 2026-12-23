@@ -2387,33 +2387,50 @@ TEST_P(seastore_test_t, clone_range_onto_cloned_object)
   run_async([this] {
     const auto old_data = make_pattern(0x20000, 'A');
     const auto new_data = make_pattern(0x20000, 'a');
-    for (bool same_object : {true, false}) {
-      SCOPED_TRACE(same_object);
-      const auto oid = make_oid(same_object ? 0 : 1);
-      const auto src_oid = same_object ? make_gen_oid(oid, 1) : make_oid(2);
-      auto snap_oid = oid;
-      snap_oid.hobj.snap = 10;
-      for (auto &[o, data] : {std::make_pair(oid, old_data),
-                              std::make_pair(src_oid, new_data)}) {
-        CTransaction t;
-        t.write(coll_name, o, 0, data.size(), to_bl(data));
-        do_transaction(std::move(t));
+    int index = 0;
+    // A snapshot takes over the extents of the object, which refers to them
+    // afterwards. The copy of a range refers to the extents of the object,
+    // which has to leave them to the copy when it is changed.
+    for (bool snapshot : {true, false}) {
+      for (bool same_object : {true, false}) {
+        SCOPED_TRACE(fmt::format(
+          "snapshot={} same_object={}", snapshot, same_object));
+        const auto oid = make_oid(index++);
+        const auto src_oid = same_object ?
+          make_gen_oid(oid, 1) : make_oid(index++);
+        auto clone_oid = make_gen_oid(oid, 2);
+        if (snapshot) {
+          clone_oid = oid;
+          clone_oid.hobj.snap = 10;
+        }
+        for (auto &[o, data] : {std::make_pair(oid, old_data),
+                                std::make_pair(src_oid, new_data)}) {
+          CTransaction t;
+          t.write(coll_name, o, 0, data.size(), to_bl(data));
+          do_transaction(std::move(t));
+        }
+        {
+          CTransaction t;
+          if (snapshot) {
+            t.clone(coll_name, oid, clone_oid);
+          } else {
+            t.touch(coll_name, clone_oid);
+            t.clone_range(
+              coll_name, oid, clone_oid, 0, old_data.size(), 0);
+          }
+          do_transaction(std::move(t));
+        }
+        {
+          CTransaction t;
+          t.clone_range(coll_name, src_oid, oid, 0x4000, 0x8000, 0x4000);
+          do_transaction(std::move(t));
+        }
+        auto expected = old_data;
+        overwrite_data(expected, 0x4000, new_data.substr(0x4000, 0x8000));
+        check_contents(oid, expected);
+        check_contents(clone_oid, old_data);
+        check_contents(src_oid, new_data);
       }
-      {
-        CTransaction t;
-        t.clone(coll_name, oid, snap_oid);
-        do_transaction(std::move(t));
-      }
-      {
-        CTransaction t;
-        t.clone_range(coll_name, src_oid, oid, 0x4000, 0x8000, 0x4000);
-        do_transaction(std::move(t));
-      }
-      auto expected = old_data;
-      overwrite_data(expected, 0x4000, new_data.substr(0x4000, 0x8000));
-      check_contents(oid, expected);
-      check_contents(snap_oid, old_data);
-      check_contents(src_oid, new_data);
     }
   });
 }
