@@ -663,6 +663,15 @@ public:
   /// It can be repeated if it did not complete. Fails when the OSD shuts down.
   seastar::future<> split_snap_mapper(const std::set<spg_t> &children);
 
+  /// Copies the snap mapper keys of the sources to this PG's snap mapper
+  /// object, and removes keys there that the merge would make wrong. Call it
+  /// before merge_from(), which removes the sources' objects. Until then the
+  /// copies are outside of this PG's prefixes. It can be repeated if the
+  /// merge did not complete. Fails when the OSD shuts down.
+  seastar::future<> merge_snap_mappers(
+    merge_source_map_t &sources,
+    unsigned old_pg_num);
+
   void clear_ready_to_merge() final {
     LOG_PREFIX(PG::clear_ready_to_merge);
     SUBDEBUGDPP(osd, "", *this);
@@ -1291,7 +1300,8 @@ private:
     crimson::os::BackendStore store,
     crimson::os::CollectionRef coll,
     ghobject_t oid,
-    std::function<void(snap_mapper_entries_t&, ceph::os::Transaction&)> f);
+    std::function<
+      seastar::future<>(snap_mapper_entries_t&, ceph::os::Transaction&)> f);
   interruptible_future<> repair_object(
     const hobject_t& oid,
     eversion_t& v);

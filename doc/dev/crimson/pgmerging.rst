@@ -67,7 +67,8 @@ To ensure the merge occurs between PGs at the same logical time:
 * ``PGAdvanceMap::check_for_merges()`` detects ``pg_num`` shrink between
   map epochs and returns a ``merge_result_t`` (source, target, or none).
 * ``merge_pg()`` performs merge-specific work only (Seastore eligibility,
-  rendezvous collection, ``PG::merge_from()`` on the target).
+  rendezvous collection, ``PG::merge_snap_mappers()`` and
+  ``PG::merge_from()`` on the target).
 * A single ``PGAdvanceMap`` operation may batch multiple map epochs
   (``from`` through ``to``). Only a **merge source** stops the epoch
   loop early: ``finish_merge_source()`` commits ``rctx``, stops the PG,
@@ -78,6 +79,13 @@ To ensure the merge occurs between PGs at the same logical time:
   and commits ``rctx`` (also covering a completed merge target).
 * The target does not call ``merge_from()`` until sources frozen at the
   merge epoch have arrived on its rendezvous.
+* Each PG has a snap mapper object of its own. ``merge_snap_mappers()``
+  copies the keys of the sources to the target's object, in transactions
+  that are committed before the one of ``merge_from()``. The target ignores
+  the copies until the merge widens its hash prefixes, and a crash before
+  that only means that they are copied again. An earlier version left the
+  keys with the parent when it split a PG. The merge keeps such a key only
+  if its clone is in one of the merging PGs, and that PG has no keys for it.
 
 .. _seastore_cross_shard:
 

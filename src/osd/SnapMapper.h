@@ -273,8 +273,6 @@ private:
   static std::pair<snapid_t, hobject_t> from_raw(
     const ceph::buffer::list& image);
 
-  std::string to_object_key(const hobject_t &hoid) const;
-
   int get_snaps(const hobject_t &oid, object_snaps *out) const;
 
   std::set<std::string> to_raw_keys(
@@ -326,6 +324,9 @@ private:
   }
 
   static bool is_mapping(const std::string &to_test);
+
+  /// The key of the entry that lists the snaps of an object
+  std::string to_object_key(const hobject_t &hoid) const;
 
   uint32_t mask_bits;
   const uint32_t match;

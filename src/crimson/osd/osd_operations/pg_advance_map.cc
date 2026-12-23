@@ -402,6 +402,7 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
       co_return merge_result_t{};
     }
     co_await commit_pending(rctx);
+    co_await pg->merge_snap_mappers(sources, old_pg_num);
 
     unsigned split_bits = pg->get_pgid().get_split_bits(new_pg_num);
     const auto& merge_meta =
@@ -424,6 +425,10 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
   pg->get_peering_state().force_write_state(rctx.transaction);
   co_await pg->complete_rctx(std::move(rctx));
   co_await pg->stop();
+  // The target reads our snap mapper object, and may do so from another core.
+  co_await crimson::os::with_store<&crimson::os::FuturizedStore::Shard::flush>(
+    shard_services.get_store(pg->get_store_index()),
+    pg->get_collection_ref());
   co_await shard_services.register_merge_source(parent, pg->get_pgid());
 }
 
