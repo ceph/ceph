@@ -83,7 +83,9 @@ To ensure the merge occurs between PGs at the same logical time:
   copies the keys of the sources to the target's object, in transactions
   that are committed before the one of ``merge_from()``. The target ignores
   the copies until the merge widens its hash prefixes, and a crash before
-  that only means that they are copied again.
+  that only means that they are copied again. An earlier version left the
+  keys with the parent when it split a PG. The merge keeps such a key only
+  if its clone is in one of the merging PGs, and that PG has no keys for it.
 
 .. _seastore_cross_shard:
 

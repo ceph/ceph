@@ -16,6 +16,7 @@
 #include <fmt/ostream.h>
 #include <fmt/ranges.h>
 
+#include <seastar/core/loop.hh>
 #include <seastar/core/when_all.hh>
 #include <seastar/util/defer.hh>
 
@@ -2891,7 +2892,8 @@ seastar::future<> PG::rewrite_snap_mapper(
   crimson::os::BackendStore store,
   crimson::os::CollectionRef coll,
   ghobject_t oid,
-  std::function<void(snap_mapper_entries_t&, ceph::os::Transaction&)> f)
+  std::function<
+    seastar::future<>(snap_mapper_entries_t&, ceph::os::Transaction&)> f)
 {
   using omap_iter_ret_t = ObjectStore::omap_iter_ret_t;
   using omap_iter_seek_t = ObjectStore::omap_iter_seek_t;
@@ -2941,7 +2943,7 @@ seastar::future<> PG::rewrite_snap_mapper(
     if (!entries.empty()) {
       last_key = entries.rbegin()->first;
       ceph::os::Transaction t;
-      f(entries, t);
+      co_await f(entries, t);
       if (!t.empty()) {
         group.push_back(std::move(t));
       }
@@ -2996,12 +2998,89 @@ seastar::future<> PG::split_snap_mapper(const std::set<spg_t> &children)
       if (!to_remove.empty()) {
         t.omap_rmkeys(cid, snapmapper_oid, to_remove);
       }
+      return seastar::now();
     });
   if (malformed > 0) {
     WARNDPP("ignored {} malformed snap mapper entries", *this, malformed);
   }
   DEBUGDPP("moved {} snap mapper entries to {} children",
            *this, moved, children.size());
+}
+
+/// A PG that takes part in a merge, as it is before the merge
+struct merging_pg_t {
+  spg_t pgid;
+  unsigned split_bits;
+  crimson::os::BackendStore store;
+  crimson::os::CollectionRef coll;
+
+  bool has(const hobject_t &clone) const {
+    return clone.match(split_bits, pgid.ps());
+  }
+};
+
+/// An earlier version left the snap mapper keys of the clones with the parent
+/// when it split a PG. After a merge with the PG that has such a clone, they
+/// count again. Returns the keys for which that would be wrong: those of
+/// clones that are gone, and of clones that their own PG has keys for.
+/// 'entries' are from the snap mapper object of 'holder'.
+static seastar::future<std::set<std::string>> find_obsolete_keys(
+  const std::vector<merging_pg_t> &pgs,
+  const merging_pg_t &holder,
+  const SnapMapper &snap_mapper,
+  const std::map<std::string, ceph::bufferlist> &entries)
+{
+  constexpr std::size_t max_lookups = 32;
+  using keys_by_clone_t = std::map<hobject_t, std::vector<std::string>>;
+
+  std::map<const merging_pg_t*, keys_by_clone_t> left_behind;
+  for (const auto &[key, value] : entries) {
+    const auto clone = get_mapped_clone(key, value);
+    if (!clone || holder.has(*clone)) {
+      continue;
+    }
+    for (const auto &pg : pgs) {
+      if (pg.has(*clone)) {
+        left_behind[&pg][*clone].push_back(key);
+        break;
+      }
+    }
+  }
+
+  std::set<std::string> obsolete;
+  for (const auto &[pg, clones] : left_behind) {
+    std::set<std::string> object_keys;
+    for (const auto &[clone, keys] : clones) {
+      object_keys.insert(snap_mapper.to_object_key(clone));
+    }
+    const auto known = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::omap_get_values>(
+        pg->store, pg->coll, pg->pgid.make_snapmapper_oid(), object_keys, 0
+    ).handle_error(
+      crimson::ct_error::enoent::handle([] {
+        return crimson::os::FuturizedStore::Shard::omap_values_t{};
+      }),
+      crimson::ct_error::assert_all("snap-mapper omap_get_values error"));
+
+    co_await seastar::max_concurrent_for_each(
+      clones, max_lookups,
+      [&, pg=pg](const auto &clone_and_keys) -> seastar::future<> {
+        const auto &[clone, keys] = clone_and_keys;
+        bool needed = false;
+        if (!known.contains(snap_mapper.to_object_key(clone))) {
+          needed = co_await crimson::os::with_store<
+            &crimson::os::FuturizedStore::Shard::exists>(
+              pg->store, pg->coll,
+              ghobject_t(clone, ghobject_t::NO_GEN, pg->pgid.shard), 0
+          ).handle_error(
+            crimson::ct_error::assert_all("error looking up a clone"));
+        }
+        if (!needed) {
+          obsolete.insert(keys.begin(), keys.end());
+        }
+      });
+  }
+  co_return obsolete;
 }
 
 seastar::future<> PG::merge_snap_mappers(
@@ -3011,40 +3090,47 @@ seastar::future<> PG::merge_snap_mappers(
   LOG_PREFIX(PG::merge_snap_mappers);
   const auto cid = coll_ref->get_cid();
   const auto snapmapper_oid = pgid.make_snapmapper_oid();
-  std::size_t stale = 0;
-  // Keys that an earlier version left behind when it split this PG would be
-  // under our prefixes again after the merge. Their clones may be long gone,
-  // and snap trimming stops with an error at a clone that does not exist.
-  const auto own_bits = pgid.get_split_bits(old_pg_num);
+
+  std::vector<merging_pg_t> pgs;
+  pgs.push_back({
+    pgid, pgid.get_split_bits(old_pg_num),
+    shard_services.get_store(store_index), coll_ref});
+  for (auto &[src_pgid, entry] : sources) {
+    auto &src_pg = entry.second;
+    pgs.push_back({
+      src_pgid, src_pgid.get_split_bits(old_pg_num),
+      shard_services.get_store(src_pg->get_store_index()),
+      src_pg->get_collection_ref()});
+  }
+
+  // Snap trimming stops with an error at a clone that does not exist.
+  std::size_t removed = 0;
+  const auto &target = pgs.front();
   co_await rewrite_snap_mapper(
-    shard_services.get_store(store_index), coll_ref, snapmapper_oid,
-    [&](snap_mapper_entries_t &entries, ceph::os::Transaction &t) {
-      std::set<std::string> to_remove;
-      for (const auto &[key, value] : entries) {
-        const auto clone = get_mapped_clone(key, value);
-        if (clone && !clone->match(own_bits, pgid.ps())) {
-          to_remove.insert(key);
-        }
-      }
-      if (!to_remove.empty()) {
-        stale += to_remove.size();
-        t.omap_rmkeys(cid, snapmapper_oid, to_remove);
+    target.store, target.coll, snapmapper_oid,
+    [&](snap_mapper_entries_t &entries, ceph::os::Transaction &t)
+    -> seastar::future<> {
+      const auto obsolete =
+        co_await find_obsolete_keys(pgs, target, snap_mapper, entries);
+      if (!obsolete.empty()) {
+        removed += obsolete.size();
+        t.omap_rmkeys(cid, snapmapper_oid, obsolete);
       }
     });
+  DEBUGDPP("removed {} obsolete snap mapper entries", *this, removed);
 
-  for (auto &source : sources) {
-    const spg_t src_pgid = source.first;
-    auto &src_pg = source.second.second;
-    const auto src_bits = src_pgid.get_split_bits(old_pg_num);
+  for (std::size_t i = 1; i < pgs.size(); ++i) {
+    const auto &source = pgs[i];
     std::size_t copied = 0, skipped = 0;
     co_await rewrite_snap_mapper(
-      shard_services.get_store(src_pg->get_store_index()),
-      src_pg->get_collection_ref(),
-      src_pgid.make_snapmapper_oid(),
-      [&](snap_mapper_entries_t &entries, ceph::os::Transaction &t) {
-        skipped += std::erase_if(entries, [&](const auto &e) {
-          const auto clone = get_mapped_clone(e.first, e.second);
-          return !clone || !clone->match(src_bits, src_pgid.ps());
+      source.store, source.coll, source.pgid.make_snapmapper_oid(),
+      [&](snap_mapper_entries_t &entries, ceph::os::Transaction &t)
+      -> seastar::future<> {
+        const auto obsolete =
+          co_await find_obsolete_keys(pgs, source, snap_mapper, entries);
+        skipped += std::erase_if(entries, [&](const auto &entry) {
+          return obsolete.contains(entry.first) ||
+            !get_mapped_clone(entry.first, entry.second);
         });
         if (!entries.empty()) {
           copied += entries.size();
@@ -3052,9 +3138,8 @@ seastar::future<> PG::merge_snap_mappers(
         }
       });
     DEBUGDPP("copied {} snap mapper entries of {}, skipped {}",
-             *this, copied, src_pgid, skipped);
+             *this, copied, source.pgid, skipped);
   }
-  DEBUGDPP("removed {} stale snap mapper entries", *this, stale);
 }
 
 std::optional<hobject_t> PG::consider_updating_migration_watermark(
