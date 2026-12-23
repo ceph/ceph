@@ -974,6 +974,7 @@ void ECPeeringTestFixture::new_epoch_loop() {
   int max = 10;
   do {
     ceph_assert(--max);
+    new_osdmap_hook();
     event_advance_map();
     event_activate_map();
   } while (new_epoch(true));
@@ -1019,13 +1020,22 @@ bool ECPeeringTestFixture::apply_new_epoch(pg_t which_pg, bool if_required)
     TestPG* test_pg = get_primary_test_pg(which_pg);
     if (test_pg && test_pg->has_peering_state()) {
       MockPeeringListener* listener = test_pg->get_peering_listener();
+      if (listener->pg_temp_wanted && monitor_pg_temp) {
+        // OSDMonitor::preprocess_pgtemp()
+        const bool has_pgtemp = osdmap->has_pgtemp(which_pg);
+        if (listener->next_acting.empty() ?
+            !has_pgtemp :
+            has_pgtemp && listener->next_acting == acting_osds) {
+          listener->pg_temp_wanted = false;
+        }
+      }
       if (listener->pg_temp_wanted) {
         std::vector<int> up_osds;
         int up_primary = -1;
         osdmap->pg_to_up_acting_osds(which_pg, &up_osds, &up_primary, nullptr, nullptr);
 
         std::vector<int> acting_temp = listener->next_acting;
-        if (acting_temp.empty()) {
+        if (acting_temp.empty() && !monitor_pg_temp) {
           acting_temp = up_osds;
         }
 
@@ -1039,6 +1049,17 @@ bool ECPeeringTestFixture::apply_new_epoch(pg_t which_pg, bool if_required)
 
         pending_inc.new_pg_temp[which_pg] =
         mempool::osdmap::vector<int32_t>(acting_temp.begin(), acting_temp.end());
+
+        if (monitor_pg_temp) {
+          // OSDMonitor::prepare_pgtemp() and encode_pending()
+          if (osdmap->get_up_thru(acting_primary) < e) {
+            pending_inc.new_up_thru[acting_primary] = e;
+          }
+          OSDMap next;
+          next.deepish_copy_from(*osdmap);
+          next.apply_incremental(pending_inc);
+          OSDMap::clean_temps(g_ceph_context, *osdmap, next, &pending_inc);
+        }
 
         listener->pg_temp_wanted = false;
         did_work = true;

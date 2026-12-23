@@ -42,6 +42,11 @@ protected:
   // recovery (a grant delivered into a later interval hits Reset and aborts).
   bool stall_recovery_reservations = false;
 
+  // Handle a pg_temp request as the monitor does: ignore one that changes
+  // nothing, remove the pg_temp if the request is empty and drop a pg_temp
+  // that is not needed. Without this an empty request sets the pg_temp to up.
+  bool monitor_pg_temp = false;
+
   // Child-PG identity set by split_pg().  Zero until a split is performed.
   pg_t child_pgid;
 
@@ -154,6 +159,12 @@ protected:
    * The default implementation is a no-op.
    */
   virtual void pre_peering_hook() {}
+
+  /**
+   * Called for each OSDMap epoch that new_epoch_loop() publishes, before the
+   * OSDs get it.
+   */
+  virtual void new_osdmap_hook() {}
 
 private:
   void dispatch_buffered_messages(int osd, PeeringCtx* ctx);

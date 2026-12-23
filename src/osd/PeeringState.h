@@ -2100,6 +2100,8 @@ private:
     const OSDMapRef osdmap) const;
 
   bool recoverable(const std::vector<int> &want) const;
+  std::vector<int> get_want_for_nonprimary_shard(
+    const std::vector<int> &want) const;
   bool choose_acting(pg_shard_t &get_log_shard,
 		     bool restrict_to_up_acting,
 		     bool request_pg_temp_change_only = false,

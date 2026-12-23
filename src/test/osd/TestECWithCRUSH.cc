@@ -13,6 +13,7 @@
  *
  */
 
+#include <algorithm>
 #include <optional>
 #include <gtest/gtest.h>
 #include "crush/crush.h"   // CRUSH_ITEM_NONE
@@ -895,4 +896,309 @@ TEST_F(TestECOlderStretchValues, PeersAsOneZone)
   ASSERT_TRUE(all_shards_active());
   const std::string data(stripe_unit * k, 'A');
   create_and_write_verify("obj", data);
+}
+
+// A CRUSH rule that puts several shards of the PG on one OSD, as a rule with
+// more than one take step can do. When the OSD of shard 0 goes down, the first
+// shard left can be a data shard of an OSD that also has the first shard that
+// may be primary. The PG has to get to that shard, and every client has to
+// send its ops again when it does.
+class TestECShardsShareOSD : public ECCrushTestFixture {
+public:
+  TestECShardsShareOSD(int k, int m, const vector<int> &up)
+    : placement(up) {
+    this->k = k;
+    this->m = m;
+    ec_plugin = "isa";
+    monitor_pg_temp = true;
+  }
+
+  static constexpr int N = CRUSH_ITEM_NONE;
+
+protected:
+  // A rule that gives shard i to osds[i].
+  void set_placement(const OSDMap &map, const vector<int> &osds,
+                     OSDMap::Incremental *inc) {
+    CrushWrapper crush;
+    bufferlist bl;
+    map.crush->encode(bl, CEPH_FEATURES_SUPPORTED_DEFAULT);
+    auto p = bl.cbegin();
+    crush.decode(p);
+    const int rule = crush.add_rule(-1, 2 * osds.size(),
+                                    pg_pool_t::TYPE_ERASURE);
+    ceph_assert(rule >= 0);
+    int step = 0;
+    for (int osd : osds) {
+      crush.set_rule_step_take(rule, step++, osd);
+      crush.set_rule_step_emit(rule, step++);
+    }
+    crush.finalize();
+    crush.encode(inc->crush, CEPH_FEATURES_SUPPORTED_DEFAULT);
+    pg_pool_t updated = *map.get_pg_pool(pool_id);
+    updated.crush_rule = rule;
+    inc->new_pools[pool_id] = updated;
+  }
+
+  void pre_peering_hook() override {
+    ECCrushTestFixture::pre_peering_hook();
+    OSDMap::Incremental inc(osdmap->get_epoch() + 1);
+    inc.fsid = osdmap->get_fsid();
+    set_placement(*osdmap, placement, &inc);
+    osdmap->apply_incremental(inc);
+  }
+
+  // The target of an op in flight, as the client sees it. Clients older than
+  // Tentacle, and the kernel client, take the order of pg_temp for that of the
+  // shards.
+  struct Client {
+    bool undoes_primaryfirst;
+    int primary = -1;
+    vector<int> acting;
+    epoch_t sent = 0;
+  };
+  vector<Client> clients = {{true}, {false}};
+
+  // The acting sets and primaries that the PG had, in order. The test clears
+  // this before it changes the OSDMap.
+  using Interval = std::pair<vector<int>, pg_shard_t>;
+  vector<Interval> intervals;
+
+  // The interval in which this is the only shard.
+  Interval alone(const pg_shard_t &shard) const {
+    vector<int> acting(k + m, N);
+    acting[shard.shard.id] = shard.osd;
+    return {acting, shard};
+  }
+
+  void new_osdmap_hook() override {
+    int primary = -1;
+    vector<int> acting;
+    osdmap->pg_to_acting_osds(pgid, &acting, &primary);
+    spg_t primary_pg;
+    ASSERT_TRUE(osdmap->get_primary_shard(pgid, &primary_pg));
+    const Interval interval(acting, pg_shard_t(primary, primary_pg.shard));
+    if (intervals.empty() || intervals.back() != interval) {
+      intervals.push_back(interval);
+    }
+    const vector<int> pg_temp_order = osdmap->has_pgtemp(pgid) ?
+      osdmap->pgtemp_primaryfirst(*osdmap->get_pg_pool(pool_id), acting) :
+      acting;
+    for (auto &client : clients) {
+      const auto &seen = client.undoes_primaryfirst ? acting : pg_temp_order;
+      // Objecter::is_pg_changed()
+      if (OSDMap::primary_changed_broken(client.primary, client.acting,
+                                         primary, seen)) {
+        client.sent = osdmap->get_epoch();
+      }
+      client.primary = primary;
+      client.acting = seen;
+    }
+  }
+
+  void check_active(const vector<int> &acting, int primary_shard) {
+    const pg_shard_t primary(acting[primary_shard], shard_id_t(primary_shard));
+    TestPG *test_pg = get_primary_test_pg();
+    ASSERT_NE(nullptr, test_pg);
+    EXPECT_EQ(primary, test_pg->pg_whoami);
+    PeeringState *ps = get_test_pg(primary)->get_peering_state();
+    EXPECT_EQ(primary, ps->get_primary());
+    EXPECT_EQ(acting, ps->get_acting());
+    ASSERT_TRUE(ps->is_active()) << ps->get_current_state();
+    // The OSD drops an op that is older than this.
+    for (const auto &client : clients) {
+      EXPECT_GE(client.sent, ps->get_info().history.same_primary_since)
+        << (client.undoes_primaryfirst ? "current client" : "old client");
+    }
+  }
+
+  const vector<int> placement;
+};
+
+struct SharedOSDPlacement {
+  std::string name;
+  int k;
+  int m;
+  vector<int> up;
+  // the primary once osd.0 is down
+  int primary_shard;
+};
+
+class TestECShard0Down :
+  public TestECShardsShareOSD,
+  public ::testing::WithParamInterface<SharedOSDPlacement> {
+public:
+  TestECShard0Down()
+    : TestECShardsShareOSD(GetParam().k, GetParam().m, GetParam().up) {}
+};
+
+INSTANTIATE_TEST_SUITE_P(
+  ECShardsShareOSD,
+  TestECShard0Down,
+  ::testing::Values(
+    SharedOSDPlacement{"AllOnOneOSD", 2, 2, {0, 1, 0, 1}, 3},
+    // The primary's position in pg_temp is that of shard 1 without pg_temp.
+    SharedOSDPlacement{"SamePositionInPgTemp", 2, 1, {0, 1, 1}, 2},
+    SharedOSDPlacement{"OtherOSDMayBePrimary", 2, 2, {0, 1, 1, 2}, 2},
+    SharedOSDPlacement{"OtherOSDIsPrimary", 2, 2, {0, 1, 2, 1}, 2},
+    SharedOSDPlacement{"TwoShardsOnEachOSD", 4, 2, {0, 1, 2, 0, 1, 2}, 4}),
+  [](const ::testing::TestParamInfo<SharedOSDPlacement> &info) {
+    return info.param.name;
+  });
+
+TEST_P(TestECShard0Down, PGStaysActive)
+{
+  ASSERT_NO_FATAL_FAILURE(check_active(placement, 0));
+  const std::string data(stripe_unit * k, 'A');
+  const std::string overwrite(stripe_unit * k, 'B');
+  create_and_write_verify("obj", data);
+
+  vector<int> degraded = placement;
+  std::replace(degraded.begin(), degraded.end(), 0, N);
+  const pg_shard_t first(1, shard_id_t(1));
+  const pg_shard_t last(degraded[GetParam().primary_shard],
+                        shard_id_t(GetParam().primary_shard));
+  vector<Interval> expected{{degraded, first}};
+  if (first.osd == last.osd) {
+    // No other OSD may become the primary on the way: if it runs an older
+    // release, it asks to remove the pg_temp, and all starts again.
+    expected.push_back(alone(first));
+    expected.push_back(alone(last));
+  }
+  expected.emplace_back(degraded, last);
+  intervals.clear();
+  mark_osd_down(0);
+  EXPECT_EQ(expected, intervals);
+  ASSERT_NO_FATAL_FAILURE(check_active(degraded, GetParam().primary_shard));
+  write_verify("obj", 0, overwrite, data.size());
+
+  // The PG keeps its primary, and has nothing more to ask of the monitor.
+  const epoch_t epoch = osdmap->get_epoch();
+  advance_epoch();
+  EXPECT_EQ(epoch + 1, osdmap->get_epoch());
+  ASSERT_NO_FATAL_FAILURE(check_active(degraded, GetParam().primary_shard));
+
+  mark_osd_up(0);
+  ASSERT_NO_FATAL_FAILURE(check_active(placement, 0));
+  EXPECT_FALSE(osdmap->has_pgtemp(pgid));
+  run_recovery("obj", true, overwrite);
+  EXPECT_TRUE(primary_is_clean());
+}
+
+class TestECStrayMayBePrimary : public TestECShardsShareOSD {
+public:
+  TestECStrayMayBePrimary() : TestECShardsShareOSD(2, 1, {0, 1, 1}) {}
+};
+
+// The shard that may be primary is no longer in up, so that the PG has only
+// the shard that may not be: the first step only sets a pg_temp.
+TEST_F(TestECStrayMayBePrimary, PGStaysActive)
+{
+  ASSERT_NO_FATAL_FAILURE(check_active(placement, 0));
+  const std::string data(stripe_unit * k, 'A');
+  create_and_write_verify("obj", data);
+
+  auto next = std::make_shared<OSDMap>();
+  next->deepish_copy_from(*osdmap);
+  OSDMap::Incremental inc(next->get_epoch() + 1);
+  inc.fsid = next->get_fsid();
+  set_placement(*next, {0, 1, 2}, &inc);
+  next->apply_incremental(inc);
+  OSDMapTestHelpers::mark_osds_down(next, {0, 2});
+  intervals.clear();
+  update_osdmap_with_peering(next);
+
+  vector<int> up;
+  int primary;
+  osdmap->pg_to_up_acting_osds(pgid, &up, &primary, nullptr, nullptr);
+  ASSERT_EQ((vector<int>{N, 1, N}), up);
+  const pg_shard_t first(1, shard_id_t(1));
+  const pg_shard_t last(1, shard_id_t(2));
+  EXPECT_EQ((vector<Interval>{alone(first), alone(last), {{N, 1, 1}, last}}),
+            intervals);
+  ASSERT_NO_FATAL_FAILURE(check_active({N, 1, 1}, 2));
+  verify_object("obj");
+}
+
+class TestECPrimaryNeedsBackfill : public TestECShardsShareOSD {
+public:
+  TestECPrimaryNeedsBackfill() : TestECShardsShareOSD(2, 2, {0, 1, 1, 1}) {}
+};
+
+// The primary may not be primary, and it needs backfill, so the acting set that
+// it wants has only the other two shards of its OSD. Both may be primary. The
+// PG hung if the first step left them out and so had no shard at all: the
+// monitor removes such a pg_temp.
+TEST_F(TestECPrimaryNeedsBackfill, PGStaysActive)
+{
+  ASSERT_NO_FATAL_FAILURE(check_active(placement, 0));
+  const std::string data(stripe_unit * k, 'A');
+  create_and_write_verify("obj", data);
+
+  const pg_shard_t first(1, shard_id_t(1));
+  const pg_shard_t last(1, shard_id_t(2));
+  ObjectStore::Transaction tx;
+  get_test_pg(first)->get_peering_state()->update_backfill_progress(
+    hobject_t(), pg_stat_t(), false, tx);
+
+  // Shard 2 becomes a stray.
+  auto next = std::make_shared<OSDMap>();
+  next->deepish_copy_from(*osdmap);
+  OSDMap::Incremental inc(next->get_epoch() + 1);
+  inc.fsid = next->get_fsid();
+  set_placement(*next, {0, 1, 0, 1}, &inc);
+  next->apply_incremental(inc);
+  OSDMapTestHelpers::mark_osd_down(next, 0);
+  intervals.clear();
+  update_osdmap_with_peering(next);
+
+  EXPECT_EQ((vector<Interval>{{{N, 1, N, 1}, first}, alone(first), alone(last),
+                              {{N, N, 1, 1}, last}}),
+            intervals);
+  ASSERT_NO_FATAL_FAILURE(check_active({N, N, 1, 1}, 2));
+  EXPECT_EQ(set<pg_shard_t>{first},
+            get_test_pg(last)->get_peering_state()->get_backfill_targets());
+  verify_object("obj");
+}
+
+class TestECUpPrimaryMayNotBePrimary : public TestECShardsShareOSD {
+public:
+  TestECUpPrimaryMayNotBePrimary()
+    : TestECShardsShareOSD(2, 2, {0, 1, 2, 3}) {}
+};
+
+// Each shard has its own OSD. Without that of shard 0 the first shard of up is
+// one that may not be primary, so the PG needs a pg_temp even if acting is like
+// up. When an async recovery ends, the primary must not ask to remove it:
+// shard 1 would be the primary until it has got a pg_temp again.
+TEST_F(TestECUpPrimaryMayNotBePrimary, KeepsPgTempAfterRecovery)
+{
+  ScopedConfig async_recovery("osd_async_recovery_min_cost", "0");
+  const std::string data(stripe_unit * k, 'A');
+  const std::string overwrite(stripe_unit * k, 'B');
+  create_and_write_verify("obj", data);
+
+  mark_osd_down(0);
+  ASSERT_NO_FATAL_FAILURE(check_active({N, 1, 2, 3}, 2));
+  mark_osd_down(1);
+  ASSERT_NO_FATAL_FAILURE(check_active({N, N, 2, 3}, 2));
+  write_verify("obj", 0, overwrite, data.size());
+  mark_osd_up(1);
+  ASSERT_NO_FATAL_FAILURE(check_active({N, N, 2, 3}, 2));
+  ASSERT_EQ(set<pg_shard_t>{pg_shard_t(1, shard_id_t(1))},
+            get_primary_test_pg()->get_peering_state()
+              ->get_async_recovery_targets());
+
+  // The primary of this fixture does not update how many objects its peers
+  // miss, so the shard would be a target again when it has recovered.
+  ScopedConfig no_async_recovery("osd_async_recovery_min_cost", "100");
+  intervals.clear();
+  run_recovery("obj", false, overwrite);
+  new_epoch_loop();
+  const pg_shard_t primary(2, shard_id_t(2));
+  EXPECT_EQ((vector<Interval>{{{N, N, 2, 3}, primary},
+                              {{N, 1, 2, 3}, primary}}),
+            intervals);
+  ASSERT_NO_FATAL_FAILURE(check_active({N, 1, 2, 3}, 2));
+  EXPECT_TRUE(osdmap->has_pgtemp(pgid));
+  verify_object("obj");
 }
