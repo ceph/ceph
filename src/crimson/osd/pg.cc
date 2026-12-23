@@ -1986,15 +1986,17 @@ PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
   auto* ec_backend=dynamic_cast<crimson::osd::ECBackend*>(&get_backend());
   assert(ec_backend);
   const auto tid = m->op.tid;
+  // Answer the shard that asked, with the epochs it asked in, so that it can
+  // tell a reply to a request of an earlier interval.
+  auto r = crimson::make_message<MOSDECSubOpWriteReply>();
+  r->pgid = spg_t(peering_state.get_info().pgid.pgid, m->op.from.shard);
+  r->map_epoch = m->map_epoch;
+  r->min_epoch = m->min_epoch;
   auto [committed] = co_await ec_backend->handle_rep_write_op(
     std::move(m),
     *this);
   // as handle_rep_op() does, once this sub-write is in the log
   const auto then_lcod = peering_state.get_info().last_complete;
-  auto r = crimson::make_message<MOSDECSubOpWriteReply>();
-  r->pgid = spg_t(peering_state.get_info().pgid.pgid, get_primary().shard);
-  r->map_epoch = get_osdmap_epoch();
-  r->min_epoch = peering_state.get_info().history.same_interval_since;
   r->op.tid = tid;
   r->op.last_complete = then_lcod;
   r->op.committed = true;
@@ -2027,17 +2029,20 @@ PG::interruptible_future<> PG::handle_rep_read_op(Ref<MOSDECSubOpRead> m)
 {
   auto* ec_backend=dynamic_cast<crimson::osd::ECBackend*>(&get_backend());
   assert(ec_backend);
+  // as handle_rep_write_op(): to the shard that asked, with its epochs
+  const pg_shard_t from = m->op.from;
+  const epoch_t map_epoch = m->map_epoch;
+  const epoch_t min_epoch = m->min_epoch;
   return ec_backend->handle_rep_read_op(
     std::move(m)
-  ).si_then([then_lcod=peering_state.get_info().last_complete,
-             this](auto&& rep) {
+  ).si_then([from, map_epoch, min_epoch, this](auto&& rep) {
     auto reply = crimson::make_message<MOSDECSubOpReadReply>();
-    reply->pgid = spg_t(peering_state.get_info().pgid.pgid, get_primary().shard);
-    reply->map_epoch = get_osdmap_epoch();
-    reply->min_epoch = get_interval_start_epoch();
+    reply->pgid = spg_t(peering_state.get_info().pgid.pgid, from.shard);
+    reply->map_epoch = map_epoch;
+    reply->min_epoch = min_epoch;
     reply->op = std::move(rep);
     return shard_services.send_to_osd(
-      get_primary().osd, std::move(reply), get_osdmap_epoch());
+      from.osd, std::move(reply), map_epoch);
   }).handle_error_interruptible(crimson::ct_error::assert_all("unexpected error"));
 }
 

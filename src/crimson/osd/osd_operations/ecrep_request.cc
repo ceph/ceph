@@ -173,6 +173,7 @@ ECRepRequest::with_write(
         0,
         SchedulerClass::immediate},
       scheduler::throttle_level_t::leaf));
+  const pg_shard_t from = m->op.from;
   auto [committed, reply] = co_await pg->handle_rep_write_op(std::move(m));
   // Transitions from OrderedExclusive->OrderedConcurrent cannot block
   this->enter_stage_sync(pg->repop_pipeline.wait_commit);
@@ -183,7 +184,7 @@ ECRepRequest::with_write(
   logger().debug("{}: sending reply", *this);
   co_await interruptor::make_interruptible(
     pg->get_shard_services().send_to_osd(
-      pg->get_primary().osd, std::move(reply), pg->get_osdmap_epoch()));
+      from.osd, std::move(reply), get_epoch_sent_at()));
   // throttle destructs here -> release_throttle()
 }
 
