@@ -65,10 +65,12 @@ function save_cmdline() {
     mapfile -d '' -t "CMD_$id" < /proc/$(cat $dir/osd.$id.pid)/cmdline
 }
 
+# start_osd <id> [<option>...]
 function start_osd() {
     local id=$1
+    shift
     local -n cmd=CMD_$id
-    "${cmd[@]}" &
+    "${cmd[@]}" "$@" &
     wait_for_osd up $id || return 1
 }
 
@@ -95,6 +97,12 @@ function no_osd_crashed() {
         echo "an OSD crashed"
         return 1
     fi
+}
+
+# how many times the OSDs have logged $2
+function count_in_logs() {
+    local dir=$1
+    cat $dir/osd.*.log | grep -c -- "$2"
 }
 
 function make_file() {
@@ -147,7 +155,7 @@ function is_gone() {
 }
 
 # The data of the object <name> is in $dir/<name>.data, and what it had at a
-# snapshot in $dir/<name>.at.<snapshot>.
+# snapshot in $dir/<name>.at.<snapshot>. With $dir/<name>.gone it is deleted.
 function check_objects() {
     local dir=$1
     local result=0
@@ -157,6 +165,9 @@ function check_objects() {
     done
     for file in $(ls $dir | grep '\.at\.'); do
         same_data $dir/$file ${file%.at.*} ${file#*.at.} || result=1
+    done
+    for file in $(ls $dir | grep '\.gone$'); do
+        is_gone ${file%.gone} || result=1
     done
     return $result
 }
@@ -218,6 +229,61 @@ function TEST_last_source_lost_its_copy() {
     # a new object of the same name
     put_objects $dir lost || return 1
     check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
+# The only OSD that has an object goes down when a part of it has been pulled.
+# It is not in the acting set, so the interval goes on, and the primary has to
+# end the recovery by itself. It gets the object when the OSD is back.
+function TEST_only_source_goes_down_during_pull() {
+    local dir=$1
+
+    local OSDS="0 1"
+    # 2048 answers for the object below
+    local OSD_ARGS="--osd-recovery-max-chunk=16384"
+    setup_cluster $dir || return 1
+    put_objects $dir kept || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local source=${acting[0]} p=${acting[1]}
+    echo "acting ${acting[*]}: only osd.$source gets the object"
+    stop_osd $dir $p || return 1
+    wait_for_peered || return 1
+    make_file $dir/big.data 32768
+    timeout 120 rados -p $POOL put big $dir/big.data || return 1
+
+    # With one copy, and that not on osd.$source, osd.$source is a stray. Take
+    # it out before the other one is back, which would be purged otherwise.
+    ceph osd pool set $POOL size 1 --yes-i-really-mean-it || return 1
+    ceph osd out $source || return 1
+    # hold the recovery back until we watch it
+    start_osd $p --osd-max-backfills=0 || return 1
+    wait_for_pg_state recovery_wait || return 1
+    if [ "$(get_osds $POOL obj)" != $p ]; then
+        echo "SETUP FAILED: acting is $(get_osds $POOL obj), not $p"
+        return 1
+    fi
+    set_max_backfills 1 || return 1
+    local i
+    for ((i = 0; i < 600; i++)); do
+        grep -q 'submitting transaction, incomplete' $dir/osd.$p.log && break
+        sleep 0.1
+    done
+    stop_osd $dir $source || return 1
+
+    local state=0
+    wait_for_pg_state recovery_unfound || state=1
+    no_osd_crashed $dir || return 1
+    if ! grep -q 'no source is left for .*:big:head' $dir/osd.$p.log; then
+        echo "SETUP FAILED: osd.$source did not go down during the pull"
+        return 1
+    fi
+    [ $state = 0 ] || return 1
+    timeout 60 ceph pg $PG list_unfound | jq -e '.num_unfound == 1' || return 1
+    same_data $dir/kept.data kept || return 1
+
+    start_osd $source || return 1
+    wait_for_clean || return 1
+    check_objects $dir || return 1
     no_osd_crashed $dir || return 1
 }
 
