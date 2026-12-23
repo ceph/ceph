@@ -732,7 +732,7 @@ PGBackend::write_iertr::future<> PGBackend::write(
       } else {
 	// truncate
 	auto len = os.oi.size - offset;
-	buf.splice(len, length);
+	buf.splice(len, length - len);
 	length = len;
       }
     }
