@@ -469,10 +469,10 @@ void PGLogRollback::rollback_setattrs(
       oi.version = oi.shard_versions.at(rel_shard);
       std::erase_if(oi.shard_versions,
         [&oi](const auto& kv) { return kv.second >= oi.version; });
-      
+
       bufferlist bl;
       encode(oi, bl, rollback_get_osd_features());
-      
+
       t->setattr(
         rollback_get_coll(),
         get_ghobject(hoid),
@@ -573,4 +573,3 @@ void PGLogRollback::trim_rollback_object(
   t->remove(
     rollback_get_coll(), get_ghobject(hoid, old_version));
 }
-
