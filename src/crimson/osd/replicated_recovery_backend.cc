@@ -1,6 +1,9 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab expandtab
 
+#include <optional>
+#include <stdexcept>
+
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <seastar/core/future.hh>
@@ -136,22 +139,37 @@ ReplicatedRecoveryBackend::maybe_pull_missing_obj(
     // object is not missing, don't pull
     return seastar::make_ready_future<>();
   }
-  return interruptor::repeat_eagain([this, soid, need] {
+  return interruptor::repeat_eagain([FNAME, this, soid, need] {
     using prepare_pull_iertr =
       crimson::osd::ObjectContextLoader::load_obc_iertr::extend<
         crimson::ct_error::eagain>;
 
     return seastar::do_with(
       PullOp{},
-      [this, soid, need](PullOp &pull_op) {
+      std::optional<seastar::future<>>{},
+      [FNAME, this, soid, need](PullOp &pull_op,
+				std::optional<seastar::future<>> &pulled) {
         return pg.obc_loader.with_obc<RWState::RWREAD>(soid.get_head(),
-          [this, soid, need, &pull_op](auto head, auto) {
+          [FNAME, this, soid, need, &pull_op, &pulled](auto head, auto) {
+          if (pg.get_peering_state().get_missing_loc()
+                .get_locations(soid).empty()) {
+            // The source of the last attempt has gone down, or does not have
+            // the object after all, and there is no other. Fail, so that our
+            // caller ends the recovery: the object is unfound now, which
+            // everyone who needs it checks before starting another one.
+            WARNDPP("no source is left for {}", pg, soid);
+            throw std::runtime_error(
+              fmt::format("no source is left for {}", soid));
+          }
           auto& recovery_waiter = get_recovering(soid);
           recovery_waiter.pull_info.emplace();
           auto &pull_info = *recovery_waiter.pull_info;
           prepare_pull(head, pull_op, pull_info, soid, need);
+          // Wait from now on. The answer, or the news that the source has gone
+          // down, can come before the send returns.
+          pulled = recovery_waiter.wait_for_pull();
           return seastar::now();
-        }).si_then([this, soid, &pull_op]() {
+        }).si_then([this, soid, &pull_op, &pulled]() {
             auto& recovery_waiter = get_recovering(soid);
             auto &pull_info = *recovery_waiter.pull_info;
             auto msg = crimson::make_message<MOSDPGPull>();
@@ -165,9 +183,8 @@ ReplicatedRecoveryBackend::maybe_pull_missing_obj(
               pull_info.from.osd,
               std::move(msg),
               pg.get_osdmap_epoch()
-            ).then([this, soid]() -> prepare_pull_iertr::future<> {
-                auto& recovery_waiter = get_recovering(soid);
-                return recovery_waiter.wait_for_pull();
+            ).then([&pulled]() -> prepare_pull_iertr::future<> {
+                return std::move(*pulled);
               });
            });
        });
@@ -516,12 +533,11 @@ void ReplicatedRecoveryBackend::prepare_pull(
 
   pg_missing_tracker_t local_missing = pg.get_local_missing();
   const auto missing_iter = local_missing.get_items().find(soid);
-  auto &m = pg.get_missing_loc_shards();
-  assert(m.contains(soid));
-  auto &locs = m.at(soid);
-  auto iter = locs.begin();
-  assert(iter != locs.end());
-  pg_shard_t fromshard = *(iter);
+  const auto &locs =
+    pg.get_peering_state().get_missing_loc().get_locations(soid);
+  // maybe_pull_missing_obj() has checked that there is one
+  ceph_assert(!locs.empty());
+  pg_shard_t fromshard = *(locs.begin());
 
   auto [recovery_info, clone_locks] =
     set_recovery_info(soid, head_obc->ssc);
@@ -1074,20 +1090,38 @@ ReplicatedRecoveryBackend::handle_pull_response(
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::handle_pull_response);
   PushOp& push_op = m->pushes[0]; //TODO: only one push per message for now.
+  WaitForObjectRecoveryRef waiter;
+  if (is_recovering(push_op.soid)) {
+    waiter = &get_recovering(push_op.soid);
+  }
+  if (!waiter || !waiter->is_pulling() ||
+      !waiter->pull_info ||
+      waiter->pull_info->from != m->from ||
+      waiter->pull_info->applying) {
+    // The source was reported down after it had answered, and the pull has
+    // been repeated from another OSD, and may have ended since.
+    DEBUGDPP("dropping a late answer of {} for {}",
+	     pg, m->from, push_op.soid);
+    co_return;
+  }
   if (push_op.version == eversion_t()) {
     // replica doesn't have it!
     ERRORDPP("{} does not have {}, failing the pull", pg, m->from, push_op.soid);
-    auto &recovery_waiter = get_recovering(push_op.soid);
-    pg.get_recovery_handler()->on_failed_recover({ m->from }, push_op.soid,
-	recovery_waiter.pull_info->recovery_info.version);
+    // the pull itself does not know the version before the first answer
+    eversion_t need;
+    pg.get_peering_state().get_missing_loc().needs_recovery(
+      push_op.soid, &need);
+    pg.get_recovery_handler()->on_failed_recover(
+      { m->from }, push_op.soid, need);
     // on_failed_recover() only marks the object missing on the sending peer;
     // it does not resolve the 'pulled' promise that maybe_pull_missing_obj()
     // is parked on.  Fail that wait explicitly, or the puller - and every
     // client op blocked behind it - hangs until the next peering interval.
     // repeat_pull() completes it with eagain so recovery retries, and since
-    // the peer has just been marked missing the retry picks another shard.
+    // the peer has just been marked missing the retry picks another shard,
+    // or ends the recovery if there is none.
     // Classic does the same via _failed_pull() -> on_failed_pull()+clear_pull().
-    recovery_waiter.repeat_pull();
+    waiter->repeat_pull();
     co_return;
   }
 
@@ -1096,11 +1130,18 @@ ReplicatedRecoveryBackend::handle_pull_response(
 
   pg_shard_t from = m->from;
 
+  waiter->pull_info->applying = true;
   const bool complete = co_await _handle_pull_response(
     from, push_op, &response);
 
   if (complete) {
-    get_recovering(push_op.soid).set_pulled();
+    waiter->set_pulled();
+    co_return;
+  }
+  waiter->pull_info->applying = false;
+  if (waiter->pull_info->source_lost) {
+    DEBUGDPP("{} is down, pulling {} again", pg, from, push_op.soid);
+    waiter->repeat_pull();
   } else {
     auto reply = crimson::make_message<MOSDPGPull>();
     reply->from = pg.get_pg_whoami();

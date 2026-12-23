@@ -57,6 +57,8 @@ public:
     recovery_ops.clear();
   }
 
+  void check_recovery_sources(const OSDMapRef& newmap) final;
+
   interruptible_future<> handle_push(
     Ref<MOSDPGPush> m);
 
@@ -70,6 +72,9 @@ public:
 private:
   /// Work that nobody else waits for: stop() has to
   crimson::common::Gated gate;
+
+  /// Complete the read tid, which lost its last source, in a later task
+  void finish_read_later(ceph_tid_t tid);
 
   /// The version of the object that the transaction which is submitted next
   /// completes, from on_local_recover() for commit_txn_send_replies(). The

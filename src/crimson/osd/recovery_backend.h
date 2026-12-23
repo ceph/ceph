@@ -17,6 +17,7 @@
 #include "messages/MOSDPGBackfill.h"
 #include "messages/MOSDPGBackfillRemove.h"
 #include "messages/MOSDPGScan.h"
+#include "osd/OSDMap.h"
 #include "osd/recovery_types.h"
 #include "osd/osd_types.h"
 
@@ -155,12 +156,9 @@ public:
     return on_stop();
   }
 
-  template <typename Func>
-  void for_each_recovery_waiter(Func &&f) {
-    for (auto &[soid, recovery_waiter] : recovering) {
-      std::forward<Func>(f)(soid, recovery_waiter);
-    }
-  }
+  /// Called with each new osdmap: start over the recoveries that read from
+  /// an OSD which is down now
+  virtual void check_recovery_sources(const OSDMapRef& newmap);
 protected:
   crimson::osd::PG& pg;
   crimson::osd::ShardServices& shard_services;
@@ -178,6 +176,12 @@ protected:
     object_stat_sum_t stat;
     // locks on neighbor clones used as clone-overlap sources
     std::vector<ObjectContextLoader::Manager> clone_locks;
+    /// An answer is being applied, which uses this struct. It is replaced when
+    /// the pull is repeated, so do not repeat the pull now. Stays set once the
+    /// last answer has been applied.
+    bool applying = false;
+    /// the source went down while its answer was being applied
+    bool source_lost = false;
     bool is_complete() const {
       return recovery_progress.is_complete(recovery_info);
     }
