@@ -2140,24 +2140,81 @@ namespace rgw::sal {
     return -ENOTSUP;
   }
 
+  namespace {
+  /* A metadata listing in progress:  marker is the last key returned. */
+  struct DBMetaListHandle {
+    std::string section;
+    std::string marker;
+    bool truncated{true};
+  };
+  } // namespace
+
   int DBStore::meta_list_keys_init(const DoutPrefixProvider *dpp, const string& section, const string& marker, void** phandle)
   {
+    *phandle = nullptr;
+    if (section == "account") {
+      /* accounts are stored, but there is no query that lists them;  an
+       * empty listing would read as "there are none" */
+      ldpp_dout(dpp, 1) << "dbstore: listing accounts is not supported" << dendl;
+      return -ENOTSUP;
+    }
+    /* this driver stores no topics, so theirs is a true empty listing */
+    if (section != "user" && section != "bucket" && section != "topic") {
+      ldpp_dout(dpp, 1) << "dbstore: no metadata section " << section << dendl;
+      return -ENOENT;
+    }
+    *phandle = new DBMetaListHandle{section, marker};
     return 0;
   }
 
   int DBStore::meta_list_keys_next(const DoutPrefixProvider *dpp, void* handle, int max, list<string>& keys, bool* truncated)
   {
+    auto h = static_cast<DBMetaListHandle*>(handle);
+    keys.clear();
+
+    if (max < 0) {
+      max = 1000; // no limit given
+    }
+    /* A caller that has all it asked for may call once more with max 0;
+     * whether there is more is then as the last call left it. */
+    if (max > 0) {
+      bool more = false;
+      int ret = 0;
+      if (h->section == "user") {
+        ret = getDB()->list_users(dpp, h->marker, max, keys, &more);
+      } else if (h->section == "bucket") {
+        /* the query goes by name;  keys are RGW's, <tenant>/<name> */
+        const auto name = h->marker.substr(h->marker.rfind('/') + 1);
+        std::string owner;
+        RGWUserBuckets buckets;
+        ret = getDB()->list_buckets(dpp, "all", owner, name, "", max, false,
+                                    &buckets, &more);
+        for (const auto& [_, ent] : buckets.get_buckets()) {
+          keys.push_back(rgw_make_bucket_entry_name(ent.bucket.tenant,
+                                                    ent.bucket.name));
+        }
+      }
+      if (ret < 0) {
+        *truncated = false;
+        return ret;
+      }
+      if (!keys.empty()) {
+        h->marker = keys.back();
+      }
+      h->truncated = more;
+    }
+    *truncated = h->truncated;
     return 0;
   }
 
   void DBStore::meta_list_keys_complete(void* handle)
   {
-    return;
+    delete static_cast<DBMetaListHandle*>(handle);
   }
 
   std::string DBStore::meta_get_marker(void* handle)
   {
-    return "";
+    return static_cast<DBMetaListHandle*>(handle)->marker;
   }
 
   int DBStore::meta_remove(const DoutPrefixProvider *dpp, string& metadata_key, optional_yield y)
