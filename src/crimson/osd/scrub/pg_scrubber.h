@@ -437,11 +437,14 @@ private:
    *
    * @param object_errors Vector of inconsistent objects with error details
    * @param object_hoids Map from full hobject_t to hobject_t with correct hash
-   * @return Number of object copies being repaired
+   * @param shard_mismatches The shards that differ from the authoritative copy
+   * @return Number of errors being repaired, counted as validate_chunk() does
    */
   int scrub_process_inconsistent(
     const std::vector<inconsistent_obj_wrapper>& object_errors,
-    const std::map<hobject_t, hobject_t>& object_hoids);
+    const std::map<hobject_t, hobject_t>& object_hoids,
+    const std::map<hobject_t, chunk_result_t::shard_mismatches_t>&
+      shard_mismatches);
 
   /**
    * repair_object
