@@ -295,6 +295,20 @@ function while_down() {
     wait_for_clean || return 1
 }
 
+# in_cluster_log <dir> <pattern>: the OSD sends what it logs once a second
+function in_cluster_log() {
+    local dir=$1
+    local i
+    for ((i = 0; i < 30; i++)); do
+        timeout 60 ceph log last 1000 error cluster > $dir/cluster_log
+        grep -q "$2" $dir/cluster_log && return 0
+        sleep 1
+    done
+    echo "WRONG cluster log: it does not have '$2'"
+    cat $dir/cluster_log
+    return 1
+}
+
 # The data of an object does not match its digest: whatever reads all of it has
 # to fail. A read behind a write of the same request gets the old data, so it
 # has to find that as well.
@@ -319,7 +333,7 @@ EOF
         return 1
     fi
 
-    run_client $dir <<'EOF'
+    run_client $dir <<'EOF' || return 1
 import ctypes
 
 NEW = b'n' * 1024
@@ -382,6 +396,98 @@ must_be('the object with new data', ioctx.read('bad'), NEW)
 librados.rados_ioctx_destroy(io)
 librados.rados_shutdown(handle)
 EOF
+    in_cluster_log $dir \
+        "osd\.$id .*:bad:head found damaged data .* on the primary" || return 1
+}
+
+# damage_copies <dir> <osd>: each of the objects in another way
+function damage_copies() {
+    local dir=$1
+    local id=$2
+    # the store takes this as good, but it does not match the digest
+    head -c 65536 /dev/urandom > $dir/wrong
+    store_op $dir $id --force digest set-bytes $dir/wrong || return 1
+    store_op $dir $id --force noinfo rm-attr _ || return 1
+    # says that much more follows than there is
+    printf '\377\001\377\377\377\377\377' > $dir/garbage
+    store_op $dir $id --force info set-attr _ $dir/garbage || return 1
+    # does not match the checksum of the store
+    damage_device $dir $id $dir/checksum.data || return 1
+}
+
+# wait_for_replica_reads <dir> <osd> <object>: a replica leaves all reads to the
+# primary until it knows the clock of the primary and has a lease
+function wait_for_replica_reads() {
+    local dir=$1
+    local replica=$2
+    local obj=$3
+    local i
+    for ((i = 0; i < 100; i++)); do
+        # the client picks an OSD at random
+        timeout 60 rados -p $POOL --rados-replica-read-policy=balance \
+            get $obj $dir/out || return 1
+        grep 'serving replica read on oid' $dir/osd.$replica.log |
+            grep -q ":::$obj:head" && return 0
+        sleep 0.5
+    done
+    echo "SETUP FAILED: osd.$replica serves no reads"
+    return 1
+}
+
+# A client can read from a replica. If the copy there is damaged, the client
+# has to get the data of the primary, and the cluster log has to tell.
+function TEST_damaged_replica() {
+    local dir=$1
+    if ! setup_cluster $dir --debug-osd=20; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    local name
+    for name in good digest noinfo info checksum; do
+        head -c 65536 /dev/urandom > $dir/$name.data
+        timeout 120 rados -p $POOL put $name $dir/$name.data || return 1
+    done
+    local -a acting=($(get_osds $POOL digest))
+    local replica=${acting[1]}
+    echo "acting ${acting[*]}: osd.$replica has the damage"
+    # until the data is in its place on the device
+    sleep 5
+    while_down $dir $replica damage_copies $dir $replica || return 1
+    wait_for_replica_reads $dir $replica good || return 1
+
+    CEPH_ARGS="$CEPH_ARGS --rados-replica-read-policy=balance" \
+        run_client $dir <<'EOF' || return 1
+import os
+
+# A small read must see the damage too. This comes first, while the store has
+# not read the rest of the object.
+with open(f'{os.path.dirname(__file__)}/checksum.data', 'rb') as f:
+    data = f.read(4096)
+for i in range(20):
+    if ioctx.read('checksum', len(data)) != data:
+        sys.exit('WRONG checksum: not the right data in a small read')
+
+for name in 'digest', 'noinfo', 'info', 'checksum':
+    with open(f'{os.path.dirname(__file__)}/{name}.data', 'rb') as f:
+        data = f.read()
+    # the client picks an OSD at random: get at both
+    for i in range(20):
+        try:
+            if ioctx.read(name, len(data)) != data:
+                sys.exit(f'WRONG {name}: not the right data')
+            # fails if it does not match
+            with rados.ReadOpCtx() as op:
+                op.cmpext(data)
+                ioctx.operate_read_op(op, name,
+                                      rados.LIBRADOS_OPERATION_BALANCE_READS)
+        except rados.Error as e:
+            sys.exit(f'WRONG {name}: the client got {e!r}')
+EOF
+
+    for name in digest noinfo info checksum; do
+        in_cluster_log $dir \
+            "osd\.$replica .*:$name:head from this replica" || return 1
+    done
 }
 
 # A client older than Tentacle, and the kernel, give their requests the position
@@ -443,6 +549,50 @@ function TEST_wrong_shard_from_old_client() {
         echo "WRONG an OSD crashed"
         return 1
     fi
+}
+
+# The primary cannot read the object info of a clone. A client that rolls the
+# object back to it must get EIO, and the object must stay as it is.
+function TEST_rollback_to_damaged_clone() {
+    local dir=$1
+    if ! setup_cluster $dir; then
+        echo "SETUP FAILED: this says nothing about requests"
+        return 1
+    fi
+    run_client $dir <<'EOF' || return 1
+for name in 'bad', 'good':
+    ioctx.write_full(name, b'old')
+ioctx.create_snap('snap1')
+for name in 'bad', 'good':
+    ioctx.write_full(name, b'new')
+EOF
+    local id=$(get_primary $POOL bad)
+    while_down $dir $id damage_clone $dir $id bad || return 1
+    if [ "$(get_primary $POOL bad)" != $id ]; then
+        echo "SETUP FAILED: the damaged clone is not that of the primary"
+        return 1
+    fi
+
+    run_client $dir <<'EOF' || return 1
+must_fail('a rollback to a damaged clone', errno.EIO,
+          ioctx.snap_rollback, 'bad', 'snap1')
+must_be('the object after that', ioctx.read('bad'), b'new')
+ioctx.snap_rollback('good', 'snap1')
+must_be('the good object', ioctx.read('good'), b'old')
+# the object can still be written to
+ioctx.write_full('bad', b'newer')
+must_be('the object after a write', ioctx.read('bad'), b'newer')
+EOF
+}
+
+# damage_clone <dir> <osd> <object>: the object info of its only clone is gone
+function damage_clone() {
+    local dir=$1
+    local id=$2
+    local oid=$3
+    local clone
+    clone=$(store_op $dir $id --op list $oid | grep '"snapid":[0-9]') || return 1
+    store_op $dir $id --force "$clone" rm-attr _ || return 1
 }
 
 main client-requests "$@"
