@@ -239,7 +239,32 @@ RecoveryBackend::handle_backfill(
   }
 }
 
-RecoveryBackend::interruptible_future<>
+static hobject_t without_key(hobject_t soid)
+{
+  soid.set_key("");
+  return soid;
+}
+
+RecoveryBackend::incoming_push_t::incoming_push_t(
+  RecoveryBackend& backend,
+  const MOSDPGPush& m)
+  : all{backend.incoming_pushes}
+{
+  for (const auto& push : m.pushes) {
+    mine.push_back(
+      all.emplace(without_key(push.soid), seastar::shared_promise<>{}));
+  }
+}
+
+RecoveryBackend::incoming_push_t::~incoming_push_t()
+{
+  for (auto& entry : mine) {
+    entry->second.set_value();
+    all.erase(entry);
+  }
+}
+
+RecoveryBackend::interruptible_future<std::tuple<seastar::future<>>>
 RecoveryBackend::handle_backfill_remove(
   MOSDPGBackfillRemove& m)
 {
@@ -248,12 +273,21 @@ RecoveryBackend::handle_backfill_remove(
   assert(m.get_type() == MSG_OSD_PG_BACKFILL_REMOVE);
 
   ObjectStore::Transaction t;
-  for ([[maybe_unused]] const auto& [soid, ver] : m.ls) {
+  for (const auto& [soid, ver] : m.ls) {
     // TODO: the reserved space management. PG::try_reserve_recovery_space().
     // SeaStore only has a locator key in the object info. If that was damaged
     // when we listed the object, we did so without the key. To the primary
     // this is an object to remove, while it pushes the one with the key: but
-    // here both are the same. Keep what was pushed.
+    // here both are the same. Keep what was pushed. The pushes that came
+    // before this can still wait for their turn, those after it wait for us.
+    const auto name = without_key(soid);
+    for (auto it = incoming_pushes.find(name);
+	 it != incoming_pushes.end();
+	 it = incoming_pushes.find(name)) {
+      DEBUGDPP("waiting for a push of {}", pg, name);
+      co_await interruptor::make_interruptible(
+	it->second.get_shared_future());
+    }
     auto found = co_await read_listed_object(soid);
     if (found.exists && !found.oi) {
       // It may have been submitted, but not be there yet.
@@ -266,12 +300,19 @@ RecoveryBackend::handle_backfill_remove(
       INFODPP("not removing {}, it is {} now", pg, soid, found.oi->soid);
       continue;
     }
+    // Without a version we could not read the object info when we listed the
+    // object. That says nothing about its age.
+    if (found.oi && ver != eversion_t{} && found.oi->version > ver) {
+      WARNDPP("not removing {} v {}, it is v {} now",
+	      pg, soid, ver, found.oi->version);
+      continue;
+    }
     co_await interruptor::async([this, soid=soid, &t] {
       pg.remove_maybe_snapmapped_object(t, soid);
     });
   }
   DEBUGDPP("submitting transaction", pg);
-  co_await interruptor::make_interruptible(
+  co_return std::make_tuple(
     crimson::os::with_store_do_transaction(
       shard_services.get_store(pg.get_store_index()),
       pg.get_collection_ref(), std::move(t)).or_terminate());
@@ -639,8 +680,6 @@ RecoveryBackend::handle_recovery_op(
 	boost::static_pointer_cast<MOSDPGRecoveryDeleteReply>(m));
   case MSG_OSD_PG_BACKFILL:
     return handle_backfill(*boost::static_pointer_cast<MOSDPGBackfill>(m), conn);
-  case MSG_OSD_PG_BACKFILL_REMOVE:
-    return handle_backfill_remove(*boost::static_pointer_cast<MOSDPGBackfillRemove>(m));
   case MSG_OSD_PG_SCAN:
     return handle_scan(*boost::static_pointer_cast<MOSDPGScan>(m), conn);
   default:

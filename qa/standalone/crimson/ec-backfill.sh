@@ -568,6 +568,50 @@ function TEST_backfill_of_an_old_primary() {
     backfill_of_an_old_shard $1 0
 }
 
+function check_created_again() {
+    local dir=$1
+    local result=0
+    local file
+    for file in $dir/*.data; do
+        same_data $file $(basename $file .data) || result=1
+    done
+    return $result
+}
+
+# Backfill removes objects from its target, and clients create them again at
+# once. The target must not do the removal after the write.
+function TEST_backfill_with_creates_behind_removals() {
+    local dir=$1
+
+    local OSDS="0 1 2"
+    local OSD_ARGS=$SHORT_PG_LOG
+    setup_cluster $dir || return 1
+    ceph osd set noout || return 1
+    local names=$(seq -f again%g 1 40)
+    local name
+    for name in kept1 kept2 kept3 $names; do
+        make_file $dir/$name.data 20
+        timeout 120 rados -p $POOL put $name $dir/$name.data || return 1
+    done
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} target=${acting[1]}
+    echo "acting ${acting[*]}: osd.$target misses that objects are deleted"
+    kill_osd $dir $target || return 1
+    wait_for_peered || return 1
+    for name in $names; do
+        timeout 120 rados -p $POOL rm $name || return 1
+    done
+    ceph osd set nobackfill || return 1
+    start_osd $target || return 1
+    create_behind_removals $dir $POOL $p $target $names || return 1
+    wait_for_clean || return 1
+    local result=0
+    check_on_every_shard $dir check_created_again || result=1
+    no_late_removal $dir || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 # The backfill scans the PG once, queues the pushes of all objects, and then does
 # 10 of them in a second, see
 # TEST_backfill_with_rollback_to_a_missing_clone().

@@ -18,6 +18,7 @@
 
 #include "messages/MOSDPGBackfill.h"
 #include "messages/MOSDPGBackfillRemove.h"
+#include "messages/MOSDPGPush.h"
 #include "messages/MOSDPGScan.h"
 #include "osd/OSDMap.h"
 #include "osd/recovery_types.h"
@@ -161,6 +162,24 @@ public:
   /// Called with each new osdmap: start over the recoveries that read from
   /// an OSD which is down now
   virtual void check_recovery_sources(const OSDMapRef& newmap);
+
+  using incoming_pushes_t = std::multimap<hobject_t, seastar::shared_promise<>>;
+  /// Keeps the objects of a push in incoming_pushes until the push is done.
+  /// Create it when the replica gets the push, in the stage process.
+  class incoming_push_t {
+    incoming_pushes_t& all;
+    std::vector<incoming_pushes_t::iterator> mine;
+  public:
+    incoming_push_t(RecoveryBackend& backend, const MOSDPGPush& m);
+    incoming_push_t(const incoming_push_t&) = delete;
+    incoming_push_t& operator=(const incoming_push_t&) = delete;
+    ~incoming_push_t();
+  };
+
+  /// Remove what the primary does not have, called in the stage process.
+  /// Resolves when all of that is submitted, with the future of the commits.
+  interruptible_future<std::tuple<seastar::future<>>> handle_backfill_remove(
+    MOSDPGBackfillRemove& m);
 protected:
   crimson::osd::PG& pg;
   crimson::osd::ShardServices& shard_services;
@@ -320,6 +339,10 @@ protected:
   std::map<hobject_t, WaitForObjectRecoveryRef> recovering;
   std::map<hobject_t, seastar::shared_promise<>> unfound;
 
+  /// The pushes that this replica has got, but not finished. The objects are
+  /// without their locator key, see handle_backfill_remove().
+  incoming_pushes_t incoming_pushes;
+
   friend PGRecovery;
   hobject_t get_temp_recovery_object(
     const hobject_t& target,
@@ -404,7 +427,6 @@ private:
   interruptible_future<> handle_scan(
     MOSDPGScan& m,
     crimson::net::ConnectionXcoreRef conn);
-  interruptible_future<> handle_backfill_remove(MOSDPGBackfillRemove& m);
 };
 
 }

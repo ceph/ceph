@@ -74,6 +74,101 @@ function wait_until_moved() {
     return 1
 }
 
+# wait_for_log_lines <file> <pattern> <number>: until the file has so many lines
+# with the pattern
+function wait_for_log_lines() {
+    local i
+    for ((i = 0; i < 300; i++)); do
+        [ $(grep -c -- "$2" $1) -ge $3 ] && return 0
+        sleep 0.2
+    done
+    echo "SETUP FAILED: not $3 times '$2' in $1"
+    return 1
+}
+
+# create_behind_removals <dir> <pool> <primary> <target> <object>...
+#
+# osd.<target> has objects that the primary does not have any more. It is a
+# backfill target, and nobackfill has held up the backfill so far. Clients
+# create these objects again as soon as the primary has told the target to
+# remove them. The target is stopped meanwhile: when it goes on, it has the
+# removals and the writes to handle at once. Needs make_file().
+function create_behind_removals() {
+    local dir=$1
+    local primary=$3
+    local target=$4
+    # the stopped OSDs miss their heartbeats
+    ceph osd set nodown || return 1
+    local -a clients=()
+    local result=0
+    create_with_stopped_target "$@" || result=1
+    # also after an error, or they cannot be terminated
+    kill -CONT $(cat $dir/osd.$primary.pid) $(cat $dir/osd.$target.pid)
+    local client
+    for client in ${clients[@]}; do
+        if ! wait $client; then
+            echo "WRONG: a write failed"
+            result=1
+        fi
+    done
+    ceph osd unset nodown || return 1
+    return $result
+}
+
+function create_with_stopped_target() {
+    local dir=$1
+    local pool=$2
+    local primary=$3
+    local target=$4
+    shift 4
+    local log=$dir/osd.$primary.log
+    local target_log=$dir/osd.$target.log
+    local scanned='ReplicaBackfillInterval filled, leaving'
+    wait_for_log_lines $log 'on hold because of an osdmap flag' 1 || return 1
+
+    # The target has to answer the scan. So that it does nothing after that,
+    # the primary does not get the answer before the target is stopped again.
+    kill -STOP $(cat $dir/osd.$target.pid) || return 1
+    local scans=$(grep -c -- "$scanned" $target_log)
+    ceph osd unset nobackfill || return 1
+    wait_for_log_lines $log "do_request_replica_scan: target.osd=$target" 1 || return 1
+    sleep 1
+    kill -STOP $(cat $dir/osd.$primary.pid) || return 1
+    kill -CONT $(cat $dir/osd.$target.pid) || return 1
+    wait_for_log_lines $target_log "$scanned" $((scans + 1)) || return 1
+    # it sends the answer right after this line
+    sleep 1
+    kill -STOP $(cat $dir/osd.$target.pid) || return 1
+    kill -CONT $(cat $dir/osd.$primary.pid) || return 1
+    wait_for_log_lines $log 'BACKFILL removing' $# || return 1
+
+    local name client
+    for name in "$@"; do
+        make_file $dir/$name.data 8
+        timeout 240 rados -p $pool put $name $dir/$name.data &
+        clients+=($!)
+    done
+    # long enough for the primary to send the writes, and less than its lease
+    sleep 5
+    for client in ${clients[@]}; do
+        if ! kill -0 $client; then
+            echo "SETUP FAILED: a write completed without osd.$target"
+            return 1
+        fi
+    done
+}
+
+# no_late_removal <dir>: no OSD has handled a removal after a later write. It
+# does not remove the new object then, as that has a later version. So the
+# objects alone do not show that the order was wrong.
+function no_late_removal() {
+    local dir=$1
+    if grep -- 'not removing .*, it is v ' $dir/osd.*.log; then
+        echo "WRONG: a removal was handled after a later write"
+        return 1
+    fi
+}
+
 # comes_up_again <osd>
 #
 # Mark the OSD down, and wait until it has told a monitor that it is up. Only an
