@@ -1796,7 +1796,8 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
         break;
       }
 
-      auto cut_off = len;
+      // what is left of this block
+      auto cut_off = end_offset - offset;
       if (cut_off > NR_IOVECS*IOVEC_SIZE) {
         cut_off = NR_IOVECS*IOVEC_SIZE;
       }
