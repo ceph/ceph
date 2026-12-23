@@ -1,0 +1,17 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin bucket check olh --fix` and
+          `radosgw-admin bucket check unlinked --fix` now also clean up the
+          entries that they find for objects whose names start with `_`.
+          Previously they left these entries in the bucket index, in some cases
+          without an error. See
+          [issue 83191](https://tracker.ceph.com/issues/83191).
+        - |
+          `radosgw-admin bucket check olh` and
+          `radosgw-admin bucket check unlinked` now print the exact object name
+          with `--dump-keys`. Previously a name that starts with `_` was printed
+          with an extra `_`, for example `__c` for `_c`. See
+          [issue 83191](https://tracker.ceph.com/issues/83191).
