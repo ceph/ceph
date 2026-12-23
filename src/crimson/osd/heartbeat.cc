@@ -90,6 +90,9 @@ seastar::future<> Heartbeat::stop()
 {
   logger().info("{}", __func__);
   timer.cancel();
+  for (auto& [osd, peer] : peers) {
+    peer.cancel_reconnect();
+  }
   front_msgr.stop();
   back_msgr.stop();
   return gate.close().then([this] {
@@ -478,6 +481,7 @@ bool Heartbeat::Connection::accepted(
       set_unconnected();
     }
   }
+  reconnect_timer.cancel();
   conn = accepted_conn;
   set_connected();
   return true;
@@ -492,6 +496,7 @@ void Heartbeat::Connection::reset(bool is_replace)
     racing_detected = true;
   }
 
+  const bool was_connected = is_connected;
   if (is_connected) {
     set_unconnected();
   } else {
@@ -501,7 +506,11 @@ void Heartbeat::Connection::reset(bool is_replace)
   if (is_replace) {
     // waiting for the replacing accept event
   } else if (!racing_detected || is_winner_side) {
-    connect();
+    if (was_connected) {
+      connect();
+    } else {
+      connect_later();
+    }
   } else { // racing_detected && !is_winner_side
     logger().info("Heartbeat::Connection::reset(): "
                   "{} racing detected and lose, "
@@ -535,10 +544,9 @@ void Heartbeat::Connection::retry()
   if (!is_connected) {
     if (conn) {
       conn->mark_down();
-      reset();
-    } else {
-      connect();
+      conn = nullptr;
     }
+    connect();
   }
 }
 
@@ -548,6 +556,7 @@ void Heartbeat::Connection::set_connected()
   assert(!is_connected);
   ceph_assert(conn->is_connected());
   is_connected = true;
+  backoff = 0;
   listener.increase_connected();
 }
 
@@ -560,9 +569,27 @@ void Heartbeat::Connection::set_unconnected()
   listener.decrease_connected();
 }
 
+void Heartbeat::Connection::connect_later()
+{
+  assert(!conn);
+  // While a peer cannot be reached, the messenger waits between its attempts.
+  // It gives up at once if it has no key to authenticate with, or if another
+  // daemon answers. Wait here then, just as long.
+  backoff = backoff > 0 ?
+    std::min(2 * backoff, local_conf().get_val<double>("ms_max_backoff")) :
+    local_conf().get_val<double>("ms_initial_backoff");
+  logger().info("Heartbeat::Connection::connect_later(): "
+                "{} connecting again in {} seconds", *this, backoff);
+  reconnect_timer.cancel();
+  reconnect_timer.arm(
+    std::chrono::duration_cast<seastar::lowres_clock::duration>(
+      std::chrono::duration<double>(backoff)));
+}
+
 void Heartbeat::Connection::connect()
 {
   assert(!conn);
+  reconnect_timer.cancel();
   auto addr = listener.get_peer_addr(type);
   conn = msgr.connect(addr, entity_name_t(CEPH_ENTITY_TYPE_OSD, peer));
   if (conn->is_connected()) {
@@ -627,7 +654,7 @@ void Heartbeat::Peer::send_heartbeat(
 {
   session.set_tx(now);
   if (session.is_started()) {
-    do_send_heartbeat(now, mnow, &futures);
+    do_send_heartbeat(now, mnow, futures);
     for_each_conn([] (auto& conn) {
       conn.validate();
     });
@@ -748,7 +775,12 @@ void Heartbeat::Peer::on_connected()
   session.on_connected();
   if (pending_send) {
     pending_send = false;
-    do_send_heartbeat(clock::now(), heartbeat.service.get_mnow(), nullptr);
+    heartbeat.gate.dispatch_in_background(
+      "Heartbeat::Peer::on_connected", heartbeat, [this] {
+      std::vector<seastar::future<>> futures;
+      do_send_heartbeat(clock::now(), heartbeat.service.get_mnow(), futures);
+      return seastar::when_all_succeed(futures.begin(), futures.end());
+    });
   }
 }
 
@@ -761,7 +793,7 @@ void Heartbeat::Peer::on_disconnected()
 void Heartbeat::Peer::do_send_heartbeat(
     Heartbeat::clock::time_point now,
     ceph::signedspan mnow,
-    std::vector<seastar::future<>>* futures)
+    std::vector<seastar::future<>>& futures)
 {
   const utime_t sent_stamp{now};
   const auto deadline =
@@ -785,9 +817,7 @@ void Heartbeat::Peer::do_send_heartbeat(
       heartbeat.service.get_up_epoch(),
       min_message,
       delta_ub);
-    if (futures) {
-      futures->push_back(conn.send(std::move(ping)));
-    }
+    futures.push_back(conn.send(std::move(ping)));
   });
 }
 
