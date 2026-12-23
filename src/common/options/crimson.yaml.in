@@ -301,17 +301,24 @@ options:
 - name: seastore_full_integrity_check
   type: bool
   level: dev
-  desc: Whether SeaStore needs to fully check the integrity of each extent,
-        non-full integrity check means the integrity check might be skipped
-        during extent remapping for better performance, disable with caution
-  default: false
+  desc: Whether SeaStore needs to fully check the integrity of each extent.
+        The checksum is that of a whole extent, so SeaStore has to read all of
+        it when a client reads a part of it, and also when a client overwrites
+        a part of it, aligned or not, unless it is in the cache. If false, a
+        read of a part of an extent is not checked, and what an overwrite leaves
+        of an extent may lose its checksum for good. Neither clients nor scrub
+        can then see that the data is damaged, disable with caution
+  default: true
 # TODO: seastore_max_data_allocation_size should be dropped once the sub-extent
 #       read/checksum is implemented.
 - name: seastore_max_data_allocation_size
   type: size
   level: advanced
-  desc: Max size in bytes that an extent can be, 0 to disable
-  default: 0
+  desc: Max size in bytes that a new data extent can be, 0 to disable. With
+        seastore_full_integrity_check, this is what a small read or overwrite
+        may have to read from the device. Extents that are on the disk already
+        stay as large as they are until they are written again
+  default: 64_K
 - name: seastore_cachepin_size_pershard
   type: size
   level: advanced
