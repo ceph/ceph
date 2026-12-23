@@ -4136,12 +4136,49 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
   }
 }
 
-int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, const DoutPrefixProvider *dpp, optional_yield y)
+int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& src_obj,
+                          const DoutPrefixProvider *dpp, optional_yield y,
+                          std::string* skip_reason)
 {
+  rgw_obj obj = src_obj;
+  const bool indexed = dest_bucket_info.layout.current_index.layout.type !=
+      rgw::BucketIndexType::Indexless;
+  const bool indexed_versioned = dest_bucket_info.versioned() && indexed;
+  // refuses an object that can't be rewritten
+  const std::string_view func = __func__;
+  auto skip = [&] (std::string reason, int r) {
+    ldpp_dout(dpp, 5) << "WARNING: " << func << ": not rewriting "
+                      << obj.key << ": " << reason << dendl;
+    if (skip_reason) {
+      *skip_reason = std::move(reason);
+    }
+    return r;
+  };
+  if (indexed_versioned && obj.key.instance.empty()) {
+    // rewrite the current version. reading it through the olh and writing
+    // the head without an instance would write its data as the null version
+    rgw_bucket_olh_entry olh;
+    int r = bi_get_olh(dpp, dest_bucket_info, obj, &olh, y);
+    if (r == 0) {
+      if (!olh.exists || olh.delete_marker) {
+        return -ENOENT;
+      }
+      obj.key.instance = olh.key.instance.empty() ? "null" : olh.key.instance;
+    } else if (r == -ENOENT) {
+      // without an olh, the object predates versioning and is the null
+      // version. read it as such, so that the read doesn't follow an olh
+      // created meanwhile by a first versioned write
+      obj.key.instance = "null";
+    } else {
+      return r;
+    }
+  }
+
   RGWObjectCtx octx(this->driver);
   rgw::sal::Attrs attrset;
   uint64_t obj_size;
   ceph::real_time mtime;
+  octx.set_atomic(obj, true);
   RGWRados::Object op_target(this, dest_bucket_info, octx, obj);
   RGWRados::Object::Read read_op(&op_target);
 
@@ -4149,25 +4186,165 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, c
   read_op.params.obj_size = &obj_size;
   read_op.params.lastmod = &mtime;
 
+  if (!dest_bucket_info.versioned()) {
+    // an olh or a version in a bucket that isn't versioned: either the
+    // bucket info predates versioning being enabled (a re-run picks it up),
+    // or the bucket holds versions synced from another zone (e.g. a sync
+    // policy destination). the read would follow the olh and write the
+    // current version's data as the null version, and a version's listing
+    // entry wouldn't be refreshed, so refuse it. EINVAL, not ECANCELED, as
+    // the second case isn't a race: a retry fails too. the read below reuses
+    // the state read here
+    RGWObjState* state = nullptr;
+    RGWObjManifest* manifest = nullptr;
+    int r = get_obj_state(dpp, &octx, dest_bucket_info, obj, &state,
+                          &manifest, false, y);
+    if (r < 0) {
+      return r;
+    }
+    if (state->exists && (state->is_olh || (!obj.key.instance.empty() &&
+                                            !obj.key.have_null_instance()))) {
+      return skip("the object is versioned but the bucket isn't: the bucket "
+                  "holds versions synced from another zone (e.g. a sync "
+                  "policy destination), or versioning was enabled meanwhile "
+                  "(re-run)", -EINVAL);
+    }
+  }
+
+  // a "null" read of a head that is only the olh (its null version or null
+  // delete marker was removed) fails with ENOENT, see get_obj_state_impl()
   int ret = read_op.prepare(y, dpp);
   if (ret < 0)
     return ret;
+
+  // a cloud tiered head has no data here, and a temporarily restored copy
+  // must keep its tier config for its expiry. the copy's restored versioned
+  // epoch would also make the write below relink it
+  RGWObjManifest* manifest = nullptr;
+  ret = op_target.get_manifest(dpp, &manifest, y);
+  if (ret < 0) {
+    return ret;
+  }
+  if ((manifest && manifest->is_tier_type_s3()) ||
+      attrset.count(RGW_ATTR_RESTORE_VERSIONED_EPOCH)) {
+    return skip("the object is cloud tiered or temporarily restored",
+                -EOPNOTSUPP);
+  }
+
+  // the bucket index has an empty instance for the null version
+  rgw_obj dest_obj = obj;
+  if (dest_obj.key.have_null_instance()) {
+    dest_obj.key.instance.clear();
+    // the head is read as "null" and written as "", which octx keeps apart.
+    // write with the state that was read, so that the head write's id tag
+    // check fails if the head was replaced since. a legacy head without an
+    // id tag gets a fake one, which isn't checked
+    auto& sm = *octx.get_state(dest_obj);
+    sm = *octx.get_state(obj);
+    sm.state.obj = dest_obj;
+  }
+
+  // the head write checks the id tag read only for an unversioned or null
+  // head. check it for a named version too, so that the write doesn't
+  // recreate a version deleted meanwhile, or overwrite one written since
+  // (rewritten, transitioned, or its tags or acl changed). a legacy head
+  // without an id tag gets a fake one, which isn't checked
+  bufferlist id_tag;
+  if (!dest_obj.key.instance.empty()) {
+    const RGWObjState& s = octx.get_state(obj)->state;
+    if (s.obj_tag.length() > 0 && !s.fake_tag) {
+      id_tag = s.obj_tag;
+    }
+  }
+
+  // rewrite in the object's own storage class (e.g. one it was transitioned
+  // to), not the bucket's default. an object without one keeps the default
+  // rule's class. a legacy bucket has no placement rule of its own, and uses
+  // the zonegroup's default
+  std::string storage_class;
+  if (auto i = attrset.find(RGW_ATTR_STORAGE_CLASS); i != attrset.end()) {
+    storage_class = i->second.to_str();
+  }
+  const rgw_placement_rule& default_rule =
+      dest_bucket_info.placement_rule.name.empty()
+          ? svc.zone->get_zonegroup().default_placement
+          : dest_bucket_info.placement_rule;
+  const rgw_placement_rule placement_rule{default_rule, storage_class};
+  // a storage class that isn't in the zone's placement (e.g. synced from a
+  // zone that has it) has no pool: its data would go to the standard pool,
+  // labeled with the class
+  if (!svc.zone->get_zone_params().valid_placement(placement_rule)) {
+    return skip("its storage class " + placement_rule.get_storage_class() +
+                    " isn't in the zone's placement " + placement_rule.name,
+                -EINVAL);
+  }
 
   attrset.erase(RGW_ATTR_ID_TAG);
   attrset.erase(RGW_ATTR_TAIL_TAG);
   attrset.erase(RGW_ATTR_STORAGE_CLASS);
   attrset.erase(RGW_ATTR_SHARE_MANIFEST);
   attrset.erase(RGW_ATTR_BLAKE3);
+  // a null version's head is also the olh. keep its current olh attrs
+  for (auto i = attrset.lower_bound(RGW_ATTR_OLH_PREFIX);
+       i != attrset.end() && i->first.starts_with(RGW_ATTR_OLH_PREFIX);) {
+    i = attrset.erase(i);
+  }
 
   ACLOwner owner;
   if (auto i = attrset.find(RGW_ATTR_ACL); i != attrset.end()) {
     (void) decode_policy(dpp, i->second, &owner);
   }
 
-  return copy_obj_data(octx, owner, dest_bucket_info,
-                       dest_bucket_info.placement_rule,
-                       read_op, obj_size - 1, obj, NULL, mtime,
-                       attrset, 0, real_time(), NULL, NULL, NULL, NULL, dpp, y);
+  // the head write updated the version's instance entry, but the bucket
+  // listings read its list entry. the refresh also clears the pending ops
+  // that link, demote and convert copied into the list entry from the
+  // instance entry, so it runs on a canceled write too, and whatever the
+  // cached bucket info says about versioning: it is a no-op for an entry
+  // that isn't a linked version. unlike in restore, a failed refresh isn't
+  // fatal: the head write is done and can't be undone, and only the listing
+  // metadata (e.g. the storage class) is stale, until the rewrite is run
+  // again
+  auto refresh = [&] {
+    if (!indexed) {
+      return;
+    }
+    int r = bucket_index_refresh_instance(dpp, dest_bucket_info, dest_obj, y);
+    if (r == -EOPNOTSUPP) {
+      ldpp_dout(dpp, 1) << "WARNING: " << func << ": bucket_refresh_instance "
+                        << "not supported by the OSD: the listings show the old "
+                        << "metadata (e.g. storage class) of " << obj.key
+                        << " until the OSDs are upgraded and it is rewritten "
+                        << "again" << dendl;
+    } else if (r < 0) {
+      ldpp_dout(dpp, 0) << "WARNING: " << func << ": failed to refresh the "
+                        << "listing entry of " << obj.key << ": "
+                        << cpp_strerror(-r) << dendl;
+    }
+  };
+
+  // no olh epoch: the version isn't relinked, which would make it current
+  // (epoch 0 is taken as now) or move it among the other versions. not
+  // logged: the rewrite keeps the data, mtime and storage class and only
+  // changes how this zone stores its copy, so the other zones have nothing
+  // to sync; each zone rewrites its own copy
+  bool canceled = false;
+  ret = copy_obj_data(octx, owner, dest_bucket_info, placement_rule, read_op,
+                      obj_size - 1, dest_obj, NULL, mtime, attrset,
+                      std::nullopt, real_time(), NULL, NULL, NULL, NULL, dpp, y,
+                      0, false /* log_op */, &canceled,
+                      id_tag.length() ? &id_tag : nullptr);
+  if (ret < 0) {
+    return ret;
+  }
+  if (canceled) {
+    ldpp_dout(dpp, 0) << "ERROR: " << __func__ << ": " << obj.key
+                      << " was modified while being rewritten" << dendl;
+    refresh();
+    return -ECANCELED;
+  }
+
+  refresh();
+  return 0;
 }
 
 
@@ -5691,7 +5868,7 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
 	       real_time *mtime,
 	       real_time set_mtime,
                rgw::sal::Attrs& attrs,
-               uint64_t olh_epoch,
+               std::optional<uint64_t> olh_epoch,
 	       real_time delete_at,
                string *petag,
                const char *dest_if_match,
@@ -5701,7 +5878,8 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                optional_yield y,
                uint64_t src_accounted_size,
                bool log_op,
-               bool *pcanceled)
+               bool *pcanceled,
+               const bufferlist *id_tag_guard)
 {
   string tag;
   append_rand_alpha(cct, tag, tag, 32);
@@ -5712,6 +5890,7 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
   AtomicObjectProcessor aoproc(aio.get(), this, dest_bucket_info,
                                &dest_placement, owner,
                                obj_ctx, dest_obj, olh_epoch, tag, dpp, y, no_trace);
+  aoproc.set_id_tag_guard(id_tag_guard);
 
   DataProcessorFilter aoproc_filter(&aoproc);
   RGWGetObj_Filter *filter = &aoproc_filter;

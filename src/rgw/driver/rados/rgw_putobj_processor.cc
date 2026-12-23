@@ -407,6 +407,7 @@ int AtomicObjectProcessor::complete(
   obj_op.meta.ptag = &unique_tag; /* use req_id as operation tag */
   obj_op.meta.if_match = if_match;
   obj_op.meta.if_nomatch = if_nomatch;
+  obj_op.meta.id_tag_guard = id_tag_guard;
   obj_op.meta.mtime = mtime;
   obj_op.meta.set_mtime = set_mtime;
   obj_op.meta.owner = owner;
