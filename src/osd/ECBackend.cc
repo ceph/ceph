@@ -881,7 +881,7 @@ void ECBackend::handle_sub_read_reply(
 
           rop.debug_log.emplace_back(ECUtil::REQUEST_MISSING, op.from);
           int r = read_pipeline.send_all_remaining_reads(oid, rop);
-          if (r == 0 && !rop.do_redundant_reads) {
+          if (r == 0) {
             // We found that new reads are required to do a decode.
             need_resend = true;
             continue;

@@ -1810,6 +1810,60 @@ TEST(ECCommon, get_min_avail_to_read_shards_zones_error_shards) {
     << "Error shard should not be in read request";
 }
 
+// A backfill target that has the object is only asked once a shard failed. It
+// can then make up for one error more than the parity shards can.
+TEST(ECCommon, get_min_avail_to_read_shards_retry_on_backfill_target) {
+  const uint64_t align_size = EC_ALIGN_SIZE;
+  const uint64_t swidth = 64*align_size;
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+  const uint64_t object_size = swidth * 1024;
+
+  ECUtil::stripe_info_t s(k, m, swidth, vector<shard_id_t>(0));
+  ECListenerStub listenerStub;
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode());
+  ECCommon::ReadPipeline pipeline(g_ceph_context, ec_impl, s, &listenerStub);
+
+  for (unsigned int i = 0; i < k + m; i++) {
+    listenerStub.acting_shards.insert(pg_shard_t(i, shard_id_t(i)));
+  }
+  const shard_id_t bad(1);
+  const pg_shard_t target(9, bad);
+  listenerStub.backfill_shards.insert(target);
+
+  hobject_t hoid;
+  ECUtil::shard_extent_set_t to_read_list(s.get_k_plus_m());
+  for (shard_id_t i; i < k; ++i) {
+    to_read_list[i].insert(0, align_size);
+  }
+  auto new_request = [&] {
+    return ECCommon::read_request_t(
+      to_read_list, ECCommon::WantAttrs::No, ECCommon::WantOmapHeader::No,
+      ECCommon::WantOmapKeys::No, "", 0, object_size);
+  };
+
+  auto first = new_request();
+  ASSERT_EQ(0, pipeline.get_min_avail_to_read_shards(
+                 hoid, false, false, first));
+  ASSERT_TRUE(first.shard_reads.contains(bad));
+  EXPECT_EQ(pg_shard_t(1, bad), first.shard_reads.at(bad).pg_shard);
+
+  std::set<pg_shard_t> error_shards{pg_shard_t(1, bad)};
+  for (unsigned int i = k; i < k + m; i++) {
+    error_shards.emplace(i, shard_id_t(i));
+  }
+  auto retry = new_request();
+  ASSERT_EQ(0, pipeline.get_min_avail_to_read_shards(
+                 hoid, false, false, retry, error_shards));
+  ASSERT_TRUE(retry.shard_reads.contains(bad));
+  EXPECT_EQ(target, retry.shard_reads.at(bad).pg_shard);
+
+  error_shards.insert(target);
+  auto last = new_request();
+  EXPECT_NE(0, pipeline.get_min_avail_to_read_shards(
+                 hoid, false, false, last, error_shards));
+}
+
 TEST(ECCommon, get_min_avail_to_read_shards_zones_three_zones) {
   // Test with 3 zones
   const uint64_t align_size = EC_ALIGN_SIZE;
