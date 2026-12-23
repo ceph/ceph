@@ -404,6 +404,509 @@ function TEST_ec_direct_read_eio() {
     delete_erasure_coded_pool $poolname
 }
 
+function interval() {
+    timeout 60 ceph --format json pg $1 query | jq '.info.history.same_interval_since'
+}
+
+# Without this the next partial write finds what it needs in the cache of the
+# primary, as the object was just written.
+function new_interval() {
+    local pg=$1
+    local before=$(interval $pg)
+    ceph pg repeer $pg || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        [ "$(interval $pg)" -gt "$before" ] && break
+        sleep 1
+    done
+    [ $i -lt 60 ] || return 1
+    wait_for_clean || return 1
+}
+
+# clones <pool> <object>: how many clones the object has
+function clones() {
+    timeout 60 rados -p $1 listsnaps $2 --format json |
+        jq '[.clones[] | select(.id != "head")] | length'
+}
+
+# expect_eio <dir> <what> <command>...
+function expect_eio() {
+    local dir=$1
+    local what=$2
+    shift 2
+    timeout 60 "$@" 2> $dir/err
+    local rc=$?
+    cat $dir/err
+    if [ $rc = 124 ]; then
+        echo "WRONG $what: no reply after 60 seconds"
+        return 1
+    elif [ $rc = 0 ]; then
+        echo "WRONG $what: no error, but too few shards can be read"
+        return 1
+    elif ! grep -q '(5) Input/output error' $dir/err; then
+        echo "WRONG $what: the error is not EIO"
+        return 1
+    fi
+}
+
+# how many requests the OSDs got again after they had failed or were done
+function answered_again() {
+    cat $1/osd.*.log | grep -c 'do_op_impl dup client'
+}
+
+# fail_sockets <osd> <n>: the OSD loses a connection with every nth thing that it
+# sends or receives, on average. 0 is never.
+function fail_sockets() {
+    CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.$1) \
+        config set ms_inject_socket_failures $2
+}
+
+# One PG with k=2 and m=1. The first 16 KiB of an object are on shard 0, the
+# next on shard 1.
+function create_optimized_pool() {
+    local poolname=$1
+
+    ceph osd erasure-code-profile set myprofile \
+        plugin=jerasure k=2 m=1 stripe_unit=16K \
+        crush-failure-domain=osd || return 1
+    create_pool $poolname 1 1 erasure myprofile || return 1
+    ceph osd pool set $poolname allow_ec_overwrites true || return 1
+    ceph osd pool set $poolname allow_ec_optimizations true || return 1
+    ceph osd pool set $poolname min_size 2 || return 1
+    wait_for_clean || return 1
+}
+
+# A partial write has to read first, to update the parity. If too many shards
+# cannot be read, the client must get EIO, and the PG must go on working.
+function TEST_ec_partial_write_eio() {
+    local dir=$1
+    # connections that fail again and again are tried again soon
+    local CEPH_ARGS="$CEPH_ARGS --ms-max-backoff=1 "
+    setup_osds 3 || return 1
+
+    local poolname=pool-jerasure
+    create_optimized_pool $poolname || return 1
+
+    local name
+    for name in good one_bad bad1 bad2; do
+        dd if=/dev/urandom of=$dir/$name.in bs=1024 count=64 2>/dev/null
+        rados --pool $poolname put $name $dir/$name.in || return 1
+    done
+    # The new data is on shard 0. The parity needs shard 1 as well, or the old
+    # data of shard 0 and the old parity.
+    dd if=/dev/urandom of=$dir/patch bs=4096 count=1 2>/dev/null
+    for name in good one_bad; do
+        cp $dir/$name.in $dir/$name.new
+        dd if=$dir/patch of=$dir/$name.new bs=4096 seek=1 conv=notrunc 2>/dev/null
+    done
+    inject_eio ec data $poolname one_bad $dir 1 || return 1
+    for name in bad1 bad2; do
+        inject_eio ec data $poolname $name $dir 1 || return 1
+        inject_eio ec data $poolname $name $dir 2 || return 1
+    done
+    new_interval $(get_pg $poolname good) || return 1
+
+    for name in bad1 bad2 bad1; do
+        expect_eio $dir "$name, partial write" \
+            rados --pool $poolname put $name $dir/patch --offset 4096 || return 1
+    done
+
+    # the other objects, and one with a single bad shard
+    for name in good one_bad; do
+        timeout 60 rados --pool $poolname \
+            put $name $dir/patch --offset 4096 || return 1
+        rados --pool $poolname get $name $dir/COPY || return 1
+        cmp $dir/$name.new $dir/COPY || return 1
+    done
+
+    # A request with a class method runs in a coroutine.
+    cat > $dir/call.py <<'EOF'
+import sys
+import rados
+
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env('CEPH_ARGS')
+cluster.connect()
+ioctx = cluster.open_ioctx(sys.argv[1])
+with rados.WriteOpCtx() as op:
+    op.execute('hello', 'write_return_data', b'')
+    op.write(b'x' * 4096, 4096)
+    # that is for an error of the write itself, not of the request
+    op.set_flags(rados.LIBRADOS_OP_FLAG_FAILOK)
+    try:
+        ioctx.operate_write_op(op, sys.argv[2])
+    except rados.Error as e:
+        sys.exit('(5) Input/output error' if e.errno == 5 else repr(e))
+EOF
+    expect_eio $dir "bad1, class method and partial write" \
+        python3 $dir/call.py $poolname bad1 || return 1
+    timeout 60 python3 $dir/call.py $poolname good || return 1
+
+    # The primary loses a connection now and then, and some replies with it.
+    # The client sends these requests again, and they must fail again.
+    local primary=$(get_primary $poolname bad1)
+    local before=$(answered_again $dir)
+    local i
+    fail_sockets $primary 20 || return 1
+    for ((i = 0; i < 200; i++)); do
+        expect_eio $dir "bad1, partial write with a bad connection" \
+            rados --pool $poolname put bad1 $dir/patch --offset 4096 || return 1
+        [ $(answered_again $dir) -gt $before ] && break
+    done
+    fail_sockets $primary 0 || return 1
+    if [ $i = 200 ]; then
+        echo "SETUP FAILED: the client sent no request again"
+        return 1
+    fi
+
+    # A write that fails must not leave the clone that it would have made.
+    ceph osd pool mksnap $poolname snap1 || return 1
+    expect_eio $dir "bad2, partial write after a snapshot" \
+        rados --pool $poolname put bad2 $dir/patch --offset 4096 || return 1
+    test "$(clones $poolname bad2)" = 0 || return 1
+
+    # A write of the whole object does not read.
+    for name in bad1 bad2; do
+        timeout 60 rados --pool $poolname put $name $dir/good.in || return 1
+        test "$(clones $poolname $name)" = 1 || return 1
+    done
+
+    # The first error stops the PG for a moment, the others do not.
+    test $(cat $dir/osd.*.log |
+        grep -c 'read_failed needs a new interval') = 1 || return 1
+
+    delete_erasure_coded_pool $poolname
+}
+
+# wait_for_line <number> <log> <pattern>: until there are more than that
+function wait_for_line() {
+    local i
+    for ((i = 0; i < 60; i++)); do
+        [ $(grep -c "$3" $2) -gt $1 ] && return 0
+        sleep 1
+    done
+    echo "SETUP FAILED: no line in $2: $3"
+    return 1
+}
+
+# start_held_write <pattern> <command>...: a partial write of myobject that
+# cannot go on, as it has to read from $stopped_osd. When it waits, the primary
+# has a line with the pattern in its log. Sets $client.
+function start_held_write() {
+    local pattern=$1
+    shift
+    local before=$(grep -c "$pattern" $log)
+    kill -STOP $(cat $dir/osd.$stopped_osd.pid) || return 1
+    "$@" &
+    client=$!
+    wait_for_line $before $log "$pattern" || return 1
+}
+
+# finish_held_write <file>: the write works, and the object is like the file
+function finish_held_write() {
+    kill -CONT $(cat $dir/osd.$stopped_osd.pid) || return 1
+    if ! wait $client; then
+        echo "WRONG myobject: the write failed"
+        return 1
+    fi
+    wait_for_clean || return 1
+    timeout 60 rados --pool $poolname get myobject $dir/COPY || return 1
+    if ! cmp $1 $dir/COPY; then
+        echo "WRONG myobject: wrong data"
+        return 1
+    fi
+}
+
+# A new interval executes a write again that no OSD has logged yet. Here its
+# read waits for an OSD that is stopped. The output of a class method must not
+# come twice then.
+function TEST_ec_class_method_executed_again() {
+    local dir=$1
+    local ORIG_ARGS=$CEPH_ARGS
+    CEPH_ARGS+=' --osd_class_load_list=* --osd_class_default_list=* '
+    setup_osds 3 || return 1
+    CEPH_ARGS=$ORIG_ARGS
+
+    local poolname=pool-jerasure
+    create_optimized_pool $poolname || return 1
+    local pg=$(get_pg $poolname myobject)
+    local -a acting=($(get_osds $poolname myobject))
+    local log=$dir/osd.${acting[0]}.log
+    local stopped_osd=${acting[1]}
+    local client
+
+    dd if=/dev/urandom of=$dir/data bs=1024 count=64 2>/dev/null
+    tr '\0' x < /dev/zero | dd of=$dir/xs bs=4096 count=1 iflag=fullblock 2>/dev/null
+    rados --pool $poolname put myobject $dir/data || return 1
+    new_interval $pg || return 1
+    # a stopped OSD misses its heartbeats
+    ceph osd set nodown || return 1
+
+    start_held_write 'issue_repop .*:::myobject:head' timeout 200 python3 \
+        $CEPH_ROOT/qa/standalone/erasure-code/returnvec.py \
+        $poolname myobject 8192 > $dir/answer || return 1
+    ceph pg repeer $pg || return 1
+    sleep 5
+    dd if=$dir/xs of=$dir/data bs=4096 seek=2 conv=notrunc 2>/dev/null
+    finish_held_write $dir/data || return 1
+    cat $dir/answer
+    if [ "$(cat $dir/answer)" != "0 0 answer" ]; then
+        echo "WRONG myobject: not the output of one call"
+        return 1
+    fi
+
+    ceph osd unset nodown || return 1
+    delete_erasure_coded_pool $poolname
+}
+
+# After a read error, a partial write first checks if it can read what it
+# needs. That can take long, and the PG does other things meanwhile.
+function TEST_ec_partial_write_check_waits() {
+    local dir=$1
+    local ORIG_ARGS=$CEPH_ARGS
+    CEPH_ARGS+=' --osd_class_load_list=* --osd_class_default_list=* '
+    CEPH_ARGS+=' --osd_client_watch_timeout=10 --osd_scrub_max_preemptions=0 '
+    # A stopped OSD does not renew the read lease, and reads need it.
+    CEPH_ARGS+=' --osd_pool_default_read_lease_ratio=10 '
+    setup_osds 3 || return 1
+    CEPH_ARGS=$ORIG_ARGS
+
+    local poolname=pool-jerasure
+    create_optimized_pool $poolname || return 1
+    local pg=$(get_pg $poolname myobject)
+    local -a acting=($(get_osds $poolname myobject))
+    local log=$dir/osd.${acting[0]}.log
+    local stopped_osd=${acting[1]}
+    local waits='check_reads .*:::myobject:head'
+    local client
+
+    dd if=/dev/urandom of=$dir/data bs=1024 count=64 2>/dev/null
+    dd if=/dev/urandom of=$dir/patch bs=4096 count=1 2>/dev/null
+    tr '\0' x < /dev/zero | dd of=$dir/xs bs=4096 count=1 iflag=fullblock 2>/dev/null
+    local name
+    for name in myobject bad; do
+        rados --pool $poolname put $name $dir/data || return 1
+    done
+    inject_eio ec data $poolname bad $dir 1 || return 1
+    inject_eio ec data $poolname bad $dir 2 || return 1
+    new_interval $pg || return 1
+    expect_eio $dir "bad, partial write" \
+        rados --pool $poolname put bad $dir/patch --offset 4096 || return 1
+    # The class method works, but not the write that it makes.
+    timeout 60 python3 $CEPH_ROOT/qa/standalone/erasure-code/returnvec.py \
+        $poolname bad 8192 > $dir/answer
+    cat $dir/answer
+    if ! grep -q '^-5 ' $dir/answer; then
+        echo "WRONG bad: a class method with a write did not fail with EIO"
+        return 1
+    elif grep -q answer $dir/answer; then
+        echo "WRONG bad: the output of the class method came with the error"
+        return 1
+    fi
+    # a scrub would find its errors
+    rados --pool $poolname rm bad || return 1
+    # a stopped OSD misses its heartbeats
+    ceph osd set nodown || return 1
+
+    # an interval change: the write starts again
+    start_held_write "$waits" timeout 200 \
+        rados --pool $poolname put myobject $dir/patch --offset 4096 || return 1
+    ceph pg repeer $pg || return 1
+    sleep 5
+    dd if=$dir/patch of=$dir/data bs=4096 seek=1 conv=notrunc 2>/dev/null
+    finish_held_write $dir/data || return 1
+
+    # The same with a class method. Its output must not come twice.
+    start_held_write "$waits" timeout 200 python3 \
+        $CEPH_ROOT/qa/standalone/erasure-code/returnvec.py \
+        $poolname myobject 8192 > $dir/answer || return 1
+    ceph pg repeer $pg || return 1
+    sleep 5
+    dd if=$dir/xs of=$dir/data bs=4096 seek=2 conv=notrunc 2>/dev/null
+    finish_held_write $dir/data || return 1
+    cat $dir/answer
+    if [ "$(cat $dir/answer)" != "0 0 answer" ]; then
+        echo "WRONG myobject: not the output of one call"
+        return 1
+    fi
+
+    # A scrub: the write starts again after it.
+    start_held_write "$waits" timeout 200 \
+        rados --pool $poolname put myobject $dir/patch --offset 12288 || return 1
+    local stamp=$(get_last_scrub_stamp $pg last_deep_scrub_stamp)
+    local before=$(grep -c '_request_scrub_map scrubmap from' $log)
+    ceph pg deep-scrub $pg || return 1
+    wait_for_line $before $log '_request_scrub_map scrubmap from' || return 1
+    dd if=$dir/patch of=$dir/data bs=4096 seek=3 conv=notrunc 2>/dev/null
+    finish_held_write $dir/data || return 1
+    wait_for_scrub $pg "$stamp" last_deep_scrub_stamp || return 1
+    if ceph pg ls-by-pool $poolname | grep inconsistent; then
+        echo "WRONG myobject: the scrub found an error"
+        return 1
+    fi
+    if ! grep 'execute_ctx: waiting for scrub' $log; then
+        echo "SETUP FAILED: the scrub did not block the write"
+        return 1
+    fi
+
+    # A watch that times out: the write must not bring the watcher back.
+    mkfifo $dir/stdin || return 1
+    rados --pool $poolname watch myobject <> $dir/stdin &
+    local watcher=$!
+    local i
+    for ((i = 0; i < 60; i++)); do
+        rados --pool $poolname listwatchers myobject | grep watcher= && break
+        sleep 1
+    done
+    [ $i -lt 60 ] || return 1
+    before=$(grep -c 'handle_watch_timeout watcher' $log)
+    kill -KILL $watcher || return 1
+    start_held_write "$waits" timeout 200 \
+        rados --pool $poolname put myobject $dir/patch --offset 0 || return 1
+    test $(grep -c 'handle_watch_timeout watcher' $log) = $before || return 1
+    wait_for_line $before $log 'handle_watch_timeout watcher' || return 1
+    dd if=$dir/patch of=$dir/data bs=4096 conv=notrunc 2>/dev/null
+    finish_held_write $dir/data || return 1
+    if rados --pool $poolname listwatchers myobject | grep watcher=; then
+        echo "WRONG myobject: the watcher is back"
+        return 1
+    fi
+
+    # A snapshot: the write makes a clone for it, with the old data.
+    cp $dir/data $dir/before
+    start_held_write "$waits" timeout 200 \
+        rados --pool $poolname put myobject $dir/patch --offset 8192 || return 1
+    ceph osd pool mksnap $poolname snap1 || return 1
+    # the primary has the map with the snapshot when it answers this
+    timeout 60 rados --pool $poolname ls || return 1
+    dd if=$dir/patch of=$dir/data bs=4096 seek=2 conv=notrunc 2>/dev/null
+    finish_held_write $dir/data || return 1
+    if [ "$(clones $poolname myobject)" != 1 ]; then
+        echo "WRONG myobject: no clone for the snapshot"
+        return 1
+    fi
+    rados --pool $poolname get myobject $dir/COPY -s snap1 || return 1
+    if ! cmp $dir/before $dir/COPY; then
+        echo "WRONG myobject: wrong data in the snapshot"
+        return 1
+    fi
+
+    # A repair that finds a bad copy: the write starts again after the
+    # recovery. The bad copy is on the stopped OSD, which has to answer the
+    # scrub. Its read error sends the write to the other OSD, which has
+    # answered the scrub already and is stopped now.
+    local other_osd=${acting[2]}
+    local scrubbed="map_from_replica rep_scrubmap(.* from shard $other_osd("
+    local repairs='repair_object .*:::myobject:head'
+    inject_eio ec data $poolname myobject $dir 1 || return 1
+    start_held_write "$waits" timeout 200 \
+        rados --pool $poolname put myobject $dir/xs --offset 4096 || return 1
+    before=$(grep -c "$scrubbed" $log)
+    ceph pg repair $pg || return 1
+    wait_for_line $before $log "$scrubbed" || return 1
+    kill -STOP $(cat $dir/osd.$other_osd.pid) || return 1
+    kill -CONT $(cat $dir/osd.$stopped_osd.pid) || return 1
+    wait_for_line 0 $log "$repairs" || return 1
+    stopped_osd=$other_osd
+    dd if=$dir/xs of=$dir/data bs=4096 seek=1 conv=notrunc 2>/dev/null
+    finish_held_write $dir/data || return 1
+    if ! sed -n "/$repairs/,\$p" $log |
+            grep -E '(issue_repop|finish_recovery_op) .*:::myobject:head' |
+            head -n 1 | grep finish_recovery_op; then
+        echo "WRONG myobject: the write did not wait for the recovery"
+        return 1
+    fi
+
+    ceph osd unset nodown || return 1
+    delete_erasure_coded_pool $poolname
+}
+
+# While a shard is backfilled, there are two copies of it for the objects that
+# are done. If the old one cannot be read, the new one is good enough.
+function TEST_ec_read_error_during_backfill() {
+    local dir=$1
+    local ORIG_ARGS=$CEPH_ARGS
+    # A log that is shorter than the number of objects: otherwise the new OSD is
+    # recovered from the log, without a backfill.
+    CEPH_ARGS+=' --osd_min_pg_log_entries=5 --osd_max_pg_log_entries=10 '
+    CEPH_ARGS+=' --osd_pg_log_trim_min=1 '
+    # one object at a time, slowly. mclock would ignore this.
+    CEPH_ARGS+=' --osd_op_queue=wpq --osd_recovery_sleep=1 '
+    CEPH_ARGS+=' --osd_recovery_max_active=1 --osd_recovery_max_single_start=1 '
+    setup_osds 4 || return 1
+    CEPH_ARGS=$ORIG_ARGS
+
+    local poolname=pool-jerasure
+    create_optimized_pool $poolname || return 1
+    local pg=$(get_pg $poolname obj1)
+    ceph balancer off || return 1
+    ceph osd pg-upmap $pg 0 1 2 || return 1
+    sleep 2
+    wait_for_clean || return 1
+    test "$(get_osds $poolname obj1)" = "0 1 2" || return 1
+
+    dd if=/dev/urandom of=$dir/data bs=1024 count=64 2>/dev/null
+    dd if=/dev/urandom of=$dir/patch bs=4096 count=1 2>/dev/null
+    local i
+    for ((i = 1; i <= 60; i++)); do
+        rados --pool $poolname put obj$i $dir/data || return 1
+    done
+    # the order of the backfill
+    local name=$(rados --pool $poolname ls | head -n 1)
+
+    ceph osd pg-upmap $pg 0 3 2 || return 1
+    # Wait until it is past the first object, and keep it there. An OSD that has
+    # nothing of the PG is at MAX until the primary knows what it has to backfill.
+    local done_to
+    for ((i = 0; i < 300; i++)); do
+        done_to=$(timeout 60 ceph --format json pg $pg query |
+            jq -r '.peer_info[] | select(.peer == "3(1)") | .last_backfill')
+        case "$done_to" in
+            ''|MIN|MAX|*:::$name:*) ;;
+            *) break ;;
+        esac
+        sleep 0.2
+    done
+    ceph osd set nobackfill || return 1
+    echo "backfilled up to $done_to, the first object is $name"
+    if [ $i -ge 300 ]; then
+        echo "SETUP FAILED: missed the backfill"
+        return 1
+    fi
+    test "$(get_osds $poolname $name)" = "0 1 2" || return 1
+
+    inject_eio ec data $poolname $name $dir 1 || return 1
+    inject_eio ec data $poolname $name $dir 2 || return 1
+    if ! timeout 60 rados --pool $poolname \
+            put $name $dir/patch --offset 4096; then
+        echo "WRONG $name: the partial write failed"
+        return 1
+    fi
+    dd if=$dir/patch of=$dir/data bs=4096 seek=1 conv=notrunc 2>/dev/null
+    local fast_read
+    for fast_read in 0 1; do
+        ceph osd pool set $poolname fast_read $fast_read || return 1
+        sleep 2
+        if ! timeout 60 rados --pool $poolname get $name $dir/COPY; then
+            echo "WRONG $name: the read failed with fast_read $fast_read"
+            return 1
+        fi
+        cmp $dir/data $dir/COPY || return 1
+    done
+    if [ "$(get_osds $poolname $name)" != "0 1 2" ] ||
+            ! grep -m 1 "Error -5 reading .*:::$name:head" $dir/osd.1.log; then
+        echo "SETUP FAILED: nothing had to be read from the backfill target"
+        return 1
+    fi
+    if cat $dir/osd.*.log | grep 'read_failed needs a new interval'; then
+        echo "WRONG $name: the write cost a new interval"
+        return 1
+    fi
+
+    ceph osd unset nobackfill || return 1
+    delete_erasure_coded_pool $poolname
+}
+
 # Test recovery the object attr read error
 function TEST_ec_object_attr_read_error() {
     local dir=$1
