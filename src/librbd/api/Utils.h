@@ -34,9 +34,6 @@ librados::snap_t get_group_snap_id(
 // Remove acknowledged group mirror dependencies before disable or removal.
 int cleanup_group_snapshot_dependencies(ImageCtx *ictx);
 
-int group_snap_remove(librados::IoCtx& group_ioctx, const std::string& group_id,
-                      const cls::rbd::GroupSnapshot& group_snap);
-
 } // namespace util
 } // namespace api
 } // namespace librbd
