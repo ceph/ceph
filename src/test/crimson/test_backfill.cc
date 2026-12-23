@@ -607,6 +607,32 @@ TEST(backfill, one_behind_one_empty_replica)
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
 }
 
+// Neither the primary nor the replica can read the object info of its copy.
+// That is no reason to take the copies for the same.
+TEST(backfill, one_object_damaged_everywhere)
+{
+  const auto reference_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+    { "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head", eversion_t{} },
+    { "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head", {10, 169} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    reference_store.objs
+  ).add_target(
+    reference_store.objs
+  ).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  // the only one
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::RequestDone>();
+  cluster_fixture.next_till_done();
+
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
 TEST(backfill, cancel_resume_middle_of_primaryscan)
 {
   const auto reference_store = FakeStore{ {
