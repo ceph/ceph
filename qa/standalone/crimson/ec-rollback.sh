@@ -236,14 +236,14 @@ function make_objects() {
     local name
     for name in $OBJECTS; do
         make_file $dir/$name.old 64
-        rados -p $POOL put $name $dir/$name.old || return 1
-        rados -p $POOL setxattr $name colour old || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name.old || return 1
+        timeout 120 rados -p $POOL setxattr $name colour old || return 1
     done
-    rados -p $POOL mksnap snap1 || return 1
+    timeout 120 rados -p $POOL mksnap snap1 || return 1
     # the write to "snapped" makes a clone; the others must not
     for name in full part append trunc remove attrs; do
         make_file $dir/$name.old 64
-        rados -p $POOL put $name $dir/$name.old || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name.old || return 1
     done
     make_file $dir/new.64 64
     make_file $dir/new.4 4
@@ -309,7 +309,7 @@ function make_kept_objects() {
     local name
     for name in $KEPT_OBJECTS; do
         make_file $dir/$name.new 64
-        rados -p $POOL put $name $dir/$name.new || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name.new || return 1
     done
     # what they have after the writes
     patch_file $dir/kept1.new $dir/new.4 8 || return 1
@@ -417,11 +417,11 @@ function rollback_test() {
     # the PG takes the same writes now
     local func
     for func in $WRITES; do
-        ($func $dir) || return 1
+        (export -f $func; timeout 120 bash -c "POOL=$POOL; $func $dir") || return 1
     done
-    rados -p $POOL get full $dir/full.out || return 1
+    timeout 120 rados -p $POOL get full $dir/full.out || return 1
     cmp $dir/new.64 $dir/full.out || return 1
-    rados -p $POOL get snapped $dir/snapped.out -s snap1 || return 1
+    timeout 120 rados -p $POOL get snapped $dir/snapped.out -s snap1 || return 1
     cmp $dir/snapped.old $dir/snapped.out || return 1
     no_osd_crashed $dir || return 1
     no_rollback_objects $dir $store || return 1
@@ -510,7 +510,7 @@ function rollforward_test() {
     ceph osd set noout || return 1
     local func
     for func in $WRITES; do
-        ($func $dir) || return 1
+        (export -f $func; timeout 120 bash -c "POOL=$POOL; $func $dir") || return 1
     done
     local id
     for id in $OSDS; do
@@ -529,11 +529,14 @@ function rollforward_test() {
     cp $dir/new.64 $dir/snapped.new
     local name
     for name in full part append trunc created snapped; do
-        rados -p $POOL get $name $dir/$name.out || return 1
+        timeout 120 rados -p $POOL get $name $dir/$name.out || return 1
         cmp $dir/$name.new $dir/$name.out || return 1
     done
-    [ "$(rados -p $POOL getxattr attrs colour)" = new ] || return 1
-    ! rados -p $POOL stat remove || return 1
+    [ "$(timeout 120 rados -p $POOL getxattr attrs colour)" = new ] || return 1
+    timeout 120 rados -p $POOL stat remove
+    case $? in
+        0|124) return 1;;
+    esac
     no_osd_crashed $dir || return 1
     no_rollback_objects $dir $store || return 1
 }
