@@ -451,6 +451,7 @@ ExtentPlacementManager::get_device_stats(
     }
 
     auto report_by_src = [seconds, has_cold_tier, &oss,
+                          main_backend_type = get_main_backend_type(),
                           &journal_stats,
                           &main_writer_stats,
                           &cold_writer_stats](transaction_type_t src) {
@@ -479,10 +480,14 @@ ExtentPlacementManager::get_device_stats(
             << tw_stats_printer_t{seconds, tw_stats};
       };
       report_tw_stats("inline", journal_stats);
-      report_tw_stats("oolmdat", main_writer_stats[0]);
-      report_tw_stats("ooldata", main_writer_stats[1]);
-      report_tw_stats("mainmdat", main_writer_stats[2]);
-      report_tw_stats("maindata", main_writer_stats[3]);
+      if (main_backend_type == backend_type_t::SEGMENTED) {
+        report_tw_stats("oolmdat", main_writer_stats[0]);
+        report_tw_stats("ooldata", main_writer_stats[1]);
+        report_tw_stats("mainmdat", main_writer_stats[2]);
+        report_tw_stats("maindata", main_writer_stats[3]);
+      } else { // RBM
+        report_tw_stats("ool", main_writer_stats[0]);
+      }
       if (has_cold_tier) {
         report_tw_stats("coldmdat", cold_writer_stats[0]);
         report_tw_stats("colddata", cold_writer_stats[1]);

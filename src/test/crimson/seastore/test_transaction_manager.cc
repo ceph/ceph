@@ -1214,6 +1214,22 @@ struct transaction_manager_test_t :
     });
   }
 
+  // The OSD reads and logs them periodically with crimson_osd_stat_interval
+  void test_device_stats() {
+    run_async([this] {
+      // large enough to go to the cold tier directly, if there is one
+      constexpr extent_len_t SIZE = 512 << 10;
+      auto addr = get_laddr_hint(0);
+      {
+	auto t = create_transaction();
+	alloc_extents(t, addr, SIZE);
+	submit_transaction(std::move(t));
+      }
+      EXPECT_GE(tm->get_device_stats(true, 1).total_bytes, SIZE);
+      EXPECT_EQ(tm->get_device_stats(true, 1).total_bytes, 0U);
+    });
+  }
+
   using remap_entry_t = TransactionManager::remap_entry_t;
   std::optional<LBAMapping> remap_pin(
     test_transaction_t &t,
@@ -2054,6 +2070,11 @@ TEST_P(tm_random_block_device_test_t, storage_full_failsafe_threshold)
       "osd_failsafe_full_ratio", "0.97").get();
     EXPECT_FALSE(tm->is_storage_full());
   });
+}
+
+TEST_P(tm_single_device_test_t, device_stats)
+{
+  test_device_stats();
 }
 
 TEST_P(tm_single_device_test_t, basic)
