@@ -1115,6 +1115,22 @@ protected:
   void on_invalidated() {
     this->reset_parent_tracker();
   }
+  // The same for trees whose nodes can be moved to another address: the
+  // parent then keeps the entry of a child that was retired, and it may have
+  // taken the pointer over from its own prior instance. Drop the pointer, so
+  // that the next lookup loads the child from where it is now. If the child
+  // was replaced or its entry was removed, the parent no longer points to it.
+  void on_invalidated_or_moved() {
+    if (this->is_parent_valid()) {
+      auto &me = down_cast();
+      auto parent = this->peek_parent_node();
+      btreenode_pos_t off = parent->lower_bound(me.get_begin()).get_offset();
+      if (off < parent->get_size() && parent->children[off] == &me) {
+	parent->children[off] = nullptr;
+      }
+    }
+    on_invalidated();
+  }
   void take_parent_from_prior() {
     _take_parent_from_prior();
   }

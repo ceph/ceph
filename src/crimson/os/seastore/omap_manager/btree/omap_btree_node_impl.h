@@ -128,7 +128,7 @@ struct OMapInnerNode
   }
 
   void lcn_on_invalidated(Transaction &t) final {
-    this->child_node_t::on_invalidated();
+    this->child_node_t::on_invalidated_or_moved();
   }
 
   void on_initial_write() final {
@@ -341,7 +341,7 @@ struct OMapLeafNode
   }
 
   void lcn_on_invalidated(Transaction &t) final {
-    this->child_node_t::on_invalidated();
+    this->child_node_t::on_invalidated_or_moved();
   }
 
   void prepare_commit(Transaction &t) final {
