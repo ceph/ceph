@@ -86,9 +86,13 @@ function check_objects() {
 
 # counts the clones: listsnaps lines that start with a clone id
 function count_clones() {
-    local i n=0
+    local i out n=0
     for i in $(seq 1 $OBJECTS); do
-        n=$((n + $(rados -p $POOL listsnaps obj$i | grep -c '^[0-9]')))
+        if ! out=$(timeout 60 rados -p $POOL listsnaps obj$i); then
+            echo "cannot list the clones of obj$i" >&2
+            return 1
+        fi
+        n=$((n + $(grep -c '^[0-9]' <<< "$out")))
     done
     echo $n
 }
@@ -96,7 +100,7 @@ function count_clones() {
 function check_clones() {
     local expected=$1
     local n
-    n=$(count_clones)
+    n=$(count_clones) || return 1
     if [ "$n" != $expected ]; then
         echo "the objects have $n clones, not $expected"
         return 1
@@ -109,7 +113,7 @@ function remove_snap() {
     local try n
     ceph osd pool rmsnap $POOL $snap || return 1
     for try in $(seq 1 60); do
-        n=$(count_clones)
+        n=$(count_clones) || return 1
         if [ "$n" = 0 ] && ! ceph pg ls-by-pool $POOL | grep -q snaptrim; then
             return 0
         fi
