@@ -27,16 +27,22 @@ void OSDOperationRegistry::do_stop()
   // on iterator's validity.
   constexpr auto historic_reg_index =
     static_cast<size_t>(OperationTypeCode::historic_client_request);
-  auto& historic_registry = get_registry<historic_reg_index>();
+  constexpr auto slow_historic_reg_index =
+    static_cast<size_t>(OperationTypeCode::historic_slow_client_request);
+  stopping = true;
   std::vector<ClientRequest::ICRef> to_ref_down;
-  std::transform(std::begin(historic_registry), std::end(historic_registry),
-		 std::back_inserter(to_ref_down),
-		 [] (const Operation& op) {
-		   return ClientRequest::ICRef{
-		     static_cast<const ClientRequest*>(&op),
-		     /* add_ref= */ false
-		   };
-		 });
+  for (const auto* historic_registry : {
+	 &get_registry<historic_reg_index>(),
+	 &get_registry<slow_historic_reg_index>()}) {
+    std::transform(std::begin(*historic_registry), std::end(*historic_registry),
+		   std::back_inserter(to_ref_down),
+		   [] (const Operation& op) {
+		     return ClientRequest::ICRef{
+		       static_cast<const ClientRequest*>(&op),
+		       /* add_ref= */ false
+		     };
+		   });
+  }
   // to_ref_down is going off
 }
 
@@ -53,6 +59,10 @@ static auto get_duration(const ClientRequest& client_request)
 void OSDOperationRegistry::put_historic(const ClientRequest& op)
 {
   using crimson::common::local_conf;
+  if (stopping) {
+    // stop() waits until no op is left, and nobody would remove this one
+    return;
+  }
   // unlink the op from the client request registry. this is a part of
   // the re-link procedure. finally it will be in historic/historic_slow registry.
   constexpr auto historic_reg_index =

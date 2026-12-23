@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# A crimson OSD that is primary for an EC PG which has taken writes must stop
-# cleanly on SIGTERM: https://tracker.ceph.com/issues/84446
+# A crimson OSD must stop cleanly on SIGTERM:
+#  - one that is primary for an EC PG which has taken writes, see
+#    https://tracker.ceph.com/issues/84446
+#  - one whose PG recovers objects
+#  - one that keeps a slow request in its history
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-shutdown.sh
 
@@ -55,6 +58,36 @@ function TEST_ec_primary_sigterm() {
         fi
     done
     return $result
+}
+
+function TEST_sigterm_after_slow_request() {
+    local dir=$1
+
+    run_mon $dir a --osd_pool_default_crimson=true \
+        --osd_pool_default_size=1 --mon_allow_pool_size_one=true || return 1
+    run_mgr $dir x || return 1
+    # each request takes 2 seconds, and is slow after one
+    run_store_osd $dir 0 --osd_op_complaint_time=1 \
+        --osd_debug_inject_dispatch_delay_probability=1 \
+        --osd_debug_inject_dispatch_delay_duration=2 || return 1
+    create_pool pool 1 1 replicated || return 1
+    wait_for_clean || return 1
+    echo data > $dir/data
+    timeout 60 rados -p pool put obj $dir/data || return 1
+    ceph tell osd.0 dump_historic_slow_ops > $dir/slow || return 1
+    if ! grep '"size": [1-9]' $dir/slow; then
+        echo "SETUP FAILED: the OSD had no slow request"
+        return 1
+    fi
+
+    if ! kill_daemon $dir/osd.0.pid TERM "1 1 2 3 5 5 10 10"; then
+        echo "WRONG osd.0 does not stop"
+        return 1
+    fi
+    if grep 'Stopping all shards' $dir/osd.0.log; then
+        echo "osd.0 did not stop cleanly"
+        return 1
+    fi
 }
 
 main ec-shutdown "$@"

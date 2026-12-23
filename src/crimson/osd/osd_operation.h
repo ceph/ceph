@@ -358,6 +358,8 @@ struct OSDOperationRegistry : OperationRegistryT<
 private:
   size_t num_recent_ops = 0;
   size_t num_slow_ops = 0;
+  /// set by do_stop(): there is no history from then on
+  bool stopping = false;
 };
 /**
  * Limit concurrent operations while reserving capacity for their dependencies.
