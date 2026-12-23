@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <iomanip> // for std::fixed, std::setfill, std::setprecision, std::setw
 #include <stack>
 #include <vector>
@@ -1736,12 +1737,11 @@ int PeerReplayer::SyncMechanism::remote_mkdir(const std::string &epath, const st
 #define IOVEC_SIZE (8 * 1024 * 1024) // buffer size for each iovec
 // copy the given blocks from the local file to the remote file
 int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string &epath,
-                                 int l_fd, int r_fd,
+                                 int l_fd, int r_fd, char *iobuf,
                                  uint64_t num_blocks, struct cblock *b) {
   dout(10) << ": dir_root=" << dir_root << ", epath=" << epath << ", num_blocks="
            << num_blocks << dendl;
   int r = 0;
-  void *ptr;
   struct iovec iov[NR_IOVECS];
 
   uint64_t bytes_read = 0;
@@ -1749,12 +1749,6 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
   sec_duration read_time{0};
   sec_duration write_time{0};
   uint64_t discovered_delta = 0;
-
-  ptr = malloc(NR_IOVECS * IOVEC_SIZE);
-  if (!ptr) {
-    derr << ": failed to allocate memory" << dendl;
-    return -ENOMEM;
-  }
 
   while (num_blocks > 0) {
     auto offset = b->offset;
@@ -1786,7 +1780,7 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
 
       dout(20) << ": num_buffers=" << num_buffers << dendl;
       for (int i = 0; i < num_buffers; ++i) {
-        iov[i].iov_base = (char *)ptr + IOVEC_SIZE*i;
+        iov[i].iov_base = iobuf + IOVEC_SIZE*i;
         if (cut_off < IOVEC_SIZE) {
           ceph_assert(i+1 == num_buffers);
           iov[i].iov_len = cut_off;
@@ -1841,7 +1835,6 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
   //io accounting for metrics
   add_io(dir_root, bytes_read, bytes_written, read_time.count(), write_time.count());
 
-  free(ptr);
   return r < 0 ? r : 0;
 }
 
@@ -1850,7 +1843,7 @@ int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string
 // opened here once and not for each batch.
 int PeerReplayer::sync_file_data(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
                                  const std::string &epath, const struct ceph_statx &stx,
-                                 bool sync_check, const FHandles &fh) {
+                                 bool sync_check, const FHandles &fh, char *iobuf) {
   dout(10) << ": dir_root=" << dir_root << ", epath=" << epath << dendl;
 
   inc_files_started(dir_root);
@@ -1871,8 +1864,8 @@ int PeerReplayer::sync_file_data(std::shared_ptr<SyncMechanism>& syncm, const st
   }
 
   int r = syncm->get_changed_blocks(epath, stx, sync_check,
-                                    [this, &dir_root, &epath, l_fd, r_fd](uint64_t num_blocks, struct cblock *b) {
-                                      int ret = copy_to_remote(dir_root, epath, l_fd, r_fd, num_blocks, b);
+                                    [this, &dir_root, &epath, l_fd, r_fd, iobuf](uint64_t num_blocks, struct cblock *b) {
+                                      int ret = copy_to_remote(dir_root, epath, l_fd, r_fd, iobuf, num_blocks, b);
                                       if (ret < 0) {
                                         derr << ": failed to copy path=" << epath << ": " << ret << dendl;
                                       }
@@ -1913,14 +1906,15 @@ int PeerReplayer::sync_file_data(std::shared_ptr<SyncMechanism>& syncm, const st
 
 int PeerReplayer::remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
                                  const std::string &epath, const struct ceph_statx &stx,
-                                 bool sync_check, const FHandles &fh, bool need_data_sync, bool need_attr_sync) {
+                                 bool sync_check, const FHandles &fh, bool need_data_sync, bool need_attr_sync,
+                                 char *iobuf) {
   dout(10) << ": dir_root=" << dir_root << ", epath=" << epath << ", need_data_sync=" << need_data_sync
            << ", need_attr_sync=" << need_attr_sync << dendl;
 
   int r;
   if (need_data_sync) {
     if (S_ISREG(stx.stx_mode)) {
-      r = sync_file_data(syncm, dir_root, epath, stx, sync_check, fh);
+      r = sync_file_data(syncm, dir_root, epath, stx, sync_check, fh, iobuf);
       if (r < 0) {
         return r;
       }
@@ -3628,6 +3622,10 @@ void PeerReplayer::notify_all_syncms_to_backoff() {
 void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
   dout(10) << ": snapshot datasync replayer=" << data_replayer << dendl;
 
+  // I/O buffer for the file copies of this thread. Allocating one for each
+  // file was an mmap and munmap of 64M even for the smallest file.
+  auto iobuf = std::make_unique_for_overwrite<char[]>(NR_IOVECS * IOVEC_SIZE);
+
   /* The m_stopping is made atomic and m_lock is no longer required for state
    * change or access. Hence data sync thread can get rid of waiting for is_stopping
    * using m_lock
@@ -3716,7 +3714,7 @@ void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
       if (need_data_sync || need_attr_sync) {
         r = remote_file_op(syncm, std::string(syncm->get_m_dir_root()),
                            entry.epath, entry.stx, entry.sync_check, fh,
-                           need_data_sync, need_attr_sync);
+                           need_data_sync, need_attr_sync, iobuf.get());
         if (r < 0) {
           dout(5) << ": remote_file_op failed, cannot proceed sync: " << cpp_strerror(r)
                   << " dir_root=" << syncm->get_m_dir_root() << " epath=" << entry.epath << dendl;
