@@ -100,6 +100,23 @@ target_link_libraries(
   crimson-common)
 avoid_asan_uar_slowdown(unittest-seastore)
 
+# Crimson's purged_snaps scrub (the counterpart of Classic's
+# SnapMapper::Scrubber), against an ephemeral SeaStore. osd_meta.cc is not in
+# a library: it is built into crimson-osd.
+add_executable(unittest-crimson-purged-snaps-store
+  test_purged_snaps_store.cc
+  ${PROJECT_SOURCE_DIR}/src/crimson/osd/osd_meta.cc
+  ../gtest_seastar.cc)
+add_ceph_unittest(unittest-crimson-purged-snaps-store
+  --memory 256M --smp 1)
+target_link_libraries(
+  unittest-crimson-purged-snaps-store
+  crimson::gtest
+  ${CMAKE_DL_LIBS}
+  crimson-seastore
+  crimson-common)
+avoid_asan_uar_slowdown(unittest-crimson-purged-snaps-store)
+
 add_executable(unittest-seastore-randomblock-manager
   test_randomblock_manager.cc)
 add_ceph_test(unittest-seastore-randomblock-manager
