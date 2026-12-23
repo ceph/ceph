@@ -169,7 +169,7 @@ function read_test() {
     for name in good data_1 both_data data_and_parity; do
         # 64 KiB: two whole stripes
         dd if=/dev/urandom of=$dir/$name.in bs=1024 count=64 2>/dev/null
-        rados -p $POOL put $name $dir/$name.in || return 1
+        timeout 120 rados -p $POOL put $name $dir/$name.in || return 1
         expect_data $dir $name $dir/$name.in || return 1
         # the last 4 KiB, which are on shard 1
         tail -c 4096 $dir/$name.in > $dir/$name.tail
@@ -239,7 +239,7 @@ function tmapup_test() {
     for name in good data_1; do
         dd if=/dev/urandom of=$dir/$name.in bs=1024 count=64 2>/dev/null
     done
-    rados -p $POOL put good $dir/good.in || return 1
+    timeout 120 rados -p $POOL put good $dir/good.in || return 1
     # two, so that rbd_directory is read once without an error
     for name in image1 image2; do
         if ! timeout 60 bash -c "$(declare -f create_image); POOL=$POOL; create_image $name"; then
