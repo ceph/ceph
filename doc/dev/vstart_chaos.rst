@@ -68,6 +68,10 @@ Environment
    Where runs write their output. Default: ``$CEPH_BUILD/chaos-runs``.
 ``CHAOS_SNAPS``
    Where ``-b`` puts snapshots. Default: ``$CEPH_BUILD/chaos-bins``.
+``CHAOS_BLOCK_SIZE``
+   Bytes in each OSD's block file. Default: 4 GiB. In a RAM filesystem the
+   files can end up fully allocated: eight OSDs then take about 37 GB at the
+   default and 21 GB at 2 GiB.
 
 ``env.sh`` also sets ``PATH``, ``LD_LIBRARY_PATH``, ``PYTHONPATH``,
 ``CEPH_CONF`` and ``CEPH_KEYRING``. To use the cluster from another shell::
