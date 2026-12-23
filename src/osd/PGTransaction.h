@@ -306,7 +306,7 @@ public:
     op.init_type = ObjectOperation::Init::Rename{source};
   }
 
-  /// Remove -- must not be called on rename target
+  /// Remove
   void remove(
     const hobject_t &hoid          ///< [in] obj to remove
     ) {
@@ -315,9 +315,20 @@ public:
       ceph_assert(!op.updated_snaps);
       op = ObjectOperation();
       op.delete_first = true;
+      return;
+    }
+    hobject_t temp;
+    const bool renamed = op.is_rename() && op.has_source(&temp);
+    if (op.delete_first) {
+      // the fresh object replaces one that is still in the store
+      op = ObjectOperation();
+      op.delete_first = true;
     } else {
-      ceph_assert(!op.is_rename());
       op_map.erase(hoid); // make it a noop if it's a fresh object
+    }
+    if (renamed) {
+      // nothing else removes the object that was to be renamed
+      op_map[temp].delete_first = true;
     }
   }
 

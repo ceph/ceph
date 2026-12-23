@@ -130,3 +130,61 @@ TEST(pgtransaction, clone_safe_create_traverse3)
       ++num;
     });
 }
+
+// create on an object that exists, then remove what was created
+TEST(pgtransaction, remove_replaced_object)
+{
+  hobject_t h;
+  PGTransaction t;
+  t.remove(h);
+  t.create(h);
+  t.remove(h);
+  ASSERT_EQ(t.op_map.size(), 1u);
+  ASSERT_TRUE(t.op_map.at(h).is_delete());
+}
+
+TEST(pgtransaction, remove_created_object)
+{
+  hobject_t h;
+  PGTransaction t;
+  t.create(h);
+  t.remove(h);
+  ASSERT_TRUE(t.empty());
+}
+
+// copy_from of a large object, and a delete in the same request
+TEST(pgtransaction, remove_renamed_object)
+{
+  hobject_t h(object_t("obj"), "", CEPH_NOSNAP, 1, 1, "");
+  const hobject_t temp = h.make_temp_hobject("temp");
+  bufferlist bl;
+  bl.append("data");
+
+  for (const bool exists : {false, true}) {
+    PGTransaction t;
+    if (exists) {
+      t.remove(h);
+    }
+    t.write(temp, 0, bl.length(), bl);
+    t.rename(h, temp);
+    t.remove(h);
+
+    ASSERT_EQ(t.op_map.size(), exists ? 2u : 1u);
+    ASSERT_TRUE(t.op_map.at(temp).is_delete());
+    ASSERT_TRUE(t.op_map.at(temp).buffer_updates.empty());
+    if (exists) {
+      ASSERT_TRUE(t.op_map.at(h).is_delete());
+    }
+    unsigned num = 0;
+    t.safe_create_traverse(
+      [&](const pair<const hobject_t, PGTransaction::ObjectOperation> &p) {
+        ASSERT_TRUE(p.second.is_delete());
+        ++num;
+      });
+    ASSERT_EQ(num, t.op_map.size());
+
+    // the object can be created once more
+    t.create(h);
+    ASSERT_EQ(t.op_map.at(h).deletes_first(), exists);
+  }
+}

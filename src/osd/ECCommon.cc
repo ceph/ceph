@@ -2134,8 +2134,16 @@ ECTransaction::WritePlan ECCommon::get_write_plan(
   t.safe_create_traverse(
     [&](std::pair<const hobject_t, PGTransaction::ObjectOperation> &i) {
       const auto &[oid, inner_op] = i;
-      auto &obc = obc_map.at(oid);
-      object_info_t oi = obc->obs.oi;
+      ObjectContextRef obc;
+      object_info_t oi(oid);
+      if (auto obc_iter = obc_map.find(oid); obc_iter != obc_map.end()) {
+        obc = obc_iter->second;
+        oi = obc->obs.oi;
+      } else {
+        // PGTransaction::remove() of an object that a temp object was renamed
+        // to removes the temp object, which has no obc here.
+        ceph_assert(oid.is_temp() && inner_op.is_delete());
+      }
       std::optional<object_info_t> soi;
 
       hobject_t source;
@@ -2155,7 +2163,10 @@ ECTransaction::WritePlan ECCommon::get_write_plan(
         old_object_size = rmw_pipeline.extent_cache.get_projected_size(oid);
         object_in_cache = true;
       } else {
-        std::optional<object_info_t> old_oi = get_object_info_from_obc(obc);
+        std::optional<object_info_t> old_oi;
+        if (obc) {
+          old_oi = get_object_info_from_obc(obc);
+        }
         if (old_oi && !inner_op.delete_first) {
           old_object_size = old_oi->size;
         }
