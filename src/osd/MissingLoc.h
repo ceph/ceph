@@ -334,6 +334,8 @@ class MissingLoc {
 	mliter->second.insert(i.first);
     }
     _inc_count(mliter->second);
+    // or check_recovery_sources() ignores it if one of them goes down
+    missing_loc_sources.insert(mliter->second.begin(), mliter->second.end());
   }
 
   const std::set<pg_shard_t> &get_locations(const hobject_t &hoid) const {

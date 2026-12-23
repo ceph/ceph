@@ -1647,6 +1647,43 @@ TEST_F(PeeringStateTest, MissingLocTracking) {
   EXPECT_FALSE(missing_loc.have_unfound());
 }
 
+// An object gets missing in an active PG, and the only good copy is on an OSD
+// outside of the acting set. The interval goes on when that OSD goes down, and
+// it must not be taken for a location of the object any more.
+TEST_F(PeeringStateTest, RebuiltMissingLocLosesDownOSD) {
+  struct : MissingLoc::MappingInfo {
+    std::set<pg_shard_t> upset{pg_shard_t(0), pg_shard_t(1)};
+    const std::set<pg_shard_t> &get_upset() const override { return upset; }
+    bool is_ec_pg() const override { return false; }
+    int get_pg_size() const override { return 2; }
+  } mapping;
+  NoDoutPrefix no_prefix(g_ceph_context, ceph_subsys_osd);
+  const spg_t pgid(pg_t(0, pool_id));
+  MissingLoc missing_loc(pgid, &mapping, &no_prefix, g_ceph_context);
+
+  const pg_shard_t self(0), replica(1), stray(3);
+  const eversion_t version(1, 1);
+  object_t oid("foo");
+  const hobject_t soid(oid, oid.name, 0, 1234, pool_id, "");
+  pg_info_t info(pgid);
+  info.last_update = version;
+  pg_missing_t missing;
+  missing.add(soid, version, eversion_t(), false);
+
+  missing_loc.rebuild(
+    soid, self, {self, replica}, info, missing,
+    {{replica, missing}, {stray, pg_missing_t()}},
+    {{replica, info}, {stray, info}});
+  ASSERT_EQ(missing_loc.get_locations(soid), std::set<pg_shard_t>{stray});
+
+  OSDMap::Incremental inc(osdmap->get_epoch() + 1);
+  inc.fsid = osdmap->get_fsid();
+  inc.pending_osd_state_set(stray.osd, CEPH_OSD_UP); // XORed
+  apply_incremental(inc);
+  missing_loc.check_recovery_sources(osdmap);
+  EXPECT_TRUE(missing_loc.get_locations(soid).empty());
+}
+
 TEST_F(PeeringStateTest, RecoverGot) {
   // Test marking object as recovered
   auto ps = create_peering_state(0, 0);
