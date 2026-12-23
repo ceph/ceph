@@ -272,6 +272,10 @@ EOF
     done
     # this is about the clones
     timeout 60 rados -p $POOL listsnaps obj || result=1
+    if grep '^ERROR .*OpsExecuter::do_list_snaps: ' $dir/osd.*.log; then
+        echo "WRONG listsnaps: the OSD logs it as an error"
+        result=1
+    fi
     return $result
 }
 

@@ -605,7 +605,7 @@ OpsExecuter::list_snaps_iertr::future<> OpsExecuter::do_list_snaps(
     resp.clones.push_back(std::move(ci));
   }
   resp.seq = ss.seq;
-  logger().error(
+  logger().debug(
     "OpsExecuter::do_list_snaps: {}, resp.clones.size(): {}",
     os.oi.soid,
     resp.clones.size());
