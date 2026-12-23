@@ -1272,10 +1272,15 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
       dout(20) << __func__ << " Sending empty transaction for shard " << pg_shard.shard << dendl;
     }
     op.pending_commits++;
-    const pg_stat_t &stats =
-        (should_send || !backfill_shards.contains(pg_shard))
-          ? get_info().stats
-          : get_parent()->get_shard_info().find(pg_shard)->second.stats;
+    // A shard that is not complete has stats of its own, which count only
+    // what it has
+    const pg_info_t &stats_from =
+        (backfill_shards.contains(pg_shard) &&
+         (!should_send ||
+          get_parent()->get_shard_info().at(pg_shard).is_incomplete()))
+          ? get_parent()->get_shard_info().at(pg_shard)
+          : get_info();
+    const pg_stat_t &stats = stats_from.stats;
 
     // transaction_copy, when present, is a private, single-use local (it is
     // never read again after this point in this iteration) and trans.at()

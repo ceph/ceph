@@ -973,10 +973,14 @@ bool ECCommonL::RMWPipeline::try_reads_to_commit()
       trans.find(i->shard);
     ceph_assert(iter != trans.end());
     bool should_send = get_parent()->should_send_op(*i, op->hoid);
-    const pg_stat_t &stats =
-      (should_send || !backfill_shards.count(*i)) ?
-      get_info().stats :
-      get_parent()->get_shard_info().find(*i)->second.stats;
+    // as in ECCommon::RMWPipeline::cache_ready()
+    const pg_info_t &stats_from =
+      (backfill_shards.count(*i) &&
+       (!should_send ||
+	get_parent()->get_shard_info().at(*i).is_incomplete())) ?
+      get_parent()->get_shard_info().at(*i) :
+      get_info();
+    const pg_stat_t &stats = stats_from.stats;
 
     ECSubWrite sop(
       get_parent()->whoami_shard(),

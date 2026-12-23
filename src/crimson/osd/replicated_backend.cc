@@ -97,7 +97,13 @@ MURef<MOSDRepOp> ReplicatedBackend::new_repop_msg(
   encode(log_entries, m->logbl);
   m->pg_trim_to = osd_op_p.pg_trim_to;
   m->pg_committed_to = osd_op_p.pg_committed_to;
-  m->pg_stats = pg.get_info().stats;
+  if (const auto& pinfo = pg.get_peering_state().get_peer_info(pg_shard);
+      pinfo.is_incomplete()) {
+    // stats of its own, which count only what it has
+    m->pg_stats = pinfo.stats;
+  } else {
+    m->pg_stats = pg.get_info().stats;
+  }
   m->new_temp_oid = osd_op_p.new_temp_oid;
   m->discard_temp_oid = osd_op_p.discard_temp_oid;
   return m;

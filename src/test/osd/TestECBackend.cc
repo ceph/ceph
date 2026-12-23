@@ -18,8 +18,10 @@
 #include <errno.h>
 #include <signal.h>
 #include "osd/ECCommon.h"
+#include "osd/ECCommonL.h"
 #include "osd/ECBackend.h"
 #include "osd/ECMsgTypes.h"
+#include "osd/OSDMap.h"
 #include "osd/osd_perf_counters.h"
 #include "messages/MOSDECSubOpWrite.h"
 #include "gtest/gtest.h"
@@ -72,6 +74,10 @@ public:
 
   ECListenerStub()
     : pg_log(NULL) {}
+
+  void set_osdmap(OSDMapRef osdmap) {
+    osd_map_ref = std::move(osdmap);
+  }
 
   const OSDMapRef &pgb_get_osdmap() const override {
     return osd_map_ref;
@@ -2885,6 +2891,150 @@ TEST(ECCommon, cache_ready_remote_zone_backfill_target_not_sent_op)
   EXPECT_TRUE(to_backfill->op.t.empty());
   EXPECT_TRUE(to_backfill->op.backfill_or_async_recovery);
   EXPECT_EQ(to_backfill->op.stats.stats.sum.num_objects, 123);
+}
+
+// A backfill target that has the object already gets the write. The stats
+// that come with it are its own as long as it does not have all objects: with
+// those of the primary it would seem to have all the data already, and the
+// next reservation of space for the backfill would ask for nothing.
+TEST(ECCommon, cache_ready_backfill_target_keeps_its_stats)
+{
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+  const uint64_t swidth = EC_ALIGN_SIZE * k;
+
+  pg_pool_t pool;
+  pool.size = 2 * (k + m);
+  pool.num_zones = 2;
+  ECUtil::stripe_info_t sinfo(k, m, swidth, &pool);
+
+  const pg_shard_t backfill(30, shard_id_t(6));
+  auto num_bytes_sent = [&](hobject_t last_backfill) {
+    ECListenerStub listenerStub;
+    for (int abs = 0; abs < int(k + m); abs++) {
+      listenerStub.acting_recovery_backfill_shards.insert(pg_shard_t(abs, shard_id_t(abs)));
+      listenerStub.acting_recovery_backfill_shard_id_set.insert(shard_id_t(abs));
+    }
+    listenerStub.acting_recovery_backfill_shards.insert(backfill);
+    listenerStub.acting_recovery_backfill_shard_id_set.insert(backfill.shard);
+    listenerStub.backfill_shards.insert(backfill);
+    listenerStub.shard_info[backfill].stats.stats.sum.num_bytes = 123;
+    listenerStub.shard_info[backfill].set_last_backfill(last_backfill);
+    listenerStub.whoami = pg_shard_t(0, shard_id_t(0));
+    listenerStub.should_send_op_result = true;
+
+    ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+    TestDpp dpp;
+    FakeECBackendForRMW ec_backend(dpp);
+    ECExtentCache::LRU lru(0);
+    ECCommon::RMWPipeline pipeline(
+      g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend, lru);
+
+    auto op = std::make_shared<ECShard0WriteTestOp>(pipeline);
+    op->hoid = hobject_t(sobject_t("arrived-already", CEPH_NOSNAP));
+    pipeline.cache_ready(*op);
+
+    int64_t sent = -1;
+    for (auto &[osd, msg] : listenerStub.sent_messages) {
+      if (osd == backfill.osd) {
+        auto &sub_write = static_cast<MOSDECSubOpWrite*>(msg.get())->op;
+        EXPECT_FALSE(sub_write.t.empty());
+        sent = sub_write.stats.stats.sum.num_bytes;
+      }
+    }
+    return sent;
+  };
+  EXPECT_EQ(num_bytes_sent(hobject_t(sobject_t("last", CEPH_NOSNAP))), 123);
+  // complete: the stats of the PG, which has no data here
+  EXPECT_EQ(num_bytes_sent(hobject_t::get_max()), 0);
+}
+
+namespace {
+
+// The least that an ECCommonL::RMWPipeline needs
+struct FakeLegacyECBackend : public ECLegacy::ECCommonL {
+  void handle_sub_write(pg_shard_t from, OpRequestRef msg, ECSubWrite &op,
+                        const ZTracer::Trace &trace,
+                        ECListener &eclistener) override {
+  }
+
+  void objects_read_and_reconstruct(
+      const std::map<hobject_t, std::list<ec_align_t>> &reads,
+      bool fast_read,
+      GenContextURef<ec_extents_t &&> &&func) override {
+    ADD_FAILURE() << "not used by this test";
+  }
+};
+
+// Mirrors ECDummyOp in ECCommonL.cc: writes nothing.
+struct LegacyTestOp final : ECLegacy::ECCommonL::RMWPipeline::Op {
+  void generate_transactions(
+      ceph::ErasureCodeInterfaceRef &ec_impl,
+      pg_t pgid,
+      const ECLegacy::ECUtilL::stripe_info_t &sinfo,
+      std::map<hobject_t, ECLegacy::extent_map> *written,
+      std::map<shard_id_t, ObjectStore::Transaction> *transactions,
+      DoutPrefixProvider *dpp,
+      const ceph_release_t require_osd_release) override {
+  }
+
+  std::optional<hobject_t> consider_updating_migration_watermark(
+      ECListener *) override {
+    return std::nullopt;
+  }
+};
+
+} // anonymous namespace
+
+// The same for pools without allow_ec_optimizations
+TEST(ECCommonL, try_reads_to_commit_backfill_target_keeps_its_stats)
+{
+  const unsigned int k = 4;
+  const unsigned int m = 2;
+  const uint64_t swidth = EC_ALIGN_SIZE * k;
+  const ECLegacy::ECUtilL::stripe_info_t sinfo(k, m, swidth);
+
+  // takes the place of shard 3 when it is complete
+  const pg_shard_t backfill(30, shard_id_t(3));
+  auto num_bytes_sent = [&](hobject_t last_backfill) {
+    ECListenerStub listenerStub;
+    listenerStub.set_osdmap(std::make_shared<OSDMap>());
+    for (int i = 0; i < int(k + m); i++) {
+      listenerStub.acting_recovery_backfill_shards.insert(pg_shard_t(i, shard_id_t(i)));
+    }
+    listenerStub.acting_recovery_backfill_shards.insert(backfill);
+    listenerStub.backfill_shards.insert(backfill);
+    listenerStub.shard_info[backfill].stats.stats.sum.num_bytes = 123;
+    listenerStub.shard_info[backfill].set_last_backfill(last_backfill);
+    listenerStub.whoami = pg_shard_t(0, shard_id_t(0));
+    listenerStub.should_send_op_result = true;
+
+    ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+    FakeLegacyECBackend ec_backend;
+    ECLegacy::ECCommonL::RMWPipeline pipeline(
+      g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend);
+
+    LegacyTestOp op;
+    op.hoid = hobject_t(sobject_t("arrived-already", CEPH_NOSNAP));
+    op.tid = 1;
+    pipeline.waiting_reads.push_back(op);
+    EXPECT_TRUE(pipeline.try_reads_to_commit());
+    // nobody answers, and the list must not have the op any more when it goes
+    pipeline.waiting_commit.clear();
+
+    int64_t sent = -1;
+    for (auto &[osd, msg] : listenerStub.sent_messages) {
+      if (osd == backfill.osd) {
+        auto &sub_write = static_cast<MOSDECSubOpWrite*>(msg.get())->op;
+        EXPECT_FALSE(sub_write.backfill_or_async_recovery);
+        sent = sub_write.stats.stats.sum.num_bytes;
+      }
+    }
+    return sent;
+  };
+  EXPECT_EQ(num_bytes_sent(hobject_t(sobject_t("last", CEPH_NOSNAP))), 123);
+  // complete: the stats of the PG, which has no data here
+  EXPECT_EQ(num_bytes_sent(hobject_t::get_max()), 0);
 }
 
 // Recovery read with a zone-0 backfill copy of relative shard 1 and too few

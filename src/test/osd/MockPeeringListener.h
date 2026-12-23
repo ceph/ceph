@@ -443,6 +443,7 @@ class MockPeeringListener : public PeeringState::PeeringListener {
     int64_t num_objects = 0,
     bool pool_migration = false) override {
     recovery_space_reserved = true;
+    recovery_space_local_num_bytes = local_num_bytes;
     if (inject_fail_reserve_recovery_space) {
       return false;
     }
@@ -556,6 +557,7 @@ class MockPeeringListener : public PeeringState::PeeringListener {
   bool pool_migration_target_suspended_toofull = false;
   bool pool_migration_target_reservation = false;
   bool recovery_space_reserved = false;
+  int64_t recovery_space_local_num_bytes = 0;
   bool recovery_space_unreserved = false;
   bool missing_set_rebuilt = false;
   std::string last_state_entered;

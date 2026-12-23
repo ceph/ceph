@@ -584,11 +584,7 @@ public:
 
   void update_stats(
     const pg_stat_t &stat) override {
-    recovery_state.update_stats(
-      [&stat](auto &history, auto &stats) {
-	stats = stat;
-	return false;
-      });
+    recovery_state.update_replica_stats(stat);
     update_pool_migration_local_bytes();
   }
 
