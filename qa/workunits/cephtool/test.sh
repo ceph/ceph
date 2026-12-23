@@ -1582,11 +1582,15 @@ function test_mon_osd_create_destroy()
   expect_false ceph auth get-key client.osd-lockbox.$uuid2
   expect_false ceph config-key exists dm-crypt/osd/$uuid2/luks
 
+  ceph config set osd.$id2 osd_max_backfills 7
+  [[ "$(ceph config get osd.$id2 osd_max_backfills)" == "7" ]]
+
   ceph osd destroy osd.$id2 --yes-i-really-mean-it
   ceph osd destroy $id2 --yes-i-really-mean-it
   ceph osd find $id2
   expect_false ceph auth get-key osd.$id2
   ceph osd dump | grep osd.$id2 | grep destroyed
+  [[ "$(ceph config get osd.$id2 osd_max_backfills)" == "7" ]]
 
   id3=$id2
   uuid3=$(uuidgen)
@@ -1601,7 +1605,10 @@ function test_mon_osd_create_destroy()
   expect_false ceph auth get-key osd.$id2
   expect_false ceph auth get-key client.osd-lockbox.$uuid3
   expect_false ceph config-key exists dm-crypt/osd/$uuid3/luks
+  [[ "$(ceph config get osd.$id3 osd_max_backfills)" != "7" ]]
+  ceph config set osd.$id3 osd_max_backfills 8
   ceph osd purge osd.$id3 --yes-i-really-mean-it
+  [[ "$(ceph config get osd.$id3 osd_max_backfills)" != "8" ]]
   ceph osd purge-new osd.$id3 --yes-i-really-mean-it # idempotent
 
   ceph osd purge osd.$id --yes-i-really-mean-it
