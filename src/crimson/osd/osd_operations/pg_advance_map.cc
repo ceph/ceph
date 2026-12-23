@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <seastar/core/future.hh>
+#include <seastar/core/when_all.hh>
 
 #include "include/types.h"
 #include "common/Formatter.h"
@@ -59,7 +60,22 @@ PGPeeringPipeline &PGAdvanceMap::peering_pp(PG &pg)
 
 seastar::future<> PGAdvanceMap::start()
 {
-  LOG_PREFIX(PGAdvanceMap::start);
+  std::exception_ptr failure;
+  try {
+    co_await advance();
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  if (failure) {
+    child_advances.push_back(seastar::make_exception_future<>(failure));
+  }
+  co_await seastar::when_all_succeed(
+    child_advances.begin(), child_advances.end());
+}
+
+seastar::future<> PGAdvanceMap::advance()
+{
+  LOG_PREFIX(PGAdvanceMap::advance);
 
   DEBUG("{}: start", *this);
   auto exit_handle = seastar::defer([FNAME, thiz = IRef{this}] {
@@ -135,7 +151,8 @@ seastar::future<bool> PGAdvanceMap::advance_to_last_map()
     pg->handle_initialize(rctx);
     pg->handle_activate_map(rctx);
   }
-  ceph_assert(std::cmp_less_equal(from, to));
+  // A child of a split may already have a newer map, if that map came while
+  // its parent was catching up. The loop below does nothing then.
 
   // The store may lack some of the maps between 'from' and 'to': when the
   // monitor has already trimmed the maps that follow our newest one, the
@@ -290,6 +307,18 @@ seastar::future<> PGAdvanceMap::split_pg(
   }
   if (shard_services.is_stopping()) {
     throw crimson::common::system_shutdown_exception();
+  }
+
+  // The children go through the maps that follow at the same time as we do. If
+  // one of the maps merges them back into us, we will wait for them there, so
+  // do not wait for them here. All of them are in the PG map by now, where a
+  // merge of one child into another looks for them.
+  if (pg_epoch < to) {
+    for (const auto &child_pg : children) {
+      child_advances.push_back(
+        shard_services.start_operation<PGAdvanceMap>(
+          child_pg, shard_services, to, PeeringCtx{}, false).second);
+    }
   }
 }
 

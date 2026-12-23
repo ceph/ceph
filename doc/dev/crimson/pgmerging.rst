@@ -84,6 +84,11 @@ To ensure the merge occurs between PGs at the same logical time:
   and commits ``rctx`` (also covering a completed merge target).
 * The target does not call ``merge_from()`` until sources frozen at the
   merge epoch have arrived on its rendezvous.
+* When one of the epochs splits the PG, each child gets a ``PGAdvanceMap``
+  operation of its own for the epochs that follow, and the PG goes on without
+  waiting for them. A later epoch of the same batch may merge a child back,
+  and then the PG waits for it on its rendezvous. The operation of the PG
+  completes when those of its children have completed.
 * Each PG has a snap mapper object of its own. ``merge_snap_mappers()``
   copies the keys of the sources to the target's object, in transactions
   that are committed before the one of ``merge_from()``. The target ignores
