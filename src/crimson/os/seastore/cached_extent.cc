@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include "crimson/os/seastore/cached_extent.h"
+#include "crimson/os/seastore/cache.h"
 #include "crimson/os/seastore/transaction.h"
 
 #include "crimson/common/log.h"
@@ -549,12 +550,18 @@ void ExtentCommitter::commit_and_share_paddr() {
     prior.set_paddr(extent.get_paddr());
     return;
   }
+  // The transactions keep their extents sorted by paddr, so all of them must
+  // take the prior out before its paddr changes.
+  std::vector<bool> retired_by_trans;
   for (auto &item : prior.read_transactions) {
     auto [removed, retired] = item.t->pre_stable_extent_paddr_mod(item);
-    if (prior.get_paddr() != extent.get_paddr()) {
-      prior.set_paddr(extent.get_paddr());
-    }
-    item.t->post_stable_extent_paddr_mod(item, retired);
+    retired_by_trans.push_back(retired);
+  }
+  prior.set_paddr(extent.get_paddr());
+  auto retired = retired_by_trans.begin();
+  for (auto &item : prior.read_transactions) {
+    item.t->post_stable_extent_paddr_mod(item, *retired);
+    ++retired;
     item.t->maybe_update_pending_paddr(
       old_paddr, extent.get_paddr(), extent.get_length());
   }
@@ -675,7 +682,7 @@ void ExtentCommitter::commit_shadow_demote(Transaction &t) {
   }
 }
 
-void ExtentCommitter::commit_shadow_promote(Transaction &t) {
+void ExtentCommitter::commit_shadow_promote(Transaction &t, Cache &cache) {
   LOG_PREFIX(ExtentCommitter::commit_shadow_promote);
   assert(t.get_src() == transaction_type_t::PROMOTE);
   assert(extent.is_logical());
@@ -693,7 +700,27 @@ void ExtentCommitter::commit_shadow_promote(Transaction &t) {
       continue;
     }
     TRACET("adding shadow {} from t.{}", t, *shadow, view_tid);
-    trans_view.t->add_absent_to_retired_set(shadow);
+    auto &other = *trans_view.t;
+    other.add_absent_to_retired_set(shadow);
+    // The mappings of the extents that the transaction has made from the prior
+    // have got the cold copy as their shadow, so it must keep that space too.
+    std::vector<LogicalChildNodeRef> remapped_extents;
+    other.for_each_remapped_extent(
+      lprior.get_paddr(), lprior.get_length(),
+      [&remapped_extents](CachedExtent &remapped) {
+        remapped_extents.emplace_back(
+          &static_cast<LogicalChildNode&>(remapped));
+      });
+    for (auto &remapped : remapped_extents) {
+      auto off = Transaction::get_remapped_offset(
+        *remapped, lprior.get_paddr(), lprior.get_length());
+      auto remapped_shadow = cache.alloc_remapped_extent_by_type(
+        other, remapped->get_type(), remapped->get_laddr(),
+        shadow->get_paddr().add_offset(off), off, remapped->get_length(),
+        std::nullopt)->cast<LogicalChildNode>();
+      remapped_shadow->set_shadow_extent(true);
+      remapped->set_shadow(remapped_shadow);
+    }
   }
   lprior.set_pin_state(extent_pin_state_t::Fresh);
 }

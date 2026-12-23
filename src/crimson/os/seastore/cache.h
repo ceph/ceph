@@ -2277,6 +2277,17 @@ void stage_visibility_handoff(Transaction& t,
   /// Invalidate extent and mark affected transactions
   void invalidate_extent(Transaction& t, CachedExtent& extent);
 
+  /// Conflict the transactions because of extent, which t is committing
+  void conflict_transactions(
+    Transaction& t,
+    CachedExtent& extent,
+    const std::vector<Transaction*>& transactions);
+
+  /// Conflict the transactions that are rewriting a promoted extent, before
+  /// it is demoted by t
+  void conflict_promoted_rewrites(
+    Transaction& t, CachedExtent& promoted, CachedExtent& shadow);
+
   /// Mark a valid transaction as conflicted
   void mark_transaction_conflicted(
     Transaction& t, CachedExtent& conflicting_extent);

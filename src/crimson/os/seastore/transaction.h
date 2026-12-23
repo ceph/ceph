@@ -413,6 +413,12 @@ public:
   void post_stable_extent_paddr_mod(
     read_set_item_t<Transaction> &item,
     bool retired) {
+    // An extent that was read at the new paddr isn't there any more, for
+    // example the shadow of an extent that is demoted.
+    auto it = read_set.find(item.ref->get_paddr(), extent_cmp_t{});
+    if (it != read_set.end() && &*it != &item) {
+      read_set.erase(it);
+    }
     read_set.insert(item);
     if (retired) {
       retired_set.emplace(item.ref, *this);
@@ -437,24 +443,31 @@ public:
     for (auto i : exts) {
       auto &mextent = *i;
       write_set.erase(mextent);
-      extent_len_t off = 0;
-      if (old_paddr.is_absolute_segmented()) {
-        assert(mextent.get_paddr().as_seg_paddr().get_segment_id() ==
-          old_paddr.as_seg_paddr().get_segment_id());
-        assert(mextent.get_paddr().as_seg_paddr().get_segment_off() >=
-          old_paddr.as_seg_paddr().get_segment_off());
-        assert(mextent.get_paddr().as_seg_paddr().get_segment_off()
-                + mextent.get_length() <=
-          old_paddr.as_seg_paddr().get_segment_off() + len);
-        off = mextent.get_paddr().as_seg_paddr().get_segment_off() -
-          old_paddr.as_seg_paddr().get_segment_off();
-      } else {
-        assert(mextent.get_paddr().is_absolute_random_block());
-        off = mextent.get_paddr().as_blk_paddr().get_device_off() -
-          old_paddr.as_blk_paddr().get_device_off();
-      }
+      auto off = get_remapped_offset(mextent, old_paddr, len);
       mextent.set_paddr(new_paddr + off);
       write_set.insert(mextent);
+    }
+  }
+  // The offset of mextent in the stable extent at paddr~len that it was made
+  // from
+  static extent_len_t get_remapped_offset(
+    const CachedExtent &mextent,
+    const paddr_t &paddr,
+    [[maybe_unused]] extent_len_t len) {
+    if (paddr.is_absolute_segmented()) {
+      assert(mextent.get_paddr().as_seg_paddr().get_segment_id() ==
+        paddr.as_seg_paddr().get_segment_id());
+      assert(mextent.get_paddr().as_seg_paddr().get_segment_off() >=
+        paddr.as_seg_paddr().get_segment_off());
+      assert(mextent.get_paddr().as_seg_paddr().get_segment_off()
+              + mextent.get_length() <=
+        paddr.as_seg_paddr().get_segment_off() + len);
+      return mextent.get_paddr().as_seg_paddr().get_segment_off() -
+        paddr.as_seg_paddr().get_segment_off();
+    } else {
+      assert(mextent.get_paddr().is_absolute_random_block());
+      return mextent.get_paddr().as_blk_paddr().get_device_off() -
+        paddr.as_blk_paddr().get_device_off();
     }
   }
   // Calls f for each extent that this transaction has made from the stable

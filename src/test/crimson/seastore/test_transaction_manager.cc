@@ -986,8 +986,27 @@ struct transaction_manager_test_t :
     return ret;
   }
 
+  // Allocates extents in one object and moves them to the cold tier
+  void alloc_cold_extents(
+    const std::vector<laddr_t> &addrs, extent_len_t len) {
+    {
+      auto t = create_transaction();
+      for (auto &addr : addrs) {
+	alloc_extent(t, addr, len);
+      }
+      submit_transaction(std::move(t));
+    }
+    auto res = demote_region(addrs.front());
+    EXPECT_EQ(res.evicted_size, len * addrs.size());
+    EXPECT_TRUE(res.complete);
+  }
+
   void expect_promoted(laddr_t addr) {
     auto t = create_read_test_transaction();
+    expect_promoted(t, addr);
+  }
+
+  void expect_promoted(test_transaction_t &t, laddr_t addr) {
     auto pin = get_pin(t, addr);
     EXPECT_FALSE(tm->is_cold_device(pin.get_val().get_device_id()));
     ASSERT_TRUE(pin.has_shadow_val());
@@ -3781,6 +3800,221 @@ TEST_P(tm_multi_tier_device_test_t, move_promoted_extent)
       EXPECT_TRUE(check_usage());
       check_backrefs();
     }
+    replay();
+    check();
+    enable_max_extent_size();
+  });
+}
+
+// A transaction moves or splits the mapping of an extent on the cold tier, and
+// the extent is promoted while the transaction is still open.
+TEST_P(tm_multi_tier_device_test_t, promote_moved_extent)
+{
+  run_async([this] {
+    static constexpr extent_len_t SIZE = 16 << 10;
+    static constexpr extent_len_t BLOCK = 4 << 10;
+    static constexpr unsigned NUM = 5;
+    // there is room for two more extents after each of them
+    auto get_addr = [](unsigned i, unsigned pos) {
+      return get_laddr_hint(uint64_t(i * 3 + pos) * SIZE);
+    };
+    disable_max_extent_size();
+    {
+      std::vector<laddr_t> addrs;
+      for (unsigned i = 0; i < NUM; ++i) {
+	addrs.push_back(get_addr(i, 0));
+      }
+      alloc_cold_extents(addrs, SIZE);
+    }
+
+    // Promotes the extent that is at src for all but t, which has it at dst
+    auto promote = [this](test_transaction_t &t, laddr_t src, laddr_t dst) {
+      promote_extent(src, SIZE);
+      EXPECT_FALSE(t.t->is_conflicted());
+      expect_promoted(t, dst);
+    };
+    // Commits t, and demotes the extent that it has left at addr
+    auto submit_and_demote = [this](
+      test_transaction_t &&t, laddr_t addr, extent_len_t len) {
+      submit_transaction(std::move(t));
+      expect_promoted(addr);
+      check();
+      EXPECT_TRUE(check_usage());
+
+      auto res = demote_region(addr);
+      EXPECT_EQ(res.demoted_size, len);
+      EXPECT_TRUE(res.complete);
+      {
+	auto t2 = create_read_test_transaction();
+	expect_cold(t2, addr);
+      }
+      check();
+      EXPECT_TRUE(check_usage());
+    };
+
+    {
+      auto src = get_addr(0, 0);
+      auto dst = get_addr(0, 1);
+      auto t = create_transaction();
+      move_extent(t, src, dst, get_addr(1, 0));
+      promote(t, src, dst);
+      submit_and_demote(std::move(t), dst, SIZE);
+    }
+    {
+      // only a part of the extent stays mapped
+      auto src = get_addr(1, 0);
+      auto dst = (src + BLOCK).checked_to_laddr();
+      auto t = create_transaction();
+      ASSERT_TRUE(remap_pin(t, get_pin(t, src), BLOCK, BLOCK * 2));
+      promote(t, src, dst);
+      submit_and_demote(std::move(t), dst, BLOCK * 2);
+    }
+    {
+      // moved again after the promotion
+      auto src = get_addr(2, 0);
+      auto dst = get_addr(2, 1);
+      auto dst2 = get_addr(2, 2);
+      auto t = create_transaction();
+      move_extent(t, src, dst, get_addr(3, 0));
+      promote(t, src, dst);
+      move_extent(t, dst, dst2, get_addr(3, 0));
+      expect_promoted(t, dst2);
+      submit_and_demote(std::move(t), dst2, SIZE);
+    }
+    {
+      // removed after the promotion
+      auto src = get_addr(3, 0);
+      auto dst = get_addr(3, 1);
+      auto t = create_transaction();
+      move_extent(t, src, dst, get_addr(4, 0));
+      promote(t, src, dst);
+      remove(t, dst);
+      submit_transaction(std::move(t));
+      check();
+      EXPECT_TRUE(check_usage());
+    }
+    {
+      // demoted and promoted again
+      auto src = get_addr(4, 0);
+      auto dst = (src + BLOCK).checked_to_laddr();
+      promote_extent(src, SIZE);
+      auto t = create_transaction();
+      ASSERT_TRUE(remap_pin(t, get_pin(t, src), BLOCK, BLOCK * 2));
+      EXPECT_EQ(demote_region(src).demoted_size, SIZE);
+      expect_cold(t, dst);
+      promote(t, src, dst);
+      submit_and_demote(std::move(t), dst, BLOCK * 2);
+    }
+    check_backrefs();
+    replay();
+    check();
+    enable_max_extent_size();
+  });
+}
+
+// Transactions have read promoted extents, or have already removed them, when
+// the extents are demoted.
+TEST_P(tm_multi_tier_device_test_t, remove_demoted_extents)
+{
+  run_async([this] {
+    static constexpr extent_len_t SIZE = 16 << 10;
+    static constexpr unsigned NUM = 8;
+    std::vector<laddr_t> addrs;
+    for (unsigned i = 0; i < NUM; ++i) {
+      addrs.push_back(get_laddr_hint(uint64_t(i) * SIZE));
+    }
+    disable_max_extent_size();
+    alloc_cold_extents(addrs, SIZE);
+
+    // The copies on the hot tier are in another order than the extents.
+    auto promote = [this, &addrs](unsigned begin) {
+      for (unsigned i = begin; i < NUM; ++i) {
+	promote_extent(addrs[(i * 3) % NUM], SIZE);
+      }
+    };
+    auto demote = [this, &addrs](unsigned num) {
+      auto res = demote_region(addrs.front());
+      EXPECT_EQ(res.demoted_size, SIZE * num);
+      EXPECT_TRUE(res.complete);
+    };
+
+    promote(0);
+    {
+      auto t = create_transaction();
+      for (auto &addr : addrs) {
+	get_extent(t, addr, SIZE);
+      }
+      demote(NUM);
+      EXPECT_FALSE(t.t->is_conflicted());
+      remove(t, addrs.front());
+      submit_transaction(std::move(t));
+    }
+    check();
+    EXPECT_TRUE(check_usage());
+
+    // all but the first one
+    promote(1);
+    {
+      // An extent has its transactions sorted by their addresses, so at least
+      // one of these isn't the first.
+      auto t = create_transaction();
+      auto t2 = create_transaction();
+      for (unsigned i = 1; i < NUM - 1; ++i) {
+	remove(t, addrs[i]);
+	remove(t2, addrs[i]);
+      }
+      demote(NUM - 1);
+      EXPECT_FALSE(t.t->is_conflicted());
+      EXPECT_FALSE(t2.t->is_conflicted());
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_read_test_transaction();
+      expect_cold(t, addrs.back());
+    }
+    check();
+    EXPECT_TRUE(check_usage());
+    check_backrefs();
+    replay();
+    check();
+    enable_max_extent_size();
+  });
+}
+
+// The cleaner is rewriting a promoted extent while it is demoted.
+TEST_P(tm_multi_tier_device_test_t, demote_rewritten_extent)
+{
+  run_async([this] {
+    static constexpr extent_len_t SIZE = 16 << 10;
+    auto addr = get_laddr_hint(0);
+    disable_max_extent_size();
+    alloc_cold_extents({addr}, SIZE);
+    auto demote = [this, addr] {
+      EXPECT_EQ(demote_region(addr).demoted_size, SIZE);
+      auto t = create_read_test_transaction();
+      expect_cold(t, addr);
+    };
+
+    promote_extent(addr, SIZE);
+    {
+      auto t = start_rewrite(addr, SIZE);
+      EXPECT_FALSE(t->is_conflicted());
+      demote();
+      EXPECT_TRUE(t->is_conflicted());
+    }
+    check();
+    EXPECT_TRUE(check_usage());
+
+    // the extent stays promoted if the cleaner is first
+    promote_extent(addr, SIZE);
+    rewrite_extent(addr, SIZE);
+    expect_promoted(addr);
+    check();
+    EXPECT_TRUE(check_usage());
+    demote();
+    check();
+    EXPECT_TRUE(check_usage());
+    check_backrefs();
     replay();
     check();
     enable_max_extent_size();

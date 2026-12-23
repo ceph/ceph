@@ -1138,28 +1138,56 @@ void Cache::invalidate_extent(
     return;
   }
 
-  LOG_PREFIX(Cache::invalidate_extent);
-  bool do_conflict_log = true;
-  std::vector<Transaction*> invalidated_trans;
+  std::vector<Transaction*> to_conflict;
   for (auto &&i: extent.read_transactions) {
     if (!i.t->conflicted) {
-      if (do_conflict_log) {
-        SUBDEBUGT(seastore_t, "conflict begin -- {}", t, extent);
-        do_conflict_log = false;
-      }
-      assert(!i.t->is_weak());
-      account_conflict(t.get_src(), i.t->get_src());
-      mark_transaction_conflicted(*i.t, extent);
-      invalidated_trans.emplace_back(i.t);
+      to_conflict.emplace_back(i.t);
     }
   }
-  for (auto trans : invalidated_trans) {
+  conflict_transactions(t, extent, to_conflict);
+  extent.set_invalid(t);
+}
+
+void Cache::conflict_transactions(
+    Transaction& t,
+    CachedExtent& extent,
+    const std::vector<Transaction*>& transactions)
+{
+  LOG_PREFIX(Cache::conflict_transactions);
+  if (transactions.empty()) {
+    return;
+  }
+  SUBDEBUGT(seastore_t, "conflict begin -- {}", t, extent);
+  for (auto trans : transactions) {
+    assert(!trans->is_weak());
+    account_conflict(t.get_src(), trans->get_src());
+    mark_transaction_conflicted(*trans, extent);
+  }
+  for (auto trans : transactions) {
     trans->clear_read_set();
     trans->invalidate_clear_write_set();
     trans->retired_set.clear();
     trans->views.clear();
   }
-  extent.set_invalid(t);
+}
+
+void Cache::conflict_promoted_rewrites(
+    Transaction& t,
+    CachedExtent& promoted,
+    CachedExtent& shadow)
+{
+  assert(t.get_src() == transaction_type_t::DEMOTE);
+  // All others retire the shadow with the extent. A rewrite keeps it in the
+  // mapping, but its space belongs to the demoted extent now.
+  std::vector<Transaction*> to_conflict;
+  for (auto &view : promoted.retired_transactions) {
+    if (view.t != &t &&
+        !view.t->is_stable_extent_retired(
+          shadow.get_paddr(), shadow.get_length())) {
+      to_conflict.emplace_back(view.t);
+    }
+  }
+  conflict_transactions(t, promoted, to_conflict);
 }
 
 void Cache::mark_transaction_conflicted(
@@ -2431,7 +2459,7 @@ void Cache::complete_commit(
       if (i->is_logical()) {
         committer.maybe_sync_copied_lba_key();
         if (t.get_src() == transaction_type_t::PROMOTE) {
-          committer.commit_shadow_promote(t);
+          committer.commit_shadow_promote(t, *this);
         }
       }
       touch_extent_fully(prior, &t_src, t.get_cache_hint());
@@ -2560,6 +2588,7 @@ void Cache::complete_commit(
              t, *i, prior);
       prior.t = nullptr;
       if (auto shadow = prior.get_shadow(); shadow) {
+        conflict_promoted_rewrites(t, prior, *shadow);
         committer.commit_shadow_demote(t);
         prior.reset_shadow();
       }
