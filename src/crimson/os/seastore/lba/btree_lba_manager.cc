@@ -1504,7 +1504,9 @@ void BtreeLBAManager::update_paddr_sync(
   auto c = get_context(t);
   auto btree = get_btree_sync<LBABtree>(c);
   auto iter = btree.lower_bound_sync(c, laddr);
-  while (iter.get_key() + iter.get_val().len <= laddr + len) {
+  // there may be nothing left at laddr, if it was moved or removed again
+  while (!iter.is_end() &&
+         iter.get_key() + iter.get_val().len <= laddr + len) {
     assert(iter.get_leaf_node()->is_pending());
     if (iter.get_val().pladdr.is_laddr() ||
         iter.get_val().pladdr.get_paddr().is_zero()) {
@@ -1530,7 +1532,8 @@ void BtreeLBAManager::update_paddr_sync(
       }
       continue;
     }
-    ceph_assert(child->is_exist_clean());
+    ceph_assert(child->is_exist_clean() ||
+                child->is_exist_mutation_pending());
     auto cursor = iter.get_cursor(c);
     extent_len_t off = cursor->get_laddr().get_byte_distance<
       extent_len_t>(laddr);
