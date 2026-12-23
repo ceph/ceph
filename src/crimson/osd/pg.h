@@ -604,6 +604,22 @@ public:
   std::pair<ghobject_t, bool>
   do_delete_work(ceph::os::Transaction &t, ghobject_t _next) final;
 
+  /**
+   * remove_obsolete_rollback_objs
+   *
+   * Remove the rollback objects in [begin, end) that this shard no longer
+   * needs, but that no log entry removes any more. A build without support
+   * for the rollback of EC writes never removed the ones that it made.
+   *
+   * The generation of a rollback object is the version of its log entry.
+   * Obsolete are those before last_rollback_info_trimmed_to_applied, as in
+   * PG::_scan_rollback_obs() of the classic OSD. While the PG is active this
+   * is never above can_rollback_to of this shard, and peering only rolls back
+   * entries above can_rollback_to.
+   */
+  interruptible_future<> remove_obsolete_rollback_objs(
+    const hobject_t begin, const hobject_t end);
+
   // Per-PG rendezvous used to collect source PGs converging on this PG
   // during a merge. Producers (source-side coroutines on other shards)
   // push entries via add_merge_source(); the target-side coroutine waits
