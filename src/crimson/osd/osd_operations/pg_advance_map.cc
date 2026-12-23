@@ -149,8 +149,8 @@ seastar::future<> PGAdvanceMap::start()
 seastar::future<> PGAdvanceMap::commit_pending(PeeringCtx &rctx)
 {
   // Without the epoch, a restart would do a merge again whose sources are
-  // already gone.
-  pg->get_peering_state().write_if_dirty(rctx.transaction);
+  // already gone. write_if_dirty() skips it when nothing else is dirty.
+  pg->get_peering_state().force_write_state(rctx.transaction);
   co_await shard_services.dispatch_context_transaction(
     pg->get_collection_ref(), rctx, pg->get_store_index());
 }
@@ -199,8 +199,8 @@ seastar::future<> PGAdvanceMap::split_pg(
       pg->get_collection_ref()->get_cid(), child_pgid.make_snapmapper_oid());
   }
   // What handle_advance_map() left in rctx, such as the removal of temporary
-  // objects, is still about the whole PG. It does not include the new epoch,
-  // so a crash from here on repeats the split.
+  // objects, is still about the whole PG. It does not include the new epoch:
+  // a restart before the first child is split off begins the split anew.
   co_await shard_services.dispatch_context_transaction(
     pg->get_collection_ref(), rctx, pg->get_store_index());
   co_await pg->split_snap_mapper(split_children);
@@ -364,7 +364,7 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
   LOG_PREFIX(PGAdvanceMap::finish_merge_source);
   DEBUG("{}: committing rctx before handoff to target {}", *this, parent);
   // see commit_pending()
-  pg->get_peering_state().write_if_dirty(rctx.transaction);
+  pg->get_peering_state().force_write_state(rctx.transaction);
   co_await pg->complete_rctx(std::move(rctx));
   co_await pg->stop();
   // The target reads our snap mapper object, and may do so from another core.
