@@ -2523,6 +2523,73 @@ TEST_P(seastore_test_t, batch_try_rename)
   });
 }
 
+// An omap tree that is moved while its nodes are in the cache. The inner node
+// was changed after it was written, because leaves were split later on.
+TEST_P(seastore_test_t, rename_after_omap_split)
+{
+  run_async([this] {
+    int next_key = 0;
+    auto add_keys = [&next_key](object_state_t &obj, CTransaction &t, int num) {
+      std::map<string, bufferlist> kvs;
+      for (int i = 0; i < num; ++i) {
+        kvs[fmt::format("key{:06}", next_key++)] = make_bufferlist(1024);
+      }
+      obj.set_omaps(t, kvs);
+    };
+    auto check = [this](object_state_t &obj) {
+      EXPECT_EQ(obj.get_omaps(*sharded_seastore, std::string()), obj.omap);
+    };
+    std::vector<object_state_t> renamed;
+    int index = 0;
+    // the last split commits before the rename, or is part of its transaction
+    for (bool same_txn : {false, true}) {
+      SCOPED_TRACE(same_txn);
+      auto head = object_state_t{coll_name, coll, make_oid(index++)};
+      auto gen = object_state_t{coll_name, coll, make_gen_oid(head.oid, 1)};
+      for (int i = 0; i < 8; ++i) {
+        CTransaction t;
+        head.touch(t);
+        add_keys(head, t, 40);
+        do_transaction(std::move(t));
+      }
+      check(head);
+      {
+        CTransaction t;
+        if (same_txn) {
+          add_keys(head, t, 80);
+        }
+        t.collection_move_rename(coll_name, head.oid, coll_name, gen.oid);
+        do_transaction(std::move(t));
+      }
+      gen.omap = head.omap;
+      EXPECT_FALSE(object_exists(head.oid));
+      check(gen);
+      // change every leaf, and add new ones
+      for (int i = 0; i < 4; ++i) {
+        CTransaction t;
+        std::map<string, bufferlist> kvs;
+        for (int k = i; k < next_key; k += 20) {
+          if (auto key = fmt::format("key{:06}", k); gen.omap.contains(key)) {
+            kvs[key] = make_bufferlist(512);
+          }
+        }
+        gen.set_omaps(t, kvs);
+        add_keys(gen, t, 40);
+        do_transaction(std::move(t));
+        check(gen);
+      }
+      renamed.push_back(gen);
+    }
+    // the same after reading everything from the device
+    restart();
+    coll = sharded_seastore->open_collection(coll_name).get();
+    ASSERT_TRUE(coll);
+    for (auto &obj : renamed) {
+      check(obj);
+    }
+  });
+}
+
 // A rename moves the extents of an object. They may have been changed by the
 // same transaction, or by another one of the batch.
 TEST_P(seastore_test_t, rename_after_mutation)
