@@ -629,6 +629,7 @@ public:
     get_handle().exit();
     views.clear();
     copied_lba_keys.clear();
+    copied_lba_key_sources.clear();
     update_copied_lba_key = nullptr;
     touched_prefix.clear();
   }
@@ -766,7 +767,7 @@ public:
   bool force_rewrite_conflict = false;
 
   struct lmapping_t {
-    laddr_t dest = L_ADDR_NULL;
+    laddr_t laddr = L_ADDR_NULL;
     extent_len_t len = 0;
   };
   using update_copied_lba_key_func_t =
@@ -777,24 +778,47 @@ public:
     laddr_t dest,
     extent_len_t len,
     update_copied_lba_key_func_t &&func) {
-    copied_lba_keys.emplace(src, lmapping_t{dest, len});
+    // If this transaction moves a mapping again, src is a copy itself. Other
+    // transactions only know the laddr that the first copy was made from.
+    auto stable_src = src;
+    auto it = copied_lba_key_sources.upper_bound(src);
+    if (it != copied_lba_key_sources.begin()) {
+      --it;
+      const auto &[copy, source] = *it;
+      if (src < copy + source.len) {
+        // the copy may have been split since then
+        auto off = src.get_byte_distance<extent_len_t>(copy);
+        stable_src = (source.laddr + off).checked_to_laddr();
+      }
+    }
+    copied_lba_keys.emplace(stable_src, lmapping_t{dest, len});
+    copied_lba_key_sources.insert_or_assign(dest, lmapping_t{stable_src, len});
     if (!update_copied_lba_key) {
       update_copied_lba_key = std::move(func);
     }
   }
+  // the stable extent at laddr was rewritten to paddr
   void maybe_sync_copied_lba_key(
-    laddr_t laddr, paddr_t paddr, std::optional<paddr_t> shadow) {
+    laddr_t laddr,
+    extent_len_t len,
+    paddr_t paddr,
+    std::optional<paddr_t> shadow) {
     if (likely(copied_lba_keys.empty())) {
       return;
     }
     assert(update_copied_lba_key);
-    auto it = copied_lba_keys.find(laddr);
-    if (it == copied_lba_keys.end()) {
-      return;
+    // the extent may have been split before its pieces were moved
+    for (auto it = copied_lba_keys.lower_bound(laddr);
+         it != copied_lba_keys.end() && it->first < laddr + len;
+         ++it) {
+      auto off = it->first.get_byte_distance<extent_len_t>(laddr);
+      auto copy_shadow = shadow;
+      if (copy_shadow && *copy_shadow != P_ADDR_NULL) {
+        copy_shadow = *copy_shadow + off;
+      }
+      update_copied_lba_key(
+        it->second.laddr, paddr + off, it->second.len, copy_shadow);
     }
-    laddr_t key = it->second.dest;
-    extent_len_t len = it->second.len;
-    update_copied_lba_key(key, paddr, len, shadow);
   }
   RootBlockRef peek_root() {
     return root;
@@ -1082,7 +1106,11 @@ private:
 
   cache_hint_t cache_hint = CACHE_HINT_TOUCH;
 
-  std::map<laddr_t, lmapping_t> copied_lba_keys;
+  // stable laddr -> each place that this transaction copied the mapping to,
+  // also those that it left again
+  std::multimap<laddr_t, lmapping_t> copied_lba_keys;
+  // the reverse: laddr of a copy -> stable laddr
+  std::map<laddr_t, lmapping_t> copied_lba_key_sources;
   update_copied_lba_key_func_t update_copied_lba_key;
 };
 using TransactionRef = Transaction::Ref;
