@@ -100,6 +100,15 @@ public:
   interruptible_future<> push_delete(
     const hobject_t& soid,
     eversion_t need);
+  /// True if soid should exist, going by the log. Use it for an object that
+  /// the primary does not have although it is not in its missing set.
+  bool is_lost_on_primary(const hobject_t& soid) const;
+  /// Ends the recovery of an object that a client has deleted since the
+  /// recovery was queued. Call it with the object locked, so that no client
+  /// creates it again in the meantime.
+  interruptible_future<> recover_deleted_by_client(
+    hobject_t soid,
+    eversion_t need);
 
   interruptible_future<PrimaryBackfillInterval> scan_for_backfill_primary(
     const hobject_t from,
@@ -333,9 +342,10 @@ private:
     const hobject_t& soid,
     const ObjectRecoveryInfo& _recovery_info,
     bool is_delete,
+    ceph::os::Transaction&& txn,
     epoch_t epoch_to_freeze);
   interruptible_future<> local_recover_delete(
-    const hobject_t& soid,
+    hobject_t soid,
     eversion_t need,
     epoch_t epoch_frozen);
   interruptible_future<> handle_recovery_delete(

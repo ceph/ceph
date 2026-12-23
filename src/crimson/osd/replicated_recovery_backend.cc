@@ -43,30 +43,18 @@ ReplicatedRecoveryBackend::recover_object(
     DEBUGDPP("loading obc: {}", pg, soid);
     return pg.obc_loader.with_obc<RWState::RWREAD>(soid,
       [FNAME, this, soid, need](auto head, auto obc) {
-	    if (!obc->obs.exists) {
-	      // XXX: this recovery must be triggered by backfills and the corresponding
-	      //      object must have been deleted by some client request after the object
-	      //      is enqueued for push but before the lock is acquired by the recovery.
-	      //
-	      //      Abort the recovery in this case. A MOSDPGRecoveryDelete must have been
-	      //      sent, for this object to peers, by the client request that deleted it.
-	      DEBUGDPP("obj={}, v={} not found on primary, aborting backfill", pg, soid, need);
-      
-	      // if client delete request sent MOSDPGRecoveryDelete, we need to wait 
-	      // for MOSDPGRecoveryDeleteReply from peers. 
-	      auto& recovery_waiter = get_recovering(soid);
-	      if (recovery_waiter.has_pushes()) {
-	    	DEBUGDPP("obj={}, v={} waiting for pushes", pg, soid, need);
-	        return interruptor::make_interruptible(
-	          recovery_waiter.wait_for_all_pushes()
-	        ).then_interruptible([this, soid] {
-	          object_stat_sum_t stat_diff;
-	          stat_diff.num_objects_recovered = 1;
-	          pg.get_recovery_handler()->on_global_recover(soid, stat_diff, true);
-	        });
-	      }
-	      return interruptor::now();
-	    }
+      if (!obc->obs.exists) {
+	// XXX: this recovery must be triggered by backfills and the corresponding
+	//      object must have been deleted by some client request after the object
+	//      is enqueued for push but before the lock is acquired by the recovery.
+	if (is_lost_on_primary(soid)) {
+	  ERRORDPP("obj={}, v={} not found on primary", pg, soid, need);
+	  return interruptor::now();
+	}
+	DEBUGDPP("obj={}, v={} not found on primary, removing it from the peers",
+		 pg, soid, need);
+	return recover_deleted_by_client(soid, need);
+      }
       DEBUGDPP("loaded obc: {}", pg, obc->obs.oi.soid);
       auto& recovery_waiter = get_recovering(soid);
       recovery_waiter.obc = obc;
@@ -227,6 +215,34 @@ RecoveryBackend::push_delete(
   });
 }
 
+bool RecoveryBackend::is_lost_on_primary(const hobject_t& soid) const
+{
+  // The delete of an object that some shard misses is in here as such. An
+  // object that only backfill recovers is not, and existed when backfill
+  // listed it.
+  const auto& missing_loc = pg.get_peering_state().get_missing_loc();
+  return missing_loc.needs_recovery(soid) && !missing_loc.is_deleted(soid);
+}
+
+RecoveryBackend::interruptible_future<>
+RecoveryBackend::recover_deleted_by_client(
+  hobject_t soid,
+  eversion_t need)
+{
+  LOG_PREFIX(RecoveryBackend::recover_deleted_by_client);
+  DEBUGDPP("{}, {}", pg, soid, need);
+  // On a replicated pool the client request that deleted the object has sent
+  // a MOSDPGRecoveryDelete to the peers if the recovery was queued by then.
+  if (auto& waiter = get_recovering(soid); waiter.has_pushes()) {
+    co_await interruptor::make_interruptible(waiter.wait_for_all_pushes());
+  }
+  // and the peers that still miss it
+  co_await push_delete(soid, need);
+  object_stat_sum_t stat_diff;
+  stat_diff.num_objects_recovered = 1;
+  pg.get_recovery_handler()->on_global_recover(soid, stat_diff, true);
+}
+
 RecoveryBackend::interruptible_future<>
 RecoveryBackend::handle_recovery_delete(
   Ref<MOSDPGRecoveryDelete> m)
@@ -254,12 +270,13 @@ RecoveryBackend::on_local_recover_persist(
   const hobject_t& soid,
   const ObjectRecoveryInfo& _recovery_info,
   bool is_delete,
+  ceph::os::Transaction&& txn,
   epoch_t epoch_frozen)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::on_local_recover_persist);
   DEBUGDPP("", pg);
   return seastar::do_with(
-    ceph::os::Transaction(),
+    std::move(txn),
     [FNAME, this, soid, &_recovery_info, is_delete, epoch_frozen](auto &t) {
     return pg.get_recovery_handler()->on_local_recover(
       soid, _recovery_info, is_delete, t,
@@ -283,51 +300,25 @@ RecoveryBackend::on_local_recover_persist(
 
 RecoveryBackend::interruptible_future<>
 RecoveryBackend::local_recover_delete(
-  const hobject_t& soid,
+  hobject_t soid,
   eversion_t need,
   epoch_t epoch_to_freeze)
 {
   LOG_PREFIX(ReplicatedRecoveryBackend::local_recover_delete);
   DEBUGDPP("{}, {}", pg, soid, need);
-  return backend->load_metadata(soid).safe_then_interruptible([FNAME, this]
-    (auto lomt) -> interruptible_future<> {
-    if (lomt->os.exists) {
-      return seastar::do_with(ceph::os::Transaction(),
-        [FNAME, this, lomt = std::move(lomt)](auto& txn) mutable {
-        return interruptor::async([this, lomt=std::move(lomt), &txn] {
-          pg.remove_maybe_snapmapped_object(txn, lomt->os.oi.soid);
-        }).then_interruptible(
-	  [FNAME, this, &txn]() mutable {
-	  DEBUGDPP("submitting transaction", pg);
-	  return crimson::os::with_store_do_transaction(
-      shard_services.get_store(pg.get_store_index()),
-      coll,
-      std::move(txn));
-	});
-      });
-    }
-    return seastar::make_ready_future<>();
-  }).safe_then_interruptible([this, soid, epoch_to_freeze, need] {
-    return seastar::do_with(
-      ObjectRecoveryInfo(),
-      [soid, need, this, epoch_to_freeze](auto &recovery_info) {
-      recovery_info.soid = soid;
-      recovery_info.version = need;
-      return on_local_recover_persist(soid, recovery_info,
-                                      true, epoch_to_freeze);
-    });
-  }, PGBackend::load_metadata_ertr::all_same_way(
-      [this, soid, epoch_to_freeze, need] (auto e) {
-      return seastar::do_with(
-        ObjectRecoveryInfo(),
-        [soid, need, this, epoch_to_freeze](auto &recovery_info) {
-        recovery_info.soid = soid;
-        recovery_info.version = need;
-        return on_local_recover_persist(soid, recovery_info,
-                                        true, epoch_to_freeze);
-      });
-    })
-  );
+  // Do not look at the object first. A non-primary shard of an EC pool has
+  // no snap set on its head objects, so they cannot be loaded there, and
+  // the store accepts the removal of an object that does not exist.
+  ceph::os::Transaction txn;
+  co_await interruptor::async([this, &soid, &txn] {
+    pg.remove_maybe_snapmapped_object(txn, soid);
+  });
+  ObjectRecoveryInfo recovery_info;
+  recovery_info.soid = soid;
+  recovery_info.version = need;
+  // removes the object and takes it out of the missing set in one transaction
+  co_await on_local_recover_persist(
+    soid, recovery_info, true, std::move(txn), epoch_to_freeze);
 }
 
 RecoveryBackend::interruptible_future<>
@@ -1486,6 +1477,10 @@ RecoveryBackend::handle_recovery_delete_reply(
 {
   auto& p = m->objects.front();
   hobject_t soid = p.first;
+  if (!is_recovering(soid)) {
+    // that attempt has ended, and the next one sends the delete again
+    return seastar::now();
+  }
   ObjectRecoveryInfo recovery_info;
   recovery_info.version = p.second;
   pg.get_recovery_handler()->on_peer_recover(m->from, soid, recovery_info);
