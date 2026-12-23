@@ -184,3 +184,127 @@ def test_cross_account_topic_publish(sns, s3_alt, iam_alt_root):
 
     s3_alt.put_bucket_notification_configuration(
             Bucket=bucket, NotificationConfiguration=config)
+
+def topic_arn_with(arn, partition=None, service=None, region=None):
+    """the same topic's ARN with other partition, service or region fields"""
+    fields = arn.split(':', 5)
+    if partition:
+        fields[1] = partition
+    if service:
+        fields[2] = service
+    if region:
+        fields[3] = region
+    return ':'.join(fields)
+
+OTHER_ARN_FIELDS = [
+    pytest.param({'partition': 'aws-cn'}, id='partition'),
+    pytest.param({'service': 's3'}, id='service'),
+    pytest.param({'region': 'other'}, id='region'),
+    pytest.param({'partition': 'aws-cn', 'service': 's3', 'region': 'other'}, id='all'),
+]
+
+TOPIC_ACTIONS = ['sns:GetTopicAttributes', 'sns:SetTopicAttributes',
+                 'sns:DeleteTopic', 'sns:Publish']
+
+def create_user_clients(iam_root, policy):
+    path = get_iam_path_prefix()
+    user_name = make_iam_name('User')
+    user = iam_root.create_user(UserName=user_name, Path=path)['User']
+    key = iam_root.create_access_key(UserName=user_name)['AccessKey']
+    iam_root.put_user_policy(UserName=user_name, PolicyName='Policy',
+                             PolicyDocument=json.dumps(policy))
+    kwargs = {'aws_access_key_id': key['AccessKeyId'],
+              'aws_secret_access_key': key['SecretAccessKey']}
+    user_sns = get_iam_root_client(service_name='sns', **kwargs)
+    user_s3 = get_iam_root_client(service_name='s3', region_name=None, **kwargs)
+    return user['Arn'], user_sns, user_s3
+
+def assert_topic_actions_denied(user_sns, user_s3, bucket, arn):
+    with pytest.raises(user_sns.exceptions.AuthorizationErrorException):
+        user_sns.get_topic_attributes(TopicArn=arn)
+    with pytest.raises(user_sns.exceptions.AuthorizationErrorException):
+        user_sns.set_topic_attributes(TopicArn=arn, AttributeName='OpaqueData',
+                                      AttributeValue='changed')
+    with pytest.raises(user_sns.exceptions.AuthorizationErrorException):
+        user_sns.delete_topic(TopicArn=arn)
+    config = {'TopicConfigurations': [{
+        'Id': 'id',
+        'TopicArn': arn,
+        'Events': [ 's3:ObjectCreated:*' ],
+        }]}
+    e = assert_raises(ClientError, user_s3.put_bucket_notification_configuration,
+                      Bucket=bucket, NotificationConfiguration=config)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    assert error_code == 'AccessDenied'
+
+@pytest.mark.iam_account
+@pytest.mark.sns
+@pytest.mark.parametrize('fields', OTHER_ARN_FIELDS)
+def test_account_user_policy_deny_topic_with_other_arn_fields(iam_root, sns, s3, fields):
+    arn = sns.create_topic(Name=get_new_topic_name())['TopicArn']
+    bucket = get_new_bucket_name()
+    s3.create_bucket(Bucket=bucket)
+
+    _, user_sns, user_s3 = create_user_clients(iam_root, {
+        'Version': '2012-10-17',
+        'Statement': [
+            {'Effect': 'Allow', 'Action': ['sns:*', 's3:*'], 'Resource': '*'},
+            {'Effect': 'Deny', 'Action': TOPIC_ACTIONS, 'Resource': arn}]})
+
+    # the Deny names the topic, whatever partition, service or region the
+    # TopicArn of the request spells
+    assert_topic_actions_denied(user_sns, user_s3, bucket, arn)
+    assert_topic_actions_denied(user_sns, user_s3, bucket, topic_arn_with(arn, **fields))
+
+    response = sns.get_topic_attributes(TopicArn=arn)
+    assert response['Attributes']['TopicArn'] == arn
+
+@pytest.mark.iam_account
+@pytest.mark.sns
+@pytest.mark.parametrize('fields', OTHER_ARN_FIELDS)
+def test_account_topic_policy_deny_with_other_arn_fields(iam_root, sns, s3, fields):
+    arn = sns.create_topic(Name=get_new_topic_name())['TopicArn']
+    bucket = get_new_bucket_name()
+    s3.create_bucket(Bucket=bucket)
+
+    user_arn, user_sns, user_s3 = create_user_clients(iam_root, {
+        'Version': '2012-10-17',
+        'Statement': [
+            {'Effect': 'Allow', 'Action': ['sns:*', 's3:*'], 'Resource': '*'}]})
+    policy = json.dumps({
+        'Version': '2012-10-17',
+        'Statement': [{
+            'Effect': 'Deny',
+            'Principal': {'AWS': user_arn},
+            'Action': TOPIC_ACTIONS,
+            'Resource': arn
+            }]
+        })
+    sns.set_topic_attributes(TopicArn=arn, AttributeName='Policy', AttributeValue=policy)
+
+    assert_topic_actions_denied(user_sns, user_s3, bucket, arn)
+    assert_topic_actions_denied(user_sns, user_s3, bucket, topic_arn_with(arn, **fields))
+
+@pytest.mark.iam_account
+@pytest.mark.sns
+@pytest.mark.parametrize('fields', OTHER_ARN_FIELDS)
+def test_account_topic_with_other_arn_fields(sns, fields):
+    arn = sns.create_topic(Name=get_new_topic_name())['TopicArn']
+    other = topic_arn_with(arn, **fields)
+
+    # the topic keeps the ARN that CreateTopic returned
+    response = sns.get_topic_attributes(TopicArn=other)
+    assert response['Attributes']['TopicArn'] == arn
+
+    sns.set_topic_attributes(TopicArn=other, AttributeName='OpaqueData',
+                             AttributeValue='changed')
+    response = sns.get_topic_attributes(TopicArn=arn)
+    assert response['Attributes']['TopicArn'] == arn
+    assert response['Attributes']['OpaqueData'] == 'changed'
+    response = sns.list_topics()
+    assert arn in [p['TopicArn'] for p in response['Topics']]
+
+    sns.delete_topic(TopicArn=other)
+    with pytest.raises(sns.exceptions.NotFoundException):
+        sns.get_topic_attributes(TopicArn=arn)
