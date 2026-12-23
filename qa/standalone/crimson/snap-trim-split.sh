@@ -60,10 +60,19 @@ function start_cluster() {
             --crimson_cpu_num=$REACTORS \
             --crimson-reactor-backend=epoll || return 1
     done
-    local -a type_args=()
     if [ $type = erasure ]; then
         ceph osd erasure-code-profile set ecprofile k=2 m=1 \
             crush-failure-domain=osd || return 1
+    fi
+    create_test_pool $type $pg_num $pgp_num || return 1
+}
+
+function create_test_pool() {
+    local type=$1
+    local pg_num=$2
+    local pgp_num=$3
+    local -a type_args=()
+    if [ $type = erasure ]; then
         type_args=(erasure ecprofile)
     fi
     # pgp_num is less than pg_num, and so does not follow it. No PG moves to
@@ -373,7 +382,7 @@ function make_bulk() {
     head -c 4096 /dev/urandom > $dir/bulk.new
     put_bulk $dir/bulk.old || return 1
     seq 1 $BULK_SNAPS | xargs -P 16 -I{} \
-        ceph osd pool mksnap $POOL bulksnap{} || return 1
+        timeout 60 ceph osd pool mksnap $POOL bulksnap{} || return 1
     put_bulk $dir/bulk.new || return 1
     check_clones $(wc -w <<< "$BULK_SAMPLE") $BULK_SAMPLE || return 1
 }
@@ -400,7 +409,7 @@ function check_and_trim_bulk() {
     check_clones $(wc -w <<< "$BULK_SAMPLE") $BULK_SAMPLE || return 1
     check_bulk $dir old bulksnap1 || return 1
     seq 1 $BULK_SNAPS | xargs -P 16 -I{} \
-        ceph osd pool rmsnap $POOL bulksnap{} || return 1
+        timeout 60 ceph osd pool rmsnap $POOL bulksnap{} || return 1
     wait_for_trim $BULK_SAMPLE || return 1
     check_bulk $dir new || return 1
 }
@@ -423,22 +432,41 @@ function signal_on_log() {
     kill -$signal $pid
 }
 
-# Splits the PGs, and stops each OSD at another moment of the split: signal $3
-# for osd.0, osd.1 and osd.2, each with a pattern for the log and a delay in
-# the arguments that follow. An OSD has done a split in full or not at all: it
-# must start again, and do what is left.
-function split_stop_test() {
+# whether osd.$2 stopped after the split of a PG of the pool began, and before
+# it was committed
+function stopped_in_split() {
     local dir=$1
-    local type=$2
-    local signal=$3
-    shift 3
-    # the shutdown does not wait for the monitor to mark the OSD down
-    local OSD_ARGS="--debug-osd=10 --osd-mon-shutdown-timeout=0"
+    local osd=$2
+    local pool
+    pool=$(ceph osd pool ls detail -f json |
+        jq ".[] | select(.pool_name == \"$POOL\") | .pool_id") || return 1
+    awk -v pool="$pool." '
+        /PGAdvanceMap::split_pg: PGAdvanceMap\(pg=/ {
+            pg = $0
+            sub(/.*PGAdvanceMap\(pg=/, "", pg)
+            sub(/ .*/, "", pg)
+            if (index(pg, pool) != 1)
+                next
+            if (/: start/)
+                splitting[pg] = 1
+            else if (/: split committed/)
+                delete splitting[pg]
+        }
+        END {
+            n = 0
+            for (pg in splitting) {
+                print "stopped during the split of", pg
+                n++
+            }
+            exit n == 0
+        }' $dir/osd.$osd.log
+}
 
-    start_cluster $dir $type 2 1 || return 1
-    make_bulk $dir || return 1
-    save_command_lines $dir
-    ceph osd set noout || return 1
+# Splits the PGs and stops the OSDs, see split_stop_test
+function split_and_stop() {
+    local dir=$1
+    local signal=$2
+    shift 2
 
     local -a pids=() waiting=()
     local id
@@ -468,10 +496,47 @@ function split_stop_test() {
             return 1
         fi
     done
+}
 
-    start_osds $OSDS || return 1
-    set_pg_num 16 || return 1
-    wait_for_clean || return 1
+# Splits the PGs, and stops each OSD at another moment of the split: signal $3
+# for osd.0, osd.1 and osd.2, each with a pattern for the log and a delay in
+# the arguments that follow. An OSD has done a split in full or not at all: it
+# must start again, and do what is left. The moment for osd.0 has to be before
+# its split is committed. If the split was faster, try again with more keys.
+function split_stop_test() {
+    local dir=$1
+    local type=$2
+    local signal=$3
+    shift 3
+    # the shutdown does not wait for the monitor to mark the OSD down
+    local OSD_ARGS="--debug-osd=10 --osd-mon-shutdown-timeout=0"
+    local BULK_SNAPS=$BULK_SNAPS
+
+    start_cluster $dir $type 2 1 || return 1
+    save_command_lines $dir
+    ceph osd set noout || return 1
+
+    local try
+    for try in 1 2 3; do
+        make_bulk $dir || return 1
+        split_and_stop $dir $signal "$@" || return 1
+        local hit=no
+        stopped_in_split $dir 0 && hit=yes
+
+        start_osds $OSDS || return 1
+        set_pg_num 16 || return 1
+        wait_for_clean || return 1
+        [ $hit = yes ] && break
+        if [ $try = 3 ]; then
+            echo "SETUP FAILED: osd.0 never got SIG$signal during a split"
+            return 1
+        fi
+        echo "osd.0 did not get SIG$signal during a split, trying more keys"
+        BULK_SNAPS=$((BULK_SNAPS * 2))
+        delete_pool $POOL || return 1
+        create_test_pool $type 2 1 || return 1
+    done
+
     check_and_trim_bulk $dir || return 1
     check_no_crash $dir || return 1
 }
