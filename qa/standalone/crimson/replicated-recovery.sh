@@ -753,4 +753,53 @@ function TEST_backfill_with_rollback_to_a_missing_clone() {
     no_osd_crashed $dir || return 1
 }
 
+# An OSD that missed a few writes is recovered in the background, without being
+# in the acting set. Clients do not wait for that, except if they roll back an
+# object: the OSD needs the clone for that.
+function TEST_rollback_waits_for_async_recovery() {
+    local dir=$1
+
+    local SIZE=3
+    # in the background no matter how little it is
+    local OSD_ARGS="--osd-async-recovery-min-cost=0"
+    setup_cluster $dir || return 1
+    local names="rolled1 rolled2 rolled3"
+    put_objects $dir kept $names || return 1
+    make_snap $dir $names || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} behind=${acting[2]}
+    echo "acting ${acting[*]}: osd.$behind misses the clones"
+    # nothing is recovered until a client needs it
+    set_max_backfills 0 || return 1
+    stop_osd $dir $behind || return 1
+    wait_for_peered || return 1
+    change_objects $dir "$names" put || return 1
+    start_osd $behind || return 1
+    wait_for_pg_state recovery_wait || return 1
+    acting=($(get_osds $POOL obj))
+    if [ "${acting[0]}" != $p ] || [[ " ${acting[*]} " == *" $behind "* ]]; then
+        echo "SETUP FAILED: acting is ${acting[*]}, osd.$behind is no async recovery target"
+        return 1
+    fi
+
+    change_objects $dir "$names" rollback || return 1
+    local name
+    for name in $names; do
+        # the clone: a head has "head" in place of the number
+        if ! grep -q "need to wait for recovery, [^ ]*:$name:[0-9a-f]* version" $dir/osd.$p.log; then
+            echo "WRONG $name: the rollback did not wait for the clone"
+            return 1
+        fi
+    done
+    if [[ "$(pg_state)" != *recovery_wait* ]]; then
+        echo "SETUP FAILED: the recovery was not held back"
+        return 1
+    fi
+    set_max_backfills 1 || return 1
+    wait_for_clean || return 1
+    check_objects $dir || return 1
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 main replicated-recovery "$@"
