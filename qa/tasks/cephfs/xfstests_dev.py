@@ -306,7 +306,12 @@ class XFSTestsDev(CephFSTestCase):
         """
         Generate local.config for CephFS FUSE client.
         """
-        mon_sock = self.fs.mon_manager.get_msgrv1_mon_socks()[0]
+        # a cluster can have msgr2 addresses only
+        v2_socks = self.fs.mon_manager.get_msgrv2_mon_socks()
+        if v2_socks:
+            mon_sock = 'v2:' + v2_socks[0]
+        else:
+            mon_sock = self.fs.mon_manager.get_msgrv1_mon_socks()[0]
         test_dev = 'ceph-fuse'
         scratch_dev = ''
         # XXX: Please note that ceph_fuse_bin_path is not ideally required
