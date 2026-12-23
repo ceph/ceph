@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Crimson OSDs that stop while they split PGs with many snap mapper keys.
+# Crimson OSDs that stop while they split PGs with many snap mapper keys, and
+# the split of a PG with many objects.
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/pg-split-stop.sh
 
@@ -171,6 +172,83 @@ function TEST_replicated_split_term() {
         'PGAdvanceMap::split_pg: .*: start' 0 \
         'PGAdvanceMap::split_pg: .*: start' 0.05 \
         'PGAdvanceMap::split_pg: .*: start' 0.2
+}
+
+# prints the size of the largest journal record in the log of each OSD, and
+# fails if a record was too large
+function print_largest_records() {
+    local dir=$1
+    local id result=0
+    for id in $OSDS; do
+        echo "osd.$id: $(python3 -c '
+import re, sys
+sizes = [(int(m[1], 16) + int(m[2], 16), m[0])
+         for m in re.finditer(
+             r"record_type=JOURNAL\W*raw_md=0x([0-9a-f]+), data=0x([0-9a-f]+)",
+             sys.stdin.read())]
+if sizes:
+    print("%d journal records, the largest has %d bytes: %s" %
+          (len(sizes), *max(sizes)))
+else:
+    print("no journal record in the log")
+' < <(grep 'record_type=JOURNAL' $dir/osd.$id.log))"
+        if grep 'exceeds max record size' $dir/osd.$id.log; then
+            result=1
+        fi
+    done
+    echo "A record has to fit in a segment:" \
+        "$(ceph-conf --show-config-value seastore_segment_size) bytes"
+    return $result
+}
+
+# SeaStore moves the objects of all new PGs in one transaction, which has to
+# fit in one journal record. See how large the record gets, for example with
+#   SPLIT_OBJECTS=100000 ../qa/run-standalone.sh \
+#       "crimson/pg-split-stop.sh TEST_replicated_split_many_objects_seastore"
+SPLIT_OBJECTS=${SPLIT_OBJECTS:-5000}
+
+function TEST_replicated_split_many_objects_seastore() {
+    local dir=$1
+    local STORE=seastore
+    # one step with many objects can take longer than usual
+    local WAIT_FOR_CLEAN_TIMEOUT=600
+
+    start_cluster $dir replicated 1 1 || return 1
+    timeout 7200 rados -p $POOL bench 7200 write -b 4096 -t 64 \
+        --max-objects $SPLIT_OBJECTS --run-name many --no-cleanup \
+        > $dir/bench.out || return 1
+    wait_for_clean || return 1
+
+    # logs each record, so not before
+    local id
+    for id in $OSDS; do
+        ceph tell osd.$id config set debug_seastore_journal 10/10 || return 1
+    done
+    local result=0
+    set_pg_num 32 && wait_for_clean || result=1
+    print_largest_records $dir || result=1
+    check_no_crash $dir || return 1
+    [ $result = 0 ] || return 1
+    for id in $OSDS; do
+        ceph tell osd.$id config set debug_seastore_journal 0/5 || return 1
+    done
+
+    local n
+    n=$(ceph pg ls-by-pool $POOL clean -f json | jq '.pg_stats | length')
+    if [ "$n" != 32 ]; then
+        ceph pg ls-by-pool $POOL
+        echo "$n PGs are clean, not 32"
+        return 1
+    fi
+    n=$(timeout 600 rados -p $POOL ls | grep -c '^benchmark_data_') || return 1
+    if [ "$n" != $SPLIT_OBJECTS ]; then
+        echo "the pool has $n objects, not $SPLIT_OBJECTS"
+        return 1
+    fi
+    # compares the content, too
+    timeout 7200 rados -p $POOL bench 7200 seq -t 64 --run-name many \
+        > $dir/bench.out || return 1
+    check_no_crash $dir || return 1
 }
 
 main pg-split-stop "$@"
