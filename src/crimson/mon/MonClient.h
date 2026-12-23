@@ -81,6 +81,9 @@ class Client : public crimson::net::Dispatcher,
   // set when _finish_auth() makes a pending connection the active one, and
   // taken by the one reopen_session() that then opens its session
   bool session_to_open = false;
+  /// start() waits for it, whichever hunt brings the session. It fails if a
+  /// monitor refuses us and none accepts us.
+  std::optional<seastar::promise<>> first_session;
   /// monitors that have had their turn. The next hunt takes others, if any.
   std::set<std::string> tried;
   seastar::timer<seastar::lowres_clock> timer;
@@ -239,7 +242,9 @@ private:
   // @param rank, rank of the monitor to be connected, if it is less than 0,
   //              try to connect to all monitors in monmap, until one of them
   //              is connected.
-  // @return true if a connection to monitor is established
+  // @return true if a connection to monitor is established. A monitor that
+  //         refuses us is no error here, only for start(): the callers in the
+  //         background have nobody to report it to.
   seastar::future<bool> reopen_session(int rank);
   /// up to n of the best monitors that were not tried yet
   std::vector<unsigned> get_random_mons(unsigned n);

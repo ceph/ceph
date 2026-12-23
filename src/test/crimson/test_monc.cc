@@ -328,6 +328,8 @@ struct monc_test_t : public seastar_test_suite_t {
   bool wait_for_session(unsigned n) {
     return eventually(10s, [this, n] { return client->sessions >= n; });
   }
+
+  void lose_session_and_be_refused();
 };
 
 TEST_F(monc_test_t, opens_a_session)
@@ -401,5 +403,82 @@ TEST_F(monc_test_t, keeps_the_session_with_a_slow_monitor)
     seastar::sleep(5s).get();
     EXPECT_EQ(mon.auth_requests, 1u)
       << "WRONG: the client has left a monitor that answers";
+  });
+}
+
+// A new key does not reach all monitors at the same moment.
+TEST_F(monc_test_t, one_monitor_refuses_and_another_accepts)
+{
+  run_async([this] {
+    auto& a = start_mon();
+    auto& b = start_mon();
+    a.refuse = true;
+    // so that mon.a is the first to answer
+    b.set_auth_delay(1s);
+    start_client({&a, &b});
+    ASSERT_TRUE(wait_for_start()) << "WRONG: start() does not end";
+    ASSERT_GE(a.auth_requests, 1u) << "SETUP FAILED: mon.a was not asked";
+    ASSERT_GE(b.auth_requests, 1u) << "SETUP FAILED: mon.b was not asked";
+    EXPECT_TRUE(*client->started)
+      << "WRONG: start() fails although mon.b accepts us";
+  });
+}
+
+// A client with a session loses it, and the only monitor refuses it from then
+// on. The next hunt is a minute away.
+void monc_test_t::lose_session_and_be_refused()
+{
+  set_option("mon_client_hunt_interval", "60");
+  set_option("mon_client_ping_interval", "60");
+  auto& mon = start_mon();
+  start_client({&mon});
+  ASSERT_TRUE(wait_for_session(1)) << "SETUP FAILED: no session";
+  ASSERT_EQ(mon.auth_requests, 1u) << "SETUP FAILED: more than one attempt";
+
+  mon.refuse = true;
+  mon.drop_connections();
+  ASSERT_TRUE(eventually(10s, [&mon] { return mon.auth_requests > 1; }))
+    << "SETUP FAILED: the client was not refused";
+  // The messenger tries a connection again after 0.2, 0.6, 1.4 and 3 seconds.
+  seastar::sleep(4s).get();
+}
+
+TEST_F(monc_test_t, closes_a_refused_connection)
+{
+  run_async([this] {
+    lose_session_and_be_refused();
+    if (!HasFatalFailure()) {
+      EXPECT_EQ(mons.front()->auth_requests, 2u)
+        << "WRONG: the client goes on with a connection that was refused";
+    }
+  });
+}
+
+TEST_F(monc_test_t, exits_when_all_monitors_refuse)
+{
+  // This process has a reactor: start a new one instead of a fork().
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  // Without the exit, this says that it "failed to die".
+  EXPECT_EXIT({
+    run_async([this] {
+      set_option("auth_exit_on_failure", "42");
+      lose_session_and_be_refused();
+    });
+  }, ::testing::ExitedWithCode(42), "");
+}
+
+// A client that ends the wait for an authentication twice writes to freed
+// memory. That is not always noticed, so try it a few times.
+TEST_F(monc_test_t, start_fails_when_refused)
+{
+  run_async([this] {
+    auto& mon = start_mon();
+    mon.refuse = true;
+    for (int i = 0; i < 10; i++) {
+      start_client({&mon});
+      ASSERT_TRUE(wait_for_start()) << "WRONG: start() does not end";
+      EXPECT_FALSE(*client->started) << "WRONG: start() succeeds";
+      stop_client();
+    }
   });
 }

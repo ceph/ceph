@@ -74,6 +74,25 @@ function wait_until_moved() {
     return 1
 }
 
+# comes_up_again <osd>
+#
+# Mark the OSD down, and wait until it has told a monitor that it is up. Only an
+# OSD that gets new maps from a monitor, and can send it messages, does that.
+function comes_up_again() {
+    local id=$1
+    local up_from=".osds[] | select(.osd == $id and .up == 1) | .up_from"
+    local before after i
+    before=$(ceph osd dump -f json | jq "$up_from") || return 1
+    ceph osd down $id || return 1
+    for ((i = 0; i < 120; i++)); do
+        after=$(timeout 60 ceph osd dump -f json | jq "$up_from")
+        [ ${after:-0} -gt ${before:-0} ] && return 0
+        sleep 1
+    done
+    echo "WRONG: osd.$id does not come up again"
+    return 1
+}
+
 # without_each_osd <dir> <osds> <command>...
 #
 # Run the command with each of these OSDs down in turn: with all of them up,
