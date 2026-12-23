@@ -362,6 +362,24 @@ private:
   void request_range(const hobject_t &start) override;
   void reserve_range(const hobject_t &start, const hobject_t &end) override;
   void release_range() override;
+
+  /**
+   * version_to_await
+   *
+   * An EC write that changes only part of a stripe is not sent to the data
+   * shards it leaves alone.  Such a shard never sees the version of that
+   * write, so it must wait for the last write to [start, end) that it took
+   * part in.
+   *
+   * @param target  the shard about to be scanned
+   * @param version the newest write to [start, end)
+   * @return the version target has to apply before it scans the range
+   */
+  eversion_t version_to_await(
+    pg_shard_t target,
+    const eversion_t &version,
+    const hobject_t &start,
+    const hobject_t &end) const;
   void scan_range(
     pg_shard_t target,
     eversion_t version,

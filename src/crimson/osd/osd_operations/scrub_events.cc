@@ -162,12 +162,13 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   // the committed log.  This mirrors classic OSD's search_log_for_updates()
   // and ensures we wait for any in-flight write in the scrub range before
   // starting the scan, closing the race between wait_scrub() and log_operation().
+  // An error entry records a failed request.  It changes no object, and no
+  // on_log_update() follows it, so a scan must not wait for one.
+  auto in_range = [this](const pg_log_entry_t& e) {
+    return !e.is_error() && e.soid >= begin && e.soid < end;
+  };
   auto& projected = pg.projected_log.log;
-  auto pi = find_if(
-    projected.crbegin(), projected.crend(),
-    [this](const auto& e) -> bool {
-	return e.soid >= begin && e.soid < end;
-    });
+  auto pi = find_if(projected.crbegin(), projected.crend(), in_range);
   if (pi != projected.crend()) {
     scrubber.machine.process_event(
 	scrub::ScrubContext::reserve_range_complete_t{pi->version});
@@ -175,11 +176,7 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   }
 
   auto& log = pg.peering_state.get_pg_log().get_log().log;
-  auto p = find_if(
-    log.crbegin(), log.crend(),
-    [this](const auto& e) -> bool {
-	return e.soid >= begin && e.soid < end;
-    });
+  auto p = find_if(log.crbegin(), log.crend(), in_range);
 
   if (p == log.crend()) {
     scrubber.machine.process_event(
