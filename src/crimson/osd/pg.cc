@@ -1712,8 +1712,22 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
                                        eversion_t(), 0,
                                        reqid, utime_t(),
                                        result));
-  if (op_info.allows_returnvec()) {
-    log_entries.back().set_op_returns(m->ops);
+  // for the reply to a resent request
+  log_entries.back().set_op_returns(m->ops);
+  if (!op_info.allows_returnvec()) {
+    // The client gets the output of a write that has not changed anything, and
+    // a resent request should get the same. But there can be a lot of it, for
+    // example if there was a read before the op that failed, and the client
+    // has not asked for it. Keep only what is small.
+    //
+    // With RETURNVEC all of it is logged, whatever its length, as on the
+    // classic OSD. The limit in run_executer() is only for a write that has
+    // changed something.
+    for (auto &op_return : log_entries.back().op_returns) {
+      if (op_return.bl.length() > local_conf()->osd_max_write_op_reply_len) {
+	op_return.bl.clear();
+      }
+    }
   }
   const eversion_t version = log_entries.rbegin()->version;
   co_await submit_log_entries(std::move(log_entries), rep_tid);

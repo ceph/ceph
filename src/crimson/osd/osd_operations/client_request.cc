@@ -769,11 +769,7 @@ ClientRequest::do_process(
     co_return;
   }
 
-  // If the request is executed again, e.g. after an interval change, drop the
-  // output of the first time: a class method appends to it.
-  for (auto &osd_op : m->ops) {
-    osd_op.outdata.clear();
-  }
+  m->begin_execution();
   OpsExecuter ox(pg, obc, op_info, *m, get_remote_connection(), snapc);
   std::optional<std::error_code> ret;
   try {
@@ -839,6 +835,19 @@ ClientRequest::do_process(
     auto logged = interruptor::now();
     if (ret) {
       assert(should_log_error(*ret));
+      // For all ops except for CMPEXT, the correct error value is encoded
+      // in ret. For CMPEXT, osdop.rval has the actual error value. The log
+      // needs it as well, for the reply to a resent request.
+      if (ret->value() == ct_error::cmp_fail_error_value) {
+	assert(!m->ops.empty());
+	for (auto &osdop : m->ops) {
+	  if (osdop.rval < 0 && !(osdop.op.flags & CEPH_OSD_OP_FLAG_FAILOK)) {
+	    ret = std::error_code(-osdop.rval.code, std::generic_category());
+	    break;
+	  }
+	  outb += osdop.outdata.length();
+	}
+      }
       if (op_info.may_write()) {
 	auto rep_tid = pg->shard_services.get_tid();
 	auto version = co_await pg->submit_error_log(
@@ -911,23 +920,6 @@ ClientRequest::do_process(
 
     auto reply = crimson::make_message<MOSDOpReply>(
       m.get(), err, pg->get_osdmap_epoch(), 0, false);
-
-    if (!m->ops.empty() && m->ops.back().op.flags & CEPH_OSD_OP_FLAG_FAILOK) {
-      reply->set_result(0);
-    }
-
-    // For all ops except for CMPEXT, the correct error value is encoded
-    // in e. For CMPEXT, osdop.rval has the actual error value.
-    if (err == -ct_error::cmp_fail_error_value) {
-      assert(!m->ops.empty());
-      for (auto &osdop : m->ops) {
-	if (osdop.rval < 0) {
-	  reply->set_result(osdop.rval);
-	  break;
-	}
-        outb += osdop.outdata.length();
-      }
-    }
 
     pg->add_client_request_lat(
       *this,

@@ -8,8 +8,11 @@
 # its connection because it is told to drop connections that were idle for two
 # seconds, and nothing comes in while it waits for the write.
 #
-# The last tests are about the messages between the OSDs: what arrives after
-# the PG has got into a new interval must be ignored.
+# TEST_late_* are about the messages between the OSDs: what arrives after the PG
+# has got into a new interval must be ignored.
+#
+# TEST_failed_copy_runs_again is about a request that fails the first time, and
+# succeeds when the primary runs it again after a new interval.
 #
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-resent-write.sh
@@ -365,6 +368,86 @@ function TEST_lost_write_bluestore() {
 
 function TEST_lost_write_seastore() {
     lost_write_test $1 seastore
+}
+
+# A client that writes an object only if it has the right data. There is no
+# object, which counts as zeros, so byte 5 is the first that differs. The
+# result tells the client where it was. python-rados has no way to ask for the
+# result of one op.
+function compare_client() {
+    cat > $1 <<'EOF_CLIENT'
+import ctypes
+import sys
+
+pool, obj = (arg.encode() for arg in sys.argv[1:])
+librados = ctypes.CDLL('librados.so.2')
+librados.rados_create_write_op.restype = ctypes.c_void_p
+
+
+def check(what, ret):
+    if ret < 0:
+        sys.exit(f'WRONG {what} failed with {ret}')
+
+
+cluster = ctypes.c_void_p()
+ioctx = ctypes.c_void_p()
+check('create', librados.rados_create(ctypes.byref(cluster), None))
+check('parse', librados.rados_conf_parse_env(cluster, None))
+check('set', librados.rados_conf_set(
+    cluster, b'ms_connection_idle_timeout', b'2'))
+check('connect', librados.rados_connect(cluster))
+check('ioctx', librados.rados_ioctx_create(cluster, pool,
+                                           ctypes.byref(ioctx)))
+op = ctypes.c_void_p(librados.rados_create_write_op())
+data = bytes(5) + b'data'
+compared = ctypes.c_int(-1)
+librados.rados_write_op_cmpext(op, data, ctypes.c_size_t(len(data)),
+                               ctypes.c_uint64(0), ctypes.byref(compared))
+librados.rados_write_op_write_full(op, data, ctypes.c_size_t(len(data)))
+result = librados.rados_write_op_operate(op, ioctx, obj, None, 0)
+print(f'result {result}, the comparison returned {compared.value}')
+MAX_ERRNO = 4095
+if result != -MAX_ERRNO - 5 or compared.value != result:
+    sys.exit(f'WRONG both should be {-MAX_ERRNO - 5}')
+EOF_CLIENT
+}
+
+# The reply to the resent request must tell where the comparison failed.
+function resent_compare_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about resent writes"
+        return 1
+    fi
+    local name=compared
+    compare_client $dir/compare.py
+    local -a acting=($(get_osds $POOL $name))
+    local primary=${acting[0]}
+    local frozen=${acting[1]}
+
+    kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
+    (
+        timeout 240 python3 $dir/compare.py $POOL $name > $dir/$name.err 2>&1
+        echo $? > $dir/$name.rc.new
+        mv $dir/$name.rc.new $dir/$name.rc
+    ) &
+    wait_for_resends $dir $primary $name || return 1
+    local result=0
+    not_done_yet $dir $name || result=1
+    kill -CONT $(cat $dir/osd.$frozen.pid) || return 1
+    wait_for_client $dir $name 0 || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_resent_compare_bluestore() {
+    resent_compare_test $1 bluestore
+}
+
+function TEST_resent_compare_seastore() {
+    resent_compare_test $1 seastore
 }
 
 # A client that sends three writes at once: the first half of an object, zeros
@@ -732,6 +815,106 @@ function TEST_late_writes_bluestore() {
 
 function TEST_late_writes_seastore() {
     late_writes_test $1 seastore
+}
+
+# how often osd.$2 has begun to read the source of a copy
+function copies_started() {
+    grep -c 'copy_from.* uv[0-9]* max_len [0-9]*' $1/osd.$2.log
+}
+
+# An object is copied that does not exist. The primary has logged the error,
+# but no other shard has, so the client does not know it yet. Then both shards
+# go down, and one of them comes back. Peering drops the error from the log,
+# and the primary runs the same request again. By now the source is there, so
+# the copy is done, and the client must not get the error of the first time.
+#
+# The client may not know that the shards were down: it would send the request
+# again, and ignore the reply to the first one.
+function failed_copy_runs_again_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about a request that runs again"
+        return 1
+    fi
+    make_file $dir/copied.data
+    timeout 120 rados -p $POOL put first $dir/copied.data || return 1
+    local -a acting=($(get_osds $POOL copied))
+    local primary=${acting[0]} back=${acting[1]} later=${acting[2]}
+
+    # the source has its only copy on the primary of the target
+    ceph config set mon mon_allow_pool_size_one true || return 1
+    create_pool srcpool 8 8 replicated || return 1
+    ceph osd pool set srcpool size 1 --yes-i-really-mean-it || return 1
+    wait_for_clean || return 1
+    local i source=
+    for ((i = 1; i <= 100; i++)); do
+        if [ "$(get_osds srcpool source$i)" = $primary ]; then
+            source=source$i
+            break
+        fi
+    done
+    if [ -z "$source" ]; then
+        echo "SETUP FAILED: osd.$primary has no PG of srcpool"
+        return 1
+    fi
+
+    local id
+    for id in $back $later; do
+        kill -STOP $(cat $dir/osd.$id.pid) || return 1
+    done
+    local errors=$(logged_errors $dir $primary)
+    local copies=$(copies_started $dir $primary)
+    (
+        timeout 400 rados --objecter-tick-interval=600 --objecter-timeout=600 \
+            -p srcpool --target-pool $POOL cp $source copied 2> $dir/copied.err
+        echo $? > $dir/copied.rc.new
+        mv $dir/copied.rc.new $dir/copied.rc
+    ) &
+    if ! wait_until 60 has_logged_errors $dir $primary $((errors + 1)); then
+        echo "SETUP FAILED: the error was not logged"
+        return 1
+    fi
+    timeout 120 rados -p srcpool put $source $dir/copied.data || return 1
+    local result=0
+    not_done_yet $dir copied || return 1
+
+    # Both go down in the same map: there may be no interval with one of them, or
+    # the PG waits for that one as it may have taken writes.
+    ceph osd set nodown || return 1
+    for id in $back $later; do
+        kill_daemons $dir KILL osd.$id || return 1
+    done
+    ceph osd down --definitely-dead $back $later || return 1
+    for id in $back $later; do
+        wait_for_osd down $id || return 1
+    done
+    ceph osd unset nodown || return 1
+    start_osds $back || return 1
+    wait_for_client $dir copied 0 || result=1
+    if [ $(($(copies_started $dir $primary) - copies)) -lt 2 ]; then
+        echo "SETUP FAILED: the request has not run a second time"
+        return 1
+    fi
+    check_data $dir copied $dir/copied.data || result=1
+    start_osds $later || return 1
+    # its PGs have a single copy, so they cannot peer without that OSD
+    delete_pool srcpool || return 1
+    wait_for_clean || return 1
+    no_osd_crashed $dir || result=1
+    [ $result = 0 ] || return 1
+    on_every_shard $dir check_data $dir copied $dir/copied.data || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_failed_copy_runs_again_bluestore() {
+    failed_copy_runs_again_test $1 bluestore
+}
+
+function TEST_failed_copy_runs_again_seastore() {
+    failed_copy_runs_again_test $1 seastore
 }
 
 main ec-resent-write "$@"

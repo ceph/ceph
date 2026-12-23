@@ -1304,5 +1304,57 @@ TEST_P(LibRadosIoECPP, ZeroAndTruncateSameRequest) {
   }
 }
 
+// An op with the flag FAILOK can fail without failing the request. It must not
+// hide that another op of the request did fail.
+static void check_failok_hides_no_other_error(IoCtx& ioctx)
+{
+  const std::string oid = "failok";
+  bufferlist bl, new_bl;
+  bl.append("ceph");
+  new_bl.append("CEPH");
+  ASSERT_EQ(0, write_full_copy(ioctx, oid, bl));
+
+  auto expect_unchanged = [&] {
+    bufferlist read_bl;
+    ASSERT_EQ((int)bl.length(), ioctx.read(oid, read_bl, 0, 0));
+    ASSERT_TRUE(bl.contents_equal(read_bl));
+  };
+
+  {
+    ObjectWriteOperation op;
+    op.create(true);
+    op.write_full(new_bl);
+    op.set_alloc_hint(4096, 4096); // librados gives it FAILOK
+    ASSERT_EQ(-EEXIST, ioctx.operate(oid, &op));
+    ASSERT_NO_FATAL_FAILURE(expect_unchanged());
+  }
+  {
+    ObjectWriteOperation op;
+    op.cmpext(0, new_bl, nullptr);
+    op.write_full(new_bl);
+    op.set_alloc_hint(4096, 4096);
+    ASSERT_EQ(-MAX_ERRNO, ioctx.operate(oid, &op));
+    ASSERT_NO_FATAL_FAILURE(expect_unchanged());
+  }
+  {
+    // the error is the one of the op that failed the request
+    ObjectWriteOperation op;
+    op.create(true);
+    op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+    op.cmpext(0, new_bl, nullptr);
+    op.write_full(new_bl);
+    ASSERT_EQ(-MAX_ERRNO, ioctx.operate(oid, &op));
+    ASSERT_NO_FATAL_FAILURE(expect_unchanged());
+  }
+}
+
+TEST_P(LibRadosIoPP, FailokHidesNoOtherError) {
+  check_failok_hides_no_other_error(ioctx);
+}
+
+TEST_P(LibRadosIoECPP, FailokHidesNoOtherError) {
+  check_failok_hides_no_other_error(ioctx);
+}
+
 INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosIoPP);
 INSTANTIATE_TEST_SUITE_P_EC(LibRadosIoECPP);
