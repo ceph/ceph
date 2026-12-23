@@ -1508,10 +1508,12 @@ void BtreeLBAManager::update_paddr_sync(
   while (!iter.is_end() &&
          iter.get_key() + iter.get_val().len <= laddr + len) {
     assert(iter.get_leaf_node()->is_pending());
+    const bool last =
+      iter.get_key() + iter.get_val().len == laddr + len;
     if (iter.get_val().pladdr.is_laddr() ||
         iter.get_val().pladdr.get_paddr().is_zero()) {
       TRACET("skipping mapping {}~{}", t, iter.get_key(), iter.get_val());
-      if (!iter.next_sync(c)) {
+      if (last || !iter.next_sync(c)) {
         // can't reach the next mapping, which means the next
         // mapping mustn't have been touched by the current
         // transactions, we don't need to continue, just leave
@@ -1530,7 +1532,7 @@ void BtreeLBAManager::update_paddr_sync(
     if (child->is_initial_pending() ||
         child->get_paddr() != paddr + off) {
       TRACET("{} is not the moved extent, skipping", t, *child);
-      if (!iter.next_sync(c)) {
+      if (last || !iter.next_sync(c)) {
         // can't reach the next mapping, which means the next
         // mapping mustn't have been touched by the current
         // transactions, we don't need to continue, just leave
@@ -1571,7 +1573,7 @@ void BtreeLBAManager::update_paddr_sync(
         cursor->get_extent_type()},
       nullptr,
       modification_t::TRANS_SYNC);
-    if (!iter.next_sync(c)) {
+    if (last || !iter.next_sync(c)) {
       // can't reach the next mapping, which means the next
       // mapping mustn't have been touched by the current
       // transactions, we don't need to continue, just leave
