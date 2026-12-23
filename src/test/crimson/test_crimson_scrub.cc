@@ -936,10 +936,7 @@ INSTANTIATE_TEST_SUITE_P(
   }
 );
 
-/* Tests only valid on head objects.  Replica-only because when the primary
- * has a snapset attr error (SNAPSET_MISSING/CORRUPTED), the implementation
- * routes it through snapset_errors (not object_errors) — that path is
- * covered separately by TestSnapSetPrimaryAttrError below. */
+/* Tests only valid on head objects. */
 INSTANTIATE_TEST_SUITE_P(
   SingleErrorHEAD,
   TestSingleError,
@@ -948,7 +945,7 @@ INSTANTIATE_TEST_SUITE_P(
       test_obj_t::make_head("Small", "foo").set_size(64),
       test_obj_t::make_head("ReplicatedRBD", "foo2").set_size(4<<20)
     ),
-    ::testing::Values(false), // replica only
+    ::testing::Bool(),  // on the primary, or on a replica
     ::testing::ValuesIn(
       test_cases_begin<SingleErrorTestCase::restriction_t::HEAD_ONLY>(),
       test_cases_end<SingleErrorTestCase::restriction_t::HEAD_ONLY>())
@@ -2031,7 +2028,7 @@ TEST(ReplicaSnapsetErrors, BothShardsBadSnapset) {
     "Expected SNAPSET_MISSING in snapset_errors or replica_snapset_errors";
 
   // The head's SNAPSET_MISSING shard errors must appear in object_errors
-  // (promoted by has_replica_snapset_shard_errors).
+  // (as in any pool with several copies).
   EXPECT_GE(ret.object_errors.size(), 1u);
 }
 
