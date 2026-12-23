@@ -2342,6 +2342,22 @@ void PG::C_DeleteMore::complete(int r) {
   delete this;
 }
 
+// Holds the PG until its last removal transaction has committed. A stopping
+// OSD deletes it without running it, so all the work is in the destructor.
+class C_PGRemovalCommitted : public Context {
+  OSDService *osd;
+  PGRef pg;
+public:
+  C_PGRemovalCommitted(OSDService *osd, PG *pg) : osd(osd), pg(pg) {
+    osd->pg_removal_queued();
+  }
+  ~C_PGRemovalCommitted() override {
+    pg.reset();  // before OSD::shutdown() goes on
+    osd->pg_removal_released();
+  }
+  void finish(int) override {}
+};
+
 std::pair<ghobject_t, bool> PG::do_delete_work(
   ObjectStore::Transaction &t,
   ghobject_t _next)
@@ -2448,7 +2464,7 @@ std::pair<ghobject_t, bool> PG::do_delete_work(
       PGRef pgref(this);
       PGLog::clear_info_log(info.pgid, &t);
       t.remove_collection(coll);
-      t.register_on_commit(new ContainerContext<PGRef>(pgref));
+      t.register_on_commit(new C_PGRemovalCommitted(osd, this));
       t.register_on_applied(new ContainerContext<PGRef>(pgref));
       osd->store->queue_transaction(ch, std::move(t));
     }
