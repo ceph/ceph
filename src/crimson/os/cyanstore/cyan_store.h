@@ -176,13 +176,21 @@ public:
     int _truncate(const coll_t& cid, const ghobject_t& oid, uint64_t size);
     int _clone(const coll_t& cid, const ghobject_t& oid,
 	       const ghobject_t& noid);
+    int _clone_range(const coll_t& cid, const ghobject_t& oid,
+		     const ghobject_t& noid,
+		     uint64_t srcoff, uint64_t len, uint64_t dstoff);
+    int _rename(const coll_t& cid, const ghobject_t& oid,
+		const ghobject_t& noid);
     int _setattrs(const coll_t& cid, const ghobject_t& oid,
 		  std::map<std::string,bufferlist>&& aset);
     int _rm_attr(const coll_t& cid, const ghobject_t& oid,
 		 std::string_view name);
     int _rm_attrs(const coll_t& cid, const ghobject_t& oid);
     int _create_collection(const coll_t& cid, int bits);
+    int _split_collection(const coll_t& cid, const coll_t& dest_cid,
+			  int bits, int rem);
     int _merge_collection(const coll_t& cid, const coll_t& dest_cid, int bits);
+    int _set_collection_bits(const coll_t& cid, int bits);
     int _remove_collection(const coll_t& cid);
     boost::intrusive_ptr<Collection> _get_collection(const coll_t& cid);
 
