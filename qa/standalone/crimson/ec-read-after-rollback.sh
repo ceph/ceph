@@ -55,8 +55,11 @@ function setup_cluster() {
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
+        # A stopped shard does not renew the read lease. It must not run out
+        # during a test: all requests would wait then.
         run_crimson_osd $dir $id "${store_args[@]}" \
-            --crimson-reactor-backend=epoll --debug-osd=20 || return 1
+            --crimson-reactor-backend=epoll --debug-osd=20 \
+            --osd_pool_default_read_lease_ratio=10 || return 1
     done
     # the first $STRIPE_UNIT of an object are on shard 0, the next on shard 1
     ceph osd erasure-code-profile set ecprofile k=$K m=1 stripe_unit=$STRIPE_UNIT \
@@ -254,7 +257,7 @@ function read_after_rollback_test() {
     for id in $OSDS; do
         echo "without osd.$id"
         kill_daemons $dir KILL osd.$id || return 1
-        ceph osd down $id || return 1
+        ceph osd down --definitely-dead $id || return 1
         wait_for_osd down $id || return 1
         wait_for_peered || return 1
         check_objects $dir || result=1

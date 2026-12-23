@@ -108,6 +108,7 @@ public:
       CommonPGPipeline::WaitPGReady::BlockingEvent,
       PG_OSDMapGate::OSDMapBlocker::BlockingEvent,
       PGActivationBlocker::BlockingEvent,
+      PGReadableBlocker::BlockingEvent,
       CommonPGPipeline::GetOBC::BlockingEvent,
       CommonOBCPipeline::Process::BlockingEvent,
       scrub::PGScrubber::BlockingEvent,
@@ -254,6 +255,9 @@ private:
   template <typename FuncT>
   interruptible_future<> with_sequencer(FuncT&& func);
   interruptible_future<> reply_op_error(const Ref<PG>& pg, int err);
+
+  /// On the primary only: a replica has to reject the request instead
+  interruptible_future<> wait_for_readable(instance_handle_t &ihref, PG &pg);
 
   interruptible_future<> do_process(
     instance_handle_t &ihref,

@@ -6,6 +6,7 @@ overrides:
       - OSD_HOST_DOWN
       - OSD_ROOT_DOWN
       - PG_AVAILABILITY
+      - marked LAGGY
     osd-mkfs-args:
       - --crimson_cpu_num
       - "3"

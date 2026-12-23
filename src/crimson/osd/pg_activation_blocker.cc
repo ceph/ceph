@@ -33,4 +33,31 @@ seastar::future<> PGActivationBlocker::stop()
   return seastar::now();
 }
 
+void PGReadableBlocker::dump_detail(Formatter *f) const
+{
+  f->dump_stream("pgid") << pg->get_pgid();
+}
+
+void PGReadableBlocker::unblock()
+{
+  if (p.available()) {
+    // stopped, and nobody may wait any more
+    return;
+  }
+  p.set_value();
+  p = {};
+}
+
+seastar::future<>
+PGReadableBlocker::wait(PGReadableBlocker::BlockingEvent::TriggerI&& trigger)
+{
+  return trigger.maybe_record_blocking(p.get_shared_future(), *this);
+}
+
+seastar::future<> PGReadableBlocker::stop()
+{
+  p.set_exception(crimson::common::system_shutdown_exception());
+  return seastar::now();
+}
+
 } // namespace crimson::osd

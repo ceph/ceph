@@ -34,6 +34,7 @@ struct LttngBackend
     PGMap::PGCreationBlockingEvent::Backend,
     PG_OSDMapGate::OSDMapBlocker::BlockingEvent::Backend,
     PGActivationBlocker::BlockingEvent::Backend,
+    PGReadableBlocker::BlockingEvent::Backend,
     scrub::PGScrubber::BlockingEvent::Backend,
     ClientRequest::CompletionEvent::Backend,
     CommonOBCPipeline::Process::BlockingEvent::Backend,
@@ -100,6 +101,11 @@ struct LttngBackend
   void handle(PGActivationBlocker::BlockingEvent& ev,
               const Operation& op,
               const PGActivationBlocker& blocker) override {
+  }
+
+  void handle(PGReadableBlocker::BlockingEvent& ev,
+              const Operation& op,
+              const PGReadableBlocker& blocker) override {
   }
 
   void handle(scrub::PGScrubber::BlockingEvent& ev,
@@ -163,6 +169,7 @@ struct HistoricBackend
     PGMap::PGCreationBlockingEvent::Backend,
     PG_OSDMapGate::OSDMapBlocker::BlockingEvent::Backend,
     PGActivationBlocker::BlockingEvent::Backend,
+    PGReadableBlocker::BlockingEvent::Backend,
     scrub::PGScrubber::BlockingEvent::Backend,
     ClientRequest::CompletionEvent::Backend,
     CommonOBCPipeline::Process::BlockingEvent::Backend,
@@ -229,6 +236,11 @@ struct HistoricBackend
   void handle(PGActivationBlocker::BlockingEvent& ev,
               const Operation& op,
               const PGActivationBlocker& blocker) override {
+  }
+
+  void handle(PGReadableBlocker::BlockingEvent& ev,
+              const Operation& op,
+              const PGReadableBlocker& blocker) override {
   }
 
   void handle(scrub::PGScrubber::BlockingEvent& ev,

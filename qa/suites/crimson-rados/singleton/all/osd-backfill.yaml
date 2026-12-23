@@ -22,6 +22,7 @@ tasks:
       - \(OSD_
       - \(PG_
       - \(OBJECT_
+      - marked LAGGY
     conf:
       osd:
         osd min pg log entries: 5

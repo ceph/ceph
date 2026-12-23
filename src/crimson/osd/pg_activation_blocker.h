@@ -32,4 +32,26 @@ public:
   seastar::future<> stop();
 };
 
+/// Holds the client requests while the PG is active but may not serve them,
+/// see PG::check_readable()
+class PGReadableBlocker : public crimson::BlockerT<PGReadableBlocker> {
+  PG *pg;
+
+  seastar::shared_promise<> p;
+
+protected:
+  void dump_detail(Formatter *f) const;
+
+public:
+  static constexpr const char *type_name = "PGReadableBlocker";
+  using Blocker = PGReadableBlocker;
+
+  PGReadableBlocker(PG *pg) : pg(pg) {}
+  void unblock();
+  /// Resolves with the next unblock(). The PG may be unreadable again by
+  /// then, so the caller has to check.
+  seastar::future<> wait(PGReadableBlocker::BlockingEvent::TriggerI&&);
+  seastar::future<> stop();
+};
+
 } // namespace crimson::osd

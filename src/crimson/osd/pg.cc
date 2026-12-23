@@ -150,7 +150,8 @@ PG::PG(
       pgid.get_split_bits(pool.get_pg_num()),
       pgid.pool(),
       pgid.shard),
-    wait_for_active_blocker(this)
+    wait_for_active_blocker(this),
+    wait_for_readable_blocker(this)
 {
   scrubber.initiate();
   // MissingLoc takes ownership of the predicates.
@@ -369,9 +370,33 @@ void PG::recheck_readable()
     publish_stats_to_osd();
     if (!peering_state.state_test(PG_STATE_WAIT) &&
 	!peering_state.state_test(PG_STATE_LAGGY)) {
-      // TODO: requeue ops waiting for readable
+      wait_for_readable_blocker.unblock();
     }
   }
+}
+
+bool PG::check_readable()
+{
+  if (peering_state.state_test(PG_STATE_WAIT) ||
+      peering_state.state_test(PG_STATE_LAGGY)) {
+    return false;
+  }
+  const auto mnow = shard_services.get_mnow();
+  const auto readable_until = peering_state.get_readable_until();
+  if (mnow <= readable_until) {
+    return true;
+  }
+  logger().debug(
+    "{}: {} mnow {} > readable_until {}",
+    *this, __func__, mnow, readable_until);
+  if (is_primary()) {
+    peering_state.state_set(PG_STATE_LAGGY);
+    get_clog_warn() << fmt::format(
+      "PG {} marked LAGGY; acting [{}]",
+      get_pgid().pgid, fmt::join(peering_state.get_acting(), ","));
+    publish_stats_to_osd();
+  }
+  return false;
 }
 
 unsigned PG::get_target_pg_log_entries() const
@@ -2507,6 +2532,7 @@ seastar::future<> PG::stop()
   co_await pg_mapping_notify_gate.close();
   co_await osdmap_gate.stop();
   co_await wait_for_active_blocker.stop();
+  co_await wait_for_readable_blocker.stop();
   client_request_orderer.clear_and_cancel(*this,
     std::make_exception_ptr(crimson::common::system_shutdown_exception{}));
   scrubber.stop();
@@ -2528,6 +2554,7 @@ void PG::on_change(ceph::os::Transaction &t) {
       return shard_services.set_pg_primary(pgid, primary);
     });
   wait_for_active_blocker.unblock();
+  wait_for_readable_blocker.unblock();
   if (is_primary()) {
     logger().debug("{} {}: requeueing", *this, __func__);
     client_request_orderer.requeue(this);

@@ -152,6 +152,20 @@ ClientRequest::reply_op_error(const Ref<PG>& pg, int err)
   });
 }
 
+ClientRequest::interruptible_future<>
+ClientRequest::wait_for_readable(instance_handle_t &ihref, PG &pg)
+{
+  LOG_PREFIX(ClientRequest::wait_for_readable);
+  while (!pg.check_readable()) {
+    DEBUGDPP("{}: waiting", pg, *this);
+    co_await interruptor::make_interruptible(
+      ihref.enter_blocker(
+        *this,
+        pg.wait_for_readable_blocker,
+        &decltype(pg.wait_for_readable_blocker)::wait));
+  }
+}
+
 ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptible(
   Ref<PG> pgref, const unsigned this_instance_id, instance_handle_t &ihref)
 {
@@ -186,6 +200,9 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
       *this,
       pg.wait_for_active_blocker,
       &decltype(pg.wait_for_active_blocker)::wait));
+  if (pg.is_primary()) {
+    co_await wait_for_readable(ihref, pg);
+  }
 
   int cost  = std::max<int>(m->get_cost(), 1);
   unsigned prio  = m->get_priority();
@@ -250,7 +267,9 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     co_return;
   }
 
-  if (!pg.is_primary()) {
+  if (pg.is_primary()) {
+    co_await wait_for_readable(ihref, pg);
+  } else {
     // primary can handle both normal ops and balanced reads
     if (is_misdirected_replica_read(pg)) {
       DEBUGDPP("{}.{}: dropping misdirected op",
@@ -259,7 +278,12 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     }
 
     pg.get_perf_logger().inc(l_osd_replica_read);
-    if (pg.is_missing_head_and_clones(m->get_hobj())) {
+    if (!pg.check_readable()) {
+      DEBUGDPP("{}.{}: the read lease has run out, bouncing to primary",
+	       pg, *this, this_instance_id);
+      co_await reply_op_error(pgref, -EAGAIN);
+      co_return;
+    } else if (pg.is_missing_head_and_clones(m->get_hobj())) {
       DEBUGDPP("{}.{}: {} possibly missing head or clone object on replica,"
                " bouncing to primary",
                pg, *this, this_instance_id, m->get_hobj());
@@ -470,6 +494,7 @@ ClientRequest::process_op(
 	"Skipping recover_missings on non primary pg for soid {}",
 	*pg, m->get_hobj());
     } else {
+      co_await wait_for_readable(ihref, *pg);
       auto unfound = co_await pg->do_recover_missing(
 	m->get_hobj().get_head(), m->get_reqid());
       if (unfound) {
@@ -530,12 +555,18 @@ ClientRequest::process_op(
 	co_await reply_op_error(pg, load_err);
 	co_return;
       }
+    } else if (!pg->check_readable()) {
+      // The lease has run out while this waited for the lock
+      if (!pg->is_primary()) {
+	co_await reply_op_error(pg, -EAGAIN);
+	co_return;
+      }
     } else if (!pg->is_primary() ||
 	       !needs_recovery(*pg, obc_manager.get_head_obc(), snaps)) {
       break;
     }
 
-    DEBUGDPP("{}.{}: missing since the check, starting over",
+    DEBUGDPP("{}.{}: missing or not readable since the check, starting over",
 	     *pg, *this, this_instance_id);
     // this also releases the locks
     obc_manager = pg->obc_loader.get_obc_manager(
