@@ -94,6 +94,8 @@ MURef<MOSDRepOp> ReplicatedBackend::new_repop_msg(
   m->pg_trim_to = osd_op_p.pg_trim_to;
   m->pg_committed_to = osd_op_p.pg_committed_to;
   m->pg_stats = pg.get_info().stats;
+  m->new_temp_oid = osd_op_p.new_temp_oid;
+  m->discard_temp_oid = osd_op_p.discard_temp_oid;
   return m;
 }
 
@@ -224,6 +226,15 @@ ReplicatedBackend::submit_transaction(
     // the scan while the primary's objectstore transaction is still in-flight,
     // causing the scrub to see SHARD_MISSING for the object on the primary.
     pg.scrubber.on_rep_op_submitted(osd_op_p.at_version);
+
+    // Together with the transaction: a new interval removes the temp
+    // objects that it knows of.
+    if (osd_op_p.new_temp_oid != hobject_t{}) {
+      add_temp_obj(osd_op_p.new_temp_oid);
+    }
+    if (osd_op_p.discard_temp_oid != hobject_t{}) {
+      clear_temp_obj(osd_op_p.discard_temp_oid);
+    }
 
     return crimson::os::with_store_do_transaction(
       shard_services.get_store(pg.get_store_index()),

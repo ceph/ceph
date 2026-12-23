@@ -49,9 +49,15 @@ struct tracked_attrs_t {
  * omap header depends on the store (RMATTRS) makes it unknown
  * (std::nullopt), so that the next read goes to the store.
  *
- * Aborts on an op that it does not know, and on a CLONE to an object in
- * objs from an object that is not in objs: in both cases the map could no
- * longer match the store, and a wrong attr_cache fails silently later.
+ * A rename to an object in objs (copy_from of a large object, which is
+ * written to a temp object first) drops its xattrs and makes its omap
+ * header unknown. The temp object must not have xattrs: they are set on
+ * the object after the rename.
+ *
+ * Aborts on an op that it does not know, on a CLONE to an object in objs
+ * from an object that is not in objs, and on a rename of an object in
+ * objs: the map could no longer match the store, and a wrong attr_cache
+ * fails silently later.
  */
 void update_attr_cache(
   ceph::os::Transaction& txn,

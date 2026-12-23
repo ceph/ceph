@@ -97,9 +97,16 @@ void update_attr_cache(
       break;
     case Transaction::OP_COLL_MOVE_RENAME:
     case Transaction::OP_TRY_RENAME:
-      // only used on temp objects, which have no obc
-      ceph_assert(!find(i.get_oid(op->oid)));
-      ceph_assert(!find(i.get_oid(op->dest_oid)));
+      // Only a temp object is renamed: it has no xattrs that we know of. If
+      // it takes the name of an object in objs, nothing is left of what
+      // that object had. The xattrs are set after the rename.
+      ceph_assert(!find_obj(i.get_oid(op->oid)));
+      if (auto attrs = find(i.get_oid(op->dest_oid)); attrs) {
+	attrs->clear();
+      }
+      if (auto header = find_header(i.get_oid(op->dest_oid)); header) {
+	header->reset();
+      }
       break;
     case Transaction::OP_COLL_ADD:
     case Transaction::OP_COLL_REMOVE:

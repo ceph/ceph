@@ -17,6 +17,7 @@
 #include <fmt/ranges.h>
 
 #include <seastar/util/defer.hh>
+#include <seastar/util/later.hh>
 
 #include "include/utime_fmt.h"
 
@@ -1561,6 +1562,72 @@ PG::submit_transaction(
   );
 }
 
+PG::interruptible_future<> PG::submit_temp_transaction(
+  ObjectContextRef temp_obc,
+  osd_op_params_t osd_op_p,
+  ceph::os::Transaction txn)
+{
+  if (__builtin_expect(stopping, false)) {
+    throw crimson::common::system_shutdown_exception();
+  }
+  ceph_assert(is_primary());
+  ceph_assert(temp_obc->get_oid().is_temp());
+
+  // The log and peering do not know temp objects: a new interval removes
+  // them (see RecoveryBackend::on_peering_interval_change()), and so does a
+  // restart (see clear_temp_objects()). So there is no log entry and no
+  // version, and neither the order of the log nor submit_lock matters.
+  osd_op_p.at_version = eversion_t{};
+  osd_op_p.pg_trim_to = peering_state.get_pg_trim_to();
+  osd_op_p.pg_committed_to = peering_state.get_pg_committed_to();
+  osd_op_p.last_complete = peering_state.get_info().last_complete;
+
+  auto [submitted, all_completed] = co_await backend->submit_transaction(
+      peering_state.get_acting_recovery_backfill(),
+      std::move(temp_obc),
+      nullptr,
+      nullptr,
+      nullptr,
+      std::move(txn),
+      std::move(osd_op_p),
+      peering_state.get_last_peering_reset(),
+      get_osdmap_epoch(),
+      std::vector<pg_log_entry_t>{},
+      get_log());
+  co_await std::move(submitted);
+  co_await std::move(all_completed);
+}
+
+void PG::remove_temp_object(const hobject_t& temp_oid, epoch_t epoch_created)
+{
+  if (stopping) {
+    // the restart removes it, and the gate is closed
+    return;
+  }
+  temp_object_gate.dispatch_in_background(
+    "remove_temp_object", *this,
+    [this, temp_oid, epoch_created, ref=Ref<PG>{this}]() mutable {
+      // The caller can be in an interruptible continuation of its own.
+      return seastar::yield(
+      ).then([this, temp_oid, epoch_created, ref=std::move(ref)]() mutable {
+	return interruptor::with_interruption([this, temp_oid] {
+	  logger().debug("{} remove_temp_object: {}", *this, temp_oid);
+	  ceph::os::Transaction txn(min_peer_features());
+	  txn.remove(coll_ref->get_cid(), ghobject_t{temp_oid});
+	  osd_op_params_t params;
+	  params.discard_temp_oid = temp_oid;
+	  ObjectContextRef temp_obc = new ObjectContext(temp_oid);
+	  temp_obc->obs.exists = true;
+	  return submit_temp_transaction(
+	    std::move(temp_obc), std::move(params), std::move(txn));
+	}, [](std::exception_ptr) {
+	  // the new interval has removed it, or the restart will
+	  return seastar::now();
+	}, ref, epoch_created);
+      });
+    });
+}
+
 PG::interruptible_future<> PG::repair_object(
   const hobject_t& oid,
   eversion_t& v) 
@@ -2178,6 +2245,10 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   // only get the log entries; the object (and its snap mappings) arrive
   // later via push. Must be computed before the snap mapper appends to txn.
   const bool transaction_applied = !txn.empty();
+  if (req->discard_temp_oid != hobject_t{} && !transaction_applied) {
+    // We got the temp object, but not the transaction that renames it.
+    txn.remove(coll_ref->get_cid(), ghobject_t{req->discard_temp_oid});
+  }
 
   // flag set to true during async recovery
   bool async = false;
@@ -2210,6 +2281,15 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
 
     // now: recovery can advance it before the caller of submit goes on
     lcod = peering_state.get_info().last_complete;
+
+    // Together with the transaction: a new interval removes the temp
+    // objects that it knows of.
+    if (req->new_temp_oid != hobject_t{}) {
+      add_temp_obj(req->new_temp_oid);
+    }
+    if (req->discard_temp_oid != hobject_t{}) {
+      clear_temp_obj(req->discard_temp_oid);
+    }
 
     return interruptor::make_interruptible(
       crimson::os::with_store_do_transaction(
@@ -2539,6 +2619,7 @@ seastar::future<> PG::stop()
 
   co_await merge_notify_gate.close();
   co_await pg_mapping_notify_gate.close();
+  co_await temp_object_gate.close();
   co_await osdmap_gate.stop();
   co_await wait_for_active_blocker.stop();
   co_await wait_for_readable_blocker.stop();

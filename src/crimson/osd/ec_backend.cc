@@ -272,6 +272,11 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
       case ceph::os::Transaction::OP_CLONE:
 	t_pg->clone(i.get_oid(op->dest_oid).hobj, i.get_oid(op->oid).hobj);
         break;
+      case ceph::os::Transaction::OP_COLL_MOVE_RENAME:
+	// PG::submit_temp_transaction(): a temp object that is complete takes
+	// the name of its target. Both are in the collection of the PG.
+	t_pg->rename(i.get_oid(op->dest_oid).hobj, i.get_oid(op->oid).hobj);
+	break;
       case ceph::os::Transaction::OP_MKCOLL:
       case ceph::os::Transaction::OP_RMCOLL:
       case ceph::os::Transaction::OP_COLL_REMOVE:
@@ -281,7 +286,6 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
       case ceph::os::Transaction::OP_COLL_HINT:
       case ceph::os::Transaction::OP_COLL_SET_BITS:
       case ceph::os::Transaction::OP_COLL_ADD:
-      case ceph::os::Transaction::OP_COLL_MOVE_RENAME:
       case ceph::os::Transaction::OP_TRY_RENAME:
       case ceph::os::Transaction::OP_SPLIT_COLLECTION2:
       case ceph::os::Transaction::OP_MERGE_COLLECTION:

@@ -387,6 +387,34 @@ TEST_F(AttrCacheUpdate, RenameOfTempObjectIsIgnored)
   expect_attrs(attrs_of({{"_a", "1"}}), head_attrs);
 }
 
+// copy_from of a large object: the old object goes away, the temp object
+// takes its name, and only then are the xattrs set
+TEST_F(AttrCacheUpdate, RenameReplacesTheObject)
+{
+  head_attrs = attrs_of({{"_", "oi"}, {"_a", "1"}});
+  head_header = bl_of("old");
+  clone_attrs = attrs_of({{"_b", "2"}});
+  clone_header = bl_of("clone");
+  const hobject_t temp = head.make_temp_hobject("temp");
+  ceph::os::Transaction t;
+  t.remove(cid, g(head));
+  t.collection_move_rename(cid, g(temp), cid, g(head));
+  setattr(t, head, "_c", "3");
+  apply(t);
+  expect_attrs(attrs_of({{"_c", "3"}}), head_attrs);
+  // the temp object may have had one
+  expect_header(std::nullopt, head_header);
+  expect_attrs(attrs_of({{"_b", "2"}}), clone_attrs);
+  expect_header("clone", clone_header);
+}
+
+TEST_F(AttrCacheUpdate, RenameOfTrackedObjectAborts)
+{
+  ceph::os::Transaction t;
+  t.collection_move_rename(cid, g(head), cid, g(other));
+  EXPECT_DEATH(apply(t), "");
+}
+
 TEST_F(AttrCacheUpdate, CloneFromUntrackedObjectAborts)
 {
   ceph::os::Transaction t;
