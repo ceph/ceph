@@ -566,6 +566,27 @@ TransactionManager::relocate_logical_extent(
 
     if (extent->is_stable_clean()) {
       cache->retire_extent(t, extent);
+      if (mapping.has_shadow_val()) {
+        if (auto shadow = extent->get_shadow()) {
+          cache->retire_extent(t, shadow);
+        } else {
+          auto laddr = mapping.get_key();
+          std::ignore = cache->retire_absent_extent_addr_by_type(
+            t, laddr,
+            mapping.get_shadow_val(),
+            mapping.get_intermediate_length(),
+            mapping.get_extent_type(),
+            [extent, laddr](auto &ext) {
+              auto lextent = ext.template cast<LogicalChildNode>();
+              assert(ext.is_logical());
+              assert(!lextent->has_laddr());
+              assert(!ext.has_been_invalidated());
+              lextent->set_laddr(laddr);
+              ext.set_shadow_extent(true);
+              extent->set_shadow(lextent);
+            });
+        }
+      }
     } else {
       // A stable-dirty extent may hold un-flushed deltas, and the delta of
       // a mutation-pending extent is for the laddr of its prior instance --

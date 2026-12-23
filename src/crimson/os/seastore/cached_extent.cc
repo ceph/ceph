@@ -665,6 +665,11 @@ void ExtentCommitter::commit_shadow_demote(Transaction &t) {
     [[maybe_unused]] bool removed =
       trans_view.t->remove_from_retired_set(*shadow);
     assert(removed);
+    trans_view.t->for_each_remapped_extent(
+      prior.get_paddr(), prior.get_length(),
+      [](CachedExtent &remapped) {
+        static_cast<LogicalChildNode&>(remapped).reset_shadow();
+      });
     trans_view.t->remove_shadow_from_write_set(
       shadow->get_paddr(), shadow->get_length());
   }

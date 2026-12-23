@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
+#include <limits>
 #include <random>
 
 #include <boost/iterator/counting_iterator.hpp>
@@ -816,6 +818,22 @@ struct transaction_manager_test_t :
     return *epm->background_process.trimmer;
   }
 
+  // Updates the backref tree like the trimmer does, in a transaction that is
+  // not committed. It aborts if one of the previous transactions has taken space
+  // that was in use, which check_usage() doesn't see.
+  void check_backrefs() {
+    auto t = tm->create_transaction(
+      Transaction::src_t::TRIM_ALLOC,
+      "test_check_backrefs",
+      CACHE_HINT_NOCACHE);
+    std::ignore = with_trans_intr(*t, [&](auto& trans) {
+      return tm->get_backref_manager()->merge_cached_backrefs(
+	trans,
+	get_journal_trimmer().get_journal_head(),
+	std::numeric_limits<uint64_t>::max());
+    }).unsafe_get();
+  }
+
   segment_seq_t get_segment_seq(paddr_t paddr) {
     auto &cleaner = static_cast<SegmentCleaner&>(
       *epm->background_process.main_cleaner);
@@ -916,6 +934,68 @@ struct transaction_manager_test_t :
     with_trans_intr(t, [&](auto& trans) {
       return tm->update_lba_mappings(trans, extents);
     }).unsafe_get();
+  }
+
+  // Gives the extent at addr, which is on the cold tier, a copy on the hot tier
+  // like ExtentPromoter does
+  void promote_extent(laddr_t addr, extent_len_t len) {
+    CachedExtentRef extent;
+    {
+      auto t = create_read_test_transaction();
+      extent = get_extent(t, addr, len);
+    }
+    cache->get_extent_pinboard()->remove(*extent);
+    extent->set_pin_state(extent_pin_state_t::Promoting);
+    auto t = tm->create_transaction(
+      Transaction::src_t::PROMOTE,
+      "test_promote_extent",
+      CACHE_HINT_NOCACHE);
+    with_trans_intr(*t, [&](auto& trans) {
+      trans.add_to_read_set(extent);
+      return tm->promote_extent(trans, extent
+      ).si_then([this, &trans] {
+	return tm->submit_transaction_direct(trans);
+      });
+    }).unsafe_get();
+    expect_promoted(addr);
+  }
+
+  using demote_region_res_t = TransactionManager::demote_region_res_t;
+
+  // Moves extents of the object at addr to the cold tier in one transaction,
+  // like LogicalBucket::demote() does
+  demote_region_res_t demote_region(laddr_t addr) {
+    demote_region_res_t ret;
+    auto t = tm->create_transaction(
+      Transaction::src_t::DEMOTE,
+      "test_demote_region",
+      CACHE_HINT_NOCACHE);
+    with_trans_intr(*t, [&](auto& trans) {
+      return tm->demote_region(
+	trans,
+	// the root meta block has the same prefix as the first object
+	std::max(addr.get_object_prefix(), get_laddr_hint(0)),
+	std::numeric_limits<std::size_t>::max()
+      ).si_then([this, &trans, &ret](auto res) {
+	ret = res;
+	return tm->submit_transaction_direct(trans);
+      });
+    }).unsafe_get();
+    return ret;
+  }
+
+  void expect_promoted(laddr_t addr) {
+    auto t = create_read_test_transaction();
+    auto pin = get_pin(t, addr);
+    EXPECT_FALSE(tm->is_cold_device(pin.get_val().get_device_id()));
+    ASSERT_TRUE(pin.has_shadow_val());
+    EXPECT_TRUE(tm->is_cold_device(pin.get_shadow_val().get_device_id()));
+  }
+
+  void expect_cold(test_transaction_t &t, laddr_t addr) {
+    auto pin = get_pin(t, addr);
+    EXPECT_TRUE(tm->is_cold_device(pin.get_val().get_device_id()));
+    EXPECT_FALSE(pin.has_shadow_val());
   }
 
   paddr_t get_mapping_paddr(test_transaction_t &t, laddr_t addr) {
@@ -3593,6 +3673,116 @@ TEST_P(tm_multi_device_test_t, random_writes_concurrent)
 TEST_P(tm_multi_tier_device_test_t, evict)
 {
   test_evict();
+}
+
+// A transaction moves or splits the mapping of a promoted extent. The extent
+// may be demoted while the transaction is still open.
+TEST_P(tm_multi_tier_device_test_t, move_promoted_extent)
+{
+  run_async([this] {
+    static constexpr extent_len_t SIZE = 16 << 10;
+    static constexpr extent_len_t BLOCK = 4 << 10;
+    static constexpr unsigned NUM = 4;
+    // there is room for another extent after each of them
+    auto get_addr = [](unsigned i) {
+      return get_laddr_hint(uint64_t(i) * SIZE * 2);
+    };
+    auto get_free_addr = [&get_addr](unsigned i) {
+      return (get_addr(i) + SIZE).checked_to_laddr();
+    };
+    disable_max_extent_size();
+    {
+      auto t = create_transaction();
+      for (unsigned i = 0; i < NUM; ++i) {
+	alloc_extent(t, get_addr(i), SIZE);
+      }
+      submit_transaction(std::move(t));
+    }
+    {
+      auto res = demote_region(get_addr(0));
+      EXPECT_EQ(res.demoted_size, 0U);
+      EXPECT_EQ(res.evicted_size, SIZE * NUM);
+      EXPECT_TRUE(res.complete);
+    }
+
+    // Demotes the extent that is at addr for all but t, and returns its paddr
+    auto demote = [this](test_transaction_t &t, laddr_t addr) {
+      auto res = demote_region(addr);
+      EXPECT_EQ(res.demoted_size, SIZE);
+      EXPECT_EQ(res.evicted_size, 0U);
+      EXPECT_TRUE(res.complete);
+      EXPECT_FALSE(t.t->is_conflicted());
+      auto t2 = create_read_test_transaction();
+      expect_cold(t2, addr);
+      return get_mapping_paddr(t2, addr);
+    };
+
+    {
+      // not demoted before the commit
+      auto src = get_addr(0);
+      auto dst = get_free_addr(0);
+      promote_extent(src, SIZE);
+      auto t = create_transaction();
+      move_extent(t, src, dst, get_addr(1));
+      submit_transaction(std::move(t));
+      expect_promoted(dst);
+      check();
+      EXPECT_TRUE(check_usage());
+      check_backrefs();
+
+      auto t2 = create_transaction();
+      demote(t2, dst);
+      check();
+      EXPECT_TRUE(check_usage());
+      check_backrefs();
+    }
+    {
+      auto src = get_addr(1);
+      auto dst = get_free_addr(1);
+      promote_extent(src, SIZE);
+      auto t = create_transaction();
+      move_extent(t, src, dst, get_addr(2));
+      auto paddr = demote(t, src);
+      expect_cold(t, dst);
+      EXPECT_EQ(get_mapping_paddr(t, dst), paddr);
+      submit_transaction(std::move(t));
+      check();
+      EXPECT_TRUE(check_usage());
+      check_backrefs();
+    }
+    {
+      // removed again after it was moved and demoted
+      auto src = get_addr(2);
+      auto dst = get_free_addr(2);
+      promote_extent(src, SIZE);
+      auto t = create_transaction();
+      move_extent(t, src, dst, get_addr(3));
+      demote(t, src);
+      remove(t, dst);
+      submit_transaction(std::move(t));
+      check();
+      EXPECT_TRUE(check_usage());
+      check_backrefs();
+    }
+    {
+      // only a part of the extent stays mapped
+      auto src = get_addr(3);
+      auto dst = (src + BLOCK).checked_to_laddr();
+      promote_extent(src, SIZE);
+      auto t = create_transaction();
+      ASSERT_TRUE(remap_pin(t, get_pin(t, src), BLOCK, BLOCK * 2));
+      auto paddr = demote(t, src);
+      expect_cold(t, dst);
+      EXPECT_EQ(get_mapping_paddr(t, dst), paddr.add_offset(BLOCK));
+      submit_transaction(std::move(t));
+      check();
+      EXPECT_TRUE(check_usage());
+      check_backrefs();
+    }
+    replay();
+    check();
+    enable_max_extent_size();
+  });
 }
 
 TEST_P(tm_multi_tier_device_test_t, test_update_mapping_during_commit)

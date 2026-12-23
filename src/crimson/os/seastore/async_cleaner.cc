@@ -1733,14 +1733,16 @@ bool SegmentCleaner::check_usage(bool)
       [this, &tracker](auto &t) {
     return backref_manager.scan_mapped_space(
       t,
-      [&tracker](
+      [this, &tracker](
         paddr_t paddr,
 	paddr_t backref_key,
         extent_len_t len,
         extent_types_t type,
         laddr_t laddr)
     {
-      if (paddr.is_absolute_segmented()) {
+      // the segments of the other tier belong to its own cleaner
+      if (paddr.is_absolute_segmented() &&
+          get_device_ids().contains(paddr.get_device_id())) {
         if (is_backref_node(type)) {
 	  assert(laddr == L_ADDR_NULL);
 	  assert(backref_key.is_absolute_segmented()

@@ -2566,6 +2566,7 @@ void Cache::complete_commit(
       committer.commit_state();
       committer.sync_checksum();
       committer.commit_and_share_paddr();
+      committer.maybe_sync_copied_lba_key();
       touch_extent_fully(prior, &t_src, t.get_cache_hint());
       committer.sync_version();
       i->committer.reset();
