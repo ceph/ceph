@@ -22,7 +22,7 @@ function run() {
     local dir=$1
     shift
 
-    export CEPH_MON_A="127.0.0.1:7226" # git grep '\<7226\>' : there must be only one
+    export CEPH_MON_A="127.0.0.1:7376" # git grep '\<7376\>' : there must be only one
     export CEPH_MON_B="127.0.0.1:7227" # git grep '\<7227\>' : there must be only one
     export CEPH_MON_C="127.0.0.1:7228" # git grep '\<7228\>' : there must be only one
     export CEPH_MON="$CEPH_MON_A,$CEPH_MON_B,$CEPH_MON_C"
