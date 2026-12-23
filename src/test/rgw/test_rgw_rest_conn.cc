@@ -10,7 +10,10 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/use_future.hpp>
 
+#include <atomic>
 #include <map>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -192,6 +195,33 @@ TEST_F(RefreshTest, skips_unparseable_endpoint)
 
   EXPECT_TRUE(only_endpoint(conn).resolved_ips.load()->empty());
   EXPECT_TRUE(ceph::real_clock::is_zero(only_endpoint(conn).last_resolved.load()));
+}
+
+TEST_F(RefreshTest, requests_during_refreshes)
+{
+  // IPs come straight back up, so most requests carry a connect_to hint
+  set_conf("rgw_rest_conn_ip_fail_timeout_secs", "0");
+  auto conn = make_conn({EP1, EP2});
+  const auto resolved_at_startup = only_endpoint(conn).last_resolved.load();
+
+  std::atomic<int> hinted{0};
+  std::vector<std::jthread> clients;
+  for (int i = 0; i < 4; ++i) {
+    clients.emplace_back([&] (std::stop_token stop) {
+      while (!stop.stop_requested()) {
+        RGWEndpoint ep;
+        EXPECT_EQ(0, conn.get_endpoint(ep));
+        hinted += !ep.get_connect_to().empty();
+        conn.set_endpoint_unconnectable(ep);
+      }
+    });
+  }
+  for (int i = 0; i < 200; ++i) {
+    refresh(conn);
+  }
+  clients.clear();  // stops and joins
+  EXPECT_GT(hinted, 0);
+  EXPECT_GT(only_endpoint(conn).last_resolved.load(), resolved_at_startup);
 }
 
 int main(int argc, char** argv)
