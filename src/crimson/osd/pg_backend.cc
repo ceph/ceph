@@ -1815,6 +1815,71 @@ PGBackend::copy_get(
   }
 }
 
+seastar::future<int> PGBackend::check_copied_limits(
+  const object_copy_data_t& chunk)
+{
+  if (chunk.size > store.f_store.get_max_object_size()) {
+    co_return -EFBIG;
+  }
+  const store_kv_limits_t limits = co_await get_store_kv_limits();
+  for (const auto& [name, val] : chunk.attrs) {
+    // the store keeps the name with a "_" prefix, see setxattr()
+    if (name.size() > limits.max_attr_name_len) {
+      co_return -ENAMETOOLONG;
+    }
+    if (1 + name.size() + val.length() > limits.max_kv_len) {
+      co_return -EFBIG;
+    }
+  }
+  if (chunk.omap_header.length() > limits.max_omap_header_len) {
+    co_return -EFBIG;
+  }
+  if (chunk.omap_data.length()) {
+    // an encoded map<string, bufferlist>: read only the lengths. It comes
+    // from an OSD, and the omap of the source has been decoded there.
+    auto p = chunk.omap_data.cbegin();
+    uint32_t num;
+    decode(num, p);
+    while (num--) {
+      uint32_t klen, vlen;
+      decode(klen, p);
+      p += klen;
+      decode(vlen, p);
+      p += vlen;
+      if (klen > limits.max_omap_key_len) {
+	co_return -ENAMETOOLONG;
+      }
+      if (uint64_t(klen) + vlen > limits.max_kv_len) {
+	co_return -EFBIG;
+      }
+    }
+  }
+  co_return 0;
+}
+
+void PGBackend::write_copied_chunk(
+  const hobject_t& oid,
+  const object_copy_cursor_t& written,
+  const object_copy_data_t& chunk,
+  const uint32_t flags,
+  ceph::os::Transaction& txn)
+{
+  const ghobject_t goid{oid};
+  if (written.is_initial()) {
+    txn.create(coll->get_cid(), goid);
+  }
+  if (chunk.data.length()) {
+    txn.write(coll->get_cid(), goid, written.data_offset,
+	      chunk.data.length(), chunk.data, flags);
+  }
+  if (chunk.omap_header.length()) {
+    txn.omap_setheader(coll->get_cid(), goid, chunk.omap_header);
+  }
+  if (chunk.omap_data.length()) {
+    txn.omap_setkeys(coll->get_cid(), goid, chunk.omap_data);
+  }
+}
+
 static
 PGBackend::omap_cmp_ertr::future<> do_omap_val_cmp(
   std::map<std::string, bufferlist, std::less<>> out,

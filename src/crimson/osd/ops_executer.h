@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <boost/intrusive_ptr.hpp>
@@ -25,6 +26,7 @@
 #include "crimson/common/errorator.h"
 #include "crimson/common/interruptible_future.h"
 #include "crimson/common/type_helpers.h"
+#include "crimson/osd/object_context_loader.h"
 #include "crimson/osd/osd_operations/client_request.h"
 #include "crimson/osd/osd_operations/peering_event.h"
 #include "crimson/osd/pg_backend.h"
@@ -173,6 +175,18 @@ public:
   size_t get_bytes_written() {
     return txn.get_num_bytes();
   }
+
+  /// The source of a COPY_FROM or COPY_FROM2, as the client names it
+  struct copy_source_t {
+    object_t oid;
+    object_locator_t oloc;
+    snapid_t snapid;
+    /// truncate_seq and truncate_size for the target, if they are not to be
+    /// taken from the source
+    std::optional<std::pair<uint32_t, uint64_t>> truncate;
+  };
+  /// Returns std::nullopt if the op cannot be decoded
+  static std::optional<copy_source_t> decode_copy_source(const OSDOp& osd_op);
 private:
   // with_effect can be used to schedule operations to be performed
   // at commit time.  effects will be discarded if the operation does
@@ -352,6 +366,71 @@ private:
     uint64_t max_len,
     uint32_t flags,
     object_copy_data_t& reply);
+
+  call_ierrorator::future<> do_copy_from(
+    OSDOp& osd_op,
+    ObjectState& os,
+    ceph::os::Transaction& txn);
+  /**
+   * copy_from
+   *
+   * Replace the object with a copy of another one, or of one of its own
+   * clones. A source that takes more than one read is written to a temp
+   * object, chunk by chunk, and txn renames that to the target.
+   *
+   * @return 0, or a negative errno. txn and os are unchanged then.
+   */
+  interruptible_future<int> copy_from(
+    OSDOp& osd_op,
+    ObjectState& os,
+    ceph::os::Transaction& txn);
+  /**
+   * read_copy_source
+   *
+   * Read the next chunk of the source of a copy_from.
+   *
+   * @param hoid [in] the source, own_clone if it is the target itself, at
+   *                  some snap
+   * @param user_version [in,out] the one that the source must have, or 0.
+   *                  Set to the one that it has.
+   * @param chunk [in,out] with the cursor of the previous chunk
+   * @return 0, or a negative errno
+   */
+  interruptible_future<int> read_copy_source(
+    const copy_source_t& source,
+    const hobject_t& hoid,
+    bool own_clone,
+    const ceph_osd_op& op,
+    uint64_t max_len,
+    version_t& user_version,
+    object_copy_data_t& chunk);
+  /// Of read_copy_source(), if the source is a clone of the target. src is
+  /// the target itself if it has not changed since the snap.
+  ObjectContextLoader::load_obc_iertr::future<> read_own_clone(
+    ObjectContextRef src,
+    uint64_t max_len,
+    uint32_t flags,
+    version_t& user_version,
+    object_copy_data_t& chunk,
+    int& result);
+
+  /// The temp object of a COPY_FROM, which txn renames. If the copy fails,
+  /// or txn is not submitted, drop_copy_temp() removes it.
+  struct copy_temp_t {
+    hobject_t oid;
+    epoch_t epoch_created;
+  };
+  std::optional<copy_temp_t> copy_temp;
+  void drop_copy_temp();
+
+  /// The target gets its data from another object in the store: txn renames
+  /// copy_temp to it, and has only the last chunk of the data.
+  bool data_not_in_txn = false;
+
+  /// The requests that the source of a COPY_FROM has executed, for the log
+  /// entry: the target must not execute them again.
+  decltype(object_copy_data_t::reqids) extra_reqids;
+  decltype(object_copy_data_t::reqid_return_codes) extra_reqid_return_codes;
 
   template <class Func>
   auto do_const_op(Func&& f);

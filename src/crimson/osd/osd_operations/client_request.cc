@@ -112,6 +112,23 @@ CommonPGPipeline &ClientRequest::client_pp(PG &pg)
   return pg.request_pg_pipeline;
 }
 
+std::optional<snapid_t> ClientRequest::snap_of_target_to_copy(
+  const OSDOp& op) const
+{
+  const auto source = OpsExecuter::decode_copy_source(op);
+  if (!source) {
+    return std::nullopt;
+  }
+  const hobject_t target = m->get_hobj().get_head();
+  const hobject_t src{
+    source->oid, source->oloc.key, source->snapid, target.get_hash(),
+    source->oloc.pool, source->oloc.nspace};
+  if (!src.is_snap() || src.get_head() != target) {
+    return std::nullopt;
+  }
+  return source->snapid;
+}
+
 bool ClientRequest::is_from_copy_from() const
 {
   return m->get_source().is_osd();

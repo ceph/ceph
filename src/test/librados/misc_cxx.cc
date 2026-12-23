@@ -514,8 +514,14 @@ TEST_P(LibRadosMiscPP, LargeEntryOverLimitPP) {
   }
 }
 
+// The size of an object that copy_from reads in several chunks. SeaStore takes
+// objects of up to 16 MiB.
+static uint64_t big_copy_size() {
+  const uint64_t chunk = g_conf()->osd_copyfrom_max_chunk;
+  return is_crimson_cluster() ? chunk * 3 / 2 : chunk * 3;
+}
+
 TEST_P(LibRadosMiscPP, CopyPP) {
-  SKIP_IF_CRIMSON();
   bufferlist bl, x;
   bl.append("hi there");
   x.append("bar");
@@ -565,7 +571,7 @@ TEST_P(LibRadosMiscPP, CopyPP) {
   }
 
   // do a big object
-  bl.append(buffer::create(g_conf()->osd_copyfrom_max_chunk * 3));
+  bl.append(buffer::create(big_copy_size()));
   bl.zero();
   bl.append("tail");
   blc = bl;
@@ -595,6 +601,34 @@ TEST_P(LibRadosMiscPP, CopyPP) {
     ASSERT_TRUE(bl.contents_equal(bl2));
     ASSERT_EQ((int)x.length(), ioctx.getxattr("foo.copy2", "myattr", x2));
     ASSERT_TRUE(x.contents_equal(x2));
+  }
+}
+
+// A copy has the version of its source, which can be ahead of the PG of the
+// copy. The version must not go back with the next write.
+TEST_P(LibRadosMiscPP, VersionAfterCopyPP) {
+  bufferlist bl;
+  bl.append("hi there");
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_EQ(0, ioctx.write("foo", bl, bl.length(), 0));
+  }
+  const uint64_t version = ioctx.get_last_version();
+
+  // several, as one can be in the PG of the source
+  for (int i = 0; i < 16; ++i) {
+    const std::string oid = "foo.copy" + std::to_string(i);
+    ObjectWriteOperation copy;
+    copy.copy_from("foo", ioctx, version, 0);
+    ASSERT_EQ(0, ioctx.operate(oid, &copy));
+    ASSERT_EQ(0, ioctx.stat(oid, nullptr, nullptr));
+    ASSERT_EQ(version, ioctx.get_last_version());
+
+    ASSERT_EQ(0, ioctx.append(oid, bl, bl.length()));
+    ASSERT_LT(version, ioctx.get_last_version());
+    ObjectWriteOperation op;
+    op.assert_version(version);
+    op.write_full(bl);
+    ASSERT_EQ(-ERANGE, ioctx.operate(oid, &op));
   }
 }
 
@@ -724,11 +758,10 @@ TEST_P(LibRadosTwoPoolsECPP, CopyFrom) {
 }
 
 TEST_P(LibRadosMiscPP, CopyScrubPP) {
-  SKIP_IF_CRIMSON();
   bufferlist bl, x;
   for (int i=0; i<100; ++i)
     x.append("barrrrrrrrrrrrrrrrrrrrrrrrrr");
-  bl.append(buffer::create(g_conf()->osd_copyfrom_max_chunk * 3));
+  bl.append(buffer::create(big_copy_size()));
   bl.zero();
   bl.append("tail");
   bufferlist cbl;

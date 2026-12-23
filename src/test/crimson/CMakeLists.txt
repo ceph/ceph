@@ -234,6 +234,15 @@ target_link_libraries(ceph_test_crimson_scrub_scheduling
 )
 install(TARGETS ceph_test_crimson_scrub_scheduling DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+add_executable(ceph_test_crimson_copy_from
+  test_copy_from.cc
+)
+target_link_libraries(ceph_test_crimson_copy_from
+  librados
+  ceph-common
+)
+install(TARGETS ceph_test_crimson_copy_from DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 add_executable(ceph_test_crimson_old_client
   test_old_client.cc
 )

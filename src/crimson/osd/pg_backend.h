@@ -408,6 +408,30 @@ public:
     uint32_t flags,
     object_copy_data_t& reply);
 
+  /**
+   * check_copied_limits
+   *
+   * The source of a copy_from can be on another kind of store. Returns 0 if
+   * ours can keep an object of that size, and the xattrs and the omap of the
+   * chunk, or a negative errno: a store transaction cannot fail.
+   */
+  seastar::future<int> check_copied_limits(
+    const object_copy_data_t& chunk);
+  /**
+   * write_copied_chunk
+   *
+   * Add a chunk that copy_get() has returned to txn, but not its xattrs.
+   *
+   * @param oid [in] where to write it. The first chunk creates it.
+   * @param written [in] cursor before the chunk
+   */
+  void write_copied_chunk(
+    const hobject_t& oid,
+    const object_copy_cursor_t& written,
+    const object_copy_data_t& chunk,
+    uint32_t flags,
+    ceph::os::Transaction& txn);
+
   // OMAP
   ll_read_ierrorator::future<> omap_get_keys(
     const ObjectState& os,

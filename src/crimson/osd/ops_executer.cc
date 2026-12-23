@@ -4,9 +4,11 @@
 #include "ops_executer.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <functional>
 #include <iterator>
 #include <set>
+#include <tuple>
 
 #include <boost/range/adaptor/filtered.hpp>
 #include <boost/range/adaptor/map.hpp>
@@ -21,12 +23,14 @@
 #include <seastar/core/thread.hh>
 
 #include "common/snap_fmt.h"
+#include "include/intarith.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/exceptions.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/watch.h"
 #include "osd/ClassHandler.h"
 #include "osd/SnapMapper.h"
+#include "osd/osd_perf_counters.h"
 
 SET_SUBSYS(osd);
 
@@ -42,7 +46,26 @@ namespace {
     case CEPH_OSD_OP_WRITEFULL:
     case CEPH_OSD_OP_WRITESAME:
     case CEPH_OSD_OP_APPEND:
+    case CEPH_OSD_OP_COPY_FROM:
     case CEPH_OSD_OP_COPY_FROM2:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  /// true if the op can change the data of an object and does not replace it
+  bool op_modifies_data(uint16_t op) {
+    switch (op) {
+    case CEPH_OSD_OP_WRITE:
+    case CEPH_OSD_OP_WRITEFULL:
+    case CEPH_OSD_OP_WRITESAME:
+    case CEPH_OSD_OP_APPEND:
+    case CEPH_OSD_OP_ZERO:
+    case CEPH_OSD_OP_TRUNCATE:
+    case CEPH_OSD_OP_TRIMTRUNC:
+    case CEPH_OSD_OP_TMAPPUT:
+    case CEPH_OSD_OP_TMAPUP:
       return true;
     default:
       return false;
@@ -59,7 +82,18 @@ namespace crimson::osd {
 // friend of intrusive_ptr_release.
 // Moving the destructor invocation of intrusive_ptr to this file could
 // solve this issue.
-OpsExecuter::~OpsExecuter() {}
+OpsExecuter::~OpsExecuter()
+{
+  drop_copy_temp();
+}
+
+void OpsExecuter::drop_copy_temp()
+{
+  if (copy_temp) {
+    pg->remove_temp_object(copy_temp->oid, copy_temp->epoch_created);
+    copy_temp.reset();
+  }
+}
 
 OpsExecuter::call_ierrorator::future<> OpsExecuter::do_op_call(OSDOp& osd_op)
 {
@@ -665,6 +699,403 @@ OpsExecuter::copy_get_iertr::future<> OpsExecuter::read_copy_chunk(
     reply.attrs.size(), reply.cursor.data_offset, reply.cursor.is_complete());
 }
 
+std::optional<OpsExecuter::copy_source_t>
+OpsExecuter::decode_copy_source(const OSDOp& osd_op)
+{
+  const ceph_osd_op& op = osd_op.op;
+  copy_source_t source;
+  source.snapid = uint64_t(op.copy_from.snapid);
+  try {
+    auto p = osd_op.indata.cbegin();
+    decode(source.oid, p);
+    decode(source.oloc, p);
+    if (op.op == CEPH_OSD_OP_COPY_FROM2 &&
+	(op.copy_from.flags & CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ)) {
+      uint32_t truncate_seq;
+      uint64_t truncate_size;
+      decode(truncate_seq, p);
+      decode(truncate_size, p);
+      source.truncate.emplace(truncate_seq, truncate_size);
+    }
+  } catch (const ceph::buffer::error&) {
+    return std::nullopt;
+  }
+  return source;
+}
+
+ObjectContextLoader::load_obc_iertr::future<> OpsExecuter::read_own_clone(
+  ObjectContextRef src,
+  uint64_t max_len,
+  uint32_t flags,
+  version_t& user_version,
+  object_copy_data_t& chunk,
+  int& result)
+{
+  // the clone, if this request makes one, counts as a write
+  const size_t num_earlier_writes = num_write - 1 - (cloning_ctx ? 1 : 0);
+  if (src == obc && num_earlier_writes > 0) {
+    // The state is no longer that of the object in the store.
+    result = -EINVAL;
+    co_return;
+  }
+  // as do_assert_ver() for a source that is read with a request
+  if (const version_t v = src->obs.oi.user_version; !user_version) {
+    user_version = v;
+  } else if (user_version != v) {
+    result = user_version < v ? -ERANGE : -EOVERFLOW;
+    co_return;
+  }
+  result = co_await read_copy_chunk(
+    std::move(src), max_len, flags, chunk
+  ).si_then([]() -> int {
+    return 0;
+  }).handle_error_interruptible(
+    copy_get_ertr::all_same_way([](const auto &code) -> int {
+      return -code.value();
+    })
+  );
+}
+
+OpsExecuter::interruptible_future<int> OpsExecuter::read_copy_source(
+  const copy_source_t& source,
+  const hobject_t& hoid,
+  bool own_clone,
+  const ceph_osd_op& op,
+  uint64_t max_len,
+  version_t& user_version,
+  object_copy_data_t& chunk)
+{
+  const uint32_t op_flags = op.copy_from.src_fadvise_flags;
+  if (own_clone) {
+    // A request would wait for the lock of the head, which we hold.
+    const auto resolved = resolve_oid(obc->get_head_ss(), hoid);
+    if (!resolved) {
+      co_return -ENOENT;
+    }
+    int result = 0;
+    // the head if it has not changed since the snap
+    auto read = resolved->is_head() ?
+      read_own_clone(obc, max_len, op_flags, user_version, chunk, result) :
+      pg->obc_loader.with_clone_obc_only<RWState::RWREAD>(
+	obc, *resolved,
+	[this, max_len, op_flags, &user_version, &chunk, &result](
+	  ObjectContextRef, ObjectContextRef src) {
+	  return read_own_clone(
+	    std::move(src), max_len, op_flags, user_version, chunk, result);
+	}, false);
+    const int load_err = co_await std::move(read).si_then([]() -> int {
+      return 0;
+    }).handle_error_interruptible(
+      ObjectContextLoader::load_obc_ertr::all_same_way(
+	[](const auto &code) -> int {
+	  return -code.value();
+	})
+    );
+    co_return load_err ? load_err : result;
+  }
+
+  std::vector<OSDOp> ops(user_version ? 2 : 1);
+  if (user_version) {
+    // Fails if the source has changed since the previous chunk, or since
+    // the client has seen it.
+    ops.front().op.op = CEPH_OSD_OP_ASSERT_VER;
+    ops.front().op.assert_ver.ver = user_version;
+  }
+  ops.back().op.op = CEPH_OSD_OP_COPY_GET;
+  ops.back().op.flags = op_flags;
+  encode(chunk.cursor, ops.back().indata);
+  encode(max_len, ops.back().indata);
+
+  // The other flags are for cache tiers, which we do not have.
+  const uint32_t read_flags =
+    (op.copy_from.flags & CEPH_OSD_COPY_FROM_FLAG_RWORDERED) ?
+    CEPH_OSD_FLAG_RWORDERED : 0;
+
+  auto reply = co_await interruptor::make_interruptible(
+    pg->get_shard_services().get_objecter().read(
+      pg->get_pgid(), source.oid, source.oloc, source.snapid,
+      std::move(ops), read_flags));
+  if (reply.result < 0) {
+    co_return reply.result;
+  }
+  bool decoded = false;
+  if (!reply.ops.empty()) {
+    try {
+      auto p = reply.ops.back().outdata.cbegin();
+      decode(chunk, p);
+      decoded = true;
+    } catch (const ceph::buffer::error&) {
+    }
+  }
+  if (!decoded) {
+    logger().error("read_copy_source: cannot decode the reply for {}", hoid);
+    co_return -EIO;
+  }
+  if (!user_version) {
+    user_version = reply.user_version;
+  }
+  co_return 0;
+}
+
+OpsExecuter::interruptible_future<int> OpsExecuter::copy_from(
+  OSDOp& osd_op,
+  ObjectState& os,
+  ceph::os::Transaction& txn)
+{
+  // see PrimaryLogPG::do_osd_ops(), start_copy(), process_copy_chunk() and
+  // finish_copyfrom()
+  LOG_PREFIX(OpsExecuter::copy_from);
+  using crimson::common::local_conf;
+  const ceph_osd_op& op = osd_op.op;
+  if (op.op == CEPH_OSD_OP_COPY_FROM2 &&
+      (op.copy_from.flags2 & ~CEPH_OSD_COPY_FROM_FLAGS)) {
+    DEBUGDPP("invalid flags", *pg);
+    co_return -EINVAL;
+  }
+  if ((op.copy_from.flags | op.copy_from.flags2) &
+      (CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION |
+       CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION_HAS_RES |
+       CEPH_OSD_COPY_FROM_FLAG2_POOL_MIGRATION_HAS_CLONES)) {
+    DEBUGDPP("pool migration is not supported", *pg);
+    co_return -EOPNOTSUPP;
+  }
+  const auto source = decode_copy_source(osd_op);
+  if (!source) {
+    DEBUGDPP("cannot decode the source", *pg);
+    co_return -EINVAL;
+  }
+
+  const hobject_t soid = os.oi.soid;
+  pg_t raw_pg;
+  if (pg->get_osdmap()->object_locator_to_pg(
+	source->oid, source->oloc, raw_pg) < 0) {
+    DEBUGDPP("no pool {}", *pg, source->oloc.pool);
+    co_return -ENOENT;
+  }
+  const hobject_t src{
+    source->oid, source->oloc.key, source->snapid, raw_pg.ps(),
+    raw_pg.pool(), source->oloc.nspace};
+  const bool own_clone = src.get_head() == soid.get_head();
+  if (own_clone && !src.is_snap()) {
+    DEBUGDPP("copy from self is invalid", *pg);
+    co_return -EINVAL;
+  }
+
+  const pg_pool_t& pool = pg->get_pgpool().info;
+  // an EC pool wants all chunks but the last one to be full stripes
+  uint64_t max_len = std::max<uint64_t>(
+    local_conf()->osd_copyfrom_max_chunk, 1);
+  if (const uint64_t align = pool.required_alignment();
+      align && max_len % align) {
+    max_len += align - max_len % align;
+  }
+
+  auto& backend = pg->get_backend();
+  version_t user_version = op.copy_from.src_version;
+  DEBUGDPP("{} from {} uv{} max_len {}",
+	   *pg, soid, src, user_version, max_len);
+
+  object_copy_cursor_t written; // what the temp object has
+  object_copy_data_t chunk;
+  std::map<std::string, ceph::bufferlist, std::less<>> attrs;
+  uint32_t data_digest = -1;
+  uint32_t omap_digest = -1;
+  bool has_omap = false;
+  while (true) {
+    chunk = object_copy_data_t{};
+    chunk.cursor = written;
+    const int read_err = co_await read_copy_source(
+      *source, src, own_clone, op, max_len, user_version, chunk);
+    if (read_err < 0) {
+      DEBUGDPP("{} from {} uv{}: error {}",
+	       *pg, soid, src, user_version, read_err);
+      co_return read_err;
+    }
+    // The data is written at the offset of the previous cursor.
+    if (chunk.cursor.data_offset !=
+	  written.data_offset + chunk.data.length() ||
+	(chunk.cursor.data_complete ?
+	 chunk.cursor.data_offset != chunk.size :
+	 chunk.data.length() != max_len)) {
+      ERRORDPP("{} from {}: got {} bytes at {}, up to {} of {}",
+	       *pg, soid, src, chunk.data.length(), written.data_offset,
+	       chunk.cursor.data_offset, chunk.size);
+      co_return -EIO;
+    }
+    if (chunk.omap_header.length() || chunk.omap_data.length()) {
+      has_omap = true;
+      if (!pool.supports_omap()) {
+	DEBUGDPP("{} from {}: no omap in this pool", *pg, soid, src);
+	co_return -EOPNOTSUPP;
+      }
+    }
+    const int limits_err = co_await interruptor::make_interruptible(
+      backend.check_copied_limits(chunk));
+    if (limits_err < 0) {
+      INFODPP("{} from {}: too large for the store: {}",
+	      *pg, soid, src, limits_err);
+      co_return limits_err;
+    }
+
+    data_digest = chunk.data.crc32c(data_digest);
+    omap_digest = chunk.omap_header.crc32c(omap_digest);
+    if (chunk.omap_data.length()) {
+      // without the number of entries
+      ceph::bufferlist entries;
+      entries.substr_of(chunk.omap_data, 4, chunk.omap_data.length() - 4);
+      omap_digest = entries.crc32c(omap_digest);
+    }
+    for (auto& [name, val] : chunk.attrs) {
+      attrs["_" + name] = std::move(val);
+    }
+    if (chunk.cursor.is_complete()) {
+      break;
+    }
+
+    // Write out what we have so far, to not keep all of it in memory.
+    osd_op_params_t temp_params;
+    if (written.is_initial()) {
+      if (copy_temp) {
+	// The replicas can be told of one temp object only.
+	INFODPP("{} from {}: a second large copy_from in one request",
+		*pg, soid, src);
+	co_return -EOPNOTSUPP;
+      }
+      copy_temp = copy_temp_t{
+	soid.make_temp_hobject(fmt::format(
+	  "temp_copyfrom_{}_{}_{}",
+	  pg->get_pgid(),
+	  pg->get_interval_start_epoch(),
+	  pg->get_shard_services().get_tid())),
+	pg->get_osdmap_epoch()};
+      temp_params.new_temp_oid = copy_temp->oid;
+    }
+    ceph::os::Transaction temp_txn(pg->min_peer_features());
+    backend.write_copied_chunk(
+      copy_temp->oid, written, chunk, op.flags, temp_txn);
+    ObjectContextRef temp_obc = new ObjectContext(copy_temp->oid);
+    temp_obc->obs.exists = true;
+    co_await pg->submit_temp_transaction(
+      std::move(temp_obc), std::move(temp_params), std::move(temp_txn));
+    written = chunk.cursor;
+    DEBUGDPP("{} from {}: at {} of {}",
+	     *pg, soid, src, written.data_offset, chunk.size);
+  }
+
+  const bool has_data_digest =
+    chunk.flags & object_copy_data_t::FLAG_DATA_DIGEST;
+  const bool has_omap_digest =
+    chunk.flags & object_copy_data_t::FLAG_OMAP_DIGEST;
+  if (has_data_digest && data_digest != chunk.data_digest) {
+    pg->get_clog_error() << fmt::format(
+      "{} copy from {} to {} data digest {:#x} != source {:#x}",
+      pg->get_pgid(), src, soid, data_digest, chunk.data_digest);
+    co_return -EIO;
+  }
+  if (has_omap_digest && omap_digest != chunk.omap_digest) {
+    pg->get_clog_error() << fmt::format(
+      "{} copy from {} to {} omap digest {:#x} != source {:#x}",
+      pg->get_pgid(), src, soid, omap_digest, chunk.omap_digest);
+    co_return -EIO;
+  }
+  if (local_conf()->osd_debug_inject_copyfrom_error) {
+    ERRORDPP("{} from {}: injecting a failure", *pg, soid, src);
+    co_return -EIO;
+  }
+
+  // Nothing fails from here on.
+  const coll_t& cid = pg->get_collection_ref()->get_cid();
+  object_info_t& oi = os.oi;
+  const uint64_t old_size = oi.size;
+  if (os.exists) {
+    txn.remove(cid, ghobject_t{soid});
+    // also if the source has no omap: that of the target is gone
+    osd_op_params->clean_regions.mark_omap_dirty();
+  } else {
+    os.exists = true;
+    delta_stats.num_objects++;
+  }
+  if (written.is_initial()) {
+    backend.write_copied_chunk(soid, written, chunk, op.flags, txn);
+  } else {
+    backend.write_copied_chunk(copy_temp->oid, written, chunk, op.flags, txn);
+    txn.collection_move_rename(
+      cid, ghobject_t{copy_temp->oid}, cid, ghobject_t{soid});
+    osd_op_params->discard_temp_oid = copy_temp->oid;
+  }
+  data_not_in_txn = !written.is_initial();
+  if (!attrs.empty()) {
+    txn.setattrs(cid, ghobject_t{soid}, attrs);
+  }
+
+  oi.user_version = user_version;
+  if (has_data_digest) {
+    oi.set_data_digest(data_digest);
+  } else {
+    oi.clear_data_digest();
+  }
+  if (has_omap_digest) {
+    oi.set_omap_digest(omap_digest);
+  } else {
+    oi.clear_omap_digest();
+  }
+  if (source->truncate) {
+    std::tie(oi.truncate_seq, oi.truncate_size) = *source->truncate;
+  } else {
+    oi.truncate_seq = chunk.truncate_seq;
+    oi.truncate_size = chunk.truncate_size;
+  }
+  oi.mtime = chunk.mtime;
+  osd_op_params->mtime = utime_t();
+  extra_reqids = std::move(chunk.reqids);
+  extra_reqid_return_codes = std::move(chunk.reqid_return_codes);
+  if (oi.is_whiteout()) {
+    oi.clear_flag(object_info_t::FLAG_WHITEOUT);
+    delta_stats.num_whiteouts--;
+  }
+  if (oi.is_omap()) {
+    oi.clear_flag(object_info_t::FLAG_OMAP);
+    delta_stats.num_objects_omap--;
+  }
+  if (has_omap) {
+    oi.set_flag(object_info_t::FLAG_OMAP);
+    delta_stats.num_objects_omap++;
+    osd_op_params->clean_regions.mark_omap_dirty();
+  }
+  if (old_size > 0) {
+    interval_set<uint64_t> old_data;
+    old_data.insert(0, old_size);
+    osd_op_params->modified_ranges.union_of(old_data);
+  }
+  oi.size = chunk.size;
+  osd_op_params->clean_regions.mark_data_region_dirty(
+    0, std::max<uint64_t>(old_size, oi.size));
+  delta_stats.num_bytes += oi.size;
+  delta_stats.num_bytes -= old_size;
+  delta_stats.num_wr++;
+  delta_stats.num_wr_kb += shift_round_up(oi.size, 10);
+  pg->get_perf_logger().inc(l_osd_copyfrom);
+  DEBUGDPP("{} from {} uv{}: size {}, was {}",
+	   *pg, soid, src, user_version, oi.size, old_size);
+  co_return 0;
+}
+
+OpsExecuter::call_ierrorator::future<> OpsExecuter::do_copy_from(
+  OSDOp& osd_op,
+  ObjectState& os,
+  ceph::os::Transaction& txn)
+{
+  const bool had_temp = copy_temp.has_value();
+  const int r = co_await copy_from(osd_op, os, txn);
+  if (r < 0) {
+    if (!had_temp) {
+      drop_copy_temp();
+    }
+    co_await call_ierrorator::future<>(crimson::stateful_ec{
+      std::error_code(-r, std::generic_category())});
+  }
+}
+
 OpsExecuter::interruptible_errorated_future<OpsExecuter::osd_op_errorator>
 OpsExecuter::execute_op(OSDOp& osd_op)
 {
@@ -722,6 +1153,17 @@ OpsExecuter::do_execute_op(OSDOp& osd_op)
       op.extent.truncate_size == (-1ULL)) {
     op.extent.truncate_size = 0;
     op.extent.truncate_seq = 0;
+  }
+  // The transaction has only the last chunk of a large copy_from. A change of
+  // a part of a stripe needs the rest of the stripe for the parity, which the
+  // backend can neither find in the transaction nor read from the target.
+  if (data_not_in_txn && pg->get_pgpool().info.is_erasure() &&
+      op_modifies_data(osd_op.op.op)) {
+    logger().info(
+      "{} of {} after a large copy_from in one request",
+      ceph_osd_op_name(osd_op.op.op),
+      get_target());
+    return crimson::ct_error::operation_not_supported::make();
   }
   // Best-effort capacity gate (failsafe): drop data-allocating ops before a
   // transaction is created if the store that will receive the write is full.
@@ -869,6 +1311,8 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
 	  } else {
 	    num_bytes = obc->obs.oi.size;
 	  }
+	  // what follows makes a new object
+	  data_not_in_txn = false;
 	  return backend.remove(os, txn, *osd_op_params,
 				delta_stats, whiteout, num_bytes);
 	},
@@ -992,6 +1436,13 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     return do_read_op([this, &osd_op](auto&, const auto&) {
       return do_copy_get(osd_op);
     });
+  case CEPH_OSD_OP_COPY_FROM:
+    [[fallthrough]];
+  case CEPH_OSD_OP_COPY_FROM2:
+    // sys: the target gets the user_version of the source
+    return do_write_op([this, &osd_op](auto&, auto& os, auto& txn) {
+      return do_copy_from(osd_op, os, txn);
+    }, modified_by::sys);
 
   default:
     logger().warn("unknown op {}", ceph_osd_op_name(op.op));
@@ -1048,6 +1499,8 @@ OpsExecuter::flush_changes_and_submit(
     if (auto log_rit = log_entries.rbegin(); log_rit != log_entries.rend()) {
       ceph_assert(log_rit->version == osd_op_params->at_version);
     }
+    // txn renames it
+    copy_temp.reset();
     auto [_submitted, _all_completed] = co_await pg->submit_transaction(
       std::move(obc),
       cloning_ctx ? std::move(cloning_ctx->clone_obc) : nullptr,
@@ -1125,15 +1578,19 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
     DEBUGDPP("op returns: {}", *pg, ret.op_returns);
   }
   ret.clean_regions = std::move(osd_op_params->clean_regions);
-
+  ret.extra_reqids = std::move(extra_reqids);
+  ret.extra_reqid_return_codes = std::move(extra_reqid_return_codes);
 
   if (obc->obs.exists) {
     obc->obs.oi.prior_version = obc->obs.oi.version;
     obc->obs.oi.version = osd_op_params->at_version;
     obc->obs.oi.user_version = user_version;
     obc->obs.oi.last_reqid = osd_op_params->req_id;
-    obc->obs.oi.mtime = osd_op_params->mtime;
-    obc->obs.oi.local_mtime = ceph_clock_now();
+    if (osd_op_params->mtime != utime_t()) {
+      // not after a copy_from, which takes the mtime of the source
+      obc->obs.oi.mtime = osd_op_params->mtime;
+      obc->obs.oi.local_mtime = ceph_clock_now();
+    }
 
     // Mark the object dirty if it was clean before this write transaction.
     // This mirrors classic OSD's make_writeable() and must happen exactly once
