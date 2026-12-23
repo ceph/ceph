@@ -1473,6 +1473,30 @@ void PG::enqueue_push_for_backfill(
   backfill_state->enqueue_standalone_push(obj, v, peers);
 }
 
+std::vector<pg_shard_t> PG::skip_rollback_on_backfill_targets(
+  const hobject_t &head,
+  const eversion_t &v,
+  const hobject_t &clone)
+{
+  LOG_PREFIX(PG::skip_rollback_on_backfill_targets);
+  std::vector<pg_shard_t> peers;
+  if (!has_backfill_state()) {
+    return peers;
+  }
+  for (const auto& peer : peering_state.get_backfill_targets()) {
+    if (is_missing_on_peer(peer, clone) && should_send_op(peer, head)) {
+      peers.push_back(peer);
+    }
+  }
+  if (!peers.empty()) {
+    DEBUGDPP("{} is rolled back to {}, which {} still miss",
+             *this, head, clone, peers);
+    peering_state.prepare_backfill_for_missing(head, v, peers);
+    recovery_handler->backfill_state->expect_standalone_push(head);
+  }
+  return peers;
+}
+
 PG::interruptible_future<PG::rep_op_fut_t>
 PG::submit_transaction(
   ObjectContextRef&& obc,
