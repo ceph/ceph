@@ -1738,7 +1738,7 @@ private:
     auto new_usage = calc_utilization(segment);
     adjust_segment_util(old_usage, new_usage);
     if (s_type == segment_type_t::OOL) {
-      ool_segment_seq_allocator.set_next_segment_seq(seq);
+      ool_segment_seq_allocator.set_next_segment_seq(seq + 1);
     }
   }
 

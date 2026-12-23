@@ -2544,8 +2544,13 @@ Cache::replay_delta(
     if (seg_info) {
       auto delta_paddr_segment_seq = seg_info->seq;
       auto delta_paddr_segment_type = seg_info->type;
-      if (delta_paddr_segment_seq != delta.ext_seq ||
-          delta_paddr_segment_type != delta.seg_type) {
+      // Some versions did not record the segment. Such a delta can be obsolete
+      // or not, it must not be skipped silently.
+      const bool is_segment_known = delta.ext_seq != NULL_SEG_SEQ;
+      if (seg_info->is_empty() ||
+          (is_segment_known &&
+           (delta_paddr_segment_seq != delta.ext_seq ||
+            delta_paddr_segment_type != delta.seg_type))) {
         DEBUG("delta is obsolete, delta_paddr_segment_seq={},"
               " delta_paddr_segment_type={} -- {}",
               segment_seq_printer_t{delta_paddr_segment_seq},

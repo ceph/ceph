@@ -796,6 +796,17 @@ struct transaction_manager_test_t :
       logger().debug("dec_ref: {} at refcount 0", offset);
   }
 
+  JournalTrimmer &get_journal_trimmer() {
+    return *epm->background_process.trimmer;
+  }
+
+  segment_seq_t get_segment_seq(paddr_t paddr) {
+    auto &cleaner = static_cast<SegmentCleaner&>(
+      *epm->background_process.main_cleaner);
+    return cleaner.get_seg_info(
+      paddr.as_seg_paddr().get_segment_id()).seq;
+  }
+
   // Moves the mapping at src to dst like move_region() does. next is the
   // mapping after dst.
   void move_extent(
@@ -2604,6 +2615,112 @@ TEST_P(tm_single_device_test_t, rewrite_and_split_extent)
     }
     replay();
     check();
+  });
+}
+
+// The journal may still have a change of an extent that is gone, and whose
+// segment is released and used again. Here, the journal was written by a version
+// that didn't record the segments.
+TEST_P(tm_single_device_test_t, replay_change_without_segment)
+{
+  if (epm->get_main_backend_type() != backend_type_t::SEGMENTED) {
+    GTEST_SKIP() << "only segments are released";
+  }
+  run_async([this] {
+    constexpr extent_len_t SIZE = 4096;
+    // enough for the cleaner to have work at each restart
+    constexpr int NUM_RESTARTS = 16;
+    struct change_t {
+      paddr_t paddr;
+      segment_seq_t segment_seq;
+      journal_seq_t journal_head; // before the change
+    };
+    std::vector<change_t> changes;
+    auto addr = get_laddr_hint(0);
+    int num_reused = 0;
+    for (int i = 0; i < NUM_RESTARTS; ++i) {
+      // each restart sets them again
+      cache->set_segment_providers(
+        std::vector<SegmentProvider*>(DEVICE_ID_MAX, nullptr));
+      {
+        auto t = create_transaction();
+        alloc_extent(t, addr, SIZE);
+        submit_transaction(std::move(t));
+      }
+      {
+        auto t = create_transaction();
+        mutate_addr(t, addr, SIZE);
+        auto paddr = get_mapping_paddr(t, addr);
+        changes.push_back({
+          paddr,
+          get_segment_seq(paddr),
+          get_journal_trimmer().get_journal_head()});
+        submit_transaction(std::move(t));
+      }
+      {
+        auto t = create_transaction();
+        remove(t, addr);
+        submit_transaction(std::move(t));
+      }
+      for (auto &change : changes) {
+        auto seq = get_segment_seq(change.paddr);
+        if (seq != NULL_SEG_SEQ && seq != change.segment_seq &&
+            change.journal_head >= get_journal_trimmer().get_dirty_tail()) {
+          // the restart finds the change, and other content on the disk
+          ++num_reused;
+        }
+      }
+      replay();
+      check();
+    }
+    EXPECT_GT(num_reused, 0);
+  });
+}
+
+// The journal may still have a change of an extent that is gone, and whose
+// segment is released
+TEST_P(tm_single_device_test_t, replay_change_in_released_segment)
+{
+  if (epm->get_main_backend_type() != backend_type_t::SEGMENTED) {
+    GTEST_SKIP() << "only segments are released";
+  }
+  run_async([this] {
+    constexpr extent_len_t SIZE = 4096;
+    // enough for the cleaner to have work at each restart
+    constexpr int NUM_RESTARTS = 16;
+    auto addr = get_laddr_hint(0);
+    int num_released = 0;
+    for (int i = 0; i < NUM_RESTARTS; ++i) {
+      {
+        auto t = create_transaction();
+        alloc_extent(t, addr, SIZE);
+        submit_transaction(std::move(t));
+      }
+      auto paddr = P_ADDR_NULL;
+      {
+        auto t = create_transaction();
+        mutate_addr(t, addr, SIZE);
+        paddr = get_mapping_paddr(t, addr);
+        submit_transaction(std::move(t));
+      }
+      auto seq = get_segment_seq(paddr);
+      EXPECT_NE(seq, NULL_SEG_SEQ);
+      {
+        auto t = create_transaction();
+        remove(t, addr);
+        submit_transaction(std::move(t));
+      }
+      replay();
+      check();
+      if (get_segment_seq(paddr) != seq) {
+        // too early for the journal to be trimmed, the next restart finds the
+        // change
+        ++num_released;
+      }
+    }
+    replay();
+    check();
+    EXPECT_GT(num_released, 0);
   });
 }
 

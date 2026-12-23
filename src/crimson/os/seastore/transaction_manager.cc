@@ -2065,6 +2065,9 @@ TransactionManagerRef make_transaction_manager(
       static_cast<random_block_device::RBMDevice*>(primary_device),
       "");
   }
+
+  cache->set_segment_providers(std::move(segment_providers_by_id));
+
   if (cache_backend_type != backend_type_t::NONE) {
     epm->init(std::move(journal_trimmer),
               std::move(cache_cleaner),
