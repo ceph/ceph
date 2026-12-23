@@ -20,6 +20,7 @@
 #endif
 #include "OSDMap.h"
 #include "common/WorkQueue.h"
+#include "common/ostream_temp.h"
 #include "PGLog.h"
 #include "messages/MOSDPGPush.h"
 
@@ -164,6 +165,7 @@ struct ECListener {
   virtual spg_t primary_spg_t() const = 0;
   virtual const PGLog &get_log() const = 0;
   virtual PerfCounters &get_perf_logger() = 0;
+  virtual OstreamTemp clog_error() = 0;
   virtual DoutPrefixProvider *get_dpp() = 0;
   // XXX
   virtual void apply_stats(

@@ -26,6 +26,7 @@
 #include "messages/MOSDECSubOpWrite.h"
 #include "messages/MOSDECSubOpRead.h"
 #include "common/debug.h"
+#include "common/errno.h"
 #include "crush/CrushWrapper.h"
 #include "ECMsgTypes.h"
 #include "PGLog.h"
@@ -1055,6 +1056,20 @@ void ECCommon::RMWPipeline::start_rmw(OpRef op) {
     op->cache_ops.emplace_back(std::move(cache_op));
   }
   extent_cache.execute(op->cache_ops);
+}
+
+/* Too few shards could be read to update the parity of oid. The ops that wait
+ * for the read have a version, and later ops build on them, so they cannot be
+ * failed. Leave them, and all later writes of the PG, waiting: on_change()
+ * drops them, and the clients' ops are redone in the new interval.
+ */
+void ECCommon::RMWPipeline::read_failed(const hobject_t &oid, int err) {
+  get_parent()->clog_error() << get_info().pgid
+    << " writes are blocked until the next interval: error "
+    << cpp_strerror(err) << " reading " << oid << " to update its parity";
+  derr << __func__ << " writes are blocked until the next interval: error "
+       << cpp_strerror(err) << " reading " << oid << " to update its parity"
+       << dendl;
 }
 
 void ECCommon::RMWPipeline::cache_ready(Op &op) {
