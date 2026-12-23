@@ -20,6 +20,14 @@
 namespace crimson::osd {
 class PG;
 
+/// Where to find a PG of this OSD, and how far it has got
+struct pg_location_t {
+  epoch_t epoch;
+  core_id_t core;
+  store_index_t store_index;
+};
+using pg_locations_t = std::map<spg_t, pg_location_t>;
+
 /**
  * PGShardMapping
  *
@@ -179,6 +187,12 @@ public:
    * Set creating
    */
   void set_creating(spg_t pgid);
+
+  /**
+   * Set creating, for a creation that no operation waits for. Returns false
+   * if the pg exists or is already being created.
+   */
+  bool try_set_creating(spg_t pgid);
 
   /**
    * Set newly created pg

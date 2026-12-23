@@ -583,6 +583,18 @@ PG::do_delete_work(ceph::os::Transaction &t, ghobject_t _next)
 
   auto [objs_to_rm, next] = fut.get();
   if (objs_to_rm.empty()) {
+    // A map that this PG has yet to handle may merge it with another PG,
+    // which then waits for it. Stay until that map, without objects.
+    for (epoch_t checked = 0;
+         checked != shard_services.get_map()->get_epoch();) {
+      checked = shard_services.get_map()->get_epoch();
+      if (interruptor::make_interruptible(
+            shard_services.takes_part_in_merge(
+              pgid, get_osdmap_epoch(), checked)).get()) {
+        DEBUGDPP("all objs removed, but {} is about to merge", *this, pgid);
+        return {next, true};
+      }
+    }
     DEBUGDPP("all objs removed, removing coll for {}", *this, pgid);
     t.remove(coll_ref->get_cid(), pgid.make_snapmapper_oid());
     t.remove(coll_ref->get_cid(), pgmeta_oid);
@@ -598,12 +610,13 @@ PG::do_delete_work(ceph::os::Transaction &t, ghobject_t _next)
      * about to disappear.
      */
     peering_state.set_delete_complete();
-    (void) crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
-      coll_ref,
-      t.claim_and_reset()).then([this] {
-      return shard_services.remove_pg(pgid);
-    });
+    shard_services.track_pg_change(
+      crimson::os::with_store_do_transaction(
+        shard_services.get_store(store_index),
+        coll_ref,
+        t.claim_and_reset()).then([this] {
+        return shard_services.remove_pg(pgid);
+      }));
     return {next, false};
   } else {
     DEBUGDPP("pg {}, removing {} objects in this batch",

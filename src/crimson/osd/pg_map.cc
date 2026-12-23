@@ -430,6 +430,16 @@ void PGMap::set_creating(spg_t pgid)
   pg->second.creating = true;
 }
 
+bool PGMap::try_set_creating(spg_t pgid)
+{
+  if (pgs.contains(pgid) ||
+      pgs_creating.emplace(pgid, pgid).first->second.creating) {
+    return false;
+  }
+  set_creating(pgid);
+  return true;
+}
+
 void PGMap::pg_created(spg_t pgid, Ref<PG> pg)
 {
   LOG_PREFIX(PGMap::pg_created);

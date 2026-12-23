@@ -80,6 +80,32 @@ void PerShardState::break_merge_waits()
   });
 }
 
+void PerShardState::track_pg_change(seastar::future<> &&change)
+{
+  assert_core();
+  ++pg_changes;
+  (void)std::move(change).finally([this] {
+    if (--pg_changes == 0) {
+      pg_changes_done.broadcast();
+    }
+  });
+}
+
+seastar::future<pg_locations_t> PerShardState::get_pg_locations()
+{
+  assert_core();
+  while (pg_changes > 0) {
+    co_await pg_changes_done.wait();
+  }
+  pg_locations_t ret;
+  for (const auto &[pgid, pg] : pg_map.get_pgs()) {
+    ret.emplace(
+      pgid,
+      pg_location_t{pg->get_osdmap_epoch(), core, pg->get_store_index()});
+  }
+  co_return ret;
+}
+
 seastar::future<> PerShardState::stop_pgs()
 {
   assert_core();
@@ -287,8 +313,8 @@ seastar::future<> ShardServices::register_merge_source(
     [epoch, target, source, birth_shard, foreign_pg = std::move(foreign_pg)]
     (ShardServices& target_svc) mutable {
       auto target_pg = target_svc.local_state.pg_map.get_pg(target);
-      // PGAdvanceMap on the target shard is expected to have instantiated
-      // the target PG by this point in the merge protocol.
+      // PGShardManager::create_missing_merge_pgs() has made sure that the
+      // OSD has all PGs of a merge.
       ceph_assert(target_pg);
       target_pg->add_merge_source(
         epoch, source, birth_shard, std::move(foreign_pg));
@@ -1251,12 +1277,103 @@ seastar::future<Ref<PG>> ShardServices::make_pg(
   });
 }
 
+seastar::future<bool> ShardServices::takes_part_in_merge(
+  spg_t pgid, epoch_t from, epoch_t to, bool or_splits)
+{
+  if (from >= to) {
+    co_return false;
+  }
+  const auto last_map = co_await get_map(to);
+  if (const pg_pool_t *pool = last_map->get_pg_pool(pgid.pool());
+      pool && pool->get_last_change() <= from) {
+    co_return false;
+  }
+  const auto stored_epochs = local_state.get_stored_osdmap_epochs();
+  unsigned pg_num = 0;
+  for (epoch_t epoch = from; epoch <= to; ++epoch) {
+    // see PGAdvanceMap::advance_to_last_map()
+    if (epoch > from && epoch < to && !stored_epochs.contains(epoch)) {
+      continue;
+    }
+    const auto map = co_await get_map(epoch);
+    const unsigned next_pg_num = map->have_pg_pool(pgid.pool()) ?
+      map->get_pg_num(pgid.pool()) : 0;
+    if (pg_num && next_pg_num &&
+        (pgid.is_merge_source(pg_num, next_pg_num, nullptr) ||
+         pgid.is_merge_target(pg_num, next_pg_num) ||
+         (or_splits && pgid.is_split(pg_num, next_pg_num, nullptr)))) {
+      co_return true;
+    }
+    pg_num = next_pg_num;
+  }
+  co_return false;
+}
+
+seastar::future<> ShardServices::start_new_pg(
+  Ref<PG> pg,
+  cached_map_t startmap,
+  const pg_history_t &history,
+  const PastIntervals &past_intervals,
+  epoch_t to)
+{
+  const spg_t pgid = pg->get_pgid();
+  const pg_pool_t* pp = startmap->get_pg_pool(pgid.pool());
+
+  int up_primary, acting_primary;
+  vector<int> up, acting;
+  startmap->pg_to_up_acting_osds(
+    pgid.pgid, &up, &up_primary, &acting, &acting_primary);
+
+  int role = startmap->calc_pg_role(
+    pg_shard_t(local_state.whoami, pgid.shard),
+    acting);
+
+  PeeringCtx rctx;
+  create_pg_collection(
+    rctx.transaction,
+    pgid,
+    pgid.get_split_bits(pp->get_pg_num()));
+  init_pg_ondisk(
+    rctx.transaction,
+    pgid,
+    pp);
+
+  co_await pg->init(
+    role,
+    up,
+    up_primary,
+    acting,
+    acting_primary,
+    history,
+    past_intervals,
+    rctx.transaction);
+  co_await start_operation<PGAdvanceMap>(
+    pg, *this, to, std::move(rctx), true).second;
+}
+
+seastar::future<> ShardServices::create_empty_pg(
+  spg_t pgid, epoch_t epoch, store_index_t store_index)
+{
+  LOG_PREFIX(ShardServices::create_empty_pg);
+  if (!local_state.pg_map.try_set_creating(pgid)) {
+    ERROR("pg {} exists already", pgid);
+    co_return;
+  }
+  auto map = co_await get_map(epoch);
+  auto pg = co_await make_pg(map, pgid, store_index, true);
+  // PeeringState::merge_from() fills in the history
+  const pg_history_t history{};
+  const PastIntervals past_intervals{};
+  co_await start_new_pg(pg, map, history, past_intervals, epoch);
+}
+
 seastar::future<Ref<PG>> ShardServices::handle_pg_create_info(
   store_index_t store_index,
-  std::unique_ptr<PGCreateInfo> info) {
+  std::unique_ptr<PGCreateInfo> info,
+  epoch_t to) {
   return seastar::do_with(
     std::move(info),
-    [store_index, this](auto &info)
+    [store_index, to, this](auto &info)
     -> seastar::future<Ref<PG>> {
       return get_map(info->epoch).then(
 	[&info, store_index, this](cached_map_t startmap)
@@ -1307,47 +1424,15 @@ seastar::future<Ref<PG>> ShardServices::handle_pg_create_info(
 	      std::tuple<Ref<PG>, OSDMapService::cached_map_t>
 	      >(std::make_tuple(std::move(pg), std::move(startmap)));
 	  });
-	}).then([this, &info](auto &&ret)
+	}).then([this, to, &info](auto &&ret)
 		->seastar::future<Ref<PG>> {
 	  auto [pg, startmap] = std::move(ret);
 	  if (!pg)
 	    return seastar::make_ready_future<Ref<PG>>(Ref<PG>());
-	  const pg_pool_t* pp = startmap->get_pg_pool(info->pgid.pool());
-
-	  int up_primary, acting_primary;
-	  vector<int> up, acting;
-	  startmap->pg_to_up_acting_osds(
-	    info->pgid.pgid, &up, &up_primary, &acting, &acting_primary);
-
-	  int role = startmap->calc_pg_role(
-	    pg_shard_t(local_state.whoami, info->pgid.shard),
-	    acting);
-
-	  std::unique_ptr<PeeringCtx> rctx = std::make_unique<PeeringCtx>();
-	  create_pg_collection(
-	    rctx->transaction,
-	    info->pgid,
-	    info->pgid.get_split_bits(pp->get_pg_num()));
-	  init_pg_ondisk(
-	    rctx->transaction,
-	    info->pgid,
-	    pp);
-
-	  return pg->init(
-	    role,
-	    up,
-	    up_primary,
-	    acting,
-	    acting_primary,
-	    info->history,
-	    info->past_intervals,
-	    rctx->transaction
-	  ).then([this, pg=pg, rctx=std::move(rctx)] {
-	    return start_operation<PGAdvanceMap>(
-	      pg, *this, get_map()->get_epoch(), std::move(*rctx), true
-	    ).second.then([pg=pg] {
-	      return seastar::make_ready_future<Ref<PG>>(pg);
-	    });
+	  return start_new_pg(
+	    pg, startmap, info->history, info->past_intervals, to
+	  ).then([pg=pg] {
+	    return seastar::make_ready_future<Ref<PG>>(pg);
 	  });
 	});
     });
@@ -1366,9 +1451,11 @@ ShardServices::get_or_create_pg(
       std::move(trigger), pgid);
     if (!existed) {
       local_state.pg_map.set_creating(pgid);
-      (void)handle_pg_create_info(
-        store_index,
-        std::move(info));
+      local_state.track_pg_change(
+        handle_pg_create_info(
+          store_index,
+          std::move(info),
+          get_map()->get_epoch()).discard_result());
     }
     return std::move(fut);
   } else {
