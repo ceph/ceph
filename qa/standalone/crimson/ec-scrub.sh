@@ -397,6 +397,12 @@ function expect_shallow_errors() {
     for shard in 0 1 2; do
         expect_shard_errors $dir lost$shard $shard missing || result=1
         expect_shard_errors $dir noinfo$shard $shard info_missing || result=1
+        # the PG without the shard of the primary, as the classic OSD has it
+        if ! new_log_lines $dir | grep \
+                "$PG shard ${ACTING[$shard]}($shard) soid .*noinfo$shard.*had a missing info key"; then
+            echo "WRONG noinfo$shard: it is not in the log"
+            result=1
+        fi
     done
     for shard in 1 2; do
         expect_object_error $dir stale$shard object_info_inconsistency || result=1

@@ -656,14 +656,14 @@ ScrubSnapMapperRepair::ifut<> ScrubSnapMapperRepair::run(PG &pg)
         auto errorstr = fmt::format(
           "osd.{} found snap mapper error on pg {} oid {} snaps in mapper: {}, "
           "oi: {} ...repaired",
-          whoami.osd, pgid, hoid_copy, bogus_snaps, expected_copy);
+          whoami, pgid, hoid_copy, bogus_snaps, expected_copy);
         crimson::get_logger(ceph_subsys_osd).error("{}", errorstr);
         pg.get_clog_error() << errorstr;
       } else {
         auto errorstr = fmt::format(
           "osd.{} found snap mapper error on pg {} oid {} snaps missing in "
           "mapper, should be: {} ...repaired",
-          whoami.osd, pgid, hoid_copy, expected_copy);
+          whoami, pgid, hoid_copy, expected_copy);
         crimson::get_logger(ceph_subsys_osd).error("{}", errorstr);
         pg.get_clog_error() << errorstr;
       }

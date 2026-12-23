@@ -1351,6 +1351,8 @@ void PGScrubber::log_object_errors(
   const chunk_result_t::shard_mismatches_t& mismatches)
 {
   LOG_PREFIX(PGScrubber::log_object_errors);
+  // As in classic, most messages have the PG with its shard, which is that of
+  // the primary on an EC pool. Those with pgid.pgid do not.
   const auto pgid = pg.get_pgid();
   const bool is_ec = pg.get_pool().is_erasure();
 
@@ -1419,14 +1421,14 @@ void PGScrubber::log_object_errors(
 
     if (shard_info.has_read_error()) {
       auto errorstr = fmt::format("{} shard {} soid {} : candidate had a read error",
-                                  pgid, pg_shard, hoid);
+                                  pgid.pgid, pg_shard, hoid);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
     }
 
     if (shard_info.has_stat_error()) {
       auto errorstr = fmt::format("{} shard {} soid {} : candidate had a stat error",
-                                  pgid, pg_shard, hoid);
+                                  pgid.pgid, pg_shard, hoid);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
     }
@@ -1436,14 +1438,14 @@ void PGScrubber::log_object_errors(
       // (shard-level message; the "no 'snapset' attr" message is emitted
       // separately by log_snapset_errors at the object level)
       auto errorstr = fmt::format("{} shard {} soid {} : candidate had a missing snapset key",
-                                  pgid, pg_shard, hoid);
+                                  pgid.pgid, pg_shard, hoid);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
     }
 
     if (shard_info.has_snapset_corrupted()) {
       auto errorstr = fmt::format("{} shard {} soid {} : candidate had a corrupt snapset",
-                                  pgid, pg_shard, hoid);
+                                  pgid.pgid, pg_shard, hoid);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
     }
@@ -1463,7 +1465,7 @@ void PGScrubber::log_object_errors(
       }
       auto errorstr = fmt::format(
         "{} shard {} soid {} : candidate size {} info size {} mismatch",
-        pgid, pg_shard, hoid, shard_info.size, own_oi_size);
+        pgid.pgid, pg_shard, hoid, shard_info.size, own_oi_size);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
       // Classic: also emits "on disk size (X) does not match object info size (Y)
@@ -1481,14 +1483,14 @@ void PGScrubber::log_object_errors(
 
     if (shard_info.has_info_missing()) {
       auto errorstr = fmt::format("{} shard {} soid {} : candidate had a missing info key",
-                                  pgid, pg_shard, hoid);
+                                  pgid.pgid, pg_shard, hoid);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
     }
 
     if (shard_info.has_info_corrupted()) {
       auto errorstr = fmt::format("{} shard {} soid {} : candidate had a corrupt info",
-                                  pgid, pg_shard, hoid);
+                                  pgid.pgid, pg_shard, hoid);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
     }
@@ -1697,7 +1699,7 @@ void PGScrubber::log_object_errors(
     } else if (!any_selected) {
       // No auth at all → info missing/corrupt on all shards.
       auto errorstr = fmt::format("{} soid {} : failed to pick suitable object info",
-                                  pgid, hoid);
+                                  pgid.pgid, hoid);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
     }
@@ -1878,15 +1880,15 @@ void PGScrubber::log_snapset_errors(
     hobject_t clone_obj = hoid;
     clone_obj.snap = clone_snap;
 
-    auto errorstr = fmt::format("scrub {} {} : is an unexpected clone",
-                                pgid, clone_obj);
+    auto errorstr = fmt::format("{} {} {} : is an unexpected clone",
+                                prefix, pgid, clone_obj);
     ERRORDPP("{}", pg, errorstr);
     pg.get_clog_error() << errorstr;
   }
   // (b): orphan headless clone entry — the snap is in the object itself.
   if (snapset_error.headless() && hoid.is_snap()) {
-    auto errorstr = fmt::format("scrub {} {} : is an unexpected clone",
-                                pgid, hoid);
+    auto errorstr = fmt::format("{} {} {} : is an unexpected clone",
+                                prefix, pgid, hoid);
     ERRORDPP("{}", pg, errorstr);
     pg.get_clog_error() << errorstr;
   }
@@ -2676,7 +2678,7 @@ void PGScrubber::emit_scrub_result(
 
     // Emit summary messages matching classic OSD's scrub_finish():
     //   "{pgid} {mode} {N} missing, {M} inconsistent objects"
-    //   "{pgid} {mode} {E} errors"
+    //   "{pgid} {mode} {E} errors", with the pgid without the shard
     // These are accumulated across all chunks (m_total_*_count) and emitted once.
     if (m_total_missing_count > 0 || m_total_inconsistent_count > 0) {
       const char* mode = m_is_deep ? "deep-scrub" : "scrub";
@@ -2690,7 +2692,7 @@ void PGScrubber::emit_scrub_result(
     if (m_total_error_count > 0) {
       const char* mode = m_is_deep ? "deep-scrub" : "scrub";
       auto err_msg = fmt::format("{} {} {} errors",
-                                 pg.get_pgid(), mode,
+                                 pg.get_pgid().pgid, mode,
                                  m_total_error_count);
       ERRORDPP("{}", pg, err_msg);
       pg.get_clog_error() << err_msg;

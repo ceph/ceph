@@ -154,9 +154,26 @@ function TEST_recover_unexpected() {
 
     ceph pg repair 1.0 || return 1
 
+    local i
+    for ((i = 0; i < 60; i++)); do
+        grep -q ' is an unexpected clone' $dir/osd.*.log && break
+        sleep 1
+    done
+    if [ $i = 60 ]; then
+        echo "SETUP FAILED: the scrub did not find the clone"
+        return 1
+    fi
+
     sleep 10
 
     ceph log last
+
+    # a repair is a deep scrub
+    if ! grep ' deep-scrub 1\.0 .* is an unexpected clone' $dir/osd.*.log; then
+        grep ' is an unexpected clone' $dir/osd.*.log
+        echo "WRONG: the message about the clone does not say deep-scrub"
+        return 1
+    fi
 
     # make sure osds are still up
     timeout 60 ceph tell osd.0 version || return 1
