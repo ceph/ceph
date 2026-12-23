@@ -14,6 +14,7 @@
 #include "crimson/os/seastore/onode.h"
 
 #include "common/strtol.h" // for ritoa()
+#include "include/ceph_features.h"
 
 using namespace crimson;
 using namespace crimson::os;

@@ -884,7 +884,8 @@ public:
    * Copy clone_len bytes of mapping, starting at clone_offset, into a new
    * direct mapping at dst_laddr. Used when clone_range cannot share the
    * source extent, because an indirect mapping can only name another
-   * snapshot of the same object. Returns the mapping after the copy.
+   * snapshot or generation of the same object. Returns the mapping after
+   * the copy.
    */
   clone_iertr::future<LBAMapping> copy_extent_range(
     Transaction &t,

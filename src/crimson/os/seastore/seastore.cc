@@ -20,6 +20,7 @@
 
 #include "common/JSONFormatter.h"
 #include "common/safe_io.h"
+#include "include/ceph_hash.h"
 #include "include/stringify.h"
 #include "include/uuid_fmt.h"
 #include "os/Transaction.h"
@@ -1414,6 +1415,151 @@ get_ranges(CollectionRef ch,
   return ranges;
 }
 
+base_iertr::future<ghobject_t>
+SeaStore::Shard::_get_listed_name(
+  Transaction &t,
+  const coll_t cid,
+  ghobject_t listed) const
+{
+  LOG_PREFIX(SeaStoreS::_get_listed_name);
+  // Without a locator key, the hash of an object is that of its name. Read
+  // nothing for these, they are nearly all. This fails to see a key only if
+  // the 32 bit hashes of the key and of the name are the same by chance.
+  std::string hashed = listed.hobj.nspace;
+  if (!hashed.empty()) {
+    hashed += '\037';
+  }
+  hashed += listed.hobj.oid.name;
+  if (listed.hobj.is_temp() ||
+      ceph_str_hash_rjenkins(hashed.data(), hashed.length()) ==
+        listed.hobj.get_hash()) {
+    co_return listed;
+  }
+  auto onode = co_await onode_manager->get_onode(t, cid, listed
+  ).handle_error_interruptible(
+    base_iertr::pass_further{},
+    crimson::ct_error::assert_all(
+      "Invalid error in SeaStoreS::_get_listed_name: onode listed but "
+      "not found"));
+  auto bl = co_await _get_attr(t, *onode, OI_ATTR
+  ).handle_error_interruptible(
+    crimson::ct_error::enodata::handle([](auto) {
+      return seastar::make_ready_future<ceph::bufferlist>();
+    }),
+    base_iertr::pass_further{});
+  if (bl.length() == 0) {
+    co_return listed;
+  }
+  try {
+    const object_info_t oi(bl);
+    auto named = listed;
+    named.hobj.set_key(oi.soid.get_key());
+    // or it is not the info of this object
+    if (named.hobj == oi.soid) {
+      listed = std::move(named);
+    }
+  } catch (const ceph::buffer::error &e) {
+    WARNT("cannot decode the object info of {}: {}", t, listed, e.what());
+  }
+  co_return listed;
+}
+
+/*
+ * A locator key takes the place of the name in the hash and in the order of
+ * the objects. So the order of the onode tree is wrong only among objects that
+ * have the same hash and namespace. These two are where they begin and end.
+ */
+static ghobject_t get_hash_begin(const ghobject_t &oid)
+{
+  return ghobject_t(
+    oid.shard_id, oid.hobj.pool, oid.hobj.get_bitwise_key_u32(),
+    oid.hobj.nspace, std::string(), snapid_t(0), 0);
+}
+
+static ghobject_t get_hash_end(const ghobject_t &oid)
+{
+  auto ret = get_hash_begin(oid);
+  // there is no namespace between the two
+  ret.hobj.nspace.push_back('\0');
+  return ret;
+}
+
+OnodeManager::list_onodes_ret
+SeaStore::Shard::_list_objects_by_name(
+  Transaction &t,
+  const coll_t cid,
+  const ghobject_t start,
+  const ghobject_t end,
+  const uint64_t limit) const
+{
+  // So many objects have the same hash only if they have the same locator key.
+  // Then the order of the tree is right, and to read them all for each call
+  // would take too long.
+  constexpr uint64_t max_same_hash = 1024;
+  assert(!end.is_max());
+  // the caller continues from the first object that it does not get
+  const uint64_t wanted = std::max(limit, limit + 1);
+  const auto end_hash = get_hash_begin(end);
+  std::vector<ghobject_t> objects;
+  auto pos = start;
+  while (pos < end && objects.size() < wanted) {
+    if (pos < end_hash && pos == get_hash_begin(pos)) {
+      auto [listed, next] = co_await onode_manager->list_onodes(
+        t, cid, pos, end_hash, wanted - objects.size());
+      if (next.is_max()) {
+        // this is the end of the tree
+        pos = end;
+      } else {
+        // leave the objects of a hash that is not complete to the code below
+        pos = get_hash_begin(next);
+        std::erase_if(listed, [&pos](const auto &o) { return o >= pos; });
+      }
+      const auto num_sorted = objects.size();
+      for (const auto &o : listed) {
+        auto named = co_await _get_listed_name(t, cid, o);
+        objects.push_back(std::move(named));
+      }
+      std::sort(objects.begin() + num_sorted, objects.end());
+      if (pos >= end || objects.size() >= wanted) {
+        break;
+      }
+    }
+
+    // The objects of a single hash, of which some may be before start or
+    // after end. The tree cannot tell which.
+    const auto hash_end = get_hash_end(pos);
+    auto [listed, next] = co_await onode_manager->list_onodes(
+      t, cid, get_hash_begin(pos), hash_end, max_same_hash + 1);
+    if (listed.size() <= max_same_hash) {
+      const auto num_sorted = objects.size();
+      for (const auto &o : listed) {
+        auto named = co_await _get_listed_name(t, cid, o);
+        if (named >= pos && named < end) {
+          objects.push_back(std::move(named));
+        }
+      }
+      std::sort(objects.begin() + num_sorted, objects.end());
+      pos = hash_end;
+      continue;
+    }
+    std::tie(listed, next) = co_await onode_manager->list_onodes(
+      t, cid, pos, std::min(end, hash_end), wanted - objects.size());
+    for (const auto &o : listed) {
+      auto named = co_await _get_listed_name(t, cid, o);
+      objects.push_back(std::move(named));
+    }
+    pos = next.is_max() ? end : next;
+  }
+
+  auto next = end;
+  if (objects.size() > limit) {
+    next = objects[limit];
+    objects.resize(limit);
+  }
+  co_return OnodeManager::list_onodes_bare_ret{
+    std::move(objects), std::move(next)};
+}
+
 seastar::future<std::tuple<std::vector<ghobject_t>, ghobject_t>>
 SeaStore::Shard::list_objects(CollectionRef ch,
 			      const ghobject_t& start,
@@ -1432,8 +1578,12 @@ SeaStore::Shard::list_objects(CollectionRef ch,
     RetType(std::vector<ghobject_t>(), start),
     std::move(limit),
     [this, ch, start, end, op_flags](auto& ret, auto& limit) {
-    return repeat_eagain([this, ch, start, end, &limit, &ret, op_flags] {
+    return repeat_eagain([this, ch, start, end, max=limit, &limit, &ret,
+			  op_flags] {
       ++(shard_stats.repeat_read_num);
+      // drop what an attempt that hit a conflict has collected
+      ret = RetType(std::vector<ghobject_t>(), start);
+      limit = max;
 
       return transaction_manager->with_transaction_intr(
         Transaction::src_t::READ,
@@ -1473,9 +1623,12 @@ SeaStore::Shard::list_objects(CollectionRef ch,
 		auto pend = ite->second;
 		ranges.pop_front();
 		DEBUGT("pstart {}, pend {}, limit {} ...", t, pstart, pend, limit);
-		return onode_manager->list_onodes(
-		  t, ch->get_cid(), pstart, pend, limit
-		).si_then([&limit, &ret, pend, &t, last=ranges.empty(), end, FNAME]
+		auto listing = ch->get_cid().is_pg() ?
+		  _list_objects_by_name(
+		    t, ch->get_cid(), pstart, pend, limit) :
+		  onode_manager->list_onodes(
+		    t, ch->get_cid(), pstart, pend, limit);
+		return std::move(listing).si_then([&limit, &ret, pend, &t, last=ranges.empty(), end, FNAME]
 			  (auto &&_ret) mutable {
 		  auto &next_objects = std::get<0>(_ret);
 		  auto &ret_objects = std::get<0>(ret);

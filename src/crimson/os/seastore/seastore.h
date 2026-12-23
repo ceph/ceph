@@ -392,6 +392,26 @@ public:
       Transaction& t,
       Onode& onode);
 
+    /// the name of a listed object, with its locator key if it has one
+    base_iertr::future<ghobject_t> _get_listed_name(
+      Transaction& t,
+      const coll_t cid,
+      ghobject_t listed) const;
+
+    /**
+     * _list_objects_by_name
+     *
+     * Lists the objects of a PG in [start, end) in the order of their names,
+     * as OnodeManager::list_onodes() does it in the order of the onode tree.
+     * The tree neither has the locator keys nor compares them.
+     */
+    OnodeManager::list_onodes_ret _list_objects_by_name(
+      Transaction& t,
+      const coll_t cid,
+      const ghobject_t start,
+      const ghobject_t end,
+      const uint64_t limit) const;
+
     seastar::future<struct stat> _stat(
       Transaction& t,
       Onode& onode,

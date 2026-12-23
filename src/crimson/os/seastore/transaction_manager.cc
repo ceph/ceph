@@ -2194,11 +2194,11 @@ TransactionManager::clone_ret TransactionManager::clone_range(
     }
     // An indirect mapping records only a local_clone_id. Rebuilding its
     // source laddr (pladdr_t::build_laddr) keeps the destination's object
-    // id, so it can point at another snapshot of the same object and at
-    // nothing else. EC rollback clones a head ghobject onto a generation
-    // ghobject; those get different local_object_ids, and the rebuilt key
-    // falls outside the source extent (get_intermediate_offset asserts).
-    // Copy the bytes into a direct mapping instead of sharing.
+    // id, so it can point at another snapshot or generation of the same
+    // object and at nothing else. For two objects without a common object
+    // prefix the rebuilt key falls outside the source extent
+    // (get_intermediate_offset asserts). Copy the bytes into a direct
+    // mapping instead of sharing.
     if (mapping.get_key().get_object_prefix() !=
         dst_laddr.get_object_prefix()) {
       pos = co_await copy_extent_range(
