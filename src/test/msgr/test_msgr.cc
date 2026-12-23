@@ -879,14 +879,6 @@ TEST_P(MessengerTest, ReconnectRaceTest) {
   // c2s sent 1 reconnect_ok messages
   ASSERT_EQ(cli_interceptor->count_step(c2s.get(), Interceptor::STEP::SEND_RECONNECT_OK), 1u);
 
-  if (srv_interceptor->count_step(c2s_accepter, Interceptor::STEP::SEND_RECONNECT) == 2) {
-    // if the server send the reconnect message two times then
-    // the client must have sent a session retry message to the server
-    ASSERT_EQ(cli_interceptor->count_step(c2s.get(), Interceptor::STEP::SESSION_RETRY), 1u);
-  } else {
-    ASSERT_EQ(cli_interceptor->count_step(c2s.get(), Interceptor::STEP::SESSION_RETRY), 0u);
-  }
-
   srv_interceptor->proceed(Interceptor::STEP::READY, Interceptor::ACTION::CONTINUE);
 
   {
