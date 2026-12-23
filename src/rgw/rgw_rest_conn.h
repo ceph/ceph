@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <memory>
+#include <boost/asio/awaitable.hpp>
 #include <boost/asio/ip/address.hpp>
 
 class RGWSI_Zone;
@@ -125,6 +126,9 @@ struct ResolvedEndpoint {
   mutable std::atomic<size_t> ip_rr_index{0};    // round-robin index for IPs
   mutable std::atomic<ceph::real_time> last_failure_time; // most recent IP failure seen on this endpoint
   std::atomic<ceph::real_time> last_resolved;    // when resolved_ips was last filled in
+  // set while a refresh lookup runs; shared with that lookup's thread
+  std::shared_ptr<std::atomic<bool>> lookup_running =
+      std::make_shared<std::atomic<bool>>(false);
 
   ResolvedEndpoint()
     : resolved_ips(std::make_shared<ResolvedIPs>()),
@@ -140,7 +144,8 @@ struct ResolvedEndpoint {
       resolved_ips(other.resolved_ips.load()),
       ip_rr_index(other.ip_rr_index.load()),
       last_failure_time(other.last_failure_time.load()),
-      last_resolved(other.last_resolved.load())
+      last_resolved(other.last_resolved.load()),
+      lookup_running(std::move(other.lookup_running))
   {}
 
   // Delete copy operations
@@ -185,6 +190,9 @@ public:
 
   int get_endpoint(RGWEndpoint& endpoint);
   RGWEndpoint get_endpoint();
+  // Re-resolve every endpoint; a failed lookup keeps the current IPs.
+  // Must be awaited on a strand.
+  boost::asio::awaitable<void> refresh();
   const std::vector<ResolvedEndpoint>& get_resolved_endpoints() const { return resolved_endpoints; }
   ResolvedEndpoint* find_resolved_endpoint(const std::string& url);
   void set_endpoint_unconnectable(const RGWEndpoint& endpoint);

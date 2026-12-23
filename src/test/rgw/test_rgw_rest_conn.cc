@@ -6,6 +6,12 @@
 #include "common/ceph_argparse.h"
 #include "global/global_init.h"
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/use_future.hpp>
+
+#include <map>
+
 #include <gtest/gtest.h>
 
 using namespace std;
@@ -23,6 +29,34 @@ static const ResolvedEndpoint& only_endpoint(const RGWRESTConn& conn)
 {
   return conn.get_resolved_endpoints().front();
 }
+
+class RefreshTest : public ::testing::Test {
+protected:
+  boost::asio::io_context ctx;
+
+  void refresh(RGWRESTConn& conn) {
+    auto done = boost::asio::co_spawn(ctx, conn.refresh(), boost::asio::use_future);
+    ctx.run();
+    ctx.restart();
+    done.get();
+  }
+  void set_conf(const std::string& key, const std::string& val) {
+    std::string old;
+    g_conf().get_val(key, &old);
+    saved.emplace(key, old);
+    g_ceph_context->_conf.set_val_or_die(key, val);
+    g_ceph_context->_conf.apply_changes(nullptr);
+  }
+  void TearDown() override {
+    for (const auto& [key, val] : saved) {
+      g_ceph_context->_conf.set_val_or_die(key, val);
+    }
+    g_ceph_context->_conf.apply_changes(nullptr);
+  }
+
+private:
+  std::map<std::string, std::string> saved;
+};
 
 TEST(RGWRESTConn, get_endpoint_uses_resolved_ip)
 {
@@ -100,6 +134,44 @@ TEST(RGWRESTConn, set_endpoint_unconnectable_with_unknown_ip)
   RGWEndpoint ep;
   ASSERT_EQ(0, conn.get_endpoint(ep));
   EXPECT_EQ("127.0.0.1:8000:127.0.0.1:8000", ep.get_connect_to());
+}
+
+TEST_F(RefreshTest, reresolves)
+{
+  auto conn = make_conn({EP1});
+  const auto resolved_at_startup = only_endpoint(conn).last_resolved.load();
+  ASSERT_FALSE(ceph::real_clock::is_zero(resolved_at_startup));
+  const auto ips_at_startup = only_endpoint(conn).resolved_ips.load();
+
+  refresh(conn);
+
+  EXPECT_GT(only_endpoint(conn).last_resolved.load(), resolved_at_startup);
+  auto ips = only_endpoint(conn).resolved_ips.load();
+  EXPECT_NE(ips_at_startup, ips);
+  ASSERT_EQ(1u, ips->size());
+}
+
+TEST_F(RefreshTest, skipped_without_connect_to_resolved_ips)
+{
+  auto conn = make_conn({EP1});
+  const auto ips_at_startup = only_endpoint(conn).resolved_ips.load();
+
+  set_conf("rgw_rest_conn_connect_to_resolved_ips", "false");
+  refresh(conn);
+
+  EXPECT_EQ(ips_at_startup, only_endpoint(conn).resolved_ips.load());
+}
+
+TEST_F(RefreshTest, skips_unparseable_endpoint)
+{
+  // the host parses, the empty port does not
+  auto conn = make_conn({"http://127.0.0.1:"});
+  ASSERT_TRUE(only_endpoint(conn).resolved_ips.load()->empty());
+
+  refresh(conn);
+
+  EXPECT_TRUE(only_endpoint(conn).resolved_ips.load()->empty());
+  EXPECT_TRUE(ceph::real_clock::is_zero(only_endpoint(conn).last_resolved.load()));
 }
 
 int main(int argc, char** argv)

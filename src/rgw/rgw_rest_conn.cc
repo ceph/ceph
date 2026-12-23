@@ -3,8 +3,18 @@
 
 #include "rgw_rest_conn.h"
 #include "rgw_sal.h"
+#include "common/Thread.h"
+#include "include/scope_guard.h"
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+
+#include <mutex>
+#include <optional>
 
 #include <boost/url.hpp>
 
@@ -41,6 +51,76 @@ static IPAddresses resolve_blocking(const std::string& host, boost::system::erro
     addrs.push_back(entry.endpoint().address());
   }
   return addrs;
+}
+
+// Runs getaddrinfo() on a detached thread so that neither the timeout nor a
+// cancellation ever waits for it; a late result is dropped.
+static boost::asio::awaitable<IPAddresses>
+resolve_detached(const std::string& host, std::chrono::seconds timeout,
+                 std::shared_ptr<std::atomic<bool>> running,
+                 boost::system::error_code& ec)
+{
+  // the thread uses the executor only under the mutex, until the coroutine
+  // abandons the lookup
+  struct Lookup {
+    std::mutex mutex;
+    std::optional<boost::asio::any_io_executor> ex;
+    std::weak_ptr<boost::asio::steady_timer> wake;
+    bool done = false;
+    boost::system::error_code ec;
+    IPAddresses addrs;
+  };
+  auto lookup = std::make_shared<Lookup>();
+  lookup->ex = co_await boost::asio::this_coro::executor;
+  auto timer = std::make_shared<boost::asio::steady_timer>(*lookup->ex, timeout);
+  lookup->wake = timer;
+  running->store(true);
+  try {
+    make_named_thread("rgw_dns_lookup", [lookup, host, running] {
+      try {
+        boost::system::error_code ec;
+        auto addrs = resolve_blocking(host, ec);
+        running->store(false);
+        std::lock_guard l{lookup->mutex};
+        if (!lookup->ex) {
+          return;  // abandoned
+        }
+        lookup->done = true;
+        lookup->ec = ec;
+        lookup->addrs = std::move(addrs);
+        boost::asio::post(*lookup->ex, [wake = lookup->wake] {
+          if (auto t = wake.lock(); t) {
+            t->cancel();
+          }
+        });
+        lookup->ex.reset();
+      } catch (...) {
+        running->store(false);  // the coroutine gives up at its timeout
+      }
+    }).detach();
+  } catch (...) {
+    running->store(false);
+    throw;
+  }
+  // however this coroutine ends, even if its frame is just destroyed
+  auto abandon = make_scope_guard([&lookup] {
+    std::lock_guard l{lookup->mutex};
+    lookup->ex.reset();
+  });
+
+  boost::system::error_code wait_ec;
+  co_await timer->async_wait(
+      boost::asio::redirect_error(boost::asio::use_awaitable, wait_ec));
+  std::lock_guard l{lookup->mutex};
+  if (lookup->done) {
+    ec = lookup->ec;
+    co_return std::move(lookup->addrs);
+  }
+  if (wait_ec == boost::asio::error::operation_aborted) {
+    throw boost::system::system_error(wait_ec);  // cancelled
+  }
+  ec = boost::asio::error::timed_out;
+  co_return IPAddresses{};
 }
 
 static void store_resolved_ips(CephContext *cct, ResolvedEndpoint& res_ep,
@@ -111,6 +191,41 @@ void RGWRESTConn::resolve_endpoints() {
       ldout(cct, 0) << "WARNING: RGWRESTConn no IP addresses found for endpoint=" << ep_url
                     << (ec ? " err=" + ec.message() : "") << dendl;
     }
+  }
+}
+
+boost::asio::awaitable<void> RGWRESTConn::refresh()
+{
+  if (!cct->_conf->rgw_rest_conn_connect_to_resolved_ips) {
+    co_return;
+  }
+  // TODO: resolve with c-ares ares_getaddrinfo() to honor the record TTL
+  //       instead of a fixed interval; getaddrinfo() does not report it.
+  constexpr auto lookup_timeout = std::chrono::seconds(30);
+  for (auto& res_ep : resolved_endpoints) {
+    if (res_ep.port < 0) {
+      continue;  // url was unparseable; port is the last field parsed
+    }
+    if (res_ep.lookup_running->load()) {
+      ldout(cct, 1) << "WARNING: RGWRESTConn previous lookup for endpoint="
+                    << res_ep.url << " still running, keeping previous IPs" << dendl;
+      continue;
+    }
+    boost::system::error_code ec;
+    auto addrs = co_await resolve_detached(res_ep.host, lookup_timeout,
+                                           res_ep.lookup_running, ec);
+    if (ec == boost::asio::error::timed_out) {
+      ldout(cct, 1) << "WARNING: RGWRESTConn lookup for endpoint=" << res_ep.url
+                    << " timed out, keeping previous IPs" << dendl;
+      continue;
+    }
+    if (ec || addrs.empty()) {
+      ldout(cct, 1) << "WARNING: RGWRESTConn failed to re-resolve endpoint="
+                    << res_ep.url << (ec ? " err=" + ec.message() : "")
+                    << ", keeping previous IPs" << dendl;
+      continue;
+    }
+    store_resolved_ips(cct, res_ep, addrs);
   }
 }
 
