@@ -527,7 +527,11 @@ void PGRecovery::abandon_recovery(
   }
   DEBUGDPP("{}", *pg->get_dpp(), soid);
   if (waiter->obc) {
-    waiter->obc->drop_recovery_read();
+    // A pull sets the obc with its first answer. The recovery read begins
+    // later, when all of the object is there.
+    if (waiter->obc->has_recovery_read()) {
+      waiter->obc->drop_recovery_read();
+    }
     waiter->obc.reset();
   }
   waiter->drop_clone_locks();

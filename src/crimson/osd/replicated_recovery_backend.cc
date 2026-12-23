@@ -198,6 +198,8 @@ ReplicatedRecoveryBackend::maybe_pull_missing_obj(
         fmt::format("no source is left for {}", soid));
     }
     auto& recovery_waiter = get_recovering(soid);
+    // from the last attempt, if that was answered at all
+    recovery_waiter.obc.reset();
     auto& pull_info = recovery_waiter.pull_info.emplace();
     PullOp pull_op;
     prepare_pull(head, pull_op, pull_info, soid, need);
