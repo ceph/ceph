@@ -24,8 +24,11 @@
 #include <signal.h>
 #include "gtest/gtest.h"
 #include "osd/PGLog.h"
+#include "common/ceph_json.h"
+#include <random>
 #include "osd/OSDMap.h"
 #include "include/coredumpctl.h"
+#include "../objectstore/lsm_counter.h"
 #include "../objectstore/store_test_fixture.h"
 
 using namespace std;
@@ -4396,4 +4399,432 @@ TEST_F(PGLogTest, indexed_log_flat_maps_and_extra_reqids) {
   EXPECT_TRUE(get_log().get_request(r1, &v, &uv, &rc, &op_returns));
   EXPECT_TRUE(get_log().get_request(r_extra, &v, &uv, &rc, &op_returns));
   EXPECT_EQ(rc, -EIO);
+}
+
+namespace {
+struct pglog_key_ops {
+  std::set<std::string> removed;
+  std::set<std::string> single;
+  std::vector<std::pair<std::string, std::string>> ranges;
+};
+
+pglog_key_ops get_key_ops(ObjectStore::Transaction& t)
+{
+  using T = ObjectStore::Transaction;
+  pglog_key_ops r;
+  for (auto i = t.begin(); i.have_op();) {
+    auto op = i.decode_op();
+    switch (op->op) {
+    case T::OP_TOUCH:
+      break;
+    case T::OP_OMAP_RMKEYS: {
+      std::set<std::string> keys;
+      i.decode_keyset(keys);
+      auto& out = op->hint == T::OMAP_RMKEYS_HINT_SINGLE_DELETE ? r.single : r.removed;
+      out.insert(keys.begin(), keys.end());
+      break;
+    }
+    case T::OP_OMAP_RMKEYRANGE: {
+      std::string first = i.decode_string();
+      std::string last = i.decode_string();
+      r.ranges.emplace_back(first, last);
+      break;
+    }
+    case T::OP_OMAP_SETKEYS: {
+      std::map<std::string, bufferlist> keys;
+      i.decode_attrset(keys);
+      break;
+    }
+    default:
+      ceph_abort_msg("unexpected op");
+    }
+  }
+  return r;
+}
+
+std::string log_key(eversion_t v)
+{
+  return v.get_key_name();
+}
+
+std::string dup_key(eversion_t v)
+{
+  pg_log_dup_t d;
+  d.version = v;
+  return d.get_key_name();
+}
+} // namespace
+
+// Only log entries and dups written exactly once, and not in a range removed
+// by the same write, are removed with a single delete.
+class PGLogSingleDeleteTest : public PGLogTest {
+public:
+  coll_t coll{spg_t(pg_t(1, 1))};
+  ghobject_t log_oid;
+  list<hobject_t> removed_objs;
+  TestHandler h{removed_objs};
+  pg_info_t info;
+  std::map<std::string, bufferlist> km;
+
+  void SetUp() override {
+    PGLogTest::SetUp();
+    hobject_t hoid;
+    hoid.pool = 1;
+    hoid.oid = "log";
+    log_oid = ghobject_t(hoid);
+    set_conf("osd_pg_log_single_delete", "true");
+  }
+  void TearDown() override {
+    auto& conf = g_ceph_context->_conf;
+    for (auto& [k, v] : saved_conf) {
+      conf.set_val_or_die(k, v);
+    }
+    conf.apply_changes(nullptr);
+    PGLogTest::TearDown();
+  }
+  // options set by a test, with the values TearDown restores
+  std::map<std::string, std::string> saved_conf;
+  void set_conf(const std::string& k, const std::string& v) {
+    auto& conf = g_ceph_context->_conf;
+    if (!saved_conf.count(k)) {
+      ASSERT_EQ(0, conf.get_val(k, &saved_conf[k]));
+    }
+    conf.set_val_or_die(k, v);
+    conf.apply_changes(nullptr);
+  }
+  void append(eversion_t v, bool extra_reqid = false) {
+    pg_log_entry_t e = mk_ple_mod(
+      mk_obj(v.version), v, eversion_t(),
+      osd_reqid_t(entity_name_t::CLIENT(1), 0, v.version));
+    if (extra_reqid) {
+      e.extra_reqids.emplace_back(
+        osd_reqid_t(entity_name_t::CLIENT(2), 0, v.version), v.version);
+    }
+    add(e);
+    roll_forward_to(v, &info, &h);
+    info.last_update = info.last_complete = v;
+  }
+  void append(unsigned from, unsigned to) {
+    for (unsigned v = from; v <= to; ++v) {
+      append(eversion_t(1, v));
+    }
+  }
+  pglog_key_ops write() {
+    ObjectStore::Transaction t;
+    km.clear();
+    write_log_and_missing(t, &km, coll, log_oid, false);
+    return get_key_ops(t);
+  }
+  void trim_to(eversion_t v) {
+    trim(v, info);
+  }
+};
+
+TEST_F(PGLogSingleDeleteTest, trim_written_once) {
+  append(1, 4);
+  auto ops = write();
+  EXPECT_EQ(4u, km.size());
+  EXPECT_TRUE(ops.single.empty());
+  for (auto& e : log.log) {
+    EXPECT_EQ(pg_log_sd_state_t::ONCE, e.sd_state);
+  }
+  trim_to(eversion_t(1, 2));
+  ops = write();
+  EXPECT_EQ((std::set<std::string>{log_key({1, 1}), log_key({1, 2})}), ops.single);
+  EXPECT_TRUE(ops.removed.empty());
+  EXPECT_TRUE(ops.ranges.empty());
+}
+
+TEST_F(PGLogSingleDeleteTest, trim_never_written) {
+  append(1, 4);
+  trim_to(eversion_t(1, 2));
+  auto ops = write();
+  EXPECT_TRUE(ops.single.empty());
+  EXPECT_EQ((std::set<std::string>{log_key({1, 1}), log_key({1, 2})}), ops.removed);
+}
+
+TEST_F(PGLogSingleDeleteTest, option_off) {
+  set_conf("osd_pg_log_single_delete", "false");
+  append(1, 4);
+  write();
+  trim_to(eversion_t(1, 2));
+  auto ops = write();
+  EXPECT_TRUE(ops.single.empty());
+  EXPECT_EQ(2u, ops.removed.size());
+}
+
+TEST_F(PGLogSingleDeleteTest, rewritten_entries) {
+  append(1, 4);
+  write();
+  mark_dirty_from(eversion_t(1, 3));
+  auto ops = write();
+  ASSERT_EQ(1u, ops.ranges.size());
+  EXPECT_EQ(pg_log_sd_state_t::ONCE, log.log.begin()->sd_state);
+  EXPECT_EQ(pg_log_sd_state_t::UNSAFE, log.log.rbegin()->sd_state);
+  append(5, 5);
+  write();
+  trim_to(eversion_t(1, 5));
+  ops = write();
+  EXPECT_EQ((std::set<std::string>{log_key({1, 1}), log_key({1, 2}), log_key({1, 5})}),
+            ops.single);
+  EXPECT_EQ((std::set<std::string>{log_key({1, 3}), log_key({1, 4})}), ops.removed);
+}
+
+TEST_F(PGLogSingleDeleteTest, trimmed_inside_rewrite) {
+  append(1, 4);
+  write();
+  trim_to(eversion_t(1, 2));
+  mark_log_for_rewrite();
+  auto ops = write();
+  EXPECT_TRUE(ops.single.empty());
+  EXPECT_EQ((std::set<std::string>{log_key({1, 1}), log_key({1, 2})}), ops.removed);
+  for (auto& e : log.log) {
+    EXPECT_EQ(pg_log_sd_state_t::UNSAFE, e.sd_state);
+  }
+}
+
+TEST_F(PGLogSingleDeleteTest, divergent_rewind) {
+  append(1, 6);
+  write();
+  bool dirty_info = false, dirty_big_info = false;
+  rewind_divergent_log(eversion_t(1, 4), info, &h, dirty_info, dirty_big_info,
+                       false, pg_shard_t(), test_pool);
+  auto ops = write();
+  EXPECT_EQ(1u, ops.ranges.size());
+  for (unsigned v = 2; v <= 4; ++v) {
+    append(eversion_t(2, 4 + v));
+  }
+  write();
+  trim_to(eversion_t(2, 7));
+  ops = write();
+  // the rewind removed 1'5 and 1'6 by range and rewrote nothing
+  EXPECT_EQ((std::set<std::string>{log_key({1, 1}), log_key({1, 2}), log_key({1, 3}),
+                                   log_key({1, 4}), log_key({2, 6}), log_key({2, 7})}),
+            ops.single);
+  EXPECT_TRUE(ops.removed.empty());
+}
+
+TEST_F(PGLogSingleDeleteTest, dups) {
+  set_conf("osd_pg_log_dups_tracked", "4");
+  append(1, 3);
+  append(eversion_t(1, 4), true);
+  append(5, 6);
+  write();
+  trim_to(eversion_t(1, 4));   // 1'3 and 1'4 (with its extra reqid) become dups
+  auto ops = write();
+  EXPECT_EQ(4u, ops.single.size());
+  EXPECT_TRUE(km.count(dup_key({1, 3})));
+  EXPECT_TRUE(km.count(dup_key({1, 4})));
+  append(7, 10);
+  write();
+  trim_to(eversion_t(1, 9));   // dups 1'7..1'9 push out 1'3 and 1'4
+  ops = write();
+  EXPECT_TRUE(ops.single.count(dup_key({1, 3})));
+  EXPECT_FALSE(ops.single.count(dup_key({1, 4})));
+  EXPECT_TRUE(ops.removed.count(dup_key({1, 4})));
+  for (unsigned v = 5; v <= 9; ++v) {
+    EXPECT_TRUE(ops.single.count(log_key({1, v})));
+  }
+}
+
+// merge_log_dups removes the dups of entries a tail extension splices back in
+// with a regular delete, so the dups made when those entries are trimmed again
+// must not be single-deleted.
+TEST_F(PGLogSingleDeleteTest, dup_after_tail_extension) {
+  append(1, 6);
+  write();
+  trim_to(eversion_t(1, 3));
+  write();
+  ASSERT_EQ(3u, log.dups.size());
+  pg_log_t olog;
+  for (unsigned v = 1; v <= 6; ++v) {
+    olog.log.push_back(mk_ple_mod(
+      mk_obj(v), eversion_t(1, v), eversion_t(),
+      osd_reqid_t(entity_name_t::CLIENT(1), 0, v)));
+  }
+  olog.head = eversion_t(1, 6);
+  pg_info_t oinfo;
+  oinfo.last_update = oinfo.last_complete = olog.head;
+  bool dirty_info = false, dirty_big_info = false;
+  merge_log(oinfo, std::move(olog), pg_shard_t(1, shard_id_t::NO_SHARD), info,
+            test_pool, pg_shard_t(), &h, dirty_info, dirty_big_info, false);
+  ASSERT_EQ(6u, log.log.size());
+  ASSERT_EQ(0u, log.dups.size());
+  write();
+  trim_to(eversion_t(1, 3));
+  write();
+  set_conf("osd_pg_log_dups_tracked", "0");
+  trim_to(eversion_t(1, 4));
+  auto ops = write();
+  for (unsigned v = 1; v <= 3; ++v) {
+    EXPECT_FALSE(ops.single.count(dup_key({1, v}))) << v;
+    EXPECT_TRUE(ops.removed.count(dup_key({1, v}))) << v;
+  }
+}
+
+TEST_F(PGLogSingleDeleteTest, rewound_versions_merged_again) {
+  append(1, 6);
+  write();
+  bool dirty_info = false, dirty_big_info = false;
+  rewind_divergent_log(eversion_t(1, 4), info, &h, dirty_info, dirty_big_info,
+                       false, pg_shard_t(), test_pool);
+  write();
+  // the authoritative log has the rewound versions, so merge_log puts their
+  // keys again over the range delete
+  pg_log_t olog;
+  for (unsigned v = 1; v <= 6; ++v) {
+    olog.log.push_back(mk_ple_mod(
+      mk_obj(v), eversion_t(1, v), eversion_t(),
+      osd_reqid_t(entity_name_t::CLIENT(1), 0, v)));
+  }
+  olog.head = eversion_t(1, 6);
+  pg_info_t oinfo;
+  oinfo.last_update = oinfo.last_complete = olog.head;
+  merge_log(oinfo, std::move(olog), pg_shard_t(1, shard_id_t::NO_SHARD), info,
+            test_pool, pg_shard_t(), &h, dirty_info, dirty_big_info, false);
+  ASSERT_EQ(eversion_t(1, 6), log.head);
+  write();
+  // merge_log rewrote the log from the rewind point
+  for (auto& e : log.log) {
+    EXPECT_EQ(e.version >= eversion_t(1, 4) ? pg_log_sd_state_t::UNSAFE
+                                            : pg_log_sd_state_t::ONCE,
+              e.sd_state) << e.version;
+  }
+  info.last_complete = eversion_t(1, 6);
+  trim_to(eversion_t(1, 6));
+  auto ops = write();
+  EXPECT_EQ((std::set<std::string>{log_key({1, 1}), log_key({1, 2}), log_key({1, 3})}),
+            ops.single);
+  EXPECT_EQ((std::set<std::string>{log_key({1, 4}), log_key({1, 5}), log_key({1, 6})}),
+            ops.removed);
+}
+
+// PG log writes on BlueStore with the RocksDB single delete checker on: no
+// violation, and after a full compaction the stored keys match the log.
+class PGLogSingleDeleteStoreTest : public PGLogSingleDeleteTest,
+                                   public StoreTestFixture {
+public:
+  ObjectStore::CollectionHandle ch;
+  PGLogSingleDeleteStoreTest() : StoreTestFixture("bluestore") {}
+
+  void SetUp() override {
+    set_conf("rocksdb_single_delete_check", "true");
+    StoreTestFixture::SetUp();
+    PGLogSingleDeleteTest::SetUp();
+    ch = store->create_new_collection(coll);
+    ObjectStore::Transaction t;
+    t.create_collection(coll, 0);
+    t.touch(coll, log_oid);
+    ASSERT_EQ(0, store->queue_transaction(ch, std::move(t)));
+  }
+  void TearDown() override {
+    ch.reset();
+    StoreTestFixture::TearDown();
+    PGLogSingleDeleteTest::TearDown();
+  }
+  uint64_t rocksdb_counter(const std::string& name) {
+    return lsm_counter(store.get(), name);
+  }
+  void write_to_store() {
+    ObjectStore::Transaction t;
+    km.clear();
+    write_log_and_missing(t, &km, coll, log_oid, false);
+    if (!km.empty()) {
+      t.omap_setkeys(coll, log_oid, km);
+    }
+    ASSERT_EQ(0, store->queue_transaction(ch, std::move(t)));
+  }
+  void reload() {
+    clear();
+    std::ostringstream err;
+    read_log_and_missing(store.get(), ch, log_oid, info, err, false, false);
+    for (auto& e : log.log) {
+      ASSERT_EQ(pg_log_sd_state_t::UNSAFE, e.sd_state);
+    }
+  }
+  // A key that comes back after a wrong single delete is stored but not in
+  // memory. Dups of an entry's extra reqids share its key, and trimming the
+  // first dup of a version removes the key while the others stay in memory,
+  // so the store may hold fewer dup keys than memory.
+  void check_stored_keys() {
+    bufferlist header;
+    std::map<std::string, bufferlist> stored;
+    ASSERT_EQ(0, store->omap_get(ch, log_oid, &header, &stored));
+    std::set<std::string> entries, dups, stored_entries;
+    for (auto& e : log.log) {
+      entries.insert(e.get_key_name());
+    }
+    for (auto& d : log.dups) {
+      dups.insert(d.get_key_name());
+    }
+    for (auto& [k, v] : stored) {
+      if (isdigit(k[0])) {
+        stored_entries.insert(k);
+      } else if (k.starts_with("dup_")) {
+        EXPECT_TRUE(dups.count(k)) << k << " is stored but was trimmed";
+      }
+    }
+    ASSERT_EQ(entries, stored_entries);
+  }
+};
+
+TEST_F(PGLogSingleDeleteStoreTest, random_sequence) {
+  // a short dup list, so that trims remove dups too
+  set_conf("osd_pg_log_dups_tracked", "20");
+  constexpr int steps = 600;
+  constexpr size_t min_entries = 4;  // to trim or rewind from
+  constexpr size_t max_rewind = 3;
+  enum step_t { APPEND, TRIM, REWIND, REWRITE, RELOAD, COMPACT };
+  // relative frequencies, in step_t order
+  std::discrete_distribution<int> pick_step({55, 20, 10, 5, 5, 5});
+  std::uniform_int_distribution<unsigned> appends(1, 4);
+  std::bernoulli_distribution extra_reqid(1.0 / 8);
+  std::mt19937 rng(1225);
+  epoch_t epoch = 1;
+  version_t version = 0;
+  bool dirty_info = false, dirty_big_info = false;
+  for (int step = 0; step < steps; ++step) {
+    switch (log.log.size() < min_entries ? APPEND : pick_step(rng)) {
+    case APPEND:
+      for (unsigned n = appends(rng); n > 0; --n) {
+        append(eversion_t(epoch, ++version), extra_reqid(rng));
+      }
+      break;
+    case TRIM: {
+      auto p = log.log.begin();
+      std::advance(p, rng() % (log.log.size() - 1));
+      trim_to(p->version);
+      break;
+    }
+    case REWIND: {
+      auto p = log.log.rbegin();
+      std::advance(p, 1 + rng() % std::min(max_rewind, log.log.size() - 1));
+      rewind_divergent_log(p->version, info, &h, dirty_info, dirty_big_info,
+                           false, pg_shard_t(), test_pool);
+      info.last_complete = info.last_update;
+      ++epoch;
+      break;
+    }
+    case REWRITE:
+      mark_log_for_rewrite();
+      break;
+    case RELOAD:
+      write_to_store();
+      reload();
+      continue;
+    case COMPACT:
+      write_to_store();
+      store->compact();
+      check_stored_keys();
+      continue;
+    }
+    write_to_store();
+  }
+  write_to_store();
+  store->compact();
+  check_stored_keys();
+  EXPECT_LT(0u, rocksdb_counter("single_delete"));
+  EXPECT_LT(0u, rocksdb_counter("single_delete_checked"));
+  EXPECT_EQ(0u, rocksdb_counter("single_delete_violations"));
+  std::cout << "single deletes " << rocksdb_counter("single_delete") << std::endl;
 }

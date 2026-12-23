@@ -682,6 +682,7 @@ public:
 
       // add to log
       log.push_back(e);
+      log.back().sd_state = pg_log_sd_state_t::FRESH;
 
       // riter previously pointed to the previous entry
       if (rollback_info_trimmed_to_riter == log.rbegin())
@@ -721,13 +722,17 @@ public:
       add(e, NonPrimaryFalse, true, nullptr, nullptr);
     }
 
+    // Entries and dups written exactly once go to trimmed_single and
+    // trimmed_dups_single when those are given.
     void trim(
       CephContext* cct,
       eversion_t s,
       std::set<eversion_t> *trimmed,
       std::set<std::string>* trimmed_dups,
       eversion_t *write_from_dups,
-      bool migration_src = false);
+      bool migration_src = false,
+      std::set<eversion_t> *trimmed_single = nullptr,
+      std::set<std::string> *trimmed_dups_single = nullptr);
 
     std::ostream& print(std::ostream& out) const;
   }; // IndexedLog
@@ -743,10 +748,12 @@ protected:
   eversion_t dirty_from;       ///< must clear/writeout all keys >= dirty_from
   eversion_t writeout_from;    ///< must writout keys >= writeout_from
   std::set<eversion_t> trimmed;     ///< must clear keys in trimmed
+  std::set<eversion_t> trimmed_single; ///< as trimmed, written once
   eversion_t dirty_to_dups;    ///< must clear/writeout all dups <= dirty_to_dups
   eversion_t dirty_from_dups;  ///< must clear/writeout all dups >= dirty_from_dups
   eversion_t write_from_dups;  ///< must write keys >= write_from_dups
   std::set<std::string> trimmed_dups;    ///< must clear keys in trimmed_dups
+  std::set<std::string> trimmed_dups_single; ///< as trimmed_dups, written once
   CephContext *cct;
   bool pg_log_debug;
   /// Log is clean on [dirty_to, dirty_from)
@@ -786,8 +793,10 @@ public:
       (dirty_from != eversion_t::max()) ||
       (writeout_from != eversion_t::max()) ||
       !(trimmed.empty()) ||
+      !(trimmed_single.empty()) ||
       !missing.is_clean() ||
       !(trimmed_dups.empty()) ||
+      !(trimmed_dups_single.empty()) ||
       (dirty_to_dups != eversion_t()) ||
       (dirty_from_dups != eversion_t::max()) ||
       (write_from_dups != eversion_t::max()) ||
@@ -830,7 +839,9 @@ protected:
     touched_log = true;
     dirty_log = false;
     trimmed.clear();
+    trimmed_single.clear();
     trimmed_dups.clear();
+    trimmed_dups_single.clear();
     writeout_from = eversion_t::max();
     check();
     missing.flush();
@@ -1582,6 +1593,8 @@ public:
     eversion_t writeout_from,
     std::set<eversion_t> &&trimmed,
     std::set<std::string> &&trimmed_dups,
+    std::set<eversion_t> &&trimmed_single,
+    std::set<std::string> &&trimmed_dups_single,
     const pg_missing_tracker_t &missing,
     bool touch_log,
     bool require_rollback,

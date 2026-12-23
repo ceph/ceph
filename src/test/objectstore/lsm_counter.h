@@ -9,6 +9,7 @@
 #include "common/ceph_json.h"
 #include "include/ceph_assert.h"
 #include "kv/KeyValueDB.h"
+#include "os/ObjectStore.h"
 
 // A counter from the "counters" section of LSM statistics dumped to f.
 inline uint64_t lsm_counter_from(JSONFormatter& f, const std::string& name)
@@ -26,5 +27,12 @@ inline uint64_t lsm_counter(KeyValueDB* db, const std::string& name)
 {
   JSONFormatter f;
   db->get_lsm_statistics(&f);
+  return lsm_counter_from(f, name);
+}
+
+inline uint64_t lsm_counter(ObjectStore* store, const std::string& name)
+{
+  JSONFormatter f;
+  store->get_db_lsm_statistics(&f);
   return lsm_counter_from(f, name);
 }

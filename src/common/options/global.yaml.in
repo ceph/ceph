@@ -3563,6 +3563,22 @@ options:
   see_also:
   - mon_max_pg_per_osd
   min: 1
+- name: osd_pg_log_single_delete
+  type: bool
+  level: advanced
+  desc: Remove trimmed PG log entry and dup keys with a RocksDB SingleDelete when the
+    OSD knows the key was written exactly once
+  long_desc: Experimental, for testing; leave it false in production. Only keys of
+    entries appended to the log while this OSD was running and written once are
+    eligible; entries loaded at startup or rewritten by peering are removed with a
+    regular delete. BlueStore honours the request when bluestore_omap_single_delete
+    is true; other object stores use a regular delete.
+  default: false
+  services:
+  - osd
+  see_also:
+  - bluestore_omap_single_delete
+  with_legacy: true
 - name: osd_pg_log_trim_max
   type: uint
   level: advanced
@@ -7674,9 +7690,12 @@ options:
   type: bool
   level: advanced
   desc: Honour the single-delete hint on omap key removals
-  long_desc: The OSD marks removals of PG log keys that were written exactly once.
-    When this is true BlueStore removes those keys with a RocksDB SingleDelete.
+  long_desc: With osd_pg_log_single_delete, the OSD marks removals of PG log keys
+    that were written exactly once. BlueStore removes the marked keys with a RocksDB
+    SingleDelete when this is true, and with a regular delete when it is false.
   default: true
+  see_also:
+  - osd_pg_log_single_delete
   with_legacy: true
 - name: bluestore_onode_segment_size
   type: size
