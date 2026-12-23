@@ -3,7 +3,20 @@
 
 #pragma once
 
+#include <vector>
+
+#include "rgw_arn.h"
+#include "rgw_iam_policy.h"
 #include "rgw_rest_s3.h"
+
+// evaluate the caller's policies and the topic's policy, if it has one. arns
+// holds every ARN of the topic, see get_topic_arns(). a policy statement
+// matches the topic if it matches any of them
+bool verify_topic_permission(const DoutPrefixProvider* dpp, req_state* s,
+                             const rgw_owner& owner,
+                             const std::vector<rgw::ARN>& arns,
+                             const boost::optional<rgw::IAM::Policy>& policy,
+                             uint64_t op);
 
 // s3 compliant notification handler factory
 class RGWHandler_REST_PSNotifs_S3 : public RGWHandler_REST_S3 {

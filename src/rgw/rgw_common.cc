@@ -7,6 +7,7 @@
 #include <iomanip>  // for std::setprecision, std::fixed
 #include <string>
 #include <boost/tokenizer.hpp>
+#include <fmt/ranges.h>
 
 #include "common/ceph_json.h"
 #include "common/Formatter.h"
@@ -1152,12 +1153,12 @@ Effect eval_or_pass(const DoutPrefixProvider* dpp,
                     const rgw::IAM::Environment& env,
                     boost::optional<const rgw::auth::Identity&> id,
                     const uint64_t op,
-                    boost::optional<const ARN&> resource,
+                    std::span<const ARN> resources,
                     boost::optional<rgw::auth::Principal>& principal) {
   if (!policy) {
     return Effect::Pass;
   } else {
-    return policy->eval(dpp, env, id, op, resource, principal);
+    return policy->eval(dpp, env, id, op, resources, principal);
   }
 }
 
@@ -1165,11 +1166,11 @@ Effect eval_identity_or_session_policies(const DoutPrefixProvider* dpp,
 			  const vector<Policy>& policies,
                           const rgw::IAM::Environment& env,
                           const uint64_t op,
-                          const ARN& arn) {
+                          std::span<const ARN> arns) {
   auto policy_res = Effect::Pass, prev_res = Effect::Pass;
   for (auto& policy : policies) {
     boost::optional<rgw::auth::Principal> principal; // ignored
-    if (policy_res = policy.eval(env, boost::none, op, arn, principal);
+    if (policy_res = policy.eval(env, boost::none, op, arns, principal);
         policy_res == Effect::Deny) {
       ldpp_dout(dpp, 10) << __func__ << " Deny from " << policy << dendl;
       return policy_res;
@@ -1186,24 +1187,25 @@ Effect eval_identity_or_session_policies(const DoutPrefixProvider* dpp,
 } // anonymous namespace
 
 // determine whether a request is allowed or denied within an account
-// identity_arn is used to match Resource/NotResource arns for identity policy,
-// while resource_arn is used to match Resource/NotResource arns for resource
-// policy. when the resource policy being evaluated is a role trust policy,
-// the given resource_arn must be boost::none
-Effect evaluate_iam_policies(
+// identity_arns are used to match Resource/NotResource arns for identity
+// policy, while resource_arns are used to match Resource/NotResource arns for
+// resource policy. each holds every arn of the one resource. when the resource
+// policy being evaluated is a role trust policy, the given resource_arns must
+// be empty
+static Effect evaluate_iam_policies(
     const DoutPrefixProvider* dpp,
     const rgw::IAM::Environment& env,
     const rgw::auth::Identity& identity,
     bool account_root, uint64_t op,
-    const rgw::ARN& identity_arn,
-    boost::optional<const ARN&> resource_arn,
+    std::span<const ARN> identity_arns,
+    std::span<const ARN> resource_arns,
     const boost::optional<Policy>& resource_policy,
     const vector<Policy>& identity_policies,
     const vector<Policy>& session_policies,
     bool cross_account)
 {
   auto identity_res = eval_identity_or_session_policies(
-      dpp, identity_policies, env, op, identity_arn);
+      dpp, identity_policies, env, op, identity_arns);
   if (identity_res == Effect::Deny) {
     ldpp_dout(dpp, 10) << __func__ << ": explicit deny from identity-based policy" << dendl;
     return Effect::Deny;
@@ -1212,7 +1214,7 @@ Effect evaluate_iam_policies(
   // Principal matched by resource policy
   boost::optional<rgw::auth::Principal> principal;
   auto resource_res = eval_or_pass(dpp, resource_policy, env, identity,
-                                   op, resource_arn, principal);
+                                   op, resource_arns, principal);
   if (resource_res == Effect::Deny) {
     ldpp_dout(dpp, 10) << __func__ << ": explicit deny from resource-based policy" << dendl;
     return Effect::Deny;
@@ -1221,7 +1223,7 @@ Effect evaluate_iam_policies(
   //Take into account session policies, if the identity making a request is a role
   if (!session_policies.empty()) {
     auto session_res = eval_identity_or_session_policies(
-        dpp, session_policies, env, op, identity_arn);
+        dpp, session_policies, env, op, identity_arns);
     if (session_res == Effect::Deny) {
       ldpp_dout(dpp, 10) << __func__ << ": explicit deny from session policy" << dendl;
       return Effect::Deny;
@@ -1278,12 +1280,33 @@ Effect evaluate_iam_policies(
   return Effect::Pass;
 }
 
+// the given resource_arn must be boost::none for a role trust policy
+Effect evaluate_iam_policies(
+    const DoutPrefixProvider* dpp,
+    const rgw::IAM::Environment& env,
+    const rgw::auth::Identity& identity,
+    bool account_root, uint64_t op,
+    const rgw::ARN& identity_arn,
+    boost::optional<const ARN&> resource_arn,
+    const boost::optional<Policy>& resource_policy,
+    const vector<Policy>& identity_policies,
+    const vector<Policy>& session_policies,
+    bool cross_account)
+{
+  const std::span<const ARN> identity_arns(&identity_arn, 1);
+  const std::span<const ARN> resource_arns(resource_arn.get_ptr(),
+                                           resource_arn ? 1u : 0u);
+  return evaluate_iam_policies(
+      dpp, env, identity, account_root, op, identity_arns, resource_arns,
+      resource_policy, identity_policies, session_policies, cross_account);
+}
+
 bool verify_user_permission(const DoutPrefixProvider* dpp,
                             perm_state_base * const s,
                             const RGWAccessControlPolicy& user_acl,
                             const vector<rgw::IAM::Policy>& user_policies,
                             const vector<rgw::IAM::Policy>& session_policies,
-                            const rgw::ARN& res,
+                            std::span<const ARN> res,
                             const uint64_t op,
                             bool mandatory_policy)
 {
@@ -1362,6 +1385,16 @@ bool verify_user_permission(const DoutPrefixProvider* dpp,
                             const uint64_t op,
                             bool mandatory_policy)
 {
+  return verify_user_permission(dpp, s, std::span<const ARN>(&res, 1),
+                                op, mandatory_policy);
+}
+
+bool verify_user_permission(const DoutPrefixProvider* dpp,
+                            req_state * const s,
+                            std::span<const ARN> res,
+                            const uint64_t op,
+                            bool mandatory_policy)
+{
   perm_state_from_req_state ps(s);
 
   if (s->auth.identity->get_account()) {
@@ -1391,8 +1424,29 @@ Effect evaluate_resource_permission(
     const std::vector<rgw::IAM::Policy>& identity_policies,
     const std::vector<rgw::IAM::Policy>& session_policies)
 {
+  const std::span<const ARN> identity_arns(&identity_arn, 1);
+  const std::span<const ARN> resource_arns(resource_arn.get_ptr(),
+                                           resource_arn ? 1u : 0u);
+  return evaluate_resource_permission(
+      dpp, env, identity, op, identity_arns, resource_arns, resource_owner,
+      resource_policy, identity_policies, session_policies);
+}
+
+Effect evaluate_resource_permission(
+    const DoutPrefixProvider* dpp,
+    const rgw::IAM::Environment& env,
+    const rgw::auth::Identity& identity,
+    uint64_t op,
+    std::span<const ARN> identity_arns,
+    std::span<const ARN> resource_arns,
+    const rgw_owner& resource_owner,
+    const boost::optional<rgw::IAM::Policy>& resource_policy,
+    const std::vector<rgw::IAM::Policy>& identity_policies,
+    const std::vector<rgw::IAM::Policy>& session_policies)
+{
   ldpp_dout(dpp, 16) << __func__ << ": policy: " << resource_policy
-      << " resource: " << identity_arn << dendl;
+      << " resource: " << fmt::format("{}", fmt::join(identity_arns, ", "))
+      << dendl;
 
   if (identity.get_account()) {
     const bool account_root = (identity.get_identity_type() == TYPE_ROOT);
@@ -1403,14 +1457,14 @@ Effect evaluate_resource_permission(
       // cross-account requests evaluate the identity-based policies separately
       // from the resource-based policies and require Allow from both
       const auto identity_res = evaluate_iam_policies(
-          dpp, env, identity, account_root, op, identity_arn, resource_arn,
+          dpp, env, identity, account_root, op, identity_arns, resource_arns,
           {}, identity_policies, session_policies, cross_account);
       if (identity_res == rgw::IAM::Effect::Deny) {
         return Effect::Deny;
       }
       boost::optional<rgw::auth::Principal> principal; // ignored
       const auto resource_res = eval_or_pass(dpp, resource_policy, env, identity,
-                                             op, resource_arn, principal);
+                                             op, resource_arns, principal);
       if (resource_res == Effect::Deny) {
         ldpp_dout(dpp, 10) << __func__ << ": explicit deny from resource-based policy" << dendl;
         return Effect::Deny;
@@ -1424,7 +1478,7 @@ Effect evaluate_resource_permission(
       // require an Allow from either identity- or resource-based policy
       constexpr bool cross_account = false;
       return evaluate_iam_policies(
-          dpp, env, identity, account_root, op, identity_arn, resource_arn,
+          dpp, env, identity, account_root, op, identity_arns, resource_arns,
           resource_policy, identity_policies, session_policies, cross_account);
     }
   }
@@ -1432,7 +1486,7 @@ Effect evaluate_resource_permission(
   constexpr bool account_root = false;
   constexpr bool cross_account = false;
   return evaluate_iam_policies(
-      dpp, env, identity, account_root, op, identity_arn, resource_arn,
+      dpp, env, identity, account_root, op, identity_arns, resource_arns,
       resource_policy, identity_policies, session_policies, cross_account);
 }
 

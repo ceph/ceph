@@ -63,6 +63,17 @@ struct fmt::formatter<boost::optional<const T&>> : fmt::formatter<T> {
   }
 };
 
+template<>
+struct fmt::formatter<std::span<const rgw::ARN>> : fmt::formatter<rgw::ARN> {
+  template<typename FormatContext>
+  auto format(const std::span<const rgw::ARN>& arns, FormatContext& ctx) const {
+    if (arns.empty()) {
+      return fmt::format_to(ctx.out(), "--");
+    }
+    return fmt::format_to(ctx.out(), "{}", fmt::join(arns, ", "));
+  }
+};
+
 namespace rgw {
 namespace IAM {
 #include "rgw_iam_policy_keywords.frag.cc"
@@ -1285,7 +1296,7 @@ Statement::eval(
     const Environment& e,
     boost::optional<const rgw::auth::Identity&> ida,
     uint64_t act,
-    boost::optional<const ARN&> res,
+    std::span<const ARN> res,
     const LogOut& eval_log,
     boost::optional<rgw::auth::Principal>& principal) const {
 
@@ -1294,41 +1305,35 @@ Statement::eval(
     return Effect::Pass;
   }
 
-  if (res && resource.empty() && notresource.empty()) {
+  // whether a Resource or NotResource pattern matches any ARN of the resource
+  auto matches = [&res, &eval_log](const ARN& pattern) {
+    if (std::any_of(res.begin(), res.end(),
+                    [&pattern](const ARN& arn) { return pattern.match(arn); })) {
+      eval_log.format("Matched `{}`.", pattern);
+      return true;
+    }
+    return false;
+  };
+
+  if (!res.empty() && resource.empty() && notresource.empty()) {
     eval_log.format("A resource was specified but both Resource and NotResource "
                     "were empty. Passing.");
     return Effect::Pass;
   }
-  if (!res && (!resource.empty() || !notresource.empty())) {
+  if (res.empty() && (!resource.empty() || !notresource.empty())) {
     eval_log.format("No resource was specified, but Resource or "
                     "NotResource was non-empty. Passing.");
     return Effect::Pass;
   }
-  if (!resource.empty() && res) {
+  if (!resource.empty() && !res.empty()) {
     eval_log.format("Checking Resource for {}:", res);
-    if (!std::any_of(
-            resource.begin(), resource.end(),
-            [&res, &eval_log](const ARN& pattern) {
-              if (pattern.match(*res)) {
-                eval_log.format("Matched `{}`.", pattern);
-                return true;
-              }
-              return false;
-            })) {
+    if (!std::any_of(resource.begin(), resource.end(), matches)) {
       eval_log.format("No match in Resource. Passing.");
       return Effect::Pass;
     }
-  } else if (!notresource.empty() && res) {
+  } else if (!notresource.empty() && !res.empty()) {
     eval_log.format("Checking NotResource for {}:", res);
-    if (std::any_of(
-          notresource.begin(), notresource.end(),
-          [&res, &eval_log](const ARN& pattern) {
-            if (pattern.match(*res)) {
-              eval_log.format("Matched `{}`.", pattern);
-              return true;
-            }
-            return false;
-          })) {
+    if (std::any_of(notresource.begin(), notresource.end(), matches)) {
       eval_log.format("Match found in NotResource. Passing.");
       return Effect::Pass;
     }
@@ -2085,6 +2090,17 @@ Effect Policy::eval(const Environment& e,
                     const LogOut& eval_log,
                     boost::optional<rgw::auth::Principal>& principal) const
 {
+  const std::span<const ARN> resources(resource.get_ptr(), resource ? 1u : 0u);
+  return eval(e, ida, action, resources, eval_log, principal);
+}
+
+Effect Policy::eval(const Environment& e,
+                    boost::optional<const rgw::auth::Identity&> ida,
+                    std::uint64_t action,
+                    std::span<const ARN> resources,
+                    const LogOut& eval_log,
+                    boost::optional<rgw::auth::Principal>& principal) const
+{
   auto allowed = false;
   eval_log.format("Evaluating policy:\n```\n{}\n```\n"
                   "Environment: {}\n"
@@ -2092,12 +2108,12 @@ Effect Policy::eval(const Environment& e,
                   "Action: {}\n"
                   "Resource: {}",
                   text, e, ida, action_bit_string(action_t(action)),
-                  resource);
+                  resources);
 
   for (auto& s : statements) {
     eval_log.format("Evaluating statement `{}`:", s);
     boost::optional<rgw::auth::Principal> princ_tmp;
-    auto g = s.eval(e, ida, action, resource, eval_log, princ_tmp);
+    auto g = s.eval(e, ida, action, resources, eval_log, princ_tmp);
     if (g == Effect::Deny) {
       eval_log.format("Denying.");
       return g;
