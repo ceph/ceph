@@ -1452,6 +1452,7 @@ PG::interruptible_future<> PG::complete_error_log(const ceph_tid_t& rep_tid,
   ceph_assert(log_update.waiting_on.contains(pg_whoami));
   log_update.waiting_on.erase(pg_whoami);
   if (log_update.waiting_on.empty()) {
+    log_update.all_committed.set_value();
     log_entry_update_waiting_on.erase(rep_tid);
     complete_write(version, last_complete);
     logger().debug("complete_error_log: write complete,"
@@ -1560,7 +1561,8 @@ void PG::send_log_missing(
   DEBUGDPP("inserting rep_tid {} waiting on {}", *this, rep_tid, waiting_on);
   log_entry_update_waiting_on.insert(
     std::make_pair(rep_tid,
-                   log_update_t{std::move(waiting_on)}));
+                   log_update_t{std::move(waiting_on),
+                                log_entries.rbegin()->version}));
   send_message_osd_cluster(messages, get_osdmap_epoch());
 }
 
@@ -2184,6 +2186,7 @@ seastar::future<> PG::stop()
   cancel_remote_recovery_reservation();
   check_readable_timer.cancel();
   renew_lease_timer.cancel();
+  clear_log_entry_maps();
   backend->on_actingset_changed(false);
 
   co_await merge_notify_gate.close();
@@ -2393,7 +2396,16 @@ PG::already_complete(const osd_reqid_t& reqid)
       user_version,
       version,
       ret};
-    return backend->request_committed(reqid, version).then([dupinfo] {
+    // The backend does not know the errors that are only logged.
+    auto logged = std::find_if(
+      log_entry_update_waiting_on.begin(), log_entry_update_waiting_on.end(),
+      [&version](const auto& update) {
+        return update.second.version == version;
+      });
+    auto committed = logged != log_entry_update_waiting_on.end()
+      ? logged->second.all_committed.get_shared_future()
+      : backend->request_committed(reqid, version);
+    return std::move(committed).then([dupinfo] {
       return seastar::make_ready_future<std::optional<complete_op_t>>(dupinfo);
     });
   } else {

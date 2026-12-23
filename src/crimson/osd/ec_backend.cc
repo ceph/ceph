@@ -333,7 +333,8 @@ class C_AllSubWritesCommited : public Context {
   crimson::osd::PG& pg;
   eversion_t at_version;
   eversion_t last_complete;
-  seastar::promise<> on_complete;
+  // shared: a resent request waits for it too
+  seastar::shared_promise<> on_complete;
 public:
   C_AllSubWritesCommited(
     crimson::osd::PG& pg,
@@ -353,8 +354,8 @@ public:
     on_complete.set_exception(std::forward<Exception>(e));
   }
 
-  PGBackend::interruptible_future<> get_future() {
-    return on_complete.get_future();
+  seastar::future<> get_future() {
+    return on_complete.get_shared_future();
   }
 };
 
@@ -435,11 +436,35 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
   DEBUGDPP("tid={} started ec op", dpp, tid);
   return make_ready_future<rep_op_ret_t>(
     seastar::now(),
-    on_all_commit->get_future().then_interruptible([FNAME, tid, &dpp=this->dpp] {
+    interruptor::make_interruptible(
+      on_all_commit->get_future()
+    ).then_interruptible([FNAME, tid, &dpp=this->dpp] {
       DEBUGDPP("tid={} finished completely", dpp, tid);
       return seastar::now();
     })
   );
+}
+
+seastar::future<>
+ECBackend::request_committed(const osd_reqid_t& reqid,
+			     const eversion_t& version)
+{
+  LOG_PREFIX(ECBackend::request_committed);
+  for (const auto& [tid, op] : rmw_pipeline.tid_to_op_map) {
+    // a write that rolls the log forward has no callback
+    auto* cb = dynamic_cast<C_AllSubWritesCommited*>(op->on_all_commit);
+    if (cb && std::any_of(
+	  op->log_entries.begin(), op->log_entries.end(),
+	  [&version](const pg_log_entry_t& e) {
+	    return e.version == version;
+	  })) {
+      DEBUGDPP("reqid={} version={} waiting for tid={}",
+	       dpp, reqid, version, tid);
+      return cb->get_future();
+    }
+  }
+  // not in flight, so every shard has it, or peering has settled it
+  return seastar::now();
 }
 
 ECBackend::write_iertr::future<>
