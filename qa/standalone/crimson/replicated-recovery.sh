@@ -585,4 +585,172 @@ function TEST_backfill_with_rollbacks_and_deletes() {
     return $result
 }
 
+# change_object <dir> <object> <change>...
+#
+# The changes are rm, put, append, and rollback to the snapshot "snap". They
+# are made to the files that say what the object should be, too.
+function change_object() {
+    local dir=$1
+    local oid=$2
+    shift 2
+    local file=$dir/$oid.data
+    local change
+    for change in "$@"; do
+        case $change in
+            rm)
+                timeout 120 rados -p $POOL rm $oid || return 1
+                mv $file $dir/$oid.gone
+                ;;
+            put)
+                make_file $dir/$oid.write $((8 + RANDOM % 60))
+                timeout 120 rados -p $POOL put $oid $dir/$oid.write || return 1
+                mv $dir/$oid.write $file
+                rm -f $dir/$oid.gone
+                ;;
+            append)
+                make_file $dir/$oid.write 5
+                timeout 120 rados -p $POOL append $oid $dir/$oid.write || return 1
+                cat $dir/$oid.write >> $file
+                ;;
+            rollback)
+                timeout 120 rados -p $POOL rollback $oid snap || return 1
+                cp $dir/$oid.at.snap $file
+                ;;
+        esac
+    done
+}
+
+# wait_for_clients <pid>...: all of them have to succeed
+function wait_for_clients() {
+    local result=0
+    local client
+    for client in "$@"; do
+        wait $client || result=1
+    done
+    [ $result = 0 ] || echo "a write failed"
+    return $result
+}
+
+# The same changes to several objects at a time
+#
+# change_objects <dir> "<object>..." <change>...
+function change_objects() {
+    local dir=$1
+    local names=$2
+    shift 2
+    local -a clients=()
+    local oid
+    for oid in $names; do
+        change_object $dir $oid "$@" &
+        clients+=($!)
+    done
+    wait_for_clients ${clients[@]}
+}
+
+function make_snap() {
+    local dir=$1
+    shift
+    timeout 120 rados -p $POOL mksnap snap || return 1
+    local oid
+    for oid in "$@"; do
+        cp $dir/$oid.data $dir/$oid.at.snap
+    done
+}
+
+# With these a backfill scans the PG once, queues the pushes of all objects,
+# and then does 10 of them in a second. There is no osd_recovery_sleep in
+# crimson, but mClock can limit a class to a part of the capacity.
+SLOW_BACKFILL="--osd-backfill-scan-min=1000 --osd-backfill-scan-max=1000 \
+--osd-op-queue=mclock_scheduler --osd-mclock-profile=custom \
+--osd-mclock-scheduler-background-best-effort-lim=1 \
+--osd-mclock-max-capacity-iops-hdd=10 --osd-mclock-max-capacity-iops-ssd=10"
+
+# start_slow_backfill <dir> <object>...
+#
+# A cluster with these and other objects, and a backfill that has queued the
+# pushes of all of them. That leaves about 20 seconds until the last one.
+function start_slow_backfill() {
+    local dir=$1
+    shift
+
+    local OSD_ARGS="$SLOW_BACKFILL"
+    setup_cluster $dir || return 1
+    timeout 300 rados -p $POOL bench 120 write -b 4096 -t 16 \
+        --max-objects 200 --no-cleanup --run-name cold > /dev/null || return 1
+    put_objects $dir "$@" || return 1
+    local -a acting=($(get_osds $POOL obj))
+    echo "acting ${acting[*]}: moving a copy away from osd.${acting[1]}"
+    ceph osd out ${acting[1]} || return 1
+    local queued i
+    for ((i = 0; i < 120; i++)); do
+        queued=$(count_in_logs $dir 'PGRecovery::enqueue_push: obj=')
+        [ $queued -ge $((200 + $#)) ] && return 0
+        sleep 0.5
+    done
+    echo "SETUP FAILED: $queued pushes are queued, not $((200 + $#))"
+    return 1
+}
+
+# Clients delete objects, and create some of them again, while the push of
+# these is queued. The push then finds the last one of these changes. There is
+# no snapshot, with which a deleted object would leave a whiteout to push.
+function TEST_backfill_with_deletes_and_creates() {
+    local dir=$1
+
+    start_slow_backfill $dir $(seq -f obj%g 1 24) || return 1
+    local -a clients=()
+    local n
+    for n in $(seq 1 4 24); do
+        change_object $dir obj$n rm &
+        clients+=($!)
+        change_object $dir obj$((n + 1)) rm put &
+        clients+=($!)
+        change_object $dir obj$((n + 2)) rm put rm &
+        clients+=($!)
+        change_object $dir obj$((n + 3)) rm put append &
+        clients+=($!)
+    done
+    wait_for_clients ${clients[@]} || return 1
+    wait_for_clean || return 1
+    local removed=$(count_in_logs $dir 'not found on primary, removing it from the peers')
+    echo "$removed pushes found that the object had been deleted"
+    if [ $removed = 0 ]; then
+        echo "SETUP FAILED: all objects were pushed before they were deleted"
+        return 1
+    fi
+    check_objects $dir || return 1
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
+# A write makes a clone while the push of the head is queued. The push of the
+# clone goes to the end of the queue, so for some time the target has the head
+# and not the clone. It cannot do a rollback to the clone then.
+function TEST_backfill_with_rollback_to_a_missing_clone() {
+    local dir=$1
+
+    local names=$(seq -f obj%g 1 24)
+    start_slow_backfill $dir $names || return 1
+    make_snap $dir $names || return 1
+    change_objects $dir "$names" put || return 1
+    local round skipped=0
+    for ((round = 1; round <= 60; round++)); do
+        change_objects $dir "$names" rollback || return 1
+        skipped=$(count_in_logs $dir 'is rolled back to .* still miss')
+        # enough: more writes would only hide what went wrong before
+        [ $skipped -ge 12 ] && break
+        [[ "$(pg_state)" == *backfilling* ]] || break
+        change_objects $dir "$names" append || return 1
+    done
+    echo "$skipped rollbacks to a clone that the target missed, in $round rounds"
+    if [ $skipped = 0 ]; then
+        echo "SETUP FAILED: the target had all clones before the rollbacks"
+        return 1
+    fi
+    wait_for_clean || return 1
+    check_objects $dir || return 1
+    check_every_copy $dir || return 1
+    no_osd_crashed $dir || return 1
+}
+
 main replicated-recovery "$@"
