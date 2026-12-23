@@ -23,6 +23,7 @@
 #include <fmt/ostream.h>
 #endif
 
+#include "common/ceph_time.h"
 #include "common/sharedptr_registry.hpp"
 #include "erasure-code/ErasureCodeInterface.h"
 #include "ECUtil.h"
@@ -827,6 +828,36 @@ struct ECCommon {
     // https://tracker.ceph.com/issues/73891
     bool first_write_in_interval = false;
 
+    /* Read errors
+     *
+     * A write that has to read first already has its version when it reads, and
+     * later writes build on it. So if it fails, read_failed() asks for a new
+     * interval, in which the clients' ops are executed again. After that, for
+     * osd_ec_rmw_read_check_period, the primary reads what a write needs before
+     * it gets a version (check_reads()), so that an error fails only the op.
+     * This is for all objects of the PG, as bad ones seldom come alone. It ends
+     * because such a write reads twice and needs an exclusive lock.
+     */
+    /// max() until the first write after a new interval that this asked for
+    ceph::coarse_mono_time check_reads_until;
+    // Set by read_failed(): the writes of this interval are lost anyway.
+    bool new_interval_requested = false;
+
+    void start_checking_reads();
+
+    /// Whether a write needs check_reads(), with an exclusive lock
+    bool reads_must_be_checked() const {
+      return !new_interval_requested &&
+        ceph::coarse_mono_clock::now() < check_reads_until;
+    }
+
+    /// Read what the writes of the plan have to read first, and drop the data.
+    /// on_checked gets 0 or a negative error, in the order of the calls and
+    /// after this returned, or is never called if the interval changes before.
+    /// @return false if they do not read; on_checked is then not called
+    bool check_reads(const ECTransaction::WritePlan &plan,
+                     std::function<void(int)> &&on_checked);
+
     RMWPipeline(CephContext *cct,
                 ceph::ErasureCodeInterfaceRef ec_impl,
                 const ECUtil::stripe_info_t &sinfo,
@@ -1021,12 +1052,14 @@ struct ECCommon {
       ObjectContextRef &obc_map
     );
 
+  /// new_oi: the object_info after t, if the object's context does not have it
   static ECTransaction::WritePlan get_write_plan(
     const ECUtil::stripe_info_t &sinfo,
     PGTransaction &t,
     ECCommon::ReadPipeline &read_pipeline,
     ECCommon::RMWPipeline &rmw_pipeline,
-    DoutPrefixProvider *dpp);
+    DoutPrefixProvider *dpp,
+    const object_info_t *new_oi = nullptr);
 };
 
 struct RecoveryMessages {

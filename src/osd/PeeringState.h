@@ -2624,6 +2624,9 @@ public:
   int get_acting_primary() const {
     return primary.osd;
   }
+  /// What the primary of an EC PG asks for, as pg_temp, to get a new interval
+  /// in which it is primary again: only itself, at its own position.
+  std::vector<int> get_acting_for_new_interval() const;
   pg_shard_t get_primary() const {
     return primary;
   }

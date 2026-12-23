@@ -274,6 +274,9 @@ public:
     return OstreamTemp(CLOG_ERROR, nullptr);
   }
 
+  void request_new_interval() override {
+  }
+
   DoutPrefixProvider *get_dpp() override {
     return nullptr;
   }

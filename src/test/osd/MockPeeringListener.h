@@ -39,7 +39,7 @@ class EventLoop;
 class MockPeeringListener : public PeeringState::PeeringListener {
  public:
   pg_shard_t pg_whoami;
-  PeeringState *ps;
+  PeeringState *ps = nullptr;
   // PeeringCtx paired with ps; ensures deferred events route to the correct PG
   // (parent vs split child) when both coexist after split_pg().
   PeeringCtx *ctx = nullptr;
@@ -80,6 +80,7 @@ class MockPeeringListener : public PeeringState::PeeringListener {
     backend = std::make_unique<MockPGBackend>(g_ceph_context, backend_listener.get(), nullptr, coll, ch);
     recoverystate_perf = build_recoverystate_perf(g_ceph_context);
     logger_perf = build_osd_logger(g_ceph_context);
+    forward_new_interval_requests();
   }
   MockPeeringListener(OSDMapRef osdmap,
                       int64_t pool_id,
@@ -98,6 +99,7 @@ class MockPeeringListener : public PeeringState::PeeringListener {
       g_ceph_context, backend_listener.get(), object_store, coll, ch);
     recoverystate_perf = build_recoverystate_perf(g_ceph_context);
     logger_perf = build_osd_logger(g_ceph_context);
+    forward_new_interval_requests();
   }
 
 
@@ -277,6 +279,15 @@ class MockPeeringListener : public PeeringState::PeeringListener {
 
   void clear_probe_targets() override {
     probe_targets_cleared = true;
+  }
+
+  // as PrimaryLogPG::request_new_interval()
+  void forward_new_interval_requests() {
+    backend_listener->on_request_new_interval = [this] {
+      if (ps) {
+        queue_want_pg_temp(ps->get_acting_for_new_interval());
+      }
+    };
   }
 
   void queue_want_pg_temp(const std::vector<int> &wanted) override {

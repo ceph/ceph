@@ -117,6 +117,15 @@ class ECBackend : public ECCommon {
     rmw_pipeline.call_write_ordered(std::move(cb));
   }
 
+  /// @see PGBackend
+  bool rmw_reads_must_be_checked() const {
+    return rmw_pipeline.reads_must_be_checked();
+  }
+  bool check_rmw_reads(
+      PGTransaction &t,
+      const object_info_t &new_oi,
+      std::function<void(int)> &&on_checked);
+
   void submit_transaction(
       const hobject_t &hoid,
       const object_stat_sum_t &delta_stats,
