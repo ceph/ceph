@@ -168,7 +168,7 @@ tl::expected<operation_type_t, std::string> parse_object_operation(const std::st
 
 struct operation_params_t {
   operation_type_t op;
-  std::optional<pg_t> pgid;
+  std::optional<spg_t> pgid;
   std::optional<std::string> object;
   bool head = false;
   std::optional<std::string> key;
@@ -241,8 +241,8 @@ struct objectstore_config_t {
   }
 };
 
-tl::expected<pg_t, std::string> parse_pgid(const std::string& pgid_str) {
-  pg_t pgid;
+tl::expected<spg_t, std::string> parse_pgid(const std::string& pgid_str) {
+  spg_t pgid;
   if (!pgid.parse(pgid_str.c_str())) {
     return tl::unexpected("Invalid pgid: " + pgid_str);
   }
@@ -336,7 +336,7 @@ public:
 static seastar::future<int> action_on_all_objects(
   StoreTool& st,
   ObjectAction& action,
-  std::optional<pg_t> pgid_filter = std::nullopt)
+  std::optional<spg_t> pgid_filter = std::nullopt)
 {
   auto pgs = co_await st.list_pgs();
 
@@ -347,7 +347,9 @@ static seastar::future<int> action_on_all_objects(
       if (!coll.is_pg(&cand_pgid)) {
         continue;
       }
-      if (cand_pgid.pgid != *pgid_filter) {
+      // without a shard: all shards of the PG that this OSD has
+      if (pgid_filter->is_no_shard() ? cand_pgid.pgid != pgid_filter->pgid
+                                     : cand_pgid != *pgid_filter) {
         continue;
       }
     }
@@ -389,7 +391,7 @@ static seastar::future<bool> resolve_operation_parameters(
 
   // 1. Resolve PGID if present (from --pgid)
   if (op.pgid.has_value()) {
-    config.pgid = spg_t(*op.pgid);
+    config.pgid = *op.pgid;
     config.coll = coll_t(config.pgid);
   }
 
@@ -402,7 +404,8 @@ static seastar::future<bool> resolve_operation_parameters(
       fmt::println(std::cerr, "PG ID is required for pgmeta operations");
       co_return false;
     }
-    fmt::println(std::cout, "object name is empty, use pgmeta oid");
+    // not to stdout, where the caller expects the result
+    fmt::println(std::cerr, "object name is empty, use pgmeta oid");
     config.ghobj = config.pgid.make_pgmeta_oid();
 
     // Find shard for pgmeta object
@@ -420,7 +423,7 @@ static seastar::future<bool> resolve_operation_parameters(
     // 3. Handle non-empty object specification
     ghobject_t parsed_obj;
     bool is_json = false;
-    std::optional<pg_t> parsed_pgid;
+    std::optional<spg_t> parsed_pgid;
 
     try {
       json_spirit::Value json_val;
@@ -431,7 +434,7 @@ static seastar::future<bool> resolve_operation_parameters(
           if (arr.size() == 2) {
             // Extract PG ID from first element
             std::string pgid_str = arr[0].get_str();
-            pg_t pgid;
+            spg_t pgid;
             if (pgid.parse(pgid_str.c_str())) {
               parsed_pgid = pgid;
             }
@@ -456,12 +459,14 @@ static seastar::future<bool> resolve_operation_parameters(
       // Use parsed pgid if available, otherwise require it from command line
       if (parsed_pgid.has_value()) {
         op.pgid = parsed_pgid;
-        config.pgid = spg_t(*parsed_pgid);
-        config.coll = coll_t(config.pgid);
       } else if (!op.pgid.has_value()) {
         fmt::println(std::cerr, "PG ID is required when object is specified as JSON");
         co_return false;
       }
+      // the PG can be given without the shard, but the object of an erasure
+      // coded PG has it
+      config.pgid = spg_t(op.pgid->pgid, config.ghobj.shard_id);
+      config.coll = coll_t(config.pgid);
 
       // Find shard for JSON object
       co_return co_await find_shard_for_object(st, config, "JSON");
@@ -493,7 +498,7 @@ static seastar::future<bool> resolve_operation_parameters(
       spg_t found_spg;
       if (found.coll.is_pg(&found_spg)) {
         config.pgid = found_spg;
-        op.pgid = {found_spg.pgid};
+        op.pgid = found_spg;
       }
       st.set_shard_id(found.shard_id);
       co_return true;  // Name lookup provides complete resolution
@@ -1220,7 +1225,7 @@ int main(int argc, const char* argv[])
       return EXIT_FAILURE;
     }
 
-    std::optional<pg_t> pgid;
+    std::optional<spg_t> pgid;
     if (vm.count("pgid")) {
       auto pgid_result = parse_pgid(config.pgid_str);
       if (!pgid_result) {
@@ -1308,7 +1313,7 @@ int main(int argc, const char* argv[])
       return EXIT_FAILURE;
     }
 
-    std::optional<pg_t> pgid;
+    std::optional<spg_t> pgid;
     if (vm.count("pgid")) {
       auto pgid_result = parse_pgid(config.pgid_str);
       if (!pgid_result) {
