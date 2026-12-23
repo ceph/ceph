@@ -1223,8 +1223,8 @@ ObjectDataHandler::read_edge_for_clone_range(
   auto end = base + offset + len;
   auto aligned_offset = begin.get_aligned_laddr(block_size);
   auto aligned_end = end.get_aligned_laddr(block_size);
-  if (aligned_offset == aligned_end) {
-    // the cloned range is strictly within the same block, read the
+  if (end.get_roundup_laddr(block_size) == aligned_offset + block_size) {
+    // the cloned range is a part of a single block, read the
     // data from src and put it in data.bl. The clone range is effectively
     // turned into an overwrite
     return ctx.tm.get_containing_pin(ctx.t, aligned_offset
