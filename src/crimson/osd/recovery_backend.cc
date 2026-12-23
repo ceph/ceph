@@ -55,12 +55,21 @@ void RecoveryBackend::check_recovery_sources(const OSDMapRef& newmap)
 {
   LOG_PREFIX(RecoveryBackend::check_recovery_sources);
   for (auto& [soid, waiter] : recovering) {
-    if (waiter->is_pulling() &&
-	newmap->is_down(waiter->pull_info->from.osd)) {
-      DEBUGDPP("repeating pulling for {}, due to osd {} down",
-	       pg, waiter->pull_info->soid, waiter->pull_info->from.osd);
-      waiter->repeat_pull();
+    if (!waiter->is_pulling() ||
+	!waiter->pull_info ||
+	!newmap->is_down(waiter->pull_info->from.osd)) {
+      continue;
     }
+    if (waiter->pull_info->applying) {
+      // whoever applies the answer repeats the pull if there is more to come
+      DEBUGDPP("osd {} is down, its answer for {} is being applied",
+	       pg, waiter->pull_info->from.osd, soid);
+      waiter->pull_info->source_lost = true;
+      continue;
+    }
+    DEBUGDPP("repeating pulling for {}, due to osd {} down",
+	     pg, waiter->pull_info->soid, waiter->pull_info->from.osd);
+    waiter->repeat_pull();
   }
 }
 

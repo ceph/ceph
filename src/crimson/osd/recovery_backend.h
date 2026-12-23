@@ -171,6 +171,12 @@ protected:
     object_stat_sum_t stat;
     // locks on neighbor clones used as clone-overlap sources
     std::vector<ObjectContextLoader::Manager> clone_locks;
+    /// An answer is being applied, which uses this struct. It is replaced when
+    /// the pull is repeated, so do not repeat the pull now. Stays set once the
+    /// last answer has been applied.
+    bool applying = false;
+    /// the source went down while its answer was being applied
+    bool source_lost = false;
     bool is_complete() const {
       return recovery_progress.is_complete(recovery_info);
     }
