@@ -158,7 +158,7 @@ seastar::future<bool> PGAdvanceMap::advance_to_last_map()
       // Merge source: hand the PG off to the target and finish.  The PG
       // stops existing locally, so there is nothing left to advance here.
       DEBUG("{}: merge source, handing off after e{}", *this, current_epoch);
-      co_await finish_merge_source(merge_result.parent, rctx);
+      co_await finish_merge_source(next_epoch, merge_result.parent, rctx);
       co_return true;
     }
     // A successful merge target (merge already applied by check_for_merges)
@@ -375,6 +375,7 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
 {
   LOG_PREFIX(PGAdvanceMap::merge_pg);
   DEBUG("{}: start", *this);
+  const epoch_t epoch = next_map->get_epoch();
   spg_t parent;
   std::set<spg_t> merge_sources;
   if (pg->pgid.is_merge_source(old_pg_num,
@@ -382,7 +383,7 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
                                &parent)) {
     parent.is_split(new_pg_num, old_pg_num, &merge_sources);
     if (!co_await shard_services.seastore_merge_shards_ok(
-          parent, merge_sources)) {
+          epoch, parent, merge_sources)) {
       co_return merge_result_t{};
     }
     co_return merge_result_t{merge_role_t::Source, parent};
@@ -392,12 +393,13 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
     pg->pgid.is_split(new_pg_num, old_pg_num, &merge_sources);
 
     if (!co_await shard_services.seastore_merge_shards_ok(
-          pg->get_pgid(), merge_sources)) {
+          epoch, pg->get_pgid(), merge_sources)) {
       co_return merge_result_t{};
     }
     // Block until all source PGs (potentially from other shards) arrive
-    // on this PG's rendezvous
-    auto sources = co_await pg->collect_merge_sources(merge_sources.size());
+    // on this PG's rendezvous for this epoch. The sources of a later merge
+    // may be there before them.
+    auto sources = co_await pg->collect_merge_sources(epoch, merge_sources);
     if (sources.empty()) {
       co_return merge_result_t{};
     }
@@ -416,6 +418,7 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
 }
 
 seastar::future<> PGAdvanceMap::finish_merge_source(
+    epoch_t epoch,
     spg_t parent,
     PeeringCtx &rctx)
 {
@@ -429,7 +432,8 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
   co_await crimson::os::with_store<&crimson::os::FuturizedStore::Shard::flush>(
     shard_services.get_store(pg->get_store_index()),
     pg->get_collection_ref());
-  co_await shard_services.register_merge_source(parent, pg->get_pgid());
+  co_await shard_services.register_merge_source(
+    epoch, parent, pg->get_pgid());
 }
 
 }

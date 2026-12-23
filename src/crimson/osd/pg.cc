@@ -2406,6 +2406,8 @@ bool PG::can_discard_replica_op(const Message& m, epoch_t m_map_epoch) const
 seastar::future<> PG::stop()
 {
   logger().info("PG {} {}", pgid, __func__);
+  // Also if stopped before: a merge source may have arrived since
+  reset_merge_rendezvous();
   if (stopping) {
     // by the PGAdvanceMap that the shutdown of the OSD made fail
     co_return;
@@ -2417,8 +2419,6 @@ seastar::future<> PG::stop()
   if (is_primary()) {
     clear_ready_to_merge();
   }
-
-  reset_merge_rendezvous();
 
   cancel_local_background_io_reservation();
   cancel_remote_recovery_reservation();
@@ -2787,6 +2787,7 @@ unsigned PG::get_scrub_priority()
 }
 
 void PG::add_merge_source(
+    epoch_t epoch,
     spg_t source,
     core_id_t birth_shard,
     seastar::foreign_ptr<Ref<PG>> source_pg)
@@ -2794,13 +2795,14 @@ void PG::add_merge_source(
   LOG_PREFIX(PG::add_merge_source);
   auto wrapped =
     crimson::make_local_shared_foreign<Ref<PG>>(std::move(source_pg));
-  auto [_, inserted] = merge_rendezvous.sources.emplace(
+  auto &rendezvous = merge_rendezvous[epoch];
+  auto [_, inserted] = rendezvous.sources.emplace(
     source, std::make_pair(birth_shard, std::move(wrapped)));
   if (inserted) {
-    DEBUG("target {} source {} arrived from shard {} ({} total)",
-          get_pgid(), source, birth_shard,
-          merge_rendezvous.sources.size());
-    merge_rendezvous.arrivals.signal(1);
+    DEBUG("target {} source {} arrived from shard {} for e{} ({} total)",
+          get_pgid(), source, birth_shard, epoch,
+          rendezvous.sources.size());
+    rendezvous.arrivals.signal(1);
   } else {
     DEBUG("target {} source {} already registered, ignoring",
           get_pgid(), source);
@@ -2808,29 +2810,51 @@ void PG::add_merge_source(
 }
 
 seastar::future<PG::merge_source_map_t>
-PG::collect_merge_sources(std::size_t n)
+PG::collect_merge_sources(epoch_t epoch, std::set<spg_t> expected)
 {
   LOG_PREFIX(PG::collect_merge_sources);
-  DEBUG("target {} waiting for {} sources ({} already arrived)",
-        get_pgid(), n, merge_rendezvous.sources.size());
+  // PerShardState::break_merge_waits() may have been called already.
+  if (shard_services.is_stopping()) {
+    throw crimson::common::system_shutdown_exception();
+  }
+  auto &rendezvous = merge_rendezvous[epoch];
+  DEBUG("target {} waiting for {} sources for e{} ({} already arrived)",
+        get_pgid(), expected.size(), epoch, rendezvous.sources.size());
   try {
-    co_await merge_rendezvous.arrivals.wait(n);
+    co_await rendezvous.arrivals.wait(expected.size());
   } catch (const seastar::broken_semaphore&) {
+    if (shard_services.is_stopping()) {
+      throw crimson::common::system_shutdown_exception();
+    }
     DEBUG("target {} merge rendezvous broken, aborting wait", get_pgid());
     co_return merge_source_map_t{};
   }
-  ceph_assert(merge_rendezvous.sources.size() == n);
-  auto sources = std::move(merge_rendezvous.sources);
-  merge_rendezvous.sources.clear();
+  auto node = merge_rendezvous.extract(epoch);
+  if (node.empty()) {
+    DEBUG("target {} merge rendezvous was reset", get_pgid());
+    co_return merge_source_map_t{};
+  }
+  auto sources = std::move(node.mapped().sources);
+  ceph_assert(sources.size() == expected.size());
+  for (const auto &source : expected) {
+    ceph_assert(sources.contains(source));
+  }
   co_return sources;
+}
+
+void PG::reset_merge_rendezvous(epoch_t epoch)
+{
+  if (auto node = merge_rendezvous.extract(epoch); !node.empty()) {
+    // Unblock a waiter in collect_merge_sources()
+    node.mapped().arrivals.broken();
+  }
 }
 
 void PG::reset_merge_rendezvous()
 {
-  // Unblock any waiter in collect_merge_sources() with broken(); then
-  // replace the semaphore so the next merge attempt starts at zero signals.
-  merge_rendezvous.arrivals.broken();
-  merge_rendezvous = merge_rendezvous_t{};
+  while (!merge_rendezvous.empty()) {
+    reset_merge_rendezvous(merge_rendezvous.begin()->first);
+  }
 }
 
 void PG::merge_from(

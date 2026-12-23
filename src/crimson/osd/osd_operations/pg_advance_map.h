@@ -101,6 +101,7 @@ private:
     Ref<PG> child_pg,
     epoch_t epoch);
   seastar::future<> finish_merge_source(
+    epoch_t epoch,
     spg_t parent,
     PeeringCtx &rctx);
 };
