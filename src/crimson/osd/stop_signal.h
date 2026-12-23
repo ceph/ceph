@@ -26,6 +26,7 @@
 #include <seastar/core/reactor.hh>
 #include <seastar/core/condition-variable.hh>
 #include <seastar/core/signal.hh>
+#include <seastar/util/optimized_optional.hh>
 
 /// Seastar apps lib namespace
 
@@ -52,6 +53,9 @@ namespace seastar_apps_lib {
 class stop_signal {
     seastar::condition_variable _cond;
     seastar::abort_source _abort_source;
+    // wait() also ends when somebody else than a signal requests the abort,
+    // as OSD::shutdown() does
+    seastar::optimized_optional<seastar::abort_source::subscription> _wake_up;
 
 private:
     void on_signal() {
@@ -59,10 +63,12 @@ private:
             return;
         }
         _abort_source.request_abort();
-        _cond.broadcast();
     }
 public:
-    stop_signal() {
+    stop_signal()
+        : _wake_up(_abort_source.subscribe([this]() noexcept {
+              _cond.broadcast();
+          })) {
         seastar::handle_signal(SIGINT, [this] { on_signal(); });
         seastar::handle_signal(SIGTERM, [this] { on_signal(); });
     }
