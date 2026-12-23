@@ -1082,6 +1082,13 @@ void PG::drop_purged_snaps(const OSDMap &osdmap)
            *this, it->second, peering_state.get_info().purged_snaps);
 }
 
+bool PG::waits_for_recovery(const hobject_t& soid) const
+{
+  return is_unreadable_object(soid) ||
+    (is_degraded_or_backfilling_object(soid) &&
+     peering_state.get_missing_loc().needs_recovery(soid));
+}
+
 PG::interruptible_future<bool> PG::do_recover_missing(
   const hobject_t& soid,
   const osd_reqid_t& reqid)
@@ -1097,32 +1104,15 @@ PG::interruptible_future<bool> PG::do_recover_missing(
   // it can also fail or be cancelled. So look at the object again after each
   // wait.
   while (true) {
-    eversion_t ver;
-    bool needs_recovery_or_backfill = false;
-
-    if (is_unreadable_object(soid)) {
-      DEBUGDPP(
-	"reqid {}, {} is unreadable",
-	*this, reqid, soid);
-      ceph_assert(missing_loc.needs_recovery(soid, &ver));
-      needs_recovery_or_backfill = true;
-    }
-
-    if (is_degraded_or_backfilling_object(soid)) {
-      DEBUGDPP(
-	"reqid {}, {} is degraded or backfilling",
-	*this, reqid, soid);
-      if (missing_loc.needs_recovery(soid, &ver)) {
-	needs_recovery_or_backfill = true;
-      }
-    }
-
-    if (!needs_recovery_or_backfill) {
+    if (!waits_for_recovery(soid)) {
       DEBUGDPP(
 	"reqid {} nothing to recover {}",
 	*this, reqid, soid);
       co_return false;
     }
+    eversion_t ver;
+    const bool needs_recovery = missing_loc.needs_recovery(soid, &ver);
+    ceph_assert(needs_recovery);
 
     if (missing_loc.is_unfound(soid)) {
       co_return true;

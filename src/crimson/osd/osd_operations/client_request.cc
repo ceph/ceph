@@ -433,14 +433,14 @@ bool ClientRequest::needs_recovery(
   const ObjectContextRef &head,
   const std::set<snapid_t> &snaps) const
 {
-  if (pg.is_unreadable_object(head->get_oid())) {
+  if (pg.waits_for_recovery(head->get_oid())) {
     return true;
   }
   return std::ranges::any_of(snaps, [&pg, &head](const auto &snap) {
     auto coid = head->get_oid();
     coid.snap = snap;
     const auto oid = resolve_oid(head->get_head_ss(), coid);
-    return oid && pg.is_unreadable_object(*oid);
+    return oid && pg.waits_for_recovery(*oid);
   });
 }
 
@@ -458,7 +458,7 @@ ClientRequest::process_op(
 
   std::set<snapid_t> snaps = snaps_need_to_recover();
 
-  // The primary can lose its copy of the object after the check for missing
+  // An OSD can lose its copy of the object after the check for missing
   // objects: a scrub finds it damaged, or the recovery of another shard cannot
   // load it. So check again with the object locked, and if need be go back to
   // waiting for the recovery. The order of the requests for one object stays,

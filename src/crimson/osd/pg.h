@@ -1315,6 +1315,8 @@ public:
   interruptible_future<bool> do_recover_missing(
     const hobject_t& soid,
     const osd_reqid_t& reqid);
+  /// Whether do_recover_missing() would wait for the recovery of soid
+  bool waits_for_recovery(const hobject_t& soid) const;
 
   // scrub state
   friend class ScrubScan;
