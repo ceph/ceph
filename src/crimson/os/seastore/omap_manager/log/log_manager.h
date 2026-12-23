@@ -55,6 +55,11 @@ public:
   bool empty() const { return remaining == 0; }
   size_t size() const { return remaining; }
 
+  // Whether @key was in the set at the start, struck off or not.
+  bool contains(std::string_view key) const {
+    return std::binary_search(keys.begin(), keys.end(), key);
+  }
+
   // Strike @key off the set, reporting whether it was still in it.
   bool take(std::string_view key) {
     auto iter = std::lower_bound(keys.begin(), keys.end(), key);
@@ -330,61 +335,37 @@ public:
     LogNodeRef head);
 
   /**
-   * remove_kv
-   *
-   * This function searches for the given @key starting from the LogNode
-   * identified by @dst and recursively traverses the prev chain until
-   * the key is found or the chain is exhausted.
-   *
-   * When the key is found, the corresponding entry is marked as removed
-   * in the node's deletion bitmap. If the node becomes empty as a result,
-   * it may be removed from the chain via remove_node().
-   * For a single-block key, the search stops at the first (newest) match,
-   * so callers must make sure that no duplicate copies of a non-log
-   * (non-time-series) key are left in the chain. For a multi-block key,
-   * every chunk node of the key is removed, including the chunks of older
-   * multi-block copies, and the search continues until it removes a
-   * single-block copy of the key or reaches the end of the chain.
-   *
-   * @param t     Transaction context.
-   * @param dst   Logical address of the LogNode to start searching from.
-   * @param key   The key to be removed.
-   * @param next  The next newer LogNode, whose prev address is @dst
-   *              (nullptr if @dst is the head).
-   */
-
-  omap_rm_key_ret remove_kv(Transaction &t, laddr_t dst, const std::string &key,
-    LogNodeRef next);
-
-  /**
    * remove_kv_set
    *
-   * Batched form of remove_kv() for an arbitrary (non-contiguous) key set:
-   * traverses the prev chain from @dst exactly once instead of once per key,
-   * and stops as soon as every key has been accounted for. Removing K keys
-   * with remove_kv() costs O(K * chain length) - and a miss always walks the
-   * whole chain - which dominates large pgmeta transactions.
+   * Remove the keys in @keys, which need not be a range, from the list at
+   * @dst. This walks the list once for all the keys, because a walk for each
+   * key costs O(keys * chain length), which dominates large pgmeta
+   * transactions, and a key that is not there always costs a whole walk.
+   *
+   * An entry is marked as removed in the deletion bitmap of its LogNode. A
+   * LogNode without other live entries is freed by remove_node(). If the value
+   * of a key spans several LogNodes, all its chunks are removed.
    *
    * Unlike remove_kvs(), this does not delete a key range: only keys present
    * in @keys are removed, so keys that merely sort between them are left
    * alone.
    *
-   * @param t                Transaction context.
-   * @param dst              Logical address of the LogNode to start from.
-   * @param keys             In/out. Keys to remove; each key found and
-   *                         removed is struck off, so on return the set holds
-   *                         the keys that were not present.
-   * @param multi_block_keys Out. Keys whose value spans several LogNodes.
-   *                         These are not touched here; the caller must pass
-   *                         each of them to remove_kv(), which knows how to
-   *                         unlink an entire chunk chain.
-   * @param next             The next newer LogNode, whose prev address is
-   *                         @dst (nullptr if @dst is the head).
+   * There should be one live copy of a key, but a list written by an older
+   * version can have older copies of a non-log key. They do no harm while
+   * there is a newer copy, so a caller that sets the key again only needs the
+   * newest copy removed, and the walk ends when all keys are found. A caller
+   * that removes a key for good needs @all_copies: the next older copy would
+   * take the place of the removed one.
+   *
+   * @param t           Transaction context.
+   * @param dst         Logical address of the head of the list.
+   * @param keys        In/out. Keys to remove. Unless @all_copies, each key
+   *                    found and removed is struck off, so on return the set
+   *                    holds the keys that were not present.
+   * @param all_copies  Walk the whole list and remove every copy.
    */
   omap_rm_key_ret remove_kv_set(Transaction &t, laddr_t dst,
-    pending_keys_t &keys,
-    std::vector<std::string> &multi_block_keys,
-    LogNodeRef next);
+    pending_keys_t &keys, bool all_copies);
 
   /**
    * remove_kvs
@@ -429,8 +410,11 @@ public:
    * @param mut   The LogNode to be removed or re-initialized.
    * @param next  The next newer LogNode, whose prev address is @mut
    *              (nullptr if @mut is the head).
+   *
+   * @return the LogNode that now precedes the next older one: @next, as
+   *         changed here, or @mut if it is the head
    */
-  LogManager::omap_rm_key_ret remove_node(Transaction &t,
+  omap_rm_key_iertr::future<LogNodeRef> remove_node(Transaction &t,
     LogNodeRef mut,
     LogNodeRef next);
 

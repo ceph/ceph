@@ -1,8 +1,10 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 smarttab
+#include <algorithm>
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "crimson/common/log.h"
@@ -143,7 +145,8 @@ LogManager::omap_set_keys(
       is_ow_key(kvs.rbegin()->first)) {
     LogNodeRef cur = ext;
     if (!cur->can_ow()) {
-      co_await remove_kv(t, log_root.addr, get_ow_key(), nullptr);
+      pending_keys_t pending(std::vector<std::string_view>{fastinfo_key});
+      co_await remove_kv_set(t, log_root.addr, pending, false);
       CachedExtentRef node = co_await resync_log_node(cur);
       cur = node->template cast<LogNode>();
     }
@@ -205,17 +208,7 @@ LogManager::omap_set_keys(
 
   if (!non_log_keys.empty()) {
     pending_keys_t pending(std::move(non_log_keys));
-    std::vector<std::string> multi_block_keys;
-    co_await remove_kv_set(t, log_root.addr, pending, multi_block_keys, nullptr);
-    // TODO: multi-block values are still unlinked one key at a time, each
-    // rescanning the chain from its head. The batching above deliberately
-    // leaves them out - the run of LogNodes holding such a value has to be
-    // taken apart by remove_kv() - so this path keeps the old O(keys * chain
-    // length) cost. It is only paid for keys whose value does not fit in a
-    // single node, which is rare for the pgmeta keys this change targets.
-    for (const auto &key : multi_block_keys) {
-      co_await remove_kv(t, log_root.addr, key, nullptr);
-    }
+    co_await remove_kv_set(t, log_root.addr, pending, false);
     // reload ext, it may have been mutated by the removals above
     CachedExtentRef node = co_await resync_log_node(ext);
     ext = node->template cast<LogNode>();
@@ -238,13 +231,13 @@ LogManager::omap_set_keys(
       }
       if (e->get_max_val_length(key.size()) < val.length()) {
 	co_await _log_set_multi_block_key(log_root, t, cur, key, val);
-	if (!is_dup_log_key(key)) {
-	  e = co_await log_load_extent<LogNode>(
-	    t, log_root.addr, BEGIN_KEY, END_KEY);
-	} else {
+	// A dup key changes the log head too: that is where the address of
+	// the dup head is.
+	e = co_await log_load_extent<LogNode>(
+	  t, log_root.addr, BEGIN_KEY, END_KEY);
+	if (is_dup_log_key(key)) {
 	  dup_e = co_await log_load_extent<LogNode>(
-	    t, co_await get_dup_addr_from_root(t, log_root.addr),
-	    BEGIN_KEY, END_KEY);
+	    t, e->get_dup_head_addr(), BEGIN_KEY, END_KEY);
 	}
 	continue;
       }
@@ -610,7 +603,7 @@ LogManager::read_multi_block_val(
   co_return std::move(extent);
 }
 
-LogManager::omap_rm_key_ret
+LogManager::omap_rm_key_iertr::future<LogNodeRef>
 LogManager::remove_node(Transaction &t, LogNodeRef mut, LogNodeRef next)
 {
   LOG_PREFIX(LogManager::remove_node);
@@ -622,7 +615,7 @@ LogManager::remove_node(Transaction &t, LogNodeRef mut, LogNodeRef next)
     mut->set_init_vars();
     mut->set_prev_addr(prev_addr);
     mut->set_dup_head_addr(dup_head_addr);
-    co_return;
+    co_return std::move(mut);
   }
   assert(mut);
   DEBUGT("mut={}, next={}", t, *mut, *next);
@@ -635,54 +628,7 @@ LogManager::remove_node(Transaction &t, LogNodeRef mut, LogNodeRef next)
   auto mut_next = tm.get_mutable_extent(t, next)->template cast<LogNode>();
   assert(mut_next);
   mut_next->set_prev_addr(prev_addr);
-  co_return;
-}
-
-LogManager::omap_rm_key_ret
-LogManager::remove_kv(Transaction &t, laddr_t dst, const std::string &key, LogNodeRef next)
-{
-  LOG_PREFIX(LogManager::remove_kv);
-  DEBUGT("key={}, dst={}", t, key, dst);
-
-  if (dst == L_ADDR_NULL) {
-    co_return;
-  }
-  auto extent = co_await log_load_extent<LogNode>(
-    t, dst, BEGIN_KEY, END_KEY);
-  if (extent == nullptr) {
-    co_return;
-  }
-
-  if (extent->has_multi_block_kv(key)) {
-    auto mut = tm.get_mutable_extent(t, extent)->template cast<LogNode>();
-    mut->remove_entry(key);
-    assert(mut->is_removable());
-    if (mut->is_removable()) {
-      co_await remove_node(t, mut, next);
-      if (next != nullptr && mut->get_prev_addr() != L_ADDR_NULL) {
-	mut = co_await log_load_extent<LogNode>(
-	  t, next->get_laddr(), BEGIN_KEY, END_KEY);
-      }
-    }
-    co_await remove_kv(t, mut->get_prev_addr(), key, mut);
-    co_return;
-  }
-
-  auto e = co_await extent->get_value(key, LogNode::copy_t::SHALLOW);
-  if (e == std::nullopt) {
-    if(extent->get_prev_addr() == L_ADDR_NULL) {
-      co_return;
-    }
-    co_await remove_kv(t, extent->get_prev_addr(), key, extent);
-    co_return;
-  }
-
-  auto mut = tm.get_mutable_extent(t, extent)->template cast<LogNode>();
-  mut->remove_entry(key);
-  if (mut->is_removable()) {
-    co_await remove_node(t, mut, next);
-  }
-  co_return;
+  co_return std::move(mut_next);
 }
 
 LogManager::omap_rm_key_ret
@@ -690,69 +636,61 @@ LogManager::remove_kv_set(
   Transaction &t,
   laddr_t dst,
   pending_keys_t &keys,
-  std::vector<std::string> &multi_block_keys,
-  LogNodeRef next)
+  bool all_copies)
 {
   LOG_PREFIX(LogManager::remove_kv_set);
-  DEBUGT("key size={}, dst={}", t, keys.size(), dst);
+  DEBUGT("key size={}, all_copies={}, dst={}", t, keys.size(), all_copies, dst);
 
   // Iterative rather than recursive: the chain can hold a hundred nodes or
   // more, and there is nothing to do on the way back up.
+  LogNodeRef next;
   std::vector<std::string_view> found;
-  while (dst != L_ADDR_NULL && !keys.empty()) {
+  // The value whose last chunk was removed, and the chunk of it that the next
+  // node must have: a value goes with all its chunks.
+  std::string chunk_key;
+  uint64_t chunk_idx = 0;
+  while (dst != L_ADDR_NULL &&
+	 (all_copies || !keys.empty() || chunk_idx > 0)) {
     auto extent = co_await log_load_extent<LogNode>(
       t, dst, BEGIN_KEY, END_KEY);
-    if (extent == nullptr) {
-      co_return;
-    }
-    laddr_t prev_addr = extent->get_prev_addr();
-
-    if (extent->has_multi_block_kv()) {
-      // The value spans a run of LogNodes; hand the whole key over to
-      // remove_kv() instead of unlinking the chunks here.
-      auto key = extent->get_first_key();
-      if (keys.take(key)) {
-	multi_block_keys.emplace_back(key);
-      }
-      next = extent;
-      dst = prev_addr;
-      continue;
-    }
+    dst = extent->get_prev_addr();
 
     // One pass over the node answers the lookup for every key still pending.
     // found holds views into the node's buffer, which extent keeps alive;
     // removing an entry only flips bits in the deletion bitmap, so they stay
     // valid while we act on them below.
     found.clear();
+    const auto next_chunk = std::exchange(chunk_idx, 0);
     extent->for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
       auto key = ent.get_key_view();
-      if (keys.take(key)) {
+      const auto idx = ent.get_chunk_idx();
+      const bool rest_of_value =
+	idx > 0 && idx == next_chunk && key == chunk_key;
+      if (rest_of_value ||
+	  (all_copies ? keys.contains(key) : keys.take(key))) {
 	found.push_back(key);
-      }
-      return keys.empty();
-    });
-    LogNodeRef p = extent;
-    if (!found.empty()) {
-      auto mut = tm.get_mutable_extent(t, extent)->template cast<LogNode>();
-      for (const auto &key : found) {
-	// Non-log keys are never duplicated across the chain, so the entry
-	// removed here is the only one - which is why take() above could
-	// strike the key off before we got here.
-	mut->remove_entry(key);
-      }
-      DEBUGT("removed {} keys from {}, {} remaining",
-	t, found.size(), *mut, keys.size());
-      p = mut;
-      if (mut->is_removable()) {
-	co_await remove_node(t, mut, next);
-	if (next != nullptr) {
-	  p = co_await log_load_extent<LogNode>(
-	    t, next->get_laddr(), BEGIN_KEY, END_KEY);
+	if (idx > 1) {
+	  chunk_key = key;
+	  chunk_idx = idx - 1;
 	}
       }
+      return !all_copies && keys.empty();
+    });
+    if (found.empty()) {
+      next = extent;
+      continue;
     }
-    next = p;
-    dst = prev_addr;
+
+    auto mut = tm.get_mutable_extent(t, extent)->template cast<LogNode>();
+    for (const auto &key : found) {
+      mut->remove_entry(key);
+    }
+    DEBUGT("removed {} keys from {}", t, found.size(), *mut);
+    if (mut->is_removable()) {
+      next = co_await remove_node(t, mut, next);
+    } else {
+      next = mut;
+    }
   }
   co_return;
 }
@@ -805,11 +743,7 @@ LogManager::remove_kvs(Transaction &t, laddr_t dst,
       t, *extent, extent->get_last_key());
     p = mut;
     if (mut->is_removable()) {
-      co_await remove_node(t, mut, next);
-      if (next != nullptr) {
-	p = co_await log_load_extent<LogNode>(
-	  t, next->get_laddr(), BEGIN_KEY, END_KEY);
-      }
+      p = co_await remove_node(t, mut, next);
     }
   }
   co_await remove_kvs(t, prev_addr, first, last, p);
@@ -825,12 +759,12 @@ LogManager::omap_rm_key(
   LOG_PREFIX(LogManager::omap_rm_key);
   DEBUGT("key={}", t, key);
   assert(log_root.get_type() == omap_type_t::LOG);
-  if (!is_dup_log_key(key)) {
-    co_await remove_kv(t, log_root.addr, key, nullptr);
-  } else {
-    co_await remove_kv(t, 
-      co_await get_dup_addr_from_root(t, log_root.addr), key, nullptr);
+  laddr_t addr = log_root.addr;
+  if (is_dup_log_key(key)) {
+    addr = co_await get_dup_addr_from_root(t, log_root.addr);
   }
+  pending_keys_t pending(std::vector<std::string_view>{key});
+  co_await remove_kv_set(t, addr, pending, !is_log_key(key));
   co_return;
 }
 
@@ -917,11 +851,9 @@ LogManager::omap_rm_keys(
       // the whole set as it walks the chain.
       pending_keys_t pending(
 	std::vector<std::string_view>(key_set.begin(), key_set.end()));
-      std::vector<std::string> multi_block_keys;
-      co_await remove_kv_set(t, addr, pending, multi_block_keys, nullptr);
-      for (auto& p : multi_block_keys) {
-	co_await remove_kv(t, addr, p, nullptr);
-      }
+      const bool all_copies = std::ranges::any_of(
+	key_set, [](const auto &k) { return !is_log_key(k); });
+      co_await remove_kv_set(t, addr, pending, all_copies);
     }
   };
   co_await remove_key_set(keys, log_root.addr);

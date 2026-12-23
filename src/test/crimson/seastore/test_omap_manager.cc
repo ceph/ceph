@@ -2435,6 +2435,126 @@ TEST_P(log_manager_large_value_test_t, empty_head_is_replaced)
   });
 }
 
+// Log entries of about one and two LogNodes, each followed by small writes. The
+// trim must bring the log back to the size of an empty one.
+TEST_P(log_manager_large_value_test_t, large_log_entries)
+{
+  run_async([this] {
+    auto root = init_root();
+    const auto empty_log = count_log_nodes();
+    const std::vector<std::string> others = {
+      "can_rollback_to", "rollback_info_trimmed_to"};
+    set(root, log_write(LOG_VAL, others));
+    const size_t max = max_val_length(root, log_key(0));
+    for (const size_t len : {max - 1, max, max + 1, 2 * max, 2 * max + 1}) {
+      SCOPED_TRACE("log entry of " + std::to_string(len) + " bytes");
+      set(root, log_write(len));
+      check(root);
+      for (int i = 0; i < 10; ++i) {
+        set(root, log_write(LOG_VAL, others));
+        set(root, log_write(LOG_VAL));
+      }
+      check(root);
+      replay_log();
+      check(root);
+    }
+    trim_log(root, 1, head - 1);
+    check(root);
+    // what is left is one log entry and the three other keys
+    EXPECT_LE(count_log_nodes(), empty_log + 1);
+    rm_keys(root, {log_key(head), log_manager::get_ow_key(),
+                   "can_rollback_to", "rollback_info_trimmed_to"});
+    EXPECT_TRUE(model.empty());
+    EXPECT_EQ(count_log_nodes(), empty_log);
+    replay_log();
+    check(root);
+  });
+}
+
+// _biginfo gets large when a PG has a long history of intervals or many
+// removed snapshots. _epoch and _info come after its last chunk.
+TEST_P(log_manager_large_value_test_t, rewrite_large_biginfo)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL));
+    const size_t max = max_val_length(root, "_biginfo");
+    for (const size_t len : {max + 1, 2 * max + 1, max + 1, size_t(100),
+                             max + 1, max, size_t(100)}) {
+      SCOPED_TRACE("_biginfo of " + std::to_string(len) + " bytes");
+      set(root, {{"_biginfo", rand_buffer(len)},
+                 {"_epoch", rand_buffer(4)},
+                 {"_info", rand_buffer(FASTINFO_VAL)}});
+      check(root);
+      replay_log();
+      check(root);
+    }
+    rm_key(root, "_biginfo");
+    EXPECT_FALSE(has_key(root, "_biginfo"));
+    check(root);
+  });
+}
+
+// When a key is removed, its older values must not take the place of the
+// removed one.
+TEST_P(log_manager_large_value_test_t, remove_key_with_old_values)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (int i = 0; i < 3; ++i) {
+      old_large_entry(root, 2);
+    }
+    rm_key(root, "can_rollback_to");
+    EXPECT_FALSE(has_key(root, "can_rollback_to"));
+    check_reads(root);
+    rm_keys(root, {"_epoch", "_fastinfo"});
+    EXPECT_FALSE(has_key(root, "_fastinfo"));
+    check_reads(root);
+    replay_log();
+    check_reads(root);
+  });
+}
+
+// More than BATCH_CREATE_SIZE keys in one call. The dup entry of several chunks
+// changes the log head, and the missing/ keys after it go into the log head.
+TEST_P(log_manager_large_value_test_t, large_dup_in_many_keys)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL));
+    replay_log();
+    kvs_t kvs;
+    const auto dup_key = "dup_" + log_key(head);
+    kvs[dup_key] = rand_buffer(max_val_length(root, dup_key) + 1);
+    for (int i = 0; i < 60; ++i) {
+      kvs[fmt::format("missing/{:02}", i)] = rand_buffer(100);
+    }
+    set(root, kvs);
+    check(root);
+    replay_log();
+    check(root);
+  });
+}
+
+// The next log entry goes over a _fastinfo at the end of the head, but not if
+// that is only the last chunk of it.
+TEST_P(log_manager_large_value_test_t, large_fastinfo)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL));
+    auto kvs = log_write(LOG_VAL);
+    const auto key = log_manager::get_ow_key();
+    kvs[key] = rand_buffer(max_val_length(root, key) + 1);
+    set(root, kvs);
+    check(root);
+    set(root, log_write(LOG_VAL));
+    check(root);
+    replay_log();
+    check(root);
+  });
+}
+
 // omap_list() on a log object keeps to the limit and the bounds it is given and
 // tells whether there is more
 TEST_P(log_manager_large_value_test_t, list_in_parts)

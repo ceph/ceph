@@ -431,16 +431,6 @@ public:
       return bl;
     }
 
-    ceph::bufferlist get_val_shallow() const {
-      auto node_key = get_node_key();
-      ceph::bufferlist bl;
-      ceph::bufferptr bptr(
-	get_node_val_ptr() + node_key.key_len,
-	node_key.val_len);
-      bl.append(bptr);
-      return bl;
-    }
-
     uint64_t get_chunk_idx() const {
       return get_node_key().chunk_idx;
     }
@@ -752,13 +742,6 @@ struct LogNode
 
   void set_init_vars();
 
-  enum class copy_t : uint8_t {
-    SHALLOW,
-    DEEP,
-  };
-  using get_value_ret = OMapManager::omap_get_value_ret;
-  get_value_ret get_value(const std::string &key, copy_t c = copy_t::DEEP);
-
   void set_dup_head_addr(laddr_t laddr);
 
   void append_remove(ceph::bufferlist bl);
@@ -890,21 +873,6 @@ struct LogNode
 
   size_t get_max_val_length(size_t ksize) {
     return (capacity() - get_entry_size(ksize, 0));
-  }
-
-  // Only valid on a non-empty node, as with has_multi_block_kv().
-  std::string_view get_first_key() const {
-    return iter_begin()->get_key_view();
-  }
-
-  bool has_multi_block_kv() const {
-    auto iter = iter_begin();
-    return (iter->get_chunk_idx() >= 1);
-  }
-
-  bool has_multi_block_kv(const std::string &key) const {
-    auto iter = iter_begin();
-    return (iter->get_chunk_idx() >= 1 && iter->get_key_view() == key);
   }
 
   void prepare_commit(Transaction &t) final {
