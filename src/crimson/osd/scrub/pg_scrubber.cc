@@ -1243,6 +1243,29 @@ void PGScrubber::release_range()
   blocked = std::nullopt;
 }
 
+eversion_t PGScrubber::version_to_await(
+  pg_shard_t target,
+  const eversion_t &version,
+  const hobject_t &start,
+  const hobject_t &end) const
+{
+  const auto &pool = pg.get_pgpool().info;
+  if (version == eversion_t{} || !pool.is_nonprimary_shard(target.shard)) {
+    return version;
+  }
+  // The local writes up to version have been applied, so their entries are
+  // in the pg log and written_shards has been filled in.
+  const auto rel_shard = pool.get_relative_shard(target.shard);
+  const auto &log = pg.peering_state.get_pg_log().get_log().log;
+  auto p = std::find_if(
+    log.crbegin(), log.crend(),
+    [&](const pg_log_entry_t &e) {
+      return !e.is_error() && e.soid >= start && e.soid < end &&
+        e.is_written_shard(rel_shard);
+    });
+  return p == log.crend() ? eversion_t{} : p->version;
+}
+
 void PGScrubber::scan_range(
   pg_shard_t target,
   eversion_t version,
@@ -1262,7 +1285,7 @@ void PGScrubber::scan_range(
       target.osd,
       crimson::make_message<MOSDRepScrub>(
 	spg_t(pg.get_pgid().pgid, target.shard),
-	version,
+	version_to_await(target, version, start, end),
 	pg.get_osdmap_epoch(),
 	pg.get_osdmap_epoch(),
 	start,
