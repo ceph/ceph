@@ -574,6 +574,9 @@ ECBackend::handle_sub_write(
     // dummy rollforward transaction doesn't get at_version
     // (and doesn't advance it)
     pg.op_applied(op.at_version);
+    // log_operation() has already moved last_complete past this write, so
+    // without this a scrub would scan the object before the write commits.
+    this->pg.scrubber.on_rep_op_submitted(op.at_version);
   }
   DEBUGDPP("line={}", dpp, __LINE__);
   return crimson::os::with_store_do_transaction(
