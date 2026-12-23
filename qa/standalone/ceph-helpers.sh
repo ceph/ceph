@@ -1658,6 +1658,54 @@ function test_objectstore_tool() {
     teardown $dir || return 1
 }
 
+##
+# Kill ceph-objectstore-tool while it removes the PG **pgid** from the
+# BlueStore of the OSD **id**, so that only some of the objects are gone. The
+# OSD must not be running. The PG must have thousands of objects, or the tool
+# is done before it can be killed.
+#
+# @param dir path name of the environment
+# @param id the OSD id
+# @param pgid the PG, with the shard if it has one
+# @return 0 on success, 1 on error
+#
+function interrupt_pg_removal() {
+    local dir=$1
+    local id=$2
+    local pgid=$3
+    local -a tool=(ceph-objectstore-tool --type bluestore
+        --data-path $dir/$id --pgid $pgid)
+
+    local before=$("${tool[@]}" --op list | wc -l)
+    local try
+    for ((try = 0; try < 20; try++)); do
+        # each object in a transaction of its own
+        "${tool[@]}" --op remove --force --osd_target_transaction_size=1 \
+            > $dir/remove.out 2>&1 &
+        local pid=$!
+        local i
+        for ((i = 0; i < 600; i++)); do
+            grep -q "removing $pgid" $dir/remove.out && break
+            # it failed
+            kill -0 $pid 2> /dev/null || break
+            sleep 0.1
+        done
+        sleep 0.1
+        kill -KILL $pid
+        wait $pid
+        local after=$("${tool[@]}" --op list | wc -l)
+        echo "$pgid had $before objects, and has $after"
+        if [ $after = 0 ]; then
+            echo "the tool was done before it was killed"
+            return 1
+        fi
+        [ $after -lt $before ] && return 0
+        # the first transactions were not on disk yet
+    done
+    cat $dir/remove.out
+    return 1
+}
+
 #######################################################################
 
 ##

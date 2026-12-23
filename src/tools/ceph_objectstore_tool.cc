@@ -568,12 +568,20 @@ int initiate_new_remove_pg(ObjectStore *store, spg_t r_pgid)
   cout << " marking collection for removal" << std::endl;
   if (dry_run)
     return 0;
+  ObjectStore::CollectionHandle ch = store->open_collection(coll_t(r_pgid));
+  if (!store->exists(ch, r_pgid.make_pgmeta_oid())) {
+    // An older version was interrupted when it removed the PG: there is
+    // nothing to mark, and nothing to read.
+    cout << "removing " << r_pgid << ", which has no metadata" << std::endl;
+    OSD::recursive_remove_collection(g_ceph_context, store, r_pgid,
+				     coll_t(r_pgid));
+    return 0;
+  }
   ObjectStore::Transaction rmt;
   int r = mark_pg_for_removal(store, r_pgid, &rmt);
   if (r < 0) {
     return r;
   }
-  ObjectStore::CollectionHandle ch = store->open_collection(coll_t(r_pgid));
   store->queue_transaction(ch, std::move(rmt));
   finish_remove_pgs(store);
   return r;
