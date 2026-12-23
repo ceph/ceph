@@ -16,7 +16,8 @@
 #   EC_OPT     0 to leave allow_ec_optimizations off on a single-zone EC pool
 #   OSD        number of OSDs (default 8)
 #   POOL       pool name (default chaos)
-#   CRIMSON    1 to run crimson-osd with SeaStore instead of classic ceph-osd/BlueStore
+#   CRIMSON    1 to run crimson-osd instead of classic ceph-osd
+#   CRIMSON_STORE  seastore (default) or bluestore, for crimson-osd
 #   CRIMSON_SMP  Seastar reactor cores per crimson-osd (default 1)
 #   CRIMSON_MEM  Seastar memory limit per crimson-osd (default 2G)
 #   SEASTORE_DEV_SIZE  SeaStore device size per OSD (default 4G)
@@ -28,7 +29,7 @@
 set -ex
 . "$(dirname "$0")/env.sh"
 POOL_TYPE=${POOL_TYPE:-erasure} ZONES=${ZONES:-1} POOL=${POOL:-chaos} OSD=${OSD:-8} \
-CRIMSON=${CRIMSON:-0} CRIMSON_SMP=${CRIMSON_SMP:-1} CRIMSON_MEM=${CRIMSON_MEM:-2G} \
+CRIMSON=${CRIMSON:-0} CRIMSON_STORE=${CRIMSON_STORE:-seastore} CRIMSON_SMP=${CRIMSON_SMP:-1} CRIMSON_MEM=${CRIMSON_MEM:-2G} \
 SEASTORE_DEV_SIZE=${SEASTORE_DEV_SIZE:-4G} SEASTORE_CBJ_SIZE=${SEASTORE_CBJ_SIZE:-512M} \
 PG_LOG_DEBUG=${PG_LOG_DEBUG:-0}
 case $POOL_TYPE in erasure|replicated) ;; *) echo "bad POOL_TYPE $POOL_TYPE"; exit 1 ;; esac
@@ -40,14 +41,18 @@ if [ "$CRIMSON" = 1 ]; then
     [ "${LOG_LEVELS:-default}" = high ] && vstart_dbg="-d"
     extra_opts=()
     [ "$PG_LOG_DEBUG" = 1 ] && extra_opts+=(-o 'osd_debug_verify_pg_log_keys=true')
+    case $CRIMSON_STORE in
+        seastore) extra_opts+=(--seastore-device-size "$SEASTORE_DEV_SIZE"
+                               -o "seastore_cbjournal_size=$SEASTORE_CBJ_SIZE"
+                               -o 'seastore_cachepin_size_pershard=512M') ;;
+        bluestore) extra_opts+=(-o 'bluestore_block_size=4294967296') ;;
+        *) die "CRIMSON_STORE must be seastore or bluestore" ;;
+    esac
     env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=${CEPH_PORT:-30000} \
         MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n $vstart_dbg --without-dashboard \
-        --crimson --seastore --no-restart --redirect-output \
+        --crimson --$CRIMSON_STORE --no-restart --redirect-output \
         --crimson-smp "$CRIMSON_SMP" \
-        --seastore-device-size "$SEASTORE_DEV_SIZE" \
-        -o "seastore_cbjournal_size=$SEASTORE_CBJ_SIZE" \
         -o "crimson_memory=$CRIMSON_MEM" \
-        -o 'seastore_cachepin_size_pershard=512M' \
         -o 'osd_pool_default_pg_autoscale_mode=off' \
         -o 'osd_pool_default_crimson=true' \
         -o 'mon_debug_no_require_bluestore_for_ec_overwrites=true' \

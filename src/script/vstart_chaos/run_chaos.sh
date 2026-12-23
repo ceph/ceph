@@ -26,8 +26,10 @@
 #   -n NAME   run name (default chaos-<date>-s<seed>)
 #   -p TYPE   pool type: erasure (default, or replicated with --crimson) or replicated
 #   -C, --crimson
-#             use crimson-osd with SeaStore instead of classic ceph-osd/BlueStore
+#             use crimson-osd instead of classic ceph-osd
 #             (defaults pool type to replicated unless -p is given)
+#   --crimson-store STORE
+#             seastore (default) or bluestore
 #   --crimson-smp N
 #             number of Seastar reactor cores per crimson-osd (default 1)
 #   --crimson-memory SIZE
@@ -71,7 +73,7 @@ SNAP=
 BUILD_DIR='' SEED='' LIMIT=36000 CYCLES=0 NAME='' STOP=0 YES=0 POOL_TYPE_SET=0
 export POOL=chaos POOL_TYPE=erasure ZONES=1 K=2 M=1 REPLICAS='' EC_OPT=1 GLOBAL_STRETCH=0 \
        LOG_LEVELS=default DEBUG_LEVELS='' \
-       CRIMSON=${CRIMSON:-0} CRIMSON_SMP=${CRIMSON_SMP:-1} CRIMSON_MEM=${CRIMSON_MEM:-2G} \
+       CRIMSON=${CRIMSON:-0} CRIMSON_STORE=${CRIMSON_STORE:-seastore} CRIMSON_SMP=${CRIMSON_SMP:-1} CRIMSON_MEM=${CRIMSON_MEM:-2G} \
        OSD=${OSD:-8} PG_LOG_DEBUG=${PG_LOG_DEBUG:-0}
 
 # Pre-parse long options (preserving -- and everything after it for chaos.py)
@@ -80,6 +82,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --) SHORT_ARGS+=("$@"); break ;;
         --crimson) CRIMSON=1; shift ;;
+        --crimson-store) CRIMSON_STORE=${2:?--crimson-store requires an argument}; shift 2 ;;
+        --crimson-store=*) CRIMSON_STORE=${1#*=}; shift ;;
         --crimson-smp) CRIMSON_SMP=${2:?--crimson-smp requires an argument}; shift 2 ;;
         --crimson-smp=*) CRIMSON_SMP=${1#*=}; shift ;;
         --crimson-memory) CRIMSON_MEM=${2:?--crimson-memory requires an argument}; shift 2 ;;
@@ -141,6 +145,7 @@ stop_cluster() {
 # --- 0. preflight
 case $POOL_TYPE in erasure|replicated) ;; *) echo "-p must be erasure or replicated"; exit 2 ;; esac
 case $ZONES in 1|2) ;; *) echo "-z must be 1 or 2"; exit 2 ;; esac
+case $CRIMSON_STORE in seastore|bluestore) ;; *) echo "--crimson-store must be seastore or bluestore"; exit 2 ;; esac
 case $LOG_LEVELS in low|default|high) ;; *) echo "-l must be low, default or high"; exit 2 ;; esac
 for kv in ${DEBUG_LEVELS//,/ }; do
     [[ $kv =~ ^((osd|mon|mgr):)?[a-z0-9_]+=[0-9]+(/[0-9]+)?$ ]] ||
@@ -169,7 +174,7 @@ else
 fi
 CONFIG="$CONFIG zones=$ZONES"
 [ -n "$GLOBAL" ] && CONFIG="$CONFIG global-stretch"
-[ "$CRIMSON" = 1 ] && CONFIG="$CONFIG crimson(smp=$CRIMSON_SMP,mem=$CRIMSON_MEM)"
+[ "$CRIMSON" = 1 ] && CONFIG="$CONFIG crimson($CRIMSON_STORE,smp=$CRIMSON_SMP,mem=$CRIMSON_MEM)"
 [ "$PG_LOG_DEBUG" = 1 ] && CONFIG="$CONFIG pg-log-debug"
 CONFIG="$CONFIG osds=$OSD logs=$LOG_LEVELS${DEBUG_LEVELS:+ debug=$DEBUG_LEVELS}"
 if pgrep -f '^python3 [c]haos.py' >/dev/null; then
