@@ -2226,20 +2226,9 @@ int PeerReplayer::propagate_deleted_entries(const std::string &dir_root,
         continue;
       }
 
-      struct ceph_statx pstx;
+      // only the type of the (prev) entry is needed and the dirent has it
+      mode_t ptype = DTTOIF(dire[i].d_type);
       auto dpath = entry_path(epath, d_name);
-      r = ceph_statxat(fh.p_mnt, fh.p_fd, dpath.c_str(), &pstx,
-                       CEPH_STATX_MODE, AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW);
-      if (r < 0) {
-        derr << ": failed to stat (prev) directory=" << dpath << ": "
-             << cpp_strerror(r) << dendl;
-        // flip errno to signal that we got an err (possible the
-        // snapshot getting deleted in midst).
-        if (r == -ENOENT) {
-          r = -EINVAL;
-        }
-        return r;
-      }
 
       struct ceph_statx cstx;
       r = ceph_statxat(m_local_mount, fh.c_fd, dpath.c_str(), &cstx,
@@ -2254,7 +2243,7 @@ int PeerReplayer::propagate_deleted_entries(const std::string &dir_root,
       if (r == 0) {
         // directory entry present in both snapshots -- check inode
         // type
-        if ((pstx.stx_mode & S_IFMT) == (cstx.stx_mode & S_IFMT)) {
+        if (ptype == (cstx.stx_mode & S_IFMT)) {
           dout(5) << ": mode matches for entry=" << d_name << dendl;
           purge_remote = false;
         } else {
@@ -2266,7 +2255,7 @@ int PeerReplayer::propagate_deleted_entries(const std::string &dir_root,
 
       if (purge_remote) {
         dout(5) << ": purging remote entry=" << dpath << dendl;
-        if (S_ISDIR(pstx.stx_mode)) {
+        if (S_ISDIR(ptype)) {
           r = cleanup_remote_dir(dir_root, dpath, fh);
         } else {
           r = ceph_unlinkat(m_remote_mount, fh.r_fd_dir_root, dpath.c_str(), 0);
