@@ -175,6 +175,8 @@ public:
   auto get_instance_handle() { return instance_handle; }
   auto get_instance_handle() const { return instance_handle; }
 
+  /// The snap that this request reads, or those that it rolls back to. If it
+  /// writes, it is the latter: every OSD that gets the write needs the clone.
   std::set<snapid_t> snaps_need_to_recover() {
     std::set<snapid_t> ret;
     auto target = m->get_hobj();

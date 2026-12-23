@@ -1082,16 +1082,28 @@ void PG::drop_purged_snaps(const OSDMap &osdmap)
            *this, it->second, peering_state.get_info().purged_snaps);
 }
 
-bool PG::waits_for_recovery(const hobject_t& soid) const
+bool PG::waits_for_recovery(const hobject_t& soid, bool also_async) const
 {
-  return is_unreadable_object(soid) ||
-    (is_degraded_or_backfilling_object(soid) &&
-     peering_state.get_missing_loc().needs_recovery(soid));
+  if (is_unreadable_object(soid)) {
+    return true;
+  }
+  // missing_loc does not have an object that only backfill recovers
+  if (!peering_state.get_missing_loc().needs_recovery(soid)) {
+    return false;
+  }
+  return is_degraded_or_backfilling_object(soid) ||
+    (also_async &&
+     std::ranges::any_of(
+       peering_state.get_async_recovery_targets(),
+       [this, &soid](const auto& peer) {
+	 return is_missing_on_peer(peer, soid);
+       }));
 }
 
 PG::interruptible_future<bool> PG::do_recover_missing(
   const hobject_t& soid,
-  const osd_reqid_t& reqid)
+  const osd_reqid_t& reqid,
+  bool also_async)
 {
   LOG_PREFIX(PG::do_recover_missing);
   DEBUGDPP(
@@ -1104,7 +1116,7 @@ PG::interruptible_future<bool> PG::do_recover_missing(
   // it can also fail or be cancelled. So look at the object again after each
   // wait.
   while (true) {
-    if (!waits_for_recovery(soid)) {
+    if (!waits_for_recovery(soid, also_async)) {
       DEBUGDPP(
 	"reqid {} nothing to recover {}",
 	*this, reqid, soid);
