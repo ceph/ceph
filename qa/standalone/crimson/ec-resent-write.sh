@@ -255,7 +255,7 @@ function resent_write_test() {
     fi
     make_file $dir/old
     make_file $dir/new
-    rados -p $POOL put obj $dir/old || return 1
+    timeout 120 rados -p $POOL put obj $dir/old || return 1
     local -a acting=($(get_osds $POOL obj))
     local primary=${acting[0]}
     local frozen=${acting[1]}
@@ -306,7 +306,7 @@ function lost_write_test() {
     # the parity: the PG takes the log of the shard that has the least
     local frozen=${acting[2]}
     # not $name: every request for that must be one of the client below
-    rados -p $POOL put other $dir/new || return 1
+    timeout 120 rados -p $POOL put other $dir/new || return 1
     wait_for_clean || return 1
 
     kill -STOP $(cat $dir/osd.$frozen.pid) || return 1
