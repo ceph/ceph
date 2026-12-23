@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
 #include <limits>
 #include <random>
 
@@ -913,7 +914,8 @@ struct transaction_manager_test_t :
     with_trans_intr(*t, [&](auto& trans) {
       return tm->demote_region(
 	trans,
-	addr.get_object_prefix(),
+	// the root meta block has the same prefix as the first object
+	std::max(addr.get_object_prefix(), get_laddr_hint(0)),
 	std::numeric_limits<std::size_t>::max(),
 	demote_kind_t::ANY
       ).si_then([this, &trans, &ret](auto res) {
