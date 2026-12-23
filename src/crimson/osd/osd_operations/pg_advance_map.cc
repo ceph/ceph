@@ -191,11 +191,19 @@ seastar::future<> PGAdvanceMap::split_pg(
   auto pg_epoch = next_map->get_epoch();
   DEBUG("{}: epoch: {}", *this, pg_epoch);
 
+  // The children's snap mapper objects start out in our collection, and move
+  // to the children's with all the other objects. Create all of them now: our
+  // collection no longer takes objects of any child once the first is split.
+  for (const auto &child_pgid : split_children) {
+    rctx.transaction.touch(
+      pg->get_collection_ref()->get_cid(), child_pgid.make_snapmapper_oid());
+  }
   // What handle_advance_map() left in rctx, such as the removal of temporary
   // objects, is still about the whole PG. It does not include the new epoch,
   // so a crash from here on repeats the split.
   co_await shard_services.dispatch_context_transaction(
     pg->get_collection_ref(), rctx, pg->get_store_index());
+  co_await pg->split_snap_mapper(split_children);
 
   unsigned new_pg_num = next_map->get_pg_num(pg->get_pgid().pool());
   pg->update_snap_mapper_bits(pg->get_pgid().get_split_bits(new_pg_num));
@@ -243,8 +251,6 @@ seastar::future<Ref<PG>> PGAdvanceMap::handle_split_pg_creation(
                            &child_pg->get_pgpool().info, child_rctx.transaction);
   DEBUG(" {} split collection done", child_pg->get_pgid());
   pg->split_into(child_pg->get_pgid().pgid, child_pg, split_bits);
-  auto child_coll_ref = child_pg->get_collection_ref();
-  child_rctx.transaction.touch(child_coll_ref->get_cid(), child_pg->get_pgid().make_snapmapper_oid());
   child_pg->finish_split_stats(stats, child_rctx.transaction);
 
   // We must create a new Trigger instance for each pg.

@@ -652,6 +652,13 @@ public:
       unsigned split_bits,
       const pg_merge_meta_t& last_pg_merge_meta);
 
+  /// Moves the snap mapper keys of the clones that belong to a child from
+  /// this PG's snap mapper object to the child's. Call it when the PG has
+  /// the osdmap with the split, but still has all objects in its collection,
+  /// and so also the (existing) snap mapper objects of the children.
+  /// It can be repeated if it did not complete.
+  seastar::future<> split_snap_mapper(const std::set<spg_t> &children);
+
   void clear_ready_to_merge() final {
     LOG_PREFIX(PG::clear_ready_to_merge);
     SUBDEBUGDPP(osd, "", *this);
@@ -1202,11 +1209,21 @@ public:
   /// the snaps that were purged (according to 'purged'), but still have
   /// clones mapped to them in this PG's snap-mapper. Sorted and unique.
   /// Mappings of clones that are not in this PG (left behind by a PG
-  /// split) are ignored.
+  /// split of an earlier version) are ignored.
   seastar::future<std::vector<snapid_t>> find_purged_strays(
     const ceph::osd::purged_snaps::index_t& purged);
 
 private:
+  using snap_mapper_entries_t = std::map<std::string, ceph::bufferlist>;
+  /// Reads a snap mapper object, which may be the one of another PG, in
+  /// chunks. 'f' is called with each chunk, and adds to the transaction what
+  /// is to be changed in this PG's collection. The transaction is committed
+  /// before the next chunk is read.
+  seastar::future<> rewrite_snap_mapper(
+    crimson::os::BackendStore store,
+    crimson::os::CollectionRef coll,
+    ghobject_t oid,
+    std::function<void(snap_mapper_entries_t&, ceph::os::Transaction&)> f);
   interruptible_future<> repair_object(
     const hobject_t& oid,
     eversion_t& v);

@@ -352,7 +352,8 @@ private:
    * key, the prefix follows the pool and the snap (see
    * ceph::osd::purged_snaps::mapping_key_object()).
    * Crimson keeps a snap-mapper object per PG, and that object may hold
-   * keys of objects that are no longer in the PG (following a PG split).
+   * keys of objects that are no longer in the PG (following a PG split by an
+   * earlier version).
    */
   const std::set<std::string>& get_object_prefixes() const {
     return prefixes;
