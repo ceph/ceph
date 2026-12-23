@@ -186,7 +186,7 @@ struct FixedKVInternalNode
   }
 
   void prepare_commit(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src())) {
+    if (!should_use_no_conflict_publish(t)) {
       parent_node_t::prepare_commit();
     }
   }
@@ -249,7 +249,7 @@ struct FixedKVInternalNode
   }
 
   void on_replace_prior(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src())) {
+    if (!should_use_no_conflict_publish(t)) {
       this->parent_node_t::on_replace_prior();
       if (this->is_btree_root()) {
         this->root_node_t::on_replace_prior();
@@ -683,7 +683,7 @@ struct FixedKVLeafNode
 
   virtual void do_prepare_commit() = 0;
   void prepare_commit(Transaction &t) final {
-    if (!is_rewrite_transaction(t.get_src())) {
+    if (!should_use_no_conflict_publish(t)) {
       do_prepare_commit();
     }
     modifications = 0;
@@ -692,7 +692,7 @@ struct FixedKVLeafNode
   virtual void do_on_replace_prior() = 0;
   void on_replace_prior(Transaction &t) final {
     ceph_assert(!this->is_rewrite());
-    if (!is_rewrite_transaction(t.get_src())) {
+    if (!should_use_no_conflict_publish(t)) {
       do_on_replace_prior();
       if (this->is_btree_root()) {
         this->root_node_t::on_replace_prior();

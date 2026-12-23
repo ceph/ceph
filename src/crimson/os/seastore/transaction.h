@@ -1140,7 +1140,17 @@ inline TransactionRef make_test_transaction() {
  *  To be expanded to:
  *  - user (txn_manager) transactions that mutate LBA nodes
  *  - Onode/Omap nodes
+ *
+ * Without ext_type, for the hooks of the extents: whether the prior extents
+ * of all types but ROOT stay in the cache, with their parents and children.
+ * If not, the new extents must take over these links.
  */
+constexpr bool should_use_no_conflict_publish(const Transaction &t) {
+  // TODO: Extend this as support grows (e.g. Onode/OMAP nodes).
+  //       is_user_transaction(txn_type) && is_lba_node(ext_type)
+
+  return !t.force_rewrite_conflict && is_rewrite_transaction(t.get_src());
+}
 constexpr bool should_use_no_conflict_publish(const Transaction &t,
                                               extent_types_t ext_type) {
   // keep classic handling for ROOT
@@ -1148,10 +1158,7 @@ constexpr bool should_use_no_conflict_publish(const Transaction &t,
     return false;
   }
 
-  // TODO: Extend this as support grows (e.g. Onode/OMAP nodes).
-  //       is_user_transaction(txn_type) && is_lba_node(ext_type)
-
-  return !t.force_rewrite_conflict && is_rewrite_transaction(t.get_src());
+  return should_use_no_conflict_publish(t);
 }
 
 }
