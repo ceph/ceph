@@ -548,6 +548,79 @@ rot1 osd.${acting[1]} read_error"
     no_osd_crashed $dir || return 1
 }
 
+# damage_unnoticed <dir> <osd>: damage its copies of the objects otherattr and
+# otherdata so that they have no error of their own, but differ from the other
+# copies
+function damage_unnoticed() {
+    local dir=$1
+    local id=$2
+    stop_osd $dir $id || return 1
+    echo -n red > $dir/red
+    store_tool $dir $id otherattr set-attr _colour $dir/red || return 1
+    make_file $dir/wrong 64
+    store_tool $dir $id otherdata set-bytes $dir/wrong || return 1
+    start_osd $id || return 1
+    wait_for_clean || return 1
+}
+
+function put_unnoticed() {
+    local dir=$1
+    put_objects $dir kept otherattr otherdata || return 1
+    timeout 60 rados -p $POOL setxattr otherattr colour blue || return 1
+    # writing a part of the object clears the digest in the object info
+    make_file $dir/part 1
+    timeout 60 rados -p $POOL put otherdata $dir/part --offset 4096 || return 1
+    dd if=$dir/part of=$dir/otherdata.data bs=1024 seek=4 conv=notrunc \
+        2>/dev/null || return 1
+}
+
+# is_repaired <dir> <osd>: its copies are as those that put_unnoticed() made
+function is_repaired() {
+    local dir=$1
+    local id=$2
+    local result=0
+    stop_osd $dir $id || return 1
+    store_tool $dir $id otherattr get-attr _colour > $dir/colour || return 1
+    if [ "$(cat $dir/colour)" != blue ]; then
+        echo "WRONG otherattr on osd.$id: colour is $(cat $dir/colour)"
+        result=1
+    fi
+    store_tool $dir $id otherdata get-bytes $dir/bytes || return 1
+    if ! cmp $dir/otherdata.data $dir/bytes; then
+        echo "WRONG otherdata on osd.$id: not the right data"
+        result=1
+    fi
+    start_osd $id || return 1
+    wait_for_clean || return 1
+    return $result
+}
+
+# Copies differ, but none has an error that shows that it is wrong. As in
+# classic, a repair makes them the same as the authoritative one.
+function TEST_repair_of_copies_that_differ() {
+    local dir=$1
+
+    local SIZE=3
+    setup_cluster $dir || return 1
+    put_unnoticed $dir || return 1
+    local -a acting=($(get_osds $POOL obj))
+    damage_unnoticed $dir ${acting[1]} || return 1
+
+    pg_deep_scrub $PG || return 1
+    wait_for_pg_state inconsistent || return 1
+    repair $PG || return 1
+    wait_for_clean || return 1
+    is_repaired $dir ${acting[1]} || return 1
+    check_objects $dir || return 1
+
+    pg_deep_scrub $PG || return 1
+    if [[ "$(pg_state)" == *inconsistent* ]]; then
+        echo "WRONG $PG: it is still inconsistent"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+}
+
 # wait_for_backfillfull <0 or 1>: until the osdmap has all or none of $OSDS
 # as too full for a backfill
 function wait_for_backfillfull() {

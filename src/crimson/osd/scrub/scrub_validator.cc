@@ -390,8 +390,8 @@ struct object_evaluation_t {
   bool auth_omap_digest_present{false};
   uint32_t auth_omap_digest{0};
 
-  // fix_digest path: set when in repair mode, all replicas agree on
-  // the actual data digest, but the OI's recorded data_digest differs.
+  // fix_digest path: set when in repair mode, all replicas have the same
+  // object, but the OI's recorded data_digest differs.
   // The OI is fixed in-place via missing_digest (no object push needed),
   // and the object is not counted as inconsistent.
   // Matches classic ScrubBackend::m_current_obj.fix_digest.
@@ -670,9 +670,17 @@ object_evaluation_t evaluate_object(
     }
 
     // Compare all other shards against the authoritative one.
-    // Track digest_match: true iff all shards agree on the actual data digest
-    // (no DATA_DIGEST_MISMATCH in any cross-shard comparison).
-    // Matches classic auth_selection_t::digest_match (scrub_backend.cc).
+    // Track digest_match: true iff every other shard was compared and has the
+    // same object, so that only the recorded digest can be wrong.  This is
+    // stricter than classic auth_selection_t::digest_match (scrub_backend.cc):
+    // - A shard without data to compare (it misses the object, or can not read
+    //   it) does not agree.  If it is the only other one, nothing tells whether
+    //   the data or the recorded digest is wrong.
+    // - Nor does one with the same data, but with other attributes or another
+    //   omap.  The authoritative one may be the bad one then, and it would be
+    //   the only one without an error once its digest is fixed.
+    // The object info may differ: the new digest is written with the whole
+    // info, to all shards.
     bool digest_match = true;
     std::for_each(
       shards.begin(), shards.end(),
@@ -685,7 +693,8 @@ object_evaluation_t evaluate_object(
           if (err.errors) {
             ret.mismatches.emplace(cand_eval.source, err);
           }
-          if (err.errors & librados::obj_err_t::DATA_DIGEST_MISMATCH) {
+          if (!cand_eval.shard_info.data_digest_present ||
+              (err.errors & ~librados::obj_err_t::OBJECT_INFO_INCONSISTENCY)) {
             digest_match = false;
           }
         }
@@ -700,7 +709,7 @@ object_evaluation_t evaluate_object(
 
     // Classic fix_digest path (scrub_backend.cc lines 1318-1331):
     // In repair mode, for a replicated pool with >1 shard, when all shards
-    // agree on the actual data (digest_match=true) but the OI's recorded
+    // have the same actual data (digest_match=true) but the OI's recorded
     // data_digest differs (DATA_DIGEST_MISMATCH_INFO on auth shard only,
     // no other errors), fix the OI digest in-place via missing_digest rather
     // than doing a full object push.  Clear the error from the auth shard so
@@ -752,6 +761,8 @@ object_evaluation_t evaluate_object(
 
   // In single-copy pools (maps.size() == 1), single-shard errors should be
   // reported as snapset errors, not object errors, matching classic OSD behavior.
+  // No snapset error says that the data or the omap is damaged, so an object
+  // with such an error (a deep one) is reported in these pools as well.
   // For replicated pools, snapset-only shard state should still surface as an
   // object inconsistency entry so list-inconsistent-obj reports it.
   bool is_single_copy = (maps.size() == 1);
@@ -777,6 +788,9 @@ object_evaluation_t evaluate_object(
         static_cast<uint64_t>(librados::err_t::SNAPSET_CORRUPTED);
       return (shard_errors & ~snapset_mask) != 0;
     });
+  bool has_deep_shard_errors = std::any_of(
+    shards.begin(), shards.end(),
+    [](const auto &cand) { return cand.shard_info.has_deep_errors(); });
   bool should_promote_snapset_only_error =
     !is_single_copy && has_snapset_shard_errors && !has_selected_auth &&
     !has_reportable_shard_errors;
@@ -802,6 +816,7 @@ object_evaluation_t evaluate_object(
   if (has_comparison_errors ||
       should_promote_snapset_only_error ||
       (has_reportable_shard_errors && !is_single_copy) ||
+      has_deep_shard_errors ||
       has_replica_snapset_shard_errors) {
     for (auto &eval : shards) {
       iow.shards.emplace(
@@ -1219,6 +1234,105 @@ void add_object_to_stats(
       eval.omap_bytes > policy.omap_bytes_limit) {
     out->num_large_omap_objects++;
   }
+}
+
+namespace {
+
+pg_shard_t to_pg_shard(const librados::osd_shard_t &shard)
+{
+  return pg_shard_t(shard.osd, shard_id_t(shard.shard));
+}
+
+std::optional<eversion_t> get_version(const librados::shard_info_t &info)
+{
+  const auto it = info.attrs.find(OI_ATTR);
+  if (it == info.attrs.end()) {
+    return std::nullopt;
+  }
+  try {
+    object_info_t oi;
+    auto p = it->second.cbegin();
+    decode(oi, p);
+    return oi.version;
+  } catch (const ceph::buffer::error&) {
+    return std::nullopt;
+  }
+}
+
+/// whether compare_candidate_to_authoritative() finds no difference between
+/// these shards of an object in a replicated pool
+bool is_same_copy(
+  const librados::shard_info_t &lhs, const librados::shard_info_t &rhs)
+{
+  const auto get_attrs = [](const librados::shard_info_t &info) {
+    auto attrs = info.attrs;
+    attrs.erase("omap_header");  // internal to SeaStore
+    return attrs;
+  };
+  return lhs.size == rhs.size &&
+    lhs.data_digest == rhs.data_digest &&
+    lhs.omap_digest == rhs.omap_digest &&
+    get_attrs(lhs) == get_attrs(rhs);
+}
+
+} // anonymous namespace
+
+std::optional<object_repair_t> get_replicated_repair(
+  const inconsistent_obj_wrapper &object)
+{
+  const auto &shards = object.shards;
+  // the authoritative copy, then the newest, then the one that most shards have
+  const auto rank = [&shards](const librados::shard_info_t &info) {
+    const auto num_same = std::count_if(
+      shards.begin(), shards.end(),
+      [&info](const auto &other) {
+        return !other.second.has_errors() && is_same_copy(info, other.second);
+      });
+    return std::make_tuple(info.selected_oi, get_version(info), num_same);
+  };
+
+  auto source = shards.end();
+  for (auto it = shards.begin(); it != shards.end(); ++it) {
+    if (!it->second.has_errors() &&
+        (source == shards.end() || rank(it->second) > rank(source->second))) {
+      source = it;
+    }
+  }
+  if (source == shards.end()) {
+    return std::nullopt;
+  }
+
+  object_repair_t ret;
+  ret.source = to_pg_shard(source->first);
+  const auto version = get_version(source->second);
+  size_t num_same = 0;
+  size_t num_conflicts = 0;
+  for (const auto &[shard, info] : shards) {
+    if (info.has_errors()) {
+      ret.bad_shards.insert(to_pg_shard(shard));
+    } else if (is_same_copy(info, source->second)) {
+      ++num_same;
+    } else {
+      ret.bad_shards.insert(to_pg_shard(shard));
+      // one of an earlier version just missed a write
+      num_conflicts += (get_version(info) == version);
+    }
+  }
+  ret.is_certain =
+    num_conflicts < num_same && !has_later_version(object, ret.source);
+  return ret;
+}
+
+bool has_later_version(
+  const inconsistent_obj_wrapper &object, const pg_shard_t &source)
+{
+  const auto version = get_version(object.shards.at(
+    librados::osd_shard_t{source.osd, static_cast<int8_t>(source.shard)}));
+  return std::any_of(
+    object.shards.begin(), object.shards.end(),
+    [&version](const auto &shard) {
+      return get_version(shard.second) > version;
+    });
 }
 
 chunk_result_t validate_chunk(

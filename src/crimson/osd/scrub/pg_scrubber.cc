@@ -2201,10 +2201,37 @@ int PGScrubber::scrub_process_inconsistent(
       }
     }
 
-    if (auth_shard_info) {
+    if (!pool.is_erasure()) {
+      // Every shard has a copy of the whole object, so any of them can be the
+      // source, and one that differs from it is as bad as one with an error.
+      auto repair = get_replicated_repair(obj_error);
+      if (!repair) {
+        auto msg = fmt::format(
+          "{} {} : can not repair, every copy has an error",
+          pg.get_pgid(), oid);
+        ERRORDPP("{}", pg, msg);
+        pg.get_clog_error() << msg;
+        continue;
+      }
+      if (!repair->is_certain &&
+          m_active_target->urgency() != urgency_t::must_repair) {
+        auto msg = fmt::format(
+          "{} {} : not repaired automatically, as it is not known which copy "
+          "is right. 'ceph pg repair' would take that of osd.{}",
+          pg.get_pgid(), oid, repair->source.osd);
+        ERRORDPP("{}", pg, msg);
+        pg.get_clog_error() << msg;
+        continue;
+      }
+      auth_shard = repair->source;
+      auth_shard_info = &obj_error.shards.at(
+        librados::osd_shard_t{
+          auth_shard.osd, static_cast<int8_t>(auth_shard.shard)});
+      bad_shards = std::move(repair->bad_shards);
+    } else if (auth_shard_info) {
       if (auth_shard_info->has_errors() && clean_shard_info) {
-        // The selected auth shard itself has errors (e.g. OMAP_DIGEST_MISMATCH_INFO
-        // set after auth selection because the primary's omap differs from its OI).
+        // The selected auth shard itself has errors that were set after auth
+        // selection (its data differs from that in another zone).
         // It cannot repair itself by copying from itself — use a clean shard as the
         // actual repair source, and also mark the auth shard as bad so recovery
         // overwrites it from the clean copy.
@@ -2274,15 +2301,19 @@ int PGScrubber::scrub_process_inconsistent(
       }
       // Count as the validator counts the errors: one for each shard that has
       // errors, and one for the object if any shards differ from the
-      // authoritative copy.
+      // authoritative copy.  That one is fixed as well once all copies of an
+      // object in a replicated pool are the same.
       fixed_count += std::ranges::count_if(
         bad_shards, [&shards_with_errors](const auto& shard) {
           return shards_with_errors.contains(shard);
         });
-      if (std::ranges::any_of(
-            bad_shards, [&stale_shards](const auto& shard) {
-              return stale_shards.contains(shard);
-            })) {
+      const bool fixes_mismatch = pool.is_erasure() ?
+        std::ranges::any_of(
+          bad_shards, [&stale_shards](const auto& shard) {
+            return stale_shards.contains(shard);
+          }) :
+        (obj_error.errors & ~librados::obj_err_t::SIZE_TOO_LARGE) != 0;
+      if (fixes_mismatch) {
         ++fixed_count;
       }
     }

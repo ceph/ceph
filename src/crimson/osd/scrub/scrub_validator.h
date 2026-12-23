@@ -3,8 +3,10 @@
 
 #pragma once
 
-#include <string>
 #include <map>
+#include <optional>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "common/config_proxy.h"
@@ -165,6 +167,32 @@ chunk_result_t validate_chunk(
   DoutPrefixProvider &dpp,
   const chunk_validation_policy_t &policy,
   const scrub_map_set_t &in);
+
+/// how to repair an object
+struct object_repair_t {
+  pg_shard_t source;               ///< has the copy that is taken as good
+  std::set<pg_shard_t> bad_shards; ///< have to get that copy
+  /// Whether the source has the right copy for sure. If not, a repair can
+  /// destroy the right one, so only an operator should ask for it.
+  bool is_certain{true};
+};
+
+/**
+ * get_replicated_repair
+ *
+ * How to repair this object of a replicated pool.  As in classic, a copy is
+ * bad if it has an error of its own, and also if it merely differs from the
+ * good one.  The good one is the authoritative copy, or else another copy
+ * without an error.  Nothing if every copy has an error: then no copy may be
+ * overwritten, as it is not known which one is the best.
+ */
+std::optional<object_repair_t> get_replicated_repair(
+  const inconsistent_obj_wrapper &object);
+
+/// Whether a shard has a later version of the object than source. Then only
+/// damaged shards have the last write, and a repair from source undoes it.
+bool has_later_version(
+  const inconsistent_obj_wrapper &object, const pg_shard_t &source);
 
 /**
  * iterate_scrub_checked_stats
