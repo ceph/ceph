@@ -2148,6 +2148,7 @@ int PGScrubber::scrub_process_inconsistent(
       }
     }
     std::set<pg_shard_t> good_shards;
+    std::set<pg_shard_t> shards_with_errors;
 
     // Iterate through all shards to find auth and bad ones
     for (const auto& [shard_id, shard_info] : obj_error.shards) {
@@ -2171,11 +2172,18 @@ int PGScrubber::scrub_process_inconsistent(
         }
       }
 
+      if (shard_info.has_errors()) {
+        shards_with_errors.insert(pg_shard);
+      }
+
       if (shard_info.has_errors() || is_stale) {
         // Repairing a primary-local object that is present but has missing/
         // corrupted OI metadata can currently abort in recovery metadata load.
         // Skip marking that local copy missing; keep repairing other shards.
-        if (pg_shard == pg.get_pg_whoami() &&
+        // An EC primary must be marked: only for an object that it is missing
+        // does recovery take the attributes from the other shards.
+        if (!pool.is_erasure() &&
+            pg_shard == pg.get_pg_whoami() &&
             (shard_info.has_info_missing() || shard_info.has_info_corrupted())) {
           DEBUGDPP("Skipping unsafe local repair mark for {} on shard {} (info missing/corrupted)",
                    pg, oid, pg_shard);
@@ -2256,7 +2264,19 @@ int PGScrubber::scrub_process_inconsistent(
         DEBUGDPP("Marked object {} as missing on shard {} with version {}",
                  pg, oid, bad_shard, *repair_version);
       }
-      fixed_count += bad_shards.size();
+      // Count as the validator counts the errors: one for each shard that has
+      // errors, and one for the object if any shards differ from the
+      // authoritative copy.
+      fixed_count += std::ranges::count_if(
+        bad_shards, [&shards_with_errors](const auto& shard) {
+          return shards_with_errors.contains(shard);
+        });
+      if (std::ranges::any_of(
+            bad_shards, [&stale_shards](const auto& shard) {
+              return stale_shards.contains(shard);
+            })) {
+        ++fixed_count;
+      }
     }
   }
 
