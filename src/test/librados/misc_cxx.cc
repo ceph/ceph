@@ -1232,6 +1232,31 @@ static void make_truncated_object(IoCtx& ioctx, const std::string& oid,
   ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, *data));
 }
 
+// A write without data makes the object longer, so the object has another
+// digest afterwards, or none.
+TEST_P(LibRadosMiscPP, WriteNothingBehindEnd) {
+  const std::string oid = "nothing";
+  std::string data(100, 'x');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  bufferlist nothing;
+  ASSERT_EQ(0, ioctx.write(oid, nothing, 0, 200));
+  data.resize(200, '\0');
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+// All of the write is cut off, and what is left must not make the object
+// longer again.
+TEST_P(LibRadosMiscPP, WriteOlderThanTruncateBehindEnd) {
+  const std::string oid = "old_write_behind_end";
+  std::string data;
+  ASSERT_NO_FATAL_FAILURE(make_truncated_object(ioctx, oid, &data));
+  CephFSWriteOperation op;
+  op.write_seq(6000, std::string(1000, 'y'), 1, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
 // Only the part before the end of the object is written.
 TEST_P(LibRadosMiscPP, WriteOlderThanTruncate) {
   const std::string oid = "old_write";

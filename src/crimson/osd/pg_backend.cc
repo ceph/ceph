@@ -754,9 +754,11 @@ PGBackend::write_iertr::future<> PGBackend::write(
   }
   maybe_create_new_object(os, txn, delta_stats);
   if (length == 0) {
-    if (offset > os.oi.size) {
+    // an old write that arrives after a truncate must not extend the object
+    if (offset > os.oi.size && op.extent.truncate_seq >= os.oi.truncate_seq) {
       txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, op.extent.offset);
       truncate_update_size_and_usage(delta_stats, os.oi, op.extent.offset);
+      os.oi.clear_data_digest();
     } else {
       txn.nop();
     }
