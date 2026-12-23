@@ -754,15 +754,15 @@ struct LogNode
   void set_cur_bitmap(uint32_t begin, uint32_t end);
   void set_bitmap(d_bitmap_t map);
 
-  // start and end should exist in the node
-  std::optional<std::string> remove_entries(std::optional<std::string> start,
-    std::optional<std::string> end)
+  // Remove the entries with a key in [start, end]
+  std::optional<std::string> remove_entries(const std::string &start,
+    const std::string &end)
   {
-    std::string_view s(*start);
-    std::string_view e(*end);
+    std::string_view s(start);
+    std::string_view e(end);
     if (s == e) {
-      if (remove_entry(*start)) {
-	return *start;
+      if (remove_entry(start)) {
+	return start;
       }
       return std::nullopt;
     }
@@ -800,6 +800,7 @@ struct LogNode
     NO_BETWEEN,
   };
 
+  // Whether a live entry has a key in [start, end]
   range_t has_between(const std::optional<std::string>& start,
     const std::optional<std::string>& end);
 

@@ -21,6 +21,9 @@ class LogNode;
 using LogNodeRef = TCachedExtentRef<LogNode>;
 constexpr uint8_t OW_SIZE = 2;
 constexpr uint8_t BATCH_CREATE_SIZE = 50;
+// how many LogNodes left behind by older versions one walk over a list
+// cleans at most, to keep the transaction small. See LogManager::clean_node()
+constexpr unsigned MAX_CLEANED_NODES = 64;
 
 /**
  * pending_keys_t
@@ -79,6 +82,33 @@ private:
   std::vector<std::string_view> keys;
   std::vector<bool> live;
   size_t remaining = 0;
+};
+
+/**
+ * stale_keys_t
+ *
+ * Finds the non-log keys that are live more than once in a list. visit() the
+ * LogNodes from the head to the tail: the first copy is the valid one. Log and
+ * dup keys are never written twice, so they are not looked at.
+ */
+class stale_keys_t {
+public:
+  // The keys of @node of which a LogNode visited before has a newer live copy.
+  // Views into the buffer of @node.
+  std::vector<std::string_view> visit(const LogNode &node);
+
+  // Whether visit() just returned a chunk of a value that goes on in the next
+  // older LogNode.
+  bool in_stale_value() const { return stale_value_goes_on; }
+
+private:
+  // live keys of the LogNodes visited so far
+  std::set<std::string, std::less<>> newer;
+  // A multi-block value has one chunk in each of several LogNodes: they are one
+  // copy. The chunk that the next LogNode must have to belong to it.
+  std::string chunk_key;
+  uint64_t chunk_idx = 0;
+  bool stale_value_goes_on = false;
 };
 
 /*
@@ -364,36 +394,63 @@ public:
    *                    found and removed is struck off, so on return the set
    *                    holds the keys that were not present.
    * @param all_copies  Walk the whole list and remove every copy.
+   * @param clean       Also clean the LogNodes, see clean_node(). Only with
+   *                    @all_copies.
    */
   omap_rm_key_ret remove_kv_set(Transaction &t, laddr_t dst,
-    pending_keys_t &keys, bool all_copies);
+    pending_keys_t &keys, bool all_copies, bool clean = false);
+
+  // what clean_node() knows of the LogNodes it has seen in a walk
+  struct clean_state_t {
+    stale_keys_t stale_keys;
+    unsigned cleaned = 0;
+  };
+
+  /**
+   * clean_node
+   *
+   * Clean what older versions left behind in @node:
+   *  - old copies of non-log keys that also have a newer live copy. A LogNode
+   *    that began with the last chunk of a large value kept every copy of
+   *    _fastinfo, can_rollback_to etc. that was ever written to it.
+   *  - a LogNode without any live entry that is not the head.
+   * Such LogNodes were never freed, and there can be very many, so one walk
+   * cleans MAX_CLEANED_NODES of them at most, and the rest of the last value:
+   * no transaction leaves a value without its last chunks.
+   *
+   * The trim of the pg log walks the whole list again and again, so that is
+   * where this is called, for each LogNode from the head on.
+   *
+   * @param t        Transaction context.
+   * @param state    In/out. One for the whole walk.
+   * @param node     In/out. The LogNode, after the caller removed what it has
+   *                 to. Its mutable version if this changes it.
+   * @param changed  In/out. Whether there is something to do for the caller: if
+   *                 @node has no live entry then, call remove_node().
+   * @param is_head  Whether @node is the head.
+   */
+  void clean_node(Transaction &t, clean_state_t &state, LogNodeRef &node,
+    bool &changed, bool is_head);
 
   /**
    * remove_kvs
    *
-   * Starting at logical address dst, this loads a LogNode extent,
-   * gathers entries in the [first, last] range, and decides
-   * whether the current extent can be removed
-   * If so, it removes the extent and fixes the prev address of
-   * @next; if @next is nullptr (@dst is the head), the head is
-   * reinitialized in place instead (see remove_node()). Then it
-   * recurses to the next older extent, unless @first is a log key and
-   * every log entry in this extent is older than @first.
+   * Remove the entries with a key in [first, last] from the list at @dst, and
+   * free the LogNodes that have no live entry any more (see remove_node()).
+   * This walks the list to its tail, unless @first is a log key: then it ends
+   * at the first LogNode whose log entries are all older than @first.
+   *
+   * The LogNodes on the way are cleaned, see clean_node().
    *
    * @param t       Transaction context.
-   * @param dst     Logical address of the starting extent
-   * @param first   lower key bound (optional).
-   * @param last    upper key bound (optional). Empty string => unbounded.
-   * @param next    The next newer LogNode, whose prev address is dst (used to
-   *                fix the link when dst is removed). For the initial call at
-   *                the head, pass nullptr.
+   * @param dst     Logical address of the head of the list
+   * @param first   lower key bound. An empty string is before all keys.
+   * @param last    upper key bound. Nothing is removed if it is before @first.
    *
    * @return omap_rm_key_ret 
    */
   omap_rm_key_ret remove_kvs(Transaction &t, laddr_t dst,
-    std::optional<std::string> first, 
-    std::optional<std::string> last,
-    LogNodeRef next);
+    std::string first, std::string last);
 
   
   /**

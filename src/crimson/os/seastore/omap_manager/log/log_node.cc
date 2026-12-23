@@ -277,15 +277,15 @@ LogNode::range_t LogNode::has_between(const std::optional<std::string>& start,
   // The newest entry is the one the loop below reaches last, so test it up
   // front: trimming the most recent keys is the common case and this answers
   // it without a scan.
-  if (in_range(get_last_key())) {
+  if (!get_d_bitmap().is_set(get_size() - 1) && in_range(get_last_key())) {
     return range_t::HAS_BETWEEN;
   }
-  for (auto iter = iter_begin(); iter != iter_end(); ++iter) {
-    if (in_range(iter->get_key())) {
-      return range_t::HAS_BETWEEN;
-    }
-  }
-  return range_t::NO_BETWEEN;
+  bool found = false;
+  for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
+    found = in_range(ent.get_key_view());
+    return found;
+  });
+  return found ? range_t::HAS_BETWEEN : range_t::NO_BETWEEN;
 }
 
 }
