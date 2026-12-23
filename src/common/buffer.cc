@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstring>
 #include <errno.h>
+#include <limits>
 #include <limits.h>
 
 #include <sys/uio.h>
@@ -2110,12 +2111,35 @@ __u32 buffer::list::crc32c(__u32 crc) const
   int cache_hits = 0;
   int cache_adjusts = 0;
 
+  bool in_chain = false;
+  uint32_t chain_delta = 0;
+  uint32_t chain_expected = 0;
+  unsigned chain_len = 0;
+
+  auto flush_chain = [&]() {
+    if (in_chain) {
+      crc = chain_expected ^ ceph_crc32c(chain_delta, NULL, chain_len);
+      in_chain = false;
+    }
+  };
+
   for (const auto& node : _buffers) {
-    if (node.length()) {
+    const unsigned nlen = node.length();
+    if (nlen) {
       raw* const r = node._raw;
-      pair<size_t, size_t> ofs(node.offset(), node.offset() + node.length());
+      pair<size_t, size_t> ofs(node.offset(), node.offset() + nlen);
       pair<uint32_t, uint32_t> ccrc;
       if (r->get_crc(ofs, &ccrc)) {
+	if (in_chain) {
+	  if (ccrc.first == chain_expected &&
+	      nlen <= std::numeric_limits<unsigned>::max() - chain_len) {
+	    chain_expected = ccrc.second;
+	    chain_len += nlen;
+	    cache_adjusts++;
+	    continue;
+	  }
+	  flush_chain();
+	}
 	if (ccrc.first == crc) {
 	  // got it already
 	  crc = ccrc.second;
@@ -2126,20 +2150,29 @@ __u32 buffer::list::crc32c(__u32 crc) const
 	   * crc32c(buf, v') = crc32c(buf, v) ^ adjustment
 	   * where adjustment = crc32c(0*len(buf), v ^ v')
 	   *
+	   * Consecutive slices that were originally hashed as a chain
+	   * (next.first == prev.second) share a single combined zero-extension
+	   * adjustment over their summed length.
+	   *
 	   * http://crcutil.googlecode.com/files/crc-doc.1.0.pdf
 	   * note, u for our crc32c implementation is 0
 	   */
-	  crc = ccrc.second ^ ceph_crc32c(ccrc.first ^ crc, NULL, node.length());
+	  in_chain = true;
+	  chain_delta = ccrc.first ^ crc;
+	  chain_expected = ccrc.second;
+	  chain_len = nlen;
 	  cache_adjusts++;
 	}
       } else {
+	flush_chain();
 	cache_misses++;
 	uint32_t base = crc;
-	crc = ceph_crc32c(crc, (unsigned char*)node.c_str(), node.length());
+	crc = ceph_crc32c(crc, (unsigned char*)node.c_str(), nlen);
 	r->set_crc(ofs, make_pair(base, crc));
       }
     }
   }
+  flush_chain();
 
   if (buffer_track_crc) {
     if (cache_adjusts)
