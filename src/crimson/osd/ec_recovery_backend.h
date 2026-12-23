@@ -50,6 +50,12 @@ public:
     return seastar::now();
   }
 
+  /// Forget the recoveries in progress: their messages belong to the
+  /// interval that ended, and they hold obcs that are no longer valid.
+  void drop_recovery_ops() final {
+    recovery_ops.clear();
+  }
+
   interruptible_future<> handle_push(
     Ref<MOSDPGPush> m);
 

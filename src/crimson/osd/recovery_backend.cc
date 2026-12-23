@@ -69,6 +69,7 @@ void RecoveryBackend::clean_up(ceph::os::Transaction& t,
     recovery_waiter->interrupt(why);
   }
   recovering.clear();
+  drop_recovery_ops();
 }
 
 void RecoveryBackend::WaitForObjectRecovery::interrupt(interrupt_cause_t why) {

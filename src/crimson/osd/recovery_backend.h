@@ -131,6 +131,7 @@ public:
       promise.set_exception(
 	crimson::common::system_shutdown_exception());
     }
+    drop_recovery_ops();
     return on_stop();
   }
 
@@ -317,6 +318,8 @@ protected:
 
   void clean_up(ceph::os::Transaction& t, interrupt_cause_t why);
   virtual seastar::future<> on_stop() = 0;
+  /// Drop what the backend keeps about recoveries besides `recovering`
+  virtual void drop_recovery_ops() {}
 
   /**
    * replica_push_targets
