@@ -456,12 +456,13 @@ static seastar::future<bool> resolve_operation_parameters(
       // Use parsed pgid if available, otherwise require it from command line
       if (parsed_pgid.has_value()) {
         op.pgid = parsed_pgid;
-        config.pgid = spg_t(*parsed_pgid);
-        config.coll = coll_t(config.pgid);
       } else if (!op.pgid.has_value()) {
         fmt::println(std::cerr, "PG ID is required when object is specified as JSON");
         co_return false;
       }
+      // a pg_t has no shard, but the object of an erasure coded PG does
+      config.pgid = spg_t(*op.pgid, config.ghobj.shard_id);
+      config.coll = coll_t(config.pgid);
 
       // Find shard for JSON object
       co_return co_await find_shard_for_object(st, config, "JSON");
