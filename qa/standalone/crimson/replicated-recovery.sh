@@ -688,6 +688,44 @@ function TEST_repair_of_the_only_copy_left() {
     no_osd_crashed $dir || return 1
 }
 
+# A deep scrub records the digest of an object that has none, which is a write
+# with a version of its own. The object must have that version in the store as
+# well: a primary that reads it from there recovers the object to a new OSD.
+function TEST_recovery_after_digest_update() {
+    local dir=$1
+
+    local OSD_ARGS="--osd-deep-scrub-update-digest-min-age=0"
+    setup_cluster $dir || return 1
+    # otherdata has no digest
+    put_unnoticed $dir || return 1
+    local -a acting=($(get_osds $POOL obj))
+    pg_deep_scrub $PG || return 1
+    if [ $(count_in_logs $dir 'digest update complete for .*:otherdata:head') = 0 ]; then
+        echo "SETUP FAILED: the scrub did not record the digest of otherdata"
+        return 1
+    fi
+
+    # after a restart the primary has nothing in its cache
+    sleep 5
+    stop_osd $dir ${acting[0]} || return 1
+    start_osd ${acting[0]} || return 1
+    wait_for_clean || return 1
+    echo "acting ${acting[*]}: moving a copy away from osd.${acting[1]}"
+    ceph osd out ${acting[1]} || return 1
+    if ! wait_until_moved $POOL ${acting[1]}; then
+        no_osd_crashed $dir
+        return 1
+    fi
+
+    check_every_copy $dir || return 1
+    pg_deep_scrub $PG || return 1
+    if [[ "$(pg_state)" == *inconsistent* ]]; then
+        echo "WRONG $PG: it is inconsistent"
+        return 1
+    fi
+    no_osd_crashed $dir || return 1
+}
+
 # A deep scrub as the OSD starts it by itself: only such a scrub repairs
 # automatically if there are few errors.
 function periodic_deep_scrub() {
