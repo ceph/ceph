@@ -1283,6 +1283,51 @@ TEST_P(MessengerTest, TimeoutTest) {
   g_ceph_context->_conf.set_val("ms_connection_idle_timeout", "900");
 }
 
+// A connection that takes over the socket of a new one from the same peer
+// must also take over its connection mode, on whichever worker thread the
+// two run.
+TEST_P(MessengerTest, ReplacedConnectionModeTest) {
+  FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  server_msgr->set_policy(entity_name_t::TYPE_CLIENT,
+                          Messenger::Policy::stateful_server(0));
+  client_msgr->set_policy(entity_name_t::TYPE_OSD,
+                          Messenger::Policy::lossless_client(0));
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  ConnectionRef first;
+  for (int i = 0; i < 10; i++) {
+    ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+                                                 server_msgr->get_myaddrs());
+    ASSERT_EQ(conn->send_message(new MPing()), 0);
+    {
+      std::unique_lock l{cli_dispatcher.lock};
+      cli_dispatcher.cond.wait(l, [&] { return cli_dispatcher.got_new; });
+      cli_dispatcher.got_new = false;
+    }
+    ConnectionRef server_conn = server_msgr->connect_to(
+      client_msgr->get_mytype(), srv_dispatcher.last_accept);
+    if (!first) {
+      first = server_conn;
+    }
+    // the server keeps the connection and only swaps its socket
+    ASSERT_EQ(first, server_conn);
+    ASSERT_NE(CEPH_CON_MODE_UNKNOWN, conn->get_con_mode());
+    EXPECT_EQ(conn->get_con_mode(), server_conn->get_con_mode()) << i;
+    conn->mark_down();
+  }
+
+  server_msgr->shutdown();
+  client_msgr->shutdown();
+  server_msgr->wait();
+  client_msgr->wait();
+}
+
 TEST_P(MessengerTest, StatefulTest) {
   Message *m;
   FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);

@@ -2860,8 +2860,9 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
   // no user outside its boundaries (simlarly to e.g. outgoing_bl).
   auto temp_stream_handlers = std::move(session_stream_handlers);
   auto temp_compression_handlers = std::move(session_compression_handlers);
-  exproto->auth_meta = auth_meta;
-  exproto->comp_meta = comp_meta;
+  // stop() below resets these
+  auto temp_auth_meta = auth_meta;
+  auto temp_comp_meta = comp_meta;
 
   ldout(messenger->cct, 5) << __func__ << " stop myself to swap existing"
                            << dendl;
@@ -2893,6 +2894,8 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
         reconnecting=reconnecting,
         tx_is_rev1=tx_frame_asm.get_is_rev1(),
         rx_is_rev1=rx_frame_asm.get_is_rev1(),
+        temp_auth_meta=std::move(temp_auth_meta),
+        temp_comp_meta,
         temp_stream_handlers=std::move(temp_stream_handlers),
         temp_compression_handlers=std::move(temp_compression_handlers)
       ](ConnectedSocket &cs) mutable {
@@ -2908,8 +2911,15 @@ CtPtr ProtocolV2::reuse_connection(const AsyncConnectionRef& existing,
           // far away from hot paths.
           existing->outgoing_bl.clear();
           existing->open_write = false;
-          exproto->session_stream_handlers = std::move(temp_stream_handlers);
-          exproto->session_compression_handlers = std::move(temp_compression_handlers);
+          // not earlier: reset_recv_state() above may have queued a reset
+          // of these to this thread
+          if (exproto->state != CLOSED) {
+            // a closed connection must not get new keys
+            exproto->auth_meta = std::move(temp_auth_meta);
+            exproto->comp_meta = temp_comp_meta;
+            exproto->session_stream_handlers = std::move(temp_stream_handlers);
+            exproto->session_compression_handlers = std::move(temp_compression_handlers);
+          }
           if (!reconnecting) {
             exproto->tx_frame_asm.set_is_rev1(tx_is_rev1);
             exproto->rx_frame_asm.set_is_rev1(rx_is_rev1);
