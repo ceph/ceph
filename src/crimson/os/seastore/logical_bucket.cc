@@ -106,12 +106,23 @@ public:
     DEBUGT("start demote {} buckets", t, pending_buckets.size());
     std::size_t demoted_size = 0;
     std::size_t evicted_size = 0;
+    // The first region with something to do decides for the whole transaction,
+    // the rest is left to the next ones.
+    using demote_kind_t = ExtentCallbackInterface::demote_kind_t;
+    auto kind = demote_kind_t::ANY;
     for (auto &bucket : pending_buckets) {
       TRACET("start demote {}", t, bucket);
       auto res = co_await ecb->demote_region(
 	t,
 	bucket,
-	demote_size_per_cycle - demoted_size - evicted_size);
+	demote_size_per_cycle - demoted_size - evicted_size,
+	kind);
+      assert(res.demoted_size == 0 || res.evicted_size == 0);
+      if (res.demoted_size != 0) {
+	kind = demote_kind_t::DEMOTE;
+      } else if (res.evicted_size != 0) {
+	kind = demote_kind_t::EVICT;
+      }
 
       TRACET("demote_size: {}, evicted_size: {}, complete: {}",
 	     t, res.demoted_size, res.evicted_size, res.complete);
