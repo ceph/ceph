@@ -11,6 +11,7 @@
 
 #include "crimson/common/log.h"
 #include "crimson/osd/scrub/scrub_validator.h"
+#include "include/crc32c.h"
 #include "osd/ECUtil.h"
 
 SET_SUBSYS(osd);
@@ -396,6 +397,139 @@ struct object_evaluation_t {
   // Matches classic ScrubBackend::m_current_obj.fix_digest.
   bool fix_digest{false};
 };
+
+/// some shards of an EC object, by their id within a zone
+using ec_stripe_t = std::map<shard_id_t, shard_evaluation_t*>;
+
+/**
+ * matches_parity
+ *
+ * Whether the data shards of an EC object match the first parity shard, by
+ * the digests that a deep scrub computed.  Nothing if that can not be told
+ * from these shards.
+ *
+ * If supports_encode_decode_crcs(), the first parity shard is the xor of the
+ * data shards.  A crc without its seed is linear: the xor of the crcs is the
+ * crc of the xor, provided that all shards are equally long.  Encoding takes
+ * a shard that is shorter as followed by zeros.
+ */
+std::optional<bool> matches_parity(
+  const ECUtil::stripe_info_t &sinfo,
+  uint64_t object_size,
+  const ec_stripe_t &stripe)
+{
+  if (!sinfo.supports_encode_decode_crcs()) {
+    return std::nullopt;
+  }
+  const shard_id_t parity_shard =
+    sinfo.get_shard(raw_shard_id_t(sinfo.get_k()));
+  // no data shard is longer
+  const uint64_t length =
+    sinfo.object_size_to_shard_size(object_size, parity_shard);
+  if (length == 0) {
+    return std::nullopt;
+  }
+
+  shard_id_set needed = sinfo.get_data_shards();
+  needed.insert(parity_shard);
+  const uint32_t seed_crc = ceph_crc32c_zeros(-1, length);
+  uint32_t stripe_crc = 0;
+  for (const shard_id_t shard : needed) {
+    const auto it = stripe.find(shard);
+    if (it == stripe.end()) {
+      return std::nullopt;
+    }
+    const auto &info = it->second->shard_info;
+    uint32_t crc = info.data_digest;
+    if (info.size < length) {
+      crc = ceph_crc32c_zeros(crc, length - info.size);
+    }
+    stripe_crc ^= crc ^ seed_crc;
+  }
+  return stripe_crc == 0;
+}
+
+/**
+ * has_ec_data_mismatch
+ *
+ * Checks the data that a deep scrub has read of an EC object.
+ *
+ * Each zone of the pool has a copy of every shard.  Where these differ, the
+ * right one is taken from a zone that matches its parity, or else is the one
+ * that most zones have.  The others get an error, or all of them if there is
+ * no such choice.
+ *
+ * Returns true if the data shards without an error do not match the parity.
+ * That does not tell which of them is wrong.
+ */
+bool has_ec_data_mismatch(
+  const chunk_validation_policy_t &policy,
+  const object_info_t &auth_oi,
+  std::vector<shard_evaluation_t> &shards)
+{
+  const ECUtil::stripe_info_t &sinfo = *policy.ec_sinfo;
+  std::vector<ec_stripe_t> zones(sinfo.get_num_zones());
+  for (auto &shard : shards) {
+    // Without an error the shard has an object info and the right size.  If
+    // it missed a write, its data is not what the others were made from.
+    if (shard.has_errors() ||
+        !shard.shard_info.data_digest_present ||
+        shard.object_info->version !=
+          policy.get_expected_version(auth_oi, shard.source.shard)) {
+      continue;
+    }
+    const auto [rel_shard, zone] =
+      sinfo.get_rel_shard_and_zone(shard.source.shard);
+    zones.at(zone).emplace(rel_shard, &shard);
+  }
+
+  std::vector<bool> zone_is_good;
+  for (const auto &zone : zones) {
+    zone_is_good.push_back(
+      matches_parity(sinfo, auth_oi.size, zone).value_or(false));
+  }
+
+  ec_stripe_t good_shards;
+  for (const shard_id_t rel_shard : sinfo.get_all_shards()) {
+    // for each digest, whether a good zone has it, and how many zones do
+    std::map<uint32_t, std::pair<bool, unsigned>> digests;
+    for (size_t zone = 0; zone < zones.size(); ++zone) {
+      if (auto it = zones[zone].find(rel_shard); it != zones[zone].end()) {
+        auto &[in_good_zone, num_zones] =
+          digests[it->second->shard_info.data_digest];
+        in_good_zone = in_good_zone || zone_is_good[zone];
+        ++num_zones;
+      }
+    }
+    if (digests.empty()) {
+      continue;
+    }
+    const auto best = std::max_element(
+      digests.begin(), digests.end(),
+      [](const auto &lhs, const auto &rhs) {
+        return lhs.second < rhs.second;
+      });
+    const bool is_tie = std::count_if(
+      digests.begin(), digests.end(),
+      [&best](const auto &digest) {
+        return digest.second == best->second;
+      }) > 1;
+    for (auto &zone : zones) {
+      auto it = zone.find(rel_shard);
+      if (it == zone.end()) {
+        continue;
+      }
+      auto &info = it->second->shard_info;
+      if (is_tie || info.data_digest != best->first) {
+        info.set_ec_hash_mismatch();
+      } else {
+        good_shards.emplace(rel_shard, it->second);
+      }
+    }
+  }
+  return !matches_parity(sinfo, auth_oi.size, good_shards).value_or(true);
+}
+
 object_evaluation_t evaluate_object(
   const chunk_validation_policy_t &policy,
   const hobject_t &hoid,
@@ -556,6 +690,13 @@ object_evaluation_t evaluate_object(
           }
         }
       });
+
+    // Unlike classic, set the object-level error only if it is not known which
+    // shard is wrong: repair leaves such an object alone.
+    if (policy.is_ec() && actual_auth->object_info &&
+        has_ec_data_mismatch(policy, *actual_auth->object_info, shards)) {
+      iow.set_data_digest_mismatch();
+    }
 
     // Classic fix_digest path (scrub_backend.cc lines 1318-1331):
     // In repair mode, for a replicated pool with >1 shard, when all shards
