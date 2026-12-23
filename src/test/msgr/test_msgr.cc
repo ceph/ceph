@@ -904,6 +904,71 @@ TEST_P(MessengerTest, ReconnectRaceTest) {
   delete srv_interceptor;
 }
 
+// TestInterceptor pauses a connection by blocking its msgr worker thread.
+// The tests above pause one connection and wait for others to get through
+// their handshakes, so a new connection must not land on that worker.
+TEST_P(MessengerTest, PausedConnectionDoesNotStallOthersTest) {
+  FakeDispatcher cli_dispatcher(false), cli2_dispatcher(false), srv_dispatcher(true);
+
+  TestInterceptor *cli_interceptor = new TestInterceptor();
+  client_msgr->interceptor = cli_interceptor;
+
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1");
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  ConnectionRef c2s = client_msgr->connect_to(server_msgr->get_mytype(),
+                                              server_msgr->get_myaddrs());
+  ASSERT_EQ(c2s->send_message(new MPing()), 0);
+  {
+    std::unique_lock l{cli_dispatcher.lock};
+    cli_dispatcher.cond.wait(l, [&] { return cli_dispatcher.got_new; });
+    cli_dispatcher.got_new = false;
+  }
+
+  cli_interceptor->breakpoint(Interceptor::STEP::HANDLE_MESSAGE);
+  ASSERT_EQ(c2s->send_message(new MPing()), 0);
+  cli_interceptor->wait(Interceptor::STEP::HANDLE_MESSAGE, c2s.get());
+
+  // c2s is paused: connect a second client to the server
+  Messenger *client2_msgr = Messenger::create(g_ceph_context, GetParam(),
+                                              entity_name_t::CLIENT(-1),
+                                              "client2", getpid());
+  client2_msgr->set_default_policy(Messenger::Policy::lossy_client(0));
+  client2_msgr->set_auth_client(&dummy_auth);
+  client2_msgr->set_auth_server(&dummy_auth);
+  client2_msgr->add_dispatcher_head(&cli2_dispatcher);
+  client2_msgr->start();
+
+  ConnectionRef c2 = client2_msgr->connect_to(server_msgr->get_mytype(),
+                                              server_msgr->get_myaddrs());
+  c2->send_message(new MPing());
+  bool c2_replied;
+  {
+    std::unique_lock l{cli2_dispatcher.lock};
+    c2_replied = cli2_dispatcher.cond.wait_for(l, 10s, [&] { return cli2_dispatcher.got_new; });
+  }
+
+  cli_interceptor->remove_bp(Interceptor::STEP::HANDLE_MESSAGE);
+  cli_interceptor->proceed(Interceptor::STEP::HANDLE_MESSAGE, Interceptor::ACTION::CONTINUE);
+
+  client2_msgr->shutdown();
+  client2_msgr->wait();
+  delete client2_msgr;
+  client_msgr->shutdown();
+  client_msgr->wait();
+  server_msgr->shutdown();
+  server_msgr->wait();
+
+  delete cli_interceptor;
+
+  ASSERT_TRUE(c2_replied);
+}
+
 TEST_P(MessengerTest, DumpBasics) {
   // rudimentary check dump results. see integration test in
   // qa/workunits/cephtool/test.sh for detailed tests
