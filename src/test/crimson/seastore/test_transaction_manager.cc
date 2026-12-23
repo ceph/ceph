@@ -2508,6 +2508,91 @@ TEST_P(tm_single_device_test_t, rewrite_moved_extent)
   });
 }
 
+// If a rewrite splits a data extent, all of its extents replace the old ones
+// in the cache.
+TEST_P(tm_single_device_test_t, rewrite_and_split_extent)
+{
+  run_async([this] {
+    using namespace crimson::os::seastore::lba;
+    constexpr extent_len_t SIZE = 64 << 10;
+    constexpr extent_len_t PIECE_SIZE = 8192; // see enable_max_extent_size()
+    constexpr extent_len_t SMALL_SIZE = 4096;
+    constexpr unsigned NUM_PIECES = SIZE / PIECE_SIZE;
+    // enough for more than one LBA leaf
+    constexpr unsigned NUM_SMALL = LEAF_NODE_CAPACITY * 2;
+
+    auto addr = get_laddr_hint(0);
+    disable_max_extent_size();
+    {
+      auto t = create_transaction();
+      auto extent = alloc_extent(t, addr, SIZE);
+      for (unsigned i = 0; i < NUM_PIECES; ++i) {
+	extent->set_contents('a' + i, i * PIECE_SIZE, PIECE_SIZE);
+      }
+      test_mappings.update(addr, extent->get_desc(), t.mapping_delta);
+      submit_transaction(std::move(t));
+    }
+    enable_max_extent_size();
+    {
+      auto t = create_transaction();
+      for (unsigned i = 0; i < NUM_SMALL; ++i) {
+	alloc_extent(t, get_laddr_hint(SIZE + i * SMALL_SIZE), SMALL_SIZE);
+      }
+      submit_transaction(std::move(t));
+    }
+
+    // Rewrite the large extent, and the second LBA leaf with one of its
+    // extents.
+    laddr_t small_addr = L_ADDR_NULL;
+    {
+      LBALeafNodeRef leaf;
+      std::vector<CachedExtentRef> extents;
+      {
+	auto t = create_read_test_transaction();
+	small_addr = get_lba_leaf(t, addr)->get_node_meta().end;
+	leaf = get_lba_leaf(t, small_addr);
+	EXPECT_TRUE(leaf->is_stable_clean());
+	extents.emplace_back(leaf);
+	extents.emplace_back(get_extent(t, small_addr, SMALL_SIZE));
+	extents.emplace_back(get_extent(t, addr, SIZE));
+      }
+      rewrite_extents(std::move(extents));
+
+      auto t = create_read_test_transaction();
+      EXPECT_FALSE(leaf->is_valid());
+      EXPECT_NE(get_lba_leaf(t, small_addr).get(), leaf.get());
+    }
+
+    test_mappings.erase(addr);
+    for (unsigned i = 0; i < NUM_PIECES; ++i) {
+      std::string contents(PIECE_SIZE, static_cast<char>('a' + i));
+      auto piece_addr = (addr + i * PIECE_SIZE).checked_to_laddr();
+      test_mappings[piece_addr] = test_extent_record_t{
+	test_extent_desc_t{
+	  PIECE_SIZE,
+	  ceph_crc32c(
+	    1,
+	    reinterpret_cast<const unsigned char*>(contents.data()),
+	    contents.size())},
+	1};
+      auto t = create_read_test_transaction();
+      auto piece = get_extent(t, piece_addr, PIECE_SIZE);
+      EXPECT_EQ(piece->get_desc(), test_mappings[piece_addr].desc);
+    }
+    check();
+
+    {
+      auto t = create_transaction();
+      mutate_addr(t, (addr + PIECE_SIZE).checked_to_laddr(), PIECE_SIZE);
+      mutate_addr(t, small_addr, SMALL_SIZE);
+      submit_transaction(std::move(t));
+      check();
+    }
+    replay();
+    check();
+  });
+}
+
 TEST_P(tm_single_device_test_t, random_writes_concurrent)
 {
   test_random_writes_concurrent();

@@ -8,7 +8,9 @@
 #include "crimson/os/seastore/cache.h"
 #include "crimson/os/seastore/transaction_manager.h"
 #include "crimson/os/seastore/segment_manager.h"
+#include "crimson/os/seastore/object_data_handler.h"
 #include "crimson/os/seastore/omap_manager.h"
+#include "crimson/os/seastore/omap_manager/btree/omap_btree_node_impl.h"
 #include "crimson/os/seastore/omap_manager/log/log_manager.h"
 
 #include "test/crimson/seastore/test_block.h"
@@ -243,6 +245,42 @@ struct omap_manager_test_t :
         });
     }).unsafe_get();
     return count;
+  }
+
+  template <typename T>
+  CachedExtentRef load_extent(Transaction &t, laddr_t laddr, extent_len_t len) {
+    return with_trans_intr(t, [&, this](auto &t) {
+      return tm->read_extent<T>(t, laddr, len);
+    }).unsafe_get().extent;
+  }
+
+  // All inner nodes of the omap trees, and some of the leaves. They must have
+  // been used before, a lookup sets their key range.
+  std::vector<CachedExtentRef> get_omap_nodes(
+    Transaction &t, unsigned max_leaves) {
+    std::vector<std::pair<laddr_t, extent_len_t>> inners, leaves;
+    with_trans_intr(t, [&, this](auto &t) {
+      return tm->get_lba_manager()->scan_mapped_space(
+        t,
+        [&](paddr_t, extent_len_t len, extent_types_t type, laddr_t laddr) {
+          if (type == extent_types_t::OMAP_INNER) {
+            inners.emplace_back(laddr, len);
+          } else if (type == extent_types_t::OMAP_LEAF &&
+                     leaves.size() < max_leaves) {
+            leaves.emplace_back(laddr, len);
+          }
+        });
+    }).unsafe_get();
+    std::vector<CachedExtentRef> nodes;
+    for (auto &i : inners) {
+      nodes.push_back(
+        load_extent<omap_manager::OMapInnerNode>(t, i.first, i.second));
+    }
+    for (auto &i : leaves) {
+      nodes.push_back(
+        load_extent<omap_manager::OMapLeafNode>(t, i.first, i.second));
+    }
+    return nodes;
   }
 
   // The root extent that the laddr index holds for omap_root, or null.
@@ -734,6 +772,83 @@ TEST_P(omap_manager_test_t, innernode_split_merge_balancing)
     clear(omap_root, *t_clear);
     submit_transaction(std::move(t_clear));
     EXPECT_EQ(count_live_omap_extents(), 0U);
+  });
+}
+
+// The trimmer rewrites nodes of the tree in a transaction that also splits a
+// data extent. All of its extents then replace the old ones in the cache.
+TEST_P(omap_manager_test_t, rewrite_with_split_data_extent)
+{
+  run_async([this] {
+    constexpr extent_len_t DATA_SIZE = 64 << 10;
+    omap_root_t omap_root = initialize();
+    while (omap_root.get_depth() < 3) {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 64; i++) {
+        set_key(omap_root, *t, rand_name(STR_LEN),
+                rand_buffer(tree_growth_value_size));
+      }
+      submit_transaction(std::move(t));
+    }
+
+    laddr_t data_addr = L_ADDR_NULL;
+    {
+      auto t = create_mutate_transaction();
+      auto extents = with_trans_intr(*t, [this](auto &t) {
+        return tm->alloc_data_extents<ObjectDataBlock>(
+          t,
+          laddr_hint_t::create_fresh_object_data_hint(
+            0, 1, 0, laddr_t::UNIT_SIZE),
+          DATA_SIZE);
+      }).unsafe_get();
+      ASSERT_EQ(extents.size(), 1U);
+      data_addr = extents.front()->get_laddr();
+      submit_transaction(std::move(t));
+    }
+
+    std::vector<CachedExtentRef> to_rewrite;
+    {
+      auto t = create_read_transaction();
+      check_mappings(omap_root, *t);
+      to_rewrite = get_omap_nodes(*t, 8);
+      to_rewrite.push_back(
+        load_extent<ObjectDataBlock>(*t, data_addr, DATA_SIZE));
+    }
+    epm->set_max_extent_size(DATA_SIZE / 8);
+    {
+      auto t = tm->create_transaction(
+        Transaction::src_t::TRIM_DIRTY, "test_rewrite", CACHE_HINT_NOCACHE);
+      with_trans_intr(*t, [this, &to_rewrite](auto &t) {
+        return tm->rewrite_extents(
+          t,
+          to_rewrite,
+          MIN_REWRITE_GENERATION,
+          PLACEMENT_HINT_NULL,
+          seastar::lowres_system_clock::now()
+        ).si_then([this, &t] {
+          return tm->submit_transaction_direct(t);
+        });
+      }).unsafe_get();
+      EXPECT_TRUE(t->force_rewrite_conflict);
+    }
+    epm->set_max_extent_size(0);
+    for (auto &extent : to_rewrite) {
+      EXPECT_FALSE(extent->is_valid());
+    }
+    to_rewrite.clear();
+    check_mappings(omap_root);
+
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 64; i++) {
+        set_random_key(omap_root, *t);
+        rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+      }
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+    replay();
+    check_mappings(omap_root);
   });
 }
 
