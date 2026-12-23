@@ -1740,19 +1740,34 @@ ObjectDataHandler::truncate_ret ObjectDataHandler::truncate(
 ObjectDataHandler::clear_ret ObjectDataHandler::clear(
   context_t ctx)
 {
+  LOG_PREFIX(ObjectDataHandler::clear);
   return with_object_data(
     ctx,
-    [this, ctx](auto &object_data) {
-      LOG_PREFIX(ObjectDataHandler::clear);
-      DEBUGT("clearing: {}~{}",
-	     ctx.t,
-	     object_data.get_reserved_data_base(),
-	     object_data.get_reserved_data_len());
-      if (object_data.is_null()) {
-	return clear_iertr::now();
-      }
-      return trim_data_reservation(ctx, object_data, 0);
-    });
+    [FNAME, ctx](auto &object_data) -> clear_ret
+  {
+    DEBUGT("clearing: {}~{}",
+      ctx.t,
+      object_data.get_reserved_data_base(),
+      object_data.get_reserved_data_len());
+    if (object_data.is_null()) {
+      co_return;
+    }
+    // Leave no reserved region, unlike a truncate to zero: the onode goes away.
+    auto base = object_data.get_reserved_data_base();
+    auto len = object_data.get_reserved_data_len();
+    auto mapping = co_await ctx.tm.get_pin(ctx.t, base
+    ).handle_error_interruptible(
+      clear_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected enoent")
+    );
+    co_await ctx.tm.remove_mappings_in_range(
+      ctx.t, base, len, std::move(mapping), {true, false}
+    ).handle_error_interruptible(
+      clear_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected enoent")
+    ).discard_result();
+    object_data.clear();
+  });
 }
 
 ObjectDataHandler::clone_ret
