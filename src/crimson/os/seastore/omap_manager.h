@@ -134,6 +134,7 @@ public:
    * @param start_from: seek start key and seek type
    *                    Upon transaction conflict, start_from will be updated to the
    *                    upper bound of the last key of the last visited omap leaf node.
+   *                    A caller that starts over must set it again.
    * @param f: function is called for each seeked key/value pair
    *
    */

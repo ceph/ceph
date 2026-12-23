@@ -140,6 +140,13 @@ public:
      * @return omap_iter_ret_t on success
      *         omap_iter_ret_t::STOP means omap_iterate() is stopped by f,
      *         omap_iter_ret_t::NEXT means omap_iterate() reaches the end of omap tree
+     *
+     * The store may have to read a part of the omap again. If on_conflict is
+     * given, it is called before that, and then f is called for all of the
+     * entries again, from the original start_from: on_conflict must drop what
+     * f has collected (or return STOP to give up). Without on_conflict the
+     * iteration goes on after the last entries that f has seen, though f may
+     * be called again for some of them.
      */
     using omap_iterate_cb_t = std::function<ObjectStore::omap_iter_ret_t(std::string_view, std::string_view)>;
     using omap_iterate_conf_t = std::function<ObjectStore::omap_iter_ret_t()>;

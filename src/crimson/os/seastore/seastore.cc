@@ -2154,10 +2154,15 @@ SeaStore::Shard::omap_iterate(
   assert(store_active);
   ++(shard_stats.read_num);
   ++(shard_stats.pending_read_num);
+  // Each leaf that was visited moves start_from, so that a retry goes on after
+  // it. If the caller drops what it has got on a conflict, it needs all of the
+  // entries again.
+  auto first = start_from;
   return seastar::do_with(
     std::move(start_from),
     uint32_t(0),
-    [this, ch, &oid, callback, op_flags, on_conflict] (
+    [this, ch, &oid, callback, op_flags, on_conflict,
+     first=std::move(first)] (
     auto &start_from, auto &conflict_counter)
   {
     return repeat_with_onode<ObjectStore::omap_iter_ret_t>(
@@ -2167,7 +2172,8 @@ SeaStore::Shard::omap_iterate(
       "omap_iterate",
       op_type_t::OMAP_ITERATE,
       op_flags,
-      [this, &start_from, callback, on_conflict, &conflict_counter](auto &t, auto &onode)
+      [this, &start_from, callback, on_conflict, first,
+       &conflict_counter](auto &t, auto &onode)
     {
       ceph_assert(conflict_counter < std::numeric_limits<uint32_t>::max());
       conflict_counter++;
@@ -2177,6 +2183,7 @@ SeaStore::Shard::omap_iterate(
 	if (ret == ObjectStore::omap_iter_ret_t::STOP) {
 	  return base_iertr::make_ready_future<ObjectStore::omap_iter_ret_t>(ret);
 	}
+	start_from = first;
       }
       auto root = select_log_omap_root(onode);
       return omaptree_iterate(

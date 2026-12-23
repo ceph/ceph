@@ -102,6 +102,13 @@ struct seastore_test_t :
     return static_cast<SeaStore::Shard&>(*sharded_seastore);
   }
 
+  // A restart leaves the open segments, and opens new ones. This is for tests
+  // that restart so often that the small device runs out of them otherwise.
+  void clean_and_restart() {
+    seastore->do_gc().get();
+    restart();
+  }
+
   uint64_t submit_concurrently(std::vector<CTransaction> &&txns) {
     const auto before = seastore_shard().get_num_batches();
     std::vector<seastar::future<>> futs;
@@ -2013,6 +2020,61 @@ TEST_P(seastore_test_t, omap_test_iterator)
       return test_obj.check_iterate(key, val, refiter);
     };
     test_obj.check_omap(*sharded_seastore, refiter, callback);
+  });
+}
+
+// When a write makes the transaction of an iteration start again, the caller
+// drops what it has got. It must then get all of the entries again, also those
+// of the leaves that were read before.
+TEST_P(seastore_test_t, omap_iterate_conflict)
+{
+  run_async([this] {
+    using ret_t = ObjectStore::omap_iter_ret_t;
+    const auto shape = get_omap_shapes().back();
+    auto obj = make_omap_object(0, shape, true);
+    const std::string first_key = obj.omap.begin()->first;
+    const bufferlist first_val = obj.omap.begin()->second;
+    int num_dropped = 0;
+    for (int round = 0; round < 10; ++round) {
+      // the nodes are then read from the device, which lets the write run
+      // before the iteration gets to the last leaf
+      clean_and_restart();
+      coll = sharded_seastore->open_collection(coll_name).get();
+      ASSERT_TRUE(coll);
+
+      std::map<std::string, bufferlist> kvs;
+      std::optional<seastar::future<>> write;
+      auto collect = [&](std::string_view key, std::string_view value) {
+        if (!write) {
+          // one write, of the same value, to the first leaf
+          write = seastar::yield().then([&] {
+            CTransaction t;
+            obj.set_omap(t, first_key, first_val);
+            return sharded_seastore->do_transaction(coll, std::move(t));
+          });
+        }
+        bufferlist bl;
+        bl.append(value);
+        kvs[std::string(key)] = std::move(bl);
+        return ret_t::NEXT;
+      };
+      auto on_conflict = [&] {
+        if (!kvs.empty()) {
+          ++num_dropped;
+        }
+        kvs.clear();
+        return ret_t::NEXT;
+      };
+      const auto ret = sharded_seastore->omap_iterate(
+        coll, obj.oid, ObjectStore::omap_iter_seek_t::min_lower_bound(),
+        collect, 0, on_conflict).unsafe_get();
+      ASSERT_TRUE(write);
+      std::move(*write).get();
+      EXPECT_EQ(ret, ret_t::NEXT);
+      EXPECT_EQ(kvs, obj.omap) << "round " << round;
+    }
+    // or this test has shown nothing
+    EXPECT_GT(num_dropped, 0);
   });
 }
 
