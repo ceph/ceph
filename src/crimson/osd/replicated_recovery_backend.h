@@ -51,6 +51,7 @@ protected:
     const crimson::osd::subsets_t& subsets,
     const SnapSet push_info_ss,
     std::vector<ObjectContextLoader::Manager>&& clone_locks = {});
+  /// @param head_obc the head of the clone soid, not set if soid is a head
   void prepare_pull(
     const crimson::osd::ObjectContextRef &head_obc,
     PullOp& pull_op,
@@ -118,7 +119,7 @@ protected:
 private:
   /// pull missing object from peer
   interruptible_future<> maybe_pull_missing_obj(
-    const hobject_t& soid,
+    hobject_t soid,
     eversion_t need);
 
   /// load object context for recovery if it is not ready yet
