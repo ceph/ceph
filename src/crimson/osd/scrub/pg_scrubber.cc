@@ -289,15 +289,7 @@ void PGScrubber::schedule_scrub_with_osd()
   ceph_assert(pg.is_primary());
   ceph_assert(m_scrub_job);
 
-  // Erasure-coded pools are not scrubbed yet.  chunk_validation_policy_t
-  // still hardwires is_ec() to false and logical_to_ondisk_size() to the
-  // identity (see the FIXMEs there), while classic's equivalent is
-  // shard-aware and derives the on-disk size from the pool's stripe info.
-  // On an EC pool each shard holds a chunk whose size differs from the
-  // object's logical size, so evaluate_object_shard() sets
-  // OBJ_SIZE_INFO_MISMATCH on practically every object and the entire pool
-  // is reported inconsistent.  Keep the PG out of the scrub queue until EC
-  // support is implemented.
+  // Erasure-coded pools are not scrubbed yet.
   if (pg.get_pool().is_erasure()) {
     DEBUGDPP("erasure-coded pool, scrub not supported yet - not registering",
              pg);
@@ -1207,7 +1199,8 @@ chunk_validation_policy_t PGScrubber::get_policy() const
     .deep_scrub_update_digest_min_age =
       crimson::common::local_conf().get_val<int64_t>(
 	"osd_deep_scrub_update_digest_min_age"),
-    .chunk_started = ceph_clock_now()
+    .chunk_started = ceph_clock_now(),
+    .ec_sinfo = pg.get_backend().get_stripe_info()
   };
 }
 
@@ -1344,11 +1337,14 @@ void PGScrubber::generate_and_submit_chunk_result(
     pg.get_clog_error() << "pg " << pg.get_pgid() << ": " << errorstr;	\
   }
 
-void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
-                                    const hobject_t& hoid)
+void PGScrubber::log_object_errors(
+  const inconsistent_obj_wrapper& obj_error,
+  const hobject_t& hoid,
+  const chunk_result_t::shard_mismatches_t& mismatches)
 {
   LOG_PREFIX(PGScrubber::log_object_errors);
   const auto pgid = pg.get_pgid();
+  const bool is_ec = pg.get_pool().is_erasure();
 
   // Identify auth shard for digest and size comparisons.
   // The auth shard has selected_oi=true; decode its object_info_t for message text.
@@ -1464,11 +1460,13 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
       pg.get_clog_error() << errorstr;
       // Classic: also emits "on disk size (X) does not match object info size (Y)
       // adjusted for ondisk to (Z)" from log_object_errors.
-      // For replicated pools Z == Y; EC is not yet supported (FIXME).
+      // For replicated pools Z == Y.
       auto errorstr2 = fmt::format(
         "{} {} {} : on disk size ({}) does not match object info size ({}) adjusted for ondisk to ({})",
         m_mode_desc, pgid, hoid,
-        shard_info.size, own_oi_size, own_oi_size);
+        shard_info.size, own_oi_size,
+        pg.get_backend().object_size_to_shard_size(
+          own_oi_size, pg_shard.shard));
       ERRORDPP("{}", pg, errorstr2);
       pg.get_clog_error() << errorstr2;
     }
@@ -1503,7 +1501,7 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
 
       // Cross-shard data digest mismatch (only for non-auth shards since auth
       // compared against itself would always match).
-      if (!is_auth &&
+      if (!is_auth && !is_ec &&
           obj_error.has_data_digest_mismatch() &&
           shard_info.data_digest_present &&
           auth_si->data_digest_present &&
@@ -1562,20 +1560,31 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
                        "{}size {} != size {} from auth oi {}",
                        discrepancy ? ", " : "",
                        shard_info.size,
-                       auth_oi_size,
+                       pg.get_backend().object_size_to_shard_size(
+                         auth_oi_size, pg_shard.shard),
                        auth_oi_str);
         discrepancy = true;
         // Also emit "from shard N" for the cross-shard physical size difference.
-        fmt::format_to(std::back_inserter(out),
-                       ", size {} != size {} from shard {}",
-                       shard_info.size,
-                       auth_si->size,
-                       auth_pg_shard);
+        // The shards of an EC object can rightly differ in size.
+        if (!is_ec) {
+          fmt::format_to(std::back_inserter(out),
+                         ", size {} != size {} from shard {}",
+                         shard_info.size,
+                         auth_si->size,
+                         auth_pg_shard);
+        }
       }
 
       // Object info inconsistent (only for non-auth shards — the discrepancy is
       // that this shard's OI doesn't match the auth shard's OI).
-      if (!is_auth && obj_error.has_object_info_inconsistency()) {
+      // For EC, name only the shards that are wrong: they tell the operator
+      // which OSD missed a write.
+      const auto mismatch = mismatches.find(pg_shard);
+      const bool info_inconsistent = !is_ec ?
+        obj_error.has_object_info_inconsistency() :
+        (mismatch != mismatches.end() &&
+         mismatch->second.has_object_info_inconsistency());
+      if (!is_auth && info_inconsistent) {
         fmt::format_to(std::back_inserter(out),
                        "{}object info inconsistent ",
                        discrepancy ? ", " : "");
@@ -1706,6 +1715,9 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
     if (auth_si_ptr) {
       for (const auto& [shard_id, cand_si] : obj_error.shards) {
         if (cand_si.selected_oi) continue;
+        if (pg.get_pool().is_nonprimary_shard(shard_id_t(shard_id.shard))) {
+          continue;  // holds the object info only
+        }
         // obj_error.shards carries every evaluated shard, including ones that
         // do not hold the object at all, whose attrs map is simply empty.
         // Comparing those would synthesise an "attr name mismatch" for every
@@ -1761,7 +1773,7 @@ void PGScrubber::log_object_errors(const inconsistent_obj_wrapper& obj_error,
     // Get actual size from any shard that has it.
     for (const auto& [shard_id, shard_info] : obj_error.shards) {
       if (!shard_info.has_shard_missing()) {
-        obj_size = shard_info.size;
+        obj_size = is_ec ? auth_oi_size : shard_info.size;
         break;
       }
     }
@@ -1893,7 +1905,11 @@ void PGScrubber::emit_chunk_result(
                  kv.first.get_key() == obj_error.object.locator;
         });
       if (hoid_it != result.object_hoids.end()) {
-        log_object_errors(obj_error, hoid_it->second);
+        auto mismatches = result.shard_mismatches.find(hoid_it->second);
+        log_object_errors(
+          obj_error, hoid_it->second,
+          mismatches == result.shard_mismatches.end() ?
+            chunk_result_t::shard_mismatches_t{} : mismatches->second);
       }
     }
 

@@ -28,6 +28,10 @@ struct hobject_t;
 struct ECListener;
 class PGLog;
 
+namespace ECUtil {
+  class stripe_info_t;
+}
+
 namespace ceph::os {
   class Transaction;
 }
@@ -86,6 +90,10 @@ public:
   virtual uint64_t object_size_to_shard_size(
     uint64_t size, shard_id_t shard) const {
     return size;
+  }
+  /// The stripe layout of an erasure coded pool, or nullptr
+  virtual const ECUtil::stripe_info_t *get_stripe_info() const {
+    return nullptr;
   }
   // The predicates MissingLoc uses to decide whether an object is
   // recoverable and readable from a set of shards. The caller owns them.

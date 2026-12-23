@@ -408,9 +408,12 @@ private:
    * @param obj_error The inconsistent object with error details
    * @param hoid      Full hobject_t (with hash) for the object — used to
    *                  produce the canonical oid string in log messages.
+   * @param mismatches The shards that differ from the authoritative copy
    */
-  void log_object_errors(const inconsistent_obj_wrapper& obj_error,
-                         const hobject_t& hoid);
+  void log_object_errors(
+    const inconsistent_obj_wrapper& obj_error,
+    const hobject_t& hoid,
+    const chunk_result_t::shard_mismatches_t& mismatches);
 
   /**
    * log_snapset_errors
