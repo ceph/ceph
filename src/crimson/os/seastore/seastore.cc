@@ -3096,19 +3096,17 @@ SeaStore::Shard::_clone_range(
       *ctx.transaction,
       std::max<uint64_t>(srcoff + length, d_object_size));
   }
-  return seastar::do_with(
-    ObjectDataHandler(max_object_size),
-    [=, this, &ctx](auto &objHandler) {
-    return objHandler.clone_range(
-      ObjectDataHandler::context_t{
-	*transaction_manager,
-	*ctx.transaction,
-	*src_onode,
-	dst_onode.get()},
-      srcoff,
-      length,
-      dstoff);
-  });
+  ObjectDataHandler objHandler(max_object_size);
+  co_await _maybe_copy_on_write(ctx, *dst_onode, objHandler);
+  co_await objHandler.clone_range(
+    ObjectDataHandler::context_t{
+      *transaction_manager,
+      *ctx.transaction,
+      *src_onode,
+      dst_onode.get()},
+    srcoff,
+    length,
+    dstoff);
 }
 
 SeaStore::Shard::tm_ret
