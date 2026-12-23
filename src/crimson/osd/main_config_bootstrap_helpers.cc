@@ -9,6 +9,7 @@
 #include <seastar/core/print.hh>
 #include <seastar/core/prometheus.hh>
 #include <seastar/core/thread.hh>
+#include <seastar/core/timer.hh>
 #include <seastar/http/httpd.hh>
 #include <seastar/net/inet_address.hh>
 #include <seastar/util/closeable.hh>
@@ -63,6 +64,23 @@ seastar::future<> populate_config_from_mon()
                                                 true);
     crimson::mon::Client monc{*msgr, *auth_handler};
     msgr->set_auth_client(&monc);
+    // As the classic daemons, give up if this takes too long. Nothing can
+    // interrupt the waits below, but nothing has started yet that would need
+    // a clean end.
+    const auto timeout =
+      local_conf().get_val<std::chrono::seconds>("client_mount_timeout");
+    seastar::timer<seastar::lowres_clock> give_up{[timeout] {
+      logger().error("no configuration from a monitor after {} seconds",
+                     timeout.count());
+      fmt::print(std::cerr,
+                 "FATAL: unable to connect to cluster: no configuration from"
+                 " a monitor after {} seconds (--no-mon-config to skip)\n",
+                 timeout.count());
+      _exit(EXIT_FAILURE);
+    }};
+    if (timeout.count() > 0) {
+      give_up.arm(timeout);
+    }
     msgr->start({&monc}).get();
     auto stop_msgr = seastar::defer([&] {
       msgr->stop();
@@ -80,6 +98,7 @@ seastar::future<> populate_config_from_mon()
     monc.renew_subs().get();
     // wait for monmap and config
     monc.wait_for_config().get();
+    give_up.cancel();
     auto fsid = monc.get_fsid().to_string();
     local_conf().set_val("fsid", fsid).get();
     logger().debug("{}: got config from monitor, fsid {}", __func__, fsid);
