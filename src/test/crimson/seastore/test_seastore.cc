@@ -811,6 +811,142 @@ struct seastore_test_t :
     do_transaction(std::move(t));
   }
 
+  // An omap that needs a tree with inner nodes. A leaf has 64 KiB and an inner
+  // node has 8 KiB, so long keys make a deep tree from few leaves.
+  struct omap_shape_t {
+    size_t key_len;
+    size_t val_len;
+    int num_keys; // a multiple of 8
+    uint64_t min_depth;
+
+    // the keys sort by i
+    std::string key(int i) const {
+      auto ret = fmt::format("key{:06}", i);
+      ret.resize(key_len, '.');
+      return ret;
+    }
+    bufferlist val(int i, char first) const {
+      return to_bl(std::string(val_len, static_cast<char>(first + i % 13)));
+    }
+  };
+
+  static std::vector<omap_shape_t> get_omap_shapes() {
+    return {
+      {9, 1024, 200, 2},
+      {1000, 4096, 120, 3},
+    };
+  }
+
+  // the depth of the omap or xattr tree that was last created, split or merged
+  uint64_t get_last_omap_depth() {
+    auto &tm = seastore_shard().get_transaction_manager();
+    return tm.get_cache()->get_omap_tree_depth();
+  }
+
+  // An object with data and an omap. The omap is written by one transaction,
+  // or by many, so that there are changes of its nodes in the journal.
+  object_state_t make_omap_object(
+    int index, const omap_shape_t &shape, bool one_txn) {
+    auto obj = object_state_t{coll_name, coll, make_oid(index)};
+    const int step = one_txn ? shape.num_keys : 20;
+    for (int i = 0; i < shape.num_keys; i += step) {
+      CTransaction t;
+      if (i == 0) {
+        obj.write(*sharded_seastore, t, 0, to_bl(make_pattern(0x10000, 'a')));
+      }
+      std::map<string, bufferlist> kvs;
+      for (int k = i; k < std::min(i + step, shape.num_keys); ++k) {
+        // leave room for the keys that change_omap() adds
+        kvs[shape.key(2 * k)] = shape.val(2 * k, 'a');
+      }
+      obj.set_omaps(t, kvs);
+      do_transaction(std::move(t));
+    }
+    EXPECT_GE(get_last_omap_depth(), shape.min_depth);
+    return obj;
+  }
+
+  enum class omap_change_t { SET, RMKEYS, RMKEYRANGE, CLEAR, ALL };
+  static constexpr omap_change_t ALL_OMAP_CHANGES[] = {
+    omap_change_t::SET, omap_change_t::RMKEYS, omap_change_t::RMKEYRANGE,
+    omap_change_t::CLEAR, omap_change_t::ALL};
+
+  void change_omap(
+    object_state_t &obj,
+    CTransaction &t,
+    const omap_shape_t &shape,
+    omap_change_t change,
+    char first) {
+    const int end = 2 * shape.num_keys;
+    const bool all = change == omap_change_t::ALL;
+    if (change == omap_change_t::CLEAR) {
+      obj.omap.clear();
+      t.omap_clear(coll_name, obj.oid);
+    }
+    if (all || change == omap_change_t::SET ||
+        change == omap_change_t::CLEAR) {
+      std::map<string, bufferlist> kvs;
+      // some keys of each leaf, and new keys that split the leaves
+      for (int i = 0; i < end; i += 14) {
+        kvs[shape.key(i)] = shape.val(i, first);
+      }
+      for (int i = end / 4 + 1; i < end / 2; i += 2) {
+        kvs[shape.key(i)] = shape.val(i, first);
+      }
+      obj.set_omaps(t, kvs);
+    }
+    if (all || change == omap_change_t::RMKEYS) {
+      // most of the keys, so that nodes are merged
+      std::set<std::string> keys;
+      for (int i = 0; i < end / 2; ++i) {
+        if (i % 10) {
+          keys.insert(shape.key(i));
+        }
+      }
+      obj.rm_omaps(t, keys);
+    }
+    if (all || change == omap_change_t::RMKEYRANGE) {
+      // from a key that exists up to one that doesn't
+      auto it = obj.omap.lower_bound(shape.key(end / 8 * 5));
+      const auto last = shape.key(end / 8 * 7 + 1);
+      if (it != obj.omap.end() && it->first < last) {
+        const std::string from = it->first;
+        obj.rm_omap_range(t, from, last);
+      }
+    }
+  }
+
+  void check_omap_object(object_state_t &obj) {
+    SCOPED_TRACE(obj.oid.generation);
+    EXPECT_EQ(obj.get_omaps(*sharded_seastore, std::string()), obj.omap);
+    int i = 0;
+    for (auto &[key, val] : obj.omap) {
+      if (i++ % 16 == 0) {
+        obj.check_omap_key(*sharded_seastore, key);
+      }
+    }
+    obj.read(*sharded_seastore, 0, obj.contents.length());
+    obj.check_size(*sharded_seastore);
+  }
+
+  object_state_t rename_object(
+    CTransaction &t, const object_state_t &from, const ghobject_t &to) {
+    auto ret = object_state_t{coll_name, coll, to};
+    t.collection_move_rename(coll_name, from.oid, coll_name, to);
+    ret.contents = from.contents;
+    ret.omap = from.omap;
+    return ret;
+  }
+
+  // Keep the start of an object in a rollback object and overwrite it, which
+  // moves its omap and xattrs (copy-on-write).
+  void overwrite_start(CTransaction &t, object_state_t &obj, gen_t gen) {
+    const auto gen_oid = make_gen_oid(obj.oid, gen);
+    t.touch(coll_name, gen_oid);
+    t.clone_range(coll_name, obj.oid, gen_oid, 0, 0x1000, 0);
+    obj.write(*sharded_seastore, t, 0, to_bl(std::string(0x1000, '#')));
+  }
+
   // clone_range() onto a new or an existing object, for ranges that match,
   // surround, or partly overlap what was written there just before
   void test_clone_range_onto(
@@ -1190,6 +1326,64 @@ TEST_P(seastore_test_t, collection_split_with_omap)
       ASSERT_NE(it, kvs.end()) << "missing omap key " << k;
       EXPECT_EQ(it->second, v) << "wrong value for omap key " << k;
     }
+  });
+}
+
+// A split moves the omap and the xattrs of an object. Both are trees with an
+// inner node, which was changed after it was written, because leaves were split
+// later on. The nodes are in the cache. See tracker 84539.
+TEST_P(seastore_test_t, collection_split_with_large_omap_and_xattrs)
+{
+  run_async([this] {
+    coll_t src_cid{spg_t{pg_t{1, 0}}};
+    coll_t dst_cid{spg_t{pg_t{17, 0}}};
+    auto src_coll = sharded_seastore->create_new_collection(src_cid).get();
+    auto dst_coll = sharded_seastore->create_new_collection(dst_cid).get();
+    {
+      CTransaction t;
+      t.create_collection(src_cid, 0);
+      t.create_collection(dst_cid, 0);
+      do_transaction(std::move(t));
+    }
+
+    auto src_obj = object_state_t{src_cid, src_coll, make_oid(0)};
+    std::map<string, bufferlist> attrs;
+    for (int i = 0; i < 6; ++i) {
+      CTransaction t;
+      src_obj.touch(t);
+      std::map<string, bufferlist> kvs;
+      for (int k = 40 * i; k < 40 * (i + 1); ++k) {
+        kvs[fmt::format("key{:06}", k)] = to_bl(std::string(1024, 'a' + k % 13));
+      }
+      src_obj.set_omaps(t, kvs);
+      for (int k = 4 * i; k < 4 * (i + 1); ++k) {
+        auto name = fmt::format("attr{:02}", k);
+        attrs[name] = to_bl(std::string(12 << 10, 'a' + k % 13));
+        t.setattr(src_cid, src_obj.oid, name, attrs[name]);
+      }
+      do_transaction(std::move(t));
+    }
+
+    auto check = [&attrs, this](object_state_t &obj) {
+      EXPECT_EQ(obj.get_omaps(*sharded_seastore, std::string()), obj.omap);
+      auto ret = obj.get_attrs(*sharded_seastore);
+      EXPECT_EQ(ret.size(), attrs.size());
+      for (auto &[name, val] : attrs) {
+        SCOPED_TRACE(name);
+        EXPECT_EQ(obj.get_attr(*sharded_seastore, name), val);
+      }
+    };
+    check(src_obj);
+
+    {
+      CTransaction t;
+      t.split_collection(src_cid, 0, 0, dst_cid);
+      do_transaction(std::move(t));
+    }
+    auto dst_obj = object_state_t{dst_cid, dst_coll, src_obj.oid};
+    dst_obj.omap = src_obj.omap;
+    check(dst_obj);
+    check(dst_obj);
   });
 }
 
@@ -2632,6 +2826,73 @@ TEST_P(seastore_test_t, batch_try_rename)
   });
 }
 
+// An omap tree that is moved while its nodes are in the cache. The inner node
+// was changed after it was written, because leaves were split later on.
+TEST_P(seastore_test_t, rename_after_omap_split)
+{
+  run_async([this] {
+    int next_key = 0;
+    auto add_keys = [&next_key](object_state_t &obj, CTransaction &t, int num) {
+      std::map<string, bufferlist> kvs;
+      for (int i = 0; i < num; ++i) {
+        kvs[fmt::format("key{:06}", next_key++)] = make_bufferlist(1024);
+      }
+      obj.set_omaps(t, kvs);
+    };
+    auto check = [this](object_state_t &obj) {
+      EXPECT_EQ(obj.get_omaps(*sharded_seastore, std::string()), obj.omap);
+    };
+    std::vector<object_state_t> renamed;
+    int index = 0;
+    // the last split commits before the rename, or is part of its transaction
+    for (bool same_txn : {false, true}) {
+      SCOPED_TRACE(same_txn);
+      auto head = object_state_t{coll_name, coll, make_oid(index++)};
+      auto gen = object_state_t{coll_name, coll, make_gen_oid(head.oid, 1)};
+      for (int i = 0; i < 8; ++i) {
+        CTransaction t;
+        head.touch(t);
+        add_keys(head, t, 40);
+        do_transaction(std::move(t));
+      }
+      check(head);
+      {
+        CTransaction t;
+        if (same_txn) {
+          add_keys(head, t, 80);
+        }
+        t.collection_move_rename(coll_name, head.oid, coll_name, gen.oid);
+        do_transaction(std::move(t));
+      }
+      gen.omap = head.omap;
+      EXPECT_FALSE(object_exists(head.oid));
+      check(gen);
+      // change every leaf, and add new ones
+      for (int i = 0; i < 4; ++i) {
+        CTransaction t;
+        std::map<string, bufferlist> kvs;
+        for (int k = i; k < next_key; k += 20) {
+          if (auto key = fmt::format("key{:06}", k); gen.omap.contains(key)) {
+            kvs[key] = make_bufferlist(512);
+          }
+        }
+        gen.set_omaps(t, kvs);
+        add_keys(gen, t, 40);
+        do_transaction(std::move(t));
+        check(gen);
+      }
+      renamed.push_back(gen);
+    }
+    // the same after reading everything from the device
+    restart();
+    coll = sharded_seastore->open_collection(coll_name).get();
+    ASSERT_TRUE(coll);
+    for (auto &obj : renamed) {
+      check(obj);
+    }
+  });
+}
+
 // A rename moves the extents of an object. They may have been changed by the
 // same transaction, or by another one of the batch.
 TEST_P(seastore_test_t, rename_after_mutation)
@@ -2699,6 +2960,224 @@ TEST_P(seastore_test_t, rename_after_mutation)
     for (auto &obj : renamed) {
       check(obj);
     }
+  });
+}
+
+// The omap of an object is moved to other addresses, and the same transaction
+// goes on using it.
+TEST_P(seastore_test_t, omap_changes_after_move)
+{
+  run_async([this] {
+    enum class move_t { RENAME, COW, COW_AND_RENAME, RENAME_TWICE };
+    const auto empty = get_lba_counts();
+
+    auto test_move = [this](
+      const omap_shape_t &shape, move_t move, int first_index) {
+      std::vector<object_state_t> heads;
+      int index = first_index;
+      for ([[maybe_unused]] auto change : ALL_OMAP_CHANGES) {
+        heads.push_back(make_omap_object(index, shape, index & 1));
+        ++index;
+      }
+      // so that the nodes are not in memory
+      restart();
+      coll = sharded_seastore->open_collection(coll_name).get();
+
+      std::vector<object_state_t> moved;
+      index = first_index;
+      for (auto change : ALL_OMAP_CHANGES) {
+        SCOPED_TRACE(index);
+        auto &head = heads[index - first_index];
+        // vary what state the nodes are in when they are moved
+        if (index & 2) {
+          check_omap_object(head);
+        }
+        CTransaction t;
+        if (index & 4) {
+          change_omap(head, t, shape, omap_change_t::SET, 'b');
+        }
+        if (move == move_t::COW || move == move_t::COW_AND_RENAME) {
+          overwrite_start(t, head, 1);
+        }
+        if (move == move_t::COW) {
+          moved.push_back(head);
+        } else {
+          auto gen = rename_object(t, head, make_gen_oid(head.oid, 2));
+          if (move == move_t::RENAME_TWICE) {
+            moved.push_back(
+              rename_object(t, gen, make_gen_oid(head.oid, 3)));
+          } else {
+            moved.push_back(gen);
+          }
+        }
+        auto &obj = moved.back();
+        change_omap(obj, t, shape, change, 'c');
+        do_transaction(std::move(t));
+        EXPECT_EQ(object_exists(head.oid), move == move_t::COW);
+        check_omap_object(obj);
+
+        CTransaction t2;
+        change_omap(obj, t2, shape, omap_change_t::ALL, 'd');
+        do_transaction(std::move(t2));
+        check_omap_object(obj);
+        ++index;
+      }
+
+      restart();
+      coll = sharded_seastore->open_collection(coll_name).get();
+      for (auto &obj : moved) {
+        SCOPED_TRACE(obj.oid.hobj.oid.name);
+        check_omap_object(obj);
+        CTransaction t;
+        change_omap(obj, t, shape, omap_change_t::ALL, 'e');
+        do_transaction(std::move(t));
+        check_omap_object(obj);
+
+        CTransaction t2;
+        t2.remove(coll_name, obj.oid);
+        t2.remove(coll_name, make_gen_oid(obj.oid, 1));
+        do_transaction(std::move(t2));
+      }
+    };
+
+    int index = 0;
+    for (auto &shape : get_omap_shapes()) {
+      for (auto move : {move_t::RENAME, move_t::COW,
+                        move_t::COW_AND_RENAME, move_t::RENAME_TWICE}) {
+        SCOPED_TRACE(fmt::format(
+          "depth {}, move {}", shape.min_depth, static_cast<int>(move)));
+        test_move(shape, move, index);
+        index += std::size(ALL_OMAP_CHANGES);
+      }
+    }
+    // no node was left behind
+    EXPECT_EQ(get_lba_counts().total(), empty.total());
+  });
+}
+
+// The same if the transactions that move and use the omap are committed as one
+// batch: an object is deleted, and the delete is rolled back.
+TEST_P(seastore_test_t, omap_changes_after_move_in_batch)
+{
+  run_async([this] {
+    int index = 0;
+    for (auto &shape : get_omap_shapes()) {
+      std::vector<object_state_t> moved;
+      for (auto change : ALL_OMAP_CHANGES) {
+        SCOPED_TRACE(index);
+        auto head = make_omap_object(index, shape, index & 1);
+        ++index;
+
+        // the first one keeps the store busy, the others are one batch
+        std::vector<CTransaction> txns(5);
+        txns[0] = make_write_txn(coll_name, make_oid(100), 4096, 'z');
+        auto gen = rename_object(txns[1], head, make_gen_oid(head.oid, 1));
+        change_omap(gen, txns[2], shape, change, 'b');
+        auto back = rename_object(txns[3], gen, head.oid);
+        change_omap(back, txns[4], shape, omap_change_t::ALL, 'c');
+        EXPECT_EQ(submit_concurrently(std::move(txns)), 2u);
+        EXPECT_FALSE(object_exists(gen.oid));
+        check_omap_object(back);
+
+        CTransaction t;
+        change_omap(back, t, shape, omap_change_t::SET, 'd');
+        do_transaction(std::move(t));
+        check_omap_object(back);
+        moved.push_back(back);
+      }
+      restart();
+      coll = sharded_seastore->open_collection(coll_name).get();
+      for (auto &obj : moved) {
+        SCOPED_TRACE(obj.oid.hobj.oid.name);
+        check_omap_object(obj);
+        obj.remove(*sharded_seastore);
+      }
+    }
+  });
+}
+
+// The transactions of an EC pool for an object with more than 64 KiB of xattrs:
+// a partial overwrite, and the rollback of a delete together with that of the
+// overwrite before it.
+TEST_P(seastore_test_t, ec_many_xattrs)
+{
+  run_async([this] {
+    const auto empty = get_lba_counts();
+    std::map<string, bufferlist> attrs;
+    auto head = object_state_t{coll_name, coll, make_oid(0)};
+    auto set_attr = [&](CTransaction &t, int i, char fill) {
+      auto name = fmt::format("attr{:02}", i);
+      auto val = to_bl(std::string(12 << 10, fill));
+      t.setattr(coll_name, head.oid, name, val);
+      attrs[name] = val;
+    };
+    auto rm_attr = [&](CTransaction &t, int i) {
+      auto name = fmt::format("attr{:02}", i);
+      t.rmattr(coll_name, head.oid, name);
+      attrs.erase(name);
+    };
+    auto check = [&] {
+      head.read(*sharded_seastore, 0, head.contents.length());
+      auto ret = head.get_attrs(*sharded_seastore);
+      EXPECT_EQ(ret.size(), attrs.size());
+      for (auto &[name, val] : attrs) {
+        SCOPED_TRACE(name);
+        EXPECT_EQ(head.get_attr(*sharded_seastore, name), val);
+      }
+    };
+
+    CTransaction create;
+    head.write(*sharded_seastore, create, 0, to_bl(make_pattern(0x10000, 'a')));
+    for (int i = 0; i < 20; ++i) {
+      set_attr(create, i, 'a');
+    }
+    do_transaction(std::move(create));
+    EXPECT_GE(get_last_omap_depth(), 2u);
+    check();
+
+    const auto old_contents = head.contents;
+    const auto old_attrs = attrs;
+    {
+      CTransaction t;
+      overwrite_start(t, head, 1);
+      set_attr(t, 7, 'b');
+      set_attr(t, 20, 'b');
+      rm_attr(t, 3);
+      do_transaction(std::move(t));
+    }
+    check();
+    {
+      CTransaction t;
+      std::ignore = rename_object(t, head, make_gen_oid(head.oid, 2));
+      do_transaction(std::move(t));
+      EXPECT_FALSE(object_exists(head.oid));
+    }
+    {
+      CTransaction t;
+      t.remove(coll_name, head.oid);
+      t.collection_move_rename(
+        coll_name, make_gen_oid(head.oid, 2), coll_name, head.oid);
+      set_attr(t, 7, 'a');
+      set_attr(t, 3, 'a');
+      rm_attr(t, 20);
+      t.clone_range(
+        coll_name, make_gen_oid(head.oid, 1), head.oid, 0, 0x1000, 0);
+      t.remove(coll_name, make_gen_oid(head.oid, 1));
+      do_transaction(std::move(t));
+    }
+    head.contents = old_contents;
+    EXPECT_EQ(attrs, old_attrs);
+    check();
+    restart();
+    coll = sharded_seastore->open_collection(coll_name).get();
+    ASSERT_TRUE(coll);
+    check();
+    {
+      CTransaction t;
+      t.remove(coll_name, head.oid);
+      do_transaction(std::move(t));
+    }
+    EXPECT_EQ(get_lba_counts().total(), empty.total());
   });
 }
 

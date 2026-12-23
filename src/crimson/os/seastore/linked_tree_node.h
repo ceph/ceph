@@ -12,12 +12,12 @@ namespace crimson::os::seastore {
 template <typename ParentT>
 class child_pos_t {
 public:
-  child_pos_t(TCachedExtentRef<ParentT> stable_parent, btreenode_pos_t pos)
-    : stable_parent(stable_parent), pos(pos) {}
+  child_pos_t(TCachedExtentRef<ParentT> parent, btreenode_pos_t pos)
+    : parent(parent), pos(pos) {}
 
   TCachedExtentRef<ParentT> get_parent() {
-    ceph_assert(stable_parent);
-    return stable_parent;
+    ceph_assert(parent);
+    return parent;
   }
   btreenode_pos_t get_pos() {
     return pos;
@@ -27,7 +27,8 @@ public:
     get_parent()->link_child(c, pos);
   }
 private:
-  TCachedExtentRef<ParentT> stable_parent;
+  // stable, or a pending node of a moved tree, see ParentNode
+  TCachedExtentRef<ParentT> parent;
   btreenode_pos_t pos = std::numeric_limits<btreenode_pos_t>::max();
 };
 
@@ -338,6 +339,14 @@ class ParentNode {
    * 	   the lba range of this node overlaps.
    * 4. EXIST_CLEAN and EXIST_MUTATION_PENDING belong to 3 above (except that they
    * 	cannot be rewritten) because their parents must be mutated upon remapping.
+   * 5. if this transaction moved the whole tree to other laddrs (only omap
+   * 	trees, see TransactionManager::move_region()), all nodes are pending and
+   * 	have no relation to the retired nodes at the old laddrs:
+   * 	a. parent is empty, or points at the pending parent
+   * 	b. prior_instance is empty
+   * 	c. child pointers are null, or point at pending children. The others are
+   * 	   loaded by laddr and then linked, as for stable nodes.
+   * 	d. copy_sources is empty, also after split/merge/balance
    */
 public:
   std::pair<bool, TCachedExtentRef<T>> resolve_transaction(
@@ -393,7 +402,7 @@ public:
     if (is_valid_child_ptr(child)) {
       return etvr.get_extent_viewable_by_trans<ChildT>(
         t, static_cast<ChildT*>(child));
-    } else if (me.is_pending()) {
+    } else if (me.has_stable_source()) {
       auto &sparent = me.get_stable_for_key(key);
       auto spos = sparent.lower_bound(key).get_offset();
       auto child = sparent.children[spos];
@@ -404,6 +413,7 @@ public:
 	return child_pos_t<T>(&sparent, spos);
       }
     } else {
+      // me is stable, or a node of a moved tree
       return child_pos_t<T>(&me, pos);
     }
   }
@@ -413,8 +423,8 @@ public:
     assert(pos < me.get_size());
     assert(pos < children.capacity());
     assert(child);
-    ceph_assert(me.is_stable());
-    assert(child->_is_stable());
+    // both are stable, or both are pending nodes of a moved tree
+    ceph_assert(me.is_stable() == child->_is_stable());
     if (unlikely(children[pos] != nullptr)) {
       assert(is_valid_child_ptr(children[pos]));
     }
@@ -619,6 +629,30 @@ protected:
     }
   }
 
+  // Whether children may be linked to a stable node that this was made from
+  bool has_stable_source() const {
+    return down_cast().is_mutation_pending() || !copy_sources.empty();
+  }
+
+  // This node was moved to another laddr, and what it was made from is retired
+  void drop_copy_sources(Transaction &t) {
+    auto &me = down_cast();
+    ceph_assert(me.is_pending() && !me.is_mutation_pending());
+    for (auto &cs : copy_sources) {
+      cs->del_copy_dest(t, &me);
+    }
+    copy_sources.clear();
+  }
+
+  // Children that this transaction created are moved in place: keep them linked
+  void take_children_from_moved(T &src) {
+    ceph_assert(copy_sources.empty());
+    if (src.is_mutation_pending()) {
+      children = std::move(src.children);
+      adjust_ptracker_for_children();
+    }
+  }
+
   T& get_stable_for_key(node_key_t key) const {
     auto &me = down_cast();
     ceph_assert(me.is_pending());
@@ -649,7 +683,7 @@ protected:
       copy_src->add_copy_dest(t, &dest);
       dest.copy_sources.emplace(copy_src);
     } else {
-      ceph_assert(src.is_initial_pending());
+      // empty for EXIST_CLEAN and EXIST_MUTATION_PENDING
       for (auto &cs : src.copy_sources) {
 	cs->add_copy_dest(t, &dest);
       }
@@ -1014,7 +1048,7 @@ protected:
     } else if (is_valid_child_ptr(child)) {
       return etvr.peek_extent_viewable_by_trans(
 	t, dynamic_cast<CachedExtent*>(child));
-    } else if (me.is_pending()) {
+    } else if (me.has_stable_source()) {
       auto &sparent = me.get_stable_for_key(key);
       auto spos = sparent.lower_bound(key).get_offset();
       auto child = sparent.children[spos];

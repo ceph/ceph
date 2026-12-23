@@ -195,4 +195,84 @@ function TEST_ec_omap_recovery() {
     check_no_crash $dir || return 1
 }
 
+# replace.py <pool> <rounds>: objects whose omap takes more than one node of a
+# tree in SeaStore. Each gets one more omap update and is then removed. The
+# transaction of the removal renames the object, to be able to undo it, and
+# applies the omap update to the renamed object.
+function make_replace_client() {
+    cat > $1/replace.py <<'EOF_CLIENT'
+import sys
+import rados
+
+pool, rounds = sys.argv[1], int(sys.argv[2])
+names = [f'large{i}' for i in range(16)]
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.connect()
+ioctx = cluster.open_ioctx(pool)
+
+
+def set_omap(name, keys, value):
+    with rados.WriteOpCtx() as op:
+        ioctx.set_omap(op, keys, tuple(value for _ in keys))
+        return ioctx.operate_aio_write_op(op, name)
+
+
+def get_omap(name):
+    with rados.ReadOpCtx() as op:
+        entries, _ = ioctx.get_omap_vals(op, '', '', 1000)
+        ioctx.operate_read_op(op, name)
+        return dict(entries)
+
+
+def wait(writes):
+    for write in writes:
+        write.wait_for_complete()
+        if write.get_return_value():
+            sys.exit(f'a write failed: {write.get_return_value()}')
+
+
+big = b'x' * (4 << 20)
+wrong = 0
+for n in range(rounds):
+    # SeaStore has a limit of 16 KB for a value
+    value = b'%08d' % n * 1500
+    keys = tuple(f'key{i:02}' for i in range(12))
+    wait([set_omap(name, keys, value) for name in names])
+    for name in names:
+        # The shards apply an omap update with a later write, or at once if
+        # the PG is idle. The big write is on its way before the update is
+        # complete, so the first one that can apply it is the removal.
+        update = set_omap(name, ('key05', 'new'), b'changed')
+        busy = ioctx.aio_write_full('busy', big)
+        update.wait_for_complete()
+        remove = ioctx.aio_remove(name)
+        wait([update, remove, busy, set_omap(name, ('again',), b'%d' % n)])
+    for name in names:
+        if get_omap(name) != {'again': b'%d' % n}:
+            print(f'WRONG {name}: its keys are {sorted(get_omap(name))}')
+            wrong = 1
+sys.exit(wrong)
+EOF_CLIENT
+}
+
+function TEST_ec_omap_large_and_removed() {
+    local dir=$1
+
+    setup_ec_pool $dir || return 1
+    make_replace_client $dir
+    timeout 300 python3 $dir/replace.py ecpool 30 &
+    local pid=$!
+    # the client waits for ever if two OSDs are gone
+    while kill -0 $pid 2>/dev/null; do
+        if ! check_no_crash $dir; then
+            kill $pid
+            return 1
+        fi
+        sleep 1
+    done
+    wait $pid || return 1
+    check_no_crash $dir || return 1
+}
+
 main ec-omap "$@"
