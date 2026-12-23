@@ -184,7 +184,7 @@ function put_objects() {
 
 # The only OSD that should have the last version of an object has lost it. The
 # primary must not ask for it again and again: the object is unfound, and can
-# be deleted.
+# be deleted. The primary has to recover all others before it gives up.
 function TEST_last_source_lost_its_copy() {
     local dir=$1
 
@@ -198,6 +198,7 @@ function TEST_last_source_lost_its_copy() {
     wait_for_peered || return 1
     make_file $dir/lost 64
     timeout 120 rados -p $POOL put lost $dir/lost || return 1
+    put_objects $dir $(seq -f obj%g 1 20) || return 1
     stop_osd $dir $source || return 1
     store_tool $dir $source lost remove || return 1
     start_osd $source || return 1
@@ -205,6 +206,10 @@ function TEST_last_source_lost_its_copy() {
 
     wait_for_pg_state recovery_unfound || return 1
     timeout 60 ceph pg $PG list_unfound | jq -e '.num_unfound == 1' || return 1
+    if ! timeout 60 ceph pg $PG list_unfound | jq -e '.num_missing == 1'; then
+        echo "WRONG: other objects were not recovered"
+        return 1
+    fi
     same_data $dir/kept.data kept || return 1
     timeout 120 ceph pg $PG mark_unfound_lost delete || return 1
     wait_for_clean || return 1

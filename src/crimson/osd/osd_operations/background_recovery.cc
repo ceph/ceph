@@ -108,15 +108,12 @@ UrgentRecovery::do_recovery()
     return seastar::make_ready_future<seastar::stop_iteration>(seastar::stop_iteration::yes);
   }
 
-  return pg->find_unfound(epoch_started
-  ).then_interruptible([this] {
-    return with_blocking_event<RecoveryBackend::RecoveryBlockingEvent,
-			       interruptor>([this] (auto&& trigger) {
-      return pg->get_recovery_handler()->recover_missing(
-	trigger, soid, need, false);
-    }).then_interruptible([] {
-      return seastar::make_ready_future<seastar::stop_iteration>(seastar::stop_iteration::yes);
-    });
+  return with_blocking_event<RecoveryBackend::RecoveryBlockingEvent,
+			     interruptor>([this] (auto&& trigger) {
+    return pg->get_recovery_handler()->recover_missing(
+      trigger, soid, need, false);
+  }).then_interruptible([] {
+    return seastar::make_ready_future<seastar::stop_iteration>(seastar::stop_iteration::yes);
   });
 }
 
@@ -159,15 +156,12 @@ PglogBasedRecovery::do_recovery()
   if (pg->has_reset_since(epoch_started)) {
     return seastar::make_ready_future<seastar::stop_iteration>(seastar::stop_iteration::yes);
   }
-  return pg->find_unfound(epoch_started
-  ).then_interruptible([this] {
-    return with_blocking_event<RecoveryBackend::RecoveryBlockingEvent,
-			       interruptor>([this] (auto&& trigger) {
-      return pg->get_recovery_handler()->start_recovery_ops(
-	trigger,
-	*this,
-	crimson::common::local_conf()->osd_recovery_max_single_start);
-    });
+  return with_blocking_event<RecoveryBackend::RecoveryBlockingEvent,
+			     interruptor>([this] (auto&& trigger) {
+    return pg->get_recovery_handler()->start_recovery_ops(
+      trigger,
+      *this,
+      crimson::common::local_conf()->osd_recovery_max_single_start);
   });
 }
 

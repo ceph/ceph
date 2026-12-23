@@ -2,12 +2,14 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <fmt/ranges.h>
 
+#include <seastar/core/sleep.hh>
 #include <seastar/util/later.hh>
 
 #include "crimson/common/coroutine.h"
@@ -77,6 +79,26 @@ PGRecovery::start_recovery_ops(
   max_to_start -= start_primary_recovery_ops(trigger, max_to_start, &started);
   if (max_to_start > 0) {
     max_to_start -= start_replica_recovery_ops(trigger, max_to_start, &started);
+  }
+  if (started.empty() && pg->get_peering_state().needs_recovery()) {
+    // All that is left waits for something else, and our caller tries again
+    // as soon as we return. Wait for one of the recoveries in progress, such
+    // as that of a head which a client needs. After the last one, only the
+    // unfound objects are left, and the clones of unfound heads.
+    auto& recovering = pg->get_recovery_backend()->recovering;
+    if (auto it = recovering.begin(); it != recovering.end()) {
+      DEBUGDPP("nothing to start, waiting for {}", *pg->get_dpp(), it->first);
+      started.emplace_back(it->second->wait_for_recovered(trigger));
+    } else if (pg->get_peering_state().have_unfound()) {
+      DEBUGDPP("nothing to start, giving up", *pg->get_dpp());
+      // this cancels recover_op
+      started.emplace_back(
+        static_cast<crimson::osd::PG*>(pg)->find_unfound(
+          recover_op.get_epoch_started()));
+    } else {
+      DEBUGDPP("nothing to start", *pg->get_dpp());
+      started.emplace_back(seastar::sleep(std::chrono::milliseconds(10)));
+    }
   }
 
   co_await interruptor::when_all_succeed(std::move(started));
@@ -744,8 +766,9 @@ PGRecovery::push_for_backfill(hobject_t obj)
         WARNDPP("{} is unfound, backfill cannot push {}",
                 *pg->get_dpp(), soid, obj);
         it->second.on_hold = true;
-        start_peering_event_operation_listener(
-          PeeringState::UnfoundBackfill());
+        co_await static_cast<crimson::osd::PG*>(pg)->find_unfound(
+          pg->get_osdmap_epoch());
+        // another push_for_backfill() may be at work for obj by now
         co_return;
       }
 
