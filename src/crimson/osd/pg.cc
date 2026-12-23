@@ -2916,6 +2916,26 @@ static std::optional<hobject_t> get_mapped_clone(
   }
 }
 
+/// The snapshots that a snap mapper entry is about, none if it is malformed
+static std::set<snapid_t> get_mapped_snaps(
+  const std::string &key,
+  const ceph::bufferlist &value)
+{
+  try {
+    auto p = value.cbegin();
+    if (SnapMapper::is_mapping(key)) {
+      SnapMapper::Mapping mapping;
+      decode(mapping, p);
+      return {mapping.snap};
+    }
+    SnapMapper::object_snaps object;
+    decode(object, p);
+    return object.snaps;
+  } catch (const ceph::buffer::error&) {
+    return {};
+  }
+}
+
 seastar::future<> PG::rewrite_snap_mapper(
   crimson::os::BackendStore store,
   crimson::os::CollectionRef coll,
@@ -3054,8 +3074,12 @@ struct merging_pg_t {
 /// An earlier version left the snap mapper keys of the clones with the parent
 /// when it split a PG. After a merge with the PG that has such a clone, they
 /// count again. Returns the keys for which that would be wrong: those of
-/// clones that are gone, and of clones that their own PG has keys for.
+/// clones that are gone, and of clones that their own PG has other keys for.
 /// 'entries' are from the snap mapper object of 'holder'.
+///
+/// A clone has one key by its name, with its snapshots, and one for each
+/// snapshot. If a merge is repeated, only the first of them may have been
+/// copied to the target, so that one alone does not make the others obsolete.
 static seastar::future<std::set<std::string>> find_obsolete_keys(
   const std::vector<merging_pg_t> &pgs,
   const merging_pg_t &holder,
@@ -3098,16 +3122,26 @@ static seastar::future<std::set<std::string>> find_obsolete_keys(
       clones, max_lookups,
       [&, pg=pg](const auto &clone_and_keys) -> seastar::future<> {
         const auto &[clone, keys] = clone_and_keys;
-        bool needed = false;
-        if (!known.contains(snap_mapper.to_object_key(clone))) {
-          needed = co_await crimson::os::with_store<
-            &crimson::os::FuturizedStore::Shard::exists>(
-              pg->store, pg->coll,
-              ghobject_t(clone, ghobject_t::NO_GEN, pg->pgid.shard), 0
-          ).handle_error(
-            crimson::ct_error::assert_all("error looking up a clone"));
+        const auto object_key = snap_mapper.to_object_key(clone);
+        if (const auto it = known.find(object_key); it != known.end()) {
+          const auto snaps = get_mapped_snaps(it->first, it->second);
+          for (const auto &key : keys) {
+            const auto key_snaps = get_mapped_snaps(key, entries.at(key));
+            if (key == object_key ||
+                !std::includes(snaps.begin(), snaps.end(),
+                               key_snaps.begin(), key_snaps.end())) {
+              obsolete.insert(key);
+            }
+          }
+          co_return;
         }
-        if (!needed) {
+        const bool exists = co_await crimson::os::with_store<
+          &crimson::os::FuturizedStore::Shard::exists>(
+            pg->store, pg->coll,
+            ghobject_t(clone, ghobject_t::NO_GEN, pg->pgid.shard), 0
+        ).handle_error(
+          crimson::ct_error::assert_all("error looking up a clone"));
+        if (!exists) {
           obsolete.insert(keys.begin(), keys.end());
         }
       });
