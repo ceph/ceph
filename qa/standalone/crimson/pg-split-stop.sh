@@ -47,8 +47,7 @@ function stopped_in_split() {
     local dir=$1
     local osd=$2
     local pool
-    pool=$(ceph osd pool ls detail -f json |
-        jq ".[] | select(.pool_name == \"$POOL\") | .pool_id") || return 1
+    pool=$(get_pool_id) || return 1
     awk -v pool="$pool." '
         /PGAdvanceMap::split_pg: PGAdvanceMap\(pg=/ {
             pg = $0

@@ -131,6 +131,19 @@ function TEST_ec_merge() {
     merge_test $1 erasure
 }
 
+function TEST_ec_merge_seastore() {
+    local STORE=seastore
+    merge_test $1 erasure
+}
+
+# SeaStore merges only PGs of one reactor. The new PGs of a split stay on the
+# reactor of the old one.
+function TEST_replicated_merge_seastore_reactors() {
+    local STORE=seastore
+    local REACTORS=2
+    merge_test $1 replicated
+}
+
 # The OSDs load the new PGs from their stores.
 function split_restart_test() {
     local dir=$1

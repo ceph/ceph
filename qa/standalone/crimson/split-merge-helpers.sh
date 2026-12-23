@@ -58,6 +58,11 @@ function create_test_pool() {
     wait_for_clean || return 1
 }
 
+function get_pool_id() {
+    ceph osd pool ls detail -f json |
+        jq ".[] | select(.pool_name == \"$POOL\") | .pool_id"
+}
+
 function save_command_lines() {
     local dir=$1
     local id
