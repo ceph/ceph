@@ -2746,6 +2746,30 @@ TEST_P(log_manager_large_value_test_t, trim_limit_in_old_large_value)
   });
 }
 
+// The numbers in the missing items of clones 4 and 5 of an object look like
+// the ends of a range of log keys. The one of clone 45 sorts between them.
+TEST_P(log_manager_large_value_test_t, remove_missing_items_of_clones)
+{
+  run_async([this] {
+    auto root = init_root();
+    const std::string prefix = "missing/0000000000000003.E915304E.";
+    const std::set<std::string> removed = {prefix + "4.obj", prefix + "5.obj"};
+    const std::string kept = prefix + "45.obj";
+    EXPECT_FALSE(log_manager::is_continuous_fixed_width(removed));
+    ASSERT_LT(*removed.begin(), kept);
+    ASSERT_LT(kept, *removed.rbegin());
+    kvs_t kvs = log_write(LOG_VAL);
+    for (auto &key : removed) {
+      kvs[key] = rand_buffer(100);
+    }
+    kvs[kept] = rand_buffer(100);
+    set(root, kvs);
+    rm_keys(root, removed);
+    EXPECT_TRUE(has_key(root, kept));
+    check(root);
+  });
+}
+
 // Both bounds are inclusive. A range that ends before it begins is empty, and
 // so is one with an empty string as its end.
 TEST_P(log_manager_large_value_test_t, remove_range_bounds)
