@@ -76,6 +76,12 @@ ECRecoveryBackend::recover_object(
     auto& op = recovery_ops[soid];
     op = ECCommon::RecoveryBackend::recover_object(soid, version, head, obc);
     assert(soid == op.hoid);
+    if (op.missing_on.empty()) {
+      logger().debug("recover_object: no shard misses {} any more", soid);
+      recovery_ops.erase(soid);
+      pg.get_recovery_handler()->abandon_recovery(soid);
+      return interruptor::now();
+    }
     RecoveryMessages m;
     continue_recovery_op(op, &m);
     dispatch_recovery_messages(m, pg.get_recovery_op_priority());
