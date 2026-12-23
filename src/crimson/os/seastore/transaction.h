@@ -413,6 +413,12 @@ public:
   void post_stable_extent_paddr_mod(
     read_set_item_t<Transaction> &item,
     bool retired) {
+    // An extent that was read at the new paddr isn't there any more, for
+    // example the shadow of an extent that is demoted.
+    auto it = read_set.find(item.ref->get_paddr(), extent_cmp_t{});
+    if (it != read_set.end() && &*it != &item) {
+      read_set.erase(it);
+    }
     read_set.insert(item);
     if (retired) {
       retired_set.emplace(item.ref, *this);
