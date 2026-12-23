@@ -97,12 +97,15 @@ public:
 	      make_local_shared_foreign(
 		std::move(fmaps[seastar::this_shard_id()])
 	      ));
+	    local.get_objecter().handle_map();
 	  });
       });
   }
 
   seastar::future<> stop_registries() {
     return shard_services.invoke_on_all([](auto &local) {
+      // the messengers are stopped: no more replies
+      local.get_objecter().stop();
       return local.local_state.stop_registry();
     });
   }

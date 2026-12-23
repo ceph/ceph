@@ -112,6 +112,11 @@ CommonPGPipeline &ClientRequest::client_pp(PG &pg)
   return pg.request_pg_pipeline;
 }
 
+bool ClientRequest::is_from_copy_from() const
+{
+  return m->get_source().is_osd();
+}
+
 bool ClientRequest::is_pg_op() const
 {
   return std::any_of(
@@ -218,10 +223,14 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
   // wait_pg_ready: ops leave that phase in the order they entered it, so an
   // op admitted inside it could wait for an earlier op still waiting for
   // a slot.
-  auto throttle = co_await interruptor::make_interruptible(
-    shard_services->get_throttle(
-      scheduler::params_t{cost, prio, owner, SchedulerClass::client},
-      scheduler::throttle_level_t::foreground, &ihref.admission_abort));
+  std::optional<OperationThrottler::ThrottleReleaser> throttle;
+  if (!is_from_copy_from()) {
+    auto slot = co_await interruptor::make_interruptible(
+      shard_services->get_throttle(
+	scheduler::params_t{cost, prio, owner, SchedulerClass::client},
+	scheduler::throttle_level_t::foreground, &ihref.admission_abort));
+    throttle.emplace(std::move(slot));
+  }
 
   ihref.admission_abort.check();
 
@@ -372,15 +381,19 @@ seastar::future<> ClientRequest::with_pg_process(
   // Register before any map/activation wait, including when requeuing.
   // Keep the result shared until needed: an interruption in the map or
   // activation wait may leave this result unobserved.
-  ihref.admission_ready = pgref->client_request_orderer.admission_orderer.get(
-    m->get_hobj().get_head(), &ihref.admission_abort).then(
-      [instance_handle](auto turn) {
-        // A granted turn may resume after its instance was cancelled.
-        // Never publish it into that instance again.
-        if (!instance_handle->admission_abort.abort_requested()) {
-          instance_handle->admission_turn.emplace(std::move(turn));
-        }
-      });
+  if (is_from_copy_from()) {
+    ihref.admission_ready = seastar::now();
+  } else {
+    ihref.admission_ready = pgref->client_request_orderer.admission_orderer.get(
+      m->get_hobj().get_head(), &ihref.admission_abort).then(
+	[instance_handle](auto turn) {
+	  // A granted turn may resume after its instance was cancelled.
+	  // Never publish it into that instance again.
+	  if (!instance_handle->admission_abort.abort_requested()) {
+	    instance_handle->admission_turn.emplace(std::move(turn));
+	  }
+	});
+  }
   return interruptor::with_interruption(
     [FNAME, this, pgref, this_instance_id, &ihref]() {
       return with_pg_process_interruptible(

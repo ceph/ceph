@@ -24,6 +24,7 @@
 #include "crimson/osd/heartbeat.h"
 #include "crimson/osd/osdmap_service.h"
 #include "crimson/osd/osdmap_gate.h"
+#include "crimson/osd/osd_objecter.h"
 #include "crimson/osd/osd_meta.h"
 #include "crimson/osd/object_context.h"
 #include "crimson/osd/pg_map.h"
@@ -447,6 +448,7 @@ class ShardServices : public OSDMapService,
   /// guarantee it has finished before *this is destroyed.
   seastar::gate scrub_gate;
   ScrubScheduler scrub_scheduler;
+  OSDObjecter objecter;
 
   std::array<uint64_t,
     static_cast<size_t>(OperationTypeCode::last_op)> pg_op_shard_local{};
@@ -590,7 +592,8 @@ public:
         }
         scrub_timer.arm(std::chrono::seconds(SCRUB_TICK_INTERVAL));
       }},
-      scrub_scheduler(*this) {
+      scrub_scheduler(*this),
+      objecter(*this, local_state.whoami) {
         scrub_timer.arm(std::chrono::seconds(SCRUB_TICK_INTERVAL));
         register_metrics();
   }
@@ -599,13 +602,18 @@ public:
   /// destroyed ShardServices.
   seastar::future<> stop() {
     scrub_timer.cancel();
-    return scrub_gate.close();
+    return scrub_gate.close().then([this] {
+      return objecter.close();
+    });
   }
   ~ShardServices() {
     scrub_timer.cancel();
   }
   ScrubScheduler &get_scrub_scheduler() {
     return scrub_scheduler;
+  }
+  OSDObjecter &get_objecter() {
+    return objecter;
   }
   seastar::future<int> get_scrubs_total() const {
     return container().map_reduce0(

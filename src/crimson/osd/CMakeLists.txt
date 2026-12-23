@@ -10,6 +10,7 @@ add_executable(crimson-osd
   main_config_bootstrap_helpers.cc
   osd.cc
   osd_meta.cc
+  osd_objecter.cc
   pg.cc
   pg_backend.cc
   pg_meta.cc

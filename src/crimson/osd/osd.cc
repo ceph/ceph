@@ -36,6 +36,7 @@
 #include "messages/MOSDMap.h"
 #include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDOp.h"
+#include "messages/MOSDOpReply.h"
 #include "messages/MOSDPeeringOp.h"
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDPGRemove.h"
@@ -1158,6 +1159,11 @@ OSD::do_ms_dispatch(
       boost::static_pointer_cast<MMonGetPurgedSnapsReply>(m));
   case CEPH_MSG_OSD_OP:
     return handle_osd_op(conn, boost::static_pointer_cast<MOSDOp>(m));
+  case CEPH_MSG_OSD_OPREPLY:
+    // On the reactor that has sent the op: see ShardServices::send_to_osd()
+    get_shard_services().get_objecter().handle_reply(
+      boost::static_pointer_cast<MOSDOpReply>(m));
+    return seastar::now();
   case CEPH_MSG_PING:
     // clients ping connections with laggy ops, only to detect their reset
     return seastar::now();

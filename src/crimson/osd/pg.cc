@@ -2616,6 +2616,9 @@ seastar::future<> PG::stop()
   renew_lease_timer.cancel();
   clear_log_entry_maps();
   backend->on_actingset_changed(false);
+  shard_services.get_objecter().cancel(
+    pgid,
+    std::make_exception_ptr(crimson::common::system_shutdown_exception{}));
 
   co_await merge_notify_gate.close();
   co_await pg_mapping_notify_gate.close();
@@ -2638,6 +2641,11 @@ void PG::on_change(ceph::os::Transaction &t) {
   obc_loader.notify_on_change(is_primary());
   recovery_backend->on_peering_interval_change(t);
   backend->on_actingset_changed(is_primary());
+  // before the requests are queued again
+  shard_services.get_objecter().cancel(
+    pgid,
+    std::make_exception_ptr(
+      crimson::common::actingset_changed(is_primary())));
   pg_mapping_notify_gate.dispatch_in_background(
     "set_pg_primary", *this,
     [this, primary=is_primary()] {
