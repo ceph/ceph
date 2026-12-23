@@ -314,6 +314,7 @@ PGRecovery::recover_missing(
   auto [recovering, added] = pg->get_recovery_backend()->add_recovering(soid);
   if (added) {
     DEBUGDPP("{} v {}, new recovery", *pg->get_dpp(), soid, need);
+    RecoveryBackend::WaitForObjectRecoveryRef attempt = &recovering;
     if (pg->get_peering_state().get_missing_loc().is_deleted(soid)) {
       return recovering.wait_track_blocking(
 	trigger,
@@ -325,8 +326,9 @@ PGRecovery::recover_missing(
 	  ? recover_object_with_throttle(soid, need)
 	  : recover_object(soid, need)
 	).handle_exception_interruptible(
-	  [=, this, soid = std::move(soid)] (auto e) {
-	  on_failed_recover({ pg->get_pg_whoami() }, soid, need);
+	  [FNAME, this, soid, attempt] (std::exception_ptr e) {
+	  ERRORDPP("recovery of {} failed: {}", *pg->get_dpp(), soid, e);
+	  abandon_recovery(soid, attempt.get());
 	  return seastar::make_ready_future<>();
 	})
       );
@@ -373,12 +375,14 @@ RecoveryBackend::interruptible_future<> PGRecovery::prep_object_replica_pushes(
   auto [recovering, added] = pg->get_recovery_backend()->add_recovering(soid);
   if (added) {
     DEBUGDPP("soid {} v {}, new recovery", *pg->get_dpp(), soid, need);
+    RecoveryBackend::WaitForObjectRecoveryRef attempt = &recovering;
     return recovering.wait_track_blocking(
       trigger,
       recover_object_with_throttle(soid, need)
       .handle_exception_interruptible(
-	[=, this, soid = std::move(soid)] (auto e) {
-	on_failed_recover({ pg->get_pg_whoami() }, soid, need);
+	[FNAME, this, soid, attempt] (std::exception_ptr e) {
+	ERRORDPP("recovery of {} failed: {}", *pg->get_dpp(), soid, e);
+	abandon_recovery(soid, attempt.get());
 	return seastar::make_ready_future<>();
       })
     );
@@ -483,6 +487,58 @@ void PGRecovery::on_failed_recover(
       pg->get_peering_state().force_object_missing(pg_shard, soid, v);
     }
   }
+}
+
+void PGRecovery::abandon_recovery(
+  const hobject_t& soid,
+  const RecoveryBackend::WaitForObjectRecovery* attempt)
+{
+  LOG_PREFIX(PGRecovery::abandon_recovery);
+  auto* recovery_backend = pg->get_recovery_backend();
+  if (!recovery_backend->is_recovering(soid)) {
+    return;
+  }
+  RecoveryBackend::WaitForObjectRecoveryRef waiter =
+    &recovery_backend->get_recovering(soid);
+  if (attempt && attempt != waiter.get()) {
+    DEBUGDPP("{} is being recovered again", *pg->get_dpp(), soid);
+    return;
+  }
+  DEBUGDPP("{}", *pg->get_dpp(), soid);
+  if (waiter->obc) {
+    waiter->obc->drop_recovery_read();
+    waiter->obc.reset();
+  }
+  waiter->drop_clone_locks();
+  recovery_backend->remove_recovering(soid);
+  waiter->set_recovered();
+  // start over from the oldest missing object, or this one is not tried again
+  pg->get_peering_state().set_last_requested(0);
+}
+
+void PGRecovery::on_failed_pull(
+  const set<pg_shard_t>& from,
+  const hobject_t& soid,
+  const eversion_t& v)
+{
+  LOG_PREFIX(PGRecovery::on_failed_pull);
+  auto& peering_state = pg->get_peering_state();
+  abandon_recovery(soid);
+  for (auto pg_shard : from) {
+    // The primary itself can be one of them. A stray that went down since it
+    // failed has been forgotten already.
+    if (pg_shard != pg->get_pg_whoami() &&
+        !peering_state.has_peer_info(pg_shard)) {
+      continue;
+    }
+    if (!peering_state.get_peer_missing(pg_shard).is_missing(soid)) {
+      peering_state.force_object_missing(pg_shard, soid, v);
+    }
+  }
+  ERRORDPP("{} v {} from shards {}, reps on {}, unfound? {}",
+           *pg->get_dpp(), soid, v, from,
+           peering_state.get_missing_loc().get_locations(soid),
+           peering_state.get_missing_loc().is_unfound(soid));
 }
 
 void PGRecovery::on_peer_recover(

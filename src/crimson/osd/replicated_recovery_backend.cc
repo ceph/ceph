@@ -131,12 +131,7 @@ ReplicatedRecoveryBackend::maybe_push_shards(
     }
     return seastar::make_ready_future<>();
   }).handle_exception_interruptible([this, soid](auto e) {
-    auto &recovery = get_recovering(soid);
-    if (recovery.obc) {
-      recovery.obc->drop_recovery_read();
-    }
-    recovery.drop_clone_locks();
-    recovering.erase(soid);
+    pg.get_recovery_handler()->abandon_recovery(soid);
     return seastar::make_exception_future<>(e);
   });
 }
