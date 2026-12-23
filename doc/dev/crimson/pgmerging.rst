@@ -162,7 +162,8 @@ not take it back, so the OSDs have to decide while the merge is only pending
   feature, for the source and for the target. Otherwise it sends
   ``ready=false``, and the monitor sets ``pg_num_pending`` back to ``pg_num``.
 * The OSD that can not merge the PGs sends ``MOSDPGStopMerge`` to the monitor
-  (once per pool). The monitor clamps ``pg_num_target`` to ``pg_num`` and clears
+  (once per pool), and so does the primary, as an OSD with an older version does
+  not. The monitor clamps ``pg_num_target`` to ``pg_num`` and clears
   ``FLAG_CRIMSON_ALLOW_PG_MERGE`` for that pool until operators re-enable
   merging (``crimson_allow_pg_merge``). Without that, the manager would try the
   merge again and again.
