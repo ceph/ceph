@@ -431,6 +431,7 @@ void ECBackend::on_actingset_changed(bool same_primary)
       delete cb;
     }
   }
+  ec_omap_journal.clear_all();
   rmw_pipeline.on_change();
   rmw_pipeline.pending_roll_forward.clear();
   read_pipeline.on_change();
