@@ -204,3 +204,27 @@ bool ObjectDesc::check_sparse(const std::map<uint64_t, uint64_t>& extents,
   }
   return true;
 }
+
+bool read_checksum_matches(int retval, const ceph::buffer::list &reply,
+                           const ceph::buffer::list &data)
+{
+  if (retval != 0) {
+    return false;
+  }
+  uint32_t count;
+  uint32_t checksum;
+  try {
+    auto p = reply.cbegin();
+    decode(count, p);
+    if (count == 0) {
+      return data.length() == 0 && p.end();
+    }
+    decode(checksum, p);
+    if (count != 1 || !p.end()) {
+      return false;
+    }
+  } catch (const ceph::buffer::error &) {
+    return false;
+  }
+  return checksum == data.crc32c(-1);
+}

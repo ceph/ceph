@@ -542,4 +542,10 @@ private:
   std::list<std::pair<std::shared_ptr<ContentsGenerator>, ContDesc> > layers;
 };
 
+// Checks the reply of a CRC32C checksum op, with init value -1 and no chunk
+// size, against the data read of the same extent. A zero-length extent has
+// no checksum: the OSD replies with a count of 0.
+bool read_checksum_matches(int retval, const ceph::buffer::list &reply,
+                           const ceph::buffer::list &data);
+
 #endif
