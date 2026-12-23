@@ -90,6 +90,9 @@ struct ImportResult {
   std::string role_rights;
   size_t role_policies_written{0};
   size_t grants_written{0};
+  /* count root user refusals,
+   * enabled by rgw_nsfs_adoption_deny_root_bypass_governance (default is false) */
+  size_t root_user_denies_written{0};
   /* accounts created with a limit above RGW's default */
   size_t limits_raised{0};
   bool anonymous_imported{false};

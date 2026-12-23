@@ -17734,6 +17734,155 @@ TEST_F(NooBaaImportTest, BypassGovernanceBecomesAGrant)
       << plan.widened[0];
 }
 
+/* Whether a deny attached to an account root would bind at all
+ * (MIG-GAP-01).
+ *
+ * Adoption reports a root NooBaa refused `allow_bypass_governance` and
+ * leaves RGW's root semantics standing;  the remedy the report names is
+ * an inline policy denying the action.  Before adoption is changed to
+ * write that policy itself, the remedy has to be shown to work on this
+ * driver:  a root is the one identity whose implicit grant covers every
+ * action, so an inline policy that failed to apply to it would fail
+ * silently and look exactly like today's behaviour.
+ *
+ * What is established here is storage and evaluation -- the policy
+ * survives being written onto a root, reads back the way authentication
+ * reads it, parses, and denies the action and nothing else.  What is
+ * not established here is the request-path outcome, because that is
+ * core RGW shared with every driver and is not in doubt by inspection:
+ * `evaluate_iam_policies()` returns Deny from an identity policy before
+ * it reaches its `if (account_root) return Effect::Allow` fallback. */
+TEST_F(NooBaaImportTest, ADenyAttachedToAnAccountRootDeniesBypassGovernance)
+{
+  auto& conf = g_conf();
+  const bool saved =
+      conf.get_val<bool>("rgw_nsfs_adoption_deny_root_bypass_governance");
+  const auto restore = make_scope_guard([&] {
+    conf.set_val_or_die("rgw_nsfs_adoption_deny_root_bypass_governance",
+                        saved ? "true" : "false");
+  });
+  /* default is off, no policy and the root reported as widened */
+  conf.set_val_or_die("rgw_nsfs_adoption_deny_root_bypass_governance", "false");
+  add_identity("6ac7d2121e63a748e37663e0", NB_ACCOUNT_GROUPS);
+  write_file(store + "/master_keys.json", NB_MASTER_KEYS);
+  ASSERT_EQ(run(), 0) << why();
+  ASSERT_EQ(plan.widened.size(), 1u)
+      << "a root NooBaa refused the grant was not reported as widened";
+
+  std::unique_ptr<rgw::sal::User> root;
+  ASSERT_EQ(driver->get_user_by_access_key(env->dpp, "IXGROUPSACCESSKEY001",
+					   null_yield, &root), 0);
+  ASSERT_EQ(root->get_attrs().count(RGW_ATTR_USER_POLICY), 0u)
+      << "the import already attaches a policy to a root";
+
+  /* the policy the fix would write, stored as PutUserPolicy stores one */
+  std::map<std::string, std::string> policies;
+  policies["noobaa-deny-bypass-governance"] =
+      R"({"Version":"2012-10-17","Statement":[{"Effect":"Deny",)"
+      R"("Action":["s3:BypassGovernanceRetention"],)"
+      R"("Resource":["arn:aws:s3:::*"]}]})";
+  bufferlist pbl;
+  ceph::encode(policies, pbl);
+  root->get_attrs()[RGW_ATTR_USER_POLICY] = pbl;
+  ASSERT_EQ(root->store_user(env->dpp, null_yield, false), 0);
+
+  /* read back the way authentication reads it */
+  std::unique_ptr<rgw::sal::User> reloaded;
+  ASSERT_EQ(driver->get_user_by_access_key(env->dpp, "IXGROUPSACCESSKEY001",
+					   null_yield, &reloaded), 0);
+  ASSERT_EQ(reloaded->get_attrs().count(RGW_ATTR_USER_POLICY), 1u)
+      << "the policy did not survive being stored on a root";
+
+  std::optional<RGWAccountInfo> account;
+  std::vector<rgw::IAM::Policy> parsed;
+  ASSERT_EQ(rgw::auth::load_account_and_policies(
+		env->dpp, null_yield, driver.get(), reloaded->get_info(),
+		reloaded->get_attrs(), account, parsed), 0);
+  ASSERT_TRUE(account.has_value()) << "the root's account did not load";
+  ASSERT_EQ(parsed.size(), 1u) << "the deny did not parse into a policy";
+
+  /* the bucket ARN a request would be evaluated against:  identity
+   * policies match Resource against it (verify_bucket_permission()) */
+  const rgw::ARN arn{rgw_bucket{"", "any-bucket"}};
+  const rgw::IAM::Environment iam_env;
+  boost::optional<rgw::auth::Principal> principal;
+
+  EXPECT_EQ(parsed[0].eval(iam_env, boost::none,
+			   rgw::IAM::s3BypassGovernanceRetention, arn,
+			   principal),
+	    rgw::IAM::Effect::Deny)
+      << "a deny on an account root does not deny the action, so adoption "
+	 "cannot keep NooBaa's refusal this way";
+
+  /* and denies nothing else:  the root keeps every other action */
+  EXPECT_EQ(parsed[0].eval(iam_env, boost::none, rgw::IAM::s3GetObject, arn,
+			   principal),
+	    rgw::IAM::Effect::Pass);
+  EXPECT_EQ(parsed[0].eval(iam_env, boost::none, rgw::IAM::s3DeleteObject, arn,
+			   principal),
+	    rgw::IAM::Effect::Pass);
+}
+
+/* rgw_nsfs_adoption_deny_root_bypass_governance to match NooBaa's refusal.
+ *
+ * Off by default, RGW's root is unrestricted.
+ * If on, the import writes the policy and there is no widened policy to report. */
+TEST_F(NooBaaImportTest, TheRootGovernanceDenyIsWrittenOnlyUnderItsOption)
+{
+  auto& conf = g_conf();
+  const bool saved =
+      conf.get_val<bool>("rgw_nsfs_adoption_deny_root_bypass_governance");
+  const auto restore = make_scope_guard([&] {
+    conf.set_val_or_die("rgw_nsfs_adoption_deny_root_bypass_governance",
+			saved ? "true" : "false");
+  });
+
+  auto policy_of = [&](const char* key) -> std::optional<std::string> {
+    std::unique_ptr<rgw::sal::User> u;
+    EXPECT_EQ(driver->get_user_by_access_key(env->dpp, key, null_yield, &u), 0);
+    if (!u) {
+      return std::nullopt;
+    }
+    auto i = u->get_attrs().find(RGW_ATTR_USER_POLICY);
+    if (i == u->get_attrs().end()) {
+      return std::nullopt;
+    }
+    std::map<std::string, std::string> policies;
+    auto bl = i->second.cbegin();
+    ceph::decode(policies, bl);
+    EXPECT_EQ(policies.size(), 1u);
+    return policies.empty() ? std::nullopt
+			    : std::optional{policies.begin()->first};
+  };
+
+  add_identity("6ac7d2121e63a748e37663e0", NB_ACCOUNT_GROUPS);
+  write_file(store + "/master_keys.json", NB_MASTER_KEYS);
+
+  /* default is off, no policy and the root reported as widened */
+  conf.set_val_or_die("rgw_nsfs_adoption_deny_root_bypass_governance", "false");
+  ASSERT_EQ(run(), 0) << why();
+  EXPECT_EQ(result.root_user_denies_written, 0u);
+  EXPECT_EQ(plan.widened.size(), 1u) << "the widened root went unreported";
+  EXPECT_FALSE(policy_of("IXGROUPSACCESSKEY001").has_value())
+      << "a policy was written with the option off";
+
+  /* rgw_nsfs_adoption_deny_root_bypass_governance is enabled:
+   * the deny is written, and nothing widened to report.
+   * Different account to avoid skipping and which reaches no policy of either kind. */
+  std::filesystem::remove_all(store + "/identities");
+  std::filesystem::create_directories(store + "/identities");
+  add_identity("6ac7cb27fd4af356919110a3", NB_ACCOUNT_PLAIN);
+  conf.set_val_or_die("rgw_nsfs_adoption_deny_root_bypass_governance", "true");
+  ASSERT_EQ(run(), 0) << why();
+  EXPECT_EQ(result.root_user_denies_written, 1u);
+  EXPECT_TRUE(plan.widened.empty())
+      << "a root whose refusal was kept was still reported as widened:  "
+      << plan.widened[0];
+  const auto named = policy_of("INTERCHANGEACCESSKEY");
+  ASSERT_TRUE(named.has_value()) << "the deny was not written";
+  EXPECT_EQ(*named, "noobaa-deny-bypass-governance");
+}
+
 /* A collision against RGW's existing state is caught before writing.
  *
  * I3 sees the collisions in the store;  this is the other half, and it

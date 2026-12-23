@@ -19457,6 +19457,7 @@ int NSFSDriver::adopt_identities(const DoutPrefixProvider* dpp,
     std::lock_guard l{adoption_failures_mtx};
     identity_failures = ir.failed_ids;
   }
+  put_report("root_user_denies", std::to_string(ir.root_user_denies_written));
   put_report("role_rights", ir.role_rights);
   put_report("role_policies", std::to_string(ir.role_policies_written));
   put_report("unresolved_names", std::to_string(ir.unresolved_names.size()));

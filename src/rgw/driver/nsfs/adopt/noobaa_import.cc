@@ -31,6 +31,7 @@
 #include "rgw_common.h"
 #include "rgw_formats.h"
 #include "rgw_iam_policy.h"
+#include "rgw_rest_iam.h"
 #include "rgw_role.h"
 #include "rgw_user.h"
 
@@ -197,6 +198,46 @@ const char* bypass_governance_policy()
   return R"({"Version":"2012-10-17","Statement":[{"Effect":"Allow",)"
 	 R"("Action":["s3:BypassGovernanceRetention"],)"
 	 R"("Resource":["arn:aws:s3:::*"]}]})";
+}
+
+/* NooBaa's refusal of the same permission, for an account root user.
+ *
+ * A root user doesn't require permission because RGW permits every action on what its account owns,
+ * adding NooBaa's refusal policy overrides default root user permission.
+ * Explicit deny in iam_policy is prioritized in `evaluate_iam_policies()` over root user permissions.
+ * Used only when rgw_nsfs_adoption_deny_root_bypass_governance is true. */
+const char* deny_bypass_governance_policy()
+{
+  return R"({"Version":"2012-10-17","Statement":[{"Effect":"Deny",)"
+	 R"("Action":["s3:BypassGovernanceRetention"],)"
+	 R"("Resource":["arn:aws:s3:::*"]}]})";
+}
+
+/* Attach a `policy` to the user's, without modifying the ones that he already carries. */
+int attach_user_policy(const DoutPrefixProvider* dpp, optional_yield y,
+			 rgw::sal::User* user, const char* name,
+			 const char* policy)
+{
+  return retry_raced_user_write(dpp, y, user, [=] {
+    rgw::sal::Attrs& attrs = user->get_attrs();
+    std::map<std::string, std::string> policies;
+    if (auto i = attrs.find(RGW_ATTR_USER_POLICY); i != attrs.end()) {
+      try {
+	auto bl = i->second.cbegin();
+	ceph::decode(policies, bl);
+      } catch (const buffer::error&) {
+	ldpp_dout_fmt(dpp, 0, "ERROR: import: {} carries user policies that "
+			      "do not decode", to_string(user->get_id()));
+	return -EIO;
+      }
+    }
+    policies[name] = policy;
+
+    bufferlist bl;
+    ceph::encode(policies, bl);
+    attrs[RGW_ATTR_USER_POLICY] = std::move(bl);
+    return user->store_user(dpp, y, false);
+  });
 }
 
 /* `rgw::account::create()` writes the account it made to a flusher,
@@ -650,30 +691,40 @@ int import_identities(const DoutPrefixProvider* dpp, optional_yield y,
     }
 
     /* NooBaa's `allow_bypass_governance` as an IAM grant on an IAM user.
-     * RGW expresses the permission as an action, so the import writes
-     * a policy rather than a column (§2.2), the way PutUserPolicy
-     * stores one.  A root needs none:  it is allowed every action on
-     * what its account owns, and the plan reports each root NooBaa
-     * did not allow this. */
-    if (e.iam_user && src->posix.allow_bypass_governance) {
+     * RGW expresses the permission as an action,
+     * so the import writes a policy rather than a column (§2.2), same as PutUserPolicy.
+     * A root takes no grant: it is allowed every action on what its account owns already. */
+    const bool grant_non_root_user = e.iam_user && src->posix.allow_bypass_governance;
+    /* RGW grants a root user the unrestricted action implicitly.
+     * The plan reports such a root user if have been denied or not. */
+    const bool deny_root_user = !e.iam_user && !e.anonymous &&
+	!src->posix.allow_bypass_governance &&
+	driver->ctx()->_conf.get_val<bool>(
+	    "rgw_nsfs_adoption_deny_root_bypass_governance");
+
+    if (grant_non_root_user || deny_root_user) {
       std::unique_ptr<User> user = driver->get_user(uid);
       ret = user->load_user(dpp, y);
       if (ret < 0) {
 	fail(e.name, std::string("load_user: ") + cpp_strerror(-ret));
 	continue;
       }
-      std::map<std::string, std::string> policies;
-      policies["noobaa-allow-bypass-governance"] =
-	bypass_governance_policy();
-      bufferlist bl;
-      ceph::encode(policies, bl);
-      user->get_attrs()[RGW_ATTR_USER_POLICY] = std::move(bl);
-      ret = user->store_user(dpp, y, false);
+      auto policy_name = "noobaa-allow-bypass-governance",
+           policy = bypass_governance_policy();
+      if (!grant_non_root_user) {
+        policy_name = "noobaa-deny-bypass-governance";
+        policy = deny_bypass_governance_policy();
+      }
+      ret = attach_user_policy(dpp, y, user.get(), policy_name, policy);
       if (ret < 0) {
 	fail(e.name, std::string("store_user: ") + cpp_strerror(-ret));
 	continue;
       }
-      ++result.grants_written;
+      if (grant_non_root_user) {
+	++result.grants_written;
+      } else {// then deny_root_user is true
+	++result.root_user_denies_written;
+      }
     }
 
     /* The nsfs row:  the POSIX identity, new_buckets_path and the
@@ -963,12 +1014,12 @@ int import_identities(const DoutPrefixProvider* dpp, optional_yield y,
 
   ldpp_dout_fmt(dpp, 4, "nsfs: imported {} accounts ({} already present), {} "
 			"users ({} already present), {} identity rows, {} "
-			"user rows, {} roles, {} grants, anonymous {}, {} "
-			"failures", result.accounts_created,
+			"user rows, {} roles, {} grants, {} root denies, "
+			"anonymous {}, {} failures", result.accounts_created,
 			result.accounts_skipped, result.users_created,
 			result.users_skipped, result.identity_rows,
 			result.user_rows, result.roles_created,
-			result.grants_written,
+			result.grants_written, result.root_user_denies_written,
 			(result.anonymous_imported
 			 ? "imported"
 			 : result.anonymous_present
