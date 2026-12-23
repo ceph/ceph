@@ -194,8 +194,14 @@ public:
   /// handle scrub request (called by start_scrub when scheduler picks up a job)
   void handle_scrub_requested(bool deep);
 
+  struct request_result_t {
+    bool accepted = false;
+    /// why the request was refused, or why the scrub can not start yet
+    std::string reason;
+  };
   /// enqueue a manually requested scrub (called by admin command)
-  void enqueue_scrub_requested(bool deep, bool repair = false);
+  [[nodiscard]] request_result_t enqueue_scrub_requested(
+    bool deep, bool repair = false);
 
   /// handle schedule-scrub command (test/debug only)
   void handle_schedule_scrub(bool deep, int64_t offset);
