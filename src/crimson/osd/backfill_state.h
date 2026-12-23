@@ -307,12 +307,15 @@ public:
   struct BudgetBlocked : sc::state<BudgetBlocked, BackfillMachine>,
                          StateHelper<BudgetBlocked> {
     using reactions = boost::mpl::list<
+      sc::custom_reaction<ObjectPushed>,
       sc::custom_reaction<ReplicaScanned>,
       sc::custom_reaction<BudgetAvailable>,
       sc::custom_reaction<SuspendBackfill>,
       sc::custom_reaction<Triggered>,
       sc::transition<sc::event_base, Crashed>>;
     explicit BudgetBlocked(my_context ctx);
+    // of a push that a client write started, see enqueue_standalone_push()
+    sc::result react(ObjectPushed);
     // late, see ReplicasScanning::react(SuspendBackfill)
     sc::result react(const ReplicaScanned&) {
       return discard_event();

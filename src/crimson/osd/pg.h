@@ -60,7 +60,6 @@
 
 class MQuery;
 class OSDMap;
-class ECBackend;
 class PGPeeringEvent;
 class osd_op_params_t;
 
@@ -91,6 +90,7 @@ class OpsExecuter;
 class SnapTrimEvent;
 class PglogBasedRecovery;
 class PGBackend;
+class ECBackend;
 class ReplicatedBackend;
 
 class PG
@@ -1513,7 +1513,7 @@ private:
   friend class SnapTrimEvent;
   friend class SnapTrimObjSubEvent;
   friend class SnapTrimInitiate;
-  friend ECBackend;
+  friend class ECBackend;
 private:
 
   void enqueue_push_for_backfill(
