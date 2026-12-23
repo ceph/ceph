@@ -22,6 +22,8 @@
 #   SEASTORE_DEV_SIZE  SeaStore device size per OSD (default 4G)
 #   SEASTORE_CBJ_SIZE  SeaStore CBJournal size per OSD (default 512M)
 #   PG_LOG_DEBUG  1 to enable osd_debug_verify_pg_log_keys on OSDs
+#   EXTRA_CONF    more ceph.conf options, ';' separated KEY=VALUE, passed to
+#                 vstart.sh -o (run_chaos.sh -o)
 #   LOG_LEVELS    daemon log levels: low, default or high (run_chaos.sh -l)
 #   DEBUG_LEVELS  more levels, comma separated [osd:|mon:|mgr:]SUBSYS=LEVEL
 #                 (run_chaos.sh -D)
@@ -38,6 +40,11 @@ case $POOL_TYPE in erasure|replicated) ;; *) echo "bad POOL_TYPE $POOL_TYPE"; ex
 case $ZONES in 1|2) ;; *) echo "ZONES must be 1 or 2"; exit 1 ;; esac
 die() { set +x; echo "setup_cluster.sh: $*" >&2; exit 1; }
 cd $CEPH_BUILD
+extra=()
+IFS=';' read -ra items <<< "${EXTRA_CONF:-}"
+for kv in "${items[@]}"; do
+    [ -n "$kv" ] && extra+=(-o "$kv")
+done
 if [ "$CRIMSON" = 1 ]; then
     vstart_dbg=""
     [ "${LOG_LEVELS:-default}" = high ] && vstart_dbg="-d"
@@ -54,13 +61,13 @@ if [ "$CRIMSON" = 1 ]; then
         -o 'osd_pool_default_pg_autoscale_mode=off' \
         -o 'osd_pool_default_crimson=true' \
         -o 'mon_debug_no_require_bluestore_for_ec_overwrites=true' \
-        "${extra_opts[@]}"
+        "${extra_opts[@]}" "${extra[@]}"
     sed -i -E '/^\s*debug (osd|mon|mgr|paxos|auth|monc|mgrc|ms) = /d; s/^(\s*debug client) = [0-9/]+\s*$/\1 = 1\/20/' ceph.conf
     levels="osd:osd=1/20 osd:ms=0/5
             mon:mon=1/20 mon:ms=0/5 mon:paxos=1/10 mon:osd=1/20 mon:auth=1/20 mon:mgrc=1/20"
 else
     env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=${CEPH_PORT:-30000} CEPH_ARGS="--bluestore_block_size=${CHAOS_BLOCK_SIZE:-4294967296} --bluestore_block_wal_size=134217728 --bluestore_block_db_size=536870912" MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
-        -o 'osd_pool_default_pg_autoscale_mode=off'
+        -o 'osd_pool_default_pg_autoscale_mode=off' "${extra[@]}"
     # Daemon log levels go in the config database, so that restarted daemons
     # keep them. ceph.conf would override it, so its monitor debug lines go;
     # the running monitors read those at startup and get overrides instead.
