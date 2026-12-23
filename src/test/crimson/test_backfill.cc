@@ -984,6 +984,33 @@ TEST(backfill, cancel_resume_middle_of_push3)
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
 }
 
+// A target gives its reservation back when it already has everything. The PG
+// is not backfilling when we say that we are done, and so does not listen. We
+// have to say it again when the PG has the reservations once more.
+TEST(backfill, cancel_resume_after_the_end)
+{
+  const auto reference_store = FakeStore{ {
+    { "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head", {10, 234} },
+  }};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    reference_store.objs
+  ).add_target(
+    { /* nothing */ }
+  ).get_result();
+
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  cluster_fixture.cancel();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::SuspendBackfill>();
+  EXPECT_CALL(cluster_fixture, backfilled).Times(2);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::RequestDone>();
+  cluster_fixture.resume();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::Triggered>();
+
+  EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
 namespace StoreRandomizer {
   // FIXME: copied & pasted from test/test_snap_mapper.cc. We need to
   // find a way to avoid code duplication in test. A static library?

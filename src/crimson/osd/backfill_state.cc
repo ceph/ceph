@@ -748,6 +748,15 @@ BackfillState::Done::Done(my_context ctx)
   backfill_listener().backfilled();
 }
 
+boost::statechart::result
+BackfillState::Done::react(Triggered evt)
+{
+  LOG_PREFIX(BackfillState::Done::react::Triggered);
+  DEBUGDPP("nothing left to do", pg());
+  backfill_listener().backfilled();
+  return discard_event();
+}
+
 // -- Crashed
 BackfillState::Crashed::Crashed()
 {

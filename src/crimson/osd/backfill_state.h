@@ -293,6 +293,7 @@ public:
     using reactions = boost::mpl::list<
       sc::custom_reaction<ReplicaScanned>,
       sc::custom_reaction<SuspendBackfill>,
+      sc::custom_reaction<Triggered>,
       sc::transition<sc::event_base, Crashed>>;
     explicit Done(my_context);
     // late, see ReplicasScanning::react(SuspendBackfill)
@@ -302,6 +303,8 @@ public:
     sc::result react(SuspendBackfill) {
       return discard_event();
     }
+    // the PG was not backfilling any more when we said that we are done
+    sc::result react(Triggered);
   };
 
   struct BudgetBlocked : sc::state<BudgetBlocked, BackfillMachine>,

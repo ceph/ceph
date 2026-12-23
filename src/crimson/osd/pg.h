@@ -1631,6 +1631,9 @@ public:
     return can_discard_replica_op(m, m.get_map_epoch());
   }
 
+  bool has_pglog_based_recovery_op() const final {
+    return pglog_based_recovery_op != nullptr;
+  }
   void set_pglog_based_recovery_op(PglogBasedRecovery *op) final;
   void reset_pglog_based_recovery_op() final;
   void cancel_pglog_based_recovery_op();
