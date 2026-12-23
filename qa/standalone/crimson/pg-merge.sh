@@ -253,6 +253,23 @@ function TEST_ec_merge_missing_target() {
     merge_missing_test $1 erasure 0
 }
 
+# Writes until the file $2 exists, and some more after that. Fails if a write
+# fails or hangs.
+function write_until() {
+    local dir=$1
+    local stop=$2
+    local last=0
+    while [ $last = 0 ]; do
+        [ -e $stop ] && last=1
+        if ! timeout 120 rados -p $POOL bench 10 write -b 4096 -t 8 \
+                --run-name busy --no-cleanup > $dir/bench.out 2>&1; then
+            cat $dir/bench.out
+            echo "the client failed, or a write did not complete"
+            return 1
+        fi
+    done
+}
+
 # The clients still send to PGs that were merged away, and then the split
 # creates these PGs again, perhaps on the other reactor.
 function TEST_replicated_merge_split_busy() {
@@ -264,23 +281,12 @@ function TEST_replicated_merge_split_busy() {
     ceph osd pool mksnap $POOL snap1 || return 1
     write_objects $dir new 1 $OBJECTS || return 1
 
-    timeout 900 rados -p $POOL bench 900 write -b 4096 -t 8 \
-        --run-name busy --no-cleanup > $dir/bench.out 2>&1 &
-    local bench=$!
-    ceph osd pool set $POOL crimson_allow_pg_merge true || return 1
+    write_until $dir $dir/stop &
+    local writer=$!
     local result=0
-    local pg_num
-    for pg_num in 4 8 4; do
-        set_pg_num $pg_num && wait_for_clean && continue
-        result=1
-        break
-    done
-    if ! kill $bench; then
-        cat $dir/bench.out
-        echo "the client did not write until the end"
-        result=1
-    fi
-    wait $bench
+    change_pg_num 4 8 4 || result=1
+    touch $dir/stop
+    wait $writer || result=1
     check_no_crash $dir || return 1
     [ $result = 0 ] || return 1
 
