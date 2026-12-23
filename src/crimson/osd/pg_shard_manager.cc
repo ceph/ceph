@@ -8,6 +8,7 @@
 #include <map>
 #include <ranges>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "crimson/osd/pg.h"
@@ -19,6 +20,84 @@ namespace {
 }
 
 namespace crimson::osd {
+
+/// ceph-objectstore-tool marks a PG while it imports or removes it, see
+/// PG::_has_removal_flag(). A PG that still has the mark is not complete:
+/// remove what is there of it. Returns whether there was a mark.
+static seastar::future<bool> remove_pg_if_marked(
+  crimson::os::BackendStore store,
+  spg_t pgid)
+{
+  using Shard = crimson::os::FuturizedStore::Shard;
+  const coll_t cid{pgid};
+  const ghobject_t pgmeta_oid = pgid.make_pgmeta_oid();
+  const Shard::omap_keys_t mark{"_remove"};
+
+  auto coll = co_await crimson::os::with_store<&Shard::open_collection>(
+    store, cid);
+  const auto found = co_await crimson::os::with_store<&Shard::omap_get_values>(
+    store, coll, pgmeta_oid, mark, 0
+  ).handle_error(
+    crimson::ct_error::enoent::handle([] {
+      return Shard::omap_values_t{};
+    }),
+    crimson::ct_error::assert_all("error reading the pgmeta object"));
+  if (found.empty()) {
+    co_return false;
+  }
+
+  logger().warn("load_pgs: removing {}, ceph-objectstore-tool did not finish "
+                "the import or the removal of it", pgid);
+  const uint64_t max_objects =
+    crimson::common::local_conf()->osd_target_transaction_size;
+  ghobject_t next;
+  while (true) {
+    auto [objects, after] =
+      co_await crimson::os::with_store<&Shard::list_objects>(
+        store, coll, next, ghobject_t::get_max(), max_objects, 0);
+    if (objects.empty()) {
+      break;
+    }
+    ceph::os::Transaction t;
+    for (const auto &obj : objects) {
+      if (obj != pgmeta_oid) {
+        t.remove(cid, obj);
+      }
+    }
+    if (!t.empty()) {
+      co_await crimson::os::with_store_do_transaction(
+        store, coll, std::move(t));
+    }
+    next = after;
+  }
+  // The mark goes last.
+  ceph::os::Transaction t;
+  t.remove(cid, pgmeta_oid);
+  t.remove_collection(cid);
+  co_await crimson::os::with_store_do_transaction(store, coll, std::move(t));
+  co_return true;
+}
+
+static seastar::future<std::vector<crimson::os::FuturizedStore::coll_core_t>>
+remove_marked_pgs(
+  crimson::os::FuturizedStore &store,
+  std::vector<crimson::os::FuturizedStore::coll_core_t> colls)
+{
+  std::vector<crimson::os::FuturizedStore::coll_core_t> ret;
+  for (const auto &coll_core : colls) {
+    const auto &[coll, location] = coll_core;
+    const auto [core, store_index] = location;
+    spg_t pgid;
+    // The tool works on a store that is not divided among the cores.
+    if (core == NULL_CORE && coll.is_pg(&pgid) &&
+        co_await remove_pg_if_marked(
+          store.get_backend_store(store_index), pgid)) {
+      continue;
+    }
+    ret.push_back(coll_core);
+  }
+  co_return ret;
+}
 
 /// A split of a PG with many objects takes several transactions in SeaStore,
 /// see SeaStore::Shard::move_onodes_ahead(). The first of them creates the
@@ -68,7 +147,9 @@ seastar::future<> PGShardManager::load_pgs(crimson::os::FuturizedStore& store)
 {
   ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
   return store.list_collections(
-  ).then([this](auto colls_cores) {
+  ).then([&store](auto colls_cores) {
+    return remove_marked_pgs(store, std::move(colls_cores));
+  }).then([this](auto colls_cores) {
     return skip_unfinished_splits(std::move(colls_cores));
   }).then([this](auto colls_cores) {
     return seastar::parallel_for_each(
