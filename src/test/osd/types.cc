@@ -26,6 +26,7 @@
 #include "common/Thread.h"
 #include "include/stringify.h"
 #include "osd/ReplicatedBackend.h"
+#include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
 
 #include <iostream> // for std::cout
@@ -3463,6 +3464,36 @@ TEST(MOSDOpReply, v9_read_as_v8)
   EXPECT_EQ(out->get_replay_version(), eversion_t(5, 7));
   EXPECT_EQ(out->get_user_version(), 7u);
   EXPECT_FALSE(out->get_core_hint().has_value());
+}
+
+// The OSD can execute the ops of a message again. It must begin with what the
+// client has sent, not with what the first time has left.
+TEST(MOSDOp, begin_execution) {
+  auto m = ceph::make_message<MOSDOp>();
+  m->ops.resize(2);
+  m->ops[0].op.op = CEPH_OSD_OP_SPARSE_READ;
+  m->ops[0].op.extent.offset = 4096;
+  m->ops[0].op.extent.length = 65536;
+  m->ops[1].op.op = CEPH_OSD_OP_WRITE;
+  m->ops[1].op.extent.length = 2;
+  m->ops[1].indata.append("in");
+
+  for (int i = 0; i < 3; ++i) {
+    m->begin_execution();
+    ASSERT_EQ(m->ops.size(), 2u);
+    auto &read = m->ops[0];
+    EXPECT_EQ(int(read.op.op), CEPH_OSD_OP_SPARSE_READ);
+    EXPECT_EQ(uint64_t(read.op.extent.offset), 4096u);
+    EXPECT_EQ(uint64_t(read.op.extent.length), 65536u);
+    EXPECT_EQ(read.outdata.length(), 0u);
+    EXPECT_EQ(int(read.rval), 0);
+    EXPECT_EQ(m->ops[1].indata.to_str(), "in");
+
+    // what a sparse read of a range with holes does
+    read.op.extent.length = 8192;
+    read.outdata.append("out");
+    read.rval = -EIO;
+  }
 }
 
 /*
