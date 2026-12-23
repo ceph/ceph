@@ -6083,6 +6083,35 @@ void PrimaryLogPG::maybe_create_new_object(
   }
 }
 
+bool PrimaryLogPG::ec_change_needs_source(
+  const ceph_osd_op& op,
+  const PGTransaction& t,
+  const hobject_t& soid) const
+{
+  if (!pool.info.is_erasure()) {
+    return false;
+  }
+  // APPEND, WRITESAME and TMAP* come here again as one of these
+  switch (op.op) {
+  case CEPH_OSD_OP_WRITE:
+    if (pool.info.requires_aligned_append() &&
+	!pool.info.allows_ecoptimizations()) {
+      // It adds whole stripes, for which nothing has to be read.
+      return false;
+    }
+    break;
+  case CEPH_OSD_OP_WRITEFULL:
+  case CEPH_OSD_OP_ZERO:
+  case CEPH_OSD_OP_TRUNCATE:
+  case CEPH_OSD_OP_TRIMTRUNC:
+    break;
+  default:
+    return false;
+  }
+  auto i = t.op_map.find(soid);
+  return i != t.op_map.end() && i->second.has_source();
+}
+
 struct ReadFinisher : public PrimaryLogPG::OpFinisher {
   OSDOp& osd_op;
 
@@ -6745,6 +6774,18 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       dout(10) << " munging ZERO " << op.extent.offset << "~" << op.extent.length
 	       << " -> TRUNCATE " << op.extent.offset << " (old size is " << oi.size << ")" << dendl;
       op.op = CEPH_OSD_OP_TRUNCATE;
+    }
+
+    // To change a part of a stripe EC needs the rest of it for the parity.
+    // After a rollback or a large copy_from in the same request, that is only
+    // in the object which the transaction clones or renames to this one. The
+    // EC backends do not read it from there.
+    if (ec_change_needs_source(op, *t, soid)) {
+      dout(10) << __func__ << " " << ceph_osd_op_name(op.op) << " of " << soid
+	       << " after a rollback or a large copy_from in one request"
+	       << dendl;
+      result = -EOPNOTSUPP;
+      goto fail;
     }
 
     switch (op.op) {

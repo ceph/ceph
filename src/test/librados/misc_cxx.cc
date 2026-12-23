@@ -596,6 +596,43 @@ TEST_P(LibRadosMiscPP, CopyPP) {
   }
 }
 
+// A change of the data after a copy_from in the same request. The source needs
+// more than one chunk, so the OSD collects the copy in a temporary object. EC
+// pools must refuse the change and leave the target as it is.
+TEST_P(LibRadosMiscECPP, ChangeAfterLargeCopyFrom) {
+  SKIP_IF_CRIMSON();
+  set_allow_ec_overwrites();
+  bufferlist big, small;
+  big.append(std::string(g_conf()->osd_copyfrom_max_chunk + 10000, 'a'));
+  small.append("small");
+  {
+    // write_full() takes the data out of the list
+    bufferlist data = big;
+    ASSERT_EQ(0, ioctx.write_full("big", data));
+    data = small;
+    ASSERT_EQ(0, ioctx.write_full("target", data));
+  }
+  {
+    ObjectWriteOperation op;
+    op.copy_from("big", ioctx, 0, 0);
+    op.write(100, small);
+    const int r = ioctx.operate("target", &op);
+    EXPECT_EQ(-EOPNOTSUPP, r);
+    // If it was done, although it should not, it must at least be right.
+    std::string changed = big.to_str();
+    changed.replace(100, small.length(), small.to_str());
+    EXPECT_TRUE(object_has_data(ioctx, "target",
+                                r < 0 ? small.to_str() : changed));
+  }
+  {
+    // the copy alone
+    ObjectWriteOperation op;
+    op.copy_from("big", ioctx, 0, 0);
+    EXPECT_EQ(0, ioctx.operate("target", &op));
+    EXPECT_TRUE(object_has_data(ioctx, "target", big.to_str()));
+  }
+}
+
 class LibRadosTwoPoolsECPP : public RadosTestECPP
 {
 public:

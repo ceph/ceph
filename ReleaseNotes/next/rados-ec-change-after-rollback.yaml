@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          On an erasure coded pool, one `librados` operation with a snapshot
+          rollback and then a change of the data could damage the object without
+          an error. This is fixed: such an operation now changes nothing and
+          fails with `EOPNOTSUPP`.
+        - |
+          Applications that use `librados` must send a snapshot rollback, or a
+          `copy_from` of a large object, and a later change of the data as two
+          operations on an erasure coded pool. One operation with both now fails
+          with `EOPNOTSUPP`, also where it worked before, for example with a
+          write of the full object.

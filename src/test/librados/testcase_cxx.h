@@ -249,3 +249,7 @@ protected:
   int ec_m = -1;
   int ec_num_zones = -1;
 };
+
+// Read the whole object and compare it. The message says what is wrong.
+::testing::AssertionResult object_has_data(
+  librados::IoCtx& ioctx, const std::string& oid, const std::string& expected);
