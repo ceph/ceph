@@ -399,4 +399,67 @@ function TEST_unfound_in_backfill_until_a_shard_returns() {
     unfound_in_backfill $1 after
 }
 
+# A client waits for an unfound object when the interval ends. In the new one
+# nothing has to be recovered, so no recovery wakes up what waits there. The
+# request must give back its slot all the same: with this limit there is one for
+# all clients, which the request needs itself when it is started again.
+function TEST_wait_for_unfound_object_ends_with_interval() {
+    local dir=$1
+
+    local OSD_ARGS="--crimson-osd-scheduler-concurrency=3"
+    setup_cluster $dir || return 1
+    local pgid=$(ceph osd map $POOL obj -f json | jq -r .pgid)
+    local acting=($(ceph osd map $POOL obj -f json | jq -r '.acting[]'))
+    local p=${acting[0]} s1=${acting[1]} s2=${acting[2]}
+    echo "pg $pgid: primary osd.$p, then osd.$s1 and osd.$s2"
+    local id
+    for id in $s1 $s2; do
+        save_cmdline $dir $id || return 1
+    done
+    dd if=/dev/urandom of=$dir/obj.data bs=1024 count=64 2>/dev/null
+
+    # see TEST_unfound_until_a_second_shard_returns
+    stop_osd $dir $s2 || return 1
+    wait_for_pg_active $pgid || return 1
+    timeout 120 rados -p $POOL put obj $dir/obj.data || return 1
+    stop_osd $dir $s1 || return 1
+    ceph osd lost $s1 --yes-i-really-mean-it || return 1
+    start_osd $s2 || return 1
+    wait_for_state $pgid recovery_unfound || return 1
+
+    timeout 300 rados -p $POOL get obj $dir/waited &
+    local client=$!
+    if ! wait_for_log_lines $dir/osd.$p.log ':::obj:head unfound, hang it for now' 1 ||
+            ! kill -0 $client; then
+        echo "SETUP FAILED: the client does not wait for the object"
+        return 1
+    fi
+    # Without s2, nobody misses the object once s1 is back. The PG was active
+    # with s2, so it would wait for that OSD if it were not lost.
+    stop_osd $dir $s2 || return 1
+    ceph osd lost $s2 --yes-i-really-mean-it || return 1
+    start_osd $s1 || return 1
+    wait_for_pg_active $pgid || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        kill -0 $client 2>/dev/null || break
+        sleep 1
+    done
+    if [ $i = 60 ]; then
+        echo "WRONG obj: the read does not end, although the object is there"
+        kill $client
+        return 1
+    fi
+    if ! wait $client || ! cmp $dir/obj.data $dir/waited; then
+        echo "WRONG obj: the read that had to wait failed, or got the wrong data"
+        return 1
+    fi
+
+    start_osd $s2 || return 1
+    wait_for_clean || return 1
+    without_each_osd $dir "0 1 2" check_obj $dir || return 1
+    no_osd_aborted $dir || return 1
+    osds_alive $dir 0 1 2 || return 1
+}
+
 main ec-unfound-object "$@"

@@ -750,6 +750,80 @@ function TEST_backfill_with_writes_that_one_target_has_to_get() {
     return $result
 }
 
+# A client overwrites an object while the recovery of its shard is under way: the
+# old data has been read, or some of it, and is not pushed yet. The write has to
+# wait for the end of that, or the push brings the old data back.
+function TEST_backfill_with_a_write_behind_the_recovery_reads() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    # A stopped OSD does not renew the read lease. It must not run out here.
+    local OSD_ARGS="$SHORT_PG_LOG --osd_pool_default_read_lease_ratio=10"
+    setup_cluster $dir || return 1
+    local n
+    # more writes than the PG log keeps
+    for n in 1 2 3 4 5 6; do
+        put_new_data $dir obj || return 1
+    done
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} dead=${acting[1]} source=${acting[2]}
+    echo "acting ${acting[*]}: osd.$dead is lost, its shard needs osd.$source"
+    ceph osd set nobackfill || return 1
+    kill_daemons $dir KILL osd.$dead || return 1
+    # or the PG waits until the lease of osd.$dead has run out
+    ceph osd down --definitely-dead $dead || return 1
+    wait_for_osd down $dead || return 1
+    ceph osd out $dead || return 1
+    wait_for_log_lines $dir/osd.$p.log 'on hold because of an osdmap flag' 1 || return 1
+
+    # the stopped OSD misses its heartbeats
+    ceph osd set nodown || return 1
+    local client=
+    local result=0
+    write_behind_reads $dir $p $source || result=1
+    # also after an error, or it cannot be terminated
+    kill -CONT $(cat $dir/osd.$source.pid)
+    if [ -n "$client" ] && ! wait $client; then
+        echo "WRONG obj: the write failed"
+        result=1
+    fi
+    ceph osd unset nodown || return 1
+    [ $result = 0 ] || return 1
+
+    wait_for_clean_or_crash $dir || return 1
+    backfill_happened $dir || return 1
+    # The lost shard has data, so this reads it. The other shards got the write
+    # in any case.
+    same_data $dir/obj obj || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+# write_behind_reads <dir> <primary> <source>
+#
+# Start the backfill, and overwrite obj when the source has been sent the read
+# for its recovery. The source is stopped, and stays so. $client, which the
+# caller must declare, is the process that writes.
+function write_behind_reads() {
+    local dir=$1
+    local log=$dir/osd.$2.log
+    local source=$3
+    local sent="do_read_op: will send msg .* to osd\.$source\$"
+    local before=$(grep -c -- "$sent" $log)
+    kill -STOP $(cat $dir/osd.$source.pid) || return 1
+    ceph osd unset nobackfill || return 1
+    wait_for_log_lines $log "$sent" $((before + 1)) || return 1
+    make_file $dir/obj 40
+    timeout 120 rados -p $POOL put obj $dir/obj &
+    client=$!
+    # long enough for the primary to do its part of the write, unless it waits
+    sleep 5
+    if ! kill -0 $client; then
+        echo "SETUP FAILED: the write completed without osd.$source"
+        return 1
+    fi
+}
+
 # change_queued <dir> <object> <change>...: one after the other. The file that
 # has the data of the object is changed, too, and $dir/<object>.last says what
 # the last change was, for check_queued().
