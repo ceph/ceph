@@ -37,7 +37,9 @@ function run() {
 POOL=ecpool
 OSDS="0 1 2"
 OSD_ARGS=
-EC_PROFILE="k=2 m=1"
+# The first 16 KiB of an object are on shard 0, the next on shard 1. Where shard
+# 1 is stopped, the writes below must not need it.
+EC_PROFILE="k=2 m=1 stripe_unit=16K"
 # writes that complete while some shards are stopped
 KEPT_WRITES=
 # Set: only the primary and the shards that missed the writes die, and the
@@ -439,12 +441,18 @@ function TEST_rollback_primary_only_seastore() {
     rollback_test $1 seastore "0"
 }
 
+# with chunks of 4 KiB, so that more of the writes touch both data shards
+function no_parity_test() {
+    local EC_PROFILE="k=2 m=1 stripe_unit=4K"
+    rollback_test $1 $2 "0 1"
+}
+
 function TEST_rollback_no_parity_bluestore() {
-    rollback_test $1 bluestore "0 1"
+    no_parity_test $1 bluestore
 }
 
 function TEST_rollback_no_parity_seastore() {
-    rollback_test $1 seastore "0 1"
+    no_parity_test $1 seastore
 }
 
 function TEST_rollback_no_shard_1_bluestore() {
@@ -477,7 +485,7 @@ function TEST_kept_and_rollback_seastore() {
 # serve reads again before the old primary is back.
 function lost_primary_test() {
     local OSDS="0 1 2 3"
-    local EC_PROFILE="k=2 m=2"
+    local EC_PROFILE="k=2 m=2 stripe_unit=16K"
     local PRIMARY_LOST=yes
     rollback_test "$@"
 }
