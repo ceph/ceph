@@ -4444,7 +4444,11 @@ void PeeringState::merge_from(
   if (info.history.epoch_created == 0) {
     // start with (a) source's history, since these PGs *should* have been
     // remapped in concert with each other...
-    info.history = sources.begin()->second->info.history;
+    const auto source = std::find_if(
+      sources.begin(), sources.end(),
+      [](const auto &entry) { return entry.second != nullptr; });
+    ceph_assert(source != sources.end());
+    info.history = source->second->info.history;
 
     // we use the last_epoch_{started,clean} we got from
     // the caller, which are the epochs that were reported by the PGs were
@@ -4456,7 +4460,7 @@ void PeeringState::merge_from(
 	       << last_pg_merge_meta.last_epoch_started << "/"
 	       << last_pg_merge_meta.last_epoch_clean
 	       << " from pool last_dec_*, source pg history was "
-	       << sources.begin()->second->info.history
+	       << source->second->info.history
 	       << dendl;
 
     // above we have pulled down source's history and we need to check

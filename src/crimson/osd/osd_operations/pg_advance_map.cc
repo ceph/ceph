@@ -412,28 +412,16 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
   if (pg->pgid.is_merge_source(old_pg_num,
                                new_pg_num,
                                &parent)) {
-    parent.is_split(new_pg_num, old_pg_num, &merge_sources);
-    if (!co_await shard_services.seastore_merge_shards_ok(
-          epoch, parent, merge_sources)) {
-      co_return merge_result_t{};
-    }
     co_return merge_result_t{merge_role_t::Source, parent};
   } else if (pg->pgid.is_merge_target(old_pg_num,
                                        new_pg_num)) {
     DEBUG("Target PG {} identified. Waiting for sources...", pg->get_pgid());
     pg->pgid.is_split(new_pg_num, old_pg_num, &merge_sources);
 
-    if (!co_await shard_services.seastore_merge_shards_ok(
-          epoch, pg->get_pgid(), merge_sources)) {
-      co_return merge_result_t{};
-    }
     // Block until all source PGs (potentially from other shards) arrive
     // on this PG's rendezvous for this epoch. The sources of a later merge
     // may be there before them.
     auto sources = co_await pg->collect_merge_sources(epoch, merge_sources);
-    if (sources.empty()) {
-      co_return merge_result_t{};
-    }
     co_await commit_pending(rctx);
     co_await pg->merge_snap_mappers(sources, old_pg_num);
 
@@ -455,6 +443,17 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
 {
   LOG_PREFIX(PGAdvanceMap::finish_merge_source);
   DEBUG("{}: committing rctx before handoff to target {}", *this, parent);
+  // PG::can_merge() prevents such a merge as long as the OSD is up. If it was
+  // down, the other OSDs have merged the PGs. Here the target has to do without
+  // our objects, until recovery copies them from those OSDs.
+  const bool can_merge =
+    shard_services.can_merge_pgs(parent, pg->get_pgid());
+  if (!can_merge) {
+    WARN("{}: {} is in another shard of the store, removing the pg",
+         *this, parent);
+    pg->get_peering_state().update_backfill_progress(
+      hobject_t(), pg->get_info().stats, true, rctx.transaction);
+  }
   // see commit_pending()
   pg->get_peering_state().force_write_state(rctx.transaction);
   co_await pg->complete_rctx(std::move(rctx));
@@ -463,6 +462,11 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
   co_await crimson::os::with_store<&crimson::os::FuturizedStore::Shard::flush>(
     shard_services.get_store(pg->get_store_index()),
     pg->get_collection_ref());
+  if (!can_merge) {
+    // Do not wait for the removal: the OSD can not use the new map before all
+    // of its PGs have handled it.
+    co_await shard_services.start_pg_removal(pg);
+  }
   co_await shard_services.register_merge_source(
     epoch, parent, pg->get_pgid());
 }

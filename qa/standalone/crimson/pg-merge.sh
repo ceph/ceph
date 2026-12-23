@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # PG merges on crimson OSDs that get the maps with several splits and merges at
-# once, that have only some of the PGs of a merge, or that are busy.
+# once, that have only some of the PGs of a merge, that can not merge them, or
+# that are busy.
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/pg-merge.sh
 
@@ -92,6 +93,7 @@ function comes_through_maps() {
 function make_primary() {
     local osd=$1
     local id try primaries
+    ceph osd primary-affinity $osd 1 || return 1
     for id in $OSDS; do
         [ $id = $osd ] || ceph osd primary-affinity $id 0 || return 1
     done
@@ -286,6 +288,224 @@ function TEST_replicated_merge_missing_target_seastore() {
 function TEST_ec_merge_missing_target() {
     local REACTORS=2
     merge_missing_test $1 erasure 0
+}
+
+# waits until an OSD made the monitor stop the merges in the pool
+function wait_for_refusal() {
+    local try pool
+    for try in $(seq 1 60); do
+        pool=$(ceph osd pool ls detail -f json |
+            jq -c ".[] | select(.pool_name == \"$POOL\")")
+        if jq -e '.flags_names | contains("crimson_allow_pg_merge") | not' \
+                <<< "$pool" > /dev/null; then
+            wait_for_clean || return 1
+            [ "$(jq '.pg_num_target' <<< "$pool")" = $1 ] && return 0
+            break
+        fi
+        sleep 2
+    done
+    echo "the merge was not refused: $pool"
+    return 1
+}
+
+# SeaStore can only merge PGs that are in one shard of the store. Starts three
+# OSDs, and creates a pool with two PGs. osd.2 is the only OSD with two cores,
+# and has the PGs in different shards: it puts a PG that it is not the primary
+# of on the core with the fewest PGs.
+function start_with_pgs_on_two_cores() {
+    local dir=$1
+    start_cluster $dir replicated 1 1 || return 1
+    delete_pool $POOL || return 1
+    ceph osd primary-affinity 2 0 || return 1
+    create_test_pool replicated 2 2 || return 1
+}
+
+# Merges the PGs while osd.2 is down, with osd.3 in its place
+function merge_without_osd_2() {
+    local dir=$1
+    leave_behind $dir 2 || return 1
+    OSDS="0 1 2 3"
+    create_osd $dir 3 || return 1
+    change_pg_num 1 || return 1
+    ceph osd out 3 || return 1
+}
+
+function check_pgs_were_on_two_cores() {
+    local dir=$1
+    if ! grep 'another shard of the store, removing the pg' $dir/osd.2.log; then
+        echo "SETUP FAILED: osd.2 could merge the PGs"
+        return 1
+    fi
+}
+
+# As long as osd.2 is up, the pool must keep both PGs. When the others have
+# merged them without it, it must take what it has for incomplete. Its PG 1 must
+# be gone, as a split would find it.
+function TEST_replicated_merge_across_cores_seastore() {
+    local dir=$1
+    local STORE=seastore
+    local OSDS="0 1 2"
+    local -A OSD_REACTORS=([2]=2)
+
+    start_with_pgs_on_two_cores $dir || return 1
+    write_objects $dir old 1 $OBJECTS || return 1
+    ceph osd pool mksnap $POOL snap1 || return 1
+    write_objects $dir new 1 $OBJECTS || return 1
+
+    ceph osd pool set $POOL crimson_allow_pg_merge true || return 1
+    ceph osd pool set $POOL pg_num 1 || return 1
+    wait_for_refusal 2 || return 1
+    check_clones $OBJECTS || return 1
+    check_objects $dir old snap1 || return 1
+    check_objects $dir new || return 1
+
+    merge_without_osd_2 $dir || return 1
+    catch_up 2 || return 1
+    make_primary 2 || return 1
+    if ! { check_clones $OBJECTS && check_objects $dir old snap1 &&
+            check_objects $dir new; }; then
+        echo "WRONG: osd.2 lost the objects of the PG that it could not merge"
+        return 1
+    fi
+    check_pgs_were_on_two_cores $dir || return 1
+
+    set_pg_num 2 || return 1
+    wait_for_clean || return 1
+    check_clones $OBJECTS || return 1
+    remove_snap snap1 || return 1
+    check_objects $dir new || return 1
+    check_no_crash $dir || return 1
+}
+
+# waits for a line of osd.$2 that matches $3, and kills the OSD
+function kill_on_log() {
+    local dir=$1
+    local osd=$2
+    local pattern=$3
+    if ! timeout 180 grep -q -m 1 "$pattern" \
+            < <(timeout 180 tail -n 0 -F $dir/osd.$osd.log); then
+        echo "osd.$osd did not log '$pattern'"
+        return 1
+    fi
+    kill -KILL $(cat $dir/osd.$osd.pid)
+}
+
+# Creates a pool with four PGs. osd.2 is the only OSD with two cores, and has
+# PG 3 on another core than the rest. PG 3 merges into PG 1, and later that
+# merges into PG 0.
+function start_with_pg_3_apart() {
+    local dir=$1
+    local args=$OSD_ARGS
+    local OSD_ARGS="$args --osd-crush-initial-weight=1"
+    start_cluster $dir replicated 4 4 || return 1
+    # osd.2 puts a PG that it is not the primary of on the core with the fewest
+    ceph osd primary-affinity 2 0 || return 1
+    # the spare one, which has only what is moved there by hand
+    OSD_ARGS="$args --osd-crush-initial-weight=0.0001"
+    create_osd $dir 3 || return 1
+    OSDS="0 1 2 3"
+
+    local pool pg
+    pool=$(get_pool_id) || return 1
+    for pg in 0 2 3; do
+        ceph osd pg-upmap-items $pool.$pg 2 3 || return 1
+    done
+    for pg in 0 2 3; do
+        wait_for_move $pool.$pg 3 2 || return 1
+    done
+    # only PG 1 is there now
+    ceph osd rm-pg-upmap-items $pool.3 || return 1
+    wait_for_move $pool.3 2 3 || return 1
+    # The pool is about to shrink, so the others go to the first PG that they
+    # merge with, which is PG 1.
+    ceph osd pool set $POOL crimson_allow_pg_merge true || return 1
+    ceph osd pool set $POOL pgp_num 1 || return 1
+    for pg in 0 2; do
+        ceph osd rm-pg-upmap-items $pool.$pg || return 1
+    done
+    for pg in 0 2; do
+        wait_for_move $pool.$pg 2 3 || return 1
+    done
+
+    local -a cores
+    for pg in 0 1 2 3; do
+        cores[$pg]=$(sed -n "s/.*mapping pg $pool\.$pg to core \([0-9]*\) \
+(primary): num_pgs.*/\1/p" $dir/osd.2.log | tail -1)
+    done
+    if [ -z "${cores[3]}" ] || [ "${cores[3]}" = "${cores[1]}" ] ||
+            [ "${cores[0]}" != "${cores[1]}" ]; then
+        echo "SETUP FAILED: osd.2 has PGs 0 to 3 on cores ${cores[*]}"
+        return 1
+    fi
+}
+
+# osd.2 takes a while to remove the objects of PG 3, which it can not merge. It
+# must use the new maps in the meantime. When it is killed then, PG 3 is still
+# there, but PG 1 is not. It must go on with the removal later, and not wait for
+# a merge that is over. A split that creates PG 3 again must wait for it.
+function TEST_replicated_merge_remove_many_seastore() {
+    local dir=$1
+    local STORE=seastore
+    local OSDS="0 1 2"
+    local -A OSD_REACTORS=([2]=2)
+    # removes one object at a time
+    local OSD_ARGS="--debug-osd=10 --osd-target-transaction-size=1"
+    local WAIT_FOR_CLEAN_TIMEOUT=600
+    # A quarter of them is in PG 3. The OSD has to be killed before it has
+    # removed these: it takes less than a second for 2000.
+    local objects=24000
+
+    start_with_pg_3_apart $dir || return 1
+    local pool
+    pool=$(get_pool_id) || return 1
+    write_many $objects || return 1
+
+    # merge the PGs without osd.2
+    leave_behind $dir 2 || return 1
+    ceph osd crush reweight osd.3 1 || return 1
+    change_pg_num 1 || return 1
+    ceph osd out 3 || return 1
+
+    ceph osd set noout || return 1
+    ceph osd in 2 || return 1
+    local size=$(stat -c %s $dir/osd.2.log)
+    # the first map for the PGs is the one that marks the OSD up
+    kill_on_log $dir 2 'broadcasted up to' &
+    local killer=$!
+    sleep 1
+    start_osds 2 || return 1
+    wait $killer || return 1
+    check_pgs_were_on_two_cores $dir || return 1
+    if grep 'removed the pg with' $dir/osd.2.log; then
+        if tail -c +$((size + 1)) $dir/osd.2.log |
+                grep -m 1 'broadcasted up to\|removed the pg with' |
+                grep -q 'broadcasted up to'; then
+            echo "SETUP FAILED: osd.2 was not killed before it had removed the PG"
+        else
+            echo "osd.2 had removed the PG before it used the new maps"
+        fi
+        return 1
+    fi
+
+    start_osds 2 || return 1
+    set_pg_num 4 || return 1
+    wait_for_clean || return 1
+    if ! grep "removing pg $pool\.3 of .* left behind" $dir/osd.2.log; then
+        echo "osd.2 did not find the rest of the PG"
+        return 1
+    fi
+    if grep 'creating empty pg' $dir/osd.2.log; then
+        echo "osd.2 created a PG for a merge that was over"
+        return 1
+    fi
+    if ! grep 'removed the pg with' $dir/osd.2.log; then
+        echo "osd.2 did not remove the rest of the PG"
+        return 1
+    fi
+
+    make_primary 2 || return 1
+    check_many $objects || return 1
+    check_no_crash $dir || return 1
 }
 
 # Writes until the file $2 exists, and some more after that. Fails if a write

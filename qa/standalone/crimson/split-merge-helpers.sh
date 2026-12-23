@@ -10,6 +10,8 @@ STORE=bluestore
 # each reactor gets a part, and its journal alone takes 5 GiB
 SEASTORE_SIZE=${SEASTORE_SIZE:-16G}
 REACTORS=1
+# for the OSDs that have another number of them
+declare -A OSD_REACTORS
 OSD_ARGS=
 
 # the OSD's command line, as run_crimson_osd built it
@@ -33,19 +35,25 @@ function start_cluster() {
     # a scrub would repair a snap mapper that lost keys
     ceph osd set noscrub || return 1
     ceph osd set nodeep-scrub || return 1
-    local -a store_args=(--osd-objectstore=$STORE)
-    if [ $STORE = seastore ]; then
-        store_args+=(--seastore-device-size=$SEASTORE_SIZE)
-    fi
     # lets the mgr change pgp_num in one step, see create_test_pool
     ceph config set mgr mgr_debug_aggressive_pg_num_changes true || return 1
     local id
     for id in $OSDS; do
-        run_crimson_osd $dir $id "${store_args[@]}" $OSD_ARGS \
-            --crimson_cpu_num=$REACTORS \
-            --crimson-reactor-backend=epoll || return 1
+        create_osd $dir $id || return 1
     done
     create_test_pool $type $pg_num $pgp_num || return 1
+}
+
+function create_osd() {
+    local dir=$1
+    local id=$2
+    local -a store_args=(--osd-objectstore=$STORE)
+    if [ $STORE = seastore ]; then
+        store_args+=(--seastore-device-size=$SEASTORE_SIZE)
+    fi
+    run_crimson_osd $dir $id "${store_args[@]}" $OSD_ARGS \
+        --crimson_cpu_num=${OSD_REACTORS[$id]:-$REACTORS} \
+        --crimson-reactor-backend=epoll || return 1
 }
 
 function create_test_pool() {
@@ -300,4 +308,22 @@ function check_and_trim_bulk() {
         timeout 60 ceph osd pool rmsnap $POOL bulksnap{} || return 1
     wait_for_trim $BULK_SAMPLE || return 1
     check_bulk $dir new || return 1
+}
+
+# writes $1 small objects, each with content of its own
+function write_many() {
+    timeout 7200 rados -p $POOL bench 7200 write -b 4096 -t 64 \
+        --max-objects $1 --run-name many --no-cleanup > $dir/bench.out
+}
+
+# checks that the $1 objects are there, and their content
+function check_many() {
+    local n
+    n=$(timeout 600 rados -p $POOL ls | grep -c '^benchmark_data_') || return 1
+    if [ "$n" != $1 ]; then
+        echo "the pool has $n objects, not $1"
+        return 1
+    fi
+    timeout 7200 rados -p $POOL bench 7200 seq -t 64 --run-name many \
+        > $dir/bench.out
 }

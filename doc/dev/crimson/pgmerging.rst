@@ -67,10 +67,8 @@ registry:
 * **``PG::collect_merge_sources(epoch, expected)``**: Waits on the
   rendezvous of ``epoch`` until all ``expected`` sources have arrived (one
   semaphore signal per first insert), then returns them and drops the
-  rendezvous.  If ``reset_merge_rendezvous()`` breaks the wait, returns an
-  empty map, or fails if the OSD is shutting down.
-* **``PG::reset_merge_rendezvous()``**: Drops in-flight handoffs, of one
-  epoch after a Seastore cross-shard abort, or of all epochs on
+  rendezvous.  Fails if the OSD is shutting down.
+* **``PG::reset_merge_rendezvous()``**: Drops in-flight handoffs on
   ``PG::stop()`` and when the OSD shuts down: a source that has not arrived
   by then may never come.
 
@@ -118,9 +116,8 @@ To ensure the merge occurs between PGs at the same logical time:
 
 * ``PGAdvanceMap::check_for_merges()`` detects ``pg_num`` shrink between
   map epochs and returns a ``merge_result_t`` (source, target, or none).
-* ``merge_pg()`` performs merge-specific work only (Seastore eligibility,
-  rendezvous collection, ``PG::merge_snap_mappers()`` and
-  ``PG::merge_from()`` on the target).
+* ``merge_pg()`` performs merge-specific work only (rendezvous collection,
+  ``PG::merge_snap_mappers()`` and ``PG::merge_from()`` on the target).
 * A single ``PGAdvanceMap`` operation may batch multiple map epochs
   (``from`` through ``to``). Only a **merge source** stops the epoch
   loop early: ``finish_merge_source()`` commits ``rctx``, stops the PG,
@@ -148,17 +145,52 @@ To ensure the merge occurs between PGs at the same logical time:
 
 Seastore Cross-Shard Merges
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Seastore does not support merging collections across reactor shards.
-Before a source hands off or a target collects sources, ``merge_pg()``
-calls ``ShardServices::seastore_merge_shards_ok()`` with the full sibling
-set. If the target and any source map to different shards, the OSD aborts
-the attempt: clears ready-to-merge state, sends
-``MOSDPGReadyToMerge{ ready=false }`` for the source so the monitor does
-not commit the unsafe ``pg_num`` decrement, resets the target rendezvous,
-and sends ``MOSDPGStopMerge`` to the monitor (once per pool per OSD).
-The monitor clamps ``pg_num_target`` to ``pg_num`` and clears
-``FLAG_CRIMSON_ALLOW_PG_MERGE`` for that pool until operators re-enable
-merging (``crimson_allow_pg_merge``).
+Seastore does not support merging collections across its shards. PGs on
+different cores are in different shards of the store, unless the OSD has more
+cores than the store has shards. Once ``pg_num`` has dropped, the monitor does
+not take it back, so the OSDs have to decide while the merge is only pending
+(``pg_num_pending`` is below ``pg_num``):
+
+* ``PG::can_merge()`` tells whether the OSD has the PG and the ones that it is
+  about to merge with in one shard. If not, the PG leaves out
+  ``PG_FEATURE_CAN_MERGE`` from the PG features that it reports to the primary
+  in its notify. The pending merge starts a new interval, so the primary gets a
+  notify from each acting OSD. An OSD that does not have the PG yet leaves out
+  the feature too, as the PG may be created on any core.
+* When the PG is clean, the primary sends
+  ``MOSDPGReadyToMerge{ ready=true }`` only if all acting OSDs reported the
+  feature, for the source and for the target. Otherwise it sends
+  ``ready=false``, and the monitor sets ``pg_num_pending`` back to ``pg_num``.
+* The OSD that can not merge the PGs sends ``MOSDPGStopMerge`` to the monitor
+  (once per pool), and so does the primary, as an OSD with an older version does
+  not. The monitor clamps ``pg_num_target`` to ``pg_num`` and clears
+  ``FLAG_CRIMSON_ALLOW_PG_MERGE`` for that pool until operators re-enable
+  merging (``crimson_allow_pg_merge``). Without that, the manager would try the
+  merge again and again.
+
+An OSD that was down does not have a say, and may find that the merge has been
+done, while its own PGs are in different shards. ``finish_merge_source()`` then
+marks the source as incomplete and hands it to the target. The target takes such
+a source for missing, and is incomplete after the merge, as with
+:ref:`missing_participants`, so it is backfilled.
+
+``ShardServices::start_pg_removal()`` removes the objects and the collection of
+the source in the background. That may take a while, and the OSD can not use a
+new map before all of its PGs have handled it, so the merge does not wait. But
+a PG with the same id can only be created when the old one is gone. If the
+target is split again before that, the split waits for the removal, and the
+whole OSD waits with it for the new map. That takes a pool whose ``pg_num`` goes
+down and up again within that time.
+
+If the OSD stops during the removal, the source is still there at the next
+start:
+
+* If the target has not merged yet, the merge begins anew. If the source is gone
+  already, an empty PG takes its place.
+* If the target has merged, ``PGShardManager::create_missing_merge_pgs()`` finds
+  that its epoch is past the merge, and continues with the removal. The target
+  may be gone as well, if it was the source of a later merge. Then the epoch of
+  the PG that it was merged into counts.
 
 Cleanup
 -------

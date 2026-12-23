@@ -201,24 +201,6 @@ else:
     return $result
 }
 
-# writes $1 small objects, each with content of its own
-function write_many() {
-    timeout 7200 rados -p $POOL bench 7200 write -b 4096 -t 64 \
-        --max-objects $1 --run-name many --no-cleanup > $dir/bench.out
-}
-
-# checks that the $1 objects are there, and their content
-function check_many() {
-    local n
-    n=$(timeout 600 rados -p $POOL ls | grep -c '^benchmark_data_') || return 1
-    if [ "$n" != $1 ]; then
-        echo "the pool has $n objects, not $1"
-        return 1
-    fi
-    timeout 7200 rados -p $POOL bench 7200 seq -t 64 --run-name many \
-        > $dir/bench.out
-}
-
 # SeaStore moves the objects of the new PGs in several transactions, if there
 # are many. Each has to fit in one journal record. See how large the largest
 # record gets, for example with
