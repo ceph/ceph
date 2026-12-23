@@ -4115,10 +4115,10 @@ TEST(HeartbeatStamps, ping_of_an_osd_that_is_not_up) {
   auto osd1 = ceph::make_ref<HeartbeatStamps>(0);
   const auto ping = [&](epoch_t up_from, ceph::signedspan now) {
     std::optional<ceph::signedspan> delta_ub;
-    osd0->sent_ping(&delta_ub);
+    osd0->sent_ping(5, &delta_ub);
     ceph::signedspan reply_delta_ub{};
     osd1->got_ping(up_from, now + 1001s, now, delta_ub, &reply_delta_ub);
-    osd0->got_ping_reply(now + 2s, now + 1001s, reply_delta_ub);
+    osd0->got_ping_reply(5, now + 2s, now + 1001s, reply_delta_ub);
   };
   const auto check = [&] {
     std::optional<ceph::signedspan> lb, ub;
@@ -4132,6 +4132,78 @@ TEST(HeartbeatStamps, ping_of_an_osd_that_is_not_up) {
   check();
   ping(0, 106s);
   check();
+}
+
+// The clock of an OSD starts at 0 with each process. The first ping to a new
+// one must not tell it an offset that was right for the one before: it would
+// use this for a read lease, and keep the lease until the next interval.
+TEST(HeartbeatStamps, peer_restarts) {
+  using namespace std::chrono_literals;
+  auto osd0 = ceph::make_ref<HeartbeatStamps>(1);
+  std::optional<ceph::signedspan> delta_ub;
+  osd0->sent_ping(5, &delta_ub);
+  EXPECT_FALSE(delta_ub);
+  // osd.1 was started 1000s before osd.0
+  osd0->got_ping_reply(5, 102s, 1101s, 1001s);
+  osd0->sent_ping(5, &delta_ub);
+  ASSERT_TRUE(delta_ub);
+  EXPECT_TRUE(*delta_ub == -999s);
+
+  // It starts again at 200s
+  delta_ub.reset();
+  osd0->sent_ping(20, &delta_ub);
+  EXPECT_FALSE(delta_ub);
+  // an answer of the old process that was under way
+  osd0->got_ping_reply(5, 206s, 1205s, 1001s);
+  osd0->sent_ping(20, &delta_ub);
+  EXPECT_FALSE(delta_ub);
+
+  osd0->got_ping_reply(20, 208s, 7s, -199s);
+  osd0->sent_ping(20, &delta_ub);
+  ASSERT_TRUE(delta_ub);
+  EXPECT_TRUE(*delta_ub == 201s);
+  // a PG that is still at an older map does not matter
+  osd0->peer_is_up(5);
+  std::optional<ceph::signedspan> lb, ub;
+  osd0->get_peer_clock_delta(&lb, &ub);
+  ASSERT_TRUE(lb);
+  ASSERT_TRUE(ub);
+  EXPECT_TRUE(*lb == -201s);
+  EXPECT_TRUE(*ub == -199s);
+}
+
+// A PG that takes in an OSD which has restarted must not work with the clock
+// offset of the old process either: a replica gets the first lease of a new
+// primary maybe before its first ping.
+TEST_F(PeeringStateTest, peer_restarts_clock_offset) {
+  using namespace std::chrono_literals;
+  dout(0) << "== peer_restarts_clock_offset ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+  auto stamps = get_listener(0)->get_hb_stamps(1);
+  stamps->got_ping_reply(stamps->up_from, 102s, 1101s, 1001s);
+  std::optional<ceph::signedspan> lb, ub;
+  stamps->get_peer_clock_delta(&lb, &ub);
+  EXPECT_TRUE(lb);
+  EXPECT_TRUE(ub);
+
+  osd_down(1, 1);
+  test_peering();
+  osd_up(1, 1);
+  // osd_up() leaves up_from alone, but the monitor sets it like this
+  OSDMap::Incremental inc(osdmap->get_epoch() + 1);
+  inc.fsid = osdmap->get_fsid();
+  inc.new_up_client[1] = osdmap->get_addrs(1);
+  inc.new_hb_back_up[1] = osdmap->get_hb_back_addrs(1);
+  inc.new_hb_front_up[1] = osdmap->get_hb_front_addrs(1);
+  apply_incremental(inc);
+  test_peering();
+  EXPECT_EQ(stamps->up_from, osdmap->get_up_from(1));
+  stamps->get_peer_clock_delta(&lb, &ub);
+  EXPECT_FALSE(lb);
+  EXPECT_FALSE(ub);
 }
 
 // ============================================================================

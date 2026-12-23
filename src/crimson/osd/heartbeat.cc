@@ -363,7 +363,7 @@ seastar::future<> Heartbeat::handle_reply(crimson::net::ConnectionRef conn,
     return seastar::now();
   }
   service.get_hb_stamps(from)->got_ping_reply(
-    service.get_mnow(), m->mono_send_stamp, m->delta_ub);
+    m->up_from, service.get_mnow(), m->mono_send_stamp, m->delta_ub);
   auto& peer = found->second;
   return peer.handle_reply(conn, m
   ).then([this, from] {
@@ -768,7 +768,10 @@ void Heartbeat::Peer::do_send_heartbeat(
     now + std::chrono::seconds(local_conf()->osd_heartbeat_grace);
   session.on_ping(sent_stamp, deadline);
   std::optional<ceph::signedspan> delta_ub;
-  heartbeat.service.get_hb_stamps(peer)->sent_ping(&delta_ub);
+  const auto osdmap = heartbeat.service.get_map();
+  heartbeat.service.get_hb_stamps(peer)->sent_ping(
+    osdmap->is_up(peer) ? osdmap->get_up_from(peer) : 0,
+    &delta_ub);
   for_each_conn([&, this] (auto& conn) {
     auto min_message = static_cast<uint32_t>(
       local_conf()->osd_heartbeat_min_size);

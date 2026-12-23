@@ -173,8 +173,18 @@ struct HeartbeatStamps : public RefCountedObject {
     out << "])";
   }
 
-  void sent_ping(std::optional<ceph::signedspan> *delta_ub) {
+  /// The peer is up since that epoch, says the osdmap
+  void peer_is_up(epoch_t this_up_from) {
     std::lock_guard l(lock);
+    note_up_from(this_up_from);
+  }
+
+  /// this_up_from: of the peer, from the osdmap that has the address for the
+  /// ping, or 0 if the peer is not up
+  void sent_ping(epoch_t this_up_from,
+		 std::optional<ceph::signedspan> *delta_ub) {
+    std::lock_guard l(lock);
+    note_up_from(this_up_from);
     // the non-primaries need a lower bound on remote clock - local clock.  if
     // we assume the transit for the last ping_reply was
     // instantaneous, that would be (the negative of) our last
@@ -195,17 +205,21 @@ struct HeartbeatStamps : public RefCountedObject {
     if (this_up_from < up_from) {
       return;
     }
-    if (this_up_from > up_from) {
-      up_from = this_up_from;
-    }
+    note_up_from(this_up_from);
     peer_clock_delta_lb = peer_send_stamp - now;
     peer_clock_delta_ub = delta_ub;
   }
 
-  void got_ping_reply(ceph::signedspan now,
+  void got_ping_reply(epoch_t this_up_from,
+		      ceph::signedspan now,
 		      ceph::signedspan peer_send_stamp,
 		      std::optional<ceph::signedspan> delta_ub) {
     std::lock_guard l(lock);
+    if (this_up_from < up_from) {
+      // from the process that was there before
+      return;
+    }
+    note_up_from(this_up_from);
     peer_clock_delta_lb = peer_send_stamp - now;
     peer_clock_delta_ub = delta_ub;
   }
@@ -219,6 +233,16 @@ struct HeartbeatStamps : public RefCountedObject {
   }
 
 private:
+  /// If the peer has come up since, it can be a new process, whose clock
+  /// started at 0 again
+  void note_up_from(epoch_t this_up_from) {
+    if (this_up_from > up_from) {
+      up_from = this_up_from;
+      peer_clock_delta_lb.reset();
+      peer_clock_delta_ub.reset();
+    }
+  }
+
   FRIEND_MAKE_REF(HeartbeatStamps);
   HeartbeatStamps(int o)
     : RefCountedObject(NULL),

@@ -1050,6 +1050,14 @@ void PeeringState::init_primary_up_acting(
 
 void PeeringState::init_hb_stamps()
 {
+  const auto get_stamps = [this](int osd) {
+    auto stamps = pl->get_hb_stamps(osd);
+    if (get_osdmap()->is_up(osd)) {
+      // a lease must not be taken with the clock offset of an older process
+      stamps->peer_is_up(get_osdmap()->get_up_from(osd));
+    }
+    return stamps;
+  };
   if (is_primary()) {
     // we care about all other osds in the acting set
     hb_stamps.resize(acting.size() - 1);
@@ -1058,13 +1066,13 @@ void PeeringState::init_hb_stamps()
       if (p == CRUSH_ITEM_NONE || p == get_primary().osd) {
 	continue;
       }
-      hb_stamps[i++] = pl->get_hb_stamps(p);
+      hb_stamps[i++] = get_stamps(p);
     }
     hb_stamps.resize(i);
   } else if (is_nonprimary()) {
     // we care about just the primary
     hb_stamps.resize(1);
-    hb_stamps[0] = pl->get_hb_stamps(get_primary().osd);
+    hb_stamps[0] = get_stamps(get_primary().osd);
   } else {
     hb_stamps.clear();
   }

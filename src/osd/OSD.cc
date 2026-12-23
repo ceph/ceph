@@ -6284,6 +6284,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
       }
 
       s->stamps->got_ping_reply(
+	m->up_from,
 	mnow,
 	m->mono_send_stamp,
 	m->delta_ub);
@@ -6404,6 +6405,7 @@ void OSD::heartbeat()
   deadline += cct->_conf->osd_heartbeat_grace;
 
   // send heartbeats
+  const OSDMapRef curmap = get_osdmap();
   for (map<int,HeartbeatInfo>::iterator i = heartbeat_peers.begin();
        i != heartbeat_peers.end();
        ++i) {
@@ -6424,7 +6426,9 @@ void OSD::heartbeat()
       i->second.hb_interval_start = now;
 
     std::optional<ceph::signedspan> delta_ub;
-    s->stamps->sent_ping(&delta_ub);
+    s->stamps->sent_ping(
+      curmap->is_up(peer) ? curmap->get_up_from(peer) : 0,
+      &delta_ub);
 
     i->second.con_back->send_message(
       new MOSDPing(monc->get_fsid(),

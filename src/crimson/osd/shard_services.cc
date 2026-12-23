@@ -271,6 +271,10 @@ seastar::future<> ShardServices::share_hb_stamps(int peer)
      delta_lb=stamps->peer_clock_delta_lb,
      delta_ub=stamps->peer_clock_delta_ub](ShardServices &services) {
       const auto stamps = services.get_hb_stamps(peer);
+      if (up_from < stamps->up_from) {
+        // a PG of this core knows that the peer has restarted
+        return;
+      }
       stamps->up_from = up_from;
       stamps->peer_clock_delta_lb = delta_lb;
       stamps->peer_clock_delta_ub = delta_ub;
