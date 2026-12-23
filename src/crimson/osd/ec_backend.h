@@ -105,6 +105,7 @@ public:
     return seastar::now();
   }
   void on_actingset_changed(bool same_primary) final;
+  bool auto_repair_supported() const final { return true; }
 
   // the outer future resolves once the sub-write is in the log and
   // submitted to the store, the inner one once it is committed

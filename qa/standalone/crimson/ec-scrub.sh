@@ -613,9 +613,11 @@ READABLE=
 # repair_test <dir> <object store> <object>...
 #
 # Damage the objects $DAMAGED and repair the PG. The repair must leave the
-# given objects alone, and rebuild the others.
+# given objects alone, and rebuild the others. A test can have another function
+# than repair for that in REPAIR.
 function repair_test() {
     local dir=$1
+    local start_repair=${REPAIR:-repair}
     setup_cluster $dir $2 || return 1
     shift 2
 
@@ -647,7 +649,7 @@ function repair_test() {
     expect_named_errors $dir || result=1
 
     mark_log $dir
-    repair $PG || return 1
+    $start_repair $PG || return 1
     local i
     for ((i = 0; i < 60; i++)); do
         expect_objects $dir "$@" > /dev/null && break
@@ -781,6 +783,123 @@ function TEST_bad_checksum_cached_bluestore() {
 
 function TEST_bad_checksum_cached_seastore() {
     bad_checksum_cached_test $1 seastore
+}
+
+# as the OSD does it by itself after a periodic deep scrub
+function auto_repair() {
+    local pgid=$1
+    local id
+    for id in $OSDS; do
+        set_config osd $id osd_scrub_auto_repair true || return 1
+    done
+    local last_scrub=$(get_last_scrub_stamp $pgid last_scrub_stamp query)
+    [ -n "$last_scrub" ] || return 1
+    timeout 60 ceph pg $pgid schedule-deep-scrub || return 1
+    wait_for_scrub $pgid "$last_scrub"
+}
+
+# An automatic repair is as careful as one that an operator asks for.
+function auto_repair_test() {
+    local OSDS="0 1 2 3"
+    local EC_PROFILE="k=2 m=2"
+    local REPAIR=auto_repair
+    local DAMAGED="lost0 noinfo1 noinfo2_lost3 bad1_lost3"
+    repair_test $1 $2 bad1_lost3
+}
+
+function TEST_auto_repair_bluestore() {
+    auto_repair_test $1 bluestore
+}
+
+function TEST_auto_repair_seastore() {
+    auto_repair_test $1 seastore
+}
+
+# keep what this shard of the object undone has
+function save_undone() {
+    local dir=$1
+    local shard=$2
+    store_tool $dir $shard undone get-bytes $dir/undone.bytes$shard || return 1
+    store_tool $dir $shard undone get-attr _ > $dir/undone.info$shard || return 1
+    [ -s $dir/undone.bytes$shard -a -s $dir/undone.info$shard ] || return 1
+}
+
+# as if this shard had missed the writes since save_undone
+function go_back_undone() {
+    local dir=$1
+    local shard=$2
+    store_tool $dir $shard undone set-bytes $dir/undone.bytes$shard || return 1
+    store_tool $dir $shard undone set-attr _ $dir/undone.info$shard || return 1
+}
+
+# The shard has the object info of the last write, but not all of the data.
+function cut_undone() {
+    local dir=$1
+    local shard=$2
+    store_tool $dir $shard undone get-bytes $dir/undone.whole || return 1
+    head -c 4096 $dir/undone.whole > $dir/undone.cut || return 1
+    store_tool $dir $shard undone set-bytes $dir/undone.cut || return 1
+}
+
+function lose_undone() {
+    store_tool $1 $2 undone remove || return 1
+}
+
+# Two shards missed the last write, and are enough to rebuild the others. Of
+# those, one is lost and one is damaged. A repair can only go back to the data
+# before the last write. That is for an operator to decide.
+function auto_repair_would_undo_write_test() {
+    local dir=$1
+    local OSDS="0 1 2 3"
+    local EC_PROFILE="k=2 m=2"
+    setup_cluster $dir $2 || return 1
+
+    make_file $dir/before 64
+    make_file $dir/undone 64
+    timeout 120 rados -p $POOL put undone $dir/before || return 1
+    with_shard_stopped $dir 2 save_undone || return 1
+    with_shard_stopped $dir 3 save_undone || return 1
+    timeout 120 rados -p $POOL put undone $dir/undone || return 1
+    scrub_is_clean $dir pg_deep_scrub || return 1
+    with_shard_stopped $dir 0 cut_undone || return 1
+    with_shard_stopped $dir 1 lose_undone || return 1
+    with_shard_stopped $dir 2 go_back_undone || return 1
+    with_shard_stopped $dir 3 go_back_undone || return 1
+
+    pg_deep_scrub $PG || return 1
+    if ! expect_objects $dir undone; then
+        echo "SETUP FAILED: the object is not damaged"
+        return 1
+    fi
+    mark_log $dir
+    auto_repair $PG || return 1
+    local result=0
+    local i
+    for ((i = 0; i < 30; i++)); do
+        new_log_lines $dir | \
+            grep -q ':undone:head : not repaired automatically' && break
+        sleep 1
+    done
+    if [ $i = 30 ]; then
+        echo "WRONG undone: the log does not say that it is not repaired"
+        result=1
+    fi
+    if new_log_lines $dir | grep 'Marked object .*:undone:head as missing'; then
+        echo "WRONG undone: an automatic repair undoes the last write"
+        result=1
+    fi
+    wait_for_clean || return 1
+    expect_objects $dir undone || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_auto_repair_would_undo_write_bluestore() {
+    auto_repair_would_undo_write_test $1 bluestore
+}
+
+function TEST_auto_repair_would_undo_write_seastore() {
+    auto_repair_would_undo_write_test $1 seastore
 }
 
 # Shard 2 lacks an xattr and shard 1 has the wrong data, which only the parity

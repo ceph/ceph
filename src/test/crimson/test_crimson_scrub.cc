@@ -2345,6 +2345,39 @@ TEST_F(TestECObject, StalePrimary) {
   expect_mismatches(ret, {{0, obj_err_t::OBJECT_INFO_INCONSISTENCY}});
 }
 
+/* Only a shard that is damaged has the last write. The other shards agree on
+ * the write before, so a repair would go back to that. */
+TEST_F(TestECObject, OnlyDamagedShardHasLastWrite) {
+  using crimson::osd::scrub::has_later_version;
+  for (int id : {2, 3}) {
+    shards[id] = make_shard(id, make_oi(full_write));
+  }
+  shards[0].size += CHUNK_SIZE;
+  const auto ret = scrub();
+  ASSERT_EQ(ret.object_errors.size(), 1u);
+  const auto &object = ret.object_errors.front();
+  for (const auto &[id, info] : object.shards) {
+    EXPECT_EQ(info.has_errors(), id.shard == 0) << "shard " << int(id.shard);
+    if (info.selected_oi) {
+      EXPECT_TRUE(id.shard == 2 || id.shard == 3)
+        << "shard " << int(id.shard);
+    }
+  }
+  EXPECT_TRUE(has_later_version(object, make_pg_shard(2)));
+  EXPECT_TRUE(has_later_version(object, make_pg_shard(3)));
+  EXPECT_FALSE(has_later_version(object, make_pg_shard(0)));
+}
+
+/* Shards that missed a write, or were not part of it, do not have it. */
+TEST_F(TestECObject, StaleShardsHaveNoLaterVersion) {
+  using crimson::osd::scrub::has_later_version;
+  shards[3] = make_shard(3, make_oi(full_write));
+  const auto ret = scrub();
+  ASSERT_EQ(ret.object_errors.size(), 1u);
+  EXPECT_FALSE(has_later_version(
+    ret.object_errors.front(), make_pg_shard(0)));
+}
+
 TEST_F(TestECObject, StaleDataShard) {
   // this last write was for all shards
   for (int id : {0, 2, 3}) {

@@ -711,6 +711,10 @@ repair them. A scheduled scrub does not repair anything if it finds more than
 ``ceph pg deep-scrub`` also repairs the errors that it finds, however many
 there are.
 
+Crimson OSDs do not repair an object automatically if it is not known which of
+its copies is right, or if only a damaged copy has the last write. The cluster
+log then says that ``ceph pg repair`` is needed for this object.
+
 
 Erasure Coded PGs are not ``active+clean``
 ==========================================

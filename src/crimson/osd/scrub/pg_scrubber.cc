@@ -2316,6 +2316,16 @@ int PGScrubber::scrub_process_inconsistent(
         pg.get_clog_error() << msg;
         continue;
       }
+      if (auth_shard_info && has_later_version(obj_error, auth_shard) &&
+          m_active_target->urgency() != urgency_t::must_repair) {
+        auto msg = fmt::format(
+          "{} {} : not repaired automatically, as only damaged shards have "
+          "the last write. 'ceph pg repair' would go back to the version of "
+          "osd.{}", pg.get_pgid(), oid, auth_shard.osd);
+        ERRORDPP("{}", pg, msg);
+        pg.get_clog_error() << msg;
+        continue;
+      }
     }
 
     if (!bad_shards.empty() && auth_shard_info) {
