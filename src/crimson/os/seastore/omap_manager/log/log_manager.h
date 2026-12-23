@@ -167,8 +167,7 @@ public:
    *
    *  1) Resolve LOG from onode.
    *  2) Collect LOG list's key–values in the range [first, last] with find_kvs().
-   *  3) Initialize an output pair (complete flag, result map), seed it with LOG entries.
-   *  4) Merge base entries into the result map.
+   *  3) Return as many of them as @config allows, and whether these are all.
    *
    * @param root    LOG root the higher layer passed in.
    * @param t       Transaction context
@@ -267,6 +266,8 @@ public:
   ) final;
 
 
+  // Add the live entries with a key in [first, last] to @kvs, with the newest
+  // value of each key.
   omap_list_iertr::future<>
   find_kvs(Transaction &t, laddr_t dst, const std::optional<std::string> &first,
     const std::optional<std::string> &last, std::map<std::string, bufferlist> &kvs);
@@ -277,6 +278,7 @@ public:
   log_load_extent_iertr::future<TCachedExtentRef<T>> log_load_extent(
     Transaction &t, laddr_t laddr, std::string begin, std::string end);
 
+  // The newest live value of @key in the list at @dst
   omap_get_value_ret find_kv(Transaction &t, laddr_t dst, const std::string &key);
 
   /**
@@ -436,15 +438,15 @@ public:
    *        |        (earlier chunk)        |
    *        +-------------------------------+
    *
+   * A chunk is the first entry of its LogNode. Only the LogNode with the last
+   * chunk can have other entries behind it, as it becomes the head of the list.
    */
-  omap_get_value_iertr::future<>
-  find_multi_block_kv(Transaction &t, const std::string &key,
-    LogNodeRef extent, bufferlist &buf);
-  omap_list_iertr::future<>
-  find_multi_block_kvs(Transaction &t, LogNodeRef extent,
-    const std::optional<std::string> &first,
-    const std::optional<std::string> &last,
-    std::map<std::string, bufferlist> &kvs);
+  // Read the value whose last chunk, which must be live, is in @extent. The
+  // chunks before it are in the next older LogNodes, one in each. Returns the
+  // LogNode with the first chunk.
+  omap_list_iertr::future<LogNodeRef>
+  read_multi_block_val(Transaction &t, LogNodeRef extent, bufferlist &val);
+
   // The address to chain a new node to, in front of node: node itself, or,
   // if node has no live entries, node's prev after node is removed.
   omap_set_key_iertr::future<laddr_t>

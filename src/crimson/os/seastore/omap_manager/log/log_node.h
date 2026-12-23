@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 smarttab
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -841,9 +842,18 @@ struct LogNode
     }
   }
 
+  // Add the live entries with a key in [first, last] to kvs, unless kvs has the
+  // key: the newest entry counts. Leaves out the chunks of multi-block values.
   void list(const std::optional<std::string> &first,
     const std::optional<std::string> &last,
-    std::map<std::string, bufferlist> &kvs);
+    std::map<std::string, bufferlist> &kvs) const;
+
+  // The newest live entry of @key, a chunk of a multi-block value included.
+  // Valid as long as the node's buffer is alive.
+  std::optional<const_iterator> find_live_entry(std::string_view key) const;
+
+  // The live chunk of a multi-block value: always the first entry of a node
+  std::optional<const_iterator> get_live_chunk() const;
 
   std::ostream &print_detail_l(std::ostream &out) const final;
 
@@ -877,11 +887,6 @@ struct LogNode
 
   size_t get_max_val_length(size_t ksize) {
     return (capacity() - get_entry_size(ksize, 0));
-  }
-
-  bool is_first_multi_block(const std::string &key) const {
-    auto iter = iter_begin();
-    return (iter->get_chunk_idx() == 1 && iter->get_key_view() == key);
   }
 
   // True if the first entry is a live chunk. A node whose chunk was removed
