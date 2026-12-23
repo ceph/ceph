@@ -773,6 +773,10 @@ struct transaction_manager_test_t :
 	"get_extent got invalid error"
       )
     ).get();
+    // another transaction may have committed before this thread went on
+    if (t.t->is_conflicted()) {
+      return std::nullopt;
+    }
     if (pin) {
       EXPECT_EQ(offset, pin->get_key());
     }
