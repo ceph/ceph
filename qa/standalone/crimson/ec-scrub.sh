@@ -432,6 +432,19 @@ function read_without_each_shard() {
     return $result
 }
 
+# in_cluster_log <pattern>
+#
+# The OSD sends what it logs to the cluster log once a second.
+function in_cluster_log() {
+    local i
+    for ((i = 0; i < 30; i++)); do
+        timeout 60 ceph log last 1000 error cluster | grep -q "$1" && return 0
+        sleep 1
+    done
+    echo "WRONG cluster log: it does not have '$1'"
+    return 1
+}
+
 function damage_test() {
     local dir=$1
     setup_cluster $dir $2 || return 1
@@ -463,6 +476,7 @@ function damage_test() {
     pg_scrub $PG || return 1
     expect_objects $dir $LOST $NOINFO $STALE || result=1
     expect_shallow_errors $dir || result=1
+    in_cluster_log "$PG scrub [0-9]* errors" || result=1
 
     mark_log $dir
     pg_deep_scrub $PG || return 1
@@ -471,6 +485,7 @@ function damage_test() {
     for name in $BAD; do
         expect_object_error $dir $name data_digest_mismatch || result=1
     done
+    in_cluster_log "$PG deep-scrub [0-9]* errors" || result=1
     ceph pg dump pgs 2>/dev/null | grep "^$PG .*inconsistent" || result=1
     no_osd_crashed $dir || result=1
     [ $result = 0 ] || return 1
