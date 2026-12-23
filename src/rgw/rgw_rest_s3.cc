@@ -6054,6 +6054,19 @@ void update_attribute_map(const std::string& input, AttributeMap& map) {
 }
 }
 
+// system parameters are taken only from the query, which a system user's
+// signature covers
+static void append_body_param(req_state* s, const std::string& name,
+                              const std::string& val)
+{
+  if (boost::starts_with(name, RGW_SYS_PARAM_PREFIX)) {
+    ldpp_dout(s, 5) << "ignoring a request body parameter named " << name
+                    << dendl;
+    return;
+  }
+  s->info.args.append(name, val);
+}
+
 void parse_post_action(const std::string& post_body, req_state* s)
 {
   if (post_body.size() > 0) {
@@ -6069,14 +6082,14 @@ void parse_post_action(const std::string& post_body, req_state* s)
             update_attribute_map(t, map);
           } else {
             constexpr bool in_query = true; // replace '+' with ' '
-            s->info.args.append(t.substr(0, pos),
+            append_body_param(s, t.substr(0, pos),
                               url_decode(t.substr(pos+1, t.size() -1), in_query));
           }
         }
       }
       // update the regular args with the content of the attribute map
       for (const auto& attr : map) {
-          s->info.args.append(attr.second.get_key(), attr.second.get_value());
+          append_body_param(s, attr.second.get_key(), attr.second.get_value());
       }
     }
   }
