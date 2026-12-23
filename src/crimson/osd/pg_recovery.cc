@@ -1026,7 +1026,10 @@ void PGRecovery::dispatch_backfill_event(
 {
   LOG_PREFIX(PGRecovery::dispatch_backfill_event);
   DEBUGDPP("", *pg->get_dpp());
-  assert(backfill_state);
+  if (!backfill_state) {
+    DEBUGDPP("backfill has ended", *pg->get_dpp());
+    return;
+  }
   if (auto* scanned =
         dynamic_cast<const BackfillState::ReplicaScanned*>(evt.get())) {
     replica_scan_throttle_releasers.erase(scanned->from);
