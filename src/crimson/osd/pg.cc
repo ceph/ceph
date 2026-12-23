@@ -536,16 +536,32 @@ PG::do_delete_work(ceph::os::Transaction &t, ghobject_t _next)
 {
   LOG_PREFIX(PG::do_delete_work);
   DEBUGDPP("removing pg {}", *this, pgid);
-  auto fut = interruptor::make_interruptible(
-    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::list_objects>(
-      shard_services.get_store(store_index),
-      coll_ref,
-      _next,
-      ghobject_t::get_max(),
-      local_conf()->osd_target_transaction_size,
-      0));
+  const uint64_t max = local_conf()->osd_target_transaction_size;
+  auto list_from = [this](const ghobject_t &start, uint64_t limit) {
+    return interruptor::make_interruptible(
+      crimson::os::with_store<&crimson::os::FuturizedStore::Shard::list_objects>(
+        shard_services.get_store(store_index),
+        coll_ref,
+        start,
+        ghobject_t::get_max(),
+        limit,
+        0)).get();
+  };
 
-  auto [objs_to_rm, next] = fut.get();
+  auto [objs_to_rm, next] = list_from(_next, max);
+  if (objs_to_rm.empty() && _next != ghobject_t()) {
+    // make sure we've removed everything by one more listing from the
+    // beginning. The pgmeta and the snapmapper object are still there: ask
+    // for two more, so that they do not hide other objects.
+    std::tie(objs_to_rm, next) = list_from(ghobject_t(), max + 2);
+    std::erase_if(objs_to_rm, [this](const ghobject_t &obj) {
+      return obj == pgmeta_oid || obj.is_internal_pg_local();
+    });
+    for (const auto &obj : objs_to_rm) {
+      WARNDPP("pg {} unexpected object {} has appeared since PG removal started",
+              *this, pgid, obj);
+    }
+  }
   if (objs_to_rm.empty()) {
     DEBUGDPP("all objs removed, removing coll for {}", *this, pgid);
     t.remove(coll_ref->get_cid(), pgid.make_snapmapper_oid());
