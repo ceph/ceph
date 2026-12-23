@@ -1067,3 +1067,39 @@ class TestRgwZoneIds(TestCase):
         self.assertEqual(
             Module.get_rgw_zone_ids(self.module),
             {'1': 'z1', 'a': 'z1', '2': 'z2', 'b': 'z2'})
+
+
+class OsdRotationalMetadataTest(TestCase):
+    def test_export_rotational_metadata(self):
+        from collections import defaultdict
+        from prometheus.module import OSD_METADATA
+
+        for metadata in ({'rotational': '1', 'journal_rotational': '0',
+                          'default_device_class': 'hdd'},
+                         {'rotational': '0', 'journal_rotational': '1',
+                          'default_device_class': 'ssd'}, {}):
+            with self.subTest(metadata=metadata):
+                module = mock.MagicMock(spec=Module)
+                module.metrics = defaultdict(mock.Mock)
+                metric = Metric('untyped', 'osd_metadata', '', OSD_METADATA)
+                module.metrics['osd_metadata'] = metric
+                module.get.side_effect = {
+                    'osd_map': {'flags': '', 'pools': [], 'osds': [{
+                        'osd': 0, 'public_addr': '127.0.0.1:6800',
+                        'cluster_addr': '127.0.0.1:6801',
+                        'weight': 1, 'up': 1, 'in': 1}]},
+                    'osd_map_crush': {'devices': [{'id': 0, 'class': 'ssd'}]},
+                }.__getitem__
+                module.get_service_list.return_value = {}
+                module.get_metadata.return_value = dict(
+                    metadata, bluestore_min_alloc_size='4096')
+                module.orch_is_available.return_value = False
+                module.get_rgw_zone_ids.return_value = {}
+
+                Module.get_metadata_and_osd_status(module)
+
+                output = metric.str_expfmt()
+                self.assertIn('device_class="ssd"', output)
+                for name in ('rotational', 'journal_rotational', 'default_device_class'):
+                    self.assertIn('{}="{}"'.format(name, metadata.get(name, '')), output)
+                self.assertEqual(len(metric.value), 1)
