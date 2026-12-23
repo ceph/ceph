@@ -1082,6 +1082,45 @@ function TEST_copy_osd_restart_ec() {
     osd_restart_test $1 ec
 }
 
+# An OSD that starts looks for temp objects in each of its PGs. It must not
+# list all the other objects for that: there can be millions.
+function TEST_start_lists_no_other_objects() {
+    local dir=$1
+    # each store logs when it lists objects
+    local OSD_ARGS="--debug-alienstore=20 --debug-seastore=20"
+
+    setup_cluster $dir || return 1
+    save_command_lines $dir
+    timeout 300 rados -p rep bench 60 write -b 4096 -t 16 \
+        --max-objects 3000 --no-cleanup > /dev/null || return 1
+    kill_daemons $dir KILL osd || return 1
+    local -A lines
+    local id
+    for id in $OSDS; do
+        lines[$id]=$(wc -l < $dir/osd.$id.log)
+    done
+    start_osds $OSDS || return 1
+
+    # 30 objects at a time (osd_target_transaction_size)
+    local result=0
+    local listings
+    for id in $OSDS; do
+        listings=$(tail -n +$((lines[$id] + 1)) $dir/osd.$id.log |
+            grep -c 'list_objects$\|list_objects: got .* next=')
+        echo "osd.$id listed objects $listings times when it started"
+        if [ $listings = 0 ]; then
+            echo "SETUP FAILED: the store does not log it"
+            return 1
+        elif [ $listings -gt 50 ]; then
+            echo "WRONG osd.$id: it lists the whole PG"
+            result=1
+        fi
+    done
+    wait_for_clean || return 1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 # A scrub must wait for a copy_from that has started, or it can see the target
 # before it on one OSD and after it on another.
 function TEST_scrub_waits_for_copy() {

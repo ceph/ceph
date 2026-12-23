@@ -674,18 +674,23 @@ seastar::future<> PG::clear_temp_objects()
     auto [objs, next] = co_await crimson::os::with_store<&crimson::os::FuturizedStore::Shard::list_objects>(
       shard_services.get_store(store_index),
       coll_ref, _next, ghobject_t::get_max(), max_size, 0);
-    if (objs.empty()) {
+    // The pool of a temp object is negative, so they all come first. Stop at
+    // the first other one, and do not read the rest of the PG.
+    bool done = objs.empty();
+    for (auto &obj : objs) {
+      if (!obj.hobj.is_temp()) {
+        done = true;
+        break;
+      }
+      t.remove(coll_ref->get_cid(), obj);
+    }
+    if (done) {
       if (!t.empty()) {
         co_await crimson::os::with_store_do_transaction(
           shard_services.get_store(store_index),
           coll_ref, std::move(t));
       }
       break;
-    }
-    for (auto &obj : objs) {
-      if (obj.hobj.is_temp()) {
-        t.remove(coll_ref->get_cid(), obj);
-      }
     }
     _next = next;
     if (t.get_num_ops() >= max_size) {
