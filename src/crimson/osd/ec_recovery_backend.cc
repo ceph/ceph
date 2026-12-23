@@ -104,9 +104,11 @@ void ECRecoveryBackend::on_load_failure(
 {
   hobject_t bad = soid;
   if (soid.is_snap()) {
-    // the head is loaded before the clone, and only if that works the clone
+    // The head is loaded before the clone, and only if that works the clone.
+    // The recovery of another clone may have been here before us.
     const auto head = pg.obc_registry.maybe_get_cached_obc(soid.get_head());
-    if (!head || !head->is_loaded()) {
+    if (!head || !head->is_loaded() ||
+	pg.is_missing_object(soid.get_head())) {
       bad = soid.get_head();
       const auto& objects = pg.get_log().get_log().objects;
       if (auto it = objects.find(bad); it != objects.end()) {
@@ -114,18 +116,12 @@ void ECRecoveryBackend::on_load_failure(
       }
     }
   }
-  // From now on the primary has no copy of the object. The obc that failed to
-  // load would fail for ever. Do not fill that one in: a request that has
-  // passed the check for missing objects may hold it, and must get an error
-  // and not an object that does not exist.
-  pg.obc_registry.clear_range(bad, bad);
-  pg.obc_loader.load_obc(
-    pg.obc_registry.get_cached_obc(bad).first,
-    PGBackend::loaded_object_md_t::ref(
-      new PGBackend::loaded_object_md_t{
-	ObjectState(object_info_t(bad), false),
-	bad.is_head() ? (new crimson::osd::SnapSetContext(bad)) : nullptr
-      }));
+  // From now on the primary has no copy of the object. Without this the obc
+  // would fail for the rest of the interval. Client requests can wait for its
+  // lock: they check for missing objects again when they have it.
+  if (auto obc = pg.obc_registry.get_cached_obc(bad).first; !obc->is_loaded()) {
+    obc->set_does_not_exist();
+  }
   if (!pg.is_missing_object(bad)) {
     pg.get_peering_state().force_object_missing(
       pg.get_pg_whoami(), bad, need);

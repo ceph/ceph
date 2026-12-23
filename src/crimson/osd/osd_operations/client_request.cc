@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab expandtab
 
+#include <algorithm>
+
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
 
@@ -408,7 +410,11 @@ ClientRequest::recover_missing_snaps(
     }
     return seastar::now();
   }).handle_error_interruptible(
-    crimson::ct_error::assert_all("{} {} error", std::cref(*pg), FNAME)
+    PG::load_obc_ertr::all_same_way([FNAME, this, pg](const auto &code) {
+      // process_op() is about to load the head as well, and handles this
+      DEBUGDPP("{}: error {} for the head", *pg, *this, code.value());
+      return seastar::now();
+    })
   );
   co_await std::move(resolve_oids);
 
@@ -420,6 +426,22 @@ ClientRequest::recover_missing_snaps(
         pg->get_recovery_backend()->add_unfound(oid));
     }
   }
+}
+
+bool ClientRequest::needs_recovery(
+  const PG &pg,
+  const ObjectContextRef &head,
+  const std::set<snapid_t> &snaps) const
+{
+  if (pg.is_unreadable_object(head->get_oid())) {
+    return true;
+  }
+  return std::ranges::any_of(snaps, [&pg, &head](const auto &snap) {
+    auto coid = head->get_oid();
+    coid.snap = snap;
+    const auto oid = resolve_oid(head->get_head_ss(), coid);
+    return oid && pg.is_unreadable_object(*oid);
+  });
 }
 
 ClientRequest::interruptible_future<>
@@ -434,67 +456,89 @@ ClientRequest::process_op(
   co_await ihref.enter_stage<interruptor>(
     ihref.obc_orderer->obc_pp().process, *this);
 
-  if (!pg->is_primary()) {
-    DEBUGDPP(
-      "Skipping recover_missings on non primary pg for soid {}",
-      *pg, m->get_hobj());
-  } else {
-    auto unfound = co_await pg->do_recover_missing(
-      m->get_hobj().get_head(), m->get_reqid());
-    if (unfound) {
-      DEBUGDPP("{} unfound, hang it for now", *pg, m->get_hobj().get_head());
-      co_await interruptor::make_interruptible(
-        pg->get_recovery_backend()->add_unfound(m->get_hobj().get_head()));
+  std::set<snapid_t> snaps = snaps_need_to_recover();
+
+  // The primary can lose its copy of the object after the check for missing
+  // objects: a scrub finds it damaged, or the recovery of another shard cannot
+  // load it. So check again with the object locked, and if need be go back to
+  // waiting for the recovery. The order of the requests for one object stays,
+  // as this one does not leave the process stage.
+  while (true) {
+    if (!pg->is_primary()) {
+      DEBUGDPP(
+	"Skipping recover_missings on non primary pg for soid {}",
+	*pg, m->get_hobj());
+    } else {
+      auto unfound = co_await pg->do_recover_missing(
+	m->get_hobj().get_head(), m->get_reqid());
+      if (unfound) {
+	DEBUGDPP("{} unfound, hang it for now", *pg, m->get_hobj().get_head());
+	co_await interruptor::make_interruptible(
+	  pg->get_recovery_backend()->add_unfound(m->get_hobj().get_head()));
+      }
+
+      if (!snaps.empty()) {
+	co_await recover_missing_snaps(pg, snaps);
+      }
     }
 
-    std::set<snapid_t> snaps = snaps_need_to_recover();
-    if (!snaps.empty()) {
-      co_await recover_missing_snaps(pg, snaps);
-    }
-  }
-
-  DEBUGDPP("{}.{}: checking already_complete",
-	   *pg, *this, this_instance_id);
-  auto completed = co_await pg->already_complete(m->get_reqid());
-
-  if (completed) {
-    DEBUGDPP("{}.{}: already completed, sending reply",
+    DEBUGDPP("{}.{}: checking already_complete",
 	     *pg, *this, this_instance_id);
-    auto reply = crimson::make_message<MOSDOpReply>(
-      m.get(), completed->err, pg->get_osdmap_epoch(),
-      CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, false);
-    reply->set_reply_versions(completed->version, completed->user_version);
-    // TODO: gate the crosscore sending
-    co_await interruptor::make_interruptible(
-      get_foreign_connection().send_with_throttling(std::move(reply))
+    auto completed = co_await pg->already_complete(m->get_reqid());
+
+    if (completed) {
+      DEBUGDPP("{}.{}: already completed, sending reply",
+	       *pg, *this, this_instance_id);
+      auto reply = crimson::make_message<MOSDOpReply>(
+	m.get(), completed->err, pg->get_osdmap_epoch(),
+	CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, false);
+      reply->set_reply_versions(completed->version, completed->user_version);
+      // TODO: gate the crosscore sending
+      co_await interruptor::make_interruptible(
+	get_foreign_connection().send_with_throttling(std::move(reply))
+      );
+      co_return;
+    }
+
+    DEBUGDPP("{}.{}: not completed, about to wait_scrub",
+	     *pg, *this, this_instance_id);
+    co_await ihref.enter_blocker(
+      *this, pg->scrubber, &decltype(pg->scrubber)::wait_scrub,
+      m->get_hobj());
+
+    DEBUGDPP("{}.{}: past scrub blocker, getting obc",
+	     *pg, *this, this_instance_id);
+
+    int load_err = co_await pg->obc_loader.load_and_lock(
+      obc_manager, pg->get_lock_type(op_info)
+    ).si_then([]() -> int {
+      return 0;
+    }).handle_error_interruptible(
+      PG::load_obc_ertr::all_same_way(
+	[](const auto &code) -> int {
+	  return -code.value();
+	})
     );
-    co_return;
-  }
+    if (load_err) {
+      DEBUGDPP("{}.{}: saw error code loading obc {}",
+	       *pg, *this, this_instance_id, load_err);
+      const bool recovers = co_await pg->recovers_failed_load(
+	obc_manager.get_target());
+      if (!recovers) {
+	co_await reply_op_error(pg, load_err);
+	co_return;
+      }
+    } else if (!pg->is_primary() ||
+	       !needs_recovery(*pg, obc_manager.get_head_obc(), snaps)) {
+      break;
+    }
 
-  DEBUGDPP("{}.{}: not completed, about to wait_scrub",
-	   *pg, *this, this_instance_id);
-  co_await ihref.enter_blocker(
-    *this, pg->scrubber, &decltype(pg->scrubber)::wait_scrub,
-    m->get_hobj());
-
-  DEBUGDPP("{}.{}: past scrub blocker, getting obc",
-	   *pg, *this, this_instance_id);
-
-  int load_err = co_await pg->obc_loader.load_and_lock(
-    obc_manager, pg->get_lock_type(op_info)
-  ).si_then([]() -> int {
-    return 0;
-  }).handle_error_interruptible(
-    PG::load_obc_ertr::all_same_way(
-      [](const auto &code) -> int {
-	return -code.value();
-      })
-  );
-  if (load_err) {
-    DEBUGDPP("{}.{}: saw error code loading obc {}",
-	     *pg, *this, this_instance_id, load_err);
-    co_await reply_op_error(pg, load_err);
-    co_return;
+    DEBUGDPP("{}.{}: missing since the check, starting over",
+	     *pg, *this, this_instance_id);
+    // this also releases the locks
+    obc_manager = pg->obc_loader.get_obc_manager(
+      *(ihref.obc_orderer),
+      m->get_hobj());
   }
 
   DEBUGDPP("{}.{}: obc {} loaded and locked, calling do_process",

@@ -265,6 +265,12 @@ private:
   recover_missing_snaps(
     Ref<PG> pg,
     std::set<snapid_t> &snaps);
+  /// True if the primary has to recover the head, or the clone of one of
+  /// snaps, before it can execute the request. The head must be locked.
+  bool needs_recovery(
+    const PG &pg,
+    const ObjectContextRef &head,
+    const std::set<snapid_t> &snaps) const;
   ::crimson::interruptible::interruptible_future<
     ::crimson::osd::IOInterruptCondition> process_op(
       instance_handle_t &ihref,

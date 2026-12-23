@@ -75,15 +75,6 @@ InternalClientRequest::with_interruption()
 
   co_await enter_stage<interruptor>(obc_orderer->obc_pp().process);
 
-  bool unfound = co_await pg->do_recover_missing(
-    get_target_oid(), osd_reqid_t());
-
-  if (unfound) {
-    throw std::system_error(
-      std::make_error_code(std::errc::operation_canceled),
-      fmt::format("{} is unfound, drop it!", get_target_oid()));
-  }
-
   DEBUGI("{}: generating ops", *this);
 
   auto osd_ops = create_osd_ops();
@@ -94,12 +85,43 @@ InternalClientRequest::with_interruption()
     std::as_const(osd_ops), pg->get_pgid().pgid, *pg->get_osdmap());
   assert(ret == 0);
 
-  co_await pg->obc_loader.load_and_lock(
-    obc_manager, pg->get_lock_type(op_info)
-  ).handle_error_interruptible(
-    crimson::ct_error::assert_all("{} {} {} error when loading {}",
-      std::cref(*pg), FNAME, std::cref(*this), get_target_oid())
-  );
+  while (true) {
+    bool unfound = co_await pg->do_recover_missing(
+      get_target_oid(), osd_reqid_t());
+
+    if (unfound) {
+      throw std::system_error(
+	std::make_error_code(std::errc::operation_canceled),
+	fmt::format("{} is unfound, drop it!", get_target_oid()));
+    }
+
+    const bool loaded = co_await pg->obc_loader.load_and_lock(
+      obc_manager, pg->get_lock_type(op_info)
+    ).si_then([]() -> bool {
+      return true;
+    }).handle_error_interruptible(
+      PG::load_obc_ertr::all_same_way([](const auto &) -> bool {
+	return false;
+      })
+    );
+    if (!loaded) {
+      const bool recovers = co_await pg->recovers_failed_load(
+	get_target_oid());
+      if (!recovers) {
+	ERRORDPP("{} error when loading {}", *pg, *this, get_target_oid());
+	ceph_abort_msg("cannot load the object of an internal request");
+      }
+    } else if (!pg->is_unreadable_object(get_target_oid())) {
+      break;
+    }
+
+    // The primary has lost its copy since the check for missing objects, see
+    // ClientRequest::process_op(). Release the lock and wait for the recovery.
+    DEBUGDPP("{}: {} is missing, starting over", *pg, *this, get_target_oid());
+    obc_manager = pg->obc_loader.get_obc_manager(
+      *obc_orderer,
+      get_target_oid());
+  }
 
   auto params = get_do_osd_ops_params();
   OpsExecuter ox(

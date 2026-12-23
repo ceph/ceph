@@ -184,6 +184,11 @@ public:
       target_state.lock_excl_sync();
     }
 
+    /// the object to be loaded: once a clone has been resolved, that clone
+    const hobject_t &get_target() const {
+      return target;
+    }
+
     ObjectContextRef &get_obc() {
       ceph_assert(!target_state.is_empty());
       ceph_assert(target_state.obc->is_loaded());
