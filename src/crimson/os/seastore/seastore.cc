@@ -1432,8 +1432,12 @@ SeaStore::Shard::list_objects(CollectionRef ch,
     RetType(std::vector<ghobject_t>(), start),
     std::move(limit),
     [this, ch, start, end, op_flags](auto& ret, auto& limit) {
-    return repeat_eagain([this, ch, start, end, &limit, &ret, op_flags] {
+    return repeat_eagain([this, ch, start, end, max=limit, &limit, &ret,
+			  op_flags] {
       ++(shard_stats.repeat_read_num);
+      // drop what an attempt that hit a conflict has collected
+      ret = RetType(std::vector<ghobject_t>(), start);
+      limit = max;
 
       return transaction_manager->with_transaction_intr(
         Transaction::src_t::READ,
