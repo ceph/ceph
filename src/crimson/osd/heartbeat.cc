@@ -146,6 +146,7 @@ Heartbeat::osds_t Heartbeat::remove_down_peers()
       ++i;
     }
   }
+  failing_peers.forget_down();
   return old_osds;
 }
 
@@ -840,10 +841,21 @@ bool Heartbeat::FailingPeers::add_pending(
                                 static_cast<int>(failed_for),
                                 osdmap->get_epoch());
   failure_pending.emplace(peer, failure_info_t{failed_since,
-                                               osdmap->get_addrs(peer)});
+                                               osdmap->get_addrs(peer),
+                                               osdmap->get_up_from(peer)});
   futures.push_back(heartbeat.monc.send_message(std::move(failure_report)));
   logger().info("{}: osd.{} failed for {}", __func__, peer, failed_for);
   return true;
+}
+
+void Heartbeat::FailingPeers::forget_down()
+{
+  const auto osdmap = heartbeat.service.get_map();
+  std::erase_if(failure_pending, [&osdmap](const auto& pending) {
+    const auto& [peer, info] = pending;
+    // it can be up again, if we got several maps at once
+    return !osdmap->is_up(peer) || osdmap->get_up_from(peer) != info.up_from;
+  });
 }
 
 seastar::future<> Heartbeat::FailingPeers::send_again()

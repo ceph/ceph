@@ -117,6 +117,8 @@ private:
                      clock::time_point now,
                      std::vector<seastar::future<>>& futures);
     seastar::future<> cancel_one(osd_id_t peer);
+    /// Forget the reports about OSDs that were marked down: they are done
+    void forget_down();
     /// send the report of every pending peer again; they stay pending
     seastar::future<> send_again();
 
@@ -128,6 +130,7 @@ private:
     struct failure_info_t {
       clock::time_point failed_since;
       entity_addrvec_t addrs;
+      epoch_t up_from;
     };
     std::map<osd_id_t, failure_info_t> failure_pending;
   } failing_peers;
