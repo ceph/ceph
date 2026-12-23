@@ -167,8 +167,8 @@ public:
    *
    *  1) Resolve LOG from onode.
    *  2) Collect LOG list's key–values in the range [first, last] with find_kvs().
-   *  3) Initialize an output pair (complete flag, result map), seed it with LOG entries.
-   *  4) Merge base entries into the result map.
+   *  3) Return the first of them, as many as @config allows, and whether these
+   *     are all.
    *
    * @param root    LOG root the higher layer passed in.
    * @param t       Transaction context
@@ -267,6 +267,12 @@ public:
   ) final;
 
 
+  /**
+   * find_kvs
+   *
+   * Add the live entries of the list at @dst with a key in [first, last] to
+   * @kvs. If a key is live more than once, its newest value counts.
+   */
   omap_list_iertr::future<>
   find_kvs(Transaction &t, laddr_t dst, const std::optional<std::string> &first,
     const std::optional<std::string> &last, std::map<std::string, bufferlist> &kvs);
@@ -277,6 +283,7 @@ public:
   log_load_extent_iertr::future<TCachedExtentRef<T>> log_load_extent(
     Transaction &t, laddr_t laddr, std::string begin, std::string end);
 
+  // The newest live value of @key in the list at @dst
   omap_get_value_ret find_kv(Transaction &t, laddr_t dst, const std::string &key);
 
   /**
@@ -436,15 +443,24 @@ public:
    *        |        (earlier chunk)        |
    *        +-------------------------------+
    *
+   * A chunk is always the first entry of its LogNode. The LogNode with the
+   * last chunk becomes the head of the list, so later entries, of any key,
+   * can follow the chunk in it. The other LogNodes have no other entry.
    */
-  omap_get_value_iertr::future<>
-  find_multi_block_kv(Transaction &t, const std::string &key,
-    LogNodeRef extent, bufferlist &buf);
-  omap_list_iertr::future<>
-  find_multi_block_kvs(Transaction &t, LogNodeRef extent,
-    const std::optional<std::string> &first,
-    const std::optional<std::string> &last,
-    std::map<std::string, bufferlist> &kvs);
+  /**
+   * read_multi_block_val
+   *
+   * Read the value whose last chunk is in @extent: the chunks before it are in
+   * the next older LogNodes, one in each.
+   *
+   * @param t       Transaction context.
+   * @param extent  LogNode with the last chunk, which must be live.
+   * @param val     Out. The value.
+   *
+   * @return the LogNode with the first chunk, the oldest one of the value
+   */
+  omap_list_iertr::future<LogNodeRef>
+  read_multi_block_val(Transaction &t, LogNodeRef extent, bufferlist &val);
   omap_set_key_ret
   _log_set_multi_block_key(omap_root_t &log_root,
     Transaction &t, LogNodeRef head,

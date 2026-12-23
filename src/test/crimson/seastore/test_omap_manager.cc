@@ -2120,6 +2120,324 @@ TEST_P(log_manager_pg_log_test_t, single_writes_long_trims)
   });
 }
 
+// Values that do not fit in one LogNode. Such a value has one chunk in each of
+// several new LogNodes, and the entries that follow go into the LogNode with
+// its last chunk.
+struct log_manager_large_value_test_t : log_manager_fastinfo_test_t {
+  using kvs_t = std::map<std::string, bufferlist>;
+
+  // what the omap must hold
+  kvs_t model;
+
+  // the longest value that fits in one LogNode
+  size_t max_val_length(omap_root_t &root, const std::string &key) {
+    auto t = create_read_transaction();
+    return read_node(*t, root.addr)->get_max_val_length(key.size());
+  }
+
+  void set(Transaction &t, omap_root_t &root, const kvs_t &kvs) {
+    with_trans_intr(t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, kvs);
+    }).unsafe_get();
+    for (auto &[k, v] : kvs) {
+      model[k] = v;
+    }
+  }
+
+  void set(omap_root_t &root, const kvs_t &kvs) {
+    auto t = create_mutate_transaction();
+    set(*t, root, kvs);
+    submit_transaction(std::move(t));
+  }
+
+  // a new log entry and a new _fastinfo, as for most writes, and @others
+  kvs_t log_write(size_t log_len, const std::vector<std::string> &others = {}) {
+    kvs_t kvs;
+    kvs[log_key(++head)] = rand_buffer(log_len);
+    kvs[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+    for (auto &key : others) {
+      kvs[key] = rand_buffer(FASTINFO_VAL);
+    }
+    return kvs;
+  }
+
+  void rm_key(omap_root_t &root, const std::string &key) {
+    auto t = create_mutate_transaction();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_rm_key(root, t, key);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+    model.erase(key);
+  }
+
+  void rm_keys(Transaction &t, omap_root_t &root,
+               const std::set<std::string> &keys) {
+    with_trans_intr(t, [&](auto &t) {
+      return get_lm().omap_rm_keys(root, t, keys);
+    }).unsafe_get();
+    for (auto &key : keys) {
+      model.erase(key);
+    }
+  }
+
+  void rm_keys(omap_root_t &root, const std::set<std::string> &keys) {
+    auto t = create_mutate_transaction();
+    rm_keys(*t, root, keys);
+    submit_transaction(std::move(t));
+  }
+
+  void trim_log(omap_root_t &root, uint64_t first, uint64_t last) {
+    std::set<std::string> keys;
+    for (auto v = first; v <= last; ++v) {
+      keys.insert(log_key(v));
+    }
+    rm_keys(root, keys);
+  }
+
+  // Put a new LogNode on top of the log list, as LogManager does it.
+  log_manager::LogNodeRef push_node(Transaction &t, omap_root_t &root) {
+    auto dup_head = read_node(t, root.addr)->get_dup_head_addr();
+    log_manager::LogNodeRef node = with_trans_intr(t, [&](auto &t) {
+      return tm->alloc_non_data_extent<log_manager::LogNode>(
+        t, root.hint, log_manager::LOG_NODE_BLOCK_SIZE);
+    }).unsafe_get();
+    node->set_prev_addr(root.addr);
+    node->set_dup_head_addr(dup_head);
+    root.update(node->get_laddr(), root.depth, root.hint, root.type);
+    return node;
+  }
+
+  // The LogNodes that older versions left behind for a log entry of two
+  // chunks and @writes writes after it: the writes did not remove the old
+  // values of _fastinfo and can_rollback_to from the LogNode with the last
+  // chunk.
+  void old_large_entry(omap_root_t &root, unsigned writes) {
+    auto t = create_mutate_transaction();
+    const auto key = log_key(++head);
+    auto first = push_node(*t, root);
+    const size_t max = first->get_max_val_length(key.size());
+    const auto val = rand_buffer(max + 1);
+    bufferlist chunk1, chunk2;
+    chunk1.substr_of(val, 0, max);
+    chunk2.substr_of(val, max, 1);
+    first->append_multi_block_kv(*t, key, chunk1, 1);
+    auto last = push_node(*t, root);
+    last->append_multi_block_kv(*t, key, chunk2, 2);
+    model[key] = val;
+    for (unsigned i = 0; i < writes; ++i) {
+      for (const std::string k : {"_fastinfo", "can_rollback_to"}) {
+        const auto v = rand_buffer(FASTINFO_VAL);
+        last->append_kv(*t, k, v);
+        model[k] = v;
+      }
+    }
+    submit_transaction(std::move(t));
+  }
+
+  // A LogNode without live entries that older versions did not free.
+  void old_dead_node(omap_root_t &root) {
+    auto t = create_mutate_transaction();
+    auto node = push_node(*t, root);
+    node->append_kv(*t, "_epoch", rand_buffer(4));
+    node->remove_entry("_epoch");
+    submit_transaction(std::move(t));
+  }
+
+  void expect_model(const auto &kvs, const char *what) {
+    EXPECT_EQ(kvs.size(), model.size()) << what;
+    for (auto &[k, v] : model) {
+      auto it = kvs.find(k);
+      if (it == kvs.end()) {
+        ADD_FAILURE() << what << ": " << k << " is missing";
+      } else {
+        EXPECT_TRUE(it->second == v) << what << ": wrong value of " << k;
+      }
+    }
+  }
+
+  // read everything in each way there is
+  void check_reads(omap_root_t &root) {
+    auto t = create_read_transaction();
+    auto config = OMapManager::omap_list_config_t()
+      .without_max()
+      .with_inclusive(true, true);
+    // omap_list() keeps references to the bounds across suspension points
+    const std::optional<std::string> first, last;
+    auto listed = with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_list(root, t, first, last, config);
+    }).unsafe_get();
+    expect_model(std::get<1>(listed), "omap_list");
+
+    kvs_t iterated;
+    ObjectStore::omap_iter_seek_t start;
+    OMapManager::omap_iterate_cb_t callback =
+      [&](std::string_view key, std::string_view val) {
+        iterated[std::string(key)].append(val.data(), val.size());
+        return ObjectStore::omap_iter_ret_t::NEXT;
+      };
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_iterate(root, t, start, callback);
+    }).unsafe_get();
+    expect_model(iterated, "omap_iterate");
+
+    kvs_t got;
+    for (auto &kv : model) {
+      auto val = with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_get_value(root, t, kv.first);
+      }).unsafe_get();
+      if (val) {
+        got[kv.first] = *val;
+      }
+    }
+    expect_model(got, "omap_get_value");
+  }
+
+  bool has_key(omap_root_t &root, const std::string &key) {
+    auto t = create_read_transaction();
+    return with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_get_value(root, t, key);
+    }).unsafe_get().has_value();
+  }
+
+  // the LogNodes that take space, in a list or not
+  unsigned count_log_nodes() {
+    auto t = create_read_transaction();
+    unsigned count = 0;
+    with_trans_intr(*t, [this, &count](auto &t) {
+      return tm->get_lba_manager()->scan_mapped_space(
+        t,
+        [&count](paddr_t paddr, extent_len_t len, extent_types_t type, laddr_t laddr) {
+          if (type == extent_types_t::LOG_NODE) {
+            count++;
+          }
+        });
+    }).unsafe_get();
+    return count;
+  }
+
+  // Every key has one live value, no LogNode but the two heads is without a
+  // live entry, and there is no LogNode outside the two lists.
+  void check_nodes(omap_root_t &root) {
+    auto t = create_read_transaction();
+    const laddr_t log_head = root.addr;
+    const laddr_t dup_head = read_node(*t, log_head)->get_dup_head_addr();
+    std::map<std::string, unsigned> values;
+    unsigned nodes = 0;
+    for (const laddr_t list_head : {log_head, dup_head}) {
+      for (laddr_t addr = list_head; addr != L_ADDR_NULL; ++nodes) {
+        auto node = read_node(*t, addr);
+        unsigned live = 0;
+        node->for_each_live_entry([&](const auto &ent, uint32_t) {
+          ++live;
+          // count a value of several chunks once
+          if (ent.get_chunk_idx() <= 1) {
+            ++values[ent.get_key()];
+          }
+          return false;
+        });
+        EXPECT_TRUE(live > 0 || addr == list_head)
+          << "LogNode " << addr << " has no live entry";
+        addr = node->get_prev_addr();
+      }
+    }
+    for (auto &[key, n] : values) {
+      EXPECT_EQ(n, 1u) << "live values of " << key;
+    }
+    EXPECT_EQ(values.size(), model.size());
+    EXPECT_EQ(count_log_nodes(), nodes) << "LogNodes on disk and in the lists";
+  }
+
+  void check(omap_root_t &root) {
+    check_reads(root);
+    check_nodes(root);
+  }
+};
+
+// A list that an older version wrote has several live values of a non-log key.
+// The newest one counts.
+TEST_P(log_manager_large_value_test_t, read_newest_value)
+{
+  run_async([this] {
+    auto root = init_root();
+    set(root, log_write(LOG_VAL, {"can_rollback_to", "_info"}));
+    for (int i = 0; i < 3; ++i) {
+      old_large_entry(root, 3);
+      check_reads(root);
+    }
+    replay_log();
+    check_reads(root);
+  });
+}
+
+// The head keeps the bytes of its last value when it becomes empty. They must
+// not be taken for a value.
+TEST_P(log_manager_large_value_test_t, read_after_large_value_removed)
+{
+  run_async([this] {
+    auto root = init_root();
+    const std::string key = "_biginfo";
+    set(root, {{key, rand_buffer(max_val_length(root, key) + 1)}});
+    check_reads(root);
+    rm_key(root, key);
+    EXPECT_FALSE(has_key(root, key));
+    check_reads(root);
+    replay_log();
+    EXPECT_FALSE(has_key(root, key));
+    check_reads(root);
+  });
+}
+
+// omap_list() on a log object keeps to the limit and the bounds it is given and
+// tells whether there is more
+TEST_P(log_manager_large_value_test_t, list_in_parts)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (int i = 0; i < 100; ++i) {
+      set(root, log_write(LOG_VAL));
+    }
+    auto t = create_read_transaction();
+    auto list = [&](const std::optional<std::string> &first,
+                    const std::optional<std::string> &last,
+                    OMapManager::omap_list_config_t config) {
+      return with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_list(root, t, first, last, config);
+      }).unsafe_get();
+    };
+    const auto config = OMapManager::omap_list_config_t(
+      30, false, false);
+    kvs_t listed;
+    std::optional<std::string> start;
+    unsigned calls = 0;
+    for (bool done = false; !done; ++calls) {
+      ASSERT_LT(calls, 10u);
+      auto [complete, kvs] = list(start, std::nullopt, config);
+      ASSERT_FALSE(kvs.empty());
+      EXPECT_LE(kvs.size(), 30u);
+      start = kvs.rbegin()->first;
+      for (auto &[k, v] : kvs) {
+        EXPECT_TRUE(listed.emplace(k, v).second) << k << " twice";
+      }
+      done = complete;
+    }
+    // 100 log entries and _fastinfo
+    EXPECT_EQ(calls, 4u);
+    expect_model(listed, "omap_list in parts");
+
+    auto count = [&](bool first_inclusive, bool last_inclusive) {
+      auto [complete, kvs] = list(log_key(10), log_key(20),
+        OMapManager::omap_list_config_t(
+          128, first_inclusive, last_inclusive));
+      EXPECT_TRUE(complete);
+      return kvs.size();
+    };
+    EXPECT_EQ(count(true, true), 11u);
+    EXPECT_EQ(count(false, true), 10u);
+    EXPECT_EQ(count(true, false), 10u);
+    EXPECT_EQ(count(false, false), 9u);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,
@@ -2162,6 +2480,19 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
   log_manager_pg_log_test,
   log_manager_pg_log_test_t,
+  ::testing::Combine(
+    ::testing::Values (
+      "segmented",
+      "circularbounded"
+    ),
+    ::testing::Values(
+      integrity_check_t::FULL_CHECK)
+  )
+);
+
+INSTANTIATE_TEST_SUITE_P(
+  log_manager_large_value_test,
+  log_manager_large_value_test_t,
   ::testing::Combine(
     ::testing::Values (
       "segmented",

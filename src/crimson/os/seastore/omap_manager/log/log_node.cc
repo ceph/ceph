@@ -108,26 +108,49 @@ void LogNode::set_bitmap(d_bitmap_t map) {
 
 void LogNode::list(const std::optional<std::string> &first,
   const std::optional<std::string> &last,
-  std::map<std::string, bufferlist> &kvs) {
-  std::string_view s = first ? std::string_view(*first) : std::string_view{""};
-  std::string_view e = last ? std::string_view(*last) : std::string_view{};
-  for_each_live_entry([&](const auto& ent, uint32_t index) -> bool {
-    const auto k = ent.get_key();
-    if (k >= s && (!last || k <= e)) {
-      if (ent.get_chunk_idx() == 0) {
-	// This is not multi block kv pair
-	kvs[k] = ent.get_val();
-      } else {
-	bufferlist head = ent.get_val();
-	auto it = kvs.find(k);
-	if (it != kvs.end()) {
-	  head.claim_append(kvs[k]);
-	}
-	kvs[k] = std::move(head);
-      }
+  std::map<std::string, bufferlist> &kvs) const
+{
+  std::vector<const_iterator> entries;
+  for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
+    const auto k = ent.get_key_view();
+    if (ent.get_chunk_idx() == 0 &&
+	(!first || k >= *first) && (!last || k <= *last)) {
+      entries.push_back(ent);
     }
     return false;
   });
+  // from the newest entry to the oldest one, as the caller visits the nodes
+  for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+    auto [kv, inserted] = kvs.try_emplace(it->get_key());
+    if (inserted) {
+      kv->second = it->get_val();
+    }
+  }
+}
+
+std::optional<LogNode::const_iterator>
+LogNode::find_live_entry(std::string_view key) const
+{
+  std::optional<const_iterator> found;
+  for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
+    if (ent.get_key_view() == key) {
+      found = ent;
+    }
+    return false;
+  });
+  return found;
+}
+
+std::optional<LogNode::const_iterator> LogNode::get_live_chunk() const
+{
+  if (get_size() == 0 || get_d_bitmap().is_set(0)) {
+    return std::nullopt;
+  }
+  const_iterator iter = iter_begin();
+  if (iter.get_chunk_idx() == 0) {
+    return std::nullopt;
+  }
+  return iter;
 }
 
 LogNode::get_value_ret LogNode::get_value(const std::string &key, copy_t c)

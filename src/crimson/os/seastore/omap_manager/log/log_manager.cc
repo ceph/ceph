@@ -486,9 +486,20 @@ LogManager::omap_list(
   // for dup list
   co_await find_kvs(t,
     co_await get_dup_addr_from_root(t, log_root.addr), first, last, kvs);
-  auto ret = omap_list_bare_ret(false, {});
+  // find_kvs() takes both bounds as inclusive and has no limit
+  auto ret = omap_list_bare_ret(true, {});
   auto &[complete, result] = ret;
-  result.insert(kvs.begin(), kvs.end());
+  for (auto &[key, val] : kvs) {
+    if ((first && !config.first_inclusive && key == *first) ||
+	(last && !config.last_inclusive && key == *last)) {
+      continue;
+    }
+    if (result.size() >= config.max_result_size) {
+      complete = false;
+      break;
+    }
+    result.emplace(key, val);
+  }
   co_return std::move(ret);
 }
 
@@ -500,41 +511,24 @@ LogManager::find_kvs(Transaction &t, laddr_t dst,
 {
   LOG_PREFIX(LogManager::find_kvs);
   DEBUGT("first={}, last={}, dst={}", t, first, last, dst);
-  if (dst == L_ADDR_NULL) {
-    co_return;
-  }
-  auto extent = co_await log_load_extent<LogNode>(
-    t, dst, BEGIN_KEY, END_KEY);
-  if (extent == nullptr) {
-    co_return;
-  }
-  if (extent->has_multi_block_kv()) {
-    co_await find_multi_block_kvs(t, extent, first, last, kvs);
-    co_return;
-  }
-  extent->list(first, last, kvs);
-  co_await find_kvs(t, extent->get_prev_addr(), first, last, kvs);
-  co_return;
-}
-
-LogManager::omap_list_iertr::future<>
-LogManager::find_multi_block_kvs(Transaction &t, LogNodeRef extent,
-  const std::optional<std::string> &first,
-  const std::optional<std::string> &last,
-  std::map<std::string, bufferlist> &kvs)
-{
-  LOG_PREFIX(LogManager::find_multi_block_kvs);
-  DEBUGT("first={}, last={}, dst={}", t, first, last, extent->get_laddr());
-  extent->list(first, last, kvs);
-  if (extent->get_prev_addr() == L_ADDR_NULL) {
-    co_return;
-  }
-  auto prev_extent = co_await log_load_extent<LogNode>(
-    t, extent->get_prev_addr(), BEGIN_KEY, END_KEY);
-  if (prev_extent->has_multi_block_kv()) {
-    co_await find_multi_block_kvs(t, prev_extent, first, last, kvs);
-  } else {
-    co_await find_kvs(t, prev_extent->get_laddr(), first, last, kvs);
+  auto in_range = [&](std::string_view key) {
+    return (!first || key >= *first) && (!last || key <= *last);
+  };
+  // From the newest entry to the oldest one: a key that is already in kvs has
+  // a newer value than the one found here.
+  while (dst != L_ADDR_NULL) {
+    auto extent = co_await log_load_extent<LogNode>(
+      t, dst, BEGIN_KEY, END_KEY);
+    extent->list(first, last, kvs);
+    // the chunk is the first, so the oldest, entry of its node
+    auto chunk = extent->get_live_chunk();
+    if (chunk && in_range(chunk->get_key_view())) {
+      auto [it, inserted] = kvs.try_emplace(chunk->get_key());
+      if (inserted) {
+	extent = co_await read_multi_block_val(t, extent, it->second);
+      }
+    }
+    dst = extent->get_prev_addr();
   }
   co_return;
 }
@@ -545,51 +539,48 @@ LogManager::find_kv(Transaction &t, laddr_t dst, const std::string &key)
   LOG_PREFIX(LogManager::find_kv);
   DEBUGT("key={}, dst={}", t, key, dst);
 
-  auto extent = co_await log_load_extent<LogNode>(
-    t, dst, BEGIN_KEY, END_KEY);
-  if (extent == nullptr) {
-    co_return std::nullopt;
-  }
-  if (extent->has_multi_block_kv(key)) {
-    bufferlist buf;
-    co_await find_multi_block_kv(t, key, extent, buf);
-    co_return std::move(buf);
-  }
-
-  auto e = co_await extent->get_value(key);
-  if (e == std::nullopt) {
-    if(extent->get_prev_addr() == L_ADDR_NULL) {
-      co_return std::nullopt;
+  while (dst != L_ADDR_NULL) {
+    auto extent = co_await log_load_extent<LogNode>(
+      t, dst, BEGIN_KEY, END_KEY);
+    if (auto ent = extent->find_live_entry(key)) {
+      bufferlist val;
+      if (ent->get_chunk_idx() == 0) {
+	val = ent->get_val();
+      } else {
+	co_await read_multi_block_val(t, extent, val);
+      }
+      co_return std::move(val);
     }
-    auto ret = co_await find_kv(t, extent->get_prev_addr(), key);
-    co_return ret;
+    dst = extent->get_prev_addr();
   }
-  co_return std::move(e);
+  co_return std::nullopt;
 }
 
-LogManager::omap_get_value_iertr::future<>
-LogManager::find_multi_block_kv(Transaction &t, const std::string &key,
-  LogNodeRef extent, bufferlist &buf)
+LogManager::omap_list_iertr::future<LogNodeRef>
+LogManager::read_multi_block_val(
+  Transaction &t, LogNodeRef extent, bufferlist &val)
 {
-  LOG_PREFIX(LogManager::find_multi_block_kv);
-  DEBUGT("key={}, dst={}", t, key, extent->get_laddr());
-  auto e = co_await extent->get_value(key);
-  assert(e);
-  if (extent->is_first_multi_block(key)) {
-    buf.append(*e);
-    co_return;
-  } 
-  assert(extent->get_prev_addr() != L_ADDR_NULL);
-  auto prev_extent = co_await log_load_extent<LogNode>(
-    t, extent->get_prev_addr(), BEGIN_KEY, END_KEY);
-  if (prev_extent->has_multi_block_kv(key)) {
-    co_await find_multi_block_kv(t, key, prev_extent, buf);
-  } else {
-    assert(0 == "impossible");
+  LOG_PREFIX(LogManager::read_multi_block_val);
+  auto chunk = extent->get_live_chunk();
+  ceph_assert(chunk);
+  const std::string key = chunk->get_key();
+  auto idx = chunk->get_chunk_idx();
+  DEBUGT("key={}, dst={}, chunks={}", t, key, extent->get_laddr(), idx);
+  val = chunk->get_val();
+  while (idx > 1) {
+    --idx;
+    ceph_assert(extent->get_prev_addr() != L_ADDR_NULL);
+    extent = co_await log_load_extent<LogNode>(
+      t, extent->get_prev_addr(), BEGIN_KEY, END_KEY);
+    chunk = extent->get_live_chunk();
+    // the chunks of a value are written and removed together
+    ceph_assert(chunk && chunk->get_chunk_idx() == idx &&
+      chunk->get_key_view() == key);
+    bufferlist bl = chunk->get_val();
+    bl.claim_append(val);
+    val = std::move(bl);
   }
-  assert(e);
-  buf.append(*e);
-  co_return;
+  co_return std::move(extent);
 }
 
 LogManager::omap_rm_key_ret
