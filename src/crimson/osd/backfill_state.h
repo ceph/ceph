@@ -319,11 +319,6 @@ public:
     const hobject_t &obj,
     const eversion_t &v,
     const std::vector<pg_shard_t> &peers);
-  void enqueue_standalone_delete(
-    const hobject_t &obj,
-    const eversion_t &v,
-    const std::vector<pg_shard_t> &peers);
-
 
   void post_event(boost::intrusive_ptr<const sc::event_base> evt) {
     backfill_machine.post_event(*std::move(evt));
@@ -397,10 +392,6 @@ struct BackfillState::BackfillListener {
     const pg_shard_t& target,
     const hobject_t& obj,
     const eversion_t& v) = 0;
-
-  virtual void send_recovery_deletes(
-    const hobject_t& obj,
-    const std::vector<pg_shard_t>& peers) = 0;
 
   virtual void maybe_flush() = 0;
 
