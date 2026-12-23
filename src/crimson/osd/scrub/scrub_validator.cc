@@ -11,6 +11,7 @@
 
 #include "crimson/common/log.h"
 #include "crimson/osd/scrub/scrub_validator.h"
+#include "include/crc32c.h"
 #include "osd/ECUtil.h"
 
 SET_SUBSYS(osd);
@@ -396,6 +397,70 @@ struct object_evaluation_t {
   // Matches classic ScrubBackend::m_current_obj.fix_digest.
   bool fix_digest{false};
 };
+
+/**
+ * has_parity_mismatch
+ *
+ * True if a deep scrub shows that the data shards of an EC object do not
+ * match the first parity shard.  Does not tell which of them is wrong.
+ *
+ * If supports_encode_decode_crcs(), the first parity shard is the xor of the
+ * data shards.  A crc without its seed is linear: the xor of the crcs is the
+ * crc of the xor, provided that all shards are equally long.  Encoding takes
+ * a shard that is shorter as followed by zeros.
+ */
+bool has_parity_mismatch(
+  const chunk_validation_policy_t &policy,
+  const object_info_t &auth_oi,
+  const std::vector<shard_evaluation_t> &shards)
+{
+  const ECUtil::stripe_info_t &sinfo = *policy.ec_sinfo;
+  if (!sinfo.supports_encode_decode_crcs()) {
+    return false;
+  }
+  const shard_id_t parity_shard =
+    sinfo.get_shard(raw_shard_id_t(sinfo.get_k()));
+  // no data shard is longer
+  const uint64_t length =
+    sinfo.object_size_to_shard_size(auth_oi.size, parity_shard);
+  if (length == 0) {
+    return false;
+  }
+
+  struct stripe_crc_t {
+    unsigned num_shards = 0;
+    uint32_t crc = 0;
+  };
+  // each zone has a full set of shards
+  std::vector<stripe_crc_t> zones(sinfo.get_num_zones());
+  const auto data_shards = sinfo.get_data_shards();
+  const uint32_t seed_crc = ceph_crc32c_zeros(-1, length);
+  for (const auto &shard : shards) {
+    const auto [rel_shard, zone] =
+      sinfo.get_rel_shard_and_zone(shard.source.shard);
+    if (rel_shard != parity_shard && !data_shards.contains(rel_shard)) {
+      continue;
+    }
+    // also skips shards that do not have the right size
+    if (shard.shard_info.has_errors() ||
+        !shard.shard_info.data_digest_present) {
+      continue;
+    }
+    uint32_t crc = shard.shard_info.data_digest;
+    if (shard.shard_info.size < length) {
+      crc = ceph_crc32c_zeros(crc, length - shard.shard_info.size);
+    }
+    auto &stripe = zones.at(zone);
+    ++stripe.num_shards;
+    stripe.crc ^= crc ^ seed_crc;
+  }
+  return std::any_of(
+    zones.begin(), zones.end(),
+    [&sinfo](const auto &stripe) {
+      return stripe.num_shards == sinfo.get_k() + 1 && stripe.crc != 0;
+    });
+}
+
 object_evaluation_t evaluate_object(
   const chunk_validation_policy_t &policy,
   const hobject_t &hoid,
@@ -556,6 +621,11 @@ object_evaluation_t evaluate_object(
           }
         }
       });
+
+    if (policy.is_ec() && actual_auth->object_info &&
+        has_parity_mismatch(policy, *actual_auth->object_info, shards)) {
+      iow.set_data_digest_mismatch();
+    }
 
     // Classic fix_digest path (scrub_backend.cc lines 1318-1331):
     // In repair mode, for a replicated pool with >1 shard, when all shards

@@ -1659,6 +1659,14 @@ void PGScrubber::log_object_errors(
     }
   }
 
+  if (is_ec && obj_error.has_data_digest_mismatch()) {
+    // classic check_ec_stripe_digests()
+    auto errorstr = fmt::format("{} {}: data digests are inconsistent",
+                                pgid, hoid);
+    ERRORDPP("{}", pg, errorstr);
+    pg.get_clog_error() << errorstr;
+  }
+
   // "failed to pick suitable auth object" — classic for_empty_auth_list() message
   // when all shards have errors so auth_list is empty AND object_errors is empty.
   // In crimson: all shards have shard_info.errors != 0 (none has clean errors=0).

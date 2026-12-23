@@ -2397,6 +2397,46 @@ TEST_F(TestECObject, OnlySkippedShardIsLeft) {
   }
 }
 
+TEST_F(TestECObject, ParityMatchesData) {
+  set_digests();
+  expect_clean(scrub());
+}
+
+TEST_F(TestECObject, ParityMismatch) {
+  set_digests();
+  const auto all_shards = shards;
+  for (int id : {0, 1, 2}) {
+    SCOPED_TRACE(id);
+    shards = all_shards;
+    shards[id].digest ^= 0x100;
+    const auto ret = scrub();
+    expect_errors(ret, obj_err_t::DATA_DIGEST_MISMATCH, {});
+    // it can not be told which shard is wrong
+    expect_mismatches(ret, {});
+    EXPECT_EQ(ret.stats.num_deep_scrub_errors, 1);
+    EXPECT_EQ(ret.stats.num_shallow_scrub_errors, 0);
+  }
+}
+
+/* The parity can not be checked without all of the shards it is made of, and
+ * a shard with the wrong size is reported as such only. */
+TEST_F(TestECObject, ParityOfDamagedObject) {
+  set_digests();
+  const auto all_shards = shards;
+  for (int id : {0, 1, 2}) {
+    SCOPED_TRACE(id);
+    shards = all_shards;
+    shards.erase(id);
+    expect_errors(scrub(), 0, {{id, err_t::SHARD_MISSING}});
+
+    shards = all_shards;
+    shards[id].size += CHUNK_SIZE;
+    expect_errors(
+      scrub(), 0,
+      {{id, err_t::OBJ_SIZE_INFO_MISMATCH | err_t::SIZE_MISMATCH_INFO}});
+  }
+}
+
 class TestECClone : public TestECObject {
 protected:
   constexpr static snapid_t CLONE_SNAP = 10;
