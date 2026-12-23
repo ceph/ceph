@@ -2754,9 +2754,7 @@ SeaStore::Shard::_do_transaction_step(
                op->op == Transaction::OP_TRY_RENAME ?
                  "TRY_RENAME" : "COLL_MOVE_RENAME",
                oid, i.get_oid(op->dest_oid));
-	// try_rename() does not set dest_cid
-	ceph_assert(op->op == Transaction::OP_TRY_RENAME ||
-		    op->cid == op->dest_cid);
+	ceph_assert(op->cid == op->dest_cid);
         auto &target_onode = onodes[dest_oid_idx];
 	return _rename(
 	  ctx, cid, onode, target_onode
