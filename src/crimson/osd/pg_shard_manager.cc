@@ -8,6 +8,7 @@
 #include <map>
 #include <ranges>
 #include <set>
+#include <vector>
 
 #include "crimson/osd/pg.h"
 
@@ -19,11 +20,57 @@ namespace {
 
 namespace crimson::osd {
 
+/// A split of a PG with many objects takes several transactions in SeaStore,
+/// see SeaStore::Shard::move_onodes_ahead(). The first of them creates the
+/// collection of the new PG, the last one its metadata.
+static seastar::future<bool> is_unfinished_split(
+  ShardServices &services,
+  spg_t pgid,
+  store_index_t store_index)
+{
+  const auto store = services.get_store(store_index);
+  const auto coll = co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::open_collection>(
+      store, coll_t{pgid});
+  const bool has_metadata = co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::exists>(
+      store, coll, pgid.make_pgmeta_oid(), 0
+  ).handle_error(
+    crimson::ct_error::assert_all("error looking up the pgmeta object"));
+  co_return !has_metadata;
+}
+
+seastar::future<std::vector<crimson::os::FuturizedStore::coll_core_t>>
+PGShardManager::skip_unfinished_splits(
+  std::vector<crimson::os::FuturizedStore::coll_core_t> colls)
+{
+  std::vector<crimson::os::FuturizedStore::coll_core_t> ret;
+  for (const auto &coll_core : colls) {
+    const auto &[coll, location] = coll_core;
+    const auto [core, store_index] = location;
+    spg_t pgid;
+    if (core != NULL_CORE && coll.is_pg(&pgid) &&
+        co_await shard_services.invoke_on(
+          core, [pgid, store_index=store_index](auto &local) {
+            return is_unfinished_split(local, pgid, store_index);
+          })) {
+      // The PG that it is split from goes through the same split again, which
+      // then moves the rest of the objects.
+      logger().info("load_pgs: skipping {}, its split is not complete", pgid);
+      continue;
+    }
+    ret.push_back(coll_core);
+  }
+  co_return ret;
+}
+
 seastar::future<> PGShardManager::load_pgs(crimson::os::FuturizedStore& store)
 {
   ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
   return store.list_collections(
   ).then([this](auto colls_cores) {
+    return skip_unfinished_splits(std::move(colls_cores));
+  }).then([this](auto colls_cores) {
     return seastar::parallel_for_each(
       colls_cores,
       [this](auto coll_core) {

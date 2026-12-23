@@ -351,6 +351,11 @@ public:
   }
 
   seastar::future<> load_pgs(crimson::os::FuturizedStore& store);
+  /// Leaves out the collections that belong to no PG yet, because the OSD has
+  /// stopped during a split
+  seastar::future<std::vector<crimson::os::FuturizedStore::coll_core_t>>
+  skip_unfinished_splits(
+    std::vector<crimson::os::FuturizedStore::coll_core_t> colls);
   seastar::future<> stop_pgs();
 
   seastar::future<std::map<pg_t, pg_stat_t>> get_pg_stats() const;

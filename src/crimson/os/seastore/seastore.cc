@@ -2382,10 +2382,14 @@ seastar::future<> SeaStore::Shard::dispatch_batches()
   LOG_PREFIX(SeaStoreS::dispatch_batches);
   while (!pending_txns.empty()) {
     std::vector<seastar::promise<>> pending_txns_promises;
+    const bool batchable = pending_txns.front().batchable;
     auto merged = build_next_batch(pending_txns_promises);
     DEBUG("draining {} txns, committing batch ({} ops)",
           pending_txns_promises.size(), merged.get_num_ops());
     add_batch_sample(pending_txns_promises.size(), merged.get_num_bytes());
+    if (!batchable) {
+      co_await move_onodes_ahead(merged);
+    }
     co_await run_one_batch(std::move(merged));
     DEBUG("committed batch of {} txns", pending_txns_promises.size());
     for (auto& p : pending_txns_promises) {
@@ -2394,6 +2398,117 @@ seastar::future<> SeaStore::Shard::dispatch_batches()
   }
   DEBUG("drained, gate open");
   batch_in_flight = false;
+}
+
+seastar::future<> SeaStore::Shard::move_onodes_ahead(
+  ceph::os::Transaction &ext_t,
+  std::size_t max_steps)
+{
+  LOG_PREFIX(SeaStoreS::move_onodes_ahead);
+  std::vector<onode_move_t> moves;
+  for (auto i = ext_t.begin(); i.have_op();) {
+    auto op = i.decode_op();
+    if (op->op == ceph::os::Transaction::OP_SPLIT_COLLECTION2) {
+      moves.push_back(make_split_move(
+        i.get_cid(op->cid), op->split_bits, op->split_rem,
+        i.get_cid(op->dest_cid)));
+    } else if (op->op == ceph::os::Transaction::OP_MERGE_COLLECTION) {
+      moves.push_back(make_merge_move(
+        i.get_cid(op->cid), i.get_cid(op->dest_cid)));
+    }
+  }
+  if (moves.empty()) {
+    co_return;
+  }
+
+  std::size_t count = 0;
+  ++(shard_stats.read_num);
+  ++(shard_stats.pending_read_num);
+  co_await repeat_eagain([this, &moves, &count] {
+    ++(shard_stats.repeat_read_num);
+    return transaction_manager->with_transaction_intr(
+      Transaction::src_t::READ,
+      "count_onodes",
+      CACHE_HINT_TOUCH,
+      [this, &moves, &count](auto &t) {
+        return _count_onodes(t, moves, MAX_ONODES_TO_MOVE + 1
+        ).si_then([&count](auto counted) {
+          count = counted;
+        });
+      });
+  }).handle_error(
+    crimson::ct_error::assert_all(
+      "Invalid error in SeaStoreS::move_onodes_ahead"));
+  assert(shard_stats.pending_read_num);
+  --(shard_stats.pending_read_num);
+  if (count <= MAX_ONODES_TO_MOVE) {
+    // ext_t itself can do it
+    co_return;
+  }
+
+  std::size_t total = 0;
+  for (const auto &move : moves) {
+    std::size_t moved = MAX_ONODES_TO_MOVE;
+    while (moved == MAX_ONODES_TO_MOVE) {
+      if (max_steps == 0) {
+        co_return;
+      }
+      --max_steps;
+      moved = co_await move_some_onodes(move);
+      total += moved;
+      DEBUG("moved {} onodes from {} to {}", moved, move.cid, move.dest_cid);
+    }
+  }
+  INFO("moved {} onodes ahead of a split or merge", total);
+}
+
+seastar::future<std::size_t> SeaStore::Shard::move_some_onodes(
+  const onode_move_t &move)
+{
+  ++(shard_stats.io_num);
+  ++(shard_stats.pending_io_num);
+  // For TM::submit_transaction()
+  ++(shard_stats.processing_inlock_io_num);
+
+  std::size_t moved = 0;
+  internal_context_t ctx{
+    ceph::os::Transaction{},
+    transaction_manager->create_transaction(
+      Transaction::src_t::MUTATE,
+      "move_onodes",
+      CACHE_HINT_TOUCH)
+  };
+  co_await with_repeat_trans_intr(
+    [&, this] {
+      ctx.reset_preserve_handle(*transaction_manager);
+    },
+    *ctx.transaction,
+    seastar::coroutine::lambda([&ctx, &move, &moved, this](auto &t) -> tm_ret {
+      ++(shard_stats.repeat_io_num);
+      auto cmroot = co_await transaction_manager->read_collection_root(t);
+      auto coll_node = co_await collection_manager->get_coll_node(
+        cmroot, t
+      ).handle_error_interruptible(
+        tm_iertr::pass_further{},
+        crimson::ct_error::assert_all(
+          "Invalid error in SeaStoreS::move_some_onodes reading collection "
+          "node"));
+      if (!coll_node->contains(move.dest_cid)) {
+        ceph_assert(move.dest_bits);
+        co_await _create_collection(ctx, move.dest_cid, *move.dest_bits);
+      }
+      moved = co_await _move_onodes(t, move, MAX_ONODES_TO_MOVE, false);
+      co_await transaction_manager->submit_transaction(t);
+    })
+  ).handle_error(
+    crimson::ct_error::assert_all(
+      "Invalid error in SeaStoreS::move_some_onodes"));
+
+  assert(shard_stats.pending_io_num);
+  --(shard_stats.pending_io_num);
+  // XXX: it's wrong to assume no failure
+  --(shard_stats.processing_postlock_io_num);
+  co_return moved;
 }
 
 seastar::future<> SeaStore::Shard::run_one_batch(
@@ -2572,7 +2687,7 @@ SeaStore::Shard::_do_transaction_step(
     {
       coll_t cid = i.get_cid(op->cid);
       DEBUGT("op MKCOLL, cid={} ...", *ctx.transaction, cid);
-      return _create_collection(ctx, cid, op->split_bits);
+      return _create_or_reuse_collection(ctx, cid, op->split_bits);
     }
     case Transaction::OP_COLL_HINT:
     {
@@ -3539,7 +3654,7 @@ SeaStore::Shard::make_split_move(
   pgid.pgid.set_ps(rem);
   const auto ranges = SeaStore::get_objs_range(coll_t{pgid}, bits);
   return onode_move_t{
-    cid, dest_cid,
+    cid, dest_cid, bits,
     {{ranges.temp_begin, ranges.temp_end}, {ranges.obj_begin, ranges.obj_end}}};
 }
 
@@ -3549,21 +3664,28 @@ SeaStore::Shard::make_merge_move(
   const coll_t &dest_cid)
 {
   return onode_move_t{
-    cid, dest_cid, {{ghobject_t(), ghobject_t::get_max()}}};
+    cid, dest_cid, std::nullopt, {{ghobject_t(), ghobject_t::get_max()}}};
 }
 
 SeaStore::Shard::tm_iertr::future<std::size_t>
 SeaStore::Shard::_move_onodes(
   Transaction &t,
-  const onode_move_t &move)
+  const onode_move_t &move,
+  std::size_t max,
+  bool all)
 {
   std::size_t moved = 0;
   for (const auto &[begin, end] : move.ranges) {
     auto next = begin;
-    while (next < end) {
+    while (next < end && moved < max) {
       auto [objects, cursor] = co_await onode_manager->list_onodes(
-        t, move.cid, next, end, 4096);
+        t, move.cid, next, end, std::min<std::size_t>(max - moved, 4096));
       for (auto &oid : objects) {
+        if (!all &&
+            (oid.is_pgmeta() || oid.is_internal_pg_local() ||
+             oid.hobj.is_temp())) {
+          continue;
+        }
         auto onode = co_await onode_manager->get_onode(t, move.cid, oid
         ).handle_error_interruptible(
           tm_iertr::pass_further{},
@@ -3583,6 +3705,27 @@ SeaStore::Shard::_move_onodes(
     }
   }
   co_return moved;
+}
+
+base_iertr::future<std::size_t>
+SeaStore::Shard::_count_onodes(
+  Transaction &t,
+  const std::vector<onode_move_t> &moves,
+  std::size_t max)
+{
+  std::size_t count = 0;
+  for (const auto &move : moves) {
+    for (const auto &[begin, end] : move.ranges) {
+      auto next = begin;
+      while (next < end && count < max) {
+        auto [objects, cursor] = co_await onode_manager->list_onodes(
+          t, move.cid, next, end, max - count);
+        count += objects.size();
+        next = cursor;
+      }
+    }
+  }
+  co_return count;
 }
 
 SeaStore::Shard::tm_ret
@@ -3605,7 +3748,8 @@ SeaStore::Shard::_split_collection(
   ceph_assert(coll_node->contains(dest_cid));
 
   const auto move = make_split_move(cid, bits, rem, dest_cid);
-  const auto moved = co_await _move_onodes(*ctx.transaction, move);
+  const auto moved = co_await _move_onodes(
+    *ctx.transaction, move, std::numeric_limits<std::size_t>::max(), true);
   DEBUGT("split {} -> {} bits={} rem={} moved {} onodes",
          *ctx.transaction, cid, dest_cid, bits, rem, moved);
 
@@ -3651,7 +3795,8 @@ SeaStore::Shard::_merge_collection(
   ceph_assert(coll_node->contains(dest_cid));
 
   const auto move = make_merge_move(cid, dest_cid);
-  const auto moved = co_await _move_onodes(*ctx.transaction, move);
+  const auto moved = co_await _move_onodes(
+    *ctx.transaction, move, std::numeric_limits<std::size_t>::max(), true);
   DEBUGT("merge {} -> {} bits={} moved {} onodes",
          *ctx.transaction, cid, dest_cid, bits, moved);
 
@@ -3752,6 +3897,39 @@ SeaStore::Shard::_create_collection(
       "Invalid error in SeaStoreS::_create_collection"
     )
   );
+}
+
+SeaStore::Shard::tm_ret
+SeaStore::Shard::_create_or_reuse_collection(
+  internal_context_t &ctx,
+  coll_t cid,
+  int bits)
+{
+  LOG_PREFIX(SeaStoreS::_create_or_reuse_collection);
+  auto &t = *ctx.transaction;
+  auto cmroot = co_await transaction_manager->read_collection_root(t);
+  auto coll_node = co_await collection_manager->get_coll_node(
+    cmroot, t
+  ).handle_error_interruptible(
+    tm_iertr::pass_further{},
+    crimson::ct_error::assert_all(
+      "Invalid error in SeaStoreS::_create_or_reuse_collection reading "
+      "collection node"));
+  if (!coll_node->contains(cid)) {
+    co_await _create_collection(ctx, cid, bits);
+    co_return;
+  }
+  // move_onodes_ahead() has created it for a split, maybe before the OSD was
+  // restarted. A PG that exists has its metadata, too.
+  spg_t pgid;
+  const bool is_pg = cid.is_pg(&pgid);
+  ceph_assert(is_pg);
+  const auto pgmeta_oid = pgid.make_pgmeta_oid();
+  const bool pg_exists = co_await onode_manager->contains_onode(
+    t, cid, pgmeta_oid);
+  ceph_assert(!pg_exists);
+  DEBUGT("cid={} is there for a split", t, cid);
+  co_await _collection_set_bits(ctx, cid, bits);
 }
 
 SeaStore::Shard::tm_ret

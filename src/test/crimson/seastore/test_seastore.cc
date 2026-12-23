@@ -235,7 +235,11 @@ struct seastore_test_t :
   }
 
   bool object_exists(const ghobject_t &oid) {
-    return sharded_seastore->exists(coll, oid).unsafe_get();
+    return object_exists_in(coll, oid);
+  }
+
+  bool object_exists_in(const CollectionRef &c, const ghobject_t &oid) {
+    return sharded_seastore->exists(c, oid).unsafe_get();
   }
 
   // the mappings in the LBA tree that belong to objects
@@ -1511,7 +1515,7 @@ TEST_P(seastore_test_t, collection_split_into_several)
       EXPECT_EQ(list_all(colls[i]), expected);
       if (i > 0) {
         for (const auto &oid : expected) {
-          EXPECT_FALSE(sharded_seastore->exists(parent, oid).unsafe_get());
+          EXPECT_FALSE(object_exists_in(parent, oid));
         }
       }
     }
@@ -1524,6 +1528,155 @@ TEST_P(seastore_test_t, collection_split_into_several)
       do_transaction(std::move(t));
     }
     EXPECT_EQ(list_all(parent), oids);
+  });
+}
+
+// The objects of a large PG do not fit in one transaction. If the store stops
+// between two of them, the split or merge can be done again.
+TEST_P(seastore_test_t, collection_split_and_merge_in_steps)
+{
+  run_async([this] {
+    constexpr int64_t POOL = 7;
+    constexpr size_t STEP = SeaStore::Shard::MAX_ONODES_TO_MOVE;
+    const auto parent_cid = make_coll(POOL, 0);
+    const auto child_cid = make_coll(POOL, 1);
+    const auto parent_meta = spg_t{pg_t{0, POOL}}.make_pgmeta_oid();
+    const auto child_meta = spg_t{pg_t{1, POOL}}.make_pgmeta_oid();
+
+    create_collection(parent_cid, 0);
+    std::set<ghobject_t> oids;
+    for (size_t i = 0; i < 5 * STEP; ++i) {
+      oids.insert(make_hashed_oid(POOL, i));
+    }
+    touch_all(parent_cid, oids);
+    // the objects that are looked at in detail
+    std::vector<ghobject_t> with_data;
+    for (size_t i = 0; const auto &oid : oids) {
+      if (i++ % 64 == 0) {
+        do_transaction(make_write_txn(parent_cid, oid, 0x1000, 'd'));
+        with_data.push_back(oid);
+      }
+    }
+    auto in_parent = select_objects(oids, 1, 0);
+    auto in_child = select_objects(oids, 1, 1);
+    ASSERT_GT(in_child.size(), 2 * STEP);
+    in_parent.insert(parent_meta);
+    in_child.insert(child_meta);
+    oids.insert(parent_meta);
+    touch_all(parent_cid, {parent_meta});
+
+    CollectionRef parent;
+    CollectionRef child;
+    auto reopen = [&] {
+      parent.reset();
+      child.reset();
+      restart();
+      coll = sharded_seastore->open_collection(coll_name).get();
+      parent = sharded_seastore->open_collection(parent_cid).get();
+      ASSERT_TRUE(parent);
+      child = sharded_seastore->open_collection(child_cid).get();
+      ASSERT_TRUE(child);
+    };
+    auto check_data = [&](bool merged) {
+      const auto expected = to_bl(std::string(0x1000, 'd'));
+      for (const auto &oid : with_data) {
+        const auto &c = !merged && in_child.contains(oid) ? child : parent;
+        EXPECT_EQ(
+          sharded_seastore->read(c, oid, 0, 0x1000).unsafe_get(), expected);
+      }
+    };
+
+    auto make_split = [&] {
+      CTransaction t;
+      t.create_collection(child_cid, 1);
+      t.split_collection(parent_cid, 1, 1, child_cid);
+      t.touch(child_cid, child_meta);
+      return t;
+    };
+    {
+      auto t = make_split();
+      seastore_shard().move_onodes_ahead(t, 1).get();
+    }
+    reopen();
+    EXPECT_EQ(list_all(child).size(), STEP);
+    EXPECT_FALSE(object_exists_in(child, child_meta));
+    EXPECT_TRUE(object_exists_in(parent, parent_meta));
+    do_transaction(make_split());
+    EXPECT_EQ(list_all(parent), in_parent);
+    EXPECT_EQ(list_all(child), in_child);
+    check_data(false);
+    reopen();
+    EXPECT_EQ(list_all(parent), in_parent);
+    EXPECT_EQ(list_all(child), in_child);
+    check_data(false);
+
+    auto make_merge = [&] {
+      CTransaction t;
+      t.remove(child_cid, child_meta);
+      t.merge_collection(child_cid, parent_cid, 0);
+      return t;
+    };
+    {
+      auto t = make_merge();
+      seastore_shard().move_onodes_ahead(t, 1).get();
+    }
+    reopen();
+    // the PG that the other one is merged into still has its own hash range
+    EXPECT_EQ(list_all(parent), in_parent);
+    EXPECT_EQ(list_all(child).size(), in_child.size() - STEP);
+    EXPECT_TRUE(object_exists_in(child, child_meta));
+    do_transaction(make_merge());
+    EXPECT_EQ(list_all(parent), oids);
+    check_data(true);
+  });
+}
+
+// The PG is so large that a record with all of its objects does not fit in a
+// segment. The split and the merge have to find that out on their own.
+TEST_P(seastore_test_t, collection_split_and_merge_larger_than_a_segment)
+{
+  if (std::string_view(std::get<0>(GetParam())) != "segmented") {
+    GTEST_SKIP() << "only a segment limits the size of a record";
+  }
+  run_async([this] {
+    constexpr int64_t POOL = 7;
+    // Each of them adds at least its name and its onode to the record, that is
+    // about 1.5 KiB, and a segment has 16 MiB here.
+    constexpr int NUM_OBJECTS = 16000;
+    constexpr size_t NAME_LEN = 1024;
+    const auto parent_cid = make_coll(POOL, 0);
+    const auto child_cid = make_coll(POOL, 1);
+
+    const auto parent = create_collection(parent_cid, 0);
+    std::set<ghobject_t> oids;
+    for (int i = 0; i < NUM_OBJECTS; ++i) {
+      auto oid = make_hashed_oid(POOL, i);
+      oid.hobj.oid.name.resize(NAME_LEN, 'x');
+      // all of them move
+      oid.hobj.set_hash(oid.hobj.get_hash() | 1);
+      oids.insert(oid);
+    }
+    ASSERT_EQ(oids.size(), size_t(NUM_OBJECTS));
+    ASSERT_EQ(select_objects(oids, 1, 1), oids);
+    touch_all(parent_cid, oids);
+
+    const auto child =
+      sharded_seastore->create_new_collection(child_cid).get();
+    {
+      CTransaction t;
+      t.create_collection(child_cid, 1);
+      t.split_collection(parent_cid, 1, 1, child_cid);
+      do_transaction(std::move(t));
+    }
+    EXPECT_TRUE(list_all(parent).empty());
+    EXPECT_TRUE(list_all(child) == oids);
+
+    {
+      CTransaction t;
+      t.merge_collection(child_cid, parent_cid, 0);
+      do_transaction(std::move(t));
+    }
+    EXPECT_TRUE(list_all(parent) == oids);
   });
 }
 

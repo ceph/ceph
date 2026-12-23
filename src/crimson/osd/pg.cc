@@ -3400,12 +3400,22 @@ static seastar::future<std::set<std::string>> find_obsolete_keys(
           }
           co_return;
         }
-        const bool exists = co_await crimson::os::with_store<
+        const ghobject_t oid(clone, ghobject_t::NO_GEN, pg->pgid.shard);
+        bool exists = co_await crimson::os::with_store<
           &crimson::os::FuturizedStore::Shard::exists>(
-            pg->store, pg->coll,
-            ghobject_t(clone, ghobject_t::NO_GEN, pg->pgid.shard), 0
+            pg->store, pg->coll, oid, 0
         ).handle_error(
           crimson::ct_error::assert_all("error looking up a clone"));
+        // If a merge is repeated, SeaStore may already have moved the clone
+        // to the target.
+        const auto &target = pgs.front();
+        if (!exists && pg != &target) {
+          exists = co_await crimson::os::with_store<
+            &crimson::os::FuturizedStore::Shard::exists>(
+              target.store, target.coll, oid, 0
+          ).handle_error(
+            crimson::ct_error::assert_all("error looking up a clone"));
+        }
         if (!exists) {
           obsolete.insert(keys.begin(), keys.end());
         }

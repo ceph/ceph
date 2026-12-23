@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <deque>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -261,6 +262,31 @@ public:
       return stats.batch_txns.sample_count;
     }
 
+    /// The largest number of objects that one transaction moves for a split
+    /// or a merge. An object adds 1 to 2 KiB to the journal record, or up to
+    /// 12 KiB if its name is as long as possible. The record has to fit in a
+    /// segment.
+    static constexpr std::size_t MAX_ONODES_TO_MOVE = 1024;
+
+    /**
+     * move_onodes_ahead
+     *
+     * If ext_t splits or merges collections and has to move many objects for
+     * that, moves them in transactions of their own, so that ext_t does not
+     * get too large.
+     *
+     * If the store stops before ext_t is committed, the objects stay where
+     * they are by then. ext_t has to be submitted again before the collections
+     * are used. Until then, the new collection of a split has no pgmeta object.
+     * Only ext_t moves the metadata objects of the PGs, which are needed to
+     * submit it again, and temporary objects, which are deleted before that.
+     *
+     * @param max_steps for tests: return after that many transactions
+     */
+    seastar::future<> move_onodes_ahead(
+      ceph::os::Transaction &ext_t,
+      std::size_t max_steps = std::numeric_limits<std::size_t>::max());
+
     void set_batch_limits(uint64_t max_txns, uint64_t max_bytes) {
       batch_max_txns = max_txns;
       batch_max_bytes = max_bytes;
@@ -512,10 +538,16 @@ public:
     tm_ret _create_collection(
       internal_context_t &ctx,
       const coll_t& cid, int bits);
+    tm_ret _create_or_reuse_collection(
+      internal_context_t &ctx,
+      coll_t cid,
+      int bits);
     /// Objects that a split or a merge moves to another collection
     struct onode_move_t {
       coll_t cid;
       coll_t dest_cid;
+      /// for the new collection of a split
+      std::optional<int> dest_bits;
       /// they are in one of these: [first, second)
       std::vector<std::pair<ghobject_t, ghobject_t>> ranges;
     };
@@ -527,10 +559,21 @@ public:
     static onode_move_t make_merge_move(
       const coll_t &cid,
       const coll_t &dest_cid);
-    /// Returns how many objects there were
+    /// Moves up to max objects, returns how many it has moved. Unless all is
+    /// set, leaves the metadata objects of the PG and temporary objects.
     tm_iertr::future<std::size_t> _move_onodes(
       Transaction &t,
-      const onode_move_t &move);
+      const onode_move_t &move,
+      std::size_t max,
+      bool all);
+    /// Counts the objects of all moves, but stops at max
+    base_iertr::future<std::size_t> _count_onodes(
+      Transaction &t,
+      const std::vector<onode_move_t> &moves,
+      std::size_t max);
+    /// Does a part of a move in a transaction of its own, see
+    /// move_onodes_ahead()
+    seastar::future<std::size_t> move_some_onodes(const onode_move_t &move);
     tm_ret _split_collection(
       internal_context_t &ctx,
       const coll_t cid, int bits, int rem, const coll_t dest_cid);
