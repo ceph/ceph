@@ -27,12 +27,19 @@ function run() {
 
 POOL=ecpool
 OSDS="0 1"
-# a test can have its own value of this
+# a test can have its own values of these
 EC_PROFILE="k=2 m=1"
+RULE=shared
 
-# Adds a rule that chooses the same two OSDs twice. The third shard of a PG is
-# then on the OSD that has the first, and the fourth with the second.
-function add_shared_rule() {
+# Adds two rules. "shared" chooses the same two OSDs twice: the third shard of a
+# PG is on the OSD that has the first. "pairs" puts the first two shards on
+# osd.0 and the next two on osd.1.
+#
+# The first shard that an OSD has must be able to be the primary, so it must not
+# be shard 1. OSDMap::get_primary_shard() takes the first one, and if that can
+# not be the primary, the PG never finishes peering. The classic OSD uses the
+# same code.
+function add_shared_rules() {
     local dir=$1
     ceph osd getcrushmap -o $dir/crush || return 1
     crushtool -d $dir/crush -o $dir/crush.txt || return 1
@@ -45,6 +52,18 @@ rule shared {
 	step emit
 	step take default
 	step choose indep 2 type osd
+	step emit
+}
+rule pairs {
+	id 11
+	type erasure
+	step take osd.0
+	step emit
+	step take osd.0
+	step emit
+	step take osd.1
+	step emit
+	step take osd.1
 	step emit
 }
 RULE
@@ -67,12 +86,12 @@ function setup_cluster() {
     for id in $OSDS; do
         create_osd $dir $id || return 1
     done
-    add_shared_rule $dir || return 1
+    add_shared_rules $dir || return 1
     # a plugin and technique for which a deep scrub can check the parity
     ceph osd erasure-code-profile set ecprofile \
         plugin=isa technique=reed_sol_van stripe_unit=16K $EC_PROFILE \
         crush-failure-domain=osd || return 1
-    create_pool $POOL 1 1 erasure ecprofile shared || return 1
+    create_pool $POOL 1 1 erasure ecprofile $RULE || return 1
     ceph osd pool set $POOL allow_ec_overwrites true || return 1
     ceph osd pool set $POOL min_size 2 || return 1
     wait_for_clean || return 1
@@ -80,6 +99,7 @@ function setup_cluster() {
     ACTING=($(get_osds $POOL obj1))
     local expected="0 1 0 1"
     [ "${ACTING[0]}" = 1 ] && expected="1 0 1 0"
+    [ $RULE = pairs ] && expected="0 0 1 1"
     if [[ "$expected" != "${ACTING[*]}"* ]] || [ ${#ACTING[@]} -lt 3 ]; then
         echo "SETUP FAILED: the shards are on ${ACTING[*]}"
         return 1
@@ -243,6 +263,7 @@ function list_damage() {
 function two_shards_each_test() {
     local dir=$1
     local EC_PROFILE="k=2 m=2"
+    local RULE=pairs
 
     setup_cluster $dir || return 1
     write_objects $dir old 1 $OBJECTS || return 1
@@ -256,9 +277,9 @@ function two_shards_each_test() {
 
     # Recovery has to rebuild both shards of the OSD that was stopped. The
     # next round reads them, as the other OSD is stopped then. The primary is
-    # shard 0, so in the second round it pushes shard 2 to its own OSD.
+    # shard 0, so in the second round it pushes shard 1 to its own OSD.
     local shard
-    for shard in 1 0 1; do
+    for shard in 2 0 2; do
         stop_osd $dir ${ACTING[$shard]} || return 1
         wait_for_peered || return 1
         check_all $dir || return 1
@@ -296,7 +317,8 @@ function two_shards_each_test() {
     done
     wait_for_clean || return 1
     scrub_is_clean $dir || return 1
-    stop_osd $dir ${ACTING[1]} || return 1
+    # read the shard that was rebuilt
+    stop_osd $dir ${ACTING[0]} || return 1
     wait_for_peered || return 1
     check_all $dir || return 1
     check_no_crash $dir || return 1
