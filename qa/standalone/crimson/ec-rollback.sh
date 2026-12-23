@@ -270,6 +270,8 @@ function check_old() {
         if ! timeout 60 rados -p $POOL get $name $dir/$name.out; then
             echo "WRONG $name: cannot read it"
             result=1
+            # do not wait for the timeout of every other read
+            no_osd_crashed $dir || return 1
         elif ! cmp $dir/$name.old $dir/$name.out; then
             echo "WRONG $name: not the old data"
             result=1
@@ -332,6 +334,8 @@ function check_kept() {
         if ! timeout 60 rados -p $POOL get $name $dir/$name.out; then
             echo "WRONG $name: cannot read it"
             result=1
+            # do not wait for the timeout of every other read
+            no_osd_crashed $dir || return 1
         elif ! cmp $dir/$name.new $dir/$name.out; then
             echo "WRONG $name: a completed write is lost"
             result=1
