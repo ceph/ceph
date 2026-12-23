@@ -5227,6 +5227,7 @@ void OSD::recursive_remove_collection(CephContext* cct,
   SnapMapper mapper(cct, &driver, 0, 0, 0, pgid.shard);
 
   ghobject_t next;
+  bool has_pgmeta = false;
   int max = cct->_conf->osd_target_transaction_size;
   vector<ghobject_t> objects;
   objects.reserve(max);
@@ -5238,6 +5239,12 @@ void OSD::recursive_remove_collection(CephContext* cct,
     if (objects.empty())
       break;
     for (auto& p: objects) {
+      if (p == pgid.make_pgmeta_oid()) {
+	// Remove it last: it has the mark that the PG is to be removed, for
+	// the case that this is interrupted.
+	has_pgmeta = true;
+	continue;
+      }
       OSDriver::OSTransaction _t(driver.get_transaction(&t));
       int r = mapper.remove_oid(p.hobj, &_t);
       if (r != 0 && r != -ENOENT)
@@ -5247,6 +5254,9 @@ void OSD::recursive_remove_collection(CephContext* cct,
     int r = store->queue_transaction(ch, std::move(t));
     ceph_assert(r == 0);
     t = ObjectStore::Transaction();
+  }
+  if (has_pgmeta) {
+    t.remove(tmp, pgid.make_pgmeta_oid());
   }
   t.remove_collection(tmp);
   int r = store->queue_transaction(ch, std::move(t));
