@@ -463,7 +463,7 @@ public:
   virtual int meta_list_keys_init(const DoutPrefixProvider *dpp, const std::string& section, const std::string& marker, void** phandle) override;
   virtual int meta_list_keys_next(const DoutPrefixProvider *dpp, void* handle, int max, std::list<std::string>& keys, bool* truncated) override;
   virtual void meta_list_keys_complete(void* handle) override;
-  virtual std::string meta_get_marker(void* handle) override { return ""; }
+  virtual std::string meta_get_marker(void* handle) override;
   virtual int meta_remove(const DoutPrefixProvider* dpp, std::string& metadata_key, optional_yield y) override { return 0; }
   virtual const RGWSyncModuleInstanceRef& get_sync_module() override { return sync_module; }
   virtual std::unique_ptr<LuaManager> get_lua_manager(const std::string& luarocks_path) override;

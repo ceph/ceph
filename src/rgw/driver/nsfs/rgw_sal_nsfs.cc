@@ -8212,6 +8212,7 @@ namespace {
 struct meta_list_handle {
   std::string marker;
   std::string section;
+  bool truncated{true};
 
   meta_list_handle(const std::string& _section, const std::string& _marker) {
     marker = _marker;
@@ -8242,19 +8243,25 @@ int NSFSDriver::meta_list_keys_next(const DoutPrefixProvider *dpp, void* handle,
                                      bool* truncated)
 {
   meta_list_handle *h = static_cast<meta_list_handle *>(handle);
+  keys.clear();
+  if (max < 0) {
+    max = 1000; // no limit given
+  }
+  if (max == 0) {
+    /* A caller that has all it asked for may call once more with 0;
+     * whether there is more is then as the last call left it. */
+    *truncated = h->truncated;
+    return 0;
+  }
   *truncated = false;
   int ret;
-  keys.clear();
   if (h->section == "user") {
     ret = get_user_db()->list_users(dpp, h->marker, max, keys, truncated);
     if (ret < 0) {
       return ret;
     }
-    if (keys.size() > 0) {
-      h->marker = *keys.rbegin();
-      if (std::cmp_equal(keys.size(),max)) {
-        *truncated = true;
-      }
+    if (!keys.empty()) {
+      h->marker = keys.back();
     }
   } else if (h->section == "bucket") {
     /* Every bucket a record places:  each row, and each NooBaa record
@@ -8315,7 +8322,13 @@ int NSFSDriver::meta_list_keys_next(const DoutPrefixProvider *dpp, void* handle,
       h->marker = keys.back();
     }
   }
+  h->truncated = *truncated;
   return 0;
+}
+
+std::string NSFSDriver::meta_get_marker(void* handle)
+{
+  return static_cast<meta_list_handle *>(handle)->marker;
 }
 
 void NSFSDriver::meta_list_keys_complete(void* handle)

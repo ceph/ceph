@@ -1375,6 +1375,34 @@ TEST_F(POSIXDriverTest, Bucket)
 
 }
 
+/* Buckets list in name order, a page at a time by the marker;  a call for 0
+ * keys, as `radosgw-admin ... --max-entries` makes last, adds none and leaves
+ * the truncation as it was. */
+TEST_F(POSIXDriverTest, MetadataPagesBucketsByMarker)
+{
+  for (const char* n : {"b4", "b2", "b1", "b3"}) {
+    sf::create_directory(sf::path{driver->driver_base} / "root" / n);
+  }
+  std::list<std::string> paged;
+  std::string marker;
+  for (const bool more : {true, false}) {
+    void* h = nullptr;
+    ASSERT_EQ(driver->meta_list_keys_init(env->dpp, "bucket", marker, &h), 0);
+    std::list<std::string> keys, none;
+    bool truncated = !more;
+    ASSERT_EQ(driver->meta_list_keys_next(env->dpp, h, 2, keys, &truncated), 0);
+    EXPECT_EQ(truncated, more);
+    truncated = !more;
+    ASSERT_EQ(driver->meta_list_keys_next(env->dpp, h, 0, none, &truncated), 0);
+    EXPECT_EQ(truncated, more);
+    EXPECT_TRUE(none.empty());
+    marker = driver->meta_get_marker(h);
+    driver->meta_list_keys_complete(h);
+    paged.splice(paged.end(), keys);
+  }
+  EXPECT_EQ(paged, (std::list<std::string>{"b1", "b2", "b3", "b4"}));
+}
+
 TEST_F(POSIXDriverTest, BucketCreate)
 {
   std::unique_ptr<rgw::sal::Bucket> bucket;

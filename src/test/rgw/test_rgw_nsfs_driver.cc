@@ -23975,6 +23975,63 @@ TEST_F(NSFSDriverTest, MetadataListsTopicsByTheirKeys)
 					  "t1:alpha"}));
 }
 
+/* As `radosgw-admin ... --max-entries` drives a listing:  a page of `max`,
+ * then a call for 0.  That call adds nothing and leaves the truncation as it
+ * was, and the marker starts a new listing at the next key. */
+TEST_F(NSFSDriverTest, MetadataPagesByMarker)
+{
+  auto* udb = driver->get_user_db();
+  for (const char* id : {"u1", "u2", "u3", "u4"}) {
+    RGWUserInfo info;
+    info.user_id = rgw_user{"", id};
+    rgw::sal::Attrs attrs;
+    RGWObjVersionTracker objv;
+    ASSERT_EQ(udb->store_user(env->dpp, info, true, &attrs, &objv, nullptr), 0);
+    rgw_pubsub_topic topic;
+    topic.owner = info.user_id;
+    topic.name = id;
+    RGWObjVersionTracker tobjv;
+    ASSERT_EQ(driver->write_topic_v2(topic, true, tobjv, null_yield,
+				     env->dpp), 0);
+  }
+  for (const char* section : {"user", "topic"}) {
+    const auto whole = meta_list_all(*driver, section, 1000, nullptr);
+    ASSERT_EQ(whole.size(), 4u) << section;
+    std::list<std::string> paged;
+    std::string marker;
+    for (const bool more : {true, false}) {
+      void* h = nullptr;
+      ASSERT_EQ(driver->meta_list_keys_init(env->dpp, section, marker, &h), 0);
+      std::list<std::string> keys, none;
+      bool truncated = !more;
+      ASSERT_EQ(driver->meta_list_keys_next(env->dpp, h, 2, keys,
+					    &truncated), 0);
+      EXPECT_EQ(truncated, more) << section;
+      truncated = !more;
+      ASSERT_EQ(driver->meta_list_keys_next(env->dpp, h, 0, none,
+					    &truncated), 0);
+      EXPECT_EQ(truncated, more) << section << ", asked for 0";
+      EXPECT_TRUE(none.empty()) << section;
+      marker = driver->meta_get_marker(h);
+      driver->meta_list_keys_complete(h);
+      ASSERT_EQ(keys.size(), 2u) << section;
+      EXPECT_EQ(marker, keys.back()) << section;
+      paged.splice(paged.end(), keys);
+    }
+    EXPECT_EQ(paged, whole) << section;
+  }
+}
+
+/* A negative max is no limit given, as `radosgw-admin topic list` sends:
+ * it crashed on an empty section. */
+TEST_F(NSFSDriverTest, MetadataListsWithNoLimitGiven)
+{
+  for (const char* section : {"user", "bucket", "account", "topic"}) {
+    EXPECT_TRUE(meta_list_all(*driver, section, -1, nullptr).empty())
+	<< section;
+  }
+}
+
 /* Deleting a bucket deletes its row. */
 TEST_F(NSFSPlacedBucketTest, RemovalDeletesTheRow)
 {

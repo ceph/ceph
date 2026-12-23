@@ -1336,12 +1336,14 @@ int POSIXDriver::list_account_topics(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+namespace {
 struct meta_list_handle {
   std::string marker;
   std::string section;
-
-  DIR *dir = nullptr;
-  long dpos = -1;
+  bool truncated{true};
+  /* the `bucket` section's names, read once:  a directory gives them in no
+   * order, and a marker needs one */
+  std::set<std::string> buckets;
 
   meta_list_handle(const std::string& _section, const std::string& _marker) {
     marker = _marker;
@@ -1349,101 +1351,114 @@ struct meta_list_handle {
   }
 };
 
+int read_bucket_names(const DoutPrefixProvider *dpp, int root_fd,
+                      std::set<std::string>& names)
+{
+  int dfd = copy_dir_fd(root_fd);
+  if (dfd == -1) {
+    int ret = errno;
+    ldpp_dout(dpp, 0) << "ERROR: could not open root to list buckets: "
+                      << cpp_strerror(ret) << dendl;
+    return -ret;
+  }
+  DIR* dir = fdopendir(dfd);
+  if (dir == nullptr) {
+    int ret = errno;
+    ldpp_dout(dpp, 0) << "ERROR: could not open root to list buckets: "
+                      << cpp_strerror(ret) << dendl;
+    ::close(dfd);
+    return -ret;
+  }
+  auto closer = make_scope_guard([dir] { closedir(dir); });
+
+  struct dirent* entry;
+  while ((entry = readdir(dir)) != nullptr) {
+    if (entry->d_name[0] == '.') {
+      /* Skip dotfiles */
+      continue;
+    }
+    if (entry->d_type == DT_UNKNOWN) {
+      struct statx stx;
+      if (statx(root_fd, entry->d_name, AT_SYMLINK_NOFOLLOW, STATX_ALL, &stx) < 0) {
+        int ret = errno;
+        ldpp_dout(dpp, 0) << "ERROR: could not stat object " << entry->d_name << ": "
+                          << cpp_strerror(ret) << dendl;
+        return -ret;
+      }
+      if (!S_ISDIR(stx.stx_mode)) {
+        /* Not a bucket, skip it */
+        continue;
+      }
+    } else if (entry->d_type != DT_DIR) {
+      continue;
+    }
+    names.insert(entry->d_name);
+  }
+  return 0;
+}
+} // namespace
+
 int POSIXDriver::meta_list_keys_init(const DoutPrefixProvider *dpp,
                                      const std::string& section,
                                      const std::string& marker, void** phandle)
 {
-  meta_list_handle* stuff = new meta_list_handle(section, marker);
-  *phandle = (void *)stuff;
+  *phandle = nullptr;
+  auto h = std::make_unique<meta_list_handle>(section, marker);
   if (section == "bucket") {
-    int ret;
-    int dfd = copy_dir_fd(get_root_fd());
-    if (dfd == -1) {
-      ret = errno;
-      ldpp_dout(dpp, 0) << "ERROR: could not open root to list buckets: "
-                        << cpp_strerror(errno) << dendl;
-      return -ret;
-    }
-
-    stuff->dir = fdopendir(dfd);
-    if (stuff->dir == NULL) {
-      ret = errno;
-      ldpp_dout(dpp, 0) << "ERROR: could not open root to list buckets: "
-                        << cpp_strerror(ret) << dendl;
-      ::close(dfd);
-      return -ret;
+    int ret = read_bucket_names(dpp, get_root_fd(), h->buckets);
+    if (ret < 0) {
+      return ret;
     }
   }
+  *phandle = h.release();
   return 0;
-  }
+}
 
 int POSIXDriver::meta_list_keys_next(const DoutPrefixProvider *dpp, void* handle,
                                      int max, std::list<std::string>& keys,
                                      bool* truncated)
 {
   meta_list_handle *h = static_cast<meta_list_handle *>(handle);
-  *truncated = false;
-  int ret;
   keys.clear();
+  if (max < 0) {
+    max = 1000; // no limit given
+  }
+  if (max == 0) {
+    /* A caller that has all it asked for may call once more with 0;
+     * whether there is more is then as the last call left it. */
+    *truncated = h->truncated;
+    return 0;
+  }
+  *truncated = false;
   if (h->section == "user") {
-    ret = get_user_db()->list_users(dpp, h->marker, max, keys, truncated);
+    int ret = get_user_db()->list_users(dpp, h->marker, max, keys, truncated);
     if (ret < 0) {
       return ret;
     }
-    if (keys.size() > 0) {
-      h->marker = *keys.rbegin();
-      if (std::cmp_equal(keys.size(),max)) {
-        *truncated = true;
-      }
-    }
   } else if (h->section == "bucket") {
-    if (h->dpos != -1) {
-      seekdir(h->dir, h->dpos);
-    }
-    struct dirent* entry;
-    while ((entry = readdir(h->dir)) != NULL) {
-      if (entry->d_type == DT_UNKNOWN) {
-        struct statx stx;
-
-        ret = statx(get_root_fd(), entry->d_name, AT_SYMLINK_NOFOLLOW, STATX_ALL, &stx);
-        if (ret < 0) {
-          ret = errno;
-          ldpp_dout(dpp, 0) << "ERROR: could not stat object " << entry->d_name << ": "
-	                    << cpp_strerror(ret) << dendl;
-          return -ret;
-        }
-        if (!S_ISDIR(stx.stx_mode)) {
-        /* Not a bucket, skip it */
-          continue;
-        }
-      } else if (entry->d_type != DT_DIR) {
-        continue;
-      }
-      if (entry->d_name[0] == '.') {
-        /* Skip dotfiles */
-        continue;
-     }
-      keys.push_back(entry->d_name);
-      if (std::cmp_equal(keys.size(),max)) {
-        h->dpos = telldir(h->dir);
+    for (auto it = h->buckets.upper_bound(h->marker); it != h->buckets.end(); ++it) {
+      if (std::cmp_equal(keys.size(), max)) {
         *truncated = true;
         break;
       }
+      keys.push_back(*it);
     }
   }
+  if (!keys.empty()) {
+    h->marker = keys.back();
+  }
+  h->truncated = *truncated;
   return 0;
+}
+
+std::string POSIXDriver::meta_get_marker(void* handle)
+{
+  return static_cast<meta_list_handle *>(handle)->marker;
 }
 
 void POSIXDriver::meta_list_keys_complete(void* handle)
 {
-  if (handle) {
-    meta_list_handle *h = static_cast<meta_list_handle *>(handle);
-    if (h->section == "bucket") {
-      closedir(h->dir);
-    }
-    delete h;
-  }
-  return;
+  delete static_cast<meta_list_handle *>(handle);
 }
 
 /* LMDB comparator for versioned bucket listing.
