@@ -171,7 +171,7 @@ function rollback_objects_test() {
     local name
     make_file $dir/data 64
     for name in three four many before1 before2 before3 before4 before5; do
-        rados -p $POOL put $name $dir/data || return 1
+        timeout 120 rados -p $POOL put $name $dir/data || return 1
         echo $name >> $dir/names
     done
     check_list $dir "before the overwrites" $dir/names \
