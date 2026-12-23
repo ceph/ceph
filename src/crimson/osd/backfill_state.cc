@@ -322,7 +322,10 @@ BackfillState::Enqueuing::update_on_peers(const hobject_t& check)
       } else {
 	replicaobj_v = versions.at(shard_id_t::NO_SHARD);
       }
-      if (peer_bi.objects.begin()->second != replicaobj_v) {
+      // Version 0 means that the object info could not be read. If neither
+      // side can read its own, the copies are not the same, but damaged.
+      if (peer_bi.objects.begin()->second != replicaobj_v ||
+	  replicaobj_v == eversion_t{}) {
 	std::ignore = backfill_state().progress_tracker->enqueue_push(
 	  primary_bi.begin);
 	auto &[v, peers] = backfills[primary_bi.begin];
