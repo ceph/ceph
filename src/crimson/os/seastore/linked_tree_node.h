@@ -343,6 +343,7 @@ public:
     return {viewable, find_pending_version(t, key, state)};
   }
 
+  // Returns null if the child isn't in memory
   template <typename ChildT>
   TCachedExtentRef<ChildT> get_child_sync(
     Transaction &t,
@@ -355,19 +356,17 @@ public:
     assert(key == down_cast().iter_idx(pos).get_key());
     auto child = children[pos];
     ceph_assert(!is_reserved_ptr(child));
-    if (is_valid_child_ptr(child)) {
-      auto ret = etvr.get_extent_viewable_by_trans_sync(
-        t, static_cast<ChildT*>(child));
-      return ret->template cast<ChildT>();
-    } else {
-      assert(me.is_pending());
+    if (!is_valid_child_ptr(child) && me.has_stable_source()) {
       auto &sparent = me.get_stable_for_key(key);
       auto spos = sparent.lower_bound(key).get_offset();
       child = sparent.children[spos];
-      auto ret = etvr.get_extent_viewable_by_trans_sync(
-        t, static_cast<ChildT*>(child));
-      return ret->template cast<ChildT>();
     }
+    if (!is_valid_child_ptr(child)) {
+      return TCachedExtentRef<ChildT>();
+    }
+    auto ret = etvr.get_extent_viewable_by_trans_sync(
+      t, static_cast<ChildT*>(child));
+    return ret->template cast<ChildT>();
   }
 
   template <typename ChildT>

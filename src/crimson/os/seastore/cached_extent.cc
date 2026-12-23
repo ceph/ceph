@@ -514,6 +514,7 @@ void ExtentCommitter::maybe_sync_copied_lba_key() {
         auto &shadow = *lextent.get_shadow();
         item.t->maybe_sync_copied_lba_key(
           lextent.get_laddr(),
+          lextent.get_length(),
           lextent.get_paddr(),
           shadow.get_paddr());
         break;
@@ -521,12 +522,14 @@ void ExtentCommitter::maybe_sync_copied_lba_key() {
     case transaction_type_t::DEMOTE:
       item.t->maybe_sync_copied_lba_key(
         lextent.get_laddr(),
+        lextent.get_length(),
         lextent.get_paddr(),
         P_ADDR_NULL);
       break;
     default:
       item.t->maybe_sync_copied_lba_key(
         lextent.get_laddr(),
+        lextent.get_length(),
         lextent.get_paddr(),
         std::nullopt);
       break;
