@@ -80,7 +80,7 @@ To ensure the merge occurs between PGs at the same logical time:
   and calls ``register_merge_source()``. A **merge target** runs
   ``merge_from()`` at the merge epoch, then continues advancing through
   the remaining epochs up to ``to`` (matching classic OSD behavior).
-  Normal completion at the end of ``start()`` activates the final map
+  Normal completion at the end of ``advance()`` activates the final map
   and commits ``rctx`` (also covering a completed merge target).
 * The target does not call ``merge_from()`` until sources frozen at the
   merge epoch have arrived on its rendezvous.
