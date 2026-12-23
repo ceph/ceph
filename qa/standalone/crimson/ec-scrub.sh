@@ -27,11 +27,16 @@ function run() {
 }
 
 POOL=ecpool
+# a test can have its own values of these: one OSD for each shard
 OSDS="0 1 2"
+EC_PROFILE="k=2 m=1"
+PG_NUM=1
+OSD_ARGS=
 
-# Three crimson OSDs on object store $2 and a k=2 m=1 pool with one PG. Sets
-# STORE, PG and ACTING. Shard n is on osd.${ACTING[n]}: shards 0 and 1 have
-# the data and shard 2 the parity. Only shard 1 can not be the primary.
+# Crimson OSDs $OSDS on object store $2 and an EC pool. Sets STORE and PGS,
+# and for the PG of the object obj PG and ACTING. Shard n is on
+# osd.${ACTING[n]}: shards 0 and 1 have the data and the others the parity.
+# Only shard 1 can not be the primary.
 function setup_cluster() {
     local dir=$1
     STORE=$2
@@ -46,21 +51,24 @@ function setup_cluster() {
     run_mgr $dir x || return 1
     local id
     for id in $OSDS; do
-        run_crimson_osd $dir $id "${store_args[@]}" \
+        run_crimson_osd $dir $id "${store_args[@]}" $OSD_ARGS \
             --crimson-reactor-backend=epoll --debug-osd=20 || return 1
     done
     # a plugin and technique for which a deep scrub can check the parity
     ceph osd erasure-code-profile set ecprofile \
-        plugin=isa technique=reed_sol_van k=2 m=1 \
+        plugin=isa technique=reed_sol_van $EC_PROFILE \
         crush-failure-domain=osd || return 1
-    create_pool $POOL 1 1 erasure ecprofile || return 1
+    create_pool $POOL $PG_NUM $PG_NUM erasure ecprofile || return 1
     ceph osd pool set $POOL allow_ec_overwrites true || return 1
     ceph osd pool set $POOL min_size 2 || return 1
     wait_for_clean || return 1
 
+    PGS=$(ceph --format json pg ls-by-pool $POOL | \
+        jq -r '.pg_stats[].pgid' | xargs)
+    [ $(wc -w <<< $PGS) = $PG_NUM ] || return 1
     PG=$(get_pg $POOL obj)
     ACTING=($(get_osds $POOL obj))
-    [ ${#ACTING[@]} = 3 ] || return 1
+    [ ${#ACTING[@]} = $(wc -w <<< $OSDS) ] || return 1
     [ ${ACTING[0]} = $(get_primary $POOL obj) ] || return 1
     save_command_lines $dir
     ceph osd set noout || return 1
@@ -127,6 +135,16 @@ function no_osd_crashed() {
         echo "an OSD crashed"
         return 1
     fi
+}
+
+# After mark_log <dir>, new_log_lines <dir> has what the primary logs from then
+# on. An earlier scrub logs the same lines.
+function mark_log() {
+    LOG_LINES=$(wc -l < $1/osd.${ACTING[0]}.log)
+}
+
+function new_log_lines() {
+    tail -n +$((LOG_LINES + 1)) $1/osd.${ACTING[0]}.log
 }
 
 function make_file() {
@@ -264,14 +282,18 @@ function scrub_during_writes_test() {
     local result=0
     local i
     for ((i = 0; i < 5; i++)); do
-        scrub_is_clean $dir pg_scrub || result=1
-        scrub_is_clean $dir pg_deep_scrub || result=1
+        for PG in $PGS; do
+            scrub_is_clean $dir pg_scrub || result=1
+            scrub_is_clean $dir pg_deep_scrub || result=1
+        done
     done
     touch $dir/stop
     for i in ${writers[@]}; do
         wait $i || result=1
     done
-    scrub_is_clean $dir pg_deep_scrub || result=1
+    for PG in $PGS; do
+        scrub_is_clean $dir pg_deep_scrub || result=1
+    done
     no_osd_crashed $dir || result=1
     return $result
 }
@@ -284,11 +306,18 @@ function TEST_scrub_during_writes_seastore() {
     scrub_during_writes_test $1 seastore
 }
 
+# With several PGs, some are not on the reactor that gets the messages.
+function TEST_scrub_during_writes_two_reactors() {
+    local OSD_ARGS=--crimson_cpu_num=2
+    local PG_NUM=4
+    scrub_during_writes_test $1 seastore
+}
+
 # The number in the name of these objects is the damaged shard.
-LOST="lost0 lost1 lost2"        # the shard is gone
-NOINFO="noinfo1 noinfo2"        # it has no object info
-STALE="stale1 stale2"           # it has the object info of an earlier write
-BAD="bad0 bad1 bad2"            # it has the wrong data
+LOST="lost0 lost1 lost2"         # the shard is gone
+NOINFO="noinfo0 noinfo1 noinfo2" # it has no object info
+STALE="stale1 stale2"            # it has the object info of an earlier write
+BAD="bad0 bad1 bad2"             # it has the wrong data
 
 function save_info() {
     local dir=$1
@@ -307,20 +336,23 @@ function damage() {
     dd if=/dev/urandom of=$dir/bytes.$shard bs=16 count=1 seek=10 \
         conv=notrunc 2>/dev/null || return 1
     store_tool $dir $shard bad$shard set-bytes $dir/bytes.$shard || return 1
-    # not on the primary: it leaves a copy of its own without info alone
-    [ $shard = 0 ] && return 0
     store_tool $dir $shard noinfo$shard rm-attr _ || return 1
+    [ $shard = 0 ] && return 0
     store_tool $dir $shard stale$shard set-attr _ $dir/info.$shard || return 1
 }
 
-# expect_shard_error <dir> <object> <shard> <error>
-function expect_shard_error() {
+# expect_shard_errors <dir> <object> [<shard> <error>]...
+function expect_shard_errors() {
+    local dir=$1
+    local name=$2
+    shift 2
     local found=$(jq -r ".inconsistents[]
-        | select(.object.name == \"$2\") | .shards[]
+        | select(.object.name == \"$name\") | .shards[]
         | select(.errors | length > 0)
-        | \"\(.shard) \(.errors | join(\",\"))\"" $1/inconsistent | xargs)
-    if [ "$found" != "$3 $4" ]; then
-        echo "WRONG $2: shard errors are '$found', not '$3 $4'"
+        | \"\(.shard) \(.errors | join(\",\"))\"" $dir/inconsistent | \
+        sort -n | xargs)
+    if [ "$found" != "$*" ]; then
+        echo "WRONG $name: shard errors are '$found', not '$*'"
         return 1
     fi
 }
@@ -347,23 +379,55 @@ function expect_objects() {
     fi
 }
 
-# what a scrub finds without reading the data
+# What a scrub finds without reading the data. Needs mark_log before the scrub.
 function expect_shallow_errors() {
     local dir=$1
     local result=0
     local shard
     for shard in 0 1 2; do
-        expect_shard_error $dir lost$shard $shard missing || result=1
+        expect_shard_errors $dir lost$shard $shard missing || result=1
+        expect_shard_errors $dir noinfo$shard $shard info_missing || result=1
     done
     for shard in 1 2; do
-        expect_shard_error $dir noinfo$shard $shard info_missing || result=1
         expect_object_error $dir stale$shard object_info_inconsistency || result=1
         # the errors of the object do not say which shard it is
-        if ! grep -q "shard ${ACTING[$shard]}($shard) soid .*stale$shard.*object info inconsistent" \
-                $dir/osd.${ACTING[0]}.log; then
+        if ! new_log_lines $dir | grep \
+                "shard ${ACTING[$shard]}($shard) soid .*stale$shard.*object info inconsistent"; then
             echo "WRONG stale$shard: the log does not name the shard"
             result=1
         fi
+    done
+    return $result
+}
+
+# read_without_each_shard <dir> <object>...
+#
+# Read the objects with each OSD down in turn, so that every shard is used.
+# Their data is in $dir/<object>.
+function read_without_each_shard() {
+    local dir=$1
+    shift
+    local result=0
+    local shard
+    for shard in ${!ACTING[@]}; do
+        echo "without shard $shard"
+        stop_osd $dir ${ACTING[$shard]} || return 1
+        wait_for_peered || return 1
+        local name
+        for name in "$@"; do
+            rm -f $dir/out
+            if ! timeout 60 rados -p $POOL get $name $dir/out ||
+                    ! cmp $dir/$name $dir/out; then
+                echo "WRONG $name: not the data that was written"
+                result=1
+            fi
+            if [ "$(timeout 60 rados -p $POOL getxattr $name colour)" != green ]; then
+                echo "WRONG $name: the xattr is lost"
+                result=1
+            fi
+        done
+        start_osd ${ACTING[$shard]} || return 1
+        wait_for_clean || return 1
     done
     return $result
 }
@@ -395,10 +459,12 @@ function damage_test() {
     done
 
     local result=0
+    mark_log $dir
     pg_scrub $PG || return 1
     expect_objects $dir $LOST $NOINFO $STALE || result=1
     expect_shallow_errors $dir || result=1
 
+    mark_log $dir
     pg_deep_scrub $PG || return 1
     expect_objects $dir $LOST $NOINFO $STALE $BAD || result=1
     expect_shallow_errors $dir || result=1
@@ -425,26 +491,7 @@ function damage_test() {
     done
     scrub_is_clean $dir pg_deep_scrub || result=1
 
-    # read every repaired shard
-    for shard in 0 1 2; do
-        echo "without shard $shard"
-        stop_osd $dir ${ACTING[$shard]} || return 1
-        wait_for_peered || return 1
-        for name in $LOST $NOINFO $STALE $BAD good; do
-            rm -f $dir/out
-            if ! timeout 60 rados -p $POOL get $name $dir/out ||
-                    ! cmp $dir/$name $dir/out; then
-                echo "WRONG $name: not the data that was written"
-                result=1
-            fi
-            if [ "$(timeout 60 rados -p $POOL getxattr $name colour)" != green ]; then
-                echo "WRONG $name: the xattr is lost"
-                result=1
-            fi
-        done
-        start_osd ${ACTING[$shard]} || return 1
-        wait_for_clean || return 1
-    done
+    read_without_each_shard $dir $LOST $NOINFO $STALE $BAD good || result=1
     no_osd_crashed $dir || result=1
     return $result
 }
@@ -455,6 +502,250 @@ function TEST_damage_bluestore() {
 
 function TEST_damage_seastore() {
     damage_test $1 seastore
+}
+
+# damage_named <dir> <shard>
+#
+# Damage this shard of the objects $DAMAGED as their names say. These are made
+# of parts such as lost3, joined by _: how it is damaged, and which shard.
+function damage_named() {
+    local dir=$1
+    local shard=$2
+    local name part
+    for name in $DAMAGED; do
+        for part in ${name//_/ }; do
+            case $part in
+                lost$shard)
+                    store_tool $dir $shard $name remove || return 1
+                    ;;
+                noinfo$shard)
+                    store_tool $dir $shard $name rm-attr _ || return 1
+                    ;;
+                badinfo$shard)
+                    # not the encoding of an object info
+                    echo garbage > $dir/garbage
+                    store_tool $dir $shard $name set-attr _ $dir/garbage || return 1
+                    ;;
+                noattr$shard)
+                    store_tool $dir $shard $name rm-attr _colour || return 1
+                    ;;
+                bad$shard)
+                    store_tool $dir $shard $name get-bytes $dir/$name.good || return 1
+                    [ -s $dir/$name.good ] || return 1
+                    cp $dir/$name.good $dir/$name.bad || return 1
+                    dd if=/dev/urandom of=$dir/$name.bad bs=16 count=1 seek=10 \
+                        conv=notrunc 2>/dev/null || return 1
+                    store_tool $dir $shard $name set-bytes $dir/$name.bad || return 1
+                    ;;
+            esac
+        done
+    done
+}
+
+# undo what damage_named did to the data
+function restore_bad() {
+    local dir=$1
+    local shard=$2
+    local name
+    for name in $DAMAGED; do
+        case _${name}_ in
+            *_bad${shard}_*)
+                store_tool $dir $shard $name set-bytes $dir/$name.good || return 1
+                ;;
+        esac
+    done
+}
+
+function expect_named_errors() {
+    local dir=$1
+    local result=0
+    local name part
+    for name in $DAMAGED; do
+        local -a expected=()
+        for part in ${name//_/ }; do
+            case $part in
+                lost?) expected+=(${part: -1} missing) ;;
+                noinfo?) expected+=(${part: -1} info_missing) ;;
+                badinfo?) expected+=(${part: -1} info_corrupted) ;;
+            esac
+        done
+        expect_shard_errors $dir $name "${expected[@]}" || result=1
+    done
+    return $result
+}
+
+# repair_test <dir> <object store> <object>...
+#
+# Damage the objects $DAMAGED and repair the PG. The repair must leave the
+# given objects alone, and rebuild the others.
+function repair_test() {
+    local dir=$1
+    setup_cluster $dir $2 || return 1
+    shift 2
+
+    local name
+    for name in $DAMAGED good; do
+        make_file $dir/$name 64
+        rados -p $POOL put $name $dir/$name || return 1
+        rados -p $POOL setxattr $name colour green || return 1
+    done
+    scrub_is_clean $dir pg_deep_scrub || return 1
+    local shard
+    for shard in ${!ACTING[@]}; do
+        with_shard_stopped $dir $shard damage_named || return 1
+    done
+
+    local result=0
+    pg_deep_scrub $PG || return 1
+    expect_objects $dir $DAMAGED || result=1
+    expect_named_errors $dir || result=1
+
+    mark_log $dir
+    repair $PG || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        expect_objects $dir "$@" > /dev/null && break
+        sleep 5
+    done
+    no_osd_crashed $dir || return 1
+    wait_for_clean || return 1
+    # also if the repair had nothing to do
+    pg_deep_scrub $PG || return 1
+    expect_objects $dir "$@" || result=1
+    for name in "$@"; do
+        if ! new_log_lines $dir | grep ":$name:head : can not repair"; then
+            echo "WRONG $name: the log does not say that it can not be repaired"
+            result=1
+        fi
+    done
+
+    local -a repaired=(good)
+    for name in $DAMAGED; do
+        [[ " $* " == *" $name "* ]] || repaired+=($name)
+    done
+    read_without_each_shard $dir "${repaired[@]}" || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+# The primary can not load its own shard, but must rebuild it and another one.
+# With one shard left of the two that are needed, or with wrong data in a shard
+# that is not known to be bad, nothing can be repaired.
+function two_shards_test() {
+    local OSDS="0 1 2 3"
+    local EC_PROFILE="k=2 m=2"
+    local DAMAGED="noinfo0_lost1 noinfo0_lost3 badinfo0_lost3 lost0_noinfo2"
+    DAMAGED+=" noinfo0_lost1_lost3 bad1_lost3"
+    repair_test $1 $2 noinfo0_lost1_lost3 bad1_lost3
+}
+
+function TEST_two_shards_bluestore() {
+    two_shards_test $1 bluestore
+}
+
+function TEST_two_shards_seastore() {
+    two_shards_test $1 seastore
+}
+
+# Shard 2 lacks an xattr and shard 1 has the wrong data, which only the parity
+# in shard 2 shows. Rebuilding shard 2 would hide that and lose the data.
+function hidden_damage_test() {
+    local dir=$1
+    local DAMAGED=bad1_noattr2
+    repair_test $dir $2 $DAMAGED || return 1
+
+    # with the right data in shard 1, shard 2 can be repaired
+    with_shard_stopped $dir 1 restore_bad || return 1
+    repair $PG || return 1
+    local i
+    for ((i = 0; i < 60; i++)); do
+        expect_objects $dir > /dev/null && break
+        sleep 5
+    done
+    scrub_is_clean $dir pg_deep_scrub || return 1
+    read_without_each_shard $dir $DAMAGED good || return 1
+    no_osd_crashed $dir || return 1
+}
+
+function TEST_hidden_damage_bluestore() {
+    hidden_damage_test $1 bluestore
+}
+
+function TEST_hidden_damage_seastore() {
+    hidden_damage_test $1 seastore
+}
+
+# Generations of rollback objects are versions of the PG: the first is that of
+# a write long ago, the second that of a write still to come.
+OLD_GENERATION=2
+NEW_GENERATION=1000000
+
+function plant_rollback_objects() {
+    local dir=$1
+    local shard=$2
+    local object=$(store_tool $dir $shard --op list obj | grep '"oid"')
+    [ $(wc -l <<< "$object") = 1 ] || return 1
+    local generation
+    for generation in $OLD_GENERATION $NEW_GENERATION; do
+        store_tool $dir $shard \
+            "$(jq -c ".[1].generation = $generation" <<< "$object")" \
+            set-bytes $dir/data.4 || return 1
+    done
+    expect_generations $dir $shard $OLD_GENERATION $NEW_GENERATION
+}
+
+# expect_generations <dir> <shard> <generation>...
+#
+# Expect the object obj and these rollback objects of it.
+function expect_generations() {
+    local dir=$1
+    local shard=$2
+    shift 2
+    local found=$(store_tool $dir $shard --op list obj | grep '"oid"' | \
+        jq -r '.[1].generation // 0' | sort -n | xargs)
+    if [ "$found" != "0 $*" ]; then
+        echo "WRONG shard $shard: the generations are '$found', not '0 $*'"
+        return 1
+    fi
+}
+
+function only_new_generation() {
+    expect_generations $1 $2 $NEW_GENERATION
+}
+
+# A scrub removes the rollback objects that no write needs any more, from all
+# shards.
+function old_rollback_objects_test() {
+    local dir=$1
+    setup_cluster $dir $2 || return 1
+    make_file $dir/data.4 4
+    local name
+    for name in 0 1 2 3 4 5 6 7 obj; do
+        rados -p $POOL put $name $dir/data.4 || return 1
+    done
+    local shard
+    for shard in 0 1 2; do
+        with_shard_stopped $dir $shard plant_rollback_objects || return 1
+    done
+    # so that every shard has seen a write commit since it started
+    rados -p $POOL put last $dir/data.4 || return 1
+    sleep 5
+
+    scrub_is_clean $dir pg_scrub || return 1
+    local result=0
+    for shard in 0 1 2; do
+        with_shard_stopped $dir $shard only_new_generation || result=1
+    done
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_old_rollback_objects_bluestore() {
+    old_rollback_objects_test $1 bluestore
+}
+
+function TEST_old_rollback_objects_seastore() {
+    old_rollback_objects_test $1 seastore
 }
 
 # A scrub of a PG that is not clean can not run, and the operator is told.
