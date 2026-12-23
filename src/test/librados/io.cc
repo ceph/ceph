@@ -183,6 +183,48 @@ TEST_P(LibRadosIo, TruncTest) {
   ASSERT_EQ(0, memcmp(buf, buf2, sizeof(buf)/2));
 }
 
+// No write may make an object larger than the maximum size, which depends on
+// the configuration and on the object store.
+TEST_P(LibRadosIo, MaxObjectSize) {
+  char buf[512];
+  memset(buf, 0xcc, sizeof(buf));
+  const uint64_t too_big = 1ULL << 40;
+  ASSERT_EQ(-EFBIG, rados_write(ioctx, "foo", buf, sizeof(buf), too_big));
+  ASSERT_EQ(-EFBIG, rados_writesame(ioctx, "foo", buf, sizeof(buf),
+				    sizeof(buf), too_big));
+  uint64_t size;
+  time_t mtime;
+  ASSERT_EQ(-ENOENT, rados_stat(ioctx, "foo", &size, &mtime));
+
+  // find the largest size that a truncate accepts: one less than the maximum
+  ASSERT_EQ(0, rados_write_full(ioctx, "foo", buf, sizeof(buf)));
+  uint64_t accepted = sizeof(buf);
+  uint64_t refused = too_big;
+  while (refused - accepted > 1) {
+    const uint64_t mid = accepted + (refused - accepted) / 2;
+    int r = rados_trunc(ioctx, "foo", mid);
+    if (r == 0) {
+      accepted = mid;
+    } else {
+      ASSERT_EQ(-EFBIG, r);
+      refused = mid;
+    }
+  }
+  const uint64_t max = accepted + 1;
+  ASSERT_EQ(0, rados_trunc(ioctx, "foo", max - 1));
+
+  ASSERT_EQ(-EFBIG, rados_append(ioctx, "foo", buf, 2));
+  ASSERT_EQ(-EFBIG, rados_writesame(ioctx, "foo", buf, sizeof(buf),
+				    sizeof(buf) * 2, max - sizeof(buf)));
+  ASSERT_EQ(0, rados_stat(ioctx, "foo", &size, &mtime));
+  ASSERT_EQ(max - 1, size);
+
+  ASSERT_EQ(0, rados_append(ioctx, "foo", buf, 1));
+  ASSERT_EQ(-EFBIG, rados_append(ioctx, "foo", buf, 1));
+  ASSERT_EQ(0, rados_stat(ioctx, "foo", &size, &mtime));
+  ASSERT_EQ(max, size);
+}
+
 TEST_P(LibRadosIo, RemoveTest) {
   char buf[128];
   char buf2[sizeof(buf)];

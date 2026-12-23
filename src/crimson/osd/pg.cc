@@ -2087,6 +2087,7 @@ PG::submit_executer_fut PG::submit_executer(
 
 PG::interruptible_future<MURef<MOSDOpReply>> PG::do_pg_ops(Ref<MOSDOp> m)
 {
+  LOG_PREFIX(PG::do_pg_ops);
   if (__builtin_expect(stopping, false)) {
     throw crimson::common::system_shutdown_exception();
   }
@@ -2107,6 +2108,18 @@ PG::interruptible_future<MURef<MOSDOpReply>> PG::do_pg_ops(Ref<MOSDOp> m)
   }).handle_exception_type_interruptible([=, this](const crimson::osd::error& e) {
     auto reply = crimson::make_message<MOSDOpReply>(
       m.get(), -e.code().value(), get_osdmap_epoch(), 0, false);
+    reply->set_enoent_reply_versions(peering_state.get_info().last_update,
+				     peering_state.get_info().last_user_version);
+    return seastar::make_ready_future<MURef<MOSDOpReply>>(std::move(reply));
+  }).handle_exception_interruptible([FNAME, m, this](std::exception_ptr eptr) {
+    if (IOInterruptCondition::is_interruption(eptr)) {
+      return seastar::make_exception_future<MURef<MOSDOpReply>>(
+	std::move(eptr));
+    }
+    // No op should throw this. If one does, answer: the client has no timeout.
+    ERRORDPP("failed to execute {}: {}", *this, *m, eptr);
+    auto reply = crimson::make_message<MOSDOpReply>(
+      m.get(), -EIO, get_osdmap_epoch(), 0, false);
     reply->set_enoent_reply_versions(peering_state.get_info().last_update,
 				     peering_state.get_info().last_user_version);
     return seastar::make_ready_future<MURef<MOSDOpReply>>(std::move(reply));

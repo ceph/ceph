@@ -433,14 +433,6 @@ PGBackend::checksum(const ObjectState& os, OSDOp& osd_op)
 {
   // sanity tests and normalize the argments
   auto& checksum = osd_op.op.checksum;
-  if (checksum.offset == 0 && checksum.length == 0) {
-    // zeroed offset+length implies checksum whole object
-    checksum.length = os.oi.size;
-  } else if (checksum.offset >= os.oi.size) {
-    // read size was trimmed to zero, do nothing,
-    // see PGBackend::read()
-    return checksum_errorator::now();
-  }
   if (checksum.chunk_size > 0) {
     if (checksum.length == 0) {
       logger().warn("{}: length required when chunk size provided", __func__);
@@ -450,7 +442,24 @@ PGBackend::checksum(const ObjectState& os, OSDOp& osd_op)
       logger().warn("{}: length not aligned to chunk size", __func__);
       return crimson::ct_error::invarg::make();
     }
-  } else {
+  }
+  if (checksum.offset == 0 && checksum.length == 0) {
+    // zeroed offset+length implies checksum whole object
+    checksum.length = os.oi.size;
+  } else if (checksum.offset >= os.oi.size) {
+    // read size was trimmed to zero, do nothing,
+    // see PGBackend::read()
+    return checksum_errorator::now();
+  } else if (checksum.length > os.oi.size - checksum.offset) {
+    // the part of the range that is in the object, as for a read
+    checksum.length = os.oi.size - checksum.offset;
+    if (checksum.chunk_size > 0 &&
+        checksum.length % checksum.chunk_size != 0) {
+      logger().warn("{}: trimmed length not aligned to chunk size", __func__);
+      return crimson::ct_error::invarg::make();
+    }
+  }
+  if (checksum.chunk_size == 0) {
     checksum.chunk_size = checksum.length;
   }
   if (checksum.length == 0) {
@@ -563,6 +572,9 @@ PGBackend::write_iertr::future<> PGBackend::_writefull(
   object_stat_sum_t& delta_stats,
   unsigned flags)
 {
+  if (!is_offset_and_length_valid(0, bl.length())) {
+    return crimson::ct_error::file_too_large::make();
+  }
   const bool existing = maybe_create_new_object(os, txn, delta_stats);
   if (existing && is_erasure()) {
     txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, 0);
@@ -830,7 +842,7 @@ PGBackend::write_iertr::future<> PGBackend::write(
   return seastar::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::write_same(
+PGBackend::write_iertr::future<> PGBackend::write_same(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
@@ -845,7 +857,11 @@ PGBackend::interruptible_future<> PGBackend::write_same(
   if (op.writesame.data_length == 0 ||
       len % op.writesame.data_length != 0 ||
       op.writesame.data_length != osd_op.indata.length()) {
-    throw crimson::osd::invalid_argument();
+    return crimson::ct_error::invarg::make();
+  }
+  // before the data is repeated: len comes from the client and can be huge
+  if (!is_offset_and_length_valid(op.writesame.offset, len)) {
+    return crimson::ct_error::file_too_large::make();
   }
   ceph::bufferlist repeated_indata;
   for (uint64_t size = 0; size < len; size += op.writesame.data_length) {
@@ -890,9 +906,6 @@ PGBackend::write_iertr::future<> PGBackend::writefull(
   const ceph_osd_op& op = osd_op.op;
   if (op.extent.length != osd_op.indata.length()) {
     return crimson::ct_error::invarg::make();
-  }
-  if (!is_offset_and_length_valid(op.extent.offset, op.extent.length)) {
-    return crimson::ct_error::file_too_large::make();
   }
 
   return _writefull(
@@ -1045,6 +1058,9 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
   const ceph_osd_op& op = osd_op.op;
   if (op.extent.length != osd_op.indata.length()) {
     return crimson::ct_error::invarg::make();
+  }
+  if (!is_offset_and_length_valid(os.oi.size, op.extent.length)) {
+    return crimson::ct_error::file_too_large::make();
   }
   maybe_create_new_object(os, txn, delta_stats);
   if (op.extent.length) {
@@ -1643,7 +1659,7 @@ PGBackend::omap_get_header(
   }
 }
 
-PGBackend::ll_read_ierrorator::future<>
+PGBackend::omap_read_ierrorator::future<>
 PGBackend::omap_get_keys(
   const ObjectState& os,
   OSDOp& osd_op,
@@ -1654,13 +1670,19 @@ PGBackend::omap_get_keys(
     co_await ll_read_ierrorator::future<>(crimson::ct_error::enoent::make());
   }
   std::string start_after;
-  uint64_t max_return;
+  uint64_t max_return = 0;
+  bool decoded = false;
   try {
     auto p = osd_op.indata.cbegin();
     decode(start_after, p);
     decode(max_return, p);
+    decoded = true;
   } catch (buffer::error&) {
-    throw crimson::osd::invalid_argument{};
+    // there can be no co_await here
+  }
+  if (!decoded) {
+    co_await omap_read_ierrorator::future<>(
+      crimson::ct_error::invarg::make());
   }
   uint64_t max_omap_entries = local_conf()->osd_max_omap_entries_per_request;
   max_return =
@@ -1948,7 +1970,7 @@ PGBackend::omap_cmp(
     return crimson::ct_error::ecanceled::make();
   }
 }
-PGBackend::ll_read_ierrorator::future<>
+PGBackend::omap_read_ierrorator::future<>
 PGBackend::omap_get_vals(
   const ObjectState& os,
   OSDOp& osd_op,
@@ -1959,15 +1981,21 @@ PGBackend::omap_get_vals(
     co_await ll_read_ierrorator::future<>(crimson::ct_error::enoent::make());
   }
   std::string start_after;
-  uint64_t max_return;
+  uint64_t max_return = 0;
   std::string filter_prefix;
+  bool decoded = false;
   try {
     auto p = osd_op.indata.cbegin();
     decode(start_after, p);
     decode(max_return, p);
     decode(filter_prefix, p);
+    decoded = true;
   } catch (buffer::error&) {
-    throw crimson::osd::invalid_argument{};
+    // there can be no co_await here
+  }
+  if (!decoded) {
+    co_await omap_read_ierrorator::future<>(
+      crimson::ct_error::invarg::make());
   }
 
   uint64_t max_omap_entries = local_conf()->osd_max_omap_entries_per_request;
@@ -2021,7 +2049,7 @@ PGBackend::omap_get_vals(
   );
 }
 
-PGBackend::ll_read_ierrorator::future<>
+PGBackend::omap_read_ierrorator::future<>
 PGBackend::omap_get_vals_by_keys(
   const ObjectState& os,
   OSDOp& osd_op,
@@ -2032,7 +2060,7 @@ PGBackend::omap_get_vals_by_keys(
     auto p = osd_op.indata.cbegin();
     decode(keys_to_get, p);
   } catch (buffer::error&) {
-    throw crimson::osd::invalid_argument();
+    return crimson::ct_error::invarg::make();
   }
   delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
   delta_stats.num_rd++;
@@ -2110,7 +2138,7 @@ PGBackend::omap_set_vals(
       max_kv_len = std::max<uint64_t>(max_kv_len, uint64_t(klen) + vlen);
     }
   } catch (buffer::error&) {
-    throw crimson::osd::invalid_argument{};
+    return crimson::ct_error::invarg::make();
   }
 
   return interruptor::make_interruptible(
@@ -2180,7 +2208,7 @@ PGBackend::omap_set_header(
   });
 }
 
-PGBackend::interruptible_future<> PGBackend::omap_remove_range(
+PGBackend::omap_rm_iertr::future<> PGBackend::omap_remove_range(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
@@ -2192,15 +2220,15 @@ PGBackend::interruptible_future<> PGBackend::omap_remove_range(
     decode(key_begin, p);
     decode(key_end, p);
   } catch (buffer::error& e) {
-    throw crimson::osd::invalid_argument{};
+    return crimson::ct_error::invarg::make();
   }
   txn.omap_rmkeyrange(coll->get_cid(), ghobject_t{os.oi.soid}, key_begin, key_end);
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
-  return seastar::now();
+  return omap_rm_iertr::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::omap_remove_key(
+PGBackend::omap_rm_iertr::future<> PGBackend::omap_remove_key(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
@@ -2212,13 +2240,13 @@ PGBackend::interruptible_future<> PGBackend::omap_remove_key(
     auto p = osd_op.indata.cbegin();
     decode_str_set_to_bl(p, &to_rm_bl);
   } catch (buffer::error& e) {
-    throw crimson::osd::invalid_argument{};
+    return crimson::ct_error::invarg::make();
   }
   txn.omap_rmkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_rm_bl);
   osd_op_params.clean_regions.mark_omap_dirty();
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
-  return seastar::now();
+  return omap_rm_iertr::now();
 }
 
 PGBackend::omap_clear_iertr::future<>

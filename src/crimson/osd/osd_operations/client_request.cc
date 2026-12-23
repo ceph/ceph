@@ -9,6 +9,7 @@
 #include "crimson/common/coroutine.h"
 #include "crimson/common/exception.h"
 #include "crimson/common/log.h"
+#include "crimson/osd/exceptions.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/osd.h"
 #include "common/Formatter.h"
@@ -774,15 +775,31 @@ ClientRequest::do_process(
     osd_op.outdata.clear();
   }
   OpsExecuter ox(pg, obc, op_info, *m, get_remote_connection(), snapc);
-  auto ret = co_await pg->run_executer(
-    ox, obc, op_info, m->ops
-  ).si_then([]() -> std::optional<std::error_code> {
-    return std::nullopt;
-  }).handle_error_interruptible(crimson::ct_error::all_same_way(
-    [](auto e) -> std::optional<std::error_code> {
-      return e;
-    })
-  );
+  std::optional<std::error_code> ret;
+  try {
+    ret = co_await pg->run_executer(
+      ox, obc, op_info, m->ops
+    ).si_then([]() -> std::optional<std::error_code> {
+      return std::nullopt;
+    }).handle_error_interruptible(crimson::ct_error::all_same_way(
+      [](auto e) -> std::optional<std::error_code> {
+	return e;
+      })
+    );
+  } catch (const crimson::common::interruption&) {
+    throw;
+  } catch (const crimson::osd::error& e) {
+    ret = e.code();
+  } catch (const ceph::buffer::error& e) {
+    ERRORDPP("{}.{}: cannot decode an op: {}",
+	     *pg, *this, this_instance_id, e.what());
+    ret = std::make_error_code(std::errc::invalid_argument);
+  } catch (const std::exception& e) {
+    // No op should throw. If one does, answer: the client has no timeout.
+    ERRORDPP("{}.{}: failed to execute: {}",
+	     *pg, *this, this_instance_id, e.what());
+    ret = std::make_error_code(std::errc::io_error);
+  }
 
   if (overtaken_by_write(*pg, read_version)) {
     DEBUGDPP("{}.{}: write during the read, bouncing to primary",

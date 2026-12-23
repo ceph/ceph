@@ -6,6 +6,14 @@
 #include "include/rados/librados.hpp"
 #include "test/librados/test_shared.h"
 
+/// IoCtx::write_full() takes the data out of its buffer list. This leaves the
+/// list of the caller as it is.
+inline int write_full_copy(librados::IoCtx &ioctx, const std::string &oid,
+                           librados::bufferlist bl)
+{
+  return ioctx.write_full(oid, bl);
+}
+
 std::string create_one_pool_pp(const std::string &pool_name,
 			    librados::Rados &cluster);
 std::string create_one_pool_pp(const std::string &pool_name,

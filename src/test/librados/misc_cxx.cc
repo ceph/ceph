@@ -1015,6 +1015,37 @@ TYPED_TEST(LibRadosChecksum, Chunked) {
   }
 }
 
+// Of a range that passes the end of the object, the part in the object counts.
+TYPED_TEST(LibRadosChecksum, PastEnd) {
+  typename TestFixture::init_value_t init_value = -1;
+  bufferlist init_value_bl;
+  encode(init_value, init_value_bl);
+  const uint64_t size = this->content_bl.length();
+
+  auto checksum = [&](uint64_t off, uint64_t len, uint32_t chunk_size,
+		      bufferlist *out) {
+    ObjectReadOperation op;
+    op.checksum(TestFixture::type, init_value_bl, off, len, chunk_size, out,
+		nullptr);
+    return this->ioctx.operate("foo", &op, nullptr);
+  };
+
+  // one checksum, and one for each chunk
+  for (uint32_t chunk_size : {0, 1024}) {
+    bufferlist expected, got;
+    ASSERT_EQ(0, checksum(1024, size - 1024, chunk_size, &expected));
+    EXPECT_EQ(0, checksum(1024, 2 * size, chunk_size, &got));
+    EXPECT_TRUE(expected.contents_equal(got)) << "chunk size " << chunk_size;
+  }
+  // the part in the object is no multiple of the chunk size
+  bufferlist unaligned;
+  EXPECT_EQ(-EINVAL, checksum(0, 6000, 3000, &unaligned));
+  // nothing of the range is in the object
+  bufferlist none;
+  EXPECT_EQ(0, checksum(size, 1024, 1024, &none));
+  EXPECT_EQ(0u, none.length());
+}
+
 TEST_P(LibRadosMiscPP, CmpExtPP) {
   bufferlist cmp_bl, bad_cmp_bl, write_bl;
   char stored_str[] = "1234567891";
@@ -1356,6 +1387,35 @@ TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   ObjectReadOperation read2;
   read2.cmpext(2097152, bl3, nullptr);
   ASSERT_EQ(0, ioctx.operate("foo", &read2, nullptr));
+}
+
+// An op that the OSD cannot execute gets an error, and not no answer at all.
+TEST_P(LibRadosMiscECPP, MapExtNotSupported) {
+  bufferlist bl;
+  bl.append("ceph");
+  ASSERT_EQ(0, write_full_copy(ioctx, "foo", bl));
+  std::map<uint64_t, uint64_t> extents;
+  ASSERT_EQ(-EOPNOTSUPP, ioctx.mapext("foo", 0, bl.length(), extents));
+}
+
+TEST_P(LibRadosMiscPP, WriteSameLengthNotMultiple) {
+  bufferlist bl;
+  bl.append("ceph");
+  ObjectWriteOperation op;
+  op.writesame(0, 6, bl);
+  ASSERT_EQ(-EINVAL, ioctx.operate("foo", &op));
+  ASSERT_EQ(-ENOENT, ioctx.stat("foo", nullptr, nullptr));
+}
+
+// The same for an op on a PG. The crimson OSD has no hit sets.
+TEST_P(LibRadosMiscPP, HitSetListWithoutHitSets) {
+  std::list<std::pair<time_t, time_t>> ls;
+  AioCompletion *c = cluster.aio_create_completion();
+  ASSERT_EQ(0, ioctx.hit_set_list(123, c, &ls));
+  c->wait_for_complete();
+  EXPECT_EQ(is_crimson_cluster() ? -EOPNOTSUPP : 0, c->get_return_value());
+  EXPECT_TRUE(ls.empty());
+  c->release();
 }
 
 TEST_P(LibRadosMiscPP, MinCompatOSD) {
