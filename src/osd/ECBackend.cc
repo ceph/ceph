@@ -77,11 +77,7 @@ ECBackend::ECBackend(
   ECExtentCache::LRU &ec_extent_cache_lru)
   : ECCommon(*pg->get_dpp()),
     parent(pg), cct(cct), switcher(s),
-#ifdef WITH_CRIMSON
-    read_pipeline(cct, ec_impl, this->sinfo, get_parent()->get_eclistener(), *this),
-#else
-    read_pipeline(cct, ec_impl, this->sinfo, get_parent()->get_eclistener()),
-#endif
+    read_pipeline(cct, ec_impl, this->sinfo, get_parent()->get_eclistener(), this),
     rmw_pipeline(cct, ec_impl, this->sinfo, get_parent()->get_eclistener(),
                  *this, ec_extent_cache_lru),
     recovery_backend(cct, switcher->coll, ec_impl, this->sinfo, read_pipeline,
@@ -729,9 +725,16 @@ void ECBackend::handle_sub_read_n_reply(
   ECSubRead &op,
   const ZTracer::Trace &trace)
 {
-  ECSubReadReply reply;
-  handle_sub_read(from, op, &reply, trace);
-  handle_sub_read_reply(from, reply, trace);
+  MOSDECSubOpReadReply *reply = new MOSDECSubOpReadReply;
+  reply->pgid = get_parent()->primary_spg_t();
+  reply->map_epoch = switcher->get_osdmap_epoch();
+  reply->min_epoch = get_parent()->get_interval_start_epoch();
+  handle_sub_read(from, op, &(reply->op), trace);
+  reply->trace = trace;
+  // A message to itself: the caller may be in the middle of starting the read,
+  // or the extent cache in a loop over its ops.
+  get_parent()->send_message_osd_cluster(
+    from.osd, reply, switcher->get_osdmap_epoch());
 }
 
 void ECBackend::handle_sub_write_reply(

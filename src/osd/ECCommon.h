@@ -141,13 +141,13 @@ struct ECCommon {
       const ZTracer::Trace &trace,
       ECListener &eclistener) = 0;
 
-#ifdef WITH_CRIMSON
+  // Reads the primary's own shard, in order with its sub-writes. The reply must
+  // come later, not from inside this call.
   virtual void handle_sub_read_n_reply(
     pg_shard_t from,
     ECSubRead &op,
     const ZTracer::Trace &trace
     ) = 0;
-#endif
 
   virtual void objects_read_and_reconstruct(
       const std::map<hobject_t, std::list<ec_align_t>> &reads,
@@ -185,6 +185,11 @@ struct ECCommon {
     std::string omap_read_from;
     uint64_t omap_max_bytes = 0;
     uint64_t object_size;
+    // Other writes of the object can go to the shards while this read runs.
+    // Only so for the read of a partial write: every other read has a lock.
+    bool overlaps_writes = false;
+    // The number of failed shards when it was started over because of that
+    size_t started_over_for = 0;
 
     read_request_t(
         const std::list<ec_align_t> &to_read,
@@ -229,6 +234,7 @@ struct ECCommon {
           << ", want_omap_keys=" << want_omap_keys
           << ", omap_read_from=" << omap_read_from
           << ", omap_max_bytes=" << omap_max_bytes
+          << ", overlaps_writes=" << overlaps_writes
           << ")";
     }
   };
@@ -477,9 +483,8 @@ struct ECCommon {
     const ECUtil::stripe_info_t &sinfo;
     // TODO: lay an interface down here
     ECListener *parent;
-#ifdef WITH_CRIMSON
-    ECCommon &ec_backend;
-#endif
+    // Does the reads of the own shard. Only a unit test can do without.
+    ECCommon *ec_backend;
 
     ECListener *get_parent() const { return parent; }
 
@@ -496,21 +501,13 @@ struct ECCommon {
     ReadPipeline(CephContext *cct,
                  ceph::ErasureCodeInterfaceRef ec_impl,
                  const ECUtil::stripe_info_t &sinfo,
-#ifdef WITH_CRIMSON
                  ECListener *parent,
-                 ECCommon &ec_backend)
-#else
-                 ECListener *parent)
-#endif
+                 ECCommon *ec_backend = nullptr)
       : cct(cct),
         ec_impl(std::move(ec_impl)),
         sinfo(sinfo),
-#ifdef WITH_CRIMSON
         parent(parent),
         ec_backend(ec_backend) {}
-#else
-        parent(parent) {}
-#endif
 
     /**
      * While get_want_to_read_shards creates a want_to_read based on the EC
@@ -591,14 +588,13 @@ struct ECCommon {
         //< [in] Shards where reads have failed (optional)
       ); ///< @return error code, 0 on success
 
-#ifdef WITH_CRIMSON
     void handle_sub_read_n_reply(
       pg_shard_t from,
       ECSubRead &op,
       const ZTracer::Trace &trace) {
-      ec_backend.handle_sub_read_n_reply(from, op, trace);
+      ceph_assert(ec_backend);
+      ec_backend->handle_sub_read_n_reply(from, op, trace);
     }
-#endif
   };
 
   /**

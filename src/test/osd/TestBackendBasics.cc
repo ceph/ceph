@@ -1608,6 +1608,78 @@ INSTANTIATE_TEST_SUITE_P(
 );
 
 // ---------------------------------------------------------------------------
+// TestECReadOrder: a partial write reads while an earlier write of the object
+// is still on its way to the shards (k=4, m=2)
+// ---------------------------------------------------------------------------
+
+class TestECReadOrder : public PGBackendTestFixture {
+public:
+  TestECReadOrder() : PGBackendTestFixture(PGBackendTestFixture::EC) {
+    ec_plugin = "jerasure";
+  }
+
+  void SetUp() override {
+    PGBackendTestFixture::SetUp();
+    initialize_scrub_infra();
+  }
+};
+
+// One shard is down, so a partial write has to rebuild data from the others.
+// They get its reads before an earlier write of the object. That must be so for
+// the primary's own shard too, also if the messages of the primary to itself
+// are slow: the primary does its own part of a write without a message.
+TEST_F(TestECReadOrder, EarlierWriteOvertakesMessagesToSelf) {
+  const std::string obj = "order";
+  const std::string other = "other";
+  std::string data;
+  for (int shard = 0; shard < k; shard++) {
+    data += std::string(stripe_unit, 'A' + shard);
+  }
+  const uint64_t size = data.size();
+  ASSERT_EQ(0, create_and_write(obj, data));
+  ASSERT_EQ(0, create_and_write(other, data));
+
+  simulate_multiple_osd_failures({1});
+  ASSERT_EQ(get_primary_listener()->whoami_shard().osd, 0);
+  // This leaves shard 0 and the parity of the object in the extent cache, so
+  // that the same write below has nothing to read.
+  ASSERT_EQ(0, write(obj, 0, std::string(stripe_unit, 'P'), size));
+
+  // The write of the other object waits for the old parity on shard 5, and the
+  // first write of the object waits behind it. The second one needs shards 1
+  // and 3. Shard 1 is down, so it reads shards 0, 2, 3 and 4. All but shard 0,
+  // the primary's own, answer.
+  event_loop->suspend_to_osd(5);
+  event_loop->suspend_from_to_osd(0, 0);
+  write(other, 2 * stripe_unit, std::string(stripe_unit, 'X'), size, false);
+  write(obj, 0, std::string(stripe_unit, 'W'), size, false);
+  write(obj, 2 * stripe_unit + 1024, std::string(512, 'Y'), size, false);
+  event_loop->run_until_idle();
+  ASSERT_EQ(event_loop->get_suspended_event_count(5), 1u);
+  ASSERT_EQ(event_loop->get_suspended_event_count(0), 1u);
+
+  // Now the first two writes go out: they change shards 0, 2, 4 and 5.
+  event_loop->unsuspend_to_osd(5);
+  event_loop->run_until_idle();
+  ASSERT_EQ(event_loop->get_suspended_event_count(0), 1u);
+  bufferlist shard_0;
+  ASSERT_EQ(get_osd_fixture(0)->store->read(
+              get_test_pg(0, 0)->ch,
+              ghobject_t(make_test_object(obj), ghobject_t::NO_GEN, shard_id_t(0)),
+              0, stripe_unit, shard_0),
+            int(stripe_unit));
+  ASSERT_EQ(shard_0.to_str(), std::string(stripe_unit, 'W'));
+
+  event_loop->unsuspend_from_to_osd(0, 0);
+  event_loop->run_until_idle();
+
+  data.replace(0, stripe_unit, stripe_unit, 'W');
+  data.replace(2 * stripe_unit + 1024, 512, 512, 'Y');
+  verify_object(obj, data, 0, size);
+  verify_object(other);
+}
+
+// ---------------------------------------------------------------------------
 // TestECStretchBackend: two-zone EC pool (k=4, m=2, 12 OSDs, abs shard == osd)
 // ---------------------------------------------------------------------------
 
@@ -1871,4 +1943,89 @@ TEST_F(TestECReadPastEndUnclamped, Degraded) {
       check_unclamped_reads("unclamped_degraded_" + std::to_string(sizes[i]),
                             data[i]));
   }
+}
+
+// ---------------------------------------------------------------------------
+// TestECReadRetry: a read that is sent again after an error (k=4, m=2)
+// ---------------------------------------------------------------------------
+
+class TestECReadRetry : public PGBackendTestFixture {
+public:
+  TestECReadRetry() : PGBackendTestFixture(PGBackendTestFixture::EC) {
+    ec_plugin = "jerasure";
+  }
+
+  void SetUp() override {
+    PGBackendTestFixture::SetUp();
+    initialize_scrub_infra();
+  }
+
+  // The other OSDs that the primary has sent messages of this type to
+  std::multiset<int> destinations(int msg_type) {
+    std::multiset<int> osds;
+    const int primary = get_primary_listener()->whoami_shard().osd;
+    for (auto& [osd, msg] : get_primary_listener()->sent_messages_with_dest) {
+      if (osd != primary && msg->get_type() == msg_type) {
+        osds.insert(osd);
+      }
+    }
+    return osds;
+  }
+};
+
+// One shard is down, and another one gives EIO for the read of a partial
+// write. An earlier write of the same object goes to the shards between the
+// first read and the second one. The data that is rebuilt must come from
+// either before or after that write, not from a mix of both.
+TEST_F(TestECReadRetry, WriteBetweenPartialWriteReadAndRetry) {
+  const std::string obj = "retry";
+  const std::string other = "other";
+  std::string data;
+  for (int shard = 0; shard < k; shard++) {
+    data += std::string(stripe_unit, 'A' + shard);
+  }
+  const uint64_t size = data.size();
+  ASSERT_EQ(0, create_and_write(obj, data));
+  ASSERT_EQ(0, create_and_write(other, data));
+
+  simulate_multiple_osd_failures({1});
+  ASSERT_EQ(get_primary_listener()->whoami_shard().osd, 0);
+  // This leaves shard 0 and the parity of the object in the extent cache, so
+  // that the same write below has nothing to read.
+  ASSERT_EQ(0, write(obj, 0, std::string(stripe_unit, 'P'), size));
+
+  // The write of the other object waits for the old parity on shard 5, and the
+  // first write of the object waits behind it. The second one needs shards 1
+  // and 3. Shard 1 is down, so it reads shards 0, 2, 3 and 4. Shard 3 is slow.
+  event_loop->suspend_to_osd(3);
+  event_loop->suspend_to_osd(5);
+  get_primary_listener()->sent_messages_with_dest.clear();
+  write(other, 0, std::string(stripe_unit, 'X'), size, false);
+  write(obj, 0, std::string(stripe_unit, 'W'), size, false);
+  write(obj, 2 * stripe_unit + 1024, std::string(512, 'Y'), size, false);
+  event_loop->run_until_idle();
+  ASSERT_EQ(destinations(MSG_OSD_EC_READ), (std::multiset{2, 3, 4, 4, 5}));
+  ASSERT_TRUE(destinations(MSG_OSD_EC_WRITE).empty());
+
+  // Now the first two writes go out: they change shards 0, 4 and 5.
+  event_loop->unsuspend_to_osd(5);
+  event_loop->run_until_idle();
+  ASSERT_EQ(destinations(MSG_OSD_EC_WRITE).count(5), 2u);
+
+  // Shard 3 answers with an error. The others must all be read again.
+  const ghobject_t on_shard_3(
+    make_test_object(obj), ghobject_t::NO_GEN, shard_id_t(3));
+  get_osd_fixture(3)->store->inject_read_error(on_shard_3, -EIO);
+  get_primary_listener()->sent_messages_with_dest.clear();
+  event_loop->unsuspend_to_osd(3);
+  event_loop->run_until_idle();
+  EXPECT_EQ(destinations(MSG_OSD_EC_READ), (std::multiset{2, 4, 5}));
+
+  data.replace(0, stripe_unit, stripe_unit, 'W');
+  data.replace(2 * stripe_unit + 1024, 512, 512, 'Y');
+  verify_object(obj, data, 0, size);
+  // Without shard 3, both parity shards are needed.
+  get_osd_fixture(3)->store->inject_read_error(on_shard_3, -EIO);
+  verify_object(obj, data, 0, size);
+  verify_object(other);
 }

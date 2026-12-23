@@ -358,12 +358,10 @@ struct FakeECBackendForRMW : public ECCommon {
     ADD_FAILURE() << "not used by this test";
   }
 
-#ifdef WITH_CRIMSON
   void handle_sub_read_n_reply(pg_shard_t from, ECSubRead &op,
                                 const ZTracer::Trace &trace) override {
     ADD_FAILURE() << "not used by this test";
   }
-#endif
 };
 
 // An Op whose generate_transactions() populates relative shard 0's
