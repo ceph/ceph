@@ -794,4 +794,247 @@ function TEST_rollback_waits_for_async_recovery() {
     no_osd_crashed $dir || return 1
 }
 
+# These change an object, and the file that says what it should be. Sizes and
+# offsets are in KiB.
+
+# replace <dir> <object> <size>
+function replace() {
+    local dir=$1
+    local oid=$2
+    make_file $dir/$oid.write $3
+    timeout 120 rados -p $POOL put $oid $dir/$oid.write || return 1
+    mv $dir/$oid.write $dir/$oid.data
+}
+
+# write_at <dir> <object> <offset> <size>
+function write_at() {
+    local dir=$1
+    local oid=$2
+    make_file $dir/$oid.write $4
+    timeout 120 rados -p $POOL put $oid $dir/$oid.write \
+        --offset $(($3 * 1024)) || return 1
+    dd if=$dir/$oid.write of=$dir/$oid.data bs=1024 seek=$3 conv=notrunc \
+        2>/dev/null || return 1
+    rm $dir/$oid.write
+}
+
+# cut_to <dir> <object> <size>
+function cut_to() {
+    timeout 120 rados -p $POOL truncate $2 $(($3 * 1024)) || return 1
+    truncate -s $(($3 * 1024)) $1/$2.data
+}
+
+# append_to <dir> <object> <size>
+function append_to() {
+    make_file $1/$2.write $3
+    timeout 120 rados -p $POOL append $2 $1/$2.write || return 1
+    cat $1/$2.write >> $1/$2.data
+    rm $1/$2.write
+}
+
+# roll_back <dir> <object> <snapshot>
+function roll_back() {
+    timeout 120 rados -p $POOL rollback $2 $3 || return 1
+    cp $1/$2.at.$3 $1/$2.data
+}
+
+CLONED="smaller smaller_hole empty_hole larger middle end appended cut_hole \
+removed_hole rolled_smaller rolled_larger rolled_omap rolled_to_omap \
+cleared_omap revived"
+
+# One way to change an object that has clones. The second write of those with a
+# hole leaves a gap: it reads as zeros, and is not what the clone has there.
+function change_cloned_object() {
+    local dir=$1
+    local oid=$2
+    case $oid in
+        *_smaller_hole) replace $dir $oid 120 && write_at $dir $oid 180 20;;
+        *_rolled_smaller) roll_back $dir $oid one && write_at $dir $oid 180 20;;
+        *_rolled_larger) roll_back $dir $oid one && write_at $dir $oid 60 20;;
+        *_rolled_omap)
+            timeout 120 rados -p $POOL setomapval $oid key value &&
+                roll_back $dir $oid one
+            ;;
+        *_rolled_to_omap) roll_back $dir $oid one;;
+        *_revived)
+            timeout 120 rados -p $POOL rm $oid && roll_back $dir $oid one
+            ;;
+        *_cleared_omap)
+            timeout 120 rados -p $POOL setomapval $oid key value &&
+                timeout 120 rados -p $POOL clearomap $oid
+            ;;
+        *_smaller) replace $dir $oid 120;;
+        *_empty_hole) replace $dir $oid 0 && write_at $dir $oid 100 20;;
+        *_larger) replace $dir $oid 240;;
+        *_middle) write_at $dir $oid 60 20;;
+        *_end) write_at $dir $oid 200 20;;
+        *_appended) append_to $dir $oid 20;;
+        *_cut_hole) cut_to $dir $oid 120 && write_at $dir $oid 180 20;;
+        *_removed_hole)
+            timeout 120 rados -p $POOL rm $oid && rm $dir/$oid.data &&
+                write_at $dir $oid 100 20
+            ;;
+        *) return 1;;
+    esac
+}
+
+# for_each_object "<object>..." <command> <dir> [<argument>...]
+#
+# Run the command for all of the objects at a time, with the object as its
+# second argument.
+function for_each_object() {
+    local names=$1
+    local func=$2
+    local dir=$3
+    shift 3
+    local -a clients=()
+    local oid
+    for oid in $names; do
+        $func $dir $oid "$@" &
+        clients+=($!)
+    done
+    wait_for_clients ${clients[@]}
+}
+
+# Recovery copies what an object shares with its clone from the clone. The
+# snapset says what that is, and the PG log says what has to be recovered at
+# all, so every operation has to keep both right, together with the space that
+# the PG uses.
+#
+# snapshot <dir> <name> <object>...
+function snapshot() {
+    local dir=$1
+    local snap=$2
+    shift 2
+    timeout 120 rados -p $POOL mksnap $snap || return 1
+    local oid
+    for oid in "$@"; do
+        cp $dir/$oid.data $dir/$oid.at.$snap
+    done
+}
+
+# put_cloned_objects <dir> <object>...: with the snapshots "one" and "two"
+function put_cloned_objects() {
+    local dir=$1
+    shift
+    local names=$*
+    local smaller=$(printf '%s\n' "$@" | grep '_rolled_smaller$')
+    local larger=$(printf '%s\n' "$@" | grep '_rolled_larger$')
+    local omap=$(printf '%s\n' "$@" | grep '_rolled_to_omap$')
+    local oid
+    for_each_object "$names" replace $dir 200 || return 1
+    for_each_object "$smaller" replace $dir 100 || return 1
+    for oid in $omap; do
+        timeout 120 rados -p $POOL setomapval $oid key value || return 1
+    done
+    snapshot $dir one "$@" || return 1
+    for oid in $omap; do
+        timeout 120 rados -p $POOL rm $oid || return 1
+    done
+    for_each_object "$names" replace $dir 200 || return 1
+    # Not 100: the scrub sees only the sum for the PG, and what a rollback to a
+    # larger and one to a smaller snapshot count wrong must not cancel out.
+    for_each_object "$larger" replace $dir 120 || return 1
+    snapshot $dir two "$@" || return 1
+}
+
+# The object really shares most of its data with two clones, and one of them
+# with the other. Whoever misses all of that has to copy from a clone.
+function make_shared_object() {
+    local dir=$1
+    replace $dir shared 200 || return 1
+    snapshot $dir three shared || return 1
+    write_at $dir shared 60 20 || return 1
+    snapshot $dir four shared || return 1
+    write_at $dir shared 100 20 || return 1
+}
+
+# After the recovery: this test says something, and all copies are right.
+function check_cloned_objects() {
+    local dir=$1
+    local copied=$(count_in_logs $dir 'submit_push_complete: clone_range')
+    echo "$copied ranges were copied from a clone"
+    if [ $copied = 0 ]; then
+        echo "SETUP FAILED: nothing was copied from a clone"
+        return 1
+    fi
+
+    local result=0
+    pg_deep_scrub $PG || result=1
+    local errors=$(ceph --format json pg dump pgs 2>/dev/null | \
+        jq ".pg_stats[] | select(.pgid == \"$PG\") | .stat_sum.num_scrub_errors")
+    if [ "$errors" != 0 ]; then
+        echo "WRONG: the scrub found $errors errors"
+        timeout 120 rados list-inconsistent-obj $PG --format=json-pretty
+        grep -h '\[ERR\]' $dir/osd.*.log | tail -n 20
+        result=1
+    fi
+    # the scrub corrects these without an error if it finds nothing else
+    if grep -h ': stat mismatch, got' $dir/osd.*.log; then
+        echo "WRONG: the statistics of the PG"
+        result=1
+    fi
+    check_every_copy $dir || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+# recovery_of_cloned_objects <dir> <position of the OSD that is down>
+function recovery_of_cloned_objects() {
+    local dir=$1
+    local position=$2
+
+    setup_cluster $dir || return 1
+    # changed before the OSD goes down, and while it is down
+    local early=$(printf 'early_%s ' $CLONED)
+    local late=$(printf 'late_%s ' $CLONED)
+    put_cloned_objects $dir $early $late shared || return 1
+    for_each_object "$early" change_cloned_object $dir || return 1
+    wait_for_clean || return 1
+
+    local -a acting=($(get_osds $POOL obj))
+    local id=${acting[$position]}
+    echo "acting ${acting[*]}: osd.$id misses the changes"
+    stop_osd $dir $id || return 1
+    wait_for_peered || return 1
+    for_each_object "$early" write_at $dir 0 4 || return 1
+    for_each_object "$late" change_cloned_object $dir || return 1
+    make_shared_object $dir || return 1
+    start_osd $id || return 1
+    wait_for_clean || return 1
+    check_cloned_objects $dir || return 1
+}
+
+function TEST_recovery_of_cloned_objects_on_primary() {
+    recovery_of_cloned_objects $1 0
+}
+
+function TEST_recovery_of_cloned_objects_on_replica() {
+    recovery_of_cloned_objects $1 1
+}
+
+# A backfill pushes whole objects, whatever the PG log says. It copies from the
+# clones that are behind it, which the newest one is not when the object itself
+# is pushed. So the objects have one more snapshot, and share nearly all with
+# the clone before that. The pushes are slow, to have that clone there in time.
+function TEST_backfill_of_cloned_objects() {
+    local dir=$1
+
+    local OSD_ARGS="$SLOW_BACKFILL"
+    setup_cluster $dir || return 1
+    local names=$(printf 'moved_%s ' $CLONED)
+    put_cloned_objects $dir $names shared || return 1
+    for_each_object "$names" write_at $dir 0 4 || return 1
+    snapshot $dir between $names || return 1
+    for_each_object "$names" change_cloned_object $dir || return 1
+    make_shared_object $dir || return 1
+
+    local -a acting=($(get_osds $POOL obj))
+    echo "acting ${acting[*]}: moving a copy away from osd.${acting[1]}"
+    ceph osd out ${acting[1]} || return 1
+    wait_for_pg_state backfill || return 1
+    wait_for_clean || return 1
+    check_cloned_objects $dir || return 1
+}
+
 main replicated-recovery "$@"
