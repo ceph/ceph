@@ -250,6 +250,13 @@ public:
   seastar::future<bool> is_store_full() const {
     return shard_services.is_storage_full(get_store_index());
   }
+  /// Whether this OSD is too full to be a backfill target. The OSD reports
+  /// that to the monitor (see OSD::send_full_update()), and every shard finds
+  /// it in the osdmap.
+  bool is_backfill_full() const {
+    return get_osdmap()->get_state(pg_whoami.osd) &
+      (CEPH_OSD_BACKFILLFULL | CEPH_OSD_FULL);
+  }
 
   epoch_t get_last_peering_reset_epoch() const final {
     return get_last_peering_reset();
@@ -744,10 +751,7 @@ public:
 
   bool try_reserve_recovery_space(
     int64_t primary_num_bytes, int64_t local_num_bytes, int64_t num_objects,
-    bool pool_migration) final {
-    // TODO
-    return true;
-  }
+    bool pool_migration) final;
   void unreserve_recovery_space() final {}
 
   void remove_maybe_snapmapped_object(

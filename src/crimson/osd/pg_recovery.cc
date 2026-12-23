@@ -582,6 +582,11 @@ PGRecovery::do_request_replica_scan(
   DEBUGDPP("target.osd={}", *pg->get_dpp(), target.osd);
   try {
     auto releaser = co_await get_backfill_throttle();
+    if (!backfill_state || backfill_state->is_suspended()) {
+      DEBUGDPP("backfill has ended or is suspended, not scanning osd.{}",
+               *pg->get_dpp(), target.osd);
+      co_return;
+    }
     replica_scan_throttle_releasers.erase(target);
     replica_scan_throttle_releasers.emplace(target, std::move(releaser));
     std::ignore = pg->get_shard_services().send_to_osd(
@@ -1004,6 +1009,8 @@ void PGRecovery::backfill_suspended()
   using BackfillState = crimson::osd::BackfillState;
   backfill_state->process_event(
     BackfillState::SuspendBackfill{}.intrusive_from_this());
+  // a target that is too full does not answer its scan request
+  replica_scan_throttle_releasers.clear();
 }
 
 void PGRecovery::dispatch_backfill_event(
@@ -1011,7 +1018,10 @@ void PGRecovery::dispatch_backfill_event(
 {
   LOG_PREFIX(PGRecovery::dispatch_backfill_event);
   DEBUGDPP("", *pg->get_dpp());
-  assert(backfill_state);
+  if (!backfill_state) {
+    DEBUGDPP("backfill has ended", *pg->get_dpp());
+    return;
+  }
   if (auto* scanned =
         dynamic_cast<const BackfillState::ReplicaScanned*>(evt.get())) {
     replica_scan_throttle_releasers.erase(scanned->from);
