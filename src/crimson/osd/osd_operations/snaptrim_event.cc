@@ -39,12 +39,12 @@ namespace crimson {
 
 namespace crimson::osd {
 
-PG::interruptible_future<>
+PG::interruptible_future<PG::BackgroundProcessLock::guard_t>
 PG::BackgroundProcessLock::lock_with_op(SnapTrimEvent &st_event) noexcept
 {
   return st_event.enter_stage<interruptor>(wait
   ).then_interruptible([this] {
-    return mutex.lock();
+    return lock_interruptible<interruptor>(mutex);
   });
 }
 
@@ -79,12 +79,8 @@ SnapTrimEvent::start()
   ShardServices &shard_services = pg->get_shard_services();
   {
     logger().debug("{}: waiting for pg background_process_lock", *this);
-    co_await pg->background_process_lock.lock_with_op(*this);
+    auto lock = co_await pg->background_process_lock.lock_with_op(*this);
     logger().debug("{}: acquired pg background_process_lock", *this);
-    auto unlocker = seastar::defer([this] {
-      logger().debug("{}: releasing pg background_process_lock", *this);
-      pg->background_process_lock.unlock();
-    });
 
     auto to_trim_fut = interruptor::async([this] {
       using crimson::common::local_conf;
@@ -487,14 +483,10 @@ SnapTrimObjSubEvent::start()
 
   auto all_completed = interruptor::now();
   {
-    auto unlocker = seastar::defer([this] {
-      logger().debug("{}: releasing submit_lock", *this);
-      pg->submit_lock.unlock();
-    });
     // as with PG::submit_executer, we need to build the pg log entries
     // and submit the transaction atomically
     logger().debug("{}: acquiring submit_lock", *this);
-    co_await interruptor::make_interruptible(pg->submit_lock.lock());
+    auto lock = co_await lock_interruptible<interruptor>(pg->submit_lock);
     logger().debug("{}: submit_lock held", *this);
 
     logger().debug("{}: calling remove_or_update obc={}",

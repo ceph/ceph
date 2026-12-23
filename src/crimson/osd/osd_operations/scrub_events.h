@@ -181,9 +181,6 @@ protected:
 class ScrubReserveRange : public ScrubAsyncOpT<ScrubReserveRange> {
   hobject_t begin;
   hobject_t end;
-
-  /// see run(), used to unlock background_io_mutex on interval change
-  bool blocked_set = false;
 public:
   static constexpr OperationTypeCode type =
     OperationTypeCode::scrub_reserve_range;

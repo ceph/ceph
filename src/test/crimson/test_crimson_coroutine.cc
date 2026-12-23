@@ -6,11 +6,13 @@
 
 #include "seastar/core/sleep.hh"
 #include "seastar/core/loop.hh"
+#include "seastar/core/shared_mutex.hh"
 
 #include "crimson/common/coroutine.h"
 #include "crimson/common/errorator.h"
 #include "crimson/common/interruptible_future.h"
 #include "crimson/common/log.h"
+#include "crimson/osd/interruptible_lock.h"
 
 #include "test/crimson/gtest_seastar.h"
 
@@ -261,6 +263,92 @@ TEST_F(coroutine_test_t, interruptible_coroutine_interrupted)
     p.set_value(0);
     auto awaited = co_await std::move(ret);
     EXPECT_EQ(awaited, 2);
+  });
+}
+
+// The interruption is noticed only after the wait, when the coroutine may have
+// been given what it waited for. It must not keep that, so a lock has to come as
+// a guard.
+TEST_F(coroutine_test_t, interruptible_coroutine_interrupted_lock)
+{
+  run_scl([this]() -> seastar::future<> {
+    seastar::shared_mutex mutex;
+    co_await mutex.lock();
+    bool resumed = false;
+    auto ret = cwi(
+      [](auto) { return 2; },
+      [&mutex, &resumed]() -> interruptor::future<int> {
+	auto lock = co_await interruptor::make_interruptible(
+	  seastar::get_unique_lock(mutex));
+	resumed = true;
+	co_return 0;
+      });
+    interrupt();
+    mutex.unlock();
+    // the coroutine has the lock now, but has not run yet
+    EXPECT_FALSE(mutex.try_lock());
+    auto awaited = co_await std::move(ret);
+    EXPECT_EQ(awaited, 2);
+    EXPECT_FALSE(resumed);
+    EXPECT_TRUE(mutex.try_lock());
+  });
+}
+
+// The same with the function that a scrub and a snap trim use for the locks of
+// a PG. The one that waits behind the interrupted one has to get the lock.
+TEST_F(coroutine_test_t, lock_interruptible_interrupted)
+{
+  run_scl([this]() -> seastar::future<> {
+    seastar::shared_mutex mutex;
+    co_await mutex.lock();
+    bool resumed = false;
+    auto interrupted = cwi(
+      [](auto) { return 2; },
+      [&mutex, &resumed]() -> interruptor::future<int> {
+	auto lock = co_await crimson::osd::lock_interruptible<interruptor>(
+	  mutex);
+	resumed = true;
+	co_return 0;
+      });
+    bool got_lock = false;
+    auto next = mutex.lock().then([&got_lock] { got_lock = true; });
+    interrupt();
+    mutex.unlock();
+    auto awaited = co_await std::move(interrupted);
+    EXPECT_EQ(awaited, 2);
+    EXPECT_FALSE(resumed);
+    // the lock is passed on without any other wait
+    for (int i = 0; i < 100 && !got_lock; ++i) {
+      co_await seastar::sleep(10ms);
+    }
+    EXPECT_TRUE(got_lock) << "the interrupted one still has the lock";
+    if (!got_lock) {
+      mutex.unlock();
+    }
+    co_await std::move(next);
+    mutex.unlock();
+  });
+}
+
+TEST_F(coroutine_test_t, lock_interruptible_not_interrupted)
+{
+  run_scl([this]() -> seastar::future<> {
+    seastar::shared_mutex mutex;
+    auto ret = cwi(
+      [](auto) { return 2; },
+      [&mutex]() -> interruptor::future<int> {
+	{
+	  auto lock = co_await crimson::osd::lock_interruptible<interruptor>(
+	    mutex);
+	  EXPECT_TRUE(lock.owns_lock());
+	  EXPECT_FALSE(mutex.try_lock());
+	}
+	co_return 0;
+      });
+    auto awaited = co_await std::move(ret);
+    EXPECT_EQ(awaited, 0);
+    EXPECT_TRUE(mutex.try_lock());
+    mutex.unlock();
   });
 }
 

@@ -514,8 +514,8 @@ struct Inactive : ScrubState<Inactive, ScrubMachine> {
   }
   sc::result react(const ScrubContext::reserve_range_complete_t &) {
     // By the time ScrubReserveRange posts this event it has already taken
-    // pg.background_process_lock and installed scrubber.blocked, and its
-    // finally() block deliberately does not unlock once that happened.
+    // pg.background_process_lock and installed scrubber.blocked. Its guard
+    // has given up the lock then, so the end of the operation does not unlock.
     // Simply discarding the event would therefore leak the lock: every
     // client write landing in the reserved range would block in wait_scrub()
     // forever, and the next scrub would trip ceph_assert(!scrubber.blocked).
@@ -660,8 +660,8 @@ public:
   }
   sc::result react(const ScrubContext::reserve_range_complete_t &) {
     // By the time ScrubReserveRange posts this event it has already taken
-    // pg.background_process_lock and installed scrubber.blocked, and its
-    // finally() block deliberately does not unlock once that happened.
+    // pg.background_process_lock and installed scrubber.blocked. Its guard
+    // has given up the lock then, so the end of the operation does not unlock.
     // Simply discarding the event would therefore leak the lock: every
     // client write landing in the reserved range would block in wait_scrub()
     // forever, and the next scrub would trip ceph_assert(!scrubber.blocked).

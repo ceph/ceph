@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -15,6 +16,7 @@
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/sharded.hh>
 #include <seastar/core/condition-variable.hh>
+#include <seastar/core/shared_mutex.hh>
 
 #include <fmt/ostream.h>
 
@@ -43,6 +45,7 @@
 #include "crimson/os/futurized_collection.h"
 #include "crimson/osd/backfill_state.h"
 #include "crimson/osd/cluster_log.h"
+#include "crimson/osd/interruptible_lock.h"
 #include "crimson/osd/pg_interval_interrupt_condition.h"
 #include "crimson/osd/ops_executer.h"
 #include "crimson/osd/osd_operations/client_request.h"
@@ -1235,9 +1238,12 @@ private:
     } wait;
     seastar::shared_mutex mutex;
 
-    interruptible_future<> lock_with_op(SnapTrimEvent &st_event) noexcept;
-    interruptible_future<> lock() noexcept;
+    /// released if an interval change interrupts the one that waited for it
+    using guard_t = lock_guard_t;
+    interruptible_future<guard_t> lock_with_op(SnapTrimEvent &st_event) noexcept;
+    interruptible_future<guard_t> lock() noexcept;
 
+    /// for a lock that outlived its guard, by guard_t::release()
     void unlock() noexcept {
       mutex.unlock();
     }
