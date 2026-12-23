@@ -20,5 +20,24 @@ class WorkloadNames(unittest.TestCase):
             chaos.parse_workloads("rados,iosqe")
 
 
+class InjectionBudget(unittest.TestCase):
+    def test_no_injecting_workload(self):
+        self.assertEqual(chaos.injection_budget(True, 1, 1, {"rados", "ioseq"}), 1)
+        self.assertEqual(chaos.injection_budget(False, 0, 1, {"rados"}), 1)
+
+    def test_ec_m1_refused(self):
+        # k=2 m=1: the injected read error and one OSD out leave one shard
+        with self.assertRaises(SystemExit):
+            chaos.injection_budget(True, 1, 1, {"ioseqrec"})
+
+    def test_replicated_refused(self):
+        with self.assertRaises(SystemExit):
+            chaos.injection_budget(False, 0, 1, {"ioseqrec"})
+
+    def test_ec_keeps_one_shard(self):
+        self.assertEqual(chaos.injection_budget(True, 2, 2, {"ioseqrec"}), 1)
+        self.assertEqual(chaos.injection_budget(True, 3, 3, {"ioseqrec", "rados"}), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

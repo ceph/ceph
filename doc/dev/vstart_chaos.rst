@@ -272,6 +272,11 @@ Arguments after ``--`` go to ``chaos.py`` and override those that
    ``ceph_test_rados_io_sequence --testrecovery`` client. ``chaos.py``
    refuses unknown workload names.
 
+   ``ioseqrec`` injects a read error on one shard. That shard, plus as many
+   failures as the pool tolerates, leaves too few shards to read. So it needs
+   an erasure coded pool with m of 2 or more, and chaos then takes one fewer
+   OSD than its usual budget. ``chaos.py`` refuses it on other pools.
+
 .. option:: --read-policies LIST
 
    From ``none`` (plain reads), ``balance`` and ``localize``.
