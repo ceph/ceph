@@ -2849,6 +2849,7 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
 
   dout(25) << __func__ << " oi " << obc->obs.oi << dendl;
 
+  m->begin_execution();
   OpContext *ctx = new OpContext(op, m->get_reqid(), &m->ops, obc, this);
 
   if (coro_op_in_flight && op == active_coro_op) {
@@ -7370,15 +7371,19 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  break;
 	}
 
+	// Do not change it in the op, which may be executed again: see the check
+	// above
+	uint64_t length = op.extent.length;
+	bufferlist shortened;
+	bufferlist *data = &osd_op.indata;
         if (seq && (seq > op.extent.truncate_seq) &&
             (op.extent.offset + op.extent.length > oi.size)) {
 	  // old write, arrived after trimtrunc
-	  op.extent.length = (op.extent.offset > oi.size ? 0 : oi.size - op.extent.offset);
+	  length = (op.extent.offset > oi.size ? 0 : oi.size - op.extent.offset);
 	  dout(10) << " old truncate_seq " << op.extent.truncate_seq << " < current " << seq
-		   << ", adjusting write length to " << op.extent.length << dendl;
-	  bufferlist t;
-	  t.substr_of(osd_op.indata, 0, op.extent.length);
-	  osd_op.indata.swap(t);
+		   << ", adjusting write length to " << length << dendl;
+	  shortened.substr_of(osd_op.indata, 0, length);
+	  data = &shortened;
         }
 	if (op.extent.truncate_seq > seq) {
 	  // write arrives before trimtrunc
@@ -7411,14 +7416,14 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  }
 	}
 	result = check_offset_and_length(
-	  op.extent.offset, op.extent.length,
+	  op.extent.offset, length,
 	  *osd->osd_max_object_size, get_dpp());
 	if (result < 0)
 	  break;
 
 	maybe_create_new_object(ctx);
 
-	if (op.extent.length == 0) {
+	if (length == 0) {
 	  if (op.extent.offset > oi.size) {
 	    if (seq && (seq > op.extent.truncate_seq)) {
 	      //do nothing
@@ -7435,24 +7440,24 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  }
 	} else {
 	  t->write(
-	    soid, op.extent.offset, op.extent.length, osd_op.indata, op.flags);
+	    soid, op.extent.offset, length, *data, op.flags);
 	}
 
-	if (op.extent.offset == 0 && op.extent.length >= oi.size
+	if (op.extent.offset == 0 && length >= oi.size
             && !skip_data_digest) {
-	  obs.oi.set_data_digest(osd_op.indata.crc32c(-1));
+	  obs.oi.set_data_digest(data->crc32c(-1));
 	} else if (op.extent.offset == oi.size && obs.oi.is_data_digest()) {
           if (skip_data_digest) {
             obs.oi.clear_data_digest();
           } else {
-	    obs.oi.set_data_digest(osd_op.indata.crc32c(obs.oi.data_digest));
+	    obs.oi.set_data_digest(data->crc32c(obs.oi.data_digest));
           }
 	} else {
 	  obs.oi.clear_data_digest();
         }
 	write_update_size_and_usage(ctx->delta_stats, oi, ctx->modified_ranges,
-				    op.extent.offset, op.extent.length);
-	ctx->clean_regions.mark_data_region_dirty(op.extent.offset, op.extent.length);
+				    op.extent.offset, length);
+	ctx->clean_regions.mark_data_region_dirty(op.extent.offset, length);
 	dout(10) << "clean_regions modified" << ctx->clean_regions << dendl;
       }
       break;

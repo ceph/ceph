@@ -577,6 +577,11 @@ ClientRequest::do_process(
     co_return;
   }
 
+  // If the request is executed again, e.g. after an interval change, drop the
+  // output of the first time: a class method appends to it.
+  for (auto &osd_op : m->ops) {
+    osd_op.outdata.clear();
+  }
   OpsExecuter ox(pg, obc, op_info, *m, get_remote_connection(), snapc);
   auto ret = co_await pg->run_executer(
     ox, obc, op_info, m->ops
