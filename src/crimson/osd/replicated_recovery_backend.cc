@@ -267,35 +267,53 @@ RecoveryBackend::handle_recovery_delete(
 
 RecoveryBackend::interruptible_future<>
 RecoveryBackend::on_local_recover_persist(
-  const hobject_t& soid,
-  const ObjectRecoveryInfo& _recovery_info,
+  hobject_t soid,
+  const ObjectRecoveryInfo& recovery_info,
   bool is_delete,
   ceph::os::Transaction&& txn,
-  epoch_t epoch_frozen)
+  epoch_t epoch_frozen,
+  bool is_repair)
 {
-  LOG_PREFIX(ReplicatedRecoveryBackend::on_local_recover_persist);
-  DEBUGDPP("", pg);
-  return seastar::do_with(
-    std::move(txn),
-    [FNAME, this, soid, &_recovery_info, is_delete, epoch_frozen](auto &t) {
-    return pg.get_recovery_handler()->on_local_recover(
-      soid, _recovery_info, is_delete, t,
-      pg.get_peering_state().is_repair()
-    ).then_interruptible([FNAME, this, &t] {
-      DEBUGDPP("submitting transaction", pg);
-      return crimson::os::with_store_do_transaction(
-        shard_services.get_store(pg.get_store_index()),
-        coll, std::move(t));
-    }).then_interruptible(
-      [this, epoch_frozen, last_complete = pg.get_info().last_complete,
-       version = _recovery_info.version] {
-      // Only now is the recovered/deleted object actually durable in the
-      // local object store; let a waiting scrub chunk scan proceed against it.
-      pg.scrubber.on_log_update(version);
-      pg.get_recovery_handler()->_committed_pushed_object(epoch_frozen, last_complete);
-      return seastar::make_ready_future<>();
+  LOG_PREFIX(RecoveryBackend::on_local_recover_persist);
+  DEBUGDPP("{}", pg, soid);
+  ceph::os::Transaction t = std::move(txn);
+  const eversion_t version = recovery_info.version;
+  auto* recovery_handler = pg.get_recovery_handler();
+
+  // the commit, and the last_complete that is durable then
+  using submitted_t = std::tuple<seastar::future<>, eversion_t>;
+  auto submit = [&]() -> submitted_t {
+    recovery_handler->on_local_recover(
+      soid, recovery_info, is_delete, t, is_repair);
+    const eversion_t last_complete = pg.get_info().last_complete;
+    DEBUGDPP("submitting transaction", pg);
+    auto committed = crimson::os::with_store_do_transaction(
+      shard_services.get_store(pg.get_store_index()),
+      coll, std::move(t));
+    // this can write the PG info too, so only after t
+    if (pg.is_primary()) {
+      pg.publish_stats_to_osd();
+    }
+    return submitted_t{std::move(committed), last_complete};
+  };
+  std::optional<submitted_t> submitted;
+  if (soid.is_snap()) {
+    // TODO: avoid seastar::async https://tracker.ceph.com/issues/67704
+    auto res = co_await interruptor::async([&]() -> submitted_t {
+      recovery_handler->update_snap_mapper(soid, recovery_info, is_delete, t);
+      return submit();
     });
-  });
+    submitted.emplace(std::move(res));
+  } else {
+    submitted.emplace(submit());
+  }
+  auto& [committed, last_complete] = *submitted;
+  co_await interruptor::make_interruptible(std::move(committed));
+
+  // Only now is the recovered/deleted object actually durable in the
+  // local object store; let a waiting scrub chunk scan proceed against it.
+  pg.scrubber.on_log_update(version);
+  recovery_handler->_committed_pushed_object(epoch_frozen, last_complete);
 }
 
 RecoveryBackend::interruptible_future<>
@@ -310,15 +328,17 @@ RecoveryBackend::local_recover_delete(
   // no snap set on its head objects, so they cannot be loaded there, and
   // the store accepts the removal of an object that does not exist.
   ceph::os::Transaction txn;
-  co_await interruptor::async([this, &soid, &txn] {
-    pg.remove_maybe_snapmapped_object(txn, soid);
-  });
+  txn.remove(
+    coll->get_cid(),
+    ghobject_t{soid, ghobject_t::NO_GEN, pg.get_pg_whoami().shard});
   ObjectRecoveryInfo recovery_info;
   recovery_info.soid = soid;
   recovery_info.version = need;
-  // removes the object and takes it out of the missing set in one transaction
+  // removes the object and its snap mapping, and takes it out of the missing
+  // set, in one transaction
   co_await on_local_recover_persist(
-    soid, recovery_info, true, std::move(txn), epoch_to_freeze);
+    soid, recovery_info, true, std::move(txn), epoch_to_freeze,
+    pg.get_peering_state().is_repair());
 }
 
 RecoveryBackend::interruptible_future<>
@@ -964,19 +984,10 @@ ReplicatedRecoveryBackend::_handle_pull_response(
     auto manager = pg.obc_loader.get_obc_manager(
       recovery_waiter.obc);
     manager.lock_excl_sync(); /* cannot already be locked */
-    co_await pg.get_recovery_handler()->on_local_recover(
-      push_op.soid, get_recovering(push_op.soid).pull_info->recovery_info,
-      false, t,
-      pg.get_peering_state().is_repair()
-    );
     DEBUGDPP("submitting transaction, complete", pg);
-    co_await interruptor::make_interruptible(
-      crimson::os::with_store_do_transaction(
-        shard_services.get_store(pg.get_store_index()),
-        coll, std::move(t)));
-    // Only now is the pulled object actually durable in the local object
-    // store; let a waiting scrub chunk scan on this shard proceed against it.
-    pg.scrubber.on_log_update(pull_info.recovery_info.version);
+    co_await on_local_recover_persist(
+      push_op.soid, pull_info.recovery_info, false, std::move(t),
+      pg.get_osdmap_epoch(), pg.get_peering_state().is_repair());
   } else {
     response->soid = push_op.soid;
     response->recovery_info = pull_info.recovery_info;
@@ -1085,13 +1096,10 @@ ReplicatedRecoveryBackend::handle_pull_response(
 
   pg_shard_t from = m->from;
 
-  epoch_t epoch_frozen = pg.get_osdmap_epoch();
   const bool complete = co_await _handle_pull_response(
     from, push_op, &response);
 
   if (complete) {
-    pg.get_recovery_handler()->_committed_pushed_object(
-      epoch_frozen, pg.get_info().last_complete);
     get_recovering(push_op.soid).set_pulled();
   } else {
     auto reply = crimson::make_message<MOSDPGPull>();
@@ -1152,7 +1160,6 @@ ReplicatedRecoveryBackend::handle_push(
     push_op.attrset,
     std::move(push_op.omap_entries), &t);
 
-  epoch_t epoch_frozen = pg.get_osdmap_epoch();
   DEBUGDPP("submitting transaction", pg);
 
   if (complete) {
@@ -1161,21 +1168,10 @@ ReplicatedRecoveryBackend::handle_push(
     auto manager = pg.obc_loader.get_obc_manager(ptiter->second);
     manager.lock_excl_sync(); /* cannot already be locked */
 
-    co_await pg.get_recovery_handler()->on_local_recover(
+    co_await on_local_recover_persist(
       push_op.recovery_info.soid, push_op.recovery_info,
-      false, t, m->is_repair);
-
-    co_await interruptor::make_interruptible(
-      crimson::os::with_store_do_transaction(
-        shard_services.get_store(pg.get_store_index()),
-        coll, std::move(t)));
+      false, std::move(t), pg.get_osdmap_epoch(), m->is_repair);
     replica_push_targets.erase(ptiter);
-
-    // Only now is the pushed object actually durable in the local object
-    // store; let a waiting scrub chunk scan on this shard proceed against it.
-    pg.scrubber.on_log_update(push_op.recovery_info.version);
-    pg.get_recovery_handler()->_committed_pushed_object(
-      epoch_frozen, pg.get_info().last_complete);
   } else {
     co_await interruptor::make_interruptible(
       crimson::os::with_store_do_transaction(
