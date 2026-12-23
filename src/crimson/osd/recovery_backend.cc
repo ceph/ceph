@@ -282,6 +282,16 @@ RecoveryBackend::get_known_version(const hobject_t& soid) const
     if (const auto* entry = log.objects.at(soid); !entry->is_delete()) {
       return entry->version;
     }
+    return std::nullopt;
+  }
+  // missing_loc does not have the objects that only backfill recovers
+  for (const auto& shard : pg.get_acting_recovery_backfill()) {
+    const auto missing = pg.get_shard_missing().find(shard);
+    if (pg_missing_item item;
+        missing != pg.get_shard_missing().end() &&
+        missing->second.is_missing(soid, &item)) {
+      return item.need;
+    }
   }
   return std::nullopt;
 }

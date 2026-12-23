@@ -119,10 +119,9 @@ void ECRecoveryBackend::on_load_failure(
     if (!head || !head->is_loaded() ||
 	pg.is_missing_object(soid.get_head())) {
       bad = soid.get_head();
-      const auto& objects = pg.get_log().get_log().objects;
-      if (auto it = objects.find(bad); it != objects.end()) {
-	need = it->second->version;
-      }
+      // If neither the log nor a missing set knows it, the version of the
+      // clone does: it is older, and any copy of the head will be accepted.
+      need = get_known_version(bad).value_or(need);
     }
   }
   // From now on the primary has no copy of the object. Without this the obc
