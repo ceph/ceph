@@ -1057,7 +1057,7 @@ private:
 
   void update_log_clients();
   int sanitize_options();
-  void prepare_initial_monmap(std::list<std::string> members);
+  void prepare_initial_monmap(const std::list<std::string>& members);
   int preinit();
   int init();
   void init_paxos();

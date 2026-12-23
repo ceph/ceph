@@ -831,7 +831,7 @@ int Monitor::sanitize_options()
   return r;
 }
 
-void Monitor::prepare_initial_monmap(list<string> members)
+void Monitor::prepare_initial_monmap(const list<string>& members)
 {
   // Only filter mkfs and --inject-monmap seeds. A restart before joining
   // can also load a map learned from the cluster.

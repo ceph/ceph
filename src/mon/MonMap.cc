@@ -933,7 +933,7 @@ int MonMap::init_with_hosts(const std::string& hostlist,
 }
 
 void MonMap::set_initial_members(CephContext *cct,
-				 list<std::string>& initial_members,
+				 const list<std::string>& initial_members,
 				 string my_name,
 				 const entity_addrvec_t& my_addrs,
 				 set<entity_addrvec_t> *removed)
@@ -959,7 +959,7 @@ void MonMap::set_initial_members(CephContext *cct,
   }
 
   // add missing initial members
-  for (auto& p : initial_members) {
+  for (const auto& p : initial_members) {
     if (!contains(p)) {
       if (p == my_name) {
 	lgeneric_dout(cct, 1) << " adding self " << p << " " << my_addrs
