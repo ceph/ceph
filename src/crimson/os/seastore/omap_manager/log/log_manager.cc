@@ -845,6 +845,13 @@ static inline bool add_decimal_string(std::string& s, size_t add)
 
 bool is_continuous_fixed_width(const std::set<std::string>& keys)
 {
+  // only log keys are numbers: two missing/<object> keys can look like a range
+  if (keys.empty() ||
+      !is_log_key(*keys.begin()) ||
+      !is_log_key(*keys.rbegin())) {
+    return false;
+  }
+
   const auto& first = *keys.begin();
   const auto& last  = *keys.rbegin();
 
