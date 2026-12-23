@@ -408,4 +408,282 @@ function TEST_mark_unfound_lost_in_backfill() {
     no_osd_crashed $dir || return 1
 }
 
+# A clone is unfound, but its head is not. After 'mark_unfound_lost delete' the
+# clone is still in the snapset of the head, and no OSD misses it. The head
+# must not be copied from it then, when a repair pushes the head to an OSD. That
+# is only tried while the object context of the clone is in the cache of the
+# primary: a client that reads the snapshot is enough.
+function TEST_mark_unfound_lost_clone_is_no_source() {
+    local dir=$1
+
+    local OSD_ARGS="--$STORE-debug-inject-read-err=true"
+    setup_cluster $dir replicated || return 1
+    local pgid=$(ceph osd map $POOL obj -f json | jq -r .pgid)
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} s1=${acting[1]} s2=${acting[2]}
+    echo "pg $pgid: primary osd.$p, then osd.$s1 and osd.$s2"
+    local id
+    for id in $OSDS; do
+        save_cmdline $dir $id || return 1
+    done
+    dd if=/dev/urandom of=$dir/data bs=1024 count=64 2>/dev/null
+    dd if=/dev/urandom of=$dir/4k bs=1024 count=4 2>/dev/null
+
+    # s2 does not know the object at all, and s1 alone makes the clone
+    stop_osd $dir $s2 || return 1
+    timeout 120 rados -p $POOL put obj $dir/data || return 1
+    timeout 120 rados -p $POOL mksnap snap || return 1
+    stop_osd $dir $p || return 1
+    timeout 120 rados -p $POOL put obj $dir/4k --offset 16384 || return 1
+    dd if=$dir/4k of=$dir/data bs=4096 seek=4 conv=notrunc 2>/dev/null
+
+    # The primary may not recover anything by itself. It gets the head from s1
+    # because a client needs it, but not the clone.
+    start_osd $p --osd-max-backfills=0 || return 1
+    wait_for_pg_active $pgid || return 1
+    timeout 120 rados -p $POOL get obj $dir/out || return 1
+    if ! cmp $dir/data $dir/out; then
+        echo "WRONG obj: not what was written"
+        return 1
+    fi
+    stop_osd $dir $s1 || return 1
+    stop_osd $dir $p || return 1
+    # s2 has nothing, but mark_unfound_lost would want to ask it first
+    ceph osd lost $s1 --yes-i-really-mean-it || return 1
+    ceph osd lost $s2 --yes-i-really-mean-it || return 1
+    start_osd $p || return 1
+    wait_for_pg_active $pgid || return 1
+    wait_for_unfound $pgid obj || return 1
+    if ! timeout 60 ceph pg $pgid list_unfound | jq -e '.num_unfound == 1'; then
+        timeout 60 ceph pg $pgid list_unfound
+        echo "SETUP FAILED: not the clone alone is unfound"
+        return 1
+    fi
+
+    timeout 120 ceph pg $pgid mark_unfound_lost delete || return 1
+    local i missing
+    for ((i = 0; i < 60; i++)); do
+        missing=$(timeout 60 ceph pg $pgid list_unfound | jq .num_missing)
+        [ "$missing" = 0 ] && break
+        sleep 1
+    done
+    if [ "$missing" != 0 ]; then
+        echo "WRONG: the recovery of $missing deletes does not end"
+        return 1
+    fi
+    start_osd $s2 || return 1
+    start_osd $s1 || return 1
+    wait_for_clean || return 1
+
+    # a new interval would empty the cache, so there may be none from here on
+    timeout 120 rados -p $POOL -s snap get obj $dir/out > $dir/get.out 2>&1
+    if ! grep -q 'No such file' $dir/get.out; then
+        cat $dir/get.out
+        echo "WRONG obj: it is there at the snapshot, or the read hangs"
+        return 1
+    fi
+    # the repair finds that s2 cannot read the head
+    local out
+    out=$(CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.$s2) \
+        injectdataerr $POOL obj)
+    if [ "$out" != ok ]; then
+        echo "SETUP FAILED: injectdataerr for obj: '$out'"
+        return 1
+    fi
+    local pid=$(cat $dir/osd.$s2.pid)
+    local log=$dir/osd.$p.log
+    local first=$(($(wc -l < $log) + 1))
+    ceph pg repair $pgid || return 1
+    for ((i = 0; i < 120; i++)); do
+        if ! kill -0 $pid 2>/dev/null; then
+            tail -n 30 $dir/osd.$s2.log
+            echo "WRONG: osd.$s2 has aborted when the head came"
+            return 1
+        fi
+        tail -n +$first $log | grep -q '::on_global_recover: .*:obj:head' && break
+        sleep 1
+    done
+    if [ $i = 120 ]; then
+        echo "SETUP FAILED: the repair has not pushed the head"
+        return 1
+    fi
+    if ! tail -n +$first $log | grep 'calc_head_subsets .* candidate prev .* overlap \['; then
+        echo "SETUP FAILED: nobody looked at the clone for the recovery of the head"
+        return 1
+    fi
+
+    wait_for_clean || return 1
+    # with each OSD down in turn, so that every copy has to be right
+    for id in $p $s1 $s2; do
+        stop_osd $dir $id || return 1
+        wait_for_pg_active $pgid || return 1
+        timeout 120 rados -p $POOL get obj $dir/out || return 1
+        if ! cmp $dir/data $dir/out; then
+            echo "WRONG obj: not what was written, without osd.$id"
+            return 1
+        fi
+        start_osd $id || return 1
+        wait_for_clean || return 1
+    done
+    no_osd_crashed $dir || return 1
+}
+
+# deletes_at_once <log> <first line>: how many objects are being deleted at
+# the same time by the recovery, at most
+function deletes_at_once() {
+    tail -n +$2 $1 |
+        sed -nE -e "s/.*::recover_delete: (.*), [0-9]+'[0-9]+$/begin \1/p" \
+                -e 's/.*::on_global_recover: ([^ ]*).*/end \1/p' |
+        awk '
+        $1 == "begin" && !($2 in running) { running[$2]; if (++n > max) max = n }
+        $1 == "end" && ($2 in running) { delete running[$2]; --n }
+        END { print max + 0 }'
+}
+
+# Backfill has stopped at many objects that cannot be read. When they are given
+# up, it deletes all of them. That has to be done a few at a time, as with the
+# objects that it copies.
+function TEST_mark_unfound_lost_many_in_backfill() {
+    local dir=$1
+    local OBJECTS=40
+
+    local OSDS="0 1 2 3"
+    # see TEST_mark_unfound_lost_in_backfill
+    local OSD_ARGS="--$STORE-debug-inject-read-err=true"
+    OSD_ARGS+=" --osd-min-pg-log-entries=1 --osd-max-pg-log-entries=2 --osd-pg-log-trim-min=1"
+    setup_cluster $dir erasure || return 1
+    local pgid=$(ceph osd map $POOL lost1 -f json | jq -r .pgid)
+    local -a acting=($(get_osds $POOL lost1))
+    dd if=/dev/urandom of=$dir/data bs=1024 count=16 2>/dev/null
+    local i
+    for ((i = 1; i <= OBJECTS; i++)); do
+        timeout 120 rados -p $POOL put lost$i $dir/data || return 1
+    done
+    timeout 120 rados -p $POOL put kept $dir/data || return 1
+    for ((i = 1; i <= OBJECTS; i++)); do
+        fail_shards lost$i 1 2 || return 1
+    done
+
+    # there is no limit yet, so backfill comes to all of the objects
+    echo "acting ${acting[*]}: moving shard 2 away from osd.${acting[2]}"
+    ceph osd out ${acting[2]} || return 1
+    wait_for_unfound $pgid lost1 || return 1
+    local unfound
+    for ((i = 0; i < 60; i++)); do
+        unfound=$(timeout 60 ceph pg $pgid list_unfound | jq .num_unfound)
+        [ "$unfound" = $OBJECTS ] && break
+        sleep 1
+    done
+    if [ "$unfound" != $OBJECTS ] ||
+           ! timeout 60 ceph pg $pgid query |
+               jq -e '.state | test("backfill_unfound")' >/dev/null; then
+        echo "SETUP FAILED: backfill has stopped at $unfound objects, not $OBJECTS"
+        return 1
+    fi
+
+    ceph config set osd crimson_osd_scheduler_concurrency 3 || return 1
+    for ((i = 0; i < 30; i++)); do
+        [ "$(CEPH_ARGS='' ceph --admin-daemon $(get_asok_path osd.${acting[0]}) \
+                config get crimson_osd_scheduler_concurrency |
+                jq -r .crimson_osd_scheduler_concurrency)" = 3 ] && break
+        sleep 1
+    done
+    if [ $i = 30 ]; then
+        echo "SETUP FAILED: osd.${acting[0]} still has no limit"
+        return 1
+    fi
+    local log=$dir/osd.${acting[0]}.log
+    local first=$(($(wc -l < $log) + 1))
+    timeout 300 ceph pg $pgid mark_unfound_lost delete || return 1
+    wait_for_clean || return 1
+
+    local n=$(deletes_at_once $log $first)
+    echo "at most $n of $OBJECTS objects were deleted at once"
+    if [ $n = 0 ]; then
+        echo "SETUP FAILED: the recovery has deleted nothing"
+        return 1
+    fi
+    # Two slots are for the recovery, and one object is deleted without. The
+    # rest is for what the log shows late.
+    if [ $n -gt 8 ]; then
+        echo "WRONG: $n objects were deleted at once, with a limit of 3 operations"
+        return 1
+    fi
+    for ((i = 1; i <= OBJECTS; i++)); do
+        is_gone lost$i || return 1
+    done
+    timeout 120 rados -p $POOL get kept $dir/out || return 1
+    cmp $dir/data $dir/out || return 1
+    no_osd_crashed $dir || return 1
+}
+
+# Only a clone is lost, and its head is not. Once the clone has been deleted, a
+# rollback to its snapshot has nothing to copy: it removes the object, as if
+# that had not been there when the snapshot was taken.
+function TEST_rollback_to_lost_clone() {
+    local dir=$1
+
+    setup_cluster $dir erasure || return 1
+    local pgid=$(ceph osd map $POOL lost -f json | jq -r .pgid)
+    local -a acting=($(get_osds $POOL lost))
+    local p=${acting[0]} s1=${acting[1]} s2=${acting[2]}
+    echo "pg $pgid: primary osd.$p, then osd.$s1 and osd.$s2"
+    local id
+    for id in $OSDS; do
+        save_cmdline $dir $id || return 1
+    done
+    local name
+    for name in old new newer; do
+        dd if=/dev/urandom of=$dir/$name bs=1024 count=64 2>/dev/null
+    done
+    timeout 120 rados -p $POOL put lost $dir/old || return 1
+    timeout 120 rados -p $POOL mksnap snap || return 1
+
+    # The primary and s1 make the clone. s2 gets the head when it is written to
+    # again, and no clone, as the recovery is on hold. Then s1 is gone.
+    stop_osd $dir $s2 || return 1
+    timeout 120 rados -p $POOL put lost $dir/new || return 1
+    ceph osd set norecover || return 1
+    start_osd $s2 || return 1
+    wait_for_pg_active $pgid || return 1
+    timeout 120 rados -p $POOL put lost $dir/newer || return 1
+    stop_osd $dir $s1 || return 1
+    # see ec-unfound-object.sh
+    ceph osd lost $s1 --yes-i-really-mean-it || return 1
+    ceph osd unset norecover || return 1
+    wait_for_unfound $pgid lost || return 1
+    timeout 60 ceph pg $pgid list_unfound > $dir/unfound
+    if ! jq -e '.num_unfound == 1' $dir/unfound ||
+            ! timeout 60 rados -p $POOL get lost $dir/out ||
+            ! cmp $dir/newer $dir/out; then
+        cat $dir/unfound
+        echo "SETUP FAILED: it is not just the clone that is unfound"
+        return 1
+    fi
+
+    timeout 120 ceph pg $pgid mark_unfound_lost delete || return 1
+    if ! timeout 60 rados -p $POOL get lost $dir/out ||
+            ! cmp $dir/newer $dir/out; then
+        echo "WRONG: the head is not there any more"
+        return 1
+    fi
+    local result=0
+    if ! timeout 60 rados -p $POOL rollback lost snap; then
+        echo "WRONG: the rollback fails"
+        result=1
+    fi
+    no_osd_crashed $dir || return 1
+    is_gone lost || result=1
+
+    start_osd $s1 || return 1
+    wait_for_clean || return 1
+    is_gone lost || result=1
+    # a new object of the same name
+    timeout 120 rados -p $POOL put lost $dir/new || return 1
+    timeout 120 rados -p $POOL get lost $dir/out || return 1
+    cmp $dir/new $dir/out || result=1
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
 main mark-unfound-lost "$@"
