@@ -4841,6 +4841,22 @@ int OSD::shutdown()
     for (auto pg : pgs) {
       pg->shutdown();
     }
+    // merge sources that still wait for their target are not in a slot any
+    // more, and the target will not come for them
+    decltype(merge_waiters) waiters;
+    {
+      std::lock_guard l(merge_lock);
+      waiters.swap(merge_waiters);
+    }
+    for (auto& [epoch, targets] : waiters) {
+      for (auto& [target, sources] : targets) {
+	for (auto& [source, pg] : sources) {
+	  dout(10) << "dropping merge source " << source << " of " << target
+		   << dendl;
+	  pgs.push_back(pg);
+	}
+      }
+    }
     // pg->shutdown() waits until the PG's transactions are submitted,
     // not until they commit. The map that marks this OSD down starts a
     // new interval in each PG just now, and the on-commit callback of
