@@ -37,11 +37,15 @@ function run() {
 POOL=ecpool
 OSDS="0 1 2"
 OSD_ARGS=
+EC_PROFILE="k=2 m=1"
 # writes that complete while some shards are stopped
 KEPT_WRITES=
+# Set: only the primary and the shards that missed the writes die, and the
+# primary does not come back before the first check.
+PRIMARY_LOST=
 
-# Three crimson OSDs on object store $2 and a k=2 m=1 pool with one PG, so
-# that all objects have the same primary and one log.
+# Crimson OSDs $OSDS on object store $2 and an EC pool with one PG, so that
+# all objects have the same primary and one log.
 function setup_cluster() {
     local dir=$1
     local store=$2
@@ -59,7 +63,7 @@ function setup_cluster() {
         run_crimson_osd $dir $id "${store_args[@]}" $OSD_ARGS \
             --crimson-reactor-backend=epoll --debug-osd=20 || return 1
     done
-    ceph osd erasure-code-profile set ecprofile k=2 m=1 \
+    ceph osd erasure-code-profile set ecprofile $EC_PROFILE \
         crush-failure-domain=osd || return 1
     create_pool $POOL 1 1 erasure ecprofile || return 1
     ceph osd pool set $POOL allow_ec_overwrites true || return 1
@@ -125,6 +129,9 @@ function commits() {
 # reply: the first write must need a shard that does not apply it.
 #
 # Before that, run the functions in $KEPT_WRITES. These writes must complete.
+#
+# Afterwards all OSDs are up, except the one named in $lost, which the caller
+# must declare. It is empty unless $PRIMARY_LOST is set.
 function interrupted_writes() {
     local dir=$1
     local positions=$2
@@ -193,16 +200,27 @@ function interrupted_writes() {
             result=1
         fi
     done
-    for id in ${appliers[@]}; do
-        kill -KILL $(cat $dir/osd.$id.pid)
-    done
+    if [ -n "$PRIMARY_LOST" ]; then
+        lost=$primary
+        kill -KILL $(cat $dir/osd.$lost.pid)
+    else
+        for id in ${appliers[@]}; do
+            kill -KILL $(cat $dir/osd.$id.pid)
+        done
+    fi
     wait ${clients[@]} 2>/dev/null
     [ $result = 0 ] || return 1
 
-    start_osds $OSDS || return 1
-    ceph osd unset nodown || return 1
-    ceph osd unset noout || return 1
-    wait_for_clean || return 1
+    if [ -n "$lost" ]; then
+        start_osds ${frozen[@]} || return 1
+        ceph osd unset nodown || return 1
+        ceph osd down $lost || return 1
+        wait_for_osd down $lost || return 1
+        wait_for_peered || return 1
+    else
+        start_osds $OSDS || return 1
+        ceph osd unset nodown || return 1
+    fi
 }
 
 function make_file() {
@@ -382,8 +400,16 @@ function rollback_test() {
     if [ -n "$KEPT_WRITES" ]; then
         make_kept_objects $dir || return 1
     fi
+    local lost=
     interrupted_writes $dir "$positions" $WRITES || return 1
     local result=0
+    if [ -n "$lost" ]; then
+        echo "without osd.$lost, which was the primary"
+        check_old $dir || result=1
+        start_osds $lost || return 1
+    fi
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
     check_old_on_every_shard $dir || result=1
     no_osd_crashed $dir || result=1
     [ $result = 0 ] || return 1
@@ -440,6 +466,34 @@ function TEST_kept_and_rollback_bluestore() {
 
 function TEST_kept_and_rollback_seastore() {
     kept_and_rollback_test $1 seastore
+}
+
+# The primary dies and stays down. The other shard that applied the writes
+# keeps running, so it has to undo them without a restart, and the PG can
+# serve reads again before the old primary is back.
+function lost_primary_test() {
+    local OSDS="0 1 2 3"
+    local EC_PROFILE="k=2 m=2"
+    local PRIMARY_LOST=yes
+    rollback_test "$@"
+}
+
+# a data shard, which is never the primary
+function TEST_rollback_lost_primary_data_bluestore() {
+    lost_primary_test $1 bluestore "0 1"
+}
+
+function TEST_rollback_lost_primary_data_seastore() {
+    lost_primary_test $1 seastore "0 1"
+}
+
+# the first parity shard, which becomes the primary
+function TEST_rollback_lost_primary_parity_bluestore() {
+    lost_primary_test $1 bluestore "0 2"
+}
+
+function TEST_rollback_lost_primary_parity_seastore() {
+    lost_primary_test $1 seastore "0 2"
 }
 
 # Writes that completed stay after every OSD was killed, and leave nothing.
