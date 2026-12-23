@@ -1260,7 +1260,7 @@ private:
 
     void maybe_update_eviction_mode() {
       if (has_cold_tier()) {
-        auto main_alive_ratio = main_cleaner->get_stat().get_used_raw_ratio();
+        auto main_alive_ratio = main_cleaner->get_used_ratio();
         eviction_state.maybe_update_eviction_mode(main_alive_ratio);
       }
     }

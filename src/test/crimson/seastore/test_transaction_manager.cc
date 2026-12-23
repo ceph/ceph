@@ -1194,6 +1194,17 @@ struct transaction_manager_test_t :
     });
   }
 
+  void test_no_eviction_if_empty() {
+    ASSERT_TRUE(epm->background_process.has_cold_tier());
+    run_async([this] {
+      auto &background = epm->background_process;
+      background.eviction_state.init(
+	0.1, 0.2, 0.3, epm->hot_tier_generations);
+      background.maybe_update_eviction_mode();
+      EXPECT_TRUE(background.eviction_state.is_stop_mode());
+    });
+  }
+
   // The OSD reads and logs them periodically with crimson_osd_stat_interval
   void test_device_stats() {
     run_async([this] {
@@ -2598,6 +2609,12 @@ TEST_P(tm_single_device_test_t, random_writes_concurrent)
 TEST_P(tm_multi_device_test_t, random_writes_concurrent)
 {
   test_random_writes_concurrent();
+}
+
+// The journal of a random block device is half of the hot tier here
+TEST_P(tm_multi_tier_device_test_t, no_eviction_if_empty)
+{
+  test_no_eviction_if_empty();
 }
 
 TEST_P(tm_multi_tier_device_test_t, evict)

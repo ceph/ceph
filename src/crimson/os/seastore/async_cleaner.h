@@ -1336,6 +1336,11 @@ public:
 
   virtual double get_alive_ratio() const = 0;
 
+  // How full the space for extents is, which is what eviction can change
+  virtual double get_used_ratio() const {
+    return get_stat().get_used_raw_ratio();
+  }
+
   using clean_space_ertr = base_ertr;
   using clean_space_ret = clean_space_ertr::future<>;
   virtual clean_space_ret clean_space() = 0;
@@ -1895,6 +1900,11 @@ public:
   double get_alive_ratio() const final {
     return get_used_bytes() /
       (double)(get_total_bytes() - get_journal_bytes());
+  }
+
+  // get_stat() has the journal as used space
+  double get_used_ratio() const final {
+    return get_alive_ratio();
   }
 
   void print(std::ostream &, bool is_detailed) const final;
