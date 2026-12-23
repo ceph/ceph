@@ -5032,6 +5032,21 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_nsfs_adoption_deny_root_bypass_governance
+  type: bool
+  level: advanced
+  desc: Match NooBaa's refusal of governance bypass on an imported account root
+  long_desc: Meaningful only when rgw_nsfs_noobaa_config_root names a NooBaa configuration store.
+    NooBaa refuses an account that does not carry allow_bypass_governance when deleting an object under GOVERNANCE retention;
+    RGW's root user is unrestricted on what it account owns, by default.
+    Set this to make the import attach user policy as a noobaa-deny-bypass-governance to root users,
+    denying s3:BypassGovernanceRetention and allowing the rest, so the refusal survives the migration.
+  default: false
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_noobaa_config_root
+  with_legacy: true
 - name: rgw_nsfs_adoption_report_dir
   type: str
   level: advanced

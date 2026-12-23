@@ -188,7 +188,12 @@ int build_import_plan(const DoutPrefixProvider* dpp, CephContext* cct,
      * in a policy still resolves. */
     e.display_name = id.name;
     e.anonymous = id.is_anonymous();
-    if (!e.anonymous && !id.posix.allow_bypass_governance) {
+    /* If rgw_nsfs_adoption_deny_root_bypass_governance enabled the policy is refusal,
+     * so nothing widens NooBaa's policy and there is no need to report;
+     * the root user that where refused are counted in the import's result (root_user_denies_written). */
+    if (!e.anonymous && !id.posix.allow_bypass_governance &&
+	!cct->_conf.get_val<bool>(
+	    "rgw_nsfs_adoption_deny_root_bypass_governance")) {
       plan.widened.push_back(
 	  "account " + label(id) + ":  NooBaa did not allow it to bypass "
 	  "governance retention, and as RGW's account root it can");
