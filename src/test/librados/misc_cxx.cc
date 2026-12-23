@@ -1368,6 +1368,163 @@ TEST_P(LibRadosMiscPP, OmapHeaderAfterWrites) {
   expect_omap_header(ioctx, oid, "h6");
 }
 
+// The writes and truncates of CephFS have a truncate_seq, because a truncate
+// by the MDS can get to the OSD before a write that a client sent earlier.
+// librados has no functions for them.
+class CephFSWriteOperation : public ObjectWriteOperation {
+public:
+  // cut off what is behind size, as the MDS does
+  void trimtrunc(uint32_t truncate_seq, uint64_t size) {
+    OSDOp& osd_op = impl->o.add_op(CEPH_OSD_OP_TRIMTRUNC);
+    osd_op.op.extent.truncate_seq = truncate_seq;
+    osd_op.op.extent.truncate_size = size;
+  }
+  void write_seq(uint64_t off, const std::string& data,
+                 uint32_t truncate_seq, uint64_t truncate_size) {
+    bufferlist bl;
+    bl.append(data);
+    impl->o.add_data(CEPH_OSD_OP_WRITE, off, data.length(), bl);
+    OSDOp& osd_op = impl->o.ops.back();
+    osd_op.op.extent.truncate_seq = truncate_seq;
+    osd_op.op.extent.truncate_size = truncate_size;
+  }
+  void read(uint64_t off, uint64_t len, bufferlist* data, int* rval) {
+    impl->o.read(off, len, data, rval, nullptr);
+  }
+};
+
+static void expect_data(IoCtx& ioctx, const std::string& oid,
+                        const std::string& expected)
+{
+  bufferlist got;
+  ASSERT_EQ((int)expected.length(),
+            ioctx.read(oid, got, expected.length() + 4096, 0));
+  ASSERT_EQ(expected, got.to_str());
+}
+
+static void check_trimtrunc(IoCtx& ioctx)
+{
+  const std::string oid = "trimtrunc";
+  std::string data(8192, 'x');
+  {
+    // a file can have holes
+    CephFSWriteOperation op;
+    op.trimtrunc(2, 5000);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    ASSERT_EQ(-ENOENT, ioctx.stat(oid, nullptr, nullptr));
+  }
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  {
+    CephFSWriteOperation op;
+    op.trimtrunc(2, 5000);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    data.resize(5000);
+    ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+  }
+  {
+    // an older write: only the part before the end is written
+    CephFSWriteOperation op;
+    op.write_seq(4000, std::string(4000, 'y'), 1, 8192);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    data.replace(4000, 1000, 1000, 'y');
+    ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+  }
+  {
+    // The same behind a read. On an EC pool, a classic OSD executes the request
+    // again when it has the data for the read.
+    bufferlist got;
+    int rval = 0;
+    CephFSWriteOperation op;
+    op.read(0, 100, &got, &rval);
+    op.write_seq(4000, std::string(4000, 'z'), 1, 8192);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    data.replace(4000, 1000, 1000, 'z');
+    ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+  }
+  {
+    // an older truncate
+    CephFSWriteOperation op;
+    op.trimtrunc(1, 100);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+  }
+  {
+    // the object can be shorter than its part of the file
+    CephFSWriteOperation op;
+    op.trimtrunc(3, 6000);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+    data.resize(6000, '\0');
+    ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+  }
+}
+
+TEST_P(LibRadosMiscPP, TrimTrunc) {
+  check_trimtrunc(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, TrimTrunc) {
+  ASSERT_NO_FATAL_FAILURE(set_allow_ec_overwrites());
+  check_trimtrunc(ioctx);
+}
+
+// WRITESAME has no truncate_seq, so it counts as older than any truncate that
+// has one, as a write by librados does.
+TEST_P(LibRadosMiscPP, WriteSameAfterTrimTrunc) {
+  const std::string oid = "writesame_trimtrunc";
+  std::string data(8192, 'x');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  CephFSWriteOperation trunc;
+  trunc.trimtrunc(2, 5000);
+  ASSERT_EQ(0, ioctx.operate(oid, &trunc));
+  data.resize(5000);
+
+  ObjectWriteOperation behind_end;
+  behind_end.writesame(8192, 4096, bl_of(std::string(512, 'y')));
+  ASSERT_EQ(0, ioctx.operate(oid, &behind_end));
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+
+  ObjectWriteOperation across_end;
+  across_end.writesame(4096, 4096, bl_of(std::string(512, 'y')));
+  ASSERT_EQ(0, ioctx.operate(oid, &across_end));
+  data.replace(4096, 5000 - 4096, 5000 - 4096, 'y');
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+// A truncate to the size that the object has changes only its truncate_seq.
+// Check that it is stored: the new interval drops what the OSD has in memory.
+static void check_trimtrunc_same_size(Rados& cluster, IoCtx& ioctx,
+                                      const std::string& pool_name)
+{
+  const std::string oid = "trimtrunc_same_size";
+  const std::string data(5000, 'x');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  {
+    CephFSWriteOperation op;
+    op.trimtrunc(2, data.length());
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+  force_new_interval(cluster, pool_name);
+  if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) {
+    return;
+  }
+  CephFSWriteOperation old_write;
+  old_write.write_seq(data.length(), "old", 1, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &old_write));
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+TEST_P(LibRadosMiscPP, TrimTruncSameSize) {
+  check_trimtrunc_same_size(cluster, ioctx, pool_name);
+}
+
+TEST_P(LibRadosMiscECPP, TrimTruncSameSize) {
+  ASSERT_NO_FATAL_FAILURE(set_allow_ec_overwrites());
+  check_trimtrunc_same_size(cluster, ioctx, pool_name);
+}
+
 TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   bufferlist bl1;
   bl1.append("ceph");

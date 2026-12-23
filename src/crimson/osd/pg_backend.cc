@@ -649,6 +649,9 @@ PGBackend::write_iertr::future<> PGBackend::_truncate(
     }
     truncate_update_size_and_usage(delta_stats, os.oi, offset);
     os.oi.clear_data_digest();
+  } else {
+    // no data changes, but log the op and store the new truncate_seq
+    txn.nop();
   }
   delta_stats.num_wr++;
   return write_ertr::now();
@@ -863,37 +866,15 @@ PGBackend::write_iertr::future<> PGBackend::write_same(
   if (!is_offset_and_length_valid(op.writesame.offset, len)) {
     return crimson::ct_error::file_too_large::make();
   }
-  ceph::bufferlist repeated_indata;
+  // see PrimaryLogPG::do_writesame()
+  OSDOp write_op{CEPH_OSD_OP_WRITE};
+  write_op.op.extent.offset = op.writesame.offset;
+  write_op.op.extent.length = len;
+  write_op.op.flags = op.flags;
   for (uint64_t size = 0; size < len; size += op.writesame.data_length) {
-    repeated_indata.append(osd_op.indata);
+    write_op.indata.append(osd_op.indata);
   }
-  maybe_create_new_object(os, txn, delta_stats);
-
-  // Compute data digest before the write consumes repeated_indata
-  bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
-  const uint64_t offset = op.writesame.offset;
-  if (offset == 0 && len >= os.oi.size && !skip_data_digest) {
-    // Writing whole object from start: fresh digest
-    os.oi.set_data_digest(repeated_indata.crc32c(-1));
-  } else if (offset == os.oi.size && os.oi.is_data_digest()) {
-    // Appending to end with an existing digest
-    if (skip_data_digest) {
-      os.oi.clear_data_digest();
-    } else {
-      os.oi.set_data_digest(repeated_indata.crc32c(os.oi.data_digest));
-    }
-  } else {
-    // Partial write or overwrite: digest no longer valid
-    os.oi.clear_data_digest();
-  }
-
-  txn.write(coll->get_cid(), ghobject_t{os.oi.soid},
-            op.writesame.offset, len,
-            std::move(repeated_indata), op.flags);
-  update_size_and_usage(delta_stats, osd_op_params.modified_ranges,
-                        os.oi, op.writesame.offset, len);
-  osd_op_params.clean_regions.mark_data_region_dirty(op.writesame.offset, len);
-  return seastar::now();
+  return write(os, write_op, txn, osd_op_params, delta_stats);
 }
 
 PGBackend::write_iertr::future<> PGBackend::writefull(
