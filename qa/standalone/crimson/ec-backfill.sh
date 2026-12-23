@@ -84,8 +84,21 @@ function no_osd_crashed() {
     fi
 }
 
+# The state as the primary has it now. What 'ceph pg ls' shows is some
+# seconds old.
 function pg_state() {
-    ceph pg ls-by-pool $POOL -f json | jq -r '.pg_stats[0].state'
+    local pgid=$(ceph osd map $POOL obj -f json | jq -r .pgid)
+    timeout 60 ceph pg $pgid query | jq -r .state
+}
+
+# With 0 every backfill waits until the number is raised again.
+function set_max_backfills() {
+    local number=$1
+    local id
+    for id in $OSDS; do
+        CEPH_ARGS='' timeout 60 ceph --admin-daemon $(get_asok_path osd.$id) \
+            config set osd_max_backfills $number || return 1
+    done
 }
 
 function backfill_happened() {
@@ -220,7 +233,8 @@ function check_hot_objects() {
 }
 
 # Clients overwrite the same few objects, make clones of them, and create and
-# remove others, all the time while a shard is backfilled.
+# remove others, all the time while a shard is backfilled. The backfill is
+# held back until they run.
 function backfill_with_writes() {
     local dir=$1
     local position=$2
@@ -234,29 +248,39 @@ function backfill_with_writes() {
     local oid n
     for oid in $HOT; do
         make_file $dir/$oid 64
-        rados -p $POOL put $oid $dir/$oid || return 1
+        timeout 120 rados -p $POOL put $oid $dir/$oid || return 1
     done
     for n in $(seq 1 40); do
-        rados -p $POOL put removed$n $dir/hot1 || return 1
+        timeout 120 rados -p $POOL put removed$n $dir/hot1 || return 1
     done
 
+    set_max_backfills 0 || return 1
     move_shard $position || return 1
-    local round=0 in_backfill=0 clean=0
-    while [ $clean = 0 ]; do
+    local i
+    for ((i = 0; i < 60; i++)); do
+        [[ "$(pg_state)" == *backfill_wait* ]] && break
+        sleep 1
+    done
+    if [ $i = 60 ]; then
+        echo "no backfill is waiting: this test says nothing"
+        timeout 60 ceph pg ls-by-pool $POOL
+        return 1
+    fi
+    local round=0 in_backfill=0
+    while true; do
         case "$(pg_state)" in
             *backfilling*) in_backfill=$((in_backfill + 1));;
             *backfill*|*remapped*|*degraded*|*recover*|*peering*|*activating*);;
-            # the state is some seconds old
-            *clean*) [ $in_backfill = 0 ] && [ $round -lt 100 ] || clean=1;;
+            *clean*) break;;
         esac
         round=$((round + 1))
         if [ $round = 1000 ]; then
             echo "the PG does not get clean"
-            ceph pg ls-by-pool $POOL
+            timeout 60 ceph pg ls-by-pool $POOL
             return 1
         fi
         if [ $((round % 4)) = 2 ] && [ $round -lt 40 ]; then
-            rados -p $POOL mksnap snap$round || return 1
+            timeout 120 rados -p $POOL mksnap snap$round || return 1
             for oid in $HOT; do
                 cp $dir/$oid $dir/at.snap$round.$oid
             done
@@ -266,10 +290,13 @@ function backfill_with_writes() {
             hot_write $dir $oid &
             clients+=($!)
         done
+        if [ $round = 4 ]; then
+            set_max_backfills 1 || return 1
+        fi
         if [ $round -le 40 ]; then
             make_file $dir/added$round.data 20
-            rados -p $POOL put added$round $dir/added$round.data || return 1
-            rados -p $POOL rm removed$round || return 1
+            timeout 120 rados -p $POOL put added$round $dir/added$round.data || return 1
+            timeout 120 rados -p $POOL rm removed$round || return 1
             touch $dir/removed$round.gone
         fi
         local client
@@ -323,19 +350,19 @@ function TEST_backfill_clone_without_its_newest_snap() {
     setup_cluster $dir || return 1
     make_file $dir/clone.old 100
     make_file $dir/clone.new 80
-    rados -p $POOL put obj $dir/clone.old || return 1
-    rados -p $POOL mksnap snap1 || return 1
-    rados -p $POOL mksnap snap2 || return 1
-    rados -p $POOL put obj $dir/clone.new || return 1
-    rados -p $POOL rmsnap snap2 || return 1
+    timeout 120 rados -p $POOL put obj $dir/clone.old || return 1
+    timeout 120 rados -p $POOL mksnap snap1 || return 1
+    timeout 120 rados -p $POOL mksnap snap2 || return 1
+    timeout 120 rados -p $POOL put obj $dir/clone.new || return 1
+    timeout 120 rados -p $POOL rmsnap snap2 || return 1
     # the clone has two snapshots until it is trimmed
     local i
     for ((i = 0; i < 60; i++)); do
-        rados -p $POOL listsnaps obj |
+        timeout 120 rados -p $POOL listsnaps obj |
             awk '$1 ~ /^[0-9]+$/ {n = split($2, snaps, ",")} END {exit n != 1}' && break
         sleep 1
     done
-    rados -p $POOL listsnaps obj
+    timeout 120 rados -p $POOL listsnaps obj
     if [ $i = 60 ]; then
         echo "snap2 was not trimmed"
         return 1
@@ -381,16 +408,16 @@ function backfill_of_an_old_shard() {
     local n
     for n in $(seq 1 30); do
         make_file $dir/obj$n.data $((20 + n))
-        rados -p $POOL put obj$n $dir/obj$n.data || return 1
+        timeout 120 rados -p $POOL put obj$n $dir/obj$n.data || return 1
     done
-    rados -p $POOL mksnap snap1 || return 1
+    timeout 120 rados -p $POOL mksnap snap1 || return 1
     mkdir $dir/snapped
     for n in $(seq 1 30); do
         cp $dir/obj$n.data $dir/snapped/obj$n
     done
     for n in $(seq 1 5); do
         make_file $dir/obj$n.data $((20 + n))
-        rados -p $POOL put obj$n $dir/obj$n.data || return 1
+        timeout 120 rados -p $POOL put obj$n $dir/obj$n.data || return 1
     done
 
     local -a acting=($(get_osds $POOL obj))
@@ -400,10 +427,10 @@ function backfill_of_an_old_shard() {
     wait_for_peered || return 1
     for n in $(seq 6 20) $(seq 31 40); do
         make_file $dir/obj$n.data $((30 + n))
-        rados -p $POOL put obj$n $dir/obj$n.data || return 1
+        timeout 120 rados -p $POOL put obj$n $dir/obj$n.data || return 1
     done
     for n in $(seq 21 30); do
-        rados -p $POOL rm obj$n || return 1
+        timeout 120 rados -p $POOL rm obj$n || return 1
         rm $dir/obj$n.data
     done
     start_osd $id || return 1
