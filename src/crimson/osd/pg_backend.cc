@@ -299,11 +299,11 @@ PGBackend::read(const ObjectState& os, stored_object_t stored, OSDOp& osd_op,
       return read_errorator::now();
     }
   }
-  return _read(oi.soid, stored.size, offset, length, op.flags).safe_then_interruptible(
+  return _read(oi.soid, stored.size, offset, length, op.flags).safe_then_interruptible_tuple(
     [&delta_stats, &oi, &osd_op, stored](auto&& bl) -> read_errorator::future<> {
     if (!_read_verify_data(oi, bl, stored)) {
       // crc mismatches
-      return crimson::ct_error::input_output_error::make();
+      return crimson::ct_error::object_corrupted::make();
     }
     logger().debug("read: data length: {}", bl.length());
     osd_op.op.extent.length = bl.length();
@@ -312,7 +312,10 @@ PGBackend::read(const ObjectState& os, stored_object_t stored, OSDOp& osd_op,
     delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
     osd_op.outdata = std::move(bl);
     return read_errorator::now();
-  });
+  }, crimson::ct_error::input_output_error::handle([] {
+    return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+  }),
+  read_errorator::pass_further{});
 }
 
 PGBackend::read_ierrorator::future<>
@@ -358,11 +361,11 @@ PGBackend::sparse_read(const ObjectState& os, stored_object_t stored, OSDOp& osd
   if (is_erasure()) {
     // TODO: implement sparse read properly for EC pools with direct reads.
     return _read(os.oi.soid, stored.size, offset, adjusted_length, op.flags
-    ).safe_then_interruptible(
+    ).safe_then_interruptible_tuple(
       [&delta_stats, &os, &osd_op, offset, stored](auto&& bl) -> read_errorator::future<> {
       if (!_read_verify_data(os.oi, bl, stored)) {
         // crc mismatches
-        return crimson::ct_error::input_output_error::make();
+        return crimson::ct_error::object_corrupted::make();
       }
       osd_op.op.extent.length = bl.length();
       std::map<uint64_t, uint64_t> extents = {{offset, bl.length()}};
@@ -373,7 +376,10 @@ PGBackend::sparse_read(const ObjectState& os, stored_object_t stored, OSDOp& osd
       delta_stats.num_rd++;
       delta_stats.num_rd_kb += shift_round_up(osd_op.op.extent.length, 10);
       return read_errorator::make_ready_future<>();
-    });
+    }, crimson::ct_error::input_output_error::handle([] {
+      return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+    }),
+    read_errorator::pass_further{});
   }
 
   return interruptor::make_interruptible(
@@ -387,7 +393,7 @@ PGBackend::sparse_read(const ObjectState& os, stored_object_t stored, OSDOp& osd
       return interruptor::make_interruptible(
         crimson::os::with_store<&crimson::os::FuturizedStore::Shard::readv>(
           store, coll, ghobject_t{os.oi.soid},
-          std::ref(extents), osd_op.op.flags)).safe_then_interruptible(
+          std::ref(extents), osd_op.op.flags)).safe_then_interruptible_tuple(
         [&delta_stats, &os, &osd_op, &extents, stored](auto&& bl) -> read_errorator::future<> {
         if (_read_verify_data(os.oi, bl, stored)) {
           osd_op.op.extent.length = bl.length();
@@ -401,9 +407,12 @@ PGBackend::sparse_read(const ObjectState& os, stored_object_t stored, OSDOp& osd
           return read_errorator::make_ready_future<>();
         } else {
           // crc mismatches
-          return crimson::ct_error::input_output_error::make();
+          return crimson::ct_error::object_corrupted::make();
         }
-      });
+      }, crimson::ct_error::input_output_error::handle([] {
+        return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+      }),
+      read_errorator::pass_further{});
     });
   });
 }
@@ -2391,7 +2400,7 @@ PGBackend::read_ierrorator::future<> PGBackend::tmapget(
     return crimson::ct_error::enoent::make();
   }
 
-  return _read(oi.soid, stored_size, 0, oi.size, 0).safe_then_interruptible(
+  return _read(oi.soid, stored_size, 0, oi.size, 0).safe_then_interruptible_tuple(
     [&delta_stats, &osd_op](auto&& bl) -> read_errorator::future<> {
       logger().debug("PGBackend::tmapget: data length: {}", bl.length());
       osd_op.op.extent.length = bl.length();
@@ -2400,7 +2409,10 @@ PGBackend::read_ierrorator::future<> PGBackend::tmapget(
       delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
       osd_op.outdata = std::move(bl);
       return read_errorator::now();
-    });
+    }, crimson::ct_error::input_output_error::handle([] {
+      return read_errorator::future<>{crimson::ct_error::object_corrupted::make()};
+    }),
+    read_errorator::pass_further{});
 }
 
 void PGBackend::set_metadata(
