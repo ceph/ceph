@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab expandtab
 
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 
@@ -535,8 +536,13 @@ ReplicatedRecoveryBackend::prep_push(
   push_info.recovery_info.oi = obc->obs.oi;
   // Push the version of the data actually being sent (read under
   // the obc lock), not the need captured before the lock was taken:
-  // an async-target write can advance need in between
-  push_info.recovery_info.version = obc->obs.oi.version;
+  // an async-target write can advance need in between. If our copy has an
+  // older version than what the shard misses, nothing better will come: the
+  // shard is done with it, see check_copy_version().
+  std::ignore = check_copy_version(
+    pg.get_pg_whoami(), obc->obs.oi, missing_iter->second.need);
+  push_info.recovery_info.version =
+    std::max(obc->obs.oi.version, missing_iter->second.need);
   push_info.recovery_info.object_exist =
     missing_iter->second.clean_regions.object_is_exist();
   push_info.recovery_progress.omap_complete =
@@ -552,6 +558,71 @@ ReplicatedRecoveryBackend::prep_push(
     return push_op;
   });
 
+}
+
+bool ReplicatedRecoveryBackend::check_copy_version(
+  pg_shard_t shard,
+  const object_info_t& oi,
+  eversion_t need)
+{
+  LOG_PREFIX(ReplicatedRecoveryBackend::check_copy_version);
+  if (oi.version >= need) {
+    return true;
+  }
+  // a digest update leaves the user version as it is
+  if (const auto& log = pg.get_peering_state().get_pg_log().get_log();
+      log.logged_object(oi.soid)) {
+    if (const auto* entry = log.objects.at(oi.soid);
+	entry->is_modify() &&
+	entry->version == need &&
+	entry->prior_version == oi.version &&
+	entry->user_version == oi.user_version) {
+      INFODPP("{} has {} at {}, without the version of the digest update {}",
+	      pg, shard, oi.soid, oi.version, need);
+      return true;
+    }
+  }
+  auto msg = fmt::format(
+    "{} {} : osd.{} has version {}, but the last known one is {}",
+    pg.get_pgid(), oi.soid, shard.osd, oi.version, need);
+  ERRORDPP("{}", pg, msg);
+  pg.get_clog_error() << msg;
+  return false;
+}
+
+bool ReplicatedRecoveryBackend::take_pulled_copy(
+  pg_shard_t from,
+  const hobject_t& soid,
+  const object_info_t& oi,
+  eversion_t need)
+{
+  LOG_PREFIX(ReplicatedRecoveryBackend::take_pulled_copy);
+  if (check_copy_version(from, oi, need)) {
+    return true;
+  }
+  auto& copies = outdated_copies[soid];
+  copies[from] = oi.version;
+  // It is all that is left only if nobody has a later version, and nobody can
+  // turn up with one. Clients would read the old data, and write to it.
+  const auto& peering_state = pg.get_peering_state();
+  if (peering_state.get_missing_loc().get_locations(soid).size() > 1 ||
+      std::any_of(copies.begin(), copies.end(), [&oi](const auto& copy) {
+	return copy.second > oi.version;
+      })) {
+    INFODPP("{} not taking version {} of {}, there are other copies",
+	    pg, soid, oi.version, from);
+    return false;
+  }
+  if (!peering_state.all_unfound_are_queried_or_lost(
+	  peering_state.get_osdmap())) {
+    WARNDPP("{} not taking version {} of {}, "
+	    "an OSD that we have not asked may have version {}",
+	    pg, soid, oi.version, from, need);
+    return false;
+  }
+  WARNDPP("{} taking version {} of {}, nobody can have version {}",
+	  pg, soid, oi.version, from, need);
+  return true;
 }
 
 void ReplicatedRecoveryBackend::prepare_pull(
@@ -648,7 +719,7 @@ ReplicatedRecoveryBackend::build_push_op(
       // If requestor didn't know the version, use ours
       if (v == eversion_t()) {
         v = local_ver;
-      } else if (v != local_ver) {
+      } else if (progress.first && recovery_info.oi.version != local_ver) {
         ERRORDPP(
 	  "push {} v{} failed because local copy is {}",
 	  pg, recovery_info.soid, recovery_info.version, local_ver);
@@ -1164,9 +1235,26 @@ ReplicatedRecoveryBackend::handle_pull_response(
   if (push_op.version != eversion_t() && first) {
     md = get_md_from_push_op(push_op);
   }
+  bool outdated = false;
+  if (md) {
+    pg_missing_item missing;
+    pg.get_local_missing().is_missing(push_op.soid, &missing);
+    if (take_pulled_copy(m->from, push_op.soid, md->first, missing.need)) {
+      waiter->pull_info->recovery_info.version =
+	std::max(push_op.version, missing.need);
+    } else {
+      outdated = true;
+      md.reset();
+    }
+  }
   if (push_op.version == eversion_t() || (first && !md)) {
-    // replica doesn't have it, or its copy is damaged!
+    // replica doesn't have it, or its copy is damaged or too old!
     ERRORDPP("{} does not have {}, failing the pull", pg, m->from, push_op.soid);
+    if (auto it = outdated_copies.find(push_op.soid);
+	!outdated && it != outdated_copies.end()) {
+      // there is nothing to come back to
+      it->second.erase(m->from);
+    }
     // the pull itself does not know the version before the first answer
     eversion_t need;
     pg.get_peering_state().get_missing_loc().needs_recovery(

@@ -1513,6 +1513,7 @@ void PG::do_peering_event(
 	&rctx);
     }
     peering_state.write_if_dirty(rctx.transaction);
+    recover_outdated_copies();
   }
 }
 
@@ -1553,6 +1554,18 @@ void PG::handle_advance_map(
 void PG::handle_activate_map(PeeringCtx &rctx)
 {
   peering_state.activate_map(rctx);
+  recover_outdated_copies();
+}
+
+void PG::recover_outdated_copies()
+{
+  if (shard_services.is_stopping() ||
+      !recovery_backend->take_outdated_copies()) {
+    return;
+  }
+  std::ignore = shard_services.start_operation<LocalPeeringEvent>(
+    this, pg_whoami, pgid, get_osdmap_epoch(), get_osdmap_epoch(),
+    PeeringState::DoRecovery{});
 }
 
 void PG::handle_initialize(PeeringCtx &rctx)

@@ -958,6 +958,11 @@ function TEST_recovery_after_digest_update() {
         return 1
     fi
 
+    # the primary puts up with it, but the store has the old version
+    if grep 'without the version of the digest update' $dir/osd.*.log; then
+        echo "WRONG otherdata: its object info has the version before the digest update"
+        return 1
+    fi
     check_every_copy $dir || return 1
     pg_deep_scrub $PG || return 1
     if [[ "$(pg_state)" == *inconsistent* ]]; then
@@ -965,6 +970,224 @@ function TEST_recovery_after_digest_update() {
         return 1
     fi
     no_osd_crashed $dir || return 1
+}
+
+# Older OSDs recorded the digest without storing the version of that write. Then
+# the log has a later version of the object than any copy. A primary must still
+# be able to push it, and to pull it. "behind" has an older version for no known
+# reason. It is recovered as well, but not without an error.
+function TEST_recovery_of_objects_with_old_version() {
+    local dir=$1
+
+    local OSDS="0 1 2 3"
+    local OSD_ARGS="--osd-deep-scrub-update-digest-min-age=0"
+    setup_cluster $dir || return 1
+    # otherdata has no digest
+    put_unnoticed $dir || return 1
+    local -a acting=($(get_osds $POOL obj)) spare=()
+    local id
+    for id in $OSDS; do
+        [[ " ${acting[*]} " == *" $id "* ]] || spare+=($id)
+    done
+    local a=${acting[0]} b=${acting[1]} c=${spare[0]} d=${spare[1]}
+    put_objects $dir behind || return 1
+    # Two writes that clear the digest. The second changes nothing else.
+    dd if=$dir/part of=$dir/behind.data bs=1024 seek=4 conv=notrunc \
+        2>/dev/null || return 1
+    timeout 60 rados -p $POOL put behind $dir/part --offset 4096 || return 1
+    sleep 5
+    stop_osd $dir $b || return 1
+    store_tool $dir $b otherdata get-attr _ > $dir/otherdata.info || return 1
+    store_tool $dir $b behind get-attr _ > $dir/behind.info || return 1
+    start_osd $b || return 1
+    wait_for_clean || return 1
+    pg_deep_scrub $PG || return 1
+    if [ $(count_in_logs $dir 'digest update complete for .*:otherdata:head') = 0 ]; then
+        echo "SETUP FAILED: the scrub did not record the digest of otherdata"
+        return 1
+    fi
+    timeout 60 rados -p $POOL put behind $dir/part --offset 4096 || return 1
+    sleep 5
+    # and nothing is left in the cache of an OSD
+    for id in $a $b; do
+        stop_osd $dir $id || return 1
+        store_tool $dir $id otherdata set-attr _ $dir/otherdata.info || return 1
+        store_tool $dir $id behind set-attr _ $dir/behind.info || return 1
+        start_osd $id || return 1
+        wait_for_clean || return 1
+    done
+
+    # osd.$a pushes to osd.$c, and then osd.$d is the primary, and has nothing
+    local why='without the version of the digest update'
+    ceph osd primary-affinity $c 0 || return 1
+    ceph osd out $d || return 1
+    echo "acting ${acting[*]}: moving a copy from osd.$b to osd.$c"
+    ceph osd out $b || return 1
+    if ! wait_until_moved $POOL $b; then
+        no_osd_crashed $dir
+        return 1
+    fi
+    if ! grep -q "$why" $dir/osd.$a.log; then
+        echo "SETUP FAILED: osd.$a did not push an object with an old version"
+        return 1
+    fi
+    # in this order, or osd.$a pushes the objects to osd.$d first
+    echo "moving a copy from osd.$a to osd.$d"
+    ceph osd out $a || return 1
+    ceph osd in $d || return 1
+    if ! wait_until_moved $POOL $a; then
+        no_osd_crashed $dir
+        return 1
+    fi
+    if ! grep -q "$why" $dir/osd.$d.log; then
+        echo "SETUP FAILED: osd.$d did not pull an object with an old version"
+        return 1
+    fi
+
+    local result=0
+    for id in $a $d; do
+        if ! grep -q ':behind:head : osd.* but the last known one is' $dir/osd.$id.log; then
+            echo "WRONG behind: osd.$id did not say that it has an old version"
+            result=1
+        fi
+    done
+    if grep ':otherdata:head : osd.* but the last known one is' $dir/osd.*.log; then
+        echo "WRONG otherdata: there is a known reason for its version"
+        result=1
+    fi
+    check_every_copy $dir || result=1
+    pg_deep_scrub $PG || return 1
+    if [[ "$(pg_state)" == *inconsistent* ]]; then
+        echo "WRONG $PG: it is inconsistent"
+        result=1
+    fi
+    no_osd_crashed $dir || return 1
+    return $result
+}
+
+# setup_lost_write <dir>: osd.$LOST has the object behind as it was before the
+# last write, although its log has that write. osd.$KEEPS has the last version,
+# but is down and out. osd.$NEW has nothing, and is the primary now.
+# $dir/behind.data is the last version, $dir/behind.old the one before.
+function setup_lost_write() {
+    local dir=$1
+    setup_cluster $dir || return 1
+    local -a acting=($(get_osds $POOL obj))
+    LOST=${acting[0]} KEEPS=${acting[1]}
+    local id
+    for id in $OSDS; do
+        [[ " ${acting[*]} " == *" $id "* ]] || NEW=$id
+    done
+    ceph osd primary-affinity $LOST 0 || return 1
+    put_objects $dir kept behind || return 1
+    mv $dir/behind.data $dir/behind.old || return 1
+    stop_osd $dir $LOST || return 1
+    store_tool $dir $LOST behind get-attr _ > $dir/behind.info || return 1
+    start_osd $LOST || return 1
+    wait_for_clean || return 1
+    put_objects $dir behind || return 1
+
+    echo "acting ${acting[*]}: osd.$LOST loses a write, osd.$KEEPS has it"
+    # osd.$LOST last, or the PG waits for osd.$KEEPS
+    stop_osd $dir $KEEPS || return 1
+    wait_for_peered || return 1
+    stop_osd $dir $LOST || return 1
+    store_tool $dir $LOST behind set-bytes $dir/behind.old || return 1
+    store_tool $dir $LOST behind set-attr _ $dir/behind.info || return 1
+    ceph osd out $KEEPS || return 1
+    start_osd $LOST || return 1
+
+    wait_for_pg_state recovery_unfound || return 1
+    if ! grep -q 'behind:head : osd.* but the last known one is' $dir/osd.$NEW.log; then
+        echo "SETUP FAILED: osd.$NEW did not see an old version"
+        return 1
+    fi
+}
+
+# is_held_back <dir>: only the object behind is unfound, and nobody gets the
+# old data
+function is_held_back() {
+    local dir=$1
+    local result=0
+    if ! timeout 60 ceph pg $PG list_unfound |
+            jq -e '.num_unfound == 1 and .num_missing == 1'; then
+        echo "WRONG: not just one object is missing"
+        result=1
+    fi
+    same_data $dir/kept.data kept || result=1
+    if timeout 10 rados -p $POOL get behind $dir/out; then
+        echo "WRONG behind: it can be read, but its last version is on osd.$KEEPS"
+        cmp $dir/out $dir/behind.old && echo "it is the old data"
+        result=1
+    fi
+    if grep 'behind:head taking version' $dir/osd.*.log; then
+        echo "WRONG behind: the old version was taken"
+        result=1
+    fi
+    return $result
+}
+
+# old_version_is_taken <dir>: there is nothing better
+function old_version_is_taken() {
+    local dir=$1
+    mv $dir/behind.old $dir/behind.data || return 1
+    wait_for_clean || return 1
+    if ! grep -q 'behind:head taking version' $dir/osd.$NEW.log; then
+        echo "WRONG behind: osd.$NEW did not take the old version"
+        return 1
+    fi
+    if ! ceph log last 1000 error cluster |
+            grep 'behind:head : osd.* but the last known one is'; then
+        echo "WRONG behind: the cluster log does not say that a write is lost"
+        return 1
+    fi
+    check_every_copy $dir
+}
+
+# The only copy that is left has lost a write, but an OSD that is down has it.
+# Clients have to wait for that OSD. They must not get the old data, and it
+# must not spread.
+function TEST_lost_write_is_on_a_down_osd() {
+    local dir=$1
+    setup_lost_write $dir || return 1
+    local result=0
+    is_held_back $dir || result=1
+
+    echo "osd.$KEEPS is back"
+    start_osd $KEEPS || return 1
+    wait_for_clean || return 1
+    check_every_copy $dir || result=1
+    no_osd_crashed $dir || return 1
+    return $result
+}
+
+# As before, but that OSD is given up. The old version is better than nothing.
+function TEST_lost_write_and_lost_osd() {
+    local dir=$1
+    setup_lost_write $dir || return 1
+    local result=0
+    is_held_back $dir || result=1
+
+    echo "osd.$KEEPS is lost"
+    ceph osd lost $KEEPS --yes-i-really-mean-it || return 1
+    old_version_is_taken $dir || result=1
+    no_osd_crashed $dir || return 1
+    return $result
+}
+
+# As before, but that OSD comes back, and does not have the object any more
+function TEST_lost_write_and_lost_object() {
+    local dir=$1
+    setup_lost_write $dir || return 1
+    local result=0
+    is_held_back $dir || result=1
+
+    echo "osd.$KEEPS is back without the object"
+    store_tool $dir $KEEPS behind remove || return 1
+    start_osd $KEEPS || return 1
+    old_version_is_taken $dir || result=1
+    no_osd_crashed $dir || return 1
+    return $result
 }
 
 # A deep scrub as the OSD starts it by itself: only such a scrub repairs

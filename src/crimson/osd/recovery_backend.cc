@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
 #include <chrono>
 #include <utility>
 
@@ -75,6 +76,49 @@ void RecoveryBackend::check_recovery_sources(const OSDMapRef& newmap)
   }
 }
 
+bool RecoveryBackend::take_outdated_copies()
+{
+  LOG_PREFIX(RecoveryBackend::take_outdated_copies);
+  auto& peering_state = pg.get_peering_state();
+  if (outdated_copies.empty() ||
+      !peering_state.all_unfound_are_queried_or_lost(
+	  peering_state.get_osdmap())) {
+    return false;
+  }
+  const auto& missing_loc = peering_state.get_missing_loc();
+  const auto& peer_missing = peering_state.get_peer_missing();
+  bool taken = false;
+  for (auto& entry : outdated_copies) {
+    const hobject_t& soid = entry.first;
+    auto& copies = entry.second;
+    if (!missing_loc.is_unfound(soid) || is_recovering(soid)) {
+      continue;
+    }
+    // An OSD that has gone down since is forgotten, and looked at again when
+    // it is back.
+    std::erase_if(copies, [&peer_missing, &soid](const auto& copy) {
+      const auto peer = peer_missing.find(copy.first);
+      return peer == peer_missing.end() || !peer->second.is_missing(soid);
+    });
+    const auto newest = std::max_element(
+      copies.begin(), copies.end(),
+      [](const auto& lhs, const auto& rhs) {
+      return lhs.second < rhs.second;
+    });
+    if (newest == copies.end()) {
+      continue;
+    }
+    INFODPP("{} is unfound, going back to version {} of {}",
+	    pg, soid, newest->second, newest->first);
+    // the opposite of on_failed_recover()
+    const eversion_t need =
+      peer_missing.at(newest->first).get_items().at(soid).need;
+    peering_state.on_peer_recover(newest->first, soid, need);
+    taken = true;
+  }
+  return taken;
+}
+
 void RecoveryBackend::clean_up(ceph::os::Transaction& t,
 			       interrupt_cause_t why)
 {
@@ -104,6 +148,7 @@ void RecoveryBackend::clean_up(ceph::os::Transaction& t,
     promise.set_exception(
       crimson::common::actingset_changed(pg.is_primary()));
   }
+  outdated_copies.clear();
   end_name_lookups();
   listed_names.clear();
 }

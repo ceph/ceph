@@ -76,6 +76,7 @@ public:
       found_promise.set_value();
       unfound.erase(it);
     }
+    outdated_copies.erase(soid);
   }
   WaitForObjectRecovery& get_recovering(const hobject_t& soid) {
     assert(is_recovering(soid));
@@ -164,6 +165,13 @@ public:
   /// Called with each new osdmap: start over the recoveries that read from
   /// an OSD which is down now
   virtual void check_recovery_sources(const OSDMapRef& newmap);
+
+  /// For the objects that are unfound because their copies are outdated: use
+  /// the newest of these if no OSD that we have not asked can have a later
+  /// one, see outdated_copies.
+  ///
+  /// @returns true if there is something to recover now
+  bool take_outdated_copies();
 
   using incoming_pushes_t = std::multimap<hobject_t, seastar::shared_promise<>>;
   /// Keeps the objects of a push in incoming_pushes until the push is done.
@@ -347,6 +355,15 @@ public:
 protected:
   std::map<hobject_t, WaitForObjectRecoveryRef> recovering;
   std::map<hobject_t, seastar::shared_promise<>> unfound;
+
+  /**
+   * outdated_copies
+   *
+   * The copies that a pull has turned down because they have an older version
+   * than the last known one, and what version they have. The OSDs count as
+   * missing the object, or we would pull it from them again.
+   */
+  std::map<hobject_t, std::map<pg_shard_t, eversion_t>> outdated_copies;
 
   /// The pushes that this replica has got, but not finished. The objects are
   /// without their locator key, see handle_backfill_remove().
