@@ -1920,23 +1920,23 @@ ObjectDataHandler::clone_ret ObjectDataHandler::clone(
 ObjectDataHandler::rename_ret
 ObjectDataHandler::rename(context_t ctx)
 {
-  bool move_indirect = true;
-  if (!ctx.onode.get_hobj().is_temp()) {
-    // we are moving an object in a logical pool
-    // to another object, we should copy the content
-    // of indirect mappings to the new location
-    // instead of moving indirect mappings directly
-    move_indirect = false;
-  }
   return with_objects_data(
     ctx,
-    [ctx, this, move_indirect](object_data_t &src, object_data_t &dst)
+    [ctx, this](object_data_t &src, object_data_t &dst)
     -> rename_ret {
     ceph_assert(!src.is_null());
     ceph_assert(dst.is_null());
     auto dst_mapping = co_await prepare_data_reservation(
       ctx, *ctx.d_onode, dst, src.get_reserved_data_len());
     assert(dst_mapping);
+    // An indirect mapping names another clone of its own object. If
+    // we are moving an object in a logical pool to another object, we
+    // should copy the content of indirect mappings to the new location
+    // instead of moving indirect mappings directly. An object and its
+    // clones and rollback objects have the same object prefix.
+    bool move_indirect = ctx.onode.get_hobj().is_temp() ||
+      src.get_reserved_data_base().get_object_prefix() ==
+      dst.get_reserved_data_base().get_object_prefix();
     auto src_mapping = co_await ctx.tm.get_pin(
       ctx.t, src.get_reserved_data_base()
     ).handle_error_interruptible(
