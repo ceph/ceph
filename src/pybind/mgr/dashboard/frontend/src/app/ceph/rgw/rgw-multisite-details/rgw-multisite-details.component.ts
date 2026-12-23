@@ -520,8 +520,29 @@ export class RgwMultisiteDetailsComponent extends CdForm implements OnDestroy, O
     node.expanded = true;
   }
 
-  getDisable(nodeType?: string) {
+  // Realm name of a tree node; empty for standalone zonegroups/zones
+  private getNodeRealmName(node: any): string {
+    switch (node?.data?.type) {
+      case 'realm':
+        return node.data.name;
+      case 'zonegroup':
+        return node.data.parent;
+      case 'zone':
+        return node.data.second_parent;
+      default:
+        return '';
+    }
+  }
+
+  // When a node is given, only the zonegroups of its own realm are considered
+  getDisable(nodeType?: string, node?: any) {
     let isMasterZone = true;
+    let zonegroups = this.zonegroups;
+    if (node) {
+      const realmName = this.getNodeRealmName(node);
+      const realmId = this.realms?.find((r: RgwRealm) => r.name === realmName)?.id ?? '';
+      zonegroups = this.zonegroups.filter((zgp: any) => (zgp.realm_id || '') === realmId);
+    }
     if (this.defaultRealmId === '') {
       // Editing a node (realm/zonegroup/zone) must stay possible without a default realm,
       // e.g. a realm has to be editable to be made the default one.
@@ -531,23 +552,12 @@ export class RgwMultisiteDetailsComponent extends CdForm implements OnDestroy, O
       }
       return this.messages.noDefaultRealm;
     } else {
-      this.zonegroups.forEach((zgp: any) => {
+      zonegroups.forEach((zgp: any) => {
         if (_.isEmpty(zgp.master_zone)) {
           isMasterZone = false;
         }
       });
-      if (!isMasterZone) {
-        setTimeout(() => {
-          this.editTitle =
-            'Please create a master zone for each existing zonegroup to enable this feature';
-        }, 1);
-        return this.messages.noMasterZone;
-      } else {
-        setTimeout(() => {
-          this.editTitle = 'Edit';
-        }, 1);
-        return false;
-      }
+      return isMasterZone ? false : this.messages.noMasterZone;
     }
   }
 

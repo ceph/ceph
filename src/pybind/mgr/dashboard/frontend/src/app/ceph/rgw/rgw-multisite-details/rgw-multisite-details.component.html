@@ -159,14 +159,14 @@
               role="group"
             >
               <div
-                [title]="editTitle"
+                [title]="getDisable(node?.data?.type, node) || editTitle"
                 i18n-title
               >
                 <button
                   type="button"
                   class="btn btn-light ms-1"
                   (click)="openModal(node, true)"
-                  [disabled]="getDisable(node?.data?.type) || node?.data?.secondary_zone"
+                  [disabled]="getDisable(node?.data?.type, node) || node?.data?.secondary_zone"
                 >
                   <svg
                     [cdsIcon]="icons.edit"
