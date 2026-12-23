@@ -310,6 +310,26 @@ public:
     const ceph::bufferlist &value);
 
   /**
+   * link_new_node
+   *
+   * Put @node, a new LogNode, on top of @head. A head without live entries is
+   * kept for the next entry, see remove_node(), but once it is not the head any
+   * more, nothing goes into it and nothing is found in it, so nothing would
+   * ever free it. If @head has no live entry, free it now, and let @node point
+   * to the next older LogNode.
+   *
+   * Allocate all the LogNodes that go on top of @head before this call: one of
+   * them could get the address of @head otherwise, and a caller that compares
+   * addresses would not see that the head is a new one.
+   *
+   * @param t     Transaction context.
+   * @param node  The new LogNode. The caller makes it the head.
+   * @param head  The head of the list so far. Do not use it after this call.
+   */
+  omap_rm_key_ret link_new_node(Transaction &t, LogNodeRef node,
+    LogNodeRef head);
+
+  /**
    * remove_kv
    *
    * This function searches for the given @key starting from the LogNode

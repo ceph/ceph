@@ -99,18 +99,18 @@ LogManager::omap_set_keys(
     co_await _log_set_key(log_root, t, log_node, k, v);
     co_return;
   };
-  auto alloc_log_node = [&](laddr_t prev_laddr)
+  // a new head for the list whose head is @head
+  auto alloc_log_node = [&](LogNodeRef head)
     -> omap_set_key_iertr::future<LogNodeRef> {
-    return tm.alloc_non_data_extent<LogNode>(
+    auto node = co_await tm.alloc_non_data_extent<LogNode>(
       t, log_root.hint, LOG_NODE_BLOCK_SIZE
     ).handle_error_interruptible(
       crimson::ct_error::enospc::assert_failure("unexpected enospc"),
       omap_set_key_iertr::pass_further{}
-    ).si_then([prev_laddr](auto ext) {
-      assert(ext);
-      ext->set_prev_addr(prev_laddr);
-      return omap_set_key_iertr::make_ready_future<LogNodeRef>(ext);
-    });
+    );
+    assert(node);
+    co_await link_new_node(t, node, head);
+    co_return std::move(node);
   };
   /*
    * Fast path:
@@ -169,7 +169,7 @@ LogManager::omap_set_keys(
       if (!can_reuse_ow_slot &&
 	  cur->expect_overflow(key, val.length(), false)) {
 	laddr_t dup_addr = cur->get_dup_head_addr();
-	cur = co_await alloc_log_node(cur->get_laddr());
+	cur = co_await alloc_log_node(cur);
 	cur->set_dup_head_addr(dup_addr);
 	log_root.update(cur->get_laddr(), log_root.depth,
 	  log_root.hint, log_root.type);
@@ -230,7 +230,9 @@ LogManager::omap_set_keys(
       LogNodeRef cur = e;
       if (is_dup_log_key(key)) {
 	if (!dup_e) {
-	  dup_e = co_await alloc_log_node(dup_head);
+	  auto old_dup_e = co_await log_load_extent<LogNode>(
+	    t, dup_head, BEGIN_KEY, END_KEY);
+	  dup_e = co_await alloc_log_node(old_dup_e);
 	}
 	cur = dup_e;
       }
@@ -247,7 +249,7 @@ LogManager::omap_set_keys(
 	continue;
       }
       if (cur->expect_overflow(key.size(), val.length())) {
-	cur = co_await alloc_log_node(cur->get_laddr());
+	cur = co_await alloc_log_node(cur);
 	if (!is_dup_log_key(key)) {
 	  e = cur;
 	  log_root.update(e->get_laddr(), log_root.depth,
@@ -334,7 +336,8 @@ LogManager::_log_set_multi_block_key(omap_root_t &log_root,
   assert(max_val_length > 0);
   uint16_t idx = 1;
   size_t offset = 0;
-  LogNodeRef cur_extent = head;
+  LogNodeRef first_extent, cur_extent;
+  const laddr_t dup_head_addr = head->get_dup_head_addr();
 
   while (offset < length) {
     size_t chunk_len = std::min(max_val_length, length - offset);
@@ -350,15 +353,21 @@ LogManager::_log_set_multi_block_key(omap_root_t &log_root,
     DEBUGT("offset={}, chunk_len={}, idx={}, value length={}",
          t, offset, chunk_len, idx, value.length());
     extent->append_multi_block_kv(t, key, chunk, idx);
-    extent->set_prev_addr(cur_extent->get_laddr());
+    if (cur_extent) {
+      extent->set_prev_addr(cur_extent->get_laddr());
+    } else {
+      first_extent = extent;
+    }
     cur_extent = extent;
     offset += chunk_len;
     idx++;
   }
+  // after all allocations, see link_new_node()
+  co_await link_new_node(t, first_extent, head);
   if (!is_dup_log_key(key)) {
     log_root.update(cur_extent->get_laddr(), log_root.depth,
       log_root.hint, log_root.type);
-    cur_extent->set_dup_head_addr(head->get_dup_head_addr());
+    cur_extent->set_dup_head_addr(dup_head_addr);
   } else {
     auto ext = co_await log_load_extent<LogNode>(
       t, log_root.addr, BEGIN_KEY, END_KEY);
@@ -407,7 +416,25 @@ LogManager::_log_set_key(omap_root_t &log_root,
     mut->set_dup_head_addr(extent->get_laddr());
   }
   extent->append_kv(t, key, value);
-  extent->set_prev_addr(head->get_laddr());
+  co_await link_new_node(t, extent, head);
+  co_return;
+}
+
+LogManager::omap_rm_key_ret
+LogManager::link_new_node(Transaction &t, LogNodeRef node, LogNodeRef head)
+{
+  LOG_PREFIX(LogManager::link_new_node);
+  if (!head->is_removable()) {
+    node->set_prev_addr(head->get_laddr());
+    co_return;
+  }
+  DEBUGT("free {}", t, *head);
+  node->set_prev_addr(head->get_prev_addr());
+  co_await tm.remove(t, head->get_laddr()
+  ).handle_error_interruptible(
+    omap_rm_key_iertr::pass_further{},
+    crimson::ct_error::assert_all("Invalid error in link_new_node")
+  );
   co_return;
 }
 

@@ -2387,6 +2387,54 @@ TEST_P(log_manager_large_value_test_t, read_after_large_value_removed)
   });
 }
 
+// The head stays when all its entries are removed. When a new LogNode becomes
+// the head, the old one must not stay in the list without a live entry.
+TEST_P(log_manager_large_value_test_t, empty_head_is_replaced)
+{
+  run_async([this] {
+    auto root = init_root();
+    // a value of several chunks never goes into the head
+    const size_t biginfo_len = max_val_length(root, "_biginfo") + 1;
+    for (int i = 0; i < 3; ++i) {
+      set(root, {{"_biginfo", rand_buffer(biginfo_len)}});
+      check(root);
+    }
+    rm_key(root, "_biginfo");
+    check(root);
+
+    // only a removed _fastinfo is left in the head when the log entry comes
+    const size_t max = max_val_length(root, log_key(0));
+    for (const size_t len : {max, max + 1}) {
+      set(root, log_write(LOG_VAL));
+      trim_log(root, head, head);
+      set(root, log_write(len));
+      check(root);
+      trim_log(root, head, head);
+      check(root);
+    }
+
+    // PGLog removes and writes the whole log after a merge, and more than
+    // BATCH_CREATE_SIZE keys always start a new dup LogNode
+    for (int i = 0; i < 3; ++i) {
+      kvs_t kvs;
+      std::set<std::string> keys;
+      for (uint64_t v = 1; v <= 60; ++v) {
+        for (const auto &key : {log_key(v), "dup_" + log_key(v)}) {
+          kvs[key] = rand_buffer(LOG_VAL);
+          keys.insert(key);
+        }
+      }
+      auto t = create_mutate_transaction();
+      rm_keys(*t, root, keys);
+      set(*t, root, kvs);
+      submit_transaction(std::move(t));
+      check(root);
+    }
+    replay_log();
+    check(root);
+  });
+}
+
 // omap_list() on a log object keeps to the limit and the bounds it is given and
 // tells whether there is more
 TEST_P(log_manager_large_value_test_t, list_in_parts)
