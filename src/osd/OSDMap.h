@@ -1250,6 +1250,11 @@ public:
   /// position in primary-first order as if the pool had one zone. False as
   /// undo_pre_tentacle_primaryfirst().
   bool undo_pre_stretch_zones_primaryfirst(spg_t *pgid) const;
+  /// Correct the shard of an op with the one of these two that the features of
+  /// the peer that sent it call for, if any. False as they are.
+  bool correct_shard_from_peer(uint64_t peer_features,
+                               bool peer_is_client,
+                               spg_t *pgid) const;
 
   /// whether a client of an earlier release with OSD_STRETCH_ZONES decodes
   /// pools in a different format from one map to the next

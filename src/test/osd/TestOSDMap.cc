@@ -3959,6 +3959,61 @@ TEST_F(OSDMapTest, undo_pre_tentacle_primaryfirst) {
   EXPECT_FALSE(osdmap.undo_pre_tentacle_primaryfirst(&spgid));
 }
 
+// Which of the two corrections the shard of an op needs depends on the peer
+// that sent it. The classic and the crimson OSD use this.
+TEST_F(OSDMapTest, correct_shard_from_peer) {
+  set_up_map();
+
+  // k=2 m=1 in each of two zones
+  pg_pool_t pool = *osdmap.get_pg_pool(my_ec_pool);
+  pool.size = 6;
+  pool.num_zones = 2;
+  pool.set_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS);
+  pool.nonprimary_shards = {shard_id_t(1), shard_id_t(4)};
+  const pg_t pgid = osdmap.raw_pg_to_pg(pg_t(0, my_ec_pool));
+  const pg_t no_pg_temp = osdmap.raw_pg_to_pg(pg_t(1, my_ec_pool));
+  {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.fsid = osdmap.get_fsid();
+    inc.new_pools[my_ec_pool] = pool;
+    inc.new_pg_temp[pgid] =
+      mempool::osdmap::vector<int>{0, 2, 3, 5, 1, 4};
+    ASSERT_EQ(0, osdmap.apply_incremental(inc));
+  }
+
+  const uint64_t current = CEPH_FEATURES_SUPPORTED_DEFAULT;
+  const uint64_t no_zones = current & ~CEPH_FEATURE_OSD_STRETCH_ZONES;
+  const uint64_t pre_tentacle = no_zones & ~CEPH_FEATURE_SERVER_TENTACLE;
+  // The shard that each of them sends for shard 3, which is at position 2 of
+  // the pg_temp.
+  struct {
+    uint64_t features;
+    bool is_client;
+    int sent;
+  } const peers[] = {
+    {current, true, 3},
+    {no_zones, true, 4},
+    {no_zones, false, 3},
+    {pre_tentacle, true, 2},
+  };
+  for (const auto &peer : peers) {
+    SCOPED_TRACE(::testing::Message() << "features " << peer.features
+                                      << " client " << peer.is_client);
+    spg_t spgid(pgid, shard_id_t(peer.sent));
+    ASSERT_TRUE(osdmap.correct_shard_from_peer(
+      peer.features, peer.is_client, &spgid));
+    EXPECT_EQ(spg_t(pgid, shard_id_t(3)), spgid);
+    spgid = spg_t(no_pg_temp, shard_id_t(3));
+    ASSERT_TRUE(osdmap.correct_shard_from_peer(
+      peer.features, peer.is_client, &spgid));
+    EXPECT_EQ(spg_t(no_pg_temp, shard_id_t(3)), spgid);
+  }
+
+  spg_t not_in_map(pgid, shard_id_t(6));
+  EXPECT_FALSE(osdmap.correct_shard_from_peer(
+    pre_tentacle, true, &not_in_map));
+}
+
 // An OSD with two shards of a PG of an optimized EC pool. With a pg_temp the
 // primary is the one that may be primary, as PeeringState and the clients
 // work it out, not the first one.

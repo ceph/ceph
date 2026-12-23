@@ -3365,6 +3365,29 @@ bool OSDMap::undo_pre_tentacle_primaryfirst(spg_t *pgid) const
   return true;
 }
 
+bool OSDMap::correct_shard_from_peer(uint64_t peer_features,
+                                     bool peer_is_client,
+                                     spg_t *pgid) const
+{
+  // Pre-tentacle clients encode the shard_id_t incorrectly for optimized EC
+  // pools with pg_temp set, and later ones without OSD_STRETCH_ZONES for
+  // such pools over zones. Correct the mistake here. A client of an
+  // earlier release with OSD_STRETCH_ZONES computes the shard the current
+  // way once the map carries the current pool format; one it sent before
+  // that epoch predates the pools' last_force_op_resend and the PG drops it.
+  const bool current_format =
+    HAVE_FEATURE(peer_features, SERVER_TENTACLE) ||
+    (HAVE_FEATURE(peer_features, OSD_STRETCH_ZONES) &&
+     HAVE_FEATURE(get_encoding_features(), OSD_STRETCH_ZONES));
+  if (!current_format) {
+    return undo_pre_tentacle_primaryfirst(pgid);
+  }
+  if (peer_is_client && !HAVE_FEATURE(peer_features, OSD_STRETCH_ZONES)) {
+    return undo_pre_stretch_zones_primaryfirst(pgid);
+  }
+  return true;
+}
+
 bool OSDMap::acting_set_writeable(const pg_pool_t& pool,
                                   const std::vector<int>& acting,
                                   std::ostream *out) const
