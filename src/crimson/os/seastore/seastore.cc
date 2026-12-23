@@ -2494,6 +2494,7 @@ SeaStore::Shard::_do_transaction_step(
     OnodeRef& d_onode = onodes[dest_oid_idx];
     if ((op->op == Transaction::OP_CLONE
 	  || op->op == Transaction::OP_COLL_MOVE_RENAME
+	  || op->op == Transaction::OP_TRY_RENAME
 	  || op->op == Transaction::OP_CLONERANGE2)
 	&& !d_onode) {
       const ghobject_t& dest_oid = i.get_oid(op->dest_oid);
@@ -2744,9 +2745,15 @@ SeaStore::Shard::_do_transaction_step(
           dstoff);
       }
       case Transaction::OP_COLL_MOVE_RENAME:
+      case Transaction::OP_TRY_RENAME:
       {
-        DEBUGT("op COLL_MOVE_RENAME, oid={}, dest oid={} ...",
-               *ctx.transaction, oid, i.get_oid(op->dest_oid));
+        // Neither fails if there is no source object: its get_onode()
+        // returns enoent before the destination is created, see below.
+        DEBUGT("op {}, oid={}, dest oid={} ...",
+               *ctx.transaction,
+               op->op == Transaction::OP_TRY_RENAME ?
+                 "TRY_RENAME" : "COLL_MOVE_RENAME",
+               oid, i.get_oid(op->dest_oid));
 	ceph_assert(op->cid == op->dest_cid);
         auto &target_onode = onodes[dest_oid_idx];
 	return _rename(
