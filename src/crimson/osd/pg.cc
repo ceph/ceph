@@ -2430,12 +2430,13 @@ bool PG::should_send_op(
      hoid <= peering_state.get_peer_info(peer).last_backfill ||
      (has_backfill_state() && hoid <= get_last_backfill_started()));
   if (should_send &&
-      hoid > peering_state.get_peer_info(peer).last_backfill &&
-      recovery_backend->is_recovering(hoid)) {
+      is_backfill_target(peer) && is_missing_on_peer(peer, hoid)) {
     // last_backfill_started only marks that a push for "hoid" has been
-    // enqueued, not that it has actually landed on the peer; until
-    // peer_info.last_backfill itself passes "hoid" the push may still
-    // be in flight, so ship an empty op rather than racing ahead of it.
+    // enqueued, not that it has actually landed on the peer; the object
+    // stays in the peer's missing set until it has. Ship an empty op rather
+    // than racing ahead of the push. Do not ask whether the object is being
+    // recovered: that can be for another peer, and this one, which has the
+    // object already, would then never get this op.
     should_send = false;
   }
   if (unlikely(!should_send)) {
