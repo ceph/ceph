@@ -239,6 +239,24 @@ bool ShardServices::is_mapping_primary(spg_t pgid) const
      up[pgid.shard.id] == local_state.whoami);
 }
 
+unsigned ShardServices::get_merge_pg_num(spg_t pgid) const
+{
+  const pg_pool_t *pool = local_state.get_osdmap()->get_pg_pool(pgid.pool());
+  if (!pool || can_merge_all_pgs()) {
+    return 0;
+  }
+  // The mgr lowers pgp_num first. That moves the PGs that are going to merge
+  // to the same OSDs, where most of them are created anew. A merge that was
+  // stopped raises the targets again, but pgp_num_target only to the pgp_num
+  // that was reached. pgp_num itself does not count: it is behind when the
+  // pool grows.
+  const unsigned pg_num = std::min({
+    pool->get_pg_num_target(),
+    pool->get_pgp_num_target(),
+    pool->get_pg_num_pending()});
+  return pg_num < pool->get_pg_num() ? pg_num : 0;
+}
+
 seastar::future<std::pair<core_id_t, store_index_t>>
 ShardServices::map_new_pg(
   spg_t pgid, core_id_t core, store_index_t store_index)

@@ -204,11 +204,14 @@ function merge_while_trimming_test() {
 }
 
 function TEST_replicated_merge_while_trimming() {
+    local REACTORS=2
     merge_while_trimming_test $1 replicated
 }
 
+# pgp_num is 1, so the PGs are on one reactor, and SeaStore can merge them
 function TEST_ec_merge_while_trimming_seastore() {
     local STORE=seastore
+    local REACTORS=2
     merge_while_trimming_test $1 erasure
 }
 

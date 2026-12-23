@@ -485,8 +485,10 @@ public:
       // the role only matters when the pg is first mapped
       const bool is_primary = !is_mapped &&
         get_shard_services().is_mapping_primary(pgid);
+      const unsigned merge_pg_num = is_mapped ?
+        0 : get_shard_services().get_merge_pg_num(pgid);
       return mapping.get_or_create_pg_mapping(
-        pgid, NULL_CORE, NULL_STORE_INDEX, is_primary);
+        pgid, NULL_CORE, NULL_STORE_INDEX, is_primary, nullptr, merge_pg_num);
     }).then_wrapped([this, &logger, op=std::move(op)](auto fut) mutable {
       if (unlikely(fut.failed())) {
         logger.error("{}: failed before with_pg", *op);

@@ -297,6 +297,7 @@ function split_many_objects_kill_test() {
 }
 
 function TEST_ec_split_many_objects_kill_seastore() {
+    local REACTORS=2
     split_many_objects_kill_test $1 erasure
 }
 

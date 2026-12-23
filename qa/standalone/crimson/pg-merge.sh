@@ -317,6 +317,7 @@ function start_with_pgs_on_two_cores() {
     start_cluster $dir replicated 1 1 || return 1
     delete_pool $POOL || return 1
     ceph osd primary-affinity 2 0 || return 1
+    # with a lower pgp_num, the PGs would meet
     create_test_pool replicated 2 2 || return 1
 }
 
@@ -506,6 +507,75 @@ function TEST_replicated_merge_remove_many_seastore() {
     make_primary 2 || return 1
     check_many $objects || return 1
     check_no_crash $dir || return 1
+}
+
+# waits until osd.$1 has removed all of its PGs
+function wait_for_no_pgs() {
+    local osd=$1
+    local try n
+    for try in $(seq 1 120); do
+        n=$(timeout 60 ceph tell osd.$osd status | jq '.num_pgs')
+        [ "$n" = 0 ] && return 0
+        sleep 2
+    done
+    echo "osd.$osd still has $n PGs"
+    return 1
+}
+
+# A pool that has its PGs on any core of an OSD can not shrink. Once pgp_num is
+# lower, an OSD creates the PGs that will merge on the same core. So let osd.2,
+# the only OSD with two cores, create its PGs anew, as pgmerging.rst says. It
+# had some of the four PGs on each core before, so it could not merge them all.
+function merge_meet_test() {
+    local dir=$1
+    local type=$2
+    local STORE=seastore
+    local OSDS="0 1 2"
+    local -A OSD_REACTORS=([2]=2)
+
+    start_cluster $dir $type 4 4 || return 1
+    write_objects $dir old 1 $OBJECTS || return 1
+    ceph osd pool mksnap $POOL snap1 || return 1
+    write_objects $dir new 1 $OBJECTS || return 1
+
+    ceph osd pool set $POOL crimson_allow_pg_merge true || return 1
+    ceph osd pool set $POOL pgp_num 1 || return 1
+    local try n
+    for try in $(seq 1 60); do
+        n=$(ceph osd pool get $POOL pgp_num -f json | jq '.pgp_num')
+        [ "$n" = 1 ] && break
+        sleep 2
+    done
+    if [ "$n" != 1 ]; then
+        echo "pgp_num is $n, not 1"
+        return 1
+    fi
+    wait_for_clean || return 1
+    ceph osd out 2 || return 1
+    OSDS="0 1 2 3"
+    create_osd $dir 3 || return 1
+    wait_for_clean || return 1
+    wait_for_no_pgs 2 || return 1
+    ceph osd in 2 || return 1
+    ceph osd out 3 || return 1
+    wait_for_clean || return 1
+
+    # fails if an OSD stops the merges
+    set_pg_num 1 || return 1
+    wait_for_clean || return 1
+    check_clones $OBJECTS || return 1
+    check_objects $dir old snap1 || return 1
+    remove_snap snap1 || return 1
+    check_objects $dir new || return 1
+    check_no_crash $dir || return 1
+}
+
+function TEST_replicated_merge_meet_seastore() {
+    merge_meet_test $1 replicated
+}
+
+function TEST_ec_merge_meet_seastore() {
+    merge_meet_test $1 erasure
 }
 
 # Writes until the file $2 exists, and some more after that. Fails if a write

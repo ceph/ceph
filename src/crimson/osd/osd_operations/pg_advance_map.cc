@@ -330,9 +330,10 @@ seastar::future<Ref<PG>> PGAdvanceMap::make_split_pg(
   LOG_PREFIX(PGAdvanceMap::make_split_pg);
 
   // Map each child pg ID to a core
-  auto core = co_await shard_services.map_new_pg(
+  const auto mapping = co_await shard_services.map_new_pg(
     child_pgid, seastar::this_shard_id(), pg->get_store_index());
-  DEBUG(" PG {} mapped to {}", child_pgid.pgid, core);
+  DEBUG(" PG {} mapped to {}", child_pgid.pgid, mapping);
+  ceph_assert(mapping.first == seastar::this_shard_id());
   DEBUG(" {} map epoch: {}", child_pgid.pgid, next_map->get_epoch());
   co_return co_await shard_services.make_pg(
     next_map, child_pgid, pg->get_store_index(), true);

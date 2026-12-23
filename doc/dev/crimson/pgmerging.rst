@@ -168,6 +168,35 @@ not take it back, so the OSDs have to decide while the merge is only pending
   merging (``crimson_allow_pg_merge``). Without that, the manager would try the
   merge again and again.
 
+So the PGs that are going to merge should be in one shard from the start:
+
+* The new PGs of a split are created in the shard of the PG that is split.
+* Before a merge, the manager lowers ``pgp_num``. Most of the sources then move
+  to the OSDs of their targets, where they are created anew. As long as a pool
+  is about to shrink, an OSD that creates a PG looks for one that it is going to
+  merge with, and maps the new PG to the shard of that one. See
+  ``ShardServices::get_merge_pg_num()`` and
+  ``PGShardMapping::get_or_create_pg_mapping()``. Other PGs still go to the core
+  with the fewest PGs, so this does not change how a pool that does not shrink
+  is spread.
+
+A PG that is on an OSD already stays in its shard, because the shard is where its
+objects are. If the source and the target of a merge were both on an OSD before
+``pgp_num`` dropped, they may be in different shards, and the OSD stops the
+merge. The cluster log tells which OSD that was. To let the pool shrink:
+
+#. Set the pool's ``crimson_allow_pg_merge`` again, and set ``pgp_num`` to the
+   number of PGs that the pool shall have. Leave ``pg_num``.
+#. When all PGs are clean, mark the OSD out. Wait until all PGs are clean and the
+   OSD has none (``num_pgs`` in ``ceph tell osd.<id> status``), and mark it in
+   again. It then creates its PGs anew, each next to the ones that it will merge
+   with.
+#. Repeat this for the other OSDs that stop a merge, or for all.
+#. Set ``pg_num``.
+
+If there is no other OSD that can take the PGs in the meantime, destroy the OSD
+and create it again instead.
+
 An OSD that was down does not have a say, and may find that the merge has been
 done, while its own PGs are in different shards. ``finish_merge_source()`` then
 marks the source as incomplete and hands it to the target. The target takes such
