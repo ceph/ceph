@@ -51,14 +51,27 @@ def parse_sync_stat_omap_key(key, filesystem):
 def decode_sync_stat_val(val):
     return json.loads(val.decode('utf-8'))
 
+# the options that select the connection modes of a client
+CONNECTION_MODE_KEYS = ('ms_client_mode', 'ms_mon_client_mode', 'ms_pfs',
+                        'ms_pfs_groups')
+
+def with_connection_modes(conf_dct, local_rados):
+    """
+    Add the connection modes of the local cluster handle to the configuration
+    of a peer from a bootstrap token, which has none.
+    """
+    return {**{key: local_rados.conf_get(key) for key in CONNECTION_MODE_KEYS},
+            **(conf_dct or {})}
+
 def connect_to_cluster(client_name, cluster_name, conf_dct, desc=''):
     try:
         log.debug(f'connecting to {desc} cluster: {client_name}/{cluster_name}')
         mon_host = conf_dct.get('mon_host', '')
         cephx_key = conf_dct.get('key', '')
         if mon_host and cephx_key:
-            r_rados = rados.Rados(rados_id=client_name, conf={'mon_host': mon_host,
-                                                              'key': cephx_key})
+            conf = {key: conf_dct[key] for key in CONNECTION_MODE_KEYS if key in conf_dct}
+            conf.update({'mon_host': mon_host, 'key': cephx_key})
+            r_rados = rados.Rados(rados_id=client_name, conf=conf)
         else:
             r_rados = rados.Rados(rados_id=client_name, clustername=cluster_name)
             r_rados.conf_read_file()
