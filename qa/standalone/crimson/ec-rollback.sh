@@ -573,4 +573,79 @@ function TEST_rollforward_seastore() {
     rollforward_test $1 seastore
 }
 
+# The snapshot goes at once. What waits is that the PG trims it. This keeps
+# running, as interrupted_writes() expects it.
+function write_rmsnap() { rados -p $POOL rmsnap snap1 && exec sleep 600; }
+
+# trimmed <dir>: snap1 is gone from the clones of both objects
+function trimmed() {
+    local dir=$1
+    timeout 60 rados -p $POOL listsnaps deleted > $dir/deleted.snaps || return 1
+    timeout 60 rados -p $POOL listsnaps kept > $dir/kept.snaps || return 1
+    ! grep -q '^[0-9]' $dir/deleted.snaps &&
+        awk '$1 ~ /^[0-9]+$/ {n = split($2, snaps, ",")} END {exit n != 1}' $dir/kept.snaps
+}
+
+# The trim of a snapshot removes a clone, and takes the snapshot from a clone
+# that has another one, too. If that is undone, the snap mapper must know the
+# clones again, or the PG never finds them when it trims the snapshot the next
+# time.
+function rollback_of_a_trim_test() {
+    local dir=$1
+    local store=$2
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about rollback"
+        return 1
+    fi
+    make_file $dir/old 64
+    make_file $dir/new 64
+    timeout 120 rados -p $POOL put deleted $dir/old || return 1
+    timeout 120 rados -p $POOL put kept $dir/old || return 1
+    timeout 120 rados -p $POOL mksnap snap1 || return 1
+    timeout 120 rados -p $POOL put deleted $dir/new || return 1
+    timeout 120 rados -p $POOL mksnap snap2 || return 1
+    timeout 120 rados -p $POOL put kept $dir/new || return 1
+    if ! timeout 60 rados -p $POOL listsnaps kept | grep '^[0-9]' | grep -q ,; then
+        echo "SETUP FAILED: the clone does not have both snapshots"
+        return 1
+    fi
+
+    local lost=
+    # all but the second data shard
+    interrupted_writes $dir "0 2" write_rmsnap || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+    local result=0
+    local i
+    for ((i = 0; i < 60; i++)); do
+        no_osd_crashed $dir || return 1
+        trimmed $dir && break
+        sleep 2
+    done
+    cat $dir/deleted.snaps $dir/kept.snaps
+    if [ $i = 60 ]; then
+        echo "WRONG snap1 is not trimmed"
+        result=1
+    elif [ $(cat $dir/osd.*.log | grep -c ':::deleted:.* \.\.\. deleting') -lt 2 ]; then
+        echo "SETUP FAILED: the trim was not undone"
+        result=1
+    fi
+    if ! timeout 120 rados -p $POOL get kept $dir/kept.out -s snap2 ||
+            ! cmp $dir/old $dir/kept.out; then
+        echo "WRONG kept at snap2: not the right data"
+        result=1
+    fi
+    no_osd_crashed $dir || result=1
+    return $result
+}
+
+function TEST_rollback_of_a_trim_bluestore() {
+    rollback_of_a_trim_test $1 bluestore
+}
+
+function TEST_rollback_of_a_trim_seastore() {
+    rollback_of_a_trim_test $1 seastore
+}
+
 main ec-rollback "$@"
