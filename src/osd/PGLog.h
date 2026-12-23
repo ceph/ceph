@@ -1734,6 +1734,21 @@ public:
 	}
 	return ObjectStore::omap_iter_ret_t::NEXT;
       });
+    // trimming removes entry keys in the transaction that moves the tail, so
+    // an entry at or below it is a key that came back after its delete
+    if (cct->_conf->osd_pg_log_single_delete && !entries.empty() &&
+        entries.front().version <= info.log_tail) {
+      unsigned stale = 0;
+      for (auto& e : entries) {
+        if (e.version > info.log_tail) {
+          break;
+        }
+        ++stale;
+      }
+      oss << info.pgid << " pg log has " << stale << " entries at or below log_tail "
+          << info.log_tail << ", from " << entries.front().version;
+      ldpp_dout(dpp, 0) << "read_log_and_missing " << oss.str() << dendl;
+    }
     if (info.pgid.is_no_shard()) {
       // replicated pool pg does not persist this key
       ceph_assert(on_disk_rollback_info_trimmed_to == eversion_t());

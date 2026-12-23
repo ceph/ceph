@@ -4768,6 +4768,37 @@ public:
   }
 };
 
+TEST_F(PGLogSingleDeleteStoreTest, entry_below_tail_reported) {
+  append(1, 6);
+  write_to_store();
+  auto written = km;
+  trim_to(eversion_t(1, 3));
+  write_to_store();
+  {
+    clear();
+    std::ostringstream err;
+    read_log_and_missing(store.get(), ch, log_oid, info, err, false, false);
+    EXPECT_EQ("", err.str());
+    EXPECT_EQ(3u, log.log.size());
+  }
+  // a trimmed key that came back, as after a lost delete
+  ObjectStore::Transaction t;
+  std::map<std::string, bufferlist> back{{log_key({1, 2}), written.at(log_key({1, 2}))}};
+  t.omap_setkeys(coll, log_oid, back);
+  ASSERT_EQ(0, store->queue_transaction(ch, std::move(t)));
+  clear();
+  std::ostringstream err;
+  read_log_and_missing(store.get(), ch, log_oid, info, err, false, false);
+  EXPECT_NE(std::string::npos,
+            err.str().find("1 entries at or below log_tail 1'3, from 1'2")) << err.str();
+  // without single deletes there is nothing to check for
+  set_conf("osd_pg_log_single_delete", "false");
+  clear();
+  std::ostringstream err_off;
+  read_log_and_missing(store.get(), ch, log_oid, info, err_off, false, false);
+  EXPECT_EQ("", err_off.str());
+}
+
 TEST_F(PGLogSingleDeleteStoreTest, random_sequence) {
   // a short dup list, so that trims remove dups too
   set_conf("osd_pg_log_dups_tracked", "20");
