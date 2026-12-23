@@ -48,8 +48,17 @@ ECRecoveryBackend::recover_object(
   // always add_recovering(soid) before recover_object(soid)
   assert(is_recovering(soid));
   return pg.obc_loader.with_obc<RWState::RWREAD>(soid,
-    [this, soid, need](auto head, auto obc) {
+    [this, soid, need](auto head, auto obc) -> interruptible_future<> {
     logger().debug("recover_object: loaded obc: {}", obc->obs.oi.soid);
+    if (!obc->obs.exists && !pg.is_missing_object(soid)) {
+      if (is_lost_on_primary(soid)) {
+	logger().error("recover_object: the primary has no copy of {}", soid);
+	on_load_failure(soid, need);
+	return interruptor::now();
+      }
+      logger().debug("recover_object: {} has been deleted", soid);
+      return recover_deleted_by_client(soid, need);
+    }
     auto& recovery_waiter = get_recovering(soid);
     recovery_waiter.obc = obc;
     recovery_waiter.obc->wait_recovery_read();

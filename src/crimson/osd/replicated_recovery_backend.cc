@@ -43,30 +43,18 @@ ReplicatedRecoveryBackend::recover_object(
     DEBUGDPP("loading obc: {}", pg, soid);
     return pg.obc_loader.with_obc<RWState::RWREAD>(soid,
       [FNAME, this, soid, need](auto head, auto obc) {
-	    if (!obc->obs.exists) {
-	      // XXX: this recovery must be triggered by backfills and the corresponding
-	      //      object must have been deleted by some client request after the object
-	      //      is enqueued for push but before the lock is acquired by the recovery.
-	      //
-	      //      Abort the recovery in this case. A MOSDPGRecoveryDelete must have been
-	      //      sent, for this object to peers, by the client request that deleted it.
-	      DEBUGDPP("obj={}, v={} not found on primary, aborting backfill", pg, soid, need);
-      
-	      // if client delete request sent MOSDPGRecoveryDelete, we need to wait 
-	      // for MOSDPGRecoveryDeleteReply from peers. 
-	      auto& recovery_waiter = get_recovering(soid);
-	      if (recovery_waiter.has_pushes()) {
-	    	DEBUGDPP("obj={}, v={} waiting for pushes", pg, soid, need);
-	        return interruptor::make_interruptible(
-	          recovery_waiter.wait_for_all_pushes()
-	        ).then_interruptible([this, soid] {
-	          object_stat_sum_t stat_diff;
-	          stat_diff.num_objects_recovered = 1;
-	          pg.get_recovery_handler()->on_global_recover(soid, stat_diff, true);
-	        });
-	      }
-	      return interruptor::now();
-	    }
+      if (!obc->obs.exists) {
+	// XXX: this recovery must be triggered by backfills and the corresponding
+	//      object must have been deleted by some client request after the object
+	//      is enqueued for push but before the lock is acquired by the recovery.
+	if (is_lost_on_primary(soid)) {
+	  ERRORDPP("obj={}, v={} not found on primary", pg, soid, need);
+	  return interruptor::now();
+	}
+	DEBUGDPP("obj={}, v={} not found on primary, removing it from the peers",
+		 pg, soid, need);
+	return recover_deleted_by_client(soid, need);
+      }
       DEBUGDPP("loaded obc: {}", pg, obc->obs.oi.soid);
       auto& recovery_waiter = get_recovering(soid);
       recovery_waiter.obc = obc;
@@ -225,6 +213,34 @@ RecoveryBackend::push_delete(
     }
     return seastar::make_ready_future<>();
   });
+}
+
+bool RecoveryBackend::is_lost_on_primary(const hobject_t& soid) const
+{
+  // The delete of an object that some shard misses is in here as such. An
+  // object that only backfill recovers is not, and existed when backfill
+  // listed it.
+  const auto& missing_loc = pg.get_peering_state().get_missing_loc();
+  return missing_loc.needs_recovery(soid) && !missing_loc.is_deleted(soid);
+}
+
+RecoveryBackend::interruptible_future<>
+RecoveryBackend::recover_deleted_by_client(
+  hobject_t soid,
+  eversion_t need)
+{
+  LOG_PREFIX(RecoveryBackend::recover_deleted_by_client);
+  DEBUGDPP("{}, {}", pg, soid, need);
+  // On a replicated pool the client request that deleted the object has sent
+  // a MOSDPGRecoveryDelete to the peers if the recovery was queued by then.
+  if (auto& waiter = get_recovering(soid); waiter.has_pushes()) {
+    co_await interruptor::make_interruptible(waiter.wait_for_all_pushes());
+  }
+  // and the peers that still miss it
+  co_await push_delete(soid, need);
+  object_stat_sum_t stat_diff;
+  stat_diff.num_objects_recovered = 1;
+  pg.get_recovery_handler()->on_global_recover(soid, stat_diff, true);
 }
 
 RecoveryBackend::interruptible_future<>
@@ -1461,6 +1477,10 @@ RecoveryBackend::handle_recovery_delete_reply(
 {
   auto& p = m->objects.front();
   hobject_t soid = p.first;
+  if (!is_recovering(soid)) {
+    // that attempt has ended, and the next one sends the delete again
+    return seastar::now();
+  }
   ObjectRecoveryInfo recovery_info;
   recovery_info.version = p.second;
   pg.get_recovery_handler()->on_peer_recover(m->from, soid, recovery_info);
