@@ -959,6 +959,18 @@ public:
   bool is_active_clean() const {
     return peering_state.is_active() && peering_state.is_clean();
   }
+  /**
+   * Whether the PG can trim snaps, unless it is being scrubbed. A repair marks
+   * objects as missing while the PG is still clean. It stays clean until the
+   * DoRecovery that follows, or all the time for the repair of one object.
+   * With the nosnaptrim flag the PG waits for the osdmap that clears it, see
+   * on_active_actmap().
+   */
+  bool can_trim_snaps() const {
+    return is_primary() && is_active_clean() &&
+      !peering_state.needs_recovery() &&
+      !get_osdmap()->test_flag(CEPH_OSDMAP_NOSNAPTRIM);
+  }
   bool is_primary() const final {
     return peering_state.is_primary();
   }
@@ -1365,10 +1377,10 @@ private:
   /// The change is persisted with the peering context of the map advance.
   void drop_purged_snaps(const OSDMap &osdmap);
   /// Re-trigger snap trimming, e.g. after scrub completion (snap trimming
-  /// is deferred while the PG is scrubbing) or after new snaps were
-  /// queued for trimming. Spawns a SnapTrimInitiate operation to avoid
-  /// nesting interrupt conditions.
-  void kick_snap_trim(std::string_view reason);
+  /// is deferred while the PG is scrubbing), after a recovery (it needs a
+  /// clean PG) or after new snaps were queued for trimming. Spawns a
+  /// SnapTrimInitiate operation to avoid nesting interrupt conditions.
+  void kick_snap_trim(std::string_view reason) final;
   /// Initiate the snap trim loop with all state checks. Called from
   /// SnapTrimInitiate and on_active_actmap().
   void initiate_snap_trim();

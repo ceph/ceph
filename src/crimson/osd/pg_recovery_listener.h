@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include <seastar/core/future.hh>
 
 #include "common/hobject.h"
@@ -48,6 +50,7 @@ public:
   virtual void reset_pglog_based_recovery_op() = 0;
   virtual void schedule_event_after(PGPeeringEventRef evt, float delay) = 0;
   virtual scrub::PGScrubber* get_scrubber() = 0;
+  virtual void kick_snap_trim(std::string_view reason) = 0;
 };
 
 }

@@ -658,6 +658,7 @@ PG::do_delete_work(ceph::os::Transaction &t, ghobject_t _next)
 Context *PG::on_clean()
 {
   recovery_handler->on_pg_clean();
+  kick_snap_trim("clean");
   scrubber.on_primary_active_clean();
   recovery_finisher = new C_PG_FinishRecovery(*this);
   return recovery_finisher;
@@ -756,10 +757,12 @@ PG::interruptible_future<seastar::stop_iteration> PG::trim_snap(
   snapid_t to_trim,
   bool needs_pause)
 {
-  return interruptor::repeat([this, to_trim, needs_pause] {
+  using result_t = SnapTrimEvent::result_t;
+  auto result = result_t::more;
+  while (result == result_t::more) {
     logger().debug("{}: going to start SnapTrimEvent, to_trim={}",
                    *this, to_trim);
-    return shard_services.start_operation_may_interrupt<
+    result = co_await shard_services.start_operation_may_interrupt<
       interruptor, SnapTrimEvent>(
       this,
       snap_mapper,
@@ -770,33 +773,25 @@ PG::interruptible_future<seastar::stop_iteration> PG::trim_snap(
         logger().error("{}: ENOENT saw, trimming stopped", *this);
         peering_state.state_set(PG_STATE_SNAPTRIM_ERROR);
         publish_stats_to_osd();
-        return seastar::make_ready_future<seastar::stop_iteration>(
-          seastar::stop_iteration::yes);
+        return seastar::make_ready_future<result_t>(result_t::stopped);
       })
     );
-  }).then_interruptible([this, trimmed=to_trim]
-                        -> interruptible_future<seastar::stop_iteration> {
-    // Trim failed (corrupt clone or ENOENT). Leave the snap queued and
-    // stop. Classic snap trimming goes to NotTrimming and keeps the error.
-    if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
-      logger().debug("{}: snaptrim_error, leaving snap {} queued",
-                     *this, trimmed);
-      return interruptor::make_ready_future<seastar::stop_iteration>(
-        seastar::stop_iteration::yes);
-    }
-    logger().debug("{}: trimmed snap={}", *this, trimmed);
-    snap_trimq.erase(trimmed);
-    if (snap_trimq_repeat.erase(trimmed) ||
-        peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
-      // a re-trimmed snap was already purged by the monitor: not to be
-      // reported as purged again
-      return interruptor::make_ready_future<seastar::stop_iteration>(
-        seastar::stop_iteration::no);
-    }
-    return mark_snap_purged(trimmed).then_interruptible([] {
-      return seastar::stop_iteration::no;
-    });
-  });
+  }
+  // Trim failed (corrupt clone or ENOENT), or the PG can not trim any more.
+  // Leave the snap queued and stop. Classic snap trimming goes to
+  // NotTrimming and keeps the error.
+  if (result == result_t::stopped) {
+    logger().debug("{}: stopped, leaving snap {} queued", *this, to_trim);
+    co_return seastar::stop_iteration::yes;
+  }
+  logger().debug("{}: trimmed snap={}", *this, to_trim);
+  snap_trimq.erase(to_trim);
+  if (!snap_trimq_repeat.erase(to_trim)) {
+    // a re-trimmed snap was already purged by the monitor: not to be
+    // reported as purged again
+    co_await mark_snap_purged(to_trim);
+  }
+  co_return seastar::stop_iteration::no;
 }
 
 PG::interruptible_future<> PG::mark_snap_purged(snapid_t snap)
@@ -832,7 +827,7 @@ void PG::initiate_snap_trim()
   logger().debug("{}: {} snap_trimq={}", *this, __func__, snap_trimq);
 
   // Kick snap trim if active and clean
-  if (peering_state.is_active() && peering_state.is_clean()) {
+  if (can_trim_snaps()) {
     if (peering_state.state_test(PG_STATE_SNAPTRIM)) {
       logger().debug("{}: {} already trimming.", *this, __func__);
       return;
@@ -849,7 +844,7 @@ void PG::initiate_snap_trim()
     }
     // Clear only when a new trim run starts. A map can arrive while a
     // failed run is still in trim_snap(), and clearing the flag there
-    // makes that run drop the snap. on_change() is the other clearer,
+    // hides the error from that run. on_change() is the other clearer,
     // and it interrupts the run.
     peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
     Ref<PG> pg_ref = this;
@@ -876,6 +871,9 @@ void PG::initiate_snap_trim()
         if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
           logger().info("{}: snap trimming stopped with snaptrim_error",
                         *this);
+        } else {
+          // on_clean() can have come before this run ended
+          kick_snap_trim("clean again");
         }
         return seastar::now();
       });
@@ -885,18 +883,20 @@ void PG::initiate_snap_trim()
       publish_stats_to_osd();
     });
   } else {
-    logger().debug("pg not clean, skipping snap trim");
-    ceph_assert(!peering_state.state_test(PG_STATE_SNAPTRIM));
+    // A run that is in progress stops by itself, and clears PG_STATE_SNAPTRIM.
+    logger().debug("{}: not clean or nosnaptrim is set, skipping snap trim",
+                   *this);
   }
 }
 
 void PG::kick_snap_trim(std::string_view reason)
 {
-  // Scrub completion may try to resume snaptrim during PG shutdown.
-  if (stopping) {
+  // Scrub completion may try to resume snaptrim during PG shutdown. No
+  // operation can be started any more some time before that.
+  if (stopping || shard_services.is_stopping()) {
     return;
   }
-  if (peering_state.is_active() && peering_state.is_clean()
+  if (can_trim_snaps()
       && !snap_trimq.empty()
       && !peering_state.state_test(PG_STATE_SNAPTRIM)) {
     logger().info("{}: {}, retriggering snap trim", *this, reason);

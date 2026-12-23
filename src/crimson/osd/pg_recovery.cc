@@ -480,6 +480,8 @@ void PGRecovery::on_global_recover (
   recovery_waiter.set_recovered();
   pg->get_recovery_backend()->remove_recovering(soid);
   pg->get_recovery_backend()->found_and_remove(soid);
+  // only starts if that was the repair of an object of a clean PG
+  pg->kick_snap_trim("object recovered");
 }
 
 void PGRecovery::on_failed_recover(

@@ -37,8 +37,13 @@ public:
     crimson::interruptible::interruptible_errorator<
       IOInterruptCondition, remove_or_update_ertr>;
   using snap_trim_iertr = remove_or_update_iertr;
+  enum class result_t {
+    more,    ///< there may be more objects to trim
+    trimmed, ///< no object has the snap any more
+    stopped  ///< an error, or see PG::can_trim_snaps()
+  };
   using snap_trim_event_ret_t =
-    snap_trim_iertr::future<seastar::stop_iteration>;
+    snap_trim_iertr::future<result_t>;
   using snap_trim_obj_subevent_ret_t =
       remove_or_update_iertr::future<>;
 

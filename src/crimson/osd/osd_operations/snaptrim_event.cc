@@ -72,8 +72,6 @@ CommonPGPipeline& SnapTrimEvent::client_pp()
 SnapTrimEvent::snap_trim_event_ret_t
 SnapTrimEvent::start()
 {
-  ceph_assert(pg->is_active_clean());
-
   /* TODO: add a way to expose progress via the optracker without misusing
    * pipeline stages. https://tracker.ceph.com/issues/66473 */
   ShardServices &shard_services = pg->get_shard_services();
@@ -101,10 +99,17 @@ SnapTrimEvent::start()
 
     logger().debug("{}: snap_mapper returned {} object(s) for this batch",
                    *this, to_trim.size());
+    // As the classic AwaitAsyncWork. The PG does not have to be clean any
+    // more: a repair can have found something to recover. Then an empty
+    // to_trim means nothing either, as recovery also changes the snap mapper.
+    if (!pg->can_trim_snaps()) {
+      logger().debug("{}: the PG can not trim now, stopping", *this);
+      co_return result_t::stopped;
+    }
     if (to_trim.empty()) {
       // the legit ENOENT -> done
       logger().debug("{}: to_trim is empty! Stopping iteration", *this);
-      co_return seastar::stop_iteration::yes;
+      co_return result_t::trimmed;
     }
     for (const auto& object : to_trim) {
       logger().debug("{}: trimming {}", *this, object);
@@ -123,7 +128,12 @@ SnapTrimEvent::start()
     // it again and the trim operation would never finish.
     if (pg->get_peering_state().state_test(PG_STATE_SNAPTRIM_ERROR)) {
       logger().debug("{}: snaptrim_error set, stopping", *this);
-      co_return seastar::stop_iteration::yes;
+      co_return result_t::stopped;
+    }
+    // as the classic WaitRepops: do not sleep first
+    if (!pg->can_trim_snaps()) {
+      logger().debug("{}: the PG can not trim any more, stopping", *this);
+      co_return result_t::stopped;
     }
   }
 
@@ -140,7 +150,7 @@ SnapTrimEvent::start()
   }
 
   logger().debug("{}: all completed", *this);
-  co_return seastar::stop_iteration::no;
+  co_return result_t::more;
 }
 
 
@@ -424,8 +434,6 @@ SnapTrimObjSubEvent::start()
   obc_orderer = pg->obc_loader.get_obc_orderer(
     coid);
 
-  ceph_assert(pg->is_active_clean());
-
   auto exit_handle = seastar::defer([this, opref = IRef(this)] {
     logger().debug("{}: exit", *opref);
     std::ignore = handle.complete().then([opref = std::move(opref)] {});
@@ -445,6 +453,13 @@ SnapTrimObjSubEvent::start()
 
   co_await enter_stage<interruptor>(
     obc_orderer->obc_pp().process);
+
+  // A repair can have found since that a copy of the object is missing, or
+  // nosnaptrim was set. We are tried again after that.
+  if (!pg->can_trim_snaps()) {
+    logger().debug("{}: the PG can not trim now", *this);
+    co_return;
+  }
 
   logger().debug("{}: getting obc for {}", *this, coid);
 
@@ -488,6 +503,12 @@ SnapTrimObjSubEvent::start()
     logger().debug("{}: acquiring submit_lock", *this);
     auto lock = co_await lock_interruptible<interruptor>(pg->submit_lock);
     logger().debug("{}: submit_lock held", *this);
+
+    // again, now that nothing is left to wait for
+    if (!pg->can_trim_snaps()) {
+      logger().debug("{}: the PG can not trim now", *this);
+      co_return;
+    }
 
     logger().debug("{}: calling remove_or_update obc={}",
 		   *this, obc_manager.get_obc()->get_oid());
