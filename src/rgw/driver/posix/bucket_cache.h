@@ -1041,7 +1041,7 @@ public:
     int rc __attribute__((unused)) = 0;
     GetBucketResult gbr;
     try {
-      gbr = get_bucket(dpp, sal_bucket->get_name(),
+      gbr = get_bucket(dpp, sal_bucket->get_cache_key(),
 		   BucketCache<D, B, YP>::FLAG_LOCK | BucketCache<D, B, YP>::FLAG_CREATE);
     } catch (const std::exception& e) {
       ldpp_dout(dpp, 0) << "BucketCache: get_bucket failed for "
