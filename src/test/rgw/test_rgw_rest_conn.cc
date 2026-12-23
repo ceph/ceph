@@ -99,7 +99,6 @@ TEST(RGWRESTConn, set_endpoint_unconnectable_with_unknown_ip)
 
   RGWEndpoint ep;
   ASSERT_EQ(0, conn.get_endpoint(ep));
-  // Without the fix, the unknown IP marks the endpoint's only IP down.
   EXPECT_EQ("127.0.0.1:8000:127.0.0.1:8000", ep.get_connect_to());
 }
 

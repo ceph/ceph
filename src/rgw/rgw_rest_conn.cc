@@ -341,27 +341,30 @@ void RGWRESTConn::set_endpoint_unconnectable(const RGWEndpoint& endpoint)
     return;
   }
 
+  auto ips = res_ep->resolved_ips.load();
+
+  // If we have a connect_to string, only that IP failed. A refresh may have
+  // dropped it since; then there is nothing to mark.
+  if (!connect_to.empty() && !find_ip(*ips, connect_to)) {
+    ldout(cct, 10) << "endpoint no longer resolves to " << connect_to << dendl;
+    return;
+  }
+
   // Update endpoint-level last_failure_time for fast-path optimization
   auto now = ceph::real_clock::now();
   res_ep->last_failure_time.store(now);
 
-  auto ips = res_ep->resolved_ips.load();
-
-  // If we have a connect_to string, mark that specific IP as down as well
-  if (!connect_to.empty()) {
-    const ResolvedIP* res_ip = find_ip(*ips, connect_to);
-    if (res_ip) {
-      res_ip->mark_down();
-      ldout(cct, 10) << "set IP unconnectable: " << connect_to << dendl;
-      return;
+  // Without a connect_to hint, blame the endpoint as a whole
+  auto mark_down = [&connect_to] (const ResolvedIPs& list) {
+    for (const auto& ip : list) {
+      if (connect_to.empty() || ip.connect_to == connect_to) {
+        ip.mark_down();
+      }
     }
-  }
-
-  // Fallback: mark all IPs for this endpoint as down
-  for (const auto& res_ip : *ips) {
-    res_ip.mark_down();
-  }
-  ldout(cct, 10) << "set all IPs unconnectable for endpoint=" << endpoint << dendl;
+  };
+  mark_down(*ips);
+  ldout(cct, 10) << "set unconnectable: "
+                 << (connect_to.empty() ? endpoint.get_url() : connect_to) << dendl;
 }
 
 void RGWRESTConn::populate_params(param_vec_t& params, const rgw_owner* uid, const string& zonegroup)
