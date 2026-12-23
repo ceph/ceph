@@ -20,6 +20,7 @@
 #include <boost/optional.hpp>
 #include <iomanip>
 #include <fstream>
+#include <optional>
 
 #include <stdlib.h>
 
@@ -79,6 +80,13 @@ const ssize_t max_read = 1024 * 1024;
 const int fd_none = INT_MIN;
 bool outistty;
 bool dry_run;
+bool crimson_store = false; // the store of a crimson OSD
+
+// The snap mapper of a crimson PG, an object without the usual attributes
+static bool is_crimson_snap_mapper(const ghobject_t &oid)
+{
+  return crimson_store && oid.is_internal_pg_local();
+}
 
 struct action_on_object_t {
   virtual ~action_on_object_t() {}
@@ -112,7 +120,8 @@ int _action_on_all_objects_in_pg(ObjectStore *store, coll_t coll, action_on_obje
 	 obj != list.end();
 	 ++obj) {
       object_info_t oi;
-      if (coll != coll_t::meta() && !obj->is_pgmeta()) {
+      if (coll != coll_t::meta() && !obj->is_pgmeta() &&
+          !is_crimson_snap_mapper(*obj)) {
         bufferlist attr;
         r = store->getattr(ch, *obj, OI_ATTR, attr);
         if (r < 0) {
@@ -1041,6 +1050,10 @@ int ObjectStoreTool::export_files(ObjectStore *store, coll_t coll, bool force)
       if (i->is_pgmeta() || i->hobj.is_temp()) {
 	continue;
       }
+      if (is_crimson_snap_mapper(*i)) {
+	// the import makes a new one
+	continue;
+      }
       r = export_file(store, coll, *i, force);
       if (r < 0)
         return r;
@@ -1246,6 +1259,24 @@ int get_pg_num_history(ObjectStore *store, pool_pg_num_history_t *h)
   return 0;
 }
 
+// A crimson OSD does not record a history of pg_num. Find the changes for the
+// pool in the osdmaps from epoch first to last.
+void add_pg_num_changes(ObjectStore *store, int64_t pool, unsigned pg_num,
+			epoch_t first, epoch_t last, pool_pg_num_history_t *h)
+{
+  for (epoch_t e = first; e <= last; ++e) {
+    OSDMap osdmap;
+    bufferlist bl;
+    if (get_osdmap(store, e, osdmap, bl) < 0 || !osdmap.have_pg_pool(pool)) {
+      continue;
+    }
+    if (unsigned new_pg_num = osdmap.get_pg_num(pool); new_pg_num != pg_num) {
+      h->log_pg_num_change(e, pool, new_pg_num);
+      pg_num = new_pg_num;
+    }
+  }
+}
+
 int add_osdmap(ObjectStore *store, metadata_section &ms)
 {
   return get_osdmap(store, ms.map_epoch, ms.osdmap, ms.osdmap_bl);
@@ -1412,6 +1443,17 @@ int dump_attrs(
   formatter->flush(cout);
 
   return 0;
+}
+
+// A classic OSD has one snap mapper object for all PGs, a crimson OSD has one
+// in each PG.
+OSDriver get_snap_mapper_driver(ObjectStore *store, const coll_t &coll)
+{
+  spg_t pgid;
+  if (crimson_store && coll.is_pg(&pgid)) {
+    return OSDriver(store, coll, pgid.make_snapmapper_oid());
+  }
+  return OSDriver(store, coll_t(), OSD::make_snapmapper_oid());
 }
 
 int get_attrs(
@@ -1618,6 +1660,12 @@ int ObjectStoreTool::get_object(ObjectStore *store,
   if (ob.hoid.hobj.is_temp()) {
     cerr << "ERROR: Export contains temporary object '" << ob.hoid << "'" << std::endl;
     return -EFAULT;
+  }
+  if (ob.hoid.is_internal_pg_local()) {
+    // An older version exported the snap mapper of a crimson PG with --force.
+    // The import makes its own.
+    cerr << "Skipping object '" << ob.hoid << "'" << std::endl;
+    return skip_object(bl);
   }
   ceph_assert(g_ceph_context);
 
@@ -2044,6 +2092,12 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
   if (pgid.is_no_shard())
     pgb.superblock.compat_features.incompat.remove(CEPH_OSD_FEATURE_INCOMPAT_SHARDS);
 
+  // A crimson OSD can do both, but does not have them in its superblock
+  if (crimson_store) {
+    pgb.superblock.compat_features.incompat.remove(CEPH_OSD_FEATURE_INCOMPAT_SHARDS);
+    pgb.superblock.compat_features.incompat.remove(CEPH_OSD_FEATURE_INCOMPAT_SNAPMAPPER2);
+  }
+
   if (sb.compat_features.compare(pgb.superblock.compat_features) == -1) {
     CompatSet unsupported = sb.compat_features.unsupported(pgb.superblock.compat_features);
 
@@ -2082,11 +2136,9 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
 
   ObjectStore::CollectionHandle ch;
 
-  OSDriver driver(
-    store,
-    coll_t(),
-    OSD::make_snapmapper_oid());
-  SnapMapper mapper(g_ceph_context, &driver, 0, 0, 0, pgid.shard);
+  // set once the collection is there
+  std::optional<OSDriver> driver;
+  std::optional<SnapMapper> mapper;
 
   cout << "Importing pgid " << pgid;
   cout << std::endl;
@@ -2109,7 +2161,7 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
     switch(type) {
     case TYPE_OBJECT_BEGIN:
       ceph_assert(found_metadata);
-      ret = get_object(store, driver, mapper, coll, ebl, ms.osdmap,
+      ret = get_object(store, *driver, *mapper, coll, ebl, ms.osdmap,
 		       &skipped_objects);
       if (ret) return ret;
       break;
@@ -2126,6 +2178,12 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
 
       // make sure there are no conflicting splits or merges
       if (ms.osdmap.have_pg_pool(pgid.pgid.pool())) {
+	if (crimson_store) {
+	  add_pg_num_changes(
+	    store, pgid.pgid.pool(), ms.osdmap.get_pg_num(pgid.pgid.pool()),
+	    std::max<epoch_t>(ms.map_epoch + 1, sb.get_oldest_map()), sb.current_epoch,
+	    &pg_num_history);
+	}
 	auto p = pg_num_history.pg_nums.find(pgid.pgid.m_pool);
 	if (p != pg_num_history.pg_nums.end() &&
 	    !p->second.empty()) {
@@ -2179,6 +2237,9 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
 	  t, pgid,
 	  pgid.get_split_bits(ms.osdmap.get_pg_pool(pgid.pool())->get_pg_num()));
 	init_pg_ondisk(t, pgid, NULL);
+	if (crimson_store) {
+	  t.touch(coll, pgid.make_snapmapper_oid());
+	}
 
 	// mark this coll for removal until we're done
 	map<string,bufferlist> values;
@@ -2187,6 +2248,8 @@ int ObjectStoreTool::do_import(ObjectStore *store, OSDSuperblock& sb,
 
 	store->queue_transaction(ch, std::move(t));
       }
+      driver.emplace(get_snap_mapper_driver(store, coll));
+      mapper.emplace(g_ceph_context, &*driver, 0, 0, 0, pgid.shard);
 
       break;
     case TYPE_PG_END:
@@ -2366,10 +2429,7 @@ int do_remove_object(ObjectStore *store, coll_t coll,
   }
   spg_t pg;
   coll.is_pg_prefix(&pg);
-  OSDriver driver(
-    store,
-    coll_t(),
-    OSD::make_snapmapper_oid());
+  OSDriver driver = get_snap_mapper_driver(store, coll);
   SnapMapper mapper(g_ceph_context, &driver, 0, 0, 0, pg.shard);
   struct stat st;
 
@@ -4088,16 +4148,18 @@ int main(int argc, char **argv)
   auto ch = fs->open_collection(coll_t::meta());
   std::unique_ptr<OSDSuperblock> superblock;
   ghobject_t superblock_oid = OSD_SUPERBLOCK_GOBJECT;
+  // a crimson OSD keeps it in the head of the object
+  const ghobject_t crimson_superblock_oid{hobject_t(
+    sobject_t(object_t("osd_superblock"), CEPH_NOSNAP))};
+  if (ch && !fs->exists(ch, superblock_oid) &&
+      fs->exists(ch, crimson_superblock_oid)) {
+    superblock_oid = crimson_superblock_oid;
+    crimson_store = true;
+  }
   if (!no_superblock) {
     superblock.reset(new OSDSuperblock);
     bufferlist::const_iterator p;
     ret = fs->read(ch, superblock_oid, 0, 0, bl);
-    if (ret == -ENOENT) {
-      // a crimson OSD keeps it in the head of the object
-      superblock_oid = ghobject_t(hobject_t(
-	sobject_t(object_t("osd_superblock"), CEPH_NOSNAP)));
-      ret = fs->read(ch, superblock_oid, 0, 0, bl);
-    }
     if (ret < 0) {
       cerr << "Failure to read OSD superblock: " << cpp_strerror(ret) << std::endl;
       goto out;
