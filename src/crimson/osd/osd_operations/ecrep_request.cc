@@ -93,13 +93,20 @@ ECRepRequest::with_pg_interruptible(
   SchedulerClass klass = SchedulerClass::immediate;
 
   if (auto* write = std::get_if<Ref<MOSDECSubOpWrite>>(&req)) {
-    co_await with_write(shard_services, pg, *write);
+    co_await with_write(shard_services, pg, ec_backend, *write);
     co_return;
+  }
+  auto earlier_writes = seastar::now();
+  if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
+    // now, in the order of arrival: no later sub-write counts
+    earlier_writes = ec_backend->wait_for_sub_writes((*read)->op);
   }
   if (co_await wait_and_check_stale(pg)) {
     co_return;
   }
   if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
+    // Without the throttle: those writes need it too.
+    co_await interruptor::make_interruptible(std::move(earlier_writes));
     // EC reads: distinguish client vs recovery generated via priority
     // matching classic: priority_to_scheduler_class for recovery EC reads
     cost = std::max<int>((*read)->get_cost(), 1);
@@ -152,8 +159,11 @@ ECRepRequest::with_pg_interruptible(
 ECRepRequest::interruptible_future<>
 ECRepRequest::with_write(
   ShardServices &shard_services, Ref<PG> pg,
+  ECBackend *ec_backend,
   Ref<MOSDECSubOpWrite> m)
 {
+  // from here on, sub-reads of the object wait for this sub-write
+  ECBackend::uncommitted_sub_write_t uncommitted_write{*ec_backend, m->op};
   // handle_rep_write_op() can wait for the snap mapper. Hold the PG's
   // process stage until the sub-write is in the log, as RepRequest does,
   // so the sub-writes and MOSDPGUpdateLogMissing reach the log in the
@@ -178,6 +188,7 @@ ECRepRequest::with_write(
   // Transitions from OrderedExclusive->OrderedConcurrent cannot block
   this->enter_stage_sync(pg->repop_pipeline.wait_commit);
   co_await std::move(committed);
+  uncommitted_write.release();
   // the replies leave in the order of the sub-writes, as RepRequest's do
   co_await this->template enter_stage<interruptor>(
     pg->repop_pipeline.send_reply);

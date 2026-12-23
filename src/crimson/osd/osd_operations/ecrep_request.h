@@ -131,6 +131,7 @@ private:
   interruptible_future<> with_write(
     ShardServices &shard_services,
     Ref<PG> pg,
+    ECBackend *ec_backend,
     Ref<MOSDECSubOpWrite> m);
 };
 

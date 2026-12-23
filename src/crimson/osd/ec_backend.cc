@@ -366,6 +366,61 @@ static bool updates_snap_map(const ECSubWrite &op)
     crimson::osd::PG::has_clone_entries(op.log_entries);
 }
 
+ECBackend::uncommitted_sub_write_t::uncommitted_sub_write_t(
+  ECBackend& backend,
+  const ECSubWrite& op)
+  : uncommitted{backend.uncommitted}
+{
+  if (op.t.get_num_ops() == 0) {
+    // only the log changes
+    return;
+  }
+  // a write can also make a clone, which has its own log entry
+  std::set<hobject_t> objects{op.soid};
+  for (const auto& e : op.log_entries) {
+    objects.insert(e.soid);
+  }
+  for (const auto& obj : objects) {
+    entries.push_back(
+      uncommitted.emplace(obj, seastar::shared_promise<>{}));
+  }
+}
+
+void ECBackend::uncommitted_sub_write_t::release()
+{
+  for (auto& entry : entries) {
+    entry->second.set_value();
+    uncommitted.erase(entry);
+  }
+  entries.clear();
+}
+
+seastar::future<>
+ECBackend::wait_for_sub_writes(const ECSubRead& op) const
+{
+  LOG_PREFIX(ECBackend::wait_for_sub_writes);
+  std::vector<seastar::future<>> writes;
+  auto add_writes_to = [this, &writes](const hobject_t& obj) {
+    auto [it, end] = uncommitted.equal_range(obj);
+    for (; it != end; ++it) {
+      writes.push_back(it->second.get_shared_future());
+    }
+  };
+  for (const auto& [obj, extents] : op.to_read) {
+    add_writes_to(obj);
+  }
+  for (const auto& obj : op.attrs_to_read) {
+    if (!op.to_read.contains(obj)) {
+      add_writes_to(obj);
+    }
+  }
+  if (writes.empty()) {
+    return seastar::now();
+  }
+  DEBUGDPP("tid={} waiting for {} sub-writes", dpp, op.tid, writes.size());
+  return seastar::when_all_succeed(writes.begin(), writes.end());
+}
+
 void ECBackend::on_actingset_changed(bool same_primary)
 {
   crimson::common::actingset_changed e_actingset_changed{same_primary};
@@ -537,6 +592,7 @@ ECBackend::handle_sub_write(
 ECBackend::ll_read_ierrorator::future<>
 ECBackend::local_sub_read(ECSubRead op)
 {
+  co_await interruptor::make_interruptible(wait_for_sub_writes(op));
   auto read = handle_rep_read_op(op);
   const bool ready = read.available();
   auto reply = co_await std::move(read);
@@ -588,6 +644,7 @@ ECBackend::handle_local_sub_write(
   ECSubWrite &op,
   crimson::osd::PG& pg)
 {
+  uncommitted_sub_write_t uncommitted_write{*this, op};
   if (!updates_snap_map(op)) {
     if (auto in_order = seastar::try_get_units(local_log_order, 1)) {
       // none waits: apply it at once, as before

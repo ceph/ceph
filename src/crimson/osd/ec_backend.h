@@ -3,9 +3,13 @@
 
 #pragma once
 
+#include <map>
+#include <vector>
+
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
 #include <seastar/core/semaphore.hh>
+#include <seastar/core/shared_future.hh>
 #include "erasure-code/ErasureCodeInterface.h"
 #include "erasure-code/ErasureCodePlugin.h"
 #include "include/buffer_fwd.h"
@@ -28,7 +32,31 @@ class ECBackend : public PGBackend,
   static ceph::ErasureCodeInterfaceRef create_ec_impl(
     const ec_profile_t& ec_profile);
 
+  // the sub-writes that this shard has received and not yet committed, by
+  // the objects that they change
+  using uncommitted_t = std::multimap<hobject_t, seastar::shared_promise<>>;
+  uncommitted_t uncommitted;
+
 public:
+  // Keeps a sub-write in uncommitted. Create it when the sub-write arrives,
+  // before anything that waits.
+  class uncommitted_sub_write_t {
+    uncommitted_t& uncommitted;
+    std::vector<uncommitted_t::iterator> entries;
+  public:
+    uncommitted_sub_write_t(ECBackend& backend, const ECSubWrite& op);
+    uncommitted_sub_write_t(const uncommitted_sub_write_t&) = delete;
+    uncommitted_sub_write_t& operator=(const uncommitted_sub_write_t&) = delete;
+    ~uncommitted_sub_write_t() {
+      release();
+    }
+    // the sub-write is committed, or will not be done
+    void release();
+  };
+  // Resolves once the sub-writes received so far that change an object of op
+  // are committed. A store does not show a write to a read before that.
+  seastar::future<> wait_for_sub_writes(const ECSubRead& op) const;
+
   ECBackend(pg_shard_t whoami,
 	    crimson::osd::PG& pg,
 	    CollectionRef coll,
