@@ -15030,13 +15030,15 @@ void MDCache::dispatch_lock_path(const MDRequestRef& mdr)
       return;
     }
     lps.in = in;
+
+    // since we have our inode, let's drop all locks from the traversal,
+    // because ideally, we only want to hold the locks from the command.
+    // Not again when acquire_locks() below retries: that would give back
+    // a remote xlock each time that it is granted, and ask for it forever.
+    mds->locker->drop_locks(mdr.get());
+
+    mdr->mark_event("acquired target inode");
   }
-
-  // since we have our inode, let's drop all locks from the traversal,
-  // because ideally, we only want to hold the locks from the command
-  mds->locker->drop_locks(mdr.get());
-
-  mdr->mark_event("acquired target inode");
 
   MutationImpl::LockOpVec lov;
   for (const auto &lock : lps.config.locks) {
