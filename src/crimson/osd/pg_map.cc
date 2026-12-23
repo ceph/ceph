@@ -430,6 +430,12 @@ PGMap::wait_for_pg(PGCreationBlockingEvent::TriggerI&& trigger, spg_t pgid)
     return make_pair(
       wait_for_pg_fut(wait_for_pg_ertr::ready_future_marker{}, pg),
       true);
+  } else if (stopping) {
+    // true: the caller must not create it
+    return make_pair(
+      wait_for_pg_fut(seastar::make_exception_future<Ref<PG>>(
+	crimson::ct_error::ecanceled::exception_ptr())),
+      true);
   } else {
     auto &state = pgs_creating.emplace(pgid, pgid).first->second;
     return make_pair(
@@ -516,6 +522,18 @@ void PGMap::pg_creation_canceled(spg_t pgid)
   promise.set_exception(
     crimson::ct_error::ecanceled::exception_ptr()
   );
+}
+
+void PGMap::stop_waits()
+{
+  LOG_PREFIX(PGMap::stop_waits);
+  DEBUG("{} pgs", pgs_creating.size());
+  stopping = true;
+  for (auto &[pgid, state] : pgs_creating) {
+    // Leave the entry: whoever creates the pg still counts on it.
+    std::exchange(state.promise, {}).set_exception(
+      crimson::ct_error::ecanceled::exception_ptr());
+  }
 }
 
 void PGMap::cancel_waiters(spg_t pgid)

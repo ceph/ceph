@@ -820,6 +820,7 @@ ECBackend::handle_sub_write(
 ECBackend::ll_read_ierrorator::future<>
 ECBackend::local_sub_read(ECSubRead op)
 {
+  const auto in_progress = local_ops.hold();
   auto earlier_writes = wait_for_sub_writes(op);
   pending_sub_op_t unread_op{*this, op};
   co_await interruptor::make_interruptible(std::move(earlier_writes));
@@ -868,6 +869,7 @@ ECBackend::handle_local_sub_write(
   crimson::osd::PG& pg)
 {
   LOG_PREFIX(ECBackend::handle_local_sub_write);
+  const auto in_progress = local_ops.hold();
   const auto tid = op.tid;
   auto earlier_reads = wait_for_sub_reads(op);
   pending_sub_op_t uncommitted_write{*this, op};

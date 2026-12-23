@@ -332,6 +332,7 @@ function TEST_stopped_primary() {
     timeout 60 rados -p $POOL put obj $dir/data || return 1
     local -a acting=($(get_osds $POOL obj))
     kill_daemons $dir TERM osd.${acting[0]} || return 1
+    has_stopped_cleanly $dir ${acting[0]} || return 1
     wait_for_osd down ${acting[0]} || return 1
     if ! timeout 60 rados -p $POOL get obj $dir/out; then
         echo "WRONG no read after osd.${acting[0]} was stopped"
@@ -339,6 +340,222 @@ function TEST_stopped_primary() {
         return 1
     fi
     cmp $dir/data $dir/out || return 1
+}
+
+# <pool> <object> <file with its data> <directory> <count>
+#
+# The clients connect to the primary, and create ready. When go appears, each
+# reads the object. What has been answered three seconds later is written to
+# early. In the end all must get the data.
+function early_read_client() {
+    cat > $1 <<'EOF'
+import os
+import sys
+import time
+import rados
+
+pool, obj, filename, directory, count = sys.argv[1:]
+
+
+def path(name):
+    return os.path.join(directory, name)
+
+
+def create(name, text=''):
+    with open(path(name + '.tmp'), 'w') as f:
+        f.write(text)
+    os.rename(path(name + '.tmp'), path(name))
+
+
+with open(filename, 'rb') as f:
+    data = f.read()
+clusters = []
+ioctxs = []
+for i in range(int(count)):
+    cluster = rados.Rados(conffile='')
+    cluster.conf_parse_env()
+    cluster.connect()
+    ioctx = cluster.open_ioctx(pool)
+    if ioctx.read(obj, len(data)) != data:
+        sys.exit('SETUP FAILED: the first read did not return the data')
+    clusters.append(cluster)
+    ioctxs.append(ioctx)
+create('ready')
+while not os.path.exists(path('go')):
+    time.sleep(0.1)
+
+results = []
+reads = [ioctx.aio_read(obj, len(data), 0,
+                        lambda _, got: results.append(got))
+         for ioctx in ioctxs]
+time.sleep(3)
+create('early', str(len(results)))
+for read in reads:
+    read.wait_for_complete_and_cb()
+good = results.count(data)
+print(f'{len(results)} reads, {good} with the data')
+sys.exit(good != len(reads))
+EOF
+}
+
+# An OSD that is stopped in an orderly way tells the monitor that it is dead.
+# From then on, another OSD can be the primary, and take writes, without waiting
+# for the lease. So it must not answer reads from before it says so. The monitor
+# is stopped here, so that the OSD does not get the answer for a while. The OSD
+# has two reactors: only the one that gets the signal knows by itself that the
+# OSD stops, and the connections are spread over both.
+function TEST_no_read_while_osd_stops() {
+    local dir=$1
+
+    if ! setup_cluster $dir replicated --crimson_cpu_num=2 \
+            --osd_mon_shutdown_timeout=60; then
+        echo "SETUP FAILED: this says nothing about read leases"
+        return 1
+    fi
+    make_file $dir/data
+    timeout 60 rados -p $POOL put obj $dir/data || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]}
+    local work=$dir/early
+    mkdir $work || return 1
+    early_read_client $dir/early.py
+    timeout 240 python3 $dir/early.py $POOL obj $dir/data $work $CLIENTS \
+        > $work/client.out 2>&1 &
+    local client=$!
+    if ! wait_for_file $work/ready 60; then
+        cat $work/client.out
+        echo "SETUP FAILED: the clients cannot read"
+        return 1
+    fi
+
+    local osd_pid=$(cat $dir/osd.$primary.pid)
+    local mon_pid=$(cat $dir/mon.a.pid)
+    kill -STOP $mon_pid || return 1
+    kill -TERM $osd_pid || return 1
+    local i
+    for ((i = 0; i < 50; i++)); do
+        grep -q 'OSD::stop: ' $dir/osd.$primary.log && break
+        sleep 0.2
+    done
+    sleep 1
+    touch $work/go
+    local result=0
+    if ! wait_for_file $work/early 60; then
+        echo "SETUP FAILED: the clients did not send their reads"
+        result=1
+    elif ! kill -0 $osd_pid; then
+        echo "SETUP FAILED: osd.$primary did not wait for the monitor"
+        result=1
+    elif [ $(cat $work/early) != 0 ]; then
+        echo "WRONG osd.$primary answered $(cat $work/early) of $CLIENTS reads" \
+            "after it had told the monitor that it is dead"
+        result=1
+    elif [ $(held_back $dir $primary obj) = 0 ]; then
+        echo "SETUP FAILED: no read came to the reactor that must be told"
+        result=1
+    fi
+
+    kill -CONT $mon_pid || return 1
+    # the new primary answers the reads
+    if ! wait $client; then
+        cat $work/client.out
+        echo "WRONG the reads failed after osd.$primary was gone"
+        result=1
+    fi
+    if ! kill_daemon $dir/osd.$primary.pid 0; then
+        echo "WRONG osd.$primary did not stop"
+        result=1
+    fi
+    has_stopped_cleanly $dir $primary || result=1
+    if grep 'Stopping all shards' $dir/osd.*.log; then
+        echo "WRONG an OSD crashed"
+        result=1
+    fi
+    return $result
+}
+
+# An OSD has to stop also while it holds a read back that nothing will let go
+# any more, because the other OSDs are gone.
+#
+# stop_while_waiting_test <dir> <laggy or inactive>
+function stop_while_waiting_test() {
+    local dir=$1
+    local reason=$2
+
+    if ! setup_cluster $dir replicated; then
+        echo "SETUP FAILED: this says nothing about the shutdown"
+        return 1
+    fi
+    make_file $dir/data
+    timeout 60 rados -p $POOL put obj $dir/data || return 1
+    local pgid=$(get_pg $POOL obj)
+    local -a acting=($(get_osds $POOL obj))
+    local primary=${acting[0]}
+    ceph osd set nodown || return 1
+    local id
+    for id in ${acting[1]} ${acting[2]}; do
+        kill -STOP $(cat $dir/osd.$id.pid) || return 1
+    done
+    if [ $reason = inactive ]; then
+        ceph osd unset nodown || return 1
+        ceph osd down ${acting[1]} ${acting[2]} || return 1
+        wait_for_state $pgid peered || return 1
+    else
+        # a lease is for 16 seconds
+        sleep 18
+    fi
+
+    timeout 300 rados -p $POOL get obj $dir/out &
+    local client=$!
+    sleep 5
+    if ! kill -0 $client; then
+        echo "SETUP FAILED: the read did not have to wait"
+        return 1
+    fi
+    if [ $reason = laggy ]; then
+        wait_for_state $pgid laggy || return 1
+    fi
+
+    local result=0
+    if ! kill_daemon $dir/osd.$primary.pid TERM "1 1 2 3 5 5 10 10"; then
+        echo "WRONG osd.$primary does not stop while a read waits"
+        result=1
+    fi
+    has_stopped_cleanly $dir $primary || result=1
+
+    # the others can answer the read
+    for id in ${acting[1]} ${acting[2]}; do
+        kill -CONT $(cat $dir/osd.$id.pid) || return 1
+    done
+    [ $result = 0 ] || return 1
+    ceph osd unset nodown || return 1
+    ceph osd down --definitely-dead $primary || return 1
+    if ! wait $client; then
+        echo "WRONG the read failed"
+        return 1
+    fi
+    cmp $dir/data $dir/out || return 1
+}
+
+# wait_for_state <pgid> <pattern>
+function wait_for_state() {
+    local state
+    local i
+    for ((i = 0; i < 60; i++)); do
+        state=$(timeout 60 ceph pg $1 query | jq -r .state)
+        [[ $state = *$2* ]] && return 0
+        sleep 1
+    done
+    echo "SETUP FAILED: PG $1 is $state, not $2"
+    return 1
+}
+
+function TEST_stop_while_laggy() {
+    stop_while_waiting_test $1 laggy
+}
+
+function TEST_stop_while_inactive() {
+    stop_while_waiting_test $1 inactive
 }
 
 # requests for object $3 that osd.$2 has begun to execute

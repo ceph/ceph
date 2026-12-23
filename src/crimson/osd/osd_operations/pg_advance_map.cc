@@ -111,6 +111,9 @@ seastar::future<> PGAdvanceMap::advance()
   std::exception_ptr failure;
   try {
     handed_over = co_await advance_to_last_map();
+    if (!handed_over) {
+      check_stopping();
+    }
   } catch (...) {
     failure = std::current_exception();
   }
@@ -146,6 +149,13 @@ seastar::future<> PGAdvanceMap::advance()
 
   co_await handle.complete();
   exit_handle.cancel();
+}
+
+void PGAdvanceMap::check_stopping() const
+{
+  if (shard_services.is_stopping()) {
+    throw crimson::common::system_shutdown_exception();
+  }
 }
 
 seastar::future<bool> PGAdvanceMap::advance_to_last_map()
@@ -197,6 +207,7 @@ seastar::future<bool> PGAdvanceMap::advance_to_last_map()
       // before it, and may be about objects that the split moves away.
       co_await commit_pending(rctx);
     }
+    check_stopping();
     DEBUG("{}: advancing map to {}", *this, next_map->get_epoch());
     pg->handle_advance_map(next_map, rctx);
     if (!split_children.empty()) {

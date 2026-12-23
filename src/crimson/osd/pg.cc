@@ -2665,6 +2665,8 @@ bool PG::can_discard_replica_op(const Message& m, epoch_t m_map_epoch) const
 
 seastar::future<> PG::stop()
 {
+  // The commit of a delete can remove us from the PG map in the meantime.
+  Ref<PG> ref{this};
   logger().info("PG {} {}", pgid, __func__);
   // Also if stopped before: a merge source may have arrived since
   reset_merge_rendezvous();

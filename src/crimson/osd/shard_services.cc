@@ -80,6 +80,18 @@ void PerShardState::break_merge_waits()
   });
 }
 
+seastar::future<> PerShardState::interrupt_operations()
+{
+  assert_core();
+  return seastar::parallel_for_each(
+    pg_map.get_pgs(),
+    [](auto& p) {
+      // an operation that ends can take the PG out of the map
+      Ref<PG> pg = p.second;
+      return pg->stop().finally([pg] {});
+    });
+}
+
 void PerShardState::track_pg_change(seastar::future<> &&change)
 {
   assert_core();
@@ -116,6 +128,10 @@ seastar::future<> PerShardState::stop_pgs()
     }).then([this] {
       // they give up when the OSD is shutting down
       return pg_removal_gate.close();
+    }).then([this] {
+      // The creation of a PG can still be using the store. The PG does not
+      // get into the map any more, so nobody else waits for that.
+      return pg_changes_done.wait([this] { return pg_changes == 0; });
     });
 }
 

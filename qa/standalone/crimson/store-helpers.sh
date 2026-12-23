@@ -103,6 +103,20 @@ function without_each_osd() {
     return $result
 }
 
+# has_stopped_cleanly <dir> <osd>: for an OSD that has ended after a SIGTERM.
+# If OSD::stop() fails half way, the OSD leaves out the rest, such as the umount
+# of the store, and ends all the same. Only its log shows that.
+function has_stopped_cleanly() {
+    local dir=$1
+    local id=$2
+    # A fatal signal, a failed assert included, logs "Aborting Got SIG... on
+    # shard N - Stopping all shards"
+    if grep 'Stopping all shards\|error while stopping osd' $dir/osd.$id.log; then
+        echo "WRONG: osd.$id did not stop cleanly"
+        return 1
+    fi
+}
+
 # is_gone <object>: $POOL does not have the object. Another error, such as EIO,
 # is not that.
 function is_gone() {

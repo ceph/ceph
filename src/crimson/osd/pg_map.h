@@ -190,6 +190,8 @@ class PGMap {
   std::map<spg_t, PGCreationState> pgs_creating;
   using pgs_t = std::map<spg_t, Ref<PG>>;
   pgs_t pgs;
+  /// see stop_waits()
+  bool stopping = false;
 
 public:
   using PGCreationBlocker = PGCreationState;
@@ -219,6 +221,12 @@ public:
    * if the pg exists or is already being created.
    */
   bool try_set_creating(spg_t pgid);
+
+  /**
+   * Drop the operations that wait for any pg, now and from now on. The OSD is
+   * shutting down.
+   */
+  void stop_waits();
 
   /**
    * Set newly created pg

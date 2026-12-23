@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include <seastar/core/future.hh>
 
 #include "crimson/common/type_helpers.h"
@@ -148,7 +150,7 @@ public:
     }
     recovering.clear();
     replica_push_targets.clear();
-    for (auto& [soid, promise] : unfound) {
+    for (auto& [soid, promise] : std::exchange(unfound, {})) {
       promise.set_exception(
 	crimson::common::system_shutdown_exception());
     }

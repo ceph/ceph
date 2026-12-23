@@ -464,9 +464,18 @@ seastar::future<> ClientRequest::with_pg_process(
 		 *pgref, *this, this_instance_id);
 	complete_request(*pgref);
       });
-    }, [FNAME, this, this_instance_id, pgref](std::exception_ptr eptr) {
+    }, [FNAME, this, this_instance_id, pgref, &ihref](std::exception_ptr eptr) {
       DEBUGDPP("{}.{}: interrupted due to {}",
 	       *pgref, *this, this_instance_id, eptr);
+      // A new interval starts the request again, or has completed it. At a
+      // shutdown, the PG completes the requests that it has when it is
+      // stopped, but this one can have come after that.
+      if (*eptr.__cxa_exception_type() ==
+	    typeid(crimson::common::system_shutdown_exception) &&
+	  ordering_hook.is_linked() &&
+	  get_instance_handle().get() == &ihref) {
+	complete_request(*pgref);
+      }
     }, pgref, pgref->get_osdmap_epoch()).finally(
       [this, FNAME, opref=std::move(opref), pgref,
        this_instance_id, instance_handle=std::move(instance_handle), &ihref]() mutable {

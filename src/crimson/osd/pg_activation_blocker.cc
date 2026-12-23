@@ -13,6 +13,10 @@ void PGActivationBlocker::dump_detail(Formatter *f) const
 
 void PGActivationBlocker::unblock()
 {
+  if (p.available()) {
+    // stopped, and nobody may wait any more
+    return;
+  }
   p.set_value();
   p = {};
 }
@@ -29,7 +33,9 @@ PGActivationBlocker::wait(PGActivationBlocker::BlockingEvent::TriggerI&& trigger
 
 seastar::future<> PGActivationBlocker::stop()
 {
-  p.set_exception(crimson::common::system_shutdown_exception());
+  if (!p.available()) {
+    p.set_exception(crimson::common::system_shutdown_exception());
+  }
   return seastar::now();
 }
 
@@ -56,7 +62,9 @@ PGReadableBlocker::wait(PGReadableBlocker::BlockingEvent::TriggerI&& trigger)
 
 seastar::future<> PGReadableBlocker::stop()
 {
-  p.set_exception(crimson::common::system_shutdown_exception());
+  if (!p.available()) {
+    p.set_exception(crimson::common::system_shutdown_exception());
+  }
   return seastar::now();
 }
 
