@@ -2127,6 +2127,27 @@ TEST_F(TestECReadPastEndUnclamped, Degraded) {
   }
 }
 
+// A caller that takes the object for larger than it is asks the shards for
+// more than they have. It must get an error, and not abort the OSD.
+TEST_F(TestECReadPastEnd, WrongObjectSize) {
+  const std::string obj = "wrong_size";
+  const std::string data = make_data(stripe_unit);  // only in chunk 0
+  create_and_write_verify(obj, data);
+  bufferlist out;
+  ASSERT_EQ(read_object(obj, stripe_unit, 4096, out, 2 * stripe_unit), -EIO);
+  ASSERT_NO_FATAL_FAILURE(check_reads(obj, data));
+}
+
+// The same if the shard has a part of it: the object ends in chunk 0.
+TEST_F(TestECReadPastEnd, WrongObjectSizeShortShard) {
+  const std::string obj = "wrong_size_short_shard";
+  const std::string data = make_data(9306);
+  create_and_write_verify(obj, data);
+  bufferlist out;
+  ASSERT_EQ(read_object(obj, 0, stripe_unit, out, 2 * stripe_unit), -EIO);
+  ASSERT_NO_FATAL_FAILURE(check_reads(obj, data));
+}
+
 // ---------------------------------------------------------------------------
 // TestECReadRetry: a read that is sent again after an error (k=4, m=2)
 // ---------------------------------------------------------------------------

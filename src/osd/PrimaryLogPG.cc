@@ -6524,9 +6524,11 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
       }
       dout(20) << " EC local read for " << soid << " result=" << result << dendl;
     } else if (ctx->op->ec_sync_read()) {
+      // the shards do not have what this request has written yet, so read
+      // with the old size, as start_async_reads() does
       result = pgbackend->objects_read_sync(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
-        oi.size, ctx->op->coro_handles);
+        ctx->obs->oi.size, ctx->op->coro_handles);
       dout(20) << " EC sync read for " << soid << " result=" << result << dendl;
     } else {
       ctx->pending_async_reads.push_back(

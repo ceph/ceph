@@ -844,11 +844,17 @@ struct ClientReadCompleter final : ECCommon::ReadCompleter {
                                   req.shard_want_to_read,
                                   req.object_size,
                                   read_pipeline.get_parent()->get_dpp());
-      ceph_assert( r == 0 );
+      if (r != 0) {
+        // The shards have less data than an object of this size should have.
+        derr << __func__ << " cannot decode " << hoid << " with size "
+             << req.object_size << ": " << r << dendl;
+        res.r = -EIO;
+      }
       dout(30) << __func__ << ": after decode: "
                << res.buffers_read.debug_string(2048, 0)
                << dendl;
-
+    }
+    if (res.r == 0) {
       for (auto &&read: req.to_read) {
         // Return a buffer containing both data and parity
         // if the parity read inject is set
@@ -861,8 +867,18 @@ struct ClientReadCompleter final : ECCommon::ReadCompleter {
         } else
 #endif
         {
-          result.insert(read.offset, read.size,
-                        res.buffers_read.get_ro_buffer(read.offset, read.size));
+          bufferlist bl = res.buffers_read.get_ro_buffer(read.offset, read.size);
+          if (bl.length() != read.size) {
+            // A shard that has a part of what it was asked for needs no
+            // decoding, but its data is not complete either.
+            derr << __func__ << " got " << bl.length() << " of " << read.size
+                 << " bytes at " << read.offset << " of " << hoid
+                 << " with size " << req.object_size << dendl;
+            result.clear();
+            res.r = -EIO;
+            break;
+          }
+          result.insert(read.offset, read.size, std::move(bl));
         }
       }
     }
