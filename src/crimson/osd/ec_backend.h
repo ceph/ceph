@@ -110,13 +110,19 @@ private:
     ECSubWrite&& op,
     ECListener& pg,
     std::optional<ceph::os::Transaction> &&snap_txn);
+  // handle_sub_write(), with the snap mapper keys for the clones of op. op
+  // must stay valid until the outer future resolves.
+  interruptible_future<rep_write_ret_t> submit_sub_write(
+    pg_shard_t from,
+    ECSubWrite &&op,
+    crimson::osd::PG& pg);
   // the primary's own sub-write, and its reply to itself
   write_iertr::future<> handle_local_sub_write(
     pg_shard_t from,
     ECSubWrite &op,
     crimson::osd::PG& pg);
-  // keeps the primary's own sub-writes, which can wait for
-  // update_snap_map(), in order in the log
+  // keeps the primary's own sub-writes, which can wait for the snap
+  // mapper, in order in the log
   seastar::semaphore local_log_order{1};
 
   void handle_sub_write(

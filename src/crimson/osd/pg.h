@@ -1039,9 +1039,37 @@ public:
   using handle_rep_op_fut = interruptible_future<handle_rep_op_ret>;
   handle_rep_op_fut handle_rep_op(Ref<MOSDRepOp> m);
   void update_stats(const pg_stat_t &stat);
-  interruptible_future<> update_snap_map(
+  /// Whether the snap mapper has to know about any of the entries
+  static bool has_clone_entries(
+    const std::vector<pg_log_entry_t> &log_entries);
+  /// Add the snap mapper's keys for the entries to t, and call submit, which
+  /// adds the entries to the log and submits t, without waiting.
+  ///
+  /// on_change() writes the keys the snap mapper has in its cache to the
+  /// store. An interval change must not get in between the keys and the log,
+  /// or the shard keeps the snap mappings of a write that it does not have.
+  ///
+  /// Resolves to the future that submit returned, without waiting for it.
+  template <typename Submit>
+  auto update_snap_map_and_submit(
     const std::vector<pg_log_entry_t> &log_entries,
-    ObjectStore::Transaction& t);
+    ObjectStore::Transaction& t,
+    Submit&& submit)
+    -> interruptible_future<std::tuple<std::invoke_result_t<Submit>>>
+  {
+    using ret_t = std::tuple<std::invoke_result_t<Submit>>;
+    if (!has_clone_entries(log_entries)) {
+      return interruptor::make_ready_future<ret_t>(submit());
+    }
+    // The snap mapper reads the store before it changes its cache, and waits
+    // for that in the thread.
+    // TODO: avoid seastar::async https://tracker.ceph.com/issues/67704
+    return interruptor::async(
+      [this, &log_entries, &t, submit=std::forward<Submit>(submit)]() mutable {
+	update_snap_map(log_entries, t);
+	return ret_t(submit());
+      });
+  }
   void log_operation(
     std::vector<pg_log_entry_t>&& logv,
     const std::optional<pg_hit_set_history_t> &hset_history,
@@ -1092,6 +1120,10 @@ public:
   interruptible_future<> handle_rep_read_op(Ref<MOSDECSubOpRead>);
 
 private:
+  /// Needs a seastar::thread, see update_snap_map_and_submit()
+  void update_snap_map(
+    const std::vector<pg_log_entry_t> &log_entries,
+    ObjectStore::Transaction& t);
 
   struct BackgroundProcessLock {
     struct Wait : OrderedConcurrentPhaseT<Wait> {

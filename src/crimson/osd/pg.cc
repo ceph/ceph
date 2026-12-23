@@ -1575,7 +1575,7 @@ seastar::future<> PG::log_error_locally(
   Ref<PG> ref{this};
   const epoch_t epoch = get_osdmap_epoch();
   // On EC pools the primary's own sub-write of an earlier op can still be
-  // waiting for update_snap_map(): keep this entry after its entries.
+  // waiting for the snap mapper: keep this entry after its entries.
   // Hold the units until t is submitted below, or a later sub-write could
   // reach the store first, and a crash would leave a hole in the log.
   std::optional<seastar::semaphore_units<>> ec_log_order;
@@ -1837,7 +1837,7 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   // A non-empty txn means the primary considers us at/before last_backfill
   // and not async-missing this object (see should_send_op()). Otherwise we
   // only get the log entries; the object (and its snap mappings) arrive
-  // later via push. Must be computed before update_snap_map() appends to txn.
+  // later via push. Must be computed before the snap mapper appends to txn.
   const bool transaction_applied = !txn.empty();
 
   // flag set to true during async recovery
@@ -1851,41 +1851,49 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
     }
   }
 
+  eversion_t lcod;
+  auto submit = [&] {
+    log_operation(std::move(log_entries),
+                  req->updated_hit_set_history,
+                  req->pg_trim_to,
+                  req->version,
+                  req->pg_committed_to,
+                  transaction_applied,
+                  txn,
+                  async);
+    DEBUGDPP("{} do_transaction", *this, *req);
+
+    // Notify the scrubber that this transaction is in-flight before
+    // submitting it.  on_rep_op_submitted() records the version in
+    // pending_writes so that await_update() cannot be satisfied by a
+    // later-versioned commit until this write is also durable.
+    scrubber.on_rep_op_submitted(last_log_version);
+
+    // now: recovery can advance it before the caller of submit goes on
+    lcod = peering_state.get_info().last_complete;
+
+    return interruptor::make_interruptible(
+      crimson::os::with_store_do_transaction(
+        shard_services.get_store(store_index),
+        coll_ref, std::move(txn))
+    ).then_interruptible([this, last_log_version] {
+      // Only now is the write actually durable in the local object store;
+      // safe to let a waiting scrub chunk scan proceed.
+      if (last_log_version != eversion_t{}) {
+        scrubber.on_log_update(last_log_version);
+      }
+    });
+  };
+
+  auto commit_fut = interruptor::now();
   if (transaction_applied) {
-    co_await update_snap_map(
-      log_entries,
-      txn);
+    auto [submitted] = co_await update_snap_map_and_submit(
+      log_entries, txn, submit);
+    commit_fut = std::move(submitted);
+  } else {
+    commit_fut = submit();
   }
 
-  log_operation(std::move(log_entries),
-                req->updated_hit_set_history,
-                req->pg_trim_to,
-                req->version,
-                req->pg_committed_to,
-                transaction_applied,
-                txn,
-                async);
-  DEBUGDPP("{} do_transaction", *this, *req);
-
-  // Notify the scrubber that this transaction is in-flight before
-  // submitting it.  on_rep_op_submitted() records the version in
-  // pending_writes so that await_update() cannot be satisfied by a
-  // later-versioned commit until this write is also durable.
-  scrubber.on_rep_op_submitted(last_log_version);
-
-  auto commit_fut = interruptor::make_interruptible(
-    crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
-      coll_ref, std::move(txn))
-  ).then_interruptible([this, last_log_version] {
-    // Only now is the write actually durable in the local object store;
-    // safe to let a waiting scrub chunk scan proceed.
-    if (last_log_version != eversion_t{}) {
-      scrubber.on_log_update(last_log_version);
-    }
-  });
-
-  const auto &lcod = peering_state.get_info().last_complete;
   peering_state.update_last_complete_ondisk(lcod);
   const auto map_epoch = get_osdmap_epoch();
   auto reply = crimson::make_message<MOSDRepOpReply>(
@@ -1895,24 +1903,26 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   co_return handle_rep_op_ret(std::move(commit_fut), std::move(reply));
 }
 
-PG::interruptible_future<> PG::update_snap_map(
+bool PG::has_clone_entries(
+  const std::vector<pg_log_entry_t> &log_entries)
+{
+  return std::any_of(
+    log_entries.begin(), log_entries.end(),
+    [](const pg_log_entry_t &e) { return e.soid.snap < CEPH_MAXSNAP; });
+}
+
+void PG::update_snap_map(
   const std::vector<pg_log_entry_t> &log_entries,
   ObjectStore::Transaction& t)
 {
   LOG_PREFIX(PG::update_snap_map);
   DEBUGDPP("", *this);
-  return interruptor::do_for_each(
-    log_entries,
-    [this, &t](const auto& entry) mutable {
+  for (const auto& entry : log_entries) {
     if (entry.soid.snap < CEPH_MAXSNAP) {
-      // TODO: avoid seastar::async https://tracker.ceph.com/issues/67704
-      return interruptor::async(
-        [this, entry, _t=osdriver.get_transaction(&t)]() mutable {
-        snap_mapper.update_snap_map(entry, &_t);
-      });
+      auto _t = osdriver.get_transaction(&t);
+      snap_mapper.update_snap_map(entry, &_t);
     }
-    return interruptor::now();
-  });
+  }
 }
 
 void PG::log_operation(
@@ -2000,7 +2010,7 @@ PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
   auto [committed] = co_await ec_backend->handle_rep_write_op(
     std::move(m),
     *this);
-  // as handle_rep_op() does, once this sub-write is in the log
+  // once this sub-write is in the log
   const auto then_lcod = peering_state.get_info().last_complete;
   auto r = crimson::make_message<MOSDECSubOpWriteReply>();
   r->pgid = spg_t(peering_state.get_info().pgid.pgid, get_primary().shard);
