@@ -58,7 +58,8 @@ from . import(
     get_tenant_iam_client,
     get_tenant_aws_access_key,
     get_tenant_aws_secret_key,
-    make_iam_name
+    make_iam_name,
+    get_config_ssl_verify
     )
 from .iam import iam_root, iam_alt_root
 from .utils import assert_raises, _get_status_and_error_code
@@ -509,6 +510,53 @@ def test_assume_role_with_web_identity():
     oidc_remove=iam_client.delete_open_id_connect_provider(
     OpenIDConnectProviderArn=oidc_response["OpenIDConnectProviderArn"]
     )
+
+@pytest.mark.webidentity_test
+@pytest.mark.fails_on_dbstore
+def test_s3_request_with_web_identity_token_is_anonymous():
+    check_webidentity()
+    iam_client=get_iam_client()
+    sts_client=get_sts_client()
+    s3_client=get_client()
+    default_endpoint=get_config_endpoint()
+    thumbprint=get_thumbprint()
+    aud=get_aud()
+    token=get_token()
+    realm=get_realm_name()
+
+    (oidc_arn, oidc_error) = create_oidc_provider(iam_client, 'http://localhost:8080/auth/realms/{}'.format(realm), None, [thumbprint])
+    assert oidc_arn is not None, oidc_error
+
+    policy_document = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Federated\":[\""+oidc_arn+"\"]},\"Action\":[\"sts:AssumeRoleWithWebIdentity\"],\"Condition\":{\"StringEquals\":{\"localhost:8080/auth/realms/"+realm+":app_id\":\""+aud+"\"}}}]}"
+    (role_error,role_response,general_role_name)=create_role(iam_client,'/',None,policy_document,None,None,None)
+    assert role_response['Role']['Arn'] == 'arn:aws:iam:::role/'+general_role_name+''
+
+    # the parameters of AssumeRoleWithWebIdentity on an S3 request do not authenticate it
+    params = {
+        'Action': 'AssumeRoleWithWebIdentity',
+        'RoleArn': role_response['Role']['Arn'],
+        'RoleSessionName': get_parameter_name(),
+        'WebIdentityToken': token,
+    }
+    r = requests.get(default_endpoint + '/', params=params, verify=get_config_ssl_verify())
+    assert r.status_code == 200
+    ns = '{http://s3.amazonaws.com/doc/2006-03-01/}'
+    owner = ET.fromstring(r.content).find(ns + 'Owner/' + ns + 'ID')
+    assert owner is not None and owner.text == 'anonymous'
+
+    bucket_name = get_new_bucket_name()
+    r = requests.put(default_endpoint + '/' + bucket_name, params=params, verify=get_config_ssl_verify())
+    assert r.status_code == 403
+    e = assert_raises(ClientError, s3_client.head_bucket, Bucket=bucket_name)
+    status, _ = _get_status_and_error_code(e.response)
+    assert status == 404
+
+    # the STS call still accepts the token
+    resp=sts_client.assume_role_with_web_identity(RoleArn=role_response['Role']['Arn'],RoleSessionName=get_parameter_name(),WebIdentityToken=token)
+    assert resp['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    iam_client.delete_role(RoleName=general_role_name)
+    iam_client.delete_open_id_connect_provider(OpenIDConnectProviderArn=oidc_arn)
 
 '''
 @pytest.mark.webidentity_test
