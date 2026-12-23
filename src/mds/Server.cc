@@ -601,6 +601,19 @@ void Server::handle_client_reclaim(const cref_t<MClientReclaim> &m)
 void Server::handle_client_session(const cref_t<MClientSession> &m)
 {
   version_t pv;
+
+  if (m->get_op() == CEPH_SESSION_REQUEST_RENEWCAPS &&
+      inject_delayed_session_msgs.erase(m.get()) == 0) {
+    auto delay = g_conf().get_val<double>("mds_inject_session_renewcaps_delay");
+    if (unlikely(delay > 0)) {
+      dout(0) << __func__ << " delaying " << *m << " from " << m->get_source()
+	      << " by " << delay << "s (injected)" << dendl;
+      inject_delayed_session_msgs.insert(m.get());
+      mds->timer.add_event_after(delay, new C_MDS_RetryMessage(mds, m));
+      return;
+    }
+  }
+
   Session *session = mds->get_session(m);
 
   dout(3) << "handle_client_session " << *m << " from " << m->get_source() << dendl;
