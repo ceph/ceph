@@ -117,6 +117,10 @@ ReplicatedBackend::submit_transaction(
   auto osd_op_p = std::move(opp);
   auto _new_clone = std::move(new_clone);
   pg.apply_stats(hoid, osd_op_p.delta_stats);
+  std::optional<hobject_t> rollback_source;
+  if (rollback_to) {
+    rollback_source = rollback_to->get_oid();
+  }
 
   // before the first suspension point, so that the next request on these
   // obcs sees the new xattrs and omap header
@@ -150,8 +154,13 @@ ReplicatedBackend::submit_transaction(
   }
 
   std::vector<pg_shard_t> to_push_clone;
+  std::vector<pg_shard_t> to_push_head;
   auto sends = std::make_unique<std::vector<seastar::future<>>>();
   auto submit = [&] {
+    if (rollback_source) {
+      to_push_head = pg.skip_rollback_on_backfill_targets(
+	hoid, osd_op_p.at_version, *rollback_source);
+    }
     for (auto &pg_shard : pg_shards) {
       if (pg_shard == whoami) {
 	continue;
@@ -244,7 +253,9 @@ ReplicatedBackend::submit_transaction(
     }
     // wait for all peers to ack (ReplicatedBackend::got_rep_op_reply)
     return peers->all_committed.get_shared_future();
-  }).then_interruptible([pending_txn, this, _new_clone,
+  }).then_interruptible([pending_txn, this, _new_clone, hoid,
+			version=osd_op_p.at_version,
+			to_push_head=std::move(to_push_head),
 			to_push_clone=std::move(to_push_clone)] {
     auto acked_peers = std::move(pending_txn->second.acked_peers);
     pending_trans.erase(pending_txn);
@@ -253,6 +264,9 @@ ReplicatedBackend::submit_transaction(
 	_new_clone->obs.oi.soid,
 	_new_clone->obs.oi.version,
 	to_push_clone);
+    }
+    if (!to_push_head.empty()) {
+      pg.enqueue_push_for_backfill(hoid, version, to_push_head);
     }
     maybe_kick_pct_update();
     return seastar::now();

@@ -771,10 +771,16 @@ bool BackfillState::ProgressTracker::tracked_objects_completed() const
 
 bool BackfillState::ProgressTracker::enqueue_push(const hobject_t& obj)
 {
-  [[maybe_unused]] const auto [it, first_seen] = registry.try_emplace(
+  const auto [it, first_seen] = registry.try_emplace(
     obj, registry_item_t{op_stage_t::enqueued_push, std::nullopt});
   if (first_seen) {
     // multiple targets may enqueue the same object; only count it once
+    ++num_pending_pushes;
+  } else if (it->second.stage != op_stage_t::enqueued_push) {
+    // It has been pushed or dropped before, and is still in here because an
+    // earlier object is not done yet. A client write made another push
+    // necessary, see expect_standalone_push().
+    it->second = registry_item_t{op_stage_t::enqueued_push, std::nullopt};
     ++num_pending_pushes;
   }
   return first_seen;
@@ -856,6 +862,11 @@ void BackfillState::enqueue_standalone_push(
   const std::vector<pg_shard_t> &peers) {
   progress_tracker->enqueue_push(obj);
   backfill_machine.backfill_listener.enqueue_push(obj, v, peers);
+}
+
+void BackfillState::expect_standalone_push(const hobject_t &obj)
+{
+  progress_tracker->enqueue_push(obj);
 }
 
 std::ostream &operator<<(std::ostream &out, const BackfillState::PGFacade &pg) {

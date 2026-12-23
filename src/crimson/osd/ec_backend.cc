@@ -121,11 +121,17 @@ ECBackend::_read(const hobject_t& hoid,
 struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
   PGTransactionUPtr t;
   const PGLog &pg_log;
-  const crimson::osd::PG &pg;
+  crimson::osd::PG &pg;
+  // what this op rolls its object back to
+  const std::optional<hobject_t> rollback_source;
   // The backfill targets that only get the log entries of this op, as they
   // still wait for the push of its object. Outlives the op.
   using peers_t = std::vector<pg_shard_t>;
   const seastar::lw_shared_ptr<peers_t> awaiting_push =
+    seastar::make_lw_shared<peers_t>();
+  // those of them that nobody else pushes the object to, see
+  // PG::skip_rollback_on_backfill_targets()
+  const seastar::lw_shared_ptr<peers_t> skipped_rollback =
     seastar::make_lw_shared<peers_t>();
 
   std::optional<hobject_t> consider_updating_migration_watermark(ECListener *parent) override {
@@ -293,7 +299,8 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
               crimson::osd::ObjectContextRef &&rollback_to,
               crimson::osd::ObjectContextRef &&head_obc,
               const PGLog &pg_log,
-              const crimson::osd::PG &pg,
+              crimson::osd::PG &pg,
+              std::optional<hobject_t> rollback_source,
        ECCommon::RMWPipeline& rmw_pipeline)
     : Op(rmw_pipeline),
       t(translate_transaction(std::move(t), std::move(obc),
@@ -301,7 +308,8 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
                               std::move(rollback_to),
                               std::move(head_obc))),
       pg_log(pg_log),
-      pg(pg) {
+      pg(pg),
+      rollback_source(std::move(rollback_source)) {
   }
 
   void generate_transactions(
@@ -335,6 +343,10 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
       pg_log);
     // Our caller sends the op next, and decides then who gets the data. That
     // can be long after submit_transaction(), when the op had to read first.
+    if (rollback_source) {
+      *skipped_rollback = pg.skip_rollback_on_backfill_targets(
+	hoid, version, *rollback_source);
+    }
     for (const auto& peer : pg.get_backfill_shards()) {
       if (pg.get_shard_missing(peer).is_missing(hoid)) {
 	awaiting_push->push_back(peer);
@@ -639,11 +651,19 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
   const hobject_t& hoid = obc->obs.oi.soid;
   DEBUGDPP("hoid={} attr_cache={}", dpp, hoid, obc->attr_cache);
   crimson::osd::ObjectContextRef clone = new_clone;
+  std::optional<hobject_t> rollback_source;
+  if (rollback_to) {
+    rollback_source = rollback_to->get_oid();
+  }
+  const hobject_t head = hoid;
+  const eversion_t version = osd_op_p.at_version;
   auto op =
     std::make_unique<ECCrimsonOp>(
       std::move(txn), std::move(obc), std::move(new_clone),
-      std::move(rollback_to), std::move(head_obc), pg_log, pg, rmw_pipeline);
+      std::move(rollback_to), std::move(head_obc), pg_log, pg,
+      std::move(rollback_source), rmw_pipeline);
   auto awaiting_push = op->awaiting_push;
+  auto skipped_rollback = op->skipped_rollback;
   op->hoid = hoid;
   op->delta_stats = osd_op_p.delta_stats;
   op->version = osd_op_p.at_version;
@@ -677,7 +697,8 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
     seastar::now(),
     interruptor::make_interruptible(
       on_all_commit->get_future()
-    ).then_interruptible([FNAME, tid, clone, awaiting_push, this] {
+    ).then_interruptible([FNAME, tid, clone, awaiting_push, skipped_rollback,
+			  head, version, this] {
       DEBUGDPP("tid={} finished completely", dpp, tid);
       if (clone && !awaiting_push->empty() && pg.has_backfill_state()) {
 	// Backfill has passed the place of the clone, which sorts before the
@@ -686,6 +707,9 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
 	// the push that is queued for the head removes it from the peers.
 	pg.enqueue_push_for_backfill(
 	  clone->obs.oi.soid, clone->obs.oi.version, *awaiting_push);
+      }
+      if (!skipped_rollback->empty() && pg.has_backfill_state()) {
+	pg.enqueue_push_for_backfill(head, version, *skipped_rollback);
       }
       return seastar::now();
     })
