@@ -53,6 +53,15 @@ ECRecoveryBackend::recover_object(
   return pg.obc_loader.with_obc<RWState::RWREAD>(soid,
     [this, soid, need](auto head, auto obc) -> interruptible_future<> {
     logger().debug("recover_object: loaded obc: {}", obc->obs.oi.soid);
+    if (soid.is_snap() && pg.is_missing_object(soid.get_head())) {
+      // The primary has lost the head since this recovery was started, so the
+      // snap set we have is empty. The push would tell the target that the
+      // clone belongs to no snap, and the clone would never be trimmed there.
+      // All callers recover the head first when they try again.
+      logger().debug("recover_object: the head of {} is missing", soid);
+      pg.get_recovery_handler()->abandon_recovery(soid);
+      return interruptor::now();
+    }
     if (!obc->obs.exists && !pg.is_missing_object(soid)) {
       if (is_lost_on_primary(soid)) {
 	logger().error("recover_object: the primary has no copy of {}", soid);

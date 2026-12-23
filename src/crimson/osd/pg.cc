@@ -1124,6 +1124,19 @@ PG::interruptible_future<bool> PG::do_recover_missing(
       co_await PG::interruptor::make_interruptible(
 	recovery_backend->get_recovering(
 	  soid).wait_for_recovered());
+    } else if (soid.is_snap() && is_missing_object(soid.get_head())) {
+      // The snaps of a clone come from the snap set of its head. Our caller
+      // has made sure that the primary has the head, but may have waited
+      // since.
+      const hobject_t head = soid.get_head();
+      DEBUGDPP(
+	"reqid {} object {} version {}, the head is missing",
+	*this, reqid, soid, ver);
+      const bool unfound = co_await do_recover_missing(head, reqid);
+      if (unfound) {
+	co_await PG::interruptor::make_interruptible(
+	  recovery_backend->add_unfound(head));
+      }
     } else {
       DEBUGDPP(
 	"reqid {} object {} version {}, starting recovery",
