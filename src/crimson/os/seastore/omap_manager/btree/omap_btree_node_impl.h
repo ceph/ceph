@@ -91,7 +91,7 @@ struct OMapInnerNode
   }
 
   void prepare_commit(Transaction &t) final {
-    if (is_rewrite_transaction(t.get_src())) {
+    if (should_use_no_conflict_publish(t)) {
       return;
     }
     if (unlikely(!is_seen_by_users())) {
@@ -128,7 +128,7 @@ struct OMapInnerNode
   }
 
   void do_on_replace_prior(Transaction &t) final {
-    if (is_rewrite_transaction(t.get_src())) {
+    if (should_use_no_conflict_publish(t)) {
       return;
     }
     this->parent_node_t::on_replace_prior();
@@ -358,7 +358,7 @@ struct OMapLeafNode
   }
 
   void prepare_commit(Transaction &t) final {
-    if (is_rewrite_transaction(t.get_src())) {
+    if (should_use_no_conflict_publish(t)) {
       return;
     }
     if (unlikely(!is_seen_by_users())) {
@@ -395,7 +395,7 @@ struct OMapLeafNode
 
   void do_on_replace_prior(Transaction &t) final {
     ceph_assert(!this->is_rewrite());
-    if (!this->is_btree_root() && !is_rewrite_transaction(t.get_src())) {
+    if (!this->is_btree_root() && !should_use_no_conflict_publish(t)) {
       [[maybe_unused]] auto &prior =
         *get_prior_instance()->template cast<OMapLeafNode>();
       assert(prior.base_child_t::has_parent_tracker());
