@@ -2029,11 +2029,8 @@ PG::run_executer_fut PG::run_executer(
 
   // After a read error on an EC pool: can the request read what it has to
   // read before it writes? This is the last moment at which it can fail. A
-  // request that got its lock before the error is not checked.
-  //
-  // A scrub that reserves the object meanwhile does not know of the request,
-  // as after any other wait between wait_scrub() and the log entry. Do not
-  // wait for it here: it may need the object's lock to update the digests.
+  // request that got its lock before the error is not checked. A scrub that
+  // reserves the object meanwhile waits for the request.
   if (backend->rmw_reads_must_be_checked() && obc->is_locked_for_excl()) {
     const int r = co_await ox.check_rmw_reads();
     if (r < 0) {

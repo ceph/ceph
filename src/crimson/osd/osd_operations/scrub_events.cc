@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <optional>
+
 #include "crimson/common/log.h"
 #include "crimson/common/coroutine.h"
 #include "crimson/osd/pg.h"
@@ -159,17 +161,35 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
       pg.background_process_lock.unlock();
     }
   });
-  auto throttle = co_await get_scrub_throttle(pg, scheduler::throttle_level_t::leaf);
   auto &scrubber = pg.scrubber;
+  // A copy_from can need the scrub of another PG to go on, so do not keep a
+  // slot while waiting for one.
+  std::optional<OperationThrottler::ThrottleReleaser> throttle;
+  do {
+    throttle.reset();
+    co_await scrubber.wait_for_running(scrubber.running_copies, begin, end);
+    auto slot = co_await get_scrub_throttle(
+      pg, scheduler::throttle_level_t::leaf);
+    throttle.emplace(std::move(slot));
+  } while (scrubber.has_running(scrubber.running_copies, begin, end));
   ceph_assert(!scrubber.blocked);
-  scrubber.blocked = scrub::blocked_range_t{begin, end};
+  scrubber.blocked = scrub::blocked_range_t{begin, end, this};
   blocked_set = true;
+
+  // The writes that came before may not have a version yet. No slot here
+  // either: their reads can need one on an OSD that waits in the same way.
+  throttle.reset();
+  co_await scrubber.wait_for_running(scrubber.running_writes, begin, end);
+  if (!scrubber.blocked || scrubber.blocked->owner != this) {
+    DEBUGDPP("aborted, range {} .. {} is released", pg, begin, end);
+    co_return;
+  }
 
   // Search projected_log first (in-flight writes whose log entries have been
   // assigned but whose transactions haven't yet committed), then fall back to
   // the committed log.  This mirrors classic OSD's search_log_for_updates()
   // and ensures we wait for any in-flight write in the scrub range before
-  // starting the scan, closing the race between wait_scrub() and log_operation().
+  // starting the scan.
   // An error entry records a failed request.  It changes no object, and no
   // on_log_update() follows it, so a scan must not wait for one.
   auto in_range = [this](const pg_log_entry_t& e) {

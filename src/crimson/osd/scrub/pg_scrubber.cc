@@ -1130,6 +1130,26 @@ PGScrubber::ifut<> PGScrubber::wait_scrub(
   }
 }
 
+bool PGScrubber::has_running(
+  const std::multiset<hobject_t> &running,
+  const hobject_t &begin, const hobject_t &end)
+{
+  auto it = running.lower_bound(begin);
+  return it != running.end() && *it < end;
+}
+
+PGScrubber::ifut<> PGScrubber::wait_for_running(
+  const std::multiset<hobject_t> &running, hobject_t begin, hobject_t end)
+{
+  LOG_PREFIX(PGScrubber::wait_for_running);
+  // A new interval ends the writes, and so this wait.
+  while (has_running(running, begin, end)) {
+    DEBUGDPP("{} in {} .. {}", pg,
+	     &running == &running_copies ? "copies" : "writes", begin, end);
+    co_await interruptor::make_interruptible(write_done.wait());
+  }
+}
+
 void PGScrubber::notify_scrub_start(bool deep)
 {
   LOG_PREFIX(PGScrubber::notify_scrub_start);
