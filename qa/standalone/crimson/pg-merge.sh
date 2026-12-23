@@ -34,13 +34,8 @@ function leave_behind() {
     ceph osd out $osd || return 1
 }
 
-# Sets pg_num to each of the values from $3 on, and then starts osd.$2, which
-# was left behind: each of its PGs goes through all of the maps in one operation.
-function change_pg_num_behind() {
-    local dir=$1
-    local osd=$2
-    shift 2
-
+# sets pg_num to each of the values
+function change_pg_num() {
     wait_for_clean || return 1
     ceph osd pool set $POOL crimson_allow_pg_merge true || return 1
     local pg_num
@@ -48,10 +43,35 @@ function change_pg_num_behind() {
         set_pg_num $pg_num || return 1
         wait_for_clean || return 1
     done
+}
 
-    start_osds $osd || return 1
+# Starts osd.$1, which was left behind: each of its PGs goes through all of the
+# maps in one operation. It has to be in before, or its PGs would be removed as
+# soon as the primary finds them.
+function catch_up() {
+    local osd=$1
     ceph osd in $osd || return 1
+    start_osds $osd || return 1
     wait_for_clean || return 1
+}
+
+# makes osd.$1 the primary of all PGs, so that the clients read what it has
+function make_primary() {
+    local osd=$1
+    local id try primaries
+    for id in $OSDS; do
+        [ $id = $osd ] || ceph osd primary-affinity $id 0 || return 1
+    done
+    for try in $(seq 1 30); do
+        wait_for_clean || return 1
+        primaries=$(ceph pg ls-by-pool $POOL -f json |
+            jq '.pg_stats[].acting_primary' | sort -u | xargs)
+        [ "$primaries" = $osd ] && return 0
+        sleep 2
+    done
+    ceph pg ls-by-pool $POOL
+    echo "the primaries are $primaries, not $osd"
+    return 1
 }
 
 # the primary of all PGs, as pgp_num is 1
@@ -72,7 +92,9 @@ function TEST_replicated_split_merge_behind() {
     local osd
     osd=$(get_pool_primary) || return 1
     leave_behind $dir $osd || return 1
-    change_pg_num_behind $dir $osd 8 4 || return 1
+    change_pg_num 8 4 || return 1
+    catch_up $osd || return 1
+    make_primary $osd || return 1
     check_clones $OBJECTS || return 1
     check_objects $dir old snap1 || return 1
 
@@ -94,7 +116,9 @@ function TEST_ec_merge_split_behind() {
     local osd
     osd=$(get_pool_primary) || return 1
     leave_behind $dir $osd || return 1
-    change_pg_num_behind $dir $osd 4 8 || return 1
+    change_pg_num 4 8 || return 1
+    catch_up $osd || return 1
+    make_primary $osd || return 1
     check_clones $OBJECTS || return 1
     check_objects $dir old snap1 || return 1
 
@@ -126,7 +150,9 @@ function TEST_replicated_merges_behind() {
     local osd
     osd=$(get_pool_primary) || return 1
     leave_behind $dir $osd || return 1
-    change_pg_num_behind $dir $osd 2 || return 1
+    change_pg_num 2 || return 1
+    catch_up $osd || return 1
+    make_primary $osd || return 1
     check_and_trim_bulk $dir || return 1
     check_no_crash $dir || return 1
 }
@@ -188,17 +214,21 @@ function merge_missing_test() {
     leave_behind $dir $osd || return 1
     # to the OSDs of PG 0, as when pgp_num drops
     ceph osd rm-pg-upmap-items $pool.1 || return 1
-    change_pg_num_behind $dir $osd 1 || return 1
+    change_pg_num 1 || return 1
+    if [ $missing = 0 ]; then
+        # The OSD had the shard of PG 1 that $only_0 has of PG 0. Let it take
+        # that place, or the merged PG would be removed.
+        ceph osd out $only_0 || return 1
+    fi
+    catch_up $osd || return 1
     if ! grep "creating empty pg $pool\.$missing" $dir/osd.$osd.log; then
         echo "SETUP FAILED: osd.$osd had both PGs"
         return 1
     fi
+    make_primary $osd || return 1
     check_clones $OBJECTS || return 1
     check_objects $dir old snap1 || return 1
 
-    # leave no choice but to use both $only_0 and $only_1
-    ceph osd out ${acting[1]} || return 1
-    wait_for_clean || return 1
     remove_snap snap1 || return 1
     check_objects $dir new || return 1
     check_no_crash $dir || return 1
