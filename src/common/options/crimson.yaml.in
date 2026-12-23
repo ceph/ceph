@@ -153,6 +153,14 @@ options:
              operations can finish.
   default: 0
 
+- name: crimson_osd_debug_pg_removal_delay
+  type: uint
+  level: dev
+  default: 0
+  desc: Take that many milliseconds longer to remove a PG whose objects are deleted
+  long_desc: For tests of what comes in between. It is as if the store were slow
+             to commit the last transaction of the delete.
+
 - name: crimson_osd_stat_interval
   type: int
   level: advanced

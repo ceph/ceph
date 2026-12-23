@@ -17,6 +17,7 @@
 #include <fmt/ranges.h>
 
 #include <seastar/core/loop.hh>
+#include <seastar/core/sleep.hh>
 #include <seastar/core/when_all.hh>
 #include <seastar/util/defer.hh>
 #include <seastar/util/later.hh>
@@ -610,13 +611,19 @@ PG::do_delete_work(ceph::os::Transaction &t, ghobject_t _next)
      * about to disappear.
      */
     peering_state.set_delete_complete();
-    shard_services.track_pg_change(
+    const std::chrono::milliseconds debug_delay{
+      local_conf().get_val<uint64_t>("crimson_osd_debug_pg_removal_delay")};
+    removal.emplace(
       crimson::os::with_store_do_transaction(
         shard_services.get_store(store_index),
         coll_ref,
-        t.claim_and_reset()).then([this] {
+        t.claim_and_reset()).then([debug_delay] {
+        return debug_delay.count() ?
+          seastar::sleep(debug_delay) : seastar::now();
+      }).then([this] {
         return shard_services.remove_pg(pgid);
       }));
+    shard_services.track_pg_change(removal->get_future());
     return {next, false};
   } else {
     DEBUGDPP("pg {}, removing {} objects in this batch",
