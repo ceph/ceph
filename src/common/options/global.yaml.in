@@ -1102,7 +1102,9 @@ options:
     the stream key, so that a later compromise of the CephX keys does not
     reveal recorded traffic.  prefer uses it when the peer supports it and
     has a group in common; require also refuses secure connections
-    without it.  crc connections are not affected.
+    without it, so crimson OSDs, which do not implement it, cannot
+    connect.  crc and msgr1 connections are not affected; with require,
+    the MS_PFS_NOT_ENFORCED health warning tells if they are allowed.
   default: 'off'
   enum_values:
   - 'off'
@@ -1972,6 +1974,24 @@ options:
   - mon
   see_also:
   - ms_bind_msgr2
+- name: mon_warn_on_ms_pfs_not_enforced
+  type: bool
+  level: advanced
+  desc: Raise the MS_PFS_NOT_ENFORCED health warning if ms_pfs is require but unencrypted
+    connections are still allowed
+  long_desc: ms_pfs = require applies to the secure msgr2 modes only.  The
+    warning lists the options of the monitor's configuration that still
+    allow crc or msgr1 connections.
+  default: true
+  services:
+  - mon
+  see_also:
+  - ms_pfs
+  - ms_mon_cluster_mode
+  - ms_mon_service_mode
+  - ms_cluster_mode
+  - ms_service_mode
+  - ms_bind_msgr1
 - name: mon_warn_on_slow_ping_time
   type: float
   level: advanced

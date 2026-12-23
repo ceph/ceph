@@ -24,6 +24,7 @@
 
 #include "include/ceph_assert.h"
 #include "include/common_fwd.h"
+#include "include/str_list.h"
 #include "include/stringify.h"
 
 #include "mon/Monitor.h"
@@ -847,6 +848,10 @@ bool HealthMonitor::check_leader_health()
   if (g_conf().get_val<bool>("mon_warn_on_msgr2_not_enabled")) {
     check_if_msgr2_enabled(&pending);
   }
+  // MS_PFS_NOT_ENFORCED
+  if (g_conf().get_val<bool>("mon_warn_on_ms_pfs_not_enforced")) {
+    check_if_ms_pfs_enforced(&pending);
+  }
   // STRETCH MODE
   check_mon_crush_loc_stretch_mode(&pending);
 
@@ -1037,6 +1042,50 @@ void HealthMonitor::check_if_msgr2_enabled(health_check_map_t *checks)
 			    details.size());
       d.detail.swap(details);
     }
+  }
+}
+
+// ms_pfs = require only refuses msgr2 connections in a secure mode without
+// a key exchange.  Tell the admin what lets a peer connect without
+// encryption at all: a crc mode that the accepting side allows (see
+// AuthRegistry::get_supported_methods(); what clients list only matters if
+// the server allows it too), or msgr1.
+void HealthMonitor::check_if_ms_pfs_enforced(health_check_map_t *checks)
+{
+  if (g_conf().get_val<string>("ms_pfs") != "require") {
+    return;
+  }
+  list<string> details;
+  for (const char* option : {"ms_mon_cluster_mode", "ms_mon_service_mode",
+                             "ms_cluster_mode", "ms_service_mode"}) {
+    const auto modes = g_conf().get_val<string>(option);
+    const auto v = get_str_vec(modes);
+    if (std::find(v.begin(), v.end(), "crc") != v.end()) {
+      ostringstream ds;
+      ds << option << " = '" << modes << "' allows unencrypted crc connections";
+      details.push_back(ds.str());
+    }
+  }
+  if (g_conf().get_val<bool>("ms_bind_msgr1")) {
+    details.push_back("ms_bind_msgr1 = true allows unencrypted msgr1"
+                      " connections to daemons");
+  }
+  for (auto& [name, info] : mon.monmap->mon_info) {
+    const auto& addrs = info.public_addrs.v;
+    if (std::any_of(addrs.begin(), addrs.end(),
+                    [](const auto& a) { return a.is_legacy(); })) {
+      ostringstream ds;
+      ds << "mon." << name << " has a msgr1 address in the monmap: "
+         << info.public_addrs;
+      details.push_back(ds.str());
+    }
+  }
+  if (!details.empty()) {
+    auto& d = checks->add(
+      "MS_PFS_NOT_ENFORCED", HEALTH_WARN,
+      "ms_pfs = require, but connections without forward secrecy are"
+      " still allowed", details.size());
+    d.detail.swap(details);
   }
 }
 
