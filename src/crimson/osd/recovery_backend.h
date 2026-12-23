@@ -369,6 +369,10 @@ private:
   };
   /// Reads the info of an object that a backfill scan has listed
   interruptible_future<listed_object_t> read_listed_object(hobject_t soid);
+  /// Whether this OSD has the object, but a scan lists it without its key:
+  /// SeaStore only has a locator key in the object info, and that can be
+  /// damaged here.
+  interruptible_future<bool> has_another_name(hobject_t soid);
 
   interruptible_future<> local_recover_delete(
     hobject_t soid,

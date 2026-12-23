@@ -1615,6 +1615,49 @@ function TEST_backfill_of_located_objects_to_another_store() {
     backfill_of_located_objects $1 $store || return 1
 }
 
+# The primary cannot read the object info of its copy, so SeaStore lists the
+# object without its key. The backfill target has the last good copy, under the
+# right name. That is not an object to remove from the target.
+function TEST_backfill_with_damaged_located_object_on_primary() {
+    local dir=$1
+
+    local OSDS="0 1"
+    local OSD_ARGS=$SHORT_PG_LOG
+    setup_cluster $dir || return 1
+    make_file $dir/located 64
+    timeout 120 rados -p $POOL --object-locator key1 \
+        put located1 $dir/located || return 1
+    local -a acting=($(get_osds $POOL obj))
+    local p=${acting[0]} target=${acting[1]}
+    echo "acting ${acting[*]}: osd.$p has the damage, osd.$target the backfill"
+    sleep 5
+    stop_osd $dir $target || return 1
+    wait_for_peered || return 1
+    # these move the log on
+    put_objects $dir $(seq -f obj%g 1 10) || return 1
+    sleep 5
+    stop_osd $dir $p || return 1
+    store_tool $dir $p located1 rm-attr _ || return 1
+    start_osd $p || return 1
+    wait_for_peered || return 1
+    start_osd $target || return 1
+
+    # nobody can give the primary a good copy
+    wait_for_pg_state backfill_unfound || return 1
+    if ! grep -q 'enter .*BackfillState::PrimaryScanning' $dir/osd.$p.log; then
+        echo "SETUP FAILED: there was no backfill"
+        return 1
+    fi
+    sleep 5
+    no_osd_crashed $dir || return 1
+    stop_osd $dir $target || return 1
+    if ! store_tool $dir $target located1 get-bytes $dir/bytes ||
+            ! cmp $dir/located $dir/bytes; then
+        echo "WRONG located1: osd.$target has lost the last good copy"
+        return 1
+    fi
+}
+
 # The primary finds out during the backfill that its copy of an object is
 # damaged: a clone, which comes first, cannot be pushed without the snap set of
 # its head. From then on it misses the head, until it has got that from the third
@@ -1668,6 +1711,57 @@ function TEST_backfill_finds_heads_missing() {
     wait_for_peered || return 1
     check_objects $dir || return 1
     no_osd_crashed $dir || return 1
+}
+
+# The other way round: the backfill target has the damage, and lists its copies
+# without their key. So the primary has these removed, and pushes the ones with
+# the key. The target has SeaStore, for which the two are the same object, and
+# must keep what was pushed.
+function TEST_backfill_with_damaged_located_objects_on_target() {
+    local dir=$1
+
+    local OSDS="0 1"
+    # Few slots, so that a removal has to wait until a push is done. Else it
+    # mostly comes first, and does no harm.
+    local OSD_ARGS="$SHORT_PG_LOG --crimson-osd-scheduler-concurrency=3"
+    setup_cluster $dir || return 1
+    local i
+    for i in $(seq 1 10); do
+        make_file $dir/located$i 64
+        timeout 120 rados -p $POOL --object-locator key$i \
+            put located$i $dir/located$i || return 1
+    done
+    STORE=seastore run_store_osd $dir 2 $OSD_ARGS --debug-osd=20 || return 1
+    save_cmdline $dir 2 || return 1
+    ceph osd out 1 || return 1
+    wait_until_moved $POOL 1 || return 1
+
+    stop_osd $dir 2 || return 1
+    wait_for_peered || return 1
+    # these move the log on
+    put_objects $dir $(seq -f obj%g 1 10) || return 1
+    for i in $(seq 1 10); do
+        STORE=seastore store_tool $dir 2 located$i rm-attr _ || return 1
+    done
+    local scans=$(count_in_logs $dir 'enter .*BackfillState::PrimaryScanning')
+    start_osd 2 || return 1
+    wait_for_clean || return 1
+    if [ $(count_in_logs $dir 'enter .*BackfillState::PrimaryScanning') = $scans ]; then
+        echo "SETUP FAILED: there was no backfill"
+        return 1
+    fi
+    echo "$(count_in_logs $dir 'not removing .*located') removals came after the push"
+
+    echo "without osd.0"
+    stop_osd $dir 0 || return 1
+    wait_for_peered || return 1
+    local result=0
+    check_located_objects $dir || result=1
+    check_objects $dir || result=1
+    start_osd 0 || return 1
+    wait_for_clean || return 1
+    no_osd_crashed $dir || return 1
+    return $result
 }
 
 main replicated-recovery "$@"

@@ -250,6 +250,22 @@ RecoveryBackend::handle_backfill_remove(
   ObjectStore::Transaction t;
   for ([[maybe_unused]] const auto& [soid, ver] : m.ls) {
     // TODO: the reserved space management. PG::try_reserve_recovery_space().
+    // SeaStore only has a locator key in the object info. If that was damaged
+    // when we listed the object, we did so without the key. To the primary
+    // this is an object to remove, while it pushes the one with the key: but
+    // here both are the same. Keep what was pushed.
+    auto found = co_await read_listed_object(soid);
+    if (found.exists && !found.oi) {
+      // It may have been submitted, but not be there yet.
+      co_await interruptor::make_interruptible(
+	crimson::os::with_store<&crimson::os::FuturizedStore::Shard::flush>(
+	  store, coll));
+      found = co_await read_listed_object(soid);
+    }
+    if (found.oi && found.oi->soid.get_key() != soid.get_key()) {
+      INFODPP("not removing {}, it is {} now", pg, soid, found.oi->soid);
+      continue;
+    }
     co_await interruptor::async([this, soid=soid, &t] {
       pg.remove_maybe_snapmapped_object(t, soid);
     });
@@ -347,6 +363,18 @@ RecoveryBackend::read_listed_object(hobject_t soid)
     }
   }
   co_return ret;
+}
+
+RecoveryBackend::interruptible_future<bool>
+RecoveryBackend::has_another_name(hobject_t soid)
+{
+  const auto found = co_await read_listed_object(soid);
+  if (!found.exists || (found.oi && found.oi->soid == soid)) {
+    co_return false;
+  }
+  auto&& [objects, next] = co_await backend->list_objects(
+    soid, hobject_t::get_max(), 1, 1);
+  co_return objects.empty() || objects.front() != soid;
 }
 
 RecoveryBackend::interruptible_future<PrimaryBackfillInterval>
@@ -538,6 +566,8 @@ RecoveryBackend::handle_scan_digest(
     co_return;
   }
 
+  // do not use m after the first suspension
+  const auto from = m.from;
   ReplicaBackfillInterval bi;
   bi.begin = m.begin;
   bi.end = m.end;
@@ -547,11 +577,29 @@ RecoveryBackend::handle_scan_digest(
     bi.clear_objects();
     ::decode_noclear(bi.objects, p);
   }
-  auto recovery_handler = pg.get_recovery_handler();
-  recovery_handler->dispatch_backfill_event(
+  // If our copy of an object has lost its key, the target seems to have an
+  // object that does not exist here. Removing that would remove what may be the
+  // last good copy. Leave it out: the target then misses what is listed here,
+  // and that is pushed. handle_backfill_remove() handles the other way round,
+  // that the copy of the target has lost its key.
+  std::vector<hobject_t> unsure;
+  for (const auto& [soid, version] : bi.objects) {
+    if (!soid.get_key().empty()) {
+      unsure.push_back(soid);
+    }
+  }
+  co_await interruptor::parallel_for_each(unsure,
+    seastar::coroutine::lambda([FNAME, this, from, &bi]
+    (const hobject_t& soid) -> interruptible_future<> {
+    if (co_await has_another_name(soid)) {
+      INFODPP("osd.{} has {}, which has another name here",
+	      pg, from, soid);
+      bi.objects.erase(soid);
+    }
+  }));
+  pg.get_recovery_handler()->dispatch_backfill_event(
     crimson::osd::BackfillState::ReplicaScanned{
-      m.from, std::move(bi) }.intrusive_from_this());
-  return seastar::now();
+      from, std::move(bi) }.intrusive_from_this());
 }
 
 RecoveryBackend::interruptible_future<>
