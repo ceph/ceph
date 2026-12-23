@@ -99,6 +99,9 @@ public:
   eversion_t compute_submit_pg_committed_to() override;
   void on_primary_write_committed(const eversion_t& at_version) override;
 
+  // Every version passed to on_primary_write_committed(), in order.
+  std::vector<eversion_t> commit_order;
+
   // Double pg_num and split the fixture PG into itself (parent, seed 0) and a
   // child (seed 1).  Returns the child pg_t.
   pg_t split_pg();
@@ -216,6 +219,9 @@ public:
 
   void suspend_primary_to_osd(int to_osd);
   void unsuspend_primary_to_osd(int to_osd);
+
+  // PrimaryLogPG::submit_log_entries() with one ERROR entry.
+  void log_error_entry(const std::string& obj_name);
 
   // Inject a one-shot read error on the given shard's store for this object.
   void inject_read_error_for_shard(const std::string& obj_name, int shard, int error_code);

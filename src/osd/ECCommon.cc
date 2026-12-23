@@ -1233,11 +1233,24 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
      * As such we must never skip a transaction completely.  Note that if
      * should_send is false, then an empty transaction is sent.
      */
-    if (!next_write_all_shards && should_send && op.skip_transaction(pending_roll_forward, pg_shard.shard, transaction)) {
+    /* Ask even when the op has to go to every shard: skip_transaction() also
+     * keeps the record of which shards must be told to roll forward once the
+     * cache is idle.
+     */
+    const bool skip = should_send &&
+      op.skip_transaction(pending_roll_forward, pg_shard.shard, transaction);
+    if (skip && !next_write_all_shards) {
       // Must be an empty transaction
       ceph_assert(transaction.empty());
       dout(20) << __func__ << " Skipping transaction for shard " << pg_shard.shard << dendl;
       continue;
+    }
+    if (skip && !op.log_entries.empty()) {
+      /* next_write_all_shards: this shard has nothing to write, but it does get
+       * the log entries, so it must be told to roll them forward too. An op
+       * without log entries is the one that tells the shards to do so.
+       */
+      pending_roll_forward.insert(pg_shard.shard);
     }
     if (!should_send || transaction.empty()) {
       dout(20) << __func__ << " Sending empty transaction for shard " << pg_shard.shard << dendl;
