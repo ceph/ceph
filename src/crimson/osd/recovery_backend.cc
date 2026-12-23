@@ -233,7 +233,7 @@ RecoveryBackend::handle_backfill_remove(
 RecoveryBackend::interruptible_future<PrimaryBackfillInterval>
 RecoveryBackend::scan_for_backfill_primary(
   const hobject_t start,
-  [[maybe_unused]] const std::int64_t min,
+  const std::int64_t min,
   const std::int64_t max,
   const std::set<pg_shard_t> &backfill_targets)
 {
@@ -241,7 +241,8 @@ RecoveryBackend::scan_for_backfill_primary(
   DEBUGDPP("starting from {}", pg, start);
   auto version_map = seastar::make_lw_shared<std::multimap<hobject_t,
 		       std::pair<shard_id_t,eversion_t>>>();
-  auto&& [objects, next] = co_await backend->list_objects(start, max);
+  auto&& [objects, next] = co_await backend->list_objects(
+    start, hobject_t::get_max(), min, max);
   co_await interruptor::parallel_for_each(objects,
     seastar::coroutine::lambda([FNAME, this, version_map, backfill_targets]
     (const hobject_t& object) -> interruptible_future<> {
@@ -315,14 +316,15 @@ RecoveryBackend::scan_for_backfill_primary(
 RecoveryBackend::interruptible_future<ReplicaBackfillInterval>
 RecoveryBackend::scan_for_backfill_replica(
   const hobject_t start,
-  [[maybe_unused]] const std::int64_t min,
+  const std::int64_t min,
   const std::int64_t max)
 {
   LOG_PREFIX(RecoveryBackend::scan_for_backfill_replica);
   DEBUGDPP("starting from {}", pg, start);
   auto version_map = seastar::make_lw_shared<std::map<hobject_t,
 						      eversion_t>>();
-  auto&& [objects, next] = co_await backend->list_objects(start, max);
+  auto&& [objects, next] = co_await backend->list_objects(
+    start, hobject_t::get_max(), min, max);
   co_await interruptor::parallel_for_each(objects,
     seastar::coroutine::lambda([FNAME, this, version_map]
     (const hobject_t& object) -> interruptible_future<> {

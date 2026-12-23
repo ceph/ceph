@@ -1164,8 +1164,12 @@ ECBackend::getxattr(
   const hobject_t& soid,
   std::string&& key) const
 {
-  // ENOSUPP! ECBackend reads xattr solely from the ObjectContext::attr_cache
-  return crimson::ct_error::enodata::make();
+  // every shard that can be the primary has all the xattrs of the object
+  return seastar::do_with(std::move(key), [this, &soid](auto &key) {
+    return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::get_attr>(
+      store, coll,
+      ghobject_t{soid, ghobject_t::NO_GEN, get_shard()}, key, 0);
+  });
 }
 
 } // namespace crimson::osd

@@ -241,8 +241,12 @@ public:
   /**
    * list_objects
    *
-   * List a prefix of length up to limit of the ordered set of logical
-   * librados objects in [start, end) stored by the PG.
+   * List a prefix of the ordered set of logical librados objects in
+   * [start, end) stored by the PG. The prefix has at most max objects, and
+   * fewer than min only if there are no more in the range. min is raised to
+   * 1 and lowered to max if needed, so that a caller that continues from
+   * next always makes progress, unless max is 0: then the list is empty and
+   * next is start.
    *
    * Output excludes objects maintained locally on each pg instance such as:
    * - pg_meta object (see hobject_t::is_pgmeta, ghobject_t::make_pgmeta)
@@ -253,7 +257,8 @@ public:
    *
    * @param [in] start inclusive beginning of range
    * @param [in] end exclusive end of range
-   * @param [in] limit upper bound on number of objects to return
+   * @param [in] min lower bound on number of objects to return
+   * @param [in] max upper bound on number of objects to return
    * @return pair<object_list, next> where object_list is the output list
    *         above and next is > the elements in object_list and <= the
    *         least eligible object in the pg > the elements in object_list
@@ -261,16 +266,18 @@ public:
   interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>> list_objects(
     const hobject_t& start,
     const hobject_t& end,
-    uint64_t limit) const;
+    uint64_t min,
+    uint64_t max) const;
   interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>> list_objects(
     const hobject_t& start,
     uint64_t limit) const {
-    return list_objects(start, hobject_t::get_max(), limit);
+    return list_objects(start, hobject_t::get_max(), 1, limit);
   }
   interruptible_future<std::tuple<std::vector<hobject_t>, hobject_t>> list_objects(
     const hobject_t& start,
-    const hobject_t& end) {
-    return list_objects(start, end, std::numeric_limits<uint64_t>::max());
+    const hobject_t& end) const {
+    constexpr auto unlimited = std::numeric_limits<uint64_t>::max();
+    return list_objects(start, end, unlimited, unlimited);
   }
 
   using setxattr_errorator = crimson::errorator<
