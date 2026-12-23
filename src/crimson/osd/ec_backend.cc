@@ -602,10 +602,10 @@ ECBackend::handle_local_sub_write(
   co_await handle_rep_write_reply(std::move(reply));
 }
 
-ECBackend::interruptible_future<seastar::semaphore_units<>>
+seastar::future<seastar::semaphore_units<>>
 ECBackend::order_local_log()
 {
-  return interruptor::make_interruptible(seastar::get_units(local_log_order, 1));
+  return seastar::get_units(local_log_order, 1);
 }
 
 ECBackend::interruptible_future<ECBackend::rep_write_ret_t>

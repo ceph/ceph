@@ -491,6 +491,11 @@ public:
        const PGLog &pg_log) = 0;
 
   virtual void got_rep_op_reply(const MOSDRepOpReply&) {}
+  /// Call cb once the writes submitted before it have been sent to the
+  /// shards, and before a later one is. Dropped if the interval changes.
+  virtual void call_write_ordered(std::function<void()> &&cb) {
+    cb();
+  }
   virtual seastar::future<> stop() = 0;
   virtual void on_actingset_changed(bool same_primary) = 0;
   virtual bool auto_repair_supported() const { return false; }

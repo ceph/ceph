@@ -1071,6 +1071,14 @@ public:
     ObjectContextRef obc,
     const std::error_code e,
     ceph_tid_t rep_tid);
+  /// Send the entries to the other shards, and expect their replies
+  void send_log_missing(
+    const mempool::osd_pglog::list<pg_log_entry_t> &log_entries,
+    ceph_tid_t rep_tid);
+  /// Add the entries to our own log. Resolves once they are committed, or
+  /// if the interval changed before they could be added.
+  seastar::future<> log_error_locally(
+    mempool::osd_pglog::list<pg_log_entry_t> log_entries);
   seastar::future<> clear_temp_objects();
 
   using handle_rep_write_op_ret = std::tuple<
