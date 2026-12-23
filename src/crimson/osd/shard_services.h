@@ -701,26 +701,23 @@ public:
   /// primary shard), according to the current osdmap. Used to place the pg.
   bool is_mapping_primary(spg_t pgid) const;
 
-  auto create_split_pg_mapping(spg_t pgid, core_id_t core, store_index_t store_index) {
-    return pg_to_shard_mapping.get_or_create_pg_mapping(
-      pgid, core, store_index, is_mapping_primary(pgid));
+  /// Maps a PG that is about to be created next to another one, by a split or
+  /// for a merge. The mapping can differ from core if several cores share a
+  /// store.
+  seastar::future<std::pair<core_id_t, store_index_t>> map_new_pg(
+    spg_t pgid, core_id_t core, store_index_t store_index);
+
+  bool is_pg_mapped_here(spg_t pgid) const {
+    return pg_to_shard_mapping.get_pg_mapping(pgid) == seastar::this_shard_id();
   }
 
-  seastar::future<core_id_t> get_pg_mapping(spg_t pgid) {
-    return pg_to_shard_mapping.get_or_create_pg_mapping(
-      pgid, NULL_CORE, NULL_STORE_INDEX, false).then(
-      [](std::pair<core_id_t, store_index_t> mapping) {
-        return mapping.first;
-      });
-  }
-
-  /// Returns the (core_id, store_index) mapping for the PG that owns pgid.
+  /// Returns the (core_id, store_index) mapping for the PG that owns pgid, or
+  /// nothing if this OSD does not have the PG.
   /// Callers should use crimson::submit_to(core, ...) to run store operations
   /// on the correct reactor rather than dispatching cross-shard.
-  seastar::future<std::pair<core_id_t, store_index_t>> get_pg_core_and_store(
-    spg_t pgid) {
-    return pg_to_shard_mapping.get_or_create_pg_mapping(
-      pgid, NULL_CORE, NULL_STORE_INDEX, false);
+  std::optional<std::pair<core_id_t, store_index_t>> find_pg_core_and_store(
+    spg_t pgid) const {
+    return pg_to_shard_mapping.find_pg_mapping(pgid);
   }
 
   seastar::future<> set_pg_primary(spg_t pgid, bool is_primary) {

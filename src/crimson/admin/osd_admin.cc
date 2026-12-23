@@ -562,6 +562,12 @@ static std::pair<ghobject_t, spg_t> test_ops_get_object_and_pg(
   return {gobj, pgid};
 }
 
+static tell_result_t pg_not_found(spg_t pgid)
+{
+  return tell_result_t(
+    -ENOENT, fmt::format("this OSD does not have pg {}", pgid));
+}
+
 // Usage:
 //   injectdataerr <pool> [namespace/]<obj-name> [shardid]
 class InjectDataErrorHook : public AdminSocketHook {
@@ -590,7 +596,11 @@ public:
       logger().info("error during data error injection: {}", e.what());
       co_return tell_result_t(-EINVAL, e.what());
     }
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    const auto location = shard_services.find_pg_core_and_store(pgid);
+    if (!location) {
+      co_return pg_not_found(pgid);
+    }
+    const auto [core, store_index] = *location;
     co_await crimson::submit_to(core, [&shard_services=shard_services,
                                        obj, store_index] () mutable {
       auto store = shard_services.container().local().get_store(store_index);
@@ -640,7 +650,11 @@ public:
       logger().info("error during metadata error injection: {}", e.what());
       co_return tell_result_t(-EINVAL, e.what());
     }
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    const auto location = shard_services.find_pg_core_and_store(pgid);
+    if (!location) {
+      co_return pg_not_found(pgid);
+    }
+    const auto [core, store_index] = *location;
     co_await crimson::submit_to(core, [&shard_services=shard_services,
                                        obj, store_index] () mutable {
       auto store = shard_services.container().local().get_store(store_index);
@@ -692,7 +706,11 @@ public:
     cmd_getval(cmdmap, "key", key);
     cmd_getval(cmdmap, "val", val);
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    const auto location = shard_services.find_pg_core_and_store(pgid);
+    if (!location) {
+      co_return pg_not_found(pgid);
+    }
+    const auto [core, store_index] = *location;
     co_await crimson::submit_to(core, [&shard_services=shard_services,
                                        pgid, obj, key, val=std::move(val),
                                        store_index] () mutable {
@@ -754,7 +772,11 @@ public:
     std::string key;
     cmd_getval(cmdmap, "key", key);
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    const auto location = shard_services.find_pg_core_and_store(pgid);
+    if (!location) {
+      co_return pg_not_found(pgid);
+    }
+    const auto [core, store_index] = *location;
     co_await crimson::submit_to(core, [&shard_services=shard_services,
                                        pgid, obj, key,
                                        store_index] () mutable {
@@ -813,7 +835,11 @@ public:
     std::string headerstr;
     cmd_getval(cmdmap, "header", headerstr);
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    const auto location = shard_services.find_pg_core_and_store(pgid);
+    if (!location) {
+      co_return pg_not_found(pgid);
+    }
+    const auto [core, store_index] = *location;
     co_await crimson::submit_to(core, [&shard_services=shard_services,
                                        pgid, obj, headerstr=std::move(headerstr),
                                        store_index] () mutable {
@@ -874,7 +900,11 @@ public:
     int64_t trunclen = 0;
     cmd_getval(cmdmap, "len", trunclen);
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    const auto location = shard_services.find_pg_core_and_store(pgid);
+    if (!location) {
+      co_return pg_not_found(pgid);
+    }
+    const auto [core, store_index] = *location;
     co_await crimson::submit_to(core, [&shard_services=shard_services,
                                        pgid, obj, trunclen,
                                        store_index] () mutable {
@@ -940,7 +970,11 @@ public:
       co_return tell_result_t(-EINVAL, "len must be > 0");
     }
 
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    const auto location = shard_services.find_pg_core_and_store(pgid);
+    if (!location) {
+      co_return pg_not_found(pgid);
+    }
+    const auto [core, store_index] = *location;
     co_await crimson::submit_to(core, [&shard_services=shard_services,
                                        pgid, obj, offset, len,
                                        store_index] () mutable {
@@ -999,7 +1033,11 @@ public:
     } catch (const std::invalid_argument& e) {
       co_return tell_result_t(-EINVAL, e.what());
     }
-    auto [core, store_index] = co_await shard_services.get_pg_core_and_store(pgid);
+    const auto location = shard_services.find_pg_core_and_store(pgid);
+    if (!location) {
+      co_return pg_not_found(pgid);
+    }
+    const auto [core, store_index] = *location;
     co_await crimson::submit_to(core, [&shard_services=shard_services,
                                        pgid, obj,
                                        store_index] () mutable {

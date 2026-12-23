@@ -208,6 +208,30 @@ bool ShardServices::is_mapping_primary(spg_t pgid) const
      up[pgid.shard.id] == local_state.whoami);
 }
 
+seastar::future<std::pair<core_id_t, store_index_t>>
+ShardServices::map_new_pg(
+  spg_t pgid, core_id_t core, store_index_t store_index)
+{
+  LOG_PREFIX(ShardServices::map_new_pg);
+  // There is no such PG yet. If it is mapped already, then by an operation
+  // that expected the PG here.
+  core_id_t replaced_core = NULL_CORE;
+  const auto mapping = co_await pg_to_shard_mapping.get_or_create_pg_mapping(
+    pgid, core, store_index, is_mapping_primary(pgid), &replaced_core);
+  if (replaced_core != NULL_CORE) {
+    DEBUG("pg {} was mapped to core {}, but was never created there",
+          pgid, replaced_core);
+    // Operations that arrive there from now on find that it has moved.
+    co_await container().invoke_on(
+      replaced_core,
+      [pgid](ShardServices &services) {
+        ceph_assert(!services.local_state.pg_map.get_pg(pgid));
+        services.local_state.pg_map.cancel_waiters(pgid);
+      });
+  }
+  co_return mapping;
+}
+
 std::optional<bool>
 ShardServices::resident_storage_full(store_index_t store_index) const
 {
@@ -243,7 +267,8 @@ seastar::future<> ShardServices::register_merge_source(
   LOG_PREFIX(ShardServices::register_merge_source);
 
   core_id_t birth_shard = seastar::this_shard_id();
-  core_id_t target_core = co_await get_pg_mapping(target);
+  const core_id_t target_core = pg_to_shard_mapping.get_pg_mapping(target);
+  ceph_assert(target_core != NULL_CORE);
 
   // Remove the source pg from pg_to_shard_mapping so that
   // it no longer receives any messages
@@ -299,7 +324,11 @@ seastar::future<> ShardServices::reset_target_merge_rendezvous(
   epoch_t epoch,
   spg_t target)
 {
-  const core_id_t target_core = co_await get_pg_mapping(target);
+  const core_id_t target_core = pg_to_shard_mapping.get_pg_mapping(target);
+  if (target_core == NULL_CORE) {
+    // it has gone on to a later map, which merged it into another PG
+    co_return;
+  }
   co_await container().invoke_on(
     target_core,
     [epoch, target](ShardServices& target_svc) {
@@ -353,10 +382,23 @@ seastar::future<bool> ShardServices::seastore_merge_shards_ok(
   if (!is_seastore_objectstore()) {
     co_return true;
   }
-  const core_id_t target_core = co_await get_pg_mapping(target);
+  const core_id_t target_core = pg_to_shard_mapping.get_pg_mapping(target);
   std::optional<pg_t> cross_shard_source;
+  // The target waits for its sources, unless it found one on another core. It
+  // can only be gone, merged into another PG by a later map, after it did.
+  if (target_core == NULL_CORE) {
+    cross_shard_source = merge_sources.begin()->pgid;
+  }
+  // null if the target is on another core
+  const auto target_pg = local_state.pg_map.get_pg(target);
   for (const auto& src : merge_sources) {
-    if (co_await get_pg_mapping(src) != target_core) {
+    // A source that has no core was already handed over to the target, after
+    // it found the same here, or it is yet to be split off another source,
+    // on the core of that one. It may have a core again after it was handed
+    // over: a late message for it maps it if the newest map brings it back.
+    const core_id_t src_core = pg_to_shard_mapping.get_pg_mapping(src);
+    if (src_core != NULL_CORE && src_core != target_core &&
+        !(target_pg && target_pg->has_merge_source(epoch, src))) {
       cross_shard_source = src.pgid;
       break;
     }
