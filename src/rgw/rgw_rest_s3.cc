@@ -3257,13 +3257,15 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
   } while (!done);
 
   for (auto &p: parts) {
-    if (boost::istarts_with(p.first, "x-amz-server-side-encryption")) {
+    /* form field names are case-insensitive, but crypt_attribute_map and the
+     * checksum lookups expect the lower-case names that request headers get */
+    const std::string k = boost::algorithm::to_lower_copy(p.first);
+    if (k.starts_with("x-amz-server-side-encryption")) {
       bufferlist &d { p.second.data };
       std::string v { rgw_trim_whitespace(std::string_view(d.c_str(), d.length())) };
-      rgw_set_amz_meta_header(s->info.crypt_attribute_map, p.first, v, OVERWRITE);
+      rgw_set_amz_meta_header(s->info.crypt_attribute_map, k, v, OVERWRITE);
     }
     /* checksum headers */
-    auto& k = p.first;
     auto cksum_type =  rgw::cksum::parse_cksum_type_hdr(k);
     if (cksum_type != rgw::cksum::Type::none) {
       put_prop("HTTP_X_AMZ_CHECKSUM_ALGORITHM", to_uc_string(cksum_type));
