@@ -99,8 +99,9 @@ static void dump_resolved_endpoint(Formatter *f, const ResolvedEndpoint& ep,
                  ceph::real_clock::is_zero(ep.last_failure_time.load())
                    ? "" : ceph::to_iso_8601(ep.last_failure_time.load()));
 
+  auto ips = ep.resolved_ips.load();
   f->open_array_section("resolved_ips");
-  for (const auto& ip : ep.resolved_ips) {
+  for (const auto& ip : *ips) {
     dump_resolved_ip(f, ip, timeout_secs);
   }
   f->close_section();

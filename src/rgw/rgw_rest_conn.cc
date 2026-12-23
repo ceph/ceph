@@ -22,6 +22,14 @@ std::string make_connect_to(const std::string& host, uint16_t port,
   return host_str + ":" + port_str + ":" + addr_str + ":" + port_str;
 }
 
+static const ResolvedIP* find_ip(const ResolvedIPs& ips, const std::string& connect_to)
+{
+  for (const auto& ip : ips) {
+    if (ip.connect_to == connect_to) return &ip;
+  }
+  return nullptr;
+}
+
 using IPAddresses = std::vector<boost::asio::ip::address>;
 
 static IPAddresses resolve_blocking(const std::string& host, boost::system::error_code& ec)
@@ -38,13 +46,15 @@ static IPAddresses resolve_blocking(const std::string& host, boost::system::erro
 static void store_resolved_ips(CephContext *cct, ResolvedEndpoint& res_ep,
                                const IPAddresses& addrs)
 {
-  res_ep.resolved_ips.reserve(addrs.size());
+  auto ips = std::make_shared<ResolvedIPs>();
+  ips->reserve(addrs.size());
   for (const auto& addr : addrs) {
-    res_ep.resolved_ips.emplace_back(make_connect_to(res_ep.host, res_ep.port, addr));
+    ips->emplace_back(make_connect_to(res_ep.host, res_ep.port, addr));
     ldout(cct, 2) << "endpoint_url=" << res_ep.url << " resolved to ip=" << addr << dendl;
   }
   ldout(cct, 2) << "endpoint=" << res_ep.url << " resolved to "
-                << res_ep.resolved_ips.size() << " IP addresses" << dendl;
+                << ips->size() << " IP addresses" << dendl;
+  res_ep.resolved_ips.store(ips);
 }
 
 void RGWRESTConn::resolve_endpoints() {
@@ -187,24 +197,26 @@ ResolvedEndpoint* RGWRESTConn::find_resolved_endpoint(const std::string& url)
   return nullptr;
 }
 
-void RGWRESTConn::populate_connect_to(RGWEndpoint& endpoint, ResolvedEndpoint& resolved_endpoint)
+void RGWRESTConn::populate_connect_to(RGWEndpoint& endpoint,
+                                      ResolvedEndpoint& resolved_endpoint,
+                                      const ResolvedIPs& ips)
 {
   if (!cct->_conf->rgw_rest_conn_connect_to_resolved_ips) {
     return;
   }
 
-  if (resolved_endpoint.resolved_ips.empty()) {
+  if (ips.empty()) {
     return;
   }
 
   const auto ip_fail_timeout = cct->_conf->rgw_rest_conn_ip_fail_timeout_secs;
-  const size_t num_ips = resolved_endpoint.resolved_ips.size();
+  const size_t num_ips = ips.size();
   auto now = ceph::real_clock::now();
 
   // Round-robin through IPs, skipping any that are marked down
   for (size_t i = 0; i < num_ips; ++i) {
     size_t idx = resolved_endpoint.ip_rr_index++ % num_ips;
-    ResolvedIP& ip_status = resolved_endpoint.resolved_ips[idx];
+    const ResolvedIP& ip_status = ips[idx];
 
     const auto& last_fail = ip_status.last_failure.load();
     if (ceph::real_clock::is_zero(last_fail)) {
@@ -239,9 +251,10 @@ int RGWRESTConn::get_endpoint(RGWEndpoint& endpoint)
   auto now = ceph::real_clock::now();
 
   // Helper to check if an endpoint has at least one available IP
-  auto endpoint_has_available_ip = [&](ResolvedEndpoint& res_ep) -> bool {
+  auto endpoint_has_available_ip = [&](ResolvedEndpoint& res_ep,
+                                       const ResolvedIPs& ips) -> bool {
     // If no IP resolution, endpoint is available (will use DNS directly)
-    if (res_ep.resolved_ips.empty()) {
+    if (ips.empty()) {
       return true;
     }
 
@@ -253,7 +266,7 @@ int RGWRESTConn::get_endpoint(RGWEndpoint& endpoint)
     }
 
     // Slow path: check individual IPs (only when there's a recent failure)
-    for (auto& ip_status : res_ep.resolved_ips) {
+    for (const auto& ip_status : ips) {
       const auto& last_fail = ip_status.last_failure.load();
       if (ceph::real_clock::is_zero(last_fail)) {
         return true;  // This IP is up
@@ -268,13 +281,15 @@ int RGWRESTConn::get_endpoint(RGWEndpoint& endpoint)
 
   size_t num = 0;
   size_t selected_idx = 0;
+  ResolvedIPsRef ips;
   while (num < resolved_endpoints.size()) {
     int i = ++endpoint_rr_index;
     selected_idx = i % resolved_endpoints.size();
 
     ResolvedEndpoint& res_ep = resolved_endpoints[selected_idx];
+    ips = res_ep.resolved_ips.load();
 
-    if (endpoint_has_available_ip(res_ep)) {
+    if (endpoint_has_available_ip(res_ep, *ips)) {
       endpoint.set_url(res_ep.url);
       break;
     }
@@ -301,7 +316,7 @@ int RGWRESTConn::get_endpoint(RGWEndpoint& endpoint)
       << "again (" << endpoint.get_url() << "), no longer falling back" << dendl;
   }
 
-  populate_connect_to(endpoint, resolved_endpoints[selected_idx]);
+  populate_connect_to(endpoint, resolved_endpoints[selected_idx], *ips);
   ldout(cct, 20) << "get_endpoint picked " << endpoint << dendl;
 
   return 0;
@@ -330,9 +345,11 @@ void RGWRESTConn::set_endpoint_unconnectable(const RGWEndpoint& endpoint)
   auto now = ceph::real_clock::now();
   res_ep->last_failure_time.store(now);
 
+  auto ips = res_ep->resolved_ips.load();
+
   // If we have a connect_to string, mark that specific IP as down as well
   if (!connect_to.empty()) {
-    ResolvedIP* res_ip = res_ep->find_ip_status(connect_to);
+    const ResolvedIP* res_ip = find_ip(*ips, connect_to);
     if (res_ip) {
       res_ip->mark_down();
       ldout(cct, 10) << "set IP unconnectable: " << connect_to << dendl;
@@ -341,7 +358,7 @@ void RGWRESTConn::set_endpoint_unconnectable(const RGWEndpoint& endpoint)
   }
 
   // Fallback: mark all IPs for this endpoint as down
-  for (auto& res_ip : res_ep->resolved_ips) {
+  for (const auto& res_ip : *ips) {
     res_ip.mark_down();
   }
   ldout(cct, 10) << "set all IPs unconnectable for endpoint=" << endpoint << dendl;
