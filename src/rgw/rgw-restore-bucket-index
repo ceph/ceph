@@ -228,20 +228,51 @@ export zone_info=${temp_dir}/rgwrbi-zone-info.$$
 export olh_info_enc=${temp_dir}/rgwrbi-olh-info-enc.$$
 export olh_info_json=${temp_dir}/rgwrbi-olh-info-json.$$
 export debug_log=${temp_dir}/rgwrbi-debug-log.$$
+export skipped_ls=${temp_dir}/rgwrbi-skipped-ls.$$
 
 export temp_file_list="$bkt_entry $bkt_inst $marker_ls $obj_list $obj_list_ver $zone_info $olh_info_enc $olh_info_json"
 
+# Keeps the lines of a rados listing that name an object of this bucket
+# as `rados ls` prints them: the object, then optionally a TAB and its
+# locator, both beginning with the marker. An object name holding a TAB
+# or a newline makes other lines; they go to $skipped_ls and nothing is
+# done with them.
+keep_bucket_lines() {
+    prefix="${marker}_" skipped="$skipped_ls" awk -F "$TAB" '
+	index($1, ENVIRON["prefix"]) == 1 &&
+	(NF == 1 || (NF == 2 && index($2, ENVIRON["prefix"]) == 1)) {
+	    print
+	    next
+	}
+	{ print > (ENVIRON["skipped"]) }'
+}
+
 # special code path for versioned buckets
 handle_versioned() {
-    while read o ;do
+    # Object names can hold any character, so they are only ever data:
+    # awk reads them from its environment (unlike -v, ENVIRON does not
+    # interpret backslashes) and compares them as strings, and no awk,
+    # sed or grep program is built from them.
+    while IFS= read -r o ;do
+
+	# rados object name of the OLH; a leading underscore of the
+	# object name is escaped with another one
+	if [ "${o:0:1}" == "_" ] ;then
+	    olh_oid="${marker}__${o}"
+	else
+	    olh_oid="${marker}_${o}"
+	fi
 
 	# determine object and locator for OLH
-	olh_line=$(awk "/_$o(\t.*)?$/"' && !/__:/' $marker_ls)
+	olh_line=$(olh_oid="$olh_oid" awk -F "$TAB" '$1 == ENVIRON["olh_oid"] { print; exit }' "$marker_ls")
 	olh_obj=$(echo "$olh_line" | sed 's/\t.*//') # obj everything before tab
 	olh_loc=$(echo "$olh_line" | sed 's/^.*\t\(.*\)/\1/') # locator everything after tab
 
-	# process OLH object; determine final instance or delete-marker
-	rados -p $pool getxattr $olh_obj user.rgw.olh.info --object-locator "$olh_loc" >$olh_info_enc
+	# process OLH object; determine final instance or delete-marker.
+	# The locator must be one "--object-locator=" word: rados takes
+	# its configuration options from every argument before "--".
+	rados -p $pool --object-locator="$olh_loc" -- \
+	    getxattr "$olh_obj" user.rgw.olh.info >$olh_info_enc
 	test_temp_space
 	ceph-dencoder import $olh_info_enc type RGWOLHInfo decode dump_json >$olh_info_json
 	test_temp_space
@@ -264,29 +295,50 @@ handle_versioned() {
 	# we currently don't need the delete marker, but we can have access to it
 	# delete_marker=$(jq -r ".removed" $olh_info_json) # true or false
 
-	IFS='\t' grep -E "(__:.*[^_])?_$o(\t.*)?$" $marker_ls | # versioned head objects
-	    while read obj loc ;do
+	# versioned head objects: the OLH and each
+	# "<marker>__:<instance>_<object name>"; instances hold no
+	# underscore
+	olh_oid="$olh_oid" ver_prefix="${marker}__:" obj_name="$o" \
+	awk -F "$TAB" '
+	    $1 == ENVIRON["olh_oid"] { print; next }
+	    index($1, ENVIRON["ver_prefix"]) == 1 {
+		rest = substr($1, length(ENVIRON["ver_prefix"]) + 1)
+		sep = index(rest, "_")
+		if (sep > 1 && substr(rest, sep + 1) == ENVIRON["obj_name"])
+		    print
+	    }' "$marker_ls" |
+	    while IFS="$TAB" read -r obj loc ;do
 		if [ "$debug" == 1 ] ;then
 		    echo "obj=$obj ; loc=$loc" >>$debug_log
 		fi
 		test_temp_space
-		rados -p $pool stat2 $obj --object-locator "$loc"
+		rados -p $pool --object-locator="$loc" -- stat2 "$obj"
 	    done | # output of stat2, which includes mtime
 	    sort -T $temp_dir -k 3 | # stat2 but sorted by mtime earlier to later
 	    grep -v -e "$filter_out_last_instance" | # remove the final instance in case it's not last
 
 	    # sed 1) removes pool and marker, 2) removes indicator of
-	    # version id, 3) removes obj name including escaped
+	    # version id; awk 3) removes obj name including escaped
 	    # leading underscores, 4) inserts object name and tab at
-	    # front of line, and 5) removes trailing tab. Note: after
-	    # 3) the line will be empty or contain a version id, so 5)
-	    # is for when that line is empty and 4 inserts a tab
+	    # front of line; and the sed after the loop 5) removes
+	    # trailing tab. Note: after 3) the line will be empty or
+	    # contain a version id, so 5) is for when that line is
+	    # empty and 4 inserts a tab
 	    sed -E \
 		-e "s/.*${marker}//" \
-		-e 's/^__://' \
-		-e "s/_+${o}.*//" \
-		-e "s/^/${o}\t/"
-	echo "${o}${TAB}$last_instance" # now add the final instance; could be delete marker
+		-e 's/^__://' |
+	    obj_name="$o" awk '
+		# what "s/_+<object name>.*//" leaves, the name compared
+		# as a string
+		function cut(s, name,    i, j) {
+		    for (i = 1; i <= length(s); i++)
+			for (j = i; substr(s, j, 1) == "_"; j++)
+			    if (substr(s, j + 1, length(name)) == name)
+				return substr(s, 1, i - 1)
+		    return s
+		}
+		{ print ENVIRON["obj_name"] "\t" cut($0, ENVIRON["obj_name"]) }'
+	printf '%s\t%s\n' "$o" "$last_instance" # now add the final instance; could be delete marker
     done <$obj_list 2>/dev/null | sed 's/\t$//' >$obj_list_ver
     test_temp_space
 
@@ -344,12 +396,19 @@ fi
 # including optional locator that follows a tab. Initial underscores
 # are quoted with an underscore, so swap the first double with a
 # single.
+: >"$skipped_ls"
 if [ -z "$lsoutput" ]; then
-  ( rados -p $pool ls | grep "^${marker}_" >$marker_ls ) 2>/dev/null
+  ( rados -p $pool ls | grep "^${marker}_" | keep_bucket_lines >$marker_ls ) 2>/dev/null
   test_temp_space
 else
-  ( grep "^${marker}_" "${lsoutput}" >$marker_ls ) 2>/dev/null
+  ( grep "^${marker}_" "${lsoutput}" | keep_bucket_lines >$marker_ls ) 2>/dev/null
   test_temp_space
+fi
+skipped=$(wc -l <"$skipped_ls")
+if [ "$skipped" -ne 0 ] ;then
+    echo "WARNING: skipped $skipped line(s) of the listing that begin with the marker but do not name an object as rados ls does; an object name holding a TAB or a newline makes such lines. They are in \"$skipped_ls\"."
+else
+    rm -f "$skipped_ls"
 fi
 
 ( sed -E 's/\t.*//' $marker_ls | grep -v -E "^${marker}__[^_]+_" | sed -E "s/^${marker}_(.*)/\1/" | sed 's/^__/_/' >$obj_list ) 2>/dev/null
