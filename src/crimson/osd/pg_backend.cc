@@ -944,6 +944,12 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
                      resolved_obc->obs.oi.soid);
       return rollback_iertr::now();
     }
+    if (!resolved_obc->obs.exists) {
+      // the clone was lost, and deleted with mark_unfound_lost
+      logger().debug("PGBackend::rollback: {} does not exist",
+                     resolved_obc->obs.oi.soid);
+      return rollback_iertr::future<>(crimson::ct_error::enoent::make());
+    }
     /* TODO: https://tracker.ceph.com/issues/59114 This implementation will not
      * behave correctly for a rados operation consisting of a mutation followed
      * by a rollback to a snapshot since the last mutation of the object.
