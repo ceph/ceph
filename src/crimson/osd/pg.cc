@@ -2749,6 +2749,7 @@ PG::already_complete(const osd_reqid_t& reqid)
     user_version,
     version,
     ret,
+    std::move(op_returns),
     logged != log_entry_update_waiting_on.end()
       ? logged->second.all_committed.get_shared_future()
       : backend->request_committed(reqid, version)};

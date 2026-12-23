@@ -550,8 +550,10 @@ ClientRequest::process_op(
 	       *pg, *this, this_instance_id);
       auto reply = crimson::make_message<MOSDOpReply>(
 	m.get(), completed->err, pg->get_osdmap_epoch(),
-	CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, false);
+	CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK,
+	!m->has_flag(CEPH_OSD_FLAG_RETURNVEC));
       reply->set_reply_versions(completed->version, completed->user_version);
+      reply->set_op_returns(completed->op_returns);
       // TODO: gate the crosscore sending
       co_await interruptor::make_interruptible(
 	get_foreign_connection().send_with_throttling(std::move(reply))
@@ -729,6 +731,8 @@ ClientRequest::do_process(
   }
 
   size_t inb = 0, outb = 0;
+  // the versions that the reply to a write tells
+  std::optional<std::pair<eversion_t, version_t>> written;
   {
     auto all_completed = interruptor::now();
     if (ret) {
@@ -748,6 +752,24 @@ ClientRequest::do_process(
       std::tie(submitted, all_completed) = co_await pg->submit_executer(
 	std::move(ox), m->ops);
       co_await std::move(submitted);
+      // Not later: once this leaves the process stage, another write can give
+      // the object a newer version before this one is complete.
+      if (op_info.may_write()) {
+	eversion_t version;
+	version_t user_version;
+	int return_code;
+	std::vector<pg_log_op_return_item_t> op_returns;
+	if (!pg->check_in_progress_op(
+	      m->get_reqid(), &version, &user_version, &return_code,
+	      &op_returns)) {
+	  // it did not change anything, so the log has no entry for it
+	  const auto &info = pg->peering_state.get_info();
+	  version = info.last_update;
+	  user_version = obc->obs.exists ?
+	    obc->obs.oi.user_version : info.last_user_version;
+	}
+	written.emplace(version, user_version);
+      }
     }
     co_await ihref.enter_stage<interruptor>(
       ihref.obc_orderer->obc_pp().wait_repop, *this);
@@ -820,7 +842,9 @@ ClientRequest::do_process(
       0,
       false);
     reply->add_flags(CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK);
-    if (obc->obs.exists) {
+    if (written) {
+      reply->set_reply_versions(written->first, written->second);
+    } else if (obc->obs.exists) {
       reply->set_reply_versions(pg->peering_state.get_info().last_update,
 				obc->obs.oi.user_version);
     } else {

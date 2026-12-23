@@ -1450,6 +1450,8 @@ public:
     const version_t user_version;
     const eversion_t version;
     const int err;
+    /// what each op of the request returned, if the client asked for that
+    std::vector<pg_log_op_return_item_t> op_returns;
     /// resolves when every shard has it: the client must not be told before
     seastar::future<> committed;
   };
