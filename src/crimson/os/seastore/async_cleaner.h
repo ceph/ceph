@@ -390,7 +390,8 @@ public:
    * the extents to the cold tier under the given laddr prefix.
    *
    * A transaction can't do both, see demote_kind_t. The region is not complete
-   * if there is something left to do that is not of the given kind.
+   * if there is something left to do that is not of the given kind. These
+   * extents count towards max_proceed_size, as they are read as well.
    */
   enum class demote_kind_t {
     ANY,    // not known yet, the first extent of the region decides
@@ -402,7 +403,12 @@ public:
   struct demote_region_res_t {
     std::size_t demoted_size = 0;
     std::size_t evicted_size = 0;
+    std::size_t skipped_size = 0; // left to a transaction of the other kind
     bool complete = false;
+
+    std::size_t get_total_size() const {
+      return demoted_size + evicted_size + skipped_size;
+    }
   };
   using demote_region_iertr = base_iertr;
   using demote_region_ret = demote_region_iertr::future<

@@ -1715,17 +1715,16 @@ TransactionManager::demote_region(
     }),
     demote_region_iertr::pass_further{},
     crimson::ct_error::assert_all("unexpected enoent"));
-  demote_region_res_t ret{0, 0, false};
+  demote_region_res_t ret;
   if (!cursor) {
     ret.complete = true;
     co_return ret;
   }
   auto it = co_await resolve_cursor_to_mapping(t, std::move(cursor));
   std::vector<CachedExtentRef> extents;
-  bool skipped_other_kind = false;
-  while ((ret.demoted_size + ret.evicted_size) < max_proceed_size) {
+  while (ret.get_total_size() < max_proceed_size) {
     if (it.is_end() || it.get_key().get_object_prefix() != prefix) {
-      ret.complete = !skipped_other_kind;
+      ret.complete = (ret.skipped_size == 0);
       break;
     }
     if (it.is_indirect()) {
@@ -1735,7 +1734,7 @@ TransactionManager::demote_region(
     if (it.has_shadow_val()) {
       if (kind == demote_kind_t::EVICT) {
         DEBUGT("leave shadow to another transaction {}", t, it);
-        skipped_other_kind = true;
+        ret.skipped_size += it.get_length();
         it = co_await it.next();
         continue;
       }
@@ -1756,7 +1755,7 @@ TransactionManager::demote_region(
       !epm->is_cold_device(it.get_val().get_device_id())) {
       if (kind == demote_kind_t::DEMOTE) {
         DEBUGT("leave hot to another transaction {}", t, it);
-        skipped_other_kind = true;
+        ret.skipped_size += it.get_length();
         it = co_await it.next();
         continue;
       }
