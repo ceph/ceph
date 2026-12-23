@@ -1114,7 +1114,7 @@ options:
   - ms_service_mode
   - ms_client_mode
   flags:
-  - startup
+  - runtime
 - name: ms_pfs_groups
   type: str
   level: advanced
@@ -1134,7 +1134,7 @@ options:
   see_also:
   - ms_pfs
   flags:
-  - startup
+  - runtime
 - name: ms_key_update_bytes
   type: size
   level: advanced
@@ -1149,7 +1149,7 @@ options:
   see_also:
   - ms_key_update_interval
   flags:
-  - startup
+  - runtime
 - name: ms_key_update_interval
   type: secs
   level: advanced
@@ -1162,7 +1162,7 @@ options:
   see_also:
   - ms_key_update_bytes
   flags:
-  - startup
+  - runtime
 - name: ms_osd_compress_mode
   type: str
   level: advanced

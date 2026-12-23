@@ -579,19 +579,30 @@ bool KeyExchange::self_test(std::uint16_t group)
 
 bool KeyExchange::is_group_supported(std::uint16_t group)
 {
-  // one result per group: they do not all have to be available
-  static struct {
-    std::once_flag once;
-    bool ok = false;
-  } tested[std::size(KEX_GROUPS)];
+  // one result per group: they do not all have to be available.  Only a
+  // success is final, a failure may be for lack of memory.
+  static std::atomic<bool> supported[std::size(KEX_GROUPS)];
 
   const kex_group_t* g = find_group(group);
   if (!g) {
     return false;
   }
-  auto& t = tested[g - KEX_GROUPS];
-  std::call_once(t.once, [&t, group] { t.ok = self_test(group); });
-  return t.ok;
+  auto& ok = supported[g - KEX_GROUPS];
+  if (!ok && self_test(group)) {
+    ok = true;
+  }
+  return ok;
+}
+
+std::vector<std::uint16_t> KeyExchange::get_supported_groups()
+{
+  std::vector<std::uint16_t> groups;
+  for (const auto& g : KEX_GROUPS) {
+    if (is_group_supported(g.id)) {
+      groups.push_back(g.id);
+    }
+  }
+  return groups;
 }
 
 KeyExchange::KeyExchange(std::uint16_t group, bool is_client)

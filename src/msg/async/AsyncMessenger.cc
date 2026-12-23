@@ -370,6 +370,7 @@ AsyncMessenger::AsyncMessenger(CephContext *cct, entity_name_t name,
     dispatch_queue(cct, this, mname),
     nonce(_nonce)
 {
+  cct->_conf.add_observer(&kex_config_observer);
   std::string transport_type = "posix";
   if (type.find("rdma") != std::string::npos)
     transport_type = "rdma";
@@ -444,6 +445,7 @@ AsyncMessenger::AsyncMessenger(CephContext *cct, entity_name_t name,
  */
 AsyncMessenger::~AsyncMessenger()
 {
+  cct->_conf.remove_observer(&kex_config_observer);
   cct->modify_msgr_hook(
       []() -> AdminSocketHook* { return nullptr; },
       [&](AdminSocketHook* ptr) {

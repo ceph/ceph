@@ -139,7 +139,9 @@ Msgr2KexConfig::Msgr2KexConfig(CephContext* cct) {
       const uint16_t group = KeyExchange::group_from_ms_pfs_group_name(name);
       if (group == KeyExchange::GROUP_NONE) {
         lderr(cct) << "ms_pfs_groups: unknown group " << name << dendl;
-      } else if (!KeyExchange::is_group_supported(group)) {
+      } else if (!KeyExchange::is_group_supported(group) &&
+                 // it may have failed for lack of memory
+                 !KeyExchange::is_group_supported(group)) {
         ldout(cct, 1) << "ms_pfs_groups: " << name
                       << " is not available in this OpenSSL build or"
                       << " configuration" << dendl;
@@ -165,7 +167,7 @@ Msgr2KexConfig::Msgr2KexConfig(CephContext* cct) {
 
 uint64_t ProtocolV2::get_supported_features() const {
   uint64_t features = CEPH_MSGR2_SUPPORTED_FEATURES;
-  if (kex_conf.pfs_mode == Msgr2KexConfig::pfs_mode_t::OFF) {
+  if (kex_conf->pfs_mode == Msgr2KexConfig::pfs_mode_t::OFF) {
     features &= ~CEPH_MSGR2_FEATURE_KEY_SHARE;
   }
   return features;
@@ -187,8 +189,8 @@ bool ProtocolV2::maybe_update_tx_key(uint64_t len) {
     return true;
   }
   tx_key_bytes += len;
-  const auto bytes = kex_conf.key_update_bytes;
-  const auto interval = kex_conf.key_update_interval;
+  const auto bytes = kex_conf->key_update_bytes;
+  const auto interval = kex_conf->key_update_interval;
   // this runs for every frame: without a time limit, do not read the clock
   if (!(bytes && tx_key_bytes >= bytes) &&
       !(interval != interval.zero() &&
@@ -217,7 +219,7 @@ bool ProtocolV2::maybe_update_tx_key(uint64_t len) {
 }
 
 bool ProtocolV2::is_key_share_negotiated() const {
-  return kex_conf.pfs_mode != Msgr2KexConfig::pfs_mode_t::OFF &&
+  return kex_conf->pfs_mode != Msgr2KexConfig::pfs_mode_t::OFF &&
     HAVE_MSGR2_FEATURE(peer_supported_features, KEY_SHARE);
 }
 
@@ -227,7 +229,7 @@ bool ProtocolV2::is_key_share_negotiated() const {
 // the picked group is malformed.
 bool ProtocolV2::answer_key_share() {
   using ceph::crypto::onwire::KeyExchange;
-  for (const uint16_t group : kex_conf.pfs_groups) {
+  for (const uint16_t group : kex_conf->pfs_groups) {
     for (const auto& share : peer_key_shares) {
       if (KeyExchange::get_key_share_group(share) != group) {
         continue;
@@ -285,7 +287,7 @@ bool ProtocolV2::check_key_exchange(bool is_client, uint32_t con_mode) {
     return true;
   }
   if (!key_exchange) {
-    if (kex_conf.pfs_mode == Msgr2KexConfig::pfs_mode_t::REQUIRE) {
+    if (kex_conf->pfs_mode == Msgr2KexConfig::pfs_mode_t::REQUIRE) {
       lderr(cct) << __func__ << " no key exchange with peer "
                  << *connection->peer_addrs << ", refused by ms_pfs = require"
                  << dendl;
@@ -1141,6 +1143,9 @@ CtPtr ProtocolV2::_banner_exchange(CtRef callback) {
   ldout(cct, 20) << __func__ << dendl;
   bannerExchangeCallback = &callback;
 
+  // the options may have changed since the last attempt; this one uses
+  // the same values to the end
+  kex_conf = messenger->get_msgr2_kex_config();
   key_exchange.reset();
   offered_key_exchanges.clear();
   peer_key_share.clear();
@@ -2103,7 +2108,7 @@ CtPtr ProtocolV2::send_auth_request(std::vector<uint32_t> &allowed_methods) {
       // e.g. a retry after AUTH_BAD_METHOD that fell back to crc
       offered_key_exchanges.clear();
     } else if (offered_key_exchanges.empty()) {
-      for (const uint16_t group : kex_conf.pfs_groups) {
+      for (const uint16_t group : kex_conf->pfs_groups) {
         try {
           offered_key_exchanges.push_back(
             ceph::crypto::onwire::KeyExchange::start(group));

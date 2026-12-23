@@ -86,7 +86,7 @@ private:
 
   // ephemeral key exchange (forward secrecy), see ms_pfs, and key
   // update; the options, shared by the messenger's connections
-  const Msgr2KexConfig& kex_conf;
+  std::shared_ptr<const Msgr2KexConfig> kex_conf;
   // the key exchange in use; on the client, offered_key_exchanges holds
   // one per group until the server has picked one
   std::unique_ptr<ceph::crypto::onwire::KeyExchange> key_exchange;
