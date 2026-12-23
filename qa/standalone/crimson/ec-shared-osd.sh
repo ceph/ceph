@@ -27,9 +27,11 @@ function run() {
 
 POOL=ecpool
 OSDS="0 1"
+# a test can have its own value of this
+EC_PROFILE="k=2 m=1"
 
 # Adds a rule that chooses the same two OSDs twice. The third shard of a PG is
-# then on the OSD that has the first.
+# then on the OSD that has the first, and the fourth with the second.
 function add_shared_rule() {
     local dir=$1
     ceph osd getcrushmap -o $dir/crush || return 1
@@ -50,9 +52,9 @@ RULE
     ceph osd setcrushmap -i $dir/crush.new || return 1
 }
 
-# Two OSDs and a k=2 m=1 pool with two PGs. Sets TWO_SHARDS to the OSD with the
-# first data shard and the parity, and ONE_SHARD to that with the second data
-# shard. They are the same for both PGs, as pgp_num is 1.
+# Two OSDs and a pool with two PGs. Sets ACTING: shard n is on osd.${ACTING[n]}.
+# It is the same for both PGs, as pgp_num is 1. Shards 0 and 1 have the data and
+# the others the parity.
 function setup_cluster() {
     local dir=$1
 
@@ -68,21 +70,20 @@ function setup_cluster() {
     add_shared_rule $dir || return 1
     # a plugin and technique for which a deep scrub can check the parity
     ceph osd erasure-code-profile set ecprofile \
-        plugin=isa technique=reed_sol_van k=2 m=1 \
+        plugin=isa technique=reed_sol_van $EC_PROFILE \
         crush-failure-domain=osd || return 1
     create_pool $POOL 2 1 erasure ecprofile shared || return 1
     ceph osd pool set $POOL allow_ec_overwrites true || return 1
     ceph osd pool set $POOL min_size 2 || return 1
     wait_for_clean || return 1
 
-    local -a acting=($(get_osds $POOL obj1))
-    if [ ${#acting[@]} != 3 ] || [ ${acting[0]} != ${acting[2]} ] ||
-            [ ${acting[0]} = ${acting[1]} ]; then
-        echo "SETUP FAILED: the shards are on ${acting[*]}"
+    ACTING=($(get_osds $POOL obj1))
+    local expected="0 1 0 1"
+    [ "${ACTING[0]}" = 1 ] && expected="1 0 1 0"
+    if [[ "$expected" != "${ACTING[*]}"* ]] || [ ${#ACTING[@]} -lt 3 ]; then
+        echo "SETUP FAILED: the shards are on ${ACTING[*]}"
         return 1
     fi
-    TWO_SHARDS=${acting[0]}
-    ONE_SHARD=${acting[1]}
     save_command_lines $dir
     ceph osd set noout || return 1
 }
@@ -111,11 +112,15 @@ function check_all() {
     check_clones $OBJECTS || return 1
 }
 
+function list_pgs() {
+    ceph pg ls-by-pool $POOL -f json | jq -r '.pg_stats[].pgid'
+}
+
 # deep scrubs all PGs, which must find nothing
 function scrub_is_clean() {
     local dir=$1
     local pg errors objects
-    for pg in $(ceph pg ls-by-pool $POOL -f json | jq -r '.pg_stats[].pgid'); do
+    for pg in $(list_pgs); do
         if ! pg_deep_scrub $pg; then
             echo "$pg was not scrubbed"
             return 1
@@ -158,18 +163,19 @@ function shared_osd_test() {
 
     # The two shards that are left are enough to write. Recovery reads them
     # both from the same OSD.
-    stop_osd $dir $ONE_SHARD || return 1
+    stop_osd $dir ${ACTING[1]} || return 1
     wait_for_peered || return 1
     check_all $dir || return 1
     overwrite_objects $dir new || return 1
-    start_osds $ONE_SHARD || return 1
+    start_osds ${ACTING[1]} || return 1
     wait_for_clean || return 1
     check_all $dir || return 1
     scrub_is_clean $dir || return 1
 
-    # both shards have to come back
-    stop_osd $dir $TWO_SHARDS || return 1
-    start_osds $TWO_SHARDS || return 1
+    # Nothing can be written without the OSD that has two shards, but both
+    # have to come back.
+    stop_osd $dir ${ACTING[0]} || return 1
+    start_osds ${ACTING[0]} || return 1
     wait_for_clean || return 1
     check_all $dir || return 1
 
@@ -198,6 +204,111 @@ function TEST_shared_osd_bluestore_two_reactors() {
 function TEST_shared_osd_seastore() {
     local STORE=seastore
     shared_osd_test $1
+}
+
+# lose_shard <dir> <shard> <object>
+#
+# Removes the head of the object from this shard, while the OSD is stopped. The
+# OSD has another shard of it, so its name does not tell which one is meant.
+function lose_shard() {
+    local dir=$1
+    local shard=$2
+    local name=$3
+    local tool=ceph-objectstore-tool
+    [ $STORE = seastore ] && tool=crimson-objectstore-tool
+    # --force: the object has a clone
+    local -a cmd=($tool --type $STORE --data-path $dir/${ACTING[$shard]} --force)
+    local object
+    object=$("${cmd[@]}" --op list $name | grep '"oid"' |
+        jq -c "select(.[1].shard_id == $shard and .[1].snapid == -2 and
+            (.[1] | has(\"generation\") | not))")
+    if [ -z "$object" ] || [ $(wc -l <<< "$object") != 1 ]; then
+        echo "SETUP FAILED: shard $shard of $name is '$object'"
+        return 1
+    fi
+    "${cmd[@]}" "$object" remove || return 1
+}
+
+# lists "<object> <shard> <errors>" for all that the last scrubs found
+function list_damage() {
+    local pg
+    for pg in $(list_pgs); do
+        timeout 60 rados list-inconsistent-obj $pg
+    done | jq -r '.inconsistents[] | .object.name as $name | .shards[] |
+        select(.errors | length > 0) |
+        "\($name) \(.shard) \(.errors | join(","))"' | sort | xargs
+}
+
+# With k=2 m=2 each OSD has two shards of a PG, which are enough to write.
+function two_shards_each_test() {
+    local dir=$1
+    local EC_PROFILE="k=2 m=2"
+
+    setup_cluster $dir || return 1
+    write_objects $dir old 1 $OBJECTS || return 1
+    local i
+    for i in $(seq 1 $OBJECTS); do
+        cp $dir/old$i $dir/new$i || return 1
+    done
+    ceph osd pool mksnap $POOL snap1 || return 1
+    overwrite_objects $dir new || return 1
+    check_all $dir || return 1
+
+    # Recovery has to rebuild both shards of the OSD that was stopped. The
+    # next round reads them, as the other OSD is stopped then. The primary is
+    # shard 0, so in the second round it pushes shard 2 to its own OSD.
+    local shard
+    for shard in 1 0 1; do
+        stop_osd $dir ${ACTING[$shard]} || return 1
+        wait_for_peered || return 1
+        check_all $dir || return 1
+        overwrite_objects $dir new || return 1
+        start_osds ${ACTING[$shard]} || return 1
+        wait_for_clean || return 1
+        check_all $dir || return 1
+        scrub_is_clean $dir || return 1
+    done
+
+    # The same with a repair, which only rebuilds the shard that is lost.
+    sleep 5
+    stop_osd $dir ${ACTING[2]} || return 1
+    for i in 1 2 3 4; do
+        lose_shard $dir 2 obj$i || return 1
+    done
+    start_osds ${ACTING[2]} || return 1
+    wait_for_clean || return 1
+    local pg
+    for pg in $(list_pgs); do
+        pg_deep_scrub $pg || return 1
+    done
+    local damage=$(list_damage)
+    if [ "$damage" != "$(echo obj{1,2,3,4}' 2 missing')" ]; then
+        echo "WRONG damage: $damage"
+        return 1
+    fi
+    for pg in $(list_pgs); do
+        repair $pg || return 1
+    done
+    # each PG is scrubbed again after the repair
+    for i in $(seq 1 60); do
+        [ -z "$(list_damage)" ] && break
+        sleep 5
+    done
+    wait_for_clean || return 1
+    scrub_is_clean $dir || return 1
+    stop_osd $dir ${ACTING[1]} || return 1
+    wait_for_peered || return 1
+    check_all $dir || return 1
+    check_no_crash $dir || return 1
+}
+
+function TEST_two_shards_each_bluestore() {
+    two_shards_each_test $1
+}
+
+function TEST_two_shards_each_seastore() {
+    local STORE=seastore
+    two_shards_each_test $1
 }
 
 main ec-shared-osd "$@"
