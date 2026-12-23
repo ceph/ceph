@@ -570,7 +570,8 @@ seastar::future<> CyanStore::Shard::do_transaction_no_callbacks(
     auto i = t.begin();
     while (i.have_op()) {
       r = 0;
-      switch (auto op = i.decode_op(); op->op) {
+      auto op = i.decode_op();
+      switch (op->op) {
       case Transaction::OP_NOP:
 	break;
       case Transaction::OP_REMOVE:
@@ -578,9 +579,6 @@ seastar::future<> CyanStore::Shard::do_transaction_no_callbacks(
 	coll_t cid = i.get_cid(op->cid);
 	ghobject_t oid = i.get_oid(op->oid);
 	r = _remove(cid, oid);
-	if (r == -ENOENT) {
-	  r = 0;
-	}
       }
       break;
       case Transaction::OP_TOUCH:
@@ -744,7 +742,25 @@ seastar::future<> CyanStore::Shard::do_transaction_no_callbacks(
 	logger().error("bad op {}", static_cast<unsigned>(op->op));
 	abort();
       }
+      if (r == -ENODATA) {
+	// removing an attribute that is not there
+	r = 0;
+      } else if (r == -ENOENT && _get_collection(i.get_cid(op->cid))) {
+	// the same operations as in BlueStore may find no object
+	switch (op->op) {
+	case Transaction::OP_REMOVE:
+	case Transaction::OP_TRUNCATE:
+	case Transaction::OP_RMATTRS:
+	case Transaction::OP_OMAP_CLEAR:
+	  r = 0;
+	  break;
+	default:
+	  break;
+	}
+      }
       if (r < 0) {
+	logger().error("{} op {} failed with {}",
+		       __func__, static_cast<unsigned>(op->op), r);
 	break;
       }
     }
@@ -867,7 +883,9 @@ int CyanStore::Shard::_omap_set_values(
   if (!c)
     return -ENOENT;
 
-  ObjectRef o = c->get_or_create_object(oid);
+  ObjectRef o = c->get_object(oid);
+  if (!o)
+    return -ENOENT;
   for (auto&& [key, val]: aset) {
     o->omap.insert_or_assign(std::move(key), std::move(val));
   }
@@ -887,7 +905,9 @@ int CyanStore::Shard::_omap_set_header(
   if (!c)
     return -ENOENT;
 
-  ObjectRef o = c->get_or_create_object(oid);
+  ObjectRef o = c->get_object(oid);
+  if (!o)
+    return -ENOENT;
   o->omap_header = header;
   return 0;
 }
@@ -905,7 +925,9 @@ int CyanStore::Shard::_omap_rmkeys(
   if (!c)
     return -ENOENT;
 
-  ObjectRef o = c->get_or_create_object(oid);
+  ObjectRef o = c->get_object(oid);
+  if (!o)
+    return -ENOENT;
   for (auto &i: aset) {
     o->omap.erase(i);
   }
@@ -926,7 +948,9 @@ int CyanStore::Shard::_omap_rmkeyrange(
   if (!c)
     return -ENOENT;
 
-  ObjectRef o = c->get_or_create_object(oid);
+  ObjectRef o = c->get_object(oid);
+  if (!o)
+    return -ENOENT;
   for (auto i = o->omap.lower_bound(first);
        i != o->omap.end() && i->first < last;
        o->omap.erase(i++));
