@@ -469,6 +469,11 @@ protected:
     if constexpr (std::is_same<T, std::vector<uint32_t>>()) {
       uint32_t size;
       decode(size, ti);
+      // the peer may not be authenticated yet: do not allocate more
+      // than the payload can hold
+      if (size > ti.get_remaining() / sizeof(uint32_t)) {
+        throw ceph::buffer::end_of_buffer();
+      }
       t.resize(size);
       for (uint32_t i = 0; i < size; ++i) {
         decode(t[i], ti);

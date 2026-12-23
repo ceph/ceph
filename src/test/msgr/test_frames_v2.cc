@@ -423,6 +423,25 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(round_trip_instances),
         ::testing::ValuesIn(modes)));
 
+// A vector whose element count is larger than the payload must be
+// refused before memory is allocated for it.
+TEST(ControlFrameTest, HugeVectorCount) {
+  using ceph::encode;
+  bufferlist payload;
+  encode(uint32_t(CEPH_AUTH_CEPHX), payload);  // auth method
+  encode(uint32_t(0xffffffff), payload);       // number of preferred modes
+  encode(uint32_t(CEPH_CON_MODE_SECURE), payload);
+  EXPECT_THROW(AuthRequestFrame::Decode(payload), ceph::buffer::error);
+
+  payload.clear();
+  encode(uint32_t(CEPH_AUTH_CEPHX), payload);
+  encode(std::vector<uint32_t>{CEPH_CON_MODE_SECURE, CEPH_CON_MODE_CRC},
+         payload);
+  encode(bufferlist(), payload);               // auth payload
+  auto frame = AuthRequestFrame::Decode(payload);
+  EXPECT_EQ(2u, frame.preferred_modes().size());
+}
+
 class RoundTripPerfTest : public RoundTripTestBase {};
 
 TEST_P(RoundTripPerfTest, DISABLED_Basic) {
