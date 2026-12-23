@@ -159,9 +159,16 @@ function check_clone() {
 # SIGSTOP, and killed when the others have made the change. PGs are not
 # trimmed while an OSD is down, so there is no simpler way. The PG gets
 # active without the shard before the shard comes back, so the change stays.
+#
+# The trim changes only attributes, which are on the first data shard and the
+# parity shards. The other data shards have not missed anything then, and the
+# clone must not be recovered on them.
+#
+# clone_without_its_newest_snap <dir> <position of the shard> <recovered or not>
 function clone_without_its_newest_snap() {
     local dir=$1
     local position=$2
+    local expected=$3
 
     setup_cluster $dir || return 1
     make_file $dir/clone.old 100
@@ -203,22 +210,28 @@ function clone_without_its_newest_snap() {
     start_osds $id || return 1
     ceph osd unset noout || return 1
     wait_for_clean || return 1
-    if ! grep -q 'recover_object: .*:::obj:[0-9a-f]*,' $dir/osd.$primary.log; then
-        echo "the clone was not recovered: this test says nothing"
+    if ! grep -q 'recover_object: .*:::other:head,' $dir/osd.$primary.log; then
+        echo "nothing was recovered: this test says nothing"
         return 1
     fi
+    local recovered=not
+    grep -q 'recover_object: .*:::obj:[0-9a-f]*,' $dir/osd.$primary.log && recovered=recovered
     local result=0
+    if [ $recovered != $expected ]; then
+        echo "WRONG: the clone was $recovered, expected: $expected"
+        result=1
+    fi
     check_on_every_shard $dir check_clone || result=1
     no_osd_crashed $dir || result=1
     return $result
 }
 
 function TEST_clone_without_its_newest_snap_data_shard() {
-    clone_without_its_newest_snap $1 1
+    clone_without_its_newest_snap $1 1 not
 }
 
 function TEST_clone_without_its_newest_snap_parity_shard() {
-    clone_without_its_newest_snap $1 2
+    clone_without_its_newest_snap $1 2 recovered
 }
 
 function check_created_again() {
