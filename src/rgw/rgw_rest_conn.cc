@@ -22,6 +22,31 @@ std::string make_connect_to(const std::string& host, uint16_t port,
   return host_str + ":" + port_str + ":" + addr_str + ":" + port_str;
 }
 
+using IPAddresses = std::vector<boost::asio::ip::address>;
+
+static IPAddresses resolve_blocking(const std::string& host, boost::system::error_code& ec)
+{
+  boost::asio::io_context io_ctx;
+  boost::asio::ip::tcp::resolver resolver(io_ctx);
+  IPAddresses addrs;
+  for (const auto& entry : resolver.resolve(host, "", ec)) {
+    addrs.push_back(entry.endpoint().address());
+  }
+  return addrs;
+}
+
+static void store_resolved_ips(CephContext *cct, ResolvedEndpoint& res_ep,
+                               const IPAddresses& addrs)
+{
+  res_ep.resolved_ips.reserve(addrs.size());
+  for (const auto& addr : addrs) {
+    res_ep.resolved_ips.emplace_back(make_connect_to(res_ep.host, res_ep.port, addr));
+    ldout(cct, 2) << "endpoint_url=" << res_ep.url << " resolved to ip=" << addr << dendl;
+  }
+  ldout(cct, 2) << "endpoint=" << res_ep.url << " resolved to "
+                << res_ep.resolved_ips.size() << " IP addresses" << dendl;
+}
+
 void RGWRESTConn::resolve_endpoints() {
   // TODO: resolve endpoints concurrently using async_resolve on a shared io_context.
   //       In practice zones have a single endpoint or at most a handful of individual
@@ -67,19 +92,10 @@ void RGWRESTConn::resolve_endpoints() {
     }
 
     // resolve all IP addresses for the host
-    boost::asio::io_context io_ctx;
-    boost::asio::ip::tcp::resolver resolver(io_ctx);
     boost::system::error_code ec;
-    auto results = resolver.resolve(res_ep.host, "", ec);
-    if (!ec && !results.empty()) {
-      res_ep.resolved_ips.reserve(results.size());
-      for (const auto& entry : results) {
-        const auto addr = entry.endpoint().address();
-        res_ep.resolved_ips.emplace_back(make_connect_to(res_ep.host, res_ep.port, addr));
-        ldout(cct, 2) << "endpoint_url=" << ep_url << " resolved to ip=" << addr << dendl;
-      }
-      ldout(cct, 2) << "endpoint=" << ep_url << " resolved to "
-                << res_ep.resolved_ips.size() << " IP addresses" << dendl;
+    auto addrs = resolve_blocking(res_ep.host, ec);
+    if (!ec && !addrs.empty()) {
+      store_resolved_ips(cct, res_ep, addrs);
     } else {
       ldout(cct, 0) << "WARNING: RGWRESTConn no IP addresses found for endpoint=" << ep_url
                     << (ec ? " err=" + ec.message() : "") << dendl;
