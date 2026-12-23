@@ -52,9 +52,9 @@ RULE
     ceph osd setcrushmap -i $dir/crush.new || return 1
 }
 
-# Two OSDs and a pool with two PGs. Sets ACTING: shard n is on osd.${ACTING[n]}.
-# It is the same for both PGs, as pgp_num is 1. Shards 0 and 1 have the data and
-# the others the parity.
+# Two OSDs and a pool with one PG. Sets ACTING: shard n is on osd.${ACTING[n]}.
+# A second PG would have its shards the other way round. Shards 0 and 1 have the
+# data and the others the parity.
 function setup_cluster() {
     local dir=$1
 
@@ -72,7 +72,7 @@ function setup_cluster() {
     ceph osd erasure-code-profile set ecprofile \
         plugin=isa technique=reed_sol_van stripe_unit=16K $EC_PROFILE \
         crush-failure-domain=osd || return 1
-    create_pool $POOL 2 1 erasure ecprofile shared || return 1
+    create_pool $POOL 1 1 erasure ecprofile shared || return 1
     ceph osd pool set $POOL allow_ec_overwrites true || return 1
     ceph osd pool set $POOL min_size 2 || return 1
     wait_for_clean || return 1
@@ -195,7 +195,7 @@ function TEST_shared_osd_bluestore() {
     shared_osd_test $1
 }
 
-# The PGs are on two reactors, and so may be the two shards of a PG.
+# The two shards that an OSD has of the PG can be on different reactors.
 function TEST_shared_osd_bluestore_two_reactors() {
     local REACTORS=2
     shared_osd_test $1
