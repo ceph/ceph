@@ -132,6 +132,17 @@ target_link_libraries(
   unittest-seastar-errorator-abort
   crimson::gtest)
 
+add_executable(unittest-crimson-cyan-store
+  test_cyan_store.cc)
+target_link_libraries(
+  unittest-crimson-cyan-store
+  crimson-cyanstore
+  crimson-os
+  crimson-common
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-cyan-store
+  --memory 256M --smp 1)
+
 add_executable(unittest-crimson-send-in-order
   test_send_in_order.cc)
 target_link_libraries(
