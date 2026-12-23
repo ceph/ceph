@@ -267,6 +267,8 @@ enum class AttrWriteMode {
 /* the listing-cache fill's threads (fill_pool.h), and what one makes of a
  * directory entry */
 class FillPool;
+struct DirectWalk;
+struct DirectName;
 struct FillBuilt;
 
 class FSEnt {
@@ -623,6 +625,29 @@ public:
   void fill_build(const DoutPrefixProvider* dpp, const std::string& name,
 		  uint32_t flags, const ACLOwner& bucket_owner,
 		  const std::string& path_prefix, bool stat, FillBuilt& out);
+
+  /* A listing answered from the tree, while the cache is being filled:
+   * this directory's rows from `w.pos` on, in the order of the cache's
+   * keys.  1 where the listing wants no more, 0 at the end of the
+   * directory, or -errno. */
+  int list_direct(const DoutPrefixProvider* dpp, optional_yield y,
+		  DirectWalk& w, uint32_t flags, const ACLOwner& bucket_owner,
+		  const std::string& path_prefix);
+  /* The rows of these names of this directory, each with its versions:
+   * what of them a page may take, `w` telling where that ends.  Returns
+   * as list_direct(). */
+  int list_direct_versions(const DoutPrefixProvider* dpp, optional_yield y,
+			   DirectWalk& w, uint32_t flags,
+			   const ACLOwner& bucket_owner,
+			   const std::string& path_prefix,
+			   const file::listing::DirNames& names,
+			   std::vector<DirectName>& chunk);
+  /* the row of `entry` in this directory's .versions/, open at `vfd`;
+   * false where it is gone.  Safe on any thread. */
+  bool version_row(const DoutPrefixProvider* dpp, optional_yield y, int vfd,
+		   const std::string& entry, size_t leaf_len,
+		   const ACLOwner& bucket_owner,
+		   const std::string& path_prefix, rgw_bucket_dir_entry& bde);
 
   int get_ent(const DoutPrefixProvider *dpp, optional_yield y, const std::string& name, const std::string& version, std::unique_ptr<FSEnt>& ent);
 
