@@ -403,6 +403,30 @@ int execute_add(const po::variables_map &vm,
   r = rbd.group_image_add(cg_io_ctx, group_name.c_str(),
 			  image_io_ctx, image_name.c_str());
   if (r < 0) {
+    if (r == -EEXIST) {
+      std::cerr << "rbd: cannot add image " << image_pool_name << "/"
+                << (image_namespace_name.empty() ? "" :
+                    image_namespace_name + "/")
+                << image_name << " to group " << group_pool_name << "/"
+                << (group_namespace_name.empty() ? "" :
+                    group_namespace_name + "/")
+                << group_name << ": image already belongs to another group";
+      librbd::Image image;
+      librbd::group_info_t group_info;
+      std::string owner_pool;
+      if (rbd.open_read_only(image_io_ctx, image, image_name.c_str(),
+                             nullptr) == 0 &&
+          image.get_group(&group_info, sizeof(group_info)) == 0 &&
+          group_info.pool != RBD_GROUP_INVALID_POOL &&
+          rados.pool_reverse_lookup(group_info.pool, &owner_pool) == 0) {
+        std::cerr << " '" << owner_pool << "/"
+                  << (image_namespace_name.empty() ? "" :
+                      image_namespace_name + "/")
+                  << group_info.name << "'";
+      }
+      std::cerr << std::endl;
+      return r;
+    }
     std::cerr << "rbd: add image error: " << cpp_strerror(r) << std::endl;
     return r;
   }
@@ -476,6 +500,18 @@ int execute_remove_image(const po::variables_map &vm,
                                      image_io_ctx, image_id.c_str());
   }
   if (r < 0) {
+    if (r == -ENOLINK) {
+      std::cerr << "rbd: cannot remove image " << image_pool_name << "/"
+                << (image_namespace_name.empty() ? "" :
+                    image_namespace_name + "/")
+                << (image_id.empty() ? image_name : image_id)
+                << " from group " << group_pool_name << "/"
+                << (group_namespace_name.empty() ? "" :
+                    group_namespace_name + "/")
+                << group_name << ": image is not a member of the group"
+                << std::endl;
+      return r;
+    }
     std::cerr << "rbd: remove image error: " << cpp_strerror(r) << std::endl;
     return r;
   }

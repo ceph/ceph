@@ -222,6 +222,26 @@ void GroupEnableRequest<I>::handle_list_group_snapshots(int r) {
 
 template <typename I>
 int GroupEnableRequest<I>::validate_snapshot_dependencies() {
+  // Look up names for the error message, use IDs if names are unavailable.
+  auto object_name = [this](int64_t pool_id, const std::string& id,
+                            bool group) {
+    librados::IoCtx ioctx;
+    std::string name;
+    if (util::create_ioctx(m_group_ioctx, "dependency", pool_id, {},
+                          &ioctx) < 0) {
+      return std::string("pool-id=") + std::to_string(pool_id) +
+             (group ? "/group-id=" : "/image-id=") + id;
+    }
+    if (cls_client::dir_get_name(&ioctx,
+                                group ? RBD_GROUP_DIRECTORY : RBD_DIRECTORY,
+                                id, &name) < 0) {
+      name = (group ? "group-id=" : "image-id=") + id;
+    }
+    auto ns = ioctx.get_namespace();
+    return ioctx.get_pool_name() + "/" + (ns.empty() ? "" : ns + "/") +
+           name;
+  };
+
   // A member can retain user snapshots from a group it has left. This group
   // cannot mirror the other group's snapshot metadata.
   std::set<std::pair<int64_t, std::string>> current_images;
@@ -234,11 +254,25 @@ int GroupEnableRequest<I>::validate_snapshot_dependencies() {
       if (group_ns != nullptr &&
           (group_ns->group_pool != m_group_ioctx.get_id() ||
            group_ns->group_id != m_group_id)) {
+        std::string snap_name = "snap-id=" + std::to_string(snap_id);
+        librados::IoCtx group_ioctx;
+        cls::rbd::GroupSnapshot group_snap;
+        if (util::create_ioctx(m_group_ioctx, "group", group_ns->group_pool,
+                              {}, &group_ioctx) == 0 &&
+            cls_client::group_snap_get_by_id(
+              &group_ioctx, util::group_header_name(group_ns->group_id),
+              group_ns->group_snapshot_id, &group_snap) == 0) {
+          snap_name = group_snap.name;
+        }
         lderr(m_cct) << "cannot enable mirror group: image '"
-                     << image_ctx->id << "' has user group snapshot snap-id="
-                     << snap_id << " belonging to another group '"
-                     << group_ns->group_id << "' in pool "
-                     << group_ns->group_pool << dendl;
+                     << object_name(image_ctx->md_ctx.get_id(), image_ctx->id,
+                                    false)
+                     << "' has user group snapshot '" << snap_name
+                     << "' belonging to another group '"
+                     << object_name(group_ns->group_pool, group_ns->group_id,
+                                    true)
+                     << "', remove the group snapshot before enabling "
+                     << "mirroring" << dendl;
         return -EINVAL;
       }
     }
@@ -252,7 +286,9 @@ int GroupEnableRequest<I>::validate_snapshot_dependencies() {
 
       lderr(m_cct) << "cannot enable mirror group: existing snapshot '"
                    << group_snap.name << "' references image '"
-                   << image_snap.image_id << "' outside the group" << dendl;
+                   << object_name(image_snap.pool, image_snap.image_id, false)
+                   << "' outside the group, remove the group snapshot "
+                   << "before enabling mirroring" << dendl;
       return -EINVAL;
     }
   }
