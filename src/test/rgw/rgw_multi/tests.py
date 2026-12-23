@@ -3,6 +3,10 @@ import random
 import re
 import string
 import time
+import hashlib
+import hmac
+import http.client
+import urllib.parse
 import logging
 import errno
 import contextlib
@@ -4386,6 +4390,171 @@ def test_sync_flow_symmetrical_zonegroup_all_rgw_down():
         test_sync_flow_symmetrical_zonegroup_all()
     finally:
         start_2nd_rgw(zonegroup)
+
+def send_signed(zone_conn, method, target, body=b'', content_type=None,
+                payload_hash_header=True):
+    """ send a request signed with AWS SigV4 whose request line carries the
+    request target exactly as given, and return the response's status and
+    body. the body's hash is signed, and sent as x-amz-content-sha256 if
+    payload_hash_header is set """
+    gateway = zone_conn.zone.gateways[0]
+    creds = zone_conn.credentials
+    region = zone_conn.zone.zonegroup.name
+    path, _, query = target.partition('?')
+    now = time.gmtime()
+    amz_date = time.strftime('%Y%m%dT%H%M%SZ', now)
+    day = time.strftime('%Y%m%d', now)
+    payload_hash = hashlib.sha256(body).hexdigest()
+    headers = {'host': f'{gateway.host}:{gateway.port}', 'x-amz-date': amz_date}
+    if payload_hash_header:
+        headers['x-amz-content-sha256'] = payload_hash
+    if content_type:
+        headers['content-type'] = content_type
+    signed_headers = ';'.join(sorted(headers))
+    quote = lambda v: urllib.parse.quote(urllib.parse.unquote(v), safe='-_.~')
+    params = sorted((quote(k), quote(v)) for k, _, v in
+                    (p.partition('=') for p in query.split('&') if p))
+    canonical_uri = urllib.parse.quote(urllib.parse.unquote(path), safe='/-_.~') or '/'
+    canonical_request = '\n'.join([
+        method, canonical_uri, '&'.join(f'{k}={v}' for k, v in params),
+        ''.join(f'{k}:{headers[k]}\n' for k in sorted(headers)),
+        signed_headers, payload_hash])
+    scope = f'{day}/{region}/s3/aws4_request'
+    string_to_sign = '\n'.join([
+        'AWS4-HMAC-SHA256', amz_date, scope,
+        hashlib.sha256(canonical_request.encode()).hexdigest()])
+    key = ('AWS4' + creds.secret).encode()
+    for part in (day, region, 's3', 'aws4_request'):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    signature = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+
+    c = http.client.HTTPConnection(gateway.host, gateway.port, timeout=60)
+    try:
+        c.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
+        for k, v in headers.items():
+            c.putheader(k, v)
+        c.putheader('Authorization', 'AWS4-HMAC-SHA256 '
+                    f'Credential={creds.access_key}/{scope}, '
+                    f'SignedHeaders={signed_headers}, Signature={signature}')
+        c.putheader('Content-Length', str(len(body)))
+        c.endheaders(body)
+        r = c.getresponse()
+        return r.status, r.read().decode()
+    finally:
+        c.close()
+
+def post_topic_action(zone_conn, params, payload_hash_header=True):
+    """ send a topic action with its parameters in a form body """
+    return send_signed(zone_conn, 'POST', '/', urllib.parse.urlencode(params).encode(),
+                       'application/x-www-form-urlencoded; charset=utf-8',
+                       payload_hash_header)
+
+def get_secondary_and_master_conns():
+    """ a non-account user's connections to a zone that is not the metadata
+    master and to the master """
+    zonegroup = realm.master_zonegroup()
+    zonegroup_meta_checkpoint(zonegroup)
+    master = realm.meta_master_zone()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+    secondaries = [c for c in zonegroup_conns.non_account_rw_zones
+                   if c.zone.name != master.name]
+    if not secondaries:
+        raise SkipTest('needs a zone that is not the metadata master')
+    master_conn = [c for c in zonegroup_conns.non_account_zones
+                   if c.zone.name == master.name][0]
+    return zonegroup, secondaries[0], master_conn
+
+def test_request_target_without_leading_slash():
+    """ a zone that is not the metadata master answers 400 to a topic request
+    whose target does not begin with '/', and forwards nothing """
+    zonegroup, secondary, master_conn = get_secondary_and_master_conns()
+    name = gen_topic_name()
+    query = urllib.parse.urlencode({'Action': 'CreateTopic', 'Name': name})
+    status, _ = send_signed(secondary, 'POST', 'xtopic?' + query)
+    assert_equal(status, 400)
+
+    zonegroup_meta_checkpoint(zonegroup)
+    status, body = post_topic_action(master_conn, {'Action': 'ListTopics'})
+    assert_equal(status, 200, body)
+    assert_false(name in body)
+
+def test_topic_requests_with_a_form_body():
+    """ CreateTopic, SetTopicAttributes and DeleteTopic sent with a form body
+    to a zone that is not the metadata master take effect on the master """
+    zonegroup, secondary, master_conn = get_secondary_and_master_conns()
+    for payload_hash_header in (True, False):
+        name = gen_topic_name()
+        endpoint = 'http://localhost:1/' + name
+        status, body = post_topic_action(secondary, {
+            'Action': 'CreateTopic', 'Name': name,
+            'Attributes.entry.1.key': 'push-endpoint',
+            'Attributes.entry.1.value': endpoint}, payload_hash_header)
+        assert_equal(status, 200, body)
+        arn = re.search('<TopicArn>(.*?)</TopicArn>', body).group(1)
+        get = {'Action': 'GetTopicAttributes', 'TopicArn': arn}
+        status, body = post_topic_action(master_conn, get)
+        assert_equal(status, 200, body)
+        assert_true(endpoint in body)
+
+        opaque = 'opaque-' + name
+        status, body = post_topic_action(secondary, {
+            'Action': 'SetTopicAttributes', 'TopicArn': arn,
+            'AttributeName': 'OpaqueData', 'AttributeValue': opaque},
+            payload_hash_header)
+        assert_equal(status, 200, body)
+        status, body = post_topic_action(master_conn, get)
+        assert_equal(status, 200, body)
+        assert_true(opaque in body)
+
+        status, body = post_topic_action(secondary, {
+            'Action': 'DeleteTopic', 'TopicArn': arn}, payload_hash_header)
+        assert_equal(status, 200, body)
+        status, body = post_topic_action(master_conn, get)
+        assert_equal(status, 404, body)
+
+def test_topic_requests_with_a_system_parameter():
+    """ a system parameter in the query or the form body of a topic request
+    sent to a zone that is not the metadata master does not reach the master """
+    zonegroup, secondary, master_conn = get_secondary_and_master_conns()
+    for in_query in (False, True):
+        name = gen_topic_name()
+        params = {'Action': 'CreateTopic', 'Name': name,
+                  'Attributes.entry.1.key': 'push-endpoint',
+                  'Attributes.entry.1.value': 'http://localhost:1/' + name}
+        system_param = urllib.parse.urlencode({'rgwx-test-param': name})
+        target = '/?' + system_param if in_query else '/'
+        body = urllib.parse.urlencode(params) + ('' if in_query else '&' + system_param)
+        status, body = send_signed(secondary, 'POST', target, body.encode(),
+                                   'application/x-www-form-urlencoded; charset=utf-8')
+        assert_equal(status, 200, body)
+        arn = re.search('<TopicArn>(.*?)</TopicArn>', body).group(1)
+        try:
+            status, body = post_topic_action(master_conn, {
+                'Action': 'GetTopicAttributes', 'TopicArn': arn})
+            assert_equal(status, 200, body)
+            assert_false('rgwx-test-param' in body)
+        finally:
+            post_topic_action(secondary, {'Action': 'DeleteTopic', 'TopicArn': arn})
+
+def test_bucket_request_with_an_escape_in_its_path():
+    """ a bucket request whose path carries an escaped character, sent to a
+    zone that is not the metadata master, takes effect on that bucket on the
+    master """
+    zonegroup, secondary, master_conn = get_secondary_and_master_conns()
+    name = gen_bucket_name()
+    status, body = send_signed(secondary, 'PUT', '/' + name)
+    assert_equal(status, 200, body)
+    try:
+        escaped = name[:-1] + '%%%02X' % ord(name[-1])
+        versioning = (b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                      b'<Status>Enabled</Status></VersioningConfiguration>')
+        status, body = send_signed(secondary, 'PUT', f'/{escaped}?versioning', versioning)
+        assert_equal(status, 200, body)
+        status, body = send_signed(master_conn, 'GET', f'/{name}?versioning')
+        assert_equal(status, 200, body)
+        assert_true('<Status>Enabled</Status>' in body)
+    finally:
+        send_signed(secondary, 'DELETE', '/' + name)
 
 def test_topic_notification_sync():
     zonegroup = realm.master_zonegroup()
