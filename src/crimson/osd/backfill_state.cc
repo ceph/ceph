@@ -858,14 +858,6 @@ void BackfillState::enqueue_standalone_push(
   backfill_machine.backfill_listener.enqueue_push(obj, v, peers);
 }
 
-void BackfillState::enqueue_standalone_delete(
-  const hobject_t &obj,
-  const eversion_t &v,
-  const std::vector<pg_shard_t> &peers)
-{
-  backfill_machine.backfill_listener.send_recovery_deletes(obj, peers);
-}
-
 std::ostream &operator<<(std::ostream &out, const BackfillState::PGFacade &pg) {
   return pg.print(out);
 }

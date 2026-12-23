@@ -248,12 +248,6 @@ RecoveryBackend::recover_deleted_by_client(
 {
   LOG_PREFIX(RecoveryBackend::recover_deleted_by_client);
   DEBUGDPP("{}, {}", pg, soid, need);
-  // On a replicated pool the client request that deleted the object has sent
-  // a MOSDPGRecoveryDelete to the peers if the recovery was queued by then.
-  if (auto& waiter = get_recovering(soid); waiter.has_pushes()) {
-    co_await interruptor::make_interruptible(waiter.wait_for_all_pushes());
-  }
-  // and the peers that still miss it
   co_await push_delete(soid, need);
   object_stat_sum_t stat_diff;
   stat_diff.num_objects_recovered = 1;
