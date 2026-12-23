@@ -107,7 +107,7 @@
     "angular-eslint": "21.4.0",
     "axe-core": "4.4.3",
     "cypress": "15.21.2",
-    "cypress-axe": "1.6.0",
+    "cypress-axe": "1.7.0",
     "cypress-iframe": "1.0.1",
     "cypress-multi-reporters": "1.5.0",
     "eslint": "10.11.0",
