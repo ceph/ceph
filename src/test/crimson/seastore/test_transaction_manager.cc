@@ -2603,6 +2603,52 @@ TEST_P(tm_single_device_test_t, rewrite_and_split_extent)
   });
 }
 
+// The cleaner may still find the backref of an extent after a clone has taken
+// its laddr
+TEST_P(tm_single_device_test_t, reclaim_extent_replaced_by_clone)
+{
+  if (epm->get_main_backend_type() != backend_type_t::SEGMENTED) {
+    GTEST_SKIP() << "only segments are reclaimed";
+  }
+  run_async([this] {
+    constexpr extent_len_t SIZE = 16 << 10;
+    auto src = get_laddr_hint(0).with_local_clone_id(10);
+    auto dst = get_laddr_hint(0).with_local_clone_id(20);
+    disable_max_extent_size();
+    {
+      auto t = create_transaction();
+      alloc_extent(t, src, SIZE);
+      alloc_extent(t, dst, SIZE);
+      submit_transaction(std::move(t));
+    }
+    auto old_paddr = P_ADDR_NULL;
+    {
+      auto t = create_transaction();
+      old_paddr = get_mapping_paddr(t, dst);
+      remove(t, dst);
+      auto src_pin = get_pin(t, src);
+      auto pos = get_end(t);
+      clone_pin(t, std::move(pos), std::move(src_pin), dst);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = tm->create_transaction(
+	Transaction::src_t::CLEANER_MAIN,
+	"test_reclaim_replaced_extent",
+	CACHE_HINT_NOCACHE);
+      auto extents = with_trans_intr(*t, [&](auto& trans) {
+	return tm->get_extents_if_live(
+	  trans, extent_types_t::TEST_BLOCK, old_paddr, dst, SIZE);
+      }).unsafe_get();
+      EXPECT_TRUE(extents.empty());
+    }
+    check();
+    replay();
+    check();
+    enable_max_extent_size();
+  });
+}
+
 TEST_P(tm_single_device_test_t, random_writes_concurrent)
 {
   test_random_writes_concurrent();

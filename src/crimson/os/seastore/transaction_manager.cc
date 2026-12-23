@@ -1557,13 +1557,13 @@ TransactionManager::promote_extents_from_disk(
         crimson::ct_error::pass_further_all{}
       );
     if (!cursor || cursor->is_end() ||
+        !cursor->is_direct() ||
         !cursor->get_paddr().is_absolute() ||
         !cache->is_on_cold_tier(cursor->get_paddr())) {
       // the mapping has been modified and the extent is
       // either removed or already on the hot tier, skip it.
       co_return seastar::stop_iteration::no;
     }
-    assert(cursor->is_direct());
     assert(!cursor->has_shadow_paddr());
     auto extent = co_await read_cursor_by_type(t, std::move(cursor), type);
     if (extent->is_stable_dirty()) {
@@ -1774,7 +1774,12 @@ TransactionManager::get_extents_if_live(
     );
     auto paddr_seg_id = paddr.as_seg_paddr().get_segment_id();
     for (auto &pin : pin_list) {
-      ceph_assert(pin->is_direct());
+      if (!pin->is_direct()) {
+	// A clone took the place of the extent, e.g. to undo a write. Its
+	// data is an extent of another laddr, with a backref of its own.
+	DEBUGT("got indirect pin, skipping -- {}", t, *pin);
+	continue;
+      }
       DEBUGT("got pin, try read in parallel ... -- {}", t, *pin);
       auto pin_paddr = pin->get_paddr();
       if (!pin_paddr.is_absolute_segmented()) {
