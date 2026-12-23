@@ -404,7 +404,9 @@ ExtentPlacementManager::get_device_stats(
   writer_stats_t cold_stats = {};
   std::vector<writer_stats_t> cold_writer_stats;
   bool has_cold_tier = background_process.has_cold_tier();
-  if (has_cold_tier) {
+  auto cold_backend_type = has_cold_tier
+    ? background_process.get_cold_tier_backend_type() : backend_type_t::NONE;
+  if (cold_backend_type == backend_type_t::SEGMENTED) {
     // 0. coldmdat
     cold_writer_stats.emplace_back();
     for (rewrite_gen_t gen = hot_tier_generations;
@@ -424,6 +426,12 @@ ExtentPlacementManager::get_device_stats(
       ceph_assert(writer->get_type() == backend_type_t::SEGMENTED);
       cold_writer_stats.back().add(writer->get_stats());
     }
+    cold_stats.add(cold_writer_stats.back());
+  } else if (has_cold_tier) { // RBM
+    ceph_assert(cold_backend_type == backend_type_t::RANDOM_BLOCK);
+    // the same as for the main tier, all the generations share a single writer
+    cold_writer_stats.emplace_back(
+        get_writer(METADATA, hot_tier_generations)->get_stats());
     cold_stats.add(cold_writer_stats.back());
   }
 
@@ -446,11 +454,15 @@ ExtentPlacementManager::get_device_stats(
     }
     if (has_cold_tier) {
       report_writer_stats("tier-cold", cold_stats);
-      report_writer_stats("  coldmdat", cold_writer_stats[0]);
-      report_writer_stats("  colddata", cold_writer_stats[1]);
+      if (cold_backend_type == backend_type_t::SEGMENTED) {
+        report_writer_stats("  coldmdat", cold_writer_stats[0]);
+        report_writer_stats("  colddata", cold_writer_stats[1]);
+      } else { // RBM
+        report_writer_stats("  coldool", cold_writer_stats[0]);
+      }
     }
 
-    auto report_by_src = [seconds, has_cold_tier, &oss,
+    auto report_by_src = [seconds, cold_backend_type, &oss,
                           main_backend_type = get_main_backend_type(),
                           &journal_stats,
                           &main_writer_stats,
@@ -488,9 +500,11 @@ ExtentPlacementManager::get_device_stats(
       } else { // RBM
         report_tw_stats("ool", main_writer_stats[0]);
       }
-      if (has_cold_tier) {
+      if (cold_backend_type == backend_type_t::SEGMENTED) {
         report_tw_stats("coldmdat", cold_writer_stats[0]);
         report_tw_stats("colddata", cold_writer_stats[1]);
+      } else if (cold_backend_type == backend_type_t::RANDOM_BLOCK) {
+        report_tw_stats("coldool", cold_writer_stats[0]);
       }
     };
     for (uint8_t _src=0; _src<TRANSACTION_TYPE_MAX; ++_src) {

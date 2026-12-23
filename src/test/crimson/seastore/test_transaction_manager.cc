@@ -2077,6 +2077,11 @@ TEST_P(tm_single_device_test_t, device_stats)
   test_device_stats();
 }
 
+TEST_P(tm_multi_tier_device_test_t, device_stats)
+{
+  test_device_stats();
+}
+
 TEST_P(tm_single_device_test_t, basic)
 {
   constexpr size_t SIZE = 4096;
@@ -2535,6 +2540,9 @@ TEST_P(tm_multi_device_test_t, random_writes_concurrent)
 
 TEST_P(tm_multi_tier_device_test_t, evict)
 {
+  if (epm->get_main_backend_type() != backend_type_t::SEGMENTED) {
+    GTEST_SKIP() << "the sizes are made for segments";
+  }
   test_evict();
 }
 
@@ -2648,7 +2656,8 @@ INSTANTIATE_TEST_SUITE_P(
   tm_multi_tier_device_test_t,
   ::testing::Combine(
     ::testing::Values (
-      "segmented"
+      "segmented",
+      "circularbounded"
     ),
     ::testing::Values(
       integrity_check_t::NONFULL_CHECK)
