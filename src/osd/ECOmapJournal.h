@@ -199,10 +199,11 @@ public:
     : update_map(std::move(std::get<0>(updates))),
       removed_ranges(std::move(std::get<1>(updates))),
       f(std::move(f)) {
-    journal_it = update_map.begin();
-    if (!start_from.seek_position.empty()) {
-      journal_it = update_map.lower_bound(start_from.seek_position);
-    }
+    // as the store does: UPPER_BOUND skips seek_position itself
+    journal_it =
+      start_from.seek_type == ObjectStore::omap_iter_seek_t::UPPER_BOUND ?
+      update_map.upper_bound(start_from.seek_position) :
+      update_map.lower_bound(start_from.seek_position);
   }
 
   // Updates in update_map take priority over removed_ranges
