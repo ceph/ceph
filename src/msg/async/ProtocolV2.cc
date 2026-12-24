@@ -98,7 +98,7 @@ ProtocolV2::ProtocolV2(AsyncConnection *connection)
     : Protocol(2, connection),
       state(NONE),
       peer_supported_features(0),
-      kex_conf(messenger->get_msgr2_kex_config()),
+      kex_conf(messenger->get_msgr2_kex_config(false)),
       client_cookie(0),
       server_cookie(0),
       global_seq(0),
@@ -119,7 +119,7 @@ ProtocolV2::ProtocolV2(AsyncConnection *connection)
 
 #undef dout_prefix
 #define dout_prefix *_dout << "Msgr2KexConfig "
-Msgr2KexConfig::Msgr2KexConfig(CephContext* cct) {
+Msgr2KexConfig::Msgr2KexConfig(CephContext* cct, bool to_mon) {
   using ceph::crypto::onwire::KeyExchange;
   key_update_bytes = cct->_conf.get_val<Option::size_t>("ms_key_update_bytes");
   key_update_interval = std::chrono::duration_cast<
@@ -132,6 +132,15 @@ Msgr2KexConfig::Msgr2KexConfig(CephContext* cct) {
     pfs_mode = pfs_mode_t::PREFER;
   } else {
     pfs_mode = pfs_mode_t::OFF;
+    if (to_mon) {
+      // the monitor decides, so offer it whatever this OpenSSL has
+      pfs_mode = pfs_mode_t::PREFER;
+      pfs_groups = KeyExchange::get_supported_groups();
+      if (pfs_groups.empty()) {
+        pfs_mode = pfs_mode_t::OFF;
+      }
+      return;
+    }
   }
   if (pfs_mode != pfs_mode_t::OFF) {
     for (const auto& name :
@@ -167,7 +176,7 @@ Msgr2KexConfig::Msgr2KexConfig(CephContext* cct) {
 
 uint64_t ProtocolV2::get_supported_features() const {
   uint64_t features = CEPH_MSGR2_SUPPORTED_FEATURES;
-  if (kex_conf->pfs_mode == Msgr2KexConfig::pfs_mode_t::OFF) {
+  if (!key_exchange_enabled) {
     features &= ~CEPH_MSGR2_FEATURE_KEY_SHARE;
   }
   return features;
@@ -219,7 +228,7 @@ bool ProtocolV2::maybe_update_tx_key(uint64_t len) {
 }
 
 bool ProtocolV2::is_key_share_negotiated() const {
-  return kex_conf->pfs_mode != Msgr2KexConfig::pfs_mode_t::OFF &&
+  return key_exchange_enabled &&
     HAVE_MSGR2_FEATURE(peer_supported_features, KEY_SHARE);
 }
 
@@ -1145,7 +1154,11 @@ CtPtr ProtocolV2::_banner_exchange(CtRef callback) {
 
   // the options may have changed since the last attempt; this one uses
   // the same values to the end
-  kex_conf = messenger->get_msgr2_kex_config();
+  const bool to_mon = state == BANNER_CONNECTING &&
+    connection->get_peer_type() == CEPH_ENTITY_TYPE_MON;
+  kex_conf = messenger->get_msgr2_kex_config(to_mon);
+  key_exchange_enabled =
+    kex_conf->pfs_mode != Msgr2KexConfig::pfs_mode_t::OFF;
   key_exchange.reset();
   offered_key_exchanges.clear();
   peer_key_share.clear();

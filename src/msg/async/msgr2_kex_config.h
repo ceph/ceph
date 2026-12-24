@@ -24,7 +24,10 @@ struct Msgr2KexConfig {
   uint64_t key_update_bytes = 0;
   ceph::coarse_mono_clock::duration key_update_interval{};
 
-  explicit Msgr2KexConfig(CephContext* cct);
+  // to_mon: for the connections that we open to monitors.  Our ms_pfs may
+  // be out of date there, since its current value comes from the monitors:
+  // if it is off, do the key exchange with a monitor that wants it.
+  Msgr2KexConfig(CephContext* cct, bool to_mon);
 
   static std::vector<std::string> get_tracked_keys() {
     return {"ms_pfs", "ms_pfs_groups",
