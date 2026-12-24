@@ -6424,6 +6424,78 @@ EOF
     ceph osd pool rm $poolname $poolname --yes-i-really-really-mean-it
 }
 
+# Create an object having one snapshot, then corrupt its snapset on the Primary.
+# The original data is kept in $dir/ORIG_SNAP and $dir/ORIG_HEAD.
+function create_with_corrupt_snapset() {
+    local dir=$1
+    local poolname=$2
+    local objname=$3
+
+    run_mon $dir a --osd_pool_default_size=3 || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    for osd in $(seq 0 2) ; do
+        run_osd $dir $osd || return 1
+    done
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    echo "before the snapshot" > $dir/ORIG_SNAP
+    echo "after the snapshot" > $dir/ORIG_HEAD
+    rados --pool $poolname put $objname $dir/ORIG_SNAP || return 1
+    rados --pool $poolname mksnap snap1 || return 1
+    rados --pool $poolname put $objname $dir/ORIG_HEAD || return 1
+
+    local primary=$(get_primary $poolname $objname)
+    echo -n garbage > $dir/bad_snapset
+    objectstore_tool $dir $primary --head $objname set-attr snapset $dir/bad_snapset || return 1
+    test "$(get_primary $poolname $objname)" = "$primary" || return 1
+}
+
+# A client read fails, as the Primary cannot decode the snapset. Nothing that
+# affects the repair should be left behind by that read.
+# See https://tracker.ceph.com/issues/85638
+function TEST_repair_corrupt_snapset_after_read() {
+    local dir=$1
+    local poolname=csr_pool
+    local objname=ROBJ1
+
+    create_with_corrupt_snapset $dir $poolname $objname || return 1
+    local pg=$(get_pg $poolname $objname)
+
+    ! rados --pool $poolname get $objname $dir/COPY || return 1
+
+    pg_deep_scrub $pg || return 1
+    rados list-inconsistent-obj $pg > $dir/json || return 1
+    test "$(jq -c '[.inconsistents[] | [.object.name, .object.snap, .union_shard_errors]]' $dir/json)" = \
+        "[[\"$objname\",\"head\",[\"snapset_corrupted\"]]]" || return 1
+
+    repair $pg || return 1
+    wait_for_clean || return 1
+
+    rados --pool $poolname get $objname $dir/COPY || return 1
+    diff $dir/ORIG_HEAD $dir/COPY || return 1
+    rados --pool $poolname --snap snap1 get $objname $dir/COPY || return 1
+    diff $dir/ORIG_SNAP $dir/COPY || return 1
+
+    pg_deep_scrub $pg || return 1
+    test "$(rados list-inconsistent-obj $pg | jq '.inconsistents | length')" = "0" || return 1
+}
+
+# With no usable snapset, all attempts to read the snapshot should fail. The
+# second one used to return the data of the head object.
+# See https://tracker.ceph.com/issues/85638
+function TEST_read_snap_with_corrupt_snapset() {
+    local dir=$1
+    local poolname=csr_pool
+    local objname=ROBJ1
+
+    create_with_corrupt_snapset $dir $poolname $objname || return 1
+
+    for i in $(seq 1 3) ; do
+        ! rados --pool $poolname --snap snap1 get $objname $dir/COPY || return 1
+    done
+}
+
 function TEST_request_scrub_priority() {
     local dir=$1
     local poolname=psr_pool
