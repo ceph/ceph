@@ -294,13 +294,21 @@ protected:
  * ScrubSnapMapperRepair
  *
  * Background operation that validates and repairs a single clone's snap mapper
- * entry.  Spawned by PGScrubber::scan_snaps() for each clone found in the
- * scrub map.  All blocking KV reads and writes happen inside interruptor::async
+ * entry.  Spawned on the primary by PGScrubber::scan_snaps() for each clone
+ * found in the scrub map.  The scrubber is notified when the operation is
+ * done (PGScrubber::on_digest_update_complete()), as the chunk is not
+ * complete before that.
+ *
+ * A replica performs the same check as part of its chunk scan, calling
+ * check_and_repair() directly (see ScrubScan::run()).
+ *
+ * All blocking KV reads and writes happen inside interruptor::async
  * so they never run on the Seastar reactor thread.
  */
 class ScrubSnapMapperRepair : public ScrubAsyncOpT<ScrubSnapMapperRepair> {
   hobject_t hoid;
   std::set<snapid_t> expected_snaps;  ///< canonical snaps from snapset SS_ATTR
+  uint64_t generation;  ///< identifies the chunk to the scrubber
 
 public:
   static constexpr OperationTypeCode type =
@@ -309,8 +317,20 @@ public:
   ScrubSnapMapperRepair(
     Ref<PG> pg,
     const hobject_t &hoid,
-    const std::set<snapid_t> &expected_snaps)
-    : ScrubAsyncOpT(pg), hoid(hoid), expected_snaps(expected_snaps) {}
+    const std::set<snapid_t> &expected_snaps,
+    uint64_t generation)
+    : ScrubAsyncOpT(pg), hoid(hoid), expected_snaps(expected_snaps),
+      generation(generation) {}
+
+  /**
+   * Compare the SnapMapper entry of clone 'hoid' with 'expected_snaps',
+   * and rewrite that entry if the two differ. The returned future resolves
+   * once the fix, if one was needed, was applied by the object store.
+   */
+  static ifut<> check_and_repair(
+    PG &pg,
+    hobject_t hoid,
+    std::set<snapid_t> expected_snaps);
 
   void print(std::ostream &out) const final {
     out << "(hoid=" << hoid << ")";
