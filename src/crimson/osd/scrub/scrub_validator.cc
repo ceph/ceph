@@ -1281,6 +1281,11 @@ chunk_result_t validate_chunk(
 
   const std::set<hobject_t> object_set = get_object_set(in);
 
+  // A recorded digest that does not match the object is only overwritten when
+  // repairing, and only if there are other copies that corroborate the actual
+  // data. With a sole OSD, it might be the data that is corrupted.
+  const bool may_overwrite_digests = policy.is_repair && in.size() > 1;
+
   // Evaluate every object (object_errors + stats) and cache the results.
   // We also need the per-head snapset/object_info for snapshot validation below.
   std::map<hobject_t, object_evaluation_t> evals;
@@ -1300,7 +1305,9 @@ chunk_result_t validate_chunk(
     //     (regardless of repair flag); classic writes it back after an age
     //     threshold, but crimson records it unconditionally here.
     //   - digest_fixing_t::force: OI has a digest but it disagrees with the
-    //     freshly-computed value → only record during a repair scrub.
+    //     freshly-computed value → only record during a repair scrub, and
+    //     never if there is only one OSD (classic does not handle digests at
+    //     all in that case).
     //     During a detection deep-scrub this case is deliberately skipped so
     //     that we do not normalise a corrupted copy into the OI (e.g. when the
     //     primary's omap is corrupted and selected as auth, writing D_bad to
@@ -1333,7 +1340,7 @@ chunk_result_t validate_chunk(
           du.data_digest = eval.auth_data_digest;
           needs_update = true;
         } else if (eval.object_info->data_digest != eval.auth_data_digest &&
-                   policy.is_repair) {
+                   may_overwrite_digests) {
           // OI digest differs from actual — only force-update during repair.
           du.data_digest = eval.auth_data_digest;
           needs_update = true;
@@ -1345,7 +1352,7 @@ chunk_result_t validate_chunk(
           du.omap_digest = eval.auth_omap_digest;
           needs_update = true;
         } else if (eval.object_info->omap_digest != eval.auth_omap_digest &&
-                   policy.is_repair) {
+                   may_overwrite_digests) {
           // OI digest differs from actual — only force-update during repair.
           du.omap_digest = eval.auth_omap_digest;
           needs_update = true;

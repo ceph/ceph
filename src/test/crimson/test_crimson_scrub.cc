@@ -2576,6 +2576,39 @@ TEST(ScrubVote, SoleCleanCopyIsUsed) {
   }
 }
 
+/**
+ * Only one OSD in the acting set. A recorded digest that does not match the
+ * object is never overwritten, not even when repairing. A digest that was
+ * never recorded is still added.
+ */
+TEST(ScrubVote, SoleOsdDoesNotOverwriteDigests) {
+  for (const bool is_repair : {false, true}) {
+    ReplicatedCopies objs{1};
+    objs.is_repair = is_repair;
+    EXPECT_TRUE(objs.scrub().missing_digest.empty());
+
+    auto stale_data = objs;
+    stale_data.set_stale_recorded_digest(stale_data.on(0));
+    EXPECT_TRUE(stale_data.scrub().missing_digest.empty());
+
+    auto stale_omap = objs;
+    stale_omap.on(0).omap_digest++;
+    EXPECT_TRUE(stale_omap.scrub().missing_digest.empty());
+
+    // the mismatched data digest is not updated along with the added omap one
+    auto no_omap_digest = stale_data;
+    no_omap_digest.on(0).mut_oi([](auto oi) {
+      oi->clear_omap_digest();
+      return oi;
+    });
+    const auto res = no_omap_digest.scrub();
+    ASSERT_EQ(res.missing_digest.size(), 1u);
+    EXPECT_FALSE(res.missing_digest.front().data_digest.has_value());
+    EXPECT_EQ(res.missing_digest.front().omap_digest,
+              ReplicatedCopies::OMAP_DIGEST);
+  }
+}
+
 // Stub definitions for scrub_machine.cc / scrub_reservations.cc symbols that
 // the boost statechart template graph pulls in via the test TU, but are never
 // actually called in these unit tests (which never enter Scrubbing or replica
