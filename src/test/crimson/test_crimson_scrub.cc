@@ -2508,6 +2508,74 @@ TEST(ScrubVote, StaleRecordedDigest) {
   EXPECT_TRUE(res.to_repair.empty());
 }
 
+/**
+ * The data of the only available copy does not match the recorded digest.
+ * Nothing corroborates that data, which might be corrupted: the recorded digest
+ * must not be updated, and the copy must not be used as a source for repairs.
+ */
+TEST(ScrubVote, SoleCopyDoesNotFixDigest) {
+  for (const bool others_unreadable : {false, true}) {
+    for (const int sole_osd : {0, 1, 2}) {
+      ReplicatedCopies objs{3};
+      objs.is_repair = true;
+      objs.for_each([&](auto &copy, int osd) {
+        objs.set_stale_recorded_digest(copy);
+        if (osd == sole_osd) {
+          return;
+        }
+        if (others_unreadable) {
+          copy.read_error = true;
+          copy.digest_present = false;
+        } else {
+          objs.copies[osd].reset();
+        }
+      });
+      const auto res = objs.scrub();
+      ASSERT_EQ(res.object_errors.size(), 1u);
+      EXPECT_TRUE(res.object_errors.front().union_shards
+                    .has_data_digest_mismatch_info());
+      EXPECT_EQ(objs.selected_osd(res), sole_osd);
+      EXPECT_TRUE(res.missing_digest.empty());
+      EXPECT_TRUE(res.repair_messages.empty());
+      EXPECT_TRUE(res.to_repair.empty());
+    }
+  }
+}
+
+/// ... but two copies that agree on the data are enough
+TEST(ScrubVote, TwoCopiesFixDigest) {
+  for (const int missing_osd : {1, 2}) {
+    ReplicatedCopies objs{3};
+    objs.is_repair = true;
+    objs.for_each([&](auto &copy, int) {
+      objs.set_stale_recorded_digest(copy);
+    });
+    objs.copies[missing_osd].reset();
+    const auto res = objs.scrub();
+    ASSERT_EQ(res.missing_digest.size(), 1u);
+    EXPECT_EQ(res.missing_digest.front().data_digest,
+              ReplicatedCopies::DATA_DIGEST);
+    ASSERT_EQ(res.to_repair.size(), 1u);
+    EXPECT_EQ(res.to_repair.front().source.osd, 0);
+    EXPECT_TRUE(res.to_repair.front().bad_shards.contains(
+      pg_shard_t(missing_osd, shard_id_t::NO_SHARD)));
+  }
+}
+
+/// a sole copy that does match its recorded digest is a valid source
+TEST(ScrubVote, SoleCleanCopyIsUsed) {
+  for (const int sole_osd : {0, 1, 2}) {
+    ReplicatedCopies objs{3};
+    objs.is_repair = true;
+    std::set<int> missing{0, 1, 2};
+    missing.erase(sole_osd);
+    for (const int osd : missing) {
+      objs.copies[osd].reset();
+    }
+    objs.expect_repair(sole_osd, missing);
+  }
+}
+
 // Stub definitions for scrub_machine.cc / scrub_reservations.cc symbols that
 // the boost statechart template graph pulls in via the test TU, but are never
 // actually called in these unit tests (which never enter Scrubbing or replica

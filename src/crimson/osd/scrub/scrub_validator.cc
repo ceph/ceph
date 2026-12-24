@@ -631,8 +631,9 @@ struct object_evaluation_t {
   bool auth_omap_digest_present{false};
   uint32_t auth_omap_digest{0};
 
-  // fix_digest path: set when in repair mode, all replicas agree on
-  // the actual data digest, but the OI's recorded data_digest differs.
+  // fix_digest path: set when in repair mode, all available copies (and at
+  // least two) agree on the actual data digest, but the OI's recorded
+  // data_digest differs.
   // The OI is fixed in-place via missing_digest (no object push needed),
   // and the object is not counted as inconsistent.
   // Only set if the Primary's copy is the authoritative one.
@@ -784,8 +785,8 @@ object_evaluation_t evaluate_object(
     }
 
     // Classic fix_digest path (scrub_backend.cc lines 1318-1331):
-    // In repair mode, for a replicated pool with >1 shard, when all shards
-    // agree on the actual data (digest_match=true) but the OI's recorded
+    // In repair mode, for a replicated pool, when all the available copies (at
+    // least two) agree on the actual data (digest_match=true) but the OI's recorded
     // data_digest differs (DATA_DIGEST_MISMATCH_INFO on auth shard only,
     // no other errors), fix the OI digest in-place via missing_digest rather
     // than doing a full object push.  Clear the error from the auth shard so
@@ -794,8 +795,15 @@ object_evaluation_t evaluate_object(
     // shards. That is only safe if the Primary's copy is the selected one. If
     // it isn't: only the other copies are repaired now, and the recorded
     // digest is to be fixed by a later repair.
+    // If there is only one copy for which we have a data digest, nothing
+    // corroborates its data, which might be corrupted. The error is left as is,
+    // which also prevents that copy from being used as a source for repairs.
+    // (note that 'shards' has entries for the missing copies, too)
+    const auto copies_with_digest = std::ranges::count_if(
+      shards,
+      [](const auto &eval) { return eval.shard_info.data_digest_present; });
     if (policy.is_repair &&
-        shards.size() > 1 &&
+        copies_with_digest > 1 &&
         digest_match &&
         auth_si.only_data_digest_mismatch_info() &&
         auth_si.data_digest_present) {
