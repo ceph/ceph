@@ -73,14 +73,15 @@ Pool Size = 1
 If you have :confval:`osd_pool_default_size` set to ``1``, you will have only one copy
 of the object. OSDs rely on other OSDs to tell them which objects they should
 have. If one OSD has a copy of an object and there is no second copy, then
-there is no second OSD to tell the first OSD that it should have that copy. For
-each placement group mapped to the first OSD (see ``ceph pg dump``), you can
-force the first OSD to notice the placement groups it needs by running a
-command of the following form:
+there is no second OSD to tell the first OSD that it should have that copy.
 
-.. warning:: This command recreates a lost PG. Ceph then stops trying to
-   recover the data of that PG, and that data is permanently lost. Run it only
-   if you are certain that all copies of the PG are lost.
+.. warning:: ``ceph osd force-create-pg`` recreates a lost PG. Ceph then stops
+   trying to recover the data of that PG, and that data is permanently lost.
+   Run it only if you are certain that all copies of the PG are lost.
+
+For each placement group mapped to the first OSD (see ``ceph pg dump``), you
+can force the first OSD to notice the placement groups it needs by running a
+command of the following form:
 
 .. prompt:: bash #
 
@@ -783,11 +784,15 @@ constraint by displaying ("dumping") the rule, as shown here:
 
 
 Resolve this problem by creating a new pool in which PGs are allowed to have
-OSDs residing on the same host by running the following commands:
+OSDs residing on the same host. Take the values of ``<k>`` and ``<m>`` from the
+profile of the existing pool.
+``ceph osd pool get erasurepool erasure_code_profile`` names that profile, and
+``ceph osd erasure-code-profile get <profile>`` shows its settings. Run
+commands of the following form:
 
 .. prompt:: bash #
 
-   ceph osd erasure-code-profile set myprofile-osd crush-failure-domain=osd
+   ceph osd erasure-code-profile set myprofile-osd k=<k> m=<m> crush-failure-domain=osd
    ceph osd pool create erasurepool-osd erasure myprofile-osd
 
 

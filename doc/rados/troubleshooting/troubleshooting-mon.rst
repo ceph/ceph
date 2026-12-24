@@ -513,7 +513,7 @@ contain one of the following error messages::
 
 or::
 
-  Corruption: 1 missing files; e.g.: /var/lib/ceph/mon/mon.foo/store.db/1234567.ldb
+  Corruption: 1 missing files; e.g.: /var/lib/ceph/mon/ceph-foo/store.db/1234567.ldb
 
 Recovery Using Mon Backup
 -------------------------

@@ -971,7 +971,10 @@ been set.
 
 The ``sortbitwise`` flag must be set in order for OSDs running Luminous v12.y.z
 or newer to start. The Monitors set this flag when they create a cluster, and
-``ceph osd set`` no longer accepts it.
+``ceph osd set`` no longer accepts it. This health check cannot be raised on a
+cluster that was upgraded along a supported path, because an upgrade to
+Luminous cannot be completed without the flag, and no command in Luminous or
+later releases clears it.
 
 OSD_UPGRADE_FINISHED
 ____________________
@@ -1290,13 +1293,11 @@ can lead to the OSD(s) crashing in the future.
 
 The OSDs that have this inconsistency should be destroyed and reprovisioned. Be
 very careful to execute this procedure on only one OSD at a time, so as to
-minimize the risk of losing any data. ``ceph osd destroy`` refuses an OSD that
-is not ``down``, so the procedure stops the OSD before it destroys it. On a
-cluster managed by cephadm, do not use this procedure, because
-``ceph-volume lvm create`` runs ``systemctl start ceph-osd@$N``, outside
-cephadm. Instead, run ``ceph orch osd rm $N --replace --zap``. See
-:ref:`cephadm-replacing-an-osd`. On other clusters, run the following
-commands, where ``$N`` is the OSD that has the inconsistency:
+minimize the risk of losing any data. In the following commands, ``$N`` is the
+OSD that has the inconsistency. ``ceph osd destroy`` refuses an OSD that is not
+``down``, so the procedure stops the OSD before it destroys it. On a cephadm
+cluster, run ``ceph orch osd rm $N --replace --zap`` instead (see
+:ref:`cephadm-replacing-an-osd`). On other clusters, run:
 
 .. prompt:: bash #
 

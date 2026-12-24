@@ -816,6 +816,10 @@ packages. To debug a core file captured by systemd, run the following:
       #2  0x00007fa913d3f48f in AsyncMessenger::wait() () from /usr/lib64/ceph/libceph-common.so.2
       #3  0x0000563085ca3d7e in main ()
 
+#. After you exit the debugger, delete the decompressed core files from
+   ``/mnt/coredump``. ``unzstd`` writes them next to the ``.zst`` files, in
+   ``/var/lib/systemd/coredump`` on the host, and they can be large.
+
 
 Running Repeated Debugging Sessions
 -----------------------------------
