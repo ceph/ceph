@@ -289,19 +289,47 @@ describe('RgwBucketFormComponent', () => {
       formHelper.setValue('lock_enabled', true);
       const control = component.bucketForm.get('lock_retention_period_days');
       control.updateValueAndValidity();
-      expect(control.value).toBe(10);
+      expect(control.value).toBe(0);
       expect(control.invalid).toBeFalsy();
       formHelper.expectValid(control);
     });
 
-    it('should have the "lockDays" error for 0 days', () => {
+    it('should not have the "lockDays" error for 0 days (no default retention)', () => {
       formHelper.setValue('lock_enabled', true);
       formHelper.setValue('lock_retention_period_days', 0);
       const control = component.bucketForm.get('lock_retention_period_days');
       control.updateValueAndValidity();
       expect(control.value).toBe(0);
+      expect(control.invalid).toBeFalsy();
+      formHelper.expectValid(control);
+    });
+
+    it('should have the "lockDays" error for negative days', () => {
+      formHelper.setValue('lock_enabled', true);
+      formHelper.setValue('lock_retention_period_days', -1);
+      const control = component.bucketForm.get('lock_retention_period_days');
+      control.updateValueAndValidity();
       expect(control.invalid).toBeTruthy();
       formHelper.expectError(control, 'lockDays');
+    });
+
+    it('should fall back to the default lock mode when editing a bucket without retention', () => {
+      component['route'].params = observableOf({ bid: 'bid' });
+      component.editing = true;
+      rgwBucketServiceGetSpy.and.returnValue(
+        observableOf({
+          lock_enabled: true,
+          lock_mode: null,
+          lock_retention_period_days: 0,
+          lock_retention_period_years: 0
+        })
+      );
+      enumerateSpy.and.returnValue(observableOf([]));
+      accountListSpy.and.returnValue(observableOf([]));
+      component.ngOnInit();
+      expect(component.bucketForm.getValue('lock_enabled')).toBe(true);
+      expect(component.bucketForm.getValue('lock_mode')).toBe('COMPLIANCE');
+      expect(component.bucketForm.getRawValue()['lock_retention_period_days']).toBe(0);
     });
 
     it('should have the "pattern" error [1]', () => {

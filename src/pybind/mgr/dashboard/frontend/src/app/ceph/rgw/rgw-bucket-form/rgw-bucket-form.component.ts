@@ -141,7 +141,7 @@ export class RgwBucketFormComponent extends CdForm implements OnInit, AfterViewC
         return false;
       }
       const lockDays = Number(self.bucketForm.getValue('lock_retention_period_days'));
-      return !Number.isInteger(lockDays) || lockDays === 0;
+      return !Number.isInteger(lockDays) || lockDays < 0;
     });
     this.bucketForm = this.formBuilder.group({
       id: [null],
@@ -186,7 +186,7 @@ export class RgwBucketFormComponent extends CdForm implements OnInit, AfterViewC
         ]
       ],
       lock_mode: ['COMPLIANCE'],
-      lock_retention_period_days: [10, [CdValidators.number(false), lockDaysValidator]],
+      lock_retention_period_days: [0, [CdValidators.number(false), lockDaysValidator]],
       bucket_policy: ['{}', CdValidators.json()],
       lifecycle: ['{}', CdValidators.jsonOrXml()],
       grantee: [Grantee.Owner, [Validators.required]],
@@ -297,6 +297,7 @@ export class RgwBucketFormComponent extends CdForm implements OnInit, AfterViewC
           let value: object = _.pick(bidResp, _.keys(defaults));
 
           value['lock_retention_period_days'] = this.rgwBucketService.getLockDays(bidResp);
+          value['lock_mode'] = bidResp['lock_mode'] || defaults['lock_mode'];
           value['placement-target'] = bidResp['placement_rule'];
           value['versioning'] = bidResp['versioning'] === RgwBucketVersioning.ENABLED;
           value['mfa-delete'] = bidResp['mfa_delete'] === RgwBucketMfaDelete.ENABLED;

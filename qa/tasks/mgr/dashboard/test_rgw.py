@@ -411,6 +411,21 @@ class RgwBucketTest(RgwTestCase):
         self.assertEqual(data['lock_retention_period_years'], 0)
         self.assertStatus(200)
 
+        # Update: 0 removes the default retention period
+        self._put('/api/rgw/bucket/teuth-test-bucket',
+                  params={
+                      'bucket_id': data['id'],
+                      'uid': 'mfa-test-user',
+                      'lock_mode': 'COMPLIANCE',
+                      'lock_retention_period_days': '0'
+                  })
+        self.assertStatus(200)
+        data = self._get('/api/rgw/bucket/teuth-test-bucket')
+        self.assertStatus(200)
+        self.assertTrue(data['lock_enabled'])
+        self.assertEqual(data['lock_retention_period_days'], 0)
+        self.assertEqual(data['lock_retention_period_years'], 0)
+
         # Update: Disabling bucket versioning should fail if object locking enabled
         self._put('/api/rgw/bucket/teuth-test-bucket',
                   params={

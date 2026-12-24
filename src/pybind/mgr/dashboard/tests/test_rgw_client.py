@@ -258,13 +258,13 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
     def test_set_bucket_locking_error(self):
         instance = RgwClient.admin_instance()
         test_params = [
-            ('COMPLIANCE', 'null', None, 'must be a positive integer'),
-            ('COMPLIANCE', None, 'null', 'must be a positive integer'),
-            ('COMPLIANCE', -1, None, 'must be a positive integer'),
-            ('COMPLIANCE', None, -1, 'must be a positive integer'),
+            ('COMPLIANCE', 'null', None, 'must be a non-negative integer'),
+            ('COMPLIANCE', None, 'null', 'must be a non-negative integer'),
+            ('COMPLIANCE', -1, None, 'must be a non-negative integer'),
+            ('COMPLIANCE', None, -1, 'must be a non-negative integer'),
             ('COMPLIANCE', 1, 1, 'You can\'t specify both at the same time'),
             ('COMPLIANCE', None, None, 'You must specify at least one'),
-            ('COMPLIANCE', 0, 0, 'You must specify at least one'),
+            ('COMPLIANCE', '', '', 'You must specify at least one'),
             (None, 1, 0, 'must be either COMPLIANCE or GOVERNANCE'),
             ('', 1, 0, 'must be either COMPLIANCE or GOVERNANCE'),
             ('FAKE_MODE', 1, 0, 'must be either COMPLIANCE or GOVERNANCE')
@@ -297,6 +297,26 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
                 retention_period_days=days,
                 retention_period_years=years
             ))
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_set_bucket_locking_rule(self, do_request):
+        instance = RgwClient.admin_instance()
+        test_params = [
+            ('COMPLIANCE', 0, None, False),
+            ('COMPLIANCE', '0', None, False),
+            ('COMPLIANCE', 0, 0, False),
+            (None, '0', None, False),
+            ('COMPLIANCE', '1', None, True),
+            ('COMPLIANCE', '0', '1', True),
+        ]
+        for mode, days, years, has_rule in test_params:
+            with self.subTest(mode=mode, days=days, years=years):
+                do_request.reset_mock()
+                instance.set_bucket_locking('test', mode, days, years)
+                do_request.assert_called_once()
+                self.assertIn('<ObjectLockEnabled>Enabled</ObjectLockEnabled>',
+                              str(do_request.call_args))
+                self.assertEqual('<Rule>' in str(do_request.call_args), has_rule)
 
     def test_set_rgw_hostname(self):
         result = self.exec_cmd(
