@@ -1748,6 +1748,11 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
 
     // dirstat
     DirStat dst(p, features);
+    if (request->head.op == CEPH_MDS_OP_READDIR) {
+      // remember which MDS holds the dirfrag, as for a lookup reply, so
+      // that the next readdir of it goes there
+      update_dir_dist(diri, &dst, mds_rank_t(reply->get_source().num()));
+    }
     __u32 numdn;
     __u16 flags;
     decode(numdn, p);
@@ -2154,6 +2159,14 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
       ldout(cct, 20) << __func__ << " inode dir hash is " << (int)in->dir_layout.dl_dir_hash
 	       << " on " << req->path[0]
 	       << " => " << hash << dendl;
+      is_hash = true;
+    } else if (req->get_op() == CEPH_MDS_OP_READDIR) {
+      // a readdir names its frag: send it to the MDS that holds the frag,
+      // not to the one that holds the directory inode
+      hash = frag_t(req->head.args.readdir.frag).value();
+      ldout(cct, 20) << __func__ << " readdir frag "
+		     << frag_t(req->head.args.readdir.frag)
+		     << " => " << hash << dendl;
       is_hash = true;
     }
   } else if (de) {
