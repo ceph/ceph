@@ -534,12 +534,18 @@ These costs are offset by the benefits of high availability and fast reads.
 Crimson-Specific Considerations
 --------------------------------
 
-The Crimson implementation will need to:
+The Crimson OSD shares the ECOmapJournal, the transaction generation and
+the trimmers (``osd/PGLogTrimmer.h``) with the classic OSD. It differs
+in these ways:
 
-- Implement omap support using Crimson's asynchronous architecture
-- Integrate with Crimson's seastar-based I/O framework
-- Adapt the journal mechanism to Crimson's storage backend
-- Ensure compatibility with the classic OSD implementation
+- The omap reads of client ops and of sub-reads are asynchronous, so
+  they take the updates of the journal before they read the store.
+- The PG log handlers cannot wait for the store, but the trimmer must
+  know if the object of a lost delete exists on the shard. Crimson does
+  not implement ``mark_unfound_lost`` yet, so it has no lost deletes; the
+  support for them must find this out first.
+- The monitors enable omap on Crimson EC pools only once all OSDs run
+  Vampire.
 
 
 Synchronous Reads

@@ -2036,7 +2036,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       }
 
       // Auto-enable omap support for replicated and fast EC pools
-      // Omap is not supported by EC pools in crimson
+      // Crimson OSDs support omap on EC pools from vampire on, see below
       for (auto& [pool_id, pool] : tmp.get_pools()) {
         if (!pool.has_flag(pg_pool_t::FLAG_OMAP) &&
             (pool.is_replicated() ||
@@ -2044,6 +2044,21 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
           auto it = pending_inc.new_pools.try_emplace(pool_id, pool).first;
           it->second.flags |= pg_pool_t::FLAG_OMAP;
           dout(10) << __func__ << " replicated pool " << pool_id
+                   << " has OMAP support auto-enabled" << dendl;
+        }
+      }
+    }
+
+    if (osdmap.require_osd_release < ceph_release_t::vampire &&
+        tmp.require_osd_release >= ceph_release_t::vampire) {
+      dout(10) << __func__ << " first vampire+ epoch" << dendl;
+      // Crimson OSDs support omap on fast EC pools from vampire on
+      for (auto& [pool_id, pool] : tmp.get_pools()) {
+        if (!pool.has_flag(pg_pool_t::FLAG_OMAP) &&
+            pool.is_crimson() && pool.allows_ecoptimizations()) {
+          auto it = pending_inc.new_pools.try_emplace(pool_id, pool).first;
+          it->second.flags |= pg_pool_t::FLAG_OMAP;
+          dout(10) << __func__ << " crimson EC pool " << pool_id
                    << " has OMAP support auto-enabled" << dendl;
         }
       }
@@ -9858,10 +9873,12 @@ int OSDMonitor::prepare_new_pool(string& name,
   maybe_enable_pool_split_ops(*pi, osdmap.require_osd_release);
 
   // Auto-enable omap support for replicated and fast EC pools
-  // Omap is not supported by EC pools in crimson
+  // Crimson OSDs support omap on EC pools from vampire on
   if (osdmap.require_osd_release >= ceph_release_t::umbrella &&
       (pool_type == pg_pool_t::TYPE_REPLICATED ||
-       (pi->allows_ecoptimizations() && !crimson))) {
+       (pi->allows_ecoptimizations() &&
+        (!crimson ||
+         osdmap.require_osd_release >= ceph_release_t::vampire)))) {
     pi->set_flag(pg_pool_t::FLAG_OMAP);
   }
 
@@ -10131,8 +10148,9 @@ OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
     p.flags |= pg_pool_t::FLAG_EC_OPTIMIZATIONS;
 
     // Automatically enable omap support in fast EC pools
-    // Omap is not supported by EC pools in crimson
-    if (!p.is_crimson() && osdmap.require_osd_release >= ceph_release_t::umbrella) {
+    // Crimson OSDs support omap on EC pools from vampire on
+    if (osdmap.require_osd_release >=
+        (p.is_crimson() ? ceph_release_t::vampire : ceph_release_t::umbrella)) {
       p.flags |= pg_pool_t::FLAG_OMAP;
     }
   } else {

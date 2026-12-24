@@ -1030,7 +1030,7 @@ You may set values for the following keys:
 
 .. describe:: supports_omap
 
-    :Description: Determines whether omap operations can be performed on a pool. On for replicated and erasure-coded pools with EC optimizations enabled (excluding Crimson pools), off for all other erasure-coded pools.
+    :Description: Determines whether omap operations can be performed on a pool. On for replicated and erasure-coded pools with EC optimizations enabled (for Crimson pools, once all OSDs run Vampire), off for all other erasure-coded pools.
     :Type: Boolean
 
 .. describe:: hashpspool
