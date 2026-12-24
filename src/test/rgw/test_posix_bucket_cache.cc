@@ -1050,7 +1050,7 @@ TEST_F(BucketCacheFixturePidDir, DirectoryContainsPid)
     fmt::format("rgw_posix_lmdbs.{}", pid)};
 
   {
-    BucketCache bc{&sal_driver, bucket_root, database_root};
+    BucketCache bc{&sal_driver, bucket_root, database_root, notif_option};
     ASSERT_TRUE(sf::exists(expected))
       << "PID directory " << expected << " not created";
     ASSERT_TRUE(sf::is_directory(expected));
@@ -1068,7 +1068,7 @@ TEST_F(BucketCacheFixturePidDir, NoOldStyleDirectory)
 {
   sf::path old_style{sf::path{database_root} / "rgw_posix_lmdbs"};
   {
-    BucketCache bc{&sal_driver, bucket_root, database_root};
+    BucketCache bc{&sal_driver, bucket_root, database_root, notif_option};
     ASSERT_FALSE(sf::exists(old_style))
       << "old-style rgw_posix_lmdbs directory should not be created";
   }
@@ -1080,7 +1080,7 @@ TEST_F(BucketCacheFixturePidDir, CacheWorksWithPidDir)
   sf::path expected{sf::path{database_root} /
     fmt::format("rgw_posix_lmdbs.{}", pid)};
 
-  BucketCache* bc = new BucketCache{&sal_driver, bucket_root, database_root};
+  BucketCache* bc = new BucketCache{&sal_driver, bucket_root, database_root, notif_option};
 
   MockSalBucket sb{"pid_test"};
   std::string marker{""};
