@@ -125,7 +125,7 @@ struct ResolvedEndpoint {
   std::atomic<ResolvedIPsRef> resolved_ips;  // Per-IP connect_to strings with health status
   mutable std::atomic<size_t> ip_rr_index{0};    // round-robin index for IPs
   mutable std::atomic<ceph::real_time> last_failure_time; // most recent IP failure seen on this endpoint
-  std::atomic<ceph::real_time> last_resolved;    // when resolved_ips was last filled in
+  std::atomic<ceph::real_time> last_resolved;    // when the endpoint last resolved successfully
   // set while a refresh lookup runs; shared with that lookup's thread
   std::shared_ptr<std::atomic<bool>> lookup_running =
       std::make_shared<std::atomic<bool>>(false);

@@ -134,31 +134,41 @@ resolve_detached(const std::string& host, std::chrono::seconds timeout,
   co_return IPAddresses{};
 }
 
-static void store_resolved_ips(CephContext *cct, ResolvedEndpoint& res_ep,
+static bool store_resolved_ips(CephContext *cct, ResolvedEndpoint& res_ep,
                                const IPAddresses& addrs, bool log_changes)
 {
   auto prev = res_ep.resolved_ips.load();
   auto ips = std::make_shared<ResolvedIPs>();
   ips->reserve(addrs.size());
+  bool changed = false;
   for (const auto& addr : addrs) {
     const auto& ip = ips->emplace_back(make_connect_to(res_ep.host, res_ep.port, addr));
-    if (log_changes && !find_ip(*prev, ip.connect_to)) {
-      ldout(cct, 1) << "endpoint=" << res_ep.url << " added " << ip.connect_to << dendl;
+    if (!find_ip(*prev, ip.connect_to)) {
+      changed = true;
+      if (log_changes) {
+        ldout(cct, 1) << "endpoint=" << res_ep.url << " added " << ip.connect_to << dendl;
+      }
     }
     ldout(cct, 2) << "endpoint_url=" << res_ep.url << " resolved to ip=" << addr << dendl;
   }
   for (const auto& ip : *prev) {
     if (!find_ip(*ips, ip.connect_to)) {
+      changed = true;
       ldout(cct, 1) << "endpoint=" << res_ep.url << " removed " << ip.connect_to << dendl;
     }
   }
   ldout(cct, 2) << "endpoint=" << res_ep.url << " resolved to "
                 << ips->size() << " IP addresses" << dendl;
+  if (!changed) {
+    res_ep.last_resolved.store(ceph::real_clock::now());
+    return false;
+  }
   carry_over_health(*prev, *ips);
   res_ep.resolved_ips.store(ips);
   res_ep.last_resolved.store(ceph::real_clock::now());
   // again, for IPs marked on prev before the new list became visible
   carry_over_health(*prev, *ips);
+  return true;
 }
 
 void RGWRESTConn::resolve_endpoints() {
@@ -266,9 +276,10 @@ boost::asio::awaitable<void> RGWRESTConn::refresh()
                     << ", keeping previous IPs" << dendl;
       continue;
     }
-    store_resolved_ips(cct, res_ep, addrs, true);
-    ldout(cct, 1) << "refreshed endpoint=" << res_ep.url << ": "
-                  << addrs.size() << " IP addresses" << dendl;
+    if (store_resolved_ips(cct, res_ep, addrs, true)) {
+      ldout(cct, 1) << "refreshed endpoint=" << res_ep.url << ": "
+                    << addrs.size() << " IP addresses" << dendl;
+    }
   }
 }
 

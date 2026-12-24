@@ -43,6 +43,18 @@ protected:
     ctx.restart();
     done.get();
   }
+  // a refresh publishes only a changed list: add an IP DNS won't return
+  static void add_stale_ip(const RGWRESTConn& conn) {
+    for (const auto& res_ep : conn.get_resolved_endpoints()) {
+      auto ips = std::make_shared<ResolvedIPs>();
+      for (const auto& ip : *res_ep.resolved_ips.load()) {
+        ips->emplace_back(ip.connect_to).last_failure.store(ip.last_failure.load());
+      }
+      ips->emplace_back(make_connect_to(res_ep.host, res_ep.port,
+                                        boost::asio::ip::make_address("10.0.0.1")));
+      const_cast<ResolvedEndpoint&>(res_ep).resolved_ips.store(ips);
+    }
+  }
   void set_conf(const std::string& key, const std::string& val) {
     std::string old;
     g_conf().get_val(key, &old);
@@ -150,6 +162,7 @@ TEST_F(RefreshTest, reresolves_and_keeps_ip_health)
   conn.set_endpoint_unconnectable(ep);
   const auto ips_at_startup = only_endpoint(conn).resolved_ips.load();
 
+  add_stale_ip(conn);
   refresh(conn);
 
   EXPECT_GT(only_endpoint(conn).last_resolved.load(), resolved_at_startup);
@@ -159,12 +172,26 @@ TEST_F(RefreshTest, reresolves_and_keeps_ip_health)
   EXPECT_FALSE(ceph::real_clock::is_zero(ips->front().last_failure.load()));
 }
 
+TEST_F(RefreshTest, unchanged_ips_keep_the_list)
+{
+  auto conn = make_conn({EP1});
+  const auto& res_ep = only_endpoint(conn);
+  const auto ips_at_startup = res_ep.resolved_ips.load();
+  const auto resolved_at_startup = res_ep.last_resolved.load();
+
+  refresh(conn);
+
+  EXPECT_EQ(ips_at_startup, res_ep.resolved_ips.load());
+  EXPECT_GT(res_ep.last_resolved.load(), resolved_at_startup);
+}
+
 TEST_F(RefreshTest, failure_on_replaced_list_reaches_current_one)
 {
   auto conn = make_conn({EP1});
   const auto& res_ep = only_endpoint(conn);
   const auto seen = res_ep.resolved_ips.load();
 
+  add_stale_ip(conn);
   refresh(conn);
   ASSERT_NE(seen, res_ep.resolved_ips.load());
 
@@ -177,12 +204,13 @@ TEST_F(RefreshTest, failure_on_replaced_list_reaches_current_one)
 TEST_F(RefreshTest, skipped_without_connect_to_resolved_ips)
 {
   auto conn = make_conn({EP1});
-  const auto ips_at_startup = only_endpoint(conn).resolved_ips.load();
+  add_stale_ip(conn);
+  const auto ips = only_endpoint(conn).resolved_ips.load();
 
   set_conf("rgw_rest_conn_connect_to_resolved_ips", "false");
   refresh(conn);
 
-  EXPECT_EQ(ips_at_startup, only_endpoint(conn).resolved_ips.load());
+  EXPECT_EQ(ips, only_endpoint(conn).resolved_ips.load());
 }
 
 TEST_F(RefreshTest, skips_unparseable_endpoint)
@@ -217,6 +245,7 @@ TEST_F(RefreshTest, requests_during_refreshes)
     });
   }
   for (int i = 0; i < 200; ++i) {
+    add_stale_ip(conn);
     refresh(conn);
   }
   clients.clear();  // stops and joins
