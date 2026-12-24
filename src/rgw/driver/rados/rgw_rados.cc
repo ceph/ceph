@@ -3856,7 +3856,7 @@ class RGWSyncReencryptDPF : public RGWRecompressDPF
 
   // sync would skip the object on these errors
   static int key_error(int r) {
-    return (r == -ENOENT || r == -EPERM || r == -EACCES) ? -EIO : r;
+    return (r == -EPERM || r == -EACCES) ? -EIO : r;
   }
 
 protected:
@@ -4125,10 +4125,13 @@ public:
 
   uint64_t get_obj_size() const { return obj_size; }
 
-  // fetch again through this processor, after attrs_handler stopped the request
+  // fetch again after attrs_handler stopped the request, through this processor
+  // if there is one
   void restart(rgw::sal::DataProcessor *reencrypt) {
-    buffering = boost::in_place(reencrypt, 512 * 1024);
-    filter = &*buffering;
+    if (reencrypt) {
+      buffering = boost::in_place(reencrypt, 512 * 1024);
+      filter = &*buffering;
+    }
     extra_data_bl.clear();
     src_attrs.clear();
   }
@@ -4954,6 +4957,7 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
   rgw::sal::Attrs reencrypt_attrs;
   std::optional<RGWSyncReencryptDPF> sync_dpf;
   std::optional<RGWPutObj_GetFilter> reencrypt;
+  bool missing_key = false;
 
   RGWRadosPutObj cb(rctx.dpp, cct, plugin, compressor, &processor, progress_cb, progress_data,
                     [&](map<string, bufferlist>& obj_attrs) {
@@ -4985,9 +4989,13 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                       if (const auto mode = get_str_attribute(obj_attrs, RGW_ATTR_CRYPT_MODE);
                           !reencrypt && new_identity && is_aead_mode(mode)) {
                         // only CopyObject has the key of sse-c objects
-                        if (dp_factory || mode != "SSE-C-AES256-GCM") {
+                        if (!missing_key && (dp_factory || mode != "SSE-C-AES256-GCM")) {
                           reencrypt_attrs = std::move(obj_attrs);
                           return -EBUSY;
+                        }
+                        if (!obj_attrs.count(RGW_ATTR_CRYPT_ORIGIN_MARKER)) {
+                          ::set_attr(obj_attrs, RGW_ATTR_CRYPT_ORIGIN_MARKER, src_obj.bucket.marker);
+                          ::set_attr(obj_attrs, RGW_ATTR_CRYPT_ORIGIN_OBJECT, src_obj.key.name);
                         }
                       }
 
@@ -5062,6 +5070,18 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
       }
       dp_factory->set_remote_source(reencrypt_attrs, reencrypt_size);
       ret = dp_factory->set_writer(&processor, reencrypt_attrs, rctx.dpp, rctx.y);
+      if (sync_dpf && (ret == -ENOENT || ret == -EINVAL)) {
+        // the key doesn't exist, or this gateway has no settings for it. a retry
+        // can't help, so don't hold up sync. the copy can be read once it has the key
+        ldpp_dout(rctx.dpp, 0) << "WARNING: no key to encrypt " << fetched_obj
+            << " again, storing it as it is: " << cpp_strerror(ret) << dendl;
+        missing_key = true;
+        dp_factory = nullptr;
+        reencrypt_attrs.clear();
+        cb.restart(nullptr);
+        tries = -1; // fetch again, with all retries
+        continue;
+      }
       if (ret < 0) {
         ldpp_dout(rctx.dpp, 0) << "ERROR: failed to prepare encryption of "
             << fetched_obj << ": " << cpp_strerror(ret) << dendl;

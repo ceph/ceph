@@ -198,6 +198,9 @@ using ceph::crypto::MD5;
 #define RGW_ATTR_CRYPT_SALT     RGW_ATTR_CRYPT_PREFIX "salt"
 #define RGW_ATTR_CRYPT_ORIGINAL_SIZE RGW_ATTR_CRYPT_PREFIX "original-size"
 #define RGW_ATTR_CRYPT_PREFETCH_ALIGN RGW_ATTR_CRYPT_PREFIX "prefetch-align"
+// source bucket marker and name of a gcm object that bucket sync copied without its key
+#define RGW_ATTR_CRYPT_ORIGIN_MARKER RGW_ATTR_CRYPT_PREFIX "origin-marker"
+#define RGW_ATTR_CRYPT_ORIGIN_OBJECT RGW_ATTR_CRYPT_PREFIX "origin-object"
 
 /* SSE-S3 Encryption Attributes */
 #define RGW_ATTR_BUCKET_ENCRYPTION_PREFIX RGW_ATTR_PREFIX "sse-s3."
