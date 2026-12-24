@@ -1040,7 +1040,7 @@ public:
       cache(max_lanes, max_buckets/max_partitions),
       rp(bucket_root),
       lmdbs(driver->ctx(), database_root, lmdb_count, max_buckets),
-      un(Notify::factory(this, bucket_root, notification_option))
+      un(Notify::factory(this, bucket_root, notification_option, use_inotify))
     {
       if (! (sf::exists(rp) && sf::is_directory(rp))) {
 	std::cerr << fmt::format("{} bucket root {} invalid", __func__,
