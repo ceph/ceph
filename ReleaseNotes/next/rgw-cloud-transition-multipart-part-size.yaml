@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The cloud tier setting `multipart_min_part_size` now supports values up
+          to 5 GiB for lifecycle transitions that use multipart upload. A larger
+          value is treated as 5 GiB. See
+          [issue 83198](https://tracker.ceph.com/issues/83198).
