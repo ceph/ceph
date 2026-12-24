@@ -5109,6 +5109,12 @@ void PeeringState::init(
     pg_log.set_missing_may_contain_deletes();
   }
 
+  // The history we were given carries the prior interval's read lease
+  // bound (relative to now).  Restore it as our own absolute bound so
+  // on_new_interval() does not refresh it down to zero and wipe it.
+  prior_readable_until_ub =
+    info.history.get_prior_readable_until_ub(pl->get_mnow());
+
   on_new_interval();
 
   dirty_info = true;

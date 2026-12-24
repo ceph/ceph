@@ -2207,6 +2207,10 @@ public:
     F &&pg_log_init) {
     info = std::move(info_from_disk);
     last_written_info = info;
+    // Restore the absolute read lease bound from the persisted history so
+    // that the next on_new_interval() does not refresh it down to zero.
+    prior_readable_until_ub =
+      info.history.get_prior_readable_until_ub(pl->get_mnow());
     past_intervals = std::move(past_intervals_from_disk);
     auto ret = pg_log_init(pg_log);
     log_weirdness();
