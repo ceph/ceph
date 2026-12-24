@@ -1744,6 +1744,126 @@ struct transaction_manager_test_t :
     });
   }
 
+  TestBlockRef replace_data_extent(
+    test_transaction_t &t,
+    LBAMapping &&pin,
+    const ceph::bufferlist &bl) {
+    auto laddr = pin.get_key();
+    auto len = pin.get_length();
+    auto ext = with_trans_intr(*(t.t), [&](auto &trans) {
+      return tm->replace_data_extent<TestBlock>(trans, std::move(pin), bl);
+    }).unsafe_get();
+    EXPECT_TRUE(ext);
+    EXPECT_EQ(ext->get_laddr(), laddr);
+    EXPECT_EQ(ext->get_length(), len);
+    test_mappings.update(laddr, ext->get_desc(), t.mapping_delta);
+    return ext;
+  }
+
+  void test_replace_data_extent() {
+    run_async([this] {
+      constexpr extent_len_t BSIZE = 4 << 10;
+      const std::array<laddr_t, 3> addrs = {
+        get_laddr_hint(0),
+        get_laddr_hint(BSIZE),
+        get_laddr_hint(BSIZE * 2),
+      };
+
+      // Allocate 3 adjacent 4 KiB direct, unshared data extents.
+      {
+        auto t = create_transaction();
+        for (size_t i = 0; i < addrs.size(); ++i) {
+          auto ext = alloc_extent(t, addrs[i], BSIZE, static_cast<char>('a' + i));
+          ASSERT_EQ(ext->get_laddr(), addrs[i]);
+          ASSERT_EQ(ext->get_length(), BSIZE);
+        }
+        submit_transaction(std::move(t));
+      }
+      check();
+
+      // Record initial paddrs.
+      std::array<paddr_t, 3> paddrs;
+      {
+        auto t = create_transaction();
+        for (size_t i = 0; i < addrs.size(); ++i) {
+          paddrs[i] = get_pin(t, addrs[i]).get_val();
+        }
+      }
+
+      // 1. Cached replacement of the middle extent.
+      {
+        auto t = create_transaction();
+        auto pin = get_pin(t, addrs[1]);
+        ASSERT_TRUE(pin.is_real());
+        ASSERT_FALSE(pin.is_pending());
+        ASSERT_FALSE(pin.is_clone());
+        ASSERT_FALSE(pin.has_shadow_val());
+        ceph::bufferlist bl;
+        bl.append(ceph::bufferptr(ceph::buffer::create_small_page_aligned(BSIZE)));
+        memset(bl.c_str(), 'x', BSIZE);
+        replace_data_extent(t, std::move(pin), bl);
+        submit_transaction(std::move(t));
+      }
+      {
+        auto t = create_transaction();
+        EXPECT_EQ(get_pin(t, addrs[0]).get_val(), paddrs[0]);
+        auto new_paddr = get_pin(t, addrs[1]).get_val();
+        EXPECT_NE(new_paddr, paddrs[1]);
+        paddrs[1] = new_paddr;
+        EXPECT_EQ(get_pin(t, addrs[2]).get_val(), paddrs[2]);
+      }
+      check();
+
+      // 2. Restart to clear cache, verify replay + usage, then replace the
+      //    middle extent while it is absent from cache (cold retire path).
+      replay();
+      {
+        auto t = create_transaction();
+        auto pin = get_pin(t, addrs[1]);
+        ASSERT_EQ(pin.get_val(), paddrs[1]);
+        ceph::bufferlist bl;
+        bl.append(ceph::bufferptr(ceph::buffer::create_small_page_aligned(BSIZE)));
+        memset(bl.c_str(), 'y', BSIZE);
+        replace_data_extent(t, std::move(pin), bl);
+        submit_transaction(std::move(t));
+      }
+      {
+        auto t = create_transaction();
+        EXPECT_EQ(get_pin(t, addrs[0]).get_val(), paddrs[0]);
+        auto new_paddr = get_pin(t, addrs[1]).get_val();
+        EXPECT_NE(new_paddr, paddrs[1]);
+        paddrs[1] = new_paddr;
+        EXPECT_EQ(get_pin(t, addrs[2]).get_val(), paddrs[2]);
+      }
+      check();
+      replay();
+      check();
+
+      // 3. Repeated replacements across all 3 slots, alternating cached and
+      //    post-replay cold replacements to verify LBA deltas & backref usage.
+      for (unsigned iter = 0; iter < 12; ++iter) {
+        auto idx = iter % addrs.size();
+        {
+          auto t = create_transaction();
+          auto pin = get_pin(t, addrs[idx]);
+          auto prev = pin.get_val();
+          ceph::bufferlist bl;
+          bl.append(ceph::bufferptr(ceph::buffer::create_small_page_aligned(BSIZE)));
+          memset(bl.c_str(), static_cast<char>('0' + iter), BSIZE);
+          replace_data_extent(t, std::move(pin), bl);
+          submit_transaction(std::move(t));
+          auto rt = create_transaction();
+          EXPECT_NE(get_pin(rt, addrs[idx]).get_val(), prev);
+        }
+        if (iter % 4 == 3) {
+          replay();
+          check();
+        }
+      }
+      check();
+    });
+  }
+
   void test_overwrite_pin_concurrent() {
     run_async([this] {
       disable_max_extent_size();
@@ -2382,6 +2502,11 @@ TEST_P(tm_single_device_intergrity_check_test_t, test_remap_pin_concurrent)
 TEST_P(tm_single_device_test_t, test_overwrite_pin_concurrent)
 {
   test_overwrite_pin_concurrent();
+}
+
+TEST_P(tm_single_device_intergrity_check_test_t, test_replace_data_extent)
+{
+  test_replace_data_extent();
 }
 
 INSTANTIATE_TEST_SUITE_P(
