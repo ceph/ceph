@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A Swift `POST` that updates object metadata now returns `403` when the
+          object version has an unexpired object lock retention period or a legal
+          hold. Previously it could replace the metadata of a locked version,
+          including one selected with `X-Object-Version-Id`. See
+          [issue 83253](https://tracker.ceph.com/issues/83253).
