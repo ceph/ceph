@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          In a multisite configuration, full sync of a versioned bucket could skip the
+          `null` version of an object if the destination zone had only other versions
+          of it. If the destination zone had no version of the object, the `null`
+          version was copied, but a later delete with `versionId=null` could leave it
+          there. Both cases now work, except in archive zones. See
+          [issue 83185](https://tracker.ceph.com/issues/83185).
