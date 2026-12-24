@@ -2628,6 +2628,45 @@ TEST_F(PeeringStateTest, Issue73891) {
   verify_logs(); // Without fix will fail
 }
 
+// The log of a stray counts, but lacks a write that skipped its shard: the write
+// was on all other shards, and not complete. The primary keeps the write, so the
+// stray is a source for the object as well. Here it is the only one that is left.
+TEST_F(PeeringStateTest, StrayWithoutPartialWriteIsASource) {
+  dout(0) << "== StrayWithoutPartialWriteIsASource ==" << dendl;
+  // Init
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_append_log_entry();
+  test_peering();
+  verify_primary_active_clean(acting_primary);
+  const eversion_t full = test_append_log_entry();
+  const eversion_t partial =
+    test_append_log_entry(ss({0, 2, 3}), ss({0, 2, 3}), true);
+  ASSERT_EQ(get_ps(1)->get_info().last_update, full);
+  ASSERT_EQ(get_ps(0)->get_info().last_update, partial);
+
+  // Shard 1 moves from OSD 1 to OSD 9, which has nothing yet
+  osd_down(2, 2);
+  osd_down(3, 3);
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+
+  auto ps = get_ps(acting_primary);
+  verify_primary_active_recovering(acting_primary);
+  EXPECT_EQ(ps->get_info().last_update, partial);
+  const auto &loc = ps->get_missing_loc();
+  ASSERT_EQ(loc.get_needs_recovery().size(), 1u);
+  const auto &[foo, item] = *loc.get_needs_recovery().begin();
+  EXPECT_EQ(item.need, partial);
+  EXPECT_TRUE(loc.get_locations(foo).contains(pg_shard_t(1, shard_id_t(1))));
+  EXPECT_FALSE(ps->have_unfound());
+  EXPECT_EQ(get_ps(1)->get_info().last_update, partial);
+}
+
 // Multi-OSD test of peering for fix for https://tracker.ceph.com/issues/74218
 TEST_F(PeeringStateTest, Issue74218) {
   // Scenario:
