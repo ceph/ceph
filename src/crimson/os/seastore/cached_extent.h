@@ -56,6 +56,27 @@ inline ceph::bufferptr create_extent_ptr_zero(extent_len_t len) {
   return bp;
 }
 
+/**
+ * zero_fill_t
+ *
+ * Whether a freshly allocated extent has to be zero-filled.
+ *
+ * Fresh extents are written out verbatim, so anything not overwritten by
+ * the caller reaches the device -- the default must stay YES.  A caller may
+ * pass NO only if it overwrites every byte of every returned extent before
+ * the transaction is submitted, which saves a memset of the whole extent.
+ */
+enum class zero_fill_t : bool {
+  NO = false,
+  YES = true
+};
+
+inline ceph::bufferptr create_extent_ptr(extent_len_t len, zero_fill_t zf) {
+  return zf == zero_fill_t::YES
+    ? create_extent_ptr_zero(len)
+    : create_extent_ptr_rand(len);
+}
+
 template <typename T>
 using TCachedExtentRef = boost::intrusive_ptr<T>;
 

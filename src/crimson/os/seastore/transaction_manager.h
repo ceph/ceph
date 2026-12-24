@@ -670,6 +670,10 @@ public:
    *
    * Allocates a new block of type T with the minimum lba range of size len
    * greater than laddr_hint.
+   *
+   * Pass zero_fill_t::NO only when every byte of every returned extent is
+   * overwritten before the transaction is submitted; it skips zeroing a
+   * buffer that is about to be fully rewritten.
    */
   using alloc_extents_iertr = alloc_extent_iertr;
   template <typename T>
@@ -681,7 +685,8 @@ public:
     laddr_hint_t laddr_hint,
     extent_len_t len,
     std::optional<LBAMapping> pos = std::nullopt,
-    placement_hint_t placement_hint = placement_hint_t::HOT) {
+    placement_hint_t placement_hint = placement_hint_t::HOT,
+    zero_fill_t zero_fill = zero_fill_t::YES) {
     static_assert(is_data_type(T::TYPE));
     LOG_PREFIX(TransactionManager::alloc_data_extents);
     SUBDEBUGT(seastore_tm, "{} hint {}~0x{:x} phint={} ...",
@@ -693,7 +698,7 @@ public:
           t, len,
           {
             placement_hint, INIT_GENERATION, false, P_ADDR_NULL,
-            epm->get_write_policy(T::TYPE, len)
+            epm->get_write_policy(T::TYPE, len), zero_fill
           });
       } catch (crimson::ct_error::eagain&) {}
       if (exts.empty()) {

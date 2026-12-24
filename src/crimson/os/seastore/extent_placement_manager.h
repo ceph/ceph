@@ -471,6 +471,8 @@ public:
     bool is_tracked;
     paddr_t paddr_hint = P_ADDR_NULL;
     write_policy_t write_policy = write_policy_t::WRITE_BACK;
+    // only honored by alloc_new_data_extents(), see zero_fill_t
+    zero_fill_t zero_fill = zero_fill_t::YES;
 #ifdef UNIT_TESTS_BUILT
     std::optional<paddr_t> external_paddr = std::nullopt;
 #endif
@@ -546,7 +548,7 @@ public:
 #ifdef UNIT_TESTS_BUILT
     if (unlikely(opt.external_paddr.has_value())) {
       assert(opt.external_paddr->is_fake());
-      auto bp = create_extent_ptr_zero(length);
+      auto bp = create_extent_ptr(length, opt.zero_fill);
       allocs.emplace_back(alloc_result_t{*opt.external_paddr, std::move(bp), opt.gen});
     } else
 #endif
@@ -561,7 +563,7 @@ public:
           if (max_data_allocation_size) {
             len = std::min(max_data_allocation_size, len);
           }
-          auto bp = create_extent_ptr_zero(len);
+          auto bp = create_extent_ptr(len, opt.zero_fill);
           auto start = ext.start.is_delayed()
                         ? ext.start
                         : ext.start + (ext.len - left);
