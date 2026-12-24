@@ -463,8 +463,10 @@ TEST_P(MessengerTest, ConnectionRaceReuseBannerTest) {
   srv_interceptor->wait(Interceptor::STEP::SEND_CLIENT_IDENTITY);
   srv_interceptor->remove_bp(Interceptor::STEP::SEND_CLIENT_IDENTITY);
 
-  // pause before sending banner
+  // pause before sending banner, and hold the server's accept before it
+  // sends its own: the accept can run before c2s pauses
   cli_interceptor->breakpoint(Interceptor::STEP::BANNER_EXCHANGE_BANNER_CONNECTING);
+  srv_interceptor->breakpoint(Interceptor::STEP::BANNER_EXCHANGE);
 
   ConnectionRef c2s = client_msgr->connect_to(server_msgr->get_mytype(),
                                               server_msgr->get_myaddrs());
@@ -474,9 +476,8 @@ TEST_P(MessengerTest, ConnectionRaceReuseBannerTest) {
   cli_interceptor->wait(Interceptor::STEP::BANNER_EXCHANGE_BANNER_CONNECTING);
   cli_interceptor->remove_bp(Interceptor::STEP::BANNER_EXCHANGE_BANNER_CONNECTING);
 
-  // second connection is in BANNER_CONNECTING, ensure it stays so
-  // and send client_ident
-  srv_interceptor->breakpoint(Interceptor::STEP::BANNER_EXCHANGE);
+  // second connection is in BANNER_CONNECTING, and the server's accept
+  // keeps it so: send client_ident
   srv_interceptor->proceed(Interceptor::STEP::SEND_CLIENT_IDENTITY, Interceptor::ACTION::CONTINUE);
 
   // handle client_ident -- triggers reuse_connection() with exproto
