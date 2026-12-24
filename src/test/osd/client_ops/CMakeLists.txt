@@ -30,13 +30,18 @@ add_executable(ceph_test_rados_client_ops
   actors_data.cc
   actors_misc.cc
   actors_omap.cc
+  actors_rbd.cc
+  actors_rbd_meta.cc
   actors_watch.cc
   client_ops.cc
   )
 target_link_libraries(ceph_test_rados_client_ops
   client_ops_model
+  cls_journal_client
   cls_lock_client
+  cls_rbd_client
   cls_version_client
+  libneorados  # after cls_rbd_client, which needs it
   librados
   global
   ${BLKID_LIBRARIES}

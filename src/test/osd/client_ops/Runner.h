@@ -408,6 +408,7 @@ struct ActorType {
   std::function<Awaitable<>(Actor&)> run;
 };
 const std::vector<ActorType>& actor_types();
+void add_rbd_actors(std::vector<ActorType>& types);
 void add_misc_actors(std::vector<ActorType>& types);
 void add_watch_actors(std::vector<ActorType>& types);
 void add_omap_actors(std::vector<ActorType>& types);
