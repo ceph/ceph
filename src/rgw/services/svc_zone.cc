@@ -20,6 +20,7 @@
 #include <boost/asio/bind_executor.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/dispatch.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -415,15 +416,30 @@ int RGWSI_Zone::do_start(optional_yield y, const DoutPrefixProvider *dpp)
 
 void RGWSI_Zone::start_endpoint_refresh(boost::asio::io_context& io_ctx)
 {
-  if (cct->_conf->rgw_rest_conn_dns_refresh_interval_secs == 0) {
-    return;
-  }
   refresh_strand.emplace(boost::asio::make_strand(io_ctx));
+  refresh_timer = std::make_shared<boost::asio::steady_timer>(*refresh_strand);
   refresh_future = boost::asio::co_spawn(
       *refresh_strand, refresh_endpoints(),
       boost::asio::bind_cancellation_slot(
           refresh_signal.slot(),
           boost::asio::bind_executor(*refresh_strand, boost::asio::use_future)));
+  cct->_conf.add_observer(this);
+}
+
+std::vector<std::string> RGWSI_Zone::get_tracked_keys() const noexcept
+{
+  return {"rgw_rest_conn_dns_refresh_interval_secs"};
+}
+
+void RGWSI_Zone::handle_conf_change(const ConfigProxy& conf,
+                                    const std::set<std::string>& changed)
+{
+  // wake the loop to apply the new interval
+  boost::asio::post(*refresh_strand, [wake = std::weak_ptr(refresh_timer)] {
+    if (auto t = wake.lock(); t) {
+      t->cancel();
+    }
+  });
 }
 
 // Unless the loop has ended, must run while the io_context is running.
@@ -432,6 +448,7 @@ void RGWSI_Zone::stop_endpoint_refresh()
   if (!refresh_future.valid()) {
     return;
   }
+  cct->_conf.remove_observer(this);
   if (refresh_future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
     boost::asio::dispatch(*refresh_strand, boost::asio::use_future([this] {
       refresh_signal.emit(boost::asio::cancellation_type::terminal);
@@ -439,6 +456,7 @@ void RGWSI_Zone::stop_endpoint_refresh()
     refresh_future.wait();
   }
   refresh_future = {};
+  refresh_timer.reset();
 }
 
 boost::asio::awaitable<void> RGWSI_Zone::refresh_endpoints()
@@ -454,18 +472,24 @@ boost::asio::awaitable<void> RGWSI_Zone::refresh_endpoints()
     conns.push_back(rest_master_conn);
   }
 
-  boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+  auto& timer = *refresh_timer;
+  auto last_pass = std::chrono::steady_clock::now();
   for (;;) {
     const auto interval = cct->_conf->rgw_rest_conn_dns_refresh_interval_secs;
     if (interval == 0) {
-      co_return;
+      timer.expires_at(boost::asio::steady_timer::time_point::max());
+    } else {
+      timer.expires_at(last_pass + std::chrono::seconds(interval));
     }
-    timer.expires_after(std::chrono::seconds(interval));
     boost::system::error_code ec;
     co_await timer.async_wait(
         boost::asio::redirect_error(boost::asio::use_awaitable, ec));
+    auto cs = co_await boost::asio::this_coro::cancellation_state;
+    if (cs.cancelled() != boost::asio::cancellation_type::none) {
+      co_return;
+    }
     if (ec) {
-      co_return;  // cancelled
+      continue;  // woken by an interval change
     }
     for (auto conn : conns) {
       try {
@@ -479,6 +503,7 @@ boost::asio::awaitable<void> RGWSI_Zone::refresh_endpoints()
         ldout(cct, 1) << "WARNING: endpoint refresh failed: " << e.what() << dendl;
       }
     }
+    last_pass = std::chrono::steady_clock::now();
   }
 }
 

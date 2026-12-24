@@ -2284,10 +2284,10 @@ options:
     RGW also re-resolves them in the background, waiting this many seconds
     between passes, so that peers added to or removed from DNS are picked up
     without a restart. Endpoints are resolved one at a time; a lookup that
-    fails or takes longer than 30 seconds keeps the current addresses. A new
-    value takes effect after the current wait. Set to 0 to resolve only once;
-    setting 0 at runtime stops re-resolution after at most one more pass, and
-    turning it back on needs a restart or a realm reload.
+    fails or takes longer than 30 seconds keeps the current addresses. Set
+    to 0 to resolve only once. Changes apply at runtime; the next pass is due
+    this many seconds after the previous one ended, at once if that time has
+    passed.
   default: 300
   min: 0
   max: 86400
