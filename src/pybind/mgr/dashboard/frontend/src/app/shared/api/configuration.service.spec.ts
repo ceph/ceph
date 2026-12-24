@@ -96,4 +96,49 @@ describe('ConfigurationService', () => {
     config.value = [];
     expect(service.getValue(config, 'osd')).toBe('a');
   });
+
+  describe('getMonAllowPoolDelete', () => {
+    it('should return true when mon section value is true', () => {
+      let result: boolean;
+      service.getMonAllowPoolDelete().subscribe((val) => (result = val));
+      const req = httpTesting.expectOne('api/cluster_conf/mon_allow_pool_delete');
+      expect(req.request.method).toBe('GET');
+      req.flush({ value: [{ section: 'mon', value: 'true' }] });
+      expect(result).toBe(true);
+    });
+
+    it('should fall back to the global section when there is no mon section', () => {
+      let result: boolean;
+      service.getMonAllowPoolDelete().subscribe((val) => (result = val));
+      httpTesting
+        .expectOne('api/cluster_conf/mon_allow_pool_delete')
+        .flush({ value: [{ section: 'global', value: 'true' }] });
+      expect(result).toBe(true);
+    });
+
+    it('should prefer the mon section over the global section', () => {
+      let result: boolean;
+      service.getMonAllowPoolDelete().subscribe((val) => (result = val));
+      httpTesting.expectOne('api/cluster_conf/mon_allow_pool_delete').flush({
+        value: [
+          { section: 'global', value: 'true' },
+          { section: 'mon', value: 'false' }
+        ]
+      });
+      expect(result).toBe(false);
+    });
+
+    it('should return false when the value is false or missing', () => {
+      let result: boolean;
+      service.getMonAllowPoolDelete().subscribe((val) => (result = val));
+      httpTesting
+        .expectOne('api/cluster_conf/mon_allow_pool_delete')
+        .flush({ value: [{ section: 'mon', value: 'false' }] });
+      expect(result).toBe(false);
+
+      service.getMonAllowPoolDelete().subscribe((val) => (result = val));
+      httpTesting.expectOne('api/cluster_conf/mon_allow_pool_delete').flush({});
+      expect(result).toBe(false);
+    });
+  });
 });
