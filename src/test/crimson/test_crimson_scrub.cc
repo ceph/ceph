@@ -935,10 +935,7 @@ INSTANTIATE_TEST_SUITE_P(
   }
 );
 
-/* Tests only valid on head objects.  Replica-only because when the primary
- * has a snapset attr error (SNAPSET_MISSING/CORRUPTED), the implementation
- * routes it through snapset_errors (not object_errors) — that path is
- * covered separately by TestSnapSetPrimaryAttrError below. */
+/* Tests only valid on head objects. */
 INSTANTIATE_TEST_SUITE_P(
   SingleErrorHEAD,
   TestSingleError,
@@ -947,7 +944,7 @@ INSTANTIATE_TEST_SUITE_P(
       test_obj_t::make_head("Small", "foo").set_size(64),
       test_obj_t::make_head("ReplicatedRBD", "foo2").set_size(4<<20)
     ),
-    ::testing::Values(false), // replica only
+    ::testing::Bool(),
     ::testing::ValuesIn(
       test_cases_begin<SingleErrorTestCase::restriction_t::HEAD_ONLY>(),
       test_cases_end<SingleErrorTestCase::restriction_t::HEAD_ONLY>())
@@ -2030,7 +2027,7 @@ TEST(ReplicaSnapsetErrors, BothShardsBadSnapset) {
     "Expected SNAPSET_MISSING in snapset_errors or replica_snapset_errors";
 
   // The head's SNAPSET_MISSING shard errors must appear in object_errors
-  // (promoted by has_replica_snapset_shard_errors).
+  // (any shard error promotes the object).
   EXPECT_GE(ret.object_errors.size(), 1u);
 }
 
@@ -2431,6 +2428,26 @@ TEST(ScrubVote, LeastDamagedIsOnlyReported) {
     EXPECT_EQ(objs.selected_osd(res), least_damaged);
     EXPECT_TRUE(res.to_repair.empty());
     EXPECT_TRUE(res.missing_digest.empty());
+  }
+}
+
+/// a missing or a corrupted snapset is reported once, and is repaired,
+/// whichever OSD is the one with the bad copy
+TEST(ScrubVote, BadSnapset) {
+  for (const bool is_missing : {true, false}) {
+    for (const int bad : {0, 1, 2}) {
+      ReplicatedCopies objs{3};
+      if (is_missing) {
+        objs.on(bad).attrs_raw.erase(SS_ATTR);
+      } else {
+        objs.on(bad).set_attr_len(SS_ATTR, 10);
+      }
+      objs.expect_repair(bad == 0 ? 1 : 0, {bad});
+      const auto res = objs.scrub();
+      EXPECT_TRUE(res.snapset_errors.empty());
+      EXPECT_EQ(res.stats.num_shallow_scrub_errors, 1);
+      EXPECT_EQ(res.stats.num_deep_scrub_errors, 0);
+    }
   }
 }
 

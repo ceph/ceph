@@ -838,57 +838,17 @@ object_evaluation_t evaluate_object(
 
   // In single-copy pools (maps.size() == 1), single-shard errors should be
   // reported as snapset errors, not object errors, matching classic OSD behavior.
-  // For replicated pools, snapset-only shard state should still surface as an
-  // object inconsistency entry so list-inconsistent-obj reports it.
-  bool is_single_copy = (maps.size() == 1);
-  bool has_comparison_errors = (iow.errors != 0);
-  bool has_selected_auth = std::any_of(
-    shards.begin(), shards.end(),
-    [](const auto &cand) { return cand.shard_info.selected_oi; });
-  bool has_snapset_shard_errors = std::any_of(
-    shards.begin(), shards.end(),
-    [](const auto &cand) {
-      const auto shard_errors = cand.shard_info.errors;
-      const auto snapset_mask =
-        static_cast<uint64_t>(librados::err_t::SNAPSET_MISSING) |
-        static_cast<uint64_t>(librados::err_t::SNAPSET_CORRUPTED);
-      return (shard_errors & snapset_mask) != 0;
-    });
-  bool has_reportable_shard_errors = std::any_of(
-    shards.begin(), shards.end(),
-    [](const auto &cand) {
-      const auto shard_errors = cand.shard_info.errors;
-      const auto snapset_mask =
-        static_cast<uint64_t>(librados::err_t::SNAPSET_MISSING) |
-        static_cast<uint64_t>(librados::err_t::SNAPSET_CORRUPTED);
-      return (shard_errors & ~snapset_mask) != 0;
-    });
-  bool should_promote_snapset_only_error =
-    !is_single_copy && has_snapset_shard_errors && !has_selected_auth &&
-    !has_reportable_shard_errors;
+  // For replicated pools, any error found in any of the copies - including a
+  // missing or a corrupted snapset - makes the object an inconsistent one.
+  // Note that this holds for the Primary's snapset, too: if a replica's copy was
+  // selected as the authoritative one, it is that replica's snapset that is used
+  // in the snapshot validation. The Primary's one is not reported there.
+  const bool is_single_copy = (maps.size() == 1);
+  const bool has_comparison_errors = (iow.errors != 0);
+  const bool has_shard_errors = std::ranges::any_of(
+    shards, [](const auto &eval) { return eval.has_errors(); });
 
-  // In replicated (non-single-copy) pools, when a REPLICA shard (not the primary)
-  // has SNAPSET_MISSING or SNAPSET_CORRUPTED, that shard-level error must appear
-  // in object_errors so the per-shard error count matches classic OSD behavior
-  // (shard_map[srd].errors != 0 → shallow_errors++, scrub_backend.cc:1334-1341).
-  // Primary-shard snapset errors are already counted via snapset_errors (they go
-  // to ret.snapset_errors in the snapshot-validation path, not replica_snapset_errors),
-  // so we must not double-count them here.
-  bool has_replica_snapset_shard_errors = !is_single_copy && std::any_of(
-    shards.begin(), shards.end(),
-    [](const auto &cand) {
-      if (cand.is_primary()) return false;
-      const auto shard_errors = cand.shard_info.errors;
-      const auto snapset_mask =
-        static_cast<uint64_t>(librados::err_t::SNAPSET_MISSING) |
-        static_cast<uint64_t>(librados::err_t::SNAPSET_CORRUPTED);
-      return (shard_errors & snapset_mask) != 0;
-    });
-
-  if (has_comparison_errors ||
-      should_promote_snapset_only_error ||
-      (has_reportable_shard_errors && !is_single_copy) ||
-      has_replica_snapset_shard_errors) {
+  if (has_comparison_errors || (has_shard_errors && !is_single_copy)) {
     for (auto &eval : shards) {
       iow.shards.emplace(
  librados::osd_shard_t{eval.source.osd, static_cast<int8_t>(eval.source.shard)},
@@ -1836,7 +1796,7 @@ chunk_result_t validate_chunk(
   //
   // When the primary CAN decode its snapset (selected_oi exists), the replica's
   // snapset attr error is already counted via the per-shard loop above
-  // (has_replica_snapset_shard_errors promotes the object into object_errors and
+  // (any shard error promotes the object into object_errors, and
   // the shard's SNAPSET_MISSING/CORRUPTED is incremented there).  Adding it here
   // again would double-count (obj2, obj15 in the snaps-replica test).
   //
