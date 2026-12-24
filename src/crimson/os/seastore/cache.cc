@@ -2885,7 +2885,13 @@ Cache::get_next_dirty_log_node_by_oid(
       oids.size(),
       *oids.begin()
     );
-    cand.insert(cand.end(), oids.begin(), oids.end());
+    // Skip PGs reserved by transactions that may be blocked
+    // waiting for journal space.
+    for (const auto& oid : oids) {
+      if (!pending_lognode_deltas_by_oid_reserved.contains(oid)) {
+        cand.push_back(oid);
+      }
+    }
   }
   return cand;
 }
