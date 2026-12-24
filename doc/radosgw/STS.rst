@@ -83,6 +83,11 @@ The following STS REST APIs have been implemented in Ceph Object Gateway:
 Before invoking AssumeRoleWithWebIdentity, an OpenID Connect Provider entity (which the web application
 authenticates with), needs to be created in RGW.
 
+To check the signature of a token, RGW fetches the discovery document of the token's issuer
+(``<URL of IDP>/.well-known/openid-configuration``) and then the key set at the document's ``jwks_uri``.
+RGW reads at most 256 KiB of each document, and waits at most 5 seconds for the connection and 10 seconds
+for the whole fetch; a longer or slower document makes AssumeRoleWithWebIdentity fail.
+
 The trust between the IDP and the role is created by adding a condition to the role's trust policy, which
 allows access only to applications which satisfy the given condition.
 All claims of the JWT are supported in the condition of the role's trust policy.
