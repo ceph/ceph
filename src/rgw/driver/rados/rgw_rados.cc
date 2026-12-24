@@ -4137,6 +4137,8 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
   }
 }
 
+int fixup_manifest_to_parts_len(const DoutPrefixProvider *dpp, rgw::sal::Attrs &src_attrs);
+
 int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, const DoutPrefixProvider *dpp, optional_yield y)
 {
   RGWObjectCtx octx(this->driver);
@@ -4167,6 +4169,12 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, c
         << ", it was transitioned to cloud-s3" << dendl;
     return -ERR_INVALID_OBJECT_STATE;
   }
+
+  // the copy gets a new manifest, so keep the part lengths of an encrypted
+  // multipart object for decryption
+  ret = fixup_manifest_to_parts_len(dpp, attrset);
+  if (ret < 0)
+    return ret;
 
   attrset.erase(RGW_ATTR_ID_TAG);
   attrset.erase(RGW_ATTR_TAIL_TAG);
