@@ -97,6 +97,20 @@ protected:
 private:
   friend class ECRecoveryBackend;
 
+  /// the omap of the shard's object, with the updates of the journal
+  ll_read_ierrorator::future<ObjectStore::omap_iter_ret_t> iterate_omap(
+    const hobject_t& hoid,
+    ObjectStore::omap_iter_seek_t start_from,
+    omap_iterate_cb_t callback);
+  ll_read_ierrorator::future<ceph::bufferlist> get_omap_header(
+    const hobject_t& hoid,
+    uint32_t op_flags);
+  /// the omap part of a sub-read: a recovery reads the omap from one
+  /// shard that can be the primary
+  ll_read_ierrorator::future<> sub_read_omaps(
+    const ECSubRead& op,
+    ECSubReadReply& reply);
+
   ll_read_ierrorator::future<ceph::bufferlist>
   _read(const hobject_t& hoid,
         uint64_t object_size,
