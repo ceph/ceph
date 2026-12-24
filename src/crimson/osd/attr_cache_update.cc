@@ -6,6 +6,7 @@
 #include <fmt/format.h>
 
 #include "include/ceph_assert.h"
+#include "osd/osd_types.h"
 
 namespace crimson::osd {
 
@@ -160,6 +161,16 @@ void update_attr_cache(
 	fmt::format("unexpected op {} in a client transaction",
 		    static_cast<unsigned>(op->op)));
     }
+  }
+}
+
+void update_attr_cache_meta(
+  attr_map_t& attrs,
+  pending_meta_attrs_t&& pending)
+{
+  attrs[OI_ATTR] = std::move(pending.oi);
+  if (pending.ss) {
+    attrs[SS_ATTR] = std::move(*pending.ss);
   }
 }
 

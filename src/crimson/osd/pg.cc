@@ -215,6 +215,8 @@ bool PG::try_flush_or_schedule_async() {
 void PG::publish_stats_to_osd()
 {
   LOG_PREFIX(PG::publish_stats_to_osd);
+  stats_publish_dirty = false;
+  last_stats_publish = seastar::lowres_clock::now();
   if (!is_primary())
     return;
 
@@ -266,10 +268,14 @@ void PG::publish_stats_to_osd()
 void PG::clear_publish_stats()
 {
   pg_stats.reset();
+  stats_publish_dirty = false;
 }
 
-std::optional<pg_stat_t> PG::get_stats() const
+std::optional<pg_stat_t> PG::get_stats()
 {
+  if (stats_publish_dirty && pg_stats.has_value()) {
+    publish_stats_to_osd();
+  }
   return pg_stats;
 }
 
@@ -279,7 +285,14 @@ void PG::apply_stats(
 {
   peering_state.apply_op_stats(soid, delta_stats);
   scrubber.handle_op_stats(soid, delta_stats);
-  publish_stats_to_osd();
+  if (is_primary()) {
+    stats_publish_dirty = true;
+    if (!pg_stats.has_value() ||
+        seastar::lowres_clock::now() - last_stats_publish >=
+          std::chrono::milliseconds(500)) {
+      publish_stats_to_osd();
+    }
+  }
 }
 
 void PG::queue_check_readable(epoch_t last_peering_reset, ceph::timespan delay)
@@ -1424,12 +1437,23 @@ PG::BackgroundProcessLock::lock() noexcept
 }
 
 // We may need to rollback the ObjectContext on failed op execution.
-// Copy the current obc data before mutating it in order to recover on failures.
-std::pair<ObjectState, SnapSetContextRef>
+// Snapshot obs and snapset by value (avoiding a per-op heap allocation of
+// SnapSetContext and hobject_t copy); allocate a fresh SnapSetContext only
+// on the rare rollback path.
+struct obc_backup_t {
+  ObjectState obs;
+  std::optional<SnapSet> snapset;
+  bool ssc_exists = false;
+};
+
+obc_backup_t
 duplicate_obc_data(const ObjectContextRef &obc) {
-  ObjectState os = obc->obs;
-  SnapSetContextRef ssc = new SnapSetContext(*obc->ssc);
-  return {os, ssc};
+  obc_backup_t backup{obc->obs, std::nullopt, false};
+  if (obc->ssc) {
+    backup.snapset.emplace(obc->ssc->snapset);
+    backup.ssc_exists = obc->ssc->exists;
+  }
+  return backup;
 }
 
 PG::interruptible_future<> PG::complete_error_log(const ceph_tid_t& rep_tid,
@@ -1562,7 +1586,13 @@ PG::run_executer_fut PG::run_executer(
   auto rollbacker = ox.create_rollbacker(
     [FNAME, obc_data = duplicate_obc_data(obc), &ox, this](auto &obc) mutable {
       // First, revert the OBC state
-      obc->update_from(obc_data);
+      obc->obs = std::move(obc_data.obs);
+      if (obc_data.snapset && obc->ssc) {
+        SnapSetContextRef restored = new SnapSetContext(obc->ssc->oid);
+        restored->snapset = std::move(*obc_data.snapset);
+        restored->exists = obc_data.ssc_exists;
+        obc->ssc = std::move(restored);
+      }
       // Then clean up any prepared clone OBCs
       if (ox.has_cloning_ctx()) {
         const auto coid = ox.get_cloning_coid();

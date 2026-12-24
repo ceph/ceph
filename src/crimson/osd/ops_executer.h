@@ -204,6 +204,7 @@ private:
   /// reads use this value with attr_cache, so they see the object as it
   /// was before the request, as on the classic OSD.
   const bool initial_obs_exists;
+  bool attr_cache_fast_path = true;
 
   SnapContext snapc; // writer snap context
   struct CloningContext {

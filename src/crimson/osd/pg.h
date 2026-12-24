@@ -1185,13 +1185,16 @@ public:
   void clear_publish_stats() final;
   /// the stats last published by this PG, or nullopt if there are none
   /// (e.g. at the start of a new interval, before peering publishes them)
-  std::optional<pg_stat_t> get_stats() const;
+  std::optional<pg_stat_t> get_stats();
   void apply_stats(
     const hobject_t &soid,
     const object_stat_sum_t &delta_stats) final;
 
 private:
   std::optional<pg_stat_t> pg_stats;
+  bool stats_publish_dirty = false;
+  seastar::lowres_clock::time_point last_stats_publish =
+    seastar::lowres_clock::time_point::min();
   DynamicPerfStats dp_stats;
 
 public:

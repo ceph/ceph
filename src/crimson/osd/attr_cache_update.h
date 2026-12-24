@@ -57,4 +57,15 @@ void update_attr_cache(
   ceph::os::Transaction& txn,
   std::span<const tracked_attrs_t> objs);
 
+/// Pre-encoded metadata attrs for the pure-data-write fast path, avoiding a
+/// full Transaction decode in update_attr_cache().
+struct pending_meta_attrs_t {
+  ceph::buffer::list oi;
+  std::optional<ceph::buffer::list> ss;
+};
+
+void update_attr_cache_meta(
+  attr_map_t& attrs,
+  pending_meta_attrs_t&& pending);
+
 } // namespace crimson::osd
