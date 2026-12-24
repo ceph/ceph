@@ -1845,11 +1845,11 @@ static int get_sse_s3_bucket_key(req_state *s, optional_yield y,
     for (int count = 0; count < 15; ++count) {
       rgw::sal::Attrs attrs = s->bucket->get_attrs();
       attrs[RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID] = key_id_bl;
-      res = s->bucket->merge_and_store_attrs(s, attrs, s->yield);
+      res = s->bucket->merge_and_store_attrs(s, attrs, y);
       if (res != -ECANCELED) {
         break;
       }
-      res = s->bucket->try_refresh_info(s, nullptr, s->yield);
+      res = s->bucket->try_refresh_info(s, nullptr, y);
       if (res != 0) {
         break;
       }
