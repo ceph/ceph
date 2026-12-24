@@ -1056,6 +1056,37 @@ void rgw_build_iam_environment(req_state* s)
   }
 }
 
+static int set_replication_status_pending(
+    const DoutPrefixProvider *dpp, optional_yield y,
+    rgw::sal::Driver* driver,
+    req_state* s,
+    const rgw::sal::Attrs& tag_attrs,
+    rgw::sal::Attrs& attrs) {
+  RGWObjTags obj_tags;
+  if (auto i = tag_attrs.find(RGW_ATTR_TAGS); i != tag_attrs.end()) {
+    try {
+      auto bliter = i->second.cbegin();
+      obj_tags.decode(bliter);
+    } catch (buffer::error& err) {
+      ldpp_dout(dpp, 0) << "ERROR: caught buffer::error, couldn't decode TagSet" << dendl;
+      return -EIO;
+    }
+  }
+
+  RGWBucketSyncPolicyHandlerRef policy_handler;
+  int ret = driver->get_sync_policy_handler(dpp, std::nullopt, s->bucket->get_key(), &policy_handler, y);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << "failed to read sync policy for bucket: " << s->bucket << dendl;
+    return ret;
+  }
+  if (policy_handler && policy_handler->bucket_exports_object(s->object->get_name(), obj_tags)) {
+    bufferlist repl_bl;
+    repl_bl.append("PENDING");
+    attrs[RGW_ATTR_OBJ_REPLICATION_STATUS] = std::move(repl_bl);
+  }
+  return 0;
+}
+
 void handle_replication_status_header(
     const DoutPrefixProvider *dpp, optional_yield y,
     rgw::sal::Attrs& attrs,
@@ -6925,6 +6956,15 @@ void RGWCopyObj::execute(optional_yield y)
     }
   }
 
+  if (source_zone.empty()) {
+    const auto& tag_attrs = (attrs.count(RGW_ATTR_TAGS) || !copy_source_tags) ?
+        attrs : s->src_object->get_attrs();
+    op_ret = set_replication_status_pending(this, s->yield, driver, s, tag_attrs, attrs);
+    if (op_ret < 0) {
+      return;
+    }
+  }
+
   /*
    * Compute the normalized destination compression for CopyObject.
    * When the effective destination will be encrypted and the zonegroup
@@ -8114,6 +8154,11 @@ void RGWCompleteMultipart::execute(optional_yield y)
     cksum->encode(cksum_bl);
     target_attrs.emplace(RGW_ATTR_CKSUM, std::move(cksum_bl));
   } /* cksum */
+
+  op_ret = set_replication_status_pending(this, s->yield, driver, s, target_attrs, target_attrs);
+  if (op_ret < 0) {
+    return;
+  }
 
   s->object->set_attrs(target_attrs);
 
