@@ -1553,6 +1553,38 @@ TEST_P(seastore_test_t, omap_test_simple)
   });
 }
 
+// The end of a range of omap keys is the first key behind it. So there is no
+// key in a range that ends with an empty string or before it begins.
+TEST_P(seastore_test_t, omap_rm_empty_range)
+{
+  run_async([this] {
+    auto &test_obj = get_object(make_oid(0));
+    test_obj.touch(*sharded_seastore);
+    for (auto key : {"a", "b", "c"}) {
+      test_obj.set_omap(*sharded_seastore, key, make_bufferlist(128));
+    }
+    for (const auto &[first, last] :
+	 std::vector<std::pair<std::string, std::string>>{
+	   {"", ""}, {"b", ""}, {"c", "a"}, {"b", "b"}}) {
+      CTransaction t;
+      t.omap_rmkeyrange(test_obj.cid, test_obj.oid, first, last);
+      sharded_seastore->do_transaction(test_obj.coll, std::move(t)).get();
+      EXPECT_EQ(
+	test_obj.get_omaps(*sharded_seastore, std::string()), test_obj.omap
+      ) << "range " << first << " ~ " << last;
+    }
+    {
+      CTransaction t;
+      t.omap_rmkeyrange(test_obj.cid, test_obj.oid, "", "b");
+      sharded_seastore->do_transaction(test_obj.coll, std::move(t)).get();
+      test_obj.omap.erase("a");
+      EXPECT_EQ(
+	test_obj.get_omaps(*sharded_seastore, std::string()), test_obj.omap);
+    }
+    remove_object(test_obj);
+  });
+}
+
 // After a clone, the next write to the head moves its omap tree to new
 // laddrs (TransactionManager::move_region). Only a root loaded by laddr is
 // in the laddr index, so the moved root is not in it until it is loaded

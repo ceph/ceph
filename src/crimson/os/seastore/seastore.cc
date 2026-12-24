@@ -4387,9 +4387,10 @@ SeaStore::Shard::omaptree_rm_keyrange(
   assert(store_active);
   LOG_PREFIX(SeaStoreS::omaptree_rm_keyrange);
   auto type = root.get_type();
-  if (first > last) {
-    ERRORT("{} {} > {}, range error", t, type, first, last);
-    ceph_abort();
+  if (last.empty() || first > last) {
+    // No key is in such a range. An empty last does not mean "no end".
+    DEBUGT("{} {} ~ {}, empty range", t, type, first, last);
+    return seastar::now();
   }
   if (root.is_null()) {
     DEBUGT("{} {} ~ {}, null root", t, type, first, last);
