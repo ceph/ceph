@@ -1204,6 +1204,8 @@ private:
   std::map<journal_seq_t, std::vector<ghobject_t>> pending_lognode_deltas_by_seq;
   std::map<ghobject_t, lognode_deltas_t> pending_lognode_deltas_by_oid;
   std::map<ghobject_t, transaction_id_t> pending_lognode_deltas_by_oid_reserved;
+  // Number of LogNode merges prepared but not yet committed.
+  size_t num_prepared_lognode_merges = 0;
 
   using backref_entry_query_mset_t = std::multiset<
       backref_entry_t, backref_entry_t::cmp_t>;
@@ -1790,6 +1792,10 @@ public:
     return (it != pending_lognode_deltas_by_oid.end() &&
             !it->second.empty()) ||
            pending_lognode_deltas_by_oid_reserved.contains(oid);
+  }
+
+  bool has_prepared_lognode_merges() const {
+    return num_prepared_lognode_merges > 0;
   }
 
   static constexpr size_t PENDING_MAX_NODE_DELTAS = 18;

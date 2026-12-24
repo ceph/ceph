@@ -2037,6 +2037,7 @@ record_t Cache::prepare_record(
 
     auto oid = b.oid;
     if (b.last_idx_to_delete > 0) {
+      ++num_prepared_lognode_merges;
       // Remove pending deltas already applied to the LogNode list
       // by merge_deltas().
       auto &seqs_by_oid = pending_lognode_deltas_by_oid[oid];
@@ -2467,7 +2468,13 @@ void Cache::complete_commit(
     }
   }
 
-  auto clear_lognode_reservation = [&](const ghobject_t& oid) {
+  auto clear_lognode_reservation = [&](const lognode_delta_t& delta) {
+    if (delta.last_idx_to_delete > 0) {
+      ceph_assert(num_prepared_lognode_merges > 0);
+      --num_prepared_lognode_merges;
+    }
+
+    const auto& oid = delta.oid;
     if (auto it = pending_lognode_deltas_by_oid_reserved.find(oid);
       it != pending_lognode_deltas_by_oid_reserved.end() &&
       it->second == t.get_trans_id()) {
@@ -2483,7 +2490,7 @@ void Cache::complete_commit(
       }
       pending_lognode_deltas_by_seq[start_seq].push_back(p.oid);
       // clear reserved
-      clear_lognode_reservation(p.oid);
+      clear_lognode_reservation(p);
       auto& seqs_by_oid = pending_lognode_deltas_by_oid[p.oid];
       seqs_by_oid.push_back(p);
       DEBUGT("lognode deltas start_seq:{}, oid:{}, oid queue length:{}, \
@@ -2495,7 +2502,7 @@ void Cache::complete_commit(
     assert(t.lognode_deltas.size() > 0);
     for (const auto& p : t.lognode_deltas) {
       // clear reserved
-      clear_lognode_reservation(p.oid);
+      clear_lognode_reservation(p);
     }
   }
 

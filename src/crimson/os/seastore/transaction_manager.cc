@@ -917,7 +917,9 @@ TransactionManager::do_submit_transaction(
     journal->get_trimmer().update_journal_tails(
       cache->get_oldest_dirty_from().value_or(start_seq),
       cache->get_oldest_backref_dirty_from().value_or(start_seq),
-      cache->get_oldest_log_dirty_from().value_or(start_seq));
+      cache->has_prepared_lognode_merges()
+        ? JOURNAL_SEQ_NULL
+        : cache->get_oldest_log_dirty_from().value_or(start_seq));
     if (support_logical_bucket()) {
       for (auto &prefix : tref.get_touched_laddr_prefix()) {
 	logical_bucket->move_to_top(prefix.get_object_prefix());
