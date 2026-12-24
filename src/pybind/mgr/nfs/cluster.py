@@ -238,6 +238,7 @@ class NFSCluster:
             ingress_placement: Optional[str] = None,
             networks: Optional[List[str]] = None,
             clients_per_pool: Optional[int] = None,
+            haproxy_health_check_interval: Optional[str] = None,
     ) -> None:
         if not port:
             port = 2049   # default nfs port
@@ -306,7 +307,8 @@ class NFSCluster:
                                 monitor_port=7000 + port,   # semi-arbitrary, fix me someday
                                 virtual_ip=virtual_ip,
                                 keepalive_only=keepalive_only,
-                                enable_haproxy_protocol=enable_haproxy_protocol)
+                                enable_haproxy_protocol=enable_haproxy_protocol,
+                                health_check_interval=haproxy_health_check_interval)
             completion = self.mgr.apply_ingress(ispec)
             orchestrator.raise_if_exception(completion)
         else:
@@ -382,6 +384,7 @@ class NFSCluster:
             ingress_placement: Optional[str] = None,
             networks: Optional[List[str]] = None,
             clients_per_pool: Optional[int] = None,
+            haproxy_health_check_interval: Optional[str] = None,
     ) -> None:
         try:
             if virtual_ip:
@@ -395,6 +398,9 @@ class NFSCluster:
                 raise NFSInvalidOperation('ingress currently requires a virtual_ip')
             if ingress_mode and not ingress:
                 raise NFSInvalidOperation('--ingress-mode must be passed along with --ingress')
+            if haproxy_health_check_interval and not ingress:
+                raise NFSInvalidOperation(
+                    '--haproxy-health-check-interval must be passed along with --ingress')
             if ingress_mode == IngressType.keepalive_only \
                     and (networks or ip_addrs):
                 raise NFSInvalidOperation(
@@ -440,7 +446,8 @@ class NFSCluster:
                         rdma_port=rdma_port,
                         ingress_placement=ingress_placement,
                         networks=networks,
-                        clients_per_pool=clients_per_pool
+                        clients_per_pool=clients_per_pool,
+                        haproxy_health_check_interval=haproxy_health_check_interval
                     )
                 except Exception:
                     try:
