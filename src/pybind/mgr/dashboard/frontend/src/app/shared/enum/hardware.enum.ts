@@ -1,12 +1,12 @@
-export enum HardwareNameMapping {
-  memory = 'Memory',
-  storage = 'Drive',
-  processors = 'CPU',
-  network = 'Network',
-  power = 'Power supply',
-  fans = 'Fan module',
-  temperatures = 'Temperature'
-}
+export const HardwareNameMapping = {
+  memory: $localize`Memory`,
+  storage: $localize`Drive`,
+  processors: $localize`CPU`,
+  network: $localize`Network interface`,
+  power: $localize`Power sensor`,
+  fans: $localize`Fan sensor`,
+  temperatures: $localize`Temperature sensor`
+} as const;
 
 export interface HardwareHealthCount {
   total: number;
