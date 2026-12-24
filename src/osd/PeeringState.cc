@@ -402,6 +402,13 @@ void PeeringState::update_peer_info(const pg_shard_t &from,
   if (!oinfo.partial_writes_last_complete.empty()&&
       !pool.info.is_nonprimary_shard(from.shard)) {
     bool updated = false;
+    // Shards that were active together can roll a write forward at different
+    // maps: the epochs say nothing, a split may have cut the newer pwlc short.
+    const bool active_together = is_primary() &&
+      oinfo.last_epoch_started == info.last_epoch_started &&
+      std::min(oinfo.partial_writes_last_complete_epoch,
+	       info.partial_writes_last_complete_epoch) >=
+	info.last_epoch_started;
     // oinfo includes partial_writes_last_complete data.
     // Merge this with our copy keeping the most up to date versions
     for (const auto & [shard, versionrange] :
@@ -412,9 +419,11 @@ void PeeringState::update_peer_info(const pg_shard_t &from,
 	  info.partial_writes_last_complete[shard];
 	// Prefer pwlc with a newer epoch, then pwlc with a newer
 	// toversion, then pwlc with an older fromversion.
-	bool newer_epoch = (oinfo.partial_writes_last_complete_epoch >
+	bool same_epoch = (active_together ||
+			   oinfo.partial_writes_last_complete_epoch ==
 			    info.partial_writes_last_complete_epoch);
-	bool same_epoch = (oinfo.partial_writes_last_complete_epoch ==
+	bool newer_epoch = (!same_epoch &&
+			    oinfo.partial_writes_last_complete_epoch >
 			    info.partial_writes_last_complete_epoch);
 	if (newer_epoch ||
 	    (same_epoch && (otoversion > toversion)) ||
