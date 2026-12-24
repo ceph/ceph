@@ -290,6 +290,7 @@ class CephMgrCommands(Directive):
                          'cherrypy.process.servers',
                          'cherrypy._cptree',
                          'cheroot',
+                         'cheroot.makefile',
                          'cheroot.wsgi',
                          'cheroot.ssl',
                          'cheroot.ssl.builtin']
