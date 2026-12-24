@@ -1197,6 +1197,26 @@ TEST_P(LibRadosMiscECPP, ReadAndChange) {
   EXPECT_TRUE(object_has_data(ioctx, oid, "new"));
 }
 
+// A request that changes something can return only little data. If it would
+// return more, the object stays as it is, also for the requests that follow.
+TEST_P(LibRadosMiscPP, LongReadInWriteWithReturnVec) {
+  SKIP_IF_CRIMSON();
+  const std::string oid = "long_read_in_write";
+  const std::string data(4000, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  ReadingWriteOperation op;
+  bufferlist read_bl;
+  int rval = 0;
+  op.read(0, data.length(), &read_bl, &rval);
+  op.write_full(bl_of("new"));
+  EXPECT_EQ(-EOVERFLOW,
+	    ioctx.operate(oid, &op, librados::OPERATION_RETURNVEC));
+  EXPECT_EQ(-EOVERFLOW, rval);
+  EXPECT_EQ(0u, read_bl.length());
+  EXPECT_TRUE(object_has_data(ioctx, oid, data));
+}
+
 // An omap header read must return the header after all the earlier
 // requests: after writes, OMAP_CLEAR, DELETE and CREATE, a clone, a
 // ROLLBACK, and after the primary loads the obc again from the store.

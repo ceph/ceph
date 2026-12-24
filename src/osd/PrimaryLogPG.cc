@@ -4836,17 +4836,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
       op->may_write() &&
       result >= 0) {
     // successful update
-    if (ctx->op->allows_returnvec()) {
-      // enforce reasonable bound on the return buffer sizes
-      for (auto& i : *ctx->ops) {
-	if (i.outdata.length() > cct->_conf->osd_max_write_op_reply_len) {
-	  dout(10) << __func__ << " op " << i << " outdata overflow" << dendl;
-	  result = -EOVERFLOW;  // overall result is overflow
-	  i.rval = -EOVERFLOW;
-	  i.outdata.clear();
-	}
-      }
-    } else {
+    if (!ctx->op->allows_returnvec()) {
       // legacy behavior -- zero result and return data etc.
       ignore_out_data = true;
       result = 0;
@@ -9821,6 +9811,23 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
       // drop request
       dout(20) << __func__ << " full, dropping request (bad client)" << dendl;
       return -EAGAIN;
+    }
+  }
+
+  if (ctx->op->may_write() && ctx->op->allows_returnvec()) {
+    // Enforce a reasonable bound on the return buffer sizes. Do it before
+    // finish_ctx() gives the object its new state.
+    bool overflow = false;
+    for (auto& i : *ctx->ops) {
+      if (i.outdata.length() > cct->_conf->osd_max_write_op_reply_len) {
+	dout(10) << __func__ << " op " << i << " outdata overflow" << dendl;
+	i.rval = -EOVERFLOW;
+	i.outdata.clear();
+	overflow = true;
+      }
+    }
+    if (overflow) {
+      return -EOVERFLOW;  // overall result is overflow
     }
   }
 
