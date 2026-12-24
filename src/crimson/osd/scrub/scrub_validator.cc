@@ -648,14 +648,17 @@ struct object_evaluation_t {
  * is_unsafe_to_repair
  *
  * Repairing a local (Primary's) object that is present, but has a missing or
- * a corrupted object-info, can currently abort in the recovery code when it
- * loads the object's metadata. Such a copy is not marked as missing.
+ * a corrupted object-info or snapset, can currently abort (or never complete)
+ * in the recovery code, when it loads the object's metadata. Such a copy is
+ * not marked as missing.
  */
 bool is_unsafe_to_repair(const shard_evaluation_t &eval)
 {
   return eval.is_primary() &&
     (eval.shard_info.has_info_missing() ||
-     eval.shard_info.has_info_corrupted());
+     eval.shard_info.has_info_corrupted() ||
+     eval.shard_info.has_snapset_missing() ||
+     eval.shard_info.has_snapset_corrupted());
 }
 
 /**

@@ -2431,8 +2431,9 @@ TEST(ScrubVote, LeastDamagedIsOnlyReported) {
   }
 }
 
-/// a missing or a corrupted snapset is reported once, and is repaired,
-/// whichever OSD is the one with the bad copy
+/// a missing or a corrupted snapset is reported once, whichever OSD is the one
+/// with the bad copy. It is repaired, unless it is the Primary's: marking that
+/// copy as missing is not safe, as its metadata cannot be loaded.
 TEST(ScrubVote, BadSnapset) {
   for (const bool is_missing : {true, false}) {
     for (const int bad : {0, 1, 2}) {
@@ -2442,11 +2443,21 @@ TEST(ScrubVote, BadSnapset) {
       } else {
         objs.on(bad).set_attr_len(SS_ATTR, 10);
       }
-      objs.expect_repair(bad == 0 ? 1 : 0, {bad});
       const auto res = objs.scrub();
+      EXPECT_EQ(res.object_errors.size(), 1u);
       EXPECT_TRUE(res.snapset_errors.empty());
       EXPECT_EQ(res.stats.num_shallow_scrub_errors, 1);
       EXPECT_EQ(res.stats.num_deep_scrub_errors, 0);
+      if (bad == 0) {
+        EXPECT_EQ(objs.selected_osd(res), 1);
+        EXPECT_TRUE(res.to_repair.empty());
+
+        // ... but that does not prevent the repair of the other copies
+        objs.on(2).size += 1;
+        objs.expect_repair(1, {2});
+      } else {
+        objs.expect_repair(0, {bad});
+      }
     }
   }
 }
