@@ -13334,20 +13334,22 @@ SnapSetContext *PrimaryLogPG::get_snapset_context(
       ceph_assert(it_ss != attrs->end());
       bv = it_ss->second;
     }
-    ssc = new SnapSetContext(oid.get_snapdir());
-    _register_snapset_context(ssc);
+    // decode before registering the new context: if failing, no context
+    // should be left for later calls to find
+    SnapSet snapset;
     if (bv.length()) {
       bufferlist::const_iterator bvp = bv.begin();
       try {
-	ssc->snapset.decode(bvp);
+        snapset.decode(bvp);
       } catch (const ceph::buffer::error& e) {
         dout(0) << __func__ << " Can't decode snapset: " << e.what() << dendl;
 	return NULL;
       }
-      ssc->exists = true;
-    } else {
-      ssc->exists = false;
     }
+    ssc = new SnapSetContext(oid.get_snapdir());
+    ssc->snapset = std::move(snapset);
+    ssc->exists = (bv.length() > 0);
+    _register_snapset_context(ssc);
   }
   ceph_assert(ssc);
   ssc->ref++;
