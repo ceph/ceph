@@ -29,6 +29,7 @@ import { HostFormComponent } from './host-form/host-form.component';
 import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
 
 const BASE_URL = 'hosts';
+const HOST_DRAIN_LABEL = '_no_schedule';
 
 // Props of columns that display host hardware facts. Used in transformHostsData to mark them unavailable
 const HOST_FACT_PROPS = new Set([
@@ -327,9 +328,7 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
         this.enableMaintenanceBtn = true;
       }
 
-      this.selection.first().labels.includes('_no_schedule')
-        ? (this.draining = true)
-        : (this.draining = false);
+      this.draining = this.isHostDraining(this.selection.first());
     }
   }
 
@@ -444,6 +443,7 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
             if (host['status'] === '') {
               host['status'] = 'available';
             }
+            this.applyHostExecutingState(host);
           });
           this.transformHostsData();
           this.isLoadingHosts = false;
@@ -469,5 +469,17 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
       value !== null &&
       value !== ''
     );
+  }
+
+  private isHostDraining(host: { labels?: string[] }): boolean {
+    return Array.isArray(host?.labels) && host.labels.includes(HOST_DRAIN_LABEL);
+  }
+
+  private applyHostExecutingState(host: { labels?: string[]; cdExecuting?: string }): void {
+    if (this.isHostDraining(host)) {
+      host.cdExecuting = 'draining';
+    } else {
+      delete host.cdExecuting;
+    }
   }
 }

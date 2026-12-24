@@ -252,6 +252,31 @@ describe('HostsComponent', () => {
     expect(component.hosts[0]['raw_capacity']).toEqual('-');
   });
 
+  it('should set cdExecuting to draining when the host has the drain label', () => {
+    const payload = [
+      {
+        hostname: 'draining-host',
+        labels: ['mon', '_no_schedule'],
+        status: '',
+        headers: headers
+      },
+      {
+        hostname: 'available-host',
+        labels: ['osd'],
+        status: '',
+        headers: headers
+      }
+    ];
+    OrchestratorHelper.mockStatus(false);
+    fixture.detectChanges();
+    hostListSpy.and.callFake(() => of(payload));
+
+    component.getHosts(new CdTableFetchDataContext(() => undefined));
+
+    expect(component.hosts[0]['cdExecuting']).toBe('draining');
+    expect(component.hosts[1]['cdExecuting']).toBeUndefined();
+  });
+
   it('should show force maintenance modal when it is safe to stop host', () => {
     const errorMsg = `WARNING: Stopping 1 out of 1 daemons in Grafana service.
                     Service will not be operational with no daemons left. At
