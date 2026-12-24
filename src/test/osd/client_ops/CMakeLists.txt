@@ -27,6 +27,7 @@ target_compile_options(client_ops_model PUBLIC
 add_executable(ceph_test_rados_client_ops
   Cluster.cc
   Runner.cc
+  actors_cephfs.cc
   actors_data.cc
   actors_misc.cc
   actors_omap.cc
