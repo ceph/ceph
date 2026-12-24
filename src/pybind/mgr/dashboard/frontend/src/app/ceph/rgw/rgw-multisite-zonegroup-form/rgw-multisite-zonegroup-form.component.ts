@@ -38,7 +38,6 @@ export class RgwMultisiteZonegroupFormComponent implements OnInit {
   realmList: RgwRealm[] = [];
   zonegroupList: RgwZonegroup[] = [];
   zonegroupNames: string[];
-  isMaster = false;
   placementTargets: UntypedFormArray;
   newZonegroupName: string;
   zonegroupZoneNames: string[];
@@ -91,11 +90,22 @@ export class RgwMultisiteZonegroupFormComponent implements OnInit {
     });
   }
 
-  // A default zonegroup can only exist in the default realm
+  // A default zonegroup can only exist in the default realm and
+  // each realm can have only one master zonegroup
   onRealmChange(realmName: string) {
     if (this.action !== this.actionLabels.CREATE) {
       return;
     }
+    const realm = this.realmList.find((r: RgwRealm) => r.name === realmName);
+    const realmHasMaster =
+      !!realm &&
+      this.zonegroupList.some((zgp) => zgp.is_master === true && zgp.realm_id === realm.id);
+    const masterControl = this.multisiteZonegroupForm.get('master_zonegroup');
+    this.disableMaster = realmHasMaster;
+    // The first zonegroup of a realm must be the master one
+    masterControl.setValue(!realmHasMaster);
+    masterControl.disable();
+
     const defaultControl = this.multisiteZonegroupForm.get('default_zonegroup');
     if (realmName !== this.defaultsInfo['defaultRealmName']) {
       this.disableDefault = true;
@@ -121,16 +131,6 @@ export class RgwMultisiteZonegroupFormComponent implements OnInit {
       this.multisiteInfo[1] !== undefined && this.multisiteInfo[1].hasOwnProperty('zonegroups')
         ? this.multisiteInfo[1]['zonegroups']
         : [];
-    this.zonegroupList.forEach((zgp: any) => {
-      if (zgp.is_master === true && !_.isEmpty(zgp.realm_id)) {
-        this.isMaster = true;
-        this.disableMaster = true;
-      }
-    });
-    if (!this.isMaster) {
-      this.multisiteZonegroupForm.get('master_zonegroup').setValue(true);
-      this.multisiteZonegroupForm.get('master_zonegroup').disable();
-    }
     this.zoneList =
       this.multisiteInfo[2] !== undefined && this.multisiteInfo[2].hasOwnProperty('zones')
         ? this.multisiteInfo[2]['zones']
@@ -160,9 +160,6 @@ export class RgwMultisiteZonegroupFormComponent implements OnInit {
         .get('selectedRealm')
         .setValue(this.defaultsInfo['defaultRealmName']);
       this.onRealmChange(this.defaultsInfo['defaultRealmName']);
-      if (this.disableMaster) {
-        this.multisiteZonegroupForm.get('master_zonegroup').disable();
-      }
     }
     if (this.action === this.actionLabels.EDIT) {
       this.multisiteZonegroupForm.get('zonegroupName').setValue(this.info.data.name);

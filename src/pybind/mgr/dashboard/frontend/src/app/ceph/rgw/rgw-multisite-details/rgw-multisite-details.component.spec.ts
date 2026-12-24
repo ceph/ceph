@@ -209,6 +209,35 @@ describe('RgwMultisiteDetailsComponent', () => {
       expect(component.getDisable()).toBe(component.messages.noDefaultRealm);
     });
   });
+  describe('getDisable scoped to the realm of the node', () => {
+    beforeEach(() => {
+      component.defaultRealmId = 'realm-default';
+      component.realms = [
+        { id: 'realm-default', name: 'default-realm' },
+        { id: 'realm-new', name: 'qa-test' }
+      ] as any;
+      component.zonegroups = [
+        { id: 'zg-1', name: 'zg1', realm_id: 'realm-default', master_zone: 'zone-1' },
+        { id: 'zg-2', name: 'zg2', realm_id: 'realm-new', master_zone: '' }
+      ] as any;
+    });
+
+    it('should not be blocked by a zonegroup without a master zone in another realm', () => {
+      const realmNode = { data: { type: 'realm', name: 'default-realm' } };
+      const zonegroupNode = { data: { type: 'zonegroup', name: 'zg1', parent: 'default-realm' } };
+      expect(component.getDisable('realm', realmNode)).toBe(false);
+      expect(component.getDisable('zonegroup', zonegroupNode)).toBe(false);
+    });
+
+    it('should be blocked by a zonegroup without a master zone in the same realm', () => {
+      const zonegroupNode = { data: { type: 'zonegroup', name: 'zg2', parent: 'qa-test' } };
+      const zoneNode = { data: { type: 'zone', name: 'z', second_parent: 'qa-test' } };
+      expect(component.getDisable('zonegroup', zonegroupNode)).toBe(
+        component.messages.noMasterZone
+      );
+      expect(component.getDisable('zone', zoneNode)).toBe(component.messages.noMasterZone);
+    });
+  });
 
   describe('multisite create table actions', () => {
     const createFixture = (rgwPermissions: string[]) => {
