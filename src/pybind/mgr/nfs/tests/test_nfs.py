@@ -11,7 +11,7 @@ from mgr_module import MgrModule, NFS_POOL_NAME
 
 from rados import ObjectNotFound
 
-from ceph.deployment.service_spec import NFSServiceSpec, PlacementSpec
+from ceph.deployment.service_spec import NFSServiceSpec, PlacementSpec, IngressSpec
 from ceph.utils import with_units_to_int, bytes_to_human
 from nfs import Module
 from nfs.export import ExportMgr, normalize_path
@@ -1791,6 +1791,147 @@ EXPORT {
 
     def test_cluster_info_enable_nfs_metrics(self):
         self._do_mock_test(self._do_test_cluster_info_enable_nfs_metrics)
+
+    def _do_test_cluster_info_ingress_haproxy_protocol_mismatch(self):
+        nfs_mod = Module('nfs', '', '')
+        cluster = NFSCluster(nfs_mod)
+        nfs_services = [
+            ServiceDescription(
+                spec=NFSServiceSpec(service_id=self.cluster_id, enable_haproxy_protocol=False)
+            )
+        ]
+        ingress_services = [
+            ServiceDescription(
+                spec=IngressSpec(
+                    service_id=f'nfs.{self.cluster_id}',
+                    backend_service=f'nfs.{self.cluster_id}',
+                    virtual_ip='192.168.14.4/24',
+                    enable_haproxy_protocol=True,
+                ),
+                virtual_ip='192.168.14.4/24',
+                ports=[2056, 9056],
+            )
+        ]
+
+        def mock_describe_service(cls, *args, **kwargs):
+            if kwargs['service_type'] == 'nfs':
+                return OrchResult(nfs_services)
+            if kwargs['service_type'] == 'ingress':
+                return OrchResult(ingress_services)
+            return OrchResult([])
+
+        with mock.patch('nfs.module.Module.describe_service', mock_describe_service):
+            out = cluster.show_nfs_cluster_info(self.cluster_id)
+
+        assert out == {"foo": {
+            "deployment_type": "active-passive",
+            "virtual_ip": "192.168.14.4",
+            "backend": [],
+            "placement": {},
+            "enable_nfsv3": False,
+            "enable_rdma": False,
+            "enable_nfs_metrics": False,
+            "ingress_mode": "haproxy-standard",
+            "port": 2056,
+            "monitor_port": 9056,
+        }}
+
+    def test_cluster_info_ingress_haproxy_protocol_mismatch(self):
+        self._do_mock_test(self._do_test_cluster_info_ingress_haproxy_protocol_mismatch)
+
+    def _do_test_cluster_info_ingress_haproxy_protocol_enabled(self):
+        nfs_mod = Module('nfs', '', '')
+        cluster = NFSCluster(nfs_mod)
+        nfs_services = [
+            ServiceDescription(
+                spec=NFSServiceSpec(service_id=self.cluster_id, enable_haproxy_protocol=True)
+            )
+        ]
+        ingress_services = [
+            ServiceDescription(
+                spec=IngressSpec(
+                    service_id=f'nfs.{self.cluster_id}',
+                    backend_service=f'nfs.{self.cluster_id}',
+                    virtual_ip='192.168.14.4/24',
+                    enable_haproxy_protocol=True,
+                ),
+                virtual_ip='192.168.14.4/24',
+                ports=[2056, 9056],
+            )
+        ]
+
+        def mock_describe_service(cls, *args, **kwargs):
+            if kwargs['service_type'] == 'nfs':
+                return OrchResult(nfs_services)
+            if kwargs['service_type'] == 'ingress':
+                return OrchResult(ingress_services)
+            return OrchResult([])
+
+        with mock.patch('nfs.module.Module.describe_service', mock_describe_service):
+            out = cluster.show_nfs_cluster_info(self.cluster_id)
+
+        assert out == {"foo": {
+            "deployment_type": "active-passive",
+            "virtual_ip": "192.168.14.4",
+            "backend": [],
+            "placement": {},
+            "enable_nfsv3": False,
+            "enable_rdma": False,
+            "enable_nfs_metrics": False,
+            "ingress_mode": "haproxy-protocol",
+            "port": 2056,
+            "monitor_port": 9056,
+        }}
+
+    def test_cluster_info_ingress_haproxy_protocol_enabled(self):
+        self._do_mock_test(self._do_test_cluster_info_ingress_haproxy_protocol_enabled)
+
+    def _do_test_cluster_info_ingress_keepalive_only(self):
+        nfs_mod = Module('nfs', '', '')
+        cluster = NFSCluster(nfs_mod)
+        nfs_services = [
+            ServiceDescription(
+                spec=NFSServiceSpec(service_id=self.cluster_id, enable_haproxy_protocol=False)
+            )
+        ]
+        ingress_services = [
+            ServiceDescription(
+                spec=IngressSpec(
+                    service_id=f'nfs.{self.cluster_id}',
+                    backend_service=f'nfs.{self.cluster_id}',
+                    virtual_ip='192.168.14.4/24',
+                    keepalive_only=True,
+                ),
+                virtual_ip='192.168.14.4/24',
+                ports=[2049, 9049],
+            )
+        ]
+
+        def mock_describe_service(cls, *args, **kwargs):
+            if kwargs['service_type'] == 'nfs':
+                return OrchResult(nfs_services)
+            if kwargs['service_type'] == 'ingress':
+                return OrchResult(ingress_services)
+            return OrchResult([])
+
+        with mock.patch('nfs.module.Module.describe_service', mock_describe_service):
+            out = cluster.show_nfs_cluster_info(self.cluster_id)
+
+        assert out == {"foo": {
+            "deployment_type": "active-passive",
+            "virtual_ip": "192.168.14.4",
+            "backend": [],
+            "placement": {},
+            "enable_nfsv3": False,
+            "enable_rdma": False,
+            "enable_nfs_metrics": False,
+            "ingress_mode": "keepalive-only",
+            "port": 2049,
+            "monitor_port": 9049,
+        }}
+
+    def test_cluster_info_ingress_keepalive_only(self):
+        self._do_mock_test(self._do_test_cluster_info_ingress_keepalive_only)
 
     def _do_test_cluster_config(self):
         nfs_mod = Module('nfs', '', '')

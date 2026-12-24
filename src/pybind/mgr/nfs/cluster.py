@@ -696,6 +696,21 @@ class NFSCluster:
         ingress_port: Optional[int] = None
         monitor_port: Optional[int] = None
 
+        deployment_type = "standalone"
+        placement = None
+        enable_nfsv3 = False
+        enable_rdma = False
+        enable_nfs_metrics = False
+        clients_per_pool = None
+
+        nfs_spec = get_nfs_spec_for_cluster(self.mgr, cluster_id)
+        if nfs_spec:
+            placement = nfs_spec.placement
+            enable_nfsv3 = bool(getattr(nfs_spec, 'enable_nfsv3', False))
+            enable_rdma = bool(getattr(nfs_spec, 'enable_rdma', False))
+            enable_nfs_metrics = bool(getattr(nfs_spec, 'enable_nfs_metrics', False))
+            clients_per_pool = getattr(nfs_spec, 'clients_per_pool', None)
+
         sc = self.mgr.describe_service(
             service_type='ingress',
             service_name=f'ingress.nfs.{cluster_id}'
@@ -708,7 +723,7 @@ class NFSCluster:
                 virtual_ip = svc.virtual_ip.split('/')[0] if svc.virtual_ip else None
                 if spec.keepalive_only:
                     ingress_mode = IngressType.keepalive_only
-                elif spec.enable_haproxy_protocol:
+                elif nfs_spec and nfs_spec.enable_haproxy_protocol:
                     ingress_mode = IngressType.haproxy_protocol
                 else:
                     ingress_mode = IngressType.haproxy_standard
@@ -748,21 +763,6 @@ class NFSCluster:
                 continue
 
         backends.sort(key=lambda x: x["hostname"])
-
-        deployment_type = "standalone"
-        placement = None
-        enable_nfsv3 = False
-        enable_rdma = False
-        enable_nfs_metrics = False
-        clients_per_pool = None
-
-        nfs_spec = get_nfs_spec_for_cluster(self.mgr, cluster_id)
-        if nfs_spec:
-            placement = nfs_spec.placement
-            enable_nfsv3 = bool(getattr(nfs_spec, 'enable_nfsv3', False))
-            enable_rdma = bool(getattr(nfs_spec, 'enable_rdma', False))
-            enable_nfs_metrics = bool(getattr(nfs_spec, 'enable_nfs_metrics', False))
-            clients_per_pool = getattr(nfs_spec, 'clients_per_pool', None)
 
         if ingress_mode:
             if placement and placement.count and placement.count > 1:
