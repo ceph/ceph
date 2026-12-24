@@ -622,17 +622,16 @@ private:
   /**
    * scrub_process_inconsistent
    *
-   * Process inconsistent objects found during scrub and initiate repairs.
+   * Initiate the repair of the damaged objects found by the scrub, by marking
+   * them as missing on the shards to be repaired.
    * Similar to classic OSD's ScrubBackend::scrub_process_inconsistent().
-   * Spawns async repair operations in the background.
    *
-   * @param object_errors Vector of inconsistent objects with error details
-   * @param object_hoids Map from full hobject_t to hobject_t with correct hash
+   * @param to_repair for each object: the shards to repair, as determined by
+   *                  the validator (see chunk_result_t::to_repair)
    * @return Number of object copies being repaired
    */
   int scrub_process_inconsistent(
-    const std::vector<inconsistent_obj_wrapper>& object_errors,
-    const std::map<hobject_t, hobject_t>& object_hoids);
+    const std::vector<object_repair_t>& to_repair);
 
   /**
    * repair_object

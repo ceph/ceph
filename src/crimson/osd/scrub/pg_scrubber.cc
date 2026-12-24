@@ -2135,9 +2135,8 @@ void PGScrubber::emit_chunk_result(
     m_total_error_count += result.stats.num_scrub_errors;
 
     // If this is a repair scrub, initiate repairs for inconsistent objects
-    // Use the object_hoids map which has the correct hobject_t with hash
     if (m_is_repair) {
-      int fixed = scrub_process_inconsistent(result.object_errors, result.object_hoids);
+      const int fixed = scrub_process_inconsistent(result.to_repair);
       m_fixed_count += fixed;
       m_objects_repaired += fixed;
       DEBUGDPP("Initiated repair for {} object copies", pg, fixed);
@@ -2231,134 +2230,22 @@ bool PGScrubber::start_digest_updates()
 }
 
 int PGScrubber::scrub_process_inconsistent(
-  const std::vector<inconsistent_obj_wrapper>& object_errors,
-  const std::map<hobject_t, hobject_t>& object_hoids)
+  const std::vector<object_repair_t>& to_repair)
 {
   LOG_PREFIX(PGScrubber::scrub_process_inconsistent);
   DEBUGDPP("Processing {} inconsistent objects for repair",
-           pg, object_errors.size());
+           pg, to_repair.size());
 
   int fixed_count = 0;
-
-  for (const auto& obj_error : object_errors) {
-    // Find the full hobject_t by matching name + snap + nspace.
-    auto it = std::find_if(
-      object_hoids.begin(), object_hoids.end(),
-      [&obj_error](const auto& kv) {
-        return kv.first.oid.name == obj_error.object.name &&
-               kv.first.snap == snapid_t{obj_error.object.snap} &&
-               kv.first.nspace == obj_error.object.nspace &&
-               kv.first.get_key() == obj_error.object.locator;
-      });
-    if (it == object_hoids.end()) {
-      ERRORDPP("Could not find hobject_t for inconsistent object: name={}",
-               pg, obj_error.object.name);
-      continue;
-    }
-
-    const hobject_t& oid = it->second;
-    DEBUGDPP("Found object {} with hash {:x}", pg, oid, oid.get_hash());
-
-    // Find the authoritative shard and the shards with errors.
-    pg_shard_t auth_shard;
-    const librados::shard_info_t* auth_shard_info = nullptr;
-    std::set<pg_shard_t> bad_shards;
-
-    // Also track clean shards (no errors) to use as fallback repair source
-    // when the selected auth shard itself has errors.
-    pg_shard_t clean_shard;
-    const librados::shard_info_t* clean_shard_info = nullptr;
-
-    // Iterate through all shards to find auth and bad ones
-    for (const auto& [shard_id, shard_info] : obj_error.shards) {
-      pg_shard_t pg_shard(shard_id.osd, shard_id_t(shard_id.shard));
-
-      if (shard_info.selected_oi) {
-        // This is the authoritative shard
-        auth_shard = pg_shard;
-        auth_shard_info = &shard_info;
-      }
-
-      if (!shard_info.has_errors() && !clean_shard_info) {
-        // Track the first clean shard as a potential fallback repair source
-        clean_shard = pg_shard;
-        clean_shard_info = &shard_info;
-      }
-
-      if (shard_info.has_errors()) {
-        // Repairing a primary-local object that is present but has missing/
-        // corrupted OI metadata can currently abort in recovery metadata load.
-        // Skip marking that local copy missing; keep repairing other shards.
-        if (pg_shard == pg.get_pg_whoami() &&
-            (shard_info.has_info_missing() || shard_info.has_info_corrupted())) {
-          DEBUGDPP("Skipping unsafe local repair mark for {} on shard {} (info missing/corrupted)",
-                   pg, oid, pg_shard);
-          continue;
-        }
-        bad_shards.insert(pg_shard);
-      }
-    }
-
-    if (auth_shard_info) {
-      if (auth_shard_info->has_errors() && clean_shard_info) {
-        // The selected auth shard itself has errors (e.g. OMAP_DIGEST_MISMATCH_INFO
-        // set after auth selection because the primary's omap differs from its OI).
-        // It cannot repair itself by copying from itself — use a clean shard as the
-        // actual repair source, and also mark the auth shard as bad so recovery
-        // overwrites it from the clean copy.
-        DEBUGDPP("Auth shard {} has errors, switching repair source to clean shard {}",
-                 pg, auth_shard, clean_shard);
-        auth_shard = clean_shard;
-        auth_shard_info = clean_shard_info;
-      }
-      // Never mark the repair source shard as missing.
-      bad_shards.erase(auth_shard);
-    }
-
-    if (!bad_shards.empty() && auth_shard_info) {
-      // Get the version from the authoritative shard's object_info.
-      // Classic OSD (scrub_backend.cc repair_object()) calls ceph_abort() if
-      // the auth-shard OI cannot be decoded, because auth selection guarantees
-      // a decodable OI.  We log an error and skip instead, but we must NOT
-      // count the object as fixed when that happens — counting before the
-      // decode would falsely satisfy (m_fixed_count == total_errors) and clear
-      // PG_STATE_INCONSISTENT even though no repair was performed.
-      std::optional<eversion_t> repair_version;
-      try {
-        object_info_t oi;
-        auto it = auth_shard_info->attrs.find(OI_ATTR);
-        if (it != auth_shard_info->attrs.end()) {
-          auto bliter = it->second.cbegin();
-          decode(oi, bliter);
-          repair_version = oi.version;
-          DEBUGDPP("Got version {} from authoritative shard {} for object {}, is_data_digest={} data_digest=0x{:x} flags=0x{:x}",
-                   pg, *repair_version, auth_shard, oid, oi.is_data_digest(), oi.data_digest, (uint32_t)oi.flags);
-        } else {
-          ERRORDPP("Authoritative shard {} missing OI_ATTR for object {}",
-                   pg, auth_shard, oid);
-        }
-      } catch (...) {
-        ERRORDPP("Failed to decode object_info for {}, skipping repair for this object",
-                 pg, oid);
-      }
-
-      if (!repair_version.has_value()) {
-        DEBUGDPP("Skipping repair mark for {} due to missing authoritative version", pg, oid);
-        continue;
-      }
-
-      // Mark objects as missing on bad shards and count them as fixed only
-      // after the repair is actually queued (matches scrub_backend.cc:376/383
-      // where fixed_cnt is incremented after repair_object() succeeds).
-      for (const auto& bad_shard : bad_shards) {
-        pg.peering_state.force_object_missing(bad_shard, oid, *repair_version);
-        DEBUGDPP("Marked object {} as missing on shard {} with version {}",
-                 pg, oid, bad_shard, *repair_version);
-      }
-      fixed_count += bad_shards.size();
-    }
+  for (const auto& obj : to_repair) {
+    // the validator never lists the source as one of the shards to repair
+    ceph_assert(!obj.bad_shards.contains(obj.source));
+    DEBUGDPP("Marking object {} as missing on shards {}. Source: {} version: {}",
+             pg, obj.oid, obj.bad_shards, obj.source, obj.version);
+    pg.peering_state.force_object_missing(
+      obj.bad_shards, obj.oid, obj.version);
+    fixed_count += obj.bad_shards.size();
   }
-
   return fixed_count;
 }
 

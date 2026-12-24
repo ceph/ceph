@@ -2080,6 +2080,165 @@ TEST(ReplicaSnapsetErrors, SkippedWhenReplicaHasOtherErrors) {
   EXPECT_GE(ret.object_errors.size(), 1u);
 }
 
+// ============================================================================
+// Selecting the authoritative copy, and the shards to repair
+// ============================================================================
+
+/**
+ * ReplicatedCopies
+ *
+ * The copies of one (head) object, as held by the OSDs of a replicated PG.
+ * All are created identical (and correct), to be modified by the tests.
+ * OSD 0 is the Primary.
+ */
+struct ReplicatedCopies {
+  static constexpr uint32_t DATA_DIGEST = 0x11;
+  static constexpr uint32_t OMAP_DIGEST = 0x22;
+  static constexpr const char *USER_ATTR = "_user_attr";
+
+  const std::string name{"voted_obj"};
+  const hobject_t hoid{so_builder_t::make_hoid(name)};
+  /// nullopt: the object is missing on that OSD
+  std::vector<std::optional<so_builder_t>> copies;
+  bool is_repair{false};
+
+  explicit ReplicatedCopies(int replicas) {
+    auto copy = so_builder_t::make_head(name).set_size(64);
+    copy.add_attr(USER_ATTR, 8);
+    copy.digest_present = true;
+    copy.digest = DATA_DIGEST;
+    copy.omap_digest_present = true;
+    copy.omap_digest = OMAP_DIGEST;
+    copy.mut_oi([](auto oi) {
+      oi->version = eversion_t{10, 100};
+      oi->set_data_digest(DATA_DIGEST);
+      oi->set_omap_digest(OMAP_DIGEST);
+      return oi;
+    });
+    copies.assign(replicas, copy);
+  }
+
+  so_builder_t &on(int osd) {
+    return *copies.at(osd);
+  }
+
+  template <typename F>
+  void for_each(F &&f) {
+    for (int osd = 0; osd < std::ssize(copies); ++osd) {
+      f(on(osd), osd);
+    }
+  }
+
+  static void set_version(so_builder_t &copy, version_t v) {
+    copy.mut_oi([v](auto oi) {
+      oi->version = eversion_t{10, v};
+      return oi;
+    });
+  }
+
+  static void set_user_attr(so_builder_t &copy, const std::string &val) {
+    copy.attrs_raw[USER_ATTR] = val;
+  }
+
+  /// the data digest recorded in the object-info does not match the data
+  static void set_stale_recorded_digest(so_builder_t &copy) {
+    copy.mut_oi([](auto oi) {
+      oi->set_data_digest(DATA_DIGEST + 1);
+      return oi;
+    });
+  }
+
+  crimson::osd::scrub::chunk_result_t scrub() const {
+    const crimson::osd::scrub::chunk_validation_policy_t policy {
+      pg_shard_t(0, shard_id_t::NO_SHARD),
+      TEST_MAX_OBJECT_SIZE,
+      std::string{TEST_INTERNAL_NAMESPACE},
+      TEST_OMAP_KEY_LIMIT,
+      TEST_OMAP_BYTES_LIMIT,
+      spg_t{},
+      "deep-scrub",
+      is_repair
+    };
+    crimson::osd::scrub::scrub_map_set_t maps;
+    for (int osd = 0; osd < std::ssize(copies); ++osd) {
+      auto &map = maps[pg_shard_t(osd, shard_id_t::NO_SHARD)];
+      if (copies[osd]) {
+        map.objects[hoid] = copies[osd]->get();
+      }
+    }
+    DoutPrefix dpp(nullptr, ceph_subsys_test, "test_crimson_scrub");
+    return crimson::osd::scrub::validate_chunk(dpp, policy, maps);
+  }
+
+  /// the OSD reported as holding the selected copy. -1 if there is none
+  static int selected_osd(const crimson::osd::scrub::chunk_result_t &res) {
+    int selected = -1;
+    for (const auto &obj_error : res.object_errors) {
+      for (const auto &[shard, shard_info] : obj_error.shards) {
+        if (shard_info.selected_oi) {
+          EXPECT_EQ(selected, -1) << "more than one copy selected";
+          selected = shard.osd;
+        }
+      }
+    }
+    return selected;
+  }
+
+  /// scrub, and verify which copy is selected and which are to be repaired
+  void expect_repair(int source, const std::set<int> &bad_osds) const {
+    const auto res = scrub();
+    ASSERT_EQ(res.object_errors.size(), 1u);
+    EXPECT_EQ(selected_osd(res), source);
+    ASSERT_EQ(res.to_repair.size(), 1u);
+    const auto &repair = res.to_repair.front();
+    EXPECT_EQ(repair.oid, hoid);
+    EXPECT_EQ(repair.source.osd, source);
+    EXPECT_EQ(repair.version,
+              copies.at(source)->get_attr_encoded<object_info_t>(
+                OI_ATTR)->version);
+    std::set<int> to_repair;
+    for (const auto &shard : repair.bad_shards) {
+      to_repair.insert(shard.osd);
+    }
+    EXPECT_EQ(to_repair, bad_osds);
+  }
+};
+
+TEST(ScrubRepairPlan, NothingToRepair) {
+  const auto res = ReplicatedCopies{3}.scrub();
+  EXPECT_TRUE(res.object_errors.empty());
+  EXPECT_TRUE(res.to_repair.empty());
+}
+
+/// no shard-level error is reported for a copy that only differs in its user
+/// attributes. It is to be repaired nevertheless.
+TEST(ScrubRepairPlan, DifferingUserAttr) {
+  ReplicatedCopies objs{3};
+  objs.set_user_attr(objs.on(2), "modified");
+  objs.expect_repair(0, {2});
+}
+
+TEST(ScrubRepairPlan, MissingAndDamaged) {
+  ReplicatedCopies objs{3};
+  objs.copies[1].reset();
+  objs.on(2).size += 1;
+  objs.expect_repair(0, {1, 2});
+}
+
+/// marking the Primary's copy as missing is not safe if its object-info is
+/// not readable
+TEST(ScrubRepairPlan, PrimaryWithNoObjectInfo) {
+  ReplicatedCopies objs{3};
+  objs.on(0).attrs_raw.erase(OI_ATTR);
+  const auto res = objs.scrub();
+  EXPECT_EQ(res.object_errors.size(), 1u);
+  EXPECT_TRUE(res.to_repair.empty());
+
+  // ... but that does not prevent the repair of the other copies
+  objs.on(2).size += 1;
+  objs.expect_repair(1, {2});
+}
+
 // Stub definitions for scrub_machine.cc / scrub_reservations.cc symbols that
 // the boost statechart template graph pulls in via the test TU, but are never
 // actually called in these unit tests (which never enter Scrubbing or replica

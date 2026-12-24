@@ -364,7 +364,70 @@ struct object_evaluation_t {
   // and the object is not counted as inconsistent.
   // Matches classic ScrubBackend::m_current_obj.fix_digest.
   bool fix_digest{false};
+
+  // set if the object is damaged, and there is a copy to repair it from
+  std::optional<object_repair_t> repair;
 };
+
+/**
+ * is_unsafe_to_repair
+ *
+ * Repairing a local (Primary's) object that is present, but has a missing or
+ * a corrupted object-info, can currently abort in the recovery code when it
+ * loads the object's metadata. Such a copy is not marked as missing.
+ */
+bool is_unsafe_to_repair(const shard_evaluation_t &eval)
+{
+  return eval.is_primary() &&
+    (eval.shard_info.has_info_missing() ||
+     eval.shard_info.has_info_corrupted());
+}
+
+/**
+ * plan_repair
+ *
+ * Name the shards to be repaired, and the source to be used.
+ *
+ * @param auth the copy all others were compared to
+ * @param differing the shards found to differ from 'auth'
+ */
+std::optional<object_repair_t> plan_repair(
+  const hobject_t &hoid,
+  const std::vector<shard_evaluation_t> &shards,
+  const shard_evaluation_t &auth,
+  const std::set<pg_shard_t> &differing)
+{
+  const shard_evaluation_t *source = &auth;
+  if (auth.has_errors()) {
+    // The selected copy is itself damaged. Prefer a copy with no errors, if
+    // there is one. That copy naturally differs from 'auth'.
+    const auto clean = std::find_if(
+      shards.begin(), shards.end(),
+      [](const auto &eval) {
+        return !eval.has_errors() && eval.object_info;
+      });
+    if (clean != shards.end()) {
+      source = &*clean;
+    }
+  }
+  if (!source->object_info) {
+    return std::nullopt;
+  }
+
+  object_repair_t ret{hoid, source->source, source->object_info->version, {}};
+  for (const auto &eval : shards) {
+    const bool is_bad = eval.has_errors() ||
+      (source == &auth && differing.contains(eval.source));
+    if (&eval != source && is_bad && !is_unsafe_to_repair(eval)) {
+      ret.bad_shards.insert(eval.source);
+    }
+  }
+  if (ret.bad_shards.empty()) {
+    return std::nullopt;
+  }
+  return ret;
+}
+
 object_evaluation_t evaluate_object(
   const chunk_validation_policy_t &policy,
   const hobject_t &hoid,
@@ -505,18 +568,21 @@ object_evaluation_t evaluate_object(
     // (no DATA_DIGEST_MISMATCH in any cross-shard comparison).
     // Matches classic auth_selection_t::digest_match (scrub_backend.cc).
     bool digest_match = true;
-    std::for_each(
-      shards.begin(), shards.end(),
-      [&policy, &hoid, actual_auth, &iow, &digest_match](auto &cand_eval) {
-        if (&cand_eval != actual_auth) {
-          auto err = compare_candidate_to_authoritative(
-            policy, hoid, *actual_auth, cand_eval);
-          iow.merge(err);
-          if (err.errors & librados::obj_err_t::DATA_DIGEST_MISMATCH) {
-            digest_match = false;
-          }
-        }
-      });
+    std::set<pg_shard_t> differing;
+    for (auto &cand_eval : shards) {
+      if (&cand_eval == actual_auth) {
+        continue;
+      }
+      const auto err = compare_candidate_to_authoritative(
+        policy, hoid, *actual_auth, cand_eval);
+      iow.merge(err);
+      if (err.errors) {
+        differing.insert(cand_eval.source);
+      }
+      if (err.errors & librados::obj_err_t::DATA_DIGEST_MISMATCH) {
+        digest_match = false;
+      }
+    }
 
     // Classic fix_digest path (scrub_backend.cc lines 1318-1331):
     // In repair mode, for a replicated pool with >1 shard, when all shards
@@ -533,6 +599,9 @@ object_evaluation_t evaluate_object(
       ret.fix_digest = true;
       actual_auth->shard_info.clear_data_digest_mismatch_info();
     }
+
+    // (must follow the clearing of the auth's error flag above)
+    ret.repair = plan_repair(hoid, shards, *actual_auth, differing);
   } else if (maps.size() == 1) {
     // Comparison is intentionally skipped when auth has blocking shallow errors.
     // For single-copy pools, preserve auth shard metadata so snapshot validation
@@ -1044,6 +1113,9 @@ chunk_result_t validate_chunk(
     if (eval.inconsistency) {
       ret.object_errors.push_back(*eval.inconsistency);
       ret.object_hoids[oid] = oid;
+      if (eval.repair) {
+        ret.to_repair.push_back(*eval.repair);
+      }
     }
 
     // Check whether we need to write back computed digests to oi.
