@@ -1274,9 +1274,28 @@ bool rgw::auth::RoleApplier::is_identity(const Principal& p) const {
   } else if (p.is_account()) {
     return match_account_or_tenant(role.account, role.tenant,
                                    p.get_account());
+  } else if (role.account && (p.is_role() || p.is_assumed_role())) {
+    // a role in an account is named by the account id. its tenant is
+    // shared by the tenant's own roles and by every other account of the
+    // tenant, any of which may have a role of the same name
+    if (p.get_account() != role.account->id) {
+      return false;
+    }
+    if (p.is_role()) {
+      std::string_view no_subuser;
+      return match_principal(role.path, role.name, no_subuser, p.get_id());
+    }
+    // the session is named by role name, as AWS names it, or by path and
+    // name, as AssumedRoleUser::generateAssumedRoleUser() does
+    const string by_name = role.name + "/" + token_attrs.role_session_name;
+    std::string_view path = role.path;
+    if (!path.empty()) {
+      path.remove_prefix(1); // leading / was matched by ":assumed-role/"
+    }
+    return p.get_role_session() == by_name
+        || p.get_role_session() == string(path) + by_name;
   } else if (p.is_role()) {
     std::string_view no_subuser;
-    // account roles can match both account- and tenant-based arns
     return match_account_or_tenant(role.account, role.tenant, p.get_account())
         && match_principal(role.path, role.name, no_subuser, p.get_id());
   } else if (p.is_assumed_role()) {
