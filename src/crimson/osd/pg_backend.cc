@@ -1474,40 +1474,23 @@ PGBackend::rm_xattr(
   return rm_xattr_iertr::now();
 }
 
-using get_omap_ertr =
-  crimson::os::FuturizedStore::Shard::read_errorator::extend<
-    crimson::ct_error::enodata>;
-using get_omap_iertr =
-  ::crimson::interruptible::interruptible_errorator<
-    ::crimson::osd::IOInterruptCondition,
-    get_omap_ertr>;
-static
-get_omap_iertr::future<
+PGBackend::omap_read_iertr::future<
   crimson::os::FuturizedStore::Shard::omap_values_t>
-maybe_get_omap_vals_by_keys(
-  crimson::os::BackendStore store,
-  const crimson::os::CollectionRef& coll,
+PGBackend::omap_get_values(
   const object_info_t& oi,
-  const std::set<std::string>& keys_to_get)
+  const std::set<std::string>& keys)
 {
   if (oi.is_omap()) {
     return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_get_values>(
-      store, coll, ghobject_t{oi.soid}, keys_to_get, 0);
+      store, coll, ghobject_t{oi.soid}, keys, 0);
   } else {
     logger().error("{} on {}: backend has no OMAP support",__func__, oi.soid);
     return crimson::ct_error::enodata::make();
   }
 }
 
-using get_omap_iterate_ertr =
-  crimson::os::FuturizedStore::Shard::read_errorator::extend<
-    crimson::ct_error::enodata>;
-using omap_iterate_cb_t = crimson::os::FuturizedStore::Shard::omap_iterate_cb_t;
-static
-get_omap_iterate_ertr::future<ObjectStore::omap_iter_ret_t>
-maybe_do_omap_iterate(
-  crimson::os::BackendStore store,
-  const crimson::os::CollectionRef& coll,
+PGBackend::omap_read_iertr::future<ObjectStore::omap_iter_ret_t>
+PGBackend::omap_iterate(
   const object_info_t& oi,
   ObjectStore::omap_iter_seek_t start_from,
   omap_iterate_cb_t callback)
@@ -1519,6 +1502,14 @@ maybe_do_omap_iterate(
     logger().error("{} on {}: backend has no OMAP support",__func__, oi.soid);
     return crimson::ct_error::enodata::make();
   }
+}
+
+PGBackend::ll_read_ierrorator::future<ceph::bufferlist>
+PGBackend::omap_get_header(
+  const object_info_t& oi,
+  uint32_t op_flags)
+{
+  return omap_get_header(coll, ghobject_t{oi.soid}, op_flags);
 }
 
 PGBackend::ll_read_ierrorator::future<ceph::bufferlist>
@@ -1543,7 +1534,7 @@ PGBackend::omap_get_header(
   const std::optional<ceph::bufferlist>& cached_header,
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats,
-  uint32_t op_flags) const
+  uint32_t op_flags)
 {
   if (os.oi.is_omap() && cached_header) {
     osd_op.outdata = *cached_header;
@@ -1552,7 +1543,7 @@ PGBackend::omap_get_header(
     return seastar::now();
   } else if (os.oi.is_omap()) {
     return omap_get_header(
-      coll, ghobject_t{os.oi.soid}, CEPH_OSD_OP_FLAG_FADVISE_DONTNEED
+      os.oi, CEPH_OSD_OP_FLAG_FADVISE_DONTNEED
     ).safe_then_interruptible(
       [&delta_stats, &osd_op] (ceph::bufferlist&& header) {
         osd_op.outdata = std::move(header);
@@ -1572,7 +1563,7 @@ PGBackend::ll_read_ierrorator::future<>
 PGBackend::omap_get_keys(
   const ObjectState& os,
   OSDOp& osd_op,
-  object_stat_sum_t& delta_stats) const
+  object_stat_sum_t& delta_stats)
 {
   if (!os.exists || os.oi.is_whiteout()) {
     logger().debug("object does not exist: {}", os.oi.soid);
@@ -1608,8 +1599,8 @@ PGBackend::omap_get_keys(
     return ObjectStore::omap_iter_ret_t::NEXT;
   };
 
-  co_await maybe_do_omap_iterate(store, coll, os.oi, start_from, callback
-  ).safe_then([&delta_stats, &osd_op, &result, &num, &truncated](auto ret){
+  co_await omap_iterate(os.oi, start_from, callback
+  ).safe_then_interruptible([&delta_stats, &osd_op, &result, &num, &truncated](auto ret){
     if (ret != ObjectStore::omap_iter_ret_t::STOP) {
       logger().warn("omap_iterate not meet a stop condition");
     }
@@ -1618,7 +1609,7 @@ PGBackend::omap_get_keys(
     encode(truncated, osd_op.outdata);
     delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
     delta_stats.num_rd++;
-  }).handle_error(
+  }).handle_error_interruptible(
     crimson::ct_error::enodata::handle([&osd_op] {
       uint32_t num = 0;
       bool truncated = false;
@@ -1667,7 +1658,7 @@ PGBackend::omap_cmp_iertr::future<>
 PGBackend::omap_cmp(
   const ObjectState& os,
   OSDOp& osd_op,
-  object_stat_sum_t& delta_stats) const
+  object_stat_sum_t& delta_stats)
 {
   if (!os.exists || os.oi.is_whiteout()) {
     logger().debug("object does not exist: {}", os.oi.soid);
@@ -1688,9 +1679,12 @@ PGBackend::omap_cmp(
     for (auto &i: assertions) {
       to_get.insert(i.first);
     }
-    return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_get_values>(
-      store, coll, ghobject_t{os.oi.soid}, to_get, 0)
-      .safe_then([=, &osd_op] (auto&& out) -> omap_cmp_iertr::future<> {
+    return omap_get_values(os.oi, to_get
+    ).handle_error_interruptible(
+      // is_omap() is checked above
+      crimson::ct_error::enodata::assert_failure("omap_cmp: no omap"),
+      ll_read_errorator::pass_further{}
+    ).safe_then_interruptible([=, &osd_op] (auto&& out) -> omap_cmp_iertr::future<> {
       osd_op.rval = 0;
       return  do_omap_val_cmp(out, assertions);
     });
@@ -1703,7 +1697,7 @@ PGBackend::ll_read_ierrorator::future<>
 PGBackend::omap_get_vals(
   const ObjectState& os,
   OSDOp& osd_op,
-  object_stat_sum_t& delta_stats) const
+  object_stat_sum_t& delta_stats)
 {
   if (!os.exists || os.oi.is_whiteout()) {
     logger().debug("object does not exist: {}", os.oi.soid);
@@ -1751,8 +1745,8 @@ PGBackend::omap_get_vals(
     return ObjectStore::omap_iter_ret_t::NEXT;
   };
 
-  co_await maybe_do_omap_iterate(store, coll, os.oi, start_from, callback
-  ).safe_then([&osd_op, &delta_stats, &result, &num, &truncated](auto ret) {
+  co_await omap_iterate(os.oi, start_from, callback
+  ).safe_then_interruptible([&osd_op, &delta_stats, &result, &num, &truncated](auto ret) {
     if (ret != ObjectStore::omap_iter_ret_t::STOP) {
       logger().warn("omap_iterate not meet a stop condition");
     }
@@ -1761,7 +1755,7 @@ PGBackend::omap_get_vals(
     encode(truncated, osd_op.outdata);
     delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
     delta_stats.num_rd++;
-  }).handle_error(
+  }).handle_error_interruptible(
     crimson::ct_error::enodata::handle([&osd_op] {
       encode(uint32_t{0} /* num */, osd_op.outdata);
       encode(bool{false} /* truncated */, osd_op.outdata);
@@ -1776,7 +1770,7 @@ PGBackend::ll_read_ierrorator::future<>
 PGBackend::omap_get_vals_by_keys(
   const ObjectState& os,
   OSDOp& osd_op,
-  object_stat_sum_t& delta_stats) const
+  object_stat_sum_t& delta_stats)
 {
   std::set<std::string> keys_to_get;
   try {
@@ -1787,7 +1781,7 @@ PGBackend::omap_get_vals_by_keys(
   }
   delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
   delta_stats.num_rd++;
-  return maybe_get_omap_vals_by_keys(store, coll, os.oi, keys_to_get)
+  return omap_get_values(os.oi, keys_to_get)
   .safe_then_interruptible(
     [&osd_op] (crimson::os::FuturizedStore::Shard::omap_values_t&& vals) {
       encode(vals, osd_op.outdata);
