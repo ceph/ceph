@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `CopyObject` of an object that was temporarily restored from a cloud storage
+          class now creates a regular object. Previously, a `GET` of the copy could
+          return `404`, and a later `RestoreObject` on the copy could lose its data.
+          See [issue 83199](https://tracker.ceph.com/issues/83199).
