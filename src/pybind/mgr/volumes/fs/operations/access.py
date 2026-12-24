@@ -27,7 +27,7 @@ def prepare_updated_caps_list(existing_caps, mds_cap_str, osd_cap_str, authorize
 def allow_access(mgr, client_entity, want_mds_cap, want_osd_cap,
                  unwanted_mds_cap, unwanted_osd_cap, existing_caps):
     if existing_caps is None:
-        ret, out, err = mgr.mon_command({
+        ret, out, err = mgr.check_mon_command({
             "prefix": "auth get-or-create",
             "entity": client_entity,
             "caps": ['mds', want_mds_cap, 'osd', want_osd_cap, 'mon', 'allow r'],
@@ -65,13 +65,13 @@ def allow_access(mgr, client_entity, want_mds_cap, want_osd_cap,
             unwanted_mds_cap, unwanted_osd_cap)
 
         caps_list = prepare_updated_caps_list(cap, mds_cap_str, osd_cap_str)
-        mgr.mon_command(
+        mgr.check_mon_command(
             {
                 "prefix": "auth caps",
                 'entity': client_entity,
                 'caps': caps_list
             })
-        ret, out, err = mgr.mon_command(
+        ret, out, err = mgr.check_mon_command(
             {
                 'prefix': 'auth get',
                 'entity': client_entity,
@@ -132,13 +132,13 @@ def deny_access(mgr, client_entity, want_mds_caps, want_osd_caps):
 
     caps_list = prepare_updated_caps_list(cap, mds_cap_str, osd_cap_str, authorize=auth)
     if not caps_list:
-        mgr.mon_command(
+        mgr.check_mon_command(
             {
                 'prefix': 'auth rm',
                 'entity': client_entity
             })
     else:
-        mgr.mon_command(
+        mgr.check_mon_command(
             {
                 "prefix": "auth caps",
                 'entity': client_entity,
