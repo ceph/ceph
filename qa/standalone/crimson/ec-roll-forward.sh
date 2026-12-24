@@ -10,6 +10,9 @@
 #
 # Nothing but the log of the OSDs shows this, so count the sub-writes there.
 #
+# This happens after each write if there is no other, so it must also be cheap
+# with a long PG log.
+#
 # Run from build/:
 #   ../qa/run-standalone.sh crimson/ec-roll-forward.sh
 
@@ -153,6 +156,46 @@ function roll_forward_test() {
     dd if=$dir/4k of=$dir/64k bs=1024 seek=8 conv=notrunc 2>/dev/null || return 1
     timeout 60 rados -p $POOL get obj $dir/out || return 1
     cmp $dir/64k $dir/out || return 1
+    no_osd_crashed $dir || return 1
+}
+
+# How many blocks of the stored PG log osd.$1 has read for its transactions
+function log_blocks_read() {
+    ceph tell osd.$1 dump_metrics | jq '[.metrics[].cache_committed_extents
+        | objects | select(.ext == "LOG_NODE" and .effort == "READ") | .value]
+        | add'
+}
+
+# write_objects <number> <name>: small writes, one after the other. The log is
+# rolled forward after each of them.
+function write_objects() {
+    timeout 300 rados -p $POOL bench 300 write -b 4096 -t 1 --max-objects $1 \
+        --run-name $2 --no-cleanup > /dev/null
+}
+
+# SeaStore keeps the PG log in a list of blocks. A write must not look through
+# all of them, or each write is slower than the one before.
+function TEST_writes_do_not_search_the_log_seastore() {
+    local dir=$1
+
+    if ! setup_cluster $dir seastore || ! write_objects 600 fill; then
+        echo "SETUP FAILED: this says nothing about the writes"
+        return 1
+    fi
+    local primary=$(get_primary $POOL obj)
+    local before=$(log_blocks_read $primary)
+    write_objects 100 count || return 1
+    local after=$(log_blocks_read $primary)
+    if ! [ "$before" -gt 0 -a "$after" -gt "$before" ]; then
+        echo "SETUP FAILED: no count of the blocks: '$before', '$after'"
+        return 1
+    fi
+    local blocks=$(((after - before) / 100))
+    echo "$blocks blocks of the log read for each write"
+    if [ $blocks -gt 15 ]; then
+        echo "WRONG each write reads $blocks blocks of the log"
+        return 1
+    fi
     no_osd_crashed $dir || return 1
 }
 

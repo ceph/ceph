@@ -504,6 +504,7 @@ void PG::prepare_write(pg_info_t &info,
 {
   std::map<string,bufferlist> km;
   std::string key_to_remove;
+  const eversion_t last_written = last_written_info.last_update;
   if (dirty_big_info || dirty_info) {
     int ret = prepare_info_keymap(
       shard_services.get_cct(),
@@ -526,7 +527,13 @@ void PG::prepare_write(pg_info_t &info,
   if (!km.empty()) {
     t.omap_setkeys(coll_ref->get_cid(), pgmeta_oid, km);
   }
-  if (!key_to_remove.empty()) {
+  // prepare_info_keymap() asks to remove _fastinfo if last_update did not
+  // increase. That is only needed if it went back: PGMeta::load() ignores a
+  // _fastinfo that is not newer than _info. Keep it if last_update is the same,
+  // as after each write to an EC pool when the log is rolled forward. SeaStore
+  // looks through the whole stored log for a key that it has to remove, and
+  // again in the next write if there is no _fastinfo to replace.
+  if (!key_to_remove.empty() && info.last_update < last_written) {
     t.omap_rmkey(coll_ref->get_cid(), pgmeta_oid, key_to_remove);
   }
 }
