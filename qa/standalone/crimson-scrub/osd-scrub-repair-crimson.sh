@@ -257,6 +257,44 @@ function wait_for_repair_confirmed() {
     wait_for_output "^0 active[+]clean([+]wait)? 0$" get_repair_status $pgid
 }
 
+# objectstore_tool() restarts the OSD, and waits for the cluster to be clean, for
+# each command. When there are multiple commands for the same OSD - use:
+#
+#    stop_osd_for_tool $dir $id || return 1
+#    _objectstore_tool_nodown $dir $id ... || return 1
+#    _objectstore_tool_nodown $dir $id ... || return 1
+#    restart_osd_after_tool $dir $id || return 1
+#
+# Note: the restarted OSD loses the configuration changes made via its
+# admin socket.
+function stop_osd_for_tool() {
+    local dir=$1
+    local id=$2
+    # Crimson OSDs need KILL signal instead of TERM
+    kill_daemons $dir KILL osd.$id >&2 < /dev/null
+}
+
+function get_osd_up_from() {
+    ceph osd dump --format=json 2>/dev/null | jq ".osds[] | select(.osd == $1) | .up_from"
+}
+
+function restart_osd_after_tool() {
+    local dir=$1
+    local id=$2
+    local prev_up_from=$(get_osd_up_from $id)
+
+    activate_osd $dir $id ${CRIMSON_OSD_ARGS[$id]} $CRIMSON_EXTRA_OPTS >&2 || return 1
+
+    # The monitor might still consider the previous incarnation of the OSD to
+    # be 'up'. Wait for the new one.
+    local -i deadline=$((SECONDS + TIMEOUT))
+    until test "$(get_osd_up_from $id)" -gt "$prev_up_from" ; do
+        (( SECONDS < deadline )) || return 1
+        sleep 0.5
+    done
+    wait_for_clean >&2
+}
+
 #
 # Corrupt one copy of a replicated pool
 #
@@ -372,9 +410,10 @@ function oper_scrub_and_schedule() {
     #
     # 3) Access to the file must OK
     #
-    objectstore_tool $dir $osd SOMETHING list-attrs || return 1
     rados --pool $poolname get SOMETHING $dir/COPY || return 1
     diff $dir/ORIGINAL $dir/COPY || return 1
+    stop_osd_for_tool $dir $osd || return 1
+    _objectstore_tool_nodown $dir $osd SOMETHING list-attrs || return 1
 }
 
 function scrub_and_not_schedule() {
@@ -403,9 +442,10 @@ function scrub_and_not_schedule() {
     #
     # 3) Access to the file must OK
     #
-    objectstore_tool $dir $osd SOMETHING list-attrs || return 1
     rados --pool $poolname get SOMETHING $dir/COPY || return 1
     diff $dir/ORIGINAL $dir/COPY || return 1
+    stop_osd_for_tool $dir $osd || return 1
+    _objectstore_tool_nodown $dir $osd SOMETHING list-attrs || return 1
 }
 
 function corrupt_and_repair_two() {
@@ -579,9 +619,10 @@ function TEST_auto_repair_seastore_basic() {
     wait_for_clean || return 1
     ceph pg dump pgs
     # Verify - the file should be back
-    # Restarted osd get $ceph_osd_args passed
-    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) SOMETHING list-attrs || return 1
-    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) SOMETHING get-bytes $dir/COPY || return 1
+    local replica=$(get_not_primary $poolname SOMETHING)
+    stop_osd_for_tool $dir $replica || return 1
+    _objectstore_tool_nodown $dir $replica SOMETHING list-attrs || return 1
+    _objectstore_tool_nodown $dir $replica SOMETHING get-bytes $dir/COPY || return 1
     diff $dir/ORIGINAL $dir/COPY || return 1
     grep scrub_finish $dir/osd.${primary}.log
 }
@@ -637,9 +678,10 @@ function TEST_auto_repair_seastore_tag() {
     ceph pg dump pgs
 
     # Verify - the file should be back
-    # Restarted osd get $ceph_osd_args passed
-    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) SOMETHING list-attrs || return 1
-    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) SOMETHING get-bytes $dir/COPY || return 1
+    local replica=$(get_not_primary $poolname SOMETHING)
+    stop_osd_for_tool $dir $replica || return 1
+    _objectstore_tool_nodown $dir $replica SOMETHING list-attrs || return 1
+    _objectstore_tool_nodown $dir $replica SOMETHING get-bytes $dir/COPY || return 1
     diff $dir/ORIGINAL $dir/COPY || return 1
     grep scrub_finish $dir/osd.${primary}.log
 }
@@ -685,8 +727,6 @@ function TEST_auto_repair_seastore_scrub() {
     wait_for_clean || return 1
     ceph pg dump pgs
     # Verify - the file should be back
-    # Restarted osd get $ceph_osd_args passed
-    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) SOMETHING list-attrs || return 1
     rados --pool $poolname get SOMETHING $dir/COPY || return 1
     diff $dir/ORIGINAL $dir/COPY || return 1
     grep scrub_finish $dir/osd.${primary}.log
@@ -694,6 +734,11 @@ function TEST_auto_repair_seastore_scrub() {
     # This should have caused 1 object to be repaired
     COUNT=$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')
     test "$COUNT" = "1" || return 1
+
+    # The replica should have its copy back
+    local replica=$(get_not_primary $poolname SOMETHING)
+    stop_osd_for_tool $dir $replica || return 1
+    _objectstore_tool_nodown $dir $replica SOMETHING list-attrs || return 1
 }
 function TEST_auto_repair_seastore_failed() {
     local dir=$1
@@ -726,15 +771,19 @@ function TEST_auto_repair_seastore_failed() {
       rados --pool $poolname put obj$i $dir/ORIGINAL || return 1
     done
 
-    # Remove the object from one shard physically
-    # Restarted osd get $ceph_osd_args passed
-    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) obj1 remove || return 1
-    # obj2 can't be repaired
-    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) obj2 remove || return 1
-    objectstore_tool $dir $(get_primary $poolname SOMETHING) obj2 rm-attr _ || return 1
-
+    # note: all the objects are in the same (and only) PG
     local pgid=$(get_pg $poolname obj1)
     local primary=$(get_primary $poolname obj1)
+    local replica=$(get_not_primary $poolname obj1)
+
+    # Remove the object from one shard physically
+    stop_osd_for_tool $dir $replica || return 1
+    _objectstore_tool_nodown $dir $replica obj1 remove || return 1
+    # obj2 can't be repaired
+    _objectstore_tool_nodown $dir $replica obj2 remove || return 1
+    restart_osd_after_tool $dir $replica || return 1
+    objectstore_tool $dir $primary obj2 rm-attr _ || return 1
+
     local last_scrub_stamp="$(get_last_scrub_stamp $pgid)"
     ceph pg $pgid schedule-deep-scrub
 
@@ -750,14 +799,13 @@ function TEST_auto_repair_seastore_failed() {
     ceph pg dump pgs | grep -q "^${pgid}.*+failed_repair" || return 1
 
     # Verify - obj1 should be back
-    # Restarted osd get $ceph_osd_args passed
-    objectstore_tool $dir $(get_not_primary $poolname obj1) obj1 list-attrs || return 1
+    objectstore_tool $dir $replica obj1 list-attrs || return 1
     rados --pool $poolname get obj1 $dir/COPY || return 1
     diff $dir/ORIGINAL $dir/COPY || return 1
     grep scrub_finish $dir/osd.${primary}.log
 
     # Make it repairable
-    objectstore_tool $dir $(get_primary $poolname SOMETHING) obj2 remove || return 1
+    objectstore_tool $dir $primary obj2 remove || return 1
     repair $pgid || return 1
     wait_for_output "^active[+]clean([+]wait)?$" query_pg $pgid .state || return 1
     ceph pg dump pgs
@@ -795,18 +843,24 @@ function TEST_auto_repair_seastore_failed_norecov() {
       rados --pool $poolname put obj$i $dir/ORIGINAL || return 1
     done
 
-    # Remove the object from one shard physically
-    # Restarted osd get $ceph_osd_args passed
-    # obj1 can't be repaired
-    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) obj1 remove || return 1
-    objectstore_tool $dir $(get_primary $poolname SOMETHING) obj1 rm-attr _ || return 1
-    # obj2 can't be repaired
-    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) obj2 remove || return 1
-    objectstore_tool $dir $(get_primary $poolname SOMETHING) obj2 rm-attr _ || return 1
-    ceph config set osd osd_scrub_auto_repair true
-
+    # note: all the objects are in the same (and only) PG
     local pgid=$(get_pg $poolname obj1)
     local primary=$(get_primary $poolname obj1)
+    local replica=$(get_not_primary $poolname obj1)
+
+    # Neither obj1 nor obj2 can be repaired: remove the objects from one
+    # shard, and damage the other copy
+    stop_osd_for_tool $dir $replica || return 1
+    _objectstore_tool_nodown $dir $replica obj1 remove || return 1
+    _objectstore_tool_nodown $dir $replica obj2 remove || return 1
+    restart_osd_after_tool $dir $replica || return 1
+
+    stop_osd_for_tool $dir $primary || return 1
+    _objectstore_tool_nodown $dir $primary obj1 rm-attr _ || return 1
+    _objectstore_tool_nodown $dir $primary obj2 rm-attr _ || return 1
+    restart_osd_after_tool $dir $primary || return 1
+    ceph config set osd osd_scrub_auto_repair true
+
     local last_scrub_stamp="$(get_last_scrub_stamp $pgid)"
     ceph pg $pgid schedule-deep-scrub
 
@@ -901,6 +955,97 @@ function TEST_repair_stats() {
     test "$COUNT" = "$REPAIRS" || return 1
 }
 
+# Damage the copies of ROBJ1 to ROBJ18, for TEST_corrupt_scrub_replicated() and
+# TEST_dual_store_replicated_cluster(). The pool has a single PG, and two copies
+# (on osd.0 and osd.1) of each object.
+#
+# For most objects only one copy is damaged: that of osd.1 for the odd-numbered
+# objects, or that of osd.0 for the even-numbered ones.
+#
+# Not handled here:
+# - ROBJ10 must be handled after digests are re-computed by a deep scrub
+# - ROBJ11 must be handled with config change before deep scrub
+# - ROBJ12 must be handled with config change before scrubs
+# - ROBJ13 must be handled before scrubs
+# - ROBJ19: the tests set osd-max-object-size to less than its size
+#
+# On return: $dir holds robj9-oi, new.ROBJ17 and new.ROBJ18
+#
+function corrupt_replicated_objects() {
+    local dir=$1
+    local poolname=$2
+    local tool
+
+    # To have an old object info for ROBJ9: save it before modifying the object
+    objectstore_tool $dir 1 ROBJ9 get-attr _ > $dir/robj9-oi || return 1
+
+    # The modifications made by clients. Note that the tests expect specific
+    # user versions, i.e. the order matters
+    rados --pool $poolname setxattr ROBJ8 key1-ROBJ8 val1-ROBJ8 || return 1
+    rados --pool $poolname setxattr ROBJ8 key2-ROBJ8 val2-ROBJ8 || return 1
+    echo -n D > $dir/change
+    rados --pool $poolname put ROBJ9 $dir/change || return 1
+    rm $dir/change
+
+    echo UVWXYZZZ > $dir/CORRUPT-size
+    echo UVWXYZ > $dir/CORRUPT
+    echo extra > $dir/extra-val
+    echo -n newheader > $dir/hdr
+    echo -n bad-val > $dir/bad-val
+    echo -n val3-ROBJ8 > $dir/newval
+    echo ROBJ17 > $dir/new.ROBJ17
+    echo ROBJ18 > $dir/new.ROBJ18
+
+    #
+    # The copies on osd.0
+    #
+    stop_osd_for_tool $dir 0 || return 1
+    tool="_objectstore_tool_nodown $dir 0"
+    # digest (deep scrub only)
+    $tool ROBJ2 set-bytes $dir/CORRUPT || return 1
+    # Modify omap value (deep scrub only)
+    $tool ROBJ4 set-omap key-ROBJ4 $dir/CORRUPT || return 1
+    # Add extra omap key (deep scrub only)
+    $tool ROBJ6 set-omap key2-ROBJ6 $dir/extra-val || return 1
+    # Break xattrs
+    $tool ROBJ8 set-attr _key1-ROBJ8 $dir/bad-val || return 1
+    $tool ROBJ8 rm-attr _key2-ROBJ8 || return 1
+    $tool ROBJ8 set-attr _key3-ROBJ8 $dir/newval || return 1
+    # Both copies of ROBJ14 and of ROBJ16 are damaged, each in a different way
+    $tool ROBJ14 set-attr _ $dir/bad-val || return 1
+    $tool ROBJ16 rm-attr snapset || return 1
+    # Deep-scrub only (all replicas are different than the object info)
+    $tool ROBJ17 set-bytes $dir/new.ROBJ17 || return 1
+    $tool ROBJ18 set-bytes $dir/new.ROBJ18 || return 1
+    # Make one replica have a different object info, so a full repair must happen too
+    $tool ROBJ18 corrupt-info || return 1
+    restart_osd_after_tool $dir 0 || return 1
+
+    #
+    # The copies on osd.1
+    #
+    stop_osd_for_tool $dir 1 || return 1
+    tool="_objectstore_tool_nodown $dir 1"
+    # Size (deep scrub data_digest too)
+    $tool ROBJ1 set-bytes $dir/CORRUPT-size || return 1
+    # missing
+    $tool ROBJ3 remove || return 1
+    # Delete omap key (deep scrub only)
+    $tool ROBJ5 rm-omap key-ROBJ5 || return 1
+    # Modify omap header (deep scrub only)
+    $tool ROBJ7 set-omaphdr $dir/hdr || return 1
+    # An old object info
+    $tool ROBJ9 set-attr _ $dir/robj9-oi || return 1
+    $tool ROBJ14 rm-attr _ || return 1
+    $tool ROBJ15 rm-attr _ || return 1
+    $tool ROBJ16 set-attr snapset $dir/bad-val || return 1
+    $tool ROBJ17 set-bytes $dir/new.ROBJ17 || return 1
+    $tool ROBJ18 set-bytes $dir/new.ROBJ18 || return 1
+    restart_osd_after_tool $dir 1 || return 1
+
+    rm $dir/CORRUPT-size $dir/CORRUPT $dir/extra-val $dir/hdr $dir/bad-val $dir/newval
+}
+
 # Test corrupt scrub replicated - Crimson adaptation
 # Copied from classic test with Crimson-specific OSD startup
 #
@@ -943,122 +1088,7 @@ function TEST_corrupt_scrub_replicated() {
         config set osd_deep_scrub_update_digest_min_age 0
     pg_deep_scrub $pg
 
-    for i in $(seq 1 $total_objs) ; do
-        objname=ROBJ${i}
-
-        # Alternate corruption between osd.0 and osd.1
-        local osd=$(expr $i % 2)
-
-        case $i in
-        1)
-            # Size (deep scrub data_digest too)
-            local payload=UVWXYZZZ
-            echo $payload > $dir/CORRUPT
-            objectstore_tool $dir $osd $objname set-bytes $dir/CORRUPT || return 1
-            ;;
-
-        2)
-            # digest (deep scrub only)
-            local payload=UVWXYZ
-            echo $payload > $dir/CORRUPT
-            objectstore_tool $dir $osd $objname set-bytes $dir/CORRUPT || return 1
-            ;;
-
-        3)
-             # missing
-             objectstore_tool $dir $osd $objname remove || return 1
-             ;;
-
-         4)
-             # Modify omap value (deep scrub only)
-             objectstore_tool $dir $osd $objname set-omap key-$objname $dir/CORRUPT || return 1
-             ;;
-
-         5)
-            # Delete omap key (deep scrub only)
-            objectstore_tool $dir $osd $objname rm-omap key-$objname || return 1
-            ;;
-
-         6)
-            # Add extra omap key (deep scrub only)
-            echo extra > $dir/extra-val
-            objectstore_tool $dir $osd $objname set-omap key2-$objname $dir/extra-val || return 1
-            rm $dir/extra-val
-            ;;
-
-         7)
-            # Modify omap header (deep scrub only)
-            echo -n newheader > $dir/hdr
-            objectstore_tool $dir $osd $objname set-omaphdr $dir/hdr || return 1
-            rm $dir/hdr
-            ;;
-
-         8)
-            rados --pool $poolname setxattr $objname key1-$objname val1-$objname || return 1
-            rados --pool $poolname setxattr $objname key2-$objname val2-$objname || return 1
-
-            # Break xattrs
-            echo -n bad-val > $dir/bad-val
-            objectstore_tool $dir $osd $objname set-attr _key1-$objname $dir/bad-val || return 1
-            objectstore_tool $dir $osd $objname rm-attr _key2-$objname || return 1
-            echo -n val3-$objname > $dir/newval
-            objectstore_tool $dir $osd $objname set-attr _key3-$objname $dir/newval || return 1
-            rm $dir/bad-val $dir/newval
-            ;;
-
-        9)
-            objectstore_tool $dir $osd $objname get-attr _ > $dir/robj9-oi
-            echo -n D > $dir/change
-            rados --pool $poolname put $objname $dir/change
-            objectstore_tool $dir $osd $objname set-attr _ $dir/robj9-oi
-            rm $dir/oi $dir/change
-            ;;
-
-          # ROBJ10 must be handled after digests are re-computed by a deep scrub below
-          # ROBJ11 must be handled with config change before deep scrub
-          # ROBJ12 must be handled with config change before scrubs
-          # ROBJ13 must be handled before scrubs
-
-        14)
-            echo -n bad-val > $dir/bad-val
-            objectstore_tool $dir 0 $objname set-attr _ $dir/bad-val || return 1
-            objectstore_tool $dir 1 $objname rm-attr _ || return 1
-            rm $dir/bad-val
-            ;;
-
-        15)
-            objectstore_tool $dir $osd $objname rm-attr _ || return 1
-            ;;
-
-        16)
-            objectstore_tool $dir 0 $objname rm-attr snapset || return 1
-            echo -n bad-val > $dir/bad-val
-            objectstore_tool $dir 1 $objname set-attr snapset $dir/bad-val || return 1
-	    ;;
-
-	17)
-	    # Deep-scrub only (all replicas are diffent than the object info
-           local payload=ROBJ17
-           echo $payload > $dir/new.ROBJ17
-	   objectstore_tool $dir 0 $objname set-bytes $dir/new.ROBJ17 || return 1
-	   objectstore_tool $dir 1 $objname set-bytes $dir/new.ROBJ17 || return 1
-	   ;;
-
-	18)
-	    # Deep-scrub only (all replicas are diffent than the object info
-           local payload=ROBJ18
-           echo $payload > $dir/new.ROBJ18
-	   objectstore_tool $dir 0 $objname set-bytes $dir/new.ROBJ18 || return 1
-	   objectstore_tool $dir 1 $objname set-bytes $dir/new.ROBJ18 || return 1
-	   # Make one replica have a different object info, so a full repair must happen too
-	   objectstore_tool $dir $osd $objname corrupt-info || return 1
-	   ;;
-
-	19)
-	   # Set osd-max-object-size smaller than this object's size
-
-        esac
-    done
+    corrupt_replicated_objects $dir $poolname || return 1
 
     local pg=$(get_pg $poolname ROBJ0)
 
@@ -2072,19 +2102,21 @@ EOF
     then
       jsonschema -i $dir/json $CEPH_ROOT/doc/rados/command/list-inconsistent-obj.json || return 1
     fi
-    objname=ROBJ9
-    # Change data and size again because digest was recomputed
+    # ROBJ9: change data and size again because digest was recomputed
     echo -n ZZZ > $dir/change
-    rados --pool $poolname put $objname $dir/change
-    # Set one to an even older value
-    objectstore_tool $dir 0 $objname set-attr _ $dir/robj9-oi
-    rm $dir/oi $dir/change
+    rados --pool $poolname put ROBJ9 $dir/change || return 1
+    rm $dir/change
 
-    objname=ROBJ10
-    objectstore_tool $dir 1 $objname get-attr _ > $dir/oi
-    rados --pool $poolname setomapval $objname key2-$objname val2-$objname
-    objectstore_tool $dir 0 $objname set-attr _ $dir/oi
-    objectstore_tool $dir 1 $objname set-attr _ $dir/oi
+    # ROBJ10: both copies will have an old object info
+    objectstore_tool $dir 1 ROBJ10 get-attr _ > $dir/oi || return 1
+    rados --pool $poolname setomapval ROBJ10 key2-ROBJ10 val2-ROBJ10 || return 1
+
+    stop_osd_for_tool $dir 0 || return 1
+    # Set one copy of ROBJ9 to an even older value
+    _objectstore_tool_nodown $dir 0 ROBJ9 set-attr _ $dir/robj9-oi || return 1
+    _objectstore_tool_nodown $dir 0 ROBJ10 set-attr _ $dir/oi || return 1
+    restart_osd_after_tool $dir 0 || return 1
+    objectstore_tool $dir 1 ROBJ10 set-attr _ $dir/oi || return 1
     rm $dir/oi
 
     inject_eio rep data $poolname ROBJ11 $dir 0 || return 1 # shard 0 of [1, 0], osd.1
@@ -3685,11 +3717,12 @@ function TEST_repair_outvoted_primary() {
     pg_deep_scrub $pg || return 1
 
     echo -n bad-val > $dir/bad-val
-    objectstore_tool $dir $primary VOBJ-xattr set-attr _key1 $dir/bad-val || return 1
-    objectstore_tool $dir $primary VOBJ-omap set-omap okey $dir/bad-val || return 1
-    objectstore_tool $dir $primary VOBJ-data set-bytes $dir/bad-val || return 1
+    stop_osd_for_tool $dir $primary || return 1
+    _objectstore_tool_nodown $dir $primary VOBJ-xattr set-attr _key1 $dir/bad-val || return 1
+    _objectstore_tool_nodown $dir $primary VOBJ-omap set-omap okey $dir/bad-val || return 1
+    _objectstore_tool_nodown $dir $primary VOBJ-data set-bytes $dir/bad-val || return 1
+    restart_osd_after_tool $dir $primary || return 1
     objectstore_tool $dir $replica VOBJ-replica set-attr _key1 $dir/bad-val || return 1
-    wait_for_clean || return 1
 
     # the damage is there: the Primary serves the bad value
     test "$(rados --pool $poolname getxattr VOBJ-xattr key1)" = "bad-val" || return 1
@@ -4282,122 +4315,7 @@ function TEST_dual_store_replicated_cluster() {
         config set osd_deep_scrub_update_digest_min_age 0
     pg_deep_scrub $pg
 
-    for i in $(seq 1 $total_objs) ; do
-        objname=ROBJ${i}
-
-        # Alternate corruption between osd.0 and osd.1
-        local osd=$(expr $i % 2)
-
-        case $i in
-        1)
-            # Size (deep scrub data_digest too)
-            local payload=UVWXYZZZ
-            echo $payload > $dir/CORRUPT
-            objectstore_tool $dir $osd $objname set-bytes $dir/CORRUPT || return 1
-            ;;
-
-        2)
-            # digest (deep scrub only)
-            local payload=UVWXYZ
-            echo $payload > $dir/CORRUPT
-            objectstore_tool $dir $osd $objname set-bytes $dir/CORRUPT || return 1
-            ;;
-
-        3)
-             # missing
-             objectstore_tool $dir $osd $objname remove || return 1
-             ;;
-
-         4)
-             # Modify omap value (deep scrub only)
-             objectstore_tool $dir $osd $objname set-omap key-$objname $dir/CORRUPT || return 1
-             ;;
-
-         5)
-            # Delete omap key (deep scrub only)
-            objectstore_tool $dir $osd $objname rm-omap key-$objname || return 1
-            ;;
-
-         6)
-            # Add extra omap key (deep scrub only)
-            echo extra > $dir/extra-val
-            objectstore_tool $dir $osd $objname set-omap key2-$objname $dir/extra-val || return 1
-            rm $dir/extra-val
-            ;;
-
-         7)
-            # Modify omap header (deep scrub only)
-            echo -n newheader > $dir/hdr
-            objectstore_tool $dir $osd $objname set-omaphdr $dir/hdr || return 1
-            rm $dir/hdr
-            ;;
-
-         8)
-            rados --pool $poolname setxattr $objname key1-$objname val1-$objname || return 1
-            rados --pool $poolname setxattr $objname key2-$objname val2-$objname || return 1
-
-            # Break xattrs
-            echo -n bad-val > $dir/bad-val
-            objectstore_tool $dir $osd $objname set-attr _key1-$objname $dir/bad-val || return 1
-            objectstore_tool $dir $osd $objname rm-attr _key2-$objname || return 1
-            echo -n val3-$objname > $dir/newval
-            objectstore_tool $dir $osd $objname set-attr _key3-$objname $dir/newval || return 1
-            rm $dir/bad-val $dir/newval
-            ;;
-
-        9)
-            objectstore_tool $dir $osd $objname get-attr _ > $dir/robj9-oi
-            echo -n D > $dir/change
-            rados --pool $poolname put $objname $dir/change
-            objectstore_tool $dir $osd $objname set-attr _ $dir/robj9-oi
-            rm $dir/oi $dir/change
-            ;;
-
-          # ROBJ10 must be handled after digests are re-computed by a deep scrub below
-          # ROBJ11 must be handled with config change before deep scrub
-          # ROBJ12 must be handled with config change before scrubs
-          # ROBJ13 must be handled before scrubs
-
-        14)
-            echo -n bad-val > $dir/bad-val
-            objectstore_tool $dir 0 $objname set-attr _ $dir/bad-val || return 1
-            objectstore_tool $dir 1 $objname rm-attr _ || return 1
-            rm $dir/bad-val
-            ;;
-
-        15)
-            objectstore_tool $dir $osd $objname rm-attr _ || return 1
-            ;;
-
-        16)
-            objectstore_tool $dir 0 $objname rm-attr snapset || return 1
-            echo -n bad-val > $dir/bad-val
-            objectstore_tool $dir 1 $objname set-attr snapset $dir/bad-val || return 1
-	    ;;
-
-	17)
-	    # Deep-scrub only (all replicas are diffent than the object info
-           local payload=ROBJ17
-           echo $payload > $dir/new.ROBJ17
-	   objectstore_tool $dir 0 $objname set-bytes $dir/new.ROBJ17 || return 1
-	   objectstore_tool $dir 1 $objname set-bytes $dir/new.ROBJ17 || return 1
-	   ;;
-
-	18)
-	    # Deep-scrub only (all replicas are diffent than the object info
-           local payload=ROBJ18
-           echo $payload > $dir/new.ROBJ18
-	   objectstore_tool $dir 0 $objname set-bytes $dir/new.ROBJ18 || return 1
-	   objectstore_tool $dir 1 $objname set-bytes $dir/new.ROBJ18 || return 1
-	   # Make one replica have a different object info, so a full repair must happen too
-	   objectstore_tool $dir $osd $objname corrupt-info || return 1
-	   ;;
-
-	19)
-	   # Set osd-max-object-size smaller than this object's size
-
-        esac
-    done
+    corrupt_replicated_objects $dir $poolname || return 1
 
     local pg=$(get_pg $poolname ROBJ0)
 
