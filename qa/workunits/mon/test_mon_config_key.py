@@ -44,10 +44,18 @@ SIZES = [
     (50, 0),
     (100, 0),
     (1000, 0),
-    (64 * 1024, 0),
-    (64 * 1024 + 1, -errno.EFBIG),
-    (128 * 1024, -errno.EFBIG)
 ]
+
+
+def add_limit_sizes():
+    out = subprocess.check_output(
+        ['ceph', 'config', 'get', 'mon', 'mon_config_key_max_entry_size'])
+    max_size = int(out.decode().strip())
+    SIZES.extend([
+        (max_size, 0),
+        (max_size + 1, -errno.EFBIG),
+        (max_size * 2, -errno.EFBIG)
+    ])
 
 # tests will be randomly selected from the keys here, and the test
 # suboperation will be randomly selected from the list in the values
@@ -179,6 +187,9 @@ def main():
     logging.basicConfig(level=loglevel)
 
     LOG.info('seed: {s}'.format(s=seed))
+
+    add_limit_sizes()
+    LOG.info('sizes: {s}'.format(s=SIZES))
 
     start = time.time()
 
