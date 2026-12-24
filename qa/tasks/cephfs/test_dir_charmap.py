@@ -1,5 +1,6 @@
 import base64
 import json
+import unicodedata
 from logging import getLogger
 
 from teuthology.exceptions import CommandFailedError
@@ -399,6 +400,171 @@ class TestCharMapRecovery(CephFSTestCase, CharMapMixin):
 
         self.mount_a.mount()
         self.mount_a.run_shell_payload("ls -l foo")
+
+    def _get_altnames(self, path):
+        """
+        Get the alternate_name of each dentry in path from the MDS cache.
+        """
+
+        altnames = {}
+        for frag in self.fs.read_cache(path, depth=0)[0]['dirfrags']:
+            for dentry in frag['dentries']:
+                if not dentry['is_null']:
+                    altnames[dentry['path']] = base64.b64decode(dentry['alternate_name'])
+        return altnames
+
+    def _replay_and_check(self, path, names):
+        """
+        Fail the file system so that an MDS replays the journal, then check
+        the names in path and that their alternate_names did not change.
+        """
+
+        # The MDS replies before it journals an operation and changes the
+        # dentry only once the journal entry is safe. The unmount waits for
+        # that, so read the cache after it.
+        self.mount_a.umount_wait()
+
+        altnames = self._get_altnames(path)
+        self.assertEqual(len(altnames), len(names))
+
+        self.fs.fail()
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+
+        self.mount_a.mount()
+        self.mount_a.run_shell_payload(f"ls -l {path}")
+        ls = self.mount_a.ls(path)
+        self.assertEqual(sorted(ls), sorted(names))
+        self.assertEqual(self._get_altnames(path), altnames)
+
+    def test_recreate_after_unlink_altname_recovery(self):
+        """
+        That the MDS can replay an unlink and a create of the same name when
+        the journal no longer has the first create.
+        """
+
+        dname = "Grüßen"
+        self.mount_a.run_shell_payload("mkdir foo/")
+        self.mount_a.setfattr("foo/", "ceph.dir.casesensitive", "0")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{dname} conv=fsync bs=1 count=1")
+        # replay should not see the create
+        self.fs.flush()
+
+        self.mount_a.run_shell_payload(f"rm foo/{dname}")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{dname} conv=fsync bs=1 count=1")
+
+        self._replay_and_check("foo", [dname])
+
+    def test_rename_onto_unlinked_altname_recovery(self):
+        """
+        That the MDS can replay a rename onto a name that was just unlinked,
+        the way editors save a file, when the journal no longer has the
+        first create.
+        """
+
+        dname = "Grüßen"
+        self.mount_a.run_shell_payload("mkdir foo/")
+        self.mount_a.setfattr("foo/", "ceph.dir.casesensitive", "0")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{dname} conv=fsync bs=1 count=1")
+        # replay should not see the create
+        self.fs.flush()
+
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{dname}.tmp conv=fsync bs=1 count=1")
+        self.mount_a.run_shell_payload(f"rm foo/{dname}")
+        self.mount_a.run_shell_payload(f"mv foo/{dname}.tmp foo/{dname}")
+
+        self._replay_and_check("foo", [dname])
+
+    def test_recreate_other_case_altname_recovery(self):
+        """
+        That the MDS can replay "rm Foo; touch FOO" in a case-insensitive
+        directory.
+        """
+
+        self.mount_a.run_shell_payload("mkdir foo/")
+        self.mount_a.setfattr("foo/", "ceph.dir.casesensitive", "0")
+        self.mount_a.run_shell_payload("dd if=/dev/urandom of=foo/Foo conv=fsync bs=1 count=1")
+        self.mount_a.run_shell_payload("rm foo/Foo")
+        self.mount_a.run_shell_payload("dd if=/dev/urandom of=foo/FOO conv=fsync bs=1 count=1")
+
+        self._replay_and_check("foo", ["FOO"])
+
+    def test_recreate_other_normal_form_altname_recovery(self):
+        """
+        That the MDS can replay an unlink of the NFC form of a name and a
+        create of its NFD form. Both are the same dentry in a directory with
+        a normalization, even a case-sensitive one.
+        """
+
+        nfc = unicodedata.normalize("NFC", "Grüßen")
+        nfd = unicodedata.normalize("NFD", "Grüßen")
+        self.assertNotEqual(nfc, nfd)
+
+        self.mount_a.run_shell_payload("mkdir foo/")
+        self.mount_a.setfattr("foo/", "ceph.dir.normalization", "nfd")
+        self.check_cs("foo", casesensitive=True, normalization="nfd")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{nfc} conv=fsync bs=1 count=1")
+        self.assertEqual(list(self._get_altnames("foo").values()), [nfc.encode()])
+        self.mount_a.run_shell_payload(f"rm foo/{nfc}")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{nfd} conv=fsync bs=1 count=1")
+        self.assertEqual(list(self._get_altnames("foo").values()), [nfd.encode()])
+
+        # a case-sensitive directory lists the normalized name
+        self._replay_and_check("foo", [nfd])
+
+    def test_recreate_after_charmap_removal_altname_recovery(self):
+        """
+        That the MDS can replay an unlink and a create of the same dentry
+        when the charmap was removed in between. The new dentry has no
+        alternate_name.
+        """
+
+        self.mount_a.run_shell_payload("mkdir foo/")
+        self.mount_a.setfattr("foo/", "ceph.dir.casesensitive", "0")
+        self.mount_a.run_shell_payload("dd if=/dev/urandom of=foo/Foo conv=fsync bs=1 count=1")
+        self.assertEqual(self._get_altnames("foo"), {"foo/foo": b"Foo"})
+        self.mount_a.run_shell_payload("rm foo/Foo")
+        self.mount_a.removexattr("foo/", "ceph.dir.charmap")
+        self.mount_a.run_shell_payload("dd if=/dev/urandom of=foo/foo conv=fsync bs=1 count=1")
+        self.assertEqual(self._get_altnames("foo"), {"foo/foo": b""})
+
+        self._replay_and_check("foo", ["foo"])
+
+    def test_recreate_after_unlink_normalization_only(self):
+        """
+        Same as test_recreate_after_unlink_altname_recovery, in a
+        case-sensitive directory with only a normalization set. Its dentries
+        have an alternate_name too.
+        """
+
+        dname = "file"
+        self.mount_a.run_shell_payload("mkdir foo/")
+        self.mount_a.setfattr("foo/", "ceph.dir.normalization", "nfd")
+        self.check_cs("foo", casesensitive=True, normalization="nfd")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{dname} conv=fsync bs=1 count=1")
+        # replay should not see the create
+        self.fs.flush()
+
+        self.mount_a.run_shell_payload(f"rm foo/{dname}")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{dname} conv=fsync bs=1 count=1")
+
+        self._replay_and_check("foo", [dname])
+
+    def test_recreate_after_unlink_no_charmap(self):
+        """
+        Same as test_recreate_after_unlink_altname_recovery, without a
+        charmap.
+        """
+
+        dname = "file"
+        self.mount_a.run_shell_payload("mkdir foo/")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{dname} conv=fsync bs=1 count=1")
+        self.fs.flush()
+
+        self.mount_a.run_shell_payload(f"rm foo/{dname}")
+        self.mount_a.run_shell_payload(f"dd if=/dev/urandom of=foo/{dname} conv=fsync bs=1 count=1")
+
+        self._replay_and_check("foo", [dname])
 
 
 class TestNormalization(CephFSTestCase, CharMapMixin):
