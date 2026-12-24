@@ -1,3 +1,4 @@
+import { NgTemplateOutlet } from '@angular/common';
 import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -9,8 +10,8 @@ import {
 } from '@angular/core';
 import {
   AbstractControl,
+  FormControl,
   ReactiveFormsModule,
-  UntypedFormControl,
   ValidationErrors,
   Validators
 } from '@angular/forms';
@@ -38,6 +39,7 @@ import { SharedModule } from '~/app/shared/shared.module';
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    NgTemplateOutlet,
     ReactiveFormsModule,
     SharedModule,
     ToggleModule,
@@ -69,7 +71,6 @@ export class NfsRateLimitComponent implements OnInit {
   nfsClusterData: NFSBwIopConfig = {};
   rateLimitForm: CdFormGroup;
   qosType: QOSTypeItem[] = [];
-  qosTypeValue = QOSType;
   nfsType = NfsType;
   allowQoS = false;
   allowIops = false;
@@ -117,6 +118,60 @@ export class NfsRateLimitComponent implements OnInit {
     return this.rateLimitForm?.get('qos_type')?.value || QOSType.PerShare;
   }
 
+  get showBwLimit(): boolean {
+    return (
+      this.type === NfsType.cluster ||
+      (this.type === NfsType.export &&
+        this.nfsClusterData?.qos_type !== QOSType.PerClient &&
+        this.allowQoS)
+    );
+  }
+
+  get showIopsLimit(): boolean {
+    return (
+      this.type === NfsType.cluster ||
+      (this.type === NfsType.export &&
+        this.nfsClusterData?.qos_type !== QOSType.PerClient &&
+        this.allowIops)
+    );
+  }
+
+  get showShareBw(): boolean {
+    return (
+      this.bwEnabled &&
+      (this.qosTypeVal === QOSType.PerShare || this.qosTypeVal === QOSType.PerSharePerClient)
+    );
+  }
+
+  get showClientBw(): boolean {
+    return (
+      this.bwEnabled &&
+      ((this.type === NfsType.cluster &&
+        (this.qosTypeVal === QOSType.PerClient || this.qosTypeVal === QOSType.PerSharePerClient)) ||
+        (this.type === NfsType.export &&
+          this.qosTypeVal !== QOSType.PerClient &&
+          this.qosTypeVal !== QOSType.PerShare))
+    );
+  }
+
+  get showShareIops(): boolean {
+    return (
+      this.iopsEnabled &&
+      (this.qosTypeVal === QOSType.PerShare || this.qosTypeVal === QOSType.PerSharePerClient)
+    );
+  }
+
+  get showClientIops(): boolean {
+    return (
+      this.iopsEnabled &&
+      ((this.type === NfsType.cluster &&
+        (this.qosTypeVal === QOSType.PerClient || this.qosTypeVal === QOSType.PerSharePerClient)) ||
+        (this.type === NfsType.export &&
+          this.qosTypeVal !== QOSType.PerClient &&
+          this.qosTypeVal !== QOSType.PerShare))
+    );
+  }
+
   constructor(
     private nfsService: NfsService,
     private formatterService: FormatterService,
@@ -144,7 +199,7 @@ export class NfsRateLimitComponent implements OnInit {
       }
       this.setDefaultBwValues();
     }
-    this.showMaxBwNote();
+    this.setValidation();
   }
 
   onIopsToggle(): void {
@@ -157,7 +212,7 @@ export class NfsRateLimitComponent implements OnInit {
       }
       this.setDefaultIopsValues();
     }
-    this.showMaxBwNote();
+    this.setValidation();
   }
 
   private setDefaultBwValues(): void {
@@ -243,59 +298,78 @@ export class NfsRateLimitComponent implements OnInit {
     }
 
     if (isExportType) {
-      if (clusterQOSEnabled) {
-        if (this.isEdit && exportOverridesActive) {
-          this.setFormData(this.nfsExportdata);
-        }
-      } else if (exportQOSEnabled) {
-        this.registerQoSChange(this.nfsClusterData?.qos_type);
-        this.setFormData(this.nfsExportdata);
-        this.showDisabledField();
-      } else {
-        this.allowQoS = false;
-      }
+      this.allowQoS = clusterQOSEnabled || exportQOSEnabled;
+      this.allowIops = clusterIopsEnabled || exportIopsEnabled;
 
-      if (clusterIopsEnabled) {
-        if (this.isEdit && exportOverridesActive) {
-          this.setFormData(this.nfsExportdata);
-        }
-      } else if (exportIopsEnabled) {
-        this.registerQoSChange(this.nfsClusterData?.qos_type);
+      const loadBw = this.checkExportCondition(
+        clusterQOSEnabled,
+        exportQOSEnabled,
+        () => this.showDisabledField(),
+        exportOverridesActive
+      );
+      const loadIops = this.checkExportCondition(
+        clusterIopsEnabled,
+        exportIopsEnabled,
+        () => this.showDisabledIopsField(),
+        exportOverridesActive
+      );
+
+      if (loadBw || loadIops) {
         this.setFormData(this.nfsExportdata);
-        this.showDisabledIopsField();
-      } else {
-        this.allowIops = false;
       }
     }
   }
 
+  private checkExportCondition(
+    clusterEnabled: boolean,
+    exportEnabled: boolean,
+    disableFields: () => void,
+    exportOverridesActive: boolean
+  ): boolean {
+    if (clusterEnabled) {
+      return this.isEdit && exportOverridesActive;
+    }
+    if (exportEnabled) {
+      this.registerQoSChange(this.nfsClusterData?.qos_type);
+      disableFields();
+      return true;
+    }
+    return false;
+  }
+
   createForm() {
     this.rateLimitForm = new CdFormGroup({
-      qos_type: new UntypedFormControl(QOSType.PerShare),
-      enable_qos: new UntypedFormControl(false),
-      max_export_write_bw: new UntypedFormControl(null, [
+      qos_type: new FormControl<QOSType>(QOSType.PerShare),
+      enable_qos: new FormControl<boolean>(false),
+      max_export_write_bw: new FormControl<number | null>(null, [
         Validators.min(1),
         this.bwRangeValidator('max_export_write_bw_unit')
       ]),
-      max_export_write_bw_unit: new UntypedFormControl(DEFAULT_BW_UNIT),
-      max_export_read_bw: new UntypedFormControl(null, [
+      max_export_write_bw_unit: new FormControl<string>(DEFAULT_BW_UNIT),
+      max_export_read_bw: new FormControl<number | null>(null, [
         Validators.min(1),
         this.bwRangeValidator('max_export_read_bw_unit')
       ]),
-      max_export_read_bw_unit: new UntypedFormControl(DEFAULT_BW_UNIT),
-      max_client_write_bw: new UntypedFormControl(null, [
+      max_export_read_bw_unit: new FormControl<string>(DEFAULT_BW_UNIT),
+      max_client_write_bw: new FormControl<number | null>(null, [
         Validators.min(1),
         this.bwRangeValidator('max_client_write_bw_unit')
       ]),
-      max_client_write_bw_unit: new UntypedFormControl(DEFAULT_BW_UNIT),
-      max_client_read_bw: new UntypedFormControl(null, [
+      max_client_write_bw_unit: new FormControl<string>(DEFAULT_BW_UNIT),
+      max_client_read_bw: new FormControl<number | null>(null, [
         Validators.min(1),
         this.bwRangeValidator('max_client_read_bw_unit')
       ]),
-      max_client_read_bw_unit: new UntypedFormControl(DEFAULT_BW_UNIT),
-      enable_ops: new UntypedFormControl(false),
-      max_export_iops: new UntypedFormControl(null, [Validators.min(10), Validators.max(1638400)]),
-      max_client_iops: new UntypedFormControl(null, [Validators.min(10), Validators.max(1638400)])
+      max_client_read_bw_unit: new FormControl<string>(DEFAULT_BW_UNIT),
+      enable_ops: new FormControl<boolean>(false),
+      max_export_iops: new FormControl<number | null>(null, [
+        Validators.min(10),
+        Validators.max(1638400)
+      ]),
+      max_client_iops: new FormControl<number | null>(null, [
+        Validators.min(10),
+        Validators.max(1638400)
+      ])
     });
   }
 
@@ -491,10 +565,6 @@ export class NfsRateLimitComponent implements OnInit {
     this.setValidation();
     this.rateLimitForm?.get('qos_type').updateValueAndValidity({ onlySelf: true });
     this.changeDetectorRef.markForCheck();
-  }
-
-  showMaxBwNote() {
-    this.setValidation();
   }
 
   onSplitBwEdit(): void {

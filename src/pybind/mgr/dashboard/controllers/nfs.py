@@ -194,6 +194,35 @@ def NfsTask(name, metadata, wait_for):  # noqa: N802
     return composed_decorator
 
 
+def _build_qos_dict(
+    max_export_write_bw: Optional[int] = None,
+    max_export_read_bw: Optional[int] = None,
+    max_client_write_bw: Optional[int] = None,
+    max_client_read_bw: Optional[int] = None,
+    max_export_combined_bw: Optional[int] = None,
+    max_client_combined_bw: Optional[int] = None,
+    max_export_iops: int = 0,
+    max_client_iops: int = 0,
+) -> Dict[str, Any]:
+    qos_obj: Dict[str, Any] = {}
+    bw_fields = {
+        'max_export_write_bw': max_export_write_bw,
+        'max_export_read_bw': max_export_read_bw,
+        'max_client_write_bw': max_client_write_bw,
+        'max_client_read_bw': max_client_read_bw,
+        'max_export_combined_bw': max_export_combined_bw,
+        'max_client_combined_bw': max_client_combined_bw,
+    }
+    for key, val in bw_fields.items():
+        if val:
+            qos_obj[key] = str(val)
+    if max_export_iops:
+        qos_obj['max_export_iops'] = max_export_iops
+    if max_client_iops:
+        qos_obj['max_client_iops'] = max_client_iops
+    return qos_obj
+
+
 @APIRouter('/nfs-ganesha/cluster', Scope.NFS_GANESHA)
 @APIDoc("NFS-Ganesha Cluster Management API", "NFS-Ganesha")
 class NFSGaneshaCluster(RESTController):
@@ -415,23 +444,16 @@ class NFSGaneshaCluster(RESTController):
                           max_export_iops: int = 0,
                           max_client_iops: int = 0):
         try:
-            qos_obj: Dict[str, Any] = {}
-            if max_export_write_bw:
-                qos_obj['max_export_write_bw'] = str(max_export_write_bw)
-            if max_export_read_bw:
-                qos_obj['max_export_read_bw'] = str(max_export_read_bw)
-            if max_client_write_bw:
-                qos_obj['max_client_write_bw'] = str(max_client_write_bw)
-            if max_client_read_bw:
-                qos_obj['max_client_read_bw'] = str(max_client_read_bw)
-            if max_export_combined_bw:
-                qos_obj['max_export_combined_bw'] = str(max_export_combined_bw)
-            if max_client_combined_bw:
-                qos_obj['max_client_combined_bw'] = str(max_client_combined_bw)
-            if max_export_iops:
-                qos_obj['max_export_iops'] = max_export_iops
-            if max_client_iops:
-                qos_obj['max_client_iops'] = max_client_iops
+            qos_obj = _build_qos_dict(
+                max_export_write_bw=max_export_write_bw,
+                max_export_read_bw=max_export_read_bw,
+                max_client_write_bw=max_client_write_bw,
+                max_client_read_bw=max_client_read_bw,
+                max_export_combined_bw=max_export_combined_bw,
+                max_client_combined_bw=max_client_combined_bw,
+                max_export_iops=max_export_iops,
+                max_client_iops=max_client_iops,
+            )
             return mgr.remote(
                 'nfs', 'apply_cluster_qos', cluster_id, qos_type,
                 enable_bw and not disable_qos,
@@ -606,19 +628,14 @@ class NFSGaneshaExports(RESTController):
         try:
             if disable_qos:
                 return mgr.remote('nfs', 'disable_export_qos_bw', cluster_id, pseudo_path)
-            qos_obj = {}
-            if max_export_write_bw:
-                qos_obj['max_export_write_bw'] = str(max_export_write_bw)
-            if max_export_read_bw:
-                qos_obj['max_export_read_bw'] = str(max_export_read_bw)
-            if max_client_write_bw:
-                qos_obj['max_client_write_bw'] = str(max_client_write_bw)
-            if max_client_read_bw:
-                qos_obj['max_client_read_bw'] = str(max_client_read_bw)
-            if max_export_combined_bw:
-                qos_obj['max_export_combined_bw'] = str(max_export_combined_bw)
-            if max_client_combined_bw:
-                qos_obj['max_client_combined_bw'] = str(max_client_combined_bw)
+            qos_obj = _build_qos_dict(
+                max_export_write_bw=max_export_write_bw,
+                max_export_read_bw=max_export_read_bw,
+                max_client_write_bw=max_client_write_bw,
+                max_client_read_bw=max_client_read_bw,
+                max_export_combined_bw=max_export_combined_bw,
+                max_client_combined_bw=max_client_combined_bw,
+            )
             return mgr.remote('nfs', 'enable_export_qos_bw', cluster_id, pseudo_path,
                               combined_rw_bw_control, **qos_obj)
         except Exception as e:
@@ -638,11 +655,10 @@ class NFSGaneshaExports(RESTController):
         try:
             if disable_ops:
                 return mgr.remote('nfs', 'disable_export_qos_ops', cluster_id, pseudo_path)
-            obj = {}
-            if max_export_iops:
-                obj['max_export_iops'] = max_export_iops
-            if max_client_iops:
-                obj['max_client_iops'] = max_client_iops
+            obj = _build_qos_dict(
+                max_export_iops=max_export_iops,
+                max_client_iops=max_client_iops,
+            )
             return mgr.remote('nfs', 'enable_export_qos_ops', cluster_id, pseudo_path, **obj)
         except Exception as e:
             raise NFSException(

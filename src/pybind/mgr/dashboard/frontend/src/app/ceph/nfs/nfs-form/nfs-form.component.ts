@@ -732,7 +732,8 @@ export class NfsFormComponent extends CdForm implements OnInit {
         } else {
           this.applyRateLimitsAfterExport(clusterId, pseudoPath, bandwidth, iops);
         }
-      }
+      },
+      error: () => this.handleSubmitError()
     });
   }
 

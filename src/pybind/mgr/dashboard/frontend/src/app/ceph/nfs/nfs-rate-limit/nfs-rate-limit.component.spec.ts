@@ -95,6 +95,23 @@ describe('NfsRateLimitComponent', () => {
       expect(component.setFormData).toHaveBeenCalledWith(component.nfsExportdata);
       expect(component.showDisabledIopsField).toHaveBeenCalled();
     });
+
+    it('should call setFormData only once for export when both bandwidth and IOPS are enabled', () => {
+      component.type = NfsType.export;
+      component.nfsClusterData = {
+        enable_bw_control: true,
+        enable_iops_control: true,
+        qos_type: QOSType.PerShare
+      } as any;
+      spyOn(component, 'setFormData');
+
+      component.loadConditionCheck();
+
+      expect(component.allowQoS).toBeTruthy();
+      expect(component.allowIops).toBeTruthy();
+      expect(component.setFormData).toHaveBeenCalledTimes(1);
+      expect(component.setFormData).toHaveBeenCalledWith(component.nfsExportdata);
+    });
   });
 
   describe('setValidation', () => {
@@ -228,20 +245,6 @@ describe('NfsRateLimitComponent', () => {
       expect(
         component.rateLimitForm.controls['max_client_iops'].addValidators
       ).toHaveBeenCalledWith(Validators.required);
-    });
-  });
-
-  describe('showMaxBwNote', () => {
-    beforeEach(() => {
-      component.createForm();
-    });
-
-    it('should refresh validators via setValidation', () => {
-      jest.spyOn(component, 'setValidation');
-      component.showMaxBwNote();
-      expect(component.setValidation).toHaveBeenCalled();
-      component.showMaxBwNote();
-      expect(component.setValidation).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -538,6 +541,80 @@ describe('NfsRateLimitComponent', () => {
       component.onBandwidthToggle();
       expect(component.rateLimitForm.get('max_export_write_bw')?.value).toBe(250);
       expect(component.rateLimitForm.get('max_export_read_bw')?.value).toBe(100);
+    });
+  });
+
+  describe('visibility getters', () => {
+    beforeEach(() => {
+      component.createForm();
+    });
+
+    it('should correctly evaluate showBwLimit and showIopsLimit for cluster', () => {
+      component.type = NfsType.cluster;
+      expect(component.showBwLimit).toBe(true);
+      expect(component.showIopsLimit).toBe(true);
+    });
+
+    it('should correctly evaluate showBwLimit and showIopsLimit for export', () => {
+      component.type = NfsType.export;
+      component.nfsClusterData = { qos_type: QOSType.PerShare } as any;
+      component.allowQoS = true;
+      component.allowIops = false;
+      expect(component.showBwLimit).toBe(true);
+      expect(component.showIopsLimit).toBe(false);
+
+      component.nfsClusterData = { qos_type: QOSType.PerClient } as any;
+      expect(component.showBwLimit).toBe(false);
+      expect(component.showIopsLimit).toBe(false);
+    });
+
+    it('should correctly evaluate showShareBw and showShareIops', () => {
+      component.bwEnabled = true;
+      component.iopsEnabled = false;
+      component.rateLimitForm.get('qos_type')?.setValue(QOSType.PerShare);
+      expect(component.showShareBw).toBe(true);
+      expect(component.showShareIops).toBe(false);
+
+      component.rateLimitForm.get('qos_type')?.setValue(QOSType.PerClient);
+      expect(component.showShareBw).toBe(false);
+
+      component.rateLimitForm.get('qos_type')?.setValue(QOSType.PerSharePerClient);
+      expect(component.showShareBw).toBe(true);
+    });
+
+    it('should correctly evaluate showClientBw and showClientIops', () => {
+      component.bwEnabled = true;
+      component.iopsEnabled = true;
+
+      component.type = NfsType.cluster;
+      component.rateLimitForm.get('qos_type')?.setValue(QOSType.PerClient);
+      expect(component.showClientBw).toBe(true);
+      expect(component.showClientIops).toBe(true);
+
+      component.rateLimitForm.get('qos_type')?.setValue(QOSType.PerShare);
+      expect(component.showClientBw).toBe(false);
+      expect(component.showClientIops).toBe(false);
+
+      component.type = NfsType.export;
+      component.rateLimitForm.get('qos_type')?.setValue(QOSType.PerSharePerClient);
+      expect(component.showClientBw).toBe(true);
+      expect(component.showClientIops).toBe(true);
+    });
+  });
+
+  describe('template rendering', () => {
+    it('should render bandwidth fields after enabling the bandwidth toggle', () => {
+      component.type = NfsType.cluster;
+      component.isEdit = false;
+      fixture.detectChanges();
+      const el: HTMLElement = fixture.nativeElement;
+      expect(el.querySelectorAll('cds-number').length).toBe(0);
+
+      (el.querySelector('cds-toggle button') as HTMLElement).click();
+      fixture.detectChanges();
+
+      expect(component.bwEnabled).toBe(true);
+      expect(el.querySelectorAll('cds-number').length).toBe(2);
     });
   });
 });

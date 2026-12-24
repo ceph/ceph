@@ -1,0 +1,13 @@
+:host ::ng-deep cd-side-panel cds-panel .cds--header-panel--expanded {
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.panel-content {
+  min-block-size: 0;
+  overflow-y: auto;
+}
+
+.panel-footer button {
+  flex: 1;
+  max-inline-size: none;
+}

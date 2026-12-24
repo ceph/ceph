@@ -395,6 +395,19 @@ describe('NfsFormComponent', () => {
       expect(navigateSpy).not.toHaveBeenCalled();
       expect(component.nfsForm.errors).toEqual({ cdSubmitButton: true });
     });
+
+    it('should handle export call failure without navigating', () => {
+      const navigateSpy = spyOn(router, 'navigate');
+      activatedRoute.setParams({ cluster_id: undefined, export_id: undefined });
+      component.submitAction();
+
+      httpTesting
+        .expectOne('api/nfs-ganesha/export')
+        .flush({ detail: 'failed' }, { status: 500, statusText: 'Server Error' });
+
+      expect(navigateSpy).not.toHaveBeenCalled();
+      expect(component.nfsForm.errors).toEqual({ cdSubmitButton: true });
+    });
   });
 
   describe('edit mode CephFS subvolume fields', () => {
