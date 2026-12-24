@@ -50,6 +50,12 @@ export class UsageBarComponent implements OnInit {
   // Whether chart animations are enabled (e.g., grow bars on change).
   @Input() animations: boolean = false;
 
+  /**
+   * When false, skips Carbon meter title labels (avoids label truncation at very
+   * narrow widths). Defaults to showing labels unless a customLabel is provided.
+   */
+  @Input() showMeterLabels?: boolean;
+
   // Enables the legend section (useful for grouped charts).
   @Input() legendEnabled: boolean = false;
 
@@ -129,7 +135,7 @@ export class UsageBarComponent implements OnInit {
       width: this.width,
       color: { scale: colorScale },
       meter: {
-        showLabels: !this.customLabel,
+        showLabels: this.showMeterLabels ?? !this.customLabel,
         proportional: {
           total: this.total,
           unit: this.totalUnit,
