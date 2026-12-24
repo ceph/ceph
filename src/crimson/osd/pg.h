@@ -14,6 +14,7 @@
 #include <seastar/core/shared_future.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/sharded.hh>
+#include <seastar/core/condition-variable.hh>
 
 #include <fmt/ostream.h>
 
@@ -997,6 +998,16 @@ public:
 
   void do_peering_event(PGPeeringEvent& evt, PeeringCtx &rctx);
 
+  /// An event is being handled, and waits for a read. Only another event may
+  /// use the PeeringState then, and those have an order.
+  bool is_handling_peering_event() const {
+    return peering_state.is_dispatching_peering_event();
+  }
+  /// Check again after this: there can be a new one.
+  seastar::future<> wait_for_peering_event() {
+    return peering_event_handled.wait();
+  }
+
   void handle_advance_map(cached_map_t next_map, PeeringCtx &rctx);
   void handle_activate_map(PeeringCtx &rctx);
   void handle_initialize(PeeringCtx &rctx);
@@ -1501,6 +1512,7 @@ private:
   // whether the system is shutting down, as we don't need to track
   // continuations here.
   bool stopping = false;
+  seastar::condition_variable peering_event_handled;
 
   // Rendezvous state owned by the target PG of a pending merge.
   // sources is keyed by source pgid so re-registration is naturally

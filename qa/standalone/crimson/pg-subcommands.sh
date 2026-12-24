@@ -118,7 +118,7 @@ function run() {
     elif [ -n "$PG_SUBCOMMANDS_FUNCS" ]; then
         funcs="$PG_SUBCOMMANDS_FUNCS"
     else
-        funcs="TEST_a_classic_save_outputs TEST_b_crimson_save_and_compare TEST_c_crimson_tell_pg"
+        funcs="TEST_a_classic_save_outputs TEST_b_crimson_save_and_compare TEST_c_crimson_tell_pg TEST_d_crimson_query_while_peering"
     fi
     for func in $funcs ; do
         setup $dir || return 1
@@ -231,6 +231,150 @@ function TEST_c_crimson_tell_pg() {
     done
     ceph --format json tell $pgid query |
         jq -e --arg pgid $pgid '.info.pgid == $pgid or .pgid == $pgid' || result=1
+    return $result
+}
+
+# write_many <pool> <prefix> <number>: small objects, many at a time
+function write_many() {
+    timeout 300 python3 - "$@" << 'EOF'
+import os
+import sys
+import rados
+
+pool, prefix, number = sys.argv[1], sys.argv[2], int(sys.argv[3])
+cluster = rados.Rados(conffile='', name='client.admin')
+cluster.conf_parse_env('CEPH_ARGS')
+cluster.connect()
+with cluster.open_ioctx(pool) as ioctx:
+    for start in range(0, number, 50):
+        writes = [ioctx.aio_write_full('%s%d' % (prefix, i), os.urandom(100))
+                  for i in range(start, min(start + 50, number))]
+        for write in writes:
+            write.wait_for_complete_and_cb()
+            if write.get_return_value() < 0:
+                sys.exit('a write failed: %d' % write.get_return_value())
+cluster.shutdown()
+EOF
+}
+
+# query_all_the_time <admin socket> <pgid> <file>: from before the OSD starts,
+# until the file exists. Prints the number of answers. Not with 'ceph tell',
+# which takes longer to start than the OSD to peer.
+function query_all_the_time() {
+    python3 - "$@" << 'EOF'
+import json
+import os
+import socket
+import struct
+import sys
+
+asok, pgid, stop = sys.argv[1:]
+
+def ask(prefix):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(30)
+        s.connect(asok)
+        s.sendall(json.dumps({'prefix': prefix, 'pgid': pgid}).encode() + b'\0')
+        answer = s.makefile('rb')
+        size, = struct.unpack('>I', answer.read(4))
+        return json.loads(answer.read(size))
+
+answers = {'query': 0, 'list_unfound': 0}
+while not os.path.exists(stop):
+    for prefix in answers:
+        try:
+            ask(prefix)
+            answers[prefix] += 1
+        except (OSError, ValueError, struct.error):
+            # not started yet, or not the primary
+            pass
+print('answers: %s' % answers)
+sys.exit(0 if all(answers.values()) else 1)
+EOF
+}
+
+# An OSD has clones that the others have never heard of. When it is back, it
+# removes them while it handles a peering event, and each of them needs a read
+# of the snap mapper. The PG cannot tell its state in the middle of that.
+function TEST_d_crimson_query_while_peering() {
+    local dir=$1
+    local objects=1000
+
+    run_mon $dir a --osd_pool_default_size=2 --osd_pool_default_min_size=1 \
+      --osd_pool_default_crimson=true || return 1
+    run_mgr $dir x || return 1
+    local id
+    for id in 0 1; do
+        # An OSD that misses many objects is not made the primary, or not kept in
+        # the acting set, before it has recovered. This one has to merge the log
+        # as the primary: only that answers the queries.
+        run_crimson_osd $dir $id --osd-objectstore=bluestore --debug-osd=10 \
+            --osd-force-auth-primary-missing-objects=100000 \
+            --osd-async-recovery-min-cost=100000 || return 1
+    done
+    ceph osd set noout || return 1
+    create_pool foo 1 1 || return 1
+    wait_for_clean || return 1
+    write_many foo obj $objects || return 1
+
+    local pgid
+    pgid=$(get_pg foo obj0) || return 1
+    local primary other
+    primary=$(get_primary foo obj0) || return 1
+    other=$((1 - primary))
+    local -a primary_cmd other_cmd
+    mapfile -d '' -t primary_cmd < /proc/$(cat $dir/osd.$primary.pid)/cmdline
+    mapfile -d '' -t other_cmd < /proc/$(cat $dir/osd.$other.pid)/cmdline
+
+    echo "osd.$primary makes the clones alone"
+    kill_daemons $dir TERM osd.$other || return 1
+    ceph osd down $other || return 1
+    wait_for_osd down $other || return 1
+    rados -p foo mksnap snap || return 1
+    write_many foo obj $objects || return 1
+
+    echo "osd.$other goes on without them"
+    kill_daemons $dir TERM osd.$primary || return 1
+    ceph osd down $primary || return 1
+    wait_for_osd down $primary || return 1
+    ceph osd lost $primary --yes-i-really-mean-it || return 1
+    "${other_cmd[@]}" &
+    wait_for_osd up $other || return 1
+    timeout 120 rados -p foo put later $dir/osd.$other.pid || return 1
+
+    echo "osd.$primary is back, and gets queries"
+    local -a clients=()
+    local i
+    for i in 1 2 3; do
+        query_all_the_time $(get_asok_path osd.$primary) $pgid $dir/enough &
+        clients+=($!)
+    done
+    "${primary_cmd[@]}" &
+    local result=0
+    wait_for_osd up $primary || result=1
+    # wait_for_clean goes on for minutes if the OSD has crashed
+    for i in $(seq 1 300); do
+        is_clean && break
+        grep -q 'Stopping all shards' $dir/osd.$primary.log && break
+        sleep 1
+    done
+    is_clean || result=1
+    touch $dir/enough
+    local client
+    for client in ${clients[@]}; do
+        if ! wait $client; then
+            echo "WRONG: no answer to a query"
+            result=1
+        fi
+    done
+    if grep 'Stopping all shards' $dir/osd.$primary.log; then
+        echo "WRONG: osd.$primary crashed"
+        return 1
+    fi
+    if ! grep -q 'op type indicates creation' $dir/osd.$primary.log; then
+        echo "SETUP FAILED: osd.$primary had no clone to remove"
+        return 1
+    fi
     return $result
 }
 

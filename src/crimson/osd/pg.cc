@@ -1367,12 +1367,18 @@ void PG::do_peering_event(
     logger().debug("{} ignoring {} -- pg has reset", __func__, evt.get_desc());
   } else {
     logger().debug("{} handling {} for pg: {}", __func__, evt.get_desc(), pgid);
-    bool saved_dispatching = peering_state.is_dispatching_peering_event();
-    peering_state.set_dispatching_peering_event(true);
-    peering_state.handle_event(
-      evt.get_event(),
-      &rctx);
-    peering_state.set_dispatching_peering_event(saved_dispatching);
+    {
+      bool saved_dispatching = peering_state.is_dispatching_peering_event();
+      peering_state.set_dispatching_peering_event(true);
+      // also if the shutdown interrupts a read of the event
+      auto handled = seastar::defer([this, saved_dispatching]() noexcept {
+	peering_state.set_dispatching_peering_event(saved_dispatching);
+	peering_event_handled.broadcast();
+      });
+      peering_state.handle_event(
+	evt.get_event(),
+	&rctx);
+    }
     peering_state.write_if_dirty(rctx.transaction);
   }
 }

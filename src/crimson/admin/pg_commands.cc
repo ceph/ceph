@@ -10,6 +10,7 @@
 
 #include <fmt/format.h>
 #include <json_spirit/json_spirit.h>
+#include <seastar/core/coroutine.hh>
 #include <seastar/core/future.hh>
 
 #include "crimson/admin/admin_socket.h"
@@ -78,15 +79,38 @@ public:
 	  return seastar::make_ready_future<tell_result_t>(tell_result_t{
 	      -ENOENT, fmt::format("don't have pgid '{}'", spg_id)});
 	}
-	if (!pg->is_primary()) {
-	  return seastar::make_ready_future<tell_result_t>(tell_result_t{
-	      -EAGAIN, fmt::format("not primary for pgid '{}'", spg_id)});
-	}
-	return this->do_command(pg, cmdmap, format, std::move(input));
+	return this->call_on_pg(
+	  pg, spg_id, std::move(cmdmap), format, std::move(input));
       });
   }
 
 private:
+  // As under the PG lock of the classic OSD: a peering event can wait for a
+  // read while it is handled, such as that of the snap mapper keys when logs
+  // are merged. The PeeringState is not consistent then, and does not take
+  // the event with which 'query' and 'list_unfound' ask it.
+  seastar::future<tell_result_t> call_on_pg(
+    Ref<PG> pg,
+    spg_t spg_id,
+    cmdmap_t cmdmap,
+    std::string_view format,
+    ceph::bufferlist input) const
+  {
+    // the next event can begin before this goes on
+    while (pg->is_handling_peering_event() && !pg->is_stopping()) {
+      co_await pg->wait_for_peering_event();
+    }
+    if (pg->is_stopping()) {
+      co_return tell_result_t{
+	-EAGAIN, fmt::format("pgid '{}' is stopping", spg_id)};
+    }
+    if (!pg->is_primary()) {
+      co_return tell_result_t{
+	-EAGAIN, fmt::format("not primary for pgid '{}'", spg_id)};
+    }
+    co_return co_await do_command(pg, cmdmap, format, std::move(input));
+  }
+
   virtual seastar::future<tell_result_t>
   do_command(Ref<PG> pg,
              const cmdmap_t& cmdmap,
