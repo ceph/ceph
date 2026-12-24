@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `PutObjectTagging`, `PutBucketTagging` and POST object requests with a
+          `tagging` field now return `400` when the root element of the tagging
+          XML is not `Tagging`. Previously the two PUT requests returned `200`
+          and removed the existing tags, and POST stored the object without
+          tags. See [issue 82405](https://tracker.ceph.com/issues/82405).
