@@ -624,6 +624,7 @@ class cls_rgw_stats : public ceph::test::ClsTestFixture {
 
 TEST_P(cls_rgw_stats, simulate)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   const char* bucket_oid = __func__;
   auto sim = simulator{ioctx, bucket_oid};
   sim.run();

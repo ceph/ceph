@@ -24,6 +24,7 @@
 #include <initializer_list>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -580,6 +581,29 @@ private:
                                      pool_name(), boost::asio::use_awaitable);
     }
   }
+
+protected:
+  // Throws on an unexpected reply, so a bad probe fails instead of skipping.
+  boost::asio::awaitable<bool> pool_supports_omap() {
+    std::vector<std::string> command = {
+      fmt::format(
+        R"({{"prefix": "osd pool get", "pool": "{}", "var": "supports_omap"}})",
+        pool_name())
+    };
+    ceph::buffer::list out;
+    co_await rados().mon_command(std::move(command), {}, nullptr, &out,
+                                 boost::asio::use_awaitable);
+    const auto reply = out.to_str();
+    if (reply.find("supports_omap: true") != std::string::npos) {
+      co_return true;
+    }
+    if (reply.find("supports_omap: false") != std::string::npos) {
+      co_return false;
+    }
+    throw std::runtime_error(
+      fmt::format("unexpected supports_omap reply for pool {}: '{}'",
+                  pool_name(), reply));
+  }
 };
 
 /// \brief Helper macro for defining coroutine tests with a fixture
@@ -776,6 +800,14 @@ inline bool is_crimson_cluster() {
 #define SKIP_IF_CRIMSON()                                                      \
   if (is_crimson_cluster()) {                                                  \
     std::cerr << "Not supported by crimson yet. Skipped" << std::endl;         \
+    co_return;                                                                 \
+  }
+
+// Coroutine version of SKIP_IF_OMAP_NOT_SUPPORTED(); GTEST_SKIP() can't co_return.
+#define CO_SKIP_IF_OMAP_NOT_SUPPORTED()                                        \
+  if (!(co_await pool_supports_omap())) {                                      \
+    GTEST_MESSAGE_("Pool does not support omap. Skipped",                      \
+                   ::testing::TestPartResult::kSkip);                          \
     co_return;                                                                 \
   }
 

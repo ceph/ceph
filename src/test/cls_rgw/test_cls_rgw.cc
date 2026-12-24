@@ -93,6 +93,7 @@ void index_complete(librados::IoCtx& ioctx, const string& oid, RGWModifyOp index
 
 TEST_P(TestClsRgw, index_basic)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 0);
 
   ObjectWriteOperation op;
@@ -125,6 +126,7 @@ TEST_P(TestClsRgw, index_basic)
 
 TEST_P(TestClsRgw, index_multiple_obj_writers)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 1);
 
   ObjectWriteOperation op;
@@ -164,6 +166,7 @@ TEST_P(TestClsRgw, index_multiple_obj_writers)
 // and epoch 2 must then be skipped too, leaving epoch 3's write listed.
 TEST_P(TestClsRgw, index_stale_complete_keeps_newest)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 100);
 
   ObjectWriteOperation op;
@@ -190,6 +193,7 @@ TEST_P(TestClsRgw, index_stale_complete_keeps_newest)
 // marker. A stale completion there must not lower its version either.
 TEST_P(TestClsRgw, index_stale_complete_keeps_newest_null_version)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 110);
 
   ObjectWriteOperation op;
@@ -224,6 +228,7 @@ TEST_P(TestClsRgw, index_stale_complete_keeps_newest_null_version)
 // stays listed.
 TEST_P(TestClsRgw, index_cancel_keeps_newest)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 101);
 
   ObjectWriteOperation op;
@@ -255,6 +260,7 @@ TEST_P(TestClsRgw, index_cancel_keeps_newest)
 // entry may remain.
 TEST_P(TestClsRgw, index_stale_complete_after_delete)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 102);
 
   ObjectWriteOperation op;
@@ -289,6 +295,7 @@ TEST_P(TestClsRgw, index_stale_complete_after_delete)
 
 TEST_P(TestClsRgw, index_remove_object)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 2);
 
   ObjectWriteOperation op;
@@ -380,6 +387,7 @@ TEST_P(TestClsRgw, index_remove_object)
 
 TEST_P(TestClsRgw, index_suggest)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("suggest", 1);
   {
     ObjectWriteOperation op;
@@ -503,6 +511,7 @@ static void list_entries(librados::IoCtx& ioctx,
 
 TEST_P(TestClsRgw, index_suggest_complete)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("suggest", 2);
   {
     ObjectWriteOperation op;
@@ -558,6 +567,7 @@ TEST_P(TestClsRgw, index_suggest_complete)
  */
 TEST_P(TestClsRgw, index_list)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 4);
 
   ObjectWriteOperation op;
@@ -623,6 +633,7 @@ TEST_P(TestClsRgw, index_list)
  */
 TEST_P(TestClsRgw, index_list_delimited)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 7);
 
   ObjectWriteOperation op;
@@ -732,6 +743,7 @@ static void list_one(librados::IoCtx& ioctx, const string& oid,
 // the start key names it "null", as s3 clients do with NextVersionIdMarker
 TEST_P(TestClsRgw, index_list_resume_after_null_version)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 120);
 
   ObjectWriteOperation op;
@@ -831,6 +843,7 @@ TEST_P(TestClsRgw, index_list_resume_after_null_version)
 
 TEST_P(TestClsRgw, bi_list)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 5);
 
   CephContext *cct = reinterpret_cast<CephContext *>(ioctx.cct());
@@ -1008,6 +1021,7 @@ static int gc_list(librados::IoCtx& io_ctx, std::string& oid, std::string& marke
 
 TEST_P(TestClsRgw, gc_set)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   /* add chains */
   string oid = "obj";
   for (int i = 0; i < 10; i++) {
@@ -1084,6 +1098,7 @@ TEST_P(TestClsRgw, gc_set)
 
 TEST_P(TestClsRgw, gc_list)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   /* add chains */
   string oid = "obj";
   for (int i = 0; i < 10; i++) {
@@ -1309,6 +1324,7 @@ void populate_old_usage_log_info(librados::IoCtx &ioctx,
 
 TEST_P(TestClsRgw, usage_key_transition)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid="usage.1";
   string user="012-345-678";
   uint64_t an_hour{3600}, start_epoch{0}, log_epoch{1755892800}, end_epoch{log_epoch + an_hour * 3};
@@ -1365,6 +1381,7 @@ TEST_P(TestClsRgw, usage_key_transition)
 
 TEST_P(TestClsRgw, usage_basic)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid="usage.1";
   string user="user1";
   uint64_t a_minute{60}, an_hour{3600};
@@ -1430,6 +1447,7 @@ TEST_P(TestClsRgw, usage_basic)
 
 TEST_P(TestClsRgw, usage_clear_no_obj)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string user="user1";
   string oid="usage.10";
   librados::ObjectWriteOperation op;
@@ -1441,6 +1459,7 @@ TEST_P(TestClsRgw, usage_clear_no_obj)
 
 TEST_P(TestClsRgw, usage_clear)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string user="user1";
   string payer;
   string oid="usage.10";
@@ -1491,6 +1510,7 @@ static int bilog_trim(librados::IoCtx& ioctx, const std::string& oid,
 
 TEST_P(TestClsRgw, bi_log_trim)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 6);
 
   ObjectWriteOperation op;
@@ -1584,6 +1604,7 @@ TEST_P(TestClsRgw, bi_log_trim)
 
 TEST_P(TestClsRgw, index_racing_removes)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 8);
 
   ObjectWriteOperation op;
@@ -1686,6 +1707,7 @@ static int reshardlog_list(librados::IoCtx& ioctx, const std::string& oid,
 
 TEST_P(TestClsRgw, reshardlog_list)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("reshard", 0);
 
   ObjectWriteOperation op;
@@ -1750,6 +1772,7 @@ void reshardlog_entries(librados::IoCtx& ioctx, const std::string& oid, uint32_t
 
 TEST_P(TestClsRgw, reshardlog_num)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("reshard2", 0);
 
   ObjectWriteOperation op;
@@ -1785,6 +1808,7 @@ TEST_P(TestClsRgw, reshardlog_num)
 
 TEST_P(TestClsRgw, bi_put_entries)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   const string src_bucket = str_int("bi_put_entries", 0);
   const string dst_bucket = str_int("bi_put_entries", 1);
 
