@@ -10031,6 +10031,97 @@ TEST_F(NSFSBucketTest, APagedListingOfVersionsResumesAfterItsMarker)
   }
 }
 
+/* A delete of a version takes the version lock of the key's directory,
+ * also where a delete marker is latest and the key has no current file.
+ *
+ * It once closed that directory before it took the lock, so it ran
+ * without one, or, where another request had the descriptor's number by
+ * then, made a `.versions` and a lock in that request's directory. */
+TEST_F(NSFSBucketTest, DeletingAVersionBehindADeleteMarkerTakesTheVersionLock)
+{
+  bucket->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(bucket->put_info(env->dpp, false, real_time(), null_yield), 0);
+  auto del = [&](const rgw_obj_key& key) {
+    auto obj = bucket->get_object(key);
+    auto op = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    op->params.versioning_status = bucket->get_info().versioning_status();
+    op->params.marker_version_id = key.instance;
+    return op->delete_obj(env->dpp, null_yield, 0);
+  };
+  for (const char* body : {"one", "two"}) {
+    put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "d/k", body,
+	       "text/plain");
+  }
+  ASSERT_EQ(del(rgw_obj_key("d/k")), 0);
+  const sf::path versions = bucket_path() / "d" / ".versions";
+  ASSERT_FALSE(sf::exists(bucket_path() / "d" / "k"))
+      << "the delete marker is not latest";
+  std::set<std::string> names;
+  for (const auto& e : sf::directory_iterator(versions)) {
+    const std::string n = e.path().filename();
+    if (n.starts_with("k_mtime-")) {
+      names.insert(n);
+    }
+  }
+  ASSERT_EQ(names.size(), 3u) << "two versions and the marker";
+  const std::string first = *names.begin();
+
+  const int fd = ::open((versions / ".lock").c_str(), O_RDWR | O_CREAT, 0660);
+  ASSERT_GE(fd, 0);
+  auto held = driver->get_fs_strategy()->version_lock(env->dpp, fd);
+  std::atomic<bool> done{false};
+  int ret = -1;
+  std::thread deleter([&]() {
+    ret = del(rgw_obj_key("d/k", first.substr(2)));
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  EXPECT_FALSE(done) << "the delete did not wait for the version lock";
+  EXPECT_TRUE(sf::exists(versions / first));
+  held.reset();
+  deleter.join();
+  EXPECT_EQ(ret, 0);
+  EXPECT_FALSE(sf::exists(versions / first));
+  EXPECT_FALSE(sf::exists(versions / ".versions"));
+}
+
+/* A `.versions` inside `.versions`, which such a delete could leave, is
+ * not content:  it keeps neither a bucket nor, once an object in it is
+ * deleted, the directory it is in.  The control is a file in it. */
+TEST_F(NSFSBucketTest, ANestedVersionsDirectoryIsNotContent)
+{
+  auto nest = [&](const sf::path& dir) {
+    const sf::path nested = dir / ".versions" / ".versions";
+    sf::create_directories(nested);
+    write_file(nested.parent_path() / ".lock", "");
+    write_file(nested / ".lock", "");
+    return nested;
+  };
+  auto put_and_delete = [&]() {
+    put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "d/k", "k",
+	       "text/plain");
+    auto obj = bucket->get_object(rgw_obj_key("d/k"));
+    auto op = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    return op->delete_obj(env->dpp, null_yield, 0);
+  };
+  const sf::path in_dir = nest(bucket_path() / "d");
+  write_file(in_dir / "k_null", "content");
+  ASSERT_EQ(put_and_delete(), 0);
+  EXPECT_EQ(read_all(in_dir / "k_null"), "content") << "the control";
+  sf::remove(in_dir / "k_null");
+  ASSERT_EQ(put_and_delete(), 0);
+  EXPECT_FALSE(sf::exists(bucket_path() / "d"));
+
+  const sf::path in_root = nest(bucket_path());
+  write_file(in_root / "k_null", "content");
+  EXPECT_EQ(bucket->remove(env->dpp, false, null_yield, rgw::sal::no_authenticated_user), -ENOTEMPTY)
+      << "the control:  a file in it did not count as content";
+  EXPECT_EQ(read_all(in_root / "k_null"), "content");
+  sf::remove(in_root / "k_null");
+  EXPECT_EQ(bucket->remove(env->dpp, false, null_yield, rgw::sal::no_authenticated_user), 0);
+  EXPECT_FALSE(sf::exists(bucket_path()));
+}
+
 /* Given a key and no version, a listing of versions resumes after the
  * key's last version. */
 TEST_F(NSFSBucketTest, AListingOfVersionsResumesAfterAKeyGivenAlone)

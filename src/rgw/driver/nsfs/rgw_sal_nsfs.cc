@@ -246,6 +246,10 @@ static bool dir_has_content(int parent_fd, const char* dname,
     if (!ignore.empty() && (n == ignore)) {
       continue;
     }
+    if ((n == HIDDEN_VERSIONS_PATH) && (n == dname) &&
+	!dir_has_content(::dirfd(d), dname, ignore)) {
+      continue;
+    }
     found = true;
     break;
   }
@@ -284,7 +288,9 @@ static bool entry_is_content(int parent_fd, std::string_view name,
     return false;
   }
   if (name == HIDDEN_VERSIONS_PATH) {
-    /* version entries are user data;  the lock file is nsfs's */
+    /* version entries are user data;  the lock file is nsfs's, and so is
+     * a `.versions` in here that holds nothing else, which deletes of
+     * versions used to leave */
     return dir_has_content(parent_fd, std::string(name).c_str(),
 			   VERSIONS_LOCK_NAME);
   }
@@ -17680,6 +17686,8 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
      * not .versions/, so all competing threads contend on the
      * same lock file */
     int lock_parent_fd = -1;
+    /* holds lock_parent_fd open while it is used */
+    std::vector<std::unique_ptr<nsfs::Directory>> lk_chain;
     if (ent && ent->get_parent()) {
       lock_parent_fd = ent->get_parent()->get_fd();
       if (lock_parent_fd < 0) {
@@ -17688,7 +17696,6 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
       }
     } else {
       /* object doesn't exist as current — resolve path just for lock */
-      std::vector<std::unique_ptr<nsfs::Directory>> lk_chain;
       nsfs::Directory* lk_dir = nullptr;
       std::string lk_leaf;
       int r = nsfs::resolve_key_path(dpp, b->get_dir(), source->get_key(),
@@ -17824,6 +17831,8 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
     /* look in .versions/ — need parent dir even if current is gone */
     int parent_fd = -1;
     std::string leaf_name;
+    /* holds parent_fd open while it is used */
+    std::vector<std::unique_ptr<nsfs::Directory>> chain;
     if (ent && ent->get_parent()) {
       nsfs::Directory* parent = ent->get_parent();
       parent_fd = parent->get_fd();
@@ -17834,7 +17843,6 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
       leaf_name = ent->get_name();
     } else {
       /* current doesn't exist, resolve path to get parent dir */
-      std::vector<std::unique_ptr<nsfs::Directory>> chain;
       nsfs::Directory* leaf_dir = nullptr;
       ret = nsfs::resolve_key_path(dpp, b->get_dir(), source->get_key(),
           source->get_fname(/*use_version=*/false),
