@@ -24,6 +24,28 @@ target_link_libraries(client_ops_model
 target_compile_options(client_ops_model PUBLIC
   $<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>)
 
+add_executable(ceph_test_rados_client_ops
+  Cluster.cc
+  Runner.cc
+  actors_data.cc
+  actors_misc.cc
+  actors_omap.cc
+  actors_watch.cc
+  client_ops.cc
+  )
+target_link_libraries(ceph_test_rados_client_ops
+  client_ops_model
+  cls_lock_client
+  cls_version_client
+  librados
+  global
+  ${BLKID_LIBRARIES}
+  ${CMAKE_DL_LIBS}
+  ${EXTRALIBS}
+  )
+install(TARGETS ceph_test_rados_client_ops
+  DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # unittest_client_ops_model
 add_executable(unittest_client_ops_model
   ../test_client_ops_model.cc
