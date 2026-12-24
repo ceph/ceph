@@ -257,6 +257,8 @@ To remove an image at once, run ``rbd rm {pool-name}/{image-name}``.
    image restorable for a time, move it to the trash instead with
    ``rbd trash mv``.
 
+.. confval:: rbd_move_to_trash_on_remove
+
 .. prompt:: bash #
 
    rbd rm rbd1701/image1701

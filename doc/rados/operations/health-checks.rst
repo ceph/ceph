@@ -199,6 +199,8 @@ To disable the grace period entirely (immediate reporting), set the value to 0:
 
    ceph config set mon mon_netsplit_grace_period 0
 
+.. confval:: mon_netsplit_grace_period
+
 MON_COLOCATED
 _____________
 
@@ -2324,6 +2326,10 @@ We encourage you to fix this by making the weights of the dividing buckets more 
 This can be done by making sure the combined weight of the OSDs on each dividing
 bucket are within the fractional difference defined by
 ``mon_stretch_max_bucket_weight_delta``.
+
+.. confval:: mon_osd_warn_num_repaired
+.. confval:: osd_deep_scrub_large_omap_object_key_threshold
+.. confval:: mon_stretch_max_bucket_weight_delta
 
 NONEXISTENT_MON_CRUSH_LOC_STRETCH_MODE
 ______________________________________

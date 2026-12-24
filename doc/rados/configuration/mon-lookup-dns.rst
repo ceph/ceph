@@ -91,3 +91,5 @@ neither of them is reachable, then mon3 will be reconsidered as a fallback.
 
 See also :ref:`msgr2`.
 
+.. confval:: mon_client_hunt_parallel
+

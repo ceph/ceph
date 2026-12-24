@@ -7,6 +7,8 @@
    S3 Select is disabled by default. Set :confval:`rgw_disable_s3select` to
    ``false`` to enable it.
 
+.. confval:: rgw_disable_s3select
+
 .. contents::
 
 Overview

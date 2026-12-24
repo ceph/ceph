@@ -61,7 +61,7 @@ fragment covers the hash values that start with a given set of bits. The
 fragment ID holds the number of those bits in its top byte and their value in
 its lower three bytes. A directory that has never been split has one fragment,
 written ``*``, which covers every hash value and has the ID ``00000000``. When
-that fragment is split with :confval:`mds_bal_split_bits` of 3, it is
+that fragment is split with the default :confval:`mds_bal_split_bits` of 3, it is
 replaced by eight fragments, written ``000*`` through ``111*``, each of which
 holds the entries whose name hashes start with those three bits. Each box
 below shows a fragment and the object that stores it:
@@ -117,7 +117,7 @@ Size thresholds
 ===============
 
 A directory fragment is eligible for splitting when its size exceeds
-:confval:`mds_bal_split_size` (directory entries).  Ordinarily this
+:confval:`mds_bal_split_size` directory entries.  Ordinarily this
 split is delayed by ``mds_bal_fragment_interval``, but if the fragment size
 exceeds a factor of ``mds_bal_fragment_fast_factor`` the split size,
 the split will happen immediately (holding up any client metadata

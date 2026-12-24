@@ -346,3 +346,5 @@ the following form on the client host:
 
 ``dump_cache``
     Dumps the client's metadata cache.
+
+.. confval:: mds_dump_cache_threshold_formatter

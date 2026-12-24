@@ -328,11 +328,11 @@ No Free Drive Space
 If an OSD is full, Ceph prevents data loss by ensuring that no new data is
 written to the OSD. In a properly running cluster, health checks are raised
 when the cluster's OSDs and pools approach certain "fullness" ratios. The
-:confval:`mon_osd_full_ratio` threshold (95% of capacity):
+:confval:`mon_osd_full_ratio` threshold defaults to ``0.95`` (95% of capacity):
 this is the point above which clients are prevented from writing data. The
-:confval:`mon_osd_backfillfull_ratio` threshold (90% of
+:confval:`mon_osd_backfillfull_ratio` threshold defaults to ``0.90`` (90% of
 capacity): this is the point above which backfills will not start. The
-:confval:`mon_osd_nearfull_ratio` threshold (85% of capacity):
+:confval:`mon_osd_nearfull_ratio` threshold defaults to ``0.85`` (85% of capacity):
 this is the point at which it raises the ``OSD_NEARFULL`` health check.
 
 OSDs within a cluster will vary in how much data is allocated to them by Ceph.
@@ -811,7 +811,7 @@ response includes:
 - ``size``: maximum ops retained (= :confval:`osd_op_history_size`,
   default 20)
 - ``duration``: retention window in seconds (=
-  :confval:`osd_op_history_duration`)
+  :confval:`osd_op_history_duration`, default 600)
 - ``ops``: array of operation objects
 
 The OSD retains ops from the last 600 seconds or up to 20 operations,
@@ -827,8 +827,9 @@ Run a command of the following form:
    ceph daemon osd.<id> dump_historic_slow_ops [filterstr]
 
 Use this when you want to filter for operations whose ``duration``
-meets or exceeds :confval:`osd_op_history_slow_op_threshold`. The OSD retains up to
-:confval:`osd_op_history_slow_op_size` such operations.
+meets or exceeds :confval:`osd_op_history_slow_op_threshold` (default
+10.0 seconds). The OSD retains up to
+:confval:`osd_op_history_slow_op_size` (default 20) such operations.
 If passed, the ``filterstr`` argument filters results by client IP address.
 
 .. note::
@@ -996,6 +997,9 @@ them in ``ceph.conf`` or via ``ceph config set osd <option> <value>``.
 - :confval:`osd_op_complaint_time`: In-flight complaint threshold in
   seconds (type: float, default: 30.0). Used for logging and
   ``dump_blocked_ops``.
+
+.. confval:: osd_op_history_slow_op_size
+.. confval:: osd_op_history_slow_op_threshold
 
 To change a setting at runtime, run:
 

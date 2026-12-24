@@ -29,7 +29,7 @@ VMs are used as clients). You can experiment with Ceph in a one-node
 configuration, in spite of the limitations as described herein.
 
 To create a cluster on a single node, you must change the
-:confval:`osd_crush_chooseleaf_type` setting of ``1`` (meaning
+:confval:`osd_crush_chooseleaf_type` setting from the default of ``1`` (meaning
 ``host`` or ``node``) to ``0`` (meaning ``osd``) in your Ceph configuration
 file before you create Monitors and OSDs. This tells Ceph that an OSD is
 permitted to place another OSD on the same host. If you are trying to set up a

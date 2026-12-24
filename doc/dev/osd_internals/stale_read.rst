@@ -24,6 +24,8 @@ how long this is, although by default we simply set it to
 ``osd_heartbeat_grace``.  (This way the lease will generally have
 expired by the time we mark a failed OSD down.)
 
+.. confval:: osd_pool_default_read_lease_ratio
+
 readable_until
 --------------
 

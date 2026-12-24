@@ -29,8 +29,9 @@ state (e.g. ranks currently in *replay* state).
 
 Message: mds *names* are laggy
 Description: The named MDS daemons have failed to send beacon messages
-to the Monitor for at least :confval:`mds_beacon_grace`, while
-they are supposed to send beacon messages every :confval:`mds_beacon_interval`.  The daemons may have crashed.  The Ceph Monitor will
+to the Monitor for at least :confval:`mds_beacon_grace`, while they are
+supposed to send beacon messages every :confval:`mds_beacon_interval`.
+The daemons may have crashed.  The Ceph Monitor will
 automatically replace laggy daemons with standbys if any are available.
 
 Message: insufficient standby daemons available
@@ -85,6 +86,8 @@ other daemons, please see :ref:`health-checks`.
     too slowly, or a software bug is preventing trimming, then this health
     message may appear.  The threshold for this message to appear is controlled by
     the config option :confval:`mds_log_warn_factor`.
+
+.. confval:: mds_log_warn_factor
 
 ``MDS_HEALTH_CLIENT_LATE_RELEASE``, ``MDS_HEALTH_CLIENT_LATE_RELEASE_MANY``
 ---------------------------------------------------------------------------

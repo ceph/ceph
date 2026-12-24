@@ -263,7 +263,7 @@ following:
 
   :Type: String
   :Required: No.
-  :Default: :confval:`osd_pool_default_type`, unless
+  :Default: :confval:`osd_pool_default_type`, which is ``replicated`` unless
             it is changed, for example with
             ``ceph osd pool default set --pool_type``.
 

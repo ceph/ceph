@@ -125,8 +125,7 @@ the aggressiveness of lifecycle processing. For a workload with a large number
 of buckets (thousands), raise the number of workers by increasing
 :confval:`rgw_lc_max_worker`. But for a workload
 with a higher number of objects per bucket (hundreds of thousands), raise the
-number of parallel threads by increasing :confval:`rgw_lc_max_wp_worker` from
-the default value of 3.
+number of parallel threads by increasing :confval:`rgw_lc_max_wp_worker`.
 
 .. note:: Before increasing either of these values, validate the current
    Cluster performance and Ceph Object Gateway utilization.

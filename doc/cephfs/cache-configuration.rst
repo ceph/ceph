@@ -254,7 +254,7 @@ Example Scenario
 Here is an example. A client is having 20k caps cached. At some moment the
 server decides the client is inactive (because the session's ``cache_liveness``
 value is low). It starts to ask the client to release caps down to
-:confval:`mds_min_caps_per_client` value. Every second, it
+:confval:`mds_min_caps_per_client`. Every second, it
 sends recall_caps asking to release ``caps_num - mds_min_caps_per_client`` caps
 (but not more than :confval:`mds_recall_max_caps`). A client
 is starting to release, but is releasing with a rate of (for example) only 100

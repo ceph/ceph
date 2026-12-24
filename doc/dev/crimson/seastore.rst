@@ -1055,5 +1055,8 @@ This suggests that we likely need a way for data written via one shard
 to "switch ownership" and later be read and managed by a different
 shard.
 
+.. confval:: seastore_segment_cleaner_gc_autotune
+.. confval:: seastore_segment_cleaner_gc_autotune_ratio
+
 
 

@@ -685,6 +685,7 @@ The following Ceph Object Gateway op metrics related settings can be set via ``c
 .. confval:: rgw_bucket_counters_cache_size
 .. confval:: rgw_bucket_reshard_counters_cache
 .. confval:: rgw_bucket_reshard_counters_cache_size
+.. confval:: rgw_lc_counters_cache
 
 The following are notable ceph-exporter related settings can be set via ``ceph config set global CONFIG_VARIABLE VALUE``.
 

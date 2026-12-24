@@ -413,3 +413,5 @@ CONDITIONS & INVARIANTS
                 )
                )
 
+.. confval:: mon_osdmap_full_prune_min
+

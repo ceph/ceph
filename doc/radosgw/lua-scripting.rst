@@ -35,9 +35,12 @@ By default, all Lua standard libraries are available in the script, however, in 
 - In addition all packages in the allowlist are being re-installed using the luarocks package manager on radosgw restart.
 - To add a package that contains C source code that needs to be compiled, use the ``--allow-compilation`` flag. In this case a C compiler needs to be available on the host
 - Lua packages are installed in, and used from, a directory local to the radosgw. Meaning that Lua packages in the allowlist are separated from any Lua packages available on the host.
-  By default, this directory is set by :confval:`rgw_luarocks_location`. Its prefix part could be set to a different location via the ``rgw_luarocks_location`` configuration parameter.
+  The directory is set by :confval:`rgw_luarocks_location`.
   Note that this parameter should not be set to one of the default locations where luarocks install packages (e.g. ``$HOME/.luarocks``, ``/usr/lib64/lua``, ``/usr/share/lua``).
 
+.. confval:: rgw_lua_max_memory_per_state
+.. confval:: rgw_lua_max_runtime_per_state
+.. confval:: rgw_luarocks_location
 
 .. toctree::
    :maxdepth: 1

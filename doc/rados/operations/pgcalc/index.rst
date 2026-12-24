@@ -85,11 +85,11 @@ OSD #
 
 Target PGs per OSD
    200 suits most clusters. Beginning with the Umbrella release, it is the
-   value of :confval:`mon_target_pg_per_osd`, the number of PG
+   default value of :confval:`mon_target_pg_per_osd`, the number of PG
    replicas per OSD that the PG autoscaler aims for. Use 300 if the number of
    OSDs is expected to grow, by up to double, in the foreseeable future. The
    monitors refuse to create pools or to raise ``pg_num`` past
-   :confval:`mon_max_pg_per_osd` PG replicas per OSD
+   :confval:`mon_max_pg_per_osd` PG replicas per OSD, which is 500 by default
    beginning with the Umbrella release, and 250 in earlier releases.
 
 How the suggested PG count is calculated
@@ -138,3 +138,5 @@ Review the commands before you run them. The PG autoscaler may change these
 ``pg_num`` values later unless you set each pool's ``pg_autoscale_mode`` to
 ``off``. CephFS pools still need ``ceph fs new``, and an erasure-coded RBD pool
 holds image data only, with image metadata in a replicated pool.
+
+.. confval:: mon_max_pg_per_osd
