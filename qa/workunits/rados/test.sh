@@ -195,17 +195,17 @@ do
         executable="./bin/$executable"
     fi
     if [ $parallel -eq 1 ]; then
-        r=$(printf '%25s' "$f")
-        ff=$(echo "$f" | awk '{print $1}')
-        bash -o pipefail -exc "valgrind $executable --error-exitcode=1 --track-origins=yes --leak-check=yes --log-file=valgrind_$ff.log $gtest_inject_filter" &
+        # note: valgrind's own options must precede the executable
+        bash -o pipefail -exc "valgrind --error-exitcode=1 --track-origins=yes --leak-check=yes $executable $gtest_inject_filter" &
         pid=$!
         echo "valgrind test $f on pid $pid"
         pids[$f]=$pid
         test_type["$f"]="valgrind" # Store test type for later use in parallel mode
     else
         # If running in serial mode, run the test directly
-        if ! timeout "$timeout" valgrind "$executable" --track-origins=yes --error-exitcode=1 --leak-check=yes $gtest_inject_filter; then
-            echo "ERROR: Test $f timed out after $timeout seconds"
+        # note: valgrind's own options must precede the executable
+        if ! timeout "$timeout" valgrind --error-exitcode=1 --track-origins=yes --leak-check=yes "$executable" $gtest_inject_filter; then
+            echo "ERROR: Test $f failed, or timed out after $timeout seconds"
             echo "Check the logs for failures in $f"
             ret=1
         fi
