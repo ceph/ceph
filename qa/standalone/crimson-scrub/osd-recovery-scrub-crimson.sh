@@ -64,6 +64,7 @@ function run() {
         else
             echo "FAILED: $func"
             failed+=("$func")
+            display_logs $dir
         fi
         teardown $dir || true
     done
