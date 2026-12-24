@@ -2858,14 +2858,16 @@ int OSDMap::apply_incremental(const Incremental &inc)
 
   // blocklist
   if (!inc.new_blocklist.empty()) {
-    blocklist.insert(inc.new_blocklist.begin(),inc.new_blocklist.end());
+    for (const auto& [addr, expires] : inc.new_blocklist) {
+      blocklist.insert_or_assign(addr, expires);
+    }
     new_blocklist_entries = true;
   }
   for (const auto &addr : inc.old_blocklist)
     blocklist.erase(addr);
 
   for (const auto& addr_p : inc.new_range_blocklist) {
-    range_blocklist.insert(addr_p);
+    range_blocklist.insert_or_assign(addr_p.first, addr_p.second);
     calculated_ranges.emplace(addr_p.first, addr_p.first);
     new_blocklist_entries = true;
   }
