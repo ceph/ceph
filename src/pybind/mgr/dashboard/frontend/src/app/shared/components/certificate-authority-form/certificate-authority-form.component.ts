@@ -5,7 +5,8 @@ import {
   OnChanges,
   OnInit,
   Output,
-  SimpleChanges
+  SimpleChanges,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { ReactiveFormsModule } from '@angular/forms';
 import { CheckboxModule, GridModule, LayoutModule, RadioModule } from 'carbon-components-angular';
@@ -26,6 +27,7 @@ import { TextLabelListComponent } from '../text-label-list/text-label-list.compo
   templateUrl: './certificate-authority-form.component.html',
   styleUrls: ['./certificate-authority-form.component.scss'],
   standalone: true,
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     ReactiveFormsModule,
     RadioModule,

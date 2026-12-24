@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import _ from 'lodash';
 
@@ -9,6 +9,7 @@ import { SupportedLanguages } from './supported-languages.enum';
   selector: 'cd-language-selector',
   templateUrl: './language-selector.component.html',
   styleUrls: ['./language-selector.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class LanguageSelectorComponent implements OnInit {

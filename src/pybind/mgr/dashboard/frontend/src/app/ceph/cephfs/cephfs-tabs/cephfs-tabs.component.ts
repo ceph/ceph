@@ -1,4 +1,11 @@
-import { Component, Input, NgZone, OnChanges, OnDestroy } from '@angular/core';
+import {
+  Component,
+  Input,
+  NgZone,
+  OnChanges,
+  OnDestroy,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import _ from 'lodash';
 import { Subscription, timer } from 'rxjs';
@@ -13,6 +20,7 @@ import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
   selector: 'cd-cephfs-tabs',
   templateUrl: './cephfs-tabs.component.html',
   styleUrls: ['./cephfs-tabs.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsTabsComponent implements OnChanges, OnDestroy {

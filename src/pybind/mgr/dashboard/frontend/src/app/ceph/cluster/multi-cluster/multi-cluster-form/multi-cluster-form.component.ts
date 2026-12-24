@@ -1,4 +1,11 @@
-import { Component, EventEmitter, OnDestroy, OnInit, Output } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  OnDestroy,
+  OnInit,
+  Output,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { AbstractControl, FormControl, Validators } from '@angular/forms';
 import { Router } from '@angular/router';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -16,6 +23,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-multi-cluster-form',
   templateUrl: './multi-cluster-form.component.html',
   styleUrls: ['./multi-cluster-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class MultiClusterFormComponent implements OnInit, OnDestroy {

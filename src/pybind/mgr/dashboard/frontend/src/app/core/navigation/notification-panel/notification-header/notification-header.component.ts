@@ -1,4 +1,11 @@
-import { Component, Output, EventEmitter, OnInit, OnDestroy } from '@angular/core';
+import {
+  Component,
+  Output,
+  EventEmitter,
+  OnInit,
+  OnDestroy,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Subscription } from 'rxjs';
 import { NotificationService } from '~/app/shared/services/notification.service';
 
@@ -6,6 +13,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-notification-header',
   templateUrl: './notification-header.component.html',
   styleUrls: ['./notification-header.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NotificationHeaderComponent implements OnInit, OnDestroy {

@@ -1,4 +1,11 @@
-import { Component, NgZone, OnDestroy, OnInit, ViewChild } from '@angular/core';
+import {
+  Component,
+  NgZone,
+  OnDestroy,
+  OnInit,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 import _ from 'lodash';
@@ -30,6 +37,7 @@ import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
   templateUrl: './iscsi-target-list.component.html',
   styleUrls: ['./iscsi-target-list.component.scss'],
   providers: [TaskListService],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class IscsiTargetListComponent extends ListWithDetails implements OnInit, OnDestroy {

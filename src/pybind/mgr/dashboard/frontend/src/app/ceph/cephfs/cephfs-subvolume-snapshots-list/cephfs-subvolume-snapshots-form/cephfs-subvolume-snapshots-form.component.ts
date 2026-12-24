@@ -1,4 +1,4 @@
-import { Component, Inject, OnInit, Optional } from '@angular/core';
+import { Component, Inject, OnInit, Optional, ChangeDetectionStrategy } from '@angular/core';
 import { FormControl, Validators } from '@angular/forms';
 import moment from 'moment';
 import { Observable } from 'rxjs';
@@ -15,6 +15,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
   selector: 'cd-cephfs-subvolume-snapshots-form',
   templateUrl: './cephfs-subvolume-snapshots-form.component.html',
   styleUrls: ['./cephfs-subvolume-snapshots-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsSubvolumeSnapshotsFormComponent extends CdForm implements OnInit {

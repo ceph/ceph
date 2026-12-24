@@ -1,4 +1,11 @@
-import { Component, Inject, OnInit, Optional, ChangeDetectorRef } from '@angular/core';
+import {
+  Component,
+  Inject,
+  OnInit,
+  Optional,
+  ChangeDetectorRef,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import {
   FormArray,
   Validators,
@@ -32,6 +39,7 @@ import {
   selector: 'cd-rgw-notification-form',
   templateUrl: './rgw-notification-form.component.html',
   styleUrls: ['./rgw-notification-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwNotificationFormComponent extends CdForm implements OnInit {

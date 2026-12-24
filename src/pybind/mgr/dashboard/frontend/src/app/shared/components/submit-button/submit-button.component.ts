@@ -1,4 +1,12 @@
-import { Component, ElementRef, EventEmitter, Input, OnInit, Output } from '@angular/core';
+import {
+  Component,
+  ElementRef,
+  EventEmitter,
+  Input,
+  OnInit,
+  Output,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { AbstractControl, UntypedFormGroup, FormGroupDirective, NgForm } from '@angular/forms';
 
 import _ from 'lodash';
@@ -27,6 +35,7 @@ import { Icons } from '~/app/shared/enum/icons.enum';
   selector: 'cd-submit-button',
   templateUrl: './submit-button.component.html',
   styleUrls: ['./submit-button.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SubmitButtonComponent implements OnInit {

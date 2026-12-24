@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormGroup } from '@angular/forms';
 
 import { CdForm } from '~/app/shared/forms/cd-form';
@@ -15,6 +15,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-osd-flags-modal',
   templateUrl: './osd-flags-modal.component.html',
   styleUrls: ['./osd-flags-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class OsdFlagsModalComponent extends CdForm implements OnInit {

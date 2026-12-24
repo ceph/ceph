@@ -1,4 +1,11 @@
-import { Component, OnDestroy, OnInit, ViewChild, ElementRef } from '@angular/core';
+import {
+  Component,
+  OnDestroy,
+  OnInit,
+  ViewChild,
+  ElementRef,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Router } from '@angular/router';
 
 import * as _ from 'lodash';
@@ -24,6 +31,7 @@ import { SMB_BASE_RGW } from '~/app/shared/constants/smb.constant';
   selector: 'cd-navigation',
   templateUrl: './navigation.component.html',
   styleUrls: ['./navigation.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NavigationComponent implements OnInit, OnDestroy {

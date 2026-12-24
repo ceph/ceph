@@ -1,4 +1,4 @@
-import { Component, Inject, OnInit } from '@angular/core';
+import { Component, Inject, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import { BaseModal } from 'carbon-components-angular';
 import moment from 'moment';
@@ -17,6 +17,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
   selector: 'cd-rbd-trash-move-modal',
   templateUrl: './rbd-trash-move-modal.component.html',
   styleUrls: ['./rbd-trash-move-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdTrashMoveModalComponent extends BaseModal implements OnInit {

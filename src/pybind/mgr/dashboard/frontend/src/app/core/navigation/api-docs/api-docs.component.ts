@@ -1,4 +1,4 @@
-import { Component, OnInit, ViewEncapsulation } from '@angular/core';
+import { Component, OnInit, ViewEncapsulation, ChangeDetectionStrategy } from '@angular/core';
 
 import SwaggerUI from 'swagger-ui-dist/swagger-ui-bundle';
 
@@ -7,6 +7,7 @@ import SwaggerUI from 'swagger-ui-dist/swagger-ui-bundle';
   templateUrl: './api-docs.component.html',
   styleUrls: ['./api-docs.component.scss'],
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class ApiDocsComponent implements OnInit {

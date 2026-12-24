@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, ChangeDetectionStrategy } from '@angular/core';
 import { Validators } from '@angular/forms';
 import { Router } from '@angular/router';
 
@@ -19,6 +19,7 @@ import { PasswordPolicyService } from '~/app/shared/services/password-policy.ser
   selector: 'cd-user-password-form',
   templateUrl: './user-password-form.component.html',
   styleUrls: ['./user-password-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class UserPasswordFormComponent {

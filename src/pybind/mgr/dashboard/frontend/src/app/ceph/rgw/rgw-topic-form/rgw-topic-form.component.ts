@@ -1,4 +1,11 @@
-import { AfterViewChecked, Component, ElementRef, OnInit, ViewChild } from '@angular/core';
+import {
+  AfterViewChecked,
+  Component,
+  ElementRef,
+  OnInit,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
 import { CdForm } from '~/app/shared/forms/cd-form';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
@@ -31,6 +38,7 @@ const BASE_URL = 'rgw/destination';
   selector: 'cd-rgw-topic-form',
   templateUrl: './rgw-topic-form.component.html',
   styleUrls: ['./rgw-topic-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwTopicFormComponent extends CdForm implements OnInit, AfterViewChecked {

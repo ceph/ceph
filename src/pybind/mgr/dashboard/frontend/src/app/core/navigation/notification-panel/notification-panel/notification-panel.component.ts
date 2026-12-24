@@ -1,4 +1,10 @@
-import { Component, ElementRef, HostListener, inject } from '@angular/core';
+import {
+  Component,
+  ElementRef,
+  HostListener,
+  inject,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { NotificationService } from '~/app/shared/services/notification.service';
 
@@ -6,6 +12,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-notification-panel',
   templateUrl: './notification-panel.component.html',
   styleUrls: ['./notification-panel.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NotificationPanelComponent {

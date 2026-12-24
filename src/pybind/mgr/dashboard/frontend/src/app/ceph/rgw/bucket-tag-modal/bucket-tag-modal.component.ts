@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Output } from '@angular/core';
+import { Component, EventEmitter, Output, ChangeDetectionStrategy } from '@angular/core';
 import { Validators } from '@angular/forms';
 import { BaseModal } from 'carbon-components-angular';
 import _ from 'lodash';
@@ -11,6 +11,7 @@ import { CdValidators } from '~/app/shared/forms/cd-validators';
   selector: 'cd-bucket-tag-modal',
   templateUrl: './bucket-tag-modal.component.html',
   styleUrls: ['./bucket-tag-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class BucketTagModalComponent extends BaseModal {

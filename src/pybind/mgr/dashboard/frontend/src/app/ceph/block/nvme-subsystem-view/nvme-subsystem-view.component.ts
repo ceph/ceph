@@ -1,4 +1,4 @@
-import { Component, OnInit, ViewEncapsulation } from '@angular/core';
+import { Component, OnInit, ViewEncapsulation, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { SidebarItem } from '~/app/shared/components/sidebar-layout/sidebar-layout.component';
 
@@ -7,6 +7,7 @@ import { SidebarItem } from '~/app/shared/components/sidebar-layout/sidebar-layo
   templateUrl: './nvme-subsystem-view.component.html',
   styleUrls: ['./nvme-subsystem-view.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeSubsystemViewComponent implements OnInit {

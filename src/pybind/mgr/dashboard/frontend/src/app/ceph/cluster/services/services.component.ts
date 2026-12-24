@@ -1,4 +1,12 @@
-import { Component, Input, OnChanges, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnChanges,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Router } from '@angular/router';
 import { delay } from 'rxjs/operators';
 
@@ -42,6 +50,7 @@ const BASE_URL = 'services';
     CdDatePipe,
     { provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }
   ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class ServicesComponent extends ListWithDetails implements OnChanges, OnInit {

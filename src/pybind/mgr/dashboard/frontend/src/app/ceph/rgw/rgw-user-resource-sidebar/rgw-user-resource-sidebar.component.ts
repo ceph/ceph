@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 
 import { Subscription } from 'rxjs';
@@ -10,6 +10,7 @@ import { RgwUser } from '../models/rgw-user';
   selector: 'cd-rgw-user-resource-sidebar',
   templateUrl: './rgw-user-resource-sidebar.component.html',
   styleUrls: ['./rgw-user-resource-sidebar.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwUserResourceSidebarComponent implements OnInit, OnDestroy {

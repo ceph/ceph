@@ -1,4 +1,11 @@
-import { Component, EventEmitter, Input, Output, ViewChild } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  Output,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { ValidatorFn } from '@angular/forms';
 
 import { Icons } from '~/app/shared/enum/icons.enum';
@@ -10,6 +17,7 @@ import { SelectComponent } from '../select/select.component';
   selector: 'cd-select-badges',
   templateUrl: './select-badges.component.html',
   styleUrls: ['./select-badges.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SelectBadgesComponent {

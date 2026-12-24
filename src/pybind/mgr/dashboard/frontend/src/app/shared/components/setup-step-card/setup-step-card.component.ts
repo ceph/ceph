@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 
 import { ComponentsModule } from '../components.module';
 
@@ -7,6 +7,7 @@ import { ComponentsModule } from '../components.module';
   standalone: true,
   imports: [ComponentsModule],
   templateUrl: './setup-step-card.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   styleUrls: ['./setup-step-card.component.scss']
 })
 export class SetupStepCardComponent {

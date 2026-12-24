@@ -1,4 +1,11 @@
-import { Component, EventEmitter, OnInit, Output, ViewChild } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  OnInit,
+  Output,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { NgbActiveModal, NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 import _ from 'lodash';
@@ -28,6 +35,7 @@ import {
   selector: 'cd-rgw-configuration-page',
   templateUrl: './rgw-configuration-page.component.html',
   styleUrls: ['./rgw-configuration-page.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwConfigurationPageComponent extends ListWithDetails implements OnInit {

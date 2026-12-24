@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { Validators } from '@angular/forms';
 
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -12,6 +12,7 @@ import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
   selector: 'cd-osd-reweight-modal',
   templateUrl: './osd-reweight-modal.component.html',
   styleUrls: ['./osd-reweight-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class OsdReweightModalComponent implements OnInit {

@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -15,6 +15,7 @@ import { RbdImageResourceStateService } from '../../../shared/services/rbd-image
   selector: 'cd-rbd-image-resource-page',
   templateUrl: './rbd-image-resource-page.component.html',
   styleUrls: ['./rbd-image-resource-page.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdImageResourcePageComponent implements OnInit, OnDestroy {

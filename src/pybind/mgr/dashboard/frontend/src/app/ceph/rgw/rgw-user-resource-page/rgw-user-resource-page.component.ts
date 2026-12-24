@@ -4,7 +4,8 @@ import {
   OnInit,
   TemplateRef,
   ViewChild,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Subscription } from 'rxjs';
@@ -31,6 +32,7 @@ import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
   templateUrl: './rgw-user-resource-page.component.html',
   styleUrls: ['./rgw-user-resource-page.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwUserResourcePageComponent implements OnInit, OnDestroy {

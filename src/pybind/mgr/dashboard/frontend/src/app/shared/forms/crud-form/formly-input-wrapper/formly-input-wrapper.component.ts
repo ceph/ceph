@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, ChangeDetectionStrategy } from '@angular/core';
 import { FieldWrapper } from '@ngx-formly/core';
 import { getFieldState } from '../helpers';
 
@@ -6,6 +6,7 @@ import { getFieldState } from '../helpers';
   selector: 'cd-formly-input-wrapper',
   templateUrl: './formly-input-wrapper.component.html',
   styleUrls: ['./formly-input-wrapper.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class FormlyInputWrapperComponent extends FieldWrapper {

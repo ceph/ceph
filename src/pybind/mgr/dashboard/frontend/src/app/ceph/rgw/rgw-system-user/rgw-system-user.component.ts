@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Output } from '@angular/core';
+import { Component, EventEmitter, Output, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, Validators } from '@angular/forms';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 import { RgwZoneService } from '~/app/shared/api/rgw-zone.service';
@@ -11,6 +11,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-rgw-system-user',
   templateUrl: './rgw-system-user.component.html',
   styleUrls: ['./rgw-system-user.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwSystemUserComponent {

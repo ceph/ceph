@@ -6,7 +6,8 @@ import {
   inject,
   signal,
   computed,
-  Input
+  Input,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { EMPTY_STATE_IMAGE, Icons, IconSize } from '~/app/shared/enum/icons.enum';
 import { PrometheusService } from '~/app/shared/api/prometheus.service';
@@ -40,6 +41,7 @@ import { EmptyStateComponent } from '../empty-state/empty-state.component';
     GridModule,
     EmptyStateComponent
   ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class PerformanceCardComponent implements OnInit, OnDestroy {

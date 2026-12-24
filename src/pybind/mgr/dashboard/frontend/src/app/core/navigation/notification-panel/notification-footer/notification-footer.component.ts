@@ -1,10 +1,11 @@
-import { Component } from '@angular/core';
+import { Component, ChangeDetectionStrategy } from '@angular/core';
 import { NotificationService } from '~/app/shared/services/notification.service';
 
 @Component({
   selector: 'cd-notification-footer',
   templateUrl: './notification-footer.component.html',
   styleUrls: ['./notification-footer.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NotificationFooterComponent {

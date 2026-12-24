@@ -1,4 +1,11 @@
-import { Component, Input, Output, EventEmitter, inject } from '@angular/core';
+import {
+  Component,
+  Input,
+  Output,
+  EventEmitter,
+  inject,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { NotificationService } from '~/app/shared/services/notification.service';
 import { TextToDownloadService } from '~/app/shared/services/text-to-download.service';
@@ -8,6 +15,7 @@ import { NotificationType } from '~/app/shared/enum/notification-type.enum';
   selector: 'cd-cephfs-download-token',
   templateUrl: './cephfs-download-token.component.html',
   styleUrls: ['./cephfs-download-token.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsDownloadTokenComponent {

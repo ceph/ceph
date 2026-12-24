@@ -1,4 +1,12 @@
-import { ChangeDetectorRef, Component, OnInit, TemplateRef, Type, ViewChild } from '@angular/core';
+import {
+  ChangeDetectorRef,
+  Component,
+  OnInit,
+  TemplateRef,
+  Type,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { FormGroupDirective, UntypedFormControl, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -69,6 +77,7 @@ interface EcpDetailField {
   selector: 'cd-pool-form',
   templateUrl: './pool-form.component.html',
   styleUrls: ['./pool-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class PoolFormComponent extends CdForm implements OnInit {

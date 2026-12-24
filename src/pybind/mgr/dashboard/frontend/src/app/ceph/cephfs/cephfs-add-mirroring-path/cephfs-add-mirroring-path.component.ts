@@ -1,4 +1,11 @@
-import { Component, DestroyRef, inject, OnInit, ViewChild } from '@angular/core';
+import {
+  Component,
+  DestroyRef,
+  inject,
+  OnInit,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Step } from 'carbon-components-angular';
@@ -28,6 +35,7 @@ import { CEPHFS_MIRRORING_URL } from '~/app/shared/constants/cephfs.constant';
   selector: 'cd-cephfs-add-mirroring-path',
   templateUrl: './cephfs-add-mirroring-path.component.html',
   styleUrls: ['./cephfs-add-mirroring-path.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsAddMirroringPathComponent implements OnInit {

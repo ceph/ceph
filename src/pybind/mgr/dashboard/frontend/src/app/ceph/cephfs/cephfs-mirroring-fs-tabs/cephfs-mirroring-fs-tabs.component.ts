@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, NavigationEnd, ParamMap, Router } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { filter } from 'rxjs/operators';
@@ -12,6 +12,7 @@ enum TABS {
   selector: 'cd-cephfs-mirroring-fs-tabs',
   templateUrl: './cephfs-mirroring-fs-tabs.component.html',
   styleUrls: ['./cephfs-mirroring-fs-tabs.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsMirroringFsTabsComponent implements OnInit, OnDestroy {

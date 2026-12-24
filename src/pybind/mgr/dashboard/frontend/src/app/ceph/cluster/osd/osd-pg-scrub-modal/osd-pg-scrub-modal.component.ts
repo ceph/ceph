@@ -1,4 +1,4 @@
-import { Component, ViewChild } from '@angular/core';
+import { Component, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 import { forkJoin as observableForkJoin } from 'rxjs';
@@ -16,6 +16,7 @@ import { OsdPgScrubModalOptions } from './osd-pg-scrub-modal.options';
   selector: 'cd-osd-pg-scrub-modal',
   templateUrl: './osd-pg-scrub-modal.component.html',
   styleUrls: ['./osd-pg-scrub-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class OsdPgScrubModalComponent {

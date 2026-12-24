@@ -1,4 +1,11 @@
-import { Component, Inject, OnInit, Optional, ViewChild } from '@angular/core';
+import {
+  Component,
+  Inject,
+  OnInit,
+  Optional,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 import { BaseModal } from 'carbon-components-angular';
 import { MountData } from '~/app/shared/models/cephfs.model';
@@ -7,6 +14,7 @@ import { MountData } from '~/app/shared/models/cephfs.model';
   selector: 'cd-cephfs-mount-details',
   templateUrl: './cephfs-mount-details.component.html',
   styleUrls: ['./cephfs-mount-details.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsMountDetailsComponent extends BaseModal implements OnInit {

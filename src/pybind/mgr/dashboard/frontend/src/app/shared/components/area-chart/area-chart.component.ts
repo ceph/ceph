@@ -6,7 +6,8 @@ import {
   Input,
   OnChanges,
   Output,
-  SimpleChanges
+  SimpleChanges,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import {
   AreaChartOptions,
@@ -38,6 +39,7 @@ const TOOLTIP_TIME_FORMAT = 'MMM d, hh:mm a';
   standalone: true,
   templateUrl: './area-chart.component.html',
   styleUrl: './area-chart.component.scss',
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [ChartsModule]
 })
 export class AreaChartComponent implements OnChanges {

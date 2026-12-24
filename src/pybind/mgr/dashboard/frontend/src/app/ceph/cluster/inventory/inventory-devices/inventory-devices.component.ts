@@ -5,7 +5,8 @@ import {
   OnDestroy,
   OnInit,
   Output,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 
 import _ from 'lodash';
@@ -35,6 +36,7 @@ import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
   selector: 'cd-inventory-devices',
   templateUrl: './inventory-devices.component.html',
   styleUrls: ['./inventory-devices.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class InventoryDevicesComponent implements OnInit, OnDestroy {

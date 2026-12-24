@@ -4,7 +4,8 @@ import {
   OnDestroy,
   OnInit,
   Output,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Subject } from 'rxjs';
@@ -18,6 +19,7 @@ import { NvmeofService, GroupsComboboxItem } from '~/app/shared/api/nvmeof.servi
   styleUrls: ['./nvmeof-gateway-group-filter.component.scss'],
   standalone: true,
   imports: [ComboBoxModule],
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class NvmeofGatewayGroupFilterComponent implements OnInit, OnDestroy {

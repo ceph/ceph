@@ -1,5 +1,5 @@
 import { Location } from '@angular/common';
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { AbstractControl, UntypedFormControl, Validators } from '@angular/forms';
 import { ActivatedRoute } from '@angular/router';
 
@@ -17,6 +17,7 @@ import { BaseModal } from 'carbon-components-angular';
   selector: 'cd-pool-edit-mode-modal',
   templateUrl: './pool-edit-mode-modal.component.html',
   styleUrls: ['./pool-edit-mode-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class PoolEditModeModalComponent extends BaseModal implements OnInit, OnDestroy {

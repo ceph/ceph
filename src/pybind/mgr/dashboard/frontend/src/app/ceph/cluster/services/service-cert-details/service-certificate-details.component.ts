@@ -3,7 +3,7 @@ import {
   CephServiceCertificate,
   CERTIFICATE_STATUS_ICON_MAP
 } from '~/app/shared/models/service.interface';
-import { Component, EventEmitter, Input, Output } from '@angular/core';
+import { Component, EventEmitter, Input, Output, ChangeDetectionStrategy } from '@angular/core';
 import { CdDatePipe } from '~/app/shared/pipes/cd-date.pipe';
 
 @Component({
@@ -11,6 +11,7 @@ import { CdDatePipe } from '~/app/shared/pipes/cd-date.pipe';
   templateUrl: './service-certificate-details.component.html',
   styleUrls: ['./service-certificate-details.component.scss'],
   providers: [CdDatePipe],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class ServiceCertificateDetailsComponent {

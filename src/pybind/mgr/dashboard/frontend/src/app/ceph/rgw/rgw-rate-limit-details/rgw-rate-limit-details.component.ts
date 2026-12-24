@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 import { RGW_RATE_LIMIT_FIELDS } from '../models/rgw-rate-limit-fields';
 import {
   isRgwRateLimitUnlimited,
@@ -10,6 +10,7 @@ import {
   selector: 'cd-rgw-rate-limit-details',
   templateUrl: './rgw-rate-limit-details.component.html',
   styleUrls: ['./rgw-rate-limit-details.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwRateLimitDetailsComponent {

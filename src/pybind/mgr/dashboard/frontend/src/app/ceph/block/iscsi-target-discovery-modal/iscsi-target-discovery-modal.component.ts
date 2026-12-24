@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, Validators } from '@angular/forms';
 
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -16,6 +16,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-iscsi-target-discovery-modal',
   templateUrl: './iscsi-target-discovery-modal.component.html',
   styleUrls: ['./iscsi-target-discovery-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class IscsiTargetDiscoveryModalComponent implements OnInit {

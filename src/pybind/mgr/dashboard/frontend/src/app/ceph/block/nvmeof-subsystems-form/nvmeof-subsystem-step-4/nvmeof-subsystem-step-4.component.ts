@@ -1,4 +1,4 @@
-import { Component, Input, OnInit } from '@angular/core';
+import { Component, Input, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 
 import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
@@ -10,6 +10,7 @@ import { TearsheetStep } from '~/app/shared/models/tearsheet-step';
   selector: 'cd-nvmeof-subsystem-step-four',
   templateUrl: './nvmeof-subsystem-step-4.component.html',
   styleUrls: ['./nvmeof-subsystem-step-4.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofSubsystemsStepFourComponent implements OnInit, TearsheetStep {

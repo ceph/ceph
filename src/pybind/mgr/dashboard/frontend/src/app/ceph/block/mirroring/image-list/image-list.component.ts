@@ -1,4 +1,11 @@
-import { Component, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  OnDestroy,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { Subscription } from 'rxjs';
 
@@ -9,6 +16,7 @@ import { TableStatusViewCache } from '~/app/shared/classes/table-status-view-cac
   selector: 'cd-mirroring-images',
   templateUrl: './image-list.component.html',
   styleUrls: ['./image-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class ImageListComponent implements OnInit, OnDestroy {

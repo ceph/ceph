@@ -1,4 +1,12 @@
-import { Component, EventEmitter, Input, OnChanges, OnInit, Output } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  OnChanges,
+  OnInit,
+  Output,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormControl, ValidatorFn } from '@angular/forms';
 
 import _ from 'lodash';
@@ -12,6 +20,7 @@ import { SelectOption } from './select-option.model';
   selector: 'cd-select',
   templateUrl: './select.component.html',
   styleUrls: ['./select.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SelectComponent implements OnInit, OnChanges {

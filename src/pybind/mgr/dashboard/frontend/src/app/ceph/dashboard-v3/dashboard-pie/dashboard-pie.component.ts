@@ -1,4 +1,4 @@
-import { Component, Input, OnChanges, OnInit } from '@angular/core';
+import { Component, Input, OnChanges, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import * as Chart from 'chart.js';
 import _ from 'lodash';
@@ -10,6 +10,7 @@ import { DimlessBinaryPipe } from '~/app/shared/pipes/dimless-binary.pipe';
   selector: 'cd-dashboard-pie',
   templateUrl: './dashboard-pie.component.html',
   styleUrls: ['./dashboard-pie.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DashboardPieComponent implements OnChanges, OnInit {

@@ -1,4 +1,4 @@
-import { Component, NgZone, OnInit, ViewChild } from '@angular/core';
+import { Component, NgZone, OnInit, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
 import { TableComponent } from '~/app/shared/datatable/table/table.component';
@@ -28,6 +28,7 @@ const BASE_URL = 'rgw/accounts';
   templateUrl: './rgw-user-accounts.component.html',
   styleUrls: ['./rgw-user-accounts.component.scss'],
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwUserAccountsComponent extends ListWithDetails implements OnInit {

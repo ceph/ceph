@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { NvmeofService } from '~/app/shared/api/nvmeof.service';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
@@ -22,6 +22,7 @@ import { catchError, takeUntil, tap } from 'rxjs/operators';
   selector: 'cd-nvmeof-subsystem-namespaces-list',
   templateUrl: './nvmeof-subsystem-namespaces-list.component.html',
   styleUrls: ['./nvmeof-subsystem-namespaces-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofSubsystemNamespacesListComponent implements OnInit, OnDestroy {

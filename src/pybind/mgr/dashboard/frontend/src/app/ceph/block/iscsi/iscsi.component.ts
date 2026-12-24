@@ -1,4 +1,4 @@
-import { Component, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import { Component, OnInit, TemplateRef, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 
 import { IscsiService } from '~/app/shared/api/iscsi.service';
 import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
@@ -9,6 +9,7 @@ import { IscsiBackstorePipe } from '~/app/shared/pipes/iscsi-backstore.pipe';
   selector: 'cd-iscsi',
   templateUrl: './iscsi.component.html',
   styleUrls: ['./iscsi.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class IscsiComponent implements OnInit {

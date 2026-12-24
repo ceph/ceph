@@ -1,5 +1,5 @@
 import { ComponentFixture, fakeAsync, TestBed, tick } from '@angular/core/testing';
-import { Component, ViewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ViewChild } from '@angular/core';
 import { By } from '@angular/platform-browser';
 import { AbstractControl, FormControl, FormGroup, Validators } from '@angular/forms';
 import { SharedModule } from '../../shared.module';
@@ -11,6 +11,7 @@ import { delay } from 'rxjs/operators';
 
 // Mock Component that uses tearsheet
 @Component({
+  changeDetection: ChangeDetectionStrategy.Eager,
   template: `
     <cd-tearsheet
       [steps]="steps"
@@ -51,6 +52,7 @@ class MockHostComponent {
 }
 
 @Component({
+  changeDetection: ChangeDetectionStrategy.Eager,
   selector: 'cd-mock-form-step',
   template: '',
   standalone: false
@@ -64,6 +66,7 @@ class MockFormStepComponent {
 }
 
 @Component({
+  changeDetection: ChangeDetectionStrategy.Eager,
   selector: 'cd-mock-async-form-step',
   template: '',
   standalone: false
@@ -82,6 +85,7 @@ class MockAsyncFormStepComponent {
 }
 
 @Component({
+  changeDetection: ChangeDetectionStrategy.Eager,
   template: `
     <cd-tearsheet
       [steps]="steps"
@@ -114,6 +118,7 @@ class MockAsyncFormHostComponent {
 }
 
 @Component({
+  changeDetection: ChangeDetectionStrategy.Eager,
   template: `
     <cd-tearsheet
       [steps]="steps"

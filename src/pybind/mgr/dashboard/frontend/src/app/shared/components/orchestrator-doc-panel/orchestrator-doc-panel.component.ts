@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 
 import { OrchestratorFeature } from '~/app/shared/models/orchestrator.enum';
 
@@ -6,6 +6,7 @@ import { OrchestratorFeature } from '~/app/shared/models/orchestrator.enum';
   selector: 'cd-orchestrator-doc-panel',
   templateUrl: './orchestrator-doc-panel.component.html',
   styleUrls: ['./orchestrator-doc-panel.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class OrchestratorDocPanelComponent {
