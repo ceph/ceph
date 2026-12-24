@@ -1390,7 +1390,12 @@ void PeeringState::proc_lease(const pg_lease_t& l)
   }
 
   std::optional<ceph::signedspan> peer_clock_delta_lb, peer_clock_delta_ub;
-  hb_stamps[0]->get_peer_clock_delta(&peer_clock_delta_lb, &peer_clock_delta_ub);
+  // ignore stamps recorded from a previous incarnation of the primary: its
+  // mono clock was reset when it restarted
+  hb_stamps[0]->get_peer_clock_delta(
+    get_osdmap()->get_up_from(get_primary().osd),
+    &peer_clock_delta_lb,
+    &peer_clock_delta_ub);
 
   ceph::signedspan ru = ceph::signedspan::zero();
   if (l.readable_until != ceph::signedspan::zero() &&
