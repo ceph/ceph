@@ -15,6 +15,8 @@ class PG;
 
 class PGActivationBlocker : public crimson::BlockerT<PGActivationBlocker> {
   PG *pg;
+  /// also when the PG has too few OSDs for client IO
+  const bool peered_is_enough;
 
   const spg_t pgid;
   seastar::shared_promise<> p;
@@ -26,7 +28,8 @@ public:
   static constexpr const char *type_name = "PGActivationBlocker";
   using Blocker = PGActivationBlocker;
 
-  PGActivationBlocker(PG *pg) : pg(pg) {}
+  explicit PGActivationBlocker(PG *pg, bool peered_is_enough = false)
+    : pg(pg), peered_is_enough(peered_is_enough) {}
   void unblock();
   seastar::future<> wait(PGActivationBlocker::BlockingEvent::TriggerI&&);
   /// Fails those that wait, and those that will. May be called again.

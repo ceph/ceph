@@ -155,6 +155,7 @@ PG::PG(
       pgid.pool(),
       pgid.shard),
     wait_for_active_blocker(this),
+    wait_for_peered_blocker(this, true),
     wait_for_readable_blocker(this)
 {
   scrubber.initiate();
@@ -2697,6 +2698,7 @@ seastar::future<> PG::stop()
   co_await temp_object_gate.close();
   co_await osdmap_gate.stop();
   co_await wait_for_active_blocker.stop();
+  co_await wait_for_peered_blocker.stop();
   co_await wait_for_readable_blocker.stop();
   client_request_orderer.clear_and_cancel(*this,
     std::make_exception_ptr(crimson::common::system_shutdown_exception{}));
@@ -2724,6 +2726,7 @@ void PG::on_change(ceph::os::Transaction &t) {
       return shard_services.set_pg_primary(pgid, primary);
     });
   wait_for_active_blocker.unblock();
+  wait_for_peered_blocker.unblock();
   wait_for_readable_blocker.unblock();
   if (is_primary()) {
     logger().debug("{} {}: requeueing", *this, __func__);

@@ -24,7 +24,8 @@ void PGActivationBlocker::unblock()
 seastar::future<>
 PGActivationBlocker::wait(PGActivationBlocker::BlockingEvent::TriggerI&& trigger)
 {
-  if (pg->get_peering_state().is_active()) {
+  const auto &state = pg->get_peering_state();
+  if (state.is_active() || (peered_is_enough && state.is_peered())) {
     return seastar::now();
   } else {
     return trigger.maybe_record_blocking(p.get_shared_future(), *this);

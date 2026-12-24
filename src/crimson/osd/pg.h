@@ -599,6 +599,7 @@ public:
     if (!is_primary() && peering_state.is_active()) {
       wait_for_active_blocker.unblock();
     }
+    wait_for_peered_blocker.unblock();
   }
   void on_active_exit() final {
     // Not needed yet
@@ -1658,6 +1659,8 @@ private:
   crimson::common::Gated temp_object_gate;
 
   PGActivationBlocker wait_for_active_blocker;
+  /// for sub-reads: until this shard has undone its divergent writes
+  PGActivationBlocker wait_for_peered_blocker;
   PGReadableBlocker wait_for_readable_blocker;
   PglogBasedRecovery* pglog_based_recovery_op = nullptr;
 

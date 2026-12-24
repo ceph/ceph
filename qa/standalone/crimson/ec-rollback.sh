@@ -45,6 +45,8 @@ KEPT_WRITES=
 # Set: only the primary and the shards that missed the writes die, and the
 # primary does not come back before the first check.
 PRIMARY_LOST=
+# Set: an OSD without the PG takes the place of the primary.
+PRIMARY_MOVES=
 
 # Crimson OSDs $OSDS on object store $2 and an EC pool with one PG, so that
 # all objects have the same primary and one log.
@@ -227,6 +229,17 @@ function interrupted_writes() {
         ceph osd down --definitely-dead $lost || return 1
         wait_for_osd down $lost || return 1
         wait_for_peered || return 1
+    elif [ -n "$PRIMARY_MOVES" ]; then
+        local spare
+        for id in $OSDS; do
+            [[ " ${acting[*]} " == *" $id "* ]] || spare=$id
+        done
+        ceph osd pg-upmap-items $(get_pg $POOL obj) $primary $spare || return 1
+        # The old primary first: the PG must see it when it peers for the last
+        # time, which is when the other shards are back.
+        start_osds ${appliers[@]} || return 1
+        start_osds ${frozen[@]} || return 1
+        ceph osd unset nodown || return 1
     else
         start_osds $OSDS || return 1
         ceph osd unset nodown || return 1
@@ -524,6 +537,101 @@ function TEST_rollback_lost_primary_parity_bluestore() {
 
 function TEST_rollback_lost_primary_parity_seastore() {
     lost_primary_test $1 seastore "0 2"
+}
+
+# many.py write|check <pool> <file> <number of objects>: at once, each object
+# has what is in the file
+function make_many_client() {
+    cat > $1/many.py <<'EOF_CLIENT'
+import sys
+import rados
+
+action, pool, path, count = sys.argv[1:]
+names = [f'many{i}' for i in range(int(count))]
+with open(path, 'rb') as f:
+    data = f.read()
+cluster = rados.Rados(conffile='')
+cluster.conf_parse_env()
+cluster.connect()
+ioctx = cluster.open_ioctx(pool)
+if action == 'write':
+    writes = [ioctx.aio_write_full(name, data) for name in names]
+    for write in writes:
+        write.wait_for_complete()
+    sys.exit(any(write.get_return_value() for write in writes))
+
+wrong = 0
+for name in names:
+    try:
+        what = '' if ioctx.read(name, 2 * len(data)) == data else 'not the data'
+    except rados.Error as e:
+        what = str(e)
+    if what:
+        print(f'WRONG {name}: {what}')
+        wrong = 1
+sys.exit(wrong)
+EOF_CLIENT
+}
+
+function write_many() { exec python3 $1/many.py write $POOL $1/new.64 60; }
+
+# The old primary has writes to undo, but does not belong to the PG any more.
+# The new one is empty, and the old one is the only OSD that has its shard. So
+# it recovers all objects from there, and that must not read what the writes
+# made of them: the old primary has a lot to undo, while the other shards have
+# nothing and are ready at once.
+function stray_source_test() {
+    local dir=$1
+    local store=$2
+    local OSDS="0 1 2 3"
+    local PRIMARY_MOVES=yes
+
+    if ! setup_cluster $dir $store; then
+        echo "SETUP FAILED: this says nothing about rollback"
+        return 1
+    fi
+    ceph balancer off || return 1
+    make_file $dir/old.64 64
+    make_file $dir/new.64 64
+    make_many_client $dir
+    timeout 120 python3 $dir/many.py write $POOL $dir/old.64 60 || return 1
+    local -a before=($(get_osds $POOL obj))
+
+    local lost=
+    interrupted_writes $dir "0" write_many || return 1
+    ceph osd unset noout || return 1
+    wait_for_clean || return 1
+    local -a after=($(get_osds $POOL obj))
+    echo "acting ${before[*]}, then ${after[*]}"
+    if [[ " ${after[*]} " == *" ${before[0]} "* ]] ||
+            [ "${before[*]:1}" != "${after[*]:1}" ]; then
+        echo "SETUP FAILED: the PG did not move as it should"
+        return 1
+    fi
+    if ! grep -q 'handle_rep_read_op: tid=.* to_read={.*:::many' \
+            $dir/osd.${before[0]}.log; then
+        echo "SETUP FAILED: nothing was recovered from osd.${before[0]}"
+        return 1
+    fi
+    echo "$(grep -c 'waiting until this shard has activated' \
+        $dir/osd.${before[0]}.log) sub-reads came before it had undone the writes"
+
+    local result=0
+    timeout 120 python3 $dir/many.py check $POOL $dir/old.64 60 || result=1
+    no_osd_crashed $dir || result=1
+    [ $result = 0 ] || return 1
+
+    timeout 120 python3 $dir/many.py write $POOL $dir/new.64 60 || return 1
+    timeout 120 python3 $dir/many.py check $POOL $dir/new.64 60 || return 1
+    no_osd_crashed $dir || return 1
+}
+
+function TEST_rollback_stray_source_bluestore() {
+    stray_source_test $1 bluestore
+}
+
+function TEST_rollback_stray_source_seastore() {
+    stray_source_test $1 seastore
 }
 
 # Writes that completed stay after every OSD was killed, and leave nothing.

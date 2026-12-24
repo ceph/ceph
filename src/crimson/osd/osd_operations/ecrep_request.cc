@@ -108,6 +108,19 @@ ECRepRequest::with_pg_interruptible(
     co_return;
   }
   if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
+    // The primary waits until the shards of the acting set have activated, but
+    // not for a stray that it recovers objects from. The message that makes
+    // the stray undo its divergent writes is just ahead of this one, or still
+    // behind it in the pipelines: until that is in the store, the objects have
+    // what the PG has given up.
+    if (!pg->is_peered()) {
+      logger().debug("{}: waiting until this shard has activated", *this);
+    }
+    co_await interruptor::make_interruptible(this->template with_blocking_event<
+      PGActivationBlocker::BlockingEvent
+      >([pg](auto &&trigger) {
+	return pg->wait_for_peered_blocker.wait(std::move(trigger));
+      }));
     // Without the throttle: those writes need it too.
     co_await interruptor::make_interruptible(std::move(earlier_writes));
     // EC reads: distinguish client vs recovery generated via priority
