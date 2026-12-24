@@ -3752,6 +3752,125 @@ class TestNFSClusterIngressPlacement:
         assert mgr.apply_ingress.called
 
 
+class TestNFSClusterTLS:
+    """'ceph nfs cluster create' accepts a certificate source and custom SANs."""
+
+    cluster_id = 'mynfs'
+
+    def _create(self, **kwargs):
+        """Create a cluster with the orchestrator stubbed out and return the
+        NFSServiceSpec that would have been applied."""
+        mgr = MagicMock()
+        mock_completion = MagicMock()
+        mock_completion.serialized_exception = None
+        mgr.apply_nfs.return_value = mock_completion
+        cluster = NFSCluster(mgr)
+        with mock.patch('nfs.cluster.create_ganesha_pool'), \
+                mock.patch.object(cluster, 'create_empty_rados_obj'), \
+                mock.patch.object(cluster, 'delete_config_obj'), \
+                mock.patch('nfs.cluster.available_clusters', return_value=[]):
+            cluster.create_nfs_cluster(
+                cluster_id=self.cluster_id,
+                placement='host1',
+                virtual_ip=None,
+                **kwargs,
+            )
+        assert mgr.apply_nfs.called
+        return mgr.apply_nfs.call_args[0][0]
+
+    def test_certificate_source_reaches_the_spec(self):
+        spec = self._create(certificate_source='cephadm-signed')
+        assert spec.certificate_source == 'cephadm-signed'
+        # Naming a certificate source is only meaningful with TLS on, so it
+        # turns TLS on by itself.
+        assert spec.ssl is True
+
+    def test_custom_sans_reach_the_spec(self):
+        spec = self._create(
+            certificate_source='cephadm-signed',
+            custom_sans=['nfs.example.com', 'nfs-alias.example.com'],
+        )
+        assert spec.custom_sans == ['nfs.example.com', 'nfs-alias.example.com']
+        assert spec.ssl is True
+
+    def test_custom_sans_alone_enable_cephadm_signed_tls(self):
+        """custom_sans with no source left to the spec's cephadm-signed default."""
+        spec = self._create(custom_sans=['nfs.example.com'])
+        assert spec.ssl is True
+        assert spec.certificate_source is None
+        assert spec.custom_sans == ['nfs.example.com']
+
+    def test_tls_untouched_when_not_requested(self):
+        spec = self._create()
+        assert spec.ssl is False
+        assert spec.certificate_source is None
+        assert spec.custom_sans is None
+
+    def test_inline_certificate_source_is_accepted(self):
+        spec = self._create(
+            certificate_source='inline',
+            ssl_cert='CERT',
+            ssl_key='KEY',
+            ssl_ca_cert='CA',
+        )
+        assert spec.certificate_source == 'inline'
+        assert spec.ssl is True
+        assert (spec.ssl_cert, spec.ssl_key, spec.ssl_ca_cert) == ('CERT', 'KEY', 'CA')
+
+    def test_custom_sans_rejected_for_user_supplied_certificates(self):
+        from object_format import ErrorResponse
+        with pytest.raises(ErrorResponse, match='custom_sans can only be used'):
+            self._create(certificate_source='reference',
+                         custom_sans=['nfs.example.com'])
+
+    def test_custom_sans_rejected_for_an_unnamed_inline_source(self):
+        """An embedded cert and key make the source inline without naming it."""
+        from object_format import ErrorResponse
+        with pytest.raises(ErrorResponse, match="not 'inline'"):
+            self._create(ssl_cert='CERT', ssl_key='KEY', ssl_ca_cert='CA',
+                         custom_sans=['nfs.example.com'])
+
+    def test_certificate_source_conflicts_with_ssl_false(self):
+        from object_format import ErrorResponse
+        with pytest.raises(ErrorResponse, match='require TLS'):
+            self._create(certificate_source='cephadm-signed', ssl=False)
+
+
+class TestNFSClusterCreateTLSCommand:
+    """The CLI layer of 'nfs cluster create' for the TLS options."""
+
+    def _call(self, inbuf=None, **kwargs):
+        from nfs.module import Module
+        mod = MagicMock()
+        Module._cmd_nfs_cluster_create.__wrapped__(
+            mod, cluster_id='mynfs', inbuf=inbuf, **kwargs)
+        assert mod.nfs.create_nfs_cluster.called
+        return mod.nfs.create_nfs_cluster.call_args.kwargs
+
+    def test_options_read_from_input_file(self):
+        kwargs = self._call(inbuf=(
+            'ssl: true\n'
+            'certificate_source: cephadm-signed\n'
+            'custom_sans:\n'
+            '  - nfs.example.com\n'
+        ))
+        assert kwargs['ssl'] is True
+        assert kwargs['certificate_source'] == 'cephadm-signed'
+        assert kwargs['custom_sans'] == ['nfs.example.com']
+
+    def test_options_not_accepted_on_command_line(self):
+        with pytest.raises(TypeError):
+            self._call(certificate_source='cephadm-signed')
+        with pytest.raises(TypeError):
+            self._call(custom_sans=['nfs.example.com'])
+
+    def test_unset_tls_options_stay_unset(self):
+        kwargs = self._call()
+        assert kwargs['ssl'] is None
+        assert kwargs['certificate_source'] is None
+        assert kwargs['custom_sans'] is None
+
+
 @pytest.mark.parametrize(
     "path,expected",
     [

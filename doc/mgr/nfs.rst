@@ -99,6 +99,52 @@ When using cephadm orchestration, these commands check service status:
    ceph orch ls --service_name=nfs.<cluster_id>
    ceph orch ls --service_name=ingress.nfs.<cluster_id>
 
+.. _nfs-module-cluster-create-tls:
+
+TLS
+---
+
+TLS can be configured when the cluster is created, through the input file
+(``-i``) only; there are no command line options for it.
+
+``certificate_source`` selects where the daemons' certificates come from:
+
+* ``cephadm-signed``: cephadm generates the certificates and signs them with
+  its internal CA.  No certificate material has to be supplied.
+* ``inline``: the certificate, key and CA certificate are supplied in the
+  input file (``ssl_cert``, ``ssl_key`` and ``ssl_ca_cert``).
+* ``reference``: the certificate and key are registered with ``certmgr``
+  beforehand and looked up from there.
+
+``custom_sans`` adds extra Subject Alternative Names to a cephadm-signed
+certificate, on top of the host names and addresses cephadm already includes.
+This is what lets clients mount through a name that is not the host's own, such
+as a round-robin DNS name or an ingress virtual IP.  Since only cephadm signs
+certificates on your behalf, ``custom_sans`` cannot be combined with the
+``inline`` or ``reference`` sources; with those, put the names in the
+certificate you supply.
+
+Setting either option turns TLS on, so ``ssl: true`` need not be set as well.
+
+To deploy a cluster with cephadm-signed certificates covering two extra names:
+
+.. code-block:: yaml
+
+    ssl: true
+    certificate_source: cephadm-signed
+    custom_sans:
+      - nfs.example.com
+      - nfs-vip.example.com
+    tls_min_version: TLSv1.3
+
+.. prompt:: bash #
+
+   ceph nfs cluster create mynfs "host1,host2" -i nfs_tls.yaml
+
+See :ref:`deploy-cephadm-nfs-ganesha` for the full list of TLS settings the
+input file accepts, and the ``--xprtsec`` option of ``ceph nfs export create``
+for requiring TLS on a per-export basis.
+
 
 Ingress
 -------
