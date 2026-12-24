@@ -17,6 +17,7 @@ overrides:
         osd objectstore: seastore
         seastore cachepin type: 2Q
         seastore_full_integrity_check: true
+        seastore_delta_crc_check: true
         debug seastore: 20
         debug seastore onode: 20
         debug seastore odata: 20

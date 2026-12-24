@@ -278,18 +278,16 @@ public:
   private:
     void validate_devices();
     struct internal_context_t {
-      ceph::os::Transaction ext_transaction;
+      std::vector<ceph::os::Transaction> ext_transactions;
 
       internal_context_t(
-        ceph::os::Transaction &&_ext_transaction,
+        std::vector<ceph::os::Transaction> &&_ext_transactions,
         TransactionRef &&transaction)
-        : ext_transaction(std::move(_ext_transaction)),
-          transaction(std::move(transaction)),
-          iter(ext_transaction.begin()) {}
+        : ext_transactions(std::move(_ext_transactions)),
+          transaction(std::move(transaction)) {}
 
       TransactionRef transaction;
 
-      ceph::os::Transaction::iterator iter;
       seastar::lowres_clock::time_point begin_timestamp = seastar::lowres_clock::now();
 
       seastar::lowres_clock::duration build_time{0};
@@ -298,7 +296,6 @@ public:
 
       void reset_preserve_handle(TransactionManager &tm) {
         tm.reset_transaction_preserve_handle(*transaction);
-        iter = ext_transaction.begin();
       }
     };
 
@@ -316,9 +313,9 @@ public:
     uint64_t batch_max_bytes = 0;
 
     seastar::future<> dispatch_batches();
-    ceph::os::Transaction build_next_batch(
+    std::vector<ceph::os::Transaction> build_next_batch(
       std::vector<seastar::promise<>>& pending_txns_promises);
-    seastar::future<> run_one_batch(ceph::os::Transaction&& t);
+    seastar::future<> run_one_batch(std::vector<ceph::os::Transaction>&& txns);
 
     TransactionManager::read_extent_iertr::future<std::optional<unsigned>>
     get_coll_bits(CollectionRef ch, Transaction &t) const;
@@ -406,8 +403,52 @@ public:
     using tm_iertr = base_iertr::extend<
       crimson::ct_error::value_too_large>;
     using tm_ret = tm_iertr::future<>;
-    // Node based: references to the onodes stay valid when more are added
-    using onode_cache_t = std::unordered_map<uint64_t, OnodeRef>;
+    // Node-based per-txn onode cache (references stay valid as entries are
+    // added) plus a cross-txn dedupe map for multi-txn batches.
+    struct onode_cache_t {
+      struct pair_hash {
+        size_t operator()(const std::pair<coll_t, ghobject_t>& p) const noexcept {
+          size_t h1 = std::hash<coll_t>{}(p.first);
+          size_t h2 = std::hash<ghobject_t>{}(p.second);
+          return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+      };
+      bool track_cross_txn = false;
+      std::unordered_map<uint64_t, OnodeRef> per_txn;
+      std::unordered_map<std::pair<coll_t, ghobject_t>, OnodeRef, pair_hash> cross;
+
+      explicit onode_cache_t(bool multi_txn) : track_cross_txn(multi_txn) {}
+
+      void reset_for_txn() {
+        per_txn.clear();
+      }
+
+      OnodeRef& slot(uint32_t cid_idx, uint32_t oid_idx) {
+        return per_txn[(uint64_t(cid_idx) << 32) | oid_idx];
+      }
+
+      OnodeRef find_cross(const coll_t& cid, const ghobject_t& oid) const {
+        if (!track_cross_txn || cross.empty()) {
+          return {};
+        }
+        if (auto it = cross.find({cid, oid}); it != cross.end()) {
+          return it->second;
+        }
+        return {};
+      }
+
+      void put_cross(const coll_t& cid, const ghobject_t& oid, const OnodeRef& ref) {
+        if (track_cross_txn) {
+          cross[{cid, oid}] = ref;
+        }
+      }
+
+      void erase_cross(const coll_t& cid, const ghobject_t& oid) {
+        if (track_cross_txn) {
+          cross.erase({cid, oid});
+        }
+      }
+    };
     tm_ret _do_transaction_step(
       internal_context_t &ctx,
       onode_cache_t &onodes,
