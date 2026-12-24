@@ -108,8 +108,8 @@ public:
         s_http_manager_inflight << " >= " << max_inflight << dendl;
       return -EBUSY;
     }
-    bufferlist read_bl;
-    RGWPostHTTPData request(cct, "POST", endpoint, &read_bl, verify_ssl);
+    // the status of the answer decides the push: its body is dropped unread
+    RGWPostHTTPData request(cct, "POST", endpoint, nullptr, verify_ssl);
     request.set_req_connect_timeout(cct->_conf->rgw_http_notif_connection_timeout);
     request.set_req_timeout(cct->_conf->rgw_http_notif_message_timeout);
     const auto post_data = json_format_pubsub_event(event);
@@ -135,7 +135,7 @@ public:
     }
     --s_http_manager_inflight;
     if (perfcounter) perfcounter->dec(l_rgw_pubsub_push_pending);
-    // TODO: use read_bl to process return code and handle according to ack level
+    // TODO: handle the return code according to ack level
     return rc;
   }
 
