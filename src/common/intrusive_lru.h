@@ -269,8 +269,10 @@ public:
     evict(lru_target_size);
   }
 
+  /// Invalidates the elements that still have live references, so that the
+  /// release of the last one does not access the intrusive_lru.
   ~intrusive_lru() {
-    set_target_size(0);
+    clear([](auto &) {});
   }
 
   friend void intrusive_ptr_add_ref<>(intrusive_lru_base<Config> *);

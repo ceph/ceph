@@ -288,3 +288,20 @@ TEST(LRU, clear) {
   cache.set_target_size(0);
   ASSERT_EQ(0, LIVE_TEST_LRU_ITEMS);
 }
+
+TEST(LRU, reference_outlives_lru) {
+  TestLRUItemRef ref;
+  {
+    LRUTest cache;
+    cache.set_target_size(10);
+    ref = cache.add(1, 1).first;
+    cache.add(2, 2);
+    ASSERT_EQ(2, LIVE_TEST_LRU_ITEMS);
+  }
+  // only the referenced item is left, and it no longer points to the cache
+  ASSERT_EQ(1, LIVE_TEST_LRU_ITEMS);
+  ASSERT_TRUE(ref->is_invalidated());
+  ASSERT_EQ(1, ref->value);
+  ref.reset();
+  ASSERT_EQ(0, LIVE_TEST_LRU_ITEMS);
+}
