@@ -3583,6 +3583,78 @@ EOF
 }
 
 #
+# The Primary's copies of some of the objects are damaged, while the copies on
+# the two replicas are intact (and identical). The Primary's copies should be
+# outvoted, and then repaired from one of the replicas.
+# One object is damaged on a replica, for comparison.
+#
+function TEST_repair_outvoted_primary() {
+    local dir=$1
+    local poolname=vote_pool
+    local OSDS=3
+    local objects="VOBJ-xattr VOBJ-omap VOBJ-data VOBJ-replica"
+
+    run_mon $dir a --osd_pool_default_size=3 || return 1
+    apply_crimson_config || return 1
+    run_mgr $dir x || return 1
+    for osd in $(seq 0 $(expr $OSDS - 1)) ; do
+        run_crimson_osd $dir $osd --osd_objectstore=seastore || return 1
+    done
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    local objname
+    for objname in $objects ; do
+        echo "data-$objname" > $dir/$objname
+        rados --pool $poolname put $objname $dir/$objname || return 1
+        rados --pool $poolname setxattr $objname key1 val1-$objname || return 1
+        rados --pool $poolname setomapval $objname okey oval-$objname || return 1
+    done
+
+    # have the digests recorded in the objects' metadata
+    ceph config set osd osd_deep_scrub_update_digest_min_age 0 || return 1
+    local pg=$(get_pg $poolname VOBJ-xattr)
+    local primary=$(get_primary $poolname VOBJ-xattr)
+    local replica=$(get_not_primary $poolname VOBJ-xattr)
+    pg_deep_scrub $pg || return 1
+
+    echo -n bad-val > $dir/bad-val
+    objectstore_tool $dir $primary VOBJ-xattr set-attr _key1 $dir/bad-val || return 1
+    objectstore_tool $dir $primary VOBJ-omap set-omap okey $dir/bad-val || return 1
+    objectstore_tool $dir $primary VOBJ-data set-bytes $dir/bad-val || return 1
+    objectstore_tool $dir $replica VOBJ-replica set-attr _key1 $dir/bad-val || return 1
+    wait_for_clean || return 1
+
+    # the damage is there: the Primary serves the bad value
+    test "$(rados --pool $poolname getxattr VOBJ-xattr key1)" = "bad-val" || return 1
+
+    pg_deep_scrub $pg || return 1
+    rados list-inconsistent-obj $pg > $dir/json || return 1
+    test "$(jq -r '[.inconsistents[].object.name] | sort | join(" ")' $dir/json)" = \
+        "VOBJ-data VOBJ-omap VOBJ-replica VOBJ-xattr" || return 1
+    # The copies that differ from the recorded digests are those on the Primary
+    test "$(jq -r '[.inconsistents[].shards[] | select(.errors | length > 0) | .osd] | unique | join(" ")' \
+        $dir/json)" = "$primary" || return 1
+
+    repair $pg || return 1
+    wait_for_clean || return 1
+
+    # reads are served by the Primary. All should return the original values
+    for objname in $objects ; do
+        test "$(rados --pool $poolname getxattr $objname key1)" = "val1-$objname" || return 1
+        rados --pool $poolname getomapval $objname okey $dir/oval || return 1
+        test "$(cat $dir/oval)" = "oval-$objname" || return 1
+        rados --pool $poolname get $objname $dir/readback || return 1
+        cmp $dir/$objname $dir/readback || return 1
+    done
+
+    pg_deep_scrub $pg || return 1
+    rados list-inconsistent-obj $pg > $dir/json || return 1
+    test "$(jq '.inconsistents | length' $dir/json)" = "0" || return 1
+    ! ceph pg $pg query | jq -r .state | grep -q inconsistent || return 1
+}
+
+#
 # Test periodic scrub with deep-scrub errors
 # Adapted from osd-scrub-repair.sh for Crimson
 #
