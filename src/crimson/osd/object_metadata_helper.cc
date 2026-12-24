@@ -103,6 +103,17 @@ clone_overlap_plan_t calc_clone_subsets(
     clone.snap = snapset.clones[i];
     // clone_overlap of i-1 holds the overlap between i-1 to i
     next.intersection_of(snapset.clone_overlap[snapset.clones[i - 1]]);
+    // The snapset may have been stored with an overlap that extends beyond the
+    // end of clone i (see https://tracker.ceph.com/issues/85645). There is
+    // nothing to copy from there.
+    if (auto next_size = snapset.clone_size.find(snapset.clones[i]);
+        next_size != snapset.clone_size.end()) {
+      interval_set<uint64_t> in_clone;
+      if (next_size->second) {
+        in_clone.insert(0, next_size->second);
+      }
+      next.intersection_of(in_clone);
+    }
     if (!missing.is_missing(clone) && clone < last_backfill) {
       logger().debug("{} {} candidate next {} overlap {}",
                      __func__, soid, clone, next);

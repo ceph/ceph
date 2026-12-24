@@ -260,3 +260,48 @@ TEST(clone_subsets, overlap)
   EXPECT_TRUE(result.clone_subsets[older_clone] == expect_clone_subset1);
   EXPECT_TRUE(result.clone_subsets[newest_clone] == expect_clone_subset2);
 }
+
+// The recorded overlap extends beyond the end of the next clone. Only the part
+// that exists there can be copied from it, and the rest must be pushed.
+TEST(clone_subsets, overlap_beyond_next_clone)
+{
+  for (const uint64_t next_size : {0, 10, 20, 30}) {
+    const uint64_t clone_size = 30;
+    hobject_t clone{object_t{"foo"}, "foo", 1, 42, 0, "nspace"};
+    hobject_t next_clone = clone;
+    next_clone.snap = 2;
+    hobject_t last_backfill{object_t{"foo1"}, "foo1", CEPH_NOSNAP, 42, 0, "nspace"};
+
+    pg_missing_t missing;
+    pg_missing_item item;
+    item.clean_regions.mark_fully_dirty();
+    missing.add(clone, std::move(item));
+
+    // the clone shares 0~5 and 10~20 with the next one
+    SnapSet ss;
+    ss.clones = {clone.snap, next_clone.snap};
+    ss.clone_size[clone.snap] = clone_size;
+    ss.clone_size[next_clone.snap] = next_size;
+    ss.clone_overlap[clone.snap].insert(0, 5);
+    ss.clone_overlap[clone.snap].insert(10, 20);
+    ss.clone_overlap[next_clone.snap];
+
+    interval_set<uint64_t> expect_cloned;
+    if (next_size > 0) {
+      expect_cloned.insert(0, 5);
+    }
+    if (next_size > 10) {
+      expect_cloned.insert(10, next_size - 10);
+    }
+    interval_set<uint64_t> expect_pushed;
+    expect_pushed.insert(0, clone_size);
+    expect_pushed.subtract(expect_cloned);
+
+    auto result = crimson::osd::commit_subsets_unlocked(
+      crimson::osd::calc_clone_subsets(ss, clone, missing, last_backfill));
+    EXPECT_EQ(result.clone_subsets[next_clone], expect_cloned)
+      << "next clone size: " << next_size;
+    EXPECT_EQ(result.data_subset, expect_pushed)
+      << "next clone size: " << next_size;
+  }
+}
