@@ -12,6 +12,7 @@
 #include "common/io_exerciser/IoOp.h"
 #include "common/io_exerciser/IoSequence.h"
 
+using ceph::io_exerciser::EcIoSequence;
 using ceph::io_exerciser::IoSequence;
 using ceph::io_exerciser::OpType;
 using ceph::io_exerciser::Seq10;
@@ -157,6 +158,24 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
       }
     }
   }
+}
+
+// --testrecovery runs every sequence through EcIoSequence, in order, until
+// SEQUENCE_END.
+TEST(EcIoSequence, RunsEverySequenceOnce) {
+  std::vector<Sequence> visited;
+  for (Sequence s = Sequence::SEQUENCE_BEGIN; s != Sequence::SEQUENCE_END;) {
+    auto sequence = EcIoSequence::generate_sequence(
+        s, {1, 32}, std::make_pair(2, 2), std::nullopt, 1, false);
+    EXPECT_EQ(sequence->get_id(), s);
+    visited.push_back(s);
+    s = sequence->getNextSupportedSequenceId();
+    if (visited.size() > static_cast<size_t>(Sequence::SEQUENCE_END)) {
+      ADD_FAILURE() << "sequence " << s << " repeats";
+      break;
+    }
+  }
+  EXPECT_EQ(visited.size(), static_cast<size_t>(Sequence::SEQUENCE_END));
 }
 
 // Seq10 built in zeroed memory and in memory full of 1 (true in every bool)
