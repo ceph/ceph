@@ -7,6 +7,7 @@ from typing import cast, Dict, List, Any, Optional, Tuple, TYPE_CHECKING, Union
 
 from mgr_module import NFS_POOL_NAME as POOL_NAME
 from ceph.deployment.service_spec import (
+    CertificateSource,
     IngressSpec,
     NFSServiceSpec,
     PlacementSpec,
@@ -129,6 +130,51 @@ def create_ganesha_pool(mgr: 'MgrModule') -> None:
         log.debug("Successfully created nfs-ganesha pool %s", POOL_NAME)
 
 
+def _validate_tls_options(
+    certificate_source: Optional[str],
+    custom_sans: Optional[List[str]],
+    ssl: Optional[bool],
+    ssl_cert: Optional[str] = None,
+    ssl_key: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[List[str]], bool]:
+    """Validate the TLS options of a cluster being created.
+
+    ``ssl`` arrives as None when the caller did not say either way; asking for
+    a certificate source or for custom SANs then turns TLS on, since there is
+    nothing else those options could be for.  An explicit ``ssl: false`` is
+    never overridden: that combination is a contradiction and is rejected.
+
+    Returns the (certificate_source, custom_sans, ssl) triple to deploy with.
+    """
+    # The value of certificate_source itself is validated by NFSServiceSpec.
+    effective_source = certificate_source
+    if not effective_source and (ssl_cert or ssl_key):
+        # NFSServiceSpec infers the inline source from an embedded certificate
+        # and key, so an unnamed source alongside either of them is inline too.
+        effective_source = CertificateSource.INLINE.value
+
+    if custom_sans and effective_source in (
+        CertificateSource.INLINE.value, CertificateSource.REFERENCE.value
+    ):
+        # Custom SANs are baked into the certificate when cephadm signs it;
+        # with a certificate the user supplies there is nothing to add them to.
+        raise NFSInvalidOperation(
+            f"custom_sans can only be used with certificate_source "
+            f"'{CertificateSource.CEPHADM_SIGNED.value}', "
+            f"not '{effective_source}'"
+        )
+
+    if certificate_source or custom_sans:
+        if ssl is False:
+            raise NFSInvalidOperation(
+                'certificate_source and custom_sans require TLS; drop them or '
+                'set ssl to true'
+            )
+        ssl = True
+
+    return certificate_source, custom_sans, bool(ssl)
+
+
 def config_cluster_qos_from_dict(
     mgr: 'MgrModule',
     cluster_id: str,
@@ -236,6 +282,8 @@ class NFSCluster:
             ssl_cert: Optional[str] = None,
             ssl_key: Optional[str] = None,
             ssl_ca_cert: Optional[str] = None,
+            certificate_source: Optional[str] = None,
+            custom_sans: Optional[List[str]] = None,
             tls_ktls: bool = False,
             tls_debug: bool = False,
             tls_min_version: Optional[str] = None,
@@ -295,6 +343,8 @@ class NFSCluster:
                                   ssl_cert=ssl_cert,
                                   ssl_key=ssl_key,
                                   ssl_ca_cert=ssl_ca_cert,
+                                  certificate_source=certificate_source,
+                                  custom_sans=custom_sans,
                                   tls_ktls=tls_ktls,
                                   tls_debug=tls_debug,
                                   tls_min_version=tls_min_version,
@@ -335,6 +385,8 @@ class NFSCluster:
                                   ssl_cert=ssl_cert,
                                   ssl_key=ssl_key,
                                   ssl_ca_cert=ssl_ca_cert,
+                                  certificate_source=certificate_source,
+                                  custom_sans=custom_sans,
                                   tls_ktls=tls_ktls,
                                   tls_debug=tls_debug,
                                   tls_min_version=tls_min_version,
@@ -513,10 +565,12 @@ class NFSCluster:
             kmip_key: Optional[str] = None,
             kmip_ca_cert: Optional[str] = None,
             kmip_host_list: Optional[List[Union[str, Dict[str, Union[str, int]]]]] = None,
-            ssl: bool = False,
+            ssl: Optional[bool] = None,
             ssl_cert: Optional[str] = None,
             ssl_key: Optional[str] = None,
             ssl_ca_cert: Optional[str] = None,
+            certificate_source: Optional[str] = None,
+            custom_sans: Optional[List[str]] = None,
             tls_ktls: bool = False,
             tls_debug: bool = False,
             tls_min_version: Optional[str] = None,
@@ -531,6 +585,8 @@ class NFSCluster:
             clients_per_pool: Optional[int] = None,
     ) -> None:
         try:
+            certificate_source, custom_sans, ssl = _validate_tls_options(
+                certificate_source, custom_sans, ssl, ssl_cert, ssl_key)
             if virtual_ip:
                 # validate virtual_ip value: ip_address throws a ValueError
                 # exception in case it's not a valid ipv4 or ipv6 address
@@ -576,6 +632,8 @@ class NFSCluster:
                         ssl_cert=ssl_cert,
                         ssl_key=ssl_key,
                         ssl_ca_cert=ssl_ca_cert,
+                        certificate_source=certificate_source,
+                        custom_sans=custom_sans,
                         tls_ktls=tls_ktls,
                         tls_debug=tls_debug,
                         tls_min_version=tls_min_version,
