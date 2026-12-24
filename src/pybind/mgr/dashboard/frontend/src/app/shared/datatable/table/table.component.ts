@@ -628,6 +628,7 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
 
               let existingCell: TableItem | undefined = prevRow?.[colIndex];
               const oldValue = existingCell?.data?.value;
+              const rowChanged = !!existingCell && existingCell.data?.row !== val;
 
               const newValue = column.pipe ? pipeTransform() : rowValue;
 
@@ -635,7 +636,9 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
                 existingCell.data.row = val;
               }
 
-              if (existingCell && !_.isEqual(oldValue, newValue)) {
+              const cellTemplateNeedsRefresh = !!column.cellTemplate && rowChanged;
+
+              if (existingCell && !cellTemplateNeedsRefresh && !_.isEqual(oldValue, newValue)) {
                 // here i am updating value in place
                 existingCell.data.value = newValue;
                 existingCell.data.column = { ...column, ...val };
@@ -644,23 +647,26 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
                   existingCell.expandedData = val;
                   existingCell.expandedTemplate = this.rowDetailTpl;
                 }
+
+                return existingCell;
               }
 
-              return (
-                existingCell ??
-                new TableItem({
-                  selected: val,
-                  data: {
-                    value: newValue,
-                    row: val,
-                    column: { ...column, ...val }
-                  },
-                  template: column.cellTemplate || this.defaultValueTpl,
-                  ...(colIndex === 0 && this.hasDetails
-                    ? { expandedData: val, expandedTemplate: this.rowDetailTpl }
-                    : {})
-                })
-              );
+              if (existingCell && !cellTemplateNeedsRefresh) {
+                return existingCell;
+              }
+
+              return new TableItem({
+                selected: val,
+                data: {
+                  value: newValue,
+                  row: val,
+                  column: { ...column, ...val }
+                },
+                template: column.cellTemplate || this.defaultValueTpl,
+                ...(colIndex === 0 && this.hasDetails
+                  ? { expandedData: val, expandedTemplate: this.rowDetailTpl }
+                  : {})
+              });
             });
 
             this.previousRows.set(rowId, newRow);
