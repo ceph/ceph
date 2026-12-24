@@ -242,7 +242,6 @@ typedef FakeDispatcher::Session Session;
 struct TestInterceptor : public Interceptor {
 
   bool step_waiting = false;
-  bool waiting = true;
   std::map<Connection *, uint32_t> current_step;
   std::map<Connection *, std::list<uint32_t>> step_history;
   std::map<uint32_t, std::optional<ACTION>> decisions;
@@ -295,21 +294,14 @@ struct TestInterceptor : public Interceptor {
   }
 
   ACTION wait_for_decision(uint32_t step, std::unique_lock<std::mutex> &l) {
-    if (decisions[step]) {
-      return *(decisions[step]);
-    }
-    waiting = true;
-    cond_var.wait(l, [this] { return !waiting; });
+    cond_var.wait(l, [this, step] { return decisions[step].has_value(); });
     return *(decisions[step]);
   }
 
   void proceed(uint32_t step, ACTION decision) {
     std::unique_lock<std::mutex> l(lock);
     decisions[step] = decision;
-    if (waiting) {
-      waiting = false;
-      cond_var.notify_one();
-    }
+    cond_var.notify_all();
   }
 
   ACTION intercept(Connection *conn, uint32_t step) override {
@@ -321,7 +313,7 @@ struct TestInterceptor : public Interceptor {
       step_history[conn].push_back(step);
       current_step[conn] = step;  
       if (step_waiting) {
-        cond_var.notify_one();
+        cond_var.notify_all();
       }
     }
 
