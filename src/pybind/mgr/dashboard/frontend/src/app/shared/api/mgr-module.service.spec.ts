@@ -16,13 +16,13 @@ import { NotificationService } from '~/app/shared/services/notification.service'
 import { MgrModuleListComponent } from '~/app/ceph/cluster/mgr-modules/mgr-module-list/mgr-module-list.component';
 
 import { SharedModule } from '../shared.module';
-import { BlockUIService } from 'ng-block-ui';
+import { GlobalLoaderService } from '../services/global-loader.service';
 import { SummaryService } from '../services/summary.service';
 
 describe('MgrModuleService', () => {
   let service: MgrModuleService;
   let httpTesting: HttpTestingController;
-  let blockUIService: BlockUIService;
+  let globalLoaderService: GlobalLoaderService;
 
   configureTestBed({
     declarations: [MgrModuleListComponent],
@@ -33,7 +33,7 @@ describe('MgrModuleService', () => {
   beforeEach(() => {
     service = TestBed.inject(MgrModuleService);
     httpTesting = TestBed.inject(HttpTestingController);
-    blockUIService = TestBed.inject(BlockUIService);
+    globalLoaderService = TestBed.inject(GlobalLoaderService);
   });
 
   afterEach(() => {
@@ -109,8 +109,8 @@ describe('MgrModuleService', () => {
 
       component.selection = new CdTableSelection();
       spyOn(notificationService, 'suspendToasties');
-      spyOn(blockUIService, 'start');
-      spyOn(blockUIService, 'stop');
+      spyOn(globalLoaderService, 'start');
+      spyOn(globalLoaderService, 'stop');
       const summaryService = TestBed.inject(SummaryService);
       spyOn(summaryService, 'startPolling');
     });
@@ -131,8 +131,8 @@ describe('MgrModuleService', () => {
       expect(service.enable).toHaveBeenCalledWith('foo', false);
       expect(service.list).toHaveBeenCalledTimes(2);
       expect(notificationService.suspendToasties).toHaveBeenCalledTimes(2);
-      expect(blockUIService.start).toHaveBeenCalled();
-      expect(blockUIService.stop).toHaveBeenCalled();
+      expect(globalLoaderService.start).toHaveBeenCalled();
+      expect(globalLoaderService.stop).toHaveBeenCalled();
     }));
 
     it('should disable module', fakeAsync(() => {
@@ -149,8 +149,8 @@ describe('MgrModuleService', () => {
       expect(service.disable).toHaveBeenCalledWith('bar');
       expect(service.list).toHaveBeenCalledTimes(1);
       expect(notificationService.suspendToasties).toHaveBeenCalledTimes(2);
-      expect(blockUIService.start).toHaveBeenCalled();
-      expect(blockUIService.stop).toHaveBeenCalled();
+      expect(globalLoaderService.start).toHaveBeenCalled();
+      expect(globalLoaderService.stop).toHaveBeenCalled();
     }));
 
     it('should enable multiple modules sequentially', fakeAsync(() => {

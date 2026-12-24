@@ -1,4 +1,4 @@
-import { Component, HostBinding, OnDestroy, OnInit } from '@angular/core';
+import { Component, HostBinding, inject, OnDestroy, OnInit } from '@angular/core';
 import { ActivatedRouteSnapshot, NavigationEnd, Router } from '@angular/router';
 
 import { Observable, Subscription } from 'rxjs';
@@ -8,6 +8,7 @@ import { Permissions } from '~/app/shared/models/permissions';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 
 import { FaviconService } from '~/app/shared/services/favicon.service';
+import { GlobalLoaderService } from '~/app/shared/services/global-loader.service';
 import { SummaryService } from '~/app/shared/services/summary.service';
 import { TaskManagerService } from '~/app/shared/services/task-manager.service';
 import { TelemetryNotificationService } from '../../../shared/services/telemetry-notification.service';
@@ -26,6 +27,7 @@ import _ from 'lodash';
   standalone: false
 })
 export class WorkbenchLayoutComponent implements OnInit, OnDestroy {
+  readonly globalLoader = inject(GlobalLoaderService);
   notifications: string[] = [];
   private subs = new Subscription();
   permissions: Permissions;
