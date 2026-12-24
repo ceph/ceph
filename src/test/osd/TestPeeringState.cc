@@ -1803,6 +1803,49 @@ TEST_F(PeeringStateTest, InitFromDiskPreservesPriorReadableUntilUb) {
             pruub);
 }
 
+// The lease bound of the interval a PG was active in is RAM only, so a PG
+// loaded from disk that has previously been active must assume a prior
+// primary may still hold a lease; a PG that was never active need not.
+// https://tracker.ceph.com/issues/84828
+TEST_F(PeeringStateTest, InitFromDiskAssumesPriorLeaseIfPreviouslyActive) {
+  dout(0) << "== InitFromDiskAssumesPriorLeaseIfPreviouslyActive ==" << dendl;
+
+  for (bool was_active : {false, true}) {
+    int osd = acting[was_active ? 1 : 0];
+    test_create_peering_state(osd);
+    pg_info_t info;
+    info.pgid = spg_t(pg_t(0, pool_id), shard_id_t(0));
+    info.history.same_interval_since = osdmap->get_epoch() - 1;
+    info.history.epoch_pool_created = osdmap->get_epoch();
+    info.history.epoch_created = osdmap->get_epoch();
+    if (was_active) {
+      // prior_readable_until_ub is left at zero, as persisted while active
+      info.history.last_interval_started = 2;
+    }
+    PastIntervals past_intervals;
+    get_ps(osd)->init_from_disk_state(
+      std::move(info),
+      std::move(past_intervals),
+      [](PGLog &log) { return 0; });
+
+    auto mnow = get_listener(osd)->get_mnow();
+    auto interval =
+      get_ps(osd)->get_pgpool().get_readable_interval(g_ceph_context->_conf);
+    ASSERT_GT(interval, ceph::timespan::zero());
+    ceph::signedspan expected = was_active ?
+      mnow + std::chrono::duration_cast<ceph::signedspan>(interval) :
+      ceph::signedspan::zero();
+    EXPECT_EQ(get_ps(osd)->get_prior_readable_until_ub(), expected);
+
+    // The first interval change must not wipe the bound
+    test_event_initialize(osd);
+    test_event_advance_map(osd);
+    EXPECT_EQ(get_ps(osd)->get_prior_readable_until_ub(), expected);
+    EXPECT_EQ(get_ps(osd)->get_info().history.prior_readable_until_ub,
+              was_active ? interval : ceph::timespan::zero());
+  }
+}
+
 // ============================================================================
 // Test Stubs - State Machine Events
 // ============================================================================
