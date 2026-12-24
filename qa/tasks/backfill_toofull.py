@@ -87,6 +87,8 @@ def task(ctx, config):
     # Perform writes
     rados(ctx, mon, ['-p', pool, 'bench', '120', 'write', '--max-objects', \
           str(max_objects), '--no-cleanup'])
+    # the mgr's osd stats can be several seconds behind the writes
+    manager.flush_pg_stats([0, 1, 2, 3])
     df = manager.get_osd_df(target)
     log.debug("target osd df: %s" % df)
 
@@ -123,6 +125,7 @@ def task(ctx, config):
     rados(ctx, mon, ['-p', pool, 'bench', '60', 'write', '--max-objects', \
           str(max_objects), '--no-cleanup'])
 
+    manager.flush_pg_stats([osd for osd in [0, 1, 2, 3] if osd != target])
     df = manager.get_osd_df(primary)
     log.debug("primary osd df: %s" % df)
 
