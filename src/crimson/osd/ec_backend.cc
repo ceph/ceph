@@ -487,6 +487,27 @@ ECBackend::handle_sub_write(
   clear_temp_objs(op.temp_removed);
   DEBUGDPP("tid={} hoid={} missing before", dpp, op.tid, op.soid);
 
+  // As the classic ECBackend::handle_sub_write() does: a shard that can
+  // become the primary keeps the deletes in its ECOmapJournal, so that
+  // rolling the log forward applies the omap updates of an older entry
+  // to the generation object of the delete. The primary added them in
+  // ECTransaction::generate_transactions().
+  if (pg.get_pool().supports_omap() &&
+      !pg.pgb_is_primary() &&
+      !sinfo.is_nonprimary_shard(pg.whoami_shard().shard)) {
+    for (const auto& e : op.log_entries) {
+      if (e.is_delete() || e.is_lost_delete() || e.is_replace() ||
+          (e.is_clone() && !e.soid.is_snap())) {
+        if (!op.backfill_or_async_recovery) {
+          DEBUGDPP("tid={} appending delete to journal: {} version={}",
+                   dpp, op.tid, e.soid, e.version.version);
+          ec_omap_journal.append_delete(
+            e.soid, e.version.version, e.is_lost_delete());
+        }
+      }
+    }
+  }
+
   // flag set to true during async recovery
   bool async = false;
   if (pg.is_missing_object(op.soid)) {

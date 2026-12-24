@@ -41,7 +41,11 @@ public:
   seastar::future<> stop() final {
     return seastar::now();
   }
-  void on_actingset_changed(bool same_primary) final {}
+  void on_actingset_changed(bool same_primary) final {
+    // Peering may drop log entries whose omap updates are in the
+    // journal, as the classic ECBackend::on_change() says
+    ec_omap_journal.clear_all();
+  }
 
   write_iertr::future<> handle_rep_write_op(
     Ref<MOSDECSubOpWrite>,
