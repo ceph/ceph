@@ -1,0 +1,18 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          An assumed-role principal that names the account id, such as
+          `arn:aws:sts::RGW33567154695143645:assumed-role/name/session`, now
+          matches that session of the account's role. Before, it matched no
+          session of an account's role.
+    upgrade:
+      notes:
+        - |
+          Before the upgrade, add the account id form next to each role or
+          assumed-role principal that names an IAM account's role or session
+          in the tenant form, such as `arn:aws:iam:::role/name`, in bucket,
+          topic and role trust policies. Remove the tenant form only when
+          every gateway in every zone is upgraded: it then names only a role
+          outside any account, also in `Deny` and `NotPrincipal`.

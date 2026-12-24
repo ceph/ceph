@@ -112,6 +112,15 @@ to the ``--display-name`` argument from ``radosgw-admin``. Account users
 continue to match the tenant form so that existing policy continues to work
 when users are migrated into accounts.
 
+Roles that belong to an account, and their sessions, are named only by the
+account id, such as ``arn:aws:iam::RGW33567154695143645:role/name`` and
+``arn:aws:sts::RGW33567154695143645:assumed-role/name/session``. A session
+may also be named with the role's path before its name, as STS returns it.
+Unlike account users, account roles do not match the tenant form: a role name
+is unique only within its account or tenant, so ``arn:aws:iam:::role/name``
+and ``arn:aws:iam::tenantname:role/name`` name only a role outside any
+account.
+
 Tenant Isolation
 ================
 
