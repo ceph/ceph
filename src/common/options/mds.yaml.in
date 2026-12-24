@@ -780,6 +780,34 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_export_ephemeral_distributed_balanced
+  type: bool
+  level: advanced
+  desc: Spread the dirfrags of a distributed pinned directory evenly over the ranks
+  long_desc: With more than one active MDS, a directory with
+    ceph.dir.pin.distributed is split into at least
+    mds_export_ephemeral_distributed_factor times max_mds dirfrags.  With this
+    option every rank gets the same number of them, or one less, from a
+    table that each directory reads in bit-reversed order starting at a
+    position picked by its inode number, so that neighboring dirfrags are
+    mostly on different ranks, and a dirfrag that is split further stays on the
+    rank of its ancestor.  When false, each dirfrag goes to the rank its
+    own consistent hash picks, which can leave the ranks with uneven shares.
+    All MDS daemons that can hold a rank of a file system, standbys
+    included, must use the same value of this option and of
+    mds_export_ephemeral_distributed_factor.  Nothing checks this, and active
+    MDS daemons that disagree move some dirfrags back and forth between them.
+    Different values for different file systems are only safe when no daemon
+    can take over a rank of another file system, which needs both mds_join_fs
+    on every MDS daemon and refuse_standby_for_another_fs on every file system.
+  default: true
+  services:
+  - mds
+  see_also:
+  - mds_export_ephemeral_distributed
+  - mds_export_ephemeral_distributed_factor
+  flags:
+  - runtime
 - name: mds_export_ephemeral_distributed_factor
   type: float
   level: advanced
