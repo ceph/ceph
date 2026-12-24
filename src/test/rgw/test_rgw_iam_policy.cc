@@ -581,6 +581,122 @@ TEST_F(PolicyTest, Eval4) {
             Effect::Pass);
 }
 
+static rgw::auth::RoleApplier role_session(CephContext* cct,
+                                           const std::string& tenant,
+                                           const std::string& account_id,
+                                           const std::string& path,
+                                           const std::string& name,
+                                           const std::string& session)
+{
+  rgw::auth::RoleApplier::Role role;
+  role.id = "id-of-" + name;
+  role.name = name;
+  role.path = path;
+  role.tenant = tenant;
+  if (!account_id.empty()) {
+    role.account.emplace();
+    role.account->id = account_id;
+    role.account->tenant = tenant;
+  }
+  rgw::auth::RoleApplier::TokenAttrs token;
+  token.role_session_name = session;
+  return rgw::auth::RoleApplier(cct, nullptr, role, token);
+}
+
+static bool names(const Identity& id, const std::string& arn)
+{
+  auto p = rgw::IAM::parse_principal("AWS:" + arn, nullptr);
+  return p && id.is_identity(*p);
+}
+
+TEST_F(PolicyTest, RolePrincipalNamesTenantRoleByTenant) {
+  const auto role = role_session(cct.get(), "", "", "/", "R", "S");
+  EXPECT_TRUE(names(role, "arn:aws:iam:::role/R"));
+  EXPECT_TRUE(names(role, "arn:aws:sts:::assumed-role/R/S"));
+  EXPECT_FALSE(names(role, "arn:aws:iam::RGW11111111111111111:role/R"));
+  EXPECT_FALSE(names(role, "arn:aws:sts::RGW11111111111111111:assumed-role/R/S"));
+
+  const auto tenanted = role_session(cct.get(), "t1", "", "/p/", "R", "S");
+  EXPECT_TRUE(names(tenanted, "arn:aws:iam::t1:role/p/R"));
+  EXPECT_TRUE(names(tenanted, "arn:aws:sts::t1:assumed-role/R/S"));
+  EXPECT_FALSE(names(tenanted, "arn:aws:iam::t1:role/R"));
+  EXPECT_FALSE(names(tenanted, "arn:aws:iam:::role/p/R"));
+}
+
+TEST_F(PolicyTest, RolePrincipalNamesAccountRoleByAccountId) {
+  const auto role = role_session(cct.get(), "", "RGW11111111111111111",
+                                 "/", "R", "S");
+  EXPECT_TRUE(names(role, "arn:aws:iam::RGW11111111111111111:role/R"));
+  EXPECT_TRUE(names(role,
+      "arn:aws:sts::RGW11111111111111111:assumed-role/R/S"));
+  EXPECT_FALSE(names(role,
+      "arn:aws:sts::RGW11111111111111111:assumed-role/R/T"));
+  EXPECT_FALSE(names(role, "arn:aws:iam:::role/R"));
+  EXPECT_FALSE(names(role, "arn:aws:sts:::assumed-role/R/S"));
+  EXPECT_FALSE(names(role, "arn:aws:iam::RGW22222222222222222:role/R"));
+  EXPECT_FALSE(names(role,
+      "arn:aws:sts::RGW22222222222222222:assumed-role/R/S"));
+  EXPECT_TRUE(names(role, "arn:aws:iam::RGW11111111111111111:root"));
+
+  const auto tenanted = role_session(cct.get(), "t1", "RGW11111111111111111",
+                                     "/p/", "R", "S");
+  EXPECT_TRUE(names(tenanted, "arn:aws:iam::RGW11111111111111111:role/p/R"));
+  EXPECT_TRUE(names(tenanted,
+      "arn:aws:sts::RGW11111111111111111:assumed-role/p/R/S"));
+  EXPECT_TRUE(names(tenanted,
+      "arn:aws:sts::RGW11111111111111111:assumed-role/R/S"));
+  EXPECT_FALSE(names(tenanted,
+      "arn:aws:sts::RGW11111111111111111:assumed-role/q/R/S"));
+  EXPECT_FALSE(names(tenanted, "arn:aws:iam::RGW11111111111111111:role/R"));
+  EXPECT_FALSE(names(tenanted, "arn:aws:iam::t1:role/p/R"));
+  EXPECT_FALSE(names(tenanted, "arn:aws:sts::t1:assumed-role/R/S"));
+  EXPECT_FALSE(names(tenanted, "arn:aws:sts::t1:assumed-role/p/R/S"));
+}
+
+TEST_F(PolicyTest, EvalRoleAndSessionPrincipalsOfTenantAndAccountRoles) {
+  struct Case {
+    std::string principal;
+    bool names_tenant_role;
+    bool names_account_role;
+  };
+  const Case cases[] = {
+    {"arn:aws:iam:::role/R", true, false},
+    {"arn:aws:sts:::assumed-role/R/S", true, false},
+    {"arn:aws:iam::RGW11111111111111111:role/R", false, true},
+    {"arn:aws:sts::RGW11111111111111111:assumed-role/R/S", false, true},
+  };
+  const auto in_tenant = role_session(cct.get(), "", "", "/", "R", "S");
+  const auto in_account = role_session(cct.get(), "", "RGW11111111111111111",
+                                       "/", "R", "S");
+  Environment e;
+  boost::optional<Principal> principal;
+  const ARN object(Partition::aws, Service::s3, "", "", "b/o");
+  for (const auto& c : cases) {
+    for (const auto effect : {Effect::Allow, Effect::Deny}) {
+      const std::string head =
+          std::string(R"({"Version": "2012-10-17", "Statement": [)") +
+          R"({"Effect": ")" + (effect == Effect::Allow ? "Allow" : "Deny") +
+          R"(", "Principal": {"AWS": ")" + c.principal + R"("}, )";
+      const std::string bucket_policy = head +
+          R"("Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}]})";
+      const std::string trust_policy = head + R"("Action": "sts:AssumeRole"}]})";
+      SCOPED_TRACE(head);
+      const auto p = Policy(cct.get(), nullptr, bucket_policy, true);
+      EXPECT_EQ(p.eval(e, in_tenant, s3GetObject, object, principal),
+                c.names_tenant_role ? effect : Effect::Pass);
+      EXPECT_EQ(p.eval(e, in_account, s3GetObject, object, principal),
+                c.names_account_role ? effect : Effect::Pass);
+      const auto t = Policy(cct.get(), nullptr, trust_policy, true);
+      EXPECT_EQ(t.eval(e, in_tenant, rgw::IAM::stsAssumeRole, boost::none,
+                       principal),
+                c.names_tenant_role ? effect : Effect::Pass);
+      EXPECT_EQ(t.eval(e, in_account, rgw::IAM::stsAssumeRole, boost::none,
+                       principal),
+                c.names_account_role ? effect : Effect::Pass);
+    }
+  }
+}
+
 TEST_F(PolicyTest, Parse5) {
   boost::optional<Policy> p;
 
