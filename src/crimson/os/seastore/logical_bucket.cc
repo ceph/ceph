@@ -149,9 +149,11 @@ public:
       maybe_remove(p);
     }
     auto old_count = pending_buckets_target;
-    if (demoted_size != 0 && !completed_buckets.empty()) {
-      auto demote_ratio = (double)(demoted_size + evicted_size + skipped_size) /
-	  (double)completed_buckets.size();
+    // Take as many buckets next time as a full cycle needs at this size. This
+    // is for both kinds: often there is nothing to demote for a long time.
+    const auto total_size = demoted_size + evicted_size + skipped_size;
+    if (total_size != 0 && !completed_buckets.empty()) {
+      auto demote_ratio = (double)total_size / (double)completed_buckets.size();
       assert(!std::isnan(demote_ratio));
       pending_buckets_target = (demote_size_per_cycle / demote_ratio) + 1;
     }

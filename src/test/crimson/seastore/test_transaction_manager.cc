@@ -3835,6 +3835,54 @@ TEST_P(tm_multi_tier_device_test_t, demote_and_split_extent)
   });
 }
 
+// Small objects that were never promoted are only evicted. The first cycle does
+// not know their size. The next ones take as many of them as fit in a cycle.
+TEST_P(tm_multi_tier_device_test_t, evict_many_small_objects)
+{
+  run_async([this] {
+    constexpr extent_len_t SIZE = 4 << 10;
+    constexpr unsigned NUM = 100;
+    const uint64_t cycle_size = crimson::common::get_conf<Option::size_t>(
+      "seastore_lbc_demote_size_per_cycle");
+    ASSERT_GT(cycle_size, SIZE * NUM);
+    auto get_addr = [](unsigned i) {
+      return get_laddr_hint(0).with_local_object_id(100 + i);
+    };
+    for (unsigned i = 0; i < NUM; ++i) {
+      auto t = create_transaction();
+      alloc_extent(t, get_addr(i), SIZE);
+      submit_transaction(std::move(t));
+    }
+
+    auto bucket = epm->get_logical_bucket();
+    auto count_cached = [&] {
+      unsigned count = 0;
+      for (unsigned i = 0; i < NUM; ++i) {
+	count += bucket->is_cached(get_addr(i).get_object_prefix());
+      }
+      return count;
+    };
+    EXPECT_EQ(count_cached(), NUM);
+    bucket->demote().get();
+    const auto left = count_cached();
+    EXPECT_LT(left, NUM);
+    // else this shows nothing
+    ASSERT_GT(left, NUM / 2);
+    bucket->demote().get();
+    EXPECT_EQ(count_cached(), 0U);
+
+    {
+      auto t = create_read_test_transaction();
+      for (unsigned i = 0; i < NUM; ++i) {
+	expect_cold(t, get_addr(i));
+      }
+    }
+    check();
+    replay();
+    check();
+  });
+}
+
 TEST_P(tm_multi_tier_device_test_t, test_update_mapping_during_commit)
 {
   test_update_mapping_during_commit();
