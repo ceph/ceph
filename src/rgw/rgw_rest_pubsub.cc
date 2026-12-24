@@ -466,6 +466,9 @@ class RGWPSListTopicsOp : public RGWOp {
 private:
   rgw_pubsub_topics result;
   std::string next_token;
+  // the ARN of each topic listed to a user of an account. only the topics left
+  // in 'result' are listed with their attributes
+  std::map<std::string, std::string> topic_arns;
 
 public:
   int verify_permission(optional_yield) override {
@@ -504,7 +507,21 @@ public:
     const auto f = s->formatter;
     f->open_object_section_in_ns("ListTopicsResponse", RGW_REST_SNS_XMLNS);
     f->open_object_section("ListTopicsResult");
-    encode_xml("Topics", result, f); 
+    if (topic_arns.empty()) {
+      encode_xml("Topics", result, f);
+    } else {
+      f->open_object_section("Topics");
+      for (const auto& [name, arn] : topic_arns) {
+        if (auto t = result.topics.find(name); t != result.topics.end()) {
+          encode_xml("member", t->second, f);
+        } else {
+          f->open_object_section("member");
+          encode_xml("TopicArn", arn, f);
+          f->close_section(); // member
+        }
+      }
+      f->close_section(); // Topics
+    }
     f->close_section(); // ListTopicsResult
     f->open_object_section("ResponseMetadata");
     encode_xml("RequestId", s->trans_id, f);
@@ -542,9 +559,13 @@ void RGWPSListTopicsOp::execute(optional_yield y) {
 
   ldpp_dout(this, 20) << "successfully got topics" << dendl;
 
-  // non-account users filter out topics they aren't permitted to see
+  // a user of an account lists every topic of the account, with the
+  // attributes of only those it may read. other users list only the topics
+  // they may read
   if (s->auth.identity->get_account()) {
-    return;
+    for (const auto& [name, topic] : result.topics) {
+      topic_arns.emplace(name, topic.arn);
+    }
   }
   for (auto it = result.topics.cbegin(); it != result.topics.cend();) {
     const auto arn = rgw::ARN::parse(it->second.arn);

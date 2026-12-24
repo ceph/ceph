@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          For users and role sessions of an account, `ListTopics` now returns
+          the attributes of a topic only where `sns:GetTopicAttributes` is
+          allowed on it. Any other topic is listed by its `TopicArn` alone.
