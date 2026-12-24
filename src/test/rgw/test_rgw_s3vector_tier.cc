@@ -385,6 +385,7 @@ TEST(S3VectorTierPruneCooldown, DisabledOrNeverPruned) {
   const int64_t now = 10000;
   // cooldown <= 0 → cooldown disabled → never on cooldown.
   EXPECT_FALSE(prune_on_cooldown(now, now - 1, 0));
+  EXPECT_FALSE(prune_on_cooldown(now, now - 1, -1));
   EXPECT_FALSE(prune_on_cooldown(now, now - 1, -5));
   // last_prune_epoch <= 0 → never pruned (or unknown) → not on cooldown.
   EXPECT_FALSE(prune_on_cooldown(now, 0, 3600));

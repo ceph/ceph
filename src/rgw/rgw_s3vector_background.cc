@@ -2,7 +2,6 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <atomic>
-#include <malloc.h>
 #include <compare>
 #include <deque>
 #include <memory>
@@ -1172,11 +1171,12 @@ private:
     // PRUNE cooldown (follow-ups §3): do not prune the same index more than once per cooldown
     // window. A PRUNE only reclaims versions older than the retention window, so a prune fired
     // right after a COMPACT reclaims nothing newer and merely re-scans the version history.
-    // cooldown 0 → track the retention window (default); both 0 → cooldown disabled.
-    const uint64_t cooldown_cfg =
-        cct->_conf.get_val<uint64_t>("rgw_s3vector_index_prune_cooldown_seconds");
+    // cooldown -1 → cooldown disabled; 0 → track the retention window (default); >0 → explicit.
+    const int64_t cooldown_cfg =
+        cct->_conf.get_val<int64_t>("rgw_s3vector_index_prune_cooldown_seconds");
     const int64_t cooldown_sec =
-        static_cast<int64_t>(cooldown_cfg > 0 ? cooldown_cfg : retention_sec);
+        cooldown_cfg < 0 ? 0 : (cooldown_cfg > 0 ? cooldown_cfg
+                                                 : static_cast<int64_t>(retention_sec));
     const int64_t now =
         ceph::coarse_real_clock::to_time_t(ceph::coarse_real_clock::now());
     if (tn && cooldown_sec > 0) {
@@ -2280,74 +2280,9 @@ private:
   // Main processing loop
   // ============================================================================
 
-  // Periodic memory attribution log (level 1, at most every 30 s): LanceDB session cache
-  // sizes per vector bucket next to glibc malloc statistics. Parsed by the workload tests.
-  void log_memory_stats() {
-    static std::atomic<int64_t> last_epoch{0};
-    const int64_t now_s = ceph::coarse_real_clock::to_time_t(ceph::coarse_real_clock::now());
-    int64_t prev = last_epoch.load(std::memory_order_relaxed);
-    if (now_s - prev < 30 || !last_epoch.compare_exchange_strong(prev, now_s)) {
-      return;
-    }
-    uint64_t idx_bytes = 0, meta_bytes = 0, idx_hits = 0, idx_miss = 0;
-    size_t nsessions = 0;
-    {
-      std::shared_lock l(sessions_mutex);
-      nsessions = sessions.size();
-      for (const auto& [name, session] : sessions) {
-        LanceDBSessionCacheStats is = {}, ms = {};
-        if (lancedb_session_index_cache_stats(session.get(), &is, nullptr) == LANCEDB_SUCCESS) {
-          idx_bytes += is.size_bytes;
-          idx_hits += is.hits;
-          idx_miss += is.misses;
-        }
-        if (lancedb_session_metadata_cache_stats(session.get(), &ms, nullptr) == LANCEDB_SUCCESS) {
-          meta_bytes += ms.size_bytes;
-        }
-      }
-    }
-    uint64_t rss_kb = 0;
-    if (FILE* f = fopen("/proc/self/statm", "r")) {
-      unsigned long size = 0, res = 0;
-      if (fscanf(f, "%lu %lu", &size, &res) == 2) {
-        rss_kb = res * (static_cast<unsigned long>(sysconf(_SC_PAGESIZE)) / 1024);
-      }
-      fclose(f);
-    }
-    uint64_t m_inuse = 0, m_free = 0, m_arena = 0, m_mmap = 0;
-#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
-    const struct mallinfo2 mi = mallinfo2();
-    m_inuse = mi.uordblks;
-    m_free = mi.fordblks;
-    m_arena = mi.arena;
-    m_mmap = mi.hblkhd;
-#endif
-    uint64_t trimmed = 0, trim_ms = 0;
-    if (cct->_conf.get_val<bool>("rgw_s3vector_malloc_trim")) {
-      const auto trim_start = std::chrono::steady_clock::now();
-      malloc_trim(0);
-      trim_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - trim_start).count();
-      if (FILE* f = fopen("/proc/self/statm", "r")) {
-        unsigned long size = 0, res = 0;
-        if (fscanf(f, "%lu %lu", &size, &res) == 2) {
-          const uint64_t after_kb = res * (static_cast<unsigned long>(sysconf(_SC_PAGESIZE)) / 1024);
-          trimmed = rss_kb > after_kb ? rss_kb - after_kb : 0;
-        }
-        fclose(f);
-      }
-    }
-    ldpp_dout(this, 1) << "INFO: s3vectors memstats: trimmed_kb=" << trimmed << " trim_ms=" << trim_ms << " sessions=" << nsessions
-        << " index_cache_bytes=" << idx_bytes << " metadata_cache_bytes=" << meta_bytes
-        << " index_cache_hits=" << idx_hits << " index_cache_misses=" << idx_miss
-        << " rss_kb=" << rss_kb << " malloc_inuse=" << m_inuse << " malloc_free=" << m_free
-        << " malloc_arena=" << m_arena << " malloc_mmap=" << m_mmap << dendl;
-  }
-
   void process_tables(boost::asio::yield_context yield) {
     ldpp_dout(this, 5) << "INFO: start processing tables" << dendl;
     while (!shutdown) {
-      log_memory_stats();
       const int max_concurrent = cct->_conf.get_val<int64_t>("rgw_s3vector_max_concurrent_rebuilds");
       const auto cooldown = std::chrono::seconds(
           cct->_conf.get_val<uint64_t>("rgw_s3vector_index_rebuild_cooldown"));
