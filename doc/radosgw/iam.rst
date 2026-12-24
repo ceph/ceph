@@ -168,7 +168,16 @@ Managed Policies
 ----------------
 
 The following managed policies are available for use with ``AttachGroupPolicy``,
-``AttachRolePolicy`` and ``AttachUserPolicy``:
+``AttachRolePolicy`` and ``AttachUserPolicy``. Managed policies are supported
+only for the users, groups and roles of an account: these APIs, and
+``ListAttached*Policies`` and ``Detach*Policy``, refuse a caller that does not
+belong to an account with ``MethodNotAllowed``. A user outside an account uses
+inline policies (``PutUserPolicy``) instead. RGW ignores a managed policy that
+is stored on a user outside an account, and logs ``WARNING: ignoring N managed
+policies of non-account user <user>`` on each request of that user.
+``radosgw-admin user policy list attached --uid=<user>`` lists the managed
+policies of a user, and ``radosgw-admin user policy detach --uid=<user>
+--policy-arn=<arn>`` removes one.
 
 IAMFullAccess
 	:Arn: ``arn:aws:iam::aws:policy/IAMFullAccess``

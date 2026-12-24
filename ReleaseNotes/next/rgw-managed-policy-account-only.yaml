@@ -1,0 +1,22 @@
+release-notes:
+  section:
+    upgrade:
+      notes:
+        - |
+          Before upgrading RGW, assign an inline policy (`PutUserPolicy`) to
+          each user outside an account that relies on a managed policy:
+          after the upgrade such a user's managed policies grant nothing.
+          An inline policy covers only the user's own tenant: access to a
+          bucket of another tenant or of an account needs a bucket policy.
+          `radosgw-admin user policy list attached --uid=<user>` lists a
+          user's managed policies (run it for each user of
+          `radosgw-admin user list`), and `radosgw-admin user policy detach
+          --uid=<user> --policy-arn=<arn>` removes one.
+    rgw:
+      notes:
+        - |
+          `AttachUserPolicy` now refuses a caller that does not belong to an
+          account with `405 MethodNotAllowed`, as `DetachUserPolicy` and
+          `ListAttachedUserPolicies` already did. An administrator outside an
+          account can no longer attach a policy to an account user with it:
+          use `radosgw-admin user policy attach`.
