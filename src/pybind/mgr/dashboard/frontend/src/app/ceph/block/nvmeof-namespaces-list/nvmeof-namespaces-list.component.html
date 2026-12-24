@@ -35,3 +35,36 @@
 </div>
 
 <router-outlet name="modal"></router-outlet>
+<ng-template
+  #poolNameTpl
+  let-value="data.value"
+>
+  @if (value && canReadPools) {
+    <a
+      cdsLink
+      [routerLink]="[poolViewUrl, value | encodeUri]"
+      (click)="$event.stopPropagation()"
+    >
+      {{ value }}
+    </a>
+  } @else {
+    <span>{{ value || '-' }}</span>
+  }
+</ng-template>
+<ng-template
+  #imageNameTpl
+  let-value="data.value"
+  let-row="data.row"
+>
+  @if (value && row?.rbd_pool_name && canReadImages) {
+    <a
+      cdsLink
+      [routerLink]="[imageViewUrl, getImageUri(row), 'overview']"
+      (click)="$event.stopPropagation()"
+    >
+      {{ value }}
+    </a>
+  } @else {
+    <span>{{ value || '-' }}</span>
+  }
+</ng-template>
