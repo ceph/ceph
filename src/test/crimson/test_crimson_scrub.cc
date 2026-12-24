@@ -2239,6 +2239,258 @@ TEST(ScrubRepairPlan, PrimaryWithNoObjectInfo) {
   objs.expect_repair(1, {2});
 }
 
+/// the ways in which one copy may differ from all others
+enum class odd_one_t {
+  older_version,
+  newer_version,
+  object_info,
+  size,            ///< both the size on disk and the one in the object-info
+  snapset,
+  data_digest,
+  omap_digest,
+  user_attr,
+  extra_user_attr
+};
+
+void make_odd(so_builder_t &copy, odd_one_t what)
+{
+  switch (what) {
+  case odd_one_t::older_version:
+    ReplicatedCopies::set_version(copy, 99);
+    break;
+  case odd_one_t::newer_version:
+    ReplicatedCopies::set_version(copy, 101);
+    break;
+  case odd_one_t::object_info:
+    copy.mut_oi([](auto oi) {
+      oi->truncate_seq++;
+      return oi;
+    });
+    break;
+  case odd_one_t::size:
+    copy.set_size(copy.size + 1);
+    break;
+  case odd_one_t::snapset:
+    copy.mut_ss([](auto ss) {
+      ss->seq = ss->seq + 1;
+      return ss;
+    });
+    break;
+  case odd_one_t::data_digest:
+    // the recorded digest is modified, too: the copy is self-consistent
+    copy.digest++;
+    copy.mut_oi([&copy](auto oi) {
+      oi->set_data_digest(copy.digest);
+      return oi;
+    });
+    break;
+  case odd_one_t::omap_digest:
+    // not self-consistent
+    copy.omap_digest++;
+    break;
+  case odd_one_t::user_attr:
+    ReplicatedCopies::set_user_attr(copy, "modified");
+    break;
+  case odd_one_t::extra_user_attr:
+    copy.add_attr("_another_attr", 4);
+    break;
+  }
+}
+
+/**
+ * One copy differs from the other two. That copy is the one to be repaired,
+ * whatever the difference, and even if it is the one held by the Primary.
+ */
+class TestScrubVote :
+  public testing::TestWithParam<std::tuple<odd_one_t, int>> {
+};
+
+TEST_P(TestScrubVote, OddCopyIsOutvoted) {
+  const auto [what, odd_osd] = GetParam();
+  ReplicatedCopies objs{3};
+  make_odd(objs.on(odd_osd), what);
+  objs.expect_repair(odd_osd == 0 ? 1 : 0, {odd_osd});
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  OddOneOut,
+  TestScrubVote,
+  ::testing::Combine(
+    ::testing::Values(
+      odd_one_t::older_version, odd_one_t::newer_version,
+      odd_one_t::object_info, odd_one_t::size, odd_one_t::snapset,
+      odd_one_t::data_digest, odd_one_t::omap_digest,
+      odd_one_t::user_attr, odd_one_t::extra_user_attr),
+    ::testing::Values(0, 1, 2)));
+
+/// Two copies that differ: there is no majority. The newest version wins. For
+/// all other attributes, it is the Primary's copy.
+TEST(ScrubVoteTwoCopies, NewestVersionWins) {
+  for (const int newer : {0, 1}) {
+    ReplicatedCopies objs{2};
+    make_odd(objs.on(newer), odd_one_t::newer_version);
+    objs.expect_repair(newer, {1 - newer});
+  }
+}
+
+TEST(ScrubVoteTwoCopies, PrimaryWins) {
+  for (const auto what : {odd_one_t::object_info, odd_one_t::snapset,
+                          odd_one_t::data_digest, odd_one_t::user_attr}) {
+    for (const int odd : {0, 1}) {
+      ReplicatedCopies objs{2};
+      make_odd(objs.on(odd), what);
+      objs.expect_repair(0, {1});
+    }
+  }
+}
+
+/// a self-consistent copy is preferred over the Primary's damaged one
+TEST(ScrubVoteTwoCopies, DamagedPrimaryLoses) {
+  ReplicatedCopies objs{2};
+  make_odd(objs.on(0), odd_one_t::omap_digest);
+  objs.expect_repair(1, {0});
+}
+
+TEST(ScrubVoteTies, ThreeWayTieOnAttr) {
+  ReplicatedCopies objs{3};
+  objs.for_each([&](auto &copy, int osd) {
+    objs.set_user_attr(copy, fmt::format("osd-{}", osd));
+  });
+  objs.expect_repair(0, {1, 2});
+}
+
+TEST(ScrubVoteTies, ThreeWayTieOnVersion) {
+  ReplicatedCopies objs{3};
+  objs.for_each([&](auto &copy, int osd) {
+    // osd 1 holds the newest version
+    objs.set_version(copy, osd == 1 ? 105 : 100 + osd);
+  });
+  objs.expect_repair(1, {0, 2});
+}
+
+TEST(ScrubVoteTies, TwoAgainstTwo) {
+  // the value held by the Primary wins
+  ReplicatedCopies objs{4};
+  for (const int osd : {1, 2}) {
+    objs.set_user_attr(objs.on(osd), "modified");
+  }
+  objs.expect_repair(0, {1, 2});
+}
+
+TEST(ScrubVoteTies, PrimaryIsNotOneOfTheTied) {
+  // 1:2:2 - the first of the two leading values is selected
+  ReplicatedCopies objs{5};
+  objs.for_each([&](auto &copy, int osd) {
+    objs.set_user_attr(copy, fmt::format("value-{}", (osd + 1) / 2));
+  });
+  objs.expect_repair(1, {0, 3, 4});
+}
+
+/// the attributes are examined by order of importance: a copy that was
+/// dropped because of its version has no say regarding the user attributes
+TEST(ScrubVote, DroppedCopiesDoNotVote) {
+  ReplicatedCopies objs{5};
+  // (version, attr): the Primary has the correct version, and is one of
+  // three with that version. Two of the three agree on the attribute.
+  objs.set_version(objs.on(3), 99);
+  objs.set_version(objs.on(4), 98);
+  objs.set_user_attr(objs.on(0), "odd");
+  objs.set_user_attr(objs.on(3), "odd");
+  objs.set_user_attr(objs.on(4), "odd");
+  objs.expect_repair(1, {0, 3, 4});
+}
+
+/// a damaged copy is not considered if there is a clean one, even if the
+/// damaged copies are identical to each other
+TEST(ScrubVote, CleanCopyBeatsDamagedMajority) {
+  for (const int clean : {0, 1, 2}) {
+    ReplicatedCopies objs{3};
+    objs.for_each([&](auto &copy, int osd) {
+      copy.size += (osd == clean) ? 0 : 1;
+    });
+    std::set<int> damaged{0, 1, 2};
+    damaged.erase(clean);
+    objs.expect_repair(clean, damaged);
+  }
+}
+
+/// with no clean copy, the least damaged one is reported as the selected one,
+/// but is never used as a source for repair
+TEST(ScrubVote, LeastDamagedIsOnlyReported) {
+  for (const int least_damaged : {0, 1, 2}) {
+    ReplicatedCopies objs{3};
+    objs.for_each([&](auto &copy, int osd) {
+      copy.size += 1;
+      if (osd != least_damaged) {
+        copy.omap_digest++;
+      }
+    });
+    objs.is_repair = true;
+    const auto res = objs.scrub();
+    ASSERT_EQ(res.object_errors.size(), 1u);
+    EXPECT_EQ(objs.selected_osd(res), least_damaged);
+    EXPECT_TRUE(res.to_repair.empty());
+    EXPECT_TRUE(res.missing_digest.empty());
+  }
+}
+
+TEST(ScrubVote, NoReadableCopy) {
+  ReplicatedCopies objs{3};
+  objs.on(0).read_error = true;
+  objs.on(1).stat_error = true;
+  objs.on(2).set_attr_len(OI_ATTR, 10);
+  const auto res = objs.scrub();
+  ASSERT_EQ(res.object_errors.size(), 1u);
+  EXPECT_EQ(objs.selected_osd(res), -1);
+  EXPECT_TRUE(res.to_repair.empty());
+}
+
+/// "omap_header" is not a user attribute: it takes no part in the vote, and is
+/// not compared
+TEST(ScrubVote, OmapHeaderAttrIsIgnored) {
+  ReplicatedCopies objs{3};
+  for (const int osd : {1, 2}) {
+    objs.on(osd).attrs_raw["omap_header"] = "header";
+  }
+  EXPECT_TRUE(objs.scrub().object_errors.empty());
+
+  objs.set_user_attr(objs.on(2), "modified");
+  objs.expect_repair(0, {2});
+}
+
+/**
+ * All copies agree on the data, but the recorded digest is wrong. A repair
+ * fixes the recorded digest - by rewriting the Primary's object-info on all
+ * shards. That must not happen if the Primary's copy was not the one selected.
+ */
+TEST(ScrubVote, StaleRecordedDigest) {
+  ReplicatedCopies objs{3};
+  objs.is_repair = true;
+  objs.for_each([&](auto &copy, int) { objs.set_stale_recorded_digest(copy); });
+  {
+    const auto res = objs.scrub();
+    ASSERT_EQ(res.missing_digest.size(), 1u);
+    EXPECT_EQ(res.missing_digest.front().data_digest,
+              ReplicatedCopies::DATA_DIGEST);
+    EXPECT_EQ(res.repair_messages.size(), 1u);
+  }
+  objs.expect_repair(0, {1, 2});
+
+  make_odd(objs.on(0), odd_one_t::object_info);
+  {
+    const auto res = objs.scrub();
+    EXPECT_TRUE(res.missing_digest.empty());
+    EXPECT_TRUE(res.repair_messages.empty());
+  }
+  objs.expect_repair(1, {0, 2});
+
+  // nothing is fixed if this is not a repair
+  objs.is_repair = false;
+  const auto res = objs.scrub();
+  EXPECT_TRUE(res.missing_digest.empty());
+  EXPECT_TRUE(res.to_repair.empty());
+}
+
 // Stub definitions for scrub_machine.cc / scrub_reservations.cc symbols that
 // the boost statechart template graph pulls in via the test TU, but are never
 // actually called in these unit tests (which never enter Scrubbing or replica
