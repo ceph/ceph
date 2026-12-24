@@ -30,6 +30,19 @@ options:
   services:
   - mds_client
   with_legacy: true
+- name: client_create_skip_lookup
+  type: bool
+  level: advanced
+  desc: Send an open with O_CREAT to the MDS without looking the name up first
+  long_desc: When the client has neither a dentry lease nor the directory's
+    shared caps that tell whether the name exists, an open with O_CREAT sends
+    the create request straight away instead of a lookup followed by the
+    create; the MDS opens the file if it exists.  If the file was not created,
+    the client looks the name up and opens it as before.  Set to false to
+    always look the name up first.
+  default: true
+  services:
+  - mds_client
 - name: client_mount_timeout
   type: secs
   level: advanced

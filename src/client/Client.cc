@@ -8138,6 +8138,28 @@ bool Client::_dentry_valid(const Dentry *dn)
   return false;
 }
 
+/*
+ * Whether only a LOOKUP sent to the MDS could tell if dname exists in dir:
+ * there is no inode cached for it, and neither a dentry lease nor the
+ * directory's Fs cap says that it is absent.
+ */
+bool Client::_lookup_needs_mds(Inode *dir, Dentry *dn, const std::string& dname)
+{
+  if (dname == "." || dname == ".." || dname == cct->_conf->client_snapdir ||
+      dname.size() > NAME_MAX)
+    return false;
+  if (dir->snapid != CEPH_NOSNAP || dir->is_fscrypt_enabled())
+    return false;
+  if (!dn || dn->inode || dn->is_renaming)
+    return false;
+  if (_dentry_valid(dn))
+    return false;
+  if (dir->caps_issued_mask(CEPH_CAP_FILE_SHARED, true) &&
+      (dn->cap_shared_gen == dir->shared_gen || (dir->flags & I_COMPLETE)))
+    return false;
+  return true;
+}
+
 int Client::_lookup(const InodeRef& dir, const std::string& name, std::string& alternate_name, int mask, InodeRef *target, const UserPerm& perms, bool is_rename)
 {
   int r = 0;
@@ -8350,6 +8372,7 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
   dname = "";
   alternate_name = "";
   target = InodeRef();
+  result->last_uncached = false;
   int symlinks = 0;
   unsigned i = 0;
 
@@ -8399,6 +8422,16 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath,
     /* Get extra requested caps on the last component */
     if (i == (path.depth() - 1)) {
       caps |= extra_options.mask;
+    }
+
+    if (i == (path.depth() - 1) && extra_options.skip_uncached_last &&
+        !extra_options.require_target &&
+        _lookup_needs_mds(diri.get(), dn.get(), dname)) {
+      ldout(cct, 20) << " leaving " << binstrprint(dname) << " unresolved" << dendl;
+      result->last_uncached = true;
+      target = InodeRef();
+      rc = 0;
+      goto out;
     }
 
     int r = _lookup(diri, dname, alternate_name, caps, &next, perms, extra_options.is_rename);
@@ -11130,11 +11163,56 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
 
   walk_dentry_result wdr;
   bool require_target = !(flags & O_CREAT);
-  r = path_walk(dirinode, path, &wdr, perms, {.followsym = followsym, .mask = (unsigned)mask, .require_target = require_target});
+  /* With O_CREAT and a name nobody here knows about, send the create
+   * without looking the name up first: the MDS opens the file if it
+   * exists.  The O_TRUNC is left out of that request; a new file or an
+   * existing regular file is used as it is, and anything else is looked
+   * up and opened again the usual way. */
+  bool skip_lookup = (flags & O_CREAT) &&
+    cct->_conf.get_val<bool>("client_create_skip_lookup");
+retry:
+  r = path_walk(dirinode, path, &wdr, perms,
+		{.followsym = followsym, .mask = (unsigned)mask,
+		 .require_target = require_target,
+		 .skip_uncached_last = skip_lookup});
   if (r < 0)
     return r;
 
   auto& in = wdr.target;
+
+  if (!in && wdr.last_uncached) {
+    skip_lookup = false;
+    if (should_check_perms() && may_create(wdr.diri, perms) < 0)
+      goto retry;
+    r = _create(wdr, flags & ~O_TRUNC, mode, &in, &fh, stripe_unit,
+                stripe_count, object_size, data_pool, &created, perms,
+                alternate_name.empty() ? wdr.alternate_name : alternate_name,
+                fscrypt_options);
+    /* An existing regular file opened without O_TRUNC is what an open
+     * after a lookup would have given; check the permissions on it.
+     * Anything else is looked up and opened again the usual way. */
+    if (r == 0 && !created && in->is_file() && !(flags & O_TRUNC)) {
+      if (should_check_perms()) {
+        r = may_open(in, flags, perms);
+        if (r < 0) {
+          _release_fh(fh);
+          return r;
+        }
+      }
+    } else if (r < 0 || !created) {
+      ldout(cct, 10) << __func__ << " create without lookup: r=" << r
+		     << " created=" << created << ", looking up "
+		     << wdr << dendl;
+      if (fh) {
+        _release_fh(fh);
+        fh = NULL;
+      }
+      in.reset();
+      created = false;
+      goto retry;
+    }
+    goto opened;
+  }
 
   if (in && (flags & O_CREAT) && (flags & O_EXCL))
     return -EEXIST;
@@ -11173,6 +11251,7 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
 
   if (!fh)
     r = _open(in, flags, mode, &fh, perms);
+ opened:
   if (r >= 0) {
     // allocate a integer file descriptor
     ceph_assert(fh);
