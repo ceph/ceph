@@ -411,7 +411,7 @@ public:
   }
 
   uint64_t get_accounted_size(uint64_t default_size) override {
-    if (decomp)
+    if (decomp || remote_source)
       return orig_size;
     return default_size;
   }

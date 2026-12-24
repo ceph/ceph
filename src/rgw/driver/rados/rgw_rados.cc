@@ -15,6 +15,7 @@
 #include <boost/format.hpp>
 #include <boost/optional.hpp>
 #include <boost/utility/in_place_factory.hpp>
+#include <boost/context/protected_fixedsize_stack.hpp>
 
 #include "common/ceph_json.h"
 
@@ -4061,7 +4062,7 @@ public:
   }
 
   int handle_data(bufferlist& bl, bool *pause) override {
-    if (progress_cb) {
+    if (progress_cb && !need_to_process_attrs) {
       progress_cb(data_len, progress_data);
     }
     if (extra_data_left) {
@@ -4850,7 +4851,8 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                std::optional<rgw_zone_set_entry> source_trace_entry,
                rgw_zone_set *zones_trace,
                std::optional<uint64_t>* bytes_transferred,
-               bool keep_tags)
+               bool keep_tags,
+               rgw::sal::DataProcessorFactory *dp_factory)
 {
   /* source is in a different zonegroup, copy from there */
 
@@ -4950,7 +4952,6 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
   std::string src_salt;
   uint64_t reencrypt_size = 0;
   rgw::sal::Attrs reencrypt_attrs;
-  rgw::sal::DataProcessorFactory *dp_factory = nullptr;
   std::optional<RGWSyncReencryptDPF> sync_dpf;
   std::optional<RGWPutObj_GetFilter> reencrypt;
 
@@ -4982,9 +4983,9 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                       }
 
                       if (const auto mode = get_str_attribute(obj_attrs, RGW_ATTR_CRYPT_MODE);
-                          !reencrypt && source_trace_entry && new_identity && is_aead_mode(mode)) {
-                        // sync doesn't have the key of sse-c objects
-                        if (mode != "SSE-C-AES256-GCM") {
+                          !reencrypt && new_identity && is_aead_mode(mode)) {
+                        // only CopyObject has the key of sse-c objects
+                        if (dp_factory || mode != "SSE-C-AES256-GCM") {
                           reencrypt_attrs = std::move(obj_attrs);
                           return -EBUSY;
                         }
@@ -5056,7 +5057,9 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
     if (!reencrypt_attrs.empty() && !reencrypt) {
       reencrypt_size = src_size = cb.get_obj_size();
       src_salt = get_str_attribute(reencrypt_attrs, RGW_ATTR_CRYPT_SALT);
-      dp_factory = &sync_dpf.emplace(cct, reencrypt_size, src_obj, dest_obj);
+      if (!dp_factory) {
+        dp_factory = &sync_dpf.emplace(cct, reencrypt_size, src_obj, dest_obj);
+      }
       dp_factory->set_remote_source(reencrypt_attrs, reencrypt_size);
       ret = dp_factory->set_writer(&processor, reencrypt_attrs, rctx.dpp, rctx.y);
       if (ret < 0) {
@@ -5219,6 +5222,7 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
     std::erase_if(reencrypt_attrs, std::not_fn(describes_data));
     attrs.merge(reencrypt_attrs);
     dp_factory->finalize_attrs(attrs);
+    accounted_size = dp_factory->get_accounted_size(accounted_size);
   }
 
   if (!keep_tags) {
@@ -5466,7 +5470,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     auto& progress_tracker = op->get_progress_tracker();
 
     int ret = 0;
-    boost::asio::spawn(driver->get_io_context(),
+    // encryption needs as much stack as in the frontend
+    boost::asio::spawn(driver->get_io_context(), std::allocator_arg,
+      boost::context::protected_fixedsize_stack{1024*1024},
       [&](boost::asio::yield_context yield) {
         const req_context rctx{dpp, yield, nullptr};
         const rgw_owner remote_user_owner(remote_user);
@@ -5477,7 +5483,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                    if_match, if_nomatch, dest_if_match, dest_if_nomatch,
                    attrs_mod, copy_if_newer, attrs, category,
                    olh_epoch, delete_at, ptag, petag, progress_cb, progress_data, rctx,
-                   nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt);
+                   nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt,
+                   nullptr /* zones_trace */, nullptr /* bytes_transferred */,
+                   true /* keep_tags */, source_zone.empty() ? dp_factory : nullptr);
 
         progress_tracker.done = true;
         progress_tracker.cv.notify_one();
