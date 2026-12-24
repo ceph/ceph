@@ -46,6 +46,9 @@ export interface NFSClusterOption {
 export interface NFSShare {
   cluster_id?: string;
   export_id?: number;
+  path?: string;
+  pseudo?: string | null;
+  fsal?: NfsFsal;
 }
 
 export interface NfsClient {

@@ -177,7 +177,9 @@ export class NfsFormComponent extends CdForm implements OnInit {
             clusters$,
             fsals$,
             this.nfsService.get(this.cluster_id, this.export_id),
-            this.nfsService.getClusterBandwidthOpsConfig(this.cluster_id)
+            this.nfsService
+              .getClusterBandwidthOpsConfig(this.cluster_id)
+              .pipe(catchError(() => of(null)))
           );
         }
       );
@@ -733,7 +735,8 @@ export class NfsFormComponent extends CdForm implements OnInit {
         } else {
           this.applyRateLimitsAfterExport(clusterId, pseudoPath, bandwidth, iops);
         }
-      }
+      },
+      error: () => this.handleSubmitError()
     });
   }
 
