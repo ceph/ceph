@@ -925,13 +925,14 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     //    backend copies the xattrs of the clone obc to the attr_cache of
     //    the head.
     rollback_to = resolved_obc;
-    //    Copy clone obc.os.oi to os.oi
+    //    Copy clone obc.os.oi to os.oi. Note that this modifies the size.
+    const uint64_t old_size = os.oi.size;
     os.oi.clear_flag(object_info_t::FLAG_WHITEOUT);
     os.oi.copy_user_bits(resolved_obc->obs.oi);
-    delta_stats.num_bytes -= os.oi.size;
+    delta_stats.num_bytes -= old_size;
     delta_stats.num_bytes += resolved_obc->obs.oi.size;
     osd_op_params.clean_regions.mark_data_region_dirty(0,
-      std::max(os.oi.size, resolved_obc->obs.oi.size));
+      std::max(old_size, resolved_obc->obs.oi.size));
     osd_op_params.clean_regions.mark_omap_dirty();
 
     // 3) Calculate clone_overlaps by following overlaps
@@ -944,9 +945,9 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
       overlaps.intersection_of(i.second);
     }
 
-    if (os.oi.size > 0) {
+    if (old_size > 0) {
       interval_set<uint64_t> modified;
-      modified.insert(0, os.oi.size);
+      modified.insert(0, old_size);
       overlaps.intersection_of(modified);
       modified.subtract(overlaps);
       osd_op_params.modified_ranges.union_of(modified);
