@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, ElementRef, HostListener, ViewChild } from '@angular/core';
 import { Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -67,6 +67,26 @@ export class SilenceFormComponent {
 
   datetimeFormat = 'YYYY-MM-DD HH:mm';
   isNavigate = true;
+  equalsTooltip = $localize`Equals`;
+  startPopoverOpen = false;
+  endPopoverOpen = false;
+
+  @ViewChild('startPopover') startPopoverRef: ElementRef<HTMLElement>;
+  @ViewChild('endPopover') endPopoverRef: ElementRef<HTMLElement>;
+
+  @HostListener('document:click', ['$event'])
+  onDocumentClick(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('.flatpickr-calendar')) {
+      return;
+    }
+    if (this.startPopoverOpen && !this.startPopoverRef?.nativeElement.contains(target)) {
+      this.startPopoverOpen = false;
+    }
+    if (this.endPopoverOpen && !this.endPopoverRef?.nativeElement.contains(target)) {
+      this.endPopoverOpen = false;
+    }
+  }
 
   constructor(
     private router: Router,
