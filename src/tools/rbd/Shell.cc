@@ -269,27 +269,31 @@ int Shell::execute(int argc, const char **argv) {
 
 void Shell::get_command_spec(const std::vector<std::string> &arguments,
                              std::vector<std::string> *command_spec) {
+  auto is_switch = [](const std::string &arg) -> bool {
+    if (arg[1] != '-') {
+      // short option: -x
+      return get_switch_arguments().count(arg.substr(1, 1)) != 0;
+    }
+    // long option: --foo
+    auto name = arg.substr(2);
+    return get_switch_arguments().count(name) != 0 ||
+           at::SWITCH_ARGUMENTS.count(name) != 0;
+  };
+
   for (size_t i = 0; i < arguments.size(); ++i) {
-    std::string arg(arguments[i]);
+    const auto &arg = arguments[i];
     if (arg == "-h" || arg == "--help") {
       *command_spec = {HELP_SPEC};
       return;
     } else if (arg == "--") {
       // all arguments after a double-dash are positional
-      if (i + 1 < arguments.size()) {
-        command_spec->insert(command_spec->end(),
-                             arguments.data() + i + 1,
-                             arguments.data() + arguments.size());
-      }
+      command_spec->insert(command_spec->end(),
+                           arguments.begin() + i + 1,
+                           arguments.end());
       return;
     } else if (arg[0] == '-') {
       // if the option is not a switch, skip its value
-      if (arg.size() >= 2 &&
-          (arg[1] == '-' ||
-	   get_switch_arguments().count(arg.substr(1, 1)) == 0) &&
-          (arg[1] != '-' ||
-	   get_switch_arguments().count(arg.substr(2, std::string::npos)) == 0) &&
-          at::SWITCH_ARGUMENTS.count(arg.substr(2, std::string::npos)) == 0 &&
+      if (arg.size() >= 2 && !is_switch(arg) &&
           arg.find('=') == std::string::npos) {
         ++i;
       }
