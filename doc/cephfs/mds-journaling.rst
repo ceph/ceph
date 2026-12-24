@@ -184,3 +184,24 @@ proportion; with slower devices, such as HDDs, it should be lower. When the
 metadata pool is on OSDs of its own, the journal does not compete with the
 backtrace writes and the limit can be higher. The option can be changed at
 runtime.
+
+Journal Flushes
+---------------
+
+The MDS answers most requests that change metadata as soon as the change is
+made in its cache, with an *unsafe* reply, and journals the change in the
+background. Some requests get no such early reply: the client waits until the
+journal entry of the request is safe. Each of these requests flushes the
+journal as soon as its entry is submitted, which is one journal write per
+request when several clients send them at the same time.
+
+Journal flushes are queued behind the events that the MDS has not written yet.
+When the journal submit thread reaches a flush and another one is already queued
+behind it, it skips the first: the later flush writes the same events and more,
+in one journal write. No timer is involved, and a flush that has no other flush
+queued behind it is never delayed.
+
+.. confval:: mds_log_flush_merge_max_events
+
+The ``flush_merged`` counter in the ``mds_log`` section of the MDS performance
+counters shows how many flushes were skipped this way.
