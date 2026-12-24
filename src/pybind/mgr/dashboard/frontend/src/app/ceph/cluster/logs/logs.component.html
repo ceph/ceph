@@ -229,21 +229,20 @@
             i18n
             >Date:</label
           >
-          <div class="input-group">
-            <input
-              class="form-control"
+          <div class="d-flex align-items-start">
+            <cds-date-picker
+              class="flex-grow-1"
               id="logs-date"
+              i18n-placeholder
               placeholder="YYYY-MM-DD"
-              ngbDatepicker
-              [maxDate]="maxDate"
-              #d="ngbDatepicker"
-              (click)="d.open()"
-              [(ngModel)]="selectedDate"
-              (ngModelChange)="filterLogs()"
-            />
+              dateFormat="Y-m-d"
+              [value]="filterDate"
+              (valueChange)="onFilterDateChange($event)"
+              [flatpickrOptions]="filterDateFlatpickrOptions"
+            ></cds-date-picker>
             <button
               type="button"
-              class="btn btn-light"
+              class="btn btn-light ms-1"
               (click)="clearDate()"
               title="Clear"
             >

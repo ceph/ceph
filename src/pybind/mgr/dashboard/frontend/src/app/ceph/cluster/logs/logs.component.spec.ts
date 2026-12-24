@@ -2,7 +2,8 @@ import { HttpClientTestingModule } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { FormsModule } from '@angular/forms';
 
-import { NgbDatepickerModule, NgbNavModule, NgbTimepickerModule } from '@ng-bootstrap/ng-bootstrap';
+import { DatePickerModule } from 'carbon-components-angular';
+import { NgbNavModule, NgbTimepickerModule } from '@ng-bootstrap/ng-bootstrap';
 
 import { of } from 'rxjs';
 
@@ -23,7 +24,7 @@ describe('LogsComponent', () => {
       NgbNavModule,
       SharedModule,
       FormsModule,
-      NgbDatepickerModule,
+      DatePickerModule,
       NgbTimepickerModule
     ],
     declarations: [LogsComponent]
@@ -51,13 +52,18 @@ describe('LogsComponent', () => {
       expect(filters.eTime).toBe(1439);
     });
     it('change date', () => {
-      component.selectedDate = { year: 2019, month: 1, day: 1 };
+      component.filterDate = ['2019-01-01'];
       component.startTime = { hour: 1, minute: 10 };
       component.endTime = { hour: 12, minute: 10 };
       const filters = component.abstractFilters();
       expect(filters.yearMonthDay).toBe('2019-01-01');
       expect(filters.sTime).toBe(70);
       expect(filters.eTime).toBe(730);
+    });
+    it('ignores invalid date text', () => {
+      component.filterDate = ['not-a-date'];
+      const filters = component.abstractFilters();
+      expect(filters.yearMonthDay).toBe('');
     });
   });
 
@@ -92,7 +98,7 @@ describe('LogsComponent', () => {
       audit_log: []
     };
     const resetFilter = () => {
-      component.selectedDate = null;
+      component.filterDate = [];
       component.priority = 'All';
       component.search = '';
       component.startTime = { hour: 0, minute: 0 };
@@ -117,7 +123,7 @@ describe('LogsComponent', () => {
 
     it('filter by date', () => {
       resetFilter();
-      component.selectedDate = { year: 2019, month: 1, day: 21 };
+      component.filterDate = ['2019-01-21'];
       component.filterLogs();
       expect(component.clog.length).toBe(1);
       expect(component.clog[0].name).toBe('date');

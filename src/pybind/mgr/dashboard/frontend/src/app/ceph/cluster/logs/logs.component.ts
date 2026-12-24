@@ -1,7 +1,8 @@
 import { DatePipe } from '@angular/common';
 import { Component, Input, NgZone, OnDestroy, OnInit, ViewEncapsulation } from '@angular/core';
 
-import { NgbDateStruct } from '@ng-bootstrap/ng-bootstrap';
+import { Options } from 'flatpickr/dist/types/options';
+import moment from 'moment';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 
@@ -53,14 +54,10 @@ export class LogsComponent implements OnInit, OnDestroy {
   ];
   priority = 'All';
   search = '';
-  selectedDate: NgbDateStruct;
+  filterDate: (Date | string)[] = [];
+  filterDateFlatpickrOptions: Partial<Options> = { maxDate: 'today' };
   startTime = { hour: 0, minute: 0 };
   endTime = { hour: 23, minute: 59 };
-  maxDate = {
-    year: new Date().getFullYear(),
-    month: new Date().getMonth() + 1,
-    day: new Date().getDate()
-  };
 
   constructor(
     private logsService: LogsService,
@@ -110,17 +107,14 @@ export class LogsComponent implements OnInit, OnDestroy {
   abstractFilters(): any {
     const priority = this.priority;
     const key = this.search.toLowerCase();
-    let yearMonthDay: string;
-    if (this.selectedDate) {
-      const m = this.selectedDate.month;
-      const d = this.selectedDate.day;
-
-      const year = this.selectedDate.year;
-      const month = m <= 9 ? `0${m}` : `${m}`;
-      const day = d <= 9 ? `0${d}` : `${d}`;
-      yearMonthDay = `${year}-${month}-${day}`;
-    } else {
-      yearMonthDay = '';
+    let yearMonthDay = '';
+    if (this.filterDate?.length) {
+      const value = this.filterDate[0];
+      const parsed =
+        value instanceof Date ? moment(value) : moment(value, 'YYYY-MM-DD', true);
+      if (parsed.isValid()) {
+        yearMonthDay = parsed.format('YYYY-MM-DD');
+      }
     }
 
     const sHour = this.startTime?.hour ?? 0;
@@ -164,14 +158,20 @@ export class LogsComponent implements OnInit, OnDestroy {
     this.search = '';
     this.filterLogs();
   }
+
+  onFilterDateChange(value: (Date | string)[]) {
+    this.filterDate = value?.length ? value : [];
+    this.filterLogs();
+  }
+
   clearDate() {
-    this.selectedDate = null;
+    this.filterDate = [];
     this.filterLogs();
   }
   resetFilter() {
     this.priority = 'All';
     this.search = '';
-    this.selectedDate = null;
+    this.filterDate = [];
     this.startTime = { hour: 0, minute: 0 };
     this.endTime = { hour: 23, minute: 59 };
     this.filterLogs();
