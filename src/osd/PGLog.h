@@ -1104,7 +1104,8 @@ protected:
     LogEntryHandler *rollbacker,         ///< [in] optional rollbacker object
     bool ec_optimizations_enabled,       ///< [in] relax asserts for allow_ec_optimzations pools
     shard_id_t orig_rel_shard,               ///< [in] Which shard has orig_entries
-    const DoutPrefixProvider *dpp        ///< [in] logging provider
+    const DoutPrefixProvider *dpp,       ///< [in] logging provider
+    eversion_t divergence_point = eversion_t::max() ///< [in] newest non-divergent version
     ) {
     ldpp_dout(dpp, 20) << __func__ << ": merging hoid " << hoid
                        << " entries: " << orig_entries << dendl;
@@ -1251,6 +1252,17 @@ protected:
 
     ldpp_dout(dpp, 10) << __func__ << ": hoid " << hoid
                        << " has no more recent entries in log" << dendl;
+    if (ec_optimizations_enabled && prior_version > divergence_point &&
+        objiter != log.objects.end() &&
+        objiter->second->version <= divergence_point) {
+      /// prior_version is a divergent partial write that skipped this shard,
+      /// so was never sent to it
+      ldpp_dout(dpp, 10) << __func__ << ": hoid " << hoid
+                         << " prior_version " << prior_version
+                         << " is divergent, using "
+                         << objiter->second->version << dendl;
+      prior_version = objiter->second->version;
+    }
     if (prior_version == eversion_t() || (!entries.empty() && entries.front().is_clone())) {
       /// Case 2)
       ldpp_dout(dpp, 10) << __func__ << ": hoid " << hoid
@@ -1365,7 +1377,8 @@ protected:
     LogEntryHandler *rollbacker,         ///< [in] optional rollbacker object
     bool ec_optimizations_enabled,       ///< [in] relax asserts for allow_ec_optimzations pools
     shard_id_t orig_rel_shard,           ///< [in] Which relative shard is this (for detecting partial writes)
-    const DoutPrefixProvider *dpp        ///< [in] logging provider
+    const DoutPrefixProvider *dpp,       ///< [in] logging provider
+    eversion_t divergence_point = eversion_t::max() ///< [in] newest non-divergent version
     ) {
     std::map<hobject_t, mempool::osd_pglog::list<pg_log_entry_t> > split;
     split_by_object(entries, &split);
@@ -1380,7 +1393,8 @@ protected:
 	rollbacker,
 	ec_optimizations_enabled,
         orig_rel_shard,
-	dpp);
+        dpp,
+        divergence_point);
     }
   }
 
