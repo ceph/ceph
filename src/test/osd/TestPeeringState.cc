@@ -1668,6 +1668,29 @@ protected:
       std::nullopt, object_stat_collection_t());
   }
 
+  // Helper - mark an OSD dead as of the next epoch, optionally also taking
+  // it down+out and removing it from the up/acting set of a replicated pool
+  void rep_osd_dead(int osd, bool also_down)
+  {
+    dout(0) << "= osd." << osd << " dead" << (also_down ? "+down+out" : "")
+            << " =" << dendl;
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    osd_xinfo_t xi;
+    xi.features = CEPH_FEATURES_ALL;
+    xi.dead_epoch = pending_inc.epoch;
+    pending_inc.new_xinfo[osd] = xi;
+    if (also_down) {
+      pending_inc.pending_osd_state_set(osd, CEPH_OSD_UP); // XORed
+      pending_inc.new_weight[osd] = CEPH_OSD_OUT;
+      std::erase(up, osd);
+      std::erase(acting, osd);
+      std::erase(up_acting, osd);
+      up_primary = up[0];
+      acting_primary = acting[0];
+    }
+    apply_incremental(pending_inc);
+  }
+
   // ============================================================================
   // GTest - Setup and Teardown
   // ============================================================================
@@ -3002,6 +3025,66 @@ TEST_F(PeeringStateTest, Issue73891) {
   osd_up(1, 1);
   test_peering();
   verify_logs(); // Without fix will fail
+}
+
+// Multi-OSD test of peering for fix for https://tracker.ceph.com/issues/84829
+// Scenario: replicated pool [0,1,2] is active, so the replicas hold a lease
+// bound from osd.0.  osd.0 goes down and dead, osd.1 becomes primary and runs
+// GetInfo.  Pruning the dead osd.0 from prior_readable_down_osds must not
+// clear prior_readable_until_ub until we activate - another prior OSD that
+// has not replied yet could still turn out to be down but not dead.
+TEST_F(PeeringStateTest, Issue84829DeadOsdAtGetInfo) {
+  dout(0) << "== Issue84829DeadOsdAtGetInfo ==" << dendl;
+  create_rep_pool();
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+  verify_all_active_clean();
+
+  // osd.0 is down and dead, osd.1 is the new primary, start peering but
+  // don't let any peering messages be delivered
+  rep_osd_dead(0, true);
+  test_event_advance_map();
+  test_event_activate_map();
+  EXPECT_NE(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+
+  // Finish peering, the bound is cleared on activation as no prior OSD is
+  // down, so there is nothing to wait for
+  test_peering();
+  EXPECT_TRUE(get_ps(1)->is_active());
+  EXPECT_EQ(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+  EXPECT_FALSE(get_ps(1)->state_test(PG_STATE_WAIT));
+}
+
+// As above, but osd.0 only becomes dead in a map that arrives while osd.1 is
+// still in GetInfo
+TEST_F(PeeringStateTest, Issue84829DeadOsdAtAdvMapInPeering) {
+  dout(0) << "== Issue84829DeadOsdAtAdvMapInPeering ==" << dendl;
+  create_rep_pool();
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+  verify_all_active_clean();
+
+  // osd.0 is down but not dead, osd.1 is the new primary, start peering but
+  // don't let any peering messages be delivered
+  rep_osd_down(0);
+  test_event_advance_map();
+  test_event_activate_map();
+  EXPECT_NE(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+
+  // osd.0 becomes dead while osd.1 is still waiting for replies
+  rep_osd_dead(0, false);
+  test_event_advance_map();
+  EXPECT_NE(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+
+  // Finish peering, the bound is cleared on activation
+  test_peering();
+  EXPECT_TRUE(get_ps(1)->is_active());
+  EXPECT_EQ(get_ps(1)->get_prior_readable_until_ub(), ceph::signedspan::zero());
+  EXPECT_FALSE(get_ps(1)->state_test(PG_STATE_WAIT));
 }
 
 // Multi-OSD test of peering for fix for https://tracker.ceph.com/issues/74218
