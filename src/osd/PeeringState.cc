@@ -1485,7 +1485,9 @@ void PeeringState::recalc_readable_until()
 	   << " (sent " << readable_until_ub_sent << ")" << dendl;
 }
 
-bool PeeringState::check_prior_readable_down_osds(const OSDMapRef& map)
+bool PeeringState::check_prior_readable_down_osds(
+  const OSDMapRef& map,
+  bool allow_clear)
 {
   ceph_assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
   bool changed = false;
@@ -1501,7 +1503,7 @@ bool PeeringState::check_prior_readable_down_osds(const OSDMapRef& map)
       ++p;
     }
   }
-  if (changed && prior_readable_down_osds.empty()) {
+  if (allow_clear && changed && prior_readable_down_osds.empty()) {
     psdout(10) << " empty prior_readable_down_osds, clearing ub" << dendl;
     clear_prior_readable_until_ub();
     return true;
@@ -6211,7 +6213,8 @@ boost::statechart::result PeeringState::Peering::react(const AdvMap& advmap)
   }
 
   ps->adjust_need_up_thru(advmap.osdmap);
-  ps->check_prior_readable_down_osds(advmap.osdmap);
+  // don't clear prior_readable_until_ub until we activate
+  ps->check_prior_readable_down_osds(advmap.osdmap, false);
 
   return forward_event();
 }
@@ -8097,7 +8100,7 @@ boost::statechart::result PeeringState::Active::react(const AdvMap& advmap)
 
   pl->publish_stats_to_osd();
 
-  if (ps->check_prior_readable_down_osds(advmap.osdmap)) {
+  if (ps->check_prior_readable_down_osds(advmap.osdmap, true)) {
     pl->recheck_readable();
   }
 
@@ -8964,7 +8967,8 @@ void PeeringState::GetInfo::get_infos()
     }
   }
 
-  ps->check_prior_readable_down_osds(ps->get_osdmap());
+  // don't clear prior_readable_until_ub until we activate
+  ps->check_prior_readable_down_osds(ps->get_osdmap(), false);
 
   pl->publish_stats_to_osd();
 }

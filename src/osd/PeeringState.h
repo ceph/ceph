@@ -2003,7 +2003,15 @@ public:
   }
 
 private:
-  bool check_prior_readable_down_osds(const OSDMapRef& map);
+  /**
+   * Remove prior_readable_down_osds that are now dead.  If allow_clear and
+   * none remain, also clear prior_readable_until_ub.  Do not allow clearing
+   * while peering: it must only be cleared right before we activate, once
+   * prior_readable_down_osds has been fully determined.
+   *
+   * @return true if prior_readable_until_ub was cleared
+   */
+  bool check_prior_readable_down_osds(const OSDMapRef& map, bool allow_clear);
 
   bool adjust_need_up_thru(const OSDMapRef osdmap);
   PastIntervals::PriorSet build_prior();
