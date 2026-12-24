@@ -3988,6 +3988,12 @@ void PeeringState::proc_master_log(
   // on the log head
   consider_rollback_pwlc(pg_log.get_head());
 
+  // The entries kept above were not for the log's sender: it is up to date.
+  if (info.partial_writes_last_complete.contains(from.shard)) {
+    apply_pwlc(info.partial_writes_last_complete[from.shard], from,
+	       peer_info[from]);
+  }
+
   // See doc/dev/osd_internals/last_epoch_started
   if (oinfo.last_epoch_started > info.last_epoch_started) {
     info.last_epoch_started = oinfo.last_epoch_started;
