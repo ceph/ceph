@@ -17189,14 +17189,32 @@ int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
 		<< " uid " << perm.uid() << " gid " << perm.gid()
 		<< ")" << dendl;
 
+  /* When only the MDS could tell whether the name exists, send the
+   * unlink without looking the name up first; the MDS fails it if the name
+   * does not exist or is a directory, as it does after a lookup.  A sticky
+   * directory needs the owner of the target for the permission check, so
+   * that case is looked up the usual way. */
+  bool skip_lookup = cct->_conf.get_val<bool>("client_unlink_skip_lookup");
   walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perm, {.followsym = false}); rc < 0) {
+retry:
+  if (int rc = path_walk(dir, filepath(name), &wdr, perm,
+                         {.followsym = false, .require_target = !skip_lookup,
+                          .skip_uncached_last = skip_lookup}); rc < 0) {
     return rc;
+  }
+  auto& in = wdr.target;
+  if (!in && !wdr.last_uncached) {
+    return -ENOENT;
   }
 
   if (should_check_perms()) {
     if (int rc = may_delete(wdr, perm); rc < 0) {
       return rc;
+    }
+    if (!in && perm.uid() != 0 && (wdr.diri->mode & S_ISVTX) &&
+        wdr.diri->uid != perm.uid()) {
+      skip_lookup = false;
+      goto retry;
     }
   }
 
@@ -17211,10 +17229,11 @@ int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
   req->dentry_drop = CEPH_CAP_FILE_SHARED;
   req->dentry_unless = CEPH_CAP_FILE_EXCL;
 
-  auto& in = wdr.target;
-  req->set_other_inode(in);
-  in->break_all_delegs();
-  req->other_inode_drop = CEPH_CAP_LINK_SHARED | CEPH_CAP_LINK_EXCL;
+  if (in) {
+    req->set_other_inode(in);
+    in->break_all_delegs();
+    req->other_inode_drop = CEPH_CAP_LINK_SHARED | CEPH_CAP_LINK_EXCL;
+  }
 
   req->set_inode(wdr.diri);
 
