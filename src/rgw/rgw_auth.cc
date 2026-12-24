@@ -180,7 +180,19 @@ int load_account_and_policies(const DoutPrefixProvider* dpp,
     load_inline_policy(cct, bl->second, policy_tenant, policies);
   }
   if (auto bl = attrs.find(RGW_ATTR_MANAGED_POLICY); bl != attrs.end()) {
-    load_managed_policy(cct, bl->second, policies);
+    if (!info.account_id.empty()) {
+      load_managed_policy(cct, bl->second, policies);
+    } else {
+      // managed policy is only supported for account users, and it isn't
+      // restricted to the tenant. ignore any that a non-account user holds
+      rgw::IAM::ManagedPolicies ignored;
+      using ceph::decode;
+      decode(ignored, bl->second);
+      if (!ignored.arns.empty()) {
+        ldpp_dout(dpp, 1) << "WARNING: ignoring " << ignored.arns.size()
+            << " managed policies of non-account user " << info.user_id << dendl;
+      }
+    }
   }
 
   // load each group and its policies
