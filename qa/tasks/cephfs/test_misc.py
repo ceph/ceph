@@ -870,6 +870,52 @@ class TestDirPrefetchCacheFull(CephFSTestCase):
         self._stat(self.NFILES)
 
 
+class TestJournalBatches(CephFSTestCase):
+    """
+    The journal submissions and the safe completions run in batches; check
+    that the metadata they leave behind survives a failover.
+    """
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 2
+
+    def _churn(self, nfiles):
+        self.mount_a.create_n_files("a/file", nfiles)
+        b = self.mount_b.run_shell_payload(f"""
+set -e
+mkdir -p b
+for i in $(seq 0 {nfiles - 1}); do echo $i > b/file_$i; done
+rm -f b/file_*
+""", wait=False)
+        self.mount_a.run_shell_payload(
+            f"for i in $(seq 0 {nfiles - 1}); do rm -f a/file_$((i * 2)); done")
+        b.wait()
+
+    def _check_after_replay(self, nfiles):
+        self.fs.flush()
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.mount_a.run_shell(["ls", "a", "b"])
+        out = self.mount_a.run_shell_payload("ls a | wc -l", stdout=StringIO())
+        self.assertEqual(int(out.stdout.getvalue().strip()), nfiles // 2)
+        out = self.mount_a.run_shell_payload("ls b | wc -l", stdout=StringIO())
+        self.assertEqual(int(out.stdout.getvalue().strip()), 0)
+        out_json = self.fs.run_scrub(["start", "/", "recursive,force"])
+        self.assertTrue(self.fs.wait_until_scrub_complete(
+            tag=out_json["scrub_tag"], sleep=5, timeout=300))
+        self.assertEqual(self.fs.get_damage(rank=0), [])
+
+    def test_safe_batch_churn(self):
+        """
+        Creates and unlinks from two clients with large batches of journal
+        submissions and safe completions, then a flush, a failover and a
+        scrub.
+        """
+        nfiles = 2000
+        self.config_set('mds', 'mds_log_safe_batch_max', 32)
+        self._churn(nfiles)
+        self._check_after_replay(nfiles)
+
+
 class TestSkipReplayInoTable(CephFSTestCase):
     MDSS_REQUIRED = 1
     CLIENTS_REQUIRED = 1
