@@ -4348,3 +4348,34 @@ TEST_F(PGLogTestRebuildMissing, read_log_and_missing_rebuild_zone1_shard) {
   EXPECT_EQ(eversion_t(6, 3), missing.get_items().at(written).need);
   EXPECT_FALSE(missing.is_missing(skipped));
 }
+
+TEST_F(PGLogTestRebuildMissing, VerifyMissingDeleteRecoveredBeforeMissingUpdate) {
+  // remove_missing_object removes the object and clears its missing entry in
+  // two transactions; the OSD stopped between them
+  log.tail = eversion_t(6, 2);
+  log.add(mk_ple_dt(nonexistent_oid, eversion_t(7, 5), eversion_t(6, 2)));
+  set_missing_may_contain_deletes();
+  missing.add(nonexistent_oid, eversion_t(7, 5), eversion_t(6, 2), true);
+  info.log_tail = log.tail;
+  info.last_update = log.head;
+  info.last_complete = eversion_t(6, 2);
+
+  hobject_t log_hoid;
+  log_hoid.pool = 1;
+  log_hoid.oid = "log";
+  ghobject_t log_oid(log_hoid);
+  ObjectStore::Transaction t;
+  map<string, bufferlist> km;
+  mark_log_for_rewrite();
+  write_log_and_missing(t, &km, test_coll, log_oid, false);
+  t.omap_setkeys(test_coll, log_oid, km);
+  ASSERT_EQ(0, store->queue_transaction(ch, std::move(t)));
+
+  clear();
+  ostringstream err;
+  read_log_and_missing(store.get(), ch, log_oid, info, err, false, false,
+                       true);
+  ASSERT_TRUE(missing.is_missing(nonexistent_oid));
+  EXPECT_EQ(eversion_t(7, 5), missing.get_items().at(nonexistent_oid).need);
+  EXPECT_EQ(eversion_t(6, 2), missing.get_items().at(nonexistent_oid).have);
+}
