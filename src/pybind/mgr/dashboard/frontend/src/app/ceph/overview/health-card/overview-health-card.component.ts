@@ -99,6 +99,16 @@ export class OverviewHealthCardComponent {
     { key: 'hosts', label: $localize`Nodes` }
   ];
 
+  get osdDownTooltip(): string {
+    const down = this.vm?.osd?.down ?? 0;
+    return down === 1 ? $localize`View 1 down OSD` : $localize`View ${down} down OSDs`;
+  }
+
+  get osdOutTooltip(): string {
+    const out = this.vm?.osd?.out ?? 0;
+    return out === 1 ? $localize`View 1 out OSD` : $localize`View ${out} out OSDs`;
+  }
+
   toggleSection(section: HealthCardTabSection) {
     this.activeSection = this.activeSection === section ? null : section;
     this.activeSectionChange.emit(this.activeSection);
