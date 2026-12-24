@@ -1219,6 +1219,7 @@ const vector<ActorType>& actor_types()
   static const vector<ActorType> types = [] {
     vector<ActorType> t;
     add_rbd_actors(t);
+    add_rgw_actors(t);
     add_cephfs_actors(t);
     add_misc_actors(t);
     add_watch_actors(t);

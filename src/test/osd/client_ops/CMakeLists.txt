@@ -33,14 +33,29 @@ add_executable(ceph_test_rados_client_ops
   actors_omap.cc
   actors_rbd.cc
   actors_rbd_meta.cc
+  actors_rgw.cc
+  actors_rgw_index.cc
   actors_watch.cc
   client_ops.cc
   )
+target_include_directories(ceph_test_rados_client_ops PRIVATE
+  ${CMAKE_SOURCE_DIR}/src/rgw
+  ${CMAKE_SOURCE_DIR}/src/rgw/driver/rados
+  )
 target_link_libraries(ceph_test_rados_client_ops
   client_ops_model
+  json_structures
+  cls_cmpomap_client
   cls_journal_client
   cls_lock_client
+  cls_log_client
+  cls_otp_client
   cls_rbd_client
+  cls_refcount_client
+  cls_rgw_client
+  cls_rgw_gc_client
+  cls_timeindex_client
+  cls_user_client
   cls_version_client
   libneorados  # after cls_rbd_client, which needs it
   librados
