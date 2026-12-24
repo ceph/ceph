@@ -8,19 +8,23 @@
 
 namespace file::listing {
 
-  std::unique_ptr<Notify> Notify::factory(Notifiable* n, const std::string& bucket_root, const std::string& notification_option)
+  std::unique_ptr<Notify> Notify::factory(Notifiable* n,
+					  const std::string& bucket_root,
+					  const std::string& notification_option,
+					  bool use_inotify)
   {
-    if(notification_option == "RedisNotify") {
-#if defined(BOOST_ASIO_HAS_CO_AWAIT)
-      return std::unique_ptr<Notify>(new RedisNotify(n, bucket_root));
-#endif
-    } else {
+    if (use_inotify || notification_option == "Inotify") {
 #ifdef __linux__
       return std::unique_ptr<Notify>(new Inotify(n, bucket_root));
 #else
 #error currently, rgw posix driver requires inotify
 #endif /* linux */
     }
-    return nullptr;
+#if defined(BOOST_ASIO_HAS_CO_AWAIT)
+    if (notification_option == "RedisNotify") {
+      return std::unique_ptr<Notify>(new RedisNotify(n, bucket_root));
+    }
+#endif
+    return std::unique_ptr<Notify>(new NullNotify(n, bucket_root));
   } /* Notify::factory */
 }

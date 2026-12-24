@@ -1095,6 +1095,27 @@ TEST_F(BucketCacheFixturePidDir, CacheWorksWithPidDir)
     << "PID directory not cleaned up after delete";
 }
 
+/* What watches the filesystem:  inotify, where the driver's option or the
+ * notification option asks for it, and nothing else.  A caller that is told
+ * something does stops looking for changes itself. */
+TEST(BucketCacheNotify, OnlyInotifyWatchesTheFilesystem)
+{
+  struct Unheard : public file::listing::Notifiable {
+    int notify(const std::string&, void*, const std::vector<Event>&) override {
+      return 0;
+    }
+  } unheard;
+  for (const std::string option : {"None", "RedisNotify", "Inotify"}) {
+    for (const bool use_inotify : {false, true}) {
+      auto un = file::listing::Notify::factory(&unheard, "/tmp", option,
+					       use_inotify);
+      ASSERT_TRUE(un) << option;
+      EXPECT_EQ(un->watching(), use_inotify || option == "Inotify")
+	<< option << " use_inotify=" << use_inotify;
+    }
+  }
+}
+
 int main (int argc, char *argv[])
 {
 

@@ -6111,12 +6111,18 @@ options:
 - name: rgw_standalone_notification_option
   type: str
   level: advanced
-  desc: Option for choosing between Inotify and RedisNotify
+  desc: Option for choosing between Inotify, RedisNotify and None
   long_desc: This setting defines the notification system for bucket modifications.
-      Valid entries include Inotify or RedisNotify.
+      Valid entries are Inotify, RedisNotify, or None for no notification.  A
+      driver's own inotify option, such as rgw_nsfs_inotify, selects Inotify
+      whatever is set here.
   default: RedisNotify
   services:
   - rgw
+  enum_values:
+  - None
+  - Inotify
+  - RedisNotify
 - name: rgw_bucket_eexist_override
   type: bool
   level: advanced
