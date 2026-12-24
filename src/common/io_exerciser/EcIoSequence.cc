@@ -285,6 +285,7 @@ ceph::io_exerciser::Seq10::Seq10(
       inject_error_done(false),
       failed_write_done(false),
       read_done(false),
+      clear_inject_done(false),
       successful_write_done(false),
       test_all_lengths(false),  // Only test length(1) due to time constraints
       test_all_sizes(

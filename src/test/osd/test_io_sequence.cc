@@ -8,11 +8,13 @@
 #include <new>
 #include <vector>
 
+#include "common/io_exerciser/EcIoSequence.h"
 #include "common/io_exerciser/IoOp.h"
 #include "common/io_exerciser/IoSequence.h"
 
 using ceph::io_exerciser::IoSequence;
 using ceph::io_exerciser::OpType;
+using ceph::io_exerciser::Seq10;
 using ceph::io_exerciser::Seq15;
 using ceph::io_exerciser::Sequence;
 
@@ -155,4 +157,26 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
       }
     }
   }
+}
+
+// Seq10 built in zeroed memory and in memory full of 1 (true in every bool)
+// must issue the same ops, clearing every write error it injects.
+TEST(EcIoSequence, Seq10IgnoresPriorMemoryContents) {
+  alignas(Seq10) uint32_t zeroed[sizeof(Seq10) / sizeof(uint32_t) + 1] = {};
+  alignas(Seq10) uint32_t filled[sizeof(Seq10) / sizeof(uint32_t) + 1];
+  for (auto& word : filled) {
+    word = 0x01010101;
+  }
+  auto* a = new (zeroed) Seq10({1, 32}, 1, std::make_pair(2, 2), std::nullopt,
+                               false);
+  auto* b = new (filled) Seq10({1, 32}, 1, std::make_pair(2, 2), std::nullopt,
+                               false);
+  auto a_ops = run_sequence(*a);
+  auto b_ops = run_sequence(*b);
+  a->~Seq10();
+  b->~Seq10();
+  EXPECT_EQ(a_ops, b_ops);
+  EXPECT_EQ(std::count(b_ops.begin(), b_ops.end(), OpType::InjectWriteError),
+            std::count(b_ops.begin(), b_ops.end(),
+                       OpType::ClearWriteErrorInject));
 }
