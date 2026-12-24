@@ -270,6 +270,7 @@ void PG::apply_stats(
   const object_stat_sum_t &delta_stats)
 {
   peering_state.apply_op_stats(soid, delta_stats);
+  recovery_handler->apply_backfill_stats(soid, delta_stats);
   scrubber.handle_op_stats(soid, delta_stats);
   publish_stats_to_osd();
 }

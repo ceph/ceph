@@ -133,6 +133,10 @@ private:
     const hobject_t& soid,
     const object_stat_sum_t& stat_diff,
     bool is_delete);
+  /// A client write has changed soid: count that on the backfill targets, too
+  void apply_backfill_stats(
+    const hobject_t& soid,
+    const object_stat_sum_t& delta_stats);
   void on_failed_recover(
     const std::set<pg_shard_t>& from,
     const hobject_t& soid,
@@ -206,6 +210,8 @@ private:
     std::set<pg_shard_t> peers;
     /// stopped at an unfound object, until backfill is resumed
     bool on_hold = false;
+    /// what the object adds to the stats of a PG, once it has been pushed
+    std::optional<object_stat_sum_t> stats;
   };
   /// the pushes that backfill_state waits for
   std::map<hobject_t, backfill_push_t> backfill_pushes;

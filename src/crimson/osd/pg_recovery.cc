@@ -548,6 +548,49 @@ void PGRecovery::on_local_recover(
   }
 }
 
+// See classic PrimaryLogPG::add_object_context_to_pg_stat()
+static object_stat_sum_t get_object_stats(
+  const crimson::osd::ObjectContext& obc)
+{
+  object_stat_sum_t stats;
+  if (!obc.obs.exists) {
+    return stats;
+  }
+  const auto& oi = obc.obs.oi;
+  stats.num_objects = 1;
+  stats.num_objects_dirty = oi.is_dirty();
+  stats.num_whiteouts = oi.is_whiteout();
+  stats.num_objects_omap = oi.is_omap();
+  stats.num_objects_pinned = oi.is_cache_pinned();
+  stats.num_objects_manifest = oi.has_manifest();
+  if (!oi.soid.is_snap()) {
+    stats.num_bytes = oi.size;
+    return stats;
+  }
+  stats.num_object_clones = 1;
+  // A clone that the snap set does not know is for scrub to report.
+  if (obc.ssc && obc.ssc->snapset.clone_size.contains(oi.soid.snap) &&
+      obc.ssc->snapset.clone_overlap.contains(oi.soid.snap)) {
+    stats.num_bytes = obc.ssc->snapset.get_clone_bytes(oi.soid.snap);
+  }
+  return stats;
+}
+
+void PGRecovery::apply_backfill_stats(
+  const hobject_t& soid,
+  const object_stat_sum_t& delta_stats)
+{
+  if (!backfill_state) {
+    return;
+  }
+  if (auto it = backfill_pushes.find(soid);
+      it != backfill_pushes.end() && it->second.stats) {
+    // The push is over, but backfill_state has not been told yet.
+    it->second.stats->add(delta_stats);
+  }
+  backfill_state->apply_stats(soid, delta_stats);
+}
+
 void PGRecovery::on_global_recover (
   const hobject_t& soid,
   const object_stat_sum_t& stat_diff,
@@ -565,6 +608,11 @@ void PGRecovery::on_global_recover (
   pg->get_peering_state().object_recovered(soid, adjusted_stat_diff);
   pg->publish_stats_to_osd();
   auto& recovery_waiter = pg->get_recovery_backend()->get_recovering(soid);
+  if (auto it = backfill_pushes.find(soid); it != backfill_pushes.end()) {
+    // Client writes are still locked out, so this is what has been pushed.
+    it->second.stats = is_delete
+      ? object_stat_sum_t{} : get_object_stats(*recovery_waiter.obc);
+  }
   if (!is_delete)
     recovery_waiter.obc->drop_recovery_read();
   recovery_waiter.set_recovered();
@@ -827,6 +875,7 @@ PGRecovery::push_for_backfill(hobject_t obj)
   auto &peering_state = pg->get_peering_state();
   auto &missing_loc = peering_state.get_missing_loc();
   auto *recovery_backend = pg->get_recovery_backend();
+  object_stat_sum_t stats;
   try {
     while (true) {
       auto it = backfill_pushes.find(obj);
@@ -893,6 +942,7 @@ PGRecovery::push_for_backfill(hobject_t obj)
             [&peering_state, &obj](const auto& peer) {
             return peering_state.get_peer_missing(peer).is_missing(obj);
           })) {
+        stats = it->second.stats.value_or(object_stat_sum_t{});
         backfill_pushes.erase(it);
         break;
       }
@@ -902,7 +952,8 @@ PGRecovery::push_for_backfill(hobject_t obj)
     }
     DEBUGDPP("{} pushed", *pg->get_dpp(), obj);
     backfill_state->process_event(
-      BackfillState::ObjectPushed(std::move(obj)).intrusive_from_this());
+      BackfillState::ObjectPushed(
+        std::move(obj), stats).intrusive_from_this());
   } catch (const crimson::common::interruption& e) {
     DEBUGDPP("push of {} interrupted: {}", *pg->get_dpp(), obj, e.what());
   } catch (...) {

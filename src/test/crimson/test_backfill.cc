@@ -105,9 +105,21 @@ struct FakeStore {
 };
 
 
+// what an object adds to the stats of a PG that has it
+constexpr int64_t object_bytes = 100;
+static object_stat_sum_t stats_of(const hobject_t& obj) {
+  object_stat_sum_t stats;
+  stats.num_objects = 1;
+  stats.num_object_clones = obj.is_snap();
+  stats.num_bytes = object_bytes;
+  return stats;
+}
+
 struct FakeReplica {
   FakeStore store;
   hobject_t last_backfill;
+  // what the primary knows about this target: PeeringState::peer_info
+  object_stat_sum_t stats;
 
   FakeReplica(FakeStore&& store)
     : store(std::move(store)) {
@@ -325,6 +337,37 @@ public:
     log_writes(version);
   }
 
+  // A client write to an object that the targets have already, or that is
+  // being pushed: see PG::apply_stats()
+  void apply_stats(const hobject_t& obj, const object_stat_sum_t& delta) {
+    if (obj <= last_backfill) {
+      for (auto& [ _, bt ] : backfill_targets) {
+        bt.stats.add(delta);
+      }
+    } else {
+      backfill_state.apply_stats(obj, delta);
+    }
+  }
+
+  const object_stat_sum_t& get_target_stats(const pg_shard_t& target) const {
+    return backfill_targets.at(target).stats;
+  }
+
+  // Do the stats of all targets have each object of the primary once?
+  bool all_targets_count_all_objects() const {
+    object_stat_sum_t expected;
+    for (const auto& [obj, _] : backfill_source.store.objs) {
+      expected.add(stats_of(obj));
+    }
+    return std::all_of(
+      std::begin(backfill_targets), std::end(backfill_targets),
+      [&expected] (const auto& kv) {
+        const auto& stats = kv.second.stats;
+        return stats.num_objects == expected.num_objects &&
+               stats.num_object_clones == expected.num_object_clones;
+      });
+  }
+
   bool last_backfill_is_before(const hobject_t& obj) const {
     return last_backfill < obj;
   }
@@ -447,6 +490,11 @@ struct BackfillFixture::PeeringFacade
   }
   void update_complete_backfill_object_stats(const hobject_t &hoid,
                                              const pg_stat_t &stats) override {
+    for (auto& [ _, bt ] : backfill_targets) {
+      if (hoid > bt.last_backfill) {
+        bt.stats.add(stats.stats.sum);
+      }
+    }
   }
   void prepare_backfill_for_missing(
     const hobject_t &soid,
@@ -563,7 +611,8 @@ void BackfillFixture::enqueue_push(
       bt.store.objs.erase(obj);
     }
   }
-  schedule_event(crimson::osd::BackfillState::ObjectPushed{ obj });
+  schedule_event(crimson::osd::BackfillState::ObjectPushed{
+    obj, exists ? stats_of(obj) : object_stat_sum_t{} });
 }
 
 bool BackfillFixture::enqueue_drop(
@@ -643,6 +692,12 @@ struct BackfillFixtureBuilder {
     return std::move(*this);
   }
 
+  // for the target that was added last
+  BackfillFixtureBuilder&& set_last_backfill(const hobject_t& obj) && {
+    std::prev(std::end(backfill_targets))->second.last_backfill = obj;
+    return std::move(*this);
+  }
+
   // to set the primary's pool, versions and logs
   BackfillFixtureBuilder&& set_up_primary(
     std::function<void(FakePrimary&)> set_up) && {
@@ -684,6 +739,7 @@ TEST(backfill, same_primary_same_replica)
   EXPECT_CALL(cluster_fixture, backfilled);
   cluster_fixture.next_round();
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, one_empty_replica)
@@ -706,6 +762,7 @@ TEST(backfill, one_empty_replica)
   EXPECT_CALL(cluster_fixture, backfilled);
   cluster_fixture.next_round();
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, one_same_one_empty_replica)
@@ -727,6 +784,7 @@ TEST(backfill, one_same_one_empty_replica)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, two_empty_replicas)
@@ -748,6 +806,7 @@ TEST(backfill, two_empty_replicas)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, one_behind_one_empty_replica)
@@ -776,6 +835,7 @@ TEST(backfill, one_behind_one_empty_replica)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // Neither the primary nor the replica can read the object info of its copy.
@@ -802,6 +862,7 @@ TEST(backfill, one_object_damaged_everywhere)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // The budget runs out when the backfill has removed an object from the
@@ -834,6 +895,7 @@ TEST(backfill, no_budget_after_drop)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // The replica has to keep an object that the primary does not list, see
@@ -892,6 +954,7 @@ TEST(backfill, removals_in_more_than_one_scan)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // While the last objects are pushed, a client creates one behind them, and the
@@ -929,6 +992,7 @@ TEST(backfill, created_and_log_trimmed_during_last_pushes)
   cluster_fixture.next_round2<crimson::osd::BackfillState::RequestDone>();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // Clients write all the time, and the log never goes back to the start of the
@@ -987,6 +1051,7 @@ TEST(backfill, log_trimmed_during_primaryscan)
 
   EXPECT_EQ(cluster_fixture.count_primary_scans(), 1u);
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // Clients create more objects than one scan returns (osd_backfill_scan_max is
@@ -1033,6 +1098,7 @@ TEST(backfill, log_trimmed_while_suspended)
 
   EXPECT_EQ(cluster_fixture.count_primary_scans(), 2u);
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // As before, but a push is still in flight when the backfill is resumed, so it
@@ -1068,6 +1134,7 @@ TEST(backfill, log_trimmed_while_suspended_and_after_resume)
 
   EXPECT_EQ(cluster_fixture.count_primary_scans(), 2u);
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // A scan goes on while the backfill is suspended. Its result can be used.
@@ -1097,6 +1164,7 @@ TEST(backfill, log_trimmed_while_suspended_during_primaryscan)
 
   EXPECT_EQ(cluster_fixture.count_primary_scans(), 1u);
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // The entry that marks an unfound object as lost and deleted has a version
@@ -1140,6 +1208,7 @@ static void test_lost_delete_not_logged_yet(bool empty_log)
 
   EXPECT_EQ(cluster_fixture.count_primary_scans(), 1u);
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, lost_delete_not_logged_yet)
@@ -1188,6 +1257,7 @@ TEST(backfill, lost_delete_logged_after_enqueuing)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // The backfill has been past the lost object before anybody gave it up, but
@@ -1221,6 +1291,7 @@ TEST(backfill, lost_delete_behind_push_in_flight)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // The same, but no push is in flight, and the backfill has no budget to start
@@ -1263,6 +1334,7 @@ TEST(backfill, lost_delete_while_there_is_no_budget)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // Entries of failed writes change no object. The list is not too old if the
@@ -1303,6 +1375,7 @@ TEST(backfill, log_trimmed_to_error)
   EXPECT_FALSE(cluster_fixture.has_next_round());
   EXPECT_EQ(cluster_fixture.count_primary_scans(), 1u);
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, cancel_resume_middle_of_primaryscan)
@@ -1334,6 +1407,7 @@ TEST(backfill, cancel_resume_middle_of_primaryscan)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, cancel_resume_middle_of_replicascan1)
@@ -1368,6 +1442,7 @@ TEST(backfill, cancel_resume_middle_of_replicascan1)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, cancel_resume_middle_of_replicascan2)
@@ -1401,6 +1476,7 @@ TEST(backfill, cancel_resume_middle_of_replicascan2)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // A target that is too full gives its reservation back, which suspends the
@@ -1437,6 +1513,7 @@ TEST(backfill, cancel_resume_without_answer_to_replicascan)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // A target answers both the request from before the backfill was suspended and
@@ -1472,6 +1549,7 @@ TEST(backfill, cancel_resume_two_answers_to_replicascan)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, cancel_resume_middle_of_push1)
@@ -1503,6 +1581,7 @@ TEST(backfill, cancel_resume_middle_of_push1)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, cancel_resume_middle_of_push2)
@@ -1534,6 +1613,7 @@ TEST(backfill, cancel_resume_middle_of_push2)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, cancel_resume_middle_of_push3)
@@ -1566,6 +1646,7 @@ TEST(backfill, cancel_resume_middle_of_push3)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // A target gives its reservation back when it already has everything. The PG
@@ -1593,6 +1674,7 @@ TEST(backfill, cancel_resume_after_the_end)
   cluster_fixture.next_round2<crimson::osd::BackfillState::Triggered>();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 namespace StoreRandomizer {
@@ -1673,6 +1755,7 @@ TEST(backfill, one_pseudorandomized_replica)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, two_pseudorandomized_replicas)
@@ -1690,6 +1773,7 @@ TEST(backfill, two_pseudorandomized_replicas)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 // An EC pool over two zones of k + m = 3 shards: absolute shard 4 is
@@ -1732,6 +1816,7 @@ static void test_partial_write_of_second_zone_shard(
   EXPECT_EQ(cluster_fixture.count_primary_scans(), 1u);
   EXPECT_TRUE(cluster_fixture.target_store_is(
     pg_shard_t(0, shard_id_t(4)), reference_store));
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
 }
 
 TEST(backfill, partial_write_of_second_zone_shard)
@@ -1752,4 +1837,156 @@ TEST(backfill, partial_write_of_second_zone_shard_trimmed)
   test_partial_write_of_second_zone_shard([](BackfillFixture& cluster_fixture) {
     cluster_fixture.log_writes({10, 110});
   });
+}
+
+// The number of objects that a target has is what "ceph status" gets the
+// degraded objects from. It grows with each push.
+TEST(backfill, pushed_objects_are_counted)
+{
+  const improved_hobject_t first{
+    "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head"};
+  const improved_hobject_t second{
+    "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:5"};
+  const improved_hobject_t third{
+    "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head"};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source({
+    { first, {10, 234} }, { second, {10, 196} }, { third, {10, 169} },
+  }).add_target({ /* nothing */ }).get_result();
+  const auto& stats = cluster_fixture.get_target_stats(
+    pg_shard_t(0, shard_id_t(1)));
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  EXPECT_EQ(stats.num_objects, 0);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  EXPECT_EQ(stats.num_objects, 1);
+  EXPECT_EQ(stats.num_object_clones, 0);
+  EXPECT_EQ(stats.num_bytes, object_bytes);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  EXPECT_EQ(stats.num_objects, 2);
+  EXPECT_EQ(stats.num_object_clones, 1);
+  EXPECT_EQ(stats.num_bytes, 2 * object_bytes);
+  cluster_fixture.next_till_done();
+  EXPECT_EQ(stats.num_objects, 3);
+  EXPECT_EQ(stats.num_bytes, 3 * object_bytes);
+}
+
+// Objects that the target has already are counted with the next push that
+// ends. Their bytes are in the stats of the target from the start.
+TEST(backfill, objects_that_need_no_push_are_counted)
+{
+  const improved_hobject_t first{
+    "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head"};
+  const improved_hobject_t second{
+    "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:5"};
+  const improved_hobject_t pushed{
+    "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head"};
+  const improved_hobject_t last{
+    "1:0256710c:::rbd_data.1018ac3e755.00000000000000b1:head"};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source({
+    { first, {10, 234} }, { second, {10, 196} }, { pushed, {10, 169} },
+    { last, {10, 170} },
+  }).add_target({
+    { first, {10, 234} }, { second, {10, 196} }, { last, {10, 170} },
+  }).get_result();
+  const auto& stats = cluster_fixture.get_target_stats(
+    pg_shard_t(0, shard_id_t(1)));
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  EXPECT_EQ(stats.num_objects, 0);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  EXPECT_EQ(stats.num_objects, 4);
+  EXPECT_EQ(stats.num_object_clones, 1);
+  EXPECT_EQ(stats.num_bytes, object_bytes);
+  cluster_fixture.next_till_done();
+  EXPECT_TRUE(cluster_fixture.all_targets_count_all_objects());
+}
+
+// One target is further than the other one, from an earlier backfill. It
+// counts the objects up to there already.
+TEST(backfill, objects_before_last_backfill_are_not_counted_again)
+{
+  const improved_hobject_t first{
+    "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head"};
+  const improved_hobject_t second{
+    "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head"};
+  const improved_hobject_t third{
+    "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head"};
+  const FakeStore::objs_t objs = {
+    { first, {10, 234} }, { second, {10, 196} }, { third, {10, 169} },
+  };
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    objs
+  ).add_target(
+    objs
+  ).add_target(
+    objs
+  ).set_last_backfill(second).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_till_done();
+  EXPECT_EQ(cluster_fixture.get_target_stats(
+    pg_shard_t(0, shard_id_t(1))).num_objects, 3);
+  EXPECT_EQ(cluster_fixture.get_target_stats(
+    pg_shard_t(1, shard_id_t(2))).num_objects, 1);
+}
+
+// Clients write while the first push has not ended, so last_backfill is
+// before all of these objects.
+TEST(backfill, client_writes_are_counted_once)
+{
+  const improved_hobject_t slow{
+    "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head"};
+  const improved_hobject_t created{
+    "1:0009aaaa:::rbd_data.1018ac3e755.00000000000000d6:head"};
+  const improved_hobject_t kept{
+    "1:00ed7f8e:::rbd_data.1018ac3e755.00000000000000af:head"};
+  const improved_hobject_t kept_too{
+    "1:01483aea:::rbd_data.1018ac3e755.0000000000000095:head"};
+  const improved_hobject_t pushed{
+    "1:0256710c:::rbd_data.1018ac3e755.00000000000000b1:head"};
+  auto cluster_fixture = BackfillFixtureBuilder::add_source({
+    { slow, {10, 234} }, { kept, {10, 196} }, { kept_too, {10, 169} },
+    { pushed, {10, 170} },
+  }).add_target({
+    { kept, {10, 196} }, { kept_too, {10, 169} },
+  }).get_result();
+  const auto& stats = cluster_fixture.get_target_stats(
+    pg_shard_t(0, shard_id_t(1)));
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::PrimaryScanned>();
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ReplicaScanned>();
+  cluster_fixture.delay_event<crimson::osd::BackfillState::ObjectPushed>();
+
+  object_stat_sum_t append;
+  append.num_bytes = 7;
+  object_stat_sum_t removal;
+  removal.sub(stats_of(kept));
+  object_stat_sum_t read;
+  read.num_rd = 1;
+  // the push that is on its way has this already
+  cluster_fixture.apply_stats(pushed, append);
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  // the push has ended
+  cluster_fixture.apply_stats(pushed, append);
+  cluster_fixture.apply_stats(created, stats_of(created));
+  cluster_fixture.apply_stats(created, append);
+  cluster_fixture.apply_stats(kept, removal);
+  cluster_fixture.apply_stats(kept_too, append);
+  cluster_fixture.apply_stats(kept_too, read);
+  EXPECT_EQ(stats.num_objects, 0);
+
+  cluster_fixture.next_round2<crimson::osd::BackfillState::ObjectPushed>();
+  EXPECT_FALSE(cluster_fixture.last_backfill_is_before(pushed));
+  // slow, created, kept_too and pushed
+  EXPECT_EQ(stats.num_objects, 4);
+  // slow, created and pushed, less kept, and three times 7 more bytes
+  EXPECT_EQ(stats.num_bytes, 2 * object_bytes + 21);
+  EXPECT_EQ(stats.num_rd, 0);
+  cluster_fixture.next_till_done();
+  EXPECT_EQ(stats.num_objects, 4);
 }
