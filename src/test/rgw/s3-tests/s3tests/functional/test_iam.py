@@ -877,6 +877,46 @@ def test_verify_allow_iam_actions():
     assert response['ResponseMetadata']['HTTPStatusCode'] == 200
 
 
+@pytest.mark.user_policy
+@pytest.mark.iam_tenant
+def test_user_policy_managed_non_account():
+    # managed policies are only supported for account users
+    client = get_iam_client()
+    policy_arn = 'arn:aws:iam::aws:policy/AmazonS3FullAccess'
+
+    e = assert_raises(ClientError, client.attach_user_policy,
+                      UserName=get_alt_user_id(), PolicyArn=policy_arn)
+    assert (405, 'MethodNotAllowed') == _get_status_and_error_code(e.response)
+    e = assert_raises(ClientError, client.list_attached_user_policies,
+                      UserName=get_alt_user_id())
+    assert (405, 'MethodNotAllowed') == _get_status_and_error_code(e.response)
+    e = assert_raises(ClientError, client.detach_user_policy,
+                      UserName=get_alt_user_id(), PolicyArn=policy_arn)
+    assert (405, 'MethodNotAllowed') == _get_status_and_error_code(e.response)
+
+
+@pytest.mark.user_policy
+@pytest.mark.iam_tenant
+def test_user_policy_managed_non_account_allowed_by_policy():
+    client = get_iam_client()
+    alt_client = get_alt_iam_client()
+    policy = json.dumps(
+        {"Version": "2012-10-17",
+         "Statement": {"Effect": "Allow",
+                       "Action": "iam:AttachUserPolicy",
+                       "Resource": f"arn:aws:iam:::user/{get_alt_user_id()}"}}
+    )
+    client.put_user_policy(PolicyDocument=policy, PolicyName='AllowAttach',
+                           UserName=get_alt_user_id())
+    try:
+        e = assert_raises(ClientError, alt_client.attach_user_policy,
+                          UserName=get_alt_user_id(),
+                          PolicyArn='arn:aws:iam::aws:policy/AmazonS3FullAccess')
+        assert (405, 'MethodNotAllowed') == _get_status_and_error_code(e.response)
+    finally:
+        client.delete_user_policy(PolicyName='AllowAttach', UserName=get_alt_user_id())
+
+
 # IAM User apis
 @pytest.mark.iam_account
 @pytest.mark.iam_user
