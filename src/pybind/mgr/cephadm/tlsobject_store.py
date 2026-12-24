@@ -301,10 +301,12 @@ class TLSObjectStore():
             - target: The associated target (service_name, host, or None for global).
         """
         tlsobjects = []
-        # iterate over snapshots, other threads may save or remove objects
-        for known_obj_name, value in list(self.objects_by_name.items()):
+        # iterate over snapshots, other threads may save or remove objects.
+        # dict.copy() and not list(d.items()): building the item tuples can
+        # run the GC, and with it another thread, in the middle of the dict
+        for known_obj_name, value in self.objects_by_name.copy().items():
             if isinstance(value, dict):  # Handle per-service or per-host TLS objects
-                for target, tlsobject in list(value.items()):
+                for target, tlsobject in value.copy().items():
                     if tlsobject:
                         tlsobjects.append((known_obj_name, tlsobject, target))
             elif value:  # Handle Global TLS objects
