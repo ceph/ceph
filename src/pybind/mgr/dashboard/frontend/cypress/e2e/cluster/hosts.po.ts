@@ -159,6 +159,8 @@ export class HostsPageHelper extends PageHelper {
   @PageHelper.restrictTo(pages.index.url)
   drain(hostname: string) {
     this.clickRowActionButton(hostname, 'start-drain');
+    cy.get('cds-modal [data-testid=submitBtn]').click();
+    cy.get('cds-modal').should('not.exist');
     cy.wait(1000);
     this.checkLabelExists(hostname, ['_no_schedule'], true);
 
