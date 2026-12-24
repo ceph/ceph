@@ -1746,8 +1746,10 @@ int PeerReplayer::SyncMechanism::remote_mkdir(const std::string &epath, const st
   return 0;
 }
 
+// A file is copied 8M at a time. A larger chunk does not make the copy
+// faster, it only makes both client caches and the buffer below bigger.
 #define NR_IOVECS 8 // # iovecs
-#define IOVEC_SIZE (8 * 1024 * 1024) // buffer size for each iovec
+#define IOVEC_SIZE (1024 * 1024) // buffer size for each iovec
 // copy the given blocks from the local file to the remote file
 int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string &epath,
                                  int l_fd, int r_fd, char *iobuf,
@@ -3649,8 +3651,8 @@ void PeerReplayer::notify_all_syncms_to_backoff() {
 void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
   dout(10) << ": snapshot datasync replayer=" << data_replayer << dendl;
 
-  // I/O buffer for the file copies of this thread. Allocating one for each
-  // file was an mmap and munmap of 64M even for the smallest file.
+  // I/O buffer for the file copies of this thread, not allocated for each
+  // file.
   auto iobuf = std::make_unique_for_overwrite<char[]>(NR_IOVECS * IOVEC_SIZE);
 
   /* The m_stopping is made atomic and m_lock is no longer required for state
