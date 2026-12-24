@@ -427,6 +427,34 @@ protected:
     create_peering_state(osd, osd);
   }
 
+  // Helper - restart a down OSD in a replicated pool as a new incarnation
+  // that becomes a replica.
+  void rep_osd_restart_as_replica(int osd)
+  {
+    dout(0) << "= osd." << osd << " restarted, set up+in as replica =" << dendl;
+    OSDMap::Incremental pending_inc(osdmap->get_epoch() + 1);
+    pending_inc.fsid = osdmap->get_fsid();
+    entity_addrvec_t addrs;
+    addrs.v.push_back(entity_addr_t());
+    addrs.v[0].nonce = 1000 + osd; // new incarnation, new nonce
+    pending_inc.new_up_client[osd] = addrs;
+    pending_inc.new_up_cluster[osd] = addrs;
+    pending_inc.new_hb_back_up[osd] = addrs;
+    pending_inc.new_hb_front_up[osd] = addrs;
+    pending_inc.new_weight[osd] = CEPH_OSD_IN;
+    apply_incremental(pending_inc);
+    up.push_back(osd);
+    acting = up;
+    up_acting.push_back(osd);
+
+    // The old incarnation's in-memory state is gone
+    osd_peeringstate.erase(osd);
+    osd_peeringctx.erase(osd);
+    listeners.erase(osd);
+    dpp.erase(osd);
+    create_peering_state(osd, osd);
+  }
+
   // Helper - emulate OSD::handle_osd_ping() on osd 'osd' when it receives a
   // heartbeat ping from osd 'from', whose monotonic clock reads 'from_mnow'.
   // This records the clock delta in the HeartbeatStamps for 'from', which
@@ -436,13 +464,17 @@ protected:
   {
     dout(0) << "= test_hb_ping osd." << osd << " <- osd." << from
             << " from_mnow=" << from_mnow << " =" << dendl;
-    ceph::signedspan delta_ub;
+    std::optional<ceph::signedspan> delta_ub;
+    get_listener(from)->get_hb_stamps(osd)->sent_ping(
+      osdmap->get_up_from(osd),
+      &delta_ub);
+    ceph::signedspan sender_delta_ub;
     get_listener(osd)->get_hb_stamps(from)->got_ping(
       osdmap->get_up_from(from),
       get_listener(osd)->mnow,
       from_mnow,
-      std::nullopt,
-      &delta_ub);
+      delta_ub,
+      &sender_delta_ub);
   }
 
   // Scenario for read lease tests - restart of the primary of a 3 OSD
@@ -531,6 +563,79 @@ protected:
     EXPECT_GT(s.lease_interval, ceph::signedspan::zero());
 
     // osd.0 goes down again, osd.1 starts a new interval as primary
+    rep_osd_down(0);
+    test_event_advance_map();
+    s.prior_readable_until_ub = get_ps(1)->get_prior_readable_until_ub();
+    return s;
+  }
+
+  // Scenario for read lease tests - restart of a replica of a 3 OSD
+  // replicated PG, when the primary has been running for a long time
+  //
+  // osd.0, osd.1 and osd.2 have been up for an hour and have heartbeat stamps
+  // for each other. osd.1 goes down, and an hour later it is restarted, so
+  // its monotonic clock is now far behind that of the primary. osd.1 becomes
+  // a replica again. osd.0 sends a lease to osd.1. osd.1 must not compute an
+  // inflated readable_until that exceeds readable_until_ub even if osd.0 had
+  // old stamps for osd.1.
+  struct ReplicaLeaseScenario {
+    ceph::signedspan replica_mnow;
+    ceph::signedspan lease_interval;
+    ceph::signedspan readable_until;
+    ceph::signedspan prior_readable_until_ub;
+  };
+
+  ReplicaLeaseScenario run_replica_restart_lease_scenario()
+  {
+    using namespace std::chrono_literals;
+    ReplicaLeaseScenario s;
+    const ceph::signedspan uptime = 3600s;
+    const ceph::signedspan primary_mnow = uptime + 60s;
+    s.replica_mnow = 1s;
+
+    create_rep_pool(3);
+    test_create_peering_state();
+    for (int osd : up_acting) {
+      get_listener(osd)->mnow = uptime;
+    }
+    test_init();
+    test_event_initialize();
+    // Exchanging heartbeat pings so all OSDs have stamps for each other
+    test_hb_ping(1, 0, uptime);
+    test_hb_ping(2, 0, uptime);
+    test_peering();
+    EXPECT_TRUE(get_ps(0)->is_primary());
+    EXPECT_TRUE(get_ps(0)->is_active());
+    EXPECT_TRUE(get_ps(1)->is_active());
+    EXPECT_TRUE(get_ps(2)->is_active());
+
+    // osd.1 (replica) goes down while primary osd.0 stays up
+    rep_osd_down(1);
+    test_peering();
+    EXPECT_TRUE(get_ps(0)->is_primary());
+    EXPECT_TRUE(get_ps(0)->is_active());
+    get_listener(0)->mnow = primary_mnow;
+    get_listener(2)->mnow = primary_mnow;
+
+    // osd.1 restarts as replica with clock reset to 1s
+    rep_osd_restart_as_replica(1);
+    get_listener(1)->mnow = s.replica_mnow;
+    test_init(1);
+    test_event_initialize(1);
+
+    // Primary osd.0 pings restarted replica osd.1
+    test_hb_ping(1, 0, primary_mnow);
+
+    test_peering();
+    EXPECT_TRUE(get_ps(0)->is_primary());
+    EXPECT_TRUE(get_ps(0)->is_active());
+    EXPECT_FALSE(get_ps(1)->is_primary());
+    EXPECT_TRUE(get_ps(1)->is_active());
+
+    s.lease_interval = get_ps(0)->get_lease().interval;
+    s.readable_until = get_ps(1)->get_readable_until();
+
+    // Take primary down to inspect prior_readable_until_ub on osd.1
     rep_osd_down(0);
     test_event_advance_map();
     s.prior_readable_until_ub = get_ps(1)->get_prior_readable_until_ub();
@@ -4208,6 +4313,41 @@ TEST_F(PeeringStateTest, ReadLeaseHeartbeatStampsAfterPrimaryRestart) {
   ceph::signedspan lease_ub = s.primary_mnow_at_activate + s.lease_interval;
   EXPECT_EQ(s.prior_readable_until_ub, lease_ub - delta_lb);
   EXPECT_GT(s.prior_readable_until_ub, s.replica_mnow);
+}
+
+// A primary has HeartbeatStamps for a replica that were recorded before the
+// replica restarted. The replica's monotonic clock restarted from zero. When
+// the primary sends a heartbeat ping to the restarted replica, it must not
+// send a stale delta_ub (and the replica must reject inverted bounds).
+// The replica must not inflate readable_until past readable_until_ub.
+TEST_F(PeeringStateTest, ReadLeaseStaleHeartbeatStampsAfterReplicaRestart) {
+  dout(0) << "== ReadLeaseStaleHeartbeatStampsAfterReplicaRestart ==" << dendl;
+  auto s = run_replica_restart_lease_scenario();
+  EXPECT_LE(s.readable_until, s.prior_readable_until_ub);
+  EXPECT_LE(s.readable_until, s.replica_mnow + s.lease_interval);
+  EXPECT_EQ(s.prior_readable_until_ub, s.replica_mnow + s.lease_interval);
+}
+
+// When got_ping receives inverted bounds (delta_ub < peer_clock_delta_lb),
+// it discards the invalid delta_ub.
+TEST_F(PeeringStateTest, HeartbeatStampsRejectInvertedBounds) {
+  dout(0) << "== HeartbeatStampsRejectInvertedBounds ==" << dendl;
+  using namespace std::chrono_literals;
+  create_rep_pool(3);
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+
+  auto stamps = get_listener(1)->get_hb_stamps(0);
+  ceph::signedspan sender_delta_ub;
+  // Send ping with delta_ub = 0s, but peer_send_stamp = 1000s and now = 1s,
+  // so lb = 999s > delta_ub (0s).
+  stamps->got_ping(1, 1s, 1000s, 0s, &sender_delta_ub);
+
+  std::optional<ceph::signedspan> lb, ub;
+  stamps->get_peer_clock_delta(1, &lb, &ub);
+  EXPECT_EQ(lb, 999s);
+  EXPECT_EQ(ub, std::nullopt);
 }
 
 // ============================================================================
