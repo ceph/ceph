@@ -617,6 +617,48 @@ function finish_held_write() {
     fi
 }
 
+# If a request has a read, an EC pool executes all its ops again when the read
+# is done. A class method in it must also get what it reads itself, its output
+# must come once, and what it writes must be counted once.
+function TEST_ec_class_method_and_read() {
+    local dir=$1
+    local ORIG_ARGS=$CEPH_ARGS
+    CEPH_ARGS+=' --osd_class_load_list=* --osd_class_default_list=* '
+    setup_osds 3 || return 1
+    CEPH_ARGS=$ORIG_ARGS
+
+    local poolname=pool-jerasure
+    create_optimized_pool $poolname || return 1
+    local pg=$(get_pg $poolname myobject)
+    local offset=65536
+    local wrong=0
+
+    dd if=/dev/urandom of=$dir/data bs=1024 count=64 2>/dev/null
+    printf answer | dd of=$dir/data conv=notrunc 2>/dev/null
+    rados --pool $poolname put myobject $dir/data || return 1
+    for read in first last; do
+        # writes behind the end of the object
+        timeout 200 python3 \
+            $CEPH_ROOT/qa/standalone/erasure-code/returnvec.py \
+            $poolname myobject $offset $read > $dir/answer || return 1
+        echo "read $read: $(cat $dir/answer)"
+        if [ "$(cat $dir/answer)" != "0 0 answer answer" ]; then
+            echo "WRONG myobject: not what the method and the read return"
+            wrong=1
+        fi
+        offset=$((offset + 4096))
+    done
+    pg_scrub $pg || return 1
+    # "fixing" if only the statistics are wrong
+    if grep -hE 'scrub : (fixing )?stat mismatch' $dir/osd.*.log; then
+        echo "WRONG $pg: a write was not counted once"
+        wrong=1
+    fi
+    [ $wrong = 0 ] || return 1
+
+    delete_erasure_coded_pool $poolname
+}
+
 # A new interval executes a write again that no OSD has logged yet. Here its
 # read waits for an OSD that is stopped. The output of a class method must not
 # come twice then.

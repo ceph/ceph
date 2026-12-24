@@ -848,6 +848,16 @@ public:
       num_write(0),
       inflightreads(0),
       lock_type(RWState::RWNONE) {}
+    /// Reset what the ops have changed. Keeps the results of reads and copies.
+    template <typename Message>
+    void begin_execution(Message &m) {
+      m.begin_execution([this](size_t i) { return op_finishers.contains(i); });
+      delta_stats = {};
+      watch_connects.clear();
+      watch_disconnects.clear();
+      notifies.clear();
+      notify_acks.clear();
+    }
     void reset_obs(ObjectContextRef obc) {
       new_obs = ObjectState(obc->obs.oi, obc->obs.exists);
       if (obc->ssc) {
@@ -973,12 +983,9 @@ protected:
    */
   bool get_rw_locks(bool write_ordered, OpContext *ctx);
 
-  /**
-   * After a read error on an EC pool: check that the op can read what it needs
-   * for its write, as long as it can still fail. The op then goes on after its
-   * ops, which are not executed again.
-   * @return true if the op waits for the check
-   */
+  /// After a read error on an EC pool: check that the op can read what it has
+  /// to read before it writes, while it can still fail. True if the op waits;
+  /// its ops are not executed again then. @see ECCommon::RMWPipeline
   bool check_rmw_reads(OpContext *ctx, int ops_result);
   SnapContext get_write_snapc(const MOSDOp &m);
 
@@ -1616,6 +1623,8 @@ protected:
 
   int do_read(OpContext *ctx, OSDOp& osd_op);
   int do_sparse_read(OpContext *ctx, OSDOp& osd_op);
+  int finish_async_read(
+    OpContext *ctx, const OSDOp& osd_op, OpFinisher& finisher);
   int do_writesame(OpContext *ctx, OSDOp& osd_op);
 
   bool pgls_filter(const PGLSFilter& filter, const hobject_t& sobj);

@@ -3494,6 +3494,14 @@ TEST(MOSDOp, begin_execution) {
     read.outdata.append("out");
     read.rval = -EIO;
   }
+
+  // an op that has its result already keeps it
+  m->ops[1].outdata.append("more");
+  m->begin_execution([](size_t i) { return i == 0; });
+  EXPECT_EQ(uint64_t(m->ops[0].op.extent.length), 8192u);
+  EXPECT_EQ(m->ops[0].outdata.to_str(), "out");
+  EXPECT_EQ(int(m->ops[0].rval), -EIO);
+  EXPECT_EQ(m->ops[1].outdata.length(), 0u);
 }
 
 /*

@@ -167,26 +167,27 @@ public:
     return snaps;
   }
 
-  /**
-   * begin_execution
-   *
-   * To be called each time before the OSD executes the ops. It can do so more
-   * than once with the same message, and the ops change their lengths and
-   * append to outdata.
-   */
-  void begin_execution() {
+  /// Call this before each execution of the ops: an earlier one has changed the
+  /// lengths in some of them, and their output. keep(i) tells if op i has its
+  /// result already, for example from an asynchronous read.
+  template <typename Keep>
+  void begin_execution(Keep &&keep) {
     if (received_ops.empty()) {
       for (const auto &osd_op : ops) {
 	received_ops.push_back(osd_op.op);
       }
     }
     ceph_assert(received_ops.size() == ops.size());
-    auto received = received_ops.begin();
-    for (auto &osd_op : ops) {
-      osd_op.op = *received++;
-      osd_op.outdata.clear();
-      osd_op.rval = 0;
+    for (size_t i = 0; i < ops.size(); ++i) {
+      if (!keep(i)) {
+	ops[i].op = received_ops[i];
+	ops[i].outdata.clear();
+	ops[i].rval = 0;
+      }
     }
+  }
+  void begin_execution() {
+    begin_execution([](size_t) { return false; });
   }
 
   /**
