@@ -662,6 +662,7 @@ class TestNew(object):
         assert self.mock_process_input[n - 1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph_cluster-1',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/VolGroup/target_volume',
             '--command', 'bluefs-bdev-new-db']
 
@@ -817,6 +818,7 @@ class TestNew(object):
         assert self.mock_process_input[n - 1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph_cluster-1',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/VolGroup/target_volume',
             '--command', 'bluefs-bdev-new-db']
 
@@ -881,6 +883,7 @@ class TestNew(object):
         assert self.mock_process_input[n - 1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/cluster-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/VolGroup/target_volume',
             '--command', 'bluefs-bdev-new-wal']
 
@@ -992,6 +995,7 @@ class TestNew(object):
         assert self.mock_process_input[n - 1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/cluster-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/VolGroup/target_volume',
             '--command', 'bluefs-bdev-new-wal']
 
@@ -1061,6 +1065,7 @@ class TestNew(object):
         assert self.mock_process_input[n - 1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/cluster-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/mapper/target_uuid',
             '--command', 'bluefs-bdev-new-wal']
 
@@ -1323,6 +1328,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/VolGroup/lv2_new',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block',
@@ -1440,6 +1446,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/mapper/new-db-uuid',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block',
@@ -1603,6 +1610,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/VolGroup/lv2_new',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block',
@@ -1726,6 +1734,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/VolGroup/lv2_new',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block',
@@ -1853,6 +1862,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/VolGroup/lv2_new',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block',
@@ -1998,6 +2008,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/dev/mapper/new-db-uuid',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block',
@@ -2225,6 +2236,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/var/lib/ceph/osd/ceph-2/block.db',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block']
@@ -2371,6 +2383,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/var/lib/ceph/osd/ceph-2/block.db',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block']
@@ -2476,6 +2489,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/var/lib/ceph/osd/ceph-2/block.db',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block',
@@ -2570,6 +2584,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/var/lib/ceph/osd/ceph-2/block',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block.wal']
@@ -2689,6 +2704,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/var/lib/ceph/osd/ceph-2/block.db',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block',
@@ -2862,6 +2878,7 @@ Example calls for supported scenarios:
         assert self. mock_process_input[n-1] == [
             'ceph-bluestore-tool',
             '--path', '/var/lib/ceph/osd/ceph-2',
+            '--yes-i-really-mean-it',
             '--dev-target', '/var/lib/ceph/osd/ceph-2/block.db',
             '--command', 'bluefs-bdev-migrate',
             '--devs-source', '/var/lib/ceph/osd/ceph-2/block',
