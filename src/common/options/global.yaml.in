@@ -3579,6 +3579,27 @@ options:
   see_also:
   - bluestore_omap_single_delete
   with_legacy: true
+- name: osd_snap_mapper_single_delete
+  type: bool
+  level: dev
+  desc: Remove snap to object mapping keys with a RocksDB SingleDelete
+  long_desc: Experimental, for testing. It takes effect only on an OSD created
+    with it, which records the choice in the OSD's metadata - a mapping key that
+    was removed with a regular delete and then set again can come back after its
+    single delete. Once the OSD starts without it, or bluestore_omap_single_delete
+    is turned off, the OSD removes mapping keys with regular deletes for good. Each
+    mapping key (SNA_) is set once when a clone gains a snap and removed once when
+    the snap is trimmed or the clone is removed. Object keys (OBJ_) are rewritten
+    when a clone's snaps change and always use a regular delete. Not used by
+    crimson.
+  default: false
+  services:
+  - osd
+  flags:
+  - create
+  - startup
+  see_also:
+  - bluestore_omap_single_delete
 - name: osd_pg_log_trim_max
   type: uint
   level: advanced
@@ -7702,12 +7723,14 @@ options:
   type: bool
   level: advanced
   desc: Honour the single-delete hint on omap key removals
-  long_desc: With osd_pg_log_single_delete, the OSD marks removals of PG log keys
-    that were written exactly once. BlueStore removes the marked keys with a RocksDB
-    SingleDelete when this is true, and with a regular delete when it is false.
+  long_desc: With osd_pg_log_single_delete or osd_snap_mapper_single_delete, the OSD
+    marks removals of PG log keys and snap mapping keys that were written exactly
+    once. BlueStore removes the marked keys with a RocksDB SingleDelete when this is
+    true, and with a regular delete when it is false.
   default: true
   see_also:
   - osd_pg_log_single_delete
+  - osd_snap_mapper_single_delete
   with_legacy: true
 - name: bluestore_onode_single_delete
   type: str

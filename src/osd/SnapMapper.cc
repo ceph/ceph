@@ -266,13 +266,53 @@ int OSDriver::get_next_or_current(
     uint32_t match,  ///< [in] pgid
     uint32_t bits,   ///< [in] current split bits
     int64_t pool,    ///< [in] pool
-    shard_id_t shard ///< [in] shard
+    shard_id_t shard, ///< [in] shard
+    const std::atomic<bool> *single_delete
     )
     : cct(cct), backend(driver), mask_bits(bits), match(match), pool(pool),
-      shard(shard), shard_prefix(make_shard_prefix(shard)) {
+      shard(shard), shard_prefix(make_shard_prefix(shard)),
+      single_delete_mappings(single_delete)
+  {
     dout(10) << *this << __func__ << dendl;
     update_bits(mask_bits);
   }
+
+#ifndef WITH_CRIMSON
+static const std::string single_delete_meta = "snap_mapper_single_delete";
+
+int SnapMapper::mkfs_single_delete(CephContext *cct, ObjectStore *store)
+{
+  if (!cct->_conf.get_val<bool>("osd_snap_mapper_single_delete")) {
+    return 0;
+  }
+  return store->write_meta(single_delete_meta, "1");
+}
+
+int SnapMapper::start_single_delete(
+  CephContext *cct,
+  ObjectStore *store,
+  bool follow_option,
+  std::atomic<bool> *single_delete)
+{
+  *single_delete = false;
+  std::string val;
+  if (store->read_meta(single_delete_meta, &val) < 0 || val != "1") {
+    return 0;
+  }
+  if ((follow_option &&
+       !cct->_conf.get_val<bool>("osd_snap_mapper_single_delete")) ||
+      !cct->_conf->bluestore_omap_single_delete) {
+    return stop_single_delete(store);
+  }
+  *single_delete = true;
+  return 0;
+}
+
+int SnapMapper::stop_single_delete(ObjectStore *store)
+{
+  return store->write_meta(single_delete_meta, "0");
+}
+#endif
 
 string SnapMapper::get_prefix(int64_t pool, snapid_t snap)
 {
@@ -672,7 +712,7 @@ int SnapMapper::update_snaps(
       dout(20) << __func__ << " rm " << i << dendl;
     }
   }
-  backend.remove_keys(to_remove, t);
+  backend.remove_keys(to_remove, t, use_single_delete());
   return 0;
 }
 
@@ -862,7 +902,7 @@ int SnapMapper::_remove_oid(
       dout(20) << *this << __func__ << "::rm " << i << dendl;
     }
   }
-  backend.remove_keys(to_remove, t);
+  backend.remove_keys(to_remove, t, use_single_delete());
   return 0;
 }
 

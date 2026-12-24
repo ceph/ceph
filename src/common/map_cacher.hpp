@@ -42,6 +42,13 @@ public:
     const std::set<K> &to_remove ///< [in] keys to remove
     ) = 0;
 
+  /// Remove keys that were each set once since they were last removed
+  virtual void remove_keys_single(
+    const std::set<K> &to_remove ///< [in] keys to remove
+    ) {
+    remove_keys(to_remove);
+  }
+
   /// Add context to fire when data is readable
   virtual void add_callback(
     Context *c ///< [in] Context to fire on readable
@@ -224,7 +231,8 @@ public:
   /// Adds operation removing keys to Transaction
   void remove_keys(
     const std::set<K> &keys,  ///< [in]
-    Transaction<K, V> *t ///< [out] transaction to use
+    Transaction<K, V> *t, ///< [out] transaction to use
+    bool single = false   ///< [in] each key was set once since last removed
     ) {
     std::set<VPtr> vptrs;
     for (auto i = keys.begin(); i != keys.end(); ++i) {
@@ -233,7 +241,11 @@ public:
       *ip = empty;
       vptrs.insert(ip);
     }
-    t->remove_keys(keys);
+    if (single) {
+      t->remove_keys_single(keys);
+    } else {
+      t->remove_keys(keys);
+    }
     t->add_callback(new TransHolder(vptrs));
   }
 
