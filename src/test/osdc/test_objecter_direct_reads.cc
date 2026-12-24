@@ -38,6 +38,7 @@
 #include <boost/asio/io_context.hpp>
 
 #include "common/Cond.h"
+#include "common/perf_counters_collection.h"
 #include "crush/CrushWrapper.h"
 #include "global/global_context.h"
 #include "include/rados.h"
@@ -279,6 +280,18 @@ protected:
 
   // The single-chunk read 4K~4K goes directly to osd.1, which holds shard 1.
   // Once the PG starts a new interval, it is redriven to the primary.
+  static uint64_t counter(const std::string& name)
+  {
+    uint64_t value = 0;
+    g_ceph_context->get_perfcounters_collection()->with_counters(
+      [&](const PerfCountersCollectionImpl::CounterMap& counters) {
+	auto i = counters.find("objecter." + name);
+	ceph_assert(i != counters.end());
+	value = i->second.data->u64.load();
+      });
+    return value;
+  }
+
   void direct_read_redriven_on_new_interval(
     const std::function<void()>& new_interval, int new_primary)
   {
@@ -301,6 +314,26 @@ protected:
 TEST_F(TestSplitOpMapChange, ECSplitReadRedrivesWhenMinSizeChanges)
 {
   split_read_redriven_on_new_interval([this] { raise_min_size(); });
+}
+
+// The split-read parent is held in splitop_session and never reaches
+// _send_op_account(); it must still increment op_active when enrolled.
+TEST_F(TestSplitOpMapChange, ECSplitReadParentCountsOpActive)
+{
+  ASSERT_EQ(0u, counter("op_active"));
+
+  submit_read(0, 2 * chunk_size, CEPH_OSD_FLAG_BALANCE_READS);
+  ASSERT_EQ(1u, sent_to(primary).size());
+  ASSERT_EQ(1u, sent_to(shard1_osd).size());
+  // parent plus two sub-ops
+  ASSERT_EQ(3u, counter("op_active"));
+
+  reply(primary, cons[primary]->sent.back());
+  ASSERT_EQ(2u, counter("op_active"));
+
+  reply(shard1_osd, cons[shard1_osd]->sent.back());
+  EXPECT_EQ(0, done.wait_for(0));
+  ASSERT_EQ(0u, counter("op_active"));
 }
 
 TEST_F(TestSplitOpMapChange, ECSplitReadRedrivesWhenOtherShardOsdDown)
