@@ -7,6 +7,7 @@ add_executable(crimson-osd
   lsan_suppressions.cc
   main.cc
   main_config_bootstrap_helpers.cc
+  pgo_dump.cc
   osd.cc
   osd_meta.cc
   pg.cc
@@ -80,6 +81,27 @@ if(HAS_VTA)
   set_source_files_properties(main.cc
     PROPERTIES COMPILE_FLAGS -fno-var-tracking-assignments)
 endif()
+string(TOUPPER "${WITH_CRIMSON_PGO}" _crimson_pgo_mode)
+if(_crimson_pgo_mode STREQUAL "GENERATE")
+  set_property(SOURCE pgo_dump.cc APPEND PROPERTY
+    COMPILE_DEFINITIONS "CRIMSON_PGO_GENERATE=1")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set_property(SOURCE pgo_dump.cc APPEND PROPERTY
+      COMPILE_OPTIONS "-fno-profile-generate")
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE pgo_dump.cc APPEND PROPERTY
+      COMPILE_OPTIONS "-fno-profile-instr-generate")
+  endif()
+elseif(_crimson_pgo_mode STREQUAL "USE")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set_property(SOURCE pgo_dump.cc APPEND PROPERTY
+      COMPILE_OPTIONS "-fno-profile-use")
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE pgo_dump.cc APPEND PROPERTY
+      COMPILE_OPTIONS "-fno-profile-instr-use")
+  endif()
+endif()
+unset(_crimson_pgo_mode)
 target_link_libraries(crimson-osd
   legacy-option-headers
   crimson-admin
