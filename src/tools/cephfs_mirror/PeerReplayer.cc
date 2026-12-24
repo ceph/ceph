@@ -97,6 +97,9 @@ namespace {
 
 const std::string PEER_CONFIG_KEY_PREFIX = "cephfs/mirror/peer";
 
+// default client_oc_max_dirty of the remote mount
+const uint64_t REMOTE_MOUNT_MAX_DIRTY = 512 * 1024 * 1024;
+
 // Matches the mgr mirroring omap read batch size (dir_map/load.py MAX_RETURN).
 constexpr size_t SYNC_STAT_OMAP_LOAD_BATCH_SIZE = 256;
 
@@ -620,6 +623,16 @@ int PeerReplayer::init() {
          << dendl;
     return r;
   }
+
+  // All the file data is written through the remote mount, and with a slow
+  // or far away peer the write throughput is bound by how much dirty data
+  // the client may hold. Set as a default, a configured value still wins.
+  auto remote_cct = reinterpret_cast<CephContext*>(m_remote_cluster->cct());
+  remote_cct->_conf.set_val_default("client_oc_max_dirty",
+                                    stringify(REMOTE_MOUNT_MAX_DIRTY));
+  dout(10) << ": remote mount client_oc_max_dirty="
+           << remote_cct->_conf.get_val<Option::size_t>("client_oc_max_dirty")
+           << dendl;
 
   r = mount(m_remote_cluster, remote_filesystem, false, &m_remote_mount);
   if (r < 0) {
