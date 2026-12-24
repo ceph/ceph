@@ -439,18 +439,8 @@ private:
     const hobject_t& hoid,
     const chunk_result_t::shard_mismatches_t& mismatches);
 
-  /**
-   * log_snapset_errors
-   *
-   * Log detailed error messages for an inconsistent snapset to the cluster log.
-   * This matches the classic OSD behavior where snapset errors are logged
-   * with specific details about what's wrong (missing clones, unexpected clones, etc).
-   *
-   * @param snapset_error The inconsistent snapset with error details
-   */
-  void log_snapset_errors(
-    const inconsistent_snapset_wrapper& snapset_error,
-    const std::map<hobject_t, hobject_t>& object_hoids);
+  /// Log the messages of the snapset check to the cluster log
+  void log_snapset_errors(const chunk_result_t &result);
 
   /**
    * scrub_process_inconsistent

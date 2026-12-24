@@ -112,7 +112,7 @@ function create_scenario() {
     rados -p $poolname put obj1 $TESTDATA
     rados -p $poolname put obj5 $TESTDATA
     rados -p $poolname put obj3 $TESTDATA
-    for i in `seq 6 15`
+    for i in `seq 6 14`
      do rados -p $poolname put obj${i} $TESTDATA
     done
 

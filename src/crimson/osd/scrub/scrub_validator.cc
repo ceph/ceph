@@ -64,8 +64,10 @@ struct shard_evaluation_t {
   bool can_be_auth{true};
 
   std::optional<object_info_t> object_info;
+  std::string object_info_error;  // why it cannot be decoded
   std::optional<SnapSet> snapset;
   snapset_status_t snapset_status{snapset_status_t::OK};
+  std::string snapset_error;  // why it cannot be decoded
   ceph::buffer::list snapset_bl;  // Raw snapset buffer for error reporting
 
   size_t omap_keys{0};
@@ -152,9 +154,10 @@ shard_evaluation_t evaluate_object_shard(
       try {
         auto bliter = xiter->second.cbegin();
         ::decode(*(ret.object_info), bliter);
-      } catch (...) {
+      } catch (const std::exception &e) {
         ret.shard_info.set_info_corrupted();
         ret.object_info = std::nullopt;
+        ret.object_info_error = e.what();
       }
     }
   }
@@ -184,13 +187,10 @@ shard_evaluation_t evaluate_object_shard(
         auto bliter = xiter->second.cbegin();
         ::decode(*(ret.snapset), bliter);
         ret.snapset_status = snapset_status_t::OK;
-      } catch (const ceph::buffer::malformed_input&) {
+      } catch (const std::exception &e) {
         ret.snapset = std::nullopt;
         ret.snapset_status = snapset_status_t::CORRUPTED;
-        ret.shard_info.set_snapset_corrupted();
-      } catch (const ceph::buffer::error&) {
-        ret.snapset = std::nullopt;
-        ret.snapset_status = snapset_status_t::CORRUPTED;
+        ret.snapset_error = e.what();
         ret.shard_info.set_snapset_corrupted();
       }
     }
@@ -370,9 +370,17 @@ librados::obj_err_t compare_candidate_to_authoritative(
 
 struct object_evaluation_t {
   std::optional<inconsistent_obj_wrapper> inconsistency;
+
+  // The copy that the snapset check and the statistics look at: the
+  // authoritative one or, if there is none, the one of the primary.  false if
+  // the primary does not have the object either.
+  // Matches classic ScrubBackend::m_cleaned_meta_map.
+  bool present{false};
   std::optional<object_info_t> object_info;
+  std::string object_info_error;
   std::optional<SnapSet> snapset;
   snapset_status_t snapset_status{snapset_status_t::OK};
+  std::string snapset_error;
   ceph::buffer::list snapset_bl;  // Raw snapset buffer for error reporting
   uint64_t size{0};  // Actual size from scrub map
   shard_id_t size_shard{shard_id_t::NO_SHARD};  // the shard with this size
@@ -601,10 +609,6 @@ object_evaluation_t evaluate_object(
   object_evaluation_t ret;
   inconsistent_obj_wrapper iow{hoid};
 
-  // Get actual size from authoritative shard
-  ret.size = auth_eval.shard_info.size;
-  ret.size_shard = auth_eval.source.shard;
-
   // Match classic behavior: only an error-free shard is eligible as
   // authoritative source. If no such shard exists, comparisons are skipped.
   bool use_auth = auth_eval.can_be_auth &&
@@ -616,17 +620,38 @@ object_evaluation_t evaluate_object(
                   [](const auto &e) { return e.snapset.has_value(); })) {
     use_auth = true; // we will re-select actual_auth below
   }
+
+  {
+    auto checked = use_auth ? &auth_eval : nullptr;
+    if (!checked) {
+      auto primary = std::find_if(
+        shards.begin(), shards.end(),
+        [](const auto &cand) { return cand.is_primary(); });
+      if (primary != shards.end() &&
+          !primary->shard_info.has_shard_missing()) {
+        checked = &*primary;
+      }
+    }
+    if (checked) {
+      ret.present = true;
+      ret.object_info = checked->object_info;
+      ret.object_info_error = checked->object_info_error;
+      ret.snapset = checked->snapset;
+      ret.snapset_status = checked->snapset_status;
+      ret.snapset_error = checked->snapset_error;
+      ret.snapset_bl = checked->snapset_bl;
+      ret.size = checked->shard_info.size;
+      ret.size_shard = checked->source.shard;
+      ret.omap_keys = checked->omap_keys;
+      ret.omap_bytes = checked->omap_bytes;
+    }
+  }
+
   if (use_auth) {
     // Use the selected authoritative shard. Classic scrub does not switch to a
     // different shard just because the auth copy lacks snapset/object_info.
     shard_evaluation_t *actual_auth = &auth_eval;
 
-    ret.object_info = actual_auth->object_info;
-    ret.omap_keys = actual_auth->omap_keys;
-    ret.omap_bytes = actual_auth->omap_bytes;
-    ret.snapset = actual_auth->snapset;
-    ret.snapset_status = actual_auth->snapset_status;
-    ret.snapset_bl = actual_auth->snapset_bl;
     if (actual_auth->object_info &&
         actual_auth->object_info->size > policy.max_object_size) {
       iow.set_size_too_large();
@@ -722,41 +747,6 @@ object_evaluation_t evaluate_object(
       ret.fix_digest = true;
       actual_auth->shard_info.clear_data_digest_mismatch_info();
     }
-  } else if (maps.size() == 1) {
-    // Comparison is intentionally skipped when auth has blocking shallow errors.
-    // For single-copy pools, preserve auth shard metadata so snapshot validation
-    // can still report SNAPSET_MISSING/SNAPSET_CORRUPTED and related clone errors.
-    // For replicated pools, keep legacy behavior and let fallback select a
-    // usable shard, avoiding extra object-error counting for replica-local
-    // snapset corruption in multi-shard scenarios.
-    ret.object_info = auth_eval.object_info;
-    ret.omap_keys = auth_eval.omap_keys;
-    ret.omap_bytes = auth_eval.omap_bytes;
-    ret.snapset = auth_eval.snapset;
-    ret.snapset_status = auth_eval.snapset_status;
-    ret.snapset_bl = auth_eval.snapset_bl;
-  }
-
-  // Fallback for head objects: if object_info is still missing, try to get it from any shard
-  if (hoid.is_head() && !ret.object_info.has_value()) {
-    for (auto it = shards.rbegin(); it != shards.rend(); ++it) {
-      if (!it->shard_info.has_shard_missing() && it->object_info.has_value()) {
-        ret.object_info = it->object_info;
-        break;
-      }
-    }
-  }
-
-  // Fallback for head objects: if snapset is still missing, try to get it from any shard
-  if (hoid.is_head() && !ret.snapset.has_value()) {
-    for (auto it = shards.rbegin(); it != shards.rend(); ++it) {
-      if (!it->shard_info.has_shard_missing() && it->snapset.has_value()) {
-        ret.snapset = it->snapset;
-        ret.snapset_bl = it->snapset_bl;
-        ret.snapset_status = it->snapset_status;
-        break;
-      }
-    }
   }
 
   // In single-copy pools (maps.size() == 1), single-shard errors should be
@@ -818,134 +808,152 @@ object_evaluation_t evaluate_object(
   return ret;
 }
 
-using clone_meta_list_t = std::list<std::pair<hobject_t, object_info_t>>;
-
+/// what the snapset check needs to know about an object
 struct clone_info_t {
   hobject_t hoid;
   std::optional<object_info_t> oi;
-  std::optional<uint64_t> size;
+  std::string oi_error;  // why there is no oi, empty if it is missing
+  uint64_t size{0};
   shard_id_t size_shard{shard_id_t::NO_SHARD};  // the shard with this size
-  bool has_info() const { return oi.has_value(); }
+};
+
+struct head_info_t : clone_info_t {
+  std::optional<SnapSet> snapset;
+  snapset_status_t snapset_status{snapset_status_t::OK};
+  std::string snapset_error;  // why it cannot be decoded
+  ceph::buffer::list snapset_bl;
 };
 
 using all_clones_list_t = std::list<clone_info_t>;
 
-struct snapset_evaluation_result_t {
-  std::optional<inconsistent_snapset_wrapper> head_error;
-  std::vector<inconsistent_snapset_wrapper> clone_errors;
-  // Classic-compatible log messages generated while the SnapSet is in scope.
-  // ERR messages first, then INF messages (N missing clone(s) summary).
-  // Stored as (level, message) pairs where level is 'E' or 'I'.
-  std::vector<std::pair<char, std::string>> log_messages;
+/**
+ * snapset_log_t
+ *
+ * The messages of the snapset check, as (level, message) pairs where level is
+ * 'E' or 'I'.  They are those of classic ScrubBackend::scrub_snapshot_metadata(),
+ * which counts one shallow error for each error message.  So does
+ * validate_chunk().
+ */
+struct snapset_log_t {
+  const chunk_validation_policy_t &policy;
+  std::vector<std::pair<char, std::string>> messages;
+
+  void add(char level, const hobject_t &hoid, std::string_view what) {
+    messages.emplace_back(
+      level, fmt::format("{} {} {} : {}",
+                         policy.mode_desc, policy.pgid, hoid, what));
+  }
+  void error(const hobject_t &hoid, std::string_view what) {
+    add('E', hoid, what);
+  }
+  void info(const hobject_t &hoid, std::string_view what) {
+    add('I', hoid, what);
+  }
 };
+
+struct snapset_evaluation_result_t {
+  inconsistent_snapset_wrapper head_error;
+  std::vector<inconsistent_snapset_wrapper> clone_errors;
+};
+
+/// the checks of a head or a clone that need no snapset
+void evaluate_object_info(
+  const chunk_validation_policy_t &policy,
+  const clone_info_t &obj,
+  inconsistent_snapset_wrapper &error,
+  snapset_log_t &log)
+{
+  if (!obj.oi) {
+    if (obj.oi_error.empty()) {
+      log.error(obj.hoid, fmt::format("no '{}' attr", OI_ATTR));
+    } else {
+      log.error(obj.hoid, fmt::format("can't decode '{}' attr {}",
+                                      OI_ATTR, obj.oi_error));
+      error.set_info_corrupted();
+    }
+    error.set_info_missing();
+    return;
+  }
+  const uint64_t ondisk_size =
+    policy.logical_to_ondisk_size(obj.oi->size, obj.size_shard);
+  if (obj.size != ondisk_size) {
+    log.error(
+      obj.hoid,
+      fmt::format("on disk size ({}) does not match object info size ({}) "
+                  "adjusted for ondisk to ({})",
+                  obj.size, obj.oi->size, ondisk_size));
+    error.set_size_mismatch();
+  }
+}
+
+/// a clone that no snapset lists
+inconsistent_snapset_wrapper evaluate_unexpected_clone(
+  const chunk_validation_policy_t &policy,
+  const clone_info_t &clone,
+  std::string_view what,
+  snapset_log_t &log)
+{
+  inconsistent_snapset_wrapper error{clone.hoid};
+  evaluate_object_info(policy, clone, error, log);
+  log.error(clone.hoid, what);
+  error.set_headless();
+  return error;
+}
+
+/// whether SnapSet::get_clone_bytes() can be called
+bool has_valid_overlap(const SnapSet &snapset, snapid_t clone)
+{
+  const auto size = snapset.clone_size.find(clone);
+  const auto overlap = snapset.clone_overlap.find(clone);
+  return size != snapset.clone_size.end() &&
+    overlap != snapset.clone_overlap.end() &&
+    size->second >= static_cast<uint64_t>(overlap->second.size());
+}
 
 snapset_evaluation_result_t evaluate_snapset(
   DoutPrefixProvider &dpp,
   const chunk_validation_policy_t &policy,
-  const hobject_t &hoid,
-  const std::optional<SnapSet> &maybe_snapset,
-  snapset_status_t snapset_status,
-  const ceph::buffer::list &snapset_bl,
+  const head_info_t &head,
   const all_clones_list_t &clones,
-  const std::optional<object_info_t> &head_oi,
-  uint64_t head_actual_size,
-  shard_id_t head_size_shard)
+  snapset_log_t &log)
 {
   LOG_PREFIX(evaluate_snapset);
-  const spg_t &pgid = policy.pgid;
-  const std::string &mode_desc = policy.mode_desc;
+  const hobject_t &hoid = head.hoid;
   snapset_evaluation_result_t result;
   inconsistent_snapset_wrapper ret{hoid};
 
-  // Store snapset buffer for JSON output only when we have a real head snapset
-  // payload to report. Missing/corrupted snapsets and headless clone groups
-  // should not synthesize a dump payload.
-  if (maybe_snapset && snapset_bl.length() > 0) {
-    ret.ss_bl = snapset_bl;
-  }
+  evaluate_object_info(policy, head, ret, log);
 
-  const bool head_exists = head_oi.has_value() || maybe_snapset.has_value() ||
-                           snapset_status != snapset_status_t::OK;
-  const bool has_snapset_payload = snapset_bl.length() > 0;
-
-  // Handle snapset missing or corrupted
-  if (snapset_status == snapset_status_t::MISSING) {
-    ret.set_snapset_missing();
+  if (!head.snapset) {
+    if (head.snapset_status == snapset_status_t::CORRUPTED) {
+      ret.set_snapset_corrupted();
+      log.error(hoid, fmt::format("can't decode '{}' attr {}",
+                                  SS_ATTR, head.snapset_error));
+    } else {
+      ret.set_snapset_missing();
+      log.error(hoid, fmt::format("no '{}' attr", SS_ATTR));
+    }
     for (auto clone = clones.rbegin(); clone != clones.rend(); ++clone) {
       ret.set_clone(clone->hoid.snap);
-      inconsistent_snapset_wrapper clone_error{clone->hoid};
-      if (!clone->has_info()) {
-        clone_error.set_info_missing();
-      }
-      clone_error.set_headless();
-      result.clone_errors.push_back(clone_error);
-      // Classic: "clone ignored due to missing snapset"
-      result.log_messages.emplace_back('E',
-        fmt::format("{} {} {} : clone ignored due to missing snapset",
-                    mode_desc, pgid, clone->hoid));
-    }
-    result.head_error = ret;
-    return result;
-  } else if (snapset_status == snapset_status_t::CORRUPTED) {
-    ret.set_snapset_corrupted();
-    result.head_error = ret;
-    return result;
-  }
-
-  // If there is no decoded snapset, distinguish between:
-  // - no head metadata at all: standalone headless clone/object
-  // - head exists but snapset missing/corrupt: handled above
-  // - snapset metadata exists without object_info: still evaluate against it
-  if (!maybe_snapset) {
-    if (!head_exists && !has_snapset_payload) {
-      ret.set_headless();
-    }
-    // Even if head has no snapset, we still need to output a head record
-    // (possibly with errors like size_mismatch if head_oi exists).
-    result.head_error = ret;
-    return result;
-  }
-
-  auto snapset = *maybe_snapset;
-
-  // Check head size mismatch vs OI-recorded size.
-  // Classic: "on disk size (X) does not match object info size (Y) adjusted for ondisk to (Z)"
-  const uint64_t head_ondisk_size = head_oi ?
-    policy.logical_to_ondisk_size(head_oi->size, head_size_shard) : 0;
-  if (head_oi && head_actual_size != head_ondisk_size) {
-    ret.set_size_mismatch();
-    result.log_messages.emplace_back('E',
-      fmt::format("{} {} {} : on disk size ({}) does not match object info size ({}) "
-                  "adjusted for ondisk to ({})",
-                  mode_desc, pgid, hoid,
-                  head_actual_size, head_oi->size, head_ondisk_size));
-  }
-
-  // When snapset exists but clones list is empty while clones exist,
-  // these clones should be reported as headless and head should have extra_clones.
-  if (snapset.clones.empty() && !clones.empty()) {
-    for (const auto& clone : clones) {
-      // Record extra clone in head error
-      ret.set_clone(clone.hoid.snap);
-      // Generate independent clone_error for headless clone
-      inconsistent_snapset_wrapper clone_error{clone.hoid};
-      if (!clone.has_info()) {
-        clone_error.set_info_missing();
-      }
-      clone_error.set_headless();
-      result.clone_errors.push_back(clone_error);
+      result.clone_errors.push_back(
+        evaluate_unexpected_clone(
+          policy, *clone, "clone ignored due to missing snapset", log));
     }
     result.head_error = ret;
     return result;
   }
+
+  // for the JSON output
+  ret.ss_bl = head.snapset_bl;
+  auto snapset = *head.snapset;
 
   // Normalize dump payload for head snapset reporting to match the standalone
   // oracle: malformed overlap metadata that fully covers the clone/head payload
   // should be rendered as an empty overlap in the dumped snapset.
   // The overlaps are in terms of the logical size of the head, which an EC
   // shard has only in its object info.
-  const uint64_t head_size = !policy.is_ec() ? head_actual_size :
-    (head_oi ? head_oi->size : 0);
+  const uint64_t head_size = !policy.is_ec() ? head.size :
+    (head.oi ? head.oi->size : 0);
   bool normalized_dump = false;
   for (auto clone : snapset.clones) {
     auto overlap_it = snapset.clone_overlap.find(clone);
@@ -988,9 +996,7 @@ snapset_evaluation_result_t evaluate_snapset(
   // Classic: "scrub {pgid} {hoid} : snaps.seq not set"
   if (!snapset.clones.empty() && snapset.seq == 0) {
     ret.set_snapset_error();
-    result.log_messages.emplace_back('E',
-      fmt::format("{} {} {} : snaps.seq not set",
-                  mode_desc, pgid, hoid));
+    log.error(hoid, "snaps.seq not set");
   }
 
   std::vector<clone_info_t> actual_clones(clones.begin(), clones.end());
@@ -1021,13 +1027,11 @@ snapset_evaluation_result_t evaluate_snapset(
     auto it = std::find_if(actual_clones.begin(), actual_clones.end(),
                            [snap](const clone_info_t& c) { return c.hoid.snap == snap; });
     ceph_assert(it != actual_clones.end());
-    inconsistent_snapset_wrapper clone_error{it->hoid};
-    if (!it->has_info()) clone_error.set_info_missing();
-    clone_error.set_headless();
-    result.clone_errors.push_back(clone_error);
+    result.clone_errors.push_back(
+      evaluate_unexpected_clone(policy, *it, "is an unexpected clone", log));
   }
 
-  // Generate size_mismatch errors for matched clones (intersection of sets)
+  // Generate the errors of the matched clones (intersection of sets)
   std::vector<snapid_t> matched_snaps;
   for (auto snap : snapset.clones) {
     if (actual_set.find(snap) != actual_set.end())
@@ -1037,86 +1041,29 @@ snapset_evaluation_result_t evaluate_snapset(
     auto it = std::find_if(actual_clones.begin(), actual_clones.end(),
                            [snap](const clone_info_t& c) { return c.hoid.snap == snap; });
     ceph_assert(it != actual_clones.end());
-    bool clone_error = false;
-    auto size_it = snapset.clone_size.find(snap);
-    if (size_it == snapset.clone_size.end()) {
-      if (it->has_info()) {
-        clone_error = true;
-        // Classic: "is missing in clone_size"
-        result.log_messages.emplace_back('E',
-          fmt::format("{} {} {} : is missing in clone_size",
-                      mode_desc, pgid, it->hoid));
-      }
+    inconsistent_snapset_wrapper clone_error{it->hoid};
+    evaluate_object_info(policy, *it, clone_error, log);
+    // the normalized snapset is for the output only
+    const auto size_it = head.snapset->clone_size.find(snap);
+    if (size_it == head.snapset->clone_size.end()) {
+      clone_error.set_size_mismatch();
+      log.error(it->hoid, "is missing in clone_size");
     } else {
-      // Prefer observed clone size from scrub map. This catches data-size
-      // corruption even when object_info still carries the old logical size.
-      bool size_mismatch = false;
-      if (it->size.has_value()) {
-        // Classic: "on disk size (X) does not match object info size (Y)..."
-        // emitted when the on-disk size differs from the OI-recorded size.
-        const uint64_t oi_ondisk_size = it->oi ?
-          policy.logical_to_ondisk_size(it->oi->size, it->size_shard) : 0;
-        if (it->oi && *it->size != oi_ondisk_size) {
-          size_mismatch = true;
-          result.log_messages.emplace_back('E',
-            fmt::format("{} {} {} : on disk size ({}) does not match object info size ({}) "
-                        "adjusted for ondisk to ({})",
-                        mode_desc, pgid, it->hoid,
-                        *it->size, it->oi->size, oi_ondisk_size));
-        }
-        // Different logical sizes can give an EC shard the same size on disk,
-        // so compare the logical sizes as well.
-        if (policy.logical_to_ondisk_size(size_it->second, it->size_shard) !=
-              *it->size ||
-            (policy.is_ec() && it->oi && it->oi->size != size_it->second)) {
-          size_mismatch = true;
-          // Classic: "size X != clone_size Y" (using oi->size as classic does)
-          uint64_t oi_size = it->oi ? it->oi->size : *it->size;
-          result.log_messages.emplace_back('E',
-            fmt::format("{} {} {} : size {} != clone_size {}",
-                        mode_desc, pgid, it->hoid,
-                        oi_size, size_it->second));
-        }
-      } else if (!it->has_info() || size_it->second != it->oi->size) {
-        size_mismatch = true;
-        if (it->has_info()) {
-          // Classic: "size X != clone_size Y"
-          result.log_messages.emplace_back('E',
-            fmt::format("{} {} {} : size {} != clone_size {}",
-                        mode_desc, pgid, it->hoid,
-                        it->oi->size, size_it->second));
-        }
+      if (it->oi && it->oi->size != size_it->second) {
+        clone_error.set_size_mismatch();
+        log.error(it->hoid, fmt::format("size {} != clone_size {}",
+                                        it->oi->size, size_it->second));
       }
-      if (size_mismatch) clone_error = true;
-
-      // Check overlap consistency
-      auto overlap_it = snapset.clone_overlap.find(snap);
-      if (overlap_it != snapset.clone_overlap.end()) {
-        uint64_t remaining = size_it->second;
-        for (auto it2 = overlap_it->second.begin(); it2 != overlap_it->second.end(); ++it2) {
-          if (remaining < it2.get_len()) {
-            clone_error = true;
-            result.log_messages.emplace_back('E',
-              fmt::format("{} {} {} : bad interval_set in clone_overlap",
-                          mode_desc, pgid, it->hoid));
-            break;
-          }
-          remaining -= it2.get_len();
-        }
-      } else {
-        if (it->has_info()) {
-          clone_error = true;
-          // Classic: "is missing in clone_overlap"
-          result.log_messages.emplace_back('E',
-            fmt::format("{} {} {} : is missing in clone_overlap",
-                        mode_desc, pgid, it->hoid));
-        }
+      if (!head.snapset->clone_overlap.count(snap)) {
+        clone_error.set_size_mismatch();
+        log.error(it->hoid, "is missing in clone_overlap");
+      } else if (!has_valid_overlap(*head.snapset, snap)) {
+        clone_error.set_size_mismatch();
+        log.error(it->hoid, "bad interval_set in clone_overlap");
       }
     }
-    if (clone_error) {
-      inconsistent_snapset_wrapper clone_error_wrapper{it->hoid};
-      clone_error_wrapper.set_size_mismatch();
-      result.clone_errors.push_back(clone_error_wrapper);
+    if (clone_error.errors) {
+      result.clone_errors.push_back(clone_error);
     }
   }
   // Apply missing and extra clones in descending order to match expected output
@@ -1132,14 +1079,11 @@ snapset_evaluation_result_t evaluate_snapset(
       ++missing_count;
       hobject_t clone_hoid = hoid;
       clone_hoid.snap = snap;
-      result.log_messages.emplace_back('E',
-        fmt::format("{} {} {} : expected clone {} {} missing",
-                    mode_desc, pgid, hoid, clone_hoid, missing_count));
+      log.error(hoid, fmt::format("expected clone {} {} missing",
+                                  clone_hoid, missing_count));
     }
     if (missing_count > 0) {
-      result.log_messages.emplace_back('I',
-        fmt::format("{} {} {} : {} missing clone(s)",
-                    mode_desc, pgid, hoid, missing_count));
+      log.info(hoid, fmt::format("{} missing clone(s)", missing_count));
     }
   }
   std::sort(extra_snaps.begin(), extra_snaps.end(), std::greater<snapid_t>());
@@ -1173,6 +1117,10 @@ void add_object_to_stats(
   }
   if (oid.is_snap()) {
     out->num_object_clones++;
+    // A clone's size comes from the head's snapset, not from its own oi.
+    if (head_snapset && has_valid_overlap(*head_snapset, oid.snap)) {
+      out->num_bytes += head_snapset->get_clone_bytes(oid.snap);
+    }
   }
 
   if (!eval.object_info) {
@@ -1180,14 +1128,7 @@ void add_object_to_stats(
   }
   auto &oi = *eval.object_info;
 
-  if (oid.is_snap()) {
-    // A clone's size comes from the head's snapset, not from its own oi.
-    if (head_snapset &&
-        head_snapset->clone_size.count(oid.snap) &&
-        head_snapset->clone_overlap.count(oid.snap)) {
-      out->num_bytes += head_snapset->get_clone_bytes(oid.snap);
-    }
-  } else {
+  if (!oid.is_snap()) {
     out->num_bytes += oi.size;
   }
   if (oid.nspace == policy.hitset_namespace) {
@@ -1429,6 +1370,13 @@ chunk_result_t validate_chunk(
   // present on that shard.  This catches SnapSet corruptions on any shard
   // (primary or replica).  Results from all shards are merged, deduplicating
   // identical errors so that a consistent corruption is only reported once.
+  snapset_log_t snapset_log{policy, {}};
+  auto make_clone_info = [&evals](const hobject_t &oid) {
+    const auto &eval = evals.at(oid);
+    return clone_info_t{
+      oid, eval.object_info, eval.object_info_error, eval.size,
+      eval.size_shard};
+  };
 
   for (const auto &oid : object_set) {
     if (!oid.is_head()) {
@@ -1462,26 +1410,22 @@ chunk_result_t validate_chunk(
       }
 
       // Obtain SnapSet, OI, and size for the head object on this shard.
-      // For the primary shard we reuse the already-computed eval (which applied
-      // authoritative-shard selection) to guarantee identical results to the
-      // pre-replica-fix code path.  For replica shards we decode directly from
-      // the raw scrub map because the replica may carry a different SnapSet.
-      std::optional<SnapSet> shard_snapset;
-      snapset_status_t shard_snapset_status = snapset_status_t::OK;
-      ceph::buffer::list shard_snapset_bl;
-      std::optional<object_info_t> shard_head_oi;
-      uint64_t shard_head_size = 0;
-      shard_id_t shard_head_size_shard = shard.shard;
+      // For the primary shard use the copy that evaluate_object() has chosen.
+      // For replica shards we decode directly from the raw scrub map because
+      // the replica may carry a different SnapSet.
+      head_info_t head;
+      head.hoid = oid;
 
       const auto &head_eval = evals.at(oid);
       if (is_primary) {
-        // Use the cached eval for the primary — same data the old code used.
-        shard_snapset        = head_eval.snapset;
-        shard_snapset_status = head_eval.snapset_status;
-        shard_snapset_bl     = head_eval.snapset_bl;
-        shard_head_oi        = head_eval.object_info;
-        shard_head_size      = head_eval.size;
-        shard_head_size_shard = head_eval.size_shard;
+        if (!head_eval.present) {
+          continue;  // its clones are reported below
+        }
+        static_cast<clone_info_t&>(head) = make_clone_info(oid);
+        head.snapset = head_eval.snapset;
+        head.snapset_status = head_eval.snapset_status;
+        head.snapset_error = head_eval.snapset_error;
+        head.snapset_bl = head_eval.snapset_bl;
       } else {
         // Replica shard: decode directly from this shard's scrub map.
         auto head_it = scrub_map.objects.find(oid);
@@ -1489,16 +1433,17 @@ chunk_result_t validate_chunk(
           continue;  // Head missing on this replica shard — skip.
         }
         const auto &head_obj = head_it->second;
-        shard_head_size = head_obj.size;
+        head.size = head_obj.size;
+        head.size_shard = shard.shard;
 
         auto oi_it = head_obj.attrs.find(OI_ATTR);
         if (oi_it != head_obj.attrs.end()) {
           try {
             auto blp = oi_it->second.cbegin();
-            shard_head_oi = object_info_t{};
-            decode(*shard_head_oi, blp);
+            head.oi = object_info_t{};
+            decode(*head.oi, blp);
           } catch (...) {
-            shard_head_oi = std::nullopt;
+            head.oi = std::nullopt;
           }
         }
 
@@ -1515,53 +1460,42 @@ chunk_result_t validate_chunk(
             shard_info = &shard_eval_it->second;
           }
         }
-        const bool skip_replica_snapset_eval =
-          shard_info &&
-          (shard_info->has_stat_error() ||
-           shard_info->has_read_error() ||
-           shard_info->has_info_missing() ||
-           shard_info->has_info_corrupted() ||
-           shard_info->has_obj_size_info_mismatch());
+        if (shard_info &&
+            (shard_info->has_stat_error() ||
+             shard_info->has_read_error() ||
+             shard_info->has_info_missing() ||
+             shard_info->has_info_corrupted() ||
+             shard_info->has_obj_size_info_mismatch())) {
+          continue;  // reported in object_errors
+        }
 
         auto ss_it = head_obj.attrs.find(SS_ATTR);
-        if (!skip_replica_snapset_eval) {
-          if (ss_it == head_obj.attrs.end()) {
-            shard_snapset_status = snapset_status_t::MISSING;
-          } else {
-            shard_snapset_bl = ss_it->second;
-            try {
-              auto blp = ss_it->second.cbegin();
-              shard_snapset = SnapSet{};
-              decode(*shard_snapset, blp);
-              shard_snapset_status = snapset_status_t::OK;
-            } catch (...) {
-              shard_snapset = std::nullopt;
-              shard_snapset_status = snapset_status_t::CORRUPTED;
-            }
+        if (ss_it == head_obj.attrs.end()) {
+          head.snapset_status = snapset_status_t::MISSING;
+        } else {
+          head.snapset_bl = ss_it->second;
+          try {
+            auto blp = ss_it->second.cbegin();
+            head.snapset = SnapSet{};
+            decode(*head.snapset, blp);
+          } catch (...) {
+            head.snapset = std::nullopt;
+            head.snapset_status = snapset_status_t::CORRUPTED;
           }
         }
       }
 
       // Collect clones for this head.
-      // For the primary: include all clones from object_set (mirrors old code),
-      // using the cached eval OI. Track which clones are present on the
-      // primary's own scrub map so we can suppress errors for replica-only ones.
+      // For the primary: include the copies that evaluate_object() has chosen.
       // For replicas: only include clones present on the replica's scrub map.
       all_clones_list_t shard_clones;
-      std::set<hobject_t> primary_local_clones;  // clones in primary's scrub map
       for (const auto &coid : object_set) {
         if (!coid.is_snap() || coid.get_head() != oid.get_head()) {
           continue;
         }
         if (is_primary) {
-          // Include all clones (with eval OI) — same as old code.
-          const auto &clone_eval = evals.at(coid);
-          shard_clones.push_back(
-            clone_info_t{coid, clone_eval.object_info, clone_eval.size,
-                         clone_eval.size_shard});
-          // Track whether this clone is locally present on the primary.
-          if (scrub_map.objects.count(coid)) {
-            primary_local_clones.insert(coid);
+          if (evals.at(coid).present) {
+            shard_clones.push_back(make_clone_info(coid));
           }
         } else {
           // Replica: only include clones present on this shard.
@@ -1587,24 +1521,12 @@ chunk_result_t validate_chunk(
         }
       }
 
+      // The messages of the replica shards are not of interest: what differs
+      // from the authoritative copy is reported in object_errors.
+      snapset_log_t replica_log{policy, {}};
       auto result = evaluate_snapset(
-        dpp,
-        policy,
-        oid,
-        shard_snapset,
-        shard_snapset_status,
-        shard_snapset_bl,
-        shard_clones,
-        shard_head_oi,
-        shard_head_size,
-        shard_head_size_shard);
-      // Accumulate classic-format log messages only from the primary shard
-      // (replica shard messages would be duplicates and are not expected by tests)
-      if (is_primary) {
-        for (auto &msg : result.log_messages) {
-          ret.snapset_log_messages.emplace_back(std::move(msg));
-        }
-      }
+        dpp, policy, head, shard_clones,
+        is_primary ? snapset_log : replica_log);
 
       // Route errors: primary shard → snapset_errors (stored + counted);
       //               replica shards → replica_snapset_errors (logged only).
@@ -1613,67 +1535,15 @@ chunk_result_t validate_chunk(
       auto &dest_head = is_primary ? ret.snapset_errors : ret.replica_snapset_errors;
       auto &dest_clone = is_primary ? ret.snapset_errors : ret.replica_snapset_errors;
 
-      // Collect clone errors, suppressing replica-only ones for the primary path.
-      std::vector<inconsistent_snapset_wrapper*> emittable_clones;
-      for (auto &ce : result.clone_errors) {
-        if (!ce.errors) continue;
-        if (is_primary) {
-          // Suppress errors for clones absent from the primary's scrub map.
-          // Those are replica-only objects; their cross-shard difference is
-          // already captured in object_errors.
-          auto hoid_it = std::find_if(
-            object_set.begin(), object_set.end(),
-            [&ce](const hobject_t &h) {
-              return h.oid.name == ce.object.name &&
-                     h.snap == snapid_t{ce.object.snap} &&
-                     h.nspace == ce.object.nspace;
-            });
-          if (hoid_it != object_set.end() &&
-              !primary_local_clones.count(*hoid_it)) {
-            continue;  // Clone only on replica; skip for primary path.
-          }
-        }
-        emittable_clones.push_back(&ce);
-      }
-
-      // For the primary path, strip extra-clone references from the head entry
-      // that correspond to replica-only clones (not in primary_local_clones).
-      // If all extra clones were replica-only, clear EXTRA_CLONES from errors.
-      if (is_primary && result.head_error &&
-          (result.head_error->errors &
-           librados::inconsistent_snapset_t::EXTRA_CLONES)) {
-        auto &extra = result.head_error->clones;
-        extra.erase(
-          std::remove_if(extra.begin(), extra.end(),
-            [&](uint64_t s) {
-              auto it = std::find_if(
-                object_set.begin(), object_set.end(),
-                [&](const hobject_t &h) {
-                  return h.oid.name == oid.oid.name &&
-                         h.snap == snapid_t{s} &&
-                         h.nspace == oid.nspace;
-                });
-              return it != object_set.end() &&
-                     !primary_local_clones.count(*it);
-            }),
-          extra.end());
-        if (extra.empty()) {
-          result.head_error->errors &=
-            ~static_cast<uint64_t>(
-              librados::inconsistent_snapset_t::EXTRA_CLONES);
-        }
-      }
-
       // Emit the head entry when it has its own errors OR when there are clone
       // errors for this head (matching classic OSD: head is pushed when
       // head_error.errors || soid_error_count > 0).  The head entry carries
       // the snapset payload so the caller can display partial/corrupt snapset
       // metadata alongside the clone errors (e.g. obj9/obj10/obj14 in the snaps
       // test where the head has "errors":[] but clone sizes or overlaps are off).
-      if (result.head_error &&
-          (result.head_error->errors || !emittable_clones.empty())) {
+      if (result.head_error.errors || !result.clone_errors.empty()) {
         if (head_seen.find(head_key(oid)) == head_seen.end()) {
-          dest_head.push_back(std::move(*result.head_error));
+          dest_head.push_back(std::move(result.head_error));
           DEBUGDPP(
             "debug snapset dest_head oid={} size={} entries={}",
             dpp,
@@ -1686,48 +1556,50 @@ chunk_result_t validate_chunk(
           ret.object_hoids[oid] = oid;
         }
       }
-      for (auto *ce : emittable_clones) {
-        auto key = clone_key(ce->object);
+      for (auto &ce : result.clone_errors) {
+        auto key = clone_key(ce.object);
         if (clone_seen.find(key) == clone_seen.end()) {
           clone_seen.insert(key);
           auto ce_hoid = std::find_if(
             object_set.begin(), object_set.end(),
-            [ce](const hobject_t &h) {
-              return h.oid.name == ce->object.name &&
-                     h.snap == snapid_t{ce->object.snap} &&
-                     h.nspace == ce->object.nspace &&
-                     h.get_key() == ce->object.locator;
+            [&ce](const hobject_t &h) {
+              return h.oid.name == ce.object.name &&
+                     h.snap == snapid_t{ce.object.snap} &&
+                     h.nspace == ce.object.nspace &&
+                     h.get_key() == ce.object.locator;
             });
           if (ce_hoid != object_set.end()) {
             ret.object_hoids[*ce_hoid] = *ce_hoid;
           }
-          dest_clone.push_back(std::move(*ce));
+          dest_clone.push_back(std::move(ce));
         }
       }
     }
   }
 
-  // Detect orphan clones: snap objects whose head is absent from object_set.
+  // Detect orphan clones: snap objects without a head.
   // These are headless clones that were missed by the head-based loop above.
-  // Emit errors only for the primary shard (same as old !has_head branch).
   for (const auto &oid : object_set) {
-    if (!oid.is_snap()) {
+    if (!oid.is_snap() || !evals.at(oid).present) {
       continue;
     }
-    hobject_t head = oid.get_head();
-    if (object_set.count(head)) {
+    const auto head = evals.find(oid.get_head());
+    if (head != evals.end() && head->second.present) {
       continue;  // Head exists; handled by the head-based loop above.
     }
-    // Orphan clone: its head is not in any shard's scrub map.
-    inconsistent_snapset_wrapper clone_error{oid};
-    const auto &eval = evals.at(oid);
-    if (!eval.object_info) {
-      clone_error.set_info_missing();
-    }
-    clone_error.set_headless();
     ret.object_hoids[oid] = oid;
-    ret.snapset_errors.push_back(clone_error);
+    ret.snapset_errors.push_back(
+      evaluate_unexpected_clone(
+        policy, make_clone_info(oid), "is an unexpected clone", snapset_log));
   }
+
+  // As in classic, each error of the snapset check is a shallow error.
+  for (const auto &[level, message] : snapset_log.messages) {
+    if (level == 'E') {
+      ++ret.stats.num_shallow_scrub_errors;
+    }
+  }
+  ret.snapset_log_messages = std::move(snapset_log.messages);
 
   // Accumulate stats last: classic scrub skips an unexpected (headless) clone
   // entirely rather than counting it against the pg's object stats.
@@ -1747,7 +1619,7 @@ chunk_result_t validate_chunk(
   }
 
   for (const auto &oid : object_set) {
-    if (headless_clones.count(oid)) {
+    if (headless_clones.count(oid) || !evals.at(oid).present) {
       continue;
     }
     std::optional<SnapSet> head_snapset;
@@ -1797,118 +1669,6 @@ chunk_result_t validate_chunk(
     if (i.has_deep_errors()) {
       ++ret.stats.num_deep_scrub_errors;
     } else if (i.has_shallow_errors()) {
-      ++ret.stats.num_shallow_scrub_errors;
-    }
-  }
-  // Count primary-path snapset entries:
-  //   Clone/headless entries (snap != CEPH_NOSNAP): always count when they
-  //   carry errors.
-  //   Head entries (snap == CEPH_NOSNAP): count when they have any errors.
-  //   For content-level errors (e.g. EXTRA_CLONES, CLONE_MISSING) the per-shard
-  //   object_errors loop does not fire (these are snapset-path only), so they
-  //   must always be counted here.
-  //   For attr-level errors (SNAPSET_MISSING or SNAPSET_CORRUPTED) on the primary
-  //   shard: in a multi-copy pool the primary shard appears in object_errors and
-  //   the per-shard loop already counted it (+1 per shard), so skip here to avoid
-  //   double-counting.  In a single-copy pool the object is NOT in object_errors,
-  //   so the attr-level error must be counted here — matching classic OSD's
-  //   _scan_snaps() which increments shallow_errors at the point of decode failure
-  //   regardless of pool type.
-  {
-  // Objects are keyed by (name, namespace, locator): the namespace does not
-  // affect placement, so two objects sharing a name in different namespaces
-  // hash alike and land in the same chunk.  Keying on the name alone made the
-  // second one look already-counted and silently dropped its error.
-  auto obj_key = [](const librados::object_id_t &o) {
-    return std::tuple<std::string, std::string, std::string>{
-      o.name, o.nspace, o.locator};
-  };
-
-    // Build the set of head objects already counted via the shard loop.
-    std::set<std::tuple<std::string, std::string, std::string>> in_object_errors;
-    for (const auto &i : ret.object_errors) {
-      if (i.object.snap == CEPH_NOSNAP) {
-        in_object_errors.insert(obj_key(i.object));
-      }
-    }
-    constexpr uint64_t snapset_attr_only_mask =
-      static_cast<uint64_t>(librados::inconsistent_snapset_t::SNAPSET_MISSING) |
-      static_cast<uint64_t>(librados::inconsistent_snapset_t::SNAPSET_CORRUPTED);
-    for (const auto &se : ret.snapset_errors) {
-      if (!se.errors) continue;
-      if (se.object.snap != CEPH_NOSNAP) {
-        // Clone or headless clone: always count.
-        ++ret.stats.num_shallow_scrub_errors;
-      } else if (se.errors & ~snapset_attr_only_mask) {
-        // Head has content errors (e.g. EXTRA_CLONES) not counted via shard loop.
-        ++ret.stats.num_shallow_scrub_errors;
-      } else {
-        // Head has only attr errors (SNAPSET_MISSING/CORRUPTED).
-        // Count only if NOT already in object_errors (i.e. not in a multi-copy
-        // pool where the per-shard loop fired).
-        if (in_object_errors.find(obj_key(se.object)) == in_object_errors.end()) {
-          ++ret.stats.num_shallow_scrub_errors;
-        }
-      }
-    }
-  }
-  // Count replica-shard snapset errors (SNAPSET_MISSING or SNAPSET_CORRUPTED)
-  // only when the primary shard is ALSO unable to provide a clean snapset
-  // (i.e. no shard has selected_oi=true for that head object).
-  //
-  // When the primary CAN decode its snapset (selected_oi exists), the replica's
-  // snapset attr error is already counted via the per-shard loop above
-  // (has_snapset_errors_to_report puts the object into object_errors and
-  // the shard's SNAPSET_MISSING/CORRUPTED is incremented there).  Adding it here
-  // again would double-count (obj2, obj15 in the snaps-replica test).
-  //
-  // When NO shard has selected_oi=true (ROBJ16 in the repair test: both OSD0 and
-  // OSD1 have snapset attr errors), the replica's shard error is still counted by
-  // the per-shard loop, but the no-auth loop above adds one extra count for the
-  // "failed to pick suitable object info" error.  In that case classic scrub also
-  // increments shallow_errors once from _scan_snaps for the unreadable snapset;
-  // we replicate that by counting the replica_snapset_errors entry here when the
-  // corresponding head has no selected_oi shard.
-  //
-  // Note: inconsistent_snapset_t uses its own enum (SNAPSET_MISSING=1<<0,
-  // SNAPSET_CORRUPTED=1<<1), distinct from err_t::SNAPSET_MISSING (1<<16).
-  {
-    // Build a set of head names whose object_errors entry has a selected_oi shard.
-    // For those objects the replica shard error is already counted; skip them.
-    auto obj_key = [](const librados::object_id_t &o) {
-      return std::tuple<std::string, std::string, std::string>{
-        o.name, o.nspace, o.locator};
-    };
-    std::set<std::tuple<std::string, std::string, std::string>>
-      heads_with_selected_oi;
-    for (const auto &i : ret.object_errors) {
-      if (i.object.snap != CEPH_NOSNAP) continue;
-      const bool has_sel = std::any_of(
-        i.shards.begin(), i.shards.end(),
-        [](const auto &p) { return p.second.selected_oi; });
-      if (has_sel) {
-        heads_with_selected_oi.insert(obj_key(i.object));
-      }
-    }
-    constexpr uint64_t snapset_attr_errors =
-      static_cast<uint64_t>(librados::inconsistent_snapset_t::SNAPSET_MISSING) |
-      static_cast<uint64_t>(librados::inconsistent_snapset_t::SNAPSET_CORRUPTED);
-    for (const auto &se : ret.replica_snapset_errors) {
-      if (!(se.errors & snapset_attr_errors)) continue;
-      if (heads_with_selected_oi.count(obj_key(se.object))) continue;
-      ++ret.stats.num_shallow_scrub_errors;
-    }
-  }
-  for (const auto &i : ret.object_errors) {
-    const bool any_selected = std::any_of(
-      i.shards.begin(), i.shards.end(),
-      [](const auto &p) { return p.second.selected_oi; });
-    if (!any_selected && i.object.snap == CEPH_NOSNAP &&
-        !std::any_of(
-          i.shards.begin(), i.shards.end(),
-          [](const auto &p) {
-            return p.second.has_read_error();
-          })) {
       ++ret.stats.num_shallow_scrub_errors;
     }
   }

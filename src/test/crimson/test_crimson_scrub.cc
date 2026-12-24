@@ -841,7 +841,8 @@ TEST_P(TestSingleError, SingleError) {
   // Error counting: matches classic OSD scrub_backend.cc behaviour.
   // (a) Per-shard: +1 for each shard whose shard_info has shallow/deep errors.
   // (b) Per-object: +1 if the object-level flags carry shallow/deep errors.
-  // These are additive — the test formula must mirror both categories.
+  // (c) Per error of the snapset check: +1 for each message.
+  // These are additive — the test formula must mirror all categories.
   {
     int expected_shallow = 0, expected_deep = 0;
     for (const auto &[sid, si] : obj_error.shards) {
@@ -850,7 +851,8 @@ TEST_P(TestSingleError, SingleError) {
     }
     if (obj_error.has_shallow_errors()) ++expected_shallow;
     else if (obj_error.has_deep_errors()) ++expected_deep;
-    expected_shallow += static_cast<int>(ret.snapset_errors.size());
+    expected_shallow += std::ranges::count(
+      ret.snapset_log_messages, 'E', [](const auto &msg) { return msg.first; });
     EXPECT_EQ(ret.stats.num_shallow_scrub_errors, expected_shallow);
     EXPECT_EQ(ret.stats.num_deep_scrub_errors, expected_deep);
   }
@@ -1877,6 +1879,124 @@ TEST(SnapsetLogMessages, ReplicaShardNotLogged) {
   // No snapset_log_messages: the primary's SnapSet is clean.
   EXPECT_TRUE(ret.snapset_log_messages.empty()) <<
     "Replica-shard SnapSet errors must not produce snapset_log_messages";
+}
+
+// ============================================================================
+// Tests for the number of errors
+// ============================================================================
+
+/**
+ * The number of errors that a scrub reports must be the one of the classic
+ * scrubber.  It counts each shard with an error, each object with an error of
+ * its own, and each error message of the snapset check.
+ */
+class ScrubErrorCount : public ::testing::Test {
+protected:
+  const pg_shard_t primary{0, shard_id_t::NO_SHARD};
+  const pg_shard_t replica{1, shard_id_t::NO_SHARD};
+  const spg_t pgid{pg_t{0, 5}, shard_id_t::NO_SHARD};
+  crimson::osd::scrub::scrub_map_set_t maps;
+
+  const hobject_t head_hoid = so_builder_t::make_hoid("obj");
+  const hobject_t clone_hoid = so_builder_t::make_hoid("obj", 7);
+  ScrubMap::object head = so_builder_t::make_head("obj").set_size(64).get();
+  ScrubMap::object clone = so_builder_t::make_clone("obj", 7).set_size(32).get();
+
+  void put(const hobject_t &hoid, const ScrubMap::object &obj) {
+    maps[primary].objects[hoid] = obj;
+    maps[replica].objects[hoid] = obj;
+  }
+
+  void check(
+    int shard_and_object_errors, std::vector<std::string> expected) {
+    crimson::osd::scrub::chunk_validation_policy_t policy {
+      primary,
+      TEST_MAX_OBJECT_SIZE,
+      std::string{TEST_INTERNAL_NAMESPACE},
+      TEST_OMAP_KEY_LIMIT,
+      TEST_OMAP_BYTES_LIMIT,
+      pgid,
+      "scrub"
+    };
+    DoutPrefix dpp(nullptr, ceph_subsys_test, "test_crimson_scrub");
+    const auto ret = crimson::osd::scrub::validate_chunk(dpp, policy, maps);
+
+    std::vector<std::string> errors;
+    for (const auto &[level, msg] : ret.snapset_log_messages) {
+      if (level == 'E') {
+        errors.push_back(msg);
+      }
+    }
+    ASSERT_EQ(errors.size(), expected.size()) << fmt::format("{}", errors);
+    for (size_t i = 0; i < errors.size(); ++i) {
+      EXPECT_TRUE(errors[i].starts_with(expected[i])) << fmt::format(
+        "'{}' should start with '{}'", errors[i], expected[i]);
+    }
+    EXPECT_EQ(
+      ret.stats.num_shallow_scrub_errors,
+      shard_and_object_errors + static_cast<int>(expected.size()))
+      << fmt::format("{}", ret);
+    EXPECT_EQ(ret.stats.num_scrub_errors, ret.stats.num_shallow_scrub_errors);
+  }
+
+  std::string msg(const hobject_t &hoid, std::string_view what) const {
+    return fmt::format("scrub {} {} : {}", pgid, hoid, what);
+  }
+};
+
+TEST_F(ScrubErrorCount, Clean) {
+  put(head_hoid, head);
+  check(0, {});
+}
+
+// one error, although both the clone and its head get an entry
+TEST_F(ScrubErrorCount, UnexpectedClone) {
+  put(head_hoid, head);
+  put(clone_hoid, clone);
+  check(0, {msg(clone_hoid, "is an unexpected clone")});
+}
+
+TEST_F(ScrubErrorCount, UnexpectedCloneWithoutHead) {
+  put(clone_hoid, clone);
+  check(0, {msg(clone_hoid, "is an unexpected clone")});
+}
+
+// a clone that only the replica has is not one of the primary's own
+TEST_F(ScrubErrorCount, UnexpectedCloneOfReplica) {
+  put(head_hoid, head);
+  maps[replica].objects[clone_hoid] = clone;
+  check(1, {msg(clone_hoid, "is an unexpected clone")});
+}
+
+// two errors with one entry
+TEST_F(ScrubErrorCount, UnexpectedCloneWithoutInfo) {
+  put(head_hoid, head);
+  clone.attrs.erase(OI_ATTR);
+  put(clone_hoid, clone);
+  check(2, {msg(clone_hoid, "no '_' attr"),
+            msg(clone_hoid, "is an unexpected clone")});
+}
+
+// the other copy is good, so it is only an error of the shard
+TEST_F(ScrubErrorCount, SnapsetOfPrimaryCorrupted) {
+  put(head_hoid, head);
+  so_set_attr_len(maps[primary].objects[head_hoid], SS_ATTR, 10);
+  check(1, {});
+}
+
+TEST_F(ScrubErrorCount, AllSnapsetsCorrupted) {
+  so_set_attr_len(head, SS_ATTR, 10);
+  put(head_hoid, head);
+  put(clone_hoid, clone);
+  check(2, {msg(head_hoid, "can't decode 'snapset' attr "),
+            msg(clone_hoid, "clone ignored due to missing snapset")});
+}
+
+TEST_F(ScrubErrorCount, NoGoodInfo) {
+  put(head_hoid, head);
+  so_set_attr_len(maps[primary].objects[head_hoid], OI_ATTR, 10);
+  maps[replica].objects[head_hoid].attrs.erase(OI_ATTR);
+  check(2, {msg(head_hoid, "can't decode '_' attr ")});
 }
 
 // ============================================================================

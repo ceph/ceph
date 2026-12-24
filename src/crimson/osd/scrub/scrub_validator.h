@@ -104,10 +104,12 @@ struct chunk_result_t {
   std::vector<inconsistent_snapset_wrapper> snapset_errors;
   std::vector<inconsistent_obj_wrapper> object_errors;
 
-  // Classic-compatible log messages emitted while SnapSet data is available
-  // in evaluate_snapset().  Replayed by emit_chunk_result() in pg_scrubber.cc
-  // so the OSD log matches the classic scrubber line for line.
+  // The log messages of the snapset check, the same as those of the classic
+  // scrubber.  Logged by PGScrubber::log_snapset_errors().
   // Each entry is (level, message) where level is 'E' (error) or 'I' (info).
+  // Each error is counted in num_shallow_scrub_errors, not the entries of
+  // snapset_errors: one of them can stand for several errors, and an
+  // unexpected clone has an entry of its own and is named in that of its head.
   std::vector<std::pair<char, std::string>> snapset_log_messages;
 
   // Digests computed during deep scrub that must be written back to oi.

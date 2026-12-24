@@ -1468,17 +1468,6 @@ void PGScrubber::log_object_errors(
         pgid.pgid, pg_shard, hoid, shard_info.size, own_oi_size);
       ERRORDPP("{}", pg, errorstr);
       pg.get_clog_error() << errorstr;
-      // Classic: also emits "on disk size (X) does not match object info size (Y)
-      // adjusted for ondisk to (Z)" from log_object_errors.
-      // For replicated pools Z == Y.
-      auto errorstr2 = fmt::format(
-        "{} {} {} : on disk size ({}) does not match object info size ({}) adjusted for ondisk to ({})",
-        m_mode_desc, pgid, hoid,
-        shard_info.size, own_oi_size,
-        pg.get_backend().object_size_to_shard_size(
-          own_oi_size, pg_shard.shard));
-      ERRORDPP("{}", pg, errorstr2);
-      pg.get_clog_error() << errorstr2;
     }
 
     if (shard_info.has_info_missing()) {
@@ -1625,46 +1614,6 @@ void PGScrubber::log_object_errors(
         }
         ERRORDPP("{}", pg, errorstr);
         pg.get_clog_error() << errorstr;
-      }
-    }
-  }
-
-  // "scrub {pgid} {hoid} : no '_' attr" — emitted when any shard is missing
-  // the OI attr.  Matches classic OSD's primary-shard scan log (scrub_backend.cc).
-  if (obj_error.union_shards.has_info_missing()) {
-    const char* prefix = m_is_deep ? "deep-scrub" : "scrub";
-    auto errorstr = fmt::format("{} {} {} : no '{}' attr",
-                  prefix, pgid, hoid, OI_ATTR);
-    ERRORDPP("{}", pg, errorstr);
-    pg.get_clog_error() << errorstr;
-  }
-
-  // "deep-scrub {pgid} {hoid} : can't decode 'snapset' attr <err>" — emitted when
-  // any shard has a corrupted snapset.  Re-decode to get the exception message.
-  // Prefix is "deep-scrub" for deep scrubs, "scrub" for shallow.
-  if (obj_error.union_shards.has_snapset_corrupted()) {
-    for (const auto& [shard_id, shard_info] : obj_error.shards) {
-      if (shard_info.has_snapset_corrupted()) {
-        auto ss_it = shard_info.attrs.find(SS_ATTR);
-        if (ss_it != shard_info.attrs.end()) {
-          std::string exc_what;
-          try {
-            SnapSet ss;
-            auto bliter = ss_it->second.cbegin();
-            ::decode(ss, bliter);
-            exc_what = "decode succeeded unexpectedly";
-          } catch (const ceph::buffer::error& e) {
-            exc_what = e.what();
-          } catch (...) {
-            exc_what = "unknown error";
-          }
-          const char* prefix = m_is_deep ? "deep-scrub" : "scrub";
-          auto errorstr = fmt::format("{} {} {} : can't decode '{}' attr {}",
-                                      prefix, pgid, hoid, SS_ATTR, exc_what);
-          ERRORDPP("{}", pg, errorstr);
-          pg.get_clog_error() << errorstr;
-        }
-        break;  // Only emit once per object.
       }
     }
   }
@@ -1817,89 +1766,17 @@ void PGScrubber::log_object_errors(
   }
 }
 
-void PGScrubber::log_snapset_errors(
-  const inconsistent_snapset_wrapper& snapset_error,
-  const std::map<hobject_t, hobject_t>& object_hoids)
+void PGScrubber::log_snapset_errors(const chunk_result_t &result)
 {
   LOG_PREFIX(PGScrubber::log_snapset_errors);
-  const auto pgid = pg.get_pgid();
-  const char* prefix = m_is_deep ? "deep-scrub" : "scrub";
-
-  // Prefer the real hobject_t recorded by the validator: inconsistent_snapset_t
-  // only carries name/locator/nspace/snap, so a hobject_t rebuilt from it has
-  // hash 0 and every cluster-log line below would name a bogus object
-  // (1:00000000:::obj:head).  Fall back to the rebuilt one if the lookup
-  // fails, which is still better than dropping the message.
-  auto hoid_it = std::find_if(
-    object_hoids.begin(), object_hoids.end(),
-    [&snapset_error](const auto& kv) {
-      return kv.first.oid.name == snapset_error.object.name &&
-             kv.first.snap == snapid_t{snapset_error.object.snap} &&
-             kv.first.nspace == snapset_error.object.nspace &&
-             kv.first.get_key() == snapset_error.object.locator;
-    });
-
-  hobject_t hoid;
-  if (hoid_it != object_hoids.end()) {
-    hoid = hoid_it->second;
-  } else {
-    hoid.oid.name = snapset_error.object.name;
-    hoid.set_key(snapset_error.object.locator);
-    hoid.nspace = snapset_error.object.nspace;
-    hoid.snap = snapid_t{snapset_error.object.snap};
-    hoid.pool = pgid.pgid.pool();
-  }
-
-  // "no 'snapset' attr" — head with SNAPSET_MISSING.
-  // Classic: "scrub {pgid} {head_hoid} : no 'snapset' attr"
-  if (snapset_error.snapset_missing()) {
-    auto errorstr = fmt::format("{} {} {} : no '{}' attr",
-                                prefix, pgid, hoid, SS_ATTR);
-    ERRORDPP("{}", pg, errorstr);
-    pg.get_clog_error() << errorstr;
-  }
-
-  // "can't decode 'snapset' attr" — head with SNAPSET_CORRUPTED.
-  // Classic: "scrub {pgid} {head_hoid} : can't decode 'snapset' attr <err>"
-  if (snapset_error.snapset_corrupted()) {
-    auto errorstr = fmt::format("{} {} {} : can't decode '{}' attr decode error",
-                                prefix, pgid, hoid, SS_ATTR);
-    ERRORDPP("{}", pg, errorstr);
-    pg.get_clog_error() << errorstr;
-  }
-
-  // "is an unexpected clone" — two sources:
-  //   (a) extra clones listed in the HEAD wrapper's clones vector.
-  //       Classic: "scrub {pgid} {clone_hoid} : is an unexpected clone"
-  //   (b) orphan headless clones (head absent from object_set); their
-  //       snapset_error entry is a clone entry with headless() set.
-  for (const auto& clone_snap : snapset_error.clones) {
-    // A clone shares everything with its head but the snap id - including the
-    // hash - so derive it from the head rather than rebuilding from the
-    // wrapper, which would leave the hash at 0.
-    hobject_t clone_obj = hoid;
-    clone_obj.snap = clone_snap;
-
-    auto errorstr = fmt::format("{} {} {} : is an unexpected clone",
-                                prefix, pgid, clone_obj);
-    ERRORDPP("{}", pg, errorstr);
-    pg.get_clog_error() << errorstr;
-  }
-  // (b): orphan headless clone entry — the snap is in the object itself.
-  if (snapset_error.headless() && hoid.is_snap()) {
-    auto errorstr = fmt::format("{} {} {} : is an unexpected clone",
-                                prefix, pgid, hoid);
-    ERRORDPP("{}", pg, errorstr);
-    pg.get_clog_error() << errorstr;
-  }
-
-  // "no '_' attr" — clone with INFO_MISSING (no OI attr found on any shard).
-  // Classic: "scrub {pgid} {clone_hoid} : no '_' attr"
-  if (snapset_error.info_missing() && hoid.is_snap()) {
-    auto errorstr = fmt::format("{} {} {} : no '{}' attr",
-                                prefix, pgid, hoid, OI_ATTR);
-    ERRORDPP("{}", pg, errorstr);
-    pg.get_clog_error() << errorstr;
+  for (const auto& [level, msg] : result.snapset_log_messages) {
+    if (level == 'I') {
+      INFODPP("{}", pg, msg);
+      pg.get_clog_info() << msg;
+    } else {
+      ERRORDPP("{}", pg, msg);
+      pg.get_clog_error() << msg;
+    }
   }
 }
 
@@ -1939,27 +1816,7 @@ void PGScrubber::emit_chunk_result(
       }
     }
 
-    // Replay classic-format snapset log messages generated in evaluate_snapset()
-    // while the SnapSet data was in scope.  These match the line-for-line output
-    // of classic's scrub_backend.cc and are what the test scripts grep for.
-    for (const auto& [level, msg] : result.snapset_log_messages) {
-      if (level == 'I') {
-        INFODPP("{}", pg, msg);
-        pg.get_clog_info() << msg;
-      } else {
-        ERRORDPP("{}", pg, msg);
-        pg.get_clog_error() << msg;
-      }
-    }
-
-    // Log snapset errors (primary-shard errors, stored + counted)
-    for (const auto& snapset_error : result.snapset_errors) {
-      log_snapset_errors(snapset_error, result.object_hoids);
-    }
-    // Log replica-shard snapset errors (logged only, not stored)
-    for (const auto& snapset_error : result.replica_snapset_errors) {
-      log_snapset_errors(snapset_error, result.object_hoids);
-    }
+    log_snapset_errors(result);
 
     // Store errors for retrieval by rados list-inconsistent-obj
     // Dual-store approach matching classic OSD's ScrubStore behavior:
@@ -2518,6 +2375,7 @@ void PGScrubber::emit_scrub_result(
           pg.get_clog_error() << mismatch_msg;
           ++in_stats.num_shallow_scrub_errors;
           ++in_stats.num_scrub_errors;
+          ++m_total_error_count;
           if (m_is_repair) {
             ++m_fixed_count;
             // Repair: write the corrected object/byte stats into pg_stats and
