@@ -57,6 +57,7 @@ class ObjectModel : public Model {
 
   bool readyForIoOp(IoOp& op);
   void applyIoOp(IoOp& op);
+  uint64_t get_primary_size() const { return primary_contents.size(); }
 
   void encode(ceph::buffer::list& bl) const;
   void decode(ceph::buffer::list::const_iterator& bl);

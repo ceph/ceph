@@ -2,11 +2,15 @@
 
 #include "ObjectModel.h"
 #include "common/io_exerciser/IoSequence.h"
+#include "common/json/OSDStructures.h"
 #include "erasure-code/consistency/ConsistencyChecker.h"
 #include "librados/AioCompletionImpl.h"
 #include "common/ceph_mutex.h"
 
+#include <map>
+#include <optional>
 #include <random>
+#include <tuple>
 
 namespace boost::asio { class io_context; }
 
@@ -80,10 +84,29 @@ class RadosIo : public Model {
   void applyIoOp(IoOp& op);
 
  private:
+  // An error inject lives only in the memory of the OSD it was sent to
+  struct InjectedError {
+    int osd;
+    epoch_t epoch;
+    std::string pgid;
+    // The primary drops a sub-write only to a shard another OSD holds
+    bool shard_on_other_osd;
+  };
+  using InjectKey = std::tuple<bool, int, int>;  // write, type, shard
+  std::map<InjectKey, InjectedError> injected_errors;
+  std::optional<InjectKey> last_write_inject;
+
   void applyReadWriteOp(IoOp& op);
   void applyTruncateWriteOp(IoOp& op);
   void applyWriteTruncateOp(IoOp& op);
   void applyInjectOp(IoOp& op);
+  ceph::messaging::osd::OSDMapReply get_osd_map();
+  template <typename S>
+  void inject_error(const InjectKey& key, S& request);
+  template <typename S>
+  void clear_error(const InjectKey& key, S& request);
+  void check_unfailed_write(const IoOp& op);
+  std::optional<epoch_t> get_same_interval_since(const std::string& pgid);
 };
 }  // namespace io_exerciser
 }  // namespace ceph

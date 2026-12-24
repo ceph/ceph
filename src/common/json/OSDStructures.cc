@@ -46,6 +46,34 @@ void OSDMapReply::decode_json(JSONObj* obj) {
   JSONDecoder::decode_json("acting_primary", acting_primary, obj);
 }
 
+void PGQueryRequest::dump(Formatter* f) const {
+  encode_json("prefix", "query", f);
+  encode_json("pgid", pgid, f);
+  encode_json("format", format, f);
+}
+
+void PGQueryRequest::decode_json(JSONObj* obj) {
+  JSONDecoder::decode_json("pgid", pgid, obj);
+  JSONDecoder::decode_json("format", format, obj);
+}
+
+void PGQueryReply::dump(Formatter* f) const {
+  f->open_object_section("info");
+  f->open_object_section("history");
+  encode_json("same_interval_since", same_interval_since, f);
+  f->close_section();
+  f->close_section();
+}
+
+void PGQueryReply::decode_json(JSONObj* obj) {
+  JSONObj* info = obj->find_obj("info");
+  ceph_assert(info);
+  JSONObj* history = info->find_obj("history");
+  ceph_assert(history);
+  JSONDecoder::decode_json("same_interval_since", same_interval_since,
+                           history);
+}
+
 void OSDPoolGetRequest::dump(Formatter* f) const {
   encode_json("prefix", "osd pool get", f);
   encode_json("pool", pool, f);
