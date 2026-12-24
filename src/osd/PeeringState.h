@@ -204,7 +204,11 @@ struct HeartbeatStamps : public RefCountedObject {
       up_from = this_up_from;
     }
     peer_clock_delta_lb = peer_send_stamp - now;
-    peer_clock_delta_ub = delta_ub;
+    if (delta_ub && *delta_ub < *peer_clock_delta_lb) {
+      peer_clock_delta_ub = std::nullopt;
+    } else {
+      peer_clock_delta_ub = delta_ub;
+    }
     *out_delta_ub = - *peer_clock_delta_lb;
   }
 
@@ -220,7 +224,11 @@ struct HeartbeatStamps : public RefCountedObject {
       up_from = this_up_from;
     }
     peer_clock_delta_lb = peer_send_stamp - now;
-    peer_clock_delta_ub = delta_ub;
+    if (delta_ub && *delta_ub < *peer_clock_delta_lb) {
+      peer_clock_delta_ub = std::nullopt;
+    } else {
+      peer_clock_delta_ub = delta_ub;
+    }
   }
 
   /**
@@ -238,7 +246,12 @@ struct HeartbeatStamps : public RefCountedObject {
       return;
     }
     *out_lb = peer_clock_delta_lb;
-    *out_ub = peer_clock_delta_ub;
+    if (peer_clock_delta_ub && peer_clock_delta_lb &&
+	*peer_clock_delta_ub < *peer_clock_delta_lb) {
+      *out_ub = std::nullopt;
+    } else {
+      *out_ub = peer_clock_delta_ub;
+    }
   }
 
 private:
