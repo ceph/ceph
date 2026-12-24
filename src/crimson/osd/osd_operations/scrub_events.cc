@@ -573,6 +573,7 @@ ScrubDigestUpdate::ifut<> ScrubDigestUpdate::run(PG &pg)
     ObjectContextRef(obc),
     nullptr,  // new_clone: a digest fixup never creates a clone
     nullptr,  // rollback_to: nor does it roll back to one
+    nullptr,  // head_obc: nor does it change another object
     std::move(txn),
     std::move(osd_op_p),
     std::move(log_entries));

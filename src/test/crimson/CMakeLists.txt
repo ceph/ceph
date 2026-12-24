@@ -136,6 +136,14 @@ target_link_libraries(
   unittest-seastar-errorator-abort
   crimson::gtest)
 
+add_executable(unittest-crimson-send-in-order
+  test_send_in_order.cc)
+target_link_libraries(
+  unittest-crimson-send-in-order
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-send-in-order
+  --memory 256M --smp 1)
+
 add_executable(unittest-crimson-coroutine
   test_crimson_coroutine.cc)
 target_link_libraries(
@@ -159,6 +167,18 @@ target_link_libraries(
   crimson-common
   crimson::gtest)
 add_ceph_unittest(unittest-crimson-scrub
+  --memory 256M --smp 1)
+
+add_executable(unittest-crimson-ec-read-reply
+  test_ec_read_reply.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/ECReadReply.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/ECUtil.cc)
+target_link_libraries(
+  unittest-crimson-ec-read-reply
+  crimson
+  crimson-common
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-ec-read-reply
   --memory 256M --smp 1)
 
 add_executable(unittest-crimson-watch-notify

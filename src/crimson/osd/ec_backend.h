@@ -5,6 +5,7 @@
 
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
+#include <seastar/core/semaphore.hh>
 #include "erasure-code/ErasureCodeInterface.h"
 #include "erasure-code/ErasureCodePlugin.h"
 #include "include/buffer_fwd.h"
@@ -43,7 +44,10 @@ public:
   }
   void on_actingset_changed(bool same_primary) final {}
 
-  write_iertr::future<> handle_rep_write_op(
+  // the outer future resolves once the sub-write is in the log and
+  // submitted to the store, the inner one once it is committed
+  using rep_write_ret_t = std::tuple<interruptible_future<>>;
+  interruptible_future<rep_write_ret_t> handle_rep_write_op(
     Ref<MOSDECSubOpWrite>,
     crimson::osd::PG& pg);
   write_iertr::future<> handle_rep_write_reply(ECSubWriteReply&& op);
@@ -52,6 +56,17 @@ public:
   ll_read_ierrorator::future<> handle_rep_read_reply(ECSubReadReply& mop);
   ll_read_ierrorator::future<> handle_rep_read_reply(Ref<MOSDECSubOpReadReply>);
   ll_read_ierrorator::future<> local_sub_read(ECSubRead op);
+  // Resolves once every earlier local sub-write is in the log. Hold the
+  // units while adding entries to the log another way, to keep the
+  // entries in order.
+  interruptible_future<seastar::semaphore_units<>> order_local_log();
+
+  IsPGRecoverablePredicate *get_is_recoverable_predicate() const final {
+    return new ECRecPred(&sinfo, ec_impl);
+  }
+  IsPGReadablePredicate *get_is_readable_predicate() const final {
+    return new ECReadPred(whoami, &sinfo, ec_impl);
+  }
 
   PGBackend::get_attr_ierrorator::future<ceph::bufferlist> getxattr(
     const hobject_t& soid,
@@ -71,6 +86,7 @@ private:
        crimson::osd::ObjectContextRef&& obc,
        crimson::osd::ObjectContextRef&& new_clone,
        crimson::osd::ObjectContextRef&& rollback_to,
+       crimson::osd::ObjectContextRef&& head_obc,
        ceph::os::Transaction&& txn,
        osd_op_params_t&& req,
        epoch_t min_epoch, epoch_t max_epoch,
@@ -81,10 +97,20 @@ private:
     return seastar::now();
   }
 
+  // snap_txn: the snap mapper keys to apply with the sub-write, if any
   write_iertr::future<> handle_sub_write(
     pg_shard_t from,
     ECSubWrite&& op,
-    ECListener& pg);
+    ECListener& pg,
+    std::optional<ceph::os::Transaction> &&snap_txn);
+  // the primary's own sub-write, and its reply to itself
+  write_iertr::future<> handle_local_sub_write(
+    pg_shard_t from,
+    ECSubWrite &op,
+    crimson::osd::PG& pg);
+  // keeps the primary's own sub-writes, which can wait for
+  // update_snap_map(), in order in the log
+  seastar::semaphore local_log_order{1};
 
   void handle_sub_write(
     pg_shard_t from,

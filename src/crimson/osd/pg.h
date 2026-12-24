@@ -55,6 +55,7 @@
 #include "crimson/osd/recovery_backend.h"
 #include "crimson/osd/object_context_loader.h"
 #include "crimson/osd/scrub/pg_scrubber.h"
+#include "crimson/osd/send_in_order.h"
 
 class MQuery;
 class OSDMap;
@@ -171,12 +172,10 @@ public:
   }
   void send_message_osd_cluster(std::vector<std::pair<int, Message*>>& messages,
 				epoch_t from_epoch) override final {
-    std::ignore = seastar::do_with(std::move(messages),
-                                   [this, from_epoch](auto&& messages) {
-      return seastar::do_for_each(messages, [this, from_epoch] (auto&& im) {
-        auto& [osd_id, msg] = im;
-        return shard_services.send_to_osd(osd_id, MessageURef{msg}, from_epoch);
-      });
+    // ECCommon sends an op's sub-writes as one batch; the whole batch must go
+    // out before the next op's, see send_all_in_order()
+    send_all_in_order(messages, [this, from_epoch](int osd_id, Message* msg) {
+      return shard_services.send_to_osd(osd_id, MessageURef{msg}, from_epoch);
     });
   }
   void send_message_osd_cluster(
@@ -210,10 +209,7 @@ public:
     ObjectContextRef obc,
     bool is_delete,
     ceph::os::Transaction *t
-    ) final {
-    std::ignore = get_recovery_handler()->on_local_recover(
-      oid, recovery_info, is_delete, *t);
-  }
+    ) final;
   void on_global_recover(
     const hobject_t &oid,
     const object_stat_sum_t &stat_diff,
@@ -1012,7 +1008,13 @@ public:
     ceph_tid_t rep_tid);
   seastar::future<> clear_temp_objects();
 
-  interruptible_future<> handle_rep_write_op(Ref<MOSDECSubOpWrite>);
+  using handle_rep_write_op_ret = std::tuple<
+    interruptible_future<>,          // resolves upon commit
+    MURef<MOSDECSubOpWriteReply>     // reply message
+    >;
+  // outer future resolves once the sub-write is in the log
+  interruptible_future<handle_rep_write_op_ret> handle_rep_write_op(
+    Ref<MOSDECSubOpWrite>);
   interruptible_future<> handle_rep_write_reply(Ref<MOSDECSubOpWriteReply>);
   interruptible_future<> handle_rep_read_op(Ref<MOSDECSubOpRead>);
 
@@ -1073,6 +1075,7 @@ public:
     ObjectContextRef&& obc,
     ObjectContextRef&& new_clone,
     ObjectContextRef&& rollback_to,
+    ObjectContextRef&& head_obc,
     ceph::os::Transaction&& txn,
     osd_op_params_t&& oop,
     std::vector<pg_log_entry_t>&& log_entries);
