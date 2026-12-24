@@ -83,6 +83,28 @@ def _normalize_networks(
     return cleaned or None
 
 
+def _normalize_custom_sans(
+        custom_sans: Optional[Union[str, List[str]]]
+) -> Optional[List[str]]:
+    """Normalise the custom Subject Alternative Names added to a
+    cephadm-signed certificate.
+
+    Accepts a bare string, a comma-separated string, or a list of either (as
+    sent by the CLI for repeated values, or by the dashboard).
+    """
+    if custom_sans is None:
+        return None
+    if isinstance(custom_sans, str):
+        custom_sans = [custom_sans]
+    cleaned = [
+        san.strip()
+        for entry in custom_sans
+        for san in str(entry).split(',')
+        if san.strip()
+    ]
+    return cleaned or None
+
+
 def _normalize_ingress_mode(
         mode: Optional[Union[str, 'IngressType']]
 ) -> Optional['IngressType']:
@@ -279,7 +301,9 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
         cluster_qos_config = None
         kmip_cert = kmip_key = kmip_ca_cert = kmip_host_list = None
         ssl_cert = ssl_key = ssl_ca_cert = tls_min_version = tls_ciphers = None
-        ssl = tls_ktls = tls_debug = False
+        certificate_source = custom_sans = None
+        ssl: Optional[bool] = None
+        tls_ktls = tls_debug = False
         if inbuf:
             config = yaml.safe_load(inbuf)
             cluster_qos_config = config.get('cluster_qos_config')
@@ -295,6 +319,8 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
             tls_ktls = config.get('tls_ktls')
             tls_debug = config.get('tls_debug')
             tls_ciphers = config.get('tls_ciphers')
+            certificate_source = config.get('certificate_source')
+            custom_sans = config.get('custom_sans')
 
         return self.nfs.create_nfs_cluster(cluster_id=cluster_id, placement=placement,
                                            virtual_ip=virtual_ip, ingress=ingress,
@@ -313,6 +339,8 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                                            ssl_cert=ssl_cert,
                                            ssl_key=ssl_key,
                                            ssl_ca_cert=ssl_ca_cert,
+                                           certificate_source=certificate_source,
+                                           custom_sans=_normalize_custom_sans(custom_sans),
                                            tls_ktls=tls_ktls,
                                            tls_debug=tls_debug,
                                            tls_min_version=tls_min_version,
@@ -408,7 +436,10 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                        enable_nfsv3: bool = False,
                        ingress_placement: Optional[Union[str, Dict]] = None,
                        networks: Optional[Union[str, List[str]]] = None,
-                       clients_per_pool: Optional[int] = None) -> None:
+                       clients_per_pool: Optional[int] = None,
+                       ssl: Optional[bool] = None,
+                       certificate_source: Optional[str] = None,
+                       custom_sans: Optional[Union[str, List[str]]] = None) -> None:
         """Python API for creating an NFS cluster (no CLI EmptyResponder wrapper).
 
         All placement/address/network parameters accept either their native JSON
@@ -432,6 +463,9 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
             ingress_placement=_normalize_placement(ingress_placement),
             networks=_normalize_networks(networks),
             clients_per_pool=clients_per_pool,
+            ssl=ssl,
+            certificate_source=certificate_source,
+            custom_sans=_normalize_custom_sans(custom_sans),
         )
 
     def cluster_rm(self, cluster_id: str) -> None:
