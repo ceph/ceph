@@ -1737,6 +1737,72 @@ TEST_F(PeeringStateTest, InitFromDisk) {
             spg_t(pg_t(0, pool_id), shard_id_t(0)));
 }
 
+// A new OSD created from a survivor's history must keep the prior
+// interval's read lease bound, otherwise merging its history back into
+// the survivor wipes the survivor's bound and PG_STATE_WAIT is skipped.
+// https://tracker.ceph.com/issues/84827
+TEST_F(PeeringStateTest, InitPreservesPriorReadableUntilUb) {
+  dout(0) << "== InitPreservesPriorReadableUntilUb ==" << dendl;
+  const auto pruub = ceph::make_timespan(16);
+
+  pg_history_t survivor_history;
+  survivor_history.same_interval_since = osdmap->get_epoch();
+  survivor_history.epoch_pool_created = osdmap->get_epoch();
+  survivor_history.epoch_created = osdmap->get_epoch();
+  survivor_history.last_interval_started = 2;
+  survivor_history.prior_readable_until_ub = pruub;
+
+  test_create_peering_state(acting[0]);
+  PastIntervals past_intervals;
+  ObjectStore::Transaction t;
+  get_ps(acting[0])->init(
+    0, up, up_primary, acting, acting_primary,
+    survivor_history, past_intervals, t);
+
+  auto mnow = get_listener(acting[0])->get_mnow();
+  EXPECT_EQ(get_ps(acting[0])->get_prior_readable_until_ub(), mnow + pruub);
+  EXPECT_EQ(get_ps(acting[0])->get_info().history.prior_readable_until_ub,
+            pruub);
+
+  // The survivor must not have its bound wiped by the new OSD's history
+  pg_history_t merged = survivor_history;
+  merged.merge(get_ps(acting[0])->get_info().history);
+  EXPECT_EQ(merged.prior_readable_until_ub, pruub);
+}
+
+// Same as above, but for a PG loaded from disk: the persisted history's
+// prior read lease bound must survive the first interval change.
+// https://tracker.ceph.com/issues/84827
+TEST_F(PeeringStateTest, InitFromDiskPreservesPriorReadableUntilUb) {
+  dout(0) << "== InitFromDiskPreservesPriorReadableUntilUb ==" << dendl;
+  const auto pruub = ceph::make_timespan(16);
+
+  test_create_peering_state(acting[0]);
+  pg_info_t info;
+  info.pgid = spg_t(pg_t(0, pool_id), shard_id_t(0));
+  info.history.same_interval_since = osdmap->get_epoch() - 1;
+  info.history.epoch_pool_created = osdmap->get_epoch();
+  info.history.epoch_created = osdmap->get_epoch();
+  info.history.last_interval_started = 2;
+  info.history.prior_readable_until_ub = pruub;
+  PastIntervals past_intervals;
+  get_ps(acting[0])->init_from_disk_state(
+    std::move(info),
+    std::move(past_intervals),
+    [](PGLog &log) { return 0; });
+
+  auto mnow = get_listener(acting[0])->get_mnow();
+  EXPECT_EQ(get_ps(acting[0])->get_prior_readable_until_ub(), mnow + pruub);
+
+  // The first interval change must not wipe the restored bound
+  test_event_initialize(acting[0]);
+  test_event_advance_map(acting[0]);
+  EXPECT_TRUE(get_listener(acting[0])->new_interval_called);
+  EXPECT_EQ(get_ps(acting[0])->get_prior_readable_until_ub(), mnow + pruub);
+  EXPECT_EQ(get_ps(acting[0])->get_info().history.prior_readable_until_ub,
+            pruub);
+}
+
 // ============================================================================
 // Test Stubs - State Machine Events
 // ============================================================================
