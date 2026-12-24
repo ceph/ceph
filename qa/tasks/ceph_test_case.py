@@ -134,6 +134,10 @@ class CephTestCase(unittest.TestCase, RunCephCmd):
 
     mon_manager = None
 
+    # Config version tearDown() resets to. None means the version saved when
+    # the cluster came up.
+    conf_epoch: Optional[int] = None
+
     # Declarative test requirements: subclasses should override these to indicate
     # their special needs.  If not met, tests will be skipped.
     REQUIRE_MEMSTORE = False
@@ -167,7 +171,8 @@ class CephTestCase(unittest.TestCase, RunCephCmd):
         self.ceph_cluster.mon_manager.raw_cluster_cmd("config", "dump")
 
     def tearDown(self):
-        self.ceph_cluster.mon_manager.raw_cluster_cmd("config", "reset", str(self.ctx.conf_epoch))
+        conf_epoch = self.ctx.conf_epoch if self.conf_epoch is None else self.conf_epoch
+        self.ceph_cluster.mon_manager.raw_cluster_cmd("config", "reset", str(conf_epoch))
 
         self.ceph_cluster.mon_manager.raw_cluster_cmd("log",
             "Ended test {0}".format(self.id()))
