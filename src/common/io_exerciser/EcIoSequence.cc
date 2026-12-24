@@ -144,9 +144,11 @@ void EcIoSequence::select_random_shard_to_inject_write_error(
     std::optional<std::pair<int, int>> km,
     std::optional<std::pair<std::string_view, std::string_view>>
         mappinglayers) {
-  // Write errors do not support injecting to the primary OSD
+  // Write errors do not support injecting to the primary OSD. Every write
+  // updates the parity shards, but with EC optimizations a data shard the
+  // write does not touch gets no sub-write, so there is nothing to fail.
   if (km) {
-    shard_to_inject = rng(1, km->first + km->second - 1);
+    shard_to_inject = rng(km->first, km->first + km->second - 1);
   }
   if (mappinglayers) {
     int count = std::ranges::count(mappinglayers->first, 'D');

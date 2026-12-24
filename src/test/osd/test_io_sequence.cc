@@ -13,6 +13,7 @@
 #include "common/io_exerciser/IoSequence.h"
 
 using ceph::io_exerciser::EcIoSequence;
+using ceph::io_exerciser::InjectWriteErrorOp;
 using ceph::io_exerciser::IoSequence;
 using ceph::io_exerciser::OpType;
 using ceph::io_exerciser::Seq10;
@@ -198,4 +199,27 @@ TEST(EcIoSequence, Seq10IgnoresPriorMemoryContents) {
   EXPECT_EQ(std::count(b_ops.begin(), b_ops.end(), OpType::InjectWriteError),
             std::count(b_ops.begin(), b_ops.end(),
                        OpType::ClearWriteErrorInject));
+}
+
+// Every write updates all the parity shards, but on a pool with EC
+// optimizations a data shard that a write does not touch gets no sub-write,
+// so a write error injected into it is never triggered.
+TEST(EcIoSequence, WriteErrorsInjectedIntoParityShards) {
+  for (auto [k, m] : {std::pair(2, 1), std::pair(2, 2), std::pair(4, 2)}) {
+    for (Sequence seq : {Sequence::SEQUENCE_SEQ10, Sequence::SEQUENCE_SEQ19}) {
+      for (int seed = 1; seed <= 20; seed++) {
+        auto sequence = EcIoSequence::generate_sequence(
+            seq, {1, 32}, std::make_pair(k, m), std::nullopt, seed, false);
+        for (auto op = sequence->next(); op->getOpType() != OpType::Done;
+             op = sequence->next()) {
+          if (op->getOpType() == OpType::InjectWriteError) {
+            int shard = static_cast<InjectWriteErrorOp&>(*op).shard;
+            EXPECT_GE(shard, k) << seq << " " << k << "+" << m << " seed "
+                                << seed;
+            EXPECT_LT(shard, k + m);
+          }
+        }
+      }
+    }
+  }
 }
