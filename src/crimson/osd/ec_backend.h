@@ -75,6 +75,21 @@ public:
     ec_omap_journal.trim_delete(hoid, version);
   }
 
+  using PGBackend::omap_get_header;
+
+protected:
+  omap_read_iertr::future<ObjectStore::omap_iter_ret_t> omap_iterate(
+    const object_info_t& oi,
+    ObjectStore::omap_iter_seek_t start_from,
+    omap_iterate_cb_t callback) final;
+  omap_read_iertr::future<crimson::os::FuturizedStore::Shard::omap_values_t>
+  omap_get_values(
+    const object_info_t& oi,
+    const std::set<std::string>& keys) final;
+  ll_read_ierrorator::future<ceph::bufferlist> omap_get_header(
+    const object_info_t& oi,
+    uint32_t op_flags) final;
+
 private:
   friend class ECRecoveryBackend;
 

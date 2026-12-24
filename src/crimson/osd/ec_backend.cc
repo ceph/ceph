@@ -103,6 +103,81 @@ ECBackend::_read(const hobject_t& hoid,
   return ret;
 }
 
+// The ECOmapJournal holds the omap updates of the log entries that the
+// store does not have yet: see pg_log_trim::Trimmer::ec_omap().
+
+ECBackend::omap_read_iertr::future<ObjectStore::omap_iter_ret_t>
+ECBackend::omap_iterate(
+  const object_info_t& oi,
+  ObjectStore::omap_iter_seek_t start_from,
+  omap_iterate_cb_t callback)
+{
+  if (!oi.is_omap()) {
+    co_await omap_read_iertr::future<>(crimson::ct_error::enodata::make());
+  }
+  ec_omap::IterateMerger merger(
+    ec_omap_journal.get_value_updates(oi.soid),
+    start_from,
+    std::move(callback));
+  const auto ret = co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::omap_iterate>(
+      store, coll, ghobject_t{oi.soid, ghobject_t::NO_GEN, get_shard()},
+      start_from,
+      [&merger](std::string_view key, std::string_view value) {
+        return merger.on_store_entry(key, value);
+      },
+      0, nullptr);
+  if (ret == ObjectStore::omap_iter_ret_t::STOP) {
+    co_return ret;
+  }
+  co_return merger.finish();
+}
+
+ECBackend::omap_read_iertr::future<
+  crimson::os::FuturizedStore::Shard::omap_values_t>
+ECBackend::omap_get_values(
+  const object_info_t& oi,
+  const std::set<std::string>& keys)
+{
+  if (!oi.is_omap()) {
+    co_await omap_read_iertr::future<>(crimson::ct_error::enodata::make());
+  }
+  // Updates in update_map take priority over removed_ranges
+  auto [update_map, removed_ranges] =
+    ec_omap_journal.get_value_updates(oi.soid);
+  crimson::os::FuturizedStore::Shard::omap_values_t out;
+  std::set<std::string> keys_still_to_get;
+  for (const auto& key : keys) {
+    if (auto it = update_map.find(key); it != update_map.end()) {
+      if (it->second.value) {
+        out.emplace(key, *it->second.value);
+      }
+    } else if (!ec_omap::should_be_removed(removed_ranges, key)) {
+      keys_still_to_get.insert(key);
+    }
+  }
+  if (!keys_still_to_get.empty()) {
+    auto stored = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::omap_get_values>(
+        store, coll, ghobject_t{oi.soid, ghobject_t::NO_GEN, get_shard()},
+        keys_still_to_get, 0);
+    out.merge(stored);
+  }
+  co_return out;
+}
+
+ECBackend::ll_read_ierrorator::future<ceph::bufferlist>
+ECBackend::omap_get_header(
+  const object_info_t& oi,
+  uint32_t op_flags)
+{
+  if (auto header = ec_omap_journal.get_updated_header(oi.soid)) {
+    co_return std::move(*header);
+  }
+  co_return co_await PGBackend::omap_get_header(
+    coll, ghobject_t{oi.soid, ghobject_t::NO_GEN, get_shard()}, op_flags);
+}
+
 struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
   PGTransactionUPtr t;
   const PGLog &pg_log;
