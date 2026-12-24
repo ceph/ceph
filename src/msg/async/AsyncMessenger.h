@@ -270,12 +270,15 @@ private:
                             const std::set<std::string>& changed) override {
       std::lock_guard l{msgr.msgr2_kex_config_lock};
       msgr.msgr2_kex_config.reset();
+      msgr.msgr2_kex_config_to_mon.reset();
     }
   };
   KexConfigObserver kex_config_observer{*this};
   ceph::mutex msgr2_kex_config_lock =
     ceph::make_mutex("AsyncMessenger::msgr2_kex_config_lock");
   std::shared_ptr<const Msgr2KexConfig> msgr2_kex_config;
+  /// for the connections that we open to monitors
+  std::shared_ptr<const Msgr2KexConfig> msgr2_kex_config_to_mon;
   // AsyncMessenger stuff
   /// approximately unique ID set by the Constructor for use in entity_addr_t
   uint64_t nonce;
@@ -423,13 +426,13 @@ public:
 
   /// the key exchange and key update options, parsed on first use and
   /// again after a change; a connection takes them when it connects
-  std::shared_ptr<const Msgr2KexConfig> get_msgr2_kex_config() {
+  std::shared_ptr<const Msgr2KexConfig> get_msgr2_kex_config(bool to_mon) {
     std::lock_guard l{msgr2_kex_config_lock};
-    if (!msgr2_kex_config) {
-      msgr2_kex_config =
-        std::make_shared<const Msgr2KexConfig>(cct);
+    auto& conf = to_mon ? msgr2_kex_config_to_mon : msgr2_kex_config;
+    if (!conf) {
+      conf = std::make_shared<const Msgr2KexConfig>(cct, to_mon);
     }
-    return msgr2_kex_config;
+    return conf;
   }
 
   /**
