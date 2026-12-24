@@ -4305,6 +4305,51 @@ TEST_F(PGLogTest, reset_complete_to_empty_log_and_need_beyond_head) {
   }
 }
 
+// A write to a shard that has missing objects and an empty log, as after all
+// entries of the log were divergent. The recovery of one of the objects must
+// not leave complete_to at the end of the log: PeeringState::recover_got()
+// takes that for the end of the recovery.
+TEST_F(PGLogTest, recover_got_after_add_to_empty_log) {
+  for (int i = 0; i < 4; ++i) {
+    const bool ec_optimizations_enabled = i & 1;
+    const bool errors = i & 2;
+    clear();
+    const hobject_t a = mk_obj(1);
+    const hobject_t b = mk_obj(2);
+    log.tail = log.head = eversion_t(5, 12);
+    log.skip_can_rollback_to_to_head();
+    missing.add(a, eversion_t(3, 4), eversion_t(), false);
+    missing.add(b, eversion_t(5, 10), eversion_t(), false);
+    pg_info_t info;
+    info.log_tail = info.last_update = info.last_complete = log.head;
+    activate_not_complete(info, ec_optimizations_enabled);
+    ASSERT_TRUE(log.complete_to == log.log.end());
+
+    if (errors) {
+      // failed requests are only written to the log
+      append_new_log_entries(
+	hobject_t::get_max(),
+	{mk_ple_err(mk_obj(3), eversion_t(6, 13)),
+	 mk_ple_err(mk_obj(4), eversion_t(6, 14))},
+	&info, nullptr, pg_pool_t(), shard_id_t::NO_SHARD,
+	ec_optimizations_enabled);
+    } else {
+      add(mk_ple_mod(mk_obj(3), eversion_t(6, 13), eversion_t(5, 11)));
+      add(mk_ple_mod(mk_obj(4), eversion_t(6, 14), eversion_t(5, 12)));
+    }
+    info.last_update = log.head;
+
+    recover_got(a, eversion_t(3, 4), info);
+    ASSERT_TRUE(log.complete_to != log.log.end());
+    EXPECT_EQ(eversion_t(6, 13), log.complete_to->version);
+    EXPECT_LT(info.last_complete, eversion_t(5, 10));
+
+    recover_got(b, eversion_t(5, 10), info);
+    EXPECT_TRUE(log.complete_to == log.log.end());
+    EXPECT_EQ(info.last_update, info.last_complete);
+  }
+}
+
 // Rebuilding the missing set of a zone-1 shard with the pool matches
 // written_shards by relative id.
 TEST_F(PGLogTestRebuildMissing, read_log_and_missing_rebuild_zone1_shard) {

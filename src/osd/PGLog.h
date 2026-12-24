@@ -874,8 +874,14 @@ public:
   void unindex() { log.unindex(); }
 
   void add(const pg_log_entry_t& e, enum NonPrimary nonprimary, bool applied, pg_info_t *info, LogEntryHandler *h) {
+    const bool no_complete_to = log.log.empty() && missing.have_missing();
     mark_writeout_from(e.version);
     log.add(e, nonprimary, applied, info, h);
+    if (no_complete_to) {
+      // reset_complete_to() had no entry to point to. At the end of the log
+      // complete_to would now say that nothing is missing.
+      log.complete_to = log.log.begin();
+    }
   }
 
   void add(const pg_log_entry_t& e) {
@@ -1483,6 +1489,7 @@ public:
     const pg_pool_t &pool,
     shard_id_t shard,
     bool ec_optimizations_enabled) {
+    const bool no_complete_to = log.log.empty() && missing.have_missing();
     bool invalidate_stats = append_log_entries_update_missing(
       last_backfill,
       entries,
@@ -1505,6 +1512,9 @@ public:
 	// sufficient to check whether the first entry is a
 	// lost_delete
 	reset_complete_to(nullptr, ec_optimizations_enabled);
+      } else if (no_complete_to) {
+	// see add()
+	log.complete_to = log.log.begin();
       }
     }
     return invalidate_stats;
