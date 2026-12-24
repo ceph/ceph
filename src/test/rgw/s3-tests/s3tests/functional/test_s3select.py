@@ -9,6 +9,7 @@ from botocore.exceptions import EventStreamError
 import uuid
 import warnings
 import traceback
+import struct
 
 from . import (
     configfile,
@@ -385,6 +386,169 @@ def run_s3select_json(bucket,key,query, op_row_delim = "\n"):
             result += records
     
     return result
+
+def _thrift_varint(n):
+    out = bytearray()
+    while True:
+        b, n = n & 0x7F, n >> 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+class _ThriftCompact:
+    # just enough of the Thrift compact protocol for a Parquet footer and a data page header
+    def __init__(self):
+        self.out = bytearray()
+        self.last = [0]
+
+    def _field(self, fid, ftype):
+        self.out.append(((fid - self.last[-1]) << 4) | ftype)
+        self.last[-1] = fid
+
+    def i32(self, fid, v):
+        self._field(fid, 5)
+        self.out += _thrift_varint((v << 1) ^ (v >> 63))
+
+    def i64(self, fid, v):
+        self._field(fid, 6)
+        self.out += _thrift_varint((v << 1) ^ (v >> 63))
+
+    def string(self, fid, v):
+        self._field(fid, 8)
+        self.out += _thrift_varint(len(v)) + v.encode()
+
+    def begin(self, fid):
+        self._field(fid, 12)
+        self.last.append(0)
+
+    def end(self):
+        self.out.append(0)
+        self.last.pop()
+
+    def struct_list(self, fid, writers):
+        self._field(fid, 9)
+        self.out.append((len(writers) << 4) | 12)
+        for w in writers:
+            self.last.append(0)
+            w(self)
+            self.end()
+
+    def int_list(self, fid, values):
+        self._field(fid, 9)
+        self.out.append((len(values) << 4) | 5)
+        for v in values:
+            self.out += _thrift_varint((v << 1) ^ (v >> 63))
+
+    def string_list(self, fid, values):
+        self._field(fid, 9)
+        self.out.append((len(values) << 4) | 8)
+        for v in values:
+            self.out += _thrift_varint(len(v)) + v.encode()
+
+    def done(self):
+        self.out.append(0)
+        return bytes(self.out)
+
+def create_parquet_object(values, stored_values=None, extra_chunk_length=0):
+    # one OPTIONAL INT64 column "c1" holding `values` in a single PLAIN data page; with
+    # stored_values, the object ends after that many of them although the page header and
+    # the footer describe them all; extra_chunk_length is added to the column chunk length
+    # the footer gives
+    rows = len(values)
+    levels = _thrift_varint(rows << 1) + b"\x01"
+    levels = struct.pack("<i", len(levels)) + levels
+    data = b"".join(struct.pack("<q", v) for v in values)
+    header = _ThriftCompact()
+    header.i32(1, 0)
+    header.i32(2, len(levels) + len(data))
+    header.i32(3, len(levels) + len(data))
+    header.begin(5)
+    header.i32(1, rows)
+    header.i32(2, 0)
+    header.i32(3, 3)
+    header.i32(4, 3)
+    header.end()
+    header = header.done()
+    chunk_length = len(header) + len(levels) + len(data) + extra_chunk_length
+    if stored_values is not None:
+        data = data[:8 * stored_values]
+
+    def schema_root(t):
+        t.string(4, "schema")
+        t.i32(5, 1)
+
+    def schema_column(t):
+        t.i32(1, 2)
+        t.i32(3, 1)
+        t.string(4, "c1")
+
+    def column_chunk(t):
+        t.i64(2, 4)
+        t.begin(3)
+        t.i32(1, 2)
+        t.int_list(2, [0, 3])
+        t.string_list(3, ["c1"])
+        t.i32(4, 0)
+        t.i64(5, rows)
+        t.i64(6, chunk_length)
+        t.i64(7, chunk_length)
+        t.i64(9, 4)
+        t.end()
+
+    def row_group(t):
+        t.struct_list(1, [column_chunk])
+        t.i64(2, chunk_length)
+        t.i64(3, rows)
+
+    footer = _ThriftCompact()
+    footer.i32(1, 1)
+    footer.struct_list(2, [schema_root, schema_column])
+    footer.i64(3, rows)
+    footer.struct_list(4, [row_group])
+    footer.string(6, "parquet-cpp-arrow version 9.0.0")
+    footer = footer.done()
+    return b"PAR1" + header + levels + data + footer + struct.pack("<I", len(footer)) + b"PAR1"
+
+def upload_parquet_object(bucket_name, key, data):
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name)
+    client.put_object(Bucket=bucket_name, Key=key, Body=data)
+
+def run_s3select_parquet(bucket, key, query):
+    # returns the records and how the query ended: "end" (an End event), "error event",
+    # "error response" or "no end"
+    s3 = get_client()
+    result = ""
+    outcome = "no end"
+    try:
+        r = s3.select_object_content(
+            Bucket=bucket,
+            Key=key,
+            ExpressionType='SQL',
+            InputSerialization = {"Parquet": {}},
+            OutputSerialization = {"CSV": {}},
+            Expression=query,)
+        for event in r['Payload']:
+            if 'Records' in event:
+                result += event['Records']['Payload'].decode('utf-8', errors='replace')
+            if 'End' in event:
+                outcome = "end"
+    except EventStreamError:
+        return result, "error event"
+    except ClientError:
+        return result, "error response"
+    return result, outcome
+
+def parquet_result_row_count(result):
+    # counts the rows of a CSV result without looking at what they hold
+    return len([line for line in result.split("\n") if line.strip()])
+
+def parquet_result_mismatches(result, values):
+    # counts the rows that differ from the expected values, missing and extra rows included,
+    # without converting or keeping any returned row
+    rows = [line.strip().rstrip(",") for line in result.split("\n") if line.strip()]
+    expected = [str(v) for v in values]
+    return sum(1 for got, want in zip(rows, expected) if got != want) + abs(len(rows) - len(expected))
 
 def remove_xml_tags_from_result(obj):
     result = ""
@@ -1683,3 +1847,43 @@ def test_output_serial_expressions():
     res_s3select_final = (''.join('"' + item + '"' + '#' for item in res_s3select_list))
 
     s3select_assert_result( '""#'+res_s3select_quot+'""#', res_s3select_final )
+
+
+@pytest.mark.s3select
+def test_parquet_select():
+    values = [1000 + i for i in range(256)]
+    parquet_obj_name = get_random_string()
+    bucket_name = get_new_bucket_name()
+    upload_parquet_object(bucket_name, parquet_obj_name, create_parquet_object(values))
+
+    result, outcome = run_s3select_parquet(bucket_name, parquet_obj_name, "select * from s3object;")
+    assert outcome == "end"
+    assert parquet_result_mismatches(result, values) == 0
+
+    result, outcome = run_s3select_parquet(bucket_name, parquet_obj_name, "select count(*) from s3object;")
+    assert outcome == "end"
+    assert parquet_result_mismatches(result, [len(values)]) == 0
+
+@pytest.mark.s3select
+def test_parquet_page_past_end_of_object():
+    # the footer and the page header describe 256 values, but the object ends after 8 of them
+    values = [1000 + i for i in range(256)]
+    parquet_obj_name = get_random_string()
+    bucket_name = get_new_bucket_name()
+    upload_parquet_object(bucket_name, parquet_obj_name, create_parquet_object(values, stored_values=8))
+
+    result, outcome = run_s3select_parquet(bucket_name, parquet_obj_name, "select * from s3object;")
+    assert outcome == "error event"
+    assert parquet_result_row_count(result) == 0
+
+@pytest.mark.s3select
+def test_parquet_column_chunk_past_end_of_object():
+    # the page is complete, but the footer says the column chunk runs 1 MiB past the end of the object
+    values = [1000 + i for i in range(256)]
+    parquet_obj_name = get_random_string()
+    bucket_name = get_new_bucket_name()
+    upload_parquet_object(bucket_name, parquet_obj_name, create_parquet_object(values, extra_chunk_length=1 << 20))
+
+    result, outcome = run_s3select_parquet(bucket_name, parquet_obj_name, "select * from s3object;")
+    assert outcome == "error event"
+    assert parquet_result_row_count(result) == 0
