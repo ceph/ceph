@@ -472,6 +472,20 @@ private:
     if ((state & fullbit::STATE_DIRTY) && pi->is_backtrace_updated())
       state |= fullbit::STATE_DIRTYPARENT;
 
+    // Journaling a backtrace update moves the inode onto the current
+    // segment's dirty_parent list, so the earlier segment that recorded
+    // DIRTYPOOL can expire without storing the old-pool backtraces. Carry
+    // DIRTYPOOL forward until they are stored, or replay loses them.
+    //
+    // STATE_DIRTYPOOL is set on the inode only when the create or the pool
+    // change commits. With early replies the client's next request can be
+    // journaled before that: a new inode has no parent dentry until then,
+    // and a pool change is only in the projected inode.
+    if ((state & fullbit::STATE_DIRTYPARENT) &&
+	(in->is_dirty_pool() || !in->get_parent_dn() ||
+	 pi->layout.pool_id != in->get_inode()->layout.pool_id))
+      state |= fullbit::STATE_DIRTYPOOL;
+
     bufferlist snapbl;
     const sr_t *sr = in->get_projected_srnode();
     if (sr)
