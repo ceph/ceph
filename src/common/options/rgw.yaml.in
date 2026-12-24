@@ -4957,6 +4957,43 @@ options:
   default: /var/lib/ceph/radosgw
   services:
   - rgw
+- name: rgw_nsfs_userdb_journal_mode
+  type: str
+  level: advanced
+  desc: SQLite journal mode of the user database
+  long_desc: The default delete mode removes the rollback journal after each
+    commit. persist reuses that file. wal can improve bucket creation and
+    deletion throughput on a single host. All processes that open a WAL
+    database must share its memory-mapped -shm file. Use a rollback journal
+    for a user database shared across hosts. The gateway applies this option
+    on open and fails startup if SQLite cannot enter the requested mode.
+    Close other connections before switching an existing database out of WAL.
+  default: delete
+  services:
+  - rgw
+  enum_values:
+  - wal
+  - persist
+  - delete
+  see_also:
+  - rgw_nsfs_userdb_wal_sync
+  - rgw_nsfs_userdb_dir
+- name: rgw_nsfs_userdb_wal_sync
+  type: str
+  level: advanced
+  desc: How often the user database is synced to disk in WAL mode
+  long_desc: full syncs each WAL commit. normal syncs at checkpoints and
+    can improve throughput, but a power failure or OS crash can lose recent
+    acknowledged changes to users and bucket placements. Rollback journal
+    modes always use full.
+  default: full
+  services:
+  - rgw
+  enum_values:
+  - normal
+  - full
+  see_also:
+  - rgw_nsfs_userdb_journal_mode
 - name: rgw_nsfs_database_root
   type: str
   level: advanced
@@ -5128,6 +5165,23 @@ options:
   default: 1000
   services:
   - rgw
+- name: rgw_nsfs_bucket_placement_cache_ttl
+  type: uint
+  level: advanced
+  desc: Seconds a bucket's placement row stays cached in memory (0 disables)
+  long_desc: Every request resolves its bucket's directory from the placement
+    table in the user database, whose connection is shared and serialized, so
+    an uncached lookup per request caps the gateway's request rate. Rows found
+    are cached for this long; this gateway's own placement changes take effect
+    at once, and the value bounds how long a change made by another process on
+    the same database (radosgw-admin, another gateway) can go unseen. A bucket
+    with no row is never cached. A cache hit is checked against the bucket
+    identity stored in the directory. Changing the TTL clears existing entries.
+  default: 10
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_userdb_dir
 - name: rgw_nsfs_cache_lanes
   type: int
   level: advanced
@@ -5160,6 +5214,21 @@ options:
   default: false
   services:
   - rgw
+- name: rgw_nsfs_exclusive_access
+  type: bool
+  level: advanced
+  desc: Whether this gateway is the only writer of its data tree
+  long_desc: Enable only when this gateway is the sole writer to the data
+    tree. RGW caches object attributes, builds listing entries from PUT
+    metadata, and disables listing revalidation regardless of the value of
+    rgw_nsfs_listing_revalidate. Changes made by other gateways, administrators,
+    or filesystem clients may remain invisible. Permission checks are unchanged.
+  default: false
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_revalidate
+  with_legacy: true
 - name: rgw_nsfs_listing_revalidate
   type: bool
   level: advanced
@@ -5173,13 +5242,15 @@ options:
     rgw_nsfs_listing_entry_interval.  Files written, removed, renamed or
     overwritten by an NFS or SMB client, or any other process, are then
     listed as NooBaa lists them.  When disabled, the cache is trusted until
-    the bucket is evicted or the gateway restarts.
+    the bucket is evicted or the gateway restarts.  Off whatever its setting
+    while rgw_nsfs_exclusive_access is on.
   default: true
   services:
   - rgw
   see_also:
   - rgw_nsfs_listing_entry_interval
   - rgw_nsfs_listing_provisional_interval
+  - rgw_nsfs_exclusive_access
 - name: rgw_nsfs_listing_entry_interval
   type: int
   level: advanced
@@ -5208,6 +5279,44 @@ options:
   services:
   - rgw
   see_also:
+  - rgw_nsfs_listing_revalidate
+- name: rgw_nsfs_listing_fill_threads
+  type: uint
+  level: advanced
+  desc: Threads that read a bucket's files when its listing cache is filled
+  long_desc: The first listing of a bucket, and the first after its cache is
+    evicted or the gateway restarts, reads every file of the bucket's tree -
+    a stat, an open and the file's attributes - to build the listing cache.
+    This many threads read the files of a directory at a time, and the
+    request's own thread stores what they read, in the order it would have
+    read them.  With rgw_nsfs_listing_revalidate the same threads compare
+    listed objects with their files.  The threads are shared by every bucket
+    being filled or listed.  Read
+    once, when the gateway starts.  0 reads on the request's thread, one file
+    at a time.
+  default: 16
+  min: 0
+  max: 256
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_revalidate
+- name: rgw_nsfs_listing_fill_wait
+  type: int
+  level: advanced
+  desc: Milliseconds a listing waits for its bucket's listing cache to be filled
+  long_desc: The listing cache of a bucket is filled in the background, by the
+    first listing that finds it empty.  A listing waits for the fill until it
+    has run this long, and from then until the fill is done is answered from
+    the bucket's directories, reading the files of its own page only.  -1 makes
+    the listing wait for the whole fill, as does rgw_nsfs_listing_revalidate
+    whatever this says.
+  default: 500
+  min: -1
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_fill_threads
   - rgw_nsfs_listing_revalidate
 - name: rgw_nsfs_read_fadvise
   type: int
@@ -6002,12 +6111,18 @@ options:
 - name: rgw_standalone_notification_option
   type: str
   level: advanced
-  desc: Option for choosing between Inotify and RedisNotify
+  desc: Option for choosing between Inotify, RedisNotify and None
   long_desc: This setting defines the notification system for bucket modifications.
-      Valid entries include Inotify or RedisNotify.
+      Valid entries are Inotify, RedisNotify, or None for no notification.  A
+      driver's own inotify option, such as rgw_nsfs_inotify, selects Inotify
+      whatever is set here.
   default: RedisNotify
   services:
   - rgw
+  enum_values:
+  - None
+  - Inotify
+  - RedisNotify
 - name: rgw_bucket_eexist_override
   type: bool
   level: advanced

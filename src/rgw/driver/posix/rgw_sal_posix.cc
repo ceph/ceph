@@ -229,6 +229,7 @@ void POSIXDriver::init_multipart_cache(const DoutPrefixProvider* dpp,
 int POSIXDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
 {
   int ret = -1;
+  use_uring = cct->_conf.get_val<std::string>("rgw_posix_io_engine") == "io_uring";
   base_path = g_conf().get_val<std::string>("rgw_posix_base_path");
 
   ldpp_dout(dpp, 20) << "Initializing POSIX driver: " << base_path << dendl;
@@ -323,6 +324,11 @@ int POSIXDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
 
 void POSIXDriver::finalize()
 {
+  /* The lifecycle workers first, and joined:  they call into the driver
+   * and its database, and use what the rest of this stops. */
+  delete lc;
+  lc = nullptr;
+
   if (syncfs_thread) {
     syncfs_thread->shutdown();
   }
@@ -1330,12 +1336,14 @@ int POSIXDriver::list_account_topics(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+namespace {
 struct meta_list_handle {
   std::string marker;
   std::string section;
-
-  DIR *dir = nullptr;
-  long dpos = -1;
+  bool truncated{true};
+  /* the `bucket` section's names, read once:  a directory gives them in no
+   * order, and a marker needs one */
+  std::set<std::string> buckets;
 
   meta_list_handle(const std::string& _section, const std::string& _marker) {
     marker = _marker;
@@ -1343,101 +1351,114 @@ struct meta_list_handle {
   }
 };
 
+int read_bucket_names(const DoutPrefixProvider *dpp, int root_fd,
+                      std::set<std::string>& names)
+{
+  int dfd = copy_dir_fd(root_fd);
+  if (dfd == -1) {
+    int ret = errno;
+    ldpp_dout(dpp, 0) << "ERROR: could not open root to list buckets: "
+                      << cpp_strerror(ret) << dendl;
+    return -ret;
+  }
+  DIR* dir = fdopendir(dfd);
+  if (dir == nullptr) {
+    int ret = errno;
+    ldpp_dout(dpp, 0) << "ERROR: could not open root to list buckets: "
+                      << cpp_strerror(ret) << dendl;
+    ::close(dfd);
+    return -ret;
+  }
+  auto closer = make_scope_guard([dir] { closedir(dir); });
+
+  struct dirent* entry;
+  while ((entry = readdir(dir)) != nullptr) {
+    if (entry->d_name[0] == '.') {
+      /* Skip dotfiles */
+      continue;
+    }
+    if (entry->d_type == DT_UNKNOWN) {
+      struct statx stx;
+      if (statx(root_fd, entry->d_name, AT_SYMLINK_NOFOLLOW, STATX_ALL, &stx) < 0) {
+        int ret = errno;
+        ldpp_dout(dpp, 0) << "ERROR: could not stat object " << entry->d_name << ": "
+                          << cpp_strerror(ret) << dendl;
+        return -ret;
+      }
+      if (!S_ISDIR(stx.stx_mode)) {
+        /* Not a bucket, skip it */
+        continue;
+      }
+    } else if (entry->d_type != DT_DIR) {
+      continue;
+    }
+    names.insert(entry->d_name);
+  }
+  return 0;
+}
+} // namespace
+
 int POSIXDriver::meta_list_keys_init(const DoutPrefixProvider *dpp,
                                      const std::string& section,
                                      const std::string& marker, void** phandle)
 {
-  meta_list_handle* stuff = new meta_list_handle(section, marker);
-  *phandle = (void *)stuff;
+  *phandle = nullptr;
+  auto h = std::make_unique<meta_list_handle>(section, marker);
   if (section == "bucket") {
-    int ret;
-    int dfd = copy_dir_fd(get_root_fd());
-    if (dfd == -1) {
-      ret = errno;
-      ldpp_dout(dpp, 0) << "ERROR: could not open root to list buckets: "
-                        << cpp_strerror(errno) << dendl;
-      return -ret;
-    }
-
-    stuff->dir = fdopendir(dfd);
-    if (stuff->dir == NULL) {
-      ret = errno;
-      ldpp_dout(dpp, 0) << "ERROR: could not open root to list buckets: "
-                        << cpp_strerror(ret) << dendl;
-      ::close(dfd);
-      return -ret;
+    int ret = read_bucket_names(dpp, get_root_fd(), h->buckets);
+    if (ret < 0) {
+      return ret;
     }
   }
+  *phandle = h.release();
   return 0;
-  }
+}
 
 int POSIXDriver::meta_list_keys_next(const DoutPrefixProvider *dpp, void* handle,
                                      int max, std::list<std::string>& keys,
                                      bool* truncated)
 {
   meta_list_handle *h = static_cast<meta_list_handle *>(handle);
-  *truncated = false;
-  int ret;
   keys.clear();
+  if (max < 0) {
+    max = 1000; // no limit given
+  }
+  if (max == 0) {
+    /* A caller that has all it asked for may call once more with 0;
+     * whether there is more is then as the last call left it. */
+    *truncated = h->truncated;
+    return 0;
+  }
+  *truncated = false;
   if (h->section == "user") {
-    ret = get_user_db()->list_users(dpp, h->marker, max, keys, truncated);
+    int ret = get_user_db()->list_users(dpp, h->marker, max, keys, truncated);
     if (ret < 0) {
       return ret;
     }
-    if (keys.size() > 0) {
-      h->marker = *keys.rbegin();
-      if (std::cmp_equal(keys.size(),max)) {
-        *truncated = true;
-      }
-    }
   } else if (h->section == "bucket") {
-    if (h->dpos != -1) {
-      seekdir(h->dir, h->dpos);
-    }
-    struct dirent* entry;
-    while ((entry = readdir(h->dir)) != NULL) {
-      if (entry->d_type == DT_UNKNOWN) {
-        struct statx stx;
-
-        ret = statx(get_root_fd(), entry->d_name, AT_SYMLINK_NOFOLLOW, STATX_ALL, &stx);
-        if (ret < 0) {
-          ret = errno;
-          ldpp_dout(dpp, 0) << "ERROR: could not stat object " << entry->d_name << ": "
-	                    << cpp_strerror(ret) << dendl;
-          return -ret;
-        }
-        if (!S_ISDIR(stx.stx_mode)) {
-        /* Not a bucket, skip it */
-          continue;
-        }
-      } else if (entry->d_type != DT_DIR) {
-        continue;
-      }
-      if (entry->d_name[0] == '.') {
-        /* Skip dotfiles */
-        continue;
-     }
-      keys.push_back(entry->d_name);
-      if (std::cmp_equal(keys.size(),max)) {
-        h->dpos = telldir(h->dir);
+    for (auto it = h->buckets.upper_bound(h->marker); it != h->buckets.end(); ++it) {
+      if (std::cmp_equal(keys.size(), max)) {
         *truncated = true;
         break;
       }
+      keys.push_back(*it);
     }
   }
+  if (!keys.empty()) {
+    h->marker = keys.back();
+  }
+  h->truncated = *truncated;
   return 0;
+}
+
+std::string POSIXDriver::meta_get_marker(void* handle)
+{
+  return static_cast<meta_list_handle *>(handle)->marker;
 }
 
 void POSIXDriver::meta_list_keys_complete(void* handle)
 {
-  if (handle) {
-    meta_list_handle *h = static_cast<meta_list_handle *>(handle);
-    if (h->section == "bucket") {
-      closedir(h->dir);
-    }
-    delete h;
-  }
-  return;
+  delete static_cast<meta_list_handle *>(handle);
 }
 
 /* LMDB comparator for versioned bucket listing.
@@ -1558,21 +1579,52 @@ int POSIXBucket::list(const DoutPrefixProvider* dpp, ListParams& params,
 
   int count{0};
   bool in_prefix{false};
-  // Names in the cache are in OID format
+  /* A name in the cache is an index key's name:  it carries the
+   * namespace, and the instance is the other half of the cache's key
+   * (BucketCache::concat_key()).  Not rgw_obj_key::get_oid(), which puts
+   * the instance in the name.
+   *
+   * A listing of versions resumes after the version it is given, the last
+   * row of the page before.  Given a key alone, as a listing of objects
+   * is, it resumes after the key and every version of it. */
   rgw_obj_key marker_key(params.marker);
-  params.marker = marker_key.get_oid();
+  rgw_obj_index_key marker_index;
+  marker_key.get_index_key(&marker_index);
+  const bool version_marker = params.list_versions && !marker_key.empty() &&
+    marker_key.have_instance();
+  std::string seek = version_marker
+    ? posix::BucketCache::concat_key(marker_index)
+    : marker_index.name;
+  params.marker = marker_index.name;
   {
     rgw_obj_key key(params.prefix);
     params.prefix = key.name;
   }
+  /* Only names with the prefix are listed, and their keys are together:
+   * start at the first, and stop after the last. */
+  const std::string index_prefix = params.prefix.empty()
+    ? std::string{} : file::listing::index_name(params.prefix, params.ns);
+  if (seek < index_prefix) {
+    seek = index_prefix;
+  }
+  /* A common prefix is one row, whatever is in it:  once it is listed the
+   * walk goes on after its last key. */
+  std::string skip_to;
+  const auto skip_prefix = [&](const std::string& common) {
+    skip_to = file::listing::past_prefix(
+      file::listing::index_name(common, params.ns));
+  };
   if (max <= 0) {
     return 0;
   }
 
   //params.list_versions
   int ret = driver->get_bucket_cache()->list_bucket(
-    dpp, y, this, params.marker.name, [&](const rgw_bucket_dir_entry& bde) -> bool
+    dpp, y, this, seek, [&](const rgw_bucket_dir_entry& bde) -> bool
       {
+	if (!bde.key.name.starts_with(index_prefix)) {
+	  return false;
+	}
 	std::string ns;
 	// bde.key can be encoded with the namespace.  Decode it here
 	rgw_obj_key bde_key{bde.key};
@@ -1587,7 +1639,9 @@ int POSIXBucket::list(const DoutPrefixProvider* dpp, ListParams& params,
           // Namespace must match
           return true;
         }
-        if (!marker_key.empty() && marker_key == bde_key.name) {
+        if (!marker_key.empty() && (bde_key.name == marker_key.name) &&
+	    (!version_marker ||
+	     (bde_key.instance == marker_key.instance))) {
 	  // Skip marker
 	  return true;
 	}
@@ -1615,6 +1669,11 @@ int POSIXBucket::list(const DoutPrefixProvider* dpp, ListParams& params,
           auto delim_pos = bde_key.name.find(params.delim, params.prefix.size());
           if (delim_pos == std::string_view::npos) {
 	    // Straight prefix match
+	    if (count >= max) {
+	      // The page ended with a common prefix;  this is the next one's
+	      results.is_truncated = true;
+	      return false;
+	    }
             results.next_marker.set(bde.key);
             results.objs.push_back(bde);
 	    count++;
@@ -1624,21 +1683,29 @@ int POSIXBucket::list(const DoutPrefixProvider* dpp, ListParams& params,
 	    }
 	    return true;
 	  }
-          results.next_marker =
+          const std::string prefix_key =
               bde_key.name.substr(0, delim_pos + params.delim.length());
-          if (!results.common_prefixes.contains(results.next_marker.name)) {
-            results.common_prefixes[results.next_marker.name] = true;
-            count++; // Count will be checked when we exit prefix
-            if (in_prefix) {
-              // We've hit the next prefix entry.  Check count
-              if (count >= max) {
-                results.is_truncated = true;
-                // Time to stop
-                return false;
-	      }
-            }
+          if (marker_key.name == prefix_key) {
+            // Skip marker:  the page before ended with this prefix
+            in_prefix = true;
+            skip_prefix(prefix_key);
+            return true;
           }
+          if (!results.common_prefixes.contains(prefix_key)) {
+            if (count >= max) {
+              // The page is full, and this prefix is the next one's.  A
+              // page ends here, at the first row past its last prefix,
+              // and not at the prefix, so that it is truncated only if
+              // something follows.
+              results.is_truncated = true;
+              return false;
+            }
+            results.common_prefixes[prefix_key] = true;
+            count++;
+          }
+          results.next_marker = prefix_key;
           in_prefix = true;
+          skip_prefix(prefix_key);
           return true;
         }
         if (!params.delim.empty()) {
@@ -1657,8 +1724,10 @@ int POSIXBucket::list(const DoutPrefixProvider* dpp, ListParams& params,
           }
           std::string prefix_key =
               bde_key.name.substr(0, delim_pos + params.delim.length());
-          if (!marker_key.empty() && marker_key == prefix_key) {
-            // Skip marker
+          if (marker_key.name == prefix_key) {
+            // Skip marker, which a listing of versions gives back with
+            // the version "null"
+            skip_prefix(prefix_key);
             return true;
           }
 	  std::string decoded_key;
@@ -1677,6 +1746,7 @@ int POSIXBucket::list(const DoutPrefixProvider* dpp, ListParams& params,
 	    // Fallthrough
           }
 	  results.next_marker.name = decoded_key;
+	  skip_prefix(prefix_key);
 	  return true;
         }
 
@@ -1688,7 +1758,7 @@ int POSIXBucket::list(const DoutPrefixProvider* dpp, ListParams& params,
           return false;
         }
         return true;
-    });
+    }, 0, &skip_to);
 
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: could not list bucket " << get_name() << ": "
@@ -1741,6 +1811,8 @@ int POSIXBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
     /* Skip dotfiles */
     return -ERR_INVALID_OBJECT_NAME;
   }
+  /* before any stat the attribute cache is checked against */
+  const struct timespec before = posix::BucketAttrCache::now();
   ret = dir->stat(dpp);
   if (ret < 0) {
     return ret;
@@ -1754,9 +1826,29 @@ int POSIXBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
     return ret;
   }
 
-  ret = dir->read_attrs(dpp, y, attrs);
-  if (ret < 0) {
-    return ret;
+  /* The directory's attributes, from the cache while the directory now
+   * open is the one they were read from (BucketAttrCache).  The stat is
+   * of the open descriptor, not of the path stat()ed above, so a
+   * directory renamed into the bucket's place in between is not taken
+   * for the one that was read. */
+  auto& cache = driver->get_bucket_attr_cache();
+  struct statx ostx{};
+  const bool have_stx =
+    (::statx(dir->get_fd(), "", AT_EMPTY_PATH | AT_STATX_SYNC_AS_STAT,
+             STATX_INO | STATX_CTIME, &ostx) == 0);
+  Attrs read;
+  if (!have_stx || !cache.find(dir->get_name(), ostx, &read)) {
+    ret = dir->read_attrs(dpp, y, read);
+    if (ret < 0) {
+      return ret;
+    }
+    if (have_stx && cache.settled(ostx, before)) {
+      cache.put(dir->get_name(), ostx, read);
+    }
+  }
+  /* as read_attrs() into attrs would:  what attrs holds already stays */
+  for (auto& [name, bl] : read) {
+    attrs.emplace(name, std::move(bl));
   }
 
   RGWBucketInfo bak_info = info;;
@@ -2521,6 +2613,7 @@ int POSIXObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp)
     state.has_attrs = true;
   else
     state.has_attrs = false;
+  attrs_read = state.has_attrs;
 
   return ret;
 }
@@ -2735,6 +2828,7 @@ int POSIXObject::stat(const DoutPrefixProvider* dpp)
   int ret;
 
   if (!ent) {
+    attrs_read = false;
     ret = static_cast<POSIXBucket *>(bucket)->get_dir()->get_ent(
         dpp, null_yield, get_fname(/*use_version=*/false), state.obj.key.instance, ent);
     if (ret < 0) {
@@ -2777,6 +2871,7 @@ int POSIXObject::make_ent(posix::ObjectType type)
 {
   if (ent)
     return 0;
+  attrs_read = false;
 
   switch (type.type) {
     case posix::ObjectType::UNKNOWN:
@@ -2857,6 +2952,7 @@ int POSIXObject::open(const DoutPrefixProvider* dpp, bool create, bool temp_file
   }
 
   if (create) {
+    attrs_read = false;
     ret = ent->create(dpp, nullptr, temp_file);
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "ERROR: could not create " << ent->get_name() << dendl;
@@ -2896,11 +2992,21 @@ int POSIXObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y,
     return ret;
   }
 
-  fill_cache(dpp, null_yield,
+  fill_cache_cb_t add_entry =
       [&](const DoutPrefixProvider *dpp, rgw_bucket_dir_entry &bde) -> int {
 	driver->get_bucket_cache()->add_entry(dpp, b->get_name(), bde);
 	return 0;
-      });
+      };
+  /* A file's listing entry from the attributes the writer has just
+   * written (state.attrset, which write_attrs() also gave the object
+   * type), rather than listing and reading them back from the file.
+   * A versioned or multipart entry keeps its own fill_cache(). */
+  if (ent->get_type() == posix::ObjectType::FILE) {
+    ent->fill_cache_from(dpp, null_yield, add_entry,
+                         posix::FSEnt::FLAG_NONE, state.attrset);
+  } else {
+    fill_cache(dpp, null_yield, add_entry);
+  }
   return 0;
 }
 
@@ -2929,6 +3035,7 @@ int POSIXObject::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dp
 
 int POSIXObject::write_attrs(const DoutPrefixProvider* dpp, optional_yield y)
 {
+  attrs_read = false;
   return ent->write_attrs(dpp, y, state.attrset, nullptr);
 }
 
@@ -2938,7 +3045,7 @@ int POSIXObject::POSIXReadOp::prepare(optional_yield y, const DoutPrefixProvider
   if (ret < 0)
     return ret;
 
-  ret = source->get_obj_attrs(y, dpp);
+  ret = source->read_op_attrs(y, dpp);
   if (ret < 0)
     return ret;
 
@@ -3189,7 +3296,7 @@ int POSIXObject::POSIXReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs
   else
     left = end - ofs + 1;
 
-  if (posix_try_use_uring(dpp, y, /*nsfs=*/false)) {
+  if (posix_try_use_uring(dpp, y, /*nsfs=*/false, source->driver->uses_uring())) {
     auto* ent = posix_data_ent(source->get_fsent());
     int fd = posix_data_file_fd(ent);
     UringReadWindow::ResolveRead resolve;
@@ -3197,10 +3304,10 @@ int POSIXObject::POSIXReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs
       resolve = posix_multipart_read(static_cast<posix::MPDirectory*>(ent), dpp);
     }
     if (fd >= 0 || resolve) {
-      unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_get_iodepth");
-      bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_posix_direct_io");
-      int64_t chunk = dpp->get_cct()->_conf.get_val<Option::size_t>(
-          "rgw_posix_read_chunk_size");
+      const auto& ioc = source->driver->get_io_conf();
+      unsigned qd = ioc.get_iodepth.load(std::memory_order_relaxed);
+      bool dio = ioc.direct_io.load(std::memory_order_relaxed);
+      int64_t chunk = ioc.read_chunk_size.load(std::memory_order_relaxed);
       if (chunk <= 0) {
         chunk = READ_SIZE;
       }
@@ -3230,7 +3337,7 @@ int POSIXObject::POSIXReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs
    * nothing to overlap with, so the loop stays sequential. */
   std::optional<ceph::async::spawn_throttle> throttle;
   unsigned iodepth = posix_sync_clamp_iodepth(
-      dpp, dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_get_iodepth"),
+      dpp, source->driver->get_io_conf().get_iodepth.load(std::memory_order_relaxed),
       "rgw_posix_get_iodepth");
   if (y && iodepth >= 2) {
     throttle.emplace(y.get_yield_context(), 1);
@@ -3307,7 +3414,7 @@ int POSIXObject::POSIXReadOp::get_attr(const DoutPrefixProvider* dpp, const char
   if (!source->check_exists(dpp)) {
     return -ENOENT;
   }
-  if (source->get_obj_attrs(y, dpp) < 0) {
+  if (source->read_op_attrs(y, dpp) < 0) {
     return -ENODATA;
   }
   if (!source->get_attr(name, dest)) {
@@ -3974,11 +4081,11 @@ int POSIXMultipartWriter::prepare(optional_yield y)
 
 int POSIXMultipartWriter::process(bufferlist&& data, uint64_t offset)
 {
-  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false) && part_file &&
+  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false, driver->uses_uring()) && part_file &&
       part_file->get_fd() >= 0) {
     if (!uring_write) {
-      unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth");
-      bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_posix_direct_io");
+      unsigned qd = driver->get_io_conf().put_iodepth.load(std::memory_order_relaxed);
+      bool dio = driver->get_io_conf().direct_io.load(std::memory_order_relaxed);
       uring_write = std::make_unique<UringWriteWindow>(
           dpp, yield, part_file->get_fd(), qd, dio, /*nsfs=*/false);
       part_file->set_sync_on_close(true);
@@ -3991,7 +4098,7 @@ int POSIXMultipartWriter::process(bufferlist&& data, uint64_t offset)
     return r;
   }
   unsigned iodepth = posix_sync_clamp_iodepth(
-      dpp, dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth"),
+      dpp, driver->get_io_conf().put_iodepth.load(std::memory_order_relaxed),
       "rgw_posix_put_iodepth");
   bool pipeline = iodepth >= 2;
   return pending_write.process(std::move(data), offset, pipeline,
@@ -4103,10 +4210,10 @@ int POSIXAtomicWriter::prepare(optional_yield y)
 int POSIXAtomicWriter::process(bufferlist&& data, uint64_t offset)
 {
   int fd = posix_data_file_fd(obj->get_fsent());
-  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false) && fd >= 0) {
+  if (posix_try_use_uring(dpp, yield, /*nsfs=*/false, driver->uses_uring()) && fd >= 0) {
     if (!uring_write) {
-      unsigned qd = dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth");
-      bool dio = dpp->get_cct()->_conf.get_val<bool>("rgw_posix_direct_io");
+      unsigned qd = driver->get_io_conf().put_iodepth.load(std::memory_order_relaxed);
+      bool dio = driver->get_io_conf().direct_io.load(std::memory_order_relaxed);
       uring_write = std::make_unique<UringWriteWindow>(dpp, yield, fd, qd, dio,
                                                        /*nsfs=*/false);
       if (obj->get_fsent()) {
@@ -4121,7 +4228,7 @@ int POSIXAtomicWriter::process(bufferlist&& data, uint64_t offset)
     return r;
   }
   unsigned iodepth = posix_sync_clamp_iodepth(
-      dpp, dpp->get_cct()->_conf.get_val<uint64_t>("rgw_posix_put_iodepth"),
+      dpp, driver->get_io_conf().put_iodepth.load(std::memory_order_relaxed),
       "rgw_posix_put_iodepth");
   bool pipeline = iodepth >= 2;
   return pending_write.process(std::move(data), offset, pipeline,

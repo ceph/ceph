@@ -373,6 +373,33 @@ TEST_F(DBStoreTest, ListAllUsers) {
   ASSERT_EQ(ret, 0);
 }
 
+/* Listed a page at a time, each from the last user of the one before, the
+ * users are those of the whole listing:  none twice, none missed. */
+TEST_F(DBStoreTest, ListUsersPaged) {
+  std::list<std::string> whole;
+  bool truncated = true;
+  ASSERT_EQ(0, db->list_users(dpp, "", 1000, whole, &truncated));
+  ASSERT_FALSE(truncated);
+  ASSERT_GE(whole.size(), 2u);
+
+  for (uint64_t max : {1, 2, 3}) {
+    std::list<std::string> paged;
+    std::string marker;
+    truncated = true;
+    while (truncated) {
+      std::list<std::string> page;
+      ASSERT_EQ(0, db->list_users(dpp, marker, max, page, &truncated));
+      ASSERT_LE(page.size(), max);
+      if (!page.empty()) {
+        marker = page.back();
+      }
+      paged.splice(paged.end(), page);
+      ASSERT_LE(paged.size(), whole.size());
+    }
+    EXPECT_EQ(whole, paged) << "page size " << max;
+  }
+}
+
 TEST_F(DBStoreTest, InsertBucket) {
   struct DBOpParams params = GlobalParams;
   int ret = -1;

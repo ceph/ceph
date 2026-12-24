@@ -95,9 +95,12 @@ namespace file::listing {
       : n(n), rp(bucket_root)
       {}
   public:
+    /* inotify where the driver's own option asks for it, otherwise what
+     * rgw_standalone_notification_option names */
     static std::unique_ptr<Notify> factory(Notifiable* n,
 					   const std::string& bucket_root,
-					   const std::string& notification_option);
+					   const std::string& notification_option,
+					   bool use_inotify);
 
     /* watch one directory of bucket `dname`:  `dir` under it, "" for the
      * bucket's own, otherwise ending in '/';  for names created, removed
@@ -540,7 +543,8 @@ namespace file::listing {
     virtual int remove_watch(const std::string& dname,
 			     const std::string& dir) override { return 0; }
 
-    bool watching() const override { return true; }
+    /* it hears of other gateways, not of changes to the filesystem */
+    bool watching() const override { return false; }
 
     virtual ~RedisNotify() {
       shutdown();

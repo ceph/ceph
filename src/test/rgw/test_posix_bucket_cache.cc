@@ -1050,7 +1050,7 @@ TEST_F(BucketCacheFixturePidDir, DirectoryContainsPid)
     fmt::format("rgw_posix_lmdbs.{}", pid)};
 
   {
-    BucketCache bc{&sal_driver, bucket_root, database_root};
+    BucketCache bc{&sal_driver, bucket_root, database_root, notif_option};
     ASSERT_TRUE(sf::exists(expected))
       << "PID directory " << expected << " not created";
     ASSERT_TRUE(sf::is_directory(expected));
@@ -1068,7 +1068,7 @@ TEST_F(BucketCacheFixturePidDir, NoOldStyleDirectory)
 {
   sf::path old_style{sf::path{database_root} / "rgw_posix_lmdbs"};
   {
-    BucketCache bc{&sal_driver, bucket_root, database_root};
+    BucketCache bc{&sal_driver, bucket_root, database_root, notif_option};
     ASSERT_FALSE(sf::exists(old_style))
       << "old-style rgw_posix_lmdbs directory should not be created";
   }
@@ -1080,7 +1080,7 @@ TEST_F(BucketCacheFixturePidDir, CacheWorksWithPidDir)
   sf::path expected{sf::path{database_root} /
     fmt::format("rgw_posix_lmdbs.{}", pid)};
 
-  BucketCache* bc = new BucketCache{&sal_driver, bucket_root, database_root};
+  BucketCache* bc = new BucketCache{&sal_driver, bucket_root, database_root, notif_option};
 
   MockSalBucket sb{"pid_test"};
   std::string marker{""};
@@ -1093,6 +1093,27 @@ TEST_F(BucketCacheFixturePidDir, CacheWorksWithPidDir)
   delete bc;
   ASSERT_FALSE(sf::exists(expected))
     << "PID directory not cleaned up after delete";
+}
+
+/* What watches the filesystem:  inotify, where the driver's option or the
+ * notification option asks for it, and nothing else.  A caller that is told
+ * something does stops looking for changes itself. */
+TEST(BucketCacheNotify, OnlyInotifyWatchesTheFilesystem)
+{
+  struct Unheard : public file::listing::Notifiable {
+    int notify(const std::string&, void*, const std::vector<Event>&) override {
+      return 0;
+    }
+  } unheard;
+  for (const std::string option : {"None", "RedisNotify", "Inotify"}) {
+    for (const bool use_inotify : {false, true}) {
+      auto un = file::listing::Notify::factory(&unheard, "/tmp", option,
+					       use_inotify);
+      ASSERT_TRUE(un) << option;
+      EXPECT_EQ(un->watching(), use_inotify || option == "Inotify")
+	<< option << " use_inotify=" << use_inotify;
+    }
+  }
 }
 
 int main (int argc, char *argv[])

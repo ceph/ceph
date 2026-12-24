@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -17,13 +18,19 @@
 #include <unistd.h>
 #include <mutex>
 #include <shared_mutex>
+#include <atomic>
 #include <condition_variable>
+#include <deque>
+#include <functional>
+#include <thread>
 #include <filesystem>
 #include <boost/container/flat_map.hpp>
 #include <boost/intrusive/avl_set.hpp>
 #include "include/function2.hpp"
 #include "common/ceph_time.h"
 #include "common/errno.h"
+#include "common/dout.h"
+#include "common/Thread.h"
 #include "common/cohort_lru.h"
 #include "include/scope_guard.h"
 #include "lmdb-safe.hh"
@@ -198,6 +205,7 @@ struct DirRecord {
 template <typename D, typename B,
 	  typename YP = cohort::lru::NullYieldPolicy>
 struct BucketCache;
+struct Filling;
 
 template <typename D, typename B,
 	  typename YP = cohort::lru::NullYieldPolicy>
@@ -235,6 +243,10 @@ struct BucketCacheEntry : public cohort::lru::Object
    * bucket in hand.  With dirs. */
   std::string fs_root;
   bool fs_versions{false};
+
+  /* the fill in the background, while there is one, and the last where it
+   * failed.  Under mtx. */
+  std::shared_ptr<Filling> filling;
 
 public:
   BucketCacheEntry(BucketCache<D, B, YP>* bc, const std::string& name, uint64_t hk)
@@ -431,6 +443,180 @@ struct FillRecorder {
   virtual void entry(const std::string& name, const EntryStat& st) = 0;
 };
 
+/* The names in one directory, sorted as the cache's keys are:  a
+ * subdirectory's with its '/'.  One buffer, because there may be
+ * millions. */
+class DirNames {
+  std::string buf;
+  std::vector<uint64_t> at;	/* offset << 16 | length */
+  /* its .versions/' entries, "<leaf>_<version id>":  offset << 16 |
+   * leaf's length << 8 | length, a file's name being 255 bytes at most */
+  std::vector<uint64_t> vat;
+
+  std::string_view leaf(uint64_t v) const {
+    return std::string_view{buf}.substr(v >> 16, (v >> 8) & 0xff);
+  }
+  std::string_view id(uint64_t v) const {
+    const size_t skip = ((v >> 8) & 0xff) + 1;
+    return std::string_view{buf}.substr((v >> 16) + skip, (v & 0xff) - skip);
+  }
+public:
+  void add(std::string_view name, bool dir) {
+    at.push_back((uint64_t(buf.size()) << 16) | (name.size() + (dir ? 1 : 0)));
+    buf.append(name);
+    if (dir) {
+      buf.push_back('/');
+    }
+  }
+  void sort() {
+    std::sort(at.begin(), at.end(), [this](uint64_t a, uint64_t b) {
+      return view(a) < view(b);
+    });
+  }
+  void add_version(std::string_view entry, size_t leaf_len) {
+    vat.push_back((uint64_t(buf.size()) << 16) | (leaf_len << 8) |
+		  entry.size());
+    buf.append(entry);
+  }
+  /* For sort(), where versions were added.  `order` is of two version ids;
+   * a leaf that `listed` takes is a name here, with a file or without. */
+  template <typename Order, typename Listed>
+  void sort_versions(const Order& order, const Listed& listed) {
+    std::sort(vat.begin(), vat.end(), [&](uint64_t a, uint64_t b) {
+      const int c = leaf(a).compare(leaf(b));
+      return (c != 0) ? (c < 0) : (order(id(a), id(b)) < 0);
+    });
+    std::string_view last;
+    for (const uint64_t v : vat) {
+      const auto l = leaf(v);
+      if (l != last) {
+	last = l;
+	if (listed(l)) {
+	  at.push_back((v >> 16 << 16) | l.size());
+	}
+      }
+    }
+    sort();
+    at.erase(std::unique(at.begin(), at.end(), [this](uint64_t a, uint64_t b) {
+      return view(a) == view(b);
+    }), at.end());
+  }
+  /* the version ids of `name`, in order */
+  std::vector<std::string> versions_of(std::string_view name) const {
+    std::vector<std::string> ids;
+    for (auto it = std::lower_bound(vat.begin(), vat.end(), name,
+				    [this](uint64_t v, std::string_view n) {
+				      return leaf(v) < n;
+				    });
+	 (it != vat.end()) && (leaf(*it) == name); ++it) {
+      ids.emplace_back(id(*it));
+    }
+    return ids;
+  }
+  std::string_view view(uint64_t a) const {
+    return std::string_view{buf}.substr(a >> 16, a & 0xffff);
+  }
+  std::string_view operator[](size_t i) const { return view(at[i]); }
+  size_t size() const { return at.size(); }
+  /* what reading it again would read */
+  size_t entries() const { return at.size() + vat.size(); }
+};
+
+/* A fill in the background, and what the listings made meanwhile need. */
+struct Filling {
+  const ceph::coarse_mono_time started{ceph::coarse_mono_clock::now()};
+  std::atomic<bool> cancelled{false};
+  std::atomic<uint64_t> rows{0};
+
+  std::mutex m;			/* what follows;  taken last */
+  std::condition_variable cv;
+  bool done{false};
+  int ret{0};
+  ceph::coarse_mono_time ended;
+  /* whether a name has a row for each version */
+  bool versions{false};
+  /* index names RGW wrote or removed since the fill began, with the
+   * versions it did that to where names have them */
+  std::map<std::string, std::set<std::string>> changed;
+  /* those of them whose rows are read again when it ends */
+  std::set<std::string> reread;
+  /* directories read by a listing and too large to read for each page, by
+   * path prefix.  RGW's changes since are in `changed`. */
+  std::map<std::string, std::shared_ptr<const DirNames>> dirs;
+  uint64_t dirs_gen{0};		/* moves where `dirs` is emptied */
+
+  /* the null version's instance is empty in some rows' keys */
+  static std::string version_id(std::string_view instance) {
+    return std::string{instance.empty() ? "null" : instance};
+  }
+  void note(std::string_view name, std::string_view instance, bool again) {
+    std::lock_guard l{m};
+    auto& ids = changed[std::string{name}];
+    if (again) {
+      reread.emplace(name);
+      if (versions) {
+	/* which versions moved is not said:  read them */
+	dirs.clear();
+	++dirs_gen;
+      }
+    } else if (versions) {
+      ids.insert(version_id(instance));
+    }
+  }
+  /* whether the row with this key may be older than RGW's.  LOCKED. */
+  bool stale(std::string_view key) const {
+    const auto nul = key.find('\0');
+    const auto it = changed.find(std::string{key.substr(0, nul)});
+    if (it == changed.end()) {
+      return false;
+    }
+    return !versions || reread.contains(it->first) ||
+      it->second.contains(version_id(
+	(nul == std::string_view::npos) ? std::string_view{}
+	: key.substr(nul + 1)));
+  }
+  std::set<std::string> changed_versions(const std::string& name) {
+    std::lock_guard l{m};
+    const auto it = changed.find(name);
+    return (it == changed.end()) ? std::set<std::string>{} : it->second;
+  }
+  void cancel() {
+    std::lock_guard l{m};
+    cancelled = true;
+    cv.notify_all();
+  }
+  void finish(int r) {
+    std::lock_guard l{m};
+    done = true;
+    ret = r;
+    ended = ceph::coarse_mono_clock::now();
+    dirs.clear();
+    cv.notify_all();
+  }
+  /* whether the cache is filled, once it is or at `t` */
+  bool wait_until(ceph::coarse_mono_time t) {
+    std::unique_lock l{m};
+    cv.wait_until(l, t, [this] { return done || cancelled; });
+    return done && (ret >= 0) && !cancelled;
+  }
+  void wait() {
+    std::unique_lock l{m};
+    cv.wait(l, [this] { return done || cancelled; });
+  }
+  /* whether it failed, and long enough ago to try again */
+  bool retry() {
+    std::lock_guard l{m};
+    return done && (ret < 0) &&
+      (ceph::coarse_mono_clock::now() - ended) > std::chrono::seconds(60);
+  }
+  /* the first changed name from `from` on, or after it */
+  std::optional<std::string> next_changed(const std::string& from, bool after) {
+    std::lock_guard l{m};
+    const auto it = after ? changed.upper_bound(from) : changed.lower_bound(from);
+    return (it == changed.end()) ? std::nullopt : std::make_optional(it->first);
+  }
+};
+
 /* What revalidation needs of a driver:  the filesystem half.  Names in
  * and out are index keys' names (above);  the driver maps them to
  * paths. */
@@ -474,6 +660,46 @@ struct Revalidation {
   virtual int stat_entry(const DoutPrefixProvider* dpp, optional_yield y,
 			 B* b, const std::string& name, EntryStat& st) = 0;
 
+  /* What stat_entries() returns of one name:  stat_entry()'s result. */
+  struct EntryResult {
+    int ret{0};
+    EntryStat st;
+  };
+  /* how many stats the driver makes at once;  1, and the walk asks for
+   * each entry as it reaches it */
+  virtual size_t stat_width() const { return 1; }
+  /* stat_entry() for each of `names`, in any order;  `out` is as long */
+  virtual void stat_entries(const DoutPrefixProvider* dpp, optional_yield y,
+			    B* b, const std::vector<std::string>& names,
+			    std::vector<EntryResult>& out) {
+    for (size_t i = 0; i < names.size(); ++i) {
+      out[i].ret = stat_entry(dpp, y, b, names[i], out[i].st);
+    }
+  }
+
+  /* How long a listing waits for a fill in the background before it is
+   * answered by list_direct();  nullopt where this bucket's listings wait
+   * for the whole fill, and make it themselves. */
+  virtual std::optional<std::chrono::milliseconds> fill_wait(B* b) const {
+    return std::nullopt;
+  }
+  /* a handle on the bucket for the background fill, which outlives the
+   * request's */
+  virtual std::unique_ptr<B> detach(B* b) { return nullptr; }
+  /* fill(), with no recorder, on a thread of the cache's */
+  virtual int fill_detached(const DoutPrefixProvider* dpp, B* b,
+			    fill_cache_cb_t& cb) { return -ENOTSUP; }
+  /* BucketCache::list_bucket()'s walk, from the tree.  Without
+   * `versions`, only the rows of current objects are wanted. */
+  virtual int list_direct(const DoutPrefixProvider* dpp, optional_yield y,
+			  B* b, Filling& f, const std::string& marker,
+			  const fu2::unique_function<
+			    bool(const rgw_bucket_dir_entry&) const>& each_func,
+			  size_t expect, std::string* skip_to,
+			  bool versions) {
+    return -ENOTSUP;
+  }
+
   /* For the watcher, which names paths under the bucket's directory.
    * The name read_dir() gives the file, or the directory (`is_dir`), at
    * `path`;  nullopt where the path is not listed. */
@@ -492,6 +718,28 @@ inline std::string parent_prefix(std::string_view name) {
   const auto slash = name.rfind('/');
   return (slash == std::string_view::npos)
     ? std::string{} : std::string{name.substr(0, slash + 1)};
+}
+
+/* The cache's name for `name`, or for a prefix of names, in namespace
+ * `ns`:  what the keys of those names begin with. */
+inline std::string index_name(const std::string& name, const std::string& ns) {
+  rgw_obj_key k{name};
+  k.ns = ns;
+  return k.get_index_key_name();
+}
+
+/* The least string sorting after every one that begins with `prefix`;
+ * empty where there is none. */
+inline std::string past_prefix(std::string prefix) {
+  while (!prefix.empty() &&
+	 (static_cast<unsigned char>(prefix.back()) == 0xff)) {
+    prefix.pop_back();
+  }
+  if (!prefix.empty()) {
+    prefix.back() = static_cast<char>(
+      static_cast<unsigned char>(prefix.back()) + 1);
+  }
+  return prefix;
 }
 
 using list_bucket_each_t =
@@ -703,6 +951,21 @@ struct BucketCache : public Notifiable
   /* the driver's half of revalidation;  none, the fill is trusted */
   Revalidation<B>* rv{nullptr};
 
+  /* The fills in the background, on threads of their own:  a fill waits
+   * on the driver's fill threads, so it cannot be one of their tasks. */
+  struct FillJob {
+    BucketCacheEntry<D, B, YP>* b;	/* a ref is held */
+    std::shared_ptr<Filling> f;
+    std::unique_ptr<B> bucket;
+  };
+  static constexpr size_t FILL_WORKERS = 4;
+  std::mutex fill_mtx;
+  std::condition_variable fill_cv;
+  std::deque<FillJob> fill_jobs;
+  std::vector<std::shared_ptr<Filling>> fill_running;
+  std::vector<std::thread> fill_workers;
+  bool fill_stopping{true};
+
 public:
   /* what revalidation did, for tests and the curious */
   std::atomic<uint64_t> dir_check_count{0};
@@ -710,8 +973,60 @@ public:
   std::atomic<uint64_t> entry_check_count{0};
   std::atomic<uint64_t> rebuild_count{0};
 
-  /* `r` outlives the cache;  set once, before the first listing */
-  void set_revalidation(Revalidation<B>* r) { rv = r; }
+  /* `r` outlives the cache;  set once, before the first listing.  The
+   * threads of the background fills are made here, as the driver's fill
+   * threads are, by a thread that holds no raised capability. */
+  void set_revalidation(Revalidation<B>* r) {
+    rv = r;
+    std::lock_guard l{fill_mtx};
+    if (rv && fill_workers.empty()) {
+      fill_stopping = false;
+      for (size_t i = 0; i < FILL_WORKERS; ++i) {
+	fill_workers.push_back(
+	  make_named_thread("list_fill", [this] { fill_worker(); }));
+      }
+    }
+  }
+
+  /* for tests:  whether the bucket is cached, and its fill done */
+  bool filled(const DoutPrefixProvider* dpp, const std::string& name) {
+    auto [b, flags] = get_bucket(dpp, name, FLAG_LOCK);
+    if (!b) {
+      return false;
+    }
+    const bool ret = b->flags & BucketCacheEntry<D, B, YP>::FLAG_FILLED;
+    b->mtx.unlock();
+    lru.unref(b, cohort::lru::FLAG_NONE);
+    return ret;
+  }
+
+  /* for tests:  called by a background fill before it reads (0), and
+   * before each batch of rows is stored (1) */
+  std::function<void(int)> fill_hook;
+
+  /* End the background fills and their threads.  Before anything they use
+   * goes;  a listing after this makes its own fill. */
+  void stop_fills() {
+    std::vector<std::thread> joining;
+    std::deque<FillJob> dropped;
+    {
+      std::lock_guard l{fill_mtx};
+      fill_stopping = true;
+      joining.swap(fill_workers);
+      dropped.swap(fill_jobs);
+      for (auto& f : fill_running) {
+	f->cancel();
+      }
+    }
+    fill_cv.notify_all();
+    for (auto& t : joining) {
+      t.join();
+    }
+    for (auto& j : dropped) {
+      j.f->cancel();
+      lru.unref(j.b, cohort::lru::FLAG_NONE);
+    }
+  }
 
 public:
   BucketCache(D* driver, std::string bucket_root, std::string database_root,
@@ -725,7 +1040,7 @@ public:
       cache(max_lanes, max_buckets/max_partitions),
       rp(bucket_root),
       lmdbs(driver->ctx(), database_root, lmdb_count, max_buckets),
-      un(Notify::factory(this, bucket_root, notification_option))
+      un(Notify::factory(this, bucket_root, notification_option, use_inotify))
     {
       if (! (sf::exists(rp) && sf::is_directory(rp))) {
 	std::cerr << fmt::format("{} bucket root {} invalid", __func__,
@@ -742,6 +1057,9 @@ public:
     }
 
   ~BucketCache() {
+    /* the background fills hold refs, and use everything below */
+    stop_fills();
+
     /* Stop the inotify thread first to prevent it from accessing
      * cache entries while we're draining them. This prevents
      * heap-use-after-free errors. */
@@ -910,9 +1228,268 @@ public:
     return rv && rv->applies(sal_bucket);
   }
 
+  void fill_worker() {
+    for (;;) {
+      FillJob j;
+      {
+	std::unique_lock l{fill_mtx};
+	fill_cv.wait(l, [this] { return fill_stopping || !fill_jobs.empty(); });
+	if (fill_stopping) {
+	  return;
+	}
+	j = std::move(fill_jobs.front());
+	fill_jobs.pop_front();
+	fill_running.push_back(j.f);
+      }
+      background_fill(j);
+      {
+	std::lock_guard l{fill_mtx};
+	std::erase(fill_running, j.f);
+      }
+      j.bucket.reset();
+      lru.unref(j.b, cohort::lru::FLAG_NONE);
+    }
+  }
+
+  /* Hand the fill of `b` to a thread;  false where none will take it, and
+   * the fill is the caller's.  LOCKED. */
+  bool start_fill(const DoutPrefixProvider* dpp, BucketCacheEntry<D, B, YP>* b,
+		  B* sal_bucket) {
+    auto bucket = rv->detach(sal_bucket);
+    if (!bucket) {
+      return false;
+    }
+    std::lock_guard l{fill_mtx};
+    if (fill_stopping || !lru.ref(b, cohort::lru::FLAG_INITIAL)) {
+      return false;
+    }
+    auto f = std::make_shared<Filling>();
+    std::string root;
+    rv->locate(sal_bucket, root, f->versions);
+    try {
+      auto txn = b->env->getRWTransaction();
+      mdb_drop(*txn, b->dbi, 0);
+      txn->commit();
+      b->dirs.clear();
+      b->fs_root.clear();
+      fill_jobs.push_back({b, f, std::move(bucket)});
+    } catch (...) {
+      lru.unref(b, cohort::lru::FLAG_NONE);
+      throw;
+    }
+    b->filling = std::move(f);
+    fill_cv.notify_one();
+    return true;
+  }
+
+  /* What fill() does for FILL_CACHE_FLAG_FIXUP_CURRENT, for these names:
+   * one with no current row is currently its newest delete marker. */
+  int fixup_current(BucketCacheEntry<D, B, YP>* b, Filling& f,
+		    const std::vector<std::string>& names) {
+    using namespace LMDBSafe;
+    static constexpr size_t BATCH = 1024;
+    for (size_t i = 0; i < names.size(); i += BATCH) {
+      std::vector<std::pair<std::string, std::string>> rows;
+      auto txn = b->env->getRWTransaction();
+      {
+	std::lock_guard l{f.m};
+	if (f.cancelled) {
+	  return -ECANCELED;
+	}
+      }
+      {
+	auto cursor = txn->getCursor(b->dbi);
+	for (size_t n = i; n < std::min(i + BATCH, names.size()); ++n) {
+	  const std::string start = names[n] + '\0';
+	  MDBOutVal key, data;
+	  bool current = false;
+	  std::optional<std::pair<rgw_bucket_dir_entry, EntryStat>> newest;
+	  for (int rc = cursor.lower_bound(MDBInVal(start), key, data);
+	       (rc == 0) && key.get<std::string_view>().starts_with(start);
+	       rc = cursor.get(key, data, MDB_NEXT)) {
+	    rgw_bucket_dir_entry bde{};
+	    EntryStat st;
+	    if (deser_entry(data.get<std::string_view>(), bde, &st).code !=
+		std::errc{0}) {
+	      continue;
+	    }
+	    if (bde.flags & rgw_bucket_dir_entry::FLAG_CURRENT) {
+	      current = true;
+	      break;
+	    }
+	    if ((bde.flags & rgw_bucket_dir_entry::FLAG_DELETE_MARKER) &&
+		(!newest || (bde.key.instance > newest->first.key.instance))) {
+	      newest.emplace(std::move(bde), st);
+	    }
+	  }
+	  if (!current && newest) {
+	    auto& [bde, st] = *newest;
+	    bde.flags |= rgw_bucket_dir_entry::FLAG_CURRENT;
+	    std::string v;
+	    if (ser_entry(bde, st, v).code == std::errc{0}) {
+	      rows.emplace_back(concat_key(bde.key), std::move(v));
+	    }
+	  }
+	}
+      }
+      for (const auto& [k, v] : rows) {
+	txn->put(b->dbi, k, v);
+      }
+      txn->commit();
+    }
+    return 0;
+  }
+
+  /* Read every row of `name` from the tree again.  LOCKED. */
+  int reread_versions(const DoutPrefixProvider* dpp,
+		      BucketCacheEntry<D, B, YP>* b, B* sal_bucket, Filling& f,
+		      const std::string& name) {
+    std::vector<rgw_bucket_dir_entry> rows;
+    const list_bucket_each_t each = [&](const rgw_bucket_dir_entry& bde) {
+      if (bde.key.name != name) {
+	return false;
+      }
+      rows.push_back(bde);
+      return true;
+    };
+    const int ret = rv->list_direct(dpp, null_yield, sal_bucket, f, name, each,
+				    1, nullptr, true);
+    if (ret < 0) {
+      return ret;
+    }
+    auto txn = b->env->getRWTransaction();
+    remove_entries_pred_t all = [](const rgw_bucket_dir_entry&) {
+      return true;
+    };
+    (void) take_entries(dpp, txn, b->dbi, name, all, 0, nullptr);
+    for (const auto& bde : rows) {
+      std::string v;
+      if (ser_entry(bde, v).code != std::errc{0}) {
+	return -EIO;
+      }
+      txn->put(b->dbi, concat_key(bde.key), v);
+    }
+    txn->commit();
+    return 0;
+  }
+
+  /* The fill, a batch of rows to a transaction:  the writers of this and
+   * of every other bucket in the same environment wait for a batch, and
+   * not for the fill.
+   *
+   * What RGW changes meanwhile is in f->changed before it is in the
+   * database, and the fill stores no row of a name that is there, or of
+   * a version where names have them:  the one it read may be the older.  Asked inside the transaction, so that a
+   * change noted after the question is stored after the batch. */
+  void background_fill(FillJob& j) {
+    static constexpr size_t BATCH = 4096;
+    NoDoutPrefix ndp(driver->ctx(), dout_subsys);
+    const DoutPrefixProvider* dpp = &ndp;
+    auto* b = j.b;
+    Filling& f = *j.f;
+    int rc = 0;
+    try {
+      std::vector<std::pair<std::string, std::string>> rows;
+      rows.reserve(BATCH);
+      std::vector<std::string> marked;	/* names with a delete marker */
+      const auto flush = [&]() -> int {
+	if (fill_hook) {
+	  fill_hook(1);
+	}
+	auto txn = b->env->getRWTransaction();
+	{
+	  std::lock_guard l{f.m};
+	  if (f.cancelled) {
+	    return -ECANCELED;
+	  }
+	  if (!f.changed.empty()) {
+	    std::erase_if(rows, [&f](const auto& r) {
+	      return f.stale(r.first);
+	    });
+	  }
+	}
+	for (const auto& [k, v] : rows) {
+	  txn->put(b->dbi, k, v);
+	}
+	txn->commit();
+	f.rows += rows.size();
+	rows.clear();
+	return 0;
+      };
+      fill_cache_cb_t put =
+	[&](const DoutPrefixProvider*, rgw_bucket_dir_entry& bde) -> int {
+	  if (f.cancelled) {
+	    return -ECANCELED;
+	  }
+	  std::string v;
+	  if (ser_entry(bde, v).code != std::errc{0}) {
+	    return -EIO;
+	  }
+	  if ((bde.flags & rgw_bucket_dir_entry::FLAG_DELETE_MARKER) &&
+	      !(bde.flags & rgw_bucket_dir_entry::FLAG_CURRENT) &&
+	      (marked.empty() || (marked.back() != bde.key.name))) {
+	    marked.push_back(bde.key.name);
+	  }
+	  rows.emplace_back(concat_key(bde.key), std::move(v));
+	  return (rows.size() < BATCH) ? 0 : flush();
+	};
+      if (fill_hook) {
+	fill_hook(0);
+      }
+      rc = rv->fill_detached(dpp, j.bucket.get(), put);
+      if (rc >= 0) {
+	const bool fixup = rc & FILL_CACHE_FLAG_FIXUP_CURRENT;
+	rc = flush();
+	if ((rc == 0) && fixup) {
+	  rc = fixup_current(b, f, marked);
+	}
+      }
+
+      unique_lock ulk{b->mtx};
+      if ((rc >= 0) && !f.cancelled && (b->filling == j.f)) {
+	/* names whose rows a change moved or took away, and may have
+	 * looked for before the fill had stored them */
+	std::set<std::string> reread;
+	{
+	  std::lock_guard l{f.m};
+	  reread.swap(f.reread);
+	}
+	for (const auto& name : reread) {
+	  if (f.versions) {
+	    rc = reread_versions(dpp, b, j.bucket.get(), f, name);
+	    if (rc < 0) {
+	      break;
+	    }
+	  } else {
+	    (void) rebuild_entry(dpp, null_yield, b, j.bucket.get(), name);
+	  }
+	}
+	if (rc >= 0) {
+	  b->flags |= BucketCacheEntry<D, B, YP>::FLAG_FILLED;
+	  b->filling.reset();
+	  un->add_watch(b->name, b);
+	}
+      }
+    } catch (const std::exception& e) {
+      ldpp_dout(dpp, 0) << "BucketCache: fill failed for " << b->name << ": "
+	<< e.what() << dendl;
+      rc = -EIO;
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      ceph::coarse_mono_clock::now() - f.started).count();
+    ldpp_dout(dpp, ((rc < 0) && !f.cancelled) ? 0 : 2)
+      << "BucketCache: background fill of bucket=" << b->name << " rc=" << rc
+      << " rows=" << f.rows << " in " << ms << " ms" << dendl;
+    f.finish(rc);
+  }
+
   int fill(const DoutPrefixProvider* dpp, BucketCacheEntry<D, B, YP>* bucket,
 	    B* sal_bucket, uint32_t flags, optional_yield y) /* assert: LOCKED */
   {
+    if (bucket->filling) {
+      bucket->filling->cancel();
+      bucket->filling.reset();
+    }
     try {
       auto txn = bucket->env->getRWTransaction();
 
@@ -1034,7 +1611,18 @@ public:
     } /* fill */
 
   int list_bucket(const DoutPrefixProvider* dpp, optional_yield y, B* sal_bucket,
-		  std::string marker, list_bucket_each_t each_func) {
+		  std::string marker, list_bucket_each_t each_func,
+		  size_t expect = 0, std::string* skip_to = nullptr,
+		  bool versions = true) {
+    /* `versions`:  false where each_func passes over every row but a
+     * current object's, which a walk of the tree then need not read.
+     *
+     * `expect`:  how many entries the caller is likely to take, 0 where
+     * it cannot say;  it bounds what a revalidating walk reads ahead.
+     *
+     * `skip_to`:  where each_func leaves a key here, one after the entry
+     * it was given, the walk goes on from the first entry at or after it,
+     * and clears it.  What lies between is neither read nor checked. */
 
     using namespace LMDBSafe;
 
@@ -1056,7 +1644,45 @@ public:
     }
     auto unref_guard = make_scope_guard([this, b]{ lru.unref(b, cohort::lru::FLAG_NONE); });
     unique_lock ulk{b->mtx, std::adopt_lock};
-    if (! (b->flags & BucketCacheEntry<D, B, YP>::FLAG_FILLED)) {
+    const auto unfilled = [b] {
+      return !(b->flags & BucketCacheEntry<D, B, YP>::FLAG_FILLED);
+    };
+    if (unfilled() && rv && !revalidating(sal_bucket) && !watching_tree()) {
+      if (const auto wait = rv->fill_wait(sal_bucket)) {
+	try {
+	  if (!b->filling || b->filling->retry()) {
+	    ldpp_dout(dpp, 2) << "BucketCache: filling bucket="
+	      << sal_bucket->get_name() << " in the background" << dendl;
+	    if (!start_fill(dpp, b, sal_bucket)) {
+	      b->filling.reset();
+	    }
+	  }
+	} catch (const std::exception& e) {
+	  ldpp_dout(dpp, 0) << "BucketCache: fill failed for "
+	    << sal_bucket->get_name() << ": " << e.what() << dendl;
+	  return -EIO;
+	}
+	if (auto f = b->filling) {
+	  ulk.unlock();
+	  if (!f->wait_until(f->started + *wait)) {
+	    return rv->list_direct(dpp, y, sal_bucket, *f, marker, each_func,
+				   expect, skip_to, versions);
+	  }
+	  ulk.lock();
+	}
+      } else {
+	/* one begun before this bucket's listings came to wait for it */
+	while (auto f = b->filling) {
+	  ulk.unlock();
+	  f->wait();
+	  ulk.lock();
+	  if (b->filling == f) {
+	    break;
+	  }
+	}
+      }
+    }
+    if (unfilled()) {
       /* bulk load into lmdb cache */
       ldpp_dout(dpp, 2) << "BucketCache: filling bucket=" << sal_bucket->get_name()
 	<< (flags & BucketCache<D, B, YP>::FLAG_CREATE ? " (new entry)" : " (refill)") << dendl;
@@ -1067,7 +1693,8 @@ public:
     /*! LOCKED */
 
     if (revalidating(sal_bucket)) {
-      return walk_revalidating(dpp, y, b, sal_bucket, marker, each_func);
+      return walk_revalidating(dpp, y, b, sal_bucket, marker, each_func,
+			       expect, skip_to);
     }
 
     try {
@@ -1112,10 +1739,14 @@ public:
 	  proc_result();
 	}
       }
-      while(cursor.get(key, data, MDB_NEXT) == MDB_SUCCESS) {
-	if (!again) {
-	  return 0;
+      const auto next = [&]() {
+	if (skip_to && !skip_to->empty()) {
+	  const std::string to = std::exchange(*skip_to, {});
+	  return cursor.lower_bound(MDBInVal(to), key, data);
 	}
+	return cursor.get(key, data, MDB_NEXT);
+      };
+      while (again && (next() == MDB_SUCCESS)) {
 	proc_result();
       }
     } catch (const std::exception& e) {
@@ -1168,7 +1799,7 @@ public:
     return true;
   }
 
-  /* The recorded directories the walk enters after the name `after` and
+  /* The recorded directories the walk enters from the name `after`
    * through `upto` -- every one after `after` where `upto` is none -- and
    * those on the path to `upto` (to `after`, where none).  Each is checked
    * once a page (`checked`):  one stat, compared with its record.  Those
@@ -1199,7 +1830,7 @@ public:
 	}
 	pos = slash + 1;
       }
-      for (auto it = b->dirs.upper_bound(std::string{after});
+      for (auto it = b->dirs.lower_bound(std::string{after});
 	   (it != b->dirs.end()) &&
 	     (!upto || (std::string_view{it->first} <= *upto));
 	   ++it) {
@@ -1467,16 +2098,82 @@ public:
     touched.clear();
   }
 
+  using EntryResult = typename Revalidation<B>::EntryResult;
+
+  /* An entry's stat, made ahead of the walk, and when it was asked for. */
+  struct Ahead {
+    EntryResult res;
+    int64_t at{0};
+  };
+
+  static constexpr size_t AHEAD_MIN = 32;
+  static constexpr size_t AHEAD_MAX = 1024;
+
+  /* Stat the file of `first`, whose entry the walk is at (`at_key`), and
+   * those of the entries after it the walk will compare, `want` keys at
+   * most, together. */
+  template <typename TxnT>
+  void stat_ahead(const DoutPrefixProvider* dpp, optional_yield y,
+		  BucketCacheEntry<D, B, YP>* b, B* sal_bucket, TxnT& txn,
+		  std::string_view at_key, const std::string& first,
+		  size_t want, int64_t now, int64_t ival_ns,
+		  const std::set<std::string>& entries_checked,
+		  std::unordered_map<std::string, Ahead>& ahead) {
+    using namespace LMDBSafe;
+    std::vector<std::string> names{first};
+    if (want > 1) {
+      auto cursor = txn->getCursor(b->dbi);
+      MDBOutVal key, data;
+      const std::string from{at_key};
+      int rc = cursor.lower_bound(MDBInVal(from), key, data);
+      for (size_t n = 1; (rc == MDB_SUCCESS) && (n < want); ++n) {
+	rc = cursor.get(key, data, MDB_NEXT);
+	if (rc != MDB_SUCCESS) {
+	  break;
+	}
+	const std::string_view kv = key.get<std::string_view>();
+	std::string name{kv.substr(0, kv.find('\0'))};
+	rgw_bucket_dir_entry bde{};
+	EntryStat st;
+	if ((deser_entry(data.get<std::string_view>(), bde, &st).code ==
+	     std::errc{0}) &&
+	    compares(bde, name) && ((now - st.checked_ns) >= ival_ns) &&
+	    (name != names.back()) && !entries_checked.contains(name) &&
+	    !ahead.contains(name)) {
+	  names.push_back(std::move(name));
+	}
+      }
+    }
+    const int64_t at = revalidation_now_ns();
+    std::vector<EntryResult> out(names.size());
+    rv->stat_entries(dpp, y, sal_bucket, names, out);
+    for (size_t i = 0; i < names.size(); ++i) {
+      ahead.insert_or_assign(std::move(names[i]), Ahead{out[i], at});
+    }
+  }
+
   /* The listing walk, checking the tree as it goes:  a directory as the
    * walk enters it, a current entry at most once per entry interval.  A
    * change is applied between read transactions:  the walk stops before
    * the key that found it, brings the cache up to date, and resumes after
    * the last key it returned.  Each directory and entry is checked once a
-   * page, so a page ends however busy the tree. */
+   * page, so a page ends however busy the tree.
+   *
+   * Where the driver makes several stats at once, the walk asks for those
+   * of the entries ahead of it, a few at first and twice as many each
+   * time, so that what a page asks for and does not use is no more than
+   * what it used.  An entry found changed by such a stat is stat'd again:
+   * it may have been rebuilt since.
+   *
+   * Where the caller skips (`skip_to`, see list_bucket()), the directories
+   * and entries skipped are not checked:  nothing in them changes what it
+   * lists.  The stats start again from one, since the next entry may be
+   * skipped from too. */
   int walk_revalidating(const DoutPrefixProvider* dpp, optional_yield y,
 			BucketCacheEntry<D, B, YP>* b, B* sal_bucket,
 			const std::string& marker,
-			list_bucket_each_t& each_func) {
+			list_bucket_each_t& each_func, size_t expect,
+			std::string* skip_to) {
     using namespace LMDBSafe;
     const auto ival = rv->entry_interval();
     const int64_t ival_ns = ival
@@ -1489,6 +2186,10 @@ public:
     std::set<std::string> checked;		/* directories, this page */
     std::set<std::string> entries_checked;	/* names, this page */
     std::vector<Touched> touched;
+    std::unordered_map<std::string, Ahead> ahead;	/* stats not yet used */
+    const bool look_ahead = rv->stat_width() > 1;
+    size_t ahead_n = AHEAD_MIN;
+    size_t seen = 0;				/* entries given to each_func */
     std::string pos{marker};	/* resume here:  inclusive until a key is returned */
     bool inclusive = true;
     std::string after{marker.substr(0, marker.find('\0'))};
@@ -1539,16 +2240,35 @@ public:
 	      ((now - st.checked_ns) >= ival_ns) &&
 	      entries_checked.emplace(name).second) {
 	    ++entry_check_count;
-	    EntryStat cur;
-	    const int r = rv->stat_entry(dpp, y, sal_bucket, std::string{name},
-					 cur);
+	    const std::string n{name};
+	    auto it = ahead.find(n);
+	    if (it == ahead.end()) {
+	      size_t want = 1;
+	      if (look_ahead) {
+		want = (expect > seen) ? std::min(ahead_n, expect - seen)
+		  : ahead_n;
+		ahead_n = std::min(ahead_n * 2, AHEAD_MAX);
+	      }
+	      stat_ahead(dpp, y, b, sal_bucket, txn, kv, n, want, now, ival_ns,
+			 entries_checked, ahead);
+	      it = ahead.find(n);
+	    }
+	    int r = it->second.res.ret;
+	    EntryStat cur = it->second.res.st;
+	    int64_t at = it->second.at;
+	    ahead.erase(it);
+	    if (look_ahead &&
+		((r == -ENOENT) || ((r == 0) && !st.same_file(cur)))) {
+	      at = revalidation_now_ns();
+	      r = rv->stat_entry(dpp, y, sal_bucket, n, cur);
+	    }
 	    if ((r == -ENOENT) || ((r == 0) && !st.same_file(cur))) {
 	      rebuild.emplace(name);
 	      break;
 	    }
 	    if (r == 0) {
 	      EntryStat nst = st;
-	      nst.checked_ns = now;
+	      nst.checked_ns = at;
 	      std::string v;
 	      if (ser_entry(bde, nst, v).code == std::errc{0}) {
 		touched.push_back({std::string{kv}, std::string{sv},
@@ -1559,9 +2279,19 @@ public:
 	  pos.assign(kv);
 	  inclusive = false;
 	  after.assign(name);
+	  ++seen;
 	  if (!each_func(bde)) {
 	    done = true;
 	    break;
+	  }
+	  if (skip_to && !skip_to->empty()) {
+	    pos = std::exchange(*skip_to, {});
+	    inclusive = true;
+	    after = pos;
+	    ahead.clear();
+	    ahead_n = 1;
+	    rc = cursor.lower_bound(MDBInVal(pos), key, data);
+	    continue;
 	  }
 	  rc = cursor.get(key, data, MDB_NEXT);
 	}
@@ -1847,7 +2577,11 @@ public:
    * no record is new -- RGW made it -- so its parent changed too.  Where
    * the stat fails, the next check takes its stat as the record.  Nothing
    * to do for a bucket not filled with records.  LOCKED. */
-  void note_own_change(BucketCacheEntry<D, B, YP>* b, std::string_view name) {
+  void note_own_change(BucketCacheEntry<D, B, YP>* b, std::string_view name,
+		       bool reread = false, std::string_view instance = {}) {
+    if (b->filling) {
+      b->filling->note(name, instance, reread);
+    }
     if (b->dirs.empty() || !rv) {
       return;
     }
@@ -1890,7 +2624,7 @@ public:
     if (b) {
       auto unref_guard = make_scope_guard([this, b]{ lru.unref(b, cohort::lru::FLAG_NONE); });
       unique_lock ulk{b->mtx, std::adopt_lock};
-      note_own_change(b, bde.key.name);
+      note_own_change(b, bde.key.name, false, bde.key.instance);
       ulk.unlock();
 
       try {
@@ -2057,7 +2791,7 @@ public:
     }
     auto unref_guard = make_scope_guard([this, b]{ lru.unref(b, cohort::lru::FLAG_NONE); });
     unique_lock ulk{b->mtx, std::adopt_lock};
-    note_own_change(b, name);
+    note_own_change(b, name, true);
     ulk.unlock();
 
     int removed = 0;
@@ -2121,9 +2855,9 @@ public:
     auto sunref = make_scope_guard([this, sb]{ lru.unref(sb, cohort::lru::FLAG_NONE); });
     {
       unique_lock ulk{sb->mtx, std::adopt_lock};
-      note_own_change(sb, src_name);
+      note_own_change(sb, src_name, true);
       if (same_bucket) {
-	note_own_change(sb, dst_name);
+	note_own_change(sb, dst_name, true);
       }
       ulk.unlock();
     }
@@ -2167,7 +2901,7 @@ public:
 	  auto dunref = make_scope_guard([this, db]{ lru.unref(db, cohort::lru::FLAG_NONE); });
 	  {
 	    unique_lock ulk{db->mtx, std::adopt_lock};
-	    note_own_change(db, dst_name);
+	    note_own_change(db, dst_name, true);
 	    ulk.unlock();
 	  }
 	  try {
@@ -2218,7 +2952,7 @@ public:
     if (b) {
       auto unref_guard = make_scope_guard([this, b]{ lru.unref(b, cohort::lru::FLAG_NONE); });
       unique_lock ulk{b->mtx, std::adopt_lock};
-      note_own_change(b, key.name);
+      note_own_change(b, key.name, false, key.instance);
       ulk.unlock();
 
       try {
@@ -2271,6 +3005,12 @@ public:
       ldpp_dout(dpp, 2) << "BucketCache: invalidate bucket=" << bname
 	<< (recycle ? " (recycle)" : "") << dendl;
 
+      /* before the drop:  a batch stored before this is dropped, and none
+       * is stored after */
+      if (b->filling) {
+	b->filling->cancel();
+	b->filling.reset();
+      }
       try {
         auto txn = b->env->getRWTransaction();
         mdb_drop(*txn, b->dbi, 0);

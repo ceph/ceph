@@ -598,7 +598,8 @@ int DB::list_users(const DoutPrefixProvider *dpp,
   InitializeParams(dpp, &params);
 
   params.op.user.uinfo.user_id = marker;
-  params.op.list_max_count = max;
+  /* one more than asked for, so a full page says whether another follows */
+  params.op.list_max_count = max + 1;
 
   ret = ProcessOp(dpp, "ListUsers", &params);
 
@@ -606,7 +607,12 @@ int DB::list_users(const DoutPrefixProvider *dpp,
     ldpp_dout(dpp, 0) << "list_users failed with err:(" << ret <<") " << dendl;
     goto out;
   }
+  *is_truncated = false;
   for (auto& entry : params.op.user.list_entries) {
+    if (max-- == 0) {
+      *is_truncated = true;
+      break;
+    }
     keys.push_back(entry.user_id.to_str());
   }
 

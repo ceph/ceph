@@ -758,7 +758,7 @@ public:
       DB *db;
       DBZone zone;
       RGWSyncModuleInstanceRef sync_module;
-      RGWLC* lc;
+      RGWLC* lc{nullptr};
       CephContext *cct;
       const DoutPrefixProvider *dpp;
       bool use_lc_thread;
