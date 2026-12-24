@@ -20,11 +20,8 @@ from .exceptions import DashboardException, ViewCacheNoDataException
 from .services.auth import JwtManager
 from .settings import Settings
 
-try:
-    from typing import Any, AnyStr, Callable, DefaultDict, Deque, Dict, List, \
-        Optional, Set, Tuple, Union
-except ImportError:
-    pass  # For typing only
+from typing import Any, AnyStr, Callable, DefaultDict, Deque, Dict, List, \
+    Optional, Set, Tuple, Union
 
 
 class RequestLoggingTool(cherrypy.Tool):

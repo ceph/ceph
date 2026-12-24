@@ -1,9 +1,6 @@
 # -*- coding: utf-8 -*-
 
-try:
-    from typing import Any, Dict
-except ImportError:
-    pass
+from typing import Any, Dict
 
 
 def update_dict(data, update_data):

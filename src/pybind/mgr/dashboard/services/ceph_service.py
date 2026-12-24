@@ -11,10 +11,7 @@ from .. import mgr
 from ..model.rgw import EncryptionConfig, EncryptionTypes, KmipConfig, \
     KmsConfig, KmsProviders, S3Config, VaultConfig
 
-try:
-    from typing import Any, Dict, List, Optional, Union
-except ImportError:
-    pass  # For typing only
+from typing import Any, Dict, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 

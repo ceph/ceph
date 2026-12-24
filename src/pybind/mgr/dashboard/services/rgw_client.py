@@ -40,10 +40,7 @@ from .ceph_service import CephService
 from .orchestrator import OrchClient
 from .service import RgwServiceManager
 
-try:
-    from typing import Any, Dict, List, Optional, Tuple, Union
-except ImportError:
-    pass  # For typing only
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 

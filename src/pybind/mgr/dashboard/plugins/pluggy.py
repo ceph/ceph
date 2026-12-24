@@ -40,10 +40,7 @@ distros and releases currently targeted for Ceph Nautilus:
 TODO: Once this becomes available in the above distros, this file should be
 REMOVED, and the fully featured python-pluggy should be used instead.
 """
-try:
-    from typing import DefaultDict
-except ImportError:
-    pass  # For typing only
+from typing import DefaultDict
 
 
 class HookspecMarker(object):
