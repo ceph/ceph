@@ -1063,8 +1063,10 @@ seastar::future<> Client::handle_log_ack(Ref<MLogAck> m)
 seastar::future<> Client::handle_config(Ref<MConfig> m)
 {
   return crimson::common::local_conf().set_mon_vals(m->config).then([this] {
+    got_config = true;
     if (config_updated) {
       config_updated->set_value();
+      config_updated.reset();
     }
   });
 }
@@ -1437,6 +1439,10 @@ seastar::future<> Client::renew_subs()
 
 seastar::future<> Client::wait_for_config()
 {
+  // start() has asked for it already, so it can be here before the caller is
+  if (got_config) {
+    return seastar::now();
+  }
   assert(!config_updated);
   config_updated = seastar::promise<>();
   return config_updated->get_future();

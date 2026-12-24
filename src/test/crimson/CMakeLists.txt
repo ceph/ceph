@@ -63,6 +63,16 @@ add_ceph_unittest(unittest-seastar-config
   --memory 256M --smp 4)
 target_link_libraries(unittest-seastar-config crimson)
 
+add_executable(unittest-crimson-monc-config
+  test_monc_config.cc)
+target_link_libraries(
+  unittest-crimson-monc-config
+  crimson
+  crimson-common
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-monc-config
+  --memory 256M --smp 1)
+
 add_executable(unittest-seastar-perfcounters
   test_perfcounters.cc)
 add_ceph_unittest(unittest-seastar-perfcounters
