@@ -2209,8 +2209,17 @@ public:
     last_written_info = info;
     // Restore the absolute read lease bound from the persisted history so
     // that the next on_new_interval() does not refresh it down to zero.
-    prior_readable_until_ub =
-      info.history.get_prior_readable_until_ub(pl->get_mnow());
+    auto mnow = pl->get_mnow();
+    prior_readable_until_ub = info.history.get_prior_readable_until_ub(mnow);
+    // The lease bound of the interval we were active in is only held in RAM
+    // and is lost across a restart.  If the PG has been active, a prior
+    // primary may still hold a lease for up to readable_interval, so be
+    // conservative.  Activation clears this if no prior OSD is down.
+    if (info.history.last_interval_started > 0 ||
+	info.last_interval_started > 0) {
+      prior_readable_until_ub = std::max(prior_readable_until_ub,
+					 mnow + readable_interval);
+    }
     past_intervals = std::move(past_intervals_from_disk);
     auto ret = pg_log_init(pg_log);
     log_weirdness();
