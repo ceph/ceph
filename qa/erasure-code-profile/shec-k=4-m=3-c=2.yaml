@@ -1,4 +1,8 @@
 # SHEC plugin with k=4, m=3, c=2
+# No EC optimizations (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - ec-without-optimizations
 overrides:
   ceph:
     log-ignorelist:

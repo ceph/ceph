@@ -52,6 +52,9 @@ teuthology:
     - osd-valgrind
     # the monitor refuses 'osd tier add' for a crimson pool
     - cache-tiering
+    # the monitor enables the EC optimizations for every EC pool of crimson, and
+    # refuses the pool if its plugin or technique does not have them
+    - ec-without-optimizations
   # what crimson lacks for now. teuthology-suite --include-unsupported-yet
   # schedules these jobs too, to find out what has since become available.
   unsupported_yet:
