@@ -3680,29 +3680,29 @@ EOF
     ceph osd pool rm $poolname $poolname --yes-i-really-really-mean-it
 }
 
+# The objects used by the 'outvoted' tests. The name is that of the modified part.
+vote_objects="VOBJ-xattr VOBJ-omap VOBJ-data VOBJ-replica"
+
 #
-# The Primary's copies of some of the objects are damaged, while the copies on
-# the two replicas are intact (and identical). The Primary's copies should be
-# outvoted, and then repaired from one of the replicas.
-# One object is damaged on a replica, for comparison.
+# Create a cluster of 3 OSDs, and a pool with a single PG and 3 copies of each
+# of the $vote_objects. The digests are recorded in the objects' metadata.
 #
-function TEST_repair_outvoted_primary() {
+function create_vote_objects() {
     local dir=$1
-    local poolname=vote_pool
-    local OSDS=3
-    local objects="VOBJ-xattr VOBJ-omap VOBJ-data VOBJ-replica"
+    local poolname=$2
+    local osd
+    local objname
 
     run_mon $dir a --osd_pool_default_size=3 || return 1
     apply_crimson_config || return 1
     run_mgr $dir x --mgr_stats_period=1 || return 1
-    for osd in $(seq 0 $(expr $OSDS - 1)) ; do
+    for osd in 0 1 2 ; do
         run_crimson_osd $dir $osd --osd_objectstore=seastore || return 1
     done
     create_pool $poolname 1 1 || return 1
     wait_for_clean || return 1
 
-    local objname
-    for objname in $objects ; do
+    for objname in $vote_objects ; do
         echo "data-$objname" > $dir/$objname
         rados --pool $poolname put $objname $dir/$objname || return 1
         rados --pool $poolname setxattr $objname key1 val1-$objname || return 1
@@ -3711,10 +3711,18 @@ function TEST_repair_outvoted_primary() {
 
     # have the digests recorded in the objects' metadata
     ceph config set osd osd_deep_scrub_update_digest_min_age 0 || return 1
-    local pg=$(get_pg $poolname VOBJ-xattr)
+    pg_deep_scrub $(get_pg $poolname VOBJ-xattr) || return 1
+}
+
+#
+# Damage the Primary's copies of three of the objects, and a replica's copy of
+# the fourth one. For each object, the two other copies are intact.
+#
+function damage_vote_objects() {
+    local dir=$1
+    local poolname=$2
     local primary=$(get_primary $poolname VOBJ-xattr)
     local replica=$(get_not_primary $poolname VOBJ-xattr)
-    pg_deep_scrub $pg || return 1
 
     echo -n bad-val > $dir/bad-val
     stop_osd_for_tool $dir $primary || return 1
@@ -3726,31 +3734,236 @@ function TEST_repair_outvoted_primary() {
 
     # the damage is there: the Primary serves the bad value
     test "$(rados --pool $poolname getxattr VOBJ-xattr key1)" = "bad-val" || return 1
+}
 
-    pg_deep_scrub $pg || return 1
-    rados list-inconsistent-obj $pg > $dir/json || return 1
-    test "$(jq -r '[.inconsistents[].object.name] | sort | join(" ")' $dir/json)" = \
-        "VOBJ-data VOBJ-omap VOBJ-replica VOBJ-xattr" || return 1
-    # The copies that differ from the recorded digests are those on the Primary
-    test "$(jq -r '[.inconsistents[].shards[] | select(.errors | length > 0) | .osd] | unique | join(" ")' \
-        $dir/json)" = "$primary" || return 1
+#
+# Verify that the original content is read. Reads are served by the Primary.
+#
+function verify_vote_objects() {
+    local dir=$1
+    local poolname=$2
+    local objname
 
-    repair $pg || return 1
-    wait_for_clean || return 1
-
-    # reads are served by the Primary. All should return the original values
-    for objname in $objects ; do
+    for objname in $vote_objects ; do
         test "$(rados --pool $poolname getxattr $objname key1)" = "val1-$objname" || return 1
         rados --pool $poolname getomapval $objname okey $dir/oval || return 1
         test "$(cat $dir/oval)" = "oval-$objname" || return 1
         rados --pool $poolname get $objname $dir/readback || return 1
         cmp $dir/$objname $dir/readback || return 1
     done
+}
+
+# The names of the objects known to be inconsistent
+function list_inconsistent_names() {
+    rados list-inconsistent-obj $1 2>/dev/null | \
+        jq -r '[.inconsistents[].object.name] | sort | join(" ")'
+}
+
+#
+# The Primary's copies of some of the objects are damaged, while the copies on
+# the two replicas are intact (and identical). The Primary's copies should be
+# outvoted, and then repaired from one of the replicas.
+# One object is damaged on a replica, for comparison.
+#
+function TEST_repair_outvoted_primary() {
+    local dir=$1
+    local poolname=vote_pool
+
+    create_vote_objects $dir $poolname || return 1
+    local pg=$(get_pg $poolname VOBJ-xattr)
+    local primary=$(get_primary $poolname VOBJ-xattr)
+    damage_vote_objects $dir $poolname || return 1
 
     pg_deep_scrub $pg || return 1
+    test "$(list_inconsistent_names $pg)" = "VOBJ-data VOBJ-omap VOBJ-replica VOBJ-xattr" || return 1
     rados list-inconsistent-obj $pg > $dir/json || return 1
-    test "$(jq '.inconsistents | length' $dir/json)" = "0" || return 1
+    # The copies that differ from the recorded digests are those on the Primary
+    test "$(jq -r '[.inconsistents[].shards[] | select(.errors | length > 0) | .osd] | unique | join(" ")' \
+        $dir/json)" = "$primary" || return 1
+
+    repair $pg || return 1
+    wait_for_objects_repaired $pg 4 || return 1
+    wait_for_clean || return 1
+    verify_vote_objects $dir $poolname || return 1
+
+    pg_deep_scrub $pg || return 1
+    test "$(count_inconsistent $pg)" = "0" || return 1
     ! ceph pg $pg query | jq -r .state | grep -q inconsistent || return 1
+}
+
+#
+# As above, but with the repair performed automatically by a periodic scrub:
+# - once by a deep scrub, and
+# - once following a shallow scrub. That one can only detect the damaged
+#   xattrs, and should be followed by a deep scrub, which repairs all objects.
+#
+# The repair is confirmed by another scrub, that is initiated by the OSD. The
+# test does not request any.
+#
+function TEST_auto_repair_outvoted_primary() {
+    local dir=$1
+    local poolname=vote_pool
+
+    create_vote_objects $dir $poolname || return 1
+    local pg=$(get_pg $poolname VOBJ-xattr)
+    local primary=$(get_primary $poolname VOBJ-xattr)
+
+    local cmd
+    for cmd in schedule-deep-scrub schedule-scrub ; do
+        # no scrub should find only some of the damages
+        ceph config set osd osd_scrub_auto_repair false || return 1
+        damage_vote_objects $dir $poolname || return 1
+        ceph config set osd osd_scrub_auto_repair true || return 1
+        wait_for_output "^true$" get_config osd $primary osd_scrub_auto_repair || return 1
+
+        local last_scrub=$(get_last_scrub_stamp $pg)
+        local repaired=$(query_pg $pg '.info.stats.stat_sum.num_objects_repaired')
+        ceph pg $pg $cmd || return 1
+        wait_for_scrub $pg "$last_scrub" || return 1
+        wait_for_repair_confirmed $pg || return 1
+        wait_for_objects_repaired $pg $((repaired + 4)) || return 1
+        verify_vote_objects $dir $poolname || return 1
+    done
+}
+
+# Is there no way to read the object? (reading a damaged object fails. It
+# should not hang)
+function verify_unreadable() {
+    local dir=$1
+    local poolname=$2
+    local objname=$3
+    local rc=0
+
+    timeout 60 rados --pool $poolname get $objname $dir/readback || rc=$?
+    if test $rc = 0 || test $rc = 124 ; then
+        echo "reading $poolname/$objname: unexpected result $rc"
+        return 1
+    fi
+}
+
+# The errors listed for the copy of an object on a specific OSD
+function get_shard_errors() {
+    local pg=$1
+    local objname=$2
+    local osd=$3
+    rados list-inconsistent-obj $pg | \
+        jq -r ".inconsistents[] | select(.object.name == \"$objname\") |
+               .shards[] | select(.osd == $osd) | .errors | sort | join(\" \")"
+}
+
+#
+# The data of the only remaining copy of an object does not match the digest
+# recorded for it. There is no way to tell which of the two is wrong:
+# - the copy should not be used to 'repair' the other ones, and
+# - the recorded digest should not be modified to match the data.
+#
+# On the other hand - two copies that agree with each other are considered
+# correct, even if not matching the digest.
+#
+function TEST_no_repair_from_sole_copy() {
+    local dir=$1
+    local poolname=sole_pool
+    local poolname1=size1_pool
+    local osd
+
+    run_mon $dir a --osd_pool_default_size=3 --mon_allow_pool_size_one=true || return 1
+    apply_crimson_config || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    for osd in 0 1 2 ; do
+        run_crimson_osd $dir $osd --osd_objectstore=seastore || return 1
+    done
+    create_pool $poolname 1 1 || return 1
+    create_pool $poolname1 1 1 || return 1
+    ceph osd pool set $poolname1 size 1 --yes-i-really-mean-it || return 1
+    wait_for_clean || return 1
+
+    # the original and the 'bad' data are of the same size
+    echo original > $dir/ORIGINAL
+    echo modified > $dir/MODIFIED
+    rados --pool $poolname put OBJ-sole $dir/ORIGINAL || return 1
+    rados --pool $poolname put OBJ-two $dir/ORIGINAL || return 1
+    rados --pool $poolname1 put OBJ-size1 $dir/ORIGINAL || return 1
+
+    # have the digests recorded in the objects' metadata
+    ceph config set osd osd_deep_scrub_update_digest_min_age 0 || return 1
+    local pg=$(get_pg $poolname OBJ-sole)
+    local pg1=$(get_pg $poolname1 OBJ-size1)
+    pg_deep_scrub $pg || return 1
+    pg_deep_scrub $pg1 || return 1
+
+    local -a osds=($(get_osds $poolname OBJ-sole))
+    local primary=$(get_primary $poolname OBJ-sole)
+    local primary1=$(get_primary $poolname1 OBJ-size1)
+    # the first replica has a 'modified' OBJ-two. The second one - no OBJ-two
+    local replica1=$(get_not_primary $poolname OBJ-sole)
+    local replica2
+    for osd in ${osds[@]} ; do
+        if test $osd != $primary && test $osd != $replica1 ; then
+            replica2=$osd
+        fi
+    done
+
+    for osd in 0 1 2 ; do
+        stop_osd_for_tool $dir $osd || return 1
+        case $osd in
+        $primary)
+            _objectstore_tool_nodown $dir $osd OBJ-sole set-bytes $dir/MODIFIED || return 1
+            _objectstore_tool_nodown $dir $osd OBJ-two set-bytes $dir/MODIFIED || return 1
+            ;;
+        $replica1)
+            _objectstore_tool_nodown $dir $osd OBJ-sole remove || return 1
+            _objectstore_tool_nodown $dir $osd OBJ-two set-bytes $dir/MODIFIED || return 1
+            ;;
+        $replica2)
+            _objectstore_tool_nodown $dir $osd OBJ-sole remove || return 1
+            _objectstore_tool_nodown $dir $osd OBJ-two remove || return 1
+            ;;
+        esac
+        if test $osd = $primary1 ; then
+            _objectstore_tool_nodown $dir $osd OBJ-size1 set-bytes $dir/MODIFIED || return 1
+        fi
+        restart_osd_after_tool $dir $osd || return 1
+    done
+    verify_unreadable $dir $poolname OBJ-sole || return 1
+    verify_unreadable $dir $poolname1 OBJ-size1 || return 1
+
+    # Try to repair: once by request, then by a periodic scrub
+    local mode
+    for mode in request periodic ; do
+        if test $mode = request ; then
+            repair $pg || return 1
+        else
+            ceph config set osd osd_scrub_auto_repair true || return 1
+            wait_for_output "^true$" get_config osd $primary osd_scrub_auto_repair || return 1
+            local last_scrub=$(get_last_scrub_stamp $pg)
+            ceph pg $pg schedule-deep-scrub || return 1
+            wait_for_scrub $pg "$last_scrub" || return 1
+        fi
+        wait_for_output "^active[+]clean[+]inconsistent[+]failed_repair$" query_pg $pg .state || return 1
+
+        test "$(list_inconsistent_names $pg)" = "OBJ-sole" || return 1
+        test "$(get_shard_errors $pg OBJ-sole $primary)" = "data_digest_mismatch_info" || return 1
+        test "$(get_shard_errors $pg OBJ-sole $replica1)" = "missing" || return 1
+        test "$(get_shard_errors $pg OBJ-sole $replica2)" = "missing" || return 1
+        verify_unreadable $dir $poolname OBJ-sole || return 1
+
+        # OBJ-two was repaired
+        rados --pool $poolname get OBJ-two $dir/readback || return 1
+        cmp $dir/MODIFIED $dir/readback || return 1
+    done
+
+    # The single-copy pool. The damaged object is not listed as inconsistent, as
+    # there are no other copies to compare it to. But it should not be 'fixed'.
+    repair $pg1 || return 1
+    verify_unreadable $dir $poolname1 OBJ-size1 || return 1
+
+    # Verify directly that the sole copy was not duplicated (OBJ-two should
+    # be there)
+    for osd in $replica1 $replica2 ; do
+        stop_osd_for_tool $dir $osd || return 1
+        _objectstore_tool_nodown $dir $osd OBJ-two list-attrs || return 1
+        ! _objectstore_tool_nodown $dir $osd OBJ-sole list-attrs || return 1
+    done
 }
 
 #
