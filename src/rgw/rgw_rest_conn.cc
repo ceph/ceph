@@ -53,6 +53,13 @@ static void carry_over_health(const ResolvedIPs& from, const ResolvedIPs& to)
 
 using IPAddresses = std::vector<boost::asio::ip::address>;
 
+static bool is_ip_literal(const std::string& host)
+{
+  boost::system::error_code ec;
+  boost::asio::ip::make_address(host, ec);
+  return !ec;
+}
+
 static IPAddresses resolve_blocking(const std::string& host, boost::system::error_code& ec)
 {
   boost::asio::io_context io_ctx;
@@ -256,6 +263,9 @@ boost::asio::awaitable<void> RGWRESTConn::refresh()
   for (auto& res_ep : resolved_endpoints) {
     if (res_ep.port < 0) {
       continue;  // url was unparseable; port is the last field parsed
+    }
+    if (is_ip_literal(res_ep.host)) {
+      continue;  // its address never changes
     }
     if (res_ep.lookup_running->load()) {
       ldout(cct, 1) << "WARNING: RGWRESTConn previous lookup for endpoint="

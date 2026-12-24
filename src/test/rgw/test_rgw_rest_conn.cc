@@ -21,6 +21,9 @@ using namespace std;
 
 static constexpr const char* EP1 = "http://127.0.0.1:8000";
 static constexpr const char* EP2 = "http://127.0.0.2:8000";
+// a refresh only looks up names
+static constexpr const char* NAMED_EP1 = "http://localhost:8000";
+static constexpr const char* NAMED_EP2 = "http://localhost:8001";
 
 static RGWRESTConn make_conn(const list<string>& endpoints)
 {
@@ -31,6 +34,16 @@ static RGWRESTConn make_conn(const list<string>& endpoints)
 static const ResolvedEndpoint& only_endpoint(const RGWRESTConn& conn)
 {
   return conn.get_resolved_endpoints().front();
+}
+
+static ceph::real_time last_failure(const ResolvedIPs& ips, const std::string& connect_to)
+{
+  for (const auto& ip : ips) {
+    if (ip.connect_to == connect_to) {
+      return ip.last_failure.load();
+    }
+  }
+  return {};
 }
 
 class RefreshTest : public ::testing::Test {
@@ -153,12 +166,13 @@ TEST(RGWRESTConn, set_endpoint_unconnectable_with_unknown_ip)
 
 TEST_F(RefreshTest, reresolves_and_keeps_ip_health)
 {
-  auto conn = make_conn({EP1});
+  auto conn = make_conn({NAMED_EP1});
   const auto resolved_at_startup = only_endpoint(conn).last_resolved.load();
   ASSERT_FALSE(ceph::real_clock::is_zero(resolved_at_startup));
 
   RGWEndpoint ep;
   ASSERT_EQ(0, conn.get_endpoint(ep));
+  ASSERT_FALSE(ep.get_connect_to().empty());
   conn.set_endpoint_unconnectable(ep);
   const auto ips_at_startup = only_endpoint(conn).resolved_ips.load();
 
@@ -168,13 +182,12 @@ TEST_F(RefreshTest, reresolves_and_keeps_ip_health)
   EXPECT_GT(only_endpoint(conn).last_resolved.load(), resolved_at_startup);
   auto ips = only_endpoint(conn).resolved_ips.load();
   EXPECT_NE(ips_at_startup, ips);
-  ASSERT_EQ(1u, ips->size());
-  EXPECT_FALSE(ceph::real_clock::is_zero(ips->front().last_failure.load()));
+  EXPECT_FALSE(ceph::real_clock::is_zero(last_failure(*ips, ep.get_connect_to())));
 }
 
 TEST_F(RefreshTest, unchanged_ips_keep_the_list)
 {
-  auto conn = make_conn({EP1});
+  auto conn = make_conn({NAMED_EP1});
   const auto& res_ep = only_endpoint(conn);
   const auto ips_at_startup = res_ep.resolved_ips.load();
   const auto resolved_at_startup = res_ep.last_resolved.load();
@@ -187,7 +200,7 @@ TEST_F(RefreshTest, unchanged_ips_keep_the_list)
 
 TEST_F(RefreshTest, failure_on_replaced_list_reaches_current_one)
 {
-  auto conn = make_conn({EP1});
+  auto conn = make_conn({NAMED_EP1});
   const auto& res_ep = only_endpoint(conn);
   const auto seen = res_ep.resolved_ips.load();
 
@@ -196,18 +209,30 @@ TEST_F(RefreshTest, failure_on_replaced_list_reaches_current_one)
   ASSERT_NE(seen, res_ep.resolved_ips.load());
 
   // as if a refresh landed between a failure report's load and its mark
-  mark_unconnectable(res_ep, seen, seen->front().connect_to);
+  const auto& connect_to = seen->front().connect_to;
+  mark_unconnectable(res_ep, seen, connect_to);
   EXPECT_FALSE(ceph::real_clock::is_zero(
-      res_ep.resolved_ips.load()->front().last_failure.load()));
+      last_failure(*res_ep.resolved_ips.load(), connect_to)));
 }
 
 TEST_F(RefreshTest, skipped_without_connect_to_resolved_ips)
+{
+  auto conn = make_conn({NAMED_EP1});
+  add_stale_ip(conn);
+  const auto ips = only_endpoint(conn).resolved_ips.load();
+
+  set_conf("rgw_rest_conn_connect_to_resolved_ips", "false");
+  refresh(conn);
+
+  EXPECT_EQ(ips, only_endpoint(conn).resolved_ips.load());
+}
+
+TEST_F(RefreshTest, skips_ip_literal_endpoint)
 {
   auto conn = make_conn({EP1});
   add_stale_ip(conn);
   const auto ips = only_endpoint(conn).resolved_ips.load();
 
-  set_conf("rgw_rest_conn_connect_to_resolved_ips", "false");
   refresh(conn);
 
   EXPECT_EQ(ips, only_endpoint(conn).resolved_ips.load());
@@ -229,7 +254,7 @@ TEST_F(RefreshTest, requests_during_refreshes)
 {
   // IPs come straight back up, so most requests carry a connect_to hint
   set_conf("rgw_rest_conn_ip_fail_timeout_secs", "0");
-  auto conn = make_conn({EP1, EP2});
+  auto conn = make_conn({NAMED_EP1, NAMED_EP2});
   const auto resolved_at_startup = only_endpoint(conn).last_resolved.load();
 
   std::atomic<int> hinted{0};
