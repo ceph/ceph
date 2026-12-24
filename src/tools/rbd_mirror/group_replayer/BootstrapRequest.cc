@@ -4,6 +4,8 @@
 #include "include/compat.h"
 #include "BootstrapRequest.h"
 #include "CreateLocalGroupRequest.h"
+#include "DetachImageRequest.h"
+#include "GroupSnapshotUtils.h"
 #include "GroupStateBuilder.h"
 #include "PrepareLocalGroupRequest.h"
 #include "PrepareRemoteGroupRequest.h"
@@ -14,7 +16,6 @@
 #include "cls/rbd/cls_rbd_client.h"
 #include "librbd/internal.h"
 #include "librbd/group/ListSnapshotsRequest.h"
-#include "librbd/group/RemoveImageRequest.h"
 #include "librbd/group/AddImageRequest.h"
 #include "librbd/MirroringWatcher.h"
 #include "librbd/asio/ContextWQ.h"
@@ -44,6 +45,7 @@ BootstrapRequest<I>::BootstrapRequest(
     librados::IoCtx &remote_io_ctx,
     const std::string &global_group_id,
     const std::string &local_mirror_uuid,
+    const std::string &local_mirror_peer_uuid,
     const std::string &remote_mirror_peer_uuid,
     InstanceWatcher<I> *instance_watcher,
     MirrorStatusUpdater<I> *local_status_updater,
@@ -63,6 +65,7 @@ BootstrapRequest<I>::BootstrapRequest(
     m_remote_io_ctx(remote_io_ctx),
     m_global_group_id(global_group_id),
     m_local_mirror_uuid(local_mirror_uuid),
+    m_local_mirror_peer_uuid(local_mirror_peer_uuid),
     m_remote_mirror_peer_uuid(remote_mirror_peer_uuid),
     m_instance_watcher(instance_watcher),
     m_local_status_updater(local_status_updater),
@@ -305,54 +308,12 @@ void BootstrapRequest<I>::remove_local_group() {
     }
   }
 
-  std::vector<std::pair<std::string, std::string>> reclaim_images;
-  if (*m_resync_requested) {
-    for (const auto& [global_image_id, local] :
-         (*m_state_builder)->local_images) {
-      if ((*m_state_builder)->remote_images.contains(global_image_id)) {
-        continue;
-      }
-      cls::rbd::MirrorImage mirror_image;
-      int r = librbd::cls_client::mirror_image_get(
-        &m_local_io_ctx, local.second, &mirror_image);
-      if (r == -ENOENT) {
-        continue; // Group cleanup will remove the leftover membership.
-      } else if (r < 0) {
-        finish(r);
-        return;
-      }
-      if (mirror_image.type == cls::rbd::MIRROR_IMAGE_TYPE_GROUP) {
-        reclaim_images.emplace_back(local.second, global_image_id);
-      }
-    }
-  }
-
-  auto ctx = new LambdaContext([this](int r) {
-    if (r < 0) {
-      finish(r);
-      return;
-    }
-    auto ctx = create_context_callback<
-      BootstrapRequest, &BootstrapRequest<I>::handle_remove_local_group>(this);
-    auto req = RemoveLocalGroupRequest<I>::create(
-      m_local_io_ctx, m_global_group_id, *m_resync_requested,
-      m_threads->work_queue, ctx);
-    req->send();
-  });
-  auto gather = new C_Gather(g_ceph_context, ctx);
-  // Reclaim images already detached from the remote group before cleanup.
-  // If detach is still updating remote membership, cleanup can fail on the
-  // standalone owner's lock. Retry with fresh membership after detach ends.
-  // ATTACH queues release, so cleanup still retries lock conflicts.
-  for (const auto& [image_id, global_image_id] : reclaim_images) {
-    librbd::MirroringWatcher<I>::notify_group_membership_updated(
-      m_local_io_ctx, image_id, global_image_id,
-      (*m_state_builder)->local_group_id, m_global_group_id,
-      (*m_state_builder)->local_images.size() +
-        (*m_state_builder)->local_images_without_mirror_metadata.size(),
-      librbd::mirroring_watcher::GROUP_MEMBERSHIP_ATTACH, gather->new_sub());
-  }
-  gather->activate();
+  auto ctx = create_context_callback<
+    BootstrapRequest, &BootstrapRequest<I>::handle_remove_local_group>(this);
+  auto req = RemoveLocalGroupRequest<I>::create(
+    m_local_io_ctx, m_global_group_id, *m_resync_requested,
+    m_threads->work_queue, ctx);
+  req->send();
 }
 
 template <typename I>
@@ -474,6 +435,11 @@ void BootstrapRequest<I>::handle_load_remote_group_snapshots(
     m_on_finish->complete(r);
     return;
   }
+  r = retain_pending_detaches();
+  if (r < 0) {
+    finish(r);
+    return;
+  }
   reconcile_local_group_members();
 }
 
@@ -509,6 +475,7 @@ int BootstrapRequest<I>::select_target_group_membership() {
   m_target_remote_snap = nullptr;
 
   m_last_complete_local_snap = nullptr;
+  bool finish_previous_sync = false;
   // Use the newest complete mirror snapshot. User snapshots can be removed
   // remotely before the next mirror snapshot has finished syncing.
   for (auto it = m_local_group_snaps.rbegin(); it != m_local_group_snaps.rend();
@@ -524,8 +491,19 @@ int BootstrapRequest<I>::select_target_group_membership() {
       continue;
     }
 
-    m_last_complete_local_snap = &*it;
-    break;
+    if (m_last_complete_local_snap == nullptr) {
+      m_last_complete_local_snap = &*it;
+      if (state_builder->is_local_primary()) {
+        break;
+      }
+      continue;
+    }
+
+    // Finish pruning the older snapshot before applying a later membership.
+    if (can_prune_complete_group_snapshot(*mirror_ns, m_local_mirror_peer_uuid)) {
+      finish_previous_sync = true;
+      break;
+    }
   }
 
   // Without a complete local snapshot, start at the first eligible remote
@@ -543,6 +521,10 @@ int BootstrapRequest<I>::select_target_group_membership() {
     if (!can_select_next_snapshot) {
       if (snap.id == last_local_snap_id) {
         can_select_next_snapshot = true;
+        if (finish_previous_sync) {
+          m_target_remote_snap = &snap;
+          break;
+        }
       }
       continue;
     }
@@ -601,6 +583,38 @@ int BootstrapRequest<I>::select_target_group_membership() {
 }
 
 template <typename I>
+int BootstrapRequest<I>::retain_pending_detaches() {
+  m_owned_remote_images = m_target_remote_images;
+  m_local_group_ctx->pending_detach_images.clear();
+  auto state_builder = *m_state_builder;
+  if (state_builder->is_local_primary()) {
+    return 0;
+  }
+  for (const auto& [global_image_id, local] : state_builder->local_images) {
+    if (m_target_remote_images.contains(global_image_id)) {
+      continue;
+    }
+    std::string remote_image_id;
+    int r = librbd::cls_client::mirror_image_get_image_id(
+      &m_remote_io_ctx, global_image_id, &remote_image_id);
+    if (r < 0 && r != -ENOENT) {
+      derr << "failed to find remote image for pending detach "
+           << global_image_id << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+    if (r == 0) {
+      m_owned_remote_images.emplace(global_image_id,
+        std::make_pair(m_remote_io_ctx.get_id(), remote_image_id));
+    }
+    // The primary may already have disabled the detached image. Retain its
+    // local membership for cleanup even when no remote image can be replayed.
+    m_local_group_ctx->pending_detach_images.emplace(global_image_id,
+      std::make_pair(local.second, remote_image_id));
+  }
+  return 0;
+}
+
+template <typename I>
 void BootstrapRequest<I>::reconcile_local_group_members() {
   auto state_builder = *m_state_builder;
   dout(10) << "local images=" << state_builder->local_images
@@ -625,10 +639,11 @@ void BootstrapRequest<I>::reconcile_local_group_members() {
     state_builder->local_images_without_mirror_metadata.begin(),
     state_builder->local_images_without_mirror_metadata.end());
 
-  // Remove local members that are no longer present remotely.
+  // Keep excluded local members until their saved group snapshot references are gone.
   for (const auto &[global_image_id, local] : state_builder->local_images) {
 
-    if (m_target_remote_images.count(global_image_id) == 0) {
+    if (!m_owned_remote_images.contains(global_image_id) &&
+        !m_local_group_ctx->pending_detach_images.contains(global_image_id)) {
 
       cls::rbd::GroupImageSpec spec;
       spec.pool_id = local.first;
@@ -717,9 +732,8 @@ void BootstrapRequest<I>::remove_next_group_member() {
   auto ctx = create_context_callback<BootstrapRequest<I>,
     &BootstrapRequest<I>::handle_remove_group_member>(this);
 
-  auto req = librbd::group::RemoveImageRequest<I>::create(m_local_io_ctx,
-    (*m_state_builder)->local_group_id, m_local_io_ctx, spec.image_id, ctx);
-
+  auto req = new DetachImageRequest<I>(
+    m_local_io_ctx, (*m_state_builder)->local_group_id, spec.image_id, ctx);
   req->send();
 }
 
@@ -770,7 +784,17 @@ template <typename I>
 void BootstrapRequest<I>::handle_add_group_member(int r) {
   dout(10) << "r=" << r << dendl;
 
-  if (r < 0) {
+  if (r == -EEXIST) {
+    // EEXIST means the image still belongs to another group. This is expected
+    // on the secondary while the old group prunes snapshots before releasing
+    // the image. It does not mean the groups have conflicting snapshot histories,
+    // so reporting split-brain would be misleading. A user's group image-add
+    // request still returns EEXIST when the image belongs to another group.
+    // During secondary group bootstrap, convert it to EINPROGRESS to report
+    // the membership wait and retry after the old group releases the image.
+    finish(-EINPROGRESS);
+    return;
+  } else if (r < 0) {
     derr << "failed adding missing group member: " << cpp_strerror(r) << dendl;
     // An image operation failure must not be reported as group removal.
     finish(r == -ENOENT ? -EAGAIN : r);
@@ -807,10 +831,8 @@ void BootstrapRequest<I>::complete_reconcile() {
       m_on_finish->complete(r);
     });
     std::vector<std::pair<std::string, std::string>> attached_images;
-    std::vector<std::pair<std::string, std::string>> detached_images;
     if (r == 0) {
-      r = update_local_mirror_images(group_images, &attached_images,
-                                    &detached_images);
+      r = update_local_mirror_images(group_images, &attached_images);
       if (r == -ENOENT) {
         // Missing image metadata needs a retry, not group removal.
         r = -EAGAIN;
@@ -824,13 +846,6 @@ void BootstrapRequest<I>::complete_reconcile() {
     }
 
     auto gather = new C_Gather(g_ceph_context, on_finish);
-    for (const auto& [image_id, global_image_id] : detached_images) {
-      librbd::MirroringWatcher<I>::notify_group_membership_updated(
-        m_local_io_ctx, image_id, global_image_id,
-        (*m_state_builder)->local_group_id, m_global_group_id,
-        group_images.size(), librbd::mirroring_watcher::GROUP_MEMBERSHIP_DETACH,
-        gather->new_sub());
-    }
     for (const auto& [image_id, global_image_id] : attached_images) {
       librbd::MirroringWatcher<I>::notify_group_membership_updated(
         m_local_io_ctx, image_id, global_image_id,
@@ -846,8 +861,7 @@ void BootstrapRequest<I>::complete_reconcile() {
 template <typename I>
 int BootstrapRequest<I>::update_local_mirror_images(
     const std::set<std::string>& group_images,
-    std::vector<std::pair<std::string, std::string>>* attached_images,
-    std::vector<std::pair<std::string, std::string>>* detached_images) {
+    std::vector<std::pair<std::string, std::string>>* attached_images) {
   dout(10) << "target members=" << group_images << dendl;
   // A complete snapshot means its membership notifications succeeded. Keep
   // this saved membership separate from live links changed by a failed attempt.
@@ -869,20 +883,6 @@ int BootstrapRequest<I>::update_local_mirror_images(
     if (mirror_image.state != cls::rbd::MIRROR_IMAGE_STATE_ENABLED) {
       return -EAGAIN;
     }
-    if (group_images.contains(mirror_image.global_image_id)) {
-      continue;
-    }
-    // The old mirror references remain on the primary until this detach
-    // snapshot completes, so another group cannot attach this image yet.
-    if (mirror_image.type != cls::rbd::MIRROR_IMAGE_TYPE_STANDALONE) {
-      mirror_image.type = cls::rbd::MIRROR_IMAGE_TYPE_STANDALONE;
-      r = librbd::cls_client::mirror_image_set(
-        &m_local_io_ctx, spec.image_id, mirror_image);
-      if (r < 0) {
-        return r;
-      }
-    }
-    detached_images->emplace_back(spec.image_id, mirror_image.global_image_id);
   }
 
   for (const auto& global_image_id : group_images) {
@@ -957,14 +957,9 @@ int BootstrapRequest<I>::update_local_mirror_images(
           return r;
         }
       }
-    }
 
-    // Retry unfinished additions even if their type is already GROUP. Also
-    // reclaim a saved member already detached on the primary: its DETACH can
-    // start a standalone replayer while this snapshot still needs the image.
-    // Request ATTACH so ImageMap releases that standalone owner.
-    if (!previous_image ||
-        !(*m_state_builder)->remote_images.contains(global_image_id)) {
+      // Retry unfinished additions. Existing local GROUP ownership is
+      // preserved by ImageMap even when the remote image is standalone.
       attached_images->emplace_back(local_image_id, global_image_id);
     }
   }
@@ -986,7 +981,8 @@ int BootstrapRequest<I>::create_replayers() {
 
   auto state_builder = *m_state_builder;
 
-  const auto& owned_remote_images = m_target_remote_images;
+  const auto& owned_remote_images = m_owned_remote_images.empty() ?
+    m_target_remote_images : m_owned_remote_images;
 
   std::set<std::string> desired_global_image_ids;
   if (state_builder->is_local_primary()) {
@@ -999,7 +995,7 @@ int BootstrapRequest<I>::create_replayers() {
     }
   }
 
-  // Remove replayers that are outside the selected membership.
+  // Remove replayers outside both the selected membership and pending cleanup.
   for (auto it = m_image_replayers->begin(); it != m_image_replayers->end();) {
 
     auto image_replayer = it->second;
@@ -1098,8 +1094,8 @@ int BootstrapRequest<I>::create_replayers() {
                                 remote_pool_meta, m_remote_status_updater});
     }
   } else if (!state_builder->remote_group_id.empty()) {
-    // Keep all saved members under group ownership until their detach
-    // snapshot is selected, even if the primary has already detached them.
+    // Keep owners for both selected members and detached images whose older
+    // local group snapshots still require cleanup.
     for (auto &[global_image_id, p] : owned_remote_images) {
       auto &remote_pool_id = p.first;
       bool is_image_replayer_exists = std::any_of(

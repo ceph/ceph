@@ -28,6 +28,7 @@ set(rbd_mirror_internal
   Types.cc
   group_replayer/BootstrapRequest.cc
   group_replayer/CreateLocalGroupRequest.cc
+  group_replayer/DetachImageRequest.cc
   group_replayer/GroupMirrorStateUpdateRequest.cc
   group_replayer/GroupStateBuilder.cc
   group_replayer/PrepareLocalGroupRequest.cc

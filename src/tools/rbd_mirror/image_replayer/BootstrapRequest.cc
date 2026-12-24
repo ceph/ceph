@@ -150,6 +150,50 @@ void BootstrapRequest<I>::handle_prepare_local_image(int r) {
     m_local_image_name = m_prepare_local_image_name;
   }
 
+  if (m_local_group_ctx == nullptr && *m_state_builder != nullptr &&
+      !(*m_state_builder)->local_image_id.empty()) {
+    // Watcher discovery order can differ after a restart. Do not start a
+    // standalone worker for an image whose saved local type is still GROUP.
+    m_threads->work_queue->queue(new LambdaContext([this](int) {
+      cls::rbd::MirrorImage mirror_image;
+      int r = librbd::cls_client::mirror_image_get(
+        &m_local_io_ctx, (*m_state_builder)->local_image_id, &mirror_image);
+      if (r < 0) {
+        finish(r == -ENOENT ? -EAGAIN : r);
+        return;
+      }
+      if (mirror_image.type == cls::rbd::MIRROR_IMAGE_TYPE_GROUP) {
+        finish(-EAGAIN);
+        return;
+      }
+      cls::rbd::GroupSpec group_spec;
+      r = librbd::cls_client::image_group_get(&m_local_io_ctx,
+        librbd::util::header_name((*m_state_builder)->local_image_id),
+        &group_spec);
+      if (r < 0) {
+        finish(r == -ENOENT ? -EAGAIN : r);
+        return;
+      }
+      if (group_spec.is_valid()) {
+        librados::IoCtx group_io_ctx;
+        r = librbd::util::create_ioctx(m_local_io_ctx, "group pool",
+                                      group_spec.pool_id, {}, &group_io_ctx);
+        if (r < 0) {
+          finish(r == -ENOENT ? -EAGAIN : r);
+          return;
+        }
+        cls::rbd::MirrorGroup mirror_group;
+        r = librbd::cls_client::mirror_group_get(
+          &group_io_ctx, group_spec.group_id, &mirror_group);
+        if (r != -ENOENT && r != -EOPNOTSUPP) {
+          finish(r < 0 ? r : -EAGAIN);
+          return;
+        }
+      }
+      prepare_remote_image();
+    }), 0);
+    return;
+  }
   prepare_remote_image();
 }
 

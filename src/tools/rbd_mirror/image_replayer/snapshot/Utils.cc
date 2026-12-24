@@ -4,7 +4,8 @@
 #include "Utils.h"
 #include "common/debug.h"
 #include "common/errno.h"
-#include "cls/rbd/cls_rbd_types.h"
+#include "cls/rbd/cls_rbd_client.h"
+#include "librbd/Utils.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rbd_mirror
@@ -56,6 +57,92 @@ uint64_t compute_remote_snap_id(
   }
 
   return CEPH_NOSNAP;
+}
+
+int check_local_detach_snap(
+    librados::IoCtx& local_io_ctx, const std::string& local_image_id,
+    const std::string& remote_mirror_uuid, uint64_t standalone_snap_id,
+    bool* complete) {
+  *complete = false;
+  ::SnapContext snapc;
+  const auto local_header = librbd::util::header_name(local_image_id);
+  int r = librbd::cls_client::get_snapcontext(&local_io_ctx, local_header,
+                                             &snapc);
+  if (r < 0) {
+    return r;
+  }
+  for (auto snap_id : snapc.snaps) {
+    cls::rbd::SnapshotInfo info;
+    r = librbd::cls_client::snapshot_get(&local_io_ctx, local_header,
+                                        snap_id, &info);
+    if (r == -ENOENT) {
+      continue;
+    }
+    if (r < 0) {
+      return r;
+    }
+    const auto* ns = std::get_if<cls::rbd::MirrorSnapshotNamespace>(
+      &info.snapshot_namespace);
+    if (ns != nullptr && ns->is_non_primary() && ns->complete &&
+        !ns->group_spec.is_valid() &&
+        ns->primary_mirror_uuid == remote_mirror_uuid &&
+        ns->primary_snap_id == standalone_snap_id) {
+      *complete = true;
+      break;
+    }
+  }
+  return 0;
+}
+
+int find_remote_detach_snap(
+    librados::IoCtx& remote_io_ctx, const std::string& remote_image_id,
+    const std::string& remote_group_id, const std::string& remote_group_snap_id,
+    const std::string& remote_peer_uuid,
+    uint64_t* standalone_snap_id) {
+  *standalone_snap_id = CEPH_NOSNAP;
+  if (remote_image_id.empty()) {
+    return -ENOENT;
+  }
+
+  const auto remote_header = librbd::util::header_name(remote_image_id);
+  ::SnapContext snapc;
+  int r = librbd::cls_client::get_snapcontext(&remote_io_ctx, remote_header,
+                                             &snapc);
+  if (r < 0) {
+    return r;
+  }
+  bool have_group_snap = false;
+  for (auto it = snapc.snaps.rbegin(); it != snapc.snaps.rend(); ++it) {
+    cls::rbd::SnapshotInfo info;
+    r = librbd::cls_client::snapshot_get(&remote_io_ctx, remote_header,
+                                        *it, &info);
+    if (r == -ENOENT) {
+      continue;
+    }
+    if (r < 0) {
+      return r;
+    }
+    const auto* ns = std::get_if<cls::rbd::MirrorSnapshotNamespace>(
+      &info.snapshot_namespace);
+    if (ns == nullptr) {
+      continue;
+    }
+    // A queued reattach can leave newer group snapshots on the primary.
+    // Find the standalone snapshot after this replay cycle's group snapshot.
+    if (ns->group_spec.is_valid()) {
+      have_group_snap = ns->is_primary() &&
+                        ns->group_spec.group_id == remote_group_id &&
+                        ns->group_snap_id == remote_group_snap_id;
+      *standalone_snap_id = CEPH_NOSNAP;
+    } else if (have_group_snap && *standalone_snap_id == CEPH_NOSNAP &&
+               ns->is_primary() && ns->complete &&
+               !ns->group_spec.is_valid() &&
+               ns->mirror_peer_uuids.contains(remote_peer_uuid)) {
+      *standalone_snap_id = *it;
+      break;
+    }
+  }
+  return *standalone_snap_id == CEPH_NOSNAP ? -ENOENT : 0;
 }
 
 } // namespace util

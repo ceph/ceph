@@ -138,6 +138,17 @@ options:
   - rbd-mirror
   min: 0
   max: 11
+- name: rbd_mirror_test_pause_group_snapshot_prune_image_id
+  type: str
+  level: dev
+  desc: Pause group snapshot pruning for a local image ID in tests
+  long_desc: Set to the local image ID on the secondary to keep its image
+    snapshots while the group replayer prunes an older group mirror snapshot.
+    Set to an empty string to resume pruning. An empty value is the default.
+  services:
+  - rbd-mirror
+  flags:
+  - runtime
 - name: rbd_mirror_memory_autotune
   type: bool
   level: dev

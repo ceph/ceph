@@ -178,6 +178,7 @@ private:
     void handle_notification() {
       group_replayer->handle_replayer_notification();
     }
+
   };
 
   typedef boost::optional<State> OptionalState;
@@ -261,6 +262,8 @@ private:
   }
 
   void on_stop_replay(int r = 0, const std::string &desc = "");
+  void retire_image_replayer(const std::string& global_image_id,
+                             Context* on_finish);
   void bootstrap_group();
   void handle_bootstrap_group(int r);
 

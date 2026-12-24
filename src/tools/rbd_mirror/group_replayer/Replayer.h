@@ -464,6 +464,7 @@ private:
   bool m_check_creating_snaps = true; // check and identify creating snaps just after restart
   bool m_resync_requested = false;
   bool m_refresh_snaps = false;
+  bool m_finishing_detach = false;
 
   std::vector<cls::rbd::GroupImageStatus> m_local_group_images;
   cls::rbd::GroupSnapshot *m_pending_remote_mirror_snap = nullptr;
@@ -588,6 +589,10 @@ private:
       const std::vector<cls::rbd::GroupImageStatus>& local_images,
       const std::vector<cls::rbd::GroupSnapshot>& prune_creating_snaps);
 
+  int prepare_pending_detach_sync_points(
+    std::unique_lock<ceph::mutex>* locker);
+  bool detach_pending_images(
+    std::unique_lock<ceph::mutex>* locker);
   void prune_user_group_snapshots(std::unique_lock<ceph::mutex>* locker);
   void prune_mirror_group_snapshot(std::unique_lock<ceph::mutex>* locker,
                                    const cls::rbd::GroupSnapshot* snap);
