@@ -822,16 +822,6 @@ class RgwClient(RestClient):
             raise DashboardException(msg=str(e), component='rgw')
         return result
 
-    @staticmethod
-    def _handle_rules(pairs):
-        result = defaultdict(list)
-        for key, value in pairs:
-            if key == 'Rule':
-                result['Rules'].append(value)
-            else:
-                result[key] = value
-        return result
-
     @RestClient.api_get('/{bucket_name}?lifecycle')
     def get_lifecycle(self, bucket_name, request=None):
         # pylint: disable=unused-argument
