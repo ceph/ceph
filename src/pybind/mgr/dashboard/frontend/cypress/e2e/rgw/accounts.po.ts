@@ -98,7 +98,7 @@ export class AccountsPageHelper extends PageHelper {
     this.navigateTo();
   }
 
-  @PageHelper.restrictTo(pages.create.url)
+  @PageHelper.restrictTo(pages.index.url)
   edit(account: {
     name: string;
     tenant: string;

@@ -9,17 +9,10 @@ declare global {
     }
   }
 }
-// Disabling tslint rule since cypress-cucumber has
-// issues with absolute import paths.
-// This can be removed when
-// https://github.com/cypress-io/cypress-browserify-preprocessor/issues/53
-// is fixed.
-/* tslint:disable*/
 import { CdHelperClass } from '../../src/app/shared/classes/cd-helper.class';
 import { Permissions } from '../../src/app/shared/models/permissions';
 import { table } from 'table';
 import { LocalStorage } from '../../src/app/shared/enum/local-storage-enum';
-/* tslint:enable*/
 let auth: any;
 
 const fillAuth = () => {

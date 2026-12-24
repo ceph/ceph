@@ -90,14 +90,14 @@
     "@angular/cli": "21.2.24",
     "@angular/compiler-cli": "21.2.23",
     "@angular/language-service": "21.2.23",
+    "@badeball/cypress-cucumber-preprocessor": "28.0.1",
+    "@bahmutov/cypress-esbuild-preprocessor": "2.2.8",
     "@compodoc/compodoc": "2.0.0",
-    "@cypress/browserify-preprocessor": "3.0.2",
     "@eslint/js": "10.0.1",
     "@juggle/resize-observer": "3.4.0",
     "@types/brace-expansion": "1.1.0",
     "@types/cypress": "0.1.6",
     "@types/cypress-axe": "0.8.0",
-    "@types/cypress-cucumber-preprocessor": "4.0.1",
     "@types/jest": "30.0.0",
     "@types/js-yaml": "4.0.9",
     "@types/lodash": "4.14.161",
@@ -106,9 +106,8 @@
     "@types/validator": "13.15.10",
     "angular-eslint": "21.4.0",
     "axe-core": "4.4.3",
-    "cypress": "14.5.4",
-    "cypress-axe": "1.6.0",
-    "cypress-cucumber-preprocessor": "4.3.1",
+    "cypress": "15.21.2",
+    "cypress-axe": "1.7.0",
     "cypress-iframe": "1.0.1",
     "cypress-multi-reporters": "1.5.0",
     "eslint": "10.11.0",
@@ -139,7 +138,7 @@
     "validator": "13.15.23"
   },
   "cypress-cucumber-preprocessor": {
-    "stepDefinitions": "cypress/e2e/common"
+    "stepDefinitions": "cypress/e2e/common/**/*.{js,ts}"
   },
   "allowScripts": {
     "cypress": true,
@@ -161,7 +160,6 @@
     "@carbon/utils-position": false,
     "carbon-components-angular": false,
     "core-js": false,
-    "cucumber-expressions": false,
     "es5-ext": false,
     "unrs-resolver@1.12.2": true
   }
