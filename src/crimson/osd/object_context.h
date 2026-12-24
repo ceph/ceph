@@ -296,6 +296,7 @@ public:
 using ObjectContextRef = ObjectContext::Ref;
 
 class ObjectContextRegistry : public md_config_obs_t  {
+  crimson::common::ConfigProxy &conf;
   ObjectContext::lru_t obc_lru;
 
 public:

@@ -19,6 +19,7 @@ namespace {
 namespace crimson::osd {
 
 ObjectContextRegistry::ObjectContextRegistry(crimson::common::ConfigProxy &conf)
+  : conf(conf)
 {
   obc_lru.set_target_size(conf.get_val<uint64_t>("crimson_osd_obc_lru_size"));
   conf.add_observer(this);
@@ -26,6 +27,8 @@ ObjectContextRegistry::ObjectContextRegistry(crimson::common::ConfigProxy &conf)
 
 ObjectContextRegistry::~ObjectContextRegistry()
 {
+  // a PG can be gone long before the OSD stops, after a merge for example
+  conf.remove_observer(this);
   // purge the cache to avoid leaks and complains from LSan
   obc_lru.set_target_size(0UL);
 }

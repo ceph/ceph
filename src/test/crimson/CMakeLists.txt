@@ -159,6 +159,17 @@ target_link_libraries(
 add_ceph_unittest(unittest-crimson-pipeline
   --memory 256M --smp 1)
 
+add_executable(unittest-crimson-object-context
+  test_object_context.cc
+  ${PROJECT_SOURCE_DIR}/src/crimson/osd/object_context.cc)
+target_link_libraries(
+  unittest-crimson-object-context
+  crimson
+  crimson-common
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-object-context
+  --memory 256M --smp 1)
+
 add_executable(unittest-crimson-coroutine
   test_crimson_coroutine.cc)
 target_link_libraries(
