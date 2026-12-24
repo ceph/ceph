@@ -30,4 +30,45 @@ describe('RgwMultisiteZoneDeletionFormComponent', () => {
   it('should create', () => {
     expect(component).toBeTruthy();
   });
+
+  describe('pool deletion prerequisites', () => {
+    beforeEach(() => {
+      component.includedPools = new Set(['zone.rgw.log', 'zone.rgw.meta']);
+      component.pools = [
+        { pool_name: 'zone.rgw.log', flags_names: 'hashpspool' },
+        { pool_name: 'zone.rgw.meta', flags_names: 'hashpspool,nodelete' },
+        { pool_name: 'other', flags_names: 'nodelete' }
+      ];
+    });
+
+    it('should list the included pools with the nodelete flag only', () => {
+      expect(component.noDeletePools).toEqual(['zone.rgw.meta']);
+    });
+
+    it('should not disable delete when the pools are not going to be deleted', () => {
+      component.monAllowPoolDelete = false;
+      component.zoneForm.get('deletePools').setValue(false);
+      expect(component.disableSubmit).toBe(false);
+    });
+
+    it('should disable delete if pools should be deleted but mon_allow_pool_delete is off', () => {
+      component.pools = [{ pool_name: 'zone.rgw.log', flags_names: 'hashpspool' }];
+      component.monAllowPoolDelete = false;
+      component.zoneForm.get('deletePools').setValue(true);
+      expect(component.disableSubmit).toBe(true);
+    });
+
+    it('should disable delete if pools should be deleted but one has the nodelete flag', () => {
+      component.monAllowPoolDelete = true;
+      component.zoneForm.get('deletePools').setValue(true);
+      expect(component.disableSubmit).toBe(true);
+    });
+
+    it('should enable delete when all prerequisites are met', () => {
+      component.pools = [{ pool_name: 'zone.rgw.log', flags_names: 'hashpspool' }];
+      component.monAllowPoolDelete = true;
+      component.zoneForm.get('deletePools').setValue(true);
+      expect(component.disableSubmit).toBe(false);
+    });
+  });
 });

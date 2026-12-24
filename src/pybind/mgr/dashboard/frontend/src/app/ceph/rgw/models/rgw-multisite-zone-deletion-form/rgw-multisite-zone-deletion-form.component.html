@@ -47,6 +47,34 @@
             }
           </div>
 
+          <legend
+            class="cds--label-description"
+            i18n
+          >
+            Prerequisite: pools can only be deleted if the
+            <strong>mon_allow_pool_delete</strong> configuration option is enabled and the pools do
+            not have the <strong>nodelete</strong> flag.
+          </legend>
+
+          @if (!monAllowPoolDelete) {
+            <cd-alert-panel
+              type="warning"
+              i18n
+            >
+              Pool deletion is disabled by the <strong>mon_allow_pool_delete</strong> configuration
+              setting. Enable it to delete the pools.
+            </cd-alert-panel>
+          }
+          @if (noDeletePools.length > 0) {
+            <cd-alert-panel
+              type="warning"
+              i18n
+            >
+              The following pools have the <strong>nodelete</strong> flag set:
+              {{ noDeletePools.join(', ') }}. Unset the flag to delete them.
+            </cd-alert-panel>
+          }
+
           <div class="form-item">
             <cds-checkbox
               id="deletePools"
@@ -73,6 +101,7 @@
   <cd-form-button-panel
     (submitActionEvent)="submit()"
     [form]="zoneForm"
+    [disabled]="disableSubmit"
     [submitText]="actionLabels.DELETE"
     [modalForm]="true"
   >
