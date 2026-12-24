@@ -15932,6 +15932,77 @@ TEST_P(NSFSFormatTest, MultipartShortFinalPart)
   EXPECT_EQ(read_all(obj), expected);
 }
 
+/* More parts than a list of their sizes fits in one xattr.
+ *
+ * The list is 8 bytes a part and GPFS stores 16 KiB, so the 2048th part made
+ * the upload fail at its completion, EINVAL.  Equal parts with a short last
+ * one, as a client uploads them:  the sizes are read back, all of them and
+ * by part number.  Sizes that differ too much to record cost the reads by
+ * part number, not the upload. */
+TEST_P(NSFSFormatTest, MultipartManyParts)
+{
+  auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
+  const int parts = 2100;
+  rgw_placement_rule placement;
+
+  for (const bool uniform : {true, false}) {
+    SCOPED_TRACE(uniform ? "equal parts" : "every part unlike the one before");
+    const std::string objname = uniform ? "many/equal.bin" : "many/unlike.bin";
+    auto upload = b->get_multipart_upload(objname, rgw::sal::no_authenticated_user, uniform_upload_id);
+    ASSERT_NE(upload.get(), nullptr);
+    Attrs attrs;
+    ASSERT_EQ(upload->init(env->dpp, null_yield, acl_owner, placement, attrs), 0);
+
+    auto size_of = [&](int num) -> size_t {
+      return uniform ? ((num == parts) ? 3 : 64) : (64 + (num % 2));
+    };
+    std::string expected;
+    std::map<int, std::string> part_etags;
+    for (int i = 1; i <= parts; ++i) {
+      std::string payload(size_of(i), static_cast<char>('a' + (i % 26)));
+      part_etags[i] = write_mp_part(upload.get(), acl_owner, &placement, i,
+				    payload);
+      expected += payload;
+    }
+    ASSERT_EQ(complete_mp(bucket.get(), upload.get(), owner, objname,
+			  part_etags), 0);
+    EXPECT_EQ(read_all(bucket_path() / objname), expected);
+
+    auto obj = bucket->get_object(rgw_obj_key(objname));
+    ASSERT_EQ(obj->load_obj_state(env->dpp, null_yield), 0);
+    ASSERT_EQ(obj->get_obj_attrs(null_yield, env->dpp), 0);
+
+    int seen = 0;
+    int marker = 0;
+    bool truncated = true;
+    while (truncated) {
+      ASSERT_EQ(obj->list_parts(env->dpp, env->cct.get(), 1000, marker, &marker,
+				&truncated,
+				[&](const rgw::sal::Object::Part& p) -> int {
+				  ++seen;
+				  EXPECT_EQ(p.part_number, seen);
+				  EXPECT_EQ(p.part_size, size_of(seen));
+				  return 0;
+				}, null_yield), 0);
+    }
+    EXPECT_EQ(seen, uniform ? parts : 0);
+
+    for (int num : {1, parts}) {
+      auto part_obj = bucket->get_object(rgw_obj_key(objname));
+      auto op = part_obj->get_read_op(rgw::sal::no_authenticated_user);
+      op->params.part_num = &num;
+      const int ret = op->prepare(null_yield, env->dpp);
+      if (uniform) {
+	EXPECT_EQ(ret, 0) << "part " << num;
+	EXPECT_EQ(part_obj->get_size(), size_of(num)) << "part " << num;
+	EXPECT_EQ(op->params.parts_count, parts);
+      } else {
+	EXPECT_EQ(ret, -ERR_NOT_IMPLEMENTED) << "part " << num;
+      }
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Formats, NSFSFormatTest,
     ::testing::Values(

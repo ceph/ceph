@@ -57,6 +57,8 @@
 #include "common/Clock.h" // for ceph_clock_now()
 #include "common/async/spawn_throttle.h"
 #include "common/dout_fmt.h"
+#include <limits>
+
 #include "common/errno.h"
 #include "common/split.h"
 #include "rgw_lc.h"
@@ -114,6 +116,9 @@ const int64_t DIRECT_IO_ALIGN = 4096;
 #define RGW_NSFS_ATTR_OBJECT_TYPE "object_type"
 #define RGW_NSFS_ATTR_MULTIPART_PART_COUNT "multipart_part_count"
 #define RGW_NSFS_ATTR_MULTIPART_PART_SIZES "multipart_part_sizes"
+/* the same sizes as runs of equal ones, where the list of them is too long
+ * for one xattr (encode_part_sizes()) */
+#define RGW_NSFS_ATTR_MULTIPART_PART_RUNS "multipart_part_runs"
 
 #define RGW_NSFS_ATTR_VERSION_ID "version_id"
 /* the file a stored checksum was computed over:  its mtime and inode, in a
@@ -121,6 +126,71 @@ const int64_t DIRECT_IO_ALIGN = 4096;
 #define RGW_NSFS_ATTR_CKSUM_STAT "cksum_stat"
 #define RGW_NSFS_ATTR_DELETE_MARKER "delete_marker"
 #define RGW_NSFS_ATTR_NON_CURRENT_TS "non_current_timestamp"
+
+/* The longest value GPFS stores in one xattr;  a longer one is EINVAL.
+ * XFS stores 64 KiB. */
+static constexpr size_t MAX_PART_SIZES_ATTR = 16384;
+
+/* Record an object's part sizes.
+ *
+ * As a list, 8 bytes a part, where that fits one xattr:  up to 2047 parts.
+ * S3 allows 10000, so a longer one is recorded as runs, {size, count}.  An
+ * upload's parts are equal but for the last, which makes two runs.
+ *
+ * Returns false where the sizes differ so much that the runs do not fit
+ * either.  Nothing is recorded then:  the object is whole without it, and
+ * only a request for one of its parts, or for the list of them, needs it. */
+static bool encode_part_sizes(rgw::sal::Attrs& attrs,
+			      const std::vector<uint64_t>& sizes)
+{
+  attrs.erase(RGW_NSFS_ATTR_MULTIPART_PART_SIZES);
+  attrs.erase(RGW_NSFS_ATTR_MULTIPART_PART_RUNS);
+
+  using ceph::encode;
+  bufferlist bl;
+  encode(sizes, bl);
+  if (bl.length() <= MAX_PART_SIZES_ATTR) {
+    attrs[RGW_NSFS_ATTR_MULTIPART_PART_SIZES] = std::move(bl);
+    return true;
+  }
+
+  std::vector<std::pair<uint64_t, uint32_t>> runs;
+  for (const uint64_t size : sizes) {
+    if (runs.empty() || (runs.back().first != size)) {
+      runs.emplace_back(size, 0);
+    }
+    ++runs.back().second;
+  }
+  bl.clear();
+  encode(runs, bl);
+  if (bl.length() > MAX_PART_SIZES_ATTR) {
+    return false;
+  }
+  attrs[RGW_NSFS_ATTR_MULTIPART_PART_RUNS] = std::move(bl);
+  return true;
+}
+
+/* The part sizes encode_part_sizes() recorded, in either form. */
+static bool decode_part_sizes(rgw::sal::Attrs& attrs,
+			      std::vector<uint64_t>& sizes)
+{
+  if (decode_raw_attr(attrs, RGW_NSFS_ATTR_MULTIPART_PART_SIZES, sizes)) {
+    return true;
+  }
+  std::vector<std::pair<uint64_t, uint32_t>> runs;
+  if (!decode_raw_attr(attrs, RGW_NSFS_ATTR_MULTIPART_PART_RUNS, runs)) {
+    return false;
+  }
+  sizes.clear();
+  for (const auto& [size, count] : runs) {
+    /* the count of parts is 16 bits;  more is not something we wrote */
+    if (count > std::numeric_limits<uint16_t>::max() - sizes.size()) {
+      return false;
+    }
+    sizes.insert(sizes.end(), count, size);
+  }
+  return true;
+}
 
 static const std::string HIDDEN_VERSIONS_PATH{nsfs::VERSIONS_DIR};
 static const std::string HIDDEN_SHADOW_PATH{nsfs::SHADOW_DIR};
@@ -14529,7 +14599,7 @@ int NSFSObject::list_parts(const DoutPrefixProvider* dpp, CephContext* cct,
   *truncated = false;
 
   std::vector<uint64_t> part_sizes;
-  if (!decode_raw_attr(state.attrset, RGW_NSFS_ATTR_MULTIPART_PART_SIZES, part_sizes)) {
+  if (!decode_part_sizes(state.attrset, part_sizes)) {
     return 0;
   }
 
@@ -16991,7 +17061,11 @@ int NSFSObject::NSFSReadOp::prepare(optional_yield y, const DoutPrefixProvider* 
   if (params.part_num) {
     int pn = *params.part_num;
     std::vector<uint64_t> part_sizes;
-    if (!decode_raw_attr(source->get_attrs(), RGW_NSFS_ATTR_MULTIPART_PART_SIZES, part_sizes)) {
+    if (!decode_part_sizes(source->get_attrs(), part_sizes)) {
+      if (params.parts_count && (*params.parts_count > 1)) {
+        /* parts whose sizes could not be recorded */
+        return -ERR_NOT_IMPLEMENTED;
+      }
       if (pn == 1) {
         params.parts_count = 1;
       } else {
@@ -19087,7 +19161,11 @@ int NSFSMultipartUpload::complete(const DoutPrefixProvider *dpp,
 
     uint16_t pc = total_parts;
     encode_attr(attrs, RGW_NSFS_ATTR_MULTIPART_PART_COUNT, pc);
-    encode_attr(attrs, RGW_NSFS_ATTR_MULTIPART_PART_SIZES, part_sizes);
+    if (!encode_part_sizes(attrs, part_sizes)) {
+      ldpp_dout_fmt(dpp, 1, "NOTICE: {}: the sizes of its {} parts differ too "
+			    "much to record;  the object cannot be read by part "
+			    "number", target_obj->get_name(), total_parts);
+    }
   }
 
   NSFSBucket* pb = static_cast<NSFSBucket*>(bucket);
