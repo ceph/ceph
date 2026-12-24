@@ -175,20 +175,28 @@ public:
    * and has to begin with what the client has sent: a sparse read sets the
    * length in its op to the number of bytes without the holes, and many ops
    * append their output to outdata.
+   *
+   * @param keep  called with the index of an op: does it have its result
+   *              already, from an asynchronous read for example?
    */
-  void begin_execution() {
+  template <typename Keep>
+  void begin_execution(Keep &&keep) {
     if (received_ops.empty()) {
       for (const auto &osd_op : ops) {
 	received_ops.push_back(osd_op.op);
       }
     }
     ceph_assert(received_ops.size() == ops.size());
-    auto received = received_ops.begin();
-    for (auto &osd_op : ops) {
-      osd_op.op = *received++;
-      osd_op.outdata.clear();
-      osd_op.rval = 0;
+    for (size_t i = 0; i < ops.size(); ++i) {
+      if (!keep(i)) {
+	ops[i].op = received_ops[i];
+	ops[i].outdata.clear();
+	ops[i].rval = 0;
+      }
     }
+  }
+  void begin_execution() {
+    begin_execution([](size_t) { return false; });
   }
 
   /**

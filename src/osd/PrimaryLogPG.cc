@@ -4720,6 +4720,7 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
   // before we finally apply the resulting transaction.
   if (!ops_done) {
     ctx->op_t.reset(new PGTransaction);
+    ctx->begin_execution(*static_cast<MOSDOp*>(op->get_nonconst_req()));
   }
 
   if (ops_done) {
@@ -6692,6 +6693,17 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   return 0;
 }
 
+int PrimaryLogPG::finish_async_read(
+  OpContext *ctx, const OSDOp& osd_op, OpFinisher& finisher)
+{
+  const int result = finisher.execute();
+  if (result >= 0) {
+    ctx->delta_stats.num_rd_kb += shift_round_up(osd_op.op.extent.length, 10);
+    ctx->delta_stats.num_rd++;
+  }
+  return result;
+}
+
 int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 {
   int result = 0;
@@ -6706,13 +6718,19 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
   dout(10) << "do_osd_op " << soid << " " << ops << dendl;
 
-  ctx->current_osd_subop_num = 0;
-  for (auto p = ops.begin(); p != ops.end(); ++p, ctx->current_osd_subop_num++, ctx->processed_subop_count++) {
+  // A class method, for example, comes back here with ops of its own. The
+  // finishers are for the ops of the request, and only those have a number.
+  const bool nested = &ops != ctx->ops;
+  if (!nested) {
+    ctx->current_osd_subop_num = 0;
+  }
+  for (auto p = ops.begin(); p != ops.end();
+       ++p, ctx->current_osd_subop_num += !nested, ctx->processed_subop_count++) {
     OSDOp& osd_op = *p;
     ceph_osd_op& op = osd_op.op;
 
     OpFinisher* op_finisher = nullptr;
-    {
+    if (!nested) {
       auto op_finisher_it = ctx->op_finishers.find(ctx->current_osd_subop_num);
       if (op_finisher_it != ctx->op_finishers.end()) {
         op_finisher = op_finisher_it->second.get();
@@ -6826,7 +6844,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	}
 	result = do_read(ctx, osd_op);
       } else {
-	result = op_finisher->execute();
+	result = finish_async_read(ctx, osd_op, *op_finisher);
       }
       break;
 
@@ -6880,7 +6898,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       if (op_finisher == nullptr) {
 	result = do_sparse_read(ctx, osd_op);
       } else {
-	result = op_finisher->execute();
+	result = finish_async_read(ctx, osd_op, *op_finisher);
       }
       break;
 
@@ -6937,7 +6955,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
 	dout(10) << "method called response length=" << outdata.length() << dendl;
 	op.extent.length = outdata.length();
-	osd_op.outdata.claim_append(outdata);
+	// replaces that of the first call if the method has gathered data
+	osd_op.outdata = std::move(outdata);
 	dout(30) << "out dump: ";
 	osd_op.outdata.hexdump(*_dout);
 	*_dout << dendl;
@@ -9769,11 +9788,15 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
     }
     return result;
   }
+  if (!ctx->pending_async_reads.empty()) {
+    // The ops are executed again when the reads are done. Nothing of what they
+    // have prepared now is used, so don't add a clone or a log entry for it.
+    return result;
+  }
 
   // read-op?  write-op noop? done?
   if (ctx->op_t->empty() && !ctx->modify) {
-    if (ctx->pending_async_reads.empty())
-      unstable_stats.add(ctx->delta_stats);
+    unstable_stats.add(ctx->delta_stats);
     if (ctx->op->may_write() &&
 	get_osdmap()->require_osd_release >= ceph_release_t::kraken) {
       ctx->update_log_only = true;

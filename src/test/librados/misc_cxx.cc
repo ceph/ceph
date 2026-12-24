@@ -16,6 +16,7 @@
 #include "include/rados/librados.hpp"
 #include "include/scope_guard.h"
 #include "include/stringify.h"
+#include "librados/ObjectOperationImpl.h"
 #include "common/Checksummer.h"
 #include "common/config_proxy.h" // for class ConfigProxy
 #include "mds/mdstypes.h"
@@ -23,6 +24,7 @@
 #include "test/librados/testcase_cxx.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/test_pool_types.h"
+#include "cls/hello/cls_hello_ops.h"
 #include "cls/version/cls_version_ops.h"
 #include "cls/rbd/cls_rbd_types.h"
 #include "erasure-code/consistency/RadosCommands.h"
@@ -1140,6 +1142,59 @@ static bufferlist bl_of(const std::string& s)
   bufferlist bl;
   bl.append(s);
   return bl;
+}
+
+// librados has no function to read in a write operation, but a class method
+// can do the same.
+class ReadingWriteOperation : public ObjectWriteOperation {
+public:
+  void read(uint64_t off, uint64_t len, bufferlist* data, int* rval) {
+    impl->o.read(off, len, data, rval, nullptr);
+  }
+  void sparse_read(uint64_t off, uint64_t len,
+                   std::map<uint64_t, uint64_t>* extents, bufferlist* data,
+                   int* rval) {
+    impl->o.sparse_read(off, len, extents, data, rval);
+  }
+};
+
+// EC pools read asynchronously, and the classic OSD executes the request again
+// when the read is done. It must still change and log the object only once.
+TEST_P(LibRadosMiscECPP, ReadAndChange) {
+  const std::string oid = "read_and_change";
+  // small, as a write request returns little data
+  const std::string data(32, 'a');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  for (bool read_first : {true, false}) {
+    SCOPED_TRACE(read_first);
+    bufferlist in, out, read_bl, attr;
+    int exec_rval = 0, read_rval = -1;
+    ReadingWriteOperation op;
+    if (read_first) {
+      op.read(0, data.length(), &read_bl, &read_rval);
+    }
+    op.exec(cls::hello::method::write_return_data, in, &out, &exec_rval);
+    if (!read_first) {
+      op.read(0, data.length(), &read_bl, &read_rval);
+    }
+    ASSERT_LE(0, ioctx.operate(oid, &op, librados::OPERATION_RETURNVEC));
+    EXPECT_EQ(42, exec_rval);
+    EXPECT_EQ("you might see this", out.to_str());
+    EXPECT_EQ(0, read_rval);
+    EXPECT_EQ(data, read_bl.to_str());
+    ASSERT_EQ(3, ioctx.getxattr(oid, "foo", attr));
+    EXPECT_EQ("bar", attr.to_str());
+    ASSERT_EQ(0, ioctx.rmxattr(oid, "foo"));
+  }
+
+  ReadingWriteOperation op;
+  bufferlist read_bl;
+  int read_rval = 0;
+  op.read(0, data.length(), &read_bl, &read_rval);
+  op.write_full(bl_of("new"));
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  EXPECT_TRUE(object_has_data(ioctx, oid, "new"));
 }
 
 // An omap header read must return the header after all the earlier

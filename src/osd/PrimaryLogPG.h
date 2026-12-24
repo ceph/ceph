@@ -848,6 +848,17 @@ public:
       num_write(0),
       inflightreads(0),
       lock_type(RWState::RWNONE) {}
+    /// Begin with nothing before the ops are executed, for the first time or
+    /// again. What an op has got from a read or a copy that is done stays.
+    template <typename Message>
+    void begin_execution(Message &m) {
+      m.begin_execution([this](size_t i) { return op_finishers.contains(i); });
+      delta_stats = {};
+      watch_connects.clear();
+      watch_disconnects.clear();
+      notifies.clear();
+      notify_acks.clear();
+    }
     void reset_obs(ObjectContextRef obc) {
       new_obs = ObjectState(obc->obs.oi, obc->obs.exists);
       if (obc->ssc) {
@@ -979,8 +990,7 @@ protected:
    * @see ECCommon::RMWPipeline
    *
    * The op then goes on in execute_ctx() and prepare_transaction() after its
-   * ops, which are not executed again: they have added to delta_stats, to
-   * the output and to other things that nothing resets.
+   * ops, with what they have prepared. They are not executed again.
    *
    * @param ops_result [in] what do_osd_ops() returned
    * @return true if the op waits for the check
@@ -1622,6 +1632,8 @@ protected:
 
   int do_read(OpContext *ctx, OSDOp& osd_op);
   int do_sparse_read(OpContext *ctx, OSDOp& osd_op);
+  int finish_async_read(
+    OpContext *ctx, const OSDOp& osd_op, OpFinisher& finisher);
   int do_writesame(OpContext *ctx, OSDOp& osd_op);
 
   bool pgls_filter(const PGLSFilter& filter, const hobject_t& sobj);
