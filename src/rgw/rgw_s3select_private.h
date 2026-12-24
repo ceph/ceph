@@ -233,6 +233,7 @@ private:
   //a request for range may satisfy by several calls to send_response_date;
   size_t m_request_range;
   std::string requested_buffer;
+  bool m_range_request_short = false;
   std::string range_req_str;
   std::function<int(std::string&)> fp_result_header_format;
   std::function<int(std::string&)> fp_s3select_result_format;
@@ -244,6 +245,7 @@ private:
   const char* s3select_processTime_error = "ProcessingTimeError";
   const char* s3select_syntax_error = "UnsupportedSyntax";
   const char* s3select_json_error = "InvalidJsonType";
+  const char* s3select_range_error = "the Parquet metadata refers to data past the end of the object";
 
 public:
   unsigned int chunk_number;
