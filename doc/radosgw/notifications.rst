@@ -627,6 +627,11 @@ The response has the following format:
 - If the endpoint URL contains user/password information in any part of the
   topic, the request must be made over HTTPS. The "topic list" request will
   otherwise be rejected.
+- A user of an account lists every topic of the account with
+  ``sns:ListTopics``, but sees the attributes of a topic only if it is allowed
+  to perform ``sns:GetTopicAttributes`` on the topic: any other topic is
+  listed by its ``TopicArn`` alone. Other users list only the topics on which
+  they are allowed to perform ``sns:GetTopicAttributes``.
 
 Set Topic Attributes
 ````````````````````
