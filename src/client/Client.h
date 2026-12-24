@@ -1226,6 +1226,7 @@ protected:
 
   void dump_mds_requests(Formatter *f);
   void dump_mds_sessions(Formatter *f, bool cap_dump=false);
+  int asok_getattr(const std::string& path, int mask, Formatter *f);
 
   // path traversal for testing, looking at walk_dentry_result (dn is not
   // returned)
