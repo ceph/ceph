@@ -343,6 +343,7 @@ int main(int argc, const char **argv)
   rados_conf_parse_env(cl, NULL);
   rados_connect(cl);
   rados_pool_delete(cl, pool.c_str());
+  rados_shutdown(cl);
 
   printf("******* SUCCESS **********\n");
   return EXIT_SUCCESS;
