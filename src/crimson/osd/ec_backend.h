@@ -41,7 +41,10 @@ public:
   seastar::future<> stop() final {
     return seastar::now();
   }
-  void on_actingset_changed(bool same_primary) final {}
+  void on_actingset_changed(bool same_primary) final {
+    // peering may drop journaled log entries
+    ec_omap_journal.clear_all();
+  }
 
   write_iertr::future<> handle_rep_write_op(
     Ref<MOSDECSubOpWrite>,
