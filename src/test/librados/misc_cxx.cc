@@ -1258,13 +1258,24 @@ TEST_P(LibRadosMiscPP, NoVer) {
   ASSERT_EQ(0, ioctx.operate("foo", &write));
   uint64_t version = ioctx.get_last_version();
 
+  // A write's version follows the PG's, so any other update in the PG
+  // (here a write with foo's locator, elsewhere a snap trim) can move it
+  // on by more than one.
+  ioctx.locator_set_key("foo");
+  bufferlist neighbour_bl;
+  neighbour_bl.append("neighbour");
+  ASSERT_EQ(0, ioctx.write_full("foo_neighbour", neighbour_bl));
+  ioctx.locator_set_key("");
+
   ioctx.set_no_version_on_read(true);
   bl.append("moreceph");
   write2.write_full(bl);
   ASSERT_EQ(0, ioctx.operate("foo", &write2));
 
   // Write versioning should still work.
-  ASSERT_EQ(++version, ioctx.get_last_version());
+  ASSERT_LT(version, ioctx.get_last_version());
+  ASSERT_NE(std::numeric_limits<version_t>::max(), ioctx.get_last_version());
+  version = ioctx.get_last_version();
 
   // Asserting the version should still work.
   read.assert_version(version);
