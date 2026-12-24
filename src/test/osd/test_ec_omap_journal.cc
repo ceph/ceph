@@ -1418,7 +1418,7 @@ TEST(ecbackend_remove_keys_in_ranges, removes_contiguous_block)
     {"k02", "k05"},  // -> erases k02, k03, k04
   };
 
-  ECBackend::remove_keys_in_ranges(removed, &out);
+  ec_omap::remove_keys_in_ranges(removed, &out);
 
   std::vector<std::string> remaining;
   for (const auto &[k, v] : out) {
