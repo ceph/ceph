@@ -1168,6 +1168,45 @@ TEST_P(object_data_handler_test_t, replace_data_extent_cloned_mapping) {
   });
 }
 
+// Verify uninitialized OBJECT_DATA_BLOCK allocations are fully initialized across
+// large aligned writes, unaligned partial writes, zeroing, cloning, and replay.
+TEST_P(object_data_handler_test_t, uninitialized_data_extents_full_coverage) {
+  run_async([this] {
+    {
+      auto t = create_mutate_transaction();
+      write(*t, 0, 128 << 10, 'a');
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      // Unaligned head, middle, and tail overwrites + partial zeroing
+      write(*t, 123, 3000, 'b');
+      write(*t, (64 << 10) - 511, 2048, 'c');
+      write(*t, (128 << 10) + 777, 5000, 'd');
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      truncate(*t, (132 << 10) + 100);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      clone(*t, 0);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      write(*t, 4096 + 500, 16384 + 300, 'e');
+      submit_transaction(std::move(t));
+    }
+    restart();
+    epm->check_usage();
+    read(0, 140 << 10);
+    read(0, 140 << 10, 0);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   object_data_handler_test,
   object_data_handler_test_t,

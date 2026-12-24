@@ -1382,7 +1382,9 @@ public:
    * alloc_new_data_extents
    *
    * Allocates a fresh extent. if delayed is true, addr will be alloc'd later.
-   * Note that epaddr can only be fed by the btree lba unittest for now
+   * Note that epaddr can only be fed by the btree lba unittest for now.
+   * For OBJECT_DATA_BLOCK, returned extent buffers are uninitialized; callers
+   * must overwrite every byte before committing or computing checksums.
    */
   template <typename T>
   std::vector<TCachedExtentRef<T>> alloc_new_data_extents(

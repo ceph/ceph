@@ -561,7 +561,14 @@ public:
           if (max_data_allocation_size) {
             len = std::min(max_data_allocation_size, len);
           }
-          auto bp = create_extent_ptr_zero(len);
+          // Callers of alloc_new_data_extents() for OBJECT_DATA_BLOCK always
+          // overwrite the entire allocated extent (ObjectDataHandler::do_write,
+          // do_zero, do_clonerange, rewrite_logical_extent, etc.), so skip the
+          // redundant memset(0). Keep TEST_BLOCK zero-initialized for unit
+          // tests that only populate sub-ranges of allocated TestBlocks.
+          auto bp = (type == extent_types_t::OBJECT_DATA_BLOCK)
+            ? create_extent_ptr_rand(len)
+            : create_extent_ptr_zero(len);
           auto start = ext.start.is_delayed()
                         ? ext.start
                         : ext.start + (ext.len - left);
