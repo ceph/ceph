@@ -1884,12 +1884,9 @@ void PG::log_operation(
   if (hset_history) {
     peering_state.update_hset(*hset_history);
   }
-  auto last = logv.rbegin();
-  if (is_primary() && last != logv.rend()) {
+  if (is_primary() && !logv.empty()) {
     DEBUGDPP("on primary, trimming projected log", *this);
-    projected_log.skip_can_rollback_to_to_head();
-    projected_log.trim(shard_services.get_cct(), last->version,
-                       nullptr, nullptr, nullptr);
+    projected_log.trim(logv.back().version);
   }
 
   if (!is_primary()) { // && !is_ec_pg()

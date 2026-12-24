@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
+
 #include "crimson/common/log.h"
 #include "crimson/common/coroutine.h"
 #include "crimson/osd/pg.h"
@@ -162,8 +164,8 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   // the committed log.  This mirrors classic OSD's search_log_for_updates()
   // and ensures we wait for any in-flight write in the scrub range before
   // starting the scan, closing the race between wait_scrub() and log_operation().
-  auto& projected = pg.projected_log.log;
-  auto pi = find_if(
+  const auto& projected = pg.projected_log;
+  auto pi = std::find_if(
     projected.crbegin(), projected.crend(),
     [this](const auto& e) -> bool {
 	return e.soid >= begin && e.soid < end;

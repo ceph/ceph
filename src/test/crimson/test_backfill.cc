@@ -115,7 +115,7 @@ struct FakePrimary {
   eversion_t log_tail;
   PGLog pg_log;
   pg_pool_t pool;
-  PGLog::IndexedLog projected_log;
+  crimson::osd::ProjectedLog projected_log;
 
   FakePrimary(FakeStore&& store)
     : store(std::move(store)), pg_log(nullptr) {
@@ -306,7 +306,7 @@ struct BackfillFixture::PGFacade : public crimson::osd::BackfillState::PGFacade 
     return backfill_source.projected_last_update;
   }
 
-  const PGLog::IndexedLog& get_projected_log() const override {
+  const crimson::osd::ProjectedLog& get_projected_log() const override {
     return backfill_source.projected_log;
   }
 
