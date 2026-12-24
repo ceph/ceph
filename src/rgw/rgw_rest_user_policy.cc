@@ -413,7 +413,25 @@ void RGWDeleteUserPolicy::execute(optional_yield y)
 }
 
 
-class RGWAttachUserPolicy_IAM : public RGWRestUserPolicy {
+class RGWRestAttachedUserPolicy : public RGWRestUserPolicy {
+ public:
+  using RGWRestUserPolicy::RGWRestUserPolicy;
+  int init_processing(optional_yield y) override;
+};
+
+int RGWRestAttachedUserPolicy::init_processing(optional_yield y)
+{
+  // managed policy is only supported for account users. adding them to
+  // non-account roles would give blanket permissions to all buckets
+  if (!s->auth.identity->get_account()) {
+    s->err.message = "Managed policies are only supported for account users";
+    return -ERR_METHOD_NOT_ALLOWED;
+  }
+
+  return RGWRestUserPolicy::init_processing(y);
+}
+
+class RGWAttachUserPolicy_IAM : public RGWRestAttachedUserPolicy {
   bufferlist post_body;
   std::string policy_arn;
 
@@ -421,7 +439,7 @@ class RGWAttachUserPolicy_IAM : public RGWRestUserPolicy {
   int forward_to_master(optional_yield y, const rgw::SiteConfig& site);
  public:
   explicit RGWAttachUserPolicy_IAM(const ceph::bufferlist& post_body)
-    : RGWRestUserPolicy(rgw::IAM::iamAttachUserPolicy, RGW_CAP_WRITE),
+    : RGWRestAttachedUserPolicy(rgw::IAM::iamAttachUserPolicy, RGW_CAP_WRITE),
       post_body(post_body) {}
 
   void execute(optional_yield y) override;
@@ -436,7 +454,7 @@ int RGWAttachUserPolicy_IAM::get_params()
     return -EINVAL;
   }
 
-  return RGWRestUserPolicy::get_params();
+  return RGWRestAttachedUserPolicy::get_params();
 }
 
 int RGWAttachUserPolicy_IAM::forward_to_master(optional_yield y, const rgw::SiteConfig& site)
@@ -514,24 +532,6 @@ void RGWAttachUserPolicy_IAM::execute(optional_yield y)
   }
 }
 
-
-class RGWRestAttachedUserPolicy : public RGWRestUserPolicy {
- public:
-  using RGWRestUserPolicy::RGWRestUserPolicy;
-  int init_processing(optional_yield y) override;
-};
-
-int RGWRestAttachedUserPolicy::init_processing(optional_yield y)
-{
-  // managed policy is only supported for account users. adding them to
-  // non-account roles would give blanket permissions to all buckets
-  if (!s->auth.identity->get_account()) {
-    s->err.message = "Managed policies are only supported for account users";
-    return -ERR_METHOD_NOT_ALLOWED;
-  }
-
-  return RGWRestUserPolicy::init_processing(y);
-}
 
 class RGWDetachUserPolicy_IAM : public RGWRestAttachedUserPolicy {
   bufferlist post_body;
