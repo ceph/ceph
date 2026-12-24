@@ -10,6 +10,7 @@
 #include "rgw_http_client_types.h"
 
 #include <atomic>
+#include <optional>
 #include <boost/url.hpp>
 
 using param_pair_t = std::pair<std::string, std::string>;
@@ -321,7 +322,8 @@ private:
 
 
 class RGWHTTPTransceiver : public RGWHTTPHeadersCollector {
-  bufferlist * const read_bl;
+  bufferlist * const read_bl; // the response body is dropped when null
+  std::optional<size_t> max_read_len;
   std::string post_data;
   size_t post_data_index;
 
@@ -352,10 +354,22 @@ public:
     this->post_data = _post_data;
   }
 
+  // a response body longer than len fails the request with -ERANGE, and the
+  // transfer ends there
+  void set_max_read_len(size_t len) {
+    max_read_len = len;
+  }
+
 protected:
   int send_data(void* ptr, size_t len, bool *pause=nullptr) override;
 
   int receive_data(void *ptr, size_t len, bool *pause) override {
+    if (!read_bl) {
+      return 0;
+    }
+    if (max_read_len && read_bl->length() + len > *max_read_len) {
+      return -ERANGE;
+    }
     read_bl->append((char *)ptr, len);
     return 0;
   }
