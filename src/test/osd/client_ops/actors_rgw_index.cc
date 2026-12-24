@@ -2299,6 +2299,7 @@ void add_rgw_index_actors(vector<ActorType>& types)
   types.push_back({"rgw-otp", 1, meta, rgw_otp});
   types.push_back({"rgw-lease", 4, meta, rgw_lease});
   types.push_back({"rgw-dedup-scan", 1, meta, rgw_dedup_scan});
+  add_rgw_queue_actors(types);
 }
 
 } // namespace client_ops

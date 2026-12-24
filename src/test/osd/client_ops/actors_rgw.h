@@ -129,5 +129,7 @@ rgw_bucket_dir_entry_meta entry_meta(Actor& a);
 
 /// What RGW does in its index, log and metadata pools
 void add_rgw_index_actors(std::vector<ActorType>& types);
+/// The queues that RGW keeps for notifications, and its logs
+void add_rgw_queue_actors(std::vector<ActorType>& types);
 
 } // namespace client_ops

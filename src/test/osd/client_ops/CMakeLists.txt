@@ -35,6 +35,7 @@ add_executable(ceph_test_rados_client_ops
   actors_rbd_meta.cc
   actors_rgw.cc
   actors_rgw_index.cc
+  actors_rgw_queue.cc
   actors_watch.cc
   client_ops.cc
   )
@@ -45,11 +46,13 @@ target_include_directories(ceph_test_rados_client_ops PRIVATE
 target_link_libraries(ceph_test_rados_client_ops
   client_ops_model
   json_structures
+  cls_2pc_queue_client
   cls_cmpomap_client
   cls_journal_client
   cls_lock_client
   cls_log_client
   cls_otp_client
+  cls_queue_client
   cls_rbd_client
   cls_refcount_client
   cls_rgw_client
