@@ -4359,7 +4359,7 @@ SeaStore::Shard::pgoid_do_handle_log_flush(
   if (root.must_update()) {
     omaptree_update_root(t, root, *onode);
   }
-  co_await transaction_manager->submit_transaction(t);
+  co_await transaction_manager->submit_transaction_direct(t);
 }
 
 // Run a TRIM_LOG transaction for this OID while pending deltas exist.
