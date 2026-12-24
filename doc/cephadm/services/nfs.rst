@@ -673,6 +673,7 @@ Ingress for NFS can be deployed for an existing NFS service
       monitor_port: 9000
       virtual_ip: 10.0.0.123/24
       haproxy_peer_communication_port: <integer> # optional: NFS ingress only; HAProxy peer TCP port (default 1024)
+      health_check_interval: <string> # optional: Default is 30s for NFS.
       haproxy_log_target: <string> # optional: Default is journald. Use none to disable logging.
       haproxy_log_level: <string> # optional: Default is info.
 
@@ -706,6 +707,12 @@ A few notes:
     default is *1024*. Cephadm reserves this port alongside other ingress ports when
     scheduling daemons. Set a different value if *1024* is already in use or blocked.
     For RGW backends, HAProxy does not use a peers section, so this field is not applicable.
+
+  * The optional ``health_check_interval`` sets how often HAProxy health-checks the
+    NFS backends. The value is a number followed by a unit of ``s``, ``m`` or ``h``.
+    When it is not set, the default is *30s*. This is the field that
+    ``ceph nfs cluster create --haproxy-health-check-interval`` sets. In an NFS
+    active-active setup, set the interval according to the size of the cluster.
 
   * HAProxy request logging is on by default. It is controlled by ``haproxy_log_target``
     (``journald`` by default, ``none`` to disable) and ``haproxy_log_level`` (``info`` by
