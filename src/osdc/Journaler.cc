@@ -1429,8 +1429,11 @@ void Journaler::_finish_trim(int r, uint64_t to)
 	   << ", trimmed/trimming/expire now "
 	   << to << "/" << trimming_pos << "/" << expire_pos
 	   << dendl;
+  std::list<Context*> ls;
+  ls.swap(waitfor_trim);
   if (r < 0 && r != -ENOENT) {
     lderr(cct) << "_finish_trim got " << cpp_strerror(r) << dendl;
+    finish_contexts(cct, ls, r);
     handle_write_error(r);
     return;
   }
@@ -1440,6 +1443,20 @@ void Journaler::_finish_trim(int r, uint64_t to)
   ceph_assert(to <= trimming_pos);
   ceph_assert(to > trimmed_pos);
   trimmed_pos = to;
+  finish_contexts(cct, ls, 0);
+}
+
+void Journaler::wait_for_trim(Context *onfinish)
+{
+  ceph_assert(onfinish);
+  lock_guard l(lock);
+
+  if (trimmed_pos == trimming_pos) {
+    finisher->queue(onfinish, 0);
+    return;
+  }
+  // through the finisher, so that the caller may destroy the Journaler
+  waitfor_trim.push_back(wrap_finisher(onfinish));
 }
 
 void Journaler::handle_write_error(int r)

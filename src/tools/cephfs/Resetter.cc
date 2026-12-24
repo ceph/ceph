@@ -137,9 +137,16 @@ int Resetter::reset()
  
   if (is_mdlog) {
     r = _write_reset_event(&journaler); // reset envent is specific for mdlog journal
-    if (r != 0) {
-      return r;
-    }
+  }
+
+  // Writing the head started to trim the old journal objects.  The trim
+  // uses the Journaler, which is gone when we return.
+  C_SaferCond trimmed;
+  journaler.wait_for_trim(&trimmed);
+  trimmed.wait();
+
+  if (r != 0) {
+    return r;
   }
   cout << "done" << std::endl;
 
