@@ -3,7 +3,10 @@
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>
 #include <fmt/format.h>
+#include <set>
 #include <sstream>
+#include <string_view>
+#include <utility>
 
 #include "common/hobject.h"
 #include "common/JSONFormatter.h"
@@ -13,6 +16,7 @@
 #include "include/expected.hpp"
 #include "objectstore_tool.h"
 #include "osd/osd_types.h"
+#include "osd/osd_types_fmt.h"
 #include "seastar/core/future.hh"
 #include "seastar/core/smp.hh"
 
@@ -779,11 +783,12 @@ seastar::future<bool> StoreTool::clear_snapset(
 }
 
 // PG-level operations
-seastar::future<pg_info_t> StoreTool::get_pg_info(const coll_t& cid)
+seastar::future<std::optional<pg_info_t>>
+StoreTool::get_pg_info(const coll_t& cid)
 {
   return seastar::smp::submit_to(
     shard_id,
-    [this, cid]() -> seastar::future<pg_info_t>
+    [this, cid]() -> seastar::future<std::optional<pg_info_t>>
   {
     auto coll = co_await store->get_sharded_store().open_collection(cid
     ).handle_exception([](std::exception_ptr) {
@@ -791,13 +796,43 @@ seastar::future<pg_info_t> StoreTool::get_pg_info(const coll_t& cid)
     });
     if (!coll) {
       fmt::println(std::cerr, "Failed to open collection: collection does not exist");
-      co_return pg_info_t();
+      co_return std::nullopt;
+    }
+    spg_t pgid;
+    if (!cid.is_pg(&pgid)) {
+      fmt::println(std::cerr, "{} is not a PG", cid);
+      co_return std::nullopt;
     }
 
+    // the same keys as in PGMeta::load()
+    std::set<std::string> keys;
+    keys.emplace(info_key);
+    keys.emplace(biginfo_key);
+    keys.emplace(fastinfo_key);
+    auto&& vals = co_await store->get_sharded_store().omap_get_values(
+      coll, pgid.make_pgmeta_oid(), keys).handle_error(
+      crimson::os::FuturizedStore::Shard::read_errorator::assert_all("unexpected error")
+    );
+    const auto read = [&vals](std::string_view key, auto& value) {
+      const auto it = vals.find(key);
+      if (it == vals.end()) {
+        return false;
+      }
+      using ceph::decode;
+      auto p = it->second.cbegin();
+      decode(value, p);
+      return true;
+    };
     pg_info_t info;
-    spg_t pgid;
-    if (cid.is_pg(&pgid)) {
-      info.pgid = pgid;
+    std::pair<PastIntervals, decltype(info.purged_snaps)> big_info;
+    if (!read(info_key, info) || !read(biginfo_key, big_info)) {
+      fmt::println(std::cerr, "{} has no PG info", pgid);
+      co_return std::nullopt;
+    }
+    info.purged_snaps = std::move(big_info.second);
+    // most writes only change this one
+    if (pg_fast_info_t fast_info; read(fastinfo_key, fast_info)) {
+      fast_info.try_apply_to(&info);
     }
     co_return info;
   });

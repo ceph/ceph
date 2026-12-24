@@ -827,7 +827,10 @@ seastar::future<int> run_tool(StoreTool& st, objectstore_config_t& config) {
       auto pgs = co_await st.list_pgs();
       std::set<std::string> pgid_strs;
       for (const auto& pg : pgs) {
-        pgid_strs.insert(get_pgid_str_from_coll(pg.first));
+        // not the collection of the OSD itself
+        if (spg_t pgid; pg.first.is_pg(&pgid)) {
+          pgid_strs.insert(get_pgid_str_from_coll(pg.first));
+        }
       }
       for (const auto& pgid_str : pgid_strs) {
         fmt::println(std::cout, "{}", pgid_str);
@@ -849,8 +852,11 @@ seastar::future<int> run_tool(StoreTool& st, objectstore_config_t& config) {
 
     case operation_type_t::INFO: {
       auto info = co_await st.get_pg_info(config.coll);
+      if (!info) {
+        co_return EXIT_FAILURE;
+      }
       formatter->open_object_section("info");
-      info.dump(formatter.get());
+      info->dump(formatter.get());
       formatter->close_section();
       formatter->flush(std::cout);
       break;

@@ -35,7 +35,8 @@ public:
     ghobject_t next);
   
   // PG-level operations
-  seastar::future<pg_info_t> get_pg_info(const coll_t& cid);
+  // nothing if cid is no PG, or its info is not complete
+  seastar::future<std::optional<pg_info_t>> get_pg_info(const coll_t& cid);
   
   // Omap operations
   seastar::future<>
