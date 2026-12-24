@@ -1437,6 +1437,41 @@ TEST_P(seastore_test_t, clone_remove)
   });
 }
 
+// SeaStore copies the omap in steps, as one listing has at most 128 keys.
+TEST_P(seastore_test_t, clone_omap)
+{
+  run_async([this] {
+    unsigned id = 0;
+    for (int num_keys : {1, 128, 129, 300}) {
+      auto &test_obj = get_object(make_oid(id++));
+      test_obj.touch(*sharded_seastore);
+      std::map<string, bufferlist> kvs;
+      for (int i = 0; i < num_keys; ++i) {
+	bufferlist bl;
+	bl.append(std::string(1000, 'a' + i % 26));
+	kvs["key" + std::to_string(1000 + i)] = bl;
+      }
+      {
+	CTransaction t;
+	test_obj.set_omaps(t, kvs);
+	do_transaction(std::move(t));
+      }
+
+      auto clone_obj = test_obj.clone(*sharded_seastore, 10);
+      EXPECT_EQ(clone_obj.get_omaps(*sharded_seastore, std::string()), kvs)
+	<< num_keys << " keys";
+
+      // the clone keeps its own keys
+      test_obj.rm_omap(*sharded_seastore, "key1000");
+      EXPECT_EQ(clone_obj.get_omaps(*sharded_seastore, std::string()), kvs)
+	<< num_keys << " keys";
+      EXPECT_EQ(
+	test_obj.get_omaps(*sharded_seastore, std::string()), test_obj.omap)
+	<< num_keys << " keys";
+    }
+  });
+}
+
 TEST_P(seastore_test_t, clone_unaligned_extents)
 {
   run_async([this] {
