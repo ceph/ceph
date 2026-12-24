@@ -12512,13 +12512,29 @@ void PrimaryLogPG::submit_log_entries(
     on_complete = std::move(_on_complete);
   }
 
+  // On an EC pool the merge waits for earlier writes. Let an op that is sent
+  // again until then find its error. The other entries are for lost objects,
+  // and have no reqid to look for.
+  eversion_t last_error;
+  for (const auto& e : entries) {
+    if (e.is_error()) {
+      projected_log.add(e);
+      last_error = e.version;
+    }
+  }
+
   pgbackend->call_write_ordered(
-    [this, entries, repop, on_complete]() mutable {
+    [this, entries, repop, on_complete, last_error]() mutable {
       ObjectStore::Transaction t;
       eversion_t old_last_update = info.last_update;
       recovery_state.merge_new_log_entries(
 	entries, t, recovery_state.get_pg_trim_to(),
 	recovery_state.get_pg_committed_to());
+      if (last_error != eversion_t()) {
+	// as in log_operation(): the PG log has them now
+	projected_log.skip_can_rollback_to_to_head();
+	projected_log.trim(cct, last_error, nullptr, nullptr, nullptr);
+      }
 
       set<pg_shard_t> waiting_on;
       for (set<pg_shard_t>::const_iterator i = get_acting_recovery_backfill().begin();
