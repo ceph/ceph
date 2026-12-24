@@ -189,6 +189,74 @@ function add_something() {
     rados --pool $poolname put $obj $dir/ORIGINAL || return 1
 }
 
+# Poll until the output of a command matches a regular expression
+#
+# @param regex an extended regular expression
+# @param the command to run, and its arguments
+# @return 0 on a match, 1 if there is none within $TIMEOUT seconds
+#
+function wait_for_output() {
+    local regex=$1
+    shift
+    local -i deadline=$((SECONDS + TIMEOUT))
+    local out
+
+    while true ; do
+        out=$("$@")
+        if [[ "$out" =~ $regex ]] ; then
+            return 0
+        fi
+        if (( SECONDS >= deadline )) ; then
+            echo "Timeout waiting for '$*' to match '$regex'. Last output: '$out'"
+            return 1
+        fi
+        sleep 0.5
+    done
+}
+
+# Query the PG directly (i.e. not via the mgr)
+#
+# @param pgid
+# @param jq_filter the part of the query output to print
+#
+function query_pg() {
+    ceph pg $1 query -f json 2>/dev/null | jq -r "$2"
+}
+
+# Wait for a specific number of repaired objects to be reported by the PG
+function wait_for_objects_repaired() {
+    local pgid=$1
+    local count=$2
+    wait_for_output "^${count}$" query_pg $pgid '.info.stats.stat_sum.num_objects_repaired'
+}
+
+# The number of objects known to be inconsistent
+# (no output if the list is not available)
+function count_inconsistent() {
+    rados list-inconsistent-obj $1 2>/dev/null | jq '.inconsistents | length'
+}
+
+# Note the order: see wait_for_repair_confirmed()
+function get_repair_status() {
+    local pgid=$1
+    local errors_n_state=$(query_pg $pgid '"\(.info.stats.stat_sum.num_scrub_errors) \(.state)"')
+    echo "$errors_n_state $(count_inconsistent $pgid)"
+}
+
+# To be called after a scrub that has found errors, and that was to be followed
+# by a repair: wait for the repair to be completed, and to be confirmed by
+# another scrub (initiated by the OSD).
+#
+# The errors count is zeroed by the repairing scrub, but that scrub still lists
+# the objects as inconsistent. The list is only cleared by the next scrub. Thus -
+# a PG that is clean and has no errors, and which *then* has an empty list, has
+# at least started that next scrub.
+function wait_for_repair_confirmed() {
+    local pgid=$1
+    wait_for_output "^0 active[+]clean([+][a-z+]+)? 0$" get_repair_status $pgid || return 1
+    wait_for_output "^0 active[+]clean([+]wait)? 0$" get_repair_status $pgid
+}
+
 #
 # Corrupt one copy of a replicated pool
 #
@@ -198,7 +266,7 @@ function TEST_corrupt_and_repair_replicated() {
 
     run_mon $dir a --osd_pool_default_size=2 || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     run_crimson_osd $dir 0 --osd_objectstore=seastore || return 1
     run_crimson_osd $dir 1 --osd_objectstore=seastore || return 1
     create_rbd_pool || return 1
@@ -220,7 +288,7 @@ function TEST_allow_oper_initiated_scrub_during_recovery() {
 
     run_mon $dir a --osd_pool_default_size=2 || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
 
     local ceph_osd_args="--osd_objectstore=seastore \
         --osd_scrub_during_recovery=false \
@@ -245,7 +313,7 @@ function TEST_allow_repair_during_recovery() {
 
     run_mon $dir a --osd_pool_default_size=2 || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     run_crimson_osd $dir 0 --osd_objectstore=seastore \
                    --osd_scrub_during_recovery=false \
                    --osd_debug_pretend_recovery_active=true || return 1
@@ -299,16 +367,7 @@ function oper_scrub_and_schedule() {
     #
     # 2) Assure the scrub was executed
     #
-    sleep 3
-    for ((i=0; i < 12; i++)); do
-        if test "$(get_last_scrub_stamp $pg)" '>' "$last_scrub" ; then
-            break
-        fi
-        sleep 2
-    done
-    if test "$(get_last_scrub_stamp $pg)" '==' "$last_scrub" ; then
-        return 1
-    fi
+    wait_for_scrub $pg "$last_scrub" || return 1
 
     #
     # 3) Access to the file must OK
@@ -516,6 +575,7 @@ function TEST_auto_repair_seastore_basic() {
 
     # Wait for auto repair
     wait_for_scrub $pgid "$last_scrub_stamp" || return 1
+    wait_for_repair_confirmed $pgid || return 1
     wait_for_clean || return 1
     ceph pg dump pgs
     # Verify - the file should be back
@@ -533,7 +593,7 @@ function TEST_auto_repair_seastore_tag() {
     # Launch a cluster with 3 seconds scrub interval
     run_mon $dir a || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     # Set scheduler to "wpq" until there's a reliable way to query scrub states
     # with "--osd-scrub-sleep" set to 0. The "mclock_scheduler" overrides the
     # scrub sleep to 0 and as a result the checks in the test fail.
@@ -566,12 +626,14 @@ function TEST_auto_repair_seastore_tag() {
     initiate_and_fetch_state $primary $pgid "3.0"
     r=$?
     echo "initiate_and_fetch_state ret: " $r
-    set_config "osd"  "$1"  "osd_scrub_sleep"  "0"
+    set_config "osd"  "$primary"  "osd_scrub_sleep"  "0"
     if [ $r -ne 0 ]; then
         return 1
     fi
 
     wait_end_of_scrub "$primary" "$pgid" || return 1
+    wait_for_repair_confirmed $pgid || return 1
+    wait_for_clean || return 1
     ceph pg dump pgs
 
     # Verify - the file should be back
@@ -588,7 +650,7 @@ function TEST_auto_repair_seastore_scrub() {
     # Launch a cluster with 5 seconds scrub interval
     run_mon $dir a || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     local ceph_osd_args="--osd_objectstore=seastore \
             --osd-scrub-auto-repair=true \
             --osd_deep_scrub_randomize_ratio=0 \
@@ -618,13 +680,8 @@ function TEST_auto_repair_seastore_scrub() {
 
     # Wait for scrub -> auto repair
     wait_for_scrub $pgid "$last_scrub_stamp" || return 1
-    ceph pg dump pgs
-    # Actually this causes 2 scrubs, so we better wait a little longer
-    sleep 2
-    ceph pg dump pgs
-    sleep 2
-    ceph pg dump pgs
-    sleep 5
+    # Actually this causes 2 scrubs: the repair is performed by the second one
+    wait_for_objects_repaired $pgid 1 || return 1
     wait_for_clean || return 1
     ceph pg dump pgs
     # Verify - the file should be back
@@ -645,7 +702,7 @@ function TEST_auto_repair_seastore_failed() {
     # Launch a cluster with 5 seconds scrub interval
     run_mon $dir a || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     local ceph_osd_args="--osd_objectstore=seastore \
             --osd-scrub-auto-repair=true \
             --osd_deep_scrub_randomize_ratio=0 \
@@ -683,6 +740,8 @@ function TEST_auto_repair_seastore_failed() {
 
     # Wait for auto repair
     wait_for_scrub $pgid "$last_scrub_stamp" || return 1
+    # The failure is only determined by the scrub that follows the repair
+    wait_for_output "[+]failed_repair" query_pg $pgid .state || return 1
     wait_for_clean || return 1
     flush_pg_stats
     grep scrub_finish $dir/osd.${primary}.log
@@ -699,12 +758,9 @@ function TEST_auto_repair_seastore_failed() {
 
     # Make it repairable
     objectstore_tool $dir $(get_primary $poolname SOMETHING) obj2 remove || return 1
-    repair $pgid
-    sleep 2
-
-    flush_pg_stats
+    repair $pgid || return 1
+    wait_for_output "^active[+]clean([+]wait)?$" query_pg $pgid .state || return 1
     ceph pg dump pgs
-    ceph pg dump pgs | grep -q -e "^${pgid}.* active+clean " -e "^${pgid}.* active+clean+wait " || return 1
     grep scrub_finish $dir/osd.${primary}.log
 }
 
@@ -715,7 +771,7 @@ function TEST_auto_repair_seastore_failed_norecov() {
     # Launch a cluster with 5 seconds scrub interval
     run_mon $dir a || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     local ceph_osd_args="--osd_objectstore=seastore \
             --osd-scrub-auto-repair=true \
             --osd_deep_scrub_randomize_ratio=0 \
@@ -756,12 +812,19 @@ function TEST_auto_repair_seastore_failed_norecov() {
 
     # Wait for auto repair
     wait_for_scrub $pgid "$last_scrub_stamp" || return 1
+    wait_for_output "[+]failed_repair" query_pg $pgid .state || return 1
     wait_for_clean || return 1
     flush_pg_stats
     grep -q "scrub_finish.*present with no repair possible" $dir/osd.${primary}.log || return 1
     ceph pg dump pgs
     ceph pg dump pgs | grep -q "^${pgid}.*+failed_repair" || return 1
 }
+
+# The number of repaired shards, as known to the mgr
+function total_shards_repaired() {
+    ceph pg dump --format=json 2>/dev/null | jq '.pg_map.osd_stats_sum.num_shards_repaired'
+}
+
 function TEST_repair_stats() {
     local dir=$1
     local poolname=testpool
@@ -773,7 +836,7 @@ function TEST_repair_stats() {
     # Launch a cluster with 5 seconds scrub interval
     run_mon $dir a || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     local ceph_osd_args="--osd_objectstore=seastore \
             --osd_deep_scrub_randomize_ratio=0 \
             --osd-scrub-interval-randomize-ratio=0"
@@ -812,8 +875,11 @@ function TEST_repair_stats() {
     activate_osd $dir $other $ceph_osd_args || return 1
     wait_for_clean || return 1
 
-    repair $pgid
+    repair $pgid || return 1
+    wait_for_objects_repaired $pgid $REPAIRS || return 1
     wait_for_clean || return 1
+    # the OSDs' statistics are updated periodically
+    wait_for_output "^${REPAIRS}$" total_shards_repaired || return 1
     ceph pg dump pgs
     flush_pg_stats
 
@@ -845,7 +911,7 @@ function TEST_corrupt_scrub_replicated() {
 
     run_mon $dir a --osd_pool_default_size=2 || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     run_crimson_osd $dir 0 --osd_objectstore=seastore || return 1
     run_crimson_osd $dir 1 --osd_objectstore=seastore || return 1
     create_rbd_pool || return 1
@@ -3596,7 +3662,7 @@ function TEST_repair_outvoted_primary() {
 
     run_mon $dir a --osd_pool_default_size=3 || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     for osd in $(seq 0 $(expr $OSDS - 1)) ; do
         run_crimson_osd $dir $osd --osd_objectstore=seastore || return 1
     done
@@ -3665,7 +3731,7 @@ function TEST_periodic_scrub_replicated() {
 
     run_mon $dir a --osd_pool_default_size=2 || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     local ceph_osd_args="--osd-scrub-interval-randomize-ratio=0 --osd-deep-scrub-randomize-ratio=0 "
     ceph_osd_args+="--osd_scrub_backoff_ratio=0"
     run_crimson_osd $dir 0 $ceph_osd_args --osd_objectstore=seastore || return 1
@@ -3713,23 +3779,17 @@ function TEST_periodic_scrub_replicated() {
 
     # Can't upgrade with this set
     ceph osd set nodeep-scrub
-    # Let map change propagate to OSDs
-    ceph tell osd.0 get_latest_osdmap
-    flush_pg_stats
-    sleep 5
+    # Let the map change propagate to the Primary: the command only returns
+    # after all of the OSD's PGs have advanced to the latest map
+    ceph tell osd.$primary get_latest_osdmap || return 1
 
     # Fake a schedule scrub
     ceph pg $pg schedule-scrub || return 1
     # Wait for schedule regular scrub
     # to notice scrub and skip it
-    local found=false
-    for i in $(seq 14 -1 0)
-    do
-      sleep 1
-      ! grep -q "Regular scrub skipped due to deep-scrub errors and nodeep-scrub set" $dir/osd.${primary}.log || { found=true ; break; }
-      echo Time left: $i seconds
-    done
-    test $found = "true" || return 1
+    TIMEOUT=30 wait_for_output "Regular scrub skipped" \
+        grep -m1 "Regular scrub skipped due to deep-scrub errors and nodeep-scrub set" \
+            $dir/osd.${primary}.log || return 1
 
     # Bad object still known
     rados list-inconsistent-obj $pg | jq '.' | grep -q $objname || return 1
@@ -3741,6 +3801,10 @@ function TEST_periodic_scrub_replicated() {
 
     # deep-scrub error is no longer present
     rados list-inconsistent-obj $pg | jq '.' | grep -qv $objname || return 1
+}
+
+function count_health_details() {
+    ceph health detail | grep -c "$1"
 }
 
 function TEST_scrub_warning() {
@@ -3758,13 +3822,12 @@ function TEST_scrub_warning() {
 
     run_mon $dir a --osd_pool_default_size=1 --mon_allow_pool_size_one=true || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x --mon_warn_pg_not_scrubbed_ratio=${overdue} --mon_warn_pg_not_deep_scrubbed_ratio=${overdue} || return 1
+    run_mgr $dir x --mgr_stats_period=1 --mon_warn_pg_not_scrubbed_ratio=${overdue} --mon_warn_pg_not_deep_scrubbed_ratio=${overdue} || return 1
     run_crimson_osd $dir 0 --osd_objectstore=seastore --osd_scrub_backoff_ratio=0 || return 1
 
     for i in $(seq 1 $(expr $scrubs + $deep_scrubs))
     do
       create_pool $poolname-$i 1 1 --autoscale_mode=off || return 1
-      wait_for_clean || return 1
       if [ $i = "1" ];
       then
         ceph osd pool set $poolname-$i scrub_max_interval $i14_days || return 1
@@ -3774,6 +3837,7 @@ function TEST_scrub_warning() {
         ceph osd pool set $poolname-$i deep_scrub_interval $i14_days || return 1
       fi
     done
+    wait_for_clean || return 1
 
     ceph osd set noscrub || return 1
     ceph osd set nodeep-scrub || return 1
@@ -3804,6 +3868,8 @@ function TEST_scrub_warning() {
       ceph pg ${i}.0 schedule-deep-scrub ${overdue_seconds} || return 1
     done
     flush_pg_stats
+    # the last PGs to be modified are the deep-scrub ones
+    wait_for_output "^${deep_scrubs}$" count_health_details "not deep-scrubbed since" || return 1
 
     ceph health
     ceph health detail
@@ -3822,9 +3888,18 @@ function TEST_scrub_warning() {
       return 1
     fi
 }
+
+# The number of PGs whose scrubbing was put off as 'noscrub' is set
+function count_noscrub_delayed() {
+    local osd=$1
+    CEPH_ARGS='' ceph --format json daemon $(get_asok_path osd.$osd) dump_scrubs 2>/dev/null | \
+        jq '[.. | objects | select(.level? == "shallow" and .last_issue? == "noscrub" and
+             .eligible? == false)] | length'
+}
+
 #
-# TEST_corrupt_snapset_scrub_rep - Crimson adaptation
-# Test corruption of snapset and scrub repair for replicated pools
+# A scrub requested by the operator should run before the periodic ones
+#
 function TEST_request_scrub_priority() {
     local dir=$1
     local poolname=psr_pool
@@ -3834,9 +3909,13 @@ function TEST_request_scrub_priority() {
 
     run_mon $dir a --osd_pool_default_size=1 --mon_allow_pool_size_one=true || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     local ceph_osd_args="--osd-scrub-interval-randomize-ratio=0 --osd-deep-scrub-randomize-ratio=0 "
-    ceph_osd_args+="--osd_scrub_backoff_ratio=0"
+    ceph_osd_args+="--osd_scrub_backoff_ratio=0 "
+    # The PGs that are not allowed to scrub due to the 'noscrub' are only
+    # retried after this delay. Must be long enough for the requested scrub to
+    # be the first one to start.
+    ceph_osd_args+="--osd_scrub_retry_after_noscrub=20"
     run_crimson_osd $dir 0 $ceph_osd_args --osd_objectstore=seastore || return 1
 
     create_pool $poolname $PGS $PGS || return 1
@@ -3849,6 +3928,7 @@ function TEST_request_scrub_priority() {
     poolid=$(ceph osd dump | grep "^pool.*[']${poolname}[']" | awk '{ print $2 }')
 
     local otherpgs
+    local -A other_last_scrub
     for i in $(seq 0 $(expr $PGS - 1))
     do
         opg="${poolid}.${i}"
@@ -3856,13 +3936,13 @@ function TEST_request_scrub_priority() {
           continue
         fi
         otherpgs="${otherpgs}${opg} "
-        local other_last_scrub=$(get_last_scrub_stamp $pg)
+        other_last_scrub[$opg]=$(get_last_scrub_stamp $opg)
         # Fake a schedule scrub
         ceph pg $opg schedule-scrub || return 1
     done
 
-    sleep 15
-    flush_pg_stats
+    # Wait for all these PGs to be considered for scrubbing, and be delayed
+    wait_for_output "^$(expr $PGS - 1)$" count_noscrub_delayed $osd || return 1
 
     # Force a shallow scrub and it will be done
     local last_scrub=$(get_last_scrub_stamp $pg)
@@ -3871,18 +3951,21 @@ function TEST_request_scrub_priority() {
     ceph osd unset noscrub || return 1
     ceph osd unset nodeep-scrub || return 1
 
-    wait_for_scrub $pg "$last_scrub"
+    wait_for_scrub $pg "$last_scrub" || return 1
 
-    for opg in $otherpgs $pg
+    for opg in $otherpgs
     do
-        wait_for_scrub $opg "$other_last_scrub"
+        wait_for_scrub $opg "${other_last_scrub[$opg]}" || return 1
     done
 
     # Verify that the requested scrub ran first
     # Crimson uses different log format: "PGScrubber::emit_scrub_result: scrub_finish"
-    grep "PGScrubber::emit_scrub_result: scrub_finish" $dir/osd.${primary}.log | head -1 | grep -q $pg || return 1
+    grep "PGScrubber::emit_scrub_result: scrub_finish" $dir/osd.${primary}.log | head -1 | grep -qF " pg[$pg(" || return 1
 }
 
+#
+# TEST_corrupt_snapset_scrub_rep - Crimson adaptation
+# Test corruption of snapset and scrub repair for replicated pools
 #
 function TEST_corrupt_snapset_scrub_rep() {
     local dir=$1
@@ -3891,7 +3974,7 @@ function TEST_corrupt_snapset_scrub_rep() {
 
     run_mon $dir a --osd_pool_default_size=2 || return 1
     apply_crimson_config || return 1
-    run_mgr $dir x || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
     run_crimson_osd $dir 0 --osd_objectstore=seastore || return 1
     run_crimson_osd $dir 1 --osd_objectstore=seastore || return 1
     create_rbd_pool || return 1
