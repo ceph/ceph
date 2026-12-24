@@ -2647,6 +2647,57 @@ test_v2_peer_connected_fault_reaccept(FailoverTest& test) {
   });
 }
 
+// The peer replaces our connection, and then we cannot tell it so. As we have
+// something to send, we connect again.
+seastar::future<>
+test_v2_peer_replacing_fault(FailoverTest& test) {
+  auto bp = Breakpoint{Tag::SESSION_RECONNECT_OK, bp_type_t::WRITE};
+  TestInterceptor interceptor;
+  // fault connector
+  interceptor.make_fault({Tag::MESSAGE, bp_type_t::WRITE});
+  // block connector
+  interceptor.make_block({Tag::SESSION_RECONNECT, bp_type_t::WRITE});
+  // The second attempt of the peer has a higher connect_seq than ours, so it
+  // wins with any address. And after it the peer waits longer than we do.
+  interceptor.make_fault({Tag::SESSION_RECONNECT, bp_type_t::READ});
+  // fault replacing
+  interceptor.make_fault(bp);
+  return test.run_suite(
+      fmt::format("test_v2_peer_replacing_fault -- {}", bp),
+      interceptor,
+      policy_t::lossless_peer,
+      policy_t::lossless_peer,
+      [&test] (FailoverSuite& suite) {
+    return seastar::futurize_invoke([&suite] {
+      return suite.send_peer();
+    }).then([&suite] {
+      return suite.connect_peer();
+    }).then([&suite] {
+      return suite.wait_blocked();
+    }).then([&test] {
+      return test.peer_send_me();
+    }).then([&suite] {
+      return suite.wait_replaced(1);
+    }).then([&suite] {
+      suite.unblock();
+      return suite.wait_results(3);
+    }).then([] (ConnResults& results) {
+      results[0].assert_state_at(conn_state_t::established);
+      results[0].assert_connect(3, 1, 2, 2);
+      results[0].assert_accept(0, 0, 0, 1);
+      results[0].assert_reset(0, 0);
+      results[1].assert_state_at(conn_state_t::closed);
+      results[1].assert_connect(0, 0, 0, 0);
+      results[1].assert_accept(1, 0, 1, 0);
+      results[1].assert_reset(0, 0);
+      results[2].assert_state_at(conn_state_t::replaced);
+      results[2].assert_connect(0, 0, 0, 0);
+      results[2].assert_accept(1, 0, 1, 0);
+      results[2].assert_reset(0, 0);
+    });
+  });
+}
+
 seastar::future<bool>
 check_peer_wins(FailoverTest& test) {
   return seastar::do_with(bool(), [&test] (auto& ret) {
@@ -3831,6 +3882,8 @@ test_v2_protocol(entity_addr_t test_addr,
       return test_v2_peer_connected_fault_reconnect(*test);
     }).then([test] {
       return test_v2_peer_connected_fault_reaccept(*test);
+    }).then([test] {
+      return test_v2_peer_replacing_fault(*test);
     }).then([test] {
       return check_peer_wins(*test);
     }).then([test, peer_wins](bool ret_peer_wins) {
