@@ -52,21 +52,45 @@ function wait_for_leader() {
 # mon.a, the leader, takes a change to the source pool into its pending map,
 # cannot commit it because mon.b and mon.c are stopped, and loses the
 # leadership to mon.b
+#
+# mon.a does not take the change if an osdmap proposal is outstanding when
+# mon.b and mon.c are stopped: the command then waits for that proposal, which
+# cannot commit. Resume the monitors and try again if that happens.
+# See https://tracker.ceph.com/issues/85647
 function strand_pending_source_pool_on_mon_a() {
     local dir=$1
+    local attempts=10
+    local attempt cli log_size i
     local ok=0
 
-    kill -STOP $(cat $dir/mon.b.pid) $(cat $dir/mon.c.pid)
-    CEPH_ARGS="${CEPH_ARGS/--mon-host=$CEPH_MON /--mon-host=$CEPH_MON_A }" \
-        timeout 30 ceph osd pool application enable .migrate-1 pending --yes-i-really-mean-it &
-    local cli=$!
-    for i in $(seq 1 20) ; do
-        if grep -q 'prepare_update mon_command.*osd pool application enable' $dir/mon.a.log ; then
-            ok=1
-            break
-        fi
-        sleep 1
+    for attempt in $(seq 1 $attempts) ; do
+        # only look at what mon.a logs during this attempt
+        log_size=$(stat -c %s $dir/mon.a.log)
+        kill -STOP $(cat $dir/mon.b.pid) $(cat $dir/mon.c.pid)
+        CEPH_ARGS="${CEPH_ARGS/--mon-host=$CEPH_MON /--mon-host=$CEPH_MON_A }" \
+            timeout 30 ceph osd pool application enable .migrate-1 pending --yes-i-really-mean-it &
+        cli=$!
+        # mon.a gives up the leadership after 10 seconds (2 * mon_lease)
+        # without its peers
+        for i in $(seq 1 6) ; do
+            if tail -c +$((log_size + 1)) $dir/mon.a.log | \
+                grep 'prepare_update mon_command.*osd pool application enable' > /dev/null ; then
+                ok=1
+                break 2
+            fi
+            sleep 1
+        done
+
+        echo "mon.a did not take the change (attempt $attempt of $attempts)"
+        # mon.a drops the waiting command of a disconnected client
+        kill $cli
+        wait $cli
+        kill -CONT $(cat $dir/mon.b.pid) $(cat $dir/mon.c.pid)
+        wait_for_quorum 300 3 || return 1
+        wait_for_leader a || return 1
     done
+    test $ok = 1 || return 1
+
     kill -STOP $(cat $dir/mon.a.pid)
     kill -CONT $(cat $dir/mon.b.pid) $(cat $dir/mon.c.pid)
     wait_for_leader b && ceph mon add disallowed_leader a || ok=0
