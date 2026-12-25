@@ -4238,7 +4238,7 @@ class TestZapOsds(object):
         ctx.image = 'quay.io/ceph/ceph:test'
         return ctx
 
-    def _run(self, inventory, raw_list):
+    def _run(self, inventory, raw_list, lvm_list=None):
         zapped = []
 
         def fake_container(ctx, args=None, **kwargs):
@@ -4249,6 +4249,8 @@ class TestZapOsds(object):
         def fake_call_throws(ctx, cmd, **kwargs):
             if cmd and cmd[0] == 'raw':
                 return json.dumps(raw_list), '', 0
+            if cmd and len(cmd) >= 2 and cmd[0] == 'lvm' and cmd[1] == 'list':
+                return json.dumps({} if lvm_list is None else lvm_list), '', 0
             return json.dumps(inventory), '', 0
 
         with mock.patch('cephadm.get_container_mounts_for_type', return_value={}), \
@@ -4351,6 +4353,154 @@ class TestZapOsds(object):
             },
         )
         assert zapped == []
+
+    def test_zaps_lvm_with_legacy_ceph_device_field(self):
+        # Squid 19.2.3 cephadm required ceph_device_lvm while ceph-volume
+        # still emitted ceph_device, so a matching LV was ignored.
+        zapped = self._run(
+            inventory=[
+                {
+                    'path': '/dev/vdb',
+                    'ceph_device': True,
+                    'lvs': [{'name': 'osd-block-1', 'cluster_fsid': self.FSID}],
+                },
+            ],
+            raw_list={},
+        )
+        assert zapped == ['/dev/vdb']
+
+    def test_zaps_lvm_when_device_flag_is_false(self):
+        zapped = self._run(
+            inventory=[
+                {
+                    'path': '/dev/vdb',
+                    'ceph_device_lvm': False,
+                    'lvs': [{'name': 'osd-block-1', 'cluster_fsid': self.FSID}],
+                },
+            ],
+            raw_list={},
+        )
+        assert zapped == ['/dev/vdb']
+
+    def test_does_not_zap_lvm_from_another_cluster(self):
+        zapped = self._run(
+            inventory=[
+                {
+                    'path': '/dev/vdb',
+                    'ceph_device_lvm': True,
+                    'lvs': [{
+                        'name': 'osd-block-1',
+                        'cluster_fsid': self.OTHER_FSID,
+                    }],
+                },
+            ],
+            raw_list={},
+        )
+        assert zapped == []
+
+    def test_does_not_zap_disk_shared_with_non_ceph_lv(self):
+        zapped = self._run(
+            inventory=[
+                {
+                    'path': '/dev/vdb',
+                    'ceph_device_lvm': True,
+                    'lvs': [
+                        {'name': 'osd-block-1', 'cluster_fsid': self.FSID},
+                        {'name': 'data', 'comment': 'not used by ceph'},
+                    ],
+                },
+            ],
+            raw_list={},
+        )
+        assert zapped == []
+
+    def test_zaps_lv_path_when_inventory_has_no_lvs(self):
+        zapped = self._run(
+            inventory=[{'path': '/dev/vdb', 'lvs': []}],
+            raw_list={},
+            lvm_list={
+                '0': [{
+                    'path': '/dev/ceph-vg/osd-block-1',
+                    'type': 'block',
+                    'tags': {'ceph.cluster_fsid': self.FSID},
+                    'devices': ['/dev/vdb'],
+                }],
+            },
+        )
+        assert zapped == ['/dev/ceph-vg/osd-block-1']
+
+    def test_lvm_list_does_not_zap_lv_on_disk_already_wiped(self):
+        zapped = self._run(
+            inventory=[{
+                'path': '/dev/vdb',
+                'lvs': [{'name': 'osd-block-1', 'cluster_fsid': self.FSID}],
+            }],
+            raw_list={},
+            lvm_list={
+                '0': [{
+                    'path': '/dev/ceph-vg/osd-block-1',
+                    'tags': {'ceph.cluster_fsid': self.FSID},
+                    'devices': ['/dev/vdb'],
+                }],
+            },
+        )
+        assert zapped == ['/dev/vdb']
+
+    def test_lvm_list_zaps_only_the_ceph_lv_on_a_shared_disk(self):
+        zapped = self._run(
+            inventory=[{
+                'path': '/dev/vdb',
+                'ceph_device_lvm': True,
+                'lvs': [
+                    {'name': 'osd-block-1', 'cluster_fsid': self.FSID},
+                    {'name': 'data', 'comment': 'not used by ceph'},
+                ],
+            }],
+            raw_list={},
+            lvm_list={
+                '0': [{
+                    'path': '/dev/ceph-vg/osd-block-1',
+                    'tags': {'ceph.cluster_fsid': self.FSID},
+                    'devices': ['/dev/vdb'],
+                }],
+            },
+        )
+        assert zapped == ['/dev/ceph-vg/osd-block-1']
+
+    def test_lvm_list_skips_other_cluster(self):
+        zapped = self._run(
+            inventory=[],
+            raw_list={},
+            lvm_list={
+                '0': [{
+                    'path': '/dev/ceph-vg/osd-block-1',
+                    'tags': {'ceph.cluster_fsid': self.OTHER_FSID},
+                    'devices': ['/dev/vdb'],
+                }],
+            },
+        )
+        assert zapped == []
+
+    def test_lvm_list_zaps_db_device_with_the_block_lv(self):
+        zapped = self._run(
+            inventory=[],
+            raw_list={},
+            lvm_list={
+                '0': [
+                    {
+                        'path': '/dev/ceph-vg/osd-block-1',
+                        'tags': {'ceph.cluster_fsid': self.FSID},
+                        'devices': ['/dev/vdb'],
+                    },
+                    {
+                        'path': '/dev/nvme0n1',
+                        'type': 'db',
+                        'tags': {'PARTUUID': 'abc'},
+                    },
+                ],
+            },
+        )
+        assert zapped == ['/dev/ceph-vg/osd-block-1', '/dev/nvme0n1']
 
 
 class TestGapListTimer:
