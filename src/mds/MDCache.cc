@@ -5984,6 +5984,79 @@ void MDCache::prepare_realm_merge(SnapRealm *realm, SnapRealm *parent_realm,
   }
 }
 
+// Tell a client about a new snaprealm. The split lists every inode the client
+// has caps on under the realm, so for a client with millions of caps it may not
+// fit in the largest front a kernel client accepts. In that case, send it as
+// several splits, each with a part of the lists and the full snap trace.
+//
+// That only works if the new realm doesn't add a snapshot (can_chunk). The
+// kernel client queues cap snaps when the trace raises the realm's seq, which
+// happens on the first message only. Dirty inodes moved by the later ones would
+// be left without a cap snap, and writes done after the snapshot would silently
+// end up in it. An oversized message is rejected by the client, which is bad but
+// at least visible.
+static void send_realm_split(MDSRank *mds,
+			     client_t client,
+			     Session *session,
+			     inodeno_t split,
+			     const vector<inodeno_t>& split_inos,
+			     const vector<inodeno_t>& split_realms,
+			     const bufferlist& trace,
+			     bool can_chunk)
+{
+  const size_t limit = g_conf().get_val<Option::size_t>("mds_client_snap_max_size");
+  vector<MClientSnap::chunk_t> chunks;
+  const auto plan = MClientSnap::plan_split(split_inos.size(),
+					    split_realms.size(),
+					    trace.length(),
+					    chunks, limit);
+  if (plan != MClientSnap::split_plan_t::SINGLE &&
+      (plan == MClientSnap::split_plan_t::UNSPLITTABLE || !can_chunk)) {
+    // Send it anyway, only kernel clients have this limit.
+    mds->clog->warn() << "snaprealm " << split << " update for client."
+		      << client << " is "
+		      << MClientSnap::front_len(split_inos.size(),
+						split_realms.size(),
+						trace.length())
+		      << " bytes (" << split_inos.size() << " inodes, "
+		      << split_realms.size() << " child realms), over the limit of "
+		      << limit << " bytes, kernel clients may reject it";
+    chunks.clear();
+  }
+  if (chunks.empty()) {
+    MClientSnap::chunk_t all;
+    all.ino_count = split_inos.size();
+    all.realm_count = split_realms.size();
+    chunks.push_back(all);
+  }
+
+  dout(10) << " client." << client
+	   << " split " << split
+	   << " inos " << split_inos.size()
+	   << " realms " << split_realms.size()
+	   << " trace " << trace.length()
+	   << " messages " << chunks.size()
+	   << dendl;
+  dout(20) << " client." << client
+	   << " split " << split
+	   << " inos " << split_inos
+	   << dendl;
+
+  for (const auto& chunk : chunks) {
+    auto update = make_message<MClientSnap>(CEPH_SNAP_OP_SPLIT);
+    update->head.split = split;
+    auto ino = split_inos.begin() + chunk.ino_off;
+    update->split_inos.assign(ino, ino + chunk.ino_count);
+    auto realm = split_realms.begin() + chunk.realm_off;
+    update->split_realms.assign(realm, realm + chunk.realm_count);
+    update->bl = trace;
+    mds->send_message_client_counted(update, session);
+    if (chunks.size() > 1) {
+      mds->heartbeat_reset();
+    }
+  }
+}
+
 void MDCache::send_snaps(map<client_t,ref_t<MClientSnap>>& splits)
 {
   dout(10) << "send_snaps" << dendl;
@@ -10538,21 +10611,29 @@ void MDCache::do_realm_invalidate_and_update_notify(CInode *in, int snapop, bool
 {
   dout(10) << "do_realm_invalidate_and_update_notify " << *in->snaprealm << " " << *in << dendl;
 
-  vector<inodeno_t> split_inos;
+  // Only send a client the inodes it has caps on, it skips the others anyway.
+  map<client_t, vector<inodeno_t>> split_inos;
   vector<inodeno_t> split_realms;
 
-  if (notify_clients) {
-    if (snapop == CEPH_SNAP_OP_SPLIT) {
-      // notify clients of update|split
-      for (auto p = in->snaprealm->inodes_with_caps.begin(); !p.end(); ++p)
-	split_inos.push_back((*p)->ino());
+  if (notify_clients && snapop == CEPH_SNAP_OP_SPLIT) {
+    const int grace = mds->heartbeat_reset_grace();
+    int count = 0;
+    for (auto p = in->snaprealm->inodes_with_caps.begin(); !p.end(); ++p) {
+      const CInode *capped = *p;
+      for (const auto& q : capped->get_client_caps()) {
+	split_inos[q.first].push_back(capped->ino());
+	if (!(++count % grace)) {
+	  mds->heartbeat_reset();
+	}
+      }
+    }
 
-      for (auto& r : in->snaprealm->open_children)
-	split_realms.push_back(r->inode->ino());
+    for (auto& r : in->snaprealm->open_children) {
+      split_realms.push_back(r->inode->ino());
     }
   }
 
-  map<client_t, ref_t<MClientSnap>> updates;
+  set<client_t> clients;
   list<SnapRealm*> q;
   q.push_back(in->snaprealm);
   while (!q.empty()) {
@@ -10564,19 +10645,8 @@ void MDCache::do_realm_invalidate_and_update_notify(CInode *in, int snapop, bool
 
     if (notify_clients) {
       for (const auto& p : realm->client_caps) {
-        const auto& client = p.first;
-        const auto& caps = p.second;
-	ceph_assert(!caps.empty());
-
-        auto em = updates.emplace(std::piecewise_construct, std::forward_as_tuple(client), std::forward_as_tuple());
-        if (em.second) {
-          auto update = make_message<MClientSnap>(CEPH_SNAP_OP_SPLIT);
-	  update->head.split = in->ino();
-	  update->split_inos = split_inos;
-	  update->split_realms = split_realms;
-	  update->bl = mds->server->get_snap_trace(em.first->first, in->snaprealm);
-	  em.first->second = std::move(update);
-	}
+	ceph_assert(!p.second.empty());
+	clients.insert(p.first);
       }
     }
 
@@ -10586,8 +10656,31 @@ void MDCache::do_realm_invalidate_and_update_notify(CInode *in, int snapop, bool
       q.push_back(r);
   }
 
-  if (notify_clients)
-    send_snaps(updates);
+  if (!notify_clients) {
+    return;
+  }
+
+  dout(10) << " notifying " << clients.size() << " clients"
+	   << ", " << split_inos.size() << " with caps in the realm"
+	   << dendl;
+
+  // See send_realm_split(). A realm that is being split off has snapshots of
+  // its own only if a snapshot is what created it.
+  const bool can_chunk = in->snaprealm->srnode.snaps.empty();
+  static const vector<inodeno_t> no_inos;
+  for (const auto& client : clients) {
+    Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
+    if (!session) {
+      dout(10) << " no session for client." << client << dendl;
+      continue;
+    }
+    // Trace encoding depends on the client's snaprealm feature bit.
+    const bufferlist& trace = mds->server->get_snap_trace(session, in->snaprealm);
+    auto it = split_inos.find(client);
+    send_realm_split(mds, client, session, in->ino(),
+		     it != split_inos.end() ? it->second : no_inos,
+		     split_realms, trace, can_chunk);
+  }
 }
 
 void MDCache::send_snap_update(CInode *in, version_t stid, int snap_op)
