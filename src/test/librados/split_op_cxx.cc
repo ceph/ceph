@@ -6,6 +6,7 @@
 #include "test/librados/testcase_cxx.h"
 #include "crimson_utils.h"
 #include "cls/fifo/cls_fifo_ops.h"
+#include "cls/hello/cls_hello_ops.h"
 #include "cls/version/cls_version_ops.h"
 #include "erasure-code/consistency/RadosCommands.h"
 #include "common/ceph_json.h"
@@ -27,6 +28,14 @@ bufferlist make_pattern_bl(uint64_t len) {
   }
   bl.append(s);
   return bl;
+}
+
+// Input for cls_hello's read_extent method.
+bufferlist read_extent_input(uint64_t off, uint64_t len) {
+  bufferlist in;
+  encode(off, in);
+  encode(len, in);
+  return in;
 }
 } // namespace
 
@@ -455,6 +464,90 @@ TEST_P(LibRadosSplitOpECPP, ReadSecondShardWithVersion) {
   ObjectReadOperation read;
   read.read(get_ec_stripe_unit(), get_ec_stripe_unit(), NULL, NULL);
   ASSERT_TRUE(AssertOperateWithSplitOp(0, 2, "foo", &read, &bl, balanced_read_flags));
+}
+
+// A class method's cls_cxx_read() must return the object's data, not the data
+// of the shard that the op holding the CALL is sent to as a direct read.
+class LibRadosSplitOpECClassReadPP : public RadosTestECPP {
+protected:
+  uint64_t chunk_size = 0;
+  bufferlist written;
+
+  void SetUp() override {
+    RadosTestECPP::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+    if (!fast_ec) {
+      GTEST_SKIP() << "Pools without EC optimizations refuse cls_cxx_read()";
+    }
+    chunk_size = get_ec_stripe_unit();
+    written = make_pattern_bl(2 * ec_k * chunk_size);
+    ObjectWriteOperation write;
+    write.write(0, written);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write));
+    ensure_log_committed("foo", 0, written.length());
+  }
+
+  // Runs cls_hello's read_extent of [off, off + len) and a READ of read_len
+  // bytes at offset 0 in one op, and checks that the method got the object's
+  // data. With split ops the op must go to the OSDs as direct reads. The CALL
+  // comes first: after a READ, a class read on the primary gets no data
+  // (https://tracker.ceph.com/issues/82195).
+  void read_with_class_read(uint64_t read_len, uint64_t off, uint64_t len) {
+    ObjectReadOperation read;
+    bufferlist read_bl, method_bl;
+    int read_rval = -1, method_rval = -1;
+    bufferlist method_in = read_extent_input(off, len);
+    read.exec(hello::method::read_extent, method_in, &method_bl, &method_rval);
+    read.read(0, read_len, &read_bl, &read_rval);
+
+    int64_t direct_reads = get_perf_counter_by_path("objecter.split_op_reads");
+    ASSERT_EQ(0, ioctx.operate("foo", &read, nullptr, balanced_read_flags));
+    direct_reads = get_perf_counter_by_path("objecter.split_op_reads") - direct_reads;
+    ASSERT_EQ(split_ops, direct_reads > 0);
+
+    ASSERT_EQ(0, read_rval);
+    ASSERT_EQ(0, method_rval);
+    bufferlist expected_read, expected_method;
+    expected_read.substr_of(written, 0, read_len);
+    expected_method.substr_of(written, off, len);
+    ASSERT_TRUE(read_bl.contents_equal(expected_read));
+    ASSERT_TRUE(method_bl.contents_equal(expected_method))
+      << "class read of " << off << "~" << len << " got "
+      << method_bl.length() << " bytes";
+  }
+};
+
+// The READ covers every data shard, so the op is split and the CALL goes to
+// the primary on its sub-read.
+TEST_P(LibRadosSplitOpECClassReadPP, WholeObjectInSplitRead) {
+  SKIP_IF_CRIMSON();
+  read_with_class_read(written.length(), 0, written.length());
+}
+
+// The READ is in raw shard 0's first chunk, so the whole op goes to raw shard
+// 0, which does not hold the second chunk.
+TEST_P(LibRadosSplitOpECClassReadPP, OtherShardsChunkInSingleOp) {
+  SKIP_IF_CRIMSON();
+  read_with_class_read(chunk_size, chunk_size, chunk_size);
+}
+
+// A class read within a chunk of the shard the op is sent to is served there,
+// without sending the op again to the primary.
+TEST_P(LibRadosSplitOpECClassReadPP, OwnChunkInSingleOp) {
+  SKIP_IF_CRIMSON();
+  ObjectReadOperation read;
+  bufferlist method_bl, result_bl;
+  int method_rval = -1;
+  bufferlist method_in = read_extent_input(0, chunk_size);
+  read.exec(hello::method::read_extent, method_in, &method_bl, &method_rval);
+  read.read(0, chunk_size, nullptr, nullptr);
+  ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &read, &result_bl, balanced_read_flags));
+  ASSERT_EQ(0, method_rval);
+  bufferlist expected;
+  expected.substr_of(written, 0, chunk_size);
+  ASSERT_TRUE(method_bl.contents_equal(expected));
 }
 
 TEST_P(LibRadosSplitOpECPP, XattrReads) {
@@ -1069,5 +1162,6 @@ TEST_P(LibRadosSplitOpZoneStats, Zone1MultiChunkDataSubReadsStayInZone1)
 
 INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosSplitOpPP);
 INSTANTIATE_TEST_SUITE_P_EC(LibRadosSplitOpECPP);
+INSTANTIATE_TEST_SUITE_P_EC(LibRadosSplitOpECClassReadPP);
 INSTANTIATE_TEST_SUITE_P_EC(LibRadosSplitOpZone);
 INSTANTIATE_TEST_SUITE_P_EC(LibRadosSplitOpZoneStats);
