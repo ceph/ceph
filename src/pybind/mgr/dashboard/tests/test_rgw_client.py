@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from .. import mgr
 from ..exceptions import DashboardException
+from ..rest_client import RequestException
 from ..services.rgw_client import NoRgwDaemonsException, RgwClient, \
     RgwMultisite, _determine_rgw_addr, _parse_frontend_config, \
     append_rgw_realm_zone
@@ -415,6 +416,67 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
             instance = RgwClient.admin_instance()
         is_reachable.assert_not_called()
         self.assertEqual(instance.daemon.name, 'daemon1')
+
+    LIST_OBJECTS_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>b1</Name><Prefix>logs/</Prefix><KeyCount>3</KeyCount><MaxKeys>2</MaxKeys>
+  <IsTruncated>true</IsTruncated><NextContinuationToken>tok2</NextContinuationToken>
+  <Contents><Key>logs/a.txt</Key><LastModified>2026-01-01T10:00:00.000Z</LastModified>
+    <ETag>&quot;abc&quot;</ETag><Size>12</Size><StorageClass>STANDARD</StorageClass></Contents>
+  <CommonPrefixes><Prefix>logs/2026/</Prefix></CommonPrefixes>
+  <CommonPrefixes><Prefix>logs/2027/</Prefix></CommonPrefixes>
+</ListBucketResult>"""
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_list_objects(self, mock_do_request):
+        client = RgwClient.admin_instance()
+        mock_do_request.reset_mock()
+        mock_do_request.return_value = self.LIST_OBJECTS_XML
+
+        result = client.list_objects('b1', prefix='logs/', delimiter='/', max_keys=2,
+                                     continuation_token='tok1')
+
+        args = mock_do_request.call_args[0]
+        self.assertEqual(args[0], 'get')
+        self.assertEqual(args[1], '/b1')
+        self.assertEqual(args[2], {'list-type': 2, 'max-keys': 2, 'prefix': 'logs/',
+                                   'delimiter': '/', 'continuation-token': 'tok1'})
+        self.assertEqual(result, {
+            'objects': [{'key': 'logs/a.txt', 'size': 12, 'etag': 'abc',
+                         'last_modified': '2026-01-01T10:00:00.000Z',
+                         'storage_class': 'STANDARD'}],
+            'common_prefixes': ['logs/2026/', 'logs/2027/'],
+            'is_truncated': True,
+            'key_count': 3,
+            'prefix': 'logs/',
+            'next_continuation_token': 'tok2',
+        })
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_list_objects_empty_bucket(self, mock_do_request):
+        client = RgwClient.admin_instance()
+        mock_do_request.reset_mock()
+        mock_do_request.return_value = (
+            b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            b'<Name>b1</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>'
+            b'</ListBucketResult>')
+
+        result = client.list_objects('b1')
+
+        self.assertEqual(result['objects'], [])
+        self.assertEqual(result['common_prefixes'], [])
+        self.assertFalse(result['is_truncated'])
+        self.assertIsNone(result['next_continuation_token'])
+        self.assertEqual(mock_do_request.call_args[0][2], {'list-type': 2, 'max-keys': 1000})
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_list_objects_request_error(self, mock_do_request):
+        client = RgwClient.admin_instance()
+        mock_do_request.side_effect = RequestException('NoSuchBucket', 404)
+
+        with self.assertRaises(DashboardException) as ctx:
+            client.list_objects('missing')
+        self.assertEqual(ctx.exception.status, 404)
 
 
 class RgwClientHelperTest(TestCase):

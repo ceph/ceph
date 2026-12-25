@@ -23271,6 +23271,169 @@ paths:
       - jwt: []
       tags:
       - RgwBucket
+  /api/rgw/bucket/{bucket}/object:
+    get:
+      description: "\n        List objects using S3 ListObjectsV2 pagination. Keys\
+        \ are always\n        returned in ascending lexicographic order: S3 has no\
+        \ server-side\n        sorting, so any other ordering has to be applied by\
+        \ the client.\n        "
+      parameters:
+      - description: Bucket name, [<tenant>/]<bucket>
+        in: path
+        name: bucket
+        required: true
+        schema:
+          type: string
+      - allowEmptyValue: true
+        description: Only return keys starting with this prefix
+        in: query
+        name: prefix
+        schema:
+          type: string
+      - allowEmptyValue: true
+        description: Group keys sharing the prefix up to this delimiter into common
+          prefixes
+        in: query
+        name: delimiter
+        schema:
+          type: string
+      - default: 1000
+        description: Maximum number of entries per page (1-1000)
+        in: query
+        name: max_keys
+        schema:
+          type: integer
+      - allowEmptyValue: true
+        description: Token returned by the previous page
+        in: query
+        name: continuation_token
+        schema:
+          type: string
+      - allowEmptyValue: true
+        description: Name of the daemon
+        in: query
+        name: daemon_name
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                properties:
+                  common_prefixes:
+                    description: Keys grouped by the delimiter ("folders")
+                    items:
+                      type: string
+                    type: array
+                  is_truncated:
+                    description: True if more results are available
+                    type: boolean
+                  key_count:
+                    description: Number of entries (objects and common prefixes) returned
+                    type: integer
+                  next_continuation_token:
+                    description: Token to pass as continuation_token to get the next
+                      page
+                    type: string
+                  objects:
+                    description: Objects matching the request
+                    items:
+                      properties:
+                        etag:
+                          description: Object ETag
+                          type: string
+                        key:
+                          description: Object key
+                          type: string
+                        last_modified:
+                          description: Last modification time (ISO 8601)
+                          type: string
+                        size:
+                          description: Object size in bytes
+                          type: integer
+                        storage_class:
+                          description: Storage class
+                          type: string
+                      required: &id173
+                      - key
+                      - size
+                      - last_modified
+                      - etag
+                      - storage_class
+                      type: object
+                    type: array
+                  prefix:
+                    description: Prefix used for the request
+                    type: string
+                required: &id174
+                - objects
+                - common_prefixes
+                - is_truncated
+                - key_count
+                - prefix
+                - next_continuation_token
+                type: object
+            application/vnd.ceph.api.v1.0+json:
+              schema:
+                properties:
+                  common_prefixes:
+                    description: Keys grouped by the delimiter ("folders")
+                    items:
+                      type: string
+                    type: array
+                  is_truncated:
+                    description: True if more results are available
+                    type: boolean
+                  key_count:
+                    description: Number of entries (objects and common prefixes) returned
+                    type: integer
+                  next_continuation_token:
+                    description: Token to pass as continuation_token to get the next
+                      page
+                    type: string
+                  objects:
+                    description: Objects matching the request
+                    items:
+                      properties:
+                        etag:
+                          description: Object ETag
+                          type: string
+                        key:
+                          description: Object key
+                          type: string
+                        last_modified:
+                          description: Last modification time (ISO 8601)
+                          type: string
+                        size:
+                          description: Object size in bytes
+                          type: integer
+                        storage_class:
+                          description: Storage class
+                          type: string
+                      required: *id173
+                      type: object
+                    type: array
+                  prefix:
+                    description: Prefix used for the request
+                    type: string
+                required: *id174
+                type: object
+          description: OK
+        '400':
+          description: Operation exception. Please check the response body for details.
+        '401':
+          description: Unauthenticated access. Please login first.
+        '403':
+          description: Unauthorized access. Please check your permissions.
+        '500':
+          description: Unexpected error. Please check the response body for the stack
+            trace.
+      security:
+      - jwt: []
+      summary: List the objects of a bucket
+      tags:
+      - RgwObject
   /api/rgw/bucket/{uid}/ratelimit:
     get:
       parameters:
@@ -32172,6 +32335,8 @@ tags:
   name: RgwMirrorPerfCounter
 - description: RGW Multisite Management API
   name: RgwMultisite
+- description: RGW Object Management API
+  name: RgwObject
 - description: Rgw Perf Counters Management API
   name: RgwPerfCounter
 - description: '*No description available*'
