@@ -27,7 +27,9 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/uio.h>
+#include <condition_variable>
 #include <iostream>
+#include <mutex>
 #include <vector>
 #include "json_spirit/json_spirit.h"
 
@@ -1182,6 +1184,86 @@ TEST(FSCrypt, SetPolicyAlreadyExistIgnorePadding) {
   ASSERT_EQ(0, r);
   ASSERT_EQ(0, arg.removal_status_flags);
 
+  ASSERT_EQ(0, ceph_rmdir(cmount, dir_path.c_str()));
+  ceph_shutdown(cmount);
+}
+
+TEST(FSCrypt, NonblockingShortReadResult) {
+  struct ceph_mount_info* cmount;
+  ASSERT_EQ(0, ceph_create(&cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  // read through C_Read_Sync_NonBlocking, as a client without Fc does
+  ASSERT_EQ(0, ceph_conf_set(cmount, "client_debug_force_sync_read", "true"));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  string dir_path = get_unique_dir_name();
+  ASSERT_EQ(0, ceph_mkdir(cmount, dir_path.c_str(), 0777));
+  int fd = ceph_open(cmount, dir_path.c_str(), O_DIRECTORY, 0);
+  ASSERT_LE(0, fd);
+  char keyid[FSCRYPT_KEY_IDENTIFIER_SIZE];
+  ASSERT_EQ(0, ceph_add_fscrypt_key(cmount, fscrypt_key, sizeof(fscrypt_key), keyid, 1299));
+  struct fscrypt_policy_v2 policy;
+  populate_policy(keyid, &policy);
+  ASSERT_EQ(0, ceph_set_fscrypt_policy_v2(cmount, fd, &policy));
+  ceph_close(cmount, fd);
+
+  // 10 bytes of data in block 0, then extend the file to 5000 bytes so
+  // that block 1 (4096..8191) is a hole
+  string file_path = dir_path + "/file1";
+  fd = ceph_open(cmount, file_path.c_str(), O_RDWR|O_CREAT|O_TRUNC, 0600);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(10, ceph_write(cmount, fd, fscrypt_key, 10, 0));
+  ASSERT_EQ(0, ceph_ftruncate(cmount, fd, 5000));
+  ASSERT_EQ(0, ceph_fsync(cmount, fd, 0));
+  ceph_close(cmount, fd);
+
+  UserPerm *perms = ceph_mount_perms(cmount);
+  Inode *root, *dir, *file;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
+  ASSERT_EQ(0, ceph_ll_lookup(cmount, root, dir_path.c_str(), &dir, &stx,
+                              CEPH_STATX_INO, 0, perms));
+  ASSERT_EQ(0, ceph_ll_lookup(cmount, dir, "file1", &file, &stx,
+                              CEPH_STATX_INO, 0, perms));
+  Fh *fh;
+  ASSERT_EQ(0, ceph_ll_open(cmount, file, O_RDONLY, &fh, perms));
+
+  // the read ends at EOF in the hole: 900 logical bytes, not the 904
+  // bytes of physical data and zero fill up to EOF behind them
+  char buf[900];
+  memset(buf, 0xff, sizeof(buf));
+  struct iovec iov = { buf, sizeof(buf) };
+  struct ceph_ll_io_info io_info = {};
+  static std::mutex mtx;
+  static std::condition_variable cond;
+  static bool done;
+  done = false;
+  io_info.callback = [](struct ceph_ll_io_info *) {
+    std::lock_guard l(mtx);
+    done = true;
+    cond.notify_all();
+  };
+  io_info.iov = &iov;
+  io_info.iovcnt = 1;
+  io_info.off = 4100;
+  io_info.fh = fh;
+  io_info.write = false;
+  ASSERT_EQ(0, ceph_ll_nonblocking_readv_writev(cmount, &io_info));
+  {
+    std::unique_lock l(mtx);
+    cond.wait(l, [] { return done; });
+  }
+  ASSERT_EQ((int64_t)sizeof(buf), io_info.result);
+  for (char c : buf) {
+    ASSERT_EQ(0, c);
+  }
+
+  ASSERT_EQ(0, ceph_ll_close(cmount, fh));
+  ceph_ll_put(cmount, file);
+  ceph_ll_put(cmount, dir);
+  ceph_ll_put(cmount, root);
+  ASSERT_EQ(0, ceph_unlink(cmount, file_path.c_str()));
   ASSERT_EQ(0, ceph_rmdir(cmount, dir_path.c_str()));
   ceph_shutdown(cmount);
 }
