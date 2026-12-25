@@ -394,6 +394,9 @@ void IOHandler::do_set_io_state(
     ceph_assert_always(frame_assembler->is_socket_valid());
     frame_assembler->shutdown_socket<false>(nullptr);
   } else {
+    // from delay: dispatch_accept() may have set it already, and the protocol
+    // has failed or closed before it was ready to open
+    protocol_is_connected = false;
     assert(fa == nullptr);
   }
 
