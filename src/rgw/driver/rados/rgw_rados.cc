@@ -4955,8 +4955,15 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
   // a lookup in the callback would block the http manager thread that serves it
   const bool new_identity = src_obj.bucket.marker != dest_obj.bucket.marker ||
                             src_obj.key.name != dest_obj.key.name;
+  // CopyObject applies the encryption of its request, sync has none to apply
+  const bool request_crypt = dp_factory && dp_factory->need_crypt();
+  // these have to match the data as it was stored
+  auto describes_data = [] (const auto& attr) {
+    return attr.first == RGW_ATTR_ETAG || attr.first == RGW_ATTR_COMPRESSION ||
+           attr.first.starts_with(RGW_ATTR_CRYPT_PREFIX);
+  };
   uint64_t src_size = 0;
-  std::string src_salt;
+  rgw::sal::Attrs src_data_attrs;
   uint64_t reencrypt_size = 0;
   rgw::sal::Attrs reencrypt_attrs;
   std::optional<RGWSyncReencryptDPF> sync_dpf;
@@ -4965,14 +4972,16 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
 
   RGWRadosPutObj cb(rctx.dpp, cct, plugin, compressor, &processor, progress_cb, progress_data,
                     [&](map<string, bufferlist>& obj_attrs) {
-                      // each write has its own salt. a cloud restore keeps the salt,
-                      // but changes the size
-                      if (reencrypt &&
-                          (get_str_attribute(obj_attrs, RGW_ATTR_CRYPT_SALT) != src_salt ||
-                           cb.get_obj_size() != src_size)) {
-                        ldpp_dout(rctx.dpp, 5) << "source changed while fetching "
-                          << fetched_obj << dendl;
-                        return -EBUSY;
+                      // the filters were set up from the first response, and only
+                      // work for data that was stored the same way
+                      if (reencrypt) {
+                        rgw::sal::Attrs data_attrs = obj_attrs;
+                        std::erase_if(data_attrs, std::not_fn(describes_data));
+                        if (data_attrs != src_data_attrs || cb.get_obj_size() != src_size) {
+                          ldpp_dout(rctx.dpp, 5) << "source changed while fetching "
+                            << fetched_obj << dendl;
+                          return -EBUSY;
+                        }
                       }
 
                       const rgw_placement_rule *ptail_rule;
@@ -4990,10 +4999,16 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                         return ret;
                       }
 
-                      if (const auto mode = get_str_attribute(obj_attrs, RGW_ATTR_CRYPT_MODE);
-                          !reencrypt && new_identity && is_aead_mode(mode)) {
+                      const auto mode = get_str_attribute(obj_attrs, RGW_ATTR_CRYPT_MODE);
+                      const bool copy_crypt = request_crypt || (dp_factory && !mode.empty());
+                      if (!reencrypt && (copy_crypt || (new_identity && is_aead_mode(mode)))) {
+                        // the data of a cloud-tiered object isn't here to encrypt
+                        if (copy_crypt && !cb.get_obj_size() &&
+                            obj_attrs.count(RGW_ATTR_CLOUD_TIER_TYPE)) {
+                          return -ERR_INVALID_OBJECT_STATE;
+                        }
                         // only CopyObject has the key of sse-c objects
-                        if (!missing_key && (dp_factory || mode != "SSE-C-AES256-GCM")) {
+                        if (!missing_key && (copy_crypt || mode != "SSE-C-AES256-GCM")) {
                           reencrypt_attrs = std::move(obj_attrs);
                           return -EBUSY;
                         }
@@ -5006,7 +5021,8 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                       processor.set_tail_placement(*ptail_rule);
 
                       const auto& compression_type = svc.zone->get_zone_params().get_compression_type(*ptail_rule);
-                      if (compression_type != "none") {
+                      // dp_factory compresses the data it re-encrypts
+                      if (compression_type != "none" && !reencrypt) {
                         plugin = Compressor::create(cct, compression_type);
                         if (!plugin) {
                           ldpp_dout(rctx.dpp, 1) << "Cannot load plugin for compression type "
@@ -5068,7 +5084,8 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                                  &accounted_size, nullptr, nullptr, rctx.y);
     if (!reencrypt_attrs.empty() && !reencrypt) {
       reencrypt_size = src_size = cb.get_obj_size();
-      src_salt = get_str_attribute(reencrypt_attrs, RGW_ATTR_CRYPT_SALT);
+      src_data_attrs = reencrypt_attrs;
+      std::erase_if(src_data_attrs, std::not_fn(describes_data));
       if (!dp_factory) {
         // vault transit wraps a key for each object. caching those can exceed the
         // quota of the kernel keyring, which turns the cache off for all requests
@@ -5242,10 +5259,6 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
   }
 
   if (reencrypt) {
-    // these have to match the data as it was stored
-    auto describes_data = [] (const auto& attr) {
-      return attr.first == RGW_ATTR_COMPRESSION || attr.first.starts_with(RGW_ATTR_CRYPT_PREFIX);
-    };
     std::erase_if(attrs, describes_data);
     std::erase_if(reencrypt_attrs, std::not_fn(describes_data));
     attrs.merge(reencrypt_attrs);
