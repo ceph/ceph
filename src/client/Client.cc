@@ -1205,6 +1205,33 @@ void Client::update_inode_file_time(Inode *in, int issued, uint64_t time_warp_se
   }
 }
 
+/*
+ * Take the fragtree of a directory from an inode stat.  An MDS normally
+ * learns the splits of a dirfrag that another MDS is auth for only when
+ * the dirfragtree lock changes state, so the tree in its reply can lack
+ * dirfrags that the client has learned from the DirStats of other
+ * replies.  Keep those dirfrags, together with the MDS they live on,
+ * as long as they lie within a leaf of the new tree; dropping them
+ * would send every request in them to the directory's MDS, which
+ * forwards it.  A dirfrag the new tree splits further is dropped; one
+ * merged away since is kept until the DirStat of a reply in it
+ * replaces it.
+ */
+void Client::_update_dirfragtree(Inode *in, const fragtree_t& tree)
+{
+  frag_vec_t keep;
+  for (const auto& [fg, mds] : in->fragmap) {
+    frag_vec_t leaves;
+    tree.get_leaves_under(fg, leaves);
+    if (leaves.empty())   // fg lies within a leaf of the new tree
+      keep.push_back(fg);
+  }
+  in->dirfragtree = tree;
+  for (const auto& fg : keep)
+    in->dirfragtree.force_to_leaf(cct, fg);
+  _fragmap_remove_non_leaves(in);
+}
+
 void Client::_fragmap_remove_non_leaves(Inode *in)
 {
   for (map<frag_t,int>::iterator p = in->fragmap.begin(); p != in->fragmap.end(); )
@@ -1331,8 +1358,7 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
     }
     // move me if/when version reflects fragtree changes.
     if (in->dirfragtree != st->dirfragtree) {
-      in->dirfragtree = st->dirfragtree;
-      _fragmap_remove_non_leaves(in);
+      _update_dirfragtree(in, st->dirfragtree);
     }
   }
 

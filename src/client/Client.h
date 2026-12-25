@@ -2199,6 +2199,7 @@ private:
   void _closedir(dir_result_t *dirp);
 
   // other helpers
+  void _update_dirfragtree(Inode *in, const fragtree_t& tree);
   void _fragmap_remove_non_leaves(Inode *in);
   void _fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds);
 
