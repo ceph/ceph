@@ -60,6 +60,21 @@ void PreAcquireRequest<I>::handle_prepare_lock(int r) {
   CephContext *cct = m_image_ctx.cct;
   ldout(cct, 10) << "r=" << r << dendl;
 
+  if (r < 0) {
+    if (r == -ESHUTDOWN) {
+      ldout(cct, 5) << "image is shutting down, aborting lock acquire"
+                    << dendl;
+      // On Linux ESHUTDOWN == EBLOCKLISTED == 108; map to -ERESTART to avoid
+      // misreporting -EBLOCKLISTED in callers such as Operations/ImageDispatch.
+      r = -ERESTART;
+    } else {
+      lderr(cct) << "failed to prepare lock: " << cpp_strerror(r) << dendl;
+    }
+    save_result(r);
+    finish();
+    return;
+  }
+
   send_flush_notifies();
 }
 

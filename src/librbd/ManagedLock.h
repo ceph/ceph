@@ -94,6 +94,12 @@ protected:
     ceph_assert(m_state == STATE_ACQUIRING);
     m_state = STATE_POST_ACQUIRING;
   }
+  inline void set_state_releasing() {
+    ceph_assert(ceph_mutex_is_locked(m_lock));
+    ceph_assert(m_state == STATE_POST_ACQUIRING ||
+                m_state == STATE_PRE_RELEASING);
+    m_state = STATE_RELEASING;
+  }
 
   bool is_state_shutdown() const;
   inline bool is_state_acquiring() const {

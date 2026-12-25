@@ -50,9 +50,6 @@ PostAcquireRequest<I>::PostAcquireRequest(I &image_ctx, Context *on_acquire,
 
 template <typename I>
 PostAcquireRequest<I>::~PostAcquireRequest() {
-  if (!m_prepare_lock_completed) {
-    m_image_ctx.state->handle_prepare_lock_complete();
-  }
   delete m_on_acquire;
 }
 
@@ -338,8 +335,9 @@ void PostAcquireRequest<I>::apply() {
     m_image_ctx.journal = m_journal;
   }
 
-  m_prepare_lock_completed = true;
-  m_image_ctx.state->handle_prepare_lock_complete();
+  if (m_journal != nullptr) {
+    m_image_ctx.state->handle_prepare_lock_complete();
+  }
 }
 
 template <typename I>
