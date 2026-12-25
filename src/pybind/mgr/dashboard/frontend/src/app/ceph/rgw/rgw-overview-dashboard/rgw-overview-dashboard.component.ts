@@ -1,7 +1,7 @@
 import { Component, OnDestroy, OnInit } from '@angular/core';
 
 import _ from 'lodash';
-import { Observable, ReplaySubject, Subject, Subscription, combineLatest, of } from 'rxjs';
+import { Observable, ReplaySubject, Subject, Subscription, of } from 'rxjs';
 
 import { Permissions } from '~/app/shared/models/permissions';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
@@ -20,6 +20,7 @@ import { ChartPoint } from '~/app/shared/models/area-chart-point';
 import {
   catchError,
   distinctUntilChanged,
+  exhaustMap,
   filter,
   shareReplay,
   skip,
@@ -40,17 +41,16 @@ import { PerformanceCardService } from '~/app/shared/api/performance-card.servic
 export class RgwOverviewDashboardComponent implements OnInit, OnDestroy {
   icons = Icons;
 
-  interval = new Subscription();
   permissions: Permissions;
-  rgwDaemonCount = 0;
+  rgwDaemonCount: number | null = null;
   rgwRealmCount = 0;
   rgwZonegroupCount = 0;
   rgwZoneCount = 0;
-  rgwBucketCount = 0;
-  objectCount = 0;
-  UserCount = 0;
-  totalPoolUsedBytes = 0;
-  averageObjectSize = 0;
+  rgwBucketCount: number | null = null;
+  objectCount: number | null = null;
+  UserCount: number | null = null;
+  totalPoolUsedBytes: number | null = null;
+  averageObjectSize: number | null = null;
   realmData: any;
   realmSub: Subscription;
   multisiteInfo: object[] = [];
@@ -77,7 +77,6 @@ export class RgwOverviewDashboardComponent implements OnInit, OnDestroy {
   loading = false;
   multisiteSyncStatus$: Observable<any>;
   subject = new ReplaySubject<void>();
-  fetchDataSub: Subscription;
   private destroy$ = new Subject<void>();
 
   constructor(
@@ -97,21 +96,35 @@ export class RgwOverviewDashboardComponent implements OnInit, OnDestroy {
   }
 
   ngOnInit() {
-    this.interval = this.refreshIntervalService.intervalData$.subscribe(() => {
-      this.fetchDataSub = combineLatest([
-        this.rgwDaemonService.list(),
-        this.rgwBucketService.getTotalBucketsAndUsersLength()
-      ]).subscribe(([daemonData, bucketData]) => {
-        this.rgwDaemonCount = daemonData.length;
-        this.rgwBucketCount = bucketData.buckets_count;
-        this.UserCount = bucketData.users_count;
-        this.objectCount = bucketData.objects_count || 0;
-        this.totalPoolUsedBytes = bucketData.objects_size || 0;
-        this.averageObjectSize =
-          this.objectCount > 0 ? this.totalPoolUsedBytes / this.objectCount : 0;
+    const refresh$ = this.refreshIntervalService.intervalData$;
+    // A slow statistics request must neither block gateway updates nor overlap the next poll.
+    refresh$
+      .pipe(
+        exhaustMap(() => this.rgwDaemonService.list().pipe(catchError(() => of(null)))),
+        takeUntil(this.destroy$)
+      )
+      .subscribe((daemons) => {
+        this.rgwDaemonCount = daemons?.length ?? null;
       });
-      this.getSyncStatus();
-    });
+    refresh$
+      .pipe(
+        exhaustMap(() =>
+          this.rgwBucketService.getTotalBucketsAndUsersLength().pipe(catchError(() => of(null)))
+        ),
+        takeUntil(this.destroy$)
+      )
+      .subscribe((stats) => {
+        this.rgwBucketCount = stats?.buckets_count ?? null;
+        this.UserCount = stats?.users_count ?? null;
+        this.objectCount = stats?.objects_count ?? null;
+        this.totalPoolUsedBytes = stats?.objects_size ?? null;
+        this.averageObjectSize = null;
+        if (this.objectCount !== null && this.totalPoolUsedBytes !== null) {
+          this.averageObjectSize =
+            this.objectCount > 0 ? this.totalPoolUsedBytes / this.objectCount : 0;
+        }
+      });
+    refresh$.pipe(takeUntil(this.destroy$)).subscribe(() => this.getSyncStatus());
     this.realmSub = this.rgwRealmService.list().subscribe((data: any) => {
       this.rgwRealmCount = data['realms'].length || 0;
     });
@@ -166,11 +179,9 @@ export class RgwOverviewDashboardComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy() {
-    this.interval?.unsubscribe();
     this.realmSub?.unsubscribe();
     this.ZonegroupSub?.unsubscribe();
     this.ZoneSUb?.unsubscribe();
-    this.fetchDataSub?.unsubscribe();
     this.destroy$.next();
     this.destroy$.complete();
     this.prometheusService?.unsubscribe();
