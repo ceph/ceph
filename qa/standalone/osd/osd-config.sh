@@ -90,6 +90,48 @@ function TEST_default_adjustment() {
     [ "$c" = "true" ] || return 1
 }
 
+# A config change that arrives while the OSD stops waits for osd_lock in
+# OSD::handle_conf_change(), and the stop must not wait for that change.
+function TEST_shutdown_during_config_changes() {
+    local dir=$1
+
+    run_mon $dir a || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 --osd-fast-shutdown=false || return 1
+    for ((stop = 1; stop <= 3; stop++)); do
+        python3 -c '
+import json, itertools, socket, sys
+for value in itertools.cycle(("false", "true")):
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(sys.argv[1])
+            s.sendall(json.dumps({"prefix": "config set",
+                                  "var": "osd_enable_op_tracker",
+                                  "val": [value]}).encode() + b"\0")
+            while s.recv(4096):
+                pass
+    except OSError:
+        break
+' $(get_asok_path osd.0) &
+        local setter=$!
+        sleep 1
+        local pid=$(cat $dir/osd.0.pid)
+        kill -TERM $pid || return 1
+        for ((i = 0; i < 60; i++)); do
+            kill -0 $pid 2>/dev/null || break
+            sleep 1
+        done
+        kill $setter 2>/dev/null
+        wait $setter 2>/dev/null
+        if kill -0 $pid 2>/dev/null; then
+            echo "stop $stop: osd.0 (pid $pid) still runs 60s after SIGTERM"
+            return 1
+        fi
+        activate_osd $dir 0 --osd-fast-shutdown=false || return 1
+    done
+    test $(grep -c 'noting clean unmount' $dir/osd.0.log) = 3 || return 1
+}
+
 main osd-config "$@"
 
 # Local Variables:
