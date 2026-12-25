@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A gateway now refuses requests that need to decrypt, or to encrypt
+          parts for, an object or multipart upload whose stored encryption mode it
+          does not recognize, answering 501 NotImplemented. It used to handle such an
+          object as unencrypted: in a zone where a newer gateway writes a mode an
+          older one does not know, the older one returned the stored ciphertext as
+          the object's data, copied it into the destination of CopyObject and
+          UploadPartCopy, and stored UploadPart data in the clear.
