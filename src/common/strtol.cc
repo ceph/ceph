@@ -263,20 +263,20 @@ T strict_si_cast(std::string_view str, std::string *err)
   }
   std::string_view n = str;
   int m = 0;
-  // deal with unit prefix is there is one
+  // deal with SI multiplier suffix if there is one (K/M/G/... or lowercase)
   if (str.find_first_not_of("0123456789+-") != std::string_view::npos) {
-    const char &u = str.back();
-    if (u == 'K')
+    const char u = str.back();
+    if (u == 'K' || u == 'k')
       m = 3;
-    else if (u == 'M')
+    else if (u == 'M' || u == 'm')
       m = 6;
-    else if (u == 'G')
+    else if (u == 'G' || u == 'g')
       m = 9;
-    else if (u == 'T')
+    else if (u == 'T' || u == 't')
       m = 12;
-    else if (u == 'P')
+    else if (u == 'P' || u == 'p')
       m = 15;
-    else if (u == 'E')
+    else if (u == 'E' || u == 'e')
       m = 18;
     else if (u != 'B') {
       *err = "strict_si_cast: unit prefix not recognized";

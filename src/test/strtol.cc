@@ -336,6 +336,13 @@ TEST(SIStrToLL, WithUnits) {
   units["T"] = pow(10, 12);
   units["P"] = pow(10, 15);
   units["E"] = pow(10, 18);
+  // lowercase multipliers (e.g. 100k) for int/uint option convenience
+  units["k"] = pow(10, 3);
+  units["m"] = pow(10, 6);
+  units["g"] = pow(10, 9);
+  units["t"] = pow(10, 12);
+  units["p"] = pow(10, 15);
+  units["e"] = pow(10, 18);
 
   for (std::map<std::string,long long>::iterator p = units.begin();
        p != units.end(); ++p) {
@@ -363,17 +370,10 @@ TEST(SIStrToLL, Error) {
   test_strict_sistrtoll_err("1024F");
   test_strict_sistrtoll_err("QDDSA");
   test_strict_sistrtoll_err("1b");
-  test_strict_sistrtoll_err("100k");
-  test_strict_sistrtoll_err("1000m");
-  test_strict_sistrtoll_err("1g");
-  test_strict_sistrtoll_err("20t");
-  test_strict_sistrtoll_err("100p");
-  test_strict_sistrtoll_err("1000e");
   test_strict_sistrtoll_err("B");
   test_strict_sistrtoll_err("M");
   test_strict_sistrtoll_err("BM");
   test_strict_sistrtoll_err("B0wef");
-  test_strict_sistrtoll_err("0m");
   test_strict_sistrtoll_err("-1"); // it returns uint64_t
   test_strict_sistrtoll_err("-1K");
   test_strict_sistrtoll_err("1Bi");
@@ -389,6 +389,7 @@ TEST(SIStrToLL, Error) {
   test_strict_sistrtoll_err("1B");
   // the upper bound of uint64_t is 2^64 = 4E, so 1024E overflows
   test_strict_sistrtoll_err("1024E"); // overflows after adding the suffix
+  test_strict_sistrtoll_err("1024e");
 }
 
 // since strict_sistrtoll is an alias of strict_si_cast<uint64_t>(), quite a few
