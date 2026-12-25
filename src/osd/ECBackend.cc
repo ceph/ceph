@@ -450,7 +450,7 @@ void ECBackend::handle_sub_write(
 
   // flag set to true during async recovery
   bool async = false;
-  pg_missing_tracker_t pmissing = get_parent()->get_local_missing();
+  const pg_missing_tracker_t &pmissing = get_parent()->get_local_missing();
   if (pmissing.is_missing(op.soid)) {
     async = true;
     dout(30) << __func__ << " is_missing " <<
