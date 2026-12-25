@@ -1,0 +1,245 @@
+@if (allowQoS || allowIops) {
+  <form
+    name="rateLimitForm"
+    #formDir="ngForm"
+    [formGroup]="rateLimitForm"
+    novalidate
+  >
+    <!-- Apply limit to - dropdown at top (only for cluster type) -->
+    @if (type === nfsType?.cluster) {
+      <div class="form-item">
+        <cds-select
+          formControlName="qos_type"
+          cdValidate
+          #qosTypeRef="cdValidate"
+          label="Apply limit to"
+          i18n-label
+          id="qos_type"
+          [invalid]="qosTypeRef.isInvalid"
+          [invalidText]="qosTypeError"
+          (change)="registerQoSChange($event.target.value)"
+        >
+          @for (t of qosType; track t.value) {
+            <option [value]="t.value">{{ t.key }}</option>
+          }
+        </cds-select>
+        <ng-template #qosTypeError>
+          @if (rateLimitForm.showError('qos_type', formDir, 'required')) {
+            <ng-container i18n>This field is required.</ng-container>
+          }
+        </ng-template>
+      </div>
+    }
+
+    <!-- Bandwidth limit -->
+    @if (showBwLimit) {
+      <div class="form-item">
+        <div
+          class="cds--type-heading-compact-01"
+          i18n
+        >
+          Bandwidth limit
+        </div>
+        <p
+          class="cds--type-body-compact-01 cds-mt-3"
+          i18n
+        >
+          Limit the amount of data transferred each second.
+        </p>
+        <cds-toggle
+          [checked]="bwEnabled"
+          (checkedChange)="onBandwidthToggle()"
+          size="sm"
+          [onText]="toggleOnText"
+          [offText]="toggleOffText"
+          ariaLabel="Bandwidth limit"
+          i18n-ariaLabel
+        ></cds-toggle>
+      </div>
+
+      @if (bwEnabled && combinedBwCtrl) {
+        <cd-alert-panel
+          type="info"
+          i18n
+          >Combined read/write bandwidth limits are configured. Editing the fields below will
+          replace them with separate read and write limits.</cd-alert-panel
+        >
+      }
+
+      <!-- Bandwidth Settings: Shares -->
+      @if (showShareBw) {
+        <div
+          class="cds--type-heading-compact-01 cds-mt-5 cds-mb-3"
+          i18n
+        >
+          Shares
+        </div>
+        <ng-container
+          *ngTemplateOutlet="bwFieldsTemplate; context: { fields: shareBwFields }"
+        ></ng-container>
+      }
+
+      <!-- Bandwidth Settings: Clients -->
+      @if (showClientBw) {
+        <div
+          class="cds--type-heading-compact-01 cds-mt-5 cds-mb-3"
+          i18n
+        >
+          Clients
+        </div>
+        <ng-container
+          *ngTemplateOutlet="bwFieldsTemplate; context: { fields: clientBwFields }"
+        ></ng-container>
+      }
+    }
+
+    <!-- IOPS limit -->
+    @if (showIopsLimit) {
+      <div class="form-item cds-mt-5">
+        <div
+          class="cds--type-heading-compact-01"
+          i18n
+        >
+          IOPS limit
+        </div>
+        <p
+          class="cds--type-body-compact-01 cds-mt-3"
+          i18n
+        >
+          Set the maximum number of I/O operations allowed per second.
+        </p>
+        <cds-toggle
+          [checked]="iopsEnabled"
+          (checkedChange)="onIopsToggle()"
+          size="sm"
+          [onText]="toggleOnText"
+          [offText]="toggleOffText"
+          ariaLabel="IOPS limit"
+          i18n-ariaLabel
+        ></cds-toggle>
+      </div>
+
+      <!-- IOPS Settings: Shares -->
+      @if (showShareIops) {
+        <div
+          class="cds--type-heading-compact-01 cds-mt-5"
+          i18n
+        >
+          Shares
+        </div>
+        <div class="form-item cds-mt-3">
+          <cds-number
+            formControlName="max_export_iops"
+            cdValidate
+            #exportIopsRef="cdValidate"
+            label="Maximum IOPS per share"
+            i18n-label
+            cdRequiredField="Maximum IOPS per share"
+            [min]="10"
+            [max]="1638400"
+            helperText="Enter a value from 10 to 1,638,400."
+            i18n-helperText
+            [invalid]="exportIopsRef.isInvalid"
+            [invalidText]="exportIopsError"
+          ></cds-number>
+          <ng-template #exportIopsError>
+            @if (rateLimitForm.showError('max_export_iops', formDir, 'required')) {
+              <ng-container i18n>This field is required.</ng-container>
+            }
+            @if (rateLimitForm.get('max_export_iops').hasError('min')) {
+              <ng-container i18n>Minimum value is 10 IOPS.</ng-container>
+            }
+            @if (rateLimitForm.get('max_export_iops').hasError('max')) {
+              <ng-container i18n>Maximum value is 1,638,400 IOPS.</ng-container>
+            }
+          </ng-template>
+        </div>
+      }
+
+      <!-- IOPS Settings: Clients -->
+      @if (showClientIops) {
+        <div
+          class="cds--type-heading-compact-01 cds-mt-5 cds-mb-3"
+          i18n
+        >
+          Clients
+        </div>
+        <div class="form-item cds-mt-3">
+          <cds-number
+            formControlName="max_client_iops"
+            cdValidate
+            #clientIopsRef="cdValidate"
+            label="Maximum IOPS per client"
+            i18n-label
+            cdRequiredField="Maximum IOPS per client"
+            [min]="10"
+            [max]="1638400"
+            helperText="Enter a value from 10 to 1,638,400."
+            i18n-helperText
+            [invalid]="clientIopsRef.isInvalid"
+            [invalidText]="clientIopsError"
+          ></cds-number>
+          <ng-template #clientIopsError>
+            @if (rateLimitForm.showError('max_client_iops', formDir, 'required')) {
+              <ng-container i18n>This field is required.</ng-container>
+            }
+            @if (rateLimitForm.get('max_client_iops').hasError('min')) {
+              <ng-container i18n>Minimum value is 10 IOPS.</ng-container>
+            }
+            @if (rateLimitForm.get('max_client_iops').hasError('max')) {
+              <ng-container i18n>Maximum value is 1,638,400 IOPS.</ng-container>
+            }
+          </ng-template>
+        </div>
+      }
+    }
+
+    <ng-template
+      #bwFieldsTemplate
+      let-fields="fields"
+    >
+      @for (field of fields; track field.name) {
+        <div class="form-item">
+          <div class="form-item-append">
+            <div class="form-col">
+              <cds-number
+                [formControlName]="field.name"
+                cdValidate
+                #bwRef="cdValidate"
+                [label]="field.label"
+                [min]="1"
+                [invalid]="bwRef.isInvalid"
+                [invalidText]="bwError"
+                (valueChange)="onSplitBwEdit()"
+              ></cds-number>
+            </div>
+            <div class="form-col-unit">
+              <cds-select
+                [formControlName]="field.name + '_unit'"
+                ariaLabel="Bandwidth unit"
+                i18n-ariaLabel
+                [id]="field.name + '_unit'"
+                (change)="onSplitBwEdit(); rateLimitForm.get(field.name).updateValueAndValidity()"
+              >
+                @for (unit of bwUnits; track unit) {
+                  <option [value]="unit">{{ unit }}</option>
+                }
+              </cds-select>
+            </div>
+          </div>
+          <ng-template #bwError>
+            @if (rateLimitForm.showError(field.name, formDir, 'required')) {
+              <ng-container i18n>This field is required.</ng-container>
+            }
+            @if (rateLimitForm.get(field.name).hasError('bwMinSize')) {
+              <ng-container i18n>Minimum bandwidth is 128 KiB/s.</ng-container>
+            }
+            @if (rateLimitForm.get(field.name).hasError('bwMaxSize')) {
+              <ng-container i18n>Maximum bandwidth is 100 GiB/s.</ng-container>
+            }
+          </ng-template>
+        </div>
+      }
+    </ng-template>
+  </form>
+}

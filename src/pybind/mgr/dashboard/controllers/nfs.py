@@ -145,6 +145,45 @@ CREATE_EXPORT_SCHEMA = {
     }], 'List of client configurations')
 }
 
+CLUSTER_QOS_APPLY_SCHEMA = {
+    'cluster_id': (str, 'Cluster identifier'),
+    'qos_type': (str, 'QoS scope: PerShare, PerClient, or PerShare_PerClient', True),
+    'enable_bw': (bool, 'Enable bandwidth QoS as part of this apply', True),
+    'enable_ops': (bool, 'Enable IOPS QoS as part of this apply', True),
+    'disable_qos': (bool, 'If true, disable cluster bandwidth QoS', True),
+    'disable_ops': (bool, 'If true, disable cluster IOPS QoS', True),
+    'combined_rw_bw_control': (bool, 'Use combined read/write bandwidth limits', True),
+    'max_export_write_bw': (int, 'Max export write bandwidth in bytes/s', True),
+    'max_export_read_bw': (int, 'Max export read bandwidth in bytes/s', True),
+    'max_client_write_bw': (int, 'Max client write bandwidth in bytes/s', True),
+    'max_client_read_bw': (int, 'Max client read bandwidth in bytes/s', True),
+    'max_export_combined_bw': (int, 'Max combined export read/write bandwidth in bytes/s', True),
+    'max_client_combined_bw': (int, 'Max combined client read/write bandwidth in bytes/s', True),
+    'max_export_iops': (int, 'Max export IOPS limit', True),
+    'max_client_iops': (int, 'Max client IOPS limit', True),
+}
+
+EXPORT_QOS_BW_SCHEMA = {
+    'cluster_id': (str, 'Cluster identifier'),
+    'pseudo_path': (str, 'Export pseudo path'),
+    'combined_rw_bw_control': (bool, 'Use combined read/write bandwidth limits', True),
+    'max_export_write_bw': (int, 'Max export write bandwidth in bytes/s', True),
+    'max_export_read_bw': (int, 'Max export read bandwidth in bytes/s', True),
+    'max_client_write_bw': (int, 'Max client write bandwidth in bytes/s', True),
+    'max_client_read_bw': (int, 'Max client read bandwidth in bytes/s', True),
+    'max_export_combined_bw': (int, 'Max combined export read/write bandwidth in bytes/s', True),
+    'max_client_combined_bw': (int, 'Max combined client read/write bandwidth in bytes/s', True),
+    'disable_qos': (bool, 'If true, disable export bandwidth QoS', True),
+}
+
+EXPORT_QOS_OPS_SCHEMA = {
+    'cluster_id': (str, 'Cluster identifier'),
+    'pseudo_path': (str, 'Export pseudo path'),
+    'max_export_iops': (int, 'Max export IOPS limit', True),
+    'max_client_iops': (int, 'Max client IOPS limit', True),
+    'disable_ops': (bool, 'If true, disable export IOPS QoS', True),
+}
+
 
 # pylint: disable=not-callable
 def NfsTask(name, metadata, wait_for):  # noqa: N802
@@ -153,6 +192,35 @@ def NfsTask(name, metadata, wait_for):  # noqa: N802
                     partial(serialize_dashboard_exception,
                             include_http_status=True))(func)
     return composed_decorator
+
+
+def _build_qos_dict(
+    max_export_write_bw: Optional[int] = None,
+    max_export_read_bw: Optional[int] = None,
+    max_client_write_bw: Optional[int] = None,
+    max_client_read_bw: Optional[int] = None,
+    max_export_combined_bw: Optional[int] = None,
+    max_client_combined_bw: Optional[int] = None,
+    max_export_iops: int = 0,
+    max_client_iops: int = 0,
+) -> Dict[str, Any]:
+    qos_obj: Dict[str, Any] = {}
+    bw_fields = {
+        'max_export_write_bw': max_export_write_bw,
+        'max_export_read_bw': max_export_read_bw,
+        'max_client_write_bw': max_client_write_bw,
+        'max_client_read_bw': max_client_read_bw,
+        'max_export_combined_bw': max_export_combined_bw,
+        'max_client_combined_bw': max_client_combined_bw,
+    }
+    for key, val in bw_fields.items():
+        if val:
+            qos_obj[key] = str(val)
+    if max_export_iops:
+        qos_obj['max_export_iops'] = max_export_iops
+    if max_client_iops:
+        qos_obj['max_client_iops'] = max_client_iops
+    return qos_obj
 
 
 @APIRouter('/nfs-ganesha/cluster', Scope.NFS_GANESHA)
@@ -345,6 +413,59 @@ class NFSGaneshaCluster(RESTController):
         except Exception as e:
             raise NFSException(str(e)) from e
 
+    @Endpoint(method='GET', path='/qos', query_params=['cluster_id'])
+    @EndpointDoc("Get the cluster QoS configuration for bandwidth and iops",
+                 parameters={
+                     'cluster_id': (str, 'Cluster identifier')
+                 })
+    @ReadPermission
+    def qos(self, cluster_id: str):
+        return mgr.remote('nfs', 'get_cluster_qos', cluster_id, True)
+
+    @Endpoint(method='PATCH', path='/qos')
+    @EndpointDoc(
+        "Apply cluster bandwidth and IOPS QoS together in one update",
+        parameters=CLUSTER_QOS_APPLY_SCHEMA)
+    @UpdatePermission
+    def apply_cluster_qos(self,
+                          cluster_id: str,
+                          qos_type: str = '',
+                          enable_bw: bool = False,
+                          enable_ops: bool = False,
+                          disable_qos: bool = False,
+                          disable_ops: bool = False,
+                          combined_rw_bw_control: bool = False,
+                          max_export_write_bw: Optional[int] = None,
+                          max_export_read_bw: Optional[int] = None,
+                          max_client_write_bw: Optional[int] = None,
+                          max_client_read_bw: Optional[int] = None,
+                          max_export_combined_bw: Optional[int] = None,
+                          max_client_combined_bw: Optional[int] = None,
+                          max_export_iops: int = 0,
+                          max_client_iops: int = 0):
+        try:
+            qos_obj = _build_qos_dict(
+                max_export_write_bw=max_export_write_bw,
+                max_export_read_bw=max_export_read_bw,
+                max_client_write_bw=max_client_write_bw,
+                max_client_read_bw=max_client_read_bw,
+                max_export_combined_bw=max_export_combined_bw,
+                max_client_combined_bw=max_client_combined_bw,
+                max_export_iops=max_export_iops,
+                max_client_iops=max_client_iops,
+            )
+            return mgr.remote(
+                'nfs', 'apply_cluster_qos', cluster_id, qos_type,
+                enable_bw and not disable_qos,
+                enable_ops and not disable_ops,
+                disable_qos,
+                disable_ops,
+                combined_rw_bw_control,
+                **qos_obj)
+        except Exception as e:
+            raise NFSException(
+                f"Failed to apply QoS for cluster '{cluster_id}': {e}")
+
 
 @APIRouter('/nfs-ganesha/export', Scope.NFS_GANESHA)
 @APIDoc(group="NFS-Ganesha")
@@ -449,6 +570,9 @@ class NFSGaneshaExports(RESTController):
             ss_export_fsal = existing_export.get('fsal', {})
             for key, value in ss_export_fsal.items():
                 raw_ex['fsal'][key] = value
+            # Preserve existing QoS on export update.
+            if existing_export.get('qos_block'):
+                raw_ex['qos_block'] = existing_export['qos_block']
 
         result = mgr.remote('nfs', 'export_apply', cluster_id, json.dumps(raw_ex))
         if result.has_error:
@@ -475,6 +599,70 @@ class NFSGaneshaExports(RESTController):
                 msg=f'Export with id {export_id} not found.',
                 component='nfs')
         mgr.remote('nfs', 'export_rm', cluster_id, export['pseudo'])
+
+    @Endpoint(method='GET', path='/qos', query_params=['cluster_id', 'pseudo_path'])
+    @EndpointDoc("Get the export QoS configuration for bandwidth and IOPS",
+                 parameters={
+                     'cluster_id': (str, 'Cluster identifier'),
+                     'pseudo_path': (str, 'Export pseudo path')
+                 })
+    @ReadPermission
+    def qos(self, cluster_id: str, pseudo_path: str):
+        return mgr.remote('nfs', 'get_export_qos', cluster_id, pseudo_path, True)
+
+    @Endpoint(method='PATCH', path='/qos')
+    @EndpointDoc("Enable/disable export QoS configuration for bandwidth",
+                 parameters=EXPORT_QOS_BW_SCHEMA)
+    @UpdatePermission
+    def toggle_export_qos_bandwidth(self,
+                                    cluster_id: str,
+                                    pseudo_path: str,
+                                    max_export_write_bw: Optional[int] = None,
+                                    max_export_read_bw: Optional[int] = None,
+                                    max_client_write_bw: Optional[int] = None,
+                                    max_client_read_bw: Optional[int] = None,
+                                    max_export_combined_bw: Optional[int] = None,
+                                    max_client_combined_bw: Optional[int] = None,
+                                    combined_rw_bw_control: bool = False,
+                                    disable_qos: bool = False):
+        try:
+            if disable_qos:
+                return mgr.remote('nfs', 'disable_export_qos_bw', cluster_id, pseudo_path)
+            qos_obj = _build_qos_dict(
+                max_export_write_bw=max_export_write_bw,
+                max_export_read_bw=max_export_read_bw,
+                max_client_write_bw=max_client_write_bw,
+                max_client_read_bw=max_client_read_bw,
+                max_export_combined_bw=max_export_combined_bw,
+                max_client_combined_bw=max_client_combined_bw,
+            )
+            return mgr.remote('nfs', 'enable_export_qos_bw', cluster_id, pseudo_path,
+                              combined_rw_bw_control, **qos_obj)
+        except Exception as e:
+            raise NFSException(
+                f"Failed to update QoS bandwidth for export '{pseudo_path}': {e}")
+
+    @Endpoint(method='PATCH', path='/qos/ops')
+    @EndpointDoc("Enable/disable export QoS configuration for operations",
+                 parameters=EXPORT_QOS_OPS_SCHEMA)
+    @UpdatePermission
+    def toggle_export_qos_operations(self,
+                                     cluster_id: str,
+                                     pseudo_path: str,
+                                     max_export_iops: int = 0,
+                                     max_client_iops: int = 0,
+                                     disable_ops: bool = False):
+        try:
+            if disable_ops:
+                return mgr.remote('nfs', 'disable_export_qos_ops', cluster_id, pseudo_path)
+            obj = _build_qos_dict(
+                max_export_iops=max_export_iops,
+                max_client_iops=max_client_iops,
+            )
+            return mgr.remote('nfs', 'enable_export_qos_ops', cluster_id, pseudo_path, **obj)
+        except Exception as e:
+            raise NFSException(
+                f"Failed to update QoS IOPS for export '{pseudo_path}': {e}")
 
 
 @UIRouter('/nfs-ganesha', Scope.NFS_GANESHA)

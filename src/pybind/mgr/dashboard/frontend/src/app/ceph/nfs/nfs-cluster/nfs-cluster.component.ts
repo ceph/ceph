@@ -1,4 +1,4 @@
-import { Component, DestroyRef, OnInit, inject } from '@angular/core';
+import { Component, DestroyRef, OnInit, TemplateRef, ViewChild, inject } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { Router } from '@angular/router';
 import { Observable, Subject, forkJoin, of } from 'rxjs';
@@ -23,6 +23,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
 import { URLBuilderService } from '~/app/shared/services/url-builder.service';
 
 import {
+  formatNfsProtocol,
   getClusterStatus,
   NFS_CLUSTER_STATUS_MAP,
   NFSClusterStatus
@@ -59,6 +60,9 @@ const toEmptyCluster = (name: string): NFSCluster => ({
   standalone: false
 })
 export class NfsClusterComponent implements OnInit {
+  @ViewChild('statusTpl', { static: true })
+  statusTpl: TemplateRef<any>;
+
   columns: CdTableColumn[] = [];
   tableActions: CdTableAction[] = [];
   selection: CdTableSelection = new CdTableSelection();
@@ -110,9 +114,8 @@ export class NfsClusterComponent implements OnInit {
         name: $localize`Status`,
         prop: 'status',
         flexGrow: 1,
-        cellTransformation: CellTemplate.tag,
+        cellTemplate: this.statusTpl,
         customTemplateConfig: {
-          class: 'tag-dark',
           map: NFS_CLUSTER_STATUS_MAP
         }
       },
@@ -217,7 +220,7 @@ export class NfsClusterComponent implements OnInit {
       ...cluster,
       status: getClusterStatus(cluster.backend),
       shares: shareCounts[cluster.name] || 0,
-      protocol: cluster.enable_nfsv3 ? $localize`NFSv3, NFSv4` : $localize`NFSv4`,
+      protocol: formatNfsProtocol(cluster.enable_nfsv3),
       placementDisplay: this.formatPlacement(cluster.placement),
       ingressModeDisplay: this.formatIngressMode(cluster)
     }));
