@@ -1544,7 +1544,7 @@ options:
 - name: mds_mon_shutdown_timeout
   type: float
   level: advanced
-  desc: time to wait for mon to receive damaged MDS rank notification
+  desc: time to wait for the Monitor to receive damaged MDS rank notification
   default: 5
   services:
   - mds
