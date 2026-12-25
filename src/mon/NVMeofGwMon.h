@@ -43,6 +43,8 @@ class NVMeofGwMon: public PaxosService,
   NVMeofGwMap pending_map;
   std::map<LastBeacon, ceph::coarse_mono_clock::time_point> last_beacon;
   ceph::coarse_mono_clock::time_point last_beacon_check;
+  // pending_map was preserved by on_restart and has to be proposed (tick)
+  bool propose_kept_pending = false;
 
 public:
   NVMeofGwMon(Monitor &mn, Paxos &p, const std::string& service_name)
