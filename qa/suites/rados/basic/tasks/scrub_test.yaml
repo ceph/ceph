@@ -1,3 +1,8 @@
+# corrupts objects through the classic OSD's FUSE mount of its store
+# (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - objectstore-fuse
 overrides:
   ceph:
     wait-for-scrub: false

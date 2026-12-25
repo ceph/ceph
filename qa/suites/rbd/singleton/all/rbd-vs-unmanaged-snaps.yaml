@@ -1,3 +1,8 @@
+# rbd_snaps_ops.sh runs 'rados cppool', which needs copy-from
+# (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - copy-from
 roles:
 - [mon.a, mgr.x, osd.0, osd.1, client.0]
 tasks:

@@ -35,6 +35,19 @@ overrides:
         err to stderr: true
         log flush on exit: true
         log to file: false
+  # crimson does not implement copy-from: an OSD replies -EOPNOTSUPP
+  # (https://tracker.ceph.com/issues/72512), and ceph_test_rados aborts
+  # on that error. Leave it out of ceph_test_rados' ops, as the
+  # crimson-rados workloads do. rados.py merges this into each rados task
+  # and passes '--op copy_from 0', and ceph_test_rados leaves out an op of
+  # weight 0; a task without op_weights keeps its default ops.
+  # --include-unsupported-yet does not turn copy_from back on here:
+  # teuthology uses it only to filter jobs by teuthology.requires (below),
+  # and passes it neither to the job nor to postmerge scripts. To try
+  # copy_from on crimson, remove this override.
+  rados:
+    op_weights:
+      copy_from: 0
 # Some of the classic suites' facets exercise features crimson does not
 # have. Such a facet names the feature in its teuthology.requires list, and
 # the lists below drop the crimson variant of its jobs. This fragment is
@@ -52,6 +65,14 @@ teuthology:
     - osd-valgrind
     # the monitor refuses 'osd tier add' for a crimson pool
     - cache-tiering
+    # a crimson EC pool is always created with EC optimizations, and the
+    # monitor refuses a profile that cannot have them (shec, lrc, clay,
+    # jerasure other than reed_sol_van) or a stripe_unit that is not a
+    # multiple of 4K (OSDMonitor::enable_pool_ec_optimizations())
+    - ec-unoptimized-pool
+    # the FUSE mount of the OSD's store (osd_objectstore_fuse): only the
+    # classic OSD has it
+    - objectstore-fuse
   # what crimson lacks for now. teuthology-suite --include-unsupported-yet
   # schedules these jobs too, to find out what has since become available.
   unsupported_yet:
@@ -63,3 +84,12 @@ teuthology:
     - ceph-objectstore-tool
     # the 'injectfull' admin socket command
     - injectfull
+    # the 'set_recovery_delay' admin socket command and
+    # osd_recovery_delay_start
+    - recovery-delay
+    # a pg_autoscale_mode other than off when a pool is created: the
+    # monitor refuses it for a crimson pool (OSDMonitor::prepare_new_pool())
+    - pg-autoscale-at-create
+    # the copy-from op ('rados cppool' sends it): a crimson OSD replies
+    # -EOPNOTSUPP (https://tracker.ceph.com/issues/72512)
+    - copy-from
