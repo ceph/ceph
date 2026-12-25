@@ -3852,6 +3852,7 @@ class RGWSyncReencryptDPF : public RGWRecompressDPF
 {
   const rgw_obj& src_obj;
   const rgw_obj& dest_obj;
+  rgw::kms::KMSCache* kms_cache;
   RGWCompressionInfo cs_info;
 
   // sync would skip the object on these errors
@@ -3864,14 +3865,16 @@ protected:
                         const rgw::sal::Attrs& src_attrs,
                         std::unique_ptr<BlockCrypt>* crypt) override {
     return key_error(rgw_prepare_decrypt_object(
-        dpp, cct, src_attrs, src_obj.bucket.marker, src_obj.key.name, y, crypt));
+        dpp, cct, src_attrs, src_obj.bucket.marker, src_obj.key.name,
+        kms_cache, y, crypt));
   }
 
   int get_encrypt_crypt(const DoutPrefixProvider* dpp, optional_yield y,
                         rgw::sal::Attrs& dest_attrs,
                         std::unique_ptr<BlockCrypt>* crypt) override {
     return key_error(rgw_prepare_reencrypt_object(
-        dpp, cct, dest_attrs, dest_obj.bucket.marker, dest_obj.key.name, y, crypt));
+        dpp, cct, dest_attrs, dest_obj.bucket.marker, dest_obj.key.name,
+        kms_cache, y, crypt));
   }
 
   const std::string& get_dest_compression() override {
@@ -3884,9 +3887,10 @@ protected:
 
 public:
   RGWSyncReencryptDPF(CephContext* cct, uint64_t& obj_size,
-                      const rgw_obj& src_obj, const rgw_obj& dest_obj)
+                      const rgw_obj& src_obj, const rgw_obj& dest_obj,
+                      rgw::kms::KMSCache* kms_cache)
     : RGWRecompressDPF(cct, obj_size, {}),
-      src_obj(src_obj), dest_obj(dest_obj) {}
+      src_obj(src_obj), dest_obj(dest_obj), kms_cache(kms_cache) {}
 };
 
 class RGWRadosPutObj : public RGWHTTPStreamRWRequest::ReceiveCB
@@ -5066,7 +5070,11 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
       reencrypt_size = src_size = cb.get_obj_size();
       src_salt = get_str_attribute(reencrypt_attrs, RGW_ATTR_CRYPT_SALT);
       if (!dp_factory) {
-        dp_factory = &sync_dpf.emplace(cct, reencrypt_size, src_obj, dest_obj);
+        // vault transit wraps a key for each object. caching those can exceed the
+        // quota of the kernel keyring, which turns the cache off for all requests
+        auto* cache = reencrypt_attrs.count(RGW_ATTR_CRYPT_DATAKEY) ?
+            nullptr : kms_cache.load();
+        dp_factory = &sync_dpf.emplace(cct, reencrypt_size, src_obj, dest_obj, cache);
       }
       dp_factory->set_remote_source(reencrypt_attrs, reencrypt_size);
       ret = dp_factory->set_writer(&processor, reencrypt_attrs, rctx.dpp, rctx.y);
@@ -6080,7 +6088,8 @@ protected:
   {
     return rgw_prepare_reencrypt_object(dpp, cct, dest_attrs,
                                         obj.bucket.bucket_id,
-                                        obj.key.name, y, crypt);
+                                        obj.key.name, nullptr /* kms_cache */,
+                                        y, crypt);
   }
 
   const std::string& get_dest_compression() override { return dest_compression; }
@@ -6217,7 +6226,7 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
     ret = rgw_prepare_decrypt_object(
         dpp, cct, attrs,
         bucket_info.bucket.bucket_id, obj.key.name,
-        y, &decrypt_crypt);
+        nullptr /* kms_cache */, y, &decrypt_crypt);
     if (ret == -ENOTSUP) {
       ldpp_dout(dpp, 10) << __func__ << " cannot decrypt "
           << obj << ", copying as-is" << dendl;

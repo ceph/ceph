@@ -3137,6 +3137,7 @@ int rgw_prepare_decrypt_object(const DoutPrefixProvider* dpp,
                                const rgw::sal::Attrs& attrs,
                                const std::string& bucket_id,
                                const std::string& object_name,
+                               rgw::kms::KMSCache* kms_cache,
                                optional_yield y,
                                std::unique_ptr<BlockCrypt>* block_crypt)
 {
@@ -3155,7 +3156,7 @@ int rgw_prepare_decrypt_object(const DoutPrefixProvider* dpp,
   if (mode == "SSE-KMS") {
     std::string actual_key;
     auto mutable_attrs = attrs;
-    int r = reconstitute_actual_key_from_kms(dpp, mutable_attrs, nullptr, y, actual_key);
+    int r = reconstitute_actual_key_from_kms(dpp, mutable_attrs, kms_cache, y, actual_key);
     if (r != 0) {
       ldpp_dout(dpp, 10) << "ERROR: failed to retrieve KMS key" << dendl;
       return r;
@@ -3245,7 +3246,7 @@ int rgw_prepare_decrypt_object(const DoutPrefixProvider* dpp,
   if (mode == "SSE-KMS-GCM") {
     std::string actual_key;
     auto mutable_attrs = attrs;
-    int r = reconstitute_actual_key_from_kms(dpp, mutable_attrs, nullptr, y, actual_key);
+    int r = reconstitute_actual_key_from_kms(dpp, mutable_attrs, kms_cache, y, actual_key);
     if (r != 0) {
       ldpp_dout(dpp, 10) << "ERROR: failed to retrieve KMS key" << dendl;
       return r;
@@ -3292,6 +3293,7 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
                                  rgw::sal::Attrs& dest_attrs,
                                  const std::string& bucket_id,
                                  const std::string& object_name,
+                                 rgw::kms::KMSCache* kms_cache,
                                  optional_yield y,
                                  std::unique_ptr<BlockCrypt>* block_crypt)
 {
@@ -3305,7 +3307,7 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
   if (!is_aead_mode(mode)) {
     return rgw_prepare_decrypt_object(dpp, cct, dest_attrs,
                                       bucket_id, object_name,
-                                      y, block_crypt);
+                                      kms_cache, y, block_crypt);
   }
 
   /*
@@ -3328,7 +3330,7 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
 
   int r = rgw_prepare_decrypt_object(dpp, cct, new_attrs,
                                      bucket_id, object_name,
-                                     y, block_crypt);
+                                     kms_cache, y, block_crypt);
   if (r == 0) {
     dest_attrs = std::move(new_attrs);
   }
