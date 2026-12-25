@@ -1663,6 +1663,9 @@ protected:
   off_t last_ofs;
 
   std::string version_id;
+  // version of the source object that was copied, for
+  // x-amz-copy-source-version-id; empty if the source bucket isn't versioned
+  std::string copy_source_version_id;
   uint64_t olh_epoch;
 
   boost::optional<ceph::real_time> delete_at;
@@ -1731,6 +1734,10 @@ public:
       progress_tracker.emplace();
     }
     return *progress_tracker;
+  }
+  // set by the fetch of a remote source, before the first progress update
+  std::string& get_copy_source_version_id() {
+    return copy_source_version_id;
   }
 
   virtual int check_storage_class(const rgw_placement_rule& src_placement) {
