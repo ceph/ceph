@@ -48,6 +48,11 @@ public:
     return seastar::now();
   }
 
+  void on_peering_interval_change(ceph::os::Transaction& t) final {
+    ::crimson::osd::RecoveryBackend::on_peering_interval_change(t);
+    recovery_ops.clear();
+  }
+
   interruptible_future<> handle_push(
     Ref<MOSDPGPush> m);
 

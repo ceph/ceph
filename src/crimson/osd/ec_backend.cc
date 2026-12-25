@@ -34,6 +34,7 @@ ceph::ErasureCodeInterfaceRef ECBackend::create_ec_impl(
 }
 
 ECBackend::ECBackend(pg_shard_t whoami,
+                     crimson::osd::PG& pg,
                      ECBackend::CollectionRef coll,
                      crimson::osd::ShardServices& shard_services,
                      store_index_t store_index,
@@ -45,6 +46,7 @@ ECBackend::ECBackend(pg_shard_t whoami,
 		     ECListener &eclistener)
   : PGBackend{whoami, coll, shard_services, store_index, dpp},
     ECCommon(dpp),
+    pg{pg},
     ec_impl{create_ec_impl(ec_profile)},
     sinfo(ec_impl, &(eclistener.get_pool()), stripe_width),
     fast_read{fast_read},
@@ -54,6 +56,68 @@ ECBackend::ECBackend(pg_shard_t whoami,
 {
 }
 
+class ECBackend::C_ECReadComplete final
+  : public GenContext<ECCommon::ec_extents_t&&>,
+    public ECBackend::PendingRead {
+  hobject_t hoid;
+  uint64_t off;
+  uint64_t len;
+  DoutPrefixProvider& dpp;
+  seastar::promise<ceph::bufferlist> promise;
+  bool resolved = false;
+public:
+  C_ECReadComplete(
+    const hobject_t& hoid,
+    uint64_t off,
+    uint64_t len,
+    DoutPrefixProvider& dpp)
+    : hoid{hoid}, off{off}, len{len}, dpp{dpp} {}
+
+  void finish(ECCommon::ec_extents_t&& results) override {
+    unlink();
+    if (resolved) {
+      return;
+    }
+    resolved = true;
+    LOG_PREFIX(ECBackend::_read);
+    ceph_assert(results.size() == 1);
+    ceph_assert(results.count(hoid) == 1);
+    auto& got = results.at(hoid);
+    if (got.err < 0) {
+      ceph_abort_msg("implement error handling");
+      return;
+    }
+    auto range = got.emap.get_containing_range(off, len);
+    ceph_assert(range.first != range.second);
+    ceph_assert(range.first.get_off() <= off);
+    DEBUGDPP("hoid={} offset={}", dpp, hoid, off);
+    DEBUGDPP("hoid={} range_offset={}", dpp, hoid, range.first.get_off());
+    DEBUGDPP("hoid={} length={}", dpp, hoid, len);
+    DEBUGDPP("hoid={} range_length={}", dpp, hoid, range.first.get_len());
+    ceph_assert(
+      (off + len) <=
+      (range.first.get_off() + range.first.get_len()));
+    ceph::bufferlist clients_bl;
+    clients_bl.substr_of(
+      range.first.get_val(),
+      off - range.first.get_off(),
+      len);
+    promise.set_value(std::move(clients_bl));
+  }
+
+  void cancel(const crimson::common::actingset_changed& e) override {
+    unlink();
+    if (!resolved) {
+      resolved = true;
+      promise.set_exception(e);
+    }
+  }
+
+  seastar::future<ceph::bufferlist> get_future() {
+    return promise.get_future();
+  }
+};
+
 ECBackend::ll_read_ierrorator::future<ceph::bufferlist>
 ECBackend::_read(const hobject_t& hoid,
                  const uint64_t object_size,
@@ -61,45 +125,19 @@ ECBackend::_read(const hobject_t& hoid,
                  const uint64_t len,
                  const uint32_t flags)
 {
-  LOG_PREFIX(ECBackend::_read);
   const auto [aligned_off, aligned_len] =
     sinfo.ro_offset_len_to_stripe_ro_offset_len(off, len);
   std::map<hobject_t, std::list<ec_align_t>> reads;
   reads[hoid].emplace_back(
     ec_align_t{aligned_off, aligned_len, flags});
-  seastar::promise<ceph::bufferlist> promise;
-  auto ret = promise.get_future();
+  auto on_complete = std::make_unique<C_ECReadComplete>(hoid, off, len, dpp);
+  auto ret = on_complete->get_future();
+  pending_reads.push_back(*on_complete);
   objects_read_and_reconstruct(
     reads,
     fast_read,
     object_size,
-    make_gen_lambda_context<ec_extents_t &&>(
-      [hoid, off, len, promise=std::move(promise), FNAME,
-       &dpp=this->dpp](auto&& results) mutable {
-        ceph_assert(results.size() == 1);
-        ceph_assert(results.count(hoid) == 1);
-        auto& got = results.at(hoid);
-        if (got.err < 0) {
-          ceph_abort_msg("implement error handling");
-          return;
-        }
-	auto range = got.emap.get_containing_range(off, len);
-	ceph_assert(range.first != range.second);
-	ceph_assert(range.first.get_off() <= off);
-        DEBUGDPP("hoid={} offset={}", dpp, hoid, off);
-        DEBUGDPP("hoid={} range_offset={}", dpp, hoid, range.first.get_off());
-        DEBUGDPP("hoid={} length={}", dpp, hoid, len);
-        DEBUGDPP("hoid={} range_length={}", dpp, hoid, range.first.get_len());
-	ceph_assert(
-	  (off + len) <=
-	  (range.first.get_off() + range.first.get_len()));
-        ceph::bufferlist clients_bl;
-	clients_bl.substr_of(
-	  range.first.get_val(),
-	  off - range.first.get_off(),
-	  len);
-        promise.set_value(std::move(clients_bl));
-      }));
+    std::move(on_complete));
   return ret;
 }
 
@@ -317,18 +355,53 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
 };
 
 class C_AllSubWritesCommited : public Context {
+  crimson::osd::PG& pg;
+  eversion_t at_version;
+  eversion_t last_complete;
   seastar::promise<> on_complete;
 public:
-  C_AllSubWritesCommited() = default;
+  C_AllSubWritesCommited(
+    crimson::osd::PG& pg,
+    eversion_t at_version,
+    eversion_t last_complete)
+    : pg{pg}, at_version{at_version}, last_complete{last_complete} {}
 
   void finish(int) override {
+    if (at_version != eversion_t()) {
+      pg.complete_write(at_version, last_complete);
+    }
     on_complete.set_value();
+  }
+
+  template <typename Exception>
+  void cancel(Exception&& e) {
+    on_complete.set_exception(std::forward<Exception>(e));
   }
 
   PGBackend::interruptible_future<> get_future() {
     return on_complete.get_future();
   }
 };
+
+void ECBackend::on_actingset_changed(bool same_primary)
+{
+  crimson::common::actingset_changed e_actingset_changed{same_primary};
+  for (auto& [tid, op] : rmw_pipeline.tid_to_op_map) {
+    if (auto* cb = dynamic_cast<C_AllSubWritesCommited*>(op->on_all_commit)) {
+      cb->cancel(e_actingset_changed);
+      op->on_all_commit = nullptr;
+      delete cb;
+    }
+  }
+  while (!pending_reads.empty()) {
+    pending_reads.front().cancel(e_actingset_changed);
+  }
+  ec_omap_journal.clear_all();
+  rmw_pipeline.on_change();
+  rmw_pipeline.pending_roll_forward.clear();
+  read_pipeline.on_change();
+  rmw_pipeline.on_change2();
+}
 
 ECBackend::rep_op_fut_t
 ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
@@ -352,11 +425,14 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
   //op->delta_stats = delta_stats;
   op->version = osd_op_p.at_version;
   op->trim_to = osd_op_p.pg_trim_to;
-  op->pg_committed_to =
-    std::max(osd_op_p.pg_committed_to, rmw_pipeline.committed_to);
+  op->pg_committed_to = std::max(
+    {osd_op_p.pg_committed_to,
+     pg.get_pg_committed_to(),
+     rmw_pipeline.committed_to});
   op->log_entries = std::move(log_entries);
   //std::swap(op->updated_hit_set_history, hset_history);
-  auto on_all_commit = new C_AllSubWritesCommited;
+  auto on_all_commit = new C_AllSubWritesCommited(
+    pg, op->version, pg.get_last_complete());
   op->on_all_commit = on_all_commit;
   op->tid = shard_services.get_tid();
   op->reqid = osd_op_p.req_id;
@@ -518,9 +594,14 @@ ECBackend::handle_rep_write_reply(ECSubWriteReply&& op)
 {
   LOG_PREFIX(ECBackend::handle_rep_write_reply);
   DEBUGDPP("tid={} handling reply from osd={}", dpp, op.tid, op.from.osd);
-  assert(rmw_pipeline.tid_to_op_map.contains(op.tid));
+  auto it = rmw_pipeline.tid_to_op_map.find(op.tid);
+  if (it == rmw_pipeline.tid_to_op_map.end()) {
+    WARNDPP("tid={} not found in tid_to_op_map (cancelled by interval change)",
+            dpp, op.tid);
+    return write_iertr::now();
+  }
   const auto& from = op.from;
-  auto& wop = *rmw_pipeline.tid_to_op_map.at(op.tid);
+  auto& wop = *it->second;
   if (op.committed) {
     // TODO: trace.event("sub write committed");
     DEBUGDPP("tid={} hoid={} from={} pending_commits={}",

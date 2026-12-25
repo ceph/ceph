@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <boost/intrusive/list.hpp>
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
+#include "crimson/common/exception.h"
 #include "erasure-code/ErasureCodeInterface.h"
 #include "erasure-code/ErasureCodePlugin.h"
 #include "include/buffer_fwd.h"
@@ -29,6 +31,7 @@ class ECBackend : public PGBackend,
 
 public:
   ECBackend(pg_shard_t whoami,
+	    crimson::osd::PG& pg,
 	    CollectionRef coll,
 	    crimson::osd::ShardServices& shard_services,
 	    store_index_t store_index,
@@ -41,7 +44,7 @@ public:
   seastar::future<> stop() final {
     return seastar::now();
   }
-  void on_actingset_changed(bool same_primary) final {}
+  void on_actingset_changed(bool same_primary) final;
 
   write_iertr::future<> handle_rep_write_op(
     Ref<MOSDECSubOpWrite>,
@@ -115,11 +118,24 @@ private:
     std::map<hobject_t, read_request_t> &&to_read,
     GenContextURef<ec_extents_t&&> &&func) override;
 
+  crimson::osd::PG& pg;
   ceph::ErasureCodeInterfaceRef ec_impl;
   const ECUtil::stripe_info_t sinfo;
 
   const bool fast_read;
   const bool allows_ecoverwrites;
+
+  class C_ECReadComplete;
+  struct PendingRead : boost::intrusive::list_base_hook<
+      boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
+    virtual ~PendingRead() = default;
+    virtual void cancel(const crimson::common::actingset_changed& e) = 0;
+  };
+  // Declared before read_pipeline so in-flight C_ECReadComplete objects
+  // unlink safely if read_pipeline is destroyed while reads are pending.
+  boost::intrusive::list<
+    PendingRead,
+    boost::intrusive::constant_time_size<false>> pending_reads;
 
   ECCommon::ReadPipeline read_pipeline;
   ECCommon::RMWPipeline rmw_pipeline;
