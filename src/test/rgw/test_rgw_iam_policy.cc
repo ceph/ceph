@@ -31,6 +31,7 @@
 #include "rgw_op.h"
 #include "rgw_process_env.h"
 #include "rgw_sal_config.h"
+#include "rgw_sal_rados.h"
 
 using std::string;
 
@@ -1147,6 +1148,119 @@ TEST_F(IPPolicyTest, IPEnvironment) {
   ip = rgw_req_state.env.find("aws:SourceIp");
   ASSERT_NE(ip, rgw_req_state.env.end());
   EXPECT_EQ(ip->second, "192.168.1.4");
+}
+
+// x-amz-expected-bucket-owner is compared with the owner of s->bucket, the
+// bucket that the request names. a request that names no bucket leaves
+// s->bucket empty: a swift bulk delete or bulk upload at the account level
+// checks each container of its body that way
+class ExpectedBucketOwnerTest : public ::testing::Test {
+protected:
+  // every ACL grants this identity, so only the expected owner can refuse
+  class GrantedIdentity : public Identity {
+  public:
+    ACLOwner get_aclowner() const override { return {}; }
+    uint32_t get_perms_from_aclspec(const DoutPrefixProvider*,
+                                    const aclspec_t&) const override {
+      return RGW_PERM_FULL_CONTROL;
+    }
+    bool is_admin() const override { return false; }
+    bool is_owner_of(const rgw_owner&) const override { return false; }
+    bool is_root() const override { return false; }
+    uint32_t get_perm_mask() const override { return RGW_PERM_FULL_CONTROL; }
+    void to_str(std::ostream& out) const override { out << "granted"; }
+    bool is_identity(const Principal&) const override { return false; }
+    uint32_t get_identity_type() const override { return TYPE_RGW; }
+    std::optional<ARN> get_caller_identity() const override {
+      return std::nullopt;
+    }
+    string get_acct_name() const override { return {}; }
+    string get_subuser() const override { return {}; }
+    const string& get_tenant() const override {
+      static const string no_tenant;
+      return no_tenant;
+    }
+    const std::optional<RGWAccountInfo>& get_account() const override {
+      static const std::optional<RGWAccountInfo> no_account;
+      return no_account;
+    }
+  };
+
+  intrusive_ptr<CephContext> cct;
+  const NoDoutPrefix dpp;
+  RGWProcessEnv penv;
+  RGWEnv env;
+  req_state s;
+  const rgw_bucket bucket{"", "container", ""};
+
+  ExpectedBucketOwnerTest()
+    : cct(new CephContext(CEPH_ENTITY_TYPE_CLIENT), false),
+      dpp(cct.get(), ceph_subsys_rgw),
+      s(cct.get(), penv, &env, 0) {
+    s.auth.identity = std::make_unique<GrantedIdentity>();
+    s.perm_mask = RGW_PERM_FULL_CONTROL;
+  }
+
+  void set_bucket_owner(const rgw_owner& owner) {
+    RGWBucketInfo info;
+    info.bucket = bucket;
+    info.owner = owner;
+    s.bucket = std::make_unique<rgw::sal::RadosBucket>(nullptr, info);
+  }
+
+  bool bucket_allowed() {
+    return verify_bucket_permission(&dpp, &s, ARN(bucket), s.user_acl,
+                                    s.bucket_acl, boost::none, {}, {},
+                                    rgw::IAM::s3DeleteBucket);
+  }
+
+  bool object_allowed() {
+    return verify_object_permission(&dpp, &s, rgw_obj(bucket, "object"),
+                                    s.user_acl, s.bucket_acl, s.object_acl,
+                                    boost::none, {}, {},
+                                    rgw::IAM::s3PutObject);
+  }
+};
+
+TEST_F(ExpectedBucketOwnerTest, NoHeader)
+{
+  EXPECT_TRUE(bucket_allowed());
+  EXPECT_TRUE(object_allowed());
+  set_bucket_owner(rgw_user("owner"));
+  EXPECT_TRUE(bucket_allowed());
+  EXPECT_TRUE(object_allowed());
+}
+
+TEST_F(ExpectedBucketOwnerTest, NoBucketIgnoresHeader)
+{
+  env.set("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER", "someone");
+  ASSERT_FALSE(s.bucket);
+  EXPECT_TRUE(bucket_allowed());
+  EXPECT_TRUE(object_allowed());
+}
+
+TEST_F(ExpectedBucketOwnerTest, MatchingOwner)
+{
+  set_bucket_owner(rgw_user("owner"));
+  env.set("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER", "owner");
+  EXPECT_TRUE(bucket_allowed());
+  EXPECT_TRUE(object_allowed());
+}
+
+TEST_F(ExpectedBucketOwnerTest, MatchingAccountOwner)
+{
+  set_bucket_owner(rgw_account_id{"RGW11111111111111111"});
+  env.set("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER", "RGW11111111111111111");
+  EXPECT_TRUE(bucket_allowed());
+  EXPECT_TRUE(object_allowed());
+}
+
+TEST_F(ExpectedBucketOwnerTest, OtherOwner)
+{
+  set_bucket_owner(rgw_user("owner"));
+  env.set("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER", "someone");
+  EXPECT_FALSE(bucket_allowed());
+  EXPECT_FALSE(object_allowed());
 }
 
 TEST_F(IPPolicyTest, ParseIPAddress) {
