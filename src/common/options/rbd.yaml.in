@@ -13,7 +13,7 @@ options:
 - name: rbd_default_pool
   type: str
   level: advanced
-  desc: default pool for storing new images
+  desc: Default RADOS pool for RBD images
   default: rbd
   services:
   - rbd
@@ -29,7 +29,7 @@ options:
 - name: rbd_default_data_pool
   type: str
   level: advanced
-  desc: default pool for storing data blocks for new images
+  desc: Default pool for storing data blocks for new images
   services:
   - rbd
   validator: |
@@ -44,7 +44,7 @@ options:
 - name: rbd_default_features
   type: str
   level: advanced
-  desc: default v2 image features for new images
+  desc: Default v2 image features for new images
   long_desc: 'RBD features are only applicable for v2 images. This setting accepts
     either an integer bitmask value or comma-delimited string of RBD feature names.
     This setting is always internally stored as an integer bitmask value. The mapping
@@ -71,14 +71,14 @@ options:
 - name: rbd_op_threads
   type: uint
   level: advanced
-  desc: number of threads to utilize for internal processing
+  desc: Number of threads to utilize for internal processing
   default: 1
   services:
   - rbd
 - name: rbd_op_thread_timeout
   type: uint
   level: advanced
-  desc: time in seconds for detecting a hung thread
+  desc: Time in seconds for detecting a hung thread
   default: 60
   services:
   - rbd
@@ -93,14 +93,14 @@ options:
 - name: rbd_non_blocking_aio
   type: bool
   level: advanced
-  desc: process AIO ops from a dispatch thread to prevent blocking
+  desc: Process AIO ops from a dispatch thread to prevent blocking
   default: true
   services:
   - rbd
 - name: rbd_cache
   type: bool
   level: advanced
-  desc: whether to enable caching (writeback unless rbd_cache_max_dirty is 0)
+  desc: Whether to enable caching (writeback unless rbd_cache_max_dirty is 0)
   fmt_desc: Enable caching for RADOS Block Device (RBD).
   default: true
   services:
@@ -108,7 +108,7 @@ options:
 - name: rbd_cache_policy
   type: str
   level: advanced
-  desc: cache policy for handling writes.
+  desc: Cache policy for handling writes.
   fmt_desc: Select the caching policy for librbd.
   default: writearound
   services:
@@ -120,7 +120,7 @@ options:
 - name: rbd_cache_writethrough_until_flush
   type: bool
   level: advanced
-  desc: whether to make writeback caching writethrough until flush is called, to be
+  desc: Whether to make writeback caching writethrough until flush is called, to be
     sure the user of librbd will send flushes so that writeback is safe
   fmt_desc: Start out in ``writethrough`` mode, and switch to ``writeback``
     after the first flush request is received. Enabling is a
@@ -133,7 +133,7 @@ options:
 - name: rbd_cache_size
   type: size
   level: advanced
-  desc: cache size in bytes
+  desc: Cache size in bytes
   fmt_desc: The per-volume RBD client cache size in bytes.
   default: 32_M
   policies: write-back and write-through
@@ -142,7 +142,7 @@ options:
 - name: rbd_cache_max_dirty
   type: size
   level: advanced
-  desc: dirty limit in bytes - set to 0 for write-through caching
+  desc: Dirty limit in bytes - set to 0 for write-through caching
   fmt_desc: The ``dirty`` limit in bytes at which the cache triggers write-back.
     If ``0``, uses write-through caching.
   default: 24_M
@@ -153,7 +153,7 @@ options:
 - name: rbd_cache_target_dirty
   type: size
   level: advanced
-  desc: target dirty limit in bytes
+  desc: Target dirty limit in bytes
   fmt_desc: The ``dirty target`` before the cache begins writing data to the data
     storage. Does not block writes to the cache.
   default: 16_M
@@ -164,7 +164,7 @@ options:
 - name: rbd_cache_max_dirty_age
   type: float
   level: advanced
-  desc: seconds in cache before writeback starts
+  desc: Seconds in cache before writeback starts
   fmt_desc: The number of seconds dirty data is in the cache before writeback starts.
   default: 1
   policies: write-back
@@ -173,28 +173,28 @@ options:
 - name: rbd_cache_max_dirty_object
   type: uint
   level: advanced
-  desc: dirty limit for objects - set to 0 for auto calculate from rbd_cache_size
+  desc: Dirty limit for objects - set to 0 for auto calculate from rbd_cache_size
   default: 0
   services:
   - rbd
 - name: rbd_cache_block_writes_upfront
   type: bool
   level: advanced
-  desc: whether to block writes to the cache before the aio_write call completes
+  desc: Whether to block writes to the cache before the aio_write call completes
   default: false
   services:
   - rbd
 - name: rbd_parent_cache_enabled
   type: bool
   level: advanced
-  desc: whether to enable rbd shared ro cache
+  desc: Whether to enable rbd shared ro cache
   default: false
   services:
   - rbd
 - name: rbd_concurrent_management_ops
   type: uint
   level: advanced
-  desc: how many operations can be in flight for a management operation like deleting
+  desc: How many operations can be in flight for a management operation like deleting
     or resizing an image
   default: 10
   services:
@@ -203,7 +203,7 @@ options:
 - name: rbd_balance_snap_reads
   type: bool
   level: advanced
-  desc: distribute snap read requests to random OSD
+  desc: Distribute snap read requests to random OSD
   default: false
   services:
   - rbd
@@ -212,7 +212,7 @@ options:
 - name: rbd_localize_snap_reads
   type: bool
   level: advanced
-  desc: localize snap read requests to closest OSD
+  desc: Localize snap read requests to closest OSD
   default: false
   services:
   - rbd
@@ -221,7 +221,7 @@ options:
 - name: rbd_balance_parent_reads
   type: bool
   level: advanced
-  desc: distribute parent read requests to random OSD
+  desc: Distribute parent read requests to random OSD
   default: false
   services:
   - rbd
@@ -230,7 +230,7 @@ options:
 - name: rbd_localize_parent_reads
   type: bool
   level: advanced
-  desc: localize parent requests to closest OSD
+  desc: Localize parent requests to closest OSD
   default: false
   services:
   - rbd
@@ -239,8 +239,8 @@ options:
 - name: rbd_sparse_read_threshold_bytes
   type: size
   level: advanced
-  desc: threshold for issuing a sparse-read
-  long_desc: minimum number of sequential bytes to read against an object before issuing
+  desc: Threshold for issuing a sparse-read
+  long_desc: Minimum number of sequential bytes to read against an object before issuing
     a sparse-read request to the cluster. 0 implies it must be a full object read
     to issue a sparse-read, 1 implies always use sparse-read, and any value larger
     than the maximum object size will disable sparse-read for all requests
@@ -250,14 +250,14 @@ options:
 - name: rbd_readahead_trigger_requests
   type: uint
   level: advanced
-  desc: number of sequential requests necessary to trigger readahead
+  desc: Number of sequential requests necessary to trigger readahead
   default: 10
   services:
   - rbd
 - name: rbd_readahead_max_bytes
   type: size
   level: advanced
-  desc: set to 0 to disable readahead
+  desc: Set to 0 to disable readahead
   fmt_desc: Maximum size of a read-ahead request.  If zero, read-ahead is disabled.
   default: 512_K
   services:
@@ -265,7 +265,7 @@ options:
 - name: rbd_readahead_disable_after_bytes
   type: size
   level: advanced
-  desc: how many bytes are read in total before readahead is disabled
+  desc: How many bytes are read in total before readahead is disabled
   fmt_desc: After this many bytes have been read from an RBD image, read-ahead
     is disabled for that image until it is closed.  This allows the
     guest OS to take over read-ahead once it is booted.  If zero,
@@ -276,21 +276,21 @@ options:
 - name: rbd_clone_copy_on_read
   type: bool
   level: advanced
-  desc: copy-up parent image blocks to clone upon read request
+  desc: Copy-up parent image blocks to clone upon read request
   default: false
   services:
   - rbd
 - name: rbd_blocklist_on_break_lock
   type: bool
   level: advanced
-  desc: whether to blocklist clients whose lock was broken
+  desc: Whether to blocklist clients whose lock was broken
   default: true
   services:
   - rbd
 - name: rbd_blocklist_expire_seconds
   type: uint
   level: advanced
-  desc: number of seconds to blocklist - set to 0 for OSD default
+  desc: Number of seconds to blocklist - set to 0 for OSD default
   default: 0
   services:
   - rbd
@@ -299,21 +299,21 @@ options:
 - name: rbd_request_timed_out_seconds
   type: uint
   level: advanced
-  desc: number of seconds before maintenance request times out
+  desc: Number of seconds before maintenance request times out
   default: 30
   services:
   - rbd
 - name: rbd_skip_partial_discard
   type: bool
   level: advanced
-  desc: skip discard (zero) of unaligned extents within an object
+  desc: Skip discard (zero) of unaligned extents within an object
   default: true
   services:
   - rbd
 - name: rbd_discard_granularity_bytes
   type: uint
   level: advanced
-  desc: minimum aligned size of discard operations
+  desc: Minimum aligned size of discard operations
   default: 64_K
   services:
   - rbd
@@ -333,7 +333,7 @@ options:
 - name: rbd_enable_alloc_hint
   type: bool
   level: advanced
-  desc: when writing a object, it will issue a hint to osd backend to indicate the
+  desc: When writing a object, it will issue a hint to osd backend to indicate the
     expected size object need
   default: true
   services:
@@ -384,70 +384,70 @@ options:
 - name: rbd_tracing
   type: bool
   level: advanced
-  desc: true if LTTng-UST tracepoints should be enabled
+  desc: True if LTTng-UST tracepoints should be enabled
   default: false
   services:
   - rbd
 - name: rbd_blkin_trace_all
   type: bool
   level: advanced
-  desc: create a blkin trace for all RBD requests
+  desc: Create a blkin trace for all RBD requests
   default: false
   services:
   - rbd
 - name: rbd_validate_pool
   type: bool
   level: dev
-  desc: validate empty pools for RBD compatibility
+  desc: Validate empty pools for RBD compatibility
   default: true
   services:
   - rbd
 - name: rbd_validate_names
   type: bool
   level: advanced
-  desc: validate new image names for RBD compatibility
+  desc: Validate new image names for RBD compatibility
   default: true
   services:
   - rbd
 - name: rbd_invalidate_object_map_on_timeout
   type: bool
   level: dev
-  desc: true if object map should be invalidated when load or update timeout
+  desc: True if object map should be invalidated when load or update timeout
   default: true
   services:
   - rbd
 - name: rbd_auto_exclusive_lock_until_manual_request
   type: bool
   level: advanced
-  desc: automatically acquire/release exclusive lock until it is explicitly requested
+  desc: Automatically acquire/release exclusive lock until it is explicitly requested
   default: true
   services:
   - rbd
 - name: rbd_move_to_trash_on_remove
   type: bool
   level: basic
-  desc: automatically move images to the trash when deleted
+  desc: Automatically move images to the trash when deleted
   default: false
   services:
   - rbd
 - name: rbd_move_to_trash_on_remove_expire_seconds
   type: uint
   level: basic
-  desc: default number of seconds to protect deleted images in the trash
+  desc: Default number of seconds to protect deleted images in the trash
   default: 0
   services:
   - rbd
 - name: rbd_move_parent_to_trash_on_remove
   type: bool
   level: basic
-  desc: move parent with clone format v2 children to the trash when deleted
+  desc: Move parent with clone format v2 children to the trash when deleted
   default: false
   services:
   - rbd
 - name: rbd_mirroring_resync_after_disconnect
   type: bool
   level: advanced
-  desc: automatically start image resync after mirroring is disconnected due to being
+  desc: Automatically start image resync after mirroring is disconnected due to being
     laggy
   default: false
   services:
@@ -455,21 +455,21 @@ options:
 - name: rbd_mirroring_delete_delay
   type: uint
   level: advanced
-  desc: time-delay in seconds for rbd-mirror delete propagation
+  desc: Time-delay in seconds for rbd-mirror delete propagation
   default: 0
   services:
   - rbd
 - name: rbd_mirroring_replay_delay
   type: uint
   level: advanced
-  desc: time-delay in seconds for rbd-mirror asynchronous replication
+  desc: Time-delay in seconds for rbd-mirror asynchronous replication
   default: 0
   services:
   - rbd
 - name: rbd_mirroring_max_mirroring_snapshots
   type: uint
   level: advanced
-  desc: mirroring snapshots limit
+  desc: Mirroring snapshots limit
   default: 5
   services:
   - rbd
@@ -477,14 +477,14 @@ options:
 - name: rbd_default_format
   type: uint
   level: advanced
-  desc: default image format for new images
+  desc: Default image format for new images
   default: 2
   services:
   - rbd
 - name: rbd_default_order
   type: uint
   level: advanced
-  desc: default order (data block object size) for new images
+  desc: Default order (data block object size) for new images
   long_desc: This configures the default object size for new images. The value is used as a
     power of two, meaning ``default_object_size = 2 ^ rbd_default_order``. Configure a value
     between 12 and 25 (inclusive), translating to 4KiB lower and 32MiB upper limit.
@@ -494,27 +494,27 @@ options:
 - name: rbd_default_stripe_count
   type: uint
   level: advanced
-  desc: default stripe count for new images
+  desc: Default stripe count for new images
   default: 0
   services:
   - rbd
 - name: rbd_default_stripe_unit
   type: size
   level: advanced
-  desc: default stripe width for new images
+  desc: Default stripe width for new images
   default: 0
   services:
   - rbd
 - name: rbd_default_map_options
   type: str
   level: advanced
-  desc: default krbd map options
+  desc: Default krbd map options
   services:
   - rbd
 - name: rbd_default_clone_format
   type: str
   level: advanced
-  desc: default internal format for handling clones
+  desc: Default internal format for handling clones
   long_desc: This sets the internal format for tracking cloned images. The value
     of ``1`` requires attaching to protected snapshots that cannot be removed until
     the clone is removed or flattened. The value of ``2`` will allow clones to be attached
@@ -533,7 +533,7 @@ options:
 - name: rbd_journal_order
   type: uint
   level: advanced
-  desc: default order (object size) for journal data objects
+  desc: Default order (object size) for journal data objects
   default: 24
   services:
   - rbd
@@ -542,21 +542,21 @@ options:
 - name: rbd_journal_splay_width
   type: uint
   level: advanced
-  desc: number of active journal objects
+  desc: Number of active journal objects
   default: 4
   services:
   - rbd
 - name: rbd_journal_commit_age
   type: float
   level: advanced
-  desc: commit time interval, seconds
+  desc: Commit time interval, seconds
   default: 5
   services:
   - rbd
 - name: rbd_journal_object_writethrough_until_flush
   type: bool
   level: advanced
-  desc: when enabled, the rbd_journal_object_flush* configuration options are ignored
+  desc: When enabled, the rbd_journal_object_flush* configuration options are ignored
     until the first flush so that batched journal I/O is known to be safe for consistency
   default: true
   services:
@@ -564,48 +564,48 @@ options:
 - name: rbd_journal_object_flush_interval
   type: uint
   level: advanced
-  desc: maximum number of pending commits per journal object
+  desc: Maximum number of pending commits per journal object
   default: 0
   services:
   - rbd
 - name: rbd_journal_object_flush_bytes
   type: size
   level: advanced
-  desc: maximum number of pending bytes per journal object
+  desc: Maximum number of pending bytes per journal object
   default: 1_M
   services:
   - rbd
 - name: rbd_journal_object_flush_age
   type: float
   level: advanced
-  desc: maximum age (in seconds) for pending commits
+  desc: Maximum age (in seconds) for pending commits
   default: 0
   services:
   - rbd
 - name: rbd_journal_object_max_in_flight_appends
   type: uint
   level: advanced
-  desc: maximum number of in-flight appends per journal object
+  desc: Maximum number of in-flight appends per journal object
   default: 0
   services:
   - rbd
 - name: rbd_journal_pool
   type: str
   level: advanced
-  desc: pool for journal objects
+  desc: RADOS pool used for RBD journaling
   services:
   - rbd
 - name: rbd_journal_max_payload_bytes
   type: size
   level: advanced
-  desc: maximum journal payload size before splitting
+  desc: Maximum journal payload size before splitting
   default: 16_K
   services:
   - rbd
 - name: rbd_journal_max_concurrent_object_sets
   type: uint
   level: advanced
-  desc: maximum number of object sets a journal client can be behind before it is
+  desc: Maximum number of object sets a journal client can be behind before it is
     automatically unregistered
   default: 0
   services:
@@ -613,91 +613,91 @@ options:
 - name: rbd_qos_iops_limit
   type: uint
   level: advanced
-  desc: the desired limit of I/O operations per second
+  desc: The desired limit of I/O operations per second
   default: 0
   services:
   - rbd
 - name: rbd_qos_bps_limit
   type: uint
   level: advanced
-  desc: the desired limit of I/O bytes per second
+  desc: The desired limit of I/O bytes per second
   default: 0
   services:
   - rbd
 - name: rbd_qos_read_iops_limit
   type: uint
   level: advanced
-  desc: the desired limit of read operations per second
+  desc: The desired limit of read operations per second
   default: 0
   services:
   - rbd
 - name: rbd_qos_write_iops_limit
   type: uint
   level: advanced
-  desc: the desired limit of write operations per second
+  desc: The desired limit of write operations per second
   default: 0
   services:
   - rbd
 - name: rbd_qos_read_bps_limit
   type: uint
   level: advanced
-  desc: the desired limit of read bytes per second
+  desc: The desired limit of read bytes per second
   default: 0
   services:
   - rbd
 - name: rbd_qos_write_bps_limit
   type: uint
   level: advanced
-  desc: the desired limit of write bytes per second
+  desc: The desired limit of write bytes per second
   default: 0
   services:
   - rbd
 - name: rbd_qos_iops_burst
   type: uint
   level: advanced
-  desc: the desired burst limit of I/O operations
+  desc: The desired burst limit of I/O operations
   default: 0
   services:
   - rbd
 - name: rbd_qos_bps_burst
   type: uint
   level: advanced
-  desc: the desired burst limit of I/O bytes
+  desc: The desired burst limit of I/O bytes
   default: 0
   services:
   - rbd
 - name: rbd_qos_read_iops_burst
   type: uint
   level: advanced
-  desc: the desired burst limit of read operations
+  desc: The desired burst limit of read operations
   default: 0
   services:
   - rbd
 - name: rbd_qos_write_iops_burst
   type: uint
   level: advanced
-  desc: the desired burst limit of write operations
+  desc: The desired burst limit of write operations
   default: 0
   services:
   - rbd
 - name: rbd_qos_read_bps_burst
   type: uint
   level: advanced
-  desc: the desired burst limit of read bytes
+  desc: The desired burst limit of read bytes
   default: 0
   services:
   - rbd
 - name: rbd_qos_write_bps_burst
   type: uint
   level: advanced
-  desc: the desired burst limit of write bytes
+  desc: The desired burst limit of write bytes
   default: 0
   services:
   - rbd
 - name: rbd_qos_iops_burst_seconds
   type: uint
   level: advanced
-  desc: the desired burst duration in seconds of I/O operations
+  desc: The desired burst duration in seconds of I/O operations
   default: 1
   services:
   - rbd
@@ -705,7 +705,7 @@ options:
 - name: rbd_qos_bps_burst_seconds
   type: uint
   level: advanced
-  desc: the desired burst duration in seconds of I/O bytes
+  desc: The desired burst duration in seconds of I/O bytes
   default: 1
   services:
   - rbd
@@ -713,7 +713,7 @@ options:
 - name: rbd_qos_read_iops_burst_seconds
   type: uint
   level: advanced
-  desc: the desired burst duration in seconds of read operations
+  desc: The desired burst duration in seconds of read operations
   default: 1
   services:
   - rbd
@@ -721,7 +721,7 @@ options:
 - name: rbd_qos_write_iops_burst_seconds
   type: uint
   level: advanced
-  desc: the desired burst duration in seconds of write operations
+  desc: The desired burst duration in seconds of write operations
   default: 1
   services:
   - rbd
@@ -729,7 +729,7 @@ options:
 - name: rbd_qos_read_bps_burst_seconds
   type: uint
   level: advanced
-  desc: the desired burst duration in seconds of read bytes
+  desc: The desired burst duration in seconds of read bytes
   default: 1
   services:
   - rbd
@@ -737,7 +737,7 @@ options:
 - name: rbd_qos_write_bps_burst_seconds
   type: uint
   level: advanced
-  desc: the desired burst duration in seconds of write bytes
+  desc: The desired burst duration in seconds of write bytes
   default: 1
   services:
   - rbd
@@ -745,7 +745,7 @@ options:
 - name: rbd_qos_schedule_tick_min
   type: uint
   level: advanced
-  desc: minimum schedule tick (in milliseconds) for QoS
+  desc: Minimum schedule tick (in milliseconds) for QoS
   long_desc: This determines the minimum time (in milliseconds) at which I/Os
     can become unblocked if the limit of a throttle is hit. In terms of the
     token bucket algorithm, this is the minimum interval at which tokens are
@@ -757,7 +757,7 @@ options:
 - name: rbd_qos_exclude_ops
   type: str
   level: advanced
-  desc: optionally exclude ops from QoS
+  desc: Optionally exclude ops from QoS
   long_desc: 'Optionally exclude ops from QoS. This setting accepts either an integer
     bitmask value or comma-delimited string of op names. This setting is always internally
     stored as an integer bitmask value. The mapping between op bitmask value and op
@@ -782,7 +782,7 @@ options:
 - name: rbd_discard_on_zeroed_write_same
   type: bool
   level: advanced
-  desc: discard data on zeroed write same instead of writing zero
+  desc: Discard data on zeroed write same instead of writing zero
   default: true
   services:
   - rbd
@@ -817,7 +817,7 @@ options:
 - name: rbd_io_scheduler_simple_max_delay
   type: uint
   level: advanced
-  desc: maximum I/O delay (in milliseconds) for simple I/O scheduler (if set to 0, delay
+  desc: Maximum I/O delay (in milliseconds) for simple I/O scheduler (if set to 0, delay
     is calculated based on latency stats)
   default: 0
   services:
@@ -826,7 +826,7 @@ options:
 - name: rbd_persistent_cache_mode
   type: str
   level: advanced
-  desc: enable persistent write back cache for this volume
+  desc: Enable persistent write back cache for this volume
   default: disabled
   services:
   - rbd
@@ -836,7 +836,7 @@ options:
 - name: rbd_persistent_cache_size
   type: uint
   level: advanced
-  desc: size of the persistent write back cache for this volume
+  desc: Size of the persistent write back cache for this volume
   default: 1_G
   services:
   - rbd
@@ -844,14 +844,14 @@ options:
 - name: rbd_persistent_cache_path
   type: str
   level: advanced
-  desc: location of the persistent write back cache
+  desc: Location of the persistent write back cache
   default: /tmp
   services:
   - rbd
 - name: rbd_quiesce_notification_attempts
   type: uint
   level: dev
-  desc: the number of quiesce notification attempts
+  desc: The number of quiesce notification attempts
   default: 10
   services:
   - rbd
@@ -859,7 +859,7 @@ options:
 - name: rbd_default_snapshot_quiesce_mode
   type: str
   level: advanced
-  desc: default snapshot quiesce mode
+  desc: Default snapshot quiesce mode
   default: required
   services:
   - rbd
@@ -870,13 +870,13 @@ options:
 - name: rbd_plugins
   type: str
   level: advanced
-  desc: comma-delimited list of librbd plugins to enable
+  desc: Comma-delimited list of librbd plugins to enable
   services:
   - rbd
 - name: rbd_config_pool_override_update_timestamp
   type: uint
   level: dev
-  desc: timestamp of last update to pool-level config overrides
+  desc: Timestamp of last update to pool-level config overrides
   default: 0
   services:
   - rbd
