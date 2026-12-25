@@ -44,10 +44,13 @@
 #include <fmt/core.h>
 #include <fmt/format.h>
 
+#include <functional>
 #include <iosfwd>
+#include <span>
 #include <string_view>
 
 #include "common/LogClient.h"
+#include "common/mode_collector.h"
 #include "osd/OSDMap.h"
 #include "osd/osd_types_fmt.h"
 #include "osd/scrubber_common.h"
@@ -69,7 +72,17 @@ using digests_fixes_t = std::vector<std::pair<hobject_t, data_omap_digests_t>>;
 using shard_info_map_t = std::map<pg_shard_t, shard_info_wrapper>;
 using shard_to_scrubmap_t = std::map<pg_shard_t, ScrubMap>;
 
-using auth_peer_t = std::pair<ScrubMap::object, pg_shard_t>;
+/**
+ * a damaged object: the shards on which it should be repaired, and
+ * the version of the object selected as the authoritative one.
+ */
+struct obj_repair_t {
+  pg_shard_t auth_shard;
+  /// the object, as it appears in the scrub-map of the auth shard
+  ScrubMap::object auth_object;
+  /// the shards on which the object is either missing or inconsistent
+  std::set<pg_shard_t> bad_shards;
+};
 
 using wrapped_err_t =
   std::variant<inconsistent_obj_wrapper, inconsistent_snapset_wrapper>;
@@ -109,66 +122,196 @@ struct objs_fix_list_t {
 };
 
 /**
- * A structure used internally by select_auth_object()
- *
- * Conveys the usability of a specific shard as an auth source.
+ * The "vote keys" of a shard's version of an object: compact representations
+ * of those attributes of the object that are compared across shards. All but
+ * the omap digest are CRCs of the encoded attributes, computed once per
+ * shard.
+ * An unset key means that the item is either not there, or not relevant for
+ * this shard.
+ * (The data digest, which is also compared across shards, is kept
+ * separately: see shard_eval_t::digest)
  */
-struct shard_as_auth_t {
+struct shard_vote_keys_t {
+  std::optional<uint32_t> oi_crc;      ///< the object-info attribute
+  std::optional<uint32_t> ss_crc;      ///< the snap-set attribute (heads only)
+  std::optional<uint32_t> hinfo_crc;   ///< the EC hash-info, if required
+  /// the full set of the user xattrs (names and values)
+  std::optional<uint32_t> attrs_crc;
+  std::optional<uint32_t> omap_digest; ///< as computed by the shard
+};
+
+/**
+ * The grading of the problems found in a shard's version of an object
+ * (see ScrubBackend::grade_shard()).
+ */
+struct shard_grade_t {
+  /// cannot be read, or has no decodable object-info: never to be used
+  /// as an authoritative source
+  bool hard_failed{false};
+
+  /// the number of problems showing that this version of the object is
+  /// not self-consistent
+  int soft_findings{0};
+};
+
+/**
+ * Our evaluation of the version of the object held by a specific shard.
+ *
+ * Created (by shard_sanity()) for each of the shards, before an
+ * authoritative version of the object is selected. Conveys the usability
+ * of that specific shard as an auth source.
+ */
+struct shard_eval_t {
   // note: 'not_found' differs from 'not_usable' in that 'not_found'
   // does not carry an error message to be cluster-logged.
   enum class usable_t : uint8_t { not_usable, not_found, usable, not_usable_no_err };
 
   // the ctor used when the shard should not be considered as auth
-  explicit shard_as_auth_t(std::string err_msg)
+  explicit shard_eval_t(std::string err_msg)
       : possible_auth{usable_t::not_usable}
       , error_text{err_msg}
       , oi{}
-      , auth_iter{}
       , digest{std::nullopt}
   {}
 
   // the object cannot be found on the shard
-  explicit shard_as_auth_t()
+  explicit shard_eval_t()
       : possible_auth{usable_t::not_found}
       , error_text{}
       , oi{}
-      , auth_iter{}
       , digest{std::nullopt}
   {}
 
-  shard_as_auth_t(std::string err_msg, std::optional<uint32_t> data_digest)
+  shard_eval_t(std::string err_msg, std::optional<uint32_t> data_digest)
       : possible_auth{usable_t::not_usable}
       , error_text{err_msg}
       , oi{}
-      , auth_iter{}
       , digest{data_digest}
   {}
 
   // possible auth candidate
-  shard_as_auth_t(const object_info_t& anoi,
-                  shard_to_scrubmap_t::iterator it,
+  shard_eval_t(const object_info_t& anoi,
                   std::string err_msg,
                   std::optional<uint32_t> data_digest,
                   bool nonprimary_ec)
       : possible_auth{nonprimary_ec?usable_t::not_usable_no_err:usable_t::usable}
       , error_text{err_msg}
       , oi{anoi}
-      , auth_iter{it}
       , digest{data_digest}
   {}
 
 
+  pg_shard_t shard;
+  /// the object, as listed in the scrub-map of this shard. Null if the
+  /// object is not there.
+  const ScrubMap::object* smap_obj{nullptr};
   usable_t possible_auth;
   std::string error_text;
   object_info_t oi;
-  shard_to_scrubmap_t::iterator auth_iter;
+
+  /// the error flags noted for this shard's version of the object. This
+  /// is what will be reported for the shard.
+  shard_info_wrapper info;
   std::optional<uint32_t> digest;
+
+  /// the "vote keys" of this shard's version of the object
+  shard_vote_keys_t keys;
+
+  /// the grading of the problems found in this version of the object
+  shard_grade_t grade;
+
+  /// the object is there, it can be read, and its object-info can be
+  /// decoded. Note: 'false' for the non-primary shards of an EC pool.
+  bool is_candidate() const
+  {
+    return !grade.hard_failed &&
+           (possible_auth == usable_t::usable ||
+            possible_auth == usable_t::not_usable);
+  }
+
+  /// no problem was detected in this shard's version of the object
+  bool is_clean() const
+  {
+    return possible_auth == usable_t::usable && grade.soft_findings == 0;
+  }
 };
+
+namespace Scrub {
+
+/// how decisive was a vote held among the shards?
+enum class vote_outcome_t {
+  no_votes,   ///< none of the shards had a value for the item voted on
+  unanimous,  ///< all the voting shards agree
+  majority,   ///< the winning value was reported by more than half of them
+  plurality,  ///< there is a single most common value, but not a majority
+  tie         ///< more than one "most common" value
+};
+
+template <typename K>
+struct vote_result_t {
+  vote_outcome_t outcome{vote_outcome_t::no_votes};
+  /// the most common value (one of those, in case of a tie)
+  std::optional<K> value;
+  /// the number of shards that reported 'value'
+  size_t count{0};
+  /// the number of shards that took part in the vote
+  size_t voters{0};
+};
+
+/**
+ * Find the mode (the most common value) of a specific item, among the
+ * versions of the object held by the listed shards.
+ *
+ * @param shards  the shards taking part in the vote
+ * @param key_of  for a shard_eval_t, returns a std::optional<K> holding that
+ *                shard's value for the item. A shard for which nullopt is
+ *                returned abstains.
+ * HshT is the hash function to use for K. The default (std::identity) is
+ * only suitable for integral keys.
+ */
+template <typename HshT = std::identity, typename KeyFn>
+auto shards_vote(std::span<const shard_eval_t* const> shards, KeyFn&& key_of)
+{
+  using K =
+      typename std::invoke_result_t<KeyFn, const shard_eval_t&>::value_type;
+  vote_result_t<K> res;
+
+  // (the ModeCollector cannot be reused: a new one for each vote)
+  ModeCollector<pg_shard_t, K, HshT, 16> collector;
+  for (const auto* srd : shards) {
+    if (const auto k = key_of(*srd); k) {
+      collector.insert(srd->shard, *k);
+      ++res.voters;
+    }
+  }
+  if (!res.voters) {
+    return res;
+  }
+
+  const auto mode = collector.find_mode();
+  res.value = mode.key;
+  res.count = mode.count;
+  switch (mode.tag) {
+    case ModeFinder::mode_status_t::authorative_value:
+      res.outcome = (res.count == res.voters) ? vote_outcome_t::unanimous
+                                              : vote_outcome_t::majority;
+      break;
+    case ModeFinder::mode_status_t::mode_value:
+      res.outcome = vote_outcome_t::plurality;
+      break;
+    case ModeFinder::mode_status_t::no_mode_value:
+      res.outcome = vote_outcome_t::tie;
+      break;
+  }
+  return res;
+}
+
+}  // namespace Scrub
 
 namespace fmt {
 // the format specifier {D} is used to request debug output
 template <>
-struct formatter<shard_as_auth_t> {
+struct formatter<shard_eval_t> {
   template <typename ParseContext>
   constexpr auto parse(ParseContext& ctx)
   {
@@ -179,20 +322,20 @@ struct formatter<shard_as_auth_t> {
     return it;
   }
   template <typename FormatContext>
-  auto format(shard_as_auth_t const& as_auth, FormatContext& ctx) const
+  auto format(shard_eval_t const& as_auth, FormatContext& ctx) const
   {
     if (debug_log) {
       // note: 'if' chain, as hard to consistently (on all compilers) avoid some
       // warnings for a switch plus multiple return paths
-      if (as_auth.possible_auth == shard_as_auth_t::usable_t::not_usable) {
+      if (as_auth.possible_auth == shard_eval_t::usable_t::not_usable) {
         return fmt::format_to(ctx.out(),
                               "{{shard-not-usable:{}}}",
                               as_auth.error_text);
       }
-      if (as_auth.possible_auth == shard_as_auth_t::usable_t::not_found) {
+      if (as_auth.possible_auth == shard_eval_t::usable_t::not_found) {
         return fmt::format_to(ctx.out(), "{{shard-not-found}}");
       }
-      if (as_auth.possible_auth == shard_as_auth_t::usable_t::not_usable_no_err) {
+      if (as_auth.possible_auth == shard_eval_t::usable_t::not_usable_no_err) {
         return fmt::format_to(ctx.out(),
                               "{{shard-not-usable-no-err:{}}}",
                               as_auth.error_text);
@@ -206,7 +349,7 @@ struct formatter<shard_as_auth_t> {
       return fmt::format_to(
         ctx.out(),
         "usable:{} soid:{} {{txt:{}}}",
-        (as_auth.possible_auth == shard_as_auth_t::usable_t::usable) ? "yes"
+        (as_auth.possible_auth == shard_eval_t::usable_t::usable) ? "yes"
                                                                      : "no",
         as_auth.oi.soid,
         as_auth.error_text);
@@ -217,50 +360,83 @@ struct formatter<shard_as_auth_t> {
 };
 } // namespace fmt
 
-struct auth_selection_t {
-  shard_to_scrubmap_t::const_iterator auth;  ///< an iter into one of this_chunk->maps
-  pg_shard_t auth_shard;               // set to auth->first
-  object_info_t auth_oi;
-  shard_info_map_t shard_map;
-  bool is_auth_available{false};  ///< managed to select an auth' source?
-  bool digest_match{true};        ///< do all (existing) digests match?
+/**
+ * The outcome of selecting the authoritative version of an object
+ * (see ScrubBackend::select_auth_object()).
+ */
+struct selected_auth_t {
+  /// the selected shard: an index into the collection of the evaluations
+  /// of the shards (object_scrub_data_t::shards). Not set if no shard
+  /// could be selected.
+  std::optional<size_t> index;
+
+  /// set if no "clean" version of the object was found, and the selected
+  /// version is only the least damaged one
+  bool is_soft{false};
+
+  /// do all the data digests that were reported by the shards match?
+  bool digest_match{true};
 };
 
-namespace fmt {
+/**
+ * The outcome of comparing the versions of the object held by the shards
+ * to the version selected as the authoritative one
+ * (see ScrubBackend::match_in_shards()).
+ */
+struct shards_comparison_t {
+  /// the shards on which the object is missing
+  std::set<pg_shard_t> missing;
 
-// note: some scrub tests are sensitive to the specific format of
-// auth_selection_t listing in the logs
-template <>
-struct formatter<auth_selection_t> {
-  template <typename ParseContext>
-  constexpr auto parse(ParseContext& ctx)
-  {
-    return ctx.begin();
-  }
+  /// the shards for which shard-specific errors were noted
+  std::set<pg_shard_t> inconsistent;
 
-  template <typename FormatContext>
-  auto format(auth_selection_t const& aus, FormatContext& ctx) const
-  {
-    return fmt::format_to(ctx.out(),
-                          " {{AU-S: {}->{:x} OI({:x}:{}) {} dm:{}}} ",
-                          aus.auth->first,
-                          (uint64_t)(&aus.auth->second),
-                          (uint64_t)(&aus.auth_oi),
-                          aus.auth_oi,
-                          aus.shard_map.size(),
-                          aus.digest_match);
-  }
+  /// shards for which a discrepancy (compared to the auth version) was
+  /// found, but with no shard-specific error
+  std::set<pg_shard_t> object_errors;
+
+  /// the shards holding a version of the object that matches the
+  /// selected authoritative one (and, thus, can be used as a source
+  /// when repairing)
+  std::list<pg_shard_t> auth_list;
+
+  /// set if the data digest recorded in the object-info is to be fixed
+  /// (all versions of the object agree on the data, but not with the
+  /// recorded digest)
+  bool fix_digest{false};
 };
-} // namespace fmt
-
 
 /**
  * the back-end data that is per-object
  */
 struct object_scrub_data_t {
-  std::set<pg_shard_t> cur_missing;
-  std::set<pg_shard_t> cur_inconsistent;
-  bool fix_digest{false};
+  /// the evaluations of the object's versions held by each of the shards.
+  /// The Primary is listed first.
+  std::vector<shard_eval_t> shards;
+
+  /// the evaluation of a specific shard
+  const shard_eval_t& eval_of(pg_shard_t shard) const
+  {
+    const auto it = std::find_if(
+        shards.begin(), shards.end(),
+        [shard](const shard_eval_t& e) { return e.shard == shard; });
+    ceph_assert(it != shards.end());
+    return *it;
+  }
+
+  /// the outcome of selecting the authoritative version of the object
+  selected_auth_t selection;
+
+  /// the evaluation of the shard holding the version of the object that
+  /// was selected as the authoritative one. Null if no shard could be
+  /// selected.
+  const shard_eval_t* auth() const
+  {
+    return selection.index ? &shards[*selection.index] : nullptr;
+  }
+
+  /// the outcome of comparing the versions held by the shards to the
+  /// selected one
+  shards_comparison_t comparison;
 };
 
 
@@ -272,7 +448,7 @@ struct object_scrub_data_t {
  */
 struct scrub_chunk_t {
 
-  explicit scrub_chunk_t(pg_shard_t i_am, uint32_t ec_digest_sz);
+  explicit scrub_chunk_t(pg_shard_t i_am);
 
   /// the working set of scrub maps: the received maps, plus
   /// Primary's own map.
@@ -285,16 +461,10 @@ struct scrub_chunk_t {
 
   digests_fixes_t missing_digest;
 
-  /// Map from object with errors to good peers
-  std::map<hobject_t, std::list<pg_shard_t>> authoritative;
-
   inconsistent_objs_t m_inconsistent_objs;
 
   /// shallow/deep error counters
   error_counters_t m_error_counts;
-
-  // EC-related:
-  shard_id_map<bufferlist> m_ec_digest_map;
 
   /// only one 'large OMAP' warning per chunk
   bool m_large_omap_warning_issued{false};
@@ -366,10 +536,20 @@ class ScrubBackend {
   const omap_stat_t& this_scrub_omapstats() const { return m_omap_stats; }
 
   /**
-   * the number of objects that have an authoritative peer selected for
-   * them (which equates with the number of damaged objects in this chunk)
+   * the number of damaged objects, found so far in this scrub session,
+   * that can be repaired: objects that are either missing or inconsistent
+   * on at least one of the shards, and for which a good version to repair
+   * from was selected.
+   * Note: damaged objects for which no such version exists are not counted.
    */
-  int authoritative_peers_count() const { return m_auth_peer.size(); }
+  int repairable_objects_count() const { return m_to_repair.size(); }
+
+  /**
+   * the number of damaged objects, found so far in this scrub session,
+   * that cannot be repaired: no version of the object was found fit to
+   * serve as the source for a repair.
+   */
+  int unrecoverable_objects_count() const { return m_unrecoverable_count; }
 
   std::ostream& logger_prefix(std::ostream* _dout, const ScrubBackend* t);
 
@@ -392,32 +572,27 @@ class ScrubBackend {
   /// collecting some scrub-session-wide omap stats
   omap_stat_t m_omap_stats;
 
-  /// Mapping: object with errors -> the selected good peer
-  std::map<hobject_t, auth_peer_t> m_auth_peer;
-
-  // EC related:
-  /// size of the EC digest map, calculated based on the EC configuration
-  uint32_t m_ec_digest_map_size{0};
+  /// Mapping: object with errors -> the shards to repair & the selected
+  /// good peer
+  std::map<hobject_t, obj_repair_t> m_to_repair;
 
   // shorthands:
   ConfigProxy& m_conf;
   LoggerSinkSet& clog;
 
-  struct auth_and_obj_errs_t {
-    std::list<pg_shard_t> auth_list;
-    std::set<pg_shard_t> object_errors;
-  };
-
   std::optional<scrub_chunk_t> this_chunk;
 
-  /// the data collected/processed re the specific object being scrubbed
-  object_scrub_data_t m_current_obj;
+  /// Maps from objects with errors to the peers on which they are missing.
+  /// Used for reporting only.
+  HobjToShardSetMapping m_missing;
 
-  /// Maps from objects with errors to missing peers
-  HobjToShardSetMapping m_missing;  // used by scrub_process_inconsistent()
+  /// the number of objects found to be inconsistent on at least one shard.
+  /// Used for reporting only.
+  int m_inconsistent_count{0};
 
-  /// Maps from objects with errors to inconsistent peers
-  HobjToShardSetMapping m_inconsistent;  // used by scrub_process_inconsistent()
+  /// the number of damaged objects for which no version to repair from
+  /// was found. Used for reporting only.
+  int m_unrecoverable_count{0};
 
   /// Cleaned std::map pending snap metadata scrub
   ScrubMap m_cleaned_meta_map{};
@@ -438,8 +613,6 @@ class ScrubBackend {
   // note: used by both Primary & replicas
   static ScrubMap clean_meta_map(ScrubMap& cleaned, bool max_reached);
 
-  void compare_smaps();
-
   /// might return error messages to be cluster-logged
   std::optional<std::string> compare_obj_in_maps(const hobject_t& ho);
 
@@ -451,15 +624,16 @@ class ScrubBackend {
       const hobject_t& ho,
       const ScrubMap::object& auth_object);
 
-  std::optional<auth_and_obj_errs_t> for_empty_auth_list(
-    std::list<pg_shard_t>&& auths,
-    std::set<pg_shard_t>&& obj_errors,
-    shard_to_scrubmap_t::const_iterator auth,
+  /// returns 'false' if no auth shard can be named
+  bool for_empty_auth_list(
+    shards_comparison_t& comparison,
+    pg_shard_t auth_shard,
     const hobject_t& ho,
     std::stringstream& errstream);
 
-  auth_and_obj_errs_t match_in_shards(const hobject_t& ho,
-                                      auth_selection_t& auth_sel,
+  /// compares all shards to the selected version of the object
+  shards_comparison_t match_in_shards(const hobject_t& ho,
+                                      const object_scrub_data_t& obj,
                                       inconsistent_obj_wrapper& obj_result,
                                       std::stringstream& errstream);
 
@@ -467,7 +641,7 @@ class ScrubBackend {
   /// shard.
   std::vector<shard_id_map<bufferlist>> collect_ec_zone_digests(
       const hobject_t& ho,
-      const auth_selection_t& auth_sel);
+      const shard_eval_t& auth);
 
   /// Copies of a relative shard whose CRC differs from the copy in the first
   /// zone whose stripe decodes consistently, mapped to that copy's absolute
@@ -475,7 +649,7 @@ class ScrubBackend {
   /// crc_decode no stripe is checked, so the CRC that most zones hold wins.
   std::map<shard_id_t, shard_id_t> find_corrupt_zone_copies(
       const hobject_t& ho,
-      const auth_selection_t& auth_sel,
+      const shard_eval_t& auth,
       std::vector<shard_id_map<bufferlist>>& zone_digests,
       bool crc_decode);
 
@@ -483,28 +657,25 @@ class ScrubBackend {
   /// stripe, or nullopt if it cannot be decoded. Unseeds the digests.
   std::optional<std::set<shard_id_t>> ec_stripe_mismatches(
       const hobject_t& ho,
-      const auth_selection_t& auth_sel,
+      const shard_eval_t& auth,
       shard_id_map<bufferlist>& digests);
 
   /// Coding CRC check of one zone's stripe; digests are keyed by relative
   /// shard.
   void check_ec_stripe_digests(const hobject_t& ho,
-                               const auth_selection_t& auth_sel,
+                               const shard_eval_t& auth,
                                int zone,
                                shard_id_map<bufferlist>& digests,
                                inconsistent_obj_wrapper& obj_result,
                                std::stringstream& errstream);
 
   // returns: true if a discrepancy was found
-  bool compare_obj_details(pg_shard_t auth_shard,
-                           const ScrubMap::object& auth,
-                           const object_info_t& auth_oi,
-                           const ScrubMap::object& candidate,
+  bool compare_obj_details(const shard_eval_t& auth_eval,
+                           const shard_eval_t& cand_eval,
                            shard_info_wrapper& shard_result,
                            inconsistent_obj_wrapper& obj_result,
                            std::stringstream& errorstream,
-                           bool has_snapset,
-                           const pg_shard_t &shard);
+                           bool has_snapset);
 
   void repair_object(
       const hobject_t& soid,
@@ -513,23 +684,44 @@ class ScrubBackend {
       const std::set<pg_shard_t>& bad_peers);
 
   /**
-   * An auxiliary used by select_auth_object() to test a specific shard
-   * as a possible auth candidate.
+   * Evaluating a specific shard's version of the object, mainly as a
+   * possible auth candidate.
    * @param ho        the hobject for which we are looking for an auth source
    * @param srd       the candidate shard
-   * @param shard_map [out] a collection of shard_info-s per shard.
-   * possible_auth_shard() might set error flags in the relevant (this shard's)
-   * entry.
+   * The error flags noted for the shard are part of the returned
+   * evaluation.
    */
-  shard_as_auth_t possible_auth_shard(const hobject_t& ho,
-                                      const pg_shard_t& srd,
-                                      shard_info_map_t& shard_map);
+  shard_eval_t shard_sanity(const hobject_t& ho, const pg_shard_t& srd);
 
-  auth_selection_t select_auth_object(const hobject_t& ho,
-                                      std::stringstream& errstream);
+  /// grade the problems found in a shard's version of the object
+  shard_grade_t grade_shard(
+      const shard_info_wrapper& shard_info,
+      const ScrubMap::object& smap_obj,
+      const object_info_t& oi) const;
 
-  void setup_ec_digest_map(auth_selection_t& auth_selection,
-                           const hobject_t& ho);
+  /// compute the "vote keys" of a shard's version of the object
+  shard_vote_keys_t compute_vote_keys(
+      const hobject_t& ho,
+      pg_shard_t shard,
+      const ScrubMap::object& smap_obj);
+
+  /// the checks performed by shard_sanity()
+  shard_eval_t shard_self_check(const hobject_t& ho, const pg_shard_t& srd);
+
+  /// evaluate all shards (see shard_sanity()). The Primary is listed first.
+  std::vector<shard_eval_t> evaluate_shards(const hobject_t& ho);
+
+  /// the errors noted when the shards were evaluated, as text to be
+  /// cluster-logged
+  std::string shards_sanity_errors(
+      const hobject_t& ho,
+      const std::vector<shard_eval_t>& shards) const;
+
+  /// selects the authoritative version of the object, out of the
+  /// (already evaluated) versions held by the shards
+  selected_auth_t select_auth_object(
+      const hobject_t& ho,
+      const std::vector<shard_eval_t>& shards);
 
   enum class digest_fixing_t { no, if_aged, force };
 
@@ -544,9 +736,7 @@ class ScrubBackend {
     std::stringstream& errstream);
 
   void inconsistents(const hobject_t& ho,
-                     const ScrubMap::object& auth_object,
-                     object_info_t& auth_oi,  // consider moving to object
-                     auth_and_obj_errs_t&& auth_n_errs,
+                     const object_scrub_data_t& obj,
                      std::stringstream& errstream);
 
   int process_clones_to(const std::optional<hobject_t>& head,
@@ -561,13 +751,23 @@ class ScrubBackend {
   void scrub_snapshot_metadata(ScrubMap& map, const pg_shard_t &srd);
 
   /**
-   *  Updates the "global" (i.e. - not 'per-chunk') databases:
-   *   - in m_authoritative: a list of good peers for each "problem" object in
-   *     the current chunk;
-   *   - in m_cleaned_meta_map: a "cleaned" version of the object (the one from
-   *     the selected shard).
+   * handle one object of the chunk: compare its versions in the scrub
+   * maps collected from the acting set. Errors are cluster-logged.
    */
-  void update_authoritative();
+  void scrub_object(const hobject_t& ho);
+
+  /**
+   * called for a damaged object: note the shards on which the object
+   * should be repaired, and the peer selected as the authoritative
+   * source for that object. Updates:
+   *   - m_to_repair;
+   *   - m_cleaned_meta_map: now holding the object's version from
+   *     the selected shard.
+   */
+  void note_object_to_repair(
+      const hobject_t& ho,
+      pg_shard_t auth_peer,
+      std::set<pg_shard_t>&& bad_shards);
 
   void log_missing(int missing,
                    const std::optional<hobject_t>& head,

@@ -66,6 +66,12 @@ class TestScrubBackend : public ScrubBackend {
   bool get_m_repair() const { return m_repair; }
   bool get_is_replicated() const { return m_is_replicated; }
   auto get_omap_stats() const { return m_omap_stats; }
+  const auto& get_to_repair() const { return m_to_repair; }
+  /// the number of objects waiting for their snap-set to be complete
+  auto get_pending_meta_objects() const
+  {
+    return m_cleaned_meta_map.objects.size();
+  }
   using ScrubBackend::get_error_counts;
 
   const std::vector<pg_shard_t>& all_but_me() const { return m_acting_but_me; }
@@ -267,11 +273,16 @@ class TestScrubber : public ScrubBeListener, public Scrub::SnapMapReaderI {
   /// \todo implement the mock.
   void submit_digest_fixes(const digests_fixes_t& fixes) final
   {
+    m_submitted_digest_fixes.insert(
+        m_submitted_digest_fixes.end(), fixes.begin(), fixes.end());
     std::cout << fmt::format("{} submit_digest_fixes({})",
 			     __func__,
 			     fmt::join(fixes, ","))
 	      << std::endl;
   }
+
+  /// all the digest fixes submitted by the backend
+  digests_fixes_t m_submitted_digest_fixes;
 
   int get_snaps(const hobject_t& hoid,
 		std::set<snapid_t>* snaps_set) const;
@@ -706,6 +717,128 @@ void TestScrubBackend::insert_faked_smap(pg_shard_t shard, const ScrubMap& smap)
 
 using namespace ScrubGenerator;
 
+// ///////////////////////////////////////////////////////////////////////////
+// Scrub::shards_vote(): selecting the mode of an item, among the shards
+
+namespace {
+
+struct VotingShards {
+  std::vector<shard_eval_t> evals;
+  std::vector<const shard_eval_t*> ptrs;
+
+  /// one shard per entry. A nullopt entry: that shard has no OI CRC.
+  explicit VotingShards(const std::vector<std::optional<uint32_t>>& oi_crcs)
+  {
+    int osd{0};
+    for (const auto& crc : oi_crcs) {
+      shard_eval_t ev;
+      ev.shard = pg_shard_t{osd++, shard_id_t::NO_SHARD};
+      ev.keys.oi_crc = crc;
+      evals.push_back(ev);
+    }
+    for (const auto& ev : evals) {
+      ptrs.push_back(&ev);
+    }
+  }
+
+  auto vote_on_oi() const
+  {
+    return Scrub::shards_vote(
+        std::span{ptrs}, [](const shard_eval_t& s) { return s.keys.oi_crc; });
+  }
+};
+
+}  // namespace
+
+TEST(ScrubShardsVote, unanimous)
+{
+  VotingShards shards{{7u, 7u, 7u}};
+  const auto res = shards.vote_on_oi();
+  EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::unanimous);
+  EXPECT_EQ(res.value, 7u);
+  EXPECT_EQ(res.count, 3u);
+  EXPECT_EQ(res.voters, 3u);
+}
+
+TEST(ScrubShardsVote, majority)
+{
+  VotingShards shards{{9u, 7u, 7u}};
+  const auto res = shards.vote_on_oi();
+  EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::majority);
+  EXPECT_EQ(res.value, 7u);
+  EXPECT_EQ(res.count, 2u);
+  EXPECT_EQ(res.voters, 3u);
+}
+
+TEST(ScrubShardsVote, plurality)
+{
+  VotingShards shards{{1u, 2u, 7u, 3u, 7u}};
+  const auto res = shards.vote_on_oi();
+  EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::plurality);
+  EXPECT_EQ(res.value, 7u);
+  EXPECT_EQ(res.count, 2u);
+  EXPECT_EQ(res.voters, 5u);
+}
+
+TEST(ScrubShardsVote, ties)
+{
+  {
+    // two shards
+    VotingShards shards{{1u, 2u}};
+    const auto res = shards.vote_on_oi();
+    EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::tie);
+    EXPECT_EQ(res.count, 1u);
+    EXPECT_EQ(res.voters, 2u);
+  }
+  {
+    // 1:1:1
+    VotingShards shards{{1u, 2u, 3u}};
+    EXPECT_EQ(shards.vote_on_oi().outcome, Scrub::vote_outcome_t::tie);
+  }
+  {
+    // 2:2
+    VotingShards shards{{1u, 2u, 2u, 1u}};
+    const auto res = shards.vote_on_oi();
+    EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::tie);
+    EXPECT_EQ(res.count, 2u);
+  }
+}
+
+// shards with no value for the item do not take part in the vote
+TEST(ScrubShardsVote, abstaining)
+{
+  {
+    VotingShards shards{{std::nullopt, 7u, std::nullopt, 7u}};
+    const auto res = shards.vote_on_oi();
+    EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::unanimous);
+    EXPECT_EQ(res.value, 7u);
+    EXPECT_EQ(res.voters, 2u);
+  }
+  {
+    VotingShards shards{{std::nullopt, std::nullopt}};
+    const auto res = shards.vote_on_oi();
+    EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::no_votes);
+    EXPECT_FALSE(res.value.has_value());
+    EXPECT_EQ(res.voters, 0u);
+  }
+}
+
+// voting on the object version (a key that requires a hash function)
+TEST(ScrubShardsVote, object_version)
+{
+  VotingShards shards{{0u, 0u, 0u}};
+  shards.evals[0].oi.version = eversion_t{10, 21};      // the sole "newer" one
+  shards.evals[1].oi.version = eversion_t{10, 20};
+  shards.evals[2].oi.version = eversion_t{10, 20};
+
+  const auto res = Scrub::shards_vote<std::hash<eversion_t>>(
+      std::span{shards.ptrs},
+      [](const shard_eval_t& s) { return std::optional{s.oi.version}; });
+  EXPECT_EQ(res.outcome, Scrub::vote_outcome_t::majority);
+  EXPECT_EQ(res.value, (eversion_t{10, 20}));
+  EXPECT_EQ(res.count, 2u);
+}
+
 class TestTScrubberBe_data_1 : public TestTScrubberBe {
  public:
   TestTScrubberBe_data_1() : TestTScrubberBe() {}
@@ -772,6 +905,210 @@ TEST_F(TestTScrubberBe_data_1, smaps_creation_1)
 
 
 /// corrupt the snap_mapper data
+// ///////////////////////////////////////////////////////////////////////////
+//
+// A snap-set (a head object and its clones) split between two chunks.
+//
+// The snap-set related checks can only be performed once all the objects of
+// the set were collected. Thus, although the objects are handled one by one,
+// the objects of a set that is not yet complete must be carried over to the
+// next chunk.
+//
+// 'minimal_snaps_configuration' holds one snap-set: two clones and a head.
+// Here, the first chunk holds the two clones, and the second - the head.
+
+class TestTScrubberBeSplitSnapset : public TestTScrubberBe_data_1 {
+ public:
+  /// the head object, removed from the maps of all shards
+  std::map<pg_shard_t, ScrubMap> head_only_maps;
+
+  /// leave only the clones in the scrub-maps of the (first) chunk
+  void remove_head_from_chunk()
+  {
+    for (const auto& shard : acting_shards) {
+      auto& smap = sbe->faked_smap(shard);
+      ScrubMap head_only;
+      head_only.valid_through = smap.valid_through;
+      head_only.incr_since = smap.incr_since;
+      for (auto it = smap.objects.begin(); it != smap.objects.end();) {
+        if (it->first.is_head()) {
+          head_only.objects.insert(*it);
+          it = smap.objects.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      ASSERT_EQ(head_only.objects.size(), 1u);
+      ASSERT_EQ(smap.objects.size(), 2u);
+      head_only_maps[shard] = head_only;
+    }
+  }
+};
+
+TEST_F(TestTScrubberBeSplitSnapset, set_completed_by_the_next_chunk)
+{
+  ASSERT_TRUE(sbe);
+  remove_head_from_chunk();
+
+  // the first chunk: only the two clones. Not the last chunk of the scrub.
+  // The clones cannot be checked yet: nothing should be reported, and the
+  // two objects are to be carried over.
+  {
+    auto [incons, fix_list] = sbe->scrub_compare_maps(false, *test_scrubber);
+    EXPECT_EQ(fix_list.size(), 0);
+    EXPECT_EQ(incons.size(), 0);
+    EXPECT_EQ(sbe->get_pending_meta_objects(), 2u);
+  }
+
+  // the second (and last) chunk: only the head object
+  sbe->new_chunk();
+  for (const auto& [shard, smap] : head_only_maps) {
+    sbe->insert_faked_smap(shard, smap);
+  }
+  {
+    auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+    // the snap-set is now complete, and is a healthy one
+    EXPECT_EQ(fix_list.size(), 0);
+    EXPECT_EQ(incons.size(), 0);
+    EXPECT_EQ(sbe->get_pending_meta_objects(), 0u);
+  }
+  // (no cluster-log errors are expected. Verified by TearDown())
+}
+
+// The "control" for the previous test: if the scrub ends with the first
+// chunk (i.e. the head object is truly missing), the two clones are
+// checked on their own - and are reported as lacking a head.
+TEST_F(TestTScrubberBeSplitSnapset, clones_with_no_head)
+{
+  ASSERT_TRUE(sbe);
+  remove_head_from_chunk();
+  logger.set_expected_err_count(2);
+
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+  EXPECT_EQ(sbe->get_pending_meta_objects(), 0u);
+  EXPECT_EQ(incons.size(), 2);
+  for (const auto& w : incons) {
+    ASSERT_TRUE(std::holds_alternative<inconsistent_snapset_wrapper>(w));
+    EXPECT_TRUE(std::get<inconsistent_snapset_wrapper>(w).headless());
+  }
+}
+
+// ///////////////////////////////////////////////////////////////////////////
+//
+// Repairing, when only one copy of an object exists, and the data of that
+// copy does not match the data digest recorded in its object-info.
+//
+// As nothing corroborates the data of that sole copy, the recorded digest
+// is only updated (allowing the object to be recovered onto the other
+// OSDs) if 'osd_scrub_repair_digest_from_single_copy' is set.
+//
+// Three replicas. The clone-30 object is removed from two of them.
+// Parameters: is the configuration option set, and the OSD holding the
+// sole copy (as the outcome must not depend on the order of the shards).
+
+class TestTScrubberBeSoleCopy
+    : public TestTScrubberBe_data_1,
+      public ::testing::WithParamInterface<std::tuple<bool, int>> {
+ public:
+  static constexpr const char* conf_name =
+      "osd_scrub_repair_digest_from_single_copy";
+
+  void set_option(bool allow)
+  {
+    g_ceph_context->_conf.set_val(conf_name, allow ? "true" : "false");
+    g_ceph_context->_conf.apply_changes(nullptr);
+  }
+
+  void TearDown() override
+  {
+    set_option(false);
+    TestTScrubberBe_data_1::TearDown();
+  }
+
+  hobject_t the_clone;
+
+  /// remove the clone-30 object from all but one OSD. For the remaining
+  /// copy: have the object-info record a data digest that does not match
+  /// the data.
+  void leave_a_sole_copy(int sole_osd)
+  {
+    for (const auto& shard : acting_shards) {
+      auto& smap = sbe->faked_smap(shard);
+      const auto it = std::find_if(
+          smap.objects.begin(), smap.objects.end(),
+          [](const auto& o) { return o.first.snap == 0x30; });
+      ASSERT_NE(it, smap.objects.end());
+      the_clone = it->first;
+      if (shard.osd != sole_osd) {
+        smap.objects.erase(it);
+        continue;
+      }
+      auto& smobj = it->second;
+      ASSERT_TRUE(smobj.digest_present);
+      object_info_t oi{smobj.attrs.at(OI_ATTR)};
+      oi.set_data_digest(smobj.digest + 1);
+      bufferlist bl;
+      oi.encode(bl, -1ull);
+      smobj.attrs[OI_ATTR] = bl;
+    }
+  }
+};
+
+TEST_P(TestTScrubberBeSoleCopy, data_digest_of_a_sole_copy)
+{
+  const auto [allowed, sole_osd] = GetParam();
+  ASSERT_TRUE(sbe);
+  set_option(allowed);
+  sbe->update_repair_status(true);
+  leave_a_sole_copy(sole_osd);
+
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+
+  const auto& to_repair = sbe->get_to_repair();
+  const auto& fixes = test_scrubber->m_submitted_digest_fixes;
+  const auto clone_fixes = std::count_if(
+      fixes.begin(), fixes.end(),
+      [this](const auto& fx) { return fx.first == the_clone; });
+  std::cout << fmt::format(
+                   "allowed: {} sole osd: {} primary: {} to-repair: {} "
+                   "digest fixes for the clone: {} inconsistencies: {} "
+                   "errors logged: {}",
+                   allowed, sole_osd, i_am.osd, to_repair.size(), clone_fixes,
+                   incons.size(), logger.err_count)
+            << std::endl;
+
+  if (allowed) {
+    // the recorded digest is fixed, and the sole copy is the source for
+    // recovering the object onto the two other OSDs
+    EXPECT_EQ(clone_fixes, 1);
+    ASSERT_EQ(to_repair.size(), 1u);
+    ASSERT_EQ(to_repair.begin()->first, the_clone);
+    const auto& obj_repair = to_repair.begin()->second;
+    EXPECT_EQ(obj_repair.auth_shard.osd, sole_osd);
+    EXPECT_EQ(obj_repair.bad_shards.size(), 2u);
+    EXPECT_FALSE(obj_repair.bad_shards.contains(obj_repair.auth_shard));
+    EXPECT_EQ(sbe->unrecoverable_objects_count(), 0);
+  } else {
+    // nothing is fixed, and there is no source to repair from
+    EXPECT_EQ(clone_fixes, 0);
+    EXPECT_EQ(to_repair.size(), 0u);
+    EXPECT_EQ(sbe->unrecoverable_objects_count(), 1);
+  }
+
+  // The object itself is always reported. If nothing is to be repaired, and
+  // the Primary is one of the OSDs lacking the clone, the snap-set checks
+  // (which are then performed on the Primary's own version of the objects)
+  // report the missing clone, too.
+  const int expected_errs = (allowed || sole_osd == i_am.osd) ? 1 : 2;
+  EXPECT_EQ(incons.size(), expected_errs);
+  logger.set_expected_err_count(expected_errs);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SoleCopy,
+    TestTScrubberBeSoleCopy,
+    ::testing::Combine(::testing::Bool(), ::testing::Values(0, 1, 2)));
+
 TEST_F(TestTScrubberBe_data_1, snapmapper_1)
 {
   using snap_mapper_op_t = Scrub::snap_mapper_op_t;
@@ -843,6 +1180,444 @@ TEST_F(TestTScrubberBe_data_2, smaps_clone_size)
 
   EXPECT_EQ(incons.size(), 1);	// one inconsistency
 }
+
+
+// ///////////////////////////////////////////////////////////////////////////
+//
+// Selecting the authoritative version by voting.
+//
+// Three replicas. The clone-30 object held by one of them (the "odd one")
+// differs from the versions held by the other two. Whatever the role of
+// that odd OSD (and specifically - even if it is the Primary), the version
+// held by the other two should be selected as the authoritative one, and
+// the odd OSD is the one to be repaired.
+
+enum class odd_one_t {
+  newer_version,  ///< a higher object version in the object-info
+  size,           ///< both the object size, and the size noted in the o-info
+  data_digest,
+  user_attr
+};
+
+class TestTScrubberBeVote
+    : public TestTScrubberBe,
+      public ::testing::WithParamInterface<std::tuple<odd_one_t, int>> {
+ public:
+  TestTScrubberBeVote() : TestTScrubberBe() {}
+
+  pool_conf_t pl{3, 3, 3, 3, "rep_pool", pg_pool_t::TYPE_REPLICATED,
+                 std::nullopt};
+
+  CorruptFuncList odd_one_funcs;
+
+  /// the number of replicas (and of OSDs)
+  virtual int replicas() const { return 3; }
+
+  static RealObj make_odd(const RealObj& s, odd_one_t what)
+  {
+    RealObj ret = s;
+    switch (what) {
+      case odd_one_t::newer_version:
+        ret.ghobj.generation = s.ghobj.generation + 1;
+        break;
+      case odd_one_t::size:
+        ret.data.size = s.data.size + 1;
+        break;
+      case odd_one_t::data_digest:
+        ret.data.hash = s.data.hash + 1;
+        break;
+      case odd_one_t::user_attr:
+        ret.data.attrs["_at1k"] = "modified";
+        break;
+    }
+    return ret;
+  }
+
+  TestTScrubberBeParams inject_params() override
+  {
+    const auto [what, odd_osd] = GetParam();
+    pl.size = replicas();
+    pl.min_size = replicas();
+    for (int osd = 0; osd < replicas(); ++osd) {
+      if (osd == odd_osd) {
+        odd_one_funcs[osd] = [what](const RealObj& s, int) {
+          return make_odd(s, what);
+        };
+      } else {
+        odd_one_funcs[osd] = &crpt_do_nothing;
+      }
+    }
+
+    TestTScrubberBeParams params{
+      /* pool_conf */ pl,
+      /* real_objs_conf */ ScrubDatasets::minimal_snaps_configuration,
+      /*num_osds */ replicas()};
+    params.objs_conf.objs[0].corrupt_funcs = &odd_one_funcs;
+    return params;
+  }
+};
+
+TEST_P(TestTScrubberBeVote, odd_replica_is_outvoted)
+{
+  const auto [what, odd_osd] = GetParam();
+  ASSERT_TRUE(sbe);
+  std::cout << fmt::format(
+                   "odd OSD: {} primary: {}", odd_osd, i_am.osd)
+            << std::endl;
+  logger.set_expected_err_count(1);
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+
+  EXPECT_EQ(fix_list.size(), 0);
+  ASSERT_EQ(incons.size(), 1);
+
+  // the odd OSD - and only that OSD - is the one to be repaired, using
+  // one of the other two as the source
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1);
+  const auto& obj_repair = to_repair.begin()->second;
+  EXPECT_NE(obj_repair.auth_shard.osd, odd_osd);
+  ASSERT_EQ(obj_repair.bad_shards.size(), 1);
+  EXPECT_EQ(obj_repair.bad_shards.begin()->osd, odd_osd);
+
+  // and the object-info reported as the selected one is not the odd one
+  ASSERT_TRUE(std::holds_alternative<inconsistent_obj_wrapper>(incons[0]));
+  const auto& obj_err = std::get<inconsistent_obj_wrapper>(incons[0]);
+  int selected_cnt{0};
+  for (const auto& [shard, shard_info] : obj_err.shards) {
+    if (shard_info.selected_oi) {
+      ++selected_cnt;
+      EXPECT_NE(shard.osd, odd_osd);
+    }
+  }
+  EXPECT_EQ(selected_cnt, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OddOneOut,
+    TestTScrubberBeVote,
+    ::testing::Combine(
+        ::testing::Values(
+            odd_one_t::newer_version, odd_one_t::size, odd_one_t::data_digest,
+            odd_one_t::user_attr),
+        ::testing::Values(0, 1, 2)));
+
+
+// Only two replicas, holding different versions of the clone-30 object.
+// No majority to be found. Thus:
+// - if the two differ in their object version: the newer one is selected;
+// - otherwise: the version held by the Primary is the one selected.
+
+class TestTScrubberBeTwoCopies : public TestTScrubberBeVote {
+ public:
+  int replicas() const override { return 2; }
+};
+
+TEST_P(TestTScrubberBeTwoCopies, newest_then_primary)
+{
+  const auto [what, odd_osd] = GetParam();
+  ASSERT_TRUE(sbe);
+  const int other_osd = 1 - odd_osd;
+  const int expected_auth =
+      (what == odd_one_t::newer_version) ? odd_osd : i_am.osd;
+  const int expected_bad = 1 - expected_auth;
+  std::cout << fmt::format(
+                   "odd OSD: {} other: {} primary: {} expected auth: {}",
+                   odd_osd, other_osd, i_am.osd, expected_auth)
+            << std::endl;
+  logger.set_expected_err_count(1);
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+
+  ASSERT_EQ(incons.size(), 1);
+
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1);
+  const auto& obj_repair = to_repair.begin()->second;
+  EXPECT_EQ(obj_repair.auth_shard.osd, expected_auth);
+  ASSERT_EQ(obj_repair.bad_shards.size(), 1);
+  EXPECT_EQ(obj_repair.bad_shards.begin()->osd, expected_bad);
+
+  ASSERT_TRUE(std::holds_alternative<inconsistent_obj_wrapper>(incons[0]));
+  const auto& obj_err = std::get<inconsistent_obj_wrapper>(incons[0]);
+  int selected_cnt{0};
+  for (const auto& [shard, shard_info] : obj_err.shards) {
+    if (shard_info.selected_oi) {
+      ++selected_cnt;
+      EXPECT_EQ(shard.osd, expected_auth);
+    }
+  }
+  EXPECT_EQ(selected_cnt, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TwoCopies,
+    TestTScrubberBeTwoCopies,
+    // (not testing odd_one_t::size here: a clone of the wrong size, if
+    // selected, is also reported as not matching the snapset)
+    ::testing::Combine(
+        ::testing::Values(
+            odd_one_t::newer_version, odd_one_t::data_digest,
+            odd_one_t::user_attr),
+        ::testing::Values(0, 1)));
+
+
+// ///////////////////////////////////////////////////////////////////////////
+//
+// Ties: no single "most common" value among three (or four) replicas.
+
+/// a fixture in which each OSD holds its own variant of the clone-30 object
+class TestTScrubberBePerOsd : public TestTScrubberBe {
+ public:
+  TestTScrubberBePerOsd() : TestTScrubberBe() {}
+
+  pool_conf_t pl{3, 3, 3, 3, "rep_pool", pg_pool_t::TYPE_REPLICATED,
+                 std::nullopt};
+  CorruptFuncList per_osd_funcs;
+
+  virtual int replicas() const { return 3; }
+
+  /// the version of the object to be held by this specific OSD
+  virtual RealObj variant_for(const RealObj& s, int osd) const = 0;
+
+  TestTScrubberBeParams inject_params() override
+  {
+    pl.size = replicas();
+    pl.min_size = replicas();
+    for (int osd = 0; osd < replicas(); ++osd) {
+      per_osd_funcs[osd] = [this](const RealObj& s, int osd_num) {
+        return variant_for(s, osd_num);
+      };
+    }
+    TestTScrubberBeParams params{
+      /* pool_conf */ pl,
+      /* real_objs_conf */ ScrubDatasets::minimal_snaps_configuration,
+      /*num_osds */ replicas()};
+    params.objs_conf.objs[0].corrupt_funcs = &per_osd_funcs;
+    return params;
+  }
+
+  /// verify the selected auth, and the set of OSDs to be repaired
+  void expect_selection(int expected_auth, const std::set<int>& expected_bad)
+  {
+    logger.set_expected_err_count(1);
+    auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+    ASSERT_EQ(incons.size(), 1);
+
+    const auto& to_repair = sbe->get_to_repair();
+    ASSERT_EQ(to_repair.size(), 1u);
+    const auto& obj_repair = to_repair.begin()->second;
+    std::set<int> bad_osds;
+    for (const auto& shard : obj_repair.bad_shards) {
+      bad_osds.insert(shard.osd);
+    }
+    std::cout << fmt::format(
+                     "primary: {} selected: {} to repair: {}", i_am.osd,
+                     obj_repair.auth_shard.osd, bad_osds)
+              << std::endl;
+    EXPECT_EQ(obj_repair.auth_shard.osd, expected_auth);
+    EXPECT_EQ(bad_osds, expected_bad);
+  }
+
+  /// all OSDs but those in the same group as the Primary
+  std::set<int> all_but(const std::set<int>& good) const
+  {
+    std::set<int> ret;
+    for (int osd = 0; osd < replicas(); ++osd) {
+      if (!good.contains(osd)) {
+        ret.insert(osd);
+      }
+    }
+    return ret;
+  }
+};
+
+// three replicas, each with a different value for a user attribute: the
+// version held by the Primary is selected.
+class TestTScrubberBeTieAttr3 : public TestTScrubberBePerOsd {
+ public:
+  RealObj variant_for(const RealObj& s, int osd) const override
+  {
+    RealObj ret = s;
+    ret.data.attrs["_at1k"] = fmt::format("value-of-osd-{}", osd);
+    return ret;
+  }
+};
+
+TEST_F(TestTScrubberBeTieAttr3, primary_wins_a_three_way_tie)
+{
+  ASSERT_TRUE(sbe);
+  expect_selection(i_am.osd, all_but({i_am.osd}));
+}
+
+// three replicas, each holding a different version of the object: the
+// newest version is selected, whether held by the Primary or not.
+class TestTScrubberBeTieVersion3 : public TestTScrubberBePerOsd {
+ public:
+  RealObj variant_for(const RealObj& s, int osd) const override
+  {
+    RealObj ret = s;
+    // (OSD 2 holds the newest one)
+    ret.ghobj.generation = s.ghobj.generation + osd + 1;
+    return ret;
+  }
+};
+
+TEST_F(TestTScrubberBeTieVersion3, newest_wins_a_three_way_tie)
+{
+  ASSERT_TRUE(sbe);
+  expect_selection(2, {0, 1});
+}
+
+// four replicas, split 2:2 on the value of a user attribute: the version
+// held by the Primary (and by one other OSD) is selected.
+class TestTScrubberBeTieAttr4 : public TestTScrubberBePerOsd {
+ public:
+  int replicas() const override { return 4; }
+
+  RealObj variant_for(const RealObj& s, int osd) const override
+  {
+    RealObj ret = s;
+    ret.data.attrs["_at1k"] = (osd < 2) ? "group-a" : "group-b";
+    return ret;
+  }
+};
+
+TEST_F(TestTScrubberBeTieAttr4, primary_group_wins_a_two_two_tie)
+{
+  ASSERT_TRUE(sbe);
+  const std::set<int> primary_group =
+      (i_am.osd < 2) ? std::set<int>{0, 1} : std::set<int>{2, 3};
+  expect_selection(i_am.osd, all_but(primary_group));
+}
+
+// ///////////////////////////////////////////////////////////////////////////
+//
+// The two tiers of candidates: a version of the object that is readable,
+// but not self-consistent, is only considered if there is no "clean"
+// version.
+//
+// Three replicas. The scrub maps are modified after being created: one OSD
+// (the test parameter) is treated differently from the other two.
+
+class TestTScrubberBeTiers : public TestTScrubberBe_data_1,
+                             public ::testing::WithParamInterface<int> {
+ public:
+  hobject_t the_clone;
+
+  /// the clone-30 object in the scrub map of a specific OSD
+  ScrubMap::object& clone_on(const pg_shard_t& shard)
+  {
+    auto& smap = sbe->faked_smap(shard);
+    const auto it = std::find_if(
+        smap.objects.begin(), smap.objects.end(),
+        [](const auto& o) { return o.first.snap == 0x30; });
+    ceph_assert(it != smap.objects.end());
+    the_clone = it->first;
+    return it->second;
+  }
+
+  /// the on-disk size no longer matches the size noted in the object-info
+  void wrong_size(ScrubMap::object& smobj) { smobj.size += 1; }
+
+  /// the object-info now records a data digest - one that does not match
+  /// the data
+  void wrong_recorded_digest(ScrubMap::object& smobj)
+  {
+    ceph_assert(smobj.digest_present);
+    object_info_t oi{smobj.attrs.at(OI_ATTR)};
+    oi.set_data_digest(smobj.digest + 1);
+    bufferlist bl;
+    oi.encode(bl, -1ull);
+    smobj.attrs[OI_ATTR] = bl;
+  }
+
+  /// the OSD reported as holding the selected object-info (-1 if none)
+  int selected_osd(const inconsistent_objs_t& incons) const
+  {
+    int selected{-1};
+    for (const auto& w : incons) {
+      if (const auto* obj_err = std::get_if<inconsistent_obj_wrapper>(&w)) {
+        for (const auto& [shard, shard_info] : obj_err->shards) {
+          if (shard_info.selected_oi) {
+            selected = shard.osd;
+          }
+        }
+      }
+    }
+    return selected;
+  }
+};
+
+// One clean version, and two that are not self-consistent (a wrong size).
+// The two "damaged" versions are identical, and form a majority. Still -
+// the clean version is the one selected, and the other two are repaired.
+TEST_P(TestTScrubberBeTiers, clean_version_beats_a_damaged_majority)
+{
+  const int clean_osd = GetParam();
+  ASSERT_TRUE(sbe);
+  for (const auto& shard : acting_shards) {
+    if (shard.osd != clean_osd) {
+      wrong_size(clone_on(shard));
+    }
+  }
+
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+  std::cout << fmt::format(
+                   "clean osd: {} primary: {} selected: {} inconsistencies: "
+                   "{} errors logged: {}",
+                   clean_osd, i_am.osd, selected_osd(incons), incons.size(),
+                   logger.err_count)
+            << std::endl;
+
+  EXPECT_EQ(selected_osd(incons), clean_osd);
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1u);
+  const auto& obj_repair = to_repair.begin()->second;
+  EXPECT_EQ(obj_repair.auth_shard.osd, clean_osd);
+  EXPECT_EQ(obj_repair.bad_shards.size(), 2u);
+  EXPECT_FALSE(obj_repair.bad_shards.contains(obj_repair.auth_shard));
+  EXPECT_EQ(sbe->unrecoverable_objects_count(), 0);
+  // one inconsistent object, and two cluster-log errors (the same
+  // outcome, whichever OSD holds the clean version)
+  EXPECT_EQ(incons.size(), 1);
+  logger.set_expected_err_count(2);
+}
+
+// No clean version: all three are of the wrong size, and two of them also
+// do not match the data digest recorded in their object-info.
+// The least damaged version is the one selected - but only for reporting:
+// a damaged version is never a source for repair.
+TEST_P(TestTScrubberBeTiers, least_damaged_version_is_reported_not_used)
+{
+  const int least_damaged_osd = GetParam();
+  ASSERT_TRUE(sbe);
+  for (const auto& shard : acting_shards) {
+    auto& smobj = clone_on(shard);
+    wrong_size(smobj);
+    if (shard.osd != least_damaged_osd) {
+      wrong_recorded_digest(smobj);
+    }
+  }
+
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+  std::cout << fmt::format(
+                   "least damaged osd: {} primary: {} selected: {} "
+                   "inconsistencies: {} errors logged: {}",
+                   least_damaged_osd, i_am.osd, selected_osd(incons),
+                   incons.size(), logger.err_count)
+            << std::endl;
+
+  EXPECT_EQ(selected_osd(incons), least_damaged_osd);
+  EXPECT_EQ(sbe->get_to_repair().size(), 0u);
+  EXPECT_EQ(sbe->unrecoverable_objects_count(), 1);
+  // (the same outcome, whichever OSD holds the least damaged version)
+  EXPECT_EQ(incons.size(), 3);
+  logger.set_expected_err_count(3);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Tiers,
+    TestTScrubberBeTiers,
+    ::testing::Values(0, 1, 2));
 
 class TestTScrubberBeECCorruptShards : public TestTScrubberBe {
  private:
@@ -1146,7 +1921,7 @@ TEST_F(TestTScrubberBeECStretch3, corrupt_parity_copy_in_first_zone) {
 // Guards against phantom scrub errors from non-primary shards.
 //
 // When any shard has an inconsistency (e.g. wrong OI version from a
-// rollback bug), update_authoritative() replaces the m_cleaned_meta_map
+// rollback bug), note_object_to_repair() replaces the m_cleaned_meta_map
 // entry with data from peers.back().  If peers.back() is a non-primary
 // shard, scrub_snapshot_metadata() can produce phantom errors because it
 // evaluates the replacement using the primary's shard_id:
@@ -1377,6 +2152,15 @@ TEST_F(TestPhantomScrubErrors, nonprimary_version_error_causes_phantom_size_and_
   EXPECT_FALSE(found_size_phantom)
     << "Phantom size mismatch: non-primary shard's on-disk size evaluated "
        "against primary shard's expected size in scrub_snapshot_metadata";
+
+  // the version held by the Primary is the one all others are compared
+  // to, and the one handed to the snapshot-metadata scrub. Only the
+  // shard with the wrong object-info version is to be repaired.
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1u);
+  EXPECT_EQ(to_repair.begin()->second.auth_shard, i_am);
+  EXPECT_EQ(
+      to_repair.begin()->second.bad_shards, (std::set<pg_shard_t>{PS(5, 1)}));
 }
 
 // ---------------------------------------------------------------------------
@@ -1424,6 +2208,59 @@ TEST_F(TestPhantomScrubErrors, stripe_aligned_no_phantom_size_but_phantom_snapse
   EXPECT_FALSE(found_size_phantom)
     << "No size phantom expected: all shards have the same on-disk size "
        "for a stripe-aligned object";
+
+  // the version held by the Primary is the one all others are compared
+  // to, and the one handed to the snapshot-metadata scrub. Only the
+  // shard with the wrong object-info version is to be repaired.
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1u);
+  EXPECT_EQ(to_repair.begin()->second.auth_shard, i_am);
+  EXPECT_EQ(
+      to_repair.begin()->second.bad_shards, (std::set<pg_shard_t>{PS(5, 1)}));
+}
+
+// ---------------------------------------------------------------------------
+// The Primary is the damaged one: its object-info differs from the one held
+// by the two other primary-capable shards (the parity shards).
+//
+// The two parity shards outvote the Primary. One of them - never one of the
+// non-primary shards, and not the Primary - is the source for the repair
+// (and for the snapshot-metadata scrub). The Primary is the shard to be
+// repaired.
+// ---------------------------------------------------------------------------
+TEST_F(TestPhantomScrubErrors, primary_outvoted_by_the_parity_shards)
+{
+  // no "bug shard": all non-primary shards hold their expected versions.
+  // A stripe-aligned object: all shards are of the same size.
+  build_scenario(/*bug_shard=*/0, /*oi_size=*/65536);
+  ASSERT_TRUE(sbe);
+
+  // the Primary: an older version of the object-info
+  sbe->faked_smap(i_am).objects[head_hobj].attrs[OI_ATTR] =
+      ScrubGenerator::encode_object_info(
+          head_hobj, eversion_t{10, 99}, 65536, eversion_t{10, 98}, {});
+
+  logger.set_expected_err_count(1);
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+  EXPECT_EQ(fix_list.size(), 0u);
+
+  const auto& to_repair = sbe->get_to_repair();
+  ASSERT_EQ(to_repair.size(), 1u);
+  const auto& obj_repair = to_repair.begin()->second;
+  std::cout << fmt::format(
+                   "source: {} to repair: {} inconsistencies: {}",
+                   obj_repair.auth_shard, obj_repair.bad_shards, incons.size())
+            << std::endl;
+  EXPECT_TRUE(
+      obj_repair.auth_shard == PS(3, 4) || obj_repair.auth_shard == PS(2, 5));
+  EXPECT_EQ(obj_repair.bad_shards, (std::set<pg_shard_t>{i_am}));
+
+  for (const auto& w : incons) {
+    if (auto* s = std::get_if<inconsistent_snapset_wrapper>(&w)) {
+      EXPECT_FALSE(s->snapset_missing());
+      EXPECT_FALSE(s->size_mismatch());
+    }
+  }
 }
 
 // Local Variables:
