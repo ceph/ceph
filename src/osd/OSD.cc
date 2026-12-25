@@ -6277,6 +6277,7 @@ void OSD::handle_osd_ping(MOSDPing *m)
       }
 
       s->stamps->got_ping_reply(
+	m->up_from,
 	mnow,
 	m->mono_send_stamp,
 	m->delta_ub);
@@ -6417,7 +6418,10 @@ void OSD::heartbeat()
       i->second.hb_interval_start = now;
 
     std::optional<ceph::signedspan> delta_ub;
-    s->stamps->sent_ping(&delta_ub);
+    auto curmap = service.get_osdmap();
+    if (curmap->exists(peer)) {
+      s->stamps->sent_ping(curmap->get_up_from(peer), &delta_ub);
+    }
 
     i->second.con_back->send_message(
       new MOSDPing(monc->get_fsid(),
