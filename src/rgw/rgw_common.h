@@ -379,6 +379,7 @@ inline constexpr const char* RGW_REST_STS_XMLNS =
 
 #define ERR_RESTORE_ALREADY_IN_PROGRESS 2500
 #define ERR_EXPIRED_TOKEN 2501
+#define ERR_MAX_POST_PRE_DATA_LENGTH_EXCEEDED 2502
 
 #ifndef UINT32_MAX
 #define UINT32_MAX (0xffffffffu)

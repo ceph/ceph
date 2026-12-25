@@ -2293,6 +2293,7 @@ int RGWFormPost::get_params(optional_yield y)
     if (std::end(part.fields) != field_iter &&
         std::end(field_iter->second.params) != field_iter->second.params.find("filename")) {
       /* First data part ahead. */
+      end_pre_data();
       current_data_part = std::move(part);
 
       /* Stop the iteration. We can assume that all control parts have been
@@ -2302,8 +2303,7 @@ int RGWFormPost::get_params(optional_yield y)
     } else {
       /* Control part ahead. Receive, parse and driver for later usage. */
       bool boundary;
-      ret = read_data(part.data, s->cct->_conf->rgw_max_chunk_size,
-                      boundary, stream_done);
+      ret = read_form_field(part.data, boundary, stream_done);
       if (ret < 0) {
         return ret;
       } else if (! boundary) {
