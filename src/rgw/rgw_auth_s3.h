@@ -549,6 +549,7 @@ int parse_v4_credentials(const req_info& info,                     /* in */
 			 std::string_view& date,                 /* out */
 			 std::string_view& session_token,        /* out */
 			 const bool using_qs,                    /* in  */
+			 const bool is_s3_op,                    /* in  */
                          const DoutPrefixProvider *dpp);         /* in */
 
 string gen_v4_scope(const ceph::real_time& timestamp,
@@ -638,7 +639,8 @@ static inline const string calc_v4_payload_hash(const string& payload)
   return payload_hash;
 }
 
-static inline const char* get_v4_exp_payload_hash(const req_info& info)
+static inline const char* get_v4_exp_payload_hash(const req_info& info,
+                                                  const bool allow_unsigned)
 {
   /* In AWSv4 the hash of real, transferred payload IS NOT necessary to form
    * a Canonical Request, and thus verify a Signature. x-amz-content-sha256
@@ -648,10 +650,9 @@ static inline const char* get_v4_exp_payload_hash(const req_info& info)
   const char *expected_request_payload_hash = \
     info.env->get("HTTP_X_AMZ_CONTENT_SHA256");
 
-  if (!expected_request_payload_hash) {
-    /* An HTTP client MUST send x-amz-content-sha256. The single exception
-     * is the case of using the Query Parameters where "UNSIGNED-PAYLOAD"
-     * literals are used for crafting Canonical Request:
+  if (!expected_request_payload_hash && allow_unsigned) {
+    /* A presigned URL is created before the payload is known, so it uses
+     * the UNSIGNED-PAYLOAD literal instead of the header:
      *
      *  You don't include a payload hash in the Canonical Request, because
      *  when you create a presigned URL, you don't know the payload content
