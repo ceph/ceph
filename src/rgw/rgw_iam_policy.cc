@@ -1368,6 +1368,11 @@ Statement::eval_principal(
     boost::optional<rgw::auth::Principal>& principal) const {
   eval_log.format("Evaluating identity `{}`:", ida);
   if (ida) {
+    if (princ.empty() && noprinc.empty()) {
+      eval_log.format("Principal empty and NotPrincipal empty, Denying.");
+      return Effect::Deny;
+    }
+
     auto is_identity = [&ida] (const auth::Principal& p) {
         return ida->is_identity(p);
       };
@@ -1378,13 +1383,17 @@ Statement::eval_principal(
       return Effect::Deny;
     }
 
-    p = std::find_if(princ.begin(), princ.end(), is_identity);
-    if (p == princ.end()) { // no Principal matched
-      eval_log.format("No match in Principal, Denying.");
-      return Effect::Deny;
-    }
+    // with only NotPrincipal, the statement applies to every identity
+    // that it does not name
+    if (!princ.empty()) {
+      p = std::find_if(princ.begin(), princ.end(), is_identity);
+      if (p == princ.end()) { // no Principal matched
+        eval_log.format("No match in Principal, Denying.");
+        return Effect::Deny;
+      }
 
-    principal = *p; // return first match
+      principal = *p; // return first match
+    }
   }
   return Effect::Allow;
 }
