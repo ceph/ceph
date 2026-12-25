@@ -1045,8 +1045,11 @@ void RGWHTTPArgs::append(const string& name, const string& val)
 
 void RGWHTTPArgs::file_admin_subresources()
 {
-  const auto filed = admin_subresources_without_value ?
+  unsigned filed = admin_subresources_without_value ?
       admin_subresources_without_value : admin_subresources;
+  // always file policy: the S3 bucket handler serves it whenever it is given,
+  // and the SigV2 string to sign names what is filed
+  filed |= admin_subresources & (1u << admin_subresource_index("policy"));
   for (std::size_t i = 0; i < admin_subresource_names.size(); i++) {
     const std::string name{admin_subresource_names[i]};
     if (filed & (1u << i)) {

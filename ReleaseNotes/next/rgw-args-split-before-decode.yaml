@@ -28,4 +28,5 @@ release-notes:
           (`subuser`, `key`, `caps`, `index`, `policy`, `quota`, `list`, `object`,
           `sync`) is dispatched by the one given without a value, as in
           `/admin/user?key&uid=u1&subuser=s1`, whatever the order of the
-          parameters.
+          parameters. `policy` counts whenever it is given, also as
+          `policy=<value>` beside another one without a value.

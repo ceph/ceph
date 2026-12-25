@@ -202,6 +202,15 @@ TEST(RGWHTTPArgsParse, AdminSubResourceDoesNotDependOnOrder)
                    "key=x%+&uid=u1&subuser=s1&key-type=swift");
   EXPECT_EQ((arg_map{{"key", ""}}),
             parse_args("key=x%+&uid=u1&subuser=s1&key-type=swift").sub_resources);
+  // policy is filed whenever it is given, also with a value beside a name
+  // without one
+  expect_same_args("key&policy=x", "policy=x&key");
+  EXPECT_EQ((arg_map{{"key", ""}, {"policy", ""}}),
+            parse_args("policy=x&key").sub_resources);
+  EXPECT_EQ((arg_map{{"key", ""}, {"policy", ""}}),
+            parse_args("key&policy=x").sub_resources);
+  EXPECT_EQ((arg_map{{"policy", ""}}),
+            parse_args("policy=x&bucket=b1").sub_resources);
 }
 
 TEST(RGWHTTPArgsParse, AdminSubResourceRemoved)
@@ -213,6 +222,10 @@ TEST(RGWHTTPArgsParse, AdminSubResourceRemoved)
   args.remove("key");
   EXPECT_EQ((arg_map{{"subuser", ""}}), args.get_sub_resources());
   args.append("quota", "");
+  EXPECT_EQ((arg_map{{"quota", ""}}), args.get_sub_resources());
+  args.append("policy", "x");
+  EXPECT_EQ((arg_map{{"policy", ""}, {"quota", ""}}), args.get_sub_resources());
+  args.remove("policy");
   EXPECT_EQ((arg_map{{"quota", ""}}), args.get_sub_resources());
 }
 
