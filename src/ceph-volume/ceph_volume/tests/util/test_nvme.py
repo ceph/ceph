@@ -23,6 +23,20 @@ class TestNvmePreformat:
         )
 
     @patch('ceph_volume.util.nvme.disk.is_device', return_value=True)
+    @patch('ceph_volume.util.nvme.process.call', return_value=([], [], 0))
+    def test_preformat_runs_on_host_when_containerized(self, m_call, m_is_device, fake_filesystem):
+        fake_filesystem.create_dir('/sys/block/nvme0n1/device/nvme0')
+        fake_filesystem.create_dir('/rootfs')
+        assert nvme.preformat('/dev/nvme0n1') is True
+        m_call.assert_called_once_with(
+            ['nvme', 'format', '/dev/nvme0n1', '--force'],
+            run_on_host=True,
+            show_command=True,
+            terminal_verbose=True,
+            verbose_on_failure=True
+        )
+
+    @patch('ceph_volume.util.nvme.disk.is_device', return_value=True)
     @patch('ceph_volume.util.nvme.process.call', return_value=([], [], 1))
     def test_preformat_handles_non_zero_rc(self, m_call, m_is_device, fake_filesystem):
         fake_filesystem.create_dir('/sys/block/nvme0n1/device/nvme0')

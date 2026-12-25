@@ -960,6 +960,8 @@ def get_ceph_volume_container(ctx: CephadmContext,
         envs.append('CEPH_VOLUME_SKIP_RESTORECON=yes')
     if 'CEPH_VOLUME_DEBUG=1' not in envs:
         envs.append('CEPH_VOLUME_DEBUG=1')
+    if 'I_AM_IN_A_CONTAINER=1' not in envs:
+        envs.append('I_AM_IN_A_CONTAINER=1')
 
     return CephContainer(
         ctx,

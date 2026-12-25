@@ -237,18 +237,24 @@ class BaseObjectStore:
 
         Args:
             device (str): The device path to be enrolled with TPM2.
+        Raises:
+            RuntimeError: If `systemd-cryptenroll` returns a non-zero exit code.
         """
 
         if self.with_tpm:
-            tmp_dir: str = '/rootfs/tmp' if os.environ.get('I_AM_IN_A_CONTAINER', False) else '/tmp'
+            # systemd-cryptenroll runs on the host via nsenter, so the keyfile
+            # must be created in the host's /tmp, reachable through /rootfs
+            tmp_dir: str = os.path.join(system.host_rootfs, 'tmp') if os.path.isdir(system.host_rootfs) else '/tmp'
             with tempfile.NamedTemporaryFile(mode='w', delete=True, dir=tmp_dir) as temp_file:
                 temp_file.write(self.dmcrypt_key)
                 temp_file.flush()
-                temp_file_name: str = temp_file.name.replace('/rootfs', '', 1)
+                temp_file_name: str = temp_file.name.replace(system.host_rootfs, '', 1)
                 cmd: List[str] = ['systemd-cryptenroll', '--tpm2-device=auto',
                                   device, '--unlock-key-file', temp_file_name,
                                   '--tpm2-pcrs', self.tpm2_pcrs, '--wipe-slot', 'tpm2']
-                process.call(cmd, run_on_host=True, show_command=True)
+                _, err, rc = process.call(cmd, run_on_host=True, show_command=True)
+                if rc:
+                    raise RuntimeError(f"Failed to enroll TPM2 token on device {device}: {err}")
 
     def add_label(self, key: str,
                   value: str,

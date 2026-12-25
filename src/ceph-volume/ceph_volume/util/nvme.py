@@ -3,6 +3,7 @@ import os
 
 from ceph_volume import process, terminal
 from ceph_volume.util import disk, nvme_sysfs
+from ceph_volume.util.system import host_rootfs
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +43,8 @@ def format(resolved_device: str) -> bool:
     Returns True only if `nvme format` succeeds. Otherwise return False and
     fall back to the normal mkfs flow.
     """
-    # When ceph-volume runs inside a container, it sets I_AM_IN_A_CONTAINER=1.
-    run_on_host = bool(os.environ.get('I_AM_IN_A_CONTAINER', ''))
+    # the host rootfs is mounted at /rootfs when running in a container
+    run_on_host = os.path.isdir(host_rootfs)
     command = ['nvme', 'format', resolved_device, '--force']
     logger.info('Formatting NVMe namespace %s prior to ceph-volume mkfs', resolved_device)
     try:
