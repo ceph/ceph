@@ -88,7 +88,7 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/0 \
       --devs-source $dir/0/block.wal \
       --dev-target $dir/0/block.db \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/0 fsck || return 1
 
@@ -96,7 +96,7 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/1 \
       --devs-source $dir/1/block.db \
       --dev-target $dir/1/block \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/1 fsck || return 1
 
@@ -105,7 +105,7 @@ function TEST_bluestore() {
       --devs-source $dir/2/block.wal \
       --devs-source $dir/2/block.db \
       --dev-target $dir/2/block \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/2 fsck || return 1
 
@@ -113,7 +113,7 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/3 \
       --devs-source $dir/3/block.db \
       --dev-target $dir/3/block.wal \
-      --command bluefs-bdev-migrate
+      --yes-i-really-mean-it --command bluefs-bdev-migrate
 
     # Migration to WAL is unsupported
     if [ $? -eq 0 ]; then
@@ -125,14 +125,14 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/3 \
       --devs-source $dir/3/block.wal \
       --dev-target $dir/3/block \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/3 fsck || return 1
 
     ceph-bluestore-tool --path $dir/3 \
       --devs-source $dir/3/block \
       --dev-target $dir/3/block.db \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/3 fsck || return 1
 
@@ -166,7 +166,7 @@ function TEST_bluestore() {
     dd if=/dev/zero  of=$dir/0/wal count=1024 bs=1M
     ceph-bluestore-tool --path $dir/0 \
       --dev-target $dir/0/wal \
-      --command bluefs-bdev-new-wal || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-new-wal || return 1
 
     ceph-bluestore-tool --path $dir/0 fsck || return 1
 
@@ -176,13 +176,13 @@ function TEST_bluestore() {
     dd if=/dev/zero  of=$dir/1/db count=1024 bs=1M
     ceph-bluestore-tool --path $dir/1 \
       --dev-target $dir/1/db \
-      --command bluefs-bdev-new-db \
+      --yes-i-really-mean-it --command bluefs-bdev-new-db \
       --log-file $dir/bluestore_tool.log || return 1
 
     ceph-bluestore-tool --path $dir/1 \
       --devs-source $dir/1/block \
       --dev-target $dir/1/block.db \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/1 fsck || return 1
 
@@ -190,15 +190,15 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/2 fsck || return 1
 
     ceph-bluestore-tool --path $dir/2 \
-      --command bluefs-bdev-new-db || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-new-db || return 1
 
     ceph-bluestore-tool --path $dir/2 \
-      --command bluefs-bdev-new-wal || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-new-wal || return 1
 
     ceph-bluestore-tool --path $dir/2 \
       --devs-source $dir/2/block \
       --dev-target $dir/2/block.db \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/2 fsck || return 1
 
@@ -206,12 +206,12 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/3 fsck || return 1
 
     ceph-bluestore-tool --path $dir/3 \
-      --command bluefs-bdev-new-wal || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-new-wal || return 1
 
     ceph-bluestore-tool --path $dir/3 \
       --devs-source $dir/3/block.db \
       --dev-target $dir/3/block \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/3 fsck || return 1
 
@@ -244,7 +244,7 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/0 \
       --devs-source $dir/0/block.db \
       --dev-target $dir/0/db2 \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/0 fsck || return 1
 
@@ -254,7 +254,7 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/0 \
       --devs-source $dir/0/block.wal \
       --dev-target $dir/0/wal2 \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
     rm -rf $dir/0/wal
 
     ceph-bluestore-tool --path $dir/0 fsck || return 1
@@ -267,7 +267,7 @@ function TEST_bluestore() {
       --devs-source $dir/1/block.db \
       --devs-source $dir/1/block.wal \
       --dev-target $dir/1/db2 \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     rm -rf $dir/1/db
 
@@ -276,7 +276,7 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/1 \
       --devs-source $dir/1/block.db \
       --dev-target $dir/1/block \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     rm -rf $dir/1/db2
 
@@ -290,7 +290,7 @@ function TEST_bluestore() {
     ceph-bluestore-tool --path $dir/2 \
       --devs-source $dir/2/block \
       --dev-target $dir/2/db2 \
-      --command bluefs-bdev-migrate
+      --yes-i-really-mean-it --command bluefs-bdev-migrate
 
     # Migration from slow-only to new device is unsupported
     if [ $? -eq 0 ]; then
@@ -306,7 +306,7 @@ function TEST_bluestore() {
       --devs-source $dir/2/block.db \
       --devs-source $dir/2/block.wal \
       --dev-target $dir/2/db2 \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/2 fsck || return 1
 
@@ -317,7 +317,7 @@ function TEST_bluestore() {
       --devs-source $dir/3/block \
       --devs-source $dir/3/block.wal \
       --dev-target $dir/3/wal2 \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/3 fsck || return 1
 
@@ -383,7 +383,7 @@ function TEST_bluestore2() {
     ceph-bluestore-tool --path $dir/0 \
       --devs-source $dir/0/block.db \
       --dev-target $dir/0/block \
-      --command bluefs-bdev-migrate || return 1
+      --yes-i-really-mean-it --command bluefs-bdev-migrate || return 1
 
     ceph-bluestore-tool --path $dir/0 \
       --command bluefs-bdev-sizes || return 1

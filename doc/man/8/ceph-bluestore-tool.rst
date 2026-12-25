@@ -141,13 +141,19 @@ Commands
 
 :command:`bluefs-bdev-new-wal` --path *osd path* --dev-target *new-device*
 
-   Adds WAL device to BlueFS, fails if WAL device already exists.
+   Adds WAL device to BlueFS, fails if WAL device already exists. Requires
+   ``--yes-i-really-mean-it`` because ceph-volume normally performs this step
+   and assigns LVM tags.
 
 :command:`bluefs-bdev-new-db` --path *osd path* --dev-target *new-device*
 
-   Adds DB device to BlueFS, fails if DB device already exists.
+   Adds DB device to BlueFS, fails if DB device already exists. Requires
+   ``--yes-i-really-mean-it`` for the same reason as :command:`bluefs-bdev-new-wal`.
    
 :command:`bluefs-bdev-migrate` --dev-target *new-device* --devs-source *device1* [--devs-source *device2*]
+
+   Requires ``--yes-i-really-mean-it`` for the same reason as the other
+   :command:`bluefs-bdev-new-*` commands.
 
    Moves BlueFS data from source device(s) to the target device. Source devices
    (except the main one) are removed on success. Expands the target storage

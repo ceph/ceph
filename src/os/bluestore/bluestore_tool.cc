@@ -28,6 +28,24 @@ using namespace std;
 namespace fs = std::filesystem;
 namespace po = boost::program_options;
 
+static bool bluefs_dangerous_op_confirmed(const po::variables_map& vm)
+{
+  return vm.count("yes-i-really-really-mean-it") ||
+         vm.count("yes-i-really-mean-it");
+}
+
+static void require_bluefs_dangerous_op_confirmed(const po::variables_map& vm)
+{
+  if (bluefs_dangerous_op_confirmed(vm)) {
+    return;
+  }
+  cerr << "WARNING: bluefs-bdev-new-db, bluefs-bdev-new-wal, and bluefs-bdev-migrate "
+       << "are normally run through ceph-volume, which tags LVs for the cluster. "
+       << "Using ceph-bluestore-tool on devices directly skips that tagging.\n"
+       << "Pass --yes-i-really-mean-it if you understand the risk.\n";
+  exit(EXIT_FAILURE);
+}
+
 void usage(po::options_description &desc)
 {
   cout << desc << std::endl;
@@ -335,6 +353,7 @@ int main(int argc, char **argv)
     ("allocator", po::value<vector<string>>(&allocs_name), "allocator to inspect: 'block'/'bluefs-wal'/'bluefs-db'")
     ("bdev-type", po::value<vector<string>>(&bdev_type), "bdev type to inspect: 'bdev-block'/'bdev-wal'/'bdev-db'")
     ("yes-i-really-really-mean-it", "additional confirmation for dangerous commands")
+    ("yes-i-really-mean-it", "confirm bluefs device add/migrate outside ceph-volume")
     ("sharding", po::value<string>(&new_sharding), "new sharding to apply")
     ("resharding-ctrl", po::value<string>(&resharding_ctrl), "gives control over resharding procedure details")
     ("offset", po::value<uint64_t>(&disk_offset), "disk location")
@@ -654,6 +673,10 @@ int main(int argc, char **argv)
     }
     if (bdev_type.empty())
       bdev_type = vector<string>{"bdev-block", "bdev-db", "bdev-wal"};
+  }
+  if (action == "bluefs-bdev-new-db" || action == "bluefs-bdev-new-wal" ||
+      action == "bluefs-bdev-migrate") {
+    require_bluefs_dangerous_op_confirmed(vm);
   }
   if (action == "zap-device") {
     if (devs.empty()) {
