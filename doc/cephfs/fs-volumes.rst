@@ -436,7 +436,9 @@ Use a command of the following form to create a subvolume:
    ceph fs subvolume create <vol_name> <subvol_name> [--size <size_in_bytes>] [--group_name <subvol_group_name>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--namespace-isolated] [--earmark <earmark>] [--normalization <form>] [--casesensitive <bool>] [--enctag <enctag>] [--protocols {default|smb}]
 
 
-The command succeeds even if the subvolume already exists.
+The command succeeds even if the subvolume already exists. To recreate a
+subvolume from an exported template, see :ref:`fs-subvolume-template-export`
+and :ref:`fs-subvolume-create-from-template`.
 
 When creating a subvolume, you can specify its subvolume group, data pool
 layout, UID, GID, file mode in octal numerals, and size in bytes. The size of
@@ -518,6 +520,113 @@ The ``--protocols`` option may be combined with the options it sets to
 customize a particular value while taking the other preferred defaults. For
 example, ``--protocols=smb --casesensitive=1`` takes the preferred smb defaults
 for mode and earmark but forces the subvolume to be case sensitive.
+
+.. _fs-subvolume-template-export:
+
+Exporting a Subvolume Template
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a command of the following form to export a subvolume template:
+
+.. prompt:: bash #
+
+   ceph fs subvolume template export <vol_name> <subvol_name> [--group_name <subvol_group_name>]
+
+The command prints a base64 token on its standard output. The token describes
+the subvolume's layout so the same subvolume can be recreated on another file
+system with the same internal version and UUID.
+
+The subvolume must be in state ``complete``. A finished clone can be exported:
+it is an independent subvolume with its own name and UUID. The token records
+its type as ``clone`` and does not record the clone source snapshot. A
+subvolume in any other state, including a clone that is still in progress and
+a subvolume whose snapshots were retained after removal, cannot be exported.
+
+The token records:
+
+* the subvolume version (``1`` or ``2``)
+* the UUID
+* the subvolume group and name
+* the data path
+* the snapshot root: the UUID directory for a version 1 subvolume, and the
+  subvolume name directory for a version 2 subvolume
+* the type (``subvolume`` or ``clone``) and the state (``complete``)
+* the UID, GID, and permission bits
+* the quota in bytes, or ``0`` when no quota is set
+* whether snapshots are visible (see :ref:`subvol-pinning`)
+* the data pool
+* the RADOS pool namespace, or ``null`` when the subvolume is not namespace
+  isolated
+
+The token does not record the earmark, Unicode normalization, case
+sensitivity, encryption tag, or fscrypt attributes.
+
+For a subvolume in the default group, omit ``--group_name``. The token records
+that group as ``_nogroup``.
+
+.. _fs-subvolume-create-from-template:
+
+Creating a Subvolume from a Template
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a command of the following form to create a subvolume from an exported
+template:
+
+.. prompt:: bash #
+
+   ceph fs subvolume create <vol_name> <subvol_name> --template <token> [--group_name <subvol_group_name>] [--pool_layout <data_pool_name>]
+
+``<vol_name>`` is the destination file system. ``<subvol_name>`` must match
+the subvolume name in the token. ``--group_name`` must match the group in the
+token. Omit ``--group_name`` only when the source subvolume was in the default
+group. For any other group, pass that group with ``--group_name``. The group
+must already exist. Omitting it makes the command fail. The subvolume is not
+created in the default group.
+
+The subvolume keeps the version and UUID from the token. A version 1 source
+stays version 1. The command creates its directory at
+``/volumes/<group>/<subvol_name>/<uuid>`` on the destination file system.
+
+``--pool_layout`` selects the data pool. When it is omitted, the data pool is
+inherited from the parent directory on the destination file system. The data
+pool recorded in the token is not applied.
+
+The following options set values that the token already carries. Passing any
+of them with ``--template`` fails with ``EINVAL``:
+
+* ``--size``
+* ``--uid``
+* ``--gid``
+* ``--mode``
+* ``--namespace-isolated``
+* ``--earmark``
+* ``--normalization``
+* ``--casesensitive``
+* ``--enctag``
+* ``--protocols``
+
+When no subvolume of that name exists, the command creates one in state
+``complete``.
+
+When a complete subvolume of that name already exists and its UUID matches the
+token, the command refreshes the UID, GID, permission bits, pool namespace,
+snapshot visibility, and quota. ``--pool_layout`` is applied when it is passed.
+When ``--pool_layout`` is omitted, an existing data pool is left unchanged. A
+quota of ``0`` means the source had no quota, and the refresh leaves an
+existing destination quota in place. A pool namespace of ``null`` means the
+source was not namespace isolated, and the refresh leaves an existing
+destination namespace in place.
+
+When a complete subvolume of that name already exists and its UUID differs,
+the command fails with ``EEXIST`` and leaves that subvolume in place.
+
+When a version 2 subvolume of that name is in state ``snapshot-retained``, the
+command adds a new incarnation that uses the UUID from the token. Snapshots
+and the subvolume name directory are kept. This state applies only to version
+2 subvolumes.
+
+Any other state, and a subvolume whose version does not match the token, fails
+with ``EINVAL``.
 
 Removing a Subvolume
 ~~~~~~~~~~~~~~~~~~~~

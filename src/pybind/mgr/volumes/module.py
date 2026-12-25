@@ -161,11 +161,12 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                    'name=normalization,type=CephChoices,strings=nfd|nfc|nfkd|nfkc,req=false '
                    'name=casesensitive,type=CephBool,req=false '
                    'name=protocols,type=CephChoices,strings=default|smb,req=false '
-                   'name=enctag,type=CephString,req=false ',
+                   'name=enctag,type=CephString,req=false '
+                   'name=template,type=CephString,req=false ',
             'desc': "Create a CephFS subvolume in a volume, and optionally, "
                     "with a specific size (in bytes), a specific data pool layout, "
                     "a specific mode, in a specific subvolume group and in separate "
-                    "RADOS namespace",
+                    "RADOS namespace, or from an exported subvolume template",
             'perm': 'rw'
         },
         {
@@ -241,6 +242,15 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                    'name=group_name,type=CephString,req=false ',
             'desc': "Get the information of a CephFS subvolume in a volume, "
                     "and optionally, in a specific subvolume group",
+            'perm': 'r'
+        },
+        {
+            'cmd': 'fs subvolume template export '
+                   'name=vol_name,type=CephString '
+                   'name=sub_name,type=CephString '
+                   'name=group_name,type=CephString,req=false ',
+            'desc': "Export a CephFS subvolume template for recreating its layout, "
+                    "optionally in a specific subvolume group",
             'perm': 'r'
         },
         {
@@ -856,7 +866,8 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                                         normalization=cmd.get('normalization', None),
                                         casesensitive=cmd.get('casesensitive', None),
                                         protocols=cmd.get('protocols', None),
-                                        enctag=cmd.get('enctag', None))
+                                        enctag=cmd.get('enctag', None),
+                                        template=cmd.get('template', None))
 
     @mgr_cmd_wrap
     def _cmd_fs_subvolume_rm(self, inbuf, cmd):
@@ -933,6 +944,12 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
         return self.vc.subvolume_info(vol_name=cmd['vol_name'],
                                       sub_name=cmd['sub_name'],
                                       group_name=cmd.get('group_name', None))
+
+    @mgr_cmd_wrap
+    def _cmd_fs_subvolume_template_export(self, inbuf, cmd):
+        return self.vc.export_subvolume_template(vol_name=cmd['vol_name'],
+                                                 sub_name=cmd['sub_name'],
+                                                 group_name=cmd.get('group_name', None))
 
     @mgr_cmd_wrap
     def _cmd_fs_subvolume_exist(self, inbuf, cmd):
