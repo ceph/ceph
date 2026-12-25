@@ -310,29 +310,22 @@ class SizeMatcher(Matcher):
         4) 20G
            Exactly 20G in size
 
-        This method uses regex to identify and extract this information
-        and raises if none could be found.
+        Sizes may have a decimal part ('1.5T') and a lower case unit
+        ('10g'). This method uses regex to identify and extract this
+        information and raises if the whole value can't be parsed.
         """
-        low_high = re.match(r"\d+[A-Z]{1,2}:\d+[A-Z]{1,2}", self.value)
-        if low_high is not None:
-            lowpart, highpart = low_high.group().split(":")
-            self.low = self._get_k_v(lowpart)
-            self.high = self._get_k_v(highpart)
-
-        low = re.match(r"\d+[A-Z]{1,2}:$", self.value)
-        if low:
-            self.low = self._get_k_v(low.group())
-
-        high = re.match(r"^:\d+[A-Z]{1,2}", self.value)
-        if high:
-            self.high = self._get_k_v(high.group())
-
-        exact = re.match(r"^\d+\.?\d*[A-Z]{1,2}$", self.value)
-        if exact:
-            self.exact = self._get_k_v(exact.group())
-
-        if not self.low and not self.high and not self.exact:
+        size = r"\d+(?:\.\d*)?\s*[a-zA-Z]{1,2}"
+        match = re.fullmatch(
+            r"\s*(?:(?P<low>{0})?\s*:\s*(?P<high>{0})?|(?P<exact>{0}))\s*".format(size),
+            str(self.value))
+        if not match or not any(match.groupdict().values()):
             raise _MatchInvalid("Couldn't parse {}".format(self.value))
+        if match.group('low'):
+            self.low = self._get_k_v(match.group('low'))
+        if match.group('high'):
+            self.high = self._get_k_v(match.group('high'))
+        if match.group('exact'):
+            self.exact = self._get_k_v(match.group('exact'))
 
     @staticmethod
     # pylint: disable=inconsistent-return-statements
