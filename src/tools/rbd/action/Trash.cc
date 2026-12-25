@@ -88,13 +88,13 @@ int execute_move(const po::variables_map &vm,
     }
   }
 
-  time_t dt = (exp_time - now).sec();
-  if(dt < 0) {
+  if (exp_time < now) {
     std::cerr << "rbd: cannot use a date in the past as an expiration date"
               << std::endl;
     return -EINVAL;
   }
 
+  time_t dt = (exp_time - now).sec();
   librbd::RBD rbd;
   r = rbd.trash_move(io_ctx, image_name.c_str(), dt);
   if (r < 0) {
