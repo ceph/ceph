@@ -3,6 +3,7 @@ Automatically scale pg_num based on how much data is stored in each pool.
 """
 
 from collections import defaultdict
+from copy import copy
 import json
 import mgr_util
 import threading
@@ -22,6 +23,9 @@ Some terminology is made up for the purposes of this module:
 """
 
 INTERVAL = 5
+# Ignore rounding-only differences and small deviations from the root budget.
+CONSTRAINT_CONFLICT_FACTOR = 1.5
+CONSTRAINT_CONFLICT_BUDGET_FRACTION = 0.05
 
 if TYPE_CHECKING:
     import sys
@@ -124,6 +128,7 @@ class CrushRootResourceStatus:
         self.pool_used = 0
         self.total_target_ratio = 0.0
         self.total_target_bytes = 0  # including replication / EC overhead
+        self.constraint_conflicts: List[str] = []
 
 
 class BacktrackNode(NamedTuple):
@@ -134,29 +139,47 @@ class BacktrackNode(NamedTuple):
 class GroupKey(NamedTuple):
     pg_target: int
     size: int
-    bias: int
+    bias: float
     bulk: bool
     autoscale: bool
+    min_pg: int
+    max_pg: Optional[int]
 
 class PoolGroup:
     # Treat similar pools as a group to prefer fairness over greedy. All pools
     # with the same GroupKey get the same PGs, even if a subset of them
     # could be rounded up to have more
-    def __init__(self, pg_target: int, size: int, bias: float, autoscale: bool) -> None:
+    def __init__(self, pg_target: int, size: int, bias: float, autoscale: bool, min_pg: int = 1, max_pg: Optional[int] = None) -> None:
         self.pools: Dict[str, Dict[str, Any]] = {} #Group together pools with the same
-        # (pg_target, replication size, bias, bulk, autoscale) so they can be rounded the same direction
+        # (pg_target, replication size, bias, bulk, autoscale, min_pg, max_pg) so they can be rounded the same direction
         self.pg_target_total = 0
         self.rd_down_total = 0
         self.rd_up_total = 0
         self.deviation_cost_down_total = 0
         self.deviation_cost_up_total = 0
-        self.update(pg_target, size, bias, autoscale)
+        self.min_pg = min_pg
+        self.max_pg = max_pg
+        self.update(pg_target, size, bias, autoscale, min_pg, max_pg)
 
-    def update(self, pg_target: int, size: int, bias: float, autoscale: bool) -> None:
-        self.pg_target = int(pg_target * bias)
+    def update(self, pg_target: int, size: int, bias: float, autoscale: bool, min_pg: Optional[int] = None, max_pg: Optional[int] = None) -> None:
+        if min_pg is not None:
+            self.min_pg = min_pg
+        if max_pg is not None:
+            self.max_pg = max_pg
+
+        self.pg_target = int(pg_target * bias) if autoscale else pg_target
         pg_target_per_replica = self.pg_target / size
-        self.rd_down_val = nearest_power_of_two(pg_target_per_replica, "down") * size
-        self.rd_up_val = nearest_power_of_two(pg_target_per_replica, "up") * size
+        rd_down_per_replica = nearest_power_of_two(pg_target_per_replica, "down")
+        rd_up_per_replica = nearest_power_of_two(pg_target_per_replica, "up")
+        if self.min_pg:
+            rd_down_per_replica = max(rd_down_per_replica, self.min_pg)
+            rd_up_per_replica = max(rd_up_per_replica, self.min_pg)
+        if self.max_pg:
+            rd_down_per_replica = min(rd_down_per_replica, self.max_pg)
+            rd_up_per_replica = min(rd_up_per_replica, self.max_pg)
+
+        self.rd_down_val = rd_down_per_replica * size
+        self.rd_up_val = rd_up_per_replica * size
         self.cost_down_val = abs(self.rd_down_val - self.pg_target)
         self.cost_up_val = abs(self.rd_up_val - self.pg_target)
         if not autoscale: # If autoscaler is not enabled then use current value without rounding
@@ -543,16 +566,16 @@ class PgAutoscaler(MgrModule):
         """
         for i, group in enumerate(pool_groups):
             for pool_name, p in group.pools.items():
-                min_pg = p.get('options', {}).get('pg_num_min', self.osd_pool_default_pg_num)
-                max_pg = p.get('options', {}).get('pg_num_max')
+                min_pg = p.get('options', {}).get('pg_num_min') or self.osd_pool_default_pg_num
+                max_pg = p.get('options', {}).get('pg_num_max') or None
                 pool_pg_target = int(group.pg_target_total / group.size())
                 final_pool_pg_target_total = backtrack[i].current_pg_sum - backtrack[i].prev_pg_sum + group.rd_down_total
                 final_pool_pg_target = final_pool_pg_target_total / group.size()
                 final_pool_pg_target_per_replica = int(final_pool_pg_target / p['size'])
-                if min_pg > final_pool_pg_target_per_replica:
+                if p['pg_autoscale_mode'] != 'off' and min_pg > final_pool_pg_target_per_replica:
                     final_pool_pg_target_per_replica = min_pg
                     final_pool_pg_target = min_pg * p['size']
-                if max_pg and max_pg < final_pool_pg_target_per_replica:
+                if p['pg_autoscale_mode'] != 'off' and max_pg and max_pg < final_pool_pg_target_per_replica:
                     final_pool_pg_target_per_replica = max_pg
                     final_pool_pg_target = max_pg * p['size']
                 self.log.info("{} final_pool_pg_target_per_replica {}".format(p['pool_name'], final_pool_pg_target_per_replica))
@@ -662,10 +685,10 @@ class PgAutoscaler(MgrModule):
             # subtracting the current pg_num_target regardless of
             # if it is a power of two
             for group_key, group in pool_group.items():
-                (pg_target, size, bias, bulk, autoscale) = group_key
+                (pg_target, size, bias, bulk, autoscale, min_pg, max_pg) = group_key
                 if not autoscale:
                     for pool_name, p in group.pools.items():
-                        group.update(p['pg_num_target'] * size, size, bias, autoscale)
+                        group.update(p['pg_num_target'] * size, size, bias, autoscale, min_pg, max_pg)
                     self.log.debug("updating group with target {} size {} bias {} bulk {} autoscale {}".format(p['pg_num_target'] * size, size, bias, bulk, autoscale))
                     base += group.rd_down_total
                     cost += group.deviation_cost_down_total
@@ -680,7 +703,7 @@ class PgAutoscaler(MgrModule):
             # we also keep track of bulk_pools to be used in second pass
             non_bulk_groups = []
             for group_key, group in pool_group.items():
-                (pg_target, size, bias, bulk, autoscale) = group_key
+                (pg_target, size, bias, bulk, autoscale, min_pg, max_pg) = group_key
                 if not bulk:
                     base += group.rd_down_total
                     cost += group.deviation_cost_down_total
@@ -702,7 +725,7 @@ class PgAutoscaler(MgrModule):
             non_even_groups = []
             assert pg_left is not None
             for group_key, group in pool_group.items():
-                (pg_target, size, bias, bulk, autoscale) = group_key
+                (pg_target, size, bias, bulk, autoscale, min_pg, max_pg) = group_key
                 used_ratio = group.pg_target_total / group.size() / pg_left
                 if used_ratio > even_ratio and bulk:
                     base += group.rd_down_total
@@ -718,10 +741,10 @@ class PgAutoscaler(MgrModule):
             assert pool_count is not None
             assert pool_count > root_map[root_id].pool_used
             final_ratio = 1 / (pool_count - root_map[root_id].pool_used)
-            for (pg_target, size, bias, bulk, autoscale), group in pool_group.items():
+            for (pg_target, size, bias, bulk, autoscale, min_pg, max_pg), group in pool_group.items():
                 pg_target = int(final_ratio * root_map[root_id].pg_left)
                 self.log.debug("updating group with target {} size {} bias {} bulk {} autoscale {}".format(pg_target, size, bias, bulk, autoscale))
-                group.update(pg_target, size, bias, autoscale)
+                group.update(pg_target, size, bias, autoscale, min_pg, max_pg)
                 base += group.rd_down_total
                 cost += group.deviation_cost_down_total
                 root_map[root_id].pool_used += group.size()
@@ -846,11 +869,21 @@ class PgAutoscaler(MgrModule):
                     adjust = True
                 else:
                     if final_pool_pg_target != p['pg_num_target']:
-                        self.log.warning("pool %s won't scale because recommended PG_NUM target"
-                                         " value %d varies from current PG_NUM value %d by"
-                                         " more than '%f' scaling threshold",
-                                         p['pool_name'], p['pg_num_target'], final_pool_pg_target,
-                                         dynamic_threshold if final_pool_pg_target > p['pg_num_target'] else threshold)
+                        if not adjust:
+                            self.log.warning("pool %s won't scale because recommended PG_NUM target"
+                                             " value %d does not vary from current PG_NUM value %d by"
+                                             " more than '%f' scaling threshold",
+                                             p['pool_name'], final_pool_pg_target, p['pg_num_target'],
+                                             dynamic_threshold if final_pool_pg_target > p['pg_num_target'] else threshold)
+                        if not 0.0 <= final_ratio <= 1.0:
+                            self.log.warning("pool %s won't scale because final ratio %f is"
+                                             " outside the valid range [0.0, 1.0]",
+                                             p['pool_name'], final_ratio)
+                        if p['pg_autoscale_mode'] != 'on':
+                            self.log.warning("pool %s won't scale because pg_autoscale_mode"
+                                             " is '%s' instead of 'on'",
+                                             p['pool_name'], p['pg_autoscale_mode'])
+                    adjust = False
                 pool_id = p['pool']
                 capacity = root_map[root_id].capacity
                 metrics = pool_metrics[pool_id]
@@ -936,12 +969,120 @@ class PgAutoscaler(MgrModule):
 
             #group similar pools so they are all rounded the same direction
             pg_target = pg_target_managed if autoscale else pg_target_unmanaged
-            group_key = GroupKey(pg_target, p['size'], bias, bulk, autoscale)
+            min_pg = p.get('options', {}).get('pg_num_min') or self.osd_pool_default_pg_num
+            max_pg = p.get('options', {}).get('pg_num_max') or None
+            group_key = GroupKey(pg_target, p['size'], bias, bulk, autoscale, min_pg, max_pg)
             if group_key not in pool_groups_by_root[root_id]:
-                pool_groups_by_root[root_id][group_key] = PoolGroup(pg_target, p['size'], bias, autoscale)
+                pool_groups_by_root[root_id][group_key] = PoolGroup(pg_target, p['size'], bias, autoscale, min_pg, max_pg)
             pool_groups_by_root[root_id][group_key].add(pool_name, p)
 
             self.log.debug("adding pool {} with target {} size {} bias {} bulk {} autoscale {}".format(pool_name, pg_target, p['size'], bias, bulk, autoscale))
+
+    def _validate_pg_constraints(
+        self,
+        root_map: Dict[int, CrushRootResourceStatus],
+        pools: Dict[str, Dict[str, Any]],
+        pool_groups_by_root: Dict[int, Dict[GroupKey, PoolGroup]],
+        results: List[Dict[str, Any]],
+    ) -> None:
+        for root_id, root in root_map.items():
+            mandatory = 0
+            for name in root.pool_names:
+                p = pools[name]
+                if p['pg_autoscale_mode'] == 'off':
+                    mandatory += p['pg_num_target'] * p['size']
+                else:
+                    mandatory += (p['options'].get('pg_num_min') or
+                                  self.osd_pool_default_pg_num) * p['size']
+            if mandatory > root.pg_target:
+                root.constraint_conflicts.append(
+                    'CRUSH root %s requires %d raw PGs for managed pool minimums '
+                    'and fixed unmanaged pool targets, exceeding its budget of %d raw PGs' %
+                    (root_id, mandatory, root.pg_target))
+
+            groups = pool_groups_by_root.get(root_id, {})
+            if not any(p['pg_autoscale_mode'] != 'off' and
+                       (p['options'].get('pg_num_min') or p['options'].get('pg_num_max'))
+                       for group in groups.values() for p in group.pools.values()):
+                continue
+
+            # Replay the same passes on independent state, removing explicit bounds
+            # from managed pools. Keep default minimums and unmanaged reservations.
+            replay_root = copy(root)
+            replay_root.pg_left = root.pg_target
+            replay_root.pool_used = 0
+            replay_map = {root_id: replay_root}
+            replay_groups: Dict[GroupKey, PoolGroup] = {}
+            for key, group in groups.items():
+                for name, p in group.pools.items():
+                    replay_pool = dict(p)
+                    replay_pool['options'] = dict(p['options'])
+                    if key.autoscale:
+                        replay_pool['options'].pop('pg_num_min', None)
+                        replay_pool['options'].pop('pg_num_max', None)
+                    min_pg = replay_pool['options'].get('pg_num_min') or self.osd_pool_default_pg_num
+                    max_pg = replay_pool['options'].get('pg_num_max') or None
+                    replay_key = key._replace(min_pg=min_pg, max_pg=max_pg)
+                    if replay_key not in replay_groups:
+                        replay_groups[replay_key] = PoolGroup(
+                            key.pg_target, key.size, key.bias, key.autoscale, min_pg, max_pg)
+                    replay_groups[replay_key].add(name, replay_pool)
+
+            preferences: Dict[int, Tuple[int, int]] = {}
+            for func_pass in ('first', 'second', 'third', 'fourth'):
+                _, ideals, finals, replay_pools = self._calculate_final_pool_pg_target(
+                    replay_map, root_id, func_pass, replay_groups)
+                for ideal, final, p in zip(ideals, finals, replay_pools):
+                    preferences[p['pool']] = (ideal, final)
+                    replay_root.pg_left -= final * p['size']
+
+            actual = {p['pool_id']: p for p in results if p['crush_root_id'] == root_id}
+            actual_total = sum(item['pg_num_final'] * pools[item['pool_name']]['size']
+                               for item in actual.values() if item['pg_autoscale_mode'] != 'off')
+            preferred_total = sum(final * pools[actual[pid]['pool_name']]['size']
+                                  for pid, (_, final) in preferences.items()
+                                  if pid in actual and actual[pid]['pg_autoscale_mode'] != 'off')
+            for group in groups.values():
+                for name, p in group.pools.items():
+                    pool_id = p['pool']
+                    if p['pg_autoscale_mode'] == 'off' or pool_id not in preferences or pool_id not in actual:
+                        continue
+                    ideal, preferred_pg = preferences[pool_id]
+                    ideal = max(0, ideal)
+                    size = p['size']
+                    min_pg = p['options'].get('pg_num_min')
+                    max_pg = p['options'].get('pg_num_max')
+                    min_raw = min_pg * size if min_pg else 0
+                    max_raw = max_pg * size if max_pg else 0
+                    min_extra = min_raw - ideal
+                    max_shortfall = ideal - max_raw
+                    budget_delta = root.pg_target * CONSTRAINT_CONFLICT_BUDGET_FRACTION
+                    if (min_pg and min_pg > preferred_pg and
+                            min_raw >= ideal * CONSTRAINT_CONFLICT_FACTOR and
+                            min_extra >= budget_delta and min_extra > 0):
+                        budget_share = ('%.1f%%' % (100.0 * min_raw / root.pg_target)
+                                        if root.pg_target else 'undefined percentage')
+                        other_actual = actual_total - actual[pool_id]['pg_num_final'] * size
+                        other_preferred = preferred_total - preferred_pg * size
+                        root.constraint_conflicts.append(
+                            'CRUSH root %s pool %s pg_num_min %d requires %d raw PGs '
+                            '(%s of budget %d), versus unconstrained preference '
+                            '%d raw PGs (%.1f PGs); %d additional raw PGs. '
+                            'Other managed pools are recommended %d raw PGs versus %d in the '
+                            'replay without explicit bounds' %
+                            (root_id, name, min_pg, min_raw, budget_share,
+                             root.pg_target, ideal, ideal / size, min_extra,
+                             other_actual, other_preferred))
+                    if (max_pg and max_pg < preferred_pg and
+                            ideal >= max_raw * CONSTRAINT_CONFLICT_FACTOR and
+                            max_shortfall >= budget_delta and max_shortfall > 0):
+                        root.constraint_conflicts.append(
+                            'CRUSH root %s pool %s pg_num_max %d permits %d raw PGs, '
+                            'below unconstrained preference %d raw PGs (%.1f PGs), '
+                            'a shortfall of %d raw PGs; budget %d raw PGs, '
+                            '%d raw PGs unallocated in the current recommendation' %
+                            (root_id, name, max_pg, max_raw, ideal, ideal / size,
+                             max_shortfall, root.pg_target, max(0, root.pg_left)))
 
     def  _get_pool_status(
             self,
@@ -983,11 +1124,22 @@ class PgAutoscaler(MgrModule):
         # }
         self._compute_pool_group_metrics(osdmap, pools, crush_map, root_map, pool_stats, pool_groups_by_root, pool_metrics)
 
+        # The allocation passes consume and update their groups.
+        validation_groups = {root_id: dict(groups) for root_id, groups in pool_groups_by_root.items()}
         ret = self._get_pool_pg_targets(root_map, ret, threshold, 'first', pool_groups_by_root, pool_metrics)
         ret = self._get_pool_pg_targets(root_map, ret, threshold, 'second', pool_groups_by_root, pool_metrics)
         ret = self._get_pool_pg_targets(root_map, ret, threshold, 'third', pool_groups_by_root, pool_metrics)
         ret = self._get_pool_pg_targets(root_map, ret, threshold, 'fourth', pool_groups_by_root, pool_metrics)
 
+        self._validate_pg_constraints(root_map, pools, validation_groups, ret)
+
+        for p in ret:
+            if (root_map[p['crush_root_id']].constraint_conflicts and
+                    p['would_adjust'] and p['pg_num_final'] < p['pg_num_target']):
+                self.log.warning(
+                    "pool %s won't scale down because CRUSH root %s has PG autoscaler constraint conflicts",
+                    p['pool_name'], p['crush_root_id'])
+                p['would_adjust'] = False
 
         # If noautoscale flag is set, we set pg_autoscale_mode to off
         if self.has_noautoscale_flag():
@@ -1049,6 +1201,15 @@ class PgAutoscaler(MgrModule):
         too_many = []
         bytes_and_ratio = []
         health_checks: Dict[str, Dict[str, Union[int, str, List[str]]]] = {}
+
+        conflicts = [detail for root in root_map.values() for detail in root.constraint_conflicts]
+        if conflicts:
+            health_checks['PG_AUTOSCALER_CONSTRAINT_CONFLICT'] = {
+                'severity': 'warning',
+                'summary': '%d PG autoscaler constraint conflicts; scale-downs paused on affected roots' % len(conflicts),
+                'count': len(conflicts),
+                'detail': conflicts,
+            }
 
         total_bytes = dict([(r, 0) for r in iter(root_map)])
         total_target_bytes = dict([(r, 0.0) for r in iter(root_map)])

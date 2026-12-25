@@ -38,9 +38,11 @@ class TestPgAutoscaler(object):
             pg_target_managed = int(capacity_ratio * root_map[root_id].pg_left)
             pg_target_unmanaged = p['pg_num_target'] * p['size']
             pg_target = pg_target_managed if autoscale else pg_target_unmanaged
-            pool_key = (pg_target, p['size'], bias, bulk, autoscale)
+            min_pg = p.get('options', {}).get('pg_num_min') or self.autoscaler.osd_pool_default_pg_num
+            max_pg = p.get('options', {}).get('pg_num_max') or None
+            pool_key = GroupKey(pg_target, p['size'], bias, bulk, autoscale, min_pg, max_pg)
             if pool_key not in pool_group[root_id]:
-                pool_group[root_id][pool_key] = PoolGroup(pg_target, p['size'], bias, autoscale)
+                pool_group[root_id][pool_key] = PoolGroup(pg_target, p['size'], bias, autoscale, min_pg, max_pg)
             pool_group[root_id][pool_key].add(pool_name, p)
 
         return pool_group
@@ -1466,3 +1468,96 @@ class TestPgAutoscaler(object):
                 root_map, 0, 'third', pg[0])
         assert isinstance(final_ratios, list)
         assert isinstance(final_pg_targets, list)
+
+    def test_different_pg_num_min_separate_groups(self):
+        """
+        Pools with same capacity_ratio and size but different pg_num_min must be
+        placed in separate PoolGroups and respect their respective pg_num_min.
+        """
+        root_map = {
+            0: RootMapItem(pool_count=2, pg_target=1024, pg_left=1024),
+        }
+        bias = 1
+        pools = {
+            "meta_0": {
+                "pool": 0,
+                "pool_name": "meta_0",
+                "pg_num_target": 32,
+                "capacity_ratio": 0.01,
+                "root_id": 0,
+                "size": 3,
+                "bulk": False,
+                "autoscale": True,
+                "pg_autoscale_mode": "on",
+                "options": {
+                    "pg_num_min": 64,
+                },
+                "expected_final_pg_target": 64,
+                "expected_final_ratio": (64 * 3) / 1024,
+                "expected_bulk_pool": False,
+                "even_pools": False,
+                "no_scale": False,
+            },
+            "meta_1": {
+                "pool": 1,
+                "pool_name": "meta_1",
+                "pg_num_target": 32,
+                "capacity_ratio": 0.01,
+                "root_id": 0,
+                "size": 3,
+                "bulk": False,
+                "autoscale": True,
+                "pg_autoscale_mode": "on",
+                "options": {
+                    "pg_num_min": 128,
+                },
+                "expected_final_pg_target": 128,
+                "expected_final_ratio": (128 * 3) / 1024,
+                "expected_bulk_pool": False,
+                "even_pools": False,
+                "no_scale": False,
+            },
+        }
+
+        pg = self.create_group(pools, root_map, bias)
+        assert len(pg[0]) == 2  # Must be 2 separate groups because of different pg_num_min
+        overlapped_roots = set()
+        self.helper_test(pools, root_map, bias, overlapped_roots)
+
+    def test_pg_num_max_clamping(self):
+        """
+        Pool with target larger than pg_num_max must be clamped by pg_num_max.
+        """
+        root_map = {
+            0: RootMapItem(pool_count=1, pg_target=2048, pg_left=2048),
+        }
+        bias = 1
+        pools = {
+            "meta_0": {
+                "pool": 0,
+                "pool_name": "meta_0",
+                "pg_num_target": 32,
+                "capacity_ratio": 0.5,
+                "root_id": 0,
+                "size": 1,
+                "bulk": False,
+                "autoscale": True,
+                "pg_autoscale_mode": "on",
+                "options": {
+                    "pg_num_min": 32,
+                    "pg_num_max": 256,
+                },
+                "expected_final_pg_target": 256,
+                "expected_final_ratio": 256 / 2048,
+                "expected_bulk_pool": False,
+                "even_pools": False,
+                "no_scale": False,
+            },
+        }
+
+        pg = self.create_group(pools, root_map, bias)
+        for group in pg[0].values():
+            assert group.rd_down_val == 256
+            assert group.rd_up_val == 256
+        overlapped_roots = set()
+        self.helper_test(pools, root_map, bias, overlapped_roots)
