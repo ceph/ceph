@@ -413,15 +413,22 @@ def task(ctx, config):
                     num_zones=config.get('num_zones', None),
                     erasure_code_profile_name=profile_name)
             if config.get('migrate_pool', False):
-                # Pool migration needs vampire clients. By now the read
-                # balancer (reef), an msr EC profile (squid) or the suite's
-                # initial setting may have left it lower. Release names
-                # sort alphabetically, so only raise it, never lower it.
+                # Pool migration needs the require_pool_migration osdmap flag.
+                # set-require-min-compat-client sets it when the release is
+                # new enough; do not compare release name strings.
                 dump = json.loads(manager.raw_cluster_cmd(
                     'osd', 'dump', '--format=json'))
-                if dump['require_min_compat_client'] < 'vampire':
-                    manager.raw_cluster_cmd(
-                        'osd', 'set-require-min-compat-client', 'vampire')
+                flags_set = dump.get('flags_set', [])
+                if 'require_pool_migration' not in flags_set:
+                    require = dump.get('require_min_compat_client')
+                    if require:
+                        manager.raw_cluster_cmd(
+                            'osd', 'set-require-min-compat-client', require)
+                    dump = json.loads(manager.raw_cluster_cmd(
+                        'osd', 'dump', '--format=json'))
+                    if 'require_pool_migration' not in dump.get('flags_set', []):
+                        manager.raw_cluster_cmd(
+                            'osd', 'set-require-min-compat-client', 'vampire')
             tests = {}
             existing_pools = config.get('pools', [])
             created_pools = []
