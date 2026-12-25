@@ -1931,6 +1931,16 @@ options:
   default: 1000
   services:
   - mds
+- name: mds_delay_oft_commit_finish_for_testing
+  type: millisecs
+  level: dev
+  desc: Delay the completion of each open file table commit
+  long_desc: Delay the completion of each open file table commit by this long after its writes are done, so that the journal can open and expire new log segments while the commit is still in flight. Used to reproduce https://tracker.ceph.com/issues/84633.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_delay_journal_replay_for_testing
   type: millisecs
   level: dev
