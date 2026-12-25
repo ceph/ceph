@@ -177,3 +177,8 @@ static inline uint8_t get_multi_cors_method_flags(const char *req_meth) {
 
   return flags;
 }
+
+// Erase RGW_ATTR_CORS without decoding it. A value that no longer decodes
+// must still be removable. Returns 0 when the attribute was erased, or
+// -ENOENT when it was absent.
+int rgw_remove_cors_attribute(std::map<std::string, bufferlist>& attrs);

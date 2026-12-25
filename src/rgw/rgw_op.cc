@@ -7534,18 +7534,17 @@ void RGWDeleteCORS::execute(optional_yield y)
   }
 
   op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this] {
-      op_ret = read_bucket_cors();
-      if (op_ret < 0)
-	return op_ret;
-
-      if (!cors_exist) {
+      // The bucket's own attributes are what a raced retry refreshes.
+      // Do not decode the value: DeleteBucketCors must remove a
+      // configuration that no longer decodes, instead of returning 500
+      // and leaving it in place.
+      rgw::sal::Attrs& attrs = s->bucket->get_attrs();
+      op_ret = rgw_remove_cors_attribute(attrs);
+      if (op_ret < 0) {
 	ldpp_dout(this, 2) << "No CORS configuration set yet for this bucket" << dendl;
-	op_ret = -ENOENT;
 	return op_ret;
       }
 
-      rgw::sal::Attrs& attrs = s->bucket->get_attrs();
-      attrs.erase(RGW_ATTR_CORS);
       op_ret = s->bucket->put_info(this, false, real_time(), s->yield);
       if (op_ret < 0) {
 	ldpp_dout(this, 0) << "RGWLC::RGWDeleteCORS() failed to set attrs on bucket=" << s->bucket->get_name()
