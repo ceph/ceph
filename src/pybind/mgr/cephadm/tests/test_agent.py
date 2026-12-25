@@ -1,4 +1,13 @@
-from cephadm.agent import AgentEndpoint
+from typing import Any, Dict, List, Optional
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from orchestrator import DaemonDescription, HostSpec
+
+from cephadm.agent import AgentEndpoint, HostData
+from cephadm.serve import CephadmServe
+from .fixtures import with_cephadm_module
 
 
 class FakeCache:
@@ -221,10 +230,7 @@ class TestAgentEndpointAuto:
 class TestServeSleepWithAgent:
 
     def _sleep_interval(self, num_hosts, refresh_rate=-1, down_mult=3.0):
-        from unittest import mock
-        from cephadm.serve import CephadmServe
-
-        mgr = mock.MagicMock()
+        mgr = MagicMock()
         fake = FakeMgr(num_hosts=num_hosts)
         fake.agent_refresh_rate = refresh_rate
         mgr.http_server.agent = AgentEndpoint(fake)
@@ -252,3 +258,196 @@ class TestServeSleepWithAgent:
 
     def test_manual_refresh_rate(self):
         assert self._sleep_interval(num_hosts=305, refresh_rate=40) == 120
+
+
+class TestAgentMetadataFailedHealthCheck:
+
+    HEALTH_CHECK = 'CEPHADM_AGENT_METADATA_FAILED'
+    VOLUME_ERR = ('Failed to extract uid/gid for path /var/lib/ceph: Failed command: '
+                  '/usr/bin/podman run --rm --ipc=host --net=host --entrypoint stat')
+
+    @pytest.fixture()
+    def mgr(self):
+        with with_cephadm_module() as m:
+            m.use_agent = True
+            yield m
+
+    def _add_agent_host(self, mgr: Any, host: str, with_agent: bool = True) -> None:
+        mgr.inventory.add_host(HostSpec(hostname=host, addr=host))
+        mgr.cache.prime_empty_host(host)
+        mgr.agent_cache.agent_keys[host] = 'key'
+        mgr.agent_cache.agent_counter[host] = 1
+        if with_agent:
+            mgr.cache.update_host_daemons(host, {
+                f'agent.{host}': DaemonDescription(daemon_type='agent', daemon_id=host,
+                                                   hostname=host),
+            })
+
+    def _report(self, mgr: Any, host: str, gatherer_errors: Any = None,
+                include_field: bool = True) -> str:
+        data: Dict[str, Any] = {
+            'host': host,
+            'keyring': 'key',
+            'port': 1234,
+            'ack': '1',
+            'ls': [],
+            'networks': {},
+            'facts': '',
+            'volume': '',
+        }
+        if include_field:
+            data['gatherer_errors'] = {} if gatherer_errors is None else gatherer_errors
+        with patch.object(mgr, '_kick_serve_loop'):
+            return HostData(mgr).handle_metadata(data)
+
+    def _health(self, mgr: Any,
+                agents_down: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+        # handle_metadata() only kicks the serve loop; run its health refresh
+        mgr.agent_helpers._update_agent_metadata_failed_healthcheck(agents_down or [])
+        return mgr.health_checks.get(self.HEALTH_CHECK)
+
+    def test_handle_metadata_leaves_health_to_serve_loop(self, mgr):
+        # handle_metadata() runs in the http server thread: it must not touch
+        # mgr.health_checks (owned by the serve loop), only kick the serve
+        # loop when the reported failures change
+        self._add_agent_host(mgr, 'host1')
+        data: Dict[str, Any] = {
+            'host': 'host1', 'keyring': 'key', 'port': 1234, 'ack': '1',
+            'ls': [], 'networks': {}, 'facts': '', 'volume': '',
+            'gatherer_errors': {'Volume': self.VOLUME_ERR},
+        }
+        with patch.object(mgr, '_kick_serve_loop') as _kick, \
+                patch.object(mgr.agent_helpers,
+                             '_update_agent_metadata_failed_healthcheck') as _update:
+            HostData(mgr).handle_metadata(data)
+            assert mgr.agent_cache.gatherer_errors == {'host1': {'Volume': self.VOLUME_ERR}}
+            _kick.assert_called()
+            _update.assert_not_called()
+            assert self.HEALTH_CHECK not in mgr.health_checks
+
+            # unchanged failures: no kick from the gatherer errors
+            _kick.reset_mock()
+            HostData(mgr)._update_gatherer_errors('host1', data)
+            _kick.assert_not_called()
+
+            # recovery kicks again
+            HostData(mgr)._update_gatherer_errors('host1', {'gatherer_errors': {}})
+            _kick.assert_called_once()
+            assert mgr.agent_cache.gatherer_errors == {}
+
+    def test_gatherer_failure_raises_and_clears_health_warning(self, mgr):
+        volume_err = self.VOLUME_ERR
+        self._add_agent_host(mgr, 'host1')
+        self._add_agent_host(mgr, 'host2')
+
+        assert self._report(mgr, 'host1') == 'Successfully processed metadata.'
+        assert self._health(mgr) is None
+
+        self._report(mgr, 'host1', {'Volume': volume_err, 'Ls': 'ls failed'})
+        self._report(mgr, 'host2', {'Volume': volume_err})
+        check = self._health(mgr)
+        assert check is not None
+        assert check['severity'] == 'warning'
+        assert check['count'] == 2
+        assert check['summary'] == '2 Cephadm agent(s) failed gathering host metadata'
+        assert check['detail'] == [
+            'agent.host1 on host host1 failed gathering Ls metadata: ls failed',
+            f'agent.host1 on host host1 failed gathering Volume metadata: {volume_err}',
+            f'agent.host2 on host host2 failed gathering Volume metadata: {volume_err}',
+        ]
+
+        # one gatherer recovers on host1
+        self._report(mgr, 'host1', {'Volume': volume_err})
+        check = self._health(mgr)
+        assert check is not None
+        assert check['count'] == 2
+        assert len(check['detail']) == 2
+
+        # host1 fully recovers
+        self._report(mgr, 'host1', {})
+        check = self._health(mgr)
+        assert check is not None
+        assert check['count'] == 1
+        assert check['detail'] == [
+            f'agent.host2 on host host2 failed gathering Volume metadata: {volume_err}',
+        ]
+        assert 'host1' not in mgr.agent_cache.gatherer_errors
+
+        # an older agent that does not send the field is treated as healthy
+        self._report(mgr, 'host2', include_field=False)
+        assert self._health(mgr) is None
+        assert mgr.agent_cache.gatherer_errors == {}
+
+    def test_gatherer_failure_detail_shows_full_error(self, mgr):
+        self._add_agent_host(mgr, 'host1')
+        image = '192.168.100.254:5000/ceph/ceph@sha256:' + 'a' * 64
+        error = ('Failed to extract uid/gid for path /var/lib/ceph: Failed command: '
+                 '/usr/bin/podman run --rm --ipc=host --stop-signal=SIGTERM --net=host '
+                 f'--entrypoint stat --init -e CONTAINER_IMAGE={image} '
+                 f'-e NODE_NAME=host1 {image} -c %u %g /var/lib/ceph')
+        self._report(mgr, 'host1', {'Volume': error, 'Ls': 'ls\n  failed\n'})
+        check = self._health(mgr)
+        assert check is not None
+        assert check['detail'] == [
+            # multi-line errors are joined onto the detail line
+            'agent.host1 on host host1 failed gathering Ls metadata: ls failed',
+            # long errors are shown in full, not shortened
+            f'agent.host1 on host host1 failed gathering Volume metadata: {error}',
+        ]
+        assert mgr.agent_cache.gatherer_errors['host1']['Volume'] == error
+
+    def test_malformed_gatherer_errors_are_ignored(self, mgr):
+        self._add_agent_host(mgr, 'host1')
+        assert self._report(mgr, 'host1', 'not a dict') == 'Successfully processed metadata.'
+        assert self._health(mgr) is None
+        assert mgr.agent_cache.gatherer_errors == {}
+
+    def test_metadata_failed_excludes_down_maintenance_and_agentless_hosts(self, mgr):
+        volume_err = self.VOLUME_ERR
+        for host in ('up', 'down', 'maint', 'noagent'):
+            self._add_agent_host(mgr, host, with_agent=(host != 'noagent'))
+            self._report(mgr, host, {'Volume': volume_err})
+        mgr.inventory._inventory['maint']['status'] = 'maintenance'
+
+        # the serve loop passes the agents it found down (CEPHADM_AGENT_DOWN)
+        check = self._health(mgr, agents_down=['down'])
+        assert check is not None
+        assert check['count'] == 1
+        assert check['detail'] == [
+            f'agent.up on host up failed gathering Volume metadata: {volume_err}',
+        ]
+
+        # a new report is reflected on the next serve loop refresh
+        self._report(mgr, 'up', {'Ls': 'ls failed'})
+        check = self._health(mgr, agents_down=['down'])
+        assert check is not None
+        assert check['detail'] == [
+            'agent.up on host up failed gathering Ls metadata: ls failed',
+        ]
+
+        # the down agent is up again: its failures are shown
+        self._report(mgr, 'down', {'Ls': 'ls failed'})
+        check = self._health(mgr)
+        assert check is not None
+        assert check['count'] == 2
+        assert check['detail'] == [
+            'agent.down on host down failed gathering Ls metadata: ls failed',
+            'agent.up on host up failed gathering Ls metadata: ls failed',
+        ]
+
+    def test_metadata_failed_prunes_removed_hosts_and_clears_without_agent(self, mgr):
+        self._add_agent_host(mgr, 'host1')
+        self._add_agent_host(mgr, 'host2')
+        self._report(mgr, 'host1', {'Volume': self.VOLUME_ERR})
+        self._report(mgr, 'host2', {'Volume': self.VOLUME_ERR})
+        assert self._health(mgr)['count'] == 2
+
+        # host removed from the inventory
+        del mgr.inventory._inventory['host2']
+        assert self._health(mgr)['count'] == 1
+        assert 'host2' not in mgr.agent_cache.gatherer_errors
+
+        # agent disabled
+        mgr.use_agent = False
+        assert self._health(mgr) is None
+        assert mgr.agent_cache.gatherer_errors == {}
