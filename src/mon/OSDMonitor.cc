@@ -15985,6 +15985,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       return false;
     }
 
+    bool is_destroy = (prefix == "osd destroy-actual");
+    if (!is_destroy) {
+      for (PaxosService *service :
+             {static_cast<PaxosService*>(mon.configmon()),
+              static_cast<PaxosService*>(mon.kvmon())}) {
+        if (!service->is_writeable()) {
+          service->wait_for_writeable(op, new C_RetryMessage(this, op));
+          return false;
+        }
+      }
+    }
+
     int64_t id;
     if (!cmd_getval(cmdmap, "id", id)) {
       auto p = cmdmap.find("id");
@@ -15998,7 +16010,6 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
 
-    bool is_destroy = (prefix == "osd destroy-actual");
     if (!is_destroy) {
       ceph_assert("osd purge-actual" == prefix ||
 	     "osd purge-new" == prefix);
@@ -16016,6 +16027,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     } else if (!osdmap.exists(id)) {
       ss << "osd." << id << " does not exist";
       err = 0; // idempotent
+      if (!is_destroy && mon.configmon()->remove_section_options(
+            "osd." + stringify(id), "osd purge")) {
+        mon.configmon()->wait_for_commit(
+          op, new Monitor::C_Command(
+            mon, op, err, ss.str(),
+            mon.configmon()->get_last_committed() + 1));
+        return true;
+      }
       goto reply_no_propose;
     } else if (osdmap.is_up(id)) {
       ss << "osd." << id << " is not `down`.";
@@ -16053,6 +16072,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         err = 0;
         ss << "osd." << id << " does not exist.";
         goto_reply = true;
+      }
+      if (err == 0 && !goto_reply) {
+        mon.configmon()->remove_section_options(
+          "osd." + stringify(id), "osd purge");
       }
     }
     paxos.unplug();

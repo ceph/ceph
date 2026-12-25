@@ -70,6 +70,12 @@ public:
   void propose_global_options(const std::map<std::string,std::string>& values,
                               const std::string& description);
 
+  // Remove all configuration database options in an exact section and
+  // propose them. Return whether a proposal was made. The caller checks that
+  // this service and KVMonitor are writeable.
+  bool remove_section_options(const std::string& section,
+                              const std::string& description);
+
   void create_initial() override;
   void update_from_paxos(bool *need_bootstrap) override;
   void create_pending() override;
