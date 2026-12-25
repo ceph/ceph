@@ -1,0 +1,15 @@
+# S3 Select gets the buffers of the messenger as they are if the messages are
+# encrypted, and the data is neither inline nor compressed
+overrides:
+  ceph:
+    conf:
+      client:
+        ms client mode: secure
+  rgw:
+    inline data: false
+    compression type: none
+tasks:
+- workunit:
+    clients:
+      client.0:
+        - rgw/run-s3select.sh

@@ -809,7 +809,15 @@ int RGWSelectObj_ObjStore_S3::parquet_processing(bufferlist& bl, off_t ofs, off_
       }
       append_in_callback += it.length();
       ldout(s->cct, 10) << "S3select: part " << part_no++ << " it.length() = " << it.length() << dendl;
-      requested_buffer.append(&(it)[0]+ofs, len);
+      //{ofs,len} is a range of the whole buffer-list, a chunk may be empty
+      if (ofs >= it.length()) {
+        ofs -= it.length();
+        continue;
+      }
+      const off_t chunk_len = std::min<off_t>(len, it.length() - ofs);
+      requested_buffer.append(it.c_str() + ofs, chunk_len);
+      ofs = 0;
+      len -= chunk_len;
     }
     ldout(s->cct, 10) << "S3select:append_in_callback = " << append_in_callback << dendl;
     if (requested_buffer.size() < m_request_range) {
@@ -977,21 +985,23 @@ int RGWSelectObj_ObjStore_S3::json_processing(bufferlist& bl, off_t ofs, off_t l
     for(auto& it : bl.buffers()) {
       ldpp_dout(this, 10) << "processing segment " << i << " out of " << bl_len << " off " << ofs
                           << " len " << len << " obj-size " << m_object_size_for_processing << dendl;
-      //skipping the empty chunks
       if (len == 0) {
-        ldpp_dout(this, 10) << "s3select:it->_len is zero. segment " << i << " out of " << bl_len
-                            <<  " obj-size " << m_object_size_for_processing << dendl;
+        break;
+      }
+      //{ofs,len} is a range of the whole buffer-list. skipping the chunks
+      //before it, and the empty chunks
+      if (ofs >= it.length()) {
+        ofs -= it.length();
+        i++;
         continue;
       }
+      const off_t chunk_ofs = ofs;
+      const off_t chunk_len = std::min<off_t>(len, it.length() - ofs);
+      ofs = 0;
+      len -= chunk_len;
 
-      if ((ofs + len) > it.length()){
-	ldpp_dout(this, 10) << "s3select: offset and length may cause invalid read: ofs = " << ofs << " len = " << len << " it.length() = " << it.length() << dendl;
-	ofs = 0;
-	len = it.length();
-      }
-
-      m_aws_response_handler.update_processed_size(len);
-      status = run_s3select_on_json(m_sql_query.c_str(), &(it)[0] + ofs, len);
+      m_aws_response_handler.update_processed_size(chunk_len);
+      status = run_s3select_on_json(m_sql_query.c_str(), it.c_str() + chunk_ofs, chunk_len);
       if (status<0) {
 	status = -EINVAL;
         break;
