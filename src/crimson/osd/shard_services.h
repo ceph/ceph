@@ -94,6 +94,10 @@ class PerShardState {
     return per_shard_superblock.get_maps();
   }
 
+  const epoch_t& get_cluster_oldest_map() {
+    return per_shard_superblock.cluster_oldest_map;
+  }
+
   // Op Management
   OSDOperationRegistry registry;
   OperationThrottler throttler;
@@ -861,6 +865,7 @@ public:
   FORWARD_TO_LOCAL(update_shard_superblock)
   FORWARD_TO_LOCAL(get_osdmap_tlb)
   FORWARD_TO_LOCAL_CONST(get_stored_osdmap_epochs)
+  FORWARD_TO_LOCAL(get_cluster_oldest_map)
 
   FORWARD(pg_created, pg_created, local_state.pg_map)
 
