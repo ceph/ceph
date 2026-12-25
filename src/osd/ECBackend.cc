@@ -1379,14 +1379,7 @@ void ECBackend::objects_read_async(
   uint32_t flags = 0;
   extent_set es;
   for (const auto &[read, ctx]: to_read) {
-    pair<uint64_t, uint64_t> tmp;
-    if (!cct->_conf->osd_ec_partial_reads) {
-      tmp = sinfo.ro_offset_len_to_stripe_ro_offset_len(read.offset, read.size);
-    } else {
-      tmp.first = read.offset;
-      tmp.second = read.size;
-    }
-    es.union_insert(tmp.first, tmp.second);
+    es.union_insert(read.offset, read.size);
     flags |= read.flags;
   }
 
