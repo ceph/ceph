@@ -3654,8 +3654,6 @@ void BlueFS::_compact_log_async_LD_LNF_D() //also locks FW for new_writer
   // update log's writer
   log.writer->set_pos(log.writer->file->fnode.size);
   vselector->add_usage(log_file->vselector_hint, log_file->fnode);
-  // and unlock
-  log.lock.unlock();
 
   // we're mostly done
   dout(10) << __func__ << " log extents " << log_file->fnode.extents << dendl;
@@ -3677,6 +3675,8 @@ void BlueFS::_compact_log_async_LD_LNF_D() //also locks FW for new_writer
   ceph_assert(old_forbidden == true);
   //to wake up if someone was in need of expanding log
   log_cond.notify_all();
+  // and unlock
+  log.lock.unlock();
 
   // 6.2 Release the new log writer
   _close_writer(new_log_writer);
@@ -3749,15 +3749,32 @@ void BlueFS::_consume_dirty(uint64_t seq)
   }
 }
 
+size_t BlueFS::_estimate_dirty_size(uint64_t seq)
+{
+  ceph_assert(ceph_mutex_is_locked(dirty.lock));
+  ceph_assert(ceph_mutex_is_locked(log.lock));
+  size_t total = 0;
+  auto lsi = dirty.files.find(seq);
+  if (lsi != dirty.files.end()) {
+    bluefs_fnode_delta_t delta;
+    for (auto &f : lsi->second) {
+      f.fnode.make_delta(&delta);
+      total += sizeof(__u8);
+      delta.bound_encode(total);
+    }
+  }
+  return total;
+}
+
 // Returns the amount to extend the log by, or 0 if the runway suffices.
-// Requires log.lock; call after log.t is fully composed for an exact estimate.
-uint64_t BlueFS::_need_extend_log() {
+// Requires log.lock; pass extra_log_size for pending dirty files not yet in log.t.
+uint64_t BlueFS::_need_extend_log(size_t extra_log_size) {
   uint64_t runway = log.writer->file->fnode.get_allocated() - log.writer->get_effective_write_pos();
   // increasing the size of the log involves adding a OP_FILE_UPDATE_INC which its size will
   // increase with respect the number of extents. bluefs_min_log_runway should cover the max size
   // a log can get.
   // inject new allocation in case log is too big
-  size_t expected_log_size = 0;
+  size_t expected_log_size = extra_log_size;
   log.t.bound_encode(expected_log_size);
   if (expected_log_size + cct->_conf->bluefs_min_log_runway > runway) {
     return expected_log_size + cct->_conf->bluefs_max_log_runway;
@@ -3769,6 +3786,7 @@ uint64_t BlueFS::_need_extend_log() {
 }
 
 void BlueFS::_extend_log(uint64_t seq, uint64_t amount) {
+  unittest_before_extend_log();
   ceph_assert(ceph_mutex_is_locked(log.lock));
   // The caller waited out log_forbidden_to_expand BEFORE reserving seqs
   // (see _flush_and_sync_log_LD) and has held log.lock ever since; the
@@ -3907,12 +3925,19 @@ int BlueFS::_flush_and_sync_log_LD(uint64_t want_seq)
     }
 
     ceph_assert(want_seq == 0 || want_seq <= dirty.seq_live); // illegal to request seq that was not created yet
-    // Compose log.t before advancing the seq so the extension decision
-    // below is exact; dirty.lock is held across both, so nothing can
-    // register under the current seq in between.
-    _consume_dirty(log.seq_live);
-    extend_amount = _need_extend_log();
-    if (extend_amount == 0 || !log_forbidden_to_expand.load()) {
+    if (!log_forbidden_to_expand.load()) {
+      // Fast path: log expansion is allowed, compose log.t directly so the
+      // extension decision is exact with no extra delta pass.
+      _consume_dirty(log.seq_live);
+      extend_amount = _need_extend_log();
+      break;
+    }
+    // Async compaction forbids log expansion. Estimate the size of pending
+    // dirty files without mutating log.t, so waiting on log_forbidden_to_expand
+    // does not re-emit duplicate OP_FILE_UPDATE_INC ops on each wait/wakeup.
+    extend_amount = _need_extend_log(_estimate_dirty_size(log.seq_live));
+    if (extend_amount == 0) {
+      _consume_dirty(log.seq_live);
       break;
     }
     // An async compaction is switching to a new log and forbids its
@@ -3920,11 +3945,9 @@ int BlueFS::_flush_and_sync_log_LD(uint64_t want_seq)
     // reserved seqs (as _extend_log()'s wait releases log.lock) would
     // let another flusher flush the shared log.t under later seqs, and
     // the parked seqs would then be appended out of order, which replay
-    // treats as end-of-log. Nothing is reserved yet, so waiting here is
-    // safe; on wakeup we re-evaluate from scratch - re-consuming is
-    // fine because files already encoded into log.t re-encode as empty
-    // deltas, while files dirtied during the wait get picked up.
-    // Flushers that fit the runway never enter this wait.
+    // treats as end-of-log. Nothing is reserved or consumed yet, so
+    // waiting here is safe. Flushers that fit the runway never enter
+    // this wait.
     dirty.lock.unlock();
     log_cond.wait(ll, [&] { return !log_forbidden_to_expand.load(); });
     dirty.lock.lock();
