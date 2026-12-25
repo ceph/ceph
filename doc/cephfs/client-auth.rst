@@ -56,7 +56,10 @@ This results in::
    caps: [osd] allow rw tag cephfs data=cephfs_a
 
 To completely restrict the client to the ``bar`` directory, omit the
-root directory:
+root directory. The ``fs authorize`` command never removes a path from a
+client's capabilities, so a client created by the previous command keeps its
+read access to the root directory. Run this command instead of the previous
+one, not after it:
 
 .. prompt:: bash #
 
@@ -196,6 +199,12 @@ We authorize client ``someuser`` for only one file system:
 
     [client.someuser]
         key = AQAmthpf89M+JhAAiHDYQkMiCq3x+J0n9e8REQ==
+
+Save the client's keyring to a file:
+
+.. prompt:: bash #
+
+   ceph auth get client.someuser > ceph.client.someuser.keyring
 
 .. prompt:: bash #
 
@@ -411,7 +420,7 @@ The following example demonstrates the behavior that results from running the co
 
    .. prompt:: bash #
 
-      ./bin/ceph fs authorize a client.x / rw
+      ceph fs authorize a client.x / rw
 
    ::
 

@@ -170,6 +170,10 @@ except to unlink files or remove subdirectories.
 You can also require that all clients understand the ``charmap`` feature
 to use the file system at all:
 
+.. warning:: When ``charmap`` is a required client feature, the MDS evicts
+   every connected client that does not report the feature and, by default,
+   also blocklists them. The MDS refuses new sessions from such clients.
+
 .. prompt:: bash #
 
     ceph fs required_client_features <fs_name> add charmap

@@ -108,11 +108,15 @@ coding and/or on cost-effective media such as HDDs or coarse-IU QLC SSDs.
 .. note:: Specifying placement via a YAML file is not supported through the
           volume interface.
 
-Remove a volume by running a command of the following form:
+The ``mon_allow_pool_delete`` option must be set to ``true`` before a volume
+can be removed. Remove a volume by running a command of the following form:
+
+.. warning:: Removing a volume permanently destroys the file system and all of
+   the data in its pools.
 
 .. prompt:: bash #
 
-   ceph fs volume rm <vol_name> [--yes-i-really-mean-it]
+   ceph fs volume rm <vol_name> --yes-i-really-mean-it
 
 This command removes a file system and its data and metadata pools. It also
 tries to remove MDS daemons using the enabled Ceph Manager orchestrator module.
@@ -143,11 +147,31 @@ List volumes using search string filter by running following command:
 
    ceph fs volume ls [--filter <filter_string>]
 
+A volume can be renamed only while mirroring is disabled on it and while it is
+offline and refuses client sessions. Take the volume offline and set the
+``refuse_client_session`` flag before the rename:
+
+.. prompt:: bash #
+
+   ceph fs fail <vol_name>
+   ceph fs set <vol_name> refuse_client_session true
+
+.. warning:: The ``ceph fs fail`` command takes the file system offline.
+   Clients lose access to the volume until it is made joinable again and
+   ``refuse_client_session`` is set to ``false``.
+
 Rename a volume by running a command of the following form:
 
 .. prompt:: bash #
 
-   ceph fs volume rename <vol_name> <new_vol_name> [--yes-i-really-mean-it]
+   ceph fs volume rename <vol_name> <new_vol_name> --yes-i-really-mean-it
+
+After the rename, bring the volume back online and let clients connect again:
+
+.. prompt:: bash #
+
+   ceph fs set <new_vol_name> joinable true
+   ceph fs set <new_vol_name> refuse_client_session false
 
 Renaming a volume can be an expensive operation that requires the following:
 
@@ -223,7 +247,7 @@ Create a subvolume group by running a command of the following form:
 
 .. prompt:: bash #
 
-   ceph fs subvolumegroup create <vol_name> <group_name> [--size <size_in_bytes>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--normalization <form>] [--casesensitive <bool>] [--namespace-isolated] [--pool-namespace <namespace>]
+   ceph fs subvolumegroup create <vol_name> <group_name> [--size <size_in_bytes>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--normalization <form>] [--casesensitive=<bool>] [--namespace-isolated] [--pool-namespace <namespace>]
 
 The command succeeds even if the subvolume group already exists.
 
@@ -433,7 +457,7 @@ Use a command of the following form to create a subvolume:
 
 .. prompt:: bash #
 
-   ceph fs subvolume create <vol_name> <subvol_name> [--size <size_in_bytes>] [--group_name <subvol_group_name>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--namespace-isolated] [--earmark <earmark>] [--normalization <form>] [--casesensitive <bool>] [--enctag <enctag>] [--protocols {default|smb}]
+   ceph fs subvolume create <vol_name> <subvol_name> [--size <size_in_bytes>] [--group_name <subvol_group_name>] [--pool_layout <data_pool_name>] [--uid <uid>] [--gid <gid>] [--mode <octal_mode>] [--namespace-isolated] [--earmark <earmark>] [--normalization <form>] [--casesensitive=<bool>] [--enctag <enctag>] [--protocols {default|smb}]
 
 
 The command succeeds even if the subvolume already exists.
