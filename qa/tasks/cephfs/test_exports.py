@@ -1190,6 +1190,13 @@ class TestBalMask(CephFSTestCase):
         self.mount_a.setfattr(".", "ceph.dir.bal.mask", "0,1")
         self._wait_subtrees([('', 0)], status=self.status, path='')
 
+        # The balancer exports a dirfrag whole only if its load is at most
+        # mds_bal_need_max (1.2) times what rank 0 wants to hand off, half
+        # of its load; it descends into a bigger one.  /1 has nothing below
+        # it to hand off but 1/a, so with /1 above 60% of the load of rank 0
+        # it is never exported.  Accept /1 at any share of the load.
+        self.config_set('mds', 'mds_bal_need_max', 3)
+
         found = False
         for i in range(10):
             self.mount_a.create_n_files("1/file", 100, sync=True)
