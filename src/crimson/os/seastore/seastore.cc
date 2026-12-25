@@ -4095,10 +4095,14 @@ SeaStore::Shard::omaptree_clone(
   assert(store_active);
   LOG_PREFIX(SeaStoreS::omaptree_clone);
   DEBUGT("{} start, list ...", t, type);
-  return trans_intr::repeat([&t, &onode, &d_onode, this, type, FNAME] {
-    return seastar::do_with(
-      std::optional<std::string>(std::nullopt),
-      [&t, &onode, &d_onode, this, type, FNAME](auto &start)
+  // start lives as long as the loop: a listing is limited in size, and the
+  // next one goes on after the last key of the one before.
+  return seastar::do_with(
+    std::optional<std::string>(std::nullopt),
+    [&t, &onode, &d_onode, this, type, FNAME](auto &start)
+  {
+    return trans_intr::repeat(
+      [&t, &onode, &d_onode, this, type, FNAME, &start]
     {
       auto config = OMapManager::omap_list_config_t()
         .with_inclusive(false, false);
