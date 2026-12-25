@@ -337,11 +337,13 @@ class OSDThrasher(Thrasher):
                 stdout=StringIO(),
                 stderr=StringIO())
 
-    def kill_osd(self, osd=None, mark_down=False, mark_out=False):
+    def kill_osd(self, osd=None, mark_down=False, mark_out=False,
+                 objectstore_tool=True):
         """
         :param osd: Osd to be killed.
         :mark_down: Mark down if true.
         :mark_out: Mark out if true.
+        :objectstore_tool: Test ceph-objectstore-tool on it if configured.
         """
         if osd is None:
             osd = random.choice(self.live_osds)
@@ -354,7 +356,7 @@ class OSDThrasher(Thrasher):
             self.ceph_manager.mark_down_osd(osd)
         if mark_out and osd in self.in_osds:
             self.out_osd(osd)
-        if self.ceph_objectstore_tool:
+        if self.ceph_objectstore_tool and objectstore_tool:
             self.log("Testing ceph-objectstore-tool on down osd.%s" % osd)
             remote = self.ceph_manager.find_remote('osd', osd)
             FSPATH = self.ceph_manager.get_filepath()
@@ -1055,6 +1057,9 @@ class OSDThrasher(Thrasher):
             ec_json = json.loads(ec_profile_json)
             local_k = int(ec_json['k'])
             local_m = int(ec_json['m'])
+            if ec_json.get('plugin') == 'shec':
+                # shec can only be relied on to recover c lost chunks
+                local_m = min(local_m, int(ec_json.get('c', 2)))
             self.log("pool {pool} local_k={k} local_m={m}".format(pool=pool,
                                                                   k=local_k, m=local_m))
             if local_k > k:
@@ -1121,9 +1126,21 @@ class OSDThrasher(Thrasher):
                 # then this simulates a rolling failure, here rebalancing and
                 # async recovery can start after the first osd is marked out
                 # further reducing redundancy. With this number of injects in
-                # quick succession this risks a PG in the pool becoming dead
-                for i in range(0, most_killable):
-                    self.kill_osd(osd=acting_set[i])
+                # quick succession this risks a PG in the pool becoming dead.
+                # Hold nodown while killing: if the mon marks each osd down as
+                # it dies, peering in between can shrink another PG's acting
+                # set to min_size (async recovery) before its next osd dies.
+                # Skip ceph-objectstore-tool: it takes about a minute per osd,
+                # and clients would wait on the dead osds all that time.
+                to_kill = acting_set[:most_killable]
+                self.ceph_manager.raw_cluster_cmd('osd', 'set', 'nodown')
+                try:
+                    for osd in to_kill:
+                        self.kill_osd(osd=osd, objectstore_tool=False)
+                    self.ceph_manager.raw_cluster_cmd(
+                        'osd', 'down', *[str(osd) for osd in to_kill])
+                finally:
+                    self.ceph_manager.raw_cluster_cmd('osd', 'unset', 'nodown')
                 for i in range(0, most_killable):
                     self.out_osd(osd=acting_set[i])
                 self.log("dead_osds={d}, live_osds={ld}".format(d=self.dead_osds, ld=self.live_osds))
