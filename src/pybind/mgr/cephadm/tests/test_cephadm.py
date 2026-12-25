@@ -1721,6 +1721,48 @@ class TestCephadm(object):
                     assert len(strays['detail']) == 0
                     assert strays['count'] == len(strays_expected)
 
+    def test_check_for_strays_rechecks_new_stray_after_refresh(self, cephadm_module):
+        # osd.7 runs, but the daemon cache lacks it: the agent report that
+        # refreshed host1 predates its deploy, and a mgr restart lost
+        # recently_altered_daemons
+        ls = [{'hostname': 'host1', 'services': [{'type': 'osd', 'id': '6'},
+                                                 {'type': 'osd', 'id': '7'}]}]
+
+        def daemons(*names):
+            return {f'osd.{n}': DaemonDescription(daemon_type='osd', daemon_id=n)
+                    for n in names}
+
+        def strays():
+            return cephadm_module.health_checks.get('CEPHADM_STRAY_DAEMON', {}).get('detail')
+
+        cephadm_module.stray_daemon_check_interval = 1800
+        with mock.patch.object(cephadm_module, 'list_servers', return_value=ls) as list_servers:
+            cephadm_module.cache.update_host_daemons('host1', daemons('6'))
+            CephadmServe(cephadm_module)._check_for_strays()
+            assert strays() == ['stray daemon osd.7 on host host1 not managed by cephadm']
+
+            # nothing new about host1: the interval holds
+            CephadmServe(cephadm_module)._check_for_strays()
+            assert list_servers.call_count == 1
+
+            # the next refresh of host1 lists osd.7: the warning clears
+            cephadm_module.cache.update_host_daemons('host1', daemons('6', '7'))
+            CephadmServe(cephadm_module)._check_for_strays()
+            assert strays() is None
+            assert list_servers.call_count == 2
+
+            # a daemon still stray after its host's refresh is checked
+            # again only after the interval
+            ls[0]['services'].append({'type': 'osd', 'id': '8'})
+            cephadm_module.last_stray_daemon_check = None
+            CephadmServe(cephadm_module)._check_for_strays()
+            cephadm_module.cache.update_host_daemons('host1', daemons('6', '7'))
+            CephadmServe(cephadm_module)._check_for_strays()
+            assert strays() == ['stray daemon osd.8 on host host1 not managed by cephadm']
+            cephadm_module.cache.update_host_daemons('host1', daemons('6', '7'))
+            CephadmServe(cephadm_module)._check_for_strays()
+            assert list_servers.call_count == 4
+
     @mock.patch("cephadm.module.CephadmOrchestrator.mon_command")
     def test_find_destroyed_osds_cmd_failure(self, _mon_cmd, cephadm_module):
         _mon_cmd.return_value = (1, "", "fail_msg")
