@@ -8,6 +8,20 @@ import { MgrModuleInfo } from '../models/mgr-modules.interface';
 import { RGW } from '~/app/ceph/rgw/utils/constants';
 import { MgrModuleService } from './mgr-module.service';
 
+export interface MultisiteReplicationOptions {
+  /** fsid of the secondary cluster */
+  cluster?: string;
+  /** user of the connection to the secondary cluster */
+  clusterUser?: string;
+  clusterDetailsArray?: any;
+  replicationZoneName?: string;
+  secondaryTierType?: string;
+  selectedRealmName?: string;
+  /** fsid of the primary cluster, when it is not the one the browser is logged in to */
+  primaryCluster?: string;
+  primaryUser?: string;
+}
+
 @Injectable({
   providedIn: 'root'
 })
@@ -99,12 +113,18 @@ export class RgwMultisiteService {
     zoneName: string,
     zoneEndpoints: string,
     username: string,
-    cluster?: string,
-    replicationZoneName?: string,
-    secondaryTierType?: string,
-    clusterDetailsArray?: any,
-    selectedRealmName?: string
+    options: MultisiteReplicationOptions = {}
   ) {
+    const {
+      cluster,
+      clusterUser,
+      clusterDetailsArray,
+      replicationZoneName,
+      secondaryTierType,
+      selectedRealmName,
+      primaryCluster,
+      primaryUser
+    } = options;
     let params = new HttpParams()
       .set('realm_name', realmName)
       .set('zonegroup_name', zonegroupName)
@@ -115,6 +135,9 @@ export class RgwMultisiteService {
 
     if (cluster) {
       params = params.set('cluster_fsid', cluster);
+      if (clusterUser) {
+        params = params.set('cluster_user', clusterUser);
+      }
     }
 
     if (clusterDetailsArray) {
@@ -131,6 +154,10 @@ export class RgwMultisiteService {
 
     if (secondaryTierType) {
       params = params.set('secondary_tier_type', secondaryTierType);
+    }
+
+    if (primaryCluster) {
+      params = params.set('primary_cluster', primaryCluster).set('primary_user', primaryUser);
     }
 
     return this.http.post(`${this.uiUrl}/multisite-replications`, null, { params: params });

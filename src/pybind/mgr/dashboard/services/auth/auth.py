@@ -166,13 +166,10 @@ class JwtManager(object):
         return decoded_message
 
     @classmethod
-    def gen_token(cls, username, ttl: Optional[int] = None):
+    def gen_token(cls, username):
         if not cls._secret:
             cls.init()
-        if ttl is None:
-            ttl = mgr.get_module_option('jwt_token_ttl', cls.JWT_TOKEN_TTL)
-        else:
-            ttl = int(ttl) * 60 * 60  # convert hours to seconds
+        ttl = mgr.get_module_option('jwt_token_ttl', cls.JWT_TOKEN_TTL)
         now = int(time.time())
         payload = {
             'iss': 'ceph-dashboard',
