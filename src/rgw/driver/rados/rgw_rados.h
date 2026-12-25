@@ -887,6 +887,9 @@ public:
         std::optional<uint64_t> olh_epoch;
         ceph::real_time delete_at;
         bool canceled;
+        // set once the head object is written: the object is committed even if
+        // a later step fails, so the tails it references must not be removed
+        bool head_written;
         const std::string *user_data;
         rgw_zone_set *zones_trace;
         bool modify_tail;
@@ -900,7 +903,7 @@ public:
 
         MetaParams() : mtime(NULL), rmattrs(NULL), data(NULL), manifest(NULL), ptag(NULL),
                  remove_objs(NULL), category(RGWObjCategory::Main), flags(0),
-                 if_match(NULL), if_nomatch(NULL), canceled(false), user_data(nullptr), zones_trace(nullptr),
+                 if_match(NULL), if_nomatch(NULL), canceled(false), head_written(false), user_data(nullptr), zones_trace(nullptr),
                  modify_tail(false), keep_tail(false), completeMultipart(false), appendable(false) {}
       } meta;
 
@@ -1170,6 +1173,12 @@ public:
 		       int part_num, int* parts_count,
 		       uint64_t* part_offset_out, bool prefetch,
 		       RGWObjState** pstate, RGWObjManifest** pmanifest);
+  // the same, for the part that starts at iter
+  static int get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y,
+		       RGWRados* store, RGWBucketInfo& bucket_info,
+		       RGWObjectCtx* rctx, RGWObjManifest* manifest,
+		       RGWObjManifest::obj_iterator iter, bool prefetch,
+		       RGWObjState** pstate, RGWObjManifest** pmanifest);
 
   int on_last_entry_in_listing(const DoutPrefixProvider *dpp,
                                RGWBucketInfo& bucket_info,
@@ -1344,7 +1353,9 @@ public:
                uint64_t src_accounted_size = 0,
                bool log_op = true,
                bool *pcanceled = nullptr,
-               bool apply_default_retention = true);
+               bool apply_default_retention = true,
+               // copy a multipart object part by part, keeping its part layout
+               bool keep_parts = false);
 
   int transition_obj(RGWObjectCtx& obj_ctx,
                      RGWBucketInfo& bucket_info,
