@@ -2847,6 +2847,7 @@ int RadosStore::meta_remove(const DoutPrefixProvider* dpp, std::string& metadata
 }
 
 void RadosStore::shutdown(void) {
+  svc()->zone->stop_endpoint_refresh();
   svc()->datalog_rados->blocking_shutdown();
   return;
 }

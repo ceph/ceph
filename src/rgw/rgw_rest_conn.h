@@ -10,6 +10,8 @@
 #include "rgw_sal_fwd.h"
 
 #include <atomic>
+#include <memory>
+#include <boost/asio/awaitable.hpp>
 #include <boost/asio/ip/address.hpp>
 
 class RGWSI_Zone;
@@ -67,7 +69,7 @@ inline param_vec_t make_param_list(const std::map<std::string, std::string> *pp)
 }
 
 // Build a CURLOPT_CONNECT_TO entry "host:port:addr:port". libcurl requires
-// IPv6 addresses to be enclosed in brackets.
+// IPv6 hosts and addresses to be enclosed in brackets.
 std::string make_connect_to(const std::string& host, uint16_t port,
                             const boost::asio::ip::address& addr);
 
@@ -105,6 +107,10 @@ struct ResolvedIP {
   void mark_up() const { last_failure.store(ceph::real_clock::zero()); }
 };
 
+// A re-resolution publishes a new list instead of changing the one readers hold.
+using ResolvedIPs = std::vector<ResolvedIP>;
+using ResolvedIPsRef = std::shared_ptr<const ResolvedIPs>;
+
 /**
  * ResolvedEndpoint - A zone endpoint URL with its resolved IP addresses.
  *
@@ -116,47 +122,41 @@ struct ResolvedEndpoint {
   std::string scheme;             // e.g., "https"
   std::string host;               // e.g., "s3.abc.com"
   int port = -1;                  // e.g., 8443
-  std::vector<ResolvedIP> resolved_ips;  // Per-IP connect_to strings with health status
+  std::atomic<ResolvedIPsRef> resolved_ips;  // Per-IP connect_to strings with health status
   mutable std::atomic<size_t> ip_rr_index{0};    // round-robin index for IPs
   mutable std::atomic<ceph::real_time> last_failure_time; // most recent IP failure seen on this endpoint
+  std::atomic<ceph::real_time> last_resolved;    // when the endpoint last resolved successfully
+  // set while a refresh lookup runs; shared with that lookup's thread
+  std::shared_ptr<std::atomic<bool>> lookup_running =
+      std::make_shared<std::atomic<bool>>(false);
 
-  ResolvedEndpoint() : last_failure_time(ceph::real_clock::zero()) {}
+  ResolvedEndpoint()
+    : resolved_ips(std::make_shared<ResolvedIPs>()),
+      last_failure_time(ceph::real_clock::zero()),
+      last_resolved(ceph::real_clock::zero()) {}
 
-  // Custom move constructor (required because of atomics in ResolvedIP)
+  // Custom move constructor (required because of atomics)
   ResolvedEndpoint(ResolvedEndpoint&& other) noexcept
     : url(std::move(other.url)),
       scheme(std::move(other.scheme)),
       host(std::move(other.host)),
       port(other.port),
-      resolved_ips(std::move(other.resolved_ips)),
+      resolved_ips(other.resolved_ips.load()),
       ip_rr_index(other.ip_rr_index.load()),
-      last_failure_time(other.last_failure_time.load())
+      last_failure_time(other.last_failure_time.load()),
+      last_resolved(other.last_resolved.load()),
+      lookup_running(std::move(other.lookup_running))
   {}
-
-  // Custom move assignment
-  ResolvedEndpoint& operator=(ResolvedEndpoint&& other) noexcept {
-    url = std::move(other.url);
-    scheme = std::move(other.scheme);
-    host = std::move(other.host);
-    port = other.port;
-    resolved_ips = std::move(other.resolved_ips);
-    ip_rr_index.store(other.ip_rr_index.load());
-    last_failure_time.store(other.last_failure_time.load());
-    return *this;
-  }
 
   // Delete copy operations
   ResolvedEndpoint(const ResolvedEndpoint&) = delete;
   ResolvedEndpoint& operator=(const ResolvedEndpoint&) = delete;
-
-  // Find IP status by connect_to string
-  ResolvedIP* find_ip_status(const std::string& connect_to_str) {
-    for (auto& ip : resolved_ips) {
-      if (ip.connect_to == connect_to_str) return &ip;
-    }
-    return nullptr;
-  }
 };
+
+// Mark connect_to (every IP if empty) down in 'seen' and in the endpoint's
+// current list.
+void mark_unconnectable(const ResolvedEndpoint& res_ep, const ResolvedIPsRef& seen,
+                        const std::string& connect_to);
 
 class RGWRESTConn
 {
@@ -195,6 +195,9 @@ public:
 
   int get_endpoint(RGWEndpoint& endpoint);
   RGWEndpoint get_endpoint();
+  // Re-resolve every endpoint; a failed lookup keeps the current IPs.
+  // Must be awaited on a strand.
+  boost::asio::awaitable<void> refresh();
   const std::vector<ResolvedEndpoint>& get_resolved_endpoints() const { return resolved_endpoints; }
   ResolvedEndpoint* find_resolved_endpoint(const std::string& url);
   void set_endpoint_unconnectable(const RGWEndpoint& endpoint);
@@ -244,7 +247,8 @@ public:
                        ceph::real_time *mtime, optional_yield y);
 
   /* pick an IP to 'connect-to' given the endpoint url */
-  void populate_connect_to(RGWEndpoint& endpoint, ResolvedEndpoint& res_ep);
+  void populate_connect_to(RGWEndpoint& endpoint, ResolvedEndpoint& res_ep,
+                           const ResolvedIPs& ips);
 
   struct get_obj_params {
     const rgw_owner *uid{nullptr};

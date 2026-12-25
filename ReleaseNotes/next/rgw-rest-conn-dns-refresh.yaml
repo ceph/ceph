@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          With `rgw_rest_conn_connect_to_resolved_ips` enabled, RGW now
+          re-resolves the endpoint hostnames of the connections it keeps to
+          other zones and zonegroups periodically, waiting
+          `rgw_rest_conn_dns_refresh_interval_secs` seconds (default 300)
+          between passes, instead of only at startup. Peers added to or removed from DNS are
+          picked up without a restart. Set the option to `0` to resolve only
+          once; it can be changed at runtime.
