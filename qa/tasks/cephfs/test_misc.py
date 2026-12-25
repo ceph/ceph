@@ -870,6 +870,224 @@ class TestDirPrefetchCacheFull(CephFSTestCase):
         self._stat(self.NFILES)
 
 
+class TestSkipLookup(CephFSTestCase):
+    """
+    libcephfs sends an O_CREAT open or an unlink to the MDS without looking
+    the name up first when it cannot tell from its cache whether the name
+    exists (client_create_skip_lookup, client_unlink_skip_lookup).
+    """
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 1
+
+    # Run by a fresh libcephfs client per open, so that nothing about the
+    # name is cached; prints the outcome of every case for both settings.
+    OPEN_CASES = dedent("""
+        import cephfs, json, os
+
+        def mnt(skip):
+            fs = cephfs.LibCephFS(conffile='')
+            fs.conf_set('client_create_skip_lookup', 'true' if skip else 'false')
+            fs.mount()
+            return fs
+
+        def done(fs):
+            fs.unmount()
+            fs.shutdown()
+
+        def size(fs, path):
+            try:
+                return fs.lstat(path).st_size
+            except cephfs.ObjectNotFound:
+                return -1
+
+        C, W, R = os.O_CREAT, os.O_WRONLY, os.O_RDONLY
+        cases = [
+            ("new", C | W),
+            ("existing", C | W),
+            ("existing", C | W | os.O_TRUNC),
+            ("existing", C | W | os.O_EXCL),
+            ("existing", C | R),
+            ("link", C | W),
+            ("link", C | W | os.O_NOFOLLOW),
+            ("link", C | W | os.O_EXCL),
+            ("subdir", C | W),
+            ("subdir", C | R),
+            ("missing/new", C | W),
+        ]
+        out = {}
+        for skip in (False, True):
+            res = []
+            for i, (name, flags) in enumerate(cases):
+                d = f"/create_cases/{int(skip)}-{i}"
+                a = mnt(False)
+                a.mkdirs(d, 0o755)
+                fd = a.open(f"{d}/existing", C | W, 0o644)
+                a.write(fd, b"abc", 0)
+                a.close(fd)
+                a.symlink("target", f"{d}/link")
+                a.mkdir(f"{d}/subdir", 0o755)
+                done(a)
+                b = mnt(skip)
+                try:
+                    fd = b.open(f"{d}/{name}", flags, 0o644)
+                    b.close(fd)
+                    r = 0
+                except cephfs.Error as e:
+                    r = getattr(e, "errno", -1)
+                res.append([name, flags, r, size(b, f"{d}/existing"),
+                            size(b, f"{d}/target"), size(b, f"{d}/new")])
+                done(b)
+            out[str(skip)] = res
+        print(json.dumps(out))
+        """)
+
+    CREATE_FILES = dedent("""
+        import cephfs, os
+        fs = cephfs.LibCephFS(conffile='')
+        fs.conf_set('client_create_skip_lookup', '{skip}')
+        fs.mount()
+        for i in range({count}):
+            fd = fs.open('/{path}/file_%d' % i, os.O_CREAT | os.O_WRONLY, 0o644)
+            fs.close(fd)
+        fs.unmount()
+        fs.shutdown()
+        """)
+
+    UNLINK_CASES = dedent("""
+        import cephfs, json, os
+
+        def mnt(skip):
+            fs = cephfs.LibCephFS(conffile='')
+            fs.conf_set('client_unlink_skip_lookup', 'true' if skip else 'false')
+            fs.mount()
+            return fs
+
+        def done(fs):
+            fs.unmount()
+            fs.shutdown()
+
+        def exists(fs, path):
+            try:
+                fs.lstat(path)
+                return True
+            except cephfs.ObjectNotFound:
+                return False
+
+        names = ["file", "link", "subdir", "missing", "nodir/file"]
+        out = {}
+        for skip in (False, True):
+            res = []
+            for i, name in enumerate(names):
+                d = f"/unlink_cases/{int(skip)}-{i}"
+                a = mnt(False)
+                a.mkdirs(d, 0o755)
+                fd = a.open(f"{d}/file", os.O_CREAT | os.O_WRONLY, 0o644)
+                a.close(fd)
+                a.symlink("target", f"{d}/link")
+                a.mkdir(f"{d}/subdir", 0o755)
+                done(a)
+                b = mnt(skip)
+                try:
+                    b.unlink(f"{d}/{name}")
+                    r = 0
+                except cephfs.Error as e:
+                    r = getattr(e, "errno", -1)
+                res.append([name, r] + [exists(b, f"{d}/{n}")
+                                        for n in ("file", "link", "subdir")])
+                done(b)
+            out[str(skip)] = res
+        print(json.dumps(out))
+        """)
+
+    UNLINK_FILES = dedent("""
+        import cephfs
+        fs = cephfs.LibCephFS(conffile='')
+        fs.conf_set('client_unlink_skip_lookup', '{skip}')
+        fs.mount()
+        for i in range({count}):
+            fs.unlink('/{path}/file_%d' % i)
+        fs.unmount()
+        fs.shutdown()
+        """)
+
+    def setUp(self):
+        super().setUp()
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Testing libcephfs function")
+
+    def _requests(self, op="create"):
+        p = self.fs.rank_tell(["perf", "dump"])['mds_server']
+        return (p['req_lookup_latency']['avgcount'],
+                p[f'req_{op}_latency']['avgcount'])
+
+    def _create_files(self, skip, path, count):
+        self.mount_a.run_shell(["mkdir", path])
+        lookups, creates = self._requests()
+        self.mount_a.run_python(self.CREATE_FILES.format(
+            skip='true' if skip else 'false', path=path, count=count))
+        l, c = self._requests()
+        log.info(f"skip={skip}: {l - lookups} lookups, {c - creates} creates")
+        return l - lookups, c - creates
+
+    def test_create_without_lookup(self):
+        """
+        That creating files in a directory the client knows nothing about
+        sends one CREATE per file and no LOOKUP.
+        """
+        count = 200
+        lookups, creates = self._create_files(False, "with_lookup", count)
+        self.assertGreaterEqual(lookups, count)
+        self.assertEqual(creates, count)
+        lookups, creates = self._create_files(True, "without_lookup", count)
+        self.assertLess(lookups, count // 10)
+        self.assertEqual(creates, count)
+
+    def test_create_without_lookup_cases(self):
+        """
+        That an O_CREAT open gives the same result with and without the
+        lookup, for new and existing files, O_TRUNC, O_EXCL, symlinks,
+        directories and a missing parent.
+        """
+        out = json.loads(self.mount_a.run_python(self.OPEN_CASES))
+        for with_lookup, without in zip(out["False"], out["True"]):
+            log.info(f"with lookup {with_lookup}, without {without}")
+        self.assertEqual(out["False"], out["True"])
+
+    def _unlink_files(self, skip, path, count):
+        self.mount_a.create_n_files(f"{path}/file", count)
+        # a fresh libcephfs client knows nothing about the names
+        lookups, unlinks = self._requests("unlink")
+        self.mount_a.run_python(self.UNLINK_FILES.format(
+            skip='true' if skip else 'false', path=path, count=count))
+        l, u = self._requests("unlink")
+        log.info(f"skip={skip}: {l - lookups} lookups, {u - unlinks} unlinks")
+        return l - lookups, u - unlinks
+
+    def test_unlink_without_lookup(self):
+        """
+        That unlinking files the client knows nothing about sends one UNLINK
+        per file and no LOOKUP.
+        """
+        count = 200
+        lookups, unlinks = self._unlink_files(False, "with_lookup", count)
+        self.assertGreaterEqual(lookups, count)
+        self.assertEqual(unlinks, count)
+        lookups, unlinks = self._unlink_files(True, "without_lookup", count)
+        self.assertLess(lookups, count // 10)
+        self.assertEqual(unlinks, count)
+
+    def test_unlink_without_lookup_cases(self):
+        """
+        That an unlink gives the same result with and without the lookup,
+        for a file, a symlink, a directory, a missing name and a missing
+        parent.
+        """
+        out = json.loads(self.mount_a.run_python(self.UNLINK_CASES))
+        for with_lookup, without in zip(out["False"], out["True"]):
+            log.info(f"with lookup {with_lookup}, without {without}")
+        self.assertEqual(out["False"], out["True"])
+
+
 class TestSkipReplayInoTable(CephFSTestCase):
     MDSS_REQUIRED = 1
     CLIENTS_REQUIRED = 1

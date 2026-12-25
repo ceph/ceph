@@ -1,3 +1,4 @@
+import json
 import logging
 import random
 import signal
@@ -1416,3 +1417,68 @@ class TestBalMask(CephFSTestCase):
         self.fs.set_max_mds(3)
         self.status = self.fs.wait_for_daemons()
         self._wait_subtrees([('/1', 1)], status=self.status, timeout=600)
+
+
+class TestReaddirRouting(CephFSTestCase):
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 1
+
+    def setUp(self):
+        super().setUp()
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+        self.config_set('mds', 'mds_export_ephemeral_distributed', True)
+
+    def test_readdir_sent_to_dirfrag_auth(self):
+        """
+        That the client sends the readdir of a dirfrag to the MDS that holds
+        it once it knows where the dirfrag is, instead of to the MDS of the
+        directory inode: only the first readdir of each dirfrag on the other
+        MDS is forwarded, not every chunk of it.
+        """
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Testing the userspace client")
+
+        nfiles = 20000
+        self.mount_a.run_shell(["mkdir", "dist"])
+        self.mount_a.setfattr("dist", "ceph.dir.pin.distributed", "1")
+        self.mount_a.create_n_files("dist/file", nfiles)
+
+        # wait until some dirfrags of dist live on the second MDS
+        remote = None
+        with safe_while(sleep=5, tries=30) as proceed:
+            while proceed():
+                subtrees = self._get_subtrees(status=self.status, rank="all")
+                # every MDS lists the subtrees it borders: one entry per dirfrag
+                dist = list({s['dir']['dirfrag']: s for s in subtrees
+                             if s['dir']['path'] == '/dist'}.values())
+                remote = [s for s in dist if s['auth_first'] != 0]
+                if remote and all(s['auth_first'] == s['export_pin_target']
+                                  for s in dist):
+                    break
+        log.info(f"{len(remote)} dirfrags of /dist on the other MDS")
+
+        # keep every request of the listing in the op history
+        self.config_set('mds', 'mds_op_history_size', 100000)
+        self.config_set('mds', 'mds_op_history_duration', 3600)
+
+        # a fresh client knows nothing about the dirfrags
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        out = self.mount_a.run_shell(["ls", "-f", "dist"]).stdout.getvalue()
+        self.assertEqual(len(out.split()), nfiles + 2)
+
+        # count the readdir requests of this client that an MDS forwarded
+        me = f"client_request(client.{self.mount_a.get_global_id()}:"
+        readdirs = forwarded = 0
+        for _, ops in self.fs.ranks_tell(["dump_historic_ops"], status=self.status):
+            for op in ops['ops']:
+                desc = op['description']
+                if not desc.startswith(me) or " readdir " not in desc:
+                    continue
+                readdirs += 1
+                if "forwarding request to mds" in json.dumps(op):
+                    forwarded += 1
+        log.info(f"{readdirs} readdir requests seen, {forwarded} forwarded")
+        self.assertGreater(readdirs, 0)
+        self.assertLessEqual(forwarded, len(remote))
