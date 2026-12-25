@@ -1129,10 +1129,12 @@ public:
   int validate_monitor_stretch(const std::string& zone,
                                const CrushWrapper& crush, std::ostream *ss);
 
-  // The release that ships per-pool num_zones. The update that raises
+  // The release that ships per-pool num_zones, with pool migration (the
+  // build option CEPH_POOL_MIGRATION_RELEASE). The update that raises
   // require_osd_release to it sets the OSDMap flag stretch_zones; until
   // then the monitors keep the behavior of earlier releases.
-  static constexpr ceph_release_t NUM_ZONES_RELEASE = ceph_release_t::vampire;
+  static constexpr ceph_release_t NUM_ZONES_RELEASE =
+    OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT;
   bool num_zones_supported() const {
     return osdmap.stretch_zones();
   }

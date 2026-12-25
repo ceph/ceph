@@ -40,7 +40,8 @@ void ECSubWrite::encode(bufferlist &bl, uint64_t features) const
 
 void ECSubWrite::encode(bufferlist &p_bl, bufferlist &d_bl, uint64_t features) const
 {
-  uint8_t ver = HAVE_FEATURE(features, SERVER_VAMPIRE) ? 6 :
+  // the migration watermark comes with pool migration, whatever the release
+  uint8_t ver = HAVE_FEATURE(features, POOL_MIGRATION) ? 6 :
                 HAVE_FEATURE(features, SERVER_TENTACLE) ? 5 : 4;
   ENCODE_START(ver, 1, p_bl);
   encode(from, p_bl);

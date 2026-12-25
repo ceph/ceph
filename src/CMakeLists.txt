@@ -70,6 +70,21 @@ list(GET CEPH_RELEASE_FILE 0 CEPH_RELEASE)
 list(GET CEPH_RELEASE_FILE 1 CEPH_RELEASE_NAME)
 list(GET CEPH_RELEASE_FILE 2 CEPH_RELEASE_TYPE)
 
+# The first release whose clients must be able to follow a pool migration
+# (feature bit 54, which also brings pools over zones). A build that brings
+# these to an earlier release names that release here.
+set(CEPH_POOL_MIGRATION_RELEASE "vampire" CACHE STRING
+  "The release that requires pool migration support of clients")
+string(TOUPPER "${CEPH_POOL_MIGRATION_RELEASE}" release_upper)
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/include/rados.h release_define
+  REGEX "^#define CEPH_RELEASE_${release_upper} +[0-9]+$")
+string(REGEX MATCH "[0-9]+$" CEPH_POOL_MIGRATION_RELEASE_NUM "${release_define}")
+if(NOT CEPH_POOL_MIGRATION_RELEASE_NUM OR
+    CEPH_POOL_MIGRATION_RELEASE_NUM GREATER CEPH_RELEASE)
+  message(FATAL_ERROR "CEPH_POOL_MIGRATION_RELEASE: "
+    "'${CEPH_POOL_MIGRATION_RELEASE}' is not a release up to ${CEPH_RELEASE_NAME}")
+endif()
+
 configure_file(${CMAKE_SOURCE_DIR}/src/ceph.in
   ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ceph @ONLY)
 

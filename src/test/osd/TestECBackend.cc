@@ -2682,3 +2682,29 @@ TEST(ECCommon, get_min_avail_to_read_shards_zones_local_backfill_not_displaced_b
   ASSERT_TRUE(read_request.shard_reads.contains(shard_id_t(1)));
   EXPECT_EQ(read_request.shard_reads.at(shard_id_t(1)).pg_shard, local_backfill);
 }
+
+// An OSD of an earlier release that has pool migration gets the watermark
+TEST(ECSubWrite, MigrationWatermarkFollowsPoolMigration) {
+  ECSubWrite w;
+  w.tid = 1;
+  w.migration_watermark = hobject_t(sobject_t("wm", CEPH_NOSNAP));
+  auto watermark_sent = [&w](uint64_t features) {
+    bufferlist p_bl, d_bl;
+    w.encode(p_bl, d_bl, features);
+    ECSubWrite r;
+    auto p = p_bl.cbegin();
+    auto d = d_bl.cbegin();
+    r.decode(p, d);
+    return r.migration_watermark;
+  };
+  const uint64_t umbrella = CEPH_FEATURES_ALL &
+    ~(CEPH_FEATURE_SERVER_VAMPIRE | CEPH_FEATURE_OSD_STRETCH_ZONES);
+  EXPECT_FALSE(watermark_sent(umbrella).has_value());
+  const uint64_t umbrella_migration =
+    umbrella | CEPH_FEATURE_OSD_STRETCH_ZONES;
+  for (uint64_t features : {umbrella_migration, uint64_t{CEPH_FEATURES_ALL}}) {
+    auto sent = watermark_sent(features);
+    ASSERT_TRUE(sent.has_value());
+    EXPECT_EQ(*w.migration_watermark, *sent);
+  }
+}

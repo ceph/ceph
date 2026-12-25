@@ -16593,9 +16593,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         goto reply_no_propose;
       }
 
-      if (osdmap.require_osd_release < ceph_release_t::vampire) {
-        ss << "All OSDs must be upgraded to vampire or "
-           << "later before using pool migration";
+      if (osdmap.require_osd_release <
+          OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT) {
+        ss << "All OSDs must be upgraded to "
+           << OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT
+           << " or later before using pool migration";
         err = -EPERM;
         goto reply_no_propose;
       }
