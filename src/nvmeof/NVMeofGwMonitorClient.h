@@ -27,10 +27,14 @@
 #include "osdc/Objecter.h"
 #include "messages/MNVMeofGwMap.h"
 
+#include "NVMeofSpdkRpcClient.h"
+
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/credentials.h>
 
 #include <atomic>
+#include <chrono>
+#include <memory>
 
 class NVMeofGwMonitorClient: public Dispatcher,
 		   public md_config_obs_t {
@@ -40,6 +44,12 @@ private:
   std::string group;
   std::string gateway_address;
   std::string monitor_address;
+  std::string spdk_rpc_socket;
+  std::chrono::milliseconds spdk_rpc_timeout{1000};
+  std::unique_ptr<NVMeofSpdkRpcClient> spdk_rpc_client;
+  BeaconSubsystems last_spdk_subsystems;
+  bool have_spdk_snapshot = false;
+  unsigned consecutive_spdk_fetch_failures = 0;
   std::string server_cert;
   std::string client_key;
   std::string client_cert;
