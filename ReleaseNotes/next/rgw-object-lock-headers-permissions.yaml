@@ -1,0 +1,13 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          PutObject, CopyObject and CreateMultipartUpload requests that set object
+          lock retention (`x-amz-object-lock-mode`,
+          `x-amz-object-lock-retain-until-date`) or a legal hold
+          (`x-amz-object-lock-legal-hold`) now also require the
+          `s3:PutObjectRetention` or `s3:PutObjectLegalHold` permission, as on AWS.
+          Users that are only granted `s3:PutObject` by a policy, or that are
+          explicitly denied these actions, get `403 AccessDenied` for such requests.
+          Without a policy decision, permission falls back to the bucket ACL as before.
