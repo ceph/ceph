@@ -30,6 +30,8 @@ import ssl
 import pdb
 from collections import namedtuple
 from collections import defaultdict
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
 
 from .utils import assert_raises
@@ -10642,6 +10644,115 @@ def verify_transition(client, bucket, key, sc=None, version=None):
         assert response['StorageClass'] == sc
     else: # storage class should be STANDARD
         assert 'STANDARD' == sc
+
+@pytest.fixture
+def cloud_transition_events():
+    # The cloud-transition suite runs the source RGW and s3tests on client.0.
+    records = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers['Content-Length']))
+            if body:
+                records.extend(json.loads(body)['Records'])
+            self.send_response(200)
+            self.end_headers()
+
+    with HTTPServer(('127.0.0.1', 0), Receiver) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}', records
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_transition
+@pytest.mark.cloud_transition
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+@pytest.mark.parametrize('case', ['unversioned', 'current', 'noncurrent'])
+def test_lifecycle_cloud_transition_notifications(case, cloud_transition_events):
+    cloud_sc = get_cloud_storage_class()
+    if not cloud_sc or get_cloud_target_by_bucket():
+        pytest.skip('requires a shared cloud target bucket')
+
+    client = get_client()
+    bucket = get_new_bucket(client)
+    if case != 'unversioned':
+        check_configure_versioning_retry(bucket, "Enabled", "Enabled")
+
+    key = 'photo'
+    response = client.put_object(Bucket=bucket, Key=key, Body=case)
+    version = response['VersionId'] if case != 'unversioned' else None
+    rule = {'ID': 'transition', 'Prefix': '', 'Status': 'Enabled'}
+    if case == 'noncurrent':
+        client.put_object(Bucket=bucket, Key=key, Body='newer')
+        rule['NoncurrentVersionTransitions'] = [{'NoncurrentDays': 1, 'StorageClass': cloud_sc}]
+    else:
+        rule['Transitions'] = [{'Days': 1, 'StorageClass': cloud_sc}]
+
+    endpoint, records = cloud_transition_events
+    sns = get_svc_client(svc='sns', client_config=botocore.config.Config(region_name='us-east-1'))
+    events = {
+        'general': 'LifecycleTransition',
+        'current': 'ObjectLifecycle:Transition:Current',
+        'noncurrent': 'ObjectLifecycle:Transition:NonCurrent',
+    }
+    with ExitStack() as cleanup:
+        topics = []
+        for name, event in events.items():
+            arn = sns.create_topic(Name=f'{bucket}-{name}', Attributes={
+                'push-endpoint': endpoint, 'persistent': 'false'})['TopicArn']
+            cleanup.callback(sns.delete_topic, TopicArn=arn)
+            topics.append({'Id': name, 'TopicArn': arn, 'Events': ['s3:' + event]})
+        client.put_bucket_notification_configuration(
+            Bucket=bucket, NotificationConfiguration={'TopicConfigurations': topics})
+        cleanup.callback(client.put_bucket_notification_configuration,
+                         Bucket=bucket, NotificationConfiguration={})
+        client.put_bucket_lifecycle_configuration(
+            Bucket=bucket, LifecycleConfiguration={'Rules': [rule]})
+
+        target = get_cloud_target_path() or f'rgwx-default-{cloud_sc.lower()}-cloud-bucket'
+        dest_key = f'{bucket}/{key}'
+        if version and (case == 'noncurrent' or get_cloud_retain_current_version() == 'true'):
+            dest_key += '-' + version
+        cloud = get_cloud_client()
+        interval = get_lc_debug_interval()
+        deadline = time.monotonic() + 10 * interval
+        while True:
+            try:
+                verify_object(cloud, target, dest_key, case, get_cloud_target_storage_class())
+                break
+            except ClientError as e:
+                if e.response['ResponseMetadata']['HTTPStatusCode'] != 404 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
+
+        # The upload precedes both publication paths. Allow the lifecycle pass
+        # to finish even if the first matching notification has already arrived.
+        time.sleep(interval)
+
+    publications = defaultdict(set)
+    for record in records:
+        s3 = record['s3']
+        obj = s3['object']
+        assert s3['bucket']['name'] == bucket
+        assert obj['key'] == key
+        if version:
+            assert obj['versionId'] == version
+        name = s3['configurationId']
+        assert record['eventName'] == events[name]
+        # Redelivery preserves the ID. Keep all records for diagnostics.
+        assert record['eventId']
+        publications[name].add(record['eventId'])
+
+    expected = 'noncurrent' if case == 'noncurrent' else 'current'
+    counts = {name: len(ids) for name, ids in publications.items()}
+    assert counts == {'general': 1, expected: 1}, records
+
 
 # The test harness for lifecycle is configured to treat days as 10 second intervals.
 @pytest.mark.lifecycle
