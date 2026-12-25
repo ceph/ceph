@@ -3,6 +3,10 @@
 Configuring Directory fragmentation
 ===================================
 
+.. meta::
+   :description: How the MDS splits large or busy CephFS directories into fragments and merges them, how fragments are stored as metadata pool objects, and the size and activity thresholds that control it.
+   :ceph-page-type: concept
+
 In CephFS, directories are *fragmented* when they become very large
 or very busy.  This splits up the metadata so that it can be shared
 between multiple MDS daemons, and between multiple objects in the

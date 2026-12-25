@@ -3,6 +3,10 @@
 Disaster recovery
 =================
 
+.. meta::
+   :description: Respond to CephFS data pool and metadata damage: find the files affected by lost data pool PGs with cephfs-data-scan, and list or remove damaged dentries with first-damage.py.
+   :ceph-page-type: procedure
+
 Metadata damage and repair
 --------------------------
 

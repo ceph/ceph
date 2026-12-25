@@ -2,6 +2,10 @@
 Handling a full Ceph file system
 ================================
 
+.. meta::
+   :description: How CephFS behaves when the cluster reaches the full ratio: the full flag on pools, ENOSPC errors on writes and metadata operations, fsync and fclose, and canceled writes.
+   :ceph-page-type: concept
+
 When a Ceph cluster reaches :confval:`mon_osd_full_ratio`, pools with PGs on
 full OSDs are marked with the ``full`` flag.  Most clients then pause writes
 to those pools until the flag clears.  Reads are not blocked by the full ratio.

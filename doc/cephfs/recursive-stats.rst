@@ -3,6 +3,10 @@
 Recursive statistics
 ====================
 
+.. meta::
+   :description: The CephFS recursive statistics vxattrs, such as ceph.dir.rbytes, rfiles and rctime, how to read them with getfattr, how long they lag behind changes, and how quotas and directory sizes use them.
+   :ceph-page-type: reference
+
 The MDS keeps recursive statistics for every directory in CephFS: how many
 files and directories are beneath it, how many bytes the files beneath it
 hold, and when anything beneath it last changed. Clients read these

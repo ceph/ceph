@@ -2,6 +2,10 @@
 MDS States
 ==========
 
+.. meta::
+   :description: The CephFS MDS states, including up:active, up:standby_replay, up:replay, up:rejoin and down:damaged, what a Metadata Server or rank is doing in each, and a diagram of the transitions.
+   :ceph-page-type: reference
+
 
 The Metadata Server (MDS) goes through several states during normal operation
 in CephFS. For example, some states indicate that the MDS is recovering from a

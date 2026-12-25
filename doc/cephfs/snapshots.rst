@@ -2,6 +2,10 @@
 CephFS Snapshots
 ================
 
+.. meta::
+   :description: Enable CephFS snapshots on an existing file system, create them with mkdir in the hidden .snap directory, recover deleted files from a snapshot, and delete snapshots with rmdir.
+   :ceph-page-type: procedure
+
 CephFS snapshots create an immutable view of the file system at the point in
 time they are taken. CephFS snapshots are managed in a special hidden
 subdirectory named ``.snap``. Snapshots are created using ``mkdir`` inside the
