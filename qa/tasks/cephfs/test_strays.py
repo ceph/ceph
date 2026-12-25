@@ -1,6 +1,8 @@
 import json
+import struct
 import time
 import logging
+from io import BytesIO, StringIO
 from textwrap import dedent
 import datetime
 import gevent
@@ -1728,3 +1730,128 @@ class TestStrayRenameRace(CephFSTestCase):
         self.assertGreater(splits, 0)
 
         self.mount_a.run_shell(["rm", "-rf", "shared"])
+
+
+class TestStaleRemoteDentry(CephFSTestCase):
+    """
+    Stale remote dentries left on disk that link to a stray inode with
+    nlink 0 (tracker 62663).
+    """
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 2
+
+    def get_mdc_stat(self, name):
+        return self.fs.mds_asok(['perf', 'dump', 'mds_cache', name])['mds_cache'][name]
+
+    def _stray_key_object(self, ino):
+        """
+        Return the stray dirfrag object of rank 0 that holds the primary
+        dentry of ino, or None.
+        """
+        key = "{0:x}_head".format(ino)
+        for i in range(10):
+            oid = "{0:x}.00000000".format(0x600 + i)
+            try:
+                keys = self.fs.radosmo(["listomapkeys", oid], stdout=StringIO())
+            except CommandFailedError:
+                continue
+            if key in keys.split():
+                return oid
+        return None
+
+    def _test_stale_remote_dentry(self, is_dir):
+        """
+        Leave a stale remote dentry on disk that links to a stray inode
+        with nlink 0, as an MDS crash after the unlink was journaled and
+        before the dirfrag was committed does, and check that the MDS
+        removes the stale name, and purges the stray once it is closed.
+        """
+        # the stale name is not in the fragstat of its dirfrag
+        self.config_set('mds', 'mds_debug_scatterstat', False)
+
+        self.mount_a.run_shell(["mkdir", "stale_dir"])
+        # a live entry keeps the dirfrag non-empty, so the MDS fetches it
+        self.mount_a.write_n_mb("stale_dir/keep", 1)
+        if is_dir:
+            p = self.mount_a.open_dir_background("stale_dir/victim")
+            # a template for a remote dentry
+            self.mount_a.write_n_mb("stale_dir/f", 1)
+            self.mount_a.run_shell(["ln", "stale_dir/f", "stale_dir/link"])
+        else:
+            # create and keep the file open, so it stays in a stray with
+            # nlink 0 once both names are unlinked
+            p = self.mount_a.open_background("stale_dir/victim")
+            self.mount_a.run_shell(["ln", "stale_dir/victim", "stale_dir/link"])
+        ino = self.mount_a.path_to_ino("stale_dir/victim")
+        dir_oid = "{0:x}.00000000".format(self.mount_a.path_to_ino("stale_dir"))
+        self.fs.mds_asok(["flush", "journal"])
+
+        link = self.fs.radosmo(["getomapval", dir_oid, "link_head", "-"])
+        if is_dir:
+            # repoint the remote dentry template to the directory
+            tmpl = self.mount_a.path_to_ino("stale_dir/f")
+            pos = link.find(struct.pack('<Q', tmpl))
+            self.assertGreater(pos, 0)
+            link = bytearray(link)
+            struct.pack_into('<Q', link, pos, ino)
+            self.assertEqual(link[pos + 8], 8) # DT_REG
+            link[pos + 8] = 4 # DT_DIR
+            link = bytes(link)
+            self.mount_a.run_shell(["rm", "stale_dir/f", "stale_dir/link"])
+            self.mount_a.run_shell(["rmdir", "stale_dir/victim"])
+        else:
+            self.mount_a.run_shell(["rm", "stale_dir/victim", "stale_dir/link"])
+        self.fs.mds_asok(["flush", "journal"])
+        stray_oid = self._stray_key_object(ino)
+        self.assertIsNotNone(stray_oid)
+
+        # the stale remote dentry
+        self.fs.radosm(["setomapval", dir_oid, "link_head"], stdin=BytesIO(link))
+
+        # a standby takes over, the client reconnects with the stray still
+        # open, and a fresh client fetches the dirfrag with the stale name
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait()
+        self.mount_b.run_shell(["ls", "-l", "stale_dir"], check_status=False)
+
+        # the stale name goes away, on disk too
+        self.wait_until_true(
+            lambda: "link" not in self.mount_b.ls("stale_dir"), timeout=60)
+        dir_ino = self.mount_a.path_to_ino("stale_dir")
+        def unlinked_on_disk():
+            self.fs.mds_asok(["flush", "journal"])
+            return "link_head" not in self.fs.list_dirfrag(dir_ino)
+        self.wait_until_true(unlinked_on_disk, timeout=60)
+
+        # and the stray is purged once it is closed; mount_b may hold caps
+        # on it from the lookup of the stale name
+        self.mount_b.umount_wait()
+        self.mount_a.kill_background(p)
+        self.wait_until_equal(lambda: self.get_mdc_stat("num_strays"),
+                              expect_val=0, timeout=60)
+        self.fs.mds_asok(["flush", "journal"])
+        self.assertIsNone(self._stray_key_object(ino))
+        self.mount_b.mount_wait()
+        self.assertEqual(sorted(self.mount_b.ls("stale_dir")), ["keep"])
+        # the dirfrag stats still match its entries
+        self.assertEqual(self.mount_b.getfattr("stale_dir", "ceph.dir.entries"), "1")
+
+    def test_stale_remote_dentry_file(self):
+        """
+        That a stale remote dentry of a file in a stray with nlink 0 is
+        unlinked, and the stray is purged.
+
+        Tracker: https://tracker.ceph.com/issues/62663
+        """
+        self._test_stale_remote_dentry(is_dir=False)
+
+    def test_stale_remote_dentry_dir(self):
+        """
+        That a stale remote dentry of a directory in a stray with nlink 0
+        is unlinked, and the stray is purged.
+
+        Tracker: https://tracker.ceph.com/issues/62663
+        """
+        self._test_stale_remote_dentry(is_dir=True)

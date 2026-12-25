@@ -1353,11 +1353,13 @@ class FilesystemBase(MDSClusterBase):
 
         return self.rados(*args, **kwargs, pool=self.get_metadata_pool_name())
 
-    def radosmo(self, *args, stdout=BytesIO(), **kwargs):
+    def radosmo(self, *args, stdout=None, **kwargs):
         """
         Interact with the metadata pool via rados CLI. Get the stdout.
         """
 
+        if stdout is None:
+            stdout = BytesIO()
         return self.radosm(*args, **kwargs, stdout=stdout).stdout.getvalue()
 
     def get_metadata_object(self, object_type, object_id):

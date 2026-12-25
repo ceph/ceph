@@ -9,6 +9,7 @@ import os
 import time
 import traceback
 import stat
+import struct
 
 from io import BytesIO, StringIO
 from collections import namedtuple, defaultdict
@@ -768,6 +769,158 @@ class TestDataScan(CephFSTestCase):
         self.assertNotEqual(out_json, None)
         self.assertEqual(out_json["return_code"], 0)
         self.assertEqual(self.fs.wait_until_scrub_complete(tag=out_json["scrub_tag"]), True)
+
+    @staticmethod
+    def _patch_nlink(omap_val, ino, nlink=None):
+        """
+        Return (nlink, value) of a primary dentry omap value, with nlink
+        rewritten if given.  The value is: first (8 bytes), then either
+        'i', encoding header (6), alternate_name (u32 length + bytes) and
+        encoding header of the primary inode (6) as the MDS writes it, or
+        'I' as cephfs-data-scan writes it; then the encoding header of
+        inode_t (6) and inode_t: ino (8), rdev (4), ctime (8), mode (4),
+        uid (4), gid (4), nlink (4).
+        """
+        off = 9
+        if omap_val[8:9] == b'i':
+            off += 6
+            off += 4 + struct.unpack_from('<I', omap_val, off)[0]
+            off += 6
+        else:
+            assert omap_val[8:9] == b'I'
+        off += 6
+        assert struct.unpack_from('<Q', omap_val, off)[0] == ino
+        off += 8 + 4 + 8 + 4 + 4 + 4
+        old = struct.unpack_from('<i', omap_val, off)[0]
+        if nlink is None:
+            return old, omap_val
+        val = bytearray(omap_val)
+        struct.pack_into('<i', val, off, nlink)
+        return old, bytes(val)
+
+    def _stray_dirfrag_of(self, ino):
+        key = "{0:x}_head".format(ino)
+        for i in range(10):
+            oid = "{0:x}.00000000".format(0x600 + i)
+            try:
+                if key in self._dirfrag_keys(oid):
+                    return oid
+            except CommandFailedError:
+                pass
+        return None
+
+    def _test_rebuild_linkage_stale_remote(self, stray_nlink):
+        """
+        A remote dentry links to an inode whose primary dentry is in a stray
+        directory with nlink <= 0, as left by an MDS crash after an unlink
+        was journaled and before the dirfrag was committed.
+        """
+        # the injected dentries are not in the fragstat of their dirfrags
+        self.config_set('mds', 'mds_debug_scatterstat', False)
+
+        self.mount_a.run_shell(["mkdir", "testdir1"])
+        # create and keep the file open, so it stays in a stray with nlink 0
+        # once both names are unlinked
+        p = self.mount_a.open_background("testdir1/file1")
+        self.mount_a.run_shell(["ln", "testdir1/file1", "testdir1/link1"])
+        ino = self.mount_a.path_to_ino("testdir1/file1")
+        dirfrag_oid = "{0:x}.00000000".format(self.mount_a.path_to_ino("testdir1"))
+        stray_key = "{0:x}_head".format(ino)
+        self.fs.mds_asok(["flush", "journal"])
+        link1_val = self.fs.radosmo(["getomapval", dirfrag_oid, "link1_head", '-'])
+
+        # unlink both names while the file is open: the inode stays in a
+        # stray with nlink 0; save that stray dentry
+        self.mount_a.run_shell(["rm", "testdir1/file1", "testdir1/link1"])
+        self.fs.mds_asok(["flush", "journal"])
+        stray_oid = self._stray_dirfrag_of(ino)
+        self.assertIsNotNone(stray_oid)
+        stray_val = self.fs.radosmo(["getomapval", stray_oid, stray_key, '-'])
+        self.assertEqual(self._patch_nlink(stray_val, ino)[0], 0)
+        _, stray_val = self._patch_nlink(stray_val, ino, stray_nlink)
+
+        # stop while the file is still open, so the stray dirfrag on disk
+        # keeps the stray dentry as a crash leaves it
+        self.fs.fail()
+        self.mount_a.kill_background(p)
+        self.mount_a.umount_wait(force=True)
+        self.fs.table_tool([self.fs.name + ":0", "reset", "session"])
+
+        # the stale remote dentry, and the nlink to test
+        if stray_nlink != 0:
+            self.fs.radosm(["setomapval", stray_oid, stray_key], stdin=BytesIO(stray_val))
+        self.fs.radosm(["setomapval", dirfrag_oid, "link1_head"], stdin=BytesIO(link1_val))
+
+        self.fs.data_scan(["scan_links"])
+
+        # the stale remote dentry is gone, and the stray holds no link
+        self.assertNotIn("link1_head", self._dirfrag_keys(dirfrag_oid))
+        stray_val = self.fs.radosmo(["getomapval", stray_oid, stray_key, '-'])
+        self.assertEqual(self._patch_nlink(stray_val, ino)[0], 0)
+
+        # so the MDS purges it
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.wait_until_true(
+            lambda: self.fs.mds_asok(['perf', 'dump', 'mds_cache', 'num_strays'])['mds_cache']['num_strays'] == 0,
+            timeout=60)
+        self.fs.mds_asok(["flush", "journal"])
+        self.assertNotIn(stray_key, self._dirfrag_keys(stray_oid))
+
+    def test_rebuild_linkage_stale_remote(self):
+        """
+        The scan_links command removes a remote dentry of a stray inode with
+        nlink 0, and leaves the inode with nlink 0.
+
+        Tracker: https://tracker.ceph.com/issues/62663
+        """
+        self._test_rebuild_linkage_stale_remote(0)
+
+    def test_rebuild_linkage_stale_remote_negative_nlink(self):
+        """
+        As test_rebuild_linkage_stale_remote(), with nlink -1.
+        """
+        self._test_rebuild_linkage_stale_remote(-1)
+
+    def test_rebuild_linkage_dup_stray_copy(self):
+        """
+        An old copy of a primary dentry in a stray directory with nlink 0
+        does not make scan_links remove the remote dentries of the live
+        primary dentry.
+
+        Tracker: https://tracker.ceph.com/issues/62663
+        """
+        self.mount_a.run_shell(["mkdir", "testdir1"])
+        self.mount_a.run_shell(["touch", "testdir1/file1"])
+        self.mount_a.run_shell(["ln", "testdir1/file1", "testdir1/link1"])
+        ino = self.mount_a.path_to_ino("testdir1/file1")
+        dirfrag_oid = "{0:x}.00000000".format(self.mount_a.path_to_ino("testdir1"))
+        self.mount_a.umount_wait()
+        self.fs.mds_asok(["flush", "journal"])
+        self.fs.fail()
+
+        # a copy of the live primary dentry (same version) in a stray
+        # directory, with nlink 0
+        file1_val = self.fs.radosmo(["getomapval", dirfrag_oid, "file1_head", '-'])
+        self.assertEqual(self._patch_nlink(file1_val, ino)[0], 2)
+        _, stray_val = self._patch_nlink(file1_val, ino, 0)
+        stray_oid = "600.00000000"
+        stray_key = "{0:x}_head".format(ino)
+        self.fs.radosm(["setomapval", stray_oid, stray_key], stdin=BytesIO(stray_val))
+
+        self.fs.data_scan(["scan_links"])
+
+        # the stray copy is removed, the hard link is kept
+        self.assertNotIn(stray_key, self._dirfrag_keys(stray_oid))
+        self.assertIn("link1_head", self._dirfrag_keys(dirfrag_oid))
+        file1_val = self.fs.radosmo(["getomapval", dirfrag_oid, "file1_head", '-'])
+        self.assertEqual(self._patch_nlink(file1_val, ino)[0], 2)
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        self.assertEqual(self.mount_a.path_to_nlink("testdir1/file1"), 2)
+        self.assertEqual(self.mount_a.path_to_ino("testdir1/link1"), ino)
 
     def test_rebuild_inotable(self):
         """

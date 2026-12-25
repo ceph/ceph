@@ -2486,7 +2486,11 @@ void Server::reply_client_request(const MDRequestRef& mdr, const ref_t<MClientRe
     mds->send_message_client(reply, session);
   }
 
-  if (client_inst.name.is_mds() && reply->get_op() == CEPH_MDS_OP_RENAME) {
+  // the requesting mds holds a stray dentry until it gets a reply, see
+  // handle_client_reply()
+  if (client_inst.name.is_mds() &&
+      (reply->get_op() == CEPH_MDS_OP_RENAME ||
+       reply->get_op() == CEPH_MDS_OP_UNLINK)) {
     mds->send_message(reply, mdr->client_request->get_connection());
   }
 
@@ -2768,6 +2772,7 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
 
   switch (reply->get_op()) {
   case CEPH_MDS_OP_RENAME:
+  case CEPH_MDS_OP_UNLINK:
     break;
   default:
     dout(5) << " unknown client op " << reply->get_op() << dendl;
@@ -2776,16 +2781,24 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   // a stopping mds waits for each stray it migrates, see
   // MDCache::shutdown_export_strays(). -EAGAIN comes from
   // MDCache::request_forward(): the rename was not done, so migrate
-  // the stray again.
+  // the stray again.  The stray was not migrated while an unlink of
+  // its stale remote dentry was in flight, so migrate it now.
   inodeno_t again;
   bool retry = false;
-  if (reply->get_result() == -EAGAIN && mds->is_stopping()) {
-    auto req = dynamic_cast<StrayManager::StrayEvalRequest*>(it->second.get());
-    if (req) {
-      auto dnl = req->dentry->get_projected_linkage();
-      if (dnl->is_primary()) {
+  CInode *reeval = nullptr;
+  auto req = dynamic_cast<StrayManager::StrayEvalRequest*>(it->second.get());
+  if (req) {
+    auto dnl = req->dentry->get_projected_linkage();
+    if (dnl->is_primary()) {
+      if (mds->is_stopping() &&
+	  (reply->get_op() == CEPH_MDS_OP_UNLINK ||
+	   reply->get_result() == -EAGAIN)) {
 	again = dnl->get_inode()->ino();
 	retry = true;
+      } else if (reply->get_op() == CEPH_MDS_OP_UNLINK &&
+		 reply->get_result() == -EAGAIN) {
+	// the stale remote dentry was not unlinked, try again
+	reeval = dnl->get_inode();
       }
     }
   }
@@ -2795,6 +2808,8 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
 
   if (retry)
     mdcache->shutdown_export_stray_finish(again);
+  if (reeval)
+    mdcache->maybe_eval_stray(reeval, true);
 }
 
 void Server::handle_osd_map()
@@ -8224,7 +8239,7 @@ void Server::handle_client_link(const MDRequestRef& mdr)
     mdr->locking_state |= MutationImpl::ALL_LOCKED;
   }
 
-  if (targeti->get_projected_inode()->nlink == 0) {
+  if (targeti->get_projected_inode()->nlink <= 0) {
     dout(7) << "target has no link, failing..." << dendl;
     respond_to_request(mdr, -ENOENT);
     return;
@@ -8845,6 +8860,23 @@ void Server::handle_peer_link_prep_ack(const MDRequestRef& mdr, const cref_t<MMD
 
 // UNLINK
 
+/*
+ * A head remote dentry whose inode has nlink <= 0 and sits in a stray
+ * directory is a stale name: the inode was unlinked, but the dentry was
+ * left behind, e.g. on disk by an MDS crash after the unlink was journaled
+ * and before its dirfrag was committed (tracker 62663).
+ */
+static bool is_stale_remote(CDentry::linkage_t *dnl)
+{
+  if (!dnl->is_remote())
+    return false;
+  CInode *in = dnl->get_inode();
+  if (!in || in->get_projected_inode()->nlink > 0)
+    return false;
+  CDentry *pdn = in->get_projected_parent_dn();
+  return pdn && pdn->get_dir()->get_inode()->is_stray();
+}
+
 void Server::handle_client_unlink(const MDRequestRef& mdr)
 {
   const cref_t<MClientRequest> &req = mdr->client_request;
@@ -8870,8 +8902,23 @@ void Server::handle_client_unlink(const MDRequestRef& mdr)
   }
   dout(7) << "dn links to " << *in << dendl;
 
+  // Removing a stale name only drops the dentry, see _unlink_local().  An
+  // mds only unlinks stale names, see StrayManager::unlink_stale_remote().
+  // Our copy of a remote inode may be behind until we hold its linklock,
+  // so that is checked again once the locks are taken.
+  bool from_mds = mdr->reqid.name.is_mds();
+  if (from_mds && !dnl->is_remote()) {
+    dout(7) << "handle_client_unlink from mds, " << *dn
+	    << " is not a remote dentry" << dendl;
+    respond_to_request(mdr, -EINVAL);
+    return;
+  }
+  bool stale = from_mds || is_stale_remote(dnl);
+
   // rmdir vs is_dir 
-  if (in->is_dir()) {
+  if (stale) {
+    dout(7) << "handle_client_unlink on stale remote dentry " << *dn << dendl;
+  } else if (in->is_dir()) {
     if (rmdir) {
       // do empty directory checks
       if (_dir_is_nonempty_unlocked(mdr, in)) {
@@ -8916,7 +8963,7 @@ void Server::handle_client_unlink(const MDRequestRef& mdr)
 
     lov.add_xlock(&in->linklock);
     lov.add_xlock(&in->snaplock);
-    if (in->is_dir())
+    if (in->is_dir() && !stale)
       lov.add_rdlock(&in->filelock);   // to verify it's empty
 
     if (straydn) {
@@ -8931,7 +8978,19 @@ void Server::handle_client_unlink(const MDRequestRef& mdr)
     mdr->locking_state |= MutationImpl::ALL_LOCKED;
   }
 
-  if (in->is_dir() &&
+  // nlink is up to date and stable now that we hold the linklock xlock.
+  // The last link of the inode may have been dropped meanwhile, so a name
+  // can become stale; nlink never grows back from 0.
+  if (is_stale_remote(dnl)) {
+    stale = true;
+  } else if (stale) {
+    dout(7) << "handle_client_unlink " << *dn
+	    << " is not a stale remote dentry" << dendl;
+    respond_to_request(mdr, -EINVAL);
+    return;
+  }
+
+  if (!stale && in->is_dir() &&
       _dir_is_nonempty(mdr, in)) {
     respond_to_request(mdr, -ENOTEMPTY);
     return;
@@ -8940,7 +8999,7 @@ void Server::handle_client_unlink(const MDRequestRef& mdr)
   if (straydn)
     straydn->first = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
 
-  if (!mdr->more()->desti_srnode) {
+  if (!stale && !mdr->more()->desti_srnode) {
     if (in->is_projected_snaprealm_global()) {
       sr_t *new_srnode = in->prepare_new_srnode(0);
       in->record_snaprealm_parent_dentry(new_srnode, nullptr, dn, dnl->is_primary());
@@ -8965,7 +9024,7 @@ void Server::handle_client_unlink(const MDRequestRef& mdr)
   }
 
   // yay!
-  if (in->is_dir() && in->has_subtree_root_dirfrag()) {
+  if (!stale && in->is_dir() && in->has_subtree_root_dirfrag()) {
     // subtree root auths need to be witnesses
     set<mds_rank_t> witnesses;
     in->list_replicas(witnesses);
@@ -8991,7 +9050,7 @@ void Server::handle_client_unlink(const MDRequestRef& mdr)
     mds->locker->create_lock_cache(mdr, diri);
 
   // ok!
-  if (dnl->is_remote() && !dnl->get_inode()->is_auth()) 
+  if (dnl->is_remote() && !dnl->get_inode()->is_auth() && !stale)
     _link_remote(mdr, false, dn, dnl->get_inode());
   else
     _unlink_local(mdr, dn, straydn);
@@ -9017,13 +9076,15 @@ void Server::_unlink_local(const MDRequestRef& mdr, CDentry *dn, CDentry *strayd
 
   CDentry::linkage_t *dnl = dn->get_projected_linkage();
   CInode *in = dnl->get_inode();
+  // a stale name: the inode was already unlinked, drop the dentry only
+  bool stale = !straydn && is_stale_remote(dnl);
 
 
   // ok, let's do it.
   mdr->ls = mdlog->get_current_segment();
 
   // prepare log entry
-  EUpdate *le = new EUpdate(mdlog, "unlink_local");
+  EUpdate *le = new EUpdate(mdlog, stale ? "unlink_stale_remote" : "unlink_local");
   le->metablob.add_client_req(mdr->reqid, mdr->client_request->get_oldest_client_tid());
   if (!mdr->more()->witnessed.empty()) {
     dout(20) << " noting uncommitted_peers " << mdr->more()->witnessed << dendl;
@@ -9039,6 +9100,25 @@ void Server::_unlink_local(const MDRequestRef& mdr, CDentry *dn, CDentry *strayd
 
   // the unlinked dentry
   dn->pre_dirty();
+
+  if (stale) {
+    // The inode is not touched: its nlink is already <= 0.  Whether the
+    // fragstat of the dirfrag still counts the name is unknown: the unlink
+    // that left it behind usually took it out already.  Leave the counts as
+    // they are, as an extra count is the safe side (scrub repairs it), and
+    // update the mtime only.
+    dout(10) << " stale remote dentry of " << *in << dendl;
+    if (auto& desti_srnode = mdr->more()->desti_srnode) {
+      delete desti_srnode;
+      desti_srnode = NULL;
+    }
+    mdcache->predirty_journal_parents(mdr, &le->metablob, in, dn->get_dir(), PREDIRTY_DIR, 0);
+    mdcache->journal_cow_dentry(mdr.get(), &le->metablob, dn);
+    le->metablob.add_null_dentry(dn, true);
+    dn->push_projected_linkage();
+    journal_and_reply(mdr, 0, dn, le, new C_MDS_unlink_local_finish(this, mdr, dn, nullptr));
+    return;
+  }
 
   auto pi = in->project_inode(mdr);
   {

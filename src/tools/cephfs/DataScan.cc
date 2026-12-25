@@ -1271,12 +1271,17 @@ int DataScan::scan_links()
 
   map<dirfrag_t, set<string>> to_remove;
 
-  // Track inodes that are in stray directories with nlink == 0.
-  // Remote dentries pointing to these inodes are stale leftover
-  // hardlinks that were not cleaned up before an MDS crash; they
-  // must be removed so the MDS can start without hitting the
-  // _eval_stray_remote nlink >= 1 assertion.
+  // Inodes with a primary dentry in a stray directory and nlink <= 0.
+  // Remote dentries pointing to such an inode are stale leftover hard
+  // links that were not cleaned up before an MDS crash (tracker 62663);
+  // they are removed and do not count in the inode's nlink.
+  std::set<inodeno_t> stray_unlinked_inos;
+  // ... the ones with a single primary dentry: their remote dentries are
+  // removed in the CHECK_LINK step
   std::set<inodeno_t> stale_stray_inodes;
+  // ... the ones with duplicated primary dentries: whether their remote
+  // dentries are stale is known only once the duplicates are resolved
+  map<inodeno_t, map<dirfrag_t, set<string>>> dup_stray_remotes;
 
   enum {
     SCAN_INOS = 1,
@@ -1284,6 +1289,17 @@ int DataScan::scan_links()
   };
 
   for (int step = SCAN_INOS; step <= CHECK_LINK; step++) {
+    if (step == CHECK_LINK) {
+      for (auto ino : stray_unlinked_inos) {
+        if (dup_primaries.count(ino)) {
+          dup_stray_remotes[ino];
+        } else {
+          stale_stray_inodes.insert(ino);
+          remote_links.erase(ino);
+        }
+      }
+      stray_unlinked_inos.clear();
+    }
     const librados::NObjectIterator it_end = metadata_io.nobjects_end();
     for (auto it = metadata_io.nobjects_begin(); it != it_end; ++it) {
       const std::string oid = it->get_oid();
@@ -1353,11 +1369,8 @@ int DataScan::scan_links()
             inodeno_t ino = inode.inode->ino;
 
 	    if (step == SCAN_INOS) {
-	      // Record inodes that are in stray dirs with nlink <= 0.
-	      // Remote dentries pointing to these inodes are stale and
-	      // will be cleaned up during the CHECK_LINK step.
 	      if (MDS_INO_IS_STRAY(dir_ino) && inode.inode->nlink <= 0)
-		stale_stray_inodes.insert(ino);
+		stray_unlinked_inos.insert(ino);
 	      if (used_inos.contains(ino, 1)) {
 		dup_primaries.emplace(
                   std::piecewise_construct, std::forward_as_tuple(ino),
@@ -1489,11 +1502,17 @@ int DataScan::scan_links()
               } else if (stale_stray_inodes.count(ino)) {
                 derr << "Stale remote dentry 0x" << std::hex << dir_ino
                      << std::dec << "/" << dname << ", ino " << ino
-                     << " is in stray dir with nlink 0" << dendl;
+                     << " is in stray dir with nlink <= 0" << dendl;
                 std::string key;
                 dentry_key_t dn_key(CEPH_NOSNAP, dname.c_str());
                 dn_key.encode(key);
                 to_remove[dirfrag_t(dir_ino, frag_id)].insert(key);
+              } else if (auto d = dup_stray_remotes.find(ino);
+                         d != dup_stray_remotes.end()) {
+                std::string key;
+                dentry_key_t dn_key(CEPH_NOSNAP, dname.c_str());
+                dn_key.encode(key);
+                d->second[dirfrag_t(dir_ino, frag_id)].insert(key);
               }
             }
           } else {
@@ -1537,7 +1556,7 @@ int DataScan::scan_links()
 
   dout(10) << "processing " << dup_primaries.size() << " dup_primaries, "
            << remote_links.size() << " remote_links, "
-           << stale_stray_inodes.size() << " stale stray inodes (nlink 0)"
+           << stale_stray_inodes.size() << " stale stray inodes (nlink <= 0)"
            << dendl;
 
   for (auto& p : dup_primaries) {
@@ -1591,6 +1610,19 @@ int DataScan::scan_links()
       nlink = q->second;
     if (!MDS_INO_IS_STRAY(newest.dirino))
       nlink++;
+
+    // the remote dentries are stale only if the surviving primary dentry
+    // is in a stray directory with nlink <= 0
+    if (auto d = dup_stray_remotes.find(p.first);
+        d != dup_stray_remotes.end() &&
+        MDS_INO_IS_STRAY(newest.dirino) && newest.nlink <= 0) {
+      for (auto& [df, keys] : d->second) {
+        derr << "Remove " << keys.size() << " stale remote dentries of ino 0x"
+             << std::hex << p.first << std::dec << " from " << df << dendl;
+        to_remove[df].insert(keys.begin(), keys.end());
+      }
+      nlink = 0;
+    }
 
     if (nlink != newest.nlink) {
       derr << "Dup primaries - Bad nlink on " << p.first << " expected "
