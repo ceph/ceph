@@ -18,7 +18,7 @@ export interface Topic {
   opaqueData: string;
   policy: string | {};
   key: string;
-  subscribed_buckets: any[];
+  subscribed_buckets?: string[] | null;
 }
 
 export interface TopicRequest {

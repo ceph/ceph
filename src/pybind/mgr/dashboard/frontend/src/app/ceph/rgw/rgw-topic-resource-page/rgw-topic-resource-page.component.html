@@ -21,12 +21,21 @@
     }
     @case ('subscribed-buckets') {
       @if (hasTopic) {
-        <cd-table-key-value
-          [data]="[{ key: 'Subscribed buckets', value: (topic.subscribed_buckets | json) }]"
-          [autoReload]="false"
-          [showMultiLineText]="true"
-          [multilineTextKeys]="['Subscribed buckets']"
-        ></cd-table-key-value>
+        @if (subscribedBucketsUnavailable) {
+          <cd-alert-panel
+            type="error"
+            i18n
+          >
+            Subscribed buckets are unavailable.
+          </cd-alert-panel>
+        } @else {
+          <cd-table-key-value
+            [data]="[{ key: 'Subscribed buckets', value: (topic.subscribed_buckets | json) }]"
+            [autoReload]="false"
+            [showMultiLineText]="true"
+            [multilineTextKeys]="['Subscribed buckets']"
+          ></cd-table-key-value>
+        }
       }
     }
   }

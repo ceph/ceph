@@ -14,6 +14,7 @@ export class RgwTopicService extends ApiClient {
   baseURL = 'api/rgw/topic';
 
   private topicCache = new Map<string, Observable<Topic>>();
+  private subscribedBucketsCache = new Map<string, Observable<string[] | null>>();
 
   constructor(
     private http: HttpClient,
@@ -36,11 +37,26 @@ export class RgwTopicService extends ApiClient {
     return this.topicCache.get(key)!;
   }
 
+  /**
+   * Bucket subscriptions are loaded only for the subscribed-buckets view.
+   * ``topic get`` also reads the notification mapping, which edit and
+   * existence checks do not need.
+   */
+  getSubscribedBuckets(key: string): Observable<string[] | null> {
+    if (!this.subscribedBucketsCache.has(key)) {
+      const request$ = this.http
+        .get<string[] | null>(`${this.baseURL}/${encodeURIComponent(key)}/subscribed_buckets`)
+        .pipe(tap({ error: () => this.subscribedBucketsCache.delete(key) }), shareReplay(1));
+      this.subscribedBucketsCache.set(key, request$);
+    }
+    return this.subscribedBucketsCache.get(key)!;
+  }
+
   create(createParam: TopicRequest) {
     return this.rgwDaemonService.request((params: HttpParams) => {
       return this.http
         .post(`${this.baseURL}`, createParam, { params: params })
-        .pipe(tap(() => this.clearCache()));
+        .pipe(tap(() => this.invalidateCache()));
     });
   }
 
@@ -49,7 +65,7 @@ export class RgwTopicService extends ApiClient {
       .delete(`${this.baseURL}/${key}`, {
         observe: 'response'
       })
-      .pipe(tap(() => this.clearCache(key)));
+      .pipe(tap(() => this.invalidateCache(key)));
   }
 
   exists(key: string): Observable<boolean> {
@@ -66,14 +82,17 @@ export class RgwTopicService extends ApiClient {
   }
 
   /**
-   * Helper method to manually invalidate cache.
-   * If a key is provided, clears just that topic. Otherwise, clears all.
+   * Drop cached topic details. A notification edit can move a bucket between
+   * topics, and delete only identifies notifications by id, so callers that
+   * do not know the topic pass no key and every entry is dropped.
    */
-  private clearCache(key?: string): void {
+  invalidateCache(key?: string): void {
     if (key) {
       this.topicCache.delete(key);
+      this.subscribedBucketsCache.delete(key);
     } else {
       this.topicCache.clear();
+      this.subscribedBucketsCache.clear();
     }
   }
 }
