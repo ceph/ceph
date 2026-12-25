@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Browser-based (POST object) uploads to a bucket with object lock enabled
+          now honor the `x-amz-object-lock-mode`,
+          `x-amz-object-lock-retain-until-date` and `x-amz-object-lock-legal-hold`
+          form fields, which were previously ignored. Invalid values are rejected
+          with `400 InvalidArgument`. For buckets without object lock the fields
+          are still ignored.
