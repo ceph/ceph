@@ -239,6 +239,58 @@ def test_agent_shutdown(_is_alive):
         assert agent.event.is_set() == True
 
 
+def test_mgr_listener_close_listen_socket_shuts_down_before_close():
+    with with_cephadm_ctx([]) as ctx:
+        agent = _cephadm.CephadmAgent(ctx, FSID, AGENT_ID)
+        listener = agent.mgr_listener
+
+        sock = mock.MagicMock()
+        listener._listen_socket = sock
+        listener.shutdown()
+        assert sock.mock_calls == [
+            mock.call.shutdown(socket.SHUT_RDWR),
+            mock.call.close(),
+        ]
+        assert listener._listen_socket is None
+
+        # a failing shutdown() must not prevent close()
+        sock = mock.MagicMock()
+        sock.shutdown.side_effect = OSError('not connected')
+        listener._listen_socket = sock
+        listener.shutdown()
+        sock.close.assert_called_once()
+        assert listener._listen_socket is None
+
+
+def test_mgr_listener_shutdown_wakes_blocked_accept():
+    # the listener thread is blocked in accept() with the same 60s timeout
+    # as setup(); shutdown() must make it exit right away, well before the
+    # agent unit's TimeoutStopSec (30s), instead of when the timeout expires
+    with with_cephadm_ctx([]) as ctx:
+        agent = _cephadm.CephadmAgent(ctx, FSID, AGENT_ID)
+        listener = agent.mgr_listener
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(('127.0.0.1', 0))
+        sock.settimeout(60)
+        sock.listen(1)
+        listener._listen_socket = sock
+        # don't let a regression keep the test process alive
+        listener.daemon = True
+        listener.start()
+        try:
+            # give the thread time to block in accept()
+            listener.join(timeout=0.5)
+            assert listener.is_alive()
+
+            listener.shutdown()
+            listener.join(timeout=5)
+            assert not listener.is_alive()
+            assert listener.error is None
+        finally:
+            sock.close()
+
+
 def test_agent_unit_restarts_are_bounded():
     with with_cephadm_ctx([]) as ctx:
         agent = _cephadm.CephadmAgent(ctx, FSID, AGENT_ID)
@@ -860,6 +912,12 @@ def test_mgr_listener_run(_load_cert_chain, _load_verify_locations, _handle_json
                 agent.mgr_listener.stop = True
                 accepted = True
                 return self._conn, None
+
+            def shutdown(self, how):
+                return
+
+            def close(self):
+                return
 
             def load_cert_chain(*args, **kwargs):
                 return
