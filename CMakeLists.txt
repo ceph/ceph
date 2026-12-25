@@ -598,7 +598,7 @@ if(ALLOCATOR)
   elseif(NOT ALLOCATOR STREQUAL "libc")
     message(FATAL_ERROR "Unsupported allocator selected: ${ALLOCATOR}")
   endif()
-elseif(WITH_ASAN)
+elseif(WITH_ASAN OR WITH_TSAN)
   # Force libc: tcmalloc/jemalloc still export operator new/delete even when the
   # sanitizer shadows malloc, so sanitizer-allocated memory is freed via tcmalloc and SIGSEGVs.
   set(ALLOCATOR "libc")
