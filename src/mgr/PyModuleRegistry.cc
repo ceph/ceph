@@ -511,6 +511,59 @@ void PyModuleRegistry::handle_config_notify()
   }
 }
 
+void PyModuleRegistry::reload_ssl_contexts()
+{
+  std::vector<PyModuleRef> mods;
+  {
+    std::lock_guard l(lock);
+    if (pMainThreadState == nullptr) {
+      return;
+    }
+    for (const auto& [name, mod] : modules) {
+      if (mod && mod->pMyThreadState.ts != nullptr) {
+        mods.push_back(mod);
+      }
+    }
+  }
+
+  std::set<PyInterpreterState*> seen_interps;
+  for (const auto& mod : mods) {
+    if (mod->pMyThreadState.ts == nullptr) {
+      continue;
+    }
+    PyInterpreterState* interp = PyThreadState_GetInterpreter(mod->pMyThreadState.ts);
+    if (!seen_interps.insert(interp).second) {
+      continue;
+    }
+    Gil gil(mod->pMyThreadState, true);
+    PyObject* mod_name = PyUnicode_FromString("cherrypy_mgr");
+    if (!mod_name) {
+      PyErr_Clear();
+      continue;
+    }
+    PyObject* cp_mod = PyImport_GetModule(mod_name);
+    Py_DECREF(mod_name);
+    if (!cp_mod) {
+      PyErr_Clear();
+      continue;
+    }
+    PyObject* cls = PyObject_GetAttrString(cp_mod, "CherryPyMgr");
+    Py_DECREF(cp_mod);
+    if (!cls) {
+      PyErr_Clear();
+      continue;
+    }
+    PyObject* res = PyObject_CallMethod(cls, "reload_ssl_contexts", nullptr);
+    Py_DECREF(cls);
+    if (!res) {
+      derr << "Error reloading CherryPyMgr SSL contexts in "
+           << mod->get_name() << ": " << handle_pyerror(true) << dendl;
+    } else {
+      Py_DECREF(res);
+    }
+  }
+}
+
 void PyModuleRegistry::check_all_modules_started(Context *modules_start_complete) {
   active_modules->check_all_modules_started(modules_start_complete);
 }
