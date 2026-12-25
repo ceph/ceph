@@ -2174,7 +2174,12 @@ void Server::journal_and_reply(const MDRequestRef& mdr, CInode *in, CDentry *dn,
     // commit.  The requests and freezes that wait for those auth pins on
     // other MDSs cannot nudge our log: flush it rather than leave them
     // waiting for the next tick.
-    if (mdr->is_any_remote_auth_pin())
+    //
+    // Flush it too if this request refilled the session's preallocated inode
+    // numbers.  The new ones cannot be handed out until this event is safe.
+    // If the session runs out meanwhile, each create has to allocate from the
+    // inotable instead, and that rules out an early reply.
+    if (mdr->is_any_remote_auth_pin() || !mdr->prealloc_inos.empty())
       mdlog->flush();
   } else {
     mdlog->flush();
