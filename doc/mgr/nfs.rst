@@ -704,8 +704,8 @@ permissions will be applicable. By default all clients can access the export
 according to specified export permissions. See the `NFS-Ganesha Export Sample`_
 for permissible values.
 
-``<squash>`` defines the kind of user ID squashing to be performed. The default
-value is ``no_root_squash``. See the `NFS-Ganesha Export Sample`_ for
+``<squash>`` defines the kind of user id squashing to be performed. The default
+value is ``root_squash``. See the `NFS-Ganesha Export Sample`_ for
 permissible values.
 
 ``<sectype>`` specifies which authentication methods will be used when
@@ -795,8 +795,8 @@ permissions will be applicable. By default all clients can access the export
 according to specified export permissions. See the `NFS-Ganesha Export
 Sample`_ for permissible values.
 
-``<squash>`` defines the kind of user ID squashing to be performed. The
-default value is ``no_root_squash``. See the `NFS-Ganesha Export Sample`_ for
+``<squash>`` defines the kind of user id squashing to be performed. The
+default value is ``root_squash``. See the `NFS-Ganesha Export Sample`_ for
 permissible values.
 
 ``<sectype>`` specifies which authentication methods will be used when
