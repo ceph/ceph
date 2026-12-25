@@ -64,6 +64,7 @@
         @if (searchField) {
           <cds-table-toolbar-search
             [expandable]="false"
+            [size]="compactSearchField ? 'sm' : 'lg'"
             [(ngModel)]="search"
             [placeholder]="searchPlaceholder"
             [label]="searchLabel"

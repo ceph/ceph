@@ -320,6 +320,10 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
 
   @Output()
   setExpandedRow = new EventEmitter();
+  /**
+   * When true, render the toolbar search at size `sm` so it aligns with
+   * compact table-filter controls (e.g. NVMe gateway-group / log filters).
+   */
   @Input()
   compactSearchField? = false;
 

@@ -1,0 +1,36 @@
+<cd-table
+  [data]="data"
+  [columns]="columns"
+  columnMode="flex"
+  [autoReload]="-1"
+  [compactSearchField]="true"
+  [hasDetails]="true"
+  (fetchData)="refresh()"
+  (setExpandedRow)="setExpandedRow($event)"
+>
+  <!-- Placed in .table-filter so Carbon toolbar renders filters before search. -->
+  <div class="table-filter">
+    <cd-centralized-log-filters
+      [componentItems]="componentItems"
+      [serviceInstanceItems]="serviceInstanceItems"
+      [levelItems]="levelItems"
+      [serviceInstanceComboKey]="serviceInstanceComboKey"
+      (componentSelected)="onComponentSelected($event)"
+      (componentCleared)="onComponentCleared()"
+      (serviceInstanceSelected)="onServiceInstanceSelected($event)"
+      (serviceInstanceCleared)="onServiceInstanceCleared()"
+      (levelSelected)="onLevelSelected($event)"
+      (levelCleared)="onLevelCleared()"
+    >
+    </cd-centralized-log-filters>
+  </div>
+
+  @if (expandedRow) {
+    <div
+      *cdTableDetail
+      class="cds--type-code-01 centralized-log__message"
+    >
+      {{ expandedRow.message }}
+    </div>
+  }
+</cd-table>
