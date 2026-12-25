@@ -617,6 +617,11 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
     // advance past all subdirectory entries if we start after a
     // subdirectory
     start_after_omap_key = cls_rgw_after_delim(start_after_omap_key);
+  } else if (op.list_versions && op.start_obj.instance.empty() &&
+             !op.start_obj.name.empty()) {
+    // a key marker without a version marker starts after every version
+    // of that key, as S3 does
+    start_after_omap_key = cls_rgw_after_versions(op.start_obj.name);
   }
 
   for (int attempt = 0;
