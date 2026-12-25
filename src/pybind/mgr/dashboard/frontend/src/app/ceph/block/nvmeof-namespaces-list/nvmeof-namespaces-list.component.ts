@@ -22,6 +22,7 @@ import { GatewayGroupQueryHandlerService } from '../gateway-group-query-handler.
 import { BehaviorSubject, Observable, forkJoin, of, Subject } from 'rxjs';
 import { catchError, finalize, map, shareReplay, switchMap, takeUntil, tap } from 'rxjs/operators';
 import { CephServiceSpec } from '~/app/shared/models/service.interface';
+import { ImageSpec } from '~/app/shared/models/image-spec';
 
 @Component({
   selector: 'cd-nvmeof-namespaces-list',
@@ -37,6 +38,16 @@ export class NvmeofNamespacesListComponent implements OnInit, OnDestroy {
   deleteTpl: TemplateRef<any>;
   @ViewChild(TableComponent)
   table: TableComponent;
+  @ViewChild('poolNameTpl', { static: true })
+  poolNameTpl!: TemplateRef<any>;
+  @ViewChild('imageNameTpl', { static: true })
+  imageNameTpl!: TemplateRef<any>;
+
+  readonly imageViewUrl = '/block/rbd';
+  canReadImages = false;
+
+  readonly poolViewUrl = '/pool/view';
+  canReadPools = false;
   namespacesColumns: any;
   tableActions: CdTableAction[];
   selection = new CdTableSelection();
@@ -59,7 +70,18 @@ export class NvmeofNamespacesListComponent implements OnInit, OnDestroy {
     private nvmeofStateService: NvmeofStateService,
     public groupHandler: GatewayGroupQueryHandlerService
   ) {
-    this.permission = this.authStorageService.getPermissions().nvmeof;
+    const permissions = this.authStorageService.getPermissions();
+    this.permission = permissions.nvmeof;
+    this.canReadPools = !!permissions.pool?.read;
+    this.canReadImages = !!permissions.rbdImage?.read;
+  }
+
+  getImageUri(row: NvmeofSubsystemNamespace): string {
+    return new ImageSpec(
+      row.rbd_pool_name,
+      row.rados_namespace_name || '',
+      row.rbd_image_name
+    ).toStringEncoded();
   }
 
   ngOnInit() {
@@ -83,7 +105,8 @@ export class NvmeofNamespacesListComponent implements OnInit, OnDestroy {
       },
       {
         name: $localize`Pool`,
-        prop: 'rbd_pool_name'
+        prop: 'rbd_pool_name',
+        cellTemplate: this.poolNameTpl
       },
       {
         name: $localize`RADOS Namespace`,
@@ -92,7 +115,8 @@ export class NvmeofNamespacesListComponent implements OnInit, OnDestroy {
       },
       {
         name: $localize`Image`,
-        prop: 'rbd_image_name'
+        prop: 'rbd_image_name',
+        cellTemplate: this.imageNameTpl
       },
       {
         name: $localize`Subsystem`,

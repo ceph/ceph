@@ -58,7 +58,19 @@
   #hostNameTpl
   let-value="data.value"
 >
-  <span class="cds-ml-2">{{ value }}</span>
+  <span class="cds-ml-2">
+    @if (value && canReadHosts && mode === 'details') {
+      <a
+        cdsLink
+        [routerLink]="[hostViewUrl, value | encodeUri]"
+        (click)="$event.stopPropagation()"
+      >
+        {{ value }}
+      </a>
+    } @else {
+      {{ value || '-' }}
+    }
+  </span>
 </ng-template>
 
 <ng-template

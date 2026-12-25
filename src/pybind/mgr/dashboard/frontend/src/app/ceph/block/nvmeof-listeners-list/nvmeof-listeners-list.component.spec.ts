@@ -67,4 +67,61 @@ describe('NvmeofListenersListComponent', () => {
     tick();
     expect(component.listeners).toEqual(mockListeners);
   }));
+  it('should use the host name template for the host column', () => {
+    const hostColumn = component.listenerColumns.find((column) => column.prop === 'host_name');
+
+    expect(component.hostNameTpl).toBeDefined();
+    expect(hostColumn?.cellTemplate).toBe(component.hostNameTpl);
+  });
+
+  it('should display a host link when the user has read permission', () => {
+    component.canReadHosts = true;
+
+    const view = component.hostNameTpl.createEmbeddedView({
+      data: { value: 'ceph-node-02' }
+    });
+    view.detectChanges();
+
+    const link = view.rootNodes.find((node) => node.nodeName === 'A') as HTMLAnchorElement;
+
+    expect(link).toBeDefined();
+    expect(link.textContent.trim()).toBe('ceph-node-02');
+    expect(link.getAttribute('href')).toBe('/hosts/ceph-node-02');
+
+    view.destroy();
+  });
+
+  it('should display plain text without host read permission', () => {
+    component.canReadHosts = false;
+
+    const view = component.hostNameTpl.createEmbeddedView({
+      data: { value: 'ceph-node-02' }
+    });
+    view.detectChanges();
+
+    const link = view.rootNodes.find((node) => node.nodeName === 'A');
+    const span = view.rootNodes.find((node) => node.nodeName === 'SPAN');
+
+    expect(link).toBeUndefined();
+    expect(span.textContent.trim()).toBe('ceph-node-02');
+
+    view.destroy();
+  });
+
+  it('should display a placeholder when the host name is missing', () => {
+    component.canReadHosts = true;
+
+    const view = component.hostNameTpl.createEmbeddedView({
+      data: { value: '' }
+    });
+    view.detectChanges();
+
+    const link = view.rootNodes.find((node) => node.nodeName === 'A');
+    const span = view.rootNodes.find((node) => node.nodeName === 'SPAN');
+
+    expect(link).toBeUndefined();
+    expect(span.textContent.trim()).toBe('-');
+
+    view.destroy();
+  });
 });
