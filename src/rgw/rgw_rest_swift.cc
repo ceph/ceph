@@ -3192,6 +3192,12 @@ int RGWHandler_REST_SWIFT::init(rgw::sal::Driver* driver, req_state* s,
   }
 
   if (s->op == OP_COPY) {
+    /* only an object can be copied: init_from_header() leaves s->object
+     * unset when the URL names an account or a container */
+    if (rgw::sal::Object::empty(s->object.get())) {
+      return -ERR_BAD_URL;
+    }
+
     std::string req_dest = s->info.env->get("HTTP_DESTINATION", "");
     if (req_dest.empty())
       return -ERR_BAD_URL;
