@@ -516,6 +516,31 @@ TEST_P(LibRadosWatchNotify, WatchNotify2Timeout) {
 
 }
 
+TEST_P(LibRadosWatchNotify, WatchNotify2SubSecondTimeout) {
+  // a timeout below 1 s must not become the 30 s default
+  notify_io = ioctx;
+  notify_oid = "foo";
+  notify_sleep = 3; // 3s
+  notify_cookies.clear();
+  char buf[128];
+  memset(buf, 0xcc, sizeof(buf));
+  ASSERT_EQ(0, rados_write(ioctx, notify_oid, buf, sizeof(buf), 0));
+  uint64_t handle;
+  ASSERT_EQ(0,
+      rados_watch2(ioctx, notify_oid, &handle,
+		   watch_notify2_test_cb,
+		   watch_notify2_test_errcb, this));
+  char *reply_buf = 0;
+  size_t reply_buf_len;
+  ASSERT_EQ(-ETIMEDOUT, rados_notify2(ioctx, notify_oid,
+				      "notify", 6, 500, // 0.5s
+				      &reply_buf, &reply_buf_len));
+  rados_buffer_free(reply_buf);
+  notify_sleep = 0;
+  rados_unwatch2(ioctx, handle);
+  rados_watch_flush(cluster);
+}
+
 TEST_P(LibRadosWatchNotify, Watch3Timeout) {
   notify_io = ioctx;
   notify_oid = "foo";

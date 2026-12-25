@@ -1850,7 +1850,7 @@ int librados::IoCtxImpl::notify(const object_t& oid, bufferlist& bl,
                        preply_buf, preply_buf_len));
   uint32_t timeout = notify_timeout;
   if (timeout_ms)
-    timeout = timeout_ms / 1000;
+    timeout = (timeout_ms + 999) / 1000;
 
   // Construct RADOS op
   ::ObjectOperation rd;
@@ -1912,7 +1912,7 @@ int librados::IoCtxImpl::aio_notify(const object_t& oid, AioCompletionImpl *c,
 
   uint32_t timeout = notify_timeout;
   if (timeout_ms)
-    timeout = timeout_ms / 1000;
+    timeout = (timeout_ms + 999) / 1000;
 
   // Construct RADOS op
   ::ObjectOperation rd;
