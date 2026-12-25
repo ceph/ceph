@@ -829,6 +829,9 @@ protected:
 public:
   using RGWHandler_REST_S3::RGWHandler_REST_S3;
   ~RGWHandler_REST_Obj_S3() override = default;
+
+  int error_handler(int err_no, std::string* error_content,
+                    optional_yield y) override;
 };
 
 class RGWRESTMgr_S3Control;
