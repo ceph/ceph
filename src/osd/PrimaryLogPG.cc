@@ -910,7 +910,7 @@ bool PrimaryLogPG::check_laggy(OpRequestRef& op)
   if (state_test(PG_STATE_WAIT)) {
     dout(10) << __func__ << " PG is WAIT state" << dendl;
   } else if (!state_test(PG_STATE_LAGGY)) {
-    auto mnow = osd->get_mnow();
+    const auto mnow = osd->get_mnow();
     auto ru = recovery_state.get_readable_until();
     if (mnow <= ru) {
       // not laggy
@@ -928,10 +928,22 @@ bool PrimaryLogPG::check_laggy(OpRequestRef& op)
     // go to laggy state
     state_set(PG_STATE_LAGGY);
     const auto& acting_osds = recovery_state.get_acting();
-    auto msg = fmt::format("PG {} marked LAGGY; acting [{}]",
-                           get_pgid(), fmt::join(acting_osds, ","));
-    dout(0) << __func__ << " " << msg << dendl;
-    osd->clog->warn() << msg;
+    dout(5) << fmt::format("{}: PG {} marked LAGGY; acting [{}]", __func__,
+                           get_pgid(), fmt::join(acting_osds, ","))
+            << dendl;
+
+    // the cluster log is only notified if the PG stays laggy
+    laggy_since = mnow;
+    laggy_reported = false;
+    const double complaint_time =
+        cct->_conf.get_val<double>("osd_pg_laggy_complaint_time");
+    if (complaint_time <= 0) {
+      maybe_warn_laggy(mnow);
+    } else {
+      // check again once the PG is due to be reported
+      queue_check_readable(
+          get_last_peering_reset(), ceph::make_timespan(complaint_time));
+    }
 
     publish_stats_to_osd();
   }
@@ -952,6 +964,24 @@ bool PrimaryLogPG::check_laggy_requeue(OpRequestRef& op)
   waiting_for_readable.push_front(op);
   op->mark_delayed("waiting for readable");
   return false;
+}
+
+void PrimaryLogPG::maybe_warn_laggy(ceph::signedspan mnow)
+{
+  if (laggy_reported) {
+    return;
+  }
+  const auto laggy_for =
+      std::chrono::duration<double>(mnow - laggy_since).count();
+  dout(20) << fmt::format("{}: laggy for {:.1f}s", __func__, laggy_for)
+           << dendl;
+  if (laggy_for < cct->_conf.get_val<double>("osd_pg_laggy_complaint_time")) {
+    return;
+  }
+  laggy_reported = true;
+  osd->clog->warn() << fmt::format(
+      "PG {} still marked LAGGY after {:.1f}s; acting [{}]", get_pgid(),
+      laggy_for, fmt::join(recovery_state.get_acting(), ","));
 }
 
 void PrimaryLogPG::recheck_readable()
@@ -991,6 +1021,9 @@ void PrimaryLogPG::recheck_readable()
       state_clear(PG_STATE_LAGGY);
       pub = true;
     }
+  }
+  if (is_laggy()) {
+    maybe_warn_laggy(mnow);
   }
   if (pub) {
     publish_stats_to_osd();
