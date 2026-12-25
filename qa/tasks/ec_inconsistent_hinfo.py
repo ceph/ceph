@@ -36,7 +36,8 @@ def wait_for_deep_scrub_complete(manager, pgid, check_time_now, inconsistent):
     assert False, 'not scrubbed'
 
 
-def wait_for_backfilling_complete(manager, pgid, from_osd, to_osd):
+def wait_for_backfilling_complete(manager, pgid, from_osd, to_osd,
+                                  allow_remapped=False):
     log.debug("waiting for pg %s backfill from osd.%s to osd.%s complete" %
               (pgid, from_osd, to_osd))
     for i in range(300):
@@ -57,8 +58,13 @@ def wait_for_backfilling_complete(manager, pgid, from_osd, to_osd):
         if to_osd not in pg['up']:
             log.debug('backfill not started yet')
             continue
+        if 'remapped' in status and not allow_remapped:
+            log.debug('still remapped')
+            continue
         log.debug('backfilled!')
-        break
+        return
+
+    assert False, 'backfill not complete'
 
 def task(ctx, config):
     """
@@ -200,7 +206,9 @@ def task(ctx, config):
     manager.mark_out_osd(source)
 
     # wait for everything to peer, backfill and detect unfound object
-    wait_for_backfilling_complete(manager, pgid, source, target)
+    # the pg stays remapped in backfill_unfound
+    wait_for_backfilling_complete(manager, pgid, source, target,
+                                  allow_remapped=True)
 
     # verify that there is unfound object
     manager.flush_pg_stats([0, 1, 2, 3])
