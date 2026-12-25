@@ -701,9 +701,13 @@ class MetricCollectionThread(threading.Thread):
         self.mod.log.info('starting metric collection thread')
         while self.active:
             self.mod.log.debug('collecting cache in thread')
-            if self.mod.have_mon_connection():
-                start_time = time.time()
+            start_time = time.monotonic()
+            with self.mod.collect_lock:
+                # Retries must not give an old cache another scrape interval.
+                if self.mod.refresh_started is None:
+                    self.mod.refresh_started = start_time
 
+            if self.mod.have_mon_connection():
                 try:
                     data = self.mod.collect()
                 except Exception:
@@ -712,7 +716,7 @@ class MetricCollectionThread(threading.Thread):
                     self.event.wait(self.mod.scrape_interval)
                     continue
 
-                duration = time.time() - start_time
+                duration = time.monotonic() - start_time
                 self.mod.log.debug('collecting cache in thread done')
 
                 sleep_time = self.mod.scrape_interval - duration
@@ -732,6 +736,7 @@ class MetricCollectionThread(threading.Thread):
                 with self.mod.collect_lock:
                     self.mod.collect_cache = data
                     self.mod.collect_time = duration
+                    self.mod.refresh_started = None
 
                 self.event.wait(sleep_time)
             else:
@@ -845,6 +850,7 @@ class Module(MgrModule, OrchestratorClientMixin):
         self.config_change_event = threading.Event()
         self.collect_lock = threading.Lock()
         self.collect_time = 0.0
+        self.refresh_started: Optional[float] = None
         self.scrape_interval: float = 15.0
         self.cache = True
         self.stale_cache_strategy: str = self.STALE_CACHE_FAIL
@@ -2567,6 +2573,30 @@ class Module(MgrModule, OrchestratorClientMixin):
 
         return self.get_cherrypy_config(), ssl_info, 'https'
 
+    def _get_metrics(self) -> str:
+        if not self.cache:
+            self.log.debug('Cache disabled, collecting and returning without cache')
+            return self.collect()
+
+        if not self.collect_cache:
+            raise cherrypy.HTTPError(503, 'No cached data available yet')
+
+        pending = time.monotonic() - self.refresh_started if self.refresh_started is not None else 0
+        if pending >= self.scrape_interval:
+            reason = f'Cache refresh has been pending for {pending:.2f} seconds'
+        elif self.collect_time >= self.scrape_interval:
+            reason = f'Gathering data took {self.collect_time:.2f} seconds'
+        else:
+            return self.collect_cache
+
+        if self.stale_cache_strategy == self.STALE_CACHE_RETURN:
+            self.log.warning('%s, returning metrics from stale cache.', reason)
+            return self.collect_cache
+
+        msg = f'{reason}, returning "service unavailable".'
+        self.log.error(msg)
+        raise cherrypy.HTTPError(503, msg)
+
     def serve(self) -> None:
 
         class Root(object):
@@ -2588,54 +2618,11 @@ class Module(MgrModule, OrchestratorClientMixin):
 </html>'''
 
             @cherrypy.expose
-            def metrics(self) -> Optional[str]:
-                # Lock the function execution
+            def metrics(self) -> str:
                 assert isinstance(_global_instance, Module)
+                cherrypy.response.headers['Content-Type'] = 'text/plain; charset=utf-8'
                 with _global_instance.collect_lock:
-                    cherrypy.response.headers['Content-Type'] = 'text/plain; charset=utf-8'
-                    return self._metrics(_global_instance)
-
-            @staticmethod
-            def _metrics(instance: 'Module') -> Optional[str]:
-                if not instance.cache:
-                    instance.log.debug('Cache disabled, collecting and returning without cache')
-                    return instance.collect()
-
-                # Return cached data if available
-                if not instance.collect_cache:
-                    raise cherrypy.HTTPError(503, 'No cached data available yet')
-
-                def respond() -> Optional[str]:
-                    assert isinstance(instance, Module)
-                    return instance.collect_cache
-
-                if instance.collect_time < instance.scrape_interval:
-                    # Respond if cache isn't stale
-                    return respond()
-
-                if instance.stale_cache_strategy == instance.STALE_CACHE_RETURN:
-                    # Respond even if cache is stale
-                    instance.log.info(
-                        'Gathering data took {:.2f} seconds, metrics are stale for {:.2f} seconds, '
-                        'returning metrics from stale cache.'.format(
-                            instance.collect_time,
-                            instance.collect_time - instance.scrape_interval
-                        )
-                    )
-                    return respond()
-
-                if instance.stale_cache_strategy == instance.STALE_CACHE_FAIL:
-                    # Fail if cache is stale
-                    msg = (
-                        'Gathering data took {:.2f} seconds, metrics are stale for {:.2f} seconds, '
-                        'returning "service unavailable".'.format(
-                            instance.collect_time,
-                            instance.collect_time - instance.scrape_interval,
-                        )
-                    )
-                    instance.log.error(msg)
-                    raise cherrypy.HTTPError(503, msg)
-                return None
+                    return _global_instance._get_metrics()
 
         # Make the cache timeout for collecting configurable
         self.scrape_interval = cast(float, self.get_localized_module_option('scrape_interval'))
