@@ -463,6 +463,15 @@ def test_assume_role_chaining_disallowed():
             RoleSessionName=get_parameter_name())
     assert (403, 'AccessDenied') == _get_status_and_error_code(e.response)
 
+@pytest.mark.test_of_sts
+def test_assume_role_malformed_role_arn():
+    sts_client = get_sts_client()
+
+    e = assert_raises(ClientError, sts_client.assume_role,
+            RoleArn='not-a-valid-arn-padded-to-20',
+            RoleSessionName=get_parameter_name())
+    assert (400, 'ValidationError') == _get_status_and_error_code(e.response)
+
 @pytest.mark.webidentity_test
 @pytest.mark.token_claims_trust_policy_test
 @pytest.mark.fails_on_dbstore

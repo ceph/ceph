@@ -166,17 +166,64 @@ rgw_http_errors rgw_http_swift_errors({
 });
 
 rgw_http_errors rgw_http_sts_errors({
+    { 0, {200, "" }},
+    { EINVAL, {400, "ValidationError" }},
+    { ERR_INVALID_REQUEST, {400, "InvalidRequest" }},
+    { ERR_MALFORMED_DOC, {400, "MalformedPolicyDocument" }},
     { ERR_PACKED_POLICY_TOO_LARGE, {400, "PackedPolicyTooLarge" }},
     { ERR_INVALID_IDENTITY_TOKEN, {400, "InvalidIdentityToken" }},
+    { ERR_EXPIRED_TOKEN, {400, "ExpiredTokenException" }},
+    { ERR_INVALID_SECRET_KEY, {400, "InvalidClientTokenId" }},
+    { EACCES, {403, "AccessDenied" }},
+    { EPERM, {403, "AccessDenied" }},
+    { ENOENT, {403, "AccessDenied" }},
+    { ERR_NO_ROLE_FOUND, {403, "AccessDenied" }},
+    { ERR_NO_SUCH_ENTITY, {403, "AccessDenied" }},
+    { ERR_AUTHORIZATION, {403, "AccessDenied" }},
+    { ERR_SIGNATURE_NO_MATCH, {403, "SignatureDoesNotMatch" }},
+    { ERR_INVALID_ACCESS_KEY, {403, "InvalidClientTokenId" }},
+    { ERR_USER_SUSPENDED, {403, "AccessDenied" }},
+    { ERR_REQUEST_TIME_SKEWED, {403, "RequestTimeTooSkewed" }},
+    { ERR_MFA_REQUIRED, {403, "AccessDenied" }},
+    { ERR_METHOD_NOT_ALLOWED, {405, "MethodNotAllowed" }},
+    { ETIMEDOUT, {408, "RequestTimeout" }},
+    { ERR_INTERNAL_ERROR, {500, "InternalFailure" }},
+    { ERR_NOT_IMPLEMENTED, {501, "NotImplemented" }},
+    { ERR_SERVICE_UNAVAILABLE, {503, "ServiceUnavailable" }},
+    { EBUSY, {503, "ServiceUnavailable" }},
+    { ERR_RATE_LIMITED, {503, "Throttling" }},
 });
 
 rgw_http_errors rgw_http_iam_errors({
+    { 0, {200, "" }},
     { EINVAL, {400, "InvalidInput" }},
-    { ENOENT, {404, "NoSuchEntity"}},
-    { ERR_ROLE_EXISTS, {409, "EntityAlreadyExists"}},
-    { ERR_DELETE_CONFLICT, {409, "DeleteConflict"}},
-    { EEXIST, {409, "EntityAlreadyExists"}},
+    { ERR_INVALID_REQUEST, {400, "InvalidInput" }},
+    { ERR_MALFORMED_DOC, {400, "MalformedPolicyDocument" }},
+    { ERR_EXPIRED_TOKEN, {400, "ExpiredToken" }},
+    { ERR_INVALID_SECRET_KEY, {400, "InvalidClientTokenId" }},
+    { EACCES, {403, "AccessDenied" }},
+    { EPERM, {403, "AccessDenied" }},
+    { ERR_AUTHORIZATION, {403, "AccessDenied" }},
+    { ERR_SIGNATURE_NO_MATCH, {403, "SignatureDoesNotMatch" }},
+    { ERR_INVALID_ACCESS_KEY, {403, "InvalidClientTokenId" }},
+    { ERR_USER_SUSPENDED, {403, "AccessDenied" }},
+    { ERR_REQUEST_TIME_SKEWED, {403, "RequestTimeTooSkewed" }},
+    { ERR_MFA_REQUIRED, {403, "AccessDenied" }},
+    { ENOENT, {404, "NoSuchEntity" }},
+    { ERR_NO_ROLE_FOUND, {404, "NoSuchEntity" }},
+    { ERR_NO_SUCH_ENTITY, {404, "NoSuchEntity" }},
+    { ERR_METHOD_NOT_ALLOWED, {405, "MethodNotAllowed" }},
+    { ETIMEDOUT, {408, "RequestTimeout" }},
+    { ERR_ROLE_EXISTS, {409, "EntityAlreadyExists" }},
+    { EEXIST, {409, "EntityAlreadyExists" }},
+    { ERR_DELETE_CONFLICT, {409, "DeleteConflict" }},
+    { ERR_LIMIT_EXCEEDED, {409, "LimitExceeded" }},
+    { ERR_CONCURRENT_MODIFICATION, {409, "ConcurrentModification" }},
     { ERR_INTERNAL_ERROR, {500, "ServiceFailure" }},
+    { ERR_NOT_IMPLEMENTED, {501, "NotImplemented" }},
+    { ERR_SERVICE_UNAVAILABLE, {503, "ServiceUnavailable" }},
+    { EBUSY, {503, "ServiceUnavailable" }},
+    { ERR_RATE_LIMITED, {503, "Throttling" }},
 });
 
 using namespace std;
@@ -349,20 +396,36 @@ void set_req_state_err(struct rgw_err& err,	/* out */
   }
 
   if (prot_flags & RGW_REST_STS) {
-    if (search_err(rgw_http_sts_errors, err_no, err.http_ret, err.err_code))
-      return;
+    if (!search_err(rgw_http_sts_errors, err_no, err.http_ret, err.err_code)) {
+      if (g_ceph_context) {
+        dout(0) << "WARNING: set_req_state_err (STS) unmapped err_no=" << err_no
+                << " resorting to 500 InternalFailure" << dendl;
+      }
+      err.http_ret = 500;
+      err.err_code = "InternalFailure";
+    }
+    return;
   }
 
   if (prot_flags & RGW_REST_IAM) {
-    if (search_err(rgw_http_iam_errors, err_no, err.http_ret, err.err_code))
-      return;
+    if (!search_err(rgw_http_iam_errors, err_no, err.http_ret, err.err_code)) {
+      if (g_ceph_context) {
+        dout(0) << "WARNING: set_req_state_err (IAM) unmapped err_no=" << err_no
+                << " resorting to 500 ServiceFailure" << dendl;
+      }
+      err.http_ret = 500;
+      err.err_code = "ServiceFailure";
+    }
+    return;
   }
 
   //Default to searching in s3 errors
   if (search_err(rgw_http_s3_errors, err_no, err.http_ret, err.err_code))
       return;
-  dout(0) << "WARNING: set_req_state_err err_no=" << err_no
-	<< " resorting to 500" << dendl;
+  if (g_ceph_context) {
+    dout(0) << "WARNING: set_req_state_err err_no=" << err_no
+            << " resorting to 500" << dendl;
+  }
 
   err.http_ret = 500;
   err.err_code = "UnknownError";
