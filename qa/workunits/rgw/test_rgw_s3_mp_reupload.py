@@ -24,33 +24,31 @@ versioned_bucket = False
 if len(sys.argv) >= 4:
     versioned_bucket = int(sys.argv[3]) > 0
 
-rgw_host = os.environ['RGW_HOST']
 access_key = os.environ['RGW_ACCESS_KEY']
 secret_key = os.environ['RGW_SECRET_KEY']
 
-try:
-    endpoint='http://%s:%d' % (rgw_host, 80)
-    client = boto3.client('s3',
-                          endpoint_url=endpoint,
-                          aws_access_key_id=access_key,
-                          aws_secret_access_key=secret_key)
-    res = client.create_bucket(Bucket=bucket_name)
-except botocore.exceptions.EndpointConnectionError:
+# Prefer AWS_ENDPOINT_URL, then RGW_HOST / url_file / localhost via common.py
+sys.path.insert(0, os.path.dirname(__file__))
+from common import rgw_endpoints  # noqa: E402
+
+client = None
+endpoint = None
+last_err = None
+for endpoint in rgw_endpoints():
     try:
-        endpoint='https://%s:%d' % (rgw_host, 443)
-        client = boto3.client('s3',
-                              endpoint_url=endpoint,
-                              verify=False,
-                              aws_access_key_id=access_key,
-                              aws_secret_access_key=secret_key)
+        kwargs = dict(endpoint_url=endpoint,
+                      aws_access_key_id=access_key,
+                      aws_secret_access_key=secret_key)
+        if endpoint.startswith('https://'):
+            kwargs['verify'] = False
+        client = boto3.client('s3', **kwargs)
         res = client.create_bucket(Bucket=bucket_name)
-    except botocore.exceptions.EndpointConnectionError:
-        endpoint='http://%s:%d' % (rgw_host, 8000)
-        client = boto3.client('s3',
-                              endpoint_url=endpoint,
-                              aws_access_key_id=access_key,
-                              aws_secret_access_key=secret_key)
-        res = client.create_bucket(Bucket=bucket_name)
+        break
+    except botocore.exceptions.EndpointConnectionError as e:
+        last_err = e
+        client = None
+else:
+    raise last_err
 
 print("endpoint is %s" % endpoint)
 

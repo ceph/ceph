@@ -15,10 +15,13 @@ suitedir=${CEPH_ROOT:-$mydir/../../..}/src/test/rgw/radosgw-admin
 export RGW_ADMIN=${RGW_ADMIN:-radosgw-admin}
 export CEPH_CONF=${CEPH_CONF:-/etc/ceph/ceph.conf}
 
-# the rgw task stores the radosgw endpoint in ${TESTDIR}/url_file
-if [ -z "$RGW_ENDPOINT" ] && [ -f "${TESTDIR}/url_file" ]; then
-  RGW_ENDPOINT=$(cat "${TESTDIR}/url_file")
-  export RGW_ENDPOINT
+# AWS_ENDPOINT_URL -> RGW_HOST -> ${TESTDIR}/url_file (see rgw_endpoint.sh / README.md)
+# shellcheck source=rgw_endpoint.sh
+. "${mydir}/rgw_endpoint.sh"
+if [ -z "${RGW_ENDPOINT:-}" ]; then
+  if RGW_ENDPOINT=$(rgw_resolve_endpoint); then
+    export RGW_ENDPOINT
+  fi
 fi
 
 # the bucket suite creates its test bucket with the aws CLI, which the
