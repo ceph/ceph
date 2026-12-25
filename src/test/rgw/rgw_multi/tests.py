@@ -7019,6 +7019,254 @@ def test_copy_obj_perm_check_between_zonegroups(zonegroup):
             assert e.response['Error']['Code'] == 'AccessDenied'
 
 
+def test_object_lock_null_version_metadata_sync():
+    """Metadata sync must fetch the null version, even with a newer sibling."""
+    from datetime import timedelta, timezone
+
+    def retain_until(seconds):
+        return datetime.now(timezone.utc) + timedelta(seconds=seconds)
+
+    def delete_denied(zone, bucket, bypass=False):
+        try:
+            zone.s3_client.delete_object(
+                Bucket=bucket, Key="legacy", VersionId="null",
+                BypassGovernanceRetention=bypass)
+        except ClientError as error:
+            eq(error.response["Error"]["Code"], "AccessDenied")
+        else:
+            raise AssertionError("protected null version was deleted")
+
+    zonegroup = realm.master_zonegroup()
+    conns = ZonegroupConns(zonegroup)
+    zones = [z for z in conns.rw_zones if z.zone.has_buckets()]
+    if len(zones) < 2:
+        raise SkipTest('requires two writable zones')
+
+    def read_version(zone, bucket, version):
+        response = zone.s3_client.get_object(
+            Bucket=bucket, Key='legacy', VersionId=version)
+        try:
+            data = response['Body'].read()
+        finally:
+            response['Body'].close()
+        return data, response['LastModified'], response['ETag']
+
+    def metadata(zone, bucket, version):
+        args = dict(Bucket=bucket, Key='legacy', VersionId=version)
+        head = zone.s3_client.head_object(**args)
+        return (head.get('ObjectLockMode'), head.get('ObjectLockRetainUntilDate'),
+                head.get('ObjectLockLegalHoldStatus'),
+                zone.s3_client.get_object_tagging(**args)['TagSet'],
+                zone.s3_client.get_object_acl(**args)['Grants'])
+
+    def listing(zone, bucket):
+        response = zone.s3_client.list_object_versions(Bucket=bucket)
+        return [(v['VersionId'], v['IsLatest']) for v in response.get('Versions', [])]
+
+    for origin in zones:
+        peer = next(z for z in zones if z != origin)
+        for noncurrent in (False, True):
+            bucket = gen_bucket_name()
+            conns.master_zone.s3_client.create_bucket(Bucket=bucket)
+            zonegroup_meta_checkpoint(zonegroup)
+            origin.s3_client.put_object(Bucket=bucket, Key='legacy', Body=b'older null data')
+            for zone in zones:
+                if zone != origin:
+                    zone_bucket_checkpoint(zone.zone, origin.zone, bucket)
+
+            conns.master_zone.s3_client.put_bucket_versioning(
+                Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'})
+            conns.master_zone.s3_client.put_object_lock_configuration(
+                Bucket=bucket, ObjectLockConfiguration={'ObjectLockEnabled': 'Enabled'})
+            zonegroup_meta_checkpoint(zonegroup)
+
+            sibling = None
+            if noncurrent:
+                sibling = origin.s3_client.put_object(
+                    Bucket=bucket, Key='legacy', Body=b'newer named data')['VersionId']
+                for zone in zones:
+                    if zone != origin:
+                        zone_bucket_checkpoint(zone.zone, origin.zone, bucket)
+
+            expected_data = read_version(origin, bucket, 'null')
+            expected_listing = listing(origin, bucket)
+            expected_sibling = read_version(origin, bucket, sibling) if sibling else None
+            sibling_metadata = metadata(origin, bucket, sibling) if sibling else None
+            args = dict(Bucket=bucket, Key='legacy', VersionId='null')
+
+            def verify(writer):
+                expected_meta = metadata(writer, bucket, 'null')
+                for zone in zones:
+                    if zone != writer:
+                        zone_bucket_checkpoint(zone.zone, writer.zone, bucket)
+                    eq(read_version(zone, bucket, 'null'), expected_data)
+                    eq(metadata(zone, bucket, 'null'), expected_meta)
+                    eq(listing(zone, bucket), expected_listing)
+                    if sibling:
+                        eq(read_version(zone, bucket, sibling), expected_sibling)
+                        eq(metadata(zone, bucket, sibling), sibling_metadata)
+
+            verify(origin)
+            for writer, seconds in ((origin, 600), (peer, 1200)):
+                writer.s3_client.put_object_retention(
+                    **args, Retention={'Mode': 'GOVERNANCE',
+                                       'RetainUntilDate': retain_until(seconds)})
+                verify(writer)
+                for zone in zones:
+                    delete_denied(zone, bucket)
+
+            for writer, status in ((peer, 'ON'), (origin, 'OFF')):
+                writer.s3_client.put_object_legal_hold(**args, LegalHold={'Status': status})
+                verify(writer)
+                if status == 'ON':
+                    for zone in zones:
+                        delete_denied(zone, bucket, bypass=True)
+
+            # Check the peer's outgoing ADD even in a two-zone test. Ignore
+            # earlier writes, including the original unversioned PUT.
+            def peer_writes():
+                entries = bilog_list(peer.zone, bucket, peer.zone.zone_args())
+                return {e['op_id']: e for e in entries
+                        if e['object'] == 'legacy' and e['op'] == 'write'
+                        and e['state'] == 'complete' and not e['instance']}
+
+            before = peer_writes()
+            origin.s3_client.put_object_tagging(
+                **args, Tagging={'TagSet': [{'Key': 'version', 'Value': 'null'}]})
+            verify(origin)
+            after = peer_writes()
+            new_ids = after.keys() - before.keys()
+            assert new_ids, 'missing replicated null-version ADD on ' + peer.name
+            for op_id in new_ids:
+                assert after[op_id]['versioned']
+                assert after[op_id]['bilog_flags'] & 0x2  # RGW_BILOG_NULL_VERSION
+
+            peer.s3_client.delete_object_tagging(**args)
+            verify(peer)
+            peer.s3_client.put_object_acl(**args, ACL='public-read')
+            verify(peer)
+            origin.s3_client.put_object_acl(**args, ACL='private')
+            verify(origin)
+
+
+@attr('sync_policy')
+def test_null_version_metadata_sync_via_relay():
+    """A third zone must fetch the older null version from the relay."""
+    zonegroup = realm.master_zonegroup()
+    conns = ZonegroupConns(zonegroup)
+    zones = [z for z in conns.rw_zones if z.zone.has_buckets()]
+    if len(zones) < 3:
+        raise SkipTest('requires three writable zones')
+
+    source, relay, dest = zones[:3]
+    bucket = gen_bucket_name()
+    conns.master_zone.s3_client.create_bucket(Bucket=bucket)
+    cluster = conns.master_zone.zone.cluster
+    group = 'no-direct-sync'
+
+    def checkpoint():
+        zone_bucket_checkpoint(relay.zone, source.zone, bucket)
+        zone_bucket_checkpoint(dest.zone, relay.zone, bucket)
+
+    # Restrict only this bucket. The destination must sync through the relay.
+    blocked = ','.join(z.name for z in zones if z not in (relay, dest))
+    create_sync_policy_group(cluster, group, 'forbidden', bucket)
+    try:
+        create_sync_group_pipe(cluster, group, 'bypass', blocked, dest.name, bucket)
+        zonegroup_meta_checkpoint(zonegroup)
+        client = source.s3_client
+        obj = dict(Bucket=bucket, Key='legacy')
+        client.put_object(**obj, Body=b'old')
+        checkpoint()
+        conns.master_zone.s3_client.put_bucket_versioning(
+            Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'})
+        zonegroup_meta_checkpoint(zonegroup)
+        sibling = client.put_object(**obj, Body=b'new')['VersionId']
+        checkpoint()
+        eq(dest.s3_client.head_object(**obj)['VersionId'], sibling)
+
+        tags = [{'Key': 'version', 'Value': 'old'}]
+        client.put_object_tagging(**obj, VersionId='null', Tagging={'TagSet': tags})
+        checkpoint()
+        for zone in (relay, dest):
+            get_tags = zone.s3_client.get_object_tagging
+            eq(get_tags(**obj, VersionId='null')['TagSet'], tags)
+            eq(get_tags(**obj, VersionId=sibling)['TagSet'], [])
+            eq(zone.s3_client.head_object(**obj)['VersionId'], sibling)
+
+        head = dest.s3_client.head_object(**obj, VersionId='null')
+        trace = head['ResponseMetadata']['HTTPHeaders']['x-rgw-replicated-from']
+        assert relay.zone.id + ':' in trace, trace
+    finally:
+        remove_sync_policy_group(cluster, group, bucket)
+        zonegroup_meta_checkpoint(zonegroup)
+
+
+def test_noncurrent_null_version_cloud_transition_sync():
+    """A transition must replicate the null version's cloud stub, not the current data."""
+    zonegroup = realm.master_zonegroup()
+    conns = ZonegroupConns(zonegroup)
+    source = conns.master_zone
+    peers = [z for z in conns.rw_zones if z != source and z.zone.has_buckets()
+             and z.zone.syncs_from(source.name)]
+    if not peers:
+        raise SkipTest('requires a writable peer syncing from the master zone')
+
+    data, _ = source.zone.cluster.admin(
+        ['zonegroup', 'get'] + source.zone.zone_args(), read_only=True)
+    group = json.loads(data)
+    tiers = [t['key'] for p in group['placement_targets']
+             if p['name'] == group['default_placement']
+             for t in p.get('tier_targets', [])
+             if t['val'].get('tier_type') == 'cloud-s3' and t['val'].get('retain_head_object')]
+    if not tiers:
+        raise SkipTest('requires a cloud-s3 tier that retains the object head')
+
+    peer = peers[0]
+    bucket = gen_bucket_name()
+    obj = dict(Bucket=bucket, Key='legacy')
+    client = source.s3_client
+    client.create_bucket(Bucket=bucket)
+    zonegroup_meta_checkpoint(zonegroup)
+    client.put_object(**obj, Body=b'old')
+    zone_bucket_checkpoint(peer.zone, source.zone, bucket)
+    client.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'})
+    zonegroup_meta_checkpoint(zonegroup)
+    current = client.put_object(**obj, Body=b'new')['VersionId']
+    zone_bucket_checkpoint(peer.zone, source.zone, bucket)
+    with contextlib.closing(peer.s3_client.get_object(**obj, VersionId='null')['Body']) as body:
+        eq(body.read(), b'old')
+
+    rule = {'ID': 'transition-old', 'Status': 'Enabled', 'Filter': {'Prefix': 'legacy'},
+            'NoncurrentVersionTransitions': [{'NoncurrentDays': 1, 'StorageClass': tiers[0]}]}
+    client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={'Rules': [rule]})
+    try:
+        time.sleep(2)  # one simulated lifecycle day is one second
+        args = ['--rgw-lc-debug-interval=1']
+        if config.tenant:
+            args += ['--tenant', config.tenant]
+        bucket_lc_process(source.zone, bucket, args)
+        eq(client.head_object(**obj, VersionId='null').get('StorageClass'), tiers[0])
+    finally:
+        client.delete_bucket_lifecycle(Bucket=bucket)
+
+    zone_bucket_checkpoint(peer.zone, source.zone, bucket)
+    for zone in (source, peer):
+        s3 = zone.s3_client
+        eq(s3.head_object(**obj, VersionId='null').get('StorageClass'), tiers[0])
+        try:
+            response = s3.get_object(**obj, VersionId='null')
+        except ClientError as error:
+            eq(error.response['Error']['Code'], 'InvalidObjectState')
+        else:
+            response['Body'].close()
+            raise AssertionError('transitioned null version is readable before restore')
+        response = s3.get_object(**obj)
+        with contextlib.closing(response['Body']) as body:
+            eq(response['VersionId'], current)
+            eq(body.read(), b'new')
+
+
 def test_object_lock_sync():
     lock_config = {
         'ObjectLockEnabled': 'Enabled',

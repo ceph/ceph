@@ -775,6 +775,10 @@ int RGWAsyncFetchRemoteObj::_send_request(const DoutPrefixProvider *dpp)
     stat_dest_obj = dest_obj.get_obj();
   } else {
     stat_dest_obj = src_obj;
+    // Follow the archive head even when the remote GET names versionId=null.
+    if (stat_dest_obj.key.have_null_instance()) {
+      stat_dest_obj.key.instance.clear();
+    }
   }
 
   std::string etag;
