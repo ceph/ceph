@@ -41,6 +41,7 @@ Client Config Reference
 .. confval:: client_cache_mid
 .. confval:: client_cache_size
 .. confval:: client_caps_release_delay
+.. confval:: client_create_skip_lookup
 .. confval:: client_debug_force_sync_read
 .. confval:: client_dirsize_rbytes
 .. confval:: client_force_lazyio
@@ -68,6 +69,7 @@ Client Config Reference
 .. confval:: client_respect_subvolume_snapshot_visibility
 .. confval:: client_snapdir
 .. confval:: client_tick_interval
+.. confval:: client_unlink_skip_lookup
 .. confval:: client_use_random_mds
 .. confval:: fuse_default_permissions
 .. confval:: fuse_max_write
