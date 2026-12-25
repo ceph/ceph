@@ -1041,7 +1041,7 @@ class TestIngressService:
 
             # Check the ingress with multiple VIPs
             s = NFSServiceSpec(service_id="foo", placement=PlacementSpec(count=1),
-                               virtual_ip='1.2.3.0/24')
+                               virtual_ip='1.2.3.1')
 
             ispec = IngressSpec(service_type='ingress',
                                 service_id='test',
@@ -1058,7 +1058,7 @@ class TestIngressService:
                         host='test', daemon_id='foo.test.0.0',
                         service_name=s.service_name())))
                 ganesha_conf = nfs_generated_conf['files']['ganesha.conf']
-                assert "Bind_addr = 1.2.3.0/24" in ganesha_conf
+                assert "Bind_addr = 1.2.3.1" in ganesha_conf
                 assert 'register_service = true' in ganesha_conf
                 assert 'nodeid = "foo.test.0.0"' in ganesha_conf
 
