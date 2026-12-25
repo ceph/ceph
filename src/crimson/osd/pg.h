@@ -682,6 +682,9 @@ public:
     merge_notify_gate.dispatch_in_background(
       "set_ready_to_merge_source", *this,
       [this, lu] {
+        // No seastore copy here: only the primary says READY, but every
+        // OSD holding this PG merges, so the cross-shard copy happens at
+        // merge time instead (PGAdvanceMap::finish_merge_source).
         return shard_services.set_ready_to_merge_source(pgid.pgid, lu);
       });
   }
