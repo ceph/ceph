@@ -415,7 +415,9 @@ RGWHandler_REST* RGWRESTMgr_MDSearch_S3::get_handler(rgw::sal::Driver* driver,
     return nullptr;
   }
 
-  if (!s->object->empty()) {
+  // init_from_header() leaves s->object null for a service- or bucket-level
+  // request, which is exactly what this handler serves.
+  if (!rgw::sal::Object::empty(s->object.get())) {
     return nullptr;
   }
 
