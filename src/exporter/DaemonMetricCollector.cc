@@ -250,6 +250,7 @@ void DaemonMetricCollector::dump_asok_metrics(bool sort_metrics, int64_t counter
         std::unique_ptr<UnorderedMetricsBuilder>(new UnorderedMetricsBuilder());
   }
   auto prio_limit = counter_prio;
+  const bool enable_process_metrics = g_conf().get_val<bool>("exporter_enable_process_metrics");
   for (auto &[daemon_name, sock_client] : clients) {
     if (sockClientsPing) {
       bool ok;
@@ -282,23 +283,12 @@ void DaemonMetricCollector::dump_asok_metrics(bool sort_metrics, int64_t counter
     try {
       parse_asok_metrics(counter_dump_response, counter_schema_response,
                          prio_limit, daemon_name);
-
-      std::string config_show = !config_show_response ? "" :
-        asok_request(sock_client, "config show", daemon_name);
-      if (config_show.size() == 0) {
-        failures++;
-        continue;
-      }
-      json_object pid_file_json = boost::json::parse(config_show).as_object();
-      std::string pid_path =
-          boost_string_to_std(pid_file_json["pid_file"].as_string());
-      std::string pid_str = read_file_to_string(pid_path);
-      if (!pid_path.size()) {
-        dout(1) << "pid path is empty; process metrics won't be fetched for: "
-                << daemon_name << dendl;
-      }
-      if (!pid_str.empty()) {
-        daemon_pids.push_back({daemon_name, std::stoi(pid_str)});
+      // A missing pid only means no process metrics for this daemon; its
+      // perf counters were already collected, so it is not a failure.
+      if (enable_process_metrics && config_show_response) {
+        if (auto pid = get_daemon_pid(sock_client, daemon_name); pid) {
+          daemon_pids.push_back({daemon_name, *pid});
+        }
       }
     } catch (const std::invalid_argument &e) {
       failures++;
@@ -402,10 +392,44 @@ void DaemonMetricCollector::get_process_metrics(
   }
 }
 
+std::optional<int>
+DaemonMetricCollector::get_daemon_pid(AdminSocketClient &asok,
+                                      const std::string &daemon_name) {
+  std::string response = asok_request(asok, "config get", daemon_name,
+                                      json_object{{"var", "pid_file"}});
+  if (response.empty()) {
+    return std::nullopt;
+  }
+  try {
+    json_object pid_file_json = boost::json::parse(response).as_object();
+    std::string pid_path =
+        boost_string_to_std(pid_file_json["pid_file"].as_string());
+    if (pid_path.empty()) {
+      // Expected: pid_file has no default and neither the systemd units nor
+      // cephadm set it. Logged at a low priority since it repeats on every
+      // scrape.
+      dout(10) << "pid path is empty; process metrics won't be fetched for: "
+               << daemon_name << dendl;
+      return std::nullopt;
+    }
+    std::string pid_str = read_file_to_string(pid_path);
+    if (pid_str.empty()) {
+      return std::nullopt;
+    }
+    return std::stoi(pid_str);
+  } catch (const std::exception &e) {
+    dout(1) << "failed to get pid for " << daemon_name << ": " << e.what()
+            << dendl;
+    return std::nullopt;
+  }
+}
+
 std::string DaemonMetricCollector::asok_request(AdminSocketClient &asok,
                                                 std::string command,
-                                                std::string daemon_name) {
-  std::string request("{\"prefix\": \"" + command + "\"}");
+                                                std::string daemon_name,
+                                                json_object args) {
+  args["prefix"] = command;
+  std::string request = boost::json::serialize(args);
   std::string response;
   std::string err = asok.do_request(request, &response);
   if (err.length() > 0 || response.substr(0, 5) == "ERROR") {
