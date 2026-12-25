@@ -40,6 +40,7 @@ struct librados::AioCompletionImpl {
   bufferlist bl;
   bufferlist *blp = nullptr;
   char *out_buf = nullptr;
+  size_t out_len = 0;  // size of out_buf
 
   IoCtxImpl *io = nullptr;
   ceph_tid_t aio_write_seq = 0;
