@@ -583,8 +583,7 @@ void ECBackend::handle_sub_read(
   error:
     // Do NOT check osd_read_eio_on_bad_digest here.  We need to report
     // the state of our chunk in case other chunks could substitute.
-    reply->buffers_read.erase(hoid);
-    reply->errors[hoid] = r;
+    set_read_error(*reply, hoid, r);
   }
   for (set<hobject_t>::iterator i = op.attrs_to_read.begin();
        i != op.attrs_to_read.end();
@@ -599,10 +598,7 @@ void ECBackend::handle_sub_read(
         *i, ghobject_t::NO_GEN, shard),
       reply->attrs_read[*i]);
     if (r < 0) {
-      // If we read error, we should not return the attrs too.
-      reply->attrs_read.erase(*i);
-      reply->buffers_read.erase(*i);
-      reply->errors[*i] = r;
+      set_read_error(*reply, *i, r);
       continue;
     }
 
@@ -639,7 +635,7 @@ void ECBackend::handle_sub_read(
       lgeneric_derr(cct) << __func__ << ": failed to decode OI for " << *i
               << ": " << e.what() << dendl;
       get_parent()->clog_warn() << "corrupt object info attribute for " << *i;
-      reply->errors[*i] = -EIO;
+      set_read_error(*reply, *i, -EIO);
       continue;
     }
   }
@@ -667,10 +663,7 @@ void ECBackend::handle_sub_read(
         &reply->omap_headers_read[*i], false,
         switcher->store);
       if (r < 0) {
-        reply->attrs_read.erase(*i);
-        reply->omap_headers_read.erase(*i);
-        reply->buffers_read.erase(*i);
-        reply->errors[*i] = r;
+        set_read_error(*reply, *i, r);
       }
     }
 
@@ -719,12 +712,10 @@ void ECBackend::handle_sub_read(
         }, switcher->store);
 
       if (result < 0) {
-        reply->attrs_read.erase(hoid);
-        reply->omap_headers_read.erase(hoid);
-        reply->buffers_read.erase(hoid);
-        reply->errors[hoid] = result;
-        current_batch.clear();
-      } else if (result == 0) {
+        set_read_error(*reply, hoid, result);
+        continue;
+      }
+      if (result == 0) {
         reply->omaps_complete[hoid] = true;
       }
       reply->omap_entries_read[hoid] = std::move(current_batch);

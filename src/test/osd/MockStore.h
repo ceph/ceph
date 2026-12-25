@@ -39,6 +39,9 @@ private:
   /// Mutex to protect injected_read_errors map
   std::mutex error_injection_mutex;
 
+  /// Map of object -> error code to inject on next omap_iterate
+  std::map<ghobject_t, int> injected_omap_errors;
+
 public:
   MockStore(CephContext *cct, const std::string& path)
     : MemStore(cct, path) {}
@@ -83,6 +86,38 @@ public:
   void clear_all_read_errors() {
     std::lock_guard<std::mutex> lock(error_injection_mutex);
     injected_read_errors.clear();
+  }
+
+  /**
+   * Inject an error for the next omap_iterate() of a specific object, then
+   * clear it, as inject_read_error() does for read().
+   */
+  void inject_omap_error(const ghobject_t& oid, int error_code) {
+    std::lock_guard<std::mutex> lock(error_injection_mutex);
+    injected_omap_errors[oid] = error_code;
+  }
+
+  bool omap_error_pending(const ghobject_t& oid) {
+    std::lock_guard<std::mutex> lock(error_injection_mutex);
+    return injected_omap_errors.contains(oid);
+  }
+
+  int omap_iterate(
+    CollectionHandle &c,
+    const ghobject_t &oid,
+    omap_iter_seek_t start_from,
+    std::function<omap_iter_ret_t(std::string_view, std::string_view)> f) override
+  {
+    {
+      std::lock_guard<std::mutex> lock(error_injection_mutex);
+      auto it = injected_omap_errors.find(oid);
+      if (it != injected_omap_errors.end()) {
+        int error_code = it->second;
+        injected_omap_errors.erase(it);
+        return error_code;
+      }
+    }
+    return MemStore::omap_iterate(c, oid, start_from, f);
   }
 
   /**
