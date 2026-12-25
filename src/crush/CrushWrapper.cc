@@ -278,6 +278,27 @@ int CrushWrapper::can_rename_bucket(const string& srcname,
         << "because its id = " << srcid << " is >= 0";
     return -ENOTDIR;
   }
+  if (is_shadow_item(srcid)) {
+    *ss << "srcname = '" << srcname << "' is a shadow bucket";
+    return -EINVAL;
+  }
+  if (auto p = class_bucket.find(srcid); p != class_bucket.end()) {
+    for (const auto& [class_id, shadow_id] : p->second) {
+      const char *cname = get_class_name(class_id);
+      if (!cname) {
+        if (ss) {
+          *ss << "unknown device class id " << class_id;
+        }
+        return -EINVAL;
+      }
+      string shadow_dstname = dstname + "~" + cname;
+      if (name_exists(shadow_dstname) &&
+          get_item_id(shadow_dstname) != shadow_id) {
+        *ss << "shadow dstname = '" << shadow_dstname << "' already exists";
+        return -EEXIST;
+      }
+    }
+  }
   return 0;
 }
 
@@ -289,7 +310,22 @@ int CrushWrapper::rename_bucket(const string& srcname,
   if (ret < 0)
     return ret;
   int oldid = get_item_id(srcname);
-  return set_item_name(oldid, dstname);
+  ret = set_item_name(oldid, dstname);
+  if (ret < 0)
+    return ret;
+  if (auto p = class_bucket.find(oldid); p != class_bucket.end()) {
+    for (const auto& [class_id, shadow_id] : p->second) {
+      const char *cname = get_class_name(class_id);
+      if (!cname) {
+        continue;
+      }
+      // we do not use set_item_name
+      // because the name is intentionally invalid
+      name_map[shadow_id] = dstname + "~" + cname;
+    }
+    have_rmaps = false;
+  }
+  return 0;
 }
 
 int CrushWrapper::rename_rule(const string& srcname,

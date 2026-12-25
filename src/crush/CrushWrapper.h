@@ -450,9 +450,14 @@ public:
   int set_item_name(int i, const std::string& name) {
     if (!is_valid_crush_name(name))
       return -EINVAL;
+    if (have_rmaps) {
+      if (name_map.count(i)) {
+        have_rmaps = false;
+      } else {
+        name_rmap[name] = i;
+      }
+    }
     name_map[i] = name;
-    if (have_rmaps)
-      name_rmap[name] = i;
     return 0;
   }
   void swap_names(int a, int b) {
