@@ -10314,7 +10314,7 @@ int OSDMonitor::check_rule_places_pool(int rule, unsigned pool_type,
   const char *name = newcrush.get_rule_name(rule);
   const string rule_name = name ? name : stringify(rule);
   if (!crush_rule_suits_pool(newcrush, rule, pool_type, num_zones,
-                             zone_failure_domain, osdmap.pools)) {
+                             zone_failure_domain, pending_pools())) {
     *ss << "crush rule " << rule_name
         << " does not place the pool in " << num_zones << " buckets of type "
         << zone_failure_domain;
@@ -18729,6 +18729,18 @@ std::optional<int64_t> OSDMonitor::other_pool(
   return std::nullopt;
 }
 
+mempool::osdmap::map<int64_t, pg_pool_t> OSDMonitor::pending_pools() const
+{
+  auto pools = osdmap.pools;
+  for (const auto& [id, p] : pending_inc.new_pools) {
+    pools[id] = p;
+  }
+  for (const auto id : pending_inc.old_pools) {
+    pools.erase(id);
+  }
+  return pools;
+}
+
 bool OSDMonitor::stretch_mode_enabled_or_pending() const
 {
   return pending_inc.change_stretch_mode ? pending_inc.stretch_mode_enabled
@@ -18767,13 +18779,7 @@ int OSDMonitor::validate_joining_pool(CrushWrapper& crush, int crush_rule,
                                       int64_t pool, ostream *ss) const
 {
   const bool pending = pending_inc.change_stretch_mode;
-  auto pools = osdmap.pools;
-  for (const auto& [id, p] : pending_inc.new_pools) {
-    pools[id] = p;
-  }
-  for (const auto id : pending_inc.old_pools) {
-    pools.erase(id);
-  }
+  auto pools = pending_pools();
   pools.erase(pool);
   return validate_stretch_mode_new_pool(
     crush, crush_rule,
