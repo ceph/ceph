@@ -103,6 +103,215 @@ ECBackend::_read(const hobject_t& hoid,
   return ret;
 }
 
+// The ECOmapJournal holds the omap updates of the log entries that the
+// store does not have yet: see pg_log_trim::Trimmer::ec_omap().
+
+ECBackend::ll_read_ierrorator::future<ObjectStore::omap_iter_ret_t>
+ECBackend::iterate_omap(
+  const hobject_t& hoid,
+  ObjectStore::omap_iter_seek_t start_from,
+  omap_iterate_cb_t callback)
+{
+  ec_omap::IterateMerger merger(
+    ec_omap_journal.get_value_updates(hoid),
+    start_from,
+    std::move(callback));
+  const auto ret = co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::omap_iterate>(
+      store, coll, ghobject_t{hoid, ghobject_t::NO_GEN, get_shard()},
+      start_from,
+      [&merger](std::string_view key, std::string_view value) {
+        return merger.on_store_entry(key, value);
+      },
+      0, nullptr);
+  if (ret == ObjectStore::omap_iter_ret_t::STOP) {
+    co_return ret;
+  }
+  co_return merger.finish();
+}
+
+ECBackend::omap_read_iertr::future<ObjectStore::omap_iter_ret_t>
+ECBackend::omap_iterate(
+  const object_info_t& oi,
+  ObjectStore::omap_iter_seek_t start_from,
+  omap_iterate_cb_t callback)
+{
+  if (!oi.is_omap()) {
+    co_await omap_read_iertr::future<>(crimson::ct_error::enodata::make());
+  }
+  co_return co_await iterate_omap(oi.soid, start_from, std::move(callback));
+}
+
+ECBackend::omap_read_iertr::future<
+  crimson::os::FuturizedStore::Shard::omap_values_t>
+ECBackend::omap_get_values(
+  const object_info_t& oi,
+  const std::set<std::string>& keys)
+{
+  if (!oi.is_omap()) {
+    co_await omap_read_iertr::future<>(crimson::ct_error::enodata::make());
+  }
+  // Updates in update_map take priority over removed_ranges
+  auto [update_map, removed_ranges] =
+    ec_omap_journal.get_value_updates(oi.soid);
+  crimson::os::FuturizedStore::Shard::omap_values_t out;
+  std::set<std::string> keys_still_to_get;
+  for (const auto& key : keys) {
+    if (auto it = update_map.find(key); it != update_map.end()) {
+      if (it->second.value) {
+        out.emplace(key, *it->second.value);
+      }
+    } else if (!ec_omap::should_be_removed(removed_ranges, key)) {
+      keys_still_to_get.insert(key);
+    }
+  }
+  if (!keys_still_to_get.empty()) {
+    auto stored = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::omap_get_values>(
+        store, coll, ghobject_t{oi.soid, ghobject_t::NO_GEN, get_shard()},
+        keys_still_to_get, 0);
+    out.merge(stored);
+  }
+  co_return out;
+}
+
+ECBackend::ll_read_ierrorator::future<ceph::bufferlist>
+ECBackend::get_omap_header(
+  const hobject_t& hoid,
+  uint32_t op_flags)
+{
+  if (auto header = ec_omap_journal.get_updated_header(hoid)) {
+    co_return std::move(*header);
+  }
+  co_return co_await PGBackend::omap_get_header(
+    coll, ghobject_t{hoid, ghobject_t::NO_GEN, get_shard()}, op_flags);
+}
+
+ECBackend::ll_read_ierrorator::future<ceph::bufferlist>
+ECBackend::omap_get_header(
+  const object_info_t& oi,
+  uint32_t op_flags)
+{
+  return get_omap_header(oi.soid, op_flags);
+}
+
+// Drop what a sub-read has for an object that it failed to read: the
+// primary takes nothing of an object with an error from this shard.
+static void set_sub_read_error(
+  ECSubReadReply& reply,
+  const hobject_t& hoid,
+  int err)
+{
+  reply.buffers_read.erase(hoid);
+  reply.attrs_read.erase(hoid);
+  reply.omap_headers_read.erase(hoid);
+  reply.omap_entries_read.erase(hoid);
+  reply.omaps_complete.erase(hoid);
+  reply.errors[hoid] = err;
+}
+
+ECBackend::ll_read_ierrorator::future<>
+ECBackend::sub_read_omaps(
+  const ECSubRead& op,
+  ECSubReadReply& reply)
+{
+  LOG_PREFIX(ECBackend::sub_read_omaps);
+  if (!read_pipeline.get_parent()->get_pool().supports_omap()) {
+    co_return;
+  }
+  // A recovery asks for the omap before it knows if the object has one.
+  // Now the object info tells.
+  for (const auto& hoid : op.omap_headers_to_read) {
+    if (reply.errors.contains(hoid)) {
+      continue;
+    }
+    auto attrs = reply.attrs_read.find(hoid);
+    if (attrs == reply.attrs_read.end()) {
+      continue;
+    }
+    auto oi_attr = attrs->second.find(OI_ATTR);
+    if (oi_attr == attrs->second.end()) {
+      continue;
+    }
+    try {
+      object_info_t oi;
+      auto p = oi_attr->second.cbegin();
+      decode(oi, p);
+      if (!oi.is_omap()) {
+        DEBUGDPP("tid={} hoid={} has no omap", dpp, op.tid, hoid);
+        reply.omaps_complete[hoid] = true;
+      }
+    } catch (ceph::buffer::error& e) {
+      ERRORDPP("tid={} hoid={} cannot decode the object info: {}",
+               dpp, op.tid, hoid, e.what());
+      set_sub_read_error(reply, hoid, -EIO);
+    }
+  }
+
+  for (const auto& hoid : op.omap_headers_to_read) {
+    if (reply.errors.contains(hoid) ||
+        reply.omaps_complete.contains(hoid)) {
+      continue;
+    }
+    DEBUGDPP("tid={} hoid={} reading the omap header", dpp, op.tid, hoid);
+    co_await get_omap_header(hoid, 0).safe_then_interruptible(
+      [&reply, &hoid](ceph::bufferlist&& header) {
+        reply.omap_headers_read[hoid] = std::move(header);
+        return ll_read_errorator::now();
+      }, ll_read_errorator::all_same_way([&reply, &hoid](const auto& e) {
+        set_sub_read_error(reply, hoid, -e.value());
+        return ll_read_errorator::now();
+      }));
+  }
+
+  const uint64_t max_entries =
+    crimson::common::local_conf()->osd_recovery_max_omap_entries_per_chunk;
+  for (const auto& [hoid, read_from] : op.omap_read_from) {
+    const auto& [start_key, max_bytes] = read_from;
+    if (reply.errors.contains(hoid) ||
+        reply.omaps_complete.contains(hoid)) {
+      continue;
+    }
+    DEBUGDPP("tid={} hoid={} reading the omap after key {}",
+             dpp, op.tid, hoid, start_key);
+    std::map<std::string, ceph::buffer::list> batch;
+    uint64_t available = max_bytes;
+    co_await iterate_omap(
+      hoid,
+      ObjectStore::omap_iter_seek_t{
+        .seek_position = start_key,
+        .seek_type = ObjectStore::omap_iter_seek_t::UPPER_BOUND
+      },
+      // as the classic ECBackend::handle_sub_read() does
+      [max_entries, &available, &batch]
+      (std::string_view key, std::string_view value) {
+        const auto num_new_bytes = key.size() + value.size();
+        if (const auto num_entries = batch.size(); num_entries > 0) {
+          if (max_entries > 0 && num_entries >= max_entries) {
+            return ObjectStore::omap_iter_ret_t::STOP;
+          }
+          if (num_new_bytes >= available) {
+            return ObjectStore::omap_iter_ret_t::STOP;
+          }
+        }
+        ceph::buffer::list val_bl;
+        val_bl.append(value);
+        batch.emplace(key, std::move(val_bl));
+        available -= std::min<uint64_t>(available, num_new_bytes);
+        return ObjectStore::omap_iter_ret_t::NEXT;
+      }
+    ).safe_then_interruptible(
+      [&reply, &hoid, &batch](ObjectStore::omap_iter_ret_t ret) {
+        reply.omaps_complete[hoid] = (ret == ObjectStore::omap_iter_ret_t::NEXT);
+        reply.omap_entries_read[hoid] = std::move(batch);
+        return ll_read_errorator::now();
+      }, ll_read_errorator::all_same_way([&reply, &hoid](const auto& e) {
+        set_sub_read_error(reply, hoid, -e.value());
+        return ll_read_errorator::now();
+      }));
+  }
+}
+
 struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
   PGTransactionUPtr t;
   const PGLog &pg_log;
@@ -394,8 +603,13 @@ ECBackend::handle_sub_write(
   if (!op.temp_added.empty()) {
     add_temp_obj(std::begin(op.temp_added), std::end(op.temp_added));
   }
-  // txn.append(op.t) below requires matching data_features
+  // txn.append(op.t) requires matching data_features
   ceph::os::Transaction txn{op.t.get_data_features()};
+  // As the classic ECBackend::handle_sub_write() does, apply the write
+  // before the log update: rolling the log forward can apply the omap
+  // updates of an older entry to the object that this write stashes
+  // (see pg_log_trim::Trimmer::ec_omap()).
+  txn.append(op.t);
   if (op.backfill_or_async_recovery) {
     for (const auto& obj : op.temp_removed) {
       INFODPP("tid={} hoid={} removing object since we won't get the transaction",
@@ -406,6 +620,27 @@ ECBackend::handle_sub_write(
   }
   clear_temp_objs(op.temp_removed);
   DEBUGDPP("tid={} hoid={} missing before", dpp, op.tid, op.soid);
+
+  // As the classic ECBackend::handle_sub_write() does: a shard that can
+  // become the primary keeps the deletes in its ECOmapJournal, so that
+  // rolling the log forward applies the omap updates of an older entry
+  // to the generation object of the delete. The primary added them in
+  // ECTransaction::generate_transactions().
+  if (pg.get_pool().supports_omap() &&
+      !pg.pgb_is_primary() &&
+      !sinfo.is_nonprimary_shard(pg.whoami_shard().shard)) {
+    for (const auto& e : op.log_entries) {
+      if (e.is_delete() || e.is_lost_delete() || e.is_replace() ||
+          (e.is_clone() && !e.soid.is_snap())) {
+        if (!op.backfill_or_async_recovery) {
+          DEBUGDPP("tid={} appending delete to journal: {} version={}",
+                   dpp, op.tid, e.soid, e.version.version);
+          ec_omap_journal.append_delete(
+            e.soid, e.version.version, e.is_lost_delete());
+        }
+      }
+    }
+  }
 
   // flag set to true during async recovery
   bool async = false;
@@ -427,7 +662,6 @@ ECBackend::handle_sub_write(
     !op.backfill_or_async_recovery,
     txn,
     async);
-  txn.append(op.t); // hack warn
   DEBUGDPP("line={}", dpp, __LINE__);
   if (op.at_version != eversion_t()) {
     // dummy rollforward transaction doesn't get at_version
@@ -633,6 +867,8 @@ ECBackend::handle_rep_read_op(ECSubRead& op)
           return read_ertr::now();
 	}));
       });
+    }).si_then([&op, &reply, this] {
+      return sub_read_omaps(op, reply);
     }).si_then([&reply] {
       return read_ertr::make_ready_future<ECSubReadReply>(std::move(reply));
     });
@@ -711,7 +947,38 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
     rop.complete.at(hoid).attrs.emplace();
     (*(rop.complete.at(hoid).attrs)).swap(attr);
   }
-  // 3. errors
+  // 3. omaps, as the classic ECBackend::handle_sub_read_reply() takes them
+  if (read_pipeline.get_parent()->get_pool().supports_omap()) {
+    auto get_complete = [&rop, &mop, FNAME, this](const hobject_t& hoid)
+      -> read_result_t* {
+      assert(!mop.errors.contains(hoid));
+      if (!rop.to_read.contains(hoid)) {
+        // we canceled this read! @see filter_read_op
+        DEBUGDPP("tid={} hoid={} to_read skipping", dpp, mop.tid, hoid);
+        return nullptr;
+      }
+      if (!rop.complete.contains(hoid)) {
+        rop.complete.emplace(hoid, &sinfo);
+      }
+      return &rop.complete.at(hoid);
+    };
+    for (auto &&[hoid, header]: mop.omap_headers_read) {
+      if (auto complete = get_complete(hoid)) {
+        complete->omap_header = std::move(header);
+      }
+    }
+    for (auto &&[hoid, entries]: mop.omap_entries_read) {
+      if (auto complete = get_complete(hoid)) {
+        complete->omap_entries = std::move(entries);
+      }
+    }
+    for (auto &&[hoid, omap_complete]: mop.omaps_complete) {
+      if (auto complete = get_complete(hoid)) {
+        complete->omap_complete = omap_complete;
+      }
+    }
+  }
+  // 4. errors
   for (auto &&[hoid, err]: mop.errors) {
     if (!rop.complete.contains(hoid)) {
       rop.complete.emplace(hoid, &sinfo);
@@ -759,8 +1026,24 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
         rop.to_read.at(oid).zeros_for_decode.populate_shard_id_set(have);
       }
 
-      int err = -EIO; // If attributes needed but not read.
-      if (!rop.to_read.at(oid).want_attrs || rop.complete.at(oid).attrs) {
+      int err = -EIO; // If attributes or the omap needed but not read.
+      const auto& to_read = rop.to_read.at(oid);
+      const auto& complete = rop.complete.at(oid);
+      const bool attrs_satisfied = !to_read.want_attrs || complete.attrs;
+      // the omap comes from one shard: it must not have failed
+      bool omap_satisfied = true;
+      if (read_pipeline.get_parent()->get_pool().supports_omap() &&
+          (to_read.want_omap_header || to_read.want_omap_keys)) {
+        for (const auto& [shard, shard_read] : to_read.shard_reads) {
+          if (shard_read.omap_source) {
+            if (complete.errors.contains(shard_read.pg_shard)) {
+              omap_satisfied = false;
+            }
+            break;
+          }
+        }
+      }
+      if (attrs_satisfied && omap_satisfied) {
         err = ec_impl->minimum_to_decode(want_to_read, have, dummy_minimum);
       }
 

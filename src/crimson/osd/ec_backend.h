@@ -41,7 +41,11 @@ public:
   seastar::future<> stop() final {
     return seastar::now();
   }
-  void on_actingset_changed(bool same_primary) final {}
+  void on_actingset_changed(bool same_primary) final {
+    // Peering may drop log entries whose omap updates are in the
+    // journal, as the classic ECBackend::on_change() says
+    ec_omap_journal.clear_all();
+  }
 
   write_iertr::future<> handle_rep_write_op(
     Ref<MOSDECSubOpWrite>,
@@ -57,8 +61,55 @@ public:
     const hobject_t& soid,
     std::string&& key) const final;
 
+  // used by PG::PGLogEntryHandler, see osd/PGLogTrimmer.h
+  const ECUtil::stripe_info_t &ec_get_sinfo() const {
+    return sinfo;
+  }
+  std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid) const {
+    return ec_omap_journal.get_generation(hoid);
+  }
+  bool remove_ec_omap_journal_entry(
+    const hobject_t &hoid,
+    const ECOmapJournalEntry &entry) {
+    return ec_omap_journal.remove_entry(hoid, entry);
+  }
+  void omap_trim_delete_from_journal(
+    const hobject_t &hoid,
+    const version_t version) {
+    ec_omap_journal.trim_delete(hoid, version);
+  }
+
+  using PGBackend::omap_get_header;
+
+protected:
+  omap_read_iertr::future<ObjectStore::omap_iter_ret_t> omap_iterate(
+    const object_info_t& oi,
+    ObjectStore::omap_iter_seek_t start_from,
+    omap_iterate_cb_t callback) final;
+  omap_read_iertr::future<crimson::os::FuturizedStore::Shard::omap_values_t>
+  omap_get_values(
+    const object_info_t& oi,
+    const std::set<std::string>& keys) final;
+  ll_read_ierrorator::future<ceph::bufferlist> omap_get_header(
+    const object_info_t& oi,
+    uint32_t op_flags) final;
+
 private:
   friend class ECRecoveryBackend;
+
+  /// the omap of the shard's object, with the updates of the journal
+  ll_read_ierrorator::future<ObjectStore::omap_iter_ret_t> iterate_omap(
+    const hobject_t& hoid,
+    ObjectStore::omap_iter_seek_t start_from,
+    omap_iterate_cb_t callback);
+  ll_read_ierrorator::future<ceph::bufferlist> get_omap_header(
+    const hobject_t& hoid,
+    uint32_t op_flags);
+  /// the omap part of a sub-read: a recovery reads the omap from one
+  /// shard that can be the primary
+  ll_read_ierrorator::future<> sub_read_omaps(
+    const ECSubRead& op,
+    ECSubReadReply& reply);
 
   ll_read_ierrorator::future<ceph::bufferlist>
   _read(const hobject_t& hoid,

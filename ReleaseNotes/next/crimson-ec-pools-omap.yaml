@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    crimson:
+      notes:
+        - |
+          Erasure-coded pools of Crimson OSDs with EC optimizations now support
+          omap. The monitors enable `supports_omap` on them once all OSDs run
+          Vampire, as they do for the EC pools of classic OSDs from Umbrella on.

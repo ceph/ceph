@@ -1667,66 +1667,19 @@ int ECBackend::omap_iterate (
     return -EOPNOTSUPP;
   }
 
-  // Updates in update_map take priority over removed_ranges
-  auto [update_map, removed_ranges] = ec_omap_journal.get_value_updates(oid.hobj);
-
-  auto journal_it = update_map.begin();
-  if (!start_from.seek_position.empty()) {
-    journal_it = update_map.lower_bound(start_from.seek_position);
-  }
-
-  auto wrapper = [&](const std::string_view store_key, const std::string_view store_value) {
-    bool found_store_key_in_journal = false;
-    
-    while (journal_it != update_map.end() && journal_it->first <= store_key) {
-      if (journal_it->first == store_key) {
-        found_store_key_in_journal = true;
-      }
-      if (journal_it->second.value.has_value()) {
-        ObjectStore::omap_iter_ret_t r = f(
-          journal_it->first,
-          std::string_view(
-            journal_it->second.value->c_str(),
-            journal_it->second.value->length()
-          )
-        );
-        if (r == ObjectStore::omap_iter_ret_t::STOP) {
-          return r;
-        }
-      }
-      ++journal_it;
-    }
-
-    if (found_store_key_in_journal) {
-      return ObjectStore::omap_iter_ret_t::NEXT;
-    }
-
-    if (should_be_removed(removed_ranges, store_key)) {
-      return ObjectStore::omap_iter_ret_t::NEXT;
-    }
-
-    return f(store_key, store_value);
-  };
-
-  if (const auto result = store->omap_iterate(c_, oid, start_from, wrapper);
-    result < 0) {
+  ec_omap::IterateMerger merger(
+    ec_omap_journal.get_value_updates(oid.hobj), start_from, std::cref(f));
+  if (const auto result = store->omap_iterate(
+        c_, oid, start_from,
+        [&merger](std::string_view key, std::string_view value) {
+          return merger.on_store_entry(key, value);
+        });
+      result < 0) {
     return result;
   } else if (result > 0) {
     return 1;
   }
-
-  auto ret = ObjectStore::omap_iter_ret_t::NEXT;
-  while (journal_it != update_map.end()) {
-    if (journal_it->second.value.has_value()) {
-      ret = f(journal_it->first, std::string_view(journal_it->second.value->c_str(), journal_it->second.value->length()));
-      if (ret == ObjectStore::omap_iter_ret_t::STOP) {
-        break;
-      }
-    }
-    ++journal_it;
-  }
-
-  return ret == ObjectStore::omap_iter_ret_t::STOP ? 1 : 0;
+  return merger.finish() == ObjectStore::omap_iter_ret_t::STOP ? 1 : 0;
 }
 
 int ECBackend::omap_get_values(
@@ -1750,7 +1703,7 @@ int ECBackend::omap_get_values(
         continue;
       }
       (*out)[key] = *(it->second.value);
-    } else if (should_be_removed(removed_ranges, key)) {
+    } else if (ec_omap::should_be_removed(removed_ranges, key)) {
       continue;
     } else {
       keys_still_to_get.insert(key);
@@ -1817,7 +1770,7 @@ int ECBackend::omap_get(
   }
 
   // Remove keys in removed_ranges
-  remove_keys_in_ranges(removed_ranges, out);
+  ec_omap::remove_keys_in_ranges(removed_ranges, out);
 
   // Apply updates in update_map
   for (const auto &[key, val_opt] : update_map) {
@@ -1854,7 +1807,7 @@ int ECBackend::omap_check_keys(
       if (it->second.value.has_value()) {
         out->insert(key);
       }
-    } else if (should_be_removed(removed_ranges, key)) {
+    } else if (ec_omap::should_be_removed(removed_ranges, key)) {
       continue;
     } else {
       keys_to_check_on_disk.insert(key);
@@ -1866,38 +1819,3 @@ int ECBackend::omap_check_keys(
   return r;
 }
 
-bool ECBackend::should_be_removed(
-  const std::map<std::string, std::optional<std::string>>& removed_ranges,
-  const std::string_view key) {
-  if (removed_ranges.empty()) {
-    return false;
-  }
-  
-  // Find range that comes after this key
-  auto it = removed_ranges.upper_bound(std::string(key));
-
-  // If all ranges start after the key, it can't be in any range
-  if (it == removed_ranges.begin()) {
-    return false;
-  }
-
-  // Go back to the previous range
-  --it;
-  // If this range contains the key, return true
-  const auto& end_opt = it->second;
-  if (!end_opt || key < *end_opt) {
-    return true;
-  }
-
-  // No ranges contain the key, return false
-  return false;
-}
-
-void ECBackend::remove_keys_in_ranges(
-  const std::map<std::string, std::optional<std::string>>& removed_ranges,
-  std::map<std::string, ceph::buffer::list>* out) {
-  for (const auto& [start, end] : removed_ranges) {
-    out->erase(out->lower_bound(start),
-               end ? out->lower_bound(*end) : out->end());
-  }
-}
