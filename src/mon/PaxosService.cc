@@ -493,15 +493,17 @@ void PaxosService::trim(MonitorDBStore::TransactionRef t,
   dout(10) << __func__ << " from " << from << " to " << to << dendl;
   ceph_assert(from != to);
 
+  // Erase the full_<v> keys without checking whether they exist first:
+  // erasing a missing key is harmless, while checking is a store lookup per
+  // version, done here under Monitor::lock. Each lookup is an iterator seek
+  // that skips over every deleted key up to the next live one and reads the
+  // block holding it (for the osdmap, a full map of up to megabytes), so
+  // with a large backlog the checks alone can stall the leader for longer
+  // than the election timeout.
   for (version_t v = from; v < to; ++v) {
     dout(20) << __func__ << " " << v << dendl;
     t->erase(get_service_name(), v);
-
-    string full_key = mon.store->combine_strings("full", v);
-    if (mon.store->exists(get_service_name(), full_key)) {
-      dout(20) << __func__ << " " << full_key << dendl;
-      t->erase(get_service_name(), full_key);
-    }
+    t->erase(get_service_name(), mon.store->combine_strings("full", v));
   }
   if (g_conf()->mon_compact_on_trim) {
     dout(20) << " compacting prefix " << get_service_name() << dendl;
