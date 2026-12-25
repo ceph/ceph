@@ -44,6 +44,7 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
   pageURL = '';
   hasAvailableNodes = true;
   editing = false;
+  groupLoaded = false;
   gatewayGroupName = '';
   existingServiceData: CephServiceSpec | null = null;
   preSelectedHostnames: string[] = [];
@@ -72,6 +73,7 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
     this.route.params.subscribe((params) => {
       if (params['name']) {
         this.editing = true;
+        this.groupLoaded = false;
         this.gatewayGroupName = params['name'];
         this.action = this.actionLabels.EDIT;
         this.createForm();
@@ -266,6 +268,9 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
 
     this.updateExternalCertValidity();
     this.groupForm.get('enableEncryption')?.setValue(!!encryptionKey, { emitEvent: true });
+    // Create the node table only after the group and its hosts are known,
+    // so its first fetch already runs in edit mode.
+    this.groupLoaded = true;
   }
 
   onHostsLoaded(count: number): void {
@@ -297,12 +302,30 @@ export class NvmeofGroupFormComponent extends CdForm implements OnInit {
   }
 
   private getSelectedOrPreselectedHosts(): string[] {
-    const selected = this.gatewayNodeComponent?.getSelectedHostnames?.() || [];
-    if (selected.length > 0) {
+    const nodeTable = this.gatewayNodeComponent;
+    const selected = nodeTable?.getSelectedHostnames?.() || [];
+    // The node table is not mounted yet. Use the loaded placement until it reports a selection.
+    if (!nodeTable) {
+      return this.editing ? this.preSelectedHostnames : [];
+    }
+    if (!this.editing || !Array.isArray(nodeTable.hosts)) {
       return selected;
     }
-    // Edit: fall back to loaded placement while table selection syncs
-    return this.editing ? this.preSelectedHostnames : [];
+
+    // A member missing from the inventory cannot be unchecked. Keep it, and
+    // let the table selection add or remove only the rows that are listed.
+    const listed = new Set(
+      nodeTable.hosts
+        .map((host) => host?.hostname)
+        .filter((hostname): hostname is string => !!hostname)
+    );
+    const selectedSet = new Set(selected);
+    const keptAbsent = this.preSelectedHostnames.filter((hostname) => !listed.has(hostname));
+    const stillChecked = this.preSelectedHostnames.filter(
+      (hostname) => listed.has(hostname) && selectedSet.has(hostname)
+    );
+    const added = selected.filter((hostname) => !this.preSelectedHostnames.includes(hostname));
+    return [...keptAbsent, ...stillChecked, ...added];
   }
 
   onSubmit() {
