@@ -227,8 +227,8 @@ class XFSTestsDev(CephFSTestCase):
                    acl attr automake bc dbench dump e2fsprogs fio gawk \
                    gcc git indent libacl1-dev libaio-dev libcap-dev \
                    libgdbm-dev libtool libtool-bin liburing-dev libuuid1 \
-                   lvm2 make psmisc python3 quota sed uuid-dev uuid-runtime \
-                   xfsprogs sqlite3 \
+                   lvm2 make pkg-config psmisc python3 quota sed uuid-dev \
+                   uuid-runtime xfsprogs sqlite3 \
                    \
                    exfatprogs f2fs-tools ocfs2-tools udftools xfsdump \
                    xfslibs-dev""".split()
@@ -247,7 +247,7 @@ class XFSTestsDev(CephFSTestCase):
             if self.install_xfsprogs:
                 deps += ['libinih-dev', 'liburcu-dev', 'libblkid-dev',
                          'gettext', 'libedit-dev', 'libattr1-dev',
-                         'libdevmapper-dev', 'libicu-dev', 'pkg-config']
+                         'libdevmapper-dev', 'libicu-dev']
 
             args = ['sudo', 'apt-get', 'install', '-y'] + deps
         else:
