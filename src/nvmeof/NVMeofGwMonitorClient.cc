@@ -11,6 +11,7 @@
  * Foundation.  See file COPYING.
  */
 
+#include <algorithm>
 #include <boost/algorithm/string/replace.hpp>
 #include <fmt/format.h>
 
@@ -58,7 +59,10 @@ NVMeofGwMonitorClient::NVMeofGwMonitorClient(int argc, const char **argv) :
 {
 }
 
-NVMeofGwMonitorClient::~NVMeofGwMonitorClient() = default;
+NVMeofGwMonitorClient::~NVMeofGwMonitorClient()
+{
+  stop_subsystem_refresh();
+}
 
 std::string read_file(const std::string& filename) {
     std::ifstream file(filename);
@@ -218,43 +222,123 @@ static bool get_gw_state(const char* desc, const std::map<NvmeGroupKey, NvmeGwMo
   return true;
 }
 
+static BeaconSubsystems subsystems_from_proto(const subsystems_info& gw_subsystems)
+{
+  BeaconSubsystems subs;
+  for (int i = 0; i < gw_subsystems.subsystems_size(); i++) {
+    const subsystem& sub = gw_subsystems.subsystems(i);
+    BeaconSubsystem bsub;
+    bsub.nqn = sub.nqn();
+    for (int j = 0; j < sub.namespaces_size(); j++) {
+      const auto& ns = sub.namespaces(j);
+      BeaconNamespace bns = {ns.anagrpid(), ns.nonce()};
+      bsub.namespaces.push_back(bns);
+    }
+    for (int k = 0; k < sub.listen_addresses_size(); k++) {
+      const auto& ls = sub.listen_addresses(k);
+      BeaconListener bls = { ls.adrfam(), ls.traddr(), ls.trsvcid() };
+      bsub.listeners.push_back(bls);
+    }
+    subs.push_back(bsub);
+  }
+  return subs;
+}
+
+void NVMeofGwMonitorClient::maybe_start_subsystem_refresh()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(beacon_lock));
+  {
+    std::lock_guard sl(subsystem_lock);
+    if (subsystem_refresh_stop || subsystem_refresh_in_flight) {
+      return;
+    }
+    subsystem_refresh_in_flight = true;
+  }
+  if (subsystem_refresh_thread.joinable()) {
+    subsystem_refresh_thread.join();
+  }
+  subsystem_refresh_thread = std::thread([this]() {
+    refresh_subsystems();
+  });
+}
+
+void NVMeofGwMonitorClient::refresh_subsystems()
+{
+  auto tick_period = g_conf().get_val<std::chrono::seconds>("nvmeof_mon_client_tick_period");
+  auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::max(tick_period, std::chrono::seconds(2)));
+
+  auto ctx = std::make_shared<grpc::ClientContext>();
+  {
+    std::lock_guard sl(subsystem_lock);
+    if (subsystem_refresh_stop) {
+      subsystem_refresh_in_flight = false;
+      return;
+    }
+    subsystem_refresh_ctx = ctx;
+  }
+
+  NVMeofGwClient gw_client(
+     grpc::CreateChannel(gateway_address, gw_creds()));
+  subsystems_info gw_subsystems;
+  bool ok = gw_client.get_subsystems(gw_subsystems, timeout, ctx.get());
+
+  BeaconSubsystems fresh;
+  if (ok) {
+    fresh = subsystems_from_proto(gw_subsystems);
+  }
+
+  std::lock_guard sl(subsystem_lock);
+  subsystem_refresh_ctx.reset();
+  if (ok && !subsystem_refresh_stop) {
+    subsystem_snapshot = std::move(fresh);
+    dout(10) << "refreshed subsystem snapshot, count " << subsystem_snapshot.size() << dendl;
+  } else if (!ok) {
+    dout(4) << "subsystem refresh failed, keeping previous snapshot" << dendl;
+  }
+  subsystem_refresh_in_flight = false;
+}
+
+void NVMeofGwMonitorClient::stop_subsystem_refresh()
+{
+  std::shared_ptr<grpc::ClientContext> ctx;
+  {
+    std::lock_guard sl(subsystem_lock);
+    subsystem_refresh_stop = true;
+    ctx = subsystem_refresh_ctx;
+  }
+  if (ctx) {
+    ctx->TryCancel();
+  }
+  if (subsystem_refresh_thread.joinable()) {
+    subsystem_refresh_thread.join();
+  }
+}
+
 void NVMeofGwMonitorClient::send_beacon()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(beacon_lock));
   gw_availability_t gw_availability = gw_availability_t::GW_CREATED;
   BeaconSubsystems current_subsystems;
-  NVMeofGwClient gw_client(
-     grpc::CreateChannel(gateway_address, gw_creds()));
-  subsystems_info gw_subsystems;
-  bool ok = gw_client.get_subsystems(gw_subsystems);
-  if (ok) {
-    for (int i = 0; i < gw_subsystems.subsystems_size(); i++) {
-      const subsystem& sub = gw_subsystems.subsystems(i);
-      BeaconSubsystem bsub;
-      bsub.nqn = sub.nqn();
-      for (int j = 0; j < sub.namespaces_size(); j++) {
-        const auto& ns = sub.namespaces(j);
-        BeaconNamespace bns = {ns.anagrpid(), ns.nonce()};
-        bsub.namespaces.push_back(bns);
-      }
-      for (int k = 0; k < sub.listen_addresses_size(); k++) {
-        const auto& ls = sub.listen_addresses(k);
-        BeaconListener bls = { ls.adrfam(), ls.traddr(), ls.trsvcid() };
-        bsub.listeners.push_back(bls);
-      }
-      current_subsystems.push_back(bsub);
-    }
+  bool refresh_in_flight = false;
+  {
+    std::lock_guard sl(subsystem_lock);
+    current_subsystems = subsystem_snapshot;
+    refresh_in_flight = subsystem_refresh_in_flight;
   }
 
   // Determine change descriptors by comparing with previous beacon's subsystems
   BeaconSubsystems subsystem_diff = current_subsystems;
   determine_subsystem_changes(prev_beacon_subsystems, subsystem_diff);
 
-  // gw_in_map is published by the dispatch thread, so we avoid reading `map` here
+  // gw_in_map is published by the dispatch thread, so we avoid reading `map` here.
+  // The monitor client process is up, so keep reporting AVAILABLE even when
+  // a subsystem refresh is still in flight or the last refresh failed.
   if (!first_beacon && gw_in_map.load())
-    gw_availability = ok ? gw_availability_t::GW_AVAILABLE : gw_availability_t::GW_UNAVAILABLE;
+    gw_availability = gw_availability_t::GW_AVAILABLE;
   dout(1) << "sending beacon as gid " << monc.get_global_id() << " availability " << (int)gw_availability <<
-    " osdmap_epoch " << osdmap_epoch.load() << " gwmap_epoch " << gwmap_epoch.load() << dendl;
+    " osdmap_epoch " << osdmap_epoch.load() << " gwmap_epoch " << gwmap_epoch.load() <<
+    " subsystems " << current_subsystems.size() << " refresh_in_flight " << refresh_in_flight << dendl;
 
   // snapshot the cluster feature once so the chosen payload and the format
   // flag below stay consistent if the dispatch thread updates it mid-beacon.
@@ -316,6 +400,7 @@ void NVMeofGwMonitorClient::tick()
   auto start_time = ceph::mono_clock::now();
   connect_panic();
   disconnect_panic();
+  maybe_start_subsystem_refresh();
   send_beacon();
   first_beacon = false;
 
@@ -374,6 +459,7 @@ void NVMeofGwMonitorClient::shutdown()
     std::lock_guard bl(beacon_lock);
     timer.shutdown();
   }
+  stop_subsystem_refresh();
 
   // Stop asio threads, so leftover events won't call into shut down
   // monclient/objecter.

@@ -15,6 +15,7 @@
 
 #ifndef  __NVMEOFGWCLIENT_H__
 #define  __NVMEOFGWCLIENT_H__
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -33,6 +34,9 @@ class NVMeofGwClient {
       : stub_(Gateway::NewStub(channel)) {}
 
   bool get_subsystems(subsystems_info& reply);
+  bool get_subsystems(subsystems_info& reply,
+                      std::chrono::milliseconds timeout,
+                      ClientContext* context);
   bool set_ana_state(const ana_info& info);
 
  private:

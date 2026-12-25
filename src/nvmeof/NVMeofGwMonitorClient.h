@@ -24,6 +24,7 @@
 #include "common/ceph_time.h"
 
 #include "mon/MonClient.h"
+#include "mon/NVMeofGwTypes.h"
 #include "osdc/Objecter.h"
 #include "messages/MNVMeofGwMap.h"
 
@@ -31,6 +32,8 @@
 #include <grpcpp/security/credentials.h>
 
 #include <atomic>
+#include <memory>
+#include <thread>
 
 class NVMeofGwMonitorClient: public Dispatcher,
 		   public md_config_obs_t {
@@ -82,7 +85,15 @@ protected:
   ceph::mutex lock = ceph::make_mutex("NVMeofGw::lock");
   // allow beacons to be sent independently of handle_nvmeof_gw_map
   ceph::mutex beacon_lock = ceph::make_mutex("NVMeofGw::beacon_lock");
+  // protects the cached subsystem snapshot and refresh thread state
+  ceph::mutex subsystem_lock = ceph::make_mutex("NVMeofGw::subsystem_lock");
   SafeTimer timer;
+
+  BeaconSubsystems subsystem_snapshot;
+  bool subsystem_refresh_in_flight = false;
+  bool subsystem_refresh_stop = false;
+  std::thread subsystem_refresh_thread;
+  std::shared_ptr<grpc::ClientContext> subsystem_refresh_ctx;
 
   // Timer state for exact frequency timing
   ceph::mono_clock::time_point next_tick_time;
@@ -92,6 +103,9 @@ protected:
 
   void send_config_beacon(); 
   void send_beacon();
+  void maybe_start_subsystem_refresh();
+  void refresh_subsystems();
+  void stop_subsystem_refresh();
 
   // Timer management for exact frequency
   void schedule_next_tick();
