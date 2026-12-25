@@ -1390,7 +1390,12 @@ void PeeringState::proc_lease(const pg_lease_t& l)
   }
 
   std::optional<ceph::signedspan> peer_clock_delta_lb, peer_clock_delta_ub;
-  hb_stamps[0]->get_peer_clock_delta(&peer_clock_delta_lb, &peer_clock_delta_ub);
+  // ignore stamps recorded from a previous incarnation of the primary: its
+  // mono clock was reset when it restarted
+  hb_stamps[0]->get_peer_clock_delta(
+    get_osdmap()->get_up_from(get_primary().osd),
+    &peer_clock_delta_lb,
+    &peer_clock_delta_ub);
 
   ceph::signedspan ru = ceph::signedspan::zero();
   if (l.readable_until != ceph::signedspan::zero() &&
@@ -1480,7 +1485,9 @@ void PeeringState::recalc_readable_until()
 	   << " (sent " << readable_until_ub_sent << ")" << dendl;
 }
 
-bool PeeringState::check_prior_readable_down_osds(const OSDMapRef& map)
+bool PeeringState::check_prior_readable_down_osds(
+  const OSDMapRef& map,
+  bool allow_clear)
 {
   ceph_assert(HAVE_FEATURE(upacting_features, SERVER_OCTOPUS));
   bool changed = false;
@@ -1496,7 +1503,7 @@ bool PeeringState::check_prior_readable_down_osds(const OSDMapRef& map)
       ++p;
     }
   }
-  if (changed && prior_readable_down_osds.empty()) {
+  if (allow_clear && changed && prior_readable_down_osds.empty()) {
     psdout(10) << " empty prior_readable_down_osds, clearing ub" << dendl;
     clear_prior_readable_until_ub();
     return true;
@@ -5104,6 +5111,12 @@ void PeeringState::init(
     pg_log.set_missing_may_contain_deletes();
   }
 
+  // The history we were given carries the prior interval's read lease
+  // bound (relative to now).  Restore it as our own absolute bound so
+  // on_new_interval() does not refresh it down to zero and wipe it.
+  prior_readable_until_ub =
+    info.history.get_prior_readable_until_ub(pl->get_mnow());
+
   on_new_interval();
 
   dirty_info = true;
@@ -6200,7 +6213,8 @@ boost::statechart::result PeeringState::Peering::react(const AdvMap& advmap)
   }
 
   ps->adjust_need_up_thru(advmap.osdmap);
-  ps->check_prior_readable_down_osds(advmap.osdmap);
+  // don't clear prior_readable_until_ub until we activate
+  ps->check_prior_readable_down_osds(advmap.osdmap, false);
 
   return forward_event();
 }
@@ -8086,7 +8100,7 @@ boost::statechart::result PeeringState::Active::react(const AdvMap& advmap)
 
   pl->publish_stats_to_osd();
 
-  if (ps->check_prior_readable_down_osds(advmap.osdmap)) {
+  if (ps->check_prior_readable_down_osds(advmap.osdmap, true)) {
     pl->recheck_readable();
   }
 
@@ -8953,7 +8967,8 @@ void PeeringState::GetInfo::get_infos()
     }
   }
 
-  ps->check_prior_readable_down_osds(ps->get_osdmap());
+  // don't clear prior_readable_until_ub until we activate
+  ps->check_prior_readable_down_osds(ps->get_osdmap(), false);
 
   pl->publish_stats_to_osd();
 }

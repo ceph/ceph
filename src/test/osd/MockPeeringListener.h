@@ -190,8 +190,13 @@ class MockPeeringListener : public PeeringState::PeeringListener {
   void send_pg_created(pg_t pgid) override {
     pg_created_sent = true;
   }
+  // Monotonic time relative to this (simulated) OSD's startup, as returned
+  // by OSDService::get_mnow().  Tests can set this to simulate OSDs that have
+  // been running for different lengths of time.
+  ceph::signedspan mnow = ceph::signedspan::zero();
+
   ceph::signedspan get_mnow() const override {
-    return ceph::signedspan::zero();
+    return mnow;
   }
 
   HeartbeatStampsRef get_hb_stamps(int peer) override {
