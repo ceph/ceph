@@ -137,6 +137,7 @@ public:
   ~RGWPutMetadataBucket_ObjStore_SWIFT() override {}
 
   int get_params(optional_yield y) override;
+  bool sets_acl() const override;
   void send_response() override;
 };
 

@@ -1,0 +1,21 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A Swift container `POST` that sets `X-Container-Read` or
+          `X-Container-Write` now builds the container's new ACL for the bucket's
+          owner, as the bucket info records it, with full control for that owner. The
+          new ACL was built for the request's owner.
+        - |
+          Only a Swift container's owner, or a user granted `admin` in the
+          owner's Swift account ACL, may now set `X-Container-Read` or
+          `X-Container-Write` with a container `POST`. Other users that may write
+          to the container get `403` for it; they may still set the container's
+          metadata. The request is also checked as an S3 `PutBucketAcl` request that
+          gives the ACL in its body, without a canned ACL (`s3:x-amz-acl` is empty),
+          is checked: bucket and identity policies apply to it as they apply to that
+          request, and account users need a policy that allows it. A subuser needs
+          `full` access, the level that includes the access control policy (see the
+          subuser access levels in `doc/radosgw/admin.rst`); `write` and
+          `readwrite` subusers are refused.

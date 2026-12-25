@@ -210,6 +210,15 @@ enables anonymous users to either read from or write to the container.
 	  endpoint to the URL suffix ``/v1/AUTH_%(tenant_id)s``
 	  (instead of just ``/v1``).
 
+Only the container's owner, or a user granted ``admin`` in the owner's account
+ACL (the Swift account ACL that the account's owner sets with
+``X-Account-Access-Control``), may set ``X-Container-Read`` or
+``X-Container-Write``. The request is also checked as an S3 ``PutBucketAcl``
+request is: bucket and identity policies apply, and a user of an IAM account
+needs a policy that allows ``s3:PutBucketAcl``. Write permission on a
+container covers adding or updating its metadata, but not its ACLs. A subuser
+needs ``full`` access to set them.
+
 
 Syntax
 ~~~~~~
