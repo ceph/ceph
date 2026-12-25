@@ -329,7 +329,8 @@ void PGLog::proc_replica_log(
     ec_optimizations_enabled,
     pool.get_relative_shard(from.shard),
     this,
-    lu);
+    lu,
+    &log);
 
   if (lu < oinfo.last_update) {
     dout(10) << " peer osd." << from << " last_update now " << lu << dendl;
