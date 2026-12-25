@@ -5591,6 +5591,10 @@ Then run the following:
     def apply_rbd_mirror(self, spec: ServiceSpec) -> str:
         return self._apply(spec)
 
+    @handle_orch_error
+    def apply_cephfs_mirror(self, spec: ServiceSpec) -> str:
+        return self._apply(spec)
+
     def _check_nfs_clients_per_pool(self, spec: NFSServiceSpec) -> None:
         """clients_per_pool may be enabled or grown, never shrunk or removed.
 
