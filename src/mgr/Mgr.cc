@@ -926,6 +926,7 @@ int Mgr::call(
 	    f->dump_unsigned("mgrmap_epoch", mm.get_epoch());
 	    });
         f->dump_bool("initialized", initialized);
+        server.dump_stats_period(f);
 	f->open_array_section("pending_modules");
         for (auto& mod : py_module_registry->get_pending_modules()) {
           f->dump_string("module", mod);

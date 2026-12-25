@@ -132,6 +132,12 @@ DaemonServer::DaemonServer(MonClient *monc_,
         g_conf().get_val<int64_t>("mgr_stats_period")))
 {
   g_conf().add_observer(this);
+  {
+    // pick up a mgr_stats_period change that landed before add_observer()
+    std::lock_guard l(lock);
+    stats_autotuner->set_baseline_period(
+      g_conf().get_val<int64_t>("mgr_stats_period"));
+  }
   /* define op size and time for mgr daemon */
   op_tracker.set_complaint_and_threshold(cct->_conf->mgr_op_complaint_time,
                                          cct->_conf->mgr_op_log_threshold);
@@ -313,6 +319,16 @@ entity_addrvec_t DaemonServer::get_myaddrs() const
   return msgr->get_myaddrs();
 }
 
+void DaemonServer::dump_stats_period(ceph::Formatter *f)
+{
+  std::lock_guard l(lock);
+  f->open_object_section("stats_period");
+  f->dump_int("current", stats_autotuner->get_period());
+  f->dump_int("configured", stats_autotuner->get_baseline_period());
+  f->dump_bool("autotune", g_conf().get_val<bool>("mgr_stats_period_autotune"));
+  f->close_section();
+}
+
 bool DaemonServer::ms_handle_fast_authentication(Connection *con)
 {
   auto s = ceph::make_ref<MgrSession>(cct);
@@ -429,6 +445,12 @@ void DaemonServer::dump_pg_ready(ceph::Formatter *f)
   f->dump_bool("pg_ready", pgmap_ready.load());
 }
 
+int64_t DaemonServer::get_stats_period()
+{
+  std::lock_guard l(lock);
+  return stats_autotuner->get_period();
+}
+
 void DaemonServer::maybe_ready(int32_t osd_id)
 {
   if (pgmap_ready.load()) {
@@ -485,24 +507,20 @@ void DaemonServer::tick()
 
 void DaemonServer::maybe_adjust_stats_period() {
   int64_t queue_depth = msgr->get_dispatch_queue_len();
-  int64_t current_period = g_conf().get_val<int64_t>("mgr_stats_period");
+  int64_t current_period = stats_autotuner->get_period();
   int64_t queue_threshold = g_conf().get_val<int64_t>("mgr_stats_period_autotune_queue_threshold");
   auto result = stats_autotuner->evaluate_adjustment(queue_depth, current_period, queue_threshold);
 
   if (result.new_period != current_period) {
-    dout(10) << "Adjusting mgr_stats_period from " << current_period
+    dout(1) << "Adjusting mgr_stats_period from " << current_period
       << " to " << result.new_period << " seconds ("
       << result.reason_str()
       << ")" << dendl;
 
-    std::stringstream ss;
-    int r = cct->_conf.set_val("mgr_stats_period", std::to_string(result.new_period), &ss);
-    if (r != 0) {
-      derr << "Failed to update mgr_stats_period: " << ss.str() << dendl;
-      return;
+    stats_autotuner->set_period(result.new_period);
+    for (auto &c : daemon_connections) {
+      _send_configure(c);
     }
-    stats_autotuner->record_our_change(result.new_period);  // Track that we made this change
-    cct->_conf.apply_changes(nullptr);
   }
 }
 
@@ -3320,7 +3338,7 @@ void DaemonServer::_prune_pending_service_map()
 void DaemonServer::send_report()
 {
   if (!pgmap_ready) {
-    if (ceph_clock_now() - started_at > g_conf().get_val<int64_t>("mgr_stats_period") * 4.0) {
+    if (ceph_clock_now() - started_at > stats_autotuner->get_period() * 4.0) {
       pgmap_ready = true;
       reported_osds.clear();
       dout(1) << "Giving up on OSDs that haven't reported yet, sending "
@@ -3838,27 +3856,34 @@ std::vector<std::string> DaemonServer::get_tracked_keys() const noexcept
 {
   return {
     "mgr_stats_threshold"s,
-    "mgr_stats_period"s
+    "mgr_stats_period"s,
+    "mgr_stats_period_autotune"s
   };
 }
 
 void DaemonServer::handle_conf_change(const ConfigProxy& conf,
 				      const std::set <std::string> &changed)
 {
-
-  if (changed.count("mgr_stats_threshold") || changed.count("mgr_stats_period")) {
+  // A new mgr_stats_period becomes the baseline; toggling autotune drops
+  // any tuned period back to it.
+  const bool reset_period = changed.contains("mgr_stats_period") ||
+                            changed.contains("mgr_stats_period_autotune");
+  if (changed.contains("mgr_stats_threshold") || reset_period) {
     dout(4) << "Updating stats threshold/period on "
             << daemon_connections.size() << " clients" << dendl;
-    if (changed.count("mgr_stats_period")) {
-      int64_t new_period = g_conf().get_val<int64_t>("mgr_stats_period");
-      if (stats_autotuner->was_changed_by_user(new_period)) {
-        stats_autotuner->set_baseline_period(new_period); // user changed
-      }
-    }
     // Send a fresh MMgrConfigure to all clients, so that they can follow
     // the new policy for transmitting stats
-    finisher.queue(new LambdaContext([this](int r) {
+    finisher.queue(new LambdaContext([this, reset_period](int r) {
       std::lock_guard l(lock);
+      if (reset_period) {
+        const auto period = g_conf().get_val<int64_t>("mgr_stats_period");
+        if (stats_autotuner->get_period() != period) {
+          dout(1) << "Resetting mgr_stats_period from "
+                  << stats_autotuner->get_period() << " to configured "
+                  << period << " seconds" << dendl;
+        }
+        stats_autotuner->set_baseline_period(period);
+      }
       for (auto &c : daemon_connections) {
         _send_configure(c);
       }
@@ -3871,7 +3896,7 @@ void DaemonServer::_send_configure(ConnectionRef c)
   ceph_assert(ceph_mutex_is_locked_by_me(lock));
 
   auto configure = make_message<MMgrConfigure>();
-  configure->stats_period = g_conf().get_val<int64_t>("mgr_stats_period");
+  configure->stats_period = stats_autotuner->get_period();
   configure->stats_threshold = g_conf().get_val<int64_t>("mgr_stats_threshold");
 
   if (c->peer_is_osd()) {

@@ -316,6 +316,7 @@ public:
   int init(uint64_t gid, entity_addrvec_t client_addrs);
 
   entity_addrvec_t get_myaddrs() const;
+  void dump_stats_period(ceph::Formatter *f);
 
   DaemonServer(MonClient *monc_,
                Finisher &finisher_,
@@ -370,6 +371,7 @@ public:
   void log_access_denied(std::shared_ptr<CommandContext>& cmdctx,
                          MgrSession* session, std::stringstream& ss);
   void dump_pg_ready(ceph::Formatter *f);
+  int64_t get_stats_period();
 
   bool asok_command(std::string_view admin_command,
                     const cmdmap_t& cmdmap,
@@ -377,10 +379,13 @@ public:
                     std::ostream& ss);
 };
 
+// Guarded by DaemonServer::lock. The tuned period goes to daemons in
+// MMgrConfigure and is never written to the config, so it can't mask
+// the operator's mgr_stats_period.
 class StatsAutotuner {
 private:
   int64_t baseline_period;
-  int64_t changed_stats_period;
+  int64_t current_period;
   utime_t last_period_check;
   
   static constexpr int64_t MAX_PERIOD = 60;
@@ -389,19 +394,15 @@ private:
   
 public:
   explicit StatsAutotuner(int64_t baseline) 
-    : baseline_period(baseline), changed_stats_period(baseline) {}
-  
-  void set_baseline_period(int64_t period) { 
-    baseline_period = changed_stats_period = period; 
+    : baseline_period(baseline), current_period(baseline) {}
+
+  void set_baseline_period(int64_t period) {
+    baseline_period = current_period = period;
   }
 
-  void record_our_change(int64_t new_period) {
-    changed_stats_period = new_period;  // We changed it
-  }
-
-  bool was_changed_by_user(int64_t current_period) const {
-    return changed_stats_period != current_period;
-  }
+  int64_t get_period() const { return current_period; }
+  int64_t get_baseline_period() const { return baseline_period; }
+  void set_period(int64_t period) { current_period = period; }
   
   bool should_check_now(utime_t now, double tick_period) {
     if (now - last_period_check > tick_period * 5) {
