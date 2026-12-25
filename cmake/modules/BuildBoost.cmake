@@ -205,6 +205,19 @@ function(do_build_boost root_dir version)
       URL_HASH SHA256=${boost_sha256}
       DOWNLOAD_NO_PROGRESS 1)
   endif()
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "ppc64le|powerpc64le")
+    # Boost.Context's ppc64 asm only saves/restores the GPRs (and v31) across
+    # a context switch, which corrupts f14-f31 and v20-v31 (non-volatile in
+    # the ppc64 ELF ABI). PatchBoostPPC64Le.cmake replaces the asm files with
+    # the fixed ones from https://github.com/boostorg/context/pull/348.
+    # This is outside the download branch on purpose: source tarballs (and
+    # hence SRPMs) bundle Boost as src/boost and never download it.
+    # Drop this once the bundled Boost includes that fix.
+    list(APPEND source_dir
+      PATCH_COMMAND ${CMAKE_COMMAND}
+        -DBOOST_CONTEXT_ASM_DIR=<SOURCE_DIR>/libs/context/src/asm
+        -P ${CMAKE_MODULE_PATH}/PatchBoostPPC64Le.cmake)
+  endif()
   # build all components in a single shot
   include(ExternalProject)
   ExternalProject_Add(Boost
