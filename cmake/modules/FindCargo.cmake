@@ -13,7 +13,7 @@ if(CARGO_EXECUTABLE)
     OUTPUT_VARIABLE _cargo_version_output
     ERROR_QUIET
     OUTPUT_STRIP_TRAILING_WHITESPACE)
-  # ex: "cargo 1.91.0 (840b83a10 2025-07-30)"
+  # ex: "cargo 1.95.0 (f2d3ce0bd 2026-03-21)"
   string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" CARGO_VERSION "${_cargo_version_output}")
 endif()
 

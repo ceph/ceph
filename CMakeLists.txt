@@ -786,9 +786,9 @@ if(WITH_RADOSGW)
   message(STATUS "ssl soname: ${LIBSSL_SONAME}")
   message(STATUS "crypto soname: ${LIBCRYPTO_SONAME}")
   if(WITH_RADOSGW_LANCEDB)
-    find_package(Cargo 1.91)
+    find_package(Cargo 1.95)
     if(NOT Cargo_FOUND)
-      message(FATAL_ERROR "lancedb requires cargo >= 1.91. run install-deps.sh to install it, "
+      message(FATAL_ERROR "lancedb requires cargo >= 1.95. run install-deps.sh to install it, "
         "or build with -DWITH_RADOSGW_LANCEDB=OFF")
     endif()
   endif(WITH_RADOSGW_LANCEDB)

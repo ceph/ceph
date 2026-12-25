@@ -165,15 +165,33 @@ ENDOFKEY
     fi
 }
 
-function install_recent_cargo_on_ubuntu {
-    local new=$1
-    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y cargo-$new
-    $SUDO update-alternatives --remove-all cargo || true
-    # later on, Build-Depends: cargo in debian/control will install the cargo package
-    # for /usr/bin/cargo. use update-alternatives to create a symlink at /usr/local/bin/cargo
-    # so that it a) doesn't conflict and b) takes precedence over the default version
-    $SUDO update-alternatives --install /usr/local/bin/cargo cargo /usr/bin/cargo-$new 1
-    $SUDO update-alternatives --auto cargo
+function install_recent_rust_on_ubuntu {
+    ci_debug "Running install_recent_rust_on_ubuntu() in install-deps.sh"
+    # the rust toolchains that ubuntu packages are older than what building
+    # lancedb for rgw requires, so install the toolchain with rustup
+    local version=$1
+    local rustup_home=/usr/local/rustup
+    local cargo_home=/usr/local/cargo
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates
+    curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+        https://sh.rustup.rs --output $DIR/rustup-init.sh
+    $SUDO env RUSTUP_HOME=$rustup_home CARGO_HOME=$cargo_home \
+        sh $DIR/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain $version
+    # later on, Build-Depends: cargo in debian/control will install the cargo and
+    # rustc packages for /usr/bin/cargo and /usr/bin/rustc. use update-alternatives
+    # to create symlinks in /usr/local/bin so that they a) don't conflict and
+    # b) take precedence over the default versions. the links point to the
+    # binaries of the toolchain and not to the rustup proxies, so the build
+    # does not depend on RUSTUP_HOME
+    local tool
+    for tool in cargo rustc rustdoc; do
+        local path
+        path=$($SUDO env RUSTUP_HOME=$rustup_home CARGO_HOME=$cargo_home \
+            $cargo_home/bin/rustup which --toolchain $version $tool)
+        $SUDO update-alternatives --remove-all $tool || true
+        $SUDO update-alternatives --install /usr/local/bin/$tool $tool $path 1
+        $SUDO update-alternatives --auto $tool
+    done
 }
 
 function ensure_python3_sphinx_on_ubuntu {
@@ -542,11 +560,15 @@ else
                 $SUDO apt-get install -y gcc
 		ensure_decent_gcc_on_ubuntu 12 jammy
                 [ ! $NO_BOOST_PKGS ] && install_boost_on_ubuntu jammy
-                install_recent_cargo_on_ubuntu 1.91
+                install_recent_rust_on_ubuntu 1.95
                 ;;
             *Noble*)
                 $SUDO apt-get install -y gcc
-                install_recent_cargo_on_ubuntu 1.91
+                install_recent_rust_on_ubuntu 1.95
+                ;;
+            *Resolute*)
+                $SUDO apt-get install -y gcc
+                install_recent_rust_on_ubuntu 1.95
                 ;;
             *)
                 $SUDO apt-get install -y gcc
