@@ -1042,8 +1042,8 @@ class RgwUser(RgwRESTController):
             if detailed:
                 for user in result['keys']:
                     users.append(self._get(user, daemon_name=daemon_name, stats=False))
-                return users
-            users.extend(result['keys'])
+            else:
+                users.extend(result['keys'])
             if not result['truncated']:
                 break
             # Make sure there is a marker.

@@ -498,6 +498,46 @@ class RgwUserControllerTestCase(ControllerTestCase):
 
     @patch('dashboard.controllers.rgw.RgwRESTController.proxy')
     @patch.object(RgwUser, '_keys_allowed')
+    def test_user_list_detailed_with_marker(self, keys_allowed, mock_proxy):
+        keys_allowed.return_value = True
+        mock_proxy.side_effect = [{
+            'count': 2,
+            'keys': ['test1', 'test2'],
+            'marker': 'foo:bar',
+            'truncated': True
+        }, {
+            'uid': 'test1',
+            'full_user_id': 'test1',
+            'email': '',
+            'keys': [],
+            'swift_keys': []
+        }, {
+            'uid': 'test2',
+            'full_user_id': 'test2',
+            'email': '',
+            'keys': [],
+            'swift_keys': []
+        }, {
+            'count': 1,
+            'keys': ['test3'],
+            'truncated': False
+        }, {
+            'uid': 'test3',
+            'full_user_id': 'test3',
+            'email': '',
+            'keys': [],
+            'swift_keys': []
+        }]
+        self._get('/test/api/rgw/user?detailed=true')
+        self.assertStatus(200)
+        result = self.json_body()
+        self.assertEqual(len(result), 3)
+        self.assertEqual(result[0]['uid'], 'test1')
+        self.assertEqual(result[1]['uid'], 'test2')
+        self.assertEqual(result[2]['uid'], 'test3')
+
+    @patch('dashboard.controllers.rgw.RgwRESTController.proxy')
+    @patch.object(RgwUser, '_keys_allowed')
     def test_user_get_with_keys(self, keys_allowed, mock_proxy):
         keys_allowed.return_value = True
         mock_proxy.return_value = {
