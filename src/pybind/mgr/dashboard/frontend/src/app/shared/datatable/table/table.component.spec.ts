@@ -2,6 +2,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { FormsModule, ReactiveFormsModule } from '@angular/forms';
 import { By } from '@angular/platform-browser';
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
+import { ActivatedRoute, Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
 import { NgbDropdownModule, NgbTooltipModule } from '@ng-bootstrap/ng-bootstrap';
@@ -1097,4 +1098,321 @@ describe('TableComponent', () => {
       expect(component.expanded).toEqual(component.data[3]);
     });
   });
+});
+
+describe('TableComponent preserveStateInRoute', () => {
+  let component: TableComponent;
+  let fixture: ComponentFixture<TableComponent>;
+  let router: Router;
+  let queryParams: Record<string, string>;
+  let navigateSpy: jest.SpyInstance;
+
+  const createFakeData = (n: number) => {
+    const data = [];
+    for (let i = 0; i < n; i++) {
+      data.push({
+        a: i,
+        b: i * 10,
+        c: !!(i % 2)
+      });
+    }
+    return data;
+  };
+
+  const createComponent = (params: Record<string, string> = {}, serverSide = false) => {
+    queryParams = params;
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      declarations: [TableComponent, TablePaginationComponent],
+      imports: [
+        BrowserAnimationsModule,
+        FormsModule,
+        ReactiveFormsModule,
+        ComponentsModule,
+        RouterTestingModule,
+        NgbDropdownModule,
+        PipesModule,
+        TableModule,
+        ButtonModule,
+        NgbTooltipModule
+      ],
+      providers: [
+        {
+          provide: ActivatedRoute,
+          useValue: {
+            get snapshot() {
+              return { queryParams };
+            }
+          }
+        }
+      ],
+      schemas: [NO_ERRORS_SCHEMA]
+    });
+    fixture = TestBed.createComponent(TableComponent);
+    component = fixture.componentInstance;
+    router = TestBed.inject(Router);
+    navigateSpy = jest.spyOn(router, 'navigate').mockResolvedValue(true);
+
+    component.preserveStateInRoute = true;
+    component.serverSide = serverSide;
+    component.autoReload = -1;
+    component.data = createFakeData(30);
+    component.columns = [
+      { prop: 'a', name: 'Index', filterable: true },
+      { prop: 'b', name: 'Index times ten' },
+      {
+        prop: 'c',
+        name: 'Odd?',
+        filterable: true,
+        filterOptions: ['true', 'false'],
+        filterInitValue: 'true'
+      }
+    ];
+    component.extraFilterableColumns = [
+      {
+        name: 'Parity',
+        prop: 'c',
+        filterOptions: ['even', 'odd'],
+        filterInitValue: 'even',
+        filterPredicate: (row, value) => (value === 'even' ? !row.c : !!row.c)
+      }
+    ];
+    component.ngAfterViewInit();
+  };
+
+  afterEach(() => {
+    navigateSpy?.mockRestore();
+  });
+
+  it('should leave existing behavior untouched when preserveStateInRoute is false', () => {
+    createComponent({ search: '12', page: '3', limit: '5' });
+    component.preserveStateInRoute = false;
+    component.ngOnInit();
+    component.useData();
+
+    expect(component.search).toBe('');
+    expect(component.model.currentPage).toBe(1);
+    expect(component.model.pageLength).toBe(10);
+    expect(navigateSpy).not.toHaveBeenCalled();
+  });
+
+  it('should restore search, page, limit, cleared default filters, and customFilters (client-side)', () => {
+    createComponent({
+      search: 'osd',
+      page: '2',
+      limit: '5',
+      Parity: 'none',
+      'Odd?': 'false',
+      customFilters: 'tag:fast'
+    });
+    component.customFilter = true;
+    // Matching rows must exist before ngOnInit -> useData() so page 2 is not clamped away.
+    component.data = createFakeData(40).map((row) => ({
+      ...row,
+      tag: 'fast',
+      note: 'osd'
+    }));
+    component.columns = [...component.columns, { prop: 'note', name: 'Note' }];
+    component.ngOnInit();
+
+    expect(component.search).toBe('osd');
+    expect(component.model.pageLength).toBe(5);
+    expect(component.limit).toBe(5);
+
+    const parity = component.columnFilters.find((f) => f.column.name === 'Parity');
+    const odd = component.columnFilters.find((f) => f.column.name === 'Odd?');
+    expect(parity?.value).toBeUndefined();
+    expect(odd?.value?.raw).toBe('false');
+    expect(component.customFilters).toEqual([{ id: 0, key: 'tag', value: 'fast' }]);
+    expect(component.model.currentPage).toBe(2);
+  });
+
+  it('should clamp restored page when filtered results shrink (client-side)', () => {
+    createComponent({
+      page: '9',
+      limit: '5',
+      // Force a small result set so page 9 is out of range.
+      'Odd?': 'true'
+    });
+    component.ngOnInit();
+    component.useData();
+
+    const maxPage = Math.max(1, Math.ceil(component.rows.length / 5));
+    expect(component.model.currentPage).toBe(maxPage);
+    expect(component.model.currentPage).toBeLessThan(9);
+  });
+
+  it('should restore search, customFilters, offset and limit before reload for server-side tables', () => {
+    createComponent(
+      {
+        search: 'gateway',
+        page: '3',
+        limit: '25',
+        customFilters: 'name:nvme'
+      },
+      true
+    );
+    component.customFilter = true;
+    const fetchSpy = jest.fn();
+    component.fetchData.subscribe(fetchSpy);
+
+    component.ngOnInit();
+
+    expect(component.search).toBe('gateway');
+    expect(component.userConfig.search).toBe('gateway');
+    expect(component.userConfig.limit).toBe(25);
+    expect(component.userConfig.offset).toBe(2);
+    expect(component.model.currentPage).toBe(3);
+    expect(component.model.pageLength).toBe(25);
+    expect(component.customFilters).toEqual([{ id: 0, key: 'name', value: 'nvme' }]);
+    // autoReload = -1 skips the initial reload; force one to assert restored context.
+    component.reloadData();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const ctx: CdTableFetchDataContext = fetchSpy.mock.calls[0][0];
+    expect(ctx.search).toBe('gateway');
+    expect(ctx.pageInfo.limit).toBe(25);
+    expect(ctx.pageInfo.offset).toBe(2);
+  });
+
+  it('should sync state to query params on search/filter/page changes', () => {
+    createComponent();
+    component.customFilter = true;
+    component.ngOnInit();
+    component.useData();
+    navigateSpy.mockClear();
+
+    component.updateFilter('osd');
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: expect.objectContaining({ search: 'osd', Parity: 'even', 'Odd?': 'true' }),
+        queryParamsHandling: 'merge',
+        replaceUrl: true
+      })
+    );
+
+    navigateSpy.mockClear();
+    const parity = component.columnFilters.find((f) => f.column.name === 'Parity');
+    component.onRemoveFilter({
+      isCustom: false,
+      id: 'std_Parity',
+      name: 'Parity',
+      value: parity.value.formatted,
+      original: parity
+    });
+    const filterCall = navigateSpy.mock.calls.find(
+      (call) => call[1]?.queryParams?.Parity === 'none'
+    );
+    expect(filterCall).toBeTruthy();
+    expect(filterCall[1].replaceUrl).toBe(true);
+
+    navigateSpy.mockClear();
+    component.model.pageLength = 5;
+    component.onPageChange(2);
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: expect.objectContaining({
+          page: 2,
+          limit: 5
+        }),
+        replaceUrl: true
+      })
+    );
+  });
+
+  it('should not write query params when limit is unlimited (0) except limit itself', () => {
+    createComponent();
+    component.ngOnInit();
+    component.limit = 0;
+    component.model.pageLength = 0;
+    component.model.currentPage = 3;
+    component.search = '';
+    navigateSpy.mockClear();
+
+    component.onPageChange(1);
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: expect.objectContaining({
+          page: null,
+          limit: 0
+        })
+      })
+    );
+  });
+
+  it('should save and restore scroll position via sessionStorage', () => {
+    sessionStorage.clear();
+    const scrollSpy = jest.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const rafSpy = jest
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        cb(0);
+        return 0;
+      });
+
+    createComponent();
+    jest.spyOn(router, 'url', 'get').mockReturnValue('/configuration');
+    Object.defineProperty(window, 'scrollY', { value: 240, configurable: true });
+    component.ngOnInit();
+    component.ngOnDestroy();
+
+    expect(sessionStorage.getItem('cd-table-scroll:/configuration')).toBe('240');
+
+    const second = createComponentAndReturn();
+    jest.spyOn(TestBed.inject(Router), 'url', 'get').mockReturnValue('/configuration');
+    second.component.ngOnInit();
+    second.component.useData();
+
+    expect(scrollSpy).toHaveBeenCalledWith(0, 240);
+    expect(sessionStorage.getItem('cd-table-scroll:/configuration')).toBeNull();
+
+    scrollSpy.mockRestore();
+    rafSpy.mockRestore();
+    second.fixture.destroy();
+  });
+
+  const createComponentAndReturn = () => {
+    queryParams = {};
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      declarations: [TableComponent, TablePaginationComponent],
+      imports: [
+        BrowserAnimationsModule,
+        FormsModule,
+        ReactiveFormsModule,
+        ComponentsModule,
+        RouterTestingModule,
+        NgbDropdownModule,
+        PipesModule,
+        TableModule,
+        ButtonModule,
+        NgbTooltipModule
+      ],
+      providers: [
+        {
+          provide: ActivatedRoute,
+          useValue: {
+            get snapshot() {
+              return { queryParams };
+            }
+          }
+        }
+      ],
+      schemas: [NO_ERRORS_SCHEMA]
+    });
+    const nextFixture = TestBed.createComponent(TableComponent);
+    const nextComponent = nextFixture.componentInstance;
+    nextComponent.preserveStateInRoute = true;
+    nextComponent.autoReload = -1;
+    nextComponent.data = createFakeData(30);
+    nextComponent.columns = [
+      { prop: 'a', name: 'Index', filterable: true },
+      { prop: 'b', name: 'Index times ten' },
+      { prop: 'c', name: 'Odd?', filterable: true }
+    ];
+    nextComponent.ngAfterViewInit();
+    return { fixture: nextFixture, component: nextComponent };
+  };
 });

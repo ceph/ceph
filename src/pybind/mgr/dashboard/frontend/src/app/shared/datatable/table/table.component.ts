@@ -1,20 +1,24 @@
 import {
+  AfterContentInit,
   AfterViewInit,
   ChangeDetectionStrategy,
   ChangeDetectorRef,
   Component,
   ContentChild,
+  ElementRef,
   EventEmitter,
   Input,
   OnChanges,
   OnDestroy,
   OnInit,
+  Optional,
   Output,
   PipeTransform,
   SimpleChanges,
   TemplateRef,
   ViewChild
 } from '@angular/core';
+import { ActivatedRoute, NavigationEnd, Params, Router } from '@angular/router';
 
 import { TableHeaderItem, TableItem, TableModel, TableRowSize } from 'carbon-components-angular';
 import _ from 'lodash';
@@ -40,7 +44,7 @@ import { CdUserConfig } from '~/app/shared/models/cd-user-config';
 import { TimerService } from '~/app/shared/services/timer.service';
 import { TableActionsComponent } from '../table-actions/table-actions.component';
 import { TableDetailDirective } from '../directives/table-detail.directive';
-import { filter, map } from 'rxjs/operators';
+import { filter, map, take } from 'rxjs/operators';
 import { CdSortDirection } from '../../enum/cd-sort-direction';
 import { CdSortPropDir } from '../../models/cd-sort-prop-dir';
 import { EditState } from '../../models/cd-table-editing';
@@ -48,6 +52,7 @@ import { CdFormGroup } from '../../forms/cd-form-group';
 import { FormControl } from '@angular/forms';
 
 const TABLE_LIST_LIMIT = 10;
+const TABLE_SCROLL_STORAGE_PREFIX = 'cd-table-scroll:';
 type TPaginationInput = { page: number; size: number; filteredData: any[] };
 type TPaginationOutput = { start: number; end: number };
 
@@ -58,7 +63,9 @@ type TPaginationOutput = { start: number; end: number };
   changeDetection: ChangeDetectionStrategy.OnPush,
   standalone: false
 })
-export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestroy {
+export class TableComponent
+  implements AfterContentInit, AfterViewInit, OnInit, OnChanges, OnDestroy
+{
   @ViewChild('tableCellBoldTpl', { static: true })
   tableCellBoldTpl: TemplateRef<any>;
   @ViewChild('sparklineTpl', { static: true })
@@ -238,6 +245,14 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   // Support server-side pagination/sorting/etc.
   @Input()
   serverSide = false;
+
+  /**
+   * Persist search / page / limit / filters / customFilters in the current
+   * route's query params so state survives reload and edit/detail navigation.
+   * Enabled by default; set to `false` to opt out (e.g. modal/embedded tables).
+   */
+  @Input()
+  preserveStateInRoute = true;
 
   @Input()
   size: TableRowSize = 'md';
@@ -520,6 +535,16 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   selectedFilters: CdTableColumnSelectedFilter = {};
   stagedCustomFilters: CdTableCustomColumnFilter[] = [];
 
+  /** Column filter names whose default `filterInitValue` was explicitly cleared. */
+  private clearedDefaultFilters = new Set<string>();
+  /** Allow syncing to the route only after initial restore has finished. */
+  private routeStateReady = false;
+  /** 1-based page from the route; applied/clamped for client-side tables in useData(). */
+  private pendingRoutePage: number | null = null;
+  /** Stable list path used as the scroll sessionStorage key (e.g. `/configuration`). */
+  private scrollBasePath: string | null = null;
+  private pendingScrollRestore = false;
+
   get activeFilters() {
     const standard: CdTableActiveColumnFilter[] = this.columnFilters
       .filter((filter) => filter.value)
@@ -555,7 +580,10 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   constructor(
     // private ngZone: NgZone,
     private cdRef: ChangeDetectorRef,
-    private timerService: TimerService
+    private timerService: TimerService,
+    private elementRef: ElementRef<HTMLElement>,
+    @Optional() private router?: Router,
+    @Optional() private route?: ActivatedRoute
   ) {}
 
   static prepareSearch(search: string) {
@@ -566,6 +594,13 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
       });
     }
     return search.split(' ').filter((word) => word);
+  }
+
+  ngAfterContentInit(): void {
+    // Projected table-actions don't inherit @Input from cd-table; wire preserve flag before view check.
+    if (this.tableActions) {
+      this.tableActions.preserveStateInRoute = this.preserveStateInRoute;
+    }
   }
 
   ngAfterViewInit(): void {
@@ -754,6 +789,16 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
     this.filterHiddenColumns();
     this.initColumnFilters();
     this.updateColumnFilterOptions();
+
+    // Restore route state before the initial reload so server-side tables fire
+    // only one API request with the restored search/pagination/filters.
+    if (this.preserveStateInRoute && this.router && this.route) {
+      this.scrollBasePath = this.getRoutePath(this.router.url);
+      this.pendingScrollRestore = this.hasStoredScroll();
+      this.restoreStateFromRoute();
+    }
+    this.routeStateReady = true;
+
     // Notify all subscribers to reset their current selection.
     this.updateSelection.emit(new CdTableSelection());
     // Load the data table content every N ms or at least once.
@@ -984,6 +1029,11 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
       if (this.stagedFilters.hasOwnProperty(filterName)) {
         filter.value = this.stagedFilters[filterName];
         this.selectedFilter = filter;
+        if (filter.value?.raw !== undefined) {
+          this.clearedDefaultFilters.delete(filterName);
+        } else if (filter.column.filterInitValue != null) {
+          this.clearedDefaultFilters.add(filterName);
+        }
       }
     });
     this.stagedFilters = {};
@@ -1012,10 +1062,14 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
       this.customFilterChange.emit(this.customFilters);
       this.updateFilter();
     } else {
-      const filterName = filter.original.name;
-      filter.original.value = undefined;
+      const columnFilter = filter.original as CdTableColumnFilter;
+      const filterName = columnFilter.column.name;
+      columnFilter.value = undefined;
       this.selectedFilters[filterName] = undefined;
       delete this.stagedFilters[filterName];
+      if (columnFilter.column.filterInitValue != null) {
+        this.clearedDefaultFilters.add(filterName);
+      }
       if (this.selectedFilter?.column.name === filterName) {
         this.selectedFilter = undefined;
       }
@@ -1147,6 +1201,22 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   }
 
   ngOnDestroy() {
+    if (this.preserveStateInRoute && this.router) {
+      this.saveScrollPosition();
+      // Outside _subscriptions: destroy often runs before NavigationEnd, so a
+      // take(1) here can still clear scroll when leaving the list (e.g. /pools).
+      this.router.events
+        .pipe(
+          filter((event): event is NavigationEnd => event instanceof NavigationEnd),
+          take(1)
+        )
+        .subscribe((event) => {
+          const nextPath = this.getRoutePath(event.urlAfterRedirects);
+          if (this.scrollBasePath && !nextPath.startsWith(this.scrollBasePath)) {
+            this.clearStoredScroll();
+          }
+        });
+    }
     if (this.reloadSubscriber) {
       this.reloadSubscriber.unsubscribe();
     }
@@ -1203,10 +1273,12 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
       } else {
         this.userConfig.limit = value;
       }
+      this.model.pageLength = this.userConfig.limit;
     }
     if (this.serverSide) {
       this.reloadData();
     }
+    this.syncStateToRoute();
   }
 
   reloadData() {
@@ -1253,10 +1325,12 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
     if (this.serverSide) {
       this.loadingIndicator = true;
       this.reloadData();
+      this.syncStateToRoute();
       return;
     }
 
     this.doPagination({});
+    this.syncStateToRoute();
   }
 
   doPagination({
@@ -1314,12 +1388,24 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
       return; // Wait for data
     }
     this.updateColumnFilterOptions();
+    if (this.preserveStateInRoute && !this.serverSide) {
+      this.applyClientRoutePagination();
+    }
     this.updateFilter();
+    if (this.preserveStateInRoute && !this.serverSide) {
+      this.clampCurrentPage();
+    }
     this.reset();
     this.doSorting();
+    if (this.preserveStateInRoute && !this.serverSide) {
+      this.clampCurrentPage();
+    }
     this.updateSelected();
     this.updateExpanded();
     this.toggleExpandRow();
+    if (this.preserveStateInRoute && this.pendingScrollRestore) {
+      this.restoreScrollPosition();
+    }
   }
 
   /**
@@ -1608,6 +1694,9 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   onClearFilters() {
     this.columnFilters.forEach((filter) => {
       filter.value = undefined;
+      if (filter.column.filterInitValue != null) {
+        this.clearedDefaultFilters.add(filter.column.name);
+      }
     });
     this.selectedFilter = _.first(this.columnFilters);
     this.customFilters = [];
@@ -1622,7 +1711,10 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
     this.initSelectedColumnFilters();
   }
 
-  updateFilter() {
+  updateFilter(searchValue?: string) {
+    if (typeof searchValue === 'string') {
+      this.search = searchValue;
+    }
     if (this.serverSide) {
       if (this.userConfig.search !== this.search) {
         // if we don't go back to the first page it will try load
@@ -1646,7 +1738,11 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
       }
 
       this.rows = rows;
+      if (this.preserveStateInRoute) {
+        this.clampCurrentPage();
+      }
     }
+    this.syncStateToRoute();
   }
 
   subSearch(data: any[], currentSearch: string[], columns: CdTableColumn[]): any[] {
@@ -1845,5 +1941,330 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
         this.formGroup.removeControl(key);
       }
     }, 0);
+  }
+
+  /**
+   * Read table state from the current route's query params.
+   * For server-side tables this runs before the initial reloadData().
+   */
+  private restoreStateFromRoute(): void {
+    const params = this.route?.snapshot?.queryParams;
+    if (!params || !Object.keys(params).length) {
+      return;
+    }
+
+    if (typeof params.search === 'string') {
+      this.search = params.search;
+      this.userConfig.search = params.search;
+    }
+
+    this.restoreFiltersFromRoute(params);
+    this.restoreCustomFiltersFromRoute(params);
+
+    // limit === 0 means unlimited rows; still apply it when explicitly present.
+    if (params.limit !== undefined && params.limit !== null && params.limit !== '') {
+      const parsedLimit = Number(params.limit);
+      if (Number.isFinite(parsedLimit) && parsedLimit >= 0 && Number.isInteger(parsedLimit)) {
+        this.applyRestoredLimit(parsedLimit);
+      }
+    }
+
+    const page = this.parsePositiveInt(params.page);
+    if (page != null) {
+      if (this.serverSide) {
+        this.model.currentPage = page;
+        this.userConfig.offset = page - 1;
+      } else {
+        this.pendingRoutePage = page;
+      }
+    }
+  }
+
+  private applyRestoredLimit(limit: number): void {
+    this.limit = limit;
+    this.userConfig.limit = limit;
+    if (limit !== 0) {
+      this.model.pageLength = limit;
+    }
+  }
+
+  private applyClientRoutePagination(): void {
+    if (this.pendingRoutePage == null) {
+      return;
+    }
+    if (this.limit === 0) {
+      this.model.currentPage = 1;
+      return;
+    }
+    this.model.currentPage = this.pendingRoutePage;
+    this.userConfig.offset = this.pendingRoutePage - 1;
+  }
+
+  private clampCurrentPage(): void {
+    if (this.serverSide || this.limit === 0 || !this.model.pageLength) {
+      this.pendingRoutePage = null;
+      return;
+    }
+    const pageSize = this.model.pageLength;
+    const maxPage = Math.max(1, Math.ceil((this.rows?.length || 0) / pageSize));
+    const desired = this.pendingRoutePage != null ? this.pendingRoutePage : this.model.currentPage;
+    const clamped = Math.min(Math.max(1, desired), maxPage);
+    this.pendingRoutePage = null;
+    if (this.model.currentPage !== clamped) {
+      this.model.currentPage = clamped;
+      this.userConfig.offset = clamped - 1;
+      this.doPagination({});
+    }
+  }
+
+  private getColumnFilterParamKey(filter: CdTableColumnFilter): string {
+    const prop = typeof filter.column.prop === 'string' ? filter.column.prop : '';
+    if (prop && this.columnFilters.filter((f) => f.column.prop === prop).length === 1) {
+      return prop;
+    }
+    return filter.column.name;
+  }
+
+  private getManagedQueryParamKeys(): string[] {
+    return [
+      'search',
+      'page',
+      'limit',
+      'customFilters',
+      ...this.columnFilters.map((filter) => this.getColumnFilterParamKey(filter))
+    ];
+  }
+
+  private restoreFiltersFromRoute(params: Params): void {
+    this.columnFilters.forEach((filter) => {
+      const name = filter.column.name;
+      const paramKey = this.getColumnFilterParamKey(filter);
+      const hasParamKey = Object.prototype.hasOwnProperty.call(params, paramKey);
+      const hasNameKey = Object.prototype.hasOwnProperty.call(params, name);
+      if (!hasParamKey && !hasNameKey) {
+        return;
+      }
+      const value = hasParamKey ? params[paramKey] : params[name];
+      if (value === null || value === undefined || value === '' || value === 'none') {
+        filter.value = undefined;
+        this.selectedFilters[name] = undefined;
+        if (filter.column.filterInitValue != null) {
+          this.clearedDefaultFilters.add(name);
+        }
+      } else {
+        const option =
+          filter.options.find((opt) => opt.raw === String(value)) ||
+          this.createColumnFilterOption(value, filter.column.pipe);
+        filter.value = option;
+        this.selectedFilters[name] = option.raw;
+        this.clearedDefaultFilters.delete(name);
+      }
+    });
+  }
+
+  private restoreCustomFiltersFromRoute(params: Params): void {
+    const raw = params.customFilters;
+    if (typeof raw !== 'string' || !raw) {
+      return;
+    }
+    const items = this.parseCustomFilterPairs(raw);
+    if (!items) {
+      return;
+    }
+    this.customFilters = items.map((item, index) => ({
+      id: index,
+      key: item.key,
+      value: item.value
+    }));
+    this.nextFilterId = this.customFilters.length;
+    this.stagedCustomFilters = _.cloneDeep(this.customFilters);
+  }
+
+  private syncStateToRoute(): void {
+    if (
+      !this.preserveStateInRoute ||
+      !this.routeStateReady ||
+      !this.router ||
+      !this.route?.snapshot
+    ) {
+      return;
+    }
+
+    const queryParams: Params = {
+      search: this.search ? this.search : null,
+      customFilters: this.serializeCustomFilters()
+    };
+
+    this.columnFilters.forEach((filter) => {
+      const name = filter.column.name;
+      const paramKey = this.getColumnFilterParamKey(filter);
+      if (filter.value?.raw !== undefined && filter.value?.raw !== null) {
+        queryParams[paramKey] = filter.value.raw;
+      } else if (this.clearedDefaultFilters.has(name)) {
+        queryParams[paramKey] = 'none';
+      } else {
+        queryParams[paramKey] = null;
+      }
+    });
+
+    if (this.limit === 0 || this.model.pageLength === 0) {
+      queryParams.page = null;
+      queryParams.limit = this.limit === 0 ? 0 : this.model.pageLength === 0 ? 0 : null;
+    } else {
+      const page = this.model.currentPage || 1;
+      queryParams.page = page > 1 ? page : null;
+      queryParams.limit =
+        this.model.pageLength && this.model.pageLength !== TABLE_LIST_LIMIT
+          ? this.model.pageLength
+          : null;
+    }
+
+    const current = this.route.snapshot.queryParams;
+    const managedKeys = this.getManagedQueryParamKeys();
+    const changed = managedKeys.some((key) => {
+      const next = queryParams[key] == null ? undefined : String(queryParams[key]);
+      const prev = current[key] == null ? undefined : String(current[key]);
+      return next !== prev;
+    });
+    if (!changed) {
+      return;
+    }
+
+    this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams,
+      queryParamsHandling: 'merge',
+      replaceUrl: true
+    });
+  }
+
+  private serializeCustomFilters(): string | null {
+    if (!this.customFilters?.length) {
+      return null;
+    }
+    return this.customFilters
+      .map((filter) => `${encodeURIComponent(filter.key)}:${encodeURIComponent(filter.value)}`)
+      .join(',');
+  }
+
+  private parseCustomFilterPairs(raw: string): Array<{ key: string; value: string }> | null {
+    if (raw.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) {
+          return null;
+        }
+        return parsed.filter(
+          (item) => item && typeof item.key === 'string' && typeof item.value === 'string'
+        );
+      } catch {
+        return null;
+      }
+    }
+    return raw
+      .split(',')
+      .map((entry) => {
+        const sep = entry.indexOf(':');
+        if (sep <= 0) {
+          return null;
+        }
+        return {
+          key: decodeURIComponent(entry.slice(0, sep)),
+          value: decodeURIComponent(entry.slice(sep + 1))
+        };
+      })
+      .filter((item): item is { key: string; value: string } => item !== null);
+  }
+
+  private parsePositiveInt(value: unknown): number | null {
+    if (value === undefined || value === null || value === '') {
+      return null;
+    }
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed < 1 || !Number.isInteger(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  private getRoutePath(url: string): string {
+    return (url || '').split('?')[0].split(';')[0] || '/';
+  }
+
+  private getScrollStorageKey(): string | null {
+    if (!this.scrollBasePath) {
+      return null;
+    }
+    return `${TABLE_SCROLL_STORAGE_PREFIX}${this.scrollBasePath}`;
+  }
+
+  private hasStoredScroll(): boolean {
+    const key = this.getScrollStorageKey();
+    if (!key) {
+      return false;
+    }
+    return sessionStorage.getItem(key) != null;
+  }
+
+  private saveScrollPosition(): void {
+    const key = this.getScrollStorageKey();
+    if (!key) {
+      return;
+    }
+    const container = this.getScrollContainer();
+    const scrollY = container?.scrollTop ?? window.scrollY ?? 0;
+    sessionStorage.setItem(key, String(scrollY));
+  }
+
+  private restoreScrollPosition(): void {
+    const key = this.getScrollStorageKey();
+    if (!key) {
+      this.pendingScrollRestore = false;
+      return;
+    }
+    const raw = sessionStorage.getItem(key);
+    this.pendingScrollRestore = false;
+    if (raw == null) {
+      return;
+    }
+    const scrollY = Number(raw);
+    this.clearStoredScroll();
+    if (!Number.isFinite(scrollY)) {
+      return;
+    }
+
+    this.cdRef.detectChanges();
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const container = this.getScrollContainer();
+        if (container) {
+          container.scrollTop = scrollY;
+        } else {
+          window.scrollTo(0, scrollY);
+        }
+      });
+    });
+  }
+
+  private clearStoredScroll(): void {
+    const key = this.getScrollStorageKey();
+    if (key) {
+      sessionStorage.removeItem(key);
+    }
+  }
+
+  private getScrollContainer(): HTMLElement | null {
+    let parent = this.elementRef.nativeElement.parentElement;
+    while (parent) {
+      const overflowY = getComputedStyle(parent).overflowY;
+      if (
+        (overflowY === 'auto' || overflowY === 'scroll') &&
+        parent.scrollHeight > parent.clientHeight
+      ) {
+        return parent;
+      }
+      parent = parent.parentElement;
+    }
+    return null;
   }
 }
