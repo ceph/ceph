@@ -99,7 +99,7 @@ ScrubQueue interfaces (main functions):
 <3> - scheduling scrubs:
 
   - select_pg_and_scrub()
-  - dump_scrubs()
+  - dump_queued_scrub_targets()
 
 <4> - manipulating a job's state:
 
@@ -200,7 +200,13 @@ class ScrubQueue {
   std::ostream& gen_prefix(std::ostream& out, std::string_view fn) const;
 
  public:
-  void dump_scrubs(ceph::Formatter& f) const;
+  /**
+   * dump the queued scrub targets (one object per target).
+   * The enclosing array section is the caller's responsibility, as
+   * the caller appends the targets that are being scrubbed (which are
+   * not in the queue).
+   */
+  void dump_queued_scrub_targets(ceph::Formatter& f) const;
 
   void for_each_job(
       std::function<void(const Scrub::SchedEntry&)> fn,
