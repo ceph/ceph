@@ -1,0 +1,37 @@
+@if (showHeading) {
+  <legend i18n>
+    {{ type === 'user' ? 'User Rate Limit' : 'Bucket Rate Limit' }}
+  </legend>
+}
+<table class="cds--data-table--sort cds--data-table--no-border cds--data-table cds--data-table--md">
+  <tbody>
+    <tr>
+      <td
+        i18n
+        class="bold w-25"
+      >
+        Enabled
+      </td>
+      <td class="w-75">{{ rateLimitConfig.enabled | booleanText }}</td>
+    </tr>
+    @for (field of limitFields; track field.apiKey) {
+      <tr>
+        <td
+          class="bold"
+          [attr.title]="field.tooltip"
+        >
+          {{ field.detailLabel }}
+        </td>
+        @if (!rateLimitConfig.enabled) {
+          <td>-</td>
+        } @else if (isUnlimited(field.apiKey)) {
+          <td i18n>Unlimited</td>
+        } @else if (field.kind === 'bytes') {
+          <td>{{ rateLimitConfig[field.apiKey] | dimlessBinaryPerMinute }}</td>
+        } @else {
+          <td>{{ rateLimitConfig[field.apiKey] }}</td>
+        }
+      </tr>
+    }
+  </tbody>
+</table>

@@ -1,9 +1,25 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "operation.h"
 
+#include <sstream>
+
+#include "common/JSONFormatter.h"
+
+SET_SUBSYS(osd);
+
 namespace crimson {
+
+void log_pending_operation(const Operation& op)
+{
+  LOG_PREFIX(OperationRegistryI::stop);
+  ceph::JSONFormatter f;
+  op.dump(&f);
+  std::ostringstream os;
+  f.flush(os);
+  WARN("waiting for {}", os.str());
+}
 
 void Operation::dump(ceph::Formatter* f) const
 {

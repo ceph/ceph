@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -18,15 +19,17 @@
 #include "auth/Auth.h"
 #include "include/common_fwd.h"
 
+#include <string_view>
+
 class KeyRing : public KeyStore {
   std::map<EntityName, EntityAuth> keys;
 
-  int set_modifier(const char *type, const char *val, EntityName& name, std::map<std::string, ceph::buffer::list>& caps);
+  int set_modifier(std::string_view type, std::string_view val, EntityName& name, std::map<std::string, ceph::buffer::list>& caps);
 public:
   void decode_plaintext(ceph::buffer::list::const_iterator& bl);
   /* Create a KeyRing from a Ceph context.
    * We will use the configuration stored inside the context. */
-  int from_ceph_context(CephContext *cct);
+  int from_ceph_context(CephContext* cct, std::ostream* os);
 
   std::map<EntityName, EntityAuth>& get_keys() { return keys; }  // yuck
 
@@ -89,11 +92,14 @@ public:
   void remove(const EntityName& name) {
     keys.erase(name);
   }
-  void set_caps(EntityName& name, std::map<std::string, ceph::buffer::list>& caps) {
+  void set_caps(const EntityName& name, std::map<std::string, ceph::buffer::list>& caps) {
     keys[name].caps = caps;
   }
   void set_key(EntityName& ename, CryptoKey& key) {
     keys[ename].key = key;
+  }
+  void set_pending_key(EntityName& ename, CryptoKey& key) {
+    keys[ename].pending_key = key;
   }
   void import(CephContext *cct, KeyRing& other);
 

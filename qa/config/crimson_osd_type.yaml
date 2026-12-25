@@ -1,0 +1,65 @@
+# Run the OSDs as crimson-osd in a suite written for classic; used by
+# qa/osd_type/crimson/ together with crimson_qa_overrides.yaml.
+#
+# Must stay overrides-only (no tasks:) so it can join any suite's matrix
+# without changing its task order. With the ceph task, qa/tasks/ceph.py
+# switches the ceph-osd alternative to ceph-osd-crimson when crimson_compat
+# is true. The rpm ceph-osd package already requires ceph-osd-crimson, so
+# no extra install.
+#
+# The objectstore comes from the suite's own objectstore facet: with the
+# bluestore variants crimson runs BlueStore through alienstore.
+overrides:
+  # cephadm-deployed suites: cephadm.py passes --osd-type to
+  # `ceph orch daemon add osd` / `ceph orch apply osd`, and cephadmlib then
+  # starts ceph-osd-crimson. crimson_compat (from crimson_qa_overrides,
+  # merged in via overrides.ceph) runs check_enable_crimson.
+  # PG merge on crimson needs the pool flag crimson_allow_pg_merge
+  # (cross-shard merge still in progress); without it the monitor
+  # rejects pg_num decreases with -ENOTSUP. Don't let classic-suite
+  # thrashers shrink pools on crimson.
+  thrashosds:
+    chance_pgnum_shrink: 0
+    # the thrasher runs the classic ceph-objectstore-tool on killed OSDs;
+    # crimson has its own crimson-objectstore-tool
+    ceph_objectstore_tool: false
+  cephadm:
+    osd_type: crimson
+  ceph:
+    conf:
+      osd:
+        # generic suites may co-locate more OSDs per host than crimson-rados
+        crimson cpu num: 3
+        # alienstore (BlueStore under crimson) logs through stderr
+        log to stderr: true
+        err to stderr: true
+        log flush on exit: true
+        log to file: false
+# Some of the classic suites' facets exercise features crimson does not
+# have. Such a facet names the feature in its teuthology.requires list, and
+# the lists below drop the crimson variant of its jobs. This fragment is
+# merged only into the crimson leg of the osd_type facet, so the classic
+# twin still runs.
+#
+# teuthology compares the feature names and nothing more: a name used in a
+# requires list must be spelled as it is here.
+teuthology:
+  # what crimson lacks by design
+  unsupported:
+    # the crimson messenger implements only the msgr2 protocol
+    - msgr-v1
+    # crimson-osd is not run under valgrind
+    - osd-valgrind
+    # the monitor refuses 'osd tier add' for a crimson pool
+    - cache-tiering
+  # what crimson lacks for now. teuthology-suite --include-unsupported-yet
+  # schedules these jobs too, to find out what has since become available.
+  unsupported_yet:
+    # set-redirect, set-chunk, tier-promote/flush/evict: "op not supported"
+    - manifest-ops
+    # the classic ceph-objectstore-tool cannot read a crimson OSD's
+    # superblock (https://tracker.ceph.com/issues/84441), and
+    # crimson-objectstore-tool has no PG export or import
+    - ceph-objectstore-tool
+    # the 'injectfull' admin socket command
+    - injectfull

@@ -134,7 +134,7 @@ class OpenSSLKeys(Task):
 
             csr = f'{self.cadir}/{cert.name}.csr'
             srl = f'{self.cadir}/{ca_cert.name}.srl'
-            remove_files = ['rm', csr, srl]
+            remove_files = ['rm', '-f', csr, srl]
 
             # these commands are run on the ca certificate's client because
             # they need access to its private key and cert
@@ -146,10 +146,13 @@ class OpenSSLKeys(Task):
 
             if san_ext:
                 remove_files.append(ext)
-                ca_cert.remote.write_file(path=ext,
-                    data='subjectAltName = DNS:{},IP:{}'.format(
-                        cn,
-                        config.get('ip', cert.remote.ip_address)))
+                ip = config.get('ip', cert.remote.ip_address)
+                lines = [f'subjectAltName = DNS:{cn},DNS:*.{cn},IP:{ip}']
+                if eku := config.get('extended_key_usage'):
+                    lines.append(f'extendedKeyUsage = {eku}')
+                if config.get('ca_false_ext'):
+                    lines.append('basicConstraints = CA:FALSE')
+                ca_cert.remote.write_file(path=ext, data='\n'.join(lines))
 
             # create the signed certificate
             ca_cert.remote.run(args=['openssl', 'x509', '-req', '-in', csr,
@@ -171,10 +174,15 @@ class OpenSSLKeys(Task):
                 # verify the remote certificate (requires ca to be in its trusted ca certificate store)
                 cert.remote.run(args=['openssl', 'verify', cert.certificate])
         else:
-            # otherwise, generate a private key and use it to self-sign a new certificate
+            # otherwise, generate a private key and use it to self-sign a new
+            # certificate. These self-signed certs are used as CAs, so add
+            # basicConstraints/keyUsage: OpenSSL 3.5 (Ubuntu 26.04) rejects a
+            # CA that lacks a key usage extension.
             cert.remote.run(args=['openssl', 'req', '-x509', '-nodes',
                 '-newkey', cert.key_type, '-keyout', cert.key,
-                '-days', '365', '-out', cert.certificate, '-subj', subject])
+                '-days', '365', '-out', cert.certificate, '-subj', subject,
+                '-addext', 'basicConstraints=critical,CA:TRUE',
+                '-addext', 'keyUsage=critical,digitalSignature,keyCertSign,cRLSign'])
 
         if config.get('embed-key', False):
             # append the private key to the certificate file

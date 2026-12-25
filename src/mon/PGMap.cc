@@ -1,22 +1,34 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
-#include <boost/algorithm/string.hpp>
+#include "PGMap.h"
+#include "mon/health_check.h"
+#include "common/ceph_context.h"
 
 #include "include/rados.h"
-#include "PGMap.h"
 
 #define dout_subsys ceph_subsys_mon
 #include "common/debug.h"
 #include "common/Clock.h"
 #include "common/Formatter.h"
+#include "common/TextTable.h"
 #include "global/global_context.h"
 #include "include/ceph_features.h"
+#include "include/health.h"
 #include "include/stringify.h"
 
 #include "osd/osd_types.h"
 #include "osd/OSDMap.h"
+
+#include "crush/CrushWrapper.h"
+
+#include <boost/algorithm/string.hpp>
 #include <boost/range/adaptor/reversed.hpp>
+
+#include <iomanip> // for std::setw()
+#include <sstream>
+#include <algorithm>
+#include <vector>
 
 #define dout_context g_ceph_context
 
@@ -45,11 +57,14 @@ MEMPOOL_DEFINE_OBJECT_FACTORY(PGMap::Incremental, pgmap_inc, pgmap);
 // ---------------------
 // PGMapDigest
 
+PGMapDigest::PGMapDigest() noexcept = default;
+PGMapDigest::~PGMapDigest() noexcept = default;
+
 void PGMapDigest::encode(bufferlist& bl, uint64_t features) const
 {
   // NOTE: see PGMap::encode_digest
-  uint8_t v = 4;
-  assert(HAVE_FEATURE(features, SERVER_NAUTILUS));
+  uint8_t v = 5;
+  ceph_assert(HAVE_FEATURE(features, SERVER_NAUTILUS));
   ENCODE_START(v, 1, bl);
   encode(num_pg, bl);
   encode(num_pg_active, bl);
@@ -69,13 +84,14 @@ void PGMapDigest::encode(bufferlist& bl, uint64_t features) const
   encode(avail_space_by_rule, bl);
   encode(purged_snaps, bl);
   encode(osd_sum_by_class, bl, features);
+  encode(pool_pg_unavailable_map, bl);
   ENCODE_FINISH(bl);
 }
 
 void PGMapDigest::decode(bufferlist::const_iterator& p)
 {
-  DECODE_START(4, p);
-  assert(struct_v >= 4);
+  DECODE_START(5, p);
+  ceph_assert(struct_v >= 4);
   decode(num_pg, p);
   decode(num_pg_active, p);
   decode(num_pg_unknown, p);
@@ -94,6 +110,9 @@ void PGMapDigest::decode(bufferlist::const_iterator& p)
   decode(avail_space_by_rule, p);
   decode(purged_snaps, p);
   decode(osd_sum_by_class, p);
+  if (struct_v >= 5) {
+    decode(pool_pg_unavailable_map, p);
+  }
   DECODE_FINISH(p);
 }
 
@@ -143,6 +162,18 @@ void PGMapDigest::dump(ceph::Formatter *f) const
     f->close_section();
   }
   f->close_section();
+  f->open_array_section("pool_pg_unavailable_map");
+  for (auto& p : pool_pg_unavailable_map) {
+    f->open_object_section("pool_pg_unavailable_map");
+    f->dump_string("poolid", std::to_string(p.first));
+    f->open_array_section("pgs");
+    for (const auto& pg : p.second) {
+      f->dump_stream("pg") << pg;
+    }
+    f->close_section();
+    f->close_section();
+  }
+  f->close_section();
   f->open_array_section("num_pg_by_osd");
   for (auto& p : num_pg_by_osd) {
     f->open_object_section("count");
@@ -170,9 +201,11 @@ void PGMapDigest::dump(ceph::Formatter *f) const
   f->close_section();
 }
 
-void PGMapDigest::generate_test_instances(list<PGMapDigest*>& ls)
+list<PGMapDigest> PGMapDigest::generate_test_instances()
 {
-  ls.push_back(new PGMapDigest);
+  list<PGMapDigest> ls;
+  ls.emplace_back();
+  return ls;
 }
 
 inline std::string percentify(const float& a) {
@@ -297,13 +330,15 @@ void PGMapDigest::print_summary(ceph::Formatter *f, ostream *out) const
 
   ostringstream ss_rec_io;
   overall_recovery_rate_summary(f, &ss_rec_io);
+  ostringstream ss_mig_io;
+  overall_migration_rate_summary(f, &ss_mig_io);
   ostringstream ss_client_io;
   overall_client_io_rate_summary(f, &ss_client_io);
   ostringstream ss_cache_io;
   overall_cache_io_rate_summary(f, &ss_cache_io);
 
   if (!f && (ss_client_io.str().length() || ss_rec_io.str().length()
-             || ss_cache_io.str().length())) {
+             || ss_mig_io.str().length() || ss_cache_io.str().length())) {
     *out << "\n \n";
     *out << "  io:\n";
   }
@@ -312,6 +347,8 @@ void PGMapDigest::print_summary(ceph::Formatter *f, ostream *out) const
     *out << "    client:   " << ss_client_io.str() << "\n";
   if (!f && ss_rec_io.str().length())
     *out << "    recovery: " << ss_rec_io.str() << "\n";
+  if (!f && ss_mig_io.str().length())
+    *out << "    migration: " << ss_mig_io.str() << "\n";
   if (!f && ss_cache_io.str().length())
     *out << "    cache:    " << ss_cache_io.str() << "\n";
 }
@@ -394,6 +431,11 @@ void PGMapDigest::print_oneline_summary(ceph::Formatter *f, ostream *out) const
   overall_recovery_rate_summary(f, &ssr);
   if (out && ssr.str().length())
     *out << "; " << ssr.str() << " recovering";
+
+  std::stringstream ssm;
+  overall_migration_rate_summary(f, &ssm);
+  if (out && ssm.str().length())
+    *out << "; " << ssm.str() << " migrating";
 }
 
 void PGMapDigest::get_recovery_stats(
@@ -540,6 +582,49 @@ void PGMapDigest::pool_recovery_summary(ceph::Formatter *f, list<string> *psl,
     return;
 
   recovery_summary(f, psl, p->second);
+}
+
+void PGMapDigest::migration_rate_summary(ceph::Formatter *f,
+                                         ostream *out,
+                                         const pool_stat_t& delta_sum,
+                                         utime_t delta_stamp) const
+{
+  // make non-negative; we can get negative values if osds send
+  // uncommitted stats and then "go backward" or if they are just
+  // buggy/wrong.
+  pool_stat_t pos_delta = delta_sum;
+  pos_delta.floor(0);
+  if (pos_delta.stats.sum.num_objects_migrated ||
+      pos_delta.stats.sum.num_bytes_migrated) {
+    int64_t objps = pos_delta.stats.sum.num_objects_migrated / (double)delta_stamp;
+    int64_t bps = pos_delta.stats.sum.num_bytes_migrated / (double)delta_stamp;
+    if (f) {
+      f->dump_int("migrating_objects_per_sec", objps);
+      f->dump_int("migrating_bytes_per_sec", bps);
+      f->dump_int("num_objects_migrated", pos_delta.stats.sum.num_objects_migrated);
+      f->dump_int("num_bytes_migrated", pos_delta.stats.sum.num_bytes_migrated);
+    } else {
+      *out << byte_u_t(bps) << "/s";
+      *out << ", " << si_u_t(objps) << " objects/s";
+    }
+  }
+}
+
+void PGMapDigest::overall_migration_rate_summary(ceph::Formatter *f, ostream *out) const
+{
+  migration_rate_summary(f, out, pg_sum_delta, stamp_delta);
+}
+
+void PGMapDigest::pool_migration_rate_summary(ceph::Formatter *f, ostream *out,
+                                       uint64_t poolid) const
+{
+  auto p = per_pool_sum_delta.find(poolid);
+  if (p == per_pool_sum_delta.end())
+    return;
+
+  auto ts = per_pool_sum_deltas_stamps.find(p->first);
+  ceph_assert(ts != per_pool_sum_deltas_stamps.end());
+  migration_rate_summary(f, out, p->second.first, ts->second);
 }
 
 void PGMapDigest::client_io_rate_summary(ceph::Formatter *f, ostream *out,
@@ -882,10 +967,6 @@ void PGMapDigest::dump_object_stat_sum(
   const object_stat_sum_t &sum = pool_stat.stats.sum;
   const store_statfs_t statfs = pool_stat.store_stats;
 
-  if (sum.num_object_copies > 0) {
-    raw_used_rate *= (float)(sum.num_object_copies - sum.num_objects_degraded) / sum.num_object_copies;
-  }
-
   uint64_t used_data_bytes = pool_stat.get_allocated_data_bytes(per_pool);
   uint64_t used_omap_bytes = pool_stat.get_allocated_omap_bytes(per_pool_omap);
   uint64_t used_bytes = used_data_bytes + used_omap_bytes;
@@ -986,6 +1067,13 @@ int64_t PGMapDigest::get_pool_free_space(const OSDMap &osd_map,
 
   return avail / osd_map.pool_raw_used_rate(poolid);
 }
+
+PGMap::PGMap() noexcept
+  : version(0),
+    last_osdmap_epoch(0), last_pg_scan(0)
+{}
+
+PGMap::~PGMap() noexcept = default;
 
 int64_t PGMap::get_rule_avail(const OSDMap& osdmap, int ruleno) const
 {
@@ -1093,25 +1181,27 @@ void PGMap::Incremental::dump(ceph::Formatter *f) const
   f->close_section();
 }
 
-void PGMap::Incremental::generate_test_instances(list<PGMap::Incremental*>& o)
+list<PGMap::Incremental> PGMap::Incremental::generate_test_instances()
 {
-  o.push_back(new Incremental);
-  o.push_back(new Incremental);
-  o.back()->version = 1;
-  o.back()->stamp = utime_t(123,345);
-  o.push_back(new Incremental);
-  o.back()->version = 2;
-  o.back()->pg_stat_updates[pg_t(1,2)] = pg_stat_t();
-  o.back()->osd_stat_updates[5] = osd_stat_t();
-  o.push_back(new Incremental);
-  o.back()->version = 3;
-  o.back()->osdmap_epoch = 1;
-  o.back()->pg_scan = 2;
-  o.back()->pg_stat_updates[pg_t(4,5)] = pg_stat_t();
-  o.back()->osd_stat_updates[6] = osd_stat_t();
-  o.back()->pg_remove.insert(pg_t(1,2));
-  o.back()->osd_stat_rm.insert(5);
-  o.back()->pool_statfs_updates[std::make_pair(1234,4)] = store_statfs_t();
+  list<PGMap::Incremental> o;
+  o.emplace_back();
+  o.emplace_back();
+  o.back().version = 1;
+  o.back().stamp = utime_t(123,345);
+  o.emplace_back();
+  o.back().version = 2;
+  o.back().pg_stat_updates[pg_t(1,2)] = pg_stat_t();
+  o.back().osd_stat_updates[5] = osd_stat_t();
+  o.emplace_back();
+  o.back().version = 3;
+  o.back().osdmap_epoch = 1;
+  o.back().pg_scan = 2;
+  o.back().pg_stat_updates[pg_t(4,5)] = pg_stat_t();
+  o.back().osd_stat_updates[6] = osd_stat_t();
+  o.back().pg_remove.insert(pg_t(1,2));
+  o.back().osd_stat_rm.insert(5);
+  o.back().pool_statfs_updates[std::make_pair(1234,4)] = store_statfs_t();
+  return o;
 }
 
 // --
@@ -1212,10 +1302,12 @@ void PGMap::apply_incremental(CephContext *cct, const Incremental& inc)
       stat_osd_sub(t->first, t->second);
       osd_stat.erase(t);
     }
-    for (auto i = pool_statfs.begin();  i != pool_statfs.end(); ++i) {
+    for (auto i = pool_statfs.begin();  i != pool_statfs.end();) {
       if (i->first.second == *p) {
 	pg_pool_sum[i->first.first].sub(i->second);
-	pool_statfs.erase(i);
+	i = pool_statfs.erase(i);
+      } else {
+        ++i;
       }
     }
   }
@@ -1253,6 +1345,52 @@ void PGMap::apply_incremental(CephContext *cct, const Incremental& inc)
     last_osdmap_epoch = inc.osdmap_epoch;
   if (inc.pg_scan)
     last_pg_scan = inc.pg_scan;
+}
+
+/*
+  Returns a map of all pools in a cluster. Each value lists any PGs that 
+  are in any of the following states: 
+  - non-active 
+  - stale 
+
+  Any PG that has unfound objects is also added to the map. 
+
+  Eg: {1=[1.0],2=[],3=[]}
+  Here the cluster has 3 pools with id 1,2,3 and pool 1 has an inactive PG 1.0
+*/
+void PGMap::get_unavailable_pg_in_pool_map(const OSDMap& osdmap)
+{
+  dout(20) << __func__ << dendl;
+  pool_pg_unavailable_map.clear();
+  utime_t now(ceph_clock_now());
+  utime_t cutoff = now - utime_t(g_conf().get_val<int64_t>("mon_pg_stuck_threshold"), 0);
+  for (auto i = pg_stat.begin();
+       i != pg_stat.end();
+       ++i) {
+    const auto poolid = i->first.pool();
+    pool_pg_unavailable_map[poolid];
+    utime_t val = cutoff;
+
+    if (!(i->second.state & PG_STATE_ACTIVE)) { // This case covers unknown state since unknow state bit == 0;
+      if (i->second.last_active < val)
+	val = i->second.last_active;
+    }
+
+    if (i->second.state & PG_STATE_STALE) {
+      if (i->second.last_unstale < val)
+	val = i->second.last_unstale;
+    }
+
+    if (val < cutoff) {
+      pool_pg_unavailable_map[poolid].push_back(i->first);
+      dout(20) << "pool: " << poolid << " pg: " << i->first
+         << " is stuck unavailable" << " state: " << i->second.state << dendl;
+    } else if (i->second.stats.sum.num_objects_unfound) {
+      pool_pg_unavailable_map[poolid].push_back(i->first);
+      dout(20) << "pool: " << poolid << " pg: " << i->first
+         << " has " << i->second.stats.sum.num_objects_unfound << " unfound objects" << dendl;
+    }
+  }
 }
 
 void PGMap::calc_stats()
@@ -1482,6 +1620,7 @@ void PGMap::encode_digest(const OSDMap& osdmap,
   get_rules_avail(osdmap, &avail_space_by_rule);
   calc_osd_sum_by_class(osdmap);
   calc_purged_snaps();
+  get_unavailable_pg_in_pool_map(osdmap);
   PGMapDigest::encode(bl, features);
 }
 
@@ -1939,6 +2078,11 @@ void PGMap::get_stuck_stats(
 	val = i->second.last_unstale;
     }
 
+    if ((types & STUCK_PEERING) && (i->second.state & PG_STATE_PEERING)) {
+      utime_t latest = std::max(i->second.last_active, i->second.last_peered);
+      if (latest < val)
+	val = latest;
+    }
     // val is now the earliest any of the requested stuck states began
     if (val < cutoff) {
       stuck_pgs[i->first] = i->second;
@@ -1989,6 +2133,8 @@ int PGMap::dump_stuck_pg_stats(
       stuck_types |= PGMap::STUCK_DEGRADED;
     else if (*i == "stale")
       stuck_types |= PGMap::STUCK_STALE;
+    else if (*i == "peering")
+      stuck_types |= PGMap::STUCK_PEERING;
     else {
       ds << "Unknown type: " << *i << std::endl;
       return -EINVAL;
@@ -2008,17 +2154,27 @@ int PGMap::dump_stuck_pg_stats(
   return 0;
 }
 
+std::vector<std::pair<int32_t, osd_stat_t>> PGMap::get_sorted_osd_stats() const
+{
+  std::vector<std::pair<int32_t, osd_stat_t>> sorted_stats(osd_stat.begin(), osd_stat.end());
+
+  std::sort(sorted_stats.begin(), sorted_stats.end(), [](const auto& a, const auto& b) {
+    return a.first < b.first;
+  });
+
+  return sorted_stats;
+}
+
 void PGMap::dump_osd_perf_stats(ceph::Formatter *f) const
 {
   f->open_array_section("osd_perf_infos");
-  for (auto i = osd_stat.begin();
-       i != osd_stat.end();
-       ++i) {
+
+  for (const auto& [osd_id, stat] : get_sorted_osd_stats()) {
     f->open_object_section("osd");
-    f->dump_int("id", i->first);
+    f->dump_int("id", osd_id);
     {
       f->open_object_section("perf_stats");
-      i->second.os_perf_stat.dump(f);
+      stat.os_perf_stat.dump(f);
       f->close_section();
     }
     f->close_section();
@@ -2031,12 +2187,11 @@ void PGMap::print_osd_perf_stats(std::ostream *ss) const
   tab.define_column("osd", TextTable::LEFT, TextTable::RIGHT);
   tab.define_column("commit_latency(ms)", TextTable::LEFT, TextTable::RIGHT);
   tab.define_column("apply_latency(ms)", TextTable::LEFT, TextTable::RIGHT);
-  for (auto i = osd_stat.begin();
-       i != osd_stat.end();
-       ++i) {
-    tab << i->first;
-    tab << i->second.os_perf_stat.os_commit_latency_ns / 1000000ull;
-    tab << i->second.os_perf_stat.os_apply_latency_ns / 1000000ull;
+
+  for (const auto& [osd_id, stat] : get_sorted_osd_stats()) {
+    tab << osd_id;
+    tab << stat.os_perf_stat.os_commit_latency_ns / 1000000ull;
+    tab << stat.os_perf_stat.os_apply_latency_ns / 1000000ull;
     tab << TextTable::endrow;
   }
   (*ss) << tab;
@@ -2182,21 +2337,19 @@ void PGMap::clear_delta()
   stamp_delta = utime_t();
 }
 
-void PGMap::generate_test_instances(list<PGMap*>& o)
+list<PGMap> PGMap::generate_test_instances()
 {
-  o.push_back(new PGMap);
-  list<Incremental*> inc;
-  Incremental::generate_test_instances(inc);
-  delete inc.front();
+  list<PGMap> o;
+  o.emplace_back();
+  list<Incremental> inc = Incremental::generate_test_instances();
   inc.pop_front();
   while (!inc.empty()) {
-    PGMap *pmp = new PGMap();
-    *pmp = *o.back();
+    PGMap pmp = o.back();
     o.push_back(pmp);
-    o.back()->apply_incremental(NULL, *inc.front());
-    delete inc.front();
+    o.back().apply_incremental(nullptr, inc.front());
     inc.pop_front();
   }
+  return o;
 }
 
 void PGMap::get_filtered_pg_stats(uint64_t state, int64_t poolid, int64_t osdid,
@@ -2431,7 +2584,7 @@ void PGMap::get_health_checks(
     { PG_STATE_DEGRADED,         {DEGRADED,    {}} },
     { PG_STATE_DOWN,             {UNAVAILABLE, {}} },
     // Delayed (wait until stuck) reports
-    { PG_STATE_PEERING,          {UNAVAILABLE, [](const pg_stat_t &p){return p.last_peered;}    } },
+    { PG_STATE_PEERING,          {UNAVAILABLE, [](const pg_stat_t &p){return std::max(p.last_active, p.last_peered);}    } },
     { PG_STATE_UNDERSIZED,       {DEGRADED,    [](const pg_stat_t &p){return p.last_fullsized;} } },
     { PG_STATE_STALE,            {UNAVAILABLE, [](const pg_stat_t &p){return p.last_unstale;}   } },
     // Delayed and inverted reports
@@ -2635,6 +2788,60 @@ void PGMap::get_health_checks(
     }
   }
 
+  //Output the status of a pool migration
+  int64_t total_migrated_objects = 0;
+  int64_t total_migrating_objects = 0;
+  int64_t total_migrating_pools = 0;
+  int64_t total_migrating_pgs = 0;
+
+  //For each pg check if its pool is a migration src or targets and then increment the totals above.
+  for (auto &&[pg_id, pg] : pg_stat) {
+    const pg_pool_t *pi = osdmap.get_pg_pool(pg_id.pool());
+    if (!pi) {
+      continue;
+    }
+    if (pi->is_migration_src()) {
+      total_migrating_objects += pg.stats.sum.num_objects;
+    } else if (pi->is_migration_target()) {
+      total_migrated_objects += pg.stats.sum.num_objects;
+      total_migrating_objects += pg.stats.sum.num_objects;
+    }
+  }
+  //for each of the pools if its in a migration then increment the pools and pgs defined above counter above.
+  for (auto &&[pool_id, pool] : pools) {
+    if (pool.is_migration_target()) {
+      total_migrating_pools ++;
+      total_migrating_pgs += pool.get_pg_num();
+    }
+  }
+
+  if (total_migrating_objects != 0 && total_migrating_pools != 0) {
+    double percent_migrated = (double)total_migrated_objects /
+      (double)total_migrating_objects * (double)100.0;
+    char pm[20];
+    snprintf(pm, sizeof(pm), "%.3lf", percent_migrated);
+    ostringstream ss;
+    ss << "Pool migration: " << total_migrated_objects << "/"
+    << total_migrating_objects << " objects migrated (" << pm << "%), "
+    << total_migrating_pools << (total_migrating_pools > 1 ? " pools " : " pool ")
+    << "migrating, "
+    << total_migrating_pgs << (total_migrating_pgs > 1 ? " pgs " : " pg ")
+    << "migrating";
+
+    checks->add(
+        "POOL_MIGRATION",
+        HEALTH_WARN,
+        ss.str(),
+        total_migrating_pools);
+  } else {
+    //If there are no migrating pgs then output the totals to help with debugging
+    dout(20) << "number of migrated objects: " << total_migrated_objects << dendl;
+    dout(20) << "number of object in the migration " << total_migrating_objects << dendl;
+    dout(20) << "number of migrating pools: " << total_migrating_pools << dendl;
+    dout(20) << "number of migrating pgs: " << total_migrating_pgs << dendl;
+  }
+
+
   // OSD_SCRUB_ERRORS
   if (pg_sum.stats.sum.num_scrub_errors) {
     ostringstream ss;
@@ -2760,13 +2967,14 @@ void PGMap::get_health_checks(
 
   // TOO_FEW_OSDS
   auto warn_too_few_osds = cct->_conf.get_val<bool>("mon_warn_on_too_few_osds");
-  auto osd_pool_default_size = cct->_conf.get_val<uint64_t>("osd_pool_default_size");
-  if (warn_too_few_osds && osdmap.get_num_osds() < osd_pool_default_size) {
+  const auto pool_size = cct->_conf.get_osd_pool_default_total_size();
+  if (warn_too_few_osds && osdmap.get_num_osds() < pool_size) {
     ostringstream ss;
     ss << "OSD count " << osdmap.get_num_osds()
-	 << " < osd_pool_default_size " << osd_pool_default_size;
+       << " < osd_pool_default_num_zones * osd_pool_default_size "
+       << pool_size;
     checks->add("TOO_FEW_OSDS", HEALTH_WARN, ss.str(),
-		osd_pool_default_size - osdmap.get_num_osds());
+                pool_size - osdmap.get_num_osds());
   }
 
   // SLOW_PING_TIME
@@ -3228,8 +3436,28 @@ void PGMap::get_health_checks(
 	summary += " reporting legacy (not per-pg) BlueStore omap";
       } else if (asum.first == "BLUESTORE_NO_PER_POOL_OMAP") {
 	summary += " reporting legacy (not per-pool) BlueStore omap usage stats";
+      } else if (asum.first == "BLUESTORE_NO_DB_SHARDING") {
+	summary += " not using RocksDB column family sharding";
+      } else if (asum.first == "BLUESTORE_LEGACY_MIN_ALLOC_SIZE") {
+	summary += " using a BlueStore allocation unit that differs from the current default";
       } else if (asum.first == "BLUESTORE_SPURIOUS_READ_ERRORS") {
         summary += " have spurious read errors";
+      } else if (asum.first == "BLUESTORE_SLOW_OP_ALERT") {
+        summary += " experiencing slow operations in BlueStore";
+      } else if (asum.first == "BLOCK_DEVICE_STALLED_READ_ALERT") {
+        summary += " experiencing stalled read in block device of BlueStore";
+      } else if (asum.first == "WAL_DEVICE_STALLED_READ_ALERT") {
+        summary += " experiencing stalled read in wal device of BlueFS";
+      } else if (asum.first == "BLUESTORE_BLUEFS_OVERSIZED") {
+        summary += " have BlueFS usage exceeding configured ratio of main device size";
+      } else if (asum.first == "DB_DEVICE_STALLED_READ_ALERT") {
+        summary += " experiencing stalled read in db device of BlueFS";
+      } else if (asum.first.find("_DISCARD_QUEUE") != std::string::npos) {
+        summary += " experiencing slow discard operations";
+      } else if (asum.first == "BLUESTORE_FREE_FRAGMENTATION") {
+        summary += " experiencing high free space fragmentation of BlueStore";
+      } else if (asum.first == "EXTBLKDEV") {
+        summary += " reporting problems with ExtBlkDev plugin";
       }
 
       auto& d = checks->add(asum.first, HEALTH_WARN, summary, asum.second.first);
@@ -3337,22 +3565,16 @@ void PGMap::get_health_checks(
     for (auto &it : pools) {
       const pg_pool_t &pool = it.second;
       const string& pool_name = osdmap.get_pool_name(it.first);
-      auto it2 = pg_pool_sum.find(it.first);
-      if (it2 == pg_pool_sum.end()) {
-        continue;
-      }
-      const pool_stat_t *pstat = &it2->second;
-      if (pstat == nullptr) {
-        continue;
-      }
-      const object_stat_sum_t& sum = pstat->stats.sum;
       // application metadata is not encoded until luminous is minimum
       // required release
-      if (sum.num_objects > 0 && pool.application_metadata.empty() &&
-          !pool.is_tier()) {
-        stringstream ss;
-        ss << "application not enabled on pool '" << pool_name << "'";
-        detail.push_back(ss.str());
+      if (pool.application_metadata.empty() && !pool.is_tier()) {
+        utime_t now(ceph::real_clock::now());
+        if ((now - pool.get_create_time()) >
+            g_conf().get_val<std::chrono::seconds>("mon_warn_on_pool_no_app_grace").count()) {
+          stringstream ss;
+          ss << "application not enabled on pool '" << pool_name << "'";
+          detail.push_back(ss.str());
+        }
       }
     }
     if (!detail.empty()) {
@@ -3850,6 +4072,7 @@ static void _try_mark_pg_stale(
     newstat->state |= PG_STATE_STALE;
     newstat->last_unstale = ceph_clock_now();
   }
+
 }
 
 void PGMapUpdater::check_down_pgs(

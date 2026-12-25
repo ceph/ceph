@@ -1,5 +1,5 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -8,8 +8,6 @@
 #include <memory>
 #include <ostream>
 #include <boost/smart_ptr/intrusive_ref_counter.hpp>
-
-#include "crimson/common/type_helpers.h"
 
 #include "node_extent_mutable.h"
 #include "stages/key_layout.h"
@@ -47,6 +45,28 @@ namespace crimson::os::seastore::onode {
 
 class LeafNode;
 class InternalNode;
+class Node;
+class tree_cursor_t;
+
+// Provide intrusive_ptr ADL functions for Node hierarchy.
+// boost::intrusive_ref_counter defines them in boost::sp_adl_block,
+// which is not reachable by ADL when these types are in crimson::os::seastore::onode.
+// These must be declared before boost/intrusive_ptr.hpp is included.
+inline void intrusive_ptr_add_ref(const tree_cursor_t* p) noexcept;
+inline void intrusive_ptr_release(const tree_cursor_t* p) noexcept;
+inline void intrusive_ptr_add_ref(const Node* p) noexcept;
+inline void intrusive_ptr_release(const Node* p) noexcept;
+inline void intrusive_ptr_add_ref(const InternalNode* p) noexcept;
+inline void intrusive_ptr_release(const InternalNode* p) noexcept;
+inline void intrusive_ptr_add_ref(const LeafNode* p) noexcept;
+inline void intrusive_ptr_release(const LeafNode* p) noexcept;
+
+} // namespace crimson::os::seastore::onode
+
+#include <boost/intrusive_ptr.hpp>
+#include "crimson/common/type_helpers.h"
+
+namespace crimson::os::seastore::onode {
 
 using layout_version_t = uint32_t;
 struct node_version_t {
@@ -152,7 +172,7 @@ class tree_cursor_t final
   eagain_ifuture<> trim_value(context_t, value_size_t);
 
   static Ref<tree_cursor_t> get_invalid() {
-    static Ref<tree_cursor_t> INVALID = new tree_cursor_t();
+    Ref<tree_cursor_t> INVALID = new tree_cursor_t();
     return INVALID;
   }
 
@@ -284,7 +304,7 @@ class Node
           // good
         } else {
           assert(p_cursor->is_invalid());
-          ceph_abort("impossible");
+          ceph_abort_msg("impossible");
         }
       }
 #endif
@@ -374,7 +394,8 @@ class Node
   /// Initializes the tree by allocating an empty root node.
   static eagain_ifuture<> mkfs(context_t, RootNodeTracker&);
 
-  /// Loads the tree root. The tree must be initialized.
+  /// Loads the tree root. Returns null if the tree does not exist, see
+  /// NodeExtentManager::get_super().
   static eagain_ifuture<Ref<Node>> load_root(context_t, RootNodeTracker&);
 
   // Only for unit test purposes.
@@ -383,7 +404,7 @@ class Node
 
  protected:
   virtual eagain_ifuture<> test_clone_non_root(context_t, Ref<InternalNode>) const {
-    ceph_abort("impossible path");
+    ceph_abort_msg("impossible path");
   }
   virtual eagain_ifuture<search_result_t> lower_bound_tracked(
       context_t, const key_hobj_t&, MatchHistory&) = 0;
@@ -417,7 +438,7 @@ class Node
     make_root(c, std::move(_super));
   }
   void as_root(Super::URef&& _super);
-  eagain_ifuture<> upgrade_root(context_t, laddr_t);
+  eagain_ifuture<> upgrade_root(context_t, laddr_hint_t);
 
   Super::URef deref_super();
 
@@ -551,7 +572,7 @@ class InternalNode final : public Node {
   void track_make_tail(const search_position_t&);
 
   static eagain_ifuture<Ref<InternalNode>> allocate_root(
-      context_t, laddr_t, level_t, laddr_t, Super::URef&&);
+      context_t, laddr_hint_t, level_t, laddr_t, Super::URef&&);
 
  protected:
   eagain_ifuture<Ref<tree_cursor_t>> lookup_smallest(context_t) override;
@@ -592,7 +613,7 @@ class InternalNode final : public Node {
       return std::make_pair(Ref<Node>(node), mut);
     }
   };
-  static eagain_ifuture<fresh_node_t> allocate(context_t, laddr_t, field_type_t, bool, level_t);
+  static eagain_ifuture<fresh_node_t> allocate(context_t, laddr_hint_t, field_type_t, bool, level_t);
 
  private:
   /**
@@ -724,7 +745,7 @@ class LeafNode final : public Node {
       return std::make_pair(Ref<Node>(node), mut);
     }
   };
-  static eagain_ifuture<fresh_node_t> allocate(context_t, laddr_t, field_type_t, bool);
+  static eagain_ifuture<fresh_node_t> allocate(context_t, laddr_hint_t, field_type_t, bool);
 
  private:
   /**
@@ -739,5 +760,44 @@ class LeafNode final : public Node {
   LeafNodeImpl* impl;
   layout_version_t layout_version = 0;
 };
+
+// Provide intrusive_ptr ADL functions for Node hierarchy.
+// boost::intrusive_ref_counter defines them in boost::sp_adl_block,
+// which is not reachable by ADL when these types are in crimson::os::seastore::onode.
+inline void intrusive_ptr_add_ref(const tree_cursor_t* p) noexcept {
+  boost::sp_adl_block::intrusive_ptr_add_ref(
+    static_cast<const boost::intrusive_ref_counter<
+      tree_cursor_t, boost::thread_unsafe_counter>*>(p));
+}
+inline void intrusive_ptr_release(const tree_cursor_t* p) noexcept {
+  boost::sp_adl_block::intrusive_ptr_release(
+    static_cast<const boost::intrusive_ref_counter<
+      tree_cursor_t, boost::thread_unsafe_counter>*>(p));
+}
+
+inline void intrusive_ptr_add_ref(const Node* p) noexcept {
+  boost::sp_adl_block::intrusive_ptr_add_ref(
+    static_cast<const boost::intrusive_ref_counter<
+      Node, boost::thread_unsafe_counter>*>(p));
+}
+inline void intrusive_ptr_release(const Node* p) noexcept {
+  boost::sp_adl_block::intrusive_ptr_release(
+    static_cast<const boost::intrusive_ref_counter<
+      Node, boost::thread_unsafe_counter>*>(p));
+}
+
+inline void intrusive_ptr_add_ref(const InternalNode* p) noexcept {
+  intrusive_ptr_add_ref(static_cast<const Node*>(p));
+}
+inline void intrusive_ptr_release(const InternalNode* p) noexcept {
+  intrusive_ptr_release(static_cast<const Node*>(p));
+}
+
+inline void intrusive_ptr_add_ref(const LeafNode* p) noexcept {
+  intrusive_ptr_add_ref(static_cast<const Node*>(p));
+}
+inline void intrusive_ptr_release(const LeafNode* p) noexcept {
+  intrusive_ptr_release(static_cast<const Node*>(p));
+}
 
 }

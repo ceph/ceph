@@ -1,5 +1,5 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "BtreeAllocator.h"
 
@@ -25,7 +25,7 @@ uint64_t BtreeAllocator::_pick_block_after(uint64_t *cursor,
 {
   auto rs_start = range_tree.lower_bound(*cursor);
   for (auto rs = rs_start; rs != range_tree.end(); ++rs) {
-    uint64_t offset = p2roundup(rs->first, align);
+    uint64_t offset = rs->first;
     if (offset + size <= rs->second) {
       *cursor = offset + size;
       return offset;
@@ -37,7 +37,7 @@ uint64_t BtreeAllocator::_pick_block_after(uint64_t *cursor,
   }
   // If we reached end, start from beginning till cursor.
   for (auto rs = range_tree.begin(); rs != rs_start; ++rs) {
-    uint64_t offset = p2roundup(rs->first, align);
+    uint64_t offset = rs->first;
     if (offset + size <= rs->second) {
       *cursor = offset + size;
       return offset;
@@ -53,7 +53,7 @@ uint64_t BtreeAllocator::_pick_block_fits(uint64_t size,
   // the needs
   auto rs_start = range_size_tree.lower_bound(range_value_t{0,size});
   for (auto rs = rs_start; rs != range_size_tree.end(); ++rs) {
-    uint64_t offset = p2roundup(rs->start, align);
+    uint64_t offset = rs->start;
     if (offset + size <= rs->start + rs->size) {
       return offset;
     }
@@ -122,7 +122,7 @@ void BtreeAllocator::_add_to_tree(uint64_t start, uint64_t size)
 }
 
 void BtreeAllocator::_process_range_removal(uint64_t start, uint64_t end,
-  BtreeAllocator::range_tree_t::iterator& rs)
+  BtreeAllocator::range_tree_t::iterator rs)
 {
   bool left_over = (rs->first != start);
   bool right_over = (rs->second != end);
@@ -132,14 +132,17 @@ void BtreeAllocator::_process_range_removal(uint64_t start, uint64_t end,
 
   // | left <|////|  right |
   if (left_over && right_over) {
+    // shink the left seg in offset tree
+    // this should be done before calling any emplace/emplace_hint
+    // on range_tree since they invalidate rs iterator.
+    rs->second = start;
+    // insert the shrinked left seg back into size tree
+    range_size_tree.emplace(seg_whole.start, start);
+
     // add the spin-off right seg
     range_seg_t seg_after{end, seg_whole.end};
     range_tree.emplace_hint(rs, seg_after.start, seg_after.end);
     range_size_tree.emplace(seg_after);
-    // shink the left seg in offset tree
-    rs->second = start;
-    // insert the shrinked left seg back into size tree
-    range_size_tree.emplace(seg_whole.start, start);
   } else if (left_over) {
     // | left <|///////////|
     // shrink the left seg in the offset tree
@@ -157,7 +160,9 @@ void BtreeAllocator::_process_range_removal(uint64_t start, uint64_t end,
   } else {
     range_tree.erase(rs);
   }
-  num_free -= (end - start);
+  auto length = end - start;
+  ceph_assert(num_free >= length);
+  num_free -= length;
 }
 
 void BtreeAllocator::_remove_from_tree(uint64_t start, uint64_t size)
@@ -167,8 +172,11 @@ void BtreeAllocator::_remove_from_tree(uint64_t start, uint64_t size)
   ceph_assert(size != 0);
   ceph_assert(size <= num_free);
 
-  auto rs = range_tree.find(start);
-  /* Make sure we completely overlap with someone */
+  // Make sure we completely overlap with someone
+  auto rs = range_tree.lower_bound(start);
+  if ((rs == range_tree.end() || rs->first > start) && rs != range_tree.begin()) {
+    --rs;
+  }
   ceph_assert(rs != range_tree.end());
   ceph_assert(rs->first <= start);
   ceph_assert(rs->second >= end);
@@ -183,7 +191,17 @@ void BtreeAllocator::_try_remove_from_tree(uint64_t start, uint64_t size,
 
   ceph_assert(size != 0);
 
-  auto rs = range_tree.find(start);
+  // lower_bound() returns the first range starting at or past 'start', hence
+  // it skips a range which begins before 'start' but reaches into
+  // [start, end). Step back to the preceding range only if it actually does
+  // so - otherwise lower_bound()'s result is already the one we want.
+  auto rs = range_tree.lower_bound(start);
+  if (rs != range_tree.begin()) {
+    auto prev_rs = std::prev(rs);
+    if (prev_rs->second > start) {
+      rs = prev_rs;
+    }
+  }
 
   if (rs == range_tree.end() || rs->first >= end) {
     cb(start, size, false);
@@ -191,38 +209,82 @@ void BtreeAllocator::_try_remove_from_tree(uint64_t start, uint64_t size,
   }
 
   do {
-
-    auto next_rs = rs;
-    ++next_rs;
-
     if (start < rs->first) {
       cb(start, rs->first - start, false);
       start = rs->first;
     }
     auto range_end = std::min(rs->second, end);
     _process_range_removal(start, range_end, rs);
+    // _process_range_removal() may erase from / emplace into range_tree,
+    // invalidating rs - re-acquire the range following the removed one.
+    rs = range_tree.lower_bound(range_end);
     cb(start, range_end - start, true);
     start = range_end;
-
-    rs = next_rs;
   } while (rs != range_tree.end() && rs->first < end && start < end);
   if (start < end) {
     cb(start, end - start, false);
   }
 }
 
+int64_t BtreeAllocator::claim_range(
+  uint64_t offset,
+  uint64_t length,
+  PExtentVector *extents)
+{
+  if (length == 0) {
+    return 0;
+  }
+  check_claim_range_args(offset, length);
+
+  std::lock_guard l(lock);
+  return _claim_range(offset, length, extents);
+}
+
+int64_t BtreeAllocator::_claim_range(
+  uint64_t offset,
+  uint64_t length,
+  PExtentVector *extents)
+{
+  ldout(cct, 10) << __func__ << std::hex
+                 << " offset 0x" << offset
+                 << " length 0x" << length
+                 << std::dec << dendl;
+
+  // bluestore_pextent_t::length is 32 bit, so a longer run has to be reported
+  // as several extents. Round down and align - the cap itself is not a
+  // multiple of block_size.
+  constexpr auto cap =
+    std::numeric_limits<decltype(bluestore_pextent_t::length)>::max();
+  const uint64_t max_extent_len = p2align(uint64_t(cap), (uint64_t)block_size);
+
+  uint64_t sum = 0;
+  _try_remove_from_tree(offset, length,
+    [&](uint64_t o, uint64_t l, bool found){
+      if (found) {
+        sum += l;
+        while (l > max_extent_len) {
+          extents->emplace_back(o, max_extent_len);
+          o += max_extent_len;
+          l -= max_extent_len;
+        }
+        extents->emplace_back(o, l);
+      }
+  });
+  return sum;
+}
+
 int64_t BtreeAllocator::_allocate(
   uint64_t want,
   uint64_t unit,
   uint64_t max_alloc_size,
-  int64_t  hint, // unused, for now!
+  int64_t  hint,
   PExtentVector* extents)
 {
   uint64_t allocated = 0;
   while (allocated < want) {
     uint64_t offset, length;
     int r = _allocate(std::min(max_alloc_size, want - allocated),
-                      unit, &offset, &length);
+                      unit, hint, &offset, &length);
     if (r < 0) {
       // Allocation failed.
       break;
@@ -230,13 +292,14 @@ int64_t BtreeAllocator::_allocate(
     extents->emplace_back(offset, length);
     allocated += length;
   }
-  assert(range_size_tree.size() == range_tree.size());
+  ceph_assert(range_size_tree.size() == range_tree.size());
   return allocated ? allocated : -ENOSPC;
 }
 
 int BtreeAllocator::_allocate(
   uint64_t size,
   uint64_t unit,
+  int64_t  hint,
   uint64_t *offset,
   uint64_t *length)
 {
@@ -283,7 +346,8 @@ int BtreeAllocator::_allocate(
        * not guarantee that other allocations sizes may exist in the same
        * region.
        */
-      uint64_t* cursor = &lbas[cbits(size) - 1];
+      uint64_t dummy_cursor = (uint64_t)hint;
+      uint64_t* cursor = hint == -1 ? &lbas[cbits(size) - 1] : &dummy_cursor;
       start = _pick_block_after(cursor, size, unit);
       dout(20) << __func__ << " first fit=" << start << " size=" << size << dendl;
       if (start != uint64_t(-1ULL)) {
@@ -340,7 +404,8 @@ BtreeAllocator::BtreeAllocator(CephContext* cct,
 			       int64_t block_size,
 			       uint64_t max_mem,
 			       std::string_view name) :
-  Allocator(name, device_size, block_size),
+  AllocatorBase(name, device_size, block_size),
+  AllocatorPerf(cct, name),
   range_size_alloc_threshold(
     cct->_conf.get_val<uint64_t>("bluestore_avl_alloc_bf_threshold")),
   range_size_alloc_free_pct(
@@ -365,7 +430,7 @@ int64_t BtreeAllocator::allocate(
   uint64_t want,
   uint64_t unit,
   uint64_t max_alloc_size,
-  int64_t  hint, // unused, for now!
+  int64_t  hint,
   PExtentVector* extents)
 {
   ldout(cct, 10) << __func__ << std::hex
@@ -384,8 +449,22 @@ int64_t BtreeAllocator::allocate(
       max_alloc_size >= cap) {
     max_alloc_size = p2align(uint64_t(cap), (uint64_t)block_size);
   }
+  auto lock_wait_start = mono_clock::now();
+
   std::lock_guard l(lock);
-  return _allocate(want, unit, max_alloc_size, hint, extents);
+
+  auto lock_acquired = mono_clock::now();
+
+  auto ret = _allocate(want, unit, max_alloc_size, hint, extents);
+
+  logger->tinc_with_max(
+      l_bluestore_allocator_alloc_process_lat,
+      mono_clock::now() - lock_acquired);
+  logger->tinc_with_max(
+      l_bluestore_allocator_lock_wait_lat,
+      lock_acquired - lock_wait_start);
+
+  return ret;
 }
 
 void BtreeAllocator::release(const interval_set<uint64_t>& release_set) {
@@ -436,6 +515,44 @@ void BtreeAllocator::foreach(std::function<void(uint64_t offset, uint64_t length
   for (auto& rs : range_tree) {
     notify(rs.first, rs.second - rs.first);
   }
+}
+
+uint64_t BtreeAllocator::get_free_extents(
+  uint64_t range_begin,
+  uint64_t range_end,
+  size_t max_count,
+  free_extent_vector_t* out)
+{
+  ceph_assert(range_begin <= range_end);
+  if (range_begin == range_end) {
+    return range_end;
+  }
+
+  std::lock_guard l(lock);
+  // lower_bound gives first segment with start >= range_begin.
+  // The previous segment may start before range_begin but extend into the range.
+  auto it = range_tree.lower_bound(range_begin);
+  if (it != range_tree.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second > range_begin) {
+      it = prev;
+    }
+  }
+  size_t n = 0;
+  max_count--;  // if 0, wraps to SIZE_MAX so n <= max_count is always true (unbounded)
+  while (it != range_tree.end() && it->first < range_end &&
+         (n <= max_count)) {
+    uint64_t lo = std::max(it->first, range_begin);
+    uint64_t hi = std::min(it->second, range_end);
+    out->emplace_back(lo, hi - lo);
+    ++it;
+    ++n;
+  }
+  if (it == range_tree.end() || it->first >= range_end) {
+    return range_end;
+  }
+  // Stopped on the count cap: resume from the next, not-yet-emitted extent.
+  return it->first;
 }
 
 void BtreeAllocator::init_add_free(uint64_t offset, uint64_t length)

@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -27,6 +28,7 @@
 
 #include "cls/cas/cls_cas_ops.h"
 #include "common/CDC.h"
+#include "common/debug.h"
 #include "common/EventTrace.h"
 #include "common/ceph_crypto.h"
 #include "common/config.h"
@@ -55,7 +57,9 @@
 #include "osd/scrubber/PrimaryLogScrub.h"
 #include "osd/scrubber/ScrubStore.h"
 #include "osd/scrubber/pg_scrubber.h"
+#include "ECInject.h"
 
+#include "BloomHitSet.h"
 #include "OSD.h"
 #include "OpRequest.h"
 #include "PG.h"
@@ -102,7 +106,6 @@ using ceph::bufferlist;
 using ceph::bufferptr;
 using ceph::Formatter;
 using ceph::decode;
-using ceph::decode_noclear;
 using ceph::encode;
 using ceph::encode_destructively;
 
@@ -294,9 +297,20 @@ void PrimaryLogPG::OpContext::start_async_reads(PrimaryLogPG *pg)
   list<pair<boost::tuple<uint64_t, uint64_t, unsigned>,
 	    pair<bufferlist*, Context*> > > in;
   in.swap(pending_async_reads);
+  // TODO: drop the converter
+  list<pair<ec_align_t,
+	    pair<bufferlist*, Context*> > > in_native;
+  for (auto [align_tuple, ctx_pair] : in) {
+    in_native.emplace_back(
+      ec_align_t{
+        align_tuple.get<0>(), align_tuple.get<1>(), align_tuple.get<2>()
+      },
+      std::move(ctx_pair));
+  }
   pg->pgbackend->objects_read_async(
     obc->obs.oi.soid,
-    in,
+    obc->obs.oi.size,
+    in_native,
     new OnReadComplete(pg, this), pg->get_pool().fast_read);
 }
 void PrimaryLogPG::OpContext::finish_read(PrimaryLogPG *pg)
@@ -308,6 +322,13 @@ void PrimaryLogPG::OpContext::finish_read(PrimaryLogPG *pg)
     ceph_assert(pg->in_progress_async_reads.front().second == this);
     pg->in_progress_async_reads.pop_front();
 
+    if (this == pg->active_coro_ctx && pg->coro_awaits_reads &&
+	pg->coro_resumer) {
+      // the op's coroutine waits for these reads: it runs the op again,
+      // where the op's sync reads can yield
+      resume_coroutine(pg->coro_resumer);
+      return;
+    }
     // Restart the op context now that all reads have been
     // completed. Read failures will be handled by the op finisher
     pg->execute_ctx(this);
@@ -322,6 +343,7 @@ public:
   uint32_t truncate_seq;
   uint64_t truncate_size;
   bool have_truncate = false;
+  bool pool_migration = false;
 
   CopyFromCallback(PrimaryLogPG::OpContext *ctx, OSDOp &osd_op)
     : ctx(ctx), osd_op(osd_op) {
@@ -350,7 +372,7 @@ public:
 	  ctx->pg->osd->reply_op_error(ctx->op, r);
       } else if (results->should_requeue) {
 	if (ctx->op)
-	  ctx->pg->requeue_op(ctx->op);
+	  ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
       }
       ctx->pg->close_op_ctx(ctx);
     }
@@ -465,7 +487,9 @@ void PrimaryLogPG::on_local_recover(
       auto unreadable_object_entry = waiting_for_unreadable_object.find(hoid);
       if (unreadable_object_entry != waiting_for_unreadable_object.end()) {
 	dout(20) << " kicking unreadable waiters on " << hoid << dendl;
-	requeue_ops(unreadable_object_entry->second);
+	requeue_ops(unreadable_object_entry->second,
+		    OpWaitingList::UNREADABLE_OBJECT);
+	finish_unreadable_object(unreadable_object_entry->first);
 	waiting_for_unreadable_object.erase(unreadable_object_entry);
       }
     }
@@ -499,10 +523,34 @@ void PrimaryLogPG::on_global_recover(
     ceph_assert(i->second);
     list<OpRequestRef> requeue_list;
     i->second->drop_recovery_read(&requeue_list);
-    requeue_ops(requeue_list);
+    requeue_ops(requeue_list, OpWaitingList::OBJECT_LOCK);
   }
 
   backfills_in_flight.erase(soid);
+  if (pool_migrations_in_flight.erase(soid)) {
+    // Kick blocked writes for this object and for anything else that is no
+    // longer being migrated, including objects below the new watermark that
+    // were never migrated because they did not exist.
+    kick_pool_migration_blocked_writes();
+
+    for (auto it = waiting_for_degraded_object.begin();
+         it != waiting_for_degraded_object.end(); ) {
+      if (it->first.is_snap() && it->first.get_head() == soid) {
+        dout(20) << " kicking snap migration waiters on " << it->first << dendl;
+        requeue_ops(it->second, OpWaitingList::DEGRADED_OBJECT);
+        it = waiting_for_degraded_object.erase(it);
+      } else {
+        ++it;
+      }
+    }
+
+    // Check if quiescing and all migrations have drained
+    if (pool_migration_quiesce_reason != PoolMigrationQuiesceReason::NONE &&
+        pool_migrations_in_flight.empty()) {
+      dout(10) << __func__ << " quiescing complete via finish_recovery_op" << dendl;
+      handle_pool_migration_quiesce_complete();
+    }
+  }
 
   recovering.erase(i);
   finish_recovery_op(soid);
@@ -510,25 +558,36 @@ void PrimaryLogPG::on_global_recover(
   auto degraded_object_entry = waiting_for_degraded_object.find(soid);
   if (degraded_object_entry != waiting_for_degraded_object.end()) {
     dout(20) << " kicking degraded waiters on " << soid << dendl;
-    requeue_ops(degraded_object_entry->second);
+    requeue_ops(degraded_object_entry->second,
+                OpWaitingList::DEGRADED_OBJECT);
     waiting_for_degraded_object.erase(degraded_object_entry);
   }
   auto unreadable_object_entry = waiting_for_unreadable_object.find(soid);
   if (unreadable_object_entry != waiting_for_unreadable_object.end()) {
     dout(20) << " kicking unreadable waiters on " << soid << dendl;
-    requeue_ops(unreadable_object_entry->second);
+    requeue_ops(unreadable_object_entry->second,
+                OpWaitingList::UNREADABLE_OBJECT);
     waiting_for_unreadable_object.erase(unreadable_object_entry);
   }
   finish_degraded_object(soid);
+  finish_unreadable_object(soid);
 }
 
 void PrimaryLogPG::schedule_recovery_work(
-  GenContext<ThreadPool::TPHandle&> *c)
+  GenContext<ThreadPool::TPHandle&> *c,
+  uint64_t cost)
 {
-  osd->queue_recovery_context(this, c);
+  osd->queue_recovery_context(
+    this, c, cost,
+    recovery_state.get_recovery_op_priority());
 }
 
-void PrimaryLogPG::replica_clear_repop_obc(
+common::intrusive_timer &PrimaryLogPG::get_pg_timer()
+{
+  return osd->pg_timer;
+}
+
+void PrimaryLogPG::clear_repop_obc(
   const vector<pg_log_entry_t> &logv,
   ObjectStore::Transaction &t)
 {
@@ -547,7 +606,6 @@ bool PrimaryLogPG::should_send_op(
   const hobject_t &hoid) {
   if (peer == get_primary())
     return true;
-  ceph_assert(recovery_state.has_peer_info(peer));
   bool should_send =
       hoid.pool != (int64_t)info.pgid.pool() ||
       hoid <= last_backfill_started ||
@@ -627,6 +685,7 @@ void PrimaryLogPG::wait_for_unreadable_object(
   maybe_kick_recovery(soid);
   waiting_for_unreadable_object[soid].push_back(op);
   op->mark_delayed("waiting for missing object");
+  osd->logger->inc(l_osd_op_delayed_unreadable);
 }
 
 bool PrimaryLogPG::is_degraded_or_backfilling_object(const hobject_t& soid)
@@ -640,6 +699,19 @@ bool PrimaryLogPG::is_degraded_or_backfilling_object(const hobject_t& soid)
   if (recovery_state.get_pg_log().get_missing().get_items().count(soid))
     return true;
   ceph_assert(!get_acting_recovery_backfill().empty());
+  // Special case - at the start of a new interval, writes to the migration
+  // watermark object are blocked until it can be migrated, so the target pool
+  // cleans up any interrupted migrations from prior intervals before a delete
+  // in the source pool could progress the watermark.
+  if (pool_migration_watermark == soid && new_pool_migration_interval)
+    return true;
+  // Object is in the range currently being migrated.
+  if (is_pool_migration_in_progress(soid))
+    return true;
+  // Object is a snap of a head object in the process of being migrated.
+  if (soid.is_snap() && pool_migrations_in_flight.count(soid.get_head()))
+    return true;
+
   for (set<pg_shard_t>::iterator i = get_acting_recovery_backfill().begin();
        i != get_acting_recovery_backfill().end();
        ++i) {
@@ -683,9 +755,14 @@ void PrimaryLogPG::wait_for_degraded_object(const hobject_t& soid, OpRequestRef 
 {
   ceph_assert(is_degraded_or_backfilling_object(soid) || is_degraded_on_async_recovery_target(soid));
 
+  if (is_pool_migration_in_progress(soid)) {
+    pool_migration_blocked_writes.insert(soid);
+  }
+
   maybe_kick_recovery(soid);
   waiting_for_degraded_object[soid].push_back(op);
   op->mark_delayed("waiting for degraded object");
+  osd->logger->inc(l_osd_op_delayed_degraded);
 }
 
 void PrimaryLogPG::block_write_on_full_cache(
@@ -743,6 +820,18 @@ void PrimaryLogPG::block_write_on_degraded_snap(
   wait_for_degraded_object(snap, op);
 }
 
+void PrimaryLogPG::block_write_on_unreadable_snap(
+  const hobject_t& snap, OpRequestRef op)
+{
+  dout(20) << __func__ << ": blocking object " << snap.get_head()
+	   << " on unreadable snap " << snap << dendl;
+  // otherwise, we'd have blocked in do_op
+  ceph_assert(objects_blocked_on_unreadable_snap.count(snap.get_head()) == 0);
+  objects_blocked_on_unreadable_snap[snap.get_head()] = snap.snap;
+  // the op must be queued before calling block_write_on_unreadable_snap
+  ceph_assert(waiting_for_unreadable_object.count(snap) == 1);
+}
+
 bool PrimaryLogPG::maybe_await_blocked_head(
   const hobject_t &hoid,
   OpRequestRef op)
@@ -762,7 +851,7 @@ bool PrimaryLogPG::maybe_await_blocked_head(
 
 void PrimaryLogPG::wait_for_blocked_object(const hobject_t& soid, OpRequestRef op)
 {
-  dout(10) << __func__ << " " << soid << " " << op << dendl;
+  dout(10) << __func__ << " " << soid << " " << *op->get_req() << dendl;
   waiting_for_blocked_object[soid].push_back(op);
   op->mark_delayed("waiting for blocked object");
 }
@@ -784,7 +873,7 @@ void PrimaryLogPG::maybe_force_recovery()
     return;
 
   // find the oldest missing object
-  version_t min_version = recovery_state.get_pg_log().get_log().head.version;
+  eversion_t min_version = recovery_state.get_pg_log().get_log().head;
   hobject_t soid;
   if (!recovery_state.get_pg_log().get_missing().get_rmissing().empty()) {
     min_version = recovery_state.get_pg_log().get_missing().get_rmissing().begin()->first;
@@ -816,7 +905,7 @@ void PrimaryLogPG::maybe_force_recovery()
 
 bool PrimaryLogPG::check_laggy(OpRequestRef& op)
 {
-  assert(HAVE_FEATURE(recovery_state.get_min_upacting_features(),
+  ceph_assert(HAVE_FEATURE(recovery_state.get_min_upacting_features(),
 		      SERVER_OCTOPUS));
   if (state_test(PG_STATE_WAIT)) {
     dout(10) << __func__ << " PG is WAIT state" << dendl;
@@ -838,6 +927,12 @@ bool PrimaryLogPG::check_laggy(OpRequestRef& op)
 
     // go to laggy state
     state_set(PG_STATE_LAGGY);
+    const auto& acting_osds = recovery_state.get_acting();
+    auto msg = fmt::format("PG {} marked LAGGY; acting [{}]",
+                           get_pgid(), fmt::join(acting_osds, ","));
+    dout(0) << __func__ << " " << msg << dendl;
+    osd->clog->warn() << msg;
+
     publish_stats_to_osd();
   }
   dout(10) << __func__ << " not readable" << dendl;
@@ -848,7 +943,7 @@ bool PrimaryLogPG::check_laggy(OpRequestRef& op)
 
 bool PrimaryLogPG::check_laggy_requeue(OpRequestRef& op)
 {
-  assert(HAVE_FEATURE(recovery_state.get_min_upacting_features(),
+  ceph_assert(HAVE_FEATURE(recovery_state.get_min_upacting_features(),
 		      SERVER_OCTOPUS));
   if (!state_test(PG_STATE_WAIT) && !state_test(PG_STATE_LAGGY)) {
     return true; // not laggy
@@ -901,7 +996,7 @@ void PrimaryLogPG::recheck_readable()
     publish_stats_to_osd();
   }
   if (!is_laggy() && !is_wait()) {
-    requeue_ops(waiting_for_readable);
+    requeue_ops(waiting_for_readable, OpWaitingList::READABLE);
   }
 }
 
@@ -994,15 +1089,14 @@ PrimaryLogPG::get_pgls_filter(bufferlist::const_iterator& iter)
 // ==========================================================
 
 void PrimaryLogPG::do_command(
-  const string_view& orig_prefix,
+  string_view orig_prefix,
   const cmdmap_t& cmdmap,
   const bufferlist& idata,
-  std::function<void(int,const std::string&,bufferlist&)> on_finish)
+  asok_finisher on_finish)
 {
   string format;
   cmd_getval(cmdmap, "format", format);
-  std::unique_ptr<Formatter> f(Formatter::create(
-				 format, "json-pretty", "json-pretty"));
+  auto f(Formatter::create_unique(format, "json-pretty", "json-pretty"));
   int ret = 0;
   stringstream ss;   // stderr error message stream
   bufferlist outbl;  // if empty at end, we'll dump formatter as output
@@ -1028,7 +1122,7 @@ void PrimaryLogPG::do_command(
     f->close_section();
 
     if (is_primary() && is_active() && m_scrubber) {
-      m_scrubber->dump_scrubber(f.get(), m_planned_scrub);
+      m_scrubber->dump_scrubber(f.get());
     }
 
     f->open_object_section("agent_state");
@@ -1154,39 +1248,36 @@ void PrimaryLogPG::do_command(
     f->close_section();
   }
 
-  else if (prefix == "scrub" ||
-	   prefix == "deep_scrub") {
-    bool deep = (prefix == "deep_scrub");
-    int64_t time = cmd_getval_or<int64_t>(cmdmap, "time", 0);
-
+  else if (prefix == "scrub" || prefix == "deep-scrub") {
     if (is_primary()) {
-      const pg_pool_t *p = &pool.info;
-      double pool_scrub_max_interval = 0;
-      double scrub_max_interval;
-      if (deep) {
-        p->opts.get(pool_opts_t::DEEP_SCRUB_INTERVAL, &pool_scrub_max_interval);
-        scrub_max_interval = pool_scrub_max_interval > 0 ?
-          pool_scrub_max_interval : g_conf()->osd_deep_scrub_interval;
-      } else {
-        p->opts.get(pool_opts_t::SCRUB_MAX_INTERVAL, &pool_scrub_max_interval);
-        scrub_max_interval = pool_scrub_max_interval > 0 ?
-          pool_scrub_max_interval : g_conf()->osd_scrub_max_interval;
-      }
-      // Instead of marking must_scrub force a schedule scrub
-      utime_t stamp = ceph_clock_now();
-      if (time == 0)
-        stamp -= scrub_max_interval;
-      else
-        stamp -=  (float)time;
-      stamp -= 100.0;  // push back last scrub more for good measure
-      if (deep) {
-        set_last_deep_scrub_stamp(stamp);
-      }
-      set_last_scrub_stamp(stamp); // for 'deep' as well, as we use this value to order scrubs
-      f->open_object_section("result");
-      f->dump_bool("deep", deep);
-      f->dump_stream("stamp") << stamp;
-      f->close_section();
+      scrub_level_t deep = (prefix == "deep-scrub") ? scrub_level_t::deep
+						    : scrub_level_t::shallow;
+      m_scrubber->on_operator_forced_scrub(f.get(), deep);
+    } else {
+      ss << "Not primary";
+      ret = -EPERM;
+    }
+    outbl.append(ss.str());
+  }
+
+  else if (prefix == "scrub-abort") {
+    if (is_primary()) {
+      m_scrubber->on_operator_abort_scrub(f.get());
+    } else {
+      ss << "Not primary";
+      ret = -EPERM;
+      outbl.append(ss.str());
+    }
+  }
+
+  // the test/debug commands that schedule a scrub by modifying timestamps
+  else if (prefix == "schedule-scrub" || prefix == "schedule-deep-scrub") {
+    if (is_primary()) {
+      scrub_level_t deep = (prefix == "schedule-deep-scrub")
+			       ? scrub_level_t::deep
+			       : scrub_level_t::shallow;
+      const int64_t offst = cmd_getval_or<int64_t>(cmdmap, "time", 0);
+      m_scrubber->on_operator_periodic_cmd(f.get(), deep, offst);
     } else {
       ss << "Not primary";
       ret = -EPERM;
@@ -1210,6 +1301,7 @@ void PrimaryLogPG::do_command(
     }
     outbl.append(ss.str());
   }
+
   else {
     ret = -ENOSYS;
     ss << "prefix '" << prefix << "' not implemented";
@@ -1225,7 +1317,33 @@ void PrimaryLogPG::do_command(
 
 // ==========================================================
 
-void PrimaryLogPG::do_pg_op(OpRequestRef op)
+// Whether the sender authenticated as an OSD. m->get_source() is set by
+// the peer and is not authenticated.
+static bool sent_by_osd(const OpRequestRef& op)
+{
+  auto priv = op->get_req()->get_connection()->get_priv();
+  auto session = static_cast<Session*>(priv.get());
+  return session && session->entity_name.is_osd();
+}
+
+// Whether m has a COPY_FROM carrying a pool migration flag. Only the
+// migration source PG may send these. The flags can be in flags or flags2.
+static bool is_pool_migration_copy_from(const MOSDOp *m)
+{
+  for (const auto& osd_op : m->ops) {
+    if ((osd_op.op.op == CEPH_OSD_OP_COPY_FROM ||
+         osd_op.op.op == CEPH_OSD_OP_COPY_FROM2) &&
+        ((osd_op.op.copy_from.flags | osd_op.op.copy_from.flags2) &
+         (CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION |
+          CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION_HAS_RES |
+          CEPH_OSD_COPY_FROM_FLAG2_POOL_MIGRATION_HAS_CLONES))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
 {
   const MOSDOp *m = static_cast<const MOSDOp *>(op->get_req());
   ceph_assert(m->get_type() == CEPH_MSG_OSD_OP);
@@ -1593,8 +1711,101 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op)
       }
       break;
 
-   case CEPH_OSD_OP_SCRUBLS:
-      result = do_scrub_ls(m, &osd_op);
+    case CEPH_OSD_OP_SCRUBLS:
+      {
+        result = do_scrub_ls(m, &osd_op);
+      }
+      break;
+
+    case CEPH_OSD_OP_PG_POOL_MIGRATION_RESERVE:
+      {
+        dout(20) << __func__ << " target CEPH_OSD_OP_PG_POOL_MIGRATION_RESERVE" << dendl;
+
+        hobject_t start_obj;
+        epoch_t source_epoch;
+        int64_t source_num_bytes = p->op.pool_migration_reserve.num_bytes;
+        int64_t source_num_objects = p->op.pool_migration_reserve.num_objects;
+
+        try {
+          decode(start_obj, bp);
+          decode(source_epoch, bp);
+        }
+        catch (const ceph::buffer::error& e) {
+          dout(0) << __func__ << " unable to decode PG_POOL_MIGRATION_RESERVE payload in "
+                  << *m << dendl;
+          result = -EINVAL;
+          break;
+        }
+
+        if (!sent_by_osd(op)) {
+          dout(10) << __func__ << " rejecting PG_POOL_MIGRATION_RESERVE from "
+                   << m->get_source() << dendl;
+          result = -EPERM;
+          break;
+        }
+
+        if (!pool.info.is_migration_target()) {
+          // Our map may be behind the source's, or the migration may have
+          // completed. Either way the source must hear back, or it waits
+          // for this reservation forever: ask it to retry.
+          dout(20) << __func__ << " pool is not a migration target, asking source to retry" << dendl;
+          result = -EBUSY;
+          break;
+        }
+
+        epoch_t current_epoch = get_osdmap_epoch();
+        if (source_epoch < current_epoch) {
+          dout(20) << __func__ << " source_epoch is stale"
+                   << " source_epoch=" << source_epoch
+                   << " current_epoch=" << current_epoch
+                   << dendl;
+          result = -EBUSY;
+          break;
+        }
+
+        if (pool_migration_reservations_granted_target) {
+          dout(20) << __func__ << " reservations already granted, returning success to source PG" << dendl;
+          pg_t source_pg = get_source_pg_from_hash(start_obj);
+          pool_migration_target_delete(source_pg, start_obj, handle);
+          result = 0;
+          break;
+        }
+
+        if (!pending_pool_migration_reservation_ops.empty()) {
+          dout(20) << __func__ << " reservations already requested, adding op to the replies list" << dendl;
+          pending_pool_migration_reservation_ops.push_back(op);
+          return;
+        }
+
+        // Store the op until local reservations are complete and we can reply to the source PG
+        pending_pool_migration_reservation_ops.push_back(op);
+
+        start_target_pool_migration(source_num_bytes, source_num_objects);
+
+        // Return so that we don't immediately send a reply to the source PG
+        return;
+      }
+      break;
+
+    case CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE:
+      {
+        dout(20) << __func__ << " target CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE" << dendl;
+
+        if (!sent_by_osd(op)) {
+          dout(10) << __func__ << " rejecting PG_POOL_MIGRATION_RELEASE from "
+                   << m->get_source() << dendl;
+          result = -EPERM;
+          break;
+        }
+
+        if (pool_migration_reservations_granted_target) {
+          stop_target_pool_migration();
+          pool_migration_reservations_granted_target = false;
+        }
+
+        // Send success, the source PG ignores this reply
+        result = 0;
+      }
       break;
 
     default:
@@ -1663,7 +1874,13 @@ bool PrimaryLogPG::get_rw_locks(bool write_ordered, OpContext *ctx)
    * to get the second.
    */
   if (write_ordered && ctx->op->may_read()) {
-    ctx->lock_type = RWState::RWEXCL;
+    // In EC, reads can overtake writes unless the RWEXCL lock is held
+    if (ctx->op->may_read_data() ||
+        (pool.info.is_erasure() && ctx->op->may_read_data_for_ec())) {
+      ctx->lock_type = RWState::RWEXCL;
+    } else {
+      ctx->lock_type = RWState::RWWRITE;
+    }
   } else if (write_ordered) {
     ctx->lock_type = RWState::RWWRITE;
   } else {
@@ -1705,39 +1922,29 @@ void PrimaryLogPG::release_object_locks(
   std::list<std::pair<ObjectContextRef, std::list<OpRequestRef> > > to_req;
   bool requeue_recovery = false;
   bool requeue_snaptrim = false;
+  bool requeue_pool_migration = false;
   lock_manager.put_locks(
     &to_req,
     &requeue_recovery,
-    &requeue_snaptrim);
+    &requeue_snaptrim,
+    &requeue_pool_migration);
   if (requeue_recovery)
     queue_recovery();
   if (requeue_snaptrim)
     snap_trimmer_machine.process_event(TrimWriteUnblocked());
+  if (requeue_pool_migration)
+    queue_pool_migration_source_deletes();
 
   if (!to_req.empty()) {
     // requeue at front of scrub blocking queue if we are blocked by scrub
-    for (auto &&p: to_req) {
+    for (auto&& p : to_req) {
       if (m_scrubber->write_blocked_by_scrub(p.first->obs.oi.soid.get_head())) {
         for (auto& op : p.second) {
           op->mark_delayed("waiting for scrub");
         }
-
-	waiting_for_scrub.splice(
-	  waiting_for_scrub.begin(),
-	  p.second,
-	  p.second.begin(),
-	  p.second.end());
-      } else if (is_laggy()) {
-        for (auto& op : p.second) {
-          op->mark_delayed("waiting for readable");
-        }
-	waiting_for_readable.splice(
-	  waiting_for_readable.begin(),
-	  p.second,
-	  p.second.begin(),
-	  p.second.end());
+        waiting_for_scrub.splice(waiting_for_scrub.begin(), p.second);
       } else {
-	requeue_ops(p.second);
+        requeue_ops(p.second, OpWaitingList::OBJECT_LOCK);
       }
     }
   }
@@ -1745,13 +1952,16 @@ void PrimaryLogPG::release_object_locks(
 
 PrimaryLogPG::PrimaryLogPG(OSDService *o, OSDMapRef curmap,
 			   const PGPool &_pool,
-			   const map<string,string>& ec_profile, spg_t p) :
+			   const map<string,string>& ec_profile, spg_t p,
+			   ECExtentCache::LRU &ec_extent_cache_lru) :
   PG(o, curmap, _pool, p),
   pgbackend(
     PGBackend::build_pg_backend(
-      _pool.info, ec_profile, this, coll_t(p), ch, o->store, cct)),
+      _pool.info, ec_profile, this, coll_t(p), ch, o->store, cct, ec_extent_cache_lru)),
   object_contexts(o->cct, o->cct->_conf->osd_pg_object_context_cache_count),
   new_backfill(false),
+  new_pool_migration_interval(false),
+  new_pool_migration_interval_in_flight(false),
   temp_seq(0),
   snap_trimmer_machine(this)
 {
@@ -1878,7 +2088,7 @@ void PrimaryLogPG::do_request(
   }
 
   if (recovery_state.needs_flush()) {
-    dout(20) << "waiting for flush on " << op << dendl;
+    dout(20) << "waiting for flush on " << *op->get_req() << dendl;
     waiting_for_flush.push_back(op);
     op->mark_delayed("waiting for flush");
     return;
@@ -1892,7 +2102,8 @@ void PrimaryLogPG::do_request(
   case CEPH_MSG_OSD_OP:
   case CEPH_MSG_OSD_BACKOFF:
     if (!is_active()) {
-      dout(20) << " peered, not active, waiting for active on " << op << dendl;
+      dout(20) << " peered, not active, waiting for active on "
+               << *op->get_req() << dendl;
       waiting_for_active.push_back(op);
       op->mark_delayed("waiting for active");
       return;
@@ -1905,7 +2116,7 @@ void PrimaryLogPG::do_request(
 	osd->reply_op_error(op, -EOPNOTSUPP);
 	return;
       }
-      do_op(op);
+      do_op(op, &handle);
       break;
     case CEPH_MSG_OSD_BACKOFF:
       // object-level backoff acks handled in osdop context
@@ -1927,27 +2138,11 @@ void PrimaryLogPG::do_request(
     break;
 
   case MSG_OSD_SCRUB_RESERVE:
-    {
-      if (!m_scrubber) {
-        osd->reply_op_error(op, -EAGAIN);
-        return;
-      }
-      auto m = op->get_req<MOSDScrubReserve>();
-      switch (m->type) {
-      case MOSDScrubReserve::REQUEST:
-	m_scrubber->handle_scrub_reserve_request(op);
-	break;
-      case MOSDScrubReserve::GRANT:
-	m_scrubber->handle_scrub_reserve_grant(op, m->from);
-	break;
-      case MOSDScrubReserve::REJECT:
-	m_scrubber->handle_scrub_reserve_reject(op, m->from);
-	break;
-      case MOSDScrubReserve::RELEASE:
-	m_scrubber->handle_scrub_reserve_release(op);
-	break;
-      }
+    if (!m_scrubber) {
+      osd->reply_op_error(op, -EAGAIN);
+      return;
     }
+    m_scrubber->handle_scrub_reserve_msgs(op);
     break;
 
   case MSG_OSD_REP_SCRUB:
@@ -1971,24 +2166,24 @@ void PrimaryLogPG::do_request(
   }
 }
 
-/** do_op - do an op
- * pg lock will be held (if multithreaded)
- * osd_lock NOT held.
- */
-void PrimaryLogPG::do_op(OpRequestRef& op)
+bool PrimaryLogPG::should_use_coroutine(MOSDOp* m)
 {
-  FUNCTRACE(cct);
-  // NOTE: take a non-const pointer here; we must be careful not to
-  // change anything that will break other reads on m (operator<<).
-  MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
-  ceph_assert(m->get_type() == CEPH_MSG_OSD_OP);
-  if (m->finish_decode()) {
-    op->reset_desc();   // for TrackedOp
-    m->clear_payload();
+  if (!pool.info.allows_ecoptimizations()) {
+    return false;
   }
 
-  dout(20) << __func__ << ": op " << *m << dendl;
+  for (const auto& osd_op : m->ops) {
+    if (osd_op.op.op == CEPH_OSD_OP_CALL) {
+      return true;
+    }
+  }
 
+  return false;
+}
+
+void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
+{
+  MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
   const hobject_t head = m->get_hobj().get_head();
 
   if (!info.pgid.pgid.contains(
@@ -2032,13 +2227,45 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
     }
   }
 
-  if ((m->get_flags() & (CEPH_OSD_FLAG_BALANCE_READS |
-			 CEPH_OSD_FLAG_LOCALIZE_READS)) &&
+  // check for op with rwordered and rebalance or localize reads
+  if (m->has_flag(CEPH_OSD_FLAGS_DIRECT_READ) && op->rwordered()) {
+    dout(4) << __func__ << ": rebalance or localized reads with rwordered not allowed "
+       << *m << dendl;
+    osd->reply_op_error(op, -EINVAL);
+    return;
+  }
+
+  if (m->get_flags() & CEPH_OSD_FLAG_EC_DIRECT_READ) {
+    if (!pgbackend->get_is_ec_optimized()) {
+      // A client only sends a direct read to an optimized EC pool. Refuse one
+      // to any other pool rather than serve it from the wrong place.
+      dout(4) << __func__ << ": direct read on a pool without EC optimizations "
+              << *m << dendl;
+      osd->reply_op_error(op, -EOPNOTSUPP);
+      return;
+    }
+    // This means "is in acting set"
+    if (is_primary() || is_nonprimary()) {
+      op->set_ec_direct_read();
+    } else {
+      osd->handle_misdirected_op(this, op);
+      return;
+    }
+  } else if ((m->get_flags() & (CEPH_OSD_FLAG_BALANCE_READS |
+                                CEPH_OSD_FLAG_LOCALIZE_READS)) &&
       op->may_read() &&
       !(op->may_write() || op->may_cache())) {
     // balanced reads; any replica will do
+    // This means "is in acting set"
     if (!(is_primary() || is_nonprimary())) {
       osd->handle_misdirected_op(this, op);
+      return;
+    }
+    // some requests such as watch/notify/notify_ack can only be handled by the primary,
+    // fail these with EAGAIN to get the client to retry against the primary.
+    if (!is_primary() && op->is_primary_only()) {
+      dout(10) << __func__ << " op must be processed by primary, returning EAGAIN" << dendl;
+      osd->reply_op_error(op, -EAGAIN);
       return;
     }
   } else {
@@ -2047,6 +2274,10 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
       osd->handle_misdirected_op(this, op);
       return;
     }
+  }
+
+  if (!is_primary()) {
+    osd->logger->inc(l_osd_replica_read);
   }
 
   if (!check_laggy(op)) {
@@ -2059,7 +2290,7 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
   }
 
   if (op->includes_pg_op()) {
-    return do_pg_op(op);
+    return do_pg_op(op, handle);
   }
 
   // object name too long?
@@ -2146,13 +2377,30 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
     }
     return;
   }
+  // Must come before the clone write check, which lets pool migration
+  // copies through.
+  if (!sent_by_osd(op) && is_pool_migration_copy_from(m)) {
+    dout(10) << __func__ << " rejecting pool migration copy_from from "
+             << m->get_source() << ": " << *m << dendl;
+    osd->reply_op_error(op, -EPERM);
+    return;
+  }
+
   if (op->may_write()) {
 
     // invalid?
     if (m->get_snapid() != CEPH_NOSNAP) {
-      dout(20) << __func__ << ": write to clone not valid " << *m << dendl;
-      osd->reply_op_error(op, -EINVAL);
-      return;
+      // writes to clones are invalid, except for a copy_from op used by
+      // pool migration to migrate clones
+      for (auto&& osd_op: m->ops) {
+        if ((osd_op.op.op != CEPH_OSD_OP_COPY_FROM) ||
+             ((osd_op.op.op == CEPH_OSD_OP_COPY_FROM) &&
+	    !(osd_op.op.copy_from.flags & CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION))) {
+          dout(20) << __func__ << ": write to clone not valid " << *m << dendl;
+          osd->reply_op_error(op, -EINVAL);
+          return;
+	}
+      }
     }
 
     // too big?
@@ -2175,10 +2423,12 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
 	   << " flags " << ceph_osd_flag_string(m->get_flags())
 	   << dendl;
 
-
   // missing object?
   if (is_unreadable_object(head)) {
-    if (!is_primary()) {
+    if (!is_primary() && is_missing_any_head_or_clone_of(head)) {
+      dout(10) << __func__ <<  "possibly missing clone object " << head
+               << " on this replica, bouncing to primary" << dendl;
+      osd->logger->inc(l_osd_replica_read_redirect_missing);
       osd->reply_op_error(op, -EAGAIN);
       return;
     }
@@ -2194,6 +2444,26 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
     return;
   }
 
+  // Missing direct read (EC version)
+  if (m->has_flag(CEPH_OSD_FLAG_EC_DIRECT_READ) &&
+      get_local_missing().is_missing(head)) {
+    dout(20) << __func__ << ": oid=" << head << " missing in direct read" << dendl;
+    osd->reply_op_error(op, -EAGAIN);
+    return;
+  }
+
+  // Older clients send a whole op to one shard when each read is within a
+  // chunk, even when the chunks belong to different shards.
+  if (m->has_flag(CEPH_OSD_FLAG_EC_DIRECT_READ)) {
+    int r = pgbackend->check_direct_read(m->ops);
+    if (r < 0) {
+      dout(4) << __func__ << ": direct read of data that is not this shard's "
+              << *m << dendl;
+      osd->reply_op_error(op, r);
+      return;
+    }
+  }
+
   if (write_ordered) {
     // degraded object?
     if (is_degraded_or_backfilling_object(head)) {
@@ -2206,13 +2476,21 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
       return;
     }
 
-    if (m_scrubber->is_scrub_active() && m_scrubber->write_blocked_by_scrub(head)) {
+    if (m_scrubber->write_blocked_by_scrub(head)) {
       dout(20) << __func__ << ": waiting for scrub" << dendl;
       waiting_for_scrub.push_back(op);
       op->mark_delayed("waiting for scrub");
       return;
     }
     if (!check_laggy_requeue(op)) {
+      return;
+    }
+
+    if (auto blocked_iter = objects_blocked_on_unreadable_snap.find(head);
+	blocked_iter != std::end(objects_blocked_on_unreadable_snap)) {
+      hobject_t to_wait_on(head);
+      to_wait_on.snap = blocked_iter->second;
+      wait_for_unreadable_object(to_wait_on, op);
       return;
     }
 
@@ -2264,6 +2542,94 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
     }
   }
 
+  // pool migration
+  if (pi->is_migrating() &&
+      !op->has_features(CEPH_FEATUREMASK_POOL_MIGRATION)) {
+    // a client that can't follow the migration; the mons and OSDs
+    // refuse connections from these while a migration is active
+    osd->reply_op_error(op, -EIO);
+    return;
+  }
+  if (pi->is_migration_src()) {
+    bool migrated = m->get_hobj().is_snap() ?
+                    m->get_hobj().get_head() < pool_migration_watermark.get_head() :
+                    m->get_hobj() < pool_migration_watermark;
+    if (migrated && !is_primary()) {
+      // A replica doesn't track which watermark advances have committed:
+      // bounce the read to the primary, which only hands out committed ones.
+      dout(20) << __func__ << ": object " << m->get_hobj()
+               << " has been migrated, returning EAGAIN to send the read"
+               << " to the primary" << dendl;
+      osd->reply_op_error(op, -EAGAIN);
+      return;
+    }
+    if (migrated && !pool_migration_uncommitted_watermarks.empty()) {
+      // The delete that moved the watermark past this object has not
+      // committed: wait for it; see pool_migration_uncommitted_watermarks.
+      const hobject_t &lowest = pool_migration_uncommitted_watermarks.begin()->second;
+      bool uncommitted = m->get_hobj().is_snap() ?
+                         m->get_hobj().get_head() >= lowest.get_head() :
+                         m->get_hobj() >= lowest;
+      if (uncommitted) {
+        dout(20) << __func__ << ": object " << m->get_hobj()
+                 << " waiting for source delete of " << lowest
+                 << " to commit before redirecting" << dendl;
+        waiting_for_pool_migration_commit.push_back(op);
+        op->mark_delayed("waiting for pool migration delete to commit");
+        return;
+      }
+    }
+    if (migrated) {
+      // object has been migrated to the target pool - request
+      // Op is redirected and provide client with updated
+      // migration watermark, leaving out any uncommitted advance: the client
+      // sends later ops below it straight to the target pool.
+      const hobject_t &committed_watermark =
+        pool_migration_uncommitted_watermarks.empty() ?
+          pool_migration_watermark :
+          pool_migration_uncommitted_watermarks.begin()->second;
+      dout(20) << __func__ << ": object " << m->get_hobj()
+	       << " has been migrated to pool " << *pi->migration_target
+               << " watermark " << committed_watermark << dendl;
+      auto m = op->get_req<MOSDOp>();
+      int flags = m->get_flags() & (CEPH_OSD_FLAG_ACK|CEPH_OSD_FLAG_ONDISK);
+      MOSDOpReply *reply = new MOSDOpReply(m, -ENOENT, get_osdmap_epoch(),
+                                       flags, false);
+      request_redirect_t redir(m->get_object_locator(),
+			       *pool.info.migration_target,
+			       committed_watermark);
+      reply->set_redirect(redir);
+      m->get_connection()->send_message(reply);
+      return;
+    }
+  }
+
+  if (m->get_hobj().is_snap() && pool_migrations_in_flight.count(head)) {
+    bool is_migration_copy = false;
+    for (auto&& osd_op : m->ops) {
+      if (osd_op.op.op == CEPH_OSD_OP_COPY_GET) {
+        is_migration_copy = true;
+        break;
+      }
+    }
+    if (!is_migration_copy) {
+      dout(20) << __func__ << " delaying op to snap " << m->get_hobj()
+               << " while HEAD is being migrated " << dendl;
+      wait_for_degraded_object(m->get_hobj(), op);
+      return;
+    }
+  }
+
+  if (cct->_conf->bluestore_debug_inject_read_err &&
+      op->may_write() &&
+      pool.info.is_erasure() &&
+      ECInject::test_write_error0(m->get_hobj(), m->get_reqid())) {
+    // Fail retried write with error
+    dout(0) << __func__ << " Error inject - Fail retried write with EINVAL" << dendl;
+    osd->reply_op_error(op, -EINVAL);
+    return;
+  }
+
   ObjectContextRef obc;
   bool can_create = op->may_write();
   hobject_t missing_oid;
@@ -2298,15 +2664,22 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
   }
 
   if (!is_primary()) {
-    if (!recovery_state.can_serve_replica_read(oid)) {
+    if (!recovery_state.can_serve_read(oid)) {
+      std::string_view storage_object = "replica";
+      if (pool.info.is_erasure()) {
+        storage_object = "shard";
+      }
       dout(20) << __func__
-               << ": unstable write on replica, bouncing to primary "
+               << ": unstable write on " << storage_object
+               << ", bouncing to primary "
 	       << *m << dendl;
+      osd->logger->inc(l_osd_replica_read_redirect_conflict);
       osd->reply_op_error(op, -EAGAIN);
       return;
     }
-    dout(20) << __func__ << ": serving replica read on oid " << oid
+    dout(20) << __func__ << ": serving read on oid " << oid
              << dendl;
+    osd->logger->inc(l_osd_replica_read_served);
   }
 
   int r = find_object_context(
@@ -2325,8 +2698,9 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
     // If we're not the primary of this OSD, we just return -EAGAIN. Otherwise,
     // we have to wait for the object.
     if (is_primary()) {
-      // missing the specific snap we need; requeue and wait.
-      ceph_assert(!op->may_write()); // only happens on a read/cache
+      // Missing the specific snap we need; requeue and wait for recovery.
+      // Normally only happens on a read/cache, but can be a pool migration write.
+      ceph_assert(!op->may_write() || m->has_flag(CEPH_OSD_FLAG_MAP_SNAP_CLONE));
       wait_for_unreadable_object(missing_oid, op);
       return;
     }
@@ -2394,10 +2768,57 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
 
   if (r && (r != -ENOENT || !obc)) {
     // copy the reqids for copy get on ENOENT
-    if (r == -ENOENT &&
-	(m->ops[0].op.op == CEPH_OSD_OP_COPY_GET)) {
-      fill_in_copy_get_noent(op, oid, m->ops[0]);
-      return;
+    if (r == -ENOENT) {
+      for (auto&& osd_op: m->ops) {
+        if (osd_op.op.op == CEPH_OSD_OP_COPY_GET) {
+          fill_in_copy_get_noent(op, oid, osd_op);
+          return;
+        }
+      }
+
+      // Pool migration clone copy-from: the ENOENT from find_object_context
+      // via the map_snapid_to_clone path means the target's head snapset does
+      // not list this clone. That happens when finish_copyfrom already pruned
+      // the clone from the snapset during head migration (because all of the
+      // clone's snaps were in removed_snaps_queue at that time). The clone
+      // does not need to be written to the target; reply with success so the
+      // source advances its migration watermark.
+      if (m->has_flag(CEPH_OSD_FLAG_MAP_SNAP_CLONE) && oid.is_snap()) {
+        for (auto&& osd_op : m->ops) {
+          if (osd_op.op.op == CEPH_OSD_OP_COPY_FROM &&
+              (osd_op.op.copy_from.flags & CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION)) {
+            SnapSetContext *hssc = get_snapset_context(head, false);
+            if (hssc && hssc->exists) {
+              bool snapset_covers_clone = (hssc->snapset.seq >= oid.snap);
+              bool in_snapset = std::find(hssc->snapset.clones.begin(),
+                                          hssc->snapset.clones.end(),
+                                          oid.snap) != hssc->snapset.clones.end();
+              put_snapset_context(hssc);
+              if (snapset_covers_clone && !in_snapset) {
+                dout(20) << __func__ << " pool migration clone " << oid
+                         << " already pruned from head snapset, replying success"
+                         << dendl;
+                osd->reply_op_error(op, 0);
+                return;
+              }
+            } else {
+              // Head doesn't exist on the target at all as all clones
+              // were pruned from the snapset.
+              if (hssc) put_snapset_context(hssc);
+              const pg_pool_t *tpi = get_osdmap()->get_pg_pool(
+                                       info.pgid.pgid.pool());
+              if (tpi && tpi->is_migration_target()) {
+                dout(20) << __func__ << " pool migration clone " << oid
+                         << " pruned (head removed during migration), replying success"
+                         << dendl;
+                osd->reply_op_error(op, 0);
+                return;
+              }
+            }
+            break;
+          }
+        }
+      }
     }
     dout(20) << __func__ << ": find_object_context got error " << r << dendl;
     if (op->may_write() &&
@@ -2429,6 +2850,10 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
   dout(25) << __func__ << " oi " << obc->obs.oi << dendl;
 
   OpContext *ctx = new OpContext(op, m->get_reqid(), &m->ops, obc, this);
+
+  if (coro_op_in_flight && op == active_coro_op) {
+    active_coro_ctx = ctx;
+  }
 
   if (m->has_flag(CEPH_OSD_FLAG_SKIPRWLOCKS)) {
     dout(20) << __func__ << ": skipping rw locks" << dendl;
@@ -2480,11 +2905,12 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
       (!obc->obs.exists ||
        ((m->get_snapid() != CEPH_SNAPDIR) &&
 	obc->obs.oi.is_whiteout()))) {
-    // copy the reqids for copy get on ENOENT
-    if (m->ops[0].op.op == CEPH_OSD_OP_COPY_GET) {
-      fill_in_copy_get_noent(op, oid, m->ops[0]);
-      close_op_ctx(ctx);
-      return;
+    for (auto&& osd_op: m->ops) {
+      if (osd_op.op.op == CEPH_OSD_OP_COPY_GET) {
+        fill_in_copy_get_noent(op, oid, osd_op);
+        close_op_ctx(ctx);
+        return;
+      }
     }
     reply_ctx(ctx, -ENOENT);
     return;
@@ -2506,6 +2932,99 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
 
   // force recovery of the oldest missing object if too many logs
   maybe_force_recovery();
+}
+
+/** do_op - do an op
+ * pg lock will be held (if multithreaded)
+ * osd_lock NOT held.
+ */
+void PrimaryLogPG::do_op(OpRequestRef& op, ThreadPool::TPHandle *handle)
+{
+  FUNCTRACE(cct);
+  MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
+  ceph_assert(m->get_type() == CEPH_MSG_OSD_OP);
+  if (m->finish_decode()) {
+    op->reset_desc();
+    m->clear_payload();
+  }
+
+  if (coro_op_in_flight) {
+    dout(20) << __func__ << ": coroutine op in flight, queuing " << op << dendl;
+    waiting_for_coro_op.push_back(op);
+    return;
+  }
+
+  dout(20) << __func__ << ": op " << *m << dendl;
+
+  if (should_use_coroutine(m)) {
+    dout(20) << __func__ << ": spawning a coroutine for EC optimized CALL op" << dendl;
+    coro_op_in_flight = true;
+    active_coro_op = op;
+    OpRequest* op_raw = op.get();
+
+    // Spawn a coroutine to handle the message
+    auto resumer = std::make_shared<resume_token_t>(
+      [this, op_raw](yield_token_t& yield) {
+        op_raw->coro_handles.emplace(CoroHandles{ yield, coro_resumer });
+        {
+          const OpRequestRef op_ref(op_raw);
+          // Coroutine, handle is not valid here.
+          do_op_impl(op_ref, nullptr);
+        }
+
+        // Reads of the op that went async run it again when they
+        // complete. It must run again here, where a sync read (a CALL's
+        // cls_cxx_read) can yield; outside this coroutine one fails. An
+        // op before the CALL, such as a CHECKSUM, can start the async
+        // read before the CALL runs, so wait whether or not the op has
+        // made a sync read yet.
+        while (active_coro_ctx &&
+               !active_coro_ctx->async_reads_complete()) {
+          dout(20) << "do_op: coroutine op waits for its async reads"
+                   << dendl;
+          coro_awaits_reads = true;
+          yield();
+          coro_awaits_reads = false;
+          execute_ctx(active_coro_ctx);
+        }
+
+        // Cleanup
+        on_coroutine_complete();
+      });
+
+    coro_resumer = std::move(resumer);
+
+    // Startup the coroutine. It may finish within this call; then the
+    // reference resume_coroutine() holds releases it from out here.
+    resume_coroutine(coro_resumer);
+  } else {
+    // Handle the message directly in the current thread
+    do_op_impl(op, handle);
+  }
+}
+
+void PrimaryLogPG::on_coroutine_complete()
+{
+  ceph_assert(coro_op_in_flight);
+  coro_resumer = nullptr;
+  coro_op_in_flight = false;
+  // the handles point into this coroutine's stack, which is freed once
+  // it returns; the op's OpContext that runs again outside it (after an
+  // async read) must not find them and yield
+  if (active_coro_op) {
+    active_coro_op->coro_handles.reset();
+  }
+  active_coro_op = nullptr;
+
+  if (active_coro_ctx) {
+    dout(20) << __func__ << ": Warning - OpContext not cleaned up normally" << dendl;
+    active_coro_ctx = nullptr;
+  }
+
+  if (!waiting_for_coro_op.empty()) {
+    dout(20) << __func__ << ": requeuing " << waiting_for_coro_op.size() << " ops" << dendl;
+    requeue_ops(waiting_for_coro_op, OpWaitingList::CORO);
+  }
 }
 
 PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_manifest_detail(
@@ -2564,6 +3083,11 @@ PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_manifest_detail(
     return cache_result_t::HANDLED_PROXY;
   case object_manifest_t::TYPE_CHUNKED:
     {
+      // in case of metadata handling ops don't need to promote chunk objects
+      if (op->may_read() && !op->may_read_data() && !op->may_write()) {
+        return cache_result_t::NOOP;
+      }
+
       if (can_proxy_chunked_read(op, obc)) {
 	map<hobject_t,FlushOpRef>::iterator p = flush_ops.find(obc->obs.oi.soid);
         if (p != flush_ops.end()) {
@@ -2577,6 +3101,15 @@ PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_manifest_detail(
       MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
       ceph_assert(m->get_type() == CEPH_MSG_OSD_OP);
       hobject_t head = m->get_hobj();
+
+      // Balanced/Localized reads can be sent to a replica shard
+      // which cannot test if an object is degarded or backfilling
+      // redirect these requests to the primary
+      if (!is_primary()) {
+        dout(20) << __func__ << " need to redirect to primary" << dendl;
+        osd->reply_op_error(op, -EAGAIN);
+        return cache_result_t::REPLIED_WITH_EAGAIN;
+      }
 
       if (is_degraded_or_backfilling_object(head)) {
 	dout(20) << __func__ << ": " << head << " is degraded, waiting" << dendl;
@@ -2644,6 +3177,11 @@ void PrimaryLogPG::record_write_error(OpRequestRef op, const hobject_t &soid,
       ldpp_dout(pg, 20) << "finished " << __func__ << " r=" << r << dendl;
       auto m = op->get_req<MOSDOp>();
       MOSDOpReply *reply = orig_reply.detach();
+      if (!reply) {
+        reply = new MOSDOpReply(m, r, pg->get_osdmap_epoch(),
+                                CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK,
+                                !m->has_flag(CEPH_OSD_FLAG_RETURNVEC));
+      }
       ldpp_dout(pg, 10) << " sending commit on " << *m << " " << reply << dendl;
       pg->osd->send_message_osd_client(reply, m->get_connection());
     }
@@ -2914,7 +3452,7 @@ void PrimaryLogPG::do_cache_redirect(OpRequestRef op)
   request_redirect_t redir(m->get_object_locator(), pool.info.tier_of);
   reply->set_redirect(redir);
   dout(10) << "sending redirect to pool " << pool.info.tier_of << " for op "
-	   << op << dendl;
+	   << *op->get_req() << dendl;
   m->get_connection()->send_message(reply);
   return;
 }
@@ -3135,7 +3673,7 @@ void PrimaryLogPG::kick_proxy_ops_blocked(hobject_t& soid)
 
   list<OpRequestRef>& ls = p->second;
   dout(10) << __func__ << " " << soid << " requeuing " << ls.size() << " requests" << dendl;
-  requeue_ops(ls);
+  requeue_ops(ls, OpWaitingList::IN_PROGRESS);
   in_progress_proxy_ops.erase(p);
 }
 
@@ -3179,7 +3717,7 @@ void PrimaryLogPG::cancel_proxy_ops(bool requeue, vector<ceph_tid_t> *tids)
       list<OpRequestRef>& ls = p->second;
       dout(10) << __func__ << " " << p->first << " requeuing " << ls.size()
 	       << " requests" << dendl;
-      requeue_ops(ls);
+      requeue_ops(ls, OpWaitingList::IN_PROGRESS);
       in_progress_proxy_ops.erase(p++);
     }
   } else {
@@ -3350,7 +3888,7 @@ public:
           ctx->pg->osd->reply_op_error(ctx->op, r);
       } else if (requeue) {
         if (ctx->op)
-          ctx->pg->requeue_op(ctx->op);
+          ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
       }
       ctx->pg->close_op_ctx(ctx);
     }
@@ -3483,47 +4021,56 @@ int PrimaryLogPG::get_manifest_ref_count(ObjectContextRef obc, std::string& fp_o
   return cnt;
 }
 
-bool PrimaryLogPG::recover_adjacent_clones(ObjectContextRef obc, OpRequestRef op)
+snapid_t PrimaryLogPG::do_recover_adjacent_clones(ObjectContextRef obc, OpRequestRef op) 
 {
-  if (!obc->ssc || !obc->ssc->snapset.clones.size()) {
-    return false;
-  }
-  MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
-  bool has_manifest_op = std::any_of(
-    begin(m->ops),
-    end(m->ops),
-    [](const auto& osd_op) {
-       return osd_op.op.op == CEPH_OSD_OP_SET_CHUNK;
-    });
-  if (!obc->obs.oi.manifest.is_chunked() && !has_manifest_op) {
-    return false;
-  }
   ceph_assert(op);
-
   const SnapSet& snapset = obc->ssc->snapset;
   auto s = std::find(snapset.clones.begin(), snapset.clones.end(), obc->obs.oi.soid.snap);
-  auto is_unreadable_snap = [this, obc, &snapset, op](auto iter) -> bool {
+  auto is_unreadable_snap = [this, obc, &snapset, op](auto iter) -> snapid_t {
     hobject_t cid = obc->obs.oi.soid;
     cid.snap = (iter == snapset.clones.end()) ? snapid_t(CEPH_NOSNAP) : *iter;
     if (is_unreadable_object(cid)) {
       dout(10) << __func__ << ": clone " << cid
 	       << " is unreadable, waiting" << dendl;
       wait_for_unreadable_object(cid, op);
-      return true;
+      return cid.snap;
     }
-    return false;
+    return snapid_t();
   };
   if (s != snapset.clones.begin()) {
-    if (is_unreadable_snap(s - 1)) {
-      return true;
+    snapid_t snap = is_unreadable_snap(s - 1);
+    if (snap != snapid_t()) {
+      return snap;
     }
   }
   if (s != snapset.clones.end()) {
-    if (is_unreadable_snap(s + 1)) {
-      return true;
+    snapid_t snap = is_unreadable_snap(s + 1);
+    if (snap != snapid_t()) {
+      return snap;
     }
   }
-  return false;
+  return snapid_t();
+}
+
+bool PrimaryLogPG::recover_adjacent_clones(ObjectContextRef obc, OpRequestRef op)
+{
+  if (!obc->ssc || !obc->ssc->snapset.clones.size()) {
+    return false;
+  }
+  MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
+  bool has_manifest_op = false;
+  for (auto& osd_op : m->ops) {
+    if (osd_op.op.op == CEPH_OSD_OP_ROLLBACK) {
+      return false;
+    } else if (osd_op.op.op == CEPH_OSD_OP_SET_CHUNK) {
+      has_manifest_op = true;	
+      break;
+    }
+  }
+  if (!obc->obs.oi.manifest.is_chunked() && !has_manifest_op) {
+    return false;
+  }
+  return do_recover_adjacent_clones(obc, op) != snapid_t();
 }
 
 ObjectContextRef PrimaryLogPG::get_prev_clone_obc(ObjectContextRef obc)
@@ -3934,7 +4481,7 @@ void PrimaryLogPG::finish_proxy_write(hobject_t oid, ceph_tid_t tid, int r)
 
   if (!pwop->sent_reply) {
     // send commit.
-    assert(pwop->ctx->reply == nullptr);
+    ceph_assert(pwop->ctx->reply == nullptr);
     MOSDOpReply *reply = new MOSDOpReply(m, r, get_osdmap_epoch(), 0,
 					 true /* we claim it below */);
     reply->set_reply_versions(eversion_t(), pwop->user_version);
@@ -4015,7 +4562,7 @@ public:
 	  ctx->pg->osd->reply_op_error(ctx->op, r);
       } else if (results_data->should_requeue) {
 	if (ctx->op)
-	  ctx->pg->requeue_op(ctx->op);
+	  ctx->pg->requeue_op(ctx->op, PrimaryLogPG::OpWaitingList::IN_PROGRESS);
       }
       ctx->pg->close_op_ctx(ctx);
     }
@@ -4149,7 +4696,13 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
   if (op->may_write() || op->may_cache()) {
     // snap
     if (!(m->has_flag(CEPH_OSD_FLAG_ENFORCE_SNAPC)) &&
-	pool.info.is_pool_snaps_mode()) {
+	// MAP_SNAP_CLONE is a snapset-mirroring copy (which can only be pool migration
+	// on this path) that must keep the source object's snapset.seq. Using pool.snapc
+	// lets make_writeable fast-forward it to the pool's seq and lose intervening snaps.
+	// E.g. object seq 3, pool seq 10: seq would jump to 10 and snaps 4-9 then have no clone,
+	// so they're lost.
+	!(m->has_flag(CEPH_OSD_FLAG_MAP_SNAP_CLONE)) &&
+	pool.pool_snaps_mode) {
       // use pool's snapc
       ctx->snapc = pool.snapc;
     } else {
@@ -4167,12 +4720,10 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
       return;
     }
 
-    // version
-    ctx->at_version = get_next_version();
     ctx->mtime = m->get_mtime();
 
     dout(10) << __func__ << " " << soid << " " << *ctx->ops
-	     << " ov " << obc->obs.oi.version << " av " << ctx->at_version
+             << " ov " << obc->obs.oi.version
 	     << " snapc " << ctx->snapc
 	     << " snapset " << obc->ssc->snapset
 	     << dendl;
@@ -4303,8 +4854,11 @@ void PrimaryLogPG::execute_ctx(OpContext *ctx)
     }
     reply->add_flags(CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK);
     // append to pg log for dup detection - don't save buffers for now
-    record_write_error(op, soid, reply, result,
-		       ctx->op->allows_returnvec() ? ctx : nullptr);
+    // store op's returnvec unconditionally-on-errors to ensure coherency
+    // with the original request handling (see `ignore_out_data` above).
+    record_write_error(
+      op, soid, reply, result,
+      (ctx->op->allows_returnvec() || result < 0) ? ctx : nullptr);
     close_op_ctx(ctx);
     return;
   }
@@ -4357,6 +4911,11 @@ void PrimaryLogPG::close_op_ctx(OpContext *ctx) {
        ctx->on_finish.erase(p++)) {
     (*p)();
   }
+
+  if (ctx == active_coro_ctx) {
+    active_coro_ctx = nullptr;
+  }
+
   delete ctx;
 }
 
@@ -4414,7 +4973,7 @@ void PrimaryLogPG::log_op_stats(const OpRequest& op,
 	   << " lat " << latency << dendl;
 
   if (m_dynamic_perf_stats.is_enabled()) {
-    m_dynamic_perf_stats.add(osd, info, op, inb, outb, latency);
+    m_dynamic_perf_stats.add(osd->get_nodeid(), info, op, inb, outb, latency);
   }
 }
 
@@ -4444,7 +5003,7 @@ void PrimaryLogPG::do_scan(
     {
       auto dpp = get_dpp();
       if (osd->check_backfill_full(dpp)) {
-	dout(1) << __func__ << ": Canceling backfill: Full." << dendl;
+	dout(1) << __func__ << ": Suspending backfill: Full." << dendl;
 	queue_peering_event(
 	  PGPeeringEventRef(
 	    std::make_shared<PGPeeringEvent>(
@@ -4454,11 +5013,11 @@ void PrimaryLogPG::do_scan(
 	return;
       }
 
-      BackfillInterval bi;
+      ReplicaBackfillInterval bi;
       bi.begin = m->begin;
       // No need to flush, there won't be any in progress writes occuring
       // past m->begin
-      scan_range(
+      scan_range_replica(
 	cct->_conf->osd_backfill_scan_min,
 	cct->_conf->osd_backfill_scan_max,
 	&bi,
@@ -4480,14 +5039,13 @@ void PrimaryLogPG::do_scan(
       // Check that from is in backfill_targets vector
       ceph_assert(is_backfill_target(from));
 
-      BackfillInterval& bi = peer_backfill_info[from];
+      ReplicaBackfillInterval& bi = peer_backfill_info[from];
       bi.begin = m->begin;
       bi.end = m->end;
       auto p = m->get_data().cbegin();
 
       // take care to preserve ordering!
-      bi.clear_objects();
-      decode_noclear(bi.objects, p);
+      decode(bi.objects, p);
       dout(10) << __func__ << " bi.begin=" << bi.begin << " bi.end=" << bi.end
                << " bi.objects.size()=" << bi.objects.size() << dendl;
 
@@ -4501,7 +5059,7 @@ void PrimaryLogPG::do_scan(
       } else {
 	// we canceled backfill for a while due to a too full, and this
 	// is an extra response from a non-too-full peer
-	dout(20) << __func__ << " canceled backfill (too full?)" << dendl;
+	dout(20) << __func__ << " suspended backfill (too full?)" << dendl;
       }
     }
     break;
@@ -4526,7 +5084,7 @@ void PrimaryLogPG::do_backfill(OpRequestRef op)
 	get_osdmap_epoch(),
 	m->query_epoch,
 	spg_t(info.pgid.pgid, get_primary().shard));
-      reply->set_priority(get_recovery_op_priority());
+      reply->set_priority(recovery_state.get_recovery_op_priority());
       osd->send_message_osd_cluster(reply, m->get_connection());
       queue_peering_event(
 	PGPeeringEventRef(
@@ -4619,7 +5177,6 @@ int PrimaryLogPG::trim_object(
   *ctxp = NULL;
 
   // load clone info
-  bufferlist bl;
   ObjectContextRef obc = get_object_context(coid, false, NULL);
   if (!obc || !obc->ssc || !obc->ssc->exists) {
     osd->clog->error() << __func__ << ": Can not trim " << coid
@@ -4630,6 +5187,61 @@ int PrimaryLogPG::trim_object(
   hobject_t head_oid = coid.get_head();
   ObjectContextRef head_obc = get_object_context(head_oid, false);
   if (!head_obc) {
+    osd->clog->error() << __func__ << ": Can not trim " << coid
+      << " repair needed, no snapset obc for " << head_oid;
+    return -ENOENT;
+  }
+
+  OpContextUPtr ctx = simple_opc_create(obc);
+
+  if (!ctx->lock_manager.get_snaptrimmer_write(
+       coid,
+       obc,
+       first)) {
+    close_op_ctx(ctx.release());
+    dout(10) << __func__ << ": Unable to get a wlock on " << coid << dendl;
+    return -ENOLCK;
+  }
+
+  if (!ctx->lock_manager.get_snaptrimmer_write(
+        head_oid,
+        head_obc,
+        first)) {
+    close_op_ctx(ctx.release());
+    dout(10) << __func__ << ": Unable to get a wlock on " << head_oid << dendl;
+    return -ENOLCK;
+  }
+
+  ctx->head_obc = head_obc;
+  ctx->at_version = get_next_version();
+
+  int r = add_trim_to_ctx(ctx.get(), coid, snap_to_trim, obc, head_obc);
+  if (r < 0) {
+    close_op_ctx(ctx.release());
+    return r;
+  }
+
+  *ctxp = std::move(ctx);
+  return 0;
+}
+
+int PrimaryLogPG::add_trim_to_ctx(
+  OpContext *ctx,
+  const hobject_t &coid,
+  snapid_t snap_to_trim,
+  ObjectContextRef obc,
+  ObjectContextRef head_obc,
+  int64_t src_pool)
+{
+  // Validate inputs
+  if (!obc || !obc->ssc || !obc->ssc->exists) {
+    osd->clog->error() << __func__ << ": Can not trim " << coid
+      << " repair needed " << (obc ? "(no obc->ssc or !exists)" : "(no obc)");
+    return -ENOENT;
+  }
+
+  if (!head_obc) {
+    hobject_t head_oid = coid.get_head();
     osd->clog->error() << __func__ << ": Can not trim " << coid
       << " repair needed, no snapset obc for " << head_oid;
     return -ENOENT;
@@ -4650,7 +5262,7 @@ int PrimaryLogPG::trim_object(
     return -ENOENT;
   }
 
-  dout(10) << coid << " old_snaps " << old_snaps
+  dout(10) << __func__ << " " << coid << " old_snaps " << old_snaps
 	   << " old snapset " << snapset << dendl;
   if (snapset.seq == 0) {
     osd->clog->error() << "No snapset.seq for object " << coid;
@@ -4659,11 +5271,12 @@ int PrimaryLogPG::trim_object(
 
   set<snapid_t> new_snaps;
   const OSDMapRef& osdmap = get_osdmap();
+  int64_t snaps_pool = (src_pool >= 0) ? src_pool : info.pgid.pgid.pool();
   for (set<snapid_t>::iterator i = old_snaps.begin();
        i != old_snaps.end();
        ++i) {
-    if (!osdmap->in_removed_snaps_queue(info.pgid.pgid.pool(), *i) &&
-	*i != snap_to_trim) {
+    if (!osdmap->in_removed_snaps_queue(snaps_pool, *i) &&
+        *i != snap_to_trim) {
       new_snaps.insert(*i);
     }
   }
@@ -4678,139 +5291,134 @@ int PrimaryLogPG::trim_object(
     }
   }
 
-  OpContextUPtr ctx = simple_opc_create(obc);
-  ctx->head_obc = head_obc;
-
-  if (!ctx->lock_manager.get_snaptrimmer_write(
-	coid,
-	obc,
-	first)) {
-    close_op_ctx(ctx.release());
-    dout(10) << __func__ << ": Unable to get a wlock on " << coid << dendl;
-    return -ENOLCK;
-  }
-
-  if (!ctx->lock_manager.get_snaptrimmer_write(
-	head_oid,
-	head_obc,
-	first)) {
-    close_op_ctx(ctx.release());
-    dout(10) << __func__ << ": Unable to get a wlock on " << head_oid << dendl;
-    return -ENOLCK;
-  }
-
-  ctx->at_version = get_next_version();
-
   PGTransaction *t = ctx->op_t.get();
+  bufferlist bl;
 
   int64_t num_objects_before_trim = ctx->delta_stats.num_objects;
 
   if (new_snaps.empty()) {
     // remove clone
-    dout(10) << coid << " snaps " << old_snaps << " -> "
+    dout(10) << __func__ << " " << coid << " snaps " << old_snaps << " -> "
 	     << new_snaps << " ... deleting" << dendl;
 
     // ...from snapset
     ceph_assert(p != snapset.clones.end());
 
     snapid_t last = coid.snap;
-    ctx->delta_stats.num_bytes -= snapset.get_clone_bytes(last);
 
-    if (p != snapset.clones.begin()) {
-      // not the oldest... merge overlap into next older clone
-      vector<snapid_t>::iterator n = p - 1;
-      hobject_t prev_coid = coid;
-      prev_coid.snap = *n;
-      bool adjust_prev_bytes = is_present_clone(prev_coid);
+    // Only adjust stats if the clone existed in this PG.
+    // When pool migration copies a clone that is removed before
+    // process_copy_chunk runs, the snap will be in removed_snaps, and we
+    // end up here without having incremented the stats for this clone.
+    if (obc->obs.exists) {
+      ctx->delta_stats.num_bytes -= snapset.get_clone_bytes(last);
 
-      if (adjust_prev_bytes)
-	ctx->delta_stats.num_bytes -= snapset.get_clone_bytes(*n);
+      if (p != snapset.clones.begin()) {
+        // not the oldest... merge overlap into next older clone
+        vector<snapid_t>::iterator n = p - 1;
+        hobject_t prev_coid = coid;
+        prev_coid.snap = *n;
+        bool adjust_prev_bytes = is_present_clone(prev_coid);
 
-      snapset.clone_overlap[*n].intersection_of(
-	snapset.clone_overlap[*p]);
+        if (adjust_prev_bytes)
+          ctx->delta_stats.num_bytes -= snapset.get_clone_bytes(*n);
 
-      if (adjust_prev_bytes)
-	ctx->delta_stats.num_bytes += snapset.get_clone_bytes(*n);
+        snapset.clone_overlap[*n].intersection_of(
+          snapset.clone_overlap[*p]);
+
+        if (adjust_prev_bytes)
+          ctx->delta_stats.num_bytes += snapset.get_clone_bytes(*n);
+      }
+      ctx->delta_stats.num_objects--;
+      if (coi.is_dirty())
+        ctx->delta_stats.num_objects_dirty--;
+      if (coi.is_omap())
+        ctx->delta_stats.num_objects_omap--;
+      if (coi.is_whiteout()) {
+        dout(20) << __func__ << " trimming whiteout on " << coid << dendl;
+        ctx->delta_stats.num_whiteouts--;
+      }
+      ctx->delta_stats.num_object_clones--;
+      if (coi.is_cache_pinned())
+        ctx->delta_stats.num_objects_pinned--;
+      if (coi.has_manifest()) {
+        dec_all_refcount_manifest(coi, ctx);
+        ctx->delta_stats.num_objects_manifest--;
+      }
+
+      obc->obs.exists = false;
+      ctx->log.push_back(
+        pg_log_entry_t(
+	  pg_log_entry_t::DELETE,
+	  coid,
+	  ctx->at_version,
+	  ctx->obs->oi.version,
+	  0,
+	  osd_reqid_t(),
+	  ctx->mtime,
+	  0)
+        );
+      ctx->at_version.version++;
+      t->remove(coid);
+      t->update_snaps(
+        coid,
+        std::move(old_snaps),
+        std::move(new_snaps));
+    } else {
+      // Clone doesn't exist in this PG, but still update the overlap for
+      // the next oldest clone so the snapset stays consistent.
+      if (p != snapset.clones.begin()) {
+        vector<snapid_t>::iterator n = p - 1;
+        snapset.clone_overlap[*n].intersection_of(
+          snapset.clone_overlap[*p]);
+      }
     }
-    ctx->delta_stats.num_objects--;
-    if (coi.is_dirty())
-      ctx->delta_stats.num_objects_dirty--;
-    if (coi.is_omap())
-      ctx->delta_stats.num_objects_omap--;
-    if (coi.is_whiteout()) {
-      dout(20) << __func__ << " trimming whiteout on " << coid << dendl;
-      ctx->delta_stats.num_whiteouts--;
-    }
-    ctx->delta_stats.num_object_clones--;
-    if (coi.is_cache_pinned())
-      ctx->delta_stats.num_objects_pinned--;
-    if (coi.has_manifest()) {
-      dec_all_refcount_manifest(coi, ctx.get());
-      ctx->delta_stats.num_objects_manifest--;
-    }
-    obc->obs.exists = false;
 
     snapset.clones.erase(p);
     snapset.clone_overlap.erase(last);
     snapset.clone_size.erase(last);
     snapset.clone_snaps.erase(last);
 
-    ctx->log.push_back(
-      pg_log_entry_t(
-	pg_log_entry_t::DELETE,
-	coid,
-	ctx->at_version,
-	ctx->obs->oi.version,
-	0,
-	osd_reqid_t(),
-	ctx->mtime,
-	0)
-      );
-    t->remove(coid);
-    t->update_snaps(
-      coid,
-      old_snaps,
-      new_snaps);
-
     coi = object_info_t(coid);
-
-    ctx->at_version.version++;
   } else {
     // save adjusted snaps for this object
-    dout(10) << coid << " snaps " << old_snaps << " -> " << new_snaps << dendl;
+    dout(10) << __func__ << " " << coid << " snaps " << old_snaps << " -> " << new_snaps << dendl;
     snapset.clone_snaps[coid.snap] =
       vector<snapid_t>(new_snaps.rbegin(), new_snaps.rend());
-    // we still do a 'modify' event on this object just to trigger a
-    // snapmapper.update ... :(
+    if (obc->obs.exists) {
+      // we still do a 'modify' event on this object just to trigger a
+      // snapmapper.update ... :(
 
-    coi.prior_version = coi.version;
-    coi.version = ctx->at_version;
-    bl.clear();
-    encode(coi, bl, get_osdmap()->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
-    t->setattr(coid, OI_ATTR, bl);
+      coi.prior_version = coi.version;
+      coi.version = ctx->at_version;
+      bl.clear();
+      encode(coi, bl, get_osdmap()->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
+      t->setattr(coid, OI_ATTR, bl);
 
-    ctx->log.push_back(
-      pg_log_entry_t(
-	pg_log_entry_t::MODIFY,
-	coid,
-	coi.version,
-	coi.prior_version,
-	0,
-	osd_reqid_t(),
-	ctx->mtime,
-	0)
-      );
-    ctx->at_version.version++;
+      ctx->log.push_back(
+        pg_log_entry_t(
+	  pg_log_entry_t::MODIFY,
+	  coid,
+	  coi.version,
+	  coi.prior_version,
+	  0,
+	  osd_reqid_t(),
+	  ctx->mtime,
+	  0)
+        );
+      ctx->at_version.version++;
 
-    t->update_snaps(
-      coid,
-      old_snaps,
-      new_snaps);
+      t->update_snaps(
+        coid,
+        std::move(old_snaps),
+        std::move(new_snaps));
+    }
   }
 
   // save head snapset
-  dout(10) << coid << " new snapset " << snapset << " on "
-	   << head_obc->obs.oi << dendl;
+  hobject_t head_oid = coid.get_head();
+  dout(10) << __func__ << " " << coid << " new snapset " << snapset << " on "
+           << head_obc->obs.oi << dendl;
   if (snapset.clones.empty() &&
       (head_obc->obs.oi.is_whiteout() &&
        !(head_obc->obs.oi.is_dirty() && pool.info.is_tier()) &&
@@ -4819,7 +5427,7 @@ int PrimaryLogPG::trim_object(
     // tiering agent if this is a cache tier since a snap trim event
     // is effectively evicting a whiteout we might otherwise want to
     // keep around.
-    dout(10) << coid << " removing " << head_oid << dendl;
+    dout(10) << __func__ << " " << coid << " removing " << head_oid << dendl;
     ctx->log.push_back(
       pg_log_entry_t(
 	pg_log_entry_t::DELETE,
@@ -4831,7 +5439,7 @@ int PrimaryLogPG::trim_object(
 	ctx->mtime,
 	0)
       );
-    dout(10) << "removing snap head" << dendl;
+    dout(10) << __func__ << " removing snap head" << dendl;
     object_info_t& oi = head_obc->obs.oi;
     ctx->delta_stats.num_objects--;
     if (oi.is_dirty()) {
@@ -4848,23 +5456,14 @@ int PrimaryLogPG::trim_object(
     }
     if (oi.has_manifest()) {
       ctx->delta_stats.num_objects_manifest--;
-      dec_all_refcount_manifest(oi, ctx.get());
+      dec_all_refcount_manifest(oi, ctx);
     }
     head_obc->obs.exists = false;
     head_obc->obs.oi = object_info_t(head_oid);
     t->remove(head_oid);
   } else {
-    if (get_osdmap()->require_osd_release < ceph_release_t::octopus) {
-      // filter SnapSet::snaps for the benefit of pre-octopus
-      // peers. This is perhaps overly conservative in that I'm not
-      // certain they need this, but let's be conservative here.
-      dout(10) << coid << " filtering snapset on " << head_oid << dendl;
-      snapset.filter(pool.info);
-    } else {
-      snapset.snaps.clear();
-    }
-    dout(10) << coid << " writing updated snapset on " << head_oid
-	     << ", snapset is " << snapset << dendl;
+    dout(10) << __func__ << " " << coid << " writing updated snapset on " << head_oid
+      << ", snapset is " << snapset << dendl;
     ctx->log.push_back(
       pg_log_entry_t(
 	pg_log_entry_t::MODIFY,
@@ -4885,7 +5484,7 @@ int PrimaryLogPG::trim_object(
     encode(snapset, bl);
     attrs[SS_ATTR] = std::move(bl);
 
-    bl.clear();
+    bl.clear(); //NOLINT(bugprone-use-after-move)
     encode(head_obc->obs.oi, bl,
 	     get_osdmap()->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
     attrs[OI_ATTR] = std::move(bl);
@@ -4899,7 +5498,6 @@ int PrimaryLogPG::trim_object(
     add_objects_trimmed_count(num_objects_trimmed);
   }
 
-  *ctxp = std::move(ctx);
   return 0;
 }
 
@@ -5757,10 +6355,19 @@ int PrimaryLogPG::do_extent_cmp(OpContext *ctx, OSDOp& osd_op)
 
 int PrimaryLogPG::finish_extent_cmp(OSDOp& osd_op, const bufferlist &read_bl)
 {
-  for (uint64_t idx = 0; idx < osd_op.indata.length(); ++idx) {
-    char read_byte = (idx < read_bl.length() ? read_bl[idx] : 0);
-    if (osd_op.indata[idx] != read_byte) {
-        return (-MAX_ERRNO - idx);
+  auto input_iter = osd_op.indata.begin();
+  auto read_iter = read_bl.begin();
+  uint64_t idx = 0;
+
+  while (input_iter != osd_op.indata.end()) {
+    char read_byte = (read_iter != read_bl.end() ? *read_iter : 0);
+    if (*input_iter != read_byte) {
+      return (-MAX_ERRNO - idx);
+    }
+    ++idx;
+    ++input_iter;
+    if (read_iter != read_bl.end()) {
+      ++read_iter;
     }
   }
 
@@ -5802,6 +6409,8 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
 
   // read into a buffer
   int result = 0;
+  uint64_t bytes_read = 0;  // Track actual bytes read for statistics
+  
   if (trimmed_read && op.extent.length == 0) {
     // read size was trimmed to zero and it is expected to do nothing
     // a read operation of 0 bytes does *not* do nothing, this is why
@@ -5816,20 +6425,47 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     if (oi.is_data_digest() && op.extent.offset == 0 &&
         op.extent.length >= oi.size)
       maybe_crc = oi.data_digest;
-    ctx->pending_async_reads.push_back(
-      make_pair(
-        boost::make_tuple(op.extent.offset, op.extent.length, op.flags),
-        make_pair(&osd_op.outdata,
-		  new FillInVerifyExtent(&op.extent.length, &osd_op.rval,
-					 &osd_op.outdata, maybe_crc, oi.size,
-					 osd, soid, op.flags))));
-    dout(10) << " async_read noted for " << soid << dendl;
 
-    ctx->op_finishers[ctx->current_osd_subop_num].reset(
+    if (ctx->op->ec_direct_read()) {
+      int r = pgbackend->objects_read_local(
+        soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata);
+      if (r == -EIO) {
+        r = rep_repair_primary_object(soid, ctx);
+      }
+      if (r >= 0) {
+        bytes_read = r;
+        // Don't update op.extent.length - causes issues with recursive
+        // calls from operations like CHECKSUM
+      } else if (r == -EAGAIN) {
+        result = -EAGAIN;
+      } else {
+        result = r;
+      }
+      dout(20) << " EC local read for " << soid << " result=" << result << dendl;
+    } else if (ctx->op->ec_sync_read()) {
+      result = pgbackend->objects_read_sync(
+        soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
+        oi.size, ctx->op->coro_handles);
+      dout(20) << " EC sync read for " << soid << " result=" << result << dendl;
+    } else {
+      ctx->pending_async_reads.push_back(
+        make_pair(
+          boost::make_tuple(op.extent.offset, op.extent.length, op.flags),
+          make_pair(&osd_op.outdata,
+		    new FillInVerifyExtent(&op.extent.length, &osd_op.rval,
+					   &osd_op.outdata, maybe_crc, oi.size,
+					   osd, soid, op.flags))));
+      dout(10) << " async_read noted for " << soid << dendl;
+
+      ctx->op_finishers[ctx->current_osd_subop_num].reset(
       new ReadFinisher(osd_op));
+      // For async reads, op.extent.length will be updated by FillInVerifyExtent
+      bytes_read = op.extent.length;
+    }
   } else {
     int r = pgbackend->objects_read_sync(
-      soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata);
+      soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
+      oi.size, ctx->op->coro_handles);
     // whole object?  can we verify the checksum?
     if (r >= 0 && op.extent.offset == 0 &&
         (uint64_t)r == oi.size && oi.is_data_digest()) {
@@ -5845,9 +6481,10 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     if (r == -EIO) {
       r = rep_repair_primary_object(soid, ctx);
     }
-    if (r >= 0)
+    if (r >= 0) {
       op.extent.length = r;
-    else if (r == -EAGAIN) {
+      bytes_read = r;
+    } else if (r == -EAGAIN) {
       result = -EAGAIN;
     } else {
       result = r;
@@ -5857,7 +6494,7 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
 	     << " bytes from obj " << soid << dendl;
   }
   if (result >= 0) {
-    ctx->delta_stats.num_rd_kb += shift_round_up(op.extent.length, 10);
+    ctx->delta_stats.num_rd_kb += shift_round_up(bytes_read, 10);
     ctx->delta_stats.num_rd++;
   }
   return result;
@@ -5871,6 +6508,7 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   uint64_t size = oi.size;
   uint64_t offset = op.extent.offset;
   uint64_t length = op.extent.length;
+  uint64_t bytes_read = 0;  // Track actual bytes read for statistics
 
   // are we beyond truncate_size?
   if ((oi.truncate_seq < op.extent.truncate_seq) &&
@@ -5886,7 +6524,7 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
   }
 
   ++ctx->num_read;
-  if (pool.info.is_erasure()) {
+  if (pool.info.is_erasure() && !ctx->op->ec_direct_read()) {
     // translate sparse read to a normal one if not supported
 
     if (length > 0) {
@@ -5894,34 +6532,40 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
         make_pair(
           boost::make_tuple(offset, length, op.flags),
           make_pair(
-	    &osd_op.outdata,
-	    new ToSparseReadResult(&osd_op.rval, &osd_op.outdata, offset,
-				   &op.extent.length))));
+     &osd_op.outdata,
+     new ToSparseReadResult(&osd_op.rval, &osd_op.outdata, offset,
+  		   &op.extent.length))));
       dout(10) << " async_read (was sparse_read) noted for " << soid << dendl;
 
       ctx->op_finishers[ctx->current_osd_subop_num].reset(
         new ReadFinisher(osd_op));
+      // For async reads, op.extent.length will be updated by ToSparseReadResult
+      bytes_read = length;
     } else {
       dout(10) << " sparse read ended up empty for " << soid << dendl;
       map<uint64_t, uint64_t> extents;
       encode(extents, osd_op.outdata);
+      bufferlist data_bl;
+      encode(data_bl, osd_op.outdata);
     }
   } else {
     // read into a buffer
     map<uint64_t, uint64_t> m;
+    auto [shard_offset, shard_length] = pgbackend->extent_to_shard_extent(offset, length);
     int r = osd->store->fiemap(ch, ghobject_t(soid, ghobject_t::NO_GEN,
-					      info.pgid.shard),
-			       offset, length, m);
+  			      info.pgid.shard),
+  	       shard_offset, shard_length, m);
     if (r < 0)  {
       return r;
     }
 
     bufferlist data_bl;
-    r = pgbackend->objects_readv_sync(soid, std::move(m), op.flags, &data_bl);
+    r = pgbackend->objects_readv_sync(soid, m, op.flags, &data_bl);
     if (r == -EIO) {
       r = rep_repair_primary_object(soid, ctx);
     }
     if (r < 0) {
+      dout(10) << " sparse_read failed r=" << r << " from object " << soid << dendl;
       return r;
     }
 
@@ -5937,22 +6581,27 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
           << " != expected 0x" << oi.data_digest
           << std::dec << " on " << soid;
         r = rep_repair_primary_object(soid, ctx);
-	if (r < 0) {
-	  return r;
-	}
+        if (r < 0) {
+          return r;
+        }
       }
     }
 
-    op.extent.length = r;
+    bytes_read = r;
+    // Only set op.extent.length for non-EC-direct-read to avoid issues
+    // with recursive calls from operations like CHECKSUM
+    if (!ctx->op->ec_direct_read()) {
+      op.extent.length = r;
+    }
 
     encode(m, osd_op.outdata); // re-encode since it might be modified
     ::encode_destructively(data_bl, osd_op.outdata);
 
-    dout(10) << " sparse_read got " << r << " bytes from object "
-	     << soid << dendl;
+    dout(10) << " sparse_read got " << m.size() << " extents and " << r
+             << " bytes from object " << soid << dendl;
   }
 
-  ctx->delta_stats.num_rd_kb += shift_round_up(op.extent.length, 10);
+  ctx->delta_stats.num_rd_kb += shift_round_up(bytes_read, 10);
   ctx->delta_stats.num_rd++;
   return 0;
 }
@@ -5965,7 +6614,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
   object_info_t& oi = obs.oi;
   const hobject_t& soid = oi.soid;
   const bool skip_data_digest = osd->store->has_builtin_csum() &&
-    osd->osd_skip_data_digest;
+    *osd->osd_skip_data_digest;
 
   PGTransaction* t = ctx->op_t.get();
 
@@ -6028,9 +6677,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
     // munge ZERO -> TRUNCATE?  (don't munge to DELETE or we risk hosing attributes)
     if (op.op == CEPH_OSD_OP_ZERO &&
         obs.exists &&
-        op.extent.offset < static_cast<Option::size_t>(osd->osd_max_object_size) &&
+        op.extent.offset < *osd->osd_max_object_size &&
         op.extent.length >= 1 &&
-        op.extent.length <= static_cast<Option::size_t>(osd->osd_max_object_size) &&
+        op.extent.length <= *osd->osd_max_object_size &&
 	op.extent.offset + op.extent.length >= oi.size) {
       if (op.extent.offset >= oi.size) {
         // no-op
@@ -6060,9 +6709,11 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       break;
 
     case CEPH_OSD_OP_SYNC_READ:
-      if (pool.info.is_erasure()) {
+      if (pool.info.is_erasure() && !pool.info.allows_ecoptimizations()) {
 	result = -EOPNOTSUPP;
 	break;
+      } else if (pool.info.is_erasure() && pool.info.allows_ecoptimizations()) {
+        ctx->op->set_ec_sync_read();
       }
       // fall through
     case CEPH_OSD_OP_READ:
@@ -6111,11 +6762,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	int r = osd->store->fiemap(ch, ghobject_t(soid, ghobject_t::NO_GEN,
 						  info.pgid.shard),
 				   op.extent.offset, op.extent.length, bl);
-	osd_op.outdata = std::move(bl);
+	auto bl_length = bl.length();
+        osd_op.outdata = std::move(bl);
 	if (r < 0)
 	  result = r;
 	else
-	  ctx->delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
+	  ctx->delta_stats.num_rd_kb += shift_round_up(bl_length, 10);
 	ctx->delta_stats.num_rd++;
 	dout(10) << " map_extents done on object " << soid << dendl;
       }
@@ -6473,6 +7125,27 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       }
       break;
 
+    case CEPH_OSD_OP_GET_INTERNAL_VERSIONS: {
+      ++ctx->num_read;
+      std::map<shard_id_t, eversion_t> out;
+      result = get_internal_versions(soid, &out);
+      if (result >= 0) {
+        encode(out, osd_op.outdata);
+      }
+    }
+    break;
+
+    case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2: {
+      ++ctx->num_read;
+      std::map<shard_id_t, eversion_t> out;
+      result = get_internal_versions_v2(soid, &out);
+      if (result >= 0) {
+        internal_versions_v2_response_t response{out};
+        encode(response, osd_op.outdata);
+      }
+    }
+    break;
+
     case CEPH_OSD_OP_LIST_WATCHERS:
       ++ctx->num_read;
       {
@@ -6727,6 +7400,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
               truncate_update_size_and_usage(ctx->delta_stats,
                                              oi,
                                              op.extent.truncate_size);
+	      //truncate modify oi.size, need clear old data_digest and DIGEST flag
+	      oi.clear_data_digest();
 	    }
 	  } else {
 	    dout(10) << " truncate_seq " << op.extent.truncate_seq << " > current " << seq
@@ -6737,7 +7412,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	}
 	result = check_offset_and_length(
 	  op.extent.offset, op.extent.length,
-	  static_cast<Option::size_t>(osd->osd_max_object_size), get_dpp());
+	  *osd->osd_max_object_size, get_dpp());
 	if (result < 0)
 	  break;
 
@@ -6745,10 +7420,16 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
 	if (op.extent.length == 0) {
 	  if (op.extent.offset > oi.size) {
-	    t->truncate(
-	      soid, op.extent.offset);
-            truncate_update_size_and_usage(ctx->delta_stats, oi,
-                                           op.extent.offset);
+	    if (seq && (seq > op.extent.truncate_seq)) {
+	      //do nothing
+	      //write arrived after truncate, we should not truncate to offset
+	    } else {
+	      t->truncate(
+	        soid, op.extent.offset);
+	      truncate_update_size_and_usage(ctx->delta_stats, oi,
+	                                     op.extent.offset);
+	      oi.clear_data_digest();
+	    }
 	  } else {
 	    t->nop(soid);
 	  }
@@ -6788,7 +7469,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	}
 	result = check_offset_and_length(
 	  0, op.extent.length,
-          static_cast<Option::size_t>(osd->osd_max_object_size), get_dpp());
+          *osd->osd_max_object_size, get_dpp());
 	if (result < 0)
 	  break;
 
@@ -6838,7 +7519,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       { // zero
 	result = check_offset_and_length(
 	  op.extent.offset, op.extent.length,
-          static_cast<Option::size_t>(osd->osd_max_object_size), get_dpp());
+          *osd->osd_max_object_size, get_dpp());
 	if (result < 0)
 	  break;
 
@@ -6903,7 +7584,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
         result = check_offset_and_length(
 	  op.extent.offset, op.extent.length,
-          static_cast<Option::size_t>(osd->osd_max_object_size), get_dpp());
+          *osd->osd_max_object_size, get_dpp());
         if (result < 0)
 	  break;
 
@@ -6968,7 +7649,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 
 	dout(10) << "watch " << ceph_osd_watch_op_name(op.watch.op)
 		 << ": ctx->obc=" << (void *)obc.get() << " cookie=" << cookie
-		 << " oi.version=" << oi.version.version << " ctx->at_version=" << ctx->at_version << dendl;
+                 << " oi.version=" << oi.version.version << dendl;
 	dout(10) << "watch: oi.user_version=" << oi.user_version<< dendl;
 	dout(10) << "watch: peer_addr="
 	  << ctx->op->get_req()->get_connection()->get_peer_addr() << dendl;
@@ -7670,18 +8351,26 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	uint32_t num = 0;
 	bool truncated = false;
 	if (oi.is_omap()) {
-	  ObjectMap::ObjectMapIterator iter = osd->store->get_omap_iterator(
-	    ch, ghobject_t(soid)
-	    );
-	  ceph_assert(iter);
-	  iter->upper_bound(start_after);
-	  for (num = 0; iter->valid(); ++num, iter->next()) {
-	    if (num >= max_return ||
-		bl.length() >= cct->_conf->osd_max_omap_bytes_per_request) {
-	      truncated = true;
-	      break;
-	    }
-	    encode(iter->key(), bl);
+          const auto result = get_pgbackend()->omap_iterate(
+            ch, ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard),
+            ObjectStore::omap_iter_seek_t{
+              .seek_position = start_after,
+              .seek_type = ObjectStore::omap_iter_seek_t::UPPER_BOUND
+            },
+            [&bl, &num, max_return,
+	     max_bytes=cct->_conf->osd_max_omap_bytes_per_request]
+            (std::string_view key, std::string_view value) mutable {
+	      if (num >= max_return || bl.length() >= max_bytes) {
+                return ObjectStore::omap_iter_ret_t::STOP;
+	      }
+	      encode(key, bl);
+	      ++num;
+              return ObjectStore::omap_iter_ret_t::NEXT;
+            });
+          if (result < 0) {
+	    ceph_abort();
+	  } else if (const auto more = static_cast<bool>(result); more) {
+	    truncated = true;
 	  }
 	} // else return empty out_set
 	encode(num, osd_op.outdata);
@@ -7717,27 +8406,34 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	bool truncated = false;
 	bufferlist bl;
 	if (oi.is_omap()) {
-	  ObjectMap::ObjectMapIterator iter = osd->store->get_omap_iterator(
-	    ch, ghobject_t(soid)
-	    );
-          if (!iter) {
-            result = -ENOENT;
-            goto fail;
-          }
-	  iter->upper_bound(start_after);
-	  if (filter_prefix > start_after) iter->lower_bound(filter_prefix);
-	  for (num = 0;
-	       iter->valid() &&
-		 iter->key().substr(0, filter_prefix.size()) == filter_prefix;
-	       ++num, iter->next()) {
-	    dout(20) << "Found key " << iter->key() << dendl;
-	    if (num >= max_return ||
-		bl.length() >= cct->_conf->osd_max_omap_bytes_per_request) {
-	      truncated = true;
-	      break;
-	    }
-	    encode(iter->key(), bl);
-	    encode(iter->value(), bl);
+	  using omap_iter_seek_t = ObjectStore::omap_iter_seek_t;
+	  const auto result = get_pgbackend()->omap_iterate(
+	    ch, ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard),
+	    // try to seek as many keys-at-once as possible for the sake of performance.
+	    // note complexity should be logarithmic, so seek(n/2) + seek(n/2) is worse
+	    // than just seek(n).
+	    ObjectStore::omap_iter_seek_t{
+	      .seek_position = std::max(start_after, filter_prefix),
+	      .seek_type = filter_prefix > start_after ? omap_iter_seek_t::LOWER_BOUND
+						       : omap_iter_seek_t::UPPER_BOUND
+	    },
+	    [&bl, &truncated, &filter_prefix, &num, max_return,
+	     max_bytes=cct->_conf->osd_max_omap_bytes_per_request]
+	    (std::string_view key, std::string_view value) mutable {
+	      if (key.substr(0, filter_prefix.size()) != filter_prefix) {
+	        return ObjectStore::omap_iter_ret_t::STOP;
+	      }
+	      if (num >= max_return || bl.length() >= max_bytes) {
+	        truncated = true;
+	        return ObjectStore::omap_iter_ret_t::STOP;
+	      }
+	      encode(key, bl);
+	      encode(value, bl);
+	      ++num;
+	      return ObjectStore::omap_iter_ret_t::NEXT;
+	    });
+	  if (result < 0) {
+	    goto fail;
 	  }
 	} // else return empty out_set
 	encode(num, osd_op.outdata);
@@ -7756,7 +8452,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       }
       ++ctx->num_read;
       {
-	osd->store->omap_get_header(ch, ghobject_t(soid), &osd_op.outdata);
+	get_pgbackend()->omap_get_header(ch,
+	  ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard),
+	  &osd_op.outdata, false);
 	ctx->delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
 	ctx->delta_stats.num_rd++;
       }
@@ -7777,7 +8475,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	tracepoint(osd, do_osd_op_pre_omapgetvalsbykeys, soid.oid.name.c_str(), soid.snap.val, list_entries(keys_to_get).c_str());
 	map<string, bufferlist> out;
 	if (oi.is_omap()) {
-	  osd->store->omap_get_values(ch, ghobject_t(soid), keys_to_get, &out);
+	  get_pgbackend()->omap_get_values(ch,
+	    ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard), keys_to_get, &out);
 	} // else return empty omap entries
 	encode(out, osd_op.outdata);
 	ctx->delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
@@ -7812,8 +8511,9 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	       i != assertions.end();
 	       ++i)
 	    to_get.insert(i->first);
-	  int r = osd->store->omap_get_values(ch, ghobject_t(soid),
-					      to_get, &out);
+	  int r = get_pgbackend()->omap_get_values(ch,
+	    ghobject_t(soid, ghobject_t::NO_GEN, whoami_shard().shard),
+	    to_get, &out);
 	  if (r < 0) {
 	    result = r;
 	    break;
@@ -7910,10 +8610,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       ++ctx->num_write;
       result = 0;
       {
-	maybe_create_new_object(ctx);
-	t->omap_setheader(soid, osd_op.indata);
-	ctx->clean_regions.mark_omap_dirty();
-	ctx->delta_stats.num_wr++;
+         maybe_create_new_object(ctx);
+         dout(20) << __func__ << ": omap_setheader soid=" << soid
+                 << " header_size=" << osd_op.indata.length() << dendl;
+         t->omap_setheader(soid, osd_op.indata);
+         ctx->clean_regions.mark_omap_dirty();
+         ctx->delta_stats.num_wr++;
       }
       obs.oi.set_flag(object_info_t::FLAG_OMAP);
       obs.oi.clear_omap_digest();
@@ -7933,6 +8635,8 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  break;
 	}
 	if (oi.is_omap()) {
+	  dout(20) << __func__ << ": omap_clear soid=" << soid
+	          << " (header will be cleared)" << dendl;
 	  t->omap_clear(soid);
 	  ctx->clean_regions.mark_omap_dirty();
 	  ctx->delta_stats.num_wr++;
@@ -8026,12 +8730,25 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	version_t src_version = op.copy_from.src_version;
 
 	if ((op.op == CEPH_OSD_OP_COPY_FROM2) &&
-	    (op.copy_from.flags & ~CEPH_OSD_COPY_FROM_FLAGS)) {
+	    (op.copy_from.flags2 & ~CEPH_OSD_COPY_FROM_FLAGS)) {
 	  dout(20) << "invalid copy-from2 flags 0x"
-		  << std::hex << (int)op.copy_from.flags << std::dec << dendl;
+                   << std::hex << ((unsigned)op.copy_from.flags | op.copy_from.flags2)
+                   << std::dec << dendl;
 	  result = -EINVAL;
 	  break;
 	}
+
+	// Check if this is a pool migration copy_from
+	if (op.copy_from.flags & CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION_HAS_RES) {
+	  // Verify target has reservations for pool migration
+	  if (!recovery_state.is_migrating()) {
+	    dout(10) << "copy_from with pool migration flag but target is not in migrating state" << dendl;
+	    result = -EBUSY;  // Tell source to retry after getting reservations
+	    break;
+	  }
+	  dout(20) << "copy_from for pool migration with reservations, proceeding" << dendl;
+	}
+
 	try {
 	  decode(src_name, bp);
 	  decode(src_oloc, bp);
@@ -8071,6 +8788,13 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 		   src_version);
 	if (op_finisher == nullptr) {
 	  // start
+          // A client addresses a migrating pool by its target. Read from the
+          // migration's root, which the Objecter routes to the pool that has
+          // the object now.
+          if (int64_t root = get_osdmap()->get_pool_migration_root_from_target(
+                src_oloc.pool); root >= 0) {
+            src_oloc.pool = root;
+          }
 	  pg_t raw_pg;
 	  get_osdmap()->object_locator_to_pg(src_name, src_oloc, raw_pg);
 	  hobject_t src(src_name, src_oloc.key, src_snapid,
@@ -8081,14 +8805,23 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    result = -EINVAL;
 	    break;
 	  }
+	  dout(20) << __func__ << " COPY_FROM operation starting on OSD "
+	           << osd->whoami << " dest=" << soid << " src=" << src
+	           << " src_version=" << src_version << dendl;
 	  CopyFromCallback *cb = new CopyFromCallback(ctx, osd_op);
-	  if (have_truncate)
+	  if (have_truncate) {
 	    cb->set_truncate(truncate_seq, truncate_size);
+          }
+          if (op.copy_from.flags & CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION) {
+            cb->pool_migration = true;
+          }
           ctx->op_finishers[ctx->current_osd_subop_num].reset(
             new CopyFromFinisher(cb));
+          // For pool migration set mirror_snapset for head objects
+          // so details about snapshots are copied
 	  start_copy(cb, ctx->obc, src, src_oloc, src_version,
-		     op.copy_from.flags,
-		     false,
+		     op.copy_from.flags | op.copy_from.flags2,
+                     (op.copy_from.flags2 & CEPH_OSD_COPY_FROM_FLAG2_POOL_MIGRATION_HAS_CLONES),
 		     op.copy_from.src_fadvise_flags,
 		     op.flags);
 	  result = -EINPROGRESS;
@@ -8182,7 +8915,8 @@ int PrimaryLogPG::_verify_no_head_clones(const hobject_t& soid,
 inline int PrimaryLogPG::_delete_oid(
   OpContext *ctx,
   bool no_whiteout,     // no whiteouts, no matter what.
-  bool try_no_whiteout) // try not to whiteout
+  bool try_no_whiteout, // try not to whiteout
+  bool pool_migration)  // pool migration delete (don't count as client I/O)
 {
   SnapSet& snapset = ctx->new_snapset;
   ObjectState& obs = ctx->new_obs;
@@ -8201,8 +8935,7 @@ inline int PrimaryLogPG::_delete_oid(
   // in luminous or later, we can't delete the head if there are
   // clones. we trust the caller passing no_whiteout has already
   // verified they don't exist.
-  if (!snapset.clones.empty() ||
-      (!ctx->snapc.snaps.empty() && ctx->snapc.snaps[0] > snapset.seq)) {
+  if (should_whiteout(snapset, ctx->snapc)) {
     if (no_whiteout) {
       dout(20) << __func__ << " has or will have clones but no_whiteout=1"
 	       << dendl;
@@ -8229,7 +8962,10 @@ inline int PrimaryLogPG::_delete_oid(
   }
 
   ctx->clean_regions.mark_omap_dirty();
-  ctx->delta_stats.num_wr++;
+  // Only count as client I/O if not a pool migration
+  if (!pool_migration) {
+    ctx->delta_stats.num_wr++;
+  }
   if (soid.is_snap()) {
     ceph_assert(ctx->obc->ssc->snapset.clone_overlap.count(soid.snap));
     ctx->delta_stats.num_bytes -= ctx->obc->ssc->snapset.get_clone_bytes(soid.snap);
@@ -8255,6 +8991,7 @@ inline int PrimaryLogPG::_delete_oid(
     oi.set_flag(object_info_t::FLAG_WHITEOUT);
     ctx->delta_stats.num_whiteouts++;
     t->create(soid);
+    ctx->use_replace_op = true;
     osd->logger->inc(l_osd_tier_whiteout);
     return 0;
   }
@@ -8303,6 +9040,40 @@ int PrimaryLogPG::_rollback_to(OpContext *ctx, OSDOp& op)
 	     << missing_oid << " (requested snapid: ) " << snapid << dendl;
     block_write_on_degraded_snap(missing_oid, ctx->op);
     return ret;
+  }
+  /*
+   * In rollback, if the head object is not manfest and the rollback_to is manifest,
+   * the head object will become the manifest object. At this point,
+   * we need to check adjacent clones beside the head object to calculate 
+   * correct reference count for deduped chunks because the head object is now 
+   * manifest. The reverse is also true---the head object is manifest, but the rollback_to
+   * is not manifest.
+   * Therefore, the following lines inserts the op to the waiting queue to wait until
+   * unreadable object is recovered if either adjacent clones is 
+   * unreadable to calculate chunk references.
+   */
+  auto block_write_if_unreadable = [this](ObjectContextRef obc, OpRequestRef op) {
+    snapid_t sid = do_recover_adjacent_clones(obc, op);
+    if (sid != snapid_t()) {
+      hobject_t oid = obc->obs.oi.soid; 
+      oid.snap = sid;
+      block_write_on_unreadable_snap(oid, op);
+      return -EAGAIN;
+    } 
+    return 0;
+  };
+  if (oi.has_manifest() && oi.manifest.is_chunked()) {
+    int r = block_write_if_unreadable(ctx->obc, ctx->op);
+    if (r < 0) {
+      return r;
+    }
+  }
+  if (rollback_to && rollback_to->obs.oi.has_manifest() &&
+      rollback_to->obs.oi.manifest.is_chunked()) {
+    int r = block_write_if_unreadable(rollback_to, ctx->op);
+    if (r < 0) {
+      return r;
+    }
   }
   {
     ObjectContextRef promote_obc;
@@ -8660,8 +9431,13 @@ void PrimaryLogPG::make_writeable(OpContext *ctx)
     ctx->at_version.version++;
   }
 
-  // update most recent clone_overlap and usage stats
-  if (ctx->new_snapset.clones.size() > 0) {
+  // Update most recent clone_overlap and usage stats.
+  // Skip the clone_overlap update for pool migration copies unless a new
+  // clone was just created above (ctx->clone_obc != nullptr).
+  // Without a new clone, the existing clone_overlap values are already
+  // correct from the source pool. If a new clone was created, its overlap
+  // must be reduced.
+  if (ctx->new_snapset.clones.size() > 0 && (!ctx->pool_migration || ctx->clone_obc)) {
     // the clone_overlap is difference of range between head and clones.
     // we need to check whether the most recent clone exists, if it's
     // been evicted, it's not included in the stats, but the clone_overlap
@@ -8682,11 +9458,6 @@ void PrimaryLogPG::make_writeable(OpContext *ctx)
   if (snapc.seq > ctx->new_snapset.seq) {
     // update snapset with latest snap context
     ctx->new_snapset.seq = snapc.seq;
-    if (get_osdmap()->require_osd_release < ceph_release_t::octopus) {
-      ctx->new_snapset.snaps = snapc.snaps;
-    } else {
-      ctx->new_snapset.snaps.clear();
-    }
   }
   dout(20) << "make_writeable " << soid
 	   << " done, snapset=" << ctx->new_snapset << dendl;
@@ -8761,15 +9532,14 @@ void PrimaryLogPG::do_osd_op_effects(OpContext *ctx, const ConnectionRef& conn)
   ceph_assert(conn);
 
   auto session = conn->get_priv();
-  if (!session)
-    return;
 
   for (list<pair<watch_info_t,bool> >::iterator i = ctx->watch_connects.begin();
        i != ctx->watch_connects.end();
        ++i) {
     pair<uint64_t, entity_name_t> watcher(i->first.cookie, entity);
     dout(15) << "do_osd_op_effects applying watch connect on session "
-	     << session.get() << " watcher " << watcher << dendl;
+	     << (session ? session.get() : nullptr) << " watcher " << watcher
+	     << dendl;
     WatchRef watch;
     if (ctx->obc->watchers.count(watcher)) {
       dout(15) << "do_osd_op_effects found existing watch watcher " << watcher
@@ -8793,7 +9563,6 @@ void PrimaryLogPG::do_osd_op_effects(OpContext *ctx, const ConnectionRef& conn)
        p != ctx->notifies.end();
        ++p) {
     dout(10) << "do_osd_op_effects, notify " << *p << dendl;
-    ConnectionRef conn(ctx->op->get_req()->get_connection());
     NotifyRef notif(
       Notify::makeNotifyRef(
 	conn,
@@ -8871,6 +9640,11 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
 
   // prepare the actual mutation
   int result = do_osd_ops(ctx, *ctx->ops);
+  if (ctx->op->may_write() || ctx->op->may_cache()) {
+    // an EC CALL can yield in do_osd_ops, so take the version after it
+    ctx->at_version = get_next_version();
+    dout(10) << __func__ << " av " << ctx->at_version << dendl;
+  }
   if (result < 0) {
     if (ctx->op->may_write() &&
 	get_osdmap()->require_osd_release >= ceph_release_t::kraken) {
@@ -8917,10 +9691,20 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
   if (soid.snap == CEPH_NOSNAP)
     make_writeable(ctx);
 
-  finish_ctx(ctx,
-	     ctx->new_obs.exists ? pg_log_entry_t::MODIFY :
-	     pg_log_entry_t::DELETE,
-	     result);
+  int log_op_type;
+  // REPLACE (op 11) was added in umbrella. Tentacle is_update() does not
+  // include it, so a mixed-version peer that later becomes primary will
+  // assert in recover_primary. Only use REPLACE once require_osd_release
+  // says every OSD understands it; until then keep the old MODIFY/DELETE.
+  if (ctx->use_replace_op &&
+      get_osdmap()->require_osd_release >= ceph_release_t::umbrella) {
+    log_op_type = pg_log_entry_t::REPLACE;
+  } else {
+    log_op_type = ctx->new_obs.exists ? pg_log_entry_t::MODIFY :
+                  pg_log_entry_t::DELETE;
+  }
+
+  finish_ctx(ctx, log_op_type, result);
 
   return result;
 }
@@ -9017,6 +9801,7 @@ void PrimaryLogPG::finish_ctx(OpContext *ctx, int log_op_type, int result)
     case pg_log_entry_t::MODIFY:
     case pg_log_entry_t::PROMOTE:
     case pg_log_entry_t::CLEAN:
+    case pg_log_entry_t::REPLACE:
       dout(20) << __func__ << " encoding snaps from " << ctx->new_snapset
 	       << dendl;
       encode(ctx->new_snapset.clone_snaps[soid.snap], ctx->log.back().snaps);
@@ -9050,6 +9835,7 @@ void PrimaryLogPG::apply_stats(
   const object_stat_sum_t &delta_stats) {
 
   recovery_state.apply_op_stats(soid, delta_stats);
+  update_pool_migration_local_bytes();
   for (set<pg_shard_t>::const_iterator i = get_backfill_targets().begin();
        i != get_backfill_targets().end();
        ++i) {
@@ -9223,6 +10009,7 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
   }
   reply_obj.truncate_seq = oi.truncate_seq;
   reply_obj.truncate_size = oi.truncate_size;
+  reply_obj.watchers = oi.watchers;
 
   // attrs
   map<string,bufferlist,less<>>& out_attrs = reply_obj.attrs;
@@ -9261,8 +10048,9 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
 
 	dout(10) << __func__ << ": async_read noted for " << soid << dendl;
       } else {
-	result = pgbackend->objects_read_sync(
-	  oi.soid, cursor.data_offset, max_read, osd_op.op.flags, &bl);
+ result = pgbackend->objects_read_sync(
+   oi.soid, cursor.data_offset, max_read, osd_op.op.flags, &bl,
+   oi.size, ctx->op->coro_handles);
 	if (result < 0)
 	  return result;
       }
@@ -9278,40 +10066,78 @@ int PrimaryLogPG::do_copy_get(OpContext *ctx, bufferlist::const_iterator& bp,
 
   // omap
   uint32_t omap_keys = 0;
+  dout(20) << __func__ << " omap section start - cursor.omap_offset='" << cursor.omap_offset
+           << "' left=" << left << " cursor.omap_complete=" << cursor.omap_complete
+           << " supports_omap=" << pool.info.supports_omap()
+           << " is_omap=" << oi.is_omap() << dendl;
   if (!pool.info.supports_omap() || !oi.is_omap()) {
     cursor.omap_complete = true;
+    dout(20) << __func__ << " omap_complete set to true (pool doesn't support omap or object has no omap)" << dendl;
   } else {
     if (left > 0 && !cursor.omap_complete) {
       ceph_assert(cursor.data_complete);
       if (cursor.omap_offset.empty()) {
-	osd->store->omap_get_header(ch, ghobject_t(oi.soid),
-				    &reply_obj.omap_header);
+        dout(20) << __func__ << " reading omap header (cursor.omap_offset is empty)" << dendl;
+        int r = get_pgbackend()->omap_get_header(ch,
+          ghobject_t(oi.soid, ghobject_t::NO_GEN, whoami_shard().shard),
+          &reply_obj.omap_header, false);
+        if (r < 0) {
+          ceph_abort();
+        }
+        dout(20) << __func__ << " omap_get_header result=" << r
+                 << " header_length=" << reply_obj.omap_header.length() << dendl;
+      } else {
+        dout(20) << __func__ << " NOT reading omap header (cursor.omap_offset='"
+                 << cursor.omap_offset << "' is not empty)" << dendl;
       }
       bufferlist omap_data;
-      ObjectMap::ObjectMapIterator iter =
-	osd->store->get_omap_iterator(ch, ghobject_t(oi.soid));
-      ceph_assert(iter);
-      iter->upper_bound(cursor.omap_offset);
-      for (; iter->valid(); iter->next()) {
-	++omap_keys;
-	encode(iter->key(), omap_data);
-	encode(iter->value(), omap_data);
-	left -= iter->key().length() + 4 + iter->value().length() + 4;
-	if (left <= 0)
-	  break;
+      dout(20) << __func__ << " calling omap_iterate with cursor.omap_offset='"
+               << cursor.omap_offset << "'" << dendl;
+      const auto result = get_pgbackend()->omap_iterate(
+        ch, ghobject_t(oi.soid, ghobject_t::NO_GEN, whoami_shard().shard),
+        ObjectStore::omap_iter_seek_t{
+          .seek_position = cursor.omap_offset,
+          .seek_type = ObjectStore::omap_iter_seek_t::UPPER_BOUND
+        },
+        [&omap_data, &omap_keys, &left, &cursor]
+        (std::string_view key, std::string_view value) mutable {
+          ++omap_keys;
+          encode(key, omap_data);
+          encode(value, omap_data);
+          left -= key.length() + 4 + value.length() + 4;
+          if (left <= 0) {
+            cursor.omap_offset = key;
+            return ObjectStore::omap_iter_ret_t::STOP;
+          }
+          return ObjectStore::omap_iter_ret_t::NEXT;
+        });
+      dout(20) << __func__ << " omap_iterate result=" << result << " omap_keys=" << omap_keys << dendl;
+      if (result < 0) {
+        ceph_abort();
+      } else if (const auto more = static_cast<bool>(result); !more) {
+        cursor.omap_complete = true;
+        dout(20) << __func__ << " omap_complete set to true (no more keys, omap_iterate returned !more)" << dendl;
+        dout(20) << " got omap" << dendl;
+      } else {
+        dout(20) << __func__ << " omap NOT complete (more keys available, stopped due to left=" << left << ")" << dendl;
       }
       if (omap_keys) {
-	encode(omap_keys, reply_obj.omap_data);
-	reply_obj.omap_data.claim_append(omap_data);
-      }
-      if (iter->valid()) {
-	cursor.omap_offset = iter->key();
+        encode(omap_keys, reply_obj.omap_data);
+        reply_obj.omap_data.claim_append(omap_data);
+        dout(20) << __func__ << " encoded " << omap_keys << " omap keys, total omap_data length="
+                 << reply_obj.omap_data.length() << dendl;
       } else {
-	cursor.omap_complete = true;
-	dout(20) << " got omap" << dendl;
+        dout(20) << __func__ << " no omap keys read in this iteration" << dendl;
       }
+    } else {
+      dout(20) << __func__ << " skipping omap read (left=" << left
+               << " cursor.omap_complete=" << cursor.omap_complete << ")" << dendl;
     }
   }
+
+  dout(20) << __func__ << " omap iteration summary: omap_keys_read="
+           << omap_keys << " cursor.omap_complete=" << cursor.omap_complete
+           << " cursor.omap_offset='" << cursor.omap_offset << "'" << dendl;
 
   if (cursor.is_complete()) {
     // include reqids only in the final step.  this is a bit fragile
@@ -9409,6 +10235,23 @@ void PrimaryLogPG::start_copy(CopyCallback *cb, ObjectContextRef obc,
   }
 }
 
+void PrimaryLogPG::migration_copy_from_check(hobject_t soid)
+{
+  // Pool migration can start migrating an object while there
+  // is an outstanding copy-from request active for the same
+  // object because these release the PG lock while issuing
+  // copy-get's to fetch the data for the write. If this
+  // happens the copy-from needs to be cancelled and requeued
+  // which will then block waiting for the migration and then
+  // eventually will be redirected to the target pool.
+  if (copy_ops.count(soid)) {
+    CopyOpRef cop = copy_ops[soid];
+    vector<ceph_tid_t> tids;
+    cancel_copy(cop, true, &tids);
+    osd->objecter->op_cancel(tids, -ECANCELED);
+  }
+}
+
 void PrimaryLogPG::_copy_some(ObjectContextRef obc, CopyOpRef cop)
 {
   dout(10) << __func__ << " " << *obc << " " << cop << dendl;
@@ -9457,6 +10300,7 @@ void PrimaryLogPG::_copy_some(ObjectContextRef obc, CopyOpRef cop)
 	      &cop->results.reqid_return_codes,
 	      &cop->results.truncate_seq,
 	      &cop->results.truncate_size,
+              &cop->results.watchers,
 	      &cop->rval);
   op.set_last_op_flags(cop->src_obj_fadvise_flags);
 
@@ -9593,7 +10437,24 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
   }
   cop->objecter_tid = 0;
   cop->objecter_tid2 = 0;  // assume this ordered before us (if it happened)
+
   ObjectContextRef& cobc = cop->obc;
+
+  if (r == -ENOENT &&
+      (cop->flags & CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION) &&
+      cop->results.mirror_snapset &&
+      cop->results.snapset.seq != 0) {
+    // Head object does not exist, but there are clones. The object is marked
+    // as whiteout in the source pool, create an empty whiteout object in
+    // the target pool
+    dout(20) << __func__ << " migrating whiteout head object " << oid << dendl;
+    cop->results.whiteout = true;
+    r = 0;
+    cop->rval = 0;
+    cop->cursor.attr_complete = true;
+    cop->cursor.data_complete = true;
+    cop->cursor.omap_complete = true;
+  }
 
   if (r < 0)
     goto out;
@@ -9601,11 +10462,17 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
   ceph_assert(cop->rval >= 0);
 
   if (oid.snap < CEPH_NOSNAP && !cop->results.snaps.empty()) {
-    // verify snap hasn't been deleted
     vector<snapid_t>::iterator p = cop->results.snaps.begin();
+    const OSDMapRef& osdmap = get_osdmap();
+    int64_t pool = info.pgid.pgid.pool();
+    if (cop->flags & CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION) {
+      // Use source pool remove snaps queue for pool migrations
+      ceph_assert(osdmap->get_pg_pool(pool)->is_migration_target());
+      pool = *osdmap->get_pg_pool(pool)->migration_src;
+    }
     while (p != cop->results.snaps.end()) {
       // make best effort to sanitize snaps/clones.
-      if (get_osdmap()->in_removed_snaps_queue(info.pgid.pgid.pool(), *p)) {
+      if (osdmap->in_removed_snaps_queue(pool, *p)) {
 	dout(10) << __func__ << " clone snap " << *p << " has been deleted"
 		 << dendl;
 	for (vector<snapid_t>::iterator q = p + 1;
@@ -9618,7 +10485,47 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
       }
     }
     if (cop->results.snaps.empty()) {
-      dout(10) << __func__ << " no more snaps for " << oid << dendl;
+      if (cop->flags & CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION) {
+        dout(10) << __func__ << " updating snapset for trimmed clone " << oid << dendl;
+        // Clone needs to be trimmed by updating the snapset in the head object
+        hobject_t hoid = oid.get_head();
+        ObjectContextRef head_obc = get_object_context(hoid, false);
+        if (!head_obc || !head_obc->obs.exists || !head_obc->ssc || !head_obc->ssc->exists) {
+          dout(10) << __func__ << ": head object " << hoid
+                   << " does not exist, skipping trim for clone " << oid << dendl;
+        } else {
+          OpContextUPtr ctx = simple_opc_create(head_obc);
+
+          ctx->register_on_finish(
+              [this, cop, hoid]() {
+                if (cop->obc) {
+                  ObjectContextRef& cobc = cop->obc;
+                  cop->results.clone_trimmed_on_target = true;
+                  CopyCallbackResults results(0, &cop->results);
+                  cop->cb->complete(results);
+                  copy_ops.erase(cobc->obs.oi.soid);
+                  cobc->stop_block();
+                  kick_object_context_blocked(cobc);
+                }
+              });
+          ctx->at_version = get_next_version();
+          if (cop->results.started_temp_obj) {
+            dout(10) << __func__ << " deleting partial temp object "
+                     << cop->results.temp_oid << dendl;
+            ObjectContextRef tempobc = get_object_context(cop->results.temp_oid, true);
+            ctx->op_t->remove(cop->results.temp_oid);
+            ctx->op_t->add_obc(tempobc);
+          }
+          if (add_trim_to_ctx(ctx.get(), oid, oid.snap, cobc, head_obc, pool) < 0) {
+            // Trim failed - cluster error logged
+            close_op_ctx(ctx.release());
+            return;
+          } else {
+            simple_opc_submit(std::move(ctx));
+            return;
+          }
+        }
+      }
       r = -ENOENT;
       goto out;
     }
@@ -9660,9 +10567,6 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
     }
     ObjectContextRef tempobc = get_object_context(cop->results.temp_oid, true);
     OpContextUPtr ctx = simple_opc_create(tempobc);
-    if (cop->temp_cursor.is_initial()) {
-      ctx->new_temp_oid = cop->results.temp_oid;
-    }
     _write_copy_chunk(cop, ctx->op_t.get());
     simple_opc_submit(std::move(ctx));
     dout(10) << __func__ << " fetching more" << dendl;
@@ -9713,6 +10617,12 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
     r = -EIO;
     goto out;
   }
+  if (int inject = cct->_conf.get_val<int64_t>("osd_debug_inject_copyfrom_single_error"); inject != 0) {
+    derr << __func__ << " injecting single copyfrom error " << cpp_strerror(inject) << dendl;
+    cct->_conf.set_val("osd_debug_inject_copyfrom_single_error", "0");
+    r = -inject;
+    goto out;
+  }
 
   cop->results.fill_in_final_tx = std::function<void(PGTransaction*)>(
     [this, &cop /* avoid ref cycle */](PGTransaction *t) {
@@ -9755,7 +10665,6 @@ void PrimaryLogPG::process_copy_chunk(hobject_t oid, ceph_tid_t tid, int r)
     ObjectContextRef tempobc = get_object_context(cop->results.temp_oid, true);
     OpContextUPtr ctx = simple_opc_create(tempobc);
     ctx->op_t->remove(cop->results.temp_oid);
-    ctx->discard_temp_oid = cop->results.temp_oid;
     simple_opc_submit(std::move(ctx));
   }
 
@@ -9951,17 +10860,21 @@ void PrimaryLogPG::_write_copy_chunk(CopyOpRef cop, PGTransaction *t)
   if (pool.info.supports_omap()) {
     if (!cop->temp_cursor.omap_complete) {
       if (cop->omap_header.length()) {
-	t->omap_setheader(
-	  cop->results.temp_oid,
-	  cop->omap_header);
-	cop->omap_header.clear();
+        dout(20) << __func__ << " writing omap_header to transaction, length="
+                 << cop->omap_header.length() << " temp_oid=" << cop->results.temp_oid << dendl;
+        t->omap_setheader(
+          cop->results.temp_oid,
+          cop->omap_header);
+        cop->omap_header.clear();
       }
       if (cop->omap_data.length()) {
-	map<string,bufferlist> omap;
-	bufferlist::const_iterator p = cop->omap_data.begin();
-	decode(omap, p);
-	t->omap_setkeys(cop->results.temp_oid, omap);
-	cop->omap_data.clear();
+        map<string,bufferlist> omap;
+        bufferlist::const_iterator p = cop->omap_data.begin();
+        decode(omap, p);
+        dout(20) << __func__ << " writing omap_data to transaction, "
+                 << omap.size() << " keys, temp_oid=" << cop->results.temp_oid << dendl;
+        t->omap_setkeys(cop->results.temp_oid, omap);
+        cop->omap_data.clear();
       }
     }
   } else {
@@ -9976,16 +10889,29 @@ void PrimaryLogPG::finish_copyfrom(CopyFromCallback *cb)
   OpContext *ctx = cb->ctx;
   dout(20) << "finish_copyfrom on " << ctx->obs->oi.soid << dendl;
 
+  if (cb->results->clone_trimmed_on_target) {
+    dout(20) << __func__ << " " << ctx->obs->oi.soid
+             << " was trimmed on target, skipping write" << dendl;
+    ctx->pool_migration = true;
+    return;
+  }
+
   ObjectState& obs = ctx->new_obs;
+  bool was_dirty = ctx->obc->obs.oi.is_dirty();
   if (obs.exists) {
     dout(20) << __func__ << ": exists, removing" << dendl;
     ctx->op_t->remove(obs.oi.soid);
+    ctx->use_replace_op = true;
+    // If the source has no omap, has_omap is false and the omap won't be
+    // marked dirty below. But the existing target's omap was removed with
+    // the object; mark it dirty here so log-based recovery wipes it too.
+    ctx->clean_regions.mark_omap_dirty();
   } else {
     ctx->delta_stats.num_objects++;
+    if (obs.oi.soid.is_snap()) {
+      ctx->delta_stats.num_object_clones++;
+    }
     obs.exists = true;
-  }
-  if (cb->is_temp_obj_used()) {
-    ctx->discard_temp_oid = cb->results->temp_oid;
   }
   cb->results->fill_in_final_tx(ctx->op_t.get());
 
@@ -10005,6 +10931,21 @@ void PrimaryLogPG::finish_copyfrom(CopyFromCallback *cb)
 
   obs.oi.truncate_seq = cb->truncate_seq;
   obs.oi.truncate_size = cb->truncate_size;
+  if (cb->pool_migration) {
+    obs.oi.watchers = cb->results->watchers;
+    if (!obs.oi.watchers.empty()) {
+      dout(10) << __func__ << " migrating watchers on " << obs.oi.soid << dendl;
+      // The obc predates the object, so it has no Watch objects: load them
+      // once the copy is applied, so notifies wait for the watchers.
+      ObjectContextRef obc = ctx->obc;
+      ctx->register_on_success([this, obc]() {
+        if (is_primary() && is_active() && obc->obs.exists &&
+            obc->watchers.empty()) {
+          populate_obc_watchers(obc);
+        }
+      });
+    }
+  }
 
   obs.oi.mtime = ceph::real_clock::to_timespec(cb->results->mtime);
   ctx->mtime = utime_t();
@@ -10019,6 +10960,74 @@ void PrimaryLogPG::finish_copyfrom(CopyFromCallback *cb)
     --ctx->delta_stats.num_whiteouts;
   }
 
+  if (cb->results->mirror_snapset) {
+    ceph_assert(ctx->new_obs.oi.soid.snap == CEPH_NOSNAP);
+    ctx->new_snapset = SnapSet();
+    ctx->new_snapset.from_snap_set(cb->results->snapset, false);
+    if (cb->pool_migration) {
+      // During pool migration there may be snaps that are pending
+      // a trim in the source pool that will make it unnecessary
+      // to copy a clone. Detect these and remove then from the
+      // snapset.
+      const OSDMapRef& osdmap = get_osdmap();
+      int64_t src_pool = info.pgid.pgid.pool();
+      ceph_assert(osdmap->get_pg_pool(src_pool)->is_migration_target());
+      src_pool = *osdmap->get_pg_pool(src_pool)->migration_src;
+      for (auto it = ctx->new_snapset.clones.begin();
+           it != ctx->new_snapset.clones.end(); ) {
+        snapid_t clone = *it;
+        // Only remove a clone that is not already present on the target.
+        // If an earlier migration attempt already copied the clone, then
+        // dropping it from the rebuilt snapset would result in a clone object
+        // on disk but missing from the snapset. Leave it in the snapset for the
+        // target pool's snaptrim.
+        hobject_t clone_oid = ctx->new_obs.oi.soid;
+        clone_oid.snap = clone;
+        int r = pgbackend->objects_get_attr(clone_oid, OI_ATTR, nullptr);
+        if (is_missing_object(clone_oid) || r != -ENOENT) {
+          dout(10) << __func__ << " clone " << clone
+                   << " already present (or unverifiable) on target, keeping in snapset"
+                   << dendl;
+          auto live_it = ctx->obc->ssc->snapset.clone_snaps.find(clone);
+          if (live_it != ctx->obc->ssc->snapset.clone_snaps.end()) {
+            ctx->new_snapset.clone_snaps[clone] = live_it->second;
+          }
+          ++it;
+          continue;
+        }
+        auto cs_it = ctx->new_snapset.clone_snaps.find(clone);
+        if (cs_it != ctx->new_snapset.clone_snaps.end()) {
+          // clone_snaps values are stored in descending order; filter out
+          // any individual snap ids that have been removed
+          vector<snapid_t>& snaps = cs_it->second;
+          snaps.erase(
+            std::remove_if(snaps.begin(), snaps.end(),
+              [&](snapid_t s) {
+                return osdmap->in_removed_snaps_queue(src_pool, s);
+              }),
+            snaps.end());
+          if (snaps.empty()) {
+            dout(10) << __func__ << " clone " << clone
+                     << " has been trimmed, removing from snapset" << dendl;
+            // Also fix up overlap for the next older clone
+            if (it != ctx->new_snapset.clones.begin()) {
+              auto prev = std::prev(it);
+              ctx->new_snapset.clone_overlap[*prev].intersection_of(
+                ctx->new_snapset.clone_overlap[clone]);
+            }
+            ctx->new_snapset.clone_overlap.erase(clone);
+            ctx->new_snapset.clone_size.erase(clone);
+            ctx->new_snapset.clone_snaps.erase(cs_it);
+            it = ctx->new_snapset.clones.erase(it);
+            continue;
+          }
+        }
+        ++it;
+      }
+    }
+    ctx->obc->ssc->snapset = ctx->new_snapset;
+  }
+
   if (cb->results->has_omap) {
     dout(10) << __func__ << " setting omap flag on " << obs.oi.soid << dendl;
     obs.oi.set_flag(object_info_t::FLAG_OMAP);
@@ -10028,19 +11037,72 @@ void PrimaryLogPG::finish_copyfrom(CopyFromCallback *cb)
     obs.oi.clear_flag(object_info_t::FLAG_OMAP);
   }
 
+  if (cb->results->whiteout) {
+    if (cb->pool_migration && ctx->new_snapset.clones.empty()) {
+      dout(10) << __func__ << " whiteout head object " << obs.oi.soid
+               << " has no clones left after pool migration trim, removing" << dendl;
+      cb->results->whiteout = false;
+      if (obs.exists) {
+        ctx->op_t->remove(obs.oi.soid);
+        ctx->delta_stats.num_objects--;
+        obs.exists = false;
+      }
+    } else {
+      dout(20) << __func__ << " setting whiteout flag on " << obs.oi.soid << dendl;
+      obs.oi.set_flag(object_info_t::FLAG_WHITEOUT);
+      ++ctx->delta_stats.num_whiteouts;
+    }
+  }
+
+  if (cb->pool_migration && obs.oi.soid.is_snap()) {
+    if (!was_dirty) {
+      dout(20) << __func__ << " pool migration clone: setting DIRTY flag on "
+               << obs.oi.soid << dendl;
+      obs.oi.set_flag(object_info_t::FLAG_DIRTY);
+      ++ctx->delta_stats.num_objects_dirty;
+      osd->logger->inc(l_osd_tier_dirty);
+    }
+  }
+
   interval_set<uint64_t> ch;
   if (obs.oi.size > 0)
     ch.insert(0, obs.oi.size);
   ctx->modified_ranges.union_of(ch);
   ctx->clean_regions.mark_data_region_dirty(0, std::max(obs.oi.size, cb->get_data_size()));
 
-  if (cb->get_data_size() != obs.oi.size) {
+  if (cb->pool_migration && obs.oi.soid.is_snap()) {
+    // Clones share bytes with newer clones or the HEAD object. Count only
+    // the unique bytes (clone_size - clone_overlap) to avoid double-counting
+    // shared bytes.
+    //
+    // Use the live snapset (obc->ssc->snapset) for get_clone_bytes() because
+    // ctx->new_snapset is a point-in-time copy that may be stale in the pool
+    // migration case if the HEAD was re-copied after this OpContext was
+    // created.
+    //
+    // Use ctx->obs->exists (the pre-operation state) rather than
+    // obs.exists to decide whether to subtract old bytes. obs.exists is set
+    // to true at the top of this function, so it cannot be used as a guard.
+    // ctx->obs->exists is true only when the clone already existed in the target PG.
+    const SnapSet &ss = ctx->obc->ssc->snapset;
+    if (ctx->obs->exists) {
+      ctx->delta_stats.num_bytes -= ss.get_clone_bytes(obs.oi.soid.snap);
+    }
+    obs.oi.size = cb->get_data_size();
+    ctx->delta_stats.num_bytes += ss.get_clone_bytes(obs.oi.soid.snap);
+  } else if (cb->get_data_size() != obs.oi.size) {
     ctx->delta_stats.num_bytes -= obs.oi.size;
     obs.oi.size = cb->get_data_size();
     ctx->delta_stats.num_bytes += obs.oi.size;
   }
-  ctx->delta_stats.num_wr++;
-  ctx->delta_stats.num_wr_kb += shift_round_up(obs.oi.size, 10);
+
+  if (cb->pool_migration) {
+    // Let make_writeable() know this is a pool migration copy.
+    ctx->pool_migration = true;
+  } else {
+    ctx->delta_stats.num_wr++;
+    ctx->delta_stats.num_wr_kb += shift_round_up(obs.oi.size, 10);
+  }
 
   osd->logger->inc(l_osd_copyfrom);
 }
@@ -10113,11 +11175,6 @@ void PrimaryLogPG::finish_promote(int r, CopyResults *results,
 
     OpContextUPtr tctx = simple_opc_create(obc);
     tctx->at_version = get_next_version();
-    if (get_osdmap()->require_osd_release < ceph_release_t::octopus) {
-      filter_snapc(tctx->new_snapset.snaps);
-    } else {
-      tctx->new_snapset.snaps.clear();
-    }
     vector<snapid_t> new_clones;
     map<snapid_t, vector<snapid_t>> new_clone_snaps;
     for (vector<snapid_t>::iterator i = tctx->new_snapset.clones.begin();
@@ -10215,9 +11272,6 @@ void PrimaryLogPG::finish_promote(int r, CopyResults *results,
     }
 
     results->fill_in_final_tx(tctx->op_t.get());
-    if (results->started_temp_obj) {
-      tctx->discard_temp_oid = results->temp_oid;
-    }
     tctx->new_obs.oi.size = results->object_size;
     tctx->new_obs.oi.user_version = results->user_version;
     tctx->new_obs.oi.mtime = ceph::real_clock::to_timespec(results->mtime);
@@ -10316,7 +11370,7 @@ void PrimaryLogPG::finish_promote_manifest(int r, CopyResults *results,
 }
 
 void PrimaryLogPG::cancel_copy(CopyOpRef cop, bool requeue,
-			       vector<ceph_tid_t> *tids)
+			       vector<ceph_tid_t> *tids, int r)
 {
   dout(10) << __func__ << " " << cop->obc->obs.oi.soid
 	   << " from " << cop->src << " " << cop->oloc
@@ -10337,7 +11391,7 @@ void PrimaryLogPG::cancel_copy(CopyOpRef cop, bool requeue,
 
   kick_object_context_blocked(cop->obc);
   cop->results.should_requeue = requeue;
-  CopyCallbackResults result(-ECANCELED, &cop->results);
+  CopyCallbackResults result(r, &cop->results);
   cop->cb->complete(result);
 
   // There may still be an objecter callback referencing this copy op.
@@ -10354,6 +11408,19 @@ void PrimaryLogPG::cancel_copy_ops(bool requeue, vector<ceph_tid_t> *tids)
     // requeue this op? can I queue up all of them?
     cancel_copy((p++)->second, requeue, tids);
   }
+}
+
+void PrimaryLogPG::cancel_pool_migration_copy_ops(vector<ceph_tid_t> *tids)
+{
+  dout(10) << __func__ << " " << pool_migration_copy_tids.size()
+	   << " in-flight migration copy op(s)" << dendl;
+  for (auto& p : pool_migration_copy_tids) {
+    tids->push_back(p.second);
+  }
+  pool_migration_copy_tids.clear();
+  pool_migrations_in_flight.clear();
+  pool_migration_head_copy_in_flight.clear();
+  pool_migration_clones_in_flight.clear();
 }
 
 struct C_gather : public Context {
@@ -10521,7 +11588,7 @@ int PrimaryLogPG::start_dedup(OpRequestRef op, ObjectContextRef obc)
     obc_g ? &(obc_g->obs.oi.manifest) : nullptr,
     refs);
 
-  for (auto p : chunks) {
+  for (const auto& p : chunks) {
     hobject_t target = mop->new_manifest.chunk_map[p.first].oid;
     if (refs.find(target) == refs.end()) {
       continue;
@@ -10571,7 +11638,7 @@ int PrimaryLogPG::do_cdc(const object_info_t& oi,
    * As s result, we leave this as a future work.
    */
   int r = pgbackend->objects_read_sync(
-      oi.soid, 0, oi.size, 0, &bl);
+      oi.soid, 0, oi.size, 0, &bl, oi.size, std::nullopt);
   if (r < 0) {
     dout(0) << __func__ << " read fail " << oi.soid
             << " len: " << oi.size << " r: " << r << dendl;
@@ -10621,7 +11688,7 @@ std::pair<int, hobject_t> PrimaryLogPG::get_fpoid_from_chunk(
       case pg_pool_t::TYPE_FINGERPRINT_SHA512:
 	return ceph::crypto::digest<ceph::crypto::SHA512>(chunk).to_str();
       default:
-	assert(0 == "unrecognized fingerprint type");
+	ceph_assert(0 == "unrecognized fingerprint type");
 	return {};
     }
   }();    
@@ -10789,17 +11856,7 @@ int PrimaryLogPG::start_flush(
 	   << " " << (blocking ? "blocking" : "non-blocking/best-effort")
 	   << dendl;
 
-  bool preoctopus_compat =
-    get_osdmap()->require_osd_release < ceph_release_t::octopus;
-  SnapSet snapset;
-  if (preoctopus_compat) {
-    // for pre-octopus compatibility, filter SnapSet::snaps.  not
-    // certain we need this, but let's be conservative.
-    snapset = obc->ssc->snapset.get_filtered(pool.info);
-  } else {
-    // NOTE: change this to a const ref when we remove this compat code
-    snapset = obc->ssc->snapset;
-  }
+  const SnapSet& snapset = obc->ssc->snapset;
 
   if ((obc->obs.oi.has_manifest() && obc->obs.oi.manifest.is_chunked())
       || force_dedup) {
@@ -10812,7 +11869,7 @@ int PrimaryLogPG::start_flush(
   // verify there are no (older) check for dirty clones
   {
     dout(20) << " snapset " << snapset << dendl;
-    vector<snapid_t>::reverse_iterator p = snapset.clones.rbegin();
+    vector<snapid_t>::const_reverse_iterator p = snapset.clones.rbegin();
     while (p != snapset.clones.rend() && *p >= soid.snap)
       ++p;
     if (p != snapset.clones.rend()) {
@@ -10923,7 +11980,7 @@ int PrimaryLogPG::start_flush(
     }
 
     snapid_t prev_snapc = 0;
-    for (vector<snapid_t>::reverse_iterator citer = snapset.clones.rbegin();
+    for (vector<snapid_t>::const_reverse_iterator citer = snapset.clones.rbegin();
 	 citer != snapset.clones.rend();
 	 ++citer) {
       if (*citer < soid.snap) {
@@ -11027,7 +12084,7 @@ void PrimaryLogPG::finish_flush(hobject_t oid, ceph_tid_t tid, int r)
 
     if (!fop->dup_ops.empty()) {
       dout(20) << __func__ << " requeueing dups" << dendl;
-      requeue_ops(fop->dup_ops);
+      requeue_ops(fop->dup_ops, OpWaitingList::IN_PROGRESS);
     }
     if (fop->on_flush) {
       (*(fop->on_flush))();
@@ -11064,7 +12121,7 @@ int PrimaryLogPG::try_flush_mark_clean(FlushOpRef fop)
 
     if (!fop->dup_ops.empty()) {
       dout(20) << __func__ << " requeueing dups" << dendl;
-      requeue_ops(fop->dup_ops);
+      requeue_ops(fop->dup_ops, OpWaitingList::IN_PROGRESS);
     }
     if (fop->on_flush) {
       (*(fop->on_flush))();
@@ -11082,8 +12139,8 @@ int PrimaryLogPG::try_flush_mark_clean(FlushOpRef fop)
       m_scrubber->write_blocked_by_scrub(oid)) {
     if (fop->op) {
       dout(10) << __func__ << " blocked by scrub" << dendl;
-      requeue_op(fop->op);
-      requeue_ops(fop->dup_ops);
+      requeue_op(fop->op, OpWaitingList::IN_PROGRESS);
+      requeue_ops(fop->dup_ops, OpWaitingList::IN_PROGRESS);
       return -EAGAIN;    // will retry
     } else {
       osd->logger->inc(l_osd_tier_try_flush_fail);
@@ -11198,7 +12255,7 @@ int PrimaryLogPG::try_flush_mark_clean(FlushOpRef fop)
     if (fop->op)
       ls.push_back(fop->op);
     ls.splice(ls.end(), fop->dup_ops);
-    requeue_ops(ls);
+    requeue_ops(ls, OpWaitingList::IN_PROGRESS);
   }
 
   simple_opc_submit(std::move(ctx));
@@ -11234,8 +12291,8 @@ void PrimaryLogPG::cancel_flush(FlushOpRef fop, bool requeue,
   }
   if (requeue) {
     if (fop->op)
-      requeue_op(fop->op);
-    requeue_ops(fop->dup_ops);
+      requeue_op(fop->op, OpWaitingList::IN_PROGRESS);
+    requeue_ops(fop->dup_ops, OpWaitingList::IN_PROGRESS);
   }
   if (fop->on_flush) {
     (*(fop->on_flush))();
@@ -11280,7 +12337,7 @@ void PrimaryLogPG::cancel_cls_gather(map<hobject_t,CLSGatherOp>::iterator iter, 
   cgop.ctx = NULL;
   if (requeue) {
     if (cgop.op)
-      requeue_op(cgop.op);
+      requeue_op(cgop.op, OpWaitingList::IN_PROGRESS);
   }
   cls_gather_ops.erase(iter);
 }
@@ -11326,6 +12383,7 @@ void PrimaryLogPG::op_applied(const eversion_t &applied_version)
   dout(10) << "op_applied version " << applied_version << dendl;
   ceph_assert(applied_version != eversion_t());
   ceph_assert(applied_version <= info.last_update);
+
   recovery_state.local_write_applied(applied_version);
 
   if (is_primary() && m_scrubber) {
@@ -11343,6 +12401,11 @@ void PrimaryLogPG::eval_repop(RepGather *repop)
   // ondisk?
   if (repop->all_committed) {
     dout(10) << " commit: " << *repop << dendl;
+    if (pool_migration_uncommitted_watermarks.erase(repop->v)) {
+      // a delete that moved the migration watermark is now durable
+      requeue_ops(waiting_for_pool_migration_commit,
+                  OpWaitingList::POOL_MIGRATION_COMMIT);
+    }
     for (auto p = repop->on_committed.begin();
 	 p != repop->on_committed.end();
 	 repop->on_committed.erase(p++)) {
@@ -11422,7 +12485,7 @@ void PrimaryLogPG::issue_repop(RepGather *repop, OpContext *ctx)
     ctx->at_version,
     std::move(ctx->op_t),
     recovery_state.get_pg_trim_to(),
-    recovery_state.get_min_last_complete_ondisk(),
+    recovery_state.get_pg_committed_to(),
     std::move(ctx->log),
     ctx->updated_hset_history,
     on_all_commit,
@@ -11549,12 +12612,12 @@ void PrimaryLogPG::submit_log_entries(
   }
 
   pgbackend->call_write_ordered(
-    [this, entries, repop, on_complete]() {
+    [this, entries, repop, on_complete]() mutable {
       ObjectStore::Transaction t;
       eversion_t old_last_update = info.last_update;
       recovery_state.merge_new_log_entries(
 	entries, t, recovery_state.get_pg_trim_to(),
-	recovery_state.get_min_last_complete_ondisk());
+	recovery_state.get_pg_committed_to());
 
       set<pg_shard_t> waiting_on;
       for (set<pg_shard_t>::const_iterator i = get_acting_recovery_backfill().begin();
@@ -11574,7 +12637,7 @@ void PrimaryLogPG::submit_log_entries(
 	    get_last_peering_reset(),
 	    repop->rep_tid,
 	    recovery_state.get_pg_trim_to(),
-	    recovery_state.get_min_last_complete_ondisk());
+	    recovery_state.get_pg_committed_to());
 	  osd->send_message_osd_cluster(
 	    peer.osd, m, get_osdmap_epoch());
 	  waiting_on.insert(peer);
@@ -11739,7 +12802,7 @@ void PrimaryLogPG::populate_obc_watchers(ObjectContextRef obc)
 void PrimaryLogPG::handle_watch_timeout(WatchRef watch)
 {
   ObjectContextRef obc = watch->get_obc(); // handle_watch_timeout owns this ref
-  dout(10) << "handle_watch_timeout obc " << obc << dendl;
+  dout(10) << "handle_watch_timeout obc " << *obc << dendl;
 
   if (!is_active()) {
     dout(10) << "handle_watch_timeout not active, no-op" << dendl;
@@ -11775,6 +12838,10 @@ void PrimaryLogPG::handle_watch_timeout(WatchRef watch)
   object_info_t& oi = ctx->new_obs.oi;
   oi.watchers.erase(make_pair(watch->get_cookie(),
 			      watch->get_entity()));
+
+  osd->logger->inc(l_osd_watch_timeouts);
+  dout(3) << __func__ << " watcher " << watch->get_peer_addr()
+	  << " object " << obc->obs.oi.soid << dendl;
 
   list<watch_disconnect_t> watch_disconnects = {
     watch_disconnect_t(watch->get_cookie(), watch->get_entity(), true)
@@ -11838,7 +12905,7 @@ ObjectContextRef PrimaryLogPG::get_object_context(
   osd->logger->inc(l_osd_object_ctx_cache_total);
   if (obc) {
     osd->logger->inc(l_osd_object_ctx_cache_hit);
-    dout(10) << __func__ << ": found obc in cache: " << obc
+    dout(10) << __func__ << ": found obc in cache: " << *obc
 	     << dendl;
   } else {
     dout(10) << __func__ << ": obc NOT found in cache: " << soid << dendl;
@@ -11867,11 +12934,9 @@ ObjectContextRef PrimaryLogPG::get_object_context(
 	  soid, true, 0, false);
         ceph_assert(ssc);
 	obc = create_object_context(oi, ssc);
-	dout(10) << __func__ << ": " << obc << " " << soid
-		 << " " << obc->rwstate
+	dout(10) << __func__ << ": " << *obc
 		 << " oi: " << obc->obs.oi
-		 << " ssc: " << obc->ssc
-		 << " snapset: " << obc->ssc->snapset << dendl;
+		 << " " << *obc->ssc << dendl;
 	return obc;
       }
     }
@@ -11910,7 +12975,7 @@ ObjectContextRef PrimaryLogPG::get_object_context(
       }
     }
 
-    dout(10) << __func__ << ": creating obc from disk: " << obc
+    dout(10) << __func__ << ": creating obc from disk: " << *obc
 	     << dendl;
   }
 
@@ -11920,12 +12985,10 @@ ObjectContextRef PrimaryLogPG::get_object_context(
     return ObjectContextRef();   // -ENOENT!
   }
 
-  dout(10) << __func__ << ": " << obc << " " << soid
-	   << " " << obc->rwstate
+  dout(10) << __func__ << ": " << *obc
 	   << " oi: " << obc->obs.oi
 	   << " exists: " << (int)obc->obs.exists
-	   << " ssc: " << obc->ssc
-	   << " snapset: " << obc->ssc->snapset << dendl;
+	   << " " << *obc->ssc << dendl;
   return obc;
 }
 
@@ -12000,7 +13063,7 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
 	     << " map_snapid_to_clone=true" << dendl;
     if (oid.snap > ssc->snapset.seq) {
       // already must be readable
-      ObjectContextRef obc = get_object_context(head, false);
+      ObjectContextRef obc = get_object_context(head, can_create);
       dout(10) << __func__ << " " << oid << " @" << oid.snap
 	       << " snapset " << ssc->snapset
 	       << " maps to head" << dendl;
@@ -12034,8 +13097,8 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
 	return -EAGAIN;
       }
 
-      ObjectContextRef obc = get_object_context(oid, false);
-      if (!obc || !obc->obs.exists) {
+      ObjectContextRef obc = get_object_context(oid, can_create);
+      if (!obc || (!can_create && !obc->obs.exists)) {
 	dout(10) << __func__ << " " << oid << " @" << oid.snap
 		 << " snapset " << ssc->snapset
 		 << " " << oid << " is not present" << dendl;
@@ -12131,7 +13194,6 @@ int PrimaryLogPG::find_object_context(const hobject_t& oid,
   dout(20) << __func__ << " " << soid
 	   << " snapset " << obc->ssc->snapset
 	   << dendl;
-  snapid_t first, last;
   auto p = obc->ssc->snapset.clone_snaps.find(soid.snap);
   ceph_assert(p != obc->ssc->snapset.clone_snaps.end());
   if (p->second.empty()) {
@@ -12202,7 +13264,7 @@ void PrimaryLogPG::requeue_op_blocked_by_object(const hobject_t &soid) {
   if (p != waiting_for_blocked_object.end()) {
     list<OpRequestRef>& ls = p->second;
     dout(10) << __func__ << " " << soid << " requeuing " << ls.size() << " requests" << dendl;
-    requeue_ops(ls);
+    requeue_ops(ls, OpWaitingList::BLOCKED_OBJECT);
     waiting_for_blocked_object.erase(p);
   }
 }
@@ -12316,7 +13378,10 @@ int PrimaryLogPG::recover_missing(
   int priority,
   PGBackend::RecoveryHandle *h)
 {
-  dout(10) << __func__ << " sar: " << scrub_after_recovery << dendl;
+  dout(10) << fmt::format(
+		  "{} sar: {}", __func__,
+		  m_scrubber->is_after_repair_required())
+	   << dendl;
 
   if (recovery_state.get_missing_loc().is_unfound(soid)) {
     dout(7) << __func__ << " " << soid
@@ -12347,7 +13412,7 @@ int PrimaryLogPG::recover_missing(
 	 if (!object_missing) {
 	   object_stat_sum_t stat_diff;
 	   stat_diff.num_objects_recovered = 1;
-	   if (scrub_after_recovery)
+	   if (m_scrubber->is_after_repair_required())
 	     stat_diff.num_objects_repaired = 1;
 	   on_global_recover(soid, stat_diff, true);
 	 } else {
@@ -12452,6 +13517,16 @@ void PrimaryLogPG::finish_degraded_object(const hobject_t oid)
     objects_blocked_on_degraded_snap.erase(i);
 }
 
+void PrimaryLogPG::finish_unreadable_object(const hobject_t oid)
+{
+  dout(10) << __func__ << " " << oid << dendl;
+  map<hobject_t, snapid_t>::iterator i = objects_blocked_on_unreadable_snap.find(
+    oid.get_head());
+  if (i != objects_blocked_on_unreadable_snap.end() &&
+      i->second == oid.snap)
+    objects_blocked_on_unreadable_snap.erase(i);
+}
+
 void PrimaryLogPG::_committed_pushed_object(
   epoch_t epoch, eversion_t last_complete)
 {
@@ -12506,7 +13581,7 @@ void PrimaryLogPG::on_failed_pull(
   if (obc) {
     list<OpRequestRef> blocked_ops;
     obc->drop_recovery_read(&blocked_ops);
-    requeue_ops(blocked_ops);
+    requeue_ops(blocked_ops, OpWaitingList::OBJECT_LOCK);
   }
   recovering.erase(soid);
   for (auto&& i : from) {
@@ -12563,17 +13638,18 @@ void PrimaryLogPG::do_update_log_missing(OpRequestRef &op)
     op->get_req());
   ceph_assert(m->get_type() == MSG_OSD_PG_UPDATE_LOG_MISSING);
   ObjectStore::Transaction t;
-  std::optional<eversion_t> op_trim_to, op_roll_forward_to;
+  std::optional<eversion_t> op_trim_to, op_pg_committed_to;
   if (m->pg_trim_to != eversion_t())
     op_trim_to = m->pg_trim_to;
-  if (m->pg_roll_forward_to != eversion_t())
-    op_roll_forward_to = m->pg_roll_forward_to;
+  if (m->pg_committed_to != eversion_t())
+    op_pg_committed_to = m->pg_committed_to;
 
   dout(20) << __func__
-	   << " op_trim_to = " << op_trim_to << " op_roll_forward_to = " << op_roll_forward_to << dendl;
+	   << " op_trim_to = " << op_trim_to << " op_pg_committed_to = "
+	   << op_pg_committed_to << dendl;
 
   recovery_state.append_log_entries_update_missing(
-    m->entries, t, op_trim_to, op_roll_forward_to);
+    m->entries, t, op_trim_to, op_pg_committed_to);
   eversion_t new_lcod = info.last_complete;
 
   Context *complete = new LambdaContext(
@@ -12655,7 +13731,7 @@ void PrimaryLogPG::do_update_log_missing_reply(OpRequestRef &op)
  */
 void PrimaryLogPG::mark_all_unfound_lost(
   int what,
-  std::function<void(int,const std::string&,bufferlist&)> on_finish)
+  asok_finisher on_finish)
 {
   dout(3) << __func__ << " " << pg_log_entry_t::get_op_name(what) << dendl;
   list<hobject_t> oids;
@@ -12776,6 +13852,13 @@ void PrimaryLogPG::mark_all_unfound_lost(
 	      get_osdmap_epoch(),
 	      get_osdmap_epoch(),
 	      PeeringState::RequestBackfill())));
+	} else if (is_migration_unfound()) {
+	  queue_peering_event(
+	    PGPeeringEventRef(
+	      std::make_shared<PGPeeringEvent>(
+	      get_osdmap_epoch(),
+	      get_osdmap_epoch(),
+	      PeeringState::DoPoolMigration())));
 	} else {
 	  queue_recovery();
 	}
@@ -12838,7 +13921,7 @@ void PrimaryLogPG::apply_and_flush_repops(bool requeue)
   ceph_assert(repop_queue.empty());
 
   if (requeue) {
-    requeue_ops(rq);
+    requeue_ops(rq, OpWaitingList::IN_PROGRESS);
     if (!waiting_for_ondisk.empty()) {
       for (auto& i : waiting_for_ondisk) {
         for (auto& j : i.second) {
@@ -12855,7 +13938,7 @@ void PrimaryLogPG::apply_and_flush_repops(bool requeue)
 
 void PrimaryLogPG::on_flushed()
 {
-  requeue_ops(waiting_for_flush);
+  requeue_ops(waiting_for_flush, OpWaitingList::FLUSH);
   if (!is_peered() || !is_primary()) {
     pair<hobject_t, ObjectContextRef> i;
     while (object_contexts.get_next(i.first, &i)) {
@@ -12871,7 +13954,9 @@ void PrimaryLogPG::on_removal(ObjectStore::Transaction &t)
 
   on_shutdown();
 
-  t.register_on_commit(new C_DeleteMore(this, get_osdmap_epoch()));
+  // starting PG deletion, num_objects can be 1
+  // do_delete_work will update num_objects
+  t.register_on_commit(new C_DeleteMore(this, get_osdmap_epoch(), 1));
 }
 
 void PrimaryLogPG::clear_async_reads()
@@ -12895,13 +13980,18 @@ void PrimaryLogPG::on_shutdown()
 {
   dout(10) << __func__ << dendl;
 
+  // free a suspended coroutine while the PG is whole, before the backend
+  // cancels its reads; the ops it and its queue hold are dropped
+  stop_coroutine();
+  waiting_for_coro_op.clear();
+  active_coro_op = nullptr;
+
   if (recovery_queued) {
     recovery_queued = false;
     osd->clear_queued_recovery(this);
   }
 
-  m_scrubber->scrub_clear_state();
-  m_scrubber->rm_from_osd_scrubbing();
+  m_scrubber->on_new_interval();
 
   vector<ceph_tid_t> tids;
   cancel_copy_ops(false, &tids);
@@ -12909,7 +13999,10 @@ void PrimaryLogPG::on_shutdown()
   cancel_proxy_ops(false, &tids);
   cancel_manifest_ops(false, &tids);
   cancel_cls_gather_ops(false, &tids);
+  cancel_pool_migration_copy_ops(&tids);
   osd->objecter->op_cancel(tids, -ECANCELED);
+
+  cancel_pool_migration_reservation_op();
 
   apply_and_flush_repops(false);
   cancel_log_updates();
@@ -12936,12 +14029,100 @@ void PrimaryLogPG::on_shutdown()
   }
 }
 
-void PrimaryLogPG::on_activate_complete()
+/**
+ * Calculate the next object to be migrated. Objects are migrated in
+ * order of ascending hash (hobject). If start is std::nullopt then
+ * find the object with the lowest hash, otherwise find the next
+ * object after start. Migration only runs after backfill and
+ * recovery have completed, but it can be necessary to set the
+ * migration watermark while these are running so pending updates
+ * in the missing list need to be considered.
+ */
+hobject_t PrimaryLogPG::next_pool_migration(std::optional<hobject_t> start)
 {
-  check_local();
+  hobject_t current;
+  if (start) {
+    current = *start;
+  }
+  hobject_t end = pool_migration_info.end;
+  auto missing_iter_end = recovery_state.get_pg_log().get_missing().get_items().end();
+  map<hobject_t, eversion_t> *sentries = &pool_migration_info.objects;
+
+  // Find the lowest object in the PG searching both the object store and the
+  // missing list
+  while (true) {
+    map<hobject_t, pg_missing_item>::const_iterator missing_iter =
+      recovery_state.get_pg_log().get_missing().get_items().lower_bound(current);
+    map<hobject_t, eversion_t>::const_iterator current_iter =
+      sentries->upper_bound(current);
+
+    bool at_end = false;
+    if (current_iter == sentries->end()) {
+      current = end;
+      at_end = true;
+    } else {
+      current = current_iter->first;
+    }
+
+    while ((missing_iter != missing_iter_end) &&
+	   (missing_iter->first < current)) {
+      if (!recovery_state.get_missing_loc().is_deleted(missing_iter->first)) {
+        // Earliest object in the PG is on the missing list but not
+        // in the object store
+        return missing_iter->first;
+      }
+      // Missing list object has been deleted, find the next object
+      // on the missing list
+      ++missing_iter;
+    }
+
+    if (at_end) {
+      break;
+    }
+
+    if ((missing_iter != missing_iter_end) &&
+        (missing_iter->first == current)) {
+      if (!recovery_state.get_missing_loc().is_deleted(missing_iter->first)) {
+        // Object in object store is out of date, but not pending a delete.
+        // Found the lowest object
+        break;
+      }
+      // Object is going to be deleted, find the next object
+    } else {
+      // Found the lowest object
+      break;
+    }
+  }
+
+  dout(20) << __func__ << " found lowest object: " << current << dendl;
+  return current;
+}
+
+std::optional<hobject_t> PrimaryLogPG::consider_updating_migration_watermark(
+  std::set<hobject_t> &deleted,
+  const eversion_t &version)
+{
+  if (deleted.contains(pool_migration_watermark)) {
+    hobject_t current(pool_migration_watermark);
+    // The watermark moves at submit time. Remember where it was until this
+    // delete commits on every shard; see do_op().
+    pool_migration_uncommitted_watermarks.emplace(version, current);
+    do {
+      update_range(&pool_migration_info, nullptr);
+      dout(20) << __func__ << " deleting object " << current << dendl;
+      current = next_pool_migration(current);
+    } while (deleted.contains(current));
+    dout(20) << __func__ << " new pool migration watermark will be " << current << dendl;
+    return current;
+  }
+  return {};
+}
+
+void PrimaryLogPG::_on_activate_committed(HBHandle *handle)
+{
   // waiters
   if (!recovery_state.needs_flush()) {
-    requeue_ops(waiting_for_peered);
+    requeue_ops(waiting_for_peered, OpWaitingList::PEERED);
   } else if (!waiting_for_peered.empty()) {
     dout(10) << __func__ << " flushes in progress, moving "
 	     << waiting_for_peered.size()
@@ -12951,6 +14132,112 @@ void PrimaryLogPG::on_activate_complete()
     waiting_for_flush.swap(waiting_for_peered);
   }
 
+  // If migration copy-from ops from the previous interval are still draining
+  // (any active quiesce), re-initialise the migration interval but keep
+  // pool_migrations_in_flight intact so the outstanding ops can drain.
+  // recover_pool_migration() stays blocked while quiescing, so no new copy
+  // work or reservation request happens until the drain completes.
+  // handle_pool_migration_quiesce_complete() will resume or suspend migration.
+  if (pool_migration_quiesce_reason != PoolMigrationQuiesceReason::NONE) {
+    dout(10) << __func__ << " quiesce active (reason "
+             << (int)pool_migration_quiesce_reason << "), preserving "
+             << pool_migrations_in_flight.size()
+             << " in-flight migration(s) while re-initialising interval" << dendl;
+  } else {
+    pool_migrations_in_flight.clear();
+    pool_migration_head_copy_in_flight.clear();
+  }
+  pool_migration_clones_in_flight.clear();
+  new_pool_migration_interval_in_flight = false;
+
+  if (pool.info.is_pg_migrating(info.pgid.pgid)) {
+    pool_migration_info.reset(hobject_t());
+    pool_migration_info.version = info.last_update;
+    scan_range_migration(
+      cct->_conf->osd_backfill_scan_min,
+      cct->_conf->osd_backfill_scan_max,
+      &pool_migration_info,
+      handle,
+      hobject_t());
+
+    // Missing objects are not in the object store, so scan_range_migration
+    // does not find them. If we only used the scan result for the interval,
+    // next_pool_migration() would skip any missing objects. Merge every
+    // non-deleted missing object within the scan boundary into
+    // pool_migration_info.objects now. Missing objects beyond end are excluded.
+    // Recovery always completes before migration work begins,
+    // so any missing objects beyond end will have been
+    // recovered and will be in the object store by the time
+    // update_range() rescans from the watermark.
+    // pool_migration_info.begin is corrected after the loop using
+    // earliest_pool_migration(), which accounts for missing objects
+    // and deletions.
+    // Also remove any objects that are pending deletion that
+    // scan_range_migration has already inserted into pool_migration_info.objects
+    for (const auto &[hoid, item] :
+         recovery_state.get_pg_log().get_missing().get_items()) {
+      if (hoid >= pool_migration_info.end) {
+        break;
+      }
+      if (recovery_state.get_missing_loc().is_deleted(hoid)) {
+        // Object is pending deletion - remove it from objects
+        dout(20) << __func__ << " removing pending-delete object " << hoid
+                 << " from pool_migration_info" << dendl;
+        pool_migration_info.objects.erase(hoid);
+      } else {
+        dout(20) << __func__ << " merging missing object " << hoid
+                 << " into pool_migration_info" << dendl;
+        pool_migration_info.objects.insert({hoid, item.need});
+      }
+    }
+
+    hobject_t earliest = earliest_pool_migration();
+    pool_migration_info.begin = earliest;
+    update_migration_watermark(earliest);
+    dout(10) << __func__ << " pool_migration_info.begin=" << pool_migration_info.begin
+             << " pool_migration_watermark=" << pool_migration_watermark << dendl;
+    if (is_primary()) {
+      ceph_assert(pool_migration_info.begin == pool_migration_watermark);
+    }
+    new_pool_migration_interval = true;
+  } else if (pool.info.has_pg_migrated(info.pgid.pgid)) {
+    update_migration_watermark(hobject_t::get_max());
+  } else {
+    update_migration_watermark(hobject_t());
+  }
+  last_pool_migration_started = pool_migration_watermark;
+
+  // In-flight ops may have drained during teardown (no C_Migrate will fire to
+  // end the quiesce), so complete it here now the interval is re-scanned. Not
+  // gated on is_primary(): this also runs on a replica, which must clear the
+  // quiesce reason rather than leave it pinned.
+  if (pool_migration_quiesce_reason != PoolMigrationQuiesceReason::NONE &&
+      pool_migrations_in_flight.empty()) {
+    dout(10) << __func__ << " quiesce (reason "
+             << (int)pool_migration_quiesce_reason
+             << ") already drained during teardown, completing" << dendl;
+    handle_pool_migration_quiesce_complete();
+  }
+}
+
+void PrimaryLogPG::on_activate_committed(HBHandle *handle)
+{
+  ceph_assert(!is_primary());
+  _on_activate_committed(handle);
+}
+
+void PrimaryLogPG::on_activate_complete(HBHandle *handle)
+{
+  check_local();
+  _on_activate_committed(handle);
+
+  // Clear pool migration flag if it's still set but migration was completed
+  if (state_test(PG_STATE_MIGRATING) &&
+      pool_migration_watermark.is_max() &&
+      !needs_pool_migration()) {
+    dout(10) << "activate clearing migrating state" << dendl;
+    state_clear(PG_STATE_MIGRATING);
+  }
 
   // all clean?
   if (needs_recovery()) {
@@ -12969,6 +14256,14 @@ void PrimaryLogPG::on_activate_complete()
 	  get_osdmap_epoch(),
 	  get_osdmap_epoch(),
 	  PeeringState::RequestBackfill())));
+  } else if (needs_pool_migration()) {
+    dout(10) << "activate queueing pool migration" << dendl;
+    queue_peering_event(
+      PGPeeringEventRef(
+	std::make_shared<PGPeeringEvent>(
+	  get_osdmap_epoch(),
+	  get_osdmap_epoch(),
+	  PeeringState::DoPoolMigration())));
   } else {
     dout(10) << "activate all replicas clean, no recovery" << dendl;
     queue_peering_event(
@@ -12981,7 +14276,8 @@ void PrimaryLogPG::on_activate_complete()
 
   publish_stats_to_osd();
 
-  if (get_backfill_targets().size()) {
+  // Complete backfill targets need no backfill
+  if (recovery_state.needs_backfill()) {
     last_backfill_started = recovery_state.earliest_backfill();
     new_backfill = true;
     ceph_assert(!last_backfill_started.is_max());
@@ -12995,14 +14291,70 @@ void PrimaryLogPG::on_activate_complete()
 	     << dendl;
     }
   }
-
   hit_set_setup();
   agent_setup();
+}
+
+void PrimaryLogPG::stop_coroutine()
+{
+  if (coro_resumer == nullptr) {
+    return;
+  }
+  dout(20) << __func__ << ": Stopping active coroutine" << dendl;
+  // a suspended coroutine is unwound and its stack freed here, on our
+  // stack; its pending read completion finds the token gone and skips
+  // the resume. The op, which on_change() requeues, keeps no handles
+  // into that stack.
+  if (active_coro_op) {
+    active_coro_op->coro_handles.reset();
+  }
+  coro_awaits_reads = false;
+  coro_resumer = nullptr;
+  coro_op_in_flight = false;
+
+  if (active_coro_ctx) {
+    dout(20) << __func__ << ": Cleaning up orphaned OpContext from coroutine" << dendl;
+    // Remove from in_progress_async_reads if present
+    for (auto it = in_progress_async_reads.begin();
+        it != in_progress_async_reads.end(); ++it) {
+      if (it->second == active_coro_ctx) {
+        in_progress_async_reads.erase(it);
+        break;
+      }
+    }
+    // Close the context to release all resources
+    close_op_ctx(active_coro_ctx);
+    active_coro_ctx = nullptr;
+  }
 }
 
 void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
 {
   dout(10) << __func__ << dendl;
+
+  stop_coroutine();
+
+  // Check for any in-flight pool migration copy-from ops that we need to quiesce.
+  if (!pool_migrations_in_flight.empty()) {
+    // Only set NEW_INTERVAL if not already quiescing (NONE) or already in
+    // NEW_INTERVAL quiesce. An in-progress FATAL_ERROR, RETRY_NEEDED or
+    // SUSPEND_NEEDED quiesce must be preserved.
+    if (pool_migration_quiesce_reason == PoolMigrationQuiesceReason::NONE ||
+        pool_migration_quiesce_reason == PoolMigrationQuiesceReason::NEW_INTERVAL) {
+      dout(10) << __func__ << " on_change quiescing, " << pool_migrations_in_flight.size()
+               << " migrations in flight" << dendl;
+      pool_migration_quiesce_reason = PoolMigrationQuiesceReason::NEW_INTERVAL;
+      pool_migration_quiesce_error_code = 0;
+    } else {
+      dout(10) << __func__ << " on_change preserving in-progress quiesce (reason="
+               << (int)pool_migration_quiesce_reason << ") while "
+               << pool_migrations_in_flight.size() << " migration(s) drain" << dendl;
+    }
+  } else {
+    pool_migration_quiesce_reason = PoolMigrationQuiesceReason::NONE;
+    pool_migration_quiesce_error_code = 0;
+  }
+  pool_migration_resume_pending = false;
 
   if (hit_set && hit_set->insert_count() == 0) {
     dout(20) << " discarding empty hit_set" << dendl;
@@ -13016,10 +14368,13 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
 
   // requeue everything in the reverse order they should be
   // reexamined.
-  requeue_ops(waiting_for_peered);
-  requeue_ops(waiting_for_flush);
-  requeue_ops(waiting_for_active);
-  requeue_ops(waiting_for_readable);
+  requeue_ops(waiting_for_peered, OpWaitingList::PEERED);
+  requeue_ops(waiting_for_flush, OpWaitingList::FLUSH);
+  requeue_ops(waiting_for_active, OpWaitingList::ACTIVE);
+  requeue_ops(waiting_for_readable, OpWaitingList::READABLE);
+  requeue_ops(waiting_for_coro_op, OpWaitingList::CORO);
+  requeue_ops(waiting_for_pool_migration_commit,
+              OpWaitingList::POOL_MIGRATION_COMMIT);
 
   vector<ceph_tid_t> tids;
   cancel_copy_ops(is_primary(), &tids);
@@ -13034,7 +14389,8 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
     release_backoffs(p.first);
   }
   if (is_primary()) {
-    requeue_object_waiters(waiting_for_unreadable_object);
+    requeue_object_waiters(waiting_for_unreadable_object,
+                           OpWaitingList::UNREADABLE_OBJECT);
   } else {
     waiting_for_unreadable_object.clear();
   }
@@ -13043,20 +14399,19 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
        waiting_for_degraded_object.erase(p++)) {
     release_backoffs(p->first);
     if (is_primary())
-      requeue_ops(p->second);
+      requeue_ops(p->second, OpWaitingList::DEGRADED_OBJECT);
     else
       p->second.clear();
     finish_degraded_object(p->first);
   }
 
-  // requeues waiting_for_scrub
-  m_scrubber->scrub_clear_state();
+  ceph_assert(waiting_for_scrub.empty());
 
   for (auto p = waiting_for_blocked_object.begin();
        p != waiting_for_blocked_object.end();
        waiting_for_blocked_object.erase(p++)) {
     if (is_primary())
-      requeue_ops(p->second);
+      requeue_ops(p->second, OpWaitingList::BLOCKED_OBJECT);
     else
       p->second.clear();
   }
@@ -13068,7 +14423,7 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
   ceph_assert(callbacks_for_degraded_object.empty());
 
   if (is_primary()) {
-    requeue_ops(waiting_for_cache_not_full);
+    requeue_ops(waiting_for_cache_not_full, OpWaitingList::CACHE_NOT_FULL);
   } else {
     waiting_for_cache_not_full.clear();
   }
@@ -13080,7 +14435,14 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
        in_progress_async_reads.erase(i++)) {
     close_op_ctx(i->second);
     if (is_primary())
-      requeue_op(i->first);
+      requeue_op(i->first, OpWaitingList::IN_PROGRESS);
+  }
+  
+  if (active_coro_op) {
+    if (is_primary()) {
+      requeue_op(active_coro_op, OpWaitingList::IN_PROGRESS);
+    }
+    active_coro_op = nullptr;
   }
 
   // this will requeue ops we were working on but didn't finish, and
@@ -13109,6 +14471,27 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
 
   // should have been cleared above by finishing all of the degraded objects
   ceph_assert(objects_blocked_on_degraded_snap.empty());
+
+  // clear pool migration state
+  pool_migration_blocked_writes.clear();
+  pool_migration_uncommitted_watermarks.clear();
+  dout(20) << __func__ << " on_change, cancelling remote recovery reservation" << dendl;
+  cancel_remote_recovery_reservation();
+  // Unreserve even if never granted: a target primary reserves its own
+  // space part way through WaitRemotePoolMigrationReserved.
+  dout(20) << __func__ << " on_change, unreserving recovery space" << dendl;
+  unreserve_recovery_space();
+  pool_migration_reservations_granted_target = false;
+  // Requeue rather than drop the source PGs' reservation requests: a source
+  // only resends one when this PG's primary changes.
+  for (auto i = pending_pool_migration_reservation_ops.rbegin();
+       i != pending_pool_migration_reservation_ops.rend();
+       ++i) {
+    requeue_op(*i, OpWaitingList::IN_PROGRESS);
+  }
+  pending_pool_migration_reservation_ops.clear();
+  pool_migration_reservations_granted_source = false;
+  cancel_pool_migration_reservation_op();
 }
 
 void PrimaryLogPG::plpg_on_role_change()
@@ -13132,7 +14515,7 @@ void PrimaryLogPG::plpg_on_pool_change()
       !waiting_for_cache_not_full.empty()) {
     dout(10) << __func__ << " requeuing full waiters (not in writeback) "
 	     << dendl;
-    requeue_ops(waiting_for_cache_not_full);
+    requeue_ops(waiting_for_cache_not_full, OpWaitingList::CACHE_NOT_FULL);
     objects_blocked_on_cache_full.clear();
   }
   hit_set_setup();
@@ -13145,7 +14528,7 @@ void PrimaryLogPG::_clear_recovery_state()
 #ifdef DEBUG_RECOVERY_OIDS
   recovering_oids.clear();
 #endif
-  dout(15) << __func__ << " flags: " << m_planned_scrub << dendl;
+  dout(15) << __func__ << dendl;
 
   last_backfill_started = hobject_t();
   set<hobject_t>::iterator i = backfills_in_flight.begin();
@@ -13153,13 +14536,46 @@ void PrimaryLogPG::_clear_recovery_state()
     backfills_in_flight.erase(i++);
   }
 
+  // Preserve in-flight ops for on_change() quiesce drain. Drop any ops from the
+  // set that don't have an outstanding C_Migrate or source delete callback,
+  // so that we don't stall the quiesce. When the set is empty there is nothing
+  // to preserve or clear.
+  if (!pool_migrations_in_flight.empty()) {
+    for (auto it = pool_migrations_in_flight.begin();
+         it != pool_migrations_in_flight.end(); ) {
+      auto cit = pool_migration_clones_in_flight.find(*it);
+      const bool head_awaiting_clone_copies =
+        cit != pool_migration_clones_in_flight.end() && cit->second > 0;
+      if (pool_migration_head_copy_in_flight.count(*it)) {
+        // This head's own COPY_HEAD op is still outstanding; its C_Migrate
+        // callback will drain it during the quiesce. Keep it.
+        ++it;
+      } else if (pool_migration_source_delete_pending_lock.count(*it) ||
+                 head_awaiting_clone_copies) {
+        // A deferred source-delete waiting for a lock/watermark, or a
+        // head whose own copy has already completed and is only waiting for its
+        // clones to be copied. Drop it.
+        dout(10) << __func__ << " dropping deferred migration " << *it
+                 << " with no outstanding op from in-flight set" << dendl;
+        it = pool_migrations_in_flight.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    dout(10) << __func__ << " preserving " << pool_migrations_in_flight.size()
+             << " in-flight migration(s) with outstanding ops for quiesce drain"
+             << dendl;
+  }
+  pool_migration_clones_in_flight.clear();
+  pool_migration_source_delete_pending_lock.clear();
+
   list<OpRequestRef> blocked_ops;
   for (map<hobject_t, ObjectContextRef>::iterator i = recovering.begin();
        i != recovering.end();
        recovering.erase(i++)) {
-    if (i->second) {
+    if (i->second && i->second->rwstate.recovery_read_marker) {
       i->second->drop_recovery_read(&blocked_ops);
-      requeue_ops(blocked_ops);
+      requeue_ops(blocked_ops, OpWaitingList::OBJECT_LOCK);
     }
   }
   ceph_assert(backfills_in_flight.empty());
@@ -13176,24 +14592,27 @@ void PrimaryLogPG::cancel_pull(const hobject_t &soid)
   if (obc) {
     list<OpRequestRef> blocked_ops;
     obc->drop_recovery_read(&blocked_ops);
-    requeue_ops(blocked_ops);
+    requeue_ops(blocked_ops, OpWaitingList::OBJECT_LOCK);
   }
   recovering.erase(soid);
   finish_recovery_op(soid);
   release_backoffs(soid);
   if (waiting_for_degraded_object.count(soid)) {
     dout(20) << " kicking degraded waiters on " << soid << dendl;
-    requeue_ops(waiting_for_degraded_object[soid]);
+    requeue_ops(waiting_for_degraded_object[soid],
+                OpWaitingList::DEGRADED_OBJECT);
     waiting_for_degraded_object.erase(soid);
   }
   if (waiting_for_unreadable_object.count(soid)) {
     dout(20) << " kicking unreadable waiters on " << soid << dendl;
-    requeue_ops(waiting_for_unreadable_object[soid]);
+    requeue_ops(waiting_for_unreadable_object[soid],
+                OpWaitingList::UNREADABLE_OBJECT);
     waiting_for_unreadable_object.erase(soid);
   }
   if (is_missing_object(soid))
     recovery_state.set_last_requested(0);
   finish_degraded_object(soid);
+  finish_unreadable_object(soid);
 }
 
 void PrimaryLogPG::check_recovery_sources(const OSDMapRef& osdmap)
@@ -13218,7 +14637,8 @@ bool PrimaryLogPG::start_recovery_ops(
   recovery_queued = false;
 
   if (!state_test(PG_STATE_RECOVERING) &&
-      !state_test(PG_STATE_BACKFILLING)) {
+      !state_test(PG_STATE_BACKFILLING) &&
+      !state_test(PG_STATE_MIGRATING)) {
     /* TODO: I think this case is broken and will make do_recovery()
      * unhappy since we're returning false */
     dout(10) << "recovery raced and were queued twice, ignoring!" << dendl;
@@ -13283,6 +14703,10 @@ bool PrimaryLogPG::start_recovery_ops(
     }
   }
 
+  if (state_test(PG_STATE_MIGRATING) && pool.info.is_migration_src()) {
+    started += recover_pool_migration(max - started, handle, &work_in_progress);
+  }
+
   dout(10) << " started " << started << dendl;
   osd->logger->inc(l_osd_rop, started);
 
@@ -13331,6 +14755,14 @@ bool PrimaryLogPG::start_recovery_ops(
             get_osdmap_epoch(),
             get_osdmap_epoch(),
             PeeringState::RequestBackfill())));
+    } else if (needs_pool_migration()) {
+      dout(10) << "recovery done, queuing pool migration" << dendl;
+      queue_peering_event(
+        PGPeeringEventRef(
+          std::make_shared<PGPeeringEvent>(
+            get_osdmap_epoch(),
+            get_osdmap_epoch(),
+            PeeringState::DoPoolMigration())));
     } else {
       dout(10) << "recovery done, no backfill" << dendl;
       state_clear(PG_STATE_FORCED_BACKFILL);
@@ -13341,19 +14773,36 @@ bool PrimaryLogPG::start_recovery_ops(
             get_osdmap_epoch(),
             PeeringState::AllReplicasRecovered())));
     }
-  } else { // backfilling
+  } else if (state_test(PG_STATE_BACKFILLING)) { // backfilling
     state_clear(PG_STATE_BACKFILLING);
     state_clear(PG_STATE_FORCED_BACKFILL);
     state_clear(PG_STATE_FORCED_RECOVERY);
-    dout(10) << "recovery done, backfill done" << dendl;
+    if (needs_pool_migration()) {
+      dout(10) << "backfill done, queuing pool migration" << dendl;
+      queue_peering_event(
+        PGPeeringEventRef(
+          std::make_shared<PGPeeringEvent>(
+            get_osdmap_epoch(),
+            get_osdmap_epoch(),
+            PeeringState::DoPoolMigration())));
+    } else {
+      dout(10) << "recovery done, backfill done" << dendl;
+      queue_peering_event(
+        PGPeeringEventRef(
+          std::make_shared<PGPeeringEvent>(
+            get_osdmap_epoch(),
+            get_osdmap_epoch(),
+            PeeringState::Backfilled())));
+    }
+  } else { // migrating
+    dout(10) << "migration done" << dendl;
     queue_peering_event(
       PGPeeringEventRef(
         std::make_shared<PGPeeringEvent>(
           get_osdmap_epoch(),
           get_osdmap_epoch(),
-          PeeringState::Backfilled())));
+          PeeringState::PoolMigrationDone())));
   }
-
   return false;
 }
 
@@ -13379,12 +14828,11 @@ uint64_t PrimaryLogPG::recover_primary(uint64_t max, ThreadPool::TPHandle &handl
   int skipped = 0;
 
   PGBackend::RecoveryHandle *h = pgbackend->open_recovery_op();
-  map<version_t, hobject_t>::const_iterator p =
-    missing.get_rmissing().lower_bound(recovery_state.get_pg_log().get_log().last_requested);
+  auto p = missing.get_rmissing().lower_bound(eversion_t(0, recovery_state.get_pg_log().get_log().last_requested));
   while (p != missing.get_rmissing().end()) {
     handle.reset_tp_timeout();
     hobject_t soid;
-    version_t v = p->first;
+    eversion_t v = p->first;
 
     auto it_objects = recovery_state.get_pg_log().get_log().objects.find(p->second);
     if (it_objects != recovery_state.get_pg_log().get_log().objects.end()) {
@@ -13498,7 +14946,7 @@ uint64_t PrimaryLogPG::recover_primary(uint64_t max, ThreadPool::TPHandle &handl
 	++skipped;
       } else {
 	int r = recover_missing(
-	  soid, need, get_recovery_op_priority(), h);
+	  soid, need, recovery_state.get_recovery_op_priority(), h);
 	switch (r) {
 	case PULL_YES:
 	  ++started;
@@ -13518,10 +14966,10 @@ uint64_t PrimaryLogPG::recover_primary(uint64_t max, ThreadPool::TPHandle &handl
 
     // only advance last_requested if we haven't skipped anything
     if (!skipped)
-      recovery_state.set_last_requested(v);
+      recovery_state.set_last_requested(v.version);
   }
 
-  pgbackend->run_recovery_op(h, get_recovery_op_priority());
+  pgbackend->run_recovery_op(h, recovery_state.get_recovery_op_priority());
   return started;
 }
 
@@ -13591,7 +15039,7 @@ int PrimaryLogPG::prep_object_replica_pushes(
       } else {
 	int r = recover_missing(
 	    head, recovery_state.get_pg_log().get_missing().get_items().find(head)->second.need,
-	    get_recovery_op_priority(), h);
+	    recovery_state.get_recovery_op_priority(), h);
 	if (r != PULL_NONE)
 	  return 1;
 	return 0;
@@ -13683,11 +15131,13 @@ uint64_t PrimaryLogPG::recover_replicas(uint64_t max, ThreadPool::TPHandle &hand
     size_t m_sz = pm->second.num_missing();
 
     dout(10) << " peer osd." << peer << " missing " << m_sz << " objects." << dendl;
-    dout(20) << " peer osd." << peer << " missing " << pm->second.get_items() << dendl;
+    // This log statement is verbose - a PG with 8000 missing objects can
+    // generate 1M+ character log entries and several GB of log output per recovery
+    dout(25) << " peer osd." << peer << " missing " << pm->second.get_items() << dendl;
 
     // oldest first!
     const pg_missing_t &m(pm->second);
-    for (map<version_t, hobject_t>::const_iterator p = m.get_rmissing().begin();
+    for (auto p = m.get_rmissing().begin();
 	 p != m.get_rmissing().end() && started < max;
 	   ++p) {
       handle.reset_tp_timeout();
@@ -13741,7 +15191,7 @@ uint64_t PrimaryLogPG::recover_replicas(uint64_t max, ThreadPool::TPHandle &hand
     }
   }
 
-  pgbackend->run_recovery_op(h, get_recovery_op_priority());
+  pgbackend->run_recovery_op(h, recovery_state.get_recovery_op_priority());
   return started;
 }
 
@@ -13764,7 +15214,7 @@ bool PrimaryLogPG::all_peer_done() const
   for (const pg_shard_t& bt : get_backfill_targets()) {
     const auto piter = peer_backfill_info.find(bt);
     ceph_assert(piter != peer_backfill_info.end());
-    const BackfillInterval& pbi = piter->second;
+    const ReplicaBackfillInterval& pbi = piter->second;
     // See if peer has more to process
     if (!pbi.extends_to_end() || !pbi.empty())
 	return false;
@@ -13877,7 +15327,7 @@ uint64_t PrimaryLogPG::recover_backfill(
 	 i != get_backfill_targets().end();
 	 ++i) {
       pg_shard_t bt = *i;
-      BackfillInterval& pbi = peer_backfill_info[bt];
+      ReplicaBackfillInterval& pbi = peer_backfill_info[bt];
 
       dout(20) << " peer shard " << bt << " backfill " << pbi << dendl;
       if (pbi.begin <= backfill_info.begin &&
@@ -13888,6 +15338,12 @@ uint64_t PrimaryLogPG::recover_backfill(
 	  MOSDPGScan::OP_SCAN_GET_DIGEST, pg_whoami, e, get_last_peering_reset(),
 	  spg_t(info.pgid.pgid, bt.shard),
 	  pbi.end, hobject_t());
+
+	if (cct->_conf->osd_op_queue == "mclock_scheduler") {
+	  /* This guard preserves legacy WeightedPriorityQueue behavior for
+	   * now, but should be removed after Reef */
+	  m->set_priority(recovery_state.get_recovery_op_priority());
+	}
 	osd->send_message_osd_cluster(bt.osd, m, get_osdmap_epoch());
 	ceph_assert(waiting_on_backfill.find(bt) == waiting_on_backfill.end());
 	waiting_on_backfill.insert(bt);
@@ -13918,7 +15374,7 @@ uint64_t PrimaryLogPG::recover_backfill(
 	   i != get_backfill_targets().end();
 	   ++i) {
         pg_shard_t bt = *i;
-        BackfillInterval& pbi = peer_backfill_info[bt];
+        ReplicaBackfillInterval& pbi = peer_backfill_info[bt];
         if (pbi.begin == check)
           check_targets.insert(bt);
       }
@@ -13930,7 +15386,7 @@ uint64_t PrimaryLogPG::recover_backfill(
 	   i != check_targets.end();
 	   ++i) {
         pg_shard_t bt = *i;
-        BackfillInterval& pbi = peer_backfill_info[bt];
+        ReplicaBackfillInterval& pbi = peer_backfill_info[bt];
         ceph_assert(pbi.begin == check);
 
         to_remove.push_back(boost::make_tuple(check, pbi.objects.begin()->second, bt));
@@ -13944,17 +15400,31 @@ uint64_t PrimaryLogPG::recover_backfill(
       // and we can't increment ops without requeueing ourself
       // for recovery.
     } else {
-      eversion_t& obj_v = backfill_info.objects.begin()->second;
-
+      // Unpack versions for the object being backfilled
+      auto it = backfill_info.objects.begin();
+      const hobject_t& hoid = it->first;
+      eversion_t obj_v;
+      std::map<shard_id_t,eversion_t> versions;
+      while (it != backfill_info.objects.end() && it->first == hoid) {
+	obj_v = std::max(obj_v, it->second.second);
+	versions[it->second.first] = it->second.second;
+	++it;
+      }
       vector<pg_shard_t> need_ver_targs, missing_targs, keep_ver_targs, skip_targs;
       for (set<pg_shard_t>::const_iterator i = get_backfill_targets().begin();
 	   i != get_backfill_targets().end();
 	   ++i) {
 	pg_shard_t bt = *i;
-	BackfillInterval& pbi = peer_backfill_info[bt];
+	ReplicaBackfillInterval& pbi = peer_backfill_info[bt];
         // Find all check peers that have the wrong version
 	if (check == backfill_info.begin && check == pbi.begin) {
-	  if (pbi.objects.begin()->second != obj_v) {
+	  eversion_t replicaobj_v;
+	  if (versions.contains(bt.shard)) {
+	    replicaobj_v = versions.at(bt.shard);
+	  } else {
+	    replicaobj_v = versions.at(shard_id_t::NO_SHARD);
+	  }
+	  if (pbi.objects.begin()->second != replicaobj_v) {
 	    need_ver_targs.push_back(bt);
 	  } else {
 	    keep_ver_targs.push_back(bt);
@@ -13977,7 +15447,7 @@ uint64_t PrimaryLogPG::recover_backfill(
 	dout(20) << " BACKFILL keeping " << check
 		 << " with ver " << obj_v
 		 << " on peers " << keep_ver_targs << dendl;
-	//assert(!waiting_for_degraded_object.count(check));
+	//ceph_assert(!waiting_for_degraded_object.count(check));
       }
       if (!need_ver_targs.empty() || !missing_targs.empty()) {
 	ObjectContextRef obc = get_object_context(backfill_info.begin, false);
@@ -14026,7 +15496,7 @@ uint64_t PrimaryLogPG::recover_backfill(
 	   i != check_targets.end();
 	   ++i) {
         pg_shard_t bt = *i;
-        BackfillInterval& pbi = peer_backfill_info[bt];
+        ReplicaBackfillInterval& pbi = peer_backfill_info[bt];
         pbi.pop_front();
       }
     }
@@ -14055,6 +15525,11 @@ uint64_t PrimaryLogPG::recover_backfill(
       m = reqs[peer] = new MOSDPGBackfillRemove(
 	spg_t(info.pgid.pgid, peer.shard),
 	get_osdmap_epoch());
+      if (cct->_conf->osd_op_queue == "mclock_scheduler") {
+	/* This guard preserves legacy WeightedPriorityQueue behavior for
+	   * now, but should be removed after Reef */
+	m->set_priority(recovery_state.get_recovery_op_priority());
+      }
     }
     m->ls.push_back(make_pair(oid, v));
 
@@ -14066,7 +15541,7 @@ uint64_t PrimaryLogPG::recover_backfill(
 				  get_osdmap_epoch());
   }
 
-  pgbackend->run_recovery_op(h, get_recovery_op_priority());
+  pgbackend->run_recovery_op(h, recovery_state.get_recovery_op_priority());
 
   hobject_t backfill_pos =
     std::min(backfill_info.begin, earliest_peer_backfill());
@@ -14139,6 +15614,13 @@ uint64_t PrimaryLogPG::recover_backfill(
       }
       m->last_backfill = pinfo.last_backfill;
       m->stats = pinfo.stats;
+
+      if (cct->_conf->osd_op_queue == "mclock_scheduler") {
+	/* This guard preserves legacy WeightedPriorityQueue behavior for
+	 * now, but should be removed after Reef */
+	m->set_priority(recovery_state.get_recovery_op_priority());
+      }
+
       osd->send_message_osd_cluster(bt.osd, m, get_osdmap_epoch());
       dout(10) << " peer " << bt
 	       << " num_objects now " << pinfo.stats.stats.sum.num_objects
@@ -14182,17 +15664,18 @@ int PrimaryLogPG::prep_backfill_object_push(
 }
 
 void PrimaryLogPG::update_range(
-  BackfillInterval *bi,
+  PrimaryBackfillInterval *bi,
   ThreadPool::TPHandle &handle)
 {
   int local_min = cct->_conf->osd_backfill_scan_min;
   int local_max = cct->_conf->osd_backfill_scan_max;
+  const std::set<pg_shard_t>& backfill_targets = get_backfill_targets();
 
   if (bi->version < info.log_tail) {
     dout(10) << __func__<< ": bi is old, rescanning local backfill_info"
 	     << dendl;
     bi->version = info.last_update;
-    scan_range(local_min, local_max, bi, handle);
+    scan_range_primary(local_min, local_max, bi, handle, backfill_targets);
   }
 
   if (bi->version >= projected_last_update) {
@@ -14223,14 +15706,50 @@ void PrimaryLogPG::update_range(
 	if (e.is_update()) {
 	  dout(10) << __func__ << ": " << e.soid << " updated to version "
 		   << e.version << dendl;
-	  bi->objects.erase(e.soid);
-	  bi->objects.insert(
-	    make_pair(
-	      e.soid,
-	      e.version));
+	  if (e.written_shards.empty()) {
+	    // Log entry updates all shards, replace all entries for e.soid
+	    bi->objects.erase(e.soid);
+	    bi->objects.insert(make_pair(e.soid,
+					 make_pair(shard_id_t::NO_SHARD,
+						   e.version)));
+	  } else {
+	    // Update backfill interval for shards modified by log entry
+	    std::map<shard_id_t,eversion_t> versions;
+	    // Create map from existing entries in backfill entry
+	    const auto & [begin, end] = bi->objects.equal_range(e.soid);
+	    for (const auto & entry : std::ranges::subrange(begin, end)) {
+	      const auto & [shard, version] = entry.second;
+	      versions[shard] = version;
+	    }
+            // Update entries in map that are modified by log entry.
+            // backfill_targets and versions are keyed by absolute shard id,
+            // but written_shards holds relative ids.
+	    bool uses_default = false;
+	    for (const auto & shard : backfill_targets) {
+              if (e.is_written_shard(pool.info.get_relative_shard(shard.shard))) {
+		versions.erase(shard.shard);
+		uses_default = true;
+	      } else {
+		if (!versions.contains(shard.shard)) {
+		  versions[shard.shard] = e.prior_version;
+		}
+		//Else: keep existing version
+	      }
+	    }
+	    if (uses_default) {
+	      versions[shard_id_t::NO_SHARD] = e.version;
+	    } else {
+	      versions.erase(shard_id_t::NO_SHARD);
+	    }
+	    // Erase and recreate backfill interval for e.soid using map
+	    bi->objects.erase(e.soid);
+	    for (auto & [shard, version] : versions) {
+	      bi->objects.insert(make_pair(e.soid, make_pair(shard, version)));
+	    }
+	  }
 	} else if (e.is_delete()) {
 	  dout(10) << __func__ << ": " << e.soid << " removed" << dendl;
-	  bi->objects.erase(e.soid);
+	  bi->objects.erase(e.soid); // Erase all entries for e.soid
 	}
       }
     };
@@ -14240,16 +15759,101 @@ void PrimaryLogPG::update_range(
     projected_log.scan_log_after(bi->version, func);
     bi->version = projected_last_update;
   } else {
-    ceph_abort_msg("scan_range should have raised bi->version past log_tail");
+    ceph_abort_msg("scan_range_primary should have raised bi->version past log_tail");
   }
 }
 
-void PrimaryLogPG::scan_range(
-  int min, int max, BackfillInterval *bi,
-  ThreadPool::TPHandle &handle)
+void PrimaryLogPG::update_range(
+  PoolMigrationInterval *pmi,
+  HBHandle *handle)
+{
+  int local_min = cct->_conf->osd_backfill_scan_min;
+  int local_max = cct->_conf->osd_backfill_scan_max;
+  std::string func_name = __func__;
+
+  bool is_old = (pmi->version < info.log_tail);
+  bool is_empty = (pmi->empty());
+  bool at_end = (last_pool_migration_started >= pmi->end);
+
+  if (is_old || is_empty || at_end) {
+    dout(10) << func_name << ": rescanning local pool_migration_info. is_old: "
+             << is_old << ". is_empty: " << is_empty << ". at_end: " << at_end << dendl;
+    pmi->clear();
+    pmi->version = info.last_update;
+    scan_range_migration(local_min, local_max, pmi, handle, pool_migration_watermark);
+  }
+
+  if (pmi->version >= projected_last_update) {
+    dout(10) << func_name << ": pmi is current" << dendl;
+    ceph_assert(pmi->version == projected_last_update);
+  } else if (pmi->version >= info.log_tail) {
+    if (recovery_state.get_pg_log().get_log().empty() && projected_log.empty()) {
+      /* Because we don't move log_tail on split, the log might be
+       * empty even if log_tail != last_update.  However, the only
+       * way to get here with an empty log is if log_tail is actually
+       * eversion_t(), because otherwise the entry which changed
+       * last_update since the last scan would have to be present.
+       */
+      ceph_assert(pmi->version == eversion_t());
+      return;
+    }
+
+    dout(10) << func_name << ": pmi is old, (" << pmi->version
+             << ") can be updated with log to projected_last_update "
+             << projected_last_update << dendl;
+
+    auto func = [&](const pg_log_entry_t &e) {
+      dout(10) << func_name << ": updating from version " << e.version << dendl;
+      if (e.soid < pmi->end) {
+        if (e.is_update()) {
+          dout(10) << func_name << ": " << e.soid << " updated to version "
+                   << e.version << dendl;
+          pmi->objects.erase(e.soid);
+          pmi->objects.insert(make_pair(e.soid, e.version));
+          if (e.soid < pmi->begin) {
+            pmi->begin = e.soid;
+          }
+          if (e.soid < last_pool_migration_started) {
+            ObjectContextRef obc = get_object_context(e.soid, false);
+            if (obc && obc->obs.exists) {
+              dout(10) << func_name << ": update to " << e.soid << " lower than watermarks ("
+                       << last_pool_migration_started << ","
+                       << pool_migration_watermark << "), updating watermarks" << dendl;
+              last_pool_migration_started = e.soid;
+              if (e.soid < pool_migration_watermark) {
+                pool_migration_watermark = e.soid;
+              }
+            }
+          }
+        } else if (e.is_delete()) {
+          dout(10) << func_name << ": " << e.soid << " removed" << dendl;
+          pmi->objects.erase(e.soid);
+        }
+      }
+    };
+
+    dout(10) << func_name << ": scanning pg log first" << dendl;
+    recovery_state.get_pg_log().get_log().scan_log_after(pmi->version, func);
+    if (is_primary()) {
+      dout(10) << func_name << ": scanning projected log" << dendl;
+      projected_log.scan_log_after(pmi->version, func);
+      pmi->version = projected_last_update;
+    } else {
+      pmi->version = info.last_update;
+    }
+  } else {
+    ceph_abort_msg("scan_range_migration should have raised pmi->version past log_tail");
+  }
+}
+
+void PrimaryLogPG::scan_range_primary(
+  int min, int max, PrimaryBackfillInterval *bi,
+  ThreadPool::TPHandle &handle,
+  const std::set<pg_shard_t> &backfill_targets)
 {
   ceph_assert(is_locked());
-  dout(10) << "scan_range from " << bi->begin << dendl;
+  dout(10) << "scan_range_primary from " << bi->begin <<
+              " backfill_targets " << backfill_targets << dendl;
   bi->clear_objects();
 
   vector<hobject_t> ls;
@@ -14261,19 +15865,23 @@ void PrimaryLogPG::scan_range(
 
   for (vector<hobject_t>::iterator p = ls.begin(); p != ls.end(); ++p) {
     handle.reset_tp_timeout();
-    ObjectContextRef obc;
-    if (is_primary())
-      obc = object_contexts.lookup(*p);
+
+    ceph_assert(is_primary());
+
+    eversion_t version;
+    std::map<shard_id_t,eversion_t> shard_versions;
+    ObjectContextRef obc = object_contexts.lookup(*p);
+
     if (obc) {
       if (!obc->obs.exists) {
-	/* If the object does not exist here, it must have been removed
-	 * between the collection_list_partial and here.  This can happen
-	 * for the first item in the range, which is usually last_backfill.
-	 */
-	continue;
+        /* If the object does not exist here, it must have been removed
+         * between the collection_list_partial and here.  This can happen
+         * for the first item in the range, which is usually last_backfill.
+         */
+        continue;
       }
-      bi->objects[*p] = obc->obs.oi.version;
-      dout(20) << "  " << *p << " " << obc->obs.oi.version << dendl;
+      version = obc->obs.oi.version;
+      shard_versions = obc->obs.oi.shard_versions;
     } else {
       bufferlist bl;
       int r = pgbackend->objects_get_attr(*p, OI_ATTR, &bl);
@@ -14282,16 +15890,126 @@ void PrimaryLogPG::scan_range(
        * for the first item in the range, which is usually last_backfill.
        */
       if (r == -ENOENT)
-	continue;
+        continue;
 
       ceph_assert(r >= 0);
       object_info_t oi(bl);
-      bi->objects[*p] = oi.version;
-      dout(20) << "  " << *p << " " << oi.version << dendl;
+      version = oi.version;
+      shard_versions = oi.shard_versions;
+    }
+    dout(20) << "  " << *p << " " << version << dendl;
+    if (shard_versions.empty()) {
+      bi->objects.insert(make_pair(*p, std::make_pair(shard_id_t::NO_SHARD,
+						      version)));
+    } else {
+      bool added_default = false;
+      for (auto & shard: backfill_targets) {
+        const shard_id_t rel_shard = pool.info.get_relative_shard(shard.shard);
+        if (shard_versions.contains(rel_shard)) {
+          auto shard_version = shard_versions.at(rel_shard);
+	  bi->objects.insert(make_pair(*p, std::make_pair(shard.shard,
+							  shard_version)));
+	} else if (!added_default) {
+	  bi->objects.insert(make_pair(*p, std::make_pair(shard_id_t::NO_SHARD,
+							  version)));
+	  added_default = true;
+	}
+      }
     }
   }
 }
 
+void PrimaryLogPG::scan_range_replica(
+  int min, int max, ReplicaBackfillInterval *bi,
+  ThreadPool::TPHandle &handle)
+{
+  ceph_assert(is_locked());
+  dout(10) << "scan_range_replica from " << bi->begin << dendl;
+  bi->clear_objects();
+
+  vector<hobject_t> ls;
+  ls.reserve(max);
+  int r = pgbackend->objects_list_partial(bi->begin, min, max, &ls, &bi->end);
+  ceph_assert(r >= 0);
+  dout(10) << " got " << ls.size() << " items, next " << bi->end << dendl;
+  dout(20) << ls << dendl;
+
+  for (vector<hobject_t>::iterator p = ls.begin(); p != ls.end(); ++p) {
+    handle.reset_tp_timeout();
+
+    ceph_assert(!is_primary());
+    bufferlist bl;
+    int r = pgbackend->objects_get_attr(*p, OI_ATTR, &bl);
+    /* If the object does not exist here, it must have been removed
+     * between the collection_list_partial and here.  This can happen
+     * for the first item in the range, which is usually last_backfill.
+     */
+    if (r == -ENOENT)
+      continue;
+
+    ceph_assert(r >= 0);
+    object_info_t oi(bl);
+    bi->objects[*p] = oi.version;
+    dout(20) << "  " << *p << " " << oi.version << dendl;
+  }
+}
+
+/**
+ * Scan the PG for pool migration candidate objects
+ *
+ * Tacks any new objects onto the end of the existing
+ * interval instead of clearing it like happens with backfill
+ */
+void PrimaryLogPG::scan_range_migration(
+  int min, int max, PoolMigrationInterval *pmi,
+  HBHandle *handle,
+  hobject_t start)
+{
+  ceph_assert(is_locked());
+  dout(10) << __func__ << ": scanning from " << start << " watermark is " << pool_migration_watermark << dendl;
+
+  vector<hobject_t> ls;
+  ls.reserve(max);
+  int r = pgbackend->objects_list_partial(start, min, max, &ls, &pmi->end);
+  ceph_assert(r >= 0);
+  dout(10) << __func__ << " got " << ls.size() << " items, next " << pmi->end << dendl;
+  dout(20) << ls << dendl;
+
+  for (vector<hobject_t>::iterator p = ls.begin(); p != ls.end(); ++p) {
+    if (handle) {
+      handle->reset_tp_timeout();
+    }
+
+    eversion_t version;
+    ObjectContextRef obc = object_contexts.lookup(*p);
+
+    if (obc) {
+      if (!obc->obs.exists) {
+        /* If the object does not exist here, it must have been removed
+         * between the objects_list_partial and here.
+         */
+        continue;
+      }
+      version = obc->obs.oi.version;
+    } else {
+      bufferlist bl;
+      int r = pgbackend->objects_get_attr(*p, OI_ATTR, &bl);
+      /* If the object does not exist here, it must have been removed
+       * between the objects_list_partial and here.
+       */
+      if (r == -ENOENT)
+        continue;
+
+      ceph_assert(r >= 0);
+      object_info_t oi(bl);
+      version = oi.version;
+    }
+
+    dout(20) << __func__ << ": " << *p << " " << version << dendl;
+    pmi->objects.insert(make_pair(*p, version));
+  }
+  dout(20) << __func__ << ": pmi->objects.size(): " << pmi->objects.size() << dendl;
+}
 
 /** check_local
  *
@@ -14336,7 +16054,1303 @@ void PrimaryLogPG::check_local()
   }
 }
 
+// ===========================
+// pool migration
+enum { COPY_HEAD, COPY_DELETE_NEXT, DELETE_HEAD };
 
+struct C_Migrate : public Context {
+  PrimaryLogPGRef pg;
+  hobject_t oid;
+  epoch_t last_peering_reset;
+  ceph_tid_t tid;
+  int action;
+  C_Migrate(PrimaryLogPG *p, hobject_t o, epoch_t lpr, int action)
+    : pg(p), oid(o), last_peering_reset(lpr),
+      tid(0), action(action)
+  {}
+  void finish(int r) override {
+    std::scoped_lock l{*pg};
+    if (r == -ECANCELED) {
+      if (!pg->pool_migrations_in_flight.count(oid)) {
+        // Objecter/OSD shutdown path
+        return;
+      }
+      ldpp_dout(pg, 10) << "C_Migrate::finish -ECANCELED for in-flight " << oid
+                        << ", draining as retryable" << dendl;
+      r = -EBUSY;
+    }
+    pg->pool_migration_head_copy_in_flight.erase(oid);
+    pg->pool_migration_copy_tids.erase(oid);
+    // An op from a previous interval is stale. Its own recovering entry was already
+    // removed by clear_recovery_state at the interval change, so any entry in recovering
+    // belongs to recovery, not migration. So skip removing any stale entry from recovering
+    // so that we don't drop the read lock, but still drain the pool migration accounting
+    // if we are quiescing.
+    const bool stale = (last_peering_reset != pg->get_last_peering_reset());
+    // If the PG was reset and no quiesce is active, discard this stale op.
+    if (stale &&
+        pg->pool_migration_quiesce_reason == PrimaryLogPG::PoolMigrationQuiesceReason::NONE) {
+      return;
+    }
+
+    // If quiescing, treat all completions as failures to drain the queue
+    if (pg->pool_migration_quiesce_reason != PrimaryLogPG::PoolMigrationQuiesceReason::NONE) {
+      ldpp_dout(pg, 10) << "C_Migrate::finish quiescing mode (reason="
+                        << (int)pg->pool_migration_quiesce_reason
+                        << "), treating as failure for " << oid << dendl;
+      r = -EIO;  // Treat as failure to trigger cleanup path
+    }
+
+    if (r < 0) {
+      pg->handle_pool_migration_copy_failure(oid, r, stale);
+      if (oid.is_snap()) {
+        // Abandon the migrating head object as well, unless its own copy is
+        // still outstanding: the head's C_Migrate then drops it.
+        auto head = oid.get_head();
+        if (!pg->pool_migration_head_copy_in_flight.count(head)) {
+          if (!stale) {
+            pg->pgbackend->cancel_recovery_op(head);
+            pg->release_recovering(head);
+          }
+          pg->pool_migrations_in_flight.erase(head);
+          // handle_pool_migration_copy_failure already checked for quiesce
+          // completion, but it ran before we removed the head here.  Check
+          // again now that the set may be empty.
+          if (pg->pool_migration_quiesce_reason !=
+              PrimaryLogPG::PoolMigrationQuiesceReason::NONE &&
+              pg->pool_migrations_in_flight.empty()) {
+            pg->handle_pool_migration_quiesce_complete();
+          }
+        }
+      }
+    } else if (action == COPY_DELETE_NEXT) {
+      // Object copied to target pool, now delete from source pool
+      pg->pool_migration_source_start_delete(oid);
+      if (oid.is_snap()) {
+        // Check if head is waiting to be deleted
+        auto head = oid.get_head();
+        ceph_assert(pg->pool_migration_clones_in_flight.count(head));
+        if (--pg->pool_migration_clones_in_flight[head] == 0) {
+          pg->pool_migration_source_start_delete_head(head);
+        } else {
+          ldpp_dout(pg, 20) << "C_Migrate::finish pool migration cannot delete " << head << " as clones still in flight" << dendl;
+        }
+      }
+    } else {
+      // Head object is copied before clones, don't delete it until
+      // all the clones have been copied too
+      pg->finish_recovery_op(oid);
+    }
+  }
+};
+
+struct C_PoolMigrationReservationCallback : public Context {
+  PrimaryLogPGRef pg;
+  epoch_t last_peering_reset;
+  ceph_tid_t tid;
+  uint64_t gen;
+
+  C_PoolMigrationReservationCallback(PrimaryLogPG *p, epoch_t lpr, uint64_t g)
+    : pg(p), last_peering_reset(lpr), tid(0), gen(g)
+  {}
+
+  void finish(int r) override {
+    ldpp_dout(pg, 20) << "C_PoolMigrationReservationCallback::finish r=" << r << dendl;
+    std::scoped_lock lock(*pg);
+    // Our own cancel (cancel_pool_migration_reservation_op) bumps the gen
+    // first, so a -ECANCELED that gets past this check came from the target
+    // PG suspending its migration, and is handled as a revoke below.
+    if (last_peering_reset != pg->get_last_peering_reset() ||
+        gen != pg->pool_migration_reservation_gen) {
+      ldpp_dout(pg, 10) << "C_PoolMigrationReservationCallback::finish stale, ignoring" << dendl;
+      return;
+    }
+
+    if (r != 0) {
+      ldpp_dout(pg, 1) << "C_PoolMigrationReservationCallback::finish() ERROR: reservation failed with r=" << r << dendl;
+
+      if (r == -EBUSY) {
+        // Target PG epoch is ahead of ours, try again after a short delay
+        pg->pool_migration_reservations_granted_source = false;
+        pg->pool_migration_reservation_tid = std::numeric_limits<ceph_tid_t>::max();
+        PrimaryLogPGRef pgref = pg;
+        uint64_t my_gen = gen;
+        std::lock_guard timer_lock(pg->osd->recovery_request_lock);
+        pg->osd->recovery_request_timer.add_event_after(
+          1.0,
+          pgref->bless_context(new LambdaContext([pgref, my_gen](int) {
+            if (my_gen != pgref->pool_migration_reservation_gen) {
+              return;
+            }
+            pgref->pool_migration_reservation_tid = 0;
+            pgref->queue_recovery();
+          })));
+        return;
+      } else if (r == -ENOSPC) {
+        pg->stop_pool_migration_toofull();
+      } else {
+        pg->stop_pool_migration_revoked();
+      }
+      pg->pool_migration_reservation_tid = 0;
+      return;
+    }
+
+    pg->pool_migration_reservation_tid = 0;
+    pg->pool_migration_reservations_granted_source = true;
+    pg->queue_recovery();
+  }
+};
+
+void PrimaryLogPG::pool_migration_source_start_delete_head(hobject_t oid)
+{
+  ceph_assert(pool_migration_clones_in_flight.count(oid) &&
+              pool_migration_clones_in_flight[oid] == 0);
+  ceph_assert(recovering.count(oid));
+
+  ObjectContextRef obc = get_object_context(oid, false);
+  ceph_assert(obc);
+
+  pool_migration_clones_in_flight.erase(oid);
+  start_recovery_op(oid);
+  pool_migration_source_start_delete(oid);
+}
+
+void PrimaryLogPG::pool_migration_source_start_delete(hobject_t oid)
+{
+  pool_migration_source_delete_pending_lock.insert(oid);
+
+  if (pool_migration_watermark == oid) {
+    while (pool_migration_source_delete_pending_lock.contains(pool_migration_watermark)) {
+      if (!pool_migration_source_delete(pool_migration_watermark)) {
+        break;
+      }
+    }
+  } else {
+    // Copy completed out of order - wait for earlier copy to complete.
+    // Check that the watermark object is being migrated
+    dout(20) << __func__ << " pool migration " << oid << " waiting for " << pool_migration_watermark << dendl;
+    ceph_assert(pool_migrations_in_flight.contains(pool_migration_watermark));
+  }
+
+}
+
+bool PrimaryLogPG::pool_migration_source_delete(hobject_t oid)
+{
+  ObjectContextRef obc = get_object_context(oid, false);
+  ceph_assert(obc);
+  if (double hold = cct->_conf.get_val<double>(
+        "osd_debug_pool_migration_hold_source_delete"); hold > 0) {
+    cct->_conf.set_val("osd_debug_pool_migration_hold_source_delete", "0");
+    auto reader = std::make_shared<ObcLockManager>();
+    if (reader->try_get_read_lock(oid, obc)) {
+      derr << __func__ << " injecting a read of " << oid << " for "
+           << hold << "s" << dendl;
+      PrimaryLogPGRef pg(this);
+      std::lock_guard l(osd->recovery_request_lock);
+      osd->recovery_request_timer.add_event_after(
+        hold,
+        new LambdaContext([pg, reader](int) {
+          std::scoped_lock locker{*pg};
+          pg->release_object_locks(*reader);
+        }));
+    }
+  }
+  OpContextUPtr ctx = simple_opc_create(obc);
+
+  if (!ctx->lock_manager.get_pool_migration_write(oid, obc, std::nullopt)) {
+    close_op_ctx(ctx.release());
+    // Lock acquisition failed - object is already in pending set
+    dout(20) << __func__ << " pool migration delayed on " << oid
+             << "; could not get lock, will retry" << dendl;
+    return false;
+  }
+  dout(20) << __func__ << " pool migration deleting " << oid << dendl;
+
+  // Lock acquired successfully - remove from pending set
+  pool_migration_source_delete_pending_lock.erase(oid);
+
+  uint64_t object_size = obc->obs.oi.size;
+  epoch_t last_peering_reset = get_last_peering_reset();
+  ctx->register_on_finish(
+            [this, oid, last_peering_reset, object_size]() {
+              dout(20) << __func__ << " pool migration finished migrating " << oid << dendl;
+              // Only process if PG hasn't been reset since we started this operation
+              if (last_peering_reset != get_last_peering_reset()) {
+                dout(20) << __func__ << " cb->lpr " << last_peering_reset <<
+                            " current lpr " << get_last_peering_reset() << dendl;
+                // The interval changed while this source delete was
+                // outstanding. recovering state is already torn down, so skip
+                // the normal on_global_recover path, but still drop the object
+                // from the in-flight set or a quiesce could never drain.
+                // Bookkeeping only: do NOT drive the quiesce state machine here
+                // - we run mid-teardown from apply_and_flush_repops(), before
+                // _on_activate_committed() has re-scanned the interval. The
+                // quiesce is completed later in the correct context, by
+                // _on_activate_committed() (if already drained) or C_Migrate::
+                // finish() (for copies still in flight).
+                if (pool_migrations_in_flight.erase(oid)) {
+                  dout(10) << __func__ << " removed post-reset source delete of "
+                           << oid << " from in-flight set" << dendl;
+                }
+                return;
+              }
+              auto i = recovering.find(oid);
+              ceph_assert(i != recovering.end());
+              object_stat_sum_t stat_diff;
+              stat_diff.num_objects_migrated = 1;
+              stat_diff.num_bytes_migrated = object_size;
+              new_pool_migration_interval_in_flight = false;
+              on_global_recover(oid, stat_diff, false);
+              pool_migration_source_delete_pending();
+            });
+  ctx->at_version = get_next_version();
+  ceph_assert(ctx->new_obs.exists);
+  int ret = _delete_oid(ctx.get(), true, false, true);
+  ceph_assert(ret == 0);
+  if (obc->obs.oi.is_omap()) {
+    ctx->delta_stats.num_objects_omap--;
+  }
+  finish_ctx(ctx.get(), pg_log_entry_t::DELETE);
+  simple_opc_submit(std::move(ctx));
+  return true;
+}
+
+void PrimaryLogPG::pool_migration_source_delete_pending()
+{
+  while (!pool_migration_source_delete_pending_lock.empty()) {
+    hobject_t oid = *pool_migration_source_delete_pending_lock.begin();
+    if (oid != pool_migration_watermark) {
+      // Wait for an earlier copy to complete
+      ceph_assert(pool_migrations_in_flight.contains(pool_migration_watermark));
+      break;
+    }
+    if (!pool_migration_source_delete(oid)) {
+      break;
+    }
+  }
+}
+
+void PrimaryLogPG::queue_pool_migration_source_deletes()
+{
+  // Not left to recovery: the object whose delete waited holds a recovery
+  // slot until the delete completes
+  schedule_recovery_work(
+    bless_unlocked_gencontext(
+      make_gen_lambda_context<ThreadPool::TPHandle&>(
+        [this](ThreadPool::TPHandle&) {
+          pool_migration_source_delete_pending();
+        }).release()),
+    1);
+}
+
+void PrimaryLogPG::pool_migration_target_delete(const pg_t &source_pg,
+                                                const hobject_t &watermark,
+                                                HBHandle *handle)
+{
+  dout(20) << __func__ << " deleting objects with watermark >= " << watermark << dendl;
+
+  hobject_t pg_end = info.pgid.pgid.get_hobj_end(pool.info.get_pg_num());
+  hobject_t current = watermark;
+  uint64_t deleted = 0;
+  bool done = false;
+
+  // Track all heads whose clones are not deleted (below watermark).
+  // A clone without a head triggers recovery asserts, so we must not delete
+  // any head that still has a clone. The head will be migrated again,
+  // this is fine.
+  std::set<hobject_t> skipped_clone_heads;
+
+  // Cancel any in-flight copy-from ops from the source PG making this
+  // reservation request that are for objects >= watermark.
+  // They must be stale ops from a previous interval. We can't rely on the source PG
+  // to drain these ops by quiescing because the source PG may have a
+  // new primary OSD. The source PG will re-send all objects from the watermark
+  // in the reservation request so cancelling here is safe.
+  {
+    std::vector<CopyOpRef> to_cancel;
+    for (auto& [dest, cop] : copy_ops) {
+      if (!(cop->flags & CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION)) {
+        continue;
+      }
+      // Don't cancel copies belonging to other source PGs.
+      if (get_source_pg_from_hash(dest) != source_pg) {
+        continue;
+      }
+      hobject_t dest_in_source_pool = dest;
+      dest_in_source_pool.pool = watermark.pool;
+      if (dest_in_source_pool < watermark) {
+        continue;
+      }
+      // Collect first: cancel_copy() erases from copy_ops.
+      to_cancel.push_back(cop);
+    }
+    if (!to_cancel.empty()) {
+      std::vector<ceph_tid_t> tids;
+      for (auto& cop : to_cancel) {
+        dout(10) << __func__ << " cancelling in-flight copy for "
+                 << cop->obc->obs.oi.soid << " (>= watermark " << watermark
+                 << ")" << dendl;
+        // Answer with a retryable error: the source only resends on an
+        // interval change of this PG, and could otherwise never quiesce.
+        cancel_copy(cop, false, &tids, -EBUSY);
+      }
+      osd->objecter->op_cancel(tids, -ECANCELED);
+    }
+  }
+
+  while (current < pg_end && !done) {
+    vector<hobject_t> objects;
+    hobject_t next;
+
+    if (handle) {
+      handle->reset_tp_timeout();
+    }
+
+    int r = pgbackend->objects_list_partial(
+      current,
+      cct->_conf->osd_backfill_scan_min,
+      cct->_conf->osd_backfill_scan_max,
+      &objects,
+      &next);
+
+    ceph_assert(r >= 0);
+
+    for (const auto& obj : objects) {
+      if (obj >= pg_end) {
+        dout(20) << __func__ << " reached PG end at " << obj << dendl;
+        done = true;
+        break;
+      }
+
+      // We don't want to delete objects that came from other source PGs
+      pg_t obj_source_pg = get_source_pg_from_hash(obj);
+      if (obj_source_pg != source_pg) {
+        dout(20) << __func__ << " skipping " << obj << " from source PG " << obj_source_pg << dendl;
+        continue;
+      }
+
+      // Objects already in the target pool now use the target pool number instead of source pool number.
+      // Create a version of the target object with the source pool number for comparison.
+      hobject_t obj_in_source_pool = obj;
+      obj_in_source_pool.pool = watermark.pool;
+
+      if (obj_in_source_pool < watermark) {
+        dout(20) << __func__ << " skipping " << obj << " (< watermark " << watermark << ")" << dendl;
+        if (obj.is_snap()) {
+          skipped_clone_heads.insert(obj.get_head());
+        }
+        continue;
+      }
+
+      if (obj.is_head() && skipped_clone_heads.contains(obj)) {
+        dout(20) << __func__ << " skipping head " << obj
+                 << " because its clone below watermark was retained" << dendl;
+        continue;
+      }
+
+      ObjectContextRef obc = get_object_context(obj, false);
+      if (!obc || !obc->obs.exists) {
+        continue;
+      }
+
+      OpContextUPtr ctx = simple_opc_create(obc);
+
+      ctx->at_version = get_next_version();
+      int ret = _delete_oid(ctx.get(), true, false, true);
+      ceph_assert(ret == 0);
+      if (obc->obs.oi.is_omap()) {
+        ctx->delta_stats.num_objects_omap--;
+      }
+      dout(20) << __func__ << " pool migration deleting " << obj << dendl;
+      finish_ctx(ctx.get(), pg_log_entry_t::DELETE);
+      simple_opc_submit(std::move(ctx));
+      deleted++;
+    }
+
+    if (next == current || next >= pg_end) {
+      break;
+    }
+    current = next;
+  }
+
+  dout(20) << __func__ << " deleted " << deleted << " stale objects" << dendl;
+}
+
+bool PrimaryLogPG::is_pool_migration_in_progress(const hobject_t& soid) const
+{
+  // [watermark, last started] only holds objects being copied while a copy
+  // is in flight; when the migration is stalled nothing needs to wait.
+  return !pool_migrations_in_flight.empty() &&
+         pool_migration_watermark <= soid &&
+         last_pool_migration_started.get_head() >= soid;
+}
+
+void PrimaryLogPG::kick_pool_migration_blocked_writes()
+{
+  for (auto it = pool_migration_blocked_writes.begin();
+       it != pool_migration_blocked_writes.end(); ) {
+    if (is_pool_migration_in_progress(*it)) {
+      ++it;
+      continue;
+    }
+    auto entry = waiting_for_degraded_object.find(*it);
+    if (entry != waiting_for_degraded_object.end()) {
+      dout(20) << __func__ << " kicking degraded waiters on " << *it << dendl;
+      requeue_ops(entry->second, OpWaitingList::DEGRADED_OBJECT);
+      waiting_for_degraded_object.erase(entry);
+    }
+    it = pool_migration_blocked_writes.erase(it);
+  }
+}
+
+void PrimaryLogPG::drop_pool_migration_heads_without_ops()
+{
+  // recover_pool_migration() does not run while quiescing, so only an
+  // outstanding clone copy's failure path would drop a head that is waiting
+  // for its clones.
+  for (auto it = pool_migration_clones_in_flight.begin();
+       it != pool_migration_clones_in_flight.end(); ) {
+    const hobject_t head = it->first;
+    bool clone_copy_outstanding = false;
+    for (const auto& [oid, tid] : pool_migration_copy_tids) {
+      if (oid.is_snap() && oid.get_head() == head) {
+        clone_copy_outstanding = true;
+        break;
+      }
+    }
+    if (clone_copy_outstanding ||
+        pool_migration_head_copy_in_flight.count(head) ||
+        !pool_migrations_in_flight.count(head)) {
+      ++it;
+      continue;
+    }
+    dout(10) << __func__ << " dropping " << head
+             << " with no outstanding op from in-flight set" << dendl;
+    pgbackend->cancel_recovery_op(head);
+    release_recovering(head);
+    pool_migrations_in_flight.erase(head);
+    it = pool_migration_clones_in_flight.erase(it);
+  }
+}
+
+void PrimaryLogPG::handle_pool_migration_quiesce_complete()
+{
+  dout(10) << __func__ << " all migrations drained, quiesce_reason="
+           << (int)pool_migration_quiesce_reason
+           << " error=" << pool_migration_quiesce_error_code << dendl;
+
+  PoolMigrationQuiesceReason reason = pool_migration_quiesce_reason;
+  int error_code = pool_migration_quiesce_error_code;
+
+  // Reset quiesce state
+  pool_migration_quiesce_reason = PoolMigrationQuiesceReason::NONE;
+  pool_migration_quiesce_error_code = 0;
+  pool_migration_clones_in_flight.clear();
+  pool_migration_head_copy_in_flight.clear();
+
+  switch (reason) {
+    case PoolMigrationQuiesceReason::NONE:
+      // Should not happen
+      dout(1) << __func__ << " Quiescing with reason NONE" << dendl;
+      break;
+    case PoolMigrationQuiesceReason::RETRY_NEEDED:
+      // Retryable error - request new reservation and resume
+      dout(10) << __func__ << " requesting new reservation for retry" << dendl;
+      if (pool_migration_target_pg) {
+        // Migration will resume when reservation is granted
+        pool_migration_reservations_granted_source = false;
+        pool_migration_request_target_reservation();
+      }
+      break;
+    case PoolMigrationQuiesceReason::FATAL_ERROR:
+      // Fatal error - stop migration
+      if (error_code == -ENOENT) {
+        dout(10) << __func__ << " signaling unfound" << dendl;
+        stop_pool_migration_unfound();
+      } else {
+        dout(10) << __func__ << " signaling error " << cpp_strerror(error_code) << dendl;
+        stop_pool_migration_error(error_code);
+      }
+      break;
+    case PoolMigrationQuiesceReason::SUSPEND_NEEDED:
+      // The drain erased the in-flight copies without advancing the watermark,
+      // so rewind last_pool_migration_started to the watermark.
+      // RETRY_NEEDED does this at the failure site and NEW_INTERVAL via
+      // _on_activate_committed(); SUSPEND is the only resuming path that must
+      // do it here.
+      last_pool_migration_started = pool_migration_watermark;
+      dout(10) << __func__ << " drain complete, completing suspension" << dendl;
+      on_pool_migration_source_suspended();
+      if (pool_migration_resume_pending) {
+        // the deferral that suspended us waited for this drain
+        pool_migration_resume_pending = false;
+        dout(10) << __func__ << " resuming in " << pool_migration_resume_delay
+                 << "s" << dendl;
+        schedule_event_after(
+          std::make_shared<PGPeeringEvent>(
+            get_osdmap_epoch(), get_osdmap_epoch(),
+            PeeringState::DoPoolMigration()),
+          pool_migration_resume_delay);
+      }
+      break;
+    case PoolMigrationQuiesceReason::NEW_INTERVAL:
+      // The in-flight ops from the previous interval have drained. The
+      // interval was already re-scanned in _on_activate_committed(), so just
+      // queue_recovery to request reservations and restart migration.
+      dout(10) << __func__ << " new interval drain complete, restarting migration" << dendl;
+      pool_migration_reservations_granted_source = false;
+      queue_recovery();
+      break;
+  }
+  kick_pool_migration_blocked_writes();
+}
+
+void PrimaryLogPG::release_recovering(const hobject_t &oid)
+{
+  auto i = recovering.find(oid);
+  if (i == recovering.end()) {
+    return;
+  }
+  if (i->second && i->second->rwstate.recovery_read_marker) {
+    list<OpRequestRef> requeue_list;
+    i->second->drop_recovery_read(&requeue_list);
+    requeue_ops(requeue_list, OpWaitingList::OBJECT_LOCK);
+  }
+  recovering.erase(i);
+}
+
+void PrimaryLogPG::handle_pool_migration_copy_failure(hobject_t oid, int r, bool stale)
+{
+  dout(10) << __func__ << " " << oid << " failed with " << r << dendl;
+
+  // If already quiescing, treat -EIO as retryable since it's expected
+  // when C_Migrate::finish converts completions to -EIO during quiesce
+  bool is_retryable = (r == -EBUSY || r == -ERANGE || r == -EOVERFLOW) ||
+    (r == -EIO && pool_migration_quiesce_reason != PoolMigrationQuiesceReason::NONE);
+  bool is_fatal = (r == -ENOENT || r == -EPERM) ||
+    (r == -EIO && pool_migration_quiesce_reason == PoolMigrationQuiesceReason::NONE);
+
+  if (!is_retryable && !is_fatal) {
+    // Unknown error - treat as fatal
+    dout(1) << __func__ << " unknown error " << cpp_strerror(r)
+            << ", treating as fatal" << dendl;
+    is_fatal = true;
+  }
+
+  // Enter quiesce mode for both retryable and fatal errors
+  if (pool_migration_quiesce_reason == PoolMigrationQuiesceReason::NONE) {
+    // First error - enter quiesce mode
+    pool_migration_quiesce_reason = is_retryable ?
+      PoolMigrationQuiesceReason::RETRY_NEEDED :
+      PoolMigrationQuiesceReason::FATAL_ERROR;
+    pool_migration_quiesce_error_code = r;
+
+    if (is_retryable) {
+      dout(10) << __func__ << " entering quiesce mode for retry (error "
+               << cpp_strerror(r) << "), draining "
+               << pool_migrations_in_flight.size() << " in-flight migrations and "
+               << pool_migration_source_delete_pending_lock.size() << " pending deletes" << dendl;
+    } else {
+      // Fatal error - ENOENT means the object was not found on the target (unfound)
+      if (r == -ENOENT) {
+        dout(10) << __func__ << " copy_from failed with ENOENT (unfound), entering quiesce mode" << dendl;
+      } else {
+        dout(1) << __func__ << " copy_from failed with fatal error " << cpp_strerror(r)
+                << ", entering quiesce mode" << dendl;
+      }
+      dout(10) << __func__ << " draining " << pool_migrations_in_flight.size()
+               << " in-flight migrations and "
+               << pool_migration_source_delete_pending_lock.size() << " pending deletes" << dendl;
+    }
+
+    // Flush all pending delete operations waiting for locks
+    // These are blocked waiting for earlier migrations and need cleanup
+    while (!pool_migration_source_delete_pending_lock.empty()) {
+      hobject_t pending_oid = *pool_migration_source_delete_pending_lock.begin();
+      pool_migration_source_delete_pending_lock.erase(pool_migration_source_delete_pending_lock.begin());
+
+      // Clean up recovering state for pending deletes
+      ceph_assert(recovering.count(pending_oid));
+      pgbackend->cancel_recovery_op(pending_oid);
+      release_recovering(pending_oid);
+      finish_recovery_op(pending_oid);
+      // Abandon this deferred source-delete. Its copy already completed (so no
+      // C_Migrate will ever drain it) and the delete now never runs, so it would
+      // sit in pool_migrations_in_flight forever and hang the quiesce. Drop it here.
+      // recover_pool_migration re-copies it from the watermark after the retry.
+      pool_migrations_in_flight.erase(pending_oid);
+      dout(20) << __func__ << " flushed pending delete for " << pending_oid << dendl;
+    }
+  } else {
+    // Already quiescing - this is expected as in-flight operations drain.
+    // Check if we need to upgrade from retry to fatal error. NEW_INTERVAL and
+    // SUSPEND_NEEDED are deliberately NOT upgraded here: while either is active,
+    // C_Migrate::finish rewrites every completion to -EIO before calling this,
+    // so is_fatal is never true for those reasons.
+    if (pool_migration_quiesce_reason == PoolMigrationQuiesceReason::RETRY_NEEDED && is_fatal) {
+      dout(10) << __func__ << " upgrading quiesce reason from RETRY_NEEDED to FATAL_ERROR "
+               << "due to fatal error " << cpp_strerror(r) << dendl;
+      pool_migration_quiesce_reason = PoolMigrationQuiesceReason::FATAL_ERROR;
+      // Don't overwrite pool_migration_quiesce_error_code - keep the first error
+    } else {
+      dout(20) << __func__ << " already quiescing (reason=" << (int)pool_migration_quiesce_reason
+               << "), continuing drain" << dendl;
+    }
+  }
+
+  // Remove the failed object from in-flight tracking
+  pool_migrations_in_flight.erase(oid);
+  drop_pool_migration_heads_without_ops();
+
+  // For retryable errors, reset last_pool_migration_started so recover_pool_migration
+  // will retry this object after quiesce completes and reservation is granted
+  if (pool_migration_quiesce_reason == PoolMigrationQuiesceReason::RETRY_NEEDED) {
+    last_pool_migration_started = pool_migration_watermark;
+    dout(20) << __func__ << " reset last_pool_migration_started to "
+             << pool_migration_watermark << " for retry of " << oid
+             << " after quiesce" << dendl;
+  }
+
+  // Check if all in-flight migrations have drained
+  if (pool_migrations_in_flight.empty()) {
+    handle_pool_migration_quiesce_complete();
+  } else {
+    dout(10) << __func__ << " waiting for " << pool_migrations_in_flight.size()
+             << " in-flight migrations to complete" << dendl;
+  }
+
+  if (!stale && recovering.count(oid)) {
+    pgbackend->cancel_recovery_op(oid);
+    release_recovering(oid);
+    finish_recovery_op(oid);
+  }
+
+  // last_pool_migration_started may have been rewound
+  kick_pool_migration_blocked_writes();
+}
+
+/**
+ * Work out how many target PGs are still to be migrated from
+ * a hash position within this PG.
+ *
+ * Does not have knowledge of other source PGs which may also be
+ * migrating simultaneously, these will be included in the returned count.
+ */
+uint16_t PrimaryLogPG::count_remaining_target_pgs(const hobject_t &hobj)
+{
+  std::optional<int64_t> migration_target_pool = get_pgpool().info.migration_target;
+  ceph_assert(migration_target_pool.has_value());
+
+  const pg_pool_t *spi = get_osdmap()->get_pg_pool((int) get_pgid().pool());
+  const pg_pool_t *tpi = get_osdmap()->get_pg_pool((int) migration_target_pool.value());
+  const uint32_t position_hash = hobj.get_hash();
+  vector<pg_t> still_to_migrate;
+
+  for (unsigned pgid = 0;
+                pgid < std::max(spi->get_pg_num(), tpi->get_pg_num());
+                pgid++) {
+    // the lowest hash that maps to this pgid
+    uint32_t lowest_hash = pgid;
+    unsigned source_pgid = spi->raw_hash_to_pg(lowest_hash);
+    unsigned target_pgid = tpi->raw_hash_to_pg(lowest_hash);
+    pg_t source_pg{source_pgid, (uint64_t) get_pgid().pool()};
+    pg_t target_pg{target_pgid, (uint64_t) migration_target_pool.value()};
+
+    if (source_pg == get_pgid().pgid &&
+       (tpi->raw_hash_to_pg(position_hash) == target_pgid ||
+       reverse_bits(position_hash) <= reverse_bits(lowest_hash))) {
+      // Watermark hash position is in the current or a higher target PG - include
+      still_to_migrate.push_back(target_pg);
+    }
+  }
+
+  // May have duplicate entries if source pg_num > target pg_num
+  std::sort(still_to_migrate.begin(), still_to_migrate.end());
+  auto last = std::unique(still_to_migrate.begin(), still_to_migrate.end());
+  still_to_migrate.erase(last, still_to_migrate.end());
+
+  dout(20) << __func__ << " hobj hash: " << std::hex << reverse_bits(position_hash)
+           << ". source pg: " << spi->raw_hash_to_pg(position_hash)
+           << ". target pg: " << tpi->raw_hash_to_pg(position_hash)
+           << ". still_to_migrate: " << still_to_migrate << dendl;
+
+  return still_to_migrate.size();
+}
+
+/**
+ * Get the pg_t for the migration source PG from a hash position
+ */
+pg_t PrimaryLogPG::get_source_pg_from_hash(const hobject_t &hobj)
+{
+  std::optional<int64_t> migration_source_pool = get_pgpool().info.migration_src;
+  ceph_assert(migration_source_pool.has_value());
+  const pg_pool_t *spi = get_osdmap()->get_pg_pool((int) migration_source_pool.value());
+  return { spi->raw_hash_to_pg(hobj.get_hash()), (uint64_t) migration_source_pool.value() };
+}
+
+/**
+ * Get the pg_t for the migration target PG from a hash position
+ */
+pg_t PrimaryLogPG::get_target_pg_from_hash(const hobject_t &hobj)
+{
+  std::optional<int64_t> migration_target_pool = get_pgpool().info.migration_target;
+  ceph_assert(migration_target_pool.has_value());
+  const pg_pool_t *tpi = get_osdmap()->get_pg_pool((int) migration_target_pool.value());
+  return { tpi->raw_hash_to_pg(hobj.get_hash()), (uint64_t) migration_target_pool.value() };
+}
+
+/**
+ * recover_pool_migration
+ *
+ * Schedule work for pool migration
+ */
+uint64_t PrimaryLogPG::recover_pool_migration(
+  uint64_t max,
+  ThreadPool::TPHandle &handle, bool *work_started)
+{
+  dout(10) << __func__ << " (" << max << ")"
+           << " last_pool_migration_started " << last_pool_migration_started
+           << (new_pool_migration_interval ? " new_pool_migration_interval":"")
+           << (pool_migration_quiesce_reason != PoolMigrationQuiesceReason::NONE ?
+               " quiescing":"")
+           << dendl;
+
+  // If quiescing, don't start any new migration work
+  // Allow pending lock retries to continue so they can be cleaned up
+  if (pool_migration_quiesce_reason != PoolMigrationQuiesceReason::NONE) {
+    dout(10) << __func__ << " quiescing (reason=" << (int)pool_migration_quiesce_reason
+             << "), skipping new migration work" << dendl;
+    *work_started = true;
+    return 0;
+  }
+
+  unsigned ops = 0;
+
+  // First, retry any pending lock acquisitions for source deletes
+  // This ensures we complete in-progress migrations before starting new ones
+  while (!pool_migration_source_delete_pending_lock.empty() && ops < max) {
+    hobject_t oid = *pool_migration_source_delete_pending_lock.begin();
+    if (oid != pool_migration_watermark) {
+      // Wait for an earlier copy to complete
+      ceph_assert(pool_migrations_in_flight.contains(pool_migration_watermark));
+      break;
+    }
+    dout(20) << __func__ << " retrying source delete lock acquisition for " << oid << dendl;
+
+    // Try to delete - returns true if lock acquired, false otherwise
+    // Object remains in list and will be removed by pool_migration_source_delete if successful
+    if (!pool_migration_source_delete(oid)) {
+      dout(20) << __func__ << " lock retry failed for " << oid << ", will try again later" << dendl;
+      break;  // Don't process more retries this iteration
+    }
+
+    ops++;
+    *work_started = true;
+  }
+
+  while (ops < max) {
+    if (last_pool_migration_started.is_max()) {
+      // Started all objects
+      if (!pool_migrations_in_flight.empty()) {
+        // but still waiting for in flight migrations
+        *work_started = true;
+        return ops;
+      }
+
+      if (!pool_migration_watermark.is_max()) {
+        // Started but haven't finished all objects
+        // and nothing in flight, so ops have failed! Need to retry
+        dout(20) << __func__ << " resetting last_pool_migration_started from "
+                 << last_pool_migration_started << " to " << pool_migration_watermark
+                 << " to retry failed objects" << dendl;
+        last_pool_migration_started = pool_migration_watermark;
+        kick_pool_migration_blocked_writes();
+        return ops;
+      }
+
+      // All objects have migrated. The source PG must now be empty
+      hobject_t pg_end = info.pgid.pgid.get_hobj_end(pool.info.get_pg_num());
+      vector<hobject_t> remaining;
+      int r = pgbackend->objects_list_range(hobject_t(), pg_end, &remaining);
+      ceph_assert(r >= 0);
+      if (!remaining.empty()) {
+        // Every OSD that becomes primary would hit this again, so aborting
+        // would take the PG down for good. Stop the migration with an error
+        // instead and leave the PG serving I/O.
+        derr << __func__ << " pg " << info.pgid
+             << " pool migration complete but PG is not empty."
+             << " remaining=" << remaining
+             << dendl;
+        osd->clog->error() << "pg " << info.pgid
+                           << " pool migration finished but "
+                           << remaining.size()
+                           << " object(s) remain in the source PG";
+        stop_pool_migration_error(-ENOTEMPTY);
+        return ops;
+      }
+
+      if (pool_migration_target_pg.has_value()) {
+        pool_migration_release_target_reservation();
+      }
+      return ops;
+    }
+
+    // Start next pool migration
+    *work_started = true;
+
+    // Process log updates and ensure our interval is populated
+    update_range(&pool_migration_info, &handle);
+    hobject_t soid = last_pool_migration_started;
+
+    if (soid == pool_migration_info.end) {
+      dout(20) << __func__ << " end of cache reached, waiting for pool_migration_watermark to catch up" << dendl;
+      return ops;
+    }
+    ceph_assert(!soid.is_min());
+    ceph_assert(!soid.is_max());
+
+    int action;
+    hobject_t snap_head;
+    if (soid.is_snap()) {
+      snap_head = soid.get_head();
+      if (pool_migrations_in_flight.count(snap_head)) {
+        // Head has been copied, so migrate the clone
+        action = COPY_DELETE_NEXT;
+      } else {
+        // Head hasn't been copied yet, do that first
+        action = COPY_HEAD;
+      }
+    } else {
+      if (pool_migrations_in_flight.count(soid.get_head())) {
+        // Head has been copied, clones have been copied+deleted, now delete the head
+        action = DELETE_HEAD;
+      } else {
+        // Head without clones, migrate the head
+        action = COPY_DELETE_NEXT;
+      }
+    }
+
+    if (action == COPY_HEAD) {
+      // Migrate head object first
+      soid = soid.get_head();
+    }
+
+    ObjectContextRef obc = get_object_context(soid, false);
+    ceph_assert(obc);
+
+    if (!obc->obs.exists) {
+      // Object was deleted after last_pool_migration_started was previously incremented
+      dout(20) << __func__ << " skip (dne) " << obc->obs.oi.soid << dendl;
+      last_pool_migration_started = next_pool_migration(last_pool_migration_started);
+      continue;
+    }
+
+    if (action == DELETE_HEAD) {
+      // Delete head object
+      last_pool_migration_started = next_pool_migration(last_pool_migration_started);
+      ceph_assert(pool_migration_clones_in_flight.count(soid));
+      if (--pool_migration_clones_in_flight[soid] == 0) {
+        pool_migration_source_start_delete_head(soid);
+      } else {
+        dout(20) << __func__ << " waiting for clones to complete copy before deleting head " << dendl;
+      }
+      continue;
+    }
+
+    pg_t current_target_pg = get_target_pg_from_hash(soid);
+    dout(20) << __func__ << " current_target_pg: " << current_target_pg << dendl;
+
+    // Check if we need to switch target PGs
+    if (pool_migration_reservations_granted_source &&
+        pool_migration_target_pg.has_value() &&
+        *pool_migration_target_pg != current_target_pg) {
+      if (!pool_migrations_in_flight.empty()) {
+        dout(20) << __func__ << " waiting for migrations in flight to complete before releasing reservation" << dendl;
+        return ops;
+      }
+      dout(20) << __func__ << " switching from target " << *pool_migration_target_pg
+               << " to " << current_target_pg << dendl;
+      pool_migration_release_target_reservation();
+      return ops;
+    }
+
+    if (!pool_migration_reservations_granted_source) {
+      if (pool_migration_reservation_tid != 0) {
+        dout(20) << __func__ << " waiting for reservation for target " << current_target_pg << dendl;
+        return ops;
+      }
+      dout(20) << __func__ << " requesting reservation for target " << current_target_pg << dendl;
+      pool_migration_target_pg = current_target_pg;
+      pool_migration_request_target_reservation();
+      return ops;
+    }
+
+    // Writes to the migration watermark object are blocked at the start of each
+    // new interval. This ensures that any in flight migrations that got disrupted
+    // in the previous epoch can be cleaned up on the target. In particular a
+    // previous interrupted attempt at copying the object to the target pool
+    // followed by a new interval and the object being deleted in the source pool
+    // must not leave the object in the target pool.
+    if (new_pool_migration_interval) {
+      new_pool_migration_interval = false;
+      new_pool_migration_interval_in_flight = true;
+    }
+
+    if (!snap_head.is_min()) {
+      pool_migration_clones_in_flight[snap_head]++;
+    }
+
+    ops++;
+    start_recovery_op(soid);
+    ceph_assert(!recovering.count(soid));
+    recovering.insert(make_pair(soid, obc));
+    pool_migrations_in_flight.insert(soid);
+    if (action == COPY_HEAD) {
+      // Track this head's outstanding copy op in case we need to quiesce
+      pool_migration_head_copy_in_flight.insert(soid);
+    }
+    migration_copy_from_check(soid);
+    int flags = CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION;
+    flags |= CEPH_OSD_COPY_FROM_FLAG_MAP_SNAP_CLONE;
+    flags |= CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION_HAS_RES;
+    if (soid.is_head() && obc->ssc->snapset.seq != 0) {
+      dout(20) << __func__ << " " << soid << " has clones" << dendl;
+      flags |= CEPH_OSD_COPY_FROM_FLAG2_POOL_MIGRATION_HAS_CLONES;
+    }
+    if (action != COPY_HEAD) {
+      last_pool_migration_started = next_pool_migration(last_pool_migration_started);
+    }
+    ObjectOperation o;
+    object_locator_t oloc(soid);
+    o.copy_from(soid.oid.name,
+                soid.snap,
+                oloc,
+                obc->obs.oi.user_version,
+                flags,
+                0);
+    object_locator_t base_oloc(soid);
+    base_oloc.pool = *pool.info.migration_target;
+    C_Migrate *fin = new C_Migrate(this,
+                                   soid,
+                                   get_last_peering_reset(),
+                                   action);
+    // Use prepare_mutate_op because we need to set the snap id so snap
+    // objects get copied correctly
+    Objecter::Op *objecter_op = osd->objecter->prepare_mutate_op(
+      soid.oid, base_oloc, o, SnapContext(),
+      ceph::real_clock::from_ceph_timespec(obc->obs.oi.mtime),
+      CEPH_OSD_FLAG_MAP_SNAP_CLONE,
+      new C_OnFinisher(fin,
+           osd->get_objecter_finisher(get_pg_shard())));
+    objecter_op->snapid = soid.snap;
+    osd->objecter->op_submit(objecter_op, &fin->tid);
+    // Track the objecter tid so on_shutdown can cancel this copy op and release
+    // the C_Migrate PGRef
+    pool_migration_copy_tids[soid] = fin->tid;
+
+    dout(20) << "pool migration copying " << soid << dendl;
+  }
+
+  return ops;
+}
+
+void PrimaryLogPG::start_target_pool_migration(int64_t num_bytes, int64_t num_objects)
+{
+  // num_bytes is the source's logical size. try_reserve_recovery_space()
+  // converts it to a per-shard size for erasure coded pools, on this OSD
+  // and on each OSD asked to reserve, so it must not be converted here.
+  queue_peering_event(
+    PGPeeringEventRef(
+      std::make_shared<PGPeeringEvent>(
+        get_osdmap_epoch(),
+        get_osdmap_epoch(),
+        StartTargetPoolMigration(
+          num_bytes,
+          num_objects))));
+}
+
+void PrimaryLogPG::stop_target_pool_migration()
+{
+  queue_peering_event(
+    PGPeeringEventRef(
+      std::make_shared<PGPeeringEvent>(
+        get_osdmap_epoch(),
+        get_osdmap_epoch(),
+        PeeringState::StopTargetPoolMigration())));
+}
+
+void PrimaryLogPG::stop_pool_migration_unfound()
+{
+  // Always signal: this is only reached from the FATAL_ERROR quiesce completion,
+  // i.e. a genuine fatal copy failure. A racing DeferPoolMigration may already
+  // have left MigratingSource (clearing PG_STATE_MIGRATING); the Active-level
+  // reaction records the terminal state (visible in pg status and to
+  // mark_unfound_lost) rather than dropping it. Note a pending DoPoolMigration
+  // retry may re-enter MigratingSource and clear it again.
+  queue_peering_event(
+    PGPeeringEventRef(
+      std::make_shared<PGPeeringEvent>(
+        get_osdmap_epoch(),
+        get_osdmap_epoch(),
+        PeeringState::PoolMigrationStoppedUnfound())));
+}
+
+void PrimaryLogPG::stop_pool_migration_toofull()
+{
+  if (!recovery_state.is_migrating()) {
+    dout(10) << __func__ << " no longer migrating, not signaling toofull" << dendl;
+    return;
+  }
+  queue_peering_event(
+    PGPeeringEventRef(
+      std::make_shared<PGPeeringEvent>(
+        get_osdmap_epoch(),
+        get_osdmap_epoch(),
+        PeeringState::PoolMigrationStoppedTooFull())));
+}
+
+void PrimaryLogPG::stop_pool_migration_revoked()
+{
+  if (!recovery_state.is_migrating()) {
+    dout(10) << __func__ << " no longer migrating, not signaling revoked" << dendl;
+    return;
+  }
+  queue_peering_event(
+    PGPeeringEventRef(
+      std::make_shared<PGPeeringEvent>(
+        get_osdmap_epoch(),
+        get_osdmap_epoch(),
+        PeeringState::PoolMigrationStoppedRevoked())));
+}
+
+void PrimaryLogPG::stop_pool_migration_error(int error_code)
+{
+  // Always signal: this is only reached when the migration cannot continue,
+  // from the FATAL_ERROR quiesce completion (a genuine fatal copy failure) or
+  // from recover_pool_migration() finding objects left in the source PG after
+  // every object has migrated. A racing DeferPoolMigration may already have
+  // left MigratingSource (clearing PG_STATE_MIGRATING); the Active-level
+  // reaction records the terminal state (visible in pg status) rather than
+  // dropping it. Note a pending DoPoolMigration retry may re-enter
+  // MigratingSource and clear it again.
+  queue_peering_event(
+    PGPeeringEventRef(
+      std::make_shared<PGPeeringEvent>(
+        get_osdmap_epoch(),
+        get_osdmap_epoch(),
+        PeeringState::PoolMigrationStoppedError(error_code))));
+}
+
+bool PrimaryLogPG::pool_migration_resume_after_drain(float delay)
+{
+  if (pool_migration_quiesce_reason != PoolMigrationQuiesceReason::SUSPEND_NEEDED) {
+    return false;
+  }
+  dout(10) << __func__ << " " << pool_migrations_in_flight.size()
+           << " copies in flight, resuming " << delay << "s after they drain" << dendl;
+  pool_migration_resume_pending = true;
+  pool_migration_resume_delay = delay;
+  return true;
+}
+
+void PrimaryLogPG::on_pool_migration_source_suspended()
+{
+  dout(10) << __func__ << " in_flight=" << pool_migrations_in_flight.size()
+           << " pending_deletes=" << pool_migration_source_delete_pending_lock.size()
+           << dendl;
+
+  // Pending-delete objects have no outstanding op to drain them: the copy already
+  // completed (no C_Migrate) and the delete was never submitted. Flush them here.
+  // Balance the recovery op AND drop them from pool_migrations_in_flight, or they
+  // would sit there forever and the SUSPEND quiesce drain below could never complete
+  while (!pool_migration_source_delete_pending_lock.empty()) {
+    hobject_t pending_oid = *pool_migration_source_delete_pending_lock.begin();
+    pool_migration_source_delete_pending_lock.erase(pool_migration_source_delete_pending_lock.begin());
+    ceph_assert(recovering.count(pending_oid));
+    pgbackend->cancel_recovery_op(pending_oid);
+    release_recovering(pending_oid);
+    finish_recovery_op(pending_oid);
+    pool_migrations_in_flight.erase(pending_oid);
+    dout(20) << __func__ << " flushed pending delete for " << pending_oid << dendl;
+  }
+
+  drop_pool_migration_heads_without_ops();
+
+  // Flush may have abandoned copies without advancing the watermark, so rewind
+  last_pool_migration_started = pool_migration_watermark;
+  kick_pool_migration_blocked_writes();
+
+  if (!pool_migrations_in_flight.empty()) {
+    // If there are still in-flight migrations, let the quiesce process handle it.
+    // Once that completes, it will return here to finish suspending.
+    dout(10) << __func__ << " waiting for " << pool_migrations_in_flight.size()
+             << " in-flight migrations to drain" << dendl;
+    pool_migration_quiesce_reason = PoolMigrationQuiesceReason::SUSPEND_NEEDED;
+    return;
+  }
+
+  PG::on_pool_migration_source_suspended();
+}
+
+void PrimaryLogPG::on_pool_migration_target_reserved(HBHandle *handle) {
+  dout(20) << __func__ << dendl;
+
+  // The reservation is held from here on whether or not anyone is waiting
+  // for the reply. Without the flag a later RELEASE would be ignored and a
+  // later RESERVE would wait for a grant that has already happened.
+  pool_migration_reservations_granted_target = true;
+
+  if (pending_pool_migration_reservation_ops.empty()) {
+    // e.g. re-reserved after recovery, having already answered the source
+    dout(10) << __func__ << " no pending reservation op, nothing to reply to" << dendl;
+    return;
+  }
+
+  OpRequestRef& retry_op = pending_pool_migration_reservation_ops.front();
+  const MOSDOp *m = static_cast<const MOSDOp*>(retry_op->get_req());
+  hobject_t start_obj;
+  for (const auto& osd_op : m->ops) {
+    if (osd_op.op.op == CEPH_OSD_OP_PG_POOL_MIGRATION_RESERVE) {
+      auto bp = osd_op.indata.cbegin();
+      decode(start_obj, bp);
+      break;
+    }
+  }
+  pg_t source_pg = get_source_pg_from_hash(start_obj);
+  pool_migration_target_delete(source_pg, start_obj, handle);
+
+  int result = 0;
+  for (auto& op : pending_pool_migration_reservation_ops) {
+    MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
+    MOSDOpReply *reply = new MOSDOpReply(m, result, get_osdmap_epoch(),
+                                       CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, false);
+    reply->claim_op_out_data(m->ops);
+    osd->send_message_osd_client(reply, m->get_connection());
+  }
+  pending_pool_migration_reservation_ops.clear();
+}
+
+void PrimaryLogPG::on_pool_migration_target_suspended(bool toofull)
+{
+  dout(20) << __func__ << " toofull=" << toofull << dendl;
+
+  pool_migration_reservations_granted_target = false;
+
+  if (!pending_pool_migration_reservation_ops.empty()) {
+    int result = toofull ? -ENOSPC : -ECANCELED;
+    for (auto& op : pending_pool_migration_reservation_ops) {
+      MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
+      MOSDOpReply *reply = new MOSDOpReply(m, result, get_osdmap_epoch(),
+                                       CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, false);
+      reply->claim_op_out_data(m->ops);
+      osd->send_message_osd_client(reply, m->get_connection());
+    }
+    pending_pool_migration_reservation_ops.clear();
+  }
+}
+
+void PrimaryLogPG::pool_migration_request_target_reservation() {
+  dout(20) << __func__ << dendl;
+
+  if (!pool.info.is_migration_src()) {
+    ceph_abort_msg("Target PGs should not be sending pool migration reservation requests!");
+  }
+
+  if (!pool_migration_target_pg.has_value()) {
+    pool_migration_target_pg = get_target_pg_from_hash(pool_migration_watermark);
+  }
+
+  uint16_t total_target_pgs = count_remaining_target_pgs(pool_migration_watermark);
+  if (total_target_pgs == 0) {
+    dout(20) << __func__ << " no remaining target PGs, migration complete" << dendl;
+    return;
+  }
+  int64_t num_objects = std::ceil(info.stats.stats.sum.num_objects / (double)total_target_pgs);
+  int64_t num_bytes = std::ceil(info.stats.stats.sum.num_bytes / (double)total_target_pgs);
+  epoch_t epoch = get_osdmap_epoch();
+
+  object_locator_t target_oloc(*pool.info.migration_target, pool_migration_target_pg->ps());
+
+  ObjectOperation op;
+  op.pg_pool_migration_reserve(
+    pool_migration_watermark,
+    num_bytes,
+    num_objects,
+    epoch);
+
+  C_PoolMigrationReservationCallback *fin = new C_PoolMigrationReservationCallback(
+    this, get_last_peering_reset(), pool_migration_reservation_gen);
+  SnapContext snapc;
+  Objecter::Op *objecter_op = osd->objecter->prepare_mutate_op(
+    object_t(fmt::format("pool_migration_reserve_{:x}", pool_migration_target_pg->ps())),
+    target_oloc,
+    op,
+    snapc,
+    ceph::real_clock::zero(),
+    0,
+    new C_OnFinisher(fin,
+      osd->get_objecter_finisher(get_pg_shard())));
+  ceph_tid_t tid;
+  osd->objecter->op_submit(objecter_op, &tid);
+  fin->tid = tid;
+
+  pool_migration_reservation_tid = tid;
+
+  dout(20) << __func__ << " sending reservation request to pg " << pool_migration_target_pg
+           << " watermark=" << pool_migration_watermark
+           << " bytes=" << num_bytes
+           << " objects=" << num_objects
+           << " epoch=" << epoch
+           << " tid=" << tid << dendl;
+}
+
+void PrimaryLogPG::cancel_pool_migration_reservation_op()
+{
+  // Invalidate any outstanding reservation request so its async callback
+  // and EBUSY retry timer cannot fire and clobber the tid of a subsequent
+  // reservation.
+  ++pool_migration_reservation_gen;
+  if (pool_migration_reservation_tid != 0) {
+    if (pool_migration_reservation_tid != std::numeric_limits<ceph_tid_t>::max()) {
+      osd->objecter->op_cancel(pool_migration_reservation_tid, -ECANCELED);
+    }
+    pool_migration_reservation_tid = 0;
+  }
+}
+
+void PrimaryLogPG::pool_migration_release_target_reservation()
+{
+  // Cancel any in-flight (requested but not-yet-granted) target reservation.
+  // This is to try to avoid stale callbacks firing when we think we've exited migration state.
+  // Must run before the early return below.
+  cancel_pool_migration_reservation_op();
+
+  if (!pool_migration_reservations_granted_source || !pool_migration_target_pg.has_value()) {
+    return;  // nothing granted to release
+  }
+  dout(20) << __func__ << " Sending release to target PG "
+           << *pool_migration_target_pg << dendl;
+
+  object_locator_t target_oloc(*pool.info.migration_target,
+                                pool_migration_target_pg->ps());
+
+  ObjectOperation op;
+  op.pg_pool_migration_release();
+
+  SnapContext snapc;
+  osd->objecter->mutate(
+    object_t(fmt::format("pool_migration_release_{:x}", pool_migration_target_pg->ps())),
+    target_oloc,
+    op,
+    snapc,
+    ceph::real_clock::zero(),
+    0,
+    nullptr);
+
+  pool_migration_reservations_granted_source = false;
+  pool_migration_target_pg.reset();
+  queue_recovery();
+}
 
 // ===========================
 // hit sets
@@ -15074,12 +18088,11 @@ bool PrimaryLogPG::agent_maybe_evict(ObjectContextRef& obc, bool after_flush)
 	     << ", evict_effort " << agent_state->evict_effort
 	     << dendl;
     dout(30) << "agent_state:\n";
-    Formatter *f = Formatter::create("");
+    auto f = Formatter::create_unique("");
     f->open_object_section("agent_state");
-    agent_state->dump(f);
+    agent_state->dump(f.get());
     f->close_section();
     f->flush(*_dout);
-    delete f;
     *_dout << dendl;
 
     if (1000000 - temp_upper >= agent_state->evict_effort)
@@ -15338,13 +18351,14 @@ bool PrimaryLogPG::agent_choose_mode(bool restart, OpRequestRef op)
 	    << dendl;
     if (agent_state->evict_mode == TierAgentState::EVICT_MODE_FULL &&
 	is_active()) {
-      if (op)
-	requeue_op(op);
-      requeue_ops(waiting_for_flush);
-      requeue_ops(waiting_for_active);
-      requeue_ops(waiting_for_readable);
-      requeue_ops(waiting_for_scrub);
-      requeue_ops(waiting_for_cache_not_full);
+      if (op) {
+        requeue_op(op, OpWaitingList::IN_PROGRESS);
+      }
+      requeue_ops(waiting_for_flush, OpWaitingList::FLUSH);
+      requeue_ops(waiting_for_active, OpWaitingList::ACTIVE);
+      requeue_ops(waiting_for_readable, OpWaitingList::READABLE);
+      requeue_ops(waiting_for_scrub, OpWaitingList::SCRUB);
+      requeue_ops(waiting_for_cache_not_full, OpWaitingList::CACHE_NOT_FULL);
       objects_blocked_on_cache_full.clear();
       requeued = true;
     }
@@ -15481,9 +18495,16 @@ bool PrimaryLogPG::_range_available_for_scrub(const hobject_t& begin,
 int PrimaryLogPG::rep_repair_primary_object(const hobject_t& soid, OpContext *ctx)
 {
   OpRequestRef op = ctx->op;
-  // Only supports replicated pools
-  ceph_assert(!pool.info.is_erasure());
-  ceph_assert(is_primary());
+
+  if (!is_primary() || pool.info.is_erasure()) {
+    // Must be a balanced/localized read that has failed on a replica, or
+    // an EC direct read. Neither can run recovery, so the request needs to be
+    // failed with EAGAIN to the client which will then retry the
+    // request to the primary
+    dout(10) << __func__ << " not primary or EC direct, failing op with EAGAIN" << dendl;
+    osd->reply_op_error(op, -EAGAIN);
+    return -EAGAIN;
+  }
 
   dout(10) << __func__ << " " << soid
 	   << " peers osd.{" << get_acting_recovery_backfill() << "}" << dendl;
@@ -15542,7 +18563,11 @@ bool PrimaryLogPG::SnapTrimmer::permit_trim() {
   return
     pg->is_clean() &&
     !pg->is_scrub_queued_or_active() &&
-    !pg->snap_trimq.empty();
+    !pg->snap_trimq.empty() &&
+    !pg->state_test(PG_STATE_MIGRATION_WAIT) &&
+    !pg->state_test(PG_STATE_MIGRATION_TOOFULL) &&
+    (!pg->pool.info.is_migration_src() ||
+     pg->pool.info.has_pg_migrated(pg->info.pgid.pgid));
 }
 
 /*---SnapTrimmer states---*/
@@ -15573,8 +18598,16 @@ boost::statechart::result PrimaryLogPG::NotTrimming::react(const KickTrim&)
     return discard_event();
   }
   if (!pg->is_clean() ||
-      pg->snap_trimq.empty()) {
-    ldout(pg->cct, 10) << "NotTrimming not clean or nothing to trim" << dendl;
+      pg->snap_trimq.empty() ||
+      pg->state_test(PG_STATE_MIGRATION_WAIT) ||
+      pg->state_test(PG_STATE_MIGRATION_TOOFULL) ||
+      (pg->pool.info.is_migration_src() &&
+       !pg->pool.info.has_pg_migrated(pg->info.pgid.pgid))) {
+    ldout(pg->cct, 10) << "NotTrimming not permitted to trim" << dendl;
+    return discard_event();
+  }
+  if (pg->get_osdmap()->test_flag(CEPH_OSDMAP_NOSNAPTRIM)) {
+    ldout(pg->cct, 10) << "NotTrimming as the nosnaptrim flag is set" << dendl;
     return discard_event();
   }
   if (pg->is_scrub_queued_or_active()) {
@@ -15609,8 +18642,10 @@ PrimaryLogPG::AwaitAsyncWork::AwaitAsyncWork(my_context ctx)
     NamedState(nullptr, "Trimming/AwaitAsyncWork")
 {
   auto *pg = context< SnapTrimmer >().pg;
+  // Determine cost in terms of the average object size
+  uint64_t cost_per_object = pg->get_average_object_size();
   context< SnapTrimmer >().log_enter(state_name);
-  context< SnapTrimmer >().pg->osd->queue_for_snap_trim(pg);
+  context< SnapTrimmer >().pg->osd->queue_for_snap_trim(pg, cost_per_object);
   pg->state_set(PG_STATE_SNAPTRIM);
   pg->state_clear(PG_STATE_SNAPTRIM_ERROR);
   pg->publish_stats_to_osd();
@@ -15632,29 +18667,23 @@ boost::statechart::result PrimaryLogPG::AwaitAsyncWork::react(const DoSnapWork&)
 
   ldout(pg->cct, 10) << "AwaitAsyncWork: trimming snap " << snap_to_trim << dendl;
 
-  vector<hobject_t> to_trim;
   unsigned max = pg->cct->_conf->osd_pg_max_concurrent_snap_trims;
   // we need to look for at least 1 snaptrim, otherwise we'll misinterpret
   // the ENOENT below and erase snap_to_trim.
   ceph_assert(max > 0);
-  to_trim.reserve(max);
-  int r = pg->snap_mapper.get_next_objects_to_trim(
-    snap_to_trim,
-    max,
-    &to_trim);
-  if (r != 0 && r != -ENOENT) {
-    lderr(pg->cct) << "get_next_objects_to_trim returned "
-		   << cpp_strerror(r) << dendl;
-    ceph_abort_msg("get_next_objects_to_trim returned an invalid code");
-  } else if (r == -ENOENT) {
+
+  auto to_trim =
+      pg->snap_mapper.get_next_objects_to_trim(snap_to_trim, max);
+  if (!to_trim.has_value()) {
     // Done!
-    ldout(pg->cct, 10) << "got ENOENT" << dendl;
+    ldout(pg->cct, 10) << "no more entries to trim" << dendl;
 
     pg->snap_trimq.erase(snap_to_trim);
 
-    if (pg->snap_trimq_repeat.count(snap_to_trim)) {
+    if (auto it = pg->snap_trimq_repeat.find(snap_to_trim);
+        it != pg->snap_trimq_repeat.end()) {
       ldout(pg->cct, 10) << " removing from snap_trimq_repeat" << dendl;
-      pg->snap_trimq_repeat.erase(snap_to_trim);
+      pg->snap_trimq_repeat.erase(it);
     } else {
       ldout(pg->cct, 10) << "adding snap " << snap_to_trim
 			 << " to purged_snaps"
@@ -15679,9 +18708,8 @@ boost::statechart::result PrimaryLogPG::AwaitAsyncWork::react(const DoSnapWork&)
     pg->set_snaptrim_duration();
     return transit< NotTrimming >();
   }
-  ceph_assert(!to_trim.empty());
 
-  for (auto &&object: to_trim) {
+  for (auto &&object: *to_trim) {
     // Get next
     ldout(pg->cct, 10) << "AwaitAsyncWork react trimming " << object << dendl;
     OpContextUPtr ctx;
@@ -15702,9 +18730,8 @@ boost::statechart::result PrimaryLogPG::AwaitAsyncWork::react(const DoSnapWork&)
 	ldout(pg->cct, 10) << "waiting for it to clear"
 			   << dendl;
 	return transit< WaitRWLock >();
-      } else {
-        return transit< NotTrimming >();
       }
+      return transit< NotTrimming >();
     }
 
     in_flight.insert(object);
@@ -15764,7 +18791,11 @@ int PrimaryLogPG::getattr_maybe_cache(
 	*val = i->second;
       return 0;
     } else {
-      return -ENODATA;
+      if (obc->obs.exists) {
+        return -ENODATA;
+      } else {
+        return -ENOENT;
+      }
     }
   }
   return pgbackend->objects_get_attr(obc->obs.oi.soid, key, val);
@@ -15791,6 +18822,38 @@ int PrimaryLogPG::getattrs_maybe_cache(
   return r;
 }
 
+int PrimaryLogPG::get_internal_versions(const hobject_t& soid,
+                                        std::map<shard_id_t, eversion_t>* out) {
+  ObjectContextRef obc = get_object_context(soid, false);
+
+  if (!obc || !obc->obs.exists) {
+    return -ENOENT;
+  }
+
+  if (is_primary() && pool.info.is_erasure()) {
+    *out = get_shard_versions(obc->obs.oi, pool.info);
+  } else {
+    (*out)[pg_whoami.shard] = obc->obs.oi.version;
+  }
+  return 0;
+}
+
+int PrimaryLogPG::get_internal_versions_v2(const hobject_t& soid,
+                                           std::map<shard_id_t, eversion_t>* out) {
+  ObjectContextRef obc = get_object_context(soid, false);
+
+  if (!obc || !obc->obs.exists) {
+    return -ENOENT;
+  }
+
+  if (pool.info.is_erasure()) {
+    *out = get_shard_versions(obc->obs.oi, pool.info);
+  } else {
+    (*out)[shard_id_t::NO_SHARD] = obc->obs.oi.version;
+  }
+  return 0;
+}
+
 bool PrimaryLogPG::check_failsafe_full() {
     return osd->check_failsafe_full(get_dpp());
 }
@@ -15798,6 +18861,11 @@ bool PrimaryLogPG::check_failsafe_full() {
 bool PrimaryLogPG::maybe_preempt_replica_scrub(const hobject_t& oid)
 {
   return m_scrubber->write_blocked_by_scrub(oid);
+}
+
+struct ECListener *PrimaryLogPG::get_eclistener()
+{
+  return this;
 }
 
 void intrusive_ptr_add_ref(PrimaryLogPG *pg) { pg->get("intptr"); }

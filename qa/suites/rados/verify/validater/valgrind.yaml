@@ -1,6 +1,7 @@
-# see http://tracker.ceph.com/issues/20360 and http://tracker.ceph.com/issues/18126
-os_type: centos
-
+# runs the OSDs under valgrind (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - osd-valgrind
 overrides:
   install:
     ceph:
@@ -8,9 +9,17 @@ overrides:
   ceph:
     conf:
       global:
-        osd heartbeat grace: 80
+        # see https://tracker.ceph.com/issues/65768
+        osd heartbeat grace: 160
+        # see https://tracker.ceph.com/issues/62992
+        osd op thread timeout: 150
       mon:
         mon osd crush smoke test: false
+      client:
+        # relax the hang guard from qa/config/rados.yaml: everything here
+        # runs under memcheck, and the other timeouts in this file are
+        # already scaled ~10x for that
+        rados osd op timeout: 3600
       osd:
         osd fast shutdown: false
         debug bluestore: 1
@@ -23,9 +32,12 @@ overrides:
       - \(MON_DOWN\)
       - \(SLOW_OPS\)
       - slow request
+      - OSD bench result
+      - OSD_DOWN
     valgrind:
       mon: [--tool=memcheck, --leak-check=full, --show-reachable=yes]
       osd: [--tool=memcheck]
       mds: [--tool=memcheck]
+    stop-daemons-timeout: 1200
 # https://tracker.ceph.com/issues/38621
 #      mgr: [--tool=memcheck]

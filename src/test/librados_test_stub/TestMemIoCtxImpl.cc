@@ -1,11 +1,13 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "test/librados_test_stub/TestMemIoCtxImpl.h"
 #include "test/librados_test_stub/TestMemRadosClient.h"
 #include "common/Clock.h"
+#include "include/container_ios.h"
 #include "include/err.h"
 #include <functional>
+#include <shared_mutex> // for std::shared_lock
 #include <boost/algorithm/string/predicate.hpp>
 #include <errno.h>
 #include <include/compat.h>
@@ -252,13 +254,12 @@ int TestMemIoCtxImpl::omap_get_vals2(const std::string& oid,
     return -EBLOCKLISTED;
   }
 
-  TestMemCluster::SharedFile file;
-  {
-    std::shared_lock l{m_pool->file_lock};
-    file = get_file(oid, false, CEPH_NOSNAP, {});
-    if (file == NULL) {
-      return -ENOENT;
-    }
+  // file_omaps is shared by every object in the pool, so it needs the pool's
+  // file_lock as well as the object's own lock.
+  std::shared_lock pool_l{m_pool->file_lock};
+  TestMemCluster::SharedFile file = get_file(oid, false, CEPH_NOSNAP, {});
+  if (file == NULL) {
+    return -ENOENT;
   }
 
   out_vals->clear();
@@ -309,13 +310,13 @@ int TestMemIoCtxImpl::omap_rm_keys(const std::string& oid,
     return -EBLOCKLISTED;
   }
 
-  TestMemCluster::SharedFile file;
-  {
-    std::unique_lock l{m_pool->file_lock};
-    file = get_file(oid, true, CEPH_NOSNAP, get_snap_context());
-    if (file == NULL) {
-      return -ENOENT;
-    }
+  // file_omaps is shared by every object in the pool: inserting into it
+  // under only the object's lock races with other objects' omap writes.
+  std::unique_lock pool_l{m_pool->file_lock};
+  TestMemCluster::SharedFile file = get_file(oid, true, CEPH_NOSNAP,
+                                             get_snap_context());
+  if (file == NULL) {
+    return -ENOENT;
   }
 
   std::unique_lock l{file->lock};
@@ -334,13 +335,13 @@ int TestMemIoCtxImpl::omap_set(const std::string& oid,
     return -EBLOCKLISTED;
   }
 
-  TestMemCluster::SharedFile file;
-  {
-    std::unique_lock l{m_pool->file_lock};
-    file = get_file(oid, true, CEPH_NOSNAP, get_snap_context());
-    if (file == NULL) {
-      return -ENOENT;
-    }
+  // file_omaps is shared by every object in the pool: inserting into it
+  // under only the object's lock races with other objects' omap writes.
+  std::unique_lock pool_l{m_pool->file_lock};
+  TestMemCluster::SharedFile file = get_file(oid, true, CEPH_NOSNAP,
+                                             get_snap_context());
+  if (file == NULL) {
+    return -ENOENT;
   }
 
   std::unique_lock l{file->lock};
@@ -479,7 +480,7 @@ int TestMemIoCtxImpl::selfmanaged_snap_rollback(const std::string& oid,
   for (TestMemCluster::FileSnapshots::reverse_iterator it = snaps.rbegin();
       it != snaps.rend(); ++it) {
     TestMemCluster::SharedFile file = *it;
-    if (file->snap_id < get_snap_read()) {
+    if (file->snap_id < snapid) {
       if (versions == 0) {
         // already at the snapshot version
         return 0;

@@ -5,6 +5,7 @@
    :maxdepth: 3
    :hidden:
 
+   man/7/ceph-news
    man/8/ceph-authtool
    man/8/ceph-clsinfo
    man/8/ceph-conf
@@ -48,3 +49,5 @@
    man/8/ceph-immutable-object-cache
    man/8/ceph-diff-sorted
    man/8/rgw-policy-check
+   man/8/rgw-policy-test
+   man/8/rgw-restore-bucket-index

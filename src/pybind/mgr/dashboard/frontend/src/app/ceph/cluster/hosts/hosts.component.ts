@@ -1,48 +1,52 @@
 import { Component, Input, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
 import { Router } from '@angular/router';
 
-import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 import _ from 'lodash';
-import { Observable, Subscription } from 'rxjs';
-import { map, mergeMap } from 'rxjs/operators';
+import { Subscription } from 'rxjs';
+import { mergeMap } from 'rxjs/operators';
 
-import { HostService } from '~/app/shared/api/host.service';
+import { HostService, HostModalRef, HostFactsCapacitySource } from '~/app/shared/api/host.service';
+import { HostActionService } from '~/app/shared/services/host-action.service';
 import { OrchestratorService } from '~/app/shared/api/orchestrator.service';
+import { Host } from '~/app/shared/models/host.interface';
 import { ListWithDetails } from '~/app/shared/classes/list-with-details.class';
-import { ConfirmationModalComponent } from '~/app/shared/components/confirmation-modal/confirmation-modal.component';
-import { CriticalConfirmationModalComponent } from '~/app/shared/components/critical-confirmation-modal/critical-confirmation-modal.component';
-import { FormModalComponent } from '~/app/shared/components/form-modal/form-modal.component';
-import { SelectMessages } from '~/app/shared/components/select/select-messages.model';
-import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
+import { ActionLabels, ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
 import { TableComponent } from '~/app/shared/datatable/table/table.component';
 import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
 import { Icons } from '~/app/shared/enum/icons.enum';
-import { NotificationType } from '~/app/shared/enum/notification-type.enum';
 import { CdTableAction } from '~/app/shared/models/cd-table-action';
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
 import { CdTableFetchDataContext } from '~/app/shared/models/cd-table-fetch-data-context';
 import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
-import { Daemon } from '~/app/shared/models/daemon.interface';
-import { FinishedTask } from '~/app/shared/models/finished-task';
 import { OrchestratorFeature } from '~/app/shared/models/orchestrator.enum';
 import { OrchestratorStatus } from '~/app/shared/models/orchestrator.interface';
 import { Permissions } from '~/app/shared/models/permissions';
-import { DimlessBinaryPipe } from '~/app/shared/pipes/dimless-binary.pipe';
 import { EmptyPipe } from '~/app/shared/pipes/empty.pipe';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
-import { ModalService } from '~/app/shared/services/modal.service';
-import { NotificationService } from '~/app/shared/services/notification.service';
-import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
+import { CdTableServerSideService } from '~/app/shared/services/cd-table-server-side.service';
 import { URLBuilderService } from '~/app/shared/services/url-builder.service';
 import { HostFormComponent } from './host-form/host-form.component';
+import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
 
 const BASE_URL = 'hosts';
+
+// Props of columns that display host hardware facts. Used in transformHostsData to mark them unavailable
+const HOST_FACT_PROPS = new Set([
+  'cpu_count',
+  'cpu_cores',
+  'memory_total_bytes',
+  'raw_capacity',
+  'hdd_count',
+  'flash_count',
+  'nic_count'
+]);
 
 @Component({
   selector: 'cd-hosts',
   templateUrl: './hosts.component.html',
   styleUrls: ['./hosts.component.scss'],
-  providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }]
+  providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  standalone: false
 })
 export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit {
   private sub = new Subscription();
@@ -51,12 +55,18 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
   table: TableComponent;
   @ViewChild('servicesTpl', { static: true })
   public servicesTpl: TemplateRef<any>;
+  @ViewChild('hostMetricTmpl', { static: true })
+  public hostMetricTmpl: TemplateRef<any>;
+  @ViewChild('hostDimlessTmpl', { static: true })
+  public hostDimlessTmpl: TemplateRef<any>;
   @ViewChild('maintenanceConfirmTpl', { static: true })
   maintenanceConfirmTpl: TemplateRef<any>;
   @ViewChild('orchTmpl', { static: true })
   orchTmpl: TemplateRef<any>;
   @ViewChild('flashTmpl', { static: true })
   flashTmpl: TemplateRef<any>;
+  @ViewChild('hostNameTpl', { static: true })
+  hostNameTpl: TemplateRef<any>;
 
   @Input()
   hiddenColumns: string[] = [];
@@ -73,52 +83,77 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
   @Input()
   showGeneralActionsOnly = false;
 
+  @Input()
+  showExpandClusterBtn = true;
+
+  @Input()
+  showInlineActions = true;
+
   permissions: Permissions;
   columns: Array<CdTableColumn> = [];
   hosts: Array<object> = [];
   isLoadingHosts = false;
   cdParams = { fromLink: '/hosts' };
   tableActions: CdTableAction[];
+  expandClusterActions: CdTableAction[];
   selection = new CdTableSelection();
-  modalRef: NgbModalRef;
+  modalRef?: HostModalRef;
   isExecuting = false;
-  errorMessage: string;
+  errorMessage: string[];
   enableMaintenanceBtn: boolean;
-  enableDrainBtn: boolean;
-  bsModalRef: NgbModalRef;
+  draining: boolean = false;
+  bsModalRef?: HostModalRef;
 
   icons = Icons;
+  private tableContext: CdTableFetchDataContext = null;
+  count = 5;
+  viewUrl = '/hosts';
 
   messages = {
     nonOrchHost: $localize`The feature is disabled because the selected host is not managed by Orchestrator.`
   };
 
   orchStatus: OrchestratorStatus;
-  actionOrchFeatures = {
-    add: [OrchestratorFeature.HOST_ADD],
-    edit: [OrchestratorFeature.HOST_LABEL_ADD, OrchestratorFeature.HOST_LABEL_REMOVE],
-    remove: [OrchestratorFeature.HOST_REMOVE],
-    maintenance: [
+  actionOrchFeatures: Record<string, OrchestratorFeature[]> = {
+    [ActionLabels.ADD]: [OrchestratorFeature.HOST_ADD],
+    [ActionLabels.EDIT]: [
+      OrchestratorFeature.HOST_LABEL_ADD,
+      OrchestratorFeature.HOST_LABEL_REMOVE
+    ],
+    [ActionLabels.REMOVE]: [OrchestratorFeature.HOST_REMOVE],
+    [ActionLabels.MAINTENANCE]: [
       OrchestratorFeature.HOST_MAINTENANCE_ENTER,
       OrchestratorFeature.HOST_MAINTENANCE_EXIT
     ],
-    drain: [OrchestratorFeature.HOST_DRAIN]
+    [ActionLabels.DRAIN]: [OrchestratorFeature.HOST_DRAIN]
   };
 
   constructor(
     private authStorageService: AuthStorageService,
-    private dimlessBinary: DimlessBinaryPipe,
     private emptyPipe: EmptyPipe,
     private hostService: HostService,
+    private hostActionService: HostActionService,
     private actionLabels: ActionLabelsI18n,
-    private modalService: ModalService,
-    private taskWrapper: TaskWrapperService,
     private router: Router,
-    private notificationService: NotificationService,
-    private orchService: OrchestratorService
+    private orchService: OrchestratorService,
+    private cdsModalService: ModalCdsService
   ) {
     super();
     this.permissions = this.authStorageService.getPermissions();
+  }
+
+  ngOnInit() {
+    this.expandClusterActions = [
+      {
+        name: this.actionLabels.ADD_STORAGE,
+        permission: 'create',
+        buttonKind: 'secondary',
+        icon: Icons.expand,
+        routerLink: '/add-storage',
+        disable: (selection: CdTableSelection) => this.getDisable('add', selection),
+        visible: () => this.showExpandClusterBtn
+      }
+    ];
     this.tableActions = [
       {
         name: this.actionLabels.ADD,
@@ -127,42 +162,38 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
         click: () =>
           this.router.url.includes('/hosts')
             ? this.router.navigate([BASE_URL, { outlets: { modal: [URLVerbs.ADD] } }])
-            : (this.bsModalRef = this.modalService.show(HostFormComponent, {
+            : (this.bsModalRef = this.cdsModalService.show(HostFormComponent, {
                 hideMaintenance: this.hideMaintenance
               })),
-        disable: (selection: CdTableSelection) => this.getDisable('add', selection)
+        disable: (selection: CdTableSelection) => this.getDisable(ActionLabels.ADD, selection)
       },
       {
         name: this.actionLabels.EDIT,
         permission: 'update',
         icon: Icons.edit,
         click: () => this.editAction(),
-        disable: (selection: CdTableSelection) => this.getDisable('edit', selection)
+        disable: (selection: CdTableSelection) => this.getDisable(ActionLabels.EDIT, selection)
       },
       {
         name: this.actionLabels.START_DRAIN,
         permission: 'update',
         icon: Icons.exit,
         click: () => this.hostDrain(),
-        disable: (selection: CdTableSelection) =>
-          this.getDisable('drain', selection) || !this.enableDrainBtn,
-        visible: () => !this.showGeneralActionsOnly && this.enableDrainBtn
+        visible: () => !this.showGeneralActionsOnly && !this.draining
       },
       {
         name: this.actionLabels.STOP_DRAIN,
         permission: 'update',
         icon: Icons.exit,
         click: () => this.hostDrain(true),
-        disable: (selection: CdTableSelection) =>
-          this.getDisable('drain', selection) || this.enableDrainBtn,
-        visible: () => !this.showGeneralActionsOnly && !this.enableDrainBtn
+        visible: () => !this.showGeneralActionsOnly && this.draining
       },
       {
         name: this.actionLabels.REMOVE,
         permission: 'delete',
         icon: Icons.destroy,
         click: () => this.deleteAction(),
-        disable: (selection: CdTableSelection) => this.getDisable('remove', selection)
+        disable: (selection: CdTableSelection) => this.getDisable(ActionLabels.REMOVE, selection)
       },
       {
         name: this.actionLabels.ENTER_MAINTENANCE,
@@ -170,7 +201,7 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
         icon: Icons.enter,
         click: () => this.hostMaintenance(),
         disable: (selection: CdTableSelection) =>
-          this.getDisable('maintenance', selection) ||
+          this.getDisable(ActionLabels.MAINTENANCE, selection) ||
           this.isExecuting ||
           this.enableMaintenanceBtn,
         visible: () => !this.showGeneralActionsOnly && !this.enableMaintenanceBtn
@@ -181,44 +212,44 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
         icon: Icons.exit,
         click: () => this.hostMaintenance(),
         disable: (selection: CdTableSelection) =>
-          this.getDisable('maintenance', selection) ||
+          this.getDisable(ActionLabels.MAINTENANCE, selection) ||
           this.isExecuting ||
           !this.enableMaintenanceBtn,
         visible: () => !this.showGeneralActionsOnly && this.enableMaintenanceBtn
       }
     ];
-  }
-
-  ngOnInit() {
     this.columns = [
       {
         name: $localize`Hostname`,
         prop: 'hostname',
-        flexGrow: 1
+        flexGrow: 1,
+        cellTemplate: this.hostNameTpl
       },
       {
-        name: $localize`Service Instances`,
+        name: $localize`Service instances`,
         prop: 'service_instances',
         flexGrow: 1.5,
+        isHidden: true,
         cellTemplate: this.servicesTpl
       },
       {
         name: $localize`Labels`,
         prop: 'labels',
         flexGrow: 1,
-        cellTransformation: CellTemplate.badge,
+        cellTransformation: CellTemplate.tag,
         customTemplateConfig: {
-          class: 'badge-dark'
+          class: 'tag-dark'
         }
       },
       {
         name: $localize`Status`,
         prop: 'status',
         flexGrow: 0.8,
-        cellTransformation: CellTemplate.badge,
+        cellTransformation: CellTemplate.tag,
         customTemplateConfig: {
           map: {
-            maintenance: { class: 'badge-warning' }
+            maintenance: { class: 'tag-warning' },
+            available: { class: 'tag-success' }
           }
         }
       },
@@ -230,39 +261,44 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
       {
         name: $localize`CPUs`,
         prop: 'cpu_count',
+        cellTemplate: this.hostMetricTmpl,
         flexGrow: 0.3
       },
       {
         name: $localize`Cores`,
         prop: 'cpu_cores',
+        cellTemplate: this.hostMetricTmpl,
         flexGrow: 0.3
       },
       {
-        name: $localize`Total Memory`,
+        name: $localize`Total memory`,
         prop: 'memory_total_bytes',
-        pipe: this.dimlessBinary,
+        cellTemplate: this.hostDimlessTmpl,
         flexGrow: 0.4
       },
       {
-        name: $localize`Raw Capacity`,
+        name: $localize`Raw capacity`,
         prop: 'raw_capacity',
-        pipe: this.dimlessBinary,
+        cellTemplate: this.hostDimlessTmpl,
         flexGrow: 0.5
       },
       {
         name: $localize`HDDs`,
         prop: 'hdd_count',
+        cellTemplate: this.hostMetricTmpl,
         flexGrow: 0.3
       },
       {
         name: $localize`Flash`,
         prop: 'flash_count',
         headerTemplate: this.flashTmpl,
+        cellTemplate: this.hostMetricTmpl,
         flexGrow: 0.3
       },
       {
         name: $localize`NICs`,
         prop: 'nic_count',
+        cellTemplate: this.hostMetricTmpl,
         flexGrow: 0.3
       }
     ];
@@ -272,6 +308,13 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
     });
   }
 
+  onColumnVisibilityChange(column: CdTableColumn) {
+    // Service instances are only fetched while their column is visible.
+    if (column.prop === 'service_instances') {
+      this.table.refreshBtn();
+    }
+  }
+
   ngOnDestroy() {
     this.sub.unsubscribe();
   }
@@ -279,177 +322,64 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
   updateSelection(selection: CdTableSelection) {
     this.selection = selection;
     this.enableMaintenanceBtn = false;
-    this.enableDrainBtn = false;
     if (this.selection.hasSelection) {
       if (this.selection.first().status === 'maintenance') {
         this.enableMaintenanceBtn = true;
       }
 
-      if (!this.selection.first().labels.includes('_no_schedule')) {
-        this.enableDrainBtn = true;
-      }
+      this.selection.first().labels.includes('_no_schedule')
+        ? (this.draining = true)
+        : (this.draining = false);
     }
   }
 
   editAction() {
-    this.hostService.getLabels().subscribe((resp: string[]) => {
-      const host = this.selection.first();
-      const labels = new Set(resp.concat(this.hostService.predefinedLabels));
-      const allLabels = Array.from(labels).map((label) => {
-        return { enabled: true, name: label };
-      });
-      this.modalService.show(FormModalComponent, {
-        titleText: $localize`Edit Host: ${host.hostname}`,
-        fields: [
-          {
-            type: 'select-badges',
-            name: 'labels',
-            value: host['labels'],
-            label: $localize`Labels`,
-            typeConfig: {
-              customBadges: true,
-              options: allLabels,
-              messages: new SelectMessages({
-                empty: $localize`There are no labels.`,
-                filter: $localize`Filter or add labels`,
-                add: $localize`Add label`
-              })
-            }
-          }
-        ],
-        submitButtonText: $localize`Edit Host`,
-        onSubmit: (values: any) => {
-          this.hostService.update(host['hostname'], true, values.labels).subscribe(() => {
-            this.notificationService.show(
-              NotificationType.success,
-              $localize`Updated Host "${host.hostname}"`
-            );
-            // Reload the data table content.
-            this.table.refreshBtn();
-          });
-        }
-      });
+    const host = this.selection.first() as Host;
+    this.hostActionService.openEditModal(host, (labels: string[]) => {
+      const selectedHost = this.selection.first();
+      if (selectedHost && selectedHost['hostname'] === host.hostname) {
+        host.labels = labels;
+        Object.assign(selectedHost, host);
+      }
+      // Reload the data table content.
+      this.table.refreshBtn();
     });
   }
 
   hostMaintenance() {
-    this.isExecuting = true;
-    const host = this.selection.first();
-    if (host['status'] !== 'maintenance') {
-      this.hostService.update(host['hostname'], false, [], true).subscribe(
-        () => {
-          this.isExecuting = false;
-          this.notificationService.show(
-            NotificationType.success,
-            $localize`"${host.hostname}" moved to maintenance`
-          );
-          this.table.refreshBtn();
-        },
-        (error) => {
-          this.isExecuting = false;
-          this.errorMessage = error.error['detail'].split(/\n/);
-          error.preventDefault();
-          if (
-            error.error['detail'].includes('WARNING') &&
-            !error.error['detail'].includes('It is NOT safe to stop') &&
-            !error.error['detail'].includes('ALERT') &&
-            !error.error['detail'].includes('unsafe to stop')
-          ) {
-            const modalVariables = {
-              titleText: $localize`Warning`,
-              buttonText: $localize`Continue`,
-              warning: true,
-              bodyTpl: this.maintenanceConfirmTpl,
-              showSubmit: true,
-              onSubmit: () => {
-                this.hostService.update(host['hostname'], false, [], true, true).subscribe(
-                  () => {
-                    this.modalRef.close();
-                  },
-                  () => this.modalRef.close()
-                );
-              }
-            };
-            this.modalRef = this.modalService.show(ConfirmationModalComponent, modalVariables);
-          } else {
-            this.notificationService.show(
-              NotificationType.error,
-              $localize`"${host.hostname}" cannot be put into maintenance`,
-              $localize`${error.error['detail']}`
-            );
-          }
-        }
-      );
-    } else {
-      this.hostService.update(host['hostname'], false, [], true).subscribe(() => {
-        this.isExecuting = false;
-        this.notificationService.show(
-          NotificationType.success,
-          $localize`"${host.hostname}" has exited maintenance`
-        );
-        this.table.refreshBtn();
-      });
-    }
+    const host = this.selection.first() as Host;
+    this.hostActionService.hostMaintenance(
+      host,
+      this.maintenanceConfirmTpl,
+      (isExecuting: boolean) => (this.isExecuting = isExecuting),
+      (errorMessage: string[]) => (this.errorMessage = errorMessage),
+      () => this.table.refreshBtn(),
+      () => undefined,
+      (modalRef: HostModalRef) => {
+        this.modalRef = modalRef;
+      }
+    );
   }
 
   hostDrain(stop = false) {
-    const host = this.selection.first();
-    if (stop) {
-      const index = host['labels'].indexOf('_no_schedule', 0);
-      host['labels'].splice(index, 1);
-      this.hostService.update(host['hostname'], true, host['labels']).subscribe(() => {
-        this.notificationService.show(
-          NotificationType.info,
-          $localize`"${host['hostname']}" stopped draining`
-        );
-        this.table.refreshBtn();
-      });
-    } else {
-      this.hostService.update(host['hostname'], false, [], false, false, true).subscribe(() => {
-        this.notificationService.show(
-          NotificationType.info,
-          $localize`"${host['hostname']}" started draining`
-        );
-        this.table.refreshBtn();
-      });
-    }
+    const host = this.selection.first() as Host;
+    this.hostActionService.hostDrain(host, stop, () => this.table.refreshBtn());
   }
 
-  getDisable(
-    action: 'add' | 'edit' | 'remove' | 'maintenance' | 'drain',
-    selection: CdTableSelection
-  ): boolean | string {
-    if (
-      action === 'remove' ||
-      action === 'edit' ||
-      action === 'maintenance' ||
-      action === 'drain'
-    ) {
-      if (!selection?.hasSingleSelection) {
-        return true;
-      }
-      if (!_.every(selection.selected, 'sources.orchestrator')) {
-        return this.messages.nonOrchHost;
-      }
-    }
-    return this.orchService.getTableActionDisableDesc(
+  getDisable(action: string, selection: CdTableSelection): boolean | string {
+    return this.hostService.getDisable(
+      action,
+      selection,
       this.orchStatus,
-      this.actionOrchFeatures[action]
+      this.actionOrchFeatures,
+      this.messages.nonOrchHost,
+      [ActionLabels.REMOVE, ActionLabels.EDIT, ActionLabels.MAINTENANCE, ActionLabels.DRAIN]
     );
   }
 
   deleteAction() {
     const hostname = this.selection.first().hostname;
-    this.modalRef = this.modalService.show(CriticalConfirmationModalComponent, {
-      itemDescription: 'Host',
-      itemNames: [hostname],
-      actionDescription: 'remove',
-      submitActionObservable: () =>
-        this.taskWrapper.wrapTaskAroundCall({
-          task: new FinishedTask('host/remove', { hostname: hostname }),
-          call: this.hostService.delete(hostname)
-        })
-    });
+    this.modalRef = this.hostActionService.deleteAction(hostname);
   }
 
   checkHostsFactsAvailable() {
@@ -466,20 +396,28 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
   transformHostsData() {
     if (this.checkHostsFactsAvailable()) {
       _.forEach(this.hosts, (hostKey) => {
-        hostKey['memory_total_bytes'] = this.emptyPipe.transform(hostKey['memory_total_kb'] * 1024);
-        hostKey['raw_capacity'] = this.emptyPipe.transform(
-          hostKey['hdd_capacity_bytes'] + hostKey['flash_capacity_bytes']
-        );
+        const hostFacts = hostKey as HostFactsCapacitySource;
+        const totalMemoryBytes = this.hostService.getTotalMemoryBytes(hostFacts);
+        const rawCapacityBytes = this.hostService.getRawCapacityBytes(hostFacts);
+
+        hostKey['memory_total_bytes'] = this.emptyPipe.transform(totalMemoryBytes);
+        hostKey['raw_capacity'] = this.emptyPipe.transform(rawCapacityBytes);
       });
     } else {
       // mark host facts columns unavailable
-      for (let column = 4; column < this.columns.length; column++) {
-        this.columns[column]['cellTemplate'] = this.orchTmpl;
-      }
+      this.columns
+        .filter((col) => HOST_FACT_PROPS.has(col.prop as string))
+        .forEach((col) => (col.cellTemplate = this.orchTmpl));
     }
   }
 
   getHosts(context: CdTableFetchDataContext) {
+    if (context !== null) {
+      this.tableContext = context;
+    }
+    if (this.tableContext == null) {
+      this.tableContext = new CdTableFetchDataContext(() => undefined);
+    }
     if (this.isLoadingHosts) {
       return;
     }
@@ -490,49 +428,46 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
         mergeMap((orchStatus) => {
           this.orchStatus = orchStatus;
           const factsAvailable = this.checkHostsFactsAvailable();
-          return this.hostService.list(`${factsAvailable}`);
-        }),
-        map((hostList: object[]) =>
-          hostList.map((host) => {
-            const counts = {};
-            host['service_instances'] = new Set<string>();
-            if (this.orchStatus?.available) {
-              let daemons: Daemon[] = [];
-              let observable: Observable<Daemon[]>;
-              observable = this.hostService.getDaemons(host['hostname']);
-              observable.subscribe((dmns: Daemon[]) => {
-                daemons = dmns;
-                daemons.forEach((daemon: any) => {
-                  counts[daemon.daemon_type] = (counts[daemon.daemon_type] || 0) + 1;
-                });
-                daemons.map((daemon: any) => {
-                  host['service_instances'].add(
-                    `${daemon.daemon_type}: ${counts[daemon.daemon_type]}`
-                  );
-                });
-              });
-            } else {
-              host['services'].forEach((service: any) => {
-                counts[service.type] = (counts[service.type] || 0) + 1;
-              });
-              host['services'].map((service: any) => {
-                host['service_instances'].add(`${service.type}: ${counts[service.type]}`);
-              });
-            }
-            return host;
-          })
-        )
+          const includeServiceInstances =
+            !!this.tableContext?.visibleColumns?.includes('service_instances');
+          return this.hostService.list(
+            this.tableContext?.toParams(),
+            factsAvailable.toString(),
+            includeServiceInstances
+          );
+        })
       )
       .subscribe(
-        (hostList) => {
+        (hostList: any[]) => {
           this.hosts = hostList;
+          this.hosts.forEach((host: object) => {
+            if (host['status'] === '') {
+              host['status'] = 'available';
+            }
+          });
           this.transformHostsData();
           this.isLoadingHosts = false;
+          if (this.hosts.length > 0) {
+            this.count = CdTableServerSideService.getCount(hostList[0]);
+          } else {
+            this.count = 0;
+          }
         },
         () => {
           this.isLoadingHosts = false;
           context.error();
         }
       );
+  }
+
+  validValue(value: any) {
+    // Check if value is a number(int or float) and that it isn't null
+    return (
+      Number(value) == value &&
+      value % 1 == 0 &&
+      value !== undefined &&
+      value !== null &&
+      value !== ''
+    );
   }
 }

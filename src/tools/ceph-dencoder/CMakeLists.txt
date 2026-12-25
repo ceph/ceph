@@ -8,18 +8,14 @@ if(HAS_VTA)
     PROPERTIES COMPILE_FLAGS -fno-var-tracking-assignments)
 endif()
 
-set(dencoder_srcs
-  ceph_dencoder.cc
-  ../../include/uuid.cc
-  ../../include/utime.cc
-  $<TARGET_OBJECTS:common_texttable_obj>)
-add_executable(ceph-dencoder ${dencoder_srcs})
+add_executable(ceph-dencoder ceph_dencoder.cc)
 set_target_properties(ceph-dencoder PROPERTIES
   JOB_POOL_COMPILE heavy_compile_job_pool
   JOB_POOL_LINK heavy_link_job_pool)
 
 set(denc_plugin_dir ${CEPH_INSTALL_FULL_PKGLIBDIR}/denc)
 add_custom_target(ceph-dencoder-modules)
+add_dependencies(ceph-dencoder ceph-dencoder-modules)
 
 function(add_denc_mod name)
   add_library(${name} SHARED
@@ -39,6 +35,7 @@ endfunction()
 add_denc_mod(denc-mod-common
   common_types.cc)
 target_link_libraries(denc-mod-common
+  ceph-common
   journal
   cls_cas_internal
   cls_lock_client
@@ -50,7 +47,6 @@ target_link_libraries(denc-mod-osd
   os
   osd
   mon
-  erasure_code
   global)
 
 if(WITH_RADOSGW)
@@ -63,6 +59,8 @@ if(WITH_RADOSGW)
     rgw_a
     cls_rgw_client
     cls_journal_client)
+  set_target_properties(denc-mod-rgw PROPERTIES
+    JOB_POOL_LINK heavy_link_job_pool)
   if(WITH_RADOSGW_AMQP_ENDPOINT)
     target_link_libraries(denc-mod-rgw
       rabbitmq ssl)
@@ -87,24 +85,29 @@ if(WITH_RBD)
   endif()
 endif()
 
+if(WITH_NVMEOF_GATEWAY_MONITOR_CLIENT)
+  add_denc_mod(denc-mod-nvmeof
+    nvmeof_types.cc)
+  target_link_libraries(denc-mod-nvmeof
+    mon
+    ceph-common
+    )
+endif()
+
+
 if(WITH_CEPHFS)
   add_denc_mod(denc-mod-cephfs
     mds_types.cc)
   target_link_libraries(denc-mod-cephfs
-    mds)
+    mds
+    ceph-json-headers)
 endif()
 
 target_compile_definitions(ceph-dencoder PRIVATE
   "CEPH_DENC_MOD_DIR=\"${denc_plugin_dir}\"")
 
 target_link_libraries(ceph-dencoder
-  StdFilesystem::filesystem
-  ceph-common
-  ${DENCODER_EXTRALIBS}
-  cls_log_client
-  cls_version_client
-  cls_user_client
-  cls_cas_client
+  global
   ${EXTRALIBS}
   ${CMAKE_DL_LIBS}
   ${ALLOC_LIBS})

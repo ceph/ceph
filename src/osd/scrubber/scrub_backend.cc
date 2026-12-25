@@ -1,9 +1,10 @@
 // -*- m_mode_desc:C++; tab-width:8; c-basic-offset:2; indent-tabs-m_mode_desc:t
-// -*- vim: ts=2 sw=2 smarttab
+// -*- vim: ts=2 sw=2 sts=2 expandtab
 
 #include "./scrub_backend.h"
 
 #include <algorithm>
+#include <sstream>
 
 #include <fmt/ranges.h>
 
@@ -12,6 +13,7 @@
 #include "include/utime_fmt.h"
 #include "messages/MOSDRepScrubMap.h"
 #include "osd/ECUtil.h"
+#include "osd/ECUtilL.h"
 #include "osd/OSD.h"
 #include "osd/PG.h"
 #include "osd/PrimaryLogPG.h"
@@ -37,6 +39,15 @@ std::ostream& ScrubBackend::logger_prefix(std::ostream* out,
                                           const ScrubBackend* t)
 {
   return t->m_scrubber.gen_prefix(*out) << " b.e.: ";
+}
+
+
+// ////////////////////  scrub_chunk_t  ///////////////////////////////////// //
+
+scrub_chunk_t::scrub_chunk_t(pg_shard_t i_am, uint32_t ec_digest_sz)
+    : m_ec_digest_map{ec_digest_sz}
+{
+  received_maps[i_am] = ScrubMap{};
 }
 
 // ////////////////////////////////////////////////////////////////////////// //
@@ -68,9 +79,24 @@ ScrubBackend::ScrubBackend(ScrubBeListener& scrubber,
                [i_am](const pg_shard_t& shard) { return shard != i_am; });
 
   m_is_replicated = m_pool.info.is_replicated();
+  m_is_optimized_ec = m_pool.info.allows_ecoptimizations();
+
+  // EC-related:
+  if (!m_is_replicated && m_pg.get_ec_supports_crc_encode_decode()
+      && m_depth == scrub_level_t::deep) {
+    m_ec_digest_map_size = m_pg.get_ec_sinfo().get_k_plus_m();
+  }
+
   m_mode_desc =
     (m_repair ? "repair"sv
               : (m_depth == scrub_level_t::deep ? "deep-scrub"sv : "scrub"sv));
+
+  // If the pool is a migration target then tolerate incomplete clones as
+  // scrubbing and migration can happen at the same time and scrubbing may
+  // detect clones that haven't been migrated yet
+  if (m_pool.info.is_migration_target()) {
+    m_incomplete_clones_allowed = true;
+  }
 }
 
 // for a Replica
@@ -91,14 +117,56 @@ ScrubBackend::ScrubBackend(ScrubBeListener& scrubber,
 {
   m_formatted_id = m_pg_id.calc_name_sring();
   m_is_replicated = m_pool.info.is_replicated();
+  m_is_optimized_ec = m_pool.info.allows_ecoptimizations();
   m_mode_desc =
     (m_repair ? "repair"sv
               : (m_depth == scrub_level_t::deep ? "deep-scrub"sv : "scrub"sv));
 }
 
-uint64_t ScrubBackend::logical_to_ondisk_size(uint64_t logical_size) const
+std::string ScrubBackend::extract_crcs_from_map(
+    const shard_id_map<bufferlist>& map) {
+  std::string crc_map_string;
+  for (const auto& [srd, bl] : map) {
+    crc_map_string +=
+        fmt::format("[{}: 0x{}]", srd, extract_crc_from_bufferlist(bl));
+  }
+  return crc_map_string;
+}
+
+std::string ScrubBackend::extract_crc_from_bufferlist(
+    const bufferlist& crc_buffer)
 {
-  return m_pg.logical_to_ondisk_size(logical_size);
+  // assuming the CRC is uint32_b, and that we have 8 bits per byte.
+  // also assuming little-endian storage of the digest in the bufferlist
+  return fmt::format(
+      "{:02x}{:02x}{:02x}{:02x}", crc_buffer[3], crc_buffer[2], crc_buffer[1],
+      crc_buffer[0]);
+}
+
+uint64_t ScrubBackend::logical_to_ondisk_size(uint64_t logical_size,
+                                 shard_id_t shard_id,
+                                 bool hinfo_present,
+                                 uint64_t expected_size) const
+{
+  uint64_t ondisk_size = m_pg.logical_to_ondisk_size(logical_size, shard_id, false);
+
+  if (!hinfo_present || ondisk_size == expected_size) {
+    return ondisk_size;
+  }
+
+  // This object does not match the expected size, but hinfo is present. In this
+  // case there are valid reasons for the shard to be *either* size when using
+  // optimised EC. The following function checks the expected size from legacy
+  // EC.
+  uint64_t legacy_ondisk_size = m_pg.logical_to_ondisk_size(logical_size, shard_id, true);
+  if (expected_size == legacy_ondisk_size) {
+    return legacy_ondisk_size;
+  }
+
+  // If this return is reached, then the size is corrupt and what we return
+  // here is relevant to the error message only.  Return the non-legacy value
+  // as it might be more useful in debug.
+  return ondisk_size;
 }
 
 void ScrubBackend::update_repair_status(bool should_repair)
@@ -115,7 +183,7 @@ void ScrubBackend::update_repair_status(bool should_repair)
 void ScrubBackend::new_chunk()
 {
   dout(15) << __func__ << dendl;
-  this_chunk.emplace(m_pg_whoami);
+  this_chunk.emplace(m_pg_whoami, m_ec_digest_map_size);
 }
 
 ScrubMap& ScrubBackend::get_primary_scrubmap()
@@ -127,7 +195,7 @@ void ScrubBackend::merge_to_authoritative_set()
 {
   dout(15) << __func__ << dendl;
   ceph_assert(m_scrubber.is_primary());
-  ceph_assert(this_chunk->authoritative_set.empty() &&
+  ceph_assert(this_chunk->all_chunk_objects.empty() &&
               "the scrubber-backend should be empty");
 
   if (g_conf()->subsys.should_gather<ceph_subsys_osd, 15>()) {
@@ -144,13 +212,13 @@ void ScrubBackend::merge_to_authoritative_set()
   for (const auto& map : this_chunk->received_maps) {
     std::transform(map.second.objects.begin(),
                    map.second.objects.end(),
-                   std::inserter(this_chunk->authoritative_set,
-                                 this_chunk->authoritative_set.end()),
+                   std::inserter(this_chunk->all_chunk_objects,
+                                 this_chunk->all_chunk_objects.end()),
                    [](const auto& i) { return i.first; });
   }
 }
 
-ScrubMap& ScrubBackend::my_map()
+const ScrubMap& ScrubBackend::my_map()
 {
   return this_chunk->received_maps[m_pg_whoami];
 }
@@ -201,133 +269,102 @@ objs_fix_list_t ScrubBackend::scrub_compare_maps(
   m_cleaned_meta_map.insert(my_map());
   merge_to_authoritative_set();
 
-  // collect some omap statistics into m_omap_stats
-  omap_checks();
-
   update_authoritative();
   auto for_meta_scrub = clean_meta_map(m_cleaned_meta_map, max_reached);
 
   // ok, do the pg-type specific scrubbing
 
   // (Validates consistency of the object info and snap sets)
-  scrub_snapshot_metadata(for_meta_scrub);
+  scrub_snapshot_metadata(for_meta_scrub, m_pg_whoami);
 
   return objs_fix_list_t{std::move(this_chunk->m_inconsistent_objs),
                          scan_snaps(for_meta_scrub, snaps_getter)};
 }
 
-void ScrubBackend::omap_checks()
+
+void ScrubBackend::collect_omap_stats(
+    const hobject_t& ho,
+    const ScrubMap::object& obj_in_smap)
 {
-  const bool needs_omap_check = std::any_of(
-    this_chunk->received_maps.begin(),
-    this_chunk->received_maps.end(),
-    [](const auto& m) -> bool {
-      return m.second.has_large_omap_object_errors || m.second.has_omap_keys;
-    });
+  m_omap_stats.omap_bytes += obj_in_smap.object_omap_bytes;
+  m_omap_stats.omap_keys += obj_in_smap.object_omap_keys;
 
-  if (!needs_omap_check) {
-    return;  // Nothing to do
-  }
+  if (obj_in_smap.large_omap_object_found) {
+    m_omap_stats.large_omap_objects++;
+    if (!this_chunk->m_large_omap_warning_issued) {
+      this_chunk->m_large_omap_warning_issued = true;
+      std::string erm = fmt::format(
+	  "Large omap object found. Object: {} PG: {} Key count: {} Size "
+	  "(bytes): {}\n",
+	  ho, m_pg_id, obj_in_smap.large_omap_object_key_count,
+	  obj_in_smap.large_omap_object_value_size);
 
-  stringstream wss;
-
-  // Iterate through objects and update omap stats
-  for (const auto& ho : this_chunk->authoritative_set) {
-
-    for (const auto& [srd, smap] : this_chunk->received_maps) {
-      if (srd != m_pg_whoami) {
-        // Only set omap stats for the primary
-        continue;
-      }
-
-      auto it = smap.objects.find(ho);
-      if (it == smap.objects.end()) {
-        continue;
-      }
-
-      const ScrubMap::object& smap_obj = it->second;
-      m_omap_stats.omap_bytes += smap_obj.object_omap_bytes;
-      m_omap_stats.omap_keys += smap_obj.object_omap_keys;
-      if (smap_obj.large_omap_object_found) {
-        auto osdmap = m_scrubber.get_osdmap();
-        pg_t pg;
-        osdmap->map_to_pg(ho.pool, ho.oid.name, ho.get_key(), ho.nspace, &pg);
-        pg_t mpg = osdmap->raw_pg_to_pg(pg);
-        m_omap_stats.large_omap_objects++;
-        wss << "Large omap object found. Object: " << ho << " PG: " << pg
-            << " (" << mpg << ")"
-            << " Key count: " << smap_obj.large_omap_object_key_count
-            << " Size (bytes): " << smap_obj.large_omap_object_value_size
-            << '\n';
-        break;
-      }
+      clog.do_log(CLOG_WARN, erm);
+      dout(5) << __func__ << ": " << erm << dendl;
     }
   }
-
-  if (!wss.str().empty()) {
-    dout(5) << __func__ << ": " << wss.str() << dendl;
-    clog.warn(wss);
-  }
 }
+
 
 /*
  * update_authoritative() updates:
  *
- *  - m_auth_peers: adds obj-> list of pairs < scrub-map, shard>
+ *  - m_auth_peers: adds the selected authoritative version for each damaged
+ *    object.
  *
  *  - m_cleaned_meta_map: replaces [obj] entry with:
- *     the relevant object in the scrub-map of the "selected" (back-most) peer
+ *     the relevant object in the scrub-map of that selected peer
  */
 void ScrubBackend::update_authoritative()
 {
   dout(10) << __func__ << dendl;
 
   if (m_acting_but_me.empty()) {
+    // nothing to fix. Just count OMAP stats
+    // (temporary code - to be removed once scrub_compare_maps()
+    //  is modified to process object-by-object)
+    for (const auto& ho : this_chunk->all_chunk_objects) {
+      const auto it = my_map().objects.find(ho);
+      // all objects in the authoritative set should be there, in the
+      // map of the sole OSD
+      ceph_assert(it != my_map().objects.end());
+      collect_omap_stats(ho, it->second);
+    }
     return;
   }
 
   compare_smaps();  // note: might cluster-log errors
 
-  // update the session-wide m_auth_peers with the list of good
-  // peers for each object (i.e. the ones that are in this_chunks's auth list)
-  for (auto& [obj, peers] : this_chunk->authoritative) {
-
-    auth_peers_t good_peers;
-
-    for (auto& peer : peers) {
-      good_peers.emplace_back(this_chunk->received_maps[peer].objects[obj],
-                              peer);
-    }
-
-    m_auth_peers.emplace(obj, std::move(good_peers));
-  }
-
+  // for each object in this chunk's authoritative map:
+  // update the session-wide m_auth_peers with the selected auth peer
   for (const auto& [obj, peers] : this_chunk->authoritative) {
+    m_auth_peer.emplace(
+	obj, std::make_pair(
+		 this_chunk->received_maps[peers.back()].objects.at(obj),
+		 peers.back()));
+
     m_cleaned_meta_map.objects.erase(obj);
     m_cleaned_meta_map.objects.insert(
-      *(this_chunk->received_maps[peers.back()].objects.find(obj)));
+	*(this_chunk->received_maps[peers.back()].objects.find(obj)));
   }
 }
 
+
 int ScrubBackend::scrub_process_inconsistent()
 {
-  dout(20) << fmt::format("{}: {} (m_repair:{}) good peers tbl #: {}",
-                          __func__,
-                          m_mode_desc,
-                          m_repair,
-                          m_auth_peers.size())
-           << dendl;
+  dout(20) << fmt::format(
+		  "{}: {} (m_repair:{}) good peers tbl #: {}", __func__,
+		  m_mode_desc, m_repair, m_auth_peer.size())
+	   << dendl;
 
-  ceph_assert(!m_auth_peers.empty());
+  ceph_assert(!m_auth_peer.empty());
   // authoritative only store objects which are missing or inconsistent.
 
   // some tests expect an error message that does not contain the __func__ and
   // PG:
-  auto err_msg = fmt::format("{} {} {} missing, {} inconsistent objects",
-                             m_formatted_id,
-                             m_mode_desc,
-                             m_missing.size(),
-                             m_inconsistent.size());
+  auto err_msg = fmt::format(
+      "{} {} {} missing, {} inconsistent objects", m_formatted_id, m_mode_desc,
+      m_missing.size(), m_inconsistent.size());
 
   dout(4) << err_msg << dendl;
   clog.error() << err_msg;
@@ -335,66 +372,62 @@ int ScrubBackend::scrub_process_inconsistent()
   ceph_assert(m_repair);
   int fixed_cnt{0};
 
-  for (const auto& [hobj, shrd_list] : m_auth_peers) {
+  for (const auto& [hobj, auth_peer] : m_auth_peer) {
 
     auto missing_entry = m_missing.find(hobj);
 
     if (missing_entry != m_missing.end()) {
-      repair_object(hobj, shrd_list, missing_entry->second);
+      repair_object(
+          hobj, auth_peer.second, auth_peer.first,
+          missing_entry->second);
       fixed_cnt += missing_entry->second.size();
     }
 
-    if (m_inconsistent.count(hobj)) {
-      repair_object(hobj, shrd_list, m_inconsistent[hobj]);
+    if (m_inconsistent.contains(hobj)) {
+      repair_object(
+          hobj, auth_peer.second, auth_peer.first,
+	  m_inconsistent[hobj]);
       fixed_cnt += m_inconsistent[hobj].size();
     }
   }
   return fixed_cnt;
 }
 
-void ScrubBackend::repair_object(const hobject_t& soid,
-                                 const auth_peers_t& ok_peers,
-                                 const set<pg_shard_t>& bad_peers)
-{
-  if (g_conf()->subsys.should_gather<ceph_subsys_osd, 20>()) {
-    // log the good peers
-    set<pg_shard_t> ok_shards;  // the shards from the ok_peers list
-    for (const auto& peer : ok_peers) {
-      ok_shards.insert(peer.second);
-    }
-    dout(10) << fmt::format(
-                  "repair_object {} bad_peers osd.{{{}}}, ok_peers osd.{{{}}}",
-                  soid,
-                  bad_peers,
-                  ok_shards)
-             << dendl;
-  }
 
-  const ScrubMap::object& po = ok_peers.back().first;
+void ScrubBackend::repair_object(
+    const hobject_t& soid,
+    pg_shard_t ok_peer,
+    const ScrubMap::object& ok_object_smap,
+    const set<pg_shard_t>& bad_peers)
+{
+  dout(10)
+      << fmt::format(
+	     "repair_object {} bad_peers osd.{{{}}}, peer used as auth: {}",
+	     soid, bad_peers, ok_peer)
+      << dendl;
 
   object_info_t oi;
   try {
     bufferlist bv;
-    if (po.attrs.count(OI_ATTR)) {
-      bv.push_back(po.attrs.find(OI_ATTR)->second);
+    if (ok_object_smap.attrs.count(OI_ATTR)) {
+      bv = ok_object_smap.attrs.find(OI_ATTR)->second;
     }
     auto bliter = bv.cbegin();
     decode(oi, bliter);
   } catch (...) {
     dout(0) << __func__
-            << ": Need version of replica, bad object_info_t: " << soid
-            << dendl;
+	    << ": Need version of replica, bad object_info_t: " << soid
+	    << dendl;
     ceph_abort();
   }
 
-  if (bad_peers.count(m_pg.get_primary())) {
+  if (bad_peers.contains(m_pg_whoami)) {
     // We should only be scrubbing if the PG is clean.
     ceph_assert(!m_pg.is_waiting_for_unreadable_object());
-    dout(10) << __func__ << ": primary = " << m_pg.get_primary() << dendl;
+    dout(10) << fmt::format("{}: note: primary marked as missing", __func__)
+             << dendl;
   }
 
-  // No need to pass ok_peers, they must not be missing the object, so
-  // force_object_missing will add them to missing_loc anyway
   m_pg.force_object_missing(ScrubberPasskey{}, bad_peers, soid, oi.version);
 }
 
@@ -424,6 +457,7 @@ auth_selection_t ScrubBackend::select_auth_object(const hobject_t& ho,
   /// that is auth eligible.
   /// This creates an issue with 'digest_match' that should be handled.
   std::list<pg_shard_t> shards;
+
   for (const auto& [srd, smap] : this_chunk->received_maps) {
     if (srd != m_pg_whoami) {
       shards.push_back(srd);
@@ -441,9 +475,9 @@ auth_selection_t ScrubBackend::select_auth_object(const hobject_t& ho,
 
     // digest_match will only be true if computed digests are the same
     if (auth_version != eversion_t() &&
-        ret_auth.auth->second.objects[ho].digest_present &&
+        ret_auth.auth->second.objects.at(ho).digest_present &&
         shard_ret.digest.has_value() &&
-        ret_auth.auth->second.objects[ho].digest != *shard_ret.digest) {
+        ret_auth.auth->second.objects.at(ho).digest != *shard_ret.digest) {
 
       ret_auth.digest_match = false;
       dout(10) << fmt::format(
@@ -451,7 +485,7 @@ auth_selection_t ScrubBackend::select_auth_object(const hobject_t& ho,
                     "data_digest 0x{:x}",
                     __func__,
                     ho,
-                    ret_auth.auth->second.objects[ho].digest,
+                    ret_auth.auth->second.objects.at(ho).digest,
                     *shard_ret.digest)
                << dendl;
     }
@@ -475,6 +509,13 @@ auth_selection_t ScrubBackend::select_auth_object(const hobject_t& ho,
 
       // do not emit the returned error message to the log
       dout(15) << fmt::format("{}: {} not found on shard {}", __func__, ho, l)
+               << dendl;
+    } else if (shard_ret.possible_auth == shard_as_auth_t::usable_t::not_usable_no_err) {
+      dout(20) << fmt::format("{}: skipping not_usable_no_err {} {} {}",
+                        __func__,
+                        l,
+                        shard_ret.oi.version,
+                        shard_ret.oi.soid)
                << dendl;
     } else {
 
@@ -625,7 +666,7 @@ shard_as_auth_t ScrubBackend::possible_auth_shard(const hobject_t& obj,
   // We won't pick an auth copy if the snapset is missing or won't decode.
   ceph_assert(!obj.is_snapdir());
 
-  if (obj.is_head()) {
+  if (obj.is_head() && !m_pg.get_is_nonprimary_shard(j_shard)) {
     auto k = smap_obj.attrs.find(SS_ATTR);
     if (dup_error_cond(err,
                        false,
@@ -634,9 +675,8 @@ shard_as_auth_t ScrubBackend::possible_auth_shard(const hobject_t& obj,
                        &shard_info_wrapper::set_snapset_missing,
                        "candidate had a missing snapset key"sv,
                        errstream)) {
-      bufferlist ss_bl;
+      const bufferlist& ss_bl = k->second;
       SnapSet snapset;
-      ss_bl.push_back(k->second);
       try {
         auto bliter = ss_bl.cbegin();
         decode(snapset, bliter);
@@ -662,8 +702,8 @@ shard_as_auth_t ScrubBackend::possible_auth_shard(const hobject_t& obj,
     }
   }
 
-  if (!m_is_replicated) {
-    auto k = smap_obj.attrs.find(ECUtil::get_hinfo_key());
+  if (m_pg.get_is_hinfo_required()) {
+    auto k = smap_obj.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
     if (dup_error_cond(err,
                        false,
                        (k == smap_obj.attrs.end()),
@@ -671,9 +711,8 @@ shard_as_auth_t ScrubBackend::possible_auth_shard(const hobject_t& obj,
                        &shard_info_wrapper::set_hinfo_missing,
                        "candidate had a missing hinfo key"sv,
                        errstream)) {
-      bufferlist hk_bl;
-      ECUtil::HashInfo hi;
-      hk_bl.push_back(k->second);
+      const bufferlist& hk_bl = k->second;
+      ECLegacy::ECUtilL::HashInfo hi;
       try {
         auto bliter = hk_bl.cbegin();
         decode(hi, bliter);
@@ -704,10 +743,8 @@ shard_as_auth_t ScrubBackend::possible_auth_shard(const hobject_t& obj,
       return shard_as_auth_t{errstream.str()};
     }
 
-    bufferlist bl;
-    bl.push_back(k->second);
     try {
-      auto bliter = bl.cbegin();
+      auto bliter = k->second.cbegin();
       decode(oi, bliter);
     } catch (...) {
       // invalid object info, probably corrupt
@@ -721,17 +758,26 @@ shard_as_auth_t ScrubBackend::possible_auth_shard(const hobject_t& obj,
         return shard_as_auth_t{errstream.str()};
       }
     }
+
+    if (!dup_error_cond(err,
+                        false,
+                        (oi.soid != obj),
+                        shard_info,
+                        &shard_info_wrapper::set_info_corrupted,
+                        "candidate info oid mismatch"sv,
+                        errstream)) {
+      return shard_as_auth_t{errstream.str()};
+    }
   }
 
-  // This is automatically corrected in repair_oinfo_oid()
-  ceph_assert(oi.soid == obj);
-
-  if (test_error_cond(smap_obj.size != logical_to_ondisk_size(oi.size),
-                      shard_info,
+  uint64_t ondisk_size = logical_to_ondisk_size(oi.size, srd.shard,
+    smap_obj.attrs.contains(ECUtil::get_hinfo_key()),
+    smap_obj.size);
+  if (test_error_cond(smap_obj.size != ondisk_size, shard_info,
                       &shard_info_wrapper::set_obj_size_info_mismatch)) {
 
     errstream << sep(err) << "candidate size " << smap_obj.size << " info size "
-              << logical_to_ondisk_size(oi.size) << " mismatch";
+              << ondisk_size << " mismatch";
   }
 
   std::optional<uint32_t> digest;
@@ -746,19 +792,22 @@ shard_as_auth_t ScrubBackend::possible_auth_shard(const hobject_t& obj,
 
   ceph_assert(!err);
   // note that the error text is made available to the caller, even
-  // for a successful shard selection
-  return shard_as_auth_t{oi, j, errstream.str(), digest};
+  // for a successful shard selection.
+  // Non-primary shards cannot be used as authoritative, but this is not
+  // considered a failure.
+  return shard_as_auth_t{oi, j, errstream.str(), digest,
+                         m_pg.get_is_nonprimary_shard(j_shard)};
 }
 
 // re-implementation of PGBackend::be_compare_scrubmaps()
 void ScrubBackend::compare_smaps()
 {
   dout(10) << __func__
-           << ": authoritative-set #: " << this_chunk->authoritative_set.size()
+           << ": authoritative-set #: " << this_chunk->all_chunk_objects.size()
            << dendl;
 
-  std::for_each(this_chunk->authoritative_set.begin(),
-                this_chunk->authoritative_set.end(),
+  std::for_each(this_chunk->all_chunk_objects.begin(),
+                this_chunk->all_chunk_objects.end(),
                 [this](const auto& ho) {
                   if (auto maybe_clust_err = compare_obj_in_maps(ho);
                       maybe_clust_err) {
@@ -767,13 +816,107 @@ void ScrubBackend::compare_smaps()
                 });
 }
 
+void ScrubBackend::setup_ec_digest_map(auth_selection_t& auth_selection,
+                                       const hobject_t& ho) {
+  ceph_assert(!m_is_replicated);
+
+  this_chunk->m_ec_digest_map.clear();
+
+  if (auth_selection.auth_oi.version != eversion_t() &&
+      !m_is_replicated && m_pg.get_ec_supports_crc_encode_decode() &&
+      m_depth == scrub_level_t::deep) {
+    shard_id_set available_shards;
+
+    // find_corrupt_zone_copies() compares the copies of a relative shard in
+    // different zones; keep the first one.
+    for (const auto& digests : collect_ec_zone_digests(ho, auth_selection)) {
+      for (const auto& [rel_shard, bl] : digests) {
+        if (!this_chunk->m_ec_digest_map.contains(rel_shard)) {
+          available_shards.insert(rel_shard);
+          this_chunk->m_ec_digest_map[rel_shard] = bl;
+        }
+      }
+    }
+
+    if (available_shards.size() != 0) {
+      if (m_pg.ec_can_decode(available_shards)) {
+        if (!m_pg.get_ec_sinfo().can_check_crcs(available_shards)) {
+          dout(10) << fmt::format(
+                          "{}: {} - cannot check parity CRC, only received "
+                          "shards ({})",
+                          __func__, ho, available_shards)
+                   << dendl;
+          this_chunk->m_ec_digest_map.clear();
+          return;
+        }
+
+        // Create a crc for a zero buffer the size of the auth shard
+        // Which is the size which CRCs for all shards resemble after padding
+        bufferlist crc_bl;
+        uint32_t zero_data_crc = ceph_crc32c_zeros(
+            -1, logical_to_ondisk_size(auth_selection.auth_oi.size,
+                                       auth_selection.auth_shard.shard));
+
+        for (const auto& shard_id : m_pg.get_ec_sinfo().get_data_shards()) {
+          for (std::size_t i = 0; i < sizeof(zero_data_crc); i++) {
+            this_chunk->m_ec_digest_map.at(shard_id).c_str()[i] =
+                this_chunk->m_ec_digest_map.at(shard_id)[i] ^
+                retrieve_byte(zero_data_crc, i);
+          }
+          crc_bl.append(this_chunk->m_ec_digest_map.at(shard_id));
+        }
+
+        shard_id_map<bufferlist> encoded_crcs =
+            m_pg.ec_encode_acting_set(crc_bl);
+        size_t digest_length = sizeof(zero_data_crc);
+
+        for (std::size_t i = 0; i < digest_length; i++) {
+          this_chunk->m_ec_digest_map.at(shard_id_t(m_pg.get_ec_sinfo().get_k()))
+              .c_str()[i] = this_chunk->m_ec_digest_map.at(shard_id_t(
+                                m_pg.get_ec_sinfo().get_k()))[i] ^
+                            retrieve_byte(zero_data_crc, i);
+        }
+
+        if (!std::equal(
+                encoded_crcs[shard_id_t(m_pg.get_ec_sinfo().get_k())].begin(),
+                std::next(encoded_crcs[shard_id_t(m_pg.get_ec_sinfo().get_k())]
+                              .begin(),
+                          digest_length),
+                this_chunk
+                    ->m_ec_digest_map[shard_id_t(m_pg.get_ec_sinfo().get_k())]
+                    .begin())) {
+          auth_selection.digest_match = false;
+
+          dout(10)
+              << fmt::format(
+                     "{}: {} - Cannot re-encode shards. {} != {}."
+                     " CRC Encoding Result: {}. Actual CRCs: {}",
+                     __func__, ho,
+                     extract_crc_from_bufferlist(
+                         encoded_crcs[shard_id_t(m_pg.get_ec_sinfo().get_k())]),
+                     extract_crc_from_bufferlist(
+                         this_chunk->m_ec_digest_map.at(shard_id_t(
+                             m_pg.get_ec_sinfo().get_k()))),
+                     extract_crcs_from_map(encoded_crcs),
+                     extract_crcs_from_map(this_chunk->m_ec_digest_map))
+              << dendl;
+        }
+      } else {
+        dout(10) << fmt::format(
+                        "{}: Cannot decode missing shards in pg {} "
+                        "when only shards {} were received. Ignoring.",
+                        __func__, m_pg_whoami, available_shards)
+                 << dendl;
+      }
+    }
+  }
+}
+
 std::optional<std::string> ScrubBackend::compare_obj_in_maps(
   const hobject_t& ho)
 {
   // clear per-object data:
-  this_chunk->cur_inconsistent.clear();
-  this_chunk->cur_missing.clear();
-  this_chunk->fix_digest = false;
+  m_current_obj = object_scrub_data_t{};
 
   stringstream candidates_errors;
   auto auth_res = select_auth_object(ho, candidates_errors);
@@ -781,6 +924,10 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
     // a collection of shard-specific errors detected while
     // finding the best shard to serve as authoritative
     clog.error() << candidates_errors.str();
+  }
+
+  if (!m_is_replicated) {
+    setup_ec_digest_map(auth_res, ho);
   }
 
   inconsistent_obj_wrapper object_error{ho};
@@ -810,10 +957,13 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
   auto& auth = auth_res.auth;
 
   // an auth source was selected
+  const ScrubMap::object& auth_object = auth->second.objects.at(ho);
+
+  // collect some OMAP statistics based on the selected version of the object
+  collect_omap_stats(ho, auth_object);
 
   object_error.set_version(auth_res.auth_oi.user_version);
-  ScrubMap::object& auth_object = auth->second.objects[ho];
-  ceph_assert(!this_chunk->fix_digest);
+  ceph_assert(!m_current_obj.fix_digest);
 
   auto [auths, objerrs] =
     match_in_shards(ho, auth_res, object_error, errstream);
@@ -861,7 +1011,7 @@ std::optional<std::string> ScrubBackend::compare_obj_in_maps(
 std::optional<ScrubBackend::auth_and_obj_errs_t>
 ScrubBackend::for_empty_auth_list(std::list<pg_shard_t>&& auths,
                                   std::set<pg_shard_t>&& obj_errors,
-                                  shard_to_scrubmap_t::iterator auth,
+                                  shard_to_scrubmap_t::const_iterator auth,
                                   const hobject_t& ho,
                                   stringstream& errstream)
 {
@@ -892,36 +1042,33 @@ ScrubBackend::for_empty_auth_list(std::list<pg_shard_t>&& auths,
 /// \todo replace the errstream with a member of this_chunk. Better be a
 ///  fmt::buffer. Then - we can use it directly in should_fix_digest()
 void ScrubBackend::inconsistents(const hobject_t& ho,
-                                 ScrubMap::object& auth_object,
+                                 const ScrubMap::object& auth_object,
                                  object_info_t& auth_oi,
                                  auth_and_obj_errs_t&& auth_n_errs,
                                  stringstream& errstream)
 {
-  auto& object_errors = auth_n_errs.object_errors;
-  auto& auth_list = auth_n_errs.auth_list;
-
-  this_chunk->cur_inconsistent.insert(object_errors.begin(),
-                                      object_errors.end());  // merge?
+  m_current_obj.cur_inconsistent.insert(auth_n_errs.object_errors.begin(),
+                                        auth_n_errs.object_errors.end());
 
   dout(15) << fmt::format(
                 "{}: object errors #: {}  auth list #: {}  cur_missing #: {}  "
                 "cur_incon #: {}",
                 __func__,
-                object_errors.size(),
-                auth_list.size(),
-                this_chunk->cur_missing.size(),
-                this_chunk->cur_inconsistent.size())
+                auth_n_errs.object_errors.size(),
+                auth_n_errs.auth_list.size(),
+                m_current_obj.cur_missing.size(),
+                m_current_obj.cur_inconsistent.size())
            << dendl;
 
 
-  if (!this_chunk->cur_missing.empty()) {
-    m_missing[ho] = this_chunk->cur_missing;
+  if (!m_current_obj.cur_missing.empty()) {
+    m_missing[ho] = m_current_obj.cur_missing;
   }
-  if (!this_chunk->cur_inconsistent.empty()) {
-    m_inconsistent[ho] = this_chunk->cur_inconsistent;
+  if (!m_current_obj.cur_inconsistent.empty()) {
+    m_inconsistent[ho] = m_current_obj.cur_inconsistent;
   }
 
-  if (this_chunk->fix_digest) {
+  if (m_current_obj.fix_digest) {
 
     ceph_assert(auth_object.digest_present);
     std::optional<uint32_t> data_digest{auth_object.digest};
@@ -934,12 +1081,11 @@ void ScrubBackend::inconsistents(const hobject_t& ho,
       make_pair(ho, make_pair(data_digest, omap_digest)));
   }
 
-  if (!this_chunk->cur_inconsistent.empty() ||
-      !this_chunk->cur_missing.empty()) {
+  if (!m_current_obj.cur_inconsistent.empty() ||
+      !m_current_obj.cur_missing.empty()) {
+    this_chunk->authoritative[ho] = std::move(auth_n_errs.auth_list);
 
-    this_chunk->authoritative[ho] = auth_list;
-
-  } else if (!this_chunk->fix_digest && m_is_replicated) {
+  } else if (!m_current_obj.fix_digest && m_is_replicated) {
 
     auto is_to_fix =
       should_fix_digest(ho, auth_object, auth_oi, m_repair, errstream);
@@ -1037,8 +1183,20 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
 {
   std::list<pg_shard_t> auth_list;     // out "param" to
   std::set<pg_shard_t> object_errors;  // be returned
+  std::vector<shard_id_map<bufferlist>> zone_digests;
+  std::map<shard_id_t, shard_id_t> corrupt_copies;
+  // the copies of a shard in different zones are compared whatever the
+  // plugin; checking a zone's stripe needs it to encode and decode CRCs
+  const bool crc_decode =
+    !m_is_replicated && m_pg.get_ec_supports_crc_encode_decode();
+  if (!m_is_replicated && m_depth == scrub_level_t::deep &&
+      (crc_decode || m_pool.info.get_num_zones() > 1)) {
+    zone_digests = collect_ec_zone_digests(ho, auth_sel);
+    corrupt_copies =
+      find_corrupt_zone_copies(ho, auth_sel, zone_digests, crc_decode);
+  }
 
-  for (auto& [srd, smap] : this_chunk->received_maps) {
+  for (const auto& [srd, smap] : this_chunk->received_maps) {
 
     if (srd == auth_sel.auth_shard) {
       auth_sel.shard_map[auth_sel.auth_shard].selected_oi = true;
@@ -1047,19 +1205,28 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
     if (smap.objects.count(ho)) {
 
       // the scrub-map has our object
-      auth_sel.shard_map[srd].set_object(smap.objects[ho]);
+      auth_sel.shard_map[srd].set_object(smap.objects.at(ho));
 
       // Compare
       stringstream ss;
-      const auto& auth_object = auth_sel.auth->second.objects[ho];
+      const auto& auth_object = auth_sel.auth->second.objects.at(ho);
       const bool discrep_found = compare_obj_details(auth_sel.auth_shard,
                                                      auth_object,
                                                      auth_sel.auth_oi,
-                                                     smap.objects[ho],
+                                                     smap.objects.at(ho),
                                                      auth_sel.shard_map[srd],
                                                      obj_result,
                                                      ss,
-                                                     ho.has_snapset());
+                                                     ho.has_snapset(),
+                                                     srd);
+
+      if (auto c = corrupt_copies.find(srd.shard); c != corrupt_copies.end()) {
+        obj_result.set_data_digest_mismatch();
+        auth_sel.shard_map[srd].set_ec_hash_mismatch();
+        errstream << fmt::format(
+            "{} shard {} soid {} : data digest differs from shard {}\n",
+            m_pg_id, srd, ho, c->second);
+      }
 
       dout(20) << fmt::format(
 		    "{}: {}{} <{}:{}> shards: {} {} {}", __func__,
@@ -1077,8 +1244,8 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
 		      "{}: <{}> auth:{} ({}/{}) vs {} ({}/{}) {}", __func__, ho,
 		      auth_sel.auth_shard, auth_object.omap_digest_present,
 		      auth_object.omap_digest, srd,
-		      smap.objects[ho].omap_digest_present ? true : false,
-		      smap.objects[ho].omap_digest, ss.str())
+		      smap.objects.at(ho).omap_digest_present ? true : false,
+		      smap.objects.at(ho).omap_digest, ss.str())
 		 << dendl;
       }
 
@@ -1089,7 +1256,7 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
           auth_sel.shard_map[srd].only_data_digest_mismatch_info() &&
           auth_object.digest_present) {
         // Set in missing_digests
-        this_chunk->fix_digest = true;
+        m_current_obj.fix_digest = true;
         // Clear the error
         auth_sel.shard_map[srd].clear_data_digest_mismatch_info();
         errstream << m_pg_id << " soid " << ho
@@ -1100,7 +1267,7 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
       // Some errors might have already been set in select_auth_object()
       if (auth_sel.shard_map[srd].errors != 0) {
 
-        this_chunk->cur_inconsistent.insert(srd);
+        m_current_obj.cur_inconsistent.insert(srd);
         if (auth_sel.shard_map[srd].has_deep_errors()) {
           this_chunk->m_error_counts.deep_errors++;
         } else {
@@ -1122,7 +1289,7 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
         object_errors.insert(srd);
         errstream << m_pg_id << " soid " << ho << " : " << ss.str() << "\n";
 
-      } else {
+      } else if (!m_pg.get_is_nonprimary_shard(srd)) {
 
         // XXX: The auth shard might get here that we don't know
         // that it has the "correct" data.
@@ -1131,7 +1298,7 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
 
     } else {
 
-      this_chunk->cur_missing.insert(srd);
+      m_current_obj.cur_missing.insert(srd);
       auth_sel.shard_map[srd].set_missing();
       auth_sel.shard_map[srd].primary = (srd == m_pg_whoami);
 
@@ -1145,6 +1312,12 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
              << dendl;
   }
 
+  for (int zone = 0; crc_decode && std::cmp_less(zone, zone_digests.size());
+       ++zone) {
+    check_ec_stripe_digests(ho, auth_sel, zone, zone_digests[zone],
+                            obj_result, errstream);
+  }
+
   dout(15) << fmt::format("{}: auth_list: {} #: {}; obj-errs#: {}",
                           __func__,
                           auth_list,
@@ -1152,6 +1325,247 @@ ScrubBackend::auth_and_obj_errs_t ScrubBackend::match_in_shards(
                           object_errors.size())
            << dendl;
   return {auth_list, object_errors};
+}
+
+std::vector<shard_id_map<bufferlist>> ScrubBackend::collect_ec_zone_digests(
+    const hobject_t& ho,
+    const auth_selection_t& auth_sel)
+{
+  const ECUtil::stripe_info_t sinfo = m_pg.get_ec_sinfo();
+  std::vector<shard_id_map<bufferlist>> zone_digests(
+      sinfo.get_num_zones(), shard_id_map<bufferlist>{sinfo.get_k_plus_m()});
+
+  uint64_t auth_length =
+      this_chunk->received_maps[auth_sel.auth_shard].objects.at(ho).size;
+
+  for (const auto& [srd, smap] : this_chunk->received_maps) {
+    if (!smap.objects.contains(ho)) {
+      continue;
+    }
+    uint32_t digest = smap.objects.at(ho).digest;
+
+    uint64_t shard_length = smap.objects.at(ho).size;
+
+    ceph_assert(auth_length >= shard_length);
+    int padding = auth_length - shard_length;
+    if (padding != 0) {
+      digest = ceph_crc32c_zeros(digest, padding);
+    }
+
+    constexpr std::size_t length = sizeof(digest);
+    char crc_bytes[length];
+    for (std::size_t i = 0; i < length; i++) {
+      crc_bytes[i] = retrieve_byte(digest, i);
+    }
+    ceph::bufferptr b =
+        ceph::buffer::create_page_aligned(sinfo.get_chunk_size());
+    b.copy_in(0, length, crc_bytes);
+
+    auto [rel_shard, zone] = sinfo.get_rel_shard_and_zone(srd.shard);
+    zone_digests.at(zone)[rel_shard].append(b);
+  }
+  return zone_digests;
+}
+
+std::map<shard_id_t, shard_id_t> ScrubBackend::find_corrupt_zone_copies(
+    const hobject_t& ho,
+    const auth_selection_t& auth_sel,
+    std::vector<shard_id_map<bufferlist>>& zone_digests,
+    bool crc_decode)
+{
+  std::map<shard_id_t, shard_id_t> corrupt;
+  if (zone_digests.size() < 2) {
+    return corrupt;
+  }
+
+  // ec_stripe_mismatches() unseeds the CRCs in place, so no two maps may
+  // share a buffer.
+  auto copy_of = [](const bufferlist& bl) {
+    ceph::bufferptr b = ceph::buffer::create_page_aligned(bl.length());
+    bl.begin().copy(bl.length(), b.c_str());
+    bufferlist copy;
+    copy.append(std::move(b));
+    return copy;
+  };
+
+  std::vector<bool> consistent;
+  for (const auto& digests : zone_digests) {
+    if (!crc_decode) {
+      consistent.push_back(false);
+      continue;
+    }
+    shard_id_map<bufferlist> copy{digests.max_size()};
+    for (const auto& [shard, bl] : digests) {
+      copy[shard] = copy_of(bl);
+    }
+    auto mismatches = ec_stripe_mismatches(ho, auth_sel, copy);
+    consistent.push_back(mismatches && mismatches->empty());
+  }
+
+  auto same_crc = [](const bufferlist& a, const bufferlist& b) {
+    return std::equal(a.begin(), std::next(a.begin(), sizeof(uint32_t)),
+                      b.begin());
+  };
+
+  const ECUtil::stripe_info_t sinfo = m_pg.get_ec_sinfo();
+  for (shard_id_t rel_shard : sinfo.get_all_shards()) {
+    // Prefer a copy from a zone whose stripe decodes consistently, then the
+    // CRC held by the most zones.
+    auto rank = [&](int zone) {
+      int holders = 0;
+      for (const auto& digests : zone_digests) {
+        if (digests.contains(rel_shard) &&
+            same_crc(digests.at(rel_shard), zone_digests[zone].at(rel_shard))) {
+          ++holders;
+        }
+      }
+      return std::pair<bool, int>(consistent[zone], holders);
+    };
+    std::optional<int> ref;
+    for (int zone = 0; std::cmp_less(zone, zone_digests.size()); ++zone) {
+      if (zone_digests[zone].contains(rel_shard) &&
+          (!ref || rank(zone) > rank(*ref))) {
+        ref = zone;
+      }
+    }
+    if (!ref) {
+      continue;
+    }
+    const bufferlist& ref_bl = zone_digests[*ref].at(rel_shard);
+    for (int zone = 0; std::cmp_less(zone, zone_digests.size()); ++zone) {
+      if (zone == *ref || !zone_digests[zone].contains(rel_shard)) {
+        continue;
+      }
+      bufferlist& bl = zone_digests[zone].at(rel_shard);
+      if (!same_crc(bl, ref_bl)) {
+        // a copy that ranks as well as the reference leaves nothing to say
+        // which is good, so both are reported and repair rebuilds both
+        if (rank(zone) == rank(*ref)) {
+          corrupt.emplace(sinfo.get_abs_shard(rel_shard, *ref),
+                          sinfo.get_abs_shard(rel_shard, zone));
+        }
+        corrupt.emplace(sinfo.get_abs_shard(rel_shard, zone),
+                        sinfo.get_abs_shard(rel_shard, *ref));
+        bl = copy_of(ref_bl);
+      }
+    }
+  }
+  return corrupt;
+}
+
+std::optional<std::set<shard_id_t>> ScrubBackend::ec_stripe_mismatches(
+    const hobject_t& ho,
+    const auth_selection_t& auth_sel,
+    shard_id_map<bufferlist>& digests)
+{
+  set<shard_id_t> incorrectly_decoded_shards;
+
+  shard_id_set shards;
+  digests.populate_bitset_set(shards);
+
+  if (!m_pg.get_ec_sinfo().can_check_crcs(shards)) {
+    dout(10) << fmt::format(
+                    "{}: {} - Cannot check CRCs from available shards ({})",
+                    __func__, ho, shards)
+             << dendl;
+    return std::nullopt;
+  } else if (std::any_of(
+                 digests.begin(), digests.end(),
+                 [](const std::pair<const shard_id_t, ceph::bufferlist&>&
+                        digest) { return digest.second.length() > 0; })) {
+    // Unseed all buffers in chunks
+    for (auto& [srd, bl] : digests) {
+      uint32_t zero_data_crc = ceph_crc32c_zeros(
+          -1, logical_to_ondisk_size(auth_sel.auth_oi.size,
+                                     auth_sel.auth_shard.shard));
+
+      for (uint32_t i = 0; i < sizeof(zero_data_crc); i++) {
+        bl.c_str()[i] ^= retrieve_byte(zero_data_crc, i);
+      }
+    }
+
+    // For each digest, we will remove it from our map and then redecode it
+    // using the erasure coding plugin for this pool.
+    // When we find it does not decode back correctly, we know we have found
+    // a data consistency issue that should be reported.
+    for (auto& [srd, bl] : digests) {
+      if (m_pg.get_ec_sinfo().get_data_shards().contains(srd)) {
+        bufferlist removed_shard = std::move(bl);
+        digests.erase(srd);
+
+        shard_id_map<bufferlist> decoded_map = m_pg.ec_decode_acting_set(
+            digests, m_pg.get_ec_sinfo().get_chunk_size());
+
+        if (!std::equal(removed_shard.begin(),
+                        std::next(removed_shard.begin(), sizeof(int32_t)),
+                        decoded_map[srd].begin())) {
+          incorrectly_decoded_shards.insert(srd);
+
+          dout(10) << fmt::format(
+                          "{}: {}, shard {} - Decoding failed. Expected {}. "
+                          "Got {}. All crcs after decoding: {}",
+                          __func__, ho, srd,
+                          extract_crc_from_bufferlist(removed_shard),
+                          extract_crc_from_bufferlist(decoded_map[srd]),
+                          extract_crcs_from_map(digests))
+                   << dendl;
+        }
+
+        digests.insert(srd, std::move(removed_shard));
+      }
+    }
+  }
+  return incorrectly_decoded_shards;
+}
+
+void ScrubBackend::check_ec_stripe_digests(const hobject_t& ho,
+                                           const auth_selection_t& auth_sel,
+                                           int zone,
+                                           shard_id_map<bufferlist>& digests,
+                                           inconsistent_obj_wrapper& obj_result,
+                                           stringstream& errstream)
+{
+  const set<shard_id_t> incorrectly_decoded_shards =
+      ec_stripe_mismatches(ho, auth_sel, digests).value_or(set<shard_id_t>{});
+
+  const size_t num_incorrectly_decoded_shards =
+      incorrectly_decoded_shards.size();
+  ceph_assert(num_incorrectly_decoded_shards <= m_pg.get_ec_sinfo().get_k());
+  if (num_incorrectly_decoded_shards == 1) {
+    obj_result.set_data_digest_mismatch();
+    this_chunk->m_error_counts.deep_errors++;
+    errstream << fmt::format("{} {}: data digest inconsistent on shard {}\n",
+                             m_pg_id, ho,
+                             m_pg.get_ec_sinfo().get_abs_shard(
+                                 *incorrectly_decoded_shards.begin(), zone));
+    dout(10) << fmt::format(
+                    "{}: {} - data digests are inconsistent on shard {}: {}",
+                    __func__, ho, *incorrectly_decoded_shards.begin(),
+                    extract_crcs_from_map(digests))
+             << dendl;
+  } else if (num_incorrectly_decoded_shards > 0 &&
+             num_incorrectly_decoded_shards < m_pg.get_ec_sinfo().get_k()) {
+    for (shard_id_t incorrectly_decoded_shard : incorrectly_decoded_shards) {
+      obj_result.set_data_digest_mismatch();
+      this_chunk->m_error_counts.deep_errors++;
+      errstream << fmt::format(
+          "{} {}: data digest inconsistent on shard {}\n", m_pg_id, ho,
+          m_pg.get_ec_sinfo().get_abs_shard(incorrectly_decoded_shard, zone));
+    }
+    dout(10) << fmt::format(
+                    "{}: {} - data digests are inconsistent on shards {}: {}",
+                    __func__, ho, incorrectly_decoded_shards,
+                    extract_crcs_from_map(digests))
+             << dendl;
+  } else if (num_incorrectly_decoded_shards == m_pg.get_ec_sinfo().get_k()) {
+    obj_result.set_data_digest_mismatch();
+    this_chunk->m_error_counts.deep_errors++;
+    errstream << fmt::format("{} {}: data digests are inconsistent\n",
+                             m_pg_id, ho);
+    dout(10) << fmt::format("{}: {} - data digests are inconsistent: {}",
+                            __func__, ho, extract_crcs_from_map(digests))
+             << dendl;
+  }
 }
 
 // == PGBackend::be_compare_scrub_objects()
@@ -1162,32 +1576,34 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
                                        shard_info_wrapper& shard_result,
                                        inconsistent_obj_wrapper& obj_result,
                                        stringstream& errstream,
-                                       bool has_snapset)
+                                       bool has_snapset,
+                                       const pg_shard_t &shard)
 {
   fmt::memory_buffer out;
   bool error{false};
 
   // ------------------------------------------------------------------------
 
-  if (auth.digest_present && candidate.digest_present &&
+  if (m_is_replicated && auth.digest_present && candidate.digest_present &&
       auth.digest != candidate.digest) {
-    format_to(std::back_inserter(out),
-              "data_digest {:#x} != data_digest {:#x} from shard {}",
-              candidate.digest,
-              auth.digest,
-              auth_shard);
+    fmt::format_to(std::back_inserter(out),
+                   "data_digest {:#x} != data_digest {:#x} from shard {}",
+                   candidate.digest,
+                   auth.digest,
+                   auth_shard);
     error = true;
     obj_result.set_data_digest_mismatch();
   }
 
-  if (auth.omap_digest_present && candidate.omap_digest_present &&
+  if (m_is_replicated && auth.omap_digest_present &&
+      candidate.omap_digest_present &&
       auth.omap_digest != candidate.omap_digest) {
-    format_to(std::back_inserter(out),
-              "{}omap_digest {:#x} != omap_digest {:#x} from shard {}",
-              sep(error),
-              candidate.omap_digest,
-              auth.omap_digest,
-              auth_shard);
+    fmt::format_to(std::back_inserter(out),
+                   "{}omap_digest {:#x} != omap_digest {:#x} from shard {}",
+                   sep(error),
+                   candidate.omap_digest,
+                   auth.omap_digest,
+                   auth_shard);
     obj_result.set_omap_digest_mismatch();
   }
 
@@ -1195,24 +1611,24 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
   if (m_is_replicated) {
     if (auth_oi.is_data_digest() && candidate.digest_present &&
         auth_oi.data_digest != candidate.digest) {
-      format_to(std::back_inserter(out),
-                "{}data_digest {:#x} != data_digest {:#x} from auth oi {}",
-                sep(error),
-                candidate.digest,
-                auth_oi.data_digest,
-                auth_oi);
+      fmt::format_to(std::back_inserter(out),
+                     "{}data_digest {:#x} != data_digest {:#x} from auth oi {}",
+                     sep(error),
+                     candidate.digest,
+                     auth_oi.data_digest,
+                     auth_oi);
       shard_result.set_data_digest_mismatch_info();
     }
 
     // for replicated:
     if (auth_oi.is_omap_digest() && candidate.omap_digest_present &&
         auth_oi.omap_digest != candidate.omap_digest) {
-      format_to(std::back_inserter(out),
-                "{}omap_digest {:#x} != omap_digest {:#x} from auth oi {}",
-                sep(error),
-                candidate.omap_digest,
-                auth_oi.omap_digest,
-                auth_oi);
+      fmt::format_to(std::back_inserter(out),
+                     "{}omap_digest {:#x} != omap_digest {:#x} from auth oi {}",
+                     sep(error),
+                     candidate.omap_digest,
+                     auth_oi.omap_digest,
+                     auth_oi);
       shard_result.set_omap_digest_mismatch_info();
     }
   }
@@ -1232,36 +1648,65 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
 
     auto can_attr = candidate.attrs.find(OI_ATTR);
     ceph_assert(can_attr != candidate.attrs.end());
-    bufferlist can_bl;
-    can_bl.push_back(can_attr->second);
+    const bufferlist& can_bl = can_attr->second;
 
-    auto auth_attr = auth.attrs.find(OI_ATTR);
-    ceph_assert(auth_attr != auth.attrs.end());
-    bufferlist auth_bl;
-    auth_bl.push_back(auth_attr->second);
+    shard_id_t rel_shard = m_is_optimized_ec
+                               ? m_pg.get_ec_sinfo().get_rel_shard(shard.shard)
+                               : shard.shard;
 
-    if (!can_bl.contents_equal(auth_bl)) {
-      format_to(std::back_inserter(out), "{}object info inconsistent ", sep(error));
-      obj_result.set_object_info_inconsistency();
+    if (auth_oi.get_version_for_shard(rel_shard) == auth_oi.version) {
+      // The expected version of the shard and the authoritative shard are the
+      // same, so we can do a simple memcmp of the OI attr.
+      auto auth_attr = auth.attrs.find(OI_ATTR);
+      ceph_assert(auth_attr != auth.attrs.end());
+      const bufferlist& auth_bl = auth_attr->second;
+
+      if (!can_bl.contents_equal(auth_bl)) {
+        object_info_t oi(can_bl);
+        fmt::format_to(std::back_inserter(out),
+                       "{}object info inconsistent auth_oi={} candidate_oi={}",
+                       sep(error), auth_oi, oi);
+        obj_result.set_object_info_inconsistency();
+      }
+    } else try {
+      // This means that this shard is expected to have an old copy of the IO
+      // so the buffer comparison above will not work. The authoritative shard
+      // contains the correct version number, so we check that matches.  We
+      // also check the size, as that is the only other piece of data that the
+      // nonprimary OIs require.
+      object_info_t oi(can_bl);
+      if (oi.version != auth_oi.get_version_for_shard(rel_shard) ||
+            oi.size != auth_oi.size) {
+        fmt::format_to(std::back_inserter(out),
+                       "{}object info version incorrect auth_oi={} candidate_oi={}",
+                       sep(error), auth_oi, oi);
+        obj_result.set_object_info_inconsistency();
+      }
+    } catch (ceph::buffer::error& e) {
+        // Can the above actually fail?  Out of paranoia, mark as inconsistent.
+        fmt::format_to(std::back_inserter(out),
+                "{}object info corrupt auth_oi={}",
+                sep(error), auth_oi);
+        obj_result.set_object_info_inconsistency();
     }
   }
 
-  if (has_snapset) {
+  if (has_snapset && !m_pg.get_is_nonprimary_shard(shard)) {
     if (!shard_result.has_snapset_missing() &&
         !shard_result.has_snapset_corrupted()) {
 
       auto can_attr = candidate.attrs.find(SS_ATTR);
       ceph_assert(can_attr != candidate.attrs.end());
-      bufferlist can_bl;
-      can_bl.push_back(can_attr->second);
+      const bufferlist& can_bl = can_attr->second;
 
       auto auth_attr = auth.attrs.find(SS_ATTR);
       ceph_assert(auth_attr != auth.attrs.end());
-      bufferlist auth_bl;
-      auth_bl.push_back(auth_attr->second);
+      const bufferlist& auth_bl = auth_attr->second;
 
       if (!can_bl.contents_equal(auth_bl)) {
-        format_to(std::back_inserter(out), "{}snapset inconsistent ", sep(error));
+        fmt::format_to(std::back_inserter(out),
+		       "{}snapset inconsistent ",
+		       sep(error));
         obj_result.set_snapset_inconsistency();
       }
     }
@@ -1269,22 +1714,24 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
 
   // ------------------------------------------------------------------------
 
-  if (!m_is_replicated) {
+  // Only EC can have hinfo
+  // There the below if statement will only be entered true for EC objects
+  if (m_pg.get_is_hinfo_required() && !m_pg.get_is_nonprimary_shard(shard)) {
     if (!shard_result.has_hinfo_missing() &&
         !shard_result.has_hinfo_corrupted()) {
 
-      auto can_hi = candidate.attrs.find(ECUtil::get_hinfo_key());
+      auto can_hi = candidate.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
       ceph_assert(can_hi != candidate.attrs.end());
-      bufferlist can_bl;
-      can_bl.push_back(can_hi->second);
+      const bufferlist& can_bl = can_hi->second;
 
-      auto auth_hi = auth.attrs.find(ECUtil::get_hinfo_key());
+      auto auth_hi = auth.attrs.find(ECLegacy::ECUtilL::get_hinfo_key());
       ceph_assert(auth_hi != auth.attrs.end());
-      bufferlist auth_bl;
-      auth_bl.push_back(auth_hi->second);
+      const bufferlist& auth_bl = auth_hi->second;
 
       if (!can_bl.contents_equal(auth_bl)) {
-        format_to(std::back_inserter(out), "{}hinfo inconsistent ", sep(error));
+        fmt::format_to(std::back_inserter(out),
+		       "{}hinfo inconsistent ",
+		       sep(error));
         obj_result.set_hinfo_inconsistency();
       }
     }
@@ -1293,25 +1740,28 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
   // ------------------------------------------------------------------------
 
   // sizes:
-
-  uint64_t oi_size = logical_to_ondisk_size(auth_oi.size);
+  uint64_t oi_size = logical_to_ondisk_size(auth_oi.size, shard.shard,
+  candidate.attrs.contains(ECUtil::get_hinfo_key()),
+  candidate.size);
   if (oi_size != candidate.size) {
-    format_to(std::back_inserter(out),
-              "{}size {} != size {} from auth oi {}",
-              sep(error),
-              candidate.size,
-              oi_size,
-              auth_oi);
+    fmt::format_to(std::back_inserter(out),
+                   "{}size {} != size {} from auth oi {}",
+                   sep(error),
+                   candidate.size,
+                   oi_size,
+                   auth_oi);
     shard_result.set_size_mismatch_info();
   }
 
-  if (auth.size != candidate.size) {
-    format_to(std::back_inserter(out),
-              "{}size {} != size {} from shard {}",
-              sep(error),
-              candidate.size,
-              auth.size,
-              auth_shard);
+  // In optimized EC, the different shards are of different sizes, so this test
+  // does not work.  All sizes should have been checked above.
+  if (!m_pg.get_is_ec_optimized() && auth.size != candidate.size) {
+    fmt::format_to(std::back_inserter(out),
+                   "{}size {} != size {} from shard {}",
+                   sep(error),
+                   candidate.size,
+                   auth.size,
+                   auth_shard);
     obj_result.set_size_mismatch();
   }
 
@@ -1320,44 +1770,56 @@ bool ScrubBackend::compare_obj_details(pg_shard_t auth_shard,
   if (candidate.size > m_conf->osd_max_object_size &&
       !obj_result.has_size_too_large()) {
 
-    format_to(std::back_inserter(out),
-              "{}size {} > {} is too large",
-              sep(error),
-              candidate.size,
-              m_conf->osd_max_object_size);
+    fmt::format_to(std::back_inserter(out),
+                   "{}size {} > {} is too large",
+                   sep(error),
+                   candidate.size,
+                   m_conf->osd_max_object_size);
     obj_result.set_size_too_large();
   }
 
   // ------------------------------------------------------------------------
 
   // comparing the attributes:
+  // Other than OI, Only potential primaries have the attribues.
 
-  for (const auto& [k, v] : auth.attrs) {
-    if (k == OI_ATTR || k[0] != '_') {
-      // We check system keys separately
-      continue;
+  if (!m_pg.get_is_nonprimary_shard(shard)) {
+    for (const auto& [k, v] : auth.attrs) {
+      if (k == OI_ATTR || k[0] != '_') {
+        // We check system keys separately
+        continue;
+      }
+
+      auto cand = candidate.attrs.find(k);
+      if (cand == candidate.attrs.end()) {
+        fmt::format_to(std::back_inserter(out),
+                       "{}attr name mismatch '{}'",
+                       sep(error),
+                       k);
+        obj_result.set_attr_name_mismatch();
+      } else if (!cand->second.contents_equal(v)) {
+        fmt::format_to(std::back_inserter(out),
+                       "{}attr value mismatch '{}'",
+                       sep(error),
+                       k);
+        obj_result.set_attr_value_mismatch();
+      }
     }
 
-    auto cand = candidate.attrs.find(k);
-    if (cand == candidate.attrs.end()) {
-      format_to(std::back_inserter(out), "{}attr name mismatch '{}'", sep(error), k);
-      obj_result.set_attr_name_mismatch();
-    } else if (cand->second.cmp(v)) {
-      format_to(std::back_inserter(out), "{}attr value mismatch '{}'", sep(error), k);
-      obj_result.set_attr_value_mismatch();
-    }
-  }
+    for (const auto& [k, v] : candidate.attrs) {
+      if (k == OI_ATTR || k[0] != '_') {
+        // We check system keys separately
+        continue;
+      }
 
-  for (const auto& [k, v] : candidate.attrs) {
-    if (k == OI_ATTR || k[0] != '_') {
-      // We check system keys separately
-      continue;
-    }
-
-    auto in_auth = auth.attrs.find(k);
-    if (in_auth == auth.attrs.end()) {
-      format_to(std::back_inserter(out), "{}attr name mismatch '{}'", sep(error), k);
-      obj_result.set_attr_name_mismatch();
+      auto in_auth = auth.attrs.find(k);
+      if (in_auth == auth.attrs.end()) {
+        fmt::format_to(std::back_inserter(out),
+		       "{}attr name mismatch '{}'",
+		       sep(error),
+		       k);
+        obj_result.set_attr_name_mismatch();
+      }
     }
   }
 
@@ -1405,7 +1867,7 @@ static inline bool doing_clones(
  *              [Snapset clones 4]
  * EOL                  obj4 snap 4, (expected)
  */
-void ScrubBackend::scrub_snapshot_metadata(ScrubMap& map)
+void ScrubBackend::scrub_snapshot_metadata(ScrubMap& map, const pg_shard_t &srd)
 {
   dout(10) << __func__ << " num stat obj "
 	   << m_pg.get_pg_info(ScrubberPasskey{}).stats.stats.sum.num_objects
@@ -1448,10 +1910,8 @@ void ScrubBackend::scrub_snapshot_metadata(ScrubMap& map)
       this_chunk->m_error_counts.shallow_errors++;
       soid_error.set_info_missing();
     } else {
-      bufferlist bv;
-      bv.push_back(p->second.attrs[OI_ATTR]);
       try {
-        oi = object_info_t(bv);
+        oi = object_info_t(std::as_const(p->second.attrs[OI_ATTR]));
       } catch (ceph::buffer::error& e) {
         oi = std::nullopt;
         clog.error() << m_mode_desc << " " << m_pg_id << " " << soid
@@ -1464,12 +1924,17 @@ void ScrubBackend::scrub_snapshot_metadata(ScrubMap& map)
     }
 
     if (oi) {
-      if (logical_to_ondisk_size(oi->size) != p->second.size) {
+      bool has_hinfo = p->second.attrs.contains(
+        ECLegacy::ECUtilL::get_hinfo_key());
+      if (logical_to_ondisk_size(oi->size, srd.shard, has_hinfo, p->second.size)
+          != p->second.size) {
         clog.error() << m_mode_desc << " " << m_pg_id << " " << soid
                       << " : on disk size (" << p->second.size
                       << ") does not match object info size (" << oi->size
                       << ") adjusted for ondisk to ("
-                      << logical_to_ondisk_size(oi->size) << ")";
+                      << logical_to_ondisk_size(oi->size, srd.shard,
+                                                has_hinfo, p->second.size)
+                      << ")";
         soid_error.set_size_mismatch();
         this_chunk->m_error_counts.shallow_errors++;
       }
@@ -1577,13 +2042,11 @@ void ScrubBackend::scrub_snapshot_metadata(ScrubMap& map)
         snapset = std::nullopt;
         head_error.set_snapset_missing();
       } else {
-        bufferlist bl;
-        bl.push_back(p->second.attrs[SS_ATTR]);
-        auto blp = bl.cbegin();
+        auto blp = p->second.attrs[SS_ATTR].cbegin();
         try {
           snapset = SnapSet();  // Initialize optional<> before decoding into it
           decode(*snapset, blp);
-          head_error.ss_bl.push_back(p->second.attrs[SS_ATTR]);
+          head_error.ss_bl.append(p->second.attrs[SS_ATTR]);
         } catch (ceph::buffer::error& e) {
           snapset = std::nullopt;
           clog.error() << m_mode_desc << " " << m_pg_id << " " << soid
@@ -1763,52 +2226,52 @@ std::vector<snap_mapper_fix_t> ScrubBackend::scan_snaps(
   // in this function
   dout(15) << "_scan_snaps starts" << dendl;
 
-  for (auto i = smap.objects.rbegin(); i != smap.objects.rend(); ++i) {
+  if (!m_pg.get_is_nonprimary_shard(m_pg_whoami)) {
+    for (auto i = smap.objects.rbegin(); i != smap.objects.rend(); ++i) {
 
-    const hobject_t& hoid = i->first;
-    ScrubMap::object& o = i->second;
+      const hobject_t& hoid = i->first;
+      ScrubMap::object& o = i->second;
 
-    dout(20) << __func__ << " " << hoid << dendl;
+      dout(20) << __func__ << " " << hoid << dendl;
 
-    ceph_assert(!hoid.is_snapdir());
+      ceph_assert(!hoid.is_snapdir());
 
-    if (hoid.is_head()) {
-      // parse the SnapSet
-      bufferlist bl;
-      if (o.attrs.find(SS_ATTR) == o.attrs.end()) {
-	// no snaps for this head
-	continue;
-      }
-      bl.push_back(o.attrs[SS_ATTR]);
-      auto p = bl.cbegin();
-      try {
-	decode(snapset, p);
-      } catch (...) {
-	dout(20) << fmt::format("{}: failed to decode the snapset ({})",
-				__func__,
-				hoid)
-		 << dendl;
-	continue;
-      }
-      head = hoid.get_head();
-      continue;
-    }
-
-    /// \todo document why guaranteed to have initialized 'head' at this point
-
-    if (hoid.snap < CEPH_MAXSNAP) {
-
-      if (hoid.get_head() != head) {
-        derr << __func__ << " no head for " << hoid << " (have " << head << ")"
-             << dendl;
+      if (hoid.is_head()) {
+        // parse the SnapSet
+        if (o.attrs.find(SS_ATTR) == o.attrs.end()) {
+          // no snaps for this head
+          continue;
+        }
+        auto p = o.attrs[SS_ATTR].cbegin();
+        try {
+          decode(snapset, p);
+        } catch (...) {
+          dout(20) << fmt::format("{}: failed to decode the snapset ({})",
+                                  __func__,
+                                  hoid)
+                   << dendl;
+          continue;
+        }
+        head = hoid.get_head();
         continue;
       }
 
-      // the 'hoid' is a clone hoid at this point. The 'snapset' below was taken
-      // from the corresponding head hoid.
-      auto maybe_fix_order = scan_object_snaps(hoid, snapset, snaps_getter);
-      if (maybe_fix_order) {
-        out_orders.push_back(std::move(*maybe_fix_order));
+      /// \todo document why guaranteed to have initialized 'head' at this point
+
+      if (hoid.snap < CEPH_MAXSNAP) {
+
+        if (hoid.get_head() != head) {
+          derr << __func__ << " no head for " << hoid << " (have " << head << ")"
+               << dendl;
+          continue;
+        }
+
+        // the 'hoid' is a clone hoid at this point. The 'snapset' below was taken
+        // from the corresponding head hoid.
+        auto maybe_fix_order = scan_object_snaps(hoid, snapset, snaps_getter);
+        if (maybe_fix_order) {
+          out_orders.push_back(std::move(*maybe_fix_order));
+        }
       }
     }
   }

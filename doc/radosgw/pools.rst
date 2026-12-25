@@ -1,33 +1,38 @@
+.. _radosgw-pools:
+
 =====
 Pools
 =====
 
+.. meta::
+   :description: What pools a Ceph Object Gateway (RGW) creates and uses, how their default PG counts need tuning, and how zone pool names and RADOS namespaces are formed.
+   :ceph-page-type: concept
+
 The Ceph Object Gateway uses several pools for its various storage needs,
 which are listed in the Zone object (see ``radosgw-admin zone get``). A
 single zone named ``default`` is created automatically with pool names
-starting with ``default.rgw.``, but a `Multisite Configuration`_ will have
-multiple zones.
+starting with ``default.rgw.``, but a :ref:`Multisite Configuration <multisite>`
+will have multiple zones.
+
+.. toctree::
+   :maxdepth: 1
+
+   Pool Placement and Storage Classes <placement>
 
 Tuning
 ======
 
-When ``radosgw`` first tries to operate on a zone pool that does not
-exist, it will create that pool with the default values from
-``osd pool default pg num`` and ``osd pool default pgp num``. These defaults
-are sufficient for some pools, but others (especially those listed in
-``placement_pools`` for the bucket index and data) will require additional
-tuning. We recommend using the `Ceph Placement Group’s per Pool
-Calculator <https://old.ceph.com/pgcalc/>`__ to calculate a suitable number of
-placement groups for these pools. See
-`Pools <http://docs.ceph.com/en/latest/rados/operations/pools/#pools>`__
-for details on pool creation.
+When ``radosgw`` first tries to operate on a zone pool that does not exist, it
+will create that pool with the default values from ``osd pool default pg num``
+and ``osd pool default pgp num``. These defaults are sufficient for some pools,
+but others (especially those listed in ``placement_pools`` for the bucket index
+and data) will require additional tuning. See :ref:`rados_pools` for details on
+pool creation.
 
 .. _radosgw-pool-namespaces:
 
 Pool Namespaces
 ===============
-
-.. versionadded:: Luminous
 
 Pool names particular to a zone follow the naming convention
 ``{zone-name}.pool-name``. For example, a zone named ``us-east`` will
@@ -54,4 +59,3 @@ the following pool entries use namespaces of the ``us-east.rgw.meta`` pool::
     "user_swift_pool": "us-east.rgw.meta:users.swift",
     "user_uid_pool": "us-east.rgw.meta:users.uid",
 
-.. _`Multisite Configuration`: ../multisite

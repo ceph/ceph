@@ -3,8 +3,6 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { ReactiveFormsModule } from '@angular/forms';
 import { RouterTestingModule } from '@angular/router/testing';
 
-import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
-import { ToastrModule } from 'ngx-toastr';
 import { of } from 'rxjs';
 
 import { RbdMirroringService } from '~/app/shared/api/rbd-mirroring.service';
@@ -12,6 +10,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
 import { SharedModule } from '~/app/shared/shared.module';
 import { configureTestBed, FormHelper } from '~/testing/unit-test-helper';
 import { BootstrapCreateModalComponent } from './bootstrap-create-modal.component';
+import { CheckboxModule, InputModule, ModalModule, SelectModule } from 'carbon-components-angular';
 
 describe('BootstrapCreateModalComponent', () => {
   let component: BootstrapCreateModalComponent;
@@ -27,9 +26,11 @@ describe('BootstrapCreateModalComponent', () => {
       ReactiveFormsModule,
       RouterTestingModule,
       SharedModule,
-      ToastrModule.forRoot()
-    ],
-    providers: [NgbActiveModal]
+      ModalModule,
+      InputModule,
+      SelectModule,
+      CheckboxModule
+    ]
   });
 
   beforeEach(() => {
@@ -65,7 +66,7 @@ describe('BootstrapCreateModalComponent', () => {
   describe('generate token', () => {
     beforeEach(() => {
       spyOn(rbdMirroringService, 'refresh').and.stub();
-      spyOn(component.activeModal, 'close').and.callThrough();
+      spyOn(component, 'closeModal').and.callThrough();
       fixture.detectChanges();
     });
 
@@ -76,6 +77,11 @@ describe('BootstrapCreateModalComponent', () => {
     });
 
     it('should generate a bootstrap token', () => {
+      const copyBtn = fixture.debugElement.nativeElement.querySelector(
+        'cd-copy-2-clipboard-button button'
+      );
+      expect(copyBtn.disabled).toBe(true);
+
       spyOn(rbdMirroringService, 'setSiteName').and.callFake(() => of({ site_name: 'new-site-A' }));
       spyOn(rbdMirroringService, 'updatePool').and.callFake(() => of({}));
       spyOn(rbdMirroringService, 'createBootstrapToken').and.callFake(() => of({ token: 'token' }));
@@ -94,6 +100,9 @@ describe('BootstrapCreateModalComponent', () => {
       });
       expect(rbdMirroringService.createBootstrapToken).toHaveBeenCalledWith('pool3');
       expect(component.createBootstrapForm.getValue('token')).toBe('token');
+
+      fixture.detectChanges();
+      expect(copyBtn.disabled).toBe(false);
     });
   });
 

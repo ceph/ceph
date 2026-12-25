@@ -1,0 +1,60 @@
+@use './src/styles/vendor/variables' as vv;
+@use '@carbon/colors';
+@use '@carbon/layout';
+
+cd-sidebar-layout {
+  display: block;
+}
+
+.sidebar-layout--full {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+.sidebar-layout-container {
+  padding-right: var(--cds-spacing-07);
+  background-color: var(--cds-background);
+}
+
+.sidebar-layout-shell {
+  position: relative;
+  min-height: 100vh;
+}
+
+.sidebar-layout-nav {
+  background-color: var(--cds-layer-03);
+  position: sticky !important;
+  top: 0;
+  height: calc(100vh - vv.$navbar-height);
+  width: layout.rem(272px);
+  float: left;
+  z-index: 10;
+  overflow-y: auto;
+
+  .cds--side-nav__icon:not(.cds--side-nav__submenu-chevron) {
+    display: none;
+  }
+}
+
+.sidebar-layout-main {
+  margin-left: layout.rem(272px);
+  padding-bottom: var(--cds-spacing-07);
+
+  &.no-sidebar {
+    margin-left: var(--cds-spacing-05);
+  }
+
+  .cds--table-toolbar {
+    background-color: var(--cds-layer-03);
+  }
+
+  .cds--data-table tbody {
+    background-color: var(--cds-layer-03);
+  }
+
+  .cds--pagination {
+    background-color: var(--cds-layer-03);
+  }
+}

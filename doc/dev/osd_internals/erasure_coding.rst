@@ -85,3 +85,8 @@ Table of contents
    Developer notes <erasure_coding/developer_notes>
    Jerasure plugin <erasure_coding/jerasure>
    High level design document <erasure_coding/ecbackend>
+   Erasure coding enhancements design document <erasure_coding/enhancements>
+   Direct reads design document <erasure_coding/direct_reads>
+   Sparse reads and logical allocation design <erasure_coding/sparse_reads>
+   EC Stretch Cluster design document <erasure_coding/ec_stretch_cluster>
+   Client support (RBD, RGW, CephFS) <erasure_coding/client_support>

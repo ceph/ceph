@@ -3,30 +3,48 @@
 iostat
 ======
 
-This module shows the current throughput and IOPS done on the Ceph cluster.
+.. meta::
+   :description: Print cluster throughput and IOPS with the ceph iostat command: enable the Manager iostat module, then get a new line every second or at a period that you set.
+   :ceph-page-type: procedure
+
+The ``iostat`` module reports metrics for cluster throughput and IOPS.
 
 Enabling
 --------
 
-To check if the *iostat* module is enabled, run::
+To determine whether the ``iostat`` module is enabled, run the following
+command:
 
-  ceph mgr module ls
+.. prompt:: bash #
 
-The module can be enabled with::
+   ceph mgr module ls
 
-  ceph mgr module enable iostat
+To enable the ``iostat`` module, run the following command:
 
-To execute the module, run::
+.. prompt:: bash #
 
-  ceph iostat
+   ceph mgr module enable iostat
+
+To print the statistics, run the following command. It prints a new line every
+second until you stop it:
+
+.. prompt:: bash #
+
+   ceph iostat
 
 To change the frequency at which the statistics are printed, use the ``-p``
-option::
+option:
 
-  ceph iostat -p <period in seconds>
+.. prompt:: bash #
 
-For example, use the following command to print the statistics every 5 seconds::
+   ceph iostat -p <period in seconds>
 
-  ceph iostat -p 5
+For example, use the following command to print the statistics every 5
+seconds:
 
-To stop the module, press Ctrl-C.
+.. prompt:: bash #
+
+   ceph iostat -p 5
+
+To stop the output, press ``Ctrl-C``. This ends only the ``ceph`` command; the
+``iostat`` module keeps running in the Manager.

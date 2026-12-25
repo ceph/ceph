@@ -1,13 +1,17 @@
+import enum
 import logging
 import os
 import asyncio
+import concurrent
 from tempfile import NamedTemporaryFile
 from threading import Thread
 from contextlib import contextmanager
 from io import StringIO
 from shlex import quote
-from typing import TYPE_CHECKING, Optional, List, Tuple, Dict, Iterator, TypeVar, Awaitable, Union
+from typing import TYPE_CHECKING, Optional, List, Tuple, Dict, Iterator, TypeVar, Awaitable, Union, Any, Sequence
+from ceph.deployment.hostspec import normalize_hostname
 from orchestrator import OrchestratorError
+from .utils import is_fips_enabled, get_default_ssh_config
 
 try:
     import asyncssh
@@ -17,6 +21,7 @@ except ImportError:
 if TYPE_CHECKING:
     from cephadm.module import CephadmOrchestrator
     from asyncssh.connection import SSHClientConnection
+    from asyncssh.public_key import SSHKeyPair
 
 T = TypeVar('T')
 
@@ -34,13 +39,76 @@ class HostConnectionError(OrchestratorError):
         self.addr = addr
 
 
-DEFAULT_SSH_CONFIG = """
-Host *
-  User root
-  StrictHostKeyChecking no
-  UserKnownHostsFile /dev/null
-  ConnectTimeout=30
-"""
+class RemoteExecutable(str):
+    pass
+
+
+class RemoteCommand:
+    exe: RemoteExecutable
+    args: List[str]
+
+    def __init__(self, exe: RemoteExecutable, args: Optional[List[str]] = None) -> None:
+        self.exe = exe
+        self.args = args or []
+
+    def __iter__(self) -> Iterator[str]:
+        yield str(self.exe)
+        for arg in self.args:
+            yield arg
+
+    def quoted(self) -> Iterator[str]:
+        return (quote(a) for a in self)
+
+    def __str__(self) -> str:
+        return " ".join(self.quoted())
+
+    def __repr__(self) -> str:
+        # handy when debugging tests
+        return f'<RemoteCommand>({self.exe!r}, {self.args!r})'
+
+    def __eq__(self, other: object) -> bool:
+        # handy when working with unit tests
+        if not isinstance(other, self.__class__):
+            return NotImplemented
+        return other.exe == self.exe and other.args == self.args
+
+
+class RemoteSudoCommand(RemoteCommand):
+    use_sudo: bool = True
+
+    def __init__(
+        self, exe: RemoteExecutable, args: List[str], use_sudo: bool = True
+    ) -> None:
+        super().__init__(exe, args)
+        self.use_sudo = use_sudo
+
+    def __iter__(self) -> Iterator[str]:
+        if self.use_sudo:
+            yield 'sudo'
+        for a in super().__iter__():
+            yield a
+
+    @classmethod
+    def wrap(
+        cls, other: RemoteCommand, use_sudo: bool = True
+    ) -> 'RemoteSudoCommand':
+        return cls(other.exe, other.args, use_sudo)
+
+
+class Executables(RemoteExecutable, enum.Enum):
+    CHMOD = RemoteExecutable('chmod')
+    CHOWN = RemoteExecutable('chown')
+    LS = RemoteExecutable('ls')
+    MKDIR = RemoteExecutable('mkdir')
+    MV = RemoteExecutable('mv')
+    RM = RemoteExecutable('rm')
+    SYSCTL = RemoteExecutable('sysctl')
+    TOUCH = RemoteExecutable('touch')
+    TRUE = RemoteExecutable('true')
+    INVOKER = RemoteExecutable('/usr/libexec/cephadm_invoker.py')
+
+    def __str__(self) -> str:
+        return self.value
 
 
 class EventLoopThread(Thread):
@@ -52,81 +120,227 @@ class EventLoopThread(Thread):
         super().__init__(target=self._loop.run_forever)
         self.start()
 
-    def get_result(self, coro: Awaitable[T]) -> T:
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+    def get_result(self, coro: Awaitable[T], timeout: Optional[int] = None) -> T:
+        # useful to note: This "run_coroutine_threadsafe" returns a
+        # concurrent.futures.Future, rather than an asyncio.Future. They are
+        # fairly similar but have a few differences, notably in our case
+        # that the result function of a concurrent.futures.Future accepts
+        # a timeout argument
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            return future.result(timeout)
+        except (asyncio.TimeoutError, concurrent.futures.TimeoutError):
+            # try to cancel the task before raising the exception further up
+            future.cancel()
+            raise
+
+    def spawn(self, coro: Awaitable[T]) -> 'concurrent.futures.Future':
+        """Start coro on the event loop without waiting for it.
+
+        Unlike get_result() this never blocks the calling thread and never
+        cancels the coroutine on a timeout. The returned
+        concurrent.futures.Future is safe to poll from other threads with
+        done()/result().
+        """
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
 
 class SSHManager:
 
+    # Retry count for connection/channel errors - easy to change
+    SSH_RETRY_COUNT = 3
+
+    # SSH Channel Open Error codes (from RFC 4254)
+    # Only retry on transient/recoverable errors
+    CHANNEL_OPEN_RECOVERABLE_CODES = {
+        2,  # OPEN_CONNECT_FAILED - connection to target failed (may be transient)
+        4,  # OPEN_RESOURCE_SHORTAGE - server lacks resources (may clear up)
+    }
+
     def __init__(self, mgr: "CephadmOrchestrator"):
         self.mgr: "CephadmOrchestrator" = mgr
         self.cons: Dict[str, "SSHClientConnection"] = {}
+        # cephadm SSH identity, loaded by _reconfig_ssh()
+        self._client_keys: Optional[Sequence["SSHKeyPair"]] = None
+        # address each cached connection was opened to
+        self._con_addrs: Dict[str, str] = {}
+        # serializes opening a connection to a host, see _remote_connection()
+        self._con_locks: Dict[str, asyncio.Lock] = {}
+        # bumped by the resets of all connections and of each host's: a
+        # connection opened across a reset is not kept, see _remote_connection()
+        self._cons_generation = 0
+        self._con_generations: Dict[str, int] = {}
+
+    def _is_conn_valid(self, conn: "SSHClientConnection") -> bool:
+        """Safely check if an AsyncSSH connection is still valid and usable."""
+        try:
+            if conn is None:
+                return False
+            if hasattr(conn, "is_connected") and not conn.is_connected():
+                return False
+            if hasattr(conn, "is_closing") and conn.is_closing():
+                return False
+            if hasattr(conn, "is_closed") and callable(conn.is_closed) and conn.is_closed():
+                return False
+            return True
+        except Exception:
+            return False
 
     async def _remote_connection(self,
                                  host: str,
                                  addr: Optional[str] = None,
                                  ) -> "SSHClientConnection":
-        if not self.cons.get(host) or host not in self.mgr.inventory:
-            if not addr and host in self.mgr.inventory:
-                addr = self.mgr.inventory.get_addr(host)
+        """Return the connection to a host, opening it if needed.
 
-            if not addr:
-                raise OrchestratorError("host address is empty")
+        One connection per host, shared by all the commands for the host
+        (each command or SFTP session is a channel of the connection). It
+        is reused as long as it is open and was opened to the same address,
+        including for a host not in the inventory yet: checking a new host
+        and copying the cephadm binary to it runs about a dozen commands.
+        A connection to another address (a host re-added or checked with a
+        new address) is closed and replaced.
+        """
+        # Without the lock, concurrent commands for a host that find no
+        # usable connection would each open one, and all but the last
+        # cached one would be left open.
+        lock = self._con_locks.setdefault(host, asyncio.Lock())
+        async with lock:
+            while True:
+                conn_addr = addr
+                if not conn_addr and host in self.mgr.inventory:
+                    conn_addr = self.mgr.inventory.get_addr(host)
+                if not conn_addr:
+                    raise OrchestratorError("host address is empty")
 
-            assert self.mgr.ssh_user
-            n = self.mgr.ssh_user + '@' + addr
-            logger.debug("Opening connection to {} with ssh options '{}'".format(
-                n, self.mgr._ssh_options))
+                existing_conn = self.cons.get(host)
+                if existing_conn:
+                    if not self._is_conn_valid(existing_conn):
+                        logger.debug(f'Existing connection to {host} is invalid, creating new connection')
+                        await self._reset_con(host, existing_conn)
+                    elif self._con_addrs.get(host) != conn_addr:
+                        logger.debug(f'Existing connection to {host} is to '
+                                     f'{self._con_addrs.get(host)}, not {conn_addr}: replacing it')
+                        await self._reset_con(host, existing_conn)
+                    else:
+                        self.mgr.offline_hosts_remove(host)
+                        return existing_conn
 
-            asyncssh.set_log_level('DEBUG')
-            asyncssh.set_debug_level(3)
-
-            with self.redirect_log(host, addr):
-                try:
-                    ssh_options = asyncssh.SSHClientConnectionOptions(
-                        keepalive_interval=7, keepalive_count_max=3)
-                    conn = await asyncssh.connect(addr, username=self.mgr.ssh_user, client_keys=[self.mgr.tkey.name],
-                                                  known_hosts=None, config=[self.mgr.ssh_config_fname],
-                                                  preferred_auth=['publickey'], options=ssh_options)
-                except OSError:
-                    raise
-                except asyncssh.Error:
-                    raise
-                except Exception:
-                    raise
-            self.cons[host] = conn
+                generation = self._con_generation(host)
+                conn = await self._connect(host, conn_addr)
+                self.cons[host] = conn
+                self._con_addrs[host] = conn_addr
+                if generation == self._con_generation(host):
+                    break
+                # The connections to the host were reset while this one was
+                # being opened (host removed or its address changed, SSH
+                # key, user or config changed): it may use the old settings.
+                # Close it and start over, as if this call came after the
+                # reset: the address is looked up again, so a removed host
+                # fails and a new address is used. The generation is checked
+                # after the connection is cached: _reset_cons() runs in
+                # another thread, and closes whatever it finds cached once
+                # it has bumped the generation.
+                logger.debug(f'Connections to {host} were reset while connecting: starting over')
+                await self._reset_con(host, conn)
 
         self.mgr.offline_hosts_remove(host)
 
-        return self.cons[host]
+        return conn
+
+    async def _connect(self, host: str, addr: str) -> "SSHClientConnection":
+        local_fips = is_fips_enabled()
+        target_fips = self.mgr.cache.get_host_fips_enabled(host)
+        logger.debug(
+            'FIPS state for SSH connection to %s: local=%s, target=%s',
+            host,
+            local_fips,
+            target_fips,
+        )
+
+        if local_fips and self.mgr.ssh_pub:
+            key_parts = self.mgr.ssh_pub.strip().split(maxsplit=1)
+
+            if key_parts and key_parts[0] == 'ssh-ed25519':
+                raise HostConnectionError(
+                    'The configured cephadm SSH identity uses ED25519, '
+                    'which is not supported when FIPS mode is enabled. '
+                    'Replace the cephadm SSH identity with an RSA key.',
+                    host,
+                    addr,
+                )
+
+        assert self.mgr.ssh_user
+        n = self.mgr.ssh_user + '@' + addr
+        logger.debug("Opening connection to {} with ssh options '{}'".format(
+            n, self.mgr._ssh_options))
+
+        asyncssh.set_log_level(self.mgr.asyncssh_log_level)
+        # asyncssh.set_debug_level() only accepts 1-3, so 0 (the "no extra
+        # verbosity" default) maps to asyncssh's minimum of 1. Debug output
+        # is turned off via asyncssh_log_level (INFO/WARNING/ERROR)
+
+        asyncssh.set_debug_level(self.mgr.asyncssh_debug_level
+                                 if self.mgr.asyncssh_debug_level > 0 else 1)
+
+        with self.redirect_log(host, addr):
+            try:
+                ssh_options = asyncssh.SSHClientConnectionOptions(
+                    keepalive_interval=self.mgr.ssh_keepalive_interval,
+                    keepalive_count_max=self.mgr.ssh_keepalive_count_max
+                )
+                # the identity loaded by _reconfig_ssh(); the key file if
+                # it could not be loaded (the error is then reported here)
+                client_keys: Sequence[Union[str, "SSHKeyPair"]]
+                if self._client_keys:
+                    client_keys = self._client_keys
+                else:
+                    client_keys = [self.mgr.tkey.name]
+                conn = await asyncssh.connect(addr, username=self.mgr.ssh_user, client_keys=client_keys,
+                                              known_hosts=None, config=[self.mgr.ssh_config_fname],
+                                              preferred_auth=['publickey'], options=ssh_options)
+            except OSError:
+                raise
+            except asyncssh.Error:
+                raise
+            except Exception:
+                raise
+        return conn
 
     @contextmanager
     def redirect_log(self, host: str, addr: str) -> Iterator[None]:
         log_string = StringIO()
         ch = logging.StreamHandler(log_string)
-        ch.setLevel(logging.INFO)
+        # No handler-level filter: asyncssh_log_level governs capture via the logger.
+        # Do not add ch.setLevel() here; it would be a second, tighter gate that
+        # silently drops records the logger already allowed.
         asyncssh_logger.addHandler(ch)
 
         try:
             yield
         except OSError as e:
-            self.mgr.offline_hosts.add(host)
+            self.mgr.offline_hosts.add(normalize_hostname(host))
             log_content = log_string.getvalue()
-            msg = f"Can't communicate with remote host `{addr}`, possibly because python3 is not installed there or you are missing NOPASSWD in sudoers. {str(e)}"
+            msg = f"Can't communicate with remote host `{addr}`, possibly because the host is not reachable or python3 is not installed on the host. {str(e)}"
             logger.exception(msg)
+            if log_content:
+                logger.debug(f'SSH log for {host} ({addr}): {log_content}')
             raise HostConnectionError(msg, host, addr)
         except asyncssh.Error as e:
-            self.mgr.offline_hosts.add(host)
+            self.mgr.offline_hosts.add(normalize_hostname(host))
             log_content = log_string.getvalue()
-            msg = f'Failed to connect to {host} ({addr}). {str(e)}' + '\n' + f'Log: {log_content}'
-            logger.debug(msg)
+            msg = f'Failed to connect to {host} ({addr}). {str(e)}'
+            logger.exception(msg)
+            if log_content:
+                logger.debug(f'SSH log for {host} ({addr}): {log_content}')
             raise HostConnectionError(msg, host, addr)
         except Exception as e:
-            self.mgr.offline_hosts.add(host)
+            self.mgr.offline_hosts.add(normalize_hostname(host))
             log_content = log_string.getvalue()
-            logger.exception(str(e))
-            raise HostConnectionError(
-                f'Failed to connect to {host} ({addr}): {repr(e)}' + '\n' f'Log: {log_content}', host, addr)
+            msg = f'Failed to connect to {host} ({addr}): {repr(e)}'
+            logger.exception(msg)
+            if log_content:
+                logger.debug(f'SSH log for {host} ({addr}): {log_content}')
+            raise HostConnectionError(msg, host, addr)
         finally:
             log_string.flush()
             asyncssh_logger.removeHandler(ch)
@@ -135,35 +349,135 @@ class SSHManager:
                           host: str,
                           addr: Optional[str] = None,
                           ) -> "SSHClientConnection":
-        return self.mgr.wait_async(self._remote_connection(host, addr))
+        with self.mgr.async_timeout_handler(host, f'ssh {host} (addr {addr})'):
+            return self.mgr.wait_async(self._remote_connection(host, addr))
+
+    def _enforce_sudo_hardening(
+        self,
+        host: str,
+        cmd_components: RemoteCommand
+    ) -> None:
+        """
+        Enforce that commands are wrapped with invoker when SSH hardening
+        is enabled.
+        """
+        if not self.mgr.sudo_hardening:
+            return
+
+        is_wrapped = (
+            isinstance(cmd_components.exe, RemoteExecutable)
+            and str(cmd_components.exe) == str(Executables.INVOKER)
+        )
+        if not is_wrapped:
+            msg = (f'SSH hardening is enabled but command is not '
+                   f'wrapped with invoker for host {host}. '
+                   f'Command: {cmd_components}')
+            logger.error(msg)
+            raise OrchestratorError(msg)
 
     async def _execute_command(self,
                                host: str,
-                               cmd: List[str],
-                               stdin: Optional[str] = None,
+                               cmd_components: RemoteCommand,
+                               stdin: Optional[Union[str, bytes]] = None,
                                addr: Optional[str] = None,
                                log_command: Optional[bool] = True,
                                ) -> Tuple[str, str, int]:
+
         conn = await self._remote_connection(host, addr)
-        sudo_prefix = "sudo " if self.mgr.ssh_user != 'root' else ""
-        cmd = sudo_prefix + " ".join(quote(x) for x in cmd)
-        if log_command:
-            logger.debug(f'Running command: {cmd}')
+        # Enforce invoker usage if SSH hardening is enabled
+        self._enforce_sudo_hardening(host, cmd_components)
+
+        use_sudo = (self.mgr.ssh_user != 'root')
+        rcmd = RemoteSudoCommand.wrap(cmd_components, use_sudo=use_sudo)
         try:
-            r = await conn.run(f'{sudo_prefix}true', check=True, timeout=5)
-            r = await conn.run(cmd, input=stdin)
-        # handle these Exceptions otherwise you might get a weird error like TypeError: __init__() missing 1 required positional argument: 'reason' (due to the asyncssh error interacting with raise_if_exception)
-        except (asyncssh.ChannelOpenError, asyncssh.ProcessError, Exception) as e:
-            # SSH connection closed or broken, will create new connection next call
-            logger.debug(f'Connection to {host} failed. {str(e)}')
-            await self._reset_con(host)
-            self.mgr.offline_hosts.add(host)
-            if not addr:
-                try:
-                    addr = self.mgr.inventory.get_addr(host)
-                except Exception:
-                    addr = host
-            raise HostConnectionError(f'Unable to reach remote host {host}. {str(e)}', host, addr)
+            address = addr or self.mgr.inventory.get_addr(host)
+        except Exception:
+            address = host
+        if log_command:
+            logger.debug(f'[{host}] Running command: {rcmd}')
+
+        # Retry logic for transient connection/channel errors
+        for attempt in range(self.SSH_RETRY_COUNT):
+            try:
+                run_kw: Dict[str, Any] = {}
+                if stdin is not None:
+                    run_kw['input'] = stdin
+                    # Bytes stdin: use encoding=None (else asyncssh expects str).
+                    if isinstance(stdin, bytes):
+                        run_kw['encoding'] = None
+                r = await conn.run(str(rcmd), **run_kw)
+                break  # Success, exit retry loop
+            # Handle retryable exceptions (connection/channel errors)
+            # Note: handle these Exceptions otherwise you might get a weird error like
+            # TypeError: __init__() missing 1 required positional argument: 'reason'
+            # (due to the asyncssh error interacting with raise_if_exception)
+
+            # Retryable exception types for SSH command execution
+            except (
+                asyncssh.ChannelOpenError,
+                asyncssh.ConnectionLost,
+                asyncssh.DisconnectError,
+                asyncio.TimeoutError,
+                OSError,
+            ) as e:
+                error_type = type(e).__name__
+                logger.exception('Command exection failed with %s', error_type)
+                # For ChannelOpenError, check if the error code is recoverable
+                if isinstance(e, asyncssh.ChannelOpenError):
+                    error_code = getattr(e, 'code', None)
+                    logger.debug(
+                        f'{error_type} (code={error_code}) on attempt '
+                        f'{attempt + 1}/{self.SSH_RETRY_COUNT} '
+                        f'for host {host}: {str(e)}')
+                    # Check if this error code is recoverable/retryable
+                    if error_code not in self.CHANNEL_OPEN_RECOVERABLE_CODES:
+                        # Non-recoverable error code, don't retry
+                        logger.debug(
+                            f'ChannelOpenError code {error_code} is not recoverable, '
+                            f'not retrying for host {host}')
+                        await self._reset_con(host, conn)
+                        self.mgr.offline_hosts.add(normalize_hostname(host))
+                        raise HostConnectionError(
+                            f'Unable to reach remote host {host}. {str(e)}',
+                            host, address)
+                else:
+                    logger.debug(
+                        f'{error_type} on attempt {attempt + 1}/{self.SSH_RETRY_COUNT} '
+                        f'for host {host}: {str(e)}')
+
+                # Reset connection and get a new one for retry
+                await self._reset_con(host, conn)
+                if attempt < self.SSH_RETRY_COUNT - 1:
+                    # Not the last attempt, try to get a new connection
+                    try:
+                        conn = await self._remote_connection(host, addr)
+                    except Exception as conn_e:
+                        logger.debug(
+                            f'Failed to re-establish connection to {host} '
+                            f'on retry: {str(conn_e)}')
+                        # Continue to next attempt, connection will be retried
+                        continue
+                else:
+                    # Last attempt failed, raise the error
+                    self.mgr.offline_hosts.add(normalize_hostname(host))
+                    raise HostConnectionError(
+                        f'Unable to reach remote host {host} after '
+                        f'{self.SSH_RETRY_COUNT} attempts. {str(e)}',
+                        host, address)
+            except asyncssh.ProcessError as e:
+                msg = f"ProcessError cannot execute the command '{rcmd}' on the {host}. {str(e.stderr)}."
+                logger.exception(msg)
+                await self._reset_con(host, conn)
+                self.mgr.offline_hosts.add(normalize_hostname(host))
+                raise HostConnectionError(msg, host, address)
+            except Exception as e:
+                error_type = type(e).__name__
+                msg = (f"Generic error {error_type} while executing command '{rcmd}' "
+                       f"on the host {host}. {str(e)}.")
+                logger.exception(msg)
+                await self._reset_con(host, conn)
+                self.mgr.offline_hosts.add(normalize_hostname(host))
+                raise HostConnectionError(msg, host, address)
 
         def _rstrip(v: Union[bytes, str, None]) -> str:
             if not v:
@@ -183,17 +497,18 @@ class SSHManager:
 
     def execute_command(self,
                         host: str,
-                        cmd: List[str],
-                        stdin: Optional[str] = None,
+                        cmd: RemoteCommand,
+                        stdin: Optional[Union[str, bytes]] = None,
                         addr: Optional[str] = None,
                         log_command: Optional[bool] = True
                         ) -> Tuple[str, str, int]:
-        return self.mgr.wait_async(self._execute_command(host, cmd, stdin, addr, log_command))
+        with self.mgr.async_timeout_handler(host, " ".join(cmd)):
+            return self.mgr.wait_async(self._execute_command(host, cmd, stdin, addr, log_command))
 
     async def _check_execute_command(self,
                                      host: str,
-                                     cmd: List[str],
-                                     stdin: Optional[str] = None,
+                                     cmd: RemoteCommand,
+                                     stdin: Optional[Union[str, bytes]] = None,
                                      addr: Optional[str] = None,
                                      log_command: Optional[bool] = True
                                      ) -> str:
@@ -206,12 +521,38 @@ class SSHManager:
 
     def check_execute_command(self,
                               host: str,
-                              cmd: List[str],
-                              stdin: Optional[str] = None,
+                              cmd: RemoteCommand,
+                              stdin: Optional[Union[str, bytes]] = None,
                               addr: Optional[str] = None,
                               log_command: Optional[bool] = True,
                               ) -> str:
-        return self.mgr.wait_async(self._check_execute_command(host, cmd, stdin, addr, log_command))
+        with self.mgr.async_timeout_handler(host, " ".join(cmd)):
+            return self.mgr.wait_async(self._check_execute_command(host, cmd, stdin, addr, log_command))
+
+    async def _sftp_put(self,
+                        host: str,
+                        conn: "SSHClientConnection",
+                        local_path: str,
+                        remote_path: str,
+                        ) -> None:
+        """Copy a local file to a host over SFTP.
+
+        The transfer doesn't go through _execute_command(), so the
+        connection it failed on is reset here. Not on every failure: an
+        SFTP failure (permission denied, no space left...) doesn't
+        necessarily invalidate the SSH connection, which may be in use by
+        other commands for the host. Only reset it on a transport failure,
+        or when the connection is no longer valid. A failure that leaves
+        the connection valid (a ChannelOpenError, for example) is handled
+        by the next command run on it, in _execute_command().
+        """
+        try:
+            async with conn.start_sftp_client() as sftp:
+                await sftp.put(local_path, remote_path)
+        except Exception as e:
+            if isinstance(e, asyncssh.DisconnectError) or not self._is_conn_valid(conn):
+                await self._reset_con(host, conn)
+            raise
 
     async def _write_remote_file(self,
                                  host: str,
@@ -222,59 +563,157 @@ class SSHManager:
                                  gid: Optional[int] = None,
                                  addr: Optional[str] = None,
                                  ) -> None:
+        """This method will be used to only write cephadm binary when sudo_hardening is disbaled.
+        Other host files are written via ``cephadm deploy-file`` on the target host.
+        """
         try:
+            cephadm_tmp_dir = f"/tmp/cephadm-{self.mgr._cluster_fsid}"
             dirname = os.path.dirname(path)
-            await self._check_execute_command(host, ['mkdir', '-p', dirname], addr=addr)
-            await self._check_execute_command(host, ['mkdir', '-p', '/tmp' + dirname], addr=addr)
-            tmp_path = '/tmp' + path + '.new'
-            await self._check_execute_command(host, ['touch', tmp_path], addr=addr)
+            mkdir = RemoteCommand(Executables.MKDIR, ['-p', dirname])
+            await self._check_execute_command(host, mkdir, addr=addr)
+            mkdir2 = RemoteCommand(Executables.MKDIR, ['-p', cephadm_tmp_dir + dirname])
+            await self._check_execute_command(host, mkdir2, addr=addr)
+            tmp_path = cephadm_tmp_dir + path + '.new'
+            touch = RemoteCommand(Executables.TOUCH, [tmp_path])
+            await self._check_execute_command(host, touch, addr=addr)
             if self.mgr.ssh_user != 'root':
                 assert self.mgr.ssh_user
-                await self._check_execute_command(host, ['chown', '-R', self.mgr.ssh_user, tmp_path], addr=addr)
-                await self._check_execute_command(host, ['chmod', str(644), tmp_path], addr=addr)
+                chown = RemoteCommand(
+                    Executables.CHOWN,
+                    ['-R', self.mgr.ssh_user, cephadm_tmp_dir]
+                )
+                await self._check_execute_command(host, chown, addr=addr)
+                chmod = RemoteCommand(Executables.CHMOD, [str(644), tmp_path])
+                await self._check_execute_command(host, chmod, addr=addr)
             with NamedTemporaryFile(prefix='cephadm-write-remote-file-') as f:
                 os.fchmod(f.fileno(), 0o600)
                 f.write(content)
                 f.flush()
                 conn = await self._remote_connection(host, addr)
-                await asyncssh.scp(f.name, (conn, tmp_path))
-            if uid is not None and gid is not None and mode is not None:
+                await self._sftp_put(host, conn, f.name, tmp_path)
+            if uid is not None and gid is not None:
                 # shlex quote takes str or byte object, not int
-                await self._check_execute_command(host, ['chown', '-R', str(uid) + ':' + str(gid), tmp_path], addr=addr)
-                await self._check_execute_command(host, ['chmod', oct(mode)[2:], tmp_path], addr=addr)
-            await self._check_execute_command(host, ['mv', tmp_path, path], addr=addr)
+                chown = RemoteCommand(
+                    Executables.CHOWN,
+                    ['-R', str(uid) + ':' + str(gid), tmp_path]
+                )
+                await self._check_execute_command(host, chown, addr=addr)
+            if mode is not None:
+                chmod = RemoteCommand(Executables.CHMOD, [oct(mode)[2:], tmp_path])
+                await self._check_execute_command(host, chmod, addr=addr)
+            mv = RemoteCommand(Executables.MV, ['-Z', tmp_path, path])
+            await self._check_execute_command(host, mv, addr=addr)
         except Exception as e:
             msg = f"Unable to write {host}:{path}: {e}"
             logger.exception(msg)
             raise OrchestratorError(msg)
 
-    def write_remote_file(self,
-                          host: str,
-                          path: str,
-                          content: bytes,
-                          mode: Optional[int] = None,
-                          uid: Optional[int] = None,
-                          gid: Optional[int] = None,
-                          addr: Optional[str] = None,
-                          ) -> None:
-        self.mgr.wait_async(self._write_remote_file(
-            host, path, content, mode, uid, gid, addr))
+    async def _deploy_cephadm_binary_via_invoker(
+        self,
+        host: str,
+        cephadm_path: str,
+        cephadm_content: bytes,
+        addr: Optional[str] = None
+    ) -> None:
+        """
+        Deploy cephadm binary using the invoker for secure operations.
+        This creates a temp file locally, copies it to remote host, then
+        calls the invoker to perform all deployment operations.
+        """
+        with NamedTemporaryFile(prefix='cephadm-deploy-', delete=False) as local_tmp:
+            local_tmp.write(cephadm_content)
+            local_tmp.flush()
+            local_tmp_path = local_tmp.name
 
-    async def _reset_con(self, host: str) -> None:
-        conn = self.cons.get(host)
-        if conn:
-            logger.debug(f'_reset_con close {host}')
-            conn.close()
+        try:
+            remote_tmp_path = f'/tmp/cephadm-{self.mgr._cluster_fsid}.new'
+
+            conn = await self._remote_connection(host, addr)
+            await self._sftp_put(host, conn, local_tmp_path, remote_tmp_path)
+
+            invoker_cmd = RemoteCommand(
+                Executables.INVOKER,
+                ['deploy_binary', remote_tmp_path, cephadm_path]
+            )
+            await self._execute_command(host, invoker_cmd, addr=addr)
+
+        finally:
+            try:
+                os.unlink(local_tmp_path)
+            except OSError:
+                pass
+
+    def _con_generation(self, host: str) -> Tuple[int, int]:
+        return self._cons_generation, self._con_generations.get(host, 0)
+
+    async def _reset_con(self, host: str,
+                         conn: Optional["SSHClientConnection"] = None) -> None:
+        """Close the cached connection to a host.
+
+        With conn, close that connection: the one a command failed on. It
+        is dropped from the cache only if it is still the cached one, so a
+        connection opened since then, maybe in use by other commands, is
+        left alone.
+
+        Without conn (host removed, address changed), a connection being
+        opened to the host is not kept either: see _remote_connection().
+        """
+        cached = self.cons.get(host)
+        if conn is None:
+            self._con_generations[host] = self._con_generations.get(host, 0) + 1
+            conn = cached
+        if conn is None:
+            return
+        logger.debug(f'_reset_con close {host}')
+        conn.close()
+        if cached is conn:
             del self.cons[host]
+            self._con_addrs.pop(host, None)
 
     def reset_con(self, host: str) -> None:
-        self.mgr.wait_async(self._reset_con(host))
+        with self.mgr.async_timeout_handler(cmd=f'resetting ssh connection to {host}'):
+            self.mgr.wait_async(self._reset_con(host))
 
     def _reset_cons(self) -> None:
-        for host, conn in self.cons.items():
+        """Close all connections (SSH key, user or config changed).
+
+        Called from the mgr threads, not from the SSH event loop, which may
+        be opening or caching connections meanwhile: bump the generation
+        first, so that connections being opened are not kept (see
+        _remote_connection()), then close a snapshot of the cache.
+        """
+        self._cons_generation += 1
+        cons = self.cons
+        self.cons = {}
+        self._con_addrs = {}
+        for host, conn in list(cons.items()):
             logger.debug(f'_reset_cons close {host}')
             conn.close()
-        self.cons = {}
+
+    def _load_client_keys(self) -> Optional[Sequence["SSHKeyPair"]]:
+        """Load the cephadm SSH identity (key, certificate) once.
+
+        Given the key file name, asyncssh.connect() reads and parses the key
+        again for every new connection. For an RSA key this includes the
+        key validation, which costs 0.05-0.3 s of CPU and holds the GIL the
+        whole time. Adding hundreds of hosts at once, or reconnecting to
+        every host after a mgr failover, stalls the mgr for that long per
+        host. Load the key here, once per identity change, and pass the
+        loaded key pairs to every connection.
+
+        Returns None if the key can't be loaded: connections then use the
+        key file as before, and report the error for each host.
+        """
+        if asyncssh is None:
+            return None
+        try:
+            # Same as client_keys=[key file] in asyncssh.connect(): the key,
+            # and the certificate from '<key file>-cert.pub' if present.
+            return asyncssh.load_keypairs([self.mgr.tkey.name])
+        except Exception as e:
+            logger.warning('Unable to load the cephadm SSH identity, '
+                           'connections will read the key file: %s', e)
+            return None
 
     def _reconfig_ssh(self) -> None:
         temp_files = []  # type: list
@@ -285,7 +724,7 @@ class SSHManager:
         ssh_config = self.mgr.get_store("ssh_config")
         if ssh_config is not None or self.mgr.ssh_config_fname is None:
             if not ssh_config:
-                ssh_config = DEFAULT_SSH_CONFIG
+                ssh_config = get_default_ssh_config()
             f = NamedTemporaryFile(prefix='cephadm-conf-')
             os.fchmod(f.fileno(), 0o600)
             f.write(ssh_config.encode('utf-8'))
@@ -300,19 +739,30 @@ class SSHManager:
         # identity
         ssh_key = self.mgr.get_store("ssh_identity_key")
         ssh_pub = self.mgr.get_store("ssh_identity_pub")
+        ssh_cert = self.mgr.get_store("ssh_identity_cert")
         self.mgr.ssh_pub = ssh_pub
         self.mgr.ssh_key = ssh_key
-        if ssh_key and ssh_pub:
+        self.mgr.ssh_cert = ssh_cert
+        if ssh_key:
             self.mgr.tkey = NamedTemporaryFile(prefix='cephadm-identity-')
             self.mgr.tkey.write(ssh_key.encode('utf-8'))
             os.fchmod(self.mgr.tkey.fileno(), 0o600)
             self.mgr.tkey.flush()  # make visible to other processes
-            tpub = open(self.mgr.tkey.name + '.pub', 'w')
-            os.fchmod(tpub.fileno(), 0o600)
-            tpub.write(ssh_pub)
-            tpub.flush()  # make visible to other processes
-            temp_files += [self.mgr.tkey, tpub]
+            temp_files += [self.mgr.tkey]
+            if ssh_pub:
+                tpub = open(self.mgr.tkey.name + '.pub', 'w')
+                os.fchmod(tpub.fileno(), 0o600)
+                tpub.write(ssh_pub)
+                tpub.flush()  # make visible to other processes
+                temp_files += [tpub]
+            if ssh_cert:
+                tcert = open(self.mgr.tkey.name + '-cert.pub', 'w')
+                os.fchmod(tcert.fileno(), 0o600)
+                tcert.write(ssh_cert)
+                tcert.flush()  # make visible to other processes
+                temp_files += [tcert]
             ssh_options += ['-i', self.mgr.tkey.name]
+        self._client_keys = self._load_client_keys() if ssh_key else None
 
         self.mgr._temp_files = temp_files
         if ssh_options:

@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "test/crimson/gtest_seastar.h"
 
@@ -9,6 +9,7 @@
 #include "crimson/os/seastore/transaction_manager.h"
 #include "crimson/os/seastore/segment_manager.h"
 #include "crimson/os/seastore/omap_manager.h"
+#include "crimson/os/seastore/omap_manager/log/log_manager.h"
 
 #include "test/crimson/seastore/test_block.h"
 
@@ -24,6 +25,19 @@ namespace {
 }
 
 const int STR_LEN = 50;
+
+// Depth-driven tests: under ASan a larger value lowers leaf fanout, reaching
+// the same tree depth (same split/merge paths) with far fewer keys. Keep it
+// < leaf capacity()/4 (16KB) to avoid value_too_large (exceeds_max_kv_limit).
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
+static constexpr bool omap_under_asan = true;
+#else
+static constexpr bool omap_under_asan = false;
+#endif
+static constexpr int tree_growth_value_size = omap_under_asan ? 8192 : 512;
 
 std::string rand_name(const int len)
 {
@@ -79,7 +93,7 @@ struct omap_manager_test_t :
       t,
       [&, this](auto &t) {
 	return omap_manager->omap_set_key(omap_root, t, key, val);
-      }).unsafe_get0();
+      }).unsafe_get();
     test_omap_mappings[key] = val;
   }
 
@@ -93,16 +107,64 @@ struct omap_manager_test_t :
     set_key(omap_root, t, key, bl);
   }
 
+  // Returns true if the insert fails with value_too_large. The test
+  // mappings do not change.
+  bool set_key_too_large(
+    omap_root_t &omap_root,
+    Transaction &t,
+    const string &key,
+    const bufferlist &val) {
+    bool too_large = false;
+    with_trans_intr(t, [&, this](auto &t) {
+      return omap_manager->omap_set_key(omap_root, t, key, val);
+    }).handle_error(
+      crimson::ct_error::value_too_large::handle([&too_large] {
+        too_large = true;
+        return seastar::now();
+      }),
+      crimson::ct_error::assert_all("unexpected error")
+    ).get();
+    return too_large;
+  }
+
   std::string set_random_key(
     omap_root_t &omap_root,
-    Transaction &t) {
-    auto key = rand_name(STR_LEN);
-    set_key(
-      omap_root,
-      t,
-      key,
-      rand_buffer(STR_LEN));
+    Transaction &t,
+    bool variable_length = false) {
+    // Generates a random number in the range [4, 128].
+    auto randu = []() -> int { return 4 + (std::rand() % 125); };
+    auto key = rand_name(variable_length ? randu() : STR_LEN);
+    set_key(omap_root, t, key,
+	    rand_buffer(variable_length ? randu() : STR_LEN));
+
     return key;
+  }
+
+  std::vector<std::string> set_random_keys(
+    omap_root_t &omap_root,
+    Transaction &t,
+    size_t count) {
+    std::map<std::string, ceph::bufferlist> kvs;
+    std::vector<std::string> keys;
+    keys.reserve(count);
+
+    while (kvs.size() < count) {
+      auto k = rand_name(STR_LEN);
+      auto v = rand_buffer(STR_LEN);
+      // 'inserted' will be true only if the key did not already exist.
+      if (auto [_, inserted] = kvs.emplace(k, v); inserted) {
+        test_omap_mappings[k] = v;
+        keys.push_back(k);
+      }
+    }
+
+    with_trans_intr(
+      t,
+      [&, this](auto &t) {
+        return omap_manager->omap_set_keys(omap_root, t, std::move(kvs));
+      }).unsafe_get();
+
+    return keys;
   }
 
   void get_value(
@@ -113,7 +175,7 @@ struct omap_manager_test_t :
       t,
       [&, this](auto &t) {
 	return omap_manager->omap_get_value(omap_root, t, key);
-      }).unsafe_get0();
+      }).unsafe_get();
     auto iter = test_omap_mappings.find(key);
     if (iter == test_omap_mappings.end()) {
       EXPECT_FALSE(ret);
@@ -133,7 +195,7 @@ struct omap_manager_test_t :
       t,
       [&, this](auto &t) {
 	return omap_manager->omap_rm_key(omap_root, t, key);
-      }).unsafe_get0();
+      }).unsafe_get();
     test_omap_mappings.erase(test_omap_mappings.find(key));
   }
 
@@ -143,33 +205,55 @@ struct omap_manager_test_t :
     const std::string &first,
     const std::string &last) {
     logger().debug("rm keys in range {} ~ {}", first, last);
-    auto config = OMapManager::omap_list_config_t()
-      .with_max(3000)
-      .with_inclusive(true, false);
 
     with_trans_intr(
       t,
       [&, this](auto &t) {
       return omap_manager->omap_rm_key_range(
-	omap_root, t, first, last, config);
-    }).unsafe_get0();
+        omap_root, t, first, last);
+    }).unsafe_get();
 
     std::vector<std::string> keys;
-    size_t count = 0;
     for (auto iter = test_omap_mappings.begin();
-	iter != test_omap_mappings.end(); ) {
+      iter != test_omap_mappings.end(); ) {
       if (iter->first >= first && iter->first < last) {
-	keys.push_back(iter->first);
-	iter = test_omap_mappings.erase(iter);
-	count++;
+        keys.push_back(iter->first);
+        iter = test_omap_mappings.erase(iter);
       } else {
-	iter++;
+        iter++;
       }
-      if (count == config.max_result_size) {
-	break;
+      if (iter->first >= last) {
+        break;
       }
     }
     return keys;
+  }
+
+  unsigned count_live_omap_extents() {
+    auto t = create_read_transaction();
+    unsigned count = 0;
+    with_trans_intr(*t, [this, &count](auto &t) {
+      return tm->get_lba_manager()->scan_mapped_space(
+        t,
+        [&count](paddr_t paddr, extent_len_t len, extent_types_t type, laddr_t laddr) {
+          if (type == extent_types_t::OMAP_INNER ||
+              type == extent_types_t::OMAP_LEAF) {
+            count++;
+          }
+        });
+    }).unsafe_get();
+    return count;
+  }
+
+  // The root extent that the laddr index holds for omap_root, or null.
+  CachedExtentRef get_indexed_root(const omap_root_t &omap_root) {
+    auto t = create_read_transaction();
+    auto type = omap_root.get_depth() > 1
+      ? extent_types_t::OMAP_INNER
+      : extent_types_t::OMAP_LEAF;
+    return with_trans_intr(*t, [&, this](auto &t) {
+      return cache->laddr_index_lookup(t, type, omap_root.get_location());
+    }).unsafe_get();
   }
 
   void list(
@@ -178,7 +262,8 @@ struct omap_manager_test_t :
     const std::optional<std::string> &first,
     const std::optional<std::string> &last,
     size_t max = 128,
-    bool inclusive = false) {
+    bool first_inclusive = false,
+    bool last_inclusive = false) {
 
     if (first && last) {
       logger().debug("list on {} ~ {}", *first, *last);
@@ -192,13 +277,13 @@ struct omap_manager_test_t :
 
     auto config = OMapManager::omap_list_config_t()
       .with_max(max)
-      .with_inclusive(inclusive, false);
+      .with_inclusive(first_inclusive, last_inclusive);
 
     auto [complete, results] = with_trans_intr(
       t,
       [&, this](auto &t) {
 	return omap_manager->omap_list(omap_root, t, first, last, config);
-      }).unsafe_get0();
+      }).unsafe_get();
 
     test_omap_t::iterator it, lit;
     if (first) {
@@ -232,6 +317,65 @@ struct omap_manager_test_t :
     }
   }
 
+  ObjectStore::omap_iter_ret_t  check_iterate(std::string_view key,
+                                              std::string_view val,
+                                              ObjectStore::omap_iter_seek_t &start_from)
+  {
+    static uint32_t current_index = 0;
+    static uint32_t last_index = 0;
+    static bool check_start = true;
+
+    if (check_start && start_from.seek_position != "") {
+      if (start_from.seek_type == ObjectStore::omap_iter_seek_t::LOWER_BOUND) {
+        EXPECT_TRUE(start_from.seek_position == key);
+      } else {
+        EXPECT_TRUE(start_from.seek_position < key);
+      }
+      check_start = false;
+    }
+
+    auto iter = test_omap_mappings.find(std::string(key));
+    EXPECT_TRUE(iter != test_omap_mappings.end());
+    ceph::bufferlist bl = iter->second;
+    std::string result(bl.c_str(), bl.length());
+    EXPECT_TRUE(result == val);
+    current_index = std::distance(test_omap_mappings.begin(), iter);
+    if (last_index != 0) {
+      EXPECT_EQ(last_index + 1, current_index);
+    }
+    last_index = current_index;
+
+    if (current_index > test_omap_mappings.size() - 10) {
+      current_index = 0;
+      last_index = 0;
+      check_start = true;
+      return ObjectStore::omap_iter_ret_t::STOP;
+    } else {
+      return ObjectStore::omap_iter_ret_t::NEXT;
+    }
+ }
+
+  void iterate(
+    const omap_root_t &omap_root,
+    Transaction &t,
+    ObjectStore::omap_iter_seek_t &start_from,
+    OMapManager::omap_iterate_cb_t callback) {
+
+    if (start_from.seek_type == ObjectStore::omap_iter_seek_t::LOWER_BOUND) {
+      logger().debug("iterate lower bound on {}", start_from.seek_position);
+    } else {
+      logger().debug("iterate upper bound on {}", start_from.seek_position);
+    }
+
+    auto ret = with_trans_intr(
+      t,
+      [&, this](auto &t) {
+        return omap_manager->omap_iterate(omap_root, t, start_from, callback);
+      }).unsafe_get();
+
+    EXPECT_EQ(ret, ObjectStore::omap_iter_ret_t::STOP);
+  }
+
   void clear(
     omap_root_t &omap_root,
     Transaction &t) {
@@ -239,13 +383,39 @@ struct omap_manager_test_t :
       t,
       [&, this](auto &t) {
 	return omap_manager->omap_clear(omap_root, t);
-      }).unsafe_get0();
+      }).unsafe_get();
     EXPECT_EQ(omap_root.get_location(), L_ADDR_NULL);
   }
 
-  void check_mappings(omap_root_t &omap_root, Transaction &t) {
+  bool check_mappings_fastpath(omap_root_t &omap_root, Transaction &t) {
+    auto config = OMapManager::omap_list_config_t()
+      .without_max()
+      .with_inclusive(true, true);
+
+    std::optional<std::string> null_key = std::nullopt;
+    auto [complete, omap_list] = with_trans_intr(t, [&, this](auto &t) {
+      return omap_manager->omap_list(
+        omap_root, t, null_key, null_key, config); /* from start to end */
+    }).unsafe_get();
+
+    if (omap_list.size() != test_omap_mappings.size()) { return false; }
+    return std::equal(test_omap_mappings.begin(),
+                      test_omap_mappings.end(),
+                      omap_list.begin(),
+                      [](const auto &a, const auto &b) {
+                        return a.first == b.first && a.second == b.second;
+    });
+  }
+
+  void check_mappings_slowpath(omap_root_t &omap_root, Transaction &t) {
     for (const auto &i: test_omap_mappings){
       get_value(omap_root, t, i.first);
+    }
+  }
+
+  void check_mappings(omap_root_t &omap_root, Transaction &t) {
+    if (!check_mappings_fastpath(omap_root, t)) {
+      check_mappings_slowpath(omap_root, t);
     }
   }
 
@@ -273,449 +443,1616 @@ struct omap_manager_test_t :
     omap_root_t omap_root = with_trans_intr(
       *t,
       [this](auto &t) {
-	return omap_manager->initialize_omap(t, L_ADDR_MIN);
-      }).unsafe_get0();
+	auto hint = laddr_hint_t::create_global_md_hint();
+	return omap_manager->initialize_omap(t, hint,
+	  omap_type_t::OMAP);
+      }).unsafe_get();
     submit_transaction(std::move(t));
     return omap_root;
   }
 };
 
-TEST_F(omap_manager_test_t, basic)
+TEST_P(omap_manager_test_t, set_key)
 {
   run_async([this] {
     omap_root_t omap_root = initialize();
 
-    string key = "owner";
-    string val = "test";
-
-    {
+    for (int i = 0; i < 8; ++i) {
       auto t = create_mutate_transaction();
-      logger().debug("first transaction");
-      set_key(omap_root, *t, key, val);
-      get_value(omap_root, *t, key);
-      submit_transaction(std::move(t));
-    }
-    {
-      auto t = create_mutate_transaction();
-      logger().debug("second transaction");
-      get_value(omap_root, *t, key);
-      rm_key(omap_root, *t, key);
-      get_value(omap_root, *t, key);
-      submit_transaction(std::move(t));
-    }
-    {
-      auto t = create_mutate_transaction();
-      logger().debug("third transaction");
-      get_value(omap_root, *t, key);
-      submit_transaction(std::move(t));
-    }
-  });
-}
-
-TEST_F(omap_manager_test_t, force_leafnode_split)
-{
-  run_async([this] {
-    omap_root_t omap_root = initialize();
-
-    for (unsigned i = 0; i < 40; i++) {
-      auto t = create_mutate_transaction();
-      logger().debug("opened transaction");
-      for (unsigned j = 0; j < 10; ++j) {
-        set_random_key(omap_root, *t);
-        if ((i % 20 == 0) && (j == 5)) {
-          check_mappings(omap_root, *t);
-        }
-      }
-      logger().debug("force split submit transaction i = {}", i);
+      set_random_key(omap_root, *t);
+      check_mappings(omap_root, *t);
       submit_transaction(std::move(t));
       check_mappings(omap_root);
     }
   });
 }
 
-TEST_F(omap_manager_test_t, force_leafnode_split_merge)
+// SeaStore gives omap_manager::get_max_kv_length() to the OSD, which
+// rejects larger entries before it builds a transaction. The value must
+// match the leaf rule: the largest entry fits, one more byte returns
+// value_too_large.
+TEST_P(omap_manager_test_t, max_kv_length)
 {
   run_async([this] {
+    const uint64_t max_kv = omap_manager::get_max_kv_length();
+    EXPECT_EQ(max_kv, 16382u);
+
     omap_root_t omap_root = initialize();
-
-    for (unsigned i = 0; i < 80; i++) {
+    {
       auto t = create_mutate_transaction();
-      logger().debug("opened split_merge transaction");
-      for (unsigned j = 0; j < 5; ++j) {
-        set_random_key(omap_root, *t);
-        if ((i % 10 == 0) && (j == 3)) {
-          check_mappings(omap_root, *t);
-        }
-      }
-      logger().debug("submitting transaction");
+      const std::string key(16, 'k');
+      set_key(omap_root, *t, key, std::string(max_kv - key.size(), 'v'));
       submit_transaction(std::move(t));
-      if (i % 50 == 0) {
-        check_mappings(omap_root);
-      }
+      check_mappings(omap_root);
     }
-    auto mkeys = get_mapped_keys();
-    auto t = create_mutate_transaction();
-    for (unsigned i = 0; i < mkeys.size(); i++) {
-      if (i % 3 != 0) {
-        rm_key(omap_root, *t, mkeys[i]);
-      }
-
-      if (i % 10 == 0) {
-        logger().debug("submitting transaction i= {}", i);
-        submit_transaction(std::move(t));
-        t = create_mutate_transaction();
-      }
-      if (i % 100 == 0) {
-        logger().debug("check_mappings  i= {}", i);
-        check_mappings(omap_root, *t);
-        check_mappings(omap_root);
-      }
+    {
+      // Same key length, one more byte of value
+      auto t = create_mutate_transaction();
+      const std::string key(16, 'j');
+      bufferlist val;
+      val.append(std::string(max_kv - key.size() + 1, 'v'));
+      EXPECT_TRUE(set_key_too_large(omap_root, *t, key, val));
     }
-    logger().debug("finally submitting transaction ");
-    submit_transaction(std::move(t));
+    check_mappings(omap_root);
   });
 }
 
-TEST_F(omap_manager_test_t, force_leafnode_split_merge_fullandbalanced)
+// SeaStore gives omap_manager::get_max_key_length() to the OSD, which
+// rejects longer omap keys. The value must match the inner node rule,
+// which applies once the tree has inner nodes: the longest key fits, one
+// more byte returns value_too_large.
+TEST_P(omap_manager_test_t, max_key_length)
+{
+  run_async([this] {
+    const uint64_t max_key = omap_manager::get_max_key_length();
+    EXPECT_EQ(max_key, 2030u);
+    EXPECT_LT(max_key, omap_manager::get_max_kv_length());
+
+    omap_root_t omap_root = initialize();
+    while (omap_root.get_depth() < 2) {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 64; i++) {
+        set_key(omap_root, *t, rand_name(STR_LEN),
+                rand_buffer(tree_growth_value_size));
+      }
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_mutate_transaction();
+      set_key(omap_root, *t, std::string(max_key, 'k'), std::string("v"));
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+    {
+      auto t = create_mutate_transaction();
+      bufferlist val;
+      val.append("v");
+      EXPECT_TRUE(set_key_too_large(
+        omap_root, *t, std::string(max_key + 1, 'j'), val));
+    }
+    check_mappings(omap_root);
+  });
+}
+
+TEST_P(omap_manager_test_t, set_keys)
 {
   run_async([this] {
     omap_root_t omap_root = initialize();
 
-    for (unsigned i = 0; i < 50; i++) {
+    for (int i = 0; i < 8; ++i) {
       auto t = create_mutate_transaction();
-      logger().debug("opened split_merge transaction");
-      for (unsigned j = 0; j < 5; ++j) {
-        set_random_key(omap_root, *t);
-        if ((i % 10 == 0) && (j == 3)) {
-          check_mappings(omap_root, *t);
-        }
-      }
-      logger().debug("submitting transaction");
+      set_random_keys(omap_root, *t, std::pow(2, i));
+      check_mappings(omap_root, *t);
       submit_transaction(std::move(t));
-      if (i % 50 == 0) {
-        check_mappings(omap_root);
-      }
+      check_mappings(omap_root);
     }
-    auto mkeys = get_mapped_keys();
-    auto t = create_mutate_transaction();
-    for (unsigned i = 0; i < mkeys.size(); i++) {
-      if (30 < i && i < 100) {
-        rm_key(omap_root, *t, mkeys[i]);
-      }
+  });
+}
 
-      if (i % 10 == 0) {
-        logger().debug("submitting transaction i= {}", i);
+TEST_P(omap_manager_test_t, rm_key)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    auto t = create_mutate_transaction();
+    set_random_keys(omap_root, *t, 8);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+
+    while (test_omap_mappings.size() > 0) {
+      auto t = create_mutate_transaction();
+      rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+      check_mappings(omap_root, *t);
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+  });
+}
+
+TEST_P(omap_manager_test_t, rm_key_range)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    auto t = create_mutate_transaction();
+    set_random_keys(omap_root, *t, 1200);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+
+    std::vector<std::string> keys;
+    for (const auto& [k, _] : test_omap_mappings) {
+      keys.push_back(k);
+    }
+
+    logger().debug("== delete the middle 400 keys");
+    {
+      auto t = create_mutate_transaction();
+      rm_key_range(omap_root, *t, keys[400], keys[799]);
+      check_mappings(omap_root, *t);
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+
+    logger().debug("== delete the first 400 keys");
+    {
+      auto t = create_mutate_transaction();
+      rm_key_range(omap_root, *t, keys[0], keys[399]);
+      check_mappings(omap_root, *t);
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+
+    logger().debug("== delete the last 400 keys");
+    {
+      auto t = create_mutate_transaction();
+      rm_key_range(omap_root, *t, keys[800], keys[1199]);
+      check_mappings(omap_root, *t);
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+  });
+}
+
+TEST_P(omap_manager_test_t, leafnode_split_merge_balancing)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    // Insert enough keys to grow tree depth to 2, ensuring the first
+    // internal node is created via leaf node split.
+    logger().debug("== first leaf node split");
+    while (omap_root.get_depth() < 2) {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 64; i++) {
+        set_random_key(omap_root, *t);
+      }
+      check_mappings(omap_root, *t);
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+
+    // Insert the same total number of keys again to force additional
+    // leaf node splits under the same internal node.
+    logger().debug("== second leaf node split");
+    auto keys_for_leaf_split = test_omap_mappings.size();
+    auto t = create_mutate_transaction();
+    for (unsigned i = 0; i < keys_for_leaf_split; ++i) {
+      set_random_key(omap_root, *t);
+    }
+    check_mappings(omap_root, *t);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+
+    // Remove keys to trigger leaf node merges and balancing,
+    // eventually contracting the tree back to depth 1.
+    logger().debug("== merges and balancing");
+    while (omap_root.get_depth() > 1) {
+      auto it = std::next(test_omap_mappings.begin(), test_omap_mappings.size()/2);
+      std::string first = it->first;
+      std::string last = std::next(it, 64)->first;
+
+      auto t = create_mutate_transaction();
+      rm_key_range(omap_root, *t, first, last);
+      check_mappings(omap_root, *t);
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+    auto final_count = count_live_omap_extents();
+    logger().debug("leafnode_split_merge_balancing final live omap extents: {}",
+                   final_count);
+    // After contracting back to depth 1, the tree consists of exactly the root leaf node.
+    EXPECT_EQ(final_count, 1U);
+
+    logger().debug("== clearing entire tree and verifying no leaks");
+    auto t_clear = create_mutate_transaction();
+    clear(omap_root, *t_clear);
+    submit_transaction(std::move(t_clear));
+    EXPECT_EQ(count_live_omap_extents(), 0U);
+  });
+}
+
+TEST_P(omap_manager_test_t, innernode_split_merge_balancing)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    // Grow tree depth to 3 so that inner nodes are created
+    // at depth 2 via inner node splits.
+    logger().debug("== first inner node split");
+    while (omap_root.get_depth() < 3) {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 64; i++) {
+        // Use large value size to accelerate tree growth.
+        auto key = rand_name(STR_LEN);
+        set_key(omap_root, *t, key, rand_buffer(tree_growth_value_size));
+      }
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+
+    // Insert the same total number of keys again to force additional
+    // inner node splits under the same internal node.
+    logger().debug("== second inner node split");
+    auto keys_for_leaf_split = test_omap_mappings.size();
+    auto t = create_mutate_transaction();
+    for (unsigned i = 0; i < keys_for_leaf_split; ++i) {
+      // Use large value size to accelerate tree growth.
+      auto key = rand_name(STR_LEN);
+      set_key(omap_root, *t, key, rand_buffer(tree_growth_value_size));
+      if (i % 64 == 0) {
         submit_transaction(std::move(t));
         t = create_mutate_transaction();
       }
-      if (i % 50 == 0) {
-        logger().debug("check_mappings  i= {}", i);
-        check_mappings(omap_root, *t);
-        check_mappings(omap_root);
-      }
-      if (i == 100) {
-        break;
-      }
     }
-    logger().debug("finally submitting transaction ");
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+
+    // Remove keys to trigger leaf node merges and balancing,
+    // eventually contracting the tree back to depth 2.
+    logger().debug("== merges and balancing");
+    while (omap_root.get_depth() > 2) {
+      auto it = std::next(test_omap_mappings.begin(), test_omap_mappings.size()/2);
+      std::string first = it->first;
+      std::string last = std::next(it, 64)->first;
+
+      auto t = create_mutate_transaction();
+      rm_key_range(omap_root, *t, first, last);
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+    auto final_count = count_live_omap_extents();
+    logger().debug("innernode_split_merge_balancing final live omap extents: {}",
+                   final_count);
+    // Bound derivation: 64 KiB OMAP_LEAF_BLOCK_SIZE / ~580 B entry size (50 B key + 512 B value
+    // + overhead) => healthy post-merge leaves hold >=55 entries, so count is <= size / 55 + C.
+    // Scale with the value size; at 512 B this is the original size / 40.
+    const unsigned entries_per_leaf = std::max(40 * 512 / tree_growth_value_size, 1);
+    EXPECT_LE(final_count, test_omap_mappings.size() / entries_per_leaf + 20U);
+
+    logger().debug("== clearing entire tree and verifying no leaks");
+    auto t_clear = create_mutate_transaction();
+    clear(omap_root, *t_clear);
+    submit_transaction(std::move(t_clear));
+    EXPECT_EQ(count_live_omap_extents(), 0U);
+  });
+}
+
+TEST_P(omap_manager_test_t, clear)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    logger().debug("== filling tree to depth 2");
+    while (omap_root.get_depth() < 2) {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 64; i++) {
+        set_random_key(omap_root, *t);
+      }
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+
+    logger().debug("== clearing entire tree");
+    auto t = create_mutate_transaction();
+    clear(omap_root, *t);
+    submit_transaction(std::move(t));
+    EXPECT_EQ(count_live_omap_extents(), 0U);
+  });
+}
+
+
+
+// The OSD sends one store op for each xattr, so one transaction looks up
+// the same omap root many times. The transaction keeps each root it loads or
+// makes in a root table. Grow the tree to depth 2 and shrink it back, one key
+// for each call, in one transaction: every root change happens while the
+// table holds an older root. Debug builds also walk the LBA tree on each
+// table hit and assert that it reaches the same extent.
+TEST_P(omap_manager_test_t, txn_root_table_split_merge)
+{
+  run_async([this] {
+    auto t = create_mutate_transaction();
+    omap_root_t omap_root = with_trans_intr(*t, [this](auto &t) {
+      return omap_manager->initialize_omap(
+        t, laddr_hint_t::create_global_md_hint(), omap_type_t::OMAP);
+    }).unsafe_get();
+    // the new root is in the table before any key is set
+    EXPECT_EQ(t->get_num_omap_roots(), 1U);
+
+    logger().debug("== grow to depth 2 in one transaction");
+    while (omap_root.get_depth() < 2) {
+      auto key = rand_name(STR_LEN);
+      set_key(omap_root, *t, key, rand_buffer(tree_growth_value_size));
+    }
+    check_mappings(omap_root, *t);
+
+    logger().debug("== shrink to depth 1 in the same transaction");
+    while (omap_root.get_depth() > 1 && !test_omap_mappings.empty()) {
+      rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+    }
+    EXPECT_EQ(omap_root.get_depth(), 1U);
+    check_mappings(omap_root, *t);
+    // more keys on the root that a merge made
+    for (int i = 0; i < 16; ++i) {
+      set_random_key(omap_root, *t);
+    }
+    check_mappings(omap_root, *t);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+
+    logger().debug("== same again on the committed (stable) root");
+    t = create_mutate_transaction();
+    while (omap_root.get_depth() < 2) {
+      set_random_key(omap_root, *t);
+    }
+    check_mappings(omap_root, *t);
+    while (omap_root.get_depth() > 1 && !test_omap_mappings.empty()) {
+      rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+    }
+    check_mappings(omap_root, *t);
     submit_transaction(std::move(t));
     check_mappings(omap_root);
   });
 }
 
-TEST_F(omap_manager_test_t, force_split_listkeys_list_rmkey_range_clear)
+// An RGW overwrite clears the xattr tree and makes a new one in the same
+// transaction. The new root can get the laddr of the old one; the table
+// must not return the retired root.
+TEST_P(omap_manager_test_t, txn_root_table_clear_and_recreate)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 8; ++i) {
+        set_random_key(omap_root, *t);
+      }
+      submit_transaction(std::move(t));
+    }
+
+    auto t = create_mutate_transaction();
+    // the stable root gets a private copy in this transaction
+    set_random_key(omap_root, *t);
+    clear(omap_root, *t);
+    test_omap_mappings.clear();
+    omap_root = with_trans_intr(*t, [this](auto &t) {
+      return omap_manager->initialize_omap(
+        t, laddr_hint_t::create_global_md_hint(), omap_type_t::OMAP);
+    }).unsafe_get();
+    for (int i = 0; i < 8; ++i) {
+      set_random_key(omap_root, *t);
+    }
+    check_mappings(omap_root, *t);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+    EXPECT_EQ(count_live_omap_extents(), 1U);
+  });
+}
+
+// A conflict resets the transaction and runs the store ops again from the
+// first one. The roots of the first attempt must not be used.
+TEST_P(omap_manager_test_t, txn_root_table_reset)
+{
+  run_async([this] {
+    omap_root_t committed_root = initialize();
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 8; ++i) {
+        set_random_key(committed_root, *t);
+      }
+      submit_transaction(std::move(t));
+    }
+    auto committed_mappings = test_omap_mappings;
+
+    auto t = create_mutate_transaction();
+    auto omap_root = committed_root;
+    for (int i = 0; i < 8; ++i) {
+      set_random_key(omap_root, *t);
+    }
+    EXPECT_GE(t->get_num_omap_roots(), 1U);
+
+    tm->reset_transaction_preserve_handle(*t);
+    EXPECT_EQ(t->get_num_omap_roots(), 0U);
+
+    // second attempt starts again from the committed root
+    test_omap_mappings = committed_mappings;
+    omap_root = committed_root;
+    for (int i = 0; i < 8; ++i) {
+      set_random_key(omap_root, *t);
+    }
+    check_mappings(omap_root, *t);
+    submit_transaction(std::move(t));
+    check_mappings(omap_root);
+  });
+}
+
+// Only omap roots are in the laddr index: the onode refers to the root by
+// laddr, and child nodes are reached through the parent's pointer. A root
+// is linked when it commits as a fresh extent or when a transaction loads it
+// by laddr. Each change of the root must keep the index entry correct. Debug
+// builds also walk the LBA tree on each index hit and assert that it reaches
+// the same extent.
+TEST_P(omap_manager_test_t, laddr_index_omap_root)
+{
+  run_async([this] {
+    logger().debug("== a new root is indexed when it commits");
+    omap_root_t omap_root = initialize();
+    EXPECT_TRUE(get_indexed_root(omap_root));
+    EXPECT_EQ(cache->get_laddr_index_size(), 1);
+
+    logger().debug("== a mutation moves the entry to the new version");
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 8; ++i) {
+        set_random_key(omap_root, *t);
+      }
+      submit_transaction(std::move(t));
+    }
+    auto root = get_indexed_root(omap_root);
+    ASSERT_TRUE(root);
+    EXPECT_TRUE(root->is_stable());
+    check_mappings(omap_root);
+
+    logger().debug("== a root split retires the old root");
+    {
+      auto old_root = omap_root;
+      auto t = create_mutate_transaction();
+      while (omap_root.get_depth() < 2) {
+        set_key(omap_root, *t, rand_name(STR_LEN),
+                rand_buffer(tree_growth_value_size));
+      }
+      submit_transaction(std::move(t));
+      EXPECT_FALSE(get_indexed_root(old_root));
+    }
+    // the new root is fresh, the new children are not indexed
+    EXPECT_TRUE(get_indexed_root(omap_root));
+    EXPECT_EQ(cache->get_laddr_index_size(), 1);
+    check_mappings(omap_root);
+
+    logger().debug("== after replay, only the root is indexed");
+    replay();
+    EXPECT_EQ(cache->get_laddr_index_size(), 0);
+    // reads the root by laddr and the leaves by laddr from their parent
+    check_mappings(omap_root);
+    EXPECT_TRUE(get_indexed_root(omap_root));
+    EXPECT_EQ(cache->get_laddr_index_size(), 1);
+
+    logger().debug("== a mutation of a child that is not indexed");
+    {
+      auto t = create_mutate_transaction();
+      set_random_key(omap_root, *t);
+      submit_transaction(std::move(t));
+    }
+    EXPECT_EQ(cache->get_laddr_index_size(), 1);
+    check_mappings(omap_root);
+
+    logger().debug("== a root merge makes a child the root");
+    {
+      auto old_root = omap_root;
+      auto t = create_mutate_transaction();
+      while (omap_root.get_depth() > 1 && !test_omap_mappings.empty()) {
+        rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+      }
+      submit_transaction(std::move(t));
+      EXPECT_EQ(omap_root.get_depth(), 1U);
+      EXPECT_FALSE(get_indexed_root(old_root));
+    }
+    // The root has one child left only after its last two children merge.
+    // The merge makes a fresh node with the full key range, which is marked
+    // as the root, so it is indexed when it commits.
+    EXPECT_TRUE(get_indexed_root(omap_root));
+    EXPECT_EQ(cache->get_laddr_index_size(), 1);
+    check_mappings(omap_root);
+
+    logger().debug("== a clear removes the entry");
+    {
+      auto old_root = omap_root;
+      auto t = create_mutate_transaction();
+      clear(omap_root, *t);
+      submit_transaction(std::move(t));
+      test_omap_mappings.clear();
+      EXPECT_FALSE(get_indexed_root(old_root));
+    }
+    EXPECT_EQ(cache->get_laddr_index_size(), 0);
+  });
+}
+
+TEST_P(omap_manager_test_t, replay)
 {
   run_async([this] {
     omap_root_t omap_root = initialize();
 
-    string first, last;
-    for (unsigned i = 0; i < 40; i++) {
+    // Repeatedly apply set/rm operations until the omap tree reaches
+    // depth 2. This simulates real-world scenarios where data is
+    // inserted and deleted over time, and ensures that replay after
+    // structural transitions does not corrupt tree state.
+    //
+    // Each iteration inserts 256 keys and removes 128, driving split
+    // pressure with a controlled amount of churn.
+    while (omap_root.get_depth() < 2) {
       auto t = create_mutate_transaction();
-      logger().debug("opened transaction");
-      for (unsigned j = 0; j < 10; ++j) {
+      logger().debug("== begin split-churn cycle (num_keys = {})",
+	             test_omap_mappings.size());
+
+      for (int i = 0; i < 128; i++) {
+        set_random_key(omap_root, *t);
+        set_random_key(omap_root, *t);
+        rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+      }
+      submit_transaction(std::move(t));
+
+      replay();
+      check_mappings(omap_root);
+    }
+
+    // Gradually remove 128 keys at a time — matching the number
+    // inserted per iteration earlier. This triggers a merge that
+    // shrinks the tree back to depth 1, allowing us to verify that
+    // replay remains correct after structural contraction.
+    while (omap_root.get_depth() > 1) {
+      auto t = create_mutate_transaction();
+      logger().debug("== begin full deletion to trigger merge");
+
+      auto first = test_omap_mappings.begin()->first;
+      auto last = std::next(test_omap_mappings.begin(), 128)->first;
+      rm_key_range(omap_root, *t, first, last);
+      submit_transaction(std::move(t));
+
+      replay();
+      check_mappings(omap_root);
+    }
+  });
+}
+
+TEST_P(omap_manager_test_t, variable_key_value_sizes)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    while (omap_root.get_depth() < 2) {
+      auto t = create_mutate_transaction();
+      for (unsigned i = 0; i < 128; ++i) {
+        set_random_key(omap_root, *t, true /* variable sizes */);
+      }
+      check_mappings(omap_root, *t);
+      submit_transaction(std::move(t));
+      check_mappings(omap_root);
+    }
+  });
+}
+
+TEST_P(omap_manager_test_t, omap_iterate)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    std::string lower_key;
+    std::string upper_key;
+    ObjectStore::omap_iter_seek_t start_from;
+
+    auto insert_batches = [&](unsigned num_batches) {
+      for (unsigned i = 0; i < num_batches; ++i) {
+        auto t = create_mutate_transaction();
+        logger().debug("opened transaction");
+        for (unsigned j = 0; j < 64; ++j) {
+	  // Use large value size to accelerate tree growth.
+          auto key = rand_name(STR_LEN);
+          set_key(omap_root, *t, key, rand_buffer(tree_growth_value_size));
+          if (i == 3) {
+            lower_key = key;
+          }
+	  if (i == 5) {
+	    upper_key = key;
+	  }
+	}
+        submit_transaction(std::move(t));
+      }
+    };
+
+    while (omap_root.get_depth() < 3) {
+      insert_batches(10);
+    }
+    // Insert the same number of random key-value pairs again
+    // to ensure that depth 2 contains more than two inner nodes.
+    // This is necessary to evaluate iteration that spans across
+    // multiple inner nodes.
+    auto target_size = test_omap_mappings.size() * 2;
+    while (test_omap_mappings.size() < target_size) {
+      insert_batches(10);
+    }
+
+    std::function<ObjectStore::omap_iter_ret_t(std::string_view, std::string_view)> callback =
+      [this, &start_from](std::string_view key, std::string_view val) {
+        return this->check_iterate(key, val, start_from);
+    };
+    {
+      start_from.seek_position = lower_key;
+      start_from.seek_type = ObjectStore::omap_iter_seek_t::LOWER_BOUND;
+      auto t = create_read_transaction();
+      iterate(omap_root, *t, start_from, callback);
+    }
+
+    {
+      start_from.seek_position = upper_key;
+      start_from.seek_type = ObjectStore::omap_iter_seek_t::UPPER_BOUND;
+      auto t = create_read_transaction();
+      iterate(omap_root, *t, start_from, callback);
+    }
+
+    {
+      start_from = ObjectStore::omap_iter_seek_t::min_lower_bound();
+      auto t = create_read_transaction();
+      iterate(omap_root, *t, start_from, callback);
+    }
+  });
+}
+
+TEST_P(omap_manager_test_t, list)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+    std::optional<std::string> first;
+    std::optional<std::string> last;
+    std::vector<std::string> generated_keys;
+
+    auto list_and_log = [&](unsigned target_depth, std::string_view label) {
+      do {
+        auto t = create_mutate_transaction();
+        for (unsigned i = 0; i < 20; ++i) {
+          // Use large value size to accelerate tree growth.
+          auto key = rand_name(STR_LEN);
+          generated_keys.push_back(key);
+          set_key(omap_root, *t, key, rand_buffer(tree_growth_value_size));
+        }
+        submit_transaction(std::move(t));
+      } while (omap_root.depth < target_depth);
+
+      std::sort(generated_keys.begin(), generated_keys.end());
+      logger().debug("[depth={}] {}", target_depth, label);
+      check_mappings(omap_root);
+
+      // full range list
+      auto t = create_read_transaction();
+      first = last = std::nullopt;
+      list(omap_root, *t, first, last, test_omap_mappings.size(), true, true);
+      list(omap_root, *t, first, last, test_omap_mappings.size(), false, false);
+
+      // 1/3 ~ 2/3 list.
+      t = create_read_transaction();
+      auto i1 = generated_keys.size() / 3;
+      auto i2 = generated_keys.size() / 3 * 2;
+      first = generated_keys[i1];
+      last = generated_keys[i2];
+      list(omap_root, *t, first, last, i2-i1, true, true);
+      list(omap_root, *t, first, last, i2-i1, false, false);
+    };
+
+    list_and_log(1, "list single leaf node");
+    list_and_log(2, "list single inner node with multiple leaf nodes");
+    list_and_log(3, "list multiple inner and leaf nodes");
+  });
+}
+
+TEST_P(omap_manager_test_t, long_key_stress_test)
+{
+  // reproduces https://tracker.ceph.com/issues/72270
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    size_t target_size = 10 * 1000; // 10MB
+    while (test_omap_mappings.size() < target_size) {
+      auto t = create_mutate_transaction();
+      for (unsigned i = 0; i < 64; i++) {
+        auto key = rand_name(1000);
+        set_key(omap_root, *t, key, rand_buffer(1));
+        key = rand_name(1000);
+        set_key(omap_root, *t, key, rand_buffer(1));
+        rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+      }
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+  });
+}
+
+TEST_P(omap_manager_test_t, increasing_key_size)
+{
+  // reproduces https://tracker.ceph.com/issues/72303
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    for (int i = 0; i < 1000; i++) {
+      auto t = create_mutate_transaction();
+      std::string key(i, 'A');
+      set_key(omap_root, *t, key, rand_buffer(1024));
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+
+    while (test_omap_mappings.size() > 0) {
+      auto t = create_mutate_transaction();
+      rm_key(omap_root, *t, test_omap_mappings.begin()->first);
+      submit_transaction(std::move(t));
+    }
+  });
+}
+
+TEST_P(omap_manager_test_t, heavy_update)
+{
+  run_async([this] {
+    omap_root_t omap_root = initialize();
+
+    std::vector<std::string> inserted_keys;
+    while (omap_root.get_depth() < 2) {
+      auto t = create_mutate_transaction();
+      for (unsigned i = 0; i < 64; ++i) {
         auto key = set_random_key(omap_root, *t);
-        if (i == 10) {
-          first = key;
-	}
-	if (i == 30) {
-	  last = key;
-	  if (first > last) {
-	    std::swap(first, last);
-	  }
-	}
-        if ((i % 20 == 0) && (j == 5)) {
-          check_mappings(omap_root, *t);
-        }
+        inserted_keys.push_back(key);
       }
-      logger().debug("force split submit transaction i = {}", i);
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+
+    for (unsigned round = 0; round < 10; ++round) {
+      // For each round, select 1024 random keys (including possible
+      // duplicates) and update their values with data of size
+      // pow(2, round) bytes. This covers a wide range of update
+      // scenarios with varying value sizes.
+      auto t = create_mutate_transaction();
+      for (unsigned batch = 0; batch < 1024; ++batch) {
+        auto key = inserted_keys[rand() % inserted_keys.size()];
+        auto val = rand_buffer(std::pow(2, round));
+        set_key(omap_root, *t, key, val);
+      }
+      check_mappings(omap_root, *t);
       submit_transaction(std::move(t));
       check_mappings(omap_root);
     }
-
-    std::optional<std::string> first_temp;
-    std::optional<std::string> last_temp;
-    {
-      auto t = create_read_transaction();
-      first_temp = std::nullopt;
-      last_temp = std::nullopt;
-      list(omap_root, *t, first_temp, last_temp);
-    }
-
-    {
-      auto t = create_read_transaction();
-      first_temp = first;
-      last_temp = std::nullopt;
-      list(omap_root, *t, first_temp, last_temp, 100);
-    }
-
-    {
-      auto t = create_read_transaction();
-      first_temp = first;
-      last_temp = std::nullopt;
-      list(omap_root, *t, first_temp, last_temp, 100, true);
-    }
-
-    {
-      auto t = create_read_transaction();
-      first_temp = std::nullopt;
-      last_temp = last;
-      list(omap_root, *t, first_temp, last_temp, 10240);
-    }
-
-    {
-      auto t = create_read_transaction();
-      first_temp = first;
-      last_temp = last;
-      list(omap_root, *t, first_temp, last_temp, 10240, true);
-    }
-
-    {
-      auto t = create_read_transaction();
-      list(omap_root, *t, first, last, 10240, true);
-    }
-
-    {
-      auto t = create_mutate_transaction();
-      auto keys = rm_key_range(omap_root, *t, first, last);
-      for (const auto& key : keys) {
-	get_value(omap_root, *t, key);
-      }
-      submit_transaction(std::move(t));
-    }
-
-    {
-      auto t = create_mutate_transaction();
-      clear(omap_root, *t);
-      submit_transaction(std::move(t));
-    }
   });
 }
 
-TEST_F(omap_manager_test_t, force_inner_node_split_list_rmkey_range)
+TEST_P(omap_manager_test_t, monotonic_inc)
 {
+  // This test simulate a real-world common pattern of inserting
+  // monotonically increasing new keys and sequentially deleting
+  // the oldest keys. The goal is to detect any abnormal splits
+  // (imbalances) that may occur during right-skewed growth, and
+  // then repeatedly delete the oldest keys to trigger left-skewed
+  // deletions, checking for bugs in repeated left-side rebalancing.
   run_async([this] {
     omap_root_t omap_root = initialize();
 
-    string first = "";
-    string last;
-    while (cache->get_omap_tree_depth() < 3) {
-      for (unsigned i = 0; i < 40; i++) {
-	auto t = create_mutate_transaction();
-	logger().debug("opened transaction");
-	for (unsigned j = 0; j < 10; ++j) {
-	  auto key = set_random_key(omap_root, *t);
-	  if (key.compare(first) < 0 || !first.length()) {
-	    first = key;
-	  }
-	  if (i == 10) {
-	    last = key;
-	  }
+    auto monotonic_inc = []() {
+      static uint64_t counter = 0;
+      char buf[32];
+      snprintf(buf, sizeof(buf), "%16lu", counter++);
+      return std::string(buf);
+    };
+
+    while (omap_root.get_depth() < 3) {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 128; i++) {
+        auto key = monotonic_inc();
+        auto val = rand_buffer(tree_growth_value_size);
+        set_key(omap_root, *t, key, val);
+      }
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+
+    while (test_omap_mappings.size() > 128) {
+      auto t = create_mutate_transaction();
+      auto first = test_omap_mappings.begin()->first;
+      auto last = std::next(test_omap_mappings.begin(), 128)->first;
+      rm_key_range(omap_root, *t, first, last);
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+  });
+}
+
+// A LogNode is freed only when all its entries are removed, and only the next
+// pg log write removes the old _fastinfo. If an older _fastinfo is left live
+// anywhere in the log chain, its node is never freed and the chain keeps
+// growing. Each test below takes one path that can leave it live, then checks
+// that the log chain has exactly one live _fastinfo.
+struct log_manager_fastinfo_test_t : omap_manager_test_t {
+  static constexpr epoch_t epoch = 11;
+  // about the sizes of the pg_log_entry_t of a 4 KiB write and of a
+  // pg_fast_info_t
+  static constexpr size_t LOG_VAL = 240;
+  static constexpr size_t FASTINFO_VAL = 160;
+
+  std::optional<log_manager::LogManager> lm;
+  uint64_t head = 0;
+
+  log_manager::LogManager &get_lm() {
+    if (!lm) {
+      lm.emplace(*tm);
+    }
+    return *lm;
+  }
+
+  std::string log_key(uint64_t v) const {
+    return fmt::format("{:010}.{:020}", epoch, v);
+  }
+
+  log_manager::LogNodeRef read_node(Transaction &t, laddr_t addr) {
+    return with_trans_intr(t, [&](auto &t) {
+      return tm->read_extent<log_manager::LogNode>(
+	t, addr, log_manager::LOG_NODE_BLOCK_SIZE);
+    }).unsafe_get().extent;
+  }
+
+  omap_root_t init_root() {
+    auto t = create_mutate_transaction();
+    auto root = with_trans_intr(*t, [&](auto &t) {
+      return get_lm().initialize_omap(
+	t, laddr_hint_t::create_global_md_hint(), omap_type_t::LOG);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+    return root;
+  }
+
+  // one pg log write: a new log entry and a new _fastinfo
+  void write(Transaction &t, omap_root_t &root, size_t log_len) {
+    std::map<std::string, bufferlist> kvs;
+    kvs[log_key(++head)] = rand_buffer(log_len);
+    kvs[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+    with_trans_intr(t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, kvs);
+    }).unsafe_get();
+  }
+
+  void write_one(omap_root_t &root, size_t log_len) {
+    auto t = create_mutate_transaction();
+    write(*t, root, log_len);
+    submit_transaction(std::move(t));
+  }
+
+  // SeaStore merges queued transactions of a collection into one
+  // (SeaStore::Shard::build_next_batch). Return a transaction whose first
+  // write moved the head to a new node, so that the head is initial_pending
+  // for the rest of the transaction.
+  TransactionRef txn_with_new_head(omap_root_t &root) {
+    for (int i = 0; i < 1000; ++i) {
+      auto t = create_mutate_transaction();
+      auto old_head_addr = root.addr;
+      write(*t, root, LOG_VAL);
+      if (root.addr != old_head_addr) {
+	return t;
+      }
+      submit_transaction(std::move(t));
+    }
+    ceph_abort_msg("the log head never moved to a new node");
+  }
+
+  void check_live_fastinfo_count(omap_root_t &root, size_t expected = 1) {
+    auto t = create_read_transaction();
+    size_t live_fastinfo = 0;
+    std::ostringstream out;
+    size_t n = 0;
+    for (auto addr = root.addr; addr != L_ADDR_NULL; ++n) {
+      auto node = read_node(*t, addr);
+      auto bitmap = node->get_d_bitmap();
+      size_t live = 0;
+      uint32_t index = 0;
+      out << "  node " << n << ":";
+      for (auto it = node->iter_begin(); it != node->iter_end();
+	   ++it, ++index) {
+	if (bitmap.is_set(index)) {
+	  continue;
 	}
-	logger().debug("force split submit transaction i = {}", i);
-	submit_transaction(std::move(t));
+	live++;
+	if (it->get_key() == log_manager::get_ow_key()) {
+	  live_fastinfo++;
+	  out << " _fastinfo@" << index;
+	}
       }
+      out << " (" << live << " of " << index << " entries live)\n";
+      addr = node->get_prev_addr();
     }
+    EXPECT_EQ(live_fastinfo, expected) << "log chain, newest node first:\n"
+				 << out.str();
+  }
 
-    std::optional<std::string> first_temp;
-    std::optional<std::string> last_temp;
-    {
-      auto t = create_read_transaction();
-      first_temp = first;
-      last_temp = std::nullopt;
-      list(omap_root, *t, first_temp, last_temp, 10240);
-    }
-
-    {
-      auto t = create_read_transaction();
-      first_temp = first;
-      last_temp = std::nullopt;
-      list(omap_root, *t, first_temp, last_temp, 10240, true);
-    }
-
-    {
-      auto t = create_read_transaction();
-      first_temp = std::nullopt;
-      last_temp = last;
-      list(omap_root, *t, first_temp, last_temp, 10240);
-    }
-
-    {
-      auto t = create_read_transaction();
-      first_temp = first;
-      last_temp = last;
-      list(omap_root, *t, first_temp, last_temp, 10240, true);
-    }
-
-    {
-      auto t = create_mutate_transaction();
-      auto keys = rm_key_range(omap_root, *t, first, last);
-      for (const auto& key : keys) {
-	get_value(omap_root, *t, key);
+  // nothing is trimmed in these tests, so a removed entry is an old
+  // _fastinfo that still takes space in its node
+  void check_no_removed_entries(omap_root_t &root) {
+    auto t = create_read_transaction();
+    size_t n = 0;
+    for (auto addr = root.addr; addr != L_ADDR_NULL; ++n) {
+      auto node = read_node(*t, addr);
+      auto bitmap = node->get_d_bitmap();
+      for (uint32_t index = 0; index < node->get_size(); ++index) {
+	EXPECT_FALSE(bitmap.is_set(index))
+	  << "node " << n << ": entry " << index << " is removed";
       }
-      submit_transaction(std::move(t));
+      addr = node->get_prev_addr();
     }
+  }
 
-    {
-      auto t = create_mutate_transaction();
-      clear(omap_root, *t);
-      submit_transaction(std::move(t));
+  size_t chain_length(omap_root_t &root) {
+    auto t = create_read_transaction();
+    size_t n = 0;
+    for (auto addr = root.addr; addr != L_ADDR_NULL; ++n) {
+      addr = read_node(*t, addr)->get_prev_addr();
     }
-  });
-}
+    return n;
+  }
 
+  // a log value that is too large to go over the _fastinfo at the end of
+  // the head, but small enough for one node
+  size_t too_large_for_fastinfo_slot(log_manager::LogNode &node) {
+    return node.free_space() +
+      node.get_entry_size(log_manager::get_ow_key().size(), FASTINFO_VAL);
+  }
 
-TEST_F(omap_manager_test_t, internal_force_split)
-{
-  run_async([this] {
-    omap_root_t omap_root = initialize();
-
-    for (unsigned i = 0; i < 10; i++) {
-      logger().debug("opened split transaction");
-      auto t = create_mutate_transaction();
-
-      for (unsigned j = 0; j < 80; ++j) {
-        set_random_key(omap_root, *t);
-        if ((i % 2 == 0) && (j % 50 == 0)) {
-          check_mappings(omap_root, *t);
-        }
-      }
-      logger().debug("submitting transaction i = {}", i);
-      submit_transaction(std::move(t));
+  // the pg log trim removes a continuous range of log keys
+  void trim(omap_root_t &root, uint64_t first, uint64_t last) {
+    std::set<std::string> keys;
+    for (auto v = first; v <= last; ++v) {
+      keys.insert(log_key(v));
     }
-    check_mappings(omap_root);
-  });
-}
-
-TEST_F(omap_manager_test_t, internal_force_merge_fullandbalanced)
-{
-  run_async([this] {
-    omap_root_t omap_root = initialize();
-
-    for (unsigned i = 0; i < 8; i++) {
-      logger().debug("opened split transaction");
-      auto t = create_mutate_transaction();
-
-      for (unsigned j = 0; j < 80; ++j) {
-        set_random_key(omap_root, *t);
-        if ((i % 2 == 0) && (j % 50 == 0)) {
-          check_mappings(omap_root, *t);
-        }
-      }
-      logger().debug("submitting transaction");
-      submit_transaction(std::move(t));
-    }
-    auto mkeys = get_mapped_keys();
     auto t = create_mutate_transaction();
-    for (unsigned i = 0; i < mkeys.size(); i++) {
-      rm_key(omap_root, *t, mkeys[i]);
-
-      if (i % 10 == 0) {
-        logger().debug("submitting transaction i= {}", i);
-        submit_transaction(std::move(t));
-        t = create_mutate_transaction();
-      }
-      if (i % 50 == 0) {
-        logger().debug("check_mappings  i= {}", i);
-        check_mappings(omap_root, *t);
-        check_mappings(omap_root);
-      }
-    }
-    logger().debug("finally submitting transaction ");
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_rm_keys(root, t, keys);
+    }).unsafe_get();
     submit_transaction(std::move(t));
-    check_mappings(omap_root);
+  }
+
+  void replay_log() {
+    replay();
+    // the LogManager refers to the TransactionManager that replay() replaced
+    lm.reset();
+  }
+};
+
+// merged writes, the first one moves the head to a new node
+TEST_P(log_manager_fastinfo_test_t, merged_writes_new_head)
+{
+  run_async([this] {
+    auto root = init_root();
+    auto t = txn_with_new_head(root);
+    write(*t, root, LOG_VAL);
+    submit_transaction(std::move(t));
+    check_live_fastinfo_count(root);
+    // the log entry goes over the old _fastinfo, so it leaves no removed
+    // entry behind
+    check_no_removed_entries(root);
   });
 }
 
-TEST_F(omap_manager_test_t, replay)
+// many merged writes in the new node
+TEST_P(log_manager_fastinfo_test_t, many_merged_writes_new_head)
 {
   run_async([this] {
-    omap_root_t omap_root = initialize();
+    auto root = init_root();
+    auto t = txn_with_new_head(root);
+    for (int i = 0; i < 32; ++i) {
+      write(*t, root, LOG_VAL);
+    }
+    submit_transaction(std::move(t));
+    check_live_fastinfo_count(root);
+    check_no_removed_entries(root);
+  });
+}
 
-    for (unsigned i = 0; i < 8; i++) {
-      logger().debug("opened split transaction");
+// merged writes, a log entry does not fit over the _fastinfo of the new node
+TEST_P(log_manager_fastinfo_test_t, merged_writes_new_head_overflow)
+{
+  run_async([this] {
+    auto root = init_root();
+    auto t = txn_with_new_head(root);
+    const auto new_head_addr = root.addr;
+    for (;;) {
+      auto node = read_node(*t, root.addr);
+      ASSERT_TRUE(node->is_initial_pending());
+      if (node->free_space() < 1024) {
+	break;
+      }
+      write(*t, root, LOG_VAL);
+      ASSERT_EQ(root.addr, new_head_addr);
+    }
+    auto node = read_node(*t, root.addr);
+    ASSERT_TRUE(node->can_ow());
+    const size_t len = too_large_for_fastinfo_slot(*node);
+    ASSERT_LT(len, node->get_max_val_length(log_key(0).size()));
+    write(*t, root, len);
+    ASSERT_NE(root.addr, new_head_addr);
+    submit_transaction(std::move(t));
+    check_live_fastinfo_count(root);
+  });
+}
+
+// a large log entry overflows a committed head
+TEST_P(log_manager_fastinfo_test_t, large_entry_overflows_head)
+{
+  run_async([this] {
+    auto root = init_root();
+    write_one(root, LOG_VAL);
+    auto t = create_mutate_transaction();
+    auto node = read_node(*t, root.addr);
+    ASSERT_TRUE(node->can_ow());
+    const size_t len = too_large_for_fastinfo_slot(*node);
+    ASSERT_LT(len, node->get_max_val_length(log_key(0).size()));
+    auto old_head_addr = root.addr;
+    write(*t, root, len);
+    ASSERT_NE(root.addr, old_head_addr);
+    submit_transaction(std::move(t));
+    check_live_fastinfo_count(root);
+  });
+}
+
+// merged writes go over the _fastinfo of a committed head, then a large log
+// entry overflows it. The earlier writes are still deltas of the head, not
+// applied to it, when the large entry comes.
+TEST_P(log_manager_fastinfo_test_t, large_entry_after_merged_writes)
+{
+  run_async([this] {
+    auto root = init_root();
+    write_one(root, LOG_VAL);
+    auto t = create_mutate_transaction();
+    const auto old_head_addr = root.addr;
+    for (int i = 0; i < 3; ++i) {
+      write(*t, root, LOG_VAL);
+    }
+    ASSERT_EQ(root.addr, old_head_addr);
+    auto node = read_node(*t, root.addr);
+    ASSERT_TRUE(node->can_ow());
+    const size_t len = too_large_for_fastinfo_slot(*node);
+    ASSERT_LT(len, node->get_max_val_length(log_key(0).size()));
+    write(*t, root, len);
+    ASSERT_NE(root.addr, old_head_addr);
+    submit_transaction(std::move(t));
+    check_live_fastinfo_count(root);
+    replay_log();
+    check_live_fastinfo_count(root);
+  });
+}
+
+// a log entry larger than a node
+TEST_P(log_manager_fastinfo_test_t, entry_larger_than_node)
+{
+  run_async([this] {
+    auto root = init_root();
+    write_one(root, LOG_VAL);
+    auto t = create_mutate_transaction();
+    auto node = read_node(*t, root.addr);
+    ASSERT_TRUE(node->can_ow());
+    write(*t, root, node->get_max_val_length(log_key(0).size()) + 1);
+    submit_transaction(std::move(t));
+    check_live_fastinfo_count(root);
+  });
+}
+
+// a log entry larger than a node, then the trim removes both log entries:
+// only the node with the newest _fastinfo is left
+TEST_P(log_manager_fastinfo_test_t, entry_larger_than_node_trim)
+{
+  run_async([this] {
+    auto root = init_root();
+    write_one(root, LOG_VAL);
+    auto t = create_mutate_transaction();
+    auto node = read_node(*t, root.addr);
+    write(*t, root, node->get_max_val_length(log_key(0).size()) + 1);
+    submit_transaction(std::move(t));
+    trim(root, 1, head);
+    check_live_fastinfo_count(root);
+    EXPECT_EQ(chain_length(root), 1u);
+  });
+}
+
+// can_ow() needs the newest entry to be a live _fastinfo: once the
+// _fastinfo is removed, the next write appends instead of going over the
+// removed slot, which would leave its new _fastinfo removed too.
+TEST_P(log_manager_fastinfo_test_t, write_after_fastinfo_removed)
+{
+  run_async([this] {
+    auto root = init_root();
+    write_one(root, LOG_VAL);
+    {
       auto t = create_mutate_transaction();
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_rm_key(root, t, log_manager::get_ow_key());
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_read_transaction();
+      EXPECT_FALSE(read_node(*t, root.addr)->can_ow());
+    }
+    write_one(root, LOG_VAL);
+    replay_log();
+    check_live_fastinfo_count(root);
+  });
+}
 
-      for (unsigned j = 0; j < 80; ++j) {
-        set_random_key(omap_root, *t);
-        if ((i % 2 == 0) && (j % 50 == 0)) {
-          check_mappings(omap_root, *t);
+// A node can hold a non-log key twice: merged transactions appended it
+// again before LogNode showed them its pending entries. Rewriting the key
+// removes both copies.
+TEST_P(log_manager_fastinfo_test_t, rewrite_key_held_twice_in_node)
+{
+  run_async([this] {
+    const std::string key = "_info";
+    auto root = init_root();
+    {
+      auto t = create_mutate_transaction();
+      auto node = read_node(*t, root.addr);
+      auto mut = tm->get_mutable_extent(*t, node
+        )->template cast<log_manager::LogNode>();
+      mut->append_kv(*t, key, rand_buffer(FASTINFO_VAL));
+      mut->append_kv(*t, key, rand_buffer(FASTINFO_VAL));
+      submit_transaction(std::move(t));
+    }
+    auto live_copies = [&] {
+      auto t = create_read_transaction();
+      size_t n = 0;
+      for (auto addr = root.addr; addr != L_ADDR_NULL;) {
+        auto node = read_node(*t, addr);
+        node->for_each_live_entry([&](const auto &ent, uint32_t) {
+          n += ent.get_key_view() == key;
+          return false;
+        });
+        addr = node->get_prev_addr();
+      }
+      return n;
+    };
+    ASSERT_EQ(live_copies(), 2u);
+
+    const auto val = rand_buffer(FASTINFO_VAL);
+    {
+      auto t = create_mutate_transaction();
+      std::map<std::string, bufferlist> kvs{{key, val}};
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_set_keys(root, t, kvs);
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+    replay_log();
+    EXPECT_EQ(live_copies(), 1u);
+    auto t = create_read_transaction();
+    auto got = with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_get_value(root, t, key);
+    }).unsafe_get();
+    ASSERT_TRUE(got.has_value());
+    EXPECT_TRUE(*got == val);
+  });
+}
+
+// On crimson, PGLog::merge_log rewrites the whole pg log: it removes all log
+// keys and writes the log entries again in the same transaction. The removed
+// copies stay in their nodes, so a node can start with removed log keys that
+// are newer than its live ones. The trim must still remove the live ones.
+struct log_manager_trim_test_t : log_manager_fastinfo_test_t {
+  // PGLog::_write_log_and_missing with dirty_to = max, for the log
+  // (tail, head], with tail and head as in pg_log_t
+  void rewrite_log(omap_root_t &root, uint64_t tail) {
+    std::map<std::string, bufferlist> kvs;
+    for (auto v = tail + 1; v <= head; ++v) {
+      kvs[log_key(v)] = rand_buffer(LOG_VAL);
+    }
+    // omap_rm_key_range() keeps references to the keys across suspension
+    // points, so the keys must outlive the call
+    const auto first = log_key(0);
+    const auto last = log_key(std::numeric_limits<uint64_t>::max());
+    auto t = create_mutate_transaction();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_rm_key_range(root, t, first, last);
+    }).unsafe_get();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, kvs);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+  }
+
+  bool has_key(omap_root_t &root, uint64_t v) {
+    auto t = create_read_transaction();
+    return with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_get_value(root, t, log_key(v));
+    }).unsafe_get().has_value();
+  }
+};
+
+// the log is (first - 3, first + 1], where first is the oldest log entry of
+// the head LogNode, then the log is rewritten into the head LogNode and the
+// trim removes first - 2 and first - 1
+TEST_P(log_manager_trim_test_t, trim_after_log_rewrite)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (auto old_head_addr = root.addr; root.addr == old_head_addr; ) {
+      write_one(root, LOG_VAL);
+    }
+    const uint64_t first = head;
+    write_one(root, LOG_VAL);
+    trim(root, 1, first - 3);
+    const auto head_addr = root.addr;
+    rewrite_log(root, first - 3);
+    // the test reads this LogNode, so the rewrite must not leave it
+    ASSERT_EQ(root.addr, head_addr);
+    trim(root, first - 2, first - 1);
+    // the trimmed keys came back when the OSD read the log again
+    replay_log();
+    EXPECT_FALSE(has_key(root, first - 2));
+    EXPECT_FALSE(has_key(root, first - 1));
+    EXPECT_TRUE(has_key(root, first));
+    EXPECT_TRUE(has_key(root, first + 1));
+  });
+}
+
+// after the rewrite, remove the newest log entries first and first + 1, so
+// that the head LogNode starts and ends with removed log keys around the live
+// first - 2 and first - 1
+TEST_P(log_manager_trim_test_t, live_checks_after_log_rewrite)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (auto old_head_addr = root.addr; root.addr == old_head_addr; ) {
+      write_one(root, LOG_VAL);
+    }
+    const uint64_t first = head;
+    write_one(root, LOG_VAL);
+    trim(root, 1, first - 3);
+    const auto head_addr = root.addr;
+    rewrite_log(root, first - 3);
+    // the test reads this LogNode, so the rewrite must not leave it
+    ASSERT_EQ(root.addr, head_addr);
+    trim(root, first, first + 1);
+    auto t = create_read_transaction();
+    auto node = read_node(*t, root.addr);
+    EXPECT_FALSE(node->log_has_larger_than(log_key(first - 1)));
+    EXPECT_TRUE(node->log_has_larger_than(log_key(first - 3)));
+    EXPECT_TRUE(node->log_less_than(log_key(first)));
+    EXPECT_FALSE(node->log_less_than(log_key(first - 1)));
+  });
+}
+
+// SeaStore merges queued transactions, so the trim can find the newest
+// LogNode already changed by a log write in its transaction, with no removal
+// in that transaction yet
+TEST_P(log_manager_trim_test_t, trim_after_log_rewrite_in_merged_txn)
+{
+  run_async([this] {
+    auto root = init_root();
+    for (auto old_head_addr = root.addr; root.addr == old_head_addr; ) {
+      write_one(root, LOG_VAL);
+    }
+    const uint64_t first = head;
+    write_one(root, LOG_VAL);
+    trim(root, 1, first - 3);
+    const auto head_addr = root.addr;
+    rewrite_log(root, first - 3);
+    ASSERT_EQ(root.addr, head_addr);
+    auto t = create_mutate_transaction();
+    std::map<std::string, bufferlist> kvs;
+    kvs[log_key(++head)] = rand_buffer(LOG_VAL);
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, kvs);
+    }).unsafe_get();
+    ASSERT_EQ(root.addr, head_addr);
+    const std::set<std::string> keys = {log_key(first - 2), log_key(first - 1)};
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_rm_keys(root, t, keys);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+    replay_log();
+    EXPECT_FALSE(has_key(root, first - 2));
+    EXPECT_FALSE(has_key(root, first - 1));
+    EXPECT_TRUE(has_key(root, first));
+    EXPECT_TRUE(has_key(root, first + 2));
+  });
+}
+
+// SeaStore merges queued client transactions into one transaction, so one
+// transaction can hold the pg log writes of several OSD ops of a PG. Each OSD
+// write sets a pg log entry and _fastinfo, or _info when the fast info cannot
+// be used (prepare_info_keymap()). Some writes first trim the log
+// (OP_OMAP_RMKEYS of trimmed log and dup keys, before the setkeys, as
+// PGLog::_write_log_and_missing() orders them); such a write runs alone,
+// as SeaStore does not merge pgmeta OMAP removals. This test runs random
+// sequences of such writes, merges a random number of them into each
+// transaction, and checks the log against a model after every commit.
+struct log_manager_pg_log_test_t : log_manager_fastinfo_test_t {
+  static constexpr size_t DUP_VAL = 60;
+
+  struct params_t {
+    unsigned ops = 3000;
+    unsigned max_ops_per_txn = 16;
+    unsigned trim_every = 4;        // a trim in 1 of trim_every ops, on average
+    unsigned max_trim = 40;         // log entries removed by one trim
+    size_t log_target = 200;        // trim only when the log is longer
+    size_t max_dups = 300;
+    unsigned info_every = 0;        // _info, not _fastinfo, in 1 of
+                                    // info_every writes; 0 = never
+  };
+
+  std::map<std::string, bufferlist> model;
+  std::deque<uint64_t> log_versions;
+  std::deque<uint64_t> dup_versions;
+  // the OSD writes of the last transaction, for failure messages
+  std::string txn_trace;
+
+  std::string dup_key(uint64_t v) const {
+    // pg_log_dup_t::get_key_name()
+    return "dup_" + log_key(v);
+  }
+
+  bool next_trims(const params_t &p) {
+    return log_versions.size() > p.log_target && rand() % p.trim_every == 0;
+  }
+
+  // the omap ops of one OSD write, in the order PGLog uses
+  void osd_write(Transaction &t, omap_root_t &root, const params_t &p,
+                 bool trim) {
+    std::set<std::string> rm;
+    std::map<std::string, bufferlist> km;
+    if (trim) {
+      const unsigned n = 1 + rand() % p.max_trim;
+      // old dups first, so that the dups this trim adds stay
+      const size_t new_dups = std::min<size_t>(n, log_versions.size());
+      while (!dup_versions.empty() &&
+             dup_versions.size() + new_dups > p.max_dups) {
+        rm.insert(dup_key(dup_versions.front()));
+        model.erase(dup_key(dup_versions.front()));
+        dup_versions.pop_front();
+      }
+      for (unsigned i = 0; i < n && !log_versions.empty(); ++i) {
+        const auto v = log_versions.front();
+        log_versions.pop_front();
+        rm.insert(log_key(v));
+        model.erase(log_key(v));
+        dup_versions.push_back(v);
+        km[dup_key(v)] = rand_buffer(DUP_VAL);
+      }
+    }
+    log_versions.push_back(++head);
+    km[log_key(head)] = rand_buffer(LOG_VAL);
+    if (p.info_every && rand() % p.info_every == 0) {
+      // the full pg info instead of the fast info, as prepare_info_keymap()
+      // writes it when the fast info cannot be used
+      km["_info"] = rand_buffer(FASTINFO_VAL);
+    } else {
+      km[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+    }
+    txn_trace += fmt::format(" [write {}: rm {}, set {}]", head, rm.size(),
+                             km.size());
+    if (!rm.empty()) {
+      with_trans_intr(t, [&](auto &t) {
+        return get_lm().omap_rm_keys(root, t, rm);
+      }).unsafe_get();
+    }
+    with_trans_intr(t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, km);
+    }).unsafe_get();
+    for (auto &[k, v] : km) {
+      model[k] = v;
+    }
+  }
+
+  void check_model(omap_root_t &root) {
+    auto t = create_read_transaction();
+    auto config = OMapManager::omap_list_config_t()
+      .without_max()
+      .with_inclusive(true, true);
+    // omap_list() keeps references to the bounds across suspension points
+    const std::optional<std::string> first, last;
+    auto [complete, kvs] = with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_list(root, t, first, last, config);
+    }).unsafe_get();
+    std::ostringstream diff;
+    for (auto &[k, v] : kvs) {
+      auto it = model.find(k);
+      if (it == model.end()) {
+        diff << " extra " << k;
+      } else if (!(v == it->second)) {
+        diff << " value of " << k;
+      }
+    }
+    for (auto &[k, v] : model) {
+      if (!kvs.contains(k)) {
+        diff << " missing " << k;
+      }
+    }
+    ASSERT_TRUE(diff.str().empty()) << "omap differs from the model:"
+                                    << diff.str();
+  }
+
+  // A log chain node whose entries are all removed is freed, unless it is
+  // the head: a node left without live entries is leaked.
+  void check_no_dead_nodes(omap_root_t &root) {
+    auto t = create_read_transaction();
+    auto addr = root.addr;
+    for (size_t n = 0; addr != L_ADDR_NULL; ++n) {
+      auto node = read_node(*t, addr);
+      size_t live = 0;
+      node->for_each_live_entry([&live](const auto &, uint32_t) {
+        ++live;
+        return false;
+      });
+      EXPECT_TRUE(n == 0 || live > 0)
+        << "log chain node " << n << " has no live entries";
+      addr = node->get_prev_addr();
+    }
+  }
+
+  bool pending_trim = false;
+
+  void run(const params_t &p) {
+    auto root = init_root();
+    unsigned done = 0;
+    while (done < p.ops) {
+      auto t = create_mutate_transaction();
+      txn_trace.clear();
+      unsigned n = std::min(1 + rand() % p.max_ops_per_txn, p.ops - done);
+      for (unsigned i = 0; i < n; ++i) {
+        const bool trim = pending_trim || next_trims(p);
+        if (trim && i > 0) {
+          // a write that trims runs alone, in the next transaction
+          n = i;
+          pending_trim = true;
+          break;
+        }
+        osd_write(*t, root, p, trim);
+        pending_trim = false;
+        if (trim) {
+          n = i + 1;
+          break;
         }
       }
-      logger().debug("submitting transaction i = {}", i);
       submit_transaction(std::move(t));
-    }
-    replay();
-    check_mappings(omap_root);
-
-    auto mkeys = get_mapped_keys();
-    auto t = create_mutate_transaction();
-    for (unsigned i = 0; i < mkeys.size(); i++) {
-      rm_key(omap_root, *t, mkeys[i]);
-
-      if (i % 10 == 0) {
-        logger().debug("submitting transaction i= {}", i);
-        submit_transaction(std::move(t));
-        replay();
-        t = create_mutate_transaction();
+      done += n;
+      {
+        SCOPED_TRACE("after " + std::to_string(head) +
+                     " writes, last transaction:" + txn_trace);
+        check_model(root);
+        check_live_fastinfo_count(root, fastinfo_count());
+        check_no_dead_nodes(root);
       }
-      if (i % 50 == 0) {
-        logger().debug("check_mappings  i= {}", i);
-        check_mappings(omap_root, *t);
-        check_mappings(omap_root);
+      if (::testing::Test::HasFatalFailure() ||
+          ::testing::Test::HasNonfatalFailure()) {
+        return;
       }
     }
-    logger().debug("finally submitting transaction ");
-    submit_transaction(std::move(t));
-    replay();
-    check_mappings(omap_root);
-  });
-}
+    replay_log();
+    check_model(root);
+    check_live_fastinfo_count(root, fastinfo_count());
+    check_no_dead_nodes(root);
+  }
 
+  // no _fastinfo before the first write that sets it
+  size_t fastinfo_count() const {
+    return model.contains(log_manager::get_ow_key()) ? 1 : 0;
+  }
+};
 
-TEST_F(omap_manager_test_t, internal_force_split_to_root)
+TEST_P(log_manager_pg_log_test_t, merged_writes)
 {
   run_async([this] {
-    omap_root_t omap_root = initialize();
-
-    logger().debug("set big keys");
-    for (unsigned i = 0; i < 53; i++) {
-      auto t = create_mutate_transaction();
-
-      for (unsigned j = 0; j < 8; ++j) {
-        set_random_key(omap_root, *t);
-      }
-      logger().debug("submitting transaction i = {}", i);
-      submit_transaction(std::move(t));
-    }
-     logger().debug("set small keys");
-     for (unsigned i = 0; i < 100; i++) {
-       auto t = create_mutate_transaction();
-       for (unsigned j = 0; j < 8; ++j) {
-         set_random_key(omap_root, *t);
-       }
-      logger().debug("submitting transaction last");
-      submit_transaction(std::move(t));
-     }
-    check_mappings(omap_root);
+    run(params_t{});
   });
 }
+
+// some writes set _info instead of _fastinfo
+TEST_P(log_manager_pg_log_test_t, merged_writes_info)
+{
+  run_async([this] {
+    params_t p;
+    p.info_every = 3;
+    run(p);
+  });
+}
+
+// trims that remove more than a node of log entries
+TEST_P(log_manager_pg_log_test_t, merged_writes_long_trims)
+{
+  run_async([this] {
+    params_t p;
+    p.max_trim = 150;
+    p.trim_every = 8;
+    run(p);
+  });
+}
+
+// the same with one OSD write per transaction, as without merging
+TEST_P(log_manager_pg_log_test_t, single_writes)
+{
+  run_async([this] {
+    params_t p;
+    p.max_ops_per_txn = 1;
+    run(p);
+  });
+}
+
+TEST_P(log_manager_pg_log_test_t, single_writes_info)
+{
+  run_async([this] {
+    params_t p;
+    p.max_ops_per_txn = 1;
+    p.info_every = 3;
+    run(p);
+  });
+}
+
+TEST_P(log_manager_pg_log_test_t, single_writes_long_trims)
+{
+  run_async([this] {
+    params_t p;
+    p.max_ops_per_txn = 1;
+    p.max_trim = 150;
+    p.trim_every = 8;
+    run(p);
+  });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  omap_manager_test,
+  omap_manager_test_t,
+  ::testing::Combine(
+    ::testing::Values (
+      "segmented",
+      "circularbounded"
+    ),
+    ::testing::Values(
+      integrity_check_t::FULL_CHECK)
+  )
+);
+
+INSTANTIATE_TEST_SUITE_P(
+  log_manager_fastinfo_test,
+  log_manager_fastinfo_test_t,
+  ::testing::Combine(
+    ::testing::Values (
+      "segmented",
+      "circularbounded"
+    ),
+    ::testing::Values(
+      integrity_check_t::FULL_CHECK)
+  )
+);
+
+INSTANTIATE_TEST_SUITE_P(
+  log_manager_trim_test,
+  log_manager_trim_test_t,
+  ::testing::Combine(
+    ::testing::Values (
+      "segmented",
+      "circularbounded"
+    ),
+    ::testing::Values(
+      integrity_check_t::FULL_CHECK)
+  )
+);
+
+INSTANTIATE_TEST_SUITE_P(
+  log_manager_pg_log_test,
+  log_manager_pg_log_test_t,
+  ::testing::Combine(
+    ::testing::Values (
+      "segmented",
+      "circularbounded"
+    ),
+    ::testing::Values(
+      integrity_check_t::FULL_CHECK)
+  )
+);

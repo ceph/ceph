@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -14,8 +15,7 @@
  *
  */
 
-#include <mutex>
-
+#include "Stack.h"
 #include "include/compat.h"
 #include "common/Cond.h"
 #include "common/errno.h"
@@ -43,7 +43,7 @@ std::function<void ()> NetworkStack::add_thread(Worker* w)
       ldout(cct, 10) << __func__ << " starting" << dendl;
       w->initialize();
       w->init_done();
-      while (!w->done) {
+      while (!w->done.load(std::memory_order_relaxed)) {
         ldout(cct, 30) << __func__ << " calling event process" << dendl;
 
         ceph::timespan dur;
@@ -66,7 +66,9 @@ std::shared_ptr<NetworkStack> NetworkStack::create(CephContext *c,
   std::shared_ptr<NetworkStack> stack = nullptr;
 
   if (t == "posix")
-    stack.reset(new PosixNetworkStack(c));
+    stack.reset(new PosixNetworkStack(c, false));
+  else if (t == "smc")
+    stack.reset(new PosixNetworkStack(c, true));
 #ifdef HAVE_RDMA
   else if (t == "rdma")
     stack.reset(new RDMAStack(c));
@@ -137,7 +139,7 @@ Worker* NetworkStack::get_worker()
   unsigned min_load = std::numeric_limits<int>::max();
   Worker* current_best = nullptr;
 
-  pool_spin.lock();
+  std::lock_guard lk(pool_spin);
   // find worker with least references
   // tempting case is returning on references == 0, but in reality
   // this will happen so rarely that there's no need for special case.
@@ -149,8 +151,10 @@ Worker* NetworkStack::get_worker()
     }
   }
 
-  pool_spin.unlock();
   ceph_assert(current_best);
+  // take the reference before dropping pool_spin: otherwise a concurrent
+  // caller can still see the old count and pick the same worker, leaving
+  // the connections unevenly spread across the workers.
   ++current_best->references;
   return current_best;
 }
@@ -160,7 +164,7 @@ void NetworkStack::stop()
   std::lock_guard lk(pool_spin);
   unsigned i = 0;
   for (Worker* worker : workers) {
-    worker->done = true;
+    worker->done.store(true, std::memory_order_relaxed);
     worker->center.wakeup();
     join_worker(i++);
   }

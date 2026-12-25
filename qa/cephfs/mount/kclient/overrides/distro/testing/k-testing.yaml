@@ -1,3 +1,19 @@
+teuthology:
+  premerge: |
+    log.debug("base kernel %s", base_config.kernel)
+    local kernel = base_config.kernel
+    if kernel ~= nil and kernel.branch ~= "distro" then
+      log.debug("overriding testing kernel with %s", kernel)
+      yaml_fragment.kernel.client = kernel
+    end
+  postmerge:
+    - |
+      if yaml.os_type == "ubuntu" and yaml.os_version == "26.04" then
+        log.debug("not testing on ubuntu 26.04: no testing kernel builds")
+        reject()
+      end
+
 kernel:
   client:
     branch: testing
+ktype: upstream

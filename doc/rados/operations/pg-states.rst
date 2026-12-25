@@ -2,10 +2,14 @@
  Placement Group States
 ========================
 
+.. meta::
+   :description: The placement group states that ceph -s and ceph -w report, such as active, clean, degraded, peering, backfilling and stale, and what each one means.
+   :ceph-page-type: reference
+
 When checking a cluster's status (e.g., running ``ceph -w`` or ``ceph -s``), 
 Ceph will report on the status of the placement groups. A placement group has 
 one or more states. The optimum state for placement groups in the placement group
-map is ``active + clean``. 
+map is ``active+clean``. 
 
 *creating*
   Ceph is still creating the placement group.
@@ -23,10 +27,10 @@ map is ``active + clean``.
   A replica with necessary data is down, so the placement group is offline.
 
 *laggy*
-  A replica is not acknowledging new leases from the primary in a timely fashion; IO is temporarily paused.
+  A replica is not acknowledging new leases from the primary in a timely fashion; I/O is temporarily paused.
 
 *wait*
-  The set of OSDs for this PG has just changed and IO is temporarily paused until the previous interval's leases expire.
+  The set of OSDs for this PG has just changed and I/O is temporarily paused until the previous interval's leases expire.
 
 *scrubbing*
   Ceph is checking the placement group metadata for inconsistencies.
@@ -38,11 +42,11 @@ map is ``active + clean``.
   Ceph has not replicated some objects in the placement group the correct number of times yet.
 
 *inconsistent*
-  Ceph detects inconsistencies in the one or more replicas of an object in the placement group
+  Ceph detects inconsistencies in one or more replicas of an object in the placement group
   (e.g. objects are the wrong size, objects are missing from one replica *after* recovery finished, etc.).
 
 *peering*
-  The placement group is undergoing the peering process
+  The placement group is undergoing the peering process.
 
 *repair*
   Ceph is checking the placement group and repairing any inconsistencies it finds (if possible).
@@ -51,10 +55,10 @@ map is ``active + clean``.
   Ceph is migrating/synchronizing objects and their replicas.
 
 *forced_recovery*
-  High recovery priority of that PG is enforced by user.
+  High recovery priority of the PG is enforced by the user.
 
 *recovery_wait*
-  The placement group is waiting in line to start recover.
+  The placement group is waiting in line to start recovery.
 
 *recovery_toofull*
   A recovery operation is waiting because the destination OSD is over its
@@ -69,7 +73,7 @@ map is ``active + clean``.
   recent operations. Backfill is a special case of recovery.
 
 *forced_backfill*
-  High backfill priority of that PG is enforced by user.
+  High backfill priority of the PG is enforced by user.
 
 *backfill_wait*
   The placement group is waiting in line to start backfill.
@@ -100,7 +104,7 @@ map is ``active + clean``.
   The placement group has fewer copies than the configured pool replication level.
 
 *peered*
-  The placement group has peered, but cannot serve client IO due to not having
+  The placement group has peered, but cannot serve client I/O due to not having
   enough copies to reach the pool's configured min_size parameter.  Recovery
   may occur in this state, so the pg may heal up to min_size eventually.
 
@@ -112,6 +116,26 @@ map is ``active + clean``.
 
 *snaptrim_error*
   Error stopped trimming snaps.
+
+*migration_wait*
+  The placement group is waiting for a reservation to start, or to resume, a
+  pool migration, either as a placement group of the source pool or as one of
+  the target pool. See :ref:`migratepool`.
+
+*migrating*
+  The placement group is taking part in a pool migration: copying its objects
+  to the target pool, or receiving objects from the source pool.
+
+*migration_toofull*
+  Pool migration is waiting because the OSDs of the target placement group are
+  too full.
+
+*migration_unfound*
+  Pool migration has stopped because an object to be migrated could not be
+  read.
+
+*migration_error*
+  Pool migration has stopped because of an error other than the above.
 
 *unknown*
   The ceph-mgr hasn't yet received any information about the PG's state from an

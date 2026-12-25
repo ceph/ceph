@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "Log.h"
 
@@ -26,11 +26,13 @@
 #include <syslog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <set>
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
+#include <fmt/ranges.h>
 
 #define MAX_LOG_BUF 65536
 
@@ -39,12 +41,21 @@ namespace logging {
 
 static OnExitManager exit_callbacks;
 
+// Static hook for getting log prefix (set by tests).
+// Atomic because the log thread reads it while test fixtures set and clear it.
+static std::atomic<Log::prefix_hook_t> prefix_hook = nullptr;
+
 static void log_on_exit(void *p)
 {
   Log *l = *(Log **)p;
   if (l)
     l->flush();
   delete (Log **)p;// Delete allocated pointer (not Log object, the pointer only!)
+}
+
+void Log::set_prefix_hook(prefix_hook_t hook)
+{
+  prefix_hook.store(hook);
 }
 
 Log::Log(const SubsystemMap *s)
@@ -72,34 +83,21 @@ Log::~Log()
 void Log::_configure_stderr()
 {
 #ifndef _WIN32
+  stderr_is_fifo = false;
   struct stat info;
   if (int rc = fstat(m_fd_stderr, &info); rc == -1) {
     std::cerr << "failed to stat stderr: " << cpp_strerror(errno) << std::endl;
     return;
   }
 
-  if (S_ISFIFO(info.st_mode)) {
-    /* Set O_NONBLOCK on FIFO stderr file. We want to ensure atomic debug log
-     * writes so they do not get partially read by e.g. buggy container
-     * runtimes. See also IEEE Std 1003.1-2017 and Log::_log_stderr below.
-     *
-     * This isn't required on Windows.
-     */
-    int flags = fcntl(m_fd_stderr, F_GETFL);
-    if (flags == -1) {
-      std::cerr << "failed to get fcntl flags for stderr: " << cpp_strerror(errno) << std::endl;
-      return;
-    }
-    if (!(flags & O_NONBLOCK)) {
-      flags |= O_NONBLOCK;
-      flags = fcntl(m_fd_stderr, F_SETFL, flags);
-      if (flags == -1) {
-        std::cerr << "failed to set fcntl flags for stderr: " << cpp_strerror(errno) << std::endl;
-        return;
-      }
-    }
-    do_stderr_poll = true;
-  }
+  /* Writes of at most PIPE_BUF bytes to a FIFO are atomic, so
+   * Log::_log_stderr() writes in such chunks to keep e.g. buggy container
+   * runtimes from reading torn log lines, as long as a line fits in
+   * PIPE_BUF bytes. See write/pwrite in IEEE Std 1003.1-2017.
+   *
+   * This isn't required on Windows.
+   */
+  stderr_is_fifo = S_ISFIFO(info.st_mode);
 #endif // !_WIN32
 }
 
@@ -156,7 +154,7 @@ void Log::reopen_log_file()
   if (!is_started()) {
     return;
   }
-  m_flush_mutex_holder = pthread_self();
+  m_flush_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
   if (m_fd >= 0) {
     VOID_TEMP_FAILURE_RETRY(::close(m_fd));
     m_fd = -1;
@@ -171,7 +169,7 @@ void Log::reopen_log_file()
       }
     }
   }
-  m_flush_mutex_holder = 0;
+  m_flush_mutex_holder.store(0, std::memory_order_relaxed);
 }
 
 void Log::chown_log_file(uid_t uid, gid_t gid)
@@ -250,7 +248,7 @@ void Log::stop_journald_logger()
 void Log::submit_entry(Entry&& e)
 {
   std::unique_lock lock(m_queue_mutex);
-  m_queue_mutex_holder = pthread_self();
+  m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
 
   if (unlikely(m_inject_segv))
     *(volatile int *)(0) = 0xdead;
@@ -264,25 +262,25 @@ void Log::submit_entry(Entry&& e)
 
   m_new.emplace_back(std::move(e));
   m_cond_flusher.notify_all();
-  m_queue_mutex_holder = 0;
+  m_queue_mutex_holder.store(0, std::memory_order_relaxed);
 }
 
 void Log::flush()
 {
   std::scoped_lock lock1(m_flush_mutex);
-  m_flush_mutex_holder = pthread_self();
+  m_flush_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
 
   {
     std::scoped_lock lock2(m_queue_mutex);
-    m_queue_mutex_holder = pthread_self();
+    m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
     assert(m_flush.empty());
     m_flush.swap(m_new);
     m_cond_loggers.notify_all();
-    m_queue_mutex_holder = 0;
+    m_queue_mutex_holder.store(0, std::memory_order_relaxed);
   }
 
   _flush(m_flush, false);
-  m_flush_mutex_holder = 0;
+  m_flush_mutex_holder.store(0, std::memory_order_relaxed);
 }
 
 void Log::_log_safe_write(std::string_view sv)
@@ -307,7 +305,7 @@ void Log::set_stderr_fd(int fd)
 
 void Log::_log_stderr(std::string_view strv)
 {
-  if (do_stderr_poll) {
+  if (stderr_is_fifo) {
     auto& prefix = m_log_stderr_prefix;
     size_t const len = prefix.size() + strv.size();
     boost::container::small_vector<char, PIPE_BUF> buf;
@@ -372,6 +370,7 @@ void Log::_flush_logbuf()
 
 void Log::_flush(EntryVector& t, bool crash)
 {
+  auto now = mono_clock::now();
   long len = 0;
   if (t.empty()) {
     assert(m_log_buf.empty());
@@ -407,7 +406,17 @@ void Log::_flush(EntryVector& t, bool crash)
         used += (std::size_t)snprintf(pos + used, allocated - used, "%6ld> ", -(--len));
       }
       used += (std::size_t)append_time(stamp, pos + used, allocated - used);
-      used += (std::size_t)snprintf(pos + used, allocated - used, " %lx %2d ", (unsigned long)thread, prio);
+      
+      // In tests, replace thread ID with custom prefix (e.g., "osd.X" or "harness")
+      // Load once: the hook may be cleared between a check and a call.
+      const auto hook = prefix_hook.load();
+      const char* prefix = hook ? hook() : nullptr;
+      if (prefix) {
+        used += (std::size_t)snprintf(pos + used, allocated - used, " %s %2d ", prefix, prio);
+      } else {
+        used += (std::size_t)snprintf(pos + used, allocated - used, " %lx %2d ", (unsigned long)thread, prio);
+      }
+      
       memcpy(pos + used, str.data(), str.size());
       used += str.size();
       pos[used] = '\0';
@@ -443,9 +452,28 @@ void Log::_flush(EntryVector& t, bool crash)
       m_journald->log_entry(e);
     }
 
+    {
+      auto [it, _] = m_recent_thread_names.try_emplace(e.m_thread, now, DEFAULT_MAX_THREAD_NAMES);
+      auto& [t, names] = it->second;
+      if (names.size() == 0 || names.front() != e.m_thread_name.data()) {
+        names.push_front(e.m_thread_name.data());
+      }
+      t = now;
+    }
+
     m_recent.push_back(std::move(e));
   }
   t.clear();
+
+  for (auto it = m_recent_thread_names.begin(); it != m_recent_thread_names.end(); ) {
+    auto t = it->second.first;
+    auto since = now - t;
+    if (since > std::chrono::seconds(60*60*24)) {
+      it = m_recent_thread_names.erase(it);
+    } else {
+      ++it;
+    }
+  }
 
   _flush_logbuf();
 }
@@ -480,27 +508,23 @@ static uint64_t tid_to_int(T tid)
 void Log::dump_recent()
 {
   std::scoped_lock lock1(m_flush_mutex);
-  m_flush_mutex_holder = pthread_self();
+  m_flush_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
 
   {
     std::scoped_lock lock2(m_queue_mutex);
-    m_queue_mutex_holder = pthread_self();
+    m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
     assert(m_flush.empty());
     m_flush.swap(m_new);
-    m_queue_mutex_holder = 0;
+    m_queue_mutex_holder.store(0, std::memory_order_relaxed);
   }
 
   _flush(m_flush, false);
 
   _log_message("--- begin dump of recent events ---", true);
-  std::set<pthread_t> recent_pthread_ids;
   {
     EntryVector t;
     t.insert(t.end(), std::make_move_iterator(m_recent.begin()), std::make_move_iterator(m_recent.end()));
     m_recent.clear();
-    for (const auto& e : t) {
-      recent_pthread_ids.emplace(e.m_thread);
-    }
     _flush(t, true);
   }
 
@@ -515,14 +539,15 @@ void Log::dump_recent()
 			   m_stderr_log, m_stderr_crash), true);
 
   _log_message("--- pthread ID / name mapping for recent threads ---", true);
-  for (const auto pthread_id : recent_pthread_ids)
+  for (const auto& [tid, t_names] : m_recent_thread_names)
   {
-    char pthread_name[16] = {0}; //limited by 16B include terminating null byte.
-    ceph_pthread_getname(pthread_id, pthread_name, sizeof(pthread_name));
+    [[maybe_unused]] auto [t, names] = t_names;
     // we want the ID to be printed in the same format as we use for a log entry.
     // The reason is easier grepping.
-    _log_message(fmt::format("  {:x} / {}",
-			     tid_to_int(pthread_id), pthread_name), true);
+    auto msg = fmt::format("  {:x} / {}",
+      tid_to_int(tid),
+      fmt::join(names, ", "));
+    _log_message(msg, true);
   }
 
   _log_message(fmt::format("  max_recent {:9}", m_recent.capacity()), true);
@@ -533,7 +558,7 @@ void Log::dump_recent()
 
   assert(m_log_buf.empty());
 
-  m_flush_mutex_holder = 0;
+  m_flush_mutex_holder.store(0, std::memory_order_relaxed);
 }
 
 void Log::start()
@@ -564,20 +589,20 @@ void *Log::entry()
   reopen_log_file();
   {
     std::unique_lock lock(m_queue_mutex);
-    m_queue_mutex_holder = pthread_self();
+    m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
     while (!m_stop) {
       if (!m_new.empty()) {
-        m_queue_mutex_holder = 0;
+        m_queue_mutex_holder.store(0, std::memory_order_relaxed);
         lock.unlock();
         flush();
         lock.lock();
-        m_queue_mutex_holder = pthread_self();
+        m_queue_mutex_holder.store(pthread_self(), std::memory_order_relaxed);
         continue;
       }
 
       m_cond_flusher.wait(lock);
     }
-    m_queue_mutex_holder = 0;
+    m_queue_mutex_holder.store(0, std::memory_order_relaxed);
   }
   flush();
   return NULL;
@@ -586,8 +611,8 @@ void *Log::entry()
 bool Log::is_inside_log_lock()
 {
   return
-    pthread_self() == m_queue_mutex_holder ||
-    pthread_self() == m_flush_mutex_holder;
+    pthread_self() == m_queue_mutex_holder.load(std::memory_order_relaxed) ||
+    pthread_self() == m_flush_mutex_holder.load(std::memory_order_relaxed);
 }
 
 void Log::inject_segv()

@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include <errno.h>
 
@@ -7,28 +7,30 @@
 #include "cls/timeindex/cls_timeindex_client.h"
 #include "include/compat.h"
 
+using namespace cls::timeindex;
+
 void cls_timeindex_add(
   librados::ObjectWriteOperation& op,
-  std::list<cls_timeindex_entry>& entries)
+  const std::list<cls_timeindex_entry>& entries)
 {
   librados::bufferlist in;
   cls_timeindex_add_op call;
   call.entries = entries;
 
   encode(call, in);
-  op.exec("timeindex", "add", in);
+  op.exec(method::add, in);
 }
 
 void cls_timeindex_add(
   librados::ObjectWriteOperation& op,
-  cls_timeindex_entry& entry)
+  const cls_timeindex_entry& entry)
 {
   librados::bufferlist in;
   cls_timeindex_add_op call;
   call.entries.push_back(entry);
 
   encode(call, in);
-  op.exec("timeindex", "add", in);
+  op.exec(method::add, in);
 }
 
 void cls_timeindex_add_prepare_entry(
@@ -69,7 +71,7 @@ void cls_timeindex_trim(
 
   encode(call, in);
 
-  op.exec("timeindex", "trim", in);
+  op.exec(method::trim, in);
 }
 
 int cls_timeindex_trim(
@@ -115,6 +117,6 @@ void cls_timeindex_list(
 
   encode(call, in);
 
-  op.exec("timeindex", "list", in,
+  op.exec(method::list, in,
           new TimeindexListCtx(&entries, out_marker, truncated));
 }

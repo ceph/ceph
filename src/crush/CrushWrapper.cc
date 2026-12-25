@@ -1,15 +1,16 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+#include "CrushWrapper.h"
+#include "CrushTreeDumper.h"
 
 #include "osd/osd_types.h"
+#include "common/ceph_context.h"
 #include "common/debug.h"
 #include "common/Formatter.h"
 #include "common/errno.h"
 #include "common/TextTable.h"
 #include "include/stringify.h"
-
-#include "CrushWrapper.h"
-#include "CrushTreeDumper.h"
 
 #define dout_subsys ceph_subsys_crush
 
@@ -29,6 +30,25 @@ using ceph::decode;
 using ceph::decode_nohead;
 using ceph::encode;
 using ceph::Formatter;
+
+CrushWrapper::~CrushWrapper()
+{
+  if (crush)
+    crush_destroy(crush);
+  choose_args_clear();
+}
+
+void CrushWrapper::create()
+{
+  if (crush)
+    crush_destroy(crush);
+  crush = crush_create();
+  choose_args_clear();
+  ceph_assert(crush);
+  have_rmaps = false;
+
+  set_tunables_default();
+}
 
 bool CrushWrapper::has_non_straw2_buckets() const
 {
@@ -133,6 +153,29 @@ bool CrushWrapper::is_v5_rule(unsigned ruleid) const
     }
   }
   return false;
+}
+
+bool CrushWrapper::has_msr_rules() const
+{
+  for (unsigned i=0; i<crush->max_rules; i++) {
+    if (is_msr_rule(i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool CrushWrapper::is_msr_rule(unsigned ruleid) const
+{
+  if (ruleid >= crush->max_rules)
+    return false;
+
+  crush_rule *r = crush->rules[ruleid];
+  if (!r)
+    return false;
+
+  return r->type == CRUSH_RULE_TYPE_MSR_INDEP ||
+    r->type == CRUSH_RULE_TYPE_MSR_FIRSTN;
 }
 
 bool CrushWrapper::has_choose_args() const
@@ -300,6 +343,154 @@ void CrushWrapper::find_takes_by_rule(int rule, set<int> *roots) const
     if (r->steps[i].op == CRUSH_RULE_TAKE)
       roots->insert(r->steps[i].arg1);
   }
+}
+
+// Read the choose and chooseleaf steps that follow a take: first the zones,
+// if zone is set, then the OSD failure domain, picked by a chooseleaf step, a
+// choose step of OSDs, or a choose step of buckets followed by a choose step
+// of one OSD in each
+static bool read_choose_steps(const vector<crush_rule_step>& steps, bool zone,
+                              CrushWrapper::rule_placement_t *placement)
+{
+  const auto of_buckets = [](const crush_rule_step& s) {
+    return (s.op == CRUSH_RULE_CHOOSE_FIRSTN ||
+            s.op == CRUSH_RULE_CHOOSE_INDEP) && s.arg2 != 0;
+  };
+  size_t i = 0;
+  if (zone) {
+    if (steps.empty() || !of_buckets(steps[0])) {
+      return false;
+    }
+    placement->zone_type = steps[0].arg2;
+    placement->num_zones = steps[0].arg1;
+    i = 1;
+  }
+  const bool leaf = steps.size() == i + 1 && !of_buckets(steps[i]);
+  const bool one_osd_each = steps.size() == i + 2 &&
+    of_buckets(steps[i]) && steps[i + 1].arg2 == 0 &&
+    steps[i + 1].arg1 == 1;
+  if (!leaf && !one_osd_each) {
+    return false;
+  }
+  placement->osd_type = steps[i].arg2;
+  placement->per_zone = steps[i].arg1;
+  return true;
+}
+
+int CrushWrapper::get_rule_placement(int rule, bool zones,
+                                     rule_placement_t *placement,
+                                     ostream *ss) const
+{
+  if (rule < 0 || !rule_exists(rule)) {
+    *ss << "rule " << rule << " does not exist";
+    return -ENOENT;
+  }
+  const auto fail = [&](std::string_view why) {
+    const char *name = get_rule_name(rule);
+    *ss << "rule '" << (name ? name : stringify(rule)) << "' " << why;
+    return -EINVAL;
+  };
+  const std::string_view shape = zones ?
+    "does not take the root and choose zones, or take each zone, then "
+    "choose OSDs" :
+    "does not take the root and choose OSDs";
+
+  // each take step, with the choose and chooseleaf steps after it
+  vector<pair<int, vector<crush_rule_step>>> takes;
+  bool emitted = true;
+  const crush_rule *r = crush->rules[rule];
+  for (unsigned i = 0; i < r->len; ++i) {
+    const crush_rule_step& s = r->steps[i];
+    switch (s.op) {
+    case CRUSH_RULE_NOOP:
+    case CRUSH_RULE_SET_CHOOSE_TRIES:
+    case CRUSH_RULE_SET_CHOOSELEAF_TRIES:
+    case CRUSH_RULE_SET_CHOOSE_LOCAL_TRIES:
+    case CRUSH_RULE_SET_CHOOSE_LOCAL_FALLBACK_TRIES:
+    case CRUSH_RULE_SET_CHOOSELEAF_VARY_R:
+    case CRUSH_RULE_SET_CHOOSELEAF_STABLE:
+      break;
+    case CRUSH_RULE_TAKE:
+      if (!emitted) {
+        return fail(shape);
+      }
+      takes.emplace_back(s.arg1, vector<crush_rule_step>{});
+      emitted = false;
+      break;
+    case CRUSH_RULE_CHOOSE_FIRSTN:
+    case CRUSH_RULE_CHOOSE_INDEP:
+    case CRUSH_RULE_CHOOSELEAF_FIRSTN:
+    case CRUSH_RULE_CHOOSELEAF_INDEP:
+      if (emitted) {
+        return fail(shape);
+      }
+      takes.back().second.push_back(s);
+      break;
+    case CRUSH_RULE_EMIT:
+      if (emitted) {
+        return fail(shape);
+      }
+      emitted = true;
+      break;
+    default:
+      return fail(shape);
+    }
+  }
+  if (takes.empty() || !emitted) {
+    return fail(shape);
+  }
+
+  // the bucket that a take names, without its device class
+  const auto bucket_of = [this](int take, int *id, string *device_class) {
+    int class_id = -1;
+    if (take >= 0 || split_id_class(take, id, &class_id) < 0) {
+      return false;
+    }
+    *device_class = class_id < 0 ? "" : get_class_name(class_id);
+    return true;
+  };
+  rule_placement_t p;
+  if (!bucket_of(takes.front().first, &p.root, &p.device_class)) {
+    return fail("does not take a bucket");
+  }
+  if (takes.size() == 1) {
+    if (!read_choose_steps(takes.front().second, zones, &p)) {
+      return fail(shape);
+    }
+  } else {
+    // each take is a zone
+    constexpr std::string_view zones_shape =
+      "takes buckets that are not alike zones under one root";
+    if (!zones) {
+      return fail(shape);
+    }
+    p.zone_type = get_bucket_type(p.root);
+    p.num_zones = takes.size();
+    if (!read_choose_steps(takes.front().second, false, &p) ||
+        get_immediate_parent_id(p.root, &p.root) < 0) {
+      return fail(zones_shape);
+    }
+    set<int> zone_ids;
+    for (const auto& [take, steps] : takes) {
+      rule_placement_t chosen;
+      int id, parent;
+      string device_class;
+      if (!read_choose_steps(steps, false, &chosen) ||
+          chosen.osd_type != p.osd_type || chosen.per_zone != p.per_zone ||
+          !bucket_of(take, &id, &device_class) ||
+          device_class != p.device_class || !zone_ids.insert(id).second ||
+          get_bucket_type(id) != p.zone_type ||
+          get_immediate_parent_id(id, &parent) < 0 || parent != p.root) {
+        return fail(zones_shape);
+      }
+    }
+  }
+  if (!get_type_name(p.osd_type) ||
+      (p.zone_type >= 0 && !get_type_name(p.zone_type))) {
+    return fail("chooses a type that does not exist");
+  }
+  *placement = p;
+  return 0;
 }
 
 void CrushWrapper::find_roots(set<int> *roots) const
@@ -1576,13 +1767,11 @@ int CrushWrapper::adjust_subtree_weight(CephContext *cct, int id, int weight,
   while (!q.empty()) {
     b = q.front();
     q.pop_front();
-    int local_changed = 0;
     for (unsigned i=0; i<b->size; ++i) {
       int n = b->items[i];
       if (n >= 0) {
 	adjust_item_weight_in_bucket(cct, n, weight, b->id, update_weight_sets);
 	++changed;
-	++local_changed;
       } else {
 	crush_bucket *sub = get_bucket(n);
 	if (IS_ERR(sub))
@@ -1688,12 +1877,12 @@ int CrushWrapper::get_parent_of_type(int item, int type, int rule) const
   return 0; // not found
 }
 
-void CrushWrapper::get_subtree_of_type(int type, vector<int> *subtrees)
+void CrushWrapper::get_subtree_of_type(int type, vector<int> *subtrees) const
 {
   set<int> roots;
   find_roots(&roots);
   for (auto r: roots) {
-    crush_bucket *b = get_bucket(r);
+    const crush_bucket *b = get_bucket(r);
     if (IS_ERR(b))
       continue;
     get_children_of_type(b->id, type, subtrees);
@@ -2164,25 +2353,23 @@ int CrushWrapper::reclassify(
 
 int CrushWrapper::get_new_bucket_id()
 {
-  int id = -1;
-  while (crush->buckets[-1-id] &&
-	 -1-id < crush->max_buckets) {
-    id--;
-  }
-  if (-1-id == crush->max_buckets) {
-    ++crush->max_buckets;
-    crush->buckets = (struct crush_bucket**)realloc(
-      crush->buckets,
-      sizeof(crush->buckets[0]) * crush->max_buckets);
-    for (auto& i : choose_args) {
-      assert(i.second.size == (__u32)crush->max_buckets - 1);
-      ++i.second.size;
-      i.second.args = (struct crush_choose_arg*)realloc(
-	i.second.args,
-	sizeof(i.second.args[0]) * i.second.size);
+  for (int index = 0; index < crush->max_buckets; index++) {
+    if (crush->buckets[index] == nullptr) {
+      return -index - 1;
     }
   }
-  return id;
+  ++crush->max_buckets;
+  crush->buckets = (struct crush_bucket**)realloc(
+    crush->buckets,
+    sizeof(crush->buckets[0]) * crush->max_buckets);
+  for (auto& i : choose_args) {
+    assert(i.second.size == (__u32)crush->max_buckets - 1);
+    ++i.second.size;
+    i.second.args = (struct crush_choose_arg*)realloc(
+      i.second.args,
+      sizeof(i.second.args[0]) * i.second.size);
+  }
+  return -crush->max_buckets;
 }
 
 void CrushWrapper::reweight(CephContext *cct)
@@ -2236,12 +2423,316 @@ void CrushWrapper::reweight_bucket(
   }
   //cout << __func__ << " finish " << b->id << " " << *weightv << std::endl;
 }
+int CrushWrapper::_find_free_rule_id(const string& name, int rno, ostream *err) const
+{
+  if (rule_exists(name)) {
+    if (err)
+      *err << "rule " << name << " exists";
+    return -EEXIST;
+  }
+  if (rno >= 0) {
+    if (rule_exists(rno)) {
+      if (err)
+        *err << "rule with ruleno " << rno << " exists";
+      return -EEXIST;
+    }
+  } else {
+    for (rno = 0; rno < get_max_rules(); rno++) {
+      if (!rule_exists(rno))
+        break;
+    }
+  }
+  return rno;
+}
+
+int CrushWrapper::_resolve_root_to_class(
+  int &root, const string &root_name,
+  const string &device_class,
+  ostream *err)
+{
+  if (device_class.empty())
+    return 0;
+  if (!class_exists(device_class)) {
+    if (err)
+      *err << "device class " << device_class << " does not exist";
+    return -EINVAL;
+  }
+  int c = get_class_id(device_class);
+  if (class_bucket.count(root) == 0 ||
+      class_bucket[root].count(c) == 0) {
+    if (err)
+      *err << "root " << root_name << " has no devices with class "
+           << device_class;
+    return -EINVAL;
+  }
+  root = class_bucket[root][c];
+  return 0;
+}
+
+static constexpr int kIndepChooseleafTries = 5;
+static constexpr int kIndepChooseTries     = 100;
 
 int CrushWrapper::add_simple_rule_at(
   string name, string root_name,
   string failure_domain_name,
+  int num_failure_domains,
   string device_class,
   string mode, int rule_type,
+  int rno,
+  ostream *err)
+{
+  rno = _find_free_rule_id(name, rno, err);
+  if (rno < 0) return rno;
+
+  if (!name_exists(root_name)) {
+    if (err)
+      *err << "root item " << root_name << " does not exist";
+    return -ENOENT;
+  }
+  int root = get_item_id(root_name);
+  int type = 0;
+  if (failure_domain_name.length()) {
+    type = get_type_id(failure_domain_name);
+    if (type < 0) {
+      if (err)
+	*err << "unknown type " << failure_domain_name;
+      return -EINVAL;
+    }
+  }
+  int r = _resolve_root_to_class(root, root_name, device_class, err);
+  if (r < 0)
+    return r;
+  if (mode != "firstn" && mode != "indep") {
+    if (err)
+      *err << "unknown mode " << mode;
+    return -EINVAL;
+  }
+
+  int steps = 3;
+  if (mode == "indep")
+    steps = 5;
+  crush_rule *rule = crush_make_rule(steps, rule_type);
+  ceph_assert(rule);
+  int step = 0;
+  if (mode == "indep") {
+    crush_rule_set_step(rule, step++, CRUSH_RULE_SET_CHOOSELEAF_TRIES, kIndepChooseleafTries, 0);
+    crush_rule_set_step(rule, step++, CRUSH_RULE_SET_CHOOSE_TRIES, kIndepChooseTries, 0);
+  }
+  crush_rule_set_step(rule, step++, CRUSH_RULE_TAKE, root, 0);
+  if (type)
+    crush_rule_set_step(
+      rule, step++,
+      mode == "firstn" ? CRUSH_RULE_CHOOSELEAF_FIRSTN :
+      CRUSH_RULE_CHOOSELEAF_INDEP,
+      num_failure_domains <= 0 ? CRUSH_CHOOSE_N : num_failure_domains,
+      type);
+  else
+    crush_rule_set_step(
+      rule, step++,
+      mode == "firstn" ? CRUSH_RULE_CHOOSE_FIRSTN :
+      CRUSH_RULE_CHOOSE_INDEP,
+      num_failure_domains <= 0 ? CRUSH_CHOOSE_N : num_failure_domains,
+      0);
+  crush_rule_set_step(rule, step++, CRUSH_RULE_EMIT, 0, 0);
+
+  int ret = crush_add_rule(crush, rule, rno);
+  if(ret < 0) {
+    *err << "failed to add rule " << rno << " because " << cpp_strerror(ret);
+    free(rule);
+    return ret;
+  }
+  set_rule_name(rno, name);
+  have_rmaps = false;
+  return rno;
+}
+
+int CrushWrapper::add_simple_rule(
+  string name, string root_name,
+  string failure_domain_name,
+  int num_failure_domains,
+  string device_class,
+  string mode, int rule_type,
+  ostream *err)
+{
+  return add_simple_rule_at(
+    name, root_name, failure_domain_name, num_failure_domains,
+    device_class,
+    mode,
+    rule_type, -1, err);
+}
+
+int CrushWrapper::add_simple_stretch_rule_at(
+  string name, string root_name,
+  string zone_failure_domain_name,
+  string osd_failure_domain_name,
+  int num_failure_domains, int num_replica_per_zone,
+  string device_class,
+  string mode, int rule_type,
+  bool force,
+  int rno,
+  ostream *err)
+{
+  rno = _find_free_rule_id(name, rno, err);
+  if (rno < 0) return rno;
+
+  if (!name_exists(root_name)) {
+    if (err)
+      *err << "root item " << root_name << " does not exist";
+    return -ENOENT;
+  }
+  int root = get_item_id(root_name);
+  if (zone_failure_domain_name.empty()) {
+    if (err)
+      *err << "zone failure domain name must not be empty";
+    return -EINVAL;
+  }
+  int zone_type = get_type_id(zone_failure_domain_name);
+  if (zone_type < 0) {
+    if (err)
+      *err << "unknown type " << zone_failure_domain_name;
+    return -EINVAL;
+  }
+  if (osd_failure_domain_name.empty()) {
+    if (err)
+      *err << "osd failure domain name must not be empty";
+    return -EINVAL;
+  }
+  int osd_type = get_type_id(osd_failure_domain_name);
+  if (osd_type < 0) {
+    if (err)
+      *err << "unknown type " << osd_failure_domain_name;
+    return -EINVAL;
+  }
+  int r = _resolve_root_to_class(root, root_name, device_class, err);
+  if (r < 0)
+    return r;
+
+  if (num_failure_domains <= 0) {
+    if (err)
+      *err << "num_failure_domains = " << num_failure_domains << " is less than or equal to 0";
+    return -EINVAL;
+  }
+
+  if (num_replica_per_zone <= 0) {
+    if (err)
+      *err << "num_replica_per_zone = " << num_replica_per_zone << " is less than or equal to 0";
+    return -EINVAL;
+  }
+
+  std::vector<int> children;
+  get_children_of_type(root, zone_type, &children, false);
+  if (int(children.size()) != num_failure_domains && !force) {
+    if (err)
+      *err << "number of zones " << children.size() << " for type "
+           << zone_failure_domain_name << " is not equal to num_failure_domains " << num_failure_domains;
+    return -EINVAL;
+  }
+
+  if (!force) {
+    for (auto child : children) {
+      std::vector<int> osd_failure_domains;
+      get_children_of_type(child, osd_type, &osd_failure_domains, false);
+      if (int(osd_failure_domains.size()) < num_replica_per_zone) {
+        if (err)
+          *err << "zone " << get_item_name(child) << " has only " << osd_failure_domains.size()
+               << " items of type " << osd_failure_domain_name
+               << "; replica " << num_replica_per_zone << " per zone requires at least "
+               << num_replica_per_zone << " " << osd_failure_domain_name << "s";
+        return -EINVAL;
+      }
+      int valid_osd_failure_domains = 0;
+      for (auto osd_failure_domain : osd_failure_domains) {
+        std::vector<int> osds;
+        get_children_of_type(osd_failure_domain, 0, &osds, false);
+        if (!osds.empty()) {
+          ++valid_osd_failure_domains;
+        }
+      }
+      if (valid_osd_failure_domains < num_replica_per_zone) {
+        if (err)
+          *err << "zone " << get_item_name(child) << " does not have " << num_replica_per_zone
+               << " " << osd_failure_domain_name << "s with at least one OSD";
+        return -EINVAL;
+      }
+    }
+  }
+
+  if (mode != "firstn" && mode != "indep") {
+    if (err)
+      *err << "unknown mode " << mode;
+    return -EINVAL;
+  }
+
+  int steps = 4;
+  if (mode == "indep") {
+    steps = 6;
+  }
+  crush_rule *rule = crush_make_rule(steps, rule_type);
+  ceph_assert(rule);
+  int step = 0;
+  if (mode == "indep") {
+    crush_rule_set_step(rule, step++, CRUSH_RULE_SET_CHOOSELEAF_TRIES, kIndepChooseleafTries, 0);
+    crush_rule_set_step(rule, step++, CRUSH_RULE_SET_CHOOSE_TRIES, kIndepChooseTries, 0);
+  }
+  crush_rule_set_step(rule, step++, CRUSH_RULE_TAKE, root, 0);
+  crush_rule_set_step(
+    rule, step++,
+    CRUSH_RULE_CHOOSE_FIRSTN,
+    num_failure_domains,
+    zone_type);
+  // as add_simple_rule_at(): chooseleaf of type 0 can return OSDs that are out
+  if (osd_type)
+    crush_rule_set_step(
+        rule, step++,
+        mode == "firstn" ? CRUSH_RULE_CHOOSELEAF_FIRSTN : CRUSH_RULE_CHOOSELEAF_INDEP,
+        num_replica_per_zone,
+        osd_type);
+  else
+    crush_rule_set_step(
+        rule, step++,
+        mode == "firstn" ? CRUSH_RULE_CHOOSE_FIRSTN : CRUSH_RULE_CHOOSE_INDEP,
+        num_replica_per_zone,
+        0);
+  crush_rule_set_step(rule, step++, CRUSH_RULE_EMIT, 0, 0);
+
+  int ret = crush_add_rule(crush, rule, rno);
+  if(ret < 0) {
+    if (err)
+      *err << "failed to add rule " << rno << " because " << cpp_strerror(ret);
+    free(rule);
+    return ret;
+  }
+  set_rule_name(rno, name);
+  have_rmaps = false;
+  return rno;
+}
+
+int CrushWrapper::add_simple_stretch_rule(
+  string name, string root_name,
+  string zone_failure_domain_name,
+  string osd_failure_domain_name,
+  int num_failure_domains, int num_replica_per_zone,
+  string device_class,
+  string mode, int rule_type,
+  bool force,
+  ostream *err)
+{
+  return add_simple_stretch_rule_at(
+    name, root_name,
+    zone_failure_domain_name,
+    osd_failure_domain_name,
+    num_failure_domains, num_replica_per_zone,
+    device_class, mode,
+    rule_type, force,
+    -1, err);
+}
+
+int CrushWrapper::add_multi_osd_per_failure_domain_rule_at(
+  string name, string root_name, string failure_domain_name,
+  int num_failure_domains,
+  int osds_per_failure_domain,
+  string device_class,
+  crush_rule_type rule_type,
   int rno,
   ostream *err)
 {
@@ -2275,58 +2766,49 @@ int CrushWrapper::add_simple_rule_at(
       if (err)
 	*err << "unknown type " << failure_domain_name;
       return -EINVAL;
-    }
-  }
-  if (device_class.size()) {
-    if (!class_exists(device_class)) {
-      if (err)
-	*err << "device class " << device_class << " does not exist";
+    } else if (type == 0) {
+      if (err) {
+        *err << "cannot automatically create msr rule with leaf failure domain: "
+             << failure_domain_name;
+      }
       return -EINVAL;
     }
-    int c = get_class_id(device_class);
-    if (class_bucket.count(root) == 0 ||
-	class_bucket[root].count(c) == 0) {
-      if (err)
-	*err << "root " << root_name << " has no devices with class "
-	     << device_class;
-      return -EINVAL;
+  } else {
+    if (err) {
+      *err << "cannot automatically create msr rule without "
+           << "failure domain specified";
     }
-    root = class_bucket[root][c];
+    return -EINVAL;
   }
-  if (mode != "firstn" && mode != "indep") {
+  int r = _resolve_root_to_class(root, root_name, device_class, err);
+  if (r < 0)
+    return r;
+  if (rule_type != CRUSH_RULE_TYPE_MSR_INDEP &&
+      rule_type != CRUSH_RULE_TYPE_MSR_FIRSTN) {
     if (err)
-      *err << "unknown mode " << mode;
+      *err << "unknown rule_type " << rule_type;
     return -EINVAL;
   }
 
-  int steps = 3;
-  if (mode == "indep")
-    steps = 5;
+  int steps = 4;
   crush_rule *rule = crush_make_rule(steps, rule_type);
   ceph_assert(rule);
   int step = 0;
-  if (mode == "indep") {
-    crush_rule_set_step(rule, step++, CRUSH_RULE_SET_CHOOSELEAF_TRIES, 5, 0);
-    crush_rule_set_step(rule, step++, CRUSH_RULE_SET_CHOOSE_TRIES, 100, 0);
-  }
   crush_rule_set_step(rule, step++, CRUSH_RULE_TAKE, root, 0);
-  if (type)
-    crush_rule_set_step(rule, step++,
-			mode == "firstn" ? CRUSH_RULE_CHOOSELEAF_FIRSTN :
-			CRUSH_RULE_CHOOSELEAF_INDEP,
-			CRUSH_CHOOSE_N,
-			type);
-  else
-    crush_rule_set_step(rule, step++,
-			mode == "firstn" ? CRUSH_RULE_CHOOSE_FIRSTN :
-			CRUSH_RULE_CHOOSE_INDEP,
-			CRUSH_CHOOSE_N,
-			0);
+  crush_rule_set_step(rule, step++,
+		      CRUSH_RULE_CHOOSE_MSR,
+		      num_failure_domains,
+		      type);
+  crush_rule_set_step(rule, step++,
+		      CRUSH_RULE_CHOOSE_MSR,
+		      osds_per_failure_domain,
+		      0);
   crush_rule_set_step(rule, step++, CRUSH_RULE_EMIT, 0, 0);
 
   int ret = crush_add_rule(crush, rule, rno);
   if(ret < 0) {
     *err << "failed to add rule " << rno << " because " << cpp_strerror(ret);
+    free(rule);
     return ret;
   }
   set_rule_name(rno, name);
@@ -2334,16 +2816,24 @@ int CrushWrapper::add_simple_rule_at(
   return rno;
 }
 
-int CrushWrapper::add_simple_rule(
+
+int CrushWrapper::add_indep_multi_osd_per_failure_domain_rule(
   string name, string root_name,
   string failure_domain_name,
+  int num_failure_domains,
+  int osds_per_failure_domain,
   string device_class,
-  string mode, int rule_type,
   ostream *err)
 {
-  return add_simple_rule_at(name, root_name, failure_domain_name, device_class,
-			    mode,
-			    rule_type, -1, err);
+  return add_multi_osd_per_failure_domain_rule_at(
+    name, root_name,
+    failure_domain_name,
+    num_failure_domains,
+    osds_per_failure_domain,
+    device_class,
+    CRUSH_RULE_TYPE_MSR_INDEP,
+    -1,
+    err);
 }
 
 float CrushWrapper::_get_take_weight_osd_map(int root,
@@ -2377,11 +2867,14 @@ void CrushWrapper::_normalize_weight_map(float sum,
 					 map<int,float> *pmap) const
 {
   for (auto& p : m) {
+    // When the total weight is zero all the weights in m are zero as well, so
+    // don't divide by it - that would yield inf / nan weights.
+    float w = (sum > 0) ? p.second / sum : 0.0f;
     map<int,float>::iterator q = pmap->find(p.first);
     if (q == pmap->end()) {
-      (*pmap)[p.first] = p.second / sum;
+      (*pmap)[p.first] = w;
     } else {
-      q->second += p.second / sum;
+      q->second += w;
     }
   }
 }
@@ -2405,13 +2898,15 @@ int CrushWrapper::get_rule_weight_osd_map(unsigned ruleno,
 
   // build a weight map for each TAKE in the rule, and then merge them
 
-  // FIXME: if there are multiple takes that place a different number of
-  // objects we do not take that into account.  (Also, note that doing this
+  // We do handles varying object counts across multiple takes.
+  // However, the ultimate object placement is subject to the
+  // pool size constraint, which might restrict the number of
+  // objects selected by the Crush rule (Also, note that doing this
   // right is also a function of the pool, since the crush rule
   // might choose 2 + choose 2 but pool size may only be 3.)
+  float sum = 0;
+  map<int,float> m;
   for (unsigned i=0; i<rule->len; ++i) {
-    map<int,float> m;
-    float sum = 0;
     if (rule->steps[i].op == CRUSH_RULE_TAKE) {
       int n = rule->steps[i].arg1;
       if (n >= 0) {
@@ -2421,8 +2916,8 @@ int CrushWrapper::get_rule_weight_osd_map(unsigned ruleno,
 	sum += _get_take_weight_osd_map(n, &m);
       }
     }
-    _normalize_weight_map(sum, m, pmap);
   }
+  _normalize_weight_map(sum, m, pmap);
 
   return 0;
 }
@@ -2765,21 +3260,25 @@ int CrushWrapper::device_class_clone(
       n.weight_set[s].size = copy->size;
       n.weight_set[s].weights = (__u32*)calloc(copy->size, sizeof(__u32));
     }
+    auto& item_weight = (*cmap_item_weight)[w.first];
+    vector<int> bucket_weights(n.weight_set_positions);
     for (size_t s = 0; s < n.weight_set_positions; ++s) {
-      vector<int> bucket_weights(n.weight_set_positions);
       for (size_t i = 0; i < copy->size; ++i) {
 	int item = copy->items[i];
 	if (item >= 0) {
 	  n.weight_set[s].weights[i] = o.weight_set[s].weights[item_orig_pos[i]];
-	} else if ((*cmap_item_weight)[w.first].count(item)) {
-	  n.weight_set[s].weights[i] = (*cmap_item_weight)[w.first][item][s];
+	} else if (auto p = item_weight.find(item);
+		   p != item_weight.end() && !p->second.empty()) {
+	  // a child with fewer positions uses its last one, as CRUSH does
+	  n.weight_set[s].weights[i] =
+	    p->second[std::min<size_t>(s, p->second.size() - 1)];
 	} else {
 	  n.weight_set[s].weights[i] = 0;
 	}
 	bucket_weights[s] += n.weight_set[s].weights[i];
       }
-      (*cmap_item_weight)[w.first][bno] = bucket_weights;
     }
+    item_weight[bno] = bucket_weights;
   }
   return 0;
 }
@@ -3082,6 +3581,10 @@ void CrushWrapper::encode(bufferlist& bl, uint64_t features) const
       }
     }
   }
+  if (HAVE_FEATURE(features, CRUSH_MSR)) {
+    encode(crush->msr_descents, bl);
+    encode(crush->msr_collision_tries, bl);
+  }
 }
 
 static void decode_32_or_64_string_map(map<int32_t,string>& m, bufferlist::const_iterator& blp)
@@ -3231,6 +3734,12 @@ void CrushWrapper::decode(bufferlist::const_iterator& blp)
 	}
 	choose_args[choose_args_index] = arg_map;
       }
+    }
+    if (!blp.end()) {
+      decode(crush->msr_descents, blp);
+      decode(crush->msr_collision_tries, blp);
+    } else {
+      set_default_msr_tunables();
     }
     update_choose_args(nullptr); // in case we decode a legacy "corrupted" map
     finalize();
@@ -3487,6 +3996,8 @@ void CrushWrapper::dump_tunables(Formatter *f) const
   f->dump_int("chooseleaf_descend_once", get_chooseleaf_descend_once());
   f->dump_int("chooseleaf_vary_r", get_chooseleaf_vary_r());
   f->dump_int("chooseleaf_stable", get_chooseleaf_stable());
+  f->dump_int("msr_descents", get_msr_descents());
+  f->dump_int("msr_collision_tries", get_msr_collision_tries());
   f->dump_int("straw_calc_version", get_straw_calc_version());
   f->dump_int("allowed_bucket_algs", get_allowed_bucket_algs());
 
@@ -3517,6 +4028,7 @@ void CrushWrapper::dump_tunables(Formatter *f) const
   f->dump_int("has_v4_buckets", (int)has_v4_buckets());
   f->dump_int("require_feature_tunables5", (int)has_nondefault_tunables5());
   f->dump_int("has_v5_rules", (int)has_v5_rules());
+  f->dump_int("has_msr_rules", (int)has_msr_rules());
 }
 
 void CrushWrapper::dump_choose_args(Formatter *f) const
@@ -3615,12 +4127,25 @@ void CrushWrapper::dump_rule(int rule_id, Formatter *f) const
       f->dump_int("num", get_rule_arg1(rule_id, j));
       f->dump_string("type", get_type_name(get_rule_arg2(rule_id, j)));
       break;
+    case CRUSH_RULE_CHOOSE_MSR:
+      f->dump_string("op", "choosemsr");
+      f->dump_int("num", get_rule_arg1(rule_id, j));
+      f->dump_string("type", get_type_name(get_rule_arg2(rule_id, j)));
+      break;
     case CRUSH_RULE_SET_CHOOSE_TRIES:
       f->dump_string("op", "set_choose_tries");
       f->dump_int("num", get_rule_arg1(rule_id, j));
       break;
     case CRUSH_RULE_SET_CHOOSELEAF_TRIES:
       f->dump_string("op", "set_chooseleaf_tries");
+      f->dump_int("num", get_rule_arg1(rule_id, j));
+      break;
+    case CRUSH_RULE_SET_MSR_DESCENTS:
+      f->dump_string("op", "set_msr_descents");
+      f->dump_int("num", get_rule_arg1(rule_id, j));
+      break;
+    case CRUSH_RULE_SET_MSR_COLLISION_TRIES:
+      f->dump_string("op", "set_msr_collision_tries");
       f->dump_int("num", get_rule_arg1(rule_id, j));
       break;
     default:
@@ -3782,10 +4307,12 @@ void CrushWrapper::dump_tree(
   }
 }
 
-void CrushWrapper::generate_test_instances(list<CrushWrapper*>& o)
+list<CrushWrapper> CrushWrapper::generate_test_instances()
 {
-  o.push_back(new CrushWrapper);
+  list<CrushWrapper> o;
+  o.emplace_back();
   // fixme
+  return o;
 }
 
 /**

@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "config_proxy.h"
 
@@ -35,12 +35,16 @@ seastar::future<> ConfigProxy::start()
   if (!values) {
     return seastar::make_ready_future<>();
   }
+  // 'values' may have been modified in place (name, cluster) since the
+  // owner's cache was last emptied
+  invalidate_cache();
   return container().invoke_on_others([this](auto& proxy) {
     return values.copy().then([config=local_config.get(),
 			       &proxy](auto foreign_values) {
       proxy.values.reset();
       proxy.values = std::move(foreign_values);
       proxy.remote_config = config;
+      proxy.invalidate_cache();
       return seastar::make_ready_future<>();
     });
   });

@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "test_cxx.h"
 
@@ -14,13 +14,16 @@
 #include <time.h>
 #include <unistd.h>
 #include <iostream>
+
+#include "test.h"
 #include "gtest/gtest.h"
+#include "common/ceph_json.h"
 
 using namespace librados;
 
 std::string create_one_pool_pp(const std::string &pool_name, Rados &cluster)
 {
-    return create_one_pool_pp(pool_name, cluster, {});
+  return create_one_pool_pp(pool_name, cluster, {});
 }
 std::string create_one_pool_pp(const std::string &pool_name, Rados &cluster,
                                const std::map<std::string, std::string> &config)
@@ -53,9 +56,8 @@ int destroy_rule_pp(Rados &cluster,
                        const std::string &rule,
                        std::ostream &oss)
 {
-  bufferlist inbl;
   int ret = cluster.mon_command("{\"prefix\": \"osd crush rule rm\", \"name\":\"" +
-                                rule + "\"}", inbl, NULL, NULL);
+                                rule + "\"}", {}, NULL, NULL);
   if (ret)
     oss << "mon_command: osd crush rule rm " + rule + " failed with error " << ret << std::endl;
   return ret;
@@ -64,11 +66,33 @@ int destroy_rule_pp(Rados &cluster,
 int destroy_ec_profile_pp(Rados &cluster, const std::string& pool_name,
 			  std::ostream &oss)
 {
-  bufferlist inbl;
   int ret = cluster.mon_command("{\"prefix\": \"osd erasure-code-profile rm\", \"name\": \"testprofile-" + pool_name + "\"}",
-                                inbl, NULL, NULL);
+                                {}, NULL, NULL);
   if (ret)
     oss << "mon_command: osd erasure-code-profile rm testprofile-" << pool_name << " failed with error " << ret << std::endl;
+  return ret;
+}
+
+int set_config(Rados &cluster, const std::string& who, const std::string& name, const std::string &val) {
+  int ret = cluster.mon_command("{\"prefix\": \"config set\", \"who\": \"" + who + "\", "
+    + "\"name\": \"" + name + "\", "
+    + "\"value\": \"" + val + "\"}",
+    {}, NULL, NULL);
+  if (ret != 0) {
+    return ret;
+  }
+  /* Wait for the config option to reach this client! */
+  std::string actual_val;
+  // This can be quite slow, so we allow 100s.
+  int retries = 100;
+  do {
+    if (--retries <= 0) {
+      return -ETIMEDOUT;
+    }
+    sleep(1);
+    cluster.conf_get("rados_osd_op_timeout", actual_val);
+  } while (actual_val != val);
+
   return ret;
 }
 
@@ -83,41 +107,146 @@ int destroy_ec_profile_and_rule_pp(Rados &cluster,
   return destroy_rule_pp(cluster, rule, oss);
 }
 
-std::string create_one_ec_pool_pp(const std::string &pool_name, Rados &cluster)
+std::string create_one_ec_pool_pp(const std::string &pool_name,
+  Rados &cluster, bool fast_ec, int k_per_zone, int m_per_zone)
 {
   std::string err = connect_cluster_pp(cluster);
   if (err.length())
     return err;
 
+  err = create_ec_pool_pp(pool_name, cluster, fast_ec, /*enable_omap=*/true, k_per_zone, m_per_zone);
+  if (err.length()) {
+    cluster.shutdown();
+    return err;
+  }
+
+  return err;
+}
+
+std::string create_pool_pp(const std::string &pool_name, Rados &cluster, int size) {
   std::ostringstream oss;
+  int ret;
+  if (size > 0) {
+    ret = cluster.mon_command(
+      "{\"prefix\": \"osd pool create\", \"pool\": \"" + pool_name +
+      "\", \"size\": " + std::to_string(size) + "}",
+      {}, NULL, NULL);
+    if (ret) {
+      oss << "mon_command osd pool create pool:" << pool_name
+          << " size:" << size << " failed with error " << ret;
+      return oss.str();
+    }
+  } else {
+    ret = cluster.pool_create(pool_name.c_str());
+    if (ret) {
+      cluster.shutdown();
+      oss << "cluster.pool_create(" << pool_name << ") failed with error " << ret;
+      return oss.str();
+    }
+  }
+
+  IoCtx ioctx;
+  ret = cluster.ioctx_create(pool_name.c_str(), ioctx);
+  if (ret < 0) {
+    cluster.shutdown();
+    oss << "cluster.ioctx_create(" << pool_name << ") failed with error " << ret;
+    return oss.str();
+  }
+  ioctx.application_enable("rados", true);
+  return "";
+}
+
+std::string create_ec_pool_pp(const std::string &pool_name, Rados &cluster,
+                               bool fast_ec, bool enable_omap,
+                               int k_per_zone, int m_per_zone) {
+  std::ostringstream oss;
+
+  if (k_per_zone > 0) {
+    int ret = cluster.mon_command(
+      fmt::format(R"({{"prefix":"osd pool create","pool":"{}","pool_type":"erasure","pg_num":8,"pgp_num":8,"k":{},"m":{},"num_zones":2,"osd_failure_domain":"osd"}})",
+                  pool_name, k_per_zone, m_per_zone),
+      {}, nullptr, nullptr);
+    if (ret) {
+      oss << "mon_command osd pool create pool:" << pool_name << " k:" << k_per_zone
+          << " m:" << m_per_zone << " num_zones:2 failed with error " << ret;
+      return oss.str();
+    }
+    cluster.wait_for_latest_osdmap();
+    return "";
+  }
+
   int ret = destroy_ec_profile_and_rule_pp(cluster, pool_name, oss);
   if (ret) {
-    cluster.shutdown();
     return oss.str();
   }
 
-  bufferlist inbl;
   ret = cluster.mon_command(
     "{\"prefix\": \"osd erasure-code-profile set\", \"name\": \"testprofile-" + pool_name + "\", \"profile\": [ \"k=2\", \"m=1\", \"crush-failure-domain=osd\"]}",
-    inbl, NULL, NULL);
+    {}, nullptr, nullptr);
   if (ret) {
     cluster.shutdown();
     oss << "mon_command erasure-code-profile set name:testprofile-" << pool_name << " failed with error " << ret;
     return oss.str();
   }
-    
+
   ret = cluster.mon_command(
-    "{\"prefix\": \"osd pool create\", \"pool\": \"" + pool_name + "\", \"pool_type\":\"erasure\", \"pg_num\":8, \"pgp_num\":8, \"erasure_code_profile\":\"testprofile-" + pool_name + "\"}",
-    inbl, NULL, NULL);
+    fmt::format(R"({{"prefix":"osd pool create","pool":"{}","pool_type":"erasure","pg_num":8,"pgp_num":8,"erasure_code_profile":"testprofile-{}"}})",
+                pool_name, pool_name),
+    {}, nullptr, nullptr);
   if (ret) {
-    bufferlist inbl;
     destroy_ec_profile_pp(cluster, pool_name, oss);
-    cluster.shutdown();
     oss << "mon_command osd pool create pool:" << pool_name << " pool_type:erasure failed with error " << ret;
     return oss.str();
   }
 
+  if (fast_ec) {
+    bufferlist inbl;
+    ret = cluster.mon_command(
+      fmt::format(R"({{"prefix":"osd pool set","pool":"{}","var":"allow_ec_optimizations","val":"true"}})",
+                  pool_name),
+      std::move(inbl), nullptr, nullptr);
+    if (ret) {
+      destroy_one_ec_pool_pp(pool_name, cluster);
+      destroy_ec_profile_pp(cluster, pool_name, oss);
+      oss << "rados_mon_command osd pool set allow_ec_optimizations failed with error " << ret;
+      return oss.str();
+    }
+  }
+
   cluster.wait_for_latest_osdmap();
+  return "";
+}
+
+
+std::string set_pool_flags_pp(const std::string &pool_name, librados::Rados &cluster, int64_t flags, bool set_not_unset) {
+  std::ostringstream oss;
+
+  std::string cmdstr = fmt::format(
+      R"({{"prefix": "osd pool set", "pool": "{}", "var": "{}", "val": "{}", "yes_i_really_mean_it": true}})",
+      pool_name,
+      (set_not_unset ? "set_pool_flags" : "unset_pool_flags"),
+      flags
+  );
+
+  int ret = cluster.mon_command(std::move(cmdstr), {}, NULL, NULL);
+  if (ret) {
+    oss << "rados_mon_command osd pool set set_pool_flags_pp failed with error " << ret;
+  }
+
+  return oss.str();
+}
+
+std::string set_allow_ec_overwrites_pp(const std::string &pool_name, Rados &cluster, bool allow)
+{
+  std::ostringstream oss;
+  int ret = cluster.mon_command(
+    "{\"prefix\": \"osd pool set\", \"pool\": \"" + pool_name + "\", \"var\": \"allow_ec_overwrites\", \"val\": \"" + (allow ? "true" : "false") + "\"}",
+    {}, NULL, NULL);
+  if (ret) {
+    cluster.shutdown();
+    oss << "mon_command osd pool set pool:" << pool_name << " pool_type:erasure allow_ec_overwrites true failed with error " << ret;
+    return oss.str();
+  }
   return "";
 }
 
@@ -200,4 +329,27 @@ int destroy_one_ec_pool_pp(const std::string &pool_name, Rados &cluster)
   cluster.wait_for_latest_osdmap();
   cluster.shutdown();
   return ret;
+}
+
+int destroy_pool_pp(const std::string &pool_name, Rados &cluster) {
+  return cluster.pool_delete(pool_name.c_str());
+}
+
+int destroy_ec_pool_pp(const std::string &pool_name, Rados &cluster) {
+  int ret = cluster.pool_delete(pool_name.c_str());
+  if (ret) {
+    return ret;
+  }
+
+  CephContext *cct = static_cast<CephContext*>(cluster.cct());
+  if (!cct->_conf->mon_fake_pool_delete) { // hope this is in [global]
+    std::ostringstream oss;
+    ret = destroy_ec_profile_and_rule_pp(cluster, pool_name, oss);
+    if (ret) {
+      return ret;
+    }
+  }
+
+  cluster.wait_for_latest_osdmap();
+  return 0;
 }

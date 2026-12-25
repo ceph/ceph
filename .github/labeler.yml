@@ -6,6 +6,7 @@ build/ops:
   - admin/**
   - ceph.spec.in
   - cmake/**
+  - container/**
   - debian/**
   - do_cmake.sh
   - do_freebsd.sh
@@ -23,8 +24,8 @@ documentation:
   - CONTRIBUTING.rst
   - COPYING*
   - CodingStyle
-  - PendingReleaseNotes
   - README.*
+  - ReleaseNotes/**
   - SubmittingPatches*
   - doc/**
   - doc_deps.deb.txt
@@ -54,6 +55,7 @@ mgr:
   - src/pybind/mgr/ceph_module.pyi
   - src/pybind/mgr/mgr_module.py
   - src/pybind/mgr/mgr_util.py
+  - src/pybind/mgr/cherrypy_mgr.py
   - src/pybind/mgr/object_format.py
   - src/pybind/mgr/requirements.txt
   - src/pybind/mgr/tox.ini
@@ -72,6 +74,7 @@ common:
   - src/common/**
   - src/global/**
   - src/log/**
+  - src/python-common/**
 
 cephadm:
   - doc/cephadm/**
@@ -125,6 +128,15 @@ core:
   - qa/workunits/objectstore/**
   - qa/workunits/rados/**
   - src/ceph.in
+  - src/pybind/mgr/balancer/**
+  - src/pybind/mgr/crash/**
+  - src/pybind/mgr/devicehealth/**
+  - src/pybind/mgr/insights/**
+  - src/pybind/mgr/localpool/**
+  - src/pybind/mgr/osd_perf_query/**
+  - src/pybind/mgr/osd_support/**
+  - src/pybind/mgr/pg_autoscaler/**
+  - src/pybind/mgr/progress/**
   - src/ceph_osd.cc
   - src/ceph_mon.cc
   - src/blk/**
@@ -154,6 +166,7 @@ crimson:
   - src/crimson/**
   - src/test/crimson/**
   - qa/suites/crimson-rados/**
+  - src/seastar/**
 
 dashboard:
   - src/pybind/mgr/dashboard/**
@@ -196,8 +209,11 @@ cephfs:
   - src/mon/FSCommands.*
   - src/pybind/cephfs/**
   - src/pybind/mgr/mds_autoscaler/**
+  - src/pybind/mgr/mirroring/**
+  - src/pybind/mgr/snap_schedule/**
   - src/pybind/mgr/status/**
   - src/pybind/mgr/volumes/**
+  - src/test/client/**
   - src/test/fs/**
   - src/test/libcephfs/**
   - src/tools/cephfs/**
@@ -207,26 +223,87 @@ CI:
   - .github/**
 
 rbd:
+  - doc/dev/rbd*
+  - doc/man/8/ceph-immutable-object-cache.rst
+  - doc/man/8/ceph-rbdnamer.rst
   - doc/man/8/rbd*
   - doc/rbd/**
+  - doc/start/quick-rbd.rst
+  - examples/librbd/**
+  - examples/rbd-replay/**
+  - qa/rbd/**
+  - qa/run_xfstests*
+  - qa/suites/krbd/**
   - qa/suites/rbd/**
+  - qa/tasks/ceph_iscsi_client.py
+  - qa/tasks/immutable_object_cache*
+  - qa/tasks/metadata.yaml
+  - qa/tasks/qemu.py
+  - qa/tasks/rbd*
+  - qa/tasks/userdata*
+  - qa/workunits/cls/test_cls_journal.sh
+  - qa/workunits/cls/test_cls_lock.sh
+  - qa/workunits/cls/test_cls_rbd.sh
   - qa/workunits/rbd/**
+  - qa/workunits/windows/**
+  - src/ceph-rbdnamer
+  - src/cls/journal/**
+  - src/cls/lock/**
+  - src/cls/rbd/**
+  - src/common/options/immutable-object-cache.yaml.in
+  - src/common/options/rbd*
+  - src/etc-rbdmap
+  - src/include/krbd.h
+  - src/include/rbd*
   - src/include/rbd/**
+  - src/journal/**
+  - src/krbd.cc
   - src/librbd/**
+  - src/ocf/**
   - src/pybind/mgr/rbd_support/**
   - src/pybind/rbd/**
+  - src/rbd*
+  - src/rbd*/**
+  - src/test/cli/rbd/**
+  - src/test/cli-integration/rbd/**
+  - src/test/cls_journal/**
+  - src/test/cls_lock/**
+  - src/test/cls_rbd/**
+  - src/test/immutable_object_cache/**
+  - src/test/journal/**
   - src/test/librbd/**
-  - src/test/rbd_mirror/**
-  - src/tools/rbd/**
-  - src/tools/rbd_ggate/**
-  - src/tools/rbd_mirror/**
-  - src/tools/rbd_nbd/**
-  - src/tools/rbd_wnbd/**
+  - src/test/pybind/test_rbd.py
+  - src/test/rbd*
+  - src/test/rbd*/**
+  - src/test/run-rbd*
+  - src/test/test_rbd*
+  - src/tools/immutable_object_cache/**
+  - src/tools/rbd*/**
+  - systemd/ceph-immutable-object-cache*
+  - systemd/ceph-rbd-mirror*
+  - systemd/rbdmap.service.in
+  - udev/50-rbd.rules
+
+nvmeof:
+  - qa/suites/nvmeof/**
+  - qa/tasks/nvmeof.py
+  - qa/workunits/nvmeof/**
+  - src/ceph_nvmeof_monitor_client.cc
+  - src/cephadm/cephadmlib/daemons/nvmeof.py
+  - src/messages/MNVMeofGw*
+  - src/mon/NVMeofGw*
+  - src/nvmeof/**
+  - src/pybind/mgr/cephadm/services/nvmeof.py
+  - src/pybind/mgr/cephadm/templates/services/nvmeof/**
+  - src/pybind/mgr/nvmeof/**
+  - src/tools/ceph-dencoder/nvmeof*
 
 rgw:
   - qa/suites/rgw/**
+  - qa/tasks/kafka*
   - qa/tasks/rgw*
   - qa/tasks/s3*
+  - src/pybind/mgr/rgw/**
   - src/cls/cmpomap/**
   - src/cls/fifo/**
   - src/cls/otp/**
@@ -235,11 +312,15 @@ rgw:
   - src/cls/rgw_gc/**
   - src/cls/timeindex/**
   - src/mrgw.sh
+  - src/mrun
+  - src/mstart.sh
+  - src/mstop.sh
   - src/rgw/**
   - src/test/cls_rgw/**
   - src/test/librgw_*
   - src/test/rgw/**
   - src/test/test_rgw*
+  - doc/radosgw
 
 ceph-volume:
   - src/ceph-volume/**
@@ -248,8 +329,7 @@ ceph-volume:
   - src/python-common/ceph/deployment/drive_selection/**
 
 tests:
-  - qa/tasks/**
-  - qa/workunits/**
+  - qa/**
   - src/test/**
 
 nfs:
@@ -264,6 +344,18 @@ nfs:
   - doc/cephadm/nfs.rst
   - doc/radosgw/nfs.rst
   - doc/dev/vstart-ganesha.rst
+
+smb:
+  - src/pybind/mgr/smb/**
+  - src/pybind/mgr/cephadm/services/smb.py
+  - src/pybind/mgr/cephadm/tests/services/test_smb.py
+  - src/pybind/mgr/dashboard/controllers/smb.py
+  - src/pybind/mgr/dashboard/tests/test_smb.py
+  - qa/tasks/smb.py
+  - qa/workunits/smb/**
+  - qa/suites/orch/cephadm/smb/**
+  - doc/mgr/smb.rst
+  - doc/cephadm/services/smb.rst
 
 monitoring:
   - doc/cephadm/monitoring.rst
@@ -284,3 +376,11 @@ telemetry:
   - qa/workunits/test_telemetry_quincy_x.sh
   - src/pybind/mgr/telemetry/**
   - src/telemetry/**
+
+script:
+  - src/script/**
+  - admin/**
+  - doc/scripts/**
+
+config-change:
+  - src/common/options/**

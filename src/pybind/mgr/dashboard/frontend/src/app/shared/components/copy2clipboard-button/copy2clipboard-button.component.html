@@ -1,7 +1,21 @@
-<button (click)="onClick()"
-        type="button"
-        class="btn btn-light"
-        i18n-title
-        title="Copy to Clipboard">
-  <i [ngClass]="[icons.clipboard]"></i>
+<button
+  cdsButton="ghost"
+  class="clipboard-btn"
+  [ngClass]="{ 'clipboard-btn-with-text': text }"
+  [size]="size"
+  [disabled]="disabled"
+  [attr.description]="copyLabel"
+  [attr.aria-label]="text ? null : copyLabel"
+  type="button"
+  (click)="onClick()"
+>
+  @if (text) {
+    <span
+      data-toggle="tooltip"
+      [title]="text"
+      class="cds--type-mono"
+      >{{ text }}</span
+    >
+  }
+  <cd-icon type="copy"></cd-icon>
 </button>

@@ -1,10 +1,11 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "./PrimaryLogScrub.h"
 
 #include <sstream>
 
+#include "common/debug.h"
 #include "common/scrub_types.h"
 #include "osd/PeeringState.h"
 #include "osd/PrimaryLogPG.h"
@@ -24,6 +25,55 @@ static ostream& _prefix(std::ostream* _dout, T* t)
 }
 
 using namespace Scrub;
+
+namespace {
+
+/**
+ * Copy into 'stats' only the members of object_stat_sum_t that a scrub
+ * recomputes (the ones ScrubBackend adds to m_scrub_cstat), leaving all
+ * other members untouched, and mark the adopted values as valid again.
+ *
+ * Assigning the whole scrubbed collection would reset to zero:
+ * - cumulative counters that scrub does not track (num_rd, num_wr,
+ *   num_*_recovered, ...). The pool and cluster sums built from them
+ *   would go backwards, breaking the client I/O and recovery rates shown
+ *   by 'ceph -s' and the rate() of the exported pool counters.
+ *   Note that m_scrub_cstat does hold some I/O counts: via
+ *   stats_of_handled_objects() it accumulates the full delta_stats of
+ *   writes to already-scrubbed objects. These are partial values and must
+ *   not be used - the PG stats already account for those writes;
+ * - the scrub error and omap members, which are only maintained by
+ *   emit_scrub_result() (and only recomputed by a deep scrub). A shallow
+ *   scrub would otherwise drop the deep scrub errors found earlier,
+ *   clearing PG_STATE_INCONSISTENT while the damage is still there.
+ *
+ * Keep in sync with crimson::osd::scrub::foreach_scrub_checked_stat().
+ */
+void adopt_scrub_checked_stats(
+    pg_stat_t& stats,
+    const object_stat_sum_t& scrubbed)
+{
+  auto& sum = stats.stats.sum;
+  sum.num_objects = scrubbed.num_objects;
+  sum.num_bytes = scrubbed.num_bytes;
+  sum.num_object_clones = scrubbed.num_object_clones;
+  sum.num_whiteouts = scrubbed.num_whiteouts;
+  sum.num_objects_dirty = scrubbed.num_objects_dirty;
+  sum.num_objects_omap = scrubbed.num_objects_omap;
+  sum.num_objects_pinned = scrubbed.num_objects_pinned;
+  sum.num_objects_hit_set_archive = scrubbed.num_objects_hit_set_archive;
+  sum.num_bytes_hit_set_archive = scrubbed.num_bytes_hit_set_archive;
+  sum.num_objects_manifest = scrubbed.num_objects_manifest;
+
+  stats.dirty_stats_invalid = false;
+  stats.omap_stats_invalid = false;
+  stats.hitset_stats_invalid = false;
+  stats.hitset_bytes_stats_invalid = false;
+  stats.pin_stats_invalid = false;
+  stats.manifest_stats_invalid = false;
+}
+
+}  // namespace
 
 bool PrimaryLogScrub::get_store_errors(const scrub_ls_arg_t& arg,
 				       scrub_ls_result_t& res_inout) const
@@ -108,6 +158,12 @@ void PrimaryLogScrub::submit_digest_fixes(const digests_fixes_t& fixes)
 
 void PrimaryLogScrub::add_to_stats(const object_stat_sum_t& stat)
 {
+  dout(20) << fmt::format(
+		"{} objs+{} clns+{} -> scrub_objs={} scrub_clns={}",
+		__func__, stat.num_objects, stat.num_object_clones,
+		m_scrub_cstat.sum.num_objects + stat.num_objects,
+		m_scrub_cstat.sum.num_object_clones + stat.num_object_clones)
+	   << dendl;
   m_scrub_cstat.add(stat);
 }
 
@@ -122,7 +178,7 @@ void PrimaryLogScrub::_scrub_finish()
 
   if (info.stats.stats_invalid) {
     m_pl_pg->recovery_state.update_stats([=, this](auto& history, auto& stats) {
-      stats.stats = m_scrub_cstat;
+      adopt_scrub_checked_stats(stats, m_scrub_cstat.sum);
       stats.stats_invalid = false;
       return false;
     });
@@ -176,7 +232,11 @@ void PrimaryLogScrub::_scrub_finish()
       m_scrub_cstat.sum.num_whiteouts != info.stats.stats.sum.num_whiteouts ||
       m_scrub_cstat.sum.num_bytes != info.stats.stats.sum.num_bytes) {
 
-    m_osds->clog->error() << info.pgid << " " << m_mode_desc
+    if (m_shallow_errors || m_deep_errors) {
+      // Object-level errors were already found: this stat mismatch may
+      // reflect real data damage. Report it as an error.
+      m_osds->clog->error()
+	  << info.pgid << " " << m_mode_desc
 			  << " : stat mismatch, got "
 			  << m_scrub_cstat.sum.num_objects << "/"
 			  << info.stats.stats.sum.num_objects << " objects, "
@@ -207,14 +267,31 @@ void PrimaryLogScrub::_scrub_finish()
 
     if (m_is_repair) {
       ++m_fixed_count;
-      m_pl_pg->recovery_state.update_stats([this](auto& history, auto& stats) {
-	stats.stats = m_scrub_cstat;
-	stats.dirty_stats_invalid = false;
-	stats.omap_stats_invalid = false;
-	stats.hitset_stats_invalid = false;
-	stats.hitset_bytes_stats_invalid = false;
-	stats.pin_stats_invalid = false;
-	stats.manifest_stats_invalid = false;
+	m_pl_pg->recovery_state.update_stats(
+	    [this](auto& history, auto& stats) {
+	      adopt_scrub_checked_stats(stats, m_scrub_cstat.sum);
+	      return false;
+	    });
+	m_pl_pg->publish_stats_to_osd();
+	m_pl_pg->recovery_state.share_pg_info();
+      }
+    } else {
+      // No object-level inconsistencies: this is a bookkeeping error in
+      // the PG stats. Fix it silently.
+      dout(1) << fmt::format(
+		  "{} {} : fixing stat mismatch (no object errors),"
+		  " got {}/{} objects, {}/{} clones, {}/{} bytes",
+		  info.pgid, m_mode_desc,
+		  m_scrub_cstat.sum.num_objects,
+		  info.stats.stats.sum.num_objects,
+		  m_scrub_cstat.sum.num_object_clones,
+		  info.stats.stats.sum.num_object_clones,
+		  m_scrub_cstat.sum.num_bytes,
+		  info.stats.stats.sum.num_bytes)
+	      << dendl;
+      m_pl_pg->recovery_state.update_stats(
+	  [this](auto& history, auto& stats) {
+	adopt_scrub_checked_stats(stats, m_scrub_cstat.sum);
 	return false;
       });
       m_pl_pg->publish_stats_to_osd();
@@ -246,7 +323,11 @@ void PrimaryLogScrub::stats_of_handled_objects(
   if (is_primary() && is_scrub_active()) {
     if (soid < m_start) {
 
-      dout(20) << fmt::format("{} {} < [{},{})", __func__, soid, m_start, m_end)
+      dout(20) << fmt::format(
+		    "{} {} < [{},{}) d.objs={} d.clns={} -> scrub_objs={}",
+		    __func__, soid, m_start, m_end,
+		    delta_stats.num_objects, delta_stats.num_object_clones,
+		    m_scrub_cstat.sum.num_objects + delta_stats.num_objects)
 	       << dendl;
       m_scrub_cstat.add(delta_stats);
 

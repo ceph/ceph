@@ -4,12 +4,18 @@ Teuthology task for exercising CephFS client recovery
 """
 
 import logging
+import random
+import signal
 from textwrap import dedent
 import time
 import distutils.version as version
 import re
+import string
 import os
+import unittest
+import json
 
+from teuthology import contextutil
 from teuthology.orchestra import run
 from teuthology.exceptions import CommandFailedError
 from tasks.cephfs.fuse_mount import FuseMount
@@ -211,14 +217,81 @@ class TestClientRecovery(CephFSTestCase):
         self.mount_a.mount_wait()
         self.mount_a.create_destroy()
 
+    def test_session_kill_in_rejoin(self):
+        """
+        That killing a client session while the MDS sits in up:rejoin does
+        not break the size recovery of a file that client had a cap on.
+        """
+
+        # mount_a writes the file and then goes away, so the file needs
+        # recovery after a failover. mount_b only holds a cap on it.
+        writer = self.mount_a.open_background()
+        self.mount_b.wait_for_visible()
+        reader = self.mount_b.open_background(write=False)
+
+        writer_id = self.mount_a.get_global_id()
+        reader_id = self.mount_b.get_global_id()
+        ino = self.mount_b.path_to_ino("background_file")
+
+        def dump_inode(mds_id=None):
+            return self.fs.mds_asok(['dump', 'inode', hex(ino)], mds_id=mds_id)
+
+        def client_ranges(mds_id=None):
+            return [r['client'] for r in dump_inode(mds_id)['client_ranges']]
+
+        def filelock_state(mds_id=None):
+            # a lock that is in sync and not held isn't dumped at all
+            return dump_inode(mds_id)['filelock'].get('state', 'sync')
+
+        # the writer's range has to be in the journal before the MDS goes
+        self.wait_until_true(lambda: writer_id in client_ranges(), timeout=30)
+
+        self.mount_a.suspend_netns()
+        try:
+            self.fs.fail()
+
+            # Keep the MDS in up:rejoin once identify_files_to_recover() has
+            # put the filelock in LOCK_PRE_SCAN, so that the kill gets in
+            # before it asks for up:active.
+            rejoin_hold = 30
+            self.config_set('mds', 'mds_debug_rejoin_ack_delay', rejoin_hold)
+            self.fs.set_joinable()
+
+            # the writer never reconnects, so wait out the reconnect timeout
+            self.fs.wait_for_state('up:rejoin', reject='up:active',
+                                   timeout=MDS_RESTART_GRACE + self.mds_reconnect_timeout * 2)
+            mds_id = self.fs.get_rank()['name']
+            # LOCK_PRE_SCAN is dumped as "*->scan"
+            self.wait_until_true(lambda: filelock_state(mds_id) == '*->scan',
+                                 timeout=30)
+            # default eviction: blocklist the client, then kill the session
+            self.fs.mds_asok(['session', 'kill', "%s" % reader_id], mds_id=mds_id)
+            self.assertEqual(self.fs.get_rank()['state'], 'up:rejoin',
+                             "session kill did not make it before up:active")
+            self.assertEqual(filelock_state(mds_id), '*->scan',
+                             "the session kill moved the filelock out of LOCK_PRE_SCAN")
+
+            self.fs.wait_for_state('up:active',
+                                   timeout=MDS_RESTART_GRACE + rejoin_hold)
+            # The same MDS should recover the file and drop the writer's
+            # range. If it asserted in recovery_done() it won't answer.
+            self.wait_until_true(lambda: not client_ranges(mds_id), timeout=60)
+        finally:
+            self.mount_a.resume_netns() # otherwise the background proc is unkillable
+
+        self.mount_a._kill_background(writer)
+        self.mount_b.kill_background(reader)
+
     def _test_stale_caps(self, write):
         session_timeout = self.fs.get_var("session_timeout")
 
         # Capability release from stale session
         # =====================================
         if write:
-            cap_holder = self.mount_a.open_background()
+            content = ''.join(random.choices(string.ascii_uppercase + string.digits, k=16))
+            cap_holder = self.mount_a.open_background(content=content)
         else:
+            content = ''
             self.mount_a.run_shell(["touch", "background_file"])
             self.mount_a.umount_wait()
             self.mount_a.mount_wait()
@@ -229,7 +302,7 @@ class TestClientRecovery(CephFSTestCase):
 
         # Wait for the file to be visible from another client, indicating
         # that mount_a has completed its network ops
-        self.mount_b.wait_for_visible()
+        self.mount_b.wait_for_visible(size=len(content))
 
         # Simulate client death
         self.mount_a.suspend_netns()
@@ -260,11 +333,9 @@ class TestClientRecovery(CephFSTestCase):
                             "Capability handover took {0}, expected approx {1}".format(
                                 cap_waited, session_timeout
                             ))
-
-            self.mount_a._kill_background(cap_holder)
         finally:
-            # teardown() doesn't quite handle this case cleanly, so help it out
-            self.mount_a.resume_netns()
+            self.mount_a.resume_netns() # allow the mount to recover otherwise background proc is unkillable
+        self.mount_a._kill_background(cap_holder)
 
     def test_stale_read_caps(self):
         self._test_stale_caps(False)
@@ -315,9 +386,9 @@ class TestClientRecovery(CephFSTestCase):
                                 cap_waited, session_timeout / 2.0
                             ))
 
-            self.mount_a._kill_background(cap_holder)
         finally:
-            self.mount_a.resume_netns()
+            self.mount_a.resume_netns() # allow the mount to recover otherwise background proc is unkillable
+        self.mount_a._kill_background(cap_holder)
 
     def test_trim_caps(self):
         # Trim capability when reconnecting MDS
@@ -345,9 +416,23 @@ class TestClientRecovery(CephFSTestCase):
                             count, num_caps
                         ))
 
+    def _fuse_package_version(self, client_remote):
+        for pkg in ("fuse", "fuse3"):
+            ver = get_package_version(client_remote, pkg)
+            if ver:
+                log.debug(f'using {pkg} package version {ver} for flock check')
+                return ver
+        return None
+
     def _is_flockable(self):
-        a_version_str = get_package_version(self.mount_a.client_remote, "fuse")
-        b_version_str = get_package_version(self.mount_b.client_remote, "fuse")
+        a_version_str = self._fuse_package_version(self.mount_a.client_remote)
+        b_version_str = self._fuse_package_version(self.mount_b.client_remote)
+
+        if (a_version_str is None or b_version_str is None):
+            log.info("not testing flock locks, could not determine fuse version(s) {av} and {bv}".format(
+                av=a_version_str, bv=b_version_str))
+            return False
+
         flock_version_str = "2.9"
 
         version_regex = re.compile(r"[0-9\.]+")
@@ -373,7 +458,7 @@ class TestClientRecovery(CephFSTestCase):
         """
 
         flockable = self._is_flockable()
-        lock_holder = self.mount_a.lock_background(do_flock=flockable)
+        self.mount_a.lock_background(do_flock=flockable)
 
         self.mount_b.wait_for_visible("background_file-2")
         self.mount_b.check_filelock(do_flock=flockable)
@@ -382,9 +467,6 @@ class TestClientRecovery(CephFSTestCase):
         self.fs.wait_for_state('up:active', timeout=MDS_RESTART_GRACE)
 
         self.mount_b.check_filelock(do_flock=flockable)
-
-        # Tear down the background process
-        self.mount_a._kill_background(lock_holder)
 
     def test_filelock_eviction(self):
         """
@@ -412,7 +494,6 @@ class TestClientRecovery(CephFSTestCase):
             # succeed
             self.wait_until_true(lambda: lock_taker.finished, timeout=10)
         finally:
-            # Tear down the background process
             self.mount_a._kill_background(lock_holder)
 
             # teardown() doesn't quite handle this case cleanly, so help it out
@@ -724,3 +805,341 @@ class TestClientRecovery(CephFSTestCase):
 
         rproc.wait()
         self.assertEqual(rproc.exitstatus, 0)
+
+    def test_refuse_client_session(self):
+        """
+        Test that client cannot start session when file system flag
+        refuse_client_session is set
+        """
+
+        self.mount_a.umount_wait()
+        self.fs.set_refuse_client_session(True)
+        with self.assertRaises(CommandFailedError):
+            self.mount_a.mount_wait()
+
+    def test_refuse_client_session_on_reconnect(self):
+        """
+        Test that client cannot reconnect when filesystem comes online and
+        file system flag refuse_client_session is set
+        """
+
+        self.mount_a.create_files()
+        self.mount_a.check_files()
+
+        self.fs.fail()
+        self.fs.set_refuse_client_session(True)
+        self.fs.set_joinable()
+        with self.assert_cluster_log('client could not reconnect as'
+                                     ' file system flag'
+                                     ' refuse_client_session is set'):
+            time.sleep(self.fs.get_var("session_timeout") * 1.5)
+            self.assertEqual(len(self.fs.mds_tell(["session", "ls"])), 0)
+        self.mount_a.umount_wait(force=True)
+
+
+@unittest.skip("Feature is not maintained and requires a full overhaul (see: "
+                "https://tracker.ceph.com/issues/64563). Testing it further "
+                "serves no purpose, so the entire class is disabled until "
+                "the code is either removed or reworked.")
+class TestClientOnLaggyOSD(CephFSTestCase):
+    CLIENTS_REQUIRED = 2
+
+    def make_osd_laggy(self, osd, sleep=120):
+        self.mds_cluster.mon_manager.signal_osd(osd, signal.SIGSTOP)
+        time.sleep(sleep)
+        self.mds_cluster.mon_manager.signal_osd(osd, signal.SIGCONT)
+
+    def clear_laggy_params(self, osd):
+        default_laggy_weight = self.config_get('mon', 'mon_osd_laggy_weight')
+        self.config_set('mon', 'mon_osd_laggy_weight', 1)
+        self.mds_cluster.mon_manager.revive_osd(osd)
+        self.config_set('mon', 'mon_osd_laggy_weight', default_laggy_weight)
+
+    def get_a_random_osd(self):
+        osds = self.mds_cluster.mon_manager.get_osd_status()
+        return random.choice(osds['live'])
+
+    def test_client_eviction_if_config_is_set(self):
+        """
+        If any client gets unresponsive/it's session get idle due to lagginess
+        with any OSD and if config option defer_client_eviction_on_laggy_osds
+        is set true(default true) then make sure clients are not evicted until
+        OSD(s) return to normal.
+        """
+
+        self.fs.mds_asok(['config', 'set', 'mds_defer_session_stale', 'false'])
+        self.config_set('mds', 'defer_client_eviction_on_laggy_osds', 'true')
+        self.assertEqual(self.config_get(
+            'mds', 'defer_client_eviction_on_laggy_osds'), 'true')
+
+        # make an OSD laggy
+        osd = self.get_a_random_osd()
+        self.make_osd_laggy(osd)
+
+        try:
+            mount_a_gid = self.mount_a.get_global_id()
+
+            self.mount_a.kill()
+
+            # client session should be open, it gets stale
+            # only after session_timeout time.
+            self.assert_session_state(mount_a_gid, "open")
+
+            # makes session stale
+            time.sleep(self.fs.get_var("session_timeout") * 1.5)
+            self.assert_session_state(mount_a_gid, "stale")
+
+            # it takes time to have laggy clients entries in cluster log,
+            # wait for 6 minutes to see if it is visible, finally restart
+            # the client
+            with contextutil.safe_while(sleep=5, tries=6) as proceed:
+                while proceed():
+                    try:
+                        with self.assert_cluster_log("1 client(s) laggy due to"
+                                                     " laggy OSDs",
+                                                     timeout=55):
+                            # make sure clients weren't evicted
+                            self.assert_session_count(2)
+                            break
+                    except (AssertionError, CommandFailedError) as e:
+                        log.debug(f'{e}, retrying')
+
+            # clear lagginess, expect to get the warning cleared and make sure
+            # client gets evicted
+            self.clear_laggy_params(osd)
+            self.wait_for_health_clear(60)
+            self.assert_session_count(1)
+        finally:
+            self.mount_a.kill_cleanup()
+            self.mount_a.mount_wait()
+            self.mount_a.create_destroy()
+
+    def test_client_eviction_if_config_is_unset(self):
+        """
+        If an OSD is laggy but config option defer_client_eviction_on_laggy_osds
+        is unset then an unresponsive client does get evicted.
+        """
+
+        self.fs.mds_asok(['config', 'set', 'mds_defer_session_stale', 'false'])
+        self.config_set('mds', 'defer_client_eviction_on_laggy_osds', 'false')
+        self.assertEqual(self.config_get(
+            'mds', 'defer_client_eviction_on_laggy_osds'), 'false')
+
+        # make an OSD laggy
+        osd = self.get_a_random_osd()
+        self.make_osd_laggy(osd)
+
+        try:
+            session_timeout = self.fs.get_var("session_timeout")
+            mount_a_gid = self.mount_a.get_global_id()
+
+            self.fs.mds_asok(['session', 'config', '%s' % mount_a_gid, 'timeout', '%s' % (session_timeout * 2)])
+
+            self.mount_a.kill()
+
+            self.assert_session_count(2)
+
+            time.sleep(session_timeout * 1.5)
+            self.assert_session_state(mount_a_gid, "open")
+
+            time.sleep(session_timeout)
+            self.assert_session_count(1)
+
+            # make sure warning wasn't seen in cluster log
+            with self.assert_cluster_log("laggy due to laggy OSDs",
+                                         timeout=120, present=False):
+                pass
+        finally:
+            self.mount_a.kill_cleanup()
+            self.mount_a.mount_wait()
+            self.mount_a.create_destroy()
+            self.clear_laggy_params(osd)
+
+
+class TestReplayCapReconnect(CephFSTestCase):
+    """
+    Two clients hold caps on one inode while a replayed setattr names that
+    inode. Rejoin must not load it (it is in cap_imports_missing), so both
+    reconnect records are still in cap_imports when clientreplay calls
+    try_reconnect_cap().
+    https://tracker.ceph.com/issues/60014
+    """
+    CLIENTS_REQUIRED = 2
+    MDSS_REQUIRED = 1
+    TEST_FILE = "reconnect_test"
+    def _hold_marker(self, mount):
+        return os.path.join(mount.test_dir, "replay_cap_reconnect_opened."
+                            "{0}".format(mount.client_id))
+    def _hold_open(self, mount, lock=False):
+        """
+        Open TEST_FILE and hold the fd until stdin is closed, with an
+        exclusive flock on it if lock is set.
+        Wait until the open has completed. open_background() returns as soon
+        as the path is visible, which is already true for an existing file.
+        """
+        path = os.path.join(mount.hostfs_mntpt, self.TEST_FILE)
+        # The script reports the open through a file outside the mount.
+        # vstart_runner collects the stdout of a process only in wait(), so
+        # it cannot be polled while the holder runs.
+        marker = self._hold_marker(mount)
+        mount.client_remote.run(args=["rm", "-f", marker])
+        pyscript = dedent("""
+            import fcntl
+            import os
+            import sys
+            import time
+            fcntl.fcntl(sys.stdin, fcntl.F_SETFL,
+                        fcntl.fcntl(sys.stdin, fcntl.F_GETFL) | os.O_NONBLOCK)
+            fd = os.open("{path}", os.O_RDONLY)
+            if {lock}:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            open("{marker}", "w").close()
+            while True:
+                try:
+                    if os.read(0, 4096) == b"":
+                        break
+                except BlockingIOError:
+                    pass
+                time.sleep(1)
+            os.close(fd)
+            """).format(path=path, marker=marker, lock=lock)
+        proc = mount._run_python(pyscript)
+        mount.background_procs.append(proc)
+        self.wait_until_true(
+            lambda: mount.client_remote.run(
+                args=["test", "-e", marker],
+                check_status=False).exitstatus == 0,
+            timeout=30, period=1)
+        return proc
+    def _release_hold(self, mount, proc):
+        if proc is None:
+            return
+        mount._kill_background(proc)
+        if proc in mount.background_procs:
+            mount.background_procs.remove(proc)
+        mount.client_remote.run(args=["rm", "-f", self._hold_marker(mount)])
+    def _client_cap_ids(self, ino):
+        last = None
+        for _ in range(10):
+            try:
+                dumped = self.fs.rank_tell(["dump", "inode", str(ino)])
+            except json.decoder.JSONDecodeError as exc:
+                last = str(exc)
+                time.sleep(1)
+                continue
+            inode = dumped.get("inode", dumped)
+            caps = inode.get("client_caps") or []
+            if caps:
+                return {int(cap["client_id"]) for cap in caps}
+            last = dumped
+            time.sleep(1)
+        self.fail("inode {0} has no client caps: {1}".format(ino, last))
+    def _try_flock(self, mount):
+        """
+        Try a non-blocking exclusive flock on TEST_FILE through a new fd.
+        Return True if it was granted.
+        """
+        path = os.path.join(mount.hostfs_mntpt, self.TEST_FILE)
+        pyscript = dedent("""
+            import errno
+            import fcntl
+            import os
+            fd = os.open("{path}", os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                if e.errno != errno.EWOULDBLOCK:
+                    raise
+                print("busy")
+            else:
+                print("locked")
+            """).format(path=path)
+        return mount.run_python(pyscript) == "locked"
+    def _test_replay_cap_reconnect(self, flock=False):
+        holder_a = holder_b = None
+        chmod_proc = None
+        log_paused = False
+        try:
+            self.mount_a.run_shell(["touch", self.TEST_FILE])
+            # Drop every cap so the flushed open-file table does not list
+            # this inode. Otherwise rejoin prefetches it and imports every
+            # cap before clientreplay.
+            self.mount_a.umount_wait(require_clean=True)
+            self.mount_b.umount_wait(require_clean=True)
+            # Stretch trim interval so opens stay out of on-disk open-file table.
+            self.fs.mds_asok(["config", "set", "mds_log_trim_upkeep_interval",
+                              "3600000"])
+            time.sleep(3)
+            self.fs.mds_asok(["flush", "journal"])
+            self.mount_a.mount_wait(mntopts=["noatime"])
+            self.mount_b.mount_wait(mntopts=["noatime"])
+            ino = self.mount_a.path_to_ino(self.TEST_FILE)
+            # Pause the log before the opens. A kclient open journals an
+            # EOpen, and if a tick flushes it before the pause, replay loads
+            # the inode and the caps never go through cap_imports.
+            self.fs.mds_asok(["config", "set", "mds_log_pause", "1"])
+            log_paused = True
+            holder_a = self._hold_open(self.mount_a)
+            holder_b = self._hold_open(self.mount_b, lock=flock)
+            client_a = self.mount_a.get_global_id()
+            client_b = self.mount_b.get_global_id()
+            log.info("ino=%s client_a=%s client_b=%s", ino, client_a, client_b)
+            self.assert_session_count(2)
+            # Early-reply setattr, kill MDS before journal → CEPH_MDS_FLAG_REPLAY
+            chmod_proc = self.mount_a.run_shell(
+                ["timeout", "180", "chmod", "600", self.TEST_FILE], wait=False)
+            time.sleep(10)
+            with self.assert_cluster_log(
+                    "failed to reconnect caps for missing inodes",
+                    present=False, timeout=20):
+                self.fs.rank_fail()
+                log_paused = False
+                self.fs.wait_for_daemons()
+            crashes = self.get_ceph_cmd_stdout("crash", "ls")
+            self.assertEqual(
+                crashes.strip(), "",
+                "MDS crashed during cap reconnect: {0}".format(crashes))
+            mode = self.mount_a.run_shell(
+                ["stat", "-c", "%a", self.TEST_FILE]).stdout.getvalue().strip()
+            self.assertEqual(mode, "600")
+            caps = self._client_cap_ids(ino)
+            log.info("client caps on inode %s: %s", ino, caps)
+            self.assertIn(int(client_a), caps)
+            self.assertIn(int(client_b), caps)
+            if flock:
+                # The lock came with mount_b's reconnect record and has to
+                # be recovered along with its cap.
+                self.assertFalse(
+                    self._try_flock(self.mount_a),
+                    "flock held by client.{0} was lost".format(client_b))
+                self._release_hold(self.mount_b, holder_b)
+                holder_b = None
+                self.wait_until_true(lambda: self._try_flock(self.mount_a),
+                                     timeout=30, period=1)
+        finally:
+            if log_paused:
+                try:
+                    self.fs.mds_asok(["config", "set", "mds_log_pause", "0"])
+                except Exception:
+                    log.exception("failed to clear mds_log_pause")
+            if chmod_proc is not None:
+                try:
+                    chmod_proc.wait()
+                except CommandFailedError:
+                    pass
+            self._release_hold(self.mount_a, holder_a)
+            self._release_hold(self.mount_b, holder_b)
+    def test_multi_client_replay_cap_reconnect(self):
+        """
+        Fail the MDS with two deferred cap reconnects for one inode and one
+        unsafe setattr. Both caps must be imported, and the MDS must not
+        abort in remove_replay_cap_reconnect().
+        """
+        self._test_replay_cap_reconnect()
+    def test_multi_client_replay_cap_reconnect_flock(self):
+        """
+        Same, with the client whose request is not replayed holding an
+        exclusive flock on the file. The lock must still be held after the
+        failover, and go away when its holder closes the file.
+        """
+        self._test_replay_cap_reconnect(flock=True)

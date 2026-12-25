@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "include/ceph_assert.h"
 
@@ -21,6 +21,8 @@
 #include "librbd/io/ImageDispatchSpec.h"
 #include "librbd/io/ImageDispatcherInterface.h"
 #include "librbd/journal/Policy.h"
+
+#include <shared_mutex> // for std::shared_lock
 
 #define dout_subsys ceph_subsys_rbd
 #undef dout_prefix
@@ -750,7 +752,7 @@ Context *RefreshRequest<I>::handle_v2_get_snapshots(int *result) {
         *result = cls_client::get_snapshot_name_finish(&it, &snap_name);
       }
 
-      uint64_t snap_size;
+      uint64_t snap_size = 0;
       if (*result >= 0) {
         uint8_t order;
         *result = cls_client::get_size_finish(&it, &snap_size, &order);

@@ -1,3 +1,8 @@
+# built around the classic ceph-objectstore-tool
+# (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - ceph-objectstore-tool
 roles:
 - - mon.a
   - mon.b
@@ -29,6 +34,8 @@ tasks:
       - repair
       - slow request
       - unfound
+      - \(POOL_APP_NOT_ENABLED\)
+      - enough copies available
     conf:
       osd:
         osd min pg log entries: 5

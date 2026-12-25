@@ -1,31 +1,41 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
 #include <boost/statechart/custom_reaction.hpp>
 #include <boost/statechart/event.hpp>
-#include <boost/statechart/simple_state.hpp>
 #include <boost/statechart/state.hpp>
 #include <boost/statechart/state_machine.hpp>
 #include <boost/statechart/transition.hpp>
 #include <boost/statechart/event_base.hpp>
 #include <string>
+#include <typeinfo>
 #include <atomic>
+#include <map>
+#include <optional>
+#include <ostream>
+#include <vector>
 
 #include "include/ceph_assert.h"
 #include "include/common_fwd.h"
+#include "include/demangle.h"
 
 #include "PGLog.h"
 #include "PGStateUtils.h"
 #include "PGPeeringEvent.h"
 #include "osd_types.h"
-#include "osd_types_fmt.h"
 #include "os/ObjectStore.h"
 #include "OSDMap.h"
 #include "MissingLoc.h"
-#include "osd/osd_perf_counters.h"
-#include "common/ostream_temp.h"
+#include "msg/Message.h"
+#include "msg/MessageRef.h"
+#include "common/ceph_mutex.h"
+#include "common/config_cacher.h"
+#include "common/hobject.h"
+#include "common/snap_types.h" // for class SnapContext
+
+class OstreamTemp;
 
 struct PGPool {
   epoch_t cached_epoch;
@@ -34,6 +44,7 @@ struct PGPool {
 
   pg_pool_t info;
   SnapContext snapc;   // the default pool snapc, ready to go.
+  bool pool_snaps_mode = false;
 
   PGPool(OSDMapRef map, int64_t i, const pg_pool_t& info,
 	 const std::string& name)
@@ -41,7 +52,15 @@ struct PGPool {
       id(i),
       name(name),
       info(info) {
-    snapc = info.get_snap_context();
+    const pg_pool_t *snap_pi = &this->info;
+    int64_t root = map->get_pool_migration_root(i);
+    if (root >= 0 && root != i) {
+      if (const pg_pool_t *rpi = map->get_pg_pool(root)) {
+        snap_pi = rpi;
+      }
+    }
+    pool_snaps_mode = snap_pi->is_pool_snaps_mode();
+    snapc = snap_pi->get_snap_context();
   }
 
   void update(OSDMapRef map);
@@ -78,7 +97,7 @@ struct PeeringCtx;
 
 // [primary only] content recovery state
 struct BufferedRecoveryMessages {
-#if defined(WITH_SEASTAR)
+#ifdef WITH_CRIMSON
   std::map<int, std::vector<MessageURef>> message_map;
 #else
   std::map<int, std::vector<MessageRef>> message_map;
@@ -190,6 +209,14 @@ struct HeartbeatStamps : public RefCountedObject {
     peer_clock_delta_ub = delta_ub;
   }
 
+  void get_peer_clock_delta(
+      std::optional<ceph::signedspan> *out_lb,
+      std::optional<ceph::signedspan> *out_ub) const {
+    std::lock_guard l(lock);
+    *out_lb = peer_clock_delta_lb;
+    *out_ub = peer_clock_delta_ub;
+  }
+
 private:
   FRIEND_MAKE_REF(HeartbeatStamps);
   HeartbeatStamps(int o)
@@ -279,15 +306,6 @@ public:
       bool need_write_epoch,
       ObjectStore::Transaction &t) = 0;
 
-    /// Notify that info/history changed (generally to update scrub registration)
-    virtual void on_info_history_change() = 0;
-
-    /// Notify PG that Primary/Replica status has changed (to update scrub registration)
-    virtual void on_primary_status_change(bool was_primary, bool now_primary) = 0;
-
-    /// Need to reschedule next scrub. Assuming no change in role
-    virtual void reschedule_scrub() = 0;
-
     /// Notify that a scrub has been requested
     virtual void scrub_requested(scrub_level_t scrub_level, scrub_type_t scrub_type) = 0;
 
@@ -295,7 +313,7 @@ public:
     virtual uint64_t get_snap_trimq_size() const = 0;
 
     /// Send cluster message to osd
-    #if defined(WITH_SEASTAR)
+    #ifdef WITH_CRIMSON
     virtual void send_cluster_message(
       int osd, MessageURef m, epoch_t epoch, bool share_map_update=false) = 0;
     #else
@@ -348,6 +366,10 @@ public:
       unsigned priority) = 0;
     /// Cancel pending local background reservation request
     virtual void cancel_local_background_io_reservation() = 0;
+    /// Send a reservation request from source PG to target PG for pool migration
+    virtual void pool_migration_request_target_reservation() = 0;
+    /// Send a reservation release from source PG to target PG for pool migration
+    virtual void pool_migration_release_target_reservation() = 0;
 
     /**
      * request_remote_background_io_reservation
@@ -381,6 +403,9 @@ public:
     /// Clear queue for a pg_temp of wanted
     virtual void clear_want_pg_temp() = 0;
 
+    /// Send notification that PG has completed a pool migration
+    virtual void send_pg_migrated_pool() = 0;
+
     /// Arrange for stats to be shipped to mon to be updated for this pg
     virtual void publish_stats_to_osd() = 0;
     /// Clear stats to be shipped to mon for this pg
@@ -398,10 +423,11 @@ public:
     virtual void on_role_change() = 0;
     virtual void on_change(ObjectStore::Transaction &t) = 0;
     virtual void on_activate(interval_set<snapid_t> to_trim) = 0;
-    virtual void on_activate_complete() = 0;
+    virtual void on_replica_activate() {}
+    virtual void on_activate_complete(HBHandle *handle) = 0;
     virtual void on_new_interval() = 0;
     virtual Context *on_clean() = 0;
-    virtual void on_activate_committed() = 0;
+    virtual void on_activate_committed(HBHandle *handle) = 0;
     virtual void on_active_exit() = 0;
 
     // ====================== PG deletion =======================
@@ -421,16 +447,31 @@ public:
     // ==================== Std::map notifications ===================
     virtual void on_active_actmap() = 0;
     virtual void on_active_advmap(const OSDMapRef &osdmap) = 0;
-    virtual epoch_t oldest_stored_osdmap() = 0;
+    virtual epoch_t cluster_osdmap_trim_lower_bound() = 0;
 
     // ============ recovery reservation notifications ==========
     virtual void on_backfill_reserved() = 0;
-    virtual void on_backfill_canceled() = 0;
+    virtual void on_backfill_suspended() = 0;
     virtual void on_recovery_reserved() = 0;
+    virtual void on_recovery_cancelled() = 0;
+    virtual void on_pool_migration_source_reserved() = 0;
+    virtual void on_pool_migration_source_suspended() = 0;
+    /// A suspended source wants to resume after delay seconds. If copies are
+    /// still in flight, the listener drains them first, posts DoPoolMigration
+    /// itself once they are gone and returns true; otherwise it returns false
+    /// and the state machine schedules the resume.
+    virtual bool pool_migration_resume_after_drain(float delay) {
+      return false;
+    }
+    virtual void on_pool_migration_target_reserved(HBHandle *handle) = 0;
+    virtual void on_pool_migration_target_suspended(bool toofull) = 0;
 
     // ================recovery space accounting ================
     virtual bool try_reserve_recovery_space(
-      int64_t primary_num_bytes, int64_t local_num_bytes) = 0;
+      int64_t primary_num_bytes,
+      int64_t local_num_bytes,
+      int64_t num_objects = 0,
+      bool pool_migration = false) = 0;
     virtual void unreserve_recovery_space() = 0;
 
     // ================== Peering log events ====================
@@ -558,6 +599,7 @@ public:
   TrivialEvent(MakeStray)
   TrivialEvent(NeedActingChange)
   TrivialEvent(IsIncomplete)
+  TrivialEvent(RepeatGetLog)
   TrivialEvent(IsDown)
 
   TrivialEvent(AllReplicasRecovered)
@@ -566,6 +608,24 @@ public:
   TrivialEvent(AllRemotesReserved)
   TrivialEvent(AllBackfillsReserved)
   TrivialEvent(GoClean)
+
+  TrivialEvent(PoolMigrationDone)
+  TrivialEvent(AllPoolMigrationsReserved)
+  TrivialEvent(DoPoolMigration)
+  TrivialEvent(LocalPoolMigrationReserved)
+  TrivialEvent(PoolMigrationStoppedUnfound)
+  TrivialEvent(PoolMigrationStoppedTooFull)
+  TrivialEvent(PoolMigrationStoppedRevoked)
+
+  struct PoolMigrationStoppedError : boost::statechart::event< PoolMigrationStoppedError > {
+    int error_code;
+    explicit PoolMigrationStoppedError(int err) : error_code(err) {}
+    void print(std::ostream *out) const {
+      *out << "PoolMigrationStoppedError(" << error_code << ")";
+    }
+  };
+
+  TrivialEvent(StopTargetPoolMigration)
 
   TrivialEvent(AllReplicasActivated)
 
@@ -605,6 +665,10 @@ public:
     utime_t event_time;
     uint64_t event_count;
 
+    // diagnostic fields populated just before a Crashed transition
+    std::string last_event_desc;
+    const char *last_exited_state = nullptr;
+
     void clear_event_counters() {
       event_time = utime_t();
       event_count = 0;
@@ -632,7 +696,7 @@ public:
     }
 
     PeeringCtxWrapper &get_recovery_ctx() {
-      assert(state->rctx);
+      ceph_assert(state->rctx);
       return *(state->rctx);
     }
 
@@ -652,37 +716,43 @@ public:
   /* States */
   // Initial
   // Reset
-  // Start
-  //   Started
-  //     Primary
-  //       WaitActingChange
-  //       Peering
-  //         GetInfo
-  //         GetLog
-  //         GetMissing
-  //         WaitUpThru
-  //         Incomplete
-  //       Active
-  //         Activating
-  //         Clean
-  //         Recovered
-  //         Backfilling
-  //         WaitRemoteBackfillReserved
-  //         WaitLocalBackfillReserved
-  //         NotBackfilling
-  //         NotRecovering
-  //         Recovering
-  //         WaitRemoteRecoveryReserved
-  //         WaitLocalRecoveryReserved
-  //     ReplicaActive
-  //       RepNotRecovering
-  //       RepRecovering
-  //       RepWaitBackfillReserved
-  //       RepWaitRecoveryReserved
-  //     Stray
-  //     ToDelete
-  //       WaitDeleteReserved
-  //       Deleting
+  // Started
+  //   Start
+  //   Primary
+  //     WaitActingChange
+  //     Peering
+  //       GetInfo
+  //       GetLog
+  //       GetMissing
+  //       WaitUpThru
+  //       Incomplete
+  //     Active
+  //       Activating
+  //       Clean
+  //       Recovered
+  //       Backfilling
+  //       WaitRemoteBackfillReserved
+  //       WaitLocalBackfillReserved
+  //       NotBackfilling
+  //       NotRecovering
+  //       Recovering
+  //       WaitRemoteRecoveryReserved
+  //       WaitLocalRecoveryReserved
+  //       WaitRemotePoolMigrationReserved
+  //       WaitLocalPoolMigrationReserved
+  //       MigratingSource
+  //       MigratingTarget
+  //       NotMigrating
+  //   ReplicaActive
+  //     RepNotRecovering
+  //     RepRecovering
+  //     RepWaitBackfillReserved
+  //     RepWaitRecoveryReserved
+  //     RepWaitPoolMigrationReserved
+  //   Stray
+  //   ToDelete
+  //     WaitDeleteReserved
+  //     Deleting
   // Crashed
 
   struct Crashed : boost::statechart::state< Crashed, PeeringMachine >, NamedState {
@@ -698,6 +768,7 @@ public:
     typedef boost::mpl::list <
       boost::statechart::transition< Initialize, Reset >,
       boost::statechart::custom_reaction< NullEvt >,
+      boost::statechart::custom_reaction< PgCreateEvt >,
       boost::statechart::transition< boost::statechart::event_base, Crashed >
       > reactions;
 
@@ -719,6 +790,7 @@ public:
       boost::statechart::custom_reaction< AdvMap >,
       boost::statechart::custom_reaction< ActMap >,
       boost::statechart::custom_reaction< NullEvt >,
+      boost::statechart::custom_reaction< PgCreateEvt >,
       boost::statechart::custom_reaction< IntervalFlush >,
       boost::statechart::transition< boost::statechart::event_base, Crashed >
       > reactions;
@@ -745,6 +817,7 @@ public:
       boost::statechart::custom_reaction< IntervalFlush >,
       // ignored
       boost::statechart::custom_reaction< NullEvt >,
+      boost::statechart::custom_reaction< PgCreateEvt >,
       boost::statechart::custom_reaction<SetForceRecovery>,
       boost::statechart::custom_reaction<UnsetForceRecovery>,
       boost::statechart::custom_reaction<SetForceBackfill>,
@@ -845,6 +918,7 @@ public:
   };
 
   struct WaitLocalRecoveryReserved;
+  struct WaitRemotePoolMigrationReserved;
   struct Activating;
   struct Active : boost::statechart::state< Active, Primary, Activating >, NamedState {
     explicit Active(my_context ctx);
@@ -852,7 +926,11 @@ public:
 
     const std::set<pg_shard_t> remote_shards_to_reserve_recovery;
     const std::set<pg_shard_t> remote_shards_to_reserve_backfill;
+    const std::set<pg_shard_t> remote_shards_to_reserve_migration;
     bool all_replicas_activated;
+    bool pool_migration_target_reservation_requested;
+    int64_t pool_migration_target_reservation_num_bytes;
+    int64_t pool_migration_target_reservation_num_objects;
 
     typedef boost::mpl::list <
       boost::statechart::custom_reaction< QueryState >,
@@ -875,7 +953,19 @@ public:
       boost::statechart::custom_reaction< DoRecovery>,
       boost::statechart::custom_reaction< RenewLease>,
       boost::statechart::custom_reaction< MLeaseAck>,
-      boost::statechart::custom_reaction< CheckReadable>
+      boost::statechart::custom_reaction< CheckReadable>,
+      boost::statechart::custom_reaction< PgCreateEvt >,
+      boost::statechart::custom_reaction< DeferPoolMigration >,
+      boost::statechart::custom_reaction< PoolMigrationDone >,
+      boost::statechart::custom_reaction< PoolMigrationStoppedUnfound >,
+      boost::statechart::custom_reaction< PoolMigrationStoppedTooFull >,
+      boost::statechart::custom_reaction< PoolMigrationStoppedRevoked >,
+      boost::statechart::custom_reaction< PoolMigrationStoppedError >,
+      boost::statechart::custom_reaction< StartTargetPoolMigration >,
+      boost::statechart::custom_reaction< StopTargetPoolMigration >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevokedTooFull>,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevoked>,
+      boost::statechart::custom_reaction< RemotePoolMigrationRejectedTooFull>
       > reactions;
     boost::statechart::result react(const QueryState& q);
     boost::statechart::result react(const QueryUnfound& q);
@@ -914,17 +1004,55 @@ public:
       return discard_event();
     }
     boost::statechart::result react(const CheckReadable&);
+    boost::statechart::result react(const PgCreateEvt&);
+    boost::statechart::result react(const DeferPoolMigration& evt) {
+      return discard_event();
+    }
+    boost::statechart::result react(const PoolMigrationDone& evt) {
+      return discard_event();
+    }
+    boost::statechart::result react(const PoolMigrationStoppedUnfound& evt);
+    boost::statechart::result react(const PoolMigrationStoppedTooFull& evt) {
+      return discard_event();
+    }
+    boost::statechart::result react(const PoolMigrationStoppedRevoked& evt) {
+      return discard_event();
+    }
+    boost::statechart::result react(const PoolMigrationStoppedError& evt);
+    boost::statechart::result react(const StartTargetPoolMigration& evt) {
+      pool_migration_target_reservation_requested = true;
+      pool_migration_target_reservation_num_bytes = evt.source_num_bytes;
+      pool_migration_target_reservation_num_objects = evt.source_num_objects;
+      return discard_event();
+    }
+    boost::statechart::result react(const StopTargetPoolMigration& evt) {
+      pool_migration_target_reservation_requested = false;
+      return discard_event();
+    }
+    boost::statechart::result react(const RemotePoolMigrationRevokedTooFull& evt) {
+      return discard_event();
+    }
+    boost::statechart::result react(const RemotePoolMigrationRevoked& evt) {
+      return discard_event();
+    }
+    boost::statechart::result react(const RemotePoolMigrationRejectedTooFull& evt) {
+      return discard_event();
+    }
     void all_activated_and_committed();
   };
 
   struct Clean : boost::statechart::state< Clean, Active >, NamedState {
     typedef boost::mpl::list<
       boost::statechart::transition< DoRecovery, WaitLocalRecoveryReserved >,
+      boost::statechart::custom_reaction<StartTargetPoolMigration>,
+      boost::statechart::custom_reaction<RemotePoolMigrationReserved>,
       boost::statechart::custom_reaction<SetForceRecovery>,
       boost::statechart::custom_reaction<SetForceBackfill>
     > reactions;
     explicit Clean(my_context ctx);
     void exit();
+    boost::statechart::result react(const StartTargetPoolMigration &evt);
+    boost::statechart::result react(const RemotePoolMigrationReserved &evt);
     boost::statechart::result react(const boost::statechart::event_base&) {
       return discard_event();
     }
@@ -933,13 +1061,20 @@ public:
   struct Recovered : boost::statechart::state< Recovered, Active >, NamedState {
     typedef boost::mpl::list<
       boost::statechart::transition< GoClean, Clean >,
+      boost::statechart::transition< StartTargetPoolMigration, WaitRemotePoolMigrationReserved >,
       boost::statechart::transition< DoRecovery, WaitLocalRecoveryReserved >,
       boost::statechart::custom_reaction< AllReplicasActivated >
     > reactions;
     explicit Recovered(my_context ctx);
     void exit();
     boost::statechart::result react(const AllReplicasActivated&) {
-      post_event(GoClean());
+      if (context< Active >().pool_migration_target_reservation_requested) {
+	post_event(StartTargetPoolMigration(
+          context< Active >().pool_migration_target_reservation_num_bytes,
+          context< Active >().pool_migration_target_reservation_num_objects));
+      } else {
+        post_event(GoClean());
+      }
       return forward_event();
     }
   };
@@ -951,7 +1086,8 @@ public:
       boost::statechart::custom_reaction< UnfoundBackfill >,
       boost::statechart::custom_reaction< RemoteReservationRejectedTooFull >,
       boost::statechart::custom_reaction< RemoteReservationRevokedTooFull>,
-      boost::statechart::custom_reaction< RemoteReservationRevoked>
+      boost::statechart::custom_reaction< RemoteReservationRevoked>,
+      boost::statechart::custom_reaction< DoPoolMigration >
       > reactions;
     explicit Backfilling(my_context ctx);
     boost::statechart::result react(const RemoteReservationRejectedTooFull& evt) {
@@ -965,7 +1101,8 @@ public:
     boost::statechart::result react(const RemoteReservationRevoked& evt);
     boost::statechart::result react(const DeferBackfill& evt);
     boost::statechart::result react(const UnfoundBackfill& evt);
-    void cancel_backfill();
+    boost::statechart::result react(const DoPoolMigration& evt);
+    void suspend_backfill();
     void exit();
   };
 
@@ -995,6 +1132,82 @@ public:
       /* no-op */
       return discard_event();
     }
+    void exit();
+  };
+
+  struct MigratingSource : boost::statechart::state< MigratingSource, Active >, NamedState {
+    typedef boost::mpl::list<
+      boost::statechart::custom_reaction< PoolMigrationDone >,
+      boost::statechart::custom_reaction< DeferPoolMigration >,
+      boost::statechart::custom_reaction< PoolMigrationStoppedUnfound >,
+      boost::statechart::custom_reaction< PoolMigrationStoppedTooFull>,
+      boost::statechart::custom_reaction< PoolMigrationStoppedRevoked >,
+      boost::statechart::custom_reaction< PoolMigrationStoppedError >
+      > reactions;
+    explicit MigratingSource(my_context ctx);
+    void migration_release_reservations();
+    void suspend_migration();
+    boost::statechart::result react(const PoolMigrationDone& evt);
+    boost::statechart::result react(const DeferPoolMigration& evt);
+    boost::statechart::result react(const PoolMigrationStoppedUnfound& evt);
+    boost::statechart::result react(const PoolMigrationStoppedTooFull& evt);
+    boost::statechart::result react(const PoolMigrationStoppedRevoked& evt);
+    boost::statechart::result react(const PoolMigrationStoppedError& evt);
+    void exit();
+  };
+
+  struct MigratingTarget : boost::statechart::state< MigratingTarget, Active >, NamedState {
+    typedef boost::mpl::list<
+      boost::statechart::custom_reaction< StopTargetPoolMigration >,
+      boost::statechart::custom_reaction< DoRecovery >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRejectedTooFull >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevoked >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevokedTooFull >
+      > reactions;
+    explicit MigratingTarget(my_context ctx);
+    void migration_release_reservations();
+    boost::statechart::result react(const StopTargetPoolMigration& evt);
+    boost::statechart::result react(const DoRecovery& evt);
+    boost::statechart::result react(const RemotePoolMigrationRejectedTooFull& evt);
+    boost::statechart::result react(const RemotePoolMigrationRevoked& evt);
+    boost::statechart::result react(const RemotePoolMigrationRevokedTooFull& evt);
+    void exit();
+  };
+
+  struct WaitLocalPoolMigrationReserved : boost::statechart::state< WaitLocalPoolMigrationReserved, Active >, NamedState {
+    typedef boost::mpl::list<
+      boost::statechart::transition< LocalPoolMigrationReserved, MigratingSource >
+      > reactions;
+    explicit WaitLocalPoolMigrationReserved(my_context ctx);
+    void exit();
+  };
+
+  struct WaitRemotePoolMigrationReserved : boost::statechart::state< WaitRemotePoolMigrationReserved, Active >, NamedState {
+    typedef boost::mpl::list<
+      boost::statechart::custom_reaction< RemotePoolMigrationReserved >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRejectedTooFull >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevoked >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevokedTooFull >,
+      boost::statechart::custom_reaction< StopTargetPoolMigration >,
+      boost::statechart::transition< AllPoolMigrationsReserved, MigratingTarget >
+      > reactions;
+    std::set<pg_shard_t>::const_iterator migration_osd_it;
+    explicit WaitRemotePoolMigrationReserved(my_context ctx);
+    void migration_release_reservations();
+    void retry();
+    boost::statechart::result react(const RemotePoolMigrationReserved& evt);
+    boost::statechart::result react(const RemotePoolMigrationRejectedTooFull& evt);
+    boost::statechart::result react(const RemotePoolMigrationRevoked& evt);
+    boost::statechart::result react(const RemotePoolMigrationRevokedTooFull& evt);
+    boost::statechart::result react(const StopTargetPoolMigration& evt);
+    void exit();
+  };
+
+  struct NotMigrating : boost::statechart::state< NotMigrating, Active>, NamedState {
+    typedef boost::mpl::list<
+      boost::statechart::transition< DoPoolMigration, WaitLocalPoolMigrationReserved>
+      > reactions;
+    explicit NotMigrating(my_context ctx);
     void exit();
   };
 
@@ -1055,6 +1268,7 @@ public:
       boost::statechart::custom_reaction< RemoteBackfillPreempted >,
       boost::statechart::custom_reaction< RemoteRecoveryPreempted >,
       boost::statechart::custom_reaction< RecoveryDone >,
+      boost::statechart::custom_reaction< BackfillTooFull >,
       boost::statechart::transition<DeleteStart, ToDelete>,
       boost::statechart::custom_reaction< MLease >
       > reactions;
@@ -1089,6 +1303,9 @@ public:
     boost::statechart::result react(const RemoteRecoveryPreempted& evt) {
       return discard_event();
     }
+    boost::statechart::result react(const BackfillTooFull& evt) {
+      return discard_event();
+    }
   };
 
   struct RepRecovering : boost::statechart::state< RepRecovering, ReplicaActive >, NamedState {
@@ -1099,17 +1316,23 @@ public:
       boost::statechart::transition< RemoteReservationCanceled, RepNotRecovering >,
       boost::statechart::custom_reaction< BackfillTooFull >,
       boost::statechart::custom_reaction< RemoteRecoveryPreempted >,
-      boost::statechart::custom_reaction< RemoteBackfillPreempted >
+      boost::statechart::custom_reaction< RemoteBackfillPreempted >,
+      boost::statechart::transition< RemotePoolMigrationReservationCanceled, RepNotRecovering >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevokedTooFull >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevoked >
       > reactions;
     explicit RepRecovering(my_context ctx);
     boost::statechart::result react(const RemoteRecoveryPreempted &evt);
     boost::statechart::result react(const BackfillTooFull &evt);
     boost::statechart::result react(const RemoteBackfillPreempted &evt);
+    boost::statechart::result react(const RemotePoolMigrationRevokedTooFull &evt);
+    boost::statechart::result react(const RemotePoolMigrationRevoked &evt);
     void exit();
   };
 
   struct RepWaitBackfillReserved : boost::statechart::state< RepWaitBackfillReserved, ReplicaActive >, NamedState {
     typedef boost::mpl::list<
+      boost::statechart::custom_reaction< BackfillTooFull >,
       boost::statechart::custom_reaction< RemoteBackfillReserved >,
       boost::statechart::custom_reaction< RejectTooFullRemoteReservation >,
       boost::statechart::custom_reaction< RemoteReservationRejectedTooFull >,
@@ -1117,6 +1340,7 @@ public:
       > reactions;
     explicit RepWaitBackfillReserved(my_context ctx);
     void exit();
+    boost::statechart::result react(const BackfillTooFull &evt);
     boost::statechart::result react(const RemoteBackfillReserved &evt);
     boost::statechart::result react(const RejectTooFullRemoteReservation &evt);
     boost::statechart::result react(const RemoteReservationRejectedTooFull &evt);
@@ -1141,20 +1365,47 @@ public:
     boost::statechart::result react(const RemoteReservationCanceled &evt);
   };
 
+  struct RepWaitPoolMigrationReserved : boost::statechart::state< RepWaitPoolMigrationReserved, ReplicaActive >, NamedState {
+    typedef boost::mpl::list<
+      boost::statechart::custom_reaction< RemotePoolMigrationReserved >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRejectedTooFull >,
+      boost::statechart::custom_reaction< RemotePoolMigrationReservationCanceled >
+      > reactions;
+    explicit RepWaitPoolMigrationReserved(my_context ctx);
+    void exit();
+    boost::statechart::result react(const RemotePoolMigrationReserved &evt);
+    boost::statechart::result react(const RemotePoolMigrationRejectedTooFull &evt);
+    boost::statechart::result react(const RemotePoolMigrationReservationCanceled &evt);
+  };
+
   struct RepNotRecovering : boost::statechart::state< RepNotRecovering, ReplicaActive>, NamedState {
     typedef boost::mpl::list<
       boost::statechart::custom_reaction< RequestRecoveryPrio >,
       boost::statechart::custom_reaction< RequestBackfillPrio >,
       boost::statechart::custom_reaction< RejectTooFullRemoteReservation >,
-      boost::statechart::transition< RemoteReservationRejectedTooFull, RepNotRecovering >,
-      boost::statechart::transition< RemoteReservationCanceled, RepNotRecovering >,
+      boost::statechart::custom_reaction< RemoteReservationRejectedTooFull >,
+      boost::statechart::custom_reaction< RemoteReservationCanceled >,
       boost::statechart::custom_reaction< RemoteRecoveryReserved >,
       boost::statechart::custom_reaction< RemoteBackfillReserved >,
-      boost::statechart::transition< RecoveryDone, RepNotRecovering >  // for compat with pre-reservation peers
+      boost::statechart::transition< RecoveryDone, RepNotRecovering >,  // for compat with pre-reservation peers
+      boost::statechart::custom_reaction< RemotePoolMigrationRequest >,
+      boost::statechart::custom_reaction< RemotePoolMigrationReservationCanceled >,
+      boost::statechart::custom_reaction< RemotePoolMigrationReserved >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRejectedTooFull >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevokedTooFull >,
+      boost::statechart::custom_reaction< RemotePoolMigrationRevoked >
       > reactions;
     explicit RepNotRecovering(my_context ctx);
     boost::statechart::result react(const RequestRecoveryPrio &evt);
     boost::statechart::result react(const RequestBackfillPrio &evt);
+    boost::statechart::result react(const RejectTooFullRemoteReservation &evt);
+    boost::statechart::result react(const RemotePoolMigrationRequest &evt);
+    // Backfill/recovery/pool migration can be stopped either because of a
+    // local event or a message from the primary. If both sides simultaneously
+    // try to stop the process then the second 'stop' event happens from
+    // this state and is simply discarded. These could have been implemented
+    // as simply transitions to the same state but this causes clutter on the
+    // state diagram in the peering documentation
     boost::statechart::result react(const RemoteBackfillReserved &evt) {
       // my reservation completion raced with a RELEASE from primary
       return discard_event();
@@ -1163,7 +1414,34 @@ public:
       // my reservation completion raced with a RELEASE from primary
       return discard_event();
     }
-    boost::statechart::result react(const RejectTooFullRemoteReservation &evt);
+    boost::statechart::result react(const RemoteReservationRejectedTooFull &evt) {
+      // my too full completion raced with a RELEASE from primnary
+      return discard_event();
+    }
+    boost::statechart::result react(const RemoteReservationCanceled &evt) {
+      // RELEASE from primary raced with my too full/revoke
+      return discard_event();
+    }
+    boost::statechart::result react(const RemotePoolMigrationReservationCanceled &evt) {
+      // RELEASE from primary raced with local revoke or revoke_toofull message.
+      return discard_event();
+    }
+    boost::statechart::result react(const RemotePoolMigrationReserved &evt) {
+      // my reserved completion raced with a RELEASE from primary
+      return discard_event();
+    }
+    boost::statechart::result react(const RemotePoolMigrationRejectedTooFull &evt) {
+      // my reject too full raced with a RELEASE from primary
+      return discard_event();
+    }
+    boost::statechart::result react(const RemotePoolMigrationRevokedTooFull &evt) {
+      // my revoke too full raced with a RELEASE from primary
+      return discard_event();
+    }
+    boost::statechart::result react(const RemotePoolMigrationRevoked &evt) {
+      // my revoke raced with a RELEASE from primary
+      return discard_event();
+    }
     void exit();
   };
 
@@ -1172,7 +1450,8 @@ public:
       boost::statechart::custom_reaction< AllReplicasRecovered >,
       boost::statechart::custom_reaction< DeferRecovery >,
       boost::statechart::custom_reaction< UnfoundRecovery >,
-      boost::statechart::custom_reaction< RequestBackfill >
+      boost::statechart::custom_reaction< RequestBackfill >,
+      boost::statechart::custom_reaction< DoPoolMigration >
       > reactions;
     explicit Recovering(my_context ctx);
     void exit();
@@ -1181,6 +1460,7 @@ public:
     boost::statechart::result react(const DeferRecovery& evt);
     boost::statechart::result react(const UnfoundRecovery& evt);
     boost::statechart::result react(const RequestBackfill &evt);
+    boost::statechart::result react(const DoPoolMigration &evt);
   };
 
   struct WaitRemoteRecoveryReserved : boost::statechart::state< WaitRemoteRecoveryReserved, Active >, NamedState {
@@ -1191,6 +1471,7 @@ public:
     std::set<pg_shard_t>::const_iterator remote_recovery_reservation_it;
     explicit WaitRemoteRecoveryReserved(my_context ctx);
     boost::statechart::result react(const RemoteRecoveryReserved &evt);
+    boost::statechart::result react(const AdvMap& ev);
     void exit();
   };
 
@@ -1202,13 +1483,15 @@ public:
     explicit WaitLocalRecoveryReserved(my_context ctx);
     void exit();
     boost::statechart::result react(const RecoveryTooFull &evt);
+    boost::statechart::result react(const AdvMap& ev);
   };
 
   struct Activating : boost::statechart::state< Activating, Active >, NamedState {
     typedef boost::mpl::list <
       boost::statechart::transition< AllReplicasRecovered, Recovered >,
       boost::statechart::transition< DoRecovery, WaitLocalRecoveryReserved >,
-      boost::statechart::transition< RequestBackfill, WaitLocalBackfillReserved >
+      boost::statechart::transition< RequestBackfill, WaitLocalBackfillReserved >,
+      boost::statechart::transition< DoPoolMigration, WaitLocalPoolMigrationReserved >
       > reactions;
     explicit Activating(my_context ctx);
     void exit();
@@ -1307,6 +1590,7 @@ public:
 
   struct GetLog : boost::statechart::state< GetLog, Peering >, NamedState {
     pg_shard_t auth_log_shard;
+    bool repeat_getlog = false;
     boost::intrusive_ptr<MOSDPGLog> msg;
 
     explicit GetLog(my_context ctx);
@@ -1319,7 +1603,8 @@ public:
       boost::statechart::custom_reaction< GotLog >,
       boost::statechart::custom_reaction< AdvMap >,
       boost::statechart::transition< NeedActingChange, WaitActingChange >,
-      boost::statechart::transition< IsIncomplete, Incomplete >
+      boost::statechart::transition< IsIncomplete, Incomplete >,
+      boost::statechart::transition< RepeatGetLog, GetLog>
       > reactions;
     boost::statechart::result react(const AdvMap&);
     boost::statechart::result react(const QueryState& q);
@@ -1393,6 +1678,10 @@ public:
 
   PGStateHistory state_history;
   CephContext* cct;
+  md_config_cacher_t<int64_t> osd_pg_stat_report_interval_max_seconds{
+    cct->_conf, "osd_pg_stat_report_interval_max_seconds" };
+  md_config_cacher_t<int64_t> osd_pg_stat_report_interval_max_epochs{
+    cct->_conf, "osd_pg_stat_report_interval_max_epochs" };
   spg_t spgid;
   DoutPrefixProvider *dpp;
   PeeringListener *pl;
@@ -1434,6 +1723,7 @@ public:
 
   /// union of acting, recovery, and backfill targets
   std::set<pg_shard_t> acting_recovery_backfill;
+  shard_id_set acting_recovery_backfill_shard_id_set;
 
   std::vector<HeartbeatStampsRef> hb_stamps;
 
@@ -1465,6 +1755,11 @@ public:
   bool dirty_info = false;          ///< small info structu on disk out of date
   bool dirty_big_info = false;      ///< big info structure on disk out of date
 
+  /// true while handle_event() is dispatching a peering event from
+  /// do_peering_event()/advance_map()/activate_map(), each of which already
+  /// calls write_if_dirty(rctx.transaction) right after the dispatch
+  bool dispatching_peering_event = false;
+
   pg_info_t info;                   ///< current pg info
   pg_info_t last_written_info;      ///< last written info
   PastIntervals past_intervals;     ///< information about prior pg mappings
@@ -1472,8 +1767,24 @@ public:
 
   epoch_t last_peering_reset = 0;   ///< epoch of last peering reset
 
-  /// last_update that has committed; ONLY DEFINED WHEN is_active()
-  eversion_t  last_update_ondisk;
+  /**
+   * pg_committed_to
+   *
+   * Maintained on the primary while pg is active (and not merely peered).
+   *
+   * Forall e <= pg_committed_to, e has been committed on all replicas.
+   *
+   * As a consequence:
+   * - No version e <= pg_committed_to can become divergent
+   * - It is safe for replicas to read any object whose most recent update is
+   *   <= pg_committed_to
+   *
+   * Note that if the PG is only peered, pg_committed_to not be set
+   * and will remain eversion_t{} as we cannot guarantee that last_update
+   * at activation will not later become divergent.
+   */
+  eversion_t  pg_committed_to;
+
   eversion_t  last_complete_ondisk; ///< last_complete that has committed.
   eversion_t  last_update_applied;  ///< last_update readable
   /// last version to which rollback_info trimming has been applied
@@ -1492,6 +1803,18 @@ public:
   std::map<pg_shard_t, pg_missing_t> peer_missing; ///< peer missing sets
   std::set<pg_shard_t> peer_log_requested; ///< logs i've requested (and start stamps)
   std::set<pg_shard_t> peer_missing_requested; ///< missing sets requested
+
+  /// not constexpr because classic/crimson might differ
+  const pg_feature_vec_t local_pg_acting_features;
+  
+  /**
+   * acting_pg_features
+   *
+   * PG specific features common to entire acting set.  Valid only on primary
+   * after activation.
+   */
+  pg_feature_vec_t pg_acting_features;
+
 
   /// features supported by all peers
   uint64_t peer_features = CEPH_FEATURES_SUPPORTED_DEFAULT;
@@ -1522,6 +1845,10 @@ public:
   std::set<pg_shard_t> peer_activated;
 
   std::set<pg_shard_t> backfill_targets;       ///< osds to be backfilled
+  shard_id_set backfill_target_shard_id_set;
+  /// multi-zone EC: backfill targets complete and contiguous with the auth
+  /// log, waiting for their zone block to move to them
+  std::set<pg_shard_t> usable_backfill_targets;
   std::set<pg_shard_t> async_recovery_targets; ///< osds to be async recovered
 
   /// osds which might have objects on them which are unfound on the primary
@@ -1543,8 +1870,27 @@ public:
 
   void update_heartbeat_peers();
   void query_unfound(Formatter *f, std::string state);
-  bool proc_replica_info(
-    pg_shard_t from, const pg_info_t &oinfo, epoch_t send_epoch);
+  void apply_pwlc(const std::pair<eversion_t, eversion_t> pwlc,
+		  const pg_shard_t &shard,
+		  pg_info_t &info,
+		  pg_log_t *log1,
+		  PGLog *log2);
+  void apply_pwlc(const std::pair<eversion_t, eversion_t> pwlc,
+		  const pg_shard_t &shard,
+		  pg_info_t &info,
+		  pg_log_t *log)
+  {
+    apply_pwlc(pwlc, shard, info, log, nullptr);
+  }
+  void apply_pwlc(const std::pair<eversion_t, eversion_t> pwlc,
+		  const pg_shard_t &shard,
+		  pg_info_t &info,
+		  PGLog *log = nullptr)
+  {
+    apply_pwlc(pwlc, shard, info, nullptr, log);
+  }
+  void update_peer_info(const pg_shard_t &from, const pg_info_t &oinfo);
+  bool proc_replica_notify(const pg_shard_t &from, const pg_notify_t &notify);
   void remove_down_peer_info(const OSDMapRef &osdmap);
   void check_recovery_sources(const OSDMapRef& map);
   void set_last_peering_reset();
@@ -1574,9 +1920,52 @@ public:
   unsigned get_recovery_priority();
   /// get backfill reservation priority
   unsigned get_backfill_priority();
+  /// get pool migration reservation priority
+  unsigned get_pool_migration_priority();
   /// get priority for pg deletion
   unsigned get_delete_priority();
 
+public:
+  /**
+   * recovery_msg_priority_t
+   *
+   * Defines priority values for use with recovery messages.  The values are
+   * chosen to be reasonable for wpq during an upgrade scenarios, but are
+   * actually translated into a class in PGRecoveryMsg::get_scheduler_class()
+   */
+  enum recovery_msg_priority_t : int {
+    FORCED = 20,
+    UNDERSIZED = 15,
+    DEGRADED = 10,
+    BEST_EFFORT = 5
+  };
+
+  /// get message priority for recovery messages
+  int get_recovery_op_priority() const {
+    if (cct->_conf->osd_op_queue == "mclock_scheduler") {
+      /* For mclock, we use special priority values which will be
+       * translated into op classes within PGRecoveryMsg::get_scheduler_class
+       */
+      if (is_forced_recovery_or_backfill()) {
+	return recovery_msg_priority_t::FORCED;
+      } else if (is_undersized()) {
+	return recovery_msg_priority_t::UNDERSIZED;
+      } else if (is_degraded()) {
+	return recovery_msg_priority_t::DEGRADED;
+      } else {
+	return recovery_msg_priority_t::BEST_EFFORT;
+      }
+    } else {
+      /* For WeightedPriorityQueue, we use pool or osd config settings to
+       * statically set the priority for recovery messages.  This special
+       * handling should probably be removed after Reef */
+      int64_t pri = 0;
+      pool.info.opts.get(pool_opts_t::RECOVERY_OP_PRIORITY, &pri);
+      return  pri > 0 ? pri : cct->_conf->osd_recovery_op_priority;
+    }
+  }
+
+private:
   bool check_prior_readable_down_osds(const OSDMapRef& map);
 
   bool adjust_need_up_thru(const OSDMapRef osdmap);
@@ -1584,11 +1973,18 @@ public:
 
   void reject_reservation();
 
+  void calculate_maxles_and_minlua( const std::map<pg_shard_t, pg_info_t> &infos,
+				    epoch_t& max_last_epoch_started,
+				    eversion_t& min_last_update_acceptable,
+				    bool exclude_nonprimary_shards = false,
+				    bool *history_les_bound = nullptr) const;
+
   // acting std::set
   std::map<pg_shard_t, pg_info_t>::const_iterator find_best_info(
     const std::map<pg_shard_t, pg_info_t> &infos,
     bool restrict_to_up_acting,
-    bool *history_les_bound) const;
+    bool exclude_nonprimary_shards,
+    bool *history_les_bound = nullptr) const;
 
   static void calc_ec_acting(
     std::map<pg_shard_t, pg_info_t>::const_iterator auth_log_shard,
@@ -1601,6 +1997,24 @@ public:
     std::set<pg_shard_t> *backfill,
     std::set<pg_shard_t> *acting_backfill,
     std::ostream &ss);
+
+public:
+  static void calc_ec_acting_stretch(
+    std::map<pg_shard_t, pg_info_t>::const_iterator auth_log_shard,
+    unsigned size,
+    const std::vector<int> &acting,
+    const std::vector<int> &up,
+    const std::map<pg_shard_t, pg_info_t> &all_info,
+    bool restrict_to_up_acting,
+    std::vector<int> *want,
+    std::set<pg_shard_t> *backfill,
+    std::set<pg_shard_t> *acting_backfill,
+    const OSDMapRef osdmap,
+    const PGPool& pool,
+    const IsPGRecoverablePredicate &is_recoverable,
+    std::ostream &ss);
+
+private:
 
   static std::pair<std::map<pg_shard_t, pg_info_t>::const_iterator, eversion_t>
   select_replicated_primary(
@@ -1657,10 +2071,11 @@ public:
     const OSDMapRef osdmap) const;
 
   bool recoverable(const std::vector<int> &want) const;
-  bool choose_acting(pg_shard_t &auth_log_shard,
+  bool choose_acting(pg_shard_t &get_log_shard,
 		     bool restrict_to_up_acting,
-		     bool *history_les_bound,
-		     bool request_pg_temp_change_only = false);
+		     bool request_pg_temp_change_only = false,
+		     bool *history_les_bound = nullptr,
+		     bool *repeat_getlog = nullptr);
 
   bool search_for_missing(
     const pg_info_t &oinfo, const pg_missing_t &omissing,
@@ -1679,30 +2094,15 @@ public:
     pg_log_t&& olog, pg_shard_t from);
 
   void proc_primary_info(ObjectStore::Transaction &t, const pg_info_t &info);
+  void consider_adjusting_pwlc(eversion_t last_complete);
+  void consider_rollback_pwlc(eversion_t last_complete);
   void proc_master_log(ObjectStore::Transaction& t, pg_info_t &oinfo,
 		       pg_log_t&& olog, pg_missing_t&& omissing,
 		       pg_shard_t from);
-  void proc_replica_log(pg_info_t &oinfo, const pg_log_t &olog,
+  void proc_replica_log(pg_info_t &oinfo, pg_log_t &olog,
 			pg_missing_t&& omissing, pg_shard_t from);
 
-  void calc_min_last_complete_ondisk() {
-    eversion_t min = last_complete_ondisk;
-    ceph_assert(!acting_recovery_backfill.empty());
-    for (std::set<pg_shard_t>::iterator i = acting_recovery_backfill.begin();
-	 i != acting_recovery_backfill.end();
-	 ++i) {
-      if (*i == get_primary()) continue;
-      if (peer_last_complete_ondisk.count(*i) == 0)
-	return;   // we don't have complete info
-      eversion_t a = peer_last_complete_ondisk[*i];
-      if (a < min)
-	min = a;
-    }
-    if (min == min_last_complete_ondisk)
-      return;
-    min_last_complete_ondisk = min;
-    return;
-  }
+  void calc_min_last_complete_ondisk();
 
   void fulfill_info(
     pg_shard_t from, const pg_query_t &query,
@@ -1715,8 +2115,9 @@ public:
 
   void update_blocked_by();
   void update_calc_stats();
+  void increment_stats_invalidations_counter(int stats_invalidation_counter, bool invalidation_state);
 
-  void add_log_entry(const pg_log_entry_t& e, bool applied);
+  void add_log_entry(const pg_log_entry_t& e, ObjectStore::Transaction &t, bool applied);
 
   void calc_trim_to();
   void calc_trim_to_aggressive();
@@ -1728,6 +2129,7 @@ public:
     spg_t spgid,
     const PGPool &pool,
     OSDMapRef curmap,
+    pg_feature_vec_t supported_pg_acting_features,
     DoutPrefixProvider *dpp,
     PeeringListener *pl);
 
@@ -1735,6 +2137,8 @@ public:
   void handle_event(const boost::statechart::event_base &evt,
 		    PeeringCtx *rctx) {
     start_handle(rctx);
+    machine.last_event_desc = ceph_demangle(typeid(evt).name());
+    machine.last_exited_state = get_current_state();
     machine.process_event(evt);
     end_handle();
   }
@@ -1743,6 +2147,8 @@ public:
   void handle_event(PGPeeringEventRef evt,
 		    PeeringCtx *rctx) {
     start_handle(rctx);
+    machine.last_event_desc = evt->get_desc();
+    machine.last_exited_state = get_current_state();
     machine.process_event(evt->get_event());
     end_handle();
   }
@@ -1877,18 +2283,7 @@ public:
     const mempool::osd_pglog::list<pg_log_entry_t> &entries,
     ObjectStore::Transaction &t,
     std::optional<eversion_t> trim_to,
-    std::optional<eversion_t> roll_forward_to);
-
-  void append_log_with_trim_to_updated(
-    std::vector<pg_log_entry_t>&& log_entries,
-    eversion_t roll_forward_to,
-    ObjectStore::Transaction &t,
-    bool transaction_applied,
-    bool async) {
-    update_trim_to();
-    append_log(std::move(log_entries), pg_trim_to, roll_forward_to,
-	min_last_complete_ondisk, t, transaction_applied, async);
-  }
+    std::optional<eversion_t> pg_committed_to);
 
   /**
    * Updates local log to reflect new write from primary.
@@ -1897,16 +2292,25 @@ public:
     std::vector<pg_log_entry_t>&& logv,
     eversion_t trim_to,
     eversion_t roll_forward_to,
-    eversion_t min_last_complete_ondisk,
+    eversion_t pg_committed_to,
     ObjectStore::Transaction &t,
     bool transaction_applied,
     bool async);
 
   /**
+   * update_pct
+   *
+   * Updates pg_committed_to.  Generally invoked on replica on
+   * receipt of MODPGPCT from primary.
+   */
+  void update_pct(eversion_t pct) {
+    pg_committed_to = pct;
+  }
+
+  /**
    * retrieve the min last_backfill among backfill targets
    */
   hobject_t earliest_backfill() const;
-
 
   /**
    * Updates local log/missing to reflect new oob log update from primary
@@ -1915,11 +2319,11 @@ public:
     const mempool::osd_pglog::list<pg_log_entry_t> &entries,
     ObjectStore::Transaction &t,
     std::optional<eversion_t> trim_to,
-    std::optional<eversion_t> roll_forward_to);
+    std::optional<eversion_t> pg_committed_to);
 
   /// Update missing set to reflect e (TODOSAM: not sure why this is needed)
   void add_local_next_event(const pg_log_entry_t& e) {
-    pg_log.missing_add_next_entry(e);
+    pg_log.missing_add_next_entry(e, pool.info, pg_whoami.shard);
   }
 
   /// Update log trim boundary
@@ -2020,15 +2424,11 @@ public:
   /// Update lcod for fromosd
   void update_peer_last_complete_ondisk(
     pg_shard_t fromosd,
-    eversion_t lcod) {
-    peer_last_complete_ondisk[fromosd] = lcod;
-  }
+    eversion_t lcod);
 
   /// Update lcod
   void update_last_complete_ondisk(
-    eversion_t lcod) {
-    last_complete_ondisk = lcod;
-  }
+    eversion_t lcod);
 
   /// Update state to reflect recovery up to version
   void recovery_committed_to(eversion_t version);
@@ -2192,7 +2592,7 @@ public:
   }
   static bool has_shard(bool ec, const std::vector<int>& v, pg_shard_t osd) {
     if (ec) {
-      return v.size() > (unsigned)osd.shard && v[osd.shard] == osd.osd;
+      return v.size() > (unsigned)osd.shard && v[static_cast<int>(osd.shard)] == osd.osd;
     } else {
       return std::find(v.begin(), v.end(), osd.osd) != v.end();
     }
@@ -2240,6 +2640,10 @@ public:
   const std::set<pg_shard_t> &get_backfill_targets() const {
     return backfill_targets;
   }
+  const shard_id_set &get_backfill_target_shard_id_set() const
+  {
+    return backfill_target_shard_id_set;
+  }
   bool is_async_recovery_target(pg_shard_t peer) const {
     return async_recovery_targets.count(peer);
   }
@@ -2249,6 +2653,9 @@ public:
   const std::set<pg_shard_t> &get_acting_recovery_backfill() const {
     return acting_recovery_backfill;
   }
+  const shard_id_set &get_acting_recovery_backfill_shard_id_set() const {
+    return acting_recovery_backfill_shard_id_set;
+  }
 
   const PGLog &get_pg_log() const {
     return pg_log;
@@ -2257,6 +2664,55 @@ public:
   bool state_test(uint64_t m) const { return (state & m) != 0; }
   void state_set(uint64_t m) { state |= m; }
   void state_clear(uint64_t m) { state &= ~m; }
+
+  /**
+   * Arm the active-rebuild latch (rs_pg_rebuild_duration) unless a span
+   * is already in progress: latches info.history.last_rebuild_active_
+   * start to now. Called from Recovering::Recovering()/Backfilling::
+   * Backfilling() on every entry.
+   */
+  void arm_rebuild_span();
+
+  /**
+   * Fold the elapsed time of a currently-armed active-rebuild span (if
+   * any) into info.history.rebuild_active_accum and disarm it, WITHOUT
+   * recording -- called when the rebuild is paused (defer/toofull/
+   * unfound) rather than finished, so the pause itself doesn't end the
+   * episode. A later retry re-arms a fresh span via arm_rebuild_span(),
+   * which also accrues into the same rebuild_active_accum once it, too,
+   * is paused or closed. See info.history.last_rebuild_active_start's
+   * comment in osd_types.h for how the onset itself is tracked and
+   * merged across peers.
+   */
+  void pause_rebuild_span();
+
+  /**
+   * Close the active-rebuild latch: fold any still-armed span into
+   * info.history.rebuild_active_accum (via pause_rebuild_span()), then
+   * record the whole accumulated total as one rs_pg_rebuild_duration/
+   * rs_pg_rebuild_duration_min sample and reset it. No-op if no active
+   * rebuild time was ever accrued. Called from NotBackfilling/
+   * NotRecovering (pause only, via pause_rebuild_span() -- see above)
+   * and Recovered (the true close).
+   */
+  void close_rebuild_span();
+
+  /**
+   * Set when a rebuild-stats transition changes info.history (vulnerability
+   * window open/close in prepare_stats_for_publish(), or the rebuild span's
+   * arm/pause/close); cleared once info.history is sent to every peer
+   * (share_pg_info(), or activate() as part of peering). Left unshared
+   * across a primary handover, a peer can lose the true onset or
+   * double-record an already-closed episode.
+   *
+   * The Recovering/Backfilling/NotRecovering/NotBackfilling/Recovered
+   * constructors share this synchronously: they only run as Active
+   * substates, where acting_recovery_backfill is populated and
+   * share_pg_info() is safe. prepare_stats_for_publish() also runs from
+   * pre-Active contexts (e.g. GetInfo), so it only sets the flag. Either
+   * way, Active::react(AdvMap) retries share_pg_info() while this stays set.
+   */
+  bool rebuild_stats_unshared = false;
 
   bool is_complete() const { return info.last_complete == info.last_update; }
   bool should_send_notify() const { return send_notify; }
@@ -2286,6 +2742,10 @@ public:
   bool is_recovering() const { return state_test(PG_STATE_RECOVERING); }
   bool is_premerge() const { return state_test(PG_STATE_PREMERGE); }
   bool is_repair() const { return state_test(PG_STATE_REPAIR); }
+  bool is_migrating() const { return state_test(PG_STATE_MIGRATING); }
+  bool is_migration_unfound() const {
+    return state_test(PG_STATE_MIGRATION_UNFOUND);
+  }
   bool is_empty() const { return info.last_update == eversion_t(0,0); }
 
   bool get_need_up_thru() const {
@@ -2322,13 +2782,15 @@ public:
     if (peer == pg_whoami) {
       return pg_log.get_missing();
     } else {
-      assert(peer_missing.count(peer));
-      return peer_missing.find(peer)->second;
+      auto it = peer_missing.find(peer);
+      ceph_assert(it != peer_missing.end());
+      return it->second;
     }
   }
   const pg_info_t&get_peer_info(pg_shard_t peer) const {
-    assert(peer_info.count(peer));
-    return peer_info.find(peer)->second;
+    auto it = peer_info.find(peer);
+    ceph_assert(it != peer_info.end());
+    return it->second;
   }
   bool has_peer_info(pg_shard_t peer) const {
     return peer_info.count(peer);
@@ -2336,15 +2798,9 @@ public:
 
   bool needs_recovery() const;
   bool needs_backfill() const;
+  bool needs_pool_migration() const;
 
-  /**
-   * Returns whether a particular object can be safely read on this replica
-   */
-  bool can_serve_replica_read(const hobject_t &hoid) {
-    ceph_assert(!is_primary());
-    return !pg_log.get_log().has_write_since(
-      hoid, get_min_last_complete_ondisk());
-  }
+  bool can_serve_read(const hobject_t &hoid);
 
   /**
    * Returns whether the current acting set is able to go active
@@ -2352,8 +2808,7 @@ public:
    * applicable stretch cluster constraints.
    */
   bool acting_set_writeable() {
-    return (actingset.size() >= pool.info.min_size) &&
-      (pool.info.stretch_set_can_peer(acting, *get_osdmap(), NULL));
+    return get_osdmap()->acting_set_writeable(pool.info, acting);
   }
 
   /**
@@ -2390,6 +2845,10 @@ public:
   unsigned int get_num_missing() const {
     return pg_log.get_missing().num_missing();
   }
+  bool is_missing_any_head_or_clone_of(const hobject_t &hoid) {
+    const auto& missing = pg_log.get_missing();
+    return missing.is_missing_any_head_or_clone_of(hoid);
+  }
 
   const MissingLoc &get_missing_loc() const {
     return missing_loc;
@@ -2397,10 +2856,6 @@ public:
 
   const MissingLoc::missing_by_count_t &get_missing_by_count() const {
     return missing_loc.get_missing_by_count();
-  }
-
-  eversion_t get_min_last_complete_ondisk() const {
-    return min_last_complete_ondisk;
   }
 
   eversion_t get_pg_trim_to() const {
@@ -2411,12 +2866,22 @@ public:
     return last_update_applied;
   }
 
-  eversion_t get_last_update_ondisk() const {
-    return last_update_ondisk;
+  eversion_t get_pg_committed_to() const {
+    return pg_committed_to;
   }
 
   bool debug_has_dirty_state() const {
     return dirty_info || dirty_big_info;
+  }
+
+  /// true while a peering-event dispatch (do_peering_event()/advance_map()/
+  /// activate_map()) is in progress and will flush dirty state itself
+  bool is_dispatching_peering_event() const {
+    return dispatching_peering_event;
+  }
+
+  void set_dispatching_peering_event(bool b) {
+    dispatching_peering_event = b;
   }
 
   std::string get_pg_state_string() const {
@@ -2454,6 +2919,8 @@ public:
   /// Get feature vector common to up/acting set
   uint64_t get_min_upacting_features() const { return upacting_features; }
 
+  /// Get pg features common to acting set
+  pg_feature_vec_t get_pg_acting_features() const { return pg_acting_features; }
 
   // Flush control interface
 private:

@@ -1,12 +1,14 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #ifndef __CEPH_LOG_LOG_H
 #define __CEPH_LOG_LOG_H
 
 #include <boost/circular_buffer.hpp>
 
+#include <atomic>
 #include <condition_variable>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -14,6 +16,7 @@
 #include <string_view>
 
 #include "common/Thread.h"
+#include "common/ceph_time.h"
 #include "common/likely.h"
 
 #include "log/Entry.h"
@@ -33,6 +36,7 @@ class Log : private Thread
 {
 public:
   using Thread::is_started;
+  using prefix_hook_t = const char* (*)();
 
   Log(const SubsystemMap *s);
   ~Log() override;
@@ -79,6 +83,14 @@ public:
   void inject_segv();
   void reset_segv();
 
+  /**
+   * Set a hook to get the log prefix (replaces thread ID in log output).
+   *
+   * @note Designed for unit test harnesses. May be set or cleared while the
+   *       log thread is running.
+   */
+  static void set_prefix_hook(prefix_hook_t hook);
+
 protected:
   using EntryVector = std::vector<ConcreteEntry>;
 
@@ -86,9 +98,14 @@ protected:
 
 private:
   using EntryRing = boost::circular_buffer<ConcreteEntry>;
+  using mono_clock = ceph::coarse_mono_clock;
+  using mono_time = ceph::coarse_mono_time;
+
+  using RecentThreadNames = std::map<pthread_t, std::pair<mono_time, boost::circular_buffer<std::string> > >;
 
   static const std::size_t DEFAULT_MAX_NEW = 100;
   static const std::size_t DEFAULT_MAX_RECENT = 10000;
+  static constexpr std::size_t DEFAULT_MAX_THREAD_NAMES = 4;
 
   Log **m_indirect_this;
 
@@ -99,9 +116,14 @@ private:
   std::condition_variable m_cond_loggers;
   std::condition_variable m_cond_flusher;
 
-  pthread_t m_queue_mutex_holder;
-  pthread_t m_flush_mutex_holder;
+  // read lock-free by is_inside_log_lock() from the fatal signal handler;
+  // relaxed, they are only compared against pthread_self()
+  static_assert(std::atomic<pthread_t>::is_always_lock_free,
+                "is_inside_log_lock() reads these from a signal handler");
+  std::atomic<pthread_t> m_queue_mutex_holder;
+  std::atomic<pthread_t> m_flush_mutex_holder;
 
+  RecentThreadNames m_recent_thread_names; // protected by m_flush_mutex
   EntryVector m_new;    ///< new entries
   EntryRing m_recent; ///< recent (less new) entries we've already written at low detail
   EntryVector m_flush; ///< entries to be flushed (here to optimize heap allocations)
@@ -121,7 +143,7 @@ private:
   int m_journald_log = -3, m_journald_crash = -3;
 
   std::string m_log_stderr_prefix;
-  bool do_stderr_poll = false;
+  bool stderr_is_fifo = false;
 
   std::shared_ptr<Graylog> m_graylog;
   std::unique_ptr<JournaldLogger> m_journald;

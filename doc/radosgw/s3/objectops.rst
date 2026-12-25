@@ -62,6 +62,10 @@ Request Headers
 +--------------------------------------+-------------------------------------------------+------------------------+------------+
 | **x-amz-copy-if-none-match**         |  Copies only if object ETag doesn't match.      |   Entity Tag           | No         |
 +--------------------------------------+-------------------------------------------------+------------------------+------------+
+| **If-Match**                         |  Copies only if the destination ETag matches.   |   Entity Tag           | No         |
++--------------------------------------+-------------------------------------------------+------------------------+------------+
+| **If-None-Match**                    |  Copies only if destination ETag doesn't match. |   ``*`` or Entity Tag  | No         |
++--------------------------------------+-------------------------------------------------+------------------------+------------+
 
 Response Entities
 ~~~~~~~~~~~~~~~~~
@@ -73,7 +77,7 @@ Response Entities
 +------------------------+-------------+-----------------------------------------------+
 | **LastModified**       | Date        |  The last modified date of the source object. |
 +------------------------+-------------+-----------------------------------------------+
-| **Etag**               | String      |  The ETag of the new object.                  |
+| **ETag**               | String      |  The ETag of the new object.                  |
 +------------------------+-------------+-----------------------------------------------+
 
 Remove Object
@@ -88,6 +92,14 @@ Syntax
 
     DELETE /{bucket}/{object} HTTP/1.1
 
+Request Headers
+~~~~~~~~~~~~~~~
+
++--------------------------------------+-------------------------------------------------+------------------------+------------+
+| Name                                 | Description                                     | Valid Values           | Required   |
++======================================+=================================================+========================+============+
+| **x-amz-delete-if-unmodified-since** | Deletes only if unmodified since the timestamp  | a datetime string      | No         |
++--------------------------------------+-------------------------------------------------+------------------------+------------+
 
 
 Get Object
@@ -115,7 +127,7 @@ Request Headers
 +---------------------------+------------------------------------------------+--------------------------------+------------+
 | **if-match**              | Gets only if object ETag matches ETag.         | Entity Tag                     | No         |
 +---------------------------+------------------------------------------------+--------------------------------+------------+
-| **if-none-match**         | Gets only if object ETag matches ETag.         | Entity Tag                     | No         |
+| **if-none-match**         | Gets only if object ETag doesn't match.        | Entity Tag                     | No         |
 +---------------------------+------------------------------------------------+--------------------------------+------------+
 
 Response Headers
@@ -155,7 +167,7 @@ Request Headers
 +---------------------------+------------------------------------------------+--------------------------------+------------+
 | **if-match**              | Gets only if object ETag matches ETag.         | Entity Tag                     | No         |
 +---------------------------+------------------------------------------------+--------------------------------+------------+
-| **if-none-match**         | Gets only if object ETag matches ETag.         | Entity Tag                     | No         |
+| **if-none-match**         | Gets only if object ETag doesn't match         | Entity Tag                     | No         |
 +---------------------------+------------------------------------------------+--------------------------------+------------+
 
 Get Object ACL
@@ -226,6 +238,7 @@ Request Entities
 | ``Permission``            | String      | The permission given to the ``Grantee`` object.                                              |
 +---------------------------+-------------+----------------------------------------------------------------------------------------------+
 
+.. note:: For accounts users, the ``Owner`` and ``ID`` in ``AccessControlPolicy`` may be set to either the legacy user ID or the new account ID. Both are accepted for backward compatibility.
 
 
 Initiate Multi-part Upload
@@ -411,6 +424,8 @@ It is used to upload files in appending mode. The type of the objects created by
 operation is Appendable Object, and the type of the objects uploaded with the Put Object operation is Normal Object.
 **Append Object can't be used if bucket versioning is enabled or suspended.**
 **Synced object will become normal in multisite, but you can still append to the original object.**
+**Copied object will become normal too, but you can still append to the source object.**
+**Rewriting an object, transitioning it within RADOS or restoring it from a cloud tier makes it normal.**
 **Compression and encryption features are disabled for Appendable objects.**
 
 Syntax

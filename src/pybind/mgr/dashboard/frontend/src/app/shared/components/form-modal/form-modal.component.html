@@ -1,69 +1,155 @@
-<cd-modal [modalRef]="activeModal">
-  <ng-container *ngIf="titleText"
-                class="modal-title">
-    {{ titleText }}
-  </ng-container>
-  <ng-container class="modal-content">
-    <form [formGroup]="formGroup"
-          #formDir="ngForm"
-          novalidate>
-      <div class="modal-body">
-        <p *ngIf="message">{{ message }}</p>
-        <ng-container *ngFor="let field of fields">
-          <div class="form-group row cd-{{field.name}}-form-group">
-            <label *ngIf="field.label"
-                   class="cd-col-form-label"
-                   [ngClass]="{'required': field?.required === true}"
-                   [for]="field.name">
+<cds-modal
+  size="md"
+  [open]="open"
+  (overlaySelected)="closeModal()"
+  [hasScrollingContent]="true"
+>
+  <cds-modal-header (closeSelect)="closeModal()">
+    @if (titleText) {
+      <h3 cdsModalHeaderHeading>
+        {{ titleText }}
+      </h3>
+    }
+  </cds-modal-header>
+  <div
+    cdsModalContent
+    data-testid="modal-content"
+  >
+    <form
+      [formGroup]="formGroup"
+      #formDir="ngForm"
+      novalidate
+    >
+      @if (message) {
+        <p id="description">
+          {{ message }}
+        </p>
+      }
+      @for (field of fields; track field) {
+        <div class="form-item">
+          @if (field.type === 'text') {
+            <cds-text-label
+              [labelInputID]="field.name"
+              [invalid]="getError(field)"
+              [invalidText]="getError(field)"
+              [cdRequiredField]="field?.required === true ? field.label : ''"
+              i18n
+            >
               {{ field.label }}
-            </label>
-            <div [ngClass]="{'cd-col-form-input': field.label, 'col-sm-12': !field.label}">
-              <input *ngIf="['text', 'number'].includes(field.type)"
-                     [type]="field.type"
-                     class="form-control"
-                     [id]="field.name"
-                     [name]="field.name"
-                     [formControlName]="field.name">
-              <input *ngIf="field.type === 'binary'"
-                     type="text"
-                     class="form-control"
-                     [id]="field.name"
-                     [name]="field.name"
-                     [formControlName]="field.name"
-                     cdDimlessBinary>
-              <select *ngIf="field.type === 'select'"
-                      class="form-select"
-                      [id]="field.name"
-                      [formControlName]="field.name">
-                <option *ngIf="field?.typeConfig?.placeholder"
-                        [ngValue]="null">
+              <input
+                cdsText
+                type="text"
+                [id]="field.name"
+                [name]="field.name"
+                [formControlName]="field.name"
+                [invalid]="getError(field)"
+                autofocus
+              />
+            </cds-text-label>
+          }
+          @if (field.type === 'number') {
+            <cds-number
+              [invalid]="getError(field)"
+              [invalidText]="getError(field)"
+              [label]="field.label"
+              [cdRequiredField]="field?.required === true ? field.label : ''"
+              [formControlName]="field.name"
+              [id]="field.name"
+              i18n
+            ></cds-number>
+          }
+          @if (field.type === 'binary') {
+            <cds-text-label
+              [labelInputID]="field.name"
+              [invalid]="getError(field)"
+              [invalidText]="getError(field)"
+              [cdRequiredField]="field?.required === true ? field.label : ''"
+              i18n
+            >
+              {{ field.label }}
+              <input
+                type="text"
+                [id]="field.name"
+                [name]="field.name"
+                [formControlName]="field.name"
+                cdsText
+                cdDimlessBinary
+              />
+            </cds-text-label>
+          }
+          @if (field.type === 'select') {
+            <cds-select
+              [label]="field.label"
+              [for]="field.name"
+              [id]="field.name"
+              [formControlName]="field.name"
+              [options]="field?.typeConfig?.options"
+              [placeholder]="field?.typeConfig?.placeholder"
+              [invalid]="getError(field)"
+              [invalidText]="getError(field)"
+              [cdRequiredField]="field?.required === true ? field.label : ''"
+              i18n
+            >
+              @if (field?.typeConfig?.placeholder) {
+                <option [ngValue]="null">
                   {{ field?.typeConfig?.placeholder }}
                 </option>
-                <option *ngFor="let option of field?.typeConfig?.options"
-                        [value]="option.value">
+              }
+              @for (option of field?.typeConfig?.options; track option) {
+                <option [value]="option.value">
                   {{ option.text }}
                 </option>
-              </select>
-              <cd-select-badges *ngIf="field.type === 'select-badges'"
-                                [id]="field.name"
-                                [data]="field.value"
-                                [customBadges]="field?.typeConfig?.customBadges"
-                                [options]="field?.typeConfig?.options"
-                                [messages]="field?.typeConfig?.messages">
-              </cd-select-badges>
-              <span *ngIf="formGroup.showError(field.name, formDir)"
-                    class="invalid-feedback">
-                {{ getError(field) }}
-              </span>
-            </div>
-          </div>
-        </ng-container>
-      </div>
-      <div class="modal-footer">
-        <cd-form-button-panel (submitActionEvent)="onSubmitForm(formGroup.value)"
-                              [form]="formGroup"
-                              [submitText]="submitButtonText"></cd-form-button-panel>
-      </div>
+              }
+            </cds-select>
+          }
+          @if (field.type === 'checkbox') {
+            <cds-checkbox
+              [id]="field.name"
+              [formControlName]="field.name"
+              >{{ field.label }}</cds-checkbox
+            >
+            @if (field?.typeConfig?.helperText) {
+              <div class="cds--form__helper-text">{{ field.typeConfig.helperText }}</div>
+            }
+            @if (field?.typeConfig?.checkedWarning && formGroup.get(field.name).value) {
+              <cd-alert-panel
+                type="danger"
+                spacingClass="cds-mt-3"
+                [alertTitle]="field.typeConfig.checkedWarningTitle"
+                >{{ field.typeConfig.checkedWarning }}</cd-alert-panel
+              >
+            }
+          }
+          @if (field.type === 'select-badges') {
+            <cds-combo-box
+              cdComboBoxSearchReset
+              type="multi"
+              selectionFeedback="top-after-reopen"
+              [label]="field.label"
+              [for]="field.name"
+              [formControlName]="field.name"
+              itemValueKey="content"
+              [id]="field.name"
+              [invalid]="getError(field)"
+              [invalidText]="getError(field)"
+              [appendInline]="false"
+              cdDynamicInputCombobox
+              (updatedItems)="onLabelsUpdated(field, $event)"
+              [items]="field?.typeConfig?.options"
+              [cdRequiredField]="field?.required === true ? field.label : ''"
+              i18n
+            >
+              <cds-dropdown-list></cds-dropdown-list>
+            </cds-combo-box>
+          }
+        </div>
+      }
     </form>
-  </ng-container>
-</cd-modal>
+  </div>
+  <cd-form-button-panel
+    (submitActionEvent)="onSubmitForm(formGroup.value)"
+    [form]="formGroup"
+    [submitText]="submitButtonText"
+    [modalForm]="true"
+  ></cd-form-button-panel>
+</cds-modal>

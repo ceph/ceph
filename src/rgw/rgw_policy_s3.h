@@ -1,8 +1,7 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
-#ifndef CEPH_RGW_POLICY_H
-#define CEPH_RGW_POLICY_H
+#pragma once
 
 #include <limits.h>
 
@@ -54,6 +53,6 @@ public:
   }
 
   int check(RGWPolicyEnv *env, std::string& err_msg);
+  int from_json(std::string_view bl, std::string& err_msg);
   int from_json(bufferlist& bl, std::string& err_msg);
 };
-#endif

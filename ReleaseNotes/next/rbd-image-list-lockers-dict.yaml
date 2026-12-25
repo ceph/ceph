@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rbd:
+      notes:
+        - |
+          The Python `Image.list_lockers()` method now returns a dictionary
+          containing `tag`, `exclusive`, and `lockers` fields even when no clients
+          hold the lock, instead of an empty list. Callers should check the
+          `lockers` field rather than the truth value of the returned object
+          to determine whether any clients hold the lock.

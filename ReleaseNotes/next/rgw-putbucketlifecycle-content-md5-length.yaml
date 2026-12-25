@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `PutBucketLifecycle` now returns `400 InvalidDigest` when the
+          `Content-MD5` header decodes to a length other than 16 bytes.
+          Previously it accepted the correct MD5 followed by extra bytes. See
+          [issue 82403](https://tracker.ceph.com/issues/82403).

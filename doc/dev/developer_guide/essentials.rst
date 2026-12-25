@@ -1,35 +1,24 @@
 Essentials (tl;dr)
 ==================
 
-This chapter presents essential information that every Ceph developer needs
+This chapter presents essential information that every Ceph contributor needs
 to know.
 
 Leads
 -----
 
-The Ceph project was created by Sage Weil and is led by the Ceph Leadership
-Team (CLT). In addition, each major project component has its own lead. The
-following table shows all the leads and their nicks on `GitHub`_:
+The Ceph project was created by Sage Weil and is led by the Ceph Steering
+Committee (CSC) and Ceph Executive Council (CEC).
+
+Each major component of the Ceph project has its own lead. The
+`team list`_ on the Ceph community website shows all the leads and their nicks
+on `GitHub`_:
 
 .. _github: https://github.com/
+.. _team list: https://ceph.io/en/community/team
 
-========= ================ =============
-Scope     Lead             GitHub nick
-========= ================ =============
-Ceph      Sage Weil        liewegas
-RADOS     Neha Ojha        neha-ojha
-RGW       Yehuda Sadeh     yehudasa
-RGW       Matt Benjamin    mattbenjamin
-RBD       Ilya Dryomov     dis 
-CephFS    Venky Shankar    vshankar
-Dashboard Ernesto Puerta   epuertat
-MON       Joao Luis        jecluis
-Build/Ops Ken Dreyer       ktdreyer
-Docs      Zac Dover        zdover23
-========= ================ =============
-
-The Ceph-specific acronyms in the table are explained in
-:doc:`/architecture`.
+Ceph-specific acronyms in the table of leads are explained in
+:doc:`/architecture/index`.
 
 History
 -------
@@ -48,7 +37,7 @@ terms of the LGPL2.1 or LGPL3.0. For full details, see the file
 `COPYING`_ in the top-level directory of the source-code tree.
 
 .. _`COPYING`:
-  https://github.com/ceph/ceph/blob/master/COPYING
+  https://github.com/ceph/ceph/blob/main/COPYING
 
 Source code repositories
 ------------------------
@@ -76,10 +65,14 @@ which is powered by `Redmine`_.
 
 The tracker has a Ceph project with a number of subprojects loosely
 corresponding to the various architectural components (see
-:doc:`/architecture`).
+:doc:`/architecture/index`).
 
-Mere `registration`_ in the tracker automatically grants permissions
-sufficient to open new issues and comment on existing ones.
+Tracker `registration`_ automatically grants permissions
+sufficient to open new issues and comment on existing ones. Contributors
+can register for a native tracker account at the above URL. Note that
+approval of native tracker accounts will not be immediate. GitHub
+credentials may also be used to log into the tracker site; a button
+to do so is on the login page.
 
 .. _registration: http://tracker.ceph.com/account/register
 
@@ -89,10 +82,23 @@ click on `New issue`_.
 .. _`jump to the Ceph project`: http://tracker.ceph.com/projects/ceph
 .. _`New issue`: http://tracker.ceph.com/projects/ceph/issues/new
 
+.. _ceph-slack:
+
+Slack
+-----
+
+Ceph developers and users chat on the ``ceph-storage`` Slack workspace. Slack
+invite links expire, so the current invite link is kept in one place: see
+:ref:`Ceph Community Channels <get-involved>`.
+
 .. _mailing-list:
 
 Mailing lists
 -------------
+
+Ceph developers and users discuss the project on `Ceph-related mailing lists`_.
+
+.. _`Ceph-related mailing lists`: https://ceph.io/en/community/connect/
 
 Ceph Development Mailing List
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -101,11 +107,9 @@ its interoperability with other technology, and the operations of the
 project itself.
 
 The email discussion list for Ceph development is open to all. Subscribe by
-sending a message to ``dev-request@ceph.io`` with the following line in the
-body of the message::
+completing the `sign-up form on dev.ceph.io`_.
 
-    subscribe ceph-devel
-
+.. _`sign-up form on dev.ceph.io`: https://lists.ceph.io/postorius/lists/dev.ceph.io
 
 Ceph Client Patch Review Mailing List
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -114,19 +118,10 @@ for the Linux kernel Ceph client component. Note that this list used to
 be an all-encompassing list for developers. When searching the archives, 
 remember that this list contains the generic devel-ceph archives before mid-2018.
 
-Subscribe to the list covering the Linux kernel Ceph client component by sending
-a message to ``majordomo@vger.kernel.org`` with the following line in the body
-of the message::
+Subscribe to the list covering the Linux kernel Ceph client component by using
+the `sub link for ceph-devel in vger.kernel.org`_.
 
-    subscribe ceph-devel
-
-
-Other Ceph Mailing Lists
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-There are also `other Ceph-related mailing lists`_.
-
-.. _`other Ceph-related mailing lists`: https://ceph.com/irc/
+.. _`sub link for ceph-devel in vger.kernel.org`: https://subspace.kernel.org/vger.kernel.org.html
 
 .. _irc:
 
@@ -137,7 +132,7 @@ IRC
 In addition to mailing lists, the Ceph community also communicates in real time
 using `Internet Relay Chat`_.
 
-.. _`Internet Relay Chat`: http://www.irchelp.org/
+.. _`Internet Relay Chat`: https://www.irchelp.org/
 
 The Ceph community gathers in the #ceph channel of the Open and Free Technology
 Community (OFTC) IRC network.
@@ -200,8 +195,26 @@ Building from source
 
 See instructions at :doc:`/install/build-ceph`.
 
-Using ccache to speed up local builds
--------------------------------------
+Speeding up local builds
+------------------------
+
+Using a faster linker
+~~~~~~~~~~~~~~~~~~~~~
+
+With the default ``ld.bfd``, linking takes a large share of incremental build
+time. ``lld`` and ``mold`` link several times faster:
+
+.. prompt:: bash $
+
+  cmake -DCMAKE_LINKER_TYPE=LLD ..
+
+``CMAKE_LINKER_TYPE`` accepts ``BFD``, ``LLD`` and ``MOLD``. ``lld`` needs the
+least CPU and memory when many targets are relinked at once; ``mold`` is
+slightly faster for a single binary. ``librados`` always links with ``ld.bfd``,
+the only one of the three that handles its symbol versions.
+
+Using ccache
+~~~~~~~~~~~~
 `ccache`_ can make the process of rebuilding the ceph source tree faster. 
 
 Before you use `ccache`_ to speed up your rebuilds of the ceph source tree,
@@ -215,7 +228,7 @@ build errors when you attempt a local build, follow the procedure below to
 clean your source tree.
 
 Cleaning the Source Tree
-~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. prompt:: bash $
 
@@ -230,7 +243,7 @@ Cleaning the Source Tree
    git clean -fdx; git submodule foreach git clean -fdx
 
 Building Ceph with ccache
-~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``ccache`` is available as a package in most distros. To build ceph with
 ccache, run the following command.
@@ -240,7 +253,7 @@ ccache, run the following command.
   cmake -DWITH_CCACHE=ON ..
 
 Using ccache to Speed Up Build Times
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``ccache`` can be used for speeding up all builds of the system. For more
 details, refer to the `run modes`_ section of the ccache manual. The default
@@ -293,16 +306,13 @@ See :ref:`kubernetes-dev`
 Backporting
 -----------
 
-All bugfixes should be merged to the ``main`` branch before being
-backported. To flag a bugfix for backporting, make sure it has a
-`tracker issue`_ associated with it and set the ``Backport`` field to a
-comma-separated list of previous releases (e.g. "hammer,jewel") that you think
-need the backport.
-The rest (including the actual backporting) will be taken care of by the
-`Stable Releases and Backports`_ team.
+All bugfixes should be merged to the ``main`` branch before being backported.
+To flag a bugfix for backporting, make sure it has a `tracker issue`_
+associated with it and set the ``Backport`` field to a comma-separated list of
+previous releases (e.g. "hammer,jewel") that you think need the backport. You
+are responsible for the backporting of pull requests that you raise.
 
 .. _`tracker issue`: http://tracker.ceph.com/
-.. _`Stable Releases and Backports`: http://tracker.ceph.com/projects/ceph-releases/wiki
 
 Dependabot
 ----------
@@ -319,7 +329,7 @@ With some configuration, Dependabot can perform non-security updates (for
 example, it can upgrade to the latest minor version or patch version).
 
 Dependabot supports `several languages and package managers
-<https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/about-dependabot-version-updates#supported-repositories-and-ecosystems>`_.
+<https://docs.github.com/en/code-security/reference/supply-chain-security/supported-ecosystems-and-repositories>`_.
 As of July 2022, the Ceph project receives alerts only from pip (based on the
 `requirements.txt` files) and npm (`package*.json`). It is possible to extend
 these alerts to git submodules, Golang, and Java. As of July 2022, there is no

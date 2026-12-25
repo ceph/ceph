@@ -1,3 +1,8 @@
+overrides:
+  ceph:
+    conf:
+      osd:
+        debug objclass: 20
 tasks:
 - workunit:
     clients:
@@ -10,7 +15,12 @@ tasks:
         - cls/test_cls_rgw_stats.sh
         - cls/test_cls_cmpomap.sh
         - cls/test_cls_2pc_queue.sh
+        - cls/test_cls_user.sh
+        - cls/test_neocls_sem_set.sh
+        - cls/test_cls_timeindex.sh
         - rgw/test_rgw_gc_log.sh
         - rgw/test_rgw_obj.sh
-        - rgw/test_rgw_throttle.sh
+        - rgw/test_rgw_datalog.sh
         - rgw/test_librgw_file.sh
+        - rgw/test_awssdkv4_sig.sh
+        - rgw/test_gosdk2.sh

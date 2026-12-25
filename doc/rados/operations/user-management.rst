@@ -1,13 +1,662 @@
 .. _user-management:
 
-=================
- User Management
-=================
+============================================
+ Managing Users, Capabilities, and Keyrings
+============================================
 
-This document describes :term:`Ceph Client` users, and their authentication and
-authorization with the :term:`Ceph Storage Cluster`. Users are either
-individuals or system actors such as applications, which use Ceph clients to
-interact with the Ceph Storage Cluster daemons.
+.. meta::
+   :description: Create, list, change, rotate, and delete CephX users, set their capabilities, manage keyrings with ceph-authtool, and look up capability syntax and profiles.
+   :ceph-page-type: procedure
+
+These tasks create :term:`CephX` users for :term:`Ceph Client` software, give
+them capabilities, and manage their keys and keyrings with ``ceph auth`` and
+``ceph-authtool``, so that clients can authenticate with the
+:term:`Ceph Storage Cluster` and access its pools. They are for
+administrators of a Ceph cluster. For capability syntax and profiles, see
+`Authorization (Capabilities)`_.
+
+Prerequisites
+=============
+
+- A running cluster with CephX authentication and authorization enabled, as
+  they are by default. See :ref:`rados-cephx-config-ref`.
+- A host with the ``ceph-common`` package, which supplies the ``ceph`` and
+  ``ceph-authtool`` commands, and with copies of ``/etc/ceph/ceph.conf`` and
+  of a :term:`keyring <Keyring>`. See :ref:`cephadm-client-setup`.
+- A user whose :term:`Monitor <Ceph Monitor>` capabilities allow the ``auth``
+  commands, as the capabilities of ``client.admin`` do: ``r`` and ``x`` to
+  read users and keys, and ``rwx`` to add, change, or delete them.
+- The commands on this page run as ``client.admin``, with the keyring
+  ``/etc/ceph/ceph.client.admin.keyring``, unless you name another user. See
+  `Command Line Usage`_.
+- Commands that read or write ``/etc/ceph`` might need ``sudo``, to run as
+  ``root``.
+
+Managing Users
+==============
+
+Each user is named ``{TYPE}.{ID}``, where ``{TYPE}`` is ``client``, ``osd``,
+``mon``, ``mds``, or ``mgr``, and ``{ID}`` is the user name or the ID of the
+daemon. To save the output of a ``ceph auth`` command to a file, such as the
+listing from ``ceph auth ls``, a keyring, or a key, add ``-o {filename}`` to
+the command.
+
+When you create or delete users, you might need to distribute keys to clients
+so that they can be added to keyrings. See `Keyring Management`_.
+
+Listing Users
+-------------
+
+To list the users in your cluster, run the following command:
+
+.. prompt:: bash $
+
+    ceph auth ls
+
+Ceph lists all users in your cluster. For example, in a two-node cluster, the
+output of ``ceph auth ls`` resembles the following (other entries omitted):
+
+.. code-block:: none
+
+    osd.0
+        key: AQCvCbtToC6MDhAATtuT70Sl+DymPCfDSsyV4w==
+        caps: [mgr] allow profile osd
+        caps: [mon] allow profile osd
+        caps: [osd] allow *
+    osd.1
+        key: AQC4CbtTCFJBChAAVq5spj0ff4eHZICxIOVZeA==
+        caps: [mgr] allow profile osd
+        caps: [mon] allow profile osd
+        caps: [osd] allow *
+    client.admin
+        key: AQBHCbtT6APDHhAA5W00cBchwkQjh3dkKsyPjw==
+        caps: [mds] allow *
+        caps: [mgr] allow *
+        caps: [mon] allow *
+        caps: [osd] allow *
+    client.bootstrap-mds
+        key: AQBICbtTOK9uGBAAdbe5zcIGHZL3T/u2g6EBww==
+        caps: [mon] allow profile bootstrap-mds
+    client.bootstrap-osd
+        key: AQBHCbtT4GxqORAADE5u7RkpCN/oo4e5W0uBtw==
+        caps: [mon] allow profile bootstrap-osd
+
+Each entry has a ``key:`` line and one or more ``caps:`` lines.
+
+Getting a User
+--------------
+
+To retrieve a specific user, key, and capabilities, run a command of the
+following form:
+
+.. prompt:: bash $
+
+   ceph auth get {TYPE.ID}
+
+For example:
+
+.. prompt:: bash $
+
+   ceph auth get client.admin
+
+The command prints the keyring of the user: a ``[client.admin]`` line, a
+``key =`` line, and one line for each daemon type, in the form
+``caps mon = "allow *"``. During a pending key rotation (see `Key rotation`_),
+it also prints a ``pending key =`` line.
+
+You can also run the following command:
+
+.. prompt:: bash $
+
+   ceph auth export {TYPE.ID}
+
+The ``auth export`` command is identical to ``auth get``.
+
+.. _add-a-user:
+.. _rados_ops_adding_a_user:
+
+Adding a User
+-------------
+
+Adding a user creates a user name (that is, ``TYPE.ID``), a secret key, and
+any capabilities specified in the command that creates the user.
+
+A user's key allows the user to authenticate with the Ceph Storage Cluster.
+The user's capabilities authorize the user to read, write, or execute on Ceph
+Monitors (``mon``), :term:`Ceph OSDs <Ceph OSD>` (``osd``),
+:term:`Ceph Managers <Ceph Manager>` (``mgr``), or
+:term:`Ceph Metadata Servers <Ceph Metadata Server>` (``mds``).
+
+There are a few ways to add a user:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 43 35
+
+   * - Command
+     - What it does
+     - If the user already exists
+   * - ``ceph auth add``
+     - The canonical way to add a user. It creates the user, generates a key,
+       and adds the capabilities given. It reports
+       ``added key for {TYPE.ID}``.
+     - Does nothing if the capabilities given, and the key of a keyring given
+       with ``-i``, match those of the user. Otherwise it fails. See
+       `Troubleshooting`_.
+   * - ``ceph auth get-or-create``
+     - Often the most convenient way to create a user. It returns the user
+       name (in brackets) and the key, in keyring format.
+     - Returns the user name and the key in keyring format, provided that each
+       capability given in the command matches the user's existing capability
+       for that daemon type. Otherwise it fails (see `Troubleshooting`_). To
+       change capabilities, use ``ceph auth caps``.
+   * - ``ceph auth get-or-create-key``
+     - Creates the user and returns its key and nothing else. This is useful
+       for clients that need only the key (for example, libvirt).
+     - Returns the key, provided that each capability given in the command
+       matches the user's existing capability for that daemon type.
+
+You can create a client user with no capabilities. A user with no
+capabilities is useless beyond mere authentication, because the client cannot
+retrieve the cluster map from the Monitor. However, you might create a user
+with no capabilities and add capabilities later with the ``ceph auth caps``
+command.
+
+A typical user has at least read capabilities on the Ceph Monitors and read
+and write capabilities on Ceph OSDs. A user's OSD permissions are often
+restricted so that the user can access only one particular pool.
+
+.. important:: Any user that has capabilities on OSDs will have access to ALL
+   pools in the cluster unless that user's access has been restricted to a
+   proper subset of the pools in the cluster.
+
+Each of the following commands creates a client that has read access to the
+Monitors and read and write access to the pool ``pool1701``:
+
+- To add ``client.user1701`` with ``ceph auth add``:
+
+  .. prompt:: bash $
+
+     ceph auth add client.user1701 mon 'allow r' osd 'allow rw pool=pool1701'
+
+  The command reports ``added key for client.user1701``.
+
+- To add ``client.user1702`` and print its keyring:
+
+  .. prompt:: bash $
+
+     ceph auth get-or-create client.user1702 mon 'allow r' osd 'allow rw pool=pool1701'
+
+  The command prints the keyring of ``client.user1702``: a
+  ``[client.user1702]`` line and a ``key =`` line.
+
+- To add ``client.user1703`` and save its keyring to ``user1703.keyring``:
+
+  .. prompt:: bash $
+
+     ceph auth get-or-create client.user1703 mon 'allow r' osd 'allow rw pool=pool1701' -o user1703.keyring
+
+  The command prints nothing and writes the file.
+
+- To add ``client.user1704`` and save only its key to ``user1704.key``:
+
+  .. prompt:: bash $
+
+     ceph auth get-or-create-key client.user1704 mon 'allow r' osd 'allow rw pool=pool1701' -o user1704.key
+
+  The command prints nothing and writes the file.
+
+.. _modify-user-capabilities:
+
+Modifying User Capabilities
+---------------------------
+
+The ``ceph auth caps`` command allows you to specify a user and change that
+user's capabilities. To view the current capabilities, run
+``ceph auth get {TYPE.ID}``.
+
+.. important:: ``ceph auth caps`` replaces all of a user's capabilities. If you
+   run ``ceph auth caps client.admin mgr 'allow *'``, ``client.admin`` keeps
+   only its ``mgr`` capability. To repair this, authenticate with the
+   Monitor's own key. On the cephadm host that runs ``mon.<id>``, first run
+   ``cephadm shell --name mon.<id>``, which mounts the Monitor's data
+   directory at the path used below. Then run the following command:
+
+   .. prompt:: bash #
+
+      ceph -n mon. --keyring /var/lib/ceph/mon/ceph-<id>/keyring auth caps client.admin mds 'allow *' osd 'allow *' mon 'allow *' mgr 'allow *'
+
+To add capabilities, run a command of the following form, and be sure to
+specify the existing capabilities as well:
+
+.. prompt:: bash $
+
+   ceph auth caps {TYPE.ID} {daemon} 'allow [r|w|x|*|...] [pool={pool-name}] [namespace={namespace-name}]' [{daemon} 'allow [r|w|x|*|...] [pool={pool-name}] [namespace={namespace-name}]']
+
+For example, first read the current capabilities of ``client.user1701``:
+
+.. prompt:: bash $
+
+   ceph auth get client.user1701
+
+Then set the new capabilities. Each of the following commands sets the
+capabilities of one existing user:
+
+.. prompt:: bash $
+
+   ceph auth caps client.user1701 mon 'allow r' osd 'allow rw pool=pool1701'
+   ceph auth caps client.user1702 mon 'allow rw' osd 'allow rwx pool=pool1701'
+   ceph auth caps client.user1705 mon 'allow *' osd 'allow *'
+
+Each ``ceph auth caps`` command prints the keyring of its user with the new
+capabilities, for example a ``[client.user1701]`` line, a ``key =`` line, and
+the ``caps`` lines, and reports ``updated caps for client.user1701``.
+
+For additional details on capabilities, see `Authorization (Capabilities)`_.
+
+Deleting a User
+---------------
+
+To delete a user, run a command of the following form:
+
+.. warning:: ``ceph auth rm`` deletes the user, its key, and its capabilities
+   from the cluster. To keep a copy, first save the keyring of the user with
+   ``ceph auth get {TYPE.ID} -o {filename}``.
+
+.. prompt:: bash $
+
+   ceph auth rm {TYPE}.{ID}
+
+The command prints nothing. It also succeeds when no user has that name.
+
+Printing a User's Key
+---------------------
+
+To print a user's authentication key to standard output, run a command of
+the following form:
+
+.. prompt:: bash $
+
+   ceph auth print-key {TYPE}.{ID}
+
+The command prints only the key.
+
+Client software such as libvirt needs only the user's key. For a CephFS kernel
+mount, pass the user ID without the ``client.`` prefix. The ``secret`` option
+shows the key in the process list; the ``secretfile`` option avoids that. See
+:ref:`cephfs_mount_using_kernel_driver`. For example, for a user that has
+CephFS capabilities (see :doc:`/cephfs/client-auth`):
+
+.. prompt:: bash #
+
+   mount -t ceph host1701:/ mountpoint -o name=user1707,secret=`ceph auth print-key client.user1707`
+
+Importing a User
+----------------
+
+To import one or more users, use ``ceph auth import`` and specify a keyring.
+
+.. warning:: ``ceph auth import`` adds the users in the keyring that do not
+   exist yet, and replaces the keys and capabilities of existing users with
+   those in the keyring.
+
+Run a command of the following form:
+
+.. prompt:: bash $
+
+   ceph auth import -i /path/to/keyring
+
+For example:
+
+.. prompt:: bash $
+
+   sudo ceph auth import -i /etc/ceph/ceph.keyring
+
+The command prints nothing on success.
+
+Keyring Management
+==================
+
+When you access Ceph through a Ceph client, the Ceph client looks for a local
+keyring. Ceph presets the ``keyring`` setting with four keyring names by
+default. For this reason, you do not have to set the keyring names in your
+Ceph configuration file unless you want to override these defaults (which is
+not recommended). The four default keyring names are as follows:
+
+- ``/etc/ceph/$cluster.$name.keyring``
+- ``/etc/ceph/$cluster.keyring``
+- ``/etc/ceph/keyring``
+- ``/etc/ceph/keyring.bin``
+
+The ``$cluster`` metavariable found in the first two default keyring names
+above is your Ceph cluster name as defined by the name of the Ceph
+configuration file: for example, if the Ceph configuration file is named
+``ceph.conf``, then your Ceph cluster name is ``ceph`` and the second name
+above would be ``ceph.keyring``. The ``$name`` metavariable is the user type
+and user ID: for example, given the user ``client.admin``, the first name
+above would be ``ceph.client.admin.keyring``.
+
+After you create a user (for example, ``client.user1704``), you must get the
+key and add it to a keyring on a Ceph client so that the user can access the
+Ceph Storage Cluster. Ceph provides the ``ceph-authtool`` utility to manage
+keyrings on a Ceph client.
+
+Creating a Keyring
+------------------
+
+Ceph clients access keyrings in order to look up a user name and retrieve the
+user's key.
+
+The ``ceph-authtool`` utility allows you to create a keyring. To create an
+empty keyring, use ``--create-keyring`` or ``-C``.
+
+.. warning:: ``ceph-authtool -C`` (``--create-keyring``) creates a new keyring
+   and overwrites any existing file at that path, with every key in it.
+
+For example:
+
+.. prompt:: bash $
+
+   ceph-authtool --create-keyring /path/to/keyring
+
+The command prints ``creating /path/to/keyring``.
+
+For a keyring with multiple users, we recommend naming the file after the
+cluster (``$cluster.keyring``) and saving it in the ``/etc/ceph`` directory.
+The default ``keyring`` setting then finds the file, and you do not need to
+name it in the local copy of your Ceph configuration file. For example, to
+create ``ceph.keyring``, run the following command:
+
+.. prompt:: bash $
+
+   sudo ceph-authtool -C /etc/ceph/ceph.keyring
+
+The command prints ``creating /etc/ceph/ceph.keyring``.
+
+When creating a keyring with a single user, we recommend using the cluster
+name, the user type, and the user name, and saving the keyring in the
+``/etc/ceph`` directory. For example, we recommend that the ``client.admin``
+user use ``ceph.client.admin.keyring``.
+
+To create a keyring in ``/etc/ceph``, you must do so as ``root``. This means
+that the file will have ``rw`` permissions for the ``root`` user only, which
+is appropriate when the keyring contains administrator keys. However, if you
+intend to use the keyring for a particular user or group of users, be sure to
+use ``chown`` or ``chmod`` to establish appropriate keyring ownership and
+access.
+
+.. _add-a-user-to-a-keyring:
+
+Adding a User to a Keyring
+--------------------------
+
+After you :ref:`Add a user<rados_ops_adding_a_user>` to the Ceph Storage
+Cluster, you can save the user, its key, and its capabilities to a keyring
+with the command in `Getting a User`_. To keep one user per keyring, add the
+``-o`` option, which saves the output in the keyring file format. For
+example, to create a keyring for the ``client.admin`` user, run the following
+command:
+
+.. prompt:: bash $
+
+   sudo ceph auth get client.admin -o /etc/ceph/ceph.client.admin.keyring
+
+The command prints nothing and writes the file. If the file did not exist,
+it gets the permissions that the umask allows, often ``0644``, so every user
+on the host can read the key. To make the keyring readable only by ``root``,
+run the following command:
+
+.. prompt:: bash $
+
+   sudo chmod 600 /etc/ceph/ceph.client.admin.keyring
+
+If you want to import users to a keyring, you can use ``ceph-authtool`` to
+specify the destination keyring and the source keyring. For example:
+
+.. prompt:: bash $
+
+   sudo ceph-authtool /etc/ceph/ceph.keyring --import-keyring /etc/ceph/ceph.client.admin.keyring
+
+The command prints the following line:
+
+.. code-block:: none
+
+   importing contents of /etc/ceph/ceph.client.admin.keyring into /etc/ceph/ceph.keyring
+
+Creating a User
+---------------
+
+Ceph provides the `Adding a User`_ function to create a user directly in the
+Ceph Storage Cluster. However, you can also create a user, keys, and
+capabilities directly on a Ceph client keyring, and then import the user to
+the Ceph Storage Cluster. For example:
+
+.. prompt:: bash $
+
+   sudo ceph-authtool -n client.user1706 --gen-key --cap osd 'allow rwx' --cap mon 'allow rwx' /etc/ceph/ceph.keyring
+
+The command prints nothing on success.
+
+For additional details on capabilities, see `Authorization (Capabilities)`_.
+
+You can also create a keyring and add a new user to the keyring
+simultaneously.
+
+.. warning:: ``-C`` overwrites ``/etc/ceph/ceph.keyring``, including the keys
+   already added to it, such as the key of ``client.admin``. Use it only to
+   create a new file.
+
+For example:
+
+.. prompt:: bash $
+
+   sudo ceph-authtool -C /etc/ceph/ceph.keyring -n client.user1706 --cap osd 'allow rwx' --cap mon 'allow rwx' --gen-key
+
+The command prints ``creating /etc/ceph/ceph.keyring``.
+
+In the above examples, the new user ``client.user1706`` has been added only
+to the keyring. The new user has not been added to the Ceph Storage Cluster.
+
+To add the new user ``client.user1706`` to the Ceph Storage Cluster, run the
+following command:
+
+.. prompt:: bash $
+
+   sudo ceph auth add client.user1706 -i /etc/ceph/ceph.keyring
+
+The command reports ``added key for client.user1706``.
+
+Modifying a User
+----------------
+
+To modify the capabilities of a user record in a keyring, specify the keyring
+and the user, followed by the capabilities. For example:
+
+.. prompt:: bash $
+
+   sudo ceph-authtool /etc/ceph/ceph.keyring -n client.user1706 --cap osd 'allow rwx' --cap mon 'allow rwx'
+
+The command prints nothing on success.
+
+To update the user in the Ceph Storage Cluster, you must update the user
+entry in the Ceph Storage Cluster from the user in the keyring. To do so, run
+the following command:
+
+.. prompt:: bash $
+
+   sudo ceph auth import -i /etc/ceph/ceph.keyring
+
+The command prints nothing on success. For details on updating a Ceph Storage
+Cluster user from a keyring, see `Importing a User`_.
+
+You can also :ref:`Modify user capabilities<modify-user-capabilities>`
+directly in the cluster, store the results to a keyring file, and then import
+the keyring into your ``ceph.keyring`` file.
+
+
+Key Rotation
+------------
+
+Rotating a key avoids the need to delete and recreate the entity when its key
+is compromised, lost, or scheduled for rotation. Two commands rotate a key:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 48 30
+
+   * - Command
+     - Keys accepted
+     - If you run it again
+   * - ``auth rotate``
+     - Only the new key, at once. A client that loses the Monitor's reply
+       cannot authenticate with the old key and retry. Any
+       :ref:`pending key <auth-pending-key>` is discarded.
+     - It generates another new key.
+   * - ``auth rotate-pending``
+     - The old key and the new key, until the new key is first used to
+       authenticate or the rotation is committed.
+     - It returns the same pending key, so automation can retry safely.
+
+For the output of ``auth rotate`` and the health warning for a pending key
+left uncommitted, see :ref:`auth_rotate`. For key types, and for rotating the
+keys of daemons, see :ref:`cephx-upgrade`.
+
+To rotate the secret for an entity at once, use:
+
+.. prompt:: bash #
+
+    ceph auth rotate <entity>
+
+The command prints the keyring of the entity with the new key: a
+``[<entity>]`` line, a ``key =`` line, and the ``caps`` lines.
+
+.. note:: Squid 19.2.7, Tentacle 20.2.5, Umbrella 21.2.0, and earlier
+   releases do not have ``auth rotate-pending`` or the health warning for an
+   uncommitted pending key, and their ``auth rotate`` keeps any pending key.
+   In those releases, ``auth get-or-create-pending`` stores a pending key and
+   returns the same one when you run it again.
+
+Automation that might need to retry a rotation (for example, if it fails
+partway through applying the new key and rotates again) should use
+``auth rotate-pending`` instead:
+
+.. prompt:: bash #
+
+    ceph auth rotate-pending <entity>
+
+.. _auth-pending-key:
+
+``auth rotate-pending`` stores the new key as a ``pending_key`` and prints a
+``[<entity>]`` line, a ``key =`` line with the current key, and a
+``pending key =`` line with the new key. ``auth get-or-create-pending``
+prints the same.
+
+To commit the rotation and invalidate the old key, run the following command,
+which prints nothing, or ``no pending key`` if there is no pending key:
+
+.. prompt:: bash #
+
+    ceph auth commit-pending <entity>
+
+To cancel the rotation and discard the pending key, run the following command,
+which prints nothing:
+
+.. prompt:: bash #
+
+    ceph auth clear-pending <entity>
+
+To generate a pending key without using ``auth rotate-pending``:
+
+.. prompt:: bash #
+
+    ceph auth get-or-create-pending <entity>
+
+Command Line Usage
+==================
+
+Ceph supports the following usage for user name and secret:
+
+``--id`` | ``--user``
+
+:Description: The ``--id`` and ``--user`` options take only the ID (for
+              example, ``admin`` or ``user1701``), and Ceph adds the type
+              ``client``. For example, to specify the user
+              ``client.user1701``, run either of the following commands:
+
+              .. prompt:: bash $
+
+                 ceph --id user1701 --keyring /path/to/keyring health
+                 ceph --user user1701 --keyring /path/to/keyring health
+
+
+``--name`` | ``-n``
+
+:Description: The ``--name`` and ``-n`` options take the fully qualified user
+              name. You are required to specify the user type (typically
+              ``client``) with the user ID. We recommend this form wherever
+              possible. For example:
+
+              .. prompt:: bash $
+
+                 ceph --name client.user1701 --keyring /path/to/keyring health
+                 ceph -n client.user1701 --keyring /path/to/keyring health
+
+
+``--keyring``
+
+:Description: The path to the keyring that contains one or more user names and
+              secrets. To give a key without a keyring, use the ``--keyfile``
+              option, which names a file that holds only the key. You can
+              retrieve a keyring with ``ceph auth get-or-create`` and store it
+              locally. This is a preferred approach, because you can switch
+              user names without switching the keyring path. For example:
+
+              .. prompt:: bash $
+
+                 sudo rbd map --id user1701 --keyring /path/to/keyring rbd1701/image1701
+
+When Ceph runs with authentication and authorization enabled, you must
+specify a user name and a keyring that contains the secret key of the
+specified user, usually on the command line. If you do not specify a user
+name, Ceph uses ``client.admin`` as the default user name. If you do not
+specify a keyring, Ceph looks for a keyring through the ``keyring`` setting
+in the Ceph configuration (see `Keyring Management`_). For example, if you
+run the ``ceph health`` command without specifying a user or a keyring:
+
+.. prompt:: bash $
+
+   ceph health
+
+Ceph assumes that the keyring is in ``/etc/ceph/ceph.client.admin.keyring``
+and interprets the command like this:
+
+.. prompt:: bash $
+
+   ceph -n client.admin --keyring=/etc/ceph/ceph.client.admin.keyring health
+
+To avoid typing the user name and secret in every command, you can set them
+in the ``CEPH_ARGS`` environment variable instead.
+
+Background
+==========
+
+No matter what type of Ceph client is used (for example: Block Device, Object
+Storage, Filesystem, native API), Ceph stores all data as RADOS objects within
+:ref:`rados_pools`. CephX users must have access to a given pool in order to
+read and write data, and they need Monitor and Manager capabilities in order
+to issue Ceph's administrative commands: ``r`` for commands that read cluster
+state, ``rw`` for commands that change it, and ``x`` in addition for ``auth``
+commands. A ``ceph tell`` command sent to a Monitor needs ``rwx``, even if it
+only reads state.
+
+.. _rados-ops-user:
+
+User
+----
+
+A user is either an individual or a system actor (for example, an
+application) that uses Ceph clients to interact with the Ceph Storage Cluster
+daemons:
 
 .. ditaa::
             +-----+
@@ -24,139 +673,96 @@ interact with the Ceph Storage Cluster daemons.
              actor
 
 
-When Ceph runs with authentication and authorization enabled (enabled by
-default), you must specify a user name and a keyring containing the secret key
-of the specified user (usually via the command line). If you do not specify a
-user name, Ceph will use ``client.admin`` as the default user name. If you do
-not specify a keyring, Ceph will look for a keyring via the ``keyring`` setting
-in the Ceph configuration. For example, if you execute the ``ceph health``
-command without specifying a user or keyring:
+Creating users allows you to control who (or what) can access your Ceph
+Storage Cluster, its pools, and the data within those pools.
 
-.. prompt:: bash $
-
-   ceph health
-
-Ceph interprets the command like this:
-
-.. prompt:: bash $
-
-   ceph -n client.admin --keyring=/etc/ceph/ceph.client.admin.keyring health
-
-Alternatively, you may use the ``CEPH_ARGS`` environment variable to avoid
-re-entry of the user name and secret.
-
-For details on configuring the Ceph Storage Cluster to use authentication,
-see `Cephx Config Reference`_. For details on the architecture of Cephx, see
-`Architecture - High Availability Authentication`_.
-
-Background
-==========
-
-Irrespective of the type of Ceph client (e.g., Block Device, Object Storage,
-Filesystem, native API, etc.), Ceph stores all data as objects within `pools`_.
-Ceph users must have access to pools in order to read and write data.
-Additionally, Ceph users must have execute permissions to use Ceph's
-administrative commands. The following concepts will help you understand Ceph
-user management.
-
-User
-----
-
-A user is either an individual or a system actor such as an application.
-Creating users allows you to control who (or what) can access your Ceph Storage
-Cluster, its pools, and the data within pools.
-
-Ceph has the notion of a ``type`` of user. For the purposes of user management,
-the type will always be ``client``. Ceph identifies users in period (.)
-delimited form consisting of the user type and the user ID: for example,
-``TYPE.ID``, ``client.admin``, or ``client.user1``. The reason for user typing
-is that Ceph Monitors, OSDs, and Metadata Servers also use the Cephx protocol,
-but they are not clients. Distinguishing the user type helps to distinguish
-between client users and other users--streamlining access control, user
-monitoring and traceability.
-
-Sometimes Ceph's user type may seem confusing, because the Ceph command line
-allows you to specify a user with or without the type, depending upon your
-command line usage. If you specify ``--user`` or ``--id``, you can omit the
-type. So ``client.user1`` can be entered simply as ``user1``. If you specify
-``--name`` or ``-n``, you must specify the type and name, such as
-``client.user1``. We recommend using the type and name as a best practice
-wherever possible.
+Ceph has the concept of a ``type`` of user. For purposes of user management,
+the type is usually ``client``. Ceph identifies users in a
+"period-delimited form" that consists of the user type and the user ID: for
+example, ``TYPE.ID``, ``client.admin``, or ``client.user1701``. The reason for
+user typing is that the CephX protocol is used not only by clients but also
+non-clients, such as Ceph Monitors, OSDs, and Metadata Servers.
 
 .. note:: A Ceph Storage Cluster user is not the same as a Ceph Object Storage
    user or a Ceph File System user. The Ceph Object Gateway uses a Ceph Storage
    Cluster user to communicate between the gateway daemon and the storage
-   cluster, but the gateway has its own user management functionality for end
-   users. The Ceph File System uses POSIX semantics. The user space associated
-   with the Ceph File System is not the same as a Ceph Storage Cluster user.
-
-
+   cluster, but the Ceph Object Gateway has its own user-management
+   functionality for end users. The Ceph File System uses POSIX semantics, and
+   the user space associated with the Ceph File System is not the same as the
+   user space associated with a Ceph Storage Cluster user.
 
 Authorization (Capabilities)
 ----------------------------
 
-Ceph uses the term "capabilities" (caps) to describe authorizing an
-authenticated user to exercise the functionality of the monitors, OSDs and
+Ceph uses the term "capabilities" (caps) to describe the permissions granted to
+an authenticated user to exercise the functionality of the monitors, OSDs, and
 metadata servers. Capabilities can also restrict access to data within a pool,
 a namespace within a pool, or a set of pools based on their application tags.
-A Ceph administrative user sets a user's capabilities when creating or updating
-a user.
+A Ceph administrative user specifies the capabilities of a user when creating
+or updating that user.
 
-Capability syntax follows the form::
+Capability syntax follows this form::
 
-	{daemon-type} '{cap-spec}[, {cap-spec} ...]'
+    {daemon-type} '{cap-spec}[, {cap-spec} ...]'
 
 - **Monitor Caps:** Monitor capabilities include ``r``, ``w``, ``x`` access
-  settings or ``profile {name}``. For example::
+  settings, and can be applied in aggregate from pre-defined profiles with
+  ``profile {name}``. For example::
 
-	mon 'allow {access-spec} [network {network/prefix}]'
+    mon 'allow {access-spec} [network {network/prefix}]'
 
-	mon 'profile {name}'
+    mon 'profile {name}'
 
   The ``{access-spec}`` syntax is as follows: ::
 
         * | all | [r][w][x]
 
-  The optional ``{network/prefix}`` is a standard network name and
-  prefix length in CIDR notation (e.g., ``10.3.0.0/16``).  If present,
-  the use of this capability is restricted to clients connecting from
-  this network.
+  The optional ``{network/prefix}`` is a standard network name and prefix
+  length in CIDR notation (for example, ``10.3.0.0/16``). If
+  ``{network/prefix}`` is present, the Monitor capability can be used only by
+  clients that connect from the specified network.
 
-- **OSD Caps:** OSD capabilities include ``r``, ``w``, ``x``, ``class-read``,
-  ``class-write`` access settings or ``profile {name}``. Additionally, OSD
-  capabilities also allow for pool and namespace settings. ::
+- **OSD Caps:** OSD capabilities include ``r``, ``w``, ``x``, and
+  ``class-read`` and ``class-write`` access settings. OSD capabilities can be
+  applied in aggregate from pre-defined profiles with ``profile {name}``. In
+  addition, OSD capabilities allow for pool and namespace settings. ::
 
-	osd 'allow {access-spec} [{match-spec}] [network {network/prefix}]'
+    osd 'allow {access-spec} [{match-spec}] [network {network/prefix}]'
 
-	osd 'profile {name} [pool={pool-name} [namespace={namespace-name}]] [network {network/prefix}]'
+    osd 'profile {name} [pool={pool-name}] [namespace={namespace-name}] [network {network/prefix}]'
 
-  The ``{access-spec}`` syntax is either of the following: ::
+  There are two alternative forms of the ``{access-spec}`` syntax: ::
 
         * | all | [r][w][x] [class-read] [class-write]
 
         class {class name} [{method name}]
 
-  The optional ``{match-spec}`` syntax is either of the following: ::
+  There are four alternative forms of the optional ``{match-spec}`` syntax::
 
         pool={pool-name} [namespace={namespace-name}] [object_prefix {prefix}]
 
+        [pool={pool-name}] namespace={namespace-name} [object_prefix {prefix}]
+
+        [pool={pool-name}] [namespace={namespace-name}] object_prefix {prefix}
+
         [namespace={namespace-name}] tag {application} {key}={value}
 
-  The optional ``{network/prefix}`` is a standard network name and
-  prefix length in CIDR notation (e.g., ``10.3.0.0/16``).  If present,
-  the use of this capability is restricted to clients connecting from
-  this network.
+  The optional ``{network/prefix}`` is a standard network name and prefix
+  length in CIDR notation (for example, ``10.3.0.0/16``). If
+  ``{network/prefix}`` is present, the OSD capability can be used only by
+  clients that connect from the specified network.
 
-- **Manager Caps:** Manager (``ceph-mgr``) capabilities include
-  ``r``, ``w``, ``x`` access settings or ``profile {name}``. For example: ::
+- **Manager Caps:** Manager (``ceph-mgr``) capabilities include ``r``, ``w``,
+  ``x`` access settings, and can be applied in aggregate from pre-defined
+  profiles with ``profile {name}``. For example::
 
-	mgr 'allow {access-spec} [network {network/prefix}]'
+    mgr 'allow {access-spec} [network {network/prefix}]'
 
-	mgr 'profile {name} [{key1} {match-type} {value1} ...] [network {network/prefix}]'
+    mgr 'profile {name} [{key1} {match-type} {value1} ...] [network {network/prefix}]'
 
-  Manager capabilities can also be specified for specific commands,
-  all commands exported by a built-in manager service, or all commands
-  exported by a specific add-on module. For example: ::
+  Manager capabilities can also be specified for specific commands, for all
+  commands exported by a built-in Manager service, or for all commands
+  exported by a specific add-on module. For example::
 
         mgr 'allow command "{command-prefix}" [with {key1} {match-type} {value1} ...] [network {network/prefix}]'
 
@@ -170,654 +776,388 @@ Capability syntax follows the form::
 
   The ``{service-name}`` is one of the following: ::
 
-        mgr | osd | pg | py
+        mgr | osd | pg | py | service
+
+  ``py`` covers the commands of all Manager modules.
 
   The ``{match-type}`` is one of the following: ::
 
         = | prefix | regex
 
-- **Metadata Server Caps:** For administrators, use ``allow *``.  For all
-  other users, such as CephFS clients, consult :doc:`/cephfs/client-auth`
-
+- **Metadata Server Caps:** For administrators, use ``allow *``. For all other
+  users (for example, CephFS clients), consult :doc:`/cephfs/client-auth`.
 
 .. note:: The Ceph Object Gateway daemon (``radosgw``) is a client of the
-          Ceph Storage Cluster, so it is not represented as a Ceph Storage
-          Cluster daemon type.
+   Ceph Storage Cluster. For this reason, it is not represented as a Ceph
+   Storage Cluster daemon type.
 
-The following entries describe each access capability.
+The following access capabilities can be granted:
 
-``allow``
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
 
-:Description: Precedes access settings for a daemon. Implies ``rw``
-              for MDS only.
+   * - Specifier
+     - Grants
+   * - ``allow``
+     - Precedes access settings for a daemon. Implies ``rw`` for MDS only.
+   * - ``r``
+     - Gives the user read access. Required with Monitors to retrieve the
+       CRUSH map.
+   * - ``w``
+     - Gives the user write access to objects.
+   * - ``x``
+     - Gives the user the capability to call class methods (that is, both
+       read and write) and to conduct ``auth`` operations on Monitors.
+   * - ``class-read``
+     - Gives the user the capability to call class read methods. Subset of
+       ``x``.
+   * - ``class-write``
+     - Gives the user the capability to call class write methods. Subset of
+       ``x``.
+   * - ``*``, ``all``
+     - Gives the user read, write, and execute permissions for a particular
+       daemon/pool, as well as the ability to execute admin commands.
 
+The following capability profiles are valid:
 
-``r``
+.. list-table::
+   :header-rows: 1
+   :widths: 30 20 50
 
-:Description: Gives the user read access. Required with monitors to retrieve
-              the CRUSH map.
+   * - Profile
+     - Applies to
+     - Grants
+   * - ``profile mon``
+     - Monitor only
+     - Gives a user all permissions on the ``mon`` and ``log`` services.
+   * - ``profile mgr``
+     - Monitor only
+     - Gives a user the Monitor permissions that a Manager daemon needs.
+   * - ``profile osd``
+     - Monitor only
+     - Gives a user permissions to connect as an OSD to other OSDs or
+       Monitors. Conferred on OSDs in order to enable OSDs to handle
+       replication heartbeat traffic and status reporting. The Manager
+       accepts ``profile osd`` but grants nothing with it.
+   * - ``profile mds``
+     - Monitor only
+     - Gives a user permissions to connect as an MDS to other MDSs or
+       Monitors. The Manager accepts ``profile mds`` but grants nothing
+       with it.
+   * - ``profile rgw``
+     - Monitor and OSD
+     - Gives a user permissions to connect as a Ceph Object Gateway.
+       Conferred on RGWs in order to enable them to create and tune
+       their pools, read maps and pool stats, and read ``config-key``
+       keys under the ``rgw/`` prefix. OSD access is limited to pools
+       tagged with the ``rgw`` application. The Manager accepts
+       ``profile rgw`` but grants nothing with it. Squid 19.2.7,
+       Tentacle 20.2.5, Umbrella 21.2.0, and earlier releases do not
+       have this profile.
+   * - ``profile bootstrap-osd``
+     - Monitor only
+     - Gives a user permissions to bootstrap an OSD. Conferred on deployment
+       tools such as ``ceph-volume`` and ``cephadm`` so that they have
+       permissions to add keys when bootstrapping an OSD.
+   * - ``profile bootstrap-mds``
+     - Monitor only
+     - Gives a user permissions to bootstrap a metadata server. Conferred on
+       deployment tools such as ``cephadm`` so that they have permissions to
+       add keys when bootstrapping a metadata server.
+   * - ``profile bootstrap-rbd``
+     - Monitor only
+     - Gives a user permissions to bootstrap an RBD user. Conferred on
+       deployment tools such as ``cephadm`` so that they have permissions to
+       add keys when bootstrapping an RBD user.
+   * - ``profile bootstrap-rbd-mirror``
+     - Monitor only
+     - Gives a user permissions to bootstrap an ``rbd-mirror`` daemon user.
+       Conferred on deployment tools such as ``cephadm`` so that they have
+       permissions to add keys when bootstrapping an ``rbd-mirror`` daemon.
+   * - ``profile bootstrap-mgr``
+     - Monitor only
+     - Gives a user permissions to bootstrap a Manager.
+   * - ``profile bootstrap-rgw``
+     - Monitor only
+     - Gives a user permissions to bootstrap a Ceph Object Gateway.
+   * - ``profile rbd``
+     - Manager, Monitor, and OSD
+     - Gives a user permissions to manipulate RBD images. When used as a
+       Monitor cap, it provides the user with the minimal privileges required
+       by an RBD client application; such privileges include the ability to
+       blocklist other client users. When used as an OSD cap, it provides an
+       RBD client application with read-write access to the specified pool.
+       The Manager cap supports optional ``pool`` and ``namespace`` keyword
+       arguments.
+   * - ``profile rbd-mirror``
+     - Monitor only
+     - Gives a user permissions to manipulate RBD images and retrieve RBD
+       mirroring config-key secrets. It provides the minimal privileges
+       required for the user to manipulate the ``rbd-mirror`` daemon.
+   * - ``profile rbd-mirror-peer``
+     - Monitor only
+     - Gives a user the Monitor permissions of ``profile rbd``, read access
+       to ``config-key`` keys directly under ``rbd/mirror/``, and write
+       access to keys under ``rbd/mirror/peer/``.
+   * - ``profile rbd-read-only``
+     - Manager and OSD
+     - Gives a user read-only permissions to RBD images. The Manager cap
+       supports optional ``pool`` and ``namespace`` keyword arguments.
+   * - ``profile simple-rados-client``
+     - Monitor only
+     - Gives a user read-only permissions for Monitor, OSD, and PG data.
+       Intended for use by direct librados client applications.
+   * - ``profile simple-rados-client-with-blocklist``
+     - Monitor only
+     - Gives a user read-only permissions for Monitor, OSD, and PG data.
+       Intended for use by direct librados client applications. Also
+       includes permissions to add blocklist entries to build
+       high-availability (HA) applications.
+   * - ``profile fs-client``
+     - Monitor only
+     - Gives a user read-only permissions for Monitor, OSD, PG, and MDS data.
+       Intended for CephFS clients.
+   * - ``profile cephfs-mirror``
+     - Monitor only
+     - Gives a user read-only access to Monitor, MDS, OSD, and PG data, and
+       read access to ``config-key`` keys under ``cephfs/mirror/peer/``.
+       Intended for the ``cephfs-mirror`` daemon.
+   * - ``profile role-definer``
+     - Monitor and Auth
+     - Gives a user **all** permissions for the auth subsystem, read-only
+       access to Monitors, and nothing else. Useful for automation tools.
+       See the warning below this table.
+   * - ``profile crash``
+     - Monitor and Manager
+     - Gives a user read-only access to Monitors. Used in conjunction with
+       the Manager ``crash`` module to upload daemon crash dumps into Monitor
+       storage for later analysis.
+   * - ``profile read-only``
+     - Manager, Monitor, and OSD
+     - Gives a user read access to the daemon type it is granted on.
+   * - ``profile read-write``
+     - Manager, Monitor, and OSD
+     - Gives a user read and write access, without execute, to the daemon
+       type it is granted on.
 
-
-``w``
-
-:Description: Gives the user write access to objects.
-
-
-``x``
-
-:Description: Gives the user the capability to call class methods
-              (i.e., both read and write) and to conduct ``auth``
-              operations on monitors.
-
-
-``class-read``
-
-:Descriptions: Gives the user the capability to call class read methods.
-               Subset of ``x``.
-
-
-``class-write``
-
-:Description: Gives the user the capability to call class write methods.
-              Subset of ``x``.
-
-
-``*``, ``all``
-
-:Description: Gives the user read, write and execute permissions for a
-              particular daemon/pool, and the ability to execute
-              admin commands.
-
-The following entries describe valid capability profiles:
-
-``profile osd`` (Monitor only)
-
-:Description: Gives a user permissions to connect as an OSD to other OSDs or
-              monitors. Conferred on OSDs to enable OSDs to handle replication
-              heartbeat traffic and status reporting.
-
-
-``profile mds`` (Monitor only)
-
-:Description: Gives a user permissions to connect as a MDS to other MDSs or
-              monitors.
-
-
-``profile bootstrap-osd`` (Monitor only)
-
-:Description: Gives a user permissions to bootstrap an OSD. Conferred on
-              deployment tools such as ``ceph-volume``, ``cephadm``, etc.
-              so that they have permissions to add keys, etc. when
-              bootstrapping an OSD.
-
-
-``profile bootstrap-mds`` (Monitor only)
-
-:Description: Gives a user permissions to bootstrap a metadata server.
-              Conferred on deployment tools such as ``cephadm``, etc.
-              so they have permissions to add keys, etc. when bootstrapping
-              a metadata server.
-
-``profile bootstrap-rbd`` (Monitor only)
-
-:Description: Gives a user permissions to bootstrap an RBD user.
-              Conferred on deployment tools such as ``cephadm``, etc.
-              so they have permissions to add keys, etc. when bootstrapping
-              an RBD user.
-
-``profile bootstrap-rbd-mirror`` (Monitor only)
-
-:Description: Gives a user permissions to bootstrap an ``rbd-mirror`` daemon
-              user. Conferred on deployment tools such as ``cephadm``, etc.
-              so they have permissions to add keys, etc. when bootstrapping
-              an ``rbd-mirror`` daemon.
-
-``profile rbd`` (Manager, Monitor, and OSD)
-
-:Description: Gives a user permissions to manipulate RBD images. When used
-              as a Monitor cap, it provides the minimal privileges required
-              by an RBD client application; this includes the ability
-	      to blocklist other client users. When used as an OSD cap, it
-              provides read-write access to the specified pool to an
-	      RBD client application. The Manager cap supports optional
-              ``pool`` and ``namespace`` keyword arguments.
-
-``profile rbd-mirror`` (Monitor only)
-
-:Description: Gives a user permissions to manipulate RBD images and retrieve
-              RBD mirroring config-key secrets. It provides the minimal
-              privileges required for the ``rbd-mirror`` daemon.
-
-``profile rbd-read-only`` (Manager and OSD)
-
-:Description: Gives a user read-only permissions to RBD images. The Manager
-              cap supports optional ``pool`` and ``namespace`` keyword
-              arguments.
-
-``profile simple-rados-client`` (Monitor only)
-
-:Description: Gives a user read-only permissions for monitor, OSD, and PG data.
-              Intended for use by direct librados client applications.
-
-``profile simple-rados-client-with-blocklist`` (Monitor only)
-
-:Description: Gives a user read-only permissions for monitor, OSD, and PG data.
-              Intended for use by direct librados client applications. Also
-              includes permission to add blocklist entries to build HA
-              applications.
-
-``profile fs-client`` (Monitor only)
-
-:Description: Gives a user read-only permissions for monitor, OSD, PG, and MDS
-              data.  Intended for CephFS clients.
-
-``profile role-definer`` (Monitor and Auth)
-
-:Description: Gives a user **all** permissions for the auth subsystem, read-only
-              access to monitors, and nothing else.  Useful for automation
-              tools.  Do not assign this unless you really, **really** know what
-              you're doing as the security ramifications are substantial and
-              pervasive.
-
-``profile crash`` (Monitor and MGR)
-
-:Description: Gives a user read-only access to monitors, used in conjunction
-              with the manager ``crash`` module to upload daemon crash
-              dumps into monitor storage for later analysis.
+.. warning:: ``profile role-definer`` gives a user **all** permissions for the
+   auth subsystem. Do not assign this profile unless you really, **really**
+   know what you're doing, as the security ramifications are substantial and
+   pervasive.
 
 Pool
 ----
 
 A pool is a logical partition where users store data.
 In Ceph deployments, it is common to create a pool as a logical partition for
-similar types of data. For example, when deploying Ceph as a backend for
+similar types of data. For example, when deploying Ceph as a back end for
 OpenStack, a typical deployment would have pools for volumes, images, backups
-and virtual machines, and users such as ``client.glance``, ``client.cinder``,
-etc.
+and virtual machines, and such users as ``client.glance`` and ``client.cinder``.
 
 Application Tags
 ----------------
 
-Access may be restricted to specific pools as defined by their application
-metadata. The ``*`` wildcard may be used for the ``key`` argument, the
-``value`` argument, or both. ``all`` is a synonym for ``*``.
+Access can be restricted to specific pools as defined by their application
+metadata. The ``*`` wildcard can be used for the ``key`` argument, the
+``value`` argument, or both. The ``all`` tag is a synonym for ``*``.
 
 Namespace
 ---------
 
-Objects within a pool can be associated to a namespace--a logical group of
-objects within the pool. A user's access to a pool can be associated with a
-namespace such that reads and writes by the user take place only within the
-namespace. Objects written to a namespace within the pool can only be accessed
-by users who have access to the namespace.
+Objects within a pool can be associated to a namespace: that is, to a logical
+group of objects within the pool. A user's access to a pool can be associated
+with a namespace so that reads and writes by the user can take place only
+within the namespace. Objects written to a namespace within the pool can be
+accessed only by users who have access to the namespace.
 
 .. note:: Namespaces are primarily useful for applications written on top of
-   ``librados`` where the logical grouping can alleviate the need to create
-   different pools. Ceph Object Gateway (from ``luminous``) uses namespaces for various
-   metadata objects.
-
-The rationale for namespaces is that pools can be a computationally expensive
-method of segregating data sets for the purposes of authorizing separate sets
-of users. For example, a pool should have ~100 placement groups per OSD. So an
-exemplary cluster with 1000 OSDs would have 100,000 placement groups for one
-pool. Each pool would create another 100,000 placement groups in the exemplary
-cluster. By contrast, writing an object to a namespace simply associates the
-namespace to the object name with out the computational overhead of a separate
-pool. Rather than creating a separate pool for a user or set of users, you may
-use a namespace. **Note:** Only available using ``librados`` at this time.
-
-Access may be restricted to specific RADOS namespaces using the ``namespace``
-capability. Limited globbing of namespaces is supported; if the last character
-of the specified namespace is ``*``, then access is granted to any namespace
-starting with the provided argument.
-
-Managing Users
-==============
-
-User management functionality provides Ceph Storage Cluster administrators with
-the ability to create, update and delete users directly in the Ceph Storage
-Cluster.
-
-When you create or delete users in the Ceph Storage Cluster, you may need to
-distribute keys to clients so that they can be added to keyrings. See `Keyring
-Management`_ for details.
-
-List Users
-----------
-
-To list the users in your cluster, execute the following:
-
-.. prompt:: bash $
-
-	ceph auth ls
-
-Ceph will list out all users in your cluster. For example, in a two-node
-exemplary cluster, ``ceph auth ls`` will output something that looks like
-this::
-
-	installed auth entries:
-
-	osd.0
-		key: AQCvCbtToC6MDhAATtuT70Sl+DymPCfDSsyV4w==
-		caps: [mon] allow profile osd
-		caps: [osd] allow *
-	osd.1
-		key: AQC4CbtTCFJBChAAVq5spj0ff4eHZICxIOVZeA==
-		caps: [mon] allow profile osd
-		caps: [osd] allow *
-	client.admin
-		key: AQBHCbtT6APDHhAA5W00cBchwkQjh3dkKsyPjw==
-		caps: [mds] allow
-		caps: [mon] allow *
-		caps: [osd] allow *
-	client.bootstrap-mds
-		key: AQBICbtTOK9uGBAAdbe5zcIGHZL3T/u2g6EBww==
-		caps: [mon] allow profile bootstrap-mds
-	client.bootstrap-osd
-		key: AQBHCbtT4GxqORAADE5u7RkpCN/oo4e5W0uBtw==
-		caps: [mon] allow profile bootstrap-osd
-
-
-Note that the ``TYPE.ID`` notation for users applies such that ``osd.0`` is a
-user of type ``osd`` and its ID is ``0``, ``client.admin`` is a user of type
-``client`` and its ID is ``admin`` (i.e., the default ``client.admin`` user).
-Note also that each entry has a ``key: <value>`` entry, and one or more
-``caps:`` entries.
-
-You may use the ``-o {filename}`` option with ``ceph auth ls`` to
-save the output to a file.
-
-
-Get a User
-----------
-
-To retrieve a specific user, key and capabilities, execute the
-following:
-
-.. prompt:: bash $
-
-   ceph auth get {TYPE.ID}
-
-For example:
-
-.. prompt:: bash $
-
-   ceph auth get client.admin
-
-You may also use the ``-o {filename}`` option with ``ceph auth get`` to
-save the output to a file. Developers may also execute the following:
-
-.. prompt:: bash $
-
-   ceph auth export {TYPE.ID}
-
-The ``auth export`` command is identical to ``auth get``.
-
-Add a User
-----------
-
-Adding a user creates a username (i.e., ``TYPE.ID``), a secret key and
-any capabilities included in the command you use to create the user.
-
-A user's key enables the user to authenticate with the Ceph Storage Cluster.
-The user's capabilities authorize the user to read, write, or execute on Ceph
-monitors (``mon``), Ceph OSDs (``osd``) or Ceph Metadata  Servers (``mds``).
-
-There are a few ways to add a user:
-
-- ``ceph auth add``: This command is the canonical way to add a user. It
-  will create the user, generate a key and add any specified capabilities.
-
-- ``ceph auth get-or-create``: This command is often the most convenient way
-  to create a user, because it returns a keyfile format with the user name
-  (in brackets) and the key. If the user already exists, this command
-  simply returns the user name and key in the keyfile format. You may use the
-  ``-o {filename}`` option to save the output to a file.
-
-- ``ceph auth get-or-create-key``: This command is a convenient way to create
-  a user and return the user's key (only). This is useful for clients that
-  need the key only (e.g., libvirt). If the user already exists, this command
-  simply returns the key. You may use the ``-o {filename}`` option to save the
-  output to a file.
-
-When creating client users, you may create a user with no capabilities. A user
-with no capabilities is useless beyond mere authentication, because the client
-cannot retrieve the cluster map from the monitor. However, you can create a
-user with no capabilities if you wish to defer adding capabilities later using
-the ``ceph auth caps`` command.
-
-A typical user has at least read capabilities on the Ceph monitor and
-read and write capability on Ceph OSDs. Additionally, a user's OSD permissions
-are often restricted to accessing a particular pool:
-
-.. prompt:: bash $
-
-   ceph auth add client.john mon 'allow r' osd 'allow rw pool=liverpool'
-   ceph auth get-or-create client.paul mon 'allow r' osd 'allow rw pool=liverpool'
-   ceph auth get-or-create client.george mon 'allow r' osd 'allow rw pool=liverpool' -o george.keyring
-   ceph auth get-or-create-key client.ringo mon 'allow r' osd 'allow rw pool=liverpool' -o ringo.key
-
-
-.. important:: If you provide a user with capabilities to OSDs, but you DO NOT
-   restrict access to particular pools, the user will have access to ALL
-   pools in the cluster!
-
-
-.. _modify-user-capabilities:
-
-Modify User Capabilities
-------------------------
-
-The ``ceph auth caps`` command allows you to specify a user and change the
-user's capabilities. Setting new capabilities will overwrite current capabilities.
-To view current capabilities run ``ceph auth get USERTYPE.USERID``.  To add
-capabilities, you should also specify the existing capabilities when using the form:
-
-.. prompt:: bash $
-
-   ceph auth caps USERTYPE.USERID {daemon} 'allow [r|w|x|*|...] [pool={pool-name}] [namespace={namespace-name}]' [{daemon} 'allow [r|w|x|*|...] [pool={pool-name}] [namespace={namespace-name}]']
-
-For example:
-
-.. prompt:: bash $
-
-   ceph auth get client.john
-   ceph auth caps client.john mon 'allow r' osd 'allow rw pool=liverpool'
-   ceph auth caps client.paul mon 'allow rw' osd 'allow rwx pool=liverpool'
-   ceph auth caps client.brian-manager mon 'allow *' osd 'allow *'
-
-See `Authorization (Capabilities)`_ for additional details on capabilities.
-
-Delete a User
--------------
-
-To delete a user, use ``ceph auth del``:
-
-.. prompt:: bash $
-
-   ceph auth del {TYPE}.{ID}
-
-Where ``{TYPE}`` is one of ``client``, ``osd``, ``mon``, or ``mds``,
-and ``{ID}`` is the user name or ID of the daemon.
-
-
-Print a User's Key
-------------------
-
-To print a user's authentication key to standard output, execute the following:
-
-.. prompt:: bash $
-
-   ceph auth print-key {TYPE}.{ID}
-
-Where ``{TYPE}`` is one of ``client``, ``osd``, ``mon``, or ``mds``,
-and ``{ID}`` is the user name or ID of the daemon.
-
-Printing a user's key is useful when you need to populate client
-software with a user's key  (e.g., libvirt):
-
-.. prompt:: bash $
-
-   mount -t ceph serverhost:/ mountpoint -o name=client.user,secret=`ceph auth print-key client.user`
-
-Import a User(s)
-----------------
-
-To import one or more users, use ``ceph auth import`` and
-specify a keyring:
-
-.. prompt:: bash $
-
-   ceph auth import -i /path/to/keyring
-
-For example:
-
-.. prompt:: bash $
-
-   sudo ceph auth import -i /etc/ceph/ceph.keyring
-
-
-.. note:: The Ceph storage cluster will add new users, their keys and their
-   capabilities and will update existing users, their keys and their
-   capabilities.
-
-Keyring Management
-==================
-
-When you access Ceph via a Ceph client, the Ceph client will look for a local
-keyring. Ceph presets the ``keyring`` setting with the following four keyring
-names by default so you don't have to set them in your Ceph configuration file
-unless you want to override the defaults (not recommended):
-
-- ``/etc/ceph/$cluster.$name.keyring``
-- ``/etc/ceph/$cluster.keyring``
-- ``/etc/ceph/keyring``
-- ``/etc/ceph/keyring.bin``
-
-The ``$cluster`` metavariable is your Ceph cluster name as defined by the
-name of the Ceph configuration file (i.e., ``ceph.conf`` means the cluster name
-is ``ceph``; thus, ``ceph.keyring``). The ``$name`` metavariable is the user
-type and user ID (e.g., ``client.admin``; thus, ``ceph.client.admin.keyring``).
-
-.. note:: When executing commands that read or write to ``/etc/ceph``, you may
-   need to use ``sudo`` to execute the command as ``root``.
-
-After you create a user (e.g., ``client.ringo``), you must get the key and add
-it to a keyring on a Ceph client so that the user can access the Ceph Storage
-Cluster.
-
-The `User Management`_ section details how to list, get, add, modify and delete
-users directly in the Ceph Storage Cluster. However, Ceph also provides the
-``ceph-authtool`` utility to allow you to manage keyrings from a Ceph client.
-
-Create a Keyring
-----------------
-
-When you use the procedures in the `Managing Users`_ section to create users,
-you need to provide user keys to the Ceph client(s) so that the Ceph client
-can retrieve the key for the specified user and authenticate with the Ceph
-Storage Cluster. Ceph Clients access keyrings to lookup a user name and
-retrieve the user's key.
-
-The ``ceph-authtool`` utility allows you to create a keyring. To create an
-empty keyring, use ``--create-keyring`` or ``-C``. For example:
-
-.. prompt:: bash $
-
-   ceph-authtool --create-keyring /path/to/keyring
-
-When creating a keyring with multiple users, we recommend using the cluster name
-(e.g., ``$cluster.keyring``) for the keyring filename and saving it in the
-``/etc/ceph`` directory so that the ``keyring`` configuration default setting
-will pick up the filename without requiring you to specify it in the local copy
-of your Ceph configuration file. For example, create ``ceph.keyring`` by
-executing the following:
-
-.. prompt:: bash $
-
-   sudo ceph-authtool -C /etc/ceph/ceph.keyring
-
-When creating a keyring with a single user, we recommend using the cluster name,
-the user type and the user name and saving it in the ``/etc/ceph`` directory.
-For example, ``ceph.client.admin.keyring`` for the ``client.admin`` user.
-
-To create a keyring in ``/etc/ceph``, you must do so as ``root``. This means
-the file will have ``rw`` permissions for the ``root`` user only, which is
-appropriate when the keyring contains administrator keys. However, if you
-intend to use the keyring for a particular user or group of users, ensure
-that you execute ``chown`` or ``chmod`` to establish appropriate keyring
-ownership and access.
-
-Add a User to a Keyring
------------------------
-
-When you  `Add a User`_ to the Ceph Storage Cluster, you can use the `Get a
-User`_ procedure to retrieve a user, key and capabilities and save the user to a
-keyring.
-
-When you only want to use one user per keyring, the `Get a User`_ procedure with
-the ``-o`` option will save the output in the keyring file format. For example,
-to create a keyring for the ``client.admin`` user, execute the following:
-
-.. prompt:: bash $
-
-   sudo ceph auth get client.admin -o /etc/ceph/ceph.client.admin.keyring
-
-Notice that we use the recommended file format for an individual user.
-
-When you want to import users to a keyring, you can use ``ceph-authtool``
-to specify the destination keyring and the source keyring.
-For example:
-
-.. prompt:: bash $
-
-   sudo ceph-authtool /etc/ceph/ceph.keyring --import-keyring /etc/ceph/ceph.client.admin.keyring
-
-Create a User
--------------
-
-Ceph provides the `Add a User`_ function to create a user directly in the Ceph
-Storage Cluster. However, you can also create a user, keys and capabilities
-directly on a Ceph client keyring. Then, you can import the user to the Ceph
-Storage Cluster. For example:
-
-.. prompt:: bash $
-
-   sudo ceph-authtool -n client.ringo --cap osd 'allow rwx' --cap mon 'allow rwx' /etc/ceph/ceph.keyring
-
-See `Authorization (Capabilities)`_ for additional details on capabilities.
-
-You can also create a keyring and add a new user to the keyring simultaneously.
-For example:
-
-.. prompt:: bash $
-
-   sudo ceph-authtool -C /etc/ceph/ceph.keyring -n client.ringo --cap osd 'allow rwx' --cap mon 'allow rwx' --gen-key
-
-In the foregoing scenarios, the new user ``client.ringo`` is only in the
-keyring. To add the new user to the Ceph Storage Cluster, you must still add
-the new user to the Ceph Storage Cluster:
-
-.. prompt:: bash $
-
-   sudo ceph auth add client.ringo -i /etc/ceph/ceph.keyring
-
-Modify a User
--------------
-
-To modify the capabilities of a user record in a keyring, specify the keyring,
-and the user followed by the capabilities. For example:
-
-.. prompt:: bash $
-
-   sudo ceph-authtool /etc/ceph/ceph.keyring -n client.ringo --cap osd 'allow rwx' --cap mon 'allow rwx'
-
-To update the user to the Ceph Storage Cluster, you must update the user
-in the keyring to the user entry in the Ceph Storage Cluster:
-
-.. prompt:: bash $
-
-   sudo ceph auth import -i /etc/ceph/ceph.keyring
-
-See `Import a User(s)`_ for details on updating a Ceph Storage Cluster user
-from a keyring.
-
-You may also `Modify User Capabilities`_ directly in the cluster, store the
-results to a keyring file; then, import the keyring into your main
-``ceph.keyring`` file.
-
-Command Line Usage
-==================
-
-Ceph supports the following usage for user name and secret:
-
-``--id`` | ``--user``
-
-:Description: Ceph identifies users with a type and an ID (e.g., ``TYPE.ID`` or
-              ``client.admin``, ``client.user1``). The ``id``, ``name`` and
-              ``-n`` options enable you to specify the ID portion of the user
-              name (e.g., ``admin``, ``user1``, ``foo``, etc.). You can specify
-              the user with the ``--id`` and omit the type. For example,
-              to specify user ``client.foo`` enter the following:
-
-              .. prompt:: bash $
-
-                 ceph --id foo --keyring /path/to/keyring health
-                 ceph --user foo --keyring /path/to/keyring health
-
-
-``--name`` | ``-n``
-
-:Description: Ceph identifies users with a type and an ID (e.g., ``TYPE.ID`` or
-              ``client.admin``, ``client.user1``). The ``--name`` and ``-n``
-              options enables you to specify the fully qualified user name.
-              You must specify the user type (typically ``client``) with the
-              user ID. For example:
-
-              .. prompt:: bash $
-
-                 ceph --name client.foo --keyring /path/to/keyring health
-                 ceph -n client.foo --keyring /path/to/keyring health
-
-
-``--keyring``
-
-:Description: The path to the keyring containing one or more user name and
-              secret. The ``--secret`` option provides the same functionality,
-              but it does not work with Ceph RADOS Gateway, which uses
-              ``--secret`` for another purpose. You may retrieve a keyring with
-              ``ceph auth get-or-create`` and store it locally. This is a
-              preferred approach, because you can switch user names without
-              switching the keyring path. For example:
-
-              .. prompt:: bash $
-
-                 sudo rbd map --id foo --keyring /path/to/keyring mypool/myimage
-
-
-.. _pools: ../pools
+   ``librados``. In such situations, the logical grouping provided by
+   namespaces can obviate the need to create different pools. The Ceph Object
+   Gateway uses namespaces for various metadata objects (see
+   :ref:`radosgw-pool-namespaces`).
+
+For separating the data sets of different authorized users, namespaces are
+less computationally expensive than pools. For example, the PG autoscaler
+aims for a fixed number of PG replicas on each OSD, counting all pools together
+(``mon_target_pg_per_osd``). The PGs of every pool count against that number,
+so each additional pool leaves fewer PGs for the others. By contrast, writing
+an object to a namespace simply associates the namespace to the object name
+without incurring the computational overhead of a separate pool. Instead of
+creating a separate pool for a user or set of users, you can use a namespace.
+
+.. note::
+
+   Namespaces are a RADOS feature. ``librados`` applications, RBD
+   (``rbd namespace create``), CephFS file layouts (``pool_namespace``), and
+   the Ceph Object Gateway all use them.
+
+Access can be restricted to specific RADOS namespaces by use of the
+``namespace`` capability. Limited globbing of namespaces (that is, use of
+wildcards (``*``)) is supported: if the last character of the specified
+namespace is ``*``, then access is granted to any namespace starting with the
+provided argument.
 
 Limitations
 ===========
 
-The ``cephx`` protocol authenticates Ceph clients and servers to each other.  It
-is not intended to handle authentication of human users or application programs
-run on their behalf.  If that effect is required to handle your access control
-needs, you must have another mechanism, which is likely to be specific to the
-front end used to access the Ceph object store.  This other mechanism has the
-role of ensuring that only acceptable users and programs are able to run on the
-machine that Ceph will permit to access its object store.
+The CephX protocol authenticates Ceph clients and servers to each other. It
+is not intended to handle authentication of human users or application
+programs that are run on their behalf. If your access control needs require
+that kind of authentication, you will need to have some other mechanism,
+which is likely to be specific to the front end that is used to access the
+Ceph object store. This other mechanism would ensure that only acceptable
+users and programs are able to run on the machine that Ceph permits to access
+its object store.
 
 The keys used to authenticate Ceph clients and servers are typically stored in
-a plain text file with appropriate permissions in a trusted host.
+a plain text file on a trusted host. Appropriate permissions must be set on
+the plain text file.
 
 .. important:: Storing keys in plaintext files has security shortcomings, but
    they are difficult to avoid, given the basic authentication methods Ceph
-   uses in the background. Those setting up Ceph systems should be aware of
+   uses in the background. Anyone setting up Ceph systems should be aware of
    these shortcomings.
 
-In particular, arbitrary user machines, especially portable machines, should not
+In particular, user machines, especially portable machines, should not
 be configured to interact directly with Ceph, since that mode of use would
 require the storage of a plaintext authentication key on an insecure machine.
-Anyone  who stole that machine or obtained surreptitious access to it could
-obtain the key that will allow them to authenticate their own machines to Ceph.
+Anyone who stole that machine or obtained access to it could
+obtain a key that allows them to authenticate their own machines to Ceph.
 
-Rather than permitting potentially insecure machines to access a Ceph object
-store directly,  users should be required to sign in to a trusted machine in
-your environment using a method  that provides sufficient security for your
-purposes.  That trusted machine will store the plaintext Ceph keys for the
-human users.  A future version of Ceph may address these particular
-authentication issues more fully.
+Instead of permitting potentially insecure machines to access a Ceph object
+store directly, you should require users to sign in to a trusted machine in
+your environment, using a method that provides sufficient security for your
+purposes. That trusted machine will store the plaintext Ceph keys for the
+human users.
 
-At the moment, none of the Ceph authentication protocols provide secrecy for
-messages in transit. Thus, an eavesdropper on the wire can hear and understand
-all data sent between clients and servers in Ceph, even if it cannot create or
-alter them. Further, Ceph does not include options to encrypt user data in the
-object store. Users can hand-encrypt and store their own data in the Ceph
-object store, of course, but Ceph provides no features to perform object
-encryption itself. Those storing sensitive data in Ceph should consider
-encrypting their data before providing it  to the Ceph system.
+Messages in transit are encrypted only on msgr2 connections that use *secure*
+mode; see :ref:`msgr2`. By default, Ceph daemons and user-space clients prefer
+*secure* mode on connections to the Monitors and *crc* mode on other
+connections. On a *crc* connection, an eavesdropper on the network can read
+all traffic after authentication.
 
+Ceph can also encrypt stored data: OSDs can run on encrypted devices (see
+:doc:`OSD encryption </ceph-volume/lvm/encryption>`), the Ceph Object Gateway
+provides server-side encryption (see
+:doc:`Object Gateway encryption </radosgw/encryption>`), and RBD can encrypt
+images (see :doc:`/rbd/rbd-encryption`). Anyone storing sensitive data in Ceph
+should consider these options or encrypting their data before providing it to
+the Ceph system.
 
-.. _Architecture - High Availability Authentication: ../../../architecture#high-availability-authentication
-.. _Cephx Config Reference: ../../configuration/auth-config-ref
+Verification
+============
+
+- Read a user that you added:
+
+  .. prompt:: bash $
+
+     ceph auth get client.user1701
+
+  The output has a ``[client.user1701]`` line, a ``key =`` line, and the
+  lines ``caps mon = "allow r"`` and ``caps osd = "allow rw pool=pool1701"``,
+  or the capabilities that you gave.
+
+- Run a command as a user whose keyring you saved. In the directory where you
+  saved ``user1703.keyring``, run the following command:
+
+  .. prompt:: bash $
+
+     ceph --id user1703 --keyring user1703.keyring health
+
+  The command prints the cluster health, such as ``HEALTH_OK``: the key
+  authenticates, and ``mon 'allow r'`` is enough for this command.
+
+- During a pending key rotation, read the entity:
+
+  .. prompt:: bash $
+
+     ceph auth get <entity>
+
+  The output has a ``pending key =`` line until the rotation is committed or
+  the new key is first used to authenticate.
+
+- After you delete a user, read it again:
+
+  .. prompt:: bash $
+
+     ceph auth get client.user1701
+
+  The command prints
+  ``Error ENOENT: failed to find client.user1701 in keyring``.
+
+Troubleshooting
+===============
+
+- **"[errno 13] RADOS permission denied (error connecting to the cluster)".**
+  The Monitors did not accept the key. The user exists only in a keyring file
+  (add it with ``ceph auth add {TYPE.ID} -i {keyring}``), its key was rotated
+  (save the current keyring with ``ceph auth get {TYPE.ID} -o {filename}``),
+  or the user name is wrong. If the output also has "NOTE: no keyring found;
+  disabled cephx authentication", no readable keyring was found: give
+  ``--keyring``, or run the command with ``sudo``.
+- **"Error EACCES: access denied", or "Error EACCES: problem getting command
+  descriptions from mon.host1701" from "ceph tell" to a Monitor.** The user
+  lacks the Monitor capability for the command: ``r`` to read, ``rw`` to
+  change, ``x`` as well for ``auth`` commands, and ``rwx`` for ``ceph tell``
+  to a Monitor. As an administrator,
+  read the capabilities of the user with ``ceph auth get`` and change them
+  with ``ceph auth caps``, giving every capability again.
+- **"Error EACCES: access denied: does your client key have mgr caps? See
+  http://docs.ceph.com/en/latest/mgr/administrator/#client-authentication".**
+  The user has no Manager capability for the command. Add one with
+  ``ceph auth caps``, giving every capability again.
+- **"Error EINVAL: key for client.user1701 exists but cap mon does not match"
+  from "ceph auth get-or-create" or "ceph auth get-or-create-key", or "Error
+  EINVAL: entity client.user1701 exists but cap mon does not match", "Error
+  EINVAL: entity client.user1701 exists but caps do not match" or "Error
+  EEXIST: entity client.user1701 exists but key does not match" from "ceph
+  auth add".** A user with that name exists with other capabilities or
+  another key. Choose another name, or change the capabilities of the user
+  with ``ceph auth caps``.
+- **"Error ENOENT: failed to find client.user1701 in keyring" from "ceph auth
+  get", "Error ENOENT: couldn't find entry client.user1701" from "ceph auth
+  caps", "Error ENOENT: don't have client.user1701" from "ceph auth
+  print-key", "Error ENOENT: entity does not exist" from "ceph auth rotate",
+  or "Error ENOENT: entity client.user1701 does not exist" from the
+  pending-key commands.** No user has that name. Check the name with
+  ``ceph auth ls``, or add the user (see `Adding a User`_).
+- **"Error EINVAL: invalid entity_auth user1701" or "Error EINVAL: bad entity
+  name".** The name lacks its type. Give the full ``{TYPE}.{ID}``, such as
+  ``client.user1701``.
+- **"Error EINVAL: auth import: no caps supplied" from "ceph auth import".** A
+  user in the keyring has no ``caps`` lines, as in a keyring saved from
+  ``ceph auth get-or-create``. Save the keyring with
+  ``ceph auth get {TYPE.ID} -o {filename}``, or add capabilities with
+  ``ceph-authtool --cap``.
+- **"can't find existing key for client.user1706 and neither gen-key nor
+  add-key specified" from "ceph-authtool --cap".** The user is not in that
+  keyring file. Add ``--gen-key``, or add the user to the keyring first (see
+  `Creating a User`_).
+- **"can't open /etc/ceph/ceph.keyring:", followed by the reason, from
+  "ceph-authtool".** The keyring file does not exist or cannot be read.
+  Create it with ``-C`` (read the warning in `Creating a Keyring`_ first), or
+  run the command with ``sudo``.
+
+Next Steps
+==========
+
+- Copy the keyring and ``ceph.conf`` to a client host. See
+  :ref:`cephadm-client-setup`.
+- Give a CephFS client access to a file system. See
+  :doc:`/cephfs/client-auth`.
+- Create a user for block devices. See :doc:`/rbd/rados-rbd-cmds`.
+- Manage Ceph Object Gateway users, which are not Ceph Storage Cluster users.
+  See :ref:`radosgw-user-management`.
+
+Additional Resources
+====================
+
+- :ref:`rados-cephx-config-ref`
+- :ref:`arch_high_availability_authentication`
+- :ref:`auth_rotate`
+- :ref:`cephx-upgrade`
+- :doc:`/man/8/ceph-authtool`
+- :doc:`/man/8/ceph`
+- :ref:`msgr2`
+- :ref:`rados_pools`

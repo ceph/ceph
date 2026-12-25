@@ -1,18 +1,21 @@
 # -*- coding: utf-8 -*-
 
+import math
 import time
 from typing import Any, Dict, Iterable, List, Optional, Union, cast
 
 import cherrypy
 
 from .. import mgr
+from ..exceptions import DashboardException
 from ..security import Scope
 from ..services.ceph_service import CephService
 from ..services.exception import handle_send_command_error
-from ..services.rbd import RbdConfiguration
+from ..services.rbd import RbdConfiguration, RbdMirroringService
 from ..tools import TaskManager, str_to_bool
 from . import APIDoc, APIRouter, Endpoint, EndpointDoc, ReadPermission, \
-    RESTController, Task, UIRouter
+    RESTController, Task, UIRouter, allow_empty_body
+from .rbd_mirroring import RbdMirroringPoolMode
 
 POOL_SCHEMA = ([{
     "pool": (int, "pool id"),
@@ -101,7 +104,7 @@ class Pool(RESTController):
 
         crush_rules = {r['rule_id']: r["rule_name"] for r in mgr.get('osd_map_crush')['rules']}
 
-        res: Dict[Union[int, str], Union[str, List[Any]]] = {}
+        res: Dict[Union[int, str], Union[str, List[Any], Dict[str, Any]]] = {}
         for attr in attrs:
             if attr not in pool:
                 continue
@@ -111,6 +114,15 @@ class Pool(RESTController):
                 res[attr] = crush_rules[pool[attr]]
             elif attr == 'application_metadata':
                 res[attr] = list(pool[attr].keys())
+            # handle infinity values
+            elif attr == 'read_balance' and isinstance(pool[attr], dict):
+                read_balance: Dict[str, Any] = {}
+                for key, value in pool[attr].items():
+                    if isinstance(value, float) and math.isinf(value):
+                        read_balance[key] = "Infinity"
+                    else:
+                        read_balance[key] = value
+                res[attr] = read_balance
             else:
                 res[attr] = pool[attr]
 
@@ -145,6 +157,28 @@ class Pool(RESTController):
         pool = [p for p in pools if p['pool_name'] == pool_name]
         if not pool:
             raise cherrypy.NotFound('No such pool')
+
+        pool_schedule_spec = f"{pool_name}/"
+        pool_interval = RbdMirroringService.get_schedule_interval(pool_schedule_spec)
+
+        if pool_interval:
+            pool[0]['schedule_info'] = {
+                'name': pool_schedule_spec,
+                'schedule_interval': pool_interval,
+                'schedule_time': None,
+                'inherited': None
+            }
+        else:
+            cluster_interval = RbdMirroringService.get_schedule_interval('')
+            if cluster_interval:
+                pool[0]['schedule_info'] = {
+                    'name': '',
+                    'schedule_interval': cluster_interval,
+                    'schedule_time': None,
+                    'inherited': 'cluster'
+                }
+            else:
+                pool[0]['schedule_info'] = {}
         return pool[0]
 
     def get(self, pool_name: str, attrs: Optional[str] = None, stats: bool = False) -> dict:
@@ -159,24 +193,91 @@ class Pool(RESTController):
                                         yes_i_really_really_mean_it=True)
 
     @pool_task('edit', ['{pool_name}'])
-    def set(self, pool_name, flags=None, application_metadata=None, configuration=None, **kwargs):
+    def set(self, pool_name, flags=None, application_metadata=None, configuration=None,
+            rbd_mirroring=None, **kwargs):
         self._set_pool_values(pool_name, application_metadata, flags, True, kwargs)
         if kwargs.get('pool'):
             pool_name = kwargs['pool']
         RbdConfiguration(pool_name).set_configuration(configuration)
+        if rbd_mirroring is not None:
+            self._set_mirroring_mode(rbd_mirroring, pool_name)
         self._wait_for_pgs(pool_name)
 
     @pool_task('create', {'pool_name': '{pool}'})
     @handle_send_command_error('pool')
     def create(self, pool, pg_num, pool_type, erasure_code_profile=None, flags=None,
-               application_metadata=None, rule_name=None, configuration=None, **kwargs):
+               application_metadata=None, rule_name=None, configuration=None,
+               rbd_mirroring=None, **kwargs):
         ecp = erasure_code_profile if erasure_code_profile else None
+        ec_optimizations = True if flags and 'ec_optimizations' in flags else None
         CephService.send_command('mon', 'osd pool create', pool=pool, pg_num=int(pg_num),
                                  pgp_num=int(pg_num), pool_type=pool_type, erasure_code_profile=ecp,
-                                 rule=rule_name)
+                                 rule=rule_name, enable_ec_optimizations=ec_optimizations)
         self._set_pool_values(pool, application_metadata, flags, False, kwargs)
         RbdConfiguration(pool).set_configuration(configuration)
+        if rbd_mirroring is not None:
+            self._set_mirroring_mode(rbd_mirroring, pool)
         self._wait_for_pgs(pool)
+
+    @RESTController.Resource(method='POST', path='/migrate', status=201)
+    @pool_task('migrate', ['{pool_name}'])
+    @handle_send_command_error('pool')
+    @allow_empty_body
+    def migrate(self, pool_name, pg_num=None, pgp_num=None, pool_type=None,
+                erasure_code_profile=None, rule=None, expected_num_objects=None,
+                size=None, pg_num_min=None, pg_num_max=None, autoscale_mode=None,
+                bulk=None, target_size_bytes=None, target_size_ratio=None,
+                force_pg_limit=None, yes_i_really_mean_it=None, crimson=None,
+                enable_ec_optimizations=None):
+        """
+        Migrate a pool to a new pool with the given parameters while keeping the
+        same name. Accepts the same parameters as pool creation; any parameter
+        left unset keeps its default. See the 'osd pool migrate' mon command.
+        """
+        params = {
+            'pg_num': pg_num,
+            'pgp_num': pgp_num,
+            'pool_type': pool_type,
+            'erasure_code_profile': erasure_code_profile,
+            'rule': rule,
+            'expected_num_objects': expected_num_objects,
+            'size': size,
+            'pg_num_min': pg_num_min,
+            'pg_num_max': pg_num_max,
+            'autoscale_mode': autoscale_mode,
+            'bulk': bulk,
+            'target_size_bytes': target_size_bytes,
+            'target_size_ratio': target_size_ratio,
+            'force_pg_limit': force_pg_limit,
+            'yes_i_really_mean_it': yes_i_really_mean_it,
+            'crimson': crimson,
+            'enable_ec_optimizations': enable_ec_optimizations,
+        }
+        int_params = ['pg_num', 'pgp_num', 'expected_num_objects', 'size',
+                      'pg_num_min', 'pg_num_max', 'target_size_bytes']
+        bool_params = ['bulk', 'force_pg_limit', 'yes_i_really_mean_it',
+                       'crimson', 'enable_ec_optimizations']
+        cmd_args: Dict[str, Any] = {}
+        for key, value in params.items():
+            if value is None:
+                continue
+            if key in int_params:
+                cmd_args[key] = int(value)
+            elif key in bool_params:
+                cmd_args[key] = str_to_bool(value)
+            elif key == 'target_size_ratio':
+                cmd_args[key] = float(value)
+            else:
+                cmd_args[key] = value
+        CephService.send_command('mon', 'osd pool migrate', pool=pool_name,
+                                 **cmd_args)
+
+    def _set_mirroring_mode(self, mirroring_enabled, pool):
+        rbd_mirroring = RbdMirroringPoolMode()
+        if str_to_bool(mirroring_enabled):
+            rbd_mirroring.set_pool_mirror_mode(pool, 'pool')
+        else:
+            rbd_mirroring.set_pool_mirror_mode(pool, 'disabled')
 
     def _set_pool_values(self, pool, application_metadata, flags, update_existing, kwargs):
         current_pool = self._get(pool)
@@ -185,6 +286,9 @@ class Pool(RESTController):
         if flags and 'ec_overwrites' in flags:
             CephService.send_command('mon', 'osd pool set', pool=pool, var='allow_ec_overwrites',
                                      val='true')
+        if update_existing and flags and 'ec_optimizations' in flags:
+            CephService.send_command('mon', 'osd pool set', pool=pool,
+                                     var='allow_ec_optimizations', val='true')
         if application_metadata is not None:
             def set_app(app_metadata, set_app_what):
                 for app in app_metadata:
@@ -204,7 +308,27 @@ class Pool(RESTController):
         quotas['max_objects'] = kwargs.pop('quota_max_objects', None)
         quotas['max_bytes'] = kwargs.pop('quota_max_bytes', None)
         self._set_quotas(pool, quotas)
+        self._size_as_replica(current_pool, kwargs)
         self._set_pool_keys(pool, kwargs)
+
+    @staticmethod
+    def _size_as_replica(current_pool, kwargs):
+        """
+        A pool over several zones refuses a size: its copies are set as
+        replica, the copies in each zone.
+        """
+        num_zones = current_pool.get('num_zones', 1)
+        if 'size' not in kwargs or num_zones <= 1:
+            return
+        size = int(kwargs.pop('size'))
+        if size == current_pool.get('size'):
+            return
+        if size % num_zones:
+            raise DashboardException(
+                msg=f'the size of a pool over {num_zones} zones must be a multiple '
+                    f'of {num_zones}, not {size}',
+                code='pool_size_not_multiple_of_zones', component='pool')
+        kwargs['replica'] = size // num_zones
 
     def _set_pool_keys(self, pool, pool_items):
         def set_key(key, value):
@@ -340,6 +464,8 @@ class PoolUi(Pool):
             "compression_modes": get_config_option_enum('bluestore_compression_mode'),
             "pg_autoscale_default_mode": mgr_config['osd_pool_default_pg_autoscale_mode'],
             "pg_autoscale_modes": get_config_option_enum('osd_pool_default_pg_autoscale_mode'),
+            "ec_optimizations_default": mgr.get_foreign_ceph_option(
+                'mon', 'osd_pool_default_flag_ec_optimizations'),
             "erasure_code_profiles": profiles,
             "used_rules": used_rules,
             "used_profiles": used_profiles,

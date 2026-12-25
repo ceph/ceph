@@ -2,6 +2,8 @@
 STS Lite
 =========
 
+.. deprecated:: Tentacle
+
 Ceph Object Gateway provides support for a subset of Amazon Secure Token Service
 (STS) APIs. STS Lite is an extension of STS and builds upon one of its APIs to
 decrease the load on external IDPs like Keystone and LDAP.
@@ -27,7 +29,7 @@ credentials will have the same permission as that of the AWS credentials.
 Parameters:
     **DurationSeconds** (Integer/ Optional): The duration in seconds for which the
     credentials should remain valid. Its default value is 3600. Its default max
-    value is 43200 which is can be configured using rgw sts max session duration.
+    value is 43200 which can be configured using rgw sts max session duration.
 
     **SerialNumber** (String/ Optional): The Id number of the MFA device associated 
     with the user making the GetSessionToken call.
@@ -61,7 +63,7 @@ needs to use STS Lite in conjunction with Keystone. The complete set of
 configurable options will be::
 
   [client.{your-rgw-name}]
-  rgw_sts_key = {sts key for encrypting/ decrypting the session token, exactly 16 hex characters}
+  rgw_sts_key = {sts key for encrypting/ decrypting the session token, base64 encoded}
   rgw_s3_auth_use_sts = true
 
   rgw keystone url = {keystone server url:keystone server admin port}
@@ -70,34 +72,38 @@ configurable options will be::
   rgw keystone admin domain = {keystone admin domain name}
   rgw keystone api version = {keystone api version}
   rgw keystone implicit tenants = {true for private tenant for each new user}
-  rgw keystone admin password = {keystone service tenant user name}
-  rgw keystone admin user = keystone service tenant user password}
+  rgw keystone admin password = {keystone service tenant user password}
+  rgw keystone admin user = {keystone service tenant user name}
   rgw keystone accepted roles = {accepted user roles}
   rgw keystone token cache size = {number of tokens to cache}
   rgw s3 auth use keystone = true
 
-The details of the integrating ldap with Ceph Object Gateway can be found here:
+The details of integrating Keystone with Ceph Object Gateway can be found here:
 :doc:`keystone`
 
 The complete set of configurables to use STS Lite with LDAP are::
 
   [client.{your-rgw-name}]
-  rgw_sts_key = {sts key for encrypting/ decrypting the session token, exactly 16 hex characters}
+  rgw_sts_key = {sts key for encrypting/ decrypting the session token, base64 encoded}
   rgw_s3_auth_use_sts = true
 
   rgw_s3_auth_use_ldap = true
   rgw_ldap_uri = {LDAP server to use}
   rgw_ldap_binddn = {Distinguished Name (DN) of the service account}
-  rgw_ldap_secret = {password for the service account}
+  rgw_ldap_secret = {path to a file that contains the password of the service account}
   rgw_ldap_searchdn = {base in the directory information tree for searching users}
   rgw_ldap_dnattr = {attribute being used in the constructed search filter to match a username}
   rgw_ldap_searchfilter = {search filter}
 
-The details of the integrating ldap with Ceph Object Gateway can be found here:
+The details of integrating LDAP with Ceph Object Gateway can be found here:
 :doc:`ldap-auth`
 
 Note: By default, STS and S3 APIs co-exist in the same namespace, and both S3
 and STS APIs can be accessed via the same endpoint in Ceph Object Gateway.
+
+A suitable value for rgw_sts_key can be genreated with
+``ceph-authtool --gen-print-key``.
+The encoded key will also include a key type and timestamp.
 
 Example showing how to Use STS Lite with Keystone
 =================================================
@@ -124,7 +130,7 @@ Keystone.
   | user_id    | 40a7140e424f493d8165abc652dc731c                       |
   +------------+--------------------------------------------------------+
 
-2. Use the credentials created in the step 1. to get back a set of temporary
+2. Use the credentials created in step 1 to get back a set of temporary
    credentials using GetSessionToken API.
 
 .. code-block:: python
@@ -145,7 +151,7 @@ Keystone.
         DurationSeconds=43200
     )
 
-3. The temporary credentials obtained in step 2. can be used for making S3 calls:
+3. The temporary credentials obtained in step 2 can be used for making S3 calls:
 
 .. code-block:: python
 

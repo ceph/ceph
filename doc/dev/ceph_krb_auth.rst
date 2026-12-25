@@ -274,7 +274,7 @@ properly:
               checking on systems names and host lookups.
 
     * Whenever possible, in order to avoid a *single point of failure*, set up
-      a *backup, secondary, or slave*, for every piece/part in the
+      a *backup or secondary*, for every piece/part in the
       infrastructure ``(ntp, dns, and kdc servers)``.
 
 
@@ -413,11 +413,11 @@ In order to configure connections (from Ceph nodes) to the KDC:
 
         /var/lib/named/master/mydomain.com
         kerberos                IN A        192.168.10.21
-        kerberos-slave          IN A        192.168.10.22
+        kerberos-replica        IN A        192.168.10.22
         _kerberos               IN TXT      "MYDOMAIN.COM"
         _kerberos._udp          IN SRV      1 0 88 kerberos
         _kerberos._tcp          IN SRV      1 0 88 kerberos
-        _kerberos._udp          IN SRV      20 0 88 kerberos-slave
+        _kerberos._udp          IN SRV      20 0 88 kerberos-replica
         _kerberos-master._udp   IN SRV      0 0 88 kerberos
         _kerberos-adm._tcp      IN SRV      0 0 749 kerberos
         _kpasswd._udp           IN SRV      0 0 464 kerberos
@@ -554,7 +554,7 @@ In order to configure connections (from Ceph nodes) to the KDC:
         ...
 
 
-6. A new *set parameter* was added in Ceph, ``gss ktab client file`` which
+6. A new *set parameter* was added in Ceph, ``gss_ktab_client_file`` which
    points to the keytab file related to the Ceph node *(or principal)* in
    question.
 
@@ -614,10 +614,10 @@ In order to configure connections (from Ceph nodes) to the KDC:
         /etc/ceph/ceph.conf
         [global]
             ...
-            auth cluster required = gss
-            auth service required = gss
-            auth client required = gss
-            gss ktab client file = /{$my_new_location}/{$my_new_ktab_client_file.keytab}
+            auth_cluster_required = gss
+            auth_service_required = gss
+            auth_client_required = gss
+            gss_ktab_client_file = /{$my_new_location}/{$my_new_ktab_client_file.keytab}
             ...
 
 
@@ -831,7 +831,7 @@ These are the basic steps in using the GSS-API:
 ------------------------------
 
 First and foremost, ``this is not a recommendation for a production
-environment``. We are not covering ``Master/Slave replication cluster`` or
+environment``. We are not covering ``primary/replica KDC replication`` or
 anything production environment related (*ntp/chrony, dns, pam/nss, sssd, etc*).
 
 Also, on the server side there might be different dependencies and/or
@@ -1041,11 +1041,11 @@ In order to get a new MIT KDC Server running:
 
         /var/lib/named/master/mydomain.com
         kerberos                IN A        192.168.10.21
-        kerberos-slave          IN A        192.168.10.22
+        kerberos-replica        IN A        192.168.10.22
         _kerberos               IN TXT      "MYDOMAIN.COM"
         _kerberos._udp          IN SRV      1 0 88 kerberos
         _kerberos._tcp          IN SRV      1 0 88 kerberos
-        _kerberos._udp          IN SRV      20 0 88 kerberos-slave
+        _kerberos._udp          IN SRV      20 0 88 kerberos-replica
         _kerberos-master._udp   IN SRV      0 0 88 kerberos
         _kerberos-adm._tcp      IN SRV      0 0 749 kerberos
         _kpasswd._udp           IN SRV      0 0 464 kerberos
@@ -1064,7 +1064,7 @@ In order to get a new MIT KDC Server running:
         ...
         txt-record=_kerberos.mydomain.com,"MYDOMAIN.COM"
         srv-host=_kerberos._udp.mydomain.com,kerberos.mydomain.com,88,1
-        srv-host=_kerberos._udp.mydomain.com,kerberos-2.mydomain.com,88,20
+        srv-host=_kerberos._udp.mydomain.com,kerberos-replica.mydomain.com,88,20
         srv-host=_kerberos-master._udp.mydomain.com,kerberos.mydomain.com,88,0
         srv-host=_kerberos-adm._tcp.mydomain.com,kerberos.mydomain.com,749,0
         srv-host=_kpasswd._udp.mydomain.com,kerberos.mydomain.com,464,0

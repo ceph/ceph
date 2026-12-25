@@ -1,16 +1,29 @@
-
 {
    <allthefrees, so we can behave with tcmalloc>
    Memcheck:Free
    fun:free
-   ...
 }
 {
-   operator delete[] in Rados::shutdown
+   <allthefrees, so we can behave with tcmalloc>
    Memcheck:Free
-   fun:_ZdaPvm
+   fun:_Zda*
+}
+{
+   <newer glibc sized-free entry points confuse valgrind MismatchedFree (e.g. ubuntu 26.04)>
+   Memcheck:Free
+   fun:free_sized
+}
+{
+   <newer glibc sized-free entry points confuse valgrind MismatchedFree (e.g. ubuntu 26.04)>
+   Memcheck:Free
+   fun:free_aligned_sized
+}
+{
+   <ubuntu 26.04: aligned new[]/delete mispaired as MismatchedFree in static destructors at exit>
+   Memcheck:Free
+   fun:_ZdlPvSt11align_val_t
    ...
-   fun:_ZN8librados7v14_2_05Rados8shutdownEv
+   fun:_dl_fini
 }
 {
    older boost mersenne twister uses uninitialized memory for randomness
@@ -184,6 +197,21 @@
    fun:*GetStackTrace*
 }
 {
+   tcmalloc: param points to uninit bytes under call_init (centos9) or call_init.part.0 (jammy)
+   Memcheck:Param
+   write(buf)
+   fun:syscall
+   obj:*libunwind*
+   ...
+   obj:*libunwind*
+   fun:_ULx86_64_step
+   obj:*tcmalloc*
+   obj:*tcmalloc*
+   obj:*tcmalloc*
+   obj:*tcmalloc*
+   fun:call_init*
+}
+{
 	tcmalloc: string
 	Memcheck:Leak
 	...
@@ -196,20 +224,6 @@
 	Memcheck:Leak
 	...
 	fun:*set_flush_on_exit*
-	...
-}
-{
-	libleveldb: ignore all static leveldb leaks
-	Memcheck:Leak
-	...
-	fun:*leveldb*
-	...
-}
-{
-	libleveldb: ignore all dynamic libleveldb leaks
-	Memcheck:Leak
-	...
-	obj:*libleveldb.so*
 	...
 }
 {
@@ -360,21 +374,6 @@
 	...
 }
 {
-	rocksdb thread local singletons
-	Memcheck:Leak
-	...
-	fun:rocksdb::Env::Default()
-	...
-}
-{
-	rocksdb column thread local leaks
-	Memcheck:Leak
-	...
-	fun:rocksdb::ThreadLocalPtr::StaticMeta::SetHandler*
-	fun:rocksdb::ColumnFamilyData::ColumnFamilyData*
-	...
-}
-{
 	rocksdb thread crap
 	Memcheck:Leak
 	...
@@ -397,10 +396,57 @@
 	...
 }
 {
+	rocksdb config parsing
+	Memcheck:Leak
+	...
+	fun:*rocksdb*Configurable*ParseOption*
+	...
+}
+{
+	rocksdb config parsing
+	Memcheck:Leak
+	...
+	fun:*RocksDBStore*ParseOptionsFromString*
+	...
+}
+{
+	rocksdb config parsing
+	Memcheck:Leak
+	...
+	fun:*RocksDBStore*do_open*
+	...
+}
+{
+	rocksdb column family init
+	Memcheck:Leak
+	...
+	fun:*rocksdb*ColumnFamilyOptions*
+	...
+	fun:*RocksDBStore*init*
+	...
+}
+{
+	rocksdb cache get-or-create
+	Memcheck:Leak
+	...
+	fun:*rocksdb*RegisterCacheDeleterRole*
+	...
+	fun:*rocksdb*GetCacheItemHelperForRole*
+	...
+}
+{
 	rocksdb BGThreadWrapper
 	Memcheck:Leak
 	...
 	fun:*BGThreadWrapper*
+	...
+}
+{
+	rocksdb thread pool queue node still queued at shutdown
+	Memcheck:Leak
+	match-leak-kinds: reachable
+	...
+	fun:*rocksdb*ThreadPoolImpl*Submit*
 	...
 }
 {
@@ -409,6 +455,137 @@
 	...
 	fun:*VersionStorageInfo
 	...
+}
+{
+        rocksdb version builder
+        Memcheck:Leak
+        ...
+        fun:*rocksdb*VersionBuilder*Rep*LoadTableHandlers*
+        ...
+}
+{
+        rocksdb ObjectLibrary AddFactory centos 9 leak
+        Memcheck:Leak
+        match-leak-kinds: reachable
+        fun:_Znam
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:_ZN7rocksdb13ObjectLibrary15AddFactoryEntryEPKcOSt10unique_ptrINS0_5EntryESt14default_deleteIS4_EE
+        fun:UnknownInlinedFun
+        fun:_Z41__static_initialization_and_destruction_0ii.constprop.60
+        fun:_sub_I_65535_0.0
+        fun:__libc_start_main@@GLIBC_2.34
+        fun:(below main)
+}
+{
+        rocksdb ObjectLibrary DefaultEv centos 9 leak 1
+        Memcheck:Leak
+        match-leak-kinds: reachable
+        fun:_Znam
+        fun:_ZN7rocksdb13ObjectLibrary7DefaultEv
+        fun:_Z41__static_initialization_and_destruction_0ii.constprop.60
+        fun:_sub_I_65535_0.0
+        fun:__libc_start_main@@GLIBC_2.34
+        fun:(below main)
+}
+{
+        static_initalization_and_destruction centos 9 leak
+        Memcheck:Leak
+        match-leak-kinds: reachable
+        fun:_Znam
+        fun:_Z41__static_initialization_and_destruction_0ii.constprop.140
+        fun:_sub_I_65535_0.0
+        fun:__libc_start_main@@GLIBC_2.34
+        fun:(below main)
+}
+{
+        static_initialization_and_destruction centos 9 leak 2
+        Memcheck:Leak
+        match-leak-kinds: reachable
+        fun:_Znam
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:_ZN7rocksdb13ObjectLibrary12PatternEntryC1ERKS1_
+        fun:UnknownInlinedFun
+        fun:_Z41__static_initialization_and_destruction_0ii.constprop.60
+        fun:_sub_I_65535_0.0
+        fun:__libc_start_main@@GLIBC_2.34
+        fun:(below main)
+}
+{
+        static_initialization_and_destruction centos 9 leak 3
+        Memcheck:Leak
+        match-leak-kinds: reachable
+        fun:_Znam
+        fun:UnknownInlinedFun
+        fun:_Z41__static_initialization_and_destruction_0ii.constprop.60
+        fun:_sub_I_65535_0.0
+        fun:__libc_start_main@@GLIBC_2.34
+        fun:(below main)
+}
+{
+        rocksdb ObjectLibrary AddFactoryEntry centos 9 leak
+        Memcheck:Leak
+        match-leak-kinds: reachable
+        fun:_Zn*m
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:_ZN7rocksdb13ObjectLibrary15AddFactoryEntryEPKcOSt10unique_ptrINS0_5EntryESt14default_deleteIS4_EE
+        fun:UnknownInlinedFun
+        fun:_Z41__static_initialization_and_destruction_0*
+        fun:_sub_I_65535_0.0
+        fun:__libc_start_main@@GLIBC_2.34
+        fun:(below main)
+}
+{
+        HashtableHash_node rocksdb centos 9 leak
+        Memcheck:Leak
+        match-leak-kinds: reachable
+        fun:_Znam
+        fun:UnknownInlinedFun
+        fun:_ZNSt8__detail16_Hashtable_allocISaINS_10_Hash_nodeISt4pairIKjN7rocksdb6DBImpl24MultiGetColumnFamilyDataEELb0EEEEE19_M_allocate_bucketsEm.constprop.0
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:_ZN7rocksdb13ObjectLibrary15AddFactoryEntryEPKcOSt10unique_ptrINS0_5EntryESt14default_deleteIS4_EE
+        fun:UnknownInlinedFun
+        fun:_Z41__static_initialization_and_destruction_0ii.constprop.60
+        fun:_sub_I_65535_0.0
+        fun:__libc_start_main@@GLIBC_2.34
+        fun:(below main)
+}
+{
+        rocksdb ObjectLibrary DefaultEv centos 9 leak 2
+        Memcheck:Leak
+        match-leak-kinds: reachable
+        fun:_Znam
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:UnknownInlinedFun
+        fun:_ZN7rocksdb13ObjectLibrary7DefaultEv
+        fun:_Z41__static_initialization_and_destruction_0ii.constprop.60
+        fun:_sub_I_65535_0.0
+        fun:__libc_start_main@@GLIBC_2.34
+        fun:(below main)
 }
 {
 	libstdc++ leak on xenial
@@ -552,7 +729,19 @@
   fun:*alloc
   ...
   fun:_dlerror_run
-  fun:dlopen@@GLIBC_2.2.5
+  fun:dlopen@@GLIBC_2*
+}
+
+{
+   glibc_2.34+_dlopen reachable leak
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   fun:malloc
+   obj:*/lib*/ld-linux-x86-64.so.2
+   ...
+   fun:_dl_open
+   ...
+   fun:dlopen@@GLIBC_2.34
 }
 
 {
@@ -595,11 +784,82 @@
 }
 
 {
-  ignore *all* ceph-mgr python crap.  this is overkill, but better than nothing
+  Python marshal unicode allocations - direct
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:malloc
+  ...
+  fun:_PyUnicode_FromUCS1.part.0
+  ...
+}
+
+{
+  Python marshal unicode allocations - via r_object
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:malloc
+  ...
+  fun:r_object
+  ...
+}
+
+{
+  Python marshal loads
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:malloc
+  ...
+  fun:marshal_loads
+  ...
+}
+
+{
+  Python obmalloc allocations
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:malloc
+  obj:*/libpython*.so*
+  ...
+}
+
+{
+  Python eval frame
+  Memcheck:Leak
+  match-leak-kinds: all
+  fun:malloc
+  ...
+  fun:_PyEval_EvalFrameDefault
+  ...
+}
+
+{
+  broad fallback for hard-to-match CPython leak stacks seen in ceph-mgr
   Memcheck:Leak
   match-leak-kinds: all
   ...
-  fun:Py*
+  fun:*Py*
+  ...
+}
+
+{
+  mgr lttng dlopen reachable
+  Memcheck:Leak
+  match-leak-kinds: reachable
+  ...
+  fun:dlopen@@GLIBC_2.34
+  fun:lttng_ust__tracepoints__init
+  ...
+}
+
+{
+  mgr lttng fd tracker reachable
+  Memcheck:Leak
+  match-leak-kinds: reachable
+  ...
+  fun:lttng_ust_fd_tracker_init*
+  fun:lttng_ust_common_ctor
+  ...
+  fun:lttng_ust__tracepoints__init
   ...
 }
 
@@ -616,29 +876,212 @@
 }
 
 # "Conditional jump or move depends on uninitialised value(s)" in OpenSSL
-# while using aes-128-gcm with AES-NI enabled. Not observed while running
-# with `OPENSSL_ia32cap="~0x200000200000000"`.
+# https://github.com/openssl/openssl/issues/19719
 {
-   uninitialised gcm.Xi in aes-128-gcm with AES-NI for msgr, part 1
+  uninitialized value in gcm_cipher_internal
+  Memcheck:Cond
+  obj:*libcrypto*
+  ...
+  fun:EVP_DecryptFinal_ex
+  fun:*ceph*crypto*onwire*AES128GCM_OnWireRxHandler*authenticated_decrypt_update_final*
+  ...
+}
+{
+   tracker #62141 : valgrind: UninitCondition under __run_exit_handlers
    Memcheck:Cond
+   fun:free
+   fun:free_res
+   fun:__libc_freeres
+   fun:_vgnU_freeres
+   fun:__run_exit_handlers
+   fun:exit
+   fun:(below main)
+}
+{
+   tracker #65779: __trans_list_add annoyance
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:calloc
+   fun:__trans_list_add
    ...
-   fun:EVP_DecryptFinal_ex
-   fun:_ZN4ceph6crypto6onwire25AES128GCM_OnWireRxHandler34authenticated_decrypt_update_finalEONS_6buffer7v*4listEj
-   fun:_ZN10ProtocolV231handle_read_frame_epilogue_mainEOSt10unique_ptrIN4ceph6buffer7v*8ptr_nodeENS4_8disposerEEi
-   fun:_ZN10ProtocolV216run_continuationER2CtIS_E
-   ...
-   fun:_ZN15AsyncConnection7processEv
-   fun:_ZN11EventCenter14process_eventsEjPNSt6chrono8durationImSt5ratioILl1ELl1000000000EEEE
+   fun:_dl_init
    ...
 }
-
 {
-   uninitialised gcm.Xi in aes-128-gcm with AES-NI for msgr, part 2
-   Memcheck:Cond
-   fun:_ZN4ceph6crypto6onwire25AES128GCM_OnWireRxHandler34authenticated_decrypt_update_finalEONS_6buffer7v*4listEj
-   fun:_ZN10ProtocolV231handle_read_frame_epilogue_mainEOSt10unique_ptrIN4ceph6buffer7v*8ptr_nodeENS4_8disposerEEi
-   fun:_ZN10ProtocolV216run_continuationER2CtIS_E
+   client icu leaks
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   fun:malloc
+   obj:/usr/lib64/libicuuc.so.67.1
    ...
-   fun:_ZN11EventCenter14process_eventsEjPNSt6chrono8durationImSt5ratioILl1ELl1000000000EEEE
+}
+{
+   rgw unclean shutdown one-time leak
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:_Znam
+   fun:_ZN8Objecter15linger_registerERK8object_tRK16object_locator_ti
+   fun:_ZN8neorados5RADOS6watch_ENS_6ObjectENS_9IOContextESt8optionalINSt6chrono8durationIlSt5ratioILl1ELl1EEEEEN3fu27abi_3106detail8functionINSC_6configILb1ELb0ELm16EEENSC_8propertyILb1ELb0EJFvN5boost6system10error_codeEmmmON4ceph6buffer7v15_2_04listEEEEEEENSH_4asio22any_completion_handlerIJFvSJ_mEEEE
+   fun:_ZZZN5boost4asio6detail20awaitable_frame_baseINS0_15any_io_executorEE15await_transformIZNS0_12async_resultINS0_15use_awaitable_tIS3_EEJFvNS_6system10error_codeEmEEE8initiateINS6_INS0_9consign_tIS8_JNS0_19executor_work_guardINS0_10io_context19basic_executor_typeISaIvELm0EEEvvEEEEEJSB_EE12init_wrapperIZN8neorados5RADOS5watchIRKS8_EEDaNSO_6ObjectENSO_9IOContextESt8optionalINSt6chrono8durationIlSt5ratioILl1ELl1EEEEEN3fu27abi_3106detail8functionINS14_6configILb1ELb0ELm16EEENS14_8propertyILb1ELb0EJFvSA_mmmON4ceph6buffer7v15_2_04listEEEEEEEOT_EUlS1I_ST_SU_S1G_E_EEJSt5tupleIJSK_EEST_SU_S1G_EEENS0_9awaitableImS3_EES1H_S8_DpT0_EUlPS1H_E_EEDaS1H_PNSt9enable_ifIXsrSt14is_convertibleINS0_9result_ofIFS1H_PS4_EE4typeEPNS1_16awaitable_threadIS3_EEE5valueEvE4typeEEN6result13await_suspendENSt7__n486116coroutine_handleIvEEENUlPvE_4_FUNES2B_
+   ...
+}
+{
+   OpenSSL EVP_CIPHER_fetch reachable leak via CryptoAES256KRB5 (ceph-mon)
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   ...
+   fun:EVP_CIPHER_fetch
+   ...
+   fun:*CryptoAES256KRB5*get_key_handler_ext*
+   ...
+}
+{
+   OpenSSL reachable leak via HMAC/calc_hmac_sha384 (ceph-mon)
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   ...
+   fun:HMAC
+   fun:*calc_hmac_sha384*
+   ...
+}
+{
+   OpenSSL leak still reachable
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   fun:malloc
+   fun:CRYPTO_malloc
+   ...
+   obj:/usr/lib64/libcrypto*
+   ...
+   fun:*ceph*crypto*onwire*create_handler_pair*
+   ...
+   fun:*Protocol*
+   ...
+}
+{
+   RocksDB ObjectLibrary leak still reachable
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   ...
+   fun:*rocksdb*ObjectLibrary*DefaultEv*
+   fun:*static_initialization_and_destruction*
+}
+{  
+   static_initialization_and_destruction leak variation
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   ...
+   fun:*static_initialization_and_destruction*
+   fun:_sub_I*
+   ...
+}
+{
+   rocksdb leak variation - ObjectLibrary PatternEntry
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   ...
+   fun:UnknownInlinedFun
+   ...
+   fun:*rocksdb*ObjectLibrary*PatternEntry*
+   ...
+   fun:*static_initialization_and_destruction*
+   fun:_sub_I*
+   ...
+}
+{
+   OpenSSL leak variation - realloc create_handler_pair
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   fun:realloc
+   ...
+   fun:*ceph*crypto*onwire*create_handler_pair*
+   ...
+   fun:*Protocol*
+   ...
+}
+{
+   OpenSSL leak variation - CryptoKeyHandler
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   fun:malloc
+   fun:CRYPTO_malloc
+   ...
+   fun:*CryptoKeyHandler*
+   ...
+   fun:*Protocol*
+   ...
+}
+{
+   OpenSSL leak variation - realloc CryptoKeyHandler
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   fun:realloc
+   ...
+   fun:*CryptoKeyHandler*
+   ...
+   fun:*Protocol*
+   ...
+}
+{
+   OpenSSL leak variation - posix_memalign
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   fun:posix_memalign
+   fun:CRYPTO_aligned_alloc
+   ...
+   fun:*ceph*crypto*onwire*create_handler_pair*
+   ...
+   fun:*Protocol*
+   ...
+}
+{
+   rocky10 still reachable rocksdb leak
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   fun:_Znam
+   fun:UnknownInlinedFun
+   fun:_GLOBAL__sub_I_error_handler.cc.lto_priv.0
+   fun:_sub_I_65535_0.0
+   fun:__libc_start_main@@GLIBC_2.34
+   fun:(below main)
+}
+{
+   rocky10 still reachable rocksdb leak (LTO variant without inlined frames)
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   fun:_Znam
+   fun:__static_initialization_and_destruction_0
+   fun:_GLOBAL__sub_I_error_handler.cc.lto_priv.0
+   fun:_sub_I_65535_0.0
+   fun:__libc_start_main@@GLIBC_2.34
+   fun:(below main)
+}
+{
+   librdkafka GSSAPI credential leak in libgssapi_krb5
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:calloc
+   fun:gss_acquire_cred_from
+   fun:gss_acquire_cred
+   ...
+   fun:sasl_client_start
+}
+{
+   lancedb opendal operator registry static init
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:*alloc
+   ...
+   fun:*opendal*register_default_operator_registry*
+   ...
+}
+{
+   lancedb static init, matched by object since the packaged librgw_lancedb.so is stripped
+   Memcheck:Leak
+   match-leak-kinds: possible
+   ...
+   obj:*/librgw_lancedb.so*
+   ...
+   fun:call_init*
    ...
 }

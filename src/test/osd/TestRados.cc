@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 #include "common/Cond.h"
 #include "common/errno.h"
 #include "common/version.h"
@@ -14,6 +15,7 @@
 #include <unistd.h>
 
 #include "test/osd/RadosModel.h"
+#include "test/osd/RadosTestHelpers.h"
 
 using namespace std;
 
@@ -29,18 +31,22 @@ public:
 			bool ec_pool,
 			bool balance_reads,
 			bool localize_reads,
+			uint8_t offlen_randomization_ratio,
 			bool set_redirect,
 			bool set_chunk,
-			bool enable_dedup) :
+			bool enable_dedup,
+			RadosTestContext *context) :
     m_nextop(NULL), m_op(0), m_ops(ops), m_seconds(max_seconds),
     m_objects(objects), m_stats(stats),
     m_total_weight(0),
     m_ec_pool(ec_pool),
     m_balance_reads(balance_reads),
     m_localize_reads(localize_reads),
+    m_offlen_randomization_ratio(offlen_randomization_ratio),
     m_set_redirect(set_redirect),
     m_set_chunk(set_chunk),
-    m_enable_dedup(enable_dedup)
+    m_enable_dedup(enable_dedup),
+    context(context)
   {
     m_start = time(0);
     for (map<TestOpType, unsigned int>::const_iterator it = op_weights.begin();
@@ -72,7 +78,7 @@ public:
 	// make it a long name
 	oid << " " << string(300, 'o');
 	}*/
-      cout << m_op << ": write initial oid " << oid.str() << std::endl;
+      context.cout_prefix() << m_op << ": write initial oid " << oid.str() << std::endl;
       context.oid_not_flushing.insert(oid.str());
       if (m_ec_pool) {
 	return new WriteOp(m_op, &context, oid.str(), true, true);
@@ -143,7 +149,7 @@ public:
       /*if (m_op % 2) {
 	oid << " " << string(300, 'o');
 	}*/
-      cout << m_op << ": write initial oid " << oid.str() << std::endl;
+      context.cout_prefix() << m_op << ": write initial oid " << oid.str() << std::endl;
       context.oid_not_flushing.insert(oid.str());
       if (m_ec_pool) {
 	op = new WriteOp(m_op, &context, oid.str(), true, true);
@@ -164,7 +170,7 @@ public:
           /* previous write is not finished */
           op = NULL;
           m_op--;
-          cout << m_op << " wait for completion of write op! " << std::endl;
+          context.cout_prefix() << m_op << " wait for completion of write op! " << std::endl;
           return true;
         }
 
@@ -176,7 +182,7 @@ public:
 	if ((_oid2) % 2) {
 	  oid2 << " " << string(300, 'm');
 	}
-	cout << m_op << ": " << "copy oid " << oid.str() << " target oid " 
+	context.cout_prefix() << m_op << ": " << "copy oid " << oid.str() << " target oid "
 	      << oid2.str() << std::endl;
 	op = new CopyOp(m_op, &context, oid.str(), oid2.str(), context.low_tier_pool_name);
 	return true;
@@ -196,10 +202,10 @@ public:
 	  /* previous copy is not finished */
 	  op = NULL;
 	  m_op--;
-	  cout << m_op << " retry set_redirect !" << std::endl;
+	  context.cout_prefix() << m_op << " retry set_redirect !" << std::endl;
 	  return true;
 	}
-	cout << m_op << ": " << "set_redirect oid " << oid.str() << " target oid " 
+	context.cout_prefix() << m_op << ": " << "set_redirect oid " << oid.str() << " target oid "
 	      << oid2.str() << std::endl;
 	op = new SetRedirectOp(m_op, &context, oid.str(), oid2.str(), context.pool_name);
 	return true;
@@ -214,7 +220,7 @@ public:
 	  /* previous set-chunk is not finished */
 	  op = NULL;
 	  m_op--;
-	  cout << m_op << " retry set_chunk !" << std::endl;
+	  context.cout_prefix() << m_op << " retry set_chunk !" << std::endl;
 	  return true;
 	}
 	stringstream oid2;
@@ -223,7 +229,7 @@ public:
 	  oid2 << " " << string(300, 'm');
 	}
 
-	cout << m_op << ": " << "set_chunk oid " << oid.str() 
+	context.cout_prefix() << m_op << ": " << "set_chunk oid " << oid.str()
 	     <<  " target oid " << oid2.str()  << std::endl;
 	op = new SetChunkOp(m_op, &context, oid.str(), oid2.str(), m_stats);
 	return true;
@@ -231,12 +237,12 @@ public:
     } else if (m_op == make_manifest_end + 1) {
       int set_size = context.oid_not_in_use.size();
       int set_manifest_size = context.oid_redirect_not_in_use.size();
-      cout << m_op << " oid_not_in_use " << set_size << " oid_redirect_not_in_use " << set_manifest_size <<  std::endl;
+      context.cout_prefix() << m_op << " oid_not_in_use " << set_size << " oid_redirect_not_in_use " << set_manifest_size <<  std::endl;
       /* wait for redirect or set_chunk initialization */
       if (set_size != m_objects || set_manifest_size != 0) {
 	op = NULL;
 	m_op--;
-	cout << m_op << " wait for manifest initialization " << std::endl;
+	context.cout_prefix() << m_op << " wait for manifest initialization " << std::endl;
 	return true;
       }
       for (int t_op = m_objects+1; t_op <= m_objects*2; t_op++) {
@@ -245,7 +251,7 @@ public:
 	if (t_op % 2) {
 	  oid << " " << string(300, 'm');
 	}
-	cout << " redirect_not_in_use: " << oid.str() << std::endl;
+	context.cout_prefix() << " redirect_not_in_use: " << oid.str() << std::endl;
 	context.oid_redirect_not_in_use.insert(oid.str());
       }
     } 
@@ -264,36 +270,36 @@ private:
     case TEST_OP_READ:
       oid = *(rand_choose(context.oid_not_in_use));
       return new ReadOp(m_op, &context, oid, m_balance_reads, m_localize_reads,
-			m_stats);
+		        m_offlen_randomization_ratio, m_stats);
 
     case TEST_OP_WRITE:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "write oid " << oid << " current snap is "
+      context.cout_prefix() << m_op << ": " << "write oid " << oid << " current snap is "
 	   << context.current_snap << std::endl;
       return new WriteOp(m_op, &context, oid, false, false, m_stats);
 
     case TEST_OP_WRITE_EXCL:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "write (excl) oid "
+      context.cout_prefix() << m_op << ": " << "write (excl) oid "
 	   << oid << " current snap is "
 	   << context.current_snap << std::endl;
       return new WriteOp(m_op, &context, oid, false, true, m_stats);
 
     case TEST_OP_WRITESAME:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "writesame oid "
+      context.cout_prefix() << m_op << ": " << "writesame oid "
 	   << oid << " current snap is "
 	   << context.current_snap << std::endl;
       return new WriteSameOp(m_op, &context, oid, m_stats);
 
     case TEST_OP_DELETE:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "delete oid " << oid << " current snap is "
+      context.cout_prefix() << m_op << ": " << "delete oid " << oid << " current snap is "
 	   << context.current_snap << std::endl;
       return new DeleteOp(m_op, &context, oid, m_stats);
 
     case TEST_OP_SNAP_CREATE:
-      cout << m_op << ": " << "snap_create" << std::endl;
+      context.cout_prefix() << m_op << ": " << "snap_create" << std::endl;
       return new SnapCreateOp(m_op, &context, m_stats);
 
     case TEST_OP_SNAP_REMOVE:
@@ -304,33 +310,33 @@ private:
 	int snap = rand_choose(context.snaps)->first;
 	if (context.snaps_in_use.lookup(snap))
 	  continue;  // in use; try again!
-	cout << m_op << ": " << "snap_remove snap " << snap << std::endl;
+	context.cout_prefix() << m_op << ": " << "snap_remove snap " << snap << std::endl;
 	return new SnapRemoveOp(m_op, &context, snap, m_stats);
       }
 
     case TEST_OP_ROLLBACK:
       {
 	string oid = *(rand_choose(context.oid_not_in_use));
-	cout << m_op << ": " << "rollback oid " << oid << " current snap is "
+	context.cout_prefix() << m_op << ": " << "rollback oid " << oid << " current snap is "
 	     << context.current_snap << std::endl;
 	return new RollbackOp(m_op, &context, oid);
       }
 
     case TEST_OP_SETATTR:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "setattr oid " << oid
+      context.cout_prefix() << m_op << ": " << "setattr oid " << oid
 	   << " current snap is " << context.current_snap << std::endl;
       return new SetAttrsOp(m_op, &context, oid, m_stats);
 
     case TEST_OP_RMATTR:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "rmattr oid " << oid
+      context.cout_prefix() << m_op << ": " << "rmattr oid " << oid
 	   << " current snap is " << context.current_snap << std::endl;
       return new RemoveAttrsOp(m_op, &context, oid, m_stats);
 
     case TEST_OP_WATCH:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "watch oid " << oid
+      context.cout_prefix() << m_op << ": " << "watch oid " << oid
 	   << " current snap is " << context.current_snap << std::endl;
       return new WatchOp(m_op, &context, oid, m_stats);
 
@@ -339,21 +345,21 @@ private:
       do {
 	oid2 = *(rand_choose(context.oid_not_in_use));
       } while (oid == oid2);
-      cout << m_op << ": " << "copy_from oid " << oid << " from oid " << oid2
+      context.cout_prefix() << m_op << ": " << "copy_from oid " << oid << " from oid " << oid2
 	   << " current snap is " << context.current_snap << std::endl;
       return new CopyFromOp(m_op, &context, oid, oid2, m_stats);
 
     case TEST_OP_HIT_SET_LIST:
       {
 	uint32_t hash = rjhash32(rand());
-	cout << m_op << ": " << "hit_set_list " << hash << std::endl;
+	context.cout_prefix() << m_op << ": " << "hit_set_list " << hash << std::endl;
 	return new HitSetListOp(m_op, &context, hash, m_stats);
       }
 
     case TEST_OP_UNDIRTY:
       {
 	oid = *(rand_choose(context.oid_not_in_use));
-	cout << m_op << ": " << "undirty oid " << oid << std::endl;
+	context.cout_prefix() << m_op << ": " << "undirty oid " << oid << std::endl;
 	return new UndirtyOp(m_op, &context, oid, m_stats);
       }
 
@@ -383,54 +389,54 @@ private:
 
     case TEST_OP_APPEND:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << "append oid " << oid << " current snap is "
+      context.cout_prefix() << "append oid " << oid << " current snap is "
 	   << context.current_snap << std::endl;
       return new WriteOp(m_op, &context, oid, true, false, m_stats);
 
     case TEST_OP_APPEND_EXCL:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << "append oid (excl) " << oid << " current snap is "
+      context.cout_prefix() << "append oid (excl) " << oid << " current snap is "
 	   << context.current_snap << std::endl;
       return new WriteOp(m_op, &context, oid, true, true, m_stats);
 
     case TEST_OP_CHUNK_READ:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "chunk read oid " << oid << " target oid " << oid2 << std::endl;
+      context.cout_prefix() << m_op << ": " << "chunk read oid " << oid << " target oid " << oid2 << std::endl;
       return new ChunkReadOp(m_op, &context, oid, context.pool_name, false, m_stats);
 
     case TEST_OP_TIER_PROMOTE:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "tier_promote oid " << oid << std::endl;
+      context.cout_prefix() << m_op << ": " << "tier_promote oid " << oid << std::endl;
       return new TierPromoteOp(m_op, &context, oid, m_stats);
 
     case TEST_OP_TIER_FLUSH:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "tier_flush oid " << oid << std::endl;
+      context.cout_prefix() << m_op << ": " << "tier_flush oid " << oid << std::endl;
       return new TierFlushOp(m_op, &context, oid, m_stats);
 
     case TEST_OP_SET_REDIRECT:
       oid = *(rand_choose(context.oid_not_in_use));
       oid2 = *(rand_choose(context.oid_redirect_not_in_use));
-      cout << m_op << ": " << "set_redirect oid " << oid << " target oid " << oid2 << std::endl;
+      context.cout_prefix() << m_op << ": " << "set_redirect oid " << oid << " target oid " << oid2 << std::endl;
       return new SetRedirectOp(m_op, &context, oid, oid2, context.pool_name, m_stats);
 
     case TEST_OP_UNSET_REDIRECT:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "unset_redirect oid " << oid << std::endl;
+      context.cout_prefix() << m_op << ": " << "unset_redirect oid " << oid << std::endl;
       return new UnsetRedirectOp(m_op, &context, oid, m_stats);
 
     case TEST_OP_SET_CHUNK:
       {
 	ceph_assert(m_enable_dedup);
 	oid = *(rand_choose(context.oid_not_in_use));
-	cout << m_op << ": " << "set_chunk oid " << oid 
+	context.cout_prefix() << m_op << ": " << "set_chunk oid " << oid
 	     <<  " target oid " << std::endl;
 	return new SetChunkOp(m_op, &context, oid, "", m_stats);
       }
 
     case TEST_OP_TIER_EVICT:
       oid = *(rand_choose(context.oid_not_in_use));
-      cout << m_op << ": " << "tier_evict oid " << oid << std::endl;
+      context.cout_prefix() << m_op << ": " << "tier_evict oid " << oid << std::endl;
       return new TierEvictOp(m_op, &context, oid, m_stats);
 
     default:
@@ -452,10 +458,60 @@ private:
   bool m_ec_pool;
   bool m_balance_reads;
   bool m_localize_reads;
+  uint8_t m_offlen_randomization_ratio;
   bool m_set_redirect;
   bool m_set_chunk;
   bool m_enable_dedup;
+  RadosTestContext *context;
 };
+
+void usage(const char *prog)
+{
+  cout << "Usage: " << prog << std::endl;
+  cout << "        --op <read|write|write_excl|writesame|delete|snap_create|snap_remove|" << std::endl;
+  cout << "              rollback|setattr|rmattr|watch|copy_from|hit_set_list|is_dirty|" << std::endl;
+  cout << "              undirty|cache_flush|cache_try_flush|cache_evict|append|append_excl|" << std::endl;
+  cout << "              set_redirect|unset_redirect|chunk_read|tier_promote|tier_flush|" << std::endl;
+  cout << "              set_chunk|tier_evict> <weight>" << std::endl;
+  cout << "        [--op <operation_type> <weight> ...]" << std::endl;
+  cout << "        [--pool <pool_name>]" << std::endl;
+  cout << "        [--max-ops <op_count>]" << std::endl;
+  cout << "        [--objects <object_count>]" << std::endl;
+  cout << "        [--max-in-flight <max_concurrent>]" << std::endl;
+  cout << "        [--size <max_size_bytes>]" << std::endl;
+  cout << "        [--min-stride-size <bytes>]" << std::endl;
+  cout << "        [--max-stride-size <bytes>]" << std::endl;
+  cout << "        [--max-seconds <seconds>]" << std::endl;
+  cout << "        [--ec-pool]" << std::endl;
+  cout << "        [--no-omap]" << std::endl;
+  cout << "        [--no-sparse]" << std::endl;
+  cout << "        [--pool-snaps]" << std::endl;
+  cout << "        [--balance-reads]" << std::endl;
+  cout << "        [--localize-reads]" << std::endl;
+  cout << "        [--crush-location <loc>]   set client crush_location for zone-aware reads," << std::endl;
+  cout << "                                   e.g. --crush-location datacenter=zone-0" << std::endl;
+  cout << "        [--offlen_randomization_ratio <0-100>]" << std::endl;
+  cout << "        [--write-fadvise-dontneed]" << std::endl;
+  cout << "        [--max-attr-len <bytes>]" << std::endl;
+  cout << "        [--set_redirect]" << std::endl;
+  cout << "        [--set_chunk]" << std::endl;
+  cout << "        [--low_tier_pool <pool_name>]" << std::endl;
+  cout << "        [--enable_dedup]" << std::endl;
+  cout << "        [--dedup_chunk_algo <fastcdc|fixcdc>]" << std::endl;
+  cout << "        [--dedup_chunk_size <bytes>]" << std::endl;
+  cout << "        [--timestamps]" << std::endl;
+  cout << "        [--migrate-pool]" << std::endl;
+  cout << "        [--migration-enable-ec-optimizations]" << std::endl;
+  cout << "        [--initial-migration-delay <int>]" << std::endl;
+  cout << "        [--migration-interval <int>]" << std::endl;
+  cout << "        [--migration-pg-count <int>]" << std::endl;
+  cout << std::endl;
+  cout << "Model-based RADOS integration stress test. Verifies data correctness by" << std::endl;
+  cout << "comparing object data and metadata returned by RADOS against an in-memory model." << std::endl;
+  cout << std::endl;
+  cout << "At least one --op with a positive weight is required." << std::endl;
+  cout << "See doc/dev/osd_internals/ceph_test_rados.rst for full documentation." << std::endl;
+}
 
 int main(int argc, char **argv)
 {
@@ -518,15 +574,27 @@ int main(int argc, char **argv)
   bool no_sparse = false;
   bool balance_reads = false;
   bool localize_reads = false;
+  uint64_t min_split_size = UINT64_MAX;
+  string crush_location;  // --crush-location value; sets crush_location config key
+  uint8_t offlen_randomization_ratio = 50;
   bool set_redirect = false;
   bool set_chunk = false;
   bool enable_dedup = false;
+  bool timestamp = false;
   string chunk_algo = "";
   string chunk_size = "";
-
+  size_t max_attr_len = 20000;
+  bool migrate_pool = false;
+  bool migration_ec_opts = false;
+  int migration_interval = 60;
+  std::optional<int> migration_pg_num;
+  int initial_migration_delay = 0;
 
   for (int i = 1; i < argc; ++i) {
-    if (strcmp(argv[i], "--max-ops") == 0)
+    if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+      usage(argv[0]);
+      exit(0);
+    } else if (strcmp(argv[i], "--max-ops") == 0)
       ops = atoi(argv[++i]);
     else if (strcmp(argv[i], "--pool") == 0)
       pool_name = argv[++i];
@@ -548,19 +616,31 @@ int main(int argc, char **argv)
       no_sparse = true;
     else if (strcmp(argv[i], "--balance-reads") == 0)
       balance_reads = true;
+    else if (strcmp(argv[i], "--min-split-size") == 0)
+      min_split_size = atoi(argv[++i]);
     else if (strcmp(argv[i], "--localize-reads") == 0)
       localize_reads = true;
+    else if (strcmp(argv[i], "--crush-location") == 0) {
+      if (i + 1 >= argc) {
+        cerr << "Missing argument after --crush-location" << std::endl;
+        usage(argv[0]);
+        exit(1);
+      }
+      crush_location = argv[++i];
+    } else if (strcmp(argv[i], "--offlen_randomization_ratio") == 0)
+      offlen_randomization_ratio = atoi(argv[++i]);
     else if (strcmp(argv[i], "--pool-snaps") == 0)
       pool_snaps = true;
     else if (strcmp(argv[i], "--write-fadvise-dontneed") == 0)
       write_fadvise_dontneed = true;
+    else if (strcmp(argv[i], "--max-attr-len") == 0)
+      max_attr_len = atoi(argv[++i]);
     else if (strcmp(argv[i], "--ec-pool") == 0) {
       if (!op_weights.empty()) {
 	cerr << "--ec-pool must be specified prior to any ops" << std::endl;
 	exit(1);
       }
       ec_pool = true;
-      no_omap = true;
       no_sparse = true;
     } else if (strcmp(argv[i], "--op") == 0) {
       i++;
@@ -627,8 +707,21 @@ int main(int argc, char **argv)
       chunk_algo = chunk_algo_types[j].name;
     } else if (strcmp(argv[i], "--dedup_chunk_size") == 0) {
       chunk_size = argv[++i];
+    } else if (strcmp(argv[i], "--timestamps") == 0) {
+      timestamp = true;
+    } else if (strcmp(argv[i], "--migrate-pool") == 0) {
+      migrate_pool = true;
+    } else if (strcmp(argv[i], "--migration-enable-ec-optimizations") == 0) {
+      migration_ec_opts = true;
+    } else if (strcmp(argv[i], "--initial-migration-delay") == 0) {
+      initial_migration_delay = atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--migration-interval") == 0) {
+      migration_interval = atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--migration-pg-count") == 0) {
+      migration_pg_num = atoi(argv[++i]);
     } else {
       cerr << "unknown arg " << argv[i] << std::endl;
+      usage(argv[0]);
       exit(1);
     }
   }
@@ -698,8 +791,17 @@ int main(int argc, char **argv)
     write_fadvise_dontneed,
     low_tier_pool_name,
     enable_dedup,
+    timestamp,
     chunk_algo,
     chunk_size,
+    max_attr_len,
+    migrate_pool,
+    migration_ec_opts,
+    migration_interval,
+    migration_pg_num,
+    initial_migration_delay,
+    min_split_size,
+    crush_location,
     id);
 
   TestOpStat stats;
@@ -707,13 +809,28 @@ int main(int argc, char **argv)
     ops, objects,
     op_weights, &stats, max_seconds,
     ec_pool, balance_reads, localize_reads,
-    set_redirect, set_chunk, enable_dedup);
+    offlen_randomization_ratio,
+    set_redirect, set_chunk, enable_dedup, &context);
   int r = context.init();
   if (r < 0) {
     cerr << "Error initializing rados test context: "
 	 << cpp_strerror(r) << std::endl;
     exit(1);
   }
+
+  // Query pool's supports_omap flag if user didn't explicitly set --no-omap
+  if (!no_omap) {
+    auto result = query_pool_flag(pool_name, "supports_omap", context.rados);
+    if (!result) {
+      cerr << "Warning: failed to query supports_omap for pool " << pool_name
+           << ": " << cpp_strerror(result.error()) << std::endl;
+    } else if (!result.value()) {
+      cout << "Pool " << pool_name << " does not support omap, setting no_omap=true" << std::endl;
+      no_omap = true;
+      context.set_no_omap(true);
+    }
+  }
+
   context.loop(&gen);
   if (enable_dedup) {
     if (!context.check_chunks_refcount(context.low_tier_io_ctx, context.io_ctx)) {

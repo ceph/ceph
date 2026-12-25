@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 /** \file
  *
@@ -29,10 +29,12 @@
 
 #include <algorithm>
 #include <errno.h>
+#include <iomanip>
 #include <sstream>
 
 #include "include/uuid.h"
 #include "common/bit_vector.hpp"
+#include "common/Clock.h" // for ceph_clock_now()
 #include "common/errno.h"
 #include "objclass/objclass.h"
 #include "osd/osd_types.h"
@@ -1134,7 +1136,7 @@ int get_protection_status(cls_method_context_t hctx, bufferlist *in,
 }
 
 /**
- * set the proctection status of a snapshot
+ * set the protection status of a snapshot
  *
  * Input:
  * @param snapid (uint64_t) which snapshot to set the status of
@@ -3002,7 +3004,7 @@ static int dir_remove_image_helper(cls_method_context_t hctx,
  * Rename an image in the directory, updating both indexes
  * atomically. This can't be done from the client calling
  * dir_add_image and dir_remove_image in one transaction because the
- * results of the first method are not visibale to later steps.
+ * results of the first method are not visible to later steps.
  *
  * Input:
  * @param src original name of the image
@@ -4624,6 +4626,7 @@ static const std::string STATUS_GLOBAL_KEY_PREFIX("status_global_");
 static const std::string REMOTE_STATUS_GLOBAL_KEY_PREFIX("remote_status_global_");
 static const std::string INSTANCE_KEY_PREFIX("instance_");
 static const std::string MIRROR_IMAGE_MAP_KEY_PREFIX("image_map_");
+static const std::string REMOTE_NAMESPACE("remote_namespace");
 
 std::string peer_key(const std::string &uuid) {
   return PEER_KEY_PREFIX + uuid;
@@ -5070,7 +5073,8 @@ int image_status_set(cls_method_context_t hctx, const string &global_image_id,
   if (r < 0) {
     return 0;
   }
-  if (mirror_image.state != cls::rbd::MIRROR_IMAGE_STATE_ENABLED) {
+  if (mirror_image.state != cls::rbd::MIRROR_IMAGE_STATE_ENABLED &&
+      mirror_image.state != cls::rbd::MIRROR_IMAGE_STATE_CREATING) {
     return 0;
   }
 
@@ -5720,24 +5724,6 @@ int image_snapshot_unlink_peer(cls_method_context_t hctx,
     return -ENOENT;
   }
 
-  if (mirror_ns->mirror_peer_uuids.size() == 1) {
-    // if this is the last peer to unlink and we have at least one additional
-    // newer mirror snapshot, return a special error to inform the caller it
-    // should remove the snapshot instead.
-    auto search_lambda = [snap_id](const cls_rbd_snap& snap_meta) {
-      if (snap_meta.id > snap_id &&
-          std::holds_alternative<cls::rbd::MirrorSnapshotNamespace>(
-                   snap_meta.snapshot_namespace)) {
-        return -EEXIST;
-      }
-      return 0;
-    };
-    r = image::snapshot::iterate(hctx, search_lambda);
-    if (r == -EEXIST) {
-      return -ERESTART;
-    }
-  }
-
   mirror_ns->mirror_peer_uuids.erase(mirror_peer_uuid);
 
   r = image::snapshot::write(hctx, snap_key, std::move(snap));
@@ -5892,6 +5878,7 @@ int mirror_mode_set(cls_method_context_t hctx, bufferlist *in,
     break;
   case cls::rbd::MIRROR_MODE_IMAGE:
   case cls::rbd::MIRROR_MODE_POOL:
+  case cls::rbd::MIRROR_MODE_INIT_ONLY:
     enabled = true;
     break;
   default:
@@ -5938,6 +5925,55 @@ int mirror_mode_set(cls_method_context_t hctx, bufferlist *in,
     if (r < 0) {
       return r;
     }
+
+    r = remove_key(hctx, mirror::REMOTE_NAMESPACE);
+    if (r < 0) {
+      return r;
+    }
+  }
+  return 0;
+}
+
+int mirror_remote_namespace_get(cls_method_context_t hctx, bufferlist *in,
+                                bufferlist *out) {
+  std::string mirror_ns_decode;
+  int r = read_key(hctx, mirror::REMOTE_NAMESPACE, &mirror_ns_decode);
+  if (r < 0) {
+    return r;
+  }
+
+  encode(mirror_ns_decode, *out);
+  return 0;
+}
+
+int mirror_remote_namespace_set(cls_method_context_t hctx, bufferlist *in,
+                                bufferlist *out) {
+  std::string mirror_namespace;
+  try {
+    auto bl_it = in->cbegin();
+    decode(mirror_namespace, bl_it);
+  } catch (const ceph::buffer::error &err) {
+    return -EINVAL;
+  }
+
+  uint32_t mirror_mode;
+  int r = read_key(hctx, mirror::MODE, &mirror_mode);
+  if (r < 0 && r != -ENOENT) {
+    return r;
+  } else if (r == 0 && (mirror_mode != cls::rbd::MIRROR_MODE_DISABLED &&
+                        mirror_mode != cls::rbd::MIRROR_MODE_INIT_ONLY)) {
+    CLS_ERR("cannot set mirror remote namespace while mirroring enabled");
+    return -EINVAL;
+  }
+
+  bufferlist bl;
+  encode(mirror_namespace, bl);
+
+  r = cls_cxx_map_set_val(hctx, mirror::REMOTE_NAMESPACE, &bl);
+  if (r < 0) {
+    CLS_ERR("error setting mirror remote namespace: %s",
+            cpp_strerror(r).c_str());
+    return r;
   }
   return 0;
 }
@@ -6800,7 +6836,7 @@ int mirror_image_snapshot_unlink_peer(cls_method_context_t hctx, bufferlist *in,
 /**
  * Input:
  * @param snap_id: snapshot id
- * @param complete: true if shapshot fully copied/complete
+ * @param complete: true if snapshot fully copied/complete
  * @param last_copied_object_number: last copied object number
  *
  * Output:
@@ -6916,6 +6952,8 @@ int dir_remove(cls_method_context_t hctx,
 }
 
 static const string RBD_GROUP_SNAP_KEY_PREFIX = "snapshot_";
+static const string RBD_GROUP_SNAP_ORDER_KEY_PREFIX = "snap_order_";
+static const string RBD_GROUP_SNAP_MAX_ORDER_KEY = "snap_max_order";
 
 std::string snap_key(const std::string &snap_id) {
   ostringstream oss;
@@ -6923,10 +6961,19 @@ std::string snap_key(const std::string &snap_id) {
   return oss.str();
 }
 
+std::string snap_order_key(const std::string &snap_id) {
+  ostringstream oss;
+  oss << RBD_GROUP_SNAP_ORDER_KEY_PREFIX << snap_id;
+  return oss.str();
+}
+
+std::string snap_id_from_order_key(const string &key) {
+  return key.substr(RBD_GROUP_SNAP_ORDER_KEY_PREFIX.size());
+}
+
 int snap_list(cls_method_context_t hctx, cls::rbd::GroupSnapshot start_after,
               uint64_t max_return,
-              std::vector<cls::rbd::GroupSnapshot> *group_snaps)
-{
+              std::vector<cls::rbd::GroupSnapshot> *group_snaps) {
   int max_read = RBD_MAX_KEYS_READ;
   std::map<string, bufferlist> vals;
   string last_read = snap_key(start_after.id);
@@ -6959,6 +7006,8 @@ int snap_list(cls_method_context_t hctx, cls::rbd::GroupSnapshot start_after,
 
     if (!vals.empty()) {
       last_read = vals.rbegin()->first;
+    } else {
+      ceph_assert(!more);
     }
   } while (more && (group_snaps->size() < max_return));
 
@@ -7475,14 +7524,62 @@ int group_snap_set(cls_method_context_t hctx,
     if (r < 0 && r != -ENOENT) {
       return r;
     } else if (r >= 0) {
+      CLS_ERR("snap key already exists : %s", key.c_str());
       return -EEXIST;
+    }
+
+    std::string order_key = group::snap_order_key(group_snap.id);
+    r = cls_cxx_map_get_val(hctx, order_key, &snap_bl);
+    if (r < 0 && r != -ENOENT) {
+      return r;
+    } else if (r >= 0) {
+      CLS_ERR("order key already exists : %s", order_key.c_str());
+      return -EEXIST;
+    }
+
+    uint64_t max_order = 0;
+    r = read_key(hctx, group::RBD_GROUP_SNAP_MAX_ORDER_KEY, &max_order);
+    if (r < 0 && r != -ENOENT) {
+      return r;
+    }
+
+    bufferlist bl;
+    encode(++max_order, bl);
+    r = cls_cxx_map_set_val(hctx, group::RBD_GROUP_SNAP_MAX_ORDER_KEY, &bl);
+    if (r < 0) {
+      CLS_ERR("error setting key: %s : %s",
+              group::RBD_GROUP_SNAP_MAX_ORDER_KEY.c_str(),
+              cpp_strerror(r).c_str());
+      return r;
+    }
+
+    r = cls_cxx_map_set_val(hctx, order_key, &bl);
+    if (r < 0) {
+      CLS_ERR("error setting key: %s : %s", order_key.c_str(),
+              cpp_strerror(r).c_str());
+      return r;
+    }
+  } else {
+    bufferlist snap_bl;
+    r = cls_cxx_map_get_val(hctx, key, &snap_bl);
+    if (r == -ENOENT) {
+      CLS_ERR("snap key does not exist : %s", key.c_str());
+      return -EINVAL;
+    } else if (r < 0) {
+      CLS_ERR("error reading key: %s : %s", key.c_str(),
+              cpp_strerror(r).c_str());
+      return r;
     }
   }
 
   bufferlist obl;
   encode(group_snap, obl);
   r = cls_cxx_map_set_val(hctx, key, &obl);
-  return r;
+  if (r < 0) {
+    CLS_ERR("error setting key: %s : %s", key.c_str(), cpp_strerror(r).c_str());
+    return r;
+  }
+  return 0;
 }
 
 /**
@@ -7510,7 +7607,21 @@ int group_snap_remove(cls_method_context_t hctx,
 
   CLS_LOG(20, "removing snapshot with key %s", snap_key.c_str());
   int r = cls_cxx_map_remove_key(hctx, snap_key);
-  return r;
+  if (r < 0) {
+    CLS_ERR("error removing snapshot with key %s : %s", snap_key.c_str(),
+            cpp_strerror(r).c_str());
+    return r;
+  }
+
+  std::string snap_order_key = group::snap_order_key(snap_id);
+  r = cls_cxx_map_remove_key(hctx, snap_order_key);
+  if (r < 0 && r != -ENOENT) {
+    CLS_ERR("error removing snapshot order key %s : %s", snap_order_key.c_str(),
+            cpp_strerror(r).c_str());
+    return r;
+  }
+
+  return 0;
 }
 
 /**
@@ -7584,10 +7695,67 @@ int group_snap_list(cls_method_context_t hctx,
     return -EINVAL;
   }
   std::vector<cls::rbd::GroupSnapshot> group_snaps;
-  group::snap_list(hctx, start_after, max_return, &group_snaps);
+  int r = group::snap_list(hctx, start_after, max_return, &group_snaps);
+  if (r < 0) {
+    return r;
+  }
 
   encode(group_snaps, *out);
 
+  return 0;
+}
+
+int group_snap_list_order(cls_method_context_t hctx,
+                          bufferlist *in, bufferlist *out)
+{
+  CLS_LOG(20, "group_snap_list_order");
+
+  std::string start_after;
+  uint64_t max_return;
+  try {
+    auto iter = in->cbegin();
+    decode(start_after, iter);
+    decode(max_return, iter);
+  } catch (const ceph::buffer::error &err) {
+    return -EINVAL;
+  }
+
+  std::map<std::string, uint64_t> group_snaps_order;
+  int max_read = RBD_MAX_KEYS_READ;
+  bool more;
+  std::string last_read = group::snap_order_key(start_after);
+  std::map<std::string, bufferlist> vals;
+
+  do {
+    int r = cls_cxx_map_get_vals(hctx, last_read,
+                                 group::RBD_GROUP_SNAP_ORDER_KEY_PREFIX,
+                                 max_read, &vals, &more);
+    if (r < 0) {
+      CLS_ERR("error getting snapshot orders: %s", cpp_strerror(r).c_str());
+      return r;
+    }
+
+    for (auto it = vals.begin();
+         it != vals.end() && group_snaps_order.size() < max_return; ++it) {
+      std::string snap_id = group::snap_id_from_order_key(it->first);
+      auto iter = it->second.cbegin();
+      uint64_t order;
+      try {
+        decode(order, iter);
+      } catch (const ceph::buffer::error &err) {
+        CLS_ERR("error decoding snapshot order: %s", snap_id.c_str());
+        return -EIO;
+      }
+      group_snaps_order[snap_id] = order;
+    }
+    if (!vals.empty()) {
+      last_read = vals.rbegin()->first;
+    } else {
+      ceph_assert(!more);
+    }
+  } while (more && (group_snaps_order.size() < max_return));
+
+  encode(group_snaps_order, *out);
   return 0;
 }
 
@@ -8096,7 +8264,7 @@ int sparsify(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 
 CLS_INIT(rbd)
 {
-  CLS_LOG(20, "Loaded rbd class!");
+  CLS_LOG(0, "Loaded rbd class!");
 
   cls_handle_t h_class;
   cls_method_handle_t h_create;
@@ -8175,6 +8343,8 @@ CLS_INIT(rbd)
   cls_method_handle_t h_mirror_uuid_set;
   cls_method_handle_t h_mirror_mode_get;
   cls_method_handle_t h_mirror_mode_set;
+  cls_method_handle_t h_mirror_remote_namespace_get;
+  cls_method_handle_t h_mirror_remote_namespace_set;
   cls_method_handle_t h_mirror_peer_ping;
   cls_method_handle_t h_mirror_peer_list;
   cls_method_handle_t h_mirror_peer_add;
@@ -8217,6 +8387,7 @@ CLS_INIT(rbd)
   cls_method_handle_t h_group_snap_remove;
   cls_method_handle_t h_group_snap_get_by_id;
   cls_method_handle_t h_group_snap_list;
+  cls_method_handle_t h_group_snap_list_order;
   cls_method_handle_t h_trash_add;
   cls_method_handle_t h_trash_remove;
   cls_method_handle_t h_trash_list;
@@ -8230,416 +8401,169 @@ CLS_INIT(rbd)
   cls_method_handle_t h_assert_snapc_seq;
   cls_method_handle_t h_sparsify;
 
-  cls_register("rbd", &h_class);
-  cls_register_cxx_method(h_class, "create",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  create, &h_create);
-  cls_register_cxx_method(h_class, "get_features",
-			  CLS_METHOD_RD,
-			  get_features, &h_get_features);
-  cls_register_cxx_method(h_class, "set_features",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  set_features, &h_set_features);
-  cls_register_cxx_method(h_class, "get_size",
-			  CLS_METHOD_RD,
-			  get_size, &h_get_size);
-  cls_register_cxx_method(h_class, "set_size",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  set_size, &h_set_size);
-  cls_register_cxx_method(h_class, "get_snapcontext",
-			  CLS_METHOD_RD,
-			  get_snapcontext, &h_get_snapcontext);
-  cls_register_cxx_method(h_class, "get_object_prefix",
-			  CLS_METHOD_RD,
-			  get_object_prefix, &h_get_object_prefix);
-  cls_register_cxx_method(h_class, "get_data_pool", CLS_METHOD_RD,
-                          get_data_pool, &h_get_data_pool);
-  cls_register_cxx_method(h_class, "get_snapshot_name",
-			  CLS_METHOD_RD,
-			  get_snapshot_name, &h_get_snapshot_name);
-  cls_register_cxx_method(h_class, "get_snapshot_timestamp",
-			  CLS_METHOD_RD,
-			  get_snapshot_timestamp, &h_get_snapshot_timestamp);
-  cls_register_cxx_method(h_class, "snapshot_get",
-                          CLS_METHOD_RD,
-                          snapshot_get, &h_snapshot_get);
-  cls_register_cxx_method(h_class, "snapshot_add",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  snapshot_add, &h_snapshot_add);
-  cls_register_cxx_method(h_class, "snapshot_remove",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  snapshot_remove, &h_snapshot_remove);
-  cls_register_cxx_method(h_class, "snapshot_rename",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  snapshot_rename, &h_snapshot_rename);
-  cls_register_cxx_method(h_class, "snapshot_trash_add",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          snapshot_trash_add, &h_snapshot_trash_add);
-  cls_register_cxx_method(h_class, "get_all_features",
-			  CLS_METHOD_RD,
-			  get_all_features, &h_get_all_features);
+  using namespace cls::rbd;
+  cls_register(ClassId::name, &h_class);
+
+  ClassRegistrar<ClassId> cls(h_class);
+  
+
+  cls.register_cxx_method(method::create, create, &h_create);
+  cls.register_cxx_method(method::get_features, get_features, &h_get_features);
+  cls.register_cxx_method(method::set_features, set_features, &h_set_features);
+  cls.register_cxx_method(method::get_size, get_size, &h_get_size);
+  cls.register_cxx_method(method::set_size, set_size, &h_set_size);
+  cls.register_cxx_method(method::get_snapcontext, get_snapcontext, &h_get_snapcontext);
+  cls.register_cxx_method(method::get_object_prefix, get_object_prefix, &h_get_object_prefix);
+  cls.register_cxx_method(method::get_data_pool, get_data_pool, &h_get_data_pool);
+  cls.register_cxx_method(method::get_snapshot_name, get_snapshot_name, &h_get_snapshot_name);
+  cls.register_cxx_method(method::get_snapshot_timestamp, get_snapshot_timestamp, &h_get_snapshot_timestamp);
+  cls.register_cxx_method(method::snapshot_get, snapshot_get, &h_snapshot_get);
+  cls.register_cxx_method(method::snapshot_add, snapshot_add, &h_snapshot_add);
+  cls.register_cxx_method(method::snapshot_remove, snapshot_remove, &h_snapshot_remove);
+  cls.register_cxx_method(method::snapshot_rename, snapshot_rename, &h_snapshot_rename);
+  cls.register_cxx_method(method::snapshot_trash_add, snapshot_trash_add, &h_snapshot_trash_add);
+  cls.register_cxx_method(method::get_all_features, get_all_features, &h_get_all_features);
 
   // NOTE: deprecate v1 parent APIs after mimic EOLed
-  cls_register_cxx_method(h_class, "get_parent",
-			  CLS_METHOD_RD,
-			  get_parent, &h_get_parent);
-  cls_register_cxx_method(h_class, "set_parent",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  set_parent, &h_set_parent);
-  cls_register_cxx_method(h_class, "remove_parent",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  remove_parent, &h_remove_parent);
+  cls.register_cxx_method(method::get_parent, get_parent, &h_get_parent);
+  cls.register_cxx_method(method::set_parent, set_parent, &h_set_parent);
+  cls.register_cxx_method(method::remove_parent, remove_parent, &h_remove_parent);
 
-  cls_register_cxx_method(h_class, "parent_get",
-                          CLS_METHOD_RD, parent_get, &h_parent_get);
-  cls_register_cxx_method(h_class, "parent_overlap_get",
-                          CLS_METHOD_RD, parent_overlap_get,
-                          &h_parent_overlap_get);
-  cls_register_cxx_method(h_class, "parent_attach",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          parent_attach, &h_parent_attach);
-  cls_register_cxx_method(h_class, "parent_detach",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          parent_detach, &h_parent_detach);
+  // Parent/Layering (V2 APIs)
+  cls.register_cxx_method(method::parent_get, parent_get, &h_parent_get);
+  cls.register_cxx_method(method::parent_overlap_get, parent_overlap_get, &h_parent_overlap_get);
+  cls.register_cxx_method(method::parent_attach, parent_attach, &h_parent_attach);
+  cls.register_cxx_method(method::parent_detach, parent_detach, &h_parent_detach);
 
-  cls_register_cxx_method(h_class, "set_protection_status",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  set_protection_status, &h_set_protection_status);
-  cls_register_cxx_method(h_class, "get_protection_status",
-			  CLS_METHOD_RD,
-			  get_protection_status, &h_get_protection_status);
-  cls_register_cxx_method(h_class, "get_stripe_unit_count",
-			  CLS_METHOD_RD,
-			  get_stripe_unit_count, &h_get_stripe_unit_count);
-  cls_register_cxx_method(h_class, "set_stripe_unit_count",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  set_stripe_unit_count, &h_set_stripe_unit_count);
-  cls_register_cxx_method(h_class, "get_create_timestamp",
-                          CLS_METHOD_RD,
-                          get_create_timestamp, &h_get_create_timestamp);
-  cls_register_cxx_method(h_class, "get_access_timestamp",
-                          CLS_METHOD_RD,
-                          get_access_timestamp, &h_get_access_timestamp);
-  cls_register_cxx_method(h_class, "get_modify_timestamp",
-                          CLS_METHOD_RD,
-                          get_modify_timestamp, &h_get_modify_timestamp);
-  cls_register_cxx_method(h_class, "get_flags",
-                          CLS_METHOD_RD,
-                          get_flags, &h_get_flags);
-  cls_register_cxx_method(h_class, "set_flags",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          set_flags, &h_set_flags);
-  cls_register_cxx_method(h_class, "op_features_get", CLS_METHOD_RD,
-                          op_features_get, &h_op_features_get);
-  cls_register_cxx_method(h_class, "op_features_set",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          op_features_set, &h_op_features_set);
-  cls_register_cxx_method(h_class, "metadata_list",
-                          CLS_METHOD_RD,
-			  metadata_list, &h_metadata_list);
-  cls_register_cxx_method(h_class, "metadata_set",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-			  metadata_set, &h_metadata_set);
-  cls_register_cxx_method(h_class, "metadata_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-			  metadata_remove, &h_metadata_remove);
-  cls_register_cxx_method(h_class, "metadata_get",
-                          CLS_METHOD_RD,
-			  metadata_get, &h_metadata_get);
-  cls_register_cxx_method(h_class, "snapshot_get_limit",
-			  CLS_METHOD_RD,
-			  snapshot_get_limit, &h_snapshot_get_limit);
-  cls_register_cxx_method(h_class, "snapshot_set_limit",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  snapshot_set_limit, &h_snapshot_set_limit);
-  cls_register_cxx_method(h_class, "child_attach",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          child_attach, &h_child_attach);
-  cls_register_cxx_method(h_class, "child_detach",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          child_detach, &h_child_detach);
-  cls_register_cxx_method(h_class, "children_list",
-                          CLS_METHOD_RD,
-                          children_list, &h_children_list);
-  cls_register_cxx_method(h_class, "migration_set",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          migration_set, &h_migration_set);
-  cls_register_cxx_method(h_class, "migration_set_state",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          migration_set_state, &h_migration_set_state);
-  cls_register_cxx_method(h_class, "migration_get",
-                          CLS_METHOD_RD,
-                          migration_get, &h_migration_get);
-  cls_register_cxx_method(h_class, "migration_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          migration_remove, &h_migration_remove);
+  cls.register_cxx_method(method::set_protection_status, set_protection_status, &h_set_protection_status);
+  cls.register_cxx_method(method::get_protection_status, get_protection_status, &h_get_protection_status);
+  cls.register_cxx_method(method::get_stripe_unit_count, get_stripe_unit_count, &h_get_stripe_unit_count);
+  cls.register_cxx_method(method::set_stripe_unit_count, set_stripe_unit_count, &h_set_stripe_unit_count);
+  cls.register_cxx_method(method::get_create_timestamp, get_create_timestamp, &h_get_create_timestamp);
+  cls.register_cxx_method(method::get_access_timestamp, get_access_timestamp, &h_get_access_timestamp);
+  cls.register_cxx_method(method::get_modify_timestamp, get_modify_timestamp, &h_get_modify_timestamp);
+  cls.register_cxx_method(method::get_flags, get_flags, &h_get_flags);
+  cls.register_cxx_method(method::set_flags, set_flags, &h_set_flags);
+  cls.register_cxx_method(method::op_features_get, op_features_get, &h_op_features_get);
+  cls.register_cxx_method(method::op_features_set, op_features_set, &h_op_features_set);
+  cls.register_cxx_method(method::metadata_list, metadata_list, &h_metadata_list);
+  cls.register_cxx_method(method::metadata_set, metadata_set, &h_metadata_set);
+  cls.register_cxx_method(method::metadata_remove, metadata_remove, &h_metadata_remove);
+  cls.register_cxx_method(method::metadata_get, metadata_get, &h_metadata_get);
+  cls.register_cxx_method(method::snapshot_get_limit, snapshot_get_limit, &h_snapshot_get_limit);
+  cls.register_cxx_method(method::snapshot_set_limit, snapshot_set_limit, &h_snapshot_set_limit);
+  cls.register_cxx_method(method::child_attach, child_attach, &h_child_attach);
+  cls.register_cxx_method(method::child_detach, child_detach, &h_child_detach);
+  cls.register_cxx_method(method::children_list, children_list, &h_children_list);
+  cls.register_cxx_method(method::migration_set, migration_set, &h_migration_set);
+  cls.register_cxx_method(method::migration_set_state, migration_set_state, &h_migration_set_state);
+  cls.register_cxx_method(method::migration_get, migration_get, &h_migration_get);
+  cls.register_cxx_method(method::migration_remove, migration_remove, &h_migration_remove);
 
-  cls_register_cxx_method(h_class, "set_modify_timestamp",
-	            	  CLS_METHOD_RD | CLS_METHOD_WR,
-                          set_modify_timestamp, &h_set_modify_timestamp);
+  cls.register_cxx_method(method::set_modify_timestamp, set_modify_timestamp, &h_set_modify_timestamp);
 
-  cls_register_cxx_method(h_class, "set_access_timestamp",
-	            	  CLS_METHOD_RD | CLS_METHOD_WR,
-                          set_access_timestamp, &h_set_access_timestamp);
+  cls.register_cxx_method(method::set_access_timestamp, set_access_timestamp, &h_set_access_timestamp);
 
-  /* methods for the rbd_children object */
-  cls_register_cxx_method(h_class, "add_child",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  add_child, &h_add_child);
-  cls_register_cxx_method(h_class, "remove_child",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  remove_child, &h_remove_child);
-  cls_register_cxx_method(h_class, "get_children",
-			  CLS_METHOD_RD,
-			  get_children, &h_get_children);
+  cls.register_cxx_method(method::add_child, add_child, &h_add_child);
+  cls.register_cxx_method(method::remove_child, remove_child, &h_remove_child);
+  cls.register_cxx_method(method::get_children, get_children, &h_get_children);
 
   /* methods for the rbd_id.$image_name objects */
-  cls_register_cxx_method(h_class, "get_id",
-			  CLS_METHOD_RD,
-			  get_id, &h_get_id);
-  cls_register_cxx_method(h_class, "set_id",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  set_id, &h_set_id);
+  cls.register_cxx_method(method::get_id, get_id, &h_get_id);
+  cls.register_cxx_method(method::set_id, set_id, &h_set_id);
 
   /* methods for the rbd_directory object */
-  cls_register_cxx_method(h_class, "dir_get_id",
-			  CLS_METHOD_RD,
-			  dir_get_id, &h_dir_get_id);
-  cls_register_cxx_method(h_class, "dir_get_name",
-			  CLS_METHOD_RD,
-			  dir_get_name, &h_dir_get_name);
-  cls_register_cxx_method(h_class, "dir_list",
-			  CLS_METHOD_RD,
-			  dir_list, &h_dir_list);
-  cls_register_cxx_method(h_class, "dir_add_image",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  dir_add_image, &h_dir_add_image);
-  cls_register_cxx_method(h_class, "dir_remove_image",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  dir_remove_image, &h_dir_remove_image);
-  cls_register_cxx_method(h_class, "dir_rename_image",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  dir_rename_image, &h_dir_rename_image);
-  cls_register_cxx_method(h_class, "dir_state_assert", CLS_METHOD_RD,
-                          dir_state_assert, &h_dir_state_assert);
-  cls_register_cxx_method(h_class, "dir_state_set",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-                          dir_state_set, &h_dir_state_set);
+  cls.register_cxx_method(method::dir_get_id, dir_get_id, &h_dir_get_id);
+  cls.register_cxx_method(method::dir_get_name, dir_get_name, &h_dir_get_name);
+  cls.register_cxx_method(method::dir_list, dir_list, &h_dir_list);
+  cls.register_cxx_method(method::dir_add_image, dir_add_image, &h_dir_add_image);
+  cls.register_cxx_method(method::dir_remove_image, dir_remove_image, &h_dir_remove_image);
+  cls.register_cxx_method(method::dir_rename_image, dir_rename_image, &h_dir_rename_image);
+  cls.register_cxx_method(method::dir_state_assert, dir_state_assert, &h_dir_state_assert);
+  cls.register_cxx_method(method::dir_state_set, dir_state_set, &h_dir_state_set);
 
   /* methods for the rbd_object_map.$image_id object */
-  cls_register_cxx_method(h_class, "object_map_load",
-                          CLS_METHOD_RD,
-			  object_map_load, &h_object_map_load);
-  cls_register_cxx_method(h_class, "object_map_save",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-			  object_map_save, &h_object_map_save);
-  cls_register_cxx_method(h_class, "object_map_resize",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-			  object_map_resize, &h_object_map_resize);
-  cls_register_cxx_method(h_class, "object_map_update",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-			  object_map_update, &h_object_map_update);
-  cls_register_cxx_method(h_class, "object_map_snap_add",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-			  object_map_snap_add, &h_object_map_snap_add);
-  cls_register_cxx_method(h_class, "object_map_snap_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-			  object_map_snap_remove, &h_object_map_snap_remove);
+  cls.register_cxx_method(method::object_map_load, object_map_load, &h_object_map_load);
+  cls.register_cxx_method(method::object_map_save, object_map_save, &h_object_map_save);
+  cls.register_cxx_method(method::object_map_resize, object_map_resize, &h_object_map_resize);
+  cls.register_cxx_method(method::object_map_update, object_map_update, &h_object_map_update);
+  cls.register_cxx_method(method::object_map_snap_add, object_map_snap_add, &h_object_map_snap_add);
+  cls.register_cxx_method(method::object_map_snap_remove, object_map_snap_remove, &h_object_map_snap_remove);
 
  /* methods for the old format */
-  cls_register_cxx_method(h_class, "snap_list",
-			  CLS_METHOD_RD,
-			  old_snapshots_list, &h_old_snapshots_list);
-  cls_register_cxx_method(h_class, "snap_add",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  old_snapshot_add, &h_old_snapshot_add);
-  cls_register_cxx_method(h_class, "snap_remove",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  old_snapshot_remove, &h_old_snapshot_remove);
-  cls_register_cxx_method(h_class, "snap_rename",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  old_snapshot_rename, &h_old_snapshot_rename);
+  cls.register_cxx_method(method::snap_list, old_snapshots_list, &h_old_snapshots_list);
+  cls.register_cxx_method(method::snap_add, old_snapshot_add, &h_old_snapshot_add);
+  cls.register_cxx_method(method::snap_remove, old_snapshot_remove, &h_old_snapshot_remove);
+  cls.register_cxx_method(method::snap_rename, old_snapshot_rename, &h_old_snapshot_rename);
 
   /* methods for the rbd_mirroring object */
-  cls_register_cxx_method(h_class, "mirror_uuid_get", CLS_METHOD_RD,
-                          mirror_uuid_get, &h_mirror_uuid_get);
-  cls_register_cxx_method(h_class, "mirror_uuid_set",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_uuid_set, &h_mirror_uuid_set);
-  cls_register_cxx_method(h_class, "mirror_mode_get", CLS_METHOD_RD,
-                          mirror_mode_get, &h_mirror_mode_get);
-  cls_register_cxx_method(h_class, "mirror_mode_set",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_mode_set, &h_mirror_mode_set);
-  cls_register_cxx_method(h_class, "mirror_peer_ping",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_peer_ping, &h_mirror_peer_ping);
-  cls_register_cxx_method(h_class, "mirror_peer_list", CLS_METHOD_RD,
-                          mirror_peer_list, &h_mirror_peer_list);
-  cls_register_cxx_method(h_class, "mirror_peer_add",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_peer_add, &h_mirror_peer_add);
-  cls_register_cxx_method(h_class, "mirror_peer_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_peer_remove, &h_mirror_peer_remove);
-  cls_register_cxx_method(h_class, "mirror_peer_set_client",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_peer_set_client, &h_mirror_peer_set_client);
-  cls_register_cxx_method(h_class, "mirror_peer_set_cluster",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_peer_set_cluster, &h_mirror_peer_set_cluster);
-  cls_register_cxx_method(h_class, "mirror_peer_set_direction",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_peer_set_direction,
-                          &h_mirror_peer_set_direction);
-  cls_register_cxx_method(h_class, "mirror_image_list", CLS_METHOD_RD,
-                          mirror_image_list, &h_mirror_image_list);
-  cls_register_cxx_method(h_class, "mirror_image_get_image_id", CLS_METHOD_RD,
-                          mirror_image_get_image_id,
-                          &h_mirror_image_get_image_id);
-  cls_register_cxx_method(h_class, "mirror_image_get", CLS_METHOD_RD,
-                          mirror_image_get, &h_mirror_image_get);
-  cls_register_cxx_method(h_class, "mirror_image_set",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_image_set, &h_mirror_image_set);
-  cls_register_cxx_method(h_class, "mirror_image_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_image_remove, &h_mirror_image_remove);
-  cls_register_cxx_method(h_class, "mirror_image_status_set",
-                          CLS_METHOD_RD | CLS_METHOD_WR | CLS_METHOD_PROMOTE,
-                          mirror_image_status_set, &h_mirror_image_status_set);
-  cls_register_cxx_method(h_class, "mirror_image_status_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_image_status_remove,
-			  &h_mirror_image_status_remove);
-  cls_register_cxx_method(h_class, "mirror_image_status_get", CLS_METHOD_RD,
-                          mirror_image_status_get, &h_mirror_image_status_get);
-  cls_register_cxx_method(h_class, "mirror_image_status_list", CLS_METHOD_RD,
-                          mirror_image_status_list,
-			  &h_mirror_image_status_list);
-  cls_register_cxx_method(h_class, "mirror_image_status_get_summary",
-			  CLS_METHOD_RD, mirror_image_status_get_summary,
-			  &h_mirror_image_status_get_summary);
-  cls_register_cxx_method(h_class, "mirror_image_status_remove_down",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_image_status_remove_down,
-			  &h_mirror_image_status_remove_down);
-  cls_register_cxx_method(h_class, "mirror_image_instance_get", CLS_METHOD_RD,
-                          mirror_image_instance_get,
-                          &h_mirror_image_instance_get);
-  cls_register_cxx_method(h_class, "mirror_image_instance_list", CLS_METHOD_RD,
-                          mirror_image_instance_list,
-                          &h_mirror_image_instance_list);
-  cls_register_cxx_method(h_class, "mirror_instances_list", CLS_METHOD_RD,
-                          mirror_instances_list, &h_mirror_instances_list);
-  cls_register_cxx_method(h_class, "mirror_instances_add",
-                          CLS_METHOD_RD | CLS_METHOD_WR | CLS_METHOD_PROMOTE,
-                          mirror_instances_add, &h_mirror_instances_add);
-  cls_register_cxx_method(h_class, "mirror_instances_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_instances_remove,
-                          &h_mirror_instances_remove);
-  cls_register_cxx_method(h_class, "mirror_image_map_list",
-                          CLS_METHOD_RD, mirror_image_map_list,
-                          &h_mirror_image_map_list);
-  cls_register_cxx_method(h_class, "mirror_image_map_update",
-                          CLS_METHOD_WR, mirror_image_map_update,
-                          &h_mirror_image_map_update);
-  cls_register_cxx_method(h_class, "mirror_image_map_remove",
-                          CLS_METHOD_WR, mirror_image_map_remove,
-                          &h_mirror_image_map_remove);
-  cls_register_cxx_method(h_class, "mirror_image_snapshot_unlink_peer",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_image_snapshot_unlink_peer,
-                          &h_mirror_image_snapshot_unlink_peer);
-  cls_register_cxx_method(h_class, "mirror_image_snapshot_set_copy_progress",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          mirror_image_snapshot_set_copy_progress,
-                          &h_mirror_image_snapshot_set_copy_progress);
+  cls.register_cxx_method(method::mirror_uuid_get, mirror_uuid_get, &h_mirror_uuid_get);
+  cls.register_cxx_method(method::mirror_uuid_set, mirror_uuid_set, &h_mirror_uuid_set);
+  cls.register_cxx_method(method::mirror_mode_get, mirror_mode_get, &h_mirror_mode_get);
+  cls.register_cxx_method(method::mirror_mode_set, mirror_mode_set, &h_mirror_mode_set);
+  cls.register_cxx_method(method::mirror_remote_namespace_get, mirror_remote_namespace_get, &h_mirror_remote_namespace_get);
+  cls.register_cxx_method(method::mirror_remote_namespace_set, mirror_remote_namespace_set, &h_mirror_remote_namespace_set);
+  cls.register_cxx_method(method::mirror_peer_ping, mirror_peer_ping, &h_mirror_peer_ping);
+  cls.register_cxx_method(method::mirror_peer_list, mirror_peer_list, &h_mirror_peer_list);
+  cls.register_cxx_method(method::mirror_peer_add, mirror_peer_add, &h_mirror_peer_add);
+  cls.register_cxx_method(method::mirror_peer_remove, mirror_peer_remove, &h_mirror_peer_remove);
+  cls.register_cxx_method(method::mirror_peer_set_client, mirror_peer_set_client, &h_mirror_peer_set_client);
+  cls.register_cxx_method(method::mirror_peer_set_cluster, mirror_peer_set_cluster, &h_mirror_peer_set_cluster);
+  cls.register_cxx_method(method::mirror_peer_set_direction, mirror_peer_set_direction, &h_mirror_peer_set_direction);
+  cls.register_cxx_method(method::mirror_image_list, mirror_image_list, &h_mirror_image_list);
+  cls.register_cxx_method(method::mirror_image_get_image_id, mirror_image_get_image_id, &h_mirror_image_get_image_id);
+  cls.register_cxx_method(method::mirror_image_get, mirror_image_get, &h_mirror_image_get);
+  cls.register_cxx_method(method::mirror_image_set, mirror_image_set, &h_mirror_image_set);
+  cls.register_cxx_method(method::mirror_image_remove, mirror_image_remove, &h_mirror_image_remove);
+  cls.register_cxx_method(method::mirror_image_status_set, mirror_image_status_set, &h_mirror_image_status_set);
+  cls.register_cxx_method(method::mirror_image_status_remove, mirror_image_status_remove, &h_mirror_image_status_remove);
+  cls.register_cxx_method(method::mirror_image_status_get, mirror_image_status_get, &h_mirror_image_status_get);
+  cls.register_cxx_method(method::mirror_image_status_list, mirror_image_status_list, &h_mirror_image_status_list);
+  cls.register_cxx_method(method::mirror_image_status_get_summary, mirror_image_status_get_summary, &h_mirror_image_status_get_summary);
+  cls.register_cxx_method(method::mirror_image_status_remove_down, mirror_image_status_remove_down, &h_mirror_image_status_remove_down);
+  cls.register_cxx_method(method::mirror_image_instance_get, mirror_image_instance_get, &h_mirror_image_instance_get);
+  cls.register_cxx_method(method::mirror_image_instance_list, mirror_image_instance_list, &h_mirror_image_instance_list);
+  cls.register_cxx_method(method::mirror_instances_list, mirror_instances_list, &h_mirror_instances_list);
+  cls.register_cxx_method(method::mirror_instances_add, mirror_instances_add, &h_mirror_instances_add);
+  cls.register_cxx_method(method::mirror_instances_remove, mirror_instances_remove, &h_mirror_instances_remove);
+  cls.register_cxx_method(method::mirror_image_map_list, mirror_image_map_list, &h_mirror_image_map_list);
+  cls.register_cxx_method(method::mirror_image_map_update, mirror_image_map_update, &h_mirror_image_map_update);
+  cls.register_cxx_method(method::mirror_image_map_remove, mirror_image_map_remove, &h_mirror_image_map_remove);
+  cls.register_cxx_method(method::mirror_image_snapshot_unlink_peer, mirror_image_snapshot_unlink_peer, &h_mirror_image_snapshot_unlink_peer);
+  cls.register_cxx_method(method::mirror_image_snapshot_set_copy_progress, mirror_image_snapshot_set_copy_progress, &h_mirror_image_snapshot_set_copy_progress);
 
   /* methods for the groups feature */
-  cls_register_cxx_method(h_class, "group_dir_list",
-			  CLS_METHOD_RD,
-			  group_dir_list, &h_group_dir_list);
-  cls_register_cxx_method(h_class, "group_dir_add",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  group_dir_add, &h_group_dir_add);
-  cls_register_cxx_method(h_class, "group_dir_remove",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  group_dir_remove, &h_group_dir_remove);
-  cls_register_cxx_method(h_class, "group_dir_rename",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          group_dir_rename, &h_group_dir_rename);
-  cls_register_cxx_method(h_class, "group_image_remove",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  group_image_remove, &h_group_image_remove);
-  cls_register_cxx_method(h_class, "group_image_list",
-			  CLS_METHOD_RD,
-			  group_image_list, &h_group_image_list);
-  cls_register_cxx_method(h_class, "group_image_set",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  group_image_set, &h_group_image_set);
-  cls_register_cxx_method(h_class, "image_group_add",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  image_group_add, &h_image_group_add);
-  cls_register_cxx_method(h_class, "image_group_remove",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  image_group_remove, &h_image_group_remove);
-  cls_register_cxx_method(h_class, "image_group_get",
-			  CLS_METHOD_RD,
-			  image_group_get, &h_image_group_get);
-  cls_register_cxx_method(h_class, "group_snap_set",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  group_snap_set, &h_group_snap_set);
-  cls_register_cxx_method(h_class, "group_snap_remove",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  group_snap_remove, &h_group_snap_remove);
-  cls_register_cxx_method(h_class, "group_snap_get_by_id",
-			  CLS_METHOD_RD,
-			  group_snap_get_by_id, &h_group_snap_get_by_id);
-  cls_register_cxx_method(h_class, "group_snap_list",
-			  CLS_METHOD_RD,
-			  group_snap_list, &h_group_snap_list);
+  cls.register_cxx_method(method::group_dir_list, group_dir_list, &h_group_dir_list);
+  cls.register_cxx_method(method::group_dir_add, group_dir_add, &h_group_dir_add);
+  cls.register_cxx_method(method::group_dir_remove, group_dir_remove, &h_group_dir_remove);
+  cls.register_cxx_method(method::group_dir_rename, group_dir_rename, &h_group_dir_rename);
+  cls.register_cxx_method(method::group_image_remove, group_image_remove, &h_group_image_remove);
+  cls.register_cxx_method(method::group_image_list, group_image_list, &h_group_image_list);
+  cls.register_cxx_method(method::group_image_set, group_image_set, &h_group_image_set);
+  cls.register_cxx_method(method::image_group_add, image_group_add, &h_image_group_add);
+  cls.register_cxx_method(method::image_group_remove, image_group_remove, &h_image_group_remove);
+  cls.register_cxx_method(method::image_group_get, image_group_get, &h_image_group_get);
+  cls.register_cxx_method(method::group_snap_set, group_snap_set, &h_group_snap_set);
+  cls.register_cxx_method(method::group_snap_remove, group_snap_remove, &h_group_snap_remove);
+  cls.register_cxx_method(method::group_snap_get_by_id, group_snap_get_by_id, &h_group_snap_get_by_id);
+  cls.register_cxx_method(method::group_snap_list, group_snap_list, &h_group_snap_list);
+  cls.register_cxx_method(method::group_snap_list_order, group_snap_list_order, &h_group_snap_list_order);
 
   /* rbd_trash object methods */
-  cls_register_cxx_method(h_class, "trash_add",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          trash_add, &h_trash_add);
-  cls_register_cxx_method(h_class, "trash_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          trash_remove, &h_trash_remove);
-  cls_register_cxx_method(h_class, "trash_list",
-                          CLS_METHOD_RD,
-                          trash_list, &h_trash_list);
-  cls_register_cxx_method(h_class, "trash_get",
-                          CLS_METHOD_RD,
-                          trash_get, &h_trash_get);
-  cls_register_cxx_method(h_class, "trash_state_set",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          trash_state_set, &h_trash_state_set);
+  cls.register_cxx_method(method::trash_add, trash_add, &h_trash_add);
+  cls.register_cxx_method(method::trash_remove, trash_remove, &h_trash_remove);
+  cls.register_cxx_method(method::trash_list, trash_list, &h_trash_list);
+  cls.register_cxx_method(method::trash_get, trash_get, &h_trash_get);
+  cls.register_cxx_method(method::trash_state_set, trash_state_set, &h_trash_state_set);
 
   /* rbd_namespace object methods */
-  cls_register_cxx_method(h_class, "namespace_add",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          namespace_add, &h_namespace_add);
-  cls_register_cxx_method(h_class, "namespace_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          namespace_remove, &h_namespace_remove);
-  cls_register_cxx_method(h_class, "namespace_list", CLS_METHOD_RD,
-                          namespace_list, &h_namespace_list);
+  cls.register_cxx_method(method::namespace_add, namespace_add, &h_namespace_add);
+  cls.register_cxx_method(method::namespace_remove, namespace_remove, &h_namespace_remove);
+  cls.register_cxx_method(method::namespace_list, namespace_list, &h_namespace_list);
 
   /* data object methods */
-  cls_register_cxx_method(h_class, "copyup",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  copyup, &h_copyup);
-  cls_register_cxx_method(h_class, "sparse_copyup",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  sparse_copyup, &h_sparse_copyup);
-  cls_register_cxx_method(h_class, "assert_snapc_seq",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          assert_snapc_seq,
-                          &h_assert_snapc_seq);
-  cls_register_cxx_method(h_class, "sparsify",
-			  CLS_METHOD_RD | CLS_METHOD_WR,
-			  sparsify, &h_sparsify);
+  cls.register_cxx_method(method::copyup, copyup, &h_copyup);
+  cls.register_cxx_method(method::sparse_copyup, sparse_copyup, &h_sparse_copyup);
+  cls.register_cxx_method(method::assert_snapc_seq, assert_snapc_seq, &h_assert_snapc_seq);
+  cls.register_cxx_method(method::sparsify, sparsify, &h_sparsify);
 }

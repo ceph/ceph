@@ -95,9 +95,22 @@ class DocsTest(ControllerTestCase):
                                    'my_prop': {
                                        'type': 'string',
                                        'description': '200 property desc.'}}},
+                               'required': ['my_prop']}},
+                'application/json': {
+                    'schema': {'type': 'array',
+                               'items': {'type': 'object', 'properties': {
+                                   'my_prop': {
+                                       'type': 'string',
+                                       'description': '200 property desc.'}}},
                                'required': ['my_prop']}}},
             '202': {
                 APIVersion(0, 1).to_mime_type(): {
+                    'schema': {'type': 'object',
+                               'properties': {'my_prop': {
+                                   'type': 'string',
+                                   'description': '202 property desc.'}},
+                               'required': ['my_prop']}},
+                'application/json': {
                     'schema': {'type': 'object',
                                'properties': {'my_prop': {
                                    'type': 'string',
@@ -110,10 +123,22 @@ class DocsTest(ControllerTestCase):
         # Check that a schema of type 'object' is received in the response.
         self.assertEqual(expected_response_content['202'], outcome['responses']['202']['content'])
 
+    def test_gen_params_list_type(self):
+        params = [{'name': 'channels', 'type': [str], 'required': False, 'default': None,
+                   'description': 'Channels'}]
+        self.assertEqual(Docs()._gen_params(params, 'query'), [{
+            'name': 'channels',
+            'in': 'query',
+            'schema': {'type': 'array', 'items': {'type': 'string'}},
+            'description': 'Channels',
+            'allowEmptyValue': True
+        }])
+
     def test_gen_method_paths(self):
         outcome = Docs().gen_paths(False)['/api/doctest/']['get']
 
-        self.assertEqual({APIVersion(0, 1).to_mime_type(): {'type': 'object'}},
+        self.assertEqual({APIVersion(0, 1).to_mime_type(): {'schema': {'type': 'object'}},
+                          'application/json': {'schema': {'type': 'object'}}},
                          outcome['responses']['200']['content'])
 
     def test_gen_paths_all(self):

@@ -1,0 +1,82 @@
+@if (upgradeStatus$ | async; as upgradeStatus) {
+  <div>
+    <ng-container>
+      <cd-progress
+        [value]="executingTask?.progress"
+        [label]="executingTask?.description"
+        [status]="upgradeStatus.in_progress ? 'in-progress' : 'paused'"
+        [subLabel]="upgradeStatus.which"
+        [completedItems]="upgradeStatus.services_complete"
+        [actionName]="'upgrading'"
+        [helperText]="upgradeStatus.progress"
+        [footerText]="upgradeStatus.message"
+        [isPaused]="upgradeStatus.is_paused"
+      >
+      </cd-progress>
+      <div class="text-center cds-mt-3">
+        <div
+          cdsStack="horizontal"
+          [gap]="3"
+        >
+          <button
+            cdsButton="tertiary"
+            aria-label="Go back"
+            routerLink="/upgrade"
+            type="button"
+            i18n
+          >
+            Back
+          </button>
+          @if (upgradeStatus.in_progress && !upgradeStatus.is_paused) {
+            <button
+              cdsButton="secondary"
+              (click)="pauseUpgrade()"
+              aria-label="Pause Upgrade"
+              type="button"
+              i18n
+            >
+              Pause
+            </button>
+          }
+          @if (upgradeStatus.in_progress && upgradeStatus.is_paused) {
+            <button
+              cdsButton="primary"
+              (click)="resumeUpgrade()"
+              aria-label="Resume Upgrade"
+              type="button"
+              i18n
+            >
+              Resume
+            </button>
+          }
+          @if (upgradeStatus.in_progress) {
+            <button
+              cdsButton="danger"
+              (click)="stopUpgradeModal()"
+              aria-label="Stop Upgrade"
+              type="button"
+              i18n
+            >
+              Stop
+            </button>
+          }
+        </div>
+      </div>
+    </ng-container>
+  </div>
+}
+
+<legend
+  class="cd-header"
+  i18n
+>
+  Cluster logs
+</legend>
+<cd-logs
+  [showAuditLogs]="false"
+  [showDaemonLogs]="false"
+  [showNavLinks]="false"
+  [showFilterTools]="false"
+  [showDownloadCopyButton]="false"
+  defaultTab="cluster-logs"
+></cd-logs>

@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -21,6 +22,7 @@
 #include <random>
 #include <string>
 #include <set>
+#include <thread>
 #include <vector>
 #include <gtest/gtest.h>
 
@@ -31,26 +33,16 @@
 #include "msg/async/Stack.h"
 
 using namespace std;
+using namespace std::literals;
 
 class NoopConfigObserver : public md_config_obs_t {
-  std::list<std::string> options;
-  const char **ptrs = 0;
+  std::vector<std::string> options;
 
 public:
-  NoopConfigObserver(std::list<std::string> l) : options(l) {
-    ptrs = new const char*[options.size() + 1];
-    unsigned j = 0;
-    for (auto& i : options) {
-      ptrs[j++] = i.c_str();
-    }
-    ptrs[j] = 0;
-  }
-  ~NoopConfigObserver() {
-    delete[] ptrs;
-  }
-
-  const char** get_tracked_conf_keys() const override {
-    return ptrs;
+  NoopConfigObserver(std::vector<std::string> l) : options(l) {}
+  ~NoopConfigObserver() = default;
+  std::vector<std::string> get_tracked_keys() const noexcept override {
+    return options;
   }
   void handle_conf_change(const ConfigProxy& conf,
 			  const std::set <std::string> &changed) override {
@@ -1041,6 +1033,38 @@ class StressFactory {
     delete accept_handler;
   }
 };
+
+TEST_P(NetworkWorkerTest, GetWorkerBalanceTest) {
+  // get_worker() hands out the least referenced worker, so when every
+  // worker starts out unreferenced and as many threads as there are workers
+  // each call it once at the same time, each worker must be picked exactly
+  // once. Repeat the race many times, as a single round rarely hits it.
+  const unsigned num_workers = stack->get_num_worker();
+  for (unsigned round = 0; round < 1000; ++round) {
+    std::atomic_bool go = false;
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i < num_workers; ++i) {
+      threads.emplace_back([this, &go] {
+        while (!go)
+          ;
+        stack->get_worker();
+      });
+    }
+    go = true;
+    for (auto &t : threads)
+      t.join();
+
+    std::vector<unsigned> refs;
+    for (unsigned i = 0; i < num_workers; ++i) {
+      Worker *w = get_worker(i);
+      refs.push_back(w->references);
+      while (w->references)
+        w->release_worker();
+    }
+    ASSERT_EQ(std::vector<unsigned>(num_workers, 1u), refs)
+      << "round " << round;
+  }
+}
 
 TEST_P(NetworkWorkerTest, StressTest) {
   StressFactory factory(stack, get_addr(), 16, 16, 10000, 1024);

@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -11,11 +12,14 @@
  * Foundation.  See file COPYING.
  */
 
+#include "mgr/ClusterState.h"
+#include "common/debug.h"
+#include "common/JSONFormatter.h"
 #include "messages/MMgrDigest.h"
 #include "messages/MMonMgrReport.h"
 #include "messages/MPGStats.h"
+#include "osd/osd_types_fmt.h"
 
-#include "mgr/ClusterState.h"
 #include <time.h>
 #include <boost/range/adaptor/reversed.hpp>
 
@@ -77,9 +81,30 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
   std::lock_guard l(lock);
 
   const int from = stats->get_orig_source().num();
-  bool is_in = with_osdmap([from](const OSDMap& osdmap) {
-    return osdmap.is_in(from);
-  });
+  const auto [exists, is_in, stale_before] =
+    with_osdmap([from](const OSDMap& osdmap) {
+      // pg stats produced before the reporter was last marked down
+      // describe a PG interval that has already ended. Keep the cutoff
+      // after the OSD is back up, so that a delayed pre-down report
+      // cannot clear PG_STATE_STALE.
+      const bool exists = osdmap.exists(from);
+      const epoch_t cutoff = exists ? osdmap.get_info(from).down_at : 0;
+      return std::make_tuple(exists, osdmap.is_in(from), cutoff);
+    });
+
+  // Once the reporter is removed from the OSDMap, its down_at is gone
+  // too, and the cutoff above can no longer filter its old reports. A
+  // delayed (or zombie) report would then match the version kept by
+  // the stale-marked PGs and clear PG_STATE_STALE, and would also
+  // re-create osd_stat and pool_statfs entries for the removed OSD.
+  // If our OSDMap is merely behind a new OSD, its next report will
+  // carry all of its PG stats.
+  if (!exists) {
+    dout(10) << fmt::format(
+		  "ignoring pg stats from osd.{}: not in the OSDMap", from)
+	     << dendl;
+    return;
+  }
 
   if (is_in) {
     pending_inc.update_stat(from, std::move(stats->osd_stat));
@@ -89,6 +114,8 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
     pending_inc.update_stat(from, std::move(empty_stat));  
   }
 
+  const auto existing_pools_end_it = existing_pools.end();
+  const auto pg_map_pg_stat_end_it = pg_map.pg_stat.end();
   for (auto p : stats->pg_stat) {
     pg_t pgid = p.first;
     const auto &pg_stats = p.second;
@@ -96,7 +123,7 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
     // In case we're hearing about a PG that according to last
     // OSDMap update should not exist
     auto r = existing_pools.find(pgid.pool());
-    if (r == existing_pools.end()) {
+    if (r == existing_pools_end_it) {
       dout(15) << " got " << pgid
 	       << " reported at " << pg_stats.reported_epoch << ":"
                << pg_stats.reported_seq
@@ -114,21 +141,41 @@ void ClusterState::ingest_pgstats(ref_t<MPGStats> stats)
                << dendl;
       continue;
     }
+    // In case the reporter was marked down after producing these stats
+    if (pg_stats.reported_epoch < stale_before) {
+      dout(15) << fmt::format(
+		    " got {} reported at {}:{} but osd.{} was marked down at e{}",
+		    pgid, pg_stats.reported_epoch, pg_stats.reported_seq,
+		    from, stale_before)
+	       << dendl;
+      continue;
+    }
     // In case we already heard about more recent stats from this PG
     // from another OSD
     const auto q = pg_map.pg_stat.find(pgid);
-    if (q != pg_map.pg_stat.end() &&
+    if (q != pg_map_pg_stat_end_it &&
 	q->second.get_version_pair() > pg_stats.get_version_pair()) {
       dout(15) << " had " << pgid << " from "
 	       << q->second.reported_epoch << ":"
 	       << q->second.reported_seq << dendl;
       continue;
     }
+    // ... or from another OSD, earlier in this same reporting window
+    if (const auto pq = pending_inc.pg_stat_updates.find(pgid);
+	pq != pending_inc.pg_stat_updates.end() &&
+	pq->second.get_version_pair() > pg_stats.get_version_pair()) {
+      dout(15) << fmt::format(
+		    " got {} reported at {}:{} but already pending {}:{}",
+		    pgid, pg_stats.reported_epoch, pg_stats.reported_seq,
+		    pq->second.reported_epoch, pq->second.reported_seq)
+	       << dendl;
+      continue;
+    }
 
-    pending_inc.pg_stat_updates[pgid] = pg_stats;
+    pending_inc.pg_stat_updates.insert_or_assign(pgid, pg_stats);
   }
   for (auto p : stats->pool_stat) {
-    pending_inc.pool_statfs_updates[std::make_pair(p.first, from)] = p.second;
+    pending_inc.pool_statfs_updates.insert_or_assign(std::make_pair(p.first, from), p.second);
   }
 }
 
@@ -138,16 +185,14 @@ void ClusterState::update_delta_stats()
   pending_inc.version = pg_map.version + 1; // to make apply_incremental happy
   dout(10) << " v" << pending_inc.version << dendl;
 
-  dout(30) << " pg_map before:\n";
-  JSONFormatter jf(true);
-  jf.dump_object("pg_map", pg_map);
-  jf.flush(*_dout);
-  *_dout << dendl;
-  dout(30) << " incremental:\n";
-  JSONFormatter jf(true);
-  jf.dump_object("pending_inc", pending_inc);
-  jf.flush(*_dout);
-  *_dout << dendl;
+  if (!pending_inc.empty()) {
+    dout(30) << " incremental:\n";
+    JSONFormatter jf(true);
+    jf.dump_object("pending_inc", pending_inc);
+    jf.flush(*_dout);
+    *_dout << dendl;
+  }
+
   pg_map.apply_incremental(g_ceph_context, pending_inc);
   pending_inc = PGMap::Incremental();
 }
@@ -175,16 +220,13 @@ void ClusterState::notify_osdmap(const OSDMap &osd_map)
   PGMapUpdater::check_down_pgs(osd_map, pg_map, true,
 			       need_check_down_pg_osds, &pending_inc);
 
-  dout(30) << " pg_map before:\n";
-  JSONFormatter jf(true);
-  jf.dump_object("pg_map", pg_map);
-  jf.flush(*_dout);
-  *_dout << dendl;
-  dout(30) << " incremental:\n";
-  JSONFormatter jf(true);
-  jf.dump_object("pending_inc", pending_inc);
-  jf.flush(*_dout);
-  *_dout << dendl;
+  if (!pending_inc.empty()) {
+    dout(30) << " incremental:\n";
+    JSONFormatter jf(true);
+    jf.dump_object("pending_inc", pending_inc);
+    jf.flush(*_dout);
+    *_dout << dendl;
+  }
 
   pg_map.apply_incremental(g_ceph_context, pending_inc);
   pending_inc = PGMap::Incremental();
@@ -223,14 +265,6 @@ void ClusterState::final_init()
     "dump_osd_network name=value,type=CephInt,req=false", asok_hook,
     "Dump osd heartbeat network ping times");
   ceph_assert(r == 0);
-}
-
-void ClusterState::shutdown()
-{
-  // unregister commands
-  g_ceph_context->get_admin_socket()->unregister_commands(asok_hook);
-  delete asok_hook;
-  asok_hook = NULL;
 }
 
 bool ClusterState::asok_command(

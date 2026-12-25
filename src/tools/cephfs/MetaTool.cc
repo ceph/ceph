@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 #include <string.h>
 #include <map>
 #include <sstream>
@@ -8,6 +9,7 @@
 #include "include/types.h"
 #include "common/Formatter.h"
 #include "common/ceph_argparse.h"
+#include "common/debug.h"
 #include "common/errno.h"
 #include "osdc/Journaler.h"
 #include "mds/mdstypes.h"
@@ -125,12 +127,12 @@ int MetaTool::main(string& mode,
       return r;
     }
 
-    auto fs = fsmap->get_filesystem(role_selector.get_ns());
-    assert(fs != nullptr);
+    auto& fs = fsmap->get_filesystem(role_selector.get_ns());
+    auto& mds_map = fs.get_mds_map();
 
     // prepare io for meta pool
-    int64_t const pool_id = fs->mds_map.get_metadata_pool();
-    features = fs->mds_map.get_up_features();
+    int64_t const pool_id = mds_map.get_metadata_pool();
+    features = mds_map.get_up_features();
     if (features == 0)
       features = CEPH_FEATURES_SUPPORTED_DEFAULT;
     else if (features != CEPH_FEATURES_SUPPORTED_DEFAULT) {
@@ -152,7 +154,7 @@ int MetaTool::main(string& mode,
     output.dup(io_meta);
 
     // prepare io for data pool
-    for (const auto p : fs->mds_map.get_data_pools()) {
+    for (const auto p : mds_map.get_data_pools()) {
       r = rados.pool_reverse_lookup(p, &pool_name);
       if (r < 0) {
         cerr << "Pool " << pool_id << " named in MDS map not found in RADOS!" << std::endl;
@@ -351,8 +353,14 @@ void MetaTool::inode_meta_t::encode(::ceph::bufferlist& bl, uint64_t features)
 }
 int MetaTool::_amend_meta(string& k, inode_meta_t& inode_meta, const string& fn, meta_op& op)
 {
+  bufferlist input;
+  string error;
+  if (input.read_file(fn.c_str(), &error) < 0) {
+    cerr << error << std::endl;
+    return -1;
+  }
   JSONParser parser;
-  if (!parser.parse(fn.c_str())) {
+  if (!parser.parse(input)) {
     cout << "Error parsing create user response" << std::endl;
     return -1;
   }
@@ -476,8 +484,14 @@ int MetaTool::amend_fn(meta_op &op)
 }
 int MetaTool::_amend_fn(const string& fn, bool confirm)
 {
+  bufferlist input;
+  string error;
+  if (input.read_file(fn.c_str(), &error) < 0) {
+    cerr << error << std::endl;
+    return -1;
+  }
   JSONParser parser;
-  if (!parser.parse(fn.c_str())) {
+  if (!parser.parse(input)) {
     cout << "Error parsing create user response : " << fn << std::endl;
     return -1;
   }

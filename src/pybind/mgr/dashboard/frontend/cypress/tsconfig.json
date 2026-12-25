@@ -2,16 +2,21 @@
   "extends": "../tsconfig.json",
   "exclude": [],
   "include": [
-    "**/*.ts",
-    "plugins/index.js"
+    "**/*.ts"
   ],
   "compilerOptions": {
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "typeRoots": [
+      "../node_modules",
+      "../node_modules/@types"
+    ],
     "sourceMap": false,
     "types": [
       "cypress",
-      "cypress-axe",
-      "@applitools/eyes-cypress"
+      "cypress-axe"
     ],
-    "target": "es6"
+    "target": "ES2022",
+    "skipLibCheck": true
   }
 }

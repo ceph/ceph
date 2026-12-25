@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -46,12 +46,15 @@ struct RWState {
   bool recovery_read_marker:1;
   /// if set, requeue snaptrim on lock release
   bool snaptrimmer_write_marker:1;
+  /// if set, restart pool migration on lock release
+  bool pool_migration_write_marker:1;
 
   RWState()
     : count(0),
       state(RWNONE),
       recovery_read_marker(false),
-      snaptrimmer_write_marker(false)
+      snaptrimmer_write_marker(false),
+      pool_migration_write_marker(false)
   {}
 
   /// this function adjusts the counts if necessary
@@ -163,6 +166,9 @@ struct RWState {
   }
   bool empty() const { return state == RWNONE; }
 
+  void snaptrimmer_set_write_marker() {
+    snaptrimmer_write_marker = true;
+  }
   bool get_snaptrimmer_write(bool mark_if_unsuccessful) {
     if (get_write_lock()) {
       return true;
@@ -178,6 +184,14 @@ struct RWState {
       return true;
     }
     return false;
+  }
+  bool get_pool_migration_write() {
+    if (get_write_lock()) {
+      return true;
+    } else {
+      pool_migration_write_marker = true;
+      return false;
+    }
   }
 };
 

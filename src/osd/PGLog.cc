@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -16,7 +17,6 @@
  */
 
 #include "PGLog.h"
-#include "include/unordered_map.h"
 #include "common/ceph_context.h"
 
 using std::make_pair;
@@ -39,6 +39,10 @@ static ostream& _prefix(std::ostream *_dout, const PGLog *pglog)
   return pglog->gen_prefix(*_dout);
 }
 
+// Multiple of osd_pg_log_dups_tracked used for the dup-detection horizon while
+// a PG is a pool-migration source (see IndexedLog::trim).
+static constexpr uint64_t PG_LOG_DUPS_MIGRATION_SRC_FACTOR = 10;
+
 //////////////////// PGLog::IndexedLog ////////////////////
 
 void PGLog::IndexedLog::split_out_child(
@@ -58,17 +62,32 @@ void PGLog::IndexedLog::trim(
   eversion_t s,
   set<eversion_t> *trimmed,
   set<string>* trimmed_dups,
-  eversion_t *write_from_dups)
+  eversion_t *write_from_dups,
+  bool migration_src)
 {
-  lgeneric_subdout(cct, osd, 10) << "IndexedLog::trim s=" << s << dendl;
+  lgeneric_subdout(cct, osd, 10) << "IndexedLog::trim s=" << s
+                                 << " migration_src=" << migration_src << dendl;
   ceph_assert(s <= can_rollback_to);
   if (complete_to != log.end())
     lgeneric_subdout(cct, osd, 20) << " complete_to " << complete_to->version << dendl;
 
+  // osd_pg_log_dups_tracked is the dup-detection horizon (in versions) over
+  // which a resent op is still answered idempotently. While this PG is a
+  // pool-migration source that horizon must be longer: an op dropped by the
+  // last_force_op_resend bump is not resent until the client refreshes its
+  // OSDMap and the PG has finished migrating, so the resend can lag normal
+  // latency by roughly an order of magnitude. Scale the same quantity up rather
+  // than introduce an independent window, so operator tuning of
+  // osd_pg_log_dups_tracked carries over; still bounded (~10x) to avoid the
+  // unbounded dup growth of https://tracker.ceph.com/issues/53729.
+  const uint64_t dups_tracked =
+    migration_src ? cct->_conf->osd_pg_log_dups_tracked * PG_LOG_DUPS_MIGRATION_SRC_FACTOR
+                  : cct->_conf->osd_pg_log_dups_tracked;
+
   auto earliest_dup_version =
-    log.rbegin()->version.version < cct->_conf->osd_pg_log_dups_tracked
+    log.rbegin()->version.version < dups_tracked
     ? 0u
-    : log.rbegin()->version.version - cct->_conf->osd_pg_log_dups_tracked + 1;
+    : log.rbegin()->version.version - dups_tracked + 1;
 
   lgeneric_subdout(cct, osd, 20) << "earliest_dup_version = " << earliest_dup_version << dendl;
   while (!log.empty()) {
@@ -139,7 +158,7 @@ void PGLog::IndexedLog::trim(
   // large amount of tombstones in BlueStore's RocksDB.
   // if trimming immediately is a must, then the ceph-objectstore-tool is
   // the way to go.
-  const size_t max_dups = cct->_conf->osd_pg_log_dups_tracked;
+  const size_t max_dups = dups_tracked;
   for (size_t max_dups_to_trim = cct->_conf->osd_pg_log_trim_max;
        max_dups_to_trim > 0 && dups.size() > max_dups;
        max_dups_to_trim--) {
@@ -202,9 +221,11 @@ void PGLog::trim(
   eversion_t trim_to,
   pg_info_t &info,
   bool transaction_applied,
-  bool async)
+  bool async,
+  bool migration_src)
 {
-  dout(10) << __func__ << " proposed trim_to = " << trim_to << dendl;
+  dout(10) << __func__ << " proposed trim_to = " << trim_to
+           << " migration_src = " << migration_src << dendl;
   // trim?
   if (trim_to > log.tail) {
     dout(10) << __func__ << " missing = " << missing.num_missing() << dendl;
@@ -214,7 +235,7 @@ void PGLog::trim(
       ceph_assert(trim_to <= info.last_complete);
 
     dout(10) << "trim " << log << " to " << trim_to << dendl;
-    log.trim(cct, trim_to, &trimmed, &trimmed_dups, &write_from_dups);
+    log.trim(cct, trim_to, &trimmed, &trimmed_dups, &write_from_dups, migration_src);
     info.log_tail = log.tail;
     if (log.complete_to != log.log.end())
       dout(10) << " after trim complete_to " << log.complete_to->version << dendl;
@@ -225,7 +246,10 @@ void PGLog::proc_replica_log(
   pg_info_t &oinfo,
   const pg_log_t &olog,
   pg_missing_t& omissing,
-  pg_shard_t from) const
+  pg_shard_t from,
+  const pg_shard_t &to,
+  bool ec_optimizations_enabled,
+  const pg_pool_t &pool) const
 {
   dout(10) << "proc_replica_log for osd." << from << ": "
 	   << oinfo << " " << olog << " " << omissing << dendl;
@@ -301,12 +325,26 @@ void PGLog::proc_replica_log(
     oinfo,
     olog.get_can_rollback_to(),
     omissing,
-    0,
+    nullptr,
+    ec_optimizations_enabled,
+    pool.get_relative_shard(from.shard),
     this);
 
   if (lu < oinfo.last_update) {
     dout(10) << " peer osd." << from << " last_update now " << lu << dendl;
     oinfo.last_update = lu;
+    for (auto &[shard, versionrange] : oinfo.partial_writes_last_complete) {
+      auto & [fromversion, toversion] = versionrange;
+      if (toversion > oinfo.last_update) {
+        dout(10) << __func__ << " peer osd." << from << ": rolling pwlc back "
+                    "for shard " << shard << " from " << toversion << " to "
+                 << oinfo.last_update << dendl;
+        toversion = oinfo.last_update;
+      }
+      if (fromversion > toversion) {
+        fromversion = toversion;
+      }
+    }
   }
 
   if (omissing.have_missing()) {
@@ -334,7 +372,9 @@ void PGLog::proc_replica_log(
  */
 void PGLog::rewind_divergent_log(eversion_t newhead,
 				 pg_info_t &info, LogEntryHandler *rollbacker,
-				 bool &dirty_info, bool &dirty_big_info)
+				 bool &dirty_info, bool &dirty_big_info,
+				 bool ec_optimizations_enabled,
+                                 const pg_shard_t &shard, const pg_pool_t &pool)
 {
   dout(10) << "rewind_divergent_log truncate divergent future " <<
     newhead << dendl;
@@ -347,10 +387,18 @@ void PGLog::rewind_divergent_log(eversion_t newhead,
   if (info.last_complete > newhead)
     info.last_complete = newhead;
 
-  auto divergent = log.rewind_from_head(newhead);
+  bool need_dirty_log;
+  auto divergent = log.rewind_from_head(newhead, &need_dirty_log);
   if (!divergent.empty()) {
     mark_dirty_from(divergent.front().version);
+  } else if (need_dirty_log) {
+    // can_rollback_to and/or rollback_info_trimmed_to have been modified
+    // and need checkpointing
+    dout(10) << "rewind_divergent_log crt = "
+	     << log.get_can_rollback_to() << dendl;
+    dirty_log = true;
   }
+
   for (auto &&entry: divergent) {
     dout(10) << "rewind_divergent_log future divergent " << entry << dendl;
   }
@@ -363,6 +411,8 @@ void PGLog::rewind_divergent_log(eversion_t newhead,
     original_crt,
     missing,
     rollbacker,
+    ec_optimizations_enabled,
+    pool.get_relative_shard(shard.shard),
     this);
 
   dirty_info = true;
@@ -370,8 +420,10 @@ void PGLog::rewind_divergent_log(eversion_t newhead,
 }
 
 void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
-                      pg_info_t &info, LogEntryHandler *rollbacker,
-                      bool &dirty_info, bool &dirty_big_info)
+                      pg_info_t &info, const pg_pool_t &pool, pg_shard_t toosd,
+		      LogEntryHandler *rollbacker,
+                      bool &dirty_info, bool &dirty_big_info,
+		      bool ec_optimizations_enabled)
 {
   dout(10) << "merge_log " << olog << " from osd." << fromosd
            << " into " << log << dendl;
@@ -429,7 +481,9 @@ void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
 
   // do we have divergent entries to throw out?
   if (olog.head < log.head) {
-    rewind_divergent_log(olog.head, info, rollbacker, dirty_info, dirty_big_info);
+    rewind_divergent_log(olog.head, info, rollbacker,
+                         dirty_info, dirty_big_info, ec_optimizations_enabled,
+                         toosd, pool);
     changed = true;
   }
 
@@ -466,7 +520,7 @@ void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
     for (auto &&oe: divergent) {
       dout(10) << "merge_log divergent " << oe << dendl;
     }
-    log.roll_forward_to(log.head, rollbacker);
+    log.roll_forward_to(log.head, &info, rollbacker);
 
     mempool::osd_pglog::list<pg_log_entry_t> new_entries;
     new_entries.splice(new_entries.end(), olog.log, from, to);
@@ -477,6 +531,8 @@ void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
       &log,
       missing,
       rollbacker,
+      pool,
+      toosd.shard,
       this);
 
     _merge_divergent_entries(
@@ -486,6 +542,8 @@ void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
       original_crt,
       missing,
       rollbacker,
+      ec_optimizations_enabled,
+      pool.get_relative_shard(toosd.shard),
       this);
 
     info.last_update = log.head = olog.head;
@@ -502,9 +560,16 @@ void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
     changed = true;
   }
 
+  if (changed && pool.is_crimson()) {
+    mark_dirty_to(eversion_t::max());
+  }
+
   // now handle dups
   if (merge_log_dups(olog)) {
     changed = true;
+    if (pool.is_crimson()) {
+      mark_dirty_to_dups(eversion_t::max());
+    }
   }
 
   dout(10) << "merge_log result " << log << " " << missing <<
@@ -1071,11 +1136,11 @@ void PGLog::rebuild_missing_set_with_deletes(
   set_missing_may_contain_deletes();
 }
 
-#ifdef WITH_SEASTAR
+#ifdef WITH_CRIMSON
 
 namespace {
-  struct FuturizedStoreLogReader {
-    crimson::os::FuturizedStore &store;
+  struct FuturizedShardStoreLogReader {
+    crimson::os::BackendStore store;
     const pg_info_t &info;
     PGLog::IndexedLog &log;
     std::set<std::string>* log_keys_debug = NULL;
@@ -1146,47 +1211,55 @@ namespace {
       on_disk_can_rollback_to = info.last_update;
       missing.may_include_deletes = false;
 
-      return seastar::do_with(
-        std::move(ch),
-        std::move(pgmeta_oid),
-        std::make_optional<std::string>(),
-        [this](crimson::os::CollectionRef &ch,
-               ghobject_t &pgmeta_oid,
-               std::optional<std::string> &start) {
-          return seastar::repeat([this, &ch, &pgmeta_oid, &start]() {
-            return store.omap_get_values(
-              ch, pgmeta_oid, start
-            ).safe_then([this, &start](const auto& ret) {
-              const auto& [done, kvs] = ret;
-              for (const auto& [key, value] : kvs) {
-                process_entry(key, value);
-                start = key;
-              }
-              return seastar::make_ready_future<seastar::stop_iteration>(
-                done ? seastar::stop_iteration::yes : seastar::stop_iteration::no
-              );
-            }, crimson::os::FuturizedStore::read_errorator::assert_all{});
-          }).then([this] {
-            if (info.pgid.is_no_shard()) {
-              // replicated pool pg does not persist this key
-              assert(on_disk_rollback_info_trimmed_to == eversion_t());
-              on_disk_rollback_info_trimmed_to = info.last_update;
-            }
-            log = PGLog::IndexedLog(
-                 info.last_update,
-                 info.log_tail,
-                 on_disk_can_rollback_to,
-                 on_disk_rollback_info_trimmed_to,
-                 std::move(entries),
-                 std::move(dups));
-          });
-        });
+      ObjectStore::omap_iter_seek_t start_from{"", ObjectStore::omap_iter_seek_t::UPPER_BOUND};
+
+      std::map<std::string, ceph::bufferlist> kvs;
+      std::function<ObjectStore::omap_iter_ret_t(std::string_view, std::string_view)> callback =
+        [&kvs] (std::string_view key, std::string_view value)
+      {
+	ceph::bufferlist bl;
+	bl.append(value);
+	kvs[std::string(key)] = std::move(bl);
+        return ObjectStore::omap_iter_ret_t::NEXT;
+      };
+      std::function<ObjectStore::omap_iter_ret_t()> on_conflict =
+        [&kvs] ()
+      {
+	kvs.clear();
+	return ObjectStore::omap_iter_ret_t::NEXT;
+      };
+
+      co_await crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_iterate>(
+	store,
+        ch, pgmeta_oid, start_from, callback, 0, on_conflict
+      ).safe_then([] (auto ret) {
+        ceph_assert (ret == ObjectStore::omap_iter_ret_t::NEXT);
+      }).handle_error(
+        crimson::os::FuturizedStore::Shard::read_errorator::assert_all("unexpected error")
+      );
+
+      for (auto &p : kvs) {
+        process_entry(p.first, p.second);
+      }
+
+      if (info.pgid.is_no_shard()) {
+        // replicated pool pg does not persist this key
+        ceph_assert(on_disk_rollback_info_trimmed_to == eversion_t());
+        on_disk_rollback_info_trimmed_to = info.last_update;
+      }
+      log = PGLog::IndexedLog(
+        info.last_update,
+        info.log_tail,
+        on_disk_can_rollback_to,
+        on_disk_rollback_info_trimmed_to,
+        std::move(entries),
+        std::move(dups));
     }
   };
 }
 
 seastar::future<> PGLog::read_log_and_missing_crimson(
-  crimson::os::FuturizedStore &store,
+  crimson::os::BackendStore store,
   crimson::os::CollectionRef ch,
   const pg_info_t &info,
   IndexedLog &log,
@@ -1198,93 +1271,12 @@ seastar::future<> PGLog::read_log_and_missing_crimson(
   ldpp_dout(dpp, 20) << "read_log_and_missing coll "
                      << ch->get_cid()
                      << " " << pgmeta_oid << dendl;
-  return seastar::do_with(FuturizedStoreLogReader{
+  return seastar::do_with(FuturizedShardStoreLogReader{
       store, info, log, log_keys_debug,
       missing, dpp},
-    [ch, pgmeta_oid](FuturizedStoreLogReader& reader) {
+    [ch, pgmeta_oid](FuturizedShardStoreLogReader& reader) {
     return reader.read(ch, pgmeta_oid);
   });
 }
 
-seastar::future<> PGLog::rebuild_missing_set_with_deletes_crimson(
-  crimson::os::FuturizedStore &store,
-  crimson::os::CollectionRef ch,
-  const pg_info_t &info)
-{
-  // save entries not generated from the current log (e.g. added due
-  // to repair, EIO handling, or divergent_priors).
-  map<hobject_t, pg_missing_item> extra_missing;
-  for (const auto& p : missing.get_items()) {
-    if (!log.logged_object(p.first)) {
-      ldpp_dout(this, 20) << __func__ << " extra missing entry: " << p.first
-	       << " " << p.second << dendl;
-      extra_missing[p.first] = p.second;
-    }
-  }
-  missing.clear();
-
-  // go through the log and add items that are not present or older
-  // versions on disk, just as if we were reading the log + metadata
-  // off disk originally
-  return seastar::do_with(
-    set<hobject_t>(),
-    log.log.rbegin(),
-    [this, &store, ch, &info](auto &did, auto &it) {
-    return seastar::repeat([this, &store, ch, &info, &it, &did] {
-      if (it == log.log.rend()) {
-	return seastar::make_ready_future<seastar::stop_iteration>(
-	  seastar::stop_iteration::yes);
-      }
-      auto &log_entry = *it;
-      it++;
-      if (log_entry.version <= info.last_complete)
-	return seastar::make_ready_future<seastar::stop_iteration>(
-	  seastar::stop_iteration::yes);
-      if (log_entry.soid > info.last_backfill ||
-	  log_entry.is_error() ||
-	  did.find(log_entry.soid) != did.end())
-	return seastar::make_ready_future<seastar::stop_iteration>(
-	  seastar::stop_iteration::no);
-      did.insert(log_entry.soid);
-      return store.get_attr(
-	ch,
-	ghobject_t(log_entry.soid, ghobject_t::NO_GEN, info.pgid.shard),
-	OI_ATTR
-      ).safe_then([this, &log_entry](auto bv) {
-	object_info_t oi(bv);
-	ldpp_dout(this, 20)
-	  << "rebuild_missing_set_with_deletes_crimson found obj "
-	  << log_entry.soid
-	  << " version = " << oi.version << dendl;
-	if (oi.version < log_entry.version) {
-	  ldpp_dout(this, 20)
-	    << "rebuild_missing_set_with_deletes_crimson missing obj "
-	    << log_entry.soid
-	    << " for version = " << log_entry.version << dendl;
-	  missing.add(
-	    log_entry.soid,
-	    log_entry.version,
-	    oi.version,
-	    log_entry.is_delete());
-	}
-      },
-      crimson::ct_error::enoent::handle([this, &log_entry] {
-	ldpp_dout(this, 20)
-	  << "rebuild_missing_set_with_deletes_crimson missing object "
-	  << log_entry.soid << dendl;
-	missing.add(
-	  log_entry.soid,
-	  log_entry.version,
-	  eversion_t(),
-	  log_entry.is_delete());
-      }),
-      crimson::ct_error::enodata::handle([] { ceph_abort("unexpected enodata"); })
-      ).then([] {
-	return seastar::stop_iteration::no;
-      });
-    });
-  }).then([this] {
-    set_missing_may_contain_deletes();
-  });
-}
 #endif

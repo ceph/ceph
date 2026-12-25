@@ -1,16 +1,17 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <vector>
 
 #include "AuthAuthorizeHandler.h"
 #include "AuthMethodList.h"
 #include "common/ceph_mutex.h"
-#include "common/ceph_context.h"
-#include "common/config_cacher.h"
+#include "common/config_obs.h"
+#include "include/common_fwd.h" // for CephContext
 
 class AuthRegistry : public md_config_obs_t {
   CephContext *cct;
@@ -18,7 +19,11 @@ class AuthRegistry : public md_config_obs_t {
 
   std::map<int,AuthAuthorizeHandler*> authorize_handlers;
 
-  bool _no_keyring_disabled_cephx = false;
+  // refresh_config() dropped cephx from these method lists because no key
+  // loaded
+  bool _no_keyring_disabled_cephx_cluster = false;
+  bool _no_keyring_disabled_cephx_service = false;
+  bool _no_keyring_disabled_cephx_client = false;
 
   // CEPH_AUTH_*
   std::vector<uint32_t> cluster_methods;
@@ -70,12 +75,16 @@ public:
 
   AuthAuthorizeHandler *get_handler(int peer_type, int method);
 
-  const char** get_tracked_conf_keys() const override;
+  std::vector<std::string> get_tracked_keys() const noexcept override;
   void handle_conf_change(const ConfigProxy& conf,
                           const std::set<std::string>& changed) override;
 
   bool no_keyring_disabled_cephx() {
     std::scoped_lock l(lock);
-    return _no_keyring_disabled_cephx;
+    return _no_keyring_disabled_cephx_cluster ||
+      _no_keyring_disabled_cephx_service ||
+      _no_keyring_disabled_cephx_client;
   }
+  // only the methods get_supported_methods() gives for peer_type
+  bool no_keyring_disabled_cephx(int peer_type) const;
 };

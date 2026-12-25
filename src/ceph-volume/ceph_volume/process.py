@@ -11,7 +11,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def log_output(descriptor, message, terminal_logging, logfile_logging):
+def log_output(descriptor, message, terminal_logging, logfile_logging, log_level=logging.DEBUG):
     """
     log output to both the logger and the terminal if terminal_logging is
     enabled
@@ -23,7 +23,7 @@ def log_output(descriptor, message, terminal_logging, logfile_logging):
     if terminal_logging:
         getattr(terminal, descriptor)(message)
     if logfile_logging:
-        logger.info(line)
+        logger.log(log_level, line)
 
 
 def log_descriptors(reads, process, terminal_logging):
@@ -60,7 +60,7 @@ def obfuscate(command_, on=None):
     should be replaced by '*' like when creating OSDs and the keyrings are
     being passed, which should not be logged.
 
-    :param on: A string (will match a flag) or an integer (will match an index)
+    :param on: A flag, an index, or a list of either. Only the logged line is changed.
 
     If matching on a flag (when ``on`` is a string) it will obfuscate on the
     value for that flag. That is a command like ['ls', '-l', '/'] that calls
@@ -72,25 +72,28 @@ def obfuscate(command_, on=None):
     pop a value to obfuscate (vs. allowing an index or a flag)
     """
     command = command_[:]
-    msg = "Running command: %s" % ' '.join(command)
     if on in [None, False]:
-        return msg
+        return "Running command: %s" % ' '.join(command)
 
-    if isinstance(on, int):
-        index = on
-
+    # A list redacts every listed flag value or index. One flag only redacts
+    # the single argument that follows it.
+    if isinstance(on, (list, tuple)):
+        targets = on
     else:
-        try:
-            index = command.index(on) + 1
-        except ValueError:
-            # if the flag just doesn't exist then it doesn't matter just return
-            # the base msg
-            return msg
+        targets = [on]
 
-    try:
-        command[index] = '*' * len(command[index])
-    except IndexError: # the index was completely out of range
-        return msg
+    for target in targets:
+        if isinstance(target, int):
+            index = target
+        else:
+            try:
+                index = command.index(target) + 1
+            except ValueError:
+                continue
+        try:
+            command[index] = '*' * len(command[index])
+        except IndexError:
+            continue
 
     return "Running command: %s" % ' '.join(command)
 
@@ -111,7 +114,7 @@ def run(command, run_on_host=False, **kw):
     stop_on_error = kw.pop('stop_on_error', True)
     command_msg = obfuscate(command, kw.pop('obfuscate', None))
     fail_msg = kw.pop('fail_msg', None)
-    logger.info(command_msg)
+    logger.debug(command_msg)
     terminal.write(command_msg)
     terminal_logging = kw.pop('terminal_logging', True)
 
@@ -139,6 +142,7 @@ def run(command, run_on_host=False, **kw):
     returncode = process.wait()
     if returncode != 0:
         msg = "command returned non-zero exit status: %s" % returncode
+        logger.warning(command_msg)
         if fail_msg:
             logger.warning(fail_msg)
             if terminal_logging:
@@ -156,7 +160,8 @@ def call(command, run_on_host=False, **kw):
     Similar to ``subprocess.Popen`` with the following changes:
 
     * returns stdout, stderr, and exit code (vs. just the exit code)
-    * logs the full contents of stderr and stdout (separately) to the file log
+    * logs the command and the full contents of stderr/stdout to the file log
+      at DEBUG on success, and at WARNING on failure
 
     By default, no terminal output is given, not even the command that is going
     to run.
@@ -181,10 +186,11 @@ def call(command, run_on_host=False, **kw):
     terminal_verbose = kw.pop('terminal_verbose', False)
     logfile_verbose = kw.pop('logfile_verbose', True)
     verbose_on_failure = kw.pop('verbose_on_failure', True)
+    logfile_verbose_on_failure = kw.pop('logfile_verbose_on_failure', True)
     show_command = kw.pop('show_command', False)
-    command_msg = "Running command: %s" % ' '.join(command)
+    command_msg = obfuscate(command, kw.pop('obfuscate', None))
     stdin = kw.pop('stdin', None)
-    logger.info(command_msg)
+    logger.debug(command_msg)
     if show_command:
         terminal.write(command_msg)
 
@@ -197,12 +203,10 @@ def call(command, run_on_host=False, **kw):
         **kw
     )
 
-    if stdin:
-        stdout_stream, stderr_stream = process.communicate(as_bytes(stdin))
-    else:
-        stdout_stream = process.stdout.read()
-        stderr_stream = process.stderr.read()
-    returncode = process.wait()
+    if stdin is not None:
+        stdin = as_bytes(stdin)
+    stdout_stream, stderr_stream = process.communicate(stdin)
+    returncode = process.returncode
     if not isinstance(stdout_stream, str):
         stdout_stream = stdout_stream.decode('utf-8')
     if not isinstance(stderr_stream, str):
@@ -210,6 +214,7 @@ def call(command, run_on_host=False, **kw):
     stdout = stdout_stream.splitlines()
     stderr = stderr_stream.splitlines()
 
+    log_level = logging.DEBUG
     if returncode != 0:
         # set to true so that we can log the stderr/stdout that callers would
         # do anyway as long as verbose_on_failure is set (defaults to True)
@@ -217,13 +222,16 @@ def call(command, run_on_host=False, **kw):
             terminal_verbose = True
         # logfiles aren't disruptive visually, unlike the terminal, so this
         # should always be on when there is a failure
-        logfile_verbose = True
+        if logfile_verbose_on_failure:
+            logfile_verbose = True
+        log_level = logging.WARNING
+        logger.warning(command_msg)
 
     # the following can get a messed up order in the log if the system call
     # returns output with both stderr and stdout intermingled. This separates
     # that.
     for line in stdout:
-        log_output('stdout', line, terminal_verbose, logfile_verbose)
+        log_output('stdout', line, terminal_verbose, logfile_verbose, log_level)
     for line in stderr:
-        log_output('stderr', line, terminal_verbose, logfile_verbose)
+        log_output('stderr', line, terminal_verbose, logfile_verbose, log_level)
     return stdout, stderr, returncode

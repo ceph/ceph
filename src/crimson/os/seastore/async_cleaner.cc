@@ -1,25 +1,23 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+#include <cmath>
 
 #include <fmt/chrono.h>
 #include <seastar/core/metrics.hh>
 
+#include "crimson/common/coroutine.h"
 #include "crimson/os/seastore/logging.h"
 
+#include "common/ceph_time_fmt.h"
 #include "crimson/os/seastore/async_cleaner.h"
 #include "crimson/os/seastore/backref_manager.h"
+#include "crimson/os/seastore/lba_manager.h"
 #include "crimson/os/seastore/transaction_manager.h"
 
 SET_SUBSYS(seastore_cleaner);
 
 namespace {
-
-enum class gc_formula_t {
-  GREEDY,
-  BENEFIT,
-  COST_BENEFIT,
-};
-constexpr auto gc_formula = gc_formula_t::COST_BENEFIT;
 
 }
 
@@ -32,7 +30,6 @@ void segment_info_t::set_open(
   ceph_assert(_seq != NULL_SEG_SEQ);
   ceph_assert(_type != segment_type_t::NULL_SEG);
   ceph_assert(_category != data_category_t::NUM);
-  ceph_assert(is_rewrite_generation(_generation));
   state = Segment::segment_state_t::OPEN;
   seq = _seq;
   type = _type;
@@ -67,7 +64,6 @@ void segment_info_t::init_closed(
   ceph_assert(_seq != NULL_SEG_SEQ);
   ceph_assert(_type != segment_type_t::NULL_SEG);
   ceph_assert(_category != data_category_t::NUM);
-  ceph_assert(is_rewrite_generation(_generation));
   state = Segment::segment_state_t::CLOSED;
   seq = _seq;
   type = _type;
@@ -131,7 +127,7 @@ void segments_info_t::add_segment_manager(
   auto ssize = segment_manager.get_segment_size();
   auto nsegments = segment_manager.get_num_segments();
   auto sm_size = segment_manager.get_available_size();
-  INFO("adding segment manager {}, size={}, ssize={}, segments={}",
+  INFO("adding segment manager {}, size=0x{:x}, segment size=0x{:x}, segments={}",
        device_id_printer_t{d_id}, sm_size, ssize, nsegments);
   ceph_assert(ssize > 0);
   ceph_assert(nsegments > 0);
@@ -329,9 +325,9 @@ std::ostream &operator<<(std::ostream &os, const segments_info_t &infos)
             << ", closed=" << infos.get_num_closed()
             << ", type_journal=" << infos.get_num_type_journal()
             << ", type_ool=" << infos.get_num_type_ool()
-            << ", total=" << infos.get_total_bytes() << "B"
-            << ", available=" << infos.get_available_bytes() << "B"
-            << ", unavailable=" << infos.get_unavailable_bytes() << "B"
+            << ", total=0x" << std::hex << infos.get_total_bytes() << "B"
+            << ", available=0x" << infos.get_available_bytes() << "B"
+            << ", unavailable=0x" << infos.get_unavailable_bytes() << "B" << std::dec
             << ", available_ratio=" << infos.get_available_ratio()
             << ", submitted_head=" << infos.get_submitted_journal_head()
             << ", time_bound=" << sea_time_point_printer_t{infos.get_time_bound()}
@@ -342,74 +338,93 @@ void JournalTrimmerImpl::config_t::validate() const
 {
   ceph_assert(max_journal_bytes <= DEVICE_OFF_MAX);
   ceph_assert(max_journal_bytes > target_journal_dirty_bytes);
+  ceph_assert(target_journal_dirty_bytes >= min_journal_dirty_bytes);
+  ceph_assert(target_journal_dirty_bytes > rewrite_dirty_bytes_per_cycle);
   ceph_assert(max_journal_bytes > target_journal_alloc_bytes);
-  ceph_assert(rewrite_dirty_bytes_per_cycle > 0);
-  ceph_assert(rewrite_backref_bytes_per_cycle > 0);
+  ceph_assert(rewrite_dirty_bytes_per_trans > 0);
+  ceph_assert(rewrite_dirty_bytes_per_cycle >=
+    rewrite_dirty_bytes_per_trans);
+  ceph_assert(max_backref_bytes_per_cycle > 0);
 }
 
 JournalTrimmerImpl::config_t
 JournalTrimmerImpl::config_t::get_default(
-  std::size_t roll_size, journal_type_t type)
+  std::size_t roll_size, backend_type_t type)
 {
   assert(roll_size);
   std::size_t target_dirty_bytes = 0;
   std::size_t target_alloc_bytes = 0;
+  std::size_t min_dirty_bytes = 0;
   std::size_t max_journal_bytes = 0;
-  if (type == journal_type_t::SEGMENTED) {
-    target_dirty_bytes = 12 * roll_size;
+  if (type == backend_type_t::SEGMENTED) {
+    min_dirty_bytes = 12 * roll_size;
     target_alloc_bytes = 2 * roll_size;
+    target_dirty_bytes = 14 * roll_size;
     max_journal_bytes = 16 * roll_size;
   } else {
-    assert(type == journal_type_t::RANDOM_BLOCK);
-    target_dirty_bytes = roll_size / 4;
+    assert(type == backend_type_t::RANDOM_BLOCK);
+    min_dirty_bytes = roll_size / 4;
     target_alloc_bytes = roll_size / 4;
+    target_dirty_bytes = roll_size / 3;
     max_journal_bytes = roll_size / 2;
   }
   return config_t{
     target_dirty_bytes,
     target_alloc_bytes,
+    min_dirty_bytes,
     max_journal_bytes,
-    1<<17,// rewrite_dirty_bytes_per_cycle
-    1<<24 // rewrite_backref_bytes_per_cycle
+    1<<26,// rewrite_dirty_bytes_per_cycle, 64MB
+    1<<17,// rewrite_dirty_bytes_per_trans, 128KB
+    1<<24 // max_backref_bytes_per_cycle, 16MB
   };
 }
 
 JournalTrimmerImpl::config_t
 JournalTrimmerImpl::config_t::get_test(
-  std::size_t roll_size, journal_type_t type)
+  std::size_t roll_size, backend_type_t type)
 {
   assert(roll_size);
   std::size_t target_dirty_bytes = 0;
   std::size_t target_alloc_bytes = 0;
+  std::size_t min_dirty_bytes = 0;
   std::size_t max_journal_bytes = 0;
-  if (type == journal_type_t::SEGMENTED) {
-    target_dirty_bytes = 2 * roll_size;
+  if (type == backend_type_t::SEGMENTED) {
+    min_dirty_bytes = 2 * roll_size;
     target_alloc_bytes = 2 * roll_size;
+    target_dirty_bytes = 3 * roll_size;
     max_journal_bytes = 4 * roll_size;
   } else {
-    assert(type == journal_type_t::RANDOM_BLOCK);
-    target_dirty_bytes = roll_size / 4;
+    assert(type == backend_type_t::RANDOM_BLOCK);
+    min_dirty_bytes = roll_size / 36;
     target_alloc_bytes = roll_size / 4;
+    target_dirty_bytes = roll_size / 24;
     max_journal_bytes = roll_size / 2;
   }
   return config_t{
     target_dirty_bytes,
     target_alloc_bytes,
+    min_dirty_bytes,
     max_journal_bytes,
-    1<<17,// rewrite_dirty_bytes_per_cycle
-    1<<24 // rewrite_backref_bytes_per_cycle
+    (target_dirty_bytes > 1<<26)
+      ? 1<<25
+      : target_dirty_bytes / 2, // rewrite_dirty_bytes_per_cycle
+    1<<17,// rewrite_dirty_bytes_per_trans, 128KB
+    1<<24 // max_backref_bytes_per_cycle, 16MB
   };
 }
 
 JournalTrimmerImpl::JournalTrimmerImpl(
+  store_index_t store_index,
   BackrefManager &backref_manager,
   config_t config,
-  journal_type_t type,
+  backend_type_t type,
   device_off_t roll_start,
-  device_off_t roll_size)
-  : backref_manager(backref_manager),
+  device_off_t roll_size,
+  bool tail_include_alloc)
+  : JournalTrimmer(tail_include_alloc),
+    backref_manager(backref_manager),
     config(config),
-    journal_type(type),
+    backend_type(type),
     roll_start(roll_start),
     roll_size(roll_size),
     reserved_usage(0)
@@ -417,7 +432,7 @@ JournalTrimmerImpl::JournalTrimmerImpl(
   config.validate();
   ceph_assert(roll_start >= 0);
   ceph_assert(roll_size > 0);
-  register_metrics();
+  register_metrics(store_index);
 }
 
 void JournalTrimmerImpl::set_journal_head(journal_seq_t head)
@@ -441,6 +456,18 @@ void JournalTrimmerImpl::set_journal_head(journal_seq_t head)
           head, journal_head, stat_printer_t{*this, false});
   }
   background_callback->maybe_wake_background();
+}
+
+void JournalTrimmerImpl::set_journal_head_sequence(
+  segment_seq_t seq)
+{
+  if (journal_head != JOURNAL_SEQ_NULL) {
+    ceph_assert(seq == journal_head.segment_seq + 1);
+  }
+  if (journal_head_seq != NULL_SEG_SEQ) {
+    ceph_assert(seq == journal_head_seq + 1);
+  }
+  journal_head_seq = seq;
 }
 
 void JournalTrimmerImpl::update_journal_tails(
@@ -468,7 +495,7 @@ void JournalTrimmerImpl::update_journal_tails(
     }
   }
 
-  if (alloc_tail != JOURNAL_SEQ_NULL) {
+  if (tail_include_alloc && alloc_tail != JOURNAL_SEQ_NULL) {
     ceph_assert(journal_head == JOURNAL_SEQ_NULL ||
                 journal_head >= alloc_tail);
     if (journal_alloc_tail != JOURNAL_SEQ_NULL &&
@@ -495,8 +522,33 @@ journal_seq_t JournalTrimmerImpl::get_tail_limit() const
 {
   assert(background_callback->is_ready());
   auto ret = journal_head.add_offset(
-      journal_type,
+      backend_type,
       -static_cast<device_off_t>(config.max_journal_bytes),
+      roll_start,
+      roll_size);
+  return ret;
+}
+
+journal_seq_t JournalTrimmerImpl::get_dirty_tail_min_target() const
+{
+  assert(background_callback->is_ready());
+  auto ret = journal_head.add_offset(
+      backend_type,
+      -static_cast<device_off_t>(config.min_journal_dirty_bytes),
+      roll_start,
+      roll_size);
+  return ret;
+}
+
+journal_seq_t JournalTrimmerImpl::get_dirty_tail_target_per_cycle() const
+{
+  assert(background_callback->is_ready());
+  auto journal_dirty_bytes = get_journal_dirty_bytes();
+  assert(journal_dirty_bytes >= get_dirty_bytes_to_trim());
+  auto ret = journal_head.add_offset(
+      backend_type,
+      -static_cast<device_off_t>(
+	journal_dirty_bytes - get_dirty_bytes_to_trim()),
       roll_start,
       roll_size);
   return ret;
@@ -506,7 +558,7 @@ journal_seq_t JournalTrimmerImpl::get_dirty_tail_target() const
 {
   assert(background_callback->is_ready());
   auto ret = journal_head.add_offset(
-      journal_type,
+      backend_type,
       -static_cast<device_off_t>(config.target_journal_dirty_bytes),
       roll_start,
       roll_size);
@@ -517,7 +569,7 @@ journal_seq_t JournalTrimmerImpl::get_alloc_tail_target() const
 {
   assert(background_callback->is_ready());
   auto ret = journal_head.add_offset(
-      journal_type,
+      backend_type,
       -static_cast<device_off_t>(config.target_journal_alloc_bytes),
       roll_start,
       roll_size);
@@ -530,7 +582,7 @@ std::size_t JournalTrimmerImpl::get_dirty_journal_size() const
     return 0;
   }
   auto ret = journal_head.relative_to(
-      journal_type,
+      backend_type,
       journal_dirty_tail,
       roll_start,
       roll_size);
@@ -540,11 +592,12 @@ std::size_t JournalTrimmerImpl::get_dirty_journal_size() const
 
 std::size_t JournalTrimmerImpl::get_alloc_journal_size() const
 {
-  if (!background_callback->is_ready()) {
+  if (!background_callback->is_ready() ||
+      !tail_include_alloc) {
     return 0;
   }
   auto ret = journal_head.relative_to(
-      journal_type,
+      backend_type,
       journal_alloc_tail,
       roll_start,
       roll_size);
@@ -552,27 +605,27 @@ std::size_t JournalTrimmerImpl::get_alloc_journal_size() const
   return static_cast<std::size_t>(ret);
 }
 
-seastar::future<> JournalTrimmerImpl::trim() {
+seastar::future<> JournalTrimmerImpl::trim(bool force) {
   return seastar::when_all(
-    [this] {
-      if (should_trim_alloc()) {
+    [this, force] {
+      if (force || should_trim_alloc()) {
         return trim_alloc(
         ).handle_error(
-          crimson::ct_error::assert_all{
+          crimson::ct_error::assert_all(
             "encountered invalid error in trim_alloc"
-          }
+          )
         );
       } else {
         return seastar::now();
       }
     },
-    [this] {
-      if (should_trim_dirty()) {
+    [this, force] {
+      if (force || should_start_trim_dirty()) {
         return trim_dirty(
         ).handle_error(
-          crimson::ct_error::assert_all{
+          crimson::ct_error::assert_all(
             "encountered invalid error in trim_dirty"
-          }
+          )
         );
       } else {
         return seastar::now();
@@ -586,10 +639,18 @@ JournalTrimmerImpl::trim_alloc()
 {
   LOG_PREFIX(JournalTrimmerImpl::trim_alloc);
   assert(background_callback->is_ready());
-  return repeat_eagain([this, FNAME] {
+
+  auto& shard_stats = extent_callback->get_shard_stats();
+  ++(shard_stats.trim_alloc_num);
+  ++(shard_stats.pending_bg_num);
+
+  return repeat_eagain([this, FNAME, &shard_stats] {
+    ++(shard_stats.repeat_trim_alloc_num);
+
     return extent_callback->with_transaction_intr(
       Transaction::src_t::TRIM_ALLOC,
       "trim_alloc",
+      CACHE_HINT_NOCACHE,
       [this, FNAME](auto &t)
     {
       auto target = get_alloc_tail_target();
@@ -598,7 +659,7 @@ JournalTrimmerImpl::trim_alloc()
       return backref_manager.merge_cached_backrefs(
         t,
         target,
-        config.rewrite_backref_bytes_per_cycle
+        config.max_backref_bytes_per_cycle
       ).si_then([this, FNAME, &t](auto trim_alloc_to)
         -> ExtentCallbackInterface::submit_transaction_direct_iertr::future<>
       {
@@ -610,8 +671,11 @@ JournalTrimmerImpl::trim_alloc()
         return seastar::now();
       });
     });
-  }).safe_then([this, FNAME] {
+  }).finally([this, FNAME, &shard_stats] {
     DEBUG("finish, alloc_tail={}", journal_alloc_tail);
+
+    assert(shard_stats.pending_bg_num);
+    --(shard_stats.pending_bg_num);
   });
 }
 
@@ -620,51 +684,78 @@ JournalTrimmerImpl::trim_dirty()
 {
   LOG_PREFIX(JournalTrimmerImpl::trim_dirty);
   assert(background_callback->is_ready());
-  return repeat_eagain([this, FNAME] {
-    return extent_callback->with_transaction_intr(
-      Transaction::src_t::TRIM_DIRTY,
-      "trim_dirty",
-      [this, FNAME](auto &t)
-    {
-      auto target = get_dirty_tail_target();
-      DEBUGT("start, dirty_tail={}, target={}",
-             t, journal_dirty_tail, target);
-      return extent_callback->get_next_dirty_extents(
-        t,
-        target,
-        config.rewrite_dirty_bytes_per_cycle
-      ).si_then([this, FNAME, &t](auto dirty_list) {
-        DEBUGT("rewrite {} dirty extents", t, dirty_list.size());
-        return seastar::do_with(
-          std::move(dirty_list),
-          [this, &t](auto &dirty_list)
-        {
-          return trans_intr::do_for_each(
-            dirty_list,
-            [this, &t](auto &e) {
-            return extent_callback->rewrite_extent(
-                t, e, INIT_GENERATION, NULL_TIME);
-          });
-        });
-      }).si_then([this, &t] {
-        return extent_callback->submit_transaction_direct(t);
+
+  auto& shard_stats = extent_callback->get_shard_stats();
+  ++(shard_stats.trim_dirty_num);
+
+  auto target = get_dirty_tail_target_per_cycle();
+  return ::crimson::repeat([this, FNAME, &shard_stats, target] {
+    if (should_stop_trim_dirty(target)) {
+      return trim_ertr::make_ready_future<
+	seastar::stop_iteration>(seastar::stop_iteration::yes);
+    }
+    ++(shard_stats.pending_bg_num);
+    return repeat_eagain([this, FNAME, &shard_stats, target] {
+      ++(shard_stats.repeat_trim_dirty_num);
+
+      return extent_callback->with_transaction_intr(
+	Transaction::src_t::TRIM_DIRTY,
+	"trim_dirty",
+	CACHE_HINT_NOCACHE,
+	[this, FNAME, target](auto &t)
+      {
+	DEBUGT("start, dirty_tail={}, target={}",
+	       t, journal_dirty_tail, target);
+	return extent_callback->get_next_dirty_extents(
+	  t,
+	  target,
+	  config.rewrite_dirty_bytes_per_trans
+	).si_then([this, FNAME, &t](auto dirty_list) {
+	  DEBUGT("rewrite {} dirty extents", t, dirty_list.size());
+	  return seastar::do_with(
+	    std::move(dirty_list),
+	    [this, &t](auto &dirty_list)
+	  {
+	    return trans_intr::do_for_each(
+	      dirty_list,
+	      [this, &t](auto &e) {
+              return extent_callback->maybe_remove_shadow(t, *e
+              ).si_then([this, &t, e] {
+	        return extent_callback->rewrite_extent(
+		  t, e, INIT_GENERATION, NULL_TIME);
+              });
+	    });
+	  });
+	}).si_then([this, &t] {
+	  return extent_callback->submit_transaction_direct(t);
+	});
       });
+    }).safe_then([] {
+      return seastar::stop_iteration::no;
+    }).finally([this, FNAME, &shard_stats] {
+      DEBUG("finish, dirty_tail={}", journal_dirty_tail);
+
+      assert(shard_stats.pending_bg_num);
+      --(shard_stats.pending_bg_num);
+      return seastar::stop_iteration::no;
     });
-  }).safe_then([this, FNAME] {
-    DEBUG("finish, dirty_tail={}", journal_dirty_tail);
   });
 }
 
-void JournalTrimmerImpl::register_metrics()
+void JournalTrimmerImpl::register_metrics(store_index_t store_index)
 {
   namespace sm = seastar::metrics;
   metrics.add_group("journal_trimmer", {
     sm::make_counter("dirty_journal_bytes",
                      [this] { return get_dirty_journal_size(); },
-                     sm::description("the size of the journal for dirty extents")),
+                     sm::description("the size of the journal for dirty extents"),
+                     {sm::label_instance("shard_store_index",
+                                         std::to_string(store_index))}),
     sm::make_counter("alloc_journal_bytes",
                      [this] { return get_alloc_journal_size(); },
-                     sm::description("the size of the journal for alloc info"))
+                     sm::description("the size of the journal for alloc info"),
+                     {sm::label_instance("shard_store_index",
+                                         std::to_string(store_index))}),
   });
 }
 
@@ -674,7 +765,7 @@ std::ostream &operator<<(
   os << "JournalTrimmer(";
   if (stats.trimmer.background_callback->is_ready()) {
     os << "should_block_io_on_trim=" << stats.trimmer.should_block_io_on_trim()
-       << ", should_(trim_dirty=" << stats.trimmer.should_trim_dirty()
+       << ", should_(trim_dirty=" << stats.trimmer.should_start_trim_dirty()
        << ", trim_alloc=" << stats.trimmer.should_trim_alloc() << ")";
   } else {
     os << "not-ready";
@@ -685,7 +776,8 @@ std::ostream &operator<<(
        << ", dirty_tail=" << stats.trimmer.get_dirty_tail();
     if (stats.trimmer.background_callback->is_ready()) {
       os << ", alloc_tail_target=" << stats.trimmer.get_alloc_tail_target()
-         << ", dirty_tail_target=" << stats.trimmer.get_dirty_tail_target()
+         << ", dirty_tail_min_target=" << stats.trimmer.get_dirty_tail_min_target()
+	 << ", dirty_tail_target=" << stats.trimmer.get_dirty_tail_target()
          << ", tail_limit=" << stats.trimmer.get_tail_limit();
     }
   }
@@ -733,10 +825,10 @@ int64_t SpaceTrackerDetailed::SegmentMap::allocate(
   for (auto i = b; i < e; ++i) {
     if (bitmap[i]) {
       if (!error) {
-        ERROR("found allocated in {}, {} ~ {}", segment, offset, len);
+        ERROR("found allocated in {}, 0x{:x}~0x{:x}", segment, offset, len);
 	error = true;
       }
-      DEBUG("block {} allocated", i * block_size);
+      DEBUG("block 0x{:x}B allocated", i * block_size);
     }
     bitmap[i] = true;
   }
@@ -760,10 +852,10 @@ int64_t SpaceTrackerDetailed::SegmentMap::release(
   for (auto i = b; i < e; ++i) {
     if (!bitmap[i]) {
       if (!error) {
-	ERROR("found unallocated in {}, {} ~ {}", segment, offset, len);
+	ERROR("found unallocated in {}, 0x{:x}~0x{:x}", segment, offset, len);
 	error = true;
       }
-      DEBUG("block {} unallocated", i * block_size);
+      DEBUG("block 0x{:x}B unallocated", i * block_size);
     }
     bitmap[i] = false;
   }
@@ -799,7 +891,7 @@ void SpaceTrackerDetailed::SegmentMap::dump_usage(extent_len_t block_size) const
   INFO("dump start");
   for (unsigned i = 0; i < bitmap.size(); ++i) {
     if (bitmap[i]) {
-      LOCAL_LOGGER.info("    {} still live", i * block_size);
+      LOCAL_LOGGER.info("    0x{:x}B still live", i * block_size);
     }
   }
 }
@@ -815,7 +907,7 @@ void SpaceTrackerDetailed::dump_usage(segment_id_t id) const
 void SpaceTrackerSimple::dump_usage(segment_id_t id) const
 {
   LOG_PREFIX(SpaceTrackerSimple::dump_usage);
-  INFO("id: {}, live_bytes: {}",
+  INFO("id: {}, live_bytes: 0x{:x}",
        id, live_bytes_by_segment[id].live_bytes);
 }
 
@@ -827,17 +919,36 @@ std::ostream &operator<<(
 }
 
 SegmentCleaner::SegmentCleaner(
+  store_index_t store_index,
   config_t config,
   SegmentManagerGroupRef&& sm_group,
   BackrefManager &backref_manager,
-  bool detailed)
-  : detailed(detailed),
+  SegmentSeqAllocator &segment_seq_allocator,
+  rewrite_gen_t max_rewrite_generation,
+  bool detailed,
+  bool is_cold)
+  : store_index(store_index),
+    detailed(detailed),
+    is_cold(is_cold),
     config(config),
     sm_group(std::move(sm_group)),
     backref_manager(backref_manager),
-    ool_segment_seq_allocator(
-      new SegmentSeqAllocator(segment_type_t::OOL))
+    ool_segment_seq_allocator(segment_seq_allocator),
+    max_rewrite_generation(max_rewrite_generation)
 {
+  LOG_PREFIX(SegmentCleaner::SegmentCleaner);
+  auto formula = crimson::common::get_conf<std::string>(
+    "seastore_segment_cleaner_gc_formula");
+  INFO("gc_formula={}, max_rewrite_generation={}",
+    formula, max_rewrite_generation);
+  if (formula == "greedy") {
+    gc_formula = gc_formula_t::GREEDY;
+  } else if (formula == "cost_benefit") {
+    gc_formula = gc_formula_t::COST_BENEFIT;
+  } else {
+    assert(formula == "benefit");
+    gc_formula = gc_formula_t::BENEFIT;
+  }
   config.validate();
 }
 
@@ -854,99 +965,136 @@ void SegmentCleaner::register_metrics()
   i = get_bucket_index(UTIL_STATE_EMPTY);
   stats.segment_util.buckets[i].count = segments.get_num_segments();
 
-  metrics.add_group("segment_cleaner", {
+  std::string prefix;
+  if (is_cold) {
+    prefix.append("cold_");
+  }
+  prefix.append("segment_cleaner");
+
+  metrics.add_group(prefix, {
     sm::make_counter("segments_number",
 		     [this] { return segments.get_num_segments(); },
-		     sm::description("the number of segments")),
+		     sm::description("the number of segments"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segment_size",
 		     [this] { return segments.get_segment_size(); },
-		     sm::description("the bytes of a segment")),
+		     sm::description("the bytes of a segment"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_in_journal",
 		     [this] { return get_segments_in_journal(); },
-		     sm::description("the number of segments in journal")),
+		     sm::description("the number of segments in journal"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_type_journal",
 		     [this] { return segments.get_num_type_journal(); },
-		     sm::description("the number of segments typed journal")),
+		     sm::description("the number of segments typed journal"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_type_ool",
 		     [this] { return segments.get_num_type_ool(); },
-		     sm::description("the number of segments typed out-of-line")),
+		     sm::description("the number of segments typed out-of-line"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_open",
 		     [this] { return segments.get_num_open(); },
-		     sm::description("the number of open segments")),
+		     sm::description("the number of open segments"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_empty",
 		     [this] { return segments.get_num_empty(); },
-		     sm::description("the number of empty segments")),
+		     sm::description("the number of empty segments"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_closed",
 		     [this] { return segments.get_num_closed(); },
-		     sm::description("the number of closed segments")),
+		     sm::description("the number of closed segments"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
 
     sm::make_counter("segments_count_open_journal",
 		     [this] { return segments.get_count_open_journal(); },
-		     sm::description("the count of open journal segment operations")),
+		     sm::description("the count of open journal segment operations"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_count_open_ool",
 		     [this] { return segments.get_count_open_ool(); },
-		     sm::description("the count of open ool segment operations")),
+		     sm::description("the count of open ool segment operations"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_count_release_journal",
 		     [this] { return segments.get_count_release_journal(); },
-		     sm::description("the count of release journal segment operations")),
+		     sm::description("the count of release journal segment operations"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_count_release_ool",
 		     [this] { return segments.get_count_release_ool(); },
-		     sm::description("the count of release ool segment operations")),
+		     sm::description("the count of release ool segment operations"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_count_close_journal",
 		     [this] { return segments.get_count_close_journal(); },
-		     sm::description("the count of close journal segment operations")),
+		     sm::description("the count of close journal segment operations"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("segments_count_close_ool",
 		     [this] { return segments.get_count_close_ool(); },
-		     sm::description("the count of close ool segment operations")),
+		     sm::description("the count of close ool segment operations"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
 
     sm::make_counter("total_bytes",
 		     [this] { return segments.get_total_bytes(); },
-		     sm::description("the size of the space")),
+		     sm::description("the size of the space"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("available_bytes",
 		     [this] { return segments.get_available_bytes(); },
-		     sm::description("the size of the space is available")),
+		     sm::description("the size of the space is available"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("unavailable_unreclaimable_bytes",
 		     [this] { return get_unavailable_unreclaimable_bytes(); },
-		     sm::description("the size of the space is unavailable and unreclaimable")),
+		     sm::description("the size of the space is unavailable and unreclaimable"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("unavailable_reclaimable_bytes",
 		     [this] { return get_unavailable_reclaimable_bytes(); },
-		     sm::description("the size of the space is unavailable and reclaimable")),
+		     sm::description("the size of the space is unavailable and reclaimable"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("used_bytes", stats.used_bytes,
-		     sm::description("the size of the space occupied by live extents")),
+		     sm::description("the size of the space occupied by live extents"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("unavailable_unused_bytes",
 		     [this] { return get_unavailable_unused_bytes(); },
-		     sm::description("the size of the space is unavailable and not alive")),
+		     sm::description("the size of the space is unavailable and not alive"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
 
     sm::make_counter("projected_count", stats.projected_count,
-		    sm::description("the number of projected usage reservations")),
+		    sm::description("the number of projected usage reservations"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("projected_used_bytes_sum", stats.projected_used_bytes_sum,
-		    sm::description("the sum of the projected usage in bytes")),
+		    sm::description("the sum of the projected usage in bytes"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}),
 
     sm::make_counter("reclaimed_bytes", stats.reclaimed_bytes,
-		     sm::description("rewritten bytes due to reclaim")),
+		     sm::description("rewritten bytes due to reclaim"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("reclaimed_segment_bytes", stats.reclaimed_segment_bytes,
-		     sm::description("rewritten bytes due to reclaim")),
+		     sm::description("rewritten bytes due to reclaim"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("closed_journal_used_bytes", stats.closed_journal_used_bytes,
-		     sm::description("used bytes when close a journal segment")),
+		     sm::description("used bytes when close a journal segment"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("closed_journal_total_bytes", stats.closed_journal_total_bytes,
-		     sm::description("total bytes of closed journal segments")),
+		     sm::description("total bytes of closed journal segments"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("closed_ool_used_bytes", stats.closed_ool_used_bytes,
-		     sm::description("used bytes when close a ool segment")),
+		     sm::description("used bytes when close a ool segment"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("closed_ool_total_bytes", stats.closed_ool_total_bytes,
-		     sm::description("total bytes of closed ool segments")),
+		     sm::description("total bytes of closed ool segments"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
 
     sm::make_gauge("available_ratio",
                    [this] { return segments.get_available_ratio(); },
-                   sm::description("ratio of available space to total space")),
+                   sm::description("ratio of available space to total space"),
+                   {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_gauge("reclaim_ratio",
                    [this] { return get_reclaim_ratio(); },
-                   sm::description("ratio of reclaimable space to unavailable space")),
+                   sm::description("ratio of reclaimable space to unavailable space"),
+                   {sm::label_instance("shard_store_index", std::to_string(store_index))}),
 
     sm::make_histogram("segment_utilization_distribution",
 		       [this]() -> seastar::metrics::histogram& {
 		         return stats.segment_util;
 		       },
-		       sm::description("utilization distribution of all segments"))
+		       sm::description("utilization distribution of all segments"),
+           {sm::label_instance("shard_store_index", std::to_string(store_index))})
   });
 }
 
@@ -967,7 +1115,12 @@ segment_id_t SegmentCleaner::allocate_segment(
     auto& segment_info = it->second;
     if (segment_info.is_empty()) {
       auto old_usage = calc_utilization(seg_id);
+      ceph_assert(is_rewrite_generation(generation, max_rewrite_generation));
       segments.mark_open(seg_id, seq, type, category, generation);
+      if (type == segment_type_t::JOURNAL) {
+        assert(trimmer != nullptr);
+        trimmer->set_journal_head_sequence(seq);
+      }
       background_callback->maybe_wake_background();
       auto new_usage = calc_utilization(seg_id);
       adjust_segment_util(old_usage, new_usage);
@@ -978,8 +1131,93 @@ segment_id_t SegmentCleaner::allocate_segment(
   ERROR("out of space with {} {} {} {}",
         type, segment_seq_printer_t{seq}, category,
         rewrite_gen_printer_t{generation});
-  ceph_abort();
+  ceph_abort_msg("seastore device size setting is too small");
   return NULL_SEG_ID;
+}
+
+void SegmentCleaner::maybe_adjust_thresholds()
+{
+  // Sample current open-segment count into the window peak each call.
+  peak_open_segments_window = std::max(
+      peak_open_segments_window, segments.get_num_open());
+
+  // Only recompute hard_limit every 30s.
+  LOG_PREFIX(SegmentCleaner::maybe_adjust_thresholds);
+  auto now = seastar::lowres_clock::now();
+  double elapsed_sec = 0.0;
+  if (adaptive_last_time != seastar::lowres_clock::time_point{}) {
+    elapsed_sec = std::chrono::duration<double>(
+        now - adaptive_last_time).count();
+    if (elapsed_sec < 30.0) {
+      return;
+    }
+  }
+  adaptive_last_time = now;
+  double old_hard_limit = config.available_ratio_hard_limit;
+  double old_gc_max = config.available_ratio_gc_max;
+
+  // Architectural floor: named writers (journal + hot/cold gens + metadata).
+  auto hot = crimson::common::get_conf<uint64_t>(
+      "seastore_cache_device_generations");
+  auto cold = crimson::common::get_conf<uint64_t>(
+      "seastore_data_device_generations");
+  std::size_t named_writers = hot + cold + 2;
+  std::size_t seg_size = segments.get_segment_size();
+  std::size_t total_bytes = segments.get_total_bytes();
+  if (total_bytes == 0 || seg_size == 0) {
+    return;
+  }
+
+  double segment_ratio =
+      static_cast<double>(seg_size) /
+      static_cast<double>(total_bytes);
+
+  // hard_limit = (max(peak, named) + 1) * segment_ratio. "+1" is the minimum
+  // safety unit: allow one more open segment than ever observed.
+  std::size_t observed_peak =
+      std::max<std::size_t>(peak_open_segments_window, named_writers);
+  double new_hard_limit =
+      static_cast<double>(observed_peak + 1) * segment_ratio;
+
+  double crash_floor =
+      static_cast<double>(named_writers) * segment_ratio;
+  crash_floor = std::min(crash_floor, 0.95);
+  new_hard_limit = std::min(std::max(new_hard_limit, crash_floor), 0.95);
+
+  // Apply lazy decay covering elapsed time (allows gc_max to gradually fall
+  // when workload eases) so peaks fade even when the background process was
+  // idle and this hook went uncalled for many cycles.
+  if (elapsed_sec > 0.0) {
+    peak_projected_used_decayed *= std::pow(0.995, elapsed_sec / 30.0);
+  }
+
+  // gc_max decays halfway each window toward (hard_limit + recent peak burst).
+  double burst_floor_ratio =
+      peak_projected_used_decayed /
+      static_cast<double>(total_bytes);
+  double target_gc_max = new_hard_limit + burst_floor_ratio;
+  double decayed_gc_max =
+      (config.available_ratio_gc_max + target_gc_max) / 2.0;
+  config.available_ratio_gc_max = std::max(decayed_gc_max, target_gc_max);
+  if (config.available_ratio_gc_max <= new_hard_limit) {
+    config.available_ratio_gc_max = new_hard_limit + segment_ratio;
+  }
+  config.available_ratio_hard_limit = new_hard_limit;
+
+  if (old_hard_limit != new_hard_limit || old_gc_max != config.available_ratio_gc_max) {
+    INFO("[ADAPTIVE_GC] update: hard_limit {:.4f} -> {:.4f}, gc_max {:.4f} -> {:.4f} "
+         "(peak_open={} named={} peak_proj_decayed={:.0f} crash_floor={:.4f})",
+         old_hard_limit, new_hard_limit,
+         old_gc_max, config.available_ratio_gc_max,
+         peak_open_segments_window, named_writers,
+         peak_projected_used_decayed, crash_floor);
+  } else {
+    DEBUG("[ADAPTIVE_GC] no-op: hard_limit {:.4f}, gc_max {:.4f}",
+          old_hard_limit, old_gc_max);
+  }
+
+  // Reset per-window open-segment peak.
+  peak_open_segments_window = segments.get_num_open();
 }
 
 void SegmentCleaner::close_segment(segment_id_t segment)
@@ -1007,11 +1245,11 @@ double SegmentCleaner::calc_gc_benefit_cost(
 {
   double util = calc_utilization(id);
   ceph_assert(util >= 0 && util < 1);
-  if constexpr (gc_formula == gc_formula_t::GREEDY) {
+  if (gc_formula == gc_formula_t::GREEDY) {
     return 1 - util;
   }
 
-  if constexpr (gc_formula == gc_formula_t::COST_BENEFIT) {
+  if (gc_formula == gc_formula_t::COST_BENEFIT) {
     if (util == 0) {
       return std::numeric_limits<double>::max();
     }
@@ -1042,39 +1280,77 @@ double SegmentCleaner::calc_gc_benefit_cost(
           (2 * age_factor - 2) * util + 1);
 }
 
-SegmentCleaner::do_reclaim_space_ret
-SegmentCleaner::do_reclaim_space(
+using do_reclaim_space_ertr = base_ertr;
+using do_reclaim_space_ret = do_reclaim_space_ertr::future<>;
+do_reclaim_space_ret do_reclaim_space(
     const std::vector<CachedExtentRef> &backref_extents,
-    const backref_pin_list_t &pin_list,
+    backref_mapping_list_t &pin_list,
     std::size_t &reclaimed,
-    std::size_t &runs)
+    std::size_t &runs,
+    ExtentCallbackInterface &extent_callback,
+    bool is_cold,
+    BackrefManager &backref_manager,
+    sea_time_point modify_time,
+    paddr_t start_pos,
+    paddr_t end_pos,
+    rewrite_gen_t target_generation)
 {
-  return repeat_eagain([this, &backref_extents,
-                        &pin_list, &reclaimed, &runs] {
+  auto& shard_stats = extent_callback.get_shard_stats();
+  if (is_cold) {
+    ++(shard_stats.cleaner_cold_num);
+  } else {
+    ++(shard_stats.cleaner_main_num);
+  }
+  ++(shard_stats.pending_bg_num);
+
+  // Extents satisfying any of the following requirements
+  // are considered DEAD:
+  // 1. can't find the corresponding mapping in both the
+  // 	backref tree and the backref cache;
+  // 2. the extent is logical, but its lba mapping doesn't
+  // 	exist in the lba tree or the lba mapping in the lba
+  // 	tree doesn't match the extent's paddr
+  // 3. the extent is physical and doesn't exist in the
+  // 	lba tree, backref tree or backref cache;
+  return repeat_eagain([&extent_callback, &backref_extents,
+			&shard_stats, &pin_list, &reclaimed,
+			&runs, is_cold, &backref_manager,
+			modify_time, start_pos, end_pos, target_generation] {
     reclaimed = 0;
     runs++;
-    return extent_callback->with_transaction_intr(
-      Transaction::src_t::CLEANER,
+    transaction_type_t src;
+    if (is_cold) {
+      src = Transaction::src_t::CLEANER_COLD;
+      ++(shard_stats.repeat_cleaner_cold_num);
+    } else {
+      src = Transaction::src_t::CLEANER_MAIN;
+      ++(shard_stats.repeat_cleaner_main_num);
+    }
+    return extent_callback.with_transaction_intr(
+      src,
       "clean_reclaim_space",
-      [this, &backref_extents, &pin_list, &reclaimed](auto &t)
+      CACHE_HINT_NOCACHE,
+      [&extent_callback, &backref_extents, &pin_list, modify_time,
+      &backref_manager, &reclaimed, start_pos, end_pos,
+      target_generation](auto &t)
     {
       return seastar::do_with(
         std::vector<CachedExtentRef>(backref_extents),
-        [this, &t, &reclaimed, &pin_list](auto &extents)
+        [&extent_callback, &t, &reclaimed, &pin_list, modify_time,
+	&backref_manager, start_pos, end_pos, target_generation](auto &extents)
       {
         LOG_PREFIX(SegmentCleaner::do_reclaim_space);
         // calculate live extents
         auto cached_backref_entries =
-          backref_manager.get_cached_backref_entries_in_range(
-            reclaim_state->start_pos, reclaim_state->end_pos);
+          backref_manager.get_cached_backref_entries_in_range(start_pos, end_pos);
         backref_entry_query_set_t backref_entries;
         for (auto &pin : pin_list) {
+	  pin.renew_cursor(t);
           backref_entries.emplace(
-            pin->get_key(),
-            pin->get_val(),
-            pin->get_length(),
-            pin->get_type(),
-            JOURNAL_SEQ_NULL);
+            pin.get_key(),
+            pin.get_val(),
+            pin.get_length(),
+            pin.get_type());
         }
         for (auto &cached_backref : cached_backref_entries) {
           if (cached_backref.laddr == L_ADDR_NULL) {
@@ -1090,18 +1366,18 @@ SegmentCleaner::do_reclaim_space(
                t, backref_entries.size(), extents.size());
 	return seastar::do_with(
 	  std::move(backref_entries),
-	  [this, &extents, &t](auto &backref_entries) {
+	  [&extent_callback, &extents, &t](auto &backref_entries) {
 	  return trans_intr::parallel_for_each(
 	    backref_entries,
-	    [this, &extents, &t](auto &ent)
+	    [&extent_callback, &extents, &t](auto &ent)
 	  {
 	    LOG_PREFIX(SegmentCleaner::do_reclaim_space);
-	    TRACET("getting extent of type {} at {}~{}",
+	    TRACET("getting extent of type {} at {}~0x{:x}",
 	      t,
 	      ent.type,
 	      ent.paddr,
 	      ent.len);
-	    return extent_callback->get_extents_if_live(
+	    return extent_callback.get_extents_if_live(
 	      t, ent.type, ent.paddr, ent.laddr, ent.len
 	    ).si_then([FNAME, &extents, &ent, &t](auto list) {
 	      if (list.empty()) {
@@ -1113,23 +1389,23 @@ SegmentCleaner::do_reclaim_space(
 	      }
 	    });
 	  });
-	}).si_then([FNAME, &extents, this, &reclaimed, &t] {
+	}).si_then([FNAME, &extents, &extent_callback,
+		    &reclaimed, &t, modify_time, target_generation] {
           DEBUGT("reclaim {} extents", t, extents.size());
           // rewrite live extents
-          auto modify_time = segments[reclaim_state->get_segment_id()].modify_time;
-          return trans_intr::do_for_each(
-            extents,
-            [this, modify_time, &t, &reclaimed](auto ext)
-          {
-            reclaimed += ext->get_length();
-            return extent_callback->rewrite_extent(
-                t, ext, reclaim_state->target_generation, modify_time);
-          });
+	  for (auto &ext : extents) {
+	    reclaimed += ext->get_length();
+	  }
+	  return extent_callback.rewrite_extents(
+	    t, extents, target_generation, PLACEMENT_HINT_NULL, modify_time);
         });
-      }).si_then([this, &t] {
-        return extent_callback->submit_transaction_direct(t);
+      }).si_then([&extent_callback, &t] {
+        return extent_callback.submit_transaction_direct(t);
       });
     });
+  }).finally([&shard_stats] {
+    assert(shard_stats.pending_bg_num);
+    --(shard_stats.pending_bg_num);
   });
 }
 
@@ -1137,54 +1413,72 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
 {
   LOG_PREFIX(SegmentCleaner::clean_space);
   assert(background_callback->is_ready());
+  ceph_assert(can_clean_space());
   if (!reclaim_state) {
     segment_id_t seg_id = get_next_reclaim_segment();
     auto &segment_info = segments[seg_id];
-    INFO("reclaim {} {} start, usage={}, time_bound={}",
+    INFO("reclaim start... {} {}, usage={}, time_bound={}",
          seg_id, segment_info,
          space_tracker->calc_utilization(seg_id),
          sea_time_point_printer_t{segments.get_time_bound()});
     ceph_assert(segment_info.is_closed());
+    ceph_assert(is_rewrite_generation(
+	segment_info.generation, max_rewrite_generation));
     reclaim_state = reclaim_state_t::create(
         seg_id, segment_info.generation, segments.get_segment_size());
+    assert(is_target_rewrite_generation(
+	reclaim_state->target_generation, max_rewrite_generation));
   }
   reclaim_state->advance(config.reclaim_bytes_per_cycle);
 
-  DEBUG("reclaiming {} {}~{}",
+  double pavail_ratio = get_projected_available_ratio();
+  DEBUG("reclaiming {} {}~{}, projected_avail_ratio={}",
         rewrite_gen_printer_t{reclaim_state->generation},
         reclaim_state->start_pos,
-        reclaim_state->end_pos);
-  double pavail_ratio = get_projected_available_ratio();
+        reclaim_state->end_pos,
+        pavail_ratio);
   sea_time_point start = seastar::lowres_system_clock::now();
 
   // Backref-tree doesn't support tree-read during tree-updates with parallel
   // transactions.  So, concurrent transactions between trim and reclaim are
   // not allowed right now.
-  return extent_callback->with_transaction_weak(
-      "retrieve_from_backref_tree",
-      [this](auto &t) {
-    return backref_manager.get_mappings(
-      t,
-      reclaim_state->start_pos,
-      reclaim_state->end_pos
-    ).si_then([this, &t](auto pin_list) {
-      if (!pin_list.empty()) {
-	auto it = pin_list.begin();
-	auto &first_pin = *it;
-	if (first_pin->get_key() < reclaim_state->start_pos) {
-	  // BackrefManager::get_mappings may include a entry before
-	  // reclaim_state->start_pos, which is semantically inconsistent
-	  // with the requirements of the cleaner
-	  pin_list.erase(it);
-	}
-      }
-      return backref_manager.retrieve_backref_extents_in_range(
-        t,
-        reclaim_state->start_pos,
-        reclaim_state->end_pos
-      ).si_then([pin_list=std::move(pin_list)](auto extents) mutable {
-        return std::make_pair(std::move(extents), std::move(pin_list));
+  return seastar::do_with(
+    std::pair<std::vector<CachedExtentRef>, backref_mapping_list_t>(),
+    [this](auto &weak_read_ret) {
+    return repeat_eagain([this, &weak_read_ret] {
+      // Note: not tracked by shard_stats_t intentionally.
+      return extent_callback->with_transaction_intr(
+	  Transaction::src_t::READ,
+	  "retrieve_from_backref_tree",
+	  CACHE_HINT_NOCACHE,
+	  [this, &weak_read_ret](auto &t) {
+	return backref_manager.get_mappings(
+	  t,
+	  reclaim_state->start_pos,
+	  reclaim_state->end_pos
+	).si_then([this, &t, &weak_read_ret](auto pin_list) {
+	  if (!pin_list.empty()) {
+	    auto it = pin_list.begin();
+	    auto &first_pin = *it;
+	    if (first_pin.get_key() < reclaim_state->start_pos) {
+	      // BackrefManager::get_mappings may include a entry before
+	      // reclaim_state->start_pos, which is semantically inconsistent
+	      // with the requirements of the cleaner
+	      pin_list.erase(it);
+	    }
+	  }
+	  return backref_manager.retrieve_backref_extents_in_range(
+	    t,
+	    reclaim_state->start_pos,
+	    reclaim_state->end_pos
+	  ).si_then([pin_list=std::move(pin_list),
+		    &weak_read_ret](auto extents) mutable {
+	    weak_read_ret = std::make_pair(std::move(extents), std::move(pin_list));
+	  });
+	});
       });
+    }).safe_then([&weak_read_ret] {
+      return std::move(weak_read_ret);
     });
   }).safe_then([this, FNAME, pavail_ratio, start](auto weak_read_ret) {
     return seastar::do_with(
@@ -1199,7 +1493,14 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
           backref_extents,
           pin_list,
           reclaimed,
-          runs
+          runs,
+	  *extent_callback,
+	  is_cold,
+	  backref_manager,
+	  segments[reclaim_state->get_segment_id()].modify_time,
+	  reclaim_state->start_pos,
+	  reclaim_state->end_pos,
+	  reclaim_state->target_generation
       ).safe_then([this, FNAME, pavail_ratio, start, &reclaimed, &runs] {
         stats.reclaiming_bytes += reclaimed;
         auto d = seastar::lowres_system_clock::now() - start;
@@ -1207,7 +1508,7 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
               d, pavail_ratio, runs);
         if (reclaim_state->is_complete()) {
           auto segment_to_release = reclaim_state->get_segment_id();
-          INFO("reclaim {} finish, reclaimed alive/total={}",
+          INFO("reclaim finish {}, reclaimed alive/total={}",
                segment_to_release,
                stats.reclaiming_bytes/(double)segments.get_segment_size());
           stats.reclaimed_bytes += stats.reclaiming_bytes;
@@ -1217,9 +1518,9 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
           return sm_group->release_segment(segment_to_release
           ).handle_error(
             clean_space_ertr::pass_further{},
-            crimson::ct_error::assert_all{
+            crimson::ct_error::assert_all(
               "SegmentCleaner::clean_space encountered invalid error in release_segment"
-            }
+            )
           ).safe_then([this, FNAME, segment_to_release] {
             auto old_usage = calc_utilization(segment_to_release);
             if(unlikely(old_usage != 0)) {
@@ -1231,7 +1532,7 @@ SegmentCleaner::clean_space_ret SegmentCleaner::clean_space()
             segments.mark_empty(segment_to_release);
             auto new_usage = calc_utilization(segment_to_release);
             adjust_segment_util(old_usage, new_usage);
-            INFO("released {}, {}",
+            INFO("reclaim released {}, {}",
                  segment_to_release, stat_printer_t{*this, false});
             background_callback->maybe_wake_blocked_io();
           });
@@ -1269,66 +1570,97 @@ SegmentCleaner::mount_ret SegmentCleaner::mount()
   register_metrics();
 
   INFO("{} segments", segments.get_num_segments());
-  return crimson::do_for_each(
-    segments.begin(),
-    segments.end(),
-    [this, FNAME](auto& it)
-  {
-    auto segment_id = it.first;
-    return sm_group->read_segment_header(
-      segment_id
-    ).safe_then([segment_id, this, FNAME](auto header) {
-      DEBUG("segment_id={} -- {}", segment_id, header);
-      auto s_type = header.get_type();
-      if (s_type == segment_type_t::NULL_SEG) {
-        ERROR("got null segment, segment_id={} -- {}", segment_id, header);
-        ceph_abort();
-      }
-      return sm_group->read_segment_tail(
-        segment_id
-      ).safe_then([this, FNAME, segment_id, header](auto tail)
-        -> scan_extents_ertr::future<> {
-        if (tail.segment_nonce != header.segment_nonce) {
-          return scan_no_tail_segment(header, segment_id);
-        }
-
-        sea_time_point modify_time = mod_to_timepoint(tail.modify_time);
-        std::size_t num_extents = tail.num_extents;
-        if ((modify_time == NULL_TIME && num_extents == 0) ||
-            (modify_time != NULL_TIME && num_extents != 0)) {
-          segments.update_modify_time(segment_id, modify_time, num_extents);
-        } else {
-          ERROR("illegal modify time {}", tail);
-          return crimson::ct_error::input_output_error::make();
-        }
-
-        init_mark_segment_closed(
-          segment_id,
-          header.segment_seq,
-          header.type,
-          header.category,
-          header.generation);
-        return seastar::now();
-      }).handle_error(
-        crimson::ct_error::enodata::handle(
-          [this, header, segment_id](auto) {
-          return scan_no_tail_segment(header, segment_id);
-        }),
-        crimson::ct_error::pass_further_all{}
-      );
-    }).handle_error(
+  for (auto &[segment_id, _] : segments) {
+    auto header = co_await sm_group->read_segment_header(segment_id
+    ).handle_error(
       crimson::ct_error::enoent::handle([](auto) {
-        return mount_ertr::now();
+        return mount_ertr::make_ready_future<
+          segment_header_t>(NULL_SEGMENT_HEADER);
       }),
-      crimson::ct_error::enodata::handle([](auto) {
-        return mount_ertr::now();
+      crimson::ct_error::enodata::handle([this, segment_id](auto) {
+        return sm_group->release_segment(segment_id
+        ).handle_error(
+          crimson::ct_error::invarg::handle([](auto) {
+            return mount_ertr::now();
+          }),
+          crimson::ct_error::input_output_error::pass_further{},
+          crimson::ct_error::assert_all("unexpected error")
+        ).safe_then([] {
+          return mount_ertr::make_ready_future<
+            segment_header_t>(NULL_SEGMENT_HEADER);
+        });
       }),
       crimson::ct_error::input_output_error::pass_further{},
-      crimson::ct_error::assert_all{"unexpected error"}
+      crimson::ct_error::assert_all("unexpected error")
     );
-  }).safe_then([this, FNAME] {
-    INFO("done, {}", segments);
-  });
+    if (header == NULL_SEGMENT_HEADER) {
+      continue;
+    }
+    DEBUG("segment_id={} -- {}", segment_id, header);
+    auto s_type = header.get_type();
+    if (s_type == segment_type_t::NULL_SEG) {
+      ERROR("got null segment, segment_id={} -- {}", segment_id, header);
+      ceph_abort();
+    }
+    auto tail = co_await sm_group->read_segment_tail(segment_id
+    ).handle_error(
+      crimson::ct_error::enodata::handle([](auto) {
+        return mount_ertr::make_ready_future<
+          segment_tail_t>(NULL_SEGMENT_TAIL);
+      }),
+      crimson::ct_error::enoent::handle([](auto) {
+        return mount_ertr::make_ready_future<
+          segment_tail_t>(NULL_SEGMENT_TAIL);
+      }),
+      crimson::ct_error::pass_further_all{}
+    );
+    bool tail_valid = (tail.segment_nonce == header.segment_nonce);
+    if (!tail_valid && header.type == segment_type_t::JOURNAL) {
+      co_await scan_no_tail_segment(header, segment_id
+      ).handle_error(
+        crimson::ct_error::enoent::handle([](auto) {
+          return mount_ertr::now();
+        }),
+        crimson::ct_error::enodata::handle([](auto) {
+          return mount_ertr::now();
+        }),
+        crimson::ct_error::input_output_error::pass_further{},
+        crimson::ct_error::assert_all("unexpected error")
+      );
+    } else {
+      ceph_assert(header.get_type() == tail.get_type() || !tail_valid);
+
+      sea_time_point header_time = mod_to_timepoint(header.modify_time);
+      if (tail_valid) {
+        sea_time_point tail_time = mod_to_timepoint(tail.modify_time);
+        std::size_t num_extents = tail.num_extents;
+        DEBUG("updating modify time for segment {}, "
+              "mod time {}-{}, num_extents {}",
+              segment_id, header_time, tail_time, num_extents);
+        if (num_extents == 0) {
+          ceph_assert(tail_time == NULL_TIME);
+        } else {
+          ceph_assert(header_time != NULL_TIME);
+          ceph_assert(tail_time != NULL_TIME);
+          sea_time_point avg_time = get_average_time(
+            header_time, 1, tail_time, 1);
+          segments.update_modify_time(segment_id, avg_time, num_extents);
+        }
+      } else {
+        DEBUG("updating modify time for segment {}, mod time {}, without tail",
+              segment_id, header_time);
+        segments.init_modify_time(segment_id, header_time);
+      }
+
+      init_mark_segment_closed(
+        segment_id,
+        header.segment_seq,
+        header.type,
+        header.category,
+        header.generation);
+    }
+  }
+  INFO("done, {}", segments);
 }
 
 SegmentCleaner::scan_extents_ret SegmentCleaner::scan_no_tail_segment(
@@ -1379,7 +1711,7 @@ SegmentCleaner::scan_extents_ret SegmentCleaner::scan_no_tail_segment(
       cursor,
       segment_header.segment_nonce,
       segments.get_segment_size(),
-      handler).discard_result();
+      handler);
   }).safe_then([this, segment_id, segment_header] {
     init_mark_segment_closed(
       segment_id,
@@ -1390,33 +1722,39 @@ SegmentCleaner::scan_extents_ret SegmentCleaner::scan_no_tail_segment(
   });
 }
 
-bool SegmentCleaner::check_usage()
+bool SegmentCleaner::check_usage(bool)
 {
   SpaceTrackerIRef tracker(space_tracker->make_empty());
   extent_callback->with_transaction_weak(
       "check_usage",
+      CACHE_HINT_NOCACHE,
       [this, &tracker](auto &t) {
     return backref_manager.scan_mapped_space(
       t,
       [&tracker](
         paddr_t paddr,
+	paddr_t backref_key,
         extent_len_t len,
         extent_types_t type,
         laddr_t laddr)
     {
-      if (paddr.get_addr_type() == paddr_types_t::SEGMENT) {
+      if (paddr.is_absolute_segmented()) {
         if (is_backref_node(type)) {
-          assert(laddr == L_ADDR_NULL);
+	  assert(laddr == L_ADDR_NULL);
+	  assert(backref_key.is_absolute_segmented()
+                 || backref_key == P_ADDR_MIN);
           tracker->allocate(
             paddr.as_seg_paddr().get_segment_id(),
             paddr.as_seg_paddr().get_segment_off(),
             len);
         } else if (laddr == L_ADDR_NULL) {
+	  assert(backref_key == P_ADDR_NULL);
           tracker->release(
             paddr.as_seg_paddr().get_segment_id(),
             paddr.as_seg_paddr().get_segment_off(),
             len);
         } else {
+	  assert(backref_key == P_ADDR_NULL);
           tracker->allocate(
             paddr.as_seg_paddr().get_segment_id(),
             paddr.as_seg_paddr().get_segment_off(),
@@ -1424,7 +1762,7 @@ bool SegmentCleaner::check_usage()
         }
       }
     });
-  }).unsafe_get0();
+  }).unsafe_get();
   return space_tracker->equals(*tracker);
 }
 
@@ -1434,8 +1772,9 @@ void SegmentCleaner::mark_space_used(
 {
   LOG_PREFIX(SegmentCleaner::mark_space_used);
   assert(background_callback->get_state() >= state_t::SCAN_SPACE);
+  assert(len);
   // TODO: drop
-  if (addr.get_addr_type() != paddr_types_t::SEGMENT) {
+  if (!addr.is_absolute_segmented()) {
     return;
   }
 
@@ -1451,7 +1790,7 @@ void SegmentCleaner::mark_space_used(
 
   background_callback->maybe_wake_background();
   assert(ret > 0);
-  DEBUG("segment {} new len: {}~{}, live_bytes: {}",
+  DEBUG("segment {} new len: {}~0x{:x}, live_bytes: 0x{:x}",
         seg_addr.get_segment_id(),
         addr,
         len,
@@ -1464,8 +1803,9 @@ void SegmentCleaner::mark_space_free(
 {
   LOG_PREFIX(SegmentCleaner::mark_space_free);
   assert(background_callback->get_state() >= state_t::SCAN_SPACE);
+  assert(len);
   // TODO: drop
-  if (addr.get_addr_type() != paddr_types_t::SEGMENT) {
+  if (!addr.is_absolute_segmented()) {
     return;
   }
 
@@ -1473,7 +1813,7 @@ void SegmentCleaner::mark_space_free(
   stats.used_bytes -= len;
   auto& seg_addr = addr.as_seg_paddr();
 
-  DEBUG("segment {} free len: {}~{}",
+  DEBUG("segment {} free len: {}~0x{:x}",
         seg_addr.get_segment_id(), addr, len);
   auto old_usage = calc_utilization(seg_addr.get_segment_id());
   [[maybe_unused]] auto ret = space_tracker->release(
@@ -1484,7 +1824,7 @@ void SegmentCleaner::mark_space_free(
   adjust_segment_util(old_usage, new_usage);
   background_callback->maybe_wake_blocked_io();
   assert(ret >= 0);
-  DEBUG("segment {} free len: {}~{}, live_bytes: {}",
+  DEBUG("segment {} free len: {}~0x{:x}, live_bytes: 0x{:x}",
         seg_addr.get_segment_id(),
         addr,
         len,
@@ -1497,13 +1837,13 @@ segment_id_t SegmentCleaner::get_next_reclaim_segment() const
   segment_id_t id = NULL_SEG_ID;
   double max_benefit_cost = 0;
   sea_time_point now_time;
-  if constexpr (gc_formula != gc_formula_t::GREEDY) {
+  if (gc_formula != gc_formula_t::GREEDY) {
     now_time = seastar::lowres_system_clock::now();
   } else {
     now_time = NULL_TIME;
   }
   sea_time_point bound_time;
-  if constexpr (gc_formula == gc_formula_t::BENEFIT) {
+  if (gc_formula == gc_formula_t::BENEFIT) {
     bound_time = segments.get_time_bound();
     if (bound_time == NULL_TIME) {
       WARN("BENEFIT -- bound_time is NULL_TIME");
@@ -1511,15 +1851,52 @@ segment_id_t SegmentCleaner::get_next_reclaim_segment() const
   } else {
     bound_time = NULL_TIME;
   }
+  // Track the configured formula's best-scoring candidate alongside the
+  // greedy choice (lowest utilization / highest free fraction).
+  // See doc/dev/crimson/seastore.rst#cleaner-gc-autotune.
+  segment_id_t greedy_id = NULL_SEG_ID;
+  double greedy_min_util = 1.0;
   for (auto& [_id, segment_info] : segments) {
     if (segment_info.is_closed() &&
         (trimmer == nullptr ||
          !segment_info.is_in_journal(trimmer->get_journal_tail()))) {
+      // Track the configured formula's best-scoring reclaim candidate.
       double benefit_cost = calc_gc_benefit_cost(_id, now_time, bound_time);
       if (benefit_cost > max_benefit_cost) {
         id = _id;
         max_benefit_cost = benefit_cost;
       }
+      // Track the greedy candidate (lowest utilization / highest free fraction).
+      double util = calc_utilization(_id);
+      if (util < greedy_min_util) {
+        greedy_id = _id;
+        greedy_min_util = util;
+      }
+    }
+  }
+  // Autotune override: prefer greedy when its pick would free far more.
+  // See doc/dev/crimson/seastore.rst#cleaner-gc-autotune.
+  const bool autotune_enabled =
+      crimson::common::get_conf<bool>(
+        "seastore_segment_cleaner_gc_autotune");
+  if (autotune_enabled &&
+      gc_formula != gc_formula_t::GREEDY &&
+      id != NULL_SEG_ID && greedy_id != NULL_SEG_ID && id != greedy_id) {
+    double picked_util = calc_utilization(id);
+    double picked_free = 1.0 - picked_util;
+    double greedy_free = 1.0 - greedy_min_util;
+    const double ratio = crimson::common::get_conf<double>(
+      "seastore_segment_cleaner_gc_autotune_ratio");
+    if (should_override_to_greedy(picked_free, greedy_free, ratio)) {
+      DEBUG("auto-tune: formula picked seg {} (util {:.3f}, free {:.3f}),"
+            " overriding with greedy seg {} (util {:.3f}, free {:.3f})",
+            id, picked_util, picked_free,
+            greedy_id, greedy_min_util, greedy_free);
+      id = greedy_id;
+      // Recompute the formula score for the chosen segment so the
+      // value logged below stays semantically consistent.
+      max_benefit_cost =
+          calc_gc_benefit_cost(greedy_id, now_time, bound_time);
     }
   }
   if (id != NULL_SEG_ID) {
@@ -1529,7 +1906,7 @@ segment_id_t SegmentCleaner::get_next_reclaim_segment() const
   } else {
     ceph_assert(get_segments_reclaimable() == 0);
     // see should_clean_space()
-    ceph_abort("impossible!");
+    ceph_abort_msg("impossible!");
     return NULL_SEG_ID;
   }
 }
@@ -1538,6 +1915,11 @@ bool SegmentCleaner::try_reserve_projected_usage(std::size_t projected_usage)
 {
   assert(background_callback->is_ready());
   stats.projected_used_bytes += projected_usage;
+  // Update decayed peak; the slow decay in maybe_adjust_thresholds() lets old
+  // peaks fade so gc_max can eventually re-discover lower floors.
+  peak_projected_used_decayed = std::max(
+      peak_projected_used_decayed,
+      static_cast<double>(stats.projected_used_bytes));
   if (should_block_io_on_clean()) {
     stats.projected_used_bytes -= projected_usage;
     return false;
@@ -1569,23 +1951,29 @@ void SegmentCleaner::print(std::ostream &os, bool is_detailed) const
      << ", reclaim_ratio=" << get_reclaim_ratio()
      << ", alive_ratio=" << get_alive_ratio();
   if (is_detailed) {
-    os << ", unavailable_unreclaimable="
+    os << ", unavailable_unreclaimable=0x" << std::hex
        << get_unavailable_unreclaimable_bytes() << "B"
-       << ", unavailable_reclaimble="
+       << ", unavailable_reclaimble=0x"
        << get_unavailable_reclaimable_bytes() << "B"
-       << ", alive=" << stats.used_bytes << "B"
+       << ", alive=0x" << stats.used_bytes << "B" << std::dec
        << ", " << segments;
   }
   os << ")";
 }
 
 RBMCleaner::RBMCleaner(
+  store_index_t store_index,
   RBMDeviceGroupRef&& rb_group,
   BackrefManager &backref_manager,
-  bool detailed)
-  : detailed(detailed),
+  LBAManager &lba_manager,
+  bool detailed,
+  bool is_cold)
+  : store_index(store_index),
+    detailed(detailed),
+    is_cold(is_cold),
     rb_group(std::move(rb_group)),
-    backref_manager(backref_manager)
+    backref_manager(backref_manager),
+    lba_manager(lba_manager)
 {}
 
 void RBMCleaner::print(std::ostream &os, bool is_detailed) const
@@ -1599,12 +1987,13 @@ void RBMCleaner::mark_space_used(
   extent_len_t len)
 {
   LOG_PREFIX(RBMCleaner::mark_space_used);
-  assert(addr.get_addr_type() == paddr_types_t::RANDOM_BLOCK);
+  assert(addr.is_absolute_random_block());
   auto rbms = rb_group->get_rb_managers();
   for (auto rbm : rbms) {
     if (addr.get_device_id() == rbm->get_device_id()) {
       if (rbm->get_start() <= addr) {
-	INFO("allocate addr: {} len: {}", addr, len);
+	DEBUG("allocate addr: {} len: 0x{:x}", addr, len);
+	stats.used_bytes += len;
 	rbm->mark_space_used(addr, len);
       }
       return;
@@ -1617,17 +2006,46 @@ void RBMCleaner::mark_space_free(
   extent_len_t len)
 {
   LOG_PREFIX(RBMCleaner::mark_space_free);
-  assert(addr.get_addr_type() == paddr_types_t::RANDOM_BLOCK);
+  assert(addr.is_absolute_random_block());
   auto rbms = rb_group->get_rb_managers();
   for (auto rbm : rbms) {
     if (addr.get_device_id() == rbm->get_device_id()) {
       if (rbm->get_start() <= addr) {
-	INFO("free addr: {} len: {}", addr, len);
+	DEBUG("free addr: {} len: 0x{:x}", addr, len);
+	ceph_assert(stats.used_bytes >= len);
+	stats.used_bytes -= len;
 	rbm->mark_space_free(addr, len);
+	background_callback->maybe_wake_blocked_io();
       }
       return;
     }
   }
+}
+
+void RBMCleaner::account_conflict_pending_free(std::size_t bytes)
+{
+  conflict_pending_free_bytes += bytes;
+}
+
+void RBMCleaner::deaccount_conflict_pending_free(std::size_t bytes)
+{
+  ceph_assert(conflict_pending_free_bytes >= bytes);
+  conflict_pending_free_bytes -= bytes;
+  conflict_drained.broadcast();
+  // Draining frees are a release source for try_reserve_projected_usage.
+  background_callback->maybe_wake_blocked_io();
+}
+
+seastar::future<> RBMCleaner::wait_for_conflict_drain()
+{
+  auto data_capacity = get_total_bytes() - get_journal_bytes();
+  if (data_capacity == 0) {
+    return seastar::now();
+  }
+  auto threshold = data_capacity / 20; // 5% of data capacity
+  return conflict_drained.wait([this, threshold] {
+    return conflict_pending_free_bytes <= threshold;
+  });
 }
 
 void RBMCleaner::commit_space_used(paddr_t addr, extent_len_t len) 
@@ -1646,6 +2064,27 @@ void RBMCleaner::commit_space_used(paddr_t addr, extent_len_t len)
 bool RBMCleaner::try_reserve_projected_usage(std::size_t projected_usage)
 {
   assert(background_callback->is_ready());
+
+  // Allocator view, not stats.used_bytes (which drifts on unmetered paths).
+  // 1% headroom covers the in-flight surge before alloc_paddr commits; the
+  // allocator already accounts for metadata extents.
+  assert(get_total_bytes() > get_journal_bytes());
+  auto data_capacity = get_total_bytes() - get_journal_bytes();
+  auto headroom = data_capacity / 100;
+  auto committed_and_projected = get_allocator_used_bytes()
+                               + stats.projected_used_bytes
+                               + projected_usage;
+  if (committed_and_projected + headroom > data_capacity) {
+    // Block only while something can release space: RBM has no cleaner, so
+    // with no in-flight usage a blocked IO would never wake. Otherwise admit
+    // and let the allocator fail a genuinely full device with ENOSPC.
+    // Zero-usage reservations cannot overcommit (deletes are metadata-only).
+    bool has_release_source = stats.projected_used_bytes > 0 ||
+                              conflict_pending_free_bytes > 0;
+    if (projected_usage != 0 && has_release_source) {
+      return false;
+    }
+  }
   stats.projected_used_bytes += projected_usage;
   return true;
 }
@@ -1667,6 +2106,7 @@ RBMCleaner::clean_space_ret RBMCleaner::clean_space()
 RBMCleaner::mount_ret RBMCleaner::mount()
 {
   stats = {};
+  register_metrics();
   return seastar::do_with(
     rb_group->get_rb_managers(),
     [](auto &rbs) {
@@ -1677,49 +2117,72 @@ RBMCleaner::mount_ret RBMCleaner::mount()
       return it->open(
       ).handle_error(
 	crimson::ct_error::input_output_error::pass_further(),
-	crimson::ct_error::assert_all{
-	"Invalid error when opening RBM"}
+	crimson::ct_error::assert_all(
+	"Invalid error when opening RBM")
       );
     });
   });
 }
 
-bool RBMCleaner::check_usage()
+bool RBMCleaner::check_usage(bool has_cold_tier)
 {
   assert(detailed);
   const auto& rbms = rb_group->get_rb_managers();
   RBMSpaceTracker tracker(rbms);
   extent_callback->with_transaction_weak(
       "check_usage",
-      [this, &tracker, &rbms](auto &t) {
-    return backref_manager.scan_mapped_space(
-      t,
-      [&tracker, &rbms](
-        paddr_t paddr,
-        extent_len_t len,
-        extent_types_t type,
-        laddr_t laddr)
-    {
-      for (auto rbm : rbms) {
-	if (rbm->get_device_id() == paddr.get_device_id()) {
-	  if (is_backref_node(type)) {
-	    assert(laddr == L_ADDR_NULL);
-	    tracker.allocate(
-	      paddr,
-	      len);
-	  } else if (laddr == L_ADDR_NULL) {
-	    tracker.release(
-	      paddr,
-	      len);
-	  } else {
-	    tracker.allocate(
-	      paddr,
-	      len);
-	  }
-	}
-      }
-    });
-  }).unsafe_get0();
+      CACHE_HINT_NOCACHE,
+      [this, &tracker, &rbms, has_cold_tier](auto &t) {
+    if (has_cold_tier) {
+      return backref_manager.scan_mapped_space(
+        t,
+        [&tracker, &rbms](
+          paddr_t paddr,
+          paddr_t backref_key,
+          extent_len_t len,
+          extent_types_t type,
+          laddr_t laddr)
+      {
+        for (auto rbm : rbms) {
+          if (rbm->get_device_id() == paddr.get_device_id()) {
+            if (is_backref_node(type)) {
+              assert(laddr == L_ADDR_NULL);
+              assert(backref_key.is_absolute_random_block()
+                     || backref_key == P_ADDR_MIN);
+              tracker.allocate(
+                paddr,
+                len);
+            } else if (laddr == L_ADDR_NULL) {
+              assert(backref_key == P_ADDR_NULL);
+              tracker.release(
+                paddr,
+                len);
+            } else {
+              assert(backref_key == P_ADDR_NULL);
+              tracker.allocate(
+                paddr,
+                len);
+            }
+          }
+        }
+      });
+    } else {
+      return lba_manager.scan_mapped_space(
+        t,
+        [&tracker, &rbms](
+          paddr_t paddr,
+          extent_len_t len,
+          extent_types_t type,
+          laddr_t laddr)
+      {
+        for (auto rbm : rbms) {
+          if (rbm->get_device_id() == paddr.get_device_id()) {
+            tracker.allocate(paddr, len);
+          }
+        }
+      });
+    }
+  }).unsafe_get();
   return equals(tracker);
 }
 
@@ -1758,6 +2221,32 @@ bool RBMCleaner::equals(const RBMSpaceTracker &_other) const
     }
   }
   return all_match;
+}
+
+void RBMCleaner::register_metrics()
+{
+  namespace sm = seastar::metrics;
+
+  std::string prefix;
+  if (is_cold) {
+    prefix.append("cold_");
+  }
+  prefix.append("rbm_cleaner");
+
+  metrics.add_group(prefix, {
+    sm::make_counter("total_bytes",
+		     [this] { return get_total_bytes(); },
+		     sm::description("the size of the space"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
+    sm::make_counter("available_bytes",
+		     [this] { return get_total_bytes() - get_journal_bytes() - get_used_bytes(); },
+		     sm::description("the size of the space is available"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))}),
+    sm::make_counter("used_bytes",
+		     [this] { return get_used_bytes(); },
+		     sm::description("the size of the space occupied by live extents"),
+         {sm::label_instance("shard_store_index", std::to_string(store_index))})
+  });
 }
 
 }

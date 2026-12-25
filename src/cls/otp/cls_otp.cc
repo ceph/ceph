@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 /** \file
  *
@@ -8,20 +8,16 @@
  *
  */
 
-#include <errno.h>
-#include <map>
+#include <cerrno>
 #include <list>
 
 #include <boost/range/adaptor/reversed.hpp>
 
+#include <boost/container/small_vector.hpp>
+
 #include <liboath/oath.h>
 
-#include "include/types.h"
-#include "include/utime.h"
 #include "objclass/objclass.h"
-
-#include "common/errno.h"
-#include "common/Clock.h"
 
 #include "cls/otp/cls_otp_ops.h"
 #include "cls/otp/cls_otp_types.h"
@@ -95,9 +91,21 @@ struct otp_instance {
 WRITE_CLASS_ENCODER(otp_instance)
 
 
+/*
+ * A step_size of 0 is never valid but can be persisted (neither otp_set_op nor
+ * otp_info_t::decode_json rejects it). liboath substitutes
+ * OATH_TOTP_DEFAULT_TIME_STEP_SIZE for a 0 time step, so mirror that here to
+ * keep the replay window (and the index math in verify()) consistent with the
+ * step liboath actually used, and to avoid a divide-by-zero SIGFPE in the OSD.
+ */
+static uint32_t effective_step_size(const otp_info_t& otp)
+{
+  return otp.step_size ? otp.step_size : OATH_TOTP_DEFAULT_TIME_STEP_SIZE;
+}
+
 void otp_instance::trim_expired(const ceph::real_time& now)
 {
-  ceph::real_time window_start = now - std::chrono::seconds(otp.step_size);
+  ceph::real_time window_start = now - std::chrono::seconds(effective_step_size(otp));
 
   while (!last_checks.empty() &&
          last_checks.front().timestamp < window_start) {
@@ -140,7 +148,7 @@ bool otp_instance::verify(const ceph::real_time& timestamp, const string& val)
     return false;
   }
 
-  index = result + (secs - otp.time_ofs) / otp.step_size;
+  index = result + (secs - otp.time_ofs) / effective_step_size(otp);
 
   if (index <= last_success) { /* already used value */
     CLS_LOG(20, "otp, use of old token: index=%lld last_success=%lld", (long long)index, (long long)last_success);
@@ -224,7 +232,6 @@ static int remove_otp_instance(cls_method_context_t hctx, const string& id)
 static int read_header(cls_method_context_t hctx, otp_header *h)
 {
   bufferlist bl;
-  encode(h, bl);
   int r = cls_cxx_map_get_val(hctx, otp_header_key, &bl);
   if (r == -ENOENT || r == -ENODATA) {
     *h = otp_header();
@@ -268,8 +275,8 @@ static int write_header(cls_method_context_t hctx, const otp_header& h)
 static int parse_seed(const string& seed, SeedType seed_type, bufferlist *seed_bin)
 {
   size_t slen = seed.length();
-  char secret[seed.length()];
-  char *psecret = secret;
+  boost::container::small_vector<char, 1024> secret(seed.length());
+  char *psecret = secret.data();
   int result;
   bool need_free = false;
 
@@ -532,7 +539,7 @@ static int otp_get_current_time_op(cls_method_context_t hctx,
 
 CLS_INIT(otp)
 {
-  CLS_LOG(20, "Loaded otp class!");
+  CLS_LOG(0, "Loaded otp class!");
 
   oath_init();
 
@@ -554,25 +561,16 @@ CLS_INIT(otp)
   cls_method_handle_t h_remove_otp_op;
   cls_method_handle_t h_get_current_time_op;
 
-  cls_register("otp", &h_class);
-  cls_register_cxx_method(h_class, "otp_set",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          otp_set_op, &h_set_otp_op);
-  cls_register_cxx_method(h_class, "otp_get",
-                          CLS_METHOD_RD,
-                          otp_get_op, &h_get_otp_op);
-  cls_register_cxx_method(h_class, "otp_check",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          otp_check_op, &h_check_otp_op);
-  cls_register_cxx_method(h_class, "otp_get_result",
-                          CLS_METHOD_RD,
-                          otp_get_result, &h_get_result_op);
-  cls_register_cxx_method(h_class, "otp_remove",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          otp_remove_op, &h_remove_otp_op);
-  cls_register_cxx_method(h_class, "get_current_time",
-                          CLS_METHOD_RD,
-                          otp_get_current_time_op, &h_get_current_time_op);
+  using namespace rados::cls::otp;
+  cls_register(ClassId::name, &h_class);
+  ClassRegistrar<ClassId> cls(h_class);
+
+  cls.register_cxx_method(method::set,              otp_set_op,              &h_set_otp_op);
+  cls.register_cxx_method(method::get,              otp_get_op,              &h_get_otp_op);
+  cls.register_cxx_method(method::check,            otp_check_op,            &h_check_otp_op);
+  cls.register_cxx_method(method::get_result,       otp_get_result,          &h_get_result_op);
+  cls.register_cxx_method(method::remove,           otp_remove_op,           &h_remove_otp_op);
+  cls.register_cxx_method(method::get_current_time, otp_get_current_time_op, &h_get_current_time_op);
 
   return;
 }

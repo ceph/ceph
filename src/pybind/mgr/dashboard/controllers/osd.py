@@ -5,12 +5,14 @@ import logging
 import time
 from typing import Any, Dict, List, Optional, Union
 
+import cherrypy
 from ceph.deployment.drive_group import DriveGroupSpec, DriveGroupValidationError  # type: ignore
 from mgr_util import get_most_recent_rate
 
 from .. import mgr
 from ..exceptions import DashboardException
 from ..security import Scope
+from ..services._paginate import ListPaginator
 from ..services.ceph_service import CephService, SendCommandError
 from ..services.exception import handle_orchestrator_error, handle_send_command_error
 from ..services.orchestrator import OrchClient, OrchFeature
@@ -22,7 +24,7 @@ from . import APIDoc, APIRouter, CreatePermission, DeletePermission, Endpoint, \
 from ._version import APIVersion
 from .orchestrator import raise_if_no_orchestrator
 
-logger = logging.getLogger('controllers.osd')
+logger = logging.getLogger(__name__)
 
 SAFE_TO_DESTROY_SCHEMA = {
     "safe_to_destroy": ([str], "Is OSD safe to destroy?"),
@@ -121,8 +123,30 @@ def osd_task(name, metadata, wait_for=2.0):
 @APIRouter('/osd', Scope.OSD)
 @APIDoc('OSD management API', 'OSD')
 class Osd(RESTController):
-    def list(self):
-        osds = self.get_osd_map()
+    @RESTController.MethodMap(version=APIVersion(1, 1))
+    def list(self, offset: int = 0, limit: int = 10,
+             search: str = '', sort: str = ''):
+        all_osds = self.get_osd_map()
+
+        paginator = ListPaginator(int(offset), int(limit), sort, search,
+                                  input_list=all_osds.values(),
+                                  searchable_params=['id'],
+                                  sortable_params=['id'],
+                                  default_sort='+id')
+
+        cherrypy.response.headers['X-Total-Count'] = paginator.get_count()
+
+        paginated_osds_list = list(paginator.list())
+        # creating a dictionary to have faster lookups
+        paginated_osds_by_id = {osd['id']: osd for osd in paginated_osds_list}
+        try:
+            osds = {
+                key: paginated_osds_by_id[int(key)]
+                for key in all_osds.keys()
+                if int(key) in paginated_osds_by_id
+            }
+        except ValueError as e:
+            raise DashboardException(e, component='osd', http_status_code=400)
 
         # Extending by osd stats information
         for stat in mgr.get('osd_stats')['osd_stats']:
@@ -136,10 +160,7 @@ class Osd(RESTController):
                 osds[node['id']]['tree'] = node
 
         # Extending by osd parent node information
-        for host in [n for n in nodes if n['type'] == 'host']:
-            for osd_id in host['children']:
-                if osd_id >= 0 and osd_id in osds:
-                    osds[osd_id]['host'] = host
+        self._set_osd_hosts(osds, nodes)
 
         removing_osd_ids = self.get_removing_osds()
 
@@ -155,6 +176,26 @@ class Osd(RESTController):
         return list(osds.values())
 
     @staticmethod
+    def _set_osd_hosts(osds, nodes):
+        nodes_by_id = {node['id']: node for node in nodes}
+        for host in [n for n in nodes if n['type'] == 'host']:
+            descendants = list(host.get('children', []))
+            visited_buckets = set()
+            while descendants:
+                child_id = descendants.pop()
+                if child_id >= 0:
+                    if child_id in osds:
+                        osds[child_id]['host'] = host
+                    continue
+
+                if child_id in visited_buckets:
+                    continue
+                visited_buckets.add(child_id)
+                child = nodes_by_id.get(child_id)
+                if child:
+                    descendants.extend(child.get('children', []))
+
+    @staticmethod
     def gauge_stats(osd, osd_spec):
         for stat in ['osd.op_w', 'osd.op_in_bytes', 'osd.op_r', 'osd.op_out_bytes']:
             prop = stat.split('.')[1]
@@ -163,16 +204,25 @@ class Osd(RESTController):
             osd['stats_history'][prop] = rates
             # Gauge stats
         for stat in ['osd.numpg', 'osd.stat_bytes', 'osd.stat_bytes_used']:
-            osd['stats'][stat.split('.')[1]] = mgr.get_latest('osd', osd_spec, stat)
+            osd["stats"][stat.split(".")[1]] = mgr.get_unlabeled_counter_latest(
+                "osd", osd_spec, stat
+            )
 
     @RESTController.Collection('GET', version=APIVersion.EXPERIMENTAL)
     @ReadPermission
     def settings(self):
-        result = CephService.send_command('mon', 'osd dump')
-        return {
-            'nearfull_ratio': result['nearfull_ratio'],
-            'full_ratio': result['full_ratio']
+        data = {
+            'nearfull_ratio': -1,
+            'full_ratio': -1
         }
+        try:
+            result = CephService.send_command('mon', 'osd dump')
+            data['nearfull_ratio'] = result['nearfull_ratio']
+            data['full_ratio'] = result['full_ratio']
+        except TypeError:
+            logger.error(
+                'Error setting nearfull_ratio and full_ratio:', exc_info=True)
+        return data
 
     def _get_operational_status(self, osd_id: int, removing_osd_ids: Optional[List[int]]):
         if removing_osd_ids is None:
@@ -185,7 +235,7 @@ class Osd(RESTController):
     def get_removing_osds() -> Optional[List[int]]:
         orch = OrchClient.instance()
         if orch.available(features=[OrchFeature.OSD_GET_REMOVE_STATUS]):
-            return [osd.osd_id for osd in orch.osds.removing_status()]
+            return [osd['osd_id'] for osd in orch.osds.removing_status()]
         return None
 
     @staticmethod
@@ -283,14 +333,17 @@ class Osd(RESTController):
     @raise_if_no_orchestrator([OrchFeature.OSD_DELETE, OrchFeature.OSD_GET_REMOVE_STATUS])
     @handle_orchestrator_error('osd')
     @osd_task('delete', {'svc_id': '{svc_id}'})
-    def delete(self, svc_id, preserve_id=None, force=None):  # pragma: no cover
+    def delete(self, svc_id, preserve_id=None, force=None, zap=None):  # pragma: no cover
         replace = False
+        zap_device = False
         check: Union[Dict[str, Any], bool] = False
         try:
             if preserve_id is not None:
                 replace = str_to_bool(preserve_id)
             if force is not None:
                 check = not str_to_bool(force)
+            if zap is not None:
+                zap_device = str_to_bool(zap)
         except ValueError:
             raise DashboardException(
                 component='osd', http_status_code=400, msg='Invalid parameter(s)')
@@ -302,12 +355,12 @@ class Osd(RESTController):
                 logger.error('Unable to remove osd.%s: %s', svc_id, check['message'])
                 raise DashboardException(component='osd', msg=check['message'])
 
-        logger.info('Start removing osd.%s (replace: %s)...', svc_id, replace)
-        orch.osds.remove([svc_id], replace)
+        logger.info('Start removing osd.%s (replace: %s, zap: %s)...', svc_id, replace, zap_device)
+        orch.osds.remove([svc_id], replace, zap=zap_device)
         while True:
             removal_osds = orch.osds.removing_status()
             logger.info('Current removing OSDs %s', removal_osds)
-            pending = [osd for osd in removal_osds if osd.osd_id == int(svc_id)]
+            pending = [osd for osd in removal_osds if osd['osd_id'] == int(svc_id)]
             if not pending:
                 break
             logger.info('Wait until osd.%s is removed...', svc_id)
@@ -354,7 +407,7 @@ class Osd(RESTController):
         only use it to keep your cluster running while you’re ordering more
         hardware.
 
-        - Craig Lewis (http://lists.ceph.com/pipermail/ceph-users-ceph.com/2014-June/040967.html)
+        - Craig Lewis (https://www.mail-archive.com/ceph-users@lists.ceph.com/msg10964.html)
         """
         CephService.send_command(
             'mon',
@@ -551,7 +604,9 @@ class OsdFlagsController(RESTController):
             # Let's pretend to the API that 'pause' is in fact a proper flag.
             enabled_flags = list(
                 set(enabled_flags) - {'pauserd', 'pausewr'} | {'pause'})
-        return sorted(enabled_flags)
+        # 'stretch_zones' records the upgrade commit, like
+        # require_osd_release, and cannot be set or unset.
+        return sorted(set(enabled_flags) - {'stretch_zones'})
 
     @staticmethod
     def _update_flags(action, flags, ids=None):

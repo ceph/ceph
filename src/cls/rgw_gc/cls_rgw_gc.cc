@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "include/types.h"
 
@@ -13,10 +13,6 @@
 #include "cls/queue/cls_queue_ops.h"
 #include "cls/rgw_gc/cls_rgw_gc_const.h"
 #include "cls/queue/cls_queue_src.h"
-
-#include "common/ceph_context.h"
-#include "global/global_context.h"
-
 
 #define GC_LIST_DEFAULT_MAX 128
 
@@ -51,7 +47,7 @@ static int cls_rgw_gc_queue_init(cls_method_context_t hctx, bufferlist *in, buff
   CLS_LOG(10, "INFO: cls_rgw_gc_queue_init: queue size is %lu\n", op.size);
 
   init_op.queue_size = op.size;
-  init_op.max_urgent_data_size = g_ceph_context->_conf->rgw_gc_max_deferred_entries_size;
+  init_op.max_urgent_data_size = 0;
   encode(urgent_data, init_op.bl_urgent_data);
 
   return queue_init(hctx, init_op);
@@ -133,6 +129,7 @@ static int cls_rgw_gc_queue_list_entries(cls_method_context_t hctx, bufferlist *
   cls_rgw_gc_list_ret list_ret;
   uint32_t num_entries = 0; //Entries excluding the deferred ones
   bool is_truncated = true;
+  bool reached_unexpired = false;
   string next_marker;
   do {
     cls_queue_list_ret op_ret;
@@ -189,16 +186,20 @@ static int cls_rgw_gc_queue_list_entries(cls_method_context_t hctx, bufferlist *
             }
           } // end - ret != ENOENT && ENODATA
         } // end - if not found
-        if (op.expired_only) {
-          real_time now = ceph::real_clock::now();
-          if (info.time <= now) {
-            list_ret.entries.emplace_back(info);
-          }
-          //Can break out here if info.time > now, since all subsequent entries won't have expired
-        } else {
-          list_ret.entries.emplace_back(info);
+        if (op.expired_only && info.time > ceph::real_clock::now()) {
+          // Stop here: cls_rgw_gc_queue_remove_entries() removes entries from
+          // the head by count, so the result must be a contiguous prefix of
+          // the queue. Skipping an unexpired entry would get it removed
+          // without its objects being deleted.
+          reached_unexpired = true;
+          break;
         }
+        list_ret.entries.emplace_back(info);
         num_entries++;
+      }
+      if (reached_unexpired) {
+        is_truncated = false;
+        break;
       }
       CLS_LOG(10, "INFO: cls_rgw_gc_queue_list_entries(): num_entries: %u and op.max: %u\n", num_entries, op.max);
       if (num_entries < op.max) {
@@ -500,22 +501,6 @@ static int cls_rgw_gc_queue_update_entry(cls_method_context_t hctx, bufferlist *
     return -ENOSPC;
   }
 
-  // Due to Tracker 47866 we are no longer executing this code, as it
-  // appears to possibly create a GC entry for an object that has not
-  // been deleted. Instead we will log at level 0 to perhaps confirm
-  // that when and how often this bug would otherwise be hit.
-#if 0
-  cls_queue_enqueue_op enqueue_op;
-  bufferlist bl_data;
-  encode(op.info, bl_data);
-  enqueue_op.bl_data_vec.emplace_back(bl_data);
-  CLS_LOG(10, "INFO: cls_gc_update_entry: Data size is: %u \n", bl_data.length());
-  
-  ret = queue_enqueue(hctx, enqueue_op, head);
-  if (ret < 0) {
-    return ret;
-  }
-#else
   std::string first_chain = "<empty-chain>";
   if (! op.info.chain.objs.empty()) {
     first_chain = op.info.chain.objs.cbegin()->key.name;
@@ -524,7 +509,6 @@ static int cls_rgw_gc_queue_update_entry(cls_method_context_t hctx, bufferlist *
 	  "INFO: refrained from enqueueing GC entry during GC defer"
 	  " tag=%s, first_chain=%s\n",
 	  op.info.tag.c_str(), first_chain.c_str());
-#endif
 
   if (has_urgent_data) {
     head.bl_urgent_data.clear();
@@ -536,7 +520,7 @@ static int cls_rgw_gc_queue_update_entry(cls_method_context_t hctx, bufferlist *
 
 CLS_INIT(rgw_gc)
 {
-  CLS_LOG(1, "Loaded rgw gc class!");
+  CLS_LOG(0, "Loaded rgw gc class!");
 
   cls_handle_t h_class;
   cls_method_handle_t h_rgw_gc_queue_init;
@@ -545,14 +529,15 @@ CLS_INIT(rgw_gc)
   cls_method_handle_t h_rgw_gc_queue_remove_entries;
   cls_method_handle_t h_rgw_gc_queue_update_entry;
 
-  cls_register(RGW_GC_CLASS, &h_class);
+  using namespace cls::rgw_gc;
+  cls_register(ClassId::name, &h_class);
+  ClassRegistrar<ClassId> cls(h_class);
 
-  /* gc */
-  cls_register_cxx_method(h_class, RGW_GC_QUEUE_INIT, CLS_METHOD_RD | CLS_METHOD_WR, cls_rgw_gc_queue_init, &h_rgw_gc_queue_init);
-  cls_register_cxx_method(h_class, RGW_GC_QUEUE_ENQUEUE, CLS_METHOD_RD | CLS_METHOD_WR, cls_rgw_gc_queue_enqueue, &h_rgw_gc_queue_enqueue);
-  cls_register_cxx_method(h_class, RGW_GC_QUEUE_LIST_ENTRIES, CLS_METHOD_RD, cls_rgw_gc_queue_list_entries, &h_rgw_gc_queue_list_entries);
-  cls_register_cxx_method(h_class, RGW_GC_QUEUE_REMOVE_ENTRIES, CLS_METHOD_RD | CLS_METHOD_WR, cls_rgw_gc_queue_remove_entries, &h_rgw_gc_queue_remove_entries);
-  cls_register_cxx_method(h_class, RGW_GC_QUEUE_UPDATE_ENTRY, CLS_METHOD_RD | CLS_METHOD_WR, cls_rgw_gc_queue_update_entry, &h_rgw_gc_queue_update_entry);
+  cls.register_cxx_method(method::init,           cls_rgw_gc_queue_init,           &h_rgw_gc_queue_init);
+  cls.register_cxx_method(method::enqueue,        cls_rgw_gc_queue_enqueue,        &h_rgw_gc_queue_enqueue);
+  cls.register_cxx_method(method::list_entries,   cls_rgw_gc_queue_list_entries,   &h_rgw_gc_queue_list_entries);
+  cls.register_cxx_method(method::remove_entries, cls_rgw_gc_queue_remove_entries, &h_rgw_gc_queue_remove_entries);
+  cls.register_cxx_method(method::update_entry,   cls_rgw_gc_queue_update_entry,   &h_rgw_gc_queue_update_entry);
 
   return;
 }

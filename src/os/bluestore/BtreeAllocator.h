@@ -1,5 +1,5 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -7,10 +7,11 @@
 #include "include/cpp-btree/btree_map.h"
 #include "include/cpp-btree/btree_set.h"
 #include "Allocator.h"
+#include "AllocatorBase.h"
 #include "os/bluestore/bluestore_types.h"
 #include "include/mempool.h"
 
-class BtreeAllocator : public Allocator {
+class BtreeAllocator : public AllocatorBase, public AllocatorPerf {
   struct range_seg_t {
     uint64_t start;   ///< starting offset of this segment
     uint64_t end;     ///< ending offset (non-inclusive)
@@ -79,12 +80,21 @@ public:
     int64_t  hint,
     PExtentVector *extents) override;
   void release(const interval_set<uint64_t>& release_set) override;
+
+  int64_t claim_range(uint64_t offset, uint64_t length,
+                      PExtentVector *extents) override;
+
   uint64_t get_free() override;
   double get_fragmentation() override;
 
   void dump() override;
   void foreach(
     std::function<void(uint64_t offset, uint64_t length)> notify) override;
+  uint64_t get_free_extents(
+    uint64_t range_begin,
+    uint64_t range_end,
+    size_t max_count,
+    free_extent_vector_t* out) override;
   void init_add_free(uint64_t offset, uint64_t length) override;
   void init_rm_free(uint64_t offset, uint64_t length) override;
   void shutdown() override;
@@ -102,6 +112,7 @@ private:
   int _allocate(
     uint64_t size,
     uint64_t unit,
+    int64_t  hint,
     uint64_t *offset,
     uint64_t *length);
 
@@ -173,7 +184,9 @@ private:
 
   uint64_t _lowest_size_available() const {
     auto rs = range_size_tree.begin();
-    return rs != range_size_tree.end() ? rs->size : 0;
+    return rs != range_size_tree.end() ?
+      rs->size :
+      std::numeric_limits<uint64_t>::max();
   }
 
   int64_t _allocate(
@@ -189,12 +202,16 @@ private:
 
   // called when extent to be released/marked free
   void _add_to_tree(uint64_t start, uint64_t size);
-  void _process_range_removal(uint64_t start, uint64_t end, range_tree_t::iterator& rs);
+  void _process_range_removal(uint64_t start, uint64_t end, range_tree_t::iterator rs);
   void _remove_from_tree(uint64_t start, uint64_t size);
-  void _try_remove_from_tree(uint64_t start, uint64_t size,
-    std::function<void(uint64_t offset, uint64_t length, bool found)> cb);
+  int64_t _claim_range(uint64_t offset, uint64_t length,
+    PExtentVector *extents);
 
   uint64_t _get_free() const {
     return num_free;
   }
+
+protected:
+  void _try_remove_from_tree(uint64_t start, uint64_t size,
+    std::function<void(uint64_t offset, uint64_t length, bool found)> cb);
 };

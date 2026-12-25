@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include <climits>
 #include <errno.h>
@@ -12,8 +12,10 @@
 #include "include/scope_guard.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/testcase_cxx.h"
-
 #include "crimson_utils.h"
+
+#include "cls/version/cls_version_ops.h"
+#include "cls/fifo/cls_fifo_ops.h"
 
 using namespace librados;
 using std::string;
@@ -21,7 +23,7 @@ using std::string;
 typedef RadosTestPP LibRadosIoPP;
 typedef RadosTestECPP LibRadosIoECPP;
 
-TEST_F(LibRadosIoPP, TooBigPP) {
+TEST_P(LibRadosIoPP, TooBigPP) {
   IoCtx ioctx;
   bufferlist bl;
   ASSERT_EQ(-E2BIG, ioctx.write("foo", bl, UINT_MAX, 0));
@@ -30,7 +32,7 @@ TEST_F(LibRadosIoPP, TooBigPP) {
   ASSERT_EQ(-E2BIG, ioctx.writesame("foo", bl, UINT_MAX, 0));
 }
 
-TEST_F(LibRadosIoPP, SimpleWritePP) {
+TEST_P(LibRadosIoPP, SimpleWritePP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -40,7 +42,7 @@ TEST_F(LibRadosIoPP, SimpleWritePP) {
   ASSERT_EQ(0, ioctx.write("foo", bl, sizeof(buf), 0));
 }
 
-TEST_F(LibRadosIoPP, ReadOpPP) {
+TEST_P(LibRadosIoPP, ReadOpPP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -50,8 +52,8 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
   {
       bufferlist op_bl;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), nullptr, nullptr);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
   }
@@ -59,8 +61,8 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
   {
       bufferlist op_bl;
       ObjectReadOperation op;
-      op.read(0, 0, NULL, NULL); //len=0 mean read the whole object data.
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, 0, nullptr, nullptr); //len=0 mean read the whole object data.
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
   }
@@ -68,8 +70,8 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
   {
       bufferlist read_bl, op_bl;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), &read_bl, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), &read_bl, nullptr);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), read_bl.length());
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
@@ -80,8 +82,8 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
       bufferlist op_bl;
       int rval = 1000;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, &rval);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), nullptr, &rval);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, rval);
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
@@ -92,7 +94,7 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
       int rval = 1000;
       ObjectReadOperation op;
       op.read(0, sizeof(buf), &read_bl, &rval);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), read_bl.length());
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, rval);
@@ -106,7 +108,7 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
       ObjectReadOperation op;
       op.read(0, sizeof(buf), &read_bl1, &rval1);
       op.read(0, sizeof(buf), &read_bl2, &rval2);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), read_bl1.length());
       ASSERT_EQ(sizeof(buf), read_bl2.length());
       ASSERT_EQ(sizeof(buf) * 2, op_bl.length());
@@ -121,8 +123,8 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
   {
       bufferlist op_bl;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), nullptr, nullptr);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
   }
@@ -130,8 +132,8 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
   {
       bufferlist read_bl;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), &read_bl, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, NULL));
+      op.read(0, sizeof(buf), &read_bl, nullptr);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, nullptr, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), read_bl.length());
       ASSERT_EQ(0, memcmp(read_bl.c_str(), buf, sizeof(buf)));
   }
@@ -139,8 +141,8 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
   {
       int rval = 1000;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, &rval);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, NULL));
+      op.read(0, sizeof(buf), nullptr, &rval);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, nullptr, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(0, rval);
   }
 
@@ -149,7 +151,7 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
       int rval = 1000;
       ObjectReadOperation op;
       op.read(0, sizeof(buf), &read_bl, &rval);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, NULL));
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, nullptr, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), read_bl.length());
       ASSERT_EQ(0, rval);
       ASSERT_EQ(0, memcmp(read_bl.c_str(), buf, sizeof(buf)));
@@ -161,7 +163,7 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
       ObjectReadOperation op;
       op.read(0, sizeof(buf), &read_bl1, &rval1);
       op.read(0, sizeof(buf), &read_bl2, &rval2);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, NULL));
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, nullptr, librados::OPERATION_BALANCE_READS));
       ASSERT_EQ(sizeof(buf), read_bl1.length());
       ASSERT_EQ(sizeof(buf), read_bl2.length());
       ASSERT_EQ(0, rval1);
@@ -177,8 +179,8 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
       ASSERT_NE(op_bl.crc32c(0), bl.crc32c(0));  // cache 'x' crc
 
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), nullptr, nullptr);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl, librados::OPERATION_BALANCE_READS));
 
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
@@ -186,7 +188,7 @@ TEST_F(LibRadosIoPP, ReadOpPP) {
   }
 }
 
-TEST_F(LibRadosIoPP, SparseReadOpPP) {
+TEST_P(LibRadosIoPP, SparseReadOpPP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -199,7 +201,7 @@ TEST_F(LibRadosIoPP, SparseReadOpPP) {
     int rval = -1;
     ObjectReadOperation op;
     op.sparse_read(0, sizeof(buf), &extents, &read_bl, &rval);
-    ASSERT_EQ(0, ioctx.operate("foo", &op, nullptr));
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, nullptr, librados::OPERATION_BALANCE_READS));
     ASSERT_EQ(0, rval);
     assert_eq_sparse(bl, extents, read_bl);
   }
@@ -212,13 +214,46 @@ TEST_F(LibRadosIoPP, SparseReadOpPP) {
     int rval = -1;
     ObjectReadOperation op;
     op.sparse_read(0, sizeof(buf), &extents, &read_bl, &rval, sizeof(buf) / 2, 1);
-    ASSERT_EQ(0, ioctx.operate("foo", &op, nullptr));
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, nullptr, librados::OPERATION_BALANCE_READS));
     ASSERT_EQ(0, rval);
     assert_eq_sparse(bl, extents, read_bl);
   }
 }
 
-TEST_F(LibRadosIoPP, RoundTripPP) {
+TEST_P(LibRadosIoPP, SparseReadExtentArrayOpPP) {
+  int buf_len = 32;
+  char buf[buf_len], zbuf[buf_len];
+  memset(buf, 0xcc, buf_len);
+  memset(zbuf, 0, buf_len);
+  bufferlist bl;
+  int i, len = 1024, skip = 5;
+  bl.append(buf, buf_len);
+  for (i = 0; i < len; i++) {
+    if (!(i % skip) || i == (len - 1)) {
+      ASSERT_EQ(0, ioctx.write("sparse-read", bl, bl.length(), i * buf_len));
+    }
+  }
+
+  bufferlist expect_bl;
+  for (i = 0; i < len; i++) {
+    if (!(i % skip) || i == (len - 1)) {
+      expect_bl.append(buf, buf_len);
+    } else {
+      expect_bl.append(zbuf, buf_len);
+    }
+  }
+
+  std::map<uint64_t, uint64_t> extents;
+  bufferlist read_bl;
+  int rval = -1;
+  ObjectReadOperation op;
+  op.sparse_read(0, len * buf_len, &extents, &read_bl, &rval);
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "sparse-read", &op, nullptr, librados::OPERATION_BALANCE_READS));
+  ASSERT_EQ(0, rval);
+  assert_eq_sparse(expect_bl, extents, read_bl);
+}
+
+TEST_P(LibRadosIoPP, RoundTripPP) {
   char buf[128];
   Rados cluster;
   memset(buf, 0xcc, sizeof(buf));
@@ -230,23 +265,23 @@ TEST_F(LibRadosIoPP, RoundTripPP) {
   ASSERT_EQ(0, memcmp(buf, cl.c_str(), sizeof(buf)));
 }
 
-TEST_F(LibRadosIoPP, RoundTripPP2)
+TEST_P(LibRadosIoPP, RoundTripPP2)
 {
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write;
   write.write(0, bl);
   write.set_op_flags2(LIBRADOS_OP_FLAG_FADVISE_DONTNEED);
-  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
+  read.read(0, bl.length(), nullptr, nullptr);
   read.set_op_flags2(LIBRADOS_OP_FLAG_FADVISE_NOCACHE|LIBRADOS_OP_FLAG_FADVISE_RANDOM);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &read, &bl, librados::OPERATION_BALANCE_READS));
   ASSERT_EQ(0, memcmp(bl.c_str(), "ceph", 4));
 }
 
-TEST_F(LibRadosIoPP, Checksum) {
+TEST_P(LibRadosIoPP, Checksum) {
   char buf[128];
   Rados cluster;
   memset(buf, 0xcc, sizeof(buf));
@@ -267,7 +302,7 @@ TEST_F(LibRadosIoPP, Checksum) {
   ASSERT_EQ(bl.crc32c(-1), csum);
 }
 
-TEST_F(LibRadosIoPP, ReadIntoBufferlist) {
+TEST_P(LibRadosIoPP, ReadIntoBufferlist) {
 
   // here we test reading into a non-empty bufferlist referencing existing
   // buffers
@@ -287,7 +322,7 @@ TEST_F(LibRadosIoPP, ReadIntoBufferlist) {
   ASSERT_EQ(0, memcmp(buf, bl2.c_str(), sizeof(buf)));
 }
 
-TEST_F(LibRadosIoPP, OverlappingWriteRoundTripPP) {
+TEST_P(LibRadosIoPP, OverlappingWriteRoundTripPP) {
   char buf[128];
   char buf2[64];
   memset(buf, 0xcc, sizeof(buf));
@@ -304,7 +339,7 @@ TEST_F(LibRadosIoPP, OverlappingWriteRoundTripPP) {
   ASSERT_EQ(0, memcmp(bl3.c_str() + sizeof(buf2), buf, sizeof(buf) - sizeof(buf2)));
 }
 
-TEST_F(LibRadosIoPP, WriteFullRoundTripPP) {
+TEST_P(LibRadosIoPP, WriteFullRoundTripPP) {
   char buf[128];
   char buf2[64];
   memset(buf, 0xcc, sizeof(buf));
@@ -320,23 +355,23 @@ TEST_F(LibRadosIoPP, WriteFullRoundTripPP) {
   ASSERT_EQ(0, memcmp(bl3.c_str(), buf2, sizeof(buf2)));
 }
 
-TEST_F(LibRadosIoPP, WriteFullRoundTripPP2)
+TEST_P(LibRadosIoPP, WriteFullRoundTripPP2)
 {
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write;
   write.write_full(bl);
   write.set_op_flags2(LIBRADOS_OP_FLAG_FADVISE_NOCACHE);
-  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
+  read.read(0, bl.length(), nullptr, nullptr);
   read.set_op_flags2(LIBRADOS_OP_FLAG_FADVISE_DONTNEED|LIBRADOS_OP_FLAG_FADVISE_RANDOM);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &read, &bl, librados::OPERATION_BALANCE_READS));
   ASSERT_EQ(0, memcmp(bl.c_str(), "ceph", 4));
 }
 
-TEST_F(LibRadosIoPP, AppendRoundTripPP) {
+TEST_P(LibRadosIoPP, AppendRoundTripPP) {
   char buf[64];
   char buf2[64];
   memset(buf, 0xde, sizeof(buf));
@@ -355,7 +390,7 @@ TEST_F(LibRadosIoPP, AppendRoundTripPP) {
   ASSERT_EQ(0, memcmp(bl3_str + sizeof(buf), buf2, sizeof(buf2)));
 }
 
-TEST_F(LibRadosIoPP, TruncTestPP) {
+TEST_P(LibRadosIoPP, TruncTestPP) {
   char buf[128];
   memset(buf, 0xaa, sizeof(buf));
   bufferlist bl;
@@ -367,7 +402,7 @@ TEST_F(LibRadosIoPP, TruncTestPP) {
   ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf)/2));
 }
 
-TEST_F(LibRadosIoPP, RemoveTestPP) {
+TEST_P(LibRadosIoPP, RemoveTestPP) {
   char buf[128];
   memset(buf, 0xaa, sizeof(buf));
   bufferlist bl1;
@@ -378,7 +413,7 @@ TEST_F(LibRadosIoPP, RemoveTestPP) {
   ASSERT_EQ(-ENOENT, ioctx.read("foo", bl2, sizeof(buf), 0));
 }
 
-TEST_F(LibRadosIoPP, XattrsRoundTripPP) {
+TEST_P(LibRadosIoPP, XattrsRoundTripPP) {
   char buf[128];
   char attr1[] = "attr1";
   char attr1_buf[] = "foo bar baz";
@@ -397,7 +432,7 @@ TEST_F(LibRadosIoPP, XattrsRoundTripPP) {
   ASSERT_EQ(0, memcmp(bl4.c_str(), attr1_buf, sizeof(attr1_buf)));
 }
 
-TEST_F(LibRadosIoPP, RmXattrPP) {
+TEST_P(LibRadosIoPP, RmXattrPP) {
   char buf[128];
   char attr1[] = "attr1";
   char attr1_buf[] = "foo bar baz";
@@ -427,7 +462,47 @@ TEST_F(LibRadosIoPP, RmXattrPP) {
   ASSERT_EQ(-ENOENT, ioctx.rmxattr("foo_rmxattr", attr2));
 }
 
-TEST_F(LibRadosIoPP, XattrListPP) {
+TEST_P(LibRadosIoPP, OmapRmDNEPP) {
+  // removing omap keys from an object that does not exist fails and does
+  // not create the object
+  std::set<std::string> keys{"key1"};
+  ASSERT_EQ(-ENOENT, ioctx.omap_rm_keys("foo_omap_dne", keys));
+  {
+    ObjectWriteOperation op;
+    op.omap_rm_range("key0", "key9");
+    ASSERT_EQ(-ENOENT, ioctx.operate("foo_omap_dne", &op));
+  }
+  uint64_t size;
+  time_t mtime;
+  ASSERT_EQ(-ENOENT, ioctx.stat("foo_omap_dne", &size, &mtime));
+
+  // nor from a removed object
+  std::map<std::string, bufferlist> vals;
+  vals["key1"].append("value1");
+  vals["key2"].append("value2");
+  ASSERT_EQ(0, ioctx.omap_set("foo_omap_rm", vals));
+  ASSERT_EQ(0, ioctx.remove("foo_omap_rm"));
+  ASSERT_EQ(-ENOENT, ioctx.omap_rm_keys("foo_omap_rm", keys));
+  {
+    ObjectWriteOperation op;
+    op.omap_rm_range("key0", "key9");
+    ASSERT_EQ(-ENOENT, ioctx.operate("foo_omap_rm", &op));
+  }
+
+  // an earlier op of the same request that creates the object makes the
+  // removal work
+  {
+    ObjectWriteOperation op;
+    op.omap_set(vals);
+    op.omap_rm_keys(keys);
+    ASSERT_EQ(0, ioctx.operate("foo_omap_new", &op));
+  }
+  std::set<std::string> out;
+  ASSERT_EQ(0, ioctx.omap_get_keys2("foo_omap_new", "", 10, &out, nullptr));
+  ASSERT_EQ(std::set<std::string>{"key2"}, out);
+}
+
+TEST_P(LibRadosIoPP, XattrListPP) {
   char buf[128];
   char attr1[] = "attr1";
   char attr1_buf[] = "foo bar baz";
@@ -462,8 +537,19 @@ TEST_F(LibRadosIoPP, XattrListPP) {
   }
 }
 
-TEST_F(LibRadosIoECPP, SimpleWritePP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoPP, CrcZeroWrite) {
+  char buf[128];
+  bufferlist bl;
+
+  ASSERT_EQ(0, ioctx.write("foo", bl, 0, 0));
+  ASSERT_EQ(0, ioctx.write("foo", bl, 0, sizeof(buf)));
+
+  ObjectReadOperation read;
+  read.read(0, bl.length(), nullptr, nullptr);
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &read, &bl, librados::OPERATION_BALANCE_READS));
+}
+
+TEST_P(LibRadosIoECPP, SimpleWritePP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -471,10 +557,12 @@ TEST_F(LibRadosIoECPP, SimpleWritePP) {
   ASSERT_EQ(0, ioctx.write("foo", bl, sizeof(buf), 0));
   ioctx.set_namespace("nspace");
   ASSERT_EQ(0, ioctx.write("foo", bl, sizeof(buf), 0));
+  // Enable cleanup and clean the "nspace" namespace used by this test
+  cleanup = true;
+  cleanup_namespace(ioctx, "nspace");
 }
 
-TEST_F(LibRadosIoECPP, ReadOpPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, ReadOpPP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -484,8 +572,8 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
   {
       bufferlist op_bl;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), nullptr, nullptr);
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, &op_bl, balanced_read_flags));
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
   }
@@ -493,8 +581,9 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
   {
     bufferlist op_bl;
     ObjectReadOperation op;
-    op.read(0, 0, NULL, NULL); //len=0 mean read the whole object data
-    ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+    op.read(0, 0, nullptr, nullptr); //len=0 mean read the whole object data
+    // SplitOps doesn't know the size of the object, so never splits.
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &op, &op_bl));
     ASSERT_EQ(sizeof(buf), op_bl.length());
     ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
   }
@@ -502,8 +591,8 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
   {
       bufferlist read_bl, op_bl;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), &read_bl, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), &read_bl, nullptr);
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, &op_bl, balanced_read_flags));
       ASSERT_EQ(sizeof(buf), read_bl.length());
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
@@ -514,8 +603,8 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
       bufferlist op_bl;
       int rval = 1000;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, &rval);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), nullptr, &rval);
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, &op_bl, balanced_read_flags));
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, rval);
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
@@ -526,7 +615,7 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
       int rval = 1000;
       ObjectReadOperation op;
       op.read(0, sizeof(buf), &read_bl, &rval);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, &op_bl, balanced_read_flags));
       ASSERT_EQ(sizeof(buf), read_bl.length());
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, rval);
@@ -540,7 +629,7 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
       ObjectReadOperation op;
       op.read(0, sizeof(buf), &read_bl1, &rval1);
       op.read(0, sizeof(buf), &read_bl2, &rval2);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, &op_bl, balanced_read_flags));
       ASSERT_EQ(sizeof(buf), read_bl1.length());
       ASSERT_EQ(sizeof(buf), read_bl2.length());
       ASSERT_EQ(sizeof(buf) * 2, op_bl.length());
@@ -555,8 +644,8 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
   {
       bufferlist op_bl;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), nullptr, nullptr);
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, &op_bl, balanced_read_flags));
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
   }
@@ -564,8 +653,8 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
   {
       bufferlist read_bl;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), &read_bl, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, NULL));
+      op.read(0, sizeof(buf), &read_bl, nullptr);
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, nullptr, balanced_read_flags));
       ASSERT_EQ(sizeof(buf), read_bl.length());
       ASSERT_EQ(0, memcmp(read_bl.c_str(), buf, sizeof(buf)));
   }
@@ -573,8 +662,8 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
   {
       int rval = 1000;
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, &rval);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, NULL));
+      op.read(0, sizeof(buf), nullptr, &rval);
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, nullptr, balanced_read_flags));
       ASSERT_EQ(0, rval);
   }
 
@@ -583,7 +672,7 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
       int rval = 1000;
       ObjectReadOperation op;
       op.read(0, sizeof(buf), &read_bl, &rval);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, NULL));
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, nullptr, balanced_read_flags));
       ASSERT_EQ(sizeof(buf), read_bl.length());
       ASSERT_EQ(0, rval);
       ASSERT_EQ(0, memcmp(read_bl.c_str(), buf, sizeof(buf)));
@@ -595,7 +684,7 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
       ObjectReadOperation op;
       op.read(0, sizeof(buf), &read_bl1, &rval1);
       op.read(0, sizeof(buf), &read_bl2, &rval2);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, NULL));
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, nullptr, balanced_read_flags));
       ASSERT_EQ(sizeof(buf), read_bl1.length());
       ASSERT_EQ(sizeof(buf), read_bl2.length());
       ASSERT_EQ(0, rval1);
@@ -611,8 +700,8 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
       ASSERT_NE(op_bl.crc32c(0), bl.crc32c(0));  // cache 'x' crc
 
       ObjectReadOperation op;
-      op.read(0, sizeof(buf), NULL, NULL);
-      ASSERT_EQ(0, ioctx.operate("foo", &op, &op_bl));
+      op.read(0, sizeof(buf), nullptr, nullptr);
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, &op_bl, balanced_read_flags));
 
       ASSERT_EQ(sizeof(buf), op_bl.length());
       ASSERT_EQ(0, memcmp(op_bl.c_str(), buf, sizeof(buf)));
@@ -620,8 +709,7 @@ TEST_F(LibRadosIoECPP, ReadOpPP) {
   }
 }
 
-TEST_F(LibRadosIoECPP, SparseReadOpPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, SparseReadOpPP) {
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -634,14 +722,13 @@ TEST_F(LibRadosIoECPP, SparseReadOpPP) {
     int rval = -1;
     ObjectReadOperation op;
     op.sparse_read(0, sizeof(buf), &extents, &read_bl, &rval);
-    ASSERT_EQ(0, ioctx.operate("foo", &op, nullptr));
+    ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &op, nullptr, balanced_read_flags));
     ASSERT_EQ(0, rval);
     assert_eq_sparse(bl, extents, read_bl);
   }
 }
 
-TEST_F(LibRadosIoECPP, RoundTripPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, RoundTripPP) {
   char buf[128];
   Rados cluster;
   memset(buf, 0xcc, sizeof(buf));
@@ -653,25 +740,23 @@ TEST_F(LibRadosIoECPP, RoundTripPP) {
   ASSERT_EQ(0, memcmp(buf, cl.c_str(), sizeof(buf)));
 }
 
-TEST_F(LibRadosIoECPP, RoundTripPP2)
+TEST_P(LibRadosIoECPP, RoundTripPP2)
 {
-  SKIP_IF_CRIMSON();
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write;
   write.write(0, bl);
   write.set_op_flags2(LIBRADOS_OP_FLAG_FADVISE_DONTNEED);
-  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
+  read.read(0, bl.length(), nullptr, nullptr);
   read.set_op_flags2(LIBRADOS_OP_FLAG_FADVISE_DONTNEED|LIBRADOS_OP_FLAG_FADVISE_RANDOM);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &read, &bl, balanced_read_flags));
   ASSERT_EQ(0, memcmp(bl.c_str(), "ceph", 4));
 }
 
-TEST_F(LibRadosIoECPP, OverlappingWriteRoundTripPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, OverlappingWriteRoundTripPP) {
   int bsize = alignment;
   int dbsize = bsize * 2;
   char *buf = (char *)new char[dbsize];
@@ -688,15 +773,22 @@ TEST_F(LibRadosIoECPP, OverlappingWriteRoundTripPP) {
   memset(buf2, 0xdd, bsize);
   bufferlist bl2;
   bl2.append(buf2, bsize);
-  ASSERT_EQ(-EOPNOTSUPP, ioctx.write("foo", bl2, bsize, 0));
   bufferlist bl3;
-  ASSERT_EQ(dbsize, ioctx.read("foo", bl3, dbsize, 0));
-  // Read the same as first write
-  ASSERT_EQ(0, memcmp(bl3.c_str(), buf, dbsize));
+  if (is_crimson_cluster()) {
+    // crimson EC pools always allow overwrites.
+    ASSERT_EQ(0, ioctx.write("foo", bl2, bsize, 0));
+    ASSERT_EQ(dbsize, ioctx.read("foo", bl3, dbsize, 0));
+    ASSERT_EQ(0, memcmp(bl3.c_str(), buf2, bsize));
+    ASSERT_EQ(0, memcmp(bl3.c_str() + bsize, buf + bsize, bsize));
+  } else {
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.write("foo", bl2, bsize, 0));
+    ASSERT_EQ(dbsize, ioctx.read("foo", bl3, dbsize, 0));
+    // Read the same as first write
+    ASSERT_EQ(0, memcmp(bl3.c_str(), buf, dbsize));
+  }
 }
 
-TEST_F(LibRadosIoECPP, WriteFullRoundTripPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, WriteFullRoundTripPP) {
   char buf[128];
   char buf2[64];
   memset(buf, 0xcc, sizeof(buf));
@@ -712,25 +804,23 @@ TEST_F(LibRadosIoECPP, WriteFullRoundTripPP) {
   ASSERT_EQ(0, memcmp(bl3.c_str(), buf2, sizeof(buf2)));
 }
 
-TEST_F(LibRadosIoECPP, WriteFullRoundTripPP2)
+TEST_P(LibRadosIoECPP, WriteFullRoundTripPP2)
 {
-  SKIP_IF_CRIMSON();
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write;
   write.write_full(bl);
   write.set_op_flags2(LIBRADOS_OP_FLAG_FADVISE_DONTNEED);
-  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
+  read.read(0, bl.length(), nullptr, nullptr);
   read.set_op_flags2(LIBRADOS_OP_FLAG_FADVISE_DONTNEED|LIBRADOS_OP_FLAG_FADVISE_RANDOM);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &read, &bl, balanced_read_flags));
   ASSERT_EQ(0, memcmp(bl.c_str(), "ceph", 4));
 }
 
-TEST_F(LibRadosIoECPP, AppendRoundTripPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, AppendRoundTripPP) {
   char *buf = (char *)new char[alignment];
   char *buf2 = (char *)new char[alignment];
   auto cleanup = [&] {
@@ -754,23 +844,29 @@ TEST_F(LibRadosIoECPP, AppendRoundTripPP) {
   ASSERT_EQ(0, memcmp(bl3_str + alignment, buf2, alignment));
 }
 
-TEST_F(LibRadosIoECPP, TruncTestPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, TruncTestPP) {
   char buf[128];
   memset(buf, 0xaa, sizeof(buf));
   bufferlist bl;
   bl.append(buf, sizeof(buf));
   ASSERT_EQ(0, ioctx.append("foo", bl, sizeof(buf)));
-  ASSERT_EQ(-EOPNOTSUPP, ioctx.trunc("foo", sizeof(buf) / 2));
   bufferlist bl2;
-  // Same size
-  ASSERT_EQ((int)sizeof(buf), ioctx.read("foo", bl2, sizeof(buf), 0));
-  // No change
-  ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf)));
+  if (is_crimson_cluster()) {
+    // crimson EC pools always allow overwrites.
+    ASSERT_EQ(0, ioctx.trunc("foo", sizeof(buf) / 2));
+    // Half size
+    ASSERT_EQ((int)sizeof(buf) / 2, ioctx.read("foo", bl2, sizeof(buf), 0));
+    ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf) / 2));
+  } else {
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.trunc("foo", sizeof(buf) / 2));
+    // Same size
+    ASSERT_EQ((int)sizeof(buf), ioctx.read("foo", bl2, sizeof(buf), 0));
+    // No change
+    ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf)));
+  }
 }
 
-TEST_F(LibRadosIoECPP, RemoveTestPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, RemoveTestPP) {
   char buf[128];
   memset(buf, 0xaa, sizeof(buf));
   bufferlist bl1;
@@ -781,8 +877,7 @@ TEST_F(LibRadosIoECPP, RemoveTestPP) {
   ASSERT_EQ(-ENOENT, ioctx.read("foo", bl2, sizeof(buf), 0));
 }
 
-TEST_F(LibRadosIoECPP, XattrsRoundTripPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, XattrsRoundTripPP) {
   char buf[128];
   char attr1[] = "attr1";
   char attr1_buf[] = "foo bar baz";
@@ -801,8 +896,7 @@ TEST_F(LibRadosIoECPP, XattrsRoundTripPP) {
   ASSERT_EQ(0, memcmp(bl4.c_str(), attr1_buf, sizeof(attr1_buf)));
 }
 
-TEST_F(LibRadosIoECPP, RmXattrPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, RmXattrPP) {
   char buf[128];
   char attr1[] = "attr1";
   char attr1_buf[] = "foo bar baz";
@@ -832,8 +926,22 @@ TEST_F(LibRadosIoECPP, RmXattrPP) {
   ASSERT_EQ(-ENOENT, ioctx.rmxattr("foo_rmxattr", attr2));
 }
 
-TEST_F(LibRadosIoECPP, XattrListPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, CrcZeroWrite) {
+  set_allow_ec_overwrites();
+  char buf[128];
+  memset(buf, 0xcc, sizeof(buf));
+  bufferlist bl;
+  bl.append(buf, sizeof(buf));
+
+  ASSERT_EQ(0, ioctx.write("foo", bl, 0, 0));
+  ASSERT_EQ(0, ioctx.write("foo", bl, 0, sizeof(buf)));
+
+  ObjectReadOperation read;
+  read.read(0, bl.length(), nullptr, nullptr);
+  ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &read, &bl, balanced_read_flags));
+}
+
+TEST_P(LibRadosIoECPP, XattrListPP) {
   char buf[128];
   char attr1[] = "attr1";
   char attr1_buf[] = "foo bar baz";
@@ -868,27 +976,27 @@ TEST_F(LibRadosIoECPP, XattrListPP) {
   }
 }
 
-TEST_F(LibRadosIoPP, CmpExtPP) {
+TEST_P(LibRadosIoPP, CmpExtPP) {
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write1;
   write1.write(0, bl);
-  ASSERT_EQ(0, ioctx.operate("foo", &write1));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write1));
 
   bufferlist new_bl;
   new_bl.append("CEPH");
   ObjectWriteOperation write2;
   write2.cmpext(0, bl, nullptr);
   write2.write(0, new_bl);
-  ASSERT_EQ(0, ioctx.operate("foo", &write2));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write2));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  read.read(0, bl.length(), nullptr, nullptr);
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &read, &bl, librados::OPERATION_BALANCE_READS));
   ASSERT_EQ(0, memcmp(bl.c_str(), "CEPH", 4));
 }
 
-TEST_F(LibRadosIoPP, CmpExtDNEPP) {
+TEST_P(LibRadosIoPP, CmpExtDNEPP) {
   bufferlist bl;
   bl.append(std::string(4, '\0'));
 
@@ -897,57 +1005,173 @@ TEST_F(LibRadosIoPP, CmpExtDNEPP) {
   ObjectWriteOperation write;
   write.cmpext(0, bl, nullptr);
   write.write(0, new_bl);
-  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  read.read(0, bl.length(), nullptr, nullptr);
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &read, &bl, librados::OPERATION_BALANCE_READS));
   ASSERT_EQ(0, memcmp(bl.c_str(), "CEPH", 4));
 }
 
-TEST_F(LibRadosIoPP, CmpExtMismatchPP) {
+TEST_P(LibRadosIoPP, CmpExtMismatchPP) {
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write1;
   write1.write(0, bl);
-  ASSERT_EQ(0, ioctx.operate("foo", &write1));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write1));
 
   bufferlist new_bl;
   new_bl.append("CEPH");
   ObjectWriteOperation write2;
   write2.cmpext(0, new_bl, nullptr);
   write2.write(0, new_bl);
-  ASSERT_EQ(-MAX_ERRNO, ioctx.operate("foo", &write2));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(-MAX_ERRNO, "foo", &write2));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  read.read(0, bl.length(), nullptr, nullptr);
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &read, &bl, librados::OPERATION_BALANCE_READS));
   ASSERT_EQ(0, memcmp(bl.c_str(), "ceph", 4));
 }
 
-TEST_F(LibRadosIoECPP, CmpExtPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoPP, ZeroAndTruncateSameRequest) {
+  constexpr size_t obj_size = 4096;
+  constexpr size_t smaller = 2048;
+  constexpr size_t larger = 8192;
+
+  auto write_4k_object = [&](const char* oid) {
+      char buf[obj_size];
+      memset(buf, 0, sizeof(buf));
+      bufferlist bl;
+      bl.append(buf, sizeof(buf));
+      ObjectWriteOperation op;
+      op.write(0, bl);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, oid, &op));
+  };
+
+  auto stat_object = [&](const char* oid, int rc) {
+      ObjectReadOperation op;
+      op.stat(nullptr, nullptr, nullptr);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(rc, oid, &op, nullptr,
+					      librados::OPERATION_BALANCE_READS));
+  };
+
+  auto expect_object = [&](const char* oid, size_t expected_size) {
+      ensure_log_committed(oid, 0, expected_size);
+      char buf[expected_size];
+      memset(buf, 0, sizeof(buf));
+      bufferlist bl;
+      ObjectReadOperation op;
+      op.read(0, expected_size, nullptr, nullptr);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, oid, &op, &bl,
+					      librados::OPERATION_BALANCE_READS));
+      ASSERT_EQ(expected_size, bl.length());
+      ASSERT_EQ(0, memcmp(bl.c_str(), buf, sizeof(buf)));
+  };
+
+  {
+    write_4k_object("zero_trunc_2k");
+    ObjectWriteOperation op;
+    op.zero(0, obj_size);
+    op.truncate(smaller);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "zero_trunc_2k", &op));
+    expect_object("zero_trunc_2k", smaller);
+  }
+
+  {
+    write_4k_object("zero_trunc_4k");
+    ObjectWriteOperation op;
+    op.zero(0, obj_size);
+    op.truncate(obj_size);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "zero_trunc_4k", &op));
+    expect_object("zero_trunc_4k", obj_size);
+  }
+
+  {
+    write_4k_object("zero_trunc_8k");
+    ObjectWriteOperation op;
+    op.zero(0, obj_size);
+    op.truncate(larger);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "zero_trunc_8k", &op));
+    expect_object("zero_trunc_8k", larger);
+  }
+
+  {
+    write_4k_object("trunc0_trunc2k");
+    ObjectWriteOperation op;
+    op.truncate(0);
+    op.truncate(smaller);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "trunc0_trunc2k", &op));
+    expect_object("trunc0_trunc2k", smaller);
+  }
+
+  {
+    write_4k_object("trunc0_trunc4k");
+    ObjectWriteOperation op;
+    op.truncate(0);
+    op.truncate(obj_size);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "trunc0_trunc4k", &op));
+    expect_object("trunc0_trunc4k", obj_size);
+  }
+
+  {
+    write_4k_object("trunc0_trunc8k");
+    ObjectWriteOperation op;
+    op.truncate(0);
+    op.truncate(larger);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "trunc0_trunc8k", &op));
+    expect_object("trunc0_trunc8k", larger);
+  }
+
+  {
+    // Truncate to 0 on a non-existent object is successful but doesn't create
+    // the object. See comments on https://tracker.ceph.com/issues/78340 and
+    // commit 86cab4aecc40
+    ObjectWriteOperation op;
+    op.truncate(0);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "missing_trunc0", &op));
+    stat_object("missing_trunc0", -ENOENT);
+  }
+
+  {
+    // Slightly surprisingly truncate to 4K on a non-existent object is successful
+    // but doesn't create the object.
+    ObjectWriteOperation op;
+    op.truncate(obj_size);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "missing_trunc4k", &op));
+    stat_object("missing_trunc4k", -ENOENT);
+  }
+
+  {
+    // Similarly for multiple truncates on a non-existent object
+    ObjectWriteOperation op;
+    op.truncate(0);
+    op.truncate(obj_size);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "missing_trunc0_trunc4k", &op));
+    stat_object("missing_trunc0_trunc4k", -ENOENT);
+  }
+}
+
+TEST_P(LibRadosIoECPP, CmpExtPP) {
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write1;
   write1.write(0, bl);
-  ASSERT_EQ(0, ioctx.operate("foo", &write1));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write1));
 
   bufferlist new_bl;
   new_bl.append("CEPH");
   ObjectWriteOperation write2;
   write2.cmpext(0, bl, nullptr);
   write2.write_full(new_bl);
-  ASSERT_EQ(0, ioctx.operate("foo", &write2));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write2));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  read.read(0, bl.length(), nullptr, nullptr);
+  ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &read, &bl, balanced_read_flags));
   ASSERT_EQ(0, memcmp(bl.c_str(), "CEPH", 4));
 }
 
-TEST_F(LibRadosIoECPP, CmpExtDNEPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, CmpExtDNEPP) {
   bufferlist bl;
   bl.append(std::string(4, '\0'));
 
@@ -956,31 +1180,153 @@ TEST_F(LibRadosIoECPP, CmpExtDNEPP) {
   ObjectWriteOperation write;
   write.cmpext(0, bl, nullptr);
   write.write_full(new_bl);
-  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  read.read(0, bl.length(), nullptr, nullptr);
+  ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &read, &bl, balanced_read_flags));
   ASSERT_EQ(0, memcmp(bl.c_str(), "CEPH", 4));
 }
 
-TEST_F(LibRadosIoECPP, CmpExtMismatchPP) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosIoECPP, CmpExtMismatchPP) {
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write1;
   write1.write(0, bl);
-  ASSERT_EQ(0, ioctx.operate("foo", &write1));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "foo", &write1));
 
   bufferlist new_bl;
   new_bl.append("CEPH");
   ObjectWriteOperation write2;
   write2.cmpext(0, new_bl, nullptr);
   write2.write_full(new_bl);
-  ASSERT_EQ(-MAX_ERRNO, ioctx.operate("foo", &write2));
+  ASSERT_TRUE(AssertOperateWithoutSplitOp(-MAX_ERRNO, "foo", &write2));
 
   ObjectReadOperation read;
-  read.read(0, bl.length(), NULL, NULL);
-  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+  read.read(0, bl.length(), nullptr, nullptr);
+  ASSERT_TRUE(AssertOperateWithSplitOp(0, "foo", &read, &bl, balanced_read_flags));
   ASSERT_EQ(0, memcmp(bl.c_str(), "ceph", 4));
 }
+
+TEST_P(LibRadosIoECPP, ZeroAndTruncateSameRequest) {
+  set_allow_ec_overwrites();
+
+  constexpr size_t chunk_size = 4096;
+  constexpr size_t obj_size = 4096;
+  constexpr size_t smaller = 2048;
+  constexpr size_t larger = 8192;
+
+  auto write_4k_object = [&](const char* oid) {
+      char buf[obj_size];
+      memset(buf, 0, sizeof(buf));
+      bufferlist bl;
+      bl.append(buf, sizeof(buf));
+      ObjectWriteOperation op;
+      op.write(0, bl);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(0, oid, &op));
+  };
+
+  auto stat_object = [&](const char* oid, int rc) {
+      ObjectReadOperation op;
+      op.stat(nullptr, nullptr, nullptr);
+      ASSERT_TRUE(AssertOperateWithoutSplitOp(rc, oid, &op, nullptr, balanced_read_flags));
+  };
+
+  auto expect_object = [&](const char* oid, size_t expected_size) {
+      ensure_log_committed(oid, 0, expected_size);
+      char buf[expected_size];
+      memset(buf, 0, sizeof(buf));
+      bufferlist bl;
+      ObjectReadOperation op;
+      op.read(0, expected_size, nullptr, nullptr);
+      int expected_ops = (int)((expected_size + chunk_size - 1) / chunk_size);
+      ASSERT_TRUE(AssertOperateWithSplitOp(0, expected_ops, oid, &op, &bl, balanced_read_flags));
+      ASSERT_EQ(expected_size, bl.length());
+      ASSERT_EQ(0, memcmp(bl.c_str(), buf, sizeof(buf)));
+  };
+
+  {
+    write_4k_object("zero_trunc_2k");
+    ObjectWriteOperation op;
+    op.zero(0, obj_size);
+    op.truncate(smaller);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "zero_trunc_2k", &op));
+    expect_object("zero_trunc_2k", smaller);
+  }
+
+  {
+    write_4k_object("zero_trunc_4k");
+    ObjectWriteOperation op;
+    op.zero(0, obj_size);
+    op.truncate(obj_size);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "zero_trunc_4k", &op));
+    expect_object("zero_trunc_4k", obj_size);
+  }
+
+  {
+    write_4k_object("zero_trunc_8k");
+    ObjectWriteOperation op;
+    op.zero(0, obj_size);
+    op.truncate(larger);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "zero_trunc_8k", &op));
+    expect_object("zero_trunc_8k", larger);
+  }
+
+  {
+    write_4k_object("trunc0_trunc2k");
+    ObjectWriteOperation op;
+    op.truncate(0);
+    op.truncate(smaller);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "trunc0_trunc2k", &op));
+    expect_object("trunc0_trunc2k", smaller);
+  }
+
+  {
+    write_4k_object("trunc0_trunc4k");
+    ObjectWriteOperation op;
+    op.truncate(0);
+    op.truncate(obj_size);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "trunc0_trunc4k", &op));
+    expect_object("trunc0_trunc4k", obj_size);
+  }
+
+  {
+    write_4k_object("trunc0_trunc8k");
+    ObjectWriteOperation op;
+    op.truncate(0);
+    op.truncate(larger);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "trunc0_trunc8k", &op));
+    expect_object("trunc0_trunc8k", larger);
+  }
+
+  {
+    // Truncate to 0 on a non-existent object is successful but doesn't create
+    // the object. See comments on https://tracker.ceph.com/issues/78340 and
+    // commit 86cab4aecc40
+    ObjectWriteOperation op;
+    op.truncate(0);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "missing_trunc0", &op));
+    stat_object("missing_trunc0", -ENOENT);
+  }
+
+  {
+    // Slightly surprisingly truncate to 4K on a non-existent object is successful
+    // but doesn't create the object.
+    ObjectWriteOperation op;
+    op.truncate(obj_size);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "missing_trunc4k", &op));
+    stat_object("missing_trunc4k", -ENOENT);
+  }
+
+  {
+    // Similarly for multiple truncates on a non-existent object
+    ObjectWriteOperation op;
+    op.truncate(0);
+    op.truncate(obj_size);
+    ASSERT_TRUE(AssertOperateWithoutSplitOp(0, "missing_trunc0_trunc4k", &op));
+    stat_object("missing_trunc0_trunc4k", -ENOENT);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosIoPP);
+INSTANTIATE_TEST_SUITE_P_EC(LibRadosIoECPP);

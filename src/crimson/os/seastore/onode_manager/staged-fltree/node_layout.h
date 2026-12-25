@@ -1,5 +1,5 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
-// vim: ts=8 sw=2 smarttab
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -67,7 +67,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
   }
 
   static eagain_ifuture<typename parent_t::fresh_impl_t> allocate(
-      context_t c, laddr_t hint, bool is_level_tail, level_t level) {
+      context_t c, laddr_hint_t hint, bool is_level_tail, level_t level) {
     LOG_PREFIX(OTree::Layout::allocate);
     extent_len_t extent_size;
     if constexpr (NODE_TYPE == node_type_t::LEAF) {
@@ -78,13 +78,9 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
     return c.nm.alloc_extent(c.t, hint, extent_size
     ).handle_error_interruptible(
       eagain_iertr::pass_further{},
-      crimson::ct_error::input_output_error::handle(
-          [FNAME, c, extent_size, is_level_tail, level] {
-        SUBERRORT(seastore_onode,
-            "EIO -- extent_size={}, is_level_tail={}, level={}",
-            c.t, extent_size, is_level_tail, level);
-        ceph_abort("fatal error");
-      })
+      crimson::ct_error::input_output_error::assert_failure(
+        "{} extent_size={}, is_level_tail={}, level={}",
+        FNAME, extent_size, is_level_tail, level)
     ).si_then([is_level_tail, level](auto extent) {
       assert(extent);
       assert(extent->is_initial_pending());
@@ -223,7 +219,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
         merge_stage = STAGE;
         size_comp = right_node_stage.header_size();
       } else {
-        ceph_abort("impossible path");
+        ceph_abort_msg("impossible path");
       }
     } else {
       key_view_t left_pivot_index;
@@ -282,7 +278,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
         auto p_write = left_node_stage.get_end_p_laddr();
         mut.copy_in_absolute((void*)p_write, tail_value);
       } else {
-        ceph_abort("impossible path");
+        ceph_abort_msg("impossible path");
       }
     } else {
       typename stage_t::template StagedAppender<KeyT::VIEW> left_appender;
@@ -313,7 +309,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
     key_view_t first_index;
     stage_t::template get_slot<true, false>(
         extent.read(), position_t::begin(), &first_index, nullptr);
-    auto hint = first_index.get_hint();
+    auto hint = first_index.create_onode_hint();
     return extent.rebuild(c, hint).si_then([this] (auto mut) {
       // addr may change
       build_name();
@@ -375,8 +371,8 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
         size += sizeof(laddr_t);
         auto value_ptr = node_stage.get_end_p_laddr();
         int offset = reinterpret_cast<const char*>(value_ptr) - p_start;
-        os << "\n  tail value: 0x"
-           << std::hex << value_ptr->value << std::dec
+        os << "\n  tail value: "
+           << laddr_t(value_ptr->value)
            << " " << size << "B"
            << "  @" << offset << "B";
       }
@@ -427,7 +423,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       stage_t::template get_slot<true, false>(
           extent.read(), cast_down<STAGE>(pos), p_index_key, nullptr);
     } else {
-      ceph_abort("impossible path");
+      ceph_abort_msg("impossible path");
     }
 #ifndef NDEBUG
     if (pp_value) {
@@ -450,7 +446,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       stage_t::template get_prev_slot<false, true>(
           extent.read(), _pos, nullptr, pp_value);
     } else {
-      ceph_abort("not implemented");
+      ceph_abort_msg("not implemented");
     }
 #ifndef NDEBUG
     auto _nxt_pos = _pos;
@@ -473,7 +469,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       find_next = stage_t::template get_next_slot<false, true>(
           extent.read(), cast_down<STAGE>(pos), nullptr, pp_value);
     } else {
-      ceph_abort("not implemented");
+      ceph_abort_msg("not implemented");
     }
     if (find_next) {
       pos = search_position_t::end();
@@ -497,7 +493,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       stage_t::template get_largest_slot<true, false, false>(
           extent.read(), &cast_down_fill_0<STAGE>(*p_pos), nullptr, nullptr);
     } else {
-      ceph_abort("not implemented");
+      ceph_abort_msg("not implemented");
     }
   }
 
@@ -838,7 +834,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       assert(is_level_tail());
       return extent.read().get_end_p_laddr();
     } else {
-      ceph_abort("impossible path");
+      ceph_abort_msg("impossible path");
     }
   }
 
@@ -846,7 +842,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       const search_position_t& pos, laddr_t dst, laddr_t src) override {
     if constexpr (NODE_TYPE == node_type_t::INTERNAL) {
       LOG_PREFIX(OTree::Layout::replace_child_addr);
-      SUBDEBUG(seastore_onode, "update from {:#x} to {:#x} at pos({}) ...", src, dst, pos);
+      SUBDEBUG(seastore_onode, "update from {} to {} at pos({}) ...", src, dst, pos);
       const laddr_packed_t* p_value;
       if (pos.is_end()) {
         assert(is_level_tail());
@@ -857,7 +853,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       assert(p_value->value == src);
       extent.update_child_addr_replayable(dst, const_cast<laddr_packed_t*>(p_value));
     } else {
-      ceph_abort("impossible path");
+      ceph_abort_msg("impossible path");
     }
   }
 
@@ -878,7 +874,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
       }
       return {insert_stage, insert_size};
     } else {
-      ceph_abort("impossible path");
+      ceph_abort_msg("impossible path");
     }
   }
 
@@ -899,7 +895,7 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
             key, value, history, mstat, cast_down<STAGE>(insert_pos));
       }
     } else {
-      ceph_abort("impossible path");
+      ceph_abort_msg("impossible path");
     }
   }
 
@@ -910,7 +906,9 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
 
  private:
   NodeLayoutT(NodeExtentRef extent) : extent{extent} {
+#ifndef NDEBUG
     build_name();
+#endif
   }
 
   extent_len_t filled_size() const {
@@ -925,8 +923,8 @@ class NodeLayoutT final : public InternalNodeImpl, public LeafNodeImpl {
     // XXX: maybe also include the extent state
     std::ostringstream sos;
     sos << "Node" << NODE_TYPE << FIELD_TYPE
-        << "@0x" << std::hex << extent.get_laddr()
-        << "+" << extent.get_length() << std::dec
+        << "@" << extent.get_laddr()
+        << "+0x" << std::hex << extent.get_length() << std::dec
         << "Lv" << (unsigned)level()
         << (is_level_tail() ? "$" : "");
     name = sos.str();

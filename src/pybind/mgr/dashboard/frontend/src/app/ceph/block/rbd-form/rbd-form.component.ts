@@ -1,5 +1,5 @@
 import { Component, OnInit } from '@angular/core';
-import { FormControl, ValidatorFn, Validators } from '@angular/forms';
+import { UntypedFormControl, ValidatorFn, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 
 import _ from 'lodash';
@@ -33,6 +33,8 @@ import { RbdFormCreateRequestModel } from './rbd-form-create-request.model';
 import { RbdFormEditRequestModel } from './rbd-form-edit-request.model';
 import { RbdFormMode } from './rbd-form-mode.enum';
 import { RbdFormResponseModel } from './rbd-form-response.model';
+import { CdValidators } from '~/app/shared/forms/cd-validators';
+import { RBDActionHelpers, RBDMirroringModes, RBDPoolMirrorModes } from '../rbd-contants';
 
 class ExternalData {
   rbd: RbdFormResponseModel;
@@ -43,7 +45,8 @@ class ExternalData {
 @Component({
   selector: 'cd-rbd-form',
   templateUrl: './rbd-form.component.html',
-  styleUrls: ['./rbd-form.component.scss']
+  styleUrls: ['./rbd-form.component.scss'],
+  standalone: false
 })
 export class RbdFormComponent extends CdForm implements OnInit {
   poolPermission: Permission;
@@ -68,22 +71,31 @@ export class RbdFormComponent extends CdForm implements OnInit {
 
   pool: string;
   peerConfigured = false;
-
   advancedEnabled = false;
-
   public rbdFormMode = RbdFormMode;
   mode: RbdFormMode;
-
   response: RbdFormResponseModel;
   snapName: string;
-
   defaultObjectSize = '4 MiB';
 
-  mirroringOptions = ['journal', 'snapshot'];
+  rbdPoolMirrorModes = RBDPoolMirrorModes;
+  rbdMirrorModes = RBDMirroringModes;
+
+  mirroringOptions = [
+    {
+      value: this.rbdMirrorModes.journal,
+      text: RBDActionHelpers.journalTooltipText
+    },
+    {
+      value: this.rbdMirrorModes.snapshot,
+      text: RBDActionHelpers.snapshotTooltipText
+    }
+  ];
   poolMirrorMode: string;
   mirroring = false;
   currentPoolName = '';
-
+  currentPoolMirrorMode = '';
+  copyMessage: string = RBDActionHelpers.copy;
   objectSizes: Array<string> = [
     '4 KiB',
     '8 KiB',
@@ -107,10 +119,13 @@ export class RbdFormComponent extends CdForm implements OnInit {
 
   action: string;
   resource: string;
+  submitAction: string;
   private rbdImage = new ReplaySubject(1);
   private routerUrl: string;
 
   icons = Icons;
+  currentImageMirrorMode = '';
+  showMirrorDisableMessage = false;
 
   constructor(
     private authStorageService: AuthStorageService,
@@ -127,32 +142,38 @@ export class RbdFormComponent extends CdForm implements OnInit {
     super();
     this.routerUrl = this.router.url;
     this.poolPermission = this.authStorageService.getPermissions().pool;
-    this.resource = $localize`RBD`;
+    this.resource = $localize`Image`;
     this.features = {
       'deep-flatten': {
         desc: $localize`Deep flatten`,
         requires: null,
         allowEnable: false,
-        allowDisable: true
+        allowDisable: true,
+        helperHtml: $localize`Feature can be disabled but can't be re-enabled later`,
+        helperText: $localize`Speeds up the process of deleting a clone by removing the dependency on the parent image.`
       },
       layering: {
         desc: $localize`Layering`,
         requires: null,
         allowEnable: false,
-        allowDisable: false
+        allowDisable: false,
+        helperHtml: $localize`Feature flag can't be manipulated after the image is created. Disabling this option will also disable the Protect and Clone actions on Snapshot`,
+        helperText: $localize`Allows the creation of snapshots and clones of an image.`
       },
       'exclusive-lock': {
         desc: $localize`Exclusive lock`,
         requires: null,
         allowEnable: true,
-        allowDisable: true
+        allowDisable: true,
+        helperText: $localize`Ensures that only one client can write to the image at a time.`
       },
       'object-map': {
         desc: $localize`Object map (requires exclusive-lock)`,
         requires: 'exclusive-lock',
         allowEnable: true,
         allowDisable: true,
-        initDisabled: true
+        initDisabled: true,
+        helperText: $localize`Tracks which objects actually exist (have data stored on a device). Enabling object map support speeds up I/O operations for cloning, importing and exporting a sparsely populated image, and deleting.`
       },
       'fast-diff': {
         desc: $localize`Fast diff (interlocked with object-map)`,
@@ -160,7 +181,8 @@ export class RbdFormComponent extends CdForm implements OnInit {
         allowEnable: true,
         allowDisable: true,
         interlockedWith: 'object-map',
-        initDisabled: true
+        initDisabled: true,
+        helperText: $localize`Speeds up the process of comparing two images.`
       }
     };
     this.featuresList = this.objToArray(this.features);
@@ -174,33 +196,39 @@ export class RbdFormComponent extends CdForm implements OnInit {
   createForm() {
     this.rbdForm = new CdFormGroup(
       {
-        parent: new FormControl(''),
-        name: new FormControl('', {
+        parent: new UntypedFormControl(''),
+        name: new UntypedFormControl('', {
           validators: [Validators.required, Validators.pattern(/^[^@/]+?$/)]
         }),
-        pool: new FormControl(null, {
+        pool: new UntypedFormControl(null, {
           validators: [Validators.required]
         }),
-        namespace: new FormControl(null),
-        useDataPool: new FormControl(false),
-        dataPool: new FormControl(null),
-        size: new FormControl(null, {
+        namespace: new UntypedFormControl(null),
+        useDataPool: new UntypedFormControl(false),
+        dataPool: new UntypedFormControl(null),
+        size: new UntypedFormControl(null, {
           updateOn: 'blur'
         }),
-        obj_size: new FormControl(this.defaultObjectSize),
+        obj_size: new UntypedFormControl(this.defaultObjectSize),
         features: new CdFormGroup(
           this.featuresList.reduce((acc: object, e) => {
-            acc[e.key] = new FormControl({ value: false, disabled: !!e.initDisabled });
+            acc[e.key] = new UntypedFormControl({ value: false, disabled: !!e.initDisabled });
             return acc;
           }, {})
         ),
-        mirroring: new FormControl(''),
-        schedule: new FormControl('', {
-          validators: [Validators.pattern(/^([0-9]+)d|([0-9]+)h|([0-9]+)m$/)] // check schedule interval to be in format - 1d or 1h or 1m
+        mirroring: new UntypedFormControl(false),
+        schedule: new UntypedFormControl('', {
+          validators: [
+            Validators.pattern(/^[0-9]+[wdhm]$/),
+            CdValidators.requiredIf({
+              mirroringMode: this.rbdMirrorModes.snapshot,
+              mirroring: true
+            })
+          ] // check schedule interval to be in format - 1w or 1d or 1h or 1m
         }),
-        mirroringMode: new FormControl(''),
-        stripingUnit: new FormControl(this.defaultStripingUnit),
-        stripingCount: new FormControl(this.defaultStripingCount, {
+        mirroringMode: new UntypedFormControl(''),
+        stripingUnit: new UntypedFormControl(this.defaultStripingUnit),
+        stripingCount: new UntypedFormControl(this.defaultStripingCount, {
           updateOn: 'blur'
         })
       },
@@ -224,6 +252,11 @@ export class RbdFormComponent extends CdForm implements OnInit {
         this.rbdForm.get('deep-flatten').disable();
         this.rbdForm.get('layering').disable();
         this.rbdForm.get('exclusive-lock').disable();
+      } else {
+        if (!this.rbdForm.get('deep-flatten').value) {
+          this.rbdForm.get('deep-flatten').disable();
+        }
+        this.rbdForm.get('layering').disable();
       }
     });
   }
@@ -244,19 +277,19 @@ export class RbdFormComponent extends CdForm implements OnInit {
   }
 
   setExclusiveLock() {
-    if (this.mirroring && this.rbdForm.get('mirroringMode').value === 'journal') {
+    if (this.mirroring && this.rbdForm.get('mirroringMode').value === this.rbdMirrorModes.journal) {
       this.rbdForm.get('exclusive-lock').setValue(true);
       this.rbdForm.get('exclusive-lock').disable();
     } else {
       this.rbdForm.get('exclusive-lock').enable();
-      if (this.poolMirrorMode === 'pool') {
-        this.rbdForm.get('mirroringMode').setValue(this.mirroringOptions[0]);
-      }
     }
   }
 
   setMirrorMode() {
     this.mirroring = !this.mirroring;
+    if (this.mirroring) {
+      this.rbdForm.get('mirroringMode').setValue(this.mirroringOptions[0].value);
+    }
     this.setExclusiveLock();
     this.checkPeersConfigured();
   }
@@ -270,7 +303,7 @@ export class RbdFormComponent extends CdForm implements OnInit {
     });
   }
 
-  setPoolMirrorMode() {
+  setPoolMirrorMode(namespace?: string) {
     this.currentPoolName =
       this.mode === this.rbdFormMode.editing
         ? this.response?.pool_name
@@ -279,14 +312,38 @@ export class RbdFormComponent extends CdForm implements OnInit {
       this.rbdMirroringService.refresh();
       this.rbdMirroringService.subscribeSummary((data) => {
         const pool = data.content_data.pools.find((o: any) => o.name === this.currentPoolName);
-        this.poolMirrorMode = pool.mirror_mode;
-
-        if (pool.mirror_mode === 'disabled') {
-          this.mirroring = false;
-          this.rbdForm.get('mirroring').setValue(this.mirroring);
-          this.rbdForm.get('mirroring').disable();
+        this.currentPoolMirrorMode = pool.mirror_mode;
+        if (this.mode === this.rbdFormMode.editing) {
+          if (namespace) {
+            this.mirroring = false;
+            this.rbdForm.get('mirroring').disable();
+          }
+          if (this.currentPoolMirrorMode === this.rbdPoolMirrorModes.pool) {
+            this.showMirrorDisableMessage = true;
+          } else {
+            this.showMirrorDisableMessage = false;
+          }
+          if (this.currentPoolMirrorMode !== this.rbdPoolMirrorModes.image) {
+            this.rbdForm.get('mirroring').disable();
+            this.rbdForm.get('mirroringMode').disable();
+          }
+        } else {
+          if (pool.mirror_mode === 'disabled') {
+            this.mirroring = false;
+            this.rbdForm.get('mirroring').setValue(this.mirroring);
+            this.rbdForm.get('mirroring').disable();
+          } else {
+            this.mirroring = true;
+            this.rbdForm.get('mirroring').enable();
+            this.rbdForm.get('mirroring').setValue(this.mirroring);
+            this.rbdForm.get('mirroringMode').setValue(this.mirroringOptions[0].value);
+          }
         }
       });
+    } else {
+      if (this.mode !== this.rbdFormMode.editing) {
+        this.rbdForm.get('mirroring').disable();
+      }
     }
     this.setExclusiveLock();
   }
@@ -296,17 +353,21 @@ export class RbdFormComponent extends CdForm implements OnInit {
     if (url.startsWith('/block/rbd/edit')) {
       this.mode = this.rbdFormMode.editing;
       this.action = this.actionLabels.EDIT;
+      this.submitAction = this.actionLabels.SAVE_CHANGES;
       this.disableForEdit();
     } else if (url.startsWith('/block/rbd/clone')) {
       this.mode = this.rbdFormMode.cloning;
       this.disableForClone();
       this.action = this.actionLabels.CLONE;
+      this.submitAction = `${this.action} ${this.resource}`;
     } else if (url.startsWith('/block/rbd/copy')) {
       this.mode = this.rbdFormMode.copying;
       this.action = this.actionLabels.COPY;
+      this.submitAction = `${this.action} ${this.resource}`;
       this.disableForCopy();
     } else {
       this.action = this.actionLabels.CREATE;
+      this.submitAction = `${this.action} ${this.resource}`;
     }
     _.each(this.features, (feature) => {
       this.rbdForm
@@ -371,7 +432,7 @@ export class RbdFormComponent extends CdForm implements OnInit {
     const dataPools = [];
     for (const pool of data) {
       if (this.rbdService.isRBDPool(pool)) {
-        if (pool.type === 'replicated') {
+        if (this.rbdService.isRBDCapablePool(pool)) {
           pools.push(pool);
           dataPools.push(pool);
         } else if (pool.type === 'erasure' && pool.flags_names.indexOf('ec_overwrites') !== -1) {
@@ -383,8 +444,9 @@ export class RbdFormComponent extends CdForm implements OnInit {
     this.allPools = pools;
     this.dataPools = dataPools;
     this.allDataPools = dataPools;
-    if (this.pools.length === 1) {
-      const poolName = this.pools[0].pool_name;
+    if (this.pools.length >= 1) {
+      const allPoolNames = this.pools.map((pool) => pool.pool_name);
+      const poolName = allPoolNames.includes('rbd') ? 'rbd' : this.pools[0].pool_name;
       this.rbdForm.get('pool').setValue(poolName);
       this.onPoolChange(poolName);
     }
@@ -457,7 +519,7 @@ export class RbdFormComponent extends CdForm implements OnInit {
         sizeControlErrors = { required: true };
       } else {
         const sizeInBytes = formatter.toBytes(sizeControl.value);
-        if (stripingCount * objectSizeInBytes > sizeInBytes) {
+        if (stripingCount * objectSizeInBytes >= sizeInBytes) {
           sizeControlErrors = { invalidSizeObject: true };
         }
       }
@@ -605,16 +667,24 @@ export class RbdFormComponent extends CdForm implements OnInit {
     }
     if (this.mode === this.rbdFormMode.editing) {
       this.rbdForm.get('name').setValue(response.name);
-      if (response?.mirror_mode === 'snapshot' || response.features_name.includes('journaling')) {
+      if (
+        response?.mirror_mode === this.rbdMirrorModes.snapshot ||
+        response.features_name.includes('journaling')
+      ) {
         this.mirroring = true;
         this.rbdForm.get('mirroring').setValue(this.mirroring);
         this.rbdForm.get('mirroringMode').setValue(response?.mirror_mode);
-        this.rbdForm.get('schedule').setValue(response?.schedule_interval);
+        this.currentImageMirrorMode = response?.mirror_mode;
+        const scheduleInterval = response?.schedule_info?.schedule_interval[0]?.interval;
+        if (scheduleInterval) {
+          this.rbdForm.get('schedule').setValue(scheduleInterval);
+          this.rbdForm.get('schedule').disable();
+        }
       } else {
         this.mirroring = false;
         this.rbdForm.get('mirroring').setValue(this.mirroring);
       }
-      this.setPoolMirrorMode();
+      this.setPoolMirrorMode(response.namespace);
     }
     this.rbdForm.get('pool').setValue(response.pool_name);
     this.onPoolChange(response.pool_name);
@@ -644,12 +714,11 @@ export class RbdFormComponent extends CdForm implements OnInit {
     request.name = this.rbdForm.getValue('name');
     request.schedule_interval = this.rbdForm.getValue('schedule');
     request.size = this.formatter.toBytes(this.rbdForm.getValue('size'));
-
-    if (this.poolMirrorMode === 'image') {
-      request.mirror_mode = this.rbdForm.getValue('mirroringMode');
-    }
     this.addObjectSizeAndStripingToRequest(request);
     request.configuration = this.getDirtyConfigurationValues();
+    if (this.mirroring && this.currentPoolMirrorMode === this.rbdPoolMirrorModes.image) {
+      request.mirror_mode = this.rbdForm.getValue('mirroringMode');
+    }
     return request;
   }
 
@@ -663,7 +732,7 @@ export class RbdFormComponent extends CdForm implements OnInit {
       }
     });
 
-    if (this.mirroring && this.rbdForm.getValue('mirroringMode') === 'journal') {
+    if (this.mirroring && this.rbdForm.getValue('mirroringMode') === this.rbdMirrorModes.journal) {
       request.features.push('journaling');
     }
 
@@ -681,7 +750,8 @@ export class RbdFormComponent extends CdForm implements OnInit {
         namespace: request.namespace,
         image_name: request.name,
         schedule_interval: request.schedule_interval,
-        start_time: request.start_time
+        start_time: request.start_time,
+        mirror_mode: request.mirror_mode
       }),
       call: this.rbdService.create(request)
     });
@@ -691,19 +761,20 @@ export class RbdFormComponent extends CdForm implements OnInit {
     const request = new RbdFormEditRequestModel();
     request.name = this.rbdForm.getValue('name');
     request.schedule_interval = this.rbdForm.getValue('schedule');
-    request.name = this.rbdForm.getValue('name');
+    request.enable_mirror = this.mirroring;
     request.size = this.formatter.toBytes(this.rbdForm.getValue('size'));
     _.forIn(this.features, (feature) => {
       if (this.rbdForm.getValue(feature.key)) {
         request.features.push(feature.key);
       }
     });
-    request.enable_mirror = this.rbdForm.getValue('mirroring');
     if (request.enable_mirror) {
-      if (this.rbdForm.getValue('mirroringMode') === 'journal') {
+      request.image_mirror_mode = this.currentImageMirrorMode;
+      if (this.rbdForm.getValue('mirroringMode') === this.rbdMirrorModes.journal) {
+        request.mirror_mode = this.rbdMirrorModes.journal;
         request.features.push('journaling');
       }
-      if (this.poolMirrorMode === 'image') {
+      if (this.currentPoolMirrorMode === this.rbdPoolMirrorModes.image) {
         request.mirror_mode = this.rbdForm.getValue('mirroringMode');
       }
     } else {
@@ -796,6 +867,24 @@ export class RbdFormComponent extends CdForm implements OnInit {
     });
   }
 
+  shouldDisable(option: string): boolean {
+    return (
+      this.currentPoolMirrorMode === this.rbdPoolMirrorModes.pool &&
+      option === this.rbdMirrorModes.snapshot
+    );
+  }
+
+  disableMirroring(namespace: string) {
+    const mirroringControl = this.rbdForm.get('mirroring');
+    if (namespace) {
+      this.mirroring = false;
+      mirroringControl.setValue(false);
+      mirroringControl.disable();
+    } else {
+      mirroringControl.enable();
+    }
+  }
+
   submit() {
     if (!this.mode) {
       this.rbdImage.next('create');
@@ -820,5 +909,12 @@ export class RbdFormComponent extends CdForm implements OnInit {
         () => this.rbdForm.setErrors({ cdSubmitButton: true }),
         () => this.router.navigate(['/block/rbd'])
       );
+  }
+
+  onAlertAction() {
+    this.router.navigate([
+      '/block/mirroring',
+      { outlets: { modal: ['edit', this.rbdForm.getValue('pool')] } }
+    ]);
   }
 }

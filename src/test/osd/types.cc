@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -18,14 +19,346 @@
 #include "include/types.h"
 #include "osd/osd_types.h"
 #include "osd/OSDMap.h"
+#include "common/ceph_releases.h"
+#include "crush/crush.h"
 #include "gtest/gtest.h"
 #include "include/coredumpctl.h"
 #include "common/Thread.h"
 #include "include/stringify.h"
 #include "osd/ReplicatedBackend.h"
+#include "messages/MOSDOpReply.h"
+
+#include <iostream> // for std::cout
 #include <sstream>
 
 using namespace std;
+
+void compare_pg_pool_t(const pg_pool_t l, const pg_pool_t r)
+{
+  ASSERT_EQ(l.type, r.type);
+  ASSERT_EQ(l.size, r.size);
+  ASSERT_EQ(l.crush_rule, r.crush_rule);
+  ASSERT_EQ(l.object_hash, r.object_hash);
+  ASSERT_EQ(l.last_change, r.last_change);
+  ASSERT_EQ(l.snap_seq, r.snap_seq);
+  ASSERT_EQ(l.snap_epoch, r.snap_epoch);
+  //ASSERT_EQ(l.snaps, r.snaps);
+  ASSERT_EQ(l.removed_snaps, r.removed_snaps);
+  ASSERT_EQ(l.auid, r.auid);
+  ASSERT_EQ(l.flags, r.flags);
+  ASSERT_EQ(l.min_size, r.min_size);
+  ASSERT_EQ(l.quota_max_bytes, r.quota_max_bytes);
+  ASSERT_EQ(l.quota_max_objects, r.quota_max_objects);
+  ASSERT_EQ(l.tiers, r.tiers);
+  ASSERT_EQ(l.tier_of, r.tier_of);
+  ASSERT_EQ(l.read_tier, r.read_tier);
+  ASSERT_EQ(l.write_tier, r.write_tier);
+  ASSERT_EQ(l.properties, r.properties);
+  //ASSERT_EQ(l.hit_set_params, r.hit_set_params);
+  //ASSERT_EQ(l.hit_set_period, r.hit_set_period);
+  //ASSERT_EQ(l.hit_set_count, r.hit_set_count);
+  ASSERT_EQ(l.stripe_width, r.stripe_width);
+  ASSERT_EQ(l.target_max_bytes, r.target_max_bytes);
+  ASSERT_EQ(l.target_max_objects, r.target_max_objects);
+  ASSERT_EQ(l.cache_target_dirty_ratio_micro, r.cache_target_dirty_ratio_micro);
+  ASSERT_EQ(l.cache_target_full_ratio_micro, r.cache_target_full_ratio_micro);
+  ASSERT_EQ(l.cache_min_flush_age, r.cache_min_flush_age);
+  ASSERT_EQ(l.cache_min_evict_age, r.cache_min_evict_age);
+  ASSERT_EQ(l.erasure_code_profile, r.erasure_code_profile);
+  ASSERT_EQ(l.ec_data_shard_count, r.ec_data_shard_count);
+  ASSERT_EQ(l.ec_coding_shard_count, r.ec_coding_shard_count);
+  ASSERT_EQ(l.last_force_op_resend_preluminous, r.last_force_op_resend_preluminous);
+  ASSERT_EQ(l.min_read_recency_for_promote, r.min_read_recency_for_promote);
+  ASSERT_EQ(l.expected_num_objects, r.expected_num_objects);
+  ASSERT_EQ(l.cache_target_dirty_high_ratio_micro, r.cache_target_dirty_high_ratio_micro);
+  ASSERT_EQ(l.min_write_recency_for_promote, r.min_write_recency_for_promote);
+  ASSERT_EQ(l.use_gmt_hitset, r.use_gmt_hitset);
+  ASSERT_EQ(l.fast_read, r.fast_read);
+  ASSERT_EQ(l.hit_set_grade_decay_rate, r.hit_set_grade_decay_rate);
+  ASSERT_EQ(l.hit_set_search_last_n, r.hit_set_search_last_n);
+  //ASSERT_EQ(l.opts, r.opts);
+  ASSERT_EQ(l.last_force_op_resend_prenautilus, r.last_force_op_resend_prenautilus);
+  ASSERT_EQ(l.application_metadata, r.application_metadata);
+  ASSERT_EQ(l.create_time, r.create_time);
+  ASSERT_EQ(l.get_pg_num_target(), r.get_pg_num_target());
+  ASSERT_EQ(l.get_pgp_num_target(), r.get_pgp_num_target());
+  ASSERT_EQ(l.get_pg_num_pending(), r.get_pg_num_pending());
+  ASSERT_EQ(l.last_force_op_resend, r.last_force_op_resend);
+  ASSERT_EQ(l.pg_autoscale_mode, r.pg_autoscale_mode);
+  ASSERT_EQ(l.last_pg_merge_meta.source_pgid, r.last_pg_merge_meta.source_pgid);
+  ASSERT_EQ(l.peering_crush_bucket_count, r.peering_crush_bucket_count);
+  ASSERT_EQ(l.peering_crush_bucket_target, r.peering_crush_bucket_target);
+  ASSERT_EQ(l.peering_crush_bucket_barrier, r.peering_crush_bucket_barrier);
+  ASSERT_EQ(l.peering_crush_mandatory_member, r.peering_crush_mandatory_member);
+  ASSERT_EQ(l.peering_crush_bucket_count , r.peering_crush_bucket_count);
+  ASSERT_EQ(l.peering_crush_bucket_target , r.peering_crush_bucket_target);
+  ASSERT_EQ(l.peering_crush_bucket_barrier , r.peering_crush_bucket_barrier);
+  ASSERT_EQ(l.peering_crush_mandatory_member , r.peering_crush_mandatory_member);
+}
+
+TEST(pg_pool_t, encodeDecode)
+{
+  uint64_t features = CEPH_FEATURE_CRUSH_TUNABLES5 |
+                          CEPH_FEATURE_INCARNATION_2 |
+                          CEPH_FEATURE_PGPOOL3 |
+                          CEPH_FEATURE_OSDENC |
+                          CEPH_FEATURE_OSD_POOLRESEND |
+                          CEPH_FEATURE_NEW_OSDOP_ENCODING |
+                          CEPH_FEATUREMASK_SERVER_LUMINOUS |
+                          CEPH_FEATUREMASK_SERVER_MIMIC |
+                          CEPH_FEATUREMASK_SERVER_NAUTILUS;
+  {
+    std::list<pg_pool_t> pools = pg_pool_t::generate_test_instances();
+    for(auto p1 : pools){
+      bufferlist bl;
+      p1.encode(bl, features);
+      bl.hexdump(std::cout);
+      auto pbl = bl.cbegin();
+      pg_pool_t p2;
+      p2.decode(pbl);
+      compare_pg_pool_t(p1, p2);
+    }
+  }
+
+  {
+    // test reef
+    std::list<pg_pool_t> pools = pg_pool_t::generate_test_instances();
+    for(auto p1 : pools){
+      bufferlist bl;
+      p1.encode(bl, features|CEPH_FEATUREMASK_SERVER_REEF);
+      bl.hexdump(std::cout);
+      auto pbl = bl.cbegin();
+      pg_pool_t p2;
+      p2.decode(pbl);
+      compare_pg_pool_t(p1, p2);
+    }
+  }
+}
+
+class PgPoolStretchEncodingTest : public ::testing::Test {
+protected:
+  // a peer without OSD_STRETCH_ZONES (an earlier release, or any peer before
+  // the upgrade commit) gets the older format, without num_zones and replica
+  static constexpr uint64_t full_features = CEPH_FEATURES_ALL;
+  static constexpr uint64_t older_features =
+    CEPH_FEATURES_ALL & ~CEPH_FEATURE_OSD_STRETCH_ZONES;
+
+  static pg_pool_t make_stretch_pool(unsigned zones, unsigned replica,
+                                     unsigned min_size_per_zone) {
+    pg_pool_t p;
+    p.type = pg_pool_t::TYPE_REPLICATED;
+    p.size = zones * replica;
+    p.min_size = min_size_per_zone;
+    p.num_zones = zones;
+    p.replica = replica;
+    p.crush_rule = 1;
+    p.peering_crush_bucket_count = zones;
+    p.peering_crush_bucket_target = zones;
+    p.peering_crush_bucket_barrier = 8;
+    p.peering_crush_mandatory_member = CRUSH_ITEM_NONE;
+    p.set_pg_num(8);
+    p.set_pgp_num(8);
+    return p;
+  }
+
+  static pg_pool_t make_local_pool(unsigned size, unsigned min_size) {
+    pg_pool_t p;
+    p.type = pg_pool_t::TYPE_REPLICATED;
+    p.size = size;
+    p.min_size = min_size;
+    p.num_zones = 1;
+    p.replica = size;
+    p.crush_rule = 0;
+    p.set_pg_num(8);
+    p.set_pgp_num(8);
+    return p;
+  }
+
+  // a pool of global stretch mode as earlier releases have it: one zone and
+  // min_size over all its copies
+  static pg_pool_t make_one_zone_stretch_pool(unsigned size, unsigned min_size) {
+    pg_pool_t p = make_stretch_pool(2, size / 2, min_size);
+    p.num_zones = 1;
+    p.replica = size;
+    return p;
+  }
+
+  static pg_pool_t round_trip(const pg_pool_t& in, uint64_t features) {
+    bufferlist bl;
+    in.encode(bl, features);
+    auto it = bl.cbegin();
+    pg_pool_t out;
+    out.decode(it);
+    return out;
+  }
+
+  static uint8_t encoded_struct_v(const pg_pool_t& p, uint64_t features) {
+    bufferlist bl;
+    p.encode(bl, features);
+    return static_cast<uint8_t>(bl[0]);
+  }
+};
+
+// Test the full format is version 35
+TEST_F(PgPoolStretchEncodingTest, FullFeaturesEncodeVersion35) {
+  EXPECT_EQ(35u, encoded_struct_v(make_stretch_pool(2, 2, 1), full_features));
+}
+
+// Test a peer without OSD_STRETCH_ZONES gets the version of pool migration,
+// and an earlier release its own
+TEST_F(PgPoolStretchEncodingTest, OlderFeaturesEncodeBeforeVersion35) {
+  EXPECT_EQ(34u, encoded_struct_v(make_stretch_pool(2, 2, 1), older_features));
+  EXPECT_EQ(32u, encoded_struct_v(make_stretch_pool(2, 2, 1),
+                                  older_features & ~CEPH_FEATURE_SERVER_UMBRELLA));
+}
+
+// Test a client of an earlier release that has OSD_STRETCH_ZONES, such as a
+// kernel that can follow a pool migration, gets the full format, and one
+// without the bit gets its release's
+TEST_F(PgPoolStretchEncodingTest, EarlierReleaseWithTheBitEncodesVersion35) {
+  // an umbrella client: everything but vampire's bits
+  const uint64_t umbrella = CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_VAMPIRE &
+    ~CEPH_FEATURE_OSD_STRETCH_ZONES;
+  ASSERT_FALSE(HAVE_FEATURE(umbrella, OSD_STRETCH_ZONES));
+  ASSERT_FALSE(HAVE_FEATURE(umbrella, SERVER_VAMPIRE));
+  EXPECT_EQ(33u, encoded_struct_v(make_stretch_pool(2, 2, 1), umbrella));
+  const uint64_t with_bit = umbrella | CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
+  EXPECT_EQ(35u, encoded_struct_v(make_stretch_pool(2, 2, 1), with_bit));
+  // a kernel of the Nautilus era that gains the bit (with its incarnation
+  // bits, Octopus's among them) and no release bit after it
+  const uint64_t nautilus = umbrella & ~CEPH_FEATURE_SERVER_OCTOPUS &
+    ~CEPH_FEATURE_SERVER_PACIFIC & ~CEPH_FEATURE_SERVER_QUINCY &
+    ~CEPH_FEATURE_SERVER_REEF & ~CEPH_FEATURE_SERVER_SQUID &
+    ~CEPH_FEATURE_SERVER_TENTACLE & ~CEPH_FEATURE_SERVER_UMBRELLA;
+  EXPECT_GT(33u, encoded_struct_v(make_stretch_pool(2, 2, 1), nautilus));
+  const uint64_t kernel = nautilus | CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
+  EXPECT_EQ(35u, encoded_struct_v(make_stretch_pool(2, 2, 1), kernel));
+  const pg_pool_t k = round_trip(make_stretch_pool(2, 2, 1), kernel);
+  EXPECT_EQ(2u, k.get_num_zones());
+  EXPECT_EQ(2u, k.get_replica());
+  // and it is told that the pool takes direct reads, which earlier formats
+  // hide from clients of earlier releases
+  pg_pool_t direct = make_stretch_pool(2, 2, 1);
+  direct.set_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS);
+  EXPECT_TRUE(round_trip(direct, kernel).has_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS));
+  EXPECT_FALSE(round_trip(direct, nautilus).has_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS));
+  pg_pool_t in = make_stretch_pool(2, 2, 1);
+  in.migration_src = 4;
+  in.migration_root = 4;
+  const pg_pool_t out = round_trip(in, with_bit);
+  EXPECT_EQ(2u, out.get_num_zones());
+  EXPECT_EQ(2u, out.get_replica());
+  EXPECT_EQ(in.migration_src, out.migration_src);
+  EXPECT_EQ(in.migration_root, out.migration_root);
+}
+
+// Test a peer without OSD_STRETCH_ZONES keeps a pool's migration
+TEST_F(PgPoolStretchEncodingTest, OlderFormatKeepsMigration) {
+  pg_pool_t in = make_local_pool(3, 2);
+  in.migration_src = 4;
+  in.migration_root = 4;
+  in.lowest_migrated_pg = 2;
+  const pg_pool_t out = round_trip(in, older_features);
+  EXPECT_EQ(in.migration_src, out.migration_src);
+  EXPECT_EQ(in.migration_root, out.migration_root);
+  EXPECT_EQ(2u, out.lowest_migrated_pg);
+}
+
+// Test the full format keeps num_zones, replica and the per-zone min_size
+TEST_F(PgPoolStretchEncodingTest, FullFormatRoundTrip) {
+  const pg_pool_t out = round_trip(make_stretch_pool(2, 2, 1), full_features);
+  EXPECT_EQ(2u, out.get_num_zones());
+  EXPECT_EQ(2u, out.get_replica());
+  EXPECT_EQ(4u, out.get_size());
+  EXPECT_EQ(1u, out.get_min_size());
+}
+
+// Test a pool over zones reads, in the older format, as one zone with
+// min_size over all its copies, as an older reader understands it
+TEST_F(PgPoolStretchEncodingTest, OlderFormatReadsAsOneZone) {
+  const pg_pool_t out = round_trip(make_stretch_pool(2, 3, 2), older_features);
+  EXPECT_EQ(1u, out.get_num_zones());
+  EXPECT_EQ(6u, out.get_replica());
+  EXPECT_EQ(6u, out.get_size());
+  EXPECT_EQ(4u, out.get_min_size());
+}
+
+// Test a pool of global stretch mode before the commit keeps one zone and its
+// min_size over repeated older format round trips, healthy, with an odd
+// min_size, and halved in degraded stretch mode
+TEST_F(PgPoolStretchEncodingTest, OlderFormatOneZonePoolIsUnchanged) {
+  for (unsigned min_size : {1u, 2u, 3u}) {
+    SCOPED_TRACE("min_size " + std::to_string(min_size));
+    pg_pool_t p = make_one_zone_stretch_pool(4, min_size);
+    if (min_size == 1) {
+      p.peering_crush_bucket_count = 1;
+    }
+    for (int i = 0; i < 5; ++i) {
+      p = round_trip(p, older_features);
+    }
+    EXPECT_TRUE(p.is_stretch_pool());
+    EXPECT_EQ(1u, p.get_num_zones());
+    EXPECT_EQ(4u, p.get_replica());
+    EXPECT_EQ(4u, p.get_size());
+    EXPECT_EQ(min_size, p.get_min_size());
+  }
+}
+
+// Test an individual stretch pool over three zones from an earlier release
+// keeps one zone and min_size over all its copies, as in that release
+TEST_F(PgPoolStretchEncodingTest, OlderFormatIndividualStretchPoolKeepsMinSize) {
+  pg_pool_t in = make_local_pool(3, 2);
+  in.peering_crush_bucket_count = 2;
+  in.peering_crush_bucket_target = 3;
+  in.peering_crush_bucket_barrier = 8;
+  in.peering_crush_mandatory_member = CRUSH_ITEM_NONE;
+  const pg_pool_t out = round_trip(in, older_features);
+  EXPECT_TRUE(out.is_stretch_pool());
+  EXPECT_EQ(1u, out.get_num_zones());
+  EXPECT_EQ(3u, out.get_replica());
+  EXPECT_EQ(3u, out.get_size());
+  EXPECT_EQ(2u, out.get_min_size());
+}
+
+// Test an EC pool that an older release's stretch set gave stretch values,
+// keeping its size, decodes as one zone with its min_size
+TEST_F(PgPoolStretchEncodingTest, OlderFormatErasurePoolIsOneZone) {
+  pg_pool_t in = make_local_pool(3, 2);
+  in.type = pg_pool_t::TYPE_ERASURE;
+  in.peering_crush_bucket_count = 2;
+  in.peering_crush_bucket_target = 2;
+  in.peering_crush_bucket_barrier = 8;
+  in.peering_crush_mandatory_member = CRUSH_ITEM_NONE;
+  const pg_pool_t out = round_trip(in, older_features);
+  EXPECT_TRUE(out.is_stretch_pool());
+  EXPECT_EQ(1u, out.get_num_zones());
+  EXPECT_EQ(3u, out.get_size());
+  EXPECT_EQ(2u, out.get_min_size());
+}
+
+// Test a local pool is unchanged by either format
+TEST_F(PgPoolStretchEncodingTest, LocalPoolUnchangedByEitherFormat) {
+  const pg_pool_t in = make_local_pool(3, 2);
+  for (uint64_t f : {full_features, older_features}) {
+    const pg_pool_t out = round_trip(in, f);
+    EXPECT_EQ(1u, out.get_num_zones());
+    EXPECT_EQ(3u, out.get_replica());
+    EXPECT_EQ(3u, out.get_size());
+    EXPECT_EQ(2u, out.get_min_size());
+  }
+}
+
+// Test the switch from the older to the full format at the commit does not
+// convert a pool: the commit's own update does
+TEST_F(PgPoolStretchEncodingTest, OlderThenFullFormatKeepsPool) {
+  const pg_pool_t older =
+    round_trip(make_one_zone_stretch_pool(4, 2), older_features);
+  const pg_pool_t full = round_trip(older, full_features);
+  EXPECT_EQ(1u, full.get_num_zones());
+  EXPECT_EQ(4u, full.get_replica());
+  EXPECT_EQ(4u, full.get_size());
+  EXPECT_EQ(2u, full.get_min_size());
+}
 
 TEST(hobject, prefixes0)
 {
@@ -1047,15 +1380,16 @@ TEST(pg_missing_t, add_next_event)
     EXPECT_TRUE(e.object_is_indexed());
     EXPECT_TRUE(e.reqid_is_indexed());
     EXPECT_FALSE(missing.is_missing(oid));
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_EQ(eversion_t(), missing.get_items().at(oid).have);
-    EXPECT_EQ(oid, missing.get_rmissing().at(e.version.version));
+    ASSERT_EQ(1u, missing.get_rmissing().count(e.version));
+    EXPECT_EQ(oid, missing.get_rmissing().begin()->second);
     EXPECT_EQ(1U, missing.num_missing());
     EXPECT_EQ(1U, missing.get_rmissing().size());
 
     // adding the same object replaces the previous one
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_EQ(1U, missing.num_missing());
     EXPECT_EQ(1U, missing.get_rmissing().size());
@@ -1072,15 +1406,16 @@ TEST(pg_missing_t, add_next_event)
     EXPECT_TRUE(e.object_is_indexed());
     EXPECT_FALSE(e.reqid_is_indexed());
     EXPECT_FALSE(missing.is_missing(oid));
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_EQ(eversion_t(), missing.get_items().at(oid).have);
-    EXPECT_EQ(oid, missing.get_rmissing().at(e.version.version));
+    ASSERT_EQ(1u, missing.get_rmissing().count(e.version));
+    EXPECT_EQ(oid, missing.get_rmissing().begin()->second);
     EXPECT_EQ(1U, missing.num_missing());
     EXPECT_EQ(1U, missing.get_rmissing().size());
 
     // adding the same object replaces the previous one
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_EQ(1U, missing.num_missing());
     EXPECT_EQ(1U, missing.get_rmissing().size());
@@ -1097,16 +1432,17 @@ TEST(pg_missing_t, add_next_event)
     EXPECT_TRUE(e.object_is_indexed());
     EXPECT_TRUE(e.reqid_is_indexed());
     EXPECT_FALSE(missing.is_missing(oid));
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_EQ(eversion_t(), missing.get_items().at(oid).have);
-    EXPECT_EQ(oid, missing.get_rmissing().at(e.version.version));
+    ASSERT_EQ(1u, missing.get_rmissing().count(e.version));
+    EXPECT_EQ(oid, missing.get_rmissing().begin()->second);
     EXPECT_EQ(1U, missing.num_missing());
     EXPECT_EQ(1U, missing.get_rmissing().size());
 
     // adding the same object with a different version
     e.prior_version = prior_version;
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_EQ(eversion_t(), missing.get_items().at(oid).have);
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_EQ(1U, missing.num_missing());
@@ -1123,11 +1459,12 @@ TEST(pg_missing_t, add_next_event)
     EXPECT_TRUE(e.object_is_indexed());
     EXPECT_TRUE(e.reqid_is_indexed());
     EXPECT_FALSE(missing.is_missing(oid));
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_EQ(prior_version, missing.get_items().at(oid).have);
     EXPECT_EQ(version, missing.get_items().at(oid).need);
-    EXPECT_EQ(oid, missing.get_rmissing().at(e.version.version));
+    ASSERT_EQ(1u, missing.get_rmissing().count(e.version));
+    EXPECT_EQ(oid, missing.get_rmissing().begin()->second);
     EXPECT_EQ(1U, missing.num_missing());
     EXPECT_EQ(1U, missing.get_rmissing().size());
   }
@@ -1142,17 +1479,18 @@ TEST(pg_missing_t, add_next_event)
     EXPECT_TRUE(e.object_is_indexed());
     EXPECT_TRUE(e.reqid_is_indexed());
     EXPECT_FALSE(missing.is_missing(oid));
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
 
     e.op = pg_log_entry_t::DELETE;
     EXPECT_TRUE(e.is_delete());
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_TRUE(missing.get_items().at(oid).is_delete());
     EXPECT_EQ(prior_version, missing.get_items().at(oid).have);
     EXPECT_EQ(version, missing.get_items().at(oid).need);
-    EXPECT_EQ(oid, missing.get_rmissing().at(e.version.version));
+    ASSERT_EQ(1u, missing.get_rmissing().count(e.version));
+    EXPECT_EQ(oid, missing.get_rmissing().begin()->second);
     EXPECT_EQ(1U, missing.num_missing());
     EXPECT_EQ(1U, missing.get_rmissing().size());
   }
@@ -1167,19 +1505,20 @@ TEST(pg_missing_t, add_next_event)
     EXPECT_TRUE(e.object_is_indexed());
     EXPECT_TRUE(e.reqid_is_indexed());
     EXPECT_FALSE(missing.is_missing(oid));
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_FALSE(missing.get_items().at(oid).is_delete());
 
     e.op = pg_log_entry_t::LOST_DELETE;
     e.version.version++;
     EXPECT_TRUE(e.is_delete());
-    missing.add_next_event(e);
+    missing.add_next_event(e, pg_pool_t(), shard_id_t());
     EXPECT_TRUE(missing.is_missing(oid));
     EXPECT_TRUE(missing.get_items().at(oid).is_delete());
     EXPECT_EQ(prior_version, missing.get_items().at(oid).have);
     EXPECT_EQ(e.version, missing.get_items().at(oid).need);
-    EXPECT_EQ(oid, missing.get_rmissing().at(e.version.version));
+    ASSERT_EQ(1u, missing.get_rmissing().count(e.version));
+    EXPECT_EQ(oid, missing.get_rmissing().begin()->second);
     EXPECT_EQ(1U, missing.num_missing());
     EXPECT_EQ(1U, missing.get_rmissing().size());
   }
@@ -1315,8 +1654,8 @@ TEST(pg_missing_t, split_into)
   uint32_t hash2 = 2;
   hobject_t oid2(object_t("objname"), "key2", 123, hash2, 0, "");
   pg_missing_t missing;
-  missing.add(oid1, eversion_t(), eversion_t(), false);
-  missing.add(oid2, eversion_t(), eversion_t(), false);
+  missing.add(oid1, eversion_t(1, 1), eversion_t(), false);
+  missing.add(oid2, eversion_t(1, 2), eversion_t(), false);
   pg_t child_pgid;
   child_pgid.m_seed = 1;
   pg_missing_t child;
@@ -1326,6 +1665,390 @@ TEST(pg_missing_t, split_into)
   EXPECT_FALSE(child.is_missing(oid2));
   EXPECT_FALSE(missing.is_missing(oid1));
   EXPECT_TRUE(missing.is_missing(oid2));
+}
+
+TEST(pg_missing_t, is_missing_any_head_or_clone_of)
+{
+  hobject_t head_oid(object_t("objname"), "key", 123, 456, 0, "");
+  auto clone_oid = head_oid;
+  clone_oid.snap = 1;
+
+  // empty missing
+  pg_missing_t missing;
+  EXPECT_FALSE(missing.is_missing(head_oid));
+  EXPECT_FALSE(missing.is_missing_any_head_or_clone_of(head_oid));
+  EXPECT_FALSE(missing.is_missing(clone_oid));
+  EXPECT_FALSE(missing.is_missing_any_head_or_clone_of(clone_oid));
+
+  // only head is missing
+  missing.add(head_oid, eversion_t(), eversion_t(), false);
+  EXPECT_TRUE(missing.is_missing(head_oid));
+  EXPECT_TRUE(missing.is_missing_any_head_or_clone_of(head_oid));
+  EXPECT_FALSE(missing.is_missing(clone_oid));
+  EXPECT_TRUE(missing.is_missing_any_head_or_clone_of(clone_oid));
+
+  // only clone is missing
+  pg_missing_t missing2;
+  missing2.add(clone_oid, eversion_t(), eversion_t(), false);
+  EXPECT_FALSE(missing2.is_missing(head_oid));
+  EXPECT_TRUE(missing2.is_missing_any_head_or_clone_of(head_oid));
+  EXPECT_TRUE(missing2.is_missing(clone_oid));
+  EXPECT_TRUE(missing2.is_missing_any_head_or_clone_of(clone_oid));
+}
+
+// Helper function to check consistency between missing and rmissing maps
+// This verifies the bidirectional map invariant
+static void check_pg_missing_consistency(const pg_missing_t& missing) {
+  const auto& items = missing.get_items();
+  const auto& rmissing = missing.get_rmissing();
+  
+  // Check 1: Every entry in rmissing must exist in missing
+  for (const auto& [version, oid] : rmissing) {
+    auto it = items.find(oid);
+    ASSERT_NE(it, items.end()) 
+      << "rmissing contains oid " << oid << " at version " << version 
+      << " but it's not in missing map";
+    ASSERT_EQ(it->second.need, version)
+      << "rmissing has version " << version << " for oid " << oid
+      << " but missing has version " << it->second.need;
+  }
+  
+  // Check 2: Every entry in missing must exist in rmissing
+  for (const auto& [oid, item] : items) {
+    bool found = false;
+    auto range = rmissing.equal_range(item.need);
+    for (auto it = range.first; it != range.second; ++it) {
+      if (it->second == oid) {
+        found = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(found)
+      << "missing contains oid " << oid << " with version " << item.need
+      << " but it's not in rmissing";
+  }
+  
+  // Check 3: Size consistency
+  ASSERT_EQ(items.size(), rmissing.size())
+    << "missing has " << items.size() << " entries but rmissing has " 
+    << rmissing.size() << " entries";
+}
+
+TEST(pg_missing_t, consistency_empty)
+{
+  pg_missing_t missing;
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(0U, missing.num_missing());
+  EXPECT_EQ(0U, missing.get_rmissing().size());
+}
+
+TEST(pg_missing_t, consistency_single_add)
+{
+  hobject_t oid(object_t("obj1"), "key", 123, 456, 0, "");
+  pg_missing_t missing;
+  eversion_t need(10, 5);
+  eversion_t have(5, 3);
+  
+  missing.add(oid, need, have, false);
+  check_pg_missing_consistency(missing);
+  
+  EXPECT_EQ(1U, missing.num_missing());
+  EXPECT_EQ(1U, missing.get_rmissing().size());
+  EXPECT_TRUE(missing.is_missing(oid));
+}
+
+TEST(pg_missing_t, consistency_multiple_inserts_same_oid_version)
+{
+  // Test: Multiple inserts of same {oid, version} should be idempotent
+  hobject_t oid(object_t("obj1"), "key", 123, 456, 0, "");
+  pg_missing_t missing;
+  eversion_t need(10, 5);
+  eversion_t have(5, 3);
+  
+  // First add
+  missing.add(oid, need, have, false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(1U, missing.num_missing());
+  
+  // Second add of same oid/version - should replace, not duplicate
+  missing.add(oid, need, have, false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(1U, missing.num_missing());
+  EXPECT_EQ(1U, missing.get_rmissing().size());
+  
+  // Third add with different have version
+  eversion_t new_have(6, 4);
+  missing.add(oid, need, new_have, false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(1U, missing.num_missing());
+  EXPECT_EQ(1U, missing.get_rmissing().size());
+  EXPECT_EQ(new_have, missing.get_items().at(oid).have);
+}
+
+TEST(pg_missing_t, consistency_same_version_multiple_oids)
+{
+  // Test: Multiple OIDs can share the same version (multimap behavior)
+  pg_missing_t missing;
+  eversion_t shared_version(10, 5);
+  
+  hobject_t oid1(object_t("obj1"), "key", 123, 456, 0, "");
+  hobject_t oid2(object_t("obj2"), "key", 789, 012, 0, "");
+  hobject_t oid3(object_t("obj3"), "key", 345, 678, 0, "");
+  
+  missing.add(oid1, shared_version, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(1U, missing.num_missing());
+  
+  missing.add(oid2, shared_version, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(2U, missing.num_missing());
+  
+  missing.add(oid3, shared_version, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(3U, missing.num_missing());
+  
+  // Verify rmissing has 3 entries for the same version
+  EXPECT_EQ(3U, missing.get_rmissing().count(shared_version));
+  EXPECT_EQ(3U, missing.get_rmissing().size());
+  
+  // Verify all three OIDs are in missing
+  EXPECT_TRUE(missing.is_missing(oid1));
+  EXPECT_TRUE(missing.is_missing(oid2));
+  EXPECT_TRUE(missing.is_missing(oid3));
+}
+
+TEST(pg_missing_t, consistency_add_and_remove)
+{
+  pg_missing_t missing;
+  hobject_t oid1(object_t("obj1"), "key", 123, 456, 0, "");
+  hobject_t oid2(object_t("obj2"), "key", 789, 012, 0, "");
+  eversion_t need1(10, 5);
+  eversion_t need2(12, 7);
+  
+  // Add two objects
+  missing.add(oid1, need1, eversion_t(), false);
+  missing.add(oid2, need2, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(2U, missing.num_missing());
+  
+  // Remove first object
+  missing.rm(oid1, need1);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(1U, missing.num_missing());
+  EXPECT_FALSE(missing.is_missing(oid1));
+  EXPECT_TRUE(missing.is_missing(oid2));
+  
+  // Remove second object
+  missing.rm(oid2, need2);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(0U, missing.num_missing());
+  EXPECT_FALSE(missing.is_missing(oid2));
+}
+
+TEST(pg_missing_t, consistency_revise_need)
+{
+  hobject_t oid(object_t("obj1"), "key", 123, 456, 0, "");
+  pg_missing_t missing;
+  eversion_t need1(10, 5);
+  eversion_t need2(15, 8);
+  
+  // Add with initial need
+  missing.add(oid, need1, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(need1, missing.get_items().at(oid).need);
+  
+  // Revise need to a different version
+  missing.revise_need(oid, need2, false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(1U, missing.num_missing());
+  EXPECT_EQ(need2, missing.get_items().at(oid).need);
+  
+  // Verify old version is not in rmissing
+  EXPECT_EQ(0U, missing.get_rmissing().count(need1));
+  // Verify new version is in rmissing
+  EXPECT_EQ(1U, missing.get_rmissing().count(need2));
+}
+
+TEST(pg_missing_t, consistency_complex_sequence)
+{
+  // Complex test: multiple versions, adds, removes, and revisions
+  pg_missing_t missing;
+  eversion_t shared_v(10, 5);
+  eversion_t v1(11, 6);
+  eversion_t v2(12, 7);
+  eversion_t v3(13, 8);
+  
+  hobject_t oid1(object_t("obj1"), "key", 100, 200, 0, "");
+  hobject_t oid2(object_t("obj2"), "key", 300, 400, 0, "");
+  hobject_t oid3(object_t("obj3"), "key", 500, 600, 0, "");
+  hobject_t oid4(object_t("obj4"), "key", 700, 800, 0, "");
+  
+  // Step 1: Add three objects with same version
+  missing.add(oid1, shared_v, eversion_t(), false);
+  missing.add(oid2, shared_v, eversion_t(), false);
+  missing.add(oid3, shared_v, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(3U, missing.num_missing());
+  EXPECT_EQ(3U, missing.get_rmissing().count(shared_v));
+  
+  // Step 2: Revise one to a different version
+  missing.revise_need(oid2, v1, false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(3U, missing.num_missing());
+  EXPECT_EQ(2U, missing.get_rmissing().count(shared_v));
+  EXPECT_EQ(1U, missing.get_rmissing().count(v1));
+  
+  // Step 3: Add another object with yet another version
+  missing.add(oid4, v2, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(4U, missing.num_missing());
+  
+  // Step 4: Remove one of the objects with shared version
+  missing.rm(oid1, shared_v);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(3U, missing.num_missing());
+  EXPECT_EQ(1U, missing.get_rmissing().count(shared_v));
+  EXPECT_FALSE(missing.is_missing(oid1));
+  
+  // Step 5: Revise the remaining shared_v object to v3
+  missing.revise_need(oid3, v3, false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(3U, missing.num_missing());
+  EXPECT_EQ(0U, missing.get_rmissing().count(shared_v));
+  EXPECT_EQ(1U, missing.get_rmissing().count(v3));
+  
+  // Step 6: Remove all remaining
+  missing.rm(oid2, v1);
+  missing.rm(oid3, v3);
+  missing.rm(oid4, v2);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(0U, missing.num_missing());
+  EXPECT_EQ(0U, missing.get_rmissing().size());
+}
+
+TEST(pg_missing_t, consistency_got_removes_correctly)
+{
+  hobject_t oid(object_t("obj1"), "key", 123, 456, 0, "");
+  pg_missing_t missing;
+  eversion_t need(10, 5);
+  
+  missing.add(oid, need, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(1U, missing.num_missing());
+  
+  // got() should remove the entry
+  missing.got(oid, need);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(0U, missing.num_missing());
+  EXPECT_FALSE(missing.is_missing(oid));
+}
+
+TEST(pg_missing_t, consistency_multiple_versions_interleaved)
+{
+  // Test adding and removing with multiple versions interleaved
+  pg_missing_t missing;
+  
+  hobject_t oid1(object_t("obj1"), "key", 100, 200, 0, "");
+  hobject_t oid2(object_t("obj2"), "key", 300, 400, 0, "");
+  hobject_t oid3(object_t("obj3"), "key", 500, 600, 0, "");
+  
+  eversion_t v1(10, 1);
+  eversion_t v2(10, 2);
+  eversion_t v3(10, 3);
+  eversion_t v4(10, 4);
+  
+  // Add with different versions
+  missing.add(oid1, v1, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  
+  missing.add(oid2, v3, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  
+  missing.add(oid3, v2, eversion_t(), false);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(3U, missing.num_missing());
+  
+  // Revise to create version collisions
+  missing.revise_need(oid1, v4, false);
+  check_pg_missing_consistency(missing);
+  
+  missing.revise_need(oid3, v4, false);
+  check_pg_missing_consistency(missing);
+  
+  // Now oid1 and oid3 share v4, oid2 has v3
+  EXPECT_EQ(2U, missing.get_rmissing().count(v4));
+  EXPECT_EQ(1U, missing.get_rmissing().count(v3));
+  EXPECT_EQ(0U, missing.get_rmissing().count(v1));
+  EXPECT_EQ(0U, missing.get_rmissing().count(v2));
+  
+  // Remove one with shared version
+  missing.rm(oid1, v4);
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(2U, missing.num_missing());
+  EXPECT_EQ(1U, missing.get_rmissing().count(v4));
+}
+
+TEST(pg_missing_t, consistency_claim_operation)
+{
+  hobject_t oid1(object_t("obj1"), "key", 123, 456, 0, "");
+  hobject_t oid2(object_t("obj2"), "key", 789, 012, 0, "");
+  
+  pg_missing_t missing1;
+  missing1.add(oid1, eversion_t(10, 5), eversion_t(), false);
+  missing1.add(oid2, eversion_t(12, 7), eversion_t(), false);
+  check_pg_missing_consistency(missing1);
+  EXPECT_EQ(2U, missing1.num_missing());
+  
+  pg_missing_t missing2;
+  missing2.claim(std::move(missing1));
+  check_pg_missing_consistency(missing2);
+  EXPECT_EQ(2U, missing2.num_missing());
+  EXPECT_TRUE(missing2.is_missing(oid1));
+  EXPECT_TRUE(missing2.is_missing(oid2));
+}
+
+TEST(pg_missing_t, consistency_edge_case_same_oid_different_versions)
+{
+  // Edge case: repeatedly updating the same OID to different versions
+  hobject_t oid(object_t("obj1"), "key", 123, 456, 0, "");
+  pg_missing_t missing;
+  
+  for (int i = 1; i <= 10; ++i) {
+    eversion_t v(10, i);
+    missing.revise_need(oid, v, false);
+    check_pg_missing_consistency(missing);
+    EXPECT_EQ(1U, missing.num_missing());
+    EXPECT_EQ(1U, missing.get_rmissing().size());
+    EXPECT_EQ(v, missing.get_items().at(oid).need);
+  }
+}
+
+TEST(pg_missing_t, consistency_stress_many_objects_same_version)
+{
+  // Stress test: many objects with the same version
+  pg_missing_t missing;
+  eversion_t shared_v(100, 50);
+  std::vector<hobject_t> oids;
+  
+  const int num_objects = 100;
+  for (int i = 0; i < num_objects; ++i) {
+    hobject_t oid(object_t("obj" + std::to_string(i)), "key", i, i * 2, 0, "");
+    oids.push_back(oid);
+    missing.add(oid, shared_v, eversion_t(), false);
+  }
+  
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(num_objects, missing.num_missing());
+  EXPECT_EQ(num_objects, missing.get_rmissing().count(shared_v));
+  
+  // Remove half of them
+  for (int i = 0; i < num_objects / 2; ++i) {
+    missing.rm(oids[i], shared_v);
+  }
+  
+  check_pg_missing_consistency(missing);
+  EXPECT_EQ(num_objects / 2, missing.num_missing());
+  EXPECT_EQ(num_objects / 2, missing.get_rmissing().count(shared_v));
 }
 
 TEST(pg_pool_t_test, get_pg_num_divisor) {
@@ -1366,6 +2089,47 @@ TEST(pg_pool_t_test, get_random_pg_position) {
 	 << h << " -> " << pg_t(ps, 1) << std::endl;
     ASSERT_EQ(pgid.ps(), ps);
   }
+}
+
+// min_size counts the copies in each zone, so the pool line shows the zones
+// and copies in each zone before it; a pool in one zone prints as before
+TEST_F(PgPoolStretchEncodingTest, PrintShowsZonesBeforeMinSize) {
+  auto printed = [](const pg_pool_t& p) {
+    ostringstream out;
+    p.print(out);
+    return out.str();
+  };
+  EXPECT_NE(std::string::npos,
+            printed(make_stretch_pool(2, 2, 1)).find(
+              " size 4 num_zones 2 replica 2 min_size 1 crush_rule 1 "))
+    << printed(make_stretch_pool(2, 2, 1));
+
+  pg_pool_t ec = make_stretch_pool(2, 6, 5);
+  ec.type = pg_pool_t::TYPE_ERASURE;
+  EXPECT_NE(std::string::npos,
+            printed(ec).find(" size 12 num_zones 2 min_size 5 crush_rule 1 "))
+    << printed(ec);
+
+  EXPECT_NE(std::string::npos,
+            printed(make_local_pool(3, 2)).find(
+              " size 3 min_size 2 crush_rule 0 "))
+    << printed(make_local_pool(3, 2));
+}
+
+// Without ec_data_shard_count, k comes from the nonprimary shards, which a
+// num_zones > 1 pool repeats in every zone.
+TEST(pg_pool_t_test, get_ec_data_shard_count_multi_zone_fallback) {
+  const int k = 4, m = 2, num_zones = 2;
+  pg_pool_t p;
+  p.type = pg_pool_t::TYPE_ERASURE;
+  p.size = num_zones * (k + m);
+  p.num_zones = num_zones;
+  for (int zone = 0; zone < num_zones; ++zone) {
+    for (int i = 1; i < k; ++i) {
+      p.nonprimary_shards.insert(shard_id_t(i + (k + m) * zone));
+    }
+  }
+  EXPECT_EQ(k, p.get_ec_data_shard_count());
 }
 
 TEST(shard_id_t, iostream) {
@@ -1655,22 +2419,24 @@ struct PITest : ::testing::Test {
     RequiredPredicate rec_pred(min_to_peer);
     MapPredicate map_pred(osd_states);
 
+    auto correct_pcontdec = std::make_unique<RequiredPredicate>(rec_pred);
     PI::PriorSet correct(
       ec_pool,
       probe,
       down,
       blocked_by,
       pg_down,
-      new RequiredPredicate(rec_pred));
+      correct_pcontdec.get());
 
     PastIntervals compact;
     for (auto &&i: intervals) {
       compact.add_interval(ec_pool, i);
     }
+    auto compact_ps_pcontdec = std::make_unique<RequiredPredicate>(rec_pred);
     PI::PriorSet compact_ps = compact.get_prior_set(
       ec_pool,
       last_epoch_started,
-      new RequiredPredicate(rec_pred),
+      compact_ps_pcontdec.get(),
       map_pred,
       up,
       acting,
@@ -2192,6 +2958,511 @@ TEST(chunk_info_test, calc_refs_inc_match) {
     mk_manifest({{256, {0, 256, "aaa"}}, {4096, {0, 1024, "foo"}}}),
     mk_manifest({{256, {0, 256, "aaa"}}, {4096, {0, 1024, "ccc"}}}),
     mk_delta({}));
+}
+
+// pg_history_t::merge()'s vulnerability-window onset field (last_degraded)
+// is the one part of this struct that isn't a plain monotonic max-merge: a
+// side's onset is open when it is later than the merged
+// vuln_window_reported. last_clean is only max-merged, for peers on older
+// code. See the class comment on those fields and the merge() algorithm's
+// own comments in osd_types.h.
+TEST(pg_history_t, merge_vulnerability_onset_normal_handover)
+{
+  // Local side has no window open; the peer (e.g. the departing primary,
+  // arriving via peering info exchange) has one open since t1. The merge
+  // should inherit the peer's true onset.
+  utime_t t0(100, 0), t1(150, 0);
+  pg_history_t local;
+  local.last_clean = t0;
+  local.vuln_window_reported = t0;
+  local.last_degraded = t0; // not open (last_degraded <= reported)
+
+  pg_history_t peer;
+  peer.last_clean = t0;
+  peer.vuln_window_reported = t0;
+  peer.last_degraded = t1; // open since t1
+
+  ASSERT_TRUE(local.merge(peer));
+  ASSERT_EQ(t0, local.last_clean);
+  ASSERT_EQ(t1, local.last_degraded);
+}
+
+TEST(pg_history_t, merge_vulnerability_onset_stale_peer_after_close)
+{
+  // The peer carries an old, already-superseded onset (t1) from before the
+  // window closed elsewhere; the local side already knows the window
+  // closed at a later point (t2 > t1). The merge must not resurrect the
+  // stale onset just because the peer still shows it as open relative to
+  // ITS OWN vuln_window_reported.
+  utime_t t0(100, 0), t1(150, 0), t2(200, 0);
+  pg_history_t local;
+  local.last_clean = t2;
+  local.vuln_window_reported = t2; // already knows the window closed
+  local.last_degraded = t2; // not open locally
+
+  pg_history_t peer;
+  peer.last_clean = t0;
+  peer.vuln_window_reported = t0; // peer's stale view, from before the close
+  peer.last_degraded = t1; // peer still thinks it's open (t1 > t0)
+
+  // merge is a no-op here as local is already at the correct final state.
+  ASSERT_FALSE(local.merge(peer));
+  ASSERT_EQ(t2, local.vuln_window_reported);
+  // Not t1 - the stale onset must be dropped once vuln_window_reported is
+  // merged past it, not carried forward.
+  ASSERT_EQ(t2, local.last_degraded);
+}
+
+TEST(pg_history_t, merge_vulnerability_onset_redegrade_after_close)
+{
+  // One peer's view (a stale, already-superseded onset from before a
+  // close) is merged together with a genuinely newer re-degradation from
+  // a different peer. The merge must reflect the new episode's onset, not
+  // the old, already-closed one.
+  utime_t t0(150, 0), t1(200, 0), t2(250, 0);
+  pg_history_t local;
+  local.last_clean = t1;
+  local.vuln_window_reported = t1; // a close already known locally
+  local.last_degraded = t0; // stale onset from before that close
+
+  pg_history_t peer;
+  peer.last_clean = t1;
+  peer.vuln_window_reported = t1; // agrees on the same close point
+  peer.last_degraded = t2; // but has since observed a genuine re-degrade
+
+  ASSERT_TRUE(local.merge(peer));
+  ASSERT_EQ(t1, local.vuln_window_reported);
+  ASSERT_EQ(t2, local.last_degraded);
+}
+
+TEST(pg_history_t, merge_vulnerability_onset_ignores_peer_last_clean)
+{
+  // A peer on older code stamps last_clean on every clean publish, so its
+  // last_clean can be later than an onset that no OSD has recorded yet.
+  // That must not hide the open window: only vuln_window_reported marks a
+  // window as recorded. last_clean is still max-merged for older peers.
+  utime_t t0(100, 0), t1(150, 0), t2(200, 0);
+  pg_history_t local;
+  local.last_clean = t0;
+  local.vuln_window_reported = t0;
+  local.last_degraded = t1; // open since t1, not yet recorded
+
+  pg_history_t peer;
+  peer.last_clean = t2; // a clean stamp later than the onset
+  peer.vuln_window_reported = t0;
+  peer.last_degraded = t0; // not open on the peer
+
+  ASSERT_TRUE(local.merge(peer));
+  EXPECT_EQ(t1, local.last_degraded)
+      << "the open onset must survive a peer's later last_clean";
+  EXPECT_EQ(t0, local.vuln_window_reported);
+  EXPECT_EQ(t2, local.last_clean);
+}
+
+TEST(pg_history_t, merge_vuln_window_reported_is_plain_max)
+{
+  // Unlike the onset, vuln_window_reported is a genuine monotonic marker --
+  // a plain max-merge, same as every other progress field in this struct.
+  utime_t t0(100, 0), t1(150, 0);
+  pg_history_t local;
+  local.vuln_window_reported = t0;
+
+  pg_history_t peer;
+  peer.vuln_window_reported = t1;
+
+  ASSERT_TRUE(local.merge(peer));
+  ASSERT_EQ(t1, local.vuln_window_reported);
+
+  // Merging an older value back in is a no-op.
+  pg_history_t older_peer;
+  older_peer.vuln_window_reported = t0;
+  ASSERT_FALSE(local.merge(older_peer));
+  ASSERT_EQ(t1, local.vuln_window_reported);
+}
+
+// A genuinely never-touched peer (e.g. a brand-new replica whose own
+// pg_history_t is still all-default) must not disturb an already-settled,
+// not-open last_degraded/vuln_window_reported pair, even when last_clean
+// has since advanced past them (a peer on older code re-stamps last_clean
+// to "now" on every clean publish, independent of any real episode).
+TEST(pg_history_t, merge_never_touched_peer_does_not_open_false_window)
+{
+  utime_t creation(50, 0), later_clean(100, 0);
+  pg_history_t local;
+  local.last_clean = later_clean;
+  local.last_degraded = creation;         // pinned at creation, not open
+  local.vuln_window_reported = creation;  // nothing has ever been recorded
+
+  pg_history_t never_touched_peer;  // all fields default-constructed
+
+  ASSERT_FALSE(local.merge(never_touched_peer));
+  EXPECT_EQ(creation, local.last_degraded)
+      << "merging a blank peer must not move last_degraded past "
+         "vuln_window_reported and create a false open window";
+  EXPECT_EQ(creation, local.vuln_window_reported);
+  EXPECT_EQ(later_clean, local.last_clean);
+}
+
+// Rolling-upgrade test: a peer still on older code encodes
+// pg_history_t at struct_v=10, with no last_degraded/last_clean/
+// vuln_window_reported fields at all. Decoding that blob on this (newer)
+// code must land on the documented safe default with no window open, nothing
+// pending and without an arbitrary or uninitialized value. The struct_v=10
+// wire format below mirrors pg_history_t::encode() as it existed immediately
+// before this struct grew those 5 fields; the current encode() can no
+// longer produce that format on its own, since it always writes at the
+// current struct_v.
+TEST(pg_history_t, decode_pre_v11_defaults_vulnerability_fields)
+{
+  pg_history_t src;
+  src.epoch_created = 5;
+  src.last_epoch_started = 6;
+  src.last_epoch_clean = 6;
+  src.same_interval_since = 6;
+  src.same_up_since = 6;
+  src.same_primary_since = 6;
+  src.last_interval_started = 6;
+  src.last_interval_clean = 6;
+  src.epoch_pool_created = 5;
+
+  bufferlist bl;
+  ENCODE_START(10, 4, bl);
+  encode(src.epoch_created, bl);
+  encode(src.last_epoch_started, bl);
+  encode(src.last_epoch_clean, bl);
+  encode(src.last_epoch_split, bl);
+  encode(src.same_interval_since, bl);
+  encode(src.same_up_since, bl);
+  encode(src.same_primary_since, bl);
+  encode(src.last_scrub, bl);
+  encode(src.last_scrub_stamp, bl);
+  encode(src.last_deep_scrub, bl);
+  encode(src.last_deep_scrub_stamp, bl);
+  encode(src.last_clean_scrub_stamp, bl);
+  encode(src.last_epoch_marked_full, bl);
+  encode(src.last_interval_started, bl);
+  encode(src.last_interval_clean, bl);
+  encode(src.epoch_pool_created, bl);
+  encode(src.prior_readable_until_ub, bl);
+  ENCODE_FINISH(bl);
+
+  pg_history_t decoded;
+  auto p = bl.cbegin();
+  decoded.decode(p);
+
+  // Ordinary pre-v11 fields still decode correctly.
+  EXPECT_EQ(src.epoch_created, decoded.epoch_created);
+  EXPECT_EQ(src.last_epoch_started, decoded.last_epoch_started);
+  EXPECT_EQ(src.same_interval_since, decoded.same_interval_since);
+
+  // The 5 new fields must default to "no window open, nothing pending",
+  // not retroactively discover a pre-upgrade window from whatever memory
+  // happens to hold.
+  EXPECT_EQ(utime_t(), decoded.last_degraded);
+  EXPECT_EQ(decoded.last_clean, decoded.last_degraded);
+  EXPECT_EQ(decoded.last_degraded, decoded.vuln_window_reported);
+  EXPECT_EQ(utime_t(), decoded.last_rebuild_active_start);
+  EXPECT_EQ(decoded.last_rebuild_active_start, decoded.rebuild_span_reported);
+  EXPECT_EQ(utime_t(), decoded.rebuild_active_accum);
+}
+
+// pg_history_t::merge()'s active-rebuild span onset fields
+// (last_rebuild_active_start/rebuild_span_reported) are pg_rebuild_duration's
+// counterpart to the vulnerability-window tests above, with the same
+// non-monotonic-onset merge problem but no separate "clean" field to anchor
+// against -- see the field and merge() comments in osd_types.h.
+TEST(pg_history_t, merge_rebuild_onset_normal_handover)
+{
+  // Local side has no span open; the peer (e.g. the departing primary,
+  // arriving via peering info exchange) has one open since t1. The merge
+  // should inherit the peer's true onset.
+  utime_t t0(100, 0), t1(150, 0);
+  pg_history_t local;
+  local.rebuild_span_reported = t0;
+  local.last_rebuild_active_start = t0; // not open
+
+  pg_history_t peer;
+  peer.rebuild_span_reported = t0;
+  peer.last_rebuild_active_start = t1; // open since t1
+
+  ASSERT_TRUE(local.merge(peer));
+  ASSERT_EQ(t1, local.last_rebuild_active_start);
+}
+
+TEST(pg_history_t, merge_rebuild_onset_stale_peer_after_close)
+{
+  // The peer carries an old, already-superseded onset (t1) from before the
+  // span closed elsewhere; the local side already knows the span closed at
+  // a later point (t2 > t1). The merge must not resurrect the stale onset
+  // just because the peer still shows it as open relative to ITS OWN
+  // rebuild_span_reported.
+  utime_t t0(100, 0), t1(150, 0), t2(200, 0);
+  pg_history_t local;
+  local.rebuild_span_reported = t2; // already knows the span closed
+  local.last_rebuild_active_start = t2; // not open locally
+
+  pg_history_t peer;
+  peer.rebuild_span_reported = t0; // peer's stale view, from before the close
+  peer.last_rebuild_active_start = t1; // peer still thinks it's open (t1 > t0)
+
+  ASSERT_FALSE(local.merge(peer));
+  ASSERT_EQ(t2, local.rebuild_span_reported);
+  ASSERT_EQ(t2, local.last_rebuild_active_start);
+}
+
+TEST(pg_history_t, merge_rebuild_onset_redegrade_after_close)
+{
+  // A stale, already-superseded onset from before a close is merged
+  // together with a genuinely newer re-arm from a different peer. The
+  // merge must reflect the new span's onset, not the old, already-closed
+  // one.
+  utime_t t0(150, 0), t1(200, 0), t2(250, 0);
+  pg_history_t local;
+  local.rebuild_span_reported = t1; // a close already known locally
+  local.last_rebuild_active_start = t0; // stale onset from before that close
+
+  pg_history_t peer;
+  peer.rebuild_span_reported = t1; // agrees on the same close point
+  peer.last_rebuild_active_start = t2; // but has since observed a new span
+
+  ASSERT_TRUE(local.merge(peer));
+  ASSERT_EQ(t1, local.rebuild_span_reported);
+  ASSERT_EQ(t2, local.last_rebuild_active_start);
+}
+
+// rebuild_active_accum only means anything relative to the specific onset
+// it was accrued against, so it must travel with whichever side's onset
+// wins, not be merged independently (e.g. a plain max would wrongly pair
+// one side's paused-time total with the other side's, unrelated, earlier
+// onset).
+TEST(pg_history_t, merge_rebuild_accum_travels_with_winning_peer_onset)
+{
+  utime_t t0(100, 0), t1(150, 0);
+  pg_history_t local;
+  local.rebuild_span_reported = t0;
+  local.last_rebuild_active_start = t1; // open since t1
+  local.rebuild_active_accum = utime_t(5, 0); // 5s accrued locally
+
+  pg_history_t peer;
+  peer.rebuild_span_reported = t0;
+  // setup peer's active-start to be open since an earlier point than local
+  // (t0+10 < t1)
+  peer.last_rebuild_active_start = t0 + utime_t(10, 0);
+  peer.rebuild_active_accum = utime_t(20, 0); // peer's own 20s
+
+  ASSERT_TRUE(local.merge(peer));
+  // Peer's onset is earlier, so it wins -- its accumulator must come
+  // along with it, not local's own.
+  ASSERT_EQ(peer.last_rebuild_active_start, local.last_rebuild_active_start);
+  ASSERT_EQ(utime_t(20, 0), local.rebuild_active_accum);
+}
+
+TEST(pg_history_t, merge_rebuild_accum_stays_with_winning_local_onset)
+{
+  utime_t t0(100, 0), t1(150, 0);
+  pg_history_t local;
+  local.rebuild_span_reported = t0;
+  local.last_rebuild_active_start = t0 + utime_t(10, 0); // earlier onset
+  local.rebuild_active_accum = utime_t(5, 0);
+
+  pg_history_t peer;
+  peer.rebuild_span_reported = t0;
+  peer.last_rebuild_active_start = t1; // later onset than local
+  peer.rebuild_active_accum = utime_t(20, 0);
+
+  ASSERT_FALSE(local.merge(peer));
+  ASSERT_EQ(utime_t(5, 0), local.rebuild_active_accum);
+}
+
+// A genuinely paused (not currently armed, but not yet closed either)
+// episode's accumulated time must survive a handover -- pause_rebuild_
+// span() advances rebuild_span_reported the same way a close does, so
+// "not open" (onset <= reported) does NOT by itself mean "nothing to
+// preserve": rebuild_span_reported being strictly newer than a peer's is
+// what makes this side's whole onset+accum pair authoritative, even
+// while merely paused.
+TEST(pg_history_t, merge_rebuild_accum_survives_handover_while_paused)
+{
+  utime_t t0(100, 0), t1(150, 0);
+  pg_history_t local; // blank, e.g. a newly-promoted replica's own view
+
+  pg_history_t peer;
+  peer.rebuild_span_reported = t1; // most recent transition was the pause
+  peer.last_rebuild_active_start = t0; // not currently armed (t0 <= t1)
+  peer.rebuild_active_accum = utime_t(5, 0); // accrued before the pause
+
+  ASSERT_TRUE(local.merge(peer));
+  ASSERT_EQ(t1, local.rebuild_span_reported);
+  ASSERT_EQ(t0, local.last_rebuild_active_start);
+  ASSERT_EQ(utime_t(5, 0), local.rebuild_active_accum);
+}
+
+// The flip side of the above: a peer's STALE pause (one it never learned
+// was superseded by a later close elsewhere) must not resurrect a
+// nonzero accum once this side already knows the episode was fully
+// closed and recorded (rebuild_span_reported strictly newer, accum
+// already reset to zero by close_rebuild_span()).
+TEST(pg_history_t, merge_rebuild_accum_stale_peer_does_not_resurrect_after_close)
+{
+  utime_t t0(100, 0), t1(150, 0);
+  pg_history_t local;
+  local.rebuild_span_reported = t1; // closed later; accum already recorded+reset
+  local.last_rebuild_active_start = t0;
+  local.rebuild_active_accum = utime_t(); // already reset by close_rebuild_span()
+
+  pg_history_t peer;
+  peer.rebuild_span_reported = t0; // peer's stale, pre-close view
+  peer.last_rebuild_active_start = t0;
+  peer.rebuild_active_accum = utime_t(5, 0); // peer's stale leftover
+
+  ASSERT_FALSE(local.merge(peer));
+  ASSERT_EQ(utime_t(), local.rebuild_active_accum);
+}
+
+TEST(pg_history_t, merge_rebuild_span_reported_is_plain_max)
+{
+  // Unlike the onset, rebuild_span_reported is a genuine monotonic marker --
+  // a plain max-merge, same as every other progress field in this struct.
+  utime_t t0(100, 0), t1(150, 0);
+  pg_history_t local;
+  local.rebuild_span_reported = t0;
+
+  pg_history_t peer;
+  peer.rebuild_span_reported = t1;
+
+  ASSERT_TRUE(local.merge(peer));
+  ASSERT_EQ(t1, local.rebuild_span_reported);
+
+  // Merging an older value back in is a no-op.
+  pg_history_t older_peer;
+  older_peer.rebuild_span_reported = t0;
+  ASSERT_FALSE(local.merge(older_peer));
+  ASSERT_EQ(t1, local.rebuild_span_reported);
+}
+
+// A genuinely never-touched peer (e.g. a brand-new replica whose own
+// pg_history_t is still all-default) must not disturb an already-settled,
+// not-open last_rebuild_active_start/rebuild_span_reported pair.
+TEST(pg_history_t, merge_never_touched_peer_does_not_open_false_rebuild_span)
+{
+  utime_t creation(50, 0), later_report(100, 0);
+  pg_history_t local;
+  local.rebuild_span_reported = later_report;
+  local.last_rebuild_active_start = creation; // pinned at creation, not open
+
+  pg_history_t never_touched_peer;  // all fields default-constructed
+
+  ASSERT_FALSE(local.merge(never_touched_peer));
+  EXPECT_EQ(creation, local.last_rebuild_active_start)
+      << "merging a blank peer must not move last_rebuild_active_start past "
+         "rebuild_span_reported and create a false open span";
+  EXPECT_EQ(later_report, local.rebuild_span_reported);
+}
+
+static ceph::ref_t<MOSDOpReply> reply_roundtrip(
+  const ceph::ref_t<MOSDOpReply>& in,
+  uint64_t features)
+{
+  in->encode_payload(features);
+  auto out = ceph::make_message<MOSDOpReply>();
+  out->set_header(in->get_header());
+  ceph::buffer::list payload = in->get_payload();
+  out->set_payload(payload);
+  out->set_data(in->get_data());
+  out->decode_payload();
+  return out;
+}
+
+TEST(MOSDOpReply, core_hint_roundtrip)
+{
+  const osd_core_hint_t hint{3, 6810};
+
+  auto reply = ceph::make_message<MOSDOpReply>();
+  reply->set_core_hint(hint);
+  auto decoded = reply_roundtrip(reply, CEPH_FEATURES_ALL);
+  EXPECT_EQ(decoded->get_header().version, 9);
+  ASSERT_TRUE(decoded->get_core_hint().has_value());
+  EXPECT_EQ(*decoded->get_core_hint(), hint);
+  EXPECT_EQ(fmt::format("{}", *decoded->get_core_hint()), "core 3 port 6810");
+}
+
+// the core is a uint16_t, as the port is: no more cores than ports
+TEST(MOSDOpReply, core_hint_encoding)
+{
+  const osd_core_hint_t hint{65535, 6810};
+  ceph::buffer::list bl;
+  encode(hint, bl);
+  // the ENCODE_START header (6 bytes), then the core and the port
+  EXPECT_EQ(bl.length(), 6u + 2u + 2u);
+  osd_core_hint_t decoded;
+  auto p = bl.cbegin();
+  decode(decoded, p);
+  EXPECT_EQ(decoded, hint);
+}
+
+// the hint is optional: a v9 reply may name none
+TEST(MOSDOpReply, no_core_hint)
+{
+  auto reply = ceph::make_message<MOSDOpReply>();
+  auto decoded = reply_roundtrip(reply, CEPH_FEATURES_ALL);
+  EXPECT_EQ(decoded->get_header().version, 9);
+  EXPECT_FALSE(decoded->get_core_hint().has_value());
+}
+
+// no feature gates it: any peer gets v9, and older ones ignore the hint
+TEST(MOSDOpReply, core_hint_regardless_of_features)
+{
+  auto reply = ceph::make_message<MOSDOpReply>();
+  reply->set_core_hint(osd_core_hint_t{3, 6810});
+  auto decoded = reply_roundtrip(
+    reply, CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_VAMPIRE);
+  EXPECT_EQ(decoded->get_header().version, 9);
+  ASSERT_TRUE(decoded->get_core_hint().has_value());
+  EXPECT_EQ(*decoded->get_core_hint(), (osd_core_hint_t{3, 6810}));
+}
+
+// a peer without NEW_OSDOPREPLY_ENCODING gets a v6 reply: the trailing hint
+// is there, but it is not part of v6, and is not decoded
+TEST(MOSDOpReply, v6_reply_ignores_the_hint)
+{
+  auto reply = ceph::make_message<MOSDOpReply>();
+  reply->set_tid(42);
+  reply->set_result(-2);
+  reply->set_reply_versions(eversion_t(5, 7), 7);
+  reply->set_core_hint(osd_core_hint_t{3, 6810});
+  auto decoded = reply_roundtrip(
+    reply, CEPH_FEATURES_ALL & ~CEPH_FEATURE_NEW_OSDOPREPLY_ENCODING);
+  EXPECT_EQ(decoded->get_header().version, 6);
+  EXPECT_EQ(decoded->get_tid(), 42u);
+  EXPECT_EQ(decoded->get_result(), -2);
+  EXPECT_EQ(decoded->get_replay_version(), eversion_t(5, 7));
+  EXPECT_EQ(decoded->get_user_version(), 7u);
+  EXPECT_FALSE(decoded->get_core_hint().has_value());
+}
+
+// a v8 decoder reads a v9 reply: all of it but the trailing hint
+TEST(MOSDOpReply, v9_read_as_v8)
+{
+  auto reply = ceph::make_message<MOSDOpReply>();
+  reply->set_tid(42);
+  reply->set_result(-2);
+  reply->set_reply_versions(eversion_t(5, 7), 7);
+  reply->set_core_hint(osd_core_hint_t{3, 6810});
+  reply->encode_payload(CEPH_FEATURES_ALL);
+  ASSERT_EQ(reply->get_header().version, 9);
+
+  auto out = ceph::make_message<MOSDOpReply>();
+  auto header = reply->get_header();
+  header.version = 8;  // as a decoder knowing up to v8 takes it
+  out->set_header(header);
+  ceph::buffer::list payload = reply->get_payload();
+  out->set_payload(payload);
+  out->decode_payload();
+  EXPECT_EQ(out->get_tid(), 42u);
+  EXPECT_EQ(out->get_result(), -2);
+  EXPECT_EQ(out->get_replay_version(), eversion_t(5, 7));
+  EXPECT_EQ(out->get_user_version(), 7u);
+  EXPECT_FALSE(out->get_core_hint().has_value());
 }
 
 /*

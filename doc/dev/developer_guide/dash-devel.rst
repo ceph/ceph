@@ -50,11 +50,10 @@ optional Ceph internal services are started automatically when it is used to
 start a Ceph cluster. vstart is the basis for the three most commonly used
 development environments in Ceph Dashboard.
 
-You can read more about vstart in `Deploying a development cluster`_.
-Additional information for developers can also be found in the `Developer
-Guide`_.
+You can read more about vstart in :ref:`Deploying a development cluster
+<dev_deploying_a_development_cluster>`. Additional information for developers
+can also be found in the `Developer Guide`_.
 
-.. _Deploying a development cluster: https://docs.ceph.com/docs/master/dev/dev_cluster_deployment/
 .. _Developer Guide: https://docs.ceph.com/docs/master/dev/quick_guide/
 
 Host-based vs Docker-based Development Environments
@@ -162,8 +161,6 @@ dashboard and its URLs::
 
   dashboard urls: https://192.168.178.84:41259, https://192.168.178.84:43259, https://192.168.178.84:45259
     w/ user/pass: admin / admin
-  restful urls: https://192.168.178.84:42259, https://192.168.178.84:44259, https://192.168.178.84:46259
-    w/ user/pass: admin / 598da51f-8cd1-4161-a970-b2944d5ad200
 
 During development (especially in backend development), you also want to
 check on occasions if the dashboard manager module is still running. To do so
@@ -176,8 +173,7 @@ should look similar to the following output:
 
   $ ./bin/ceph mgr services
   {
-      "dashboard": "https://home:41931/",
-      "restful": "https://home:42931/"
+      "dashboard": "https://home:41931/"
   }
 
 By default, this environment uses a randomly chosen port for Ceph Dashboard
@@ -215,8 +211,8 @@ The build process is based on `Node.js <https://nodejs.org/>`_ and requires the
 Prerequisites
 ~~~~~~~~~~~~~
 
- * Node 14.15.0 or higher
- * NPM 6.14.9 or higher
+ * Node 24.19.0 or higher
+ * NPM 10.5.2 or higher
 
 nodeenv:
   During Ceph's build we create a virtualenv with ``node`` and ``npm``
@@ -268,8 +264,8 @@ Build the Project
 ~~~~~~~~~~~~~~~~~
 
 Run ``npm run build`` to build the project. The build artifacts will be
-stored in the ``dist/`` directory. Use the ``--prod`` flag for a
-production build (``npm run build -- --prod``). Navigate to ``https://localhost:8443``.
+stored in the ``dist/browser/`` directory. Use the ``--configuration=production`` flag for a
+production build (``npm run build -- --configuration=production``). Navigate to ``https://localhost:8443``.
 
 Build the Code Documentation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -358,10 +354,10 @@ Running Unit Tests
 ~~~~~~~~~~~~~~~~~~
 
 Run ``npm run test`` to execute the unit tests via `Jest
-<https://facebook.github.io/jest/>`_.
+<https://jestjs.io/>`_.
 
 If you get errors on all tests, it could be because `Jest
-<https://facebook.github.io/jest/>`__ or something else was updated.
+<https://jestjs.io/>`__ or something else was updated.
 There are a few ways how you can try to resolve this:
 
 - Remove all modules with ``rm -rf dist node_modules`` and run ``npm install``
@@ -487,7 +483,7 @@ Instead you should use one of the following commands:
   You need to have a running frontend server.
 
 Calling Cypress directly has the advantage that you can use any of the available
-`flags <https://docs.cypress.io/guides/guides/command-line.html#cypress-run>`__
+`flags <https://docs.cypress.io/app/references/command-line#cypress-run>`__
 to customize your test run and you don't need to start a frontend server each time.
 
 Using one of the ``open`` commands, will open a cypress application where you
@@ -653,56 +649,6 @@ not. ``it()`` should describe what the individual test is doing and what it
 expects to happen.
 
 
-Visual Regression Testing
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-For visual regression testing, we use `Applitools Eyes <https://applitools.com/products-eyes/>`_
-an AI powered automated  visual regression testing tool.
-Applitools integrates with our existing Cypress E2E tests.
-The tests currently are located at: ``ceph/src/pybind/mgr/dashboard/frontend/cypress/integration/visualTests`` and
-follow the naming convention: ``<component-name>.vrt-spec.ts``.
-
-Running Visual Regression Tests Locally
-.......................................
-
-To run the tests locally, you'll need an Applitools API key, if you don't have one, you can sign up
-for a free account. After obtaining the API key, export it as an environment variable: ``APPLITOOLS_API_KEY``.
-
-Now you can run the tests like normal cypress E2E tests, using either ``npx cypress open`` or in headless mode by running ``npx cypress run``.
-
-Capturing Screenshots
-.....................
-
-Baseline screenshots are the screenshots against which checkpoint screenshots
-(or the screenshots from your feature branch) will be tested.
-
-To capture baseline screenshots, you can run the tests against the master branch,
-and then switch to your feature branch and run the tests again to capture checkpoint screenshots.
-
-Now to see your screenshots, login to applitools.com and on the landing page you'll be greeted with
-applitools eyes test runner, where you can see all your screenshots. And if there's any visual regression or difference (diff) between your baseline and checkpoint screenshots, they'll be highlighted with a mask over the diff.
-
-Writing More Visual Regression Tests
-....................................
-
-Please refer to `Applitools's official cypress sdk documentation <https://www.npmjs.com/package/@applitools/eyes-cypress#usage>`_ to write more tests.
-
-Visual Regression Tests In Jenkins
-..................................
-
-Currently, all visual regression tests are being run under `ceph dashboard tests <https://jenkins.ceph.com/job/ceph-dashboard-pull-requests>`_ GitHub check in the Jenkins job.
-
-Accepting or Rejecting Differences
-..................................
-
-Currently, only the ceph dashboard team has read and write access to the applitools test runner. If any differences are reported by the tests, and you want to accept them and update the baseline screenshots, or if the differences are due to a genuine regression you can fail them. To perform the above actions, please follow `this <https://applitools.com/docs/topics/test-manager/pages/page-test-results/tm-accepting-and-rejecting-steps.html>`_ guide.
-
-Debugging Regressions
-.....................
-
-If you're running the tests locally and regressions are reported, you can take advantage of `Applitools's Root Cause Analysis feature <https://applitools.com/docs/topics/test-manager/viewers/root-cause-analysis.html>`_ to find the cause of the regression.
-
-
 Differences between Frontend Unit Tests and End-to-End (E2E) Tests / FAQ
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -859,7 +805,7 @@ the Ceph internals, some Ceph-specific names might remain visible.
 
 Regarding the wording for action labels and other textual elements (form titles,
 buttons, etc.), the chosen approach is to follow `these guidelines
-<https://www.patternfly.org/styles/terminology-and-wording/#terminology-and-wording-for-action-labels>`_.
+<https://www.patternfly.org/content-design/grammar/terminology#glossary>`_.
 As a rule of thumb, 'Create' and 'Delete' are the proper wording for most forms,
 instead of 'Add' and 'Remove', unless some already created item is either added
 or removed to/from a set of items (e.g.: 'Add permission' to a user vs. 'Create
@@ -1007,12 +953,10 @@ component in the footer for closing the modal.
 Icons
 .....
 
-We use `Fork Awesome <https://forkaweso.me/Fork-Awesome/>`_ classes for icons.
+We use  `src/app/shared/components/icon/icon.component.ts` component for icons.
 We have a list of used icons in `src/app/shared/enum/icons.enum.ts`, these
-should be referenced in the HTML, so its easier to change them later. When
-icons are next to text, they should be center-aligned horizontally. If icons
-are stacked, they should also be center-aligned vertically. Use small icons
-with buttons. For notifications use large icons.
+should be referenced in the HTML, so its easier to change them later. We follow 
+carbon guidelines and `Carbon Icons <https://angular.carbondesignsystem.com/?path=/story/components-icon--all-icon>`_ for aligning icons.
 
 Navigation
 ..........
@@ -1079,7 +1023,7 @@ To facilitate the translation process of the dashboard we are using a web tool
 called `transifex <https://www.transifex.com/>`_.
 
 If you wish to help translating to any language just go to our `transifex
-project page <https://www.transifex.com/ceph/ceph-dashboard/>`_, join the
+project page <https://app.transifex.com/ceph/ceph-dashboard/>`_, join the
 project and you can start translating immediately.
 
 All translations will then be reviewed and later pushed upstream.
@@ -1087,56 +1031,56 @@ All translations will then be reviewed and later pushed upstream.
 Updating translated messages
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Any time there are new messages translated and reviewed in a specific language
-we should update the translation file upstream.
+1. Download the `transifex CLI tool <https://github.com/transifex/cli>`_
 
-To do that, check the settings in the i18n config file
-``src/pybind/mgr/dashboard/frontend/i18n.config.json``:: and make sure that the
-organization is *ceph*, the project is *ceph-dashboard* and the resource is
-the one you want to pull from and push to e.g. *Master:master*. To find a list
-of available resources visit `<https://www.transifex.com/ceph/ceph-dashboard/content/>`_.
+2. Create an `API token <https://app.transifex.com/user/settings/api/>`_.
 
-After you checked the config go to the directory ``src/pybind/mgr/dashboard/frontend`` and run::
+3. Pushing translation:
 
-  $ npm run i18n
+  $ tx push -s
 
-This command will extract all marked messages from the HTML templates and
-TypeScript files. Once the source file has been created it will push it to
-transifex and pull the latest translations. It will also fill all the
-untranslated strings with the source string.
-The tool will ask you for an api token, unless you added it by running:
+  This will push the source file in transifex.
 
-  $ npm run i18n:token
+4. Pulling translation:
 
-To create a transifex api token visit `<https://www.transifex.com/user/settings/api/>`_.
+  $ tx pull -r ceph-dashboard.<resource_slug> -f
 
-After the command ran successfully, build the UI and check if everything is
-working as expected. You also might want to run the frontend tests.
+  e.g `tx pull -r ceph-dashboard.main`
+
+  This will pull all translations of the resource. 
 
 Add a new release resource to transifex
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 In order to organize the translations, we create a
-`transifex resource <https://www.transifex.com/ceph/ceph-dashboard/content/>`_
+`transifex resource <https://app.transifex.com/ceph/ceph-dashboard/content/>`_
 for every Ceph release. This means, once a new version has been released, the
-``src/pybind/mgr/dashboard/frontend/i18n.config.json`` needs to be updated on
+``src/pybind/mgr/dashboard/frontend/.tx/config`` needs to be updated on
 the release branch.
 
 Please replace::
-
-"resource": "Master:master"
+`resource_name          = Main`
 
 by::
+`resource_name          = <Release-name>`
 
-"resource": "<Release-name>:<release-name>"
+E.g. the resource definition for the Tentacle release::
+`resource_name          = Tentacle`
 
-E.g. the resource definition for the pacific release::
+And replace::
+`[o:ceph:p:ceph-dashboard:r:main]`
 
-"resource": "Pacific:pacific"
+by::
+`[o:ceph:p:ceph-dashboard:r:<release-name>]`
+
+E.g. the resource definition for the Tentacle release::
+`[o:ceph:p:ceph-dashboard:r:tentacle]`
+
+Once done push the translations::
+  $ tx push -s
 
 Note:
-  The first part of the resource definition (before the colon) needs to be
-  written with a capital letter.
+  Only the <Release-name> is capitalized.
 
 Suggestions
 ~~~~~~~~~~~
@@ -1220,7 +1164,7 @@ A few things you should check before introducing a new code change include:
 
 1) Add `ARIA labels and descriptions <https://www.w3.org/TR/wai-aria/>`_ to actionable HTML elements.
 2) Don't forget to tag ARIA labels/descriptions or any user-readable text for translation (i18n-title, i18n-aria-label...).
-3) Add `ARIA roles <https://www.w3.org/TR/wai-aria/#usage_intro>`_ to tag HTML elements that behave different from their intended behaviour (<a> tags behaving as <buttons>) or that provide extended behaviours (roles).
+3) Add `ARIA roles <https://www.w3.org/TR/wai-aria/#introroles>`_ to tag HTML elements that behave different from their intended behavior (<a> tags behaving as <buttons>) or that provide extended behaviors (roles).
 4) Avoid poor `color contrast choices <https://www.w3.org/TR/WCAG21/#contrast-minimum>`_ (foreground-background) when styling a component. Here are some :ref:`tools <color-contrast-checkers>` you can use.
 5) When testing menus or dropdowns, be sure to scan them with an :ref:`accessibility checker <accessibility-checkers>` in both opened and closed states. Sometimes issues are hidden when menus are closed.
 
@@ -1260,7 +1204,7 @@ Our e2e testing suite, which is based on Cypress, supports the addition of acces
 and `cypress-axe <https://github.com/component-driven/cypress-axe>`_. A custom Cypress command, `cy.checkAccessibility`, can also be used directly. 
 This is a great way to prevent accessibility regressions on high impact components.
 
-Tests can be found under the `a11y folder <./src/pybind/mgr/dashboard/frontend/cypress/integration/a11y>`_ in the dashboard. Here is an example:
+Tests can be found under the `a11y folder <https://github.com/ceph/ceph/tree/main/src/pybind/mgr/dashboard/frontend/cypress/e2e/a11y>`_ in the dashboard. Here is an example:
 
 .. code:: TypeScript
 
@@ -1269,7 +1213,6 @@ Tests can be found under the `a11y folder <./src/pybind/mgr/dashboard/frontend/c
   
     beforeEach(() => {
       cy.login();
-      Cypress.Cookies.preserveOnce('token');
       shared.navigateTo();
     });
   
@@ -1288,7 +1231,7 @@ Tests can be found under the `a11y folder <./src/pybind/mgr/dashboard/frontend/c
 Additional guidelines
 ~~~~~~~~~~~~~~~~~~~~~
 
-If you're unsure about which UI pattern to follow in order to implement an accessibility fix, `patternfly <https://www.patternfly.org/v4/accessibility/accessibility-fundamentals>`_ guidelines can be used.
+If you're unsure about which UI pattern to follow in order to implement an accessibility fix, `patternfly <https://www.patternfly.org/accessibility/overview/>`_ guidelines can be used.
 
 Backend Development
 -------------------
@@ -1467,12 +1410,12 @@ following code:
       return {'msg': "Hello"}
 
 The ``hello`` endpoint of the ``Ping`` controller can be reached by the
-following URL: https://mgr_hostname:8443/ping/hello using HTTP GET requests.
+following URL: ``https://mgr_hostname:8443/ping/hello`` using HTTP GET requests.
 As you can see the controller URL path ``/ping`` is concatenated to the
 method name ``hello`` to generate the endpoint's URL.
 
 In the case of the ``ApiPing`` controller, the ``hello`` endpoint can be
-reached by the following URL: https://mgr_hostname:8443/api/ping/hello using a
+reached by the following URL: ``https://mgr_hostname:8443/api/ping/hello`` using a
 HTTP GET request.
 The API controller URL path ``/ping`` is prefixed by the ``/api`` path and then
 concatenated to the method name ``hello`` to generate the endpoint's URL.
@@ -1482,7 +1425,7 @@ decorator by passing an additional decorator parameter called ``base_url``::
   @ApiController('/ping') <=> @Controller('/ping', base_url="/api")
 
 ``UiApiPing`` works in a similar way than the ``ApiPing``, but the URL will be
-prefixed by ``/ui-api``: https://mgr_hostname:8443/ui-api/ping/hello. ``UiApiPing`` is
+prefixed by ``/ui-api``: ``https://mgr_hostname:8443/ui-api/ping/hello``. ``UiApiPing`` is
 also a ``@Controller`` extension::
 
   @UiApiController('/ping') <=> @Controller('/ping', base_url="/ui-api")
@@ -1583,7 +1526,7 @@ Consider the following example:
 In this example we explicitly declare a path parameter ``{node}`` in the
 controller URL path, and a path parameter ``{date}`` in the ``latency``
 method. The endpoint for the ``latency`` method is then accessible through
-the URL: https://mgr_hostname:8443/ping/{node}/stats/{date}/latency .
+the URL: ``https://mgr_hostname:8443/ping/{node}/stats/{date}/latency``.
 
 For a full set of examples on how to use the ``@Endpoint``
 decorator please check the unit test file: ``tests/test_controllers.py``.
@@ -2425,8 +2368,10 @@ also manually invoked: ``tox -e openapi-check``.
 If that checker failed, it means that the current Pull Request is modifying the
 Ceph API and therefore:
 
-#. The versioned OpenAPI specification should be updated explicitly: ``tox -e openapi-fix``.
-#. The team @ceph/api will be requested for reviews (this is automated via GitHub CODEOWNERS), in order to asses the impact of changes.
+#. The versioned OpenAPI specification should be updated explicitly: ``tox -e
+   openapi-fix``.
+#. The team @ceph/api will be requested for reviews (this is automated via
+   GitHub CODEOWNERS), in order to assess the impact of changes.
 
 Additionally, Sphinx documentation can be generated from the OpenAPI
 specification with ``tox -e openapi-doc``.
@@ -2639,7 +2584,9 @@ The available Interfaces are:
   of ``Options()``. The options returned here are added to the
   ``MODULE_OPTIONS``.
 - ``HasCommands``: requires overriding ``register_commands()`` hook by defining
-  the commands the plug-in can handle and decorating them with ``@CLICommand``.
+  the commands the plug-in can handle and decorating them with the dashboard's
+  command registry ``@DBCLICommand``, defined in
+  ``src/pybind/mgr/dashboard/cli.py``.
   The commands can be optionally returned, so that they can be invoked
   externally (which makes unit testing easier).
 - ``HasControllers``: requires overriding ``get_controllers()`` hook by defining
@@ -2663,7 +2610,8 @@ A sample plugin implementation would look like this:
   from . import PLUGIN_MANAGER as PM
   from . import interfaces as I
 
-  from mgr_module import CLICommand, Option
+  from ..cli import DBCLICommand
+  from mgr_module import Option
   import cherrypy
 
   @PM.add_plugin
@@ -2679,7 +2627,7 @@ A sample plugin implementation would look like this:
 
     @PM.add_hook
     def register_commands(self):
-      @CLICommand("dashboard mute")
+      @DBCLICommand("dashboard mute")
       def _(mgr):
         self.mute = True
         self.mgr.set_module_option('mute', True)

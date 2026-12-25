@@ -1,6 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 //
-// vim: ts=8 sw=2 smarttab
+// vim: ts=8 sw=2 sts=2 expandtab
 /*
  * Ceph - scalable distributed file system
   *
@@ -31,6 +31,7 @@
 #include <boost/intrusive/slist.hpp>
 
 #include <spdk/nvme.h>
+#include <spdk/version.h>
 
 #include "include/intarith.h"
 #include "include/stringify.h"
@@ -592,18 +593,30 @@ int NVMEManager::try_get(const spdk_nvme_transport_id& trid, SharedDriverData **
         struct spdk_pci_addr addr;
         int r;
 
+        opts.opts_size = sizeof(opts);
+        spdk_env_opts_init(&opts);
+
         bool local_pci_device = false;
-        int rc = spdk_pci_addr_parse(&addr, trid.traddr);
-        if (!rc) {
-          local_pci_device = true;
-          opts.pci_whitelist = &addr;
-          opts.num_pci_addr = 1;
+        if (trid.trtype == SPDK_NVME_TRANSPORT_PCIE) {
+          int rc = spdk_pci_addr_parse(&addr, trid.traddr);
+          if (!rc) {
+            local_pci_device = true;
+#if SPDK_VERSION >= SPDK_VERSION_NUM(21, 1, 0)
+            opts.pci_allowed = &addr;
+#else
+            opts.pci_whitelist = &addr;
+#endif
+            opts.num_pci_addr = 1;
+          }
         }
 
-	spdk_env_opts_init(&opts);
         opts.name = "nvme-device-manager";
         opts.core_mask = coremask_arg.c_str();
+#if SPDK_VERSION >= SPDK_VERSION_NUM(21, 1, 0)
+        opts.main_core = m_core_arg;
+#else
         opts.master_core = m_core_arg;
+#endif
         opts.mem_size = mem_size_arg;
         spdk_env_init(&opts);
         spdk_unaffinitize_thread();

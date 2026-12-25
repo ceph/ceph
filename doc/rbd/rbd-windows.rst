@@ -10,9 +10,13 @@ unmap images exactly like it would on Linux. Make sure to check the
 
 Please check the `installation guide`_ to get started.
 
+.. note:: 
+
+   Please see the `OS recommendations`_ regarding client package support.
+
 Windows service
 ===============
-On Windows, ``rbd-wnbd`` daemons are managed by a centralized service. This allows
+On MS Windows, ``rbd-wnbd`` daemons are managed by a centralized service. This allows
 decoupling the daemons from the Windows session from which they originate. At
 the same time, the service is responsible of recreating persistent mappings,
 usually when the host boots.
@@ -68,7 +72,7 @@ notable differences:
   This can be used for retrieving the disk path.
 * the ``service`` command was added, allowing ``rbd-wnbd`` to run as a Windows service.
   All mappings are by default persistent, being recreated when the service
-  stops, unless explicitly unmapped. The service disconnects the mappings
+  starts, unless explicitly unmapped. The service disconnects the mappings
   when being stopped.
 * the ``list`` command also includes a ``status`` column.
 
@@ -87,7 +91,7 @@ The following sample imports an RBD image and boots a Hyper-V VM using it::
     # Feel free to use any other image. This one is convenient to use for
     # testing purposes because it's very small (~15MB) and the login prompt
     # prints the pre-configured password.
-    wget http://download.cirros-cloud.net/0.5.1/cirros-0.5.1-x86_64-disk.img `
+    wget https://download.cirros-cloud.net/0.5.1/cirros-0.5.1-x86_64-disk.img `
          -OutFile cirros-0.5.1-x86_64-disk.img
 
     # We'll need to make sure that the imported images are raw (so no qcow2 or vhdx).
@@ -96,8 +100,8 @@ The following sample imports an RBD image and boots a Hyper-V VM using it::
     qemu-img convert -O raw cirros-0.5.1-x86_64-disk.img cirros-0.5.1-x86_64-disk.raw
 
     rbd import cirros-0.5.1-x86_64-disk.raw
-    # Let's give it a hefty 100MB size.
-    rbd resize cirros-0.5.1-x86_64-disk.raw --size=100MB
+    # Let's give it a hefty 200MB size.
+    rbd resize cirros-0.5.1-x86_64-disk.raw --size=200MB
 
     rbd device map cirros-0.5.1-x86_64-disk.raw
 
@@ -194,7 +198,7 @@ Hyper-V disk addressing
 There are a few possible ways of avoiding this Hyper-V limitation:
 
 * use an NTFS/ReFS partition to store VHDX image files instead of directly
-  attaching the RBD image. This may slightly impact the IO performance.
+  attaching the RBD image. This may slightly impact the I/O performance.
 * use the Hyper-V ``AutomaticStartAction`` setting to prevent the VMs from
   booting with the incorrect disks and have a script that updates VM disks
   attachments before powering them back on. The ``ElementName`` field of the
@@ -233,3 +237,4 @@ Please consult the `Windows troubleshooting`_ page.
 .. _san command: https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/san
 .. _StorageSetting command: https://learn.microsoft.com/en-us/powershell/module/storage/set-storagesetting?view=windowsserver2022-ps
 .. _SAN policy reference: https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-partitionmanager-sanpolicy
+.. _OS recommendations: ../../start/os-recommendations

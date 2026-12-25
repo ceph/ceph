@@ -11,7 +11,7 @@ from ._version import APIVersion
 
 NO_DESCRIPTION_AVAILABLE = "*No description available*"
 
-logger = logging.getLogger('controllers.docs')
+logger = logging.getLogger(__name__)
 
 
 @Router('/docs', secure=False)
@@ -209,34 +209,33 @@ class Docs(BaseController):
 
         if method.lower() == 'get':
             resp['200'] = {'description': "OK",
-                           'content': {version.to_mime_type():
-                                       {'type': 'object'}}}
+                           'content': {version.to_mime_type(): {'schema': {'type': 'object'}},
+                                       'application/json': {'schema': {'type': 'object'}}}}
         if method.lower() == 'post':
             resp['201'] = {'description': "Resource created.",
-                           'content': {version.to_mime_type():
-                                       {'type': 'object'}}}
-        if method.lower() == 'put':
+                           'content': {version.to_mime_type(): {'schema': {'type': 'object'}},
+                                       'application/json': {'schema': {'type': 'object'}}}}
+        if method.lower() in ['put', 'patch']:
             resp['200'] = {'description': "Resource updated.",
-                           'content': {version.to_mime_type():
-                                       {'type': 'object'}}}
+                           'content': {version.to_mime_type(): {'schema': {'type': 'object'}},
+                                       'application/json': {'schema': {'type': 'object'}}}}
         if method.lower() == 'delete':
             resp['204'] = {'description': "Resource deleted.",
-                           'content': {version.to_mime_type():
-                                       {'type': 'object'}}}
+                           'content': {version.to_mime_type(): {'schema': {'type': 'object'}},
+                                       'application/json': {'schema': {'type': 'object'}}}}
         if method.lower() in ['post', 'put', 'delete']:
             resp['202'] = {'description': "Operation is still executing."
                                           " Please check the task queue.",
-                           'content': {version.to_mime_type():
-                                       {'type': 'object'}}}
+                           'content': {version.to_mime_type(): {'schema': {'type': 'object'}},
+                                       'application/json': {'schema': {'type': 'object'}}}}
 
         if resp_object:
             for status_code, response_body in resp_object.items():
                 if status_code in resp:
+                    schema = {'schema': cls._gen_schema_for_content(response_body)}
                     resp[status_code].update(
-                        {'content':
-                         {version.to_mime_type():
-                          {'schema': cls._gen_schema_for_content(response_body)}
-                          }})
+                        {'content': {version.to_mime_type(): schema,
+                                     'application/json': schema}})
 
         return resp
 
@@ -255,6 +254,9 @@ class Docs(BaseController):
                     'type': _type
                 },
             }
+            if isinstance(param.get('type'), list):  # e.g. [str]
+                res['schema'] = {'type': str(SchemaType.ARRAY),
+                                 'items': {'type': cls._type_to_str(param['type'][0])}}
             if param.get('description'):
                 res['description'] = param['description']
             if param['required']:
@@ -315,7 +317,7 @@ class Docs(BaseController):
     @classmethod
     def gen_paths(cls, all_endpoints):
         # pylint: disable=R0912
-        method_order = ['get', 'post', 'put', 'delete']
+        method_order = ['get', 'post', 'put', 'patch', 'delete']
         paths = {}
         for path, endpoints in sorted(list(ENDPOINT_MAP.items()),
                                       key=lambda p: p[0]):
@@ -344,7 +346,7 @@ class Docs(BaseController):
                 if summary:
                     methods[method.lower()]['summary'] = summary
 
-                if method.lower() in ['post', 'put']:
+                if method.lower() in ['post', 'put', 'patch']:
                     cls.set_request_body_param(endpoint.body_params, method, methods, p_info)
                     cls.set_request_body_param(endpoint.query_params, method, methods, p_info)
 

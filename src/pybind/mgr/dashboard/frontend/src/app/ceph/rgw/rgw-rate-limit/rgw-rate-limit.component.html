@@ -1,0 +1,116 @@
+@if (type) {
+  <fieldset>
+    <legend class="cd-header">
+      <ng-container i18n>Rate Limit</ng-container>
+      @if (type === 'user') {
+        <cd-help-text i18n>
+          The User Rate Limit controls the max read/write/list/delete operations and data per minute
+          for each user. List operations also count against the read operations limit, and delete
+          operations also count against the write operations limit. S3 multi-object delete is not
+          rate limited.
+        </cd-help-text>
+      }
+      @if (type === 'bucket') {
+        <cd-help-text i18n>
+          The Bucket Rate Limit controls the max read/write/list/delete operations and data per
+          minute for each bucket. List operations also count against the read operations limit, and
+          delete operations also count against the write operations limit. S3 multi-object delete is
+          not rate limited.
+        </cd-help-text>
+      }
+    </legend>
+    <form
+      name="form"
+      #frm="ngForm"
+      [formGroup]="form"
+      novalidate
+    >
+      @if (!!globalRateLimit && globalRateLimit.enabled) {
+        <div class="row">
+          <div class="col-3"></div>
+          <div class="col-9">
+            <cd-alert-panel
+              type="info"
+              id="global-ratelimit-info"
+            >
+              <div>
+                <span
+                  class="bold"
+                  i18n
+                  >Global Rate Limit</span
+                >
+                @for (field of globalBannerFields; track field.apiKey) {
+                  <br />
+                  {{ field.bannerLabel }} :
+                  @if (field.kind === 'bytes') {
+                    {{ globalRateLimit[field.apiKey] | dimlessBinaryPerMinute }}
+                  } @else {
+                    {{ globalRateLimit[field.apiKey] ?? 0 }}
+                  }
+                }
+              </div>
+            </cd-alert-panel>
+          </div>
+        </div>
+      }
+      <div class="form-item">
+        <cds-checkbox
+          id="rate_limit_enabled"
+          formControlName="rate_limit_enabled"
+        >
+          <ng-container i18n>Enabled</ng-container>
+          <cd-help-text i18n>Toggle to enable or disable the rate limit settings.</cd-help-text>
+        </cds-checkbox>
+      </div>
+      @if (form.controls.rate_limit_enabled.value) {
+        @for (field of rateLimitFields; track field.control) {
+          <div class="form-item">
+            <cds-checkbox
+              [id]="field.unlimitedControl"
+              [formControlName]="field.unlimitedControl"
+            >
+              <ng-container>{{ field.unlimitedLabel }}</ng-container>
+              @if (field.tooltip) {
+                <cd-helper [html]="field.tooltip"></cd-helper>
+              }
+              <cd-help-text>{{ field.unlimitedHelp }}</cd-help-text>
+            </cds-checkbox>
+          </div>
+          @if (!form.getValue(field.unlimitedControl)) {
+            <div class="form-item">
+              @if (field.kind === 'ops') {
+                <cds-number
+                  [id]="field.control"
+                  [formControlName]="field.control"
+                  [label]="field.label"
+                  [cdRequiredField]="field.label"
+                  [helperText]="field.helpText"
+                  [invalid]="form.get(field.control).invalid && form.get(field.control).dirty"
+                  [invalidText]="errorText(field)"
+                >
+                </cds-number>
+              } @else {
+                <cds-text-label
+                  [labelInputID]="field.control"
+                  [cdRequiredField]="field.label"
+                  [helperText]="field.helpText"
+                  [invalid]="form.get(field.control).invalid && form.get(field.control).dirty"
+                  [invalidText]="errorText(field)"
+                >
+                  <input
+                    cdsText
+                    [id]="field.control"
+                    [formControlName]="field.control"
+                    defaultUnit="b"
+                    [invalid]="form.get(field.control).invalid && form.get(field.control).dirty"
+                    cdDimlessBinaryPerMinute
+                  />
+                </cds-text-label>
+              }
+            </div>
+          }
+        }
+      }
+    </form>
+  </fieldset>
+}

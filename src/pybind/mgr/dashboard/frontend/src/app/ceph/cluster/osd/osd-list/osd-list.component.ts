@@ -1,17 +1,31 @@
-import { Component, OnInit, TemplateRef, ViewChild } from '@angular/core';
-import { FormControl } from '@angular/forms';
+import {
+  Component,
+  DestroyRef,
+  inject,
+  Input,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  Output,
+  EventEmitter,
+  signal
+} from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { UntypedFormControl } from '@angular/forms';
 import { Router } from '@angular/router';
 
 import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 import _ from 'lodash';
 import { forkJoin as observableForkJoin, Observable } from 'rxjs';
-import { take } from 'rxjs/operators';
+import { filter, take } from 'rxjs/operators';
 
 import { OrchestratorService } from '~/app/shared/api/orchestrator.service';
 import { OsdService } from '~/app/shared/api/osd.service';
+import { Summary } from '~/app/shared/models/summary.model';
+import { SummaryService } from '~/app/shared/services/summary.service';
 import { ListWithDetails } from '~/app/shared/classes/list-with-details.class';
 import { ConfirmationModalComponent } from '~/app/shared/components/confirmation-modal/confirmation-modal.component';
-import { CriticalConfirmationModalComponent } from '~/app/shared/components/critical-confirmation-modal/critical-confirmation-modal.component';
+import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete-confirmation-modal/delete-confirmation-modal.component';
 import { FormModalComponent } from '~/app/shared/components/form-modal/form-modal.component';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
 import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
@@ -31,13 +45,16 @@ import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { ModalService } from '~/app/shared/services/modal.service';
 import { NotificationService } from '~/app/shared/services/notification.service';
 import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
-import { URLBuilderService } from '~/app/shared/services/url-builder.service';
 import { OsdFlagsIndivModalComponent } from '../osd-flags-indiv-modal/osd-flags-indiv-modal.component';
 import { OsdFlagsModalComponent } from '../osd-flags-modal/osd-flags-modal.component';
 import { OsdPgScrubModalComponent } from '../osd-pg-scrub-modal/osd-pg-scrub-modal.component';
 import { OsdRecvSpeedModalComponent } from '../osd-recv-speed-modal/osd-recv-speed-modal.component';
 import { OsdReweightModalComponent } from '../osd-reweight-modal/osd-reweight-modal.component';
 import { OsdScrubModalComponent } from '../osd-scrub-modal/osd-scrub-modal.component';
+import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
+import { CdTableFetchDataContext } from '~/app/shared/models/cd-table-fetch-data-context';
+import { Osd } from '~/app/shared/models/osd.model';
+import { DeletionImpact } from '~/app/shared/enum/delete-confirmation-modal-impact.enum';
 
 const BASE_URL = 'osd';
 
@@ -45,9 +62,15 @@ const BASE_URL = 'osd';
   selector: 'cd-osd-list',
   templateUrl: './osd-list.component.html',
   styleUrls: ['./osd-list.component.scss'],
-  providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }]
+  standalone: false
 })
 export class OsdListComponent extends ListWithDetails implements OnInit {
+  readonly wipeOsdDisks = signal(false);
+
+  @Input() showTabs = true;
+  @Input() inlineCreate = false;
+  @Output() createAction = new EventEmitter<void>();
+
   @ViewChild('osdUsageTpl', { static: true })
   osdUsageTpl: TemplateRef<any>;
   @ViewChild('markOsdConfirmationTpl', { static: true })
@@ -70,9 +93,13 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
   clusterWideActions: CdTableAction[];
   icons = Icons;
   osdSettings = new OsdSettings();
+  count = 0;
 
   selection = new CdTableSelection();
   osds: any[] = [];
+  private deletingOsdIds: number[] = [];
+  private readonly summaryService = inject(SummaryService);
+  private readonly destroyRef = inject(DestroyRef);
   disabledFlags: string[] = [
     'sortbitwise',
     'purged_snapdirs',
@@ -104,12 +131,12 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
     private osdService: OsdService,
     private dimlessBinaryPipe: DimlessBinaryPipe,
     private modalService: ModalService,
-    private urlBuilder: URLBuilderService,
     private router: Router,
     private taskWrapper: TaskWrapperService,
     public actionLabels: ActionLabelsI18n,
     public notificationService: NotificationService,
-    private orchService: OrchestratorService
+    private orchService: OrchestratorService,
+    private cdsModalService: ModalCdsService
   ) {
     super();
     this.permissions = this.authStorageService.getPermissions();
@@ -118,7 +145,13 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
         name: this.actionLabels.CREATE,
         permission: 'create',
         icon: Icons.add,
-        click: () => this.router.navigate([this.urlBuilder.getCreate()]),
+        click: () => {
+          if (this.inlineCreate) {
+            this.createAction.emit();
+          } else {
+            this.router.navigate([BASE_URL, { outlets: { modal: [URLVerbs.CREATE] } }]);
+          }
+        },
         disable: (selection: CdTableSelection) => this.getDisable('create', selection),
         canBePrimary: (selection: CdTableSelection) => !selection.hasSelection
       },
@@ -126,21 +159,22 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
         name: this.actionLabels.EDIT,
         permission: 'update',
         icon: Icons.edit,
-        click: () => this.editAction()
+        click: () => this.editAction(),
+        disable: () => !this.isSelectionActionable || !this.selection.hasSingleSelection
       },
       {
         name: this.actionLabels.FLAGS,
         permission: 'update',
         icon: Icons.flag,
         click: () => this.configureFlagsIndivAction(),
-        disable: () => !this.hasOsdSelected
+        disable: () => !this.isSelectionActionable
       },
       {
         name: this.actionLabels.SCRUB,
         permission: 'update',
         icon: Icons.analyse,
         click: () => this.scrubAction(false),
-        disable: () => !this.hasOsdSelected,
+        disable: () => !this.isSelectionActionable,
         canBePrimary: (selection: CdTableSelection) => selection.hasSelection
       },
       {
@@ -148,34 +182,34 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
         permission: 'update',
         icon: Icons.deepCheck,
         click: () => this.scrubAction(true),
-        disable: () => !this.hasOsdSelected
+        disable: () => !this.isSelectionActionable
       },
       {
         name: this.actionLabels.REWEIGHT,
         permission: 'update',
         click: () => this.reweight(),
-        disable: () => !this.hasOsdSelected || !this.selection.hasSingleSelection,
+        disable: () => !this.isSelectionActionable || !this.selection.hasSingleSelection,
         icon: Icons.reweight
       },
       {
         name: this.actionLabels.MARK_OUT,
         permission: 'update',
         click: () => this.showConfirmationModal($localize`out`, this.osdService.markOut),
-        disable: () => this.isNotSelectedOrInState('out'),
+        disable: () => !this.isSelectionActionable || this.isNotSelectedOrInState('out'),
         icon: Icons.left
       },
       {
         name: this.actionLabels.MARK_IN,
         permission: 'update',
         click: () => this.showConfirmationModal($localize`in`, this.osdService.markIn),
-        disable: () => this.isNotSelectedOrInState('in'),
+        disable: () => !this.isSelectionActionable || this.isNotSelectedOrInState('in'),
         icon: Icons.right
       },
       {
         name: this.actionLabels.MARK_DOWN,
         permission: 'update',
         click: () => this.showConfirmationModal($localize`down`, this.osdService.markDown),
-        disable: () => this.isNotSelectedOrInState('down'),
+        disable: () => !this.isSelectionActionable || this.isNotSelectedOrInState('down'),
         icon: Icons.down
       },
       {
@@ -192,7 +226,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
             'is_safe_to_destroy',
             this.osdService.markLost
           ),
-        disable: () => this.isNotSelectedOrInState('up'),
+        disable: () => !this.isSelectionActionable || this.isNotSelectedOrInState('up'),
         icon: Icons.flatten
       },
       {
@@ -212,7 +246,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
               return this.osdService.purge(id);
             }
           ),
-        disable: () => this.isNotSelectedOrInState('up'),
+        disable: () => !this.isSelectionActionable || this.isNotSelectedOrInState('up'),
         icon: Icons.erase
       },
       {
@@ -232,8 +266,8 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
               return this.osdService.destroy(id);
             }
           ),
-        disable: () => this.isNotSelectedOrInState('up'),
-        icon: Icons.destroyCircle
+        disable: () => !this.isSelectionActionable || this.isNotSelectedOrInState('up'),
+        icon: Icons.clearFilters
       },
       {
         name: this.actionLabels.DELETE,
@@ -246,13 +280,21 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
   }
 
   ngOnInit() {
+    this.summaryService.summaryData$
+      .pipe(filter(Boolean), takeUntilDestroyed(this.destroyRef))
+      .subscribe((summary: Summary) => {
+        this.deletingOsdIds = (summary.executing_tasks || [])
+          .filter((task) => task.name === 'osd/delete')
+          .map((task) => Number(task.metadata['svc_id']));
+        this.osds = this.osds.map((osd) => this.setExecutingState(osd));
+      });
     this.clusterWideActions = [
       {
         name: $localize`Flags`,
         icon: Icons.flag,
         click: () => this.configureFlagsAction(),
-        permission: 'read',
-        visible: () => this.permissions.osd.read
+        permission: 'update',
+        visible: () => this.permissions.osd.update
       },
       {
         name: $localize`Recovery Priority`,
@@ -284,14 +326,14 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
         prop: 'collectedStates',
         name: $localize`Status`,
         flexGrow: 1,
-        cellTransformation: CellTemplate.badge,
+        cellTransformation: CellTemplate.tag,
         customTemplateConfig: {
           map: {
-            in: { class: 'badge-success' },
-            up: { class: 'badge-success' },
-            down: { class: 'badge-danger' },
-            out: { class: 'badge-danger' },
-            destroyed: { class: 'badge-danger' }
+            in: { class: 'tag-success' },
+            up: { class: 'tag-success' },
+            down: { class: 'tag-danger' },
+            out: { class: 'tag-danger' },
+            destroyed: { class: 'tag-danger' }
           }
         }
       },
@@ -299,11 +341,11 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
         prop: 'tree.device_class',
         name: $localize`Device class`,
         flexGrow: 1.2,
-        cellTransformation: CellTemplate.badge,
+        cellTransformation: CellTemplate.tag,
         customTemplateConfig: {
           map: {
-            hdd: { class: 'badge-hdd' },
-            ssd: { class: 'badge-ssd' }
+            hdd: { class: 'tag-hdd' },
+            ssd: { class: 'tag-ssd' }
           }
         }
       },
@@ -364,7 +406,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
         // Disable delete action if any selected OSDs are under deleting or unmanaged.
         const deletingOSDs = _.some(this.getSelectedOsds(), (osd) => {
           const status = _.get(osd, 'operational_status');
-          return status === 'deleting' || status === 'unmanaged';
+          return status === 'deleting' || status === 'unmanaged' || osd.cdExecuting === 'deleting';
         });
         if (deletingOSDs) {
           return true;
@@ -399,6 +441,22 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
     return this.getSelectedOsdIds().length > 0;
   }
 
+  get isSelectionActionable(): boolean {
+    return (
+      this.hasOsdSelected && !this.getSelectedOsds().some((osd) => osd.cdExecuting === 'deleting')
+    );
+  }
+
+  private setExecutingState(osd: any): any {
+    const deployState = _.get(osd, 'operational_status', 'unmanaged');
+    if (deployState !== 'unmanaged' && deployState !== 'working') {
+      osd.cdExecuting = deployState;
+    } else if (this.deletingOsdIds.includes(osd.id)) {
+      osd.cdExecuting = 'deleting';
+    }
+    return osd;
+  }
+
   updateSelection(selection: CdTableSelection) {
     this.selection = selection;
   }
@@ -424,10 +482,13 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
     }
   }
 
-  getOsdList() {
-    const observables = [this.osdService.getList(), this.osdService.getFlags()];
-    observableForkJoin(observables).subscribe((resp: [any[], string[]]) => {
-      this.osds = resp[0].map((osd) => {
+  getOsdList(context?: CdTableFetchDataContext) {
+    if (!context) context = new CdTableFetchDataContext();
+    const pagination_obs = this.osdService.getList(context.toParams());
+    const observables = [pagination_obs.observable, this.osdService.getFlags()];
+    observableForkJoin(observables).subscribe((resp: any) => {
+      this.osds = resp[0].map((osd: Osd) => {
+        this.count = pagination_obs.count;
         osd.collectedStates = OsdListComponent.collectStates(osd);
         osd.stats_history.out_bytes = osd.stats_history.op_out_bytes.map((i: string) => i[1]);
         osd.stats_history.in_bytes = osd.stats_history.op_in_bytes.map((i: string) => i[1]);
@@ -435,11 +496,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
         osd.cdIsBinary = true;
         osd.cdIndivFlags = osd.state.filter((f: string) => this.indivFlagNames.includes(f));
         osd.cdClusterFlags = resp[1].filter((f: string) => !this.disabledFlags.includes(f));
-        const deploy_state = _.get(osd, 'operational_status', 'unmanaged');
-        if (deploy_state !== 'unmanaged' && deploy_state !== 'working') {
-          osd.cdExecuting = deploy_state;
-        }
-        return osd;
+        return this.setExecutingState(osd);
       });
     });
   }
@@ -447,7 +504,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
   editAction() {
     const selectedOsd = _.filter(this.osds, ['id', this.selection.first().id]).pop();
 
-    this.modalService.show(FormModalComponent, {
+    this.cdsModalService.show(FormModalComponent, {
       titleText: $localize`Edit OSD: ${selectedOsd.id}`,
       fields: [
         {
@@ -458,7 +515,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
           required: true
         }
       ],
-      submitButtonText: $localize`Edit OSD`,
+      submitButtonText: this.actionLabels.SAVE_CHANGES,
       onSubmit: (values: any) => {
         this.osdService.update(selectedOsd.id, values.deviceClass).subscribe(() => {
           this.notificationService.show(
@@ -485,19 +542,19 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
   }
 
   configureFlagsAction() {
-    this.bsModalRef = this.modalService.show(OsdFlagsModalComponent);
+    this.bsModalRef = this.cdsModalService.show(OsdFlagsModalComponent);
   }
 
   configureFlagsIndivAction() {
     const initialState = {
       selected: this.getSelectedOsds()
     };
-    this.bsModalRef = this.modalService.show(OsdFlagsIndivModalComponent, initialState);
+    this.bsModalRef = this.cdsModalService.show(OsdFlagsIndivModalComponent, initialState);
   }
 
   showConfirmationModal(markAction: string, onSubmit: (id: number) => Observable<any>) {
     const osdIds = this.getSelectedOsdIds();
-    this.bsModalRef = this.modalService.show(ConfirmationModalComponent, {
+    this.bsModalRef = this.cdsModalService.show(ConfirmationModalComponent, {
       titleText: $localize`Mark OSD ${markAction}`,
       buttonText: $localize`Mark ${markAction}`,
       bodyTpl: this.markOsdConfirmationTpl,
@@ -508,7 +565,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
       onSubmit: () => {
         observableForkJoin(
           this.getSelectedOsdIds().map((osd: any) => onSubmit.call(this.osdService, osd))
-        ).subscribe(() => this.bsModalRef.close());
+        ).subscribe(() => this.cdsModalService.dismissAll());
       }
     });
   }
@@ -523,8 +580,10 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
 
   delete() {
     const deleteFormGroup = new CdFormGroup({
-      preserve: new FormControl(false)
+      preserve: new UntypedFormControl(false),
+      zap: new UntypedFormControl(false)
     });
+    deleteFormGroup.get('zap').valueChanges.subscribe((zap: boolean) => this.wipeOsdDisks.set(zap));
 
     this.showCriticalConfirmationModal(
       $localize`delete`,
@@ -540,7 +599,12 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
           task: new FinishedTask('osd/' + URLVerbs.DELETE, {
             svc_id: id
           }),
-          call: this.osdService.delete(id, deleteFormGroup.value.preserve, true)
+          call: this.osdService.delete(
+            id,
+            deleteFormGroup.value.preserve,
+            true,
+            deleteFormGroup.value.zap
+          )
         });
       },
       true,
@@ -572,8 +636,13 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
     childFormGroup?: CdFormGroup,
     childFormGroupTemplate?: TemplateRef<any>
   ): void {
+    this.wipeOsdDisks.set(false);
     check(this.getSelectedOsdIds()).subscribe((result) => {
-      const modalRef = this.modalService.show(CriticalConfirmationModalComponent, {
+      const osdIds = this.getSelectedOsdIds();
+      this.cdsModalService.show(DeleteConfirmationModalComponent, {
+        impact: DeletionImpact.high,
+        hideDefaultWarning: true,
+        itemNames: osdIds,
         actionDescription: actionDescription,
         itemDescription: itemDescription,
         bodyTemplate: this.criticalConfirmationTpl,
@@ -584,7 +653,7 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
           missingStats: result.missing_stats,
           storedPgs: result.stored_pgs,
           actionDescription: templateItemDescription,
-          osdIds: this.getSelectedOsdIds()
+          osdIds
         },
         childFormGroup: childFormGroup,
         childFormGroupTemplate: childFormGroupTemplate,
@@ -596,17 +665,20 @@ export class OsdListComponent extends ListWithDetails implements OnInit {
             observable.subscribe({
               error: () => {
                 this.getOsdList();
-                modalRef.close();
+                this.cdsModalService.dismissAll();
               },
-              complete: () => modalRef.close()
+              complete: () => {
+                this.getOsdList();
+                this.cdsModalService.dismissAll();
+              }
             });
           } else {
             observable.subscribe(
               () => {
                 this.getOsdList();
-                modalRef.close();
+                this.cdsModalService.dismissAll();
               },
-              () => modalRef.close()
+              () => this.cdsModalService.dismissAll()
             );
           }
         }

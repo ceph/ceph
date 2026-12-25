@@ -1,10 +1,15 @@
 import json
+import re
 import logging
-from typing import TYPE_CHECKING, Iterator, Optional, Dict, Any
+from typing import TYPE_CHECKING, Iterator, Optional, Dict, Any, List, cast
 
-from ceph.deployment.service_spec import PlacementSpec, ServiceSpec, HostPlacementSpec
+from ceph.deployment.service_spec import PlacementSpec, ServiceSpec, HostPlacementSpec, RGWSpec, CertificateSource, NFSServiceSpec, TracingSpec
 from cephadm.schedule import HostAssignment
+from cephadm.utils import SpecialHostLabels
+from cephadm.services.nfs import NFSService
+from cephadm.services.service_registry import service_registry
 import rados
+from mgr_util import get_cert_issuer_info
 
 from mgr_module import NFS_POOL_NAME
 from orchestrator import OrchestratorError, DaemonDescription
@@ -12,7 +17,7 @@ from orchestrator import OrchestratorError, DaemonDescription
 if TYPE_CHECKING:
     from .module import CephadmOrchestrator
 
-LAST_MIGRATION = 5
+LAST_MIGRATION = 12
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +40,9 @@ class Migrations:
 
         v = mgr.get_store('nfs_migration_queue')
         self.nfs_migration_queue = json.loads(v) if v else []
+
+        r = mgr.get_store('rgw_migration_queue')
+        self.rgw_migration_queue = json.loads(r) if r else []
 
         # for some migrations, we don't need to do anything except for
         # incrementing migration_current.
@@ -77,24 +85,64 @@ class Migrations:
 
     def migrate(self, startup: bool = False) -> None:
         if self.mgr.migration_current == 0:
+            logger.info('Running migration 0 -> 1')
             if self.migrate_0_1():
                 self.set(1)
 
         if self.mgr.migration_current == 1:
+            logger.info('Running migration 1 -> 2')
             if self.migrate_1_2():
                 self.set(2)
 
         if self.mgr.migration_current == 2 and not startup:
+            logger.info('Running migration 2 -> 3')
             if self.migrate_2_3():
                 self.set(3)
 
         if self.mgr.migration_current == 3:
+            logger.info('Running migration 3 -> 4')
             if self.migrate_3_4():
                 self.set(4)
 
         if self.mgr.migration_current == 4:
+            logger.info('Running migration 4 -> 5')
             if self.migrate_4_5():
                 self.set(5)
+
+        if self.mgr.migration_current == 5:
+            logger.info('Running migration 5 -> 6')
+            if self.migrate_5_6():
+                self.set(6)
+
+        if self.mgr.migration_current == 6:
+            logger.info('Running migration 6 -> 7')
+            if self.migrate_6_7():
+                self.set(7)
+
+        if self.mgr.migration_current == 7:
+            logger.info('Running migration 7 -> 8')
+            if self.migrate_7_8():
+                self.set(8)
+
+        if self.mgr.migration_current == 8 and not startup:
+            logger.info('Running migration 8 -> 9')
+            if self.migrate_8_9():
+                self.set(9)
+
+        if self.mgr.migration_current == 9:
+            logger.info('Running migration 9 -> 10')
+            if self.migrate_9_10():
+                self.set(10)
+
+        if self.mgr.migration_current == 10 and not startup:
+            logger.info('Running migration 10 -> 11')
+            if self.migrate_10_11():
+                self.set(11)
+
+        if self.mgr.migration_current == 11 and not startup:
+            logger.info('Running migration 11 -> 12')
+            if self.migrate_11_12():
+                self.set(12)
 
     def migrate_0_1(self) -> bool:
         """
@@ -300,7 +348,7 @@ class Migrations:
         if 'client.admin' not in self.mgr.keys.keys:
             self.mgr._client_keyring_set(
                 entity='client.admin',
-                placement='label:_admin',
+                placement=f'label:{SpecialHostLabels.ADMIN}',
             )
         return True
 
@@ -335,6 +383,429 @@ class Migrations:
 
             self.mgr.log.info('Done migrating registry login info')
         return True
+
+    def migrate_rgw_spec(self, spec: Dict[Any, Any]) -> Optional[RGWSpec]:
+        """ Migrate an old rgw spec to the new format."""
+        new_spec = spec.copy()
+        field_content: List[str] = re.split(' +', new_spec['spec']['rgw_frontend_type'])
+        valid_spec = False
+        if 'beast' in field_content:
+            new_spec['spec']['rgw_frontend_type'] = 'beast'
+            field_content.remove('beast')
+            valid_spec = True
+        elif 'civetweb' in field_content:
+            new_spec['spec']['rgw_frontend_type'] = 'civetweb'
+            field_content.remove('civetweb')
+            valid_spec = True
+        else:
+            # Error: Should not happen as that would be an invalid RGW spec. In that case
+            # we keep the spec as it, mark it as unmanaged to avoid the daemons being deleted
+            # and raise a health warning so the user can fix the issue manually later.
+            self.mgr.log.error("Cannot migrate RGW spec, bad rgw_frontend_type value: {spec['spec']['rgw_frontend_type']}.")
+
+        if valid_spec:
+            new_spec['spec']['rgw_frontend_extra_args'] = []
+            new_spec['spec']['rgw_frontend_extra_args'].extend(field_content)
+
+        return RGWSpec.from_json(new_spec)
+
+    def rgw_spec_needs_migration(self, spec: Dict[Any, Any]) -> bool:
+        if 'spec' not in spec:
+            # if users allowed cephadm to set up most of the
+            # attributes, it's possible there is no "spec" section
+            # inside the spec. In that case, no migration is needed
+            return False
+        return 'rgw_frontend_type' in spec['spec'] \
+            and spec['spec']['rgw_frontend_type'] is not None \
+            and spec['spec']['rgw_frontend_type'].strip() not in ['beast', 'civetweb']
+
+    def migrate_5_6(self) -> bool:
+        """
+        Migration 5 -> 6
+
+        Old RGW spec used to allow 'bad' values on the rgw_frontend_type field. For example
+        the following value used to be valid:
+
+          rgw_frontend_type: "beast endpoint=10.16.96.54:8043 tcp_nodelay=1"
+
+        As of 17.2.6 release, these kind of entries are not valid anymore and a more strict check
+        has been added to validate this field.
+
+        This migration logic detects this 'bad' values and tries to transform them to the new
+        valid format where rgw_frontend_type field can only be either 'beast' or 'civetweb'.
+        Any extra arguments detected on rgw_frontend_type field will be parsed and passed in the
+        new spec field rgw_frontend_extra_args.
+        """
+        logger.info(f'Starting rgw migration (queue length is {len(self.rgw_migration_queue)})')
+        for s in self.rgw_migration_queue:
+            spec = s['spec']
+            if self.rgw_spec_needs_migration(spec):
+                rgw_spec = self.migrate_rgw_spec(spec)
+                if rgw_spec is not None:
+                    logger.info(f"Migrating {spec} to new RGW with extra args format {rgw_spec}")
+                    self.mgr.spec_store.save(rgw_spec)
+            else:
+                logger.info(f"No Migration is needed for rgw spec: {spec}")
+
+        self.rgw_migration_queue = []
+        return True
+
+    def migrate_6_7(self) -> bool:
+        # start by placing certs/keys from rgw, iscsi, and ingress specs into cert store
+        for spec in self.mgr.spec_store.all_specs.values():
+            if spec.service_type in ['rgw', 'ingress', 'iscsi']:
+                logger.info(f'Migrating certs/keys for {spec.service_name()} spec to cert store')
+                self.mgr.spec_store._save_certs_and_keys(spec)
+
+        # Grafana certs are stored based on the host they are placed on
+        grafana_cephadm_signed_certs = True
+        for grafana_daemon in self.mgr.cache.get_daemons_by_type('grafana'):
+            logger.info(f'Checking for cert/key for {grafana_daemon.name()}')
+            hostname = grafana_daemon.hostname
+            assert hostname is not None  # for mypy
+            grafana_cert_path = f'{hostname}/grafana_crt'
+            grafana_key_path = f'{hostname}/grafana_key'
+            grafana_cert = self.mgr.get_store(grafana_cert_path)
+            grafana_key = self.mgr.get_store(grafana_key_path)
+            if grafana_cert:
+                org, _ = get_cert_issuer_info(grafana_cert)
+                if org != 'Ceph':
+                    logger.info(f'Migrating {grafana_daemon.name()}/{hostname} cert/key to cert store (as custom-certs)')
+                    grafana_cephadm_signed_certs = False
+                    self.mgr.cert_mgr.save_cert('grafana_ssl_cert', grafana_cert, host=hostname, user_made=True, editable=True)
+                    self.mgr.cert_mgr.save_key('grafana_ssl_key', grafana_key, host=hostname, user_made=True, editable=True)
+
+        if not grafana_cephadm_signed_certs:
+            # Update the spec to specify the right certificate source
+            grafana_spec = self.mgr.spec_store['grafana'].spec
+            grafana_spec.certificate_source = CertificateSource.REFERENCE.value
+            self.mgr.spec_store.save(grafana_spec)
+
+        # NOTE: prometheus, alertmanager, and node-exporter certs were not stored
+        # and appeared to just be generated at daemon deploy time if secure_monitoring_stack
+        # was set to true. Therefore we have nothing to migrate for those daemons
+        return True
+
+    def migrate_7_8(self) -> bool:
+        """
+        Replace Promtail with Alloy.
+
+        - If mgr daemons are still being upgraded, return True WITHOUT bumping migration_current.
+        - Mark Promtail service unmanaged so cephadm won't redeploy it.
+        - Remove Promtail daemons to free ports.
+        - Deploy Alloy with Promtail's placement.
+        - Once Alloy is confirmed deployed, remove Promtail service spec.
+        """
+        try:
+            target_digests = getattr(self.mgr.upgrade.upgrade_state, "target_digests", [])
+            active_mgr_digests = self.mgr.get_active_mgr_digests()
+
+            if target_digests:
+                if not any(d in target_digests for d in active_mgr_digests):
+                    logger.info(
+                        "Promtail -> Alloy migration: mgr daemons still upgrading. "
+                        "Marking as complete without bumping migration_current."
+                    )
+                    return False
+
+            promtail_spec = self.mgr.spec_store.active_specs.get("promtail")
+            if not promtail_spec:
+                logger.info("Promtail -> Alloy migration: no Promtail \
+                    service found, nothing to do.")
+                return True
+
+            if not promtail_spec.unmanaged:
+                logger.info("Promtail -> Alloy migration: marking promtail unmanaged")
+                self.mgr.spec_store.set_unmanaged("promtail", True)
+
+            daemons = self.mgr.cache.get_daemons()
+            promtail_daemons = [d for d in daemons if d.daemon_type == "promtail"]
+            if promtail_daemons:
+                promtail_names = [d.name() for d in promtail_daemons]
+                logger.info(f"Promtail -> Alloy migration: removing daemons {promtail_names}")
+                self.mgr.remove_daemons(promtail_names)
+
+            daemons = self.mgr.cache.get_daemons()
+            if any(d.daemon_type == "promtail" for d in daemons):
+                logger.info(
+                    "Promtail -> Alloy migration: promtail daemons still present, "
+                    "skipping Alloy deployment until next run."
+                )
+                return False
+
+            alloy_spec = ServiceSpec(
+                service_type="alloy",
+                service_id="alloy",
+                placement=promtail_spec.placement
+            )
+
+            logger.info("Promtail -> Alloy migration: deploying Alloy service")
+            self.mgr.apply_alloy(alloy_spec)
+
+            logger.info("Promtail -> Alloy migration: removing promtail service spec")
+            self.mgr.remove_service("promtail")
+
+            logger.info("Promtail -> Alloy migration completed successfully.")
+            return True
+
+        except Exception as e:
+            logger.error(f"Promtail -> Alloy migration failed: {e}")
+            return False
+
+    def migrate_8_9(self) -> bool:
+        # For NFS, check if nfs cluster is using old types of node ids (service_name.0)
+        # if yes, then store those daemons in mon store, to continue using old node ids for those daemons
+        nfs_services = []
+        service_specs = self.mgr.spec_store.get_specs_by_type('nfs')
+        nfs_service = cast(NFSService, service_registry.get_service('nfs'))
+        try:
+            for service_name, spec in service_specs.items():
+                # get grace tool dump
+                out = nfs_service.run_grace_tool(cast(NFSServiceSpec, spec), 'dump')
+                if service_name in out:
+                    nfs_services.append(service_name)
+                    logger.info(f'NFS service {nfs_service} needs to maintain old node ids after upgrade')
+        except Exception as e:
+            logger.exception(f'Got error while executing grace tool: {e}')
+            self.mgr.set_health_warning('CEPHADM_MIGRATION_FAILURE',
+                                        f'Cephadm migration failed: {e}',
+                                        1, [str(e)])
+            return False
+        if nfs_services:
+            self.mgr.set_store('nfs_services_with_old_nodeid', ','.join(nfs_services))
+        self.mgr.remove_health_warning('CEPHADM_MIGRATION_FAILURE')
+        return True
+
+    def migrate_9_10(self) -> bool:
+        """
+        Migration 9 -> 10
+        Normalize persisted service spec placement host patterns to lowercase.
+        Specs stored by older versions may contain uppercase host_pattern values
+        (e.g. 'MYHOST-[0-2]'). This patches the stored JSON directly rather
+        than going through spec_store.save(), which would set _needs_configuration
+        and emit a spurious 'service was created' event for every affected spec.
+        The in-memory spec is already correct (HostPattern.__init__ lowercases
+        fnmatch patterns on load).
+        """
+        from cephadm.inventory import SPEC_STORE_PREFIX
+        for spec in self.mgr.spec_store.all_specs.values():
+            if not spec.placement.host_pattern or not spec.placement.host_pattern.pattern:
+                continue
+            name = spec.service_name()
+            store_key = SPEC_STORE_PREFIX + name
+            raw = self.mgr.get_store(store_key)
+            if not raw:
+                continue
+            stored_data = json.loads(raw)
+            hp = stored_data.get('spec', {}).get('placement', {}).get('host_pattern')
+            if isinstance(hp, str):
+                stored_pattern = hp
+            elif isinstance(hp, dict):
+                if hp.get('pattern_type') == 'regex':
+                    continue
+                stored_pattern = hp.get('pattern', '')
+            else:
+                continue
+            normalized = stored_pattern.lower()
+            if stored_pattern == normalized:
+                continue
+            if isinstance(hp, str):
+                stored_data['spec']['placement']['host_pattern'] = normalized
+            else:
+                stored_data['spec']['placement']['host_pattern']['pattern'] = normalized
+            logger.info(
+                f'Normalizing host_pattern for {name} '
+                f'to lowercase: \'{stored_pattern}\' -> \'{normalized}\''
+            )
+            # Update only the persisted JSON; the in-memory ServiceSpec is
+            # already normalized by HostPattern.__init__ during spec_store.load().
+            # Using set_store() directly avoids triggering _needs_configuration
+            # and a spurious 'service was created' event via SpecStore.save().
+            self.mgr.set_store(store_key, json.dumps(stored_data, sort_keys=True))
+        return True
+
+    def migrate_10_11(self) -> bool:
+        # For NFS, only services still using old per-daemon userid (nfs.<daemon_id>)
+        # are recorded so they keep that userid after upgrade. Specs that already
+        # use the shared service_name userid are skipped.
+        def nfs_service_uses_old_userid(service_name: str, auth_out: str) -> bool:
+            # Match the exact per-daemon auth entity for each known NFS daemon.
+            # auth ls prints entities as [client.nfs.<daemon_id>].
+            for dd in self.mgr.cache.get_daemons_by_service(service_name):
+                if dd.daemon_id is None:
+                    continue
+                old_entity = f'client.nfs.{dd.daemon_id}'
+                if re.search(rf'\[{re.escape(old_entity)}\]', auth_out):
+                    return True
+            return False
+
+        nfs_services = []
+        service_specs = self.mgr.spec_store.get_specs_by_type('nfs')
+        if not service_specs:
+            return True
+        try:
+            ret, out, err = self.mgr.mon_command({
+                'prefix': 'auth ls',
+            })
+            if ret:
+                raise OrchestratorError(f'auth ls failed: {err}')
+            auth_out = out or ''
+            for service_name, spec in service_specs.items():
+                if nfs_service_uses_old_userid(service_name, auth_out):
+                    nfs_services.append(service_name)
+                    logger.info(
+                        f'NFS service {service_name} needs to maintain old userid after upgrade'
+                    )
+        except Exception as e:
+            logger.exception(f'Got error while detecting NFS old userid: {e}')
+            self.mgr.set_health_warning('CEPHADM_MIGRATION_FAILURE',
+                                        f'Cephadm migration failed: {e}',
+                                        1, [str(e)])
+            return False
+        if nfs_services:
+            self.mgr.set_store('nfs_services_with_old_userid', ','.join(nfs_services))
+        self.mgr.remove_health_warning('CEPHADM_MIGRATION_FAILURE')
+        return True
+
+    def migrate_11_12(self) -> bool:
+        """
+        Migration 11 -> 12
+
+        Jaeger tracing was refactored in update from jeager v1 to v2: the three separate
+        daemon types (jaeger-agent, jaeger-collector, jaeger-query) were
+        collapsed into a single 'jaeger' daemon type / service type.
+
+        Detection uses raw KV store scans rather than active_specs /
+        cache.get_daemons() because both of those filter out the old daemon
+        types by the time this migration runs:
+
+          * active_specs: ServiceSpec.from_json() throws for unknown
+            service_type values, so the SpecStore.load() exception handler
+            silently drops the entries and logs "unable to load spec for …".
+
+          * cache.get_daemons(): _process_ls_output() skips daemon types that
+            are not in KNOWN_DAEMON_TYPES (jaeger-agent/collector/query were
+            removed from that list as part of the same refactor), so the host
+            cache never contains entries for them after a host refresh.
+
+        Reading the raw KV JSON directly avoids both filters.
+        """
+        from cephadm.inventory import HOST_CACHE_PREFIX, SPEC_STORE_PREFIX
+        from cephadm.serve import CephadmServe
+        from cephadm.ssh import RemoteExecutable, RemoteCommand
+
+        old_daemon_types = {'jaeger-agent', 'jaeger-collector', 'jaeger-query'}
+
+        # Scan raw spec KV store — ServiceSpec.from_json() throws for unknown
+        # service_type values so active_specs never contains these entries.
+        old_raw_specs: Dict[str, Any] = {}
+        for k, v in self.mgr.get_store_prefix(SPEC_STORE_PREFIX).items():
+            service_name = k[len(SPEC_STORE_PREFIX):]
+            try:
+                j = json.loads(v)
+                if j.get('spec', {}).get('service_type', '') in old_daemon_types:
+                    old_raw_specs[service_name] = j
+            except Exception:
+                pass
+
+        if not old_raw_specs:
+            # Nothing to migrate
+            return True
+
+        logger.info('Running migration 11 -> 12 (jaeger v1 -> v2)')
+        logger.info(f'migrate_11_12: v1 specs in KV store: {sorted(old_raw_specs)}')
+
+        # Carry the old settings (es_nodes, networks, config, unmanaged,
+        # placement) over to the unified spec.  jaeger-tracing created all three
+        # v1 specs with the same settings, so prefer the collector but accept any.
+        old_spec: Dict[str, Any] = next((old_raw_specs[t]['spec']
+                                         for t in ('jaeger-collector', 'jaeger-query', 'jaeger-agent')
+                                         if t in old_raw_specs), {})
+        # 'without_query' no longer exists; drop it so the old spec still loads.
+        old_spec = {**old_spec, 'spec': {k: v for k, v in old_spec.get('spec', {}).items()
+                                         if k != 'without_query'}}
+        try:
+            new_spec = TracingSpec.from_json({**old_spec, 'service_type': 'jaeger', 'service_name': 'jaeger'})
+            # _apply validates the spec (e.g. an Elasticsearch backend is
+            # available, either via es_nodes or an elasticsearch service).
+            self.mgr._apply(new_spec)
+        except Exception as e:
+            self.mgr.set_health_warning('CEPHADM_MIGRATION_FAILURE',
+                                        f'Cephadm migration failed: unable to apply migrated jaeger spec: {e}',
+                                        1, [str(e)])
+            return False
+
+        # Stop old daemons on each host via systemctl.  cephadm rm-daemon
+        # cannot be used because the new cephadm binary rejects the old
+        # daemon-type prefixes (jaeger-agent, jaeger-collector, jaeger-query).
+        serve = CephadmServe(self.mgr)
+        systemctl = RemoteExecutable('systemctl')
+        candidate_hosts: List[str] = sorted(set(self.mgr.inventory.keys()))
+        failed_hosts: List[str] = []
+        for host in candidate_hosts:
+            try:
+                with self.mgr.async_timeout_handler(host, 'cephadm ls'):
+                    ls: List[Dict[str, Any]] = self.mgr.wait_async(
+                        serve._run_cephadm_json(host, 'mon', 'ls', [], no_fsid=True)
+                    )
+            except Exception as e:
+                logger.warning(f'migrate_11_12: cephadm ls failed on {host}: {e}')
+                # A host that could not be refreshed (e.g. offline) keeps its
+                # v1 daemons in the host cache; those cannot be stopped, so the
+                # migration must be retried.  Any other host is skipped.
+                cached = json.loads(self.mgr.get_store(HOST_CACHE_PREFIX + host) or '{}')
+                if any(n.split('.')[0] in old_daemon_types for n in cached.get('daemons', {})):
+                    failed_hosts.append(host)
+                continue
+
+            for d in ls:
+                name = d.get('name', '')
+                if name.split('.')[0] not in old_daemon_types:
+                    continue
+                if d.get('fsid') != self.mgr._cluster_fsid:
+                    continue
+                unit = d.get('systemd_unit') or f"ceph-{self.mgr._cluster_fsid}@{name}.service"
+                logger.info(f'migrate_11_12: stopping {unit} on {host}')
+                for action in ('stop', 'disable'):
+                    cmd = RemoteCommand(systemctl, [action, unit])
+                    try:
+                        _, err, code = self.mgr.ssh.execute_command(host, cmd)
+                        if code:
+                            logger.info(f'migrate_11_12: systemctl {action} {unit} on {host} failed ({code}): {err}')
+                            failed_hosts.append(host)
+                    except Exception as e:
+                        logger.info(f'migrate_11_12: systemctl {action} {unit} on {host} raised: {e}')
+                        failed_hosts.append(host)
+
+        if failed_hosts:
+            failed = sorted(set(failed_hosts))
+            msg = (f'Cephadm migration 11->12 (jaeger v1->v2): '
+                   f'Failed to stop jaeger daemons on {failed}. ')
+            logger.warning(f'migrate_11_12: {msg}')
+            self.mgr.set_health_warning('CEPHADM_MIGRATION_FAILURE', msg, 1, failed)
+            return False
+
+        # Delete old service specs from the raw KV store.
+        for service_name in old_raw_specs:
+            self.mgr.set_store(SPEC_STORE_PREFIX + service_name, None)
+        self.mgr.spec_store.load()
+
+        # clear a failure reported by an earlier attempt of this migration
+        self.mgr.remove_health_warning('CEPHADM_MIGRATION_FAILURE')
+        return True
+
+
+def queue_migrate_rgw_spec(mgr: "CephadmOrchestrator", spec_dict: Dict[Any, Any]) -> None:
+    """
+    As aprt of 17.2.6 a stricter RGW spec validation has been added so the field
+    rgw_frontend_type cannot be used to pass rgw-frontends parameters.
+    """
+    service_id = spec_dict['spec']['service_id']
+    queued = mgr.get_store('rgw_migration_queue') or '[]'
+    ls = json.loads(queued)
+    ls.append(spec_dict)
+    mgr.set_store('rgw_migration_queue', json.dumps(ls))
+    logger.info(f'Queued rgw.{service_id} for migration')
 
 
 def queue_migrate_nfs_spec(mgr: "CephadmOrchestrator", spec_dict: Dict[Any, Any]) -> None:

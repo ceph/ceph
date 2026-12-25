@@ -1,4 +1,4 @@
-// vim: ts=8 sw=2 smarttab
+// vim: ts=8 sw=2 sts=2 expandtab
 /*
  * Ceph - scalable distributed file system
  *
@@ -16,23 +16,61 @@
 
 #include "include/common_fwd.h"
 #include "include/elist.h"
-#include <list>
-#include "Mutation.h"
-#include "PurgeQueue.h"
+#include "MDSMetaRequest.h"
+#include "CDentry.h"
 
+#include <boost/intrusive_ptr.hpp>
+
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+class Context;
 class MDSRank;
 class CInode;
-class CDentry;
+class PurgeQueue;
+
+struct MutationImpl;
+typedef boost::intrusive_ptr<MutationImpl> MutationRef;
 
 class StrayManager
 {
   // My public interface is for consumption by MDCache
 public:
+  struct StrayEvalRequest : public MDSMetaRequest {
+    CDentry *dentry;
+  public:
+    explicit StrayEvalRequest(int o, ceph_tid_t t, CDentry *d, mds_rank_t to) :
+      MDSMetaRequest(o, t, to), dentry(d) {
+      dentry->get(CDentry::PIN_PURGING);
+      dentry->reintegration_reqid = t;
+    }
+    ~StrayEvalRequest() {
+      dentry->reintegration_reqid = 0;
+      dentry->put(CDentry::PIN_PURGING);
+    }
+  };
+
   explicit StrayManager(MDSRank *mds, PurgeQueue &purge_queue_);
   void set_logger(PerfCounters *l) {logger = l;}
   void activate();
 
   bool eval_stray(CDentry *dn);
+
+  /**
+   * Drop the reintegration and migration requests sent to an mds that
+   * failed or stopped. It will never reply to them.
+   */
+  void drop_requests_to(mds_rank_t who);
+
+  /**
+   * Journal the removal of the purged strays queued so far, without
+   * waiting for the batching delay.  Returns true if none were queued and
+   * no stray is on its way to the PurgeQueue either, i.e. no stray removal
+   * is left to submit to the journal.
+   */
+  bool flush_purged_strays();
 
   void set_num_strays(uint64_t num);
   uint64_t get_num_strays() const { return num_strays; }
@@ -105,7 +143,7 @@ protected:
 
   friend class C_StraysFetched;
   friend class C_RetryEnqueue;
-  friend class C_PurgeStrayLogged;
+  friend class C_PurgeStraysLogged;
   friend class C_TruncateStrayLogged;
   friend class C_IO_PurgeStrayPurged;
 
@@ -124,7 +162,20 @@ protected:
    */
   void _purge_stray_purged(CDentry *dn, bool only_head);
 
-  void _purge_stray_logged(CDentry *dn, version_t pdv, MutationRef& mut);
+  // A purged stray whose removal is being journaled.
+  struct PurgedStray {
+    CDentry *dn;
+    CInode *in;
+    version_t pdv;
+  };
+  /**
+   * Journal the removal of the purged strays queued for each stray
+   * dirfrag, one event per dirfrag.
+   */
+  void _journal_purged_strays();
+  void _journal_purged_strays(CDir *dir, const std::vector<CDentry*>& dns);
+  void _purge_strays_logged(CDir *dir, std::vector<PurgedStray>& strays,
+			    MutationRef& mut);
 
   /**
    * Callback: we have logged the update to an inode's metadata
@@ -192,6 +243,15 @@ protected:
    * recorded by PurgeQueue yet
    */
   uint64_t num_strays_enqueuing = 0;
+
+  /**
+   * Purged strays whose removal is yet to be journaled, per stray dirfrag.
+   * Each purge used to journal its own event; collecting them for a moment
+   * lets one event remove many.  The dentries stay pinned for purging and
+   * their dirfrags auth pinned until the event is logged.
+   */
+  std::map<CDir*, std::vector<CDentry*>> purged_strays;
+  Context *purged_strays_timer = nullptr;
 
   PurgeQueue &purge_queue;
 };

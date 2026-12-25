@@ -1,30 +1,67 @@
-<cd-table #table
-          [data]="exports"
-          columnMode="flex"
-          [columns]="columns"
-          identifier="id"
-          forceIdentifier="true"
-          selectionType="single"
-          [hasDetails]="true"
-          (setExpandedRow)="setExpandedRow($event)"
-          (updateSelection)="updateSelection($event)">
-  <div class="table-actions btn-toolbar">
-    <cd-table-actions class="btn-group"
-                      [permission]="permission"
-                      [selection]="selection"
-                      [tableActions]="tableActions">
+<cd-table
+  #table
+  [data]="exports"
+  columnMode="flex"
+  [columns]="columns"
+  identifier="id"
+  forceIdentifier="true"
+  selectionType="single"
+  [hasDetails]="false"
+  [headerTitle]="sharesHeaderTitle"
+  [headerDescription]="sharesHeaderDescription"
+  [emptyStateTitle]="sharesEmptyTitle"
+  [emptyStateMessage]="sharesEmptyMessage"
+  (setExpandedRow)="setExpandedRow($event)"
+  (updateSelection)="updateSelection($event)"
+>
+  <div class="table-actions">
+    <cd-table-actions
+      class="btn-group"
+      [permission]="permission"
+      [selection]="selection"
+      [tableActions]="tableActions"
+    >
     </cd-table-actions>
   </div>
 
-  <cd-nfs-details cdTableDetail
-                  [selection]="expandedRow">
+  <cd-nfs-details
+    *cdTableDetail
+    [selection]="expandedRow"
+  >
   </cd-nfs-details>
 </cd-table>
 
-<ng-template #nfsFsal
-             let-value="value">
-  <ng-container *ngIf="value.name==='CEPH'"
-                i18n>CephFS</ng-container>
-  <ng-container *ngIf="value.name==='RGW'"
-                i18n>Object Gateway</ng-container>
+<ng-template
+  #protocolTpl
+  let-protocols="data.value"
+>
+  @for (protocol of protocols; track protocol) {
+    <span>
+      <cds-tag size="md">NFSv{{ protocol }}</cds-tag>
+    </span>
+  }
+</ng-template>
+
+<ng-template
+  #pathTmpl
+  let-value="data.value"
+>
+  @if (value === '') {
+    <span
+      i18n
+      i18n-ngbTooltip
+      ngbTooltip="All buckets owned by user"
+      >*</span
+    >
+  }
+  @if (value !== '') {
+    <span class="cds--text-truncate--end">{{ value }}</span>
+  }
+</ng-template>
+
+<ng-template
+  #clientsTpl
+  let-clients="data.value"
+>
+  {{ clients?.length || 0 }}
 </ng-template>

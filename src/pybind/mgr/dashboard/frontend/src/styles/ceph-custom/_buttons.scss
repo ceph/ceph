@@ -53,10 +53,6 @@
   }
 }
 
-.btn-primary {
-  @extend .btn-accent;
-}
-
 // We have some inputs that don't have a corresponding formControlName,
 // to be able to get the same styling and no JS errors we need use a different
 // class name
@@ -80,15 +76,13 @@
   }
 }
 
-.btn-primary .badge {
-  background-color: vv.$gray-200;
-  color: vv.$primary;
+.btn-default {
+  @extend .btn-light;
 }
 
-.btn-group > .btn > i.fa,
-.cd-datatable-actions button.btn i.fa {
-  /** Add space between icon and text */
-  margin-right: 5px;
+.btn-primary .tag {
+  background-color: vv.$gray-200;
+  color: vv.$primary;
 }
 
 .card-footer button.btn:not(:first-child) {

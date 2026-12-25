@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `PutBucketEncryption` now rejects an `SSEAlgorithm` other than `AES256` or
+          `aws:kms` with `400 MalformedXML`, and a `KMSMasterKeyID` used with `AES256`
+          with `400 InvalidArgument`. Previously it stored such a configuration, and
+          uploads that used this bucket default could fail with
+          `400 InvalidArgument`. See
+          [issue 82406](https://tracker.ceph.com/issues/82406).

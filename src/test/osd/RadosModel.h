@@ -1,8 +1,10 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 #include "include/int_types.h"
 
 #include "common/ceph_mutex.h"
+#include "common/ceph_json.h"
 #include "include/rados/librados.hpp"
 
 #include <iostream>
@@ -12,10 +14,8 @@
 #include <set>
 #include <list>
 #include <string>
-#include <string.h>
-#include <stdlib.h>
-#include <errno.h>
-#include <time.h>
+#include <thread>
+#include <atomic>
 #include "Object.h"
 #include "TestOpStat.h"
 #include "test/librados/test.h"
@@ -23,6 +23,7 @@
 #include "common/errno.h"
 #include "osd/HitSet.h"
 #include "common/ceph_crypto.h"
+#include "common/json/OSDStructures.h"
 
 #include "cls/cas/cls_cas_client.h"
 #include "cls/cas/cls_cas_internal.h"
@@ -71,6 +72,30 @@ enum TestOpType {
   TEST_OP_TIER_EVICT
 };
 
+class LogHelper {
+public:
+  bool timestamp;
+  ceph::mutex cout_lock = ceph::make_mutex("Cout Lock");
+
+  std::string timestamp_string() {
+    if (timestamp) {
+      ceph::logging::log_clock clock;
+      clock.coarsen();
+      auto t = clock.now();
+      constexpr int buflen = 128;
+      char buf[buflen];
+      ceph::logging::append_time(t, buf, buflen);
+      return std::string(buf) + " ";
+    }
+    return std::string();
+  }
+
+  std::ostream &cout_prefix() {
+    std::lock_guard l(cout_lock);
+    return std::cout << timestamp_string();
+  }
+};
+
 class TestWatchContext : public librados::WatchCtx2 {
   TestWatchContext(const TestWatchContext&);
 public:
@@ -78,17 +103,24 @@ public:
   uint64_t handle = 0;
   bool waiting = false;
   ceph::mutex lock = ceph::make_mutex("watch lock");
-  TestWatchContext() = default;
+  librados::IoCtx& io_ctx;
+  const std::string oid;
+  LogHelper& context;
+  TestWatchContext(librados::IoCtx& io_ctx, const std::string oid, LogHelper& context) : io_ctx(io_ctx), oid(oid), context(context) {}
   void handle_notify(uint64_t notify_id, uint64_t cookie,
 		     uint64_t notifier_id,
 		     bufferlist &bl) override {
+    context.cout_prefix() << "watch handle_notify oid=" << oid << " notify_id=" << notify_id
+              << " cookie=" << cookie << " notifier_id=" << notifier_id << std::endl;
     std::lock_guard l{lock};
     waiting = false;
     cond.notify_all();
+    bufferlist empty;
+    io_ctx.notify_ack(oid, notify_id, cookie, empty);
   }
   void handle_error(uint64_t cookie, int err) override {
     std::lock_guard l{lock};
-    std::cout << "watch handle_error " << err << std::endl;
+    context.cout_prefix() << "watch handle_error oid=" << oid << " err=" << err << std::endl;
   }
   void start() {
     std::lock_guard l{lock};
@@ -158,7 +190,7 @@ public:
   virtual TestOp *next(RadosTestContext &context) = 0;
 };
 
-class RadosTestContext {
+class RadosTestContext : public LogHelper {
 public:
   ceph::mutex state_lock = ceph::make_mutex("Context Lock");
   ceph::condition_variable wait_cond;
@@ -185,12 +217,13 @@ public:
   uint64_t seq;
   const char *rados_id;
   bool initialized;
+  std::atomic<bool> finished;
   std::map<std::string, TestWatchContext*> watches;
   const uint64_t max_size;
   const uint64_t min_stride_size;
   const uint64_t max_stride_size;
   AttrGenerator attr_gen;
-  const bool no_omap;
+  bool no_omap;
   const bool no_sparse;
   bool pool_snaps;
   bool write_fadvise_dontneed;
@@ -201,21 +234,38 @@ public:
   bool enable_dedup;
   std::string chunk_algo;
   std::string chunk_size;
+  uint64_t min_split_size;
+  const bool migrate_pool;
+  const bool migration_ec_opts;
+  const int migration_interval;
+  std::optional<int> migration_pg_num;
+  int initial_migration_delay;
+  std::thread pool_migration_thread;
+  std::string crush_location;
 
   RadosTestContext(const std::string &pool_name,
-		   int max_in_flight,
-		   uint64_t max_size,
-		   uint64_t min_stride_size,
-		   uint64_t max_stride_size,
-		   bool no_omap,
-		   bool no_sparse,
-		   bool pool_snaps,
-		   bool write_fadvise_dontneed,
-		   const std::string &low_tier_pool_name,
-		   bool enable_dedup,
-		   std::string chunk_algo,
-		   std::string chunk_size,
-		   const char *id = 0) :
+     int max_in_flight,
+     uint64_t max_size,
+     uint64_t min_stride_size,
+     uint64_t max_stride_size,
+     bool no_omap,
+     bool no_sparse,
+     bool pool_snaps,
+     bool write_fadvise_dontneed,
+     const std::string &low_tier_pool_name,
+     bool enable_dedup,
+     bool _timestamp,
+     std::string chunk_algo,
+     std::string chunk_size,
+     size_t max_attr_len,
+     const bool migrate_pool,
+     const bool migration_ec_opts,
+     const int migration_interval,
+     std::optional<int> migration_pg_num,
+     int initial_migration_delay,
+     uint64_t min_split_size = UINT64_MAX,
+     std::string crush_location = "",
+     const char *id = 0) :
     pool_obj_cont(),
     current_snap(0),
     pool_name(pool_name),
@@ -224,9 +274,10 @@ public:
     max_in_flight(max_in_flight),
     seq_num(0), seq(0),
     rados_id(id), initialized(false),
-    max_size(max_size), 
+    finished(false),
+    max_size(max_size),
     min_stride_size(min_stride_size), max_stride_size(max_stride_size),
-    attr_gen(2000, 20000),
+    attr_gen(2000, max_attr_len),
     no_omap(no_omap),
     no_sparse(no_sparse),
     pool_snaps(pool_snaps),
@@ -235,9 +286,17 @@ public:
     snapname_num(0),
     enable_dedup(enable_dedup),
     chunk_algo(chunk_algo),
-    chunk_size(chunk_size)
-  {
-  }
+    chunk_size(chunk_size),
+    min_split_size(min_split_size),
+    migrate_pool(migrate_pool),
+    migration_ec_opts(migration_ec_opts),
+    migration_interval(migration_interval),
+    migration_pg_num(migration_pg_num),
+    initial_migration_delay(initial_migration_delay),
+    crush_location(std::move(crush_location))
+    {
+      timestamp = _timestamp;
+    }
 
   int init()
   {
@@ -250,6 +309,20 @@ public:
     r = rados.conf_parse_env(NULL);
     if (r < 0)
       return r;
+    if (min_split_size != UINT64_MAX) {
+      r = rados.conf_set("osd_min_split_replica_read_size",
+                         std::to_string(min_split_size).c_str());
+      if (r < 0)
+        return r;
+    }
+    if (!crush_location.empty()) {
+      r = rados.conf_set("crush_location", crush_location.c_str());
+      if (r < 0) {
+        std::cerr << "Warning: failed to set crush_location '"
+                  << crush_location << "': " << cpp_strerror(r) << std::endl;
+        // Non-fatal: zone filtering will be disabled (index stays -1).
+      }
+    }
     r = rados.connect();
     if (r < 0)
       return r;
@@ -265,11 +338,10 @@ public:
 	return r;
       }
     }
-    bufferlist inbl;
     r = rados.mon_command(
       "{\"prefix\": \"osd pool set\", \"pool\": \"" + pool_name +
       "\", \"var\": \"write_fadvise_dontneed\", \"val\": \"" + (write_fadvise_dontneed ? "true" : "false") + "\"}",
-      inbl, NULL, NULL);
+      {}, NULL, NULL);
     if (r < 0) {
       rados.shutdown();
       return r;
@@ -278,7 +350,7 @@ public:
       r = rados.mon_command(
 	"{\"prefix\": \"osd pool set\", \"pool\": \"" + pool_name +
 	"\", \"var\": \"fingerprint_algorithm\", \"val\": \"" + "sha256" + "\"}",
-	inbl, NULL, NULL);
+	{}, NULL, NULL);
       if (r < 0) {
 	rados.shutdown();
 	return r;
@@ -286,7 +358,7 @@ public:
       r = rados.mon_command(
 	"{\"prefix\": \"osd pool set\", \"pool\": \"" + pool_name +
 	"\", \"var\": \"dedup_tier\", \"val\": \"" + low_tier_pool_name + "\"}",
-	inbl, NULL, NULL);
+	{}, NULL, NULL);
       if (r < 0) {
 	rados.shutdown();
 	return r;
@@ -294,7 +366,7 @@ public:
       r = rados.mon_command(
 	"{\"prefix\": \"osd pool set\", \"pool\": \"" + pool_name +
 	"\", \"var\": \"dedup_chunk_algorithm\", \"val\": \"" + chunk_algo  + "\"}",
-	inbl, NULL, NULL);
+	{}, NULL, NULL);
       if (r < 0) {
 	rados.shutdown();
 	return r;
@@ -302,7 +374,7 @@ public:
       r = rados.mon_command(
 	"{\"prefix\": \"osd pool set\", \"pool\": \"" + pool_name +
 	"\", \"var\": \"dedup_cdc_chunk_size\", \"val\": \"" + chunk_size + "\"}",
-	inbl, NULL, NULL);
+	{}, NULL, NULL);
       if (r < 0) {
 	rados.shutdown();
 	return r;
@@ -321,9 +393,19 @@ public:
 
   void shutdown()
   {
+    if (migrate_pool) {
+      finished = true;
+      cout_prefix() << __func__ <<  " pool_migration_thread joining" << std::endl;
+      pool_migration_thread.join();
+    }
     if (initialized) {
       rados.shutdown();
     }
+  }
+
+  void set_no_omap(bool value)
+  {
+    no_omap = value;
   }
 
   void loop(TestOpGenerator *gen)
@@ -334,6 +416,10 @@ public:
 
     TestOp *next = gen->next(*this);
     TestOp *waiting = NULL;
+
+    if (migrate_pool) {
+      pool_migration_thread = std::thread(&RadosTestContext::manage_pool_migrations, this);
+    }
 
     while (next || !inflight.empty()) {
       if (next && next->must_quiesce_other_ops() && !inflight.empty()) {
@@ -352,7 +438,7 @@ public:
 	for (auto i = inflight.begin();
 	     i != inflight.end();) {
 	  if ((*i)->finished()) {
-	    std::cout << (*i)->num << ": done (" << (inflight.size()-1) << " left)" << std::endl;
+	    cout_prefix() << (*i)->num << ": done (" << (inflight.size()-1) << " left)" << std::endl;
 	    delete *i;
 	    inflight.erase(i++);
 	  } else {
@@ -361,7 +447,14 @@ public:
 	}
 
 	if (inflight.size() >= (unsigned) max_in_flight || (!next && !inflight.empty())) {
-	  std::cout << " waiting on " << inflight.size() << std::endl;
+          std::string active;
+          for (auto i : inflight) {
+            if (active.length()) {
+              active += ",";
+            }
+            active += std::to_string(i->num);
+          }
+	  cout_prefix() << " waiting on " << inflight.size() << " ops, inflight ops=(" << active << ")" << std::endl;
 	  wait_cond.wait(state_locker);
 	} else {
 	  break;
@@ -387,7 +480,7 @@ public:
 
   TestWatchContext *watch(const std::string &oid) {
     ceph_assert(!watches.count(oid));
-    return (watches[oid] = new TestWatchContext);
+    return (watches[oid] = new TestWatchContext(io_ctx, prefix+oid, *this));
   }
 
   void unwatch(const std::string &oid) {
@@ -494,7 +587,7 @@ public:
       if (j != i->second.end()) {
 	if (version)
 	  j->second.version = version;
-	std::cout << __func__ << " oid " << oid
+	cout_prefix() << __func__ << " oid " << oid
 		  << " v " << version << " " << j->second.most_recent()
 		  << " " << (j->second.dirty ? "dirty" : "clean")
 		  << " " << (j->second.exists ? "exists" : "dne")
@@ -611,7 +704,7 @@ public:
 	continue;
       std::map<std::string,ObjectDesc>::iterator j = i->second.find(oid);
       if (j != i->second.end() && !j->second.flushed) {
-	std::cout << __func__ << " oid " << oid
+	cout_prefix() << __func__ << " oid " << oid
 		  << " v " << j->second.version << " " << j->second.most_recent()
 		  << " " << (j->second.flushed ? "flushed" : "unflushed")
 		  << " " << i->first << std::endl;
@@ -692,6 +785,176 @@ public:
       }
     }
     return true;
+  }
+  bool has_snapshot(std::string oid) {
+    io_ctx.snap_set_read(librados::SNAP_DIR);
+    librados::snap_set_t snap_set;
+    int snap_ret;
+    librados::ObjectReadOperation op;
+    op.list_snaps(&snap_set, &snap_ret);
+    io_ctx.operate(prefix+oid, &op, NULL);
+    bool has_snap = false;
+    if (snap_set.clones.size()) {
+      has_snap = true;
+      cout_prefix() << __func__ << " has snap true " << std::endl;
+    }
+    io_ctx.snap_set_read(0);
+    return has_snap;
+  }
+
+  messaging::osd::OSDPoolGetReply get_pool_all(const std::string& poolname) {
+    auto const formatter = std::make_shared<JSONFormatter>(false);
+    messaging::osd::OSDPoolGetRequest osd_pool_get_request{poolname, "all"};
+    encode_json("OSDPoolGetRequest", osd_pool_get_request, formatter.get());
+
+    std::ostringstream oss;
+    formatter.get()->flush(oss);
+
+    bufferlist outbl;
+    std::string outstr;
+    if (rados.mon_command(oss.str(), {}, &outbl, &outstr) != 0) {
+      std::cerr << "Error: could not get pool " << poolname << ": " << outstr << std::endl;
+      ceph_abort();
+    }
+
+    JSONParser p;
+    if (!p.parse(outbl.c_str(), static_cast<int>(outbl.length()))) {
+      std::cerr << "Error: could not parse get pool output" << std::endl;
+      ceph_abort();
+    }
+
+    messaging::osd::OSDPoolGetReply osd_pool_get_reply;
+    osd_pool_get_reply.decode_json(&p);
+    return osd_pool_get_reply;
+  }
+
+  /**
+ * Send a mon command to fetch the pg_num value for the specified pool and return it.
+ *
+ * @param poolname string Name of the pool to get the pg_num value of
+ * @returns int pg_num
+ */
+  int get_pool_pg_num(const std::string& poolname) {
+    return get_pool_all(poolname).pg_num.value_or(-1);
+  }
+
+  bool is_pool_erasure(const std::string& poolname) {
+    // "osd pool get <pool> all" only reports erasure_code_profile for EC
+    // pools, so its presence identifies the pool type.
+    return get_pool_all(poolname).erasure_code_profile.has_value();
+  }
+
+  bool is_pool_migration_in_progress() {
+    std::string outstr;
+    bufferlist outbl;
+
+    if (rados.mon_command( R"({"prefix": "status"})", {}, &outbl, &outstr) != 0) {
+      std::cerr << "Error: could not get ceph status: " << outstr << std::endl;
+      ceph_abort();
+    }
+
+    return (outbl.to_str().contains("Pool migration"));
+  }
+
+  int start_pool_migration(const std::string &source_name,
+                           std::optional<int> pg_num,
+                           std::optional<bool> enable_ec_optimizations) {
+    auto const formatter = std::make_shared<JSONFormatter>(false);
+    std::ostringstream oss;
+    messaging::osd::OSDPoolMigrateRequest pool_mig_request{source_name, pg_num,
+      enable_ec_optimizations, true};
+    if (!pg_num && !enable_ec_optimizations) {
+      // no change asked for: the migration copies the pool
+      pool_mig_request.inherit_params = true;
+    } else {
+      // a migrate takes every setting it is not given from the defaults:
+      // give the pool's own, so that only the change asked for is made
+      auto pool = get_pool_all(source_name);
+      if (pool.erasure_code_profile) {
+        pool_mig_request.pool_type = "erasure";
+        pool_mig_request.erasure_code_profile = pool.erasure_code_profile;
+        if (pool.allow_ec_optimizations.value_or(false)) {
+          pool_mig_request.enable_ec_optimizations = true;
+        }
+      } else {
+        pool_mig_request.pool_type = "replicated";
+        pool_mig_request.size = pool.size;
+      }
+    }
+    encode_json("OSDPoolMigrateRequest", pool_mig_request, formatter.get());
+    formatter.get()->flush(oss);
+
+    std::string outstr;
+    int r = rados.mon_command(oss.str(), {}, nullptr, &outstr);
+    if (r == -EBUSY) {
+      cout_prefix() << __func__ << " migration not started yet (pg_num unstable), "
+                    << "will retry: " << outstr << std::endl;
+      return r;
+    }
+    if (r != 0) {
+      std::cerr << "Error: could not start pool migration: " << outstr << std::endl;
+      ceph_abort();
+    }
+    return 0;
+  }
+
+  void manage_pool_migrations() {
+    int migration_counter = 0;
+    int initial_pg_num = get_pool_pg_num(pool_name);
+    bool needs_wait = false;
+    const bool source_is_erasure = is_pool_erasure(pool_name);
+
+    if (initial_migration_delay > 0) {
+      cout_prefix() << __func__ << " delaying for " << std::to_string(initial_migration_delay)
+                    << " before starting initial pool migration" << std::endl;
+      std::this_thread::sleep_for(std::chrono::seconds(initial_migration_delay));
+    }
+
+    while (!finished) {
+      int sleep_duration = 60;
+      if (is_pool_migration_in_progress()) {
+        cout_prefix() << __func__ << " migration in progress" << std::endl;
+      } else if (!needs_wait) {
+        // Only set pg_num when the test explicitly requests a specific count;
+        // otherwise leave it unset: with no change asked for, the migration
+        // copies the pool.
+        std::optional<int> req_pg_num;
+        if (migration_pg_num.has_value()) {
+          // Alternate between the requested pg_num and the pool's initial
+          // pg_num across successive migration cycles.
+          int last_pg_num = get_pool_pg_num(pool_name);
+          req_pg_num = (last_pg_num != migration_pg_num.value())
+                         ? migration_pg_num.value()
+                         : initial_pg_num;
+        }
+        // Only set enable_ec_optimizations when the test explicitly requests
+        // it.
+        std::optional<bool> req_ec_opts =
+          migration_ec_opts ? std::optional<bool>{true} : std::nullopt;
+        cout_prefix() << __func__ << " starting new pool migration on "
+                      << pool_name << std::endl;
+        if (start_pool_migration(pool_name, req_pg_num, req_ec_opts) == -EBUSY) {
+          // not started yet; leave needs_wait unset to retry next iteration
+        } else {
+          needs_wait = true;
+        }
+      } else {
+        // A migration that silently changes the pool type (e.g. EC ->
+        // replicated) invalidates what this workload is meant to exercise.
+        if (is_pool_erasure(pool_name) != source_is_erasure) {
+          std::cerr << "Error: pool " << pool_name << " type changed by migration: "
+                    << (source_is_erasure ? "erasure" : "replicated") << " -> "
+                    << (source_is_erasure ? "replicated" : "erasure") << std::endl;
+          ceph_abort();
+        }
+        sleep_duration = migration_interval;
+        migration_counter++;
+        needs_wait = false;
+        cout_prefix() << __func__ << ": migration completed, sleeping for "
+              << std::to_string(sleep_duration) << " seconds" << std::endl;
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(sleep_duration));
+    }
   }
 };
 
@@ -961,7 +1224,7 @@ public:
     std::map<uint64_t, uint64_t> ranges;
 
     cont_gen->get_ranges_map(cont, ranges);
-    std::cout << num << ":  seq_num " << context->seq_num << " ranges " << ranges << std::endl;
+    context->cout_prefix() << num << ":  seq_num " << context->seq_num << " ranges " << ranges << std::endl;
     context->seq_num++;
 
     waiting_on = ranges.size();
@@ -973,7 +1236,7 @@ public:
       bufferlist to_write = gen_pos.gen_bl_advance(len);
       ceph_assert(to_write.length() == len);
       ceph_assert(to_write.length() > 0);
-      std::cout << num << ":  writing " << context->prefix+oid
+      context->cout_prefix() << num << ":  writing " << context->prefix+oid
 		<< " from " << offset
 		<< " to " << len + offset << " tid " << tid << std::endl;
       auto cb_arg =
@@ -1033,7 +1296,7 @@ public:
     std::lock_guard state_locker{context->state_lock};
     uint64_t tid = info->id;
 
-    std::cout << num << ":  finishing write tid " << tid << " to " << context->prefix + oid << std::endl;
+    context->cout_prefix() << num << ":  finishing write tid " << tid << " to " << context->prefix + oid << std::endl;
 
     if (tid <= last_acked_tid) {
       std::cerr << "Error: finished tid " << tid
@@ -1054,11 +1317,11 @@ public:
           ceph_abort();
 	}
 	if ((*i)->get_version64() > version) {
-          std::cout << num << ":  oid " << oid << " updating version " << version
+          context->cout_prefix() << num << ":  oid " << oid << " updating version " << version
                     << " to " << (*i)->get_version64() << std::endl;
 	  version = (*i)->get_version64();
         } else {
-          std::cout << num << ":  oid " << oid << " version " << version
+          context->cout_prefix() << num << ":  oid " << oid << " version " << version
                     << " is already newer than " << (*i)->get_version64() << std::endl;
         }
 	(*i)->release();
@@ -1081,9 +1344,9 @@ public:
 	ObjectDesc old_value;
 	ceph_assert(context->find_object(oid, &old_value, -1));
 	if (old_value.deleted())
-	  std::cout << num << ":  left oid " << oid << " deleted" << std::endl;
+	  context->cout_prefix() << num << ":  left oid " << oid << " deleted" << std::endl;
 	else
-	  std::cout << num << ":  left oid " << oid << " "
+	  context->cout_prefix() << num << ":  left oid " << oid << " "
 		    << old_value.most_recent() << std::endl;
       }
 
@@ -1148,7 +1411,7 @@ public:
     std::map<uint64_t, uint64_t> ranges;
 
     cont_gen->get_ranges_map(cont, ranges);
-    std::cout << num << ":  seq_num " << context->seq_num << " ranges " << ranges << std::endl;
+    context->cout_prefix() << num << ":  seq_num " << context->seq_num << " ranges " << ranges << std::endl;
     context->seq_num++;
 
     waiting_on = ranges.size();
@@ -1160,7 +1423,7 @@ public:
       bufferlist to_write = gen_pos.gen_bl_advance(len);
       ceph_assert(to_write.length() == len);
       ceph_assert(to_write.length() > 0);
-      std::cout << num << ":  writing " << context->prefix+oid
+      context->cout_prefix() << num << ":  writing " << context->prefix+oid
 		<< " from " << offset
 		<< " to " << offset + len << " tid " << tid << std::endl;
       auto cb_arg =
@@ -1215,7 +1478,7 @@ public:
     std::lock_guard state_locker{context->state_lock};
     uint64_t tid = info->id;
 
-    std::cout << num << ":  finishing writesame tid " << tid << " to " << context->prefix + oid << std::endl;
+    context->cout_prefix() << num << ":  finishing writesame tid " << tid << " to " << context->prefix + oid << std::endl;
 
     if (tid <= last_acked_tid) {
       std::cerr << "Error: finished tid " << tid
@@ -1236,11 +1499,11 @@ public:
           ceph_abort();
 	}
 	if ((*i)->get_version64() > version) {
-          std::cout << "oid " << oid << "updating version " << version
+          context->cout_prefix() << "oid " << oid << "updating version " << version
                     << "to " << (*i)->get_version64() << std::endl;
 	  version = (*i)->get_version64();
         } else {
-          std::cout << "oid " << oid << "version " << version
+          context->cout_prefix() << "oid " << oid << "version " << version
                     << "is already newer than " << (*i)->get_version64() << std::endl;
         }
 	(*i)->release();
@@ -1263,9 +1526,9 @@ public:
 	ObjectDesc old_value;
 	ceph_assert(context->find_object(oid, &old_value, -1));
 	if (old_value.deleted())
-	  std::cout << num << ":  left oid " << oid << " deleted" << std::endl;
+	  context->cout_prefix() << num << ":  left oid " << oid << " deleted" << std::endl;
 	else
-	  std::cout << num << ":  left oid " << oid << " "
+	  context->cout_prefix() << num << ":  left oid " << oid << " "
 		    << old_value.most_recent() << std::endl;
       }
 
@@ -1302,6 +1565,7 @@ public:
   {
     std::unique_lock state_locker{context->state_lock};
     if (context->get_watch_context(oid)) {
+      // Don't delete objects that are being watched
       context->kick();
       return;
     }
@@ -1354,10 +1618,12 @@ public:
   int snap;
   bool balance_reads;
   bool localize_reads;
+  uint8_t offlen_randomization_ratio;
 
   std::shared_ptr<int> in_use;
 
   std::vector<bufferlist> results;
+  std::vector<std::pair<uint64_t, uint64_t>> offlens;
   std::vector<int> retvals;
   std::vector<std::map<uint64_t, uint64_t>> extent_results;
   std::vector<bool> is_sparse_read;
@@ -1381,6 +1647,7 @@ public:
 	 const std::string &oid,
 	 bool balance_reads,
 	 bool localize_reads,
+	 uint8_t offlen_randomization_ratio,
 	 TestOpStat *stat = 0)
     : TestOp(n, context, stat),
       completions(3),
@@ -1388,7 +1655,9 @@ public:
       snap(0),
       balance_reads(balance_reads),
       localize_reads(localize_reads),
+      offlen_randomization_ratio(offlen_randomization_ratio),
       results(3),
+      offlens(3),
       retvals(3),
       extent_results(3),
       is_sparse_read(3, false),
@@ -1398,24 +1667,45 @@ public:
       attrretval(0)
   {}
 
+  static std::pair<uint64_t, uint64_t> maybe_randomize_offlen(
+    uint8_t offlen_randomization_ratio,
+    uint64_t max_len)
+  {
+    if ((rand() % 100) < offlen_randomization_ratio && max_len > 0) {
+      // the random offset here is de dacto "first n bytes to skip in
+      // a chhunk" -- it doesn't care about good distrubution across
+      // entire object. imperfect but should be good enough for parital
+      // read testing.
+      const auto off = rand() % max_len;
+      return {off, max_len - off};
+    } else {
+      return {0, max_len};
+    }
+  }
+
   void _do_read(librados::ObjectReadOperation& read_op, int index) {
-    uint64_t len = 0;
-    if (old_value.has_contents())
-      len = old_value.most_recent_gen()->get_length(old_value.most_recent());
+    uint64_t max_len = 0;
+    if (old_value.has_contents()) {
+      max_len =
+        old_value.most_recent_gen()->get_length(old_value.most_recent());
+    }
+    offlens[index] =
+      maybe_randomize_offlen(offlen_randomization_ratio, max_len);
+    const auto [offset, length] = offlens[index];
     if (context->no_sparse || rand() % 2) {
       is_sparse_read[index] = false;
-      read_op.read(0,
-		   len,
+      read_op.read(offset,
+		   length,
 		   &results[index],
 		   &retvals[index]);
       bufferlist init_value_bl;
       encode(static_cast<uint32_t>(-1), init_value_bl);
-      read_op.checksum(LIBRADOS_CHECKSUM_TYPE_CRC32C, init_value_bl, 0, len,
+      read_op.checksum(LIBRADOS_CHECKSUM_TYPE_CRC32C, init_value_bl, offset, length,
 		       0, &checksums[index], &checksum_retvals[index]);
     } else {
       is_sparse_read[index] = true;
-      read_op.sparse_read(0,
-			  len,
+      read_op.sparse_read(offset,
+			  length,
 			  &extent_results[index],
 			  &results[index],
 			  &retvals[index]);
@@ -1431,7 +1721,7 @@ public:
     } else {
       snap = -1;
     }
-    std::cout << num << ": read oid " << oid << " snap " << snap << std::endl;
+    context->cout_prefix() << num << ": read oid " << oid << " snap " << snap << std::endl;
     done = 0;
     for (uint32_t i = 0; i < 3; i++) {
       completions[i] = context->rados.aio_create_completion((void *) this, &read_callback);
@@ -1441,18 +1731,22 @@ public:
     context->oid_not_in_use.erase(oid);
     ceph_assert(context->find_object(oid, &old_value, snap));
     if (old_value.deleted())
-      std::cout << num << ":  expect deleted" << std::endl;
+      context->cout_prefix() << num << ":  expect deleted" << std::endl;
     else
-      std::cout << num << ":  expect " << old_value.most_recent() << std::endl;
+      context->cout_prefix() << num << ":  expect " << old_value.most_recent() << std::endl;
 
     TestWatchContext *ctx = context->get_watch_context(oid);
+    if (ctx) {
+      ObjectDesc head;
+      ceph_assert(context->find_object(oid, &head, -1));
+      ceph_assert(head.exists);
+    }
     state_locker.unlock();
     if (ctx) {
-      ceph_assert(old_value.exists);
       TestAlarm alarm;
-      std::cerr << num << ":  about to start" << std::endl;
+      context->cout_prefix() << num << ":  about to start" << std::endl;
       ctx->start();
-      std::cerr << num << ":  started" << std::endl;
+      context->cout_prefix() << num << ":  started" << std::endl;
       bufferlist bl;
       context->io_ctx.set_notify_timeout(600);
       int r = context->io_ctx.notify2(context->prefix+oid, bl, 0, NULL);
@@ -1460,7 +1754,7 @@ public:
 	std::cerr << "r is " << r << std::endl;
 	ceph_abort();
       }
-      std::cerr << num << ":  notified, waiting" << std::endl;
+      context->cout_prefix() << num << ":  notified, waiting" << std::endl;
       ctx->wait();
     }
     state_locker.lock();
@@ -1559,10 +1853,10 @@ public:
 	xattrs.erase(iter);
       }
       if (old_value.deleted()) {
-	std::cout << num << ":  expect deleted" << std::endl;
+	context->cout_prefix() << num << ":  expect deleted" << std::endl;
 	ceph_abort_msg("expected deleted");
       } else {
-	std::cout << num << ":  expect " << old_value.most_recent() << std::endl;
+	context->cout_prefix() << num << ":  expect " << old_value.most_recent() << std::endl;
       }
       if (old_value.has_contents()) {
 	ContDesc to_check;
@@ -1575,12 +1869,12 @@ public:
 	}
         for (unsigned i = 0; i < results.size(); i++) {
 	  if (is_sparse_read[i]) {
-	    if (!old_value.check_sparse(extent_results[i], results[i])) {
+	    if (!old_value.check_sparse(extent_results[i], results[i], offlens[i])) {
 	      std::cerr << num << ": oid " << oid << " contents " << to_check << " corrupt" << std::endl;
 	      context->errors++;
 	    }
 	  } else {
-	    if (!old_value.check(results[i])) {
+	    if (!old_value.check(results[i], offlens[i])) {
 	      std::cerr << num << ": oid " << oid << " contents " << to_check << " corrupt" << std::endl;
 	      context->errors++;
 	    }
@@ -1887,8 +2181,10 @@ public:
   {
     context->state_lock.lock();
     if (context->get_watch_context(oid)) {
+      // Don't rollback objects that are being watched
       context->kick();
       context->state_lock.unlock();
+      done = true;
       return;
     }
 
@@ -1908,7 +2204,7 @@ public:
       roll_back_to);
 
 
-    std::cout << "rollback oid " << oid << " to " << roll_back_to << std::endl;
+    context->cout_prefix() << "rollback oid " << oid << " to " << roll_back_to << std::endl;
 
     bool existed_before = context->object_existed_at(oid);
     bool existed_after = context->object_existed_at(oid, roll_back_to);
@@ -1966,7 +2262,7 @@ public:
   {
     std::lock_guard l{context->state_lock};
     uint64_t tid = info->id;
-    std::cout << num << ":  finishing rollback tid " << tid
+    context->cout_prefix() << num << ":  finishing rollback tid " << tid
 	 << " to " << context->prefix + oid << std::endl;
     ceph_assert((int)(info->id) > last_finished);
     last_finished = info->id;
@@ -2078,10 +2374,10 @@ public:
     if (info->id == 0) {
       // copy_from
       ceph_assert(comp->is_complete());
-      std::cout << num << ":  finishing copy_from to " << context->prefix + oid << std::endl;
+      context->cout_prefix() << num << ":  finishing copy_from to " << context->prefix + oid << std::endl;
       if ((r = comp->get_return_value())) {
 	if (r == -ENOENT && src_value.deleted()) {
-	  std::cout << num << ":  got expected ENOENT (src dne)" << std::endl;
+	  context->cout_prefix() << num << ":  got expected ENOENT (src dne)" << std::endl;
 	} else {
 	  std::cerr << "Error: oid " << oid << " copy_from " << oid_src << " returned error code "
 	       << r << std::endl;
@@ -2095,7 +2391,7 @@ public:
     } else if (info->id == 1) {
       // racing read
       ceph_assert(comp_racing_read->is_complete());
-      std::cout << num << ":  finishing copy_from racing read to " << context->prefix + oid << std::endl;
+      context->cout_prefix() << num << ":  finishing copy_from racing read to " << context->prefix + oid << std::endl;
       if ((r = comp_racing_read->get_return_value())) {
 	if (!(r == -ENOENT && src_value.deleted())) {
 	  std::cerr << "Error: oid " << oid << " copy_from " << oid_src << " returned error code "
@@ -2175,6 +2471,7 @@ public:
   {}
 
   void _do_read(librados::ObjectReadOperation& read_op, uint32_t offset, uint32_t length, int index) {
+    context->cout_prefix() << __func__ << ":" << __LINE__ << std::endl;
     read_op.read(offset,
 		 length,
 		 &results[index],
@@ -2191,7 +2488,7 @@ public:
   void _begin() override
   {
     context->state_lock.lock();
-    std::cout << num << ": chunk read oid " << oid << " snap " << snap << std::endl;
+    context->cout_prefix() << num << ": chunk read oid " << oid << " snap " << snap << std::endl;
     done = 0;
     for (uint32_t i = 0; i < 2; i++) {
       completions[i] = context->rados.aio_create_completion((void *) this, &read_callback);
@@ -2200,7 +2497,7 @@ public:
     context->find_object(oid, &old_value);
 
     if (old_value.chunk_info.size() == 0) {
-      std::cout << ":  no chunks" << std::endl;
+      context->cout_prefix() << ":  no chunks" << std::endl;
       context->kick();
       context->state_lock.unlock();
       done = true;
@@ -2210,9 +2507,9 @@ public:
     context->oid_in_use.insert(oid);
     context->oid_not_in_use.erase(oid);
     if (old_value.deleted()) {
-      std::cout << num << ":  expect deleted" << std::endl;
+      context->cout_prefix() << num << ":  expect deleted" << std::endl;
     } else {
-      std::cout << num << ":  expect " << old_value.most_recent() << std::endl;
+      context->cout_prefix() << num << ":  expect " << old_value.most_recent() << std::endl;
     }
 
     int rand_index = rand() % old_value.chunk_info.size();
@@ -2230,7 +2527,7 @@ public:
     tgt_offset = iter->second.offset + offset - iter->first;
     tgt_oid = iter->second.oid;
 
-    std::cout << num << ": ori offset " << iter->first << " req offset " << offset 
+    context->cout_prefix() << num << ": ori offset " << iter->first << " req offset " << offset
 	      << " ori length " << iter->second.length << " req length " << length
 	      << " ori tgt_offset " << iter->second.offset << " req tgt_offset " << tgt_offset 
 	      << " tgt_oid " << tgt_oid << std::endl;
@@ -2286,7 +2583,7 @@ public:
     context->oid_in_use.erase(oid);
     context->oid_not_in_use.insert(oid);
     int retval = completions[0]->get_return_value();
-    std::cout << ":  finish!! ret: " << retval << std::endl;
+    context->cout_prefix() << ":  finish!! ret: " << retval << std::endl;
     context->find_object(tgt_oid, &tgt_value);
 
     for (int i = 0; i < 2; i++) {
@@ -2308,10 +2605,10 @@ public:
 
     if (!retval) {
       if (old_value.deleted()) {
-	std::cout << num << ":  expect deleted" << std::endl;
+	context->cout_prefix() << num << ":  expect deleted" << std::endl;
 	ceph_abort_msg("expected deleted");
       } else {
-	std::cout << num << ":  expect " << old_value.most_recent() << std::endl;
+	context->cout_prefix() << num << ":  expect " << old_value.most_recent() << std::endl;
       }
       if (tgt_value.has_contents()) {
 	uint32_t checksum[2] = {0};
@@ -2392,7 +2689,7 @@ public:
     context->find_object(oid_src, &src_value); 
     op.copy_from(src.c_str(), context->io_ctx, src_value.version, 0);
 
-    std::cout << "copy op oid " << oid_src << " to " << oid << " tgt_pool_name " << tgt_pool_name <<  std::endl;
+    context->cout_prefix() << "copy op oid " << oid_src << " to " << oid << " tgt_pool_name " << tgt_pool_name <<  std::endl;
 
     std::pair<TestOp*, TestOp::CallbackInfo*> *cb_arg =
       new std::pair<TestOp*, TestOp::CallbackInfo*>(this,
@@ -2411,7 +2708,7 @@ public:
 
     if (info->id == 0) {
       ceph_assert(comp->is_complete());
-      std::cout << num << ":  finishing copy op to oid " << oid << std::endl;
+      context->cout_prefix() << num << ":  finishing copy op to oid " << oid << std::endl;
       if ((r = comp->get_return_value())) {
 	std::cerr << "Error: oid " << oid << " write returned error code "
 		  << r << std::endl;
@@ -2530,7 +2827,7 @@ public:
       target_oid = context->prefix+oid_tgt;
     }
 
-    std::cout << num << ": " << "set_chunk oid " << oid << " offset: " << offset
+    context->cout_prefix() << num << ": " << "set_chunk oid " << oid << " offset: " << offset
 	  << " length: " << length <<  " target oid " << target_oid
 	  << " offset: " << tgt_offset << " snap " << snap << std::endl;
 
@@ -2555,17 +2852,17 @@ public:
 
     if (info->id == 0) {
       ceph_assert(comp->is_complete());
-      std::cout << num << ":  finishing set_chunk to oid " << oid << std::endl;
+      context->cout_prefix() << num << ":  finishing set_chunk to oid " << oid << std::endl;
       if ((r = comp->get_return_value())) {
 	if (r == -ENOENT && src_value.deleted()) {
-	  std::cout << num << ":  got expected ENOENT (src dne)" << std::endl;
+	  context->cout_prefix() << num << ":  got expected ENOENT (src dne)" << std::endl;
 	} else if (r == -ENOENT && context->oid_set_chunk_tgt_pool.find(oid_tgt) != 
 		  context->oid_set_chunk_tgt_pool.end()) {
-	  std::cout << num << ": get expected ENOENT tgt oid " << oid_tgt << std::endl;
+	  context->cout_prefix() << num << ": get expected ENOENT tgt oid " << oid_tgt << std::endl;
 	} else if (r == -ERANGE && src_value.deleted()) {
-	  std::cout << num << ":  got expected ERANGE (src dne)" << std::endl;
+	  context->cout_prefix() << num << ":  got expected ERANGE (src dne)" << std::endl;
 	} else if (r == -EOPNOTSUPP) {
-	  std::cout << "Range is overlapped: oid " << oid << " set_chunk " << oid_tgt << " returned error code "
+	  context->cout_prefix() << "Range is overlapped: oid " << oid << " set_chunk " << oid_tgt << " returned error code "
 		<< r << " offset: " << offset << " length: " << length <<  std::endl;
 	  context->update_object_version(oid, comp->get_version64());
 	} else {
@@ -2720,10 +3017,10 @@ public:
 
     if (info->id == 0) {
       ceph_assert(comp->is_complete());
-      std::cout << num << ":  finishing set_redirect to oid " << oid << std::endl;
+      context->cout_prefix() << num << ":  finishing set_redirect to oid " << oid << std::endl;
       if ((r = comp->get_return_value())) {
 	if (r == -ENOENT && src_value.deleted()) {
-	  std::cout << num << ":  got expected ENOENT (src dne)" << std::endl;
+	  context->cout_prefix() << num << ":  got expected ENOENT (src dne)" << std::endl;
 	} else {
 	  std::cerr << "Error: oid " << oid << " set_redirect " << oid_tgt << " returned error code "
 	       << r << std::endl;
@@ -2770,6 +3067,7 @@ public:
   {
     std::unique_lock state_locker{context->state_lock};
     if (context->get_watch_context(oid)) {
+      // Don't unset redirect on watched objects
       context->kick();
       return;
     }
@@ -2862,11 +3160,11 @@ public:
     ObjectDesc oid_value;
     context->find_object(oid, &oid_value);
     int r = completion->get_return_value();
-    std::cout << num << ":  got " << cpp_strerror(r) << std::endl;
+    context->cout_prefix() << num << ":  got " << cpp_strerror(r) << std::endl;
     if (r == 0) {
       // sucess
     } else if (r == -ENOENT && src_value.deleted()) {
-      std::cout << num << ":  got expected ENOENT (src dne)" << std::endl;
+      context->cout_prefix() << num << ":  got expected ENOENT (src dne)" << std::endl;
     } else {
       ceph_abort_msg("shouldn't happen");
     }
@@ -2923,7 +3221,7 @@ public:
       snap = -1;
     }
 
-    std::cout << num << ": tier_flush oid " << oid << " snap " << snap << std::endl;
+    context->cout_prefix() << num << ": tier_flush oid " << oid << " snap " << snap << std::endl;
 
     if (snap >= 0) {
       context->io_ctx.snap_set_read(context->snaps[snap]);
@@ -2956,7 +3254,8 @@ public:
     ceph_assert(completion->is_complete());
 
     int r = completion->get_return_value();
-    std::cout << num << ":  got " << cpp_strerror(r) << std::endl;
+    context->cout_prefix() << num << ":  got " << cpp_strerror(r) << std::endl;
+
     if (r == 0) {
       // sucess
       context->update_object_tier_flushed(oid, snap);
@@ -2967,10 +3266,15 @@ public:
     } else if (r == -ENOENT) {
       // could fail if object is removed
       if (src_value.deleted()) {
-	std::cout << num << ":  got expected ENOENT (src dne)" << std::endl;
+	context->cout_prefix() << num << ":  got expected ENOENT (src dne)" << std::endl;
       } else {
-	std::cerr << num << ": got unexpected ENOENT" << std::endl;
-	ceph_abort();
+	if (context->has_snapshot(oid)) {
+	  context->cout_prefix() << num << ":  got expected ENOENT \
+	    -- adjacent snapshot might not be recovered yet" << std::endl;
+	} else {
+	  std::cerr << num << ": got unexpected ENOENT" << std::endl;
+	  ceph_abort();
+	}
       }
     } else {
       if (r != -ENOENT && src_value.deleted()) {
@@ -3029,7 +3333,7 @@ public:
       snap = -1;
     }
 
-    std::cout << num << ": tier_evict oid " << oid << " snap " << snap << std::endl;
+    context->cout_prefix() << num << ": tier_evict oid " << oid << " snap " << snap << std::endl;
 
     if (snap >= 0) {
       context->io_ctx.snap_set_read(context->snaps[snap]);
@@ -3062,7 +3366,7 @@ public:
     ceph_assert(completion->is_complete());
 
     int r = completion->get_return_value();
-    std::cout << num << ":  got " << cpp_strerror(r) << std::endl;
+    context->cout_prefix() << num << ":  got " << cpp_strerror(r) << std::endl;
     if (r == 0) {
       // ok
     } else if (r == -EINVAL) {
@@ -3072,7 +3376,7 @@ public:
     } else if (r == -ENOENT) {
       // could fail if object is removed
       if (src_value.deleted()) {
-	std::cout << num << ":  got expected ENOENT (src dne)" << std::endl;
+	context->cout_prefix() << num << ":  got expected ENOENT (src dne)" << std::endl;
       } else {
 	std::cerr << num << ": got unexpected ENOENT" << std::endl;
 	ceph_abort();
@@ -3151,7 +3455,7 @@ public:
 	HitSet hitset;
 	auto p = bl.cbegin();
 	decode(hitset, p);
-	std::cout << num << ": got hitset of type " << hitset.get_type_name()
+	context->cout_prefix() << num << ": got hitset of type " << hitset.get_type_name()
 		  << " size " << bl.length()
 		  << std::endl;
       } else {
@@ -3261,7 +3565,7 @@ public:
     } else {
       snap = -1;
     }
-    std::cout << num << ": is_dirty oid " << oid << " snap " << snap
+    context->cout_prefix() << num << ": is_dirty oid " << oid << " snap " << snap
 	      << std::endl;
 
     std::pair<TestOp*, TestOp::CallbackInfo*> *cb_arg =
@@ -3300,11 +3604,11 @@ public:
 
     int r = completion->get_return_value();
     if (r == 0) {
-      std::cout << num << ":  " << (dirty ? "dirty" : "clean") << std::endl;
+      context->cout_prefix() << num << ":  " << (dirty ? "dirty" : "clean") << std::endl;
       ceph_assert(!old_value.deleted());
       ceph_assert(dirty == old_value.dirty);
     } else {
-      std::cout << num << ":  got " << r << std::endl;
+      context->cout_prefix() << num << ":  got " << r << std::endl;
       ceph_assert(r == -ENOENT);
       ceph_assert(old_value.deleted());
     }
@@ -3364,7 +3668,7 @@ public:
     // FIXME: we could fail if we've ever removed a snap due to
     // the async snap trimming.
     can_fail = true;
-    std::cout << num << ": " << (blocking ? "cache_flush" : "cache_try_flush")
+    context->cout_prefix() << num << ": " << (blocking ? "cache_flush" : "cache_try_flush")
 	 << " oid " << oid << " snap " << snap << std::endl;
 
     if (snap >= 0) {
@@ -3404,7 +3708,7 @@ public:
     context->oid_flushing.erase(oid);
     context->oid_not_flushing.insert(oid);
     int r = completion->get_return_value();
-    std::cout << num << ":  got " << cpp_strerror(r) << std::endl;
+    context->cout_prefix() << num << ":  got " << cpp_strerror(r) << std::endl;
     if (r == 0) {
       context->update_object_version(oid, 0, snap);
     } else if (r == -EBUSY) {
@@ -3458,7 +3762,7 @@ public:
     } else {
       snap = -1;
     }
-    std::cout << num << ": cache_evict oid " << oid << " snap " << snap << std::endl;
+    context->cout_prefix() << num << ": cache_evict oid " << oid << " snap " << snap << std::endl;
 
     if (snap >= 0) {
       context->io_ctx.snap_set_read(context->snaps[snap]);
@@ -3489,7 +3793,7 @@ public:
     ceph_assert(completion->is_complete());
 
     int r = completion->get_return_value();
-    std::cout << num << ":  got " << cpp_strerror(r) << std::endl;
+    context->cout_prefix() << num << ":  got " << cpp_strerror(r) << std::endl;
     if (r == 0) {
       // yay!
     } else if (r == -EBUSY) {

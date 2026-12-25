@@ -1,0 +1,62 @@
+# The section list of the release notes. A note file gives the section
+# key, and the compiled document shows the title. An item has one of
+# these two forms:
+#
+#   key: Title
+#
+#   key:
+#     title: Title
+#     priority: 10
+#
+# The compiled document shows "Highlights" first, then the sections. A
+# section with a higher priority comes first. The default priority is 0.
+# A negative priority puts a section after the sections with priority 0.
+# The sections with the same priority are in the sort order of the keys.
+#
+# To add a section, add one item in the sort order of the keys. Use the
+# short form "key: Title" unless the section needs a priority. Use
+# lowercase letters, digits, "_" and "-" in the key. Give each section a
+# different title. Do not use the key "highlights" or the titles
+# "Highlights", "Links" and "Changelog". Run
+# "ReleaseNotes/generate-release-doc.py check" before you commit.
+sections:
+  bluestore: BlueStore
+  # The build, the packages and the supported platforms.
+  build: Build / Packaging
+  ceph-volume: ceph-volume
+  # cephadm and the orchestrator interface.
+  cephadm: Cephadm
+  # CephFS, the MDS, the clients, cephfs-mirror and the CephFS modules of
+  # the Manager.
+  cephfs: CephFS
+  cephx: cephx
+  crimson: Crimson
+  dashboard: Dashboard
+  # The tools and the procedures for developers.
+  development: Development
+  libcephsqlite: libcephsqlite
+  # The Manager and the modules that have no section of their own.
+  mgr: MGR
+  mon: Monitor
+  # The alerts, Prometheus and Grafana.
+  monitoring: Monitoring
+  nfs: NFS
+  nvmeof: NVMe-oF
+  osd: OSD
+  # RADOS as a whole: pools, placement groups, erasure coding, librados.
+  rados: RADOS
+  # RBD, librbd and rbd-mirror.
+  rbd: RBD
+  rgw: RGW
+  rook: Rook
+  # Security fixes and changes. It follows "Upgrading".
+  security:
+    title: Security
+    priority: 10
+  smb: SMB
+  telemetry: Telemetry
+  # What an operator must know or do before and during an upgrade. It is
+  # the first section after "Highlights".
+  upgrade:
+    title: Upgrading
+    priority: 20

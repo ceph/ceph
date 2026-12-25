@@ -1,7 +1,9 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "BitmapAllocator.h"
+#include <cstdint>
+#include "include/types.h" // for byte_u_t
 
 #define dout_context cct
 #define dout_subsys ceph_subsys_bluestore
@@ -12,7 +14,8 @@ BitmapAllocator::BitmapAllocator(CephContext* _cct,
 					 int64_t capacity,
 					 int64_t alloc_unit,
 					 std::string_view name) :
-    Allocator(name, capacity, alloc_unit),
+    AllocatorBase(name, capacity, alloc_unit),
+    AllocatorLevel02<AllocatorLevel01Loose>(_cct, name),
     cct(_cct)
 {
   ldout(cct, 10) << __func__ << " 0x" << std::hex << capacity << "/"
@@ -55,13 +58,38 @@ void BitmapAllocator::release(
     for (auto& [offset, len] : release_set) {
       ldout(cct, 10) << __func__ << " 0x" << std::hex << offset << "~" << len
                      << std::dec << dendl;
-      ceph_assert(offset + len <= (uint64_t)device_size);
+      ceph_assert(offset + len <= (uint64_t)device_size.load());
     }
   }
   _free_l2(release_set);
   ldout(cct, 10) << __func__ << " done" << dendl;
 }
 
+
+uint64_t BitmapAllocator::get_free_extents(
+  uint64_t range_begin,
+  uint64_t range_end,
+  size_t max_count,
+  free_extent_vector_t* out)
+{
+  return get_free_extents_internal(
+    range_begin, range_end, max_count,
+    [out](uint64_t offset, uint64_t length) {
+      out->emplace_back(offset, length);
+    });
+}
+
+int64_t BitmapAllocator::claim_range(
+  uint64_t offset,
+  uint64_t length,
+  PExtentVector* extents)
+{
+  if (length == 0) {
+    return 0;
+  }
+  check_claim_range_args(offset, length);
+  return claim_range_internal(offset, length, extents);
+}
 
 void BitmapAllocator::init_add_free(uint64_t offset, uint64_t length)
 {
@@ -71,7 +99,7 @@ void BitmapAllocator::init_add_free(uint64_t offset, uint64_t length)
   auto mas = get_min_alloc_size();
   uint64_t offs = round_up_to(offset, mas);
   uint64_t l = p2align(offset + length - offs, mas);
-  ceph_assert(offs + l <= (uint64_t)device_size);
+  ceph_assert(offs + l <= (uint64_t)device_size.load());
 
   _mark_free(offs, l);
   ldout(cct, 10) << __func__ << " done" << dendl;
@@ -83,9 +111,29 @@ void BitmapAllocator::init_rm_free(uint64_t offset, uint64_t length)
   auto mas = get_min_alloc_size();
   uint64_t offs = round_up_to(offset, mas);
   uint64_t l = p2align(offset + length - offs, mas);
-  ceph_assert(offs + l <= (uint64_t)device_size);
+  ceph_assert(offs + l <= (uint64_t)device_size.load());
   _mark_allocated(offs, l);
   ldout(cct, 10) << __func__ << " done" << dendl;
+}
+
+void BitmapAllocator::expand(int64_t new_size)
+{
+  std::lock_guard l(expand_lock);
+  int64_t old_size = get_capacity();
+  ceph_assert(new_size >= old_size);
+
+  if (new_size == old_size) {
+    return;
+  }
+
+  ldout(cct, 1) << __func__ << " expanding from 0x" << std::hex << old_size
+                << " to 0x" << new_size << std::dec << dendl;
+
+  Allocator::expand(new_size);
+  AllocatorLevel02::expand(new_size, old_size);
+
+  ldout(cct, 1) << __func__ << " expansion complete, available=0x"
+                << std::hex << get_available() << std::dec << dendl;
 }
 
 void BitmapAllocator::shutdown()

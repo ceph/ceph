@@ -8,6 +8,14 @@ release = 'dev'
 
 exclude_patterns = ['**/.#*', '**/*~']
 
+# The extension ceph_release_notes gives the directive of ceph-news(7).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                'doc', '_ext'))
+extensions = ['ceph_release_notes']
+# Show the target URL of each link. Without this setting, an old Sphinx
+# writes only the text of a link.
+man_show_urls = True
+
 
 def _get_description(fname, base):
     with open(fname) as f:

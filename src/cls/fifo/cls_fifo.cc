@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 /** \file
  *
@@ -12,10 +12,9 @@
 #include <optional>
 #include <string>
 
-#undef FMT_HEADER_ONLY
-#define FMT_HEADER_ONLY 1
 #include <fmt/format.h>
 
+#include "common/Formatter.h"
 #include "include/buffer.h"
 #include "include/types.h"
 
@@ -55,6 +54,16 @@ struct entry_header {
     decode(mtime, bl);
     DECODE_FINISH(bl);
   }
+  void dump(ceph::Formatter *f) const {
+    f->dump_stream("mtime") << mtime;
+  }
+  static std::list<entry_header> generate_test_instances() {
+    std::list<entry_header> ls;
+    ls.emplace_back();
+    ls.emplace_back();
+    ls.back().mtime = ceph::real_clock::now();
+    return ls;
+  }
 };
 WRITE_CLASS_ENCODER(entry_header)
 
@@ -76,8 +85,7 @@ std::string new_oid_prefix(std::string id, std::optional<std::string>& val)
 }
 
 int write_header(cls_method_context_t hctx,
-		 info& header,
-		 bool inc_ver = true)
+		 info& header)
 {
   static constexpr auto HEADER_INSTANCE_SIZE = 16;
   if (header.version.instance.empty()) {
@@ -85,9 +93,6 @@ int write_header(cls_method_context_t hctx,
     buf[HEADER_INSTANCE_SIZE] = 0;
     cls_gen_rand_base64(buf, sizeof(buf) - 1);
     header.version.instance = buf;
-  }
-  if (inc_ver) {
-    ++header.version.ver;
   }
   ceph::buffer::list bl;
   encode(header, bl);
@@ -117,7 +122,6 @@ int read_part_header(cls_method_context_t hctx,
   std::ostringstream ss;
   ss << part_header->max_time;
   CLS_LOG(5, "%s:%d read part_header:\n"
-	  "\ttag=%s\n"
 	  "\tmagic=0x%" PRIx64 "\n"
 	  "\tmin_ofs=%" PRId64 "\n"
 	  "\tlast_ofs=%" PRId64 "\n"
@@ -126,7 +130,6 @@ int read_part_header(cls_method_context_t hctx,
 	  "\tmax_index=%" PRId64 "\n"
 	  "\tmax_time=%s\n",
 	  __PRETTY_FUNCTION__, __LINE__,
-	  part_header->tag.c_str(),
 	  part_header->magic,
 	  part_header->min_ofs,
 	  part_header->last_ofs,
@@ -300,7 +303,7 @@ int create_meta(cls_method_context_t hctx,
   header.params.max_entry_size = op.max_entry_size;
   header.params.full_size_threshold = op.max_part_size - op.max_entry_size - part_entry_overhead;
 
-  r = write_header(hctx, header, false);
+  r = write_header(hctx, header);
   if (r < 0) {
     CLS_ERR("%s: failed to write header: r=%d", __PRETTY_FUNCTION__, r);
     return r;
@@ -344,19 +347,16 @@ int update_meta(cls_method_context_t hctx, ceph::buffer::list* in,
     .journal_entries_rm(
       std::move(op.journal_entries_rm));
 
-  auto err = header.apply_update(u);
-  if (err) {
-    std::ostringstream ss;
-    ss << u;
-    CLS_ERR("%s: %s: %s", __PRETTY_FUNCTION__, err->c_str(),
-	    ss.str().c_str());
-    return -EINVAL;
-  }
-
-  r = write_header(hctx, header);
-  if (r < 0) {
-    CLS_ERR("%s: failed to write header: r=%d", __PRETTY_FUNCTION__, r);
-    return r;
+  auto changed = header.apply_update(u);
+  if (changed) {
+    r = write_header(hctx, header);
+    if (r < 0) {
+      CLS_ERR("%s: failed to write header: r=%d", __PRETTY_FUNCTION__, r);
+      return r;
+    }
+  } else {
+    CLS_LOG(10, "%s: No change, nothing to write.",
+	    __PRETTY_FUNCTION__);
   }
 
   return 0;
@@ -406,11 +406,6 @@ int init_part(cls_method_context_t hctx, ceph::buffer::list* in,
 
   std::uint64_t size;
 
-  if (op.tag.empty()) {
-    CLS_ERR("%s: tag required", __PRETTY_FUNCTION__);
-    return -EINVAL;
-  }
-
   int r = cls_cxx_stat2(hctx, &size, nullptr);
   if (r < 0 && r != -ENOENT) {
     CLS_ERR("ERROR: %s: cls_cxx_stat2() on obj returned %d", __PRETTY_FUNCTION__, r);
@@ -424,8 +419,7 @@ int init_part(cls_method_context_t hctx, ceph::buffer::list* in,
       return r;
     }
 
-    if (!(part_header.tag == op.tag &&
-          part_header.params == op.params)) {
+    if (!(part_header.params == op.params)) {
       CLS_ERR("%s: failed to re-create existing part with different "
 	      "params", __PRETTY_FUNCTION__);
       return -EEXIST;
@@ -436,7 +430,6 @@ int init_part(cls_method_context_t hctx, ceph::buffer::list* in,
 
   part_header part_header;
 
-  part_header.tag = op.tag;
   part_header.params = op.params;
 
   part_header.min_ofs = CLS_FIFO_MAX_PART_HEADER_SIZE;
@@ -475,21 +468,11 @@ int push_part(cls_method_context_t hctx, ceph::buffer::list* in,
     return -EINVAL;
   }
 
-  if (op.tag.empty()) {
-    CLS_ERR("%s: tag required", __PRETTY_FUNCTION__);
-    return -EINVAL;
-  }
-
   part_header part_header;
   int r = read_part_header(hctx, &part_header);
   if (r < 0) {
     CLS_ERR("%s: failed to read part header", __PRETTY_FUNCTION__);
     return r;
-  }
-
-  if (!(part_header.tag == op.tag)) {
-    CLS_ERR("%s: bad tag", __PRETTY_FUNCTION__);
-    return -EINVAL;
   }
 
   std::uint64_t effective_len = op.total_len + op.data_bufs.size() *
@@ -782,12 +765,6 @@ int trim_part(cls_method_context_t hctx,
     return r;
   }
 
-  if (op.tag &&
-      !(part_header.tag == *op.tag)) {
-    CLS_ERR("%s: bad tag", __PRETTY_FUNCTION__);
-    return -EINVAL;
-  }
-
   if (op.ofs < part_header.min_ofs) {
     return 0;
   }
@@ -866,12 +843,6 @@ int list_part(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
 
-  if (op.tag &&
-      !(part_header.tag == *op.tag)) {
-    CLS_ERR("%s: bad tag", __PRETTY_FUNCTION__);
-    return -EINVAL;
-  }
-
   EntryReader reader(hctx, part_header, op.ofs);
 
   if (op.ofs >= part_header.min_ofs &&
@@ -884,8 +855,6 @@ int list_part(cls_method_context_t hctx, ceph::buffer::list* in,
   }
 
   op::list_part_reply reply;
-
-  reply.tag = part_header.tag;
 
   auto max_entries = std::min(op.max_entries, op::MAX_LIST_ENTRIES);
 
@@ -944,7 +913,7 @@ int get_part_info(cls_method_context_t hctx, ceph::buffer::list *in,
 CLS_INIT(fifo)
 {
   using namespace rados::cls::fifo;
-  CLS_LOG(10, "Loaded fifo class!");
+  CLS_LOG(0, "Loaded fifo class!");
 
   cls_handle_t h_class;
   cls_method_handle_t h_create_meta;
@@ -956,38 +925,18 @@ CLS_INIT(fifo)
   cls_method_handle_t h_list_part;
   cls_method_handle_t h_get_part_info;
 
-  cls_register(op::CLASS, &h_class);
-  cls_register_cxx_method(h_class, op::CREATE_META,
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          create_meta, &h_create_meta);
+  using namespace rados::cls::fifo;
+  cls_register(ClassId::name, &h_class);
+  ClassRegistrar<ClassId> cls(h_class);
 
-  cls_register_cxx_method(h_class, op::GET_META,
-                          CLS_METHOD_RD,
-                          get_meta, &h_get_meta);
-
-  cls_register_cxx_method(h_class, op::UPDATE_META,
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          update_meta, &h_update_meta);
-
-  cls_register_cxx_method(h_class, op::INIT_PART,
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          init_part, &h_init_part);
-
-  cls_register_cxx_method(h_class, op::PUSH_PART,
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          push_part, &h_push_part);
-
-  cls_register_cxx_method(h_class, op::TRIM_PART,
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          trim_part, &h_trim_part);
-
-  cls_register_cxx_method(h_class, op::LIST_PART,
-                          CLS_METHOD_RD,
-                          list_part, &h_list_part);
-
-  cls_register_cxx_method(h_class, op::GET_PART_INFO,
-                          CLS_METHOD_RD,
-                          get_part_info, &h_get_part_info);
+  cls.register_cxx_method(method::create_meta,   create_meta,   &h_create_meta);
+  cls.register_cxx_method(method::get_meta,      get_meta,      &h_get_meta);
+  cls.register_cxx_method(method::update_meta,   update_meta,   &h_update_meta);
+  cls.register_cxx_method(method::init_part,     init_part,     &h_init_part);
+  cls.register_cxx_method(method::push_part,     push_part,     &h_push_part);
+  cls.register_cxx_method(method::trim_part,     trim_part,     &h_trim_part);
+  cls.register_cxx_method(method::list_part,     list_part,     &h_list_part);
+  cls.register_cxx_method(method::get_part_info, get_part_info, &h_get_part_info);
 
   /* calculate entry overhead */
   struct entry_header entry_header;

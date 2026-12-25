@@ -9,19 +9,19 @@
 Synopsis
 ========
 
-| **ceph-kvstore-tool** <leveldb|rocksdb|bluestore-kv> <store path> *command* [args...]
+| **ceph-kvstore-tool** <rocksdb|bluestore-kv> <store path> *command* [args...]
 
 
 Description
 ===========
 
 :program:`ceph-kvstore-tool` is a kvstore manipulation tool. It allows users to manipulate
-leveldb/rocksdb's data (like OSD's omap) offline.
+RocksDB's data (like OSD's omap) offline.
 
 Commands
 ========
 
-:program:`ceph-kvstore-tool` utility uses many commands for debugging purpose
+:program:`ceph-kvstore-tool` utility uses many commands for debugging purposes
 which are as follows:
 
 :command:`list [prefix]`
@@ -57,9 +57,12 @@ which are as follows:
 :command:`rm-prefix <prefix>`
     Remove all KV pairs stored with the URL encoded prefix.
 
-:command:`store-copy <path> [num-keys-per-tx]`
+:command:`store-copy <path> [num-keys-per-tx] [store-type]`
     Copy all KV pairs to another directory specified by ``path``. 
     [num-keys-per-tx] is the number of KV pairs copied for a transaction.
+    [store-type] is the type of the new store, by default the type of the
+    source store. A ``bluestore-kv`` store cannot be created, so copying
+    from ``bluestore-kv`` needs a type such as ``rocksdb``.
 
 :command:`store-crc <path>`
     Store CRC of all KV pairs to a file specified by ``path``.
@@ -82,7 +85,7 @@ which are as follows:
 
 :command:`stats`
     Prints statistics from underlying key-value database. This is only for informative purposes.
-    Format and information content may vary between releases. For RocksDB information includes
+    Format and information content may vary between releases. For RocksDB, information includes
     compactions stats, performance counters, memory usage and internal RocksDB stats. 
 
 :command:`histogram`

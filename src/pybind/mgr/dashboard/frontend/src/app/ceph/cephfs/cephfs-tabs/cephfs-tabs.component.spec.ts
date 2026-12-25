@@ -2,10 +2,9 @@ import { HttpClientTestingModule } from '@angular/common/http/testing';
 import { Component, Input } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 
-import { TreeModule } from '@circlon/angular-tree-component';
 import { NgbNavModule } from '@ng-bootstrap/ng-bootstrap';
 import _ from 'lodash';
-import { ToastrModule } from 'ngx-toastr';
+
 import { of } from 'rxjs';
 
 import { CephfsService } from '~/app/shared/api/cephfs.service';
@@ -72,20 +71,14 @@ describe('CephfsTabsComponent', () => {
     component.softRefresh();
   };
 
-  @Component({ selector: 'cd-cephfs-chart', template: '' })
+  @Component({ selector: 'cd-cephfs-chart', template: '', standalone: false })
   class CephfsChartStubComponent {
     @Input()
     mdsCounter: any;
   }
 
   configureTestBed({
-    imports: [
-      SharedModule,
-      NgbNavModule,
-      HttpClientTestingModule,
-      TreeModule,
-      ToastrModule.forRoot()
-    ],
+    imports: [SharedModule, NgbNavModule, HttpClientTestingModule],
     declarations: [
       CephfsTabsComponent,
       CephfsChartStubComponent,
@@ -165,6 +158,26 @@ describe('CephfsTabsComponent', () => {
     expect(service.getTabs).toHaveBeenCalledTimes(0);
     expect(component.details).not.toBe(oldDetails);
     expect(component.clients).not.toBe(oldClients);
+  });
+
+  it('should keep default values on tab change before the api response', () => {
+    component['subscribeInterval'] = () => undefined;
+    selectFs(2, 'otherMds');
+    const { clients, details } = component;
+    expect(() => component.softRefresh()).not.toThrow();
+    expect(component.clients).toBe(clients);
+    expect(component.details).toBe(details);
+    expect(component.clients.data).toEqual([]);
+  });
+
+  it('should not show data of the previous file system on tab change', () => {
+    selectFs(2, 'otherMds');
+    expect(component.details.name).toBe('someFs');
+    component['subscribeInterval'] = () => undefined;
+    selectFs(3, 'anotherMds');
+    component.softRefresh();
+    expect(component.details.name).toBe('');
+    expect(component.clients.data).toEqual([]);
   });
 
   describe('handling of id change', () => {

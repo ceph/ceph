@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -12,12 +13,11 @@
  * 
  */
 
-
-#include "MDSRank.h"
-
 #include "MDSContext.h"
+#include "MDSRank.h"
+#include "MDLog.h"
 
-#include "common/dout.h"
+#include "common/debug.h"
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mds
 
@@ -101,6 +101,16 @@ void MDSIOContextBase::complete(int r) {
   // lock here when MDSContext::complete would otherwise assume the lock is
   // already acquired.
   std::lock_guard l(mds->mds_lock);
+  complete_locked(r);
+}
+
+void MDSIOContextBase::complete_locked(int r) {
+  MDSRank *mds = get_mds();
+
+  /* Journal and object IO completions are the one large consumer of mds_lock
+   * that message dispatch does not account for; without this the phase totals
+   * fall well short of the time the lock is held on a write-heavy rank. */
+  MDSPhaseTracker::Timer phase_timer(&mds->phase_tracker, l_mdsp_io_completion);
 
   if (mds->is_daemon_stopping()) {
     dout(4) << "MDSIOContextBase::complete: dropping for stopping "
@@ -111,7 +121,7 @@ void MDSIOContextBase::complete(int r) {
   // It's possible that the osd op requests will be stuck and then times out
   // after "rados_osd_op_timeout", the mds won't know what we should it, just
   // respawn it.
-  if (r == -CEPHFS_EBLOCKLISTED || r == -CEPHFS_ETIMEDOUT) {
+  if (r == -EBLOCKLISTED || r == -ETIMEDOUT) {
     derr << "MDSIOContextBase: failed with " << r << ", restarting..." << dendl;
     mds->respawn();
   } else {
@@ -129,6 +139,11 @@ void MDSLogContextBase::complete(int r) {
   mdlog->set_safe_pos(safe_pos);
 }
 
+void MDSLogContextBase::complete_safe_locked() {
+  // frees this
+  complete_locked(0);
+}
+
 void MDSIOContextWrapper::finish(int r)
 {
   fin->complete(r);
@@ -137,9 +152,11 @@ void MDSIOContextWrapper::finish(int r)
 void C_IO_Wrapper::complete(int r)
 {
   if (async) {
+    dout(20) << "C_IO_Wrapper::complete " << r << " async" << dendl;
     async = false;
     get_mds()->finisher->queue(this, r);
   } else {
+    dout(20) << "C_IO_Wrapper::complete " << r << " sync" << dendl;
     MDSIOContext::complete(r);
   }
 }

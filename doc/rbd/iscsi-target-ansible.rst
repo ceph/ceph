@@ -2,16 +2,23 @@
 Configuring the iSCSI Target using Ansible
 ==========================================
 
+.. meta::
+   :description: Install the Ceph iSCSI gateway with ceph-ansible: list the gateway nodes in the inventory, set the pool and API variables in iscsigws.yml, run the playbook, and manage or purge the configuration.
+   :ceph-page-type: procedure
+
+.. include:: iscsi-deprecation.inc.rst
+
 The Ceph iSCSI gateway is the iSCSI target node and also a Ceph client
 node. The Ceph iSCSI gateway can be provisioned on dedicated node
-or be colocated on a Ceph Object Store Disk (OSD) node. The following steps will
-install and configure the Ceph iSCSI gateway for basic operation.
+or be colocated on a node that runs :term:`Ceph OSD` daemons. The following
+steps will install and configure the Ceph iSCSI gateway for basic operation.
 
 **Requirements:**
 
 -  A running Ceph Luminous (12.2.x) cluster or newer
 
--  Red Hat Enterprise Linux/CentOS 7.5 (or newer); Linux kernel v4.16 (or newer)
+-  Linux kernel v4.16 (or newer), or Enterprise Linux (EL) 7.5 (or
+   newer), in which the required iSCSI support is backported
 
 -  The ``ceph-iscsi`` package installed on all the iSCSI gateway nodes
 
@@ -49,29 +56,17 @@ advanced variables.
 +--------------------------------------+--------------------------------------+
 | Variable                             | Meaning/Purpose                      |
 +======================================+======================================+
-| ``seed_monitor``                     | Each gateway needs access to the     |
-|                                      | ceph cluster for rados and rbd       |
-|                                      | calls. This means the iSCSI gateway  |
-|                                      | must have an appropriate             |
-|                                      | ``/etc/ceph/`` directory defined.    |
-|                                      | The ``seed_monitor`` host is used to |
-|                                      | populate the iSCSI gateway’s         |
-|                                      | ``/etc/ceph/`` directory.            |
+| ``iscsi_pool_name``                  | Pool that holds the ``gateway.conf`` |
+|                                      | configuration object. The default is |
+|                                      | ``rbd``.                             |
 +--------------------------------------+--------------------------------------+
-| ``cluster_name``                     | Define a custom storage cluster      |
-|                                      | name.                                |
+| ``copy_admin_key``                   | If ``True`` (the default), copy the  |
+|                                      | ``client.admin`` keyring to each     |
+|                                      | gateway.                             |
 +--------------------------------------+--------------------------------------+
-| ``gateway_keyring``                  | Define a custom keyring name.        |
-+--------------------------------------+--------------------------------------+
-| ``deploy_settings``                  | If set to ``true``, then deploy the  |
-|                                      | settings when the playbook is ran.   |
-+--------------------------------------+--------------------------------------+
-| ``perform_system_checks``            | This is a boolean value that checks  |
-|                                      | for multipath and lvm configuration  |
-|                                      | settings on each gateway. It must be |
-|                                      | set to true for at least the first   |
-|                                      | run to ensure multipathd and lvm are |
-|                                      | configured properly.                 |
+| ``generate_crt``                     | If ``True``, generate a self-signed  |
+|                                      | certificate for the API. The default |
+|                                      | is ``False``.                        |
 +--------------------------------------+--------------------------------------+
 | ``api_user``                         | The user name for the API. The       |
 |                                      | default is `admin`.                  |
@@ -134,7 +129,7 @@ Perform the following steps on the Ansible installer node.
 The ``ceph-iscsi`` package installs the configuration management
 logic and a Systemd service called ``rbd-target-api``. When the Systemd
 service is enabled, the ``rbd-target-api`` will start at boot time and
-will restore the Linux IO state. The Ansible playbook disables the
+will restore the Linux-IO (LIO) state. The Ansible playbook disables the
 target service during the deployment. Below are the outcomes of when
 interacting with the ``rbd-target-api`` Systemd service.
 
@@ -161,8 +156,9 @@ interacting with the ``rbd-target-api`` Systemd service.
 
 The ``ceph-ansible`` package provides an Ansible playbook to
 remove the iSCSI gateway configuration and related RBD images. The
-Ansible playbook is ``/usr/share/ceph-ansible/purge_gateways.yml``. When
-this Ansible playbook is ran a prompted for the type of purge to
+Ansible playbook is
+``/usr/share/ceph-ansible/infrastructure-playbooks/purge-iscsi-gateways.yml``.
+When this Ansible playbook is ran a prompted for the type of purge to
 perform:
 
 *lio* :
@@ -190,7 +186,7 @@ correct mode is chosen, this operation will delete data.
 
 ::
 
-    [root@rh7-iscsi-client ceph-ansible]# ansible-playbook purge_gateways.yml
+    [root@rh7-iscsi-client ceph-ansible]# ansible-playbook infrastructure-playbooks/purge-iscsi-gateways.yml
     Which configuration elements should be purged? (all, lio or abort) [abort]: all
 
 

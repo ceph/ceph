@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin object stat` now shows the retention mode, retain-until
+          date and legal hold status of an object in the `retention` and
+          `legal_hold` fields. Previously these attributes appeared as unreadable
+          bytes under `attrs`. See
+          [issue 83254](https://tracker.ceph.com/issues/83254).

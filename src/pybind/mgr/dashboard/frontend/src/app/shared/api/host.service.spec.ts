@@ -2,14 +2,29 @@ import { HttpClientTestingModule, HttpTestingController } from '@angular/common/
 import { fakeAsync, TestBed, tick } from '@angular/core/testing';
 
 import { configureTestBed } from '~/testing/unit-test-helper';
+import { CdTableFetchDataContext } from '../models/cd-table-fetch-data-context';
+import { OrchestratorService } from './orchestrator.service';
+import { DeviceService } from '../services/device.service';
 import { HostService } from './host.service';
 
 describe('HostService', () => {
   let service: HostService;
   let httpTesting: HttpTestingController;
 
+  const deviceServiceStub = {
+    prepareDevice: (device: any) => device
+  };
+
+  const orchestratorServiceStub = {
+    getTableActionDisableDesc: jasmine.createSpy('getTableActionDisableDesc').and.returnValue(false)
+  };
+
   configureTestBed({
-    providers: [HostService],
+    providers: [
+      HostService,
+      { provide: DeviceService, useValue: deviceServiceStub },
+      { provide: OrchestratorService, useValue: orchestratorServiceStub }
+    ],
     imports: [HttpClientTestingModule]
   });
 
@@ -26,14 +41,29 @@ describe('HostService', () => {
     expect(service).toBeTruthy();
   });
 
-  it('should call list', fakeAsync(() => {
-    let result;
-    service.list('true').subscribe((resp) => (result = resp));
-    const req = httpTesting.expectOne('api/host?facts=true');
+  it('should call list with include_service_instances=false by default', fakeAsync(() => {
+    let result: any[] = [{}, {}];
+    const hostContext = new CdTableFetchDataContext(() => undefined);
+    service.list(hostContext.toParams(), 'true').subscribe((resp) => (result = resp));
+    const req = httpTesting.expectOne(
+      'api/host?offset=0&limit=10&search=&sort=%2Bname&facts=true&include_service_instances=false'
+    );
     expect(req.request.method).toBe('GET');
-    req.flush(['foo', 'bar']);
+    req.flush([{ foo: 1 }, { bar: 2 }]);
     tick();
-    expect(result).toEqual(['foo', 'bar']);
+    expect(result[0].foo).toEqual(1);
+    expect(result[1].bar).toEqual(2);
+  }));
+
+  it('should call list with include_service_instances=true when requested', fakeAsync(() => {
+    const hostContext = new CdTableFetchDataContext(() => undefined);
+    service.list(hostContext.toParams(), 'true', true).subscribe();
+    const req = httpTesting.expectOne(
+      'api/host?offset=0&limit=10&search=&sort=%2Bname&facts=true&include_service_instances=true'
+    );
+    expect(req.request.method).toBe('GET');
+    req.flush([]);
+    tick();
   }));
 
   it('should make a GET request on the devices endpoint when requesting devices', () => {
@@ -52,7 +82,8 @@ describe('HostService', () => {
       labels: ['foo', 'bar'],
       maintenance: true,
       update_labels: true,
-      drain: false
+      drain: false,
+      zap_osd_devices: false
     });
   }));
 
@@ -65,7 +96,22 @@ describe('HostService', () => {
       labels: null,
       maintenance: false,
       update_labels: false,
-      drain: true
+      drain: true,
+      zap_osd_devices: false
+    });
+  }));
+
+  it('should test host drain call with zap OSD devices', fakeAsync(() => {
+    service.update('host0', false, [], false, false, true, true).subscribe();
+    const req = httpTesting.expectOne('api/host/host0');
+    expect(req.request.method).toBe('PUT');
+    expect(req.request.body).toEqual({
+      force: false,
+      labels: [],
+      maintenance: false,
+      update_labels: false,
+      drain: true,
+      zap_osd_devices: true
     });
   }));
 
@@ -87,5 +133,33 @@ describe('HostService', () => {
     service.inventoryList(true).subscribe();
     req = httpTesting.expectOne('ui-api/host/inventory?refresh=true');
     expect(req.request.method).toBe('GET');
+  });
+
+  describe('memory helpers', () => {
+    it('getTotalMemoryBytes converts kb to bytes', () => {
+      expect(service.getTotalMemoryBytes({ memory_total_kb: 1024 })).toBe(1048576);
+      expect(service.getTotalMemoryBytes({ memory_total_kb: '2048' })).toBe(2097152);
+    });
+
+    it('getTotalMemoryBytes returns undefined for missing values', () => {
+      expect(service.getTotalMemoryBytes({})).toBeUndefined();
+      expect(service.getTotalMemoryBytes({ memory_total_kb: 'n/a' })).toBeUndefined();
+      expect(service.getTotalMemoryBytes()).toBeUndefined();
+    });
+
+    it('getHostsTotalMemoryBytes sums raw bytes and skips invalid hosts', () => {
+      expect(
+        service.getHostsTotalMemoryBytes([
+          { memory_total_kb: 1024 },
+          { memory_total_kb: undefined },
+          { memory_total_kb: 2048 }
+        ])
+      ).toBe(1048576 + 2097152);
+    });
+
+    it('getHostsTotalMemoryBytes returns undefined when no host has memory', () => {
+      expect(service.getHostsTotalMemoryBytes([])).toBeUndefined();
+      expect(service.getHostsTotalMemoryBytes([{ memory_total_kb: 'bad' }])).toBeUndefined();
+    });
   });
 });

@@ -1,12 +1,25 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include <utility>
 #include <functional>
 
+#include <fmt/ostream.h>
+
 #include "crimson/common/log.h"
 
 #include "crimson/os/seastore/object_data_handler.h"
+
+// declared ahead of the logging functions below so the consteval {fmt}
+// check can see them at the call sites.
+#if FMT_VERSION >= 90000
+template <> struct fmt::formatter<crimson::os::seastore::overwrite_range_t>
+  : fmt::ostream_formatter {};
+template <> struct fmt::formatter<crimson::os::seastore::data_t>
+  : fmt::ostream_formatter {};
+template <> struct fmt::formatter<crimson::os::seastore::edge_t>
+  : fmt::ostream_formatter {};
+#endif
 
 namespace {
   seastar::logger& logger() {
@@ -22,624 +35,41 @@ namespace crimson::os::seastore {
 using context_t = ObjectDataHandler::context_t;
 using get_iertr = ObjectDataHandler::write_iertr;
 
-auto read_pin(
-  context_t ctx,
-  LBAPinRef pin) {
-  return ctx.tm.pin_to_extent<ObjectDataBlock>(
-    ctx.t,
-    std::move(pin)
-  ).handle_error_interruptible(
-    get_iertr::pass_further{},
-    crimson::ct_error::assert_all{ "read_pin: invalid error" }
-  );
+ceph::bufferlist ObjectDataBlock::get_delta() {
+  ceph::bufferlist bl;
+  encode(delta, bl);
+  return bl;
 }
 
-/**
- * extent_to_write_t
- *
- * Encapsulates extents to be written out using do_insertions.
- * Indicates a zero/existing extent or a data extent based on whether
- * to_write is populate.
- * The meaning of existing_paddr is that the new extent to be
- * written is the part of exising extent on the disk. existing_paddr
- * must be absolute.
- */
-struct extent_to_write_t {
-  enum class type_t {
-    DATA,
-    ZERO,
-    EXISTING,
-  };
-
-  type_t type;
-  laddr_t addr;
-  extent_len_t len;
-  /// non-nullopt if and only if type == DATA
-  std::optional<bufferlist> to_write;
-  /// non-nullopt if and only if type == EXISTING
-  std::optional<paddr_t> existing_paddr;
-
-  extent_to_write_t(const extent_to_write_t &) = default;
-  extent_to_write_t(extent_to_write_t &&) = default;
-
-  bool is_data() const {
-    return type == type_t::DATA;
-  }
-
-  bool is_zero() const {
-    return type == type_t::ZERO;
-  }
-
-  bool is_existing() const {
-    return type == type_t::EXISTING;
-  }
-
-  laddr_t get_end_addr() const {
-    return addr + len;
-  }
-
-  static extent_to_write_t create_data(
-      laddr_t addr, bufferlist to_write) {
-    return extent_to_write_t(addr, to_write);
-  }
-
-  static extent_to_write_t create_zero(
-      laddr_t addr, extent_len_t len) {
-    return extent_to_write_t(addr, len);
-  }
-
-  static extent_to_write_t create_existing(
-      laddr_t addr, paddr_t existing_paddr, extent_len_t len) {
-    return extent_to_write_t(addr, existing_paddr, len);
-  }
-
-private:
-  extent_to_write_t(laddr_t addr, bufferlist to_write)
-    : type(type_t::DATA), addr(addr), len(to_write.length()),
-      to_write(to_write) {}
-
-  extent_to_write_t(laddr_t addr, extent_len_t len)
-    : type(type_t::ZERO), addr(addr), len(len) {}
-
-  extent_to_write_t(laddr_t addr, paddr_t existing_paddr, extent_len_t len)
-    : type(type_t::EXISTING), addr(addr), len(len),
-      to_write(std::nullopt), existing_paddr(existing_paddr) {}
-};
-using extent_to_write_list_t = std::list<extent_to_write_t>;
-
-/**
- * append_extent_to_write
- *
- * Appends passed extent_to_write_t maintaining invariant that the
- * list may not contain consecutive zero elements by checking and
- * combining them.
- */
-void append_extent_to_write(
-  extent_to_write_list_t &to_write, extent_to_write_t &&to_append)
-{
-  assert(to_write.empty() ||
-         to_write.back().get_end_addr() == to_append.addr);
-  if (to_write.empty() ||
-      to_write.back().is_data() ||
-      to_append.is_data() ||
-      to_write.back().type != to_append.type) {
-    to_write.push_back(std::move(to_append));
-  } else {
-    to_write.back().len += to_append.len;
+void ObjectDataBlock::apply_delta(const ceph::bufferlist &bl) {
+  auto biter = bl.begin();
+  decltype(delta) deltas;
+  decode(deltas, biter);
+  for (auto &&d : deltas) {
+    auto iter = d.bl.cbegin();
+    iter.copy(d.len, get_bptr().c_str() + d.offset);
+    modified_region.union_insert(d.offset, d.len);
   }
 }
-
-/**
- * splice_extent_to_write
- *
- * splices passed extent_to_write_list_t maintaining invariant that the
- * list may not contain consecutive zero elements by checking and
- * combining them.
- */
-void splice_extent_to_write(
-  extent_to_write_list_t &to_write, extent_to_write_list_t &&to_splice)
-{
-  if (!to_splice.empty()) {
-    append_extent_to_write(to_write, std::move(to_splice.front()));
-    to_splice.pop_front();
-    to_write.splice(to_write.end(), std::move(to_splice));
-  }
-}
-
-/// Removes extents/mappings in pins
-ObjectDataHandler::write_ret do_removals(
-  context_t ctx,
-  lba_pin_list_t &pins)
-{
-  return trans_intr::do_for_each(
-    pins,
-    [ctx](auto &pin) {
-      LOG_PREFIX(object_data_handler.cc::do_removals);
-      DEBUGT("decreasing ref: {}",
-	     ctx.t,
-	     pin->get_key());
-      return ctx.tm.dec_ref(
-	ctx.t,
-	pin->get_key()
-      ).si_then(
-	[](auto){},
-	ObjectDataHandler::write_iertr::pass_further{},
-	crimson::ct_error::assert_all{
-	  "object_data_handler::do_removals invalid error"
-	}
-      );
-    });
-}
-
-/// Creates zero/data extents in to_write
-ObjectDataHandler::write_ret do_insertions(
-  context_t ctx,
-  extent_to_write_list_t &to_write)
-{
-  return trans_intr::do_for_each(
-    to_write,
-    [ctx](auto &region) {
-      LOG_PREFIX(object_data_handler.cc::do_insertions);
-      if (region.is_data()) {
-	assert_aligned(region.addr);
-	assert_aligned(region.len);
-	ceph_assert(region.len == region.to_write->length());
-	DEBUGT("allocating extent: {}~{}",
-	       ctx.t,
-	       region.addr,
-	       region.len);
-	return ctx.tm.alloc_extent<ObjectDataBlock>(
-	  ctx.t,
-	  region.addr,
-	  region.len
-	).si_then([&region](auto extent) {
-	  if (extent->get_laddr() != region.addr) {
-	    logger().debug(
-	      "object_data_handler::do_insertions alloc got addr {},"
-	      " should have been {}",
-	      extent->get_laddr(),
-	      region.addr);
-	  }
-	  ceph_assert(extent->get_laddr() == region.addr);
-	  ceph_assert(extent->get_length() == region.len);
-	  auto iter = region.to_write->cbegin();
-	  iter.copy(region.len, extent->get_bptr().c_str());
-	  return ObjectDataHandler::write_iertr::now();
-	});
-      } else if (region.is_zero()) {
-	DEBUGT("reserving: {}~{}",
-	       ctx.t,
-	       region.addr,
-	       region.len);
-	return ctx.tm.reserve_region(
-	  ctx.t,
-	  region.addr,
-	  region.len
-	).si_then([FNAME, ctx, &region](auto pin) {
-	  ceph_assert(pin->get_length() == region.len);
-	  if (pin->get_key() != region.addr) {
-	    ERRORT(
-	      "inconsistent laddr: pin: {} region {}",
-	      ctx.t,
-	      pin->get_key(),
-	      region.addr);
-	  }
-	  ceph_assert(pin->get_key() == region.addr);
-	  return ObjectDataHandler::write_iertr::now();
-	});
-      } else {
-	ceph_assert(region.is_existing());
-	DEBUGT("map existing extent: laddr {} len {} {}",
-	       ctx.t, region.addr, region.len, *region.existing_paddr);
-	return ctx.tm.map_existing_extent<ObjectDataBlock>(
-	  ctx.t, region.addr, *region.existing_paddr, region.len
-	).handle_error_interruptible(
-	  TransactionManager::alloc_extent_iertr::pass_further{},
-	  Device::read_ertr::assert_all{"ignore read error"}
-	).si_then([FNAME, ctx, &region](auto extent) {
-	  if (extent->get_laddr() != region.addr) {
-	    ERRORT(
-	      "inconsistent laddr: extent: {} region {}",
-	      ctx.t,
-	      extent->get_laddr(),
-	      region.addr);
-	  }
-	  ceph_assert(extent->get_laddr() == region.addr);
-	  return ObjectDataHandler::write_iertr::now();
-	});
-      }
-    });
-}
-
-enum class overwrite_operation_t {
-  UNKNOWN,
-  OVERWRITE_ZERO,           // fill unaligned data with zero
-  MERGE_EXISTING,           // if present, merge data with the clean/pending extent
-  SPLIT_EXISTING,           // split the existing extent, and fill unaligned data
-};
-
-std::ostream& operator<<(
-  std::ostream &out,
-  const overwrite_operation_t &operation)
-{
-  switch (operation) {
-  case overwrite_operation_t::UNKNOWN:
-    return out << "UNKNOWN";
-  case overwrite_operation_t::OVERWRITE_ZERO:
-    return out << "OVERWRITE_ZERO";
-  case overwrite_operation_t::MERGE_EXISTING:
-    return out << "MERGE_EXISTING";
-  case overwrite_operation_t::SPLIT_EXISTING:
-    return out << "SPLIT_EXISTING";
-  default:
-    return out << "!IMPOSSIBLE_OPERATION";
-  }
-}
-
-/**
- * overwrite_plan_t
- *
- * |<--------------------------pins_size---------------------------------------------->|
- * pin_begin(aligned)                                                   pin_end(aligned)
- *                 |<------aligned_data_size-------------------------->| (aligned-bl)
- *                 aligned_data_begin                   aligned_data_end
- *                                    |<-data_size->| (bl)
- *                                    data_begin  end
- *             left(l)                                            right(r)
- * |<l_extent_size>|<l_alignment_size>|             |<r_alignment_size>|<r_extent_size>|
- * |<-----------left_size------------>|             |<-----------right_size----------->|
- *
- * |<-----(existing left extent/pin)----->|    |<-----(existing right extent/pin)----->|
- * left_paddr                                  right_paddr
- */
-struct overwrite_plan_t {
-  // addresses
-  laddr_t pin_begin;
-  laddr_t pin_end;
-  paddr_t left_paddr;
-  paddr_t right_paddr;
-  laddr_t data_begin;
-  laddr_t data_end;
-  laddr_t aligned_data_begin;
-  laddr_t aligned_data_end;
-
-  // operations
-  overwrite_operation_t left_operation;
-  overwrite_operation_t right_operation;
-
-  // helper member
-  extent_len_t block_size;
-
-public:
-  extent_len_t get_left_size() const {
-    return data_begin - pin_begin;
-  }
-
-  extent_len_t get_left_extent_size() const {
-    return aligned_data_begin - pin_begin;
-  }
-
-  extent_len_t get_left_alignment_size() const {
-    return data_begin - aligned_data_begin;
-  }
-
-  extent_len_t get_right_size() const {
-    return pin_end - data_end;
-  }
-
-  extent_len_t get_right_extent_size() const {
-    return pin_end - aligned_data_end;
-  }
-
-  extent_len_t get_right_alignment_size() const {
-    return aligned_data_end - data_end;
-  }
-
-  extent_len_t get_aligned_data_size() const {
-    return aligned_data_end - aligned_data_begin;
-  }
-
-  extent_len_t get_pins_size() const {
-    return pin_end - pin_begin;
-  }
-
-  friend std::ostream& operator<<(
-    std::ostream& out,
-    const overwrite_plan_t& overwrite_plan) {
-    return out << "overwrite_plan_t("
-	       << "pin_begin=" << overwrite_plan.pin_begin
-	       << ", pin_end=" << overwrite_plan.pin_end
-	       << ", left_paddr=" << overwrite_plan.left_paddr
-	       << ", right_paddr=" << overwrite_plan.right_paddr
-	       << ", data_begin=" << overwrite_plan.data_begin
-	       << ", data_end=" << overwrite_plan.data_end
-	       << ", aligned_data_begin=" << overwrite_plan.aligned_data_begin
-	       << ", aligned_data_end=" << overwrite_plan.aligned_data_end
-	       << ", left_operation=" << overwrite_plan.left_operation
-	       << ", right_operation=" << overwrite_plan.right_operation
-	       << ", block_size=" << overwrite_plan.block_size
-	       << ")";
-  }
-
-  overwrite_plan_t(laddr_t offset,
-		   extent_len_t len,
-		   const lba_pin_list_t& pins,
-		   extent_len_t block_size) :
-      pin_begin(pins.front()->get_key()),
-      pin_end(pins.back()->get_key() + pins.back()->get_length()),
-      left_paddr(pins.front()->get_val()),
-      right_paddr(pins.back()->get_val()),
-      data_begin(offset),
-      data_end(offset + len),
-      aligned_data_begin(p2align((uint64_t)data_begin, (uint64_t)block_size)),
-      aligned_data_end(p2roundup((uint64_t)data_end, (uint64_t)block_size)),
-      left_operation(overwrite_operation_t::UNKNOWN),
-      right_operation(overwrite_operation_t::UNKNOWN),
-      block_size(block_size) {
-    validate();
-    evaluate_operations();
-    assert(left_operation != overwrite_operation_t::UNKNOWN);
-    assert(right_operation != overwrite_operation_t::UNKNOWN);
-  }
-
-private:
-  // refer to overwrite_plan_t description
-  void validate() const {
-    ceph_assert(pin_begin % block_size == 0);
-    ceph_assert(pin_end % block_size == 0);
-    ceph_assert(aligned_data_begin % block_size == 0);
-    ceph_assert(aligned_data_end % block_size == 0);
-
-    ceph_assert(pin_begin <= aligned_data_begin);
-    ceph_assert(aligned_data_begin <= data_begin);
-    ceph_assert(data_begin <= data_end);
-    ceph_assert(data_end <= aligned_data_end);
-    ceph_assert(aligned_data_end <= pin_end);
-  }
-
-  /*
-   * When trying to modify a portion of an object data block, follow
-   * the read-full-extent-then-merge-new-data strategy, if the write
-   * amplification caused by it is not greater than
-   * seastore_obj_data_write_amplification; otherwise, split the
-   * original extent into at most three parts: origin-left, part-to-be-modified
-   * and origin-right.
-   */
-  void evaluate_operations() {
-    auto actual_write_size = get_pins_size();
-    auto aligned_data_size = get_aligned_data_size();
-    auto left_ext_size = get_left_extent_size();
-    auto right_ext_size = get_right_extent_size();
-
-    if (left_paddr.is_zero()) {
-      actual_write_size -= left_ext_size;
-      left_ext_size = 0;
-      left_operation = overwrite_operation_t::OVERWRITE_ZERO;
-    // FIXME: left_paddr can be absolute and pending
-    } else if (left_paddr.is_relative() ||
-	       left_paddr.is_delayed()) {
-      aligned_data_size += left_ext_size;
-      left_ext_size = 0;
-      left_operation = overwrite_operation_t::MERGE_EXISTING;
-    }
-
-    if (right_paddr.is_zero()) {
-      actual_write_size -= right_ext_size;
-      right_ext_size = 0;
-      right_operation = overwrite_operation_t::OVERWRITE_ZERO;
-    // FIXME: right_paddr can be absolute and pending
-    } else if (right_paddr.is_relative() ||
-	       right_paddr.is_delayed()) {
-      aligned_data_size += right_ext_size;
-      right_ext_size = 0;
-      right_operation = overwrite_operation_t::MERGE_EXISTING;
-    }
-
-    while (left_operation == overwrite_operation_t::UNKNOWN ||
-           right_operation == overwrite_operation_t::UNKNOWN) {
-      if (((double)actual_write_size / (double)aligned_data_size) <=
-          crimson::common::get_conf<double>("seastore_obj_data_write_amplification")) {
-        break;
-      }
-      if (left_ext_size == 0 && right_ext_size == 0) {
-        break;
-      }
-      if (left_ext_size >= right_ext_size) {
-        // split left
-        assert(left_operation == overwrite_operation_t::UNKNOWN);
-        actual_write_size -= left_ext_size;
-        left_ext_size = 0;
-        left_operation = overwrite_operation_t::SPLIT_EXISTING;
-      } else { // left_ext_size < right_ext_size
-        // split right
-        assert(right_operation == overwrite_operation_t::UNKNOWN);
-        actual_write_size -= right_ext_size;
-        right_ext_size = 0;
-        right_operation = overwrite_operation_t::SPLIT_EXISTING;
-      }
-    }
-
-    if (left_operation == overwrite_operation_t::UNKNOWN) {
-      // no split left, so merge with left
-      left_operation = overwrite_operation_t::MERGE_EXISTING;
-    }
-
-    if (right_operation == overwrite_operation_t::UNKNOWN) {
-      // no split right, so merge with right
-      right_operation = overwrite_operation_t::MERGE_EXISTING;
-    }
-  }
-};
 
 } // namespace crimson::os::seastore
 
-#if FMT_VERSION >= 90000
-template<> struct fmt::formatter<crimson::os::seastore::overwrite_plan_t> : fmt::ostream_formatter {};
-#endif
-
 namespace crimson::os::seastore {
 
-/**
- * operate_left
- *
- * Proceed overwrite_plan.left_operation.
- */
-using operate_ret_bare = std::pair<
-  std::optional<extent_to_write_t>,
-  std::optional<bufferptr>>;
-using operate_ret = get_iertr::future<operate_ret_bare>;
-operate_ret operate_left(context_t ctx, LBAPinRef &pin, const overwrite_plan_t &overwrite_plan)
-{
-  if (overwrite_plan.get_left_size() == 0) {
-    return get_iertr::make_ready_future<operate_ret_bare>(
-      std::nullopt,
-      std::nullopt);
-  }
-
-  if (overwrite_plan.left_operation == overwrite_operation_t::OVERWRITE_ZERO) {
-    assert(pin->get_val().is_zero());
-    auto zero_extent_len = overwrite_plan.get_left_extent_size();
-    assert_aligned(zero_extent_len);
-    auto zero_prepend_len = overwrite_plan.get_left_alignment_size();
-    return get_iertr::make_ready_future<operate_ret_bare>(
-      (zero_extent_len == 0
-       ? std::nullopt
-       : std::make_optional(extent_to_write_t::create_zero(
-           overwrite_plan.pin_begin, zero_extent_len))),
-      (zero_prepend_len == 0
-       ? std::nullopt
-       : std::make_optional(bufferptr(
-           ceph::buffer::create(zero_prepend_len, 0))))
-    );
-  } else if (overwrite_plan.left_operation == overwrite_operation_t::MERGE_EXISTING) {
-    auto prepend_len = overwrite_plan.get_left_size();
-    if (prepend_len == 0) {
-      return get_iertr::make_ready_future<operate_ret_bare>(
-        std::nullopt,
-        std::nullopt);
-    } else {
-      return read_pin(ctx, pin->duplicate()
-      ).si_then([prepend_len](auto left_extent) {
-        return get_iertr::make_ready_future<operate_ret_bare>(
-          std::nullopt,
-          std::make_optional(bufferptr(
-            left_extent->get_bptr(),
-            0,
-            prepend_len)));
-      });
-    }
-  } else {
-    assert(overwrite_plan.left_operation == overwrite_operation_t::SPLIT_EXISTING);
-
-    auto extent_len = overwrite_plan.get_left_extent_size();
-    assert(extent_len);
-    std::optional<extent_to_write_t> left_to_write_extent =
-      std::make_optional(extent_to_write_t::create_existing(
-        overwrite_plan.pin_begin,
-        overwrite_plan.left_paddr,
-        extent_len));
-
-    auto prepend_len = overwrite_plan.get_left_alignment_size();
-    if (prepend_len == 0) {
-      return get_iertr::make_ready_future<operate_ret_bare>(
-        left_to_write_extent,
-        std::nullopt);
-    } else {
-      return read_pin(ctx, pin->duplicate()
-      ).si_then([prepend_offset=extent_len, prepend_len,
-                 left_to_write_extent=std::move(left_to_write_extent)]
-                (auto left_extent) mutable {
-        return get_iertr::make_ready_future<operate_ret_bare>(
-          left_to_write_extent,
-          std::make_optional(bufferptr(
-            left_extent->get_bptr(),
-            prepend_offset,
-            prepend_len)));
-      });
+struct guarded_object_data_t {
+  context_t ctx;
+  object_data_t object_data;
+  ~guarded_object_data_t() {
+    if (object_data.must_update()) {
+      ctx.onode.update_object_data(ctx.t, object_data);
     }
   }
 };
 
-/**
- * operate_right
- *
- * Proceed overwrite_plan.right_operation.
- */
-operate_ret operate_right(context_t ctx, LBAPinRef &pin, const overwrite_plan_t &overwrite_plan)
+guarded_object_data_t guard_object_data(context_t ctx)
 {
-  if (overwrite_plan.get_right_size() == 0) {
-    return get_iertr::make_ready_future<operate_ret_bare>(
-      std::nullopt,
-      std::nullopt);
-  }
-
-  auto right_pin_begin = pin->get_key();
-  assert(overwrite_plan.data_end >= right_pin_begin);
-  if (overwrite_plan.right_operation == overwrite_operation_t::OVERWRITE_ZERO) {
-    assert(pin->get_val().is_zero());
-    auto zero_suffix_len = overwrite_plan.get_right_alignment_size();
-    auto zero_extent_len = overwrite_plan.get_right_extent_size();
-    assert_aligned(zero_extent_len);
-    return get_iertr::make_ready_future<operate_ret_bare>(
-      (zero_extent_len == 0
-       ? std::nullopt
-       : std::make_optional(extent_to_write_t::create_zero(
-           overwrite_plan.aligned_data_end, zero_extent_len))),
-      (zero_suffix_len == 0
-       ? std::nullopt
-       : std::make_optional(bufferptr(
-           ceph::buffer::create(zero_suffix_len, 0))))
-    );
-  } else if (overwrite_plan.right_operation == overwrite_operation_t::MERGE_EXISTING) {
-    auto append_len = overwrite_plan.get_right_size();
-    if (append_len == 0) {
-      return get_iertr::make_ready_future<operate_ret_bare>(
-        std::nullopt,
-        std::nullopt);
-    } else {
-      auto append_offset = overwrite_plan.data_end - right_pin_begin;
-      return read_pin(ctx, pin->duplicate()
-      ).si_then([append_offset, append_len](auto right_extent) {
-        return get_iertr::make_ready_future<operate_ret_bare>(
-          std::nullopt,
-          std::make_optional(bufferptr(
-            right_extent->get_bptr(),
-            append_offset,
-            append_len)));
-      });
-    }
-  } else {
-    assert(overwrite_plan.right_operation == overwrite_operation_t::SPLIT_EXISTING);
-
-    auto extent_len = overwrite_plan.get_right_extent_size();
-    assert(extent_len);
-    std::optional<extent_to_write_t> right_to_write_extent =
-      std::make_optional(extent_to_write_t::create_existing(
-        overwrite_plan.aligned_data_end,
-        overwrite_plan.right_paddr.add_offset(overwrite_plan.aligned_data_end - right_pin_begin),
-        extent_len));
-
-    auto append_len = overwrite_plan.get_right_alignment_size();
-    if (append_len == 0) {
-      return get_iertr::make_ready_future<operate_ret_bare>(
-        right_to_write_extent,
-        std::nullopt);
-    } else {
-      auto append_offset = overwrite_plan.data_end - right_pin_begin;
-      return read_pin(ctx, pin->duplicate()
-      ).si_then([append_offset, append_len,
-                 right_to_write_extent=std::move(right_to_write_extent)]
-                (auto right_extent) mutable {
-        return get_iertr::make_ready_future<operate_ret_bare>(
-          right_to_write_extent,
-          std::make_optional(bufferptr(
-            right_extent->get_bptr(),
-            append_offset,
-            append_len)));
-      });
-    }
-  }
-};
+  return guarded_object_data_t{ctx, ctx.onode.get_layout().object_data.get()};
+}
 
 template <typename F>
 auto with_object_data(
@@ -653,15 +83,41 @@ auto with_object_data(
       return std::invoke(f, object_data
       ).si_then([ctx, &object_data] {
 	if (object_data.must_update()) {
-	  ctx.onode.get_mutable_layout(ctx.t).object_data.update(object_data);
+	  ctx.onode.update_object_data(ctx.t, object_data);
 	}
 	return seastar::now();
       });
     });
 }
 
-ObjectDataHandler::write_ret ObjectDataHandler::prepare_data_reservation(
+template <typename F>
+auto with_objects_data(
+  ObjectDataHandler::context_t ctx,
+  F &&f)
+{
+  ceph_assert(ctx.d_onode);
+  return seastar::do_with(
+    ctx.onode.get_layout().object_data.get(),
+    ctx.d_onode->get_layout().object_data.get(),
+    std::forward<F>(f),
+    [ctx](auto &object_data, auto &d_object_data, auto &f) {
+      return std::invoke(f, object_data, d_object_data
+      ).si_then([ctx, &object_data, &d_object_data] {
+	if (object_data.must_update()) {
+	  ctx.onode.update_object_data(ctx.t, object_data);
+	}
+	if (d_object_data.must_update()) {
+	  ctx.d_onode->update_object_data(ctx.t, d_object_data);
+	}
+	return seastar::now();
+      });
+    });
+}
+
+ObjectDataHandler::write_iertr::future<std::optional<LBAMapping>>
+ObjectDataHandler::prepare_data_reservation(
   context_t ctx,
+  Onode &onode,
   object_data_t &object_data,
   extent_len_t size)
 {
@@ -669,281 +125,1232 @@ ObjectDataHandler::write_ret ObjectDataHandler::prepare_data_reservation(
   ceph_assert(size <= max_object_size);
   if (!object_data.is_null()) {
     ceph_assert(object_data.get_reserved_data_len() == max_object_size);
-    DEBUGT("reservation present: {}~{}",
+    DEBUGT("reservation present: {}~0x{:x}",
            ctx.t,
            object_data.get_reserved_data_base(),
            object_data.get_reserved_data_len());
-    return write_iertr::now();
+    return write_iertr::make_ready_future<std::optional<LBAMapping>>();
   } else {
-    DEBUGT("reserving: {}~{}",
-           ctx.t,
-           ctx.onode.get_data_hint(),
-           max_object_size);
+    auto hint = onode.get_data_hint();
+    DEBUGT("reserving: {}~0x{:x}",
+           ctx.t, hint, max_object_size);
     return ctx.tm.reserve_region(
       ctx.t,
-      ctx.onode.get_data_hint(),
-      max_object_size
+      hint,
+      max_object_size,
+      extent_types_t::OBJECT_DATA_BLOCK
     ).si_then([max_object_size=max_object_size, &object_data](auto pin) {
-      ceph_assert(pin->get_length() == max_object_size);
+      ceph_assert(pin.get_length() == max_object_size);
       object_data.update_reserved(
-	pin->get_key(),
-	pin->get_length());
-      return write_iertr::now();
-    });
+	pin.get_key(),
+	pin.get_length());
+      return std::make_optional<LBAMapping>(std::move(pin));
+    }).handle_error_interruptible(
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+      write_iertr::pass_further{}
+    );
   }
 }
 
-ObjectDataHandler::clear_ret ObjectDataHandler::trim_data_reservation(
-  context_t ctx, object_data_t &object_data, extent_len_t size)
+ObjectDataHandler::read_iertr::future<std::optional<bufferlist>> read_mapping(
+  ObjectDataHandler::context_t ctx,
+  LBAMapping read_pos,
+  extent_len_t unaligned_offset,
+  extent_len_t unaligned_len,
+  bool for_zero /* whether this is for zero overwrite*/)
 {
-  ceph_assert(!object_data.is_null());
-  ceph_assert(size <= object_data.get_reserved_data_len());
-  return seastar::do_with(
-    lba_pin_list_t(),
-    extent_to_write_list_t(),
-    [ctx, size, &object_data](auto &pins, auto &to_write) {
-      LOG_PREFIX(ObjectDataHandler::trim_data_reservation);
-      DEBUGT("object_data: {}~{}",
-	     ctx.t,
-	     object_data.get_reserved_data_base(),
-	     object_data.get_reserved_data_len());
-      return ctx.tm.get_pins(
-	ctx.t,
-	object_data.get_reserved_data_base() + size,
-	object_data.get_reserved_data_len() - size
-      ).si_then([ctx, size, &pins, &object_data, &to_write](auto _pins) {
-	_pins.swap(pins);
-	ceph_assert(pins.size());
-	auto &pin = *pins.front();
-	ceph_assert(pin.get_key() >= object_data.get_reserved_data_base());
-	ceph_assert(
-	  pin.get_key() <= object_data.get_reserved_data_base() + size);
-	auto pin_offset = pin.get_key() -
-	  object_data.get_reserved_data_base();
-	if ((pin.get_key() == (object_data.get_reserved_data_base() + size)) ||
-	  (pin.get_val().is_zero())) {
-	  /* First pin is exactly at the boundary or is a zero pin.  Either way,
-	   * remove all pins and add a single zero pin to the end. */
-	  to_write.push_back(extent_to_write_t::create_zero(
-	    pin.get_key(),
-	    object_data.get_reserved_data_len() - pin_offset));
-	  return clear_iertr::now();
-	} else {
-	  /* First pin overlaps the boundary and has data, read in extent
-	   * and rewrite portion prior to size */
-	  return read_pin(
-	    ctx,
-	    pin.duplicate()
-	  ).si_then([ctx, size, pin_offset, &pin, &object_data, &to_write](
-		     auto extent) {
-	    bufferlist bl;
-	    bl.append(
-	      bufferptr(
-		extent->get_bptr(),
-		0,
-		size - pin_offset
-	      ));
-	    bl.append_zero(p2roundup(size, ctx.tm.get_block_size()) - size);
-	    to_write.push_back(extent_to_write_t::create_data(
-	      pin.get_key(),
-	      bl));
-	    to_write.push_back(extent_to_write_t::create_zero(
-	      object_data.get_reserved_data_base() +
-                p2roundup(size, ctx.tm.get_block_size()),
-	      object_data.get_reserved_data_len() -
-                p2roundup(size, ctx.tm.get_block_size())));
-	    return clear_iertr::now();
-	  });
-	}
-      }).si_then([ctx, &pins] {
-	return do_removals(ctx, pins);
-      }).si_then([ctx, &to_write] {
-	return do_insertions(ctx, to_write);
-      }).si_then([size, &object_data] {
-	if (size == 0) {
-	  object_data.clear();
-	}
-	return ObjectDataHandler::clear_iertr::now();
-      });
-    });
-}
-
-/**
- * get_to_writes_with_zero_buffer
- *
- * Returns extent_to_write_t's reflecting a zero region extending
- * from offset~len with headptr optionally on the left and tailptr
- * optionally on the right.
- */
-extent_to_write_list_t get_to_writes_with_zero_buffer(
-  const extent_len_t block_size,
-  laddr_t offset, extent_len_t len,
-  std::optional<bufferptr> &&headptr, std::optional<bufferptr> &&tailptr)
-{
-  auto zero_left = p2roundup(offset, (laddr_t)block_size);
-  auto zero_right = p2align(offset + len, (laddr_t)block_size);
-  auto left = headptr ? (offset - headptr->length()) : offset;
-  auto right = tailptr ?
-    (offset + len + tailptr->length()) :
-    (offset + len);
-
-  assert(
-    (headptr && ((zero_left - left) ==
-		 p2roundup(headptr->length(), block_size))) ^
-    (!headptr && (zero_left == left)));
-  assert(
-    (tailptr && ((right - zero_right) ==
-		 p2roundup(tailptr->length(), block_size))) ^
-    (!tailptr && (right == zero_right)));
-
-  assert(right > left);
-  assert((left % block_size) == 0);
-  assert((right % block_size) == 0);
-
-  // zero region too small for a reserved section,
-  // headptr and tailptr in same extent
-  if (zero_right <= zero_left) {
-    bufferlist bl;
-    if (headptr) {
-      bl.append(*headptr);
+  LOG_PREFIX(ObjectDataHandler::read_mapping);
+  TRACET("{}~{} {} zero?{}",
+    ctx.t, unaligned_offset, unaligned_len, read_pos, for_zero);
+  assert(unaligned_len != 0);
+  if (read_pos.is_zero_reserved()) {
+    if (for_zero) {
+      // if we are doing zero overwrite and the current read_pos
+      // is already a zero-reserved one, don't add any data to it
+      return ObjectDataHandler::read_iertr::make_ready_future<
+	std::optional<bufferlist>>();
+    } else {
+      bufferlist bl;
+      bl.append_zero(unaligned_len);
+      return ObjectDataHandler::read_iertr::make_ready_future<
+	std::optional<bufferlist>>(std::move(bl));
     }
-    bl.append_zero(
-      right - left - bl.length() - (tailptr ? tailptr->length() : 0));
-    if (tailptr) {
-      bl.append(*tailptr);
-    }
-    assert(bl.length() % block_size == 0);
-    assert(bl.length() == (right - left));
-    return {extent_to_write_t::create_data(left, bl)};
   } else {
-    // reserved section between ends, headptr and tailptr in different extents
-    extent_to_write_list_t ret;
-    if (headptr) {
-      bufferlist headbl;
-      headbl.append(*headptr);
-      headbl.append_zero(zero_left - left - headbl.length());
-      assert(headbl.length() % block_size == 0);
-      assert(headbl.length() > 0);
-      ret.push_back(extent_to_write_t::create_data(left, headbl));
-    }
-    // reserved zero region
-    ret.push_back(extent_to_write_t::create_zero(zero_left, zero_right - zero_left));
-    assert(ret.back().len % block_size == 0);
-    assert(ret.back().len > 0);
-    if (tailptr) {
-      bufferlist tailbl;
-      tailbl.append(*tailptr);
-      tailbl.append_zero(right - zero_right - tailbl.length());
-      assert(tailbl.length() % block_size == 0);
-      assert(tailbl.length() > 0);
-      ret.push_back(extent_to_write_t::create_data(zero_right, tailbl));
-    }
-    return ret;
+    auto aligned_offset = p2align(unaligned_offset, ctx.tm.get_block_size());
+    auto aligned_len =
+      p2roundup(unaligned_offset + unaligned_len,
+		ctx.tm.get_block_size()) - aligned_offset;
+    return ctx.tm.read_pin<ObjectDataBlock>(
+      ctx.t, read_pos, aligned_offset, aligned_len
+    ).si_then([unaligned_offset, unaligned_len, aligned_offset, aligned_len]
+	      (auto maybe_indirect_left_extent) {
+      auto read_bl = maybe_indirect_left_extent.get_range(
+	aligned_offset, aligned_len);
+      ceph::bufferlist prepend_bl;
+      prepend_bl.substr_of(
+	read_bl, unaligned_offset - aligned_offset, unaligned_len);
+      return ObjectDataHandler::read_iertr::make_ready_future<
+	std::optional<bufferlist>>(std::move(prepend_bl));
+    });
   }
 }
 
-/**
- * get_to_writes
- *
- * Returns extent_to_write_t's from bl.
- *
- * TODO: probably add some kind of upper limit on extent size.
- */
-extent_to_write_list_t get_to_writes(laddr_t offset, bufferlist &bl)
+std::ostream& operator<<(
+  std::ostream &out, const clone_range_t &clonerange_info)
 {
-  auto ret = extent_to_write_list_t();
-  ret.push_back(extent_to_write_t::create_data(offset, bl));
-  return ret;
-};
+  return out << "clone_range_t{"
+    << "first_src_mapping=" << clonerange_info.first_src_mapping
+    << ", src_base=" << std::hex << clonerange_info.src_base << std::dec
+    << ", dest_base=" << std::hex << clonerange_info.dest_base << std::dec
+    << ", offset=" << std::hex << clonerange_info.offset << std::dec
+    << ", len=" << std::hex << clonerange_info.len << std::dec
+    << "}";
+}
+
+std::ostream& operator<<(
+  std::ostream &out, const overwrite_range_t &overwrite_range) {
+  out << "overwrite_range_t{" << std::hex
+      << "unaligned_len=0x" << overwrite_range.unaligned_len
+      << ", unaligned_begin=0x" << overwrite_range.unaligned_begin
+      << ", aligned_begin=0x" << overwrite_range.aligned_begin
+      << ", unaligned_end=0x" << overwrite_range.unaligned_end
+      << ", aligned_end=0x" << overwrite_range.aligned_end
+      << ", aligned_len=0x" << overwrite_range.aligned_len << std::dec;
+  if (overwrite_range.clonerange_info) {
+    out << ", clonerange_info=" << *overwrite_range.clonerange_info;
+  }
+  return out << "}";
+}
+
+std::ostream& operator<<(std::ostream &out, const data_t &data) {
+  return out << "data_t{" << std::hex
+    << "headbl=0x" << (data.headbl ? data.headbl->length() : 0)
+    << ", head_padding=0x" << (data.head_padding 
+				? data.head_padding->length() : 0)
+    << ", bl=0x" << (data.bl ? data.bl->length() : 0)
+    << ", tailbl=0x" << (data.tailbl ? data.tailbl->length() : 0)
+    << ", tail_padding=0x" << (data.tail_padding 
+				? data.tail_padding->length() : 0)
+    << std::dec << "}";
+}
+
+ObjectDataHandler::write_ret
+ObjectDataHandler::delta_based_overwrite(
+  context_t ctx,
+  extent_len_t unaligned_offset,
+  extent_len_t unaligned_len,
+  LBAMapping overwrite_mapping,
+  std::optional<bufferlist> data)
+{
+  LOG_PREFIX(ObjectDataHandler::delta_based_overwrite);
+  DEBUGT("0x{:x}~0x{:x} {} zero={}",
+    ctx.t, unaligned_offset, unaligned_len, overwrite_mapping, !data.has_value());
+  // delta based overwrite
+  auto maybe_indirect_extent = co_await ctx.tm.read_pin<ObjectDataBlock>(
+    ctx.t,
+    overwrite_mapping
+  ).handle_error_interruptible(
+    base_iertr::pass_further{},
+    crimson::ct_error::assert_all(
+      "ObjectDataHandler::do_remapping hit invalid error"
+    )
+  );
+  assert(!maybe_indirect_extent.is_indirect());
+  auto extent = ctx.tm.get_mutable_extent(ctx.t, maybe_indirect_extent.extent);
+  bufferlist bl;
+  if (data) {
+    bl.append(*data);
+  } else {
+    bl.append_zero(unaligned_len);
+  }
+  auto odblock = extent->template cast<ObjectDataBlock>();
+  odblock->overwrite(unaligned_offset, std::move(bl));
+}
+
+ObjectDataHandler::write_ret do_zero(
+  context_t ctx,
+  LBAMapping zero_pos,
+  const overwrite_range_t &overwrite_range,
+  data_t &data)
+{
+  assert(!data.bl);
+  auto fut = TransactionManager::get_pin_iertr::make_ready_future<
+    std::optional<LBAMapping>>();
+  if (data.tailbl) {
+    assert(data.tailbl->length() < ctx.tm.get_block_size());
+    data.tailbl->prepend_zero(
+      ctx.tm.get_block_size() - data.tailbl->length());
+    auto extents = co_await ctx.tm.alloc_data_extents<ObjectDataBlock>(
+      ctx.t,
+      laddr_hint_t::create_as_fixed(
+        (overwrite_range.aligned_end - ctx.tm.get_block_size()).checked_to_laddr()),
+      ctx.tm.get_block_size(),
+      std::move(zero_pos)
+    ).handle_error_interruptible(
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+      TransactionManager::get_pin_iertr::pass_further{}
+    ).handle_error_interruptible(
+      ObjectDataHandler::write_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected error")
+    );
+    assert(extents.size() == 1);
+    auto &extent = extents.back();
+    auto iter = data.tailbl->cbegin();
+    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+    zero_pos = co_await ctx.tm.get_pin(ctx.t, *extent
+    ).handle_error_interruptible(
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+      TransactionManager::get_pin_iertr::pass_further{}
+    ).handle_error_interruptible(
+      ObjectDataHandler::write_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected error")
+    );
+  }
+
+  auto laddr =
+    (overwrite_range.aligned_begin +
+     (data.headbl ? ctx.tm.get_block_size() : 0)
+    ).checked_to_laddr();
+  auto end =
+    (overwrite_range.aligned_end -
+     (data.tailbl ? ctx.tm.get_block_size() : 0)
+    ).checked_to_laddr();
+  auto len = end.get_byte_distance<extent_len_t>(laddr);
+  if (len != 0) {
+    zero_pos = co_await ctx.tm.reserve_region(
+      ctx.t, std::move(zero_pos), laddr, len,
+      extent_types_t::OBJECT_DATA_BLOCK
+    ).handle_error_interruptible(
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+      TransactionManager::get_pin_iertr::pass_further{}
+    ).handle_error_interruptible(
+      ObjectDataHandler::write_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected error")
+    );
+  }
+
+  if (data.headbl) {
+    assert(data.headbl->length() < ctx.tm.get_block_size());
+    data.headbl->append_zero(
+      ctx.tm.get_block_size() - data.headbl->length());
+    auto extents = co_await ctx.tm.alloc_data_extents<ObjectDataBlock>(
+	ctx.t,
+	laddr_hint_t::create_as_fixed(overwrite_range.aligned_begin),
+	ctx.tm.get_block_size(),
+	std::move(zero_pos)
+    ).handle_error_interruptible(
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+      TransactionManager::get_pin_iertr::pass_further{}
+    ).handle_error_interruptible(
+      ObjectDataHandler::write_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected error")
+    );
+    assert(extents.size() == 1);
+    auto &extent = extents.back();
+    auto iter = data.headbl->cbegin();
+    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+  }
+  co_return;
+}
+
+ObjectDataHandler::clone_ret do_clonerange(
+  context_t ctx,
+  LBAMapping write_pos,
+  overwrite_range_t &overwrite_range,
+  data_t &data)
+{
+  LOG_PREFIX(ObjectDataHandler::do_clonerange);
+  co_await overwrite_range.clonerange_info->refresh();
+  DEBUGT("{} {} write_pos={}", ctx.t, overwrite_range, data, write_pos);
+  ceph_assert(overwrite_range.clonerange_info.has_value());
+  assert(write_pos.is_end() ||
+    write_pos.get_key() >= overwrite_range.aligned_end);
+  if (data.head_padding.has_value()) {
+    // merge data.headbl and data.head_padding, and write the merged data
+    // into the first 4KB region of the aligned cloned range
+    assert(data.head_padding->length() < ctx.tm.get_block_size());
+    data.merge_head(ctx.tm.get_block_size());
+    auto extents = co_await ctx.tm.alloc_data_extents<ObjectDataBlock>(
+      ctx.t,
+      laddr_hint_t::create_as_fixed(overwrite_range.aligned_begin),
+      ctx.tm.get_block_size(),
+      std::move(write_pos)
+    ).handle_error_interruptible(
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+      TransactionManager::get_pin_iertr::pass_further{}
+    );
+    assert(extents.size() == 1);
+    auto &extent = extents.back();
+    assert(overwrite_range.aligned_begin == extent->get_laddr());
+    auto iter = data.headbl->cbegin();
+    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+    auto mapping = co_await ctx.tm.get_pin(ctx.t, *extent
+    ).handle_error_interruptible(
+      crimson::ct_error::enoent::assert_failure("unexpected enospc"),
+      TransactionManager::get_pin_iertr::pass_further{}
+    );
+    write_pos = co_await mapping.next().handle_error_interruptible(
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+      TransactionManager::get_pin_iertr::pass_further{}
+    );
+  }
+  // clone the src mappings
+  co_await overwrite_range.clonerange_info->refresh();
+  auto src = overwrite_range.clonerange_info->first_src_mapping;
+  auto offset = overwrite_range.clonerange_info->offset;
+  auto len = overwrite_range.clonerange_info->len;
+  auto src_base = overwrite_range.clonerange_info->src_base;
+  auto dest_base = overwrite_range.clonerange_info->dest_base;
+  auto aligned_off = p2roundup(offset, ctx.tm.get_block_size());
+  auto aligned_len =
+    p2align(offset + len, ctx.tm.get_block_size()) - aligned_off;
+  if (!is_aligned(offset, ctx.tm.get_block_size()) &&
+      src_base + aligned_off == src.get_end()) {
+    // the first mapping of the src range ends exactly at the rounded up
+    // begin, we need to push the first mapping one step further in this
+    // case
+    src = co_await src.next();
+  }
+  auto cr_ret = co_await ctx.tm.clone_range(
+    ctx.t, src_base, dest_base, aligned_off, aligned_len,
+    std::move(write_pos), std::move(src), true);
+  if (cr_ret.shared_direct_mapping) {
+    ctx.onode.set_need_cow(ctx.t);
+  }
+  write_pos = std::move(cr_ret.next_mapping);
+  if (data.tail_padding.has_value()) {
+    // merge data.tailbl and data.tail_padding, and write the merged data
+    // into the last 4KB region of the aligned cloned range
+    assert(data.tail_padding->length() < ctx.tm.get_block_size());
+    data.merge_tail(ctx.tm.get_block_size());
+    auto extents = co_await ctx.tm.alloc_data_extents<ObjectDataBlock>(
+      ctx.t,
+      laddr_hint_t::create_as_fixed(
+	(overwrite_range.aligned_end - ctx.tm.get_block_size()
+	 ).checked_to_laddr()),
+      ctx.tm.get_block_size(),
+      std::move(write_pos)
+    ).handle_error_interruptible(
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+      TransactionManager::get_pin_iertr::pass_further{}
+    );
+    assert(extents.size() == 1);
+    auto &extent = extents.back();
+    assert((overwrite_range.aligned_end - ctx.tm.get_block_size()
+      ).checked_to_laddr() == extent->get_laddr());
+    auto iter = data.tailbl->cbegin();
+    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+  }
+}
+
+
+ObjectDataHandler::write_ret do_write(
+  context_t ctx,
+  LBAMapping write_pos,
+  const overwrite_range_t &overwrite_range,
+  data_t &data)
+{
+  assert(data.bl);
+  return ctx.tm.alloc_data_extents<ObjectDataBlock>(
+    ctx.t,
+    laddr_hint_t::create_as_fixed(overwrite_range.aligned_begin),
+    overwrite_range.aligned_end.template get_byte_distance<
+      extent_len_t>(overwrite_range.aligned_begin),
+    std::move(write_pos)
+  ).si_then([&overwrite_range, &data](auto extents) {
+    auto off = overwrite_range.aligned_begin;
+    auto left = overwrite_range.aligned_end.template get_byte_distance<
+      extent_len_t>(overwrite_range.aligned_begin);
+    bufferlist _bl;
+    if (data.headbl) {
+      _bl.append(*data.headbl);
+    }
+    _bl.append(*data.bl);
+    if (data.tailbl) {
+      _bl.append(*data.tailbl);
+    }
+    auto iter = _bl.cbegin();
+    assert(_bl.length() == left);
+    for (auto &extent : extents) {
+      ceph_assert(left >= extent->get_length());
+      if (extent->get_laddr() != off) {
+	logger().debug(
+	  "object_data_handler::do_insertions alloc got addr {},"
+	  " should have been {}",
+	  extent->get_laddr(),
+	  off);
+      }
+      iter.copy(extent->get_length(), extent->get_bptr().c_str());
+      off = (off + extent->get_length()).checked_to_laddr();
+      left -= extent->get_length();
+    }
+    return ObjectDataHandler::write_iertr::now();
+  }).handle_error_interruptible(
+    crimson::ct_error::enospc::assert_failure("unexpected enospc"),
+    ObjectDataHandler::write_iertr::pass_further{}
+  );
+}
+
+std::ostream& operator<<(std::ostream &out, const edge_t &edge) {
+  out << "edge_t{";
+  switch (edge) {
+  case edge_t::NONE:
+    out << "NONE";
+    break;
+  case edge_t::LEFT:
+    out << "LEFT";
+    break;
+  case edge_t::RIGHT:
+    out << "RIGHT";
+    break;
+  case edge_t::BOTH:
+    out << "BOTH";
+    break;
+  default:
+    ceph_abort();
+  }
+  return out << "}";
+}
+
+// read the padding edge data into data.headbl/data.tailbl, note that
+// the method doesn't expand the overwrite range, as the aligned boundaries
+// are not affected, expands only happens in the merge_pending_edge method.
+ObjectDataHandler::read_iertr::future<>
+ObjectDataHandler::read_unaligned_edge_data(
+  context_t ctx,
+  const overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping &read_pos,
+  edge_t edge)
+{
+  assert(edge != edge_t::NONE);
+  LOG_PREFIX(ObjectDataHandler::read_unaligned_edge_data);
+  DEBUGT("{} {} {} edge={}", ctx.t, overwrite_range, data, read_pos, edge);
+  std::vector<ObjectDataHandler::read_iertr::future<>> futs;
+  if (edge & edge_t::LEFT) {
+    auto unaligned_off = read_pos.get_key().template get_byte_distance<
+      extent_len_t>(overwrite_range.aligned_begin);
+    auto unaligned_length =
+      overwrite_range.unaligned_begin.template get_byte_distance<
+	extent_len_t>(overwrite_range.aligned_begin);
+    futs.emplace_back(read_mapping(
+      ctx, read_pos, unaligned_off, unaligned_length, !data.bl
+    ).si_then([&data](auto bl) {
+      data.headbl = std::move(bl);
+    }));
+  }
+
+  if (edge & edge_t::RIGHT) {
+    auto unaligned_off =
+      overwrite_range.unaligned_end.template get_byte_distance<
+	extent_len_t>(read_pos.get_key());
+    auto unaligned_length =
+      overwrite_range.aligned_end.template get_byte_distance<
+	extent_len_t>(overwrite_range.unaligned_end);
+    futs.emplace_back(read_mapping(
+	ctx, read_pos, unaligned_off, unaligned_length, !data.bl
+    ).si_then([&data](auto bl) {
+      data.tailbl = std::move(bl);
+    }));
+  }
+
+  // TODO: when_all_succeed should be utilized here, however, it doesn't
+  // 	   actually work with interruptible errorated futures for now.
+  return trans_intr::parallel_for_each(
+    futs, [](auto &fut) { return std::move(fut); });
+}
+
+// read the pending edge mapping's data into data.headbl/data.tailbl,
+// remove the mapping and expand the overwrite_range; basically, this
+// is equivalent to merge the current overwrite range with the pending
+// edge mapping
+//
+// Note that this method should only be called when the overwrite handle
+// policy is MERGE_PENDING.
+ObjectDataHandler::read_iertr::future<>
+ObjectDataHandler::merge_pending_edge(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping &edge_mapping,
+  edge_t edge)
+{
+  assert(edge != edge_t::NONE);
+  assert(edge_mapping.is_pending());
+  std::vector<ObjectDataHandler::read_iertr::future<>> futs;
+  if (edge & edge_t::LEFT) {
+    auto unaligned_length = edge_mapping.get_key().template get_byte_distance<
+      extent_len_t>(overwrite_range.unaligned_begin);
+    if (unaligned_length != 0) {
+      overwrite_range.expand_begin(edge_mapping.get_key());
+      futs.emplace_back(read_mapping(
+	ctx, edge_mapping, 0, unaligned_length, !data.bl
+      ).si_then([&data](auto bl) {
+	data.headbl = std::move(bl);
+      }));
+    }
+  }
+
+  if (edge & edge_t::RIGHT) {
+    auto unaligned_offset = overwrite_range.unaligned_end.template get_byte_distance<
+      extent_len_t>(edge_mapping.get_key());
+    auto len = edge_mapping.get_length() - unaligned_offset;
+    if (len != 0) {
+      auto end = (edge_mapping.get_key() + edge_mapping.get_length()
+	).checked_to_laddr();
+      overwrite_range.expand_end(end);
+      futs.emplace_back(read_mapping(
+	ctx, edge_mapping, unaligned_offset, len, !data.bl
+      ).si_then([&data](auto bl) {
+	data.tailbl = std::move(bl);
+      }));
+    }
+  }
+
+  // TODO: when_all_succeed should be utilized here, however, it doesn't
+  // 	   actually work with interruptible errorated futures for now.
+  return trans_intr::parallel_for_each(
+    futs, [](auto &fut) { return std::move(fut); });
+}
+
+base_iertr::future<LBAMapping>
+ObjectDataHandler::delta_based_edge_overwrite(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t& data,
+  LBAMapping edge_mapping,
+  edge_t edge)
+{
+  LOG_PREFIX(ObjectDataHandler::do_delta_based_edge_push);
+  DEBUGT("{} {} {} {}", ctx.t, overwrite_range, data, edge_mapping, edge);
+  std::optional<bufferlist> bl = std::nullopt;
+  assert(edge != edge_t::BOTH);
+  assert(edge != edge_t::NONE);
+  if (edge == edge_t::LEFT) {
+    assert(overwrite_range.is_begin_in_mapping(edge_mapping));
+  } else {
+    assert(overwrite_range.is_end_in_mapping(edge_mapping));
+  }
+  if (data.bl) {
+    extent_len_t unaligned_len =
+      (edge == edge_t::LEFT)
+	? overwrite_range.unaligned_begin.template get_byte_distance<
+	    extent_len_t>(edge_mapping.get_key() + edge_mapping.get_length())
+	: overwrite_range.unaligned_end.template get_byte_distance<
+	    extent_len_t>(edge_mapping.get_key());
+    extent_len_t unaligned_offset =
+      (edge == edge_t::LEFT) ? 0 : data.bl->length() - unaligned_len;
+    assert(unaligned_offset + unaligned_len <= data.bl->length());
+    bl = std::make_optional<bufferlist>();
+    bl->substr_of(*data.bl, unaligned_offset, unaligned_len);
+    bufferlist t_bl;
+    if (edge == edge_t::LEFT) {
+      t_bl.substr_of(*data.bl, unaligned_len, data.bl->length() - unaligned_len);
+    } else {
+      t_bl.substr_of(*data.bl, 0, unaligned_offset);
+    }
+    data.bl = std::move(t_bl);
+  }
+  extent_len_t unaligned_overlapped_offset =
+    (edge == edge_t::LEFT)
+      ? overwrite_range.unaligned_begin.template get_byte_distance<
+	  extent_len_t>(edge_mapping.get_key())
+      : 0;
+  extent_len_t unaligned_overlapped_len =
+    (edge == edge_t::LEFT)
+      ? overwrite_range.unaligned_begin.template get_byte_distance<
+	  extent_len_t>(edge_mapping.get_key() + edge_mapping.get_length())
+      : overwrite_range.unaligned_end.template get_byte_distance<
+	  extent_len_t>(edge_mapping.get_key());
+  return delta_based_overwrite(
+    ctx,
+    unaligned_overlapped_offset,
+    unaligned_overlapped_len,
+    edge_mapping, std::move(bl)
+  ).si_then([edge_mapping, &overwrite_range, edge]() mutable {
+    if (edge == edge_t::LEFT) {
+      auto new_begin = edge_mapping.get_key() + edge_mapping.get_length();
+      overwrite_range.shrink_begin(new_begin.checked_to_laddr());
+      return edge_mapping.next();
+    } else {
+      auto new_end = edge_mapping.get_key();
+      overwrite_range.shrink_end(new_end);
+      return base_iertr::make_ready_future<
+	LBAMapping>(std::move(edge_mapping));
+    }
+  });
+}
+
+ObjectDataHandler::write_ret
+ObjectDataHandler::merge_into_mapping(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping edge_mapping)
+{
+  LOG_PREFIX(ObjectDataHandler::merge_into_mapping);
+  DEBUGT("{} {} {}", ctx.t, overwrite_range, data, edge_mapping);
+  assert(overwrite_range.is_range_in_mapping(edge_mapping));
+  return ctx.tm.read_pin<ObjectDataBlock>(ctx.t, edge_mapping
+  ).si_then([&overwrite_range, &data, edge_mapping](auto maybe_indirect_extent) {
+    assert(!maybe_indirect_extent.is_indirect());
+    assert(maybe_indirect_extent.extent);
+    assert(maybe_indirect_extent.extent->is_initial_pending());
+    auto offset = overwrite_range.unaligned_begin.template get_byte_distance<
+      extent_len_t>(edge_mapping.get_key());
+    bufferlist bl;
+    if (data.bl) {
+      bl.append(*data.bl);
+    } else {
+      bl.append_zero(overwrite_range.unaligned_len);
+    }
+    auto iter = bl.cbegin();
+    auto &ptr = maybe_indirect_extent.extent->get_bptr();
+    iter.copy(bl.length(), ptr.c_str() + offset);
+  });
+}
+
+base_iertr::future<LBAMapping>
+ObjectDataHandler::merge_into_pending_edge(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping edge_mapping,
+  edge_t edge)
+{
+  LOG_PREFIX(ObjectDataHandler::merge_into_pending_edge);
+  DEBUGT("{} {} {} {}", ctx.t, overwrite_range, data, edge_mapping, edge);
+  bufferlist bl;
+  assert(edge != edge_t::BOTH);
+  assert(edge != edge_t::NONE);
+  assert(edge_mapping.is_initial_pending());
+  if (edge == edge_t::LEFT) {
+    assert(overwrite_range.is_begin_in_mapping(edge_mapping));
+  } else {
+    assert(overwrite_range.is_end_in_mapping(edge_mapping));
+  }
+  extent_len_t unaligned_len =
+    (edge == edge_t::LEFT)
+      ? overwrite_range.unaligned_begin.template get_byte_distance<
+	  extent_len_t>(edge_mapping.get_key() + edge_mapping.get_length())
+      : overwrite_range.unaligned_end.template get_byte_distance<
+	  extent_len_t>(edge_mapping.get_key());
+  if (data.bl) {
+    extent_len_t unaligned_offset =
+      (edge == edge_t::LEFT) ? 0 : data.bl->length() - unaligned_len;
+    assert(unaligned_offset + unaligned_len <= data.bl->length());
+    bl.substr_of(*data.bl, unaligned_offset, unaligned_len);
+    bufferlist t_bl;
+    if (edge == edge_t::LEFT) {
+      t_bl.substr_of(*data.bl, unaligned_len, data.bl->length() - unaligned_len);
+    } else {
+      t_bl.substr_of(*data.bl, 0, unaligned_offset);
+    }
+    data.bl = std::move(t_bl);
+  } else if (edge == edge_t::LEFT && data.head_padding.has_value()) {
+    assert(!data.headbl);
+    bl = std::move(*data.head_padding);
+    data.head_padding.reset();
+  } else if (edge == edge_t::RIGHT && data.tail_padding.has_value()) {
+    assert(!data.tailbl);
+    bl = std::move(*data.tail_padding);
+    data.tail_padding.reset();
+  } else {
+    bl.append_zero(unaligned_len);
+  }
+  return ctx.tm.read_pin<ObjectDataBlock>(ctx.t, edge_mapping
+  ).si_then([bl=std::move(bl), &overwrite_range, edge_mapping, edge]
+	    (auto maybe_indirect_extent) mutable {
+    assert(!maybe_indirect_extent.is_indirect());
+    assert(maybe_indirect_extent.extent);
+    assert(maybe_indirect_extent.extent->is_initial_pending());
+    extent_len_t offset =
+      (edge == edge_t::LEFT)
+	? overwrite_range.unaligned_begin.template get_byte_distance<
+	    extent_len_t>(edge_mapping.get_key())
+	: 0;
+    auto iter = bl.cbegin();
+    auto &ptr = maybe_indirect_extent.extent->get_bptr();
+    iter.copy(bl.length(), ptr.c_str() + offset);
+    if (edge == edge_t::LEFT) {
+      auto new_begin = edge_mapping.get_key() + edge_mapping.get_length();
+      overwrite_range.shrink_begin(new_begin.checked_to_laddr());
+      return edge_mapping.next();
+    } else {
+      auto new_end = edge_mapping.get_key();
+      overwrite_range.shrink_end(new_end);
+      return base_iertr::make_ready_future<
+	LBAMapping>(std::move(edge_mapping));
+    }
+  });
+}
+
+base_iertr::future<LBAMapping>
+ObjectDataHandler::do_merge_based_edge_punch(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping edge_mapping,
+  edge_t edge)
+{
+  LOG_PREFIX(ObjectDataHandler::do_merge_based_edge_push);
+  DEBUGT("{} {} {} {}", ctx.t, overwrite_range, data, edge_mapping, edge);
+  assert(edge_mapping.is_pending());
+  return merge_pending_edge(ctx, overwrite_range, data, edge_mapping, edge
+  ).si_then([edge_mapping, ctx] {
+    return ctx.tm.remove(ctx.t, std::move(edge_mapping));
+  }).handle_error_interruptible(
+    base_iertr::pass_further{},
+    crimson::ct_error::assert_all("unexpected error")
+  );
+}
+
+base_iertr::future<LBAMapping>
+ObjectDataHandler::do_remap_based_edge_punch(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping edge_mapping,
+  edge_t edge)
+{
+  LOG_PREFIX(ObjectDataHandler::do_remap_based_edge_push);
+  DEBUGT("{} {} {} {}", ctx.t, overwrite_range, data, edge_mapping, edge);
+  if (edge & edge_t::LEFT) {
+    assert(overwrite_range.is_begin_in_mapping(edge_mapping));
+  } else {
+    assert(edge & edge_t::RIGHT);
+    assert(overwrite_range.is_end_in_mapping(edge_mapping));
+  }
+
+  auto fut = base_iertr::now();
+  if (((edge & edge_t::LEFT) &&
+	!overwrite_range.is_begin_aligned(ctx.tm.get_block_size())) ||
+      ((edge & edge_t::RIGHT) &&
+	!overwrite_range.is_end_aligned(ctx.tm.get_block_size()))) {
+    // if the overwrite range is not aligned,
+    // we need to read the padding data first.
+    fut = read_unaligned_edge_data(
+      ctx, overwrite_range, data, edge_mapping, edge);
+  }
+  return fut.si_then([ctx, edge_mapping, &overwrite_range, edge] {
+    if (edge == edge_t::LEFT) {
+      if (overwrite_range.aligned_begin > edge_mapping.get_key()) {
+	return ctx.tm.cut_mapping<ObjectDataBlock>(
+	  ctx.t, overwrite_range.aligned_begin, std::move(edge_mapping), true
+	).si_then([](auto mapping) {
+	  return mapping.next();
+	});
+      } else {
+	// this branch happens when:
+	// "overwrite.aligned_begin == edge_mapping.get_key() &&
+	//  overwrite.unaligned_begin > edge_mapping.get_key()"
+	return base_iertr::make_ready_future<
+	  LBAMapping>(std::move(edge_mapping));
+      }
+    } else {
+      assert(edge == edge_t::RIGHT);
+      if (overwrite_range.aligned_end <
+		edge_mapping.get_key() + edge_mapping.get_length()) {
+	return ctx.tm.cut_mapping<ObjectDataBlock>(
+	  ctx.t, overwrite_range.aligned_end, std::move(edge_mapping), false);
+      } else {
+	// this branch happens when overwrite.aligned_end is equal to
+	// the end of the edge_mapping while overwrite.unaligned_end is
+	// less than that of the edge_mapping.
+	return ctx.tm.remove(ctx.t, std::move(edge_mapping)
+	).handle_error_interruptible(
+	  base_iertr::pass_further{},
+	  crimson::ct_error::assert_all("unexpected error")
+	);
+      }
+    }
+  });
+}
+
+// punch the edge mapping following the edge_handle_policy_t.
+// Specifically:
+// 1. edge_handle_policy_t::DELTA_BASED_PUNCH: cut the overlapped part
+//    of data.bl, apply it to the edge_maping as a mutation and shrink
+//    the overwrite_range.
+// 2. edge_handle_policy_t::MERGE_PENDING: merge the overwrite data with
+//    that of the edge_mapping, remove the edge_mapping and expand the
+//    overwrite_range.
+// 3. edge_handle_policy_t::REMAP: drop the overlapped part of the edge mapping
+base_iertr::future<LBAMapping>
+ObjectDataHandler::punch_mapping_on_edge(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping edge_mapping,
+  edge_t edge,
+  op_type_t op_type)
+{
+  assert(edge != edge_t::NONE);
+  LOG_PREFIX(ObjectDataHandler::punch_mapping_on_edge);
+  DEBUGT("{}, {}, {}, {}", ctx.t, overwrite_range, data, edge_mapping, edge);
+  ceph_assert(edge != edge_t::BOTH);
+  assert(edge_mapping.is_viewable());
+
+  auto edge_key = edge_mapping.get_key();
+  auto edge_length = edge_mapping.get_length();
+  laddr_t aligned_overlapped_start =
+    (edge == edge_t::LEFT)
+      ? overwrite_range.aligned_begin
+      : edge_key;
+  extent_len_t aligned_overlapped_len =
+    (edge == edge_t::LEFT)
+      ? overwrite_range.aligned_begin.template get_byte_distance<
+	  extent_len_t>(edge_key + edge_length)
+      : overwrite_range.aligned_end.template get_byte_distance<
+	  extent_len_t>(edge_key);
+  auto ehpolicy = get_edge_handle_policy(
+    edge_mapping,
+    aligned_overlapped_start,
+    aligned_overlapped_len,
+    op_type);
+  switch (ehpolicy) {
+  case edge_handle_policy_t::DELTA_BASED_PUNCH:
+    return delta_based_edge_overwrite(
+      ctx, overwrite_range, data, std::move(edge_mapping), edge);
+  case edge_handle_policy_t::MERGE_INPLACE:
+    return merge_into_pending_edge(
+      ctx, overwrite_range, data, std::move(edge_mapping), edge);
+  case edge_handle_policy_t::REMAP:
+    return do_remap_based_edge_punch(
+      ctx, overwrite_range, data, std::move(edge_mapping), edge);
+  default:
+    ceph_abort_msg("unexpected edge handling policy");
+  }
+}
+
+// The first step in a multi-mapping-hole-punching scenario: remap the
+// left mapping if it crosses the left edge of the hole's range
+base_iertr::future<LBAMapping>
+ObjectDataHandler::punch_left_mapping(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &overwrite_data,
+  LBAMapping left_mapping,
+  op_type_t op_type)
+{
+  if (overwrite_range.unaligned_begin > left_mapping.get_key()) {
+    // left_mapping crosses the left edge
+    assert(overwrite_range.unaligned_begin <
+      left_mapping.get_key() + left_mapping.get_length());
+    return punch_mapping_on_edge(
+      ctx, overwrite_range, overwrite_data,
+      std::move(left_mapping), edge_t::LEFT, op_type);
+  }
+  return base_iertr::make_ready_future<
+    LBAMapping>(std::move(left_mapping));
+}
+
+// The second step in a multi-mapping-hole-punching scenario: remove
+// all the mappings that are strictly inside the hole's range
+base_iertr::future<LBAMapping>
+ObjectDataHandler::punch_inner_mappings(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  LBAMapping first_mapping)
+{
+  auto unaligned_len = overwrite_range.unaligned_end.template get_byte_distance<
+    extent_len_t>(overwrite_range.aligned_begin);
+  return ctx.tm.remove_mappings_in_range(
+    ctx.t, overwrite_range.aligned_begin,
+    unaligned_len, std::move(first_mapping), {});
+}
+
+// The last step in the multi-mapping-hole-punching scenario: remap
+// the right mapping if it crosses the right edge of the hole's range
+base_iertr::future<LBAMapping>
+ObjectDataHandler::punch_right_mapping(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &overwrite_data,
+  LBAMapping right_mapping,
+  op_type_t op_type)
+{
+  if (right_mapping.is_end() ||
+      overwrite_range.aligned_end <= right_mapping.get_key()) {
+    return base_iertr::make_ready_future<
+      LBAMapping>(std::move(right_mapping));
+  }
+  return punch_mapping_on_edge(
+    ctx, overwrite_range, overwrite_data,
+    std::move(right_mapping), edge_t::RIGHT, op_type);
+}
+
+// punch the hole whose range is within a single pending mapping
+base_iertr::future<LBAMapping>
+ObjectDataHandler::punch_hole_in_pending_mapping(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping mapping)
+{
+  return merge_pending_edge(ctx, overwrite_range, data, mapping, edge_t::BOTH
+  ).si_then([ctx, mapping=std::move(mapping)]() mutable {
+    return ctx.tm.remove(ctx.t, std::move(mapping));
+  }).handle_error_interruptible(
+    base_iertr::pass_further{},
+    crimson::ct_error::assert_all("impossible")
+  );
+}
+
+base_iertr::future<LBAMapping>
+ObjectDataHandler::punch_multi_mapping_hole(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping left_mapping,
+  op_type_t op_type)
+{
+  auto mapping = co_await punch_left_mapping(
+    ctx, overwrite_range, data, std::move(left_mapping), op_type);
+  if (overwrite_range.clonerange_info.has_value()) {
+    co_await overwrite_range.clonerange_info->refresh();
+  }
+  mapping = co_await punch_inner_mappings(
+    ctx, overwrite_range, std::move(mapping));
+  if (overwrite_range.clonerange_info.has_value()) {
+    co_await overwrite_range.clonerange_info->refresh();
+  }
+  mapping = co_await punch_right_mapping(
+      ctx, overwrite_range, data, std::move(mapping), op_type);
+  co_return mapping;
+}
+
+ObjectDataHandler::write_ret
+ObjectDataHandler::handle_single_mapping_overwrite(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping mapping,
+  op_type_t op_type)
+{
+  auto ehpolicy = get_edge_handle_policy(
+    mapping,
+    overwrite_range.aligned_begin,
+    overwrite_range.aligned_len,
+    op_type);
+  auto do_overwrite = [ctx, &overwrite_range, &data, op_type](auto pos) {
+    if (overwrite_range.is_empty()) {
+      // the overwrite is completed in the previous steps,
+      // this can happen if delta based overwrites are involved.
+      return write_iertr::now();
+    }
+    if (overwrite_range.aligned_end.template get_byte_distance<
+	  extent_len_t>(overwrite_range.aligned_begin) == ctx.tm.get_block_size()
+	&& (data.headbl || data.tailbl)) {
+      // the range to zero is within a block
+      bufferlist bl;
+      if (data.headbl) {
+	bl.append(*data.headbl);
+      }
+      if (!data.bl) {
+	bl.append_zero(overwrite_range.unaligned_len);
+      } else {
+	bl.append(*data.bl);
+      }
+      if (data.tailbl) {
+	bl.append(*data.tailbl);
+      }
+      data.headbl.reset();
+      data.tailbl.reset();
+      data.bl = std::move(bl);
+    }
+    if (data.bl) {
+      return do_write(ctx, std::move(pos), overwrite_range, data);
+    } else {
+      if (op_type == op_type_t::OP_CLONERANGE) {
+	return do_clonerange(ctx, std::move(pos), overwrite_range, data);
+      } else {
+	return do_zero(ctx, std::move(pos), overwrite_range, data);
+      }
+    }
+  };
+
+  switch (ehpolicy) {
+  case edge_handle_policy_t::DELTA_BASED_PUNCH:
+    {
+      auto unaligned_offset = mapping.get_key().template get_byte_distance<
+	extent_len_t>(overwrite_range.unaligned_begin);
+      auto unaligned_len = overwrite_range.unaligned_len;
+      return delta_based_overwrite(
+	ctx, unaligned_offset, unaligned_len, std::move(mapping), data.bl);
+    }
+  case edge_handle_policy_t::MERGE_INPLACE:
+    {
+      return merge_into_mapping(
+	ctx, overwrite_range, data, std::move(mapping));
+    }
+  case edge_handle_policy_t::REMAP:
+    {
+      auto fut = base_iertr::now();
+      edge_t edge =  edge_t::NONE;
+      if (!overwrite_range.is_begin_aligned(ctx.tm.get_block_size())) {
+	edge = static_cast<edge_t>(edge | edge_t::LEFT);
+      }
+      if (!overwrite_range.is_end_aligned(ctx.tm.get_block_size())) {
+	edge = static_cast<edge_t>(edge | edge_t::RIGHT);
+      }
+      if (edge != edge_t::NONE) {
+	fut = read_unaligned_edge_data(
+	  ctx, overwrite_range, data, mapping, edge);
+      }
+      return fut.si_then([ctx, &overwrite_range, mapping] {
+	return ctx.tm.punch_hole_in_mapping<ObjectDataBlock>(
+	  ctx.t, overwrite_range.aligned_begin,
+	  overwrite_range.aligned_len, std::move(mapping));
+      }).si_then([do_overwrite=std::move(do_overwrite)](auto pos) {
+	return do_overwrite(std::move(pos));
+      });
+    }
+  default:
+    ceph_abort_msg("unexpected edge handling policy");
+  }
+}
+
+ObjectDataHandler::write_ret
+ObjectDataHandler::handle_multi_mapping_overwrite(
+  context_t ctx,
+  overwrite_range_t &overwrite_range,
+  data_t &data,
+  LBAMapping first_mapping,
+  op_type_t op_type)
+{
+  return punch_multi_mapping_hole(
+    ctx, overwrite_range, data, std::move(first_mapping), op_type
+  ).si_then([ctx, &overwrite_range, &data, op_type](auto pos) {
+    if (overwrite_range.is_empty()) {
+      // the overwrite is completed in the previous steps,
+      // this can happen if delta based overwrites are involved.
+      return write_iertr::now();
+    }
+    if (overwrite_range.aligned_end.template get_byte_distance<
+	  extent_len_t>(overwrite_range.aligned_begin) == ctx.tm.get_block_size()
+	&& (data.headbl || data.tailbl)) {
+      // the range to zero is within a block
+      bufferlist bl;
+      if (data.headbl) {
+	bl.append(*data.headbl);
+      }
+      if (!data.bl) {
+	bl.append_zero(overwrite_range.unaligned_len);
+      } else {
+	bl.append(*data.bl);
+      }
+      if (data.tailbl) {
+	bl.append(*data.tailbl);
+      }
+      data.headbl.reset();
+      data.tailbl.reset();
+      data.bl = std::move(bl);
+    }
+    if (data.bl) {
+      return do_write(ctx, std::move(pos), overwrite_range, data);
+    } else {
+      if (op_type == op_type_t::OP_CLONERANGE) {
+	return do_clonerange(ctx, std::move(pos), overwrite_range, data);
+      } else {
+	return do_zero(ctx, std::move(pos), overwrite_range, data);
+      }
+    }
+  });
+}
 
 ObjectDataHandler::write_ret ObjectDataHandler::overwrite(
   context_t ctx,
-  laddr_t offset,
+  laddr_t data_base,
+  objaddr_t offset,
   extent_len_t len,
   std::optional<bufferlist> &&bl,
-  lba_pin_list_t &&_pins)
+  LBAMapping first_mapping)
 {
-  if (bl.has_value()) {
-    assert(bl->length() == len);
-  }
-  overwrite_plan_t overwrite_plan(offset, len, _pins, ctx.tm.get_block_size());
+  LOG_PREFIX(ObjectDataHandler::overwrite);
+  assert(!bl.has_value() || bl->length() == len);
+  auto unaligned_begin = data_base + offset;
+  auto unaligned_end = data_base + offset + len;
+  assert(first_mapping.get_key() <= unaligned_begin.get_aligned_laddr(
+    ctx.tm.get_block_size()));
+  DEBUGT(
+    "data_base={}, offset=0x{:x}, len=0x{:x}, "
+    "aligned_begin={}, aligned_end={}",
+    ctx.t, data_base, offset, len,
+    unaligned_begin.get_aligned_laddr(ctx.tm.get_block_size()),
+    unaligned_end.get_roundup_laddr(ctx.tm.get_block_size()));
   return seastar::do_with(
-    std::move(_pins),
-    extent_to_write_list_t(),
-    [ctx, len, offset, overwrite_plan, bl=std::move(bl)]
-    (auto &pins, auto &to_write) mutable
-  {
-    LOG_PREFIX(ObjectDataHandler::overwrite);
-    DEBUGT("overwrite: {}~{}",
-           ctx.t,
-           offset,
-           len);
-    ceph_assert(pins.size() >= 1);
-    DEBUGT("overwrite: split overwrite_plan {}", ctx.t, overwrite_plan);
+    data_t{std::move(bl)},
+    overwrite_range_t{
+      len,
+      unaligned_begin,
+      unaligned_end,
+      ctx.tm.get_block_size()},
+    [first_mapping=std::move(first_mapping),
+    this, ctx](auto &data, auto &overwrite_range) {
+    if (overwrite_range.is_range_in_mapping(first_mapping)) {
+      return handle_single_mapping_overwrite(
+	ctx, overwrite_range, data, std::move(first_mapping),
+	data.bl.has_value() ? op_type_t::OVERWRITE : op_type_t::ZERO);
+    } else {
+      return handle_multi_mapping_overwrite(
+	ctx, overwrite_range, data, std::move(first_mapping),
+	data.bl.has_value() ? op_type_t::OVERWRITE : op_type_t::ZERO);
+    }
+  });
+}
 
-    return operate_left(
-      ctx,
-      pins.front(),
-      overwrite_plan
-    ).si_then([ctx, len, offset, overwrite_plan, bl=std::move(bl),
-               &to_write, &pins](auto p) mutable {
-      auto &[left_extent, headptr] = p;
-      if (left_extent) {
-        ceph_assert(left_extent->addr == overwrite_plan.pin_begin);
-        append_extent_to_write(to_write, std::move(*left_extent));
-      }
-      if (headptr) {
-        assert(headptr->length() > 0);
-      }
-      return operate_right(
-        ctx,
-        pins.back(),
-        overwrite_plan
-      ).si_then([ctx, len, offset,
-                 pin_begin=overwrite_plan.pin_begin,
-                 pin_end=overwrite_plan.pin_end,
-                 bl=std::move(bl), headptr=std::move(headptr),
-                 &to_write, &pins](auto p) mutable {
-        auto &[right_extent, tailptr] = p;
-        if (bl.has_value()) {
-          auto write_offset = offset;
-          bufferlist write_bl;
-          if (headptr) {
-            write_bl.append(*headptr);
-            write_offset -= headptr->length();
-            assert_aligned(write_offset);
-          }
-          write_bl.claim_append(*bl);
-          if (tailptr) {
-            write_bl.append(*tailptr);
-            assert_aligned(write_bl.length());
-          }
-          splice_extent_to_write(
-            to_write,
-            get_to_writes(write_offset, write_bl));
-        } else {
-          splice_extent_to_write(
-            to_write,
-            get_to_writes_with_zero_buffer(
-              ctx.tm.get_block_size(),
-              offset,
-              len,
-              std::move(headptr),
-              std::move(tailptr)));
-        }
-        if (right_extent) {
-          ceph_assert(right_extent->get_end_addr() == pin_end);
-          append_extent_to_write(to_write, std::move(*right_extent));
-        }
-        assert(to_write.size());
-        assert(pin_begin == to_write.front().addr);
-        assert(pin_end == to_write.back().get_end_addr());
+ObjectDataHandler::read_iertr::future<>
+ObjectDataHandler::read_edge_for_clone_range(
+  context_t ctx,
+  object_data_t &object_data,
+  extent_len_t offset,
+  extent_len_t len,
+  data_t &data)
+{
+  LOG_PREFIX(ObjectDataHandler::read_edge_for_clone_range);
+  auto base = object_data.get_reserved_data_base();
+  TRACET("object_data: {}~{} range: {}~{}",
+    ctx.t, base, object_data.get_reserved_data_len(), offset, len);
+  auto block_size = ctx.tm.get_block_size();
+  if (is_aligned(offset, block_size) &&
+      is_aligned(offset + len, block_size)) {
+    return read_iertr::now();
+  }
+  std::vector<
+    TransactionManager::get_pin_iertr::future<>> read_paddings;
+  auto begin = base + offset;
+  auto end = base + offset + len;
+  auto aligned_offset = begin.get_aligned_laddr(block_size);
+  auto aligned_end = end.get_aligned_laddr(block_size);
+  if (aligned_offset == aligned_end) {
+    // the cloned range is strictly within the same block, read the
+    // data from src and put it in data.bl. The clone range is effectively
+    // turned into an overwrite
+    return ctx.tm.get_containing_pin(ctx.t, aligned_offset
+    ).si_then([begin, ctx, len](auto read_pos) {
+      auto unaligned_offset = begin.template get_byte_distance<
+	extent_len_t>(read_pos.get_key());
+      return read_mapping(
+	ctx, std::move(read_pos),
+	unaligned_offset, len, false);
+    }).si_then([&data](auto bl) {
+      data.bl = std::move(bl);
+    }).handle_error_interruptible(
+      read_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected error")
+    );
+  }
+  if (!begin.is_aligned(block_size)) {
+    // read the data of data.head_padding
+    read_paddings.emplace_back(
+      ctx.tm.get_containing_pin(ctx.t, aligned_offset
+      ).si_then([begin, ctx, block_size](auto read_pos) {
+	auto unaligned_offset = begin.template get_byte_distance<
+	  extent_len_t>(read_pos.get_key());
+	auto rounded_begin = begin.get_roundup_laddr(block_size);
+	auto len = rounded_begin.template get_byte_distance<
+	  extent_len_t>(begin);
+	return read_mapping(
+	  ctx, std::move(read_pos),
+	  unaligned_offset, len, false);
+      }).si_then([&data](auto head_padding) {
+	data.head_padding = std::move(head_padding);
+      })
+    );
+  }
+  if (!end.is_aligned(block_size)) {
+    // read the data of data.tail_padding
+    read_paddings.emplace_back(
+      ctx.tm.get_containing_pin(ctx.t, aligned_end
+      ).si_then([aligned_end, end, ctx](auto read_pos) {
+	auto aligned_offset = aligned_end.template get_byte_distance<
+	    extent_len_t>(read_pos.get_key());
+	auto len = end.template get_byte_distance<
+	  extent_len_t>(aligned_end);
+	return read_mapping(
+	  ctx, std::move(read_pos),
+	  aligned_offset, len, false);
+      }).si_then([&data](auto tail_padding) {
+	data.tail_padding = std::move(tail_padding);
+      })
+    );
+  }
+  // TODO: when_all_succeed should be utilized here, however, it doesn't
+  //       actually work with interruptible errorated futures for now.
+  return trans_intr::parallel_for_each(
+    read_paddings, [](auto &fut) { return std::move(fut); }
+  ).handle_error_interruptible(
+    read_iertr::pass_further{},
+    crimson::ct_error::assert_all("unexpected error")
+  );
+}
 
-        return do_removals(ctx, pins);
-      }).si_then([ctx, &to_write] {
-        return do_insertions(ctx, to_write);
-      });
-    });
+ObjectDataHandler::clone_ret ObjectDataHandler::clone_range(
+  context_t ctx,
+  extent_len_t srcoff,
+  extent_len_t len,
+  extent_len_t destoff)
+{
+  LOG_PREFIX(ObjectDataHandler::clone_range);
+  ceph_assert(ctx.d_onode);
+  DEBUGT("{}->{}, {}~{}",
+    ctx.t,
+    ctx.onode.get_hobj(),
+    ctx.d_onode->get_hobj(),
+    srcoff, len);
+  // doesn't support inconsistent range clone yet
+  ceph_assert(srcoff == destoff);
+  return with_objects_data(
+    ctx,
+    [ctx, this, srcoff, len](auto &object_data, auto &d_object_data)
+    -> clone_ret {
+    ceph_assert(!object_data.is_null());
+    data_t data;
+    auto dest_mapping = co_await prepare_data_reservation(
+      ctx, *ctx.d_onode, d_object_data, object_data.get_reserved_data_len());
+    if (!dest_mapping) {
+      auto d_base = d_object_data.get_reserved_data_base();
+      auto laddr = (d_base + srcoff).get_aligned_laddr(
+	ctx.tm.get_block_size());
+      dest_mapping = co_await ctx.tm.get_containing_pin(ctx.t, laddr
+      ).handle_error_interruptible(
+	clone_iertr::pass_further{},
+	crimson::ct_error::assert_all("unexpected enoent")
+      );
+    }
+    // For unaligned range cloning, we need to read data.head_padding
+    // and data.tail_padding from the src range, and later write into
+    // the dest range with data.headbl and data.tailbl.
+    co_await read_edge_for_clone_range(
+      ctx, object_data, srcoff, len, data);
+    auto base = object_data.get_reserved_data_base();
+    auto begin = base + srcoff;
+    auto block_size = ctx.tm.get_block_size();
+    auto src_mapping = co_await ctx.tm.get_containing_pin(
+      ctx.t, begin.get_aligned_laddr(block_size)
+    ).handle_error_interruptible(
+      clone_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected enoent")
+    );
+    auto d_base = d_object_data.get_reserved_data_base();
+    auto unaligned_begin = d_base + srcoff;
+    auto unaligned_end = unaligned_begin + len;
+    auto overwrite_range = overwrite_range_t{
+      len,
+      unaligned_begin,
+      unaligned_end,
+      ctx.tm.get_block_size(),
+      clone_range_t{std::move(src_mapping), base, d_base, srcoff, len}};
+    if (overwrite_range.is_range_in_mapping(*dest_mapping)) {
+      co_await handle_single_mapping_overwrite(
+	ctx, overwrite_range, data, std::move(*dest_mapping),
+	op_type_t::OP_CLONERANGE);
+    } else {
+      co_await handle_multi_mapping_overwrite(
+	ctx, overwrite_range, data, std::move(*dest_mapping),
+	op_type_t::OP_CLONERANGE);
+    }
   });
 }
 
@@ -956,7 +1363,7 @@ ObjectDataHandler::zero_ret ObjectDataHandler::zero(
     ctx,
     [this, ctx, offset, len](auto &object_data) {
       LOG_PREFIX(ObjectDataHandler::zero);
-      DEBUGT("zero to {}~{}, object_data: {}~{}, is_null {}",
+      DEBUGT("zero to 0x{:x}~0x{:x}, object_data: {}~0x{:x}, is_null {}",
              ctx.t,
              offset,
              len,
@@ -965,21 +1372,39 @@ ObjectDataHandler::zero_ret ObjectDataHandler::zero(
              object_data.is_null());
       return prepare_data_reservation(
 	ctx,
+	ctx.onode,
 	object_data,
 	p2roundup(offset + len, ctx.tm.get_block_size())
-      ).si_then([this, ctx, offset, len, &object_data] {
-	auto logical_offset = object_data.get_reserved_data_base() + offset;
-	return ctx.tm.get_pins(
-	  ctx.t,
-	  logical_offset,
-	  len
-	).si_then([this, ctx, logical_offset, len](auto pins) {
+      ).si_then([this, ctx, offset, len, &object_data](auto mapping) {
+	auto data_base = object_data.get_reserved_data_base();
+	if (mapping) {
 	  return overwrite(
-	    ctx, logical_offset, len,
-	    std::nullopt, std::move(pins));
-	});
+	    ctx, data_base, offset, len,
+	    std::nullopt, std::move(*mapping));
+	}
+	laddr_offset_t l_start = data_base + offset;
+	return ctx.tm.get_containing_pin(
+	  ctx.t, l_start.get_aligned_laddr(ctx.tm.get_block_size())
+	).si_then([this, ctx, data_base, offset, len](auto pin) {
+	  return overwrite(
+	    ctx, data_base, offset, len,
+	    std::nullopt, std::move(pin));
+	}).handle_error_interruptible(
+	  write_iertr::pass_further{},
+	  crimson::ct_error::assert_all("unexpected enoent")
+	);
       });
     });
+}
+
+ObjectDataHandler::touch_ret
+ObjectDataHandler::touch(context_t ctx)
+{
+  return with_object_data(ctx, [this, ctx](auto &obj_data) {
+    return prepare_data_reservation(
+      ctx, ctx.onode, obj_data, max_object_size
+    ).discard_result();
+  });
 }
 
 ObjectDataHandler::write_ret ObjectDataHandler::write(
@@ -991,7 +1416,7 @@ ObjectDataHandler::write_ret ObjectDataHandler::write(
     ctx,
     [this, ctx, offset, &bl](auto &object_data) {
       LOG_PREFIX(ObjectDataHandler::write);
-      DEBUGT("writing to {}~{}, object_data: {}~{}, is_null {}",
+      DEBUGT("writing to 0x{:x}~0x{:x}, object_data: {}~0x{:x}, is_null {}",
              ctx.t,
              offset,
 	     bl.length(),
@@ -1000,22 +1425,58 @@ ObjectDataHandler::write_ret ObjectDataHandler::write(
              object_data.is_null());
       return prepare_data_reservation(
 	ctx,
+	ctx.onode,
 	object_data,
 	p2roundup(offset + bl.length(), ctx.tm.get_block_size())
-      ).si_then([this, ctx, offset, &object_data, &bl] {
-	auto logical_offset = object_data.get_reserved_data_base() + offset;
-	return ctx.tm.get_pins(
-	  ctx.t,
-	  logical_offset,
-	  bl.length()
-	).si_then([this, ctx,logical_offset, &bl](
-		   auto pins) {
+      ).si_then([this, ctx, offset, &object_data, &bl]
+		(auto mapping) -> write_ret {
+	auto data_base = object_data.get_reserved_data_base();
+	if (mapping) {
 	  return overwrite(
-	    ctx, logical_offset, bl.length(),
-	    bufferlist(bl), std::move(pins));
-	});
+	    ctx, data_base, offset, bl.length(),
+	    bufferlist(bl), std::move(*mapping));
+	}
+	laddr_offset_t l_start = data_base + offset;
+	return ctx.tm.get_containing_pin(
+	  ctx.t, l_start.get_aligned_laddr(ctx.tm.get_block_size())
+	).si_then([this, ctx, offset, data_base, &bl](auto pin) {
+	  return overwrite(
+	    ctx, data_base, offset, bl.length(),
+	    bufferlist(bl), std::move(pin));
+	}).handle_error_interruptible(
+	  write_iertr::pass_further{},
+	  crimson::ct_error::assert_all("unexpected enoent")
+	);
       });
     });
+}
+
+ObjectDataHandler::clear_ret ObjectDataHandler::trim_data_reservation(
+  context_t ctx, object_data_t &object_data, extent_len_t size)
+{
+  LOG_PREFIX(ObjectDataHandler::trim_data_reservation);
+  DEBUGT("{}~0x{:x}, 0x{:x}",
+    ctx.t, object_data.get_reserved_data_base(),
+    object_data.get_reserved_data_len(), size);
+  ceph_assert(!object_data.is_null());
+  ceph_assert(size <= object_data.get_reserved_data_len());
+  auto data_base = object_data.get_reserved_data_base();
+  auto unaligned_begin = data_base + size;
+  return ctx.tm.get_containing_pin(
+    ctx.t, unaligned_begin.get_aligned_laddr(ctx.tm.get_block_size())
+  ).si_then([ctx, data_base, size, this,
+	    unaligned_begin, &object_data](auto mapping) {
+    std::ignore = unaligned_begin;
+    assert(mapping.get_key() <= unaligned_begin &&
+      mapping.get_key() + mapping.get_length() > unaligned_begin);
+    auto data_len = object_data.get_reserved_data_len();
+    return overwrite(
+      ctx, data_base, size, data_len - size,
+      std::nullopt, std::move(mapping));
+  }).handle_error_interruptible(
+    clear_iertr::pass_further{},
+    crimson::ct_error::assert_all("unexpected enoent")
+  );
 }
 
 ObjectDataHandler::read_ret ObjectDataHandler::read(
@@ -1023,80 +1484,148 @@ ObjectDataHandler::read_ret ObjectDataHandler::read(
   objaddr_t obj_offset,
   extent_len_t len)
 {
-  return seastar::do_with(
-    bufferlist(),
-    [ctx, obj_offset, len](auto &ret) {
-      return with_object_data(
-	ctx,
-	[ctx, obj_offset, len, &ret](const auto &object_data) {
-	  LOG_PREFIX(ObjectDataHandler::read);
-	  DEBUGT("reading {}~{}",
-		 ctx.t,
-		 object_data.get_reserved_data_base(),
-		 object_data.get_reserved_data_len());
-	  /* Assumption: callers ensure that onode size is <= reserved
-	   * size and that len is adjusted here prior to call */
-	  ceph_assert(!object_data.is_null());
-	  ceph_assert((obj_offset + len) <= object_data.get_reserved_data_len());
-	  ceph_assert(len > 0);
-	  laddr_t loffset =
-	    object_data.get_reserved_data_base() + obj_offset;
-	  return ctx.tm.get_pins(
-	    ctx.t,
-	    loffset,
-	    len
-	  ).si_then([ctx, loffset, len, &ret](auto _pins) {
-	    // offset~len falls within reserved region and len > 0
-	    ceph_assert(_pins.size() >= 1);
-	    ceph_assert((*_pins.begin())->get_key() <= loffset);
-	    return seastar::do_with(
-	      std::move(_pins),
-	      loffset,
-	      [ctx, loffset, len, &ret](auto &pins, auto &current) {
-		return trans_intr::do_for_each(
-		  pins,
-		  [ctx, loffset, len, &current, &ret](auto &pin)
-		  -> read_iertr::future<> {
-		    ceph_assert(current <= (loffset + len));
-		    ceph_assert(
-		      (loffset + len) > pin->get_key());
-		    laddr_t end = std::min(
-		      pin->get_key() + pin->get_length(),
-		      loffset + len);
-		    if (pin->get_val().is_zero()) {
-		      ceph_assert(end > current); // See LBAManager::get_mappings
-		      ret.append_zero(end - current);
-		      current = end;
-		      return seastar::now();
-		    } else {
-		      return ctx.tm.pin_to_extent<ObjectDataBlock>(
-			ctx.t,
-			std::move(pin)
-		      ).si_then([&ret, &current, end](auto extent) {
-			ceph_assert(
-			  (extent->get_laddr() + extent->get_length()) >= end);
-			ceph_assert(end > current);
-			ret.append(
-			  bufferptr(
-			    extent->get_bptr(),
-			    current - extent->get_laddr(),
-			    end - current));
-			current = end;
-			return seastar::now();
-		      }).handle_error_interruptible(
-			read_iertr::pass_further{},
-			crimson::ct_error::assert_all{
-			  "ObjectDataHandler::read hit invalid error"
-			}
-		      );
-		    }
-		  });
-	      });
-	  });
-	}).si_then([&ret] {
-	  return std::move(ret);
-	});
-    });
+  LOG_PREFIX(ObjectDataHandler::read);
+  struct read_t : TransactionManager::read_pin_t<ObjectDataBlock> {
+    extent_len_t unaligned_start_offset = 0;
+    extent_len_t unaligned_len = 0;
+    read_t(
+      LBAMapping mapping,
+      extent_len_t aligned_off,
+      extent_len_t aligned_len,
+      extent_len_t unaligned_start_offset,
+      extent_len_t unaligned_len)
+      : read_pin_t(std::move(mapping), aligned_off, aligned_len),
+	unaligned_start_offset(unaligned_start_offset),
+	unaligned_len(unaligned_len) {}
+  };
+  auto ret = bufferlist();
+  auto rpins = std::vector<read_t>();
+  auto guarded_obj_data = guard_object_data(ctx);
+  auto &object_data = guarded_obj_data.object_data;
+  DEBUGT("reading {}~0x{:x}",
+	 ctx.t,
+	 object_data.get_reserved_data_base(),
+	 object_data.get_reserved_data_len());
+  /* Assumption: callers ensure that onode size is <= reserved
+   * size and that len is adjusted here prior to call */
+  ceph_assert(!object_data.is_null());
+  ceph_assert((obj_offset + len) <= object_data.get_reserved_data_len());
+  ceph_assert(len > 0);
+  laddr_offset_t l_start =
+    object_data.get_reserved_data_base() + obj_offset;
+  laddr_offset_t l_end = l_start + len;
+  laddr_t aligned_start = l_start.get_aligned_laddr(
+    ctx.tm.get_block_size());
+  loffset_t aligned_length =
+      l_end.get_roundup_laddr(ctx.tm.get_block_size()).get_byte_distance<
+	loffset_t>(aligned_start);
+  auto _pins = co_await ctx.tm.get_pins(
+    ctx.t,
+    aligned_start,
+    aligned_length);
+  // offset~len falls within reserved region and len > 0
+  ceph_assert(_pins.size() >= 1);
+  ceph_assert(_pins.front().get_key() <= l_start);
+  auto l_current = l_start;
+  for (auto &pin : _pins) {
+    auto pin_start = pin.get_key();
+    extent_len_t read_start;
+    extent_len_t read_start_aligned;
+    if (l_current == l_start) { // first pin may skip head
+      ceph_assert(l_current.get_aligned_laddr(
+	ctx.tm.get_block_size()) >= pin_start);
+      read_start = l_current.template
+	get_byte_distance<extent_len_t>(pin_start);
+      read_start_aligned = p2align(read_start, ctx.tm.get_block_size());
+    } else { // non-first pin must match start
+      assert(l_current > l_start);
+      ceph_assert(l_current == pin_start);
+      read_start = 0;
+      read_start_aligned = 0;
+    }
+
+    ceph_assert(l_current < l_end);
+    auto pin_len = pin.get_length();
+    assert(pin_len > 0);
+    laddr_offset_t pin_end = pin_start + pin_len;
+    assert(l_current < pin_end);
+    laddr_offset_t l_current_end = std::min(pin_end, l_end);
+    extent_len_t read_len =
+      l_current_end.get_byte_distance<extent_len_t>(l_current);
+
+    if (pin.is_zero_reserved()) {
+      DEBUGT("got {}~0x{:x} from zero-pin {}~0x{:x}",
+	ctx.t,
+	l_current,
+	read_len,
+	pin_start,
+	pin_len);
+      l_current = l_current_end;
+      rpins.emplace_back(pin, 0, 0, 0, read_len);
+      continue;
+    }
+
+    // non-zero pin
+    laddr_t l_current_end_aligned =
+      l_current_end.get_roundup_laddr(ctx.tm.get_block_size());
+    extent_len_t read_len_aligned =
+      l_current_end_aligned.get_byte_distance<extent_len_t>(pin_start);
+    read_len_aligned -= read_start_aligned;
+    extent_len_t unalign_start_offset = read_start - read_start_aligned;
+    DEBUGT("reading {}~0x{:x} from pin {}~0x{:x}",
+      ctx.t,
+      l_current,
+      read_len,
+      pin_start,
+      pin_len);
+
+    rpins.emplace_back(
+      pin, read_start_aligned, read_len_aligned,
+      unalign_start_offset, read_len);
+    l_current = l_current_end;
+  }
+  co_await ctx.tm.read_pins<ObjectDataBlock>(ctx.t, rpins
+  ).handle_error_interruptible(
+    read_iertr::pass_further{},
+    crimson::ct_error::assert_all(
+      "ObjectDataHandler::read hit invalid error"
+    )
+  );
+  auto prefix = l_start.get_laddr().get_object_prefix();
+  bool all_cold = true;
+  for (auto &pin : rpins) {
+    if (pin.mapping.is_zero_reserved()) {
+      ret.append_zero(pin.unaligned_len);
+      continue;
+    }
+    auto maybe_indirect_extent = pin.get_result();
+    auto aligned_bl = maybe_indirect_extent.get_range(
+	pin.partial_off, pin.partial_len);
+    if (pin.unaligned_len < pin.partial_len) {
+      ceph::bufferlist unaligned_bl;
+      unaligned_bl.substr_of(
+	  aligned_bl, pin.unaligned_start_offset, pin.unaligned_len);
+      ret.append(std::move(unaligned_bl));
+    } else {
+      assert(pin.unaligned_len == pin.partial_len);
+      assert(pin.unaligned_start_offset == 0);
+      ret.append(std::move(aligned_bl));
+    }
+    DEBUGT("got extent: {}", ctx.t, *maybe_indirect_extent.extent);
+    auto paddr = maybe_indirect_extent.extent->get_paddr();
+    all_cold &= ctx.tm.is_cold_device(paddr.get_device_id());
+
+    if (paddr.is_absolute()) {
+      ctx.tm.update_read_ratio(ctx.t, paddr.get_device_id());
+    }
+
+  }
+  if (!all_cold) {
+    assert(ctx.tm.is_prefix_cached(prefix));
+    ctx.tm.update_logical_bucket_for_read(prefix);
+  }
+  ctx.tm.submit_read_ratio(ctx.t);
+  co_return std::move(ret);
 }
 
 ObjectDataHandler::fiemap_ret ObjectDataHandler::fiemap(
@@ -1112,7 +1641,7 @@ ObjectDataHandler::fiemap_ret ObjectDataHandler::fiemap(
       [ctx, obj_offset, len, &ret](const auto &object_data) {
       LOG_PREFIX(ObjectDataHandler::fiemap);
       DEBUGT(
-	"{}~{}, reservation {}~{}",
+	"0x{:x}~0x{:x}, reservation {}~0x{:x}",
         ctx.t,
         obj_offset,
         len,
@@ -1123,27 +1652,40 @@ ObjectDataHandler::fiemap_ret ObjectDataHandler::fiemap(
       ceph_assert(!object_data.is_null());
       ceph_assert((obj_offset + len) <= object_data.get_reserved_data_len());
       ceph_assert(len > 0);
-      laddr_t loffset =
+      laddr_offset_t l_start =
         object_data.get_reserved_data_base() + obj_offset;
+      laddr_offset_t l_end = l_start + len;
+      laddr_t aligned_start = l_start.get_aligned_laddr(
+	ctx.tm.get_block_size());
+      loffset_t aligned_length =
+	  l_end.get_roundup_laddr(ctx.tm.get_block_size()).get_byte_distance<
+	    loffset_t>(aligned_start);
       return ctx.tm.get_pins(
         ctx.t,
-        loffset,
-        len
-      ).si_then([loffset, len, &object_data, &ret](auto &&pins) {
+	aligned_start,
+	aligned_length
+      ).si_then([l_start, len, &object_data, &ret](auto &&pins) {
 	ceph_assert(pins.size() >= 1);
-        ceph_assert((*pins.begin())->get_key() <= loffset);
+        ceph_assert(pins.front().get_key() <= l_start);
+	auto off = l_start;
 	for (auto &&i: pins) {
-	  if (!(i->get_val().is_zero())) {
-	    auto ret_left = std::max(i->get_key(), loffset);
-	    auto ret_right = std::min(
-	      i->get_key() + i->get_length(),
-	      loffset + len);
+	  if (!i.is_zero_reserved()) {
+	    laddr_offset_t ret_left = std::max(laddr_offset_t(i.get_key(), 0), l_start);
+	    laddr_offset_t ret_right = std::min(
+	      i.get_key() + i.get_length(),
+	      l_start + len);
 	    assert(ret_right > ret_left);
-	    ret.emplace(
-	      std::make_pair(
-		ret_left - object_data.get_reserved_data_base(),
-		ret_right - ret_left
-	      ));
+	    if (off == ret_left && !ret.empty()) {
+	      ret.rbegin()->second += ret_right.get_byte_distance<uint64_t>(ret_left);
+	    } else {
+	      ret.emplace(
+		std::make_pair(
+		  ret_left.get_byte_distance<uint64_t>(
+		    object_data.get_reserved_data_base()),
+		  ret_right.get_byte_distance<uint64_t>(ret_left)
+		));
+	    }
+	    off = ret_right;
 	  }
 	}
       });
@@ -1161,7 +1703,7 @@ ObjectDataHandler::truncate_ret ObjectDataHandler::truncate(
     ctx,
     [this, ctx, offset](auto &object_data) {
       LOG_PREFIX(ObjectDataHandler::truncate);
-      DEBUGT("truncating {}~{} offset: {}",
+      DEBUGT("truncating {}~0x{:x} offset: 0x{:x}",
 	     ctx.t,
 	     object_data.get_reserved_data_base(),
 	     object_data.get_reserved_data_len(),
@@ -1171,8 +1713,9 @@ ObjectDataHandler::truncate_ret ObjectDataHandler::truncate(
       } else if (offset > object_data.get_reserved_data_len()) {
 	return prepare_data_reservation(
 	  ctx,
+	  ctx.onode,
 	  object_data,
-	  p2roundup(offset, ctx.tm.get_block_size()));
+	  p2roundup(offset, ctx.tm.get_block_size())).discard_result();
       } else {
 	return truncate_iertr::now();
       }
@@ -1190,8 +1733,181 @@ ObjectDataHandler::clear_ret ObjectDataHandler::clear(
 	     ctx.t,
 	     object_data.get_reserved_data_base(),
 	     object_data.get_reserved_data_len());
+      if (object_data.is_null()) {
+	return clear_iertr::now();
+      }
       return trim_data_reservation(ctx, object_data, 0);
     });
 }
 
+ObjectDataHandler::clone_ret
+ObjectDataHandler::copy_on_write(
+  context_t ctx)
+{
+  LOG_PREFIX(ObjectDataHandler::copy_on_write);
+  return with_objects_data(
+    ctx,
+    [FNAME, ctx, this](auto &object_data, auto &d_object_data) -> clone_ret
+  {
+    auto mapping = co_await ctx.tm.get_pin(
+      ctx.t, object_data.get_reserved_data_base()
+    ).handle_error_interruptible(
+      clone_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected enoent")
+    );
+    co_await do_clone(ctx, object_data, d_object_data, mapping, false);
+    DEBUGT("{} -> {}",
+      ctx.t,
+      object_data.get_reserved_data_base(),
+      d_object_data.get_reserved_data_base());
+    auto old_base = object_data.get_reserved_data_base();
+    auto old_len = object_data.get_reserved_data_len();
+    assert(ctx.d_onode->need_cow());
+    ctx.d_onode->unset_need_cow(ctx.t);
+    co_await ctx.tm.remove_mappings_in_range(
+      ctx.t, old_base, old_len, std::move(mapping), {false, true}
+    ).handle_error_interruptible(
+      clone_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected enoent")
+    ).discard_result();
+
+    auto old_md_start = old_base.with_metadata().with_offset_by_blocks(0);
+    auto md_mapping = co_await ctx.tm.lower_bound_pin(ctx.t, old_md_start);
+    if (md_mapping.is_end() ||
+	md_mapping.get_key().get_clone_prefix() !=
+	old_md_start.get_clone_prefix()) {
+      co_return;
+    }
+    auto new_prefix = d_object_data
+	.get_reserved_data_base()
+	.get_clone_prefix()
+	.with_metadata();
+    auto md_dst_mapping = co_await ctx.tm.lower_bound_pin(ctx.t, new_prefix);
+    co_await ctx.tm.move_region(
+      ctx.t, md_mapping, md_dst_mapping, new_prefix, true);
+  });
+}
+
+ObjectDataHandler::clone_ret
+ObjectDataHandler::do_clone(
+  context_t ctx,
+  object_data_t &object_data,
+  object_data_t &d_object_data,
+  LBAMapping first_mapping,
+  bool updateref)
+{
+  LOG_PREFIX(ObjectDataHandler::do_clone);
+  assert(d_object_data.is_null());
+  auto old_base = object_data.get_reserved_data_base();
+  auto old_len = object_data.get_reserved_data_len();
+  auto mapping = co_await prepare_data_reservation(
+    ctx, *ctx.d_onode, d_object_data, old_len);
+  ceph_assert(mapping.has_value());
+  assert(old_base.get_object_prefix() == mapping->get_key().get_object_prefix());
+  assert(old_base.get_clone_prefix() != mapping->get_key().get_clone_prefix());
+  DEBUGT("new obj reserve_data_base: {}, len 0x{:x}",
+    ctx.t,
+    d_object_data.get_reserved_data_base(),
+    d_object_data.get_reserved_data_len());
+  auto pos = co_await ctx.tm.remove(ctx.t, std::move(*mapping)
+  ).handle_error_interruptible(
+    clone_iertr::pass_further{},
+    crimson::ct_error::assert_all("unexpected enoent")
+  );
+  auto base = d_object_data.get_reserved_data_base();
+  auto len = d_object_data.get_reserved_data_len();
+  auto cr_ret = co_await ctx.tm.clone_range(
+    ctx.t, old_base, base, 0, len, std::move(pos),
+    std::move(first_mapping), updateref);
+  if (cr_ret.shared_direct_mapping) {
+    ctx.onode.set_need_cow(ctx.t);
+  }
+}
+
+ObjectDataHandler::clone_ret ObjectDataHandler::clone(
+  context_t ctx)
+{
+  return with_objects_data(
+    ctx,
+    [ctx, this](auto &object_data, auto &d_object_data) {
+    ceph_assert(d_object_data.is_null());
+    if (object_data.is_null()) {
+      return clone_iertr::now();
+    }
+    return ctx.tm.get_pin(ctx.t, object_data.get_reserved_data_base()
+    ).si_then([this, &object_data, &d_object_data, ctx](auto mapping) {
+      ceph_assert(ctx.d_onode);
+      return do_clone(ctx, object_data, d_object_data, std::move(mapping), true);
+    }).handle_error_interruptible(
+      clone_iertr::pass_further{},
+      crimson::ct_error::assert_all("unexpected enoent")
+    );
+  });
+}
+
+ObjectDataHandler::rename_ret
+ObjectDataHandler::rename(context_t ctx)
+{
+  bool move_indirect = true;
+  if (!ctx.onode.get_hobj().is_temp()) {
+    // we are moving an object in a logical pool
+    // to another object, we should copy the content
+    // of indirect mappings to the new location
+    // instead of moving indirect mappings directly
+    move_indirect = false;
+  }
+  return with_objects_data(
+    ctx,
+    [ctx, this, move_indirect](object_data_t &src, object_data_t &dst)
+    -> rename_ret {
+    ceph_assert(!src.is_null());
+    ceph_assert(dst.is_null());
+    auto dst_mapping = co_await prepare_data_reservation(
+      ctx, *ctx.d_onode, dst, src.get_reserved_data_len());
+    assert(dst_mapping);
+    auto src_mapping = co_await ctx.tm.get_pin(
+      ctx.t, src.get_reserved_data_base()
+    ).handle_error_interruptible(
+      rename_iertr::pass_further{},
+      crimson::ct_error::assert_all("invalid error")
+    );
+    auto dst_prefix = dst_mapping->get_key();
+    dst_mapping = co_await ctx.tm.remove(
+      ctx.t, std::move(*dst_mapping)
+    ).handle_error_interruptible(
+      rename_iertr::pass_further{},
+      crimson::ct_error::assert_all("invalid error")
+    );
+    src_mapping = co_await src_mapping.refresh();
+    co_await ctx.tm.move_region(
+      ctx.t,
+      std::move(src_mapping),
+      std::move(*dst_mapping),
+      dst_prefix,
+      move_indirect);
+
+    auto old_md_start = src.get_reserved_data_base()
+      .with_metadata()
+      .with_offset_by_blocks(0);
+    auto md_mapping = co_await ctx.tm.lower_bound_pin(ctx.t, old_md_start);
+    if (md_mapping.is_end() ||
+	md_mapping.get_key().get_clone_prefix() !=
+	old_md_start.get_clone_prefix()) {
+      co_return;
+    }
+    auto new_prefix = dst
+	.get_reserved_data_base()
+	.get_clone_prefix()
+	.with_metadata();
+    auto md_dst_mapping = co_await ctx.tm.lower_bound_pin(ctx.t, new_prefix);
+    co_await ctx.tm.move_region(
+      ctx.t,
+      md_mapping,
+      md_dst_mapping,
+      new_prefix,
+      move_indirect);
+  });
+}
+
 } // namespace crimson::os::seastore
+

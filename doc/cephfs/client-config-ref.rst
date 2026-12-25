@@ -1,10 +1,14 @@
 Client Configuration
 ====================
 
+.. meta::
+   :description: The CephFS client options for cache, readahead, mounting, fscrypt and FUSE, the internal developer options, and the ceph config commands that check and change them at runtime.
+   :ceph-page-type: reference
+
 Updating Client Configuration
 -----------------------------
 
-Certain client configurations can be applied at runtime. To check if a configuration option can be applied (taken into affect by a client) at runtime, use the `config help` command::
+Certain client configurations can be applied at runtime. To check if a configuration option can be applied (taken into effect by a client) at runtime, use the `config help` command::
 
    ceph config help debug_client
     debug_client - Debug level for client
@@ -33,11 +37,15 @@ Client Config Reference
 ------------------------
 
 .. confval:: client_acl_type
+.. confval:: client_alternate_name_visible
 .. confval:: client_cache_mid
 .. confval:: client_cache_size
 .. confval:: client_caps_release_delay
 .. confval:: client_debug_force_sync_read
 .. confval:: client_dirsize_rbytes
+.. confval:: client_force_lazyio
+.. confval:: client_fscrypt_as
+.. confval:: client_fscrypt_dummy_encryption
 .. confval:: client_max_inline_size
 .. confval:: client_metadata
 .. confval:: client_mount_gid
@@ -56,6 +64,8 @@ Client Config Reference
 .. confval:: client_readahead_max_periods
 .. confval:: client_readahead_min
 .. confval:: client_reconnect_stale
+.. confval:: client_reconnect_stale_interval
+.. confval:: client_respect_subvolume_snapshot_visibility
 .. confval:: client_snapdir
 .. confval:: client_tick_interval
 .. confval:: client_use_random_mds

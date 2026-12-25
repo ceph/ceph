@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -22,12 +22,11 @@ struct aio_t {
 #if defined(HAVE_LIBAIO)
   struct iocb iocb{};  // must be first element; see shenanigans in aio_queue_t
 #elif defined(HAVE_POSIXAIO)
-  //  static long aio_listio_max = -1;
-  union {
-    struct aiocb aiocb;
-    struct aiocb *aiocbp;
-  } aio;
-  int n_aiocb;
+  // A single aiocb carrying the iov array, submitted with
+  // aio_writev()/aio_readv(). One aiocb per aio_t, mirroring the libaio path's
+  //  io_prep_pwritev() shape -- no per-segment aiocb array, no lio_listio(), 
+  // no allocation.
+  struct aiocb aio{};
 #endif
   void *priv;
   int fd;
@@ -47,16 +46,14 @@ struct aio_t {
 #if defined(HAVE_LIBAIO)
     io_prep_pwritev(&iocb, fd, &iov[0], iov.size(), offset);
 #elif defined(HAVE_POSIXAIO)
-    n_aiocb = iov.size();
-    aio.aiocbp = (struct aiocb*)calloc(iov.size(), sizeof(struct aiocb));
-    for (int i = 0; i < iov.size(); i++) {
-      aio.aiocbp[i].aio_fildes = fd;
-      aio.aiocbp[i].aio_offset = offset;
-      aio.aiocbp[i].aio_buf = iov[i].iov_base;
-      aio.aiocbp[i].aio_nbytes = iov[i].iov_len;
-      aio.aiocbp[i].aio_lio_opcode = LIO_WRITE;
-      offset += iov[i].iov_len;
-    }
+    aio = {};
+    aio.aio_fildes = fd;
+    aio.aio_offset = offset;
+    aio.aio_iov = iov.data();
+    aio.aio_iovcnt = iov.size();
+    // aio_writev() ignores aio_lio_opcode; we keep it as our own tag so
+    // submit_batch() knows which call to make.
+    aio.aio_lio_opcode = LIO_WRITE;
 #endif
   }
 
@@ -66,16 +63,12 @@ struct aio_t {
 #if defined(HAVE_LIBAIO)
     io_prep_preadv(&iocb, fd, &iov[0], iov.size(), offset);
 #elif defined(HAVE_POSIXAIO)
-    n_aiocb = iov.size();
-    aio.aiocbp = (struct aiocb*)calloc(iov.size(), sizeof(struct aiocb));
-    for (size_t i = 0; i < iov.size(); i++) {
-      aio.aiocbp[i].aio_fildes = fd;
-      aio.aiocbp[i].aio_buf = iov[i].iov_base;
-      aio.aiocbp[i].aio_nbytes = iov[i].iov_len;
-      aio.aiocbp[i].aio_offset = offset;
-      aio.aiocbp[i].aio_lio_opcode = LIO_READ;
-      offset += iov[i].iov_len;
-    }
+    aio = {};
+    aio.aio_fildes = fd;
+    aio.aio_offset = offset;
+    aio.aio_iov = iov.data();
+    aio.aio_iovcnt = iov.size();
+    aio.aio_lio_opcode = LIO_READ;
 #endif
   }
 
@@ -88,6 +81,7 @@ std::ostream& operator<<(std::ostream& os, const aio_t& aio);
 
 typedef boost::intrusive::list<
   aio_t,
+  boost::intrusive::constant_time_size<false>,
   boost::intrusive::member_hook<
     aio_t,
     boost::intrusive::list_member_hook<>,
@@ -100,8 +94,8 @@ struct io_queue_t {
 
   virtual int init(std::vector<int> &fds) = 0;
   virtual void shutdown() = 0;
-  virtual int submit_batch(aio_iter begin, aio_iter end, uint16_t aios_size,
-			   void *priv, int *retries) = 0;
+  virtual int submit_batch(aio_iter begin, aio_iter end,
+			   void *priv, int *retries, int submit_retries, int initial_delay_us) = 0;
   virtual int get_next_completed(int timeout_ms, aio_t **paio, int max) = 0;
 };
 
@@ -153,7 +147,7 @@ struct aio_queue_t final : public io_queue_t {
     }
   }
 
-  int submit_batch(aio_iter begin, aio_iter end, uint16_t aios_size,
-		   void *priv, int *retries) final;
+  int submit_batch(aio_iter begin, aio_iter end,
+		   void *priv, int *retries, int submit_retries, int initial_delay_us) final;
   int get_next_completed(int timeout_ms, aio_t **paio, int max) final;
 };

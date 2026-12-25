@@ -1,46 +1,32 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
-#include "include/types.h"
 #include "cls/rgw/cls_rgw_client.h"
 #include "cls/rgw/cls_rgw_ops.h"
 
 #include "gtest/gtest.h"
 #include "test/librados/test_cxx.h"
-#include "global/global_context.h"
-#include "common/ceph_context.h"
+#include "test/librados/test_pool_types.h"
+#include "include/common_fwd.h"
 
-#include <errno.h>
+#include <cerrno>
 #include <string>
 #include <vector>
 #include <map>
-#include <set>
+
+#include <fmt/format.h>
 
 using namespace std;
 using namespace librados;
+using ceph::test::PoolType;
+using ceph::test::pool_type_name;
+using ceph::test::create_pool_by_type;
+using ceph::test::destroy_pool_by_type;
 
-// creates a temporary pool and initializes an IoCtx shared by all tests
-class cls_rgw : public ::testing::Test {
-  static librados::Rados rados;
-  static std::string pool_name;
- protected:
-  static librados::IoCtx ioctx;
-
-  static void SetUpTestCase() {
-    pool_name = get_temp_pool_name();
-    /* create pool */
-    ASSERT_EQ("", create_one_pool_pp(pool_name, rados));
-    ASSERT_EQ(0, rados.ioctx_create(pool_name.c_str(), ioctx));
-  }
-  static void TearDownTestCase() {
-    /* remove pool */
-    ioctx.close();
-    ASSERT_EQ(0, destroy_one_pool_pp(pool_name, rados));
-  }
+// creates a temporary pool and initializes an IoCtx for each test
+class TestClsRgw : public ceph::test::ClsTestFixture {
+  // Inherits: rados, ioctx, pool_name, pool_type, SetUp(), TearDown()
 };
-librados::Rados cls_rgw::rados;
-std::string cls_rgw::pool_name;
-librados::IoCtx cls_rgw::ioctx;
 
 
 string str_int(string s, int i)
@@ -52,36 +38,39 @@ string str_int(string s, int i)
   return s;
 }
 
-void test_stats(librados::IoCtx& ioctx, string& oid, RGWObjCategory category, uint64_t num_entries, uint64_t total_size)
+static int read_header(librados::IoCtx& ioctx, const string& oid,
+                       rgw_bucket_dir_header& header)
 {
-  map<int, struct rgw_cls_list_ret> results;
-  map<int, string> oids;
-  oids[0] = oid;
-  ASSERT_EQ(0, CLSRGWIssueGetDirHeader(ioctx, oids, results, 8)());
-
-  uint64_t entries = 0;
-  uint64_t size = 0;
-  map<int, struct rgw_cls_list_ret>::iterator iter = results.begin();
-  for (; iter != results.end(); ++iter) {
-    entries += (iter->second).dir.header.stats[category].num_entries;
-    size += (iter->second).dir.header.stats[category].total_size;
+  bufferlist bl;
+  librados::ObjectReadOperation op;
+  op.omap_get_header(&bl, nullptr);
+  int r = ioctx.operate(oid, &op, nullptr);
+  if (r < 0) {
+    return r;
   }
-  ASSERT_EQ(total_size, size);
-  ASSERT_EQ(num_entries, entries);
+  auto p = bl.cbegin();
+  decode(header, p);
+  return r;
 }
 
-void index_prepare(librados::IoCtx& ioctx, string& oid, RGWModifyOp index_op,
-                   string& tag, const cls_rgw_obj_key& key, string& loc,
-                   uint16_t bi_flags = 0, bool log_op = true)
+void test_stats(librados::IoCtx& ioctx, const string& oid, RGWObjCategory category, uint64_t num_entries, uint64_t total_size)
+{
+  rgw_bucket_dir_header header;
+  ASSERT_EQ(0, read_header(ioctx, oid, header));
+  ASSERT_EQ(total_size, header.stats[category].total_size);
+  ASSERT_EQ(num_entries, header.stats[category].num_entries);
+}
+
+void index_prepare(librados::IoCtx& ioctx, const string& oid, RGWModifyOp index_op,
+                   const string& tag, const cls_rgw_obj_key& key, const string& loc)
 {
   ObjectWriteOperation op;
-  rgw_zone_set zones_trace;
-  cls_rgw_bucket_prepare_op(op, index_op, tag, key, loc, log_op, bi_flags, zones_trace);
+  cls_rgw_bucket_prepare_op(op, index_op, tag, key, loc);
   ASSERT_EQ(0, ioctx.operate(oid, &op));
 }
 
-void index_complete(librados::IoCtx& ioctx, string& oid, RGWModifyOp index_op,
-                    string& tag, int epoch, const cls_rgw_obj_key& key,
+void index_complete(librados::IoCtx& ioctx, const string& oid, RGWModifyOp index_op,
+                    const string& tag, int epoch, const cls_rgw_obj_key& key,
                     rgw_bucket_dir_entry_meta& meta, uint16_t bi_flags = 0,
                     bool log_op = true)
 {
@@ -102,8 +91,9 @@ void index_complete(librados::IoCtx& ioctx, string& oid, RGWModifyOp index_op,
   }
 }
 
-TEST_F(cls_rgw, index_basic)
+TEST_P(TestClsRgw, index_basic)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 0);
 
   ObjectWriteOperation op;
@@ -134,8 +124,9 @@ TEST_F(cls_rgw, index_basic)
 	     obj_size * NUM_OBJS);
 }
 
-TEST_F(cls_rgw, index_multiple_obj_writers)
+TEST_P(TestClsRgw, index_multiple_obj_writers)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 1);
 
   ObjectWriteOperation op;
@@ -170,8 +161,141 @@ TEST_F(cls_rgw, index_multiple_obj_writers)
   }
 }
 
-TEST_F(cls_rgw, index_remove_object)
+// A skipped completion must not lower the entry's version. Three writers'
+// completions arrive at epochs 3, 1 and 2: epoch 1 is stale and skipped,
+// and epoch 2 must then be skipped too, leaving epoch 3's write listed.
+TEST_P(TestClsRgw, index_stale_complete_keeps_newest)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string bucket_oid = str_int("bucket", 100);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  cls_rgw_obj_key obj = str_int("obj", 0);
+  string loc = str_int("loc", 0);
+  const int epochs[] = {3, 1, 2};
+  for (int e : epochs) {
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, str_int("tag", e), obj, loc);
+  }
+  for (int e : epochs) {
+    rgw_bucket_dir_entry_meta meta;
+    meta.category = RGWObjCategory::None;
+    meta.size = 1024 * e;
+    index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, str_int("tag", e), e, obj, meta);
+  }
+  test_stats(ioctx, bucket_oid, RGWObjCategory::None, 1, 1024 * 3);
+}
+
+// The null version of a key with an olh, as in a bucket whose versioning
+// is suspended, lives in the null instance entry behind the key's version
+// marker. A stale completion there must not lower its version either.
+TEST_P(TestClsRgw, index_stale_complete_keeps_newest_null_version)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string bucket_oid = str_int("bucket", 110);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  string loc = str_int("loc", 0);
+  // linking a version turns the key's plain entry into a version marker
+  cls_rgw_obj_key version("obj", "v1");
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", version, loc);
+  rgw_bucket_dir_entry_meta vmeta;
+  vmeta.category = RGWObjCategory::None;
+  vmeta.size = 512;
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-v1", 1, version, vmeta);
+
+  cls_rgw_obj_key null_version("obj");
+  const int epochs[] = {3, 1, 2};
+  for (int e : epochs) {
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, str_int("tag", e), null_version, loc);
+  }
+  for (int e : epochs) {
+    rgw_bucket_dir_entry_meta meta;
+    meta.category = RGWObjCategory::None;
+    meta.size = 1024 * e;
+    index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, str_int("tag", e), e, null_version, meta);
+  }
+  test_stats(ioctx, bucket_oid, RGWObjCategory::None, 2, 512 + 1024 * 3);
+}
+
+// A canceled op must not reset the entry's version either: after epoch 2's
+// write, a cancel, and a stale completion at epoch 1, epoch 2's write
+// stays listed.
+TEST_P(TestClsRgw, index_cancel_keeps_newest)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string bucket_oid = str_int("bucket", 101);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  cls_rgw_obj_key obj = str_int("obj", 0);
+  string loc = str_int("loc", 0);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-new", obj, loc);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-cancel", obj, loc);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-old", obj, loc);
+
+  rgw_bucket_dir_entry_meta meta;
+  meta.category = RGWObjCategory::None;
+  meta.size = 2048;
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-new", 2, obj, meta);
+  rgw_bucket_dir_entry_meta cancel_meta;
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_CANCEL, "tag-cancel", 0, obj, cancel_meta);
+  rgw_bucket_dir_entry_meta old_meta;
+  old_meta.category = RGWObjCategory::None;
+  old_meta.size = 1024;
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-old", 1, obj, old_meta);
+
+  test_stats(ioctx, bucket_oid, RGWObjCategory::None, 1, 2048);
+}
+
+// A delete, a put and a delete, whose completions arrive at epochs 4, 2
+// and 3: the put (epoch 3) is older than the last delete (epoch 4), so no
+// entry may remain.
+TEST_P(TestClsRgw, index_stale_complete_after_delete)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string bucket_oid = str_int("bucket", 102);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  cls_rgw_obj_key obj = str_int("obj", 0);
+  string loc = str_int("loc", 0);
+  {
+    // the object exists at epoch 1
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-init", obj, loc);
+    rgw_bucket_dir_entry_meta meta;
+    meta.category = RGWObjCategory::None;
+    meta.size = 1024;
+    index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-init", 1, obj, meta);
+  }
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, "tag-del1", obj, loc);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-put", obj, loc);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, "tag-del2", obj, loc);
+
+  rgw_bucket_dir_entry_meta del_meta;
+  del_meta.category = RGWObjCategory::None;
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_DEL, "tag-del2", 4, obj, del_meta);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_DEL, "tag-del1", 2, obj, del_meta);
+  rgw_bucket_dir_entry_meta put_meta;
+  put_meta.category = RGWObjCategory::None;
+  put_meta.size = 2048;
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-put", 3, obj, put_meta);
+
+  test_stats(ioctx, bucket_oid, RGWObjCategory::None, 0, 0);
+}
+
+TEST_P(TestClsRgw, index_remove_object)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 2);
 
   ObjectWriteOperation op;
@@ -238,7 +362,7 @@ TEST_F(cls_rgw, index_remove_object)
   /* prepare both removal and modification on the same object, this time we'll
    * first complete modification then remove*/
   index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag_remove, obj, loc);
-  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag_modify, obj, loc);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag_modify, obj, loc);
 
   /* complete modification */
   total_size -= meta.size;
@@ -261,8 +385,9 @@ TEST_F(cls_rgw, index_remove_object)
 	     total_size);
 }
 
-TEST_F(cls_rgw, index_suggest)
+TEST_P(TestClsRgw, index_suggest)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("suggest", 1);
   {
     ObjectWriteOperation op;
@@ -345,10 +470,11 @@ TEST_F(cls_rgw, index_suggest)
     cls_rgw_encode_suggestion(suggest_op, dirent, updates);
   }
 
-  map<int, string> bucket_objs;
-  bucket_objs[0] = bucket_oid;
-  int r = CLSRGWIssueSetTagTimeout(ioctx, bucket_objs, 8 /* max aio */, 1)();
-  ASSERT_EQ(0, r);
+  {
+    librados::ObjectWriteOperation op;
+    cls_rgw_bucket_set_tag_timeout(op, 1);
+    ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+  }
 
   sleep(1);
 
@@ -370,19 +496,22 @@ TEST_F(cls_rgw, index_suggest)
 static void list_entries(librados::IoCtx& ioctx,
                          const std::string& oid,
                          uint32_t num_entries,
-                         std::map<int, rgw_cls_list_ret>& results)
+                         rgw_cls_list_ret& result,
+                         const cls_rgw_obj_key& start_key = {},
+                         const std::string& delimiter = "")
 {
   std::map<int, std::string> oids = { {0, oid} };
-  cls_rgw_obj_key start_key;
   string empty_prefix;
-  string empty_delimiter;
-  ASSERT_EQ(0, CLSRGWIssueBucketList(ioctx, start_key, empty_prefix,
-                                     empty_delimiter, num_entries,
-                                     true, oids, results, 1)());
+  constexpr bool list_versions = true;
+  librados::ObjectReadOperation op;
+  cls_rgw_bucket_list_op(op, start_key, empty_prefix, delimiter,
+                         num_entries, list_versions, &result);
+  ASSERT_EQ(0, ioctx.operate(oid, &op, nullptr));
 }
 
-TEST_F(cls_rgw, index_suggest_complete)
+TEST_P(TestClsRgw, index_suggest_complete)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("suggest", 2);
   {
     ObjectWriteOperation op;
@@ -400,10 +529,9 @@ TEST_F(cls_rgw, index_suggest_complete)
   // list entry before completion
   rgw_bucket_dir_entry dirent;
   {
-    std::map<int, rgw_cls_list_ret> listing;
+    rgw_cls_list_ret listing;
     list_entries(ioctx, bucket_oid, 1, listing);
-    ASSERT_EQ(1, listing.size());
-    const auto& entries = listing.begin()->second.dir.m;
+    const auto& entries = listing.dir.m;
     ASSERT_EQ(1, entries.size());
     dirent = entries.begin()->second;
     ASSERT_EQ(obj, dirent.key);
@@ -424,10 +552,9 @@ TEST_F(cls_rgw, index_suggest_complete)
   }
   // list entry again, verify that suggested removal was not applied
   {
-    std::map<int, rgw_cls_list_ret> listing;
+    rgw_cls_list_ret listing;
     list_entries(ioctx, bucket_oid, 1, listing);
-    ASSERT_EQ(1, listing.size());
-    const auto& entries = listing.begin()->second.dir.m;
+    const auto& entries = listing.dir.m;
     ASSERT_EQ(1, entries.size());
     EXPECT_TRUE(entries.begin()->second.exists);
   }
@@ -438,8 +565,9 @@ TEST_F(cls_rgw, index_suggest_complete)
  * return all validate utf8 objnames and filter out those
  * in BI_PREFIX_CHAR private namespace.
  */
-TEST_F(cls_rgw, index_list)
+TEST_P(TestClsRgw, index_list)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 4);
 
   ObjectWriteOperation op;
@@ -456,7 +584,7 @@ TEST_F(cls_rgw, index_list)
     { static_cast<char>(0xCF), static_cast<char>(0x8F) },
     /* treble byte utf8 character */
     { static_cast<char>(0xDF), static_cast<char>(0x8F), static_cast<char>(0x8F) },
-    /* quadruble byte utf8 character */
+    /* quadruple byte utf8 character */
     { static_cast<char>(0xF7), static_cast<char>(0x8F), static_cast<char>(0x8F), static_cast<char>(0x8F) },
   };
 
@@ -465,8 +593,7 @@ TEST_F(cls_rgw, index_list)
     string tag = str_int("tag", i);
     string loc = str_int("loc", i);
 
-    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc,
-		  0 /* bi_flags */, false /* log_op */);
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc);
 
     rgw_bucket_dir_entry_meta meta;
     meta.category = RGWObjCategory::None;
@@ -488,19 +615,9 @@ TEST_F(cls_rgw, index_list)
   test_stats(ioctx, bucket_oid, RGWObjCategory::None,
 	     num_objs, obj_size * num_objs);
 
-  map<int, string> oids = { {0, bucket_oid} };
-  map<int, struct rgw_cls_list_ret> list_results;
-  cls_rgw_obj_key start_key("", "");
-  string empty_prefix;
-  string empty_delimiter;
-  int r = CLSRGWIssueBucketList(ioctx, start_key,
-				empty_prefix, empty_delimiter,
-				1000, true, oids, list_results, 1)();
-  ASSERT_EQ(r, 0);
-  ASSERT_EQ(1u, list_results.size());
-
-  auto it = list_results.begin();
-  auto m = (it->second).dir.m;
+  rgw_cls_list_ret listing;
+  list_entries(ioctx, bucket_oid, 1000, listing);
+  const auto& m = listing.dir.m;
 
   ASSERT_EQ(4u, m.size());
   int i = 0;
@@ -514,8 +631,9 @@ TEST_F(cls_rgw, index_list)
  * This case is used to test when bucket index list that includes a
  * delimiter can handle the first chunk ending in a delimiter.
  */
-TEST_F(cls_rgw, index_list_delimited)
+TEST_P(TestClsRgw, index_list_delimited)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 7);
 
   ObjectWriteOperation op;
@@ -543,8 +661,7 @@ TEST_F(cls_rgw, index_list_delimited)
       string loc = str_int("loc", i);
       const string obj = str_int(p, i);
 
-      index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc,
-		    0 /* bi_flags */, false /* log_op */);
+      index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc);
 
       index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, epoch, obj, meta,
 		     0 /* bi_flags */, false /* log_op */);
@@ -558,30 +675,18 @@ TEST_F(cls_rgw, index_list_delimited)
       string loc = str_int("loc", i);
       const string obj = p + str_int("f", i);
 
-      index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc,
-		    0 /* bi_flags */, false /* log_op */);
+      index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc);
 
       index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, epoch, obj, meta,
 		     0 /* bi_flags */, false /* log_op */);
     }
   }
 
-  map<int, string> oids = { {0, bucket_oid} };
-  map<int, struct rgw_cls_list_ret> list_results;
+  rgw_cls_list_ret listing;
   cls_rgw_obj_key start_key("", "");
-  const string empty_prefix;
   const string delimiter = "/";
-  int r = CLSRGWIssueBucketList(ioctx, start_key,
-				empty_prefix, delimiter,
-				1000, true, oids, list_results, 1)();
-  ASSERT_EQ(r, 0);
-  ASSERT_EQ(1u, list_results.size()) <<
-    "Because we only have one bucket index shard, we should "
-    "only get one list_result.";
-
-  auto it = list_results.begin();
-  auto id_entry_map = it->second.dir.m;
-  bool truncated = it->second.is_truncated;
+  list_entries(ioctx, bucket_oid, 1000, listing, start_key, delimiter);
+  auto id_entry_map = listing.dir.m;
 
   // the cls code will make 4 tries to get 1000 entries; however
   // because each of the subdirectories is so large, each attempt will
@@ -589,36 +694,156 @@ TEST_F(cls_rgw, index_list_delimited)
 
   ASSERT_EQ(48u, id_entry_map.size()) <<
     "We should get 40 top-level entries and the tops of 8 \"subdirectories\".";
-  ASSERT_EQ(true, truncated) << "We did not get all entries.";
+  ASSERT_EQ(true, listing.is_truncated) << "We did not get all entries.";
 
   ASSERT_EQ("a-0", id_entry_map.cbegin()->first);
   ASSERT_EQ("p/", id_entry_map.crbegin()->first);
 
   // now let's get the rest of the entries
 
-  list_results.clear();
-  
+  listing = {};
   cls_rgw_obj_key start_key2("p/", "");
-  r = CLSRGWIssueBucketList(ioctx, start_key2,
-			    empty_prefix, delimiter,
-			    1000, true, oids, list_results, 1)();
-  ASSERT_EQ(r, 0);
-
-  it = list_results.begin();
-  id_entry_map = it->second.dir.m;
-  truncated = it->second.is_truncated;
+  list_entries(ioctx, bucket_oid, 1000, listing, start_key2, delimiter);
+  id_entry_map = listing.dir.m;
 
   ASSERT_EQ(17u, id_entry_map.size()) <<
     "We should get 15 top-level entries and the tops of 2 \"subdirectories\".";
-  ASSERT_EQ(false, truncated) << "We now have all entries.";
+  ASSERT_EQ(false, listing.is_truncated) << "We now have all entries.";
 
   ASSERT_EQ("q-0", id_entry_map.cbegin()->first);
   ASSERT_EQ("u-4", id_entry_map.crbegin()->first);
 }
 
-
-TEST_F(cls_rgw, bi_list)
+// link the null version of an object or delete marker
+static void link_null_version(librados::IoCtx& ioctx, const string& oid,
+                              const string& name, const string& olh_tag,
+                              bool delete_marker,
+                              const rgw_bucket_dir_entry_meta& meta)
 {
+  bufferlist olh_tag_bl;
+  olh_tag_bl.append(olh_tag);
+  rgw_zone_set zone_set;
+  ASSERT_EQ(0, cls_rgw_bucket_link_olh(ioctx, oid, cls_rgw_obj_key(name),
+                                       olh_tag_bl, delete_marker, olh_tag,
+                                       &meta, 0, ceph::real_time{}, true,
+                                       true, zone_set));
+}
+
+static void list_one(librados::IoCtx& ioctx, const string& oid,
+                     const cls_rgw_obj_key& start_key,
+                     rgw_bucket_dir_entry& entry)
+{
+  rgw_cls_list_ret listing;
+  list_entries(ioctx, oid, 1, listing, start_key);
+  ASSERT_EQ(1u, listing.dir.m.size());
+  entry = listing.dir.m.begin()->second;
+}
+
+// a listing resumes after a null version, object or delete marker, when
+// the start key names it "null", as s3 clients do with NextVersionIdMarker
+TEST_P(TestClsRgw, index_list_resume_after_null_version)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string bucket_oid = str_int("bucket", 120);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  string loc = str_int("loc", 0);
+  rgw_bucket_dir_entry_meta meta;
+  meta.category = RGWObjCategory::None;
+  meta.size = 1024;
+  meta.mtime = ceph::real_clock::now();
+
+  // objects "a" and "b"
+  //   - PUT after versioning was suspended
+  // so each is a lone "null" version
+  for (const string name : {"a", "b"}) {
+    string tag = "tag-" + name;
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, name, loc);
+    index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, 1, name, meta);
+    ASSERT_NO_FATAL_FAILURE(
+        link_null_version(ioctx, bucket_oid, name, tag, false, meta));
+  }
+
+  // for object "c"
+  //   - PUT when versioning enabled -> v1
+  //   - DELETE after suspend
+  // so "c" has a "null" DM on top of v1
+  {
+    cls_rgw_obj_key version("c", "v1");
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-c", version, loc);
+    index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "tag-c", 1, version, meta);
+    ASSERT_NO_FATAL_FAILURE(
+        link_null_version(ioctx, bucket_oid, "c", "tag-c", true, {}));
+  }
+
+  // object "d"
+  //   - DELETE after suspend
+  // so "d" has a lone DM only
+  ASSERT_NO_FATAL_FAILURE(
+      link_null_version(ioctx, bucket_oid, "d", "tag-d", true, {}));
+
+  // objects "e" and "f" are plain entries
+  // PUT before versioning was enabled
+  for (const string name : {"e", "f"}) {
+    string tag = "tag-" + name;
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, name, loc);
+    index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, 1, name, meta);
+  }
+
+  // so at this point the index lists, in order (version markers are not
+  // listed, and the versions of a name sort newest first):
+  /*
+     key       version   entry                              flags
+     a                   version marker                       8
+     a         null      a, null version, current             3
+     b                   version marker                       8
+     b         null      b, null version, current             3
+     c                   version marker                       8
+     c         null      c, null delete marker, current       7
+     c         v1        c[v1], hidden behind the marker      1   * the victim
+     d                   version marker                       8
+     d         null      d, lone null delete marker           7
+     e                   plain entry                          0
+     f                   plain entry                          0
+  */
+  // to resume after a "null" version, the listing looks up its instance
+  // entry; a null delete marker keeps that entry under a different key
+  // than a null object does
+
+  rgw_bucket_dir_entry entry;
+
+  // assume each page has 1 entry
+  // start listing with no key -> from the first entry
+  ASSERT_NO_FATAL_FAILURE(list_one(ioctx, bucket_oid, {}, entry));
+  ASSERT_EQ(cls_rgw_obj_key("a"), entry.key);
+  ASSERT_TRUE(entry.flags & rgw_bucket_dir_entry::FLAG_VER);
+  ASSERT_TRUE(entry.is_current());
+
+  ASSERT_NO_FATAL_FAILURE(list_one(ioctx, bucket_oid, {"a", "null"}, entry));
+  EXPECT_EQ(cls_rgw_obj_key("b"), entry.key);
+
+  ASSERT_NO_FATAL_FAILURE(list_one(ioctx, bucket_oid, {"b", "null"}, entry));
+  ASSERT_EQ(cls_rgw_obj_key("c"), entry.key);
+  ASSERT_TRUE(entry.is_delete_marker());
+
+  // after the null delete marker comes the version it hides
+  ASSERT_NO_FATAL_FAILURE(list_one(ioctx, bucket_oid, {"c", "null"}, entry));
+  EXPECT_EQ(cls_rgw_obj_key("c", "v1"), entry.key);
+
+  ASSERT_NO_FATAL_FAILURE(list_one(ioctx, bucket_oid, {"d", "null"}, entry));
+  EXPECT_EQ(cls_rgw_obj_key("e"), entry.key);
+
+  // "null" past an unversioned entry moves on to the next name
+  ASSERT_NO_FATAL_FAILURE(list_one(ioctx, bucket_oid, {"e", "null"}, entry));
+  EXPECT_EQ(cls_rgw_obj_key("f"), entry.key);
+}
+
+TEST_P(TestClsRgw, bi_list)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 5);
 
   CephContext *cct = reinterpret_cast<CephContext *>(ioctx.cct());
@@ -649,8 +874,7 @@ TEST_F(cls_rgw, bi_list)
     string obj = str_int(i % 4 ? "obj" : "об'єкт", i);
     string tag = str_int("tag", i);
     string loc = str_int("loc", i);
-    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc,
-		  RGW_BILOG_FLAG_VERSIONED_OP);
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc);
 
     rgw_bucket_dir_entry_meta meta;
     meta.category = RGWObjCategory::None;
@@ -738,7 +962,7 @@ TEST_F(cls_rgw, bi_list)
       "bi list test with filters should return correct truncation indicator";
   }
 
-  // test whether combined segment count is correcgt
+  // test whether combined segment count is correct
   is_truncated = false;
   entries.clear();
   marker.clear();
@@ -782,9 +1006,22 @@ static bool cmp_objs(cls_rgw_obj& obj1, cls_rgw_obj& obj2)
          (obj1.loc == obj2.loc);
 }
 
-
-TEST_F(cls_rgw, gc_set)
+static int gc_list(librados::IoCtx& io_ctx, std::string& oid, std::string& marker, uint32_t max, bool expired_only,
+                   std::list<cls_rgw_gc_obj_info>& entries, bool& truncated, std::string& next_marker)
 {
+  librados::ObjectReadOperation op;
+  bufferlist bl;
+  cls_rgw_gc_list(op, marker, max, expired_only, bl);
+  int ret = io_ctx.operate(oid, &op, nullptr);
+  if (ret < 0) {
+    return ret;
+  }
+  return cls_rgw_gc_list_decode(bl, entries, truncated, next_marker);
+}
+
+TEST_P(TestClsRgw, gc_set)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   /* add chains */
   string oid = "obj";
   for (int i = 0; i < 10; i++) {
@@ -814,7 +1051,7 @@ TEST_F(cls_rgw, gc_set)
   string next_marker;
 
   /* list chains, verify truncated */
-  ASSERT_EQ(0, cls_rgw_gc_list(ioctx, oid, marker, 8, true, entries, &truncated, next_marker));
+  ASSERT_EQ(0, gc_list(ioctx, oid, marker, 8, true, entries, truncated, next_marker));
   ASSERT_EQ(8, (int)entries.size());
   ASSERT_EQ(1, truncated);
 
@@ -822,7 +1059,7 @@ TEST_F(cls_rgw, gc_set)
   next_marker.clear();
 
   /* list all chains, verify not truncated */
-  ASSERT_EQ(0, cls_rgw_gc_list(ioctx, oid, marker, 10, true, entries, &truncated, next_marker));
+  ASSERT_EQ(0, gc_list(ioctx, oid, marker, 10, true, entries, truncated, next_marker));
   ASSERT_EQ(10, (int)entries.size());
   ASSERT_EQ(0, truncated);
  
@@ -842,7 +1079,7 @@ TEST_F(cls_rgw, gc_set)
     /* verify expected num of objects in chain */
     ASSERT_EQ(2, (int)entry.chain.objs.size());
 
-    list<cls_rgw_obj>::iterator oiter = entry.chain.objs.begin();
+    auto oiter = entry.chain.objs.begin();
     cls_rgw_obj obj1, obj2;
 
     /* create expected objects */
@@ -859,8 +1096,9 @@ TEST_F(cls_rgw, gc_set)
   }
 }
 
-TEST_F(cls_rgw, gc_list)
+TEST_P(TestClsRgw, gc_list)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   /* add chains */
   string oid = "obj";
   for (int i = 0; i < 10; i++) {
@@ -891,14 +1129,14 @@ TEST_F(cls_rgw, gc_list)
   string next_marker;
 
   /* list chains, verify truncated */
-  ASSERT_EQ(0, cls_rgw_gc_list(ioctx, oid, marker, 8, true, entries, &truncated, next_marker));
+  ASSERT_EQ(0, gc_list(ioctx, oid, marker, 8, true, entries, truncated, next_marker));
   ASSERT_EQ(8, (int)entries.size());
   ASSERT_EQ(1, truncated);
 
   marker = next_marker;
   next_marker.clear();
 
-  ASSERT_EQ(0, cls_rgw_gc_list(ioctx, oid, marker, 8, true, entries2, &truncated, next_marker));
+  ASSERT_EQ(0, gc_list(ioctx, oid, marker, 8, true, entries2, truncated, next_marker));
   ASSERT_EQ(2, (int)entries2.size());
   ASSERT_EQ(0, truncated);
 
@@ -920,7 +1158,7 @@ TEST_F(cls_rgw, gc_list)
     /* verify expected num of objects in chain */
     ASSERT_EQ(2, (int)entry.chain.objs.size());
 
-    list<cls_rgw_obj>::iterator oiter = entry.chain.objs.begin();
+    auto oiter = entry.chain.objs.begin();
     cls_rgw_obj obj1, obj2;
 
     /* create expected objects */
@@ -937,7 +1175,7 @@ TEST_F(cls_rgw, gc_list)
   }
 }
 
-TEST_F(cls_rgw, gc_defer)
+TEST_P(TestClsRgw, gc_defer)
 {
   librados::IoCtx ioctx;
   librados::Rados rados;
@@ -968,7 +1206,7 @@ TEST_F(cls_rgw, gc_defer)
   string next_marker;
 
   /* list chains, verify num entries as expected */
-  ASSERT_EQ(0, cls_rgw_gc_list(ioctx, oid, marker, 1, true, entries, &truncated, next_marker));
+  ASSERT_EQ(0, gc_list(ioctx, oid, marker, 1, true, entries, truncated, next_marker));
   ASSERT_EQ(1, (int)entries.size());
   ASSERT_EQ(0, truncated);
 
@@ -982,7 +1220,7 @@ TEST_F(cls_rgw, gc_defer)
   next_marker.clear();
 
   /* verify list doesn't show deferred entry (this may fail if cluster is thrashing) */
-  ASSERT_EQ(0, cls_rgw_gc_list(ioctx, oid, marker, 1, true, entries, &truncated, next_marker));
+  ASSERT_EQ(0, gc_list(ioctx, oid, marker, 1, true, entries, truncated, next_marker));
   ASSERT_EQ(0, (int)entries.size());
   ASSERT_EQ(0, truncated);
 
@@ -991,7 +1229,7 @@ TEST_F(cls_rgw, gc_defer)
   next_marker.clear();
 
   /* verify list shows deferred entry */
-  ASSERT_EQ(0, cls_rgw_gc_list(ioctx, oid, marker, 1, true, entries, &truncated, next_marker));
+  ASSERT_EQ(0, gc_list(ioctx, oid, marker, 1, true, entries, truncated, next_marker));
   ASSERT_EQ(1, (int)entries.size());
   ASSERT_EQ(0, truncated);
 
@@ -1007,7 +1245,7 @@ TEST_F(cls_rgw, gc_defer)
   next_marker.clear();
 
   /* verify entry was removed */
-  ASSERT_EQ(0, cls_rgw_gc_list(ioctx, oid, marker, 1, true, entries, &truncated, next_marker));
+  ASSERT_EQ(0, gc_list(ioctx, oid, marker, 1, true, entries, truncated, next_marker));
   ASSERT_EQ(0, (int)entries.size());
   ASSERT_EQ(0, truncated);
 
@@ -1016,47 +1254,156 @@ TEST_F(cls_rgw, gc_defer)
   ASSERT_EQ(0, destroy_one_pool_pp(gc_pool_name, rados));
 }
 
-auto populate_usage_log_info(std::string user, std::string payer, int total_usage_entries)
+auto populate_usage_log_info(std::string user, std::string payer, int total_usage_entries, uint64_t epoch = 0)
 {
   rgw_usage_log_info info;
 
   for (int i=0; i < total_usage_entries; i++){
     auto bucket = str_int("bucket", i);
     info.entries.emplace_back(rgw_usage_log_entry(user, payer, bucket));
+    info.entries.back().epoch = epoch;
   }
 
   return info;
 }
 
-auto gen_usage_log_info(std::string payer, std::string bucket, int total_usage_entries)
+auto gen_usage_log_info(std::string payer, std::string bucket, int total_usage_entries, uint64_t epoch = 0)
 {
   rgw_usage_log_info info;
   for (int i=0; i < total_usage_entries; i++){
     auto user = str_int("user", i);
     info.entries.emplace_back(rgw_usage_log_entry(user, payer, bucket));
+    info.entries.back().epoch = epoch;
   }
 
   return info;
 }
 
-TEST_F(cls_rgw, usage_basic)
+// Copied from cls_rgw.cc in order to populate usage logs with old keys
+static void usage_record_name_by_time(uint64_t epoch, const std::string& user, const std::string& bucket, std::string& key)
 {
+    key = fmt::format("{:011}_{}_{}", epoch, user, bucket);
+}
+
+static void usage_record_name_by_user_old(const std::string& user, uint64_t epoch, const std::string& bucket, std::string& key)
+{
+    key = fmt::format("{}_{:011}_{}", user, epoch, bucket);
+}
+
+void populate_old_usage_log_info(librados::IoCtx &ioctx,
+                                 std::string& oid,
+                                 std::string& user,
+                                 std::string& payer,
+                                 int total_usage_entries,
+                                 uint64_t epoch)
+{
+  for (int i=0; i < total_usage_entries; ++i) {
+    auto bucket = str_int("bucket", i);
+    rgw_usage_log_entry entry(user, payer, bucket);
+    entry.epoch = epoch;
+    bufferlist bl;
+    encode(entry, bl);
+
+    std::string key_by_time;
+    std::string key_by_user;
+    std::string owner = payer.empty() ? user : payer;
+
+    usage_record_name_by_time(epoch, owner, bucket, key_by_time);
+    usage_record_name_by_user_old(owner, epoch, bucket, key_by_user);
+
+    map<std::string, bufferlist> omap_records{
+      {key_by_time, bl},
+      {key_by_user, bl}
+    };
+
+    librados::ObjectWriteOperation op;
+    op.omap_set(omap_records);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+}
+
+TEST_P(TestClsRgw, usage_key_transition)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string oid="usage.1";
-  string user="user1";
-  uint64_t start_epoch{0}, end_epoch{(uint64_t) -1};
-  int total_usage_entries = 512;
-  uint64_t max_entries = 2000;
+  string user="012-345-678";
+  uint64_t an_hour{3600}, start_epoch{0}, log_epoch{1755892800}, end_epoch{log_epoch + an_hour * 3};
+  int total_usage_entries = 8, extra_entries = 4;
+  uint64_t max_entries = 12;
   string payer;
 
-  auto info = populate_usage_log_info(user, payer, total_usage_entries);
+  // Populate logs with old keys
+  populate_old_usage_log_info(ioctx, oid, user, payer, total_usage_entries, log_epoch);
+  populate_old_usage_log_info(ioctx, oid, user, payer, total_usage_entries, log_epoch + an_hour);
+
+  // Populate logs with new keys with the same epoch as the last old ones. They override the old ones.
+  auto info = populate_usage_log_info(user, payer, total_usage_entries / 2, log_epoch + an_hour);
   ObjectWriteOperation op;
   cls_rgw_usage_log_add(op, info);
   ASSERT_EQ(0, ioctx.operate(oid, &op));
 
+  // Populate logs with new keys with the new epoch
+  info = populate_usage_log_info(user, payer, total_usage_entries + extra_entries, log_epoch + an_hour * 2);
+  ObjectWriteOperation another_op;
+  cls_rgw_usage_log_add(another_op, info);
+  ASSERT_EQ(0, ioctx.operate(oid, &another_op));
+
+  string read_iter;
+  map <rgw_user_bucket, rgw_usage_log_entry> usage, usage2, usage3;
+  bool truncated;
+  int ret = cls_rgw_usage_log_read(ioctx, oid, user, payer, start_epoch, end_epoch, max_entries, read_iter, usage, &truncated);
+  ASSERT_EQ(ret, 0);
+  ASSERT_TRUE(truncated);
+  ASSERT_TRUE(!read_iter.empty() && read_iter.at(0) == '0'); // Old key;
+  ASSERT_EQ(usage.size(), total_usage_entries);
+
+  ret = cls_rgw_usage_log_read(ioctx, oid, user, payer, start_epoch, end_epoch, max_entries, read_iter, usage2, &truncated);
+  ASSERT_EQ(ret, 0);
+  ASSERT_TRUE(truncated); // Still have more left
+  ASSERT_TRUE(!read_iter.empty() && read_iter.at(0) == '~'); // New key;
+  ASSERT_EQ(usage2.size(), total_usage_entries);
+
+  ret = cls_rgw_usage_log_read(ioctx, oid, user, payer, start_epoch, end_epoch, max_entries, read_iter, usage3, &truncated);
+  ASSERT_EQ(ret, 0);
+  ASSERT_FALSE(truncated); // Nothing left
+  ASSERT_TRUE(read_iter.empty()); // Done
+  ASSERT_EQ(usage3.size(), extra_entries);
+
+  ret = cls_rgw_usage_log_trim(ioctx, oid, user, payer, start_epoch, end_epoch);
+  ASSERT_EQ(ret, 0);
+
+  usage.clear();
+  ret = cls_rgw_usage_log_read(ioctx, oid, user, payer, start_epoch, end_epoch, max_entries, read_iter, usage, &truncated);
+  ASSERT_EQ(ret, 0);
+  ASSERT_FALSE(truncated); // Nothing left
+  ASSERT_EQ(usage.size(), 0); // Got nothing
+}
+
+TEST_P(TestClsRgw, usage_basic)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string oid="usage.1";
+  string user="user1";
+  uint64_t a_minute{60}, an_hour{3600};
+  uint64_t start_epoch{0}, log_epoch{1755892800}, end_epoch{log_epoch + a_minute};
+  int total_usage_entries = 512;
+  uint64_t max_entries = 2000;
+  string payer;
+
+  auto info = populate_usage_log_info(user, payer, total_usage_entries, log_epoch);
+  ObjectWriteOperation op;
+  cls_rgw_usage_log_add(op, info);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+
+  // Slip in some records of a user whose name could cause those records to be among key_by_time ones.
+  auto extra_info = populate_usage_log_info("01234", payer, total_usage_entries, log_epoch + an_hour);
+  ObjectWriteOperation extra_op;
+  cls_rgw_usage_log_add(extra_op, extra_info);
+  ASSERT_EQ(0, ioctx.operate(oid, &extra_op));
+
   string read_iter;
   map <rgw_user_bucket, rgw_usage_log_entry> usage, usage2;
   bool truncated;
-
 
   int ret = cls_rgw_usage_log_read(ioctx, oid, user, "", start_epoch, end_epoch,
 				   max_entries, read_iter, usage, &truncated);
@@ -1066,8 +1413,7 @@ TEST_F(cls_rgw, usage_basic)
   ASSERT_EQ(static_cast<uint64_t>(total_usage_entries), usage.size());
 
   // delete and read to assert that we've deleted all the values
-  ASSERT_EQ(0, cls_rgw_usage_log_trim(ioctx, oid, user, "", start_epoch, end_epoch));
-
+  ASSERT_EQ(0, cls_rgw_usage_log_trim(ioctx, oid, "", "", start_epoch, end_epoch));
 
   ret = cls_rgw_usage_log_read(ioctx, oid, user, "", start_epoch, end_epoch,
 			       max_entries, read_iter, usage2, &truncated);
@@ -1099,8 +1445,9 @@ TEST_F(cls_rgw, usage_basic)
   ASSERT_EQ(0, cls_rgw_usage_log_trim(ioctx, oid, "", bucket2, start_epoch, end_epoch));
 }
 
-TEST_F(cls_rgw, usage_clear_no_obj)
+TEST_P(TestClsRgw, usage_clear_no_obj)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string user="user1";
   string oid="usage.10";
   librados::ObjectWriteOperation op;
@@ -1110,8 +1457,9 @@ TEST_F(cls_rgw, usage_clear_no_obj)
 
 }
 
-TEST_F(cls_rgw, usage_clear)
+TEST_P(TestClsRgw, usage_clear)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string user="user1";
   string payer;
   string oid="usage.10";
@@ -1160,8 +1508,9 @@ static int bilog_trim(librados::IoCtx& ioctx, const std::string& oid,
   return ioctx.operate(oid, &op);
 }
 
-TEST_F(cls_rgw, bi_log_trim)
+TEST_P(TestClsRgw, bi_log_trim)
 {
+  SKIP_IF_OMAP_NOT_SUPPORTED();
   string bucket_oid = str_int("bucket", 6);
 
   ObjectWriteOperation op;
@@ -1252,3 +1601,307 @@ TEST_F(cls_rgw, bi_log_trim)
     EXPECT_FALSE(truncated);
   }
 }
+
+TEST_P(TestClsRgw, index_racing_removes)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string bucket_oid = str_int("bucket", 8);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  int epoch = 0;
+  rgw_bucket_dir_entry dirent;
+  rgw_bucket_dir_entry_meta meta;
+
+  // prepare/complete add for single object
+  const cls_rgw_obj_key obj{"obj"};
+  std::string loc = "loc";
+  {
+    std::string tag = "tag-add";
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc);
+    index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, ++epoch, obj, meta);
+    test_stats(ioctx, bucket_oid, RGWObjCategory::None, 1, 0);
+  }
+
+  // list to verify no pending ops
+  {
+    rgw_cls_list_ret listing;
+    list_entries(ioctx, bucket_oid, 1, listing);
+    const auto& entries = listing.dir.m;
+    ASSERT_EQ(1, entries.size());
+    dirent = std::move(entries.begin()->second);
+    ASSERT_EQ(obj, dirent.key);
+    ASSERT_TRUE(dirent.exists);
+    ASSERT_TRUE(dirent.pending_map.empty());
+  }
+
+  // prepare three racing removals
+  std::string tag1 = "tag-rm1";
+  std::string tag2 = "tag-rm2";
+  std::string tag3 = "tag-rm3";
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag1, obj, loc);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag2, obj, loc);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag3, obj, loc);
+
+  test_stats(ioctx, bucket_oid, RGWObjCategory::None, 1, 0);
+
+  // complete on tag2
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag2, ++epoch, obj, meta);
+  {
+    rgw_cls_list_ret listing;
+    list_entries(ioctx, bucket_oid, 1, listing);
+    const auto& entries = listing.dir.m;
+    ASSERT_EQ(1, entries.size());
+    dirent = std::move(entries.begin()->second);
+    ASSERT_EQ(obj, dirent.key);
+    ASSERT_FALSE(dirent.exists);
+    ASSERT_FALSE(dirent.pending_map.empty());
+  }
+
+  // cancel on tag1
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_CANCEL, tag1, ++epoch, obj, meta);
+  {
+    rgw_cls_list_ret listing;
+    list_entries(ioctx, bucket_oid, 1, listing);
+    const auto& entries = listing.dir.m;
+    ASSERT_EQ(1, entries.size());
+    dirent = std::move(entries.begin()->second);
+    ASSERT_EQ(obj, dirent.key);
+    ASSERT_FALSE(dirent.exists);
+    ASSERT_FALSE(dirent.pending_map.empty());
+  }
+
+  // final cancel on tag3
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_CANCEL, tag3, ++epoch, obj, meta);
+
+  // verify that the key was removed
+  {
+    rgw_cls_list_ret listing;
+    list_entries(ioctx, bucket_oid, 1, listing);
+    const auto& entries = listing.dir.m;
+    ASSERT_EQ(0, entries.size());
+  }
+
+  test_stats(ioctx, bucket_oid, RGWObjCategory::None, 0, 0);
+}
+
+void set_reshard_status(librados::IoCtx& ioctx, const std::string& oid,
+                        cls_rgw_reshard_status status)
+{
+  librados::ObjectWriteOperation op;
+  cls_rgw_set_bucket_resharding(op, status);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+}
+
+static int reshardlog_list(librados::IoCtx& ioctx, const std::string& oid,
+                           std::list<rgw_cls_bi_entry> *entries, bool *is_truncated)
+{
+  int ret = cls_rgw_bi_list(ioctx, oid, "", "", 100, entries, is_truncated, true);
+  if (ret < 0) {
+    return ret;
+  }
+  return 0;
+}
+
+TEST_P(TestClsRgw, reshardlog_list)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string bucket_oid = str_int("reshard", 0);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  cls_rgw_obj_key obj1 = str_int("obj1", 0);
+  string tag = str_int("tag-prepare", 0);
+  string loc = str_int("loc", 0);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj1, loc);
+  rgw_bucket_dir_entry_meta meta;
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, 1, obj1, meta);
+
+  // do not record logs
+  bool is_truncated = false;
+  std::list<rgw_cls_bi_entry> entries;
+  ASSERT_EQ(0, reshardlog_list(ioctx, bucket_oid, &entries, &is_truncated));
+  ASSERT_FALSE(is_truncated);
+  ASSERT_EQ(0u, entries.size());
+
+  // set reshard status to IN_LOGRECORD
+  set_reshard_status(ioctx, bucket_oid, cls_rgw_reshard_status::IN_LOGRECORD);
+
+  // record a log in prepare
+  cls_rgw_obj_key obj2 = str_int("obj2", 0);
+  entries.clear();
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj2, loc);
+  ASSERT_EQ(0, reshardlog_list(ioctx, bucket_oid, &entries, &is_truncated));
+  ASSERT_FALSE(is_truncated);
+  ASSERT_EQ(1u, entries.size());
+
+  // overwrite the log writen in prepare
+  entries.clear();
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, 1, obj2, meta);
+  ASSERT_EQ(0, reshardlog_list(ioctx, bucket_oid, &entries, &is_truncated));
+  ASSERT_FALSE(is_truncated);
+  ASSERT_EQ(1u, entries.size());
+
+  // record a log in deleting obj
+  entries.clear();
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag, obj1, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag, 1, obj1, meta);
+  ASSERT_EQ(0, reshardlog_list(ioctx, bucket_oid, &entries, &is_truncated));
+  ASSERT_FALSE(is_truncated);
+  ASSERT_EQ(2u, entries.size());
+
+  // overwrite the log writen
+  entries.clear();
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag, obj2, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag, 1, obj2, meta);
+  ASSERT_EQ(0, reshardlog_list(ioctx, bucket_oid, &entries, &is_truncated));
+  ASSERT_FALSE(is_truncated);
+  ASSERT_EQ(2u, entries.size());
+}
+
+void reshardlog_entries(librados::IoCtx& ioctx, const std::string& oid, uint32_t num_entries)
+{
+  rgw_bucket_dir_header header;
+  ASSERT_EQ(0, read_header(ioctx, oid, header));
+  ASSERT_EQ(num_entries, header.reshardlog_entries);
+}
+
+TEST_P(TestClsRgw, reshardlog_num)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  string bucket_oid = str_int("reshard2", 0);
+
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+
+  cls_rgw_obj_key obj1 = str_int("obj1", 0);
+  string tag = str_int("tag-prepare", 0);
+  string loc = str_int("loc", 0);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj1, loc);
+  rgw_bucket_dir_entry_meta meta;
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, 1, obj1, meta);
+
+  // do not record logs
+  reshardlog_entries(ioctx, bucket_oid, 0u);
+
+  // set reshard status to IN_LOGRECORD
+  set_reshard_status(ioctx, bucket_oid, cls_rgw_reshard_status::IN_LOGRECORD);
+
+  // record a log in prepare not add reshardlog_entry
+  cls_rgw_obj_key obj2 = str_int("obj2", 0);
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj2, loc);
+  reshardlog_entries(ioctx, bucket_oid, 0u);
+  // record a log in complete add reshardlog_entry
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, 1, obj2, meta);
+  reshardlog_entries(ioctx, bucket_oid, 1u);
+
+  // record a log in deleting obj not add reshardlog_entry
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag, obj1, loc);
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_DEL, tag, 2, obj1, meta);
+  reshardlog_entries(ioctx, bucket_oid, 2u);
+}
+
+TEST_P(TestClsRgw, bi_put_entries)
+{
+  SKIP_IF_OMAP_NOT_SUPPORTED();
+  const string src_bucket = str_int("bi_put_entries", 0);
+  const string dst_bucket = str_int("bi_put_entries", 1);
+
+  const cls_rgw_obj_key obj1 = str_int("obj", 1);
+  const cls_rgw_obj_key obj2 = str_int("obj", 2);
+  const cls_rgw_obj_key obj3 = str_int("obj", 3);
+  const cls_rgw_obj_key obj4 = str_int("obj", 4);
+  const string tag = str_int("tag", 0);
+  const string loc = str_int("loc", 0);
+  auto meta = rgw_bucket_dir_entry_meta{
+    .category = RGWObjCategory::Main, .size = 8192};
+
+  // prepare src_bucket and add two objects
+  {
+    ObjectWriteOperation op;
+    cls_rgw_bucket_init_index2(op);
+    ASSERT_EQ(0, ioctx.operate(src_bucket, &op));
+
+    index_prepare(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, obj1, loc);
+    index_complete(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, 1, obj1, meta);
+
+    index_prepare(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, obj2, loc);
+    index_complete(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, 2, obj2, meta);
+
+    test_stats(ioctx, src_bucket, RGWObjCategory::Main, 2, 16384);
+  }
+
+  // prepare dst_bucket and copy the bi entries
+  {
+    ObjectWriteOperation op;
+    cls_rgw_bucket_init_index2(op);
+    ASSERT_EQ(0, ioctx.operate(dst_bucket, &op));
+  }
+  {
+    list<rgw_cls_bi_entry> src_entries;
+    bool truncated{false};
+    ASSERT_EQ(0, cls_rgw_bi_list(ioctx, src_bucket, "", "", 128,
+                                 &src_entries, &truncated));
+    ASSERT_EQ(2u, src_entries.size());
+
+    ObjectWriteOperation op;
+    cls_rgw_bi_put_entries(op, {src_entries.begin(), src_entries.end()}, true);
+    ASSERT_EQ(0, ioctx.operate(dst_bucket, &op));
+
+    test_stats(ioctx, dst_bucket, RGWObjCategory::Main, 2, 16384);
+  }
+
+  {
+    // start reshard on src_bucket
+    set_reshard_status(ioctx, src_bucket, cls_rgw_reshard_status::IN_LOGRECORD);
+
+    // delete obj1 and log a ReshardDeleted entry
+    index_prepare(ioctx, src_bucket, CLS_RGW_OP_DEL, tag, obj1, loc);
+    index_complete(ioctx, src_bucket, CLS_RGW_OP_DEL, tag, 3, obj1, meta);
+
+    // overwrite obj2 and record its reshardlog entry
+    index_prepare(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, obj2, loc);
+    index_complete(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, 4, obj2, meta);
+
+    // add two more objects
+    index_prepare(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, obj3, loc);
+    index_complete(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, 5, obj3, meta);
+
+    index_prepare(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, obj4, loc);
+    index_complete(ioctx, src_bucket, CLS_RGW_OP_ADD, tag, 6, obj4, meta);
+
+    test_stats(ioctx, src_bucket, RGWObjCategory::Main, 3, 24576);
+  }
+
+  // copy the reshardlog entries from src_bucket to dst_bucket
+  {
+    list<rgw_cls_bi_entry> src_entries;
+    bool truncated{false};
+    const bool reshardlog = true;
+    ASSERT_EQ(0, cls_rgw_bi_list(ioctx, src_bucket, "", "", 128,
+                                 &src_entries, &truncated, reshardlog));
+    ASSERT_EQ(4u, src_entries.size());
+
+    const auto& entry = src_entries.front();
+    EXPECT_EQ(BIIndexType::ReshardDeleted, entry.type);
+
+    ObjectWriteOperation op;
+    cls_rgw_bi_put_entries(op, {src_entries.begin(), src_entries.end()}, true);
+    ASSERT_EQ(0, ioctx.operate(dst_bucket, &op));
+
+    test_stats(ioctx, dst_bucket, RGWObjCategory::Main, 3, 24576);
+  }
+}
+
+
+INSTANTIATE_TEST_SUITE_P(, TestClsRgw,
+  ::testing::Values(PoolType::REPLICATED, PoolType::FAST_EC),
+  [](const ::testing::TestParamInfo<PoolType>& info) {
+  return pool_type_name(info.param);
+  }
+);

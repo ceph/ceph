@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -15,6 +16,13 @@
 #include "PriorityCache.h"
 #include "common/dout.h"
 #include "perfglue/heap_profiler.h"
+
+#ifdef WITH_CRIMSON
+#include "crimson/common/perf_counters_collection.h"
+#else
+#include "common/perf_counters_collection.h"
+#endif
+
 #define dout_context cct
 #define dout_subsys ceph_subsys_prioritycache
 #undef dout_prefix
@@ -386,14 +394,17 @@ namespace PriorityCache
     }
 
     // If this is the last priority, divide up any remaining memory based
-    // solely on the ratios.
+    // solely on the ratios, on top of what the loop above granted the caches
+    // that asked at this priority.
     if (pri == Priority::LAST) {
       uint64_t total_assigned = 0;
       for (auto it = caches.begin(); it != caches.end(); it++) {
         double ratio = it->second->get_cache_ratio();
         int64_t fair_share = static_cast<int64_t>(*mem_avail * ratio);
-        it->second->set_cache_bytes(Priority::LAST, fair_share);
-        total_assigned += fair_share;
+        if (fair_share > 0) {
+          it->second->add_cache_bytes(Priority::LAST, fair_share);
+          total_assigned += fair_share;
+        }
       }
       *mem_avail -= total_assigned;
       return;

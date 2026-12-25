@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# -*- mode:shell-script; tab-width:8; sh-basic-offset:2; indent-tabs-mode:t -*-
-# vim: ts=8 sw=8 ft=bash smarttab
+# -*- mode:shell-script; tab-width:8; sh-basic-offset:2; indent-tabs-mode:nil -*-
+# vim: ts=8 sw=8 ft=bash expandtab
+
 set -x
 
 source $(dirname $0)/../../standalone/ceph-helpers.sh
@@ -63,7 +64,7 @@ function retry_eagain()
     for count in $(seq 1 $max) ; do
         status=0
         "$@" > $tmpfile 2>&1 || status=$?
-        if test $status = 0 || 
+        if test $status = 0 ||
             ! grep --quiet EAGAIN $tmpfile ; then
             break
         fi
@@ -108,11 +109,67 @@ function check_response()
 		exit 1
 	fi
 
-	if ! grep --quiet -- "$expected_string" $TMPFILE ; then 
+	if ! grep --quiet -- "$expected_string" $TMPFILE ; then
 		echo "Didn't find $expected_string in output" >&2
 		cat $TMPFILE >&2
 		exit 1
 	fi
+}
+
+# Send a mon command as raw JSON and require that the monitor rejects it with
+# the given errno and message. This bypasses the CLI's client-side argument
+# validation, which is the only way to reach handler paths that a well-formed
+# command line cannot express.
+function expect_raw_mon_command_error()
+{
+	local cmdjson=$1
+	local expected_ret=$2
+	local expected_msg=$3
+
+	python3 - "$cmdjson" "$expected_ret" "$expected_msg" << 'EOF'
+import rados, sys
+
+cmdjson, expected_ret, expected_msg = sys.argv[1:4]
+cluster = rados.Rados(conffile="")
+cluster.connect()
+try:
+    ret, _, err = cluster.mon_command(cmdjson, b"")
+finally:
+    cluster.shutdown()
+if ret != int(expected_ret):
+    print("return code invalid: got %d, expected %s" % (ret, expected_ret),
+          file=sys.stderr)
+    sys.exit(1)
+if expected_msg not in err:
+    print("Didn't find %s in %r" % (expected_msg, err), file=sys.stderr)
+    sys.exit(1)
+EOF
+}
+
+# The same, for a raw JSON mon command that is expected to succeed.
+function expect_raw_mon_command_ok()
+{
+	local cmdjson=$1
+	local expected_msg=$2
+
+	python3 - "$cmdjson" "$expected_msg" << 'EOF'
+import rados, sys
+
+cmdjson, expected_msg = sys.argv[1:3]
+cluster = rados.Rados(conffile="")
+cluster.connect()
+try:
+    ret, _, err = cluster.mon_command(cmdjson, b"")
+finally:
+    cluster.shutdown()
+if ret != 0:
+    print("return code invalid: got %d, expected 0 (%s)" % (ret, err),
+          file=sys.stderr)
+    sys.exit(1)
+if expected_msg not in err:
+    print("Didn't find %s in %r" % (expected_msg, err), file=sys.stderr)
+    sys.exit(1)
+EOF
 }
 
 function get_config_value_or_die()
@@ -609,6 +666,122 @@ function test_auth()
   ceph auth del client.xx
   expect_false ceph auth get client.xx
 
+  # test rotation: a client rotates its own key. The old key stays valid
+  # until the new key is first used, so if the reply is lost the client can
+  # reconnect with the old key and retry instead of being locked out
+  ceph auth get-or-create client.admin2 mon 'allow *'
+  ceph auth get client.admin2 >> keyring1
+  env CEPH_KEYRING=keyring1 ceph -n client.admin2 auth get client.admin2 >> keyring2
+  # they are the same:
+  expect_true diff -au keyring1 keyring2
+  # rotate itself
+  env CEPH_KEYRING=keyring1 ceph -n client.admin2 auth rotate-pending client.admin2 >> keyring3
+  # the key is unchanged and a pending key was added:
+  expect_true test "$(awk '$1 == "key" {print $3}' keyring3)" = "$(awk '$1 == "key" {print $3}' keyring1)"
+  expect_true grep "pending key" keyring3
+  # the key in keyring1 still works:
+  expect_true env CEPH_KEYRING=keyring1 ceph -n client.admin2 auth get client.admin2
+  # a retry returns the same pending key:
+  env CEPH_KEYRING=keyring1 ceph -n client.admin2 auth rotate-pending client.admin2 >> keyring4
+  expect_true diff -au keyring3 keyring4
+  # the pending key works, and its first use commits it:
+  pending_key=$(awk '/pending key = / {print $4}' keyring3)
+  expect_true ceph -n client.admin2 --key "$pending_key" auth get client.admin2
+  for i in $(seq 30); do
+    ceph auth get client.admin2 > keyring5
+    grep -q "pending" keyring5 || break
+    sleep 1
+  done
+  expect_false grep "pending" keyring5
+  expect_true grep "$pending_key" keyring5
+  # the key in keyring1 no longer works:
+  expect_false env CEPH_KEYRING=keyring1 ceph -n client.admin2 auth get client.admin2
+  expect_true ceph auth rm client.admin2
+  rm keyring[12345]
+
+  # auth rotate is a full rotation: it drops any pending key
+  ceph auth get-or-create client.admin5 mon 'allow *'
+  ceph auth rotate-pending client.admin5
+  ceph auth rotate client.admin5
+  ceph auth get client.admin5 >> keyring1
+  expect_false grep "pending" keyring1
+  expect_true ceph auth rm client.admin5
+  rm keyring1
+
+  # test get-or-create-pending: explicit two-phase rotation
+  ceph auth get-or-create client.admin3 mon 'allow *'
+  ceph auth get client.admin3 >> keyring1
+  # generate a pending key
+  ceph auth get-or-create-pending client.admin3 >> keyring2
+  # calling it again returns the same result, it does not generate a fresh key each time
+  ceph auth get-or-create-pending client.admin3 >> keyring3
+  expect_true diff -au keyring2 keyring3
+  # auth get shows the pending key in the keyring
+  ceph auth get client.admin3 >> keyring4
+  expect_true grep "pending" keyring4
+  # old key still works before commit
+  expect_true env CEPH_KEYRING=keyring1 ceph -n client.admin3 auth get client.admin3
+  # commit the pending key: promotes pending_key -> active key, invalidates the old one
+  ceph auth commit-pending client.admin3
+  # old key no longer works
+  expect_false env CEPH_KEYRING=keyring1 ceph -n client.admin3 auth get client.admin3
+  # committing when there is no pending key is harmless
+  ceph auth commit-pending client.admin3
+  expect_true ceph auth rm client.admin3
+  rm keyring[1234]
+
+  # test clear-pending: abort a rotation before it commits
+  ceph auth get-or-create client.admin3 mon 'allow *'
+  ceph auth get client.admin3 >> keyring1
+  ceph auth get-or-create-pending client.admin3
+  # auth get shows the pending key
+  ceph auth get client.admin3 >> keyring2
+  expect_true grep "pending" keyring2
+  # cancel the rotation
+  ceph auth clear-pending client.admin3
+  # calling clear-pending again when nothing is pending is harmless
+  ceph auth clear-pending client.admin3
+  # auth get no longer shows a pending key
+  ceph auth get client.admin3 >> keyring3
+  expect_false grep "pending" keyring3
+  # original key still works, clear-pending did not touch it
+  expect_true env CEPH_KEYRING=keyring1 ceph -n client.admin3 auth get client.admin3
+  expect_true ceph auth rm client.admin3
+  rm keyring[123]
+
+  # rotate-pending must not return an existing pending key of another type
+  allowed_ciphers=$(ceph mon dump --format=json | jq -r '[.auth_allowed_ciphers[].name] | join(",")')
+  ceph mon set auth_allowed_ciphers aes,aes256k
+  ceph config set mon mon_auth_allow_insecure_key true
+  ceph auth get-or-create client.admin3 mon 'allow *'
+  ceph auth rotate-pending client.admin3 --key-type=aes
+  expect_false ceph auth rotate-pending client.admin3 --key-type=aes256k
+  # the same type, or no type, still returns the pending key
+  ceph auth rotate-pending client.admin3 --key-type=aes
+  ceph auth rotate-pending client.admin3
+  # a pending key whose cipher is no longer allowed is not handed out
+  ceph mon set auth_allowed_ciphers aes256k
+  expect_false ceph auth rotate-pending client.admin3
+  ceph auth clear-pending client.admin3
+  ceph auth rotate-pending client.admin3 --key-type=aes256k
+  expect_true ceph auth rm client.admin3
+  ceph config rm mon mon_auth_allow_insecure_key
+  ceph mon set auth_allowed_ciphers $allowed_ciphers
+
+  # test AUTH_PENDING_KEY_NOT_COMMITTED: a rotation left uncommitted past the
+  # configured TTL must raise a health warning, and it must clear once the
+  # rotation is finished (committed or cleared)
+  ceph config set mon mon_auth_pending_key_ttl 1
+  ceph auth get-or-create client.pendingwarn mon 'allow r'
+  ceph auth rotate-pending client.pendingwarn > /dev/null
+  sleep 2
+  wait_for_health 'AUTH_PENDING_KEY_NOT_COMMITTED'
+  ceph health detail | grep 'client.pendingwarn'
+  ceph auth commit-pending client.pendingwarn
+  wait_for_health_gone 'AUTH_PENDING_KEY_NOT_COMMITTED'
+  ceph auth rm client.pendingwarn
+  ceph config rm mon mon_auth_pending_key_ttl
+
   # (almost) interactive mode
   echo -e 'auth add client.xx mon "allow *" osd "allow *"\n' | ceph
   ceph auth get client.xx
@@ -676,7 +849,7 @@ function test_auth_profiles()
 
   ceph -n client.xx-profile-rd -k client.xx.keyring auth del client.xx-profile-ro
   ceph -n client.xx-profile-rd -k client.xx.keyring auth del client.xx-profile-rw
-  
+
   # add a new role-definer with the existing role-definer
   ceph -n client.xx-profile-rd -k client.xx.keyring \
     auth add client.xx-profile-rd2 mon 'allow profile role-definer'
@@ -710,7 +883,7 @@ function test_mon_caps()
   ceph-authtool -n client.bug --cap mon '' $TEMP_DIR/ceph.client.bug.keyring
   ceph auth add client.bug -i  $TEMP_DIR/ceph.client.bug.keyring
   rados lspools --no-mon-config --keyring $TEMP_DIR/ceph.client.bug.keyring -n client.bug >& $TMPFILE || true
-  check_response "Permission denied"  
+  check_response "Permission denied"
 }
 
 function test_mon_misc()
@@ -758,8 +931,8 @@ function test_mon_misc()
 
   ceph mgr stat
   ceph mgr dump
+  ceph mgr dump | jq -e '.active_clients[0].name'
   ceph mgr module ls
-  ceph mgr module enable restful
   expect_false ceph mgr module enable foodne
   ceph mgr module enable foodne --force
   ceph mgr module disable foodne
@@ -854,6 +1027,47 @@ function without_test_dup_command()
   fi
 }
 
+function test_tell_output_file()
+{
+  name="$1"
+  shift
+
+  # Test --daemon-output-file
+  # N.B.: note this only works if $name is on the same node as this script!
+  J=$(ceph tell --format=json --daemon-output-file=/tmp/foo "$name" version)
+  expect_true jq -e '.path == "/tmp/foo"' <<<"$J"
+  expect_true test -e /tmp/foo
+  # only one line of json
+  expect_true sed '2q1' < /tmp/foo > /dev/null
+  expect_true jq -e '.version | length > 0' < /tmp/foo
+  sudo rm -f /tmp/foo
+
+  J=$(ceph tell --format=json-pretty --daemon-output-file=/tmp/foo "$name" version)
+  expect_true jq -e '.path == "/tmp/foo"' <<<"$J"
+  expect_true test -e /tmp/foo
+  # more than one line of json
+  expect_false sed '2q1' < /tmp/foo > /dev/null
+  expect_true jq -e '.version | length > 0' < /tmp/foo
+  sudo rm -f /tmp/foo
+
+  # Test --daemon-output-file=:tmp:
+  J=$(ceph tell --format=json --daemon-output-file=":tmp:" "$name" version)
+  path=$(jq -r .path <<<"$J")
+  expect_true test -e "$path"
+  # only one line of json
+  expect_true sudo sh -c "sed '2q1' < \"$path\" > /dev/null"
+  expect_true sudo sudo sh -c "jq -e '.version | length > 0' < \"$path\""
+  sudo rm -f "$path"
+
+  J=$(ceph tell --format=json-pretty --daemon-output-file=":tmp:" "$name" version)
+  path=$(jq -r .path <<<"$J")
+  expect_true test -e "$path"
+  # only one line of json
+  expect_false sudo sh -c "sed '2q1' < \"$path\" > /dev/null"
+  expect_true sudo sh -c "jq -e '.version | length > 0' < \"$path\""
+  sudo rm -f "$path"
+}
+
 function test_mds_tell()
 {
   local FS_NAME=cephfs
@@ -895,6 +1109,8 @@ function test_mds_tell()
   done
   echo New GIDs: $new_mds_gids
 
+  test_tell_output_file mds."$FS_NAME":0
+
   remove_all_fs
   ceph osd pool delete fs_data fs_data --yes-i-really-really-mean-it
   ceph osd pool delete fs_metadata fs_metadata --yes-i-really-really-mean-it
@@ -911,6 +1127,11 @@ function test_mon_mds()
 
   ceph fs set $FS_NAME cluster_down true
   ceph fs set $FS_NAME cluster_down false
+
+  ceph fs set $FS_NAME max_mds 2
+  ceph fs get $FS_NAME | expect_true grep -P -q 'max_mds\t2'
+  ceph fs set $FS_NAME down false
+  ceph fs get $FS_NAME | expect_true grep -P -q 'max_mds\t2'
 
   ceph mds compat rm_incompat 4
   ceph mds compat rm_incompat 4
@@ -1333,6 +1554,10 @@ function test_mon_osd_create_destroy()
 
   ceph osd find $id
 
+  # osd new must not return until KeyServer can serve the new entity
+  ceph auth get osd.$id >/dev/null
+  ceph auth get client.osd-lockbox.$uuid >/dev/null
+
   # validate secrets and dm-crypt are set
   k=$(ceph auth get-key osd.$id --format=json-pretty 2>/dev/null | jq '.key')
   s=$(cat $all_secrets | jq '.cephx_secret')
@@ -1350,6 +1575,7 @@ function test_mon_osd_create_destroy()
   done
 
   ceph osd find $id2
+  ceph auth get osd.$id2 >/dev/null
   k=$(ceph auth get-key osd.$id --format=json-pretty 2>/dev/null | jq '.key')
   s=$(cat $all_secrets | jq '.cephx_secret')
   [[ $k == $s ]]
@@ -1507,23 +1733,98 @@ function test_mon_osd()
   done
 
   for f in noup nodown noin noout noscrub nodeep-scrub nobackfill \
-	  norebalance norecover notieragent
+	  norebalance norecover notieragent noautoscale
   do
     ceph osd set $f
     ceph osd unset $f
   done
   expect_false ceph osd set bogus
   expect_false ceph osd unset bogus
+
+  # a single flag reports in the singular, as it always has
+  ceph osd set noout 2> $TMPFILE
+  check_response "noout is set"
+  ceph osd unset noout 2> $TMPFILE
+  check_response "noout is unset"
+
+  # several flags can be named in one command, and all of them are applied
+  ceph osd set norecover nobackfill norebalance 2> $TMPFILE
+  check_response "nobackfill,norebalance,norecover are set"
+  ceph osd dump | grep flags | grep norecover
+  ceph osd dump | grep flags | grep nobackfill
+  ceph osd dump | grep flags | grep norebalance
+  ceph osd unset norecover nobackfill norebalance 2> $TMPFILE
+  check_response "nobackfill,norebalance,norecover are unset"
+  ! ceph osd dump | grep flags | grep norecover || exit 1
+  ! ceph osd dump | grep flags | grep nobackfill || exit 1
+  ! ceph osd dump | grep flags | grep norebalance || exit 1
+
+  # "pause" is one name covering two flag bits, so it too reports in the plural
+  ceph osd set pause 2> $TMPFILE
+  check_response "pauserd,pausewr are set"
+  ceph osd unset pause 2> $TMPFILE
+  check_response "pauserd,pausewr are unset"
+
+  # naming a flag more than once is not an error and applies it once
+  ceph osd set noout noout 2> $TMPFILE
+  check_response "noout is set"
+  ceph osd unset noout
+
+  # a name that is not a flag at all is refused by the argument parser, before
+  # the command reaches the monitor, and none of the command is applied
+  expect_false ceph osd set noout bogus 2> $TMPFILE || return 1
+  check_response "EINVAL: invalid command"
+  ! ceph osd dump | grep flags | grep noout || exit 1
+  expect_false ceph osd unset noout bogus 2> $TMPFILE || return 1
+  check_response "EINVAL: invalid command"
+
+  # "full" gets past the argument parser but is refused by the monitor, so it
+  # exercises the monitor's own validation, both on its own and alongside a
+  # flag that would otherwise have been applied
+  expect_false ceph osd set full 2> $TMPFILE || return 1
+  check_response "EINVAL: unrecognized flag 'full'"
+  expect_false ceph osd set noout full 2> $TMPFILE || return 1
+  check_response "EINVAL: unrecognized flag 'full'"
+  ! ceph osd dump | grep flags | grep noout || exit 1
+  expect_false ceph osd unset noout full 2> $TMPFILE || return 1
+  check_response "EINVAL: unrecognized flag 'full'"
+
+  # the monitor rejects a flag it does not know even when the argument parser
+  # would never have let it through, and applies nothing when it does
+  expect_raw_mon_command_error '{"prefix": "osd set", "key": ["noout", "bogus"]}' \
+    -22 "unrecognized flag 'bogus'"
+  ! ceph osd dump | grep flags | grep noout || exit 1
+  expect_raw_mon_command_error '{"prefix": "osd unset", "key": ["noout", "bogus"]}' \
+    -22 "unrecognized flag 'bogus'"
+
+  # at least one flag is required. the argument parser rejects an empty flag
+  # list up front, and the monitor rejects one that reaches it anyway
+  expect_false ceph osd set 2> $TMPFILE || return 1
+  check_response "expected at least 1"
+  expect_false ceph osd unset 2> $TMPFILE || return 1
+  check_response "expected at least 1"
+  expect_raw_mon_command_error '{"prefix": "osd set", "key": []}' \
+    -22 "no flags specified"
+  expect_raw_mon_command_error '{"prefix": "osd unset", "key": []}' \
+    -22 "no flags specified"
+
+  # callers that build the command themselves rather than going through the
+  # argument parser pass a bare string, not a list, and must keep working
+  expect_raw_mon_command_ok '{"prefix": "osd set", "key": "noout"}' "noout is set"
+  ceph osd dump | grep flags | grep noout
+  expect_raw_mon_command_ok '{"prefix": "osd unset", "key": "noout"}' "noout is unset"
+  ! ceph osd dump | grep flags | grep noout || exit 1
+
   for f in sortbitwise recover_deletes require_jewel_osds \
 	  require_kraken_osds
   do
 	expect_false ceph osd set $f
 	expect_false ceph osd unset $f
   done
-  ceph osd require-osd-release reef
+  ceph osd require-osd-release vampire
   # can't lower
-  expect_false ceph osd require-osd-release quincy
-  expect_false ceph osd require-osd-release pacific
+  expect_false ceph osd require-osd-release umbrella
+  expect_false ceph osd require-osd-release tentacle
   # these are no-ops but should succeed.
 
   ceph osd set noup
@@ -1581,7 +1882,7 @@ function test_mon_osd()
   dump_json=$(ceph osd dump --format=json | \
 	  jq -cM '.osds[] | select(.osd == 0)')
   [[ "${info_json}" == "${dump_json}" ]]
-  
+
   info_plain="$(ceph osd info)"
   dump_plain="$(ceph osd dump | grep '^osd')"
   [[ "${info_plain}" == "${dump_plain}" ]]
@@ -2175,7 +2476,7 @@ function test_mon_pg()
   # tell osd version
   #
   ceph tell osd.0 version
-  expect_false ceph tell osd.9999 version 
+  expect_false ceph tell osd.9999 version
   expect_false ceph tell osd.foo version
 
   # back to pg stuff
@@ -2267,7 +2568,7 @@ function test_mon_osd_pool_set()
   ceph osd pool get $TEST_POOL_GETSET deep_scrub_interval | expect_false grep '.'
 
   ceph osd pool get $TEST_POOL_GETSET recovery_priority | expect_false grep '.'
-  ceph osd pool set $TEST_POOL_GETSET recovery_priority 5 
+  ceph osd pool set $TEST_POOL_GETSET recovery_priority 5
   ceph osd pool get $TEST_POOL_GETSET recovery_priority | grep 'recovery_priority: 5'
   ceph osd pool set $TEST_POOL_GETSET recovery_priority -5
   ceph osd pool get $TEST_POOL_GETSET recovery_priority | grep 'recovery_priority: -5'
@@ -2277,13 +2578,13 @@ function test_mon_osd_pool_set()
   expect_false ceph osd pool set $TEST_POOL_GETSET recovery_priority 11
 
   ceph osd pool get $TEST_POOL_GETSET recovery_op_priority | expect_false grep '.'
-  ceph osd pool set $TEST_POOL_GETSET recovery_op_priority 5 
+  ceph osd pool set $TEST_POOL_GETSET recovery_op_priority 5
   ceph osd pool get $TEST_POOL_GETSET recovery_op_priority | grep 'recovery_op_priority: 5'
   ceph osd pool set $TEST_POOL_GETSET recovery_op_priority 0
   ceph osd pool get $TEST_POOL_GETSET recovery_op_priority | expect_false grep '.'
 
   ceph osd pool get $TEST_POOL_GETSET scrub_priority | expect_false grep '.'
-  ceph osd pool set $TEST_POOL_GETSET scrub_priority 5 
+  ceph osd pool set $TEST_POOL_GETSET scrub_priority 5
   ceph osd pool get $TEST_POOL_GETSET scrub_priority | grep 'scrub_priority: 5'
   ceph osd pool set $TEST_POOL_GETSET scrub_priority 0
   ceph osd pool get $TEST_POOL_GETSET scrub_priority | expect_false grep '.'
@@ -2317,10 +2618,10 @@ function test_mon_osd_pool_set()
   ceph osd pool set $TEST_POOL_GETSET size 2
   wait_for_clean
   ceph osd pool set $TEST_POOL_GETSET min_size 2
-  
+
   expect_false ceph osd pool set $TEST_POOL_GETSET hashpspool 0
   ceph osd pool set $TEST_POOL_GETSET hashpspool 0 --yes-i-really-mean-it
-  
+
   expect_false ceph osd pool set $TEST_POOL_GETSET hashpspool 1
   ceph osd pool set $TEST_POOL_GETSET hashpspool 1 --yes-i-really-mean-it
 
@@ -2337,6 +2638,24 @@ function test_mon_osd_pool_set()
   ceph osd pool get $TEST_POOL_GETSET compression_algorithm | grep 'zlib'
   ceph osd pool set $TEST_POOL_GETSET compression_algorithm unset
   ceph osd pool get $TEST_POOL_GETSET compression_algorithm | expect_false grep '.'
+
+  ceph osd pool set $TEST_POOL_GETSET fingerprint_algorithm none
+  ceph osd pool get $TEST_POOL_GETSET fingerprint_algorithm | grep 'none'
+  ceph osd pool set $TEST_POOL_GETSET fingerprint_algorithm sha256
+  ceph osd pool get $TEST_POOL_GETSET fingerprint_algorithm | grep 'sha256'
+  expect_false ceph osd pool set $TEST_POOL_GETSET fingerprint_algorithm foo
+  ceph osd pool get $TEST_POOL_GETSET fingerprint_algorithm | grep 'sha256'
+  ceph osd pool set $TEST_POOL_GETSET fingerprint_algorithm unset
+  ceph osd pool get $TEST_POOL_GETSET fingerprint_algorithm | expect_false grep '.'
+
+  ceph osd pool set $TEST_POOL_GETSET dedup_chunk_algorithm none
+  ceph osd pool get $TEST_POOL_GETSET dedup_chunk_algorithm | grep 'none'
+  ceph osd pool set $TEST_POOL_GETSET dedup_chunk_algorithm fastcdc
+  ceph osd pool get $TEST_POOL_GETSET dedup_chunk_algorithm | grep 'fastcdc'
+  expect_false ceph osd pool set $TEST_POOL_GETSET dedup_chunk_algorithm foo
+  ceph osd pool get $TEST_POOL_GETSET dedup_chunk_algorithm | grep 'fastcdc'
+  ceph osd pool set $TEST_POOL_GETSET dedup_chunk_algorithm unset
+  ceph osd pool get $TEST_POOL_GETSET dedup_chunk_algorithm | expect_false grep '.'
 
   ceph osd pool get $TEST_POOL_GETSET compression_required_ratio | expect_false grep '.'
   expect_false ceph osd pool set $TEST_POOL_GETSET compression_required_ratio 1.1
@@ -2488,10 +2807,11 @@ function test_mon_osd_erasure_code()
 
   ceph osd erasure-code-profile set fooprofile a=b c=d
   ceph osd erasure-code-profile set fooprofile a=b c=d
-  expect_false ceph osd erasure-code-profile set fooprofile a=b c=d e=f
-  ceph osd erasure-code-profile set fooprofile a=b c=d e=f --force
+  # no pool uses fooprofile, so it changes without --yes-i-really-mean-it
   ceph osd erasure-code-profile set fooprofile a=b c=d e=f
-  expect_false ceph osd erasure-code-profile set fooprofile a=b c=d e=f g=h
+  ceph osd erasure-code-profile set fooprofile a=b c=d e=f
+  ceph osd erasure-code-profile set fooprofile a=b c=d e=f g=h
+  ceph osd erasure-code-profile get fooprofile | grep g=h
   # make sure rule-foo doesn't work anymore
   expect_false ceph osd erasure-code-profile set barprofile ruleset-failure-domain=host
   ceph osd erasure-code-profile set barprofile crush-failure-domain=host
@@ -2518,7 +2838,7 @@ function test_mon_osd_misc()
   ceph osd map 2>$TMPFILE; check_response 'pool' $? 22
 
   # expect error about unused argument foo
-  ceph osd ls foo 2>$TMPFILE; check_response 'unused' $? 22 
+  ceph osd ls foo 2>$TMPFILE; check_response 'unused' $? 22
 
   # expect "not in range" for invalid overload percentage
   ceph osd reweight-by-utilization 80 2>$TMPFILE; check_response 'higher than 100' $? 22
@@ -2627,6 +2947,8 @@ function test_mon_tell()
     ceph_watch_wait "${m} \[DBG\] from.*cmd='sessions' args=\[\]: dispatch"
   done
   expect_false ceph tell mon.foo version
+
+  test_tell_output_file mon.0
 }
 
 function test_mon_ping()
@@ -2830,6 +3152,51 @@ function test_per_pool_scrub_status()
   ceph osd pool rm noscrub_pool2 noscrub_pool2 --yes-i-really-really-mean-it
 }
 
+function do_messenger_dump_basics_test()
+{
+  local target="$1"
+  ceph tell "$target" messenger dump | expect_true jq --exit-status '.messengers | length > 0'
+  ceph tell "$target" messenger dump | jq -r '.messengers[]' | while read messenger; do
+    dump="$(ceph tell "$target" messenger dump "$messenger" all)"
+    expect_true jq --exit-status 'has("messenger")' <<< "$dump"
+    expect_true jq --exit-status 'has("name")' <<< "$dump"
+    expect_true jq --arg expected_messenger "$messenger" --exit-status '
+	 .name == $expected_messenger' <<< "$dump"
+    expect_true jq --exit-status '.messenger | type == "object"' <<< "$dump"
+    expect_true jq --exit-status '.messenger |
+        all([.connections,
+             .listen_sockets,
+	     .anon_conns,
+	     .accepting_conns,
+	     .deleted_conns][];
+            type == "array")' \
+		<<< "$dump"
+  done
+}
+
+function test_osd_messenger_dump()
+{
+  do_messenger_dump_basics_test osd.0
+}
+function test_mon_messenger_dump()
+{
+  do_messenger_dump_basics_test mon.a
+  # Testing the tcp_info feature requires at lease one messenger TCP
+  # conneciton. Test only the mon as it is very unlikely that it
+  # doesn't have an active connection. Also only test for one
+  # connection, as disconnected connections don't set tcp_info
+  expect_true ceph tell "$target" messenger dump mon --tcp-info \
+    | jq 'any(.messenger.connections[].async_connection.tcp_info; has("tcpi_state"))'
+}
+function test_mgr_messenger_dump()
+{
+  do_messenger_dump_basics_test mgr
+}
+function test_mds_messenger_dump()
+{
+  do_messenger_dump_basics_test mds.a
+}
+
 #
 # New tests should be added to the TESTS array below
 #
@@ -2874,6 +3241,7 @@ MON_TESTS+=" mon_caps"
 MON_TESTS+=" mon_cephdf_commands"
 MON_TESTS+=" mon_tell_help_command"
 MON_TESTS+=" mon_stdin_stdout"
+MON_TESTS+=" mon_messenger_dump"
 
 OSD_TESTS+=" osd_bench"
 OSD_TESTS+=" osd_negative_filestore_merge_threshold"
@@ -2882,14 +3250,17 @@ OSD_TESTS+=" admin_heap_profiler"
 OSD_TESTS+=" osd_tell_help_command"
 OSD_TESTS+=" osd_compact"
 OSD_TESTS+=" per_pool_scrub_status"
+OSD_TESTS+=" osd_messenger_dump"
 
 MDS_TESTS+=" mds_tell"
 MDS_TESTS+=" mon_mds"
 MDS_TESTS+=" mon_mds_metadata"
 MDS_TESTS+=" mds_tell_help_command"
+MDS_TESTS+=" mds_messenger_dump"
 
 MGR_TESTS+=" mgr_tell"
 MGR_TESTS+=" mgr_devices"
+MGR_TESTS+=" mgr_messenger_dump"
 
 TESTS+=$MON_TESTS
 TESTS+=$OSD_TESTS

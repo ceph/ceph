@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -18,16 +19,23 @@
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <cmath>
 #include <experimental/iterator>
 #include <locale>
+#include <iomanip>  // for std::quoted
 #include <sstream>
 
 #include "mon/OSDMonitor.h"
 #include "mon/Monitor.h"
+#include "mon/MonMap.h"
+#include "mon/MonmapMonitor.h"
 #include "mon/MDSMonitor.h"
 #include "mon/MgrStatMonitor.h"
 #include "mon/AuthMonitor.h"
+#include "mon/ConfigMonitor.h"
 #include "mon/KVMonitor.h"
+#include "mon/Paxos.h"
+#include "mon/PoolCreateParams.h"
 
 #include "mon/MonitorDBStore.h"
 #include "mon/Session.h"
@@ -51,21 +59,29 @@
 #include "messages/MOSDPGCreated.h"
 #include "messages/MOSDPGTemp.h"
 #include "messages/MOSDPGReadyToMerge.h"
+#include "messages/MOSDPGStopMerge.h"
+#include "messages/MOSDPGMigratedPool.h"
 #include "messages/MMonCommand.h"
 #include "messages/MRemoveSnaps.h"
 #include "messages/MRoute.h"
 #include "messages/MMonGetPurgedSnaps.h"
 #include "messages/MMonGetPurgedSnapsReply.h"
 
+#include "msg/Messenger.h"
+
+#include "common/JSONFormatter.h"
 #include "common/TextTable.h"
 #include "common/Timer.h"
 #include "common/ceph_argparse.h"
 #include "common/perf_counters.h"
+#include "common/prime.h"
 #include "common/PriorityCache.h"
 #include "common/strtol.h"
 #include "common/numa.h"
+#include "common/prime.h"
 
 #include "common/config.h"
+#include "common/debug.h"
 #include "common/errno.h"
 
 #include "erasure-code/ErasureCodePlugin.h"
@@ -80,10 +96,15 @@
 #include "include/str_list.h"
 #include "include/str_map.h"
 #include "include/scope_guard.h"
+#include "include/variant_print.h"
 #include "perfglue/heap_profiler.h"
 
 #include "auth/cephx/CephxKeyServer.h"
+#include "osd/ECUtil.h"
 #include "osd/OSDCap.h"
+#include "osd/BloomHitSet.h"
+#include "osd/ExplicitHashHitSet.h"
+#include "osd/ExplicitObjectHitSet.h"
 
 #include "json_spirit/json_spirit_reader.h"
 
@@ -111,11 +132,23 @@ using ceph::ErasureCodeProfile;
 using ceph::Formatter;
 using ceph::JSONFormatter;
 using ceph::make_message;
+using ceph::make_timespan;
+using ceph::timespan_str;
+using namespace std::literals;
 
 #define dout_subsys ceph_subsys_mon
 static const string OSD_PG_CREATING_PREFIX("osd_pg_creating");
 static const string OSD_METADATA_PREFIX("osd_metadata");
 static const string OSD_SNAP_PREFIX("osd_snap");
+
+// where the documentation says when going to one zone makes PGs unavailable
+static constexpr std::string_view unstretch_ec_pool_doc =
+  "\"Unstretching an Erasure-Coded Pool Without Migration\" in the Stretch "
+  "Clusters documentation";
+static constexpr std::string_view disable_stretch_mode_doc =
+  "\"Disabling Stretch Mode\" in the Stretch Clusters documentation";
+static constexpr std::string_view pool_not_converted_doc =
+  "STRETCH_MODE_POOL_NOT_CONVERTED in the Health Checks documentation";
 
 /*
 
@@ -270,10 +303,14 @@ bool is_osd_writable(const OSDCapGrant& grant, const std::string* pool_name) {
     auto& match = grant.match;
     if (match.is_match_all()) {
       return true;
-    } else if (pool_name != nullptr &&
-               !match.pool_namespace.pool_name.empty() &&
-               match.pool_namespace.pool_name == *pool_name) {
-      return true;
+    } else if (pool_name != nullptr) {
+      if (!match.pool_namespace.pool_name.empty()) {
+        if (match.pool_namespace.pool_name == *pool_name) {
+          return true;
+        }
+      } else if (match.pool_tag.is_match_all()) {
+        return true;
+      }
     }
   }
   return false;
@@ -395,7 +432,7 @@ void LastEpochClean::report(unsigned pg_num, const pg_t& pg,
   return lec.report(pg_num, pg.ps(), last_epoch_clean);
 }
 
-epoch_t LastEpochClean::get_lower_bound(const OSDMap& latest) const
+epoch_t LastEpochClean::get_lower_bound_by_pool(const OSDMap& latest) const
 {
   auto floor = latest.get_epoch();
   for (auto& pool : latest.get_pools()) {
@@ -477,15 +514,13 @@ OSDMonitor::OSDMonitor(
   }
 }
 
-const char **OSDMonitor::get_tracked_conf_keys() const
+std::vector<std::string> OSDMonitor::get_tracked_keys() const noexcept
 {
-  static const char* KEYS[] = {
-    "mon_memory_target",
-    "mon_memory_autotune",
-    "rocksdb_cache_size",
-    NULL
+  return {
+    "mon_memory_target"s,
+    "mon_memory_autotune"s,
+    "rocksdb_cache_size"s
   };
-  return KEYS;
 }
 
 void OSDMonitor::handle_conf_change(const ConfigProxy& conf,
@@ -498,6 +533,7 @@ void OSDMonitor::handle_conf_change(const ConfigProxy& conf,
   }
   if (changed.count("mon_memory_target") ||
       changed.count("rocksdb_cache_size")) {
+    _set_cache_autotuning();
     int r = _update_mon_cache_settings();
     if (r < 0) {
       derr << __func__ << " mon_memory_target:"
@@ -674,16 +710,26 @@ void OSDMonitor::create_initial()
   if (newmap.nearfull_ratio > 1.0) newmap.nearfull_ratio /= 100;
 
   // new cluster should require latest by default
-  if (g_conf().get_val<bool>("mon_debug_no_require_reef")) {
-    if (g_conf().get_val<bool>("mon_debug_no_require_quincy")) {
-      derr << __func__ << " mon_debug_no_require_reef and quincy=true" << dendl;
-      newmap.require_osd_release = ceph_release_t::pacific;
+  if (g_conf().get_val<bool>("mon_debug_no_require_vampire")) {
+    if (g_conf().get_val<bool>("mon_debug_no_require_umbrella")) {
+      derr << __func__ << " mon_debug_no_require_vampire and umbrella=true" << dendl;
+      newmap.require_osd_release = ceph_release_t::tentacle;
     } else {
-      derr << __func__ << " mon_debug_no_require_reef=true" << dendl;
-      newmap.require_osd_release = ceph_release_t::quincy;
+      derr << __func__ << " mon_debug_no_require_vampire=true" << dendl;
+      newmap.require_osd_release = ceph_release_t::umbrella;
     }
   } else {
-    newmap.require_osd_release = ceph_release_t::reef;
+    newmap.require_osd_release = ceph_release_t::vampire;
+  }
+  if (newmap.require_osd_release >= NUM_ZONES_RELEASE) {
+    newmap.set_flag(CEPH_OSDMAP_STRETCH_ZONES);
+    if (newmap.has_erasure_code_profile("default")) {
+      auto profile = newmap.get_erasure_code_profile("default");
+      fill_default_profile(&profile, load_pool_defaults(g_conf()));
+      newmap.set_erasure_code_profile("default", profile);
+    }
+  } else {
+    newmap.flags &= ~CEPH_OSDMAP_STRETCH_ZONES;
   }
 
   ceph_release_t r = ceph_release_from_name(g_conf()->mon_osd_initial_require_min_compat_client);
@@ -735,7 +781,6 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
     mapping_job.reset();
   }
 
-  load_health();
 
   /*
    * We will possibly have a stashed latest that *we* wrote, and we will
@@ -847,6 +892,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
 
     bufferlist orig_full_bl;
     get_version_full(osdmap.epoch, orig_full_bl);
+    dout(20) << __func__ << " mon is running version: " << ceph_version_to_str() << dendl;
     if (orig_full_bl.length()) {
       // the primary provided the full map
       ceph_assert(inc.have_crc);
@@ -857,8 +903,12 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
 	// sync with the primary for this and all future maps.  OSDs
 	// will also be brought back into sync when they discover the
 	// crc mismatch and request a full map from a mon.
-	derr << __func__ << " full map CRC mismatch, resetting to canonical"
-	     << dendl;
+	derr << __func__ << " full map CRC mismatch,"
+    << " might be because mons are running mixed versions ..."
+    << " resetting to canonical" << dendl;
+
+  dout(20) << __func__ << " canonical crc: " << inc.full_crc
+    << " my crc: " << osdmap.crc << dendl;
 
 	dout(20) << __func__ << " my (bad) full osdmap:\n";
 	JSONFormatter jf(true);
@@ -901,12 +951,7 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
       if (state & CEPH_OSD_UP) {
 	// could be marked up *or* down, but we're too lazy to check which
 	last_osd_report.erase(osd);
-      }
-    }
-    for (auto [osd, weight] : inc.new_weight) {
-      if (weight == CEPH_OSD_OUT) {
-        // manually marked out, so drop it
-        osd_epochs.erase(osd);
+	osd_epochs.erase(osd);
       }
     }
   }
@@ -983,6 +1028,8 @@ void OSDMonitor::update_from_paxos(bool *need_bootstrap)
       dout(20) << "Checking degraded stretch mode due to osd changes" << dendl;
       mon.maybe_go_degraded_stretch_mode();
     }
+  } else {
+    mon.try_disable_stretch_mode();
   }
 }
 
@@ -1162,7 +1209,6 @@ void OSDMonitor::create_pending()
   pending_inc.fsid = mon.monmap->fsid;
   pending_metadata.clear();
   pending_metadata_rm.clear();
-  pending_pseudo_purged_snaps.clear();
 
   dout(10) << "create_pending e " << pending_inc.epoch << dendl;
 
@@ -1205,13 +1251,16 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
   // check for new or old pools
   if (pending_creatings.last_scan_epoch < inc.epoch) {
     unsigned queued = 0;
+    // a pool's rule may be created in the same map as the pool
     queued += scan_for_creating_pgs(osdmap.get_pools(),
 				    inc.old_pools,
 				    inc.modified,
+				    *nextmap.crush,
 				    &pending_creatings);
     queued += scan_for_creating_pgs(inc.new_pools,
 				    inc.old_pools,
 				    inc.modified,
+				    *nextmap.crush,
 				    &pending_creatings);
     dout(10) << __func__ << " " << queued << " pools queued" << dendl;
     for (auto deleted_pool : inc.old_pools) {
@@ -1252,10 +1301,8 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
   }
 
   // process queue
-  unsigned max = std::max<int64_t>(1, g_conf()->mon_osd_max_creating_pgs);
   const auto total = pending_creatings.pgs.size();
-  while (pending_creatings.pgs.size() < max &&
-	 !pending_creatings.queue.empty()) {
+  while (!pending_creatings.queue.empty()) {
     auto p = pending_creatings.queue.begin();
     int64_t poolid = p->first;
     dout(10) << __func__ << " pool " << poolid
@@ -1263,21 +1310,16 @@ OSDMonitor::update_pending_pgs(const OSDMap::Incremental& inc,
 	     << " modified " << p->second.modified
 	     << " [" << p->second.start << "-" << p->second.end << ")"
 	     << dendl;
-    int64_t n = std::min<int64_t>(max - pending_creatings.pgs.size(),
-				  p->second.end - p->second.start);
-    ps_t first = p->second.start;
-    ps_t end = first + n;
-    for (ps_t ps = first; ps < end; ++ps) {
+    for (ps_t ps = p->second.start; ps < p->second.end; ++ps) {
       const pg_t pgid{ps, static_cast<uint64_t>(poolid)};
-      // NOTE: use the *current* epoch as the PG creation epoch so that the
-      // OSD does not have to generate a long set of PastIntervals.
+      // The current epoch must be the pool creation epoch
       pending_creatings.pgs.emplace(
 	pgid,
-	creating_pgs_t::pg_create_info(inc.epoch,
+	creating_pgs_t::pg_create_info(p->second.created,
 				       p->second.modified));
       dout(10) << __func__ << " adding " << pgid << dendl;
     }
-    p->second.start = end;
+    p->second.start = p->second.end;
     if (p->second.done()) {
       dout(10) << __func__ << " done with queue for " << poolid << dendl;
       pending_creatings.queue.erase(p);
@@ -1508,8 +1550,13 @@ void OSDMonitor::prime_pg_temp(
   if (acting.empty())
     return;  // if previously empty now we can be no worse off
   const pg_pool_t *pool = next.get_pg_pool(pgid.pool());
-  if (pool && acting.size() < pool->min_size)
+  // acting.size() counts the holes of an EC acting set, as before
+  bool below_min_size = pool &&
+    (pool->is_stretch_pool() ? next.num_acting_below_min_size(*pool, acting)
+                             : acting.size() < pool->min_size);
+  if (below_min_size) {
     return;  // can be no worse off than before
+  }
 
   if (next_up == next_acting) {
     acting.clear();
@@ -1524,9 +1571,11 @@ void OSDMonitor::prime_pg_temp(
   {
     std::lock_guard l(prime_pg_temp_lock);
     // do not touch a mapping if a change is pending
+    std::vector<int> pg_temp = pool ? next.pgtemp_primaryfirst(*pool, acting) :
+                                      acting;
     pending_inc.new_pg_temp.emplace(
       pgid,
-      mempool::osdmap::vector<int>(acting.begin(), acting.end()));
+      mempool::osdmap::vector<int>(pg_temp.begin(), pg_temp.end()));
   }
 }
 
@@ -1952,6 +2001,70 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
       t->erase_range(OSD_SNAP_PREFIX, "removed_snap_", "removed_snap`");
       t->erase_range(OSD_SNAP_PREFIX, "removed_epoch_", "removed_epoch`");
     }
+
+    if (osdmap.require_osd_release < ceph_release_t::umbrella &&
+          tmp.require_osd_release >= ceph_release_t::umbrella) {
+      dout(10) << __func__ << " first umbrella+ epoch" << dendl;
+
+      for (auto& [id, pool] : tmp.get_pools()) {
+        if (pool.is_erasure() && !pool.ec_data_shard_count &&
+            !pool.ec_coding_shard_count) {
+          ErasureCodeInterfaceRef erasure_code;
+          stringstream err_str;
+          int err = get_erasure_code(pool.erasure_code_profile, &erasure_code, &err_str);
+          if (err == 0) {
+            pool.ec_data_shard_count = erasure_code->get_data_chunk_count();
+            pool.ec_coding_shard_count = erasure_code->get_coding_chunk_count();
+            pending_inc.new_pools[id] = pool;
+          } else {
+            derr << fmt::format("{} Warning: could not parse erasure code "
+              "profile for pool {}: {}", __func__, id, err_str.str()) << dendl;
+          }
+        }
+      }
+
+      for (auto& [id, pool] : tmp.pools) {
+        if ((pool.is_replicated() || pool.allows_ecoptimizations()) &&
+            !pool.has_flag(pg_pool_t::FLAG_CRIMSON) &&
+            !pool.has_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS)) {
+          if (pending_inc.new_pools.count(id) == 0) {
+            pending_inc.new_pools[id] = pool;
+          }
+          maybe_enable_pool_split_ops(pending_inc.new_pools[id],
+                                      tmp.require_osd_release);
+        }
+      }
+
+      // Auto-enable omap support for replicated and fast EC pools
+      // Omap is not supported by EC pools in crimson
+      for (auto& [pool_id, pool] : tmp.get_pools()) {
+        if (!pool.has_flag(pg_pool_t::FLAG_OMAP) &&
+            (pool.is_replicated() ||
+             (pool.allows_ecoptimizations() && !pool.is_crimson()))) {
+          auto it = pending_inc.new_pools.try_emplace(pool_id, pool).first;
+          it->second.flags |= pg_pool_t::FLAG_OMAP;
+          dout(10) << __func__ << " replicated pool " << pool_id
+                   << " has OMAP support auto-enabled" << dendl;
+        }
+      }
+    }
+
+    // after the blocks above, which may replace pending pools
+    bool stretch_zones = osdmap.stretch_zones();
+    if (!stretch_zones &&
+        osdmap.require_osd_release < NUM_ZONES_RELEASE &&
+        tmp.require_osd_release >= NUM_ZONES_RELEASE) {
+      dout(10) << __func__ << " upgrade to pools over zones committed"
+               << dendl;
+      pending_inc.new_flags = tmp.get_flags() | CEPH_OSDMAP_STRETCH_ZONES;
+      convert_stretch_pools_at_commit(
+        tmp, pending_inc,
+        g_conf().get_val<uint64_t>("mon_stretch_pool_min_size"));
+      stretch_zones = true;
+    }
+    if (tmp.require_osd_release > osdmap.require_osd_release) {
+      mark_down_osds_that_cannot_join(tmp.require_osd_release, stretch_zones);
+    }
   }
 
   // tell me about it
@@ -1999,6 +2112,16 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
   {
     tmp.deepish_copy_from(osdmap);
     tmp.apply_incremental(pending_inc);
+    if (!pending_inc.fullmap.length() &&
+        OSDMap::pool_format_changes(osdmap, tmp)) {
+      // the OSDs judge such a client's shards by the same test, so its pools
+      // and their rule must change in the same epoch
+      dout(10) << __func__ << " pool format changes for clients with"
+               << " OSD_STRETCH_ZONES alone, resending pools" << dendl;
+      pending_inc.resend_pools(tmp);
+      tmp.deepish_copy_from(osdmap);
+      tmp.apply_incremental(pending_inc);
+    }
 
     // determine appropriate features
     features = tmp.get_encoding_features();
@@ -2024,6 +2147,11 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
   bufferlist bl;
   encode(pending_inc, bl, features | CEPH_FEATURE_RESERVED);
 
+  dout(1) << "encode_pending e" << pending_inc.epoch
+          << " inc " << bl.length() << " bytes" << dendl;
+
+  dout(20) << __func__ << " mon is running version: "
+    << ceph_version_to_str() << dendl;
   dout(20) << " full_crc " << tmp.get_crc()
 	   << " inc_crc " << pending_inc.inc_crc << dendl;
 
@@ -2038,20 +2166,11 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
     Metadata m;
     auto mp = p->second.cbegin();
     decode(m, mp);
-    auto it = m.find("osd_objectstore");
-    if (it != m.end()) {
-      if (it->second == "filestore") {
-        filestore_osds.insert(p->first);
-      } else {
-        filestore_osds.erase(p->first);
-      }
-    }
     t->put(OSD_METADATA_PREFIX, stringify(p->first), p->second);
   }
   for (set<int>::iterator p = pending_metadata_rm.begin();
        p != pending_metadata_rm.end();
        ++p) {
-    filestore_osds.erase(*p);
     t->erase(OSD_METADATA_PREFIX, stringify(*p));
   }
   pending_metadata.clear();
@@ -2075,20 +2194,11 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
 				t);
     }
   }
-  for (auto& [pool, snaps] : pending_pseudo_purged_snaps) {
-    for (auto snap : snaps) {
-      insert_purged_snap_update(pool, snap, snap + 1,
-				pending_inc.epoch,
-				t);
-    }
-  }
 
   // health
-  health_check_map_t next;
+  auto& next = get_health_checks_pending_writeable();
   tmp.check_health(cct, &next);
-  // OSD_FILESTORE
-  check_for_filestore_osds(&next);
-  encode_health(next, t);
+  check_unconverted_stretch_pools(tmp, &next);
 }
 
 int OSDMonitor::load_metadata(int osd, map<string, string>& m, ostream *err)
@@ -2163,38 +2273,6 @@ int OSDMonitor::get_osd_objectstore_type(int osd, string *type)
   return 0;
 }
 
-void OSDMonitor::get_filestore_osd_list()
-{
-  for (unsigned osd = 0; osd < osdmap.get_num_osds(); ++osd) {
-    string objectstore_type;
-    int r = get_osd_objectstore_type(osd, &objectstore_type);
-    if (r == 0 && objectstore_type == "filestore") {
-      filestore_osds.insert(osd);
-    }
-  }
-}
-
-void OSDMonitor::check_for_filestore_osds(health_check_map_t *checks)
-{
-  if (g_conf()->mon_warn_on_filestore_osds &&
-      filestore_osds.size() > 0) {
-    ostringstream ss, deprecated_tip;
-    list<string> detail;
-    ss << filestore_osds.size()
-       << " osd(s) "
-       << (filestore_osds.size() == 1 ? "is" : "are")
-       << " running Filestore";
-    deprecated_tip << ss.str();
-    ss << " [Deprecated]";
-    auto& d = checks->add("OSD_FILESTORE", HEALTH_WARN, ss.str(),
-                          filestore_osds.size());
-    deprecated_tip << ", which has been deprecated and"
-                   << " not been optimized for QoS"
-                   << " (Filestore OSDs will use 'osd_op_queue = wpq' strictly)";
-    detail.push_back(deprecated_tip.str());
-    d.detail.swap(detail);
-  }
-}
 
 bool OSDMonitor::is_pool_currently_all_bluestore(int64_t pool_id,
 						 const pg_pool_t &pool,
@@ -2246,6 +2324,9 @@ void OSDMonitor::print_nodes(Formatter *f)
     map<string, string>::iterator hostname = m.find("hostname");
     if (hostname == m.end()) {
       // not likely though
+      continue;
+    }
+    if (osdmap.is_destroyed(osd)) {
       continue;
     }
     osds[hostname->second].push_back(osd);
@@ -2329,13 +2410,21 @@ version_t OSDMonitor::get_trim_to() const
   return 0;
 }
 
+/* There are two constraints on trimming:
+ * 1. we must not trim past the last_epoch_clean for any pg
+ * 2. we must not trim past the last reported epoch for any up
+ *    osds.
+ *
+ * LastEpochClean::get_lower_bound_by_pool gives a value <= constraint 1.
+ * For constraint 2, we take the min over osd_epochs, which is populated with
+ * MOSDBeacon::version, see OSDMonitor::prepare_beacon
+ */
 epoch_t OSDMonitor::get_min_last_epoch_clean() const
 {
-  auto floor = last_epoch_clean.get_lower_bound(osdmap);
-  // also scan osd epochs
-  // don't trim past the oldest reported osd epoch
+  auto floor = last_epoch_clean.get_lower_bound_by_pool(osdmap);
   for (auto [osd, epoch] : osd_epochs) {
     if (epoch < floor) {
+      ceph_assert(osdmap.is_up(osd));
       floor = epoch;
     }
   }
@@ -2753,6 +2842,10 @@ bool OSDMonitor::preprocess_query(MonOpRequestRef op)
     return preprocess_pg_created(op);
   case MSG_OSD_PG_READY_TO_MERGE:
     return preprocess_pg_ready_to_merge(op);
+  case MSG_OSD_PG_STOP_MERGE:
+    return preprocess_pg_stop_merge(op);
+  case MSG_OSD_PG_MIGRATED_POOL:
+    return preprocess_pg_migrated_pool(op);
   case MSG_OSD_PGTEMP:
     return preprocess_pgtemp(op);
   case MSG_OSD_BEACON:
@@ -2769,7 +2862,7 @@ bool OSDMonitor::preprocess_query(MonOpRequestRef op)
 
   default:
     ceph_abort();
-    return true;
+    return false;
   }
 }
 
@@ -2799,6 +2892,10 @@ bool OSDMonitor::prepare_update(MonOpRequestRef op)
     return prepare_pgtemp(op);
   case MSG_OSD_PG_READY_TO_MERGE:
     return prepare_pg_ready_to_merge(op);
+  case MSG_OSD_PG_STOP_MERGE:
+    return prepare_pg_stop_merge(op);
+  case MSG_OSD_PG_MIGRATED_POOL:
+    return prepare_pg_migrated_pool(op);
   case MSG_OSD_BEACON:
     return prepare_beacon(op);
 
@@ -2808,7 +2905,7 @@ bool OSDMonitor::prepare_update(MonOpRequestRef op)
     } catch (const bad_cmd_get& e) {
       bufferlist bl;
       mon.reply_command(op, -EINVAL, e.what(), bl, get_last_committed());
-      return true;
+      return false; /* nothing to propose */
     }
 
   case CEPH_MSG_POOLOP:
@@ -2882,7 +2979,7 @@ bool OSDMonitor::preprocess_get_osdmap(MonOpRequestRef op)
     ceph_assert(r >= 0);
     max_bytes -= bl.length();
   }
-  reply->oldest_map = first;
+  reply->cluster_osdmap_trim_lower_bound = first;
   reply->newest_map = last;
   mon.send_reply(op, reply);
   return true;
@@ -3082,27 +3179,26 @@ bool OSDMonitor::preprocess_mark_me_dead(MonOpRequestRef op)
   int from = m->target_osd;
 
   // check permissions
-  if (check_source(op, m->fsid)) {
-    mon.no_reply(op);
-    return true;
-  }
+  if (check_source(op, m->fsid))
+    goto done;
 
   // first, verify the reporting host is valid
-  if (!m->get_orig_source().is_osd()) {
-    mon.no_reply(op);
-    return true;
-  }
+  if (!m->get_orig_source().is_osd())
+    goto done;
 
   if (!osdmap.exists(from) ||
       !osdmap.is_down(from)) {
     dout(5) << __func__ << " from nonexistent or up osd." << from
 	    << ", ignoring" << dendl;
     send_incremental(op, m->get_epoch()+1);
-    mon.no_reply(op);
-    return true;
+    goto done;
   }
 
   return false;
+
+ done:
+  mon.no_reply(op);
+  return true;
 }
 
 bool OSDMonitor::prepare_mark_me_dead(MonOpRequestRef op)
@@ -3119,7 +3215,7 @@ bool OSDMonitor::prepare_mark_me_dead(MonOpRequestRef op)
     pending_inc.new_xinfo[target_osd] = osdmap.osd_xinfo[target_osd];
   }
   pending_inc.new_xinfo[target_osd].dead_epoch = m->get_epoch();
-  wait_for_finished_proposal(
+  wait_for_commit(
     op,
     new LambdaContext(
       [op, this] (int r) {
@@ -3529,27 +3625,58 @@ bool OSDMonitor::preprocess_boot(MonOpRequestRef op)
   ceph_assert(m->get_orig_source_inst().name.is_osd());
 
   // lower bound of N-2
-  if (!HAVE_FEATURE(m->osd_features, SERVER_PACIFIC)) {
+  if (!HAVE_FEATURE(m->osd_features, SERVER_TENTACLE)) {
     mon.clog->info() << "disallowing boot of OSD "
 		     << m->get_orig_source_inst()
-		     << " because the osd lacks CEPH_FEATURE_SERVER_PACIFIC";
+		     << " because the osd lacks CEPH_FEATURE_SERVER_TENTACLE";
     goto ignore;
   }
 
   // make sure osd versions do not span more than 3 releases
-  if (HAVE_FEATURE(m->osd_features, SERVER_QUINCY) &&
-      osdmap.require_osd_release < ceph_release_t::octopus) {
-    mon.clog->info() << "disallowing boot of quincy+ OSD "
-		      << m->get_orig_source_inst()
-		      << " because require_osd_release < octopus";
+  if (HAVE_FEATURE(m->osd_features, SERVER_UMBRELLA) &&
+    osdmap.require_osd_release < ceph_release_t::squid) {
+    mon.clog->info() << "disallowing boot of umbrella+ OSD "
+                      << m->get_orig_source_inst()
+                      << " because require_osd_release < squid";
     goto ignore;
   }
-  if (HAVE_FEATURE(m->osd_features, SERVER_REEF) &&
-      osdmap.require_osd_release < ceph_release_t::pacific) {
-    mon.clog->info() << "disallowing boot of reef+ OSD "
-		      << m->get_orig_source_inst()
-		      << " because require_osd_release < pacific";
+  if (HAVE_FEATURE(m->osd_features, SERVER_VAMPIRE) &&
+    osdmap.require_osd_release < ceph_release_t::tentacle) {
+    mon.clog->info() << "disallowing boot of vampire+ OSD "
+                      << m->get_orig_source_inst()
+                      << " because require_osd_release < tentacle";
     goto ignore;
+  }
+
+  if (auto why = why_osd_cannot_join(m->osd_features); !why.empty()) {
+    mon.clog->info() << "disallowing boot of OSD "
+                     << m->get_orig_source_inst() << " because it " << why;
+    goto ignore;
+  }
+
+  // See crimson/osd/osd.cc: OSD::_send_boot
+  if (auto type_iter = m->metadata.find("osd_type");
+      type_iter != m->metadata.end()) {
+    const auto &otype = type_iter->second;
+    // m->metadata["osd_type"] must be "crimson", classic doesn't send osd_type
+    if (otype == "crimson") {
+      if (!osdmap.get_allow_crimson()) {
+	mon.clog->info()
+	  << "Disallowing boot of crimson-osd without allow_crimson "
+	  << "OSDMap flag.  Run ceph osd set-allow-crimson to set "
+	  << "allow_crimson flag.  Note that crimson-osd is "
+	  << "considered unstable and may result in crashes or "
+	  << "data loss.  Its usage should be restricted to "
+	  << "testing and development.";
+	goto ignore;
+      }
+    } else {
+      derr << __func__ << ": osd " << m->get_orig_source_inst()
+	   << " sent non-crimson osd_type field in MOSDBoot: "
+	   << otype
+	   << " -- booting anyway"
+	   << dendl;
+    }
   }
 
   if (osdmap.stretch_mode_enabled &&
@@ -3620,6 +3747,12 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
   ceph_assert(m->get_orig_source().is_osd());
   int from = m->get_orig_source().num();
 
+  if (auto why = why_osd_cannot_join(m->osd_features, true); !why.empty()) {
+    dout(1) << "refusing boot from osd." << from << ", which " << why
+            << dendl;
+    return false;
+  }
+
   // does this osd exist?
   if (from >= osdmap.get_max_osd()) {
     dout(1) << "boot from osd." << from << " >= max_osd "
@@ -3674,7 +3807,7 @@ bool OSDMonitor::prepare_boot(MonOpRequestRef op)
     }
 
     // fresh osd?
-    if (m->sb.newest_map == 0 && osdmap.exists(from)) {
+    if (m->sb.get_newest_map() == 0 && osdmap.exists(from)) {
       const osd_info_t& i = osdmap.get_info(from);
       if (i.up_from > i.lost_at) {
 	dout(10) << " fresh osd; marking lost_at too" << dendl;
@@ -3907,6 +4040,7 @@ bool OSDMonitor::preprocess_alive(MonOpRequestRef op)
   return false;
 
  ignore:
+  mon.no_reply(op);
   return true;
 }
 
@@ -4032,10 +4166,22 @@ bool OSDMonitor::prepare_pg_ready_to_merge(MonOpRequestRef op)
 	     << " race with concurrent pg_num[_pending] update, will retry"
 	     << dendl;
     wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-    return true;
+    return false; /* nothing to propose, yet */
   }
 
-  if (m->ready) {
+  bool allow_merge = true;
+  if (m->ready && p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
+    if (!p.has_flag(pg_pool_t::FLAG_CRIMSON_ALLOW_PG_MERGE)) {
+      allow_merge = false;
+      mon.clog->warn() << "blocking crimson pg merge for " << m->pgid
+                       << " (pool '" << osdmap.get_pool_name(m->pgid.pool())
+                       << "') because pool flag 'crimson_allow_pg_merge' is not set";
+      dout(1) << __func__ << " blocking crimson pg merge for " << m->pgid
+              << " because pool flag crimson_allow_pg_merge is not set" << dendl;
+    }
+  }
+
+  if (m->ready && allow_merge) {
     p.dec_pg_num(m->pgid,
 		 pending_inc.epoch,
 		 m->source_version,
@@ -4045,6 +4191,16 @@ bool OSDMonitor::prepare_pg_ready_to_merge(MonOpRequestRef op)
     p.last_change = pending_inc.epoch;
   } else {
     // back off the merge attempt!
+    if (!m->ready && p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
+      mon.clog->warn() << "osd." << m->get_orig_source().num()
+                       << " reported pg " << m->pgid
+                       << " not ready to merge; backing off pg_num decrease"
+                       << " for pool '"
+                       << osdmap.get_pool_name(m->pgid.pool()) << "'";
+      dout(1) << __func__ << " osd." << m->get_orig_source().num()
+              << " pg " << m->pgid << " not ready to merge, backing off"
+              << dendl;
+    }
     p.set_pg_num_pending(p.get_pg_num());
   }
 
@@ -4074,6 +4230,79 @@ bool OSDMonitor::prepare_pg_ready_to_merge(MonOpRequestRef op)
   return true;
 }
 
+bool OSDMonitor::preprocess_pg_stop_merge(MonOpRequestRef op)
+{
+  op->mark_osdmon_event(__func__);
+  auto m = op->get_req<MOSDPGStopMerge>();
+  dout(10) << __func__ << " " << *m << dendl;
+  auto session = op->get_session();
+  if (!session) {
+    dout(10) << __func__ << ": no monitor session!" << dendl;
+    goto ignore;
+  }
+  if (!session->is_capable("osd", MON_CAP_X)) {
+    derr << __func__ << " received from entity "
+         << "with insufficient privileges " << session->caps << dendl;
+    goto ignore;
+  }
+  if (!osdmap.get_pg_pool(m->pool)) {
+    derr << __func__ << " pool " << m->pool << " dne" << dendl;
+    goto ignore;
+  }
+  return false;
+
+ ignore:
+  mon.no_reply(op);
+  return true;
+}
+
+bool OSDMonitor::prepare_pg_stop_merge(MonOpRequestRef op)
+{
+  op->mark_osdmon_event(__func__);
+  auto m = op->get_req<MOSDPGStopMerge>();
+  dout(10) << __func__ << " " << *m << dendl;
+
+  pg_pool_t p;
+  if (pending_inc.new_pools.count(m->pool))
+    p = pending_inc.new_pools[m->pool];
+  else
+    p = *osdmap.get_pg_pool(m->pool);
+
+  if (!p.is_crimson()) {
+    dout(10) << __func__ << " pool " << m->pool << " is not crimson, ignoring"
+	     << dendl;
+    wait_for_finished_proposal(op, new C_ReplyMap(this, op, m->version));
+    return false;
+  }
+
+  const char *reason_str = "unknown";
+  if (m->reason == MOSDPGStopMerge::REASON_CROSS_SHARD) {
+    reason_str = "cross-shard PG merge not supported on Seastore";
+  }
+
+  mon.clog->warn() << "osd." << m->get_orig_source().num()
+                   << " stopped PG merge for pool '"
+                   << osdmap.get_pool_name(m->pool)
+                   << "' (" << reason_str << ", source pg " << m->pgid
+                   << "); no further pg_num decrease will be attempted";
+
+  // Cancel any in-flight shrink; keep current pg_num as-is.
+  p.set_pg_num_pending(p.get_pg_num());
+  if (p.get_pg_num_target() < p.get_pg_num()) {
+    p.set_pg_num_target(p.get_pg_num());
+  }
+  if (p.get_pgp_num_target() < p.get_pgp_num()) {
+    p.set_pgp_num_target(p.get_pgp_num());
+  }
+  p.unset_flag(pg_pool_t::FLAG_CRIMSON_ALLOW_PG_MERGE);
+  p.last_pg_merge_meta = pg_merge_meta_t{};
+  p.last_change = pending_inc.epoch;
+  p.last_force_op_resend_prenautilus = pending_inc.epoch;
+
+  pending_inc.new_pools[m->pool] = p;
+  wait_for_finished_proposal(op, new C_ReplyMap(this, op, m->version));
+  return true;
+}
 
 // -------------
 // pg_temp changes
@@ -4152,9 +4381,11 @@ bool OSDMonitor::preprocess_pgtemp(MonOpRequestRef op)
     // change?
     //  NOTE: we assume that this will clear pg_primary, so consider
     //        an existing pg_primary field to imply a change
+    std::vector<int> acting_set;
+    osdmap.pg_to_acting_osds(p->first, acting_set);
     if (p->second.size() &&
 	(osdmap.pg_temp->count(p->first) == 0 ||
-	 osdmap.pg_temp->get(p->first) != p->second ||
+	 acting_set != p->second ||
 	 osdmap.primary_temp->count(p->first)))
       return false;
   }
@@ -4203,8 +4434,26 @@ bool OSDMonitor::prepare_pgtemp(MonOpRequestRef op)
                << ": pool has been removed" << dendl;
       continue;
     }
+    // Pools with allow_ec_optimizations set store pg_temp in a different
+    // order to change the primary selection algorithm without breaking
+    // old clients. If necessary re-order the new pg_temp now
+    pg_pool_t pg_pool;
+    if (pending_inc.new_pools.count(pool))
+      pg_pool = pending_inc.new_pools[pool];
+    else
+      pg_pool = *osdmap.get_pg_pool(pool);
+
+    // asked for before num_zones changed the size of an erasure coded pool
+    if (pg_pool.is_erasure() && !p->second.empty() &&
+        p->second.size() != pg_pool.size) {
+      dout(10) << __func__ << " ignore " << p->first << " -> " << p->second
+               << ": pool size is now " << pg_pool.size << dendl;
+      continue;
+    }
+
+    std::vector<int> pg_temp = osdmap.pgtemp_primaryfirst(pg_pool, p->second);
     pending_inc.new_pg_temp[p->first] =
-      mempool::osdmap::vector<int>(p->second.begin(), p->second.end());
+      mempool::osdmap::vector<int>(pg_temp.begin(), pg_temp.end());
 
     // unconditionally clear pg_primary (until this message can encode
     // a change for that, too.. at which point we need to also fix
@@ -4221,8 +4470,214 @@ bool OSDMonitor::prepare_pgtemp(MonOpRequestRef op)
   return true;
 }
 
+// -------------
+// pg_migrated_pool
+
+bool OSDMonitor::preprocess_pg_migrated_pool(MonOpRequestRef op)
+{
+  op->mark_osdmon_event(__func__);
+  auto m = op->get_req<MOSDPGMigratedPool>();
+  dout(10) << __func__ << " " << *m << dendl;
+  pg_pool_t pi;
+  auto session = op->get_session();
+  if (!session) {
+    dout(10) << __func__ << ": no monitor session!" << dendl;
+    goto ignore;
+  }
+  if (!session->is_capable("osd", MON_CAP_X)) {
+    derr << __func__ << " received from entity "
+         << "with insufficient privileges " << session->caps << dendl;
+    goto ignore;
+  }
+
+  if (!osdmap.have_pg_pool(m->pgid.pool())) {
+    // Pool deleted
+    dout(20) << __func__ << " pool for " << m->pgid << " dne" << dendl;
+    goto ignore;
+  }
+  pi = *osdmap.get_pg_pool(m->pgid.pool());
+
+  if (pi.get_pg_num() <= m->pgid.ps()) {
+    // Duplicated message
+    dout(20) << __func__ << " pg_num " << pi.get_pg_num() << " already < " << m->pgid << dendl;
+    goto ignore;
+  }
+  if (!pi.migrating_pgs.contains(m->pgid) ||
+      (pi.migration_target != m->migration_target)) {
+    // Duplicated message
+    dout(20) << __func__ << " pg_num " << m->pgid << " is not migrating to " << m->migration_target << dendl;
+    goto ignore;
+  }
+  return false;
+
+ ignore:
+  mon.no_reply(op);
+  return true;
+}
+
+bool OSDMonitor::prepare_pg_migrated_pool(MonOpRequestRef op)
+{
+  op->mark_osdmon_event(__func__);
+  auto m  = op->get_req<MOSDPGMigratedPool>();
+  dout(10) << __func__ << " " << *m << dendl;
+  if (!have_pg_pool(m->pgid.pool())) {
+    dout(1) << __func__ << " source pool " << m->pgid.pool() << " deleted during migration" << dendl;
+    mon.no_reply(op);
+    return false;
+  }
+  pg_pool_t source_p = std::as_const(*this).get_pg_pool(m->pgid.pool());
+
+  if (!source_p.migrating_pgs.contains(m->pgid) ||
+      source_p.migration_target != m->migration_target) {
+    dout(10) << __func__ << " " << m->pgid << " already finished in this update" << dendl;
+    mon.no_reply(op);
+    return false;
+  }
+
+  pg_t pgid = m->pgid;
+  source_p.migrating_pgs.erase(pgid);
+
+  if (!have_pg_pool(source_p.migration_target.value())) {
+    dout(1) << __func__ << " target pool " << source_p.migration_target.value() << " deleted during migration" << dendl;
+    mon.no_reply(op);
+    return false;
+  }
+
+  dout(0) << "finished migration of PG " << pg_t(pgid.ps(), pgid.pool()) << dendl;
+  if (source_p.lowest_migrated_pg == 0 && source_p.migrating_pgs.empty()) {
+    dout(0) << "finished migration of pool " << pgid.pool() << dendl;
+    pg_pool_t& target_p = get_pg_pool(source_p.migration_target.value());
+    target_p.migration_src.reset();
+    // Migration completed: routing changed, so force clients to re-resolve on
+    // the new map instead of completing stale-map ops with -ENOENT.
+    source_p.set_last_force_op_resend(pending_inc.epoch);
+    target_p.set_last_force_op_resend(pending_inc.epoch);
+    target_p.last_change = pending_inc.epoch;
+  } else if (source_p.lowest_migrated_pg == 0) {
+    dout(0) << "No more PGs to schedule for pool " << pgid.pool() << dendl;
+  } else {
+    pg_pool_t& target_p = get_pg_pool(source_p.migration_target.value());
+    auto migration_ratio = g_conf().get_val<double>("mon_pool_migration_max_pg_ratio");
+    uint64_t migrating_pgs_target_total = calculate_migrating_pg_count(source_p.get_pg_num(), target_p.get_pg_num(), migration_ratio);
+    uint64_t num_pgs_to_add = migrating_pgs_target_total > source_p.migrating_pgs.size()
+        ? migrating_pgs_target_total - source_p.migrating_pgs.size()
+        : 0;
+    if (num_pgs_to_add > source_p.lowest_migrated_pg) {
+      num_pgs_to_add = source_p.lowest_migrated_pg;
+    }
+    for (unsigned i = 0; i < num_pgs_to_add; i++) {
+      pg_t source_pg(pg_t(source_p.lowest_migrated_pg - 1, pgid.pool()));
+      if (source_p.get_pg_num() > target_p.get_pg_num()) {
+        if (target_pg_migrating(source_p.migrating_pgs, source_pg, source_p.get_pg_num(), target_p.get_pg_num())) {
+          break;
+        }
+      }
+      dout(0) << "starting migration of PG " << source_pg << dendl;
+      source_p.migrating_pgs.emplace(source_pg);
+      source_p.lowest_migrated_pg -= 1;
+    }
+    // A PG advanced source -> target, so routing changed: force clients to
+    // re-resolve on the new map instead of completing stale-map ops with -ENOENT.
+    source_p.set_last_force_op_resend(pending_inc.epoch);
+    target_p.set_last_force_op_resend(pending_inc.epoch);
+  }
+
+  source_p.last_change = pending_inc.epoch;
+
+  pending_inc.new_pools[m->pgid.pool()] = source_p;
+
+  // the OSD expects no reply, but a peon that forwarded this keeps the routed
+  // request, and reports it as a slow op, until told there will be none
+  mon.no_reply(op);
+  return true;
+}
+
+bool OSDMonitor::target_pg_migrating(const std::set<pg_t> &migrating_pgs,
+                                     const pg_t &source_pg,
+                                     int source_pgnum,
+                                     int target_pgnum)
+{
+  bool target_pg_migrating = false;
+  if (!migrating_pgs.empty()) {
+    auto min = migrating_pgs.begin()->m_seed;
+    auto max = migrating_pgs.rbegin()->m_seed;
+    pg_t target_pg(source_pg);
+
+    // Get the target PG for the source PG we are concerned with
+    source_pg.is_merge_source(source_pgnum, target_pgnum, &target_pg);
+    std::set<pg_t> children;
+
+    // Find all other source PGs that would migrate to the same target PG
+    target_pg.is_split(target_pgnum, source_pgnum, &children);
+    children.insert(target_pg); // is_split doesn't include the parent
+
+    // Is another source PG already migrating to the target PG?
+    for (const auto& child : children) {
+      if (child == source_pg) continue;
+      if ((child.m_seed >= min) && (child.m_seed <= max)) {
+        if (migrating_pgs.count(child)) {
+          target_pg_migrating = true;
+          break;
+        }
+      }
+    }
+  }
+  return target_pg_migrating;
+}
+
+uint64_t OSDMonitor::calculate_migrating_pg_count(int source_pgnum,
+                                                  int target_pgnum,
+                                                  double migration_ratio)
+{
+  int pgnum = std::min(source_pgnum, target_pgnum);
+  uint64_t migrating_pgs = static_cast<uint64_t>(std::ceil(pgnum * migration_ratio));
+  // Always migrate at least one PG, otherwise the migration would never progress
+  return std::clamp<uint64_t>(migrating_pgs, 1, pgnum);
+}
 
 // ---
+
+void OSDMonitor::insert_new_removed_snap(int64_t pool, snapid_t s)
+{
+  if (!have_pg_pool(pool)) {
+    dout(10) << __func__ << " pool " << pool << " does not exist or being deleted"
+    << dendl;
+    return;
+  }
+
+  const pg_pool_t& pi = std::as_const(*this).get_pg_pool(pool);
+
+  if (pi.migration_target.has_value()) {
+    int64_t target_pool = pi.migration_target.value();
+
+    if (!have_pg_pool(target_pool)) {
+      dout(10) << __func__ << " target pool " << target_pool << " deleted during migration" << dendl;
+      return;
+    }
+
+    // Pool is migrating or has finished migrating, need to
+    // trim the snap on the target pool
+    if (pending_inc.in_new_removed_snaps(target_pool, s)) {
+      dout(10) << __func__ << " snap " << s << " already pending removal in target pool "
+               << target_pool << dendl;
+      return;
+    }
+    pending_inc.new_removed_snaps[target_pool].insert(s);
+
+    const pg_pool_t& target_pi = std::as_const(*this).get_pg_pool(target_pool);
+    if (target_pi.migration_src.has_value()) {
+      int64_t source_pool = target_pi.migration_src.value();
+      if (have_pg_pool(source_pool)) {
+        // Midway through a migration, also need to trim the
+        // snap on the source pool
+        pending_inc.new_removed_snaps[source_pool].insert(s);
+      }
+    }
+  } else {
+    // Not migrating, just trim the snap for the pool
+    pending_inc.new_removed_snaps[pool].insert(s);
+  }
+}
 
 bool OSDMonitor::preprocess_remove_snaps(MonOpRequestRef op)
 {
@@ -4309,7 +4764,7 @@ bool OSDMonitor::prepare_remove_snaps(MonOpRequestRef op)
 	newpi->set_snap_epoch(pending_inc.epoch);
 	dout(10) << " added pool " << pool << " snap " << s
 		 << " to removed_snaps queue" << dendl;
-	pending_inc.new_removed_snaps[pool].insert(s);
+        insert_new_removed_snap(pool, s);
       }
     }
   }
@@ -4317,7 +4772,7 @@ bool OSDMonitor::prepare_remove_snaps(MonOpRequestRef op)
   if (HAVE_FEATURE(m->get_connection()->get_features(), SERVER_OCTOPUS)) {
     auto reply = make_message<MRemoveSnaps>();
     reply->snaps = m->snaps;
-    wait_for_finished_proposal(op, new C_ReplyOp(this, op, reply));
+    wait_for_commit(op, new C_ReplyOp(this, op, reply));
   }
 
   return true;
@@ -4413,13 +4868,13 @@ bool OSDMonitor::prepare_beacon(MonOpRequestRef op)
       send_latest(op, beacon->version+1);
     }
     dout(1) << " ignoring beacon from non-active osd." << from << dendl;
-    return false;
+    return false; /* nothing to propose */
   }
 
   last_osd_report[from].first = ceph_clock_now();
   last_osd_report[from].second = beacon->osd_beacon_report_interval;
+  ceph_assert(osdmap.is_up(from));
   osd_epochs[from] = beacon->version;
-
   for (const auto& pg : beacon->pgs) {
     if (auto* pool = osdmap.get_pg_pool(pg.pool()); pool != nullptr) {
       unsigned pg_num = pool->get_pg_num();
@@ -4436,7 +4891,7 @@ bool OSDMonitor::prepare_beacon(MonOpRequestRef op)
       beacon->last_purged_snaps_scrub;
     return true;
   } else {
-    return false;
+    return false; /* nothing to propose */
   }
 }
 
@@ -4459,7 +4914,7 @@ MOSDMap *OSDMonitor::build_latest_full(uint64_t features)
 {
   MOSDMap *r = new MOSDMap(mon.monmap->fsid, features);
   get_version_full(osdmap.get_epoch(), features, r->maps[osdmap.get_epoch()]);
-  r->oldest_map = get_first_committed();
+  r->cluster_osdmap_trim_lower_bound = get_first_committed();
   r->newest_map = osdmap.get_epoch();
   return r;
 }
@@ -4469,7 +4924,7 @@ MOSDMap *OSDMonitor::build_incremental(epoch_t from, epoch_t to, uint64_t featur
   dout(10) << "build_incremental [" << from << ".." << to << "] with features "
 	   << std::hex << features << std::dec << dendl;
   MOSDMap *m = new MOSDMap(mon.monmap->fsid, features);
-  m->oldest_map = get_first_committed();
+  m->cluster_osdmap_trim_lower_bound = get_first_committed();
   m->newest_map = osdmap.get_epoch();
 
   for (epoch_t e = to; e >= from && e > 0; e--) {
@@ -4498,10 +4953,78 @@ MOSDMap *OSDMonitor::build_incremental(epoch_t from, epoch_t to, uint64_t featur
   return m;
 }
 
+std::string OSDMonitor::why_osd_cannot_join(uint64_t features,
+                                            ceph_release_t release,
+                                            bool stretch_zones)
+{
+  if (uint64_t need = ceph_release_server_feature(release);
+      (features & need) != need) {
+    return std::string("is of a release before ")
+      .append(::to_string(release));
+  }
+  if (stretch_zones && !HAVE_FEATURE(features, OSD_STRETCH_ZONES)) {
+    return "lacks support for pools over zones";
+  }
+  return {};
+}
+
+std::string OSDMonitor::why_osd_cannot_join(uint64_t features,
+                                            bool pending) const
+{
+  ceph_release_t release = osdmap.require_osd_release;
+  bool stretch_zones = num_zones_supported();
+  if (pending) {
+    release = std::max(release, pending_inc.new_require_osd_release);
+    stretch_zones = stretch_zones || num_zones_commit_pending();
+  }
+  return why_osd_cannot_join(features, release, stretch_zones);
+}
+
+void OSDMonitor::mark_down_osds_that_cannot_join(ceph_release_t release,
+                                                 bool stretch_zones)
+{
+  for (int osd = 0; osd < osdmap.get_max_osd(); ++osd) {
+    if (!osdmap.is_up(osd)) {
+      continue;
+    }
+    if (auto s = pending_inc.new_state.find(osd);
+        s != pending_inc.new_state.end() && (s->second & CEPH_OSD_UP)) {
+      continue;
+    }
+    if (auto why = why_osd_cannot_join(osdmap.get_xinfo(osd).features,
+                                       release, stretch_zones);
+        !why.empty()) {
+      mon.clog->info() << "marking osd." << osd << " down because it " << why;
+      // XORed onto previous state.
+      pending_inc.new_state[osd] |= CEPH_OSD_UP;
+      pending_inc.new_last_up_change = pending_inc.modified;
+    }
+  }
+}
+
+bool OSDMonitor::withhold_maps_from_downlevel_osd(const MonSession *session,
+                                                  uint64_t features) const
+{
+  if (!session->name.is_osd()) {
+    return false;
+  }
+  auto why = why_osd_cannot_join(features);
+  if (why.empty()) {
+    return false;
+  }
+  dout(1) << "not sending osdmaps to " << session->name << ", which " << why
+          << dendl;
+  return true;
+}
+
 void OSDMonitor::send_full(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
   dout(5) << "send_full to " << op->get_req()->get_orig_source_inst() << dendl;
+  if (withhold_maps_from_downlevel_osd(op->get_session(),
+                                       op->get_session()->con_features)) {
+    return;
+  }
   mon.send_reply(op, build_latest_full(op->get_session()->con_features));
 }
 
@@ -4538,6 +5061,9 @@ void OSDMonitor::send_incremental(epoch_t first,
   // use quorum_con_features, if it's an anonymous connection.
   uint64_t features = session->con_features ? session->con_features :
     mon.get_quorum_con_features();
+  if (withhold_maps_from_downlevel_osd(session, features)) {
+    return;
+  }
 
   if (first <= session->osd_epoch) {
     dout(10) << __func__ << " " << session->name << " should already have epoch "
@@ -4547,7 +5073,7 @@ void OSDMonitor::send_incremental(epoch_t first,
 
   if (first < get_first_committed()) {
     MOSDMap *m = new MOSDMap(osdmap.get_fsid(), features);
-    m->oldest_map = get_first_committed();
+    m->cluster_osdmap_trim_lower_bound = get_first_committed();
     m->newest_map = osdmap.get_epoch();
 
     first = get_first_committed();
@@ -4588,6 +5114,17 @@ void OSDMonitor::send_incremental(epoch_t first,
       break;
   }
 }
+
+bool OSDMonitor::remove_pool_snap(std::string_view snapname,
+                                  pg_pool_t &pp, int64_t pool) {
+  snapid_t snapid = pp.snap_exists(snapname);
+  if (snapid) {
+    pp.remove_snap(snapid);
+    insert_new_removed_snap(pool, snapid);
+    return true;
+  }
+  return false;
+};
 
 int OSDMonitor::get_version(version_t ver, bufferlist& bl)
 {
@@ -4947,6 +5484,7 @@ unsigned OSDMonitor::scan_for_creating_pgs(
   const mempool::osdmap::map<int64_t,pg_pool_t>& pools,
   const mempool::osdmap::set<int64_t>& removed_pools,
   utime_t modified,
+  const CrushWrapper& crush,
   creating_pgs_t* creating_pgs) const
 {
   unsigned queued = 0;
@@ -4958,7 +5496,7 @@ unsigned OSDMonitor::scan_for_creating_pgs(
     }
     const pg_pool_t& pool = p.second;
     int ruleno = pool.get_crush_rule();
-    if (ruleno < 0 || !osdmap.crush->rule_exists(ruleno))
+    if (ruleno < 0 || !crush.rule_exists(ruleno))
       continue;
 
     const auto last_scan_epoch = creating_pgs->last_scan_epoch;
@@ -5231,9 +5769,7 @@ void OSDMonitor::tick()
   }
 
   // expire blocklisted items?
-  for (ceph::unordered_map<entity_addr_t,utime_t>::iterator p = osdmap.blocklist.begin();
-       p != osdmap.blocklist.end();
-       ++p) {
+  for (auto p = osdmap.blocklist.begin(); p != osdmap.blocklist.end(); ++p) {
     if (p->second < now) {
       dout(10) << "expiring blocklist item " << p->first << " expired " << p->second << " < now " << now << dendl;
       pending_inc.old_blocklist.push_back(p->first);
@@ -5350,7 +5886,7 @@ static void dump_cpu_list(Formatter *f, const char *name,
 void OSDMonitor::dump_info(Formatter *f)
 {
   f->open_object_section("osdmap");
-  osdmap.dump(f);
+  osdmap.dump(f, cct);
   f->close_section();
 
   f->open_array_section("osd_metadata");
@@ -5417,7 +5953,9 @@ namespace {
     CSUM_TYPE, CSUM_MAX_BLOCK, CSUM_MIN_BLOCK, FINGERPRINT_ALGORITHM,
     PG_AUTOSCALE_MODE, PG_NUM_MIN, TARGET_SIZE_BYTES, TARGET_SIZE_RATIO,
     PG_AUTOSCALE_BIAS, DEDUP_TIER, DEDUP_CHUNK_ALGORITHM, 
-    DEDUP_CDC_CHUNK_SIZE, POOL_EIO, BULK, PG_NUM_MAX };
+    DEDUP_CDC_CHUNK_SIZE, POOL_EIO, BULK, PG_NUM_MAX, READ_RATIO,
+    EC_OPTIMIZATIONS, EC_DATA_SHARD_COUNT, EC_CODING_SHARD_COUNT,
+    SUPPORTS_OMAP, NUM_ZONES, REPLICA };
 
   std::set<osd_pool_get_choices>
     subtract_second_from_first(const std::set<osd_pool_get_choices>& first,
@@ -5509,11 +6047,11 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
       stringstream ds;
       if (f) {
 	f->open_object_section("osdmap");
-	p->dump(f.get());
+	p->dump(f.get(), cct);
 	f->close_section();
 	f->flush(ds);
       } else {
-	p->print(ds);
+	p->print(cct, ds);
       }
       rdata.append(ds);
       if (!f)
@@ -5720,6 +6258,7 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
       f->dump_string("host", p->second);
     }
     for (auto& k : {
+	"devices",                   // set by get_device_metadata()
 	"pod_name", "pod_namespace", // set by rook
 	"container_name"             // set by cephadm, ceph-ansible
 	}) {
@@ -5995,22 +6534,24 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
     }
     rdata.append(ds);
   } else if (prefix == "osd blocklist ls" ||
-	     prefix == "osd blacklist ls") {
-    if (f)
+             prefix == "osd blacklist ls") {
+    bool new_format = op->get_connection()->has_features(CEPH_FEATUREMASK_SERVER_UMBRELLA);
+    if (f) {
+      if (new_format) {
+        f->open_object_section("blocklist_info");
+      }
       f->open_array_section("blocklist");
-
-    for (ceph::unordered_map<entity_addr_t,utime_t>::iterator p = osdmap.blocklist.begin();
-	 p != osdmap.blocklist.end();
-	 ++p) {
+    }
+    for (auto & p : osdmap.blocklist) {
       if (f) {
 	f->open_object_section("entry");
-	f->dump_string("addr", p->first.get_legacy_str());
-	f->dump_stream("until") << p->second;
+	f->dump_string("addr", p.first.get_legacy_str());
+	f->dump_stream("until") << p.second;
 	f->close_section();
       } else {
 	stringstream ss;
 	string s;
-	ss << p->first << " " << p->second;
+	ss << p.first << " " << p.second;
 	getline(ss, s);
 	s += "\n";
 	rdata.append(s);
@@ -6018,64 +6559,122 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
     }
     if (f) {
       f->close_section();
-      f->flush(rdata);
+      if (!new_format) {
+        f->flush(rdata);
+      }
     }
     if (f)
       f->open_array_section("range_blocklist");
 
-    for (auto p = osdmap.range_blocklist.begin();
-	 p != osdmap.range_blocklist.end();
-	 ++p) {
+    for (auto & p : osdmap.range_blocklist) {
       if (f) {
-	f->open_object_section("entry");
-	f->dump_string("range", p->first.get_legacy_str());
-	f->dump_stream("until") << p->second;
-	f->close_section();
+        f->open_object_section("entry");
+        f->dump_string("range", p.first.get_legacy_str());
+        f->dump_stream("until") << p.second;
+        f->close_section();
       } else {
-	stringstream ss;
-	string s;
-	ss << p->first << " " << p->second;
-	getline(ss, s);
-	s += "\n";
-	rdata.append(s);
+        stringstream ss;
+        string s;
+        ss << p.first << " " << p.second;
+        getline(ss, s);
+        s += "\n";
+        rdata.append(s);
       }
     }
     if (f) {
       f->close_section();
-      f->flush(rdata);
+      if (new_format) {
+        f->close_section();
+        f->flush(ds);
+        rdata.append(ds);
+      } else {
+        f->flush(rdata);
+      }
     }
-    ss << "listed " << osdmap.blocklist.size() + osdmap.range_blocklist.size() << " entries";
-
+    if (!new_format || !f) {
+      ss << "listed " << osdmap.blocklist.size() + osdmap.range_blocklist.size() << " entries";
+    }
   } else if (prefix == "osd pool ls") {
     string detail;
     cmd_getval(cmdmap, "detail", detail);
+    bool show_rule_names = false;
+    cmd_getval(cmdmap, "show_rule_names", show_rule_names);
+    bool show_all = false;
+    cmd_getval(cmdmap, "show_all", show_all);
     if (!f && detail == "detail") {
       ostringstream ss;
-      osdmap.print_pools(ss);
+      osdmap.print_pools(cct, ss, show_rule_names, show_all);
       rdata.append(ss.str());
     } else {
       if (f)
-	f->open_array_section("pools");
-      for (map<int64_t,pg_pool_t>::const_iterator it = osdmap.get_pools().begin();
-	   it != osdmap.get_pools().end();
-	   ++it) {
-	if (f) {
-	  if (detail == "detail") {
-	    f->open_object_section("pool");
-	    f->dump_int("pool_id", it->first);
-	    f->dump_string("pool_name", osdmap.get_pool_name(it->first));
-	    it->second.dump(f.get());
-	    f->close_section();
-	  } else {
-	    f->dump_string("pool_name", osdmap.get_pool_name(it->first));
-	  }
-	} else {
-	  rdata.append(osdmap.get_pool_name(it->first) + "\n");
-	}
+        f->open_array_section("pools");
+      std::vector<int64_t> displayed_pools;
+      for (auto &[pid, pdata] : osdmap.get_pools()) {
+        // Without --show-all, suppress source/intermediate pools and only
+        // show the tip of each migration chain (the target pool).
+        // With --show-all, show every pool in the chain.
+        if (!show_all && pdata.is_migration_src()) {
+          continue;
+        }
+        if (f) {
+          if (detail == "detail") {
+            // Without --show-all, show the root pool's ID for the migration
+            // target so operators see the original pool ID that clients still
+            // reference.  With --show-all, every pool uses its own real ID.
+            int64_t display_pid = pid;
+            if (!show_all && osdmap.is_pool_migration_target(pid)) {
+              for (auto &[scan_pid, scan_pool] : osdmap.get_pools()) {
+                if (scan_pool.migration_target.has_value() &&
+                    *scan_pool.migration_target == pid &&
+                    scan_pid < display_pid) {
+                  display_pid = scan_pid;
+                }
+              }
+            }
+            f->open_object_section("pool");
+            f->dump_int("pool_id", display_pid);
+            f->dump_string("pool_name", osdmap.get_pool_name(pid));
+            pdata.dump(f.get(), osdmap.crush.get(), show_rule_names);
+            osdmap.dump_read_balance_score(cct, pid, pdata, f.get());
+            f->close_section();
+          } else {
+            f->dump_string("pool_name", osdmap.get_pool_name(pid));
+          }
+        } else if (show_all) {
+          if (std::find(displayed_pools.begin(), displayed_pools.end(), pid) !=
+              displayed_pools.end()) {
+            continue; // already shown as part of a migration chain
+          }
+          auto check_id = pdata.migration_target.value_or(pid);
+          // all the pools in the migration chain that ends at check_id
+          std::vector<int64_t> cascade;
+          for (auto &[pool_id, pool_data] : osdmap.get_pools()) {
+            if (pool_data.migration_target == check_id) {
+              cascade.push_back(pool_id);
+            }
+          }
+          if (cascade.empty()) {
+            // not part of a migration chain, so it is only shown once
+            rdata.append(osdmap.get_pool_name(pid) + "\n");
+          } else {
+            // the root unindented, then the rest of the chain indented,
+            // ending with the current target pool
+            rdata.append(osdmap.get_pool_name(cascade.front()) + "\n");
+            displayed_pools.push_back(cascade.front());
+            for (size_t i = 1; i < cascade.size(); i++) {
+              rdata.append("    " + osdmap.get_pool_name(cascade[i]) + "\n");
+              displayed_pools.push_back(cascade[i]);
+            }
+            rdata.append("    " + osdmap.get_pool_name(check_id) + "\n");
+            displayed_pools.push_back(check_id);
+          }
+        } else {
+          rdata.append(osdmap.get_pool_name(pid) + "\n");
+        }
       }
       if (f) {
-	f->close_section();
-	f->flush(rdata);
+        f->close_section();
+        f->flush(rdata);
       }
     }
 
@@ -6102,6 +6701,62 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
     }
     r = 0;
 
+  } else if (prefix == "osd pool stretch show") {
+    string poolstr;
+    cmd_getval(cmdmap, "pool", poolstr);
+    int64_t pool = osdmap.lookup_pg_pool_name(poolstr);
+    if (pool < 0) {
+      ss << "unrecognized pool '" << poolstr << "'";
+      r = -ENOENT;
+      goto reply;
+    }
+    const pg_pool_t *p = osdmap.get_pg_pool(pool);
+
+    if (!p->is_stretch_pool()) {
+      ss << poolstr << " " << " is not a stretch pool.";
+      r = -ENOENT;
+      goto reply;
+    } else {
+      if (f) {
+        f->open_object_section("pool");
+        f->dump_string("pool", poolstr);
+        f->dump_int("pool_id", pool);
+        f->dump_bool("is_stretch_pool", p->is_stretch_pool());
+        f->dump_int("peering_crush_bucket_count", p->peering_crush_bucket_count);
+        f->dump_int("peering_crush_bucket_target", p->peering_crush_bucket_target);
+        f->dump_string("peering_crush_bucket_barrier", stringify(osdmap.crush->get_type_name(p->peering_crush_bucket_barrier)));
+        if (osdmap.crush->rule_exists(p->get_crush_rule())) {
+          f->dump_string("crush_rule", osdmap.crush->get_rule_name(p->get_crush_rule()));
+        } else {
+          f->dump_string("crush_rule", stringify(p->get_crush_rule()));
+          // warn if the rule does not exist
+          mon.clog->warn() << __func__ << " pool " << poolstr << " crush rule " << stringify(p->get_crush_rule()) << " does not exist";
+        }
+        f->dump_int("size", p->get_size());
+        f->dump_int("min_size", p->get_min_size());
+        f->close_section();
+        f->flush(rdata);
+      } else {
+        stringstream ss;
+        ss << "pool: " << poolstr << "\n";
+        ss << "pool_id: " << pool << "\n";
+        ss << "is_stretch_pool: " << p->is_stretch_pool() << "\n";
+        ss << "peering_crush_bucket_count: " << p->peering_crush_bucket_count << "\n";
+        ss << "peering_crush_bucket_target: " << p->peering_crush_bucket_target << "\n";
+        ss << "peering_crush_bucket_barrier: " << osdmap.crush->get_type_name(p->peering_crush_bucket_barrier) << "\n";
+        if (osdmap.crush->rule_exists(p->get_crush_rule())) {
+          ss << "crush_rule: " << osdmap.crush->get_rule_name(p->get_crush_rule()) << "\n";
+        } else {
+          ss << "crush_rule: " << p->get_crush_rule() << "\n";
+          // warn if the rule does not exist
+          mon.clog->warn() << __func__ << " pool " << poolstr << " crush rule " << stringify(p->get_crush_rule()) << " does not exist";
+        }
+        ss << "size: " << p->get_size() << "\n";
+        ss << "min_size: " << p->get_min_size() << "\n";
+        rdata.append(ss.str());
+      }
+    }
+    r = 0;
   } else if (prefix == "osd pool get") {
     string poolstr;
     cmd_getval(cmdmap, "pool", poolstr);
@@ -6168,7 +6823,14 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
       {"dedup_tier", DEDUP_TIER},
       {"dedup_chunk_algorithm", DEDUP_CHUNK_ALGORITHM},
       {"dedup_cdc_chunk_size", DEDUP_CDC_CHUNK_SIZE},
-      {"bulk", BULK}
+      {"bulk", BULK},
+      {"read_ratio", READ_RATIO},
+      {"allow_ec_optimizations", EC_OPTIMIZATIONS},
+      {"ec_data_shard_count", EC_DATA_SHARD_COUNT},
+      {"ec_coding_shard_count", EC_CODING_SHARD_COUNT},
+      {"supports_omap", SUPPORTS_OMAP},
+      {"num_zones", NUM_ZONES},
+      {"replica", REPLICA},
     };
 
     typedef std::set<osd_pool_get_choices> choices_set_t;
@@ -6183,7 +6845,11 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
       HIT_SET_GRADE_DECAY_RATE, HIT_SET_SEARCH_LAST_N
     };
     const choices_set_t ONLY_ERASURE_CHOICES = {
-      EC_OVERWRITES, ERASURE_CODE_PROFILE
+      EC_OVERWRITES, ERASURE_CODE_PROFILE, EC_OPTIMIZATIONS,
+      EC_DATA_SHARD_COUNT, EC_CODING_SHARD_COUNT
+    };
+    const choices_set_t ONLY_REPLICA_CHOICES = {
+      READ_RATIO
     };
 
     choices_set_t selected_choices;
@@ -6201,6 +6867,10 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
       if(!p->is_erasure()) {
 	selected_choices = subtract_second_from_first(selected_choices,
 						      ONLY_ERASURE_CHOICES);
+      }
+      if(!p->is_replicated()) {
+        selected_choices = subtract_second_from_first(selected_choices,
+						      ONLY_REPLICA_CHOICES);
       }
     } else /* var != "all" */  {
       choices_map_t::const_iterator found = ALL_CHOICES.find(var);
@@ -6226,6 +6896,15 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
 	  != ONLY_ERASURE_CHOICES.end()) {
 	ss << "pool '" << poolstr
 	   << "' is not a erasure pool: variable not applicable";
+	r = -EACCES;
+	goto reply;
+      }
+
+      if (!p->is_replicated() &&
+	  ONLY_REPLICA_CHOICES.find(selected)
+	  != ONLY_REPLICA_CHOICES.end()) {
+	ss << "pool '" << poolstr
+	   << "' is not a replicated pool: variable not applicable";
 	r = -EACCES;
 	goto reply;
       }
@@ -6398,16 +7077,40 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
 	  case DEDUP_TIER:
 	  case DEDUP_CHUNK_ALGORITHM:
 	  case DEDUP_CDC_CHUNK_SIZE:
-            pool_opts_t::key_t key = pool_opts_t::get_opt_desc(i->first).key;
-            if (p->opts.is_set(key)) {
-              if(*it == CSUM_TYPE) {
-                int64_t val;
-                p->opts.get(pool_opts_t::CSUM_TYPE, &val);
-                f->dump_string(i->first.c_str(), Checksummer::get_csum_type_string(val));
-              } else {
-                p->opts.dump(i->first, f.get());
-              }
+          case READ_RATIO:
+	    {
+	      pool_opts_t::key_t key = pool_opts_t::get_opt_desc(i->first).key;
+	      if (p->opts.is_set(key)) {
+		if(*it == CSUM_TYPE) {
+		  int64_t val;
+		  p->opts.get(pool_opts_t::CSUM_TYPE, &val);
+		  f->dump_string(i->first.c_str(), Checksummer::get_csum_type_string(val));
+		} else {
+		  p->opts.dump(i->first, f.get());
+		}
+	      }
 	    }
+            break;
+	  case EC_OPTIMIZATIONS:
+	    f->dump_bool("allow_ec_optimizations",
+			 p->has_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS));
+            break;
+          case EC_DATA_SHARD_COUNT:
+            f->dump_unsigned("ec_data_shard_count",
+                             p->ec_data_shard_count.value_or(0));
+          break;
+          case EC_CODING_SHARD_COUNT:
+            f->dump_unsigned("ec_coding_shard_count",
+                             p->ec_coding_shard_count.value_or(0));
+	  break;
+          case SUPPORTS_OMAP:
+            f->dump_bool("supports_omap", p->supports_omap());
+            break;
+          case NUM_ZONES:
+            f->dump_int("num_zones", p->get_num_zones());
+            break;
+          case REPLICA:
+            f->dump_int("replica", p->get_replica());
             break;
 	}
       }
@@ -6561,6 +7264,7 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
 	  case DEDUP_TIER:
 	  case DEDUP_CHUNK_ALGORITHM:
 	  case DEDUP_CDC_CHUNK_SIZE:
+          case READ_RATIO:
 	    for (i = ALL_CHOICES.begin(); i != ALL_CHOICES.end(); ++i) {
 	      if (i->second == *it)
 		break;
@@ -6579,6 +7283,31 @@ bool OSDMonitor::preprocess_command(MonOpRequestRef op)
 	      }
 	    }
 	    break;
+	  case EC_OPTIMIZATIONS:
+	    ss << "allow_ec_optimizations: " <<
+	      (p->has_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS) ? "true" : "false") <<
+	      "\n";
+	    break;
+          case EC_DATA_SHARD_COUNT:
+            ss << "ec_data_shard_count: "
+               << static_cast<unsigned int>(p->ec_data_shard_count.value_or(0))
+               << "\n";
+            break;
+          case EC_CODING_SHARD_COUNT:
+            ss << "ec_coding_shard_count: "
+               << static_cast<unsigned int>(p->ec_coding_shard_count.value_or(0))
+               << "\n";
+            break;
+          case SUPPORTS_OMAP:
+            ss << "supports_omap: " <<
+              (p->supports_omap() ? "true" : "false") << "\n";
+            break;
+          case NUM_ZONES:
+            ss << "num_zones: " << p->get_num_zones() << "\n";
+            break;
+          case REPLICA:
+            ss << "replica: " << p->get_replica() << "\n";
+            break;
 	}
 	rdata.append(ss.str());
 	ss.str("");
@@ -7060,6 +7789,48 @@ void OSDMonitor::clear_pool_flags(int64_t pool_id, uint64_t flags)
   pool->unset_flag(flags);
 }
 
+bool OSDMonitor::have_pg_pool(int64_t pool)
+{
+  if (pending_inc.old_pools.count(pool)) {
+    return false;
+  }
+  if (pending_inc.new_pools.count(pool)) {
+    return true;
+  }
+  return osdmap.have_pg_pool(pool);
+}
+
+const pg_pool_t& OSDMonitor::get_pg_pool(int64_t pool) const
+{
+  auto it = pending_inc.new_pools.find(pool);
+  if (it != pending_inc.new_pools.end()) {
+    return it->second;
+  }
+
+  const pg_pool_t *p = osdmap.get_pg_pool(pool);
+  ceph_assert(p != nullptr);
+  return *p;
+}
+
+pg_pool_t& OSDMonitor::get_pg_pool(int64_t pool)
+{
+  auto it = pending_inc.new_pools.find(pool);
+  if (it != pending_inc.new_pools.end()) {
+    pending_inc.old_pools.erase(pool);
+    return it->second;
+  }
+
+  const pg_pool_t* existing = osdmap.get_pg_pool(pool);
+  if (existing) {
+    pending_inc.new_pools[pool] = *existing;
+  } else {
+    pending_inc.new_pools[pool] = pg_pool_t();
+  }
+
+  pending_inc.old_pools.erase(pool);
+  return pending_inc.new_pools[pool];
+}
+
 string OSDMonitor::make_purged_snap_epoch_key(epoch_t epoch)
 {
   char k[80];
@@ -7346,12 +8117,50 @@ int OSDMonitor::prepare_new_pool(MonOpRequestRef op)
   stringstream ss;
   string rule_name;
   bool bulk = false;
+  bool force_create = false;
   int ret = 0;
-  ret = prepare_new_pool(m->name, m->crush_rule, rule_name,
-			 0, 0, 0, 0, 0, 0, 0.0,
-			 erasure_code_profile,
-			 pg_pool_t::TYPE_REPLICATED, 0, FAST_READ_OFF, {}, bulk,
-			 &ss);
+  // librados creates a replicated pool from the defaults, as
+  // ceph osd pool create <pool> does
+  PoolCreateParams params = load_pool_defaults(g_conf());
+  params.pool_type = pg_pool_t::TYPE_REPLICATED;
+  if (!num_zones_supported()) {
+    params.num_zones = 1;
+  }
+  {
+    CrushWrapper crush = _get_pending_crush();
+    ret = check_pool_params(params, pool_create_cluster(crush), &ss);
+    if (ret < 0) {
+      dout(10) << __func__ << " " << ss.str() << dendl;
+      return ret;
+    }
+  }
+  const int64_t num_zones = params.num_zones;
+  int crush_rule = m->crush_rule;
+  string zone_failure_domain;
+  if (num_zones > 1) {
+    zone_failure_domain = effective_zone_failure_domain(params);
+    // the default rule, when it suits the pool, instead of a generated one
+    CrushWrapper crush = _get_pending_crush();
+    if (crush_rule < 0 &&
+        crush_rule_suits_pool(crush, params.default_rule,
+                              pg_pool_t::TYPE_REPLICATED, num_zones,
+                              zone_failure_domain, osdmap.pools,
+                              params.replica)) {
+      crush_rule = params.default_rule;
+    }
+  }
+  ret = prepare_new_pool(m->name, crush_rule, rule_name,
+                         0, 0, 0, 0, 0, 0, 0.0, 0,
+                         erasure_code_profile, params.root, num_zones,
+                         num_zones > 1 ? params.replica : 0, params.replica,
+                         zone_failure_domain, params.osd_failure_domain,
+                         params.device_class, params.crush_params_given(),
+                         pg_pool_t::TYPE_REPLICATED, 0, FAST_READ_OFF, {}, bulk,
+                         cct->_conf.get_val<bool>("osd_pool_default_crimson"),
+                         force_create,
+                         std::nullopt, // no migration source
+                         false, // enable_ec_optimizations
+                         &ss, rule_from_defaults(params));
 
   if (ret < 0) {
     dout(10) << __func__ << " got " << ret << " " << ss.str() << dendl;
@@ -7460,14 +8269,136 @@ int OSDMonitor::normalize_profile(const string& profilename,
   return 0;
 }
 
+int OSDMonitor::crush_rule_create_replica(const string &name,
+                                          const string &root,
+                                          int64_t num_zones,
+                                          int num_replica_per_zone,
+                                          const string &zone_failure_domain,
+                                          const string &osd_failure_domain,
+                                          const string &device_class,
+                                          bool force,
+                                          int *rule,
+                                          ostream *ss)
+{
+  if (osdmap.crush->rule_exists(name)) {
+    // The name is uniquely associated to a ruleid and the rule it contains
+      // From the user point of view, the rule is more meaningfull.
+      *rule = osdmap.crush->get_rule_id(name);
+      if (crush_rule_removal_pending(name, *rule)) {
+        return -EAGAIN;
+      }
+      return -EEXIST;
+  }
+  CrushWrapper newcrush = _get_pending_crush();
+
+  if (newcrush.rule_exists(name)) {
+    // The name is uniquely associated to a ruleid and the rule it contains
+    // From the user point of view, the rule is more meaningfull.
+    *rule = newcrush.get_rule_id(name);
+    return -EALREADY;
+  } else {
+    int ruleno = add_replica_rule(newcrush, name, root, num_zones,
+                                  num_replica_per_zone, zone_failure_domain,
+                                  osd_failure_domain, device_class, force, ss);
+    if (ruleno < 0) {
+        return ruleno;
+    }
+
+    *rule = ruleno;
+    pending_inc.crush.clear();
+    newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
+    note_created_crush_rule(name);
+    return 0;
+  }
+}
+
+// Adds a replicated rule to crush; returns its id
+int OSDMonitor::add_replica_rule(CrushWrapper &crush,
+                                 const string &name,
+                                 const string &root,
+                                 int64_t num_zones,
+                                 int num_replica_per_zone,
+                                 const string &zone_failure_domain,
+                                 const string &osd_failure_domain,
+                                 const string &device_class,
+                                 bool force,
+                                 ostream *ss)
+{
+  const PoolCreateParams d = load_pool_defaults(g_conf());
+  string effective_root = !root.empty() ? root : d.root;
+  string effective_zone_failure_domain = !zone_failure_domain.empty() ? zone_failure_domain : d.zone_failure_domain;
+  string effective_osd_failure_domain = !osd_failure_domain.empty() ? osd_failure_domain : d.osd_failure_domain;
+  if (num_zones > 1) {
+    // default crush params
+    dout(20) << __func__ << " creating simple_stretch_rule " << name
+           << " root " << effective_root
+           << " zone_failure_domain " << effective_zone_failure_domain
+           << " osd_failure_domain " << effective_osd_failure_domain
+           << " num_zones " << num_zones
+           << " num_replica_per_zone " << num_replica_per_zone
+           << " device_class " << device_class
+           << dendl;
+    return crush.add_simple_stretch_rule(
+    name, effective_root, effective_zone_failure_domain, effective_osd_failure_domain, num_zones, num_replica_per_zone, device_class,
+    "firstn", pg_pool_t::TYPE_REPLICATED, force, ss);
+  }
+  return crush.add_simple_rule(
+    name, effective_root, effective_osd_failure_domain, device_class,
+    "firstn", pg_pool_t::TYPE_REPLICATED, ss);
+}
+
+// Adds the rule of erasure code profile to crush; returns its id
+int OSDMonitor::add_erasure_rule(CrushWrapper &crush,
+                                 const string &name,
+                                 int64_t num_zones,
+                                 const string &root,
+                                 const string &zone_failure_domain,
+                                 const string &osd_failure_domain,
+                                 const std::optional<string> &device_class,
+                                 const string &profile,
+                                 ostream *ss)
+{
+  ErasureCodeInterfaceRef erasure_code;
+  int err = get_erasure_code(profile, &erasure_code, ss);
+  if (err) {
+    if (err == -EAGAIN) {
+      // Profile is pending, need to wait for it to be committed
+      dout(20) << __func__ << ": erasure code profile " << profile
+               << " is pending, retry" << dendl;
+      return err;
+    }
+    *ss << "failed to load plugin using profile " << profile << std::endl;
+    return err;
+  }
+
+  err = erasure_code->create_rule(name, num_zones, root,
+    zone_failure_domain, osd_failure_domain, device_class, crush, ss);
+  erasure_code.reset();
+  if (err < 0)
+    return err;
+
+  if (!validate_crush_against_features(&crush, *ss)) {
+    return -EINVAL;
+  }
+  return err;
+}
+
 int OSDMonitor::crush_rule_create_erasure(const string &name,
-					     const string &profile,
-					     int *rule,
-					     ostream *ss)
+                                          int64_t num_zones,
+                                          const std::string &root,
+                                          const std::string &zone_failure_domain,
+                                          const std::string &osd_failure_domain,
+                                          const std::optional<std::string> &device_class,
+                                          const string &profile,
+                                          int *rule,
+                                          ostream *ss)
 {
   int ruleid = osdmap.crush->get_rule_id(name);
   if (ruleid != -ENOENT) {
     *rule = ruleid;
+    if (crush_rule_removal_pending(name, ruleid)) {
+      return -EAGAIN;
+    }
     return -EEXIST;
   }
 
@@ -7478,20 +8409,16 @@ int OSDMonitor::crush_rule_create_erasure(const string &name,
     *rule = ruleid;
     return -EALREADY;
   } else {
-    ErasureCodeInterfaceRef erasure_code;
-    int err = get_erasure_code(profile, &erasure_code, ss);
-    if (err) {
-      *ss << "failed to load plugin using profile " << profile << std::endl;
-      return err;
-    }
-
-    err = erasure_code->create_rule(name, newcrush, ss);
-    erasure_code.reset();
+    int err = add_erasure_rule(newcrush, name, num_zones, root,
+                               zone_failure_domain, osd_failure_domain,
+                               device_class, profile, ss);
     if (err < 0)
       return err;
+
     *rule = err;
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
+    note_created_crush_rule(name);
     return 0;
   }
 }
@@ -7563,8 +8490,57 @@ int OSDMonitor::check_cluster_features(uint64_t features,
   return 0;
 }
 
+string OSDMonitor::clients_lacking_features(uint64_t features) const
+{
+  // every mon's sessions, as the peons report them with their lease acks
+  FeatureMap m;
+  mon.get_combined_feature_map(&m);
+  ostringstream ss;
+  bool first = true;
+  for (int type : {
+        CEPH_ENTITY_TYPE_CLIENT,
+        CEPH_ENTITY_TYPE_MDS,
+        CEPH_ENTITY_TYPE_MGR }) {
+    auto p = m.m.find(type);
+    if (p == m.m.end()) {
+      continue;
+    }
+    for (auto& [have, count] : p->second) {
+      if ((have & features) != features) {
+        ss << (first ? "" : ", ") << count << " connected "
+           << ceph_entity_type_name(type) << "(s) with features 0x"
+           << std::hex << have << std::dec;
+        first = false;
+      }
+    }
+  }
+  if (first) {
+    return "";
+  }
+  // this mon's own, by name
+  const size_t max = 10;
+  size_t named = 0;
+  std::lock_guard l(mon.session_map_lock);
+  for (auto s : mon.session_map.sessions) {
+    if ((s->con_type != CEPH_ENTITY_TYPE_CLIENT &&
+         s->con_type != CEPH_ENTITY_TYPE_MDS &&
+         s->con_type != CEPH_ENTITY_TYPE_MGR) ||
+        !s->con_features ||
+        (s->con_features & features) == features) {
+      continue;
+    }
+    if (++named <= max) {
+      ss << (named == 1 ? ": " : ", ") << s->entity_name << " at " << s->addrs;
+    }
+  }
+  if (named > max) {
+    ss << " and " << (named - max) << " more";
+  }
+  return ss.str();
+}
+
 bool OSDMonitor::validate_crush_against_features(const CrushWrapper *newcrush,
-                                                 stringstream& ss)
+                                                 ostream &ss)
 {
   OSDMap::Incremental new_pending = pending_inc;
   encode(*newcrush, new_pending.crush, mon.get_quorum_con_features());
@@ -7617,6 +8593,29 @@ bool OSDMonitor::erasure_code_profile_in_use(
   return found;
 }
 
+bool OSDMonitor::should_remove_ec_profile(
+  const int64_t pool,
+  const string &profile,
+  ostream *ss)
+{
+  // Never remove the default profile
+  if (profile == "default") {
+    *ss << "not removing 'default' erasure code profile";
+    return false;
+  }
+
+  // Check if any other pool, as the pending changes leave it, uses it
+  if (const auto other = other_pool(pool, [&profile](const pg_pool_t& p) {
+    return p.is_erasure() && p.erasure_code_profile == profile;
+  })) {
+    *ss << "pool " << *other << " uses erasure code profile '" << profile << "'";
+    return false;
+  }
+
+  // Profile is not used by any other pool - safe to remove
+  return true;
+}
+
 int OSDMonitor::parse_erasure_code_profile(const vector<string> &erasure_code_profile,
 					   map<string,string> *erasure_code_profile_map,
 					   ostream *ss)
@@ -7659,48 +8658,49 @@ int OSDMonitor::parse_erasure_code_profile(const vector<string> &erasure_code_pr
 }
 
 int OSDMonitor::prepare_pool_size(const unsigned pool_type,
-				  const string &erasure_code_profile,
+                                  const string &erasure_code_profile,
                                   uint8_t repl_size,
-				  unsigned *size, unsigned *min_size,
-				  ostream *ss)
+                                  int &replica,
+                                  int64_t &num_zones,
+                                  unsigned *size,
+                                  unsigned *min_size,
+                                  ostream *ss)
 {
   int err = 0;
   bool set_min_size = false;
   switch (pool_type) {
   case pg_pool_t::TYPE_REPLICATED:
-    if (osdmap.stretch_mode_enabled) {
-      if (repl_size == 0)
-	repl_size = g_conf().get_val<uint64_t>("mon_stretch_pool_size");
-      if (repl_size != g_conf().get_val<uint64_t>("mon_stretch_pool_size")) {
-	*ss << "prepare_pool_size: we are in stretch mode but size "
-	   << repl_size << " does not match!";
-	return -EINVAL;
+    // Use replica parameter if specified (works for both single-zone and multi-zone)
+    if (replica > 0) {
+      *size = num_zones * replica;
+      if (!set_min_size)
+        *min_size = (num_zones > 1)
+            ? g_conf().get_osd_pool_default_min_size(replica)
+            : g_conf().get_osd_pool_default_min_size(*size);
+    } else { // Use size parameter (legacy)
+      if (repl_size == 0) {
+        repl_size = g_conf().get_val<uint64_t>("osd_pool_default_size");
       }
-      *min_size = g_conf().get_val<uint64_t>("mon_stretch_pool_min_size");
-      set_min_size = true;
+      *size = repl_size;
+      if (!set_min_size)
+        *min_size = g_conf().get_osd_pool_default_min_size(repl_size);
+      // Update replica to maintain invariant: size = num_zones * replica
+      replica = *size / num_zones;
     }
-    if (repl_size == 0) {
-      repl_size = g_conf().get_val<uint64_t>("osd_pool_default_size");
-    }
-    *size = repl_size;
-    if (!set_min_size)
-      *min_size = g_conf().get_osd_pool_default_min_size(repl_size);
     break;
   case pg_pool_t::TYPE_ERASURE:
     {
-      if (osdmap.stretch_mode_enabled) {
-	*ss << "prepare_pool_size: we are in stretch mode; cannot create EC pools!";
-	return -EINVAL;
-      }
       ErasureCodeInterfaceRef erasure_code;
       err = get_erasure_code(erasure_code_profile, &erasure_code, ss);
       if (err == 0) {
-	*size = erasure_code->get_chunk_count();
+        unsigned base_size = erasure_code->get_chunk_count();
+
+        *size = num_zones * base_size;
 	*min_size =
 	  erasure_code->get_data_chunk_count() +
 	  std::min<int>(1, erasure_code->get_coding_chunk_count() - 1);
-	assert(*min_size <= *size);
-	assert(*min_size >= erasure_code->get_data_chunk_count());
+	ceph_assert(*min_size <= *size);
+	ceph_assert(*min_size >= erasure_code->get_data_chunk_count());
       }
     }
     break;
@@ -7709,13 +8709,19 @@ int OSDMonitor::prepare_pool_size(const unsigned pool_type,
     err = -EINVAL;
     break;
   }
+  if (err == 0 && *size > MAX_POOL_SIZE) {
+    *ss << "a PG can have at most " << MAX_POOL_SIZE << " OSDs, but this "
+        << "pool's PGs need " << *size;
+    err = -EINVAL;
+  }
   return err;
 }
 
 int OSDMonitor::prepare_pool_stripe_width(const unsigned pool_type,
-					  const string &erasure_code_profile,
-					  uint32_t *stripe_width,
-					  ostream *ss)
+                                          const string &erasure_code_profile,
+                                          bool ec_optimized,
+                                          uint32_t *stripe_width,
+                                          ostream *ss)
 {
   int err = 0;
   switch (pool_type) {
@@ -7732,6 +8738,18 @@ int OSDMonitor::prepare_pool_stripe_width(const unsigned pool_type,
 	break;
       uint32_t data_chunks = erasure_code->get_data_chunk_count();
       uint32_t stripe_unit = g_conf().get_val<Option::size_t>("osd_pool_erasure_code_stripe_unit");
+
+      if (stripe_unit == 0) {
+        if (((erasure_code->get_supported_optimizations() &
+              ErasureCodeInterface::FLAG_EC_PLUGIN_OPTIMIZED_SUPPORTED) != 0) &&
+            (ec_optimized ||
+             cct->_conf.get_val<bool>("osd_pool_default_flag_ec_optimizations"))) {
+            stripe_unit = 16 * 1024;
+        } else {
+          stripe_unit = 4 * 1024;
+        }
+      } 
+    
       auto it = profile.find("stripe_unit");
       if (it != profile.end()) {
 	string err_str;
@@ -7788,24 +8806,99 @@ int OSDMonitor::get_replicated_stretch_crush_rule()
   return most_used_rule;
 }
 
+int OSDMonitor::handle_crush_rule_creation_result(int err, const string& rule_name)
+{
+  switch (err) {
+  case -EALREADY:
+    dout(20) << "prepare_pool_crush_rule: rule "
+             << rule_name << " try again" << dendl;
+    // fall through
+  case 0:
+    // need to wait for the crush rule to be proposed before proceeding
+    return -EAGAIN;
+  case -EEXIST:
+    return 0;
+  case -EAGAIN:
+    // Erasure code profile is pending, need to wait for it to be committed
+    dout(20) << "prepare_pool_crush_rule: erasure code profile for rule "
+             << rule_name << " is pending, try again" << dendl;
+    return -EAGAIN;
+  default:
+    return err;
+  }
+}
+
 int OSDMonitor::prepare_pool_crush_rule(const unsigned pool_type,
-					const string &erasure_code_profile,
-					const string &rule_name,
-					int *crush_rule,
-					ostream *ss)
+                                        const string &pool_name,
+                                        const string &erasure_code_profile,
+                                        const string &rule_name,
+                                        int64_t num_zones,
+                                        const string &root,
+                                        int num_replica_per_zone,
+                                        const string &zone_failure_domain,
+                                        const string &osd_failure_domain,
+                                        const std::optional<std::string> &device_class,
+                                        bool placement_given,
+                                        int *crush_rule,
+                                        ostream *ss)
 {
 
   if (*crush_rule < 0) {
+    dout(20) << __func__
+       << " pool_type " << pg_pool_t::get_type_name(pool_type)
+       << " pool " << pool_name
+       << " rule_name '" << rule_name << "'"
+       << " num_zones " << num_zones
+       << " root '" << root << "'"
+       << " num_replica_per_zone " << num_replica_per_zone
+       << " zone_failure_domain '" << zone_failure_domain << "'"
+       << " osd_failure_domain '" << osd_failure_domain << "'"
+       << " device_class '" << device_class.value_or("(inherit)") << "'"
+       << dendl;
     switch (pool_type) {
     case pg_pool_t::TYPE_REPLICATED:
       {
+	// A replicated rule carries the class itself (there is no profile to
+	// inherit from), so an unset class is simply no class.
+	const std::string rep_class = device_class.value_or("");
 	if (rule_name == "") {
-	  if (osdmap.stretch_mode_enabled) {
-	    *crush_rule = get_replicated_stretch_crush_rule();
-	  } else {
-	    // Use default rule
-	    *crush_rule = osdmap.crush->get_osd_pool_default_crush_replicated_rule(cct);
+          if (num_zones > 1) {
+            int err = crush_rule_create_replica(pool_name, root, num_zones, num_replica_per_zone, zone_failure_domain, osd_failure_domain, rep_class, false, crush_rule, ss);
+            return handle_crush_rule_creation_result(err, pool_name);
 	  }
+          // A single-zone pool gets the default rule if that places it as
+          // asked, or if nothing asks for a placement other than the stock
+          // one, as in earlier releases; else a generated rule of its own.
+          {
+            const PoolCreateParams dflt = load_pool_defaults(g_conf());
+            const string eff_root = !root.empty() ? root : dflt.root;
+            const string eff_osd_fd =
+              !osd_failure_domain.empty() ? osd_failure_domain
+                                          : dflt.osd_failure_domain;
+            const bool stock = eff_root == "default" && eff_osd_fd == "host" &&
+                               rep_class.empty();
+            const auto default_rule_places = [&] {
+              const int rule =
+                osdmap.crush->get_osd_pool_default_crush_replicated_rule(cct);
+              CrushWrapper::rule_placement_t p;
+              ostringstream why;
+              return rule >= 0 &&
+                osdmap.crush->get_rule_placement(rule, false, &p, &why) == 0 &&
+                p.num_zones == 1 &&
+                p.root == osdmap.crush->get_item_id(eff_root) &&
+                p.osd_type == osdmap.crush->get_type_id(eff_osd_fd) &&
+                p.device_class == rep_class;
+            };
+            if ((placement_given || !stock) && !default_rule_places()) {
+              int err = crush_rule_create_replica(
+                pool_name + "-single-zone", root, num_zones,
+                num_replica_per_zone, zone_failure_domain, osd_failure_domain,
+                rep_class, false, crush_rule, ss);
+              return handle_crush_rule_creation_result(err, pool_name);
+            }
+          }
+          // Use default rule
+          *crush_rule = osdmap.crush->get_osd_pool_default_crush_replicated_rule(cct);
 	  if (*crush_rule < 0) {
 	    // Errors may happen e.g. if no valid rule is available
 	    *ss << "No suitable CRUSH rule exists, check "
@@ -7819,23 +8912,15 @@ int OSDMonitor::prepare_pool_crush_rule(const unsigned pool_type,
       break;
     case pg_pool_t::TYPE_ERASURE:
       {
-	int err = crush_rule_create_erasure(rule_name,
-					       erasure_code_profile,
-					       crush_rule, ss);
-	switch (err) {
-	case -EALREADY:
-	  dout(20) << "prepare_pool_crush_rule: rule "
-		   << rule_name << " try again" << dendl;
-	  // fall through
-	case 0:
-	  // need to wait for the crush rule to be proposed before proceeding
-	  err = -EAGAIN;
-	  break;
-	case -EEXIST:
-	  err = 0;
-	  break;
- 	}
-	return err;
+        int err = crush_rule_create_erasure(rule_name,
+                                            num_zones,
+                                            root,
+                                            zone_failure_domain,
+                                            osd_failure_domain,
+                                            device_class,
+                                            erasure_code_profile,
+                                            crush_rule, ss);
+        return handle_crush_rule_creation_result(err, pool_name);
       }
       break;
     default:
@@ -7844,13 +8929,367 @@ int OSDMonitor::prepare_pool_crush_rule(const unsigned pool_type,
       return -EINVAL;
     }
   } else {
-    if (!osdmap.crush->rule_exists(*crush_rule)) {
+    // the rule may be pending, created with the pool
+    if (!_get_pending_crush().rule_exists(*crush_rule)) {
       *ss << "CRUSH rule " << *crush_rule << " not found";
       return -ENOENT;
     }
   }
 
   return 0;
+}
+
+// Adds to crush the rule, named name, that a migration's target gets: a copy
+// of rule copy_from unless it is -1, a copy of the default rule for a
+// replicated pool of one zone, else one built from params. Returns its id.
+int OSDMonitor::add_target_rule(CrushWrapper &crush,
+                                const string &name,
+                                int copy_from,
+                                const PoolCreateParams &params,
+                                const string &erasure_code_profile,
+                                const string &zone_failure_domain,
+                                const string &root,
+                                const string &osd_failure_domain,
+                                const string &device_class,
+                                ostream *ss)
+{
+  const bool is_erasure = params.pool_type == pg_pool_t::TYPE_ERASURE;
+  if (copy_from >= 0 || (!is_erasure && params.num_zones == 1)) {
+    // a copy of the source's rule, or of the default rule
+    const int from = copy_from >= 0 ? copy_from :
+      osdmap.crush->get_osd_pool_default_crush_replicated_rule(cct);
+    if (!crush.rule_exists(from)) {
+      *ss << "No suitable CRUSH rule exists, check "
+          << "'osd pool default crush *' config options";
+      return -ENOENT;
+    }
+    const int len = crush.get_rule_len(from);
+    const int id = crush.add_rule(-1, len, crush.get_rule_type(from));
+    if (id < 0) {
+      *ss << "cannot copy rule '" << crush.get_rule_name(from) << "'";
+      return id;
+    }
+    for (int step = 0; step < len; ++step) {
+      crush.set_rule_step(id, step, crush.get_rule_op(from, step),
+                          crush.get_rule_arg1(from, step),
+                          crush.get_rule_arg2(from, step));
+    }
+    crush.set_rule_name(id, name);
+    return id;
+  } else if (is_erasure) {
+    // as at create, no class inherits the profile's class
+    return add_erasure_rule(crush, name, params.num_zones, root,
+                            zone_failure_domain, osd_failure_domain,
+                            device_class.empty() ? std::nullopt :
+                              std::optional<string>(device_class),
+                            erasure_code_profile, ss);
+  } else {
+    return add_replica_rule(crush, name, root, params.num_zones,
+                            params.replica, zone_failure_domain,
+                            osd_failure_domain, device_class, false, ss);
+  }
+}
+
+// The erasure code profile of its own that a pool gets with params: the
+// default profile with k, m and the CRUSH parameters given, normalized.
+int OSDMonitor::pool_own_profile(const string &pool,
+                                 const PoolCreateParams &params,
+                                 const string &root,
+                                 const string &osd_failure_domain,
+                                 const string &device_class,
+                                 map<string,string> *profile,
+                                 ostream *ss)
+{
+  *profile = params.profile;
+  if (!root.empty())
+    (*profile)["crush-root"] = root;
+  if (params.is_given("zone_failure_domain"))
+    (*profile)["crush-zone-failure-domain"] = params.zone_failure_domain;
+  if (!osd_failure_domain.empty()) {
+    // ErasureCode::init() prefers the new key if present.
+    if (profile->contains("crush-osd-failure-domain"))
+      (*profile)["crush-osd-failure-domain"] = osd_failure_domain;
+    else
+      (*profile)["crush-failure-domain"] = osd_failure_domain;
+  }
+  if (params.is_given("class"))
+    (*profile)["crush-device-class"] = device_class;  // or --no-class
+  // check_pool_params() has checked the stripe unit
+  return normalize_profile(pool, *profile, true, ss);
+}
+
+static bool same_rule_steps(const CrushWrapper &crush, int a, int b)
+{
+  const int len = crush.get_rule_len(a);
+  if (crush.get_rule_type(a) != crush.get_rule_type(b) ||
+      crush.get_rule_len(b) != len) {
+    return false;
+  }
+  for (int step = 0; step < len; ++step) {
+    if (crush.get_rule_op(a, step) != crush.get_rule_op(b, step) ||
+        crush.get_rule_arg1(a, step) != crush.get_rule_arg1(b, step) ||
+        crush.get_rule_arg2(a, step) != crush.get_rule_arg2(b, step)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether pool p, named pool, has the layout that ceph osd pool migrate with
+// params gives its target: its type, zones, size, erasure code profile and
+// EC optimizations, and a rule with the same steps, with the value of each
+// other argument given. An argument it does not compare is a difference.
+bool OSDMonitor::pool_has_layout(const pg_pool_t &p,
+                                 const string &pool,
+                                 const PoolCreateParams &params,
+                                 const cmdmap_t &args,
+                                 bool enable_ec_optimizations,
+                                 const string &zone_failure_domain,
+                                 const string &root,
+                                 const string &osd_failure_domain,
+                                 const string &device_class,
+                                 int64_t repl_size,
+                                 int replica)
+{
+  static const std::set<string> compared = {
+    "prefix", "pool", "format", "yes_i_really_mean_it", "force_pg_limit",
+    "pool_type", "erasure_code_profile", "crush_rule", "size", "min_size",
+    "k", "m", "num_zones", "root", "zone_failure_domain", "osd_failure_domain",
+    "replica", "class", "no_class", "enable_ec_optimizations", "pg_num",
+    "pgp_num", "pg_autoscale_mode", "bulk", "crimson"};
+  if (std::ranges::any_of(args, [](const auto &arg) {
+        return !compared.contains(arg.first);
+      })) {
+    return false;
+  }
+  if (static_cast<int>(p.get_type()) != params.pool_type ||
+      p.get_num_zones() != params.num_zones ||
+      p.is_crimson() != params.crimson ||
+      (params.is_given("pg_num") && p.get_pg_num() != params.pg_num) ||
+      ((params.is_given("pg_num") || params.is_given("pgp_num")) &&
+       p.get_pgp_num() != params.pgp_num) ||
+      (params.is_given("min_size") && p.min_size != params.min_size) ||
+      (params.is_given("pg_autoscale_mode") &&
+       pg_pool_t::get_pg_autoscale_mode_name(p.pg_autoscale_mode) !=
+         params.pg_autoscale_mode) ||
+      (params.is_given("bulk") && p.is_bulk() != params.bulk)) {
+    return false;
+  }
+
+  stringstream ss;
+  string profile;
+  if (p.is_erasure()) {
+    if (params.is_given("erasure_code_profile")) {
+      if (p.erasure_code_profile != params.erasure_code_profile) {
+        return false;
+      }
+    } else {
+      map<string,string> own;
+      if (pool_own_profile(pool, params, root, osd_failure_domain,
+                           device_class, &own, &ss) ||
+          !osdmap.has_erasure_code_profile(p.erasure_code_profile) ||
+          osdmap.get_erasure_code_profile(p.erasure_code_profile) != own) {
+        return false;
+      }
+    }
+    profile = p.erasure_code_profile;
+    // as prepare_new_pool() gives them, an unsupported default aside
+    const bool optimized = params.crimson || params.num_zones > 1 ||
+      enable_ec_optimizations ||
+      cct->_conf.get_val<bool>("osd_pool_default_flag_ec_optimizations");
+    if (p.allows_ecoptimizations() != optimized) {
+      return false;
+    }
+  }
+
+  unsigned size, min_size;
+  int pool_replica = replica;
+  int64_t num_zones = params.num_zones;
+  if (prepare_pool_size(params.pool_type, profile, repl_size, pool_replica,
+                        num_zones, &size, &min_size, &ss) ||
+      p.size != size) {
+    return false;
+  }
+
+  CrushWrapper crush = _get_pending_crush();
+  if (params.num_zones > 1 &&
+      static_cast<int>(p.peering_crush_bucket_barrier) !=
+        crush.get_type_id(zone_failure_domain)) {
+    return false;
+  }
+  if (!crush.rule_exists(p.get_crush_rule())) {
+    return false;
+  }
+  if (params.is_given("crush_rule") && params.crush_rule != "none") {
+    return crush.get_rule_id(params.crush_rule) == p.get_crush_rule();
+  }
+  string name = pool + ".layout";
+  while (crush.rule_exists(name)) {
+    name += "_";
+  }
+  const int rule = add_target_rule(crush, name, -1, params, profile,
+                                   zone_failure_domain, root,
+                                   osd_failure_domain, device_class, &ss);
+  return rule >= 0 && same_rule_steps(crush, rule, p.get_crush_rule());
+}
+
+// A migration's target gets its own rule, named after it, unless the command
+// names one, and the source pool's own rule and erasure code profile take
+// suffix unless another pool uses them. erasure_code_profile is the target's
+// profile; its rule is a copy of the source's with copy_rule. Sets
+// *crush_rule to the target's rule, or -1 for a named one. Changes nothing if
+// it fails.
+int OSDMonitor::prepare_pool_migration_names(int64_t source,
+                                             const string &suffix,
+                                             const string &target,
+                                             const PoolCreateParams &params,
+                                             const string &erasure_code_profile,
+                                             const string &zone_failure_domain,
+                                             const string &root,
+                                             const string &osd_failure_domain,
+                                             const string &device_class,
+                                             bool copy_rule,
+                                             int *crush_rule,
+                                             ostream *ss)
+{
+  auto used_by_other_pool = [this, source](auto &&uses) {
+    for (const auto &[id, p] : osdmap.get_pools()) {
+      if (id != source && have_pg_pool(id) &&
+          uses(std::as_const(*this).get_pg_pool(id))) {
+        return true;
+      }
+    }
+    for (const auto &[id, p] : pending_inc.new_pools) {
+      if (id != source && !osdmap.have_pg_pool(id) && uses(p)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const pg_pool_t &src = std::as_const(*this).get_pg_pool(source);
+  CrushWrapper newcrush = _get_pending_crush();
+  const bool is_erasure = params.pool_type == pg_pool_t::TYPE_ERASURE;
+  const bool rule_named =
+    params.is_given("crush_rule") && params.crush_rule != "none";
+  const int src_rule = src.get_crush_rule();
+  const string src_rule_name = newcrush.get_rule_name(src_rule);
+  const int default_rule =
+    osdmap.crush->get_osd_pool_default_crush_replicated_rule(cct);
+  const bool own_rule = !(rule_named && params.crush_rule == src_rule_name) &&
+    src_rule != default_rule &&
+    !used_by_other_pool([src_rule](const pg_pool_t &p) {
+      return p.get_crush_rule() == src_rule;
+    });
+  const string src_profile = src.is_erasure() ? src.erasure_code_profile : "";
+  const bool own_profile = !src_profile.empty() && src_profile != "default" &&
+    !(params.is_given("erasure_code_profile") && is_erasure &&
+      erasure_code_profile == src_profile) &&
+    !(preparing_op && preparing_op->renamed_ec_profiles.contains(src_profile)) &&
+    !used_by_other_pool([&src_profile](const pg_pool_t &p) {
+      return p.is_erasure() && p.erasure_code_profile == src_profile;
+    });
+
+  *crush_rule = -1;
+  if (!rule_named) {
+    const int id = newcrush.get_rule_id(target);
+    if (id >= 0 && !(id == src_rule && own_rule)) {
+      *ss << "rule '" << target << "' already exists";
+      return -EEXIST;
+    }
+  }
+  const string src_rule_new = src_rule_name + suffix;
+  if (own_rule && newcrush.rule_exists(src_rule_new)) {
+    *ss << "rule '" << src_rule_new << "' already exists";
+    return -EEXIST;
+  }
+  const string src_profile_new = src_profile + suffix;
+  if (own_profile &&
+      (osdmap.has_erasure_code_profile(src_profile_new) ||
+       pending_inc.has_erasure_code_profile(src_profile_new))) {
+    *ss << "erasure code profile '" << src_profile_new << "' already exists";
+    return -EEXIST;
+  }
+
+  if (own_rule) {
+    int err = newcrush.rename_rule(src_rule_name, src_rule_new, ss);
+    if (err < 0) {
+      return err;
+    }
+  }
+  if (!rule_named) {
+    const int id = add_target_rule(newcrush, target, copy_rule ? src_rule : -1,
+                                   params, erasure_code_profile,
+                                   zone_failure_domain, root,
+                                   osd_failure_domain, device_class, ss);
+    if (id < 0) {
+      return id;
+    }
+    *crush_rule = id;
+  }
+  if (own_rule || !rule_named) {
+    pending_inc.crush.clear();
+    newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
+  }
+
+  if (own_profile) {
+    pg_pool_t &p = get_pg_pool(source);
+    pending_inc.set_erasure_code_profile(
+      src_profile_new, osdmap.get_erasure_code_profile(src_profile));
+    p.erasure_code_profile = src_profile_new;
+    if (!is_erasure || erasure_code_profile != src_profile) {
+      pending_inc.old_erasure_code_profiles.push_back(src_profile);
+    }
+    p.last_change = pending_inc.epoch;
+  }
+  return 0;
+}
+
+// The source pool's own erasure code profile takes suffix, and its name gets
+// target_profile, the contents of the target's profile, in an update before
+// the target is created: creating a pool reads only committed profiles.
+int OSDMonitor::prepare_pool_migration_profile_rename(
+  int64_t source, const string &suffix,
+  const map<string,string> &target_profile, ostream *ss)
+{
+  const string name =
+    std::as_const(*this).get_pg_pool(source).erasure_code_profile;
+  const string renamed = name + suffix;
+  if (osdmap.has_erasure_code_profile(renamed) ||
+      pending_inc.has_erasure_code_profile(renamed)) {
+    *ss << "erasure code profile '" << renamed << "' already exists";
+    return -EEXIST;
+  }
+  if (pending_inc.has_erasure_code_profile(name)) {
+    return -EAGAIN;
+  }
+  pending_inc.set_erasure_code_profile(
+    renamed, osdmap.get_erasure_code_profile(name));
+  pending_inc.set_erasure_code_profile(name, target_profile);
+  pg_pool_t &p = get_pg_pool(source);
+  p.erasure_code_profile = renamed;
+  p.last_change = pending_inc.epoch;
+  if (preparing_op) {
+    preparing_op->renamed_ec_profiles[renamed] = name;
+  }
+  return 0;
+}
+
+// Whether the pending changes remove the erasure code profile name with the
+// last pool that used it.
+bool OSDMonitor::erasure_code_profile_removal_pending(const string& name) const
+{
+  return std::ranges::find(pending_inc.old_erasure_code_profiles, name) !=
+    pending_inc.old_erasure_code_profiles.end();
+}
+
+// Whether the pending changes remove the committed rule rule_id, named
+// rule_name, with the last pool that used it.
+bool OSDMonitor::crush_rule_removal_pending(const string& rule_name,
+                                            int rule_id)
+{
+  return pending_inc.crush.length() &&
+    _get_pending_crush().get_rule_id(rule_name) != rule_id;
 }
 
 int OSDMonitor::get_crush_rule(const string &rule_name,
@@ -7860,6 +9299,13 @@ int OSDMonitor::get_crush_rule(const string &rule_name,
   int ret;
   ret = osdmap.crush->get_rule_id(rule_name);
   if (ret != -ENOENT) {
+    // the pending changes may remove the rule with the last pool that used
+    // it; decide once they are committed
+    if (crush_rule_removal_pending(rule_name, ret)) {
+      dout(20) << __func__ << ": rule " << rule_name
+               << " is being removed, try again" << dendl;
+      return -EAGAIN;
+    }
     // found it, use it
     *crush_rule = ret;
   } else {
@@ -7880,68 +9326,109 @@ int OSDMonitor::get_crush_rule(const string &rule_name,
   return 0;
 }
 
-int OSDMonitor::check_pg_num(int64_t pool, int pg_num, int size, int crush_rule, ostream *ss)
+/*
+* Get the number of 'in' osds according to the crush_rule,
+*/
+uint32_t OSDMonitor::get_osd_num_by_crush(int crush_rule)
+{
+  set<int> out_osds;
+  set<int> crush_in_osds;
+  set<int> roots;
+  CrushWrapper newcrush = _get_pending_crush();
+  newcrush.find_takes_by_rule(crush_rule, &roots);
+  for (auto root : roots) {
+    const char *rootname = newcrush.get_item_name(root);
+    set<int> crush_all_osds;
+    newcrush.get_leaves(rootname, &crush_all_osds);
+    std::set_difference(crush_all_osds.begin(), crush_all_osds.end(),
+                        out_osds.begin(), out_osds.end(),
+                        std::inserter(crush_in_osds, crush_in_osds.end()));
+  }
+  return crush_in_osds.size();
+}
+
+int OSDMonitor::check_pg_num(int64_t pool,
+                             int pg_num,
+                             int size,
+                             int crush_rule,
+                             ostream *ss)
 {
   auto max_pgs_per_osd = g_conf().get_val<uint64_t>("mon_max_pg_per_osd");
   uint64_t projected = 0;
-  unsigned osd_num = 0;
-  // assume min cluster size 3
-  auto num_osds = std::max(osdmap.get_num_in_osds(), 3u);
+  uint32_t osd_num_by_crush = 0;
+  set<int64_t> crush_pool_ids;
   if (pool < 0) {
     // a new pool
     projected += pg_num * size;
   }
-  if (mapping.get_epoch() >= osdmap.get_epoch()) {
-    set<int> roots;
-    CrushWrapper newcrush = _get_pending_crush();
-    newcrush.find_takes_by_rule(crush_rule, &roots);
-    int max_osd = osdmap.get_max_osd();
-    for (auto root : roots) {
-      const char *rootname = newcrush.get_item_name(root);
-      set<int> osd_ids;
-      newcrush.get_leaves(rootname, &osd_ids);
-      unsigned out_osd = 0;
-      for (auto id : osd_ids) {
-	if (id > max_osd) { 
-	  out_osd++;
-	  continue;
-	}
-	projected += mapping.get_osd_acting_pgs(id).size();
-      }
-      osd_num += osd_ids.size() - out_osd;
-    }
-    if (pool >= 0) {
-      // update an existing pool's pg num.
-      // already counted the pgs of this `pool` by iterating crush map, so
-      // remove them using adding the specified pg num
-      projected += pg_num * size;
-      projected -= mapping.get_num_acting_pgs(pool);
-    }
-    num_osds = std::max(osd_num, 3u);  // assume min cluster size 3
-  } else {
-    // use pg_num target for evaluating the projected pg num
-    for (const auto& [pool_id, pool_info] : osdmap.get_pools()) {
+
+  osd_num_by_crush = get_osd_num_by_crush(crush_rule);
+  osdmap.get_pool_ids_by_rule(crush_rule, &crush_pool_ids);
+
+  for (const auto& [pool_id, pool_info] : osdmap.get_pools()) {
+    // Check only for pools affected by crush rule
+    if (pool_id == pool || crush_pool_ids.contains(pool_id)) {
       if (pool_id == pool) {
-	projected += pg_num * size;
+        // Specified pool, use given pg_num and size values.
+        projected += pg_num * size;
       } else {
-	projected += pool_info.get_pg_num_target() * pool_info.get_size();
+        // Use pg_num_target for evaluating the projected pg num
+        projected += pool_info.get_pg_num_target() * pool_info.get_size();
       }
     }
   }
-  auto max_pgs = max_pgs_per_osd * num_osds;
-  auto projected_pgs_per_osd = projected / num_osds;
-  if (projected > max_pgs) {
+  // assume min cluster size 3
+  osd_num_by_crush = std::max(osd_num_by_crush, 3u);
+  auto projected_pgs_per_osd = projected / osd_num_by_crush;
+  uint64_t pg_limit = max_pgs_per_osd * osd_num_by_crush;
+  if (projected > pg_limit) {
+      *ss << " pg_num " << pg_num
+      << " size " << size
+      << " for this pool would result in "
+      << projected
+      << " cumulative PGs which exceeds the limit of "
+      << "value of " << max_pgs_per_osd;
+    return -ERANGE;
+  }
+  if (projected_pgs_per_osd > max_pgs_per_osd) {
     if (pool >= 0) {
       *ss << "pool id " << pool;
     }
-    *ss << " pg_num " << pg_num << " size " << size
-	<< " for this new pool would result in " << projected_pgs_per_osd
-	<< " cumulative PGs per OSD (" << projected
-	<< " total PG replicas on " << num_osds
-	<< " 'in' OSDs) which exceeds the mon_max_pg_per_osd value of " << max_pgs_per_osd;
+    *ss << " pg_num " << pg_num
+        << " size " << size
+        << " for this pool would result in "
+        << projected_pgs_per_osd
+        << " cumulative PGs per OSD (" << projected
+        << " total PG replicas on " << osd_num_by_crush
+        << " 'in' root OSDs by crush rule) "
+        << "which exceeds the mon_max_pg_per_osd "
+        << "value of " << max_pgs_per_osd;
     return -ERANGE;
   }
   return 0;
+}
+
+// the settings of a pool that 'osd pool create' does not take, for
+// 'osd pool migrate --inherit-params'
+static void inherit_pool_settings(const pg_pool_t &src, pg_pool_t &p)
+{
+  constexpr uint64_t state_flags = pg_pool_t::FLAG_FULL |
+    pg_pool_t::FLAG_INCOMPLETE_CLONES | pg_pool_t::FLAG_FULL_QUOTA |
+    pg_pool_t::FLAG_NEARFULL | pg_pool_t::FLAG_BACKFILLFULL |
+    pg_pool_t::FLAG_SELFMANAGED_SNAPS | pg_pool_t::FLAG_POOL_SNAPS |
+    pg_pool_t::FLAG_CREATING;
+  p.flags = (p.flags & state_flags) | (src.flags & ~state_flags);
+  p.min_size = src.min_size;
+  p.stripe_width = src.stripe_width;
+  p.nonprimary_shards = src.nonprimary_shards;
+  p.peering_crush_bucket_count = src.peering_crush_bucket_count;
+  p.peering_crush_bucket_barrier = src.peering_crush_bucket_barrier;
+  p.peering_crush_mandatory_member = src.peering_crush_mandatory_member;
+  p.peering_crush_bucket_target = src.peering_crush_bucket_target;
+  p.quota_max_bytes = src.quota_max_bytes;
+  p.quota_max_objects = src.quota_max_objects;
+  p.opts = src.opts;
+  p.application_metadata = src.application_metadata;
 }
 
 /**
@@ -7957,72 +9444,168 @@ int OSDMonitor::check_pg_num(int64_t pool, int pg_num, int size, int crush_rule,
  * @param pool_type TYPE_ERASURE, or TYPE_REP
  * @param expected_num_objects expected number of objects on the pool
  * @param fast_read fast read type. 
+ * @param pg_autoscale_mode autoscale mode, one of on, off, warn
+ * @param bool bulk indicates whether pool should be a bulk pool
+ * @param bool crimson indicates whether pool is a crimson pool
+ * @param bool force_create if true, bypass the pg_num limit check
+ * @param int64_t Optional ID of migration source pool
+ * @param num_zones indicates number of zones for stretch mode
  * @param ss human readable error message, if any.
  *
  * @return 0 on success, negative errno on failure.
  */
 int OSDMonitor::prepare_new_pool(string& name,
-				 int crush_rule,
-				 const string &crush_rule_name,
-                                 unsigned pg_num, unsigned pgp_num,
-				 unsigned pg_num_min,
-				 unsigned pg_num_max,
+                                 int crush_rule,
+                                 const string &crush_rule_name,
+                                 unsigned pg_num,
+                                 unsigned pgp_num,
+                                 unsigned pg_num_min,
+                                 unsigned pg_num_max,
                                  const uint64_t repl_size,
-				 const uint64_t target_size_bytes,
-				 const float target_size_ratio,
-				 const string &erasure_code_profile,
+                                 const uint64_t target_size_bytes,
+                                 const float target_size_ratio,
+                                 int64_t requested_min_size,
+                                 const string &erasure_code_profile,
+                                 const string &root,
+                                 int64_t num_zones,
+                                 int replica,
+                                 int num_replica_per_zone,
+                                 const string &zone_failure_domain,
+                                 const string &osd_failure_domain,
+                                 const string &device_class,
+                                 bool placement_given,
                                  const unsigned pool_type,
                                  const uint64_t expected_num_objects,
                                  FastReadType fast_read,
-				 const string& pg_autoscale_mode,
-				 bool bulk,
-				 ostream *ss)
+                                 string pg_autoscale_mode,
+                                 bool bulk,
+                                 bool crimson,
+                                 bool force_create,
+                                 const std::optional<int64_t> source_pool_id,
+                                 bool enable_ec_optimizations,
+                                 ostream *ss,
+                                 const string& rule_defaults,
+                                 bool inherit_params)
 {
+  if (crimson && pg_autoscale_mode.empty()) {
+    // default pg_autoscale_mode to off for crimson, we'll error out below if
+    // the user tried to actually set pg_autoscale_mode to something other than
+    // "off"
+    pg_autoscale_mode = "off";
+  }
+
   if (name.length() == 0)
     return -EINVAL;
+
   if (pg_num == 0) {
-    auto pg_num_from_mode =
-      [pg_num=g_conf().get_val<uint64_t>("osd_pool_default_pg_num")]
-      (const string& mode) {
-      return mode == "on" ? 1 : pg_num;
-    };
-    pg_num = pg_num_from_mode(
-      pg_autoscale_mode.empty() ?
-      g_conf().get_val<string>("osd_pool_default_pg_autoscale_mode") :
-      pg_autoscale_mode);
+    pg_num = g_conf().get_val<uint64_t>("osd_pool_default_pg_num");
   }
   if (pgp_num == 0)
     pgp_num = g_conf().get_val<uint64_t>("osd_pool_default_pgp_num");
   if (!pgp_num)
     pgp_num = pg_num;
-  if (pg_num > g_conf().get_val<uint64_t>("mon_max_pool_pg_num")) {
-    *ss << "'pg_num' must be greater than 0 and less than or equal to "
-        << g_conf().get_val<uint64_t>("mon_max_pool_pg_num")
-        << " (you may adjust 'mon max pool pg num' for higher values)";
-    return -ERANGE;
-  }
-  if (pgp_num > pg_num) {
-    *ss << "'pgp_num' must be greater than 0 and lower or equal than 'pg_num'"
-        << ", which in this case is " << pg_num;
-    return -ERANGE;
-  }
+
   if (pool_type == pg_pool_t::TYPE_REPLICATED && fast_read == FAST_READ_ON) {
     *ss << "'fast_read' can only apply to erasure coding pool";
     return -EINVAL;
   }
   int r;
-  r = prepare_pool_crush_rule(pool_type, erasure_code_profile,
-				 crush_rule_name, &crush_rule, ss);
+  if (num_zones > 1) {
+    r = check_no_legacy_individual_stretch_pools(-1, ss);
+    if (r) {
+      return r;
+    }
+  }
+  if (num_zones == 2 && !mon.monmon()->pending_map.stretch_mode_enabled &&
+      !mon.monmon()->is_writeable()) {
+    dout(10) << __func__ << " " << name
+             << " waiting for monmap to enable stretch mode" << dendl;
+    return -EAGAIN;
+  }
+  // Before the upgrade is committed a pool in stretch mode is created as
+  // earlier releases create it, so their OSDs read it alike: on the
+  // stretch rule, with mon_stretch_pool_size copies and min_size over all
+  // of them. The commit gives it its zones.
+  const bool earlier_stretch_pool =
+    !num_zones_supported() && osdmap.stretch_mode_enabled;
+  if (earlier_stretch_pool) {
+    if (pool_type != pg_pool_t::TYPE_REPLICATED) {
+      *ss << "we are in stretch mode; cannot create EC pools until "
+          << num_zones_upgrade_hint();
+      return -EINVAL;
+    }
+    if (crush_rule < 0 && crush_rule_name.empty()) {
+      crush_rule = get_replicated_stretch_crush_rule();
+      if (crush_rule < 0) {
+        *ss << "No suitable CRUSH rule exists, check "
+            << "'osd pool default crush *' config options";
+        return -ENOENT;
+      }
+    }
+  }
+  // At create an empty class means none was requested: an EC pool then
+  // inherits its profile's class (std::nullopt), a replicated pool gets no
+  // class. A given class is used verbatim.
+  const std::optional<std::string> rule_device_class =
+    device_class.empty() ? std::nullopt : std::optional<std::string>(device_class);
+  r = prepare_pool_crush_rule(pool_type, name, erasure_code_profile,
+                                 crush_rule_name, num_zones, root, num_replica_per_zone, zone_failure_domain, osd_failure_domain, rule_device_class, placement_given, &crush_rule, ss);
   if (r) {
     dout(10) << "prepare_pool_crush_rule returns " << r << dendl;
+    if (r != -EAGAIN) {
+      *ss << rule_defaults;
+    }
     return r;
   }
+
+  // a new stretch pool must divide the cluster as stretch mode does
+  if (stretch_mode_enabled_or_pending() && num_zones > 1) {
+    CrushWrapper newcrush = _get_pending_crush();
+    r = validate_joining_pool(newcrush, crush_rule,
+                              zone_failure_domain, -1, ss);
+    if (r) {
+      dout(10) << "validate_stretch_mode_pool returns " << r << dendl;
+      *ss << rule_defaults;
+      return r;
+    }
+  }
+
   unsigned size, min_size;
-  r = prepare_pool_size(pool_type, erasure_code_profile, repl_size,
-                        &size, &min_size, ss);
+  r = prepare_pool_size(pool_type, erasure_code_profile, repl_size, replica,
+                        num_zones, &size, &min_size, ss);
   if (r) {
     dout(10) << "prepare_pool_size returns " << r << dendl;
     return r;
+  }
+  if (earlier_stretch_pool) {
+    const unsigned stretch_size =
+      g_conf().get_val<uint64_t>("mon_stretch_pool_size");
+    if (repl_size && repl_size != stretch_size) {
+      *ss << "we are in stretch mode but size " << repl_size
+          << " does not match mon_stretch_pool_size " << stretch_size;
+      return -EINVAL;
+    }
+    size = stretch_size;
+    replica = size;
+    min_size = g_conf().get_val<uint64_t>("mon_stretch_pool_min_size");
+  }
+  if (requested_min_size > 0) {
+    min_size = requested_min_size;
+  }
+  // the plugin knows the chunk counts, LRC's local parity chunks included
+  if (requested_min_size > 0 && pool_type == pg_pool_t::TYPE_ERASURE) {
+    ErasureCodeInterfaceRef erasure_code;
+    r = get_erasure_code(erasure_code_profile, &erasure_code, ss);
+    if (r) {
+      return r;
+    }
+    const unsigned data_chunks = erasure_code->get_data_chunk_count();
+    const unsigned zone_size = size / num_zones;
+    if (min_size < data_chunks || min_size > zone_size) {
+      *ss << "pool min_size must be between " << data_chunks << " and "
+          << zone_size;
+      return -EINVAL;
+    }
   }
   if (g_conf()->mon_osd_crush_smoke_test) {
     CrushWrapper newcrush = _get_pending_crush();
@@ -8046,23 +9629,35 @@ int OSDMonitor::prepare_new_pool(string& name,
              << duration << dendl;
   }
   r = check_pg_num(-1, pg_num, size, crush_rule, ss);
-  if (r) {
+  if (r && !force_create) {
     dout(10) << "check_pg_num returns " << r << dendl;
     return r;
   }
 
-  if (osdmap.crush->get_rule_type(crush_rule) != (int)pool_type) {
+  if (!_get_pending_crush().rule_valid_for_pool_type(crush_rule, pool_type)) {
     *ss << "crush rule " << crush_rule << " type does not match pool";
     return -EINVAL;
   }
+  // the rule, given, the default or one left with the pool's name, must place
+  // a pool over zones in its zones, and its share in each
+  if (num_zones > 1) {
+    r = check_rule_places_pool(crush_rule, pool_type, num_zones,
+                               zone_failure_domain, size, ss);
+    if (r) {
+      *ss << rule_defaults;
+      return r;
+    }
+  }
 
   uint32_t stripe_width = 0;
-  r = prepare_pool_stripe_width(pool_type, erasure_code_profile, &stripe_width, ss);
+  // a pool over zones is always FastEC
+  r = prepare_pool_stripe_width(pool_type, erasure_code_profile,
+                                enable_ec_optimizations || num_zones > 1,
+                                &stripe_width, ss);
   if (r) {
     dout(10) << "prepare_pool_stripe_width returns " << r << dendl;
     return r;
   }
-  
   bool fread = false;
   if (pool_type == pg_pool_t::TYPE_ERASURE) {
     switch (fast_read) {
@@ -8091,16 +9686,25 @@ int OSDMonitor::prepare_new_pool(string& name,
   if (-1 == pending_inc.new_pool_max)
     pending_inc.new_pool_max = osdmap.pool_max;
   int64_t pool = ++pending_inc.new_pool_max;
+  // Roll back the new pool entry and ID if we return with an error after this
+  // point; dismissed once new_pool_names is set on the success path.
+  bool pool_committed = false;
+  auto abort_guard = make_scope_guard([&] {
+    if (!pool_committed) {
+      pending_inc.new_pools.erase(pool);
+      --pending_inc.new_pool_max;
+    }
+  });
   pg_pool_t empty;
   pg_pool_t *pi = pending_inc.get_new_pool(pool, &empty);
   pi->create_time = ceph_clock_now();
   pi->type = pool_type;
-  pi->fast_read = fread; 
+  pi->fast_read = fread;
   pi->flags = g_conf()->osd_pool_default_flags;
   if (bulk) {
     pi->set_flag(pg_pool_t::FLAG_BULK);
   } else if (g_conf()->osd_pool_default_flag_bulk) {
-      pi->set_flag(pg_pool_t::FLAG_BULK);
+    pi->set_flag(pg_pool_t::FLAG_BULK);
   }
   if (g_conf()->osd_pool_default_flag_hashpspool)
     pi->set_flag(pg_pool_t::FLAG_HASHPSPOOL);
@@ -8115,28 +9719,36 @@ int OSDMonitor::prepare_new_pool(string& name,
     pi->use_gmt_hitset = true;
   else
     pi->use_gmt_hitset = false;
+  if (crimson) {
+    pi->set_flag(pg_pool_t::FLAG_CRIMSON);
+  }
 
   pi->size = size;
   pi->min_size = min_size;
+  pi->num_zones = num_zones;
+  pi->replica = replica;
   pi->crush_rule = crush_rule;
   pi->expected_num_objects = expected_num_objects;
   pi->object_hash = CEPH_STR_HASH_RJENKINS;
-  if (osdmap.stretch_mode_enabled) {
+  if (earlier_stretch_pool) {
     pi->peering_crush_bucket_count = osdmap.stretch_bucket_count;
     pi->peering_crush_bucket_target = osdmap.stretch_bucket_count;
     pi->peering_crush_bucket_barrier = osdmap.stretch_mode_bucket;
     pi->peering_crush_mandatory_member = CRUSH_ITEM_NONE;
     if (osdmap.degraded_stretch_mode) {
       pi->peering_crush_bucket_count = osdmap.degraded_stretch_mode;
-      pi->peering_crush_bucket_target = osdmap.degraded_stretch_mode;
-      // pi->peering_crush_bucket_mandatory_member = CRUSH_ITEM_NONE;
-      // TODO: drat, we don't record this ^ anywhere, though given that it
-      // necessarily won't exist elsewhere it likely doesn't matter
       pi->min_size = pi->min_size / 2;
-      pi->size = pi->size / 2; // only support 2 zones now
     }
   }
-
+  // enabled only once every check has passed, so a failed create changes nothing
+  bool stretch_mons = false;
+  bool stretch_pool = false;
+  // check_pool_params() has validated stretch mode for two zones
+  if (num_zones == 2) {
+    // the monitors may already be committing stretch mode
+    stretch_mons = !mon.monmon()->pending_map.stretch_mode_enabled;
+    stretch_pool = true;
+  }
   if (auto m = pg_pool_t::get_pg_autoscale_mode_by_name(
         g_conf().get_val<string>("osd_pool_default_pg_autoscale_mode"));
       m != pg_pool_t::pg_autoscale_mode_t::UNKNOWN) {
@@ -8169,10 +9781,21 @@ int OSDMonitor::prepare_new_pool(string& name,
   pi->auid = 0;
 
   if (pool_type == pg_pool_t::TYPE_ERASURE) {
+      ErasureCodeInterfaceRef erasure_code;
+      stringstream tmp;
+      int err = get_erasure_code(erasure_code_profile, &erasure_code, &tmp);
+      if (err == 0) {
+        pi->ec_data_shard_count = erasure_code->get_data_chunk_count();
+        pi->ec_coding_shard_count = erasure_code->get_coding_chunk_count();
+      } else {
+        *ss << "get_erasure_code failed: " << tmp.str();
+        return -EINVAL;
+      }
       pi->erasure_code_profile = erasure_code_profile;
   } else {
       pi->erasure_code_profile = "";
   }
+
   pi->stripe_width = stripe_width;
 
   if (osdmap.require_osd_release >= ceph_release_t::nautilus &&
@@ -8196,9 +9819,234 @@ int OSDMonitor::prepare_new_pool(string& name,
   pi->cache_min_flush_age = g_conf()->osd_pool_default_cache_min_flush_age;
   pi->cache_min_evict_age = g_conf()->osd_pool_default_cache_min_evict_age;
 
+  // for 'Classic' - we support both EC-optimized and non-optimized EC pools.
+  // For Crimson - only EC-optimized pools are supported.
+  if (enable_ec_optimizations) {
+    // Requested on the command line, so report why it cannot be done.
+    if (auto r = enable_pool_ec_optimizations(*pi, true, false); !r) {
+      *ss << r.error().message;
+      return r.error().error;
+    }
+  } else if (pi->is_erasure()) {
+    if (crimson) {
+      if (auto r = enable_pool_ec_optimizations(*pi, true, false); !r) {
+        // for Crimson - failure is not an option
+        *ss << r.error().message;
+        return r.error().error;
+      }
+    } else {
+      if (pool_type == pg_pool_t::TYPE_ERASURE && num_zones > 1) {
+        if (auto r = enable_pool_ec_optimizations(*pi, true, false); !r) {
+      // FastEC validation failed, pool creation must fail
+      *ss << "Multi-zone erasure coded pools require FastEC support. "
+          << "The erasure code profile '" << erasure_code_profile << "' "
+              << "does not support FastEC: " << r.error().message
+              << " Please use a FastEC-compatible profile (e.g., plugin=jerasure"
+              << " technique=reed_sol_van, or plugin=isa).";
+          return r.error().error;
+    }
+    dout(20) << __func__ << " enabled FastEC for multi-zone pool " << name
+             << " with profile " << erasure_code_profile << dendl;
+  } else if (pool_type == pg_pool_t::TYPE_ERASURE &&
+             cct->_conf.get_val<bool>("osd_pool_default_flag_ec_optimizations")) {
+        // Silently ignore if the pool cannot support ec optimizations
+        std::ignore = enable_pool_ec_optimizations(*pi, true, false);
+      }
+    }
+  }
+
+  maybe_enable_pool_split_ops(*pi, osdmap.require_osd_release);
+
+  // Auto-enable omap support for replicated and fast EC pools
+  // Omap is not supported by EC pools in crimson
+  if (osdmap.require_osd_release >= ceph_release_t::umbrella &&
+      (pool_type == pg_pool_t::TYPE_REPLICATED ||
+       (pi->allows_ecoptimizations() && !crimson))) {
+    pi->set_flag(pg_pool_t::FLAG_OMAP);
+  }
+
+  if (source_pool_id) {
+    if (!have_pg_pool(source_pool_id.value())) {
+      dout(10) << "Source pool " << source_pool_id.value() << " does not exist or is being deleted" << dendl;
+      return -ENOENT;
+    }
+
+    const pg_pool_t *sp = &get_pg_pool(source_pool_id.value());
+    pg_pool_t *spi = pending_inc.get_new_pool(source_pool_id.value(), sp);
+
+    dout(0) << "starting migration of pool " << source_pool_id.value() << dendl;
+
+    // A pool that both migrates and splits/merges in one epoch trips the assert
+    // in PeeringState::split_into(), so refuse to start while pg_num is changing.
+    {
+      // Null if the source pool was created in this same proposal: a brand-new
+      // pool has no in-flight split, so skip the committed-baseline comparison.
+      const pg_pool_t *committed_sp = osdmap.get_pg_pool(source_pool_id.value());
+      if ((committed_sp && spi->get_pg_num() != committed_sp->get_pg_num()) ||
+          spi->get_pg_num() != spi->get_pg_num_target() ||
+          spi->get_pg_num_pending() != spi->get_pg_num()) {
+        *ss << "cannot start migration of pool '"
+            << osdmap.get_pool_name(source_pool_id.value())
+            << "': its pg_num is changing (pg_num " << spi->get_pg_num()
+            << ", target " << spi->get_pg_num_target() << ")."
+            << " Wait for the pg_num change to complete (or set pg_num_target equal to"
+            << " the current pg_num) and retry.";
+        return -EBUSY;
+      }
+    }
+
+    // All checks that can fail have passed. Now mutate other stubs in
+    // pending_inc. Any previous migration source that pointed at this source is
+    // re-pointed at the new target.
+    for (auto& [pool_id, pool_ptr] : osdmap.get_pools()) {
+      if (!have_pg_pool(pool_id)) {
+        continue;  // Skip pools being deleted
+      }
+      if (std::as_const(*this).get_pg_pool(pool_id).migration_target == source_pool_id.value()) {
+        get_pg_pool(pool_id).migration_target = pool;
+        dout(10) << "Updating transitive migration pointer: pool " << pool_id
+                 << " now points to " << pool << " (was " << source_pool_id.value() << ")" << dendl;
+      }
+    }
+
+    spi->migration_src.reset();
+    spi->migration_target = pool;
+    pi->migration_src = source_pool_id.value();
+    // the target takes the source's name and its clients: keep its applications
+    pi->application_metadata = spi->application_metadata;
+    pi->migration_target.reset();
+    pi->migration_root = spi->migration_root.value_or(source_pool_id.value());
+    spi->migration_root.reset();
+    // Routing changed: force clients to re-resolve on the new map so a stale
+    // client view of the migration state cannot synthesize a spurious -ENOENT.
+    spi->set_last_force_op_resend(pending_inc.epoch);
+    pi->set_last_force_op_resend(pending_inc.epoch);
+    if (inherit_params) {
+      inherit_pool_settings(*sp, *pi);
+    }
+
+    spi->set_flag(pg_pool_t::FLAG_NOPGCHANGE);
+    if (pool_type == pg_pool_t::TYPE_ERASURE) {
+      // The target pool for pool migration must have overwrites enabled
+      // because clients will use the source pool to decide how to align
+      // writes and this may have a different stripe_width
+      pi->set_flag(pg_pool_t::FLAG_EC_OVERWRITES);
+    }
+    spi->pg_autoscale_mode = pg_pool_t::pg_autoscale_mode_t::OFF;
+
+    // Refusing pg_num commands on a migrating pool does not stop the mgr-driven
+    // convergence toward pg_num_target or an in-flight merge (pg_num_pending <
+    // pg_num). Pin both to the current pg_num so neither pool splits or merges
+    // while migrating.
+    for (pg_pool_t *mp : {spi, pi}) {
+      mp->set_pg_num_target(mp->get_pg_num());
+      mp->set_pgp_num_target(mp->get_pgp_num());
+      mp->set_pg_num_pending(mp->get_pg_num());
+    }
+
+    auto migration_ratio = g_conf().get_val<double>("mon_pool_migration_max_pg_ratio");
+    uint64_t migrating_pgs_size = calculate_migrating_pg_count(spi->get_pg_num(), pi->get_pg_num(), migration_ratio);
+
+    for (unsigned int i = spi->get_pg_num() - 1; i >= (spi->get_pg_num() - migrating_pgs_size); i--) {
+      pg_t source_pg(pg_t(i, source_pool_id.value()));
+      if (spi->get_pg_num() > pi->get_pg_num()) {
+        if (target_pg_migrating(spi->migrating_pgs, source_pg, spi->get_pg_num(), pi->get_pg_num())) {
+          break;
+        }
+      }
+      dout(0) << "starting migration of PG " << source_pg << dendl;
+      spi->migrating_pgs.emplace(source_pg);
+      spi->lowest_migrated_pg = i;
+      if (i == 0) {
+        break;
+      }
+    }
+    dout(0) << "lowest_migrated_pg is " << spi->lowest_migrated_pg << dendl;
+  }
+
+  if (stretch_pool) {
+    CrushWrapper crush = _get_pending_crush();
+    stringstream stretch_ss;
+    bool okay = false;
+    int errcode = 0;
+    if (stretch_mons) {
+      // the MonMap and the pool commit together, in one Paxos round
+      paxos.plug();
+      mon.monmon()->try_enable_stretch_mode(stretch_ss, &okay, &errcode, true, "",
+                                            zone_failure_domain, crush);
+      ceph_assert(okay);
+      request_proposal(mon.monmon());
+      paxos.unplug();
+      force_immediate_propose();
+    }
+    try_enable_stretch_mode(stretch_ss, &okay, &errcode, true,
+                            zone_failure_domain, num_zones,
+                            set<pg_pool_t*>{pi}, "", crush, false);
+    ceph_assert(okay);
+    dout(20) << __func__ << " enabled stretch mode for pool " << name
+             << " across " << num_zones << " " << zone_failure_domain
+             << " zones" << dendl;
+  }
+
   pending_inc.new_pool_names[pool] = name;
+  pool_committed = true;
   return 0;
 }
+
+namespace {
+// Map a flag name accepted by both "osd set" and "osd unset" to its
+// OSDMap flag bit(s). Returns 0 for names that need special handling
+// (e.g. pglog_hardlimit) or are not recognized.
+int osdmap_flag_from_name(std::string_view name)
+{
+  if (name == "pause")        return CEPH_OSDMAP_PAUSERD | CEPH_OSDMAP_PAUSEWR;
+  if (name == "noup")         return CEPH_OSDMAP_NOUP;
+  if (name == "nodown")       return CEPH_OSDMAP_NODOWN;
+  if (name == "noout")        return CEPH_OSDMAP_NOOUT;
+  if (name == "noin")         return CEPH_OSDMAP_NOIN;
+  if (name == "nobackfill")   return CEPH_OSDMAP_NOBACKFILL;
+  if (name == "norebalance")  return CEPH_OSDMAP_NOREBALANCE;
+  if (name == "norecover")    return CEPH_OSDMAP_NORECOVER;
+  if (name == "noscrub")      return CEPH_OSDMAP_NOSCRUB;
+  if (name == "nodeep-scrub") return CEPH_OSDMAP_NODEEP_SCRUB;
+  if (name == "notieragent")  return CEPH_OSDMAP_NOTIERAGENT;
+  if (name == "nosnaptrim")   return CEPH_OSDMAP_NOSNAPTRIM;
+  if (name == "noautoscale")  return CEPH_OSDMAP_NOAUTOSCALE;
+  return 0;
+}
+
+// Agree the verb in a completion message with the number of flag names
+// OSDMap::get_flag_string() will render, so that a single flag reads
+// "noout is set" and several read "nobackfill,noout are set". Note that
+// "pause" is itself two bits and so is plural.
+const char* flag_verb(int flags)
+{
+  return (flags & (flags - 1)) ? "are" : "is";
+}
+
+// Collect the flag names given to "osd set" or "osd unset".
+//
+// Now that "key" is declared n=N the CLI sends a list, but callers that build
+// the command themselves send a bare string, and they predate this: the
+// pg_autoscaler and dashboard mgr modules, and ceph_test_rados_io_sequence via
+// OSDSetRequest. cmd_getval() matches the variant's type exactly, so asking for
+// a vector<string> would fail all of those with "bad or missing field 'key'".
+// Accept either shape instead. An empty result is left for the caller to reject.
+std::vector<std::string> osdmap_flag_keys(const cmdmap_t& cmdmap)
+{
+  std::vector<std::string> keys;
+  auto i = cmdmap.find("key");
+  if (i == cmdmap.end()) {
+    return keys;
+  }
+  if (auto* list = boost::get<std::vector<std::string>>(&i->second); list) {
+    keys = *list;
+  } else if (auto* one = boost::get<std::string>(&i->second); one) {
+    keys.push_back(*one);
+  }
+  return keys;
+}
+} // anonymous namespace
 
 bool OSDMonitor::prepare_set_flag(MonOpRequestRef op, int flag)
 {
@@ -8207,8 +10055,8 @@ bool OSDMonitor::prepare_set_flag(MonOpRequestRef op, int flag)
   if (pending_inc.new_flags < 0)
     pending_inc.new_flags = osdmap.get_flags();
   pending_inc.new_flags |= flag;
-  ss << OSDMap::get_flag_string(flag) << " is set";
-  wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, ss.str(),
+  ss << OSDMap::get_flag_string(flag) << " " << flag_verb(flag) << " set";
+  wait_for_commit(op, new Monitor::C_Command(mon, op, 0, ss.str(),
 						    get_last_committed() + 1));
   return true;
 }
@@ -8220,15 +10068,862 @@ bool OSDMonitor::prepare_unset_flag(MonOpRequestRef op, int flag)
   if (pending_inc.new_flags < 0)
     pending_inc.new_flags = osdmap.get_flags();
   pending_inc.new_flags &= ~flag;
-  ss << OSDMap::get_flag_string(flag) << " is unset";
-  wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, ss.str(),
+  ss << OSDMap::get_flag_string(flag) << " " << flag_verb(flag) << " unset";
+  wait_for_commit(op, new Monitor::C_Command(mon, op, 0, ss.str(),
 						    get_last_committed() + 1));
   return true;
+}
+
+tl::expected<void, ErrorNMessage>
+OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
+                                         bool yes_i_really_mean_it)
+{
+  if (!p.is_erasure()) {
+    return tl::unexpected(ErrorNMessage{
+	-EINVAL,
+	"allow_ec_optimizations can only be enabled for an erasure coded pool"});
+  }
+  if (osdmap.require_osd_release < ceph_release_t::tentacle) {
+    return tl::unexpected(ErrorNMessage{
+	-EINVAL,
+	"All OSDs must be upgraded to tentacle or "
+	"later before setting allow_ec_optimizations"});
+  }
+  if (enable) {
+    ErasureCodeInterfaceRef erasure_code;
+    unsigned int k, m, chunk_size;
+    stringstream tmp;
+    int err = get_erasure_code(p.erasure_code_profile, &erasure_code, &tmp);
+    if (err == 0) {
+      k = erasure_code->get_data_chunk_count();
+      m = erasure_code->get_coding_chunk_count();
+      chunk_size = erasure_code->get_chunk_size(p.get_stripe_width());
+    } else {
+      return tl::unexpected(ErrorNMessage{
+	  -EINVAL, "get_erasure_code failed: " + tmp.str()});
+    }
+    if ((erasure_code->get_supported_optimizations() &
+	ErasureCodeInterface::FLAG_EC_PLUGIN_OPTIMIZED_SUPPORTED) == 0) {
+      return tl::unexpected(ErrorNMessage{
+	  -EINVAL,
+	  "ec optimizations not currently supported for pool profile."});
+    } else if (!yes_i_really_mean_it && (erasure_code->get_supported_optimizations() &
+        ErasureCodeInterface::FLAG_EC_PLUGIN_OPTIMIZED_EXPERIMENTAL) != 0) {
+        return tl::unexpected(ErrorNMessage{
+	  -EINVAL,
+	  "This is experimental for use in test and development and is not a "
+                  "supported configuration."});
+    }
+
+    if ((chunk_size % 4096) != 0) {
+      return tl::unexpected(ErrorNMessage{
+	  -EINVAL,
+	  "stripe_unit must be divisible by 4096 to enable ec optimizations"});
+    }
+    // Restrict the set of shards that can be a primary to the 1st data
+    // raw_shard (raw_shard 0) and the coding parity raw_shards because
+    // the other shards (including local parity for LRC) may not have
+    // up to date copies of xattrs including OI
+    // For multi-zone configurations, we need to mark non-primary shards
+    // across all zones: shard + (k+m)*zone for each zone
+    p.nonprimary_shards = ECUtil::nonprimary_shards(
+      k, m, erasure_code->get_chunk_mapping(), p.get_num_zones());
+    p.flags |= pg_pool_t::FLAG_EC_OPTIMIZATIONS;
+
+    // Automatically enable omap support in fast EC pools
+    // Omap is not supported by EC pools in crimson
+    if (!p.is_crimson() && osdmap.require_osd_release >= ceph_release_t::umbrella) {
+      p.flags |= pg_pool_t::FLAG_OMAP;
+    }
+  } else {
+    if ((p.flags & pg_pool_t::FLAG_EC_OPTIMIZATIONS) != 0) {
+      return tl::unexpected(ErrorNMessage{
+	  -EINVAL,
+	  "allow_ec_optimizations cannot be disabled once enabled"});
+    }
+  }
+  return {};
+}
+
+void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p,
+                                             ceph_release_t require_osd_release)
+{
+  if (p.is_erasure()) {
+    ErasureCodeInterfaceRef erasure_code;
+    stringstream tmp;
+    int err = get_erasure_code(p.erasure_code_profile, &erasure_code, &tmp);
+    if (err != 0 || !p.allows_ecoptimizations() ||
+        ((erasure_code->get_supported_optimizations() &
+         ErasureCodeInterface::FLAG_EC_PLUGIN_DIRECT_READS) == 0)) {
+      dout(10) << __func__ << " - Cannot enable ec optimizations for pool "
+               << p << dendl;
+      return;
+    }
+
+    auto mapping = erasure_code->get_chunk_mapping();
+
+    // Plugins are permitted to provide an incomplete mapping, which makes for
+    // an inconvenient interface. Here make it either fully populated or not
+    // populated at all.
+    if (mapping.size() > 0) {
+      int shard_count = erasure_code->get_chunk_count();
+      int old_count = mapping.size();
+      mapping.resize(shard_count);
+      for (int s = old_count; s < shard_count; ++s) {
+        mapping[s] = shard_id_t(s);
+      }
+      p.set_shard_mapping(std::move(mapping));
+    }
+  }
+
+  if (require_osd_release >= ceph_release_t::umbrella &&
+      !p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
+    p.flags |= pg_pool_t::FLAG_CLIENT_SPLIT_READS;
+  }
+}
+
+void OSDMonitor::maybe_remove_unused_crush_rule(int64_t skip_pool,
+                                                int old_rule_id)
+{
+  if (old_rule_id < 0) {
+    return;
+  }
+  // Never delete the cluster's default replicated rule
+  if (old_rule_id == osdmap.crush->get_osd_pool_default_crush_replicated_rule(cct)) {
+    return;
+  }
+  if (other_pool(skip_pool, [old_rule_id](const pg_pool_t& p) {
+    return p.crush_rule == old_rule_id;
+  })) {
+    return;
+  }
+
+  // The rule is no longer referenced, remove it from the pending crush.
+  CrushWrapper newcrush = _get_pending_crush();
+  if (!newcrush.rule_exists(old_rule_id)) {
+    return;
+  }
+  dout(10) << __func__ << " removing unused crush rule " << old_rule_id << dendl;
+  int r = newcrush.remove_rule(old_rule_id);
+  if (r < 0) {
+    dout(5) << __func__ << " failed to remove crush rule " << old_rule_id
+            << ": " << cpp_strerror(r) << dendl;
+    return;
+  }
+  pending_inc.crush.clear();
+  newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
+}
+
+void OSDMonitor::note_created_crush_rule(const string& name)
+{
+  if (preparing_op) {
+    preparing_op->created_crush_rules.insert(name);
+  }
+}
+
+void OSDMonitor::note_created_ec_profile(const string& name)
+{
+  if (preparing_op) {
+    preparing_op->created_ec_profiles.insert(name);
+  }
+}
+
+// A request that fails removes the rules and profiles it created in an
+// earlier update, unless a pool uses them. Returns whether a removal is
+// pending.
+bool OSDMonitor::remove_what_failed_op_created(MonOpRequestRef op)
+{
+  bool removed = false;
+  if (!op->created_crush_rules.empty()) {
+    CrushWrapper newcrush = _get_pending_crush();
+    const int default_rule =
+      osdmap.crush->get_osd_pool_default_crush_replicated_rule(cct);
+    bool rule_removed = false;
+    for (const auto& name : op->created_crush_rules) {
+      const int id = newcrush.get_rule_id(name);
+      if (id < 0 || id == default_rule ||
+          other_pool(-1, [id](const pg_pool_t& p) {
+            return p.crush_rule == id;
+          })) {
+        continue;
+      }
+      dout(10) << __func__ << " removing crush rule " << name
+               << " of a failed command" << dendl;
+      if (newcrush.remove_rule(id) == 0) {
+        rule_removed = true;
+      }
+    }
+    op->created_crush_rules.clear();
+    if (rule_removed) {
+      pending_inc.crush.clear();
+      newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
+      removed = true;
+    }
+  }
+  for (const auto& name : op->created_ec_profiles) {
+    if (!osdmap.has_erasure_code_profile(name) ||
+        pending_inc.has_erasure_code_profile(name) ||
+        erasure_code_profile_removal_pending(name) ||
+        other_pool(-1, [&name](const pg_pool_t& p) {
+          return p.is_erasure() && p.erasure_code_profile == name;
+        })) {
+      continue;
+    }
+    dout(10) << __func__ << " removing erasure code profile " << name
+             << " of a failed command" << dendl;
+    pending_inc.old_erasure_code_profiles.push_back(name);
+    removed = true;
+  }
+  op->created_ec_profiles.clear();
+  for (const auto& [renamed, name] : op->renamed_ec_profiles) {
+    if (!osdmap.has_erasure_code_profile(renamed) ||
+        pending_inc.has_erasure_code_profile(name) ||
+        other_pool(-1, [&name](const pg_pool_t& p) {
+          return p.is_erasure() && p.erasure_code_profile == name;
+        })) {
+      continue;
+    }
+    dout(10) << __func__ << " renaming erasure code profile " << renamed
+             << " back to " << name << " for a failed command" << dendl;
+    pending_inc.set_erasure_code_profile(
+      name, osdmap.get_erasure_code_profile(renamed));
+    for (const auto& [id, p] : osdmap.get_pools()) {
+      if (have_pg_pool(id) &&
+          std::as_const(*this).get_pg_pool(id).erasure_code_profile ==
+            renamed) {
+        pg_pool_t& pending = get_pg_pool(id);
+        pending.erasure_code_profile = name;
+        pending.last_change = pending_inc.epoch;
+      }
+    }
+    pending_inc.old_erasure_code_profiles.push_back(renamed);
+    removed = true;
+  }
+  op->renamed_ec_profiles.clear();
+  return removed;
+}
+
+// A pool over zones needs a rule that places it in num_zones buckets of the
+// zone type, with its share of the size in each.
+int OSDMonitor::check_rule_places_pool(int rule, unsigned pool_type,
+                                       int64_t num_zones,
+                                       const string& zone_failure_domain,
+                                       unsigned size, ostream *ss)
+{
+  CrushWrapper newcrush = _get_pending_crush();
+  const char *name = newcrush.get_rule_name(rule);
+  const string rule_name = name ? name : stringify(rule);
+  if (!crush_rule_suits_pool(newcrush, rule, pool_type, num_zones,
+                             zone_failure_domain, osdmap.pools)) {
+    *ss << "crush rule " << rule_name
+        << " does not place the pool in " << num_zones << " buckets of type "
+        << zone_failure_domain;
+    return -EINVAL;
+  }
+  const unsigned zone_size = size / num_zones;
+  if (rule_items_per_zone(newcrush, rule,
+                          newcrush.get_type_id(zone_failure_domain),
+                          size) != int(zone_size)) {
+    *ss << "crush rule " << rule_name
+        << " does not place " << zone_size << " items in each "
+        << zone_failure_domain;
+    return -EINVAL;
+  }
+  return 0;
+}
+
+int OSDMonitor::update_nonprimary_shards(pg_pool_t& p, ostream *ss)
+{
+  if (!p.is_erasure() || !p.has_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS)) {
+    return 0;
+  }
+  ErasureCodeInterfaceRef erasure_code;
+  if (int r = get_erasure_code(p.erasure_code_profile, &erasure_code, ss);
+      r < 0) {
+    return r;
+  }
+  p.nonprimary_shards = ECUtil::nonprimary_shards(
+    erasure_code->get_data_chunk_count(),
+    erasure_code->get_coding_chunk_count(),
+    erasure_code->get_chunk_mapping(), p.get_num_zones());
+  return 0;
+}
+
+// The zone failure domain of a pool going to zones with CRUSH rule rule:
+// --zone_failure_domain, else the rule's, else dflt
+static string num_zones_zone_failure_domain(
+    const cmdmap_t& cmdmap, const CrushWrapper& crush, int rule,
+    const string& dflt)
+{
+  if (string given; cmd_getval(cmdmap, "zone_failure_domain", given)) {
+    return given;
+  }
+  CrushWrapper::rule_placement_t placement;
+  ostringstream ignored;
+  if (crush.get_rule_placement(rule, true, &placement, &ignored) == 0) {
+    return crush.get_type_name(placement.zone_type);
+  }
+  return dflt;
+}
+
+int OSDMonitor::num_zones_placement(
+    const cmdmap_t& cmdmap, const CrushWrapper& crush, const pg_pool_t& p,
+    const string& dflt_zone_failure_domain, NumZonesPlacement *placement,
+    ostream *ss)
+{
+  const bool no_class = cmd_getval_or<bool>(cmdmap, "no_class", false);
+  // a pool that kept one zone at the commit has a rule over zones
+  const bool zones = p.is_stretch_pool() || p.get_num_zones() > 1;
+  CrushWrapper::rule_placement_t from_rule;
+  ostringstream why;
+  placement->zone_failure_domain = dflt_zone_failure_domain;
+  if (crush.get_rule_placement(p.crush_rule, zones, &from_rule, &why) == 0) {
+    placement->root = crush.get_item_name(from_rule.root);
+    if (zones) {
+      placement->zone_failure_domain =
+        crush.get_type_name(from_rule.zone_type);
+    }
+    placement->osd_failure_domain = crush.get_type_name(from_rule.osd_type);
+    placement->device_class = from_rule.device_class;
+  } else if (!cmdmap.contains("root") ||
+             !cmdmap.contains("osd_failure_domain") ||
+             (!cmdmap.contains("class") && !no_class)) {
+    *ss << "cannot read the placement of its CRUSH rule: " << why.str()
+        << "; give 'ceph osd pool set <pool> num_zones' the new rule with "
+        << "--crush_rule, or its placement with --root, --osd_failure_domain "
+        << "and --class or --no-class";
+    return -EINVAL;
+  }
+  cmd_getval(cmdmap, "root", placement->root);
+  cmd_getval(cmdmap, "zone_failure_domain", placement->zone_failure_domain);
+  cmd_getval(cmdmap, "osd_failure_domain", placement->osd_failure_domain);
+  cmd_getval(cmdmap, "class", placement->device_class);
+  if (no_class) {
+    placement->device_class.clear();
+  }
+  return 0;
+}
+
+static string replica_rule_name(const string& poolstr, int64_t replica)
+{
+  return poolstr + "-replica-" + stringify(replica);
+}
+
+int OSDMonitor::prepare_replica_crush_rule(
+    const string& poolstr, const pg_pool_t& p, int64_t replica,
+    int *crush_rule, ostream *ss)
+{
+  // the copies in each zone are in the rule: a new rule, of the same
+  // placement
+  CrushWrapper crush = _get_pending_crush();
+  CrushWrapper::rule_placement_t placement;
+  ostringstream why;
+  if (int r = crush.get_rule_placement(p.crush_rule, true, &placement, &why);
+      r < 0) {
+    *ss << "pool '" << poolstr << "': cannot read the placement of its CRUSH "
+        << "rule to change its replica: " << why.str();
+    return r;
+  }
+  const string name = replica_rule_name(poolstr, replica);
+  const int err = crush_rule_create_replica(
+    name, crush.get_item_name(placement.root), p.get_num_zones(), replica,
+    crush.get_type_name(placement.zone_type),
+    crush.get_type_name(placement.osd_type), placement.device_class, false,
+    crush_rule, ss);
+  return handle_crush_rule_creation_result(err, name);
+}
+
+int OSDMonitor::prepare_num_zones_crush_rule(
+    const cmdmap_t& cmdmap, const string& poolstr, int64_t n,
+    const pg_pool_t& p, int *crush_rule, ostream *ss)
+{
+  *crush_rule = -1;
+  // a rule named with --crush_rule must exist, whatever the pool type
+  if (const string given = cmd_getval_or<string>(cmdmap, "crush_rule", "");
+      !given.empty()) {
+    return get_crush_rule(given, crush_rule, ss);
+  }
+  if (cmd_getval_or<bool>(cmdmap, "no_class", false) &&
+      cmdmap.contains("class")) {
+    *ss << "cannot specify both --class and --no-class";
+    return -EINVAL;
+  }
+  const PoolCreateParams d = load_pool_defaults(g_conf());
+  NumZonesPlacement placement;
+  ostringstream why;
+  if (int r = num_zones_placement(cmdmap, _get_pending_crush(), p,
+                                  d.zone_failure_domain, &placement, &why);
+      r < 0) {
+    *ss << "pool '" << poolstr << "': " << why.str();
+    return r;
+  }
+  const bool erasure = p.is_erasure();
+  const bool zones = n > 1;
+  return prepare_pool_crush_rule(
+    p.get_type(), poolstr, erasure ? p.erasure_code_profile : "",
+    erasure ? poolstr + (zones ? "-stretch" : "-single-zone") : "", n,
+    placement.root,
+    zones ? cmd_getval_or<int64_t>(cmdmap, "replica", d.replica) : 0,
+    zones ? placement.zone_failure_domain : "", placement.osd_failure_domain,
+    placement.device_class,
+    cmdmap.contains("root") || cmdmap.contains("osd_failure_domain") ||
+      cmdmap.contains("class") ||
+      cmd_getval_or<bool>(cmdmap, "no_class", false),
+    crush_rule, ss);
+}
+
+// The pg_temp, primary_temp and pg_upmap of the pool's PGs name an OSD for
+// each position of the acting set, and those of an erasure coded pool must
+// match its size. Drop the pg_temp and primary_temp. A pg_upmap is dropped
+// when the size grows, and cut to the new size when it shrinks, so that the
+// positions that stay keep their OSDs.
+void OSDMonitor::clear_pool_mappings_of_size(const OSDMap& osdmap,
+                                             OSDMap::Incremental& inc,
+                                             int64_t pool, unsigned old_size,
+                                             unsigned new_size)
+{
+  for (auto p = osdmap.pg_temp->begin(); p != osdmap.pg_temp->end(); ++p) {
+    if (p->first.pool() == pool) {
+      inc.new_pg_temp[p->first].clear();
+    }
+  }
+  for (auto& [pgid, osds] : inc.new_pg_temp) {
+    if (pgid.pool() == pool) {
+      osds.clear();
+    }
+  }
+  for (auto p = osdmap.primary_temp->begin(); p != osdmap.primary_temp->end();
+       ++p) {
+    if (p->first.pool() == pool) {
+      inc.new_primary_temp[p->first] = -1;
+    }
+  }
+  for (auto& [pgid, osd] : inc.new_primary_temp) {
+    if (pgid.pool() == pool) {
+      osd = -1;
+    }
+  }
+  if (new_size > old_size) {
+    for (const auto& [pgid, osds] : osdmap.pg_upmap) {
+      if (pgid.pool() == pool) {
+        inc.old_pg_upmap.insert(pgid);
+      }
+    }
+    std::erase_if(inc.new_pg_upmap, [pool](const auto& i) {
+      return i.first.pool() == pool;
+    });
+    return;
+  }
+  for (const auto& [pgid, osds] : osdmap.pg_upmap) {
+    if (pgid.pool() == pool && osds.size() > new_size &&
+        !inc.new_pg_upmap.contains(pgid) && !inc.old_pg_upmap.contains(pgid)) {
+      inc.new_pg_upmap[pgid].assign(osds.begin(), osds.begin() + new_size);
+    }
+  }
+  for (auto& [pgid, osds] : inc.new_pg_upmap) {
+    if (pgid.pool() == pool && osds.size() > new_size) {
+      osds.resize(new_size);
+    }
+  }
+}
+
+int OSDMonitor::prepare_command_pool_set_num_zones(
+    const cmdmap_t& cmdmap, int64_t pool, const string& poolstr, int64_t n,
+    const string& val, const string& interr, pg_pool_t& p, stringstream& ss)
+{
+  if (interr.length()) {
+    ss << "error parsing int value '" << val << "': " << interr;
+    return -EINVAL;
+  }
+  if (!num_zones_supported()) {
+    ss << "num_zones cannot be changed until " << num_zones_upgrade_hint();
+    return -EPERM;
+  }
+  if (n < 1) {
+    ss << "num_zones must be at least 1";
+    return -EINVAL;
+  }
+  const int64_t old_num_zones = p.get_num_zones();
+  const int old_crush_rule = p.crush_rule;
+  const unsigned old_size = p.size;
+  // a pool that kept one zone at the commit is still stretched
+  const bool kept_one_zone = keeps_one_zone(osdmap, p);
+  if (n == old_num_zones && !kept_one_zone) {
+    return 0;
+  }
+  if (n > 2) {
+    ss << "num_zones must be 1 or 2";
+    return -EINVAL;
+  }
+  if (old_num_zones < 1) {
+    ss << "pool num_zones must be at least 1";
+    return -EINVAL;
+  }
+  if (int r = check_size_change(p, &ss); r < 0) {
+    return r;
+  }
+
+  if ((old_num_zones > 1 || kept_one_zone) && n == 1) {
+    if (p.is_stretch_pool()) {
+      // an erasure coded PG keeps only the shards of its first zone
+      if (p.is_erasure() &&
+          !cmd_getval_or<bool>(cmdmap, "yes_i_really_mean_it", false)) {
+        ss << "num_zones 1 takes erasure coded pool '" << poolstr
+           << "' out of stretch mode and can leave PGs unavailable; see "
+           << unstretch_ec_pool_doc << ". Pool migration can move the data "
+           << "to a pool in one zone instead. Pass --yes-i-really-mean-it to "
+           << "proceed anyway.";
+        return -EPERM;
+      }
+      // an individual stretch pool leaves stretch mode, if off, as it is
+      const bool last_stretch_pool = stretch_mode_enabled_or_pending() &&
+        !other_pool(pool, [](const pg_pool_t& p) {
+          return p.is_stretch_pool();
+        });
+      if (last_stretch_pool && !mon.monmon()->is_writeable()) {
+        dout(10) << __func__ << " " << poolstr
+                 << " waiting for monmap to clear stretch mode" << dendl;
+        return -EAGAIN;
+      }
+      int crush_rule = -1;
+      int err = prepare_num_zones_crush_rule(cmdmap, poolstr, n, p,
+                                             &crush_rule, &ss);
+      if (err) {
+        return err;
+      }
+      if (!osdmap.crush->rule_valid_for_pool_type(crush_rule, p.get_type())) {
+        ss << "replacement CRUSH rule type does not match pool";
+        return -EINVAL;
+      }
+      p.peering_crush_bucket_count = 0;
+      p.peering_crush_bucket_target = 0;
+      p.peering_crush_bucket_barrier = 0;
+      p.peering_crush_mandatory_member = CRUSH_ITEM_NONE;
+      if (p.type == pg_pool_t::TYPE_REPLICATED) {
+        // 3, as disable_stretch_mode gives a pool over zones
+        const auto size = cmd_getval_or<int64_t>(
+          cmdmap, "replica",
+          kept_one_zone ? LOCAL_REPLICA : load_pool_defaults(g_conf()).replica);
+        if (size < 1 || size > std::numeric_limits<decltype(p.size)>::max()) {
+          ss << "default pool size exceeds the supported range";
+          return -ERANGE;
+        }
+        if (int r = check_pool_replica_copies(size, "replica", &ss); r < 0) {
+          return r;
+        }
+        if (size == 1) {
+          if (int r = check_size_one(
+                g_conf().get_val<bool>("mon_allow_pool_size_one"),
+                cmd_getval_or<bool>(cmdmap, "yes_i_really_mean_it", false),
+                &ss); r < 0) {
+            return r;
+          }
+        }
+        p.size = size;
+        p.min_size = g_conf().get_osd_pool_default_min_size(p.size);
+        p.replica = p.size;
+      } else if (p.type == pg_pool_t::TYPE_ERASURE) {
+        ErasureCodeInterfaceRef erasure_code;
+        stringstream tmp;
+        int err = get_erasure_code(p.erasure_code_profile, &erasure_code, &tmp);
+        if (err == 0) {
+          if (erasure_code->get_chunk_count() >
+              std::numeric_limits<decltype(p.size)>::max()) {
+            ss << "resulting pool size exceeds the maximum supported value";
+            return -ERANGE;
+          }
+          p.size = erasure_code->get_chunk_count();
+          p.min_size = erasure_code->get_data_chunk_count() +
+                       std::min<int>(1, erasure_code->get_coding_chunk_count() - 1);
+        } else {
+          ss << "Failed to get erasure code profile for unstretching: " << tmp.str();
+          return err;
+        }
+      } else {
+        ss << "unknown pool type " << p.type;
+        return -EINVAL;
+      }
+      int r = check_pg_num(pool, p.get_pg_num(), p.size, crush_rule, &ss);
+      if (r < 0) {
+        return r;
+      }
+      p.num_zones = 1;
+      p.crush_rule = crush_rule;
+      if (int r = update_nonprimary_shards(p, &ss); r < 0) {
+        return r;
+      }
+      ss << "pool unstretched (num_zones=1); ";
+      if (last_stretch_pool) {
+        mon.monmon()->clear_stretch_mode_state();
+        pending_inc.change_stretch_mode = true;
+        pending_inc.stretch_mode_enabled = false;
+        pending_inc.new_stretch_bucket_count = 0;
+        pending_inc.new_degraded_stretch_mode = 0;
+        pending_inc.new_stretch_mode_bucket = 0;
+        pending_inc.new_recovering_stretch_mode = 0;
+      }
+    } else {
+      ss << "Error: num_zones > 1 but pool is not a stretch pool";
+      return -EINVAL;
+    }
+  } else if (old_num_zones == 1 && n > 1) {
+    // a pool that kept one zone at the commit gets its zones here
+    if (p.is_stretch_pool() && !kept_one_zone) {
+      ss << "Error: num_zones == 1 but pool is already stretched";
+      return -EINVAL;
+    }
+    if (int r = check_no_legacy_individual_stretch_pools(pool, &ss); r) {
+      return r;
+    }
+    if (n == 2 && !mon.monmon()->pending_map.stretch_mode_enabled &&
+        !mon.monmon()->is_writeable()) {
+      dout(10) << __func__ << " " << poolstr
+               << " waiting for monmap to enable stretch mode" << dendl;
+      return -EAGAIN;
+    }
+    const PoolCreateParams d = load_pool_defaults(g_conf());
+    int crush_rule = -1;
+
+    if (p.type == pg_pool_t::TYPE_REPLICATED) {
+      const int64_t replica = cmd_getval_or<int64_t>(
+          cmdmap, "replica", d.replica);
+      if (replica < 1) {
+        ss << "replica must be at least 1";
+        return -EINVAL;
+      }
+      if (int r = check_pool_replica_copies(replica, "replica", &ss); r < 0) {
+        return r;
+      }
+      if (replica > std::numeric_limits<decltype(p.replica)>::max() ||
+          n > std::numeric_limits<decltype(p.size)>::max() / replica) {
+        ss << "resulting pool size exceeds the maximum supported value";
+        return -ERANGE;
+      }
+      int err = prepare_num_zones_crush_rule(cmdmap, poolstr, n, p,
+                                             &crush_rule, &ss);
+      if (err) return err;
+      p.replica = replica;
+    } else if (p.type == pg_pool_t::TYPE_ERASURE) {
+      if (p.erasure_code_profile.empty()) {
+        ss << "pool has no erasure_code_profile set";
+        return -EINVAL;
+      }
+      if (!p.has_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS)) {
+        ss << "pool '" << poolstr << "' is a legacy EC pool, which cannot be "
+           << "stretched; convert it to FastEC first with 'ceph osd pool set "
+           << poolstr << " allow_ec_optimizations true'";
+        return -EINVAL;
+      }
+      int err = prepare_num_zones_crush_rule(cmdmap, poolstr, n, p,
+                                             &crush_rule, &ss);
+      if (err) return err;
+    } else {
+      ss << "unknown pool type " << p.type;
+      return -EINVAL;
+    }
+
+    CrushWrapper& crush = _get_stable_crush();
+    const string zone_failure_domain = num_zones_zone_failure_domain(
+      cmdmap, crush, crush_rule, d.zone_failure_domain);
+    int barrier_id = crush.get_type_id(zone_failure_domain);
+    if (barrier_id < 0) {
+      ss << "zone_failure_domain '" << zone_failure_domain << "' is not valid";
+      return -EINVAL;
+    }
+    if (!crush.rule_valid_for_pool_type(crush_rule, p.get_type())) {
+      ss << "CRUSH rule type does not match pool";
+      return -EINVAL;
+    }
+    // a pool joining stretch mode must divide the cluster as stretch mode does
+    if (stretch_mode_enabled_or_pending()) {
+      CrushWrapper newcrush = _get_pending_crush();
+      int r = validate_joining_pool(newcrush, crush_rule, zone_failure_domain,
+                                    pool, &ss);
+      if (r) return r;
+    }
+    unsigned size, min_size;
+    int replica_copy = p.replica;
+    int err = prepare_pool_size(p.get_type(), p.erasure_code_profile, 0,
+                  replica_copy, n, &size, &min_size, &ss);
+    if (err) return err;
+    if (size < 1 || size > std::numeric_limits<decltype(p.size)>::max() ||
+        min_size < 1 || min_size > size) {
+      ss << "resulting pool size or min_size exceeds the supported range";
+      return -ERANGE;
+    }
+    if (int r = check_rule_places_pool(crush_rule, p.get_type(), n,
+                                       zone_failure_domain, size, &ss); r) {
+      return r;
+    }
+    if (size != p.size || crush_rule != old_crush_rule) {
+      int r = check_pg_num(pool, p.get_pg_num(), size, crush_rule, &ss);
+      if (r < 0) return r;
+    }
+    p.size = size;
+    p.min_size = min_size;
+    p.num_zones = n;
+    if (int r = update_nonprimary_shards(p, &ss); r < 0) {
+      return r;
+    }
+    p.peering_crush_bucket_barrier = barrier_id;
+    p.peering_crush_bucket_count = n;
+    p.peering_crush_bucket_target = n;
+    p.peering_crush_mandatory_member = CRUSH_ITEM_NONE;
+    p.crush_rule = crush_rule;
+    if (n == 2) {
+      bool pending_monmap_stretch_enabled = mon.monmon()->pending_map.stretch_mode_enabled;
+      CrushWrapper pending_crush = _get_pending_crush();
+      stringstream monmap_ss;
+      bool monmap_okay = false;
+      int monmap_errcode = 0;
+      if (int r = validate_monitor_stretch(zone_failure_domain, pending_crush,
+                                           &ss); r) {
+        return r;
+      }
+      set<pg_pool_t*> pools_to_configure;
+      pools_to_configure.insert(&p);
+      stringstream osd_ss;
+      bool osd_okay = false;
+      int osd_errcode = 0;
+      try_enable_stretch_mode(
+          osd_ss, &osd_okay, &osd_errcode, false, zone_failure_domain, n,
+          pools_to_configure, "", pending_crush, false);
+      if (!osd_okay) {
+        ss << "Failed to validate pool stretch mode: " << osd_ss.str();
+        return osd_errcode;
+      }
+      // the MonMap and the pool commit together, in one Paxos round
+      if (!pending_monmap_stretch_enabled) {
+        monmap_ss.str("");
+        mon.monmon()->try_enable_stretch_mode(
+            monmap_ss, &monmap_okay, &monmap_errcode, true, "",
+            zone_failure_domain, pending_crush);
+        ceph_assert(monmap_okay == true);
+        request_proposal(mon.monmon());
+        force_immediate_propose();
+      }
+      osd_ss.str("");
+      try_enable_stretch_mode(
+          osd_ss, &osd_okay, &osd_errcode, true, zone_failure_domain, n,
+          pools_to_configure, "", pending_crush, false);
+      ceph_assert(osd_okay == true);
+      dout(20) << __func__ << " enabled stretch mode for pool " << poolstr
+               << " across " << n << " " << zone_failure_domain << dendl;
+    }
+    ss << "pool transitioned to stretch mode (num_zones=" << n << ")";
+    ss << "; pool size adjusted to " << (int)p.size;
+    if (p.type == pg_pool_t::TYPE_REPLICATED) {
+      ss << " (" << n << " zones * "
+         << static_cast<unsigned>(p.replica) << " replicas)";
+    } else if (p.type == pg_pool_t::TYPE_ERASURE) {
+      ErasureCodeInterfaceRef erasure_code;
+      stringstream tmp;
+      int ec_err = get_erasure_code(p.erasure_code_profile, &erasure_code, &tmp);
+      if (ec_err == 0) {
+        ss << " (" << n << " zones * " << erasure_code->get_chunk_count() << " chunks)";
+      }
+    }
+    ss << "; ";
+  }
+  if (p.crush_rule != old_crush_rule) {
+    maybe_remove_unused_crush_rule(pool, old_crush_rule);
+  }
+  if (p.size != old_size) {
+    clear_pool_mappings_of_size(osdmap, pending_inc, pool, old_size, p.size);
+  }
+  return 0;
+}
+
+int OSDMonitor::prepare_command_pool_set_replica(
+    int64_t pool, const string& poolstr, int64_t n, const string& val,
+    const string& interr, pg_pool_t& p, stringstream& ss, bool force)
+{
+  if (interr.length()) {
+    ss << "error parsing int value '" << val << "': " << interr;
+    return -EINVAL;
+  }
+  if (n < 1) {
+    ss << "replica must be at least 1";
+    return -EINVAL;
+  }
+  if (p.type != pg_pool_t::TYPE_REPLICATED) {
+    ss << "replica is only applicable to replicated pools";
+    return -EACCES;
+  }
+  int64_t num_zones = p.get_num_zones();
+  if (num_zones < 1) {
+    ss << "replica can only be set when num_zones > 0";
+    return -EINVAL;
+  }
+  // the limits of 'osd pool set size'
+  if (int r = check_size_change(p, &ss); r < 0) {
+    return r;
+  }
+  if (int r = check_pool_replica_copies(n, "replica", &ss); r < 0) {
+    return r;
+  }
+  if (num_zones * n == 1) {
+    if (int r = check_size_one(
+          g_conf().get_val<bool>("mon_allow_pool_size_one"), force, &ss);
+        r < 0) {
+      return r;
+    }
+  }
+
+  if (n > std::numeric_limits<decltype(p.replica)>::max()) {
+    ss << "replica exceeds the maximum supported value";
+    return -ERANGE;
+  }
+  const auto max_pool_size = std::numeric_limits<decltype(p.size)>::max();
+  if (num_zones > max_pool_size / n) {
+    ss << "resulting pool size exceeds the maximum supported value";
+    return -ERANGE;
+  }
+
+  int64_t new_size = num_zones * n;
+  int new_crush_rule = p.crush_rule;
+  const int old_crush_rule = p.crush_rule;
+  const bool replica_changed = n != p.replica;
+
+  if (num_zones > 1 && replica_changed) {
+    if (int r = prepare_replica_crush_rule(poolstr, p, n, &new_crush_rule,
+                                           &ss); r) {
+      return r;
+    }
+  }
+
+  if (new_size != p.size || new_crush_rule != p.crush_rule) {
+    int r = check_pg_num(pool, p.get_pg_num(), new_size, new_crush_rule, &ss);
+    if (r < 0) return r;
+  }
+
+  p.replica = n;
+  p.size = new_size;
+  p.crush_rule = new_crush_rule;
+  // as ceph osd pool set <pool> size does
+  p.min_size = g_conf().get_osd_pool_default_min_size(p.replica);
+  ss << "set replica to " << static_cast<unsigned>(p.replica)
+     << ", size set to " << static_cast<unsigned>(p.size) << "; ";
+  if (new_crush_rule != old_crush_rule) {
+    maybe_remove_unused_crush_rule(pool, old_crush_rule);
+  }
+  return 0;
 }
 
 int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
                                          stringstream& ss)
 {
+  // MonMap changes must not commit before the corresponding pool is staged.
+  struct Plugger {
+    Paxos& paxos;
+    explicit Plugger(Paxos& p) : paxos(p) {
+      paxos.plug();
+    }
+    ~Plugger() {
+      paxos.unplug();
+    }
+  } plugger(paxos);
+
   string poolstr;
   cmd_getval(cmdmap, "pool", poolstr);
   int64_t pool = osdmap.lookup_pg_pool_name(poolstr.c_str());
@@ -8238,6 +10933,23 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
   }
   string var;
   cmd_getval(cmdmap, "var", var);
+  // the names that ceph osd pool create also takes
+  if (var == "rule") {
+    var = "crush_rule";
+  } else if (var == "autoscale_mode") {
+    var = "pg_autoscale_mode";
+  }
+  if (var != "num_zones") {
+    for (const char *opt : {"replica", "crush_rule", "zone_failure_domain",
+                            "osd_failure_domain", "root", "class",
+                            "no_class"}) {
+      if (cmdmap.count(opt)) {
+        ss << "--" << (opt == "no_class"sv ? "no-class" : opt)
+           << " is only for 'ceph osd pool set <pool> num_zones'";
+        return -EINVAL;
+      }
+    }
+  }
 
   pg_pool_t p = *osdmap.get_pg_pool(pool);
   if (pending_inc.new_pools.count(pool))
@@ -8289,46 +11001,66 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     return -EACCES;
   }
 
+  if (!p.is_replicated() &&
+      (var == "read_ratio")) {
+    return -EACCES;
+  }
+
+  // the pools of a migration keep their PG counts until it is done
+  if ((var == "pg_num" || var == "pg_num_actual" ||
+       var == "pgp_num" || var == "pgp_num_actual") &&
+      p.is_migrating()) {
+    ss << "pool " << var << " change is disabled while the pool is migrating";
+    return -EPERM;
+  }
+
   if (var == "size") {
-    if (p.has_flag(pg_pool_t::FLAG_NOSIZECHANGE)) {
-      ss << "pool size change is disabled; you must unset nosizechange flag for the pool first";
-      return -EPERM;
+    if (int r = check_size_change(p, &ss); r < 0) {
+      return r;
     }
     if (p.type == pg_pool_t::TYPE_ERASURE) {
       ss << "can not change the size of an erasure-coded pool";
       return -ENOTSUP;
     }
+    if (p.get_num_zones() > 1) {
+      // tools that apply a pool's settings again set the size it has
+      if (!interr.length() && n == p.get_size()) {
+        return 0;
+      }
+      ss << "cannot set 'size' for stretch pools (num_zones=" << p.get_num_zones()
+         << "); use 'replica' parameter instead";
+      return -EINVAL;
+    }
     if (interr.length()) {
       ss << "error parsing integer value '" << val << "': " << interr;
       return -EINVAL;
     }
-    if (n <= 0 || n > 10) {
-      ss << "pool size must be between 1 and 10";
-      return -EINVAL;
+    if (int r = check_pool_replica_copies(n, "pool size", &ss); r < 0) {
+      return r;
     }
     if (n == 1) {
-      if (!g_conf().get_val<bool>("mon_allow_pool_size_one")) {
-	ss << "configuring pool size as 1 is disabled by default.";
-	return -EPERM;
-      }
-      bool sure = false;
-      cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
-      if (!sure) { ss << "WARNING: setting pool size 1 could lead to data loss "
-	"without recovery. If you are *ABSOLUTELY CERTAIN* that is what you want, "
-	  "pass the flag --yes-i-really-mean-it.";
-	return -EPERM;
+      if (int r = check_size_one(
+            g_conf().get_val<bool>("mon_allow_pool_size_one"),
+            cmd_getval_or<bool>(cmdmap, "yes_i_really_mean_it", false), &ss);
+          r < 0) {
+        return r;
       }
     }
-    if (osdmap.crush->get_rule_type(p.get_crush_rule()) != (int)p.type) {
+    if (!osdmap.crush->rule_valid_for_pool_type(p.get_crush_rule(), p.type)) {
       ss << "crush rule " << p.get_crush_rule() << " type does not match pool";
       return -EINVAL;
     }
-    int r = check_pg_num(pool, p.get_pg_num(), n, p.get_crush_rule(), &ss);
-    if (r < 0) {
-      return r;
+    if (n > p.size) {
+      // only when increasing pool size
+      int r = check_pg_num(pool, p.get_pg_num(), n, p.get_crush_rule(), &ss);
+      if (r < 0) {
+        return r;
+      }
     }
     p.size = n;
     p.min_size = g_conf().get_osd_pool_default_min_size(p.size);
+    // When setting size directly (legacy) in a single zone, update replica to match size.
+    p.replica = n;
   } else if (var == "min_size") {
     if (p.has_flag(pg_pool_t::FLAG_NOSIZECHANGE)) {
       ss << "pool min size change is disabled; you must unset nosizechange flag for the pool first";
@@ -8340,29 +11072,52 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     }
 
     if (p.type != pg_pool_t::TYPE_ERASURE) {
-      if (n < 1 || n > p.size) {
-	ss << "pool min_size must be between 1 and size, which is set to " << (int)p.size;
-	return -EINVAL;
+      // min_size counts the copies in each zone
+      const unsigned replica = p.replica ? p.replica : p.size;
+      if (n < 1 || n > replica) {
+        ss << "pool min_size must be between 1 and replica, which is set to "
+           << replica;
+        return -EINVAL;
       }
     } else {
        ErasureCodeInterfaceRef erasure_code;
        int k;
+       int k_plus_m;
        stringstream tmp;
        int err = get_erasure_code(p.erasure_code_profile, &erasure_code, &tmp);
        if (err == 0) {
 	 k = erasure_code->get_data_chunk_count();
+         k_plus_m = erasure_code->get_chunk_count();
        } else {
 	 ss << __func__ << " get_erasure_code failed: " << tmp.str();
 	 return err;
        }
-
-       if (n < k || n > p.size) {
-	 ss << "pool min_size must be between " << k << " and size, which is set to " << (int)p.size;
+       if (n < k || n > k_plus_m) {
+         ss << "pool min_size must be between k=" << k << " and k+m=" << k_plus_m << " (inclusively)";
 	 return -EINVAL;
        }
     }
     p.min_size = n;
   } else if (var == "pg_num_actual") {
+    if (p.has_flag(pg_pool_t::FLAG_NOPGCHANGE)) {
+      ss << "pool pg_num change is disabled; you must unset nopgchange flag for the pool first";
+      return -EPERM;
+    }
+    // check for Crimson pools
+    // pg merging is only supported when explicitly enabled per-pool (crimson_allow_pg_merge)
+    if (p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
+      if (n < (int)p.get_pg_num()) {
+        if (!p.has_flag(pg_pool_t::FLAG_CRIMSON_ALLOW_PG_MERGE)) {
+          ss << "crimson-osd does not support decreasing pg_num_actual (shrinking) "
+             << "unless the pool flag crimson_allow_pg_merge is set";
+          return -ENOTSUP;
+        }
+      }
+      if (n > (int)p.get_pg_num() && !g_conf().get_val<bool>("crimson_allow_pg_split")) {
+        ss << "crimson_allow_pg_split is false; pg_num_actual increase denied";
+        return -EPERM;
+      }
+    }
     if (interr.length()) {
       ss << "error parsing integer value '" << val << "': " << interr;
       return -EINVAL;
@@ -8414,6 +11169,21 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << "pool pg_num change is disabled; you must unset nopgchange flag for the pool first";
       return -EPERM;
     }
+    // check for Crimson pools
+    // pg merging is only supported when explicitly enabled per-pool (crimson_allow_pg_merge)
+    if (p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
+      if (n < (int)p.get_pg_num_target()) {
+        if (!p.has_flag(pg_pool_t::FLAG_CRIMSON_ALLOW_PG_MERGE)) {
+          ss << "crimson-osd does not support decreasing pg_num "
+             << "unless the pool flag crimson_allow_pg_merge is set";
+          return -ENOTSUP;
+        }
+      }
+      if (n > (int)p.get_pg_num_target() && !g_conf().get_val<bool>("crimson_allow_pg_split")) {
+        ss << "crimson_allow_pg_split is false; pg_num increase denied for crimson pool";
+        return -EPERM;
+      }
+    }
     if (interr.length()) {
       ss << "error parsing integer value '" << val << "': " << interr;
       return -EINVAL;
@@ -8460,7 +11230,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     }
     if (osdmap.require_osd_release < ceph_release_t::nautilus) {
       // pre-nautilus osdmap format; increase pg_num directly
-      assert(n > (int)p.get_pg_num());
+      ceph_assert(n > (int)p.get_pg_num());
       // force pre-nautilus clients to resend their ops, since they
       // don't understand pg_num_target changes form a new interval
       p.last_force_op_resend_prenautilus = pending_inc.epoch;
@@ -8482,6 +11252,21 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     if (p.has_flag(pg_pool_t::FLAG_NOPGCHANGE)) {
       ss << "pool pgp_num change is disabled; you must unset nopgchange flag for the pool first";
       return -EPERM;
+    }
+    // check for Crimson pools
+    // pg merging is only supported when explicitly enabled per-pool (crimson_allow_pg_merge)
+    if (p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
+      if (n < (int)p.get_pgp_num()) {
+        if (!p.has_flag(pg_pool_t::FLAG_CRIMSON_ALLOW_PG_MERGE)) {
+          ss << "crimson-osd does not support decreasing pgp_num_actual "
+             << "unless the pool flag crimson_allow_pg_merge is set";
+          return -ENOTSUP;
+        }
+      }
+      if (n > (int)p.get_pgp_num() && !g_conf().get_val<bool>("crimson_allow_pg_split")) {
+        ss << "crimson_allow_pg_split is false; pgp_num_actual increase denied";
+        return -EPERM;
+      }
     }
     if (interr.length()) {
       ss << "error parsing integer value '" << val << "': " << interr;
@@ -8505,6 +11290,21 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     if (p.has_flag(pg_pool_t::FLAG_NOPGCHANGE)) {
       ss << "pool pgp_num change is disabled; you must unset nopgchange flag for the pool first";
       return -EPERM;
+    }
+    // check for Crimson pools
+    // pg merging is only supported when explicitly enabled per-pool (crimson_allow_pg_merge)
+    if (p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
+      if (n < (int)p.get_pgp_num_target()) {
+        if (!p.has_flag(pg_pool_t::FLAG_CRIMSON_ALLOW_PG_MERGE)) {
+          ss << "crimson-osd does not support decreasing pgp_num "
+             << "unless the pool flag crimson_allow_pg_merge is set";
+          return -ENOTSUP;
+        }
+      }
+      if (n > (int)p.get_pgp_num_target() && !g_conf().get_val<bool>("crimson_allow_pg_split")) {
+        ss << "crimson_allow_pg_split is false; pgp_num increase denied";
+        return -EPERM;
+      }
     }
     if (interr.length()) {
       ss << "error parsing integer value '" << val << "': " << interr;
@@ -8545,19 +11345,45 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << cpp_strerror(id);
       return -ENOENT;
     }
-    if (osdmap.crush->get_rule_type(id) != (int)p.get_type()) {
+    if (crush_rule_removal_pending(val, id)) {
+      return -EAGAIN;
+    }
+    if (!osdmap.crush->rule_valid_for_pool_type(id, p.get_type())) {
       ss << "crush rule " << id << " type does not match pool";
       return -EINVAL;
+    }
+    if (osdmap.stretch_zones() && keeps_one_zone(osdmap, p)) {
+      ss << "pool '" << poolstr << "' kept one zone when the upgrade was "
+         << "committed and is still stretched, so a new rule alone does not "
+         << "change how it peers; give it two zones with 'ceph osd pool set "
+         << poolstr << " num_zones 2', or one with 'ceph osd pool set "
+         << poolstr << " num_zones 1 --crush_rule " << val << "', see "
+         << pool_not_converted_doc;
+      return -EINVAL;
+    }
+    if (p.num_zones > 1 && p.peering_crush_bucket_barrier) {
+      const char *zone_type =
+        osdmap.crush->get_type_name(p.peering_crush_bucket_barrier);
+      if (int r = check_rule_places_pool(id, p.get_type(), p.num_zones,
+                                         zone_type ? zone_type : "", p.size,
+                                         &ss); r) {
+        return r;
+      }
+    }
+    if (id != p.crush_rule) {
+      maybe_remove_unused_crush_rule(pool, p.crush_rule);
     }
     p.crush_rule = id;
   } else if (var == "nodelete" || var == "nopgchange" ||
 	     var == "nosizechange" || var == "write_fadvise_dontneed" ||
-	     var == "noscrub" || var == "nodeep-scrub" || var == "bulk") {
+	     var == "noscrub" || var == "nodeep-scrub" || var == "bulk" ||
+	     var == "crimson_allow_pg_merge") {
     uint64_t flag = pg_pool_t::get_flag_by_name(var);
     // make sure we only compare against 'n' if we didn't receive a string
+    bool clearing = (val == "false" || (interr.empty() && n == 0));
     if (val == "true" || (interr.empty() && n == 1)) {
       p.set_flag(flag);
-    } else if (val == "false" || (interr.empty() && n == 0)) {
+    } else if (clearing) {
       p.unset_flag(flag);
     } else {
       ss << "expecting value 'true', 'false', '0', or '1'";
@@ -8668,11 +11494,62 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     if (val == "true" || (interr.empty() && n == 1)) {
 	p.flags |= pg_pool_t::FLAG_EC_OVERWRITES;
     } else if (val == "false" || (interr.empty() && n == 0)) {
-      ss << "ec overwrites cannot be disabled once enabled";
-      return -EINVAL;
+      if ((p.flags & pg_pool_t::FLAG_EC_OVERWRITES) != 0) {
+	ss << "ec overwrites cannot be disabled once enabled";
+	return -EINVAL;
+      }
     } else {
       ss << "expecting value 'true', 'false', '0', or '1'";
       return -EINVAL;
+    }
+  } else if (var == "allow_ec_optimizations") {
+    bool enable = false;
+    if (val == "true" || (interr.empty() && n == 1)) {
+      enable = true;
+    } else if (val == "false" || (interr.empty() && n == 0)) {
+      enable = false;
+    } else {
+      ss << "expecting value 'true', 'false', '0', or '1'";
+      return -EINVAL;
+    }
+    bool was_enabled = p.allows_ecoptimizations();
+    bool force = false;
+    cmd_getval(cmdmap, "yes_i_really_mean_it", force);
+    if (auto r = enable_pool_ec_optimizations(p, enable, force); !r) {
+      ss << r.error().message;
+      return r.error().error;
+    }
+    maybe_enable_pool_split_ops(p, osdmap.require_osd_release);
+    if (!was_enabled && p.allows_ecoptimizations()) {
+      // Pools with allow_ec_optimizations set store pg_temp in a different
+      // order to change the primary selection algorithm without breaking
+      // old clients. Modify any existing pg_temp for the pool now.
+      // This is only needed when switching on optimizations after creation.
+      for (auto pg_temp = osdmap.pg_temp->begin();
+           pg_temp != osdmap.pg_temp->end();
+           ++pg_temp) {
+        if (pg_temp->first.pool() == pool) {
+          std::vector<int> new_pg_temp = osdmap.pgtemp_primaryfirst(p, pg_temp->second);
+          pending_inc.new_pg_temp[pg_temp->first] = mempool::osdmap::vector<int>(new_pg_temp.begin(), new_pg_temp.end());
+        }
+      }
+    }
+  } else if (var == "set_pool_flags" || var == "unset_pool_flags") {
+    bool force;
+    cmd_getval(cmdmap, "yes_i_really_mean_it", force);
+    if (!force) {
+      ss << "This is a development tool and should not be used in production.";
+      return -EINVAL;
+    }
+    if (!interr.empty()) {
+      ss << "expecting integer value";
+      return -EINVAL;
+    }
+    bool enable = (var == "set_pool_flags");
+    if (enable) {
+      p.set_flag(n);
+    } else {
+      p.unset_flag(n);
     }
   } else if (var == "target_max_objects") {
     if (interr.length()) {
@@ -8773,6 +11650,19 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << "expecting value 'true', 'false', '0', or '1'";
       return -EINVAL;
     }
+  } else if (var == "num_zones") {
+    int r = prepare_command_pool_set_num_zones(
+        cmdmap, pool, poolstr, n, val, interr, p, ss);
+    if (r < 0) {
+      return r;
+    }
+  } else if (var == "replica") {
+    int r = prepare_command_pool_set_replica(
+        pool, poolstr, n, val, interr, p, ss,
+        cmd_getval_or<bool>(cmdmap, "yes_i_really_mean_it", false));
+    if (r < 0) {
+      return r;
+    }
   } else if (pool_opts_t::is_opt_name(var)) {
     bool unset = val == "unset";
     if (var == "compression_mode") {
@@ -8820,7 +11710,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     } else if (var == "fingerprint_algorithm") {
       if (!unset) {
         auto alg = pg_pool_t::get_fingerprint_from_str(val);
-        if (!alg) {
+        if (alg == pg_pool_t::TYPE_FINGERPRINT_INVALID) {
           ss << "unrecognized fingerprint_algorithm '" << val << "'";
 	  return -EINVAL;
         }
@@ -8902,8 +11792,8 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
     } else if (var == "dedup_chunk_algorithm") {
       if (!unset) {
         auto alg = pg_pool_t::get_dedup_chunk_algorithm_from_str(val);
-        if (!alg) {
-          ss << "unrecognized fingerprint_algorithm '" << val << "'";
+        if (alg == pg_pool_t::TYPE_DEDUP_CHUNK_INVALID) {
+          ss << "unrecognized dedup_chunk_algorithm '" << val << "'";
 	  return -EINVAL;
         }
       }
@@ -8911,6 +11801,15 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       if (interr.length()) {
         ss << "error parsing int value '" << val << "': " << interr;
         return -EINVAL;
+      }
+    } else if (var == "read_ratio") {
+      if (interr.length()) {
+        ss << "error parsing int value '" << val << "': " << interr;
+        return -EINVAL;
+      }
+      if (n < 0 || n > 100) {
+        ss << "read_ratio must be between 0 and 100";
+        return -ERANGE;
       }
     }
 
@@ -8959,6 +11858,10 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
   }
   p.last_change = pending_inc.epoch;
   pending_inc.new_pools[pool] = p;
+  if (pending_inc.change_stretch_mode) {
+    // Commit the pool and MonMap transitions in the same Paxos proposal.
+    need_immediate_propose = true;
+  }
   return 0;
 }
 
@@ -8967,6 +11870,306 @@ int OSDMonitor::prepare_command_pool_application(const string &prefix,
                                                  stringstream& ss)
 {
   return _command_pool_application(prefix, cmdmap, ss, nullptr, true);
+}
+
+static bool refuse_in_stretch_mode(bool stretch_mode_enabled,
+                                   const string& command,
+                                   stringstream& ss)
+{
+  if (stretch_mode_enabled) {
+    ss << command << " is for individual stretch pools and cannot be used "
+       << "while stretch mode is enabled";
+    return true;
+  }
+  return false;
+}
+
+int OSDMonitor::prepare_command_pool_stretch_set(const cmdmap_t& cmdmap,
+                                                    stringstream& ss)
+{
+  if (refuse_in_stretch_mode(cluster_stretch_mode_or_pending(), "osd pool stretch set", ss)) {
+    return -EINVAL;
+  }
+
+  string pool_name;
+  cmd_getval(cmdmap, "pool", pool_name);
+  int64_t pool = osdmap.lookup_pg_pool_name(pool_name);
+  if (pool < 0) {
+    ss << "unrecognized pool '" << pool_name << "'";
+    return -ENOENT;
+  }
+
+  pg_pool_t p = *osdmap.get_pg_pool(pool);
+  if (pending_inc.new_pools.count(pool))
+    p = pending_inc.new_pools[pool];
+  if (p.is_erasure()) {
+    ss << "osd pool stretch set is not supported for EC pools; "
+       << "use 'ceph osd pool set " << pool_name << " num_zones <N>' instead";
+    return -EOPNOTSUPP;
+  }
+
+  int64_t bucket_count = cmd_getval_or<int64_t>(cmdmap, "peering_crush_bucket_count", 0);
+  if (bucket_count <= 0) {
+    ss << "peering_crush_bucket_count must be >= 0! FYI use 'ceph osd pool stretch unset' to unset the stretch values";
+    return -EINVAL;
+  }
+
+  int64_t bucket_target = cmd_getval_or<int64_t>(cmdmap, "peering_crush_bucket_target", 0);
+  if (bucket_target <= 0) {
+    ss << "peering_crush_bucket_target must be >= 0! FYI use 'ceph osd pool stretch unset' to unset the stretch values";
+    return -EINVAL;
+  }
+
+  int bucket_barrier = 0;
+  string bucket_barrier_str;
+  cmd_getval(cmdmap, "peering_crush_bucket_barrier", bucket_barrier_str);
+  CrushWrapper& crush = _get_stable_crush();
+  if (bucket_barrier_str.empty()) {
+    ss << "peering_crush_bucket_barrier must be provided";
+    return -EINVAL;
+  } else {
+    bucket_barrier = crush.get_type_id(bucket_barrier_str);
+    if (bucket_barrier < 0) {
+      ss << "peering_crush_bucket_barrier " << bucket_barrier_str << " does not exist";
+      return -EINVAL;
+    } else if (bucket_barrier == 0) {
+      ss << "peering_crush_bucket_barrier " << bucket_barrier_str << " is not a bucket type";
+      return -EINVAL;
+    }
+  }
+  string crush_rule_str;
+  cmd_getval(cmdmap, "crush_rule", crush_rule_str);
+  if (crush_rule_str.empty()) {
+    ss << "crush_rule must be provided";
+    return -EINVAL;
+  }
+  int crush_rule = crush.get_rule_id(crush_rule_str);
+  if (crush_rule < 0) {
+    ss << "crush rule " << crush_rule_str << " does not exist";
+    return -ENOENT;
+  }
+  if (crush_rule_removal_pending(crush_rule_str, crush_rule)) {
+    return -EAGAIN;
+  }
+  if (!crush.rule_valid_for_pool_type(crush_rule, p.get_type())) {
+    ss << "crush rule " << crush_rule << " type does not match pool";
+    return -EINVAL;
+  }
+
+  // Extract num_zones from the CRUSH rule topology
+  // This is the actual number of zones (e.g., datacenters) the rule spans
+  // Note: this is different from peering_crush_bucket_count, which is the minimum needed for active PGs
+  set<int> rule_roots;
+  crush.find_takes_by_rule(crush_rule, &rule_roots);
+
+  if (rule_roots.empty()) {
+    ss << "CRUSH rule " << crush_rule_str << " has no take operations";
+    return -EINVAL;
+  }
+
+  set<int> rule_sites;
+  extract_sites_from_crush_rule(crush, rule_sites, rule_roots, bucket_barrier);
+
+  int64_t num_zones = rule_sites.size();
+  if (num_zones == 0) {
+    ss << "CRUSH rule " << crush_rule_str << " does not span any "
+       << bucket_barrier_str << " buckets";
+    return -EINVAL;
+  }
+
+  // Validate that peering_crush_bucket_count doesn't exceed the actual number of zones
+  if (bucket_count > num_zones) {
+    ss << "peering_crush_bucket_count (" << bucket_count
+       << ") cannot exceed the number of " << bucket_barrier_str
+       << " zones (" << num_zones << ") spanned by crush rule " << crush_rule_str;
+    return -EINVAL;
+  }
+
+  if (bucket_target > num_zones) {
+    ss << "peering_crush_bucket_target (" << bucket_target
+       << ") cannot exceed the number of " << bucket_barrier_str
+       << " zones (" << num_zones << ") spanned by crush rule " << crush_rule_str;
+    return -EINVAL;
+  }
+
+  int64_t replica = cmd_getval_or<int64_t>(cmdmap, "replica", 0);
+  int64_t pool_size = cmd_getval_or<int64_t>(cmdmap, "size", 0);
+
+  // Reject simultaneous use of --size and --replica
+  bool replica_provided = cmdmap.count("replica") > 0;
+  bool size_provided = cmdmap.count("size") > 0;
+  if (replica_provided && size_provided) {
+    ss << "cannot specify both 'size' and 'replica' parameters; "
+       << "use 'replica' for stretch pools (size will be calculated as num_zones * replica)";
+    return -EINVAL;
+  }
+
+  // --replica gives the copies in each zone the rule spans
+  if (replica_provided) {
+    pool_size = num_zones * replica;
+  } else if (!size_provided) {
+    ss << "must specify either --size or --replica";
+    return -EINVAL;
+  }
+
+  if (pool_size < 0) {
+    ss << "pool size must be non-negative";
+    return -EINVAL;
+  }
+
+  int64_t pool_min_size = cmd_getval_or<int64_t>(cmdmap, "min_size", 0);
+
+  // For stretch pools, default min_size to bucket_count if not set
+  if (bucket_count > 0 && pool_min_size == 0) {
+    pool_min_size = bucket_count;
+  }
+
+  if (int r = stretch_set_min_size(pool_min_size, pool_size, &ss); r < 0) {
+    return r;
+  }
+
+  p.peering_crush_bucket_count = static_cast<uint32_t>(bucket_count);
+  p.peering_crush_bucket_target = static_cast<uint32_t>(bucket_target);
+  p.peering_crush_bucket_barrier = static_cast<uint32_t>(bucket_barrier);
+  if (crush_rule != p.crush_rule) {
+    maybe_remove_unused_crush_rule(pool, p.crush_rule);
+  }
+  p.crush_rule = static_cast<__u8>(crush_rule);
+  // an individual stretch pool is one zone, with min_size over all its
+  // copies, as in earlier releases
+  p.size = static_cast<__u8>(pool_size);
+  p.num_zones = 1;
+  p.min_size = static_cast<__u8>(pool_min_size);
+  p.replica = p.size;
+  p.last_change = pending_inc.epoch;
+  pending_inc.new_pools[pool] = p;
+  ss << "pool " << pool_name << " stretch values are set successfully";
+  return 0;
+}
+
+int OSDMonitor::prepare_command_pool_stretch_unset(const cmdmap_t& cmdmap,
+                                                    stringstream& ss)
+{
+  /**
+  * Command syntax:
+  *   ceph osd pool stretch unset <pool>
+  */
+  if (refuse_in_stretch_mode(cluster_stretch_mode_or_pending(), "osd pool stretch unset", ss)) {
+    return -EINVAL;
+  }
+
+  string pool_name;
+  cmd_getval(cmdmap, "pool", pool_name);
+  int64_t pool = osdmap.lookup_pg_pool_name(pool_name);
+  // check if pool exists
+  if (pool < 0) {
+    ss << "unrecognized pool '" << pool_name << "'";
+    return -ENOENT;
+  }
+
+  // get pool
+  pg_pool_t p = *osdmap.get_pg_pool(pool);
+  if (pending_inc.new_pools.count(pool))
+    p = pending_inc.new_pools[pool];
+  
+  // check if pool is a stretch pool
+  if (!p.is_stretch_pool()) {
+    ss << "pool " << pool_name << " is not a stretch pool";
+    return -ENOENT;
+  }
+
+  CrushWrapper& crush = _get_stable_crush();
+  string crush_rule_str;
+  cmd_getval(cmdmap, "crush_rule", crush_rule_str);
+  if (crush_rule_str.empty()) {
+    ss << "crush_rule must be provided";
+    return -EINVAL;
+  }
+
+  int crush_rule = crush.get_rule_id(crush_rule_str);
+  if (crush_rule < 0) {
+    ss << "crush rule " << crush_rule_str << " does not exist";
+    return -ENOENT;
+  }
+  if (crush_rule_removal_pending(crush_rule_str, crush_rule)) {
+    return -EAGAIN;
+  }
+
+  if (!crush.rule_valid_for_pool_type(crush_rule, p.get_type())) {
+    ss << "crush rule " << crush_rule << " type does not match pool";
+    return -EINVAL;
+  }
+
+  int64_t replica = cmd_getval_or<int64_t>(cmdmap, "replica", 0);
+  int64_t pool_size = cmd_getval_or<int64_t>(cmdmap, "size", 0);
+
+  // Reject simultaneous use of --size and --replica
+  bool replica_provided = cmdmap.count("replica") > 0;
+  bool size_provided = cmdmap.count("size") > 0;
+  if (replica_provided && size_provided) {
+    ss << "cannot specify both 'size' and 'replica' parameters; "
+       << "use 'replica' for consistency (size will be set to replica for non-stretch pools)";
+    return -EINVAL;
+  }
+
+  // Calculate pool_size and replica based on what the user provided
+  // For non-stretch pools: num_zones = 1, so size = replica
+  if (replica_provided) {
+    // User provided --replica: size = replica (since num_zones = 1)
+    pool_size = replica;
+  } else if (size_provided) {
+    // User provided --size: replica = size (since num_zones = 1)
+    replica = pool_size;
+  } else {
+    // Neither provided - error
+    ss << "must specify either --size or --replica";
+    return -EINVAL;
+  }
+
+  if (pool_size < 0) {
+    ss << "pool size must be non-negative";
+    return -EINVAL;
+  }
+
+  int64_t pool_min_size = cmd_getval_or<int64_t>(cmdmap, "min_size", 0);
+  if (pool_min_size < 0) {
+    ss << "pool min_size must be non-negative";
+    return -EINVAL;
+  }
+
+  if (p.is_erasure()) {
+    ErasureCodeInterfaceRef erasure_code;
+    int r = get_erasure_code(p.erasure_code_profile, &erasure_code, &ss);
+    if (r < 0) {
+      return r;
+    }
+    r = check_stretch_unset_ec(pool_name, p.get_num_zones(),
+                               erasure_code->get_data_chunk_count(),
+                               erasure_code->get_chunk_count(),
+                               pool_size, pool_min_size, &ss);
+    if (r < 0) {
+      return r;
+    }
+  }
+
+  // unset stretch values
+  p.peering_crush_bucket_count = 0;
+  p.peering_crush_bucket_target = 0;
+  p.peering_crush_bucket_barrier = 0;
+  if (crush_rule != p.crush_rule) {
+    maybe_remove_unused_crush_rule(pool, p.crush_rule);
+  }
+  p.crush_rule = static_cast<__u8>(crush_rule);
+  p.size = static_cast<__u8>(pool_size);
+  p.min_size = static_cast<__u8>(pool_min_size);
+  // Clear num_zones and set replica (no longer stretch)
+  p.num_zones = 1;
+  p.replica = static_cast<__u8>(replica);
+  p.last_change = pending_inc.epoch;
+  pending_inc.new_pools[pool] = p;
+  ss << "pool " << pool_name
+    << " is no longer a stretch pool, all stretch values are unset successfully";
+  return 0;
 }
 
 int OSDMonitor::preprocess_command_pool_application(const string &prefix,
@@ -9696,14 +12899,14 @@ bool OSDMonitor::prepare_command(MonOpRequestRef op)
   if (!cmdmap_from_json(m->cmd, &cmdmap, ss)) {
     string rs = ss.str();
     mon.reply_command(op, -EINVAL, rs, get_last_committed());
-    return true;
+    return false; /* nothing to propose */
   }
 
   MonSession *session = op->get_session();
   if (!session) {
     derr << __func__ << " no session" << dendl;
     mon.reply_command(op, -EACCES, "access denied", get_last_committed());
-    return true;
+    return false; /* nothing to propose */
   }
 
   return prepare_command_impl(op, cmdmap);
@@ -9746,6 +12949,7 @@ static int parse_reweights(CephContext *cct,
 }
 
 int OSDMonitor::prepare_command_osd_destroy(
+    MonOpRequestRef op,
     int32_t id,
     stringstream& ss)
 {
@@ -9777,10 +12981,11 @@ int OSDMonitor::prepare_command_osd_destroy(
   EntityName cephx_entity, lockbox_entity;
   bool idempotent_auth = false, idempotent_cks = false;
 
-  int err = mon.authmon()->validate_osd_destroy(id, uuid,
-                                                 cephx_entity,
-                                                 lockbox_entity,
-                                                 ss);
+  auto&& authmon = mon.authmon();
+  int err = authmon->validate_osd_destroy(id, uuid,
+                                          cephx_entity,
+                                          lockbox_entity,
+                                          ss);
   if (err < 0) {
     if (err == -ENOENT) {
       idempotent_auth = true;
@@ -9789,21 +12994,28 @@ int OSDMonitor::prepare_command_osd_destroy(
     }
   }
 
-  auto svc = mon.kvmon();
-  err = svc->validate_osd_destroy(id, uuid);
+  auto&& kvmon = mon.kvmon();
+  err = kvmon->validate_osd_destroy(id, uuid);
   if (err < 0) {
     ceph_assert(err == -ENOENT);
     err = 0;
     idempotent_cks = true;
   }
 
-  if (!idempotent_auth) {
-    err = mon.authmon()->do_osd_destroy(cephx_entity, lockbox_entity);
-    ceph_assert(0 == err);
+  if (!idempotent_auth && !authmon->is_writeable()) {
+    authmon->wait_for_writeable(op, new C_RetryMessage(this, op));
+    return -EAGAIN;
+  }
+  if (!idempotent_cks && !kvmon->is_writeable()) {
+    kvmon->wait_for_writeable(op, new C_RetryMessage(this, op));
+    return -EAGAIN;
   }
 
+  if (!idempotent_auth) {
+    authmon->do_osd_destroy(cephx_entity, lockbox_entity);
+  }
   if (!idempotent_cks) {
-    svc->do_osd_destroy(id, uuid);
+    kvmon->do_osd_destroy(id, uuid);
   }
 
   pending_inc.new_state[id] = CEPH_OSD_DESTROYED;
@@ -9818,6 +13030,7 @@ int OSDMonitor::prepare_command_osd_destroy(
 }
 
 int OSDMonitor::prepare_command_osd_purge(
+    MonOpRequestRef op,
     int32_t id,
     stringstream& ss)
 {
@@ -9858,7 +13071,11 @@ int OSDMonitor::prepare_command_osd_purge(
 
   // no point destroying the osd again if it has already been marked destroyed
   if (!osdmap.is_destroyed(id)) {
-    err = prepare_command_osd_destroy(id, ss);
+    /* N.B.: up to this point, we've not changed pending at all.
+     * ::prepare_command_osd_destroy may return -EAGAIN if the kvmon/authmon is
+     * not writeable without changing pending. It will queue `op` if we should wait.
+     */
+    err = prepare_command_osd_destroy(op, id, ss);
     if (err < 0) {
       if (err == -ENOENT) {
         err = 0;
@@ -9910,12 +13127,15 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 				      const cmdmap_t& cmdmap)
 {
   op->mark_osdmon_event(__func__);
+  preparing_op = op;
+  auto clear_preparing_op = make_scope_guard([this] { preparing_op.reset(); });
   auto m = op->get_req<MMonCommand>();
-  bool ret = false;
   stringstream ss;
   string rs;
   bufferlist rdata;
   int err = 0;
+  int64_t migrate_pool_id = -1;
+  std::optional<OSDMap::Incremental> migrate_undo;
 
   string format = cmd_getval_or<string>(cmdmap, "format", "plain");
   boost::scoped_ptr<Formatter> f(Formatter::create(format));
@@ -9923,7 +13143,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   string prefix;
   cmd_getval(cmdmap, "prefix", prefix);
 
-  int64_t osdid;
+  int64_t osdid = 0;
   string osd_name;
   bool osdid_present = false;
   if (prefix != "osd pg-temp" &&
@@ -9971,8 +13191,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       (prefix == "osd crush set" && !osdid_present)) {
     if (pending_inc.crush.length()) {
       dout(10) << __func__ << " waiting for pending crush update " << dendl;
-      wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-      return true;
+      goto wait;
     }
     dout(10) << "prepare_command setting new crush map" << dendl;
     bufferlist data(m->get_data());
@@ -9984,7 +13203,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     catch (const std::exception &e) {
       err = -EINVAL;
       ss << "Failed to parse crushmap: " << e.what();
-      goto reply;
+      goto reply_no_propose;
     }
   
     int64_t prior_version = 0;
@@ -10002,25 +13221,25 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 		   << dendl;
 	  err = 0;
 	  ss << osdmap.get_crush_version();
-	  goto reply;
+	  goto reply_no_propose;
 	}
       }
       if (prior_version != osdmap.get_crush_version()) {
 	err = -EPERM;
 	ss << "prior_version " << prior_version << " != crush version "
 	   << osdmap.get_crush_version();
-	goto reply;
+	goto reply_no_propose;
       }
     }
 
     if (!validate_crush_against_features(&crush, ss)) {
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     err = osdmap.validate_crush_rules(&crush, &ss);
     if (err < 0) {
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (g_conf()->mon_osd_crush_smoke_test) {
@@ -10040,7 +13259,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 		 << ": " << ess.str() << dendl;
 	ss << "crush smoke test failed with " << r << ": " << ess.str();
 	err = r;
-	goto reply;
+	goto reply_no_propose;
       }
       dout(10) << __func__ << " crush somke test duration: "
                << duration << ", result: " << ess.str() << dendl;
@@ -10062,18 +13281,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     if (!validate_crush_against_features(&newcrush, ss)) {
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd crush set-device-class") {
     string device_class;
     if (!cmd_getval(cmdmap, "class", device_class)) {
       err = -EINVAL; // no value!
-      goto reply;
+      goto reply_no_propose;
     }
 
     bool stop = false;
@@ -10126,7 +13345,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
                 << dendl;
         err = newcrush.update_device_class(osd, device_class, name, &ss);
         if (err < 0) {
-          goto reply;
+          goto reply_no_propose;
         }
         if (err == 0 && !_have_pending_crush()) {
           if (!stop) {
@@ -10144,7 +13363,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     ss << "set osd(s) " << updated << " to class '" << device_class << "'";
     getline(ss, rs);
-    wait_for_finished_proposal(
+    wait_for_commit(
       op,
       new Monitor::C_Command(mon,op, 0, rs, get_last_committed() + 1));
     return true;
@@ -10170,7 +13389,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           // ss has reason for failure
           ss << ", unable to parse osd id:\"" << idvec[j] << "\". ";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
         osds.insert(osd);
       }
@@ -10193,7 +13412,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         err = newcrush.remove_device_class(cct, osd, &ss);
         if (err < 0) {
           // ss has reason for failure
-          goto reply;
+          goto reply_no_propose;
         }
         updated.insert(osd);
       }
@@ -10203,7 +13422,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     ss << "done removing class of osd(s): " << updated;
     getline(ss, rs);
-    wait_for_finished_proposal(
+    wait_for_commit(
       op,
       new Monitor::C_Command(mon,op, 0, rs, get_last_committed() + 1));
     return true;
@@ -10211,18 +13430,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     string device_class;
     if (!cmd_getval(cmdmap, "class", device_class)) {
       err = -EINVAL; // no value!
-      goto reply;
+      goto reply_no_propose;
     }
     if (osdmap.require_osd_release < ceph_release_t::luminous) {
       ss << "you must complete the upgrade and 'ceph osd require-osd-release "
          << "luminous' before using crush device classes";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     if (!_have_pending_crush() &&
         _get_stable_crush().class_exists(device_class)) {
       ss << "class '" << device_class << "' already exists";
-      goto reply;
+      goto reply_no_propose;
     }
      CrushWrapper newcrush = _get_pending_crush();
      if (newcrush.class_exists(device_class)) {
@@ -10239,18 +13458,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     string device_class;
     if (!cmd_getval(cmdmap, "class", device_class)) {
        err = -EINVAL; // no value!
-       goto reply;
+       goto reply_no_propose;
      }
     if (osdmap.require_osd_release < ceph_release_t::luminous) {
        ss << "you must complete the upgrade and 'ceph osd require-osd-release "
          << "luminous' before using crush device classes";
        err = -EPERM;
-       goto reply;
+       goto reply_no_propose;
      }
 
      if (!osdmap.crush->class_exists(device_class)) {
        err = 0;
-       goto reply;
+       goto reply_no_propose;
      }
 
      CrushWrapper newcrush = _get_pending_crush();
@@ -10263,7 +13482,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
      if (newcrush.class_is_in_use(class_id, &ts)) {
        err = -EBUSY;
        ss << "class '" << device_class << "' " << ts.str();
-       goto reply;
+       goto reply_no_propose;
      }
 
      // check if class is used by any erasure-code-profiles
@@ -10288,16 +13507,16 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
        err = -EBUSY;
        ss << "class '" << device_class
           << "' is still referenced by erasure-code-profile(s): " << referenced_by;
-       goto reply;
+       goto reply_no_propose;
      }
 
      set<int> osds;
      newcrush.get_devices_by_class(device_class, &osds);
      for (auto& p: osds) {
-       err = newcrush.remove_device_class(g_ceph_context, p, &ss);
+       err = newcrush.remove_device_class(cct, p, &ss);
        if (err < 0) {
          // ss has reason for failure
-         goto reply;
+         goto reply_no_propose;
        }
      }
 
@@ -10307,7 +13526,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
        if (err < 0) {
          ss << "class '" << device_class << "' cannot be removed '"
             << cpp_strerror(err) << "'";
-         goto reply;
+         goto reply_no_propose;
        }
      }
 
@@ -10320,11 +13539,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     string srcname, dstname;
     if (!cmd_getval(cmdmap, "srcname", srcname)) {
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (!cmd_getval(cmdmap, "dstname", dstname)) {
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     CrushWrapper newcrush = _get_pending_crush();
@@ -10333,14 +13552,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       // so command is idempotent
       ss << "already renamed to '" << dstname << "'";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
     err = newcrush.rename_class(srcname, dstname);
     if (err < 0) {
       ss << "fail to rename '" << srcname << "' to '" << dstname << "' : "
          << cpp_strerror(err);
-      goto reply;
+      goto reply_no_propose;
     }
 
     pending_inc.crush.clear();
@@ -10364,7 +13583,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!_have_pending_crush() &&
 	_get_stable_crush().name_exists(name)) {
       ss << "bucket '" << name << "' already exists";
-      goto reply;
+      goto reply_no_propose;
     }
 
     CrushWrapper newcrush = _get_pending_crush();
@@ -10377,12 +13596,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (type < 0) {
       ss << "type '" << typestr << "' does not exist";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (type == 0) {
       ss << "type '" << typestr << "' is for devices, not buckets";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     int bucketno;
     err = newcrush.add_bucket(0, 0,
@@ -10390,12 +13609,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 			      NULL, &bucketno);
     if (err < 0) {
       ss << "add_bucket error: '" << cpp_strerror(err) << "'";
-      goto reply;
+      goto reply_no_propose;
     }
     err = newcrush.set_item_name(bucketno, name);
     if (err < 0) {
       ss << "error setting bucket name to '" << name << "'";
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (!loc.empty()) {
@@ -10404,7 +13623,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         err = newcrush.move_bucket(cct, bucketno, loc);
         if (err < 0) {
           ss << "error moving bucket '" << name << "' to location " << loc;
-          goto reply;
+          goto reply_no_propose;
         }
       } else {
         ss << "no need to move item id " << bucketno << " name '" << name
@@ -10428,12 +13647,15 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     cmd_getval(cmdmap, "dstname", dstname);
 
     err = crush_rename_bucket(srcname, dstname, &ss);
-    if (err == -EALREADY) // equivalent to success for idempotency
-      err = 0;
-    if (err)
-      goto reply;
-    else
+    if (err) {
+      // equivalent to success for idempotency
+      if (err == -EALREADY) {
+        err = 0;
+      }
+      goto reply_no_propose;
+    } else {
       goto update;
+    }
   } else if (prefix == "osd crush weight-set create" ||
 	     prefix == "osd crush weight-set create-compat") {
     if (_have_pending_crush()) {
@@ -10446,7 +13668,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (newcrush.has_non_straw2_buckets()) {
       ss << "crush map contains one or more bucket(s) that are not straw2";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     if (prefix == "osd crush weight-set create") {
       if (osdmap.require_min_compat_client != ceph_release_t::unknown &&
@@ -10457,7 +13679,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
            << "Try 'ceph osd set-require-min-compat-client luminous' "
            << "before using the new interface";
 	err = -EPERM;
-	goto reply;
+	goto reply_no_propose;
       }
       string poolname, mode;
       cmd_getval(cmdmap, "pool", poolname);
@@ -10465,13 +13687,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       if (pool < 0) {
 	ss << "pool '" << poolname << "' not found";
 	err = -ENOENT;
-	goto reply;
+	goto reply_no_propose;
       }
       cmd_getval(cmdmap, "mode", mode);
       if (mode != "flat" && mode != "positional") {
 	ss << "unrecognized weight-set mode '" << mode << "'";
 	err = -EINVAL;
-	goto reply;
+	goto reply_no_propose;
       }
       positions = mode == "flat" ? 1 : osdmap.get_pg_pool(pool)->get_size();
     } else {
@@ -10485,7 +13707,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         ss << "weight-set for pool '" << osdmap.get_pool_name(pool)
            << "' already created";
       }
-      goto reply;
+      goto reply_no_propose;
     }
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
@@ -10502,7 +13724,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       if (pool < 0) {
 	ss << "pool '" << poolname << "' not found";
 	err = -ENOENT;
-	goto reply;
+	goto reply_no_propose;
       }
     } else {
       pool = CrushWrapper::DEFAULT_CHOOSE_ARGS;
@@ -10526,32 +13748,32 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       if (pool < 0) {
 	ss << "pool '" << poolname << "' not found";
 	err = -ENOENT;
-	goto reply;
+	goto reply_no_propose;
       }
       if (!newcrush.have_choose_args(pool)) {
 	ss << "no weight-set for pool '" << poolname << "'";
 	err = -ENOENT;
-	goto reply;
+	goto reply_no_propose;
       }
       auto arg_map = newcrush.choose_args_get(pool);
       int positions = newcrush.get_choose_args_positions(arg_map);
       if (weight.size() != (size_t)positions) {
          ss << "must specify exact " << positions << " weight values";
          err = -EINVAL;
-         goto reply;
+         goto reply_no_propose;
       }
     } else {
       pool = CrushWrapper::DEFAULT_CHOOSE_ARGS;
       if (!newcrush.have_choose_args(pool)) {
 	ss << "no backward-compatible weight-set";
 	err = -ENOENT;
-	goto reply;
+	goto reply_no_propose;
       }
     }
     if (!newcrush.name_exists(item)) {
       ss << "item '" << item << "' does not exist";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     err = newcrush.choose_args_adjust_item_weightf(
       cct,
@@ -10560,7 +13782,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       weight,
       &ss);
     if (err < 0) {
-      goto reply;
+      goto reply_no_propose;
     }
     err = 0;
     pending_inc.crush.clear();
@@ -10576,7 +13798,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -ENOENT;
       ss << osd_name
 	 << " does not exist. Create it before updating the crush map";
-      goto reply;
+      goto reply_no_propose;
     }
 
     double weight;
@@ -10584,7 +13806,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "unable to parse weight value '"
          << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     string args;
@@ -10599,7 +13821,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "unable to set item id " << osdid << " name '" << osd_name
          << "' weight " << weight << " at location " << loc
          << ": does not exist";
-      goto reply;
+      goto reply_no_propose;
     }
 
     dout(5) << "adding/updating crush item id " << osdid << " name '"
@@ -10620,12 +13842,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
 
     if (err == 0 && !_have_pending_crush()) {
       ss << action << " item id " << osdid << " name '" << osd_name
 	 << "' weight " << weight << " at location " << loc << ": no change";
-      goto reply;
+      goto reply_no_propose;
     }
 
     pending_inc.crush.clear();
@@ -10633,7 +13855,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     ss << action << " item id " << osdid << " name '" << osd_name << "' weight "
        << weight << " at location " << loc << " to crush map";
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						      get_last_committed() + 1));
     return true;
 
@@ -10644,7 +13866,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	err = -ENOENT;
 	ss << osd_name
 	   << " does not exist.  create it before updating the crush map";
-	goto reply;
+	goto reply_no_propose;
       }
 
       double weight;
@@ -10652,7 +13874,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         ss << "unable to parse weight value '"
            << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
         err = -EINVAL;
-        goto reply;
+        goto reply_no_propose;
       }
 
       string args;
@@ -10682,7 +13904,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	   << "' weight " << weight
 	   << " at location " << loc << " to crush map";
 	getline(ss, rs);
-	wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+	wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						  get_last_committed() + 1));
 	return true;
       }
@@ -10721,7 +13943,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  pending_inc.crush.clear();
 	  newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
 	  getline(ss, rs);
-	  wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+	  wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						   get_last_committed() + 1));
 	  return true;
 	}
@@ -10742,12 +13964,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!newcrush.name_exists(source)) {
       ss << "source item " << source << " does not exist";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     if (!newcrush.name_exists(dest)) {
       ss << "dest item " << dest << " does not exist";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     int sid = newcrush.get_item_id(source);
     int did = newcrush.get_item_id(dest);
@@ -10755,7 +13977,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (newcrush.get_immediate_parent_id(sid, &sparent) == 0 && !force) {
       ss << "source item " << source << " is not an orphan bucket; pass --yes-i-really-mean-it to proceed anyway";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     if (newcrush.get_bucket_alg(sid) != newcrush.get_bucket_alg(did) &&
 	!force) {
@@ -10763,18 +13985,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	 << "dest bucket alg " << crush_alg_name(newcrush.get_bucket_alg(did))
 	 << "; pass --yes-i-really-mean-it to proceed anyway";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     int r = newcrush.swap_bucket(cct, sid, did);
     if (r < 0) {
       ss << "failed to swap bucket contents: " << cpp_strerror(r);
       err = r;
-      goto reply;
+      goto reply_no_propose;
     }
     ss << "swapped bucket of " << source << " to " << dest;
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
-    wait_for_finished_proposal(op,
+    wait_for_commit(op,
 			       new Monitor::C_Command(mon, op, err, ss.str(),
 						      get_last_committed() + 1));
     return true;
@@ -10793,7 +14015,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!osdmap.crush->name_exists(name)) {
       err = -ENOENT;
       ss << "item " << name << " does not exist";
-      goto reply;
+      goto reply_no_propose;
     } else {
       dout(5) << "resolved crush name '" << name << "' to id " << id << dendl;
     }
@@ -10801,7 +14023,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "no need to move item id " << id << " name '" << name
 	 << "' to location " << loc << " in crush map";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
     dout(5) << "linking crush item name '" << name << "' at location " << loc << dendl;
@@ -10810,7 +14032,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!newcrush.name_exists(name)) {
       err = -ENOENT;
       ss << "item " << name << " does not exist";
-      goto reply;
+      goto reply_no_propose;
     } else {
       int id = newcrush.get_item_id(name);
       if (!newcrush.check_item_loc(cct, id, loc, (int *)NULL)) {
@@ -10823,7 +14045,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	} else {
 	  ss << "cannot link item id " << id << " name '" << name
              << "' to location " << loc;
-          goto reply;
+          goto reply_no_propose;
 	}
       } else {
 	ss << "no need to move item id " << id << " name '" << name
@@ -10831,7 +14053,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	err = 0;
       }
     }
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, err, ss.str(),
+    wait_for_commit(op, new Monitor::C_Command(mon, op, err, ss.str(),
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd crush rm" ||
@@ -10853,7 +14075,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	err = 0;
 	ss << "device '" << name << "' does not appear in the crush map";
 	getline(ss, rs);
-	wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+	wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						  get_last_committed() + 1));
 	return true;
       }
@@ -10887,7 +14109,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           pending_inc.new_crush_node_flags[id] = 0;
 	ss << "removed item id " << id << " name '" << name << "' from crush map";
 	getline(ss, rs);
-	wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+	wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						  get_last_committed() + 1));
 	return true;
       }
@@ -10901,7 +14123,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     ss << "reweighted crush hierarchy";
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						  get_last_committed() + 1));
     return true;
   } else if (prefix == "osd crush reweight") {
@@ -10913,33 +14135,33 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!newcrush.name_exists(name)) {
       err = -ENOENT;
       ss << "device '" << name << "' does not appear in the crush map";
-      goto reply;
+      goto reply_no_propose;
     }
 
     int id = newcrush.get_item_id(name);
     if (id < 0) {
       ss << "device '" << name << "' is not a leaf in the crush map";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse weight value '"
 	 << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     err = newcrush.adjust_item_weightf(cct, id, w,
 				       g_conf()->osd_crush_update_weight_set);
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     ss << "reweighted item id " << id << " name '" << name << "' to " << w
        << " in crush map";
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						  get_last_committed() + 1));
     return true;
   } else if (prefix == "osd crush reweight-subtree") {
@@ -10951,33 +14173,33 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!newcrush.name_exists(name)) {
       err = -ENOENT;
       ss << "device '" << name << "' does not appear in the crush map";
-      goto reply;
+      goto reply_no_propose;
     }
 
     int id = newcrush.get_item_id(name);
     if (id >= 0) {
       ss << "device '" << name << "' is not a subtree in the crush map";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse weight value '"
 	 << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     err = newcrush.adjust_subtree_weightf(cct, id, w,
 					  g_conf()->osd_crush_update_weight_set);
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     ss << "reweighted subtree id " << id << " name '" << name << "' to " << w
        << " in crush map";
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd crush tunables") {
@@ -11003,19 +14225,19 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     } else {
       ss << "unrecognized profile '" << profile << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (!validate_crush_against_features(&newcrush, ss)) {
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     ss << "adjusted tunables profile to " << profile;
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd crush set-tunable") {
@@ -11030,32 +14252,32 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       err = -EINVAL;
       ss << "failed to parse integer value "
 	 << cmd_vartype_stringify(cmdmap.at("value"));
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (tunable == "straw_calc_version") {
       if (value != 0 && value != 1) {
 	ss << "value must be 0 or 1; got " << value;
 	err = -EINVAL;
-	goto reply;
+	goto reply_no_propose;
       }
       newcrush.set_straw_calc_version(value);
     } else {
       ss << "unrecognized tunable '" << tunable << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (!validate_crush_against_features(&newcrush, ss)) {
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     ss << "adjusted tunable " << tunable << " to " << value;
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
 
@@ -11069,11 +14291,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       mode = "firstn";
 
     if (osdmap.crush->rule_exists(name)) {
+      if (crush_rule_removal_pending(name, osdmap.crush->get_rule_id(name))) {
+        goto wait;
+      }
       // The name is uniquely associated to a ruleid and the rule it contains
       // From the user point of view, the rule is more meaningfull.
       ss << "rule " << name << " already exists";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
     CrushWrapper newcrush = _get_pending_crush();
@@ -11088,14 +14313,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 					       pg_pool_t::TYPE_REPLICATED, &ss);
       if (ruleno < 0) {
 	err = ruleno;
-	goto reply;
+	goto reply_no_propose;
       }
 
       pending_inc.crush.clear();
       newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     }
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
 
@@ -11106,36 +14331,30 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     cmd_getval(cmdmap, "type", type);
     cmd_getval(cmdmap, "class", device_class);
 
-    if (osdmap.crush->rule_exists(name)) {
-      // The name is uniquely associated to a ruleid and the rule it contains
-      // From the user point of view, the rule is more meaningfull.
-      ss << "rule " << name << " already exists";
-      err = 0;
-      goto reply;
-    }
-
-    CrushWrapper newcrush = _get_pending_crush();
-
-    if (newcrush.rule_exists(name)) {
-      // The name is uniquely associated to a ruleid and the rule it contains
-      // From the user point of view, the rule is more meaningfull.
-      ss << "rule " << name << " already exists";
-      err = 0;
-    } else {
-      int ruleno = newcrush.add_simple_rule(
-	name, root, type, device_class,
-	"firstn", pg_pool_t::TYPE_REPLICATED, &ss);
-      if (ruleno < 0) {
-	err = ruleno;
-	goto reply;
+    int rule;
+    err = crush_rule_create_replica(name, root, 1, 1, "", type, device_class, false, &rule, &ss);
+    if (err < 0) {
+      switch(err) {
+      case -EEXIST: // return immediately
+        ss << "rule " << name << " already exists";
+        err = 0;
+        goto reply_no_propose;
+      case -EALREADY: // wait for pending to be proposed
+        ss << "rule " << name << " already exists";
+        err = 0;
+        break;
+      case -EAGAIN: // the rule is pending
+        goto wait;
+      default: // non recoverable error
+        goto reply_no_propose;
       }
-
-      pending_inc.crush.clear();
-      newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
+    } else {
+      ss << "created rule " << name << " at " << rule;
     }
+
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
-					      get_last_committed() + 1));
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
+                                              get_last_committed() + 1));
     return true;
 
   } else if (prefix == "osd erasure-code-profile rm") {
@@ -11147,7 +14366,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
     if (erasure_code_profile_in_use(osdmap.pools, name, &ss)) {
       err = -EBUSY;
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (osdmap.has_erasure_code_profile(name) ||
@@ -11160,13 +14379,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
 
       getline(ss, rs);
-      wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+      wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 							get_last_committed() + 1));
       return true;
     } else {
       ss << "erasure-code-profile " << name << " does not exist";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
   } else if (prefix == "osd erasure-code-profile set") {
@@ -11181,7 +14400,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     map<string,string> profile_map;
     err = parse_erasure_code_profile(profile, &profile_map, &ss);
     if (err)
-      goto reply;
+      goto reply_no_propose;
     if (auto found = profile_map.find("crush-failure-domain");
 	found != profile_map.end()) {
       const auto& failure_domain = found->second;
@@ -11190,46 +14409,97 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	ss << "erasure-code-profile " << profile_map
 	  << " contains an invalid failure-domain " << std::quoted(failure_domain);
 	err = -EINVAL;
-	goto reply;
+	goto reply_no_propose;
       }
     }
 
     if (profile_map.find("plugin") == profile_map.end()) {
       ss << "erasure-code-profile " << profile_map
-	 << " must contain a plugin entry" << std::endl;
+      << " must contain a plugin entry" << std::endl;
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
+
+    bool force_no_fake = false;
+    cmd_getval(cmdmap, "yes_i_really_mean_it", force_no_fake);
+
+    //This is the start of the validation for the w value in a blaum_roth profile
+    //this will search the Profile map, which contains the values for the parameters given in the command, for the technique parameter
+    if (auto found = profile_map.find("technique"); found != profile_map.end()) {
+      //if the technique parameter is found then save the value of it
+      string technique = found->second;
+      //then search the profile map again for the w value, which doesnt have to be specified, and if it is found and the technique used is blaum-roth then check that the w value is correct.
+      if (found = profile_map.find("w"); technique == "blaum_roth" 
+      && found != profile_map.end()) {
+        int w = std::stoi(found->second);
+        if ((w <= 2) || (w >= 256)) {
+          ss << "erasure-code-profile: " << profile_map
+          << " The value of w must be greater than 2 and less than 256." << std::endl;
+          err = -EINVAL;
+          goto reply_no_propose;
+        }
+
+        //checks if w+1 is not prime
+        if (!is_prime(w + 1)) {
+          if (force ^ force_no_fake) {
+            err = -EPERM;
+            ss << "Creating a blaum-roth erasure code profile with a w+1 value"
+            << " that is not prime is dangerous, as it can cause data corruption."
+            << " You need to use both --yes-i-really-mean-it and --force flags."
+            << std::endl;
+            goto reply_no_propose;
+          } else if (!force && !force_no_fake) {
+            ss << "erasure-code-profile: " << profile_map 
+            << " must use a w value such that w+1 is prime." << std::endl;
+            err = -EINVAL;
+            goto reply_no_propose;
+          }
+        }
+      }
+    }
+
     string plugin = profile_map["plugin"];
 
-    if (pending_inc.has_erasure_code_profile(name)) {
+    // a profile being added, or removed with its last pool, is decided once
+    // the pending changes are committed
+    if (pending_inc.has_erasure_code_profile(name) ||
+        erasure_code_profile_removal_pending(name)) {
       dout(20) << "erasure code profile " << name << " try again" << dendl;
       goto wait;
     } else {
       err = normalize_profile(name, profile_map, force, &ss);
       if (err)
-	goto reply;
+	goto reply_no_propose;
+      if (name == "default" && num_zones_supported()) {
+        fill_default_profile(&profile_map, load_pool_defaults(g_conf()));
+      }
 
       if (osdmap.has_erasure_code_profile(name)) {
 	ErasureCodeProfile existing_profile_map =
 	  osdmap.get_erasure_code_profile(name);
 	err = normalize_profile(name, existing_profile_map, force, &ss);
 	if (err)
-	  goto reply;
+	  goto reply_no_propose;
 
 	if (existing_profile_map == profile_map) {
 	  err = 0;
-	  goto reply;
+	  goto reply_no_propose;
 	}
-	if (!force) {
-	  err = -EPERM;
-	  ss << "will not override erasure code profile " << name
-	     << " because the existing profile "
-	     << existing_profile_map
-	     << " is different from the proposed profile "
-	     << profile_map;
-	  goto reply;
-	}
+
+        // only a profile that a pool uses is dangerous to change
+        stringstream users;
+        if (!force_no_fake &&
+            (erasure_code_profile_in_use(osdmap.pools, name, &users) ||
+             erasure_code_profile_in_use(pending_inc.new_pools, name,
+                                         &users))) {
+          err = -EPERM;
+          ss << "will not override erasure code profile " << name
+             << " because the existing profile " << existing_profile_map
+             << " is different from the proposed profile " << profile_map
+             << ", and " << users.str() << ": changing it can corrupt their"
+             << " data; add --yes-i-really-mean-it to do it anyway";
+          goto reply_no_propose;
+        }
       }
 
       dout(20) << "erasure code profile set " << name << "="
@@ -11238,7 +14508,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
                                                       get_last_committed() + 1));
     return true;
 
@@ -11247,9 +14517,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err == -EAGAIN)
       goto wait;
     if (err)
-      goto reply;
-    string name, poolstr;
+      goto reply_no_propose;
+    string name;
     cmd_getval(cmdmap, "name", name);
+    int num_zones = cmd_getval_or<int64_t>(cmdmap, "num_zones", 1);
     string profile;
     cmd_getval(cmdmap, "profile", profile);
     if (profile == "")
@@ -11266,10 +14537,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 						      profile_map,
 						      &ss);
 	if (err)
-	  goto reply;
+	  goto reply_no_propose;
 	err = normalize_profile(name, profile_map, true, &ss);
 	if (err)
-	  goto reply;
+	  goto reply_no_propose;
+	if (num_zones_supported()) {
+	  fill_default_profile(&profile_map, load_pool_defaults(g_conf()));
+	}
 	dout(20) << "erasure code profile set " << profile << "="
 		 << profile_map << dendl;
 	pending_inc.set_erasure_code_profile(profile, profile_map);
@@ -11277,29 +14551,41 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
     }
 
+    // the zone type of a rule over zones, as for a pool created with the
+    // profile
+    string zone_failure_domain;
+    if (num_zones > 1) {
+      auto params = load_pool_defaults(g_conf());
+      params.pool_type = pg_pool_t::TYPE_ERASURE;
+      params.erasure_code_profile = profile;
+      params.profile = osdmap.get_erasure_code_profile(profile);
+      zone_failure_domain = effective_zone_failure_domain(params);
+    }
     int rule;
-    err = crush_rule_create_erasure(name, profile, &rule, &ss);
+    // std::nullopt: this rule inherits the profile's crush-device-class.
+    err = crush_rule_create_erasure(name, num_zones, "", zone_failure_domain, "",
+                                    std::nullopt, profile, &rule, &ss);
     if (err < 0) {
       switch(err) {
       case -EEXIST: // return immediately
 	ss << "rule " << name << " already exists";
 	err = 0;
-	goto reply;
-	break;
+	goto reply_no_propose;
       case -EALREADY: // wait for pending to be proposed
 	ss << "rule " << name << " already exists";
 	err = 0;
 	break;
+      case -EAGAIN: // the rule or its profile is pending
+        goto wait;
       default: // non recoverable error
- 	goto reply;
-	break;
+ 	goto reply_no_propose;
       }
     } else {
       ss << "created rule " << name << " at " << rule;
     }
 
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
                                                       get_last_committed() + 1));
     return true;
 
@@ -11310,7 +14596,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!osdmap.crush->rule_exists(name)) {
       ss << "rule " << name << " does not exist";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
     CrushWrapper newcrush = _get_pending_crush();
@@ -11328,19 +14614,19 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       if (osdmap.crush_rule_in_use(ruleno)) {
 	ss << "crush rule " << name << " (" << ruleno << ") is in use";
 	err = -EBUSY;
-	goto reply;
+	goto reply_no_propose;
       }
 
       err = newcrush.remove_rule(ruleno);
       if (err < 0) {
-	goto reply;
+	goto reply_no_propose;
       }
 
       pending_inc.crush.clear();
       newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     }
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
 
@@ -11352,12 +14638,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (srcname.empty() || dstname.empty()) {
       ss << "must specify both source rule name and destination rule name";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (srcname == dstname) {
       ss << "destination rule name is equal to source rule name";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
     CrushWrapper newcrush = _get_pending_crush();
@@ -11367,18 +14653,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       // (so this command is idempotent)
       ss << "already renamed to '" << dstname << "'";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
     err = newcrush.rename_rule(srcname, dstname, &ss);
     if (err < 0) {
       // ss has reason for failure
-      goto reply;
+      goto reply_no_propose;
     }
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
                                get_last_committed() + 1));
     return true;
 
@@ -11388,14 +14674,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "unable to parse 'newmax' value '"
          << cmd_vartype_stringify(cmdmap.at("newmax")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (newmax > g_conf()->mon_max_osd) {
       err = -ERANGE;
       ss << "cannot set max_osd to " << newmax << " which is > conf.mon_max_osd ("
 	 << g_conf()->mon_max_osd << ")";
-      goto reply;
+      goto reply_no_propose;
     }
 
     // Don't allow shrinking OSD number as this will cause data loss
@@ -11410,7 +14696,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           err = -EBUSY;
           ss << "cannot shrink max_osd to " << newmax
              << " because osd." << i << " (and possibly others) still in use";
-          goto reply;
+          goto reply_no_propose;
         }
       }
     }
@@ -11418,7 +14704,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     pending_inc.new_max_osd = newmax;
     ss << "set new max_osd = " << pending_inc.new_max_osd;
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
 
@@ -11430,7 +14716,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "unable to parse 'ratio' value '"
          << cmd_vartype_stringify(cmdmap.at("ratio")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (prefix == "osd set-full-ratio")
       pending_inc.new_full_ratio = n;
@@ -11440,7 +14726,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       pending_inc.new_nearfull_ratio = n;
     ss << prefix << " " << n;
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd set-require-min-compat-client") {
@@ -11450,7 +14736,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!vno) {
       ss << "version " << v << " is not recognized";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     OSDMap newmap;
     newmap.deepish_copy_from(osdmap);
@@ -11461,7 +14747,19 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "osdmap current utilizes features that require " << mvno
 	 << "; cannot set require_min_compat_client below that to " << vno;
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
+    }
+    if (vno >= OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT &&
+        !osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION) &&
+        newmap.require_osd_release < OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT) {
+      // monitors and OSDs of an earlier release would still admit the
+      // clients this turns away
+      ss << "cannot require clients that can follow a pool migration before "
+         << "require_osd_release is "
+         << OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT
+         << "; finish the upgrade first";
+      err = -EPERM;
+      goto reply_no_propose;
     }
     bool sure = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
@@ -11499,13 +14797,21 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       if (!ok) {
 	ss << "; add --yes-i-really-mean-it to do it anyway";
 	err = -EPERM;
-	goto reply;
+	goto reply_no_propose;
       }
+    }
+    if (vno >= OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT &&
+        !osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)) {
+      // the flag outlives a backport's release name across an upgrade
+      if (pending_inc.new_flags < 0) {
+        pending_inc.new_flags = osdmap.get_flags();
+      }
+      pending_inc.new_flags |= CEPH_OSDMAP_REQUIRE_POOL_MIGRATION;
     }
     ss << "set require_min_compat_client to " << vno;
     pending_inc.new_require_min_compat_client = vno;
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 							  get_last_committed() + 1));
     return true;
   } else if (prefix == "osd pause") {
@@ -11518,86 +14824,70 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     bool sure = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
 
-    string key;
-    cmd_getval(cmdmap, "key", key);
-    if (key == "pause")
-      return prepare_set_flag(op, CEPH_OSDMAP_PAUSERD | CEPH_OSDMAP_PAUSEWR);
-    else if (key == "noup")
-      return prepare_set_flag(op, CEPH_OSDMAP_NOUP);
-    else if (key == "nodown")
-      return prepare_set_flag(op, CEPH_OSDMAP_NODOWN);
-    else if (key == "noout")
-      return prepare_set_flag(op, CEPH_OSDMAP_NOOUT);
-    else if (key == "noin")
-      return prepare_set_flag(op, CEPH_OSDMAP_NOIN);
-    else if (key == "nobackfill")
-      return prepare_set_flag(op, CEPH_OSDMAP_NOBACKFILL);
-    else if (key == "norebalance")
-      return prepare_set_flag(op, CEPH_OSDMAP_NOREBALANCE);
-    else if (key == "norecover")
-      return prepare_set_flag(op, CEPH_OSDMAP_NORECOVER);
-    else if (key == "noscrub")
-      return prepare_set_flag(op, CEPH_OSDMAP_NOSCRUB);
-    else if (key == "nodeep-scrub")
-      return prepare_set_flag(op, CEPH_OSDMAP_NODEEP_SCRUB);
-    else if (key == "notieragent")
-      return prepare_set_flag(op, CEPH_OSDMAP_NOTIERAGENT);
-    else if (key == "nosnaptrim")
-      return prepare_set_flag(op, CEPH_OSDMAP_NOSNAPTRIM);
-    else if (key == "pglog_hardlimit") {
-      if (!osdmap.get_num_up_osds() && !sure) {
-        ss << "Not advisable to continue since no OSDs are up. Pass "
-           << "--yes-i-really-mean-it if you really wish to continue.";
-        err = -EPERM;
-        goto reply;
-      }
-      // The release check here is required because for OSD_PGLOG_HARDLIMIT,
-      // we are reusing a jewel feature bit that was retired in luminous.
-      if (osdmap.require_osd_release >= ceph_release_t::luminous &&
-         (HAVE_FEATURE(osdmap.get_up_osd_features(), OSD_PGLOG_HARDLIMIT)
-          || sure)) {
-	return prepare_set_flag(op, CEPH_OSDMAP_PGLOG_HARDLIMIT);
+    vector<string> keys = osdmap_flag_keys(cmdmap);
+
+    // accumulate all requested flags so several can be set in a single
+    // command; validate every key before changing anything
+    int flags = 0;
+    for (const auto& key : keys) {
+      if (int flag = osdmap_flag_from_name(key); flag) {
+        flags |= flag;
+      } else if (key == "pglog_hardlimit") {
+        if (!osdmap.get_num_up_osds() && !sure) {
+          ss << "Not advisable to continue since no OSDs are up. Pass "
+             << "--yes-i-really-mean-it if you really wish to continue.";
+          err = -EPERM;
+          goto reply_no_propose;
+        }
+        // The release check here is required because for OSD_PGLOG_HARDLIMIT,
+        // we are reusing a jewel feature bit that was retired in luminous.
+        if (osdmap.require_osd_release >= ceph_release_t::luminous &&
+           (HAVE_FEATURE(osdmap.get_up_osd_features(), OSD_PGLOG_HARDLIMIT)
+            || sure)) {
+          flags |= CEPH_OSDMAP_PGLOG_HARDLIMIT;
+        } else {
+          ss << "not all up OSDs have OSD_PGLOG_HARDLIMIT feature";
+          err = -EPERM;
+          goto reply_no_propose;
+        }
       } else {
-	ss << "not all up OSDs have OSD_PGLOG_HARDLIMIT feature";
-	err = -EPERM;
-	goto reply;
+        ss << "unrecognized flag '" << key << "'";
+        err = -EINVAL;
+        goto reply_no_propose;
       }
-    } else {
-      ss << "unrecognized flag '" << key << "'";
-      err = -EINVAL;
     }
+    // "key" is declared n=N, so a client using the CLI cannot get here with an
+    // empty list. The monitor does not validate arguments against the command
+    // descriptor though (Monitor::handle_command only resolves the prefix and
+    // checks caps), so a hand-crafted mon_command still can. Reject it instead
+    // of proposing an OSD map update that changes nothing.
+    if (!flags) {
+      ss << "no flags specified";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
+    return prepare_set_flag(op, flags);
 
   } else if (prefix == "osd unset") {
-    string key;
-    cmd_getval(cmdmap, "key", key);
-    if (key == "pause")
-      return prepare_unset_flag(op, CEPH_OSDMAP_PAUSERD | CEPH_OSDMAP_PAUSEWR);
-    else if (key == "noup")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NOUP);
-    else if (key == "nodown")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NODOWN);
-    else if (key == "noout")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NOOUT);
-    else if (key == "noin")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NOIN);
-    else if (key == "nobackfill")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NOBACKFILL);
-    else if (key == "norebalance")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NOREBALANCE);
-    else if (key == "norecover")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NORECOVER);
-    else if (key == "noscrub")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NOSCRUB);
-    else if (key == "nodeep-scrub")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NODEEP_SCRUB);
-    else if (key == "notieragent")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NOTIERAGENT);
-    else if (key == "nosnaptrim")
-      return prepare_unset_flag(op, CEPH_OSDMAP_NOSNAPTRIM);
-    else {
-      ss << "unrecognized flag '" << key << "'";
-      err = -EINVAL;
+    vector<string> keys = osdmap_flag_keys(cmdmap);
+
+    int flags = 0;
+    for (const auto& key : keys) {
+      if (int flag = osdmap_flag_from_name(key); flag) {
+        flags |= flag;
+      } else {
+        ss << "unrecognized flag '" << key << "'";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
     }
+    // see the note on the "osd set" branch above
+    if (!flags) {
+      ss << "no flags specified";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
+    return prepare_unset_flag(op, flags);
 
   } else if (prefix == "osd require-osd-release") {
     string release;
@@ -11608,68 +14898,135 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!rel) {
       ss << "unrecognized release " << release;
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (rel == osdmap.require_osd_release) {
       // idempotent
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
-    ceph_assert(osdmap.require_osd_release >= ceph_release_t::pacific);
+    if (osdmap.require_osd_release < ceph_release_t::tentacle && !sure) {
+      ss << "Not advisable to continue since current 'require_osd_release' "
+         << "refers to a very old Ceph release. Pass "
+	 << "--yes-i-really-mean-it if you really wish to continue.";
+      err = -EPERM;
+      goto reply_no_propose;
+    }
     if (!osdmap.get_num_up_osds() && !sure) {
       ss << "Not advisable to continue since no OSDs are up. Pass "
 	 << "--yes-i-really-mean-it if you really wish to continue.";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
-    if (rel == ceph_release_t::pacific) {
+    if (rel == ceph_release_t::squid) {
       if (!mon.monmap->get_required_features().contains_all(
-	    ceph::features::mon::FEATURE_PACIFIC)) {
-	ss << "not all mons are pacific";
+	    ceph::features::mon::FEATURE_SQUID)) {
+	ss << "not all mons are squid";
 	err = -EPERM;
-	goto reply;
+	goto reply_no_propose;
       }
-      if ((!HAVE_FEATURE(osdmap.get_up_osd_features(), SERVER_PACIFIC))
+      if ((!HAVE_FEATURE(osdmap.get_up_osd_features(), SERVER_SQUID))
            && !sure) {
-	ss << "not all up OSDs have CEPH_FEATURE_SERVER_PACIFIC feature";
+	ss << "not all up OSDs have CEPH_FEATURE_SERVER_SQUID feature";
 	err = -EPERM;
-	goto reply;
+	goto reply_no_propose;
       }
-    } else if (rel == ceph_release_t::quincy) {
+    } else if (rel == ceph_release_t::tentacle) {
       if (!mon.monmap->get_required_features().contains_all(
-	    ceph::features::mon::FEATURE_QUINCY)) {
-	ss << "not all mons are quincy";
+	    ceph::features::mon::FEATURE_TENTACLE)) {
+	ss << "not all mons are tentacle";
 	err = -EPERM;
-	goto reply;
+	goto reply_no_propose;
       }
-      if ((!HAVE_FEATURE(osdmap.get_up_osd_features(), SERVER_QUINCY))
+      if ((!HAVE_FEATURE(osdmap.get_up_osd_features(), SERVER_TENTACLE))
            && !sure) {
-	ss << "not all up OSDs have CEPH_FEATURE_SERVER_QUINCY feature";
+	ss << "not all up OSDs have CEPH_FEATURE_SERVER_TENTACLE feature";
 	err = -EPERM;
-	goto reply;
+	goto reply_no_propose;
       }
-    } else if (rel == ceph_release_t::reef) {
+    } else if (rel == ceph_release_t::umbrella) {
       if (!mon.monmap->get_required_features().contains_all(
-	    ceph::features::mon::FEATURE_REEF)) {
-	ss << "not all mons are reef";
-	err = -EPERM;
-	goto reply;
+            ceph::features::mon::FEATURE_UMBRELLA)) {
+        ss << "not all mons are umbrella";
+        err = -EPERM;
+        goto reply_no_propose;
       }
-      if ((!HAVE_FEATURE(osdmap.get_up_osd_features(), SERVER_REEF))
+      if ((!HAVE_FEATURE(osdmap.get_up_osd_features(), SERVER_UMBRELLA))
            && !sure) {
-	ss << "not all up OSDs have CEPH_FEATURE_SERVER_REEF feature";
-	err = -EPERM;
-	goto reply;
+        ss << "not all up OSDs have CEPH_FEATURE_SERVER_UMBRELLA feature";
+        err = -EPERM;
+        goto reply_no_propose;
+      }
+    } else if (rel == ceph_release_t::vampire) {
+      if (!mon.monmap->get_required_features().contains_all(
+            ceph::features::mon::FEATURE_VAMPIRE)) {
+        ss << "not all mons are vampire";
+        err = -EPERM;
+        goto reply_no_propose;
+      }
+      if ((!HAVE_FEATURE(osdmap.get_up_osd_features(), SERVER_VAMPIRE))
+           && !sure) {
+        ss << "not all up OSDs have CEPH_FEATURE_SERVER_VAMPIRE feature";
+        err = -EPERM;
+        goto reply_no_propose;
       }
     } else {
       ss << "not supported for this release";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     if (rel < osdmap.require_osd_release) {
       ss << "require_osd_release cannot be lowered once it has been set";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
+    }
+    if (auto why = why_osd_cannot_join(
+          osdmap.get_up_osd_features(), rel,
+          num_zones_supported() || rel >= NUM_ZONES_RELEASE);
+        !why.empty() && !sure) {
+      ss << "an up OSD " << why;
+      err = -EPERM;
+      goto reply_no_propose;
+    }
+    // an OSD that boots in the pending update would escape this check
+    if (!pending_inc.new_up_client.empty()) {
+      goto wait;
+    }
+    if (rel >= NUM_ZONES_RELEASE && !num_zones_supported()) {
+      const auto defaults = stretch_mode_defaults_at_commit(
+        osdmap.stretch_mode_enabled, *osdmap.crush, osdmap.stretch_mode_bucket,
+        g_conf().get_val<uint64_t>("mon_stretch_pool_size"));
+      if (!defaults.empty()) {
+        for (PaxosService *service :
+               {static_cast<PaxosService*>(mon.configmon()),
+                static_cast<PaxosService*>(mon.kvmon())}) {
+          if (!service->is_writeable()) {
+            service->wait_for_writeable(op, new C_RetryMessage(this, op));
+            return false;
+          }
+        }
+        mon.configmon()->propose_global_options(defaults,
+                                                "osd require-osd-release");
+      }
+      copy_default_profile_to_pools();
+      // the default profile, now no pool's, gets the placement of the
+      // erasure coded pools it is the template of
+      const auto& new_profiles = pending_inc.new_erasure_code_profiles;
+      const auto i = new_profiles.find("default");
+      const map<string, string>* dflt = i != new_profiles.end() ? &i->second
+        : osdmap.has_erasure_code_profile("default")
+          ? &osdmap.get_erasure_code_profile("default") : nullptr;
+      if (dflt) {
+        PoolCreateParams d = load_pool_defaults(g_conf());
+        if (auto z = defaults.find(
+              pool_default_options().at("zone_failure_domain"));
+            z != defaults.end()) {
+          d.zone_failure_domain = z->second;
+        }
+        auto profile = *dflt;
+        fill_default_profile(&profile, d);
+        pending_inc.set_erasure_code_profile("default", profile);
+      }
     }
     pending_inc.new_require_osd_release = rel;
     goto update;
@@ -11813,7 +15170,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     if (any) {
       getline(ss, rs);
-      wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, err, rs,
+      wait_for_commit(op, new Monitor::C_Command(mon, op, err, rs,
 						get_last_committed() + 1));
       return true;
     }
@@ -11850,7 +15207,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           ss << "unrecognized flag '" << f << "', must be one of "
              << "{noup,nodown,noin,noout}";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
       }
     } else {
@@ -11869,12 +15226,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (flags == 0) {
       ss << "must specify flag(s) {noup,nodwon,noin,noout} to set/unset";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (who.empty()) {
       ss << "must specify at least one or more targets to set/unset";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     set<int> osds;
     set<int> crush_nodes;
@@ -11899,7 +15256,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (osds.empty() && crush_nodes.empty() && device_classes.empty()) {
       // ss has reason for failure
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     bool any = false;
     for (auto osd : osds) {
@@ -11975,7 +15332,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     if (any) {
       getline(ss, rs);
-      wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, err, rs,
+      wait_for_commit(op, new Monitor::C_Command(mon, op, err, rs,
                                  get_last_committed() + 1));
       return true;
     }
@@ -11983,11 +15340,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     pg_t pgid;
     err = parse_pgid(cmdmap, ss, pgid);
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
     if (pending_inc.new_pg_temp.count(pgid)) {
       dout(10) << __func__ << " waiting for pending update on " << pgid << dendl;
-      wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-      return true;
+      goto wait;
     }
 
     vector<int64_t> id_vec;
@@ -12002,48 +15358,58 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       if (!osdmap.exists(osd)) {
         ss << "osd." << osd << " does not exist";
         err = -ENOENT;
-        goto reply;
+        goto reply_no_propose;
       }
       new_pg_temp.push_back(osd);
     }
 
-    int pool_min_size = osdmap.get_pg_pool_min_size(pgid);
+    // the pool as this update leaves it: num_zones can change its size
+    const auto q = pending_inc.new_pools.find(pgid.pool());
+    const pg_pool_t& pi = q != pending_inc.new_pools.end() ?
+      q->second : *osdmap.get_pg_pool(pgid.pool());
+    int pool_min_size = pi.min_size;
     if ((int)new_pg_temp.size() < pool_min_size) {
       ss << "num of osds (" << new_pg_temp.size() <<") < pool min size ("
          << pool_min_size << ")";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
-    int pool_size = osdmap.get_pg_pool_size(pgid);
+    int pool_size = pi.size;
     if ((int)new_pg_temp.size() > pool_size) {
       ss << "num of osds (" << new_pg_temp.size() <<") > pool size ("
          << pool_size << ")";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     pending_inc.new_pg_temp[pgid] = mempool::osdmap::vector<int>(
       new_pg_temp.begin(), new_pg_temp.end());
     ss << "set " << pgid << " pg_temp mapping to " << new_pg_temp;
     goto update;
-  } else if (prefix == "osd primary-temp") {
+  } else if (prefix == "osd primary-temp" ||
+             prefix == "osd rm-primary-temp") {
     pg_t pgid;
     err = parse_pgid(cmdmap, ss, pgid);
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
 
     int64_t osd;
-    if (!cmd_getval(cmdmap, "id", osd)) {
-      ss << "unable to parse 'id' value '"
-         << cmd_vartype_stringify(cmdmap.at("id")) << "'";
-      err = -EINVAL;
-      goto reply;
+    if (prefix == "osd primary-temp") {
+      if (!cmd_getval(cmdmap, "id", osd)) {
+        ss << "unable to parse 'id' value '"
+           << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+      if (!osdmap.exists(osd)) {
+        ss << "osd." << osd << " does not exist";
+        err = -ENOENT;
+        goto reply_no_propose;
+      }
     }
-    if (osd != -1 && !osdmap.exists(osd)) {
-      ss << "osd." << osd << " does not exist";
-      err = -ENOENT;
-      goto reply;
+    else { // "osd rm-primary-temp" per the enclosing condition
+      osd = -1;
     }
 
     if (osdmap.require_min_compat_client != ceph_release_t::unknown &&
@@ -12052,7 +15418,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	 << osdmap.require_min_compat_client
 	 << " < firefly, which is required for primary-temp";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
 
     pending_inc.new_primary_temp[pgid] = osd;
@@ -12062,14 +15428,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     pg_t pgid;
     err = parse_pgid(cmdmap, ss, pgid);
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
     vector<int> acting;
     int primary;
     osdmap.pg_to_acting_osds(pgid, &acting, &primary);
     if (primary < 0) {
       err = -EAGAIN;
       ss << "pg currently has no primary";
-      goto reply;
+      goto reply_no_propose;
     }
     if (acting.size() > 1) {
       // map to just primary; it will map back to what it wants
@@ -12090,8 +15456,22 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       if (!done) {
 	err = -EAGAIN;
 	ss << "not enough up OSDs in the cluster to force repeer";
-	goto reply;
+	goto reply_no_propose;
       }
+    }
+    // Optimized EC does not cope with pg temp with a mismatched size, and
+    // num_zones can change the pool's size in this update.
+    const auto q = pending_inc.new_pools.find(pgid.pool());
+    auto& temp = pending_inc.new_pg_temp[pgid];
+    temp.resize(
+      q != pending_inc.new_pools.end() ? q->second.size
+                                       : osdmap.get_pg_size(pgid),
+      CRUSH_ITEM_NONE);
+    // An erasure coded PG can still have this pg_temp from an earlier repeer,
+    // which its primary may have asked to remove: remove it, so that the
+    // acting set changes
+    if (std::equal(temp.begin(), temp.end(), acting.begin(), acting.end())) {
+      temp.clear();
     }
     goto update;
   } else if (prefix == "osd pg-upmap" ||
@@ -12099,7 +15479,8 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
              prefix == "osd pg-upmap-items" ||
              prefix == "osd rm-pg-upmap-items" ||
 	     prefix == "osd pg-upmap-primary" ||
-	     prefix == "osd rm-pg-upmap-primary") {
+	     prefix == "osd rm-pg-upmap-primary" ||
+	     prefix == "osd rm-pg-upmap-primary-all") {
     enum {
       OP_PG_UPMAP,
       OP_RM_PG_UPMAP,
@@ -12107,6 +15488,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       OP_RM_PG_UPMAP_ITEMS,
       OP_PG_UPMAP_PRIMARY,
       OP_RM_PG_UPMAP_PRIMARY,
+      OP_RM_PG_UPMAP_PRIMARY_ALL,
     } upmap_option;
 
     if (prefix == "osd pg-upmap") {
@@ -12121,31 +15503,36 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       upmap_option = OP_PG_UPMAP_PRIMARY;
     } else if (prefix == "osd rm-pg-upmap-primary") {
       upmap_option = OP_RM_PG_UPMAP_PRIMARY;
+    } else if (prefix == "osd rm-pg-upmap-primary-all") {
+      upmap_option = OP_RM_PG_UPMAP_PRIMARY_ALL;
     } else {
       ceph_abort_msg("invalid upmap option");
     }
 
     ceph_release_t min_release = ceph_release_t::unknown;
     string feature_name = "unknown";
+    uint64_t min_feature = CEPH_FEATURES_ALL; // paranoia
     switch (upmap_option) {
     case OP_PG_UPMAP: 		// fall through
     case OP_RM_PG_UPMAP:	// fall through
     case OP_PG_UPMAP_ITEMS:	// fall through
     case OP_RM_PG_UPMAP_ITEMS:
       min_release = ceph_release_t::luminous;
+      min_feature = CEPH_FEATUREMASK_OSDMAP_PG_UPMAP;
       feature_name = "pg-upmap";
       break;
 
     case OP_PG_UPMAP_PRIMARY:	// fall through
     case OP_RM_PG_UPMAP_PRIMARY:
+    case OP_RM_PG_UPMAP_PRIMARY_ALL:
       min_release = ceph_release_t::reef;
+      min_feature = CEPH_FEATUREMASK_SERVER_REEF;
       feature_name = "pg-upmap-primary";
       break;
 
     default:
       ceph_abort_msg("invalid upmap option");
     }
-    uint64_t min_feature = CEPH_FEATUREMASK_OSDMAP_PG_UPMAP;
     string min_release_name = ceph_release_name(static_cast<int>(min_release));
 
     if (osdmap.require_min_compat_client < min_release) {
@@ -12155,26 +15542,41 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
          << "Try 'ceph osd set-require-min-compat-client " << min_release_name << "' "
          << "before using the new interface";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
 
-    //TODO: Should I add feature and test for upmap-primary?
     err = check_cluster_features(min_feature, ss);
     if (err == -EAGAIN)
       goto wait;
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
+
     pg_t pgid;
-    err = parse_pgid(cmdmap, ss, pgid);
-    if (err < 0)
-      goto reply;
-    if (pending_inc.old_pools.count(pgid.pool())) {
-      ss << "pool of " << pgid << " is pending removal";
-      err = -ENOENT;
-      getline(ss, rs);
-      wait_for_finished_proposal(op,
-        new Monitor::C_Command(mon, op, err, rs, get_last_committed() + 1));
-      return true;
+    switch (upmap_option) {
+    case OP_RM_PG_UPMAP_PRIMARY_ALL: // no pgid to check
+      break;
+    
+    case OP_PG_UPMAP:
+    case OP_RM_PG_UPMAP:
+    case OP_PG_UPMAP_ITEMS:
+    case OP_RM_PG_UPMAP_ITEMS:
+    case OP_PG_UPMAP_PRIMARY:
+    case OP_RM_PG_UPMAP_PRIMARY:
+      err = parse_pgid(cmdmap, ss, pgid);
+      if (err < 0)
+	goto reply_no_propose;
+      if (pending_inc.old_pools.count(pgid.pool())) {
+	ss << "pool of " << pgid << " is pending removal";
+	err = -ENOENT;
+	getline(ss, rs);
+	wait_for_commit(op,
+	  new Monitor::C_Command(mon, op, err, rs, get_last_committed() + 1));
+	return true;
+      }
+      break;
+    
+    default:
+      ceph_abort_msg("invalid upmap option");
     }
 
     // check pending upmap changes
@@ -12185,8 +15587,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           pending_inc.old_pg_upmap.count(pgid)) {
         dout(10) << __func__ << " waiting for pending update on "
                  << pgid << dendl;
-        wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-        return true;
+        goto wait;
       }
       break;
 
@@ -12197,7 +15598,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         if (! pt->is_replicated()) {
 	  ss << "pg-upmap-primary is only supported for replicated pools";
 	  err = -EINVAL;
-	  goto reply;
+	  goto reply_no_propose;
 	}
       }
       // fall through
@@ -12207,9 +15608,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           pending_inc.old_pg_upmap_items.count(pgid)) {
         dout(10) << __func__ << " waiting for pending update on "
                  << pgid << dendl;
-        wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-        return true;
+        goto wait;
       }
+      break;
+    case OP_RM_PG_UPMAP_PRIMARY_ALL: // nothing to check
       break;
 
     default:
@@ -12224,7 +15626,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           ss << "unable to parse 'id' value(s) '"
              << cmd_vartype_stringify(cmdmap.at("id")) << "'";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
 
         int pool_min_size = osdmap.get_pg_pool_min_size(pgid);
@@ -12232,7 +15634,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           ss << "num of osds (" << id_vec.size() <<") < pool min size ("
              << pool_min_size << ")";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
 
         int pool_size = osdmap.get_pg_pool_size(pgid);
@@ -12240,7 +15642,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           ss << "num of osds (" << id_vec.size() <<") > pool size ("
              << pool_size << ")";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
 
         vector<int32_t> new_pg_upmap;
@@ -12248,7 +15650,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           if (osd != CRUSH_ITEM_NONE && !osdmap.exists(osd)) {
             ss << "osd." << osd << " does not exist";
             err = -ENOENT;
-            goto reply;
+            goto reply_no_propose;
           }
           auto it = std::find(new_pg_upmap.begin(), new_pg_upmap.end(), osd);
           if (it != new_pg_upmap.end()) {
@@ -12261,7 +15663,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         if (new_pg_upmap.empty()) {
           ss << "no valid upmap items(pairs) is specified";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
 
         pending_inc.new_pg_upmap[pgid] = mempool::osdmap::vector<int32_t>(
@@ -12284,13 +15686,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           ss << "unable to parse 'id' value(s) '"
              << cmd_vartype_stringify(cmdmap.at("id")) << "'";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
 
         if (id_vec.size() % 2) {
           ss << "you must specify pairs of osd ids to be remapped";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
 
         int pool_size = osdmap.get_pg_pool_size(pgid);
@@ -12298,7 +15700,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           ss << "num of osd pairs (" << id_vec.size() / 2 <<") > pool size ("
              << pool_size << ")";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
 
         vector<pair<int32_t,int32_t>> new_pg_upmap_items;
@@ -12314,12 +15716,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           if (!osdmap.exists(from)) {
             ss << "osd." << from << " does not exist";
             err = -ENOENT;
-            goto reply;
+            goto reply_no_propose;
           }
           if (to != CRUSH_ITEM_NONE && !osdmap.exists(to)) {
             ss << "osd." << to << " does not exist";
             err = -ENOENT;
-            goto reply;
+            goto reply_no_propose;
           }
           pair<int32_t,int32_t> entry = make_pair(from, to);
           auto it = std::find(new_pg_upmap_items.begin(),
@@ -12338,7 +15740,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         if (new_pg_upmap_items.empty()) {
           ss << "no valid upmap items(pairs) is specified";
           err = -EINVAL;
-          goto reply;
+          goto reply_no_propose;
         }
 
         pending_inc.new_pg_upmap_items[pgid] =
@@ -12362,12 +15764,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  ss << "invalid osd id value '"
              << cmd_vartype_stringify(cmdmap.at("id")) << "'";
 	  err = -EINVAL;
-	  goto reply;
+	  goto reply_no_propose;
 	}
         if (id != CRUSH_ITEM_NONE && !osdmap.exists(id)) {
           ss << "osd." << id << " does not exist";
           err = -ENOENT;
-          goto reply;
+          goto reply_no_propose;
         }
     	vector<int> acting;
     	int primary;
@@ -12375,7 +15777,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	if (id == primary) {
 	  ss << "osd." << id << " is already primary for pg " << pgid;
 	  err = -EINVAL;
-	  goto reply;
+	  goto reply_no_propose;
 	}
 	int found_idx = 0;
 	for (int i = 1 ; i < (int)acting.size(); i++) {  // skip 0 on purpose
@@ -12387,7 +15789,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	if (found_idx == 0) {
 	  ss << "osd." << id << " is not in acting set for pg " << pgid;
 	  err = -EINVAL;
-	  goto reply;
+	  goto reply_no_propose;
 	}
 	vector<int> new_acting(acting);
 	new_acting[found_idx] = new_acting[0];
@@ -12401,7 +15803,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  ss << "can't change primary for pg " << pgid << " to osd." << id
 	     << " - illegal pg after the change";
 	  err = -EINVAL;
-	  goto reply;
+	  goto reply_no_propose;
 	}
 	pending_inc.new_pg_upmap_primary[pgid] = id;
 	//TO-REMOVE: 
@@ -12416,6 +15818,25 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       }
       break;
 
+    case OP_RM_PG_UPMAP_PRIMARY_ALL:
+      {
+        string pool_name;
+        if (cmd_getval(cmdmap, "pool", pool_name)) {
+          auto pool_id = osdmap.lookup_pg_pool_name(pool_name);
+          if (pool_id < 0) {
+            err = -EINVAL;
+            ss << "unrecognized pool name '" << pool_name << "'";
+            goto reply_no_propose;
+          }
+          osdmap.rm_all_upmap_prims(cct, &pending_inc, pool_id);
+          ss << "cleared all pg_upmap_primary mappings for pool '" << pool_name << "'";
+        } else {
+          osdmap.rm_all_upmap_prims(cct, &pending_inc);
+          ss << "cleared all pg_upmap_primary mappings";
+        }
+      }
+      break;
+
     default:
       ceph_abort_msg("invalid upmap option");
     }
@@ -12427,20 +15848,20 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "invalid osd id value '"
          << cmd_vartype_stringify(cmdmap.at("id")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse 'weight' value '"
 	 << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     long ww = (int)((double)CEPH_OSD_MAX_PRIMARY_AFFINITY*w);
     if (ww < 0L) {
       ss << "weight must be >= 0";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (osdmap.require_min_compat_client != ceph_release_t::unknown &&
 	osdmap.require_min_compat_client < ceph_release_t::firefly) {
@@ -12448,19 +15869,19 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	 << osdmap.require_min_compat_client
 	 << " < firefly, which is required for primary-affinity";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     if (osdmap.exists(id)) {
       pending_inc.new_primary_affinity[id] = ww;
       ss << "set osd." << id << " primary-affinity to " << w << " (" << std::ios::hex << ww << std::ios::dec << ")";
       getline(ss, rs);
-      wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+      wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
                                                 get_last_committed() + 1));
       return true;
     } else {
       ss << "osd." << id << " does not exist";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
   } else if (prefix == "osd reweight") {
     int64_t id;
@@ -12468,32 +15889,32 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "unable to parse osd id value '"
          << cmd_vartype_stringify(cmdmap.at("id")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse weight value '"
          << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     long ww = (int)((double)CEPH_OSD_IN*w);
     if (ww < 0L) {
       ss << "weight must be >= 0";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (osdmap.exists(id)) {
       pending_inc.new_weight[id] = ww;
       ss << "reweighted osd." << id << " to " << w << " (" << std::hex << ww << std::dec << ")";
       getline(ss, rs);
-      wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+      wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						get_last_committed() + 1));
       return true;
     } else {
       ss << "osd." << id << " does not exist";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
   } else if (prefix == "osd reweightn") {
     map<int32_t, uint32_t> weights;
@@ -12501,10 +15922,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err) {
       ss << "unable to parse 'weights' value '"
          << cmd_vartype_stringify(cmdmap.at("weights")) << "'";
-      goto reply;
+      goto reply_no_propose;
     }
     pending_inc.new_weight.insert(weights.begin(), weights.end());
-    wait_for_finished_proposal(
+    wait_for_commit(
 	op,
 	new Monitor::C_Command(mon, op, 0, rs, rdata, get_last_committed() + 1));
     return true;
@@ -12514,7 +15935,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "unable to parse osd id value '"
          << cmd_vartype_stringify(cmdmap.at("id")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     bool sure = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
@@ -12522,21 +15943,21 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "are you SURE?  this might mean real, permanent data loss.  pass "
 	    "--yes-i-really-mean-it if you really do.";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     } else if (!osdmap.exists(id)) {
       ss << "osd." << id << " does not exist";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     } else if (!osdmap.is_down(id)) {
       ss << "osd." << id << " is not down";
       err = -EBUSY;
-      goto reply;
+      goto reply_no_propose;
     } else {
       epoch_t e = osdmap.get_info(id).down_at;
       pending_inc.new_lost[id] = e;
       ss << "marked osd lost in epoch " << e;
       getline(ss, rs);
-      wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+      wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						get_last_committed() + 1));
       return true;
     }
@@ -12574,7 +15995,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	   << cmd_vartype_stringify(cmdmap.at("id")) << "";
       }
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     bool is_destroy = (prefix == "osd destroy-actual");
@@ -12591,37 +16012,43 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
          << "as deletion of cephx and lockbox keys. "
 	 << "Pass --yes-i-really-mean-it if you really do.";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     } else if (!osdmap.exists(id)) {
       ss << "osd." << id << " does not exist";
       err = 0; // idempotent
-      goto reply;
+      goto reply_no_propose;
     } else if (osdmap.is_up(id)) {
       ss << "osd." << id << " is not `down`.";
       err = -EBUSY;
-      goto reply;
+      goto reply_no_propose;
     } else if (is_destroy && osdmap.is_destroyed(id)) {
       ss << "destroyed osd." << id;
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (prefix == "osd purge-new" &&
 	(osdmap.get_state(id) & CEPH_OSD_NEW) == 0) {
       ss << "osd." << id << " is not new";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
 
     bool goto_reply = false;
 
     paxos.plug();
     if (is_destroy) {
-      err = prepare_command_osd_destroy(id, ss);
+      err = prepare_command_osd_destroy(op, id, ss);
+      if (err == EAGAIN) {
+        return false;
+      }
       // we checked above that it should exist.
       ceph_assert(err != -ENOENT);
     } else {
-      err = prepare_command_osd_purge(id, ss);
+      err = prepare_command_osd_purge(op, id, ss);
+      if (err == EAGAIN) {
+        return false;
+      }
       if (err == -ENOENT) {
         err = 0;
         ss << "osd." << id << " does not exist.";
@@ -12631,7 +16058,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     paxos.unplug();
 
     if (err < 0 || goto_reply) {
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (is_destroy) {
@@ -12641,7 +16068,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
 
     getline(ss, rs);
-    wait_for_finished_proposal(op,
+    wait_for_commit(op,
         new Monitor::C_Command(mon, op, 0, rs, get_last_committed() + 1));
     force_immediate_propose();
     return true;
@@ -12672,7 +16099,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
     err = get_json_str_map(param_json, ss, &param_map);
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
 
     dout(20) << __func__ << " osd new params " << param_map << dendl;
 
@@ -12681,7 +16108,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     paxos.unplug();
 
     if (err < 0) {
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (f) {
@@ -12693,10 +16120,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err == EEXIST) {
       // idempotent operation
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
-    wait_for_finished_proposal(op,
+    wait_for_commit(op,
         new Monitor::C_Command(mon, op, 0, rs, rdata,
                                get_last_committed() + 1));
     force_immediate_propose();
@@ -12710,7 +16137,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       if (cmd_id < 0) {
 	ss << "invalid osd id value '" << cmd_id << "'";
 	err = -EINVAL;
-	goto reply;
+	goto reply_no_propose;
       }
       dout(10) << " osd create got id " << cmd_id << dendl;
     }
@@ -12721,7 +16148,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       if (!uuid.parse(uuidstr.c_str())) {
         ss << "invalid uuid value '" << uuidstr << "'";
         err = -EINVAL;
-        goto reply;
+        goto reply_no_propose;
       }
       // we only care about the id if we also have the uuid, to
       // ensure the operation's idempotency.
@@ -12732,11 +16159,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     err = prepare_command_osd_create(id, uuid, &new_id, ss);
     if (err < 0) {
       if (err == -EAGAIN) {
-        wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-        return true;
+        goto wait;
       }
       // a check has failed; reply to the user.
-      goto reply;
+      goto reply_no_propose;
 
     } else if (err == EEXIST) {
       // this is an idempotent operation; we can go ahead and reply.
@@ -12750,7 +16176,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         rdata.append(ss);
       }
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
     string empty_device_class;
@@ -12765,7 +16191,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << new_id;
       rdata.append(ss);
     }
-    wait_for_finished_proposal(op,
+    wait_for_commit(op,
         new Monitor::C_Command(mon, op, 0, rs, rdata,
                                get_last_committed() + 1));
     return true;
@@ -12784,7 +16210,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     ss << " removed all blocklist entries";
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
                                               get_last_committed() + 1));
     return true;
   } else if (prefix == "osd blocklist" ||
@@ -12798,14 +16224,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       } else {
 	ss << "Did you mean to specify \"osd blocklist range\"?";
 	err = -EINVAL;
-	goto reply;
+	goto reply_no_propose;
       }
     }
     entity_addr_t addr;
     if (!addr.parse(addrstr)) {
       ss << "unable to parse address " << addrstr;
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     else {
       if (range) {
@@ -12813,18 +16239,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  ss << "You specified a range command, but " << addr
 	     << " does not parse as a CIDR range";
 	  err = -EINVAL;
-	  goto reply;
+	  goto reply_no_propose;
 	}
 	addr.type = entity_addr_t::TYPE_CIDR;
 	err = check_cluster_features(CEPH_FEATUREMASK_RANGE_BLOCKLIST, ss);
 	if (err) {
-	  goto reply;
+	  goto reply_no_propose;
 	}
 	if ((addr.is_ipv4() && addr.get_nonce() > 32) ||
 	    (addr.is_ipv6() && addr.get_nonce() > 128)) {
 	  ss << "Too many bits in range for that protocol!";
 	  err = -EINVAL;
-	  goto reply;
+	  goto reply_no_propose;
 	}
       } else {
 	if (osdmap.require_osd_release >= ceph_release_t::nautilus) {
@@ -12870,7 +16296,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
 	ss << "blocklisting " << addr << " until " << expires << " (" << d << " sec)";
 	getline(ss, rs);
-	wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+	wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						  get_last_committed() + 1));
 	return true;
       } else if (blocklistop == "rm") {
@@ -12894,13 +16320,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 						 pending_inc.new_range_blocklist))) {
 	  ss << "un-blocklisting " << addr;
 	  getline(ss, rs);
-	  wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+	  wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						    get_last_committed() + 1));
 	  return true;
 	}
 	ss << addr << " isn't blocklisted";
 	err = 0;
-	goto reply;
+	goto reply_no_propose;
       }
     }
   } else if (prefix == "osd pool mksnap") {
@@ -12910,23 +16336,28 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (pool < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
+    // Pool migration: snap_seq, snapid allocation and pool-snap metadata live on
+    // the root source pool.
+    int64_t root = osdmap.get_pool_migration_root(pool);
+    if (root >= 0 && root != pool)
+      pool = root;
     string snapname;
     cmd_getval(cmdmap, "snap", snapname);
     const pg_pool_t *p = osdmap.get_pg_pool(pool);
     if (p->is_unmanaged_snaps_mode()) {
       ss << "pool " << poolstr << " is in unmanaged snaps mode";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     } else if (p->snap_exists(snapname.c_str())) {
       ss << "pool " << poolstr << " snap " << snapname << " already exists";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     } else if (p->is_tier()) {
       ss << "pool " << poolstr << " is a cache tier";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     pg_pool_t *pp = 0;
     if (pending_inc.new_pools.count(pool))
@@ -12938,12 +16369,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (pp->snap_exists(snapname.c_str())) {
       ss << "pool " << poolstr << " snap " << snapname << " already exists";
     } else {
+      if (const auto& fsmap = mon.mdsmon()->get_fsmap(); fsmap.pool_in_use(pool)) {
+	dout(20) << "pool-level snapshots have been disabled for pools "
+		    "attached to an fs - poolid:" << pool << dendl;
+	err = -EOPNOTSUPP;
+        goto reply_no_propose;
+      }
       pp->add_snap(snapname.c_str(), ceph_clock_now());
       pp->set_snap_epoch(pending_inc.epoch);
       ss << "created pool " << poolstr << " snap " << snapname;
     }
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd pool rmsnap") {
@@ -12953,19 +16390,24 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (pool < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
+    // Pool migration: snap_seq, snapid allocation and pool-snap metadata live on
+    // the root source pool.
+    int64_t root = osdmap.get_pool_migration_root(pool);
+    if (root >= 0 && root != pool)
+      pool = root;
     string snapname;
     cmd_getval(cmdmap, "snap", snapname);
     const pg_pool_t *p = osdmap.get_pg_pool(pool);
     if (p->is_unmanaged_snaps_mode()) {
       ss << "pool " << poolstr << " is in unmanaged snaps mode";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     } else if (!p->snap_exists(snapname.c_str())) {
       ss << "pool " << poolstr << " snap " << snapname << " does not exist";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
     pg_pool_t *pp = 0;
     if (pending_inc.new_pools.count(pool))
@@ -12974,25 +16416,123 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       pp = &pending_inc.new_pools[pool];
       *pp = *p;
     }
-    snapid_t sn = pp->snap_exists(snapname.c_str());
-    if (sn) {
-      pp->remove_snap(sn);
+    if (remove_pool_snap(snapname, *pp, pool)) {
       pp->set_snap_epoch(pending_inc.epoch);
       ss << "removed pool " << poolstr << " snap " << snapname;
     } else {
       ss << "already removed pool " << poolstr << " snap " << snapname;
     }
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
-  } else if (prefix == "osd pool create") {
-    int64_t pg_num = cmd_getval_or<int64_t>(cmdmap, "pg_num", 0);
+  } else if (prefix == "osd pool force-remove-snap") {
+    /*
+     *  Forces removal of snapshots in the range of
+     *  [lower_snapid_bound, upper_snapid_bound) on pool <pool>
+     *  in order to cause OSDs to re-trim them.
+     *  The command has two mutually exclusive variants:
+     *  * Default: All the snapids in the given range which are not
+     *    marked as purged in the Monitor will be removed. Mostly useful
+     *    for cases in which the snapid is leaked in the client side.
+     *    See: https://tracker.ceph.com/issues/64646
+     */
+    string poolstr;
+    cmd_getval(cmdmap, "pool", poolstr);
+    int64_t pool = osdmap.lookup_pg_pool_name(poolstr.c_str());
+    if (pool < 0) {
+      ss << "unrecognized pool '" << poolstr << "'";
+      err = -ENOENT;
+      goto reply_no_propose;
+    }
+
+    // Pool migration: snap_seq, snapid allocation and pool-snap metadata live on
+    // the root source pool.
+    int64_t root = osdmap.get_pool_migration_root(pool);
+    if (root >= 0 && root != pool)
+      pool = root;
+
+    const pg_pool_t *p = osdmap.get_pg_pool(pool);
+    pg_pool_t *pp = nullptr;
+    if (pending_inc.new_pools.count(pool))
+      pp = &pending_inc.new_pools[pool];
+    if (!pp) {
+      pp = &pending_inc.new_pools[pool];
+      *pp = *p;
+    }
+
+    if (!p->is_unmanaged_snaps_mode() && !p->is_pool_snaps_mode()) {
+      ss << "pool " << poolstr << " invalid snaps mode";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
+
+    int64_t lower_snapid_bound =
+      cmd_getval_or<int64_t>(cmdmap, "lower_snapid_bound", 1);
+    int64_t upper_snapid_bound =
+      cmd_getval_or<int64_t>(cmdmap, "upper_snapid_bound",
+                             (int64_t)p->get_snap_seq());
+
+    if (lower_snapid_bound > upper_snapid_bound) {
+      ss << "error, lower bound can't be higher than higher bound";
+      err = -ENOENT;
+      goto reply_no_propose;
+    }
+
+    bool dry_run = false;
+    cmd_getval(cmdmap, "dry_run", dry_run);
+
+    // don't redelete past pool's snap_seq
+    auto snapid_limit = std::min(upper_snapid_bound, (int64_t)p->get_snap_seq());
+
+    if (dry_run) {
+      ss << "Dry run: ";
+    }
+
+    ss << "force removing snap ids in the range of [" << lower_snapid_bound << ","
+       << snapid_limit << ") from pool " << pool << ". ";
+
+    std::set<int64_t> force_removed_snapids;
+    for (auto i = lower_snapid_bound; i < snapid_limit; i++) {
+      snapid_t before_begin, before_end;
+      int res = lookup_purged_snap(pool, i, &before_begin, &before_end);
+      if (res == 0) {
+        ss << "snapids: " << i << " was already marked as purged. ";
+      } else {
+        // Remove non purged_snaps
+        // See: https://tracker.ceph.com/issues/64646
+        force_removed_snapids.insert(i);
+      }
+    }
+
+    for (const auto i : force_removed_snapids) {
+      if (!dry_run) {
+        insert_new_removed_snap(pool, snapid_t(i));
+      }
+    }
+
+    if (force_removed_snapids.size()) {
+      ss << "removed snapids: " << force_removed_snapids;
+    } else {
+      ss << "no snapshots were removed";
+    }
+
+    if (dry_run) {
+      err = 0;
+      goto reply_no_propose;
+    }
+    pp->set_snap_epoch(pending_inc.epoch);
+    getline(ss, rs);
+    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+                               get_last_committed() + 1));
+    return true;
+  } else if (prefix == "osd pool create" || prefix == "osd pool migrate") {
+    bool is_migrate = (prefix == "osd pool migrate");
     int64_t pg_num_min = cmd_getval_or<int64_t>(cmdmap, "pg_num_min", 0);
     int64_t pg_num_max = cmd_getval_or<int64_t>(cmdmap, "pg_num_max", 0);
-    int64_t pgp_num = cmd_getval_or<int64_t>(cmdmap, "pgp_num", pg_num);
     string pool_type_str;
     cmd_getval(cmdmap, "pool_type", pool_type_str);
+    const bool pool_type_explicit = !pool_type_str.empty();
     if (pool_type_str.empty())
       pool_type_str = g_conf().get_val<string>("osd_pool_default_type");
 
@@ -13001,13 +16541,167 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     bool confirm = false;
     //confirmation may be set to true only by internal operations.
     cmd_getval(cmdmap, "yes_i_really_mean_it", confirm);
+
+    int64_t pool_id = osdmap.lookup_pg_pool_name(poolstr);
+
+    string source_pool_name = "";
+    // the named pool is the target of a migration already
+    bool migrating_to = false;
+
+    // a migration takes its arguments and the defaults, as a new pool does;
+    // --inherit-params, on its own, gives the target the source pool's
+    // settings instead, its zones and replica among them
+    bool migrate_no_params = false;
+    if (is_migrate) {
+      migrate_no_params = std::ranges::none_of(
+        std::initializer_list<const char*>{
+          "pg_num", "pgp_num", "pool_type", "erasure_code_profile", "rule",
+          "expected_num_objects", "size", "pg_num_min", "pg_num_max",
+          "autoscale_mode", "bulk", "target_size_bytes", "target_size_ratio",
+          "crimson", "enable_ec_optimizations", "k", "m", "num_zones", "root",
+          "zone_failure_domain", "osd_failure_domain", "replica", "class",
+          "min_size", "crush_rule", "pg_autoscale_mode", "no_class"},
+        [&cmdmap](const char *arg) { return cmdmap.contains(arg); });
+    }
+    const bool inherit_params =
+      is_migrate && cmd_getval_or<bool>(cmdmap, "inherit_params", false);
+    if (inherit_params && !migrate_no_params) {
+      ss << "--inherit-params cannot be combined with other pool parameters";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
+
+    if (is_migrate) {
+      // Shared guards for both migration paths
+      bool experimental_enabled =
+        g_ceph_context->check_experimental_feature_enabled("poolmigration");
+      if (!experimental_enabled) {
+        ss << "Pool migration is an experimental feature that may cause "
+           << "unrecoverable data corruption. If you are sure, add "
+           << "'poolmigration' to the experimental features config "
+           << "(enable_experimental_unrecoverable_data_corrupting_features).";
+        err = -EPERM;
+        goto reply_no_propose;
+      }
+
+      if (!osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)) {
+        ss << "clients that can't follow a pool migration are still admitted. "
+           << "Run 'ceph osd set-require-min-compat-client "
+           << OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT
+           << "' before migrating a pool";
+        err = -EPERM;
+        goto reply_no_propose;
+      }
+
+      if (osdmap.require_osd_release < ceph_release_t::vampire) {
+        ss << "All OSDs must be upgraded to vampire or "
+           << "later before using pool migration";
+        err = -EPERM;
+        goto reply_no_propose;
+      }
+
+      if (pool_id < 0) {
+        ss << "pool '" << poolstr << "' does not exist";
+        err = -ENOENT;
+        goto reply_no_propose;
+      }
+
+      if (pending_inc.old_pools.count(pool_id)) {
+        ss << "pool '" << poolstr << "' is pending removal";
+        err = -ENOENT;
+        goto reply_no_propose;
+      }
+
+      // Wait for a pending migration of this pool, from a resent command
+      // say: the rollback of a rename here would undo its pending rename.
+      if (pending_inc.new_pool_names.count(pool_id)) {
+        goto wait;
+      }
+      for (auto& [id, name] : pending_inc.new_pool_names) {
+        if (name == poolstr) {
+          goto wait;
+        }
+      }
+
+      string old_pool_name;
+      int suffix_iter = 1;
+      while (true) {
+        old_pool_name = ".migrate-" + std::to_string(suffix_iter);
+        int64_t old_pool_id = osdmap.lookup_pg_pool_name(old_pool_name);
+        if (old_pool_id >= 0) {
+          suffix_iter++;
+          continue;
+        }
+        bool pending_exists = false;
+        for (auto& [id, name] : pending_inc.new_pool_names) {
+          if (name == old_pool_name) {
+            pending_exists = true;
+            break;
+          }
+        }
+        if (pending_exists) {
+          suffix_iter++;
+          continue;
+        }
+        break;
+      }
+
+      const pg_pool_t *src = osdmap.get_pg_pool(pool_id);
+      // the monitors run a command again, as after an election:
+      // --inherit-params leaves a pool that is being migrated as it is
+      if (src->is_migration_target() && inherit_params) {
+        ss << "pool '" << poolstr << "' is already being migrated";
+        err = 0;
+        goto reply_no_propose;
+      }
+      if (src->is_migration_src()) {
+        ss << "Cannot migrate pool '" << poolstr << "': it is part of an ongoing migration.";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+      if (!src->tiers.empty() || src->is_tier()) {
+        ss << "Cannot migrate pool '" << poolstr << "': it is part of a cache "
+           << "tier relationship.";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+      // the target of a migration is compared with the command below
+      migrating_to = src->is_migration_target();
+
+      if (!migrating_to) {
+        if (string lacking = clients_lacking_features(CEPH_FEATUREMASK_POOL_MIGRATION);
+            !lacking.empty()) {
+          ss << "pool migration is not supported by " << lacking;
+          err = -EPERM;
+          goto reply_no_propose;
+        }
+        int ret = _prepare_rename_pool(pool_id, old_pool_name);
+        if (ret < 0) {
+          ss << "failed to rename pool '" << poolstr << "' to '" << old_pool_name << "': " << cpp_strerror(ret);
+          err = ret;
+          goto reply_no_propose;
+        }
+
+        migrate_pool_id = pool_id;
+
+        // Resolve source_pool_name to the pending renamed pool name
+        for (auto& [id, name] : pending_inc.new_pool_names) {
+          if (id == migrate_pool_id) {
+            source_pool_name = name;
+            break;
+          }
+        }
+      }
+    }
+
     if (poolstr[0] == '.' && !confirm) {
       ss << "pool names beginning with . are not allowed";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
-    int64_t pool_id = osdmap.lookup_pg_pool_name(poolstr);
-    if (pool_id >= 0) {
+    if (!migrating_to && pool_id >= 0 &&
+        (!pending_inc.new_pool_names.count(pool_id) ||
+         pending_inc.new_pool_names[pool_id] == poolstr)) {
       const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
       if (pool_type_str != p->get_type_name()) {
 	ss << "pool '" << poolstr << "' cannot change to type " << pool_type_str;
@@ -13016,7 +16710,32 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	ss << "pool '" << poolstr << "' already exists";
 	err = 0;
       }
-      goto reply;
+      goto reply_no_propose;
+    }
+    for (auto& [id, name] : pending_inc.new_pool_names) {
+      if (name == poolstr) {
+        // answered once the pending pool is committed
+        goto wait;
+      }
+    }
+
+    // A migration's target is built from the arguments and the defaults, as
+    // a new pool is, or with --inherit-params from the source pool's parameters
+    std::optional<int64_t> source_pool_id;
+    const pg_pool_t *source_pool = nullptr;
+    if (is_migrate) {
+      source_pool_id = migrating_to ? pool_id : migrate_pool_id;
+      source_pool = &std::as_const(*this).get_pg_pool(*source_pool_id);
+      if (inherit_params) {
+        pool_type_str = source_pool->get_type_name();
+        pg_num_min = source_pool->get_pg_num_min();
+        pg_num_max = source_pool->get_pg_num_max();
+      }
+    }
+
+    // the commit converts only the pools before it in its update
+    if (num_zones_commit_pending()) {
+      goto wait;
     }
 
     int pool_type;
@@ -13027,41 +16746,253 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     } else {
       ss << "unknown pool type '" << pool_type_str << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
+    bool enable_ec_optimizations = cmd_getval_or<bool>(cmdmap, "enable_ec_optimizations", false);
+    if (source_pool && !migrating_to) {
+      bool source_not_legacy_ec = source_pool->get_type() == pg_pool_t::TYPE_REPLICATED ||
+        source_pool->allows_ecoptimizations();
+      bool target_is_legacy_ec = (pool_type_explicit &&
+                                  pool_type == pg_pool_t::TYPE_ERASURE &&
+                                  !enable_ec_optimizations);
+      if (source_not_legacy_ec && target_is_legacy_ec && !confirm) {
+        ss << "You are attempting to migrate to a pool type with less features " <<
+          "than the source pool which will result in functionality loss. Perhaps you want to enable " <<
+          "EC optimisations with the --enable_ec_optimizations option? Otherwise, please confirm with " <<
+          "the --yes-i-really-mean-it option.";
+        err = -EPERM;
+        goto reply_no_propose;
+      }
+    }
+
+    // The legacy positional syntax of a replicated pool gives the rule in the
+    // erasure_code_profile field and expected_num_objects in the rule field.
+    cmdmap_t args = cmdmap;
+    int64_t expected_num_objects = cmd_getval_or<int64_t>(
+      cmdmap, "expected_num_objects",
+      inherit_params ? source_pool->expected_num_objects : 0);
+    if (string positional_rule;
+        pool_type == pg_pool_t::TYPE_REPLICATED &&
+        cmd_getval(cmdmap, "erasure_code_profile", positional_rule) &&
+        !positional_rule.empty()) {
+      if (string positional_objects;
+          cmd_getval(cmdmap, "rule", positional_objects) &&
+          !positional_objects.empty()) {
+        string interr;
+        expected_num_objects =
+          strict_strtoll(positional_objects.c_str(), 10, &interr);
+        if (interr.length()) {
+          ss << "error parsing integer value '" << positional_objects << "': "
+             << interr;
+          err = -EINVAL;
+          goto reply_no_propose;
+        }
+      }
+      args["rule"] = positional_rule;
+      args.erase("erasure_code_profile");
+    }
+    err = rename_old_pool_params(args, &ss);
+    if (err) {
+      goto reply_no_propose;
+    }
+
+    // 1. the defaults, 2. the profile, 3. the command line, 4. the checks
+    PoolCreateParams params = load_pool_defaults(g_conf());
+    params.pool_type = pool_type;
+    if (pool_type == pg_pool_t::TYPE_ERASURE) {
+      string profile_name;
+      cmd_getval(args, "erasure_code_profile", profile_name);
+      const map<string,string> *profile = nullptr;
+      if (!profile_name.empty() && profile_name != "default") {
+        if (osdmap.has_erasure_code_profile(profile_name)) {
+          profile = &osdmap.get_erasure_code_profile(profile_name);
+        }
+      } else if (osdmap.has_erasure_code_profile("default")) {
+        // the template of the pool's own profile
+        profile = &osdmap.get_erasure_code_profile("default");
+      }
+      err = use_profile(params, profile_name == "default" ? "" : profile_name,
+                        profile, &ss);
+      if (err) {
+        goto reply_no_propose;
+      }
+      if (profile_name == "default") {
+        params.given.insert("erasure_code_profile");
+      }
+    }
+    apply_command_line(params, args);
+    if (inherit_params) {
+      params = pool_create_params_of(
+        load_pool_defaults(g_conf()), *source_pool, *osdmap.crush,
+        source_pool->is_erasure() ?
+          osdmap.get_erasure_code_profile(source_pool->erasure_code_profile) :
+          map<string,string>{});
+    }
+    // a pool cannot opt out of the crimson default
+    params.crimson = params.crimson ||
+      cct->_conf.get_val<bool>("osd_pool_default_crimson");
+    if (params.is_given("pg_num") && !params.is_given("pgp_num")) {
+      params.pgp_num = params.pg_num;
+    }
+    err = check_command_line(params, PoolCommand::CREATE, &ss);
+    if (err) {
+      goto reply_no_propose;
+    }
+    if (!num_zones_supported() && !create_in_one_zone(params)) {
+      ss << "a pool with num_zones " << params.num_zones
+         << " cannot be created until " << num_zones_upgrade_hint();
+      err = -EPERM;
+      goto reply_no_propose;
+    }
+    size_over_default_zones_as_replica(params);
+    {
+      CrushWrapper crush = _get_pending_crush();
+      err = check_pool_params(params, pool_create_cluster(crush), &ss);
+      if (err) {
+        goto reply_no_propose;
+      }
+    }
+
+    const int64_t num_zones = params.num_zones;
+    string erasure_code_profile = params.erasure_code_profile;
+    string rule_name = params.crush_rule;
     bool implicit_rule_creation = false;
-    int64_t expected_num_objects = 0;
-    string rule_name;
-    cmd_getval(cmdmap, "rule", rule_name);
-    string erasure_code_profile;
-    cmd_getval(cmdmap, "erasure_code_profile", erasure_code_profile);
+    // An EC pool's rule takes the CRUSH parameters from its profile unless
+    // they are given.
+    auto given_value = [&params](const char *param, const string& value) {
+      return params.is_given(param) ? value : string();
+    };
+    string root = given_value("root", params.root);
+    string osd_failure_domain =
+      given_value("osd_failure_domain", params.osd_failure_domain);
+    string device_class = given_value("class", params.device_class);
+    if (pool_type != pg_pool_t::TYPE_ERASURE) {
+      // the defaults give a replicated pool's rule
+      root = params.root;
+      osd_failure_domain = params.osd_failure_domain;
+      device_class = params.device_class;
+    }
+    const string zone_failure_domain =
+      num_zones > 1 || params.is_given("zone_failure_domain")
+        ? effective_zone_failure_domain(params) : string();
+    const int64_t repl_size = params.is_given("size") ? params.size : 0;
+    const int replica = params.is_given("replica") ||
+      (pool_type == pg_pool_t::TYPE_REPLICATED && num_zones > 1)
+        ? params.replica : 0;
+
+    // A migration of a pool that is being migrated to the layout it asks for
+    // changes nothing: the monitors run a command again after an election
+    if (migrating_to) {
+      if (pool_has_layout(*source_pool, poolstr, params, args,
+                          enable_ec_optimizations, zone_failure_domain, root,
+                          osd_failure_domain, device_class, repl_size,
+                          replica)) {
+        ss << "pool '" << poolstr << "' is already being migrated to that layout";
+        err = 0;
+        goto reply_no_propose;
+      }
+      ss << "Cannot migrate pool '" << poolstr << "': it is part of an ongoing migration.";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
+
+    // A migration to the layout the pool has moves every object for nothing
+    // but a new pool id; --inherit-params asks for that, anything else has to
+    // be confirmed.
+    if (is_migrate && !inherit_params && !confirm &&
+        pool_has_layout(*source_pool, poolstr, params, args,
+                        enable_ec_optimizations, zone_failure_domain, root,
+                        osd_failure_domain, device_class, repl_size,
+                        replica)) {
+      ss << "The target pool would be identical to the source pool '" << poolstr << "'. "
+         << "No migration is necessary. If you still want to perform this pointless migration, "
+         << "add the --yes-i-really-mean-it flag.";
+      err = -EPERM;
+      goto reply_no_propose;
+    }
 
     if (pool_type == pg_pool_t::TYPE_ERASURE) {
-      if (erasure_code_profile == "")
-	erasure_code_profile = "default";
-      //handle the erasure code profile
-      if (erasure_code_profile == "default") {
-	if (!osdmap.has_erasure_code_profile(erasure_code_profile)) {
-	  if (pending_inc.has_erasure_code_profile(erasure_code_profile)) {
-	    dout(20) << "erasure code profile " << erasure_code_profile << " already pending" << dendl;
-	    goto wait;
-	  }
-
-	  map<string,string> profile_map;
-	  err = osdmap.get_erasure_code_profile_default(cct,
-						      profile_map,
-						      &ss);
-	  if (err)
-	    goto reply;
-	  dout(20) << "erasure code profile " << erasure_code_profile << " set" << dendl;
-	  pending_inc.set_erasure_code_profile(erasure_code_profile, profile_map);
-	  goto wait;
-	}
+      // in earlier releases a plain pool uses the default profile and shares
+      // the rule "erasure-code"
+      const bool plain = erasure_code_profile.empty() &&
+        !params.ec_params_given() && !params.crush_params_given();
+      if (erasure_code_profile.empty() &&
+          !osdmap.has_erasure_code_profile("default")) {
+        if (pending_inc.has_erasure_code_profile("default")) {
+          goto wait;
+        }
+        map<string,string> profile_map;
+        err = osdmap.get_erasure_code_profile_default(cct, profile_map, &ss);
+        if (err)
+          goto reply_no_propose;
+        if (num_zones_supported()) {
+          fill_default_profile(&profile_map, load_pool_defaults(g_conf()));
+        }
+        pending_inc.set_erasure_code_profile("default", profile_map);
+        goto wait;
+      }
+      if (plain && !num_zones_supported()) {
+        // earlier releases: the pool uses the default profile
+        erasure_code_profile = "default";
+      }
+      // otherwise a pool that names no profile gets one of its own
+      if (erasure_code_profile.empty()) {
+        map<string,string> profile_map;
+        err = pool_own_profile(poolstr, params, root, osd_failure_domain,
+                               device_class, &profile_map, &ss);
+        if (err)
+          goto reply_no_propose;
+        unsigned k = 0, m = 0;
+        err = profile_chunk_counts(profile_map, &k, &m, &ss);
+        if (err)
+          goto reply_no_propose;
+        const string name =
+          poolstr + "-k" + stringify(k) + "-m" + stringify(m);
+        if (osdmap.has_erasure_code_profile(name)) {
+          if (osdmap.get_erasure_code_profile(name) != profile_map &&
+              is_migrate && source_pool->is_erasure() &&
+              source_pool->erasure_code_profile == name &&
+              !other_pool(migrate_pool_id, [&name](const pg_pool_t& p) {
+                return p.is_erasure() && p.erasure_code_profile == name;
+              })) {
+            err = prepare_pool_migration_profile_rename(
+              migrate_pool_id, source_pool_name, profile_map, &ss);
+            if (err && err != -EAGAIN) {
+              goto reply_no_propose;
+            }
+            goto wait;
+          }
+          if (osdmap.get_erasure_code_profile(name) != profile_map) {
+            ss << "EC profile '" << name << "' already exists with different "
+               << "contents; remove it with ceph osd erasure-code-profile rm "
+               << name << ", or use it with --erasure_code_profile " << name;
+            err = -EEXIST;
+            goto reply_no_propose;
+          }
+        } else {
+          if (pending_inc.has_erasure_code_profile(name)) {
+            dout(20) << "EC profile " << name << " is already pending" << dendl;
+            goto wait;
+          }
+          dout(20) << "auto-creating EC Profile " << name << "=" << profile_map
+                   << dendl;
+          pending_inc.set_erasure_code_profile(name, profile_map);
+          note_created_ec_profile(name);
+          goto wait;
+        }
+        erasure_code_profile = name;
+      }
+      // the pending changes may remove the profile with the last pool that
+      // used it; decide once they are committed
+      if (erasure_code_profile_removal_pending(erasure_code_profile)) {
+        dout(20) << "EC profile " << erasure_code_profile
+                 << " is being removed" << dendl;
+        goto wait;
       }
       if (rule_name == "") {
 	implicit_rule_creation = true;
-	if (erasure_code_profile == "default") {
+        if (plain && !num_zones_supported()) {
 	  rule_name = "erasure-code";
 	} else {
 	  dout(1) << "implicitly use rule named after the pool: "
@@ -13069,131 +17000,124 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  rule_name = poolstr;
 	}
       }
-      expected_num_objects =
-	cmd_getval_or<int64_t>(cmdmap, "expected_num_objects", 0);
-    } else {
-      //NOTE:for replicated pool,cmd_map will put rule_name to erasure_code_profile field
-      //     and put expected_num_objects to rule field
-      if (erasure_code_profile != "") { // cmd is from CLI
-        if (rule_name != "") {
-          string interr;
-          expected_num_objects = strict_strtoll(rule_name.c_str(), 10, &interr);
-          if (interr.length()) {
-            ss << "error parsing integer value '" << rule_name << "': " << interr;
-            err = -EINVAL;
-            goto reply;
-          }
-        }
-        rule_name = erasure_code_profile;
-      } else { // cmd is well-formed
-        expected_num_objects =
-	  cmd_getval_or<int64_t>(cmdmap, "expected_num_objects", 0);
-      }
     }
 
     if (!implicit_rule_creation && rule_name != "") {
       int rule;
       err = get_crush_rule(rule_name, &rule, &ss);
       if (err == -EAGAIN) {
-	wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-	return true;
+        goto wait;
       }
       if (err)
-	goto reply;
+	goto reply_no_propose;
     }
 
     if (expected_num_objects < 0) {
       ss << "'expected_num_objects' must be non-negative";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
-    set<int32_t> osds;
-    osdmap.get_all_osds(osds);
-    bool has_filestore_osd = std::any_of(osds.begin(), osds.end(), [this](int osd) {
-      string type;
-      if (!get_osd_objectstore_type(osd, &type)) {
-        return type == "filestore";
-      } else {
-        return false;
-      }
-    });
-
-    if (has_filestore_osd &&
-        expected_num_objects > 0 &&
-        cct->_conf->filestore_merge_threshold > 0) {
-      ss << "'expected_num_objects' requires 'filestore_merge_threshold < 0'";
-      err = -EINVAL;
-      goto reply;
-    }
-
-    if (has_filestore_osd &&
-        expected_num_objects == 0 &&
-        cct->_conf->filestore_merge_threshold < 0) {
-      int osds = osdmap.get_num_osds();
-      bool sure = false;
-      cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
-      if (!sure && osds && (pg_num >= 1024 || pg_num / osds >= 100)) {
-        ss << "For better initial performance on pools expected to store a "
-           << "large number of objects, consider supplying the "
-           << "expected_num_objects parameter when creating the pool."
-           << " Pass --yes-i-really-mean-it to ignore it";
-        err = -EPERM;
-        goto reply;
-      }
-    }
-
-    int64_t fast_read_param = cmd_getval_or<int64_t>(cmdmap, "fast_read", -1);
+    int64_t fast_read_param = cmd_getval_or<int64_t>(
+      cmdmap, "fast_read", inherit_params ? source_pool->fast_read : -1);
     FastReadType fast_read = FAST_READ_DEFAULT;
     if (fast_read_param == 0)
       fast_read = FAST_READ_OFF;
     else if (fast_read_param > 0)
       fast_read = FAST_READ_ON;
 
-    int64_t repl_size = 0;
-    cmd_getval(cmdmap, "size", repl_size);
-    int64_t target_size_bytes = 0;
-    double target_size_ratio = 0.0;
+    const int64_t min_size = params.is_given("min_size") ? params.min_size : 0;
+    int64_t target_size_bytes =
+      inherit_params ? source_pool->get_target_size_bytes() : 0;
+    double target_size_ratio =
+      inherit_params ? source_pool->get_target_size_ratio() : 0.0;
     cmd_getval(cmdmap, "target_size_bytes", target_size_bytes);
     cmd_getval(cmdmap, "target_size_ratio", target_size_ratio);
+    const string pg_autoscale_mode =
+      given_value("pg_autoscale_mode", params.pg_autoscale_mode);
+    const bool bulk = params.is_given("bulk") && params.bulk;
+    bool force_create = false;
+    cmd_getval(cmdmap, "force_pg_limit", force_create);
 
-    string pg_autoscale_mode;
-    cmd_getval(cmdmap, "autoscale_mode", pg_autoscale_mode);
+    const int num_replica_per_zone = params.replica;
 
-    bool bulk = cmd_getval_or<bool>(cmdmap, "bulk", 0);
+    // the default rule, when it suits the pool, instead of a generated one
+    if (!params.crush_params_given() &&
+        (pool_type == pg_pool_t::TYPE_ERASURE ? implicit_rule_creation
+                                              : rule_name.empty() && num_zones > 1)) {
+      CrushWrapper crush = _get_pending_crush();
+      unsigned zone_size = num_replica_per_zone;
+      if (pool_type == pg_pool_t::TYPE_ERASURE) {
+        ErasureCodeInterfaceRef erasure_code;
+        err = get_erasure_code(erasure_code_profile, &erasure_code, &ss);
+        if (err == -EAGAIN) {
+          goto wait;
+        }
+        if (err) {
+          goto reply_no_propose;
+        }
+        zone_size = erasure_code->get_chunk_count();
+      }
+      if (crush_rule_suits_pool(crush, params.default_rule, pool_type,
+                                num_zones, zone_failure_domain,
+                                osdmap.pools, zone_size)) {
+        rule_name = crush.get_rule_name(params.default_rule);
+      }
+    }
+
+    int crush_rule = -1;
+    if (is_migrate) {
+      // a failure from here on also undoes the rules' and profiles' changes
+      migrate_undo = pending_inc;
+      err = prepare_pool_migration_names(
+        migrate_pool_id, source_pool_name, poolstr, params,
+        erasure_code_profile, zone_failure_domain, root, osd_failure_domain,
+        device_class, inherit_params, &crush_rule, &ss);
+      if (err == -EAGAIN) {
+        goto wait;
+      }
+      if (err < 0) {
+        goto reply_no_propose;
+      }
+    }
+
     err = prepare_new_pool(poolstr,
-			   -1, // default crush rule
-			   rule_name,
-			   pg_num, pgp_num, pg_num_min, pg_num_max,
-                           repl_size, target_size_bytes, target_size_ratio,
-			   erasure_code_profile, pool_type,
+                           crush_rule,
+                           rule_name,
+                           params.pg_num, params.pgp_num, pg_num_min, pg_num_max,
+                           repl_size, target_size_bytes, target_size_ratio, min_size,
+                           erasure_code_profile, root, num_zones, replica, num_replica_per_zone, zone_failure_domain, osd_failure_domain, device_class, params.crush_params_given(), pool_type,
                            (uint64_t)expected_num_objects,
                            fast_read,
-			   pg_autoscale_mode,
-			   bulk,
-			   &ss);
+                           pg_autoscale_mode,
+                           bulk,
+                           params.crimson,
+                           force_create,
+                           source_pool_id,
+                           enable_ec_optimizations,
+                           &ss, rule_from_defaults(params), inherit_params);
     if (err < 0) {
       switch(err) {
       case -EEXIST:
 	ss << "pool '" << poolstr << "' already exists";
-	break;
+        err = 0;
+        goto reply_no_propose;
       case -EAGAIN:
-	wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-	return true;
-      case -ERANGE:
-        goto reply;
+        goto wait;
       default:
-	goto reply;
-	break;
+	goto reply_no_propose;
       }
     } else {
-      ss << "pool '" << poolstr << "' created";
+      if (prefix == "osd pool migrate") {
+        ss << "pool '" << poolstr << "' renamed to '" << source_pool_name << "' and started migrating to '" << poolstr << "'";
+      } else {
+        ss << "pool '" << poolstr << "' created";
+      }
     }
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
-
   } else if (prefix == "osd pool delete" ||
              prefix == "osd pool rm") {
     // osd pool delete/rm <poolname> <poolname again> --yes-i-really-really-mean-it
@@ -13204,7 +17128,26 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (pool < 0) {
       ss << "pool '" << poolstr << "' does not exist";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
+    }
+
+    const pg_pool_t *current_pool = &std::as_const(*this).get_pg_pool(pool);
+
+    if (current_pool->is_migration_src()) {
+      ss << "Pool '" << poolstr << "' is a pool migration source pool for pool '"
+         << osdmap.get_pool_name(current_pool->migration_target.value())
+         << "'. Delete that pool to remove the whole migration chain";
+      err = -EPERM;
+      goto reply_no_propose;
+    }
+
+    std::vector<std::string> cascade_pool_names;
+    for (const auto& [pool_id, _] : osdmap.get_pools()) {
+      if (!have_pg_pool(pool_id)) continue;
+      if (std::as_const(*this).get_pg_pool(pool_id).migration_target.has_value() &&
+          std::as_const(*this).get_pg_pool(pool_id).migration_target.value() == pool) {
+        cascade_pool_names.push_back(osdmap.get_pool_name(pool_id));
+      }
     }
 
     bool force_no_fake = false;
@@ -13213,19 +17156,35 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     cmd_getval(cmdmap, "yes_i_really_really_mean_it_not_faking", force);
     if (poolstr2 != poolstr ||
 	(!force && !force_no_fake)) {
-      ss << "WARNING: this will *PERMANENTLY DESTROY* all data stored in pool " << poolstr
-	 << ".  If you are *ABSOLUTELY CERTAIN* that is what you want, pass the pool name *twice*, "
-	 << "followed by --yes-i-really-really-mean-it.";
+      ss << "WARNING: this will *PERMANENTLY DESTROY* all data stored in pool " << poolstr;
+
+      if (!cascade_pool_names.empty()) {
+        ss << " and the following source pools in its migration cascade: ";
+        for (size_t i = 0; i < cascade_pool_names.size(); ++i) {
+          ss << cascade_pool_names[i];
+          if (i + 1 < cascade_pool_names.size()) ss << ", ";
+        }
+      }
+
+      ss << ".  If you are *ABSOLUTELY CERTAIN* that is what you want, pass the pool name *twice*, "
+        << "followed by --yes-i-really-really-mean-it.";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
-    err = _prepare_remove_pool(pool, &ss, force_no_fake);
+
+    // the commit may have given the pool a copy of the default profile
+    if (num_zones_commit_pending()) {
+      goto wait;
+    }
+
+    // Delete the target pool and every source pool in its cascade.
+    err = _prepare_remove_pool_chain(pool, &ss, force_no_fake);
+
     if (err == -EAGAIN) {
-      wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-      return true;
+      goto wait;
     }
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
     goto update;
   } else if (prefix == "osd pool rename") {
     string srcpoolstr, destpoolstr;
@@ -13239,7 +17198,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (destpoolstr[0] == '.' && !confirm) {
       ss << "pool names beginning with . are not allowed";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
     if (pool_src < 0) {
       if (pool_dst >= 0) {
@@ -13256,12 +17215,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         ss << "unrecognized pool '" << srcpoolstr << "'";
         err = -ENOENT;
       }
-      goto reply;
+      goto reply_no_propose;
     } else if (pool_dst >= 0) {
       // source pool exists and so does the destination pool
       ss << "pool '" << destpoolstr << "' already exists";
       err = -EEXIST;
-      goto reply;
+      goto reply_no_propose;
     }
 
     int ret = _prepare_rename_pool(pool_src, destpoolstr);
@@ -13272,7 +17231,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         << cpp_strerror(ret);
     }
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, ret, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, ret, rs,
 					      get_last_committed() + 1));
     return true;
 
@@ -13281,10 +17240,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err == -EAGAIN)
       goto wait;
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
 
     getline(ss, rs);
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 						   get_last_committed() + 1));
     return true;
   } else if (prefix == "osd tier add") {
@@ -13292,14 +17251,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err == -EAGAIN)
       goto wait;
     if (err)
-      goto reply;
+      goto reply_no_propose;
     string poolstr;
     cmd_getval(cmdmap, "pool", poolstr);
     int64_t pool_id = osdmap.lookup_pg_pool_name(poolstr);
     if (pool_id < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     string tierpoolstr;
     cmd_getval(cmdmap, "tierpool", tierpoolstr);
@@ -13307,7 +17266,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (tierpool_id < 0) {
       ss << "unrecognized pool '" << tierpoolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
     ceph_assert(p);
@@ -13315,7 +17274,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     ceph_assert(tp);
 
     if (!_check_become_tier(tierpool_id, tp, pool_id, p, &err, &ss)) {
-      goto reply;
+      goto reply_no_propose;
     }
 
     // make sure new tier is empty
@@ -13326,33 +17285,32 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	!force_nonempty) {
       ss << "tier pool '" << tierpoolstr << "' is not empty; --force-nonempty to force";
       err = -ENOTEMPTY;
-      goto reply;
+      goto reply_no_propose;
     }
     if (tp->is_erasure()) {
       ss << "tier pool '" << tierpoolstr
 	 << "' is an ec pool, which cannot be a tier";
       err = -ENOTSUP;
-      goto reply;
+      goto reply_no_propose;
     }
     if ((!tp->removed_snaps.empty() || !tp->snaps.empty()) &&
 	(!force_nonempty ||
 	 !g_conf()->mon_debug_unsafe_allow_tier_with_nonempty_snaps)) {
       ss << "tier pool '" << tierpoolstr << "' has snapshot state; it cannot be added as a tier without breaking the pool";
       err = -ENOTEMPTY;
-      goto reply;
+      goto reply_no_propose;
     }
     // go
     pg_pool_t *np = pending_inc.get_new_pool(pool_id, p);
     pg_pool_t *ntp = pending_inc.get_new_pool(tierpool_id, tp);
     if (np->tiers.count(tierpool_id) || ntp->is_tier()) {
-      wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-      return true;
+      goto wait;
     }
     np->tiers.insert(tierpool_id);
     np->set_snap_epoch(pending_inc.epoch); // tier will update to our snap info
     ntp->tier_of = pool_id;
     ss << "pool '" << tierpoolstr << "' is now (or already was) a tier of '" << poolstr << "'";
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, ss.str(),
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, ss.str(),
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd tier remove" ||
@@ -13363,7 +17321,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (pool_id < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     string tierpoolstr;
     cmd_getval(cmdmap, "tierpool", tierpoolstr);
@@ -13371,7 +17329,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (tierpool_id < 0) {
       ss << "unrecognized pool '" << tierpoolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
     ceph_assert(p);
@@ -13379,13 +17337,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     ceph_assert(tp);
 
     if (!_check_remove_tier(pool_id, p, tp, &err, &ss)) {
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (p->tiers.count(tierpool_id) == 0) {
       ss << "pool '" << tierpoolstr << "' is now (or already was) not a tier of '" << poolstr << "'";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
     if (tp->tier_of != pool_id) {
       ss << "tier pool '" << tierpoolstr << "' is a tier of '"
@@ -13393,12 +17351,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
          // be scary about it; this is an inconsistency and bells must go off
          << "THIS SHOULD NOT HAVE HAPPENED AT ALL";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (p->read_tier == tierpool_id) {
       ss << "tier pool '" << tierpoolstr << "' is the overlay for '" << poolstr << "'; please remove-overlay first";
       err = -EBUSY;
-      goto reply;
+      goto reply_no_propose;
     }
     // go
     pg_pool_t *np = pending_inc.get_new_pool(pool_id, p);
@@ -13406,13 +17364,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (np->tiers.count(tierpool_id) == 0 ||
 	ntp->tier_of != pool_id ||
 	np->read_tier == tierpool_id) {
-      wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-      return true;
+      goto wait;
     }
     np->tiers.erase(tierpool_id);
     ntp->clear_tier();
     ss << "pool '" << tierpoolstr << "' is now (or already was) not a tier of '" << poolstr << "'";
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, ss.str(),
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, ss.str(),
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd tier set-overlay") {
@@ -13420,14 +17377,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err == -EAGAIN)
       goto wait;
     if (err)
-      goto reply;
+      goto reply_no_propose;
     string poolstr;
     cmd_getval(cmdmap, "pool", poolstr);
     int64_t pool_id = osdmap.lookup_pg_pool_name(poolstr);
     if (pool_id < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     string overlaypoolstr;
     cmd_getval(cmdmap, "overlaypool", overlaypoolstr);
@@ -13435,7 +17392,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (overlaypool_id < 0) {
       ss << "unrecognized pool '" << overlaypoolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
     ceph_assert(p);
@@ -13444,19 +17401,19 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (p->tiers.count(overlaypool_id) == 0) {
       ss << "tier pool '" << overlaypoolstr << "' is not a tier of '" << poolstr << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if (p->read_tier == overlaypool_id) {
       err = 0;
       ss << "overlay for '" << poolstr << "' is now (or already was) '" << overlaypoolstr << "'";
-      goto reply;
+      goto reply_no_propose;
     }
     if (p->has_read_tier()) {
       ss << "pool '" << poolstr << "' has overlay '"
 	 << osdmap.get_pool_name(p->read_tier)
 	 << "'; please remove-overlay first";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     // go
@@ -13469,7 +17426,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     ss << "overlay for '" << poolstr << "' is now (or already was) '" << overlaypoolstr << "'";
     if (overlay_p->cache_mode == pg_pool_t::CACHEMODE_NONE)
       ss <<" (WARNING: overlay pool cache_mode is still NONE)";
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, ss.str(),
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, ss.str(),
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd tier remove-overlay" ||
@@ -13480,18 +17437,18 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (pool_id < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
     ceph_assert(p);
     if (!p->has_read_tier()) {
       err = 0;
       ss << "there is now (or already was) no overlay for '" << poolstr << "'";
-      goto reply;
+      goto reply_no_propose;
     }
 
     if (!_check_remove_tier(pool_id, p, NULL, &err, &ss)) {
-      goto reply;
+      goto reply_no_propose;
     }
 
     // go
@@ -13510,7 +17467,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     np->clear_write_tier();
     np->set_last_force_op_resend(pending_inc.epoch);
     ss << "there is now (or already was) no overlay for '" << poolstr << "'";
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, ss.str(),
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, ss.str(),
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd tier cache-mode") {
@@ -13518,21 +17475,21 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err == -EAGAIN)
       goto wait;
     if (err)
-      goto reply;
+      goto reply_no_propose;
     string poolstr;
     cmd_getval(cmdmap, "pool", poolstr);
     int64_t pool_id = osdmap.lookup_pg_pool_name(poolstr);
     if (pool_id < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
     ceph_assert(p);
     if (!p->is_tier()) {
       ss << "pool '" << poolstr << "' is not a tier";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     string modestr;
     cmd_getval(cmdmap, "mode", modestr);
@@ -13540,7 +17497,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (int(mode) < 0) {
       ss << "'" << modestr << "' is not a valid cache mode";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     bool sure = false;
@@ -13550,7 +17507,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	mode == pg_pool_t::CACHEMODE_READFORWARD) {
       ss << "'" << modestr << "' is no longer a supported cache mode";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     if ((mode != pg_pool_t::CACHEMODE_WRITEBACK &&
 	 mode != pg_pool_t::CACHEMODE_NONE &&
@@ -13560,7 +17517,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "'" << modestr << "' is not a well-supported cache mode and may "
 	 << "corrupt your data.  pass --yes-i-really-mean-it to force.";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
 
     // pool already has this cache-mode set and there are no pending changes
@@ -13570,7 +17527,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "set cache-mode for pool '" << poolstr << "'"
          << " to " << pg_pool_t::get_cache_mode_name(mode);
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
 
     /* Mode description:
@@ -13609,7 +17566,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
          << pg_pool_t::get_cache_mode_name(pg_pool_t::CACHEMODE_READPROXY)
         << "' allowed.";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     if ((p->cache_mode == pg_pool_t::CACHEMODE_READFORWARD &&
         (mode != pg_pool_t::CACHEMODE_WRITEBACK &&
@@ -13637,7 +17594,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
            << pg_pool_t::get_cache_mode_name(mode) << "' on pool '" << poolstr
            << "': dirty objects found";
         err = -EBUSY;
-        goto reply;
+        goto reply_no_propose;
       }
     }
     // go
@@ -13655,7 +17612,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	  base_pool->write_tier == pool_id)
 	ss <<" (WARNING: pool is still configured as read or write tier)";
     }
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, ss.str(),
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, ss.str(),
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd tier add-cache") {
@@ -13663,14 +17620,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err == -EAGAIN)
       goto wait;
     if (err)
-      goto reply;
+      goto reply_no_propose;
     string poolstr;
     cmd_getval(cmdmap, "pool", poolstr);
     int64_t pool_id = osdmap.lookup_pg_pool_name(poolstr);
     if (pool_id < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     string tierpoolstr;
     cmd_getval(cmdmap, "tierpool", tierpoolstr);
@@ -13678,7 +17635,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (tierpool_id < 0) {
       ss << "unrecognized pool '" << tierpoolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
     const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
     ceph_assert(p);
@@ -13686,7 +17643,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     ceph_assert(tp);
 
     if (!_check_become_tier(tierpool_id, tp, pool_id, p, &err, &ss)) {
-      goto reply;
+      goto reply_no_propose;
     }
 
     int64_t size = 0;
@@ -13694,7 +17651,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "unable to parse 'size' value '"
          << cmd_vartype_stringify(cmdmap.at("size")) << "'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     // make sure new tier is empty
     const pool_stat_t *pstats =
@@ -13702,14 +17659,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (pstats && pstats->stats.sum.num_objects != 0) {
       ss << "tier pool '" << tierpoolstr << "' is not empty";
       err = -ENOTEMPTY;
-      goto reply;
+      goto reply_no_propose;
     }
     auto& modestr = g_conf().get_val<string>("osd_tier_default_cache_mode");
     pg_pool_t::cache_mode_t mode = pg_pool_t::get_cache_mode_from_str(modestr);
     if (int(mode) < 0) {
       ss << "osd tier cache default mode '" << modestr << "' is not a valid cache mode";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     HitSet::Params hsp;
     auto& cache_hit_set_type =
@@ -13726,14 +17683,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ss << "osd tier cache default hit set type '"
 	 << cache_hit_set_type << "' is not a known type";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
     // go
     pg_pool_t *np = pending_inc.get_new_pool(pool_id, p);
     pg_pool_t *ntp = pending_inc.get_new_pool(tierpool_id, tp);
     if (np->tiers.count(tierpool_id) || ntp->is_tier()) {
-      wait_for_finished_proposal(op, new C_RetryMessage(this, op));
-      return true;
+      goto wait;
     }
     np->tiers.insert(tierpool_id);
     np->read_tier = np->write_tier = tierpool_id;
@@ -13751,7 +17707,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     ntp->hit_set_params = hsp;
     ntp->target_max_bytes = size;
     ss << "pool '" << tierpoolstr << "' is now (or already was) a cache tier of '" << poolstr << "'";
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, ss.str(),
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, ss.str(),
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd pool set-quota") {
@@ -13761,7 +17717,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (pool_id < 0) {
       ss << "unrecognized pool '" << poolstr << "'";
       err = -ENOENT;
-      goto reply;
+      goto reply_no_propose;
     }
 
     string field;
@@ -13769,7 +17725,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (field != "max_objects" && field != "max_bytes") {
       ss << "unrecognized field '" << field << "'; should be 'max_bytes' or 'max_objects'";
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     // val could contain unit designations, so we treat as a string
@@ -13787,7 +17743,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!tss.empty()) {
       ss << "error parsing value '" << val << "': " << tss;
       err = -EINVAL;
-      goto reply;
+      goto reply_no_propose;
     }
 
     pg_pool_t *pi = pending_inc.get_new_pool(pool_id, osdmap.get_pg_pool(pool_id));
@@ -13800,7 +17756,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     }
     ss << "set-quota " << field << " = " << value << " for pool " << poolstr;
     rs = ss.str();
-    wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
 					      get_last_committed() + 1));
     return true;
   } else if (prefix == "osd pool application enable" ||
@@ -13811,16 +17767,123 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (err == -EAGAIN) {
       goto wait;
     } else if (err < 0) {
-      goto reply;
+      goto reply_no_propose;
     } else {
       goto update;
+    }
+  } else if (prefix == "osd pool stretch set") {
+    err = prepare_command_pool_stretch_set(cmdmap, ss);
+    if (err == -EAGAIN)
+      goto wait;
+    if (err < 0)
+      goto reply_no_propose;
+
+    getline(ss, rs);
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
+						   get_last_committed() + 1));
+    return true;
+  } else if (prefix == "osd pool stretch unset") {
+    err = prepare_command_pool_stretch_unset(cmdmap, ss);
+    if (err == -EAGAIN)
+      goto wait;
+    if (err < 0)
+      goto reply_no_propose;
+
+    getline(ss, rs);
+    wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
+						   get_last_committed() + 1));
+    return true;
+  } else if (prefix == "osd pool clear-availability-status") {
+    if (!g_conf().get_val<bool>("enable_availability_tracking")) {
+      ss << "Availability tracking is disabled. Availability status can not be cleared "
+      << "while the feature is disabled. Enable it by setting the config "
+      << "option enable_availability_tracking to ``true`` then try again.";
+      err = -EOPNOTSUPP;
+      goto reply_no_propose;
+    }
+
+    string pool_name;
+    cmd_getval(cmdmap, "pool", pool_name);
+    int64_t pool_id = osdmap.lookup_pg_pool_name(pool_name);
+    // check if pool exists
+    if (pool_id < 0) {
+      ss << "unrecognized pool '" << pool_name << "'";
+      err = -ENOENT;
+      goto reply_no_propose;
+    }
+    std::map<uint64_t, PoolAvailability> pool_availability = mon.mgrstatmon()->get_pool_availability();
+    // check if pool exists in pool_availability
+    if (pool_availability.find(pool_id) == pool_availability.end()){
+      ss << "unrecognized pool '" << pool_name << "'";
+      err = -ENOENT;
+      goto reply_no_propose;
+    }
+    // clear existing calculations
+    mon.mgrstatmon()->clear_pool_availability(pool_id);
+  } else if (prefix == "osd pool availability-status") {
+    if (!g_conf().get_val<bool>("enable_availability_tracking")) {
+      ss << "availability tracking is disabled; you can enable it by setting the config option enable_availability_tracking";
+      err = -EOPNOTSUPP;
+      goto reply_no_propose;
+    }  
+    
+    std::map<uint64_t, PoolAvailability> pool_availability = mon.mgrstatmon()->get_pool_availability();
+
+    if (f) {
+      f->open_array_section("pools");
+      for (const auto& i : pool_availability) {
+        const auto& p = i.second;
+        double mtbf = p.num_failures > 0 ? (p.uptime / p.num_failures) : 0;
+        double mttr = p.num_failures > 0 ? (p.downtime / p.num_failures) : 0;
+        double score = mtbf > 0 ? mtbf / (mtbf +  mttr): 1.0;
+
+        f->open_object_section("pool");
+        f->dump_string("pool", p.pool_name);
+        f->dump_unsigned("uptime",    p.uptime);
+        f->dump_unsigned("downtime",  p.downtime);
+        f->dump_float("mtbf",      mtbf);
+        f->dump_float("mttr",      mttr);
+        f->dump_unsigned("num_failures", p.num_failures);
+        f->dump_float("score", score);
+        f->dump_bool("available", p.is_avail);
+        f->close_section(); 
+      }
+      f->close_section(); 
+      f->flush(rdata);
+    } else {
+      TextTable tbl;
+      tbl.define_column("POOL", TextTable::LEFT, TextTable::LEFT);
+      tbl.define_column("UPTIME", TextTable::LEFT, TextTable::RIGHT);
+      tbl.define_column("DOWNTIME", TextTable::LEFT, TextTable::RIGHT);
+      tbl.define_column("NUMFAILURES", TextTable::LEFT, TextTable::RIGHT);
+      tbl.define_column("MTBF", TextTable::LEFT, TextTable::RIGHT);
+      tbl.define_column("MTTR", TextTable::LEFT, TextTable::RIGHT);
+      tbl.define_column("SCORE", TextTable::LEFT, TextTable::RIGHT);
+      tbl.define_column("AVAILABLE", TextTable::LEFT, TextTable::RIGHT);
+
+      for (const auto& i : pool_availability) {
+        const auto& p = i.second;
+        double mtbf = p.num_failures > 0 ? (p.uptime / p.num_failures) : 0;
+        double mttr = p.num_failures > 0 ? (p.downtime / p.num_failures) : 0;
+        double score = mtbf > 0 ? mtbf / (mtbf +  mttr): 1.0;
+        tbl << p.pool_name;
+        tbl << timespan_str(make_timespan(p.uptime));
+        tbl << timespan_str(make_timespan(p.downtime));
+        tbl << p.num_failures;
+        tbl << timespan_str(make_timespan(mtbf));
+        tbl << timespan_str(make_timespan(mttr));
+        tbl << score;
+        tbl << p.is_avail;
+        tbl << TextTable::endrow;
+      }
+      rdata.append(stringify(tbl));
     }
   } else if (prefix == "osd force-create-pg") {
     pg_t pgid;
     string pgidstr;
     err = parse_pgid(cmdmap, ss, pgid, pgidstr);
     if (err < 0)
-      goto reply;
+      goto reply_no_propose;
     bool sure = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
     if (!sure) {
@@ -13830,7 +17893,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	 << "willing to accept that the data is permanently destroyed.  Pass "
 	 << "--yes-i-really-mean-it to proceed.";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     bool creating_now;
     {
@@ -13855,9 +17918,15 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     } else {
       ss << "pg " << pgid << " already creating";
       err = 0;
-      goto reply;
+      goto reply_no_propose;
     }
   } else if (prefix == "osd force_healthy_stretch_mode") {
+    if (!mon.is_degraded_stretch_mode() || !mon.is_recovering_stretch_mode()) {
+      ss << "the cluster is not in recovery stretch mode; "
+         << "force_healthy_stretch_mode only ends recovery stretch mode";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
     bool sure = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
     if (!sure) {
@@ -13865,12 +17934,12 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	"(probably two data centers or availability zones?) and may result in PGs "
 	"going inactive until backfilling is complete. Pass --yes-i-really-mean-it to proceed.";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     try_end_recovery_stretch_mode(true);
     ss << "Triggering healthy stretch mode";
     err = 0;
-    goto reply;
+    goto reply_no_propose;
   } else if (prefix == "osd force_recovery_stretch_mode") {
     bool sure = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
@@ -13880,30 +17949,133 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	"availability zones?) and should have happened automatically"
 	"Pass --yes-i-really-mean-it to proceed.";
       err = -EPERM;
-      goto reply;
+      goto reply_no_propose;
     }
     mon.go_recovery_stretch_mode();
     ss << "Triggering recovery stretch mode";
     err = 0;
-    goto reply;
+    goto reply_no_propose;
+  } else if (prefix == "osd set-allow-crimson") {
+
+    bool sure = false;
+    cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
+
+    bool experimental_enabled =
+      g_ceph_context->check_experimental_feature_enabled("crimson");
+    if (!sure || !experimental_enabled) {
+      ss << "This command will allow usage of crimson-osd osd daemons.  "
+	 << "crimson-osd is not considered stable and will likely cause "
+	 << "crashes or data corruption.  At this time, crimson-osd is mainly "
+	 << "useful for performance evaluation, testing, and development.  "
+	 << "If you are sure, add --yes-i-really-mean-it and add 'crimson' to "
+	 << "the experimental features config.  This setting is irrevocable.";
+      err = -EPERM;
+      goto reply_no_propose;
+    }
+
+    err = 0;
+    if (osdmap.get_allow_crimson()) {
+      goto reply_no_propose;
+    } else {
+      pending_inc.set_allow_crimson();
+      goto update;
+    }
+  } else if (prefix == "mon enable_stretch_mode" ||
+             prefix == "mon disable_stretch_mode") {
+    // MonmapMonitor passes these on once the upgrade is committed
+    for (PaxosService *service : {static_cast<PaxosService*>(mon.monmon()),
+                                  static_cast<PaxosService*>(mon.configmon()),
+                                  static_cast<PaxosService*>(mon.kvmon())}) {
+      if (!service->is_writeable()) {
+        service->wait_for_writeable(op, new C_RetryMessage(this, op));
+        return false;
+      }
+    }
+    if (prefix == "mon enable_stretch_mode") {
+      string new_crush_rule, dividing_bucket, tiebreaker_mon;
+      // without a rule each replicated pool gets one of its own
+      cmd_getval(cmdmap, "new_crush_rule", new_crush_rule);
+      if (!cmd_getval(cmdmap, "dividing_bucket", dividing_bucket)) {
+        ss << "must specify a dividing bucket";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+      cmd_getval(cmdmap, "tiebreaker_mon", tiebreaker_mon);
+      err = check_cluster_features(CEPH_FEATUREMASK_STRETCH_MODE, ss);
+      if (err) {
+        goto reply_no_propose;
+      }
+      // the MonMap, configuration and OSDMap change in one paxos round
+      paxos.plug();
+      err = enable_stretch_mode(ss, tiebreaker_mon, dividing_bucket,
+                                new_crush_rule);
+      paxos.unplug();
+    } else {
+      if (!cmd_getval_or<bool>(cmdmap, "yes_i_really_mean_it", false)) {
+        ss << "This command will set every stretched pool to num_zones 1 "
+              "and every stretched replicated pool to "
+           << LOCAL_REPLICA << " replicas; see " << disable_stretch_mode_doc
+           << ". Pass --yes-i-really-mean-it to proceed anyway.";
+        err = -EPERM;
+        goto reply_no_propose;
+      }
+      paxos.plug();
+      err = disable_stretch_mode(
+        ss, cmd_getval_or<string>(cmdmap, "crush_rule", string{}));
+      paxos.unplug();
+    }
+    if (err == -EAGAIN) {
+      goto wait;
+    }
+    if (err == -EALREADY) {
+      err = 0;
+      goto reply_no_propose;
+    }
+    if (err < 0) {
+      goto reply_no_propose;
+    }
+    goto update;
   } else {
     err = -EINVAL;
   }
 
- reply:
+ reply_no_propose:
+  if (migrate_undo) {
+    pending_inc = std::move(*migrate_undo);
+  }
+  if (migrate_pool_id >= 0) {
+    pending_inc.new_pool_names.erase(migrate_pool_id);
+  }
   getline(ss, rs);
   if (err < 0 && rs.length() == 0)
     rs = cpp_strerror(err);
+  if (err < 0 && remove_what_failed_op_created(op)) {
+    wait_for_commit(op, new Monitor::C_Command(mon, op, err, rs, rdata,
+                                               get_last_committed() + 1));
+    return true;
+  }
   mon.reply_command(op, err, rs, rdata, get_last_committed());
-  return ret;
+  return false; /* nothing to propose */
 
  update:
   getline(ss, rs);
-  wait_for_finished_proposal(op, new Monitor::C_Command(mon, op, 0, rs,
-					    get_last_committed() + 1));
+  wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
+				    get_last_committed() + 1));
   return true;
 
  wait:
+  if (migrate_undo) {
+    pending_inc = std::move(*migrate_undo);
+  }
+  if (migrate_pool_id >= 0) {
+    pending_inc.new_pool_names.erase(migrate_pool_id);
+  }
+  // XXX
+  // Some osd commands split changes across two epochs.
+  // It seems this is mostly for crush rule changes. It doesn't need
+  // to be this way but it's a bit of work to fix that. For now,
+  // trigger a proposal by returning true and then retry the command
+  // to complete the operation.
   wait_for_finished_proposal(op, new C_RetryMessage(this, op));
   return true;
 }
@@ -13929,7 +18101,7 @@ bool OSDMonitor::enforce_pool_op_caps(MonOpRequestRef op)
         pool_name = &osdmap.get_pool_name(m->pool);
       }
 
-      if (!is_unmanaged_snap_op_permitted(cct, mon.key_server,
+      if (!is_unmanaged_snap_op_permitted(cct, mon,
                                           session->entity_name, session->caps,
 					  session->get_peer_socket_addr(),
                                           pool_name)) {
@@ -13942,12 +18114,19 @@ bool OSDMonitor::enforce_pool_op_caps(MonOpRequestRef op)
     }
     break;
   default:
-    if (!session->is_capable("osd", MON_CAP_W)) {
-      dout(0) << "got pool op from entity with insufficient privileges. "
-              << "message: " << *m  << std::endl
-              << "caps: " << session->caps << dendl;
-      _pool_op_reply(op, -EPERM, osdmap.get_epoch());
-      return true;
+    {
+      // pool create can also be authorized by an 'osd pool create' command
+      // grant; MPoolOp carries no command name, so supply one here
+      const char *cmd = (m->op == POOL_OP_CREATE) ? "osd pool create" : "";
+      if (!session->caps.is_capable(
+            cct, session->entity_name, "osd", cmd, {},
+            false, true, false, session->get_peer_socket_addr())) {
+        dout(0) << "got pool op from entity with insufficient privileges. "
+                << "message: " << *m  << std::endl
+                << "caps: " << session->caps << dendl;
+        _pool_op_reply(op, -EPERM, osdmap.get_epoch());
+        return true;
+      }
     }
     break;
   }
@@ -13983,6 +18162,42 @@ bool OSDMonitor::preprocess_pool_op(MonOpRequestRef op)
       _pool_op_reply(op, -ENOENT, osdmap.get_epoch());
     }
     return true;
+  }
+
+  // Pool migration handling for the raw MPoolOp paths. Snap ops aimed at any
+  // pool other than the root source pool are redirected to the root source, where snap_seq, snapid
+  // allocation and the pool-snap metadata live. Pool delete aimed at a source pool
+  // is rejected.
+  switch (m->op) {
+  case POOL_OP_CREATE_SNAP:
+  case POOL_OP_CREATE_UNMANAGED_SNAP:
+  case POOL_OP_DELETE_SNAP:
+  case POOL_OP_DELETE_UNMANAGED_SNAP:
+    {
+      int64_t root = osdmap.get_pool_migration_root(m->pool);
+      if (root >= 0 && root != m->pool) {
+	dout(20) << __func__ << " redirecting snap op " << (int)m->op
+		 << " from migration pool " << m->pool << " to root source pool " << root
+		 << dendl;
+	m->pool = root;
+	p = osdmap.get_pg_pool(m->pool);
+	if (p == nullptr) {
+	  _pool_op_reply(op, -ENOENT, osdmap.get_epoch());
+	  return true;
+	}
+      }
+    }
+    break;
+  case POOL_OP_DELETE:
+    if (p->is_migration_src()) {
+      dout(10) << __func__ << " rejecting direct delete of migration source pool "
+	       << m->pool << dendl;
+      _pool_op_reply(op, -EPERM, osdmap.get_epoch());
+      return true;
+    }
+    break;
+  default:
+    break;
   }
 
   // check if the snap and snapname exist
@@ -14062,6 +18277,32 @@ bool OSDMonitor::_is_removed_snap(int64_t pool, snapid_t snap)
 	     << " - purged, [" << begin << "," << end << ")" << dendl;
     return true;
   }
+  // A removal is recorded against the migration target of its time, which a
+  // later migration makes a source: check the target and every source
+  const pg_pool_t *pi = osdmap.get_pg_pool(pool);
+  if (pi && pi->migration_target.has_value()) {
+    int64_t target_pool = pi->migration_target.value();
+    for (const auto& [chain_pool, chain_pi] : osdmap.get_pools()) {
+      if (chain_pool == pool ||
+          (chain_pool != target_pool &&
+           chain_pi.migration_target != target_pool)) {
+        continue;
+      }
+      if (osdmap.in_removed_snaps_queue(chain_pool, snap)) {
+        dout(10) << __func__ << " pool " << pool << " snap " << snap
+                 << " - in osdmap removed_snaps_queue for migration pool "
+                 << chain_pool << dendl;
+        return true;
+      }
+      r = lookup_purged_snap(chain_pool, snap, &begin, &end);
+      if (r == 0) {
+        dout(10) << __func__ << " pool " << pool << " snap " << snap
+                 << " - purged in migration pool " << chain_pool
+                 << ", [" << begin << "," << end << ")" << dendl;
+        return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -14076,6 +18317,17 @@ bool OSDMonitor::_is_pending_removed_snap(int64_t pool, snapid_t snap)
     dout(10) << __func__ << " pool " << pool << " snap " << snap
 	     << " - in pending new_removed_snaps" << dendl;
     return true;
+  }
+  // check the migration target pool
+  const pg_pool_t *pi = osdmap.get_pg_pool(pool);
+  if (pi && pi->migration_target.has_value()) {
+    int64_t target_pool = pi->migration_target.value();
+    if (pending_inc.in_new_removed_snaps(target_pool, snap)) {
+      dout(10) << __func__ << " pool " << pool << " snap " << snap
+        << " - in pending new_removed_snaps for migration target pool "
+        << target_pool << dendl;
+      return true;
+    }
   }
   return false;
 }
@@ -14104,6 +18356,22 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
     return prepare_pool_op_delete(op);
   }
 
+  // Pool migration: Snap ops aimed at any pool other than the root source pool
+  // are redirected to the root source, where snap_seq, snapid allocation and
+  // the pool-snap metadata live.
+  if (m->op == POOL_OP_CREATE_SNAP ||
+      m->op == POOL_OP_CREATE_UNMANAGED_SNAP ||
+      m->op == POOL_OP_DELETE_SNAP ||
+      m->op == POOL_OP_DELETE_UNMANAGED_SNAP) {
+    int64_t root = osdmap.get_pool_migration_root(m->pool);
+    if (root >= 0 && root != m->pool) {
+      dout(20) << __func__ << " redirecting snap op " << (int)m->op
+	       << " from migration pool " << m->pool << " to chain root " << root
+	       << dendl;
+      m->pool = root;
+    }
+  }
+
   int ret = 0;
   bool changed = false;
 
@@ -14113,6 +18381,16 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
   }
 
   const pg_pool_t *pool = osdmap.get_pg_pool(m->pool);
+
+  if (m->op == POOL_OP_CREATE_SNAP ||
+      m->op == POOL_OP_CREATE_UNMANAGED_SNAP) {
+    if (const auto& fsmap = mon.mdsmon()->get_fsmap(); fsmap.pool_in_use(m->pool)) {
+      dout(20) << "monitor-managed snapshots have been disabled for pools "
+		  " attached to an fs - pool:" << m->pool << dendl;
+      _pool_op_reply(op, -EOPNOTSUPP, osdmap.get_epoch());
+      return false;
+    }
+  }
 
   switch (m->op) {
     case POOL_OP_CREATE_SNAP:
@@ -14192,10 +18470,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
 
   case POOL_OP_DELETE_SNAP:
     {
-      snapid_t s = pp.snap_exists(m->name.c_str());
-      if (s) {
-	pp.remove_snap(s);
-	pending_inc.new_removed_snaps[m->pool].insert(s);
+      if (remove_pool_snap(m->name, pp, m->pool)) {
 	changed = true;
       }
     }
@@ -14220,11 +18495,7 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
       pp.remove_unmanaged_snap(
 	m->snapid,
 	osdmap.require_osd_release < ceph_release_t::octopus);
-      pending_inc.new_removed_snaps[m->pool].insert(m->snapid);
-      // also record the new seq as purged: this avoids a discontinuity
-      // after all of the snaps have been purged, since the seq assigned
-      // during removal lives in the same namespace as the actual snaps.
-      pending_pseudo_purged_snaps[m->pool].insert(pp.get_snap_seq());
+      insert_new_removed_snap(m->pool, m->snapid);
       changed = true;
     }
     break;
@@ -14251,7 +18522,17 @@ bool OSDMonitor::prepare_pool_op(MonOpRequestRef op)
 bool OSDMonitor::prepare_pool_op_create(MonOpRequestRef op)
 {
   op->mark_osdmon_event(__func__);
+  preparing_op = op;
+  auto clear_preparing_op = make_scope_guard([this] { preparing_op.reset(); });
   int err = prepare_new_pool(op);
+  if (err == -EAGAIN) {
+    // the rule generated for the pool is committed first
+    wait_for_finished_proposal(op, new C_RetryMessage(this, op));
+    return true;
+  }
+  if (err < 0) {
+    remove_what_failed_op_created(op);
+  }
   wait_for_finished_proposal(op, new OSDMonitor::C_PoolOp(this, op, err, pending_inc.epoch));
   return true;
 }
@@ -14310,6 +18591,19 @@ bool OSDMonitor::_check_become_tier(
 {
   const std::string &tier_pool_name = osdmap.get_pool_name(tier_pool_id);
   const std::string &base_pool_name = osdmap.get_pool_name(base_pool_id);
+
+  if (tier_pool->is_crimson()) {
+    *ss << "pool '" << tier_pool_name << "' is a crimson pool, tiering "
+	<< "features are not supported";
+    *err = -EINVAL;
+    return false;
+  }
+  if (base_pool->is_crimson()) {
+    *ss << "pool '" << base_pool_name << "' is a crimson pool, tiering "
+	<< "features are not supported";
+    *err = -EINVAL;
+    return false;
+  }
 
   const FSMap &pending_fsmap = mon.mdsmon()->get_pending_fsmap();
   if (pending_fsmap.pool_in_use(tier_pool_id)) {
@@ -14397,6 +18691,128 @@ bool OSDMonitor::_check_remove_tier(
   return true;
 }
 
+bool OSDMonitor::is_last_stretch_pool(int64_t pool)
+{
+  // Before the upgrade is committed stretch mode stays enabled, as in
+  // earlier releases.
+  if (!num_zones_supported() ||
+      !mon.monmap->stretch_mode_enabled ||
+      !osdmap.stretch_mode_enabled) {
+    return false;
+  }
+  return !other_pool(pool, [](const pg_pool_t& p) {
+    return p.is_stretch_pool();
+  });
+}
+
+std::optional<int64_t> OSDMonitor::other_pool(
+  int64_t skip_pool,
+  const std::function<bool(const pg_pool_t&)>& pred) const
+{
+  for (const auto& [pid, committed_pool] : osdmap.pools) {
+    if (pid == skip_pool || pending_inc.old_pools.contains(pid)) {
+      continue;
+    }
+    const auto it = pending_inc.new_pools.find(pid);
+    if (pred(it != pending_inc.new_pools.end() ? it->second : committed_pool)) {
+      dout(10) << __func__ << " pool " << pid << dendl;
+      return pid;
+    }
+  }
+  for (const auto& [pid, p] : pending_inc.new_pools) {
+    if (pid != skip_pool && !osdmap.pools.contains(pid) &&
+        !pending_inc.old_pools.contains(pid) && pred(p)) {
+      dout(10) << __func__ << " new pool " << pid << dendl;
+      return pid;
+    }
+  }
+  return std::nullopt;
+}
+
+bool OSDMonitor::stretch_mode_enabled_or_pending() const
+{
+  return pending_inc.change_stretch_mode ? pending_inc.stretch_mode_enabled
+                                         : osdmap.stretch_mode_enabled;
+}
+
+bool OSDMonitor::cluster_stretch_mode_or_pending() const
+{
+  return stretch_mode_enabled_or_pending() ||
+    mon.monmon()->pending_map.stretch_mode_enabled;
+}
+
+int OSDMonitor::validate_monitor_stretch(const string& zone,
+                                         const CrushWrapper& crush,
+                                         ostream *ss)
+{
+  const MonMap& monmap = mon.monmon()->pending_map;
+  if (monmap.stretch_mode_enabled && stretch_mode_enabled_or_pending()) {
+    return 0;
+  }
+  stringstream mss;
+  bool okay = false;
+  int errcode = 0;
+  mon.monmon()->try_enable_stretch_mode(
+    mss, &okay, &errcode, false,
+    monmap.stretch_mode_enabled ? monmap.tiebreaker_mon : "", zone, crush);
+  if (!okay) {
+    *ss << "Failed to validate monitor stretch mode: " << mss.str();
+    return errcode;
+  }
+  return 0;
+}
+
+int OSDMonitor::validate_joining_pool(CrushWrapper& crush, int crush_rule,
+                                      const string& zone_failure_domain,
+                                      int64_t pool, ostream *ss) const
+{
+  const bool pending = pending_inc.change_stretch_mode;
+  auto pools = osdmap.pools;
+  for (const auto& [id, p] : pending_inc.new_pools) {
+    pools[id] = p;
+  }
+  for (const auto id : pending_inc.old_pools) {
+    pools.erase(id);
+  }
+  pools.erase(pool);
+  return validate_stretch_mode_new_pool(
+    crush, crush_rule,
+    pending ? pending_inc.new_stretch_bucket_count : osdmap.stretch_bucket_count,
+    pending ? pending_inc.new_stretch_mode_bucket : osdmap.stretch_mode_bucket,
+    pools, zone_failure_domain, ss);
+}
+
+static int refuse_legacy_individual_stretch_pool(const string& name,
+                                                 ostream& ss)
+{
+  ss << "pool '" << name << "' is a legacy individual stretch pool; legacy "
+     << "individual stretch pools and stretch mode cannot be combined, so "
+     << "unstretch it first with 'ceph osd pool stretch unset'";
+  return -EINVAL;
+}
+
+int OSDMonitor::check_no_legacy_individual_stretch_pools(int64_t skip_pool,
+                                                         ostream *ss) const
+{
+  if (stretch_mode_enabled_or_pending()) {
+    return 0;
+  }
+  const auto pool = other_pool(skip_pool, [](const pg_pool_t& p) {
+    return p.is_stretch_pool();
+  });
+  if (!pool) {
+    return 0;
+  }
+  string name = "pool " + stringify(*pool);
+  if (const auto it = pending_inc.new_pool_names.find(*pool);
+      it != pending_inc.new_pool_names.end()) {
+    name = it->second;
+  } else if (osdmap.have_pg_pool(*pool)) {
+    name = osdmap.get_pool_name(*pool);
+  }
+  return refuse_legacy_individual_stretch_pool(name, *ss);
+}
+
 int OSDMonitor::_prepare_remove_pool(
   int64_t pool, ostream *ss, bool no_fake)
 {
@@ -14429,6 +18845,13 @@ int OSDMonitor::_prepare_remove_pool(
 	    << old_name << " -> " << new_name << dendl;
     pending_inc.new_pool_names[pool] = new_name;
     return 0;
+  }
+
+  bool clear_stretch_mode = is_last_stretch_pool(pool);
+  if (clear_stretch_mode && !mon.monmon()->is_writeable()) {
+    dout(10) << __func__ << " " << pool
+             << " waiting for monmap to clear stretch mode" << dendl;
+    return -EAGAIN;
   }
 
   // remove
@@ -14500,6 +18923,25 @@ int OSDMonitor::_prepare_remove_pool(
       }
     }
   }
+  // remove any old pg_upmap_primary mapping for this pool
+  for (auto& p : osdmap.pg_upmap_primaries) {
+    if (p.first.pool() == pool) {
+      dout(10) << __func__ << " " << pool
+               << " removing obsolete pg_upmap_primaries " << p.first
+               << dendl;
+      pending_inc.old_pg_upmap_primary.insert(p.first);
+    }
+  }
+
+  // remove any pending pg_upmap_primary mapping for this pool
+  for (auto& p : osdmap.pg_upmap_primaries) {
+    if (p.first.pool() == pool) {
+      dout(10) << __func__ << " " << pool
+               << " removing pending pg_upmap_primaries " << p.first
+               << dendl;
+      pending_inc.new_pg_upmap_primary.erase(p.first);
+    }
+  }
 
   // remove any choose_args for this pool
   CrushWrapper newcrush = _get_pending_crush();
@@ -14508,6 +18950,86 @@ int OSDMonitor::_prepare_remove_pool(
     newcrush.rm_choose_args(pool);
     pending_inc.crush.clear();
     newcrush.encode(pending_inc.crush, mon.get_quorum_con_features());
+  }
+
+  // remove the pool's rule, as the pending changes left it, if unused
+  const pg_pool_t *pi = osdmap.get_pg_pool(pool);
+  const auto pending_pool = pending_inc.new_pools.find(pool);
+  maybe_remove_unused_crush_rule(
+    pool, pending_pool != pending_inc.new_pools.end()
+            ? pending_pool->second.get_crush_rule() : pi->get_crush_rule());
+  if (clear_stretch_mode) {
+    dout(10) << __func__ << " no pools with stretch mode remain, "
+             << "cleaning up per-pool stretch mode state" << dendl;
+
+    // The monmap and OSDMap changes must commit in the same paxos round
+    paxos.plug();
+    mon.monmon()->clear_stretch_mode_state();
+    paxos.unplug();
+    force_immediate_propose();
+
+    // Clear OSDMap stretch mode state
+    pending_inc.change_stretch_mode = true;
+    pending_inc.stretch_mode_enabled = false;
+    pending_inc.new_stretch_bucket_count = 0;
+    pending_inc.new_degraded_stretch_mode = 0;
+    pending_inc.new_stretch_mode_bucket = 0;
+    pending_inc.new_recovering_stretch_mode = 0;
+  }
+
+  // Check if EC profile can be removed
+  if (pi->is_erasure() && !pi->erasure_code_profile.empty()) {
+    ostringstream profile_ss;
+    if (should_remove_ec_profile(pool, pi->erasure_code_profile, &profile_ss)) {
+      dout(10) << __func__ << " removing EC profile " << pi->erasure_code_profile << " for pool " << pool << dendl;
+      pending_inc.old_erasure_code_profiles.push_back(pi->erasure_code_profile);
+    } else {
+      dout(10) << __func__ << " not removing EC profile " << pi->erasure_code_profile << ": " << profile_ss.str() << dendl;
+    }
+  }
+
+  return 0;
+}
+
+int OSDMonitor::_prepare_remove_pool_chain(
+  int64_t target_pool, ostream *ss, bool no_fake)
+{
+  dout(10) << __func__ << " " << target_pool << dendl;
+
+  // Collect every source stub whose migration_target points at target_pool,
+  // then the target itself. In a cascade A -> B -> C -> D, A, B and C all point at
+  // the target D, so deleting D removes them all.
+  std::vector<int64_t> chain_pool_ids;
+  for (const auto& [pool_id, pool_data] : osdmap.get_pools()) {
+    if (!have_pg_pool(pool_id))
+      continue;
+    if (pool_data.migration_target.has_value() &&
+	pool_data.migration_target.value() == target_pool) {
+      chain_pool_ids.push_back(pool_id);
+    }
+  }
+  chain_pool_ids.push_back(target_pool);
+
+  // Validate the whole chain before changing any state: the removals share one
+  // pending_inc / proposal, so a pool that fails _check_remove_pool() partway
+  // through would leave the rest of the chain deleted.
+  for (auto pool_id : chain_pool_ids) {
+    const pg_pool_t *p = osdmap.get_pg_pool(pool_id);
+    if (!p)
+      return -ENOENT;
+    // Only let the removal pass below emit the "pool removed" messages
+    ostringstream check_ss;
+    int r = _check_remove_pool(pool_id, *p, &check_ss);
+    if (r < 0) {
+      *ss << check_ss.str();
+      return r;
+    }
+  }
+
+  for (auto pool_id : chain_pool_ids) {
+    int r = _prepare_remove_pool(pool_id, ss, no_fake);
+    if (r < 0)
+      return r;
   }
   return 0;
 }
@@ -14536,7 +19058,7 @@ bool OSDMonitor::prepare_pool_op_delete(MonOpRequestRef op)
   op->mark_osdmon_event(__func__);
   auto m = op->get_req<MPoolOp>();
   ostringstream ss;
-  int ret = _prepare_remove_pool(m->pool, &ss, false);
+  int ret = _prepare_remove_pool_chain(m->pool, &ss, false);
   if (ret == -EAGAIN) {
     wait_for_finished_proposal(op, new C_RetryMessage(this, op));
     return true;
@@ -14611,37 +19133,159 @@ void OSDMonitor::convert_pool_priorities(void)
   }
 }
 
-void OSDMonitor::try_enable_stretch_mode_pools(stringstream& ss, bool *okay,
-					       int *errcode,
-					       set<pg_pool_t*>* pools,
-					       const string& new_crush_rule)
+void OSDMonitor::try_disable_stretch_mode(stringstream& ss,
+     bool *okay,
+     int *errcode,
+     const string& crush_rule)
 {
   dout(20) << __func__ << dendl;
   *okay = false;
-  int new_crush_rule_result = osdmap.crush->get_rule_id(new_crush_rule);
+  if (!osdmap.stretch_mode_enabled && !mon.monmap->stretch_mode_enabled) {
+    ss << "stretch mode is already disabled according to OSDMap";
+    *errcode = -EINVAL;
+    return;
+  }
+  if (osdmap.recovering_stretch_mode) {
+    ss << "stretch mode is currently recovering and cannot be disabled";
+    *errcode = -EBUSY;
+    return;
+  }
+  for (const auto& pi : osdmap.get_pools()) {
+    pg_pool_t *pool = pending_inc.get_new_pool(pi.first, &pi.second);
+    pool->peering_crush_bucket_count = 0;
+    pool->peering_crush_bucket_target = 0;
+    pool->peering_crush_bucket_barrier = 0;
+    pool->peering_crush_mandatory_member = CRUSH_ITEM_NONE;
+    pool->size = g_conf().get_val<uint64_t>("osd_pool_default_size");
+    pool->min_size = g_conf().get_osd_pool_default_min_size(pool->size);
+    pool->num_zones = 1;
+    pool->replica = pool->size;
+    // if crush rule is supplied, use it if it exists in crush map
+    if (!crush_rule.empty()) {
+      int crush_rule_id = osdmap.crush->get_rule_id(crush_rule);
+      if (crush_rule_id < 0) {
+        ss << "unrecognized crush rule " << crush_rule;
+        *errcode = -EINVAL;
+        return;
+      }
+      if (!osdmap.crush->rule_valid_for_pool_type(crush_rule_id, pool->get_type())) {
+        ss << "crush rule " << crush_rule << " type does not match pool type";
+        *errcode = -EINVAL;
+        return;
+      }
+      if (crush_rule_id == pool->crush_rule) {
+        ss << "You can't disable stretch mode with the same crush rule you are using";
+        *errcode = -EINVAL;
+        return;
+      }
+      pool->crush_rule = crush_rule_id;
+    } else {
+      // otherwise, use the default rule
+      pool->crush_rule = osdmap.crush->get_osd_pool_default_crush_replicated_rule(cct);
+    }
+  }
+  pending_inc.change_stretch_mode = true;
+  pending_inc.stretch_mode_enabled = false;
+  pending_inc.new_stretch_bucket_count = 0;
+  pending_inc.new_degraded_stretch_mode = 0;
+  pending_inc.new_stretch_mode_bucket = 0;
+  pending_inc.new_recovering_stretch_mode = 0;
+  *okay = true;
+  return;
+}
+
+void OSDMonitor::validate_stretch_mode_pools(
+    const CrushWrapper& crush,
+    const mempool::osdmap::map<int64_t, string>& pool_names,
+    const mempool::osdmap::map<int64_t, pg_pool_t>& pools,
+    stringstream& ss,
+    bool *okay,
+    int *errcode,
+    const string& new_crush_rule)
+{
+  *okay = false;
+
+  // Validate CRUSH rule exists
+  int new_crush_rule_result = crush.get_rule_id(new_crush_rule);
   if (new_crush_rule_result < 0) {
-    ss << "unrecognized crush rule " << new_crush_rule_result;
+    ss << "unrecognized crush rule " << new_crush_rule;
     *errcode = new_crush_rule_result;
     return;
   }
+
   __u8 new_rule = static_cast<__u8>(new_crush_rule_result);
+  int crush_rule_type = crush.get_rule_type(new_rule);
+  if (crush_rule_type < 0) {
+    ss << "unable to get type for crush rule " << new_crush_rule;
+    *errcode = -EINVAL;
+    return;
+  }
+
+  // Validate each pool
+  for (const auto& pooli : pools) {
+    int64_t poolid = pooli.first;
+    const pg_pool_t& p = pooli.second;
+
+    // stretch mode is not engaged yet, so a stretched pool is an individual
+    // stretch pool
+    if (p.is_stretch_pool()) {
+      *errcode = refuse_legacy_individual_stretch_pool(pool_names.at(poolid),
+                                                       ss);
+      return;
+    }
+    if (!p.is_replicated()) {
+      ss << "stretched pools must be replicated; '" << pool_names.at(poolid)
+         << "' is erasure-coded";
+      *errcode = -EINVAL;
+      return;
+    }
+    // Validate that pool type matches crush rule type
+    if (crush_rule_type != pg_pool_t::TYPE_REPLICATED) {
+      ss << "pool '" << pool_names.at(poolid) << "' is replicated but crush rule '"
+         << new_crush_rule << "' is not a replicated rule";
+      *errcode = -EINVAL;
+      return;
+    }
+
+    // validate size/min_size to start out with the default values
+    uint8_t default_size = g_conf().get_val<uint64_t>("osd_pool_default_size");
+    if ((p.get_size() != default_size ||
+         (p.get_min_size() != g_conf().get_osd_pool_default_min_size(default_size))) &&
+        (p.get_crush_rule() != new_rule)) {
+      ss << "we currently require stretch mode pools start out with the"
+         " default size/min_size, which '" << pool_names.at(poolid) << "' does not";
+      *errcode = -EINVAL;
+      return;
+    }
+  }
+
+  *okay = true;
+  *errcode = 0;
+}
+
+void OSDMonitor::try_enable_stretch_mode_pools(stringstream& ss, bool *okay,
+                                               int *errcode,
+                                               set<pg_pool_t*>* pools,
+                                               const string& new_crush_rule)
+{
+  /* Validate pool configurations for stretch mode enablement.
+   * This checks that the specified crush rule exists and that all pools
+   * are replicated pools with default size/min_size.
+   */
+  dout(20) << __func__ << dendl;
+
+  // Validate stretch mode pools
+  validate_stretch_mode_pools(*osdmap.crush, osdmap.pool_name, osdmap.pools,
+                              ss, okay, errcode, new_crush_rule);
+
+  if (!*okay) {
+    return;
+  }
+
+  // Populate the pools after validation passed
   for (const auto& pooli : osdmap.pools) {
     int64_t poolid = pooli.first;
     const pg_pool_t *p = &pooli.second;
-    if (!p->is_replicated()) {
-      ss << "stretched pools must be replicated; '" << osdmap.pool_name[poolid] << "' is erasure-coded";
-      *errcode = -EINVAL;
-      return;
-    }
-    uint8_t default_size = g_conf().get_val<uint64_t>("osd_pool_default_size");
-    if ((p->get_size() != default_size ||
-	 (p->get_min_size() != g_conf().get_osd_pool_default_min_size(default_size))) &&
-	(p->get_crush_rule() != new_rule)) {
-      ss << "we currently require stretch mode pools start out with the"
-	" default size/min_size, which '" << osdmap.pool_name[poolid] << "' does not";
-      *errcode = -EINVAL;
-      return;
-    }
     pg_pool_t *pp = pending_inc.get_new_pool(poolid, p);
     // TODO: The part where we unconditionally copy the pools into pending_inc is bad
     // the attempt may fail and then we have these pool updates...but they won't do anything
@@ -14652,16 +19296,115 @@ void OSDMonitor::try_enable_stretch_mode_pools(stringstream& ss, bool *okay,
   return;
 }
 
+void OSDMonitor::extract_sites_from_crush_rule(CrushWrapper& crush, set<int>& rule_sites, const set<int>& rule_roots, int dividing_id) {
+  for (int root : rule_roots) {
+    // Take root is above sites, walk down to find them (e.g., "take default")
+    vector<int> children;
+    crush.get_children_of_type(root, dividing_id, &children, false);
+    for (int child : children) {
+      int base_id;
+      int base_class;
+      crush.split_id_class(child, &base_id, &base_class);
+      rule_sites.insert(base_id);
+    }
+  }
+}
+
+int OSDMonitor::validate_stretch_mode_new_pool(CrushWrapper& crush, int new_crush_rule, int stretch_bucket_count, int stretch_mode_bucket,
+  const mempool::osdmap::map<int64_t, pg_pool_t>& pools, const string& zone_failure_domain, ostream *ss)
+{
+  int dividing_id = crush.get_type_id(zone_failure_domain);
+  if (dividing_id < 0) {
+    *ss << "type '" << zone_failure_domain << "' does not exist";
+    return -EINVAL;
+  }
+  // Get the take roots from the rule
+  set<int> rule_roots;
+  crush.find_takes_by_rule(new_crush_rule, &rule_roots);
+
+  if (rule_roots.empty()) {
+    if (ss) {
+      *ss << "CRUSH rule " << new_crush_rule << " has no take operations";
+    }
+    return -EINVAL;
+  }
+  if (dividing_id != stretch_mode_bucket) {
+    if (ss) {
+      *ss << "CRUSH rule " << new_crush_rule << " is stretched across " << crush.get_type_name(dividing_id)
+          << " instead of " << crush.get_type_name(stretch_mode_bucket);
+    }
+    return -EINVAL;
+  }
+  // For each take root, find all children at the dividing type level
+  set<int> rule_sites;
+  extract_sites_from_crush_rule(crush, rule_sites, rule_roots, dividing_id);
+  if (int(rule_sites.size()) != stretch_bucket_count) {
+    if (ss) {
+      *ss << "CRUSH rule " << new_crush_rule << " covers " << rule_sites.size()
+          << " " << crush.get_type_name(dividing_id) << " buckets, but stretch mode requires exactly " << stretch_bucket_count;
+    }
+    return -EINVAL;
+  }
+
+  // Verify the sites match the expected stretch mode sites
+  for (const auto& [poolid, pool] : pools) {
+    if (pool.is_stretch_pool()) {
+      int crush_rule = pool.crush_rule;
+      int existing_dividing_id = pool.peering_crush_bucket_barrier;
+      set<int> existing_rule_roots;
+      crush.find_takes_by_rule(crush_rule, &existing_rule_roots);
+      set<int> existing_rule_sites;
+      extract_sites_from_crush_rule(crush, existing_rule_sites, existing_rule_roots, existing_dividing_id);
+      if (existing_rule_sites != rule_sites) {
+        if (ss) {
+          *ss << "CRUSH rule " << new_crush_rule << " uses different "
+              << crush.get_type_name(dividing_id) << " buckets than configured for stretch mode";
+        }
+        return -EINVAL;
+      }
+    }
+  }
+  return 0;
+}
+
+// the surviving bucket that degraded stretch mode made mandatory for the
+// existing stretch pools, as the pending update leaves them
+static int degraded_stretch_mandatory_member(const OSDMap& osdmap,
+                                             const OSDMap::Incremental& inc,
+                                             uint32_t degraded)
+{
+  auto mandatory = [degraded](const pg_pool_t& p) {
+    return p.peering_crush_bucket_count == degraded &&
+           p.peering_crush_mandatory_member != CRUSH_ITEM_NONE;
+  };
+  for (const auto& [id, p] : inc.new_pools) {
+    if (mandatory(p)) {
+      return p.peering_crush_mandatory_member;
+    }
+  }
+  for (const auto& [id, p] : osdmap.get_pools()) {
+    if (!inc.new_pools.contains(id) && mandatory(p)) {
+      return p.peering_crush_mandatory_member;
+    }
+  }
+  return CRUSH_ITEM_NONE;
+}
+
 void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
 					 int *errcode, bool commit,
 					 const string& dividing_bucket,
 					 uint32_t bucket_count,
 					 const set<pg_pool_t*>& pools,
-					 const string& new_crush_rule)
+					 const string& new_crush_rule,
+                                         CrushWrapper& crush,
+                                         bool legacy)
 {
   dout(20) << __func__ << dendl;
   *okay = false;
-  CrushWrapper crush = _get_pending_crush();
+  // a pool joining an enabled stretch mode, or one that the pending update
+  // enters, must not reset its state, which may be degraded or recovering,
+  // nor be refused for zone weights that drifted apart since it was entered
+  const bool already_enabled = !legacy && stretch_mode_enabled_or_pending();
   int dividing_id = -1;
   if (auto type_id = crush.get_validated_type_id(dividing_bucket);
       !type_id.has_value()) {
@@ -14682,6 +19425,9 @@ void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
     return;
   }
 
+  // Validate new crush rule
+  __u8 new_rule = 0;
+  if (!new_crush_rule.empty()) {
   int new_crush_rule_result = crush.get_rule_id(new_crush_rule);
   if (new_crush_rule_result < 0) {
     ss << "unrecognized crush rule " << new_crush_rule;
@@ -14689,45 +19435,750 @@ void OSDMonitor::try_enable_stretch_mode(stringstream& ss, bool *okay,
     ceph_assert(!commit || (new_crush_rule_result > 0));
     return;
   }
-  __u8 new_rule = static_cast<__u8>(new_crush_rule_result);
-
-  int weight1 = crush.get_item_weight(subtrees[0]);
-  int weight2 = crush.get_item_weight(subtrees[1]);
-  if (weight1 != weight2) {
-    // TODO: I'm really not sure this is a good idea?
-    ss << "the 2 " << dividing_bucket
-       << "instances in the cluster have differing weights "
-       << weight1 << " and " << weight2
-       <<" but stretch mode currently requires they be the same!";
-    *errcode = -EINVAL;
-    ceph_assert(!commit || (weight1 == weight2));
-    return;
+    new_rule = static_cast<__u8>(new_crush_rule_result);
   }
+
   if (bucket_count != 2) {
     ss << "currently we only support 2-site stretch clusters!";
     *errcode = -EINVAL;
     ceph_assert(!commit || bucket_count == 2);
     return;
   }
+  double stretch_max_weight_delta = g_conf().get_val<double>("mon_stretch_max_bucket_weight_delta");
+  int weight1 = crush.get_item_weight(subtrees[0]);
+  int weight2 = crush.get_item_weight(subtrees[1]);
+  bool exceeds_threshold = !already_enabled && abs(weight1 - weight2) >
+      (stretch_max_weight_delta * std::min(weight1, weight2));
+  if (exceeds_threshold) {
+    ss << "the 2 " << dividing_bucket
+       << "instances in the cluster have differing weights "
+       << weight1 << " and " << weight2
+       << " but stretch mode currently"
+       <<" requires the difference to be no greater than "
+       << stretch_max_weight_delta * 100 << "%";
+    *errcode = -EINVAL;
+    ceph_assert(!commit || !exceeds_threshold);
+    return;
+  }
   // TODO: check CRUSH rules for pools so that we are appropriately divided
   if (commit) {
     for (auto pool : pools) {
+      if (!new_crush_rule.empty()) {
       pool->crush_rule = new_rule;
+      }
       pool->peering_crush_bucket_count = bucket_count;
       pool->peering_crush_bucket_target = bucket_count;
       pool->peering_crush_bucket_barrier = dividing_id;
       pool->peering_crush_mandatory_member = CRUSH_ITEM_NONE;
-      pool->size = g_conf().get_val<uint64_t>("mon_stretch_pool_size");
-      pool->min_size = g_conf().get_val<uint64_t>("mon_stretch_pool_min_size");
+      pool->num_zones = legacy ? 1 : bucket_count;
+      const uint32_t degraded = pending_inc.change_stretch_mode
+        ? pending_inc.new_degraded_stretch_mode
+        : osdmap.degraded_stretch_mode;
+      if (already_enabled && degraded) {
+        pool->peering_crush_bucket_count = degraded;
+        pool->peering_crush_mandatory_member =
+          degraded_stretch_mandatory_member(osdmap, pending_inc, degraded);
+      }
+      // before the upgrade commit, as earlier releases do: one zone and
+      // min_size over all copies, which the commit converts
+      if (legacy) {
+        pool->size = g_conf().get_val<uint64_t>("mon_stretch_pool_size");
+        pool->replica = pool->size;
+        pool->min_size =
+          g_conf().get_val<uint64_t>("mon_stretch_pool_min_size");
+      }
     }
-    pending_inc.change_stretch_mode = true;
-    pending_inc.stretch_mode_enabled = true;
-    pending_inc.new_stretch_bucket_count = bucket_count;
-    pending_inc.new_degraded_stretch_mode = 0;
-    pending_inc.new_stretch_mode_bucket = dividing_id;
+    if (!already_enabled) {
+      pending_inc.change_stretch_mode = true;
+      pending_inc.stretch_mode_enabled = true;
+      pending_inc.new_stretch_bucket_count = bucket_count;
+      pending_inc.new_degraded_stretch_mode = 0;
+      pending_inc.new_stretch_mode_bucket = dividing_id;
+    }
   }
   *okay = true;
   return;
+}
+
+PoolCreateCluster OSDMonitor::pool_create_cluster(CrushWrapper& crush)
+{
+  PoolCreateCluster cluster;
+  cluster.crush = &crush;
+  cluster.max_pool_pg_num = g_conf().get_val<uint64_t>("mon_max_pool_pg_num");
+  cluster.allow_crimson = osdmap.get_allow_crimson();
+  cluster.normalize_profile = [this](map<string, string>& profile,
+                                     ostream *ss) {
+    if (!profile.contains("plugin")) {
+      *ss << "cannot determine the erasure code plugin because there is no "
+          << "'plugin' entry in the erasure_code_profile " << profile;
+      return -EINVAL;
+    }
+    // check_pool_params() checks the stripe unit itself
+    return normalize_profile("", profile, true, ss);
+  };
+  cluster.validate_stretch = [this, &crush](const string& zone,
+                                           int64_t num_zones,
+                                           ostream *ss) {
+    // stretch mode divides the cluster in two
+    if (num_zones != 2) {
+      return 0;
+    }
+    if (int r = validate_monitor_stretch(zone, crush, ss); r) {
+      return r;
+    }
+    bool okay = false;
+    int errcode = 0;
+    stringstream oss;
+    try_enable_stretch_mode(oss, &okay, &errcode, false, zone, num_zones, {},
+                            "", crush, false);
+    if (!okay) {
+      *ss << "Failed to validate pool stretch mode: " << oss.str();
+      return errcode;
+    }
+    return 0;
+  };
+  return cluster;
+}
+
+bool OSDMonitor::crush_rule_suits_pool(
+    CrushWrapper& crush,
+    int64_t rule,
+    int pool_type,
+    int64_t num_zones,
+    const string& zone_failure_domain,
+    const mempool::osdmap::map<int64_t, pg_pool_t>& pools,
+    unsigned zone_size)
+{
+  if (rule < 0 || !crush.rule_exists(rule) ||
+      !crush.rule_valid_for_pool_type(rule, pool_type)) {
+    return false;
+  }
+  if (num_zones == 1) {
+    return true;
+  }
+  const int zone_type = crush.get_type_id(zone_failure_domain);
+  if (zone_type < 0) {
+    return false;
+  }
+  // the rule must choose num_zones zones, or take each zone itself
+  set<int> zones_taken;
+  bool chooses_zones = false;
+  for (int step = 0; step < crush.get_rule_len(rule); ++step) {
+    const int op = crush.get_rule_op(rule, step);
+    const int arg1 = crush.get_rule_arg1(rule, step);
+    if (op == CRUSH_RULE_TAKE) {
+      if (arg1 < 0 && crush.get_bucket_type(arg1) == zone_type) {
+        zones_taken.insert(arg1);
+      }
+    } else if ((op == CRUSH_RULE_CHOOSE_FIRSTN ||
+                op == CRUSH_RULE_CHOOSE_INDEP ||
+                op == CRUSH_RULE_CHOOSELEAF_FIRSTN ||
+                op == CRUSH_RULE_CHOOSELEAF_INDEP) &&
+               crush.get_rule_arg2(rule, step) == zone_type &&
+               (arg1 == num_zones || arg1 == 0)) {
+      chooses_zones = true;
+    }
+  }
+  if (!chooses_zones && std::ssize(zones_taken) != num_zones) {
+    return false;
+  }
+  if (zone_size > 0 &&
+      rule_items_per_zone(crush, rule, zone_type, zone_size * num_zones) !=
+        int(zone_size)) {
+    return false;
+  }
+  stringstream ss;
+  return validate_stretch_mode_new_pool(crush, rule, num_zones, zone_type,
+                                        pools, zone_failure_domain, &ss) == 0;
+}
+
+int OSDMonitor::rule_items_per_zone(
+    const CrushWrapper& crush,
+    int rule,
+    int zone_type,
+    unsigned size)
+{
+  // the product of the choose steps after a zone is chosen or taken, up to
+  // each emit; 0 or less chooses size plus that many, as CRUSH does
+  int per_zone = -1;
+  int items = 0;
+  bool in_zone = false;
+  for (int step = 0; step < crush.get_rule_len(rule); ++step) {
+    const int op = crush.get_rule_op(rule, step);
+    const int arg1 = crush.get_rule_arg1(rule, step);
+    switch (op) {
+    case CRUSH_RULE_TAKE:
+      in_zone = arg1 < 0 && crush.get_bucket_type(arg1) == zone_type;
+      items = 1;
+      break;
+    case CRUSH_RULE_CHOOSE_FIRSTN:
+    case CRUSH_RULE_CHOOSE_INDEP:
+    case CRUSH_RULE_CHOOSELEAF_FIRSTN:
+    case CRUSH_RULE_CHOOSELEAF_INDEP:
+      if (in_zone) {
+        items *= arg1 > 0 ? arg1 : int(size) + arg1;
+      } else if (crush.get_rule_arg2(rule, step) == zone_type) {
+        in_zone = true;
+        items = 1;
+      }
+      break;
+    case CRUSH_RULE_EMIT:
+      if (in_zone) {
+        if (per_zone >= 0 && per_zone != items) {
+          return -1;
+        }
+        per_zone = items;
+      }
+      in_zone = false;
+      break;
+    }
+  }
+  return per_zone;
+}
+
+string OSDMonitor::num_zones_upgrade_hint()
+{
+  std::ostringstream out;
+  out << "the upgrade is committed with 'ceph osd require-osd-release "
+      << NUM_ZONES_RELEASE << "'";
+  return out.str();
+}
+
+map<string, string> OSDMonitor::stretch_mode_defaults_at_commit(
+    bool stretch_mode_enabled,
+    const CrushWrapper& crush,
+    int stretch_mode_bucket,
+    uint64_t stretch_pool_size)
+{
+  if (!stretch_mode_enabled) {
+    return {};
+  }
+  const char *type = crush.get_type_name(stretch_mode_bucket);
+  return stretch_pool_defaults(2, stretch_pool_size / 2, type ? type : "");
+}
+
+void OSDMonitor::propose_default_profile(const map<string, string>& profile)
+{
+  ceph_assert(is_writeable());
+  pending_inc.set_erasure_code_profile("default", profile);
+  propose_pending();
+}
+
+int OSDMonitor::profile_chunk_counts(const map<string, string>& profile,
+                                     unsigned *k, unsigned *m,
+                                     ostream *ss) const
+{
+  auto plugin = profile.find("plugin");
+  if (plugin == profile.end()) {
+    *ss << "the erasure code profile has no plugin";
+    return -EINVAL;
+  }
+  ErasureCodeProfile copy = profile;
+  ErasureCodeInterfaceRef erasure_code;
+  int err = ErasureCodePluginRegistry::instance().factory(
+    plugin->second, g_conf().get_val<string>("erasure_code_dir"), copy,
+    &erasure_code, ss);
+  if (err) {
+    return err;
+  }
+  *k = erasure_code->get_data_chunk_count();
+  *m = erasure_code->get_chunk_count() - *k;
+  return 0;
+}
+
+string OSDMonitor::profile_copy_name(
+    const string& base,
+    const map<string, string>& contents,
+    const std::function<const map<string, string>*(const string&)>& lookup)
+{
+  string name = base;
+  for (int n = 1; ; ++n) {
+    const auto existing = lookup(name);
+    if (!existing || *existing == contents) {
+      return name;
+    }
+    name = base + "-" + stringify(n);
+  }
+}
+
+void OSDMonitor::copy_default_profile_to_pools()
+{
+  auto lookup = [this](const string& name) -> const map<string, string>* {
+    if (auto p = pending_inc.new_erasure_code_profiles.find(name);
+        p != pending_inc.new_erasure_code_profiles.end()) {
+      return &p->second;
+    }
+    return osdmap.has_erasure_code_profile(name)
+      ? &osdmap.get_erasure_code_profile(name) : nullptr;
+  };
+  const auto *default_profile = lookup("default");
+  if (!default_profile) {
+    return;
+  }
+  const map<string, string> profile = *default_profile;
+  // the pools as the update of the commit leaves them
+  auto pools = osdmap.get_pools();
+  for (const auto& [id, p] : pending_inc.new_pools) {
+    pools[id] = p;
+  }
+  for (const auto id : pending_inc.old_pools) {
+    pools.erase(id);
+  }
+  auto pool_name = [this](int64_t id) {
+    auto i = pending_inc.new_pool_names.find(id);
+    return i != pending_inc.new_pool_names.end() ? i->second
+                                                 : osdmap.get_pool_name(id);
+  };
+  for (const auto& [id, pool] : pools) {
+    if (!pool.is_erasure() || pool.erasure_code_profile != "default") {
+      continue;
+    }
+    unsigned k = 0, m = 0;
+    std::ostringstream err;
+    string base;
+    if (profile_chunk_counts(profile, &k, &m, &err) == 0) {
+      base = pool_name(id) + "-k" + stringify(k) + "-m" + stringify(m);
+    } else {
+      dout(0) << __func__ << " " << err.str() << dendl;
+      base = pool_name(id) + "-default";
+    }
+    const string name = profile_copy_name(base, profile, lookup);
+    pending_inc.set_erasure_code_profile(name, profile);
+    pg_pool_t *p = pending_inc.get_new_pool(id, &pool);
+    p->erasure_code_profile = name;
+    p->last_change = pending_inc.epoch;
+    mon.clog->info() << "pool '" << pool_name(id)
+                     << "' now uses erasure code profile '" << name
+                     << "', a copy of profile 'default'";
+  }
+}
+
+map<string, string> OSDMonitor::stretch_pool_defaults(
+    int num_zones, int replica, const string& zone_failure_domain)
+{
+  map<string, string> defaults = {
+    {pool_default_options().at("num_zones"), stringify(num_zones)},
+    {pool_default_options().at("replica"), stringify(replica)}};
+  if (!zone_failure_domain.empty()) {
+    defaults[pool_default_options().at("zone_failure_domain")] =
+      zone_failure_domain;
+  }
+  return defaults;
+}
+
+map<int64_t, OSDMonitor::StretchModeChange>
+OSDMonitor::plan_stretch_mode_changes(
+    const mempool::osdmap::map<int64_t, pg_pool_t>& pools, bool enable)
+{
+  map<int64_t, StretchModeChange> plan;
+  for (const auto& [id, p] : pools) {
+    const auto num_zones = p.get_num_zones();
+    if (!enable) {
+      if (num_zones > 1) {
+        plan[id] = StretchModeChange::UNSTRETCH;
+      }
+    } else if (num_zones == 1) {
+      plan[id] = StretchModeChange::STRETCH;
+    } else if (num_zones == 2 && p.is_replicated() &&
+               p.replica != STRETCH_MODE_REPLICA) {
+      plan[id] = StretchModeChange::REPLICA;
+    }
+  }
+  return plan;
+}
+
+int OSDMonitor::validate_enable_stretch_mode(
+    CrushWrapper& crush,
+    const mempool::osdmap::map<int64_t, string>& pool_names,
+    const mempool::osdmap::map<int64_t, pg_pool_t>& pools,
+    const string& new_crush_rule,
+    const string& dividing_bucket,
+    ostream *ss)
+{
+  const auto dividing_id = crush.get_validated_type_id(dividing_bucket);
+  if (!dividing_id) {
+    *ss << dividing_bucket << " is not a valid crush bucket type";
+    return -ENOENT;
+  }
+  if (!new_crush_rule.empty()) {
+    const int rule = crush.get_rule_id(new_crush_rule);
+    if (rule < 0) {
+      *ss << "unrecognized crush rule " << new_crush_rule;
+      return rule;
+    }
+    if (crush.get_rule_type(rule) != pg_pool_t::TYPE_REPLICATED) {
+      *ss << "crush rule " << new_crush_rule << " is not a replicated rule";
+      return -EINVAL;
+    }
+    int r = validate_stretch_mode_new_pool(crush, rule, 2, *dividing_id, pools,
+                                           dividing_bucket, ss);
+    if (r < 0) {
+      return r;
+    }
+  }
+  for (const auto& [id, p] : pools) {
+    if (p.is_erasure() && !p.has_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS)) {
+      *ss << "pool '" << pool_names.at(id) << "' is a legacy EC pool, which "
+          << "cannot be stretched; convert it to FastEC first with 'ceph osd "
+          << "pool set " << pool_names.at(id) << " allow_ec_optimizations true'";
+      return -EINVAL;
+    }
+  }
+  return 0;
+}
+
+int OSDMonitor::validate_disable_stretch_mode(
+    const CrushWrapper& crush,
+    const mempool::osdmap::map<int64_t, pg_pool_t>& pools,
+    const string& crush_rule,
+    bool recovering,
+    ostream *ss)
+{
+  if (recovering) {
+    *ss << "stretch mode is currently recovering and cannot be disabled";
+    return -EBUSY;
+  }
+  if (crush_rule.empty()) {
+    return 0;
+  }
+  const int rule = crush.get_rule_id(crush_rule);
+  if (rule < 0) {
+    *ss << "unrecognized crush rule " << crush_rule;
+    return -EINVAL;
+  }
+  if (!crush.rule_valid_for_pool_type(rule, pg_pool_t::TYPE_REPLICATED)) {
+    *ss << "crush rule " << crush_rule << " type does not match pool type";
+    return -EINVAL;
+  }
+  for (const auto& [id, p] : pools) {
+    if (p.is_replicated() && p.get_num_zones() > 1 && p.crush_rule == rule) {
+      *ss << "You can't disable stretch mode with the same crush rule you are using";
+      return -EINVAL;
+    }
+  }
+  return 0;
+}
+
+int OSDMonitor::stretch_set_min_size(int64_t min_size, int64_t size,
+                                     ostream *ss)
+{
+  if (min_size < 1 || min_size > size) {
+    *ss << "pool min_size must be from 1 to the pool size " << size;
+    return -EINVAL;
+  }
+  return 0;
+}
+
+int OSDMonitor::check_stretch_unset_ec(const string& pool_name,
+                                       int num_zones, int k, int k_plus_m,
+                                       int64_t size, int64_t min_size,
+                                       ostream *ss)
+{
+  if (num_zones > 1) {
+    *ss << "osd pool stretch unset is not supported for EC pools with "
+        << "num_zones > 1; use 'ceph osd pool set " << pool_name
+        << " num_zones 1' instead";
+    return -EOPNOTSUPP;
+  }
+  // only an older release's stretch set could have stretched this pool
+  if (size != k_plus_m || min_size < k || min_size > k_plus_m) {
+    *ss << "'" << pool_name << "' is erasure-coded: size must be " << k_plus_m
+        << " (k+m) and min_size between " << k << " (k) and " << k_plus_m;
+    return -EINVAL;
+  }
+  return 0;
+}
+
+int OSDMonitor::enable_stretch_mode(ostream& ss,
+                                    const string& tiebreaker_mon,
+                                    const string& dividing_bucket,
+                                    const string& new_crush_rule)
+{
+  dout(10) << __func__ << " dividing_bucket " << dividing_bucket
+           << " new_crush_rule " << new_crush_rule << dendl;
+  CrushWrapper crush = _get_pending_crush();
+  int r = validate_enable_stretch_mode(crush, osdmap.pool_name, osdmap.pools,
+                                       new_crush_rule, dividing_bucket, &ss);
+  if (r < 0) {
+    return r;
+  }
+  r = check_no_legacy_individual_stretch_pools(-1, &ss);
+  if (r < 0) {
+    return r;
+  }
+  const map<string,string> defaults =
+    stretch_pool_defaults(2, STRETCH_MODE_REPLICA, dividing_bucket);
+  {
+    // the next ceph osd pool create must work with the defaults that result
+    PoolCreateParams p = load_pool_defaults(g_conf());
+    p.num_zones = 2;
+    p.replica = STRETCH_MODE_REPLICA;
+    p.zone_failure_domain = dividing_bucket;
+    p.given = {"num_zones", "replica", "zone_failure_domain"};
+    PoolCreateCluster cluster = pool_create_cluster(crush);
+    // validated below, with the tiebreaker given to this command
+    cluster.validate_stretch = nullptr;
+    r = check_pool_defaults(p, cluster, &ss);
+    if (r < 0) {
+      return r;
+    }
+    r = mon.configmon()->check_pool_default_overrides(defaults, ss);
+    if (r < 0) {
+      return r;
+    }
+  }
+  const auto plan = plan_stretch_mode_changes(osdmap.pools, true);
+
+  // the monitors and the OSDMap must be able to enter stretch mode
+  if (!mon.monmon()->pending_map.stretch_mode_enabled) {
+    stringstream mss;
+    bool okay = false;
+    int errcode = 0;
+    mon.monmon()->try_enable_stretch_mode(mss, &okay, &errcode, false,
+                                          tiebreaker_mon, dividing_bucket, crush);
+    if (!okay) {
+      ss << mss.str();
+      return errcode;
+    }
+  }
+  if (!osdmap.stretch_mode_enabled) {
+    stringstream oss;
+    bool okay = false;
+    int errcode = 0;
+    try_enable_stretch_mode(oss, &okay, &errcode, false, dividing_bucket, 2,
+                            {}, "", crush, false);
+    if (!okay) {
+      ss << oss.str();
+      return errcode;
+    }
+  }
+
+  // the EC pools, and without new_crush_rule the replicated pools, get rules
+  // of their own, which must be committed first
+  cmdmap_t ec_cmdmap;
+  ec_cmdmap["zone_failure_domain"] = dividing_bucket;
+  cmdmap_t replicated_cmdmap = ec_cmdmap;
+  replicated_cmdmap["replica"] = int64_t(STRETCH_MODE_REPLICA);
+  bool created = false;
+  for (const auto& [id, change] : plan) {
+    const pg_pool_t& p = osdmap.pools.at(id);
+    if (p.is_replicated() && !new_crush_rule.empty()) {
+      continue;
+    }
+    int rule = -1;
+    if (change == StretchModeChange::STRETCH) {
+      r = prepare_num_zones_crush_rule(
+        p.is_erasure() ? ec_cmdmap : replicated_cmdmap,
+        osdmap.pool_name.at(id), 2, p, &rule, &ss);
+    } else {
+      r = prepare_replica_crush_rule(osdmap.pool_name.at(id), p,
+                                     STRETCH_MODE_REPLICA, &rule, &ss);
+    }
+    if (r == -EAGAIN) {
+      created = true;
+    } else if (r < 0) {
+      return r;
+    }
+  }
+  if (created) {
+    return -EAGAIN;
+  }
+
+  // all pools or none
+  const OSDMap::Incremental saved_inc = pending_inc;
+  const MonMap saved_monmap = mon.monmon()->pending_map;
+  auto fail = [&](int err) {
+    pending_inc = saved_inc;
+    mon.monmon()->pending_map = saved_monmap;
+    return err;
+  };
+  if (!mon.monmon()->pending_map.stretch_mode_enabled) {
+    stringstream mss;
+    bool okay = false;
+    int errcode = 0;
+    mon.monmon()->try_enable_stretch_mode(mss, &okay, &errcode, true,
+                                          tiebreaker_mon, dividing_bucket, crush);
+    ceph_assert(okay);
+  }
+  const int new_rule = crush.get_rule_id(new_crush_rule);
+  for (const auto& [id, change] : plan) {
+    const string& name = osdmap.pool_name.at(id);
+    pg_pool_t p = *osdmap.get_pg_pool(id);
+    if (pending_inc.new_pools.count(id)) {
+      p = pending_inc.new_pools[id];
+    }
+    stringstream pss;
+    if (change == StretchModeChange::STRETCH) {
+      cmdmap_t cmdmap = p.is_replicated() ? replicated_cmdmap : ec_cmdmap;
+      if (p.is_replicated() && !new_crush_rule.empty()) {
+        cmdmap["crush_rule"] = new_crush_rule;
+      }
+      r = prepare_command_pool_set_num_zones(cmdmap, id, name, 2, "2", "", p,
+                                             pss);
+    } else {
+      const int old_rule = p.crush_rule;
+      const int rule = new_crush_rule.empty()
+        ? crush.get_rule_id(replica_rule_name(name, STRETCH_MODE_REPLICA))
+        : new_rule;
+      const unsigned size = p.get_num_zones() * STRETCH_MODE_REPLICA;
+      r = check_size_change(p, &pss);
+      if (r == 0) {
+        r = check_rule_places_pool(rule, p.get_type(), p.get_num_zones(),
+                                   dividing_bucket, size, &pss);
+      }
+      if (r == 0) {
+        r = check_pg_num(id, p.get_pg_num(), size, rule, &pss);
+      }
+      if (r == 0) {
+        p.replica = STRETCH_MODE_REPLICA;
+        p.size = size;
+        p.min_size = g_conf().get_osd_pool_default_min_size(p.replica);
+        p.crush_rule = rule;
+        if (old_rule != rule) {
+          maybe_remove_unused_crush_rule(id, old_rule);
+        }
+      }
+    }
+    if (r < 0) {
+      ss << "pool '" << name << "': " << pss.str();
+      return fail(r);
+    }
+    p.last_change = pending_inc.epoch;
+    pending_inc.new_pools[id] = p;
+  }
+  if (mon.monmon()->pending_map.stretch_mode_enabled !=
+      saved_monmap.stretch_mode_enabled) {
+    request_proposal(mon.monmon());
+  }
+  mon.configmon()->propose_global_options(defaults, "mon enable_stretch_mode");
+  need_immediate_propose = true;
+  // the reply of a retry after the MonMap change, too
+  ss << "stretch mode is enabled";
+  if (!plan.empty()) {
+    ss << "; " << plan.size() << " pool(s) changed";
+  }
+  return 0;
+}
+
+int OSDMonitor::disable_stretch_mode(ostream& ss, const string& crush_rule)
+{
+  dout(10) << __func__ << " crush_rule '" << crush_rule << "'" << dendl;
+  const auto plan = plan_stretch_mode_changes(osdmap.pools, false);
+  const bool stretch_mode = osdmap.stretch_mode_enabled ||
+    mon.monmon()->pending_map.stretch_mode_enabled;
+  if (plan.empty() && !stretch_mode) {
+    // stretch mode left with its last pool, but may have left its defaults
+    const PoolCreateParams d = load_pool_defaults(g_conf());
+    if (d.num_zones == 1 && d.replica == LOCAL_REPLICA) {
+      // a success: the MonMap change of a disable bootstraps the monitors,
+      // which run the command again
+      ss << "stretch mode is disabled";
+      return -EALREADY;
+    }
+  }
+  int r = validate_disable_stretch_mode(*osdmap.crush, osdmap.pools,
+                                        crush_rule, osdmap.recovering_stretch_mode,
+                                        &ss);
+  if (r < 0) {
+    return r;
+  }
+  r = check_disable_leaves_no_stretch_pool(osdmap, &ss);
+  if (r < 0) {
+    return r;
+  }
+  const map<string,string> defaults =
+    stretch_pool_defaults(1, LOCAL_REPLICA, "");
+  {
+    // the next ceph osd pool create must work with the defaults that result
+    PoolCreateParams p = load_pool_defaults(g_conf());
+    p.num_zones = 1;
+    p.replica = LOCAL_REPLICA;
+    p.given = {"num_zones", "replica"};
+    CrushWrapper crush = _get_pending_crush();
+    r = check_pool_defaults(p, pool_create_cluster(crush), &ss);
+    if (r < 0) {
+      return r;
+    }
+    r = mon.configmon()->check_pool_default_overrides(defaults, ss);
+    if (r < 0) {
+      return r;
+    }
+  }
+
+  // the EC pools, and without crush_rule the replicated pools whose
+  // placement is not the default, get single-zone rules of their own,
+  // committed first
+  bool created = false;
+  for (const auto& [id, change] : plan) {
+    const pg_pool_t& p = osdmap.pools.at(id);
+    if (p.is_replicated() && !crush_rule.empty()) {
+      continue;
+    }
+    int rule = -1;
+    r = prepare_num_zones_crush_rule({}, osdmap.pool_name.at(id), 1, p, &rule,
+                                     &ss);
+    if (r == -EAGAIN) {
+      created = true;
+    } else if (r < 0) {
+      return r;
+    }
+  }
+  if (created) {
+    return -EAGAIN;
+  }
+
+  const OSDMap::Incremental saved_inc = pending_inc;
+  const MonMap saved_monmap = mon.monmon()->pending_map;
+  for (const auto& [id, change] : plan) {
+    const string& name = osdmap.pool_name.at(id);
+    pg_pool_t p = *osdmap.get_pg_pool(id);
+    if (pending_inc.new_pools.count(id)) {
+      p = pending_inc.new_pools[id];
+    }
+    cmdmap_t cmdmap;
+    cmdmap["yes_i_really_mean_it"] = true;
+    if (p.is_replicated()) {
+      cmdmap["replica"] = int64_t(LOCAL_REPLICA);
+      if (!crush_rule.empty()) {
+        cmdmap["crush_rule"] = crush_rule;
+      }
+    }
+    stringstream pss;
+    r = prepare_command_pool_set_num_zones(cmdmap, id, name, 1, "1", "", p,
+                                           pss);
+    if (r < 0) {
+      ss << "pool '" << name << "': " << pss.str();
+      pending_inc = saved_inc;
+      mon.monmon()->pending_map = saved_monmap;
+      return r;
+    }
+    p.last_change = pending_inc.epoch;
+    pending_inc.new_pools[id] = p;
+  }
+  if (plan.empty() && stretch_mode) {
+    // stretch mode without a stretched pool
+    if (!mon.monmon()->is_writeable()) {
+      dout(10) << __func__ << " waiting for monmap to clear stretch mode"
+               << dendl;
+      return -EAGAIN;
+    }
+    mon.monmon()->clear_stretch_mode_state();
+    pending_inc.change_stretch_mode = true;
+    pending_inc.stretch_mode_enabled = false;
+    pending_inc.new_stretch_bucket_count = 0;
+    pending_inc.new_degraded_stretch_mode = 0;
+    pending_inc.new_stretch_mode_bucket = 0;
+    pending_inc.new_recovering_stretch_mode = 0;
+  }
+  mon.configmon()->propose_global_options(defaults, "mon disable_stretch_mode");
+  need_immediate_propose = true;
+  if (plan.empty() && !stretch_mode) {
+    ss << "stretch mode was already disabled; the pool creation defaults are "
+       << "now one zone with " << LOCAL_REPLICA << " replicas";
+  } else {
+    ss << "stretch mode is disabled; " << plan.size() << " pool(s) changed";
+  }
+  return 0;
 }
 
 bool OSDMonitor::check_for_dead_crush_zones(const map<string,set<string>>& dead_buckets,
@@ -14741,7 +20192,10 @@ bool OSDMonitor::check_for_dead_crush_zones(const map<string,set<string>>& dead_
   bool really_down = false;
   for (auto dbi : dead_buckets) {
     const string& bucket_name = dbi.first;
-    ceph_assert(osdmap.crush->name_exists(bucket_name));
+    if (!osdmap.crush->name_exists(bucket_name)) {
+      dout(10) << "CRUSH bucket " << bucket_name << " does not exist" << dendl;
+      continue;
+    }
     int bucket_id = osdmap.crush->get_item_id(bucket_name);
     dout(20) << "Checking " << bucket_name << " id " << bucket_id
 	     << " to see if OSDs are also down" << dendl;
@@ -14778,15 +20232,8 @@ void OSDMonitor::trigger_degraded_stretch_mode(const set<int>& dead_buckets,
   const string& remaining_site_name = *(live_zones.begin());
   ceph_assert(osdmap.crush->name_exists(remaining_site_name));
   int remaining_site = osdmap.crush->get_item_id(remaining_site_name);
-  for (auto pgi : osdmap.pools) {
-    if (pgi.second.peering_crush_bucket_count) {
-      pg_pool_t& newp = *pending_inc.get_new_pool(pgi.first, &pgi.second);
-      newp.peering_crush_bucket_count = new_site_count;
-      newp.peering_crush_mandatory_member = remaining_site;
-      newp.min_size = pgi.second.min_size / 2; // only support 2 zones now
-      newp.set_last_force_op_resend(pending_inc.epoch);
-    }
-  }
+  apply_stretch_transition_to_pools(osdmap.get_pools(), pending_inc,
+                                    new_site_count, remaining_site);
   propose_pending();
 }
 
@@ -14801,12 +20248,7 @@ void OSDMonitor::trigger_recovery_stretch_mode()
   pending_inc.new_recovering_stretch_mode = 1;
   pending_inc.new_stretch_mode_bucket = osdmap.stretch_mode_bucket;
 
-  for (auto pgi : osdmap.pools) {
-    if (pgi.second.peering_crush_bucket_count) {
-      pg_pool_t& newp = *pending_inc.get_new_pool(pgi.first, &pgi.second);
-      newp.set_last_force_op_resend(pending_inc.epoch);
-    }
-  }
+  apply_stretch_transition_to_pools(osdmap.get_pools(), pending_inc);
   propose_pending();
 }
 
@@ -14850,6 +20292,10 @@ void OSDMonitor::try_end_recovery_stretch_mode(bool force)
   if (!mon.is_leader()) return;
   if (!mon.is_degraded_stretch_mode()) return;
   if (!mon.is_recovering_stretch_mode()) return;
+  if (!mon.monmon()->pending_map.stretch_mode_enabled) {
+    dout(10) << __func__ << " aborting: stretch mode is pending disable" << dendl;
+    return;
+  }
   if (!is_readable()) {
     wait_for_readable_ctx(new CMonExitRecovery(this, force));
     return;
@@ -14884,14 +20330,137 @@ void OSDMonitor::trigger_healthy_stretch_mode()
   pending_inc.new_degraded_stretch_mode = 0; // turn off degraded mode...
   pending_inc.new_recovering_stretch_mode = 0; //...and recovering mode!
   pending_inc.new_stretch_mode_bucket = osdmap.stretch_mode_bucket;
-  for (auto pgi : osdmap.pools) {
-    if (pgi.second.peering_crush_bucket_count) {
-      pg_pool_t& newp = *pending_inc.get_new_pool(pgi.first, &pgi.second);
-      newp.peering_crush_bucket_count = osdmap.stretch_bucket_count;
-      newp.peering_crush_mandatory_member = CRUSH_ITEM_NONE;
-      newp.min_size = g_conf().get_val<uint64_t>("mon_stretch_pool_min_size");
-      newp.set_last_force_op_resend(pending_inc.epoch);
+  apply_stretch_transition_to_pools(osdmap.get_pools(), pending_inc,
+                                    osdmap.stretch_bucket_count,
+                                    CRUSH_ITEM_NONE);
+  propose_pending();
+}
+
+void OSDMonitor::apply_stretch_transition_to_pools(
+  const mempool::osdmap::map<int64_t, pg_pool_t>& pools,
+  OSDMap::Incremental& inc,
+  uint32_t bucket_count,
+  int mandatory_member)
+{
+  auto apply = [&](pg_pool_t& p) {
+    if (bucket_count) {
+      p.peering_crush_bucket_count = bucket_count;
+      p.peering_crush_mandatory_member = mandatory_member;
+      if (p.get_num_zones() == 1) {
+        p.min_size = mandatory_member != CRUSH_ITEM_NONE
+          ? p.min_size / 2
+          : g_conf().get_val<uint64_t>("mon_stretch_pool_min_size");
+      }
+    }
+    p.set_last_force_op_resend(inc.epoch);
+  };
+  for (auto& [id, p] : inc.new_pools) {
+    if (p.is_stretch_pool() && !inc.old_pools.contains(id)) {
+      apply(p);
     }
   }
-  propose_pending();
+  for (const auto& [id, p] : pools) {
+    if (p.is_stretch_pool() && !inc.new_pools.contains(id) &&
+        !inc.old_pools.contains(id)) {
+      apply(*inc.get_new_pool(id, &p));
+    }
+  }
+}
+
+void OSDMonitor::convert_stretch_pools_at_commit(
+  const OSDMap& tmp,
+  OSDMap::Incremental& inc,
+  unsigned stretch_pool_min_size)
+{
+  const uint32_t degraded =
+    tmp.stretch_mode_enabled ? tmp.degraded_stretch_mode : 0;
+  const int surviving_zone = degraded
+    ? degraded_stretch_mandatory_member(tmp, inc, degraded)
+    : CRUSH_ITEM_NONE;
+  for (const auto& [id, committed] : tmp.get_pools()) {
+    if (!committed.is_stretch_pool() || inc.old_pools.contains(id)) {
+      continue;
+    }
+    // the pending pool can hold changes made after tmp was built
+    pg_pool_t& p = *inc.get_new_pool(id, &committed);
+    if (converts_at_commit(tmp, p)) {
+      p.num_zones = 2;
+      p.replica = p.size / 2;
+      // never fewer copies than before: a degraded pool's min_size was
+      // halved, and becoming healthy no longer restores it
+      const unsigned total = degraded ? stretch_pool_min_size : p.min_size;
+      p.min_size = std::clamp<unsigned>((total + 1) / 2, 1, p.replica);
+      if (degraded &&
+          p.peering_crush_mandatory_member == CRUSH_ITEM_NONE) {
+        p.peering_crush_mandatory_member = surviving_zone;
+      }
+    }
+    p.set_last_force_op_resend(inc.epoch);
+  }
+}
+
+bool OSDMonitor::converts_at_commit(const OSDMap& osdmap, const pg_pool_t& p)
+{
+  return osdmap.stretch_mode_enabled && p.is_stretch_pool() &&
+    p.is_replicated() && p.get_num_zones() == 1 && p.size % 2 == 0 &&
+    p.peering_crush_bucket_target == 2 &&
+    (int)p.peering_crush_bucket_barrier == osdmap.stretch_mode_bucket &&
+    rule_items_per_zone(*osdmap.crush, p.crush_rule,
+                        p.peering_crush_bucket_barrier,
+                        p.size) == p.size / 2;
+}
+
+bool OSDMonitor::keeps_one_zone(const OSDMap& osdmap, const pg_pool_t& p)
+{
+  // individual stretch pools and global stretch mode cannot be combined
+  return osdmap.stretch_mode_enabled && p.is_stretch_pool() &&
+    p.get_num_zones() == 1 &&
+    (osdmap.stretch_zones() || !converts_at_commit(osdmap, p));
+}
+
+int OSDMonitor::check_disable_leaves_no_stretch_pool(const OSDMap& osdmap,
+                                                     ostream *ss)
+{
+  if (!osdmap.stretch_zones()) {
+    return 0;
+  }
+  string names;
+  for (const auto& [id, p] : osdmap.get_pools()) {
+    if (keeps_one_zone(osdmap, p)) {
+      names += (names.empty() ? "'" : ", '") + osdmap.get_pool_name(id) + "'";
+    }
+  }
+  if (names.empty()) {
+    return 0;
+  }
+  *ss << "pool(s) " << names << " kept one zone when the upgrade was "
+      << "committed, and disabling stretch mode would leave them stretched; "
+      << "first give each two zones with 'ceph osd pool set <pool> num_zones "
+      << "2', or one with 'ceph osd pool set <pool> num_zones 1', see "
+      << pool_not_converted_doc;
+  return -EBUSY;
+}
+
+void OSDMonitor::check_unconverted_stretch_pools(const OSDMap& osdmap,
+                                                 health_check_map_t* checks)
+{
+  const bool committed = osdmap.stretch_zones();
+  list<string> detail;
+  for (const auto& [id, p] : osdmap.get_pools()) {
+    if (keeps_one_zone(osdmap, p)) {
+      detail.push_back("pool '" + osdmap.get_pool_name(id) + "' has size " +
+                       std::to_string(p.size) + " and crush rule '" +
+                       osdmap.crush->get_rule_name(p.crush_rule) + "'");
+    }
+  }
+  if (detail.empty()) {
+    return;
+  }
+  ostringstream ss;
+  ss << detail.size() << " stretch pool(s) "
+     << (committed ? "kept one zone when the upgrade was committed"
+                   : "will keep one zone when the upgrade is committed");
+  auto& d = checks->add("STRETCH_MODE_POOL_NOT_CONVERTED", HEALTH_WARN,
+                        ss.str(), detail.size());
+  d.detail.swap(detail);
 }

@@ -23,7 +23,7 @@ version=$1
 [ -z "$version" ] && version=$(git describe --long --match 'v*' | sed 's/^v//')
 if expr index $version '-' > /dev/null; then
     rpm_version=$(echo $version | cut -d - -f 1-1)
-    rpm_release=$(echo $version | cut -d - -f 2- | sed 's/-/./')
+    rpm_release=$(echo $version | cut -d - -f 2- | sed 's/-/./g')
 else
     rpm_version=$version
     rpm_release=0
@@ -35,7 +35,8 @@ echo "version $version"
 # update submodules
 echo "updating submodules..."
 force=$(if git submodule usage 2>&1 | grep --quiet 'update.*--force'; then echo --force ; fi)
-if ! git submodule sync || ! git submodule update $force --init --recursive; then
+quiet_or_progress=$(if test -n "$JENKINS_URL"; then echo --quiet; else echo --progress; fi)
+if ! git submodule sync || ! git submodule update $force --init --recursive $quiet_or_progress; then
     echo "Error: could not initialize submodule projects"
     echo "  Network connectivity might be required."
     exit 1
@@ -55,7 +56,7 @@ download_from() {
             exit
         fi
         url=$url_base/$fname
-        wget -c --no-verbose -O $fname $url
+        wget --no-verbose -O $fname $url
         if [ $? != 0 -o ! -e $fname ]; then
             echo "Download of $url failed"
         elif [ $(sha256sum $fname | awk '{print $1}') != $sha256 ]; then
@@ -73,19 +74,19 @@ download_boost() {
     boost_sha256=$1
     shift
     boost_version_underscore=$(echo $boost_version | sed 's/\./_/g')
-    boost_fname=boost_${boost_version_underscore}.tar.bz2
+    boost_dir=boost_${boost_version_underscore}
+    boost_fname=${boost_dir}.tar.bz2
     download_from $boost_fname $boost_sha256 $*
     tar xjf $boost_fname -C src \
-        --exclude="$boost_version_underscore/libs/*/doc" \
-        --exclude="$boost_version_underscore/libs/*/example" \
-        --exclude="$boost_version_underscore/libs/*/examples" \
-        --exclude="$boost_version_underscore/libs/*/meta" \
-        --exclude="$boost_version_underscore/libs/*/test" \
-        --exclude="$boost_version_underscore/tools/boostbook" \
-        --exclude="$boost_version_underscore/tools/quickbook" \
-        --exclude="$boost_version_underscore/tools/auto_index" \
+        --exclude="$boost_dir/libs/*/doc" \
+        --exclude="$boost_dir/libs/*/example" \
+        --exclude="$boost_dir/libs/*/examples" \
+        --exclude="$boost_dir/libs/*/test" \
+        --exclude="$boost_dir/tools/boostbook" \
+        --exclude="$boost_dir/tools/quickbook" \
+        --exclude="$boost_dir/tools/auto_index" \
         --exclude='doc' --exclude='more' --exclude='status'
-    mv src/boost_${boost_version_underscore} src/boost
+    mv src/$boost_dir src/boost
     tar cf ${outfile}.boost.tar ${outfile}/src/boost
     rm -rf src/boost
 }
@@ -109,21 +110,21 @@ download_liburing() {
     rm -rf src/liburing
 }
 
-download_pmdk() {
-    pmdk_version=$1
+# Bundle Glaze headers and build files so release tarballs build offline:
+download_glaze() {
+    glaze_version=$1
     shift
-    pmdk_sha256=$1
+    glaze_sha256=$1
     shift
-    pmdk_fname=pmdk-${pmdk_version}.tar.gz
-    download_from $pmdk_fname $pmdk_sha256 $*
-    tar xzf $pmdk_fname -C src \
-        --exclude="pmdk-${pmdk_version}/doc" \
-        --exclude="pmdk-${pmdk_version}/src/test" \
-        --exclude="pmdk-${pmdk_version}/src/examples" \
-        --exclude="pmdk-${pmdk_version}/src/benchmarks"
-    mv src/pmdk-${pmdk_version} src/pmdk
-    tar cf ${outfile}.pmdk.tar ${outfile}/src/pmdk
-    rm -rf src/pmdk
+    glaze_fname=v${glaze_version}.tar.gz
+    download_from $glaze_fname $glaze_sha256 $*
+    tar xzf $glaze_fname -C src
+    # Apply the same Glaze compatibility fixes used by Git checkouts:
+    cmake -DGLAZE_PATCH_SOURCE_DIR="${BASEDIR}/src/glaze-${glaze_version}" \
+          -P "${BASEDIR}/cmake/modules/PatchGlaze.cmake"
+    mv src/glaze-${glaze_version} src/glaze
+    tar cf ${outfile}.glaze.tar ${outfile}/src/glaze
+    rm -rf src/glaze
 }
 
 build_dashboard_frontend() {
@@ -132,15 +133,15 @@ build_dashboard_frontend() {
 
   $CURR_DIR/src/tools/setup-virtualenv.sh $TEMP_DIR
   $TEMP_DIR/bin/pip install nodeenv
-  $TEMP_DIR/bin/nodeenv --verbose -p --node=14.15.1
+  $TEMP_DIR/bin/nodeenv --verbose -p --node=24.19.0
   cd src/pybind/mgr/dashboard/frontend
 
   . $TEMP_DIR/bin/activate
-  NG_CLI_ANALYTICS=false timeout 1h npm ci
+  NG_CLI_ANALYTICS=false IBM_TELEMETRY_DISABLED=true timeout 1h npm ci
   echo "Building ceph-dashboard frontend with build:localize script";
   # we need to use "--" because so that "--configuration production"
   # survives accross all scripts redirections inside package.json
-  npm run build:localize -- --configuration production
+  DASHBOARD_FRONTEND_LANGS="ALL" npm run build:localize -- --configuration production
   deactivate
   cd $CURR_DIR
   rm -rf $TEMP_DIR
@@ -154,7 +155,7 @@ generate_rook_ceph_client() {
 
 # clean out old cruft...
 echo "cleanup..."
-rm -f $outfile*
+rm -rf $outfile*
 
 # build new tarball
 echo "building tarball..."
@@ -191,22 +192,23 @@ ln -s . $outfile
 tar cvf $outfile.version.tar $outfile/src/.git_version $outfile/ceph.spec
 # NOTE: If you change this version number make sure the package is available
 # at the three URLs referenced below (may involve uploading to download.ceph.com)
-boost_version=1.79.0
-download_boost $boost_version 475d589d51a7f8b3ba2ba4eda022b170e562ca3b760ee922c146b6c65856ef39 \
-               https://boostorg.jfrog.io/artifactory/main/release/$boost_version/source \
-               https://download.ceph.com/qa
-download_liburing 0.7 8e2842cfe947f3a443af301bdd6d034455536c38a455c7a700d0c1ad165a7543 \
+boost_version=1.87.0
+download_boost $boost_version af57be25cb4c4f4b413ed692fe378affb4352ea50fbe294a11ef548f4d527d89 \
+               https://download.ceph.com/qa \
+               https://archives.boost.io/release/$boost_version/source
+download_liburing 2.5 456f5f882165630f0dc7b75e8fd53bd01a955d5d4720729b4323097e6e9f2a98 \
                   https://github.com/axboe/liburing/archive \
                   https://git.kernel.dk/cgit/liburing/snapshot
-pmdk_version=1.10
-download_pmdk $pmdk_version 08dafcf94db5ac13fac9139c92225d9aa5f3724ea74beee4e6ca19a01a2eb20c \
-               https://github.com/pmem/pmdk/releases/download/$pmdk_version
+# Package the Glaze version and checksum pinned by CMake:
+read -r glaze_version glaze_sha256 < cmake/modules/Glaze.release
+download_glaze "$glaze_version" "$glaze_sha256" \
+               https://github.com/stephenberry/glaze/archive/refs/tags
 build_dashboard_frontend
 generate_rook_ceph_client
 for tarball in $outfile.version   \
                $outfile.boost     \
                $outfile.liburing  \
-               $outfile.pmdk  \
+               $outfile.glaze  \
                dashboard_frontend \
                rook_ceph_client   \
                $outfile; do

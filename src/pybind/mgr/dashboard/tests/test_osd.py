@@ -8,7 +8,8 @@ from ceph.deployment.drive_group import DeviceSelection, DriveGroupSpec  # type:
 from ceph.deployment.service_spec import PlacementSpec
 
 from .. import mgr
-from ..controllers.osd import Osd, OsdUi
+from ..controllers._version import APIVersion
+from ..controllers.osd import Osd, OsdFlagsController, OsdUi
 from ..services.osd import OsdDeploymentOptions
 from ..tests import ControllerTestCase
 from ..tools import NotificationQueue, TaskManager
@@ -196,7 +197,7 @@ class OsdHelper(object):
                 self.available = available
                 self.path = path
 
-        def create_invetory_host(host, devices_data):
+        def create_inventory_host(host, devices_data):
             inventory_host = mock.Mock()
             inventory_host.devices.devices = []
             for data in devices_data:
@@ -209,7 +210,7 @@ class OsdHelper(object):
         for device in devices_data:
             hosts.add(device['host'])
 
-        inventory = [create_invetory_host(host, devices_data) for host in hosts]
+        inventory = [create_inventory_host(host, devices_data) for host in hosts]
         orch_client_mock.inventory.list.return_value = inventory
 
 
@@ -241,8 +242,12 @@ class OsdTest(ControllerTestCase):
 
         with mock.patch.object(Osd, 'get_osd_map', return_value=OsdHelper.gen_osdmap(osdmap_ids)):
             with mock.patch.object(mgr, 'get', side_effect=mgr_get_replacement):
-                with mock.patch.object(mgr, 'get_counter', side_effect=mgr_get_counter_replacement):
-                    with mock.patch.object(mgr, 'get_latest', return_value=1146609664):
+                with mock.patch.object(
+                    mgr, "get_unlabeled_counter", side_effect=mgr_get_counter_replacement
+                ):
+                    with mock.patch.object(
+                        mgr, "get_unlabeled_counter_latest", return_value=1146609664
+                    ):
                         with mock.patch.object(Osd, 'get_removing_osds', return_value=[]):
                             yield
 
@@ -274,9 +279,43 @@ class OsdTest(ControllerTestCase):
         osds_leftover = [0, 1, 2]
         with self._mock_osd_list(osd_stat_ids=osds_actual, osdmap_tree_node_ids=osds_leftover,
                                  osdmap_ids=osds_actual):
-            self._get('/api/osd')
+            self._get('/api/osd', version=APIVersion(1, 1))
             self.assertEqual(len(self.json_body()), 2, 'It should display two OSDs without failure')
             self.assertStatus(200)
+
+    def test_osd_list_host_with_intermediate_crush_bucket(self):
+        osd_ids = [0, 1]
+        tree_nodes = OsdHelper.gen_osdmap_tree_nodes(osd_ids)
+
+        host = next(node for node in tree_nodes if node['type'] == 'host')
+        host['children'] = [-4]
+
+        tree_nodes.insert(2, {
+            'id': -4,
+            'name': 'ceph-1-dg1',
+            'type': 'diskgroup',
+            'type_id': 1,
+            'pool_weights': {},
+            'children': osd_ids
+        })
+
+        osd_map = {
+            int(osd_id): osd
+            for osd_id, osd in OsdHelper.gen_osdmap(osd_ids).items()
+        }
+        with mock.patch.object(OsdHelper, 'gen_osdmap', return_value=osd_map), \
+                mock.patch.object(OsdHelper, 'gen_osdmap_tree_nodes',
+                                  return_value=tree_nodes):
+            with self._mock_osd_list(osd_stat_ids=osd_ids,
+                                     osdmap_tree_node_ids=osd_ids,
+                                     osdmap_ids=osd_ids):
+                self._get('/api/osd', version=APIVersion(1, 1))
+                self.assertStatus(200)
+                result = self.json_body()
+                self.assertEqual(len(result), len(osd_ids))
+                for osd in result:
+                    self.assertEqual(osd['host']['id'], -3)
+                    self.assertEqual(osd['host']['name'], 'ceph-1')
 
     @mock.patch('dashboard.controllers.osd.CephService')
     def test_osd_scrub(self, ceph_service):
@@ -490,3 +529,110 @@ class OsdTest(ControllerTestCase):
         self.assertFalse(res['options'][OsdDeploymentOptions.COST_CAPACITY]['available'])
         self.assertFalse(res['options'][OsdDeploymentOptions.THROUGHPUT]['available'])
         self.assertTrue(res['options'][OsdDeploymentOptions.IOPS]['available'])
+
+    @mock.patch('dashboard.controllers.osd.time.sleep')
+    @mock.patch('dashboard.controllers.orchestrator.OrchClient.instance')
+    def test_osd_delete_with_dict_status(self, instance, mock_sleep):
+        fake_client = mock.Mock()
+        instance.return_value = fake_client
+        fake_client.get_missing_features.return_value = []
+
+        fake_client.osds.removing_status.side_effect = [
+            [{'osd_id': 7, 'started': True, 'draining': False}],
+            []
+        ]
+
+        self._task_delete('/api/osd/7?force=true&preserve_id=true')
+        self.assertStatus(204)
+
+        fake_client.osds.remove.assert_called_once_with(['7'], True, zap=False)
+        self.assertEqual(fake_client.osds.removing_status.call_count, 2)
+        mock_sleep.assert_called_once_with(60)
+
+    @mock.patch('dashboard.controllers.osd.time.sleep')
+    @mock.patch('dashboard.controllers.orchestrator.OrchClient.instance')
+    def test_osd_delete_with_zap(self, instance, _mock_sleep):
+        fake_client = mock.Mock()
+        instance.return_value = fake_client
+        fake_client.get_missing_features.return_value = []
+        fake_client.osds.removing_status.return_value = []
+
+        self._task_delete('/api/osd/7?force=true&preserve_id=true&zap=true')
+        self.assertStatus(204)
+
+        fake_client.osds.remove.assert_called_once_with(['7'], True, zap=True)
+
+    @mock.patch('dashboard.controllers.osd.time.sleep')
+    @mock.patch('dashboard.controllers.orchestrator.OrchClient.instance')
+    def test_osd_delete_zap_without_replace(self, instance, _mock_sleep):
+        fake_client = mock.Mock()
+        instance.return_value = fake_client
+        fake_client.get_missing_features.return_value = []
+        fake_client.osds.removing_status.return_value = []
+
+        self._task_delete('/api/osd/7?force=true&preserve_id=false&zap=true')
+        self.assertStatus(204)
+
+        fake_client.osds.remove.assert_called_once_with(['7'], False, zap=True)
+
+    @mock.patch('dashboard.controllers.osd.time.sleep')
+    @mock.patch('dashboard.controllers.orchestrator.OrchClient.instance')
+    def test_osd_delete_zap_defaults_to_false(self, instance, _mock_sleep):
+        fake_client = mock.Mock()
+        instance.return_value = fake_client
+        fake_client.get_missing_features.return_value = []
+        fake_client.osds.removing_status.return_value = []
+
+        self._task_delete('/api/osd/7?force=true')
+        self.assertStatus(204)
+
+        fake_client.osds.remove.assert_called_once_with(['7'], False, zap=False)
+
+    @mock.patch('dashboard.controllers.orchestrator.OrchClient.instance')
+    def test_osd_delete_invalid_zap(self, instance):
+        fake_client = mock.Mock()
+        instance.return_value = fake_client
+        fake_client.get_missing_features.return_value = []
+
+        self._task_delete('/api/osd/7?force=true&zap=maybe')
+        self.assertStatus(400)
+
+        fake_client.osds.remove.assert_not_called()
+
+    @mock.patch('dashboard.controllers.orchestrator.OrchClient.instance')
+    def test_get_removing_osds_with_dict_status(self, instance):
+        fake_client = mock.Mock()
+        instance.return_value = fake_client
+        fake_client.get_missing_features.return_value = []
+
+        fake_client.osds.removing_status.return_value = [
+            {'osd_id': 7, 'started': True},
+            {'osd_id': 8, 'started': False}
+        ]
+
+        osd = Osd()
+        removing_osds = osd.get_removing_osds()
+
+        self.assertEqual(removing_osds, [7, 8])
+
+
+class OsdFlagsTest(ControllerTestCase):
+    FLAGS = ['pglog_hardlimit', 'purged_snapdirs', 'recovery_deletes',
+             'sortbitwise']
+
+    @classmethod
+    def setup_server(cls):
+        cls.setup_controllers([OsdFlagsController])
+
+    @mock.patch('dashboard.controllers.osd.CephService')
+    def test_stretch_zones_is_not_a_flag(self, ceph_service):
+        osd_map = {'flags_set': self.FLAGS + ['stretch_zones']}
+        with mock.patch.object(mgr, 'get', return_value=osd_map):
+            self._get('/api/osd/flags')
+            self.assertStatus(200)
+            self.assertJsonBody(self.FLAGS)
+            self._put('/api/osd/flags', {'flags': self.FLAGS + ['noout']})
+            self.assertStatus(200)
+            self.assertJsonBody(sorted(self.FLAGS + ['noout']))
+        ceph_service.send_command.assert_called_once_with(
+            'mon', 'osd set', '', key='noout')

@@ -8,46 +8,67 @@ user. RGW supports canned ACLs.
 
 Authentication
 --------------
-Authenticating a request requires including an access key and a Hash-based 
-Message Authentication Code (HMAC) in the request before it is sent to the 
-RGW server. RGW uses an S3-compatible authentication approach. 
+Requests are authenticated with AWS Signatures which are derived from the
+user's credentials (S3 access key and secret key).
 
-::
+Most S3 clients and AWS SDKs will generate these signatures for you, given the
+necessary credentials. When issuing raw HTTP requests, these signatures must be
+added manually.
 
-	HTTP/1.1
-	PUT /buckets/bucket/object.mpeg
-	Host: cname.domain.com
-	Date: Mon, 2 Jan 2012 00:01:01 +0000
-	Content-Encoding: mpeg	
-	Content-Length: 9999999
+AWS Signature v4
+^^^^^^^^^^^^^^^^
 
-	Authorization: AWS {access-key}:{hash-of-header-and-secret}
+Please refer to the official documentation in `Authenticating Requests (AWS Signature Version 4)`_.
 
-In the foregoing example, replace ``{access-key}`` with the value for your access 
-key ID followed by a colon (``:``). Replace ``{hash-of-header-and-secret}`` with 
-a hash of the header string and the secret corresponding to the access key ID.
+The following values of the `x-amz-content-sha256` request header are supported:
 
-To generate the hash of the header string and secret, you must:
+* Actual payload checksum value
+* `UNSIGNED-PAYLOAD`
+* `STREAMING-UNSIGNED-PAYLOAD-TRAILER`
+* `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`
+* `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`
 
-#. Get the value of the header string.
-#. Normalize the request header string into canonical form. 
-#. Generate an HMAC using a SHA-1 hashing algorithm.
-   See `RFC 2104`_ and `HMAC`_ for details.
-#. Encode the ``hmac`` result as base-64.
+AWS Signature v2
+^^^^^^^^^^^^^^^^
 
-To normalize the header into canonical form: 
+Please refer to the official documentation in `Authenticating Requests (AWS Signature Version 2)`_.
 
-#. Get all fields beginning with ``x-amz-``.
-#. Ensure that the fields are all lowercase.
-#. Sort the fields lexicographically. 
-#. Combine multiple instances of the same field name into a 
-   single field and separate the field values with a comma.
-#. Replace white space and line breaks in field values with a single space.
-#. Remove white space before and after colons.
-#. Append a new line after each field.
-#. Merge the fields back into the header.
+.. note:: While v2 signatures have been deprecated in AWS, RGW continues to support them.
 
-Replace the ``{hash-of-header-and-secret}`` with the base-64 encoded HMAC string.
+.. _radosgw-s3-presigned-urls:
+
+Presigned URLs
+^^^^^^^^^^^^^^
+
+RGW supports presigned URLs, which carry the signature in the query string
+instead of in an ``Authorization`` header. Anyone who has a presigned URL can
+make the one request that it was signed for, until the URL expires, without
+having the credentials. Most S3 clients and AWS SDKs can generate presigned
+URLs. For example, the following AWS CLI command generates a URL that is valid
+for one hour:
+
+.. prompt:: bash $
+
+   aws s3 presign s3://<bucket>/<object> --expires-in 3600 --endpoint-url <rgw_url>
+
+RGW supports presigned URLs with both signature versions:
+
+- **Signature v4**: The query string carries ``X-Amz-Algorithm``,
+  ``X-Amz-Credential``, ``X-Amz-Date``, ``X-Amz-Expires``,
+  ``X-Amz-SignedHeaders``, and ``X-Amz-Signature``. ``X-Amz-Expires`` is the
+  number of seconds for which the URL is valid, from 1 to 604800 (seven days).
+  See `Authenticating Requests: Using Query Parameters (AWS Signature Version
+  4)`_.
+- **Signature v2**: The query string carries ``AWSAccessKeyId``, ``Expires``,
+  and ``Signature``. ``Expires`` is the time at which the URL expires, in
+  seconds since the epoch.
+
+RGW rejects a request made with a presigned URL after the URL has expired.
+
+To make RGW reject every request that uses a presigned URL, set
+:confval:`rgw_s3_auth_disable_signature_url` to ``true``:
+
+.. confval:: rgw_s3_auth_disable_signature_url
 
 Authentication against OpenStack Keystone
 -----------------------------------------
@@ -56,7 +77,7 @@ In a radosgw instance that is configured with authentication against
 OpenStack Keystone, it is possible to use Keystone as an authoritative
 source for S3 API authentication. To do so, you must set:
 
-* the ``rgw keystone`` configuration options explained in :doc:`../keystone`,
+* the ``rgw keystone`` configuration options explained in :ref:`radosgw-keystone`,
 * ``rgw s3 auth use keystone = true``.
 
 In addition, a user wishing to use the S3 API must obtain an AWS-style
@@ -80,7 +101,7 @@ access to radosgw.
 
 .. note:: Consider that most production radosgw deployments
           authenticating against OpenStack Keystone are also set up
-          for :doc:`../multitenancy`, for which special
+          for :ref:`rgw-multitenancy`, for which special
           considerations apply with respect to S3 signed URLs and
           public read ACLs.
 
@@ -141,7 +162,7 @@ Internally, S3 operations are mapped to ACL permissions thus:
 +---------------------------------------+---------------+
 | ``s3:DeleteObject``                   | ``WRITE``     |
 +---------------------------------------+---------------+
-| ``s3:s3DeleteObjectVersion``          | ``WRITE``     |
+| ``s3:DeleteObjectVersion``            | ``WRITE``     |
 +---------------------------------------+---------------+
 | ``s3:PutObject``                      | ``WRITE``     |
 +---------------------------------------+---------------+
@@ -209,7 +230,7 @@ Internally, S3 operations are mapped to ACL permissions thus:
 +---------------------------------------+---------------+
 | ``s3:PutBucketTagging``               | ``WRITE_ACP`` |
 +---------------------------------------+---------------+
-| ``s3:PutPutBucketVersioning``         | ``WRITE_ACP`` |
+| ``s3:PutBucketVersioning``            | ``WRITE_ACP`` |
 +---------------------------------------+---------------+
 | ``s3:PutBucketWebsite``               | ``WRITE_ACP`` |
 +---------------------------------------+---------------+
@@ -230,6 +251,27 @@ access the same resources when things like Swift user ACLs are in
 play. This is one of the many reasons that you should use S3 bucket
 policies rather than S3 ACLs when possible.
 
+The SNS topic actions are mapped the same way, so that the Keystone
+project-reader role (see :ref:`radosgw-keystone`) can inspect topics but
+not modify them:
 
-.. _RFC 2104: http://www.ietf.org/rfc/rfc2104.txt
-.. _HMAC: https://en.wikipedia.org/wiki/HMAC
++---------------------------------------+---------------+
+| Operation                             | Permission    |
++=======================================+===============+
+| ``sns:GetTopicAttributes``            | ``READ``      |
++---------------------------------------+---------------+
+| ``sns:ListTopics``                    | ``READ``      |
++---------------------------------------+---------------+
+| ``sns:CreateTopic``                   | ``WRITE``     |
++---------------------------------------+---------------+
+| ``sns:SetTopicAttributes``            | ``WRITE``     |
++---------------------------------------+---------------+
+| ``sns:DeleteTopic``                   | ``WRITE``     |
++---------------------------------------+---------------+
+| ``sns:Publish``                       | ``WRITE``     |
++---------------------------------------+---------------+
+
+
+.. _Authenticating Requests (AWS Signature Version 4): https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-authenticating-requests.html
+.. _Authenticating requests (AWS signature version 2): https://docs.aws.amazon.com/AmazonS3/latest/userguide/auth-request-sig-v2.html
+.. _Authenticating Requests\: Using Query Parameters (AWS Signature Version 4): https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html

@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -39,21 +40,9 @@ using std::string;
 using ceph::bufferlist;
 using ceph::Formatter;
 
-int KeyRing::from_ceph_context(CephContext *cct)
+int KeyRing::from_ceph_context(CephContext *cct, std::ostream* os)
 {
   const auto& conf = cct->_conf;
-  string filename;
-
-  int ret = ceph_resolve_file_search(conf->keyring, filename);
-  if (!ret) {
-    ret = load(cct, filename);
-    if (ret < 0)
-      lderr(cct) << "failed to load " << filename
-		 << ": " << cpp_strerror(ret) << dendl;
-  } else if (conf->key.empty() && conf->keyfile.empty()) {
-    lderr(cct) << "unable to find a keyring on " << conf->keyring
-	       << ": " << cpp_strerror(ret) << dendl;
-  }
 
   if (!conf->key.empty()) {
     EntityAuth ea;
@@ -63,7 +52,7 @@ int KeyRing::from_ceph_context(CephContext *cct)
       return 0;
     }
     catch (ceph::buffer::error& e) {
-      lderr(cct) << "failed to decode key '" << conf->key << "'" << dendl;
+      *os << "failed to decode key from 'key' config";
       return -EINVAL;
     }
   }
@@ -73,52 +62,72 @@ int KeyRing::from_ceph_context(CephContext *cct)
     string err;
     int r = bl.read_file(conf->keyfile.c_str(), &err);
     if (r < 0) {
-      lderr(cct) << err << dendl;
+      *os << "unable to read keyfile '" << conf->keyfile << "': " << err;
       return r;
+    } else {
+      string k(bl.c_str(), bl.length());
+      EntityAuth ea;
+      try {
+        ea.key.decode_base64(k);
+        add(conf->name, ea);
+        return 0;
+      }
+      catch (ceph::buffer::error& e) {
+        *os << "failed to decode key from 'keyfile' config: '" << conf->keyfile << "'";
+        return -EINVAL;
+      }
     }
-    string k(bl.c_str(), bl.length());
-    EntityAuth ea;
-    try {
-      ea.key.decode_base64(k);
-      add(conf->name, ea);
-    }
-    catch (ceph::buffer::error& e) {
-      lderr(cct) << "failed to decode key '" << k << "'" << dendl;
-      return -EINVAL;
-    }
-    return 0;
   }
 
-  return ret;
+  if (!conf->keyring.empty()) {
+    string filename;
+    int ret = ceph_resolve_file_search(conf->keyring, filename);
+    if (!ret) {
+      ret = load(cct, filename);
+      if (ret < 0) {
+        *os << "failed to load 'keyring' config file '" << filename << "': " << cpp_strerror(ret);
+      }
+      return ret;
+    } else {
+      *os << "unable to find a keyring via 'keyring' config " << conf->keyring << ": " << cpp_strerror(ret);
+      return -ENOENT;
+    }
+  }
+
+  /* Note: this can happen during startup when configs are still being set */
+  *os << "unable to find suitable key from configs 'keyring', 'keyfile', or 'key'";
+  return -ENOENT;
 }
 
-int KeyRing::set_modifier(const char *type,
-			  const char *val,
+int KeyRing::set_modifier(std::string_view type,
+			  std::string_view val,
 			  EntityName& name,
 			  map<string, bufferlist>& caps)
 {
-  if (!val)
-    return -EINVAL;
-
-  if (strcmp(type, "key") == 0) {
+  auto set_key_from_val = [&](void (KeyRing::*set)(EntityName&, CryptoKey&)) {
     CryptoKey key;
-    string l(val);
     try {
-      key.decode_base64(l);
+      key.decode_base64(string{val});
     } catch (const ceph::buffer::error& err) {
       return -EINVAL;
     }
-    set_key(name, key);
-  } else if (strncmp(type, "caps ", 5) == 0) {
-    const char *caps_entity = type + 5;
-    if (!*caps_entity)
+    (this->*set)(name, key);
+    return 0;
+  };
+
+  if (type == "key") {
+    return set_key_from_val(&KeyRing::set_key);
+  } else if (type == "pending key") {
+    return set_key_from_val(&KeyRing::set_pending_key);
+  } else if (type.starts_with("caps ")) {
+    std::string_view caps_entity = type.substr(5);
+    if (caps_entity.empty())
       return -EINVAL;
-    string l(val);
     bufferlist bl;
-    encode(l, bl);
-    caps[caps_entity] = bl;
+    encode(string{val}, bl);
+    caps[string{caps_entity}] = bl;
     set_caps(name, caps);
-  } else if (strcmp(type, "auid") == 0) {
+  } else if (type == "auid") {
     // just ignore it so we can still decode "old" keyrings that have an auid
   } else
     return -EINVAL;
@@ -186,7 +195,7 @@ void KeyRing::decode(bufferlist::const_iterator& bli)
         continue;
       string key;
       std::replace_copy(k.begin(), k.end(), back_inserter(key), '_', ' ');
-      ret = set_modifier(key.c_str(), val.c_str(), ename, caps);
+      ret = set_modifier(key, val, ename, caps);
       if (ret < 0) {
 	ostringstream oss;
 	oss << "error setting modifier for [" << name << "] type=" << key

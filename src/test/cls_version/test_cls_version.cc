@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "include/rados/librados.hpp"
 #include "include/types.h"
@@ -9,12 +9,17 @@
 
 #include "gtest/gtest.h"
 #include "test/librados/test_cxx.h"
+#include "test/librados/test_pool_types.h"
 
 #include <errno.h>
 #include <string>
 #include <vector>
 
 using namespace std;
+using ceph::test::PoolType;
+using ceph::test::pool_type_name;
+using ceph::test::create_pool_by_type;
+using ceph::test::destroy_pool_by_type;
 
 static librados::ObjectWriteOperation *new_op() {
   return new librados::ObjectWriteOperation();
@@ -24,15 +29,12 @@ static librados::ObjectReadOperation *new_rop() {
   return new librados::ObjectReadOperation();
 }
 
-TEST(cls_rgw, test_version_inc_read)
-{
-  librados::Rados rados;
-  librados::IoCtx ioctx;
-  string pool_name = get_temp_pool_name();
+class TestClsVersion : public ceph::test::ClsTestFixture {
+  // Inherits: rados, ioctx, pool_name, pool_type, SetUp(), TearDown()
+};
 
-  /* create pool */
-  ASSERT_EQ("", create_one_pool_pp(pool_name, rados));
-  ASSERT_EQ(0, rados.ioctx_create(pool_name.c_str(), ioctx));
+TEST_P(TestClsVersion, test_version_inc_read)
+{
 
   /* add chains */
   string oid = "obj";
@@ -85,15 +87,9 @@ TEST(cls_rgw, test_version_inc_read)
 }
 
 
-TEST(cls_rgw, test_version_set)
+TEST_P(TestClsVersion, test_version_set)
 {
-  librados::Rados rados;
-  librados::IoCtx ioctx;
-  string pool_name = get_temp_pool_name();
 
-  /* create pool */
-  ASSERT_EQ("", create_one_pool_pp(pool_name, rados));
-  ASSERT_EQ(0, rados.ioctx_create(pool_name.c_str(), ioctx));
 
   /* add chains */
   string oid = "obj";
@@ -128,15 +124,9 @@ TEST(cls_rgw, test_version_set)
   delete op;
 }
 
-TEST(cls_rgw, test_version_inc_cond)
+TEST_P(TestClsVersion, test_version_inc_cond)
 {
-  librados::Rados rados;
-  librados::IoCtx ioctx;
-  string pool_name = get_temp_pool_name();
 
-  /* create pool */
-  ASSERT_EQ("", create_one_pool_pp(pool_name, rados));
-  ASSERT_EQ(0, rados.ioctx_create(pool_name.c_str(), ioctx));
 
   /* add chains */
   string oid = "obj";
@@ -233,15 +223,9 @@ TEST(cls_rgw, test_version_inc_cond)
   delete op;
 }
 
-TEST(cls_rgw, test_version_inc_check)
+TEST_P(TestClsVersion, test_version_inc_check)
 {
-  librados::Rados rados;
-  librados::IoCtx ioctx;
-  string pool_name = get_temp_pool_name();
 
-  /* create pool */
-  ASSERT_EQ("", create_one_pool_pp(pool_name, rados));
-  ASSERT_EQ(0, rados.ioctx_create(pool_name.c_str(), ioctx));
 
   /* add chains */
   string oid = "obj";
@@ -320,3 +304,64 @@ TEST(cls_rgw, test_version_inc_check)
 
   delete rop;
 }
+
+// RGW writes its metadata objects with one request that removes and
+// recreates the object, then checks and sets the version (see
+// RGWSI_SysObj_Core::write()). The version check must see the version from
+// before the request, not the result of the remove.
+TEST_P(TestClsVersion, test_version_check_after_remove_in_same_op)
+{
+  string oid = "obj";
+
+  ASSERT_EQ(0, ioctx.create(oid, true));
+
+  obj_version ver;
+  ver.ver = 123;
+  ver.tag = "foo";
+  {
+    librados::ObjectWriteOperation op;
+    cls_version_set(op, ver);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+
+  obj_version new_ver;
+  new_ver.ver = 124;
+  new_ver.tag = "foo";
+  bufferlist data;
+  data.append("data");
+  {
+    librados::ObjectWriteOperation op;
+    op.remove();
+    op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+    op.create(false);
+    cls_version_check(op, ver, VER_COND_EQ);
+    cls_version_set(op, new_ver);
+    op.write_full(data);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+
+  obj_version read_ver;
+  ASSERT_EQ(0, cls_version_read(ioctx, oid, &read_ver));
+  ASSERT_EQ(new_ver.ver, read_ver.ver);
+  ASSERT_EQ(new_ver.tag, read_ver.tag);
+
+  // the check fails with the old version
+  {
+    librados::ObjectWriteOperation op;
+    op.remove();
+    op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+    op.create(false);
+    cls_version_check(op, ver, VER_COND_EQ);
+    op.write_full(data);
+    ASSERT_EQ(-ECANCELED, ioctx.operate(oid, &op));
+  }
+  ASSERT_EQ(0, cls_version_read(ioctx, oid, &read_ver));
+  ASSERT_EQ(new_ver.ver, read_ver.ver);
+}
+
+INSTANTIATE_TEST_SUITE_P(, TestClsVersion,
+  ::testing::Values(PoolType::REPLICATED, PoolType::FAST_EC),
+  [](const ::testing::TestParamInfo<PoolType>& info) {
+  return pool_type_name(info.param);
+  }
+);

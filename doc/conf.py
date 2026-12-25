@@ -1,3 +1,4 @@
+import datetime
 import fileinput
 import glob
 import logging
@@ -6,16 +7,22 @@ import shutil
 import sys
 import yaml
 import sphinx.util
+import urllib.request
 
+logger = sphinx.util.logging.getLogger(__name__)
 
 top_level = \
     os.path.dirname(
         os.path.dirname(
             os.path.abspath(__file__)))
 
-pybind_rgw_mod = __import__('rgw', globals(), locals(), [], 0)
-sys.modules['pybind_rgw_mod'] = pybind_rgw_mod
-
+# it could be that ceph was built without RGW support
+# e.g. in a local development environment
+try:
+    pybind_rgw_mod = __import__('rgw', globals(), locals(), [], 0)
+    sys.modules['pybind_rgw_mod'] = pybind_rgw_mod
+except Exception:
+    pass
 
 def parse_ceph_release():
     with open(os.path.join(top_level, 'src/ceph_release')) as f:
@@ -34,14 +41,23 @@ def latest_stable_release():
 
 
 def is_release_eol(codename):
-    with open(os.path.join(top_level, 'doc/releases/releases.yml')) as input:
-        releases = yaml.safe_load(input)['releases']
-        return 'actual_eol' in releases.get(codename, {})
-
+    # Try fetching the latest status from the main branch first
+    try:
+        url = "https://raw.githubusercontent.com/ceph/ceph/main/doc/releases/releases.yml"
+        with urllib.request.urlopen(url, timeout=5) as response:
+            releases = yaml.safe_load(response)['releases']
+            return 'actual_eol' in releases.get(codename, {})
+    except Exception as e:
+        # Not a warning, so that a network hiccup can't fail a strict build
+        logger.info(f"Failed to fetch releases.yml from main, falling back to local: {e}")
+        # Fallback to the local file if the network request fails
+        with open(os.path.join(top_level, 'doc/releases/releases.yml')) as input:
+            releases = yaml.safe_load(input)['releases']
+            return 'actual_eol' in releases.get(codename, {})
 
 # project information
 project = 'Ceph'
-copyright = ('2016, Ceph authors and contributors. '
+copyright = (f'2016-{datetime.date.today().year}, Ceph authors and contributors. '
              'Licensed under Creative Commons Attribution Share Alike 3.0 '
              '(CC-BY-SA-3.0)')
 version, codename, release = parse_ceph_release()
@@ -51,7 +67,6 @@ pygments_style = 'sphinx'
 html_theme = 'ceph'
 html_theme_options = {
     'logo_only': True,
-    'display_version': False,
     'prev_next_buttons_location': 'bottom',
     'style_external_links': False,
     'vcs_pageview_mode': 'edit',
@@ -72,13 +87,13 @@ html_show_sphinx = False
 html_static_path = ["_static"]
 html_sidebars = {
     '**': ['smarttoc.html', 'searchbox.html']
-    }
+}
 
 html_css_files = ['css/custom.css']
 
 # general configuration
 templates_path = ['_templates']
-source_suffix = '.rst'
+source_suffix = {'.rst': 'restructuredtext'}
 exclude_patterns = ['**/.#*',
                     '**/*~',
                     'start/quick-common.rst',
@@ -119,32 +134,40 @@ extensions = [
     'sphinx.ext.graphviz',
     'sphinx.ext.mathjax',
     'sphinx.ext.todo',
-    'sphinx-prompt',
     'sphinx_autodoc_typehints',
     'sphinx_substitution_extensions',
+    'substitution_prompt',
     'breathe',
+    'ceph_doc_mocks',
     'ceph_commands',
     'ceph_releases',
+    'ceph_release_notes',
     'ceph_confval',
     'sphinxcontrib.mermaid',
     'sphinxcontrib.openapi',
-    'sphinxcontrib.seqdiag',
-    ]
+]
 
 ditaa = shutil.which("ditaa")
 if ditaa is not None:
     # in case we don't have binfmt_misc enabled or jar is not registered
-    ditaa_args = ['-jar', ditaa]
-    ditaa = 'java'
+    _jar_paths = [
+        '/usr/share/ditaa/lib/ditaa.jar',  # Gentoo
+        '/usr/share/ditaa/ditaa.jar',  # deb
+        '/usr/share/java/ditaa.jar',  # rpm
+    ]
+    _jar_paths = [p for p in _jar_paths if os.path.exists(p)]
+    if _jar_paths:
+        ditaa = 'java'
+        ditaa_args = ['-jar', _jar_paths[0]]
+    else:
+        # keep ditaa from shutil.which
+        ditaa_args = []
     extensions += ['sphinxcontrib.ditaa']
 else:
     extensions += ['plantweb.directive']
     plantweb_defaults = {
         'engine': 'ditaa'
     }
-
-if build_with_rtd:
-    extensions += ['sphinx_search.extension']
 
 # sphinx.ext.todo options
 todo_include_todos = True
@@ -176,6 +199,16 @@ breathe_doxygen_config_options = {
 
 # graphviz options
 graphviz_output_format = 'svg'
+
+# linkcheck options
+# The release notes hold tens of thousands of PR and tracker links. Checking
+# them trips GitHub's rate limits and finds nothing to fix.
+linkcheck_exclude_documents = [r'releases/.*']
+# GitHub adds its heading and line anchors with JavaScript.
+linkcheck_anchors_ignore_for_url = [r'https?://github\.com/']
+# Sphinx's default user agent poses as Firefox. tracker.ceph.com, SourceForge,
+# and others answer that with 403, and wiki.samba.org with an endless 429.
+user_agent = f'Sphinx/{sphinx.__version__} (+https://docs.ceph.com)'
 
 def generate_state_diagram(input_paths, output_path):
     sys.path.append(os.path.join(top_level, 'doc', 'scripts'))
@@ -237,10 +270,6 @@ for c in pybinds:
 # openapi
 openapi_logger = sphinx.util.logging.getLogger('sphinxcontrib.openapi.openapi30')
 openapi_logger.setLevel(logging.WARNING)
-
-# seqdiag
-seqdiag_antialias = True
-seqdiag_html_image_format = 'SVG'
 
 # ceph_confval
 ceph_confval_imports = glob.glob(os.path.join(top_level,

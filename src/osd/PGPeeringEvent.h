@@ -1,8 +1,14 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <string>
+
+#include <boost/intrusive_ptr.hpp>
 #include <boost/statechart/event.hpp>
 
 #include "osd/osd_types.h"
@@ -185,6 +191,35 @@ struct RequestRecoveryPrio : boost::statechart::event< RequestRecoveryPrio > {
   }
 };
 
+struct RemotePoolMigrationRequest : boost::statechart::event<RemotePoolMigrationRequest> {
+  unsigned priority;
+  int64_t source_num_bytes;
+  int64_t source_num_objects;
+  explicit RemotePoolMigrationRequest(unsigned prio, int64_t sbytes, int64_t sobjs) :
+    boost::statechart::event< RemotePoolMigrationRequest >(),
+    priority(prio), source_num_bytes(sbytes),
+    source_num_objects(sobjs) {}
+  void print(std::ostream *out) const {
+    *out << "RemotePoolMigrationRequest: priority " << priority
+         << " source bytes " << source_num_bytes
+         << " source objects " << source_num_objects;
+  }
+};
+
+struct StartTargetPoolMigration : boost::statechart::event<StartTargetPoolMigration> {
+  int64_t source_num_bytes;
+  int64_t source_num_objects;
+  explicit StartTargetPoolMigration(int64_t sbytes, int64_t sobjs) :
+    boost::statechart::event< StartTargetPoolMigration >(),
+    source_num_bytes(sbytes),
+    source_num_objects(sobjs) {}
+  void print(std::ostream *out) const {
+    *out << "StartTargetPoolMigration:"
+         << " source bytes " << source_num_bytes
+         << " source objects " << source_num_objects;
+  }
+};
+
 #define TrivialEvent(T) struct T : boost::statechart::event< T > { \
     T() : boost::statechart::event< T >() {}			   \
     void print(std::ostream *out) const {			   \
@@ -193,6 +228,7 @@ struct RequestRecoveryPrio : boost::statechart::event< RequestRecoveryPrio > {
   };
 
 TrivialEvent(NullEvt)
+TrivialEvent(PgCreateEvt)
 TrivialEvent(RemoteBackfillReserved)
 TrivialEvent(RemoteReservationRejectedTooFull)
 TrivialEvent(RemoteReservationRevokedTooFull)
@@ -200,6 +236,11 @@ TrivialEvent(RemoteReservationRevoked)
 TrivialEvent(RemoteReservationCanceled)
 TrivialEvent(RemoteRecoveryReserved)
 TrivialEvent(RecoveryDone)
+TrivialEvent(RemotePoolMigrationReserved)
+TrivialEvent(RemotePoolMigrationRejectedTooFull)
+TrivialEvent(RemotePoolMigrationReservationCanceled)
+TrivialEvent(RemotePoolMigrationRevokedTooFull)
+TrivialEvent(RemotePoolMigrationRevoked)
 
 struct DeferRecovery : boost::statechart::event<DeferRecovery> {
   float delay;
@@ -214,6 +255,14 @@ struct DeferBackfill : boost::statechart::event<DeferBackfill> {
   explicit DeferBackfill(float delay) : delay(delay) {}
   void print(std::ostream *out) const {
     *out << "DeferBackfill: delay " << delay;
+  }
+};
+
+struct DeferPoolMigration : boost::statechart::event<DeferPoolMigration> {
+  float delay;
+  explicit DeferPoolMigration(float delay) : delay(delay) {}
+  void print(std::ostream *out) const {
+    *out << "DeferPoolMigration: delay " << delay;
   }
 };
 

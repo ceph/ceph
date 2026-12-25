@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #pragma once
 
@@ -9,50 +9,47 @@
 
 #include "acconfig.h"
 #include "include/buffer_fwd.h"
-#ifdef WITH_BLUESTORE
-#include "os/bluestore/BlueStore.h"
-#endif
+#include "kv/KeyValueDB.h"
+#include "os/ObjectStore.h"
 
 class KeyValueDB;
 
 class StoreTool
 {
-#ifdef WITH_BLUESTORE
   struct Deleter {
-    BlueStore *bluestore;
-    Deleter()
-      : bluestore(nullptr) {}
-    Deleter(BlueStore *store)
-      : bluestore(store) {}
+    ObjectStore* store = nullptr;
+    std::function<void(ObjectStore*)> cb;
+    Deleter() {}
+    Deleter(ObjectStore* _store, std::function<void(ObjectStore*)> _cb)
+      : store(_store), cb(_cb) {}
     void operator()(KeyValueDB *db) {
-      if (bluestore) {
-	bluestore->umount();
-	delete bluestore;
+      if (cb) {
+        cb(store);
       } else {
 	delete db;
       }
     }
   };
   std::unique_ptr<KeyValueDB, Deleter> db;
-#else
-  std::unique_ptr<KeyValueDB> db;
-#endif
 
   const std::string store_path;
 
 public:
   StoreTool(const std::string& type,
 	    const std::string& path,
+            bool read_only,
 	    bool need_open_db = true,
 	    bool need_stats = false);
-  int load_bluestore(const std::string& path, bool need_open_db);
-  uint32_t traverse(const std::string& prefix,
-                    const bool do_crc,
-                    const bool do_value_dump,
-                    std::ostream *out);
-  void list(const std::string& prefix,
-	    const bool do_crc,
-	    const bool do_value_dump);
+  int traverse(const std::string& prefix,
+               const bool do_crc,
+               const bool pretty_binary_key,
+               const bool do_value_dump,
+               std::ostream *out,
+               uint32_t *crc_out = nullptr);
+  int list(const std::string& prefix,
+           const bool do_crc,
+           const bool pretty_binary_key,
+           const bool do_value_dump);
   bool exists(const std::string& prefix);
   bool exists(const std::string& prefix, const std::string& key);
   ceph::bufferlist get(const std::string& prefix,
@@ -78,4 +75,7 @@ public:
 
   int print_stats() const;
   int build_size_histogram(const std::string& prefix) const;
+
+private:
+  int load_bluestore(const std::string& path, bool read_only, bool need_open_db);
 };

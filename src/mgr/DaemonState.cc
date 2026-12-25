@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -17,7 +18,12 @@
 
 #include "MgrSession.h"
 #include "include/stringify.h"
+#include "include/str_map.h"
+#include "common/Clock.h" // for ceph_clock_now()
+#include "common/debug.h"
 #include "common/Formatter.h"
+#include "common/strtol.h"
+#include "messages/MMgrReport.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mgr
@@ -32,6 +38,13 @@ using std::ostringstream;
 using std::string;
 using std::stringstream;
 using std::unique_ptr;
+
+DaemonState::DaemonState(PerfCounterTypes &types_)
+    : perf_counters(types_)
+{
+}
+
+DaemonState::~DaemonState() noexcept = default;
 
 void DeviceState::set_metadata(map<string,string>&& m)
 {
@@ -50,7 +63,11 @@ void DeviceState::set_metadata(map<string,string>&& m)
   }
   p = metadata.find("wear_level");
   if (p != metadata.end()) {
-    wear_level = atof(p->second.c_str());
+    std::string err;
+    float wear = strict_strtof(p->second, &err);
+    if (err.empty()) {
+      wear_level = wear;
+    }
   }
 }
 
@@ -103,10 +120,12 @@ string DeviceState::get_life_expectancy_str(utime_t now) const
     return "now";
   }
   utime_t min = life_expectancy.first - now;
-  utime_t max = life_expectancy.second - now;
-  if (life_expectancy.second == utime_t()) {
+  // utime_t is unsigned: don't compute max when it would underflow
+  if (life_expectancy.second == utime_t() ||
+      life_expectancy.second <= life_expectancy.first) {
     return string(">") + timespan_str(make_timespan(min));
   }
+  utime_t max = life_expectancy.second - now;
   string a = timespan_str(make_timespan(min));
   string b = timespan_str(make_timespan(max));
   if (a == b) {
@@ -208,6 +227,9 @@ const std::map<std::string,std::string>& DaemonState::_get_config_defaults()
   return config_defaults;
 }
 
+DaemonStateIndex::DaemonStateIndex() = default;
+DaemonStateIndex::~DaemonStateIndex() = default;
+
 void DaemonStateIndex::insert(DaemonStatePtr dm)
 {
   std::unique_lock l{lock};
@@ -220,7 +242,12 @@ void DaemonStateIndex::_insert(DaemonStatePtr dm)
     _erase(dm->key);
   }
 
-  by_server[dm->hostname][dm->key] = dm;
+  // Daemons register before metadata arrives, so hostname may still be
+  // empty; skip by_server to avoid a phantom "" bucket visible in
+  // get_by_server() and with_daemons_by_server().
+  if (!dm->hostname.empty()) {
+    by_server[dm->hostname][dm->key] = dm;
+  }
   all[dm->key] = dm;
 
   for (auto& i : dm->devices) {
@@ -259,10 +286,15 @@ void DaemonStateIndex::_erase(const DaemonKey& dmk)
     }
   }
 
-  auto &server_collection = by_server[dm->hostname];
-  server_collection.erase(dm->key);
-  if (server_collection.empty()) {
-    by_server.erase(dm->hostname);
+  // Mirror _insert: a daemon with an empty hostname was never indexed in
+  // by_server, so don't touch it here (operator[] would create the empty
+  // bucket we are trying to keep out of the index).
+  if (!dm->hostname.empty()) {
+    auto &server_collection = by_server[dm->hostname];
+    server_collection.erase(dm->key);
+    if (server_collection.empty()) {
+      by_server.erase(dm->hostname);
+    }
   }
 
   all.erase(to_erase);
@@ -369,66 +401,4 @@ void DaemonStateIndex::cull_services(const std::set<std::string>& types_exist)
     dout(4) << "Removing data for " << i << dendl;
     _erase(i);
   }
-}
-
-void DaemonPerfCounters::update(const MMgrReport& report)
-{
-  dout(20) << "loading " << report.declare_types.size() << " new types, "
-	   << report.undeclare_types.size() << " old types, had "
-	   << types.size() << " types, got "
-           << report.packed.length() << " bytes of data" << dendl;
-
-  // Retrieve session state
-  auto priv = report.get_connection()->get_priv();
-  auto session = static_cast<MgrSession*>(priv.get());
-
-  // Load any newly declared types
-  for (const auto &t : report.declare_types) {
-    types.insert(std::make_pair(t.path, t));
-    session->declared_types.insert(t.path);
-  }
-  // Remove any old types
-  for (const auto &t : report.undeclare_types) {
-    session->declared_types.erase(t);
-  }
-
-  const auto now = ceph_clock_now();
-
-  // Parse packed data according to declared set of types
-  auto p = report.packed.cbegin();
-  DECODE_START(1, p);
-  for (const auto &t_path : session->declared_types) {
-    const auto &t = types.at(t_path);
-    auto instances_it = instances.find(t_path);
-    // Always check the instance exists, as we don't prevent yet
-    // multiple sessions from daemons with the same name, and one
-    // session clearing stats created by another on open.
-    if (instances_it == instances.end()) {
-      instances_it = instances.insert({t_path, t.type}).first;
-    }
-    uint64_t val = 0;
-    uint64_t avgcount = 0;
-    uint64_t avgcount2 = 0;
-
-    decode(val, p);
-    if (t.type & PERFCOUNTER_LONGRUNAVG) {
-      decode(avgcount, p);
-      decode(avgcount2, p);
-      instances_it->second.push_avg(now, val, avgcount);
-    } else {
-      instances_it->second.push(now, val);
-    }
-  }
-  DECODE_FINISH(p);
-}
-
-void PerfCounterInstance::push(utime_t t, uint64_t const &v)
-{
-  buffer.push_back({t, v});
-}
-
-void PerfCounterInstance::push_avg(utime_t t, uint64_t const &s,
-                                   uint64_t const &c)
-{
-  avg_buffer.push_back({t, s, c});
 }

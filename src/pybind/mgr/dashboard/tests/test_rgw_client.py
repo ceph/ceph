@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=C0302
 # pylint: disable=too-many-public-methods
 import errno
 from unittest import TestCase
@@ -6,14 +7,19 @@ from unittest.mock import Mock, patch
 
 from .. import mgr
 from ..exceptions import DashboardException
-from ..services.rgw_client import NoCredentialsException, \
-    NoRgwDaemonsException, RgwClient, _parse_frontend_config
+from ..services.rgw_client import NoRgwDaemonsException, RgwClient, \
+    RgwMultisite, _determine_rgw_addr, _parse_frontend_config, \
+    append_rgw_realm_zone
+from ..services.service import NoCredentialsException
 from ..settings import Settings
 from ..tests import CLICommandTestMixin, RgwStub
 
 
 @patch('dashboard.services.rgw_client.RgwClient._get_user_id', Mock(
     return_value='dummy_admin'))
+@patch('dashboard.services.ceph_service.CephService.send_command', Mock(
+    return_value=''))
+@patch('dashboard.services.rgw_client._is_reachable', Mock(return_value=True))
 class RgwClientTest(TestCase, CLICommandTestMixin):
     _dashboard_user_realm1_access_key = 'VUOFXZFK24H81ISTVBTR'
     _dashboard_user_realm1_secret_key = '0PGsCvXPGWS3AGgibUZEcd9efLrbbshlUkY3jruR'
@@ -51,6 +57,7 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
 
     def setUp(self):
         RgwStub.get_daemons()
+        RgwClient.drop_instance()
         self.mock_kv_store()
         self.CONFIG_KEY_DICT.update({
             'RGW_API_ACCESS_KEY': 'klausmustermann',
@@ -211,6 +218,26 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
         }
         self.assertEqual(expected_result, instance.get_placement_targets())
 
+    @patch.object(mgr, 'send_rgwadmin_command', return_value=(0, '', ''))
+    def test_get_multisite_sync_status(self, send):
+        multisite = RgwMultisite()
+
+        multisite.get_multisite_sync_status()
+        send.assert_called_with(['sync', 'status'], False)
+
+        send.reset_mock()
+        with self.assertRaises(DashboardException) as cm:
+            multisite.get_multisite_sync_status('')
+        self.assertEqual(400, cm.exception.status)
+        send.assert_not_called()
+
+        multisite.get_multisite_sync_status('daemon1')
+        send.assert_called_with(['sync', 'status', '--rgw-realm', 'realm1'], False)
+
+        with self.assertRaises(DashboardException) as cm:
+            multisite.get_multisite_sync_status('nosuchdaemon')
+        self.assertEqual(404, cm.exception.status)
+
     @patch.object(RgwClient, '_get_realms_info')
     def test_get_realms(self, realms_info):
         realms_info.side_effect = [
@@ -231,13 +258,13 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
     def test_set_bucket_locking_error(self):
         instance = RgwClient.admin_instance()
         test_params = [
-            ('COMPLIANCE', 'null', None, 'must be a positive integer'),
-            ('COMPLIANCE', None, 'null', 'must be a positive integer'),
-            ('COMPLIANCE', -1, None, 'must be a positive integer'),
-            ('COMPLIANCE', None, -1, 'must be a positive integer'),
+            ('COMPLIANCE', 'null', None, 'must be a non-negative integer'),
+            ('COMPLIANCE', None, 'null', 'must be a non-negative integer'),
+            ('COMPLIANCE', -1, None, 'must be a non-negative integer'),
+            ('COMPLIANCE', None, -1, 'must be a non-negative integer'),
             ('COMPLIANCE', 1, 1, 'You can\'t specify both at the same time'),
             ('COMPLIANCE', None, None, 'You must specify at least one'),
-            ('COMPLIANCE', 0, 0, 'You must specify at least one'),
+            ('COMPLIANCE', '', '', 'You must specify at least one'),
             (None, 1, 0, 'must be either COMPLIANCE or GOVERNANCE'),
             ('', 1, 0, 'must be either COMPLIANCE or GOVERNANCE'),
             ('FAKE_MODE', 1, 0, 'must be either COMPLIANCE or GOVERNANCE')
@@ -270,6 +297,124 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
                 retention_period_days=days,
                 retention_period_years=years
             ))
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_set_bucket_locking_rule(self, do_request):
+        instance = RgwClient.admin_instance()
+        test_params = [
+            ('COMPLIANCE', 0, None, False),
+            ('COMPLIANCE', '0', None, False),
+            ('COMPLIANCE', 0, 0, False),
+            (None, '0', None, False),
+            ('COMPLIANCE', '1', None, True),
+            ('COMPLIANCE', '0', '1', True),
+        ]
+        for mode, days, years, has_rule in test_params:
+            with self.subTest(mode=mode, days=days, years=years):
+                do_request.reset_mock()
+                instance.set_bucket_locking('test', mode, days, years)
+                do_request.assert_called_once()
+                self.assertIn('<ObjectLockEnabled>Enabled</ObjectLockEnabled>',
+                              str(do_request.call_args))
+                self.assertEqual('<Rule>' in str(do_request.call_args), has_rule)
+
+    def test_set_rgw_hostname(self):
+        result = self.exec_cmd(
+            'set-rgw-hostname',
+            daemon_name='test_daemon',
+            hostname='example.hostname.com'
+        )
+        self.assertEqual(
+            result,
+            'RGW hostname for daemon test_daemon configured'
+        )
+        self.assertEqual(
+            Settings.RGW_HOSTNAME_PER_DAEMON,
+            {'test_daemon': 'example.hostname.com'}
+        )
+
+    @patch("dashboard.services.rgw_client.RgwDaemon")
+    def test_hostname_when_rgw_hostname_config_is_set(self, mock_daemons):
+        mock_instance = Mock()
+        mock_daemons.return_value = mock_instance
+
+        self.test_set_rgw_hostname()
+
+        daemon_info = {
+            'metadata': {
+                'id': 'test_daemon',
+                'hostname': 'my-hostname.com',
+                'frontend_config#0': 'beast port=8000'
+            },
+            'addr': '192.0.2.1'
+        }
+
+        result = _determine_rgw_addr(daemon_info)
+        self.assertEqual(result.host, "example.hostname.com")
+
+    @patch("dashboard.services.rgw_client.RgwDaemon")
+    def test_hostname_when_rgw_hostname_config_is_not_set(self, mock_daemons):
+        mock_instance = Mock()
+        mock_daemons.return_value = mock_instance
+
+        daemon_info = {
+            'metadata': {
+                'id': 'test_daemon',
+                'hostname': 'my.hostname.com',
+                'frontend_config#0': 'beast port=8000'
+            },
+            'addr': '192.168.178.3:49774/1534999298'
+        }
+
+        result = _determine_rgw_addr(daemon_info)
+        self.assertEqual(result.host, "192.168.178.3")
+
+    def test_unreachable_daemon_is_skipped(self):
+        with patch('dashboard.services.rgw_client._is_reachable',
+                   side_effect=lambda daemon: daemon.name != 'daemon1'):
+            instance = RgwClient.admin_instance()
+        self.assertEqual(instance.daemon.name, 'daemon2')
+
+    def test_no_reachable_daemon_raises(self):
+        with patch('dashboard.services.rgw_client._is_reachable', return_value=False), \
+                self.assertRaises(DashboardException) as cm:
+            RgwClient.admin_instance()
+        self.assertEqual(cm.exception.status, 503)
+
+    def test_vanished_daemon_is_not_reused(self):
+        RgwClient.admin_instance()
+        del mgr.get('service_map')['services']['rgw']['daemons']['5297']
+        instance = RgwClient.admin_instance()
+        self.assertEqual(instance.daemon.name, 'daemon2')
+
+    @patch.object(RgwMultisite, 'get_all_zonegroups_info',
+                  Mock(return_value={'default_zonegroup': 'zonegroup2-id'}))
+    def test_default_zonegroup_preferred_over_other_zonegroups(self):
+        daemons = mgr.get('service_map')['services']['rgw']['daemons']
+        daemons['5499'] = {'addr': '192.168.178.4:49774/1534999298',
+                           'metadata': dict(daemons['5398']['metadata'], id='daemon3')}
+        with patch('dashboard.services.rgw_client._is_reachable',
+                   side_effect=lambda daemon: daemon.name != 'daemon2'):
+            instance = RgwClient.admin_instance()
+        self.assertEqual(instance.daemon.name, 'daemon3')
+
+    def test_explicitly_selected_unreachable_daemon_raises(self):
+        with patch('dashboard.services.rgw_client._is_reachable', return_value=False), \
+                self.assertRaises(DashboardException) as cm:
+            RgwClient.admin_instance(daemon_name='daemon2')
+        self.assertEqual(cm.exception.status, 503)
+
+    def test_explicitly_selected_daemon_does_not_become_default(self):
+        RgwClient.admin_instance(daemon_name='daemon2')
+        instance = RgwClient.admin_instance()
+        self.assertEqual(instance.daemon.name, 'daemon1')
+
+    def test_cached_daemon_is_not_probed(self):
+        RgwClient.admin_instance()
+        with patch('dashboard.services.rgw_client._is_reachable') as is_reachable:
+            instance = RgwClient.admin_instance()
+        is_reachable.assert_not_called()
+        self.assertEqual(instance.daemon.name, 'daemon1')
 
 
 class RgwClientHelperTest(TestCase):
@@ -353,3 +498,809 @@ class RgwClientHelperTest(TestCase):
             _parse_frontend_config('mongoose port=8080')
         self.assertEqual(str(ctx.exception),
                          'Failed to determine RGW port from "mongoose port=8080"')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_list_roles_includes_realm_zone(self, mock_cmd):
+        mock_cmd.return_value = (0, {'Roles': []}, '')
+        client = RgwClient.admin_instance()
+        client.list_roles(account_id='RGW123')
+
+        cmd = mock_cmd.call_args[0][0]
+        self.assertEqual(cmd[:2], ['role', 'list'])
+        self.assertIn('--account-id', cmd)
+        self.assertIn('RGW123', cmd)
+        self.assertIn('--rgw-realm', cmd)
+        self.assertIn(client.daemon.realm_name, cmd)
+        self.assertIn('--rgw-zone', cmd)
+        self.assertIn(client.daemon.zone_name, cmd)
+
+
+class TestDictToXML(TestCase):
+    def test_empty_dict(self):
+        result = RgwClient.dict_to_xml({})
+        self.assertEqual(result, '')
+
+    def test_empty_string(self):
+        result = RgwClient.dict_to_xml("")
+        self.assertEqual(result, '')
+
+    def test_invalid_json_string(self):
+        with self.assertRaises(DashboardException):
+            RgwClient.dict_to_xml("invalid json")
+
+    def test_simple_dict(self):
+        data = {"name": "Foo", "age": 30}
+        expected_xml = "<name>Foo</name>\n<age>30</age>\n"
+        result = RgwClient.dict_to_xml(data)
+        self.assertEqual(result, expected_xml)
+
+    def test_nested_dict(self):
+        data = {"person": {"name": "Foo", "age": 30}}
+        expected_xml = "<person>\n<name>Foo</name>\n<age>30</age>\n</person>\n"
+        result = RgwClient.dict_to_xml(data)
+        self.assertEqual(result, expected_xml)
+
+    def test_list_in_dict(self):
+        data = {"names": ["Foo", "Boo"]}
+        expected_xml = "<names>\nFoo</names>\n<names>\nBoo</names>\n"
+        result = RgwClient.dict_to_xml(data)
+        self.assertEqual(result, expected_xml)
+
+    def test_rules_list_in_dict(self):
+        data = {"Rules": [{"id": 1}, {"id": 2}]}
+        expected_xml = "<Rule>\n<id>1</id>\n</Rule>\n<Rule>\n<id>2</id>\n</Rule>\n"
+        result = RgwClient.dict_to_xml(data)
+        self.assertEqual(result, expected_xml)
+
+    def test_json_string(self):
+        data = '{"name": "Foo", "age": 30}'
+        expected_xml = "<name>Foo</name>\n<age>30</age>\n"
+        result = RgwClient.dict_to_xml(data)
+        self.assertEqual(result, expected_xml)
+
+
+class TestAppendRgwRealmZone(TestCase):
+    def test_append_rgw_realm_zone(self):
+        daemon = Mock()
+        daemon.realm_name = 'test_realm'
+        daemon.zone_name = 'test_zone'
+        cmd = ['role', 'list']
+        append_rgw_realm_zone(cmd, daemon)
+        self.assertEqual(
+            cmd,
+            ['role', 'list', '--rgw-realm', 'test_realm', '--rgw-zone', 'test_zone'])
+
+        cmd = ['role', 'list']
+        append_rgw_realm_zone(cmd, None)
+        self.assertEqual(cmd, ['role', 'list'])
+
+        daemon.realm_name = ''
+        daemon.zone_name = ''
+        cmd = ['role', 'list']
+        append_rgw_realm_zone(cmd, daemon)
+        self.assertEqual(cmd, ['role', 'list'])
+
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_append_rgw_realm_zone_by_daemon_name(self, mock_get_daemons):
+        daemon = Mock()
+        daemon.realm_name = 'test_realm'
+        daemon.zone_name = 'test_zone'
+        mock_get_daemons.return_value = {'dummy-daemon': daemon}
+
+        cmd = ['account', 'list']
+        append_rgw_realm_zone(cmd, daemon_name='dummy-daemon')
+        self.assertEqual(
+            cmd,
+            ['account', 'list', '--rgw-realm', 'test_realm', '--rgw-zone', 'test_zone'])
+        mock_get_daemons.assert_called_once_with()
+
+
+class RgwMultisiteTest(TestCase):
+    """Test cases for RgwMultisite class with daemon_name parameter support."""
+
+    def setUp(self):
+        RgwStub.get_daemons()
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_get_sync_policy_with_daemon_name(self, mock_get_daemons, mock_send_command):
+        """Test get_sync_policy with daemon_name parameter."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        mock_send_command.return_value = (0, {'groups': []}, '')
+
+        multisite = RgwMultisite()
+        result = multisite.get_sync_policy(bucket_name='test_bucket', daemon_name='test_daemon')
+
+        self.assertEqual(result, {'groups': []})
+        # Verify the command includes realm and zonegroup
+        call_args = mock_send_command.call_args[0][0]
+        self.assertIn('--rgw-realm', call_args)
+        self.assertIn('test_realm', call_args)
+        self.assertIn('--rgw-zonegroup', call_args)
+        self.assertIn('test_zonegroup', call_args)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_get_sync_policy_group_with_daemon_name(self, mock_get_daemons, mock_send_command):
+        """Test get_sync_policy_group with daemon_name parameter."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        mock_send_command.return_value = (0, {'id': 'test_group'}, '')
+
+        multisite = RgwMultisite()
+        result = multisite.get_sync_policy_group('test_group', daemon_name='test_daemon')
+
+        self.assertEqual(result, {'id': 'test_group'})
+        call_args = mock_send_command.call_args[0][0]
+        self.assertIn('--rgw-realm', call_args)
+        self.assertIn('test_realm', call_args)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_create_sync_policy_group_with_daemon_name(self, mock_get_daemons, mock_send_command):
+        """Test create_sync_policy_group with daemon_name parameter."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        mock_send_command.return_value = (0, '', '')
+
+        multisite = RgwMultisite()
+        multisite.create_sync_policy_group('test_group', 'enabled', daemon_name='test_daemon')
+
+        call_args = mock_send_command.call_args[0][0]
+        self.assertIn('sync', call_args)
+        self.assertIn('group', call_args)
+        self.assertIn('create', call_args)
+        self.assertIn('--rgw-realm', call_args)
+        self.assertIn('test_realm', call_args)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_update_sync_policy_group_with_daemon_name(self, mock_get_daemons, mock_send_command):
+        """Test update_sync_policy_group with daemon_name parameter."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        mock_send_command.return_value = (0, '', '')
+
+        multisite = RgwMultisite()
+        multisite.update_sync_policy_group('test_group', 'enabled', daemon_name='test_daemon')
+
+        call_args = mock_send_command.call_args[0][0]
+        self.assertIn('sync', call_args)
+        self.assertIn('group', call_args)
+        self.assertIn('modify', call_args)
+        self.assertIn('--rgw-realm', call_args)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_remove_sync_policy_group_with_daemon_name(self, mock_get_daemons, mock_send_command):
+        """Test remove_sync_policy_group with daemon_name parameter."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        mock_send_command.return_value = (0, '', '')
+
+        multisite = RgwMultisite()
+        multisite.remove_sync_policy_group('test_group', daemon_name='test_daemon')
+
+        call_args = mock_send_command.call_args[0][0]
+        self.assertIn('sync', call_args)
+        self.assertIn('group', call_args)
+        self.assertIn('remove', call_args)
+        self.assertIn('--rgw-realm', call_args)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_create_sync_flow_with_daemon_name(self, mock_get_daemons, mock_send_command):
+        """Test create_sync_flow with daemon_name parameter."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        mock_send_command.return_value = (0, '', '')
+
+        multisite = RgwMultisite()
+        # For symmetrical flow, need to provide zones with added zones
+        multisite.create_sync_flow(
+            'test_group', 'test_flow', 'symmetrical',
+            zones={'added': ['zone1', 'zone2'], 'removed': []},
+            daemon_name='test_daemon'
+        )
+
+        call_args = mock_send_command.call_args[0][0]
+        self.assertIn('sync', call_args)
+        self.assertIn('group', call_args)
+        self.assertIn('flow', call_args)
+        self.assertIn('create', call_args)
+        self.assertIn('--rgw-realm', call_args)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_remove_sync_flow_with_daemon_name(self, mock_get_daemons, mock_send_command):
+        """Test remove_sync_flow with daemon_name parameter."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        mock_send_command.return_value = (0, '', '')
+
+        multisite = RgwMultisite()
+        multisite.remove_sync_flow(
+            'test_group', 'test_flow', 'symmetrical',
+            daemon_name='test_daemon'
+        )
+
+        call_args = mock_send_command.call_args[0][0]
+        self.assertIn('sync', call_args)
+        self.assertIn('group', call_args)
+        self.assertIn('flow', call_args)
+        self.assertIn('remove', call_args)
+        self.assertIn('--rgw-realm', call_args)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_create_sync_pipe_with_daemon_name(self, mock_get_daemons, mock_send_command):
+        """Test create_sync_pipe with daemon_name parameter."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        mock_send_command.return_value = (0, '', '')
+
+        multisite = RgwMultisite()
+        multisite.create_sync_pipe(
+            'test_group', 'test_pipe',
+            {'added': ['zone1'], 'removed': []},
+            {'added': ['zone2'], 'removed': []},
+            'source_bucket',
+            daemon_name='test_daemon'
+        )
+
+        call_args = mock_send_command.call_args[0][0]
+        self.assertIn('sync', call_args)
+        self.assertIn('group', call_args)
+        self.assertIn('pipe', call_args)
+        self.assertIn('create', call_args)
+        self.assertIn('--rgw-realm', call_args)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_remove_sync_pipe_with_daemon_name(self, mock_get_daemons, mock_send_command):
+        """Test remove_sync_pipe with daemon_name parameter."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        mock_send_command.return_value = (0, '', '')
+
+        multisite = RgwMultisite()
+        multisite.remove_sync_pipe(
+            'test_group', 'test_pipe',
+            source_zones=['zone1'],
+            destination_zones=['zone2'],
+            daemon_name='test_daemon'
+        )
+
+        call_args = mock_send_command.call_args[0][0]
+        self.assertIn('sync', call_args)
+        self.assertIn('group', call_args)
+        self.assertIn('pipe', call_args)
+        self.assertIn('remove', call_args)
+        self.assertIn('--rgw-realm', call_args)
+
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_get_zonegroup_from_daemon(self, mock_get_daemons):
+        """Test get_zonegroup_from_daemon method."""
+        mock_daemon = Mock()
+        mock_daemon.zonegroup_name = 'test_zonegroup'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        multisite = RgwMultisite()
+        result = multisite.get_zonegroup_from_daemon('test_daemon')
+
+        self.assertEqual(result, 'test_zonegroup')
+
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_get_zonegroup_from_daemon_not_found(self, mock_get_daemons):
+        """Test get_zonegroup_from_daemon with non-existent daemon."""
+        mock_get_daemons.return_value = {}
+
+        multisite = RgwMultisite()
+        result = multisite.get_zonegroup_from_daemon('non_existent_daemon')
+
+        self.assertIsNone(result)
+
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_get_realm_from_daemon(self, mock_get_daemons):
+        """Test get_realm_from_daemon method."""
+        mock_daemon = Mock()
+        mock_daemon.realm_name = 'test_realm'
+        mock_get_daemons.return_value = {'test_daemon': mock_daemon}
+
+        multisite = RgwMultisite()
+        result = multisite.get_realm_from_daemon('test_daemon')
+
+        self.assertEqual(result, 'test_realm')
+
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_get_realm_from_daemon_not_found(self, mock_get_daemons):
+        """Test get_realm_from_daemon with non-existent daemon."""
+        mock_get_daemons.return_value = {}
+
+        multisite = RgwMultisite()
+        result = multisite.get_realm_from_daemon('non_existent_daemon')
+
+        self.assertIsNone(result)
+
+
+class RgwMultisiteRealmPropagationTest(TestCase):
+    """The realm must be forwarded to radosgw-admin for non-default entities."""
+
+    @staticmethod
+    def _cmds(mock_send):
+        return [c[0][0] for c in mock_send.call_args_list]
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_zone_passes_realm(self, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().delete_zone('z1', 'false', [], 'zg1', 'realm1')
+        cmds = self._cmds(mock_send)
+        rm_cmd = next(c for c in cmds if c[:2] == ['zonegroup', 'remove'])
+        del_cmd = next(c for c in cmds if c[:2] == ['zone', 'delete'])
+        for cmd in (rm_cmd, del_cmd):
+            self.assertEqual(cmd[cmd.index('--rgw-realm') + 1], 'realm1')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_zone_without_realm_unchanged(self, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().delete_zone('z1', 'false', [], 'zg1')
+        for cmd in self._cmds(mock_send):
+            self.assertNotIn('--rgw-realm', cmd)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_zonegroup_with_pools_passes_realm_to_zone_delete(self, mock_send):
+        mock_send.return_value = (0, {'zones': [{'name': 'z1'}]}, '')
+        RgwMultisite().delete_zonegroup('zg1', 'true', [], 'realm1')
+        cmds = self._cmds(mock_send)
+        zone_delete = next(c for c in cmds if c[:2] == ['zone', 'delete'])
+        self.assertEqual(zone_delete[zone_delete.index('--rgw-realm') + 1], 'realm1')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_add_or_remove_zone_passes_realm(self, mock_send):
+        mock_send.return_value = (0, '', '')
+        multisite = RgwMultisite()
+        multisite.add_or_remove_zone('zg1', 'z1', 'add', 'realm1')
+        multisite.add_or_remove_zone('zg1', 'z1', 'remove', 'realm1')
+        cmds = self._cmds(mock_send)
+        for sub in ('add', 'remove'):
+            cmd = next(c for c in cmds if c[:2] == ['zonegroup', sub])
+            self.assertEqual(cmd[cmd.index('--rgw-realm') + 1], 'realm1')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_get_placement_targets_by_zonegroup_passes_realm(self, mock_send):
+        mock_send.return_value = (0, [], '')
+        RgwMultisite().get_placement_targets_by_zonegroup('zg1', 'realm1')
+        cmd = self._cmds(mock_send)[0]
+        self.assertEqual(cmd[cmd.index('--rgw-realm') + 1], 'realm1')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_get_placement_by_placement_id_targets_given_zonegroup(self, mock_send):
+        mock_send.return_value = (0, {}, '')
+        multisite = RgwMultisite()
+        multisite.get_placement_by_placement_id('p1', 'zg2')
+        cmd = self._cmds(mock_send)[0]
+        self.assertEqual(cmd[cmd.index('--rgw-zonegroup') + 1], 'zg2')
+        mock_send.reset_mock()
+        multisite.get_placement_by_placement_id('p1')
+        self.assertNotIn('--rgw-zonegroup', self._cmds(mock_send)[0])
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_placement_targets_targets_given_zonegroup(self, mock_send):
+        mock_send.return_value = (0, {'realms': []}, '')
+        with patch.object(RgwMultisite, 'ensure_realm_and_sync_period'):
+            RgwMultisite().delete_placement_targets('p1', 'sc', '', 'realm1', 'zg2')
+        cmd = next(c for c in self._cmds(mock_send) if c[:3] == ['zonegroup', 'placement', 'rm'])
+        self.assertEqual(cmd[cmd.index('--rgw-zonegroup') + 1], 'zg2')
+        self.assertEqual(cmd[cmd.index('--rgw-realm') + 1], 'realm1')
+
+    @patch.object(RgwMultisite, 'update_period')
+    @patch.object(RgwMultisite, 'list_realms', return_value={'realms': ['realm1']})
+    @patch.object(RgwMultisite, 'get_realm_from_zonegroup', return_value='realm1')
+    def test_ensure_realm_and_sync_period_resolves_realm_from_zonegroup(
+            self, _mock_resolve, _mock_list, mock_update):
+        RgwMultisite().ensure_realm_and_sync_period(zonegroup_name='zg1')
+        mock_update.assert_called_once_with(realm_name='realm1')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'get_placement_targets_by_zonegroup', return_value=[])
+    @patch.object(RgwMultisite, 'modify_zonegroup')
+    @patch.object(RgwMultisite, 'get_realm_from_zonegroup', return_value='realm1')
+    def test_edit_zonegroup_resolves_realm_when_omitted(
+            self, mock_resolve, mock_modify, _mock_pts, mock_send):
+        mock_send.return_value = (0, '', '')
+        with patch.object(RgwMultisite, 'update_period') as mock_update:
+            RgwMultisite().edit_zonegroup(None, 'zg1', 'zg1_renamed')
+            mock_resolve.assert_called_once_with('zg1')
+            mock_update.assert_called_with(realm_name='realm1')
+            mock_modify.assert_called_once_with('realm1', 'zg1_renamed', '', '', '')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['z1']})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'default_info': 'other-id'})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'id': 'zg-id', 'master_zone': 'z-id', 'zones': [{'id': 'z-id', 'name': 'z1'}]})
+    @patch.object(RgwMultisite, 'get_placement_targets_by_zonegroup', return_value=[])
+    @patch.object(RgwMultisite, 'modify_zonegroup')
+    def test_edit_zonegroup_default_sets_master_zone_default(
+            self, _mock_modify, _mock_pts, _mock_zg, _mock_zgs, _mock_zones, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().edit_zonegroup('realm1', 'zg1', 'zg1', default='true')
+        self.assertEqual(mock_send.call_args[0][0], ['zone', 'default', '--zone-id', 'z-id'])
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['z1']})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'default_info': 'zg-id'})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'id': 'zg-id', 'master_zone': 'z-id', 'zones': [{'id': 'z-id', 'name': 'z1'}]})
+    @patch.object(RgwMultisite, 'get_placement_targets_by_zonegroup', return_value=[])
+    @patch.object(RgwMultisite, 'modify_zonegroup')
+    def test_edit_zonegroup_already_default_leaves_default_zone(
+            self, _mock_modify, _mock_pts, _mock_zg, _mock_zgs, _mock_zones, mock_send):
+        RgwMultisite().edit_zonegroup('realm1', 'zg1', 'zg1', default='true')
+        mock_send.assert_not_called()
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['z1']})
+    @patch.object(RgwMultisite, 'list_zonegroups')
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'id': 'zg-id', 'master_zone': 'z-id', 'zones': [{'id': 'z-id', 'name': 'z1'}]})
+    @patch.object(RgwMultisite, 'get_placement_targets_by_zonegroup', return_value=[])
+    @patch.object(RgwMultisite, 'modify_zonegroup')
+    def test_edit_zonegroup_scoped_realm_default_leaves_default_zone(
+            self, _mock_modify, _mock_pts, _mock_zg, mock_zgs, _mock_zones, mock_send):
+        mock_zgs.return_value = {'default_info': 'zg-id'}
+        RgwMultisite().edit_zonegroup('realm2', 'zg1', 'zg1', default='true')
+        mock_zgs.assert_called_with(realm_name='realm2')
+        mock_send.assert_not_called()
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['z1']})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'default_info': 'other-id'})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'id': 'zg-id', 'master_zone': 'remote-id', 'zones': [{'id': 'remote-id', 'name': 'z2'}]})
+    @patch.object(RgwMultisite, 'get_placement_targets_by_zonegroup', return_value=[])
+    @patch.object(RgwMultisite, 'modify_zonegroup')
+    def test_edit_zonegroup_default_rejected_without_local_zone(
+            self, mock_modify, _mock_pts, _mock_zg, _mock_zgs, _mock_zones, mock_send):
+        with self.assertRaises(DashboardException) as ctx:
+            RgwMultisite().edit_zonegroup('realm1', 'zg1', 'zg1', default='true')
+        self.assertEqual(ctx.exception.status, 400)
+        # nothing may be changed, otherwise the cluster is left half-applied
+        mock_modify.assert_not_called()
+        mock_send.assert_not_called()
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['z2']})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'default_info': 'other-id'})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'id': 'zg-id', 'master_zone': 'remote-id',
+        'zones': [{'id': 'remote-id', 'name': 'z1'}, {'id': 'local-id', 'name': 'z2'}]})
+    @patch.object(RgwMultisite, 'get_placement_targets_by_zonegroup', return_value=[])
+    @patch.object(RgwMultisite, 'modify_zonegroup')
+    def test_edit_zonegroup_default_uses_local_zone_when_master_not_local(
+            self, _mock_modify, _mock_pts, _mock_zg, _mock_zgs, _mock_zones, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().edit_zonegroup('realm1', 'zg1', 'zg1', default='true')
+        self.assertEqual(mock_send.call_args[0][0], ['zone', 'default', '--zone-id', 'local-id'])
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['z1', 'z2']})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'default_info': 'other-id'})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'id': 'zg-id', 'master_zone': 'remote-id',
+        'zones': [{'id': 'id-z1', 'name': 'z1'}, {'id': 'id-z2', 'name': 'z2'}]})
+    @patch.object(RgwMultisite, 'get_placement_targets_by_zonegroup', return_value=[])
+    @patch.object(RgwMultisite, 'modify_zonegroup')
+    def test_edit_zonegroup_avoids_selecting_removed_zone(
+            self, _mock_modify, _mock_pts, _mock_zg, _mock_zgs, _mock_zones, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().edit_zonegroup('realm1', 'zg1', 'zg1', default='true', remove_zones=['z1'])
+        self.assertEqual(
+            mock_send.call_args_list[0][0][0], ['zone', 'default', '--zone-id', 'id-z2'])
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['z1']})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'default_info': 'other-id'})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'id': 'zg-id', 'master_zone': 'remote-id',
+        'zones': [{'id': 'id-z1', 'name': 'z1'}]})
+    @patch.object(RgwMultisite, 'get_placement_targets_by_zonegroup', return_value=[])
+    @patch.object(RgwMultisite, 'modify_zonegroup')
+    def test_edit_zonegroup_all_local_zones_removed_raises(
+            self, mock_modify, _mock_pts, _mock_zg, _mock_zgs, _mock_zones, mock_send):
+        with self.assertRaises(DashboardException) as ctx:
+            RgwMultisite().edit_zonegroup(
+                'realm1', 'zg1', 'zg1', default='true', remove_zones=['z1'])
+        self.assertEqual(ctx.exception.status, 400)
+        mock_modify.assert_not_called()
+        mock_send.assert_not_called()
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'list_zones',
+                  return_value={'zones': ['z1'], 'default_info': 'prev-id'})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'default_info': 'other-id'})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'id': 'zg-id', 'master_zone': 'z-id', 'zones': [{'id': 'z-id', 'name': 'z1'}]})
+    @patch.object(RgwMultisite, 'modify_zonegroup',
+                  side_effect=DashboardException(msg='boom', component='rgw'))
+    def test_edit_zonegroup_default_failure_restores_previous_default_zone(
+            self, _mock_modify, _mock_zg, _mock_zgs, _mock_zones, mock_send):
+        mock_send.return_value = (0, '', '')
+        with self.assertRaises(DashboardException):
+            RgwMultisite().edit_zonegroup('realm1', 'zg1', 'zg1', default='true')
+        cmds = self._cmds(mock_send)
+        self.assertEqual(cmds[0], ['zone', 'default', '--zone-id', 'z-id'])
+        self.assertEqual(cmds[-1], ['zone', 'default', '--zone-id', 'prev-id'])
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'update_period')
+    def test_add_placement_targets_storage_class_zone_passes_realm(self, _mock_period, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().add_placement_targets_storage_class_zone(
+            'z1', 'pt', 'dp', 'ip', 'dep', 'sc', 'dpc', '', 'realm1', 'zg1')
+        cmd = self._cmds(mock_send)[0]
+        self.assertEqual(cmd[cmd.index('--rgw-realm') + 1], 'realm1')
+        self.assertEqual(cmd[cmd.index('--rgw-zonegroup') + 1], 'zg1')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'get_placement_targets_by_zonegroup', return_value=[])
+    @patch.object(RgwMultisite, 'modify_zonegroup')
+    def test_edit_zonegroup_not_default_leaves_default_zone(
+            self, _mock_modify, _mock_pts, mock_send):
+        RgwMultisite().edit_zonegroup('realm1', 'zg1', 'zg1', default='false')
+        mock_send.assert_not_called()
+
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={'realm_id': 'r-id'})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'zonegroups': ['zg1']})
+    @patch.object(RgwMultisite, 'get_realm', return_value={'id': 'r-id', 'name': 'realm1'})
+    @patch.object(RgwMultisite, 'list_realms', return_value={'realms': ['realm1']})
+    def test_get_realm_from_zonegroup(self, _realms, _realm, mock_zgs, mock_zg):
+        self.assertEqual(RgwMultisite().get_realm_from_zonegroup('zg1'), 'realm1')
+        mock_zgs.assert_called_once_with(realm_name='realm1')
+        mock_zg.assert_called_once_with('zg1', 'realm1')
+
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={'realm_id': 'r2-id'})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'zonegroups': ['zg1']})
+    @patch.object(RgwMultisite, 'get_realm', side_effect=[
+        {'id': 'r1-id', 'name': 'realm1'}, {'id': 'r2-id', 'name': 'realm2'}])
+    @patch.object(RgwMultisite, 'list_realms', return_value={'realms': ['realm1', 'realm2']})
+    def test_get_realm_from_zonegroup_ignores_zonegroup_of_other_realm(
+            self, _realms, _realm, _zgs, _mock_zg):
+        # the zonegroup returned for realm1 is owned by realm2, so only realm2 matches
+        self.assertEqual(RgwMultisite().get_realm_from_zonegroup('zg1'), 'realm2')
+
+    @patch.object(RgwMultisite, 'get_zonegroup', side_effect=[
+        {'realm_id': 'r1-id'}, {'realm_id': 'r2-id'}])
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'zonegroups': ['zg1']})
+    @patch.object(RgwMultisite, 'get_realm', side_effect=[
+        {'id': 'r1-id', 'name': 'realm1'}, {'id': 'r2-id', 'name': 'realm2'}])
+    @patch.object(RgwMultisite, 'list_realms', return_value={'realms': ['realm1', 'realm2']})
+    def test_get_realm_from_zonegroup_ambiguous_raises(self, _realms, _realm, _zgs, _mock_zg):
+        with self.assertRaises(DashboardException) as ctx:
+            RgwMultisite().get_realm_from_zonegroup('zg1')
+        self.assertEqual(ctx.exception.status, 400)
+
+    @patch.object(RgwMultisite, 'list_realms', return_value={'realms': []})
+    def test_get_realm_from_zonegroup_standalone(self, _realms):
+        self.assertIsNone(RgwMultisite().get_realm_from_zonegroup('zg1'))
+
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'zonegroups': ['other']})
+    @patch.object(RgwMultisite, 'get_realm', return_value={'id': 'r-id', 'name': 'realm1'})
+    @patch.object(RgwMultisite, 'list_realms', return_value={'realms': ['realm1']})
+    def test_get_realm_from_zonegroup_not_in_any_realm(self, _realms, _realm, _zgs):
+        self.assertIsNone(RgwMultisite().get_realm_from_zonegroup('zg1'))
+
+    @patch.object(RgwMultisite, 'get_realm',
+                  side_effect=DashboardException(msg='boom', component='rgw'))
+    @patch.object(RgwMultisite, 'list_realms', return_value={'realms': ['realm1']})
+    def test_get_realm_from_zonegroup_error_is_raised(self, _realms, _realm):
+        with self.assertRaises(DashboardException):
+            RgwMultisite().get_realm_from_zonegroup('zg1')
+
+    @patch('dashboard.services.rgw_client._get_daemons')
+    def test_get_realm_from_zone_via_daemon(self, mock_get_daemons):
+        daemon = Mock()
+        daemon.zone_name = 'z1'
+        daemon.realm_name = 'realm1'
+        mock_get_daemons.return_value = {'d': daemon}
+        self.assertEqual(RgwMultisite().get_realm_from_zone('z1'), 'realm1')
+
+    @patch.object(RgwMultisite, 'get_realm_period', return_value={
+        'period_map': {'zonegroups': [{'zones': [{'name': 'z1', 'id': 'z-id'}]}]}})
+    @patch.object(RgwMultisite, 'get_all_realms_info',
+                  return_value={'realms': [{'name': 'realm1'}]})
+    @patch('dashboard.services.rgw_client._get_daemons', return_value={})
+    def test_get_realm_from_zone_via_period(self, _daemons, _realms, _period):
+        self.assertEqual(RgwMultisite().get_realm_from_zone('z1'), 'realm1')
+
+    @patch.object(RgwMultisite, 'get_all_realms_info',
+                  side_effect=DashboardException(msg='boom', component='rgw'))
+    @patch('dashboard.services.rgw_client._get_daemons', return_value={})
+    def test_get_realm_from_zone_error_is_raised(self, _daemons, _realms):
+        with self.assertRaises(DashboardException):
+            RgwMultisite().get_realm_from_zone('z1')
+
+    def test_get_realm_from_zone_without_name(self):
+        self.assertIsNone(RgwMultisite().get_realm_from_zone())
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'get_realm', return_value={'id': 'realm-id'})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'zonegroups': ['zg1']})
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['default_zone1']})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'name': 'zg1', 'is_master': True, 'master_zone': 'z-id', 'realm_id': 'realm-id',
+        'zones': [{'name': 'default_zone1', 'id': 'z-id'}, {'name': 'zone1', 'id': 'other'}]})
+    def test_update_period_pins_local_master_zone(self, _zg, _zones, _zgs, _realm, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().update_period(realm_name='realm1')
+        cmd = mock_send.call_args[0][0]
+        self.assertEqual(cmd[cmd.index('--rgw-zone') + 1], 'default_zone1')
+        self.assertEqual(cmd[cmd.index('--rgw-zonegroup') + 1], 'zg1')
+        self.assertEqual(cmd[cmd.index('--rgw-realm') + 1], 'realm1')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'get_realm', return_value={'id': 'realm-id'})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'zonegroups': ['zg1']})
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['zone1']})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'name': 'zg1', 'is_master': True, 'master_zone': 'remote-id', 'realm_id': 'realm-id',
+        'zones': [{'name': 'remote_zone', 'id': 'remote-id'}]})
+    def test_update_period_master_zone_not_local_keeps_default(
+            self, _zg, _zones, _zgs, _realm, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().update_period(realm_name='realm1')
+        cmd = mock_send.call_args[0][0]
+        self.assertNotIn('--rgw-zone', cmd)
+        self.assertNotIn('--rgw-zonegroup', cmd)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'get_realm', return_value={'id': 'realm-id'})
+    @patch.object(RgwMultisite, 'list_zonegroups', return_value={'zonegroups': ['zg1']})
+    @patch.object(RgwMultisite, 'list_zones', return_value={'zones': ['zone1']})
+    @patch.object(RgwMultisite, 'get_zonegroup', return_value={
+        'name': 'zg1', 'is_master': True, 'master_zone': 'old-master-id',
+        'realm_id': 'realm-id', 'zones': [{'name': 'zone1', 'id': 'other-id'}]})
+    def test_update_period_removed_master_zone_not_pinned(
+            self, _zg, _zones, _zgs, _realm, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().update_period(realm_name='realm1')
+        cmd = mock_send.call_args[0][0]
+        self.assertNotIn('--rgw-zone', cmd)
+        self.assertNotIn('--rgw-zonegroup', cmd)
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    @patch.object(RgwMultisite, 'get_realm', return_value={'id': 'realm-id'})
+    @patch.object(RgwMultisite, 'list_zonegroups',
+                  return_value={'zonegroups': ['other_zg', 'norealm_zg', 'zg1']})
+    @patch.object(RgwMultisite, 'list_zones',
+                  return_value={'zones': ['other_zone', 'norealm_zone', 'zone_a']})
+    def test_update_period_ignores_zonegroups_of_other_realms(
+            self, _zones, _zgs, _realm, mock_send):
+        """'zonegroup list' is not realm scoped: a master zonegroup of another realm
+        (or of no realm) must never decide which site commits the period."""
+        zonegroups = {
+            'other_zg': {'name': 'other_zg', 'is_master': True, 'master_zone': 'o-id',
+                         'realm_id': 'other-realm-id',
+                         'zones': [{'name': 'other_zone', 'id': 'o-id'}]},
+            'norealm_zg': {'name': 'norealm_zg', 'is_master': True, 'master_zone': 'n-id',
+                           'realm_id': '',
+                           'zones': [{'name': 'norealm_zone', 'id': 'n-id'}]},
+            'zg1': {'name': 'zg1', 'is_master': True, 'master_zone': 'a-id',
+                    'realm_id': 'realm-id', 'zones': [{'name': 'zone_a', 'id': 'a-id'}]},
+        }
+        mock_send.return_value = (0, '', '')
+        with patch.object(RgwMultisite, 'get_zonegroup',
+                          side_effect=lambda name, realm=None: zonegroups[name]):
+            RgwMultisite().update_period(realm_name='realm1')
+        cmd = mock_send.call_args[0][0]
+        self.assertEqual(cmd[cmd.index('--rgw-zone') + 1], 'zone_a')
+        self.assertEqual(cmd[cmd.index('--rgw-zonegroup') + 1], 'zg1')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_update_period_without_realm_unchanged(self, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().update_period()
+        self.assertEqual(mock_send.call_args[0][0], ['period', 'update', '--commit'])
+
+
+class RgwStorageClassZoneTest(TestCase):
+    """zone placement add/modify validate against a zonegroup; it must be the right one."""
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_add_storage_class_zone_targets_given_zonegroup(self, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().add_storage_class_zone('z1', 'default-placement', 'SC', 'pool', '', 'zg2')
+        cmd = mock_send.call_args[0][0]
+        self.assertEqual(cmd[cmd.index('--rgw-zonegroup') + 1], 'zg2')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_edit_storage_class_zone_targets_given_zonegroup(self, mock_send):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().edit_storage_class_zone('z1', 'default-placement', 'SC', 'pool', '', 'zg2')
+        cmd = mock_send.call_args[0][0]
+        self.assertEqual(cmd[cmd.index('--rgw-zonegroup') + 1], 'zg2')
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_storage_class_zone_without_zonegroup_unchanged(self, mock_send):
+        mock_send.return_value = (0, '', '')
+        multisite = RgwMultisite()
+        multisite.add_storage_class_zone('z1', 'default-placement', 'SC', 'pool', '')
+        multisite.edit_storage_class_zone('z1', 'default-placement', 'SC', 'pool', '')
+        for call in mock_send.call_args_list:
+            self.assertNotIn('--rgw-zonegroup', call[0][0])
+
+    @patch.object(RgwMultisite, 'update_period')
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_edit_zone_placement_targets_given_zonegroup(self, mock_send, _mock_update):
+        mock_send.return_value = (0, '', '')
+        RgwMultisite().edit_zone('z1', 'z1', 'zg2', placement_target='default-placement',
+                                 data_pool='dp', index_pool='ip', data_extra_pool='ep',
+                                 storage_class='SC', data_pool_class='dpc')
+        cmd = next(c[0][0] for c in mock_send.call_args_list
+                   if c[0][0][:3] == ['zone', 'placement', 'add'])
+        self.assertEqual(cmd[cmd.index('--rgw-zonegroup') + 1], 'zg2')
+
+    @patch.object(RgwMultisite, 'update_period')
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_modify_zone_tier_type(self, mock_send, _mock_update):
+        mock_send.return_value = (0, '', '')
+        multisite = RgwMultisite()
+
+        # None means no change: --tier-type must be omitted
+        multisite.modify_zone('z1', 'zg1', '', '', '', None, None, tier_type=None)
+        self.assertNotIn('--tier-type', mock_send.call_args[0][0])
+
+        # empty string resets to the default sync module
+        multisite.modify_zone('z1', 'zg1', '', '', '', None, None, tier_type='')
+        cmd = mock_send.call_args[0][0]
+        self.assertEqual(cmd[cmd.index('--tier-type') + 1], '')
+
+        multisite.modify_zone('z1', 'zg1', '', '', '', None, None, tier_type='archive')
+        cmd = mock_send.call_args[0][0]
+        self.assertEqual(cmd[cmd.index('--tier-type') + 1], 'archive')
+
+    @patch.object(RgwMultisite, 'update_period')
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_modify_zone_sync_from_empty_string(self, mock_send, _mock_update):
+        mock_send.return_value = (0, '', '')
+        multisite = RgwMultisite()
+        multisite.modify_zone('z1', 'zg1', '', '', '', None, None, sync_from='')
+        cmd = mock_send.call_args[0][0]
+        self.assertEqual(cmd[cmd.index('--sync-from') + 1], '')
+
+    @patch.object(RgwMultisite, 'update_period')
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_create_zone_sync_from_empty_string(self, mock_send, _mock_update):
+        mock_send.return_value = (0, '', '')
+        multisite = RgwMultisite()
+        multisite.create_zone('z1', 'zg1', False, False, '', None, None, sync_from='')
+        cmd = mock_send.call_args[0][0]
+        self.assertEqual(cmd[cmd.index('--sync-from') + 1], '')

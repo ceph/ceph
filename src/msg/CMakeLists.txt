@@ -45,9 +45,10 @@ if(HAVE_RDMA)
 endif()
 
 add_library(common-msg-objs OBJECT ${msg_srcs})
-target_compile_definitions(common-msg-objs PRIVATE
-  $<TARGET_PROPERTY:fmt::fmt,INTERFACE_COMPILE_DEFINITIONS>)
 target_include_directories(common-msg-objs PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(common-msg-objs
+  PUBLIC legacy-option-headers
+  PRIVATE ceph-json-headers)
 
 if(WITH_DPDK)
   set(async_dpdk_srcs
@@ -66,8 +67,8 @@ if(WITH_DPDK)
   add_library(common_async_dpdk STATIC
     ${async_dpdk_srcs})
   target_link_libraries(common_async_dpdk PRIVATE
-    dpdk::dpdk)
+    DPDK::dpdk)
   # Stack.cc includes DPDKStack.h, which includes rte_config.h indirectly
   target_include_directories(common-msg-objs PRIVATE
-    $<TARGET_PROPERTY:dpdk::dpdk,INTERFACE_INCLUDE_DIRECTORIES>)
+    $<TARGET_PROPERTY:DPDK::dpdk,INTERFACE_INCLUDE_DIRECTORIES>)
 endif(WITH_DPDK)

@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -18,14 +19,24 @@
 #ifndef PGBACKEND_H
 #define PGBACKEND_H
 
+#include "ECListener.h"
+#include "ECTypes.h"
+#include "ECExtentCache.h"
 #include "osd_types.h"
+#include "pg_features.h"
+#include "common/intrusive_timer.h"
 #include "common/WorkQueue.h"
 #include "include/Context.h"
 #include "os/ObjectStore.h"
+#include "osd/scrubber_common.h"
 #include "common/LogClient.h"
 #include <string>
 #include "PGTransaction.h"
 #include "common/ostream_temp.h"
+#include "Coroutines.h"
+
+
+class ECOmapJournalEntry;
 
 namespace Scrub {
   class Store;
@@ -52,12 +63,12 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
   */
  class PGBackend {
  public:
+  virtual int object_stat(const hobject_t &hoid, struct stat* st) { return -1;};
    CephContext* cct;
- protected:
+ public:
    ObjectStore *store;
    const coll_t coll;
    ObjectStore::CollectionHandle &ch;
- public:
    /**
     * Provides interfaces for PGBackend callbacks
     *
@@ -135,6 +146,17 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
        Context *on_complete) = 0;
 
      /**
+      * pg_lock, pg_unlock, pg_add_ref, pg_dec_ref
+      *
+      * Utilities for locking and manipulating refcounts on
+      * implementation.
+      */
+     virtual void pg_lock() = 0;
+     virtual void pg_unlock() = 0;
+     virtual void pg_add_ref() = 0;
+     virtual void pg_dec_ref() = 0;
+
+     /**
       * Bless a context
       *
       * Wraps a context in whatever outer layers the parent usually
@@ -171,25 +193,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      virtual void add_local_next_event(const pg_log_entry_t& e) = 0;
      virtual const std::map<pg_shard_t, pg_missing_t> &get_shard_missing()
        const = 0;
-     virtual const pg_missing_const_i * maybe_get_shard_missing(
-       pg_shard_t peer) const {
-       if (peer == primary_shard()) {
-	 return &get_local_missing();
-       } else {
-	 std::map<pg_shard_t, pg_missing_t>::const_iterator i =
-	   get_shard_missing().find(peer);
-	 if (i == get_shard_missing().end()) {
-	   return nullptr;
-	 } else {
-	   return &(i->second);
-	 }
-       }
-     }
-     virtual const pg_missing_const_i &get_shard_missing(pg_shard_t peer) const {
-       auto m = maybe_get_shard_missing(peer);
-       ceph_assert(m);
-       return *m;
-     }
+     virtual const pg_missing_const_i &get_shard_missing(pg_shard_t peer) const = 0;
 
      virtual const std::map<pg_shard_t, pg_info_t> &get_shard_info() const = 0;
      virtual const pg_info_t &get_shard_info(pg_shard_t peer) const {
@@ -209,6 +213,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      virtual epoch_t pgb_get_osdmap_epoch() const = 0;
      virtual const pg_info_t &get_info() const = 0;
      virtual const pg_pool_t &get_pool() const = 0;
+     virtual eversion_t get_pg_committed_to() const = 0;
 
      virtual ObjectContextRef get_obc(
        const hobject_t &hoid,
@@ -230,12 +235,16 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      virtual bool pg_is_undersized() const = 0;
      virtual bool pg_is_repair() const = 0;
 
+     virtual void update_migration_watermark(const hobject_t &watermark) = 0;
+     virtual std::optional<hobject_t> consider_updating_migration_watermark(
+       std::set<hobject_t> &deleted, const eversion_t &version) = 0;
+
      virtual void log_operation(
        std::vector<pg_log_entry_t>&& logv,
        const std::optional<pg_hit_set_history_t> &hset_history,
        const eversion_t &trim_to,
        const eversion_t &roll_forward_to,
-       const eversion_t &min_last_complete_ondisk,
+       const eversion_t &pg_committed_to,
        bool transaction_applied,
        ObjectStore::Transaction &t,
        bool async = false) = 0;
@@ -256,11 +265,17 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      virtual void update_last_complete_ondisk(
        eversion_t lcod) = 0;
 
+     virtual void update_pct(
+       eversion_t pct) = 0;
+
      virtual void update_stats(
        const pg_stat_t &stat) = 0;
 
      virtual void schedule_recovery_work(
-       GenContext<ThreadPool::TPHandle&> *c) = 0;
+       GenContext<ThreadPool::TPHandle&> *c,
+       uint64_t cost) = 0;
+
+     virtual common::intrusive_timer &get_pg_timer() = 0;
 
      virtual pg_shard_t whoami_shard() const = 0;
      int whoami() const {
@@ -274,6 +289,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      virtual pg_shard_t primary_shard() const = 0;
      virtual uint64_t min_peer_features() const = 0;
      virtual uint64_t min_upacting_features() const = 0;
+     virtual pg_feature_vec_t get_pg_acting_features() const = 0;
      virtual hobject_t get_temp_recovery_object(const hobject_t& target,
 						eversion_t version) = 0;
 
@@ -285,6 +301,10 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
        MessageRef, Connection *con) = 0;
      virtual void send_message_osd_cluster(
        Message *m, const ConnectionRef& con) = 0;
+     virtual void start_mon_command(
+       std::vector<std::string>&& cmd, bufferlist&& inbl,
+       bufferlist *outbl, std::string *outs,
+       Context *onfinish) = 0;
      virtual ConnectionRef get_con_osd_cluster(int peer, epoch_t from_epoch) = 0;
      virtual entity_name_t get_cluster_msgr_name() = 0;
 
@@ -304,6 +324,7 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      virtual void pg_add_num_bytes(int64_t num_bytes) = 0;
      virtual void pg_sub_num_bytes(int64_t num_bytes) = 0;
      virtual bool maybe_preempt_replica_scrub(const hobject_t& oid) = 0;
+     virtual struct ECListener *get_eclistener() = 0;
      virtual ~Listener() {}
    };
    Listener *parent;
@@ -411,14 +432,74 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
     */
    virtual void on_change() = 0;
    virtual void clear_recovery_state() = 0;
+   /**
+    * Cancel any in-flight backend recovery op for soid.  Safe no-op if
+    * the object has no in-flight op.  Must be called before erasing soid
+    * from PrimaryLogPG::recovering to keep the two maps in sync.
+    */
+   virtual void cancel_recovery_op(const hobject_t &soid) = 0;
 
    virtual IsPGRecoverablePredicate *get_is_recoverable_predicate() const = 0;
    virtual IsPGReadablePredicate *get_is_readable_predicate() const = 0;
-   virtual int get_ec_data_chunk_count() const { return 0; };
+   virtual unsigned int get_ec_data_chunk_count() const { return 0; };
    virtual int get_ec_stripe_chunk_size() const { return 0; };
-
+   virtual bool get_ec_supports_crc_encode_decode() const = 0;
+   virtual uint64_t object_size_to_shard_size(const uint64_t size, shard_id_t shard) const { return size; };
    virtual void dump_recovery_info(ceph::Formatter *f) const = 0;
-
+   virtual bool get_is_nonprimary_shard(shard_id_t shard) const {
+     return false; // Only EC has nonprimary shards.
+   };
+   virtual bool get_is_hinfo_required() const {
+     return false; // Only EC can have hinfo.
+   }
+   virtual bool get_is_ec_optimized() const {
+     return false; // Only EC can have be ec optimized!
+   }
+   virtual bool ec_can_decode(const shard_id_set &available_shards) const = 0;
+   virtual shard_id_map<bufferlist> ec_encode_acting_set(
+       const bufferlist &in_bl) const = 0;
+   virtual shard_id_map<bufferlist> ec_decode_acting_set(
+       const shard_id_map<bufferlist> &shard_map, int chunk_size) const = 0;
+   virtual ECUtil::stripe_info_t ec_get_sinfo() const = 0;
+   virtual bool remove_ec_omap_journal_entry(const hobject_t &hoid, const ECOmapJournalEntry &entry) {
+     return false; // Only EC uses ec_omap_journal
+   };
+   virtual std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid) {
+     return {0, false}; // Only EC uses ec_omap_journal
+   };
+   virtual void omap_trim_delete_from_journal(const hobject_t &hoid, const version_t version) {};
+   using OmapIterFunction = std::function<ObjectStore::omap_iter_ret_t(std::string_view, std::string_view)>;
+   virtual int omap_iterate(
+     ObjectStore::CollectionHandle &c_, ///< [in] collection
+     const ghobject_t &oid, ///< [in] object
+     const ObjectStore::omap_iter_seek_t &start_from,
+     ///^ [in] where the iterator should point to at the beginning
+     const OmapIterFunction &f ///< [in] function to call for each key/value pair
+   ) = 0;
+   virtual int omap_get_values(
+     ObjectStore::CollectionHandle &c_, ///< [in] collection
+     const ghobject_t &oid, ///< [in] object
+     const std::set<std::string> &keys, ///< [in] keys to get
+     std::map<std::string, ceph::buffer::list> *out ///< [out] returned key/values
+   ) = 0;
+   virtual int omap_get_header(
+     ObjectStore::CollectionHandle &c_, ///< [in] Collection containing oid
+     const ghobject_t &oid, ///< [in] Object containing omap
+     ceph::buffer::list *header, ///< [out] omap header
+     bool allow_eio ///< [in] don't assert on eio
+   ) = 0;
+   virtual int omap_get(
+     ObjectStore::CollectionHandle &c_, ///< [in] Collection containing oid
+     const ghobject_t &oid, ///< [in] Object containing omap
+     ceph::buffer::list *header, ///< [out] omap header
+     std::map<std::string, ceph::buffer::list> *out /// < [out] Key to value map
+   ) = 0;
+   virtual int omap_check_keys(
+     ObjectStore::CollectionHandle &c_, ///< [in] Collection containing oid
+     const ghobject_t &oid, ///< [in] Object containing omap
+     const std::set<std::string> &keys, ///< [in] Keys to check
+     std::set<std::string> *out ///< [out] Subset of keys defined on oid
+   ) = 0;
  private:
    std::set<hobject_t> temp_contents;
  public:
@@ -449,8 +530,8 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      const eversion_t &at_version,        ///< [in] version
      PGTransactionUPtr &&t,               ///< [in] trans to execute (move)
      const eversion_t &trim_to,           ///< [in] trim log to here
-     const eversion_t &min_last_complete_ondisk, ///< [in] lower bound on
-                                                 ///  committed version
+     const eversion_t &pg_committed_to,   ///< [in] lower bound on
+                                          ///       committed version
      std::vector<pg_log_entry_t>&& log_entries, ///< [in] log entries for t
      /// [in] hitset history (if updated with this transaction)
      std::optional<pg_hit_set_history_t> &hset_history,
@@ -481,6 +562,15 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      const pg_log_entry_t &entry,
      ObjectStore::Transaction *t);
 
+   void trim_after_remove(
+     const pg_log_entry_t &entry,
+     ObjectStore::Transaction *t);
+
+   void partial_write(
+     pg_info_t *info,
+     eversion_t previous_version,
+     const pg_log_entry_t &entry);
+
    void remove(
      const hobject_t &hoid,
      ObjectStore::Transaction *t);
@@ -494,12 +584,13 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    void rollback_setattrs(
      const hobject_t &hoid,
      std::map<std::string, std::optional<ceph::buffer::list> > &old_attrs,
-     ObjectStore::Transaction *t);
+     ObjectStore::Transaction *t,
+     bool only_oi);
 
    /// Truncate object to rollback append
-   virtual void rollback_append(
+   void rollback_append(
      const hobject_t &hoid,
-     uint64_t old_size,
+     uint64_t old_shard_size,
      ObjectStore::Transaction *t);
 
    /// Unstash object to rollback stash
@@ -524,8 +615,10 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
    /// Clone the extents back into place
    void rollback_extents(
      version_t gen,
-     const std::vector<std::pair<uint64_t, uint64_t> > &extents,
+     const uint64_t offset,
+     uint64_t length,
      const hobject_t &hoid,
+     const uint64_t shard_size,
      ObjectStore::Transaction *t);
  public:
 
@@ -563,31 +656,66 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      uint64_t off,
      uint64_t len,
      uint32_t op_flags,
-     ceph::buffer::list *bl) = 0;
+     ceph::buffer::list *bl,
+     uint64_t object_size,
+     std::optional<CoroHandles> coro
+   ) = 0;
+
+   virtual int objects_read_local(
+      const hobject_t &hoid,
+      uint64_t off,
+      uint64_t len,
+      uint32_t op_flags,
+      ceph::buffer::list *bl) = 0;
 
    virtual int objects_readv_sync(
      const hobject_t &hoid,
-     std::map<uint64_t, uint64_t>&& m,
+     std::map<uint64_t, uint64_t>& m,
      uint32_t op_flags,
      ceph::buffer::list *bl) {
      return -EOPNOTSUPP;
    }
 
+   virtual std::pair<uint64_t, uint64_t> extent_to_shard_extent(
+       uint64_t off, uint64_t len) {
+     return std::pair(off, len);
+   }
+
+   virtual bool is_direct_read_local(uint64_t off, uint64_t len) {
+     return true;
+   }
+
+   /// -EINVAL if a read of a direct read op holds none of this shard's data.
+   int check_direct_read(const std::vector<OSDOp> &ops) {
+     for (auto &o : ops) {
+       if ((o.op.op == CEPH_OSD_OP_READ || o.op.op == CEPH_OSD_OP_SPARSE_READ) &&
+           !is_direct_read_local(o.op.extent.offset, o.op.extent.length)) {
+         return -EINVAL;
+       }
+     }
+     return 0;
+   }
+
    virtual void objects_read_async(
      const hobject_t &hoid,
-     const std::list<std::pair<boost::tuple<uint64_t, uint64_t, uint32_t>,
-		std::pair<ceph::buffer::list*, Context*> > > &to_read,
+     uint64_t object_size,
+     const std::list<std::pair<ec_align_t,
+		std::pair<ceph::buffer::list*, Context*>>> &to_read,
      Context *on_complete, bool fast_read = false) = 0;
 
    virtual bool auto_repair_supported() const = 0;
+
    int be_scan_list(
+     const Scrub::ScrubCounterSet& io_counters,
      ScrubMap &map,
      ScrubMapBuilder &pos);
 
-   virtual uint64_t be_get_ondisk_size(
-     uint64_t logical_size) const = 0;
+   virtual uint64_t be_get_ondisk_size(uint64_t logical_size,
+                                       shard_id_t shard_id,
+                                       bool object_is_legacy_ec) const = 0;
 
    virtual int be_deep_scrub(
+     [[maybe_unused]] const Scrub::ScrubCounterSet& io_counters,
      const hobject_t &oid,
      ScrubMap &map,
      ScrubMapBuilder &pos,
@@ -600,7 +728,8 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      coll_t coll,
      ObjectStore::CollectionHandle &ch,
      ObjectStore *store,
-     CephContext *cct);
+     CephContext *cct,
+     ECExtentCache::LRU &ec_extent_cache_lru);
 };
 
 #endif

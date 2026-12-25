@@ -3,6 +3,7 @@ import { TestBed } from '@angular/core/testing';
 
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { OsdService } from './osd.service';
+import { CdTableFetchDataContext } from '../models/cd-table-fetch-data-context';
 
 describe('OsdService', () => {
   let service: OsdService;
@@ -58,14 +59,22 @@ describe('OsdService', () => {
 
   it('should call delete', () => {
     const id = 1;
+    service.delete(id, true, true, true).subscribe();
+    const req = httpTesting.expectOne(`api/osd/${id}?preserve_id=true&force=true&zap=true`);
+    expect(req.request.method).toBe('DELETE');
+  });
+
+  it('should not zap by default on delete', () => {
+    const id = 1;
     service.delete(id, true, true).subscribe();
-    const req = httpTesting.expectOne(`api/osd/${id}?preserve_id=true&force=true`);
+    const req = httpTesting.expectOne(`api/osd/${id}?preserve_id=true&force=true&zap=false`);
     expect(req.request.method).toBe('DELETE');
   });
 
   it('should call getList', () => {
-    service.getList().subscribe();
-    const req = httpTesting.expectOne('api/osd');
+    const context = new CdTableFetchDataContext(() => {});
+    service.getList(context.toParams()).observable.subscribe();
+    const req = httpTesting.expectOne('api/osd?offset=0&limit=10&search=&sort=%2Bname');
     expect(req.request.method).toBe('GET');
   });
 

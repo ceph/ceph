@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -14,11 +15,22 @@
 
 #ifndef MON_OPREQUEST_H_
 #define MON_OPREQUEST_H_
+
 #include <iosfwd>
+#include <map>
+#include <set>
+#include <string>
+
 #include <stdint.h>
 
+#include <boost/intrusive_ptr.hpp>
+
+#include "common/Formatter.h"
+#include "common/RefCountedObj.h"
 #include "common/TrackedOp.h"
+#include "include/Context.h"
 #include "mon/Session.h"
+#include "msg/Connection.h"
 #include "msg/Message.h"
 
 struct MonOpRequest : public TrackedOp {
@@ -131,7 +143,7 @@ private:
   }
 
 protected:
-  void _dump_op_descriptor_unlocked(std::ostream& stream) const override {
+  void _dump_op_descriptor(std::ostream& stream) const override {
     get_req()->print(stream);
   }
 
@@ -205,6 +217,15 @@ public:
   bool is_type_command() {
     return (get_op_type() == OP_TYPE_COMMAND);
   }
+
+  /// CRUSH rules and erasure code profiles that an OSDMonitor request
+  /// created in an update before it was retried; the request removes them
+  /// if it fails
+  std::set<std::string> created_crush_rules;
+  std::set<std::string> created_ec_profiles;
+  /// erasure code profiles that it gave a new name in such an update, new
+  /// name to old; it gives them back their old names if it fails
+  std::map<std::string, std::string> renamed_ec_profiles;
 };
 
 typedef MonOpRequest::Ref MonOpRequestRef;

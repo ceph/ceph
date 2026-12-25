@@ -8,19 +8,15 @@ The :term:`Ceph Manager` daemon (ceph-mgr) runs alongside monitor daemons,
 to provide additional monitoring and interfaces to external monitoring
 and management systems.
 
-Since the 12.x (*luminous*) Ceph release, the ceph-mgr daemon is required for
-normal operations.  The ceph-mgr daemon is an optional component in
-the 11.x (*kraken*) Ceph release.
+The ``ceph-mgr`` daemon is required for normal operation of a Ceph cluster.
 
 By default, the manager daemon requires no additional configuration, beyond
 ensuring it is running.  If there is no mgr daemon running, you will
 see a health warning to that effect, and some of the other information
-in the output of `ceph status` will be missing or stale until a mgr is started.
+in the output of ``ceph status`` will be missing or stale until a mgr is started.
 
-Use your normal deployment tools, such as ceph-ansible or cephadm, to
-set up ceph-mgr daemons on each of your mon nodes.  It is not mandatory
-to place mgr daemons on the same nodes as mons, but it is almost always
-sensible.
+Run at least two ``ceph-mgr`` daemons for high availability, ideally one on
+each Monitor host. :ref:`cephadm` deploys two Manager daemons by default.
 
 .. toctree::
     :maxdepth: 1
@@ -33,8 +29,6 @@ sensible.
     Alerts module <alerts>
     DiskPrediction module <diskprediction>
     Local pool module <localpool>
-    RESTful module <restful>
-    Zabbix module <zabbix>
     Prometheus module <prometheus>
     Influx module <influx>
     Hello module <hello>
@@ -48,5 +42,8 @@ sensible.
     RGW module <rgw>
     MDS Autoscaler module <mds_autoscaler>
     NFS module <nfs>
+    NVMe-oF module <nvmeof>
+    SMB module <smb>
+    Secrets module <ceph_secrets>
     Progress Module <progress>
     CLI API Commands module <cli_api>

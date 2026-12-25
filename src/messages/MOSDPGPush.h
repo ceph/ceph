@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -102,6 +103,18 @@ public:
 	<< " " << map_epoch << "/" << min_epoch
 	<< " " << pushes;
     out << ")";
+  }
+
+  // Called once the op is done; it may then sit in the op history.  Every
+  // buffer of a push, even a small xattr, can share the receive buffer
+  // holding the whole push, so drop them all.
+  void clear_buffers() override {
+    for (auto& p : pushes) {
+      p.data.clear();
+      p.omap_header.clear();
+      p.omap_entries.clear();
+      p.attrset.clear();
+    }
   }
 
 private:

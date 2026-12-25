@@ -1,16 +1,17 @@
 set(lib_mon_srcs
-  ${CMAKE_SOURCE_DIR}/src/auth/cephx/CephxKeyServer.cc
   ${CMAKE_SOURCE_DIR}/src/auth/cephx/CephxServiceHandler.cc
   ${CMAKE_SOURCE_DIR}/src/auth/AuthServiceHandler.cc
   Paxos.cc
   PaxosService.cc
   OSDMonitor.cc
+  PoolCreateParams.cc
   MDSMonitor.cc
   CommandHandler.cc
   FSCommands.cc
   MgrMonitor.cc
   MgrStatMonitor.cc
   Monitor.cc
+  MonitorBackup.cc
   MonmapMonitor.cc
   LogMonitor.cc
   AuthMonitor.cc
@@ -21,6 +22,8 @@ set(lib_mon_srcs
   ConnectionTracker.cc
   HealthMonitor.cc
   KVMonitor.cc
+  NVMeofGwMon.cc
+  NVMeofGwMap.cc
   ../mds/MDSAuthCaps.cc
   ../mgr/mgr_commands.cc
   ../osd/OSDCap.cc
@@ -38,9 +41,13 @@ endif()
 add_library(mon STATIC
   ${lib_mon_srcs})
 target_link_libraries(mon
-  kv
-  heap_profiler
-  fmt::fmt)
+  PUBLIC
+    legacy-option-headers
+    kv
+    heap_profiler
+    ${FMT_LIB}
+  PRIVATE
+    ceph-json-headers)
 if(WITH_JAEGER)
-  target_link_libraries(mon jaeger_base)
+  target_link_libraries(mon PUBLIC jaeger_base)
 endif()

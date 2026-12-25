@@ -23,7 +23,7 @@ function run() {
 
     export CEPH_MON="127.0.0.1:7104" # git grep '\<7104\>' : there must be only one
     export CEPH_ARGS
-    CEPH_ARGS+="--fsid=$(uuidgen) --auth-supported=none "
+    CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
 
     local funcs=${@:-$(set | ${SED} -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
@@ -40,7 +40,7 @@ function TEST_crush_rule_create_simple() {
     run_mon $dir a || return 1
 
     ceph --format xml osd crush rule dump replicated_rule | \
-        egrep '<op>take</op><item>[^<]+</item><item_name>default</item_name>' | \
+        grep -E '<op>take</op><item>[^<]+</item><item_name>default</item_name>' | \
         grep '<op>choose_firstn</op><num>0</num><type>osd</type>' || return 1
     local rule=rule0
     local root=host1
@@ -50,9 +50,21 @@ function TEST_crush_rule_create_simple() {
     ceph osd crush rule create-simple $rule $root $failure_domain 2>&1 | \
         grep "$rule already exists" || return 1
     ceph --format xml osd crush rule dump $rule | \
-        egrep '<op>take</op><item>[^<]+</item><item_name>'$root'</item_name>' | \
+        grep -E '<op>take</op><item>[^<]+</item><item_name>'$root'</item_name>' | \
         grep '<op>choose_firstn</op><num>0</num><type>'$failure_domain'</type>' || return 1
     ceph osd crush rule rm $rule || return 1
+}
+
+function TEST_crush_rule_create_replicated_reports_id() {
+    local dir=$1
+
+    run_mon $dir a || return 1
+
+    local out
+    # a repeated command (CEPH_CLI_TEST_DUP_COMMAND) replies "already exists"
+    out=$(unset CEPH_CLI_TEST_DUP_COMMAND; ceph osd crush rule create-replicated rep0 default host 2>&1) || return 1
+    local id=$(ceph osd crush rule dump rep0 --format json | jq '.rule_id')
+    echo "$out" | grep "created rule rep0 at $id" || return 1
 }
 
 function TEST_crush_rule_dump() {
@@ -96,7 +108,7 @@ function TEST_crush_rule_create_erasure() {
     ceph osd crush rule create-erasure $rule 2>&1 | \
         grep "$rule already exists" || return 1
     ceph --format xml osd crush rule dump $rule | \
-        egrep '<op>take</op><item>[^<]+</item><item_name>default</item_name>' | \
+        grep -E '<op>take</op><item>[^<]+</item><item_name>default</item_name>' | \
         grep '<op>chooseleaf_indep</op><num>0</num><type>host</type>' || return 1
     ceph osd crush rule rm $rule || return 1
     ! ceph osd crush rule ls | grep $rule || return 1
@@ -118,6 +130,53 @@ function TEST_crush_rule_create_erasure() {
     ceph osd erasure-code-profile ls | grep default || return 1
     ceph osd crush rule rm $rule || return 1
     ! ceph osd crush rule ls | grep $rule || return 1
+}
+
+function TEST_erasure_pool_crush_rule_rm() {
+    local dir=$1
+
+    run_mon $dir a || return 1
+    # should have at least one OSD
+    run_osd $dir 0 || return 1
+
+    # create a new rule with pool name as rule name
+    # delete the rule when the pool is deleted
+    local pool_name=cpool
+    ceph osd erasure-code-profile set profile_name plugin=jerasure technique=reed_sol_van k=2 m=2 crush-failure-domain=osd || return 1
+    ceph osd pool create $pool_name 12 12 erasure profile_name || return 1
+    ceph osd crush rule ls | grep $pool_name || return 1
+    ceph osd pool delete $pool_name $pool_name --yes-i-really-really-mean-it || return 1
+    ! ceph osd crush rule ls | grep $pool_name || return 1
+    # the profile goes with the last pool that uses it
+    ! ceph osd erasure-code-profile ls | grep -qx profile_name || return 1
+    ceph osd erasure-code-profile set profile_name plugin=jerasure technique=reed_sol_van k=2 m=2 crush-failure-domain=osd || return 1
+
+    # create few pools that using the same rule
+    # make sure the rule is not deleted when the pool is deleted
+    # unlease it was the last pool using the rule
+    local pool_name1=pool_name1
+    local pool_name2=pool_name2
+
+    ceph osd pool create $pool_name1 12 12 erasure profile_name || return 1
+    ceph osd crush rule ls | grep $pool_name1 || return 1
+    ceph osd pool create $pool_name2 12 12 erasure profile_name || return 1
+    ceph osd crush rule ls | grep $pool_name2 || return 1
+    ceph osd pool delete $pool_name1 $pool_name1 --yes-i-really-really-mean-it || return 1
+    ! ceph osd crush rule ls | grep $pool_name || return 1
+    ceph osd pool delete $pool_name2 $pool_name2 --yes-i-really-really-mean-it || return 1
+    ! ceph osd crush rule ls | grep $pool_name2 || return 1
+
+    # crush rule should be deleted when the last pool using it is deleted
+    ceph osd pool create $pool_name-1 12 12 erasure || return 1
+    ceph osd pool create $pool_name-2 12 12 erasure --rule $pool_name-1 || return 1
+    ceph osd pool create $pool_name-3 12 12 erasure --rule $pool_name-1 || return 1
+    ceph osd crush rule ls | grep -qx $pool_name-1 || return 1
+    ceph osd pool delete $pool_name-1 $pool_name-1 --yes-i-really-really-mean-it || return 1
+    ceph osd crush rule ls | grep -qx $pool_name-1 || return 1
+    ceph osd pool delete $pool_name-2 $pool_name-2 --yes-i-really-really-mean-it || return 1
+    ceph osd crush rule ls | grep -qx $pool_name-1 || return 1
+    ceph osd pool delete $pool_name-3 $pool_name-3 --yes-i-really-really-mean-it || return 1
+    ! ceph osd crush rule ls | grep -qx $pool_name-1 || return 1
 }
 
 function TEST_add_rule_failed() {

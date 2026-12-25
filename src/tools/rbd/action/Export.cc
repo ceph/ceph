@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "include/compat.h"
 #include "tools/rbd/ArgumentTypes.h"
@@ -408,7 +408,10 @@ static int do_export_v2(librbd::Image& image, librbd::image_info_t &info, int fd
   // encode features
   tag = RBD_EXPORT_IMAGE_FEATURES;
   uint64_t features;
-  image.features(&features);
+  r = image.features(&features);
+  if (r < 0) {
+    return r;
+  }
   length = 8;
   encode(tag, bl);
   encode(length, bl);
@@ -500,7 +503,10 @@ static int do_export_v2(librbd::Image& image, librbd::image_info_t &info, int fd
 
   const char *last_snap = NULL;
   for (size_t i = 0; i < snaps.size(); ++i) {
-    utils::snap_set(image, snaps[i].name.c_str());
+    r = utils::snap_set(image, snaps[i].name);
+    if (r < 0) {
+      return r;
+    }
     r = do_export_diff_fd(image, last_snap, snaps[i].name.c_str(), false, fd, true, 2);
     if (r < 0) {
       return r;
@@ -508,7 +514,10 @@ static int do_export_v2(librbd::Image& image, librbd::image_info_t &info, int fd
     pc.update_progress(i, snaps.size() + 1);
     last_snap = snaps[i].name.c_str();
   }
-  utils::snap_set(image, std::string(""));
+  r = utils::snap_set(image, "");
+  if (r < 0) {
+    return r;
+  }
   r = do_export_diff_fd(image, last_snap, nullptr, false, fd, true, 2);
   if (r < 0) {
     return r;

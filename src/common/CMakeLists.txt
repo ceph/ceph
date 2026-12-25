@@ -1,22 +1,37 @@
 add_library(common_buffer_obj OBJECT
   buffer.cc)
+# Every encode() in the tree ends up in buffer.cc's small helpers, such as
+# ptr::unused_tail_length() and ptr::append().  They are exported, so under
+# -fPIC GCC will not inline them even into each other, in case one is
+# interposed at run time; nothing interposes them.
+check_cxx_compiler_flag(-fno-semantic-interposition
+  HAVE_NO_SEMANTIC_INTERPOSITION)
+if(HAVE_NO_SEMANTIC_INTERPOSITION)
+  target_compile_options(common_buffer_obj PRIVATE -fno-semantic-interposition)
+endif()
 
 add_library(common_texttable_obj OBJECT
   TextTable.cc)
 
 add_library(common_prioritycache_obj OBJECT
   PriorityCache.cc)
-add_dependencies(common_prioritycache_obj legacy-option-headers)
+target_link_libraries(common_prioritycache_obj legacy-option-headers)
+
+add_library(ceph-json OBJECT ceph_json.cc)
+target_link_libraries(ceph-json PUBLIC ceph-json-headers)
 
 if(WIN32)
   add_library(dlfcn_win32 STATIC win32/dlfcn.cc win32/errno.cc)
 endif()
 
+add_subdirectory(io_exerciser)
+add_subdirectory(json)
 add_subdirectory(options)
 
 set(common_srcs
   AsyncOpTracker.cc
   BackTrace.cc
+  CompatSet.cc
   ConfUtils.cc
   Cycles.cc
   CDC.cc
@@ -26,6 +41,7 @@ set(common_srcs
   FixedCDC.cc
   Formatter.cc
   Graylog.cc
+  JSONFormatter.cc
   HTMLFormatter.cc
   HeartbeatMap.cc
   LogClient.cc
@@ -36,12 +52,14 @@ set(common_srcs
   Readahead.cc
   RefCountedObj.cc
   SloppyCRCMap.cc
+  TableFormatter.cc
   Thread.cc
   Throttle.cc
   Timer.cc
   TracepointProvider.cc
   TrackedOp.cc
   WorkQueue.cc
+  XMLFormatter.cc
   admin_socket.cc
   admin_socket_client.cc
   assert.cc
@@ -50,10 +68,10 @@ set(common_srcs
   ceph_argparse.cc
   ceph_context.cc
   ceph_crypto.cc
+  debug_level_guard.cc
   ceph_frag.cc
   ceph_fs.cc
   ceph_hash.cc
-  ceph_json.cc
   ceph_strings.cc
   ceph_releases.cc
   ceph_time.cc
@@ -69,6 +87,7 @@ set(common_srcs
   errno.cc
   escape.cc
   fd.cc
+  filepath.cc
   fs_types.cc
   hex.cc
   histogram.cc
@@ -83,9 +102,12 @@ set(common_srcs
   options.cc
   page.cc
   perf_counters.cc
+  perf_counters_cache.cc
   perf_counters_collection.cc
+  perf_counters_key.cc
   perf_histogram.cc
   pick_address.cc
+  prime.cc
   random_string.cc
   reverse.c
   run_cmd.cc
@@ -100,7 +122,16 @@ set(common_srcs
   pretty_binary.cc
   utf8.c
   util.cc
-  version.cc)
+  version.cc
+  mclock_common.cc
+  tcp_info.cc)
+
+if(WITH_CPUTRACE)
+  list(APPEND common_srcs
+    cputrace.cc)
+endif()
+
+include_directories(${CMAKE_SOURCE_DIR}/src/dmclock/support/src)
 
 if(WITH_SYSTEMD)
   list(APPEND common_srcs
@@ -154,6 +185,11 @@ endif()
 
 set_source_files_properties(${CMAKE_SOURCE_DIR}/src/common/version.cc
   APPEND PROPERTY OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/src/include/ceph_ver.h)
+# only version.cc uses CEPH_VENDOR_RELEASE, so keep the define off other
+# sources to avoid rebuilding the whole tree when it changes
+set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/common/version.cc
+  APPEND PROPERTY COMPILE_DEFINITIONS
+  "CEPH_VENDOR_RELEASE=\"${CEPH_VENDOR_RELEASE}\"")
 
 if(HAS_VTA)
   set_source_files_properties(
@@ -172,6 +208,7 @@ elseif(AIX)
   list(APPEND common_srcs aix_errno.cc)
 elseif(WIN32)
   list(APPEND common_srcs win32/errno.cc)
+  list(APPEND common_srcs win32/wstring.cc)
 endif()
 
 if(WITH_EVENTTRACE)
@@ -188,9 +225,14 @@ target_include_directories(common-common-objs PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_compile_definitions(common-common-objs PRIVATE
   "CMAKE_INSTALL_LIBDIR=\"${CMAKE_INSTALL_LIBDIR}\""
   "CEPH_INSTALL_FULL_PKGLIBDIR=\"${CEPH_INSTALL_FULL_PKGLIBDIR}\""
-  "CEPH_INSTALL_DATADIR=\"${CEPH_INSTALL_DATADIR}\""
-  $<TARGET_PROPERTY:fmt::fmt,INTERFACE_COMPILE_DEFINITIONS>)
-add_dependencies(common-common-objs legacy-option-headers)
+  "CEPH_INSTALL_DATADIR=\"${CEPH_INSTALL_DATADIR}\"")
+target_link_libraries(common-common-objs
+  PUBLIC legacy-option-headers
+  PRIVATE ceph-json-headers)
+if(WITH_BREAKPAD)
+  target_link_libraries(common-common-objs PUBLIC
+    Breakpad::client)
+endif()
 
 set(common_mountcephfs_srcs
   armor.c
@@ -209,11 +251,19 @@ if(HAVE_INTEL)
   list(APPEND crc32_srcs
     crc32c_intel_fast.c)
   if(HAVE_NASM_X64)
-    set(CMAKE_ASM_FLAGS "-i ${PROJECT_SOURCE_DIR}/src/isa-l/include/ ${CMAKE_ASM_FLAGS}")
+    list(APPEND crc32_asm_flags "-i${PROJECT_SOURCE_DIR}/src/isa-l/include/")
     list(APPEND crc32_srcs
-      ${PROJECT_SOURCE_DIR}/src/isa-l/crc/crc32_iscsi_00.asm
+      ${PROJECT_SOURCE_DIR}/src/isa-l/crc/crc32_iscsi_01.asm
       crc32c_intel_fast_zero_asm.s)
   endif(HAVE_NASM_X64)
+  if(HAVE_NASM_X64_AVX512_VPCLMUL)
+    list(APPEND crc32_asm_flags
+      "-DAS_FEATURE_LEVEL=10"
+      "-i${PROJECT_SOURCE_DIR}/src/isa-l/crc/")
+    list(APPEND crc32_srcs
+      ${PROJECT_SOURCE_DIR}/src/isa-l/crc/crc_const.asm
+      ${PROJECT_SOURCE_DIR}/src/isa-l/crc/crc32_iscsi_by16_10.asm)
+  endif(HAVE_NASM_X64_AVX512_VPCLMUL)
 elseif(HAVE_POWER8)
   list(APPEND crc32_srcs
     crc32c_ppc.c)
@@ -221,16 +271,37 @@ elseif(HAVE_POWER8)
     list(APPEND crc32_srcs
       crc32c_ppc_asm.S
       crc32c_ppc_fast_zero_asm.S)
+    set_source_files_properties(crc32c_ppc_asm.S PROPERTIES COMPILE_FLAGS -D__ASSEMBLY__)
   endif(HAVE_PPC64LE)
 elseif(HAVE_ARMV8_CRC)
   list(APPEND crc32_srcs
     crc32c_aarch64.c)
+elseif(HAVE_S390X)
+  list(APPEND crc32_srcs
+    crc32c_s390x.c
+    crc32c_s390x_le-vx.S
+  )
+elseif(HAVE_RISCV_ZVBC OR HAVE_RISCV_ZBC)
+  list(APPEND crc32_srcs
+    crc32c_riscv.c
+    crc32c_riscv_zbc_asm.S
+  )
 endif(HAVE_INTEL)
 
-add_library(crc32 STATIC ${crc32_srcs})
+add_library(crc32 OBJECT ${crc32_srcs})
+target_compile_options(crc32 PRIVATE
+  $<$<COMPILE_LANGUAGE:ASM>:${crc32_asm_flags}>)
 if(HAVE_ARMV8_CRC)
-  set_target_properties(crc32 PROPERTIES
-    COMPILE_FLAGS "${CMAKE_C_FLAGS} ${ARMV8_CRC_COMPILE_FLAGS}")
+  target_compile_options(crc32 PRIVATE ${ARMV8_CRC_COMPILE_FLAGS})
+endif()
+if(HAVE_RISCV)
+  target_compile_options(crc32 PRIVATE ${SIMD_COMPILE_FLAGS})
+  if(HAVE_RISCV_ZBC)
+    target_compile_definitions(crc32 PRIVATE HAVE_RISCV_ZBC)
+  endif()
+  if(HAVE_RISCV_ZVBC)
+    target_compile_definitions(crc32 PRIVATE HAVE_RISCV_ZVBC)
+  endif()
 endif()
 target_link_libraries(crc32
   arch)
@@ -241,4 +312,14 @@ if(HAVE_KEYUTILS)
   set(parse_secret_srcs
     secret.c)
   add_library(parse_secret_objs OBJECT ${parse_secret_srcs})
+endif()
+
+# keyring.cc already guards its Linux Key Retention Service paths and falls
+# back to UnsupportedKeyring elsewhere, so build it everywhere - callers of
+# Keyring::get_best() are not Linux-only.  Only keyutils itself is optional.
+set(keyring_srcs
+  keyring.cc)
+add_library(keyring STATIC ${keyring_srcs})
+if(HAVE_KEYUTILS)
+  target_link_libraries(keyring keyutils::keyutils)
 endif()

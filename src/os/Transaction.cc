@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "os/Transaction.h"
 #include "common/Formatter.h"
@@ -52,13 +52,37 @@ void decode_str_set_to_bl(bufferlist::const_iterator& p,
 
 namespace ceph::os {
 
-void Transaction::dump(ceph::Formatter *f)
+void Transaction::remap_shard(shard_id_t new_shard) {
+  std::map<ghobject_t, uint32_t> new_object_index;
+  for (auto& [obj, idx] : object_index) {
+    ghobject_t new_obj = obj;
+    new_obj.shard_id = new_shard;
+    new_object_index[std::move(new_obj)] = idx;
+  }
+  object_index = std::move(new_object_index);
+  std::map<coll_t, uint32_t> new_coll_index;
+  for (auto& [coll, idx] : coll_index) {
+    spg_t pgid;
+    if (coll.is_pg(&pgid)) {
+      pgid.shard = new_shard;
+      new_coll_index[coll_t(pgid)] = idx;
+    } else if (coll.is_temp(&pgid)) {
+      pgid.shard = new_shard;
+      new_coll_index[coll_t(pgid).get_temp()] = idx;
+    } else {
+      new_coll_index[coll] = idx;
+    }
+  }
+  coll_index = std::move(new_coll_index);
+}
+
+void Transaction::dump(ceph::Formatter *f, uint64_t max_ops)
 {
   f->open_array_section("ops");
   iterator i = begin();
-  int op_num = 0;
+  uint64_t op_num = 0;
   bool stop_looping = false;
-  while (i.have_op() && !stop_looping) {
+  while (op_num < max_ops && i.have_op() && !stop_looping) {
     Transaction::Op *op = i.decode_op();
     f->open_object_section("op");
     f->dump_int("op_num", op_num);
@@ -86,7 +110,19 @@ void Transaction::dump(ceph::Formatter *f)
 	f->dump_stream("oid") << oid;
       }
       break;
-      
+
+    case Transaction::OP_TOUCH_TEMP:
+      {
+        coll_t cid = i.get_cid(op->cid);
+        const ghobject_t &oid = i.get_oid(op->oid);
+        const ghobject_t &dest_oid = i.get_oid(op->dest_oid);
+	f->dump_string("op_name", "touch_temp");
+	f->dump_stream("collection") << cid;
+	f->dump_stream("temp oid") << oid;
+        f->dump_stream("oid") << dest_oid;
+      }
+      break;
+
     case Transaction::OP_WRITE:
       {
         coll_t cid = i.get_cid(op->cid);
@@ -530,46 +566,50 @@ void Transaction::dump(ceph::Formatter *f)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
-void Transaction::generate_test_instances(list<Transaction*>& o)
+list<Transaction> Transaction::generate_test_instances()
 {
-  o.push_back(new Transaction);
+  list<Transaction> o;
 
-  Transaction *t = new Transaction;
-  t->nop();
-  o.push_back(t);
+  o.emplace_back();
+
+  Transaction t;
+  t.nop();
+  o.push_back(std::move(t));
   
-  t = new Transaction;
+  t = Transaction{};
   coll_t c(spg_t(pg_t(1,2), shard_id_t::NO_SHARD));
   coll_t c2(spg_t(pg_t(4,5), shard_id_t::NO_SHARD));
   ghobject_t o1(hobject_t("obj", "", 123, 456, -1, ""));
   ghobject_t o2(hobject_t("obj2", "", 123, 456, -1, ""));
   ghobject_t o3(hobject_t("obj3", "", 123, 456, -1, ""));
-  t->touch(c, o1);
+  t.touch(c, o1);
   bufferlist bl;
   bl.append("some data");
-  t->write(c, o1, 1, bl.length(), bl);
-  t->zero(c, o1, 22, 33);
-  t->truncate(c, o1, 99);
-  t->remove(c, o1);
-  o.push_back(t);
+  t.write(c, o1, 1, bl.length(), bl);
+  t.zero(c, o1, 22, 33);
+  t.truncate(c, o1, 99);
+  t.remove(c, o1);
+  o.push_back(std::move(t));
 
-  t = new Transaction;
-  t->setattr(c, o1, "key", bl);
+  t = Transaction{};
+  t.setattr(c, o1, "key", bl);
   map<string,bufferptr,less<>> m;
   m["a"] = buffer::copy("this", 4);
   m["b"] = buffer::copy("that", 4);
-  t->setattrs(c, o1, m);
-  t->rmattr(c, o1, "b");
-  t->rmattrs(c, o1);
+  t.setattrs(c, o1, m);
+  t.rmattr(c, o1, "b");
+  t.rmattrs(c, o1);
 
-  t->clone(c, o1, o2);
-  t->clone(c, o1, o3);
-  t->clone_range(c, o1, o2, 1, 12, 99);
+  t.clone(c, o1, o2);
+  t.clone(c, o1, o3);
+  t.clone_range(c, o1, o2, 1, 12, 99);
 
-  t->create_collection(c, 12);
-  t->collection_move_rename(c, o2, c2, o3);
-  t->remove_collection(c);
-  o.push_back(t);  
+  t.create_collection(c, 12);
+  t.collection_move_rename(c, o2, c2, o3);
+  t.remove_collection(c);
+  o.push_back(std::move(t));
+
+  return o;
 }
 
 ostream& operator<<(ostream& out, const Transaction& tx) {

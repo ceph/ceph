@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -17,10 +18,15 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <variant>
 
 #include "common/hobject.h"
-#include "osd/osd_types.h"
+#ifndef WITH_CRIMSON
 #include "osd/osd_internal_types.h"
+#else
+#include "crimson/osd/object_context.h"
+typedef crimson::osd::ObjectContextRef ObjectContextRef;
+#endif
 #include "common/interval_map.h"
 #include "common/inline_variant.h"
 
@@ -52,7 +58,7 @@ public:
 	hobject_t source; // must be temp object
       };
     };
-    using InitType = boost::variant<
+    using InitType = std::variant<
       Init::None,
       Init::Create,
       Init::Clone,
@@ -88,16 +94,16 @@ public:
       return delete_first;
     }
     bool is_delete() const {
-      return boost::get<Init::None>(&init_type) != nullptr && delete_first;
+      return std::holds_alternative<Init::None>(init_type) && delete_first;
     }
     bool is_none() const {
-      return boost::get<Init::None>(&init_type) != nullptr && !delete_first;
+      return std::holds_alternative<Init::None>(init_type) && !delete_first;
     }
     bool is_fresh_object() const {
-      return boost::get<Init::None>(&init_type) == nullptr;
+      return !std::holds_alternative<Init::None>(init_type);
     }
     bool is_rename() const {
-      return boost::get<Init::Rename>(&init_type) != nullptr;
+      return std::holds_alternative<Init::Rename>(init_type);
     }
     bool has_source(hobject_t *source = nullptr) const {
       return match(
@@ -131,7 +137,6 @@ public:
 
     std::map<std::string, std::optional<ceph::buffer::list> > attr_updates;
 
-    enum class OmapUpdateType {Remove, Insert, RemoveRange};
     std::vector<std::pair<OmapUpdateType, ceph::buffer::list> > omap_updates;
 
     std::optional<ceph::buffer::list> omap_header;
@@ -160,7 +165,7 @@ public:
 	uint64_t len;
       };
     };
-    using BufferUpdateType = boost::variant<
+    using BufferUpdateType = std::variant<
       BufferUpdate::Write,
       BufferUpdate::Zero,
       BufferUpdate::CloneRange>;
@@ -205,12 +210,11 @@ public:
 	return match(
 	  left,
 	  [&](const BufferUpdate::Write &w) -> bool {
-	    auto r = boost::get<BufferUpdate::Write>(&right);
+	    auto r = std::get_if<BufferUpdate::Write>(&right);
 	    return r != nullptr && (w.fadvise_flags == r->fadvise_flags);
 	  },
 	  [&](const BufferUpdate::Zero &) -> bool {
-	    auto r = boost::get<BufferUpdate::Zero>(&right);
-	    return r != nullptr;
+	    return std::holds_alternative<BufferUpdate::Zero>(right);
 	  },
 	  [&](const BufferUpdate::CloneRange &c) -> bool {
 	    return false;
@@ -222,15 +226,15 @@ public:
 	return match(
 	  left,
 	  [&](const BufferUpdate::Write &w) -> BufferUpdateType {
-	    auto r = boost::get<BufferUpdate::Write>(&right);
+	    auto r = std::get_if<BufferUpdate::Write>(&right);
 	    ceph_assert(r && w.fadvise_flags == r->fadvise_flags);
 	    ceph::buffer::list bl = w.buffer;
 	    bl.append(r->buffer);
 	    return BufferUpdate::Write{bl, w.fadvise_flags};
 	  },
 	  [&](const BufferUpdate::Zero &z) -> BufferUpdateType {
-	    auto r = boost::get<BufferUpdate::Zero>(&right);
-	    ceph_assert(r);
+	    auto r = std::get_if<BufferUpdate::Zero>(&right);
+	    ceph_assert(r != nullptr);
 	    return BufferUpdate::Zero{z.len + r->len};
 	  },
 	  [&](const BufferUpdate::CloneRange &c) -> BufferUpdateType {
@@ -319,16 +323,16 @@ public:
 
   void update_snaps(
     const hobject_t &hoid,         ///< [in] object for snaps
-    const std::set<snapid_t> &old_snaps,///< [in] old snaps value
-    const std::set<snapid_t> &new_snaps ///< [in] new snaps value
+    std::set<snapid_t> &&old_snaps,///< [in] old snaps value
+    std::set<snapid_t> &&new_snaps ///< [in] new snaps value
     ) {
     auto &op = get_object_op(hoid);
     ceph_assert(!op.updated_snaps);
     ceph_assert(op.buffer_updates.empty());
     ceph_assert(!op.truncate);
     op.updated_snaps = make_pair(
-      old_snaps,
-      new_snaps);
+      std::move(old_snaps),
+      std::move(new_snaps));
   }
 
   /// Clears, truncates
@@ -450,7 +454,7 @@ public:
     auto &op = get_object_op_for_modify(hoid);
     op.omap_updates.emplace_back(
       std::make_pair(
-	ObjectOperation::OmapUpdateType::Insert,
+	OmapUpdateType::Insert,
 	keys_bl));
   }
   void omap_setkeys(
@@ -469,7 +473,7 @@ public:
     auto &op = get_object_op_for_modify(hoid);
     op.omap_updates.emplace_back(
       std::make_pair(
-	ObjectOperation::OmapUpdateType::Remove,
+	OmapUpdateType::Remove,
 	keys_bl));
   }
   void omap_rmkeys(
@@ -488,7 +492,7 @@ public:
     auto &op = get_object_op_for_modify(hoid);
     op.omap_updates.emplace_back(
       std::make_pair(
-	ObjectOperation::OmapUpdateType::RemoveRange,
+	OmapUpdateType::RemoveRange,
 	range_bl));
   }
   void omap_rmkeyrange(
@@ -527,6 +531,160 @@ public:
     const hobject_t &hoid ///< [in] obj to which we are doing nothing
     ) {
     get_object_op_for_modify(hoid);
+  }
+
+  void dump(ceph::Formatter *f) const {
+    f->open_array_section("ops");
+    int op_num = 0;
+    for (const auto &[hoid, op] : op_map) {
+      f->open_object_section("op");
+      f->dump_int("op_num", op_num);
+      f->dump_stream("object") << hoid;
+
+      // Dump init_type
+      match(
+        op.init_type,
+        [&](const ObjectOperation::Init::None &) {
+          if (op.delete_first) {
+            f->dump_string("init_type", "delete");
+          } else {
+            f->dump_string("init_type", "none");
+          }
+        },
+        [&](const ObjectOperation::Init::Create &) {
+          f->dump_string("init_type", "create");
+        },
+        [&](const ObjectOperation::Init::Clone &c) {
+          f->dump_string("init_type", "clone");
+          f->dump_stream("clone_source") << c.source;
+        },
+        [&](const ObjectOperation::Init::Rename &r) {
+          f->dump_string("init_type", "rename");
+          f->dump_stream("rename_source") << r.source;
+        });
+
+      f->dump_bool("delete_first", op.delete_first);
+
+      // Dump clear_omap
+      if (op.clear_omap) {
+        f->dump_bool("clear_omap", true);
+      }
+
+      // Dump truncate
+      if (op.truncate) {
+        f->open_object_section("truncate");
+        f->dump_unsigned("lowest", op.truncate->first);
+        f->dump_unsigned("final_size", op.truncate->second);
+        f->close_section();
+      }
+
+      // Dump attr_updates
+      if (!op.attr_updates.empty()) {
+        f->open_object_section("attr_updates");
+        for (const auto &[key, val] : op.attr_updates) {
+          if (val) {
+            f->dump_unsigned(key.c_str(), val->length());
+          } else {
+            f->dump_string(key.c_str(), "remove");
+          }
+        }
+        f->close_section();
+      }
+
+      // Dump omap_updates
+      if (!op.omap_updates.empty()) {
+        f->open_array_section("omap_updates");
+        for (const auto &[type, bl] : op.omap_updates) {
+          f->open_object_section("omap_update");
+          switch (type) {
+            case OmapUpdateType::Remove:
+              f->dump_string("type", "remove");
+              break;
+            case OmapUpdateType::Insert:
+              f->dump_string("type", "insert");
+              break;
+            case OmapUpdateType::RemoveRange:
+              f->dump_string("type", "remove_range");
+              break;
+          }
+          f->dump_unsigned("data_length", bl.length());
+          f->close_section();
+        }
+        f->close_section();
+      }
+
+      // Dump omap_header
+      if (op.omap_header) {
+        f->dump_unsigned("omap_header_length", op.omap_header->length());
+      }
+
+      // Dump updated_snaps
+      if (op.updated_snaps) {
+        f->open_object_section("updated_snaps");
+        f->open_array_section("old_snaps");
+        for (const auto &snap : op.updated_snaps->first) {
+          f->dump_unsigned("snap", snap);
+        }
+        f->close_section();
+        f->open_array_section("new_snaps");
+        for (const auto &snap : op.updated_snaps->second) {
+          f->dump_unsigned("snap", snap);
+        }
+        f->close_section();
+        f->close_section();
+      }
+
+      // Dump alloc_hint
+      if (op.alloc_hint) {
+        f->open_object_section("alloc_hint");
+        f->dump_unsigned("expected_object_size", op.alloc_hint->expected_object_size);
+        f->dump_unsigned("expected_write_size", op.alloc_hint->expected_write_size);
+        f->dump_unsigned("flags", op.alloc_hint->flags);
+        f->close_section();
+      }
+
+      // Dump buffer_updates
+      if (!op.buffer_updates.empty()) {
+        f->open_array_section("buffer_updates");
+        for (const auto &it : op.buffer_updates) {
+          f->open_object_section("buffer_update");
+          f->dump_unsigned("offset", it.get_off());
+          f->dump_unsigned("length", it.get_len());
+          const auto &update = it.get_val();
+          match(
+            update,
+            [&](const ObjectOperation::BufferUpdate::Write &w) {
+              f->dump_string("type", "write");
+              f->dump_unsigned("buffer_length", w.buffer.length());
+              f->dump_unsigned("fadvise_flags", w.fadvise_flags);
+            },
+            [&](const ObjectOperation::BufferUpdate::Zero &z) {
+              f->dump_string("type", "zero");
+              f->dump_unsigned("zero_length", z.len);
+            },
+            [&](const ObjectOperation::BufferUpdate::CloneRange &c) {
+              f->dump_string("type", "clone_range");
+              f->dump_stream("from") << c.from;
+              f->dump_unsigned("from_offset", c.offset);
+              f->dump_unsigned("clone_length", c.len);
+            });
+          f->close_section();
+        }
+        f->close_section();
+      }
+
+      f->close_section();
+      op_num++;
+    }
+    f->close_section();
+  }
+
+  friend inline std::ostream& operator<<(std::ostream& out, const PGTransaction& t) {
+    Formatter *f = Formatter::create("json");
+    t.dump(f);
+    f->flush(out);
+    delete f;
+    return out;
   }
 
   /* Calls t() on all pair<hobject_t, ObjectOperation> & such that clone/rename

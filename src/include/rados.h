@@ -172,6 +172,9 @@ extern const char *ceph_osd_state_name(int s);
 #define CEPH_OSDMAP_PURGED_SNAPDIRS  (1<<20) /* osds have converted snapsets */
 #define CEPH_OSDMAP_NOSNAPTRIM       (1<<21) /* disable snap trimming */
 #define CEPH_OSDMAP_PGLOG_HARDLIMIT  (1<<22) /* put a hard limit on pg log length */
+#define CEPH_OSDMAP_NOAUTOSCALE      (1<<23)  /* block pg autoscale */
+#define CEPH_OSDMAP_STRETCH_ZONES    (1<<24)  /* pools may span zones; set at the upgrade commit */
+#define CEPH_OSDMAP_REQUIRE_POOL_MIGRATION (1<<25) /* clients must be able to follow a pool migration */
 
 /* these are hidden in 'ceph status' view */
 #define CEPH_OSDMAP_SEMIHIDDEN_FLAGS (CEPH_OSDMAP_REQUIRE_JEWEL|	\
@@ -180,7 +183,9 @@ extern const char *ceph_osd_state_name(int s);
 				      CEPH_OSDMAP_RECOVERY_DELETES |	\
 				      CEPH_OSDMAP_SORTBITWISE |		\
 				      CEPH_OSDMAP_PURGED_SNAPDIRS |     \
-                                      CEPH_OSDMAP_PGLOG_HARDLIMIT)
+                                      CEPH_OSDMAP_PGLOG_HARDLIMIT |     \
+                                      CEPH_OSDMAP_STRETCH_ZONES |       \
+                                      CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)
 #define CEPH_OSDMAP_LEGACY_REQUIRE_FLAGS (CEPH_OSDMAP_REQUIRE_JEWEL |	\
 					  CEPH_OSDMAP_REQUIRE_KRAKEN |	\
 					  CEPH_OSDMAP_REQUIRE_LUMINOUS)
@@ -206,7 +211,11 @@ extern const char *ceph_osd_state_name(int s);
 #define CEPH_RELEASE_PACIFIC    16
 #define CEPH_RELEASE_QUINCY     17
 #define CEPH_RELEASE_REEF       18
-#define CEPH_RELEASE_MAX        19  /* highest + 1 */
+#define CEPH_RELEASE_SQUID      19
+#define CEPH_RELEASE_TENTACLE   20
+#define CEPH_RELEASE_UMBRELLA   21
+#define CEPH_RELEASE_VAMPIRE    22
+#define CEPH_RELEASE_MAX        23  /* highest + 1 */
 
 /*
  * The error code to return when an OSD can't handle a write
@@ -262,7 +271,12 @@ extern const char *ceph_osd_state_name(int s);
 	f(LIST_WATCHERS, __CEPH_OSD_OP(RD, DATA, 9),	"list-watchers")    \
 									    \
 	f(LIST_SNAPS,	__CEPH_OSD_OP(RD, DATA, 10),	"list-snaps")	    \
-									    \
+										\
+	/* deprecated: use GET_INTERNAL_VERSIONS_V2 instead */ \
+	f(GET_INTERNAL_VERSIONS, __CEPH_OSD_OP(RD, DATA, 33), "get-internal-versions") \
+                                                                            \
+	f(GET_INTERNAL_VERSIONS_V2, __CEPH_OSD_OP(RD, DATA, 34), "get-internal-versions-v2") \
+										\
 	/* sync */							    \
 	f(SYNC_READ,	__CEPH_OSD_OP(RD, DATA, 11),	"sync_read")	    \
 									    \
@@ -367,7 +381,9 @@ extern const char *ceph_osd_state_name(int s);
 	f(PG_HITSET_GET, __CEPH_OSD_OP(RD, PG, 4),	"pg-hitset-get")    \
 	f(PGNLS,	__CEPH_OSD_OP(RD, PG, 5),	"pgnls")	    \
 	f(PGNLS_FILTER,	__CEPH_OSD_OP(RD, PG, 6),	"pgnls-filter")     \
-	f(SCRUBLS, __CEPH_OSD_OP(RD, PG, 7), "scrubls")
+	f(SCRUBLS,      __CEPH_OSD_OP(RD, PG, 7),       "scrubls")          \
+	f(PG_POOL_MIGRATION_RESERVE, __CEPH_OSD_OP(WR, PG, 8), "pg-pool-migration-reserve") \
+	f(PG_POOL_MIGRATION_RELEASE, __CEPH_OSD_OP(WR, PG, 9), "pg-pool-migration-release") \
 
 enum {
 #define GENERATE_ENUM_ENTRY(op, opcode, str)	CEPH_OSD_OP_##op = (opcode),
@@ -478,7 +494,13 @@ enum {
 	CEPH_OSD_FLAG_IGNORE_REDIRECT = 0x2000000,  /* ignore redirection */
 	CEPH_OSD_FLAG_RETURNVEC = 0x4000000, /* allow overall result >= 0, and return >= 0 and buffer for each op in opvec */
 	CEPH_OSD_FLAG_SUPPORTSPOOLEIO = 0x8000000,   /* client understands pool EIO flag */
+	CEPH_OSD_FLAG_EC_DIRECT_READ = 0x10000000,  /* Erasure code doing a partial read direct to OSD. */
+	CEPH_OSD_FLAG_FAIL_ON_EAGAIN = 0x20000000,  /* -EAGAIN will not retry, but fail IO. */
+	CEPH_OSD_FLAG_FORCE_OSD = 0x40000000,  /* osd field contains a forced target. */
 };
+
+// Indicates an IO which is direct-to-OSD and may not be on the primary.
+#define CEPH_OSD_FLAGS_DIRECT_READ (CEPH_OSD_FLAG_BALANCE_READS | CEPH_OSD_FLAG_LOCALIZE_READS | CEPH_OSD_FLAG_EC_DIRECT_READ)
 
 enum {
 	CEPH_OSD_OP_FLAG_EXCL = 0x1,      /* EXCL object create */
@@ -489,12 +511,18 @@ enum {
 	CEPH_OSD_OP_FLAG_FADVISE_DONTNEED   = 0x20,/* data will not be accessed in the near future */
 	CEPH_OSD_OP_FLAG_FADVISE_NOCACHE   = 0x40, /* data will be accessed only once by this client */
 	CEPH_OSD_OP_FLAG_WITH_REFERENCE   = 0x80, /* need reference couting */
-	CEPH_OSD_OP_FLAG_BYPASS_CLEAN_CACHE = 0x100, /* bypass ObjectStore cache, mainly for deep-scrub */
+	CEPH_OSD_OP_FLAG_SCRUB = 0x100,	/* hint ObjectStore for deep-scrub ops
+									 * Marks op as scrub or deep-scrub operations.
+									 * This flag allows ObjectStore to identify scrub-originated ops
+									 * and handle them separately from normal ops,
+									 * apply scrub-specific behavior (e.g. bypassing clean cache)
+									 */
 };
 
 #define EOLDSNAPC    85  /* ORDERSNAP flag set; writer has old snapc*/
 #define EBLOCKLISTED 108 /* blocklisted */
 #define EBLACKLISTED 108 /* deprecated */
+#define EQUARANTINED 1000
 
 /* xattr comparison */
 enum {
@@ -519,15 +547,21 @@ enum {
 						     * cloneid */
 	CEPH_OSD_COPY_FROM_FLAG_RWORDERED = 16, /* order with write */
 	CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ = 32, /* use provided truncate_{seq,size} (copy-from2 only) */
+	CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION = 64, /* pool migration copy */
+	CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION_HAS_RES = 128, /* pool migration copy which must have reservations */
+	CEPH_OSD_COPY_FROM_FLAG2_POOL_MIGRATION_HAS_CLONES = 256, /* pool migration copy head object and update snapset */
 };
 
-#define CEPH_OSD_COPY_FROM_FLAGS			\
-	(CEPH_OSD_COPY_FROM_FLAG_FLUSH |		\
-	 CEPH_OSD_COPY_FROM_FLAG_IGNORE_OVERLAY |	\
-	 CEPH_OSD_COPY_FROM_FLAG_IGNORE_CACHE |		\
-	 CEPH_OSD_COPY_FROM_FLAG_MAP_SNAP_CLONE |	\
-	 CEPH_OSD_COPY_FROM_FLAG_RWORDERED |		\
-	 CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ)
+#define CEPH_OSD_COPY_FROM_FLAGS                            \
+	(CEPH_OSD_COPY_FROM_FLAG_FLUSH |                    \
+	 CEPH_OSD_COPY_FROM_FLAG_IGNORE_OVERLAY |           \
+	 CEPH_OSD_COPY_FROM_FLAG_IGNORE_CACHE |             \
+	 CEPH_OSD_COPY_FROM_FLAG_MAP_SNAP_CLONE |           \
+	 CEPH_OSD_COPY_FROM_FLAG_RWORDERED |                \
+	 CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ |             \
+	 CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION |           \
+	 CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION_HAS_RES |   \
+	 CEPH_OSD_COPY_FROM_FLAG2_POOL_MIGRATION_HAS_CLONES)
 
 enum {
 	CEPH_OSD_TMAP2OMAP_NULLOK = 1,
@@ -562,6 +596,7 @@ enum {
 	CEPH_OSD_ALLOC_HINT_FLAG_LONGLIVED = 128,
 	CEPH_OSD_ALLOC_HINT_FLAG_COMPRESSIBLE = 256,
 	CEPH_OSD_ALLOC_HINT_FLAG_INCOMPRESSIBLE = 512,
+	CEPH_OSD_ALLOC_HINT_FLAG_LOG = 1024,
 };
 
 const char *ceph_osd_alloc_hint_flag_name(int f);
@@ -637,6 +672,7 @@ struct ceph_osd_op {
 			 * ceph_osd_op::flags.
 			 */
 			__le32 src_fadvise_flags;
+			__le32 flags2; /* CEPH_OSD_COPY_FROM_FLAG2_* */
 		} __attribute__ ((packed)) copy_from;
 		struct {
 			struct ceph_timespec stamp;
@@ -660,6 +696,10 @@ struct ceph_osd_op {
 			__le32 chunk_size;
 			__u8 type;              /* CEPH_OSD_CHECKSUM_OP_TYPE_* */
 		} __attribute__ ((packed)) checksum;
+		struct {
+		        __le64 num_bytes;
+		        __le64 num_objects;
+		} __attribute__ ((packed)) pool_migration_reserve;
 	} __attribute__ ((packed));
 	__le32 payload_len;
 } __attribute__ ((packed));

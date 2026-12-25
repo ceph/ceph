@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 #include <errno.h>
 #include <map>
 #include <sstream>
@@ -16,10 +17,15 @@
 #include "include/scope_guard.h"
 #include "include/stringify.h"
 #include "common/Checksummer.h"
+#include "common/config_proxy.h" // for class ConfigProxy
 #include "mds/mdstypes.h"
 #include "global/global_context.h"
 #include "test/librados/testcase_cxx.h"
 #include "test/librados/test_cxx.h"
+#include "test/librados/test_pool_types.h"
+#include "cls/version/cls_version_ops.h"
+#include "cls/rbd/cls_rbd_types.h"
+#include "erasure-code/consistency/RadosCommands.h"
 
 #include "crimson_utils.h"
 
@@ -34,11 +40,11 @@ TEST(LibRadosMiscVersion, VersionPP) {
   Rados::version(&major, &minor, &extra);
 }
 
-TEST_F(LibRadosMiscPP, WaitOSDMapPP) {
+TEST_P(LibRadosMiscPP, WaitOSDMapPP) {
   ASSERT_EQ(0, cluster.wait_for_latest_osdmap());
 }
 
-TEST_F(LibRadosMiscPP, LongNamePP) {
+TEST_P(LibRadosMiscPP, LongNamePP) {
   bufferlist bl;
   bl.append("content");
   int maxlen = g_conf()->osd_max_object_name_len;
@@ -49,7 +55,8 @@ TEST_F(LibRadosMiscPP, LongNamePP) {
   ASSERT_EQ(-ENAMETOOLONG, ioctx.write(string(maxlen*2, 'a').c_str(), bl, bl.length(), 0));
 }
 
-TEST_F(LibRadosMiscPP, LongLocatorPP) {
+TEST_P(LibRadosMiscPP, LongLocatorPP) {
+  SKIP_IF_CRIMSON();
   bufferlist bl;
   bl.append("content");
   int maxlen = g_conf()->osd_max_object_name_len;
@@ -90,7 +97,7 @@ TEST_F(LibRadosMiscPP, LongLocatorPP) {
       bl, bl.length(), 0));
 }
 
-TEST_F(LibRadosMiscPP, LongNSpacePP) {
+TEST_P(LibRadosMiscPP, LongNSpacePP) {
   bufferlist bl;
   bl.append("content");
   int maxlen = g_conf()->osd_max_object_namespace_len;
@@ -131,7 +138,7 @@ TEST_F(LibRadosMiscPP, LongNSpacePP) {
       bl, bl.length(), 0));
 }
 
-TEST_F(LibRadosMiscPP, LongAttrNamePP) {
+TEST_P(LibRadosMiscPP, LongAttrNamePP) {
   bufferlist bl;
   bl.append("content");
   int maxlen = g_conf()->osd_max_attr_name_len;
@@ -142,11 +149,11 @@ TEST_F(LibRadosMiscPP, LongAttrNamePP) {
   ASSERT_EQ(-ENAMETOOLONG, ioctx.setxattr("bigattrobj", string(maxlen*2, 'a').c_str(), bl));
 }
 
-TEST_F(LibRadosMiscPP, ExecPP) {
+TEST_P(LibRadosMiscPP, ExecPP) {
   bufferlist bl;
   ASSERT_EQ(0, ioctx.write("foo", bl, 0, 0));
   bufferlist bl2, out;
-  int r = ioctx.exec("foo", "rbd", "get_all_features", bl2, out);
+  int r = ioctx.exec("foo", cls::rbd::method::get_all_features, bl2, out);
   ASSERT_EQ(0, r);
   auto iter = out.cbegin();
   uint64_t all_features;
@@ -161,7 +168,7 @@ void set_completion_complete(rados_completion_t cb, void *arg)
   *my_aio_complete = true;
 }
 
-TEST_F(LibRadosMiscPP, BadFlagsPP) {
+TEST_P(LibRadosMiscPP, BadFlagsPP) {
   unsigned badflags = CEPH_OSD_FLAG_PARALLELEXEC;
   {
     bufferlist bl;
@@ -173,7 +180,7 @@ TEST_F(LibRadosMiscPP, BadFlagsPP) {
   }
 }
 
-TEST_F(LibRadosMiscPP, Operate1PP) {
+TEST_P(LibRadosMiscPP, Operate1PP) {
   ObjectWriteOperation o;
   {
     bufferlist bl;
@@ -213,7 +220,7 @@ TEST_F(LibRadosMiscPP, Operate1PP) {
   ASSERT_EQ(-ECANCELED, ioctx.operate("foo", &o3));
 }
 
-TEST_F(LibRadosMiscPP, Operate2PP) {
+TEST_P(LibRadosMiscPP, Operate2PP) {
   ObjectWriteOperation o;
   {
     bufferlist bl;
@@ -234,7 +241,7 @@ TEST_F(LibRadosMiscPP, Operate2PP) {
   ASSERT_EQ(0U, size);
 }
 
-TEST_F(LibRadosMiscPP, BigObjectPP) {
+TEST_P(LibRadosMiscPP, BigObjectPP) {
   bufferlist bl;
   bl.append("abcdefg");
   ASSERT_EQ(0, ioctx.write("foo", bl, bl.length(), 0));
@@ -266,7 +273,7 @@ TEST_F(LibRadosMiscPP, BigObjectPP) {
 #endif
 }
 
-TEST_F(LibRadosMiscPP, AioOperatePP) {
+TEST_P(LibRadosMiscPP, AioOperatePP) {
   bool my_aio_complete = false;
   AioCompletion *my_completion = cluster.aio_create_completion(
 	  (void*)&my_aio_complete, set_completion_complete);
@@ -300,7 +307,7 @@ TEST_F(LibRadosMiscPP, AioOperatePP) {
   ASSERT_EQ(1024U, size);
 }
 
-TEST_F(LibRadosMiscPP, AssertExistsPP) {
+TEST_P(LibRadosMiscPP, AssertExistsPP) {
   char buf[64];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -315,7 +322,7 @@ TEST_F(LibRadosMiscPP, AssertExistsPP) {
   ASSERT_EQ(-EEXIST, ioctx.create("asdffoo", true));
 }
 
-TEST_F(LibRadosMiscPP, AssertVersionPP) {
+TEST_P(LibRadosMiscPP, AssertVersionPP) {
   char buf[64];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -343,7 +350,7 @@ TEST_F(LibRadosMiscPP, AssertVersionPP) {
   ASSERT_EQ(0, ioctx.operate("asdfbar", &op3));
 }
 
-TEST_F(LibRadosMiscPP, BigAttrPP) {
+TEST_P(LibRadosMiscPP, BigAttrPP) {
   char buf[64];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -382,7 +389,130 @@ TEST_F(LibRadosMiscPP, BigAttrPP) {
   }
 }
 
-TEST_F(LibRadosMiscPP, CopyPP) {
+// SeaStore keeps one xattr or omap entry only if key + value is at most
+// 16,382 B, and one omap key only if it is at most 2,030 B. It keeps the
+// omap header as an xattr with the 11 B key "omap_header".
+namespace {
+constexpr size_t large_entry_max_kv = 16382;  // get_max_kv_length()
+constexpr size_t large_entry_max_key = 2030;  // get_max_key_length()
+constexpr size_t large_entry_max_header = large_entry_max_kv - 11;
+
+bufferlist make_filled_bl(size_t len, char c)
+{
+  bufferlist bl;
+  bl.append(std::string(len, c));
+  return bl;
+}
+
+// The OSD applies its own osd_max_attr_size, which can differ from the
+// client's, so ask the primary OSD of the object. 0 means no limit.
+void get_osd_max_attr_size(Rados &cluster, IoCtx &ioctx,
+                           const std::string &oid, uint64_t *max_attr_size)
+{
+  ceph::consistency::RadosCommands rados_commands(cluster);
+  const int primary = rados_commands.get_primary_osd(
+    ioctx.get_pool_name(), oid, ioctx.get_namespace());
+  bufferlist outbl;
+  ASSERT_EQ(0, cluster.osd_command(
+    primary,
+    R"({"prefix": "config get", "var": "osd_max_attr_size"})",
+    {}, &outbl, nullptr));
+  std::smatch m;
+  const std::string out = outbl.to_str();
+  ASSERT_TRUE(std::regex_search(
+    out, m, std::regex(R"("osd_max_attr_size"\s*:\s*"?(\d+))"))) << out;
+  *max_attr_size = std::stoull(m[1].str());
+}
+
+void check_xattr_set(IoCtx &ioctx, const std::string &oid,
+                     const std::string &name, bufferlist bl)
+{
+  bufferlist got;
+  ASSERT_EQ(0, ioctx.setxattr(oid, name.c_str(), bl));
+  ASSERT_EQ((int)bl.length(), ioctx.getxattr(oid, name.c_str(), got));
+  ASSERT_TRUE(bl.contents_equal(got));
+}
+
+void check_omap_set(IoCtx &ioctx, const std::string &oid,
+                    const std::map<std::string, bufferlist> &to_set)
+{
+  ASSERT_EQ(0, ioctx.omap_set(oid, to_set));
+  std::set<std::string> keys;
+  for (auto &[k, v] : to_set) {
+    keys.insert(k);
+  }
+  std::map<std::string, bufferlist> got;
+  ASSERT_EQ(0, ioctx.omap_get_vals_by_keys(oid, keys, &got));
+  ASSERT_EQ(to_set.size(), got.size());
+  for (auto &[k, v] : to_set) {
+    ASSERT_TRUE(v.contents_equal(got[k])) << "key length " << k.size();
+  }
+}
+
+void check_omap_header_set(IoCtx &ioctx, const std::string &oid,
+                           const bufferlist &bl)
+{
+  bufferlist got;
+  ASSERT_EQ(0, ioctx.omap_set_header(oid, bl));
+  ASSERT_EQ(0, ioctx.omap_get_header(oid, &got));
+  ASSERT_TRUE(bl.contents_equal(got));
+}
+} // anonymous namespace
+
+// Entries at the SeaStore limit. All object stores must keep them.
+TEST_P(LibRadosMiscPP, LargeEntryAtLimitPP) {
+  const std::string oid = "large_entry_at_limit";
+  ASSERT_EQ(0, ioctx.create(oid, true));
+
+  // xattr: the OSD stores the name as "_" + name
+  uint64_t max_attr_size = 0;
+  ASSERT_NO_FATAL_FAILURE(
+    get_osd_max_attr_size(cluster, ioctx, oid, &max_attr_size));
+  const std::string name = "a";
+  bufferlist xattr_bl = make_filled_bl(
+    large_entry_max_kv - 1 - name.size(), 'a');
+  if (max_attr_size == 0 || xattr_bl.length() <= max_attr_size) {
+    ASSERT_NO_FATAL_FAILURE(check_xattr_set(ioctx, oid, name, xattr_bl));
+  }
+
+  const std::string key(16, 'k');
+  ASSERT_NO_FATAL_FAILURE(check_omap_set(ioctx, oid, {
+    {key, make_filled_bl(large_entry_max_kv - key.size(), 'v')},
+    {std::string(large_entry_max_key, 'l'), make_filled_bl(1, 'v')}}));
+
+  ASSERT_NO_FATAL_FAILURE(check_omap_header_set(
+    ioctx, oid, make_filled_bl(large_entry_max_header, 'h')));
+}
+
+// Entries above the SeaStore limit. Classic keeps them.
+TEST_P(LibRadosMiscPP, LargeEntryOverLimitPP) {
+  // SeaStore cannot keep them yet: the crimson OSD returns -EFBIG/-ENAMETOOLONG
+  SKIP_IF_CRIMSON();
+  const std::string oid = "large_entry_over_limit";
+  ASSERT_EQ(0, ioctx.create(oid, true));
+
+  uint64_t max_attr_size = 0;
+  ASSERT_NO_FATAL_FAILURE(
+    get_osd_max_attr_size(cluster, ioctx, oid, &max_attr_size));
+  bufferlist xattr_bl = make_filled_bl(20 << 10, 'b');
+  if (max_attr_size == 0 || xattr_bl.length() <= max_attr_size) {
+    ASSERT_NO_FATAL_FAILURE(check_xattr_set(ioctx, oid, "b", xattr_bl));
+  }
+
+  // value too large, and key too large
+  ASSERT_NO_FATAL_FAILURE(check_omap_set(ioctx, oid, {
+    {"small", make_filled_bl(8, 's')},
+    {"m", make_filled_bl(20 << 10, 'v')},
+    {std::string(3 << 10, 'n'), make_filled_bl(1, 'v')}}));
+
+  for (size_t len : {large_entry_max_header + 1, size_t(20 << 10)}) {
+    ASSERT_NO_FATAL_FAILURE(
+      check_omap_header_set(ioctx, oid, make_filled_bl(len, 'i')))
+      << "len = " << len;
+  }
+}
+
+TEST_P(LibRadosMiscPP, CopyPP) {
   SKIP_IF_CRIMSON();
   bufferlist bl, x;
   bl.append("hi there");
@@ -473,22 +603,26 @@ public:
   ~LibRadosTwoPoolsECPP() override {};
 protected:
   static void SetUpTestCase() {
-    pool_name = get_temp_pool_name();
-    ASSERT_EQ("", create_one_ec_pool_pp(pool_name, s_cluster));
+    SKIP_IF_CRIMSON();
+    pool_name_default = get_temp_pool_name();
+    pool_name_fast = get_temp_pool_name();
     src_pool_name = get_temp_pool_name();
+    ASSERT_EQ("", connect_cluster_pp(s_cluster));
     ASSERT_EQ(0, s_cluster.pool_create(src_pool_name.c_str()));
 
-    librados::IoCtx ioctx;
-    ASSERT_EQ(0, s_cluster.ioctx_create(pool_name.c_str(), ioctx));
-    ioctx.application_enable("rados", true);
+    ASSERT_EQ("", create_ec_pool_pp(pool_name_default, s_cluster, false));
+    ASSERT_EQ("", create_ec_pool_pp(pool_name_fast, s_cluster, true));
 
-    librados::IoCtx src_ioctx;
-    ASSERT_EQ(0, s_cluster.ioctx_create(src_pool_name.c_str(), src_ioctx));
-    src_ioctx.application_enable("rados", true);
+    librados::IoCtx ioctx;
+    ASSERT_EQ(0, s_cluster.ioctx_create(src_pool_name.c_str(), ioctx));
+    ioctx.application_enable("rados", true);
   }
   static void TearDownTestCase() {
-    ASSERT_EQ(0, s_cluster.pool_delete(src_pool_name.c_str()));
-    ASSERT_EQ(0, destroy_one_ec_pool_pp(pool_name, s_cluster));
+    SKIP_IF_CRIMSON();
+    for (const std::string& pool_name : {pool_name_default, pool_name_fast, src_pool_name}) {
+      ASSERT_EQ(0, destroy_pool_pp(pool_name, s_cluster));
+    }
+    s_cluster.shutdown();
   }
   static std::string src_pool_name;
 
@@ -516,12 +650,17 @@ protected:
 std::string LibRadosTwoPoolsECPP::src_pool_name;
 
 //copy_from between ecpool and no-ecpool.
-TEST_F(LibRadosTwoPoolsECPP, CopyFrom) {
+TEST_P(LibRadosTwoPoolsECPP, CopyFrom) {
   SKIP_IF_CRIMSON();
   bufferlist z;
   z.append_zero(4194304*2);
   bufferlist b;
   b.append("copyfrom");
+
+  // Check if target pool supports omap
+  bool target_supports_omap = false;
+  ASSERT_EQ(0, ceph::test::get_pool_supports_omap(
+    cluster, ioctx.get_pool_name(), &target_supports_omap));
 
   // create big object w/ omapheader
   {
@@ -530,7 +669,8 @@ TEST_F(LibRadosTwoPoolsECPP, CopyFrom) {
     version_t uv = src_ioctx.get_last_version();
     ObjectWriteOperation op;
     op.copy_from("foo", src_ioctx, uv, 0);
-    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("foo.copy", &op));
+    int expected = target_supports_omap ? 0 : -EOPNOTSUPP;
+    ASSERT_EQ(expected, ioctx.operate("foo.copy", &op));
   }
 
   // same with small object
@@ -539,13 +679,14 @@ TEST_F(LibRadosTwoPoolsECPP, CopyFrom) {
     version_t uv = src_ioctx.get_last_version();
     ObjectWriteOperation op;
     op.copy_from("bar", src_ioctx, uv, 0);
-    ASSERT_EQ(-EOPNOTSUPP, ioctx.operate("bar.copy", &op));
+    int expected = target_supports_omap ? 0 : -EOPNOTSUPP;
+    ASSERT_EQ(expected, ioctx.operate("bar.copy", &op));
   }
 }
 
-TEST_F(LibRadosMiscPP, CopyScrubPP) {
+TEST_P(LibRadosMiscPP, CopyScrubPP) {
   SKIP_IF_CRIMSON();
-  bufferlist inbl, bl, x;
+  bufferlist bl, x;
   for (int i=0; i<100; ++i)
     x.append("barrrrrrrrrrrrrrrrrrrrrrrrrr");
   bl.append(buffer::create(g_conf()->osd_copyfrom_max_chunk * 3));
@@ -586,7 +727,7 @@ TEST_F(LibRadosMiscPP, CopyScrubPP) {
       ss << "{\"prefix\": \"pg deep-scrub\", \"pgid\": \""
 	 << ioctx.get_id() << "." << i
 	 << "\"}";
-      cluster.mon_command(ss.str(), inbl, NULL, NULL);
+      cluster.mon_command(ss.str(), {}, NULL, NULL);
     }
 
     // give it a few seconds to go.  this is sloppy but is usually enough time
@@ -626,7 +767,7 @@ TEST_F(LibRadosMiscPP, CopyScrubPP) {
       ss << "{\"prefix\": \"pg deep-scrub\", \"pgid\": \""
 	 << ioctx.get_id() << "." << i
 	 << "\"}";
-      cluster.mon_command(ss.str(), inbl, NULL, NULL);
+      cluster.mon_command(ss.str(), {}, NULL, NULL);
     }
 
     // give it a few seconds to go.  this is sloppy but is usually enough time
@@ -636,7 +777,7 @@ TEST_F(LibRadosMiscPP, CopyScrubPP) {
   }
 }
 
-TEST_F(LibRadosMiscPP, WriteSamePP) {
+TEST_P(LibRadosMiscPP, WriteSamePP) {
   bufferlist bl;
   char buf[128];
   bufferlist fl;
@@ -677,7 +818,7 @@ TEST_F(LibRadosMiscPP, WriteSamePP) {
 }
 
 template <typename T>
-class LibRadosChecksum : public LibRadosMiscPP {
+class LibRadosChecksum : public RadosTestPPNS {
 public:
   typedef typename T::alg_t alg_t;
   typedef typename T::value_t value_t;
@@ -687,11 +828,11 @@ public:
 
   bufferlist content_bl;
 
-  using LibRadosMiscPP::SetUpTestCase;
-  using LibRadosMiscPP::TearDownTestCase;
+  using RadosTestPPNS::SetUpTestCase;
+  using RadosTestPPNS::TearDownTestCase;
 
   void SetUp() override {
-    LibRadosMiscPP::SetUp();
+    RadosTestPPNS::SetUp();
 
     std::string content(4096, '\0');
     for (size_t i = 0; i < content.length(); ++i) {
@@ -803,7 +944,7 @@ TYPED_TEST(LibRadosChecksum, Chunked) {
   }
 }
 
-TEST_F(LibRadosMiscPP, CmpExtPP) {
+TEST_P(LibRadosMiscPP, CmpExtPP) {
   bufferlist cmp_bl, bad_cmp_bl, write_bl;
   char stored_str[] = "1234567891";
   char mismatch_str[] = "1234577777";
@@ -817,11 +958,17 @@ TEST_F(LibRadosMiscPP, CmpExtPP) {
   ASSERT_EQ(-MAX_ERRNO - 5, ioctx.cmpext("cmpextpp", 0, bad_cmp_bl));
 }
 
-TEST_F(LibRadosMiscPP, Applications) {
-  bufferlist inbl, outbl;
+TEST_P(LibRadosMiscPP, Applications) {
+  // Applications are pool-level, not namespace-level, so they persist across
+  // parameterized test runs. Skip this test for split_ops to avoid conflicts.
+  if (split_ops) {
+    GTEST_SKIP() << "Applications test not relevant for split_ops";
+  }
+
+  bufferlist outbl;
   string outs;
   ASSERT_EQ(0, cluster.mon_command("{\"prefix\": \"osd dump\"}",
-				   inbl, &outbl, &outs));
+				   {}, &outbl, &outs));
   ASSERT_LT(0u, outbl.length());
   ASSERT_LE(0u, outs.length());
   if (!std::regex_search(outbl.to_str(),
@@ -864,8 +1011,189 @@ TEST_F(LibRadosMiscPP, Applications) {
   ASSERT_EQ(expected_meta, meta);
 }
 
-TEST_F(LibRadosMiscECPP, CompareExtentRange) {
-  SKIP_IF_CRIMSON();
+// An object that is created again must not have the xattrs of the
+// removed object.
+static void check_xattrs_after_recreate(IoCtx& ioctx)
+{
+  const std::string oid = "xattr_recreate";
+  bufferlist data, v1, got;
+  data.append("ceph");
+  v1.append("value1");
+
+  ObjectWriteOperation create;
+  create.write_full(data);
+  create.setxattr("key", v1);
+  ASSERT_EQ(0, ioctx.operate(oid, &create));
+  ASSERT_EQ((int)v1.length(), ioctx.getxattr(oid, "key", got));
+
+  ASSERT_EQ(0, ioctx.remove(oid));
+  got.clear();
+  ASSERT_EQ(-ENOENT, ioctx.getxattr(oid, "key", got));
+
+  ASSERT_EQ(0, ioctx.write_full(oid, data));
+  got.clear();
+  ASSERT_EQ(-ENODATA, ioctx.getxattr(oid, "key", got));
+  std::map<std::string, bufferlist> attrs;
+  ASSERT_EQ(0, ioctx.getxattrs(oid, attrs));
+  ASSERT_TRUE(attrs.empty());
+}
+
+TEST_P(LibRadosMiscPP, XattrsAfterRecreate) {
+  check_xattrs_after_recreate(ioctx);
+}
+
+TEST_P(LibRadosMiscECPP, XattrsAfterRecreate) {
+  check_xattrs_after_recreate(ioctx);
+}
+
+// Read one integer value of a pool, such as "size", from the monitor.
+static int pool_get_int(Rados& cluster, const std::string& pool_name,
+                        const std::string& var, int* val)
+{
+  bufferlist outbl;
+  int r = cluster.mon_command(
+    "{\"prefix\": \"osd pool get\", \"pool\": \"" + pool_name +
+    "\", \"var\": \"" + var + "\", \"format\": \"json\"}",
+    {}, &outbl, nullptr);
+  if (r < 0) {
+    return r;
+  }
+  std::smatch m;
+  const std::string out = outbl.to_str();
+  if (!std::regex_search(out, m, std::regex("\"" + var + "\":([0-9]+)"))) {
+    return -EINVAL;
+  }
+  *val = std::stoi(m[1]);
+  return 0;
+}
+
+// Change min_size and set it back. Each change starts a new interval for
+// the PGs of this pool, so their primaries drop all obcs and load them
+// again from the store on the next op.
+static void force_new_interval(Rados& cluster, const std::string& pool_name)
+{
+  int size, min_size;
+  ASSERT_EQ(0, pool_get_int(cluster, pool_name, "size", &size));
+  ASSERT_EQ(0, pool_get_int(cluster, pool_name, "min_size", &min_size));
+  if (size < 2) {
+    GTEST_SKIP() << "min_size of a pool with size " << size
+                 << " cannot change";
+  }
+  const int other = min_size < size ? min_size + 1 : min_size - 1;
+  for (int v : {other, min_size}) {
+    ASSERT_EQ(0, cluster.mon_command(
+      "{\"prefix\": \"osd pool set\", \"pool\": \"" + pool_name +
+      "\", \"var\": \"min_size\", \"val\": \"" + std::to_string(v) +
+      "\"}", {}, nullptr, nullptr));
+  }
+  // ops sent from now on wait until the OSDs have the new map
+  ASSERT_EQ(0, cluster.wait_for_latest_osdmap());
+}
+
+static void expect_omap_header(IoCtx& ioctx, const std::string& oid,
+                               const std::string& expected)
+{
+  bufferlist got;
+  ASSERT_EQ(0, ioctx.omap_get_header(oid, &got));
+  ASSERT_EQ(expected, got.to_str());
+}
+
+static bufferlist bl_of(const std::string& s)
+{
+  bufferlist bl;
+  bl.append(s);
+  return bl;
+}
+
+// An omap header read must return the header after all the earlier
+// requests: after writes, OMAP_CLEAR, DELETE and CREATE, a clone, a
+// ROLLBACK, and after the primary loads the obc again from the store.
+// Replicated pools only: crimson has no omap on EC pools. RMATTRS is not
+// a librados op, so unittest-crimson-attr-cache-update covers it.
+TEST_P(LibRadosMiscPP, OmapHeaderAfterWrites) {
+  const std::string oid = "omap_header_after_writes";
+  const bufferlist data = bl_of("ceph");
+
+  {
+    ObjectWriteOperation op;
+    op.write_full(data);
+    op.omap_set_header(bl_of("h1"));
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+  expect_omap_header(ioctx, oid, "h1");
+
+  ASSERT_EQ(0, ioctx.omap_set_header(oid, bl_of("h2")));
+  expect_omap_header(ioctx, oid, "h2");
+
+  ASSERT_EQ(0, ioctx.omap_clear(oid));
+  expect_omap_header(ioctx, oid, "");
+
+  // DELETE and CREATE in one request, as RGW does
+  ASSERT_EQ(0, ioctx.omap_set_header(oid, bl_of("h3")));
+  {
+    ObjectWriteOperation op;
+    op.remove();
+    op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+    op.create(false);
+    op.write_full(data);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+  expect_omap_header(ioctx, oid, "");
+  {
+    ObjectWriteOperation op;
+    op.remove();
+    op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+    op.create(false);
+    op.omap_set_header(bl_of("h4"));
+    op.write_full(data);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
+  expect_omap_header(ioctx, oid, "h4");
+
+  // the omap header is not an xattr
+  std::map<std::string, bufferlist> attrs;
+  ASSERT_EQ(0, ioctx.getxattrs(oid, attrs));
+  ASSERT_TRUE(attrs.empty());
+
+  // a write after a snapshot makes a clone with the header from before
+  // the write
+  uint64_t snap;
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_create(&snap));
+  auto remove_snap = make_scope_guard([&] {
+    std::vector<snap_t> no_snaps;
+    ioctx.selfmanaged_snap_set_write_ctx(0, no_snaps);
+    ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+    ioctx.selfmanaged_snap_remove(snap);
+  });
+  std::vector<snap_t> snaps{snap};
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_set_write_ctx(snap, snaps));
+  ASSERT_EQ(0, ioctx.omap_set_header(oid, bl_of("h5")));
+  expect_omap_header(ioctx, oid, "h5");
+  ioctx.snap_set_read(snap);
+  expect_omap_header(ioctx, oid, "h4");
+  ioctx.snap_set_read(LIBRADOS_SNAP_HEAD);
+
+  ASSERT_EQ(0, ioctx.selfmanaged_snap_rollback(oid, snap));
+  expect_omap_header(ioctx, oid, "h4");
+
+  // read after the obc is loaded again
+  force_new_interval(cluster, pool_name);
+  if (HasFatalFailure() || IsSkipped()) {
+    return;
+  }
+  expect_omap_header(ioctx, oid, "h4");
+
+  // write after the obc is loaded again
+  ASSERT_EQ(0, ioctx.omap_set_header(oid, bl_of("h6")));
+  expect_omap_header(ioctx, oid, "h6");
+  force_new_interval(cluster, pool_name);
+  if (HasFatalFailure()) {
+    return;
+  }
+  expect_omap_header(ioctx, oid, "h6");
+}
+
+TEST_P(LibRadosMiscECPP, CompareExtentRange) {
   bufferlist bl1;
   bl1.append("ceph");
   ObjectWriteOperation write;
@@ -886,14 +1214,14 @@ TEST_F(LibRadosMiscECPP, CompareExtentRange) {
   ASSERT_EQ(0, ioctx.operate("foo", &read2, nullptr));
 }
 
-TEST_F(LibRadosMiscPP, MinCompatOSD) {
+TEST_P(LibRadosMiscPP, MinCompatOSD) {
   int8_t require_osd_release;
   ASSERT_EQ(0, cluster.get_min_compatible_osd(&require_osd_release));
   ASSERT_LE(-1, require_osd_release);
   ASSERT_GT(CEPH_RELEASE_MAX, require_osd_release);
 }
 
-TEST_F(LibRadosMiscPP, MinCompatClient) {
+TEST_P(LibRadosMiscPP, MinCompatClient) {
   int8_t min_compat_client;
   int8_t require_min_compat_client;
   ASSERT_EQ(0, cluster.get_min_compatible_client(&min_compat_client,
@@ -905,7 +1233,7 @@ TEST_F(LibRadosMiscPP, MinCompatClient) {
   ASSERT_GT(CEPH_RELEASE_MAX, require_min_compat_client);
 }
 
-TEST_F(LibRadosMiscPP, Conf) {
+TEST_P(LibRadosMiscPP, Conf) {
   const char* const option = "bluestore_throttle_bytes";
   size_t new_size = 1 << 20;
   std::string original;
@@ -919,3 +1247,43 @@ TEST_F(LibRadosMiscPP, Conf) {
   ASSERT_EQ(0, cluster.conf_get(option, actual));
   ASSERT_EQ(expected, actual);
 }
+
+TEST_P(LibRadosMiscPP, NoVer) {
+  bufferlist bl;
+  bl.append("ceph");
+  ObjectWriteOperation write, write2;
+  ObjectReadOperation read, read2;
+
+  write.write_full(bl);
+  ASSERT_EQ(0, ioctx.operate("foo", &write));
+  uint64_t version = ioctx.get_last_version();
+
+  ioctx.set_no_version_on_read(true);
+  bl.append("moreceph");
+  write2.write_full(bl);
+  ASSERT_EQ(0, ioctx.operate("foo", &write2));
+
+  // Write versioning should still work.
+  ASSERT_EQ(++version, ioctx.get_last_version());
+
+  // Asserting the version should still work.
+  read.assert_version(version);
+  read.read(0, bl.length(), NULL, NULL);
+  ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
+
+  // However, version read should be invalid.
+  ASSERT_EQ(std::numeric_limits<version_t>::max(), ioctx.get_last_version());
+
+  // Re-enable versioning and check we can re-establish the version on a read.
+  ioctx.set_no_version_on_read(false);
+  read2.read(0, bl.length(), NULL, NULL);
+  ASSERT_EQ(0, ioctx.operate("foo", &read2, &bl));
+  ASSERT_EQ(0, memcmp(bl.c_str(), "ceph", 4));
+
+  // last version should now have been corrected.
+  ASSERT_EQ(version, ioctx.get_last_version());
+}
+
+INSTANTIATE_TEST_SUITE_P_REPLICA(LibRadosMiscPP);
+INSTANTIATE_TEST_SUITE_P_EC(LibRadosTwoPoolsECPP);
+INSTANTIATE_TEST_SUITE_P_EC(LibRadosMiscECPP);

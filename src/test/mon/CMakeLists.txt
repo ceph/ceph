@@ -17,6 +17,14 @@ add_executable(ceph_test_mon_msg
   test-mon-msg.cc
   )
 target_link_libraries(ceph_test_mon_msg os osdc global ${UNITTEST_LIBS})
+install(TARGETS ceph_test_mon_msg DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# unittest_config_map
+add_executable(unittest_config_map
+  test_config_map.cc
+  )
+add_ceph_unittest(unittest_config_map)
+target_link_libraries(unittest_config_map mon global)
 
 # unittest_mon_moncap
 add_executable(unittest_mon_moncap
@@ -31,6 +39,30 @@ add_executable(unittest_mon_monmap
   )
 add_ceph_unittest(unittest_mon_monmap)
 target_link_libraries(unittest_mon_monmap mon global)
+
+# unittest_mon_client_shutdown
+add_executable(unittest_mon_client_shutdown
+  test_mon_client_shutdown.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_mon_client_shutdown)
+target_link_libraries(unittest_mon_client_shutdown global)
+
+# unittest_cephx_pending_key
+add_executable(unittest_cephx_pending_key
+  test_cephx_pending_key.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_cephx_pending_key)
+target_link_libraries(unittest_cephx_pending_key mon global)
+
+# unittest_mon_client
+add_executable(unittest_mon_client
+  test_mon_client.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_mon_client)
+target_link_libraries(unittest_mon_client global)
 
 # unittest_mon_pgmap
 add_executable(unittest_mon_pgmap
@@ -50,7 +82,7 @@ target_link_libraries(unittest_mon_montypes mon global)
 # ceph_test_mon_memory_target
 add_executable(ceph_test_mon_memory_target
   test_mon_memory_target.cc)
-target_link_libraries(ceph_test_mon_memory_target Boost::system Threads::Threads)
+target_link_libraries(ceph_test_mon_memory_target Boost::boost Threads::Threads)
 set_target_properties(ceph_test_mon_memory_target PROPERTIES
   SKIP_RPATH TRUE
   INSTALL_RPATH "")
@@ -81,3 +113,39 @@ add_executable(unittest_mon_election
   )
 add_ceph_unittest(unittest_mon_election)
 target_link_libraries(unittest_mon_election mon global)
+
+# unittest_monmap_monitor
+add_executable(unittest_monmap_monitor
+  test_monmap_monitor.cc
+  )
+add_ceph_unittest(unittest_monmap_monitor)
+target_link_libraries(unittest_monmap_monitor mon global)
+# unittest_osd_monitor
+add_executable(unittest_osd_monitor
+  test_osd_monitor.cc
+  )
+add_ceph_unittest(unittest_osd_monitor)
+target_link_libraries(unittest_osd_monitor mon global)
+
+# unittest_mon_health_monitor
+add_executable(unittest_mon_health_monitor
+  test_health_monitor.cc
+  )
+add_ceph_unittest(unittest_mon_health_monitor)
+target_link_libraries(unittest_mon_health_monitor mon global)
+
+# unittest_pool_defaults
+add_executable(unittest_pool_defaults
+  test_pool_defaults.cc
+  )
+add_ceph_unittest(unittest_pool_defaults)
+target_link_libraries(unittest_pool_defaults global)
+
+# unittest_pool_create_params
+add_executable(unittest_pool_create_params
+  test_pool_create_params.cc
+  ${CMAKE_SOURCE_DIR}/src/mon/ConfigMap.cc
+  ${CMAKE_SOURCE_DIR}/src/mon/PoolCreateParams.cc
+  )
+add_ceph_unittest(unittest_pool_create_params)
+target_link_libraries(unittest_pool_create_params global)

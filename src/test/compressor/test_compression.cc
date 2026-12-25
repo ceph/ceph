@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph distributed storage system
  *
@@ -17,6 +18,9 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
+
+#include <iostream> // for std::cout
+
 #include "gtest/gtest.h"
 #include "common/ceph_context.h"
 #include "common/config.h"
@@ -140,6 +144,191 @@ TEST_P(CompressorTest, big_round_trip_randomish)
        << " with " << GetParam() << std::endl;
 }
 
+TEST(ZstdCompressor, truncated_decompress)
+{
+  // Compress some data, then lop off the tail of the compressed buffer and
+  // make sure the decompressor reports a failure instead of silently
+  // returning success with truncated/garbage output.
+  auto compressor = Compressor::create(g_ceph_context, "zstd");
+  ASSERT_TRUE(compressor);
+
+  bufferlist orig;
+  while (orig.length() < 128 * 1024) {
+    orig.append("This is a short string.  There are many strings like it but this one is mine.");
+  }
+  bufferlist compressed;
+  std::optional<int32_t> compressor_message;
+  int r = compressor->compress(orig, compressed, compressor_message);
+  ASSERT_EQ(0, r);
+  ASSERT_GT(compressed.length(), 8u);
+
+  // Drop the last quarter of the compressed payload.
+  bufferlist truncated;
+  truncated.substr_of(compressed, 0, compressed.length() * 3 / 4);
+
+  bufferlist decompressed;
+  r = compressor->decompress(truncated, decompressed, compressor_message);
+  // ZstdCompressor must detect the truncated frame and report an error rather than
+  // silently returning success with truncated output.
+  ASSERT_LT(r, 0);
+}
+
+TEST(ZstdCompressor, corrupted_decompress)
+{
+  // Corrupt the zstd frame magic number, which follows the 4-byte length
+  // prefix. Mid-frame corruption isn't reliably detected because we don't
+  // enable zstd's content checksum, but a bad magic number always is.
+  auto compressor = Compressor::create(g_ceph_context, "zstd");
+  ASSERT_TRUE(compressor);
+
+  bufferlist orig;
+  while (orig.length() < 128 * 1024) {
+    orig.append("This is a short string.  There are many strings like it but this one is mine.");
+  }
+  bufferlist compressed;
+  std::optional<int32_t> compressor_message;
+  int r = compressor->compress(orig, compressed, compressor_message);
+  ASSERT_EQ(0, r);
+  ASSERT_GT(compressed.length(), 8u);
+
+  bufferlist corrupted;
+  corrupted.append(compressed);
+  corrupted.rebuild();
+  char *p = corrupted.c_str();
+  for (size_t i = 4; i < 8; ++i) {
+    p[i] ^= 0xff;
+  }
+
+  bufferlist decompressed;
+  r = compressor->decompress(corrupted, decompressed, compressor_message);
+  ASSERT_LT(r, 0);
+}
+
+TEST(ZstdCompressor, trailing_data)
+{
+  // Bytes after the end of the zstd frame must be rejected, whether they are
+  // in the same buffer segment as the end of the frame or in a later one.
+  auto compressor = Compressor::create(g_ceph_context, "zstd");
+  ASSERT_TRUE(compressor);
+
+  bufferlist orig;
+  orig.append("compress me");
+  bufferlist compressed;
+  std::optional<int32_t> compressor_message;
+  int r = compressor->compress(orig, compressed, compressor_message);
+  ASSERT_EQ(0, r);
+
+  bufferlist same_segment;
+  same_segment.append(compressed);
+  same_segment.append("junk");
+  same_segment.rebuild();
+  ASSERT_EQ(1u, same_segment.get_num_buffers());
+  bufferlist decompressed;
+  r = compressor->decompress(same_segment, decompressed, compressor_message);
+  ASSERT_LT(r, 0);
+
+  bufferlist separate_segment;
+  separate_segment.append(compressed);
+  separate_segment.rebuild();
+  separate_segment.append(bufferptr("junk", 4));
+  ASSERT_EQ(2u, separate_segment.get_num_buffers());
+  decompressed.clear();
+  r = compressor->decompress(separate_segment, decompressed, compressor_message);
+  ASSERT_LT(r, 0);
+}
+
+TEST(ZstdCompressor, empty_round_trip)
+{
+  // Empty input compresses to just the length prefix with no zstd frame;
+  // that must keep decompressing successfully.
+  auto compressor = Compressor::create(g_ceph_context, "zstd");
+  ASSERT_TRUE(compressor);
+
+  bufferlist orig;
+  bufferlist compressed;
+  std::optional<int32_t> compressor_message;
+  int r = compressor->compress(orig, compressed, compressor_message);
+  ASSERT_EQ(0, r);
+
+  bufferlist decompressed;
+  r = compressor->decompress(compressed, decompressed, compressor_message);
+  ASSERT_EQ(0, r);
+  ASSERT_EQ(0u, decompressed.length());
+}
+
+TEST(ZstdCompressor, oversized_length_prefix)
+{
+  // ZstdCompressor prefixes the compressed payload with a 4-byte decompressed length.
+  // A prefix larger than the real decompressed size must be rejected (the
+  // frame won't fill the buffer, so the final output length won't match)
+  // rather than returning success with the wrong length. We use a modestly
+  // oversized value (not 0xffffffff) so the test doesn't attempt a multi-GiB
+  // allocation.
+  auto compressor = Compressor::create(g_ceph_context, "zstd");
+  ASSERT_TRUE(compressor);
+
+  bufferlist orig;
+  orig.append("compress me");
+  bufferlist compressed;
+  std::optional<int32_t> compressor_message;
+  int r = compressor->compress(orig, compressed, compressor_message);
+  ASSERT_EQ(0, r);
+  ASSERT_GE(compressed.length(), 4u);
+
+  // Replace the 4-byte length prefix with a value well above the real size.
+  bufferlist payload;
+  payload.substr_of(compressed, 4, compressed.length() - 4);
+  bufferlist bad;
+  ceph::encode((uint32_t)(orig.length() + 4096), bad);
+  bad.append(payload);
+
+  bufferlist decompressed;
+  r = compressor->decompress(bad, decompressed, compressor_message);
+  ASSERT_LT(r, 0);
+}
+
+TEST(ZstdCompressor, undersized_length_prefix)
+{
+  // A length prefix smaller than the real decompressed size must be rejected
+  // rather than silently returning truncated output.
+  auto compressor = Compressor::create(g_ceph_context, "zstd");
+  ASSERT_TRUE(compressor);
+
+  bufferlist orig;
+  while (orig.length() < 64 * 1024) {
+    orig.append("the quick brown fox jumps over the lazy dog, repeatedly. ");
+  }
+  bufferlist compressed;
+  std::optional<int32_t> compressor_message;
+  int r = compressor->compress(orig, compressed, compressor_message);
+  ASSERT_EQ(0, r);
+  ASSERT_GE(compressed.length(), 4u);
+
+  bufferlist payload;
+  payload.substr_of(compressed, 4, compressed.length() - 4);
+  bufferlist bad;
+  ceph::encode((uint32_t)1, bad);  // claim the output is just 1 byte
+  bad.append(payload);
+
+  bufferlist decompressed;
+  r = compressor->decompress(bad, decompressed, compressor_message);
+  ASSERT_LT(r, 0);
+}
+
+TEST(ZstdCompressor, short_input)
+{
+  // Fewer than 4 bytes cannot even hold the length prefix.
+  auto compressor = Compressor::create(g_ceph_context, "zstd");
+  ASSERT_TRUE(compressor);
+
+  bufferlist bad;
+  bad.append("ab");
+  bufferlist decompressed;
+  std::optional<int32_t> compressor_message;
+  int r = compressor->decompress(bad, decompressed, compressor_message);
+  ASSERT_LT(r, 0);
+}
+
 #if 0
 TEST_P(CompressorTest, big_round_trip_file)
 {
@@ -210,19 +399,39 @@ TEST_P(CompressorTest, compress_decompress)
   bufferlist in, out;
   bufferlist after;
   bufferlist exp;
+
   in.append(test, len);
+  exp.append(test);
   std::optional<int32_t> compressor_message;
   res = compressor->compress(in, out, compressor_message);
   EXPECT_EQ(res, 0);
   res = compressor->decompress(out, after, compressor_message);
   EXPECT_EQ(res, 0);
-  exp.append(test);
   EXPECT_TRUE(exp.contents_equal(after));
   after.clear();
   size_t compressed_len = out.length();
   out.append_zero(12);
   auto it = out.cbegin();
   res = compressor->decompress(it, compressed_len, after, compressor_message);
+  EXPECT_EQ(res, 0);
+  EXPECT_TRUE(exp.contents_equal(after));
+
+  //compressing bl which has got empty bufferptr at the end
+  in.clear();
+  out.clear();
+  after.clear();
+  exp.clear();
+
+  const size_t PREALLOC_SIZE = 1;  // any non-zero value would suffice here
+  bufferlist dummy(PREALLOC_SIZE); // this appends an empty preallocated ptr to the end of the bufferlist
+  EXPECT_TRUE(dummy.buffers().back().length() == 0); // make sure we have empty ptr at the end
+  in.append(test, len);
+  in.append(dummy);
+  exp.append(test);
+
+  res = compressor->compress(in, out, compressor_message);
+  EXPECT_EQ(res, 0);
+  res = compressor->decompress(out, after, compressor_message);
   EXPECT_EQ(res, 0);
   EXPECT_TRUE(exp.contents_equal(after));
 
@@ -378,7 +587,7 @@ INSTANTIATE_TEST_SUITE_P(
 #ifdef HAVE_LZ4
     "lz4",
 #endif
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(HAVE_RISCV_RVV)
     "zlib/isal",
 #endif
     "zlib/noisal",
@@ -388,7 +597,7 @@ INSTANTIATE_TEST_SUITE_P(
 #endif
     "zstd"));
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(HAVE_RISCV_RVV)
 
 TEST(ZlibCompressor, zlib_isal_compatibility)
 {
@@ -453,7 +662,7 @@ TEST(CompressionPlugin, all)
   }
 }
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(HAVE_RISCV_RVV)
 
 TEST(ZlibCompressor, isal_compress_zlib_decompress_random)
 {
@@ -610,3 +819,88 @@ TEST(QAT, enc_noqat_dec_qat) {
 }
 
 #endif	// HAVE_QATZIP
+
+#ifdef HAVE_UADK
+TEST(UADK, enc_uadk_dec_nouadk) {
+  //reserve for more algs in the future
+  const char* alg_collection[] = {"zlib"};
+
+  for (auto alg : alg_collection) {
+    g_conf().set_val("uadk_compressor_enabled", "true");
+    g_conf().set_val("compressor_zlib_winsize", "15");
+    g_ceph_context->_conf.apply_changes(nullptr);
+    CompressorRef hw = Compressor::create(g_ceph_context, alg);
+    if (hw == NULL) 
+      return;
+
+    g_conf().set_val("uadk_compressor_enabled", "false");
+    g_conf().set_val("compressor_zlib_winsize", "15");
+    g_ceph_context->_conf.apply_changes(nullptr);
+    CompressorRef sw = Compressor::create(g_ceph_context, alg);
+
+    //generate random buffer
+    for (int cnt = 0; cnt < 100; cnt++) {
+      srand(cnt + 1000);
+      int log2 = (rand()%18) + 1;
+      int size = (rand() % (1 << log2)) + 1;
+
+      char test[size];
+      for (int i = 0; i < size; ++i)
+	        test[i] = rand()%256;
+      bufferlist in, out;
+      in.append(test, size);
+
+      std::optional<int32_t> compressor_message;
+      int res = hw->compress(in, out, compressor_message);
+      EXPECT_EQ(res, 0);
+      bufferlist after;
+      res = sw->decompress(out, after, compressor_message);
+      EXPECT_EQ(res, 0);
+      bufferlist exp;
+      exp.append(test, size);
+      EXPECT_TRUE(exp.contents_equal(after));
+    }
+  }
+}
+
+TEST(UADK, enc_nouadk_dec_uadk) {
+  const char* alg_collection[] = {"zlib"};
+
+  for (auto alg : alg_collection) {
+    g_conf().set_val("uadk_compressor_enabled", "true");
+    g_conf().set_val("compressor_zlib_winsize", "15");
+    g_ceph_context->_conf.apply_changes(nullptr);
+    CompressorRef hw = Compressor::create(g_ceph_context, alg);
+    if (hw == NULL) 
+      return;
+    g_conf().set_val("uadk_compressor_enabled", "false");
+    g_conf().set_val("compressor_zlib_winsize", "15");
+    g_ceph_context->_conf.apply_changes(nullptr);
+    CompressorRef sw = Compressor::create(g_ceph_context, alg);
+
+    //generate random buffer
+    for (int cnt = 0; cnt < 100; cnt++) {
+      srand(cnt + 1000);
+      int log2 = (rand()%18) +1;
+      int size = (rand() % (1 << log2)) + 1;
+
+      char test[size];
+      for (int i = 0; i < size; ++i)
+        test[i] = rand()%256;
+      bufferlist in, out;
+      in.append(test, size);
+
+      std::optional<int32_t> compressor_message;
+      int res = sw->compress(in, out, compressor_message);
+      EXPECT_EQ(res, 0);
+      bufferlist after;
+      res = hw->decompress(out, after, compressor_message);
+      EXPECT_EQ(res, 0);
+      bufferlist exp;
+      exp.append(test, size);
+      EXPECT_TRUE(exp.contents_equal(after));
+    }
+  }
+}
+
+#endif //HAVE_UADK

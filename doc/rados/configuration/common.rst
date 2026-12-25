@@ -1,36 +1,35 @@
-
 .. _ceph-conf-common-settings:
 
+===============
 Common Settings
 ===============
 
 The `Hardware Recommendations`_ section provides some hardware guidelines for
 configuring a Ceph Storage Cluster. It is possible for a single :term:`Ceph
 Node` to run multiple daemons. For example, a single node with multiple drives
-may run one ``ceph-osd`` for each drive. Ideally, you will  have a node for a
-particular type of process. For example, some nodes may run ``ceph-osd``
-daemons, other nodes may run ``ceph-mds`` daemons, and still  other nodes may
-run ``ceph-mon`` daemons.
+usually runs one ``ceph-osd`` for each drive. Ideally, each node will be
+assigned to a particular type of process. For example, some nodes might run
+``ceph-osd`` daemons, other nodes might run ``ceph-mds`` daemons, and still
+other nodes might run ``ceph-mon`` daemons.
 
-Each node has a name identified by the ``host`` setting. Monitors also specify
-a network address and port (i.e., domain name or IP address) identified by the
-``addr`` setting.  A basic configuration file will typically specify only
+Each node has a name. The name of a node can be found in its ``host`` setting.
+Clients and daemons find the Monitors through the ``mon_host`` option, which
+lists their addresses or host names, or through DNS SRV records (see
+:ref:`mon-dns-lookup`). A basic configuration file typically specifies only
 minimal settings for each instance of monitor daemons. For example:
+
+
+
 
 .. code-block:: ini
 
-	[global]
-	mon_initial_members = ceph1
-	mon_host = 10.0.0.1
+    [global]
+    mon_initial_members = ceph1
+    mon_host = 10.0.0.1
 
-
-.. important:: The ``host`` setting is the short name of the node (i.e., not
-   an fqdn). It is **NOT** an IP address either.  Enter ``hostname -s`` on
-   the command line to retrieve the name of the node. Do not use ``host``
-   settings for anything other than initial monitors unless you are deploying
-   Ceph manually. You **MUST NOT** specify ``host`` under individual daemons
-   when using deployment tools like ``chef`` or ``cephadm``, as those tools
-   will enter the appropriate values for you in the cluster map.
+.. important:: The ``host`` setting's value is the short name of the node. It
+   is not an FQDN. It is **NOT** an IP address. To retrieve the name of the
+   node, enter ``hostname -s`` on the command line.
 
 
 .. _ceph-network-config:
@@ -38,127 +37,116 @@ minimal settings for each instance of monitor daemons. For example:
 Networks
 ========
 
-See the `Network Configuration Reference`_ for a detailed discussion about
-configuring a network for use with Ceph.
+For more about configuring a network for use with Ceph, see the `Network
+Configuration Reference`_ .
 
+
+Temporary Directory
+===================
+
+Some operations will cause a daemon to write to a temporary file. These files
+are located according to the ``tmp_dir`` config.
+
+.. confval:: tmp_dir
+
+The ``$TMPDIR`` environment variable is used to initialize the config, if
+present, but may be overridden on the command line. A default may also
+be set for the cluster using the usual ``ceph config`` API.
+
+The template for the temporary files created by daemons is controlled
+by the ``tmp_file_template`` config.
+
+.. confval:: tmp_file_template
+
+One example where temporary files are created by daemons is the use of the
+``--daemon-output-file=:tmp:`` argument to the ``ceph tell`` command.
+
+
+.. _ceph-monitor-config:
 
 Monitors
 ========
 
-Production Ceph clusters typically provision a minimum of three :term:`Ceph Monitor`
-daemons to ensure availability should a monitor instance crash. A minimum of
-three ensures that the Paxos algorithm can determine which version
-of the :term:`Ceph Cluster Map` is the most recent from a majority of Ceph
-Monitors in the quorum.
+Ceph production clusters typically provision at least three :term:`Ceph
+Monitor` daemons to ensure availability in the event of a monitor instance
+crash. The Monitors use the Paxos algorithm to agree on the latest version of
+the :term:`Ceph Cluster Map`, and they can do so only while a majority of them
+(a quorum) are running and can reach each other.
 
 .. note:: You may deploy Ceph with a single monitor, but if the instance fails,
-	       the lack of other monitors may interrupt data service availability.
+   the lack of other monitors might interrupt data-service availability.
 
-Ceph Monitors normally listen on port ``3300`` for the new v2 protocol, and ``6789`` for the old v1 protocol.
+Ceph Monitors normally listen on port ``3300`` for the new v2 protocol, and on
+port ``6789`` for the old v1 protocol.
 
-By default, Ceph expects to store monitor data under the
-following path::
+By default, Ceph expects to store monitor data on the following path::
 
-	/var/lib/ceph/mon/$cluster-$id
+    /var/lib/ceph/mon/$cluster-$id
 
-You or a deployment tool (e.g., ``cephadm``) must create the corresponding
-directory. With metavariables fully  expressed and a cluster named "ceph", the
-foregoing directory would evaluate to::
+You or a deployment tool (for example, ``cephadm``) must create the
+corresponding directory. With metavariables fully expressed and a cluster named
+"ceph", the path specified in the above example evaluates to::
 
-	/var/lib/ceph/mon/ceph-a
+    /var/lib/ceph/mon/ceph-a
 
-For additional details, see the `Monitor Config Reference`_.
+On hosts managed by cephadm, the Monitor's data is in
+``/var/lib/ceph/<fsid>/mon.<id>`` on the host, and cephadm mounts that
+directory at the default path inside the Monitor's container.
 
-.. _Monitor Config Reference: ../mon-config-ref
-
-
-.. _ceph-osd-config:
+For additional details, see the :ref:`monitor-config-reference`.
 
 
 Authentication
 ==============
 
-.. versionadded:: Bobtail 0.56
-
-For Bobtail (v 0.56) and beyond, you should expressly enable or disable
-authentication in the ``[global]`` section of your Ceph configuration file.
-
-.. code-block:: ini
-
-	auth_cluster_required = cephx
-	auth_service_required = cephx
-	auth_client_required = cephx
-
-Additionally, you should enable message signing. See `Cephx Config Reference`_ for details.
+Presently, CephX is the default and sole authentication mechanism for Ceph.
+Full documentation should be consulted in `Cephx Config Reference`_.
 
 .. _Cephx Config Reference: ../auth-config-ref
 
 
-.. _ceph-monitor-config:
+.. _ceph-osd-config:
 
 
 OSDs
 ====
 
-Ceph production clusters typically deploy :term:`Ceph OSD Daemons` where one node
-has one OSD daemon running a Filestore on one storage device. The BlueStore back
-end is now default, but when using Filestore you specify a journal size. For example:
+By default, Ceph expects to store a Ceph OSD Daemon's data on the following
+path::
 
-.. code-block:: ini
+    /var/lib/ceph/osd/$cluster-$id
 
-	[osd]
-	osd_journal_size = 10000
+You or a deployment tool must create the corresponding directory;
+``ceph-volume`` creates it when it activates an OSD. On hosts managed by
+cephadm, the OSD's data is in ``/var/lib/ceph/<fsid>/osd.<id>`` on the host,
+and cephadm mounts that directory at the default path inside the OSD's
+container. With metavariables fully expressed and a cluster named "ceph", the
+default path evaluates to::
 
-	[osd.0]
-	host = {hostname} #manual deployments only.
+    /var/lib/ceph/osd/ceph-0
 
+You can override this path using the ``osd_data`` setting. We recommend that
+you do not change the default location.
 
-By default, Ceph expects to store a Ceph OSD Daemon's data at the
-following path::
+The ``osd_data`` directory holds only a small amount of OSD metadata. The
+object data itself lives on a block device or logical volume that BlueStore
+manages directly, so there is no file system to create or mount. Do not format
+the device yourself: use ``ceph-volume`` or ``cephadm`` to prepare it. Those
+tools create the ``osd_data`` directory, populate it, and register the OSD with
+the cluster. See :ref:`ceph-volume` and :ref:`cephadm-deploy-osds`.
 
-	/var/lib/ceph/osd/$cluster-$id
-
-You or a deployment tool (e.g., ``cephadm``) must create the corresponding
-directory. With metavariables fully expressed and a cluster named "ceph", this
-example would evaluate to::
-
-	/var/lib/ceph/osd/ceph-0
-
-You may override this path using the ``osd_data`` setting. We recommend not
-changing the default location. Create the default directory on your OSD host.
-
-.. prompt:: bash $
-
-	ssh {osd-host}
-	sudo mkdir /var/lib/ceph/osd/ceph-{osd-number}
-
-The ``osd_data`` path ideally leads to a mount point with a device that is
-separate from the device that contains the operating system and
-daemons. If an OSD is to use a device other than the OS device, prepare it for
-use with Ceph, and mount it to the directory you just created
-
-.. prompt:: bash $
-
-	ssh {new-osd-host}
-	sudo mkfs -t {fstype} /dev/{disk}
-	sudo mount -o user_xattr /dev/{hdd} /var/lib/ceph/osd/ceph-{osd-number}
-
-We recommend using the ``xfs`` file system when running
-:command:`mkfs`.  (``btrfs`` and ``ext4`` are not recommended and are no
-longer tested.)
-
-See the `OSD Config Reference`_ for additional configuration details.
+For additional configuration details, see `OSD Config Reference`_.
 
 
 Heartbeats
 ==========
 
 During runtime operations, Ceph OSD Daemons check up on other Ceph OSD Daemons
-and report their  findings to the Ceph Monitor. You do not have to provide any
-settings. However, if you have network latency issues, you may wish to modify
-the settings.
+and report their findings to the Ceph Monitor. This process does not require
+you to provide any settings. However, if you have network latency issues, you
+might want to modify the default settings.
 
-See `Configuring Monitor/OSD Interaction`_ for additional details.
+For additional details, see `Configuring Monitor/OSD Interaction`_.
 
 
 .. _ceph-logging-and-debugging:
@@ -166,15 +154,26 @@ See `Configuring Monitor/OSD Interaction`_ for additional details.
 Logs / Debugging
 ================
 
-Sometimes you may encounter issues with Ceph that require
-modifying logging output and using Ceph's debugging. See `Debugging and
-Logging`_ for details on log rotation.
+You might sometimes encounter issues with Ceph that require you to use Ceph's
+logging and debugging features. For details on log rotation, see `Debugging and
+Logging`_.
 
 .. _Debugging and Logging: ../../troubleshooting/log-and-debug
 
 
 Example ceph.conf
 =================
+
+The Monitors maintain a database of option settings: the *central config*.
+Node-local ``ceph.conf`` files are still supported, but in most cases they
+need only the ``[global]`` section with ``fsid`` and ``mon_host``, which is
+what ``ceph config generate-minimal-conf`` produces. Maintaining full
+``ceph.conf`` files across cluster nodes can be tedious and prone to omission
+and error, especially when daemons are containerized.
+The below file is provided as a reference example. Clusters running recent
+releases are best managed primary by central config, with a minimal ``ceph.conf``
+file that defines only how to reach the Monitors and thus rarely requires
+modification.
 
 .. literalinclude:: demo-ceph.conf
    :language: ini
@@ -186,31 +185,31 @@ Example ceph.conf
 Naming Clusters (deprecated)
 ============================
 
-Each Ceph cluster has an internal name that is used as part of configuration
-and log file names as well as directory and mountpoint names.  This name
-defaults to "ceph".  Previous releases of Ceph allowed one to specify a custom
-name instead, for example "ceph2".  This was intended to facilitate running
-multiple logical clusters on the same physical hardware, but in practice this
-was rarely exploited and should no longer be attempted.  Prior documentation
-could also be misinterpreted as requiring unique cluster names in order to
-use ``rbd-mirror``.
+Each Ceph cluster has an internal name. This internal name is used as part of
+configuration, and as part of "log file" names as well as part of directory
+names and as part of mount point names. This name defaults to "ceph". Previous
+releases of Ceph allowed one to specify a custom name instead, for example
+"ceph2". This option was intended to facilitate the running of multiple logical
+clusters on the same physical hardware, but in practice it was rarely
+exploited. Custom cluster names should no longer be attempted. Old
+documentation might lead readers to wrongly think that unique cluster names are
+required to use ``rbd-mirror``. They are not required.
 
 Custom cluster names are now considered deprecated and the ability to deploy
-them has already been removed from some tools, though existing custom name
-deployments continue to operate.  The ability to run and manage clusters with
-custom names may be progressively removed by future Ceph releases, so it is
-strongly recommended to deploy all new clusters with the default name "ceph".
+them has already been removed from some tools. In Tentacle and later releases,
+the packaged systemd units (such as ``ceph-osd@`` and ``ceph-mon@``)
+no longer pass ``--cluster``, so they start only the daemons of a cluster named
+``ceph``. The ability to run and manage clusters with custom names might be
+progressively removed by future Ceph releases, so **it is strongly recommended
+to deploy all new clusters with the default name "ceph"**.
 
-Some Ceph CLI commands accept an optional ``--cluster`` (cluster name) option. This
-option is present purely for backward compatibility and need not be accommodated
-by new tools and deployments.
+Some Ceph CLI commands accept a ``--cluster`` (cluster name) option. This
+option is present only for the sake of backward compatibility. New tools and
+deployments cannot be relied upon to accommodate this option.
 
-If you do need to allow multiple clusters to exist on the same host, please use
-:ref:`cephadm`, which uses containers to fully isolate each cluster.
-
-
-
-
+If you need to allow multiple clusters to exist on the same host, use
+:ref:`cephadm`, which runs each cluster's daemons in containers and keeps
+their data under the cluster's fsid (``/var/lib/ceph/<fsid>``).
 
 .. _Hardware Recommendations: ../../../start/hardware-recommendations
 .. _Network Configuration Reference: ../network-config-ref

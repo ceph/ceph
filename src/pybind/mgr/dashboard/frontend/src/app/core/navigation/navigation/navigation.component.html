@@ -1,286 +1,579 @@
 <div class="cd-navbar-main">
-  <cd-pwd-expiration-notification></cd-pwd-expiration-notification>
-  <cd-telemetry-notification></cd-telemetry-notification>
-  <cd-motd></cd-motd>
-  <cd-notifications-sidebar></cd-notifications-sidebar>
-  <div class="cd-navbar-top">
-    <nav class="navbar navbar-expand-md navbar-dark cd-navbar-brand">
-      <button class="btn btn-link py-0 ms-3"
-              (click)="showMenuSidebar = !showMenuSidebar"
-              aria-label="toggle sidebar visibility">
-        <i class="fa fa-bars fa-2x"
-           aria-hidden="true"></i>
-      </button>
-
-      <a class="navbar-brand ms-2"
-         href="#">
-        <img src="assets/Ceph_Ceph_Logo_with_text_white.svg"
-             alt="Ceph" />
-      </a>
-
-      <button type="button"
-              class="navbar-toggler"
-              (click)="toggleRightSidebar()">
-        <span i18n
-              class="sr-only">Toggle navigation</span>
-        <span class="">
-          <i class="fa fa-navicon fa-lg"></i>
-        </span>
-      </button>
-
-      <div class="collapse navbar-collapse"
-           [ngClass]="{'show': rightSidebarOpen}">
-        <ul class="nav navbar-nav cd-navbar-utility my-2 my-md-0">
-          <ng-container *ngTemplateOutlet="cd_utilities"> </ng-container>
-        </ul>
+  <!-- ************************ -->
+  <!-- NOTIFICATION PANEL     -->
+  <!-- ************************ -->
+  @if (notificationService.panelState$ | async; as isNotifPanelOpen) {
+    <cd-notification-panel></cd-notification-panel>
+  }
+  <!-- ************************ -->
+  <!-- HEADER                   -->
+  <!-- ************************ -->
+  <cds-header
+    name="Ceph Dashboard"
+    class="cd-navbar-top"
+    [brand]="brandTemplate"
+  >
+    <cds-hamburger
+      [active]="showMenuSidebar"
+      data-testid="main-menu-toggler"
+      (selected)="showMenuSidebar = !showMenuSidebar"
+    ></cds-hamburger>
+    <!-- ************************* -->
+    <!-- CLUSTER SWITCHER TEMPLATE -->
+    <!-- ************************* -->
+    @if (clustersMap?.size > 1) {
+      <cds-header-navigation class="cluster-switcher">
+        <cds-header-menu
+          [title]="currentClusterName"
+          data-testid="selected-cluster"
+        >
+          @for (cluster of clustersMap | keyvalue; track trackByFn($index, cluster)) {
+            <cds-header-item
+              (click)="onClusterSelection(cluster.value)"
+              [class.disabled]="cluster.value.cluster_connection_status === 1"
+              data-testid="select-a-cluster"
+            >
+              {{ cluster.value.name }} - {{ cluster.value?.cluster_alias }} -
+              {{ cluster.value?.user }}
+            </cds-header-item>
+          }
+        </cds-header-menu>
+      </cds-header-navigation>
+    }
+    <cds-header-global>
+      <cds-header-navigation>
+        <cd-language-selector class="d-flex"></cd-language-selector>
+      </cds-header-navigation>
+      <div
+        class="cds--btn cds--btn--icon-only cds--header__action"
+        data-testid="header-notification-icon"
+        (click)="onNotificationSelected($event)"
+        tabindex="0"
+        (keydown.enter)="onNotificationSelected($event)"
+      >
+        <cd-notifications></cd-notifications>
       </div>
-    </nav>
-  </div>
-
+      <div class="cds--btn cds--btn--icon-only cds--header__action">
+        <cd-dashboard-help></cd-dashboard-help>
+      </div>
+      @if (
+        permissions.user.create ||
+        permissions.user.update ||
+        permissions.user.delete ||
+        permissions.configOpt.read
+      ) {
+        <div class="cds--btn cds--btn--icon-only cds--header__action tc_administration">
+          <cd-administration></cd-administration>
+        </div>
+      }
+      <div class="cds--btn cds--btn--icon-only cds--header__action">
+        <cd-identity></cd-identity>
+      </div>
+    </cds-header-global>
+  </cds-header>
+  <!-- ***************************** -->
+  <!-- LOGO BRAND TEMPLATE  -->
+  <!-- ***************************** -->
+  <ng-template #brandTemplate>
+    <a
+      class="cds--header__name navbar-brand ms-3"
+      routerLink="/overview"
+    >
+      <img
+        src="assets/Ceph_Ceph_Logo_with_text_white.svg"
+        alt="Ceph"
+      />
+    </a>
+  </ng-template>
+  <!-- **************************************** -->
+  <!-- WRAPPER AROUND SIDENAV AND MAIN CONTAINT -->
+  <!-- **************************************** -->
   <div class="wrapper">
     <!-- Content -->
-    <nav id="sidebar"
-         [ngClass]="{'active': !showMenuSidebar}">
-      <ngx-simplebar [options]="simplebar">
-        <ul class="list-unstyled components cd-navbar-primary">
-          <ng-container *ngTemplateOutlet="cd_menu"> </ng-container>
-        </ul>
-      </ngx-simplebar>
+    <nav
+      id="sidebar"
+      [ngClass]="{ active: !showMenuSidebar }"
+    >
+      <ng-container *ngTemplateOutlet="cd_menu"></ng-container>
     </nav>
-
     <!-- Page Content -->
-    <div id="content"
-         [ngClass]="{'active': !showMenuSidebar}">
+    <div
+      id="content"
+      [ngClass]="{ active: !showMenuSidebar, 'content-theme': true }"
+    >
       <ng-content></ng-content>
     </div>
   </div>
-
-  <ng-template #cd_utilities>
-    <li class="nav-item">
-      <cd-language-selector class="cd-navbar"></cd-language-selector>
-    </li>
-    <li class="nav-item">
-      <cd-notifications class="cd-navbar"
-                        (click)="toggleRightSidebar()"></cd-notifications>
-    </li>
-    <li class="nav-item">
-      <cd-dashboard-help class="cd-navbar"></cd-dashboard-help>
-    </li>
-    <li class="nav-item">
-      <cd-administration class="cd-navbar"></cd-administration>
-    </li>
-    <li class="nav-item">
-      <cd-identity class="cd-navbar"></cd-identity>
-    </li>
-  </ng-template>
-
+  <!-- ************************ -->
+  <!-- SIDENAV                  -->
+  <!-- ************************ -->
   <ng-template #cd_menu>
-    <ng-container *ngIf="enabledFeature$ | async as enabledFeature">
-      <!-- Dashboard -->
-      <li routerLinkActive="active"
-          class="nav-item tc_menuitem_dashboard">
-        <a routerLink="/dashboard"
-           class="nav-link">
-          <span i18n>Dashboard</span>&nbsp;
-          <i [ngClass]="[icons.health]"
-             [ngStyle]="summaryData?.health_status | healthColor"></i>
-        </a>
-      </li>
-
-      <!-- Cluster -->
-      <li routerLinkActive="active"
-          class="nav-item tc_menuitem_cluster"
-          *ngIf="permissions.hosts.read || permissions.monitor.read ||
-          permissions.osd.read || permissions.configOpt.read ||
-          permissions.log.read || permissions.prometheus.read">
-        <a (click)="toggleSubMenu('cluster')"
-           class="nav-link dropdown-toggle"
-           [attr.aria-expanded]="displayedSubMenu === 'cluster'"
-           aria-controls="cluster-nav"
-           role="button">
-          <ng-container i18n>Cluster</ng-container>
-        </a>
-        <ul class="list-unstyled"
-            id="cluster-nav"
-            [ngbCollapse]="displayedSubMenu !== 'cluster'">
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_hosts"
-              *ngIf="permissions.hosts.read">
-            <a i18n
-               routerLink="/hosts">Hosts</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_cluster_inventory"
-              *ngIf="permissions.hosts.read">
-            <a i18n
-               routerLink="/inventory">Physical Disks</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_cluster_monitor"
-              *ngIf="permissions.monitor.read">
-            <a i18n
-               routerLink="/monitor/">Monitors</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_cluster_services"
-              *ngIf="permissions.hosts.read">
-            <a i18n
-               routerLink="/services/">Services</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_osds"
-              *ngIf="permissions.osd.read">
-            <a i18n
-               routerLink="/osd">OSDs</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_configuration"
-              *ngIf="permissions.configOpt.read">
-            <a i18n
-               routerLink="/configuration">Configuration</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_crush"
-              *ngIf="permissions.osd.read">
-            <a i18n
-               routerLink="/crush-map">CRUSH map</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_modules"
-              *ngIf="permissions.configOpt.read">
-            <a i18n
-               routerLink="/mgr-modules">Manager Modules</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_users"
-              *ngIf="permissions.configOpt.read">
-            <a i18n
-               routerLink="/ceph-users">Users</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_log"
-              *ngIf="permissions.log.read">
-            <a i18n
-               routerLink="/logs">Logs</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_monitoring"
-              *ngIf="permissions.prometheus.read">
-            <a routerLink="/monitoring">
-              <ng-container i18n>Monitoring</ng-container>
-              <small *ngIf="prometheusAlertService.activeCriticalAlerts > 0"
-                     class="badge badge-danger ms-1">{{ prometheusAlertService.activeCriticalAlerts }}</small>
-              <small *ngIf="prometheusAlertService.activeWarningAlerts > 0"
-                     class="badge badge-warning ms-1">{{ prometheusAlertService.activeWarningAlerts }}</small>
-            </a>
-          </li>
-        </ul>
-      </li>
-
-      <!-- Pools -->
-      <li routerLinkActive="active"
-          class="nav-item tc_menuitem_pool"
-          *ngIf="permissions.pool.read">
-        <a class="nav-link"
-           i18n
-           routerLink="/pool">Pools</a>
-      </li>
-
-      <!-- Block -->
-      <li routerLinkActive="active"
-          class="nav-item tc_menuitem_block"
-          *ngIf="(permissions.rbdImage.read || permissions.rbdMirroring.read || permissions.iscsi.read) &&
-          (enabledFeature.rbd || enabledFeature.mirroring || enabledFeature.iscsi)">
-        <a class="nav-link dropdown-toggle"
-           (click)="toggleSubMenu('block')"
-           [attr.aria-expanded]="displayedSubMenu === 'block'"
-           aria-controls="block-nav"
-           role="button"
-           [ngStyle]="blockHealthColor()">
-          <ng-container i18n>Block</ng-container>
-        </a>
-
-        <ul class="list-unstyled"
-            id="block-nav"
-            [ngbCollapse]="displayedSubMenu !== 'block'">
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_block_images"
-              *ngIf="permissions.rbdImage.read && enabledFeature.rbd">
-            <a i18n
-               routerLink="/block/rbd">Images</a>
-          </li>
-
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_block_mirroring"
-              *ngIf="permissions.rbdMirroring.read && enabledFeature.mirroring">
-            <a routerLink="/block/mirroring">
-              <ng-container i18n>Mirroring</ng-container>
-              <small *ngIf="summaryData?.rbd_mirroring?.warnings !== 0"
-                     class="badge badge-warning">{{ summaryData?.rbd_mirroring?.warnings }}</small>
-              <small *ngIf="summaryData?.rbd_mirroring?.errors !== 0"
-                     class="badge badge-danger">{{ summaryData?.rbd_mirroring?.errors }}</small>
-            </a>
-          </li>
-
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_block_iscsi"
-              *ngIf="permissions.iscsi.read && enabledFeature.iscsi">
-            <a i18n
-               routerLink="/block/iscsi">iSCSI</a>
-          </li>
-        </ul>
-      </li>
-
-      <!-- NFS -->
-      <li routerLinkActive="active"
-          class="nav-item tc_menuitem_nfs"
-          *ngIf="permissions.nfs.read && enabledFeature.nfs">
-        <a i18n
-           class="nav-link"
-           routerLink="/nfs">NFS</a>
-      </li>
-
-      <!-- Filesystem -->
-      <li routerLinkActive="active"
-          class="nav-item tc_menuitem_cephfs"
-          *ngIf="permissions.cephfs.read && enabledFeature.cephfs">
-        <a i18n
-           class="nav-link"
-           routerLink="/cephfs">File Systems</a>
-      </li>
-
-      <!-- Object Gateway -->
-      <li routerLinkActive="active"
-          class="nav-item tc_menuitem_rgw"
-          *ngIf="permissions.rgw.read && enabledFeature.rgw">
-        <a class="nav-link dropdown-toggle"
-           (click)="toggleSubMenu('rgw')"
-           [attr.aria-expanded]="displayedSubMenu === 'rgw'"
-           aria-controls="gateway-nav"
-           role="button">
-          <ng-container i18n>Object Gateway</ng-container>
-        </a>
-        <ul class="list-unstyled"
-            id="gateway-nav"
-            [ngbCollapse]="displayedSubMenu !== 'rgw'">
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_rgw_daemons">
-            <a i18n
-               routerLink="/rgw/daemon">Daemons</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_rgw_users">
-            <a i18n
-               routerLink="/rgw/user">Users</a>
-          </li>
-          <li routerLinkActive="active"
-              class="tc_submenuitem tc_submenuitem_rgw_buckets">
-            <a i18n
-               routerLink="/rgw/bucket">Buckets</a>
-          </li>
-        </ul>
-      </li>
-    </ng-container>
+    @if (enabledFeature$ | async; as enabledFeature) {
+      <cds-sidenav
+        [expanded]="showMenuSidebar"
+        class="mt-5"
+        (click)="onMenuClick($event)"
+        #sidenavContainer
+      >
+        <!-- Overview -->
+        <cds-sidenav-item
+          route="/overview"
+          [useRouter]="true"
+          title="Overview"
+          i18n-title
+          class="nav-item tc_menuitem_overview"
+        >
+          <svg
+            cdsIcon="template"
+            icon
+            size="20"
+          ></svg>
+          <span i18n> Overview</span>
+        </cds-sidenav-item>
+        <!-- Multi-cluster Dashboard -->
+        @if (permissions.configOpt.read) {
+          <cds-sidenav-menu
+            title="Multi-cluster"
+            i18n-title
+          >
+            <svg
+              cdsIcon="edge-cluster"
+              icon
+              size="20"
+            ></svg>
+            <cds-sidenav-item
+              route="/multi-cluster/overview"
+              title="Overview"
+              i18n-title
+              [useRouter]="true"
+              class="tc_submenuitem tc_submenuitem_multiCluster_overview"
+              ><span i18n>Overview</span></cds-sidenav-item
+            >
+            <cds-sidenav-item
+              route="/multi-cluster/manage-clusters"
+              title="Manage clusters"
+              i18n-title
+              [useRouter]="true"
+              class="tc_submenuitem tc_submenuitem_multiCluster_manage_clusters"
+              ><span i18n>Manage clusters</span></cds-sidenav-item
+            >
+          </cds-sidenav-menu>
+        }
+        <!-- Cluster -->
+        @if (
+          permissions.hosts.read ||
+          permissions.monitor.read ||
+          permissions.osd.read ||
+          permissions.pool.read
+        ) {
+          <cds-sidenav-menu
+            title="Cluster"
+            i18n-title
+            class="tc_menuitem_cluster"
+          >
+            <svg
+              cdsIcon="web-services--cluster"
+              icon
+              size="20"
+            ></svg>
+            @if (permissions.pool.read) {
+              <cds-sidenav-item
+                route="/pool"
+                [useRouter]="true"
+                title="Pools"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_cluster_pool"
+                ><span i18n>Pools</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.hosts.read) {
+              <cds-sidenav-item
+                route="/hosts"
+                [useRouter]="true"
+                title="Hosts"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_cluster_hosts"
+                ><span i18n>Hosts</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.osd.read) {
+              <cds-sidenav-item
+                route="/osd"
+                [useRouter]="true"
+                title="OSDs"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_cluster_osds"
+                ><span i18n>OSDs</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.hosts.read) {
+              <cds-sidenav-item
+                route="/inventory"
+                [useRouter]="true"
+                title="Physical disks"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_cluster_inventory"
+                ><span i18n>Physical disks</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.osd.read) {
+              <cds-sidenav-item
+                route="/crush-map"
+                [useRouter]="true"
+                title="CRUSH map"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_cluster_crush"
+                ><span i18n>CRUSH map</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.monitor.read) {
+              <cds-sidenav-item
+                route="/monitor"
+                [useRouter]="true"
+                title="Monitors"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_cluster_monitor"
+                ><span i18n>Monitors</span></cds-sidenav-item
+              >
+            }
+          </cds-sidenav-menu>
+        }
+        <!-- Block Storage -->
+        @if (
+          (permissions.rbdImage.read || permissions.rbdMirroring.read || permissions.iscsi.read) &&
+          (enabledFeature.rbd || enabledFeature.mirroring || enabledFeature.iscsi)
+        ) {
+          <cds-sidenav-menu
+            title="Block"
+            i18n-title
+            class="tc_menuitem_block"
+          >
+            <svg
+              cdsIcon="datastore"
+              icon
+              size="20"
+            ></svg>
+            @if (permissions.rbdImage.read && enabledFeature.rbd) {
+              <cds-sidenav-item
+                route="/block/rbd"
+                [useRouter]="true"
+                title="Images"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_block_images"
+                ><span i18n>Images</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.rbdMirroring.read && enabledFeature.mirroring) {
+              <cds-sidenav-item
+                route="/block/mirroring"
+                [useRouter]="true"
+                title="Mirroring"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_block_mirroring"
+              >
+                <span i18n
+                  >Mirroring
+                  @if (summaryData?.rbd_mirroring?.warnings !== 0) {
+                    <cds-tag class="tag-warning content-theme">
+                      {{ summaryData?.rbd_mirroring?.warnings }}
+                    </cds-tag>
+                  }
+                  @if (summaryData?.rbd_mirroring?.errors !== 0) {
+                    <cds-tag class="tag-danger content-theme">
+                      {{ summaryData?.rbd_mirroring?.errors }}
+                    </cds-tag>
+                  }
+                </span>
+              </cds-sidenav-item>
+            }
+            @if (permissions.iscsi.read && enabledFeature.iscsi) {
+              <cds-sidenav-item
+                route="/block/iscsi"
+                [useRouter]="true"
+                title="iSCSI"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_block_iscsi"
+                ><span i18n>iSCSI</span></cds-sidenav-item
+              >
+            }
+            <cds-sidenav-item
+              route="/block/nvmeof"
+              [useRouter]="true"
+              title="NVMe/TCP"
+              i18n-title
+              class="tc_submenuitem tc_submenuitem_block_nvme"
+              ><span i18n>NVMe/TCP</span></cds-sidenav-item
+            >
+          </cds-sidenav-menu>
+        }
+        <!-- Object Storage -->
+        @if (permissions.rgw.read && enabledFeature.rgw) {
+          <cds-sidenav-menu
+            title="Object"
+            i18n-title
+            class="nav-item tc_menuitem_rgw"
+          >
+            <svg
+              cdsIcon="object-storage"
+              icon
+              size="20"
+            ></svg>
+            <cds-sidenav-item
+              route="/rgw/overview"
+              title="Overview"
+              i18n-title
+              [useRouter]="true"
+              class="tc_submenuitem tc_submenuitem_rgw_overview"
+              ><span i18n>Overview</span></cds-sidenav-item
+            >
+            <cds-sidenav-item
+              route="/rgw/user"
+              title="User management"
+              i18n-title
+              [useRouter]="true"
+              class="tc_submenuitem tc_submenuitem_rgw_users"
+              ><span i18n>User management</span></cds-sidenav-item
+            >
+            <cds-sidenav-item
+              route="/rgw/bucket"
+              title="Buckets"
+              i18n-title
+              [useRouter]="true"
+              class="tc_submenuitem tc_submenuitem_rgw_buckets"
+              ><span i18n>Buckets</span></cds-sidenav-item
+            >
+            <cds-sidenav-item
+              route="/rgw/destination"
+              [useRouter]="true"
+              title="Notification destination"
+              i18n-title
+              class="tc_submenuitem tc_submenuitem_rgw_notification"
+              ><span i18n>Notification destination</span></cds-sidenav-item
+            >
+            <cds-sidenav-item
+              route="/rgw/storage-class"
+              title="Storage class"
+              i18n-title
+              [useRouter]="true"
+              class="tc_submenuitem tc_submenuitem_rgw_storage_class"
+              ><span i18n>Storage class</span></cds-sidenav-item
+            >
+            <cds-sidenav-item
+              route="/rgw/multisite"
+              title="Multi-site"
+              i18n-title
+              [useRouter]="true"
+              class="tc_submenuitem tc_submenuitem_rgw_multi-site"
+              ><span i18n>Multi-site</span></cds-sidenav-item
+            >
+            <cds-sidenav-item
+              route="/rgw/daemon"
+              title="Gateways"
+              i18n-title
+              [useRouter]="true"
+              class="tc_submenuitem tc_submenuitem_rgw_daemons"
+              ><span i18n>Gateways</span></cds-sidenav-item
+            >
+            @if (permissions.nfs.read && enabledFeature.nfs) {
+              <cds-sidenav-item
+                route="/rgw/nfs"
+                [useRouter]="true"
+                title="NFS"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_rgw_nfs"
+                ><span i18n>NFS</span></cds-sidenav-item
+              >
+            }
+            @if (permissions?.smb?.read) {
+              <cds-sidenav-item
+                [route]="smbRgwRoute"
+                [useRouter]="true"
+                title="SMB"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_rgw_smb"
+                ><span i18n>SMB</span></cds-sidenav-item
+              >
+            }
+            <cds-sidenav-item
+              route="/rgw/configuration"
+              [useRouter]="true"
+              title="Configuration"
+              i18n-title
+              class="tc_submenuitem tc_submenuitem_rgw_configuration"
+              ><span i18n>Configuration</span></cds-sidenav-item
+            >
+          </cds-sidenav-menu>
+        }
+        <!-- Filesystem -->
+        @if (
+          (permissions.nfs.read && enabledFeature.nfs) ||
+          (permissions.cephfs.read && enabledFeature.cephfs) ||
+          permissions?.smb?.read
+        ) {
+          <cds-sidenav-menu
+            title="File"
+            i18n-title
+            class="tc_menuitem_file"
+          >
+            <svg
+              cdsIcon="file--storage"
+              icon
+              size="20"
+            ></svg>
+            @if (permissions.cephfs.read && enabledFeature.cephfs) {
+              <cds-sidenav-item
+                route="/cephfs/fs"
+                [useRouter]="true"
+                title="File systems"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_file_cephfs"
+                ><span i18n>File systems</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.cephfs.read && enabledFeature.cephfs) {
+              <cds-sidenav-item
+                route="/cephfs/mirroring"
+                [useRouter]="true"
+                title="Mirroring"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_file_cephfs"
+                ><span i18n>Mirroring</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.nfs.read && enabledFeature.nfs) {
+              <cds-sidenav-item
+                route="/cephfs/nfs"
+                [useRouter]="true"
+                title="NFS"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_file_nfs"
+                ><span i18n>NFS</span></cds-sidenav-item
+              >
+            }
+            @if (permissions?.smb?.read) {
+              <cds-sidenav-item
+                route="/cephfs/smb"
+                [useRouter]="true"
+                title="SMB"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_file_smb"
+                ><span i18n>SMB</span></cds-sidenav-item
+              >
+            }
+          </cds-sidenav-menu>
+        }
+        <!-- Observability -->
+        @if (permissions.log.read || permissions.prometheus.read) {
+          <cds-sidenav-menu
+            title="Observability"
+            i18n-title
+            class="tc_menuitem_observe"
+          >
+            <svg
+              cdsIcon="observed--hail"
+              icon
+              size="20"
+            ></svg>
+            @if (permissions.log.read) {
+              <cds-sidenav-item
+                route="/logs"
+                [useRouter]="true"
+                title="Logs"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_observe_log"
+                ><span i18n>Logs</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.prometheus.read) {
+              <cds-sidenav-item
+                route="/monitoring"
+                [useRouter]="true"
+                title="Alerts"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_observe_monitoring"
+              >
+                <span i18n>
+                  <ng-container>Alerts</ng-container>
+                  @if (prometheusAlertService.activeCriticalAlerts > 0) {
+                    <cds-tag class="tag-danger ms-1 content-theme">{{
+                      prometheusAlertService.activeCriticalAlerts
+                    }}</cds-tag>
+                  }
+                  @if (prometheusAlertService.activeWarningAlerts > 0) {
+                    <cds-tag class="tag-warning ms-1 content-theme">{{
+                      prometheusAlertService.activeWarningAlerts
+                    }}</cds-tag>
+                  }
+                </span>
+              </cds-sidenav-item>
+            }
+          </cds-sidenav-menu>
+        }
+        <!-- Administration -->
+        @if (permissions.configOpt.read || permissions.hosts.read) {
+          <cds-sidenav-menu
+            title="Administration"
+            i18n-title
+            class="tc_menuitem_admin"
+          >
+            <svg
+              cdsIcon="network--admin-control"
+              icon
+              size="20"
+            ></svg>
+            @if (permissions.hosts.read) {
+              <cds-sidenav-item
+                route="/services/"
+                [useRouter]="true"
+                title="Services"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_admin_services"
+                ><span i18n>Services</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.configOpt.read) {
+              <cds-sidenav-item
+                route="/upgrade"
+                [useRouter]="true"
+                title="Upgrade"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_admin_upgrade"
+                ><span i18n>Upgrade</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.configOpt.read) {
+              <cds-sidenav-item
+                route="/ceph-users"
+                [useRouter]="true"
+                title="Ceph users"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_admin_users"
+                ><span i18n>Ceph users</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.configOpt.read) {
+              <cds-sidenav-item
+                route="/mgr-modules"
+                [useRouter]="true"
+                title="Manager modules"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_admin_modules"
+                ><span i18n>Manager modules</span></cds-sidenav-item
+              >
+            }
+            @if (permissions.configOpt.read) {
+              <cds-sidenav-item
+                route="/configuration"
+                [useRouter]="true"
+                title="Configuration"
+                i18n-title
+                class="tc_submenuitem tc_submenuitem_admin_configuration"
+                ><span i18n>Configuration</span></cds-sidenav-item
+              >
+            }
+          </cds-sidenav-menu>
+        }
+      </cds-sidenav>
+    }
   </ng-template>
-
 </div>

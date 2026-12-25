@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 /** \file
  *
@@ -12,6 +12,7 @@
 #include <map>
 #include <sstream>
 
+#include "include/container_ios.h"
 #include "include/types.h"
 #include "include/utime.h"
 #include "objclass/objclass.h"
@@ -48,7 +49,8 @@ static int clean_lock(cls_method_context_t hctx)
 
 static int read_lock(cls_method_context_t hctx,
 		     const string& name,
-		     lock_info_t *lock)
+		     lock_info_t *lock,
+		     bool may_write)
 {
   bufferlist bl;
   string key = LOCK_PREFIX;
@@ -91,9 +93,16 @@ static int read_lock(cls_method_context_t hctx,
   }
 
   if (lock->lockers.empty() && cls_lock_is_ephemeral(lock->lock_type)) {
-    r = clean_lock(hctx);
-    if (r < 0) {
-      CLS_ERR("error, on read, cleaning lock object %s", cpp_strerror(r).c_str());
+    /* The empty ephemeral lock object can only be removed by a method
+     * registered with CLS_METHOD_WR: the OSD fails a write issued from a
+     * read-only method with EIO. Read-only callers (get_info, assert_locked)
+     * therefore skip the removal and report the drained lock; the next
+     * write-capable call cleans the object up. */
+    if (may_write) {
+      r = clean_lock(hctx);
+      if (r < 0) {
+        CLS_ERR("error, on read, cleaning lock object %s", cpp_strerror(r).c_str());
+      }
     }
   }
 
@@ -163,7 +172,7 @@ static int lock_obj(cls_method_context_t hctx,
   }
 
   // see if there's already a locker
-  int r = read_lock(hctx, name, &linfo);
+  int r = read_lock(hctx, name, &linfo, true);
   if (r < 0 && r != -ENOENT) {
     CLS_ERR("Could not read lock info: %s", cpp_strerror(r).c_str());
     return r;
@@ -286,7 +295,7 @@ static int remove_lock(cls_method_context_t hctx,
 {
   // get current lockers
   lock_info_t linfo;
-  int r = read_lock(hctx, name, &linfo);
+  int r = read_lock(hctx, name, &linfo, true);
   if (r < 0) {
     CLS_ERR("Could not read list of current lockers off disk: %s", cpp_strerror(r).c_str());
     return r;
@@ -392,7 +401,7 @@ static int get_info(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 
   // get current lockers
   lock_info_t linfo;
-  int r = read_lock(hctx, op.name, &linfo);
+  int r = read_lock(hctx, op.name, &linfo, false);
   if (r < 0) {
     CLS_ERR("Could not read lock info: %s", cpp_strerror(r).c_str());
     return r;
@@ -481,7 +490,7 @@ int assert_locked(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 
   // see if there's already a locker
   lock_info_t linfo;
-  int r = read_lock(hctx, op.name, &linfo);
+  int r = read_lock(hctx, op.name, &linfo, false);
   if (r < 0) {
     CLS_ERR("Could not read lock info: %s", cpp_strerror(r).c_str());
     return r;
@@ -553,7 +562,7 @@ int set_cookie(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 
   // see if there's already a locker
   lock_info_t linfo;
-  int r = read_lock(hctx, op.name, &linfo);
+  int r = read_lock(hctx, op.name, &linfo, true);
   if (r < 0) {
     CLS_ERR("Could not read lock info: %s", cpp_strerror(r).c_str());
     return r;
@@ -610,7 +619,7 @@ int set_cookie(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 
 CLS_INIT(lock)
 {
-  CLS_LOG(20, "Loaded lock class!");
+  CLS_LOG(0, "Loaded lock class!");
 
   cls_handle_t h_class;
   cls_method_handle_t h_lock_op;
@@ -621,28 +630,16 @@ CLS_INIT(lock)
   cls_method_handle_t h_assert_locked;
   cls_method_handle_t h_set_cookie;
 
-  cls_register("lock", &h_class);
-  cls_register_cxx_method(h_class, "lock",
-                          CLS_METHOD_RD | CLS_METHOD_WR | CLS_METHOD_PROMOTE,
-                          lock_op, &h_lock_op);
-  cls_register_cxx_method(h_class, "unlock",
-                          CLS_METHOD_RD | CLS_METHOD_WR | CLS_METHOD_PROMOTE,
-                          unlock_op, &h_unlock_op);
-  cls_register_cxx_method(h_class, "break_lock",
-                          CLS_METHOD_RD | CLS_METHOD_WR,
-                          break_lock, &h_break_lock);
-  cls_register_cxx_method(h_class, "get_info",
-                          CLS_METHOD_RD,
-                          get_info, &h_get_info);
-  cls_register_cxx_method(h_class, "list_locks",
-                          CLS_METHOD_RD,
-                          list_locks, &h_list_locks);
-  cls_register_cxx_method(h_class, "assert_locked",
-                          CLS_METHOD_RD | CLS_METHOD_PROMOTE,
-                          assert_locked, &h_assert_locked);
-  cls_register_cxx_method(h_class, "set_cookie",
-                          CLS_METHOD_RD | CLS_METHOD_WR | CLS_METHOD_PROMOTE,
-                          set_cookie, &h_set_cookie);
+  cls_register(ClassId::name, &h_class);
+  ClassRegistrar<ClassId> cls(h_class);
+
+  cls.register_cxx_method(method::lock, lock_op, &h_lock_op);
+  cls.register_cxx_method(method::unlock, unlock_op, &h_unlock_op);
+  cls.register_cxx_method(method::break_lock, break_lock, &h_break_lock);
+  cls.register_cxx_method(method::get_info, get_info, &h_get_info);
+  cls.register_cxx_method(method::list_locks, list_locks, &h_list_locks);
+  cls.register_cxx_method(method::assert_locked, assert_locked, &h_assert_locked);
+  cls.register_cxx_method(method::set_cookie, set_cookie, &h_set_cookie);
 
   return;
 }

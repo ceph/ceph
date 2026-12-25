@@ -1,17 +1,45 @@
+.. _radosgw-config-ref:
+
 ======================================
  Ceph Object Gateway Config Reference
 ======================================
 
-The following settings may added to the Ceph configuration file (i.e., usually
-``ceph.conf``) under the ``[client.radosgw.{instance-name}]`` section. The
-settings may contain default values. If you do not specify each setting in the
-Ceph configuration file, the default value will be set automatically.
+.. meta::
+   :description: The Ceph Object Gateway (RGW) options, how each gateway finds its configuration section, and the settings for lifecycle, garbage collection, multisite, Keystone, encryption, QoS and D4N caching.
+   :ceph-page-type: reference
 
-Configuration variables set under the ``[client.radosgw.{instance-name}]``
-section will not apply to rgw or radosgw-admin commands without an instance-name
-specified in the command. Thus variables meant to be applied to all RGW
-instances or all radosgw-admin options can be put into the ``[global]`` or the
-``[client]`` section to avoid specifying ``instance-name``.
+The following options can be set in the central configuration database or in
+the Ceph configuration file, ``ceph.conf``. An option that is not set in either
+place takes its default value.
+
+.. note:: Most deployments are best served by setting options in the central
+   configuration database with ``ceph config set`` instead of in
+   ``ceph.conf``. The database keeps every gateway's settings in one place,
+   and ``ceph config dump`` shows them. See :ref:`ceph-conf-database`.
+
+A Ceph Object Gateway reads its settings from the section for its own Ceph
+name, ``client.{name}``. A gateway deployed by cephadm is named
+``client.rgw.{daemon-id}``. A gateway started by hand has the name given by
+its ``--name`` (or ``-n``) option, such as ``client.radosgw.gateway`` in
+:doc:`/man/8/radosgw`. Neither ``rgw`` nor ``radosgw`` is required in the name.
+
+The central configuration database and ``ceph.conf`` match section names
+differently:
+
+- In the central configuration database, a section applies to every daemon
+  whose name begins with it, compared one dot-separated part at a time:
+  ``client.rgw`` applies to ``client.rgw.foo`` but not to ``client.rgw1``.
+  For example, this command applies to every gateway named ``client.rgw.*``,
+  which includes every gateway deployed by cephadm:
+
+  .. prompt:: bash #
+
+     ceph config set client.rgw rgw_enable_usage_log true
+
+- In ``ceph.conf``, a daemon reads only the section for its full name, then
+  ``[client]``, then ``[global]``. A ``[client.rgw]`` section applies only to a
+  gateway named exactly ``client.rgw``. To apply a setting to every gateway and
+  to ``radosgw-admin`` commands, put it in ``[client]`` or ``[global]``.
 
 .. confval:: rgw_frontends
 .. confval:: rgw_data
@@ -19,6 +47,7 @@ instances or all radosgw-admin options can be put into the ``[global]`` or the
 .. confval:: rgw_cache_enabled
 .. confval:: rgw_cache_lru_size
 .. confval:: rgw_dns_name
+.. confval:: rgw_dns_s3website_name
 .. confval:: rgw_script_uri
 .. confval:: rgw_request_uri
 .. confval:: rgw_print_continue
@@ -26,6 +55,8 @@ instances or all radosgw-admin options can be put into the ``[global]`` or the
 .. confval:: rgw_op_thread_timeout
 .. confval:: rgw_op_thread_suicide_timeout
 .. confval:: rgw_thread_pool_size
+.. confval:: rgw_heap_release_interval
+.. confval:: rgw_heap_release_bytes
 .. confval:: rgw_num_control_oids
 .. confval:: rgw_init_timeout
 .. confval:: rgw_mime_types_file
@@ -34,6 +65,7 @@ instances or all radosgw-admin options can be put into the ``[global]`` or the
 .. confval:: rgw_obj_stripe_size
 .. confval:: rgw_extended_http_attrs
 .. confval:: rgw_exit_timeout_secs
+.. confval:: rgw_graceful_stop
 .. confval:: rgw_get_obj_window_size
 .. confval:: rgw_get_obj_max_req_size
 .. confval:: rgw_multipart_min_part_size
@@ -53,33 +85,74 @@ instances or all radosgw-admin options can be put into the ``[global]`` or the
 .. confval:: rgw_bucket_default_quota_max_size
 .. confval:: rgw_user_default_quota_max_objects
 .. confval:: rgw_user_default_quota_max_size
+.. confval:: rgw_account_default_quota_max_objects
+.. confval:: rgw_account_default_quota_max_size
 .. confval:: rgw_verify_ssl
+.. confval:: rgw_rest_conn_connect_to_resolved_ips
+.. confval:: rgw_rest_conn_ip_fail_timeout_secs
 .. confval:: rgw_max_chunk_size
+.. confval:: rgw_multi_obj_del_max_aio
+.. confval:: rgw_smb_frontends
+.. confval:: rgw_smb_run_dedup_threads
+.. confval:: rgw_smb_run_quota_threads
+.. confval:: rgw_smb_run_restore_threads
+.. confval:: rgw_smb_run_gc_threads
+.. confval:: rgw_smb_run_lc_threads
+.. confval:: rgw_smb_run_sync_thread
+
+S3 RDMA Settings
+================
+
+For dependencies, build instructions, deployment examples, and the S3 RDMA
+request protocol, see :ref:`radosgw-s3rdma`. The guide includes the complete
+:ref:`S3 RDMA configuration reference <radosgw-cuobj-config-ref>` and
+:ref:`memory sizing and transfer limits <radosgw-cuobj-buffer-limits>`.
 
 Lifecycle Settings
 ==================
 
-Bucket Lifecycle configuration can be used to manage your objects so they are stored
-effectively throughout their lifetime. In past releases Lifecycle processing was rate-limited
-by single threaded processing. With the Nautilus release this has been addressed and the
-Ceph Object Gateway now allows for parallel thread processing of bucket lifecycles across
-additional Ceph Object Gateway instances and replaces the in-order
-index shard enumeration with a random ordered sequence.
+Bucket Lifecycle (LC) configuration can be used to manage your objects so that
+they are stored effectively throughout their lifetimes. In past releases,
+lifecycle processing was rate-limited by single-threaded processing. As of the
+Nautilus release, the Ceph Object Gateway allows for parallel-thread processing
+of bucket lifecycles across additional Ceph Object Gateway instances and
+replaces in-order index-shard enumeration with a random ordered sequence.
 
-There are two options in particular to look at when looking to increase the
-aggressiveness of lifecycle processing:
+Two options in particular are relevant to adjusting the aggressiveness of
+lifecycle processing:
 
 .. confval:: rgw_lc_max_worker
 .. confval:: rgw_lc_max_wp_worker
 
-These values can be tuned based upon your specific workload to further increase the
-aggressiveness of lifecycle processing. For a workload with a larger number of buckets (thousands)
-you would look at increasing the :confval:`rgw_lc_max_worker` value from the default value of 3 whereas for a
-workload with a smaller number of buckets but higher number of objects (hundreds of thousands)
-per bucket you would consider decreasing :confval:`rgw_lc_max_wp_worker` from the default value of 3.
+These values can be tuned based upon your specific workload to further increase
+the aggressiveness of lifecycle processing. For a workload with a large number
+of buckets (thousands), raise the number of workers by increasing
+:confval:`rgw_lc_max_worker` from the default value of 3. But for a workload
+with a higher number of objects per bucket (hundreds of thousands), raise the
+number of parallel threads by increasing :confval:`rgw_lc_max_wp_worker` from
+the default value of 3.
 
-.. note:: When looking to tune either of these specific values please validate the
-       current Cluster performance and Ceph Object Gateway utilization before increasing.
+.. note:: Before increasing either of these values, validate the current
+   Cluster performance and Ceph Object Gateway utilization.
+
+The lifecycle maintenance thread must also be enabled on at least one RGW
+daemon for each zone. 
+
+.. confval:: rgw_enable_lc_threads
+
+Each Ceph Object Gateway that runs lifecycle threads starts a lifecycle run
+once a day, at the start of the window set by
+:confval:`rgw_lifecycle_work_time`, in the host's local time. A run that is
+still going at the end of that window continues until it has processed every
+bucket.
+
+.. confval:: rgw_lifecycle_work_time
+
+In multisite deployments, beginning with the Quincy 17.2.8 and Reef releases,
+every zone processes lifecycle for the buckets that it holds. A zone adds a
+bucket to its lifecycle list when the bucket's lifecycle configuration syncs to
+it, so a zone that is promoted to master keeps processing. To check, run
+``radosgw-admin lc list`` in each zone.
 
 Garbage Collection Settings
 ===========================
@@ -93,12 +166,13 @@ from the Ceph Storage cluster is known as Garbage Collection or GC.
 
 To view the queue of objects awaiting garbage collection, execute the following
 
-.. prompt:: bash $
+.. prompt:: bash #
 
    radosgw-admin gc list
 
-.. note:: specify ``--include-all`` to list all entries, including unexpired
-  
+.. note:: Specify ``--include-all`` to list all entries, including unexpired
+   Garbage Collection objects.
+
 Garbage collection is a background activity that may
 execute continuously or during times of low loads, depending upon how the
 administrator configures the Ceph Object Gateway. By default, the Ceph Object
@@ -121,7 +195,9 @@ configuration parameters.
 
 :Tuning Garbage Collection for Delete Heavy Workloads:
 
-As an initial step towards tuning Ceph Garbage Collection to be more aggressive the following options are suggested to be increased from their default configuration values::
+As an initial step towards tuning Ceph Garbage Collection to be more
+aggressive the following options are suggested to be increased from their
+default configuration values::
 
   rgw_gc_max_concurrent_io = 20
   rgw_gc_max_trim_chunk = 64
@@ -130,13 +206,24 @@ As an initial step towards tuning Ceph Garbage Collection to be more aggressive 
 
 Once these values have been increased from default please monitor for performance of the cluster during Garbage Collection to verify no adverse performance issues due to the increased values.
 
+At least one RGW in each zone must have the garbage collection maintenance
+thread running:
+
+.. confval:: rgw_enable_gc_threads
+
+Dedup Settings
+==============
+
+At least one RGW in each zone must have the dedup background thread running
+for dedup operations to function:
+
+.. confval:: rgw_enable_dedup_threads
+
 Multisite Settings
 ==================
 
-.. versionadded:: Jewel
-
-You may include the following settings in your Ceph configuration
-file under each ``[client.radosgw.{instance-name}]`` instance.
+Set the following options for each gateway, in the section for its name, as
+described at the start of this page.
 
 .. confval:: rgw_zone
 .. confval:: rgw_zonegroup
@@ -144,7 +231,6 @@ file under each ``[client.radosgw.{instance-name}]`` instance.
 .. confval:: rgw_run_sync_thread
 .. confval:: rgw_data_log_window
 .. confval:: rgw_data_log_changes_size
-.. confval:: rgw_data_log_obj_prefix
 .. confval:: rgw_data_log_num_shards
 .. confval:: rgw_md_log_max_shards
 .. confval:: rgw_data_sync_poll_interval
@@ -175,6 +261,7 @@ Swift Settings
 .. confval:: rgw_swift_account_in_url
 .. confval:: rgw_swift_versioning_enabled
 .. confval:: rgw_trust_forwarded_https
+.. confval:: rgw_service_provider_name
 
 Logging Settings
 ================
@@ -197,11 +284,8 @@ Keystone Settings
 =================
 
 .. confval:: rgw_keystone_url
-.. confval:: rgw_keystone_api_version
 .. confval:: rgw_keystone_admin_domain
 .. confval:: rgw_keystone_admin_project
-.. confval:: rgw_keystone_admin_token
-.. confval:: rgw_keystone_admin_token_path
 .. confval:: rgw_keystone_admin_tenant
 .. confval:: rgw_keystone_admin_user
 .. confval:: rgw_keystone_admin_password
@@ -213,10 +297,11 @@ Keystone Settings
 .. confval:: rgw_keystone_service_token_accepted_roles
 .. confval:: rgw_keystone_expired_token_cache_expiration
 
-Server-side encryption Settings
+Server-side Encryption Settings
 ===============================
 
 .. confval:: rgw_crypt_s3_kms_backend
+.. confval:: rgw_crypt_sse_algorithm
 
 Barbican Settings
 =================
@@ -254,24 +339,29 @@ SSE-S3 Settings
 .. confval:: rgw_crypt_sse_s3_vault_ssl_clientcert
 .. confval:: rgw_crypt_sse_s3_vault_ssl_clientkey
 
+KMS Secrets Cache Settings
+==========================
 
-QoS settings
-------------
+.. confval:: rgw_crypt_s3_kms_cache_enabled
+.. confval:: rgw_crypt_s3_kms_cache_max_size
+.. confval:: rgw_crypt_s3_kms_cache_positive_ttl
+.. confval:: rgw_crypt_s3_kms_cache_transient_error_ttl
+.. confval:: rgw_crypt_s3_kms_cache_negative_ttl
 
-.. versionadded:: Nautilus
+.. _Encryption: ../encryption
 
-The ``civetweb`` frontend has a threading model that uses a thread per
-connection and hence is automatically throttled by :confval:`rgw_thread_pool_size`
-configurable when it comes to accepting connections. The newer ``beast`` frontend is
-not restricted by the thread pool size when it comes to accepting new
-connections, so a scheduler abstraction is introduced in the Nautilus release
-to support future methods of scheduling requests.
+QoS Settings
+============
 
-Currently the scheduler defaults to a throttler which throttles the active
-connections to a configured limit. QoS based on mClock is currently in an
-*experimental* phase and not recommended for production yet. Current
-implementation of *dmclock_client* op queue divides RGW Ops on admin, auth
-(swift auth, sts) metadata & data requests.
+The ``beast`` frontend is not limited by :confval:`rgw_thread_pool_size`
+when it comes to accepting new connections, so a scheduler abstraction was introduced in the Nautilus release
+to support additional methods of scheduling requests.
+
+Currently the scheduler defaults to a throttler that limits active
+connections to a configured limit. QoS rate limiting based on mClock is currently
+*experimental* phase and not recommended for production. The current
+implementation of the *dmclock_client* op queue divides RGW ops into admin, auth
+(swift auth, sts) metadata, and data requests.
 
 
 .. confval:: rgw_max_concurrent_requests
@@ -289,10 +379,95 @@ implementation of *dmclock_client* op queue divides RGW Ops on admin, auth
 .. confval:: rgw_dmclock_metadata_wgt
 .. confval:: rgw_dmclock_metadata_lim
 
-.. _Architecture: ../../architecture#data-striping
+.. _Architecture: ../../architecture/ceph-protocol#data-striping
 .. _Pool Configuration: ../../rados/configuration/pool-pg-config-ref/
 .. _Cluster Pools: ../../rados/operations/pools
 .. _Rados cluster handles: ../../rados/api/librados-intro/#step-2-configuring-a-cluster-handle
 .. _Barbican: ../barbican
 .. _Encryption: ../encryption
 .. _HTTP Frontends: ../frontends
+.. _RGW_SMB Frontends: ../smb
+
+D4N Settings
+============
+
+D4N is a caching architecture that utilizes Redis to speed up S3 object storage 
+operations by establishing shared databases among Ceph Object Gateway (RGW) daemons.
+
+The D4N architecture can only function on one Redis instance at a time. 
+The address is configurable and can be changed by accessing the parameters 
+below.
+
+.. confval:: rgw_d4n_address
+.. confval:: rgw_d4n_l1_datacache_persistent_path
+.. confval:: rgw_d4n_l1_datacache_disk_reserve
+.. confval:: rgw_d4n_l1_evict_cache_on_start
+.. confval:: rgw_d4n_l1_fadvise
+.. confval:: rgw_lfuda_sync_frequency
+.. confval:: rgw_d4n_l1_datacache_address
+
+D4N Asynchronous I/O Backend Settings
+--------------------------------------
+
+D4N supports two asynchronous I/O backends for cache read/write
+operations: ``libaio`` (POSIX AIO, the default) and ``liburing`` (io_uring).
+The active backend is selected at startup via :confval:`rgw_d4n_io_backend_type`.
+
+.. confval:: rgw_d4n_io_backend_type
+
+If the ``liburing`` backend is selected but liburing is unavailable or
+initialization fails, the gateway automatically falls back to ``libaio``.
+The ``liburing`` backend requires Linux kernel 5.1 or later.
+
+.. note:: The ``liburing`` backend and all ``rgw_d4n_io_uring_*`` options are *experimental*.
+
+liburing Settings
+~~~~~~~~~~~~~~~~~
+
+The following options apply only when :confval:`rgw_d4n_io_backend_type` is set to ``liburing``.
+
+.. confval:: rgw_d4n_io_uring_queue_depth
+.. confval:: rgw_d4n_io_uring_direct_io
+.. confval:: rgw_d4n_io_uring_sqpoll
+.. confval:: rgw_d4n_io_uring_sq_thread_idle_ms
+.. confval:: rgw_d4n_io_uring_iopoll
+
+libaio Settings
+~~~~~~~~~~~~~~~~~
+
+The following options apply only when :confval:`rgw_d4n_io_backend_type` is set to ``libaio``.
+
+.. confval:: rgw_d4n_libaio_aio_threads
+.. confval:: rgw_d4n_libaio_aio_num
+
+Bucket Notification Settings
+============================
+
+HTTP, Kafka, persistency, security, and related notification options are
+documented under Configuration Options in `Bucket Notifications`_.
+
+.. _Bucket Notifications: ../notifications
+
+Cloud Restore Settings
+======================
+
+Cloud Restore feature currently enables the restoration of objects transitioned to S3-compatible cloud services into Ceph Object Gateway (RGW). The restore requests are asynchronously processed by Restore worker thread in the background. 
+
+.. confval:: rgw_restore_max_objs
+.. confval:: rgw_restore_lock_max_time
+.. confval:: rgw_restore_processor_period
+
+These values can be tuned based upon your specific workload to further increase the aggressiveness of restore processing. 
+
+Global CORS
+===========
+
+Configuration options that allows administrators to define a global CORS policy applied at the gateway level, affecting all buckets served by RGW.
+Previously, CORS (Cross-Origin Resource Sharing) support in RGW is limited to per-bucket configuration using the Get/PutBucketCors API, following the standard AWS S3 behavior.
+While this suffices for most use cases, it becomes a blocker when using browser-based tools that require interaction with gateway-wide resources, such as listing all buckets accessible to a user.
+These configuration options are necessary to enable CORS-based access for tools like S3 Browser, which need to list and create buckets across the gateway from a browser client.
+
+.. confval:: rgw_gcors_allow_origins
+.. confval:: rgw_gcors_allow_headers
+.. confval:: rgw_gcors_allow_methods
+.. confval:: rgw_gcors_expose_headers

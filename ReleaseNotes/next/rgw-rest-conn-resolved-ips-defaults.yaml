@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The default value of `rgw_rest_conn_connect_to_resolved_ips` changed
+          from `false` to `true`.
+        - |
+          The default value of `rgw_rest_conn_ip_fail_timeout_secs` changed
+          from `2` to `30` seconds.

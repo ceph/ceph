@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -17,14 +18,15 @@
 #define CEPH_CAPABILITY_H
 
 #include "include/buffer_fwd.h"
+#include "include/ceph_fs.h" // for CEPH_CAP_*
+#include "include/client_t.h"
 #include "include/counter.h"
 #include "include/mempool.h"
+#include "include/object.h" // for snapid_t
+#include "include/types.h" // for version_t
+#include "include/utime.h"
 #include "include/xlist.h"
 #include "include/elist.h"
-
-#include "common/config.h"
-
-#include "mdstypes.h"
 
 
 /*
@@ -82,7 +84,7 @@ public:
     void encode(ceph::buffer::list &bl) const;
     void decode(ceph::buffer::list::const_iterator &p);
     void dump(ceph::Formatter *f) const;
-    static void generate_test_instances(std::list<Export*>& ls);
+    static std::list<Export> generate_test_instances();
 
     int64_t cap_id = 0;
     int32_t wanted = 0;
@@ -100,6 +102,7 @@ public:
     void encode(ceph::buffer::list &bl) const;
     void decode(ceph::buffer::list::const_iterator &p);
     void dump(ceph::Formatter *f) const;
+    static std::list<Import> generate_test_instances();
 
     int64_t cap_id = 0;
     ceph_seq_t issue_seq = 0;
@@ -111,7 +114,7 @@ public:
     void encode(ceph::buffer::list& bl) const;
     void decode(ceph::buffer::list::const_iterator& bl);
     void dump(ceph::Formatter *f) const;
-    static void generate_test_instances(std::list<revoke_info*>& ls);
+    static std::list<revoke_info> generate_test_instances();
 
     __u32 before = 0;
     ceph_seq_t seq = 0;
@@ -157,12 +160,11 @@ public:
 	mark_notable();
     } else if (~_pending & c) {
       // adding bits only.  remove obsolete revocations?
+      bool was_revoking = revoking();
       _pending |= c;
       _issued |= c;
-      // drop old _revokes with no bits we don't have
-      while (!_revokes.empty() &&
-	     (_revokes.back().before & ~_pending) == 0)
-	_revokes.pop_back();
+      drop_obsolete_revokes();
+      maybe_finish_revoking(was_revoking);
     } else {
       // no change.
       ceph_assert(_pending == c);
@@ -175,41 +177,17 @@ public:
     if (reval)
       revalidate();
 
+    bool was_revoking = revoking();
     _pending |= c;
     _issued |= c;
+    drop_obsolete_revokes();
+    maybe_finish_revoking(was_revoking);
     clear_new();
 
     inc_last_seq();
     return last_sent;
   }
-  int confirm_receipt(ceph_seq_t seq, unsigned caps) {
-    int was_revoking = (_issued & ~_pending);
-    if (seq == last_sent) {
-      _revokes.clear();
-      _issued = caps;
-      // don't add bits
-      _pending &= caps;
-    } else {
-      // can i forget any revocations?
-      while (!_revokes.empty() && _revokes.front().seq < seq)
-	_revokes.pop_front();
-      if (!_revokes.empty()) {
-	if (_revokes.front().seq == seq)
-	  _revokes.begin()->before = caps;
-	calc_issued();
-      } else {
-	// seq < last_sent
-	_issued = caps | _pending;
-      }
-    }
-
-    if (was_revoking && _issued == _pending) {
-      item_revoking_caps.remove_myself();
-      item_client_revoking_caps.remove_myself();
-      maybe_clear_notable();
-    }
-    return was_revoking & ~_issued; // return revoked
-  }
+  int confirm_receipt(ceph_seq_t seq, unsigned caps);
   // we may get a release racing with revocations, which means our revokes will be ignored
   // by the client.  clean them out of our _revokes history so we don't wait on them.
   void clean_revoke_from(ceph_seq_t li) {
@@ -219,13 +197,9 @@ public:
       changed = true;
     }
     if (changed) {
-      bool was_revoking = (_issued & ~_pending);
+      bool was_revoking = revoking();
       calc_issued();
-      if (was_revoking && _issued == _pending) {
-	item_revoking_caps.remove_myself();
-	item_client_revoking_caps.remove_myself();
-	maybe_clear_notable();
-      }
+      maybe_finish_revoking(was_revoking);
     }
   }
   ceph_seq_t get_mseq() const { return mseq; }
@@ -243,8 +217,6 @@ public:
 
   void set_cap_id(uint64_t i) { cap_id = i; }
   uint64_t get_cap_id() const { return cap_id; }
-
-  //ceph_seq_t get_last_issue() { return last_issue; }
 
   bool is_suppress() const { return suppress > 0; }
   void inc_suppress() { suppress++; }
@@ -354,7 +326,7 @@ public:
   void encode(ceph::buffer::list &bl) const;
   void decode(ceph::buffer::list::const_iterator &bl);
   void dump(ceph::Formatter *f) const;
-  static void generate_test_instances(std::list<Capability*>& ls);
+  static std::list<Capability> generate_test_instances();
 
   snapid_t client_follows = 0;
   version_t client_xattr_version = 0;
@@ -363,9 +335,9 @@ public:
   int64_t last_rsize = 0;
 
   xlist<Capability*>::item item_session_caps;
-  xlist<Capability*>::item item_snaprealm_caps;
-  xlist<Capability*>::item item_revoking_caps;
-  xlist<Capability*>::item item_client_revoking_caps;
+  elist<Capability*>::item item_snaprealm_caps;
+  elist<Capability*>::item item_revoking_caps;
+  elist<Capability*>::item item_client_revoking_caps;
 
   elist<MDLockCache*> lock_caches;
   int get_lock_cache_allowed() const { return lock_cache_allowed; }
@@ -377,6 +349,28 @@ private:
     _issued = _pending;
     for (const auto &r : _revokes) {
       _issued |= r.before;
+    }
+  }
+
+  // drop old _revokes with no bits we don't have
+  void drop_obsolete_revokes() {
+    while (!_revokes.empty() &&
+	   (_revokes.back().before & ~_pending) == 0)
+      _revokes.pop_back();
+  }
+
+  /*
+   * A revocation is over once _issued == _pending: either the client acked
+   * it, or the revoked bits were issued to the client again. Unlink the cap
+   * from the revoking lists then. Otherwise caps_tick() keeps warning about
+   * (and mds_cap_revoke_eviction_timeout may evict the client for) a revoke
+   * the client has nothing left to ack.
+   */
+  void maybe_finish_revoking(bool was_revoking) {
+    if (was_revoking && _issued == _pending) {
+      item_revoking_caps.remove_myself();
+      item_client_revoking_caps.remove_myself();
+      maybe_clear_notable();
     }
   }
 
@@ -408,7 +402,7 @@ private:
   ceph_seq_t mseq = 0;
 
   int suppress = 0;
-  unsigned state = 0;
+  uint32_t state = 0;
 
   int lock_cache_allowed = 0;
 };

@@ -11,15 +11,17 @@ add_library(radostest STATIC
 target_link_libraries(radostest PUBLIC
   GTest::GTest
   ceph-common
-  json_spirit
   ${GSSAPI_LIBRARIES} ${EXTRALIBS})
 add_library(radostest-cxx STATIC
   testcase_cxx.cc
   test_cxx.cc
+  test_pool_types.cc
   $<TARGET_OBJECTS:radostest_shared>)
 target_link_libraries(radostest-cxx PUBLIC
   GTest::GTest
-  ceph-common)
+  ceph-common
+  ec_consistency
+  json_structures)
 
 add_executable(ceph_test_rados_api_cmd
   cmd.cc)
@@ -60,7 +62,7 @@ target_link_libraries(ceph_test_rados_api_aio_pp
 
 add_executable(ceph_test_rados_api_asio asio.cc)
 target_link_libraries(ceph_test_rados_api_asio global
-  librados ${UNITTEST_LIBS} spawn)
+  librados ${UNITTEST_LIBS} Boost::context)
 
 add_executable(ceph_test_rados_api_list
   list.cc
@@ -96,6 +98,11 @@ add_executable(ceph_test_rados_api_cls
 target_link_libraries(ceph_test_rados_api_cls
   librados ${UNITTEST_LIBS} radostest-cxx)
 
+add_executable(ceph_test_rados_api_ec_pool_create_pp
+  ec_pool_create_cxx.cc)
+target_link_libraries(ceph_test_rados_api_ec_pool_create_pp
+  librados ${UNITTEST_LIBS} radostest-cxx)
+
 add_executable(ceph_test_rados_api_misc
   misc.cc
   $<TARGET_OBJECTS:unit-main>)
@@ -125,16 +132,6 @@ add_executable(ceph_test_rados_api_service_pp
 target_link_libraries(ceph_test_rados_api_service_pp
   librados global ${UNITTEST_LIBS} radostest-cxx)
 
-add_executable(ceph_test_rados_api_tier_pp
-  tier_cxx.cc
-  $<TARGET_OBJECTS:unit-main>)
-target_include_directories(ceph_test_rados_api_tier_pp
-  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados"
-  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw")
-target_link_libraries(ceph_test_rados_api_tier_pp
-  librados global ${UNITTEST_LIBS} Boost::system radostest-cxx cls_cas_internal
-  cls_cas_client spawn)
-
 add_executable(ceph_test_rados_api_snapshots
   snapshots.cc)
 target_link_libraries(ceph_test_rados_api_snapshots
@@ -152,11 +149,15 @@ add_executable(ceph_test_rados_api_snapshots_stats_pp
 target_link_libraries(ceph_test_rados_api_snapshots_stats_pp
   librados ${UNITTEST_LIBS} radostest-cxx)
 
-add_executable(ceph_test_rados_api_cls_remote_reads
-  cls_remote_reads.cc
-  $<TARGET_OBJECTS:unit-main>)
-target_link_libraries(ceph_test_rados_api_cls_remote_reads
-  librados global ${UNITTEST_LIBS} radostest-cxx)
+add_executable(ceph_test_rados_api_split_op_pp
+        split_op_cxx.cc)
+target_link_libraries(ceph_test_rados_api_split_op_pp
+        librados ${UNITTEST_LIBS} radostest-cxx)
+
+add_executable(ceph_test_rados_api_omap_pp
+        omap_cxx.cc)
+target_link_libraries(ceph_test_rados_api_omap_pp
+        librados ${UNITTEST_LIBS} radostest-cxx json_structures)
 
 install(TARGETS
   ceph_test_rados_api_aio
@@ -166,6 +167,7 @@ install(TARGETS
   ceph_test_rados_api_c_write_operations
   ceph_test_rados_api_cmd
   ceph_test_rados_api_cmd_pp
+  ceph_test_rados_api_ec_pool_create_pp
   ceph_test_rados_api_io
   ceph_test_rados_api_io_pp
   ceph_test_rados_api_list
@@ -180,10 +182,10 @@ install(TARGETS
   ceph_test_rados_api_snapshots_pp
   ceph_test_rados_api_stat
   ceph_test_rados_api_stat_pp
-  ceph_test_rados_api_tier_pp
   ceph_test_rados_api_watch_notify
   ceph_test_rados_api_watch_notify_pp
-  ceph_test_rados_api_cls_remote_reads
+  ceph_test_rados_api_split_op_pp
+  ceph_test_rados_api_omap_pp
   DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # unittest_librados

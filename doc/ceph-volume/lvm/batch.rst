@@ -7,12 +7,12 @@ an input of devices. The ``batch`` subcommand is closely related to
 drive-groups. One individual drive group specification translates to a single
 ``batch`` invocation.
 
-The subcommand is based to :ref:`ceph-volume-lvm-create`, and will use the very
+The subcommand is based on :ref:`ceph-volume-lvm-create`, and will use the very
 same code path. All ``batch`` does is to calculate the appropriate sizes of all
 volumes and skip over already created volumes.
 
 All the features that ``ceph-volume lvm create`` supports, like ``dmcrypt``,
-avoiding ``systemd`` units from starting, defining bluestore or filestore,
+avoiding ``systemd`` units from starting, and defining BlueStore,
 are supported.
 
 
@@ -20,28 +20,25 @@ are supported.
 
 Automatic sorting of disks
 --------------------------
-If ``batch`` receives only a single list of data devices and other options are
-passed , ``ceph-volume`` will auto-sort disks by its rotational
-property and use non-rotating disks for ``block.db`` or ``journal`` depending
-on the objectstore used. If all devices are to be used for standalone OSDs,
-no matter if rotating or solid state, pass ``--no-auto``.
-For example assuming :term:`bluestore` is used and ``--no-auto`` is not passed,
-the deprecated behavior would deploy the following, depending on the devices
-passed:
+``batch`` does not sort devices unless the ``--auto`` option is passed. If
+``batch`` receives only a single list of data devices and ``--auto`` is passed,
+``ceph-volume`` sorts the devices by their rotational property and uses the
+non-rotational devices for ``block.db``. For example, if :term:`BlueStore` is
+used and ``--auto`` is passed, ``batch`` deploys the following, depending on
+the devices passed:
 
-#. Devices are all spinning HDDs: 1 OSD is created per device
-#. Devices are all SSDs: 2 OSDs are created per device
+#. Devices are all HDDs: 1 OSD is created per device
+#. Devices are all SSDs: 1 OSD is created per device (more with
+   ``--osds-per-device``)
 #. Devices are a mix of HDDs and SSDs: data is placed on the spinning device,
    the ``block.db`` is created on the SSD, as large as possible.
 
 .. note:: Although operations in ``ceph-volume lvm create`` allow usage of
           ``block.wal`` it isn't supported with the ``auto`` behavior.
 
-This default auto-sorting behavior is now DEPRECATED and will be changed in future releases.
-Instead devices are not automatically sorted unless the ``--auto`` option is passed
-
-It is recommended to make use of the explicit device lists for ``block.db``,
-   ``block.wal`` and ``journal``.
+Automatic sorting used to be the default and is **deprecated**. Instead of
+``--auto``, pass explicit device lists with ``--db-devices`` and
+``--wal-devices``.
 
 .. _ceph-volume-lvm-batch_bluestore:
 
@@ -58,7 +55,7 @@ Consider the following invocation::
     $ ceph-volume lvm batch --report /dev/sdb /dev/sdc /dev/sdd --db-devices /dev/nvme0n1
 
 This will deploy three OSDs with external ``db`` and ``wal`` volumes on
-an NVME device.
+an NVMe device.
 
 Pretty reporting
 ----------------
@@ -126,7 +123,7 @@ the passed device lists (or the sorted lists when using the automatic sorting).
 `ceph-volume batch` will attempt to fully utilize a device's available capacity.
 Relying on automatic sizing is recommended.
 
-If one requires a different sizing policy for wal, db or journal devices,
+If one requires a different sizing policy for wal or db devices,
 `ceph-volume` offers implicit and explicit sizing rules.
 
 Implicit sizing
@@ -139,7 +136,6 @@ their external volumes on a set of fast devices. These options are:
 
 * ``--block-db-slots``
 * ``--block-wal-slots``
-* ``--journal-slots``
 
 For example, consider an OSD host that is supposed to contain 5 data devices and
 one device for wal/db volumes. However, one data device is currently broken and
@@ -154,10 +150,58 @@ It is also possible to provide explicit sizes to `ceph-volume` via the arguments
 
 * ``--block-db-size``
 * ``--block-wal-size``
-* ``--journal-size``
 
 `ceph-volume` will try to satisfy the requested sizes given the passed disks. If
 this is not possible, no OSDs will be deployed.
+
+
+Collocated DB on the same device
+---------------------------------
+
+.. versionadded:: Squid 19.2.3
+
+It is possible to deploy a non-collocated BlueStore layout where the ``block.db``
+LV is carved out of the **same physical device** as the data LV, without needing
+a separate device. This helps mitigate BlueStore fragmentation by isolating metadata
+writes.
+
+To enable this, pass ``--block-db-size`` **without** ``--db-devices``.
+``ceph-volume`` will create two LVs on each data device: one for data and one for
+``block.db``::
+
+    $ ceph-volume lvm batch --report /dev/sdb /dev/sdc --block-db-size 4G
+
+Example output::
+
+    Total OSDs: 2
+
+      Type            Path                                                    LV Size         % of device
+    ----------------------------------------------------------------------------------------------------
+      data            /dev/sdb                                                196.00 GB       98.00%
+      block_db        /dev/sdb                                                4.00 GB         2.00%
+    ----------------------------------------------------------------------------------------------------
+      data            /dev/sdc                                                196.00 GB       98.00%
+      block_db        /dev/sdc                                                4.00 GB         2.00%
+
+This also works with ``--osds-per-device``::
+
+    $ ceph-volume lvm batch --report /dev/sdb --osds-per-device 2 --block-db-size 4G
+
+Example output::
+
+    Total OSDs: 2
+
+      Type            Path                                                    LV Size         % of device
+    ----------------------------------------------------------------------------------------------------
+      data            /dev/sdb                                                96.00 GB        48.00%
+      block_db        /dev/sdb                                                4.00 GB         2.00%
+    ----------------------------------------------------------------------------------------------------
+      data            /dev/sdb                                                96.00 GB        48.00%
+      block_db        /dev/sdb                                                4.00 GB         2.00%
+
+.. note:: ``ceph-volume`` cannot derive a sensible default DB size automatically
+          in this scenario, so ``--block-db-size`` is mandatory. If the requested
+          size cannot be accommodated, no OSDs will be deployed.
 
 
 Idempotency and disk replacements

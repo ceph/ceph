@@ -1,5 +1,5 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab ft=cpp
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 /*
  * Ceph - scalable distributed file system
@@ -284,19 +284,18 @@ static int cmp_rm_keys(cls_method_context_t hctx, bufferlist *in, bufferlist *ou
 
 CLS_INIT(cmpomap)
 {
-  CLS_LOG(1, "Loaded cmpomap class!");
+  CLS_LOG(0, "Loaded cmpomap class!");
 
   cls_handle_t h_class;
   cls_method_handle_t h_cmp_vals;
   cls_method_handle_t h_cmp_set_vals;
   cls_method_handle_t h_cmp_rm_keys;
 
-  cls_register("cmpomap", &h_class);
+  using namespace cls::cmpomap;
+  cls_register(ClassId::name, &h_class);
+  ClassRegistrar<ClassId> cls(h_class);
 
-  cls_register_cxx_method(h_class, "cmp_vals", CLS_METHOD_RD,
-                          cmp_vals, &h_cmp_vals);
-  cls_register_cxx_method(h_class, "cmp_set_vals", CLS_METHOD_RD | CLS_METHOD_WR,
-                          cmp_set_vals, &h_cmp_set_vals);
-  cls_register_cxx_method(h_class, "cmp_rm_keys", CLS_METHOD_RD | CLS_METHOD_WR,
-                          cmp_rm_keys, &h_cmp_rm_keys);
+  cls.register_cxx_method(method::cmp_vals,     cmp_vals,     &h_cmp_vals);
+  cls.register_cxx_method(method::cmp_set_vals, cmp_set_vals, &h_cmp_set_vals);
+  cls.register_cxx_method(method::cmp_rm_keys,  cmp_rm_keys,  &h_cmp_rm_keys);
 }

@@ -11,7 +11,6 @@
 #include "include/rados/rados_types.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/testcase_cxx.h"
-#include "crimson_utils.h"
 
 using namespace librados;
 
@@ -145,8 +144,7 @@ TEST_P(LibRadosWatchNotifyPP, WatchNotify) {
   sem_destroy(&sem);
 }
 
-TEST_F(LibRadosWatchNotifyECPP, WatchNotify) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosWatchNotifyECPP, WatchNotify) {
   ASSERT_EQ(0, sem_init(&sem, 0, 0));
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
@@ -194,8 +192,7 @@ TEST_P(LibRadosWatchNotifyPP, WatchNotifyTimeout) {
   ASSERT_EQ(0, ioctx.unwatch("foo", handle));
 }
 
-TEST_F(LibRadosWatchNotifyECPP, WatchNotifyTimeout) {
-  SKIP_IF_CRIMSON();
+TEST_P(LibRadosWatchNotifyECPP, WatchNotifyTimeout) {
   ASSERT_EQ(0, sem_init(&sem, 0, 0));
   ioctx.set_notify_timeout(1);
   uint64_t handle;
@@ -368,7 +365,7 @@ TEST_P(LibRadosWatchNotifyPP, WatchNotify3) {
   notify_oid = "foo";
   notify_ioctx = &ioctx;
   notify_cookies.clear();
-  uint32_t timeout = 12; // configured timeout
+  uint32_t timeout = 26; // configured timeout
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl1;
@@ -414,3 +411,4 @@ TEST_P(LibRadosWatchNotifyPP, WatchNotify3) {
 
 INSTANTIATE_TEST_SUITE_P(LibRadosWatchNotifyPPTests, LibRadosWatchNotifyPP,
 			::testing::Values("", "cache"));
+INSTANTIATE_TEST_SUITE_P_EC(LibRadosWatchNotifyECPP);

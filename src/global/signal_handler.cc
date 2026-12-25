@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -12,20 +13,24 @@
  *
  */
 
+#include "signal_handler.h"
+
 #include <sys/utsname.h>
 
 #include "include/compat.h"
 #include "pthread.h"
 
 #include "common/ceph_mutex.h"
+#include "common/Clock.h" // for ceph_clock_now()
 #include "common/BackTrace.h"
 #include "common/debug.h"
+#include "common/JSONFormatter.h"
 #include "common/safe_io.h"
 #include "common/version.h"
 
 #include "include/uuid.h"
 #include "global/pidfile.h"
-#include "global/signal_handler.h"
+#include "log/Log.h"
 
 #include <poll.h>
 #include <signal.h>
@@ -99,7 +104,8 @@ static void reraise_fatal(int signum)
 	    "signal %d didn't terminate the process?\n", signum);
     dout_emergency(buf);
   }
-  exit(1);
+  // not exit(): runs atexit handlers; not abort(): re-enters this handler
+  _exit(1);
 }
 
 
@@ -276,7 +282,11 @@ void generate_crash_dump(char *base,
 	::close(fd);
       }
       snprintf(fn, sizeof(fn)-1, "%s/done", base);
+      #ifdef _WIN32
+      ::creat(fn, _S_IREAD);
+      #else
       ::creat(fn, 0444);
+      #endif
     }
   }
 }
@@ -303,7 +313,7 @@ static void handle_oneshot_fatal_signal(int signum)
 
   char buf[1024];
   char pthread_name[16] = {0}; //limited by 16B include terminating null byte.
-  int r = ceph_pthread_getname(pthread_self(), pthread_name, sizeof(pthread_name));
+  int r = ceph_pthread_getname(pthread_name, sizeof(pthread_name));
   (void)r;
 #if defined(__sun)
   char message[SIG2STR_MAX];

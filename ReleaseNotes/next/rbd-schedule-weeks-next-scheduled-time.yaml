@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rbd:
+      notes:
+        - |
+          The `schedule_time` field in the output of
+          `rbd mirror snapshot schedule status` and
+          `rbd trash purge schedule status` has been renamed to
+          `next_scheduled_time`. Scripts or tools that parse this output
+          must be updated accordingly.
+        - |
+          The `rbd mirror snapshot schedule add` and
+          `rbd trash purge schedule add` commands now accept a `w` suffix to
+          specify the schedule interval in weeks (e.g. `2w`), in addition to the
+          existing `d`, `h`, and `m` suffixes.

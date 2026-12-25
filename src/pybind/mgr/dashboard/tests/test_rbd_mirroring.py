@@ -13,7 +13,7 @@ from .. import mgr
 from ..controllers.orchestrator import Orchestrator
 from ..controllers.rbd_mirroring import RbdMirroring, \
     RbdMirroringPoolBootstrap, RbdMirroringStatus, RbdMirroringSummary, \
-    get_daemons, get_pools
+    _is_rbd_capable_pool, get_daemons, get_pools
 from ..controllers.summary import Summary
 from ..services import progress
 from ..tests import ControllerTestCase
@@ -31,7 +31,11 @@ mock_get_metadata = {
 
 _status = {
     1: {
-        'callouts': {},
+        'callouts': {
+            'image': {
+                'level': 'warning',
+            }
+        },
         'image_local_count': 5,
         'image_remote_count': 6,
         'image_error_count': 7,
@@ -167,6 +171,27 @@ class GetDaemonAndPoolsTest(unittest.TestCase):
         return test_cases
 
 
+class IsRbdCapablePoolTest(unittest.TestCase):
+    def test_replicated_pool(self):
+        self.assertTrue(_is_rbd_capable_pool({'type': 1}))
+
+    def test_replicated_pool_default(self):
+        self.assertTrue(_is_rbd_capable_pool({}))
+
+    def test_ec_pool_without_omap(self):
+        self.assertFalse(_is_rbd_capable_pool({'type': 3, 'flags_names': 'ec_overwrites'}))
+
+    def test_ec_pool_with_omap(self):
+        self.assertTrue(_is_rbd_capable_pool(
+            {'type': 3, 'flags_names': 'ec_overwrites,supports_omap'}))
+
+    def test_ec_pool_with_omap_without_overwrites(self):
+        self.assertFalse(_is_rbd_capable_pool({'type': 3, 'flags_names': 'supports_omap'}))
+
+    def test_ec_pool_no_flags(self):
+        self.assertFalse(_is_rbd_capable_pool({'type': 3}))
+
+
 class RbdMirroringControllerTest(ControllerTestCase):
 
     @classmethod
@@ -288,6 +313,7 @@ class RbdMirroringSummaryControllerTest(ControllerTestCase):
         self.assertStatus(200)
 
         summary = self.json_body()['rbd_mirroring']
+        # 2 warnings: 1 for the daemon, 1 for the pool
         self.assertEqual(summary, {'errors': 0, 'warnings': 2})
 
 

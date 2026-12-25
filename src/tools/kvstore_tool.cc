@@ -1,21 +1,28 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
 
 #include "kvstore_tool.h"
 
 #include <iostream>
 
+#include "common/config_proxy.h" // for class ConfigProxy
 #include "common/errno.h"
 #include "common/url_escape.h"
 #include "common/pretty_binary.h"
+#include "global/global_context.h" // for g_conf()
 #include "include/buffer.h"
-#include "kv/KeyValueDB.h"
+#include "include/types.h" // for struct byte_u_t
 #include "kv/KeyValueHistogram.h"
+
+#ifdef WITH_BLUESTORE
+#include "os/bluestore/BlueStore.h"
+#endif
 
 using namespace std;
 
 StoreTool::StoreTool(const string& type,
 		     const string& path,
+                     bool read_only,
 		     bool to_repair,
 		     bool need_stats)
   : store_path(path)
@@ -27,17 +34,13 @@ StoreTool::StoreTool(const string& type,
   }
 
   if (type == "bluestore-kv") {
-#ifdef WITH_BLUESTORE
-    if (load_bluestore(path, to_repair) != 0)
+    if (load_bluestore(path, read_only, to_repair) != 0)
       exit(1);
-#else
-    cerr << "bluestore not compiled in" << std::endl;
-    exit(1);
-#endif
   } else {
     auto db_ptr = KeyValueDB::create(g_ceph_context, type, path);
     if (!to_repair) {
-      if (int r = db_ptr->open(std::cerr); r < 0) {
+      int r = read_only ? db_ptr->open_read_only(std::cerr) : db_ptr->open(std::cerr);
+      if (r < 0) {
         cerr << "failed to open type " << type << " path " << path << ": "
              << cpp_strerror(r) << std::endl;
         exit(1);
@@ -47,22 +50,43 @@ StoreTool::StoreTool(const string& type,
   }
 }
 
-int StoreTool::load_bluestore(const string& path, bool to_repair)
+
+#ifdef WITH_BLUESTORE
+void close_delete_bluestore(ObjectStore* store)
 {
-    auto bluestore = new BlueStore(g_ceph_context, path);
-    KeyValueDB *db_ptr;
-    int r = bluestore->open_db_environment(&db_ptr, to_repair);
-    if (r < 0) {
-     return -EINVAL;
-    }
-    db = decltype(db){db_ptr, Deleter(bluestore)};
-    return 0;
+  auto bluestore = dynamic_cast<BlueStore*>(store);
+  ceph_assert(bluestore);
+  bluestore->close_db_environment();
+  delete bluestore;
 }
 
-uint32_t StoreTool::traverse(const string& prefix,
-                             const bool do_crc,
-                             const bool do_value_dump,
-                             ostream *out)
+int StoreTool::load_bluestore(const string& path, bool read_only, bool to_repair)
+{
+  auto bluestore = new BlueStore(g_ceph_context, path);
+  KeyValueDB *db_ptr;
+  int r = bluestore->open_db_environment(&db_ptr, read_only, to_repair);
+  if (r < 0) {
+     return -EINVAL;
+  }
+  db = decltype(db){db_ptr, Deleter(bluestore, close_delete_bluestore)};
+  return 0;
+}
+#else
+
+int StoreTool::load_bluestore(const string& path, bool read_only, bool to_repair)
+{
+    cerr << "bluestore not compiled in" << std::endl;
+    return -1;
+}
+#endif // WITH_BLUESTORE
+
+
+int StoreTool::traverse(const string& prefix,
+                        const bool do_crc,
+                        const bool pretty_binary_key,
+                        const bool do_value_dump,
+                        ostream *out,
+                        uint32_t *crc_out)
 {
   KeyValueDB::WholeSpaceIterator iter = db->get_wholespace_iterator();
 
@@ -78,8 +102,13 @@ uint32_t StoreTool::traverse(const string& prefix,
     if (!prefix.empty() && (rk.first != prefix))
       break;
 
-    if (out)
-      *out << url_escape(rk.first) << "\t" << url_escape(rk.second);
+    if (out) {
+      if (pretty_binary_key) {
+        *out << url_escape(rk.first) << "\t" << pretty_binary_string(rk.second);
+      } else {
+        *out << url_escape(rk.first) << "\t" << url_escape(rk.second);
+      }
+    }
     if (do_crc) {
       bufferlist bl;
       bl.append(rk.first);
@@ -104,13 +133,21 @@ uint32_t StoreTool::traverse(const string& prefix,
     iter->next();
   }
 
-  return crc;
+  if (iter->status() != 0) {
+    std::cerr << "error reading the store, the output is incomplete"
+              << std::endl;
+    return -EIO;
+  }
+  if (crc_out) {
+    *crc_out = crc;
+  }
+  return 0;
 }
 
-void StoreTool::list(const string& prefix, const bool do_crc,
-                     const bool do_value_dump)
+int StoreTool::list(const string& prefix, const bool do_crc,
+                    const bool pretty_binary_key, const bool do_value_dump)
 {
-  traverse(prefix, do_crc, do_value_dump,& std::cout);
+  return traverse(prefix, do_crc, pretty_binary_key, do_value_dump, &std::cout);
 }
 
 bool StoreTool::exists(const string& prefix)
@@ -301,11 +338,16 @@ int StoreTool::copy_store_to(const string& type, const string& other_path,
     return -EINVAL;
   }
 
-  // open or create a leveldb store at @p other_path
+  // open or create a RocksDB store at @p other_path
   boost::scoped_ptr<KeyValueDB> other;
   KeyValueDB *other_ptr = KeyValueDB::create(g_ceph_context,
 					     other_type,
 					     other_path);
+  if (!other_ptr) {
+    std::cerr << "cannot create a store of type '" << other_type
+              << "'; pass a store type such as rocksdb" << std::endl;
+    return -EINVAL;
+  }
   if (int err = other_ptr->create_and_open(std::cerr); err < 0) {
     return err;
   }
@@ -350,6 +392,12 @@ int StoreTool::copy_store_to(const string& type, const string& other_path,
               << std::endl;
 
   } while (it->valid());
+
+  if (it->status() != 0) {
+    std::cerr << "error reading the store, the copy is incomplete"
+              << std::endl;
+    return -EIO;
+  }
 
   print_summary(total_keys, total_size, total_txs, store_path, other_path,
                 duration());

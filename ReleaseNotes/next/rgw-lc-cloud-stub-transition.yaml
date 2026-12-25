@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          With `retain_head_object` enabled, an object that a lifecycle rule had just
+          moved to a cloud storage class could be transitioned again by a second rule
+          with the same prefix. The object then read back empty and lost the
+          reference to its cloud copy. RGW now skips the second transition. See
+          [issue 84403](https://tracker.ceph.com/issues/84403).

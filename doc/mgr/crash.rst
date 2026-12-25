@@ -1,30 +1,51 @@
 Crash Module
 ============
+
+.. meta::
+   :description: The ceph crash subcommands that list, show, archive, prune and remove daemon crash reports, the upload key that ceph-crash needs, where crash dumps are written, and the crash module options.
+   :ceph-page-type: reference
+
 The crash module collects information about daemon crashdumps and stores
 it in the Ceph cluster for later analysis.
 
-Enabling
---------
+Authentication Setup
+--------------------
 
-The *crash* module is enabled with::
+The ``crash`` module is always on, and ``ceph mgr module disable crash`` is
+refused. In Squid 19.2.3 and later releases, an always-on module can be turned
+off with ``ceph mgr module force disable crash --yes-i-really-mean-it``.
+Without ``--yes-i-really-mean-it``, the command is refused with a warning that
+it disables operations that other Ceph utilities expect,
+and that it is meant only for troubleshooting.
+``ceph mgr module enable crash`` turns the module back on.
 
-  ceph mgr module enable crash
+On cephadm-deployed clusters, a ``crash`` daemon is deployed on every host.
+A key is created with a name of the form
+``client.crash.<host>`` (``<host>`` is the name shown by
+``ceph orch host ls``), with ``mon 'profile crash'`` and
+``mgr 'profile crash'`` capabilities. On clusters deployed and managed in
+other ways, ``ceph-crash`` needs a key to post crash reports.
 
-The *crash* upload key is generated with::
+Generate the *crash* upload key by running the following command:
 
-  ceph auth get-or-create client.crash mon 'profile crash' mgr 'profile crash'
+.. prompt:: bash #
 
-On each node, you should store this key in
-``/etc/ceph/ceph.client.crash.keyring``.
+   ceph auth get-or-create client.crash mon 'profile crash' mgr 'profile crash'
+
+Store this key in ``/etc/ceph/ceph.client.crash.keyring`` on each node in your
+cluster.
 
 
 Automated collection
 --------------------
 
-Daemon crashdumps are dumped in ``/var/lib/ceph/crash`` by default; this can
-be configured with the option 'crash dir'.  Crash directories are named by
-time and date and a randomly-generated UUID, and contain a metadata file
-'meta' and a recent log file, with a "crash_id" that is the same.
+Daemons write crash dumps to the directory set by the ``crash_dir`` option,
+``/var/lib/ceph/crash`` by default. On hosts managed by cephadm, the
+directory is ``/var/lib/ceph/<cluster-fsid>/crash`` on the host and is
+mounted at ``/var/lib/ceph/crash`` inside daemon containers. Crash
+directories are named by time and date and a randomly-generated UUID, and
+contain a metadata file 'meta' and a recent log file, with a "crash_id" that
+is the same.
 
 These crashes can be automatically submitted and persisted in the monitors'
 storage by using ``ceph-crash.service``.
@@ -39,57 +60,72 @@ and a keyring needs to be in ``/etc/ceph``.
 
 Commands
 --------
-::
 
-  ceph crash post -i <metafile>
+.. prompt:: bash #
+
+   ceph crash post -i <metafile>
 
 Save a crash dump.  The metadata file is a JSON blob stored in the crash
 dir as ``meta``.  As usual, the ceph command can be invoked with ``-i -``,
 and will read from stdin.
 
-::
+.. warning::
 
-  ceph crash rm <crashid>
+   A removed crash report cannot be recovered from the cluster.
+
+.. prompt:: bash #
+
+   ceph crash rm <crashid>
 
 Remove a specific crash dump.
 
-::
+.. prompt:: bash #
 
-  ceph crash ls
+   ceph crash ls
 
 List the timestamp/uuid crashids for all new and archived crash info.
 
-::
 
-  ceph crash ls-new
+.. prompt:: bash #
+
+   ceph crash ls-new
 
 List the timestamp/uuid crashids for all newcrash info.
 
-::
 
-  ceph crash stat
+.. prompt:: bash #
+
+   ceph crash stat
 
 Show a summary of saved crash info grouped by age.
 
-::
+.. prompt:: bash #
 
-  ceph crash info <crashid>
+   ceph crash info <crashid>
 
 Show all details of a saved crash.
 
-::
+
+.. warning::
+
+   Pruned crash reports cannot be recovered from the cluster. To clear the
+   ``RECENT_CRASH`` warning but keep the reports for later, use
+   ``ceph crash archive-all`` rather than ``ceph crash rm`` or
+   ``ceph crash prune``.
+
+.. prompt:: bash #
 
    ceph crash prune <keep>
 
 Remove saved crashes older than 'keep' days.  <keep> must be an integer.
 
-::
+.. prompt:: bash #
 
    ceph crash archive <crashid>
 
 Archive a crash report so that it is no longer considered for the ``RECENT_CRASH`` health check and does not appear in the ``crash ls-new`` output (it will still appear in the ``crash ls`` output).
 
-::
+.. prompt:: bash #
 
    ceph crash archive-all
 
@@ -99,5 +135,7 @@ Archive all new crash reports.
 Options
 -------
 
-* ``mgr/crash/warn_recent_interval`` [default: 2 weeks] controls what constitutes "recent" for the purposes of raising the ``RECENT_CRASH`` health warning.
-* ``mgr/crash/retain_interval`` [default: 1 year] controls how long crash reports are retained by the cluster before they are automatically purged.
+.. mgr_module:: crash
+
+.. confval:: warn_recent_interval
+.. confval:: retain_interval

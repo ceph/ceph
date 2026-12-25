@@ -53,17 +53,21 @@ describe('RgwBucketService', () => {
         'foo',
         'bar',
         'default',
-        'default-placement',
+        null,
         false,
         'COMPLIANCE',
         '5',
         true,
         'aws:kms',
-        'qwerty1'
+        'qwerty1',
+        null,
+        null,
+        'private',
+        'true'
       )
       .subscribe();
     const req = httpTesting.expectOne(
-      `api/rgw/bucket?bucket=foo&uid=bar&zonegroup=default&placement_target=default-placement&lock_enabled=false&lock_mode=COMPLIANCE&lock_retention_period_days=5&encryption_state=true&encryption_type=aws%253Akms&key_id=qwerty1&${RgwHelper.DAEMON_QUERY_PARAM}`
+      `api/rgw/bucket?bucket=foo&uid=bar&zonegroup=default&lock_enabled=false&lock_mode=COMPLIANCE&lock_retention_period_days=5&encryption_state=true&encryption_type=aws%253Akms&key_id=qwerty1&tags=null&bucket_policy=null&canned_acl=private&replication=true&${RgwHelper.DAEMON_QUERY_PARAM}`
     );
     expect(req.request.method).toBe('POST');
   });
@@ -82,28 +86,119 @@ describe('RgwBucketService', () => {
         '1',
         '223344',
         'GOVERNANCE',
-        '10'
+        '10',
+        null,
+        null,
+        'private',
+        'true',
+        null
       )
       .subscribe();
     const req = httpTesting.expectOne(
-      `api/rgw/bucket/foo?${RgwHelper.DAEMON_QUERY_PARAM}&bucket_id=bar&uid=baz&versioning_state=Enabled&encryption_state=true&encryption_type=aws%253Akms&key_id=qwerty1&mfa_delete=Enabled&mfa_token_serial=1&mfa_token_pin=223344&lock_mode=GOVERNANCE&lock_retention_period_days=10`
+      `api/rgw/bucket/foo?${RgwHelper.DAEMON_QUERY_PARAM}&bucket_id=bar&uid=baz&encryption_state=true&encryption_type=aws%253Akms&key_id=qwerty1&mfa_delete=Enabled&mfa_token_serial=1&mfa_token_pin=223344&lock_mode=GOVERNANCE&lock_retention_period_days=10&tags=null&bucket_policy=null&canned_acl=private&replication=true&lifecycle=null&versioning_state=Enabled`
     );
     expect(req.request.method).toBe('PUT');
   });
 
-  it('should call delete, with purgeObjects = true', () => {
-    service.delete('foo').subscribe();
+  it('should call update without versioning_state when empty', () => {
+    service
+      .update(
+        'foo',
+        'bar',
+        'baz',
+        '',
+        true,
+        'aws:kms',
+        'qwerty1',
+        'Enabled',
+        '1',
+        '223344',
+        'GOVERNANCE',
+        '10',
+        null,
+        null,
+        'private',
+        'true',
+        null
+      )
+      .subscribe();
     const req = httpTesting.expectOne(
-      `api/rgw/bucket/foo?${RgwHelper.DAEMON_QUERY_PARAM}&purge_objects=true`
+      `api/rgw/bucket/foo?${RgwHelper.DAEMON_QUERY_PARAM}&bucket_id=bar&uid=baz&encryption_state=true&encryption_type=aws%253Akms&key_id=qwerty1&mfa_delete=Enabled&mfa_token_serial=1&mfa_token_pin=223344&lock_mode=GOVERNANCE&lock_retention_period_days=10&tags=null&bucket_policy=null&canned_acl=private&replication=true&lifecycle=null`
     );
-    expect(req.request.method).toBe('DELETE');
+    expect(req.request.method).toBe('PUT');
   });
 
-  it('should call delete, with purgeObjects = false', () => {
-    service.delete('foo', false).subscribe();
-    const req = httpTesting.expectOne(
-      `api/rgw/bucket/foo?${RgwHelper.DAEMON_QUERY_PARAM}&purge_objects=false`
-    );
+  describe('bucket details cache for tenanted buckets', () => {
+    const updateBucket = (bucket: string) =>
+      service
+        .update(
+          bucket,
+          'bar',
+          '',
+          'Suspended',
+          false,
+          null,
+          null,
+          'Disabled',
+          '',
+          '',
+          'COMPLIANCE',
+          '0',
+          '',
+          '{}',
+          'private',
+          'false',
+          '{}'
+        )
+        .subscribe();
+
+    it('should drop the cached details after update', () => {
+      service.get('kenny/testing-bucket').subscribe();
+      const first = httpTesting.expectOne(
+        `api/rgw/bucket/kenny%2Ftesting-bucket?${RgwHelper.DAEMON_QUERY_PARAM}`
+      );
+      first.flush({ versioning: 'Enabled' });
+
+      // Served from the cache, no new request.
+      service.get('kenny/testing-bucket').subscribe();
+      httpTesting.expectNone(
+        `api/rgw/bucket/kenny%2Ftesting-bucket?${RgwHelper.DAEMON_QUERY_PARAM}`
+      );
+
+      updateBucket('kenny/testing-bucket');
+      httpTesting
+        .expectOne(
+          (req) => req.method === 'PUT' && req.url === 'api/rgw/bucket/kenny%2Ftesting-bucket'
+        )
+        .flush({});
+
+      // The stale entry must be gone, so the details are fetched again.
+      service.get('kenny/testing-bucket').subscribe();
+      const second = httpTesting.expectOne(
+        `api/rgw/bucket/kenny%2Ftesting-bucket?${RgwHelper.DAEMON_QUERY_PARAM}`
+      );
+      second.flush({ versioning: 'Suspended' });
+    });
+
+    it('should drop the cached details after setLifecycle', () => {
+      service.get('kenny/testing-bucket').subscribe();
+      httpTesting
+        .expectOne(`api/rgw/bucket/kenny%2Ftesting-bucket?${RgwHelper.DAEMON_QUERY_PARAM}`)
+        .flush({});
+
+      service.setLifecycle('testing-bucket', '{}', 'owner', 'kenny').subscribe();
+      httpTesting.expectOne((req) => req.method === 'PUT').flush({});
+
+      service.get('kenny/testing-bucket').subscribe();
+      httpTesting
+        .expectOne(`api/rgw/bucket/kenny%2Ftesting-bucket?${RgwHelper.DAEMON_QUERY_PARAM}`)
+        .flush({});
+    });
+  });
+
+  it('should call delete', () => {
+    service.delete('foo').subscribe();
+    const req = httpTesting.expectOne(`api/rgw/bucket/foo?${RgwHelper.DAEMON_QUERY_PARAM}`);
     expect(req.request.method).toBe('DELETE');
   });
 
@@ -116,6 +211,16 @@ describe('RgwBucketService', () => {
     expect(req.request.method).toBe('GET');
     req.flush(['foo', 'bar']);
     expect(result).toBe(true);
+  });
+
+  it('should return false when bucket does not exist', () => {
+    let result;
+    service.exists('missing').subscribe((resp) => {
+      result = resp;
+    });
+    const req = httpTesting.expectOne(`api/rgw/bucket/missing?${RgwHelper.DAEMON_QUERY_PARAM}`);
+    req.flush({ detail: 'NoSuchBucket' }, { status: 404, statusText: 'Not Found' });
+    expect(result).toBe(false);
   });
 
   it('should convert lock retention period to days', () => {

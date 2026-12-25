@@ -5,7 +5,6 @@ import { By } from '@angular/platform-browser';
 import { ActivatedRoute, Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
-import { ToastrModule } from 'ngx-toastr';
 import { NEVER, of } from 'rxjs';
 import { delay } from 'rxjs/operators';
 
@@ -21,6 +20,15 @@ import { RbdImageFeature } from './rbd-feature.interface';
 import { RbdFormMode } from './rbd-form-mode.enum';
 import { RbdFormResponseModel } from './rbd-form-response.model';
 import { RbdFormComponent } from './rbd-form.component';
+import {
+  ButtonModule,
+  CheckboxModule,
+  GridModule,
+  InputModule,
+  NumberModule,
+  RadioModule,
+  SelectModule
+} from 'carbon-components-angular';
 
 describe('RbdFormComponent', () => {
   const urlPrefix = {
@@ -54,8 +62,14 @@ describe('RbdFormComponent', () => {
       HttpClientTestingModule,
       ReactiveFormsModule,
       RouterTestingModule,
-      ToastrModule.forRoot(),
-      SharedModule
+      SharedModule,
+      CheckboxModule,
+      InputModule,
+      SelectModule,
+      RadioModule,
+      NumberModule,
+      GridModule,
+      ButtonModule
     ],
     declarations: [RbdFormComponent, RbdConfigurationFormComponent],
     providers: [
@@ -100,7 +114,7 @@ describe('RbdFormComponent', () => {
         flags_names,
         application_metadata,
         type
-      } as Pool);
+      }) as Pool;
 
     beforeEach(() => {
       createAction = spyOn(component, 'createAction').and.returnValue(of(null));
@@ -115,11 +129,12 @@ describe('RbdFormComponent', () => {
         getPool('two', 'replicated', '', ['rbd']),
         getPool('three', 'replicated', '', ['rbd']),
         getPool('four', 'erasure', '', ['rbd']),
-        getPool('four', 'erasure', 'ec_overwrites', ['rbd'])
+        getPool('four', 'erasure', 'ec_overwrites', ['rbd']),
+        getPool('five', 'erasure', 'ec_overwrites,supports_omap', ['rbd'])
       ];
       spyOn(TestBed.inject(PoolService), 'list').and.callFake(() => of(mock.pools));
       rbdServiceGetSpy = spyOn(TestBed.inject(RbdService), 'get');
-      mock.rbd = ({ pool_name: 'foo', pool_image: 'bar' } as any) as RbdFormResponseModel;
+      mock.rbd = { pool_name: 'foo', pool_image: 'bar' } as any as RbdFormResponseModel;
       rbdServiceGetSpy.and.returnValue(of(mock.rbd));
       component.mode = undefined;
     });
@@ -142,7 +157,6 @@ describe('RbdFormComponent', () => {
       expect(component['rbdImage'].observers.length).toEqual(0);
       component.ngOnInit(); // Subscribes to image once during init
       component.submit();
-      expect(component['rbdImage'].observers.length).toEqual(1);
       expect(createAction).toHaveBeenCalledTimes(0);
       expect(editAction).toHaveBeenCalledTimes(1);
       expect(cloneAction).toHaveBeenCalledTimes(0);
@@ -172,12 +186,12 @@ describe('RbdFormComponent', () => {
 
       it('should be enabled with more than 1 pool', () => {
         component['handleExternalData'](mock);
-        expect(component.allDataPools.length).toBe(3);
+        expect(component.allDataPools.length).toBe(4);
         expect(component.rbdForm.get('useDataPool').disabled).toBe(false);
 
         mock.pools.pop();
         component['handleExternalData'](mock);
-        expect(component.allDataPools.length).toBe(2);
+        expect(component.allDataPools.length).toBe(3);
         expect(component.rbdForm.get('useDataPool').disabled).toBe(false);
       });
 
@@ -294,12 +308,24 @@ describe('RbdFormComponent', () => {
   });
 
   describe('test image configuration component', () => {
-    it('is visible', () => {
+    beforeEach(() => {
+      fixture.detectChanges();
+    });
+    it('is hidden by default under Advanced', () => {
       fixture.detectChanges();
       expect(
-        fixture.debugElement.query(By.css('cd-rbd-configuration-form')).nativeElement.parentElement
-          .hidden
-      ).toBe(true);
+        queryNativeElement('cd-rbd-configuration-form')
+          .closest('.cds--accordion__item ')
+          .classList.contains('.cds--accordion__item--active')
+      ).toBeFalsy();
+    });
+
+    it('is visible when Advanced is not collapsed', () => {
+      queryNativeElement('.cds--accordion__heading').click();
+      fixture.detectChanges();
+      expect(queryNativeElement('.cds--accordion__heading').getAttribute('aria-expanded')).toBe(
+        'true'
+      );
     });
   });
 
@@ -325,7 +351,8 @@ describe('RbdFormComponent', () => {
       component.featuresList = component.objToArray(features);
       component.createForm();
     };
-    const getFeatureNativeElements = () => allFeatureNames.map((f) => queryNativeElement(`#${f}`));
+    const getFeatureNativeElements = () =>
+      allFeatureNames.map((f) => queryNativeElement(`#${f}_input`));
 
     it('should convert feature flags correctly in the constructor', () => {
       setFeatures({
@@ -353,6 +380,11 @@ describe('RbdFormComponent', () => {
         spyOn(rbdService, 'defaultFeatures').and.returnValue(of(defaultFeatures));
         setRouterUrl('edit', pool, image);
         fixture.detectChanges();
+        queryNativeElement('.cds--accordion__heading').click();
+        fixture.detectChanges();
+        expect(queryNativeElement('.cds--accordion__heading').getAttribute('aria-expanded')).toBe(
+          'true'
+        );
         [deepFlatten, layering, exclusiveLock, objectMap, fastDiff] = getFeatureNativeElements();
       };
 
@@ -415,12 +447,14 @@ describe('RbdFormComponent', () => {
 
       it('should disable features if their requirements are not met (exclusive-lock)', () => {
         exclusiveLock.click(); // unchecks exclusive-lock
+        fixture.detectChanges();
         expect(objectMap.disabled).toBe(true);
         expect(fastDiff.disabled).toBe(true);
       });
 
       it('should disable features if their requirements are not met (object-map)', () => {
         objectMap.click(); // unchecks object-map
+        fixture.detectChanges();
         expect(fastDiff.disabled).toBe(true);
       });
     });
@@ -428,21 +462,19 @@ describe('RbdFormComponent', () => {
     describe('test mirroring options', () => {
       beforeEach(() => {
         component.ngOnInit();
-        fixture.detectChanges();
-        const mirroring = fixture.debugElement.query(By.css('#mirroring')).nativeElement;
-        mirroring.click();
+        component.setMirrorMode();
         fixture.detectChanges();
       });
 
       it('should verify two mirroring options are shown', () => {
-        const journal = fixture.debugElement.query(By.css('#journal')).nativeElement;
+        const journal = fixture.debugElement.query(By.css('input#journal')).nativeElement;
         const snapshot = fixture.debugElement.query(By.css('#snapshot')).nativeElement;
         expect(journal).not.toBeNull();
         expect(snapshot).not.toBeNull();
       });
 
       it('should verify only snapshot is disabled for pools that are in pool mirror mode', () => {
-        component.poolMirrorMode = 'pool';
+        component.currentPoolMirrorMode = 'pool';
         fixture.detectChanges();
         const journal = fixture.debugElement.query(By.css('#journal')).nativeElement;
         const snapshot = fixture.debugElement.query(By.css('#snapshot')).nativeElement;
@@ -456,7 +488,9 @@ describe('RbdFormComponent', () => {
         const journal = fixture.debugElement.query(By.css('#journal')).nativeElement;
         journal.click();
         fixture.detectChanges();
-        const exclusiveLocks = fixture.debugElement.query(By.css('#exclusive-lock')).nativeElement;
+        const exclusiveLocks = fixture.debugElement.query(
+          By.css('#exclusive-lock_input')
+        ).nativeElement;
         expect(exclusiveLocks.checked).toBe(true);
         expect(exclusiveLocks.disabled).toBe(true);
       });

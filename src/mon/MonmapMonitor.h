@@ -1,5 +1,6 @@
-// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*- 
-// vim: ts=8 sw=2 smarttab
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*- 
+// vim: ts=8 sw=2 sts=2 expandtab
+
 /*
  * Ceph - scalable distributed file system
  *
@@ -19,15 +20,18 @@
 #ifndef CEPH_MONMAPMONITOR_H
 #define CEPH_MONMAPMONITOR_H
 
-#include <map>
+#include <iosfwd>
 #include <set>
+#include <string>
 
-#include "include/types.h"
-#include "msg/Messenger.h"
+#include "include/buffer_fwd.h"
 
 #include "PaxosService.h"
 #include "MonMap.h"
 #include "MonitorDBStore.h"
+
+struct Subscription;
+class CrushWrapper;
 
 class MonmapMonitor : public PaxosService {
  public:
@@ -36,6 +40,8 @@ class MonmapMonitor : public PaxosService {
   {
   }
   MonMap pending_map; //the pending map awaiting passage
+
+  void init() override;
 
   void create_initial() override;
 
@@ -74,6 +80,8 @@ class MonmapMonitor : public PaxosService {
 
   void tick() override;
 
+  epoch_t bump_auth_epoch(epoch_t e);
+
 private:
   void check_subs();
   ceph::buffer::list monmap_bl;
@@ -86,13 +94,36 @@ private:
    * @param okay: Filled to true if okay, false if validation fails
    * @param errcode: filled with -errno if there's a problem
    * @param commit: true if we should commit the change, false if just testing
-   * @param tiebreaker_mon: the name of the monitor to declare tiebreaker
+   * @param tiebreaker_mon: the name of the monitor to declare tiebreaker (empty for auto-select)
    * @param dividing_bucket: the bucket type (eg 'dc') that divides the cluster
+   * @param crush: the pending CrushWrapper for validating monitor locations against subtrees
+   *
+   * Note: CRUSH bucket type and subtree count validation is performed by
+   * OSDMonitor::try_enable_stretch_mode() to avoid redundancy.
    */
+
+public:
   void try_enable_stretch_mode(std::stringstream& ss, bool *okay,
 			       int *errcode, bool commit,
-			       const std::string& tiebreaker_mon,
-			       const std::string& dividing_bucket);
+			       std::string tiebreaker_mon,
+			       const std::string& dividing_bucket,
+			       const CrushWrapper& crush);
+
+  /**
+   * Static helper for validating and enabling stretch mode on a MonMap.
+   * Extracted for testability - can be called from unit tests.
+   * Parameters same as try_enable_stretch_mode above.
+   * @param monmap: current committed monmap to validate against
+   * @param pending_map: pending monmap to modify when commit=true
+   */
+  static void validate_and_enable_stretch_mode(
+			       const MonMap& monmap,
+			       MonMap& pending_map,
+			       std::stringstream& ss, bool *okay,
+			       int *errcode, bool commit,
+			       std::string tiebreaker_mon,
+			       const std::string& dividing_bucket,
+			       const CrushWrapper& crush);
 
 public:
   /**
@@ -105,6 +136,12 @@ public:
    * down list to allow any non-tiebreaker mon to be the leader again.
    */
   void trigger_healthy_stretch_mode();
+  /**
+   * Clear per-pool stretch mode state from monmap.
+   * Called by OSDMonitor when the last per-pool stretch mode pool is removed.
+   * Only clears monmap state; OSDMonitor handles its own state cleanup.
+   */
+  void clear_stretch_mode_state();
 };
 
 

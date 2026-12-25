@@ -4,11 +4,17 @@
 Configuring the iSCSI Initiators
 --------------------------------
 
-- `iSCSI Initiator for Linux <../iscsi-initiator-linux>`_
+.. meta::
+   :description: Choose the setup page for your iSCSI initiator: Linux, Microsoft Windows or VMware ESX.
+   :ceph-page-type: assembly
 
-- `iSCSI Initiator for Microsoft Windows <../iscsi-initiator-win>`_
+.. include:: iscsi-deprecation.inc.rst
 
-- `iSCSI Initiator for VMware ESX <../iscsi-initiator-esx>`_
+- :doc:`iscsi-initiator-linux`
+
+- :doc:`iscsi-initiator-win`
+
+- :doc:`iscsi-initiator-esx`
 
     .. warning::
 
