@@ -176,6 +176,11 @@ public:
   void append();
   void replay(MDSContext *onfinish);
   EstimatedReplayTime get_estimated_replay_finish_time();
+  // a standby-replay daemon taking over the rank starts the replay the
+  // estimate is about: the time it followed the journal is not part of it
+  void restart_replay_clock() {
+    replay_start_time = ceph::coarse_mono_clock::now();
+  }
 
   void standby_trim_segments();
 
