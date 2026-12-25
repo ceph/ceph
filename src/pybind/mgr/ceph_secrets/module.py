@@ -4,7 +4,12 @@ from typing import Any, Dict, List, Optional, Callable, Tuple, TypeVar, Union
 import errno
 
 from .cli import CephSecretsCLICommand
-from object_format import ObjectFormatAdapter, ErrorResponse, Responder
+from object_format import (
+    ErrorResponse,
+    ErrorResponseHandler,
+    ObjectFormatAdapter,
+    Responder,
+)
 from mgr_module import (
     MgrModule,
     Option
@@ -321,6 +326,9 @@ class Module(MgrModule):
         return res
 
     @CephSecretsCLICommand.Read('secret get-value')
+    # no Responder here, since the value is returned as is; the errors still
+    # need converting, or they reach the client as EINVAL with a traceback
+    @ErrorResponseHandler()
     @_handle_secret_errors
     def _cli_secret_get_value_by_path(
         self,
