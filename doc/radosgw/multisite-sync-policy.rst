@@ -6,6 +6,15 @@ Multisite Sync Policy
 
 .. versionadded:: Octopus
 
+.. warning::
+
+   Sync policy configured with ``radosgw-admin sync group`` (and related
+   ``flow`` / ``pipe`` commands) is **not** required for multi-site, and new
+   deployments should avoid it. Prefer the default zonegroup configuration
+   (every zone holds every bucket) and the S3 bucket replication API for
+   bucket-to-bucket replication. This admin sync-policy interface is planned
+   for deprecation. For the basic multi-site procedure, see :ref:`multisite`.
+
 Multisite bucket-granularity sync policy provides fine grained control of data movement between buckets in different zones. It extends the zone sync mechanism. Previously buckets were being treated symmetrically, that is -- each (data) zone holds a mirror of that bucket that should be the same as all the other zones. Whereas leveraging the bucket-granularity sync policy is possible for buckets to diverge, and a bucket can pull data from other buckets (ones that don't share its name or its ID) in different zone.  The sync process was assuming therefore that the bucket sync source and the bucket sync destination were always referring to the same bucket, now that is not the case anymore.
 
 The sync policy supersedes the old zonegroup coarse configuration (``sync_from*``). The sync policy can be configured at the zonegroup level (and if it is configured it replaces the old style config), but it can also be configured at the bucket level.
