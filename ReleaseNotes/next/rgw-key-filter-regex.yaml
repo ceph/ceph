@@ -1,0 +1,18 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `PutBucketNotificationConfiguration`, and `PutBucketLogging` with the
+          `Journal` logging type, now reject an `S3Key` filter whose `regex` rule is
+          not a valid regular expression or is longer than 1024 bytes. The response
+          is `400 InvalidArgument`. See
+          [issue 84035](https://tracker.ceph.com/issues/84035).
+    upgrade:
+      notes:
+        - |
+          Before the upgrade, check the `regex` rules in the `S3Key` filters of RGW
+          bucket notifications and bucket logging. RGW now reads them as Perl regular
+          expressions instead of ECMAScript, so some rules can match different keys.
+          For example, `\u0061` no longer matches `a`; use `\x61` instead. See
+          [issue 84035](https://tracker.ceph.com/issues/84035).

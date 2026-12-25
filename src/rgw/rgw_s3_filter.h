@@ -16,7 +16,10 @@ struct rgw_s3_key_filter {
   std::string suffix_rule;
   std::string regex_rule;
 
+  static constexpr size_t max_regex_size = 1024;
+
   bool has_content() const;
+  bool has_valid_regex() const;
 
   void dump(Formatter *f) const;
   bool decode_xml(XMLObj *obj);

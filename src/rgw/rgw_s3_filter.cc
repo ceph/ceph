@@ -6,7 +6,7 @@
 #include "rgw_s3_filter.h"
 #include "common/errno.h"
 #include "rgw_sal.h"
-#include <regex>
+#include <boost/regex.hpp>
 #include <algorithm>
 
 void rgw_s3_key_filter::dump(Formatter *f) const {
@@ -86,6 +86,18 @@ void rgw_s3_key_filter::dump_xml(Formatter *f) const {
 
 bool rgw_s3_key_filter::has_content() const {
   return !(prefix_rule.empty() && suffix_rule.empty() && regex_rule.empty());
+}
+
+bool rgw_s3_key_filter::has_valid_regex() const {
+  if (regex_rule.size() > max_regex_size) {
+    return false;
+  }
+  try {
+    const boost::regex base_regex(regex_rule);
+  } catch (const boost::regex_error&) {
+    return false;
+  }
+  return true;
 }
 
 void rgw_s3_key_value_filter::dump(Formatter *f) const {
@@ -190,8 +202,14 @@ bool match(const rgw_s3_key_filter& filter, const std::string& key) {
   }
   if (!filter.regex_rule.empty()) {
     // TODO add regex caching in the filter
-    const std::regex base_regex(filter.regex_rule);
-    if (!std::regex_match(key, base_regex)) {
+    try {
+      const boost::regex base_regex(filter.regex_rule);
+      if (!boost::regex_match(key, base_regex,
+                              boost::match_not_dot_newline | boost::match_single_line)) {
+        return false;
+      }
+    } catch (const boost::regex_error&) {
+      // a rule that is invalid or too complex to match matches nothing
       return false;
     }
   }

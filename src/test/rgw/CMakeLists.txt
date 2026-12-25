@@ -396,6 +396,13 @@ target_include_directories(unittest_rgw_arn
   SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
 target_link_libraries(unittest_rgw_arn ${rgw_libs})
 
+# unittest_rgw_s3_filter
+add_executable(unittest_rgw_s3_filter test_rgw_s3_filter.cc)
+add_ceph_unittest(unittest_rgw_s3_filter)
+target_include_directories(unittest_rgw_s3_filter
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_s3_filter ${rgw_libs})
+
 # unittest_rgw_kms
 add_executable(unittest_rgw_kms test_rgw_kms.cc)
 add_ceph_unittest(unittest_rgw_kms)
