@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The userspace client (`ceph-fuse`, `libcephfs`) now supports the
+          `ceph.auth_mds` virtual extended attribute of the kernel client: the
+          rank of the MDS that is authoritative for a file or directory, or `-1`
+          without an auth capability.

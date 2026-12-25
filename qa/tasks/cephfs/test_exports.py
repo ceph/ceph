@@ -1416,3 +1416,49 @@ class TestBalMask(CephFSTestCase):
         self.fs.set_max_mds(3)
         self.status = self.fs.wait_for_daemons()
         self._wait_subtrees([('/1', 1)], status=self.status, timeout=600)
+
+
+class TestAuthMdsVxattr(CephFSTestCase):
+    """
+    The ceph.auth_mds vxattr is the client's view of which rank is
+    authoritative for an inode.
+    """
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 1
+
+    def setUp(self):
+        CephFSTestCase.setUp(self)
+
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+
+    def _wait_auth_mds(self, path, rank, timeout=60):
+        # the client learns about the new auth MDS some time after the
+        # subtree has moved
+        def check():
+            auth_mds = self.mount_a.getfattr(path, "ceph.auth_mds")
+            log.debug(f"ceph.auth_mds of {path}: {auth_mds}, want {rank}")
+            return auth_mds == str(rank)
+        self.wait_until_true(check, timeout=timeout, period=2)
+
+    def test_auth_mds_follows_export_pin(self):
+        self.mount_a.run_shell_payload("mkdir -p pin0 pin1 && touch pin0/old pin1/old")
+
+        if self.mount_a.getfattr("pin0", "ceph.auth_mds") is None:
+            self.skipTest("client does not support the ceph.auth_mds vxattr")
+
+        self.mount_a.setfattr("pin0", "ceph.dir.pin", "0")
+        self.mount_a.setfattr("pin1", "ceph.dir.pin", "1")
+        self._wait_subtrees([("/pin0", 0)], status=self.status, rank=0, path="/pin0")
+        self._wait_subtrees([("/pin1", 1)], status=self.status, rank=1, path="/pin1")
+
+        self.mount_a.run_shell_payload("touch pin0/new pin1/new")
+
+        for d, rank in (("pin0", 0), ("pin1", 1)):
+            # the pinned directory's own inode is linked in its parent's
+            # dirfrag, which is not exported, so it stays on rank 0
+            self._wait_auth_mds(d, 0)
+            # a file that was there before the pin and one created after
+            # it follow the pin
+            for path in (f"{d}/old", f"{d}/new"):
+                self._wait_auth_mds(path, rank)
