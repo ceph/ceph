@@ -253,6 +253,14 @@ class RadosStore : public StoreDriver {
                          std::string_view marker,
                          uint32_t max_items,
                          UserList& listing) override;
+    int add_group_user(const DoutPrefixProvider* dpp,
+                       optional_yield y,
+                       std::string_view group_id,
+                       const RGWUserInfo& user) override;
+    int remove_group_user(const DoutPrefixProvider* dpp,
+                          optional_yield y,
+                          std::string_view group_id,
+                          std::string_view user_name) override;
     int count_account_groups(const DoutPrefixProvider* dpp,
                              optional_yield y,
                              std::string_view account_id,

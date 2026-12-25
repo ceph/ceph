@@ -2362,6 +2362,30 @@ int RadosStore::list_group_users(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+int RadosStore::add_group_user(const DoutPrefixProvider* dpp,
+                               optional_yield y,
+                               std::string_view group_id,
+                               const RGWUserInfo& user)
+{
+  librados::Rados& rados = *getRados()->get_rados_handle();
+  const RGWZoneParams& zone = svc()->zone->get_zone_params();
+  const rgw_raw_obj& obj = rgwrados::group::get_users_obj(zone, group_id);
+  constexpr bool exclusive = false;
+  constexpr uint32_t no_limit = std::numeric_limits<uint32_t>::max();
+  return rgwrados::users::add(dpp, y, rados, obj, user, exclusive, no_limit);
+}
+
+int RadosStore::remove_group_user(const DoutPrefixProvider* dpp,
+                                  optional_yield y,
+                                  std::string_view group_id,
+                                  std::string_view user_name)
+{
+  librados::Rados& rados = *getRados()->get_rados_handle();
+  const RGWZoneParams& zone = svc()->zone->get_zone_params();
+  const rgw_raw_obj& obj = rgwrados::group::get_users_obj(zone, group_id);
+  return rgwrados::users::remove(dpp, y, rados, obj, user_name);
+}
+
 int RadosStore::count_account_groups(const DoutPrefixProvider* dpp,
                                      optional_yield y,
                                      std::string_view account_id,
