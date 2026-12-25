@@ -278,7 +278,10 @@ void decode_json_obj(bucket_fifo_log_layout& l, JSONObj *obj)
 // bucket_log_layout
 void encode(const bucket_log_layout& l, bufferlist& bl, uint64_t f)
 {
-  ENCODE_START(1, 1, bl);
+  // a version 1 decoder skips the body of a log type it does not know and
+  // re-encodes the type alone, so only FIFO requires a version 2 decoder
+  const __u8 compat = (l.type == BucketLogType::FIFO) ? 2 : 1;
+  ENCODE_START(2, compat, bl);
   encode(l.type, bl);
   switch (l.type) {
   case BucketLogType::InIndex:
@@ -295,7 +298,7 @@ void encode(const bucket_log_layout& l, bufferlist& bl, uint64_t f)
 
 void decode(bucket_log_layout& l, bufferlist::const_iterator& bl)
 {
-  DECODE_START(1, bl);
+  DECODE_START(2, bl);
   decode(l.type, bl);
   switch (l.type) {
   case BucketLogType::InIndex:
