@@ -16,6 +16,7 @@
 #include "include/rados/librados.hpp"
 #include "include/scope_guard.h"
 #include "include/stringify.h"
+#include "librados/ObjectOperationImpl.h"
 #include "common/Checksummer.h"
 #include "common/config_proxy.h" // for class ConfigProxy
 #include "mds/mdstypes.h"
@@ -1191,6 +1192,101 @@ TEST_P(LibRadosMiscPP, OmapHeaderAfterWrites) {
     return;
   }
   expect_omap_header(ioctx, oid, "h6");
+}
+
+// A client of CephFS sends the truncate_seq and the size of the last truncate
+// that it knows with each write, because a truncate by the MDS can get to the
+// OSD before or after the write. librados has no function for that.
+class CephFSWriteOperation : public ObjectWriteOperation {
+public:
+  void write_seq(uint64_t off, const std::string& data,
+                 uint32_t truncate_seq, uint64_t truncate_size) {
+    bufferlist bl;
+    bl.append(data);
+    impl->o.add_data(CEPH_OSD_OP_WRITE, off, data.length(), bl);
+    OSDOp& osd_op = impl->o.ops.back();
+    osd_op.op.extent.truncate_seq = truncate_seq;
+    osd_op.op.extent.truncate_size = truncate_size;
+  }
+};
+
+static void expect_data(IoCtx& ioctx, const std::string& oid,
+                        const std::string& expected)
+{
+  bufferlist got;
+  ASSERT_EQ((int)expected.length(),
+            ioctx.read(oid, got, expected.length() + 4096, 0));
+  ASSERT_EQ(expected, got.to_str());
+}
+
+// an object of 5000 bytes, with the truncate_seq 2
+static void make_truncated_object(IoCtx& ioctx, const std::string& oid,
+                                  std::string* data)
+{
+  bufferlist bl = bl_of(std::string(8192, 'x'));
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  CephFSWriteOperation op;
+  op.write_seq(0, std::string(100, 'z'), 2, 5000);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  *data = std::string(100, 'z') + std::string(4900, 'x');
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, *data));
+}
+
+// A write without data makes the object longer, so the object has another
+// digest afterwards, or none.
+TEST_P(LibRadosMiscPP, WriteNothingBehindEnd) {
+  const std::string oid = "nothing";
+  std::string data(100, 'x');
+  bufferlist bl = bl_of(data);
+  ASSERT_EQ(0, ioctx.write_full(oid, bl));
+  bufferlist nothing;
+  ASSERT_EQ(0, ioctx.write(oid, nothing, 0, 200));
+  data.resize(200, '\0');
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+// All of the write is cut off, and what is left must not make the object
+// longer again.
+TEST_P(LibRadosMiscPP, WriteOlderThanTruncateBehindEnd) {
+  const std::string oid = "old_write_behind_end";
+  std::string data;
+  ASSERT_NO_FATAL_FAILURE(make_truncated_object(ioctx, oid, &data));
+  CephFSWriteOperation op;
+  op.write_seq(6000, std::string(1000, 'y'), 1, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+// Only the part before the end of the object is written.
+TEST_P(LibRadosMiscPP, WriteOlderThanTruncate) {
+  const std::string oid = "old_write";
+  std::string data;
+  ASSERT_NO_FATAL_FAILURE(make_truncated_object(ioctx, oid, &data));
+  CephFSWriteOperation op;
+  op.write_seq(4000, std::string(4000, 'y'), 1, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &op));
+  data.replace(4000, 1000, 1000, 'y');
+  ASSERT_NO_FATAL_FAILURE(expect_data(ioctx, oid, data));
+}
+
+// Not a test of its own: qa/standalone/crimson/recover-clones.sh changes an
+// object with it, and checks the result. The client knows of a truncate to
+// 120 KiB before the OSD does, and the second write leaves a hole behind that.
+TEST(LibRadosMiscScript, WriteBeforeTruncate) {
+  const char* pool = getenv("CEPH_TEST_POOL");
+  const char* oid = getenv("CEPH_TEST_OBJECT");
+  if (!pool || !oid) {
+    GTEST_SKIP() << "CEPH_TEST_POOL and CEPH_TEST_OBJECT are not set";
+  }
+  Rados cluster;
+  ASSERT_EQ("", connect_cluster_pp(cluster));
+  IoCtx ioctx;
+  ASSERT_EQ(0, cluster.ioctx_create(pool, ioctx));
+  for (uint64_t off : {0, 180 * 1024}) {
+    CephFSWriteOperation op;
+    op.write_seq(off, std::string(4096, 'w'), 2, 120 * 1024);
+    ASSERT_EQ(0, ioctx.operate(oid, &op));
+  }
 }
 
 TEST_P(LibRadosMiscECPP, CompareExtentRange) {
