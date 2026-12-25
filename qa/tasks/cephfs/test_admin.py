@@ -612,6 +612,42 @@ class TestFsNew(TestAdminCommands):
         for i in range(2):
             self.check_pool_application_metadata_key_value(pool_names[i], 'cephfs', keys[i], fs_name)
 
+    def test_fs_new_commits_both_maps_together(self):
+        """
+        That `fs new` commits its changes of the osdmap (the application of
+        the pools) and of the fsmap (the file system) together.
+        """
+        fs_name = "test_fs_new_both_maps"
+        meta, data = f'{fs_name}-metadata', f'{fs_name}-data'
+        key = f'{fs_name}-key'
+        for p in (meta, data):
+            self.run_ceph_cmd(f'osd pool create {p}')
+        self.addCleanup(self.run_ceph_cmd, f'config-key rm {key}')
+
+        # Delay the normal proposals, but not those of `config-key set`
+        opts = ('paxos_min_wait', 'paxos_propose_interval')
+        for opt in opts:
+            self.addCleanup(self.config_rm, 'mon', opt)
+            self.config_set('mon', opt, 20)
+
+        def pools_enabled():
+            self.run_ceph_cmd(f'config-key set {key} x')
+            pools = json.loads(self.get_ceph_cmd_stdout(
+                'osd', 'pool', 'ls', 'detail', '--format=json'))
+            return any(p['pool_name'] == data and
+                       'cephfs' in p['application_metadata'] for p in pools)
+
+        proc = self.run_ceph_cmd('fs', 'new', fs_name, meta, data, wait=False)
+        try:
+            self.wait_until_true(pools_enabled, timeout=60)
+            fs_ls = json.loads(self.get_ceph_cmd_stdout(
+                'fs', 'ls', '--format=json'))
+            self.assertIn(fs_name, [fs['name'] for fs in fs_ls])
+        finally:
+            for opt in opts:  # don't slow down the teardown
+                self.config_rm('mon', opt)
+            proc.wait()
+
     def test_fs_new_with_specific_id_idempotency(self):
         """
         That command to create file system with specific ID is idempotent.
