@@ -419,7 +419,6 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   static const uint64_t WAIT_QUARANTINE  = (1<<4);
   static const uint64_t WAIT_BITS        = 5;
   
-  static const uint64_t WAIT_ANY_MASK    = ((1ul << WAIT_BITS) - 1);
 
   // misc
   static const unsigned EXPORT_NONCE = 1; // nonce given to replicas created by export
@@ -821,7 +820,8 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
     return waiting_on_dir.count(fg);
   }
   void add_waiter(uint64_t tag, MDSContext *c) override;
-  void take_waiting(uint64_t tag, std::vector<MDSContext*>& ls) override;
+  using MDSCacheObject::take_waiting;
+  void take_waiting(waitmask_t tag, std::vector<MDSContext*>& ls) override;
 
   // -- encode/decode helpers --
   void _encode_base(ceph::buffer::list& bl, uint64_t features);

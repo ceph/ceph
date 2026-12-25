@@ -1,5 +1,6 @@
 import logging
 import errno
+import signal
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from teuthology.contextutil import safe_while
 from teuthology.exceptions import CommandFailedError
@@ -221,3 +222,70 @@ class TestScrub2(CephFSTestCase):
 
         checked = self._check_task_status_na()
         self.assertTrue(checked)
+
+
+class TestReplicaLockRecovery(CephFSTestCase):
+    MDSS_REQUIRED = 3
+    CLIENTS_REQUIRED = 1
+
+    def _create_waits_for_wrlock(self):
+        ops = self.fs.rank_asok(['dump_ops_in_flight'], rank=1)['ops']
+        for op in ops:
+            if ('create' in op['description'] and
+                    op['type_data']['flag_point'] == 'failed to wrlock, waiting'):
+                return True
+        return False
+
+    def test_lock_waiter_retried_when_auth_recovers(self):
+        """
+        That a request on a replica that waits for a lock of an inode is
+        retried when the rank that is auth for the inode recovers.
+
+        Rank 1 creates a file in a directory whose inode rank 0 is auth
+        for, and asks rank 0 to scatter the file lock of the directory.
+        Rank 0 is killed before it gets that request.  After the rejoin
+        rank 1 retries the create while rank 0 is still recovering, so
+        it does not ask again, and only the recovery of rank 0 may retry
+        the create.
+        """
+        name = self.fs.get_rank(rank=0)['name']
+        # rank 0 gets the messages of the other ranks late, so that it
+        # can be killed before it handles the request to scatter; this
+        # holds only for the connections made from now on
+        for k, v in (('ms_inject_delay_type', 'mds'),
+                     ('ms_inject_delay_max', '10'),
+                     ('ms_inject_delay_probability', '1')):
+            self.config_set(f'mds.{name}', k, v)
+            self.addCleanup(self.config_rm, f'mds.{name}', k)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        self.mount_a.run_shell_payload("mkdir -p d/1 && touch d/1/f0")
+        self.mount_a.setfattr("d", "ceph.dir.pin", "0")
+        self.mount_a.setfattr("d/1", "ceph.dir.pin", "1")
+        self._wait_subtrees([('/d', 0), ('/d/1', 1)], status=status, rank=0,
+                            timeout=120)
+        self._wait_subtrees([('/d/1', 1)], status=status, rank=1,
+                            timeout=120)
+        # the readdir moves the file lock of d/1 to sync, so that the
+        # create below has to ask rank 0 to scatter it
+        self.mount_a.run_shell(["ls", "-l", "d/1"])
+
+        p = self.mount_a.run_shell(["touch", "d/1/f1"], wait=False)
+        with safe_while(sleep=0.2, tries=300,
+                        action='wait for the create to wait for the lock') as proceed:
+            while proceed():
+                if self._create_waits_for_wrlock():
+                    break
+        self.fs.mds_daemons[name].signal(signal.SIGKILL)
+        self.fs.rank_fail(rank=0)
+        for k in ('ms_inject_delay_type', 'ms_inject_delay_max',
+                  'ms_inject_delay_probability'):
+            self.config_rm(f'mds.{name}', k)
+        self.fs.mds_restart(name)
+        self.fs.wait_for_daemons()
+        with safe_while(sleep=2, tries=60,
+                        action='wait for the create to finish') as proceed:
+            while proceed():
+                if p.finished:
+                    break
+        p.wait()

@@ -47,6 +47,9 @@ class MDSCacheObject {
    * the total bits will be >64 bits.
    */
   using waitmask_t = std::bitset<128>;
+  // every waiter of an object: its own, the generic ones of
+  // MDSCacheObject and those of its locks
+  static inline const waitmask_t WAIT_ANY_MASK = waitmask_t().set();
 
   struct ptr_lt {
     bool operator()(const MDSCacheObject* l, const MDSCacheObject* r) const {
@@ -259,7 +262,14 @@ class MDSCacheObject {
   }
   bool is_waiter_for(waitmask_t mask);
 
-  inline size_t count_waiters(uint64_t mask) const { return waiting.count(mask); }
+  size_t count_waiters(uint64_t mask) const {
+    size_t n = 0;
+    for ([[maybe_unused]] auto& [seq, waiter] : waiting) {
+      if ((waiter.mask & waitmask_t(mask)).any())
+        ++n;
+    }
+    return n;
+  }
 
   virtual void add_waiter(uint64_t mask, MDSContext *c) {
     add_waiter(waitmask_t(mask), c);
@@ -278,10 +288,10 @@ class MDSCacheObject {
     }
     waiting.insert(std::pair<waiter_seq_t, waiter>(seq, waiter{mask, c}));
   }
-  virtual void take_waiting(uint64_t mask, std::vector<MDSContext*>& ls) {
+  void take_waiting(uint64_t mask, std::vector<MDSContext*>& ls) {
     take_waiting(waitmask_t(mask), ls);
   }
-  void take_waiting(waitmask_t mask, std::vector<MDSContext*>& ls);
+  virtual void take_waiting(waitmask_t mask, std::vector<MDSContext*>& ls);
   void finish_waiting(uint64_t mask, int result = 0) {
     finish_waiting(waitmask_t(mask), result);
   }
