@@ -159,7 +159,8 @@ MGR_MODULE_CAN_RUN = ('name',)
 
 OSD_METADATA = ('back_iface', 'ceph_daemon', 'cluster_addr', 'device_class',
                 'front_iface', 'hostname', 'objectstore', 'public_addr',
-                'ceph_version')
+                'ceph_version', 'rotational', 'journal_rotational',
+                'default_device_class')
 
 
 OSD_NEARFULL_RATIO = ()
@@ -1589,6 +1590,9 @@ class Module(MgrModule, OrchestratorClientMixin):
             bs_dedicated_wal = osd_metadata.get('bluestore_dedicated_wal', '')
             c_version_created = osd_metadata.get('ceph_version_when_created', '')
             c_created_at = osd_metadata.get('created_at', '')
+            rotational = osd_metadata.get('rotational', '')
+            journal_rotational = osd_metadata.get('journal_rotational', '')
+            default_dev_class = osd_metadata.get('default_device_class', '')
 
             self.metrics['osd_metadata'].set(1, (
                 b_iface,
@@ -1600,6 +1604,9 @@ class Module(MgrModule, OrchestratorClientMixin):
                 obj_store,
                 p_addr,
                 osd_version[1],
+                rotational,
+                journal_rotational,
+                default_dev_class,
                 bs_min_alloc,
                 bs_dedicated_db,
                 bs_dedicated_wal,

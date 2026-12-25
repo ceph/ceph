@@ -410,7 +410,10 @@ OSDs have a ``ceph_osd_metadata`` metric of the following form:
 
 ::
 
-    ceph_osd_metadata{back_iface="eth1",ceph_daemon="osd.0",cluster_addr="172.21.9.34",device_class="ssd",front_iface="eth0",hostname="senta04",objectstore="bluestore",public_addr="172.21.9.34",ceph_version="ceph version 20.2.4 (<sha1>) tentacle (stable)"} 1.0
+    ceph_osd_metadata{back_iface="eth1",ceph_daemon="osd.0",cluster_addr="172.21.9.34",device_class="ssd",front_iface="eth0",hostname="senta04",objectstore="bluestore",public_addr="172.21.9.34",ceph_version="ceph version 20.2.4 (<sha1>) tentacle (stable)",rotational="0",journal_rotational="0",default_device_class="ssd"} 1.0
+
+The ``rotational``, ``journal_rotational`` and ``default_device_class`` labels
+come from OSD metadata; ``device_class`` is the configured CRUSH class.
 
 
 Correlating drive statistics with node_exporter
