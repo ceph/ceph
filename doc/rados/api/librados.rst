@@ -209,6 +209,17 @@ same io context at the same time. The exceptions are:
   the io context and every asynchronous operation on it has completed.
 
 
+Object version on read
+======================
+
+librados requests the object's user version on every read so
+:c:func:`rados_get_last_version` and :c:func:`rados_aio_get_version` are set.
+On erasure-coded pools with balanced or localized reads this can add a
+sub-read to the primary; see :ref:`librados-intro` ("Object version on read").
+The C API cannot disable that request (use C++
+``IoCtx::set_no_version_on_read(true)`` if you need to).
+
+
 API calls
 =========
 
