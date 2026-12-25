@@ -3,6 +3,10 @@
 C++ S3 Examples
 ===============
 
+.. meta::
+   :description: The C++ code examples for the Ceph Object Gateway S3 API with libs3: connect, list, create and delete buckets, upload, download and delete objects, change an object ACL, and sign a download URL.
+   :ceph-page-type: reference
+
 Setup
 -----
 

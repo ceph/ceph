@@ -3,6 +3,10 @@
 Python S3 Examples
 ==================
 
+.. meta::
+   :description: The Python code examples for the Ceph Object Gateway S3 API with boto: connect, manage buckets and objects, set ACLs, generate download URLs, and call the RGW extensions to S3 from boto3.
+   :ceph-page-type: reference
+
 Creating a Connection
 ---------------------
 

@@ -4,6 +4,10 @@
  Java Swift Examples
 =====================
 
+.. meta::
+   :description: The Java code examples for the Ceph Object Gateway (RGW) Swift API: connect, create, list and delete containers and objects, download objects, and read or set object metadata.
+   :ceph-page-type: reference
+
 Setup
 =====
 
