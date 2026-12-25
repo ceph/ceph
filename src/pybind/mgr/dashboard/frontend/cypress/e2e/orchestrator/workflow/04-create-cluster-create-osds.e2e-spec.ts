@@ -23,17 +23,11 @@ describe('Add storage - create osds page', () => {
     it('should create OSDs', () => {
       const hostnames = ['ceph-node-00', 'ceph-node-01'];
       for (const hostname of hostnames) {
-        cy.get('cd-create-cluster-step-2 cd-osd-list [aria-label="Create"]').click();
         osds.create('hdd', hostname);
-
-        // Complete storage setup after creating this host's OSDs.
-        onboarding.selectStep('Review');
-        onboarding.submitStorage();
-        cy.get('cd-overview').should('exist');
-        onboarding.navigateTo();
-        onboarding.onboarding();
-        onboarding.selectStep('Create OSDs');
       }
+      onboarding.selectStep('Review');
+      onboarding.submitStorage();
+      cy.get('cd-overview').should('exist');
     });
   });
 });
