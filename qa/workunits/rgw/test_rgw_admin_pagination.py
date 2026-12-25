@@ -12,6 +12,7 @@ import requests
 import subprocess
 import unittest
 from urllib.parse import urljoin
+from uuid import uuid4
 
 import typing as ty
 
@@ -250,6 +251,24 @@ class TestRGWAdminBucket(unittest.TestCase):
 
     def test_original_bucket_list_with_stats(self) -> None:
         self._test_original_bucket_list(stats=True)
+
+    def test_bucket_list_stats_after_put(self) -> None:
+        """Admin index reads must see writes made through the S3 data path."""
+        params = {**self.params, 'stats': True, 'max-entries': 1}
+        before = self._get_url('/admin/bucket', params)['buckets'][0]
+        bucket = before['bucket']
+        usage = before['usage'].get('rgw.main', {})
+
+        key = f'admin-stats-{uuid4()}'
+        payload = b'admin bucket stats'
+        self.test_client.put_object(Bucket=bucket, Key=key, Body=payload)
+        self.addCleanup(self.test_client.delete_object, Bucket=bucket, Key=key)
+
+        after = self._get_url('/admin/bucket', params)['buckets'][0]
+        self.assertEqual(after['bucket'], bucket)
+        updated = after['usage']['rgw.main']
+        self.assertEqual(updated['num_objects'], usage.get('num_objects', 0) + 1)
+        self.assertEqual(updated['size'], usage.get('size', 0) + len(payload))
 
     def _test_bucket_list_max_entries(self, stats: bool = False) -> None:
         # Expects new format:
