@@ -518,6 +518,37 @@ done
         self.assertGreaterEqual(len(rank2)/nsubtrees, 0.15)
 
 
+    def test_ephemeral_pin_dist_balanced(self):
+        """
+        That the dirfrags of a distributed pinned directory are dealt out
+        evenly: with 3 MDSs and the default factor the directory is split
+        into 8 dirfrags, and every MDS holds 2 or 3 of them.
+        """
+
+        self.config_set('mds', 'mds_export_ephemeral_distributed_balanced', True)
+        for d in ("a", "b", "c"):
+            self.mount_a.run_shell(["mkdir", d])
+            self.mount_a.setfattr(d, "ceph.dir.pin.distributed", "1")
+            self.mount_a.create_n_files(f"{d}/file", 100)
+        with safe_while(sleep=5, tries=30) as proceed:
+            while proceed():
+                subtrees = self._get_subtrees(status=self.status, rank="all")
+                done = True
+                for d in ("a", "b", "c"):
+                    frags = [s for s in subtrees if s['dir']['path'] == f'/{d}']
+                    if len(frags) < 8 or any(s['auth_first'] != s['export_pin_target']
+                                             for s in frags):
+                        done = False
+                        break
+                if done:
+                    break
+        for d in ("a", "b", "c"):
+            frags = [s for s in subtrees if s['dir']['path'] == f'/{d}']
+            shares = sorted(sum(1 for s in frags if s['auth_first'] == r)
+                            for r in range(3))
+            log.info(f"/{d}: dirfrags per MDS {shares}")
+            self.assertEqual(shares, [2, 3, 3])
+
     def test_ephemeral_random(self):
         """
         That 100% randomness causes all children to be pinned.

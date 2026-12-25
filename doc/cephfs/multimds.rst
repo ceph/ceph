@@ -193,6 +193,16 @@ spread across the entire MDS cluster. This can be set via:
 
     setfattr -n ceph.dir.pin.distributed -v 1 /cephfs/home
 
+The directory is split into at least ``mds_export_ephemeral_distributed_factor``
+times ``max_mds`` fragments, rounded up to a power of two, and the fragments
+are dealt out to the ranks evenly: every rank gets the same number of them, or
+one less, starting at a rank derived from the inode number. A fragment that is
+split further stays on the rank of its ancestor. When ``max_mds`` grows by one,
+only the share of the new rank moves. Setting
+``mds_export_ephemeral_distributed_balanced`` to false places each fragment by
+its own consistent hash instead, which can leave the ranks with uneven shares.
+All MDS daemons must use the same setting.
+
 
 **Random Ephemeral Pins**: This policy indicates any descendent sub-directory
 may be ephemerally pinned. This is set through the extended attribute
