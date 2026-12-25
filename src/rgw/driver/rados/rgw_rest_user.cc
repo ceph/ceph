@@ -1115,8 +1115,10 @@ void RGWOp_Quota_Set::execute(optional_yield y)
       int64_t max_size_kb;
       bool has_max_size_kb = false;
       RESTArgs::get_int64(s, "max-size-kb", 0, &max_size_kb, &has_max_size_kb);
-      if (has_max_size_kb) {
-        quota.max_size = max_size_kb * 1024;
+      if (has_max_size_kb && !rgw_kb_to_bytes(max_size_kb, &quota.max_size)) {
+        ldpp_dout(this, 20) << "max-size-kb out of range" << dendl;
+        op_ret = -EINVAL;
+        return;
       }
       RESTArgs::get_bool(s, "enabled", old_quota->enabled, &quota.enabled);
     }

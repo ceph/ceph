@@ -1057,7 +1057,9 @@ void RGWQuotaInfo::decode_json(JSONObj *obj)
     int64_t max_size_kb = 0;
 
     JSONDecoder::decode_json("max_size_kb", max_size_kb, obj);
-    max_size = max_size_kb * 1024;
+    if (!rgw_kb_to_bytes(max_size_kb, &max_size)) {
+      throw JSONDecoder::err("max_size_kb out of range");
+    }
   }
   JSONDecoder::decode_json("max_objects", max_objects, obj);
 
