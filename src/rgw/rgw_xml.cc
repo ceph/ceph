@@ -153,7 +153,10 @@ find_first(const std::string& name)
 }
 
 RGWXMLParser::
-RGWXMLParser() : buf(nullptr), buf_len(0), cur_obj(nullptr), success(true), init_called(false)
+RGWXMLParser(size_t _max_elements, size_t _max_attributes)
+  : buf(nullptr), buf_len(0), cur_obj(nullptr), success(true),
+    init_called(false), max_elements(_max_elements),
+    max_attributes(_max_attributes)
 {
   p = XML_ParserCreate(nullptr);
 }
@@ -173,6 +176,19 @@ RGWXMLParser::
 
 void RGWXMLParser::call_xml_start(void* user_data, const char *el, const char **attr) {
   RGWXMLParser *handler = static_cast<RGWXMLParser *>(user_data);
+  size_t nattrs = 0;
+  for (int i = 0; attr[i]; i += 2) {
+    ++nattrs;
+  }
+  if (handler->num_elements >= handler->max_elements ||
+      handler->depth >= max_depth ||
+      nattrs > handler->max_attributes - handler->num_attributes) {
+    handler->abort_parse();
+    return;
+  }
+  ++handler->num_elements;
+  handler->num_attributes += nattrs;
+  ++handler->depth;
   XMLObj * obj = handler->alloc_obj(el);
   if (!obj) {
     handler->unallocated_objs.push_back(XMLObj());
@@ -196,6 +212,7 @@ void RGWXMLParser::call_xml_start(void* user_data, const char *el, const char **
 
 void RGWXMLParser::call_xml_end(void* user_data, const char *el) {
   RGWXMLParser *handler = static_cast<RGWXMLParser *>(user_data);
+  --handler->depth;
   XMLObj *parent_obj = handler->cur_obj->get_parent();
   if (!handler->cur_obj->xml_end(el)) {
     handler->success = false;
@@ -208,6 +225,19 @@ void RGWXMLParser::call_xml_handle_data(void* user_data, const char *s, int len)
 {
   RGWXMLParser *handler = static_cast<RGWXMLParser *>(user_data);
   handler->cur_obj->xml_handle_data(s, len);
+}
+
+void RGWXMLParser::abort_parse()
+{
+  success = false;
+  // libexpat still reports the end of an empty element whose start handler
+  // stopped the parser, unless the handler is gone by then
+  XML_SetElementHandler(p, nullptr, nullptr);
+  XML_SetCharacterDataHandler(p, nullptr);
+  // XML_Parse() then returns XML_STATUS_ERROR with XML_ERROR_ABORTED, which
+  // parse() already reports as a failure, so every caller keeps returning the
+  // malformed-XML error it returns today
+  XML_StopParser(p, XML_FALSE);
 }
 
 bool RGWXMLParser::init()
