@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `CreateRole` and `UpdateRole` now reject a `MaxSessionDuration` that
+          contains anything other than digits, such as `3600abc`, with
+          `400 InvalidInput`. `radosgw-admin role create` and
+          `radosgw-admin role update` reject such a `--max-session-duration` too.
+          See [issue 84032](https://tracker.ceph.com/issues/84032).

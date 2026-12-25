@@ -10,6 +10,7 @@
 #include "common/Formatter.h"
 #include "common/ceph_json.h"
 #include "common/ceph_time.h"
+#include "common/strtol.h"
 #include "rgw_zone.h"
 
 #include "include/types.h"
@@ -145,11 +146,7 @@ RGWRole::RGWRole(std::string name,
     this->info.path = "/";
   extract_name_tenant(this->info.name);
   info.description = std::move(description);
-  if (max_session_duration_str.empty()) {
-    info.max_session_duration = SESSION_DURATION_MIN;
-  } else {
-    info.max_session_duration = std::stoull(max_session_duration_str);
-  }
+  update_max_session_duration(max_session_duration_str);
   info.mtime = real_time();
 }
 
@@ -325,7 +322,7 @@ void RGWRole::update_max_session_duration(const std::string& max_session_duratio
   if (max_session_duration_str.empty()) {
     info.max_session_duration = SESSION_DURATION_MIN;
   } else {
-    info.max_session_duration = std::stoull(max_session_duration_str);
+    info.max_session_duration = ceph::parse<uint64_t>(max_session_duration_str).value_or(0);
   }
 }
 
