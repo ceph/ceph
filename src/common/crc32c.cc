@@ -5,13 +5,17 @@
 #include "arch/probe.h"
 #include "arch/intel.h"
 #include "arch/arm.h"
+#if defined(__powerpc__) || defined(__ppc__)
 #include "arch/ppc.h"
+#endif
 #include "arch/s390x.h"
 #include "arch/riscv.h"
 #include "common/sctp_crc32.h"
 #include "common/crc32c_intel_fast.h"
 #include "common/crc32c_aarch64.h"
+#if defined(__powerpc__) || defined(__ppc__)
 #include "common/crc32c_ppc.h"
+#endif
 #include "common/crc32c_s390x.h"
 #include "common/crc32c_riscv.h"
 
