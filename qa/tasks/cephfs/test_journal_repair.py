@@ -208,6 +208,40 @@ class TestJournalRepair(CephFSTestCase):
         # Validate that the journal flush has trimmed the old journal objects
         self.assertGreater(len(journal_objs_before_reset), len(journal_objs_after_reset))
 
+    def test_reset_waits_for_trim(self):
+        """
+        That `journal reset` deletes all the old journal objects before it
+        exits, rather than exit (or crash) with the deletes in flight.
+        """
+
+        def journal_objs():
+            objects = self.fs.radosmo(["ls"], stdout=StringIO()).split()
+            return {o for o in objects
+                    if re.match(r"200\.[0-9A-Fa-f]{8}$", o) and o != "200.00000000"}
+
+        self.fs.set_joinable(False)  # no unintended failover
+
+        # Do some IO to create multiple journal objects
+        self.mount_a.run_shell_payload("mkdir {alpha,bravo}")
+        self.mount_a.create_n_files("alpha/file", 5000)
+        self.mount_a.create_n_files("bravo/file", 5000)
+
+        # Stop (hard) the MDS daemon and the mount that is blocked on it
+        self.fs.rank_fail(rank=0)
+        self.mount_a.kill()
+        self.mount_a.kill_cleanup()
+        self.fs.fail()
+
+        before = journal_objs()
+        log.info(f"journal objects before the reset: {sorted(before)}")
+        self.assertGreater(len(before), 2)
+
+        # One delete at a time, so that the trim outlasts the rest of the reset
+        self.fs.journal_tool(["--filer_max_purge_ops=1", "journal", "reset",
+                              "--yes-i-really-really-mean-it"], 0)
+
+        self.assertEqual(before & journal_objs(), set())
+
     def test_cephfs_journal_tool_recover_dentries_with_huge_journal(self):
         """
         That after having a pile of unflushed dentries and mds crashed,

@@ -368,6 +368,7 @@ private:
   uint64_t expire_pos;    // what we're allowed to trim to
   uint64_t trimming_pos;      // what we've requested to trim through
   uint64_t trimmed_pos;   // what has been trimmed
+  std::list<Context*> waitfor_trim;
 
   bool readable;
 
@@ -491,6 +492,8 @@ public:
 
 
   void trim();
+  /// complete onfinish once no trim is in flight
+  void wait_for_trim(Context *onfinish);
   void trim_tail() {
     lock_guard l(lock);
 
