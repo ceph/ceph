@@ -169,3 +169,115 @@ TEST(pgmap, dump_object_stat_sum_2)
   ASSERT_EQ(percentify(0), tbl.get(0, col++));
   ASSERT_EQ(stringify(byte_u_t(avail/pool.size)), tbl.get(0, col++));
 }
+
+namespace {
+  // with a null CephContext, deltas are not smoothed: each delta covers
+  // exactly the last incremental applied
+  pg_stat_t make_pg_stat(int32_t primary, epoch_t mapping_epoch,
+                         uint64_t state, int64_t objects_recovered,
+                         int64_t bytes_recovered)
+  {
+    pg_stat_t s;
+    s.acting_primary = primary;
+    s.up_primary = primary;
+    s.mapping_epoch = mapping_epoch;
+    s.state = state;
+    s.stats.sum.num_objects = 1000;
+    s.stats.sum.num_bytes = 1 << 30;
+    s.stats.sum.num_objects_recovered = objects_recovered;
+    s.stats.sum.num_bytes_recovered = bytes_recovered;
+    return s;
+  }
+
+  void apply(PGMap& pg_map, time_t t,
+             const std::map<pg_t, pg_stat_t>& updates,
+             const std::set<pg_t>& removes = {})
+  {
+    PGMap::Incremental inc;
+    inc.version = pg_map.version + 1;
+    inc.stamp = utime_t(t, 0);
+    for (auto& [pgid, s] : updates) {
+      inc.pg_stat_updates[pgid] = s;
+    }
+    for (auto& pgid : removes) {
+      inc.pg_remove.insert(pgid);
+    }
+    pg_map.apply_incremental(nullptr, inc);
+  }
+
+  int64_t pool_bytes_recovered_delta(PGMap& pg_map, int64_t pool)
+  {
+    return pg_map.per_pool_sum_delta[pool].first.stats.sum.num_bytes_recovered;
+  }
+
+  int64_t total_bytes_recovered_delta(const PGMap& pg_map)
+  {
+    return pg_map.pg_sum_delta.stats.sum.num_bytes_recovered;
+  }
+
+  constexpr uint64_t ACTIVE = PG_STATE_ACTIVE | PG_STATE_CLEAN;
+  constexpr int64_t LIFETIME = 50ll << 40;  // 50 TiB recovered so far
+}
+
+// A PG's lifetime *_recovered counters are reported by its current
+// primary, and other OSDs may hold stale copies of them.  A change of
+// primary must not be mistaken for recovery progress.
+TEST(pgmap, recovery_delta_ignores_primary_change)
+{
+  PGMap pg_map;
+  const pg_t pga(0, 1), pgb(1, 1);
+  time_t t = 1000;
+
+  apply(pg_map, t, {{pga, make_pg_stat(0, 10, ACTIVE, 1000, LIFETIME)},
+                    {pgb, make_pg_stat(1, 10, ACTIVE, 0, 0)}});
+  // real recovery progress on the same primary is counted
+  apply(pg_map, t += 2, {{pga, make_pg_stat(0, 10, ACTIVE, 1001, LIFETIME + 4096)}});
+  ASSERT_EQ(4096, pool_bytes_recovered_delta(pg_map, 1));
+  ASSERT_EQ(4096, total_bytes_recovered_delta(pg_map));
+
+  // osd.0 goes down; osd.2 takes over with a stale copy of the counters
+  apply(pg_map, t += 2, {{pga, make_pg_stat(2, 11, PG_STATE_PEERING, 0, 0)}});
+  ASSERT_EQ(0, pool_bytes_recovered_delta(pg_map, 1));
+  ASSERT_EQ(0, total_bytes_recovered_delta(pg_map));
+  apply(pg_map, t += 2, {{pga, make_pg_stat(2, 11, ACTIVE, 0, 0)}});
+  ASSERT_EQ(0, pool_bytes_recovered_delta(pg_map, 1));
+
+  // osd.0 comes back and becomes primary again with its own copy: this
+  // used to be reported as 50 TiB recovered in 2 seconds
+  apply(pg_map, t += 2, {{pga, make_pg_stat(0, 12, PG_STATE_PEERING, 1001, LIFETIME + 4096)}});
+  ASSERT_EQ(0, pool_bytes_recovered_delta(pg_map, 1));
+  ASSERT_EQ(0, total_bytes_recovered_delta(pg_map));
+
+  // the new primary adopting another copy while peering in the same
+  // interval is not recovery progress either
+  apply(pg_map, t += 2, {{pga, make_pg_stat(0, 12, PG_STATE_ACTIVE, 1002, LIFETIME + 8192)}});
+  ASSERT_EQ(0, pool_bytes_recovered_delta(pg_map, 1));
+
+  // once active, progress is counted again, also alongside other PGs
+  apply(pg_map, t += 2, {{pga, make_pg_stat(0, 12, ACTIVE, 1003, LIFETIME + 12288)},
+                         {pgb, make_pg_stat(1, 10, ACTIVE, 1, 100)}});
+  ASSERT_EQ(4196, pool_bytes_recovered_delta(pg_map, 1));
+  ASSERT_EQ(4196, total_bytes_recovered_delta(pg_map));
+}
+
+// a PG that appears in or disappears from the map (e.g. pg_num changes, or
+// the mgr hearing from it for the first time) must not be counted as
+// recovery either
+TEST(pgmap, recovery_delta_ignores_added_and_removed_pgs)
+{
+  PGMap pg_map;
+  const pg_t pga(0, 1), pgb(1, 1), pgc(2, 1);
+  time_t t = 1000;
+
+  apply(pg_map, t, {{pga, make_pg_stat(0, 10, ACTIVE, 0, 0)}});
+  apply(pg_map, t += 2, {{pga, make_pg_stat(0, 10, ACTIVE, 1, 100)},
+                         {pgb, make_pg_stat(1, 10, ACTIVE, 1000, LIFETIME)}});
+  ASSERT_EQ(100, pool_bytes_recovered_delta(pg_map, 1));
+  ASSERT_EQ(100, total_bytes_recovered_delta(pg_map));
+
+  apply(pg_map, t += 2, {{pgc, make_pg_stat(2, 10, ACTIVE, 1000, LIFETIME)},
+                         {pga, make_pg_stat(0, 10, ACTIVE, 2, 200)}},
+        {pgb});
+  ASSERT_EQ(100, pool_bytes_recovered_delta(pg_map, 1));
+  ASSERT_EQ(100, total_bytes_recovered_delta(pg_map));
+}
