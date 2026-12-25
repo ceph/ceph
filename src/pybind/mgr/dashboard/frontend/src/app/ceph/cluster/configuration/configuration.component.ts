@@ -156,7 +156,7 @@ export class ConfigurationComponent extends ListWithDetails implements OnInit {
       { prop: 'default', name: $localize`Default`, cellClass: 'wrap' },
       {
         prop: 'can_update_at_runtime',
-        name: $localize`Editable`,
+        name: $localize`Updatable at runtime`,
         cellTransformation: CellTemplate.checkIcon,
         flexGrow: 0.4,
         cellClass: 'text-center'

@@ -87,7 +87,7 @@ export class ConfigurationResourcePageComponent implements OnInit, OnDestroy {
       { label: $localize`Source`, value: configOption.source },
       { label: $localize`Level`, value: configOption.level },
       {
-        label: $localize`Can be updated at runtime (editable)`,
+        label: $localize`Updatable at runtime`,
         value:
           configOption.can_update_at_runtime === undefined
             ? undefined

@@ -76,4 +76,34 @@ describe('ConfigurationResourcePageComponent', () => {
     expect(component.notFound).toBe(true);
     expect(component.selection).toBeUndefined();
   });
+
+  describe('updatable at runtime field', () => {
+    const findField = () =>
+      component.overviewFields.find((field) => field.label === 'Updatable at runtime');
+
+    it('should be labelled consistently with the configuration list column', () => {
+      expect(findField()).toBeDefined();
+      expect(
+        component.overviewFields.find((field) => field.label.includes('(editable)'))
+      ).toBeUndefined();
+    });
+
+    it('should show Yes for options that can be updated at runtime', () => {
+      expect(findField().value).toBe('Yes');
+    });
+
+    it('should show No for options that need a restart', () => {
+      configurationSubject.next({ ...component.selection, can_update_at_runtime: false });
+      fixture.detectChanges();
+
+      expect(findField().value).toBe('No');
+    });
+
+    it('should show no value when the flag is unknown', () => {
+      configurationSubject.next({ ...component.selection, can_update_at_runtime: undefined });
+      fixture.detectChanges();
+
+      expect(findField().value).toBeUndefined();
+    });
+  });
 });
