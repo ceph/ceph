@@ -6,6 +6,12 @@ import time
 from unittest.mock import MagicMock, patch
 
 import pytest
+from ceph_argparse import (
+    Flag,
+    collapse_shell_globbed_star,
+    parse_funcsig,
+    validate_command,
+)
 
 from ..services.nvmeof_top_cli import GRPC_TIMEOUT, MAX_SESSION_TTL, \
     ConnectionBucketStats, Counter, NvmeofTopCollector, NVMeoFTopConnection, \
@@ -1053,3 +1059,145 @@ class TestNvmeofTopCommands(CLICommandTestMixin):
                 )
         assert exc_info.value.retcode == -errno.EINVAL
         assert str(exc_info.value) == "boom"
+
+    def test_top_connection_star_host_nqn_is_passed_through(self):
+        with patch.object(NVMeoFTopConnection, 'run',
+                          return_value=(0, 'connection output\n')) as run:
+            result = self.exec_nvmeof_cmd(
+                'nvmeof top connection',
+                nqn='nqn.2016-06.io.spdk:cnode1',
+                host_nqn='*',
+                session_id='sess3'
+            )
+        assert 'connection output' in result
+        assert run.call_args.args[0].host_nqn == '*'
+
+
+def _signature_from_cli_command(cmd):
+    """Turn a registered CLI command string into ceph_argparse descriptors."""
+    sig = []
+    # cmd.args is the parameter descriptors; the prefix is separate.
+    for word in cmd.args.split():
+        if '=' not in word:
+            sig.append(word)
+            continue
+        desc = {}
+        for kv in word.split(','):
+            key, value = kv.split('=', 1)
+            if key in ('req', 'positional'):
+                desc[key] = value == 'true'
+            else:
+                desc[key] = value
+        sig.append(desc)
+    return parse_funcsig(cmd.prefix.split() + sig)
+
+
+class TestNvmeofTopConnectionArgparse:
+    """CLI parsing for ``ceph nvmeof top connection --host-nqn '*'``."""
+
+    def _sigdict(self):
+        from ..cli import DBCLICommand
+
+        cmd = DBCLICommand.COMMANDS['nvmeof top connection']
+        return {
+            'nvmeof top connection': {
+                'sig': _signature_from_cli_command(cmd),
+                'help': cmd.desc,
+                'flags': Flag.MGR | Flag.POLL,
+            }
+        }
+
+    def test_quoted_star_host_nqn_is_accepted(self):
+        result = validate_command(self._sigdict(), [
+            'nvmeof', 'top', 'connection',
+            '--nqn', 'nqn.2016-06.io.spdk:cnode1',
+            '--host-nqn', '*',
+        ])
+        assert result.get('nqn') == 'nqn.2016-06.io.spdk:cnode1'
+        assert result.get('host_nqn') == '*'
+
+    def test_unquoted_star_expanded_to_dev_is_any_host(self, monkeypatch):
+        """An unquoted '*' in '/' becomes filenames and used to fail as 'dev'."""
+        # Names that sort before 'dev' fill the optional positionals, so the
+        # next name the parser reports is 'dev' (tracker #81676).
+        listing = ['afs', 'bin', 'boot', 'dev', 'etc', 'home', 'lib', 'usr']
+        monkeypatch.setattr('ceph_argparse.os.listdir', lambda _path='.': listing)
+
+        result = validate_command(self._sigdict(), [
+            'nvmeof', 'top', 'connection',
+            '--nqn', 'nqn.2016-06.io.spdk:cnode1',
+            '--host-nqn', *listing,
+        ])
+        assert result.get('host_nqn') == '*'
+        assert result.get('nqn') == 'nqn.2016-06.io.spdk:cnode1'
+        assert 'server_address' not in result
+
+    def test_positional_star_expanded_to_dev_is_any_host(self, monkeypatch):
+        listing = ['afs', 'bin', 'boot', 'dev', 'etc', 'home', 'lib', 'usr']
+        monkeypatch.setattr('ceph_argparse.os.listdir', lambda _path='.': listing)
+        result = validate_command(self._sigdict(), [
+            'nvmeof', 'top', 'connection',
+            'nqn.2016-06.io.spdk:cnode1',
+            *listing,
+        ])
+        assert result.get('nqn') == 'nqn.2016-06.io.spdk:cnode1'
+        assert result.get('host_nqn') == '*'
+
+    def test_literal_host_named_dev_is_not_rewritten(self, monkeypatch):
+        monkeypatch.setattr(
+            'ceph_argparse.os.listdir',
+            lambda _path='.': ['afs', 'bin', 'boot', 'dev', 'etc', 'home'])
+        result = validate_command(self._sigdict(), [
+            'nvmeof', 'top', 'connection',
+            '--nqn', 'nqn.2016-06.io.spdk:cnode1',
+            '--host-nqn', 'dev',
+        ])
+        assert result.get('host_nqn') == 'dev'
+
+    def test_unrelated_option_is_not_rewritten_to_star(self, monkeypatch):
+        def fail_listdir(_path='.'):
+            raise AssertionError('listdir must not run outside nvmeof top connection')
+
+        monkeypatch.setattr('ceph_argparse.os.listdir', fail_listdir)
+        listing = ['afs', 'bin', 'boot', 'dev', 'etc']
+        args = ['osd', 'pool', 'set', '--some-opt', *listing]
+        assert collapse_shell_globbed_star(args) == args
+
+    def test_other_nvmeof_command_does_not_list_cwd(self, monkeypatch):
+        def fail_listdir(_path='.'):
+            raise AssertionError('listdir must not run outside nvmeof top connection')
+
+        monkeypatch.setattr('ceph_argparse.os.listdir', fail_listdir)
+        listing = ['afs', 'bin', 'boot', 'dev', 'etc']
+        args = ['nvmeof', 'top', 'cpu', '--session-id', 's1', *listing]
+        assert collapse_shell_globbed_star(args) == args
+
+    def test_listdir_failure_leaves_args_unchanged(self, monkeypatch):
+        def fail_listdir(_path='.'):
+            raise OSError(errno.EACCES, 'Permission denied')
+
+        monkeypatch.setattr('ceph_argparse.os.listdir', fail_listdir)
+        args = [
+            'nvmeof', 'top', 'connection',
+            '--nqn', 'nqn.2016-06.io.spdk:cnode1',
+            '--host-nqn', 'dev',
+        ]
+        assert collapse_shell_globbed_star(args) == args
+
+    def test_expanded_listing_matched_without_locale_order(self, monkeypatch):
+        listing = ['usr', 'lib', 'home', 'etc', 'dev', 'boot', 'bin', 'afs']
+        monkeypatch.setattr('ceph_argparse.os.listdir', lambda _path='.': listing)
+
+        result = validate_command(self._sigdict(), [
+            'nvmeof', 'top', 'connection',
+            '--nqn', 'nqn.2016-06.io.spdk:cnode1',
+            '--host-nqn', *listing,
+        ])
+        assert result.get('host_nqn') == '*'
+
+    def test_help_mentions_quoting_star(self):
+        from ..cli import DBCLICommand
+
+        desc = DBCLICommand.COMMANDS['nvmeof top connection'].desc
+        assert "host-nqn '*'" in desc
+        assert 'quote' in desc
