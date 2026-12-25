@@ -659,6 +659,7 @@ class MDSRank {
     int mds_slow_req_count = 0;
 
     std::map<mds_rank_t,DecayCounter> export_targets; /* targets this MDS is exporting to or wants/tries to */
+    bool targets_update_queued = false;
 
     Messenger *messenger;
     MonClient *monc;

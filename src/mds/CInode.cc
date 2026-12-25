@@ -5730,6 +5730,8 @@ void CInode::maybe_export_pin(bool update)
 
   check_pin_policy(export_pin);
   queue_export_pin(export_pin);
+  if (update && state_test(CInode::STATE_QUEUEDEXPORTPIN))
+    balancer->expedite_export_pin(this);
 }
 
 void CInode::set_ephemeral_pin(bool dist, bool rand)

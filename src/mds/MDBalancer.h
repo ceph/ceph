@@ -60,6 +60,8 @@ public:
   void tick();
 
   void handle_export_pins(void);
+  // handle the changed pin of a queued directory without waiting for the tick
+  void expedite_export_pin(CInode *in);
   void handle_rank_mask(void);
 
   void subtract_export(CDir *ex);
@@ -103,6 +105,8 @@ public:
   }
 
 private:
+  void handle_export_pin_queue(const std::set<CInode*> *only = nullptr);
+
   typedef struct {
     std::map<mds_rank_t, double> targets;
     std::map<mds_rank_t, double> imported;
@@ -187,6 +191,9 @@ private:
   // These sets just prevent us from spawning extra timer contexts for
   // dirfrags that already have one in flight.
   std::set<dirfrag_t> split_pending, merge_pending;
+
+  // only compared with the entries of export_pin_queue, never dereferenced
+  std::set<CInode*> expedited_pins;
 
   // per-epoch scatter/gathered info
   std::map<mds_rank_t, mds_load_t> mds_load;
