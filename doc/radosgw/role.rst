@@ -4,6 +4,10 @@
  Role
 ======
 
+.. meta::
+   :description: The radosgw-admin role commands and REST API calls that create, get, list, update and delete Ceph Object Gateway (RGW) roles, their trust and permission policies, and role tags.
+   :ceph-page-type: reference
+
 A role is similar to a user. It has permission policies attached to it that
 determine what it can do and what it cannot do. A role can be assumed by any
 identity that needs it. When a user assumes a role, a set of

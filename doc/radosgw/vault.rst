@@ -4,6 +4,10 @@
 HashiCorp Vault Integration
 ===========================
 
+.. meta::
+   :description: Use HashiCorp Vault for Ceph Object Gateway (RGW) SSE-KMS encryption: choose the KV or transit engine, authenticate with a token or Vault agent, create keys, and configure RGW.
+   :ceph-page-type: procedure
+
 HashiCorp `Vault`_ can be used as a secure key management service for
 :ref:`Server-Side Encryption <radosgw-encryption>` (SSE-KMS).
 
