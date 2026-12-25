@@ -845,7 +845,14 @@ class LocalCephManager(CephManager):
         self.testdir = None
         self.RADOS_CMD = [RADOS_CMD]
 
-        self.save_conf_epoch()
+        # A new LocalCephManager is made for every Filesystem object, and
+        # some tests make one after they changed the mon config (newfs(),
+        # for one).  tearDown() resets the mon config to ctx.conf_epoch, so
+        # save it only once, when the test run starts, like the conf_epoch
+        # task of teuthology does: saving it again here would keep in the
+        # mon config what a test set before.
+        if getattr(self.ctx, 'conf_epoch', None) is None:
+            self.save_conf_epoch()
 
     def get_ceph_cmd(self, **kwargs):
         return [CEPH_CMD]
