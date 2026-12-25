@@ -7,6 +7,7 @@
 #include "auth/cephx/CephxKeyServer.h"
 #include "auth/cephx/CephxProtocol.h"
 #include "auth/cephx/CephxServiceHandler.h"
+#include "common/Clock.h"
 #include "common/ceph_context.h"
 #include "global/global_context.h"
 #include "gtest/gtest.h"
@@ -144,4 +145,86 @@ TEST_F(CephxPendingKey, pending_key_with_disallowed_cipher)
   add_entity(make_key(CEPH_CRYPTO_AES256KRB5), pending);
   EXPECT_EQ(-EACCES, login(pending).ret);
   EXPECT_TRUE(ks.get_used_pending_keys().empty());
+}
+
+// when a requested service's rotating secrets are all expired, the login
+// handshake skips that service instead of issuing an invalid/stale ticket
+TEST_F(CephxPendingKey, expired_other_key_is_skipped_on_login)
+{
+  auto key = make_key(CEPH_CRYPTO_AES256KRB5);
+  EntityAuth auth;
+  auth.key = key;
+  encode(std::string("allow r"), auth.caps["mon"]);
+  encode(std::string("allow r"), auth.caps["osd"]);
+  ks.add_auth(name, auth);
+
+  // replace OSD rotating secrets with expired entries while keeping AUTH/MON valid
+  KeyServerData rot_data;
+  {
+    ceph::bufferlist rot_bl;
+    ASSERT_TRUE(ks.prepare_rotating_update(rot_bl, true));
+    rot_data.decode_rotating(rot_bl);
+  }
+  utime_t now = ceph_clock_now();
+  RotatingSecrets expired_osd;
+  for (uint64_t id = 2; id <= 4; ++id) {
+    ExpiringCryptoKey ek;
+    ek.key = make_key(CEPH_CRYPTO_AES256KRB5);
+    ek.expiration = now - utime_t(3600 * (5 - id), 0);
+    expired_osd.secrets[id] = ek;
+  }
+  rot_data.rotating_secrets[CEPH_ENTITY_TYPE_OSD] = expired_osd;
+  rot_data.rotating_ver++;
+  {
+    KeyServerData::Incremental inc;
+    inc.op = KeyServerData::AUTH_INC_SET_ROTATING;
+    rot_data.encode_rotating(inc.rotating_bl);
+    ks.apply_data_incremental(inc);
+  }
+
+  CephxServiceHandler handler(cct, &ks);
+  ceph::bufferlist challenge_bl;
+  AuthCapsInfo caps;
+  ASSERT_EQ(0, handler.start_session(name, 1, true, &challenge_bl, &caps));
+  CephXServerChallenge challenge;
+  auto cp = challenge_bl.cbegin();
+  decode(challenge, cp);
+
+  CephXAuthenticate req;
+  req.client_challenge = 0x1234;
+  req.other_keys = CEPH_ENTITY_TYPE_MON | CEPH_ENTITY_TYPE_OSD;
+  std::string error;
+  cephx_calc_client_server_challenge(cct, key, challenge.server_challenge,
+				     req.client_challenge, &req.key, error);
+  ASSERT_TRUE(error.empty()) << error;
+
+  ceph::bufferlist in;
+  CephXRequestHeader header{CEPHX_GET_AUTH_SESSION_KEY};
+  encode(header, in);
+  encode(req, in);
+  auto q = in.cbegin();
+  ceph::bufferlist out;
+  CryptoKey session_key;
+  std::string connection_secret;
+  ASSERT_EQ(login_ok, handler.handle_request(q, 0, &out, &caps, &session_key,
+					     &connection_secret));
+
+  // decode reply: header + auth ticket reply + connection_secret bl + extra tickets bl
+  auto rp = out.cbegin();
+  CephXResponseHeader resp_hdr;
+  decode(resp_hdr, rp);
+  ASSERT_EQ(0, resp_hdr.status);
+
+  CephXTicketManager tm(cct);
+  ASSERT_TRUE(tm.verify_service_ticket_reply(key, rp));
+  ceph::bufferlist cbl;
+  decode(cbl, rp);
+  ceph::bufferlist extra;
+  decode(extra, rp);
+  ASSERT_GT(extra.length(), 0u);
+
+  auto ep = extra.cbegin();
+  ASSERT_TRUE(tm.verify_service_ticket_reply(session_key, ep));
+  EXPECT_TRUE(tm.have_key(CEPH_ENTITY_TYPE_MON));
+  EXPECT_FALSE(tm.have_key(CEPH_ENTITY_TYPE_OSD));
 }
