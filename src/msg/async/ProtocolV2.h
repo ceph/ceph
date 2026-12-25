@@ -85,7 +85,7 @@ private:
 
   uint64_t client_cookie;
   uint64_t server_cookie;
-  uint64_t global_seq; // Snapshot of AsyncMessenger::global_seq
+  uint64_t global_seq;
   uint64_t connect_seq;
   uint64_t peer_global_seq;
   uint64_t message_seq;
@@ -159,6 +159,7 @@ private:
   Ct<ProtocolV2> *_fault();
   void discard_out_queue();
   void reset_session();
+  void skip_reconnect_backoff();
   void prepare_send_message(uint64_t features, const MessageRef& m);
   out_queue_entry_t _get_next_outgoing();
   ssize_t write_message(const MessageRef& m, bool more);
