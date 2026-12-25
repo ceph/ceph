@@ -575,6 +575,46 @@ class TestDataScan(CephFSTestCase):
         else:
             return []
 
+    def _dentry_value(self, object_id, key):
+        # Use a new buffer for each call: radosmo() appends to a shared
+        # default one.
+        return self.fs.radosmo(["getomapval", object_id, key, '-'],
+                               stdout=BytesIO())
+
+    def _stray_dirfrag_oid(self, rank=0, index=0):
+        # ~mds<rank>/stray<index>, see MDS_INO_STRAY()
+        return "{0:x}.00000000".format(0x600 + rank * 10 + index)
+
+    def _two_inode_versions(self, path):
+        """
+        Write a file and return its inode number, the name of the
+        dirfrag object holding its dentry, and the encoded dentry before
+        and after an update that raises the inode version.
+
+        The client is unmounted before each journal flush, so that all
+        of its updates are in the dirfrag and none are left in the
+        journal. It stays unmounted on return.
+        """
+        self.mount_a.write_test_pattern(path, 1024 * 1024)
+        dirfrag_oid = "{0:x}.00000000".format(
+            self.mount_a.path_to_ino(os.path.dirname(path)))
+        dentry_key = "{0}_head".format(os.path.basename(path))
+        file_ino = self.mount_a.path_to_ino(path)
+
+        mds_id = self.fs.get_active_names()[0]
+        self.mount_a.umount_wait()
+        self.fs.mds_asok(["flush", "journal"], mds_id=mds_id)
+        older = self._dentry_value(dirfrag_oid, dentry_key)
+
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["touch", path])
+        self.mount_a.umount_wait()
+        self.fs.mds_asok(["flush", "journal"], mds_id=mds_id)
+        newer = self._dentry_value(dirfrag_oid, dentry_key)
+        self.assertNotEqual(older, newer)
+
+        return file_ino, dirfrag_oid, dentry_key, older, newer
+
     def test_fragmented_injection(self):
         """
         That when injecting a dentry into a fragmented directory, we put it in the right fragment.
@@ -768,6 +808,77 @@ class TestDataScan(CephFSTestCase):
         self.assertNotEqual(out_json, None)
         self.assertEqual(out_json["return_code"], 0)
         self.assertEqual(self.fs.wait_until_scrub_complete(tag=out_json["scrub_tag"]), True)
+
+    def test_rebuild_linkage_dup_in_stray(self):
+        """
+        That when an inode has a primary dentry in a regular directory and
+        another in a stray directory, scan_links keeps the regular one even
+        if the stray copy has the higher inode version.
+        """
+        self.mount_a.run_shell(["mkdir", "testdir"])
+        file_ino, dirfrag_oid, file_key, older, newer = \
+            self._two_inode_versions("testdir/file1")
+        self.fs.fail()
+
+        # The regular dentry gets the older inode, a copy in a stray
+        # directory the newer one.
+        stray_oid = self._stray_dirfrag_oid()
+        stray_key = "{0:x}_head".format(file_ino)
+        self.fs.radosm(["stat", stray_oid])
+        self.fs.radosm(["setomapval", stray_oid, stray_key], stdin=BytesIO(newer))
+        self.fs.radosm(["setomapval", dirfrag_oid, file_key], stdin=BytesIO(older))
+
+        self.fs.data_scan(["scan_links"])
+
+        self.assertIn(file_key, self._dirfrag_keys(dirfrag_oid))
+        self.assertNotIn(stray_key, self._dirfrag_keys(stray_oid))
+        # nlink was already right, so the kept dentry was not rewritten
+        self.assertEqual(self._dentry_value(dirfrag_oid, file_key), older)
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+
+        self.assertEqual(self.mount_a.path_to_nlink("testdir/file1"), 1)
+        self.mount_a.validate_test_pattern("testdir/file1", 1024 * 1024)
+
+    def test_rebuild_linkage_dup_strays(self):
+        """
+        That when all the duplicate primary dentries of an inode are in stray
+        directories and nothing links to the inode, scan_links keeps the
+        newer copy and sets its link count to 0, so the MDS purges the inode.
+        """
+        self.mount_a.run_shell(["mkdir", "testdir"])
+        file_ino, dirfrag_oid, file_key, older, newer = \
+            self._two_inode_versions("testdir/file1")
+        self.fs.fail()
+
+        # Move the inode into two stray directories, with no name left
+        # outside them.
+        stray_key = "{0:x}_head".format(file_ino)
+        stray0_oid = self._stray_dirfrag_oid(index=0)
+        stray1_oid = self._stray_dirfrag_oid(index=1)
+        self.fs.radosm(["stat", stray0_oid])
+        self.fs.radosm(["stat", stray1_oid])
+        self.fs.radosm(["setomapval", stray0_oid, stray_key], stdin=BytesIO(older))
+        self.fs.radosm(["setomapval", stray1_oid, stray_key], stdin=BytesIO(newer))
+        self.fs.radosm(["rmomapkey", dirfrag_oid, file_key])
+
+        self.fs.data_scan(["scan_links"])
+
+        # The newer copy, in stray1, is kept and rewritten with the new
+        # link count.
+        self.assertNotIn(stray_key, self._dirfrag_keys(stray0_oid))
+        self.assertIn(stray_key, self._dirfrag_keys(stray1_oid))
+        self.assertNotEqual(self._dentry_value(stray1_oid, stray_key), newer)
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+
+        # With a link count of 0, the MDS purges the inode.
+        self.wait_until_true(
+            lambda: self.fs.data_objects_absent(file_ino, 1024 * 1024),
+            timeout=60)
 
     def test_rebuild_inotable(self):
         """
