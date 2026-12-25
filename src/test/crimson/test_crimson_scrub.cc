@@ -2199,6 +2199,14 @@ struct ReplicatedCopies {
     }
     EXPECT_EQ(to_repair, bad_osds);
   }
+
+  /// scrub, and verify that the object is reported, but is not to be repaired
+  void expect_no_repair(int selected) const {
+    const auto res = scrub();
+    EXPECT_EQ(res.object_errors.size(), 1u);
+    EXPECT_EQ(selected_osd(res), selected);
+    EXPECT_TRUE(res.to_repair.empty());
+  }
 };
 
 TEST(ScrubRepairPlan, NothingToRepair) {
@@ -2222,18 +2230,109 @@ TEST(ScrubRepairPlan, MissingAndDamaged) {
   objs.expect_repair(0, {1, 2});
 }
 
-/// marking the Primary's copy as missing is not safe if its object-info is
-/// not readable
+/// nothing can be recovered if the object-info of the Primary's copy is not
+/// readable: neither that copy, nor those of the replicas (which are pushed
+/// from the Primary)
 TEST(ScrubRepairPlan, PrimaryWithNoObjectInfo) {
   ReplicatedCopies objs{3};
   objs.on(0).attrs_raw.erase(OI_ATTR);
-  const auto res = objs.scrub();
-  EXPECT_EQ(res.object_errors.size(), 1u);
-  EXPECT_TRUE(res.to_repair.empty());
+  objs.expect_no_repair(1);
 
-  // ... but that does not prevent the repair of the other copies
-  objs.on(2).size += 1;
-  objs.expect_repair(1, {2});
+  auto damaged_replica = objs;
+  damaged_replica.on(2).size += 1;
+  damaged_replica.expect_no_repair(1);
+
+  auto missing_replica = objs;
+  missing_replica.copies[2].reset();
+  missing_replica.expect_no_repair(1);
+}
+
+/**
+ * The recovery of a clone requires the snapset of its head. A clone is not
+ * repaired if the metadata of the Primary's copy of the head is not readable.
+ */
+TEST(ScrubRepairPlan, CloneOfUnloadableHead) {
+  const std::string name{"cloned_obj"};
+  const auto clone_hoid = so_builder_t::make_hoid(name, 10);
+  const auto head_hoid = so_builder_t::make_hoid(name);
+  const auto shard = [](int osd) {
+    return pg_shard_t(osd, shard_id_t::NO_SHARD);
+  };
+  const crimson::osd::scrub::chunk_validation_policy_t policy {
+    shard(0),
+    TEST_MAX_OBJECT_SIZE,
+    std::string{TEST_INTERNAL_NAMESPACE},
+    TEST_OMAP_KEY_LIMIT,
+    TEST_OMAP_BYTES_LIMIT,
+    spg_t{},
+    "deep-scrub",
+    true
+  };
+
+  enum class bad_head_t { none, no_info, bad_info, no_snapset, bad_snapset };
+  for (const auto bad_head : {bad_head_t::none, bad_head_t::no_info,
+                              bad_head_t::bad_info, bad_head_t::no_snapset,
+                              bad_head_t::bad_snapset}) {
+    for (const int bad_head_osd : {0, 1}) {
+      // the clone is missing on this one:
+      for (const int no_clone_osd : {0, 2}) {
+        crimson::osd::scrub::scrub_map_set_t maps;
+        for (const int osd : {0, 1, 2}) {
+          auto &objects = maps[shard(osd)].objects;
+          if (osd != no_clone_osd) {
+            objects.insert(make_clone(name, {10, 64}));
+          }
+          auto head = so_builder_t::make_head(name);
+          head.set_attr_encoded(
+            SS_ATTR, std::make_optional(make_snapset({{10, 64}})));
+          if (osd == bad_head_osd) {
+            switch (bad_head) {
+            case bad_head_t::none:
+              break;
+            case bad_head_t::no_info:
+              head.attrs_raw.erase(OI_ATTR);
+              break;
+            case bad_head_t::bad_info:
+              head.set_attr_len(OI_ATTR, 10);
+              break;
+            case bad_head_t::no_snapset:
+              head.attrs_raw.erase(SS_ATTR);
+              break;
+            case bad_head_t::bad_snapset:
+              head.set_attr_len(SS_ATTR, 10);
+              break;
+            }
+          }
+          objects[head_hoid] = head.get();
+        }
+
+        DoutPrefix dpp(nullptr, ceph_subsys_test, "test_crimson_scrub");
+        const auto res =
+          crimson::osd::scrub::validate_chunk(dpp, policy, maps);
+
+        std::map<hobject_t, std::set<pg_shard_t>> expected;
+        if (bad_head == bad_head_t::none || bad_head_osd != 0) {
+          expected[clone_hoid] = {shard(no_clone_osd)};
+          if (bad_head != bad_head_t::none) {
+            expected[head_hoid] = {shard(bad_head_osd)};
+          }
+        }
+        std::map<hobject_t, std::set<pg_shard_t>> to_repair;
+        for (const auto &repair : res.to_repair) {
+          to_repair[repair.oid] = repair.bad_shards;
+        }
+        EXPECT_EQ(to_repair, expected) << fmt::format(
+          "bad head: {} on osd.{}, no clone on osd.{}",
+          static_cast<int>(bad_head), bad_head_osd, no_clone_osd);
+        // the missing clone is reported, repaired or not
+        EXPECT_TRUE(std::ranges::any_of(
+          res.object_errors, [](const auto &obj_error) {
+            return obj_error.object.snap == 10 &&
+              obj_error.union_shards.has_shard_missing();
+          }));
+      }
+    }
+  }
 }
 
 /// the ways in which one copy may differ from all others
@@ -2432,8 +2531,8 @@ TEST(ScrubVote, LeastDamagedIsOnlyReported) {
 }
 
 /// a missing or a corrupted snapset is reported once, whichever OSD is the one
-/// with the bad copy. It is repaired, unless it is the Primary's: marking that
-/// copy as missing is not safe, as its metadata cannot be loaded.
+/// with the bad copy. It is repaired, unless it is the Primary's: no copy of
+/// the object can be recovered if the Primary cannot load its metadata.
 TEST(ScrubVote, BadSnapset) {
   for (const bool is_missing : {true, false}) {
     for (const int bad : {0, 1, 2}) {
@@ -2452,9 +2551,9 @@ TEST(ScrubVote, BadSnapset) {
         EXPECT_EQ(objs.selected_osd(res), 1);
         EXPECT_TRUE(res.to_repair.empty());
 
-        // ... but that does not prevent the repair of the other copies
+        // ... not even if another copy is damaged, too
         objs.on(2).size += 1;
-        objs.expect_repair(1, {2});
+        objs.expect_no_repair(1);
       } else {
         objs.expect_repair(0, {bad});
       }

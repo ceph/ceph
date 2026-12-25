@@ -642,17 +642,28 @@ struct object_evaluation_t {
 
   // set if the object is damaged, and there is a copy to repair it from
   std::optional<object_repair_t> repair;
+
+  // The metadata of the Primary's copy cannot be loaded, which prevents the
+  // recovery of the object. If this is a head object - that is also true for
+  // all its clones. See is_primary_unloadable().
+  bool primary_unloadable{false};
 };
 
 /**
- * is_unsafe_to_repair
+ * is_primary_unloadable
  *
- * Repairing a local (Primary's) object that is present, but has a missing or
- * a corrupted object-info or snapset, can currently abort (or never complete)
- * in the recovery code, when it loads the object's metadata. Such a copy is
- * not marked as missing.
+ * Does the Primary have a copy of the object, but with a missing or a
+ * corrupted object-info or snapset?
+ * The recovery code depends on the metadata of the Primary's copy:
+ * - all replicas are pushed from the Primary, even if another shard holds the
+ *   authoritative copy. The push of a copy that cannot be loaded never
+ *   completes, and the PG is left in 'recovering';
+ * - recovering the Primary's own copy might abort when loading the existing
+ *   metadata;
+ * - a clone is recovered based on the snapset of its head. If the head is
+ *   considered to be non-existent, an empty clone is created.
  */
-bool is_unsafe_to_repair(const shard_evaluation_t &eval)
+bool is_primary_unloadable(const shard_evaluation_t &eval)
 {
   return eval.is_primary() &&
     (eval.shard_info.has_info_missing() ||
@@ -670,6 +681,9 @@ bool is_unsafe_to_repair(const shard_evaluation_t &eval)
  * preferred when selecting the authoritative one, there is no point in looking
  * for another source in that case.
  *
+ * No copy is repaired - not even those held by the replicas - if the
+ * Primary's copy cannot be loaded (see is_primary_unloadable()).
+ *
  * @param auth the copy all others were compared to
  * @param differing the shards found to differ from 'auth'
  */
@@ -679,14 +693,14 @@ std::optional<object_repair_t> plan_repair(
   const shard_evaluation_t &auth,
   const std::set<pg_shard_t> &differing)
 {
-  if (auth.has_errors()) {
+  if (auth.has_errors() ||
+      std::ranges::any_of(shards, is_primary_unloadable)) {
     return std::nullopt;
   }
   object_repair_t ret{hoid, auth.source, auth.object_info->version, {}};
   for (const auto &eval : shards) {
     if (&eval != &auth &&
-        (eval.has_errors() || differing.contains(eval.source)) &&
-        !is_unsafe_to_repair(eval)) {
+        (eval.has_errors() || differing.contains(eval.source))) {
       ret.bad_shards.insert(eval.source);
     }
   }
@@ -720,6 +734,8 @@ object_evaluation_t evaluate_object(
     shards, [](const auto &eval) { return eval.is_primary(); });
 
   object_evaluation_t ret;
+  ret.primary_unloadable =
+    std::ranges::any_of(shards, is_primary_unloadable);
   inconsistent_obj_wrapper iow{hoid};
 
   const auto *selected = auth_selector_t{policy, hoid}.select(shards);
@@ -1386,6 +1402,17 @@ chunk_result_t validate_chunk(
 
     evals.emplace(oid, std::move(eval));
   }
+
+  // A clone cannot be recovered if the Primary cannot load the head. (only
+  // known now, as the clones are listed before their head. Both are always
+  // in the same chunk)
+  std::erase_if(ret.to_repair, [&evals](const auto &repair) {
+    if (!repair.oid.is_snap()) {
+      return false;
+    }
+    const auto head = evals.find(repair.oid.get_head());
+    return head != evals.end() && head->second.primary_unloadable;
+  });
 
   // Snapshot validation: for every head object and every shard, call
   // evaluate_snapset() with that shard's own SnapSet against the clone objects

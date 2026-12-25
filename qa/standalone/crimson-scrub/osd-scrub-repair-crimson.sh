@@ -3966,6 +3966,106 @@ function TEST_no_repair_from_sole_copy() {
     done
 }
 
+# Print the full (JSON) name of the clone of an object, as listed by a specific
+# (stopped) OSD. Fails if there is no such clone.
+function get_clone_json() {
+    local dir=$1
+    local osd=$2
+    local objname=$3
+    _objectstore_tool_nodown $dir $osd --op list $objname | grep '"snapid":1,'
+}
+
+#
+# The object-info or the snapset of the Primary's copy of an object is damaged.
+# The Primary cannot load that copy. As a result, it cannot push the object to
+# the replicas, and cannot recover the clones of the object. For such objects:
+# - no copy, and no clone, should be 'repaired', and
+# - the errors should be reported, and the PG flagged as 'failed_repair'. It
+#   should not be stuck in 'recovering'.
+# Other objects in the same PG should be repaired.
+#
+function TEST_no_repair_if_primary_unloadable() {
+    local dir=$1
+    local poolname=unloadable_pool
+    local osd
+    local objname
+
+    run_mon $dir a --osd_pool_default_size=3 || return 1
+    apply_crimson_config || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    for osd in 0 1 2 ; do
+        run_crimson_osd $dir $osd --osd_objectstore=seastore || return 1
+    done
+    create_pool $poolname 1 1 || return 1
+    wait_for_clean || return 1
+
+    # The 'CL-' objects have a clone. The damaged part of the head is that
+    # appearing in the name of the object.
+    echo before-snap > $dir/BEFORE
+    echo after-the-snap > $dir/AFTER
+    for objname in CL-oi CL-snapset ; do
+        rados --pool $poolname put $objname $dir/BEFORE || return 1
+    done
+    rados --pool $poolname mksnap snap1 || return 1
+    for objname in CL-oi CL-snapset OBJ-oi OBJ-snapset OBJ-good ; do
+        rados --pool $poolname put $objname $dir/AFTER || return 1
+        rados --pool $poolname setxattr $objname key1 val1 || return 1
+    done
+    local pg=$(get_pg $poolname OBJ-oi)
+    local primary=$(get_primary $poolname OBJ-oi)
+    local replica=$(get_not_primary $poolname OBJ-oi)
+    pg_deep_scrub $pg || return 1
+    test "$(count_inconsistent $pg)" = "0" || return 1
+
+    # A replica: three damaged copies, and a missing clone
+    echo -n bad-val > $dir/bad-val
+    local clone
+    stop_osd_for_tool $dir $replica || return 1
+    for objname in OBJ-oi OBJ-snapset OBJ-good ; do
+        _objectstore_tool_nodown $dir $replica $objname set-attr _key1 $dir/bad-val || return 1
+    done
+    clone=$(get_clone_json $dir $replica CL-snapset) || return 1
+    _objectstore_tool_nodown $dir $replica "$clone" remove || return 1
+    restart_osd_after_tool $dir $replica || return 1
+
+    # The Primary: four heads that cannot be loaded, and a missing clone
+    stop_osd_for_tool $dir $primary || return 1
+    clone=$(get_clone_json $dir $primary CL-oi) || return 1
+    _objectstore_tool_nodown $dir $primary "$clone" remove || return 1
+    for objname in CL-oi OBJ-oi ; do
+        _objectstore_tool_nodown $dir $primary --head $objname rm-attr _ || return 1
+    done
+    for objname in CL-snapset OBJ-snapset ; do
+        _objectstore_tool_nodown $dir $primary --head $objname set-attr snapset $dir/bad-val || return 1
+    done
+    restart_osd_after_tool $dir $primary || return 1
+    local up_from=$(get_osd_up_from $primary)
+
+    repair $pg || return 1
+    # OBJ-good is repaired, which is followed by a confirming scrub
+    wait_for_output "^active[+]clean[+]inconsistent[+]failed_repair$" query_pg $pg .state || return 1
+    wait_for_objects_repaired $pg 1 || return 1
+    # (each of the CL- objects is listed twice: the head and the clone)
+    test "$(list_inconsistent_names $pg)" = \
+        "CL-oi CL-oi CL-snapset CL-snapset OBJ-oi OBJ-snapset" || return 1
+    test "$(get_shard_errors $pg OBJ-oi $primary)" = "info_missing" || return 1
+    test "$(get_shard_errors $pg OBJ-snapset $primary)" = "snapset_corrupted" || return 1
+    # the Primary was not restarted
+    test "$(get_osd_up_from $primary)" = "$up_from" || return 1
+
+    # Verify directly that nothing was modified, except for OBJ-good
+    stop_osd_for_tool $dir $replica || return 1
+    for objname in OBJ-oi OBJ-snapset ; do
+        test "$(_objectstore_tool_nodown $dir $replica $objname get-attr _key1)" = "bad-val" || return 1
+    done
+    test "$(_objectstore_tool_nodown $dir $replica OBJ-good get-attr _key1)" = "val1" || return 1
+    ! get_clone_json $dir $replica CL-snapset || return 1
+    get_clone_json $dir $replica CL-oi || return 1
+    stop_osd_for_tool $dir $primary || return 1
+    ! get_clone_json $dir $primary CL-oi || return 1
+    get_clone_json $dir $primary CL-snapset || return 1
+}
+
 #
 # Test periodic scrub with deep-scrub errors
 # Adapted from osd-scrub-repair.sh for Crimson
