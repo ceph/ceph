@@ -17,6 +17,7 @@
 #include <gtest/gtest-spi.h>
 #include <cstring>
 #include "test/osd/ECPeeringTestFixture.h"
+#include "osd/ECInject.h"
 #include "osd/osd_perf_counters.h"
 #include "osd/PrimaryLogPG.h"
 #include "messages/MOSDECSubOpRead.h"
@@ -4857,6 +4858,62 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
   ECConfigs,
   TestECFailoverWithPeering,
+  ::testing::ValuesIn(kECPeeringConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
+/* The pool has FLAG_OMAP, as every pool with EC optimizations has on a
+ * cluster, so recovery of a primary-capable shard also reads omap.
+ */
+class TestECOmapPoolRecovery : public TestECFailoverWithPeering {
+public:
+  TestECOmapPoolRecovery() {
+    pool_flags |= pg_pool_t::FLAG_OMAP;
+  }
+
+protected:
+  /* Leave the first parity shard of a new object one write behind, so that
+   * recovery reads data and omap from shard 0, and return the object's
+   * contents.
+   */
+  std::string make_parity_shard_stale(const std::string& obj_name) {
+    const std::string pattern_a(k * stripe_unit, 'A');
+    EXPECT_EQ(0, create_and_write(obj_name, pattern_a));
+    mark_osd_down(k);
+    const std::string pattern_b(k * stripe_unit, 'B');
+    EXPECT_EQ(0, write(obj_name, 0, pattern_b, pattern_b.length()));
+    mark_osd_up(k);
+    return pattern_b;
+  }
+};
+
+/* A read error inject on the shard that is the omap source of a recovery
+ * read. The inject dropped that shard's data and attributes but kept its
+ * omap header, entries and omap-complete flag, and the primary then aborted
+ * on ceph_assert(!op.errors.contains(hoid)) in handle_sub_read_reply.
+ */
+TEST_P(TestECOmapPoolRecovery, ReadInjectOnOmapSourceShard) {
+  if (m < 2) {
+    GTEST_SKIP() << "Recovery around the error needs a second parity shard";
+  }
+  ASSERT_TRUE(all_shards_active());
+  const std::string obj_name = "omap_source_inject";
+  const std::string expected = make_parity_shard_stale(obj_name);
+
+  const ghobject_t source(
+    make_test_object(obj_name), ghobject_t::NO_GEN, shard_id_t(0));
+  set_config("bluestore_debug_inject_read_err", "true");
+  ECInject::read_error(source, 0, 0, 1);
+  run_recovery(obj_name, false, expected);
+  EXPECT_EQ("no outstanding error injects", ECInject::clear_read_error(source, 0))
+    << "the inject on shard 0 did not fire";
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECOmapPoolRecovery,
   ::testing::ValuesIn(kECPeeringConfigs),
   [](const ::testing::TestParamInfo<BackendConfig>& info) {
     return info.param.label;

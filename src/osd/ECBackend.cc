@@ -531,6 +531,17 @@ void ECBackend::handle_sub_write(
   }
 }
 
+// A reply that has an error for an object carries nothing else for it.
+static void set_read_error(ECSubReadReply &reply, const hobject_t &hoid, int r)
+{
+  reply.buffers_read.erase(hoid);
+  reply.attrs_read.erase(hoid);
+  reply.omap_headers_read.erase(hoid);
+  reply.omap_entries_read.erase(hoid);
+  reply.omaps_complete.erase(hoid);
+  reply.errors[hoid] = r;
+}
+
 void ECBackend::handle_sub_read(
   pg_shard_t from,
   const ECSubRead &op,
@@ -788,16 +799,13 @@ void ECBackend::handle_sub_read_reply(
   }
   ReadOp &rop = iter->second;
   if (cct->_conf->bluestore_debug_inject_read_err) {
-    for (auto i = op.buffers_read.begin();
-         i != op.buffers_read.end();
-         ++i) {
+    for (auto i = op.buffers_read.begin(); i != op.buffers_read.end();) {
+      const hobject_t hoid = (i++)->first;
       if (ECInject::test_read_error0(
-        ghobject_t(i->first, ghobject_t::NO_GEN, op.from.shard))) {
+        ghobject_t(hoid, ghobject_t::NO_GEN, op.from.shard))) {
         dout(0) << __func__ << " Error inject - EIO error for shard "
                 << op.from.shard << dendl;
-        op.buffers_read.erase(i->first);
-        op.attrs_read.erase(i->first);
-        op.errors[i->first] = -EIO;
+        set_read_error(op, hoid, -EIO);
         rop.debug_log.emplace_back(ECUtil::INJECT_EIO, op.from);
       }
     }
