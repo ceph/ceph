@@ -1651,6 +1651,18 @@ bool PeeringState::needs_pool_migration() const
   return migrating;
 }
 
+bool PeeringState::backfill_blocked_by_flags() const
+{
+  if (get_osdmap()->test_flag(CEPH_OSDMAP_NOBACKFILL)) {
+    return true;
+  }
+  if (get_osdmap()->test_flag(CEPH_OSDMAP_NOREBALANCE) &&
+      !is_degraded()) {
+    return true;
+  }
+  return false;
+}
+
 /**
 * Returns whether a particular object can be safely read
 */
@@ -6611,19 +6623,42 @@ PeeringState::WaitLocalBackfillReserved::WaitLocalBackfillReserved(my_context ct
 {
   context< PeeringMachine >().log_enter(state_name);
   DECLARE_LOCALS;
-
   ps->state_set(PG_STATE_BACKFILL_WAIT);
-  pl->request_local_background_io_reservation(
-    ps->get_backfill_priority(),
-    std::make_unique<PGPeeringEvent>(
-      ps->get_osdmap_epoch(),
-      ps->get_osdmap_epoch(),
-      LocalBackfillReserved()),
-    std::make_unique<PGPeeringEvent>(
-      ps->get_osdmap_epoch(),
-      ps->get_osdmap_epoch(),
-      DeferBackfill(0.0)));
+  if (ps->backfill_blocked_by_flags()) {
+    psdout(10) << "backfill blocked by flags, "
+      << "not requesting local reservation" << dendl;
+  } else {
+    request_reservation();
+  }
   pl->publish_stats_to_osd();
+}
+
+void PeeringState::WaitLocalBackfillReserved::request_reservation()
+{
+  DECLARE_LOCALS;
+  ceph_assert(!reservation_requested);
+  reservation_requested = true;
+  pl->request_local_background_io_reservation(
+      ps->get_backfill_priority(),
+      std::make_unique<PGPeeringEvent>(
+        ps->get_osdmap_epoch(),
+        ps->get_osdmap_epoch(),
+        LocalBackfillReserved()),
+      std::make_unique<PGPeeringEvent>(
+        ps->get_osdmap_epoch(),
+        ps->get_osdmap_epoch(),
+        DeferBackfill(0.0)));
+}
+
+boost::statechart::result PeeringState::WaitLocalBackfillReserved::react(const ActMap&)
+{
+  DECLARE_LOCALS;
+  if (!reservation_requested && !ps->backfill_blocked_by_flags()) {
+    psdout(10) << "backfill no longer blocked by flags, "
+      << "requesting local reservation" << dendl;
+    request_reservation();
+  }
+  return forward_event();
 }
 
 void PeeringState::WaitLocalBackfillReserved::exit()

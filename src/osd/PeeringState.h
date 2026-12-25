@@ -1123,15 +1123,19 @@ public:
   };
 
   struct WaitLocalBackfillReserved : boost::statechart::state< WaitLocalBackfillReserved, Active >, NamedState {
+    bool reservation_requested = false;
     typedef boost::mpl::list<
       boost::statechart::transition< LocalBackfillReserved, WaitRemoteBackfillReserved >,
-      boost::statechart::custom_reaction< RemoteBackfillReserved >
+      boost::statechart::custom_reaction< RemoteBackfillReserved >,
+      boost::statechart::custom_reaction< ActMap >
       > reactions;
     explicit WaitLocalBackfillReserved(my_context ctx);
+    void request_reservation();
     boost::statechart::result react(const RemoteBackfillReserved& evt) {
       /* no-op */
       return discard_event();
     }
+    boost::statechart::result react(const ActMap&);
     void exit();
   };
 
@@ -2799,6 +2803,7 @@ public:
   bool needs_recovery() const;
   bool needs_backfill() const;
   bool needs_pool_migration() const;
+  bool backfill_blocked_by_flags() const;
 
   bool can_serve_read(const hobject_t &hoid);
 
