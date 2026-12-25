@@ -619,15 +619,8 @@ bool cephx_verify_authorizer(CephContext *cct, const KeyStore& keys,
     // generate a connection secret
     connection_secret->resize(connection_secret_required_len);
     if (connection_secret_required_len) {
-#ifdef WITH_CRIMSON
-      std::random_device rd;
-      std::generate_n(connection_secret->data(),
-		      connection_secret_required_len,
-		      std::default_random_engine{rd()});
-#else
       cct->random()->get_bytes(connection_secret->data(),
 			       connection_secret_required_len);
-#endif
     }
     reply.connection_secret = *connection_secret;
   }
