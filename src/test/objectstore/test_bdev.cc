@@ -56,8 +56,7 @@ TEST(KernelDevice, Ticket45337) {
   const bool buffered = true;
 
   std::unique_ptr<BlockDevice> b(
-    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL,
-      [](void* handle, void* aio) {}, NULL));
+    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL));
   bufferlist bl;
   // writing a bit less than 4GB
   for (auto i = 0; i < 4000; i++) {
@@ -104,8 +103,7 @@ TEST(KernelDevice, PosixAioSingleBufferCompletion) {
   const bool buffered = false;
 
   std::unique_ptr<BlockDevice> b(
-    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL,
-      [](void* handle, void* aio) {}, NULL));
+    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL));
   ASSERT_EQ(b->open(bdev.path), 0);
 
   string s(4096, 'x');
@@ -143,8 +141,7 @@ TEST(KernelDevice, PosixAioMultiIovecCompletion) {
   const bool buffered = false;
 
   std::unique_ptr<BlockDevice> b(
-    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL,
-      [](void* handle, void* aio) {}, NULL));
+    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL));
   ASSERT_EQ(b->open(bdev.path), 0);
 
   const int nseg = 8;
@@ -195,8 +192,7 @@ TEST(KernelDevice, PosixAioConcurrentCompletion) {
   const bool buffered = false;
 
   std::unique_ptr<BlockDevice> b(
-    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL,
-      [](void* handle, void* aio) {}, NULL));
+    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL));
   ASSERT_EQ(b->open(bdev.path), 0);
 
   const int ndepth = 6;
@@ -251,8 +247,7 @@ TEST(KernelDevice, SortIo) {
   auto& conf = g_ceph_context->_conf;
 
   std::unique_ptr<BlockDevice> b(
-    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL,
-      [](void* handle, void* aio) {}, NULL));
+    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL));
   ASSERT_EQ(0, b->open(bdev.path));
   // KernelDevice requires an explicit close to stop its AIO thread.
   auto cleanup = make_scope_guard([&] {
