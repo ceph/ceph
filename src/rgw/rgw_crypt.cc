@@ -231,6 +231,16 @@ get_tenant_or_id(req_state *s)
     return s->user->get_id().id;
 }
 
+struct context_depth_check
+    : rapidjson::BaseReaderHandler<rapidjson::UTF8<>, context_depth_check> {
+    static constexpr int max_depth = 32;
+    int depth = 0;
+    bool StartObject() { return ++depth <= max_depth; }
+    bool EndObject(rapidjson::SizeType) { --depth; return true; }
+    bool StartArray() { return ++depth <= max_depth; }
+    bool EndArray(rapidjson::SizeType) { --depth; return true; }
+};
+
 int
 make_canonical_context(req_state *s,
     std::string_view &context,
@@ -256,6 +266,14 @@ mec_option::empty };
     } catch (const std::exception& e) {
 	oss << "bad context: " << e.what();
 	s->err.message = oss.str();
+        return -ERR_INVALID_REQUEST;
+    }
+    // check depth before the recursive parse and canonical form; keep the flags in sync
+    context_depth_check depth_check;
+    rapidjson::StringStream dsw(iline.c_str());
+    rapidjson::Reader{}.Parse<rapidjson::kParseFullPrecisionFlag>(dsw, depth_check);
+    if (depth_check.depth > context_depth_check::max_depth) {
+	s->err.message = "bad context: nested too deeply";
         return -ERR_INVALID_REQUEST;
     }
     rapidjson::StringStream isw(iline.c_str());
