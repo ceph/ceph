@@ -6,6 +6,7 @@ import time
 import logging
 import errno
 import contextlib
+import functools
 import dateutil.parser
 from datetime import datetime, timedelta, timezone
 import threading
@@ -5126,6 +5127,7 @@ def test_versioned_lifecycle_deletes():
         assert len(unlinked) == 0
 
 def run_per_zonegroup(func):
+    @functools.wraps(func) # nose finds tests by name
     def wrapper(*args, **kwargs):
         for zonegroup in realm.current_period.zonegroups:
             func(zonegroup, *args, **kwargs)
@@ -5133,6 +5135,7 @@ def run_per_zonegroup(func):
     return wrapper
 
 def allow_bucket_replication(function):
+    @functools.wraps(function)
     def wrapper(*args, **kwargs):
         zonegroup = realm.master_zonegroup()
         if len(zonegroup.zones) < 2:
