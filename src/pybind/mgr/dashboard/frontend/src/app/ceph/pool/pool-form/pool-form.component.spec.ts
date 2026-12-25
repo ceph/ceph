@@ -27,6 +27,7 @@ import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
 import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
 import { SharedModule } from '~/app/shared/shared.module';
 import { configureTestBed, FixtureHelper, FormHelper, Mocks } from '~/testing/unit-test-helper';
+import { ErasureCodeProfileFormModalComponent } from '../erasure-code-profile-form/erasure-code-profile-form-modal.component';
 import { Pool, PoolType } from '../pool';
 import { PoolModule } from '../pool.module';
 import { PoolFormComponent } from './pool-form.component';
@@ -1185,6 +1186,30 @@ describe('PoolFormComponent', () => {
     beforeEach(() => {
       formHelper.setValue('poolType', 'erasure');
       fixture.detectChanges();
+    });
+
+    it('opens the edit modal with the selected profile', () => {
+      const modalCdsService = TestBed.inject(ModalCdsService);
+      const profile = {
+        name: 'ecp1',
+        plugin: 'jerasure',
+        k: 2,
+        m: 1
+      } as ErasureCodeProfile;
+      component.selectedEcp = profile;
+      const show = spyOn(modalCdsService, 'show').and.returnValue({
+        submitAction: of()
+      } as any);
+      component.editErasureCodeProfile();
+      expect(show).toHaveBeenCalledWith(ErasureCodeProfileFormModalComponent, { profile });
+    });
+
+    it('skips the edit modal when no profile is selected', () => {
+      const modalCdsService = TestBed.inject(ModalCdsService);
+      const show = spyOn(modalCdsService, 'show');
+      component.selectedEcp = undefined;
+      component.editErasureCodeProfile();
+      expect(show).not.toHaveBeenCalled();
     });
 
     it('should not show info per default', () => {

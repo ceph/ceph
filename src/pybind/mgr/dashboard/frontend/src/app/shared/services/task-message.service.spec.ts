@@ -120,6 +120,12 @@ describe('TaskManagerMessageService', () => {
         testErrorCode(17, `Name is already used by ${defaultMsg}.`);
       });
 
+      it('tests ecp/edit messages', () => {
+        finishedTask.name = 'ecp/edit';
+        testUpdate(defaultMsg);
+        testErrorCode(17, `Name is already used by ${defaultMsg}.`);
+      });
+
       it('tests ecp/delete messages', () => {
         finishedTask.name = 'ecp/delete';
         testDelete(defaultMsg);

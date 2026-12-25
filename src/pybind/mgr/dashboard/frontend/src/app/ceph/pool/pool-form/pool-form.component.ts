@@ -845,6 +845,17 @@ export class PoolFormComponent extends CdForm implements OnInit {
     return !!this.info?.ec_optimizations_default || !!this.form.getValue('ecOptimizations');
   }
 
+  editErasureCodeProfile() {
+    if (!this.selectedEcp) {
+      return;
+    }
+    this.addModal(
+      ErasureCodeProfileFormModalComponent,
+      (profile: ErasureCodeProfile) => this.reloadECPs(profile),
+      { profile: this.selectedEcp }
+    );
+  }
+
   addErasureCodeProfile() {
     this.hideOpenTooltips();
     const modalRef = this.modalService.show(ErasureCodeProfileFormModalComponent);
@@ -852,9 +863,13 @@ export class PoolFormComponent extends CdForm implements OnInit {
     modalRef.submitAction.subscribe((profile: ErasureCodeProfile) => this.reloadECPs(profile));
   }
 
-  private addModal(modalComponent: Type<any>, reload: (item: any) => void) {
+  private addModal(
+    modalComponent: Type<any>,
+    reload: (item: any) => void,
+    inputs: Record<string, unknown> = {}
+  ) {
     this.hideOpenTooltips();
-    const modalRef = this.modalService.show(modalComponent);
+    const modalRef = this.modalService.show(modalComponent, inputs);
     modalRef.submitAction.subscribe((item: any) => {
       reload(item);
     });

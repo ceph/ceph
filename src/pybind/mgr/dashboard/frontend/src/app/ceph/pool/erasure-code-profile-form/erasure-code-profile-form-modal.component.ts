@@ -2,7 +2,9 @@ import {
   ChangeDetectorRef,
   Component,
   EventEmitter,
+  Inject,
   OnInit,
+  Optional,
   Output,
   ViewChild
 } from '@angular/core';
@@ -61,6 +63,12 @@ export class ErasureCodeProfileFormModalComponent
   names: string[];
   action: string;
   resource: string;
+  /**
+   * Set when the modal is opened for an existing profile. k and m are
+   * immutable after creation, so they are shown from the profile and locked.
+   */
+  editing = false;
+  readonly kmImmutableHint = $localize`Cannot be changed after the profile is created.`;
   dCalc: boolean;
   lrcGroups: number;
   lrcMultiK: number;
@@ -74,13 +82,17 @@ export class ErasureCodeProfileFormModalComponent
     private taskWrapper: TaskWrapperService,
     private ecpService: ErasureCodeProfileService,
     public actionLabels: ActionLabelsI18n,
-    private cdr: ChangeDetectorRef
+    private cdr: ChangeDetectorRef,
+    @Optional() @Inject('profile') public profile: ErasureCodeProfile = null
   ) {
     super();
-    this.action = this.actionLabels.CREATE;
+    this.editing = !!this.profile;
+    this.action = this.editing ? this.actionLabels.EDIT : this.actionLabels.CREATE;
     this.resource = $localize`EC Profile`;
     this.createForm();
-    this.setIsaDefaults();
+    if (!this.editing) {
+      this.setIsaDefaults();
+    }
   }
 
   createForm() {
@@ -92,7 +104,8 @@ export class ErasureCodeProfileFormModalComponent
           Validators.pattern('[A-Za-z0-9_-]+'),
           CdValidators.custom(
             'uniqueName',
-            (value: string) => this.names && this.names.indexOf(value) !== -1
+            (value: string) =>
+              !!this.names && this.names.indexOf(value) !== -1 && value !== this.profile?.name
           )
         ]
       ],
@@ -402,6 +415,11 @@ export class ErasureCodeProfileFormModalComponent
   private setDefaults(defaults: object) {
     Object.keys(defaults).forEach((controlName) => {
       const control = this.form.get(controlName);
+      // Existing profiles keep their k/m. Plugin defaults must not replace them,
+      // including values that happen to match another plugin's defaults (k=4, m=2).
+      if (this.editing && (controlName === 'k' || controlName === 'm')) {
+        return;
+      }
       const value = control.value;
       /**
        * As k, m, c and l are now set touched and dirty on the beginning, plugin change will
@@ -440,15 +458,66 @@ export class ErasureCodeProfileFormModalComponent
             : plugins;
           this.names = names;
           this.preValidateNumericInputFields();
-          this.cdr.detectChanges();
 
-          if (this.plugins.includes(this.PLUGIN.ISA)) {
+          if (this.profile) {
+            this.applyExistingProfile(this.profile);
+          } else if (this.plugins.includes(this.PLUGIN.ISA)) {
             this.setIsaDefaults();
           } else if (this.plugins.includes(this.PLUGIN.JERASURE)) {
             this.setJerasureDefaults();
           }
+          this.cdr.detectChanges();
         }
       );
+  }
+
+  /**
+   * Fill the form from an existing profile and lock the fields Ceph will not
+   * change. Called after crush info is loaded so failure-domain options exist.
+   */
+  private applyExistingProfile(profile: ErasureCodeProfile) {
+    this.editing = true;
+    this.action = this.actionLabels.EDIT;
+    this.plugin = profile.plugin || this.plugin;
+
+    const values: Record<string, string | number> = {};
+    const assignText = (controlName: string, value: string | number | undefined | null) => {
+      if (value === undefined || value === null || value === '') {
+        return;
+      }
+      values[controlName] = value;
+    };
+    const assignNumber = (controlName: string, value: string | number | undefined | null) => {
+      if (value === undefined || value === null || value === '') {
+        return;
+      }
+      const parsed = Number(value);
+      if (!Number.isNaN(parsed)) {
+        values[controlName] = parsed;
+      }
+    };
+
+    assignText('name', profile.name);
+    assignText('plugin', profile.plugin);
+    assignNumber('k', profile.k);
+    assignNumber('m', profile.m);
+    assignNumber('l', profile.l);
+    assignNumber('c', profile.c);
+    assignNumber('d', profile.d);
+    assignText('scalar_mds', profile.scalar_mds);
+    assignText('crushFailureDomain', profile['crush-failure-domain']);
+    assignText('crushLocality', profile['crush-locality']);
+    assignText('crushDeviceClass', profile['crush-device-class']);
+    assignNumber('crushNumFailureDomains', profile['crush-num-failure-domains']);
+    assignNumber('crushOsdsPerFailureDomain', profile['crush-osds-per-failure-domain']);
+
+    // Avoid plugin valueChanges, which would reapply ISA/Jerasure defaults.
+    this.form.patchValue(values, { emitEvent: false });
+    ['name', 'plugin', 'k', 'm'].forEach((controlName) => {
+      this.form.get(controlName).disable({ emitEvent: false });
+    });
+    this.refreshCrushDevices();
+    this.onCrushFailureDomainChane();
   }
 
   /**
@@ -472,7 +541,7 @@ export class ErasureCodeProfileFormModalComponent
     const profile = this.createJson();
     this.taskWrapper
       .wrapTaskAroundCall({
-        task: new FinishedTask('ecp/create', { name: profile.name }),
+        task: new FinishedTask(this.editing ? 'ecp/edit' : 'ecp/create', { name: profile.name }),
         call: this.ecpService.create(profile)
       })
       .subscribe({
@@ -495,6 +564,11 @@ export class ErasureCodeProfileFormModalComponent
       scalar_mds: [this.PLUGIN.CLAY]
     };
     const ecp = new ErasureCodeProfile();
+    // Keep keys the form does not edit (technique, packet size, ...) so a
+    // profile set does not drop them and fall back to plugin defaults.
+    if (this.editing && this.profile) {
+      Object.assign(ecp, this.profile);
+    }
     const plugin = this.form.getValue('plugin');
     Object.keys(this.form.controls)
       .filter((name) => {
