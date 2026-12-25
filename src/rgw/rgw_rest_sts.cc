@@ -1078,6 +1078,12 @@ int RGWSTSAssumeRole::get_params()
 
 int RGWSTSAssumeRole::verify_permission(optional_yield y)
 {
+  // Set the STS service up before any refusal: the admin override in
+  // rgw_process_authenticated() runs execute() after a refused
+  // verify_permission() when the identity is an admin.
+  STS::STSService _sts(s->cct, driver, s->user->get_id(), s->auth.identity.get());
+  sts = std::move(_sts);
+
   //blocking role chaining as it is not officially supported in RGW
   //this logic applies only to AssumeRole* calls.
   //this needs to be revisited in case any other STS op uses this method
@@ -1087,18 +1093,19 @@ int RGWSTSAssumeRole::verify_permission(optional_yield y)
     s->err.message = "Role chaining is not supported";
     return -EPERM;
   }
-  // A capped Keystone identity (e.g. a project reader) must not assume a
-  // role. AssumeRole does not scope access, it replaces the identity with a
-  // role identity (TYPE_ROLE) that has its own permissions and no perm_mask,
-  // so it would remove the cap entirely. Refuse up front; the role's trust
-  // policy, evaluated below, can never re-grant what the cap forbids.
-  if (s->auth.identity && is_capped_keystone_identity(s->perm_mask, *s->auth.identity)) {
-    ldpp_dout(this, 4) << "read-only Keystone identity may not assume a role"
-                       << dendl;
+  // A capped identity (a Keystone project reader, or a subuser below full
+  // control, or a session token of one) must not assume a role. AssumeRole
+  // does not scope access, it replaces the identity with a role identity
+  // (TYPE_ROLE) that has its own permissions and no perm_mask, so it would
+  // remove the cap entirely; and a session of a role without an account
+  // counts as the user who assumed it for that user's ownership grants.
+  // Refuse up front; the role's trust policy, evaluated below, can never
+  // re-grant what the cap forbids. A trust policy that names a user also
+  // matches its subusers.
+  if (s->auth.identity && is_capped_identity(s->perm_mask, *s->auth.identity)) {
+    ldpp_dout(this, 4) << "capped identity may not assume a role" << dendl;
     return -EPERM;
   }
-  STS::STSService _sts(s->cct, driver, s->user->get_id(), s->auth.identity.get());
-  sts = std::move(_sts);
 
   string rArn = s->info.args.get("RoleArn");
   const auto& [ret, role] = sts.getRoleInfo(s, rArn, y);

@@ -191,15 +191,23 @@ TEST(KeystoneImplicitDeny, AdminWins)
 //   get_identity_type()    -> Keystone by default; overridable so a
 //                             non-Keystone identity can be tested too
 //   get_perms_from_aclspec -> what a bucket ACL gives this user
+// An identity of an account user can be built too (in_account).
 class CappedKeystoneIdentity : public Identity {
   const std::string id;
   const uint32_t perm_mask;
   const uint32_t itype;
   const bool owns;
+  std::optional<RGWAccountInfo> account;
 public:
   CappedKeystoneIdentity(std::string id, uint32_t perm_mask,
-                         uint32_t itype = TYPE_KEYSTONE, bool owns = false)
-    : id(std::move(id)), perm_mask(perm_mask), itype(itype), owns(owns) {}
+                         uint32_t itype = TYPE_KEYSTONE, bool owns = false,
+                         bool in_account = false)
+    : id(std::move(id)), perm_mask(perm_mask), itype(itype), owns(owns) {
+    if (in_account) {
+      account.emplace();
+      account->id = "RGW11111111111111111";
+    }
+  }
 
   ACLOwner get_aclowner() const override { return {}; }
   uint32_t get_perms_from_aclspec(const DoutPrefixProvider*,
@@ -226,8 +234,7 @@ public:
     return no_tenant;
   }
   const std::optional<RGWAccountInfo>& get_account() const override {
-    static const std::optional<RGWAccountInfo> no_account;
-    return no_account;
+    return account;
   }
 };
 
@@ -330,8 +337,8 @@ TEST_F(KeystoneCapEnforcement, AclGrantCannotExceedMask)
 // The account-scoped default-allow path: verify_user_permission_no_policy()
 // returns true for an empty user ACL (the "you own the account" shortcut that
 // CreateBucket and Swift account-metadata writes rely on). The
-// is_capped_keystone_identity() gate must block a capped Keystone identity
-// there, and must NOT touch a non-Keystone identity.
+// is_capped_identity() gate must block a capped Keystone identity and a
+// subuser below full control there, and must NOT touch any other identity.
 TEST_F(KeystoneCapEnforcement, GateBlocksAccountScopedWriteForCappedKeystone)
 {
   CappedKeystoneIdentity reader(USERID, RGW_PERM_READ, TYPE_KEYSTONE);
@@ -346,21 +353,129 @@ TEST_F(KeystoneCapEnforcement, GateBlocksAccountScopedWriteForCappedKeystone)
                                                 RGW_PERM_WRITE));
 }
 
-TEST_F(KeystoneCapEnforcement, NonKeystoneReducedMaskNotCapped)
+TEST_F(KeystoneCapEnforcement, LocalSubuserReducedMaskCapped)
 {
-  // Non-regression: the cap is scoped to Keystone identities. A non-Keystone
-  // identity with a reduced mask (e.g. a Swift read-only subuser of a local
-  // user) must still pass the account-scoped shortcut -- this is what the
-  // TYPE_KEYSTONE check in is_capped_keystone_identity() protects.
-  CappedKeystoneIdentity local_subuser(USERID, RGW_PERM_READ, TYPE_RGW);
-  const rgw::IAM::Environment env;
-  perm_state ps(cct.get(), env, &local_subuser, bucket_info,
-                rgw::s3::ObjectOwnership::ObjectWriter,
-                RGW_PERM_READ, false, nullptr, false);
+  // A subuser of a local user with the read access level (or a session token
+  // of one) is capped like a Keystone reader: the account-scoped shortcut
+  // grants it what its mask allows and nothing more. This is what keeps a
+  // read-only subuser from creating buckets or topics in its user's name.
   const NoDoutPrefix ndp(cct.get(), ceph_subsys_rgw);
   const RGWAccessControlPolicy empty_user_acl;
-  EXPECT_TRUE(verify_user_permission_no_policy(&ndp, &ps, empty_user_acl,
-                                               RGW_PERM_WRITE));
+  const rgw::IAM::Environment env;
+  for (uint32_t type : {TYPE_RGW, TYPE_NONE, TYPE_LDAP}) {
+    CappedKeystoneIdentity local_subuser(USERID, RGW_PERM_READ, type);
+    perm_state ps(cct.get(), env, &local_subuser, bucket_info,
+                  rgw::s3::ObjectOwnership::ObjectWriter,
+                  RGW_PERM_READ, false, nullptr, false);
+    EXPECT_FALSE(verify_user_permission_no_policy(&ndp, &ps, empty_user_acl,
+                                                  RGW_PERM_WRITE));
+    EXPECT_TRUE(verify_user_permission_no_policy(&ndp, &ps, empty_user_acl,
+                                                 RGW_PERM_READ));
+  }
+  // a subuser with no access level at all gets nothing from the shortcut
+  CappedKeystoneIdentity none(USERID, RGW_PERM_NONE, TYPE_RGW);
+  perm_state ps_none(cct.get(), env, &none, bucket_info,
+                     rgw::s3::ObjectOwnership::ObjectWriter,
+                     RGW_PERM_NONE, false, nullptr, false);
+  EXPECT_FALSE(verify_user_permission_no_policy(&ndp, &ps_none, empty_user_acl,
+                                                RGW_PERM_READ));
+}
+
+// The 2024 attempt to apply the mask here refused every action that
+// op_to_perm() does not map (RGW_PERM_INVALID) for every identity. The gate
+// only checks capped identities: one with full control, a role, a web
+// identity and an account identity with a reduced mask answer as before,
+// whatever the action maps to.
+TEST_F(KeystoneCapEnforcement, UncappedIdentitiesKeepAccountShortcut)
+{
+  const NoDoutPrefix ndp(cct.get(), ceph_subsys_rgw);
+  const RGWAccessControlPolicy empty_user_acl;
+  const rgw::IAM::Environment env;
+  struct Case { uint32_t mask; uint32_t type; bool in_account; };
+  for (const Case& c : {Case{RGW_PERM_FULL_CONTROL, TYPE_RGW, false},
+                        Case{RGW_PERM_FULL_CONTROL, TYPE_NONE, false},
+                        Case{RGW_PERM_FULL_CONTROL, TYPE_KEYSTONE, false},
+                        Case{RGW_PERM_FULL_CONTROL, TYPE_LDAP, false},
+                        Case{RGW_PERM_FULL_CONTROL, TYPE_ROOT, true},
+                        Case{RGW_PERM_READ, TYPE_RGW, true},
+                        Case{RGW_PERM_READ, TYPE_ROOT, true},
+                        Case{RGW_PERM_NONE, TYPE_WEB, false}}) {
+    CappedKeystoneIdentity id(USERID, c.mask, c.type, false, c.in_account);
+    EXPECT_FALSE(is_capped_identity(c.mask, id));
+    perm_state ps(cct.get(), env, &id, bucket_info,
+                  rgw::s3::ObjectOwnership::ObjectWriter,
+                  c.mask, false, nullptr, false);
+    for (int perm : {RGW_PERM_WRITE, RGW_PERM_WRITE_ACP, RGW_PERM_INVALID}) {
+      EXPECT_TRUE(verify_user_permission_no_policy(&ndp, &ps, empty_user_acl,
+                                                   perm));
+    }
+  }
+  // roles are refused here before any mask is looked at, as before
+  CappedKeystoneIdentity role(USERID, RGW_PERM_NONE, TYPE_ROLE);
+  EXPECT_FALSE(is_capped_identity(RGW_PERM_NONE, role));
+  perm_state ps_role(cct.get(), env, &role, bucket_info,
+                     rgw::s3::ObjectOwnership::ObjectWriter,
+                     RGW_PERM_NONE, false, nullptr, false);
+  EXPECT_FALSE(verify_user_permission_no_policy(&ndp, &ps_role, empty_user_acl,
+                                                RGW_PERM_READ));
+}
+
+TEST(CappedIdentity, Kinds)
+{
+  const CappedKeystoneIdentity rgw_read("u", RGW_PERM_READ, TYPE_RGW);
+  EXPECT_TRUE(is_capped_local_identity(RGW_PERM_READ, rgw_read));
+  EXPECT_TRUE(is_capped_identity(RGW_PERM_READ, rgw_read));
+  EXPECT_FALSE(is_capped_keystone_identity(RGW_PERM_READ, rgw_read));
+
+  const CappedKeystoneIdentity rgw_rw("u", RGW_PERM_READ | RGW_PERM_WRITE,
+                                      TYPE_RGW);
+  EXPECT_TRUE(is_capped_local_identity(RGW_PERM_READ | RGW_PERM_WRITE, rgw_rw));
+
+  // a subuser of a user that the LDAP engine provisioned (stored as
+  // TYPE_LDAP) authenticates with its own local key; an LDAP user itself
+  // carries full control
+  const CappedKeystoneIdentity ldap_sub("u", RGW_PERM_READ, TYPE_LDAP);
+  EXPECT_TRUE(is_capped_local_identity(RGW_PERM_READ, ldap_sub));
+  EXPECT_TRUE(is_capped_identity(RGW_PERM_READ, ldap_sub));
+  const CappedKeystoneIdentity ldap_user("u", RGW_PERM_FULL_CONTROL, TYPE_LDAP);
+  EXPECT_FALSE(is_capped_identity(RGW_PERM_FULL_CONTROL, ldap_user));
+
+  const CappedKeystoneIdentity keystone_reader(
+      "u", RGW_PERM_READ | RGW_PERM_READ_ACP, TYPE_KEYSTONE);
+  EXPECT_FALSE(is_capped_local_identity(RGW_PERM_READ | RGW_PERM_READ_ACP,
+                                        keystone_reader));
+  EXPECT_TRUE(is_capped_identity(RGW_PERM_READ | RGW_PERM_READ_ACP,
+                                 keystone_reader));
+
+  // account identities and identities without a mask of their own are left
+  // to policy
+  const CappedKeystoneIdentity account_user("u", RGW_PERM_READ, TYPE_RGW,
+                                            false, true);
+  EXPECT_FALSE(is_capped_local_identity(RGW_PERM_READ, account_user));
+  const CappedKeystoneIdentity account_root("u", RGW_PERM_READ, TYPE_ROOT,
+                                            false, true);
+  EXPECT_FALSE(is_capped_local_identity(RGW_PERM_READ, account_root));
+  const CappedKeystoneIdentity role("u", RGW_PERM_NONE, TYPE_ROLE);
+  EXPECT_FALSE(is_capped_local_identity(RGW_PERM_NONE, role));
+  const CappedKeystoneIdentity web("u", RGW_PERM_NONE, TYPE_WEB);
+  EXPECT_FALSE(is_capped_local_identity(RGW_PERM_NONE, web));
+}
+
+// Every action that reaches the account-scoped shortcut without a mandatory
+// policy, and every topic action, maps to a permission a mask can grant, so
+// a capped identity is refused only what its mask lacks.
+TEST(CappedIdentity, ShortcutActionsMapped)
+{
+  using namespace rgw::IAM;
+  for (uint64_t op : {s3ListAllMyBuckets, s3CreateBucket,
+                      s3PutBucketOwnershipControls,
+                      s3vectorsCreateVectorBucket, s3vectorsListVectorBuckets,
+                      snsCreateTopic, snsDeleteTopic, snsGetTopicAttributes,
+                      snsSetTopicAttributes, snsListTopics, snsPublish}) {
+    const int perm = op_to_perm(op);
+    EXPECT_NE(RGW_PERM_INVALID, perm) << op;
+    EXPECT_EQ(perm, perm & RGW_PERM_FULL_CONTROL) << op;
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -376,16 +491,51 @@ TEST_F(KeystoneCapEnforcement, NonKeystoneReducedMaskNotCapped)
 
 // op_to_perm() must classify the SNS actions that reach the owner grant,
 // otherwise they would fall through to RGW_PERM_INVALID and the primitive
-// could not tell a topic read from a topic write.
+// could not tell a topic read from a topic write. A topic is notification
+// configuration, so reading and changing it take the ACP permissions, as
+// s3:GetBucketNotification and s3:PutBucketNotification do.
 TEST(KeystoneOwnerCap, SnsOpsClassified)
 {
   using namespace rgw::IAM;
-  EXPECT_EQ(RGW_PERM_READ,  op_to_perm(snsGetTopicAttributes));
-  EXPECT_EQ(RGW_PERM_READ,  op_to_perm(snsListTopics));
-  EXPECT_EQ(RGW_PERM_WRITE, op_to_perm(snsCreateTopic));
-  EXPECT_EQ(RGW_PERM_WRITE, op_to_perm(snsSetTopicAttributes));
-  EXPECT_EQ(RGW_PERM_WRITE, op_to_perm(snsDeleteTopic));
-  EXPECT_EQ(RGW_PERM_WRITE, op_to_perm(snsPublish));
+  EXPECT_EQ(RGW_PERM_READ_ACP,  op_to_perm(snsGetTopicAttributes));
+  EXPECT_EQ(RGW_PERM_READ_ACP,  op_to_perm(snsListTopics));
+  EXPECT_EQ(RGW_PERM_WRITE_ACP, op_to_perm(snsCreateTopic));
+  EXPECT_EQ(RGW_PERM_WRITE_ACP, op_to_perm(snsSetTopicAttributes));
+  EXPECT_EQ(RGW_PERM_WRITE_ACP, op_to_perm(snsDeleteTopic));
+  EXPECT_EQ(RGW_PERM_WRITE,     op_to_perm(snsPublish));
+  EXPECT_EQ(op_to_perm(s3GetBucketNotification),
+            op_to_perm(snsGetTopicAttributes));
+  EXPECT_EQ(op_to_perm(s3PutBucketNotification),
+            op_to_perm(snsSetTopicAttributes));
+}
+
+// With the permissions op_to_perm() gives the topic actions, the owner grant
+// of verify_owner_permission() lets a subuser read or change a topic only
+// with full control, as only full control reads or changes a bucket's
+// notification configuration; publishing needs write. (The topic API's own
+// check of a subuser compares the same permissions in
+// verify_topic_permission(), which needs a req_state and is not tested here.)
+TEST(KeystoneOwnerCap, SubuserOwnerGrantForTopicActions)
+{
+  using namespace rgw::IAM;
+  const rgw_owner owner;
+  for (uint32_t mask : {RGW_PERM_NONE, RGW_PERM_READ, RGW_PERM_WRITE,
+                        RGW_PERM_READ | RGW_PERM_WRITE}) {
+    CappedKeystoneIdentity sub("u", mask, TYPE_RGW, true /* owns */);
+    for (uint64_t op : {snsGetTopicAttributes, snsCreateTopic,
+                        snsSetTopicAttributes, snsDeleteTopic}) {
+      EXPECT_FALSE(verify_owner_permission(sub, mask, owner, op_to_perm(op)))
+          << mask << " " << op;
+    }
+    // publishing to its user's topic follows the write level
+    EXPECT_EQ(bool(mask & RGW_PERM_WRITE),
+              verify_owner_permission(sub, mask, owner,
+                                      op_to_perm(snsPublish))) << mask;
+  }
+  CappedKeystoneIdentity full("u", RGW_PERM_FULL_CONTROL, TYPE_RGW,
+                              true /* owns */);
+  EXPECT_TRUE(verify_owner_permission(full, RGW_PERM_FULL_CONTROL, owner,
+                                      op_to_perm(snsSetTopicAttributes)));
 }
 
 TEST(KeystoneOwnerCap, ReaderOwnerReadAllowedWriteDenied)
@@ -442,12 +592,22 @@ TEST(KeystoneOwnerCap, ImplicitDenyOwnerGetsNothing)
                                        RGW_PERM_READ));
 }
 
-TEST(KeystoneOwnerCap, NonKeystoneReducedMaskOwnerNotCapped)
+TEST(KeystoneOwnerCap, LocalSubuserOwnerCapped)
 {
   const rgw_owner owner;
-  // non-regression: the cap is scoped to Keystone identities, so a
-  // non-Keystone owner with a reduced mask still grants by ownership
+  // a subuser below full control owns its user's resources, but ownership
+  // grants it only what its access level allows
   CappedKeystoneIdentity local("u", RGW_PERM_READ, TYPE_RGW, true /* owns */);
+  EXPECT_FALSE(verify_owner_permission(local, RGW_PERM_READ, owner,
+                                       RGW_PERM_WRITE));
   EXPECT_TRUE(verify_owner_permission(local, RGW_PERM_READ, owner,
-                                      RGW_PERM_WRITE));
+                                      RGW_PERM_READ));
+  CappedKeystoneIdentity none("u", RGW_PERM_NONE, TYPE_RGW, true /* owns */);
+  EXPECT_FALSE(verify_owner_permission(none, RGW_PERM_NONE, owner,
+                                       RGW_PERM_READ));
+  // a full-control subuser, like its user, grants by ownership as before
+  CappedKeystoneIdentity full("u", RGW_PERM_FULL_CONTROL, TYPE_RGW,
+                              true /* owns */);
+  EXPECT_TRUE(verify_owner_permission(full, RGW_PERM_FULL_CONTROL, owner,
+                                      RGW_PERM_WRITE_ACP));
 }

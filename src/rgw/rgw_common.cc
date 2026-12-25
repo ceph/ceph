@@ -1318,13 +1318,39 @@ bool is_capped_keystone_identity(uint32_t perm_mask,
          identity.get_identity_type() == TYPE_KEYSTONE;
 }
 
+bool is_capped_local_identity(uint32_t perm_mask,
+                              const rgw::auth::Identity& identity)
+{
+  if (perm_mask == RGW_PERM_FULL_CONTROL) {
+    return false;
+  }
+  // the type of the user the key belongs to: the LDAP engine stores the
+  // users it provisions as TYPE_LDAP, and their subusers' own keys
+  // authenticate locally like any other's
+  switch (identity.get_identity_type()) {
+  case TYPE_NONE:
+  case TYPE_RGW:
+  case TYPE_LDAP:
+    return !identity.get_account();
+  default:
+    return false;
+  }
+}
+
+bool is_capped_identity(uint32_t perm_mask,
+                        const rgw::auth::Identity& identity)
+{
+  return is_capped_keystone_identity(perm_mask, identity) ||
+         is_capped_local_identity(perm_mask, identity);
+}
+
 bool verify_owner_permission(const rgw::auth::Identity& identity,
                              uint32_t perm_mask,
                              const rgw_owner& owner, uint32_t perm)
 {
   if (!identity.is_owner_of(owner))
     return false;
-  if (is_capped_keystone_identity(perm_mask, identity))
+  if (is_capped_identity(perm_mask, identity))
     return (perm & perm_mask) == perm;
   return true;
 }
@@ -1337,12 +1363,14 @@ bool verify_user_permission_no_policy(const DoutPrefixProvider* dpp,
   if (s->identity->get_identity_type() == TYPE_ROLE)
     return false;
 
-  /* A capped Keystone identity must not pass the account-scoped
-   * default-allows below (CreateBucket, Swift account metadata,
-   * bulk-upload container creation). Enforce the mask before the empty-ACL
-   * shortcut. A bucket policy naming the user is evaluated earlier in
-   * verify_user_permission() and is unaffected. */
-  if (is_capped_keystone_identity(s->perm_mask, *s->identity) &&
+  /* A capped identity (a Keystone reader, or a subuser below full control)
+   * must not pass the account-scoped default-allows below (CreateBucket,
+   * ListBuckets, topic creation, Swift account metadata, bulk-upload
+   * container creation). Enforce the mask before the empty-ACL shortcut.
+   * Only a capped identity is checked here, so an action that op_to_perm()
+   * does not map refuses that identity alone. A policy naming the user is
+   * evaluated earlier in verify_user_permission() and is unaffected. */
+  if (is_capped_identity(s->perm_mask, *s->identity) &&
       (perm & (int)s->perm_mask) != perm)
     return false;
 

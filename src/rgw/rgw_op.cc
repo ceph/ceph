@@ -3136,6 +3136,13 @@ int RGWGetUsage::verify_permission(optional_yield y)
     return -EACCES;
   }
 
+  // the usage log names the user's buckets, so a subuser below full control
+  // needs read access, as ListBuckets requires
+  if (is_capped_local_identity(s->perm_mask, *s->auth.identity) &&
+      !(s->perm_mask & RGW_PERM_READ)) {
+    return -EACCES;
+  }
+
   return 0;
 }
 
@@ -9615,8 +9622,9 @@ void RGWGetObjLayout::execute(optional_yield y)
 
 int RGWConfigBucketMetaSearch::verify_permission(optional_yield y)
 {
+  // bucket configuration, so the ACP permissions, as for the S3 equivalents
   if (!verify_owner_permission(*s->auth.identity, s->perm_mask,
-                               s->bucket_owner.id, RGW_PERM_WRITE)) {
+                               s->bucket_owner.id, RGW_PERM_WRITE_ACP)) {
     return -EACCES;
   }
 
@@ -9650,7 +9658,7 @@ void RGWConfigBucketMetaSearch::execute(optional_yield y)
 int RGWGetBucketMetaSearch::verify_permission(optional_yield y)
 {
   if (!verify_owner_permission(*s->auth.identity, s->perm_mask,
-                               s->bucket_owner.id, RGW_PERM_READ)) {
+                               s->bucket_owner.id, RGW_PERM_READ_ACP)) {
     return -EACCES;
   }
 
@@ -9665,7 +9673,7 @@ void RGWGetBucketMetaSearch::pre_exec()
 int RGWDelBucketMetaSearch::verify_permission(optional_yield y)
 {
   if (!verify_owner_permission(*s->auth.identity, s->perm_mask,
-                               s->bucket_owner.id, RGW_PERM_WRITE)) {
+                               s->bucket_owner.id, RGW_PERM_WRITE_ACP)) {
     return -EACCES;
   }
 

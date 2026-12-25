@@ -120,6 +120,21 @@ For example:
    includes ``read`` and ``write``, but it also includes the access control
    policy.
 
+.. note:: The access level applies to every request made with any key of the
+   subuser, Swift or S3, and to session tokens issued to it. A session token
+   keeps the level the subuser had when the token was issued. The access level
+   also limits what the subuser may do with the user's account. Creating
+   buckets, containers and vector buckets needs ``write``. Listing buckets and
+   vector buckets, and reading the usage log, need ``read``. Reading, creating,
+   changing or deleting notification topics needs ``full``. The same operations
+   on bucket metadata search configuration also need ``full``. Pointing a
+   bucket notification at a topic needs ``write``, unless the topic's policy
+   allows the subuser. A subuser below ``full`` cannot assume a role, since a
+   role session carries no access level. A policy that allows the subuser still
+   grants it more than its access level. So does a policy that allows its user.
+   Such a policy is an identity policy of the user, or a bucket or topic policy
+   that names ``user/<user>``.
+
 .. code-block:: javascript
 
   { "user_id": "johndoe",
