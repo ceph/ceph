@@ -33,10 +33,19 @@
 
 #define MAX_PORT_NUMBER 65535
 
-#ifdef _WIN32
-// ceph_sockaddr_storage matches the Linux format.
-#define AF_INET6_LINUX 10
-#endif
+// Both legacy and MSG_ADDR2 addresses use Linux address family numbers.
+// Convert before applying the byte order of the respective wire format.
+inline constexpr uint16_t CEPH_AF_INET6_LINUX = 10;
+
+inline constexpr uint16_t ceph_addr_family_to_wire(uint16_t family)
+{
+  return family == AF_INET6 ? CEPH_AF_INET6_LINUX : family;
+}
+
+inline constexpr uint16_t ceph_addr_family_from_wire(uint16_t family)
+{
+  return family == CEPH_AF_INET6_LINUX ? AF_INET6 : family;
+}
 
 namespace ceph {
   class Formatter;
@@ -173,7 +182,7 @@ static inline void encode(const sockaddr_storage& a, ceph::buffer::list& bl) {
   auto src = (unsigned char const *)&a;
   auto dst = (unsigned char *)&ss;
   src += sizeof(a.ss_len);
-  ss.ss_family = a.ss_family;
+  ss.ss_family = ceph_addr_family_to_wire(a.ss_family);
   src += sizeof(a.ss_family);
   dst += sizeof(ss.ss_family);
   const auto copy_size = std::min((unsigned char*)(&a + 1) - src,
@@ -183,10 +192,7 @@ static inline void encode(const sockaddr_storage& a, ceph::buffer::list& bl) {
 #elif defined(_WIN32)
   ceph_sockaddr_storage ss{};
   ::memcpy(&ss, &a, std::min(sizeof(ss), sizeof(a)));
-  // The Windows AF_INET6 definition doesn't match the Linux one.
-  if (a.ss_family == AF_INET6) {
-    ss.ss_family = AF_INET6_LINUX;
-  }
+  ss.ss_family = ceph_addr_family_to_wire(a.ss_family);
   encode(ss, bl);
 #else
   ceph_sockaddr_storage ss;
@@ -207,7 +213,7 @@ static inline void decode(sockaddr_storage& a,
   auto dst = (unsigned char *)&a;
   a.ss_len = 0;
   dst += sizeof(a.ss_len);
-  a.ss_family = ss.ss_family;
+  a.ss_family = ceph_addr_family_from_wire(ss.ss_family);
   src += sizeof(ss.ss_family);
   dst += sizeof(a.ss_family);
   auto const copy_size = std::min((unsigned char*)(&ss + 1) - src,
@@ -217,9 +223,7 @@ static inline void decode(sockaddr_storage& a,
   ceph_sockaddr_storage ss{};
   decode(ss, bl);
   ::memcpy(&a, &ss, std::min(sizeof(ss), sizeof(a)));
-  if (a.ss_family == AF_INET6_LINUX) {
-    a.ss_family = AF_INET6;
-  }
+  a.ss_family = ceph_addr_family_from_wire(a.ss_family);
 #else
   ceph_sockaddr_storage ss{};
   decode(ss, bl);
@@ -496,12 +500,7 @@ struct entity_addr_t {
     __u32 elen = get_sockaddr_len();
     encode(elen, bl);
     if (elen) {
-      uint16_t ss_family = u.sa.sa_family;
-#if defined(_WIN32)
-      if (ss_family == AF_INET6) {
-        ss_family = AF_INET6_LINUX;
-      }
-#endif
+      uint16_t ss_family = ceph_addr_family_to_wire(u.sa.sa_family);
       encode(ss_family, bl);
       bl.append(u.sa.sa_data, elen - offsetof(struct sockaddr, sa_data));
     }
@@ -531,12 +530,7 @@ struct entity_addr_t {
 	throw ceph::buffer::malformed_input("elen smaller than family len");
       }
       decode(ss_family, bl);
-#if defined(_WIN32)
-      if (ss_family == AF_INET6_LINUX) {
-        ss_family = AF_INET6;
-      }
-#endif
-      u.sa.sa_family = ss_family;
+      u.sa.sa_family = ceph_addr_family_from_wire(ss_family);
       elen -= sizeof(ss_family);
       if (elen > get_sockaddr_len() - offsetof(struct sockaddr, sa_data)) {
 	throw ceph::buffer::malformed_input("elen exceeds sockaddr len");

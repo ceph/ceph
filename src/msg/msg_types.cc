@@ -382,7 +382,7 @@ void entity_addrvec_t::decode(ceph::buffer::list::const_iterator& bl)
         throw ceph::buffer::malformed_input("elen smaller than family len");
       }
       decode(ss_family, bl);
-      sa->sa_family = ss_family;
+      sa->sa_family = ceph_addr_family_from_wire(ss_family);
       elen -= sizeof(ss_family);
       if (elen > addr.get_sockaddr_len() - offsetof(struct sockaddr, sa_data)) {
         throw ceph::buffer::malformed_input("elen exceeds sockaddr len");
