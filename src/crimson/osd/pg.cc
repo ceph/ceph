@@ -2371,9 +2371,12 @@ PG::already_complete(const osd_reqid_t& reqid)
     complete_op_t dupinfo{
       user_version,
       version,
-      ret};
-    return backend->request_committed(reqid, version).then([dupinfo] {
-      return seastar::make_ready_future<std::optional<complete_op_t>>(dupinfo);
+      ret,
+      std::move(op_returns)};
+    return backend->request_committed(reqid, version).then(
+      [dupinfo=std::move(dupinfo)]() mutable {
+      return seastar::make_ready_future<std::optional<complete_op_t>>(
+        std::move(dupinfo));
     });
   } else {
     return seastar::make_ready_future<std::optional<complete_op_t>>(std::nullopt);

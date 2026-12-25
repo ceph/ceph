@@ -1302,6 +1302,7 @@ public:
     const version_t user_version;
     const eversion_t version;
     const int err;
+    std::vector<pg_log_op_return_item_t> op_returns;
   };
   ProjectedLog projected_log;
   interruptible_future<std::optional<complete_op_t>>

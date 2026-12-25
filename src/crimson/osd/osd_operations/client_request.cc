@@ -462,8 +462,10 @@ ClientRequest::process_op(
 	     *pg, *this, this_instance_id);
     auto reply = crimson::make_message<MOSDOpReply>(
       m.get(), completed->err, pg->get_osdmap_epoch(),
-      CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, false);
+      CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK,
+      !m->has_flag(CEPH_OSD_FLAG_RETURNVEC));
     reply->set_reply_versions(completed->version, completed->user_version);
+    reply->set_op_returns(completed->op_returns);
     // TODO: gate the crosscore sending
     co_await interruptor::make_interruptible(
       get_foreign_connection().send_with_throttling(std::move(reply))
