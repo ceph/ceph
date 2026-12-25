@@ -363,6 +363,10 @@ void rgw_pubsub_dest::decode_json(JSONObj* f) {
   // (in the member initializer) for backward compatibility with pre-sharding
   // persistent topics. Non-persistent topics don't use "num_shards".
   JSONDecoder::decode_json("num_shards", num_shards, f);
+  if (num_shards == 0 && persistent) {
+    // a notification's queue is picked modulo this count
+    num_shards = 1;
+  }
 }
 
 ShardNamesView rgw_pubsub_dest::get_shard_names() const {
