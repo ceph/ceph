@@ -90,6 +90,7 @@ private:
 
   ceph::mutex lock = ceph::make_mutex("PausyAsyncMap");
   map<string, bufferlist> store;
+  vector<string> get_next_keys;
 
   class Doer : public Thread {
     static const size_t MAX_SIZE = 100;
@@ -185,6 +186,7 @@ public:
     const string &key,
     pair<string, bufferlist> *next) override {
     std::lock_guard l{lock};
+    get_next_keys.push_back(key);
     map<string, bufferlist>::iterator j = store.upper_bound(key);
     if (j != store.end()) {
       if (next)
@@ -193,6 +195,12 @@ public:
     } else {
       return -ENOENT;
     }
+  }
+  vector<string> take_get_next_keys() {
+    std::lock_guard l{lock};
+    vector<string> out;
+    out.swap(get_next_keys);
+    return out;
   }
   int get_next_or_current(
     const string &key,
@@ -1183,6 +1191,119 @@ TEST_F(DirectMapperTest, CorruptedSnaRecord)
     auto vsn2 = direct->mapper->get_snaps_check_consistency(cln2);
     EXPECT_EQ(cln2_snaps, vsn2);
   }
+}
+
+TEST_F(DirectMapperTest, TrimResumesPosition)
+{
+  const snapid_t snap = 100;
+  const int num_objs = 8;
+  for (int i = 0; i < num_objs; ++i) {
+    hobject_t obj{object_t{"obj_" + std::to_string(i)}, "", snap, 0x0, 0, ""};
+    direct->create_object(obj, {snap});
+  }
+
+  direct->driver->take_get_next_keys();
+  string prev_seek;
+  int trimmed = 0;
+  while (auto objs = direct->mapper->get_next_objects_to_trim(snap, 2)) {
+    auto seeks = direct->driver->take_get_next_keys();
+    ASSERT_FALSE(seeks.empty());
+    if (trimmed > 0) {
+      // Subsequent batches must resume past the previous seek position
+      // rather than restarting from the prefix.
+      EXPECT_GT(seeks.front(), prev_seek);
+    }
+    prev_seek = seeks.front();
+
+    PausyAsyncMap::Transaction t;
+    for (const auto& o : *objs) {
+      ASSERT_EQ(0, direct->mapper->remove_oid(o, &t));
+      ++trimmed;
+    }
+    direct->driver->submit(&t);
+    direct->driver->flush();
+  }
+  EXPECT_EQ(num_objs, trimmed);
+}
+
+TEST_F(DirectMapperTest, TrimRetryWithoutRemoval)
+{
+  const snapid_t snap = 100;
+  for (int i = 0; i < 4; ++i) {
+    hobject_t obj{object_t{"obj_" + std::to_string(i)}, "", snap, 0x0, 0, ""};
+    direct->create_object(obj, {snap});
+  }
+
+  auto first = direct->mapper->get_next_objects_to_trim(snap, 2);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_EQ(2u, first->size());
+
+  // Calling again without removing the returned objects (e.g. lock contention)
+  // must return the exact same batch instead of skipping them.
+  auto second = direct->mapper->get_next_objects_to_trim(snap, 2);
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(*first, *second);
+}
+
+TEST_F(DirectMapperTest, TrimResetsResumeOnSnapChangeAndUpdateBits)
+{
+  const snapid_t snap1 = 100;
+  const snapid_t snap2 = 200;
+  for (int i = 0; i < 6; ++i) {
+    hobject_t obj1{object_t{"obj_" + std::to_string(i)}, "", snap1, 0x0, 0, ""};
+    hobject_t obj2{object_t{"obj_" + std::to_string(i)}, "", snap2, 0x0, 0, ""};
+    direct->create_object(obj1, {snap1});
+    direct->create_object(obj2, {snap2});
+  }
+
+  // Advance resume_pos within snap1
+  auto b1 = direct->mapper->get_next_objects_to_trim(snap1, 2);
+  ASSERT_TRUE(b1.has_value());
+  {
+    PausyAsyncMap::Transaction t;
+    for (const auto& o : *b1) {
+      ASSERT_EQ(0, direct->mapper->remove_oid(o, &t));
+    }
+    direct->driver->submit(&t);
+    direct->driver->flush();
+  }
+  auto b2 = direct->mapper->get_next_objects_to_trim(snap1, 2);
+  ASSERT_TRUE(b2.has_value());
+
+  // Switching to snap2 must reset resume_pos and return snap2's first objects
+  direct->driver->take_get_next_keys();
+  auto s2_first = direct->mapper->get_next_objects_to_trim(snap2, 2);
+  ASSERT_TRUE(s2_first.has_value());
+  ASSERT_EQ(2u, s2_first->size());
+  auto seeks_s2_first = direct->driver->take_get_next_keys();
+  ASSERT_FALSE(seeks_s2_first.empty());
+  const string snap2_prefix_seek = seeks_s2_first.front();
+
+  // Remove first batch of snap2 and fetch next batch so resume_pos advances
+  {
+    PausyAsyncMap::Transaction t;
+    for (const auto& o : *s2_first) {
+      ASSERT_EQ(0, direct->mapper->remove_oid(o, &t));
+    }
+    direct->driver->submit(&t);
+    direct->driver->flush();
+  }
+  direct->driver->take_get_next_keys();
+  auto s2_second = direct->mapper->get_next_objects_to_trim(snap2, 2);
+  ASSERT_TRUE(s2_second.has_value());
+  auto seeks_s2_second = direct->driver->take_get_next_keys();
+  ASSERT_FALSE(seeks_s2_second.empty());
+  EXPECT_GT(seeks_s2_second.front(), snap2_prefix_seek);
+
+  // update_bits() must reset resume_pos so scanning restarts from the prefix
+  direct->mapper->update_bits(1);
+  direct->driver->take_get_next_keys();
+  auto after_bits = direct->mapper->get_next_objects_to_trim(snap2, 2);
+  ASSERT_TRUE(after_bits.has_value());
+  EXPECT_EQ(*s2_second, *after_bits);
+  auto seeks_bits = direct->driver->take_get_next_keys();
+  ASSERT_FALSE(seeks_bits.empty());
+  EXPECT_LT(seeks_bits.front(), seeks_s2_second.front());
 }
 
 ///\todo test the case of a corrupted OBJ_ entry

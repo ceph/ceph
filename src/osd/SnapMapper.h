@@ -312,6 +312,8 @@ private:
   std::set<std::string>::iterator prefix_itr;
   // associate the active prefix with a snap
   snapid_t                        prefix_itr_snap;
+  // position within the active prefix to resume scanning from
+  std::optional<std::string>      resume_pos;
 
   // reset the prefix iterator to the first prefix hash
   void reset_prefix_itr(snapid_t snap, const char *s);
