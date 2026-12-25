@@ -139,7 +139,7 @@ void get_prepare_arguments(po::options_description *positional,
     ("source-spec", po::value<std::string>(),
      "source-spec");
   at::add_image_or_snap_spec_options(positional, options,
-                                     at::ARGUMENT_MODIFIER_SOURCE);
+                                     at::ARGUMENT_MODIFIER_SOURCE, false);
   at::add_image_spec_options(positional, options, at::ARGUMENT_MODIFIER_DEST);
   at::add_create_image_options(options, true);
   at::add_flatten_option(options);

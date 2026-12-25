@@ -26,7 +26,8 @@ static int do_create(librbd::RBD &rbd, librados::IoCtx& io_ctx,
 
 void get_arguments(po::options_description *positional,
                    po::options_description *options) {
-  at::add_image_spec_options(positional, options, at::ARGUMENT_MODIFIER_NONE);
+  at::add_image_spec_options(positional, options, at::ARGUMENT_MODIFIER_NONE,
+                             false);
   at::add_create_image_options(options, true);
   options->add_options()
     (at::IMAGE_THICK_PROVISION.c_str(), po::bool_switch(), "fully allocate storage and zero image");

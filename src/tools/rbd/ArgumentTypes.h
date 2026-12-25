@@ -49,6 +49,7 @@ static const std::string NAMESPACE_NAME("namespace");
 static const std::string DEST_NAMESPACE_NAME("dest-namespace");
 static const std::string IMAGE_NAME("image");
 static const std::string DEST_IMAGE_NAME("dest");
+static const std::string LITERAL_IMAGE_NAME("image-name");
 static const std::string SNAPSHOT_NAME("snap");
 static const std::string SNAPSHOT_ID("snap-id");
 static const std::string DEST_SNAPSHOT_NAME("dest-snap");
@@ -168,16 +169,19 @@ void add_pool_options(boost::program_options::options_description *pos,
 
 void add_image_spec_options(boost::program_options::options_description *pos,
                             boost::program_options::options_description *opt,
-                            ArgumentModifier modifier);
+                            ArgumentModifier modifier,
+                            bool literal_name_supported = true);
 
 void add_snap_spec_options(boost::program_options::options_description *pos,
                            boost::program_options::options_description *opt,
-                           ArgumentModifier modifier);
+                           ArgumentModifier modifier,
+                           bool literal_name_supported = true);
 
 void add_image_or_snap_spec_options(
   boost::program_options::options_description *pos,
   boost::program_options::options_description *opt,
-  ArgumentModifier modifier);
+  ArgumentModifier modifier,
+  bool literal_name_supported = true);
 
 void add_create_image_options(boost::program_options::options_description *opt,
                               bool include_format);

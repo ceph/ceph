@@ -185,8 +185,9 @@ int Shell::execute(int argc, const char **argv) {
     po::positional_options_description positional_options;
     positional_options.add(at::POSITIONAL_COMMAND_SPEC.c_str(),
                            matching_spec->size());
+    int max_count = 0;
     if (!positional_opts.options().empty()) {
-      int max_count = positional_opts.options().size();
+      max_count = positional_opts.options().size();
       if (positional_opts.options().back()->semantic()->max_tokens() > 1)
         max_count = -1;
       positional_options.add(at::POSITIONAL_ARGUMENTS.c_str(), max_count);
@@ -202,6 +203,14 @@ int Shell::execute(int argc, const char **argv) {
       .options(group_opts)
       .positional(positional_options)
       .run(), vm);
+
+    // --image-name fills the image slot without consuming a positional argument.
+    if (max_count > 0 && vm.count(at::LITERAL_IMAGE_NAME) &&
+        vm.count(at::POSITIONAL_ARGUMENTS) &&
+        vm[at::POSITIONAL_ARGUMENTS].as<std::vector<std::string>>().size() ==
+          static_cast<size_t>(max_count)) {
+      throw po::too_many_positional_options_error();
+    }
 
     if (vm[at::POSITIONAL_COMMAND_SPEC].as<std::vector<std::string> >() !=
           *matching_spec) {

@@ -367,21 +367,34 @@ int get_pool_generic_snapshot_names(const po::variables_map &vm,
   std::string snap_key = (mod == at::ARGUMENT_MODIFIER_DEST ?
     at::DEST_SNAPSHOT_NAME : at::SNAPSHOT_NAME);
 
+  const bool literal_image_name = generic_key == at::IMAGE_NAME &&
+                                  vm.count(at::LITERAL_IMAGE_NAME);
+  if (literal_image_name && vm.count(generic_key)) {
+    std::cerr << "rbd: --image-name cannot be used with --image"
+              << std::endl;
+    return -EINVAL;
+  }
+
   if (vm.count(pool_key) && pool_name != nullptr) {
     *pool_name = vm[pool_key].as<std::string>();
   }
   if (vm.count(namespace_key) && namespace_name != nullptr) {
     *namespace_name = vm[namespace_key].as<std::string>();
   }
-  if (vm.count(generic_key) && generic_name != nullptr) {
-    *generic_name = vm[generic_key].as<std::string>();
+  if (generic_name != nullptr) {
+    if (literal_image_name) {
+      *generic_name = vm[at::LITERAL_IMAGE_NAME].as<std::string>();
+    } else if (vm.count(generic_key)) {
+      *generic_name = vm[generic_key].as<std::string>();
+    }
   }
   if (vm.count(snap_key) && snap_name != nullptr) {
     *snap_name = vm[snap_key].as<std::string>();
   }
 
   int r;
-  if ((generic_key == at::IMAGE_NAME || generic_key == at::DEST_IMAGE_NAME) &&
+  if (!literal_image_name &&
+      (generic_key == at::IMAGE_NAME || generic_key == at::DEST_IMAGE_NAME) &&
       generic_name != nullptr && !generic_name->empty()) {
     // despite the separate pool and snapshot name options,
     // we can also specify them via the image option
@@ -393,7 +406,7 @@ int get_pool_generic_snapshot_names(const po::variables_map &vm,
     }
   }
 
-  if (generic_name != nullptr && spec_arg_index != nullptr &&
+  if (!literal_image_name && generic_name != nullptr && spec_arg_index != nullptr &&
       generic_name->empty()) {
     std::string spec = get_positional_argument(vm, (*spec_arg_index)++);
     if (!spec.empty()) {
@@ -405,7 +418,7 @@ int get_pool_generic_snapshot_names(const po::variables_map &vm,
     }
   }
 
-  if (generic_name != nullptr && generic_name_required &&
+  if (generic_name != nullptr && (generic_name_required || literal_image_name) &&
       generic_name->empty()) {
     std::string prefix = at::get_description_prefix(mod);
     std::cerr << "rbd: "
