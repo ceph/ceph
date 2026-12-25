@@ -3102,6 +3102,44 @@ def test_cross_account_root_bucket_acl_grant_account_email(iam_root, iam_alt_roo
     grantee = 'emailAddress=' + get_iam_alt_root_email()
     _test_cross_account_root_bucket_acl(roots3, alts3, grantee)
 
+# a WRITE_ACP grant to another account lets its root write the bucket acl, but
+# not the bucket's configuration
+@pytest.mark.iam_account
+@pytest.mark.iam_cross_account
+def test_cross_account_root_bucket_acl_grant_writeacp_no_config(iam_root, iam_alt_root):
+    roots3 = get_iam_root_client(service_name='s3')
+    alts3 = get_iam_alt_root_client(service_name='s3')
+    grantee = 'id=' + get_iam_alt_root_user_id()
+    bucket = get_new_bucket(roots3)
+    try:
+        roots3.put_public_access_block(Bucket=bucket, PublicAccessBlockConfiguration={
+            'BlockPublicAcls': True, 'IgnorePublicAcls': True,
+            'BlockPublicPolicy': True, 'RestrictPublicBuckets': True})
+        roots3.put_bucket_acl(Bucket=bucket, GrantWriteACP=grantee)
+
+        # the grant is effective: the alt root can eventually write the acl
+        retry_on('AccessDenied', 10, alts3.put_bucket_acl, Bucket=bucket, GrantWriteACP=grantee)
+
+        policy = json.dumps({
+            'Version': '2012-10-17',
+            'Statement': [{
+                'Effect': 'Allow',
+                'Principal': {'AWS': get_iam_alt_root_account_id()},
+                'Action': 's3:GetObject',
+                'Resource': f'arn:aws:s3:::{bucket}/*'
+                }]
+            })
+        for fn, kwargs in [
+                (alts3.delete_public_access_block, {}),
+                (alts3.put_bucket_policy, {'Policy': policy}),
+                (alts3.put_bucket_versioning, {'VersioningConfiguration': {'Status': 'Enabled'}})]:
+            e = assert_raises(ClientError, fn, Bucket=bucket, **kwargs)
+            status, error_code = _get_status_and_error_code(e.response)
+            assert status == 403
+            assert error_code == 'AccessDenied'
+    finally:
+        roots3.delete_bucket(Bucket=bucket)
+
 @pytest.mark.iam_account
 def test_get_account_summary_root(iam_root):
   summary = iam_root.get_account_summary()['SummaryMap']
