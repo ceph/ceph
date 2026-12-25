@@ -500,10 +500,15 @@ as follows:
   data sync from each source zone.
 
 :command:`sync error list`
-  List sync errors.
+  List sync errors. Optional ``--start-date`` and ``--end-date`` (yyyy-mm-dd,
+  UTC calendar days) restrict the listing. The end date is inclusive through the
+  end of that day. They cannot be combined with ``--marker``.
 
 :command:`sync error trim`
-  Trim sync errors.
+  Trim sync errors through a ``--marker`` (default trims all entries when neither
+  dates nor a marker are given), or by ``--start-date`` and/or ``--end-date`` in
+  the same UTC day semantics as ``sync error list``. Date filters cannot be
+  combined with ``--marker``.
 
 :command:`sync policy get`
   Show the zonegroup's sync policy or, with --bucket, a bucket's sync policy.
