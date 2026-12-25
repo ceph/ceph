@@ -2031,7 +2031,12 @@ TEST_F(OSDMapTest, BUG_38897) {
 
 TEST_F(OSDMapTest, BUG_40104) {
   // http://tracker.ceph.com/issues/40104
-  int big_osd_num = 5000;
+  //
+  // The cost that matters here is ~10000 pg_upmap_items. set_up_map() puts
+  // every OSD in one host bucket, so mapping a PG (both while generating the
+  // upmaps below and inside clean_pg_upmaps) is linear in the OSD count;
+  // 1000 OSDs keep the test fast without changing what it exercises.
+  int big_osd_num = 1000;
   int big_pg_num = 10000;
   set_up_map(big_osd_num, true);
   int pool_id;
