@@ -60,6 +60,7 @@ Client Config Reference
 .. confval:: client_oc_target_dirty
 .. confval:: client_permissions
 .. confval:: client_quota_df
+.. confval:: client_stat_blksize
 .. confval:: client_readahead_max_bytes
 .. confval:: client_readahead_max_periods
 .. confval:: client_readahead_min

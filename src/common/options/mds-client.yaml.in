@@ -610,6 +610,18 @@ options:
   - mds_client
   flags:
   - runtime
+- name: client_stat_blksize
+  type: size
+  level: advanced
+  desc: override st_blksize reported for files when non-zero
+  long_desc: When non-zero, the userspace client reports this value as st_blksize
+    (and statx stx_blksize) instead of the larger of 4 KiB and the file layout
+    stripe unit.
+  default: 0
+  services:
+  - mds_client
+  flags:
+  - runtime
 - name: client_respect_subvolume_snapshot_visibility
   type: bool
   level: advanced

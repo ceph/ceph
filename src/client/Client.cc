@@ -9503,6 +9503,15 @@ int Client::lstat(const char *relpath, struct stat *stbuf,
   return 0;
 }
 
+static uint32_t client_reported_blksize(CephContext *cct, const Inode *in)
+{
+  const uint64_t configured = cct->_conf.get_val<uint64_t>("client_stat_blksize");
+  if (configured > 0) {
+    return static_cast<uint32_t>(configured);
+  }
+  return std::max<uint32_t>(in->layout.stripe_unit, 4096U);
+}
+
 int Client::fill_stat(Inode *in, struct stat *st, frag_info_t *dirstat, nest_info_t *rstat)
 {
   ldout(cct, 10) << __func__ << " on " << *in << dendl;
@@ -9567,7 +9576,7 @@ int Client::fill_stat(Inode *in, struct stat *st, frag_info_t *dirstat, nest_inf
 #endif
   }
 #ifndef _WIN32
-  st->st_blksize = std::max<uint32_t>(in->layout.stripe_unit, 4096);
+  st->st_blksize = client_reported_blksize(cct, in);
 #endif
 
   if (dirstat)
@@ -9592,7 +9601,7 @@ void Client::fill_statx(Inode *in, unsigned int mask, struct ceph_statx *stx)
 
   /* These are always considered to be available */
   stx->stx_dev = in->snapid;
-  stx->stx_blksize = std::max<uint32_t>(in->layout.stripe_unit, 4096);
+  stx->stx_blksize = client_reported_blksize(cct, in);
 
   /* Type bits are always set, even when CEPH_STATX_MODE is not */
   stx->stx_mode = S_IFMT & in->mode;
