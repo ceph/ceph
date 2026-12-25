@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    dashboard:
+      notes:
+        - |
+          The URL of each Ceph Object Gateway that the dashboard connects to
+          can now be set explicitly, with
+          `ceph dashboard set-rgw-endpoint <gateway_id> <url>` (setting
+          `RGW_API_ENDPOINTS`). While any URL is set, the dashboard connects only to
+          the gateways it names, at those URLs. Otherwise it uses the address, port
+          and scheme that each gateway registers in the manager's service map, as
+          before.
