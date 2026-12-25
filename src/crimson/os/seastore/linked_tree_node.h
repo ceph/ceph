@@ -314,6 +314,9 @@ class ParentNode {
    * 	d. copy_sources contains the set of stable nodes at the same tree-level(only
    * 	   its "prior_instance" if the node is the result of a rewrite), with which
    * 	   the lba range of this node overlaps.
+   * 	e. if this transaction moved the tree to new laddrs, prior_instance and
+   * 	   copy_sources are empty. Null child pointers are resolved by laddr
+   * 	   and linked to the pending node, see has_stable_source().
    * 4. EXIST_CLEAN and EXIST_MUTATION_PENDING belong to 3 above (except that they
    * 	cannot be rewritten) because their parents must be mutated upon remapping.
    */
@@ -371,7 +374,7 @@ public:
     if (is_valid_child_ptr(child)) {
       return etvr.get_extent_viewable_by_trans<ChildT>(
         t, static_cast<ChildT*>(child));
-    } else if (me.is_pending()) {
+    } else if (me.has_stable_source()) {
       auto &sparent = me.get_stable_for_key(key);
       auto spos = sparent.lower_bound(key).get_offset();
       auto child = sparent.children[spos];
@@ -391,8 +394,9 @@ public:
     assert(pos < me.get_size());
     assert(pos < children.capacity());
     assert(child);
-    ceph_assert(me.is_stable());
-    assert(child->_is_stable());
+    // The nodes of a tree that this transaction has moved are all pending
+    ceph_assert(me.is_stable() || !me.has_stable_source());
+    assert(child->_is_stable() == me.is_stable());
     if (unlikely(children[pos] != nullptr)) {
       assert(is_valid_child_ptr(children[pos]));
     }
@@ -597,6 +601,16 @@ protected:
     }
   }
 
+  // Whether there are stable nodes to resolve the absent children of this
+  // pending node from. There are none if this transaction has moved the tree
+  // to new laddrs (see TransactionManager::move_region()): its nodes are new,
+  // and the children of the old nodes belong to the old laddrs.
+  bool has_stable_source() const {
+    auto &me = down_cast();
+    return me.is_mutation_pending() ||
+      (me.is_pending() && !copy_sources.empty());
+  }
+
   T& get_stable_for_key(node_key_t key) const {
     auto &me = down_cast();
     ceph_assert(me.is_pending());
@@ -627,7 +641,8 @@ protected:
       copy_src->add_copy_dest(t, &dest);
       dest.copy_sources.emplace(copy_src);
     } else {
-      ceph_assert(src.is_initial_pending());
+      // empty if src is a node of a moved tree, see has_stable_source()
+      ceph_assert(src.is_pending());
       for (auto &cs : src.copy_sources) {
 	cs->add_copy_dest(t, &dest);
       }

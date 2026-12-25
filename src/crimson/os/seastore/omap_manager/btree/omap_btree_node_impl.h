@@ -85,7 +85,11 @@ struct OMapInnerNode
       return;
     }
     if (unlikely(!is_seen_by_users())) {
-      ceph_assert(is_rewrite());
+      if (!is_rewrite()) {
+	// a moved node (see TransactionManager::move_region()) that this
+	// transaction has not read: it has no tree pointers to fix.
+	return;
+      }
       auto &prior = *get_prior_instance()->template cast<OMapInnerNode>();
       if (!prior.is_seen_by_users()) {
 	return;
@@ -157,6 +161,12 @@ struct OMapInnerNode
   }
 
   void on_clean_read() final {
+    this->sync_children_capacity();
+  }
+
+  void do_on_copy_content() final {
+    // The children move too, so do not take the pointers to the old ones.
+    // get_child_node() loads and links each moved child by laddr.
     this->sync_children_capacity();
   }
 
@@ -349,7 +359,11 @@ struct OMapLeafNode
       return;
     }
     if (unlikely(!is_seen_by_users())) {
-      ceph_assert(is_rewrite());
+      if (!is_rewrite()) {
+	// a moved node (see TransactionManager::move_region()) that this
+	// transaction has not read: it has no tree pointers to fix.
+	return;
+      }
       auto &prior = *get_prior_instance()->template cast<OMapLeafNode>();
       if (!prior.is_seen_by_users()) {
 	return;

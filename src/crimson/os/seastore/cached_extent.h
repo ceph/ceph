@@ -511,6 +511,31 @@ public:
   }
 
   /**
+   * copy_content
+   *
+   * Fill this new extent with the current content of e. Unlike rewrite(),
+   * this extent does not replace e: it has no prior instance and takes no
+   * state (for example, tree pointers) other than the content.
+   */
+  void copy_content(CachedExtent &e) {
+    assert(is_initial_pending());
+    assert(!prior_instance);
+    assert(e.is_valid());
+    assert(e.is_fully_loaded());
+    assert(e.get_length() == get_length());
+    e.get_bptr().copy_out(0, get_length(), get_bptr().c_str());
+    set_modify_time(e.get_modify_time());
+    on_copy_content();
+  }
+
+  /**
+   * on_copy_content
+   *
+   * Called after copy_content() has filled the buffer.
+   */
+  virtual void on_copy_content() {}
+
+  /**
    * on_rewrite
    *
    * Called when this extent is rewriting another one.
@@ -1557,6 +1582,15 @@ public:
     assert(!seen_by_users);
     seen_by_users = true;
   }
+
+  // This new extent holds the content of an extent that moved to another
+  // laddr. The next user must initialize it, as if it was read from disk.
+  void on_copy_content() final {
+    seen_by_users = false;
+    do_on_copy_content();
+  }
+
+  virtual void do_on_copy_content() {}
 
   bool has_laddr() const {
     return laddr != L_ADDR_NULL;
