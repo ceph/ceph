@@ -133,6 +133,7 @@ public:
 };
 
 class RGWListBuckets_ObjStore_S3 : public RGWListBuckets_ObjStore {
+  bool paginated{false};
 public:
   RGWListBuckets_ObjStore_S3() {}
   ~RGWListBuckets_ObjStore_S3() override {}
