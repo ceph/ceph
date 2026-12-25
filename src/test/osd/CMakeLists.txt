@@ -76,6 +76,14 @@ add_executable(unittest_purged_snaps
 add_ceph_unittest(unittest_purged_snaps)
 target_link_libraries(unittest_purged_snaps global)
 
+# unittest_pg_requeue
+add_executable(unittest_pg_requeue
+  test_pg_requeue.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_pg_requeue)
+target_link_libraries(unittest_pg_requeue osd os global ${CMAKE_DL_LIBS} mon ${BLKID_LIBRARIES})
+
 # unittest_ecbackend_l (legacy EC)
 add_executable(unittest_ecbackend_l
   TestECBackendL.cc
@@ -319,6 +327,7 @@ set(OSD_UNITTESTS
   unittest_peeringstate
   unittest_pg_transaction
   unittest_pglog
+  unittest_pg_requeue
   unittest_scrubber_be
 )
 
