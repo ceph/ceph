@@ -17,6 +17,7 @@ from textwrap import dedent
 
 from teuthology.exceptions import CommandFailedError
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from tasks.cephfs.filesystem import ObjectNotFound
 
 import struct
 
@@ -432,3 +433,147 @@ class TestForwardScrub(CephFSTestCase):
                 "damage", "ls", '--format=json-pretty'))
         self.assertEqual(len(damage), 0)
         self.wait_until_true(lambda: not self._is_MDS_damage(), timeout=100)
+
+
+class TestScrubBacktraceRace(CephFSTestCase):
+    """
+    Scrub reads an inode's on-disk backtrace and checks it later.  A
+    backtrace write that completes in between must not make an outdated
+    read look like damage.  mds_inject_scrub_backtrace_delay holds the
+    check back so that the write can be made to complete in between.
+    """
+    MDSS_REQUIRED = 1
+    CHECK_DELAY = 20
+
+    def _damage_ls(self):
+        return self.fs.rank_tell(["damage", "ls"])
+
+    def _is_dirty_parent(self, ino):
+        out = self.fs.rank_tell(["dump", "inode", str(ino)])
+        return "dirtyparent" in out.get("states", [])
+
+    def _backtrace_fetches(self):
+        return self.perf_dump()["mds"]["scrub_backtrace_fetch"]
+
+    def _scrub_with_write_in_window(self, path, in_window):
+        """
+        Start a scrub of path, wait until it has read the on-disk
+        backtrace, run in_window() while the check of what was read is
+        held back, and return the damage table once the scrub is done.
+        """
+        key = "mds_inject_scrub_backtrace_delay"
+        self.config_set("mds", key, self.CHECK_DELAY)
+        self.addCleanup(self.config_rm, "mds", key)
+
+        fetches = self._backtrace_fetches()
+        out = self.fs.run_scrub(["start", path])
+        self.assertEqual(out["return_code"], 0)
+        tag = out["scrub_tag"]
+        self.wait_until_true(lambda: self._backtrace_fetches() > fetches,
+                             timeout=30)
+
+        in_window()
+
+        # the check must not have run yet, else in_window() was not
+        # between the read and the check
+        self.assertIn(tag, self.fs.get_scrub_status()["scrubs"])
+        self.assertTrue(self.fs.wait_until_scrub_complete(
+            tag=tag, sleep=5, timeout=self.CHECK_DELAY * 6))
+        return self._damage_ls()
+
+    def _flush_and_check_backtrace(self, ino, dnames):
+        self.fs.flush()
+        self.assertFalse(self._is_dirty_parent(ino))
+        bt = self.fs.read_backtrace(ino)
+        self.assertEqual(dnames, [a['dname'] for a in bt['ancestors']])
+
+    def test_new_file_backtrace_written_during_scrub(self):
+        """
+        No backtrace on disk when scrub reads it; it is written before
+        the check.
+        """
+        self.mount_a.run_shell(["mkdir", "d"])
+        self.fs.flush()
+        self.mount_a.run_shell(["touch", "d/f"])
+        ino = self.mount_a.path_to_ino("d/f")
+        # the create is marked dirty-parent when its journal entry is
+        # safe, which may come after the early reply
+        self.wait_until_true(lambda: self._is_dirty_parent(ino), timeout=30)
+        with self.assertRaises(ObjectNotFound):
+            self.fs.read_backtrace(ino)
+
+        damage = self._scrub_with_write_in_window(
+            "/d/f", lambda: self._flush_and_check_backtrace(ino, ['f', 'd']))
+        self.assertEqual(damage, [])
+
+    def test_renamed_file_backtrace_written_during_scrub(self):
+        """
+        The old backtrace is on disk when scrub reads it after a rename;
+        the new one is written before the check.
+        """
+        self.mount_a.run_shell(["mkdir", "a", "b"])
+        self.mount_a.run_shell(["touch", "a/f"])
+        ino = self.mount_a.path_to_ino("a/f")
+        self.fs.flush()
+        self.mount_a.run_shell(["mv", "a/f", "b/g"])
+        self.wait_until_true(lambda: self._is_dirty_parent(ino), timeout=30)
+        bt = self.fs.read_backtrace(ino)
+        self.assertEqual(['f', 'a'], [a['dname'] for a in bt['ancestors']])
+
+        damage = self._scrub_with_write_in_window(
+            "/b/g", lambda: self._flush_and_check_backtrace(ino, ['g', 'b']))
+        self.assertEqual(damage, [])
+
+    def test_rename_after_backtrace_read(self):
+        """
+        The backtrace is clean when scrub reads it; the file is renamed
+        and the new backtrace written before the check.
+        """
+        self.mount_a.run_shell(["mkdir", "a", "b"])
+        self.mount_a.run_shell(["touch", "a/f"])
+        ino = self.mount_a.path_to_ino("a/f")
+        self.fs.flush()
+        self.assertFalse(self._is_dirty_parent(ino))
+
+        def rename_and_flush():
+            self.mount_a.run_shell(["mv", "a/f", "b/g"])
+            self.wait_until_true(lambda: self._is_dirty_parent(ino),
+                                 timeout=30)
+            self._flush_and_check_backtrace(ino, ['g', 'b'])
+
+        damage = self._scrub_with_write_in_window("/a/f", rename_and_flush)
+        self.assertEqual(damage, [])
+
+    def test_undecodable_backtrace_rewritten_during_scrub(self):
+        """
+        An undecodable backtrace is on disk when scrub reads it, with a
+        rename pending; the new backtrace is written before the check.
+        """
+        self.mount_a.run_shell(["mkdir", "a", "b"])
+        self.mount_a.run_shell(["touch", "a/f"])
+        ino = self.mount_a.path_to_ino("a/f")
+        self.fs.flush()
+        self.fs._write_data_xattr(ino, "parent", "not a backtrace")
+        self.mount_a.run_shell(["mv", "a/f", "b/g"])
+        self.wait_until_true(lambda: self._is_dirty_parent(ino), timeout=30)
+
+        damage = self._scrub_with_write_in_window(
+            "/b/g", lambda: self._flush_and_check_backtrace(ino, ['g', 'b']))
+        self.assertEqual(damage, [])
+
+    def test_damaged_backtrace_still_reported(self):
+        """
+        A damaged backtrace of a clean inode is still reported when the
+        check is held back and nothing is written in between.
+        """
+        self.mount_a.run_shell(["mkdir", "a"])
+        self.mount_a.run_shell(["touch", "a/f"])
+        ino = self.mount_a.path_to_ino("a/f")
+        self.fs.flush()
+        self.assertFalse(self._is_dirty_parent(ino))
+        self.fs._write_data_xattr(ino, "parent", "not a backtrace")
+
+        damage = self._scrub_with_write_in_window("/a/f", lambda: None)
+        self.assertEqual(1, len(damage))
+        self.assertEqual("backtrace", damage[0]["damage_type"])
+        self.assertEqual(ino, damage[0]["ino"])

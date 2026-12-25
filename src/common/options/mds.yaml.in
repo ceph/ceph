@@ -1217,6 +1217,19 @@ options:
   fmt_desc: probabilistically inject corrupt CDentry::first at rename
   flags:
   - runtime
+- name: mds_inject_scrub_backtrace_delay
+  type: float
+  level: dev
+  desc: Delay the scrub check of an inode's backtrace after it was read
+  long_desc: Testing only. Scrub waits this many seconds between reading
+    an inode's on-disk backtrace and comparing it with the in-memory one,
+    to widen the window in which a backtrace write can complete in
+    between. 0 disables the delay.
+  default: 0.0
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_inject_journal_corrupt_dentry_first
   type: float
   level: dev
