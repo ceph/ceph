@@ -56,6 +56,7 @@ void DataScan::usage()
     << "    --force-pool: use data pool even if it is not in FSMap\n"
     << "    --worker_m: Maximum number of workers\n"
     << "    --worker_n: Worker number, range 0-(worker_m-1)\n"
+    << "    --progress_update_interval: Seconds between progress updates (console and ceph -s)\n"
     << "\n"
     << "  cephfs-data-scan scan_frags [--force-corrupt]\n"
     << "  cephfs-data-scan cleanup [<data pool name>]\n"
@@ -87,21 +88,23 @@ bool DataScan::parse_kwarg(
     return true;
   } else if (arg == std::string("--worker_n")) {
     std::string err;
-    worker_n = strict_strtoll(val.c_str(), 10, &err);
-    if (!err.empty()) {
+    long long n = strict_strtoll(val.c_str(), 10, &err);
+    if (!err.empty() || n < 0) {
       std::cerr << "Invalid worker number '" << val << "'" << std::endl;
       *r = -EINVAL;
       return false;
     }
+    worker_n = n;
     return true;
   } else if (arg == std::string("--worker_m")) {
     std::string err;
-    worker_m = strict_strtoll(val.c_str(), 10, &err);
-    if (!err.empty()) {
+    long long m = strict_strtoll(val.c_str(), 10, &err);
+    if (!err.empty() || m <= 0) {
       std::cerr << "Invalid worker count '" << val << "'" << std::endl;
       *r = -EINVAL;
       return false;
     }
+    worker_m = m;
     return true;
   } else if (arg == std::string("--filter-tag")) {
     filter_tag = val;
@@ -121,12 +124,14 @@ bool DataScan::parse_kwarg(
     return true;
   } else if (arg == std::string("--progress_update_interval")) {
     std::string err;
-    progress_update_interval = std::chrono::seconds(strict_strtoll(val.c_str(), 10, &err));
-    if (!err.empty()) {
+    long long seconds = strict_strtoll(val.c_str(), 10, &err);
+    if (!err.empty() || seconds <= 0) {
       std::cerr << "Invalid progress update interval '" << val << "'" << std::endl;
       *r = -EINVAL;
       return false;
     }
+    progress_update_interval = std::chrono::seconds(seconds);
+    progress_update_interval_set = true;
     return true;
   } else {
     return false;
@@ -230,6 +235,16 @@ int DataScan::main(const std::vector<const char*> &args)
 
     // Fall through: unhandled
     std::cerr << "Unknown argument '" << *i << "'" << std::endl;
+    return -EINVAL;
+  }
+
+  // object_list_slice() divides by worker_m; n must be in [0, m).
+  if (worker_m == 0) {
+    std::cerr << "--worker_m must be greater than 0" << std::endl;
+    return -EINVAL;
+  }
+  if (worker_n >= worker_m) {
+    std::cerr << "--worker_n must be in range 0-(worker_m-1)" << std::endl;
     return -EINVAL;
   }
 
@@ -580,10 +595,20 @@ int parse_oid(const std::string &oid, uint64_t *inode_no, uint64_t *obj_id)
 std::string
 DataScan::get_progress_operation_name(std::string_view op_name) const
 {
+  const auto fs_name =
+      fsmap->get_filesystem(fscid).get_mds_map().get_fs_name();
   if (worker_m > 1) {
-        return fmt::format("{} {}/{}", op_name, worker_n, worker_m);
-  } else {
-    return std::string(op_name);
+    return fmt::format("{} {} {}/{}", op_name, fs_name, worker_n, worker_m);
+  }
+  return fmt::format("{} {}", op_name, fs_name);
+}
+
+void
+DataScan::enable_progress_tracker(ProgressTracker& tracker) const
+{
+  tracker.set_enable_progress_update(true);
+  if (progress_update_interval_set) {
+    tracker.set_progress_update_interval(progress_update_interval);
   }
 }
 
@@ -597,7 +622,7 @@ int DataScan::scan_extents()
 
   uint64_t total_objects = get_pool_objects(data_ios);
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_extents"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   progress_tracker->start(total_objects);
 
   for (auto ioctx : data_ios) {
@@ -655,6 +680,7 @@ int DataScan::scan_extents()
       return r;
     });
     if (r < 0) {
+      progress_tracker->fail(cpp_strerror(r));
       return r;
     }
   }
@@ -861,7 +887,7 @@ int DataScan::scan_inodes()
 
   uint64_t total_objects = get_pool_objects({&data_io});
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_inodes"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   progress_tracker->start(total_objects);
 
   r = forall_objects(
@@ -1150,6 +1176,9 @@ int DataScan::scan_inodes()
 
         return r;
       });
+  if (r < 0) {
+    progress_tracker->fail(cpp_strerror(r));
+  }
   return r;
 }
 
@@ -1157,11 +1186,11 @@ int DataScan::cleanup()
 {
   uint64_t total_objects = get_pool_objects({&data_io});
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_cleanup"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   progress_tracker->start(total_objects);
 
   // We are looking for only zeroth object
-  return forall_objects(
+  int r = forall_objects(
       data_io, true,
       [this, &progress_tracker, &total_objects](
           std::string const& oid, uint64_t obj_name_ino,
@@ -1182,6 +1211,10 @@ int DataScan::cleanup()
 
         return r;
       });
+  if (r < 0) {
+    progress_tracker->fail(cpp_strerror(r));
+  }
+  return r;
 }
 
 bool DataScan::valid_ino(inodeno_t ino) const
@@ -1208,10 +1241,17 @@ int DataScan::scan_links()
   uint64_t total_objects = get_metadata_pool_objects(metadata_io, false);
 
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_links"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   // Since scan_links processes each object twice (SCAN_INOS + CHECK_LINK phases),
   // we'll track total iterations as 2 * object_count
   progress_tracker->start(total_objects * 2);
+
+  auto done = [&](int r) -> int {
+    if (r < 0) {
+      progress_tracker->fail(cpp_strerror(r));
+    }
+    return r;
+  };
 
   interval_set<uint64_t> used_inos;
   map<inodeno_t, int> remote_links;
@@ -1290,11 +1330,19 @@ int DataScan::scan_links()
 
       dout(10) << "step " << step << ": handling object " << oid << dendl;
 
+      // Progress total is metadata_objects * 2 (one pass per step). Count
+      // each pool object once per step, including non-dirfrag oids.
+      auto bump_progress = [&] {
+        progress_tracker->increment();
+        progress_tracker->display_progress();
+      };
+
       uint64_t dir_ino = 0;
       uint64_t frag_id = 0;
       int r = parse_oid(oid, &dir_ino, &frag_id);
       if (r == -EINVAL) {
         dout(10) << "Not a dirfrag: '" << oid << "'" << dendl;
+        bump_progress();
         continue;
       } else {
         // parse_oid can only do 0 or -EINVAL
@@ -1303,6 +1351,7 @@ int DataScan::scan_links()
 
       if (!valid_ino(dir_ino)) {
         dout(10) << "Not a dirfrag (invalid ino): '" << oid << "'" << dendl;
+        bump_progress();
         continue;
       }
 
@@ -1311,7 +1360,7 @@ int DataScan::scan_links()
       if (r < 0) {
         derr << "Error getting omap from '" << oid << "': " << cpp_strerror(r)
              << dendl;
-        return r;
+        return done(r);
       }
 
       for (auto& p : items) {
@@ -1499,16 +1548,15 @@ int DataScan::scan_links()
           } else {
             derr << "Invalid tag char '" << dentry_type << "' dentry 0x"
                  << dir_ino << std::dec << "/" << dname << dendl;
-            return -EINVAL;
+            return done(-EINVAL);
           }
         } catch (const buffer::error& err) {
           derr << "Error decoding dentry 0x" << std::hex << dir_ino << std::dec
                << "/" << dname << dendl;
-          return -EINVAL;
+          return done(-EINVAL);
         }
-        progress_tracker->increment();
-        progress_tracker->display_progress();
       }
+      bump_progress();
     }
   }
 
@@ -1633,7 +1681,7 @@ int DataScan::scan_links()
     int r = metadata_io.omap_rm_keys(frag_oid.name, p.second);
     if (r != 0) {
       derr << "Error removing duplicated dentries from " << p.first << dendl;
-      return r;
+      return done(r);
     }
   }
   to_remove.clear();
@@ -1661,7 +1709,7 @@ int DataScan::scan_links()
     r = metadata_driver->inject_linkage(
         p.second.dirino, p.second.name, p.second.frag, inode, first);
     if (r < 0)
-      return r;
+      return done(r);
   }
 
   dout(10) << "processing " << injected_inos.size() << " injected_inos"
@@ -1692,7 +1740,7 @@ int DataScan::scan_links()
     r = metadata_driver->inject_linkage(
         p.second.dirino, p.second.name, p.second.frag, inode, first);
     if (r < 0)
-      return r;
+      return done(r);
   }
 
   dout(10) << "updating inotable" << dendl;
@@ -1711,7 +1759,7 @@ int DataScan::scan_links()
     if (dirty) {
       r = metadata_driver->save_table(&inotable);
       if (r < 0)
-        return r;
+        return done(r);
     }
   }
 
@@ -1731,7 +1779,7 @@ int DataScan::scan_links()
     if (dirty) {
       r = metadata_driver->save_table(&snaptable);
       if (r < 0)
-        return r;
+        return done(r);
     }
   }
   return 0;
@@ -1741,7 +1789,7 @@ int DataScan::scan_frags()
 {
   uint64_t total_objects = get_metadata_pool_objects(metadata_io, true);
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_frags"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   progress_tracker->start(total_objects);
 
   bool roots_present;
@@ -1749,16 +1797,18 @@ int DataScan::scan_frags()
   if (r != 0) {
     derr << "Unexpected error checking roots: '"
       << cpp_strerror(r) << "'" << dendl;
+    progress_tracker->fail(cpp_strerror(r));
     return r;
   }
 
   if (!roots_present) {
     std::cerr << "Some or all system inodes are absent.  Run 'init' from "
       "one node before running 'scan_inodes'" << std::endl;
+    progress_tracker->fail(cpp_strerror(-EIO));
     return -EIO;
   }
 
-  return forall_objects(metadata_io, true, [this, &progress_tracker, &total_objects](
+  r = forall_objects(metadata_io, true, [this, &progress_tracker, &total_objects](
         std::string const &oid,
         uint64_t obj_name_ino,
         uint64_t obj_name_offset) -> int
@@ -1907,6 +1957,10 @@ int DataScan::scan_frags()
 
     return r;
   });
+  if (r < 0) {
+    progress_tracker->fail(cpp_strerror(r));
+  }
+  return r;
 }
 
 int MetadataTool::read_fnode(
