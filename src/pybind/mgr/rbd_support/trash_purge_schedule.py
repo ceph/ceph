@@ -236,7 +236,10 @@ class TrashPurgeScheduleHandler:
 
         # TODO: optimize to rebuild only affected part of the queue
         with self.lock:
-            self.schedules.add(level_spec, interval, start_time)
+            if not self.schedules.add(level_spec, interval, start_time):
+                # not an error, so that a retried or duplicate command
+                # still succeeds
+                return 0, "", "schedule already exists"
             self.rebuild_queue()
         return 0, "", ""
 
@@ -250,7 +253,10 @@ class TrashPurgeScheduleHandler:
 
         # TODO: optimize to rebuild only affected part of the queue
         with self.lock:
-            self.schedules.remove(level_spec, interval, start_time)
+            if not self.schedules.remove(level_spec, interval, start_time):
+                # not an error, so that a retried or duplicate command
+                # still succeeds
+                return 0, "", "schedule does not exist"
             self.rebuild_queue()
         return 0, "", ""
 
