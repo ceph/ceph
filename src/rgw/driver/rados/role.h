@@ -64,6 +64,13 @@ int remove(const DoutPrefixProvider* dpp, optional_yield y,
            const RGWZoneParams& zone, std::string_view tenant,
            const rgw_account_id& account, std::string_view name);
 
+/// Remove a specific role version by id, including its name/path objects
+/// only while they still reference that role id.
+int remove(const DoutPrefixProvider* dpp, optional_yield y,
+           librados::Rados& rados, RGWSI_SysObj& sysobj, RGWSI_MDLog* mdlog,
+           const RGWZoneParams& zone, const RGWRoleInfo& info,
+           RGWObjVersionTracker& objv);
+
 /// Return a paginated listing of roles for the given tenant.
 int list_tenant(const DoutPrefixProvider* dpp, optional_yield y,
                 RGWSI_SysObj& sysobj, const RGWZoneParams& zone,
