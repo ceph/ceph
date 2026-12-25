@@ -4045,6 +4045,7 @@ public:
     if (try_etag_verify) {
       ret = rgw::putobj::create_etag_verifier(dpp, cct, filter, manifest_bl,
                                               compression_info,
+                                              get_str_attribute(src_attrs, RGW_ATTR_ETAG),
                                               etag_verifier);
       if (ret < 0) {
         ldpp_dout(dpp, 4) << "failed to initial etag verifier, "
