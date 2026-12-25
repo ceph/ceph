@@ -1105,6 +1105,12 @@ previous state of the export where possible.
    mentioned in the JSON file as it is auto-generated for CephFS exports.  It
    is auto-generated in the format ``nfs.<cluster_id>.<fs_name>.<hash_id>``.
 
+.. note:: An export is identified by its ``export_id``.  Keeping the
+   ``export_id`` and changing the ``pseudo_path`` therefore moves that export
+   to the new pseudo path, and the old pseudo path no longer exists.  The
+   ``ceph nfs export apply`` output reports the pseudo path the export was
+   moved away from.
+
 .. prompt:: bash #
 
    ceph nfs export apply mynfs -i update_cephfs_export.json

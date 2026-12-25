@@ -647,6 +647,15 @@ class Export:
             if trans.upper() not in valid_transport:
                 raise NFSInvalidOperation(f'{trans} is not a valid transport protocol')
 
+        # NFSv4 is not defined over UDP, so an NFSv4-only export left with UDP
+        # as its only transport can never be mounted
+        if (self.protocols and all(p == 4 for p in self.protocols)
+                and self.transports
+                and all(t.upper() == "UDP" for t in self.transports)):
+            raise NFSInvalidOperation(
+                'UDP is the only transport of an NFSv4-only export, which can '
+                'never be mounted; add TCP or RDMA, or also enable NFSv3')
+
         for client in self.clients:
             if client.squash:
                 _validate_squash(client.squash)
