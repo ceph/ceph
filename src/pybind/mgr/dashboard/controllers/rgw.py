@@ -1026,12 +1026,12 @@ class RgwUser(RgwRESTController):
 
     @EndpointDoc("Display RGW Users",
                  parameters={
-                     'detailed': (bool, "If true, returns complete user details for each user. "
-                                  "If false, returns only the list of usernames.")
+                     'detailed': (str, "If 'true', returns complete user details for each user. "
+                                  "If 'brief', returns only uid and account_id for each user. "
+                                  "If 'false', returns only the list of usernames.")
                  },
                  responses={200: RGW_USER_SCHEMA})
-    def list(self, daemon_name=None, detailed: bool = False):
-        detailed = str_to_bool(detailed)
+    def list(self, daemon_name=None, detailed: str = 'false'):
         users = []  # type: List[Union[str, Dict[str, Any]]]
         marker = None
         while True:
@@ -1039,11 +1039,20 @@ class RgwUser(RgwRESTController):
             if marker:
                 params['marker'] = marker
             result = self.proxy(daemon_name, 'GET', 'user?list', params)
-            if detailed:
+            if str_to_bool(detailed):
                 for user in result['keys']:
                     users.append(self._get(user, daemon_name=daemon_name, stats=False))
                 return users
-            users.extend(result['keys'])
+            if detailed == 'brief':
+                for user in result['keys']:
+                    user_info = self.proxy(daemon_name, 'GET', 'user',
+                                          {'uid': user, 'stats': False})
+                    users.append({
+                        'uid': user_info.get('full_user_id', user),
+                        'account_id': user_info.get('account_id', '')
+                    })
+            else:
+                users.extend(result['keys'])
             if not result['truncated']:
                 break
             # Make sure there is a marker.

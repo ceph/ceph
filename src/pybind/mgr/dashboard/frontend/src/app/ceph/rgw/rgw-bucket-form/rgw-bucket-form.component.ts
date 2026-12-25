@@ -206,7 +206,7 @@ export class RgwBucketFormComponent extends CdForm implements OnInit, AfterViewC
 
   ngOnInit() {
     const promises = {
-      owners: this.rgwUserService.enumerate(true),
+      owners: this.rgwUserService.enumerate('brief'),
       accounts: this.rgwAccountsService.list()
     };
     this.multisiteStatus$ = this.rgwMultisiteService.status();

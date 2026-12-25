@@ -44,7 +44,7 @@ export class RgwUserService {
    * Get the list of usernames.
    * @return {Observable<string[]>}
    */
-  enumerate(detailed: boolean = false) {
+  enumerate(detailed: boolean | string = false) {
     return this.rgwDaemonService.request((params: HttpParams) => {
       params = params.append('detailed', detailed);
       return this.http.get(this.url, { params });
