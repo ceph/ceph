@@ -3448,10 +3448,12 @@ int object_map_resize(cls_method_context_t hctx, bufferlist *in, bufferlist *out
     object_map.resize(object_count);
   } else if (object_count > orig_object_map_size) {
     object_map.resize(object_count);
-    auto it = object_map.begin() + orig_object_map_size;
-    auto end_it = object_map.end();
-    for (; it != end_it; ++it) {
-      *it = default_state;
+    if (default_state != 0) {
+      auto it = object_map.begin() + orig_object_map_size;
+      auto end_it = object_map.end();
+      for (; it != end_it; ++it) {
+        *it = default_state;
+      }
     }
   }
 

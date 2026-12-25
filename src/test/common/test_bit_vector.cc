@@ -44,6 +44,70 @@ TYPED_TEST(BitVectorTest, resize) {
     size / elements_per_byte)));
 }
 
+TYPED_TEST(BitVectorTest, resize_shrink_then_grow_zeroes_tail) {
+  typename TestFixture::bit_vector_t bit_vector;
+  const uint8_t max_val = (1 << bit_vector.BIT_COUNT) - 1;
+
+  bit_vector.resize(10);
+  for (uint64_t i = 0; i < bit_vector.size(); ++i) {
+    bit_vector[i] = max_val;
+  }
+
+  // Shrink to a non-byte-aligned size, leaving non-zero bits in the tail
+  // of the last byte, then grow within the same byte and across bytes.
+  bit_vector.resize(5);
+  bit_vector.resize(7);
+  for (uint64_t i = 0; i < 5; ++i) {
+    ASSERT_EQ(max_val, bit_vector[i]);
+  }
+  for (uint64_t i = 5; i < 7; ++i) {
+    ASSERT_EQ(0u, bit_vector[i]);
+  }
+
+  bit_vector.resize(12);
+  for (uint64_t i = 0; i < 5; ++i) {
+    ASSERT_EQ(max_val, bit_vector[i]);
+  }
+  for (uint64_t i = 5; i < 12; ++i) {
+    ASSERT_EQ(0u, bit_vector[i]);
+  }
+}
+
+TYPED_TEST(BitVectorTest, resize_copy_does_not_mutate_original) {
+  typename TestFixture::bit_vector_t orig;
+  const uint8_t max_val = (1 << orig.BIT_COUNT) - 1;
+
+  orig.resize(8);
+  for (uint64_t i = 0; i < orig.size(); ++i) {
+    orig[i] = max_val;
+  }
+
+  typename TestFixture::bit_vector_t copy(orig);
+  copy.resize(5);
+  copy.resize(7);
+
+  for (uint64_t i = 0; i < 5; ++i) {
+    ASSERT_EQ(max_val, copy[i]);
+  }
+  for (uint64_t i = 5; i < 7; ++i) {
+    ASSERT_EQ(0u, copy[i]);
+  }
+  for (uint64_t i = 0; i < orig.size(); ++i) {
+    ASSERT_EQ(max_val, orig[i]);
+  }
+}
+
+TYPED_TEST(BitVectorTest, resize_moved_from) {
+  typename TestFixture::bit_vector_t src;
+  src.resize(5);
+  typename TestFixture::bit_vector_t dst(std::move(src));
+  src.resize(7);
+  ASSERT_EQ(7u, src.size());
+  for (uint64_t i = 0; i < src.size(); ++i) {
+    ASSERT_EQ(0u, src[i]);
+  }
+}
+
 TYPED_TEST(BitVectorTest, clear) {
   typename TestFixture::bit_vector_t bit_vector;
 
