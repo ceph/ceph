@@ -7,6 +7,7 @@
 
 #include "librbd/migration/FileStream.h"
 #include "common/dout.h"
+#include "librbd/migration/LocalFileSource.h"
 #include "common/errno.h"
 #include "librbd/AsioEngine.h"
 #include "librbd/ImageCtx.h"
@@ -19,12 +20,6 @@
 
 namespace librbd {
 namespace migration {
-
-namespace {
-
-const std::string FILE_PATH {"file_path"};
-
-} // anonymous namespace
 
 #ifdef BOOST_ASIO_HAS_POSIX_STREAM_DESCRIPTOR
 
@@ -136,21 +131,28 @@ FileStream<I>::~FileStream() {
 
 template <typename I>
 void FileStream<I>::open(Context* on_finish) {
-  auto& file_path_value = m_json_object[FILE_PATH];
-  if (file_path_value.type() != json_spirit::str_type) {
-    lderr(m_cct) << "failed to locate '" << FILE_PATH << "' key" << dendl;
-    on_finish->complete(-EINVAL);
+  std::string canonical_path;
+  int r = resolve_file_source(m_cct, m_json_object, &canonical_path);
+  if (r < 0) {
+    on_finish->complete(r);
     return;
   }
 
-  auto& file_path = file_path_value.get_str();
-  ldout(m_cct, 10) << "file_path=" << file_path << dendl;
+  ldout(m_cct, 10) << "file_path=" << canonical_path << dendl;
 
-  m_file_no = ::open(file_path.c_str(), O_RDONLY);
+  m_file_no = ::open(canonical_path.c_str(), O_RDONLY | O_NOFOLLOW);
   if (m_file_no < 0) {
-    int r = -errno;
-    lderr(m_cct) << "failed to open file '" << file_path << "': "
+    r = -errno;
+    lderr(m_cct) << "failed to open file '" << canonical_path << "': "
                  << cpp_strerror(r) << dendl;
+    on_finish->complete(r);
+    return;
+  }
+
+  r = confirm_file_source(m_cct, m_json_object, m_file_no);
+  if (r < 0) {
+    ::close(m_file_no);
+    m_file_no = -1;
     on_finish->complete(r);
     return;
   }
@@ -205,6 +207,12 @@ void FileStream<I>::read(io::Extents&& byte_extents, bufferlist* data,
 
 template <typename I>
 void FileStream<I>::open(Context* on_finish) {
+  std::string canonical_path;
+  int r = resolve_file_source(m_cct, m_json_object, &canonical_path);
+  if (r < 0) {
+    on_finish->complete(r);
+    return;
+  }
   on_finish->complete(-EIO);
 }
 

@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    rbd:
+      notes:
+        - |
+          `rbd migration prepare` for an import-only `file` source stores
+          the absolute path together with the file's inode, filesystem id, and
+          device id. A later open by the `rbd` CLI, ceph-mgr, QEMU, rbd-nbd, or
+          rbd-mirror accepts the file only when that inode matches and either the
+          device or the filesystem id matches. The device id differs across hosts
+          that mount the same NFS or SMB share; the filesystem id is compared in
+          that case. Symlink components in the path are left unresolved.

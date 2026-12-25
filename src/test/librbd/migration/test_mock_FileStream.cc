@@ -6,10 +6,12 @@
 #include "include/rbd_types.h"
 #include "common/ceph_mutex.h"
 #include "librbd/migration/FileStream.h"
+#include "librbd/migration/LocalFileSource.h"
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 #include "json_spirit/json_spirit.h"
 #include <filesystem>
+#include <system_error>
 
 namespace fs = std::filesystem;
 
@@ -51,6 +53,24 @@ public:
     TestMockFixture::TearDown();
   }
 
+  // Prepare records identity only when the stream type is "file".
+  void stamp() {
+    json_object["type"] = "file";
+    json_spirit::mObject spec;
+    spec["type"] = "raw";
+    spec["stream"] = json_object;
+    std::string encoded = json_spirit::write(spec);
+    ASSERT_EQ(0, stamp_file_source_spec(&encoded));
+    json_spirit::mValue root;
+    ASSERT_TRUE(json_spirit::read(encoded, root));
+    ASSERT_EQ(json_spirit::obj_type, root.type());
+    json_object = root.get_obj().at("stream").get_obj();
+    ASSERT_EQ(json_spirit::str_type, json_object.at("file_path").type());
+    ASSERT_EQ(json_spirit::str_type, json_object.at("file_dev").type());
+    ASSERT_EQ(json_spirit::str_type, json_object.at("file_ino").type());
+    ASSERT_EQ(json_spirit::str_type, json_object.at("file_fsid").type());
+  }
+
   std::string file_name;
   json_spirit::mObject json_object;
 };
@@ -60,6 +80,7 @@ TEST_F(TestMockMigrationFileStream, OpenClose) {
 
   bufferlist bl;
   ASSERT_EQ(0, bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
 
   MockFileStream mock_file_stream(&mock_image_ctx, json_object);
 
@@ -78,6 +99,7 @@ TEST_F(TestMockMigrationFileStream, GetSize) {
   bufferlist expect_bl;
   expect_bl.append(std::string(128, '1'));
   ASSERT_EQ(0, expect_bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
 
   MockFileStream mock_file_stream(&mock_image_ctx, json_object);
 
@@ -102,6 +124,7 @@ TEST_F(TestMockMigrationFileStream, Read) {
   bufferlist expect_bl;
   expect_bl.append(std::string(128, '1'));
   ASSERT_EQ(0, expect_bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
 
   MockFileStream mock_file_stream(&mock_image_ctx, json_object);
 
@@ -128,6 +151,7 @@ TEST_F(TestMockMigrationFileStream, SeekRead) {
   write_bl.append(std::string(64, '2'));
   write_bl.append(std::string(16, '3'));
   ASSERT_EQ(0, write_bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
 
   MockFileStream mock_file_stream(&mock_image_ctx, json_object);
 
@@ -151,18 +175,94 @@ TEST_F(TestMockMigrationFileStream, SeekRead) {
   ASSERT_EQ(0, ctx3.wait());
 }
 
-TEST_F(TestMockMigrationFileStream, DNE) {
+TEST_F(TestMockMigrationFileStream, OpenRejectedWithoutIdentity) {
+  MockTestImageCtx mock_image_ctx(*m_image_ctx);
+
+  bufferlist bl;
+  ASSERT_EQ(0, bl.write_file(file_name.c_str()));
+
+  MockFileStream mock_file_stream(&mock_image_ctx, json_object);
+
+  C_SaferCond ctx;
+  mock_file_stream.open(&ctx);
+  ASSERT_EQ(-EINVAL, ctx.wait());
+}
+
+TEST_F(TestMockMigrationFileStream, OpenRejectedWhenNothingRecorded) {
   MockTestImageCtx mock_image_ctx(*m_image_ctx);
 
   MockFileStream mock_file_stream(&mock_image_ctx, json_object);
 
   C_SaferCond ctx1;
   mock_file_stream.open(&ctx1);
-  ASSERT_EQ(-ENOENT, ctx1.wait());
+  ASSERT_EQ(-EINVAL, ctx1.wait());
 
   C_SaferCond ctx2;
   mock_file_stream.close(&ctx2);
   ASSERT_EQ(0, ctx2.wait());
+}
+
+TEST_F(TestMockMigrationFileStream, OpenMissingAfterStamp) {
+  MockTestImageCtx mock_image_ctx(*m_image_ctx);
+
+  bufferlist bl;
+  ASSERT_EQ(0, bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
+  ASSERT_TRUE(fs::remove(file_name));
+
+  MockFileStream mock_file_stream(&mock_image_ctx, json_object);
+  C_SaferCond ctx;
+  mock_file_stream.open(&ctx);
+  ASSERT_EQ(-ENOENT, ctx.wait());
+}
+
+TEST_F(TestMockMigrationFileStream, OpenRejectedWhenInodeDiffers) {
+  MockTestImageCtx mock_image_ctx(*m_image_ctx);
+
+  bufferlist bl;
+  bl.append(std::string("raw"));
+  ASSERT_EQ(0, bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
+  json_object["file_ino"] = "0";
+
+  MockFileStream mock_file_stream(&mock_image_ctx, json_object);
+  C_SaferCond ctx;
+  mock_file_stream.open(&ctx);
+  ASSERT_EQ(-EPERM, ctx.wait());
+}
+
+TEST_F(TestMockMigrationFileStream, OpenAllowsDifferentDeviceSameFilesystem) {
+  MockTestImageCtx mock_image_ctx(*m_image_ctx);
+
+  bufferlist bl;
+  bl.append(std::string("raw"));
+  ASSERT_EQ(0, bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
+  auto dev = json_object["file_dev"].get_str();
+  json_object["file_dev"] = dev == "0" ? "1" : "0";
+
+  MockFileStream mock_file_stream(&mock_image_ctx, json_object);
+  C_SaferCond ctx;
+  mock_file_stream.open(&ctx);
+  ASSERT_EQ(0, ctx.wait());
+}
+
+TEST_F(TestMockMigrationFileStream, OpenRejectedWhenDeviceAndFilesystemDiffer) {
+  MockTestImageCtx mock_image_ctx(*m_image_ctx);
+
+  bufferlist bl;
+  bl.append(std::string("raw"));
+  ASSERT_EQ(0, bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
+  auto dev = json_object["file_dev"].get_str();
+  auto fsid = json_object["file_fsid"].get_str();
+  json_object["file_dev"] = dev == "0" ? "1" : "0";
+  json_object["file_fsid"] = fsid == "0" ? "1" : "0";
+
+  MockFileStream mock_file_stream(&mock_image_ctx, json_object);
+  C_SaferCond ctx;
+  mock_file_stream.open(&ctx);
+  ASSERT_EQ(-EPERM, ctx.wait());
 }
 
 TEST_F(TestMockMigrationFileStream, SeekError) {
@@ -170,6 +270,7 @@ TEST_F(TestMockMigrationFileStream, SeekError) {
 
   bufferlist bl;
   ASSERT_EQ(0, bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
 
   MockFileStream mock_file_stream(&mock_image_ctx, json_object);
 
@@ -192,6 +293,7 @@ TEST_F(TestMockMigrationFileStream, ShortReadError) {
   bufferlist expect_bl;
   expect_bl.append(std::string(128, '1'));
   ASSERT_EQ(0, expect_bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
 
   MockFileStream mock_file_stream(&mock_image_ctx, json_object);
 
@@ -214,6 +316,7 @@ TEST_F(TestMockMigrationFileStream, ListSparseExtents) {
 
   bufferlist bl;
   ASSERT_EQ(0, bl.write_file(file_name.c_str()));
+  ASSERT_NO_FATAL_FAILURE(stamp());
 
   MockFileStream mock_file_stream(&mock_image_ctx, json_object);
 
