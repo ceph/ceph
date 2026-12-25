@@ -30,6 +30,23 @@ $content-theme: map-merge(
   )
 );
 
-.content-theme {
+/* Carbon menus are appended to <body>, outside .content-theme. */
+.content-theme,
+.cds--menu {
   @include t.theme($content-theme);
+}
+
+#resource-header-actions-menu.cds--menu {
+  width: max-content !important;
+  min-width: 12rem;
+  border: 1px solid var(--cds-border-subtle);
+
+  > cds-menu-item {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .cds--menu-item__label {
+    text-overflow: unset;
+    white-space: normal;
+  }
 }

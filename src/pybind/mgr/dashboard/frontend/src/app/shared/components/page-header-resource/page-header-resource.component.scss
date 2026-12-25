@@ -111,28 +111,3 @@
     }
   }
 }
-
-/* Menu is rendered under document.body; keep these selectors global and scope by menu id. */
-::ng-deep #resource-header-actions-menu.cds--menu {
-  width: max-content !important;
-  min-width: 12rem;
-  background-color: var(--cds-layer-01);
-}
-
-::ng-deep #resource-header-actions-menu.cds--menu > cds-menu-item {
-  grid-template-columns: minmax(0, 1fr) !important;
-}
-
-::ng-deep #resource-header-actions-menu.cds--menu .cds--menu-item__label {
-  text-overflow: unset;
-  white-space: normal;
-}
-
-::ng-deep #resource-header-actions-menu.cds--menu .cds--menu-item {
-  color: var(--cds-text-primary);
-}
-
-::ng-deep #resource-header-actions-menu.cds--menu .cds--menu-item:hover,
-::ng-deep #resource-header-actions-menu.cds--menu .cds--menu-item:focus {
-  background-color: var(--cds-background-hover) !important;
-}
