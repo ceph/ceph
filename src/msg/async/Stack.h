@@ -20,7 +20,6 @@
 
 #include "common/perf_counters.h"
 #include "common/perf_counters_key.h"
-#include "include/spinlock.h"
 #include "msg/async/Event.h"
 #include "msg/msg_types.h"
 
@@ -361,7 +360,8 @@ class Worker {
 };
 
 class NetworkStack {
-  ceph::spinlock pool_spin;
+  // not a spinlock: stop() and drain() make system calls while holding it
+  std::mutex pool_lock;
   bool started = false;
 
   std::function<void ()> add_thread(Worker* w);
