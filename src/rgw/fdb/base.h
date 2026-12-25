@@ -15,7 +15,8 @@
 #ifndef CEPH_FDB_BASE_H
  #define CEPH_FDB_BASE_H
 
-#include "fdb_errors.h"
+#include "key.h"
+#include "transaction_result.h"
 
 // Ceph uses libfmt rather than <format>:
 #include <fmt/format.h>
@@ -41,23 +42,16 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
+#include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <stop_token>
 #include <type_traits>
 #include <utility>
 
 #include <mutex>
 #include <thread>
-
-#ifdef __cpp_lib_flat_map
- #include <flat_map>
- template <typename ...Args>
- using flat_map = std::flat_map<Args...>;
-#else
- #include <boost/container/flat_map.hpp>
- template <typename ...Args>
- using flat_map = boost::container::flat_map<Args...>;
-#endif
 
 // Wrangle some forward declarations:
 namespace ceph::libfdb {
@@ -74,7 +68,7 @@ struct with_result_t final {};
 inline constexpr with_result_t with_result;
 
 struct versionstamp;
-struct watch_handle;
+class watch_handle;
 
 class key_selector;
 
@@ -86,6 +80,20 @@ using transaction_handle = std::shared_ptr<transaction>;
 
 // Serializable reads add FDB read conflicts; snapshot reads do not:
 enum struct read_mode { serializable, snapshot };
+enum struct read_conflict_mode { anchored, deferred };
+enum struct recovery_mode { uncommitted, reuse_completed };
+
+struct raw_t final {};
+inline constexpr raw_t raw;
+
+// FoundationDB's fixed key, value, and transaction size limits:
+namespace limits {
+
+inline constexpr std::size_t maximum_key_bytes = 10'000;
+inline constexpr std::size_t maximum_value_bytes = 100'000;
+inline constexpr std::size_t maximum_transaction_bytes = 10'000'000;
+
+} // namespace limits
 
 extern transaction_handle make_transaction(database_handle dbh);
 
@@ -107,6 +115,7 @@ struct future_value;
 
 inline void transaction_replay_ready(transaction& txn);
 inline void finish_version_stamps(transaction& txn, std::error_code error) noexcept;
+inline future_value take_watch_future(watch_handle&& watch);
 
 inline void transaction_set_kv_bytes(const transaction_handle& txn,
                                      byte_view key,
@@ -125,7 +134,8 @@ inline void transaction_clear_range(const transaction_handle& txn,
 
 inline void transaction_mark_conflict_range(const transaction_handle& txn,
                                             const ::ceph::libfdb::select& key_range,
-                                            FDBConflictRangeType type);
+                                            FDBConflictRangeType type,
+                                            read_conflict_mode mode = read_conflict_mode::anchored);
 
 inline future_value transaction_get_range_split_points(const transaction_handle& txn,
                                                        std::span<const std::uint8_t> bytes_begin,
@@ -141,53 +151,20 @@ inline future_value transaction_get_key(const transaction_handle& txn,
 
 inline future_value block_until_ready(future_value&& fv);
 
+inline future_value transaction_get_value(transaction&, byte_view, read_mode);
+
 [[nodiscard]] inline std::int64_t extract_int64(future_value result_owner);
 [[nodiscard]] inline std::uint64_t extract_uint64(future_value result_owner);
 
 [[nodiscard]] inline std::string extract_byte_string(future_value result_owner);
 
 [[nodiscard]] inline future_value reset_for_replay_if_needed(const transaction_handle& txn,
-                                                            std::error_code error);
+                                                            std::error_code error,
+                                                            recovery_mode mode = recovery_mode::uncommitted);
 
 } // namespace ceph::libfdb::detail
 
 namespace ceph::libfdb::concepts {
-
-// Note that "stringlikes" are not all "stringview-likes"-- such as when they can be written to:
-template <typename StringViewLikeT>
-concept stringview_convertible =
- std::convertible_to<std::remove_reference_t<StringViewLikeT> const&, std::string_view>;
-
-template <typename KeyViewT>
-concept libfdb_key_view = std::same_as<std::remove_cvref_t<KeyViewT>, std::string_view>;
-
-} // namespace ceph::libfdb::concepts
-
-namespace ceph::libfdb::detail {
-
-constexpr std::string_view libfdb_key_view(const concepts::stringview_convertible auto& key)
-{
- return std::string_view(key);
-}
-
-template <typename KeyT>
-concept libfdb_key_like =
- requires(const KeyT& key) {
-  { libfdb_key_view(key) } -> std::same_as<std::string_view>;
- };
-
-template <libfdb_key_like KeyT>
-constexpr std::string_view as_libfdb_key_view(const KeyT& key)
-{
- return libfdb_key_view(key);
-}
-
-} // namespace ceph::libfdb::detail
-
-namespace ceph::libfdb::concepts {
-
-template <typename KeyT>
-concept libfdb_key = ::ceph::libfdb::detail::libfdb_key_like<KeyT>;
 
 template <typename FnT>
 concept value_invocable =
@@ -198,12 +175,30 @@ concept value_callback =
  value_invocable<FnT> &&
  std::is_void_v<std::invoke_result_t<FnT&, std::span<const std::uint8_t>>>;
 
+template <typename FnT>
+concept raw_key_value_callback =
+ std::invocable<FnT&, std::span<const std::uint8_t>, std::span<const std::uint8_t>> and
+ std::is_void_v<std::invoke_result_t<FnT&, std::span<const std::uint8_t>,
+                                           std::span<const std::uint8_t>>>;
+
+template <typename T>
+concept read_only_borrowed_range =
+ std::ranges::borrowed_range<std::remove_cvref_t<T>> and
+ std::is_const_v<std::remove_reference_t<
+                  std::ranges::range_reference_t<std::remove_cvref_t<T>>>>;
+
+// Read-only borrowed ranges would retain bytes owned by a released FDB result.
+// Writable spans remain valid sinks into caller-owned storage.
+template <typename T>
+concept decoded_value =
+ std::is_object_v<T> and not read_only_borrowed_range<T>;
+
 template <typename T>
 concept decoded_value_sink =
  not value_invocable<std::remove_reference_t<T>> and
  std::is_lvalue_reference_v<T> and
  not std::is_const_v<std::remove_reference_t<T>> and
- std::is_object_v<std::remove_reference_t<T>>;
+ decoded_value<std::remove_reference_t<T>>;
 
 } // namespace ceph::libfdb::concepts
 
@@ -215,10 +210,10 @@ namespace ceph::libfdb {
  * factory functions below; arbitrary offsets are an advanced FDB feature. */
 class key_selector final
 {
- std::string key;
+ std::string key_data;
 
- bool or_equal;
- int offset;
+ bool equal;
+ int rank;
 
  public:
  key_selector(const key_selector&) = default;
@@ -226,14 +221,20 @@ class key_selector final
  key_selector(key_selector&&) noexcept = default;
  key_selector& operator=(key_selector&&) noexcept = default;
 
- private:
+ public:
  constexpr key_selector(std::string_view key_,
                         const bool or_equal_,
                         const int offset_)
-  : key(key_),
-    or_equal(or_equal_),
-    offset(offset_)
+  : key_data(key_),
+    equal(or_equal_),
+    rank(offset_)
  {}
+
+ public:
+ [[nodiscard]] constexpr std::string_view key() const& noexcept { return key_data; }
+ std::string_view key() const&& = delete;
+ [[nodiscard]] constexpr bool or_equal() const noexcept { return equal; }
+ [[nodiscard]] constexpr int offset() const noexcept { return rank; }
 
  private:
  template <concepts::libfdb_key KeyT>
@@ -407,10 +408,16 @@ class watch_handle final
  }
 
  private:
+ friend detail::future_value detail::take_watch_future(watch_handle&& watch);
  friend class transaction;
 };
 
 namespace detail {
+
+inline future_value take_watch_future(watch_handle&& watch)
+{
+ return std::move(watch.watch_future);
+}
 
 inline byte_view as_byte_view(const concepts::libfdb_key auto& key)
 requires (!concepts::libfdb_key_view<decltype(key)>)
@@ -623,11 +630,18 @@ inline std::string key_after(std::string_view key)
  return std::string(key) + '\0';
 }
 
-inline select as_half_open_select(const select& selection)
+inline select as_half_open_select(select selection)
 {
+ if (not selection.begin_inclusive) {
+  selection.begin_key.push_back('\0');
+ }
+
+ if (selection.end_inclusive) {
+  selection.end_key.push_back('\0');
+ }
+
  auto half_open = select {
-  selection.begin_inclusive ? selection.begin_key : key_after(selection.begin_key),
-  selection.end_inclusive ? key_after(selection.end_key) : selection.end_key
+  std::move(selection.begin_key), std::move(selection.end_key), true, false
  };
 
  half_open.options = selection.options;
@@ -639,18 +653,109 @@ inline select as_half_open_select(const select& selection)
 
 // Flag-only options are indicated with an explicit option_flag, as they have
 // no actual value:
-struct option_flag_t final {};
+struct option_flag_t final
+{
+ constexpr auto operator<=>(const option_flag_t&) const = default;
+
+};
 inline constexpr option_flag_t option_flag;
 
 using option_value = std::variant<option_flag_t, std::int64_t, std::string, std::vector<std::uint8_t>>;
 
-// i.e. option /code/ to the value of the option itself (e.g. FDB_FOO, 42):
+// Own option applications in order, including repeated codes:
 template <typename OptionCodeT>
-using option_map = flat_map<OptionCodeT, option_value>; 
+struct option_list final
+{
+ using value_type = std::pair<OptionCodeT, option_value>;
+ using size_type = typename std::vector<value_type>::size_type;
+ using iterator = typename std::vector<value_type>::iterator;
+ using const_iterator = typename std::vector<value_type>::const_iterator;
 
-using network_options = option_map<FDBNetworkOption>;
-using database_options = option_map<FDBDatabaseOption>;
-using transaction_options = option_map<FDBTransactionOption>;
+ private:
+ std::vector<value_type> entries;
+
+ public:
+ option_list() = default;
+
+ option_list(std::initializer_list<value_type> values)
+  : entries(values)
+ {}
+
+ public:
+ iterator begin() noexcept { return std::begin(entries); }
+ const_iterator begin() const noexcept { return std::begin(entries); }
+ const_iterator cbegin() const noexcept { return std::cbegin(entries); }
+
+ iterator end() noexcept { return std::end(entries); }
+ const_iterator end() const noexcept { return std::end(entries); }
+ const_iterator cend() const noexcept { return std::cend(entries); }
+
+ bool empty() const noexcept { return std::empty(entries); }
+ size_type size() const noexcept { return std::size(entries); }
+
+ void clear() noexcept { entries.clear(); }
+ void reserve(const size_type count) { entries.reserve(count); }
+
+ void push_back(const value_type& value) { entries.push_back(value); }
+ void push_back(value_type&& value) { entries.push_back(std::move(value)); }
+
+ template <typename ...ArgTs>
+ requires std::constructible_from<value_type, ArgTs...>
+ value_type& emplace_back(ArgTs&& ...args)
+ {
+  return entries.emplace_back(std::forward<ArgTs>(args)...);
+ }
+
+ // As with vector::append_range, the range must not overlap this container.
+ template <std::ranges::input_range RangeT>
+ requires std::convertible_to<std::ranges::range_reference_t<RangeT>, value_type>
+ void append_range(RangeT&& values)
+ {
+  if constexpr (std::ranges::sized_range<RangeT>) {
+   const auto count = std::ranges::size(values);
+
+   if (entries.max_size() - std::size(entries) < count) {
+    throw libfdb_exception(std::errc::value_too_large, "too many option entries");
+   }
+
+   entries.reserve(std::size(entries) + count);
+  }
+
+  std::ranges::copy(values, std::back_inserter(entries));
+ }
+
+ void append(std::initializer_list<value_type> values)
+ {
+  append_range(values);
+ }
+
+ // Replace every matching value in place; an absent code inserts nothing:
+ size_type replace_all(const OptionCodeT code, const option_value& value)
+ {
+  size_type count = 0;
+
+  for (auto& entry : entries) {
+   if (code == entry.first) {
+    entry.second = value;
+    ++count;
+   }
+  }
+
+  return count;
+ }
+
+ size_type erase(const OptionCodeT code)
+ {
+  return std::erase_if(entries, [code](const auto& entry) {
+   return code == entry.first;
+  });
+ }
+
+};
+
+using network_options = option_list<FDBNetworkOption>;
+using database_options = option_list<FDBDatabaseOption>;
+using transaction_options = option_list<FDBTransactionOption>;
 
 // Caller-supplied database sources are tagged so paths and connection strings
 // cannot be confused:
@@ -857,9 +962,9 @@ inline auto apply_option_value(auto& set_option,
  return std::invoke(set_option, code, input.data, input.length);
 }
 
-inline void apply_options(auto&& option_map, auto&& set_option)
+inline void apply_options(auto&& options, auto&& set_option)
 {
- std::ranges::for_each(option_map, [&set_option](const auto& option) {
+ std::ranges::for_each(options, [&set_option](const auto& option) {
     const auto apply = [&set_option, code = option.first](const auto& value) {
       return apply_option_value(set_option, code, value);
     };
@@ -885,6 +990,11 @@ constexpr bool transaction_option_is_persistent(const FDBTransactionOption optio
    case FDB_TR_OPTION_AUTHORIZATION_TOKEN:
           return true;
  }
+}
+
+constexpr bool risky_causal_writes(const FDBTransactionOption option) noexcept
+{
+ return FDB_TR_OPTION_CAUSAL_WRITE_RISKY == option or FDB_TR_OPTION_INITIALIZE_NEW_DATABASE == option;
 }
 
 // The global DB state and management thread:
@@ -1124,13 +1234,15 @@ class transaction final
  std::unique_ptr<FDBTransaction, detail::deleter<fdb_transaction_destroy>> txn_handle;
 
  transaction_options options;
+ bool risky_writes = false;
+
  std::vector<versionstamp> version_stamps;
 
  state_t state = state_t::active;
 
  static database_handle require_database(database_handle dbh)
  {
-  if (not dbh) {
+  if (not dbh or not *dbh) {
    throw libfdb_exception(std::errc::invalid_argument, "transaction requires a database handle");
   }
 
@@ -1154,16 +1266,28 @@ class transaction final
   }
  }
 
+ void apply_options(auto&& applications)
+ {
+  detail::apply_options(applications, [this](auto option, auto data, auto size) {
+   const auto error = fdb_transaction_set_option(raw_handle(), option, data, size);
+
+   if (0 == error and detail::risky_causal_writes(option)) {
+    risky_writes = true;
+   }
+
+   return error;
+  });
+ }
+
  void restore_options()
  {
+  risky_writes = false;
+
   auto nonpersistent = options | std::views::filter([](const auto& option) {
    return not detail::transaction_option_is_persistent(option.first);
   });
 
-  detail::apply_options(nonpersistent,
-   [handle = raw_handle()](auto option, auto data, auto size) {
-    return fdb_transaction_set_option(handle, option, data, size);
-   });
+  apply_options(nonpersistent);
  }
 
  template <typename ResultT>
@@ -1180,9 +1304,10 @@ class transaction final
   version_stamps.clear();
  }
 
- detail::future_value reset_for_replay(const fdb_error_t error)
+ detail::future_value reset_for_replay(const fdb_error_t error, const recovery_mode mode)
  {
-  if (state_t::committed == state or nullptr == raw_handle()) {
+  if ((state_t::committed == state and recovery_mode::uncommitted == mode) or
+      nullptr == raw_handle()) {
    throw libfdb_exception(std::errc::invalid_argument,
      "reset_for_replay() requires an uncommitted transaction");
   }
@@ -1208,10 +1333,7 @@ class transaction final
     txn_handle(dbh->create_transaction()),
     options(std::move(opts))
  {
-  detail::apply_options(options,
-    [handle = raw_handle()](auto option, auto data, auto size) {
-      return fdb_transaction_set_option(handle, option, data, size);
-    });
+  apply_options(options);
  }
 
  ~transaction()
@@ -1324,7 +1446,8 @@ class transaction final
     bytes_end.data, bytes_end.length);
  }
 
- void mark_conflict(const ::ceph::libfdb::select& key_range, const FDBConflictRangeType type)
+ void mark_conflict(const ::ceph::libfdb::select& key_range, const FDBConflictRangeType type,
+                    const read_conflict_mode mode)
  {
   const auto half_open_range = detail::as_half_open_select(key_range);
 
@@ -1332,7 +1455,7 @@ class transaction final
    throw libfdb_exception(std::errc::invalid_argument, "conflict range must be non-empty");
   }
 
-  if (FDB_CONFLICT_RANGE_TYPE_READ == type) {
+  if (FDB_CONFLICT_RANGE_TYPE_READ == type and read_conflict_mode::anchored == mode) {
    std::ignore = read_version(); // anchor the conflict to a read version
   }
 
@@ -1390,13 +1513,13 @@ class transaction final
  detail::future_value get_key(const key_selector& selector,
                               const read_mode mode)
  {
-  const auto key = detail::as_fdb_bytes(selector.key);
+  const auto key = detail::as_fdb_bytes(selector.key());
   const fdb_bool_t snapshot = read_mode::snapshot == mode;
 
   return detail::future_value {
    fdb_transaction_get_key(raw_handle(),
                            key.data, key.length,
-                           selector.or_equal, selector.offset,
+                           selector.or_equal(), selector.offset(),
                            snapshot)
   };
  }
@@ -1443,7 +1566,9 @@ class transaction final
   fdb_transaction_set_read_version(raw_handle(), version);
  }
 
- std::expected<void, std::error_code> commit(with_result_t);
+ transaction_result<void> commit() noexcept;
+
+ friend detail::future_value detail::transaction_get_value(transaction&, detail::byte_view, read_mode);
 
  // Friends implement the public free-function interface while keeping the transaction handle opaque:
  // (In C++26, it will be a lot easier to express this!)
@@ -1479,14 +1604,15 @@ class transaction final
                                read_mode mode,
                                const commit_after_op commit_after);
 
- friend inline std::expected<void, std::error_code> commit(with_result_t, const transaction_handle& txn);
- friend inline std::expected<void, std::error_code> commit(with_result_t, const transaction_handle& txn,
-                                                         const versionstamp& stamp);
+ friend inline transaction_result<void> commit(const transaction_handle& txn) noexcept;
+ friend inline transaction_result<void> commit(const transaction_handle& txn,
+                                               const versionstamp& stamp) noexcept;
  friend inline std::int64_t committed_version(const transaction_handle& txn);
  friend inline std::int64_t read_version(const transaction_handle& txn);
  friend inline std::int64_t approximate_commit_bytes(const transaction_handle& txn);
  friend inline auto ::ceph::libfdb::detail::reset_for_replay_if_needed(
-   const transaction_handle&, std::error_code) -> detail::future_value;
+   const transaction_handle&, std::error_code, recovery_mode) -> detail::future_value;
+ friend inline void set_options(transaction_handle, const transaction_options&);
  friend inline void ::ceph::libfdb::detail::transaction_replay_ready(transaction&);
  friend inline void ::ceph::libfdb::detail::finish_version_stamps(transaction&, std::error_code) noexcept;
  friend inline void set_read_version(const transaction_handle& txn, std::int64_t version);
@@ -1501,7 +1627,7 @@ class transaction final
  friend inline void ::ceph::libfdb::detail::transaction_clear_range(
    const transaction_handle&, const ::ceph::libfdb::select&);
  friend inline void ::ceph::libfdb::detail::transaction_mark_conflict_range(
-   const transaction_handle&, const ::ceph::libfdb::select&, FDBConflictRangeType);
+   const transaction_handle&, const ::ceph::libfdb::select&, FDBConflictRangeType, read_conflict_mode);
  friend inline auto ::ceph::libfdb::detail::transaction_get_range_split_points(
   const transaction_handle&, std::span<const std::uint8_t>, std::span<const std::uint8_t>, std::int64_t)
   -> ::ceph::libfdb::detail::future_value;
@@ -1516,6 +1642,57 @@ class transaction final
 
 namespace detail {
 
+inline bool risky_causal_writes(const transaction_options& options) noexcept
+{
+ return std::ranges::any_of(options, [](const auto& option) {
+  return risky_causal_writes(option.first);
+ });
+}
+
+inline commit_status commit_failure_status(const std::error_code error,
+                                           const bool risky_writes) noexcept
+{
+ if (retryable_not_committed(error)) {
+  return commit_status::not_committed;
+ }
+
+ if (fdb_error_code::commit_unknown_result == error and not risky_writes) {
+  return commit_status::unknown_result;
+ }
+
+ return commit_status::unconfirmed;
+}
+
+inline commit_status commit_failure_status(const std::error_code error,
+                                           const transaction_options& options) noexcept
+{
+ return commit_failure_status(error, risky_causal_writes(options));
+}
+
+inline transaction_result<void> commit_exception(transaction& txn, transaction_status& status,
+                                                 const std::exception_ptr& error) noexcept
+{
+ const auto phase = 0 == status.attempts ? transaction_phase::setup
+                                       : transaction_phase::commit_observation;
+
+ auto failure = exception_failure(error, phase, status);
+
+ const auto *native = std::get_if<fdb_error>(&failure.cause);
+
+ if (commit_status::committed == status.commit) {
+  finish_version_stamps(txn, native ? native->code : std::make_error_code(std::errc::operation_canceled));
+
+  return transaction_result<void> {std::in_place, status};
+ }
+
+ if (native and commit_status::unconfirmed == status.commit) {
+  uncertain_commit(status, status.commit, native->code);
+  failure.status = status;
+ }
+
+ return fail_transaction(std::move(failure));
+}
+
 // Owns the futures for one native commit submission and optional stamp result.
 // Recovery is an explicit operation performed by the caller or transactor.
 class commit_attempt final
@@ -1524,10 +1701,22 @@ class commit_attempt final
 
  transaction& txn;
 
+ transaction_status& status;
+
  std::optional<future_value> versionstamp_future;
  future_value commit_future;
 
  phase current_phase = phase::commit;
+
+ static future_value submit(transaction& txn, transaction_status& status)
+ {
+  // No C++ operation can throw between recording submission and the native call.
+  status.attempts = 1;
+  status.commit = commit_status::unconfirmed;
+  status.duplicate_commit_possible = txn.risky_writes;
+
+  return future_value(fdb_transaction_commit(txn.raw_handle()));
+ }
 
  static std::optional<future_value> make_versionstamp_future(transaction& txn)
  {
@@ -1569,10 +1758,11 @@ class commit_attempt final
  }
 
  public:
- explicit commit_attempt(transaction& transaction)
+ explicit commit_attempt(transaction& transaction, transaction_status& completion)
   : txn(transaction),
+    status(completion),
     versionstamp_future(make_versionstamp_future(txn)),
-    commit_future(fdb_transaction_commit(txn.raw_handle()))
+    commit_future(submit(txn, status))
  {}
 
  ~commit_attempt()
@@ -1607,45 +1797,70 @@ class commit_attempt final
  }
 
  // Failure to observe a commit is distinct from the commit future's result.
- [[nodiscard]] auto advance(const fdb_error_t wait_error = 0)
-  -> std::optional<std::expected<void, std::error_code>>
- {
-  if (phase::complete == current_phase) {
-   std::unreachable();
+ [[nodiscard]] auto advance(const fdb_error_t wait_error = 0) noexcept
+  -> std::optional<transaction_result<void>>
+ try
+  {
+   if (phase::complete == current_phase) {
+    std::unreachable();
+   }
+
+   if (phase::versionstamp == current_phase) {
+    // The commit succeeded; error here applies only to versionstamp results:
+    publish_versionstamp(wait_error);
+    current_phase = phase::complete;
+
+    return transaction_result<void> {std::in_place, status};
+   }
+
+   if (0 != wait_error) {
+    const auto error = std::error_code(wait_error, ::ceph::libfdb::fdb_error_category());
+
+    uncertain_commit(status, commit_status::unconfirmed, error);
+    txn.finish_version_stamps(error);
+    current_phase = phase::complete;
+    throw libfdb_exception(error);
+   }
+
+   if (const auto future_error = fdb_future_get_error(commit_future.raw_ptr_or_throw());
+       0 != future_error) {
+    const auto error = std::error_code(future_error, ::ceph::libfdb::fdb_error_category());
+
+    status.commit = commit_failure_status(error, txn.risky_writes);
+
+    if (commit_status::not_committed == status.commit) {
+     status.duplicate_commit_possible = false;
+    }
+
+    if (status.has_unknown_commit()) {
+     uncertain_commit(status, status.commit, error);
+    }
+
+    txn.finish_version_stamps(error);
+    current_phase = phase::complete;
+
+    return transaction_result<void> {
+                fail_transaction(fdb_error {error, {}}, transaction_phase::commit, status)
+            };
+   }
+
+   txn.state = transaction::state_t::committed;
+   status.commit = commit_status::committed;
+
+   if (not versionstamp_future) {
+    current_phase = phase::complete;
+
+    return transaction_result<void> {std::in_place, status};
+   }
+
+   current_phase = phase::versionstamp;
+
+   return std::nullopt;
   }
-
-  if (phase::versionstamp == current_phase) {
-   // The commit succeeded; error here applies only to versionstamp results:
-   publish_versionstamp(wait_error);
-   current_phase = phase::complete;
-   return std::expected<void, std::error_code> {};
+ catch (...)
+  {
+   return commit_exception(txn, status, std::current_exception());
   }
-
-  if (0 != wait_error) {
-   const auto error = std::error_code(wait_error, ::ceph::libfdb::fdb_error_category());
-   txn.finish_version_stamps(error);
-   current_phase = phase::complete;
-   throw libfdb_exception(error);
-  }
-
-  if (const auto future_error = fdb_future_get_error(commit_future.raw_ptr_or_throw());
-      0 != future_error) {
-   const auto error = std::error_code(future_error, ::ceph::libfdb::fdb_error_category());
-   txn.finish_version_stamps(error);
-   current_phase = phase::complete;
-   return std::expected<void, std::error_code>(std::unexpected(error));
-  }
-
-  txn.state = transaction::state_t::committed;
-
-  if (not versionstamp_future) {
-   current_phase = phase::complete;
-   return std::expected<void, std::error_code> {};
-  }
-
-  current_phase = phase::versionstamp;
-  return std::nullopt;
- }
 
 };
 
@@ -1690,9 +1905,10 @@ inline void transaction_clear_range(const transaction_handle& txn,
 
 inline void transaction_mark_conflict_range(const transaction_handle& txn,
                                             const ::ceph::libfdb::select& key_range,
-                                            const FDBConflictRangeType type)
+                                            const FDBConflictRangeType type,
+                                            const read_conflict_mode mode)
 {
- txn->mark_conflict(key_range, type);
+ txn->mark_conflict(key_range, type, mode);
 }
 
 inline future_value transaction_get_range_split_points(const transaction_handle& txn,
@@ -1717,32 +1933,32 @@ inline future_value transaction_get_key(const transaction_handle& txn,
 }
 
 [[nodiscard]] inline future_value reset_for_replay_if_needed(const transaction_handle& txn,
-                                                             const std::error_code error)
+                                                             const std::error_code error,
+                                                             const recovery_mode mode)
 {
  if (not txn or not *txn or not error or error.category() != ::ceph::libfdb::fdb_error_category()) {
   throw libfdb_exception(std::errc::invalid_argument,
     "reset_for_replay() requires a transaction and nonzero native error");
  }
 
- return txn->reset_for_replay(error.value());
+ return txn->reset_for_replay(error.value(), mode);
 }
 
-} // namespace detail
-
-inline bool ceph::libfdb::transaction::get_single_value_from_transaction(
-  const detail::byte_view key,
-  concepts::value_callback auto&& write_output,
-  const read_mode mode)
+inline future_value transaction_get_value(transaction& txn, const byte_view key,
+                                          const read_mode mode)
 {
- const fdb_bool_t is_snapshot = read_mode::snapshot == mode;
- const auto key_bytes = detail::as_fdb_bytes(key);
+ txn.require_active("point read");
+ const auto bytes = as_fdb_bytes(key);
 
- auto fv = detail::block_until_ready(detail::future_value(
-  fdb_transaction_get(raw_handle(),
-                      key_bytes.data,
-                      key_bytes.length,
-                      is_snapshot)));
- auto *future = fv.raw_ptr_or_throw();
+ return future_value {
+  fdb_transaction_get(txn.raw_handle(), bytes.data, bytes.length, read_mode::snapshot == mode)
+ };
+}
+
+inline bool extract_value(future_value result, concepts::value_callback auto&& write_output)
+{
+ auto ready = block_until_ready(std::move(result));
+ auto *future = ready.raw_ptr_or_throw();
 
  fdb_bool_t key_was_found = false;
  const std::uint8_t *out_buffer = nullptr;
@@ -1758,22 +1974,52 @@ inline bool ceph::libfdb::transaction::get_single_value_from_transaction(
   return false;
  }
 
- std::invoke(write_output, detail::result_bytes(out_buffer, out_len));
+ std::invoke(write_output, result_bytes(out_buffer, out_len));
 
  return true;
 }
 
-inline std::expected<void, std::error_code> ceph::libfdb::transaction::commit(with_result_t)
+} // namespace detail
+
+inline bool ceph::libfdb::transaction::get_single_value_from_transaction(
+  const detail::byte_view key,
+  concepts::value_callback auto&& write_output,
+  const read_mode mode)
 {
- detail::commit_attempt attempt {*this};
+ return detail::extract_value(detail::transaction_get_value(*this, key, mode),
+                               std::forward<decltype(write_output)>(write_output));
+}
 
- for (;;) {
-  const auto ec = fdb_future_block_until_ready(attempt.pending_future());
+namespace detail {
 
-  if (auto result = attempt.advance(ec)) {
-   return *result;
+// Keep the waiting mechanism separate from submission/observation evidence.
+// The synchronous API and tests of wait failures use this same implementation:
+template <typename WaitFnT>
+transaction_result<void> complete_commit(transaction& txn, WaitFnT&& wait) noexcept
+{
+ transaction_status status;
+
+ try
+  {
+   commit_attempt attempt {txn, status};
+
+   for (;;) {
+    if (auto result = attempt.advance(std::invoke(wait, attempt.pending_future()))) {
+     return std::move(*result);
+    }
+   }
   }
- }
+ catch (...)
+  {
+   return commit_exception(txn, status, std::current_exception());
+  }
+}
+
+} // namespace detail
+
+inline transaction_result<void> transaction::commit() noexcept
+{
+ return detail::complete_commit(*this, fdb_future_block_until_ready);
 }
 
 } // namespace ceph::libfdb
