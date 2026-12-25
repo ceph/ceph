@@ -10314,7 +10314,7 @@ int OSDMonitor::check_rule_places_pool(int rule, unsigned pool_type,
   const char *name = newcrush.get_rule_name(rule);
   const string rule_name = name ? name : stringify(rule);
   if (!crush_rule_suits_pool(newcrush, rule, pool_type, num_zones,
-                             zone_failure_domain, osdmap.pools)) {
+                             zone_failure_domain, pending_pools())) {
     *ss << "crush rule " << rule_name
         << " does not place the pool in " << num_zones << " buckets of type "
         << zone_failure_domain;
@@ -10425,12 +10425,20 @@ int OSDMonitor::prepare_replica_crush_rule(
     return r;
   }
   const string name = replica_rule_name(poolstr, replica);
-  const int err = crush_rule_create_replica(
-    name, crush.get_item_name(placement.root), p.get_num_zones(), replica,
-    crush.get_type_name(placement.zone_type),
-    crush.get_type_name(placement.osd_type), placement.device_class, false,
-    crush_rule, ss);
-  return handle_crush_rule_creation_result(err, name);
+  ostringstream create_ss;
+  const int err = handle_crush_rule_creation_result(
+    crush_rule_create_replica(
+      name, crush.get_item_name(placement.root), p.get_num_zones(), replica,
+      crush.get_type_name(placement.zone_type),
+      crush.get_type_name(placement.osd_type), placement.device_class, false,
+      crush_rule, &create_ss),
+    name);
+  if (err < 0 && err != -EAGAIN) {
+    *ss << "pool '" << poolstr << "': cannot create crush rule " << name
+        << ": ";
+  }
+  *ss << create_ss.str();
+  return err;
 }
 
 int OSDMonitor::prepare_num_zones_crush_rule(
@@ -10459,9 +10467,12 @@ int OSDMonitor::prepare_num_zones_crush_rule(
   }
   const bool erasure = p.is_erasure();
   const bool zones = n > 1;
-  return prepare_pool_crush_rule(
+  const string ec_rule_name =
+    erasure ? poolstr + (zones ? "-stretch" : "-single-zone") : "";
+  ostringstream create_ss;
+  const int r = prepare_pool_crush_rule(
     p.get_type(), poolstr, erasure ? p.erasure_code_profile : "",
-    erasure ? poolstr + (zones ? "-stretch" : "-single-zone") : "", n,
+    ec_rule_name, n,
     placement.root,
     zones ? cmd_getval_or<int64_t>(cmdmap, "replica", d.replica) : 0,
     zones ? placement.zone_failure_domain : "", placement.osd_failure_domain,
@@ -10469,7 +10480,18 @@ int OSDMonitor::prepare_num_zones_crush_rule(
     cmdmap.contains("root") || cmdmap.contains("osd_failure_domain") ||
       cmdmap.contains("class") ||
       cmd_getval_or<bool>(cmdmap, "no_class", false),
-    crush_rule, ss);
+    crush_rule, &create_ss);
+  if (r < 0 && r != -EAGAIN) {
+    *ss << "pool '" << poolstr << "': ";
+    // a replicated pool over zones gets a rule named after it; one in a
+    // single zone may get the default rule instead
+    if (erasure || zones) {
+      *ss << "cannot create crush rule "
+          << (erasure ? ec_rule_name : poolstr) << ": ";
+    }
+  }
+  *ss << create_ss.str();
+  return r;
 }
 
 // The pg_temp, primary_temp and pg_upmap of the pool's PGs name an OSD for
@@ -18729,6 +18751,18 @@ std::optional<int64_t> OSDMonitor::other_pool(
   return std::nullopt;
 }
 
+mempool::osdmap::map<int64_t, pg_pool_t> OSDMonitor::pending_pools() const
+{
+  auto pools = osdmap.pools;
+  for (const auto& [id, p] : pending_inc.new_pools) {
+    pools[id] = p;
+  }
+  for (const auto id : pending_inc.old_pools) {
+    pools.erase(id);
+  }
+  return pools;
+}
+
 bool OSDMonitor::stretch_mode_enabled_or_pending() const
 {
   return pending_inc.change_stretch_mode ? pending_inc.stretch_mode_enabled
@@ -18767,13 +18801,7 @@ int OSDMonitor::validate_joining_pool(CrushWrapper& crush, int crush_rule,
                                       int64_t pool, ostream *ss) const
 {
   const bool pending = pending_inc.change_stretch_mode;
-  auto pools = osdmap.pools;
-  for (const auto& [id, p] : pending_inc.new_pools) {
-    pools[id] = p;
-  }
-  for (const auto id : pending_inc.old_pools) {
-    pools.erase(id);
-  }
+  auto pools = pending_pools();
   pools.erase(pool);
   return validate_stretch_mode_new_pool(
     crush, crush_rule,
@@ -19960,25 +19988,38 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
   cmdmap_t replicated_cmdmap = ec_cmdmap;
   replicated_cmdmap["replica"] = int64_t(STRETCH_MODE_REPLICA);
   bool created = false;
+  int failed = 0;
   for (const auto& [id, change] : plan) {
     const pg_pool_t& p = osdmap.pools.at(id);
     if (p.is_replicated() && !new_crush_rule.empty()) {
       continue;
     }
     int rule = -1;
+    stringstream pss;
     if (change == StretchModeChange::STRETCH) {
       r = prepare_num_zones_crush_rule(
         p.is_erasure() ? ec_cmdmap : replicated_cmdmap,
-        osdmap.pool_name.at(id), 2, p, &rule, &ss);
+        osdmap.pool_name.at(id), 2, p, &rule, &pss);
     } else {
       r = prepare_replica_crush_rule(osdmap.pool_name.at(id), p,
-                                     STRETCH_MODE_REPLICA, &rule, &ss);
+                                     STRETCH_MODE_REPLICA, &rule, &pss);
     }
     if (r == -EAGAIN) {
       created = true;
     } else if (r < 0) {
-      return r;
+      // every pool whose rule cannot be created, on the one line of the
+      // reply; the failed command removes the rules it created
+      string why = pss.str();
+      std::replace(why.begin(), why.end(), '\n', ' ');
+      ss << (failed ? "; " : "")
+         << why.substr(0, why.find_last_not_of(' ') + 1);
+      if (!failed) {
+        failed = r;
+      }
     }
+  }
+  if (failed) {
+    return failed;
   }
   if (created) {
     return -EAGAIN;

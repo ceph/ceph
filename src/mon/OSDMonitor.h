@@ -517,6 +517,9 @@ private:
   std::optional<int64_t> other_pool(
     int64_t skip_pool,
     const std::function<bool(const pg_pool_t&)>& pred) const;
+  // the pools once the pending changes are committed, to check with the
+  // pending CRUSH map, which may have dropped a rule a committed pool uses
+  mempool::osdmap::map<int64_t, pg_pool_t> pending_pools() const;
   // whether stretch mode is enabled, or enabled by the pending changes
   bool stretch_mode_enabled_or_pending() const;
   // also true while only the MonMap is in stretch mode, as enable_stretch_mode
