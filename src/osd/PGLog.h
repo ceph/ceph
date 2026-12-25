@@ -1089,6 +1089,24 @@ protected:
     }
   }
 
+  /// newest entry for hoid at or before v in log, or nullptr
+  static const pg_log_entry_t *newest_entry_at_or_before(
+    const IndexedLog &log, const hobject_t &hoid, eversion_t v) {
+    auto i = log.objects.find(hoid);
+    if (i == log.objects.end()) {
+      return nullptr;
+    }
+    if (i->second->version <= v) {
+      return i->second;
+    }
+    for (auto p = log.log.rbegin(); p != log.log.rend(); ++p) {
+      if (p->version <= v && p->soid == hoid && p->object_is_indexed()) {
+        return &*p;
+      }
+    }
+    return nullptr;
+  }
+
   /**
    * _merge_object_divergent_entries
    *
@@ -1120,7 +1138,9 @@ protected:
     LogEntryHandler *rollbacker,         ///< [in] optional rollbacker object
     bool ec_optimizations_enabled,       ///< [in] relax asserts for allow_ec_optimzations pools
     shard_id_t orig_rel_shard,               ///< [in] Which shard has orig_entries
-    const DoutPrefixProvider *dpp        ///< [in] logging provider
+    const DoutPrefixProvider *dpp,       ///< [in] logging provider
+    eversion_t divergence_point = eversion_t::max(), ///< [in] newest non-divergent version
+    const IndexedLog *auth_log = nullptr ///< [in] authoritative log, if log is a peer's
     ) {
     ldpp_dout(dpp, 20) << __func__ << ": merging hoid " << hoid
                        << " entries: " << orig_entries << dendl;
@@ -1267,6 +1287,21 @@ protected:
 
     ldpp_dout(dpp, 10) << __func__ << ": hoid " << hoid
                        << " has no more recent entries in log" << dendl;
+    if (ec_optimizations_enabled && prior_version > divergence_point) {
+      /// prior_version is a divergent partial write that skipped this shard,
+      /// so was never sent to it. Use the object's version at the divergence
+      /// point, from the authoritative log if this is a peer's log: a peer
+      /// lacks partial writes that skipped it, and entries before its tail.
+      const pg_log_entry_t *last = newest_entry_at_or_before(
+        auth_log ? *auth_log : log, hoid, divergence_point);
+      if (last) {
+        ldpp_dout(dpp, 10) << __func__ << ": hoid " << hoid
+                           << " prior_version " << prior_version
+                           << " is divergent, using " << last->version
+                           << dendl;
+        prior_version = last->version;
+      }
+    }
     if (prior_version == eversion_t() || (!entries.empty() && entries.front().is_clone())) {
       /// Case 2)
       ldpp_dout(dpp, 10) << __func__ << ": hoid " << hoid
@@ -1381,7 +1416,9 @@ protected:
     LogEntryHandler *rollbacker,         ///< [in] optional rollbacker object
     bool ec_optimizations_enabled,       ///< [in] relax asserts for allow_ec_optimzations pools
     shard_id_t orig_rel_shard,           ///< [in] Which relative shard is this (for detecting partial writes)
-    const DoutPrefixProvider *dpp        ///< [in] logging provider
+    const DoutPrefixProvider *dpp,       ///< [in] logging provider
+    eversion_t divergence_point = eversion_t::max(), ///< [in] newest non-divergent version
+    const IndexedLog *auth_log = nullptr ///< [in] authoritative log, if log is a peer's
     ) {
     std::map<hobject_t, mempool::osd_pglog::list<pg_log_entry_t> > split;
     split_by_object(entries, &split);
@@ -1396,7 +1433,9 @@ protected:
 	rollbacker,
 	ec_optimizations_enabled,
         orig_rel_shard,
-	dpp);
+        dpp,
+        divergence_point,
+        auth_log);
     }
   }
 

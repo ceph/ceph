@@ -3667,6 +3667,193 @@ TEST_F(PGLogTest, merge_log_skipped_partial_write_then_newer_entry) {
   }
 }
 
+TEST_F(PGLogTest, divergent_entry_after_unseen_divergent_partial_write) {
+  // 4+2: data shards 1-3 can never be primary. 10'100 was a partial write
+  // to shards 0, 1, 4 and 5, so it was never sent to shard 2. 10'100 and
+  // 10'101 are divergent: the authoritative head is 10'99. Shard 2's only
+  // divergent entry is 10'101, and its prior_version 10'100 is divergent.
+  // Like the shards that 10'100 wrote, shard 2 must need 10'99.
+  pg_pool_t pool;
+  pool.size = 6;
+  pool.set_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS);
+  pool.nonprimary_shards.insert_range(shard_id_t(1), 3);
+  const hobject_t hoid = mk_obj(1);
+  const hobject_t other = mk_obj(2);
+  const pg_shard_t shard_2(2, shard_id_t(2));
+  const pg_log_entry_t base =
+    mk_ple_mod(hoid, eversion_t(10, 99), eversion_t(9, 50));
+  const pg_log_entry_t div =
+    mk_ple_mod(hoid, eversion_t(10, 101), eversion_t(10, 100));
+
+  auto shard_2_log = [&]() {
+    pg_log_t l;
+    l.tail = eversion_t(10, 90);
+    l.log.push_back(base);
+    l.log.push_back(div);
+    l.head = div.version;
+    return l;
+  };
+  auto mk_info = [](const pg_log_t &l) {
+    pg_info_t info;
+    info.last_update = info.last_complete = l.head;
+    info.log_tail = l.tail;
+    info.last_backfill = hobject_t::get_max();
+    return info;
+  };
+  auto check_need = [&](const pg_missing_t &m) {
+    ASSERT_TRUE(m.is_missing(hoid));
+    EXPECT_EQ(eversion_t(10, 99), m.get_items().at(hoid).need);
+    EXPECT_EQ(m.num_missing(), m.get_rmissing().size());
+  };
+
+  {
+    // Shard 2 rewinds its own log, as on activation by the primary
+    clear();
+    log = IndexedLog(shard_2_log());
+    pg_info_t info = mk_info(log);
+    LogHandler h;
+    bool dirty_info = false;
+    bool dirty_big_info = false;
+    rewind_divergent_log(eversion_t(10, 99), info, &h, dirty_info,
+                         dirty_big_info, true, shard_2, pool);
+    check_need(missing);
+  }
+  {
+    // The primary rewinds shard 2's log in GetMissing
+    clear();
+    log.tail = eversion_t(10, 90);
+    log.log.push_back(base);
+    log.head = base.version;
+    log.index();
+    pg_log_t olog = shard_2_log();
+    pg_info_t oinfo = mk_info(olog);
+    pg_missing_t omissing;
+    proc_replica_log(oinfo, olog, omissing, shard_2,
+                     pg_shard_t(0, shard_id_t(0)), true, pool);
+    EXPECT_EQ(eversion_t(10, 99), oinfo.last_update);
+    check_need(omissing);
+  }
+  {
+    // Shard 2 merges an authoritative log that is longer than its own
+    clear();
+    log = IndexedLog(shard_2_log());
+    pg_info_t info = mk_info(log);
+    pg_log_t olog;
+    olog.tail = eversion_t(10, 90);
+    olog.log.push_back(base);
+    olog.log.push_back(mk_ple_mod(other, eversion_t(11, 110),
+                                  eversion_t(9, 60)));
+    olog.head = eversion_t(11, 110);
+    pg_info_t oinfo = mk_info(olog);
+    LogHandler h;
+    bool dirty_info = false;
+    bool dirty_big_info = false;
+    merge_log(oinfo, std::move(olog), pg_shard_t(1, shard_id_t(0)), info,
+              pool, shard_2, &h, dirty_info, dirty_big_info, true);
+    check_need(missing);
+  }
+}
+
+TEST_F(PGLogTest, proc_replica_log_divergent_prior_from_authoritative_log) {
+  // 4+2: data shards 1-3 can never be primary. Shard 2's only divergent
+  // entry for the object is 10'101, whose prior_version 10'100 is a
+  // divergent partial write that skipped shard 2. The primary must give
+  // shard 2 the object's version at the divergence point 10'99, as it does
+  // for itself, even when shard 2's own log does not hold that version.
+  pg_pool_t pool;
+  pool.size = 6;
+  pool.set_flag(pg_pool_t::FLAG_EC_OPTIMIZATIONS);
+  pool.nonprimary_shards.insert_range(shard_id_t(1), 3);
+  const hobject_t hoid = mk_obj(1);
+  const hobject_t other = mk_obj(2);
+  const pg_shard_t shard_2(2, shard_id_t(2));
+  const pg_log_entry_t base =
+    mk_ple_mod(hoid, eversion_t(10, 95), eversion_t(9, 50));
+  const pg_log_entry_t shared =
+    mk_ple_mod(other, eversion_t(10, 99), eversion_t(9, 60));
+  const pg_log_entry_t div =
+    mk_ple_mod(hoid, eversion_t(10, 101), eversion_t(10, 100));
+
+  auto mk_info = [](const pg_log_t &l) {
+    pg_info_t info;
+    info.last_update = info.last_complete = l.head;
+    info.log_tail = l.tail;
+    info.last_backfill = hobject_t::get_max();
+    return info;
+  };
+  auto replica_need = [&](eversion_t olog_tail,
+                          std::initializer_list<pg_log_entry_t> oentries) {
+    pg_log_t olog;
+    olog.tail = olog_tail;
+    for (auto &e : oentries) {
+      olog.log.push_back(e);
+    }
+    olog.head = olog.log.back().version;
+    pg_info_t oinfo = mk_info(olog);
+    pg_missing_t omissing;
+    proc_replica_log(oinfo, olog, omissing, shard_2,
+                     pg_shard_t(0, shard_id_t(0)), true, pool);
+    EXPECT_EQ(shared.version, oinfo.last_update);
+    EXPECT_TRUE(omissing.is_missing(hoid));
+    return omissing.is_missing(hoid) ?
+      omissing.get_items().at(hoid).need : eversion_t();
+  };
+
+  {
+    // Shard 2's log starts after base, and the authoritative log has a
+    // newer entry for the object after the divergence point
+    clear();
+    log.tail = eversion_t(10, 90);
+    log.log.push_back(base);
+    log.log.push_back(shared);
+    log.log.push_back(
+      mk_ple_mod(hoid, eversion_t(11, 105), base.version));
+    log.head = eversion_t(11, 105);
+    log.index();
+    EXPECT_EQ(base.version, replica_need(eversion_t(10, 96), {shared, div}));
+  }
+  {
+    // 10'98 was a partial write that skipped shard 2, so shard 2's log has
+    // base as the object's newest version
+    pg_log_entry_t skipped =
+      mk_ple_mod(hoid, eversion_t(10, 98), base.version);
+    skipped.written_shards.insert(shard_id_t(0));
+    skipped.written_shards.insert(shard_id_t(4));
+    skipped.written_shards.insert(shard_id_t(5));
+    clear();
+    log.tail = eversion_t(10, 90);
+    log.log.push_back(base);
+    log.log.push_back(skipped);
+    log.log.push_back(shared);
+    log.head = shared.version;
+    log.index();
+    eversion_t need =
+      replica_need(eversion_t(10, 90), {base, shared, div});
+    EXPECT_EQ(skipped.version, need);
+
+    // The primary, which had both divergent entries, needs the same
+    clear();
+    log.tail = eversion_t(10, 90);
+    log.log.push_back(base);
+    log.log.push_back(skipped);
+    log.log.push_back(shared);
+    log.log.push_back(
+      mk_ple_mod(hoid, eversion_t(10, 100), skipped.version));
+    log.log.push_back(div);
+    log.head = div.version;
+    log.index();
+    pg_info_t info = mk_info(log);
+    LogHandler h;
+    bool dirty_info = false;
+    bool dirty_big_info = false;
+    rewind_divergent_log(shared.version, info, &h, dirty_info,
+                         dirty_big_info, true, pg_shard_t(0, shard_id_t(0)),
+                         pool);
+    ASSERT_TRUE(missing.is_missing(hoid));
+    EXPECT_EQ(need, missing.get_items().at(hoid).need);
+  }
+}
+
 TEST(eversion_t, get_key_name) {
   eversion_t a(1234, 5678);
   std::string a_key_name = a.get_key_name();
