@@ -673,8 +673,10 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 
           auto reply = make_message<MClientSession>(CEPH_SESSION_OPEN,
                                                     session->get_push_seq());
-          if (session->info.has_feature(CEPHFS_FEATURE_MIMIC))
+          if (session->info.has_feature(CEPHFS_FEATURE_MIMIC)) {
             reply->supported_features = supported_features;
+            reply->metric_spec = supported_metric_spec;
+          }
           session->auth_caps.get_cap_auths(&reply->cap_auths);
           mds->send_message_client(reply, session);
           if (mdcache->is_readonly()) {
