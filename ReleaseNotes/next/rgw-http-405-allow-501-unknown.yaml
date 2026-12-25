@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Responses to a recognized but unsupported HTTP method now include an
+          `Allow` header. Unrecognized methods, for example `PATCH` or `TRACE`,
+          are answered with `501 Not Implemented` instead of
+          `405 Method Not Allowed`.
