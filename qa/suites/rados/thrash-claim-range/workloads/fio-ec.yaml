@@ -14,6 +14,9 @@ overrides:
       - \(SLOW_OPS\)
       - overall HEALTH
       - slow request
+      # fio writes heavily and the workload then deletes its pool, so the
+      # discard queue builds up for a while, as in rados/singleton ec-esb-fio.
+      - \((BLOCK|DB|WAL)_DEVICE_DISCARD_QUEUE\)
 tasks:
 - workunit:
     clients:
