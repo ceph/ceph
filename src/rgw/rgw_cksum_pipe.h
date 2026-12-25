@@ -19,6 +19,8 @@
 #include <utility>
 #include <tuple>
 #include <cstring>
+#include <string>
+#include <boost/algorithm/string/case_conv.hpp>
 #include "common/split.h"
 #include "rgw_cksum.h"
 #include "rgw_cksum_digest.h"
@@ -90,8 +92,10 @@ namespace rgw::putobj {
       auto kv = ceph::split(hv, ",");
       for (auto k = kv.begin(); k != kv.end(); k = std::next(k)) {
 	/* a checksum trailer resembles "x-amz-checksum-crc32" and
-	 * we need "CRC32", for known checksum types */
-	auto type = cksum::parse_cksum_type_hdr(*k);
+	 * we need "CRC32", for known checksum types; the names listed
+	 * here are header field names, which are case-insensitive */
+	auto type = cksum::parse_cksum_type_hdr(
+	  boost::algorithm::to_lower_copy(std::string{*k}));
 	if (type != cksum::Type::none) {
 	  return cksum_hdr_t("HTTP_X_AMZ_CHECKSUM_ALGORITHM",
 			     cksum::to_uc_string(type).data());
