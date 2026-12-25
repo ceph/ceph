@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin zone get` now shows `oidc_pool`, the pool that holds the
+          OpenID Connect providers of a zone, and `radosgw-admin zone set` can now
+          change it. Previously `zone set` ignored `oidc_pool` in its input. See
+          [issue 84352](https://tracker.ceph.com/issues/84352).
