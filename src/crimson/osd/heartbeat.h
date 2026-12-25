@@ -55,6 +55,9 @@ public:
   void ms_handle_connect(crimson::net::ConnectionRef conn, seastar::shard_id) override;
   void ms_handle_accept(crimson::net::ConnectionRef conn, seastar::shard_id, bool is_replace) override;
 
+  /// send every pending failure report again, e.g. on a new mon session
+  seastar::future<> send_failures_again();
+
   void print(std::ostream&) const;
 private:
   seastar::future<> handle_osd_ping(crimson::net::ConnectionRef conn,
@@ -114,6 +117,8 @@ private:
                      clock::time_point now,
                      std::vector<seastar::future<>>& futures);
     seastar::future<> cancel_one(osd_id_t peer);
+    /// send the report of every pending peer again; they stay pending
+    seastar::future<> send_again();
 
    private:
     seastar::future<> send_still_alive(osd_id_t, const entity_addrvec_t&);

@@ -3,12 +3,16 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/lowres_clock.hh>
+#include <seastar/core/shared_future.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/timer.hh>
 
@@ -61,7 +65,18 @@ class Client : public crimson::net::Dispatcher,
   MonMap monmap;
   bool ready_to_send = false;
   seastar::shared_ptr<Connection> active_con;
+  // The Connection of the latest mon session that authenticated. It is used
+  // only for its auth handler, to build the authorizers for non-mon peers
+  // (OSDs, mgr). While a session is active it is active_con; between sessions
+  // it is the last one, as the classic MonClient keeps its `auth` across a
+  // session reset. The whole Connection is kept because its auth handler
+  // points to the Connection's rotating keyring. Ticket renewal stays on
+  // active_con.
+  seastar::shared_ptr<Connection> auth_con;
   std::vector<seastar::shared_ptr<Connection>> pending_conns;
+  // set when _finish_auth() makes a pending connection the active one, and
+  // taken by the one reopen_session() that then opens its session
+  bool session_to_open = false;
   seastar::timer<seastar::lowres_clock> timer;
 
   crimson::net::Messenger& msgr;
@@ -76,8 +91,17 @@ class Client : public crimson::net::Dispatcher,
   // commands
   using get_version_t = seastar::future<std::tuple<version_t, version_t>>;
 
+  struct version_req_t {
+    std::string what;
+    typename get_version_t::promise_type result;
+  };
   ceph_tid_t last_version_req_id = 0;
-  std::map<ceph_tid_t, typename get_version_t::promise_type> version_reqs;
+  // each is sent again on every new session until it is answered, see
+  // on_session_opened()
+  std::map<ceph_tid_t, version_req_t> version_reqs;
+  void send_version_req(ceph_tid_t tid, const std::string& what);
+
+  std::function<void()> session_opened_handler;
 
   ceph_tid_t last_mon_command_id = 0;
   using command_result_t =
@@ -106,6 +130,12 @@ public:
     return monmap.fsid;
   }
   get_version_t get_version(const std::string& map);
+  // Called on every new mon session, once messages can be sent on it, as
+  // the classic ms_handle_connect() is for a mon connection: a message sent
+  // on the previous session may have been lost with it.
+  void set_session_opened_handler(std::function<void()> handler) {
+    session_opened_handler = std::move(handler);
+  }
   command_result_t run_command(std::string&& cmd,
                                bufferlist&& bl);
   seastar::future<> send_message(MessageURef);
@@ -198,8 +228,14 @@ private:
   seastar::future<bool> reopen_session(int rank);
   std::vector<unsigned> get_random_mons(unsigned n) const;
   seastar::future<> _add_conn(unsigned rank, uint64_t global_id);
-  void _finish_auth(const entity_addr_t& peer);
+  void _finish_auth(const seastar::shared_ptr<Connection>& mc);
+  // the pending mon connection that owns conn, if any
+  std::vector<seastar::shared_ptr<Connection>>::iterator
+  find_pending_conn(const crimson::net::Connection& conn);
   crimson::common::gate_per_shard gates;
+  // set by the first stop(), which every later one waits for
+  std::optional<seastar::shared_future<>> stopped;
+  seastar::future<> do_stop();
 
   // messages that are waiting for the active_con to be available
   struct pending_msg_t {

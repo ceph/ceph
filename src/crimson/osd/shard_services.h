@@ -363,6 +363,8 @@ private:
 
   epoch_t up_thru_wanted = 0;
   seastar::future<> send_alive(epoch_t want);
+  /// send again the reports to the mon that are sent only once
+  seastar::future<> send_reports_again();
 
   std::vector<std::string> get_tracked_keys() const noexcept final;
   void handle_conf_change(
@@ -837,6 +839,8 @@ public:
   FORWARD_TO_OSD_SINGLETON(send_ready_to_merge)
   FORWARD_TO_OSD_SINGLETON(clear_sent_ready_to_merge)
   FORWARD_TO_OSD_SINGLETON(prune_sent_ready_to_merge)
+  FORWARD_TO_OSD_SINGLETON(prune_pg_created)
+  FORWARD_TO_OSD_SINGLETON(send_reports_again)
 
   FORWARD_TO_OSD_SINGLETON(get_pool_info)
   FORWARD(get_throttle, get_throttle, local_state.throttler)
