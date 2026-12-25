@@ -206,8 +206,9 @@ bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
     }
   }
 
-  // Token giveback logic: if a lower-level limit blocks, give back tokens to higher levels
-  if (!limit_account && (limit_bucket || limit_user)) {
+  // Token giveback logic: if a lower-level limit blocks, give back tokens to higher levels.
+  // Anonymous and non-account identities have no account, and took no account tokens.
+  if (account && !limit_account && (limit_bucket || limit_user)) {
     // Give back account tokens
     std::string account_key = account->id;
     s->ratelimit_data->giveback_tokens(method, account_key, s->info.request_params, &account_ratelimit);
