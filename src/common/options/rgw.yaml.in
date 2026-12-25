@@ -5035,9 +5035,9 @@ options:
   desc: Time in milliseconds to sleep while polling for Kafka replies
   long_desc: The maximum time in milliseconds to wait for replies from each
     Kafka connection on each pass of the Kafka thread. This prevents busy
-    waiting for replies, including while a broker is down. If no messages were
-    sent or received across all Kafka connections in a pass, the thread then
-    sleeps for three times this value.
+    waiting for replies, including while a broker is down. When there are no
+    pending deliveries or queued messages, the thread waits for new work for
+    up to three times this value before checking idle connections again.
   default: 10
   services:
   - rgw

@@ -14,6 +14,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <semaphore>
 #include <boost/algorithm/string.hpp>
 #include <boost/functional/hash.hpp>
 #include <boost/lockfree/queue.hpp>
@@ -553,7 +554,7 @@ public:
   const size_t max_queue;
 private:
   std::atomic<size_t> connection_count;
-  bool stopped;
+  std::atomic<bool> stopped;
   int read_timeout_ms;
   ConnectionList connections;
   MessageQueue messages;
@@ -561,6 +562,7 @@ private:
   std::atomic<size_t> dequeued;
   CephContext* const cct;
   mutable std::mutex connections_lock;
+  std::counting_semaphore<> work_available{0};
   std::thread runner;
 
   // TODO use rd_kafka_produce_batch for better performance
@@ -676,6 +678,7 @@ private:
       }
 
       const auto read_timeout = cct->_conf->rgw_kafka_sleep_timeout;
+      bool has_pending_replies = false;
       // loop over all connections to read acks
       for (;conn_it != end_it;) {
         
@@ -693,14 +696,23 @@ private:
         }
 
         reply_count += rd_kafka_poll(conn->producer, read_timeout);
+        has_pending_replies |= rd_kafka_outq_len(conn->producer) > 0;
 
         // just increment the iterator
         ++conn_it;
       }
-      // sleep if no messages were received or published across all connection
-      if (send_count == 0 && reply_count == 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(read_timeout*3));
-        // TODO: add exponential backoff to sleep time
+      // Keep polling while deliveries are outstanding. Otherwise wait for new
+      // work, with a timeout to periodically check connections for idleness.
+      if (send_count == 0 && reply_count == 0 && !has_pending_replies) {
+        const auto idle_timeout = std::max(std::chrono::milliseconds(1),
+            std::chrono::milliseconds(read_timeout) * 3);
+        work_available.try_acquire_for(idle_timeout);
+      }
+
+      // A successful enqueue releases one permit after pushing to the queue.
+      // Consume permits for messages handled above. A producer may still be
+      // between push and release, leaving a harmless permit for the next pass.
+      for (auto i = 0U; i < send_count && work_available.try_acquire(); ++i) {
       }
     }
   }
@@ -708,6 +720,14 @@ private:
   // used in the dtor for message cleanup
   static void delete_message(const message_wrapper_t* message) {
     delete message;
+  }
+
+  bool enqueue(message_wrapper_t* message) {
+    if (!messages.push(message)) {
+      return false;
+    }
+    work_available.release();
+    return true;
   }
 
 public:
@@ -740,6 +760,7 @@ public:
   // stop the main thread
   void stop() {
     stopped = true;
+    work_available.release();
   }
 
   // connect to a broker, or reuse an existing connection if already connected
@@ -886,7 +907,7 @@ public:
     }
     auto message_wrapper =
         std::make_unique<message_wrapper_t>(conn_id, topic, message, nullptr);
-    if (messages.push(message_wrapper.get())) {
+    if (enqueue(message_wrapper.get())) {
       std::ignore = message_wrapper.release();
       ++queued;
       return 0;
@@ -903,7 +924,7 @@ public:
     }
     auto message_wrapper =
         std::make_unique<message_wrapper_t>(conn_id, topic, message, cb);
-    if (messages.push(message_wrapper.get())) {
+    if (enqueue(message_wrapper.get())) {
       std::ignore = message_wrapper.release();
       ++queued;
       return 0;
@@ -914,7 +935,7 @@ public:
   // dtor wait for thread to stop
   // then connection are cleaned-up
   ~Manager() {
-    stopped = true;
+    stop();
     runner.join();
     messages.consume_all(delete_message);
     std::for_each(connections.begin(), connections.end(), [](auto& conn_pair) {
