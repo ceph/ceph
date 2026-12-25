@@ -5542,14 +5542,17 @@ void RGWPostObj::pre_exec()
 
 void RGWPostObj::execute(optional_yield y)
 {
-  boost::optional<RGWPutObj_Compress> compressor;
-  CompressorRef plugin;
   std::string supplied_md5;
   supplied_md5.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
 
   /* Start iteration over data fields. It's necessary as Swift's FormPost
    * is capable to handle multiple files in single form. */
+  const auto request_attrs = attrs;
   do {
+    /* each file starts from the request's attributes */
+    attrs = request_attrs;
+    off_t ofs = 0;
+
     unsigned char m[CEPH_CRYPTO_MD5_DIGESTSIZE];
     MD5 hash;
     // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
@@ -5603,6 +5606,8 @@ void RGWPostObj::execute(optional_yield y)
       return;
     }
 
+    boost::optional<RGWPutObj_Compress> compressor;
+    CompressorRef plugin;
     std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> cksum_filter;
     std::unique_ptr<rgw::sal::DataProcessor> encrypt;
 

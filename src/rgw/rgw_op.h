@@ -1434,8 +1434,6 @@ class RGWPostObj : public RGWOp {
 protected:
   off_t min_len;
   off_t max_len;
-  int len;
-  off_t ofs;
   const char *supplied_md5_b64;
   const char *supplied_etag;
   std::string etag;
@@ -1453,8 +1451,6 @@ protected:
 public:
   RGWPostObj() : min_len(0),
                  max_len(LLONG_MAX),
-                 len(0),
-                 ofs(0),
                  supplied_md5_b64(nullptr),
                  supplied_etag(nullptr) {
   }
