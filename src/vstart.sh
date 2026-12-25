@@ -1207,16 +1207,16 @@ EOF
     done
 
     if [ "$crimson" -eq 1 ]; then
-        $CEPH_BIN/ceph osd set-allow-crimson --yes-i-really-mean-it
+        $CEPH_BIN/ceph -c $conf_fn osd set-allow-crimson --yes-i-really-mean-it
     fi
 
     if [ -n "$require_osd_and_client_version" ]; then
-        $CEPH_BIN/ceph osd set-require-min-compat-client $require_osd_and_client_version
-        $CEPH_BIN/ceph osd require-osd-release $require_osd_and_client_version --yes-i-really-mean-it
+        $CEPH_BIN/ceph -c $conf_fn osd set-require-min-compat-client $require_osd_and_client_version
+        $CEPH_BIN/ceph -c $conf_fn osd require-osd-release $require_osd_and_client_version --yes-i-really-mean-it
     fi
 
     if [ -n "$use_crush_tunables" ]; then
-        $CEPH_BIN/ceph osd crush tunables $use_crush_tunables
+        $CEPH_BIN/ceph -c $conf_fn osd crush tunables $use_crush_tunables
     fi
 }
 
