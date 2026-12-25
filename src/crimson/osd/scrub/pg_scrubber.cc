@@ -2377,6 +2377,11 @@ void PGScrubber::emit_scrub_result(
           // after recovery to get the updated error counts - even if the
           // counts above balanced, as only a scrub can confirm the repair.
           m_after_repair_scrub_required = true;
+          // We know we have a problem, so it's OK to set the user-visible flag
+          // even if we only reached here via auto-repair. The recovery code
+          // counts the repaired objects based on this flag.
+          pg.state_set(PG_STATE_REPAIR);
+          update_op_mode_text();
           DEBUGDPP("{} errors, {} fixed — scheduling after_repair scrub",
                    pg, total_errors, m_fixed_count);
         } else if (pg_stats.stats.sum.num_shallow_scrub_errors +
@@ -2527,6 +2532,7 @@ void PGScrubber::emit_scrub_result(
       // No recovery needed - clear repair state
       m_is_repair = false;
       pg.state_clear(PG_STATE_REPAIR);
+      update_op_mode_text();
       DEBUGDPP("Repair complete with no recovery needed, clearing PG_STATE_REPAIR", pg);
     }
     // Resume snap trimming that was deferred while the PG was scrubbing
