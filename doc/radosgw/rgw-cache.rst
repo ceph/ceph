@@ -54,8 +54,10 @@ Creating the cache user:
 
 This user can send to the RGW the Cache API header ``X-Amz-Cache``. This header contains the headers from the original request (before changing the ``Range`` header):
 
-- Original headers are separated from each other by a character with ASCII code 177 decimal.
-- Each original header and its value are separated by a character with ASCII code 178 decimal.
+- Original headers are separated from each other by a character with ASCII code
+  178 decimal.
+- Each original header and its value are separated by a character with ASCII
+  code 177 decimal.
 
 The RGW will check that the user is an authorized user and that the value is a cache user.
 If both checks succeed it will use the ``X-Amz-Cache`` to revalidate that the user has permissions, using the original headers stored in the ``X-Amz-Cache`` header.

@@ -88,7 +88,7 @@ This downloads the object ``hello.txt`` and saves it in
 .. code-block:: python
 
 	obj_tuple = conn.get_object(container_name, 'hello.txt')
-	with open('my_hello.txt', 'w') as my_hello:
+	with open('my_hello.txt', 'wb') as my_hello:
 		my_hello.write(obj_tuple[1])
 
 

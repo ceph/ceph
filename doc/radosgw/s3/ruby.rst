@@ -71,8 +71,8 @@ modified date.
 
 .. code-block:: ruby
 
-	s3_client.get_objects(bucket: 'my-new-bucket').contents.each do |object|
-		puts "#{object.key}\t#{object.size}\t#{object.last-modified}"
+	s3_client.list_objects(bucket: 'my-new-bucket').contents.each do |object|
+		puts "#{object.key}\t#{object.size}\t#{object.last_modified}"
 	end
 
 The output will look something like this if the bucket has some files::

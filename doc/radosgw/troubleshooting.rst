@@ -64,9 +64,10 @@ Blocked ``radosgw`` Requests
 If some (or all) radosgw requests appear to be blocked, you can get
 some insight into the internal state of the ``radosgw`` daemon via
 its admin socket.  By default, there will be a socket configured to
-reside in ``/var/run/ceph``, and the daemon can be queried with::
+reside in ``/var/run/ceph``, with a file name that includes the daemon
+name, process ID and context ID, and the daemon can be queried with::
 
- ceph daemon /var/run/ceph/client.rgw help
+ ceph daemon /var/run/ceph/ceph-client.rgw.{name}.{pid}.{cctid}.asok help
  
  help                list available commands
  objecter_requests   show in-progress osd requests
@@ -76,7 +77,7 @@ reside in ``/var/run/ceph``, and the daemon can be queried with::
 
 Of particular interest::
 
- ceph daemon /var/run/ceph/client.rgw objecter_requests
+ ceph daemon /var/run/ceph/ceph-client.rgw.{name}.{pid}.{cctid}.asok objecter_requests
  ...
 
 will dump information about current in-progress requests with the

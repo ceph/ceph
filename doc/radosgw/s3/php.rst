@@ -12,7 +12,7 @@ This installs AWS PHP SDK using composer (see here_ how to install composer).
   
 .. code-block:: bash
 
-	$ composer install aws/aws-sdk-php
+	$ composer require aws/aws-sdk-php
 
 Creating a Connection
 ---------------------

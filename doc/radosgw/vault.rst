@@ -199,6 +199,7 @@ settings::
 
 You might set up Vault agent as follows::
 
+  vault auth enable approle
   vault write auth/approle/role/rgw-ap \
     token_policies=rgw-transit-policy,default \
     token_max_ttl=60m
@@ -214,8 +215,8 @@ Store the output in some file, such as ``/usr/local/etc/vault/.rgw-ap-role-id``.
 
 Get the secret-id::
 
-  vault read auth/approle/role/rgw-ap/role-id -format=json | \
-    jq -r .data.role_id
+  vault write -f -format=json auth/approle/role/rgw-ap/secret-id | \
+    jq -r .data.secret_id
 
 Store the output in some file, such as ``/usr/local/etc/vault/.rgw-ap-secret-id``.
 

@@ -36,7 +36,7 @@ Create a user testx$tester to be accessed with S3::
 Create a user testx$tester to be accessed with Swift::
 
   # radosgw-admin --tenant testx --uid tester --display-name "Test User" --subuser tester:test --key-type swift --access full user create
-  # radosgw-admin --subuser 'testx$tester:test' --key-type swift --secret test123
+  # radosgw-admin --subuser 'testx$tester:test' --key-type swift --secret test123 key create
 
 .. note:: The subuser with explicit tenant has to be quoted in the shell.
 

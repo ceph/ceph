@@ -120,7 +120,7 @@ This creates a new bucket.
 
 .. code-block:: cpp
 
-	S3_create_bucket(S3ProtocolHTTP, access_key, secret_key, NULL, host, sample_bucket, S3CannedAclPrivate, NULL, NULL, &responseHandler, NULL);
+	S3_create_bucket(S3ProtocolHTTP, access_key, secret_key, NULL, host, sample_bucket, auth_region, S3CannedAclPrivate, NULL, NULL, 0, &responseHandler, NULL);
 
 
 Listing a Bucket's Content
@@ -284,7 +284,9 @@ This deletes an object.
 Change an Object's ACL
 ----------------------
 
-This changes an object's ACL to grant full control to another user.
+This changes the ACL of the object ``hello.txt``, not of its bucket. The owner
+keeps full control, another user gets permission to read the ACL, and all
+users, including anonymous users, get permission to read the object.
 
 
 .. code-block:: cpp
@@ -319,7 +321,7 @@ This changes an object's ACL to grant full control to another user.
 	strncpy(grants[1].grantee.canonicalUser.id, granteeId, S3_MAX_GRANTEE_USER_ID_SIZE);
 	strncpy(grants[1].grantee.canonicalUser.displayName, granteeDisplayName, S3_MAX_GRANTEE_DISPLAY_NAME_SIZE);
 
-	S3_set_acl(&bucketContext, sample_key, ownerId, ownerDisplayName, 3, grants, 0, &responseHandler, 0);
+	S3_set_acl(&bucketContext, sample_key, ownerId, ownerDisplayName, 3, grants, 0, 0, &responseHandler, 0);
 
 
 Generate Object Download URL (signed)

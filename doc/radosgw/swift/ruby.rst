@@ -100,11 +100,11 @@ This downloads the object ``hello.txt`` and saves it in
 Delete an Object
 ================
 
-This deletes the object ``goodbye.txt``:
+This deletes the object ``hello.txt``:
 
 .. code-block:: ruby
 
-	container.delete_object('goodbye.txt')
+	container.delete_object('hello.txt')
 	
 
 Delete a Container
@@ -116,4 +116,4 @@ Delete a Container
 
 .. code-block:: ruby
 
-	container.delete_container('my-new-container')
+	conn.delete_container('my-new-container')
