@@ -670,6 +670,15 @@ void MDSRank::hit_export_target(mds_rank_t rank, double amount)
   } else {
     dout(15) << "hit export target is " << counter << dendl;
   }
+
+  /* Clients open sessions from MDSMap::export_targets before an export may
+   * proceed (Migrator::dispatch_export_dir). Tick publishes this set only at
+   * the start of the interval, which is before shutdown_pass() records the
+   * ranks it is about to export to. Publish immediately when the map does
+   * not yet list the dest, or a burst of unrelated MDSMap epochs cancels
+   * the export before the monitor ever sees it. */
+  if (mdsmap->is_up(get_nodeid()) && !is_export_target(rank))
+    update_targets();
 }
 
 class C_MDS_MonCommand : public MDSInternalContext {
