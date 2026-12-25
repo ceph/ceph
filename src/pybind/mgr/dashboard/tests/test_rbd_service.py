@@ -216,6 +216,48 @@ class RbdMirroringScheduleTest(unittest.TestCase):
             'schedule_time': '2026-11-18 18:00:00',
         }])
 
+    @staticmethod
+    def _schedule_command(schedules):
+        # Answer schedule list/status like rbd_support does: a level spec
+        # lists only the schedule defined at that level, while status always
+        # reports the image the schedule applies to.
+        def command(_, prefix, level_spec=None, **kwargs):
+            if prefix == 'rbd mirror snapshot schedule list':
+                return {str(i): {'name': name,
+                                 'schedule': [{'interval': interval, 'start_time': None}]}
+                        for i, (name, interval) in enumerate(schedules.items())
+                        if level_spec is None or name == level_spec}
+            return {'scheduled_images': [{'image': 'pool/image',
+                                          'schedule_time': '2026-11-18 18:00:00'}]}
+        return command
+
+    def test_image_schedule_info_image_level(self, send_command):
+        send_command.side_effect = self._schedule_command({'pool/image': '1h'})
+        self.assertEqual(RbdMirroringService.get_image_schedule_info('pool/image', 'pool'), {
+            'name': 'pool/image',
+            'schedule_source': 'pool/image',
+            'schedule_interval': [{'interval': '1h', 'start_time': None}],
+            'schedule_time': '2026-11-18 18:00:00',
+            'inherited': None,
+        })
+
+    def test_image_schedule_info_inherited(self, send_command):
+        for schedules, source, inherited in (({'pool/': '3h', '': '9h'}, 'pool/', 'pool'),
+                                             ({'': '9h'}, '', 'cluster')):
+            send_command.side_effect = self._schedule_command(schedules)
+            info = RbdMirroringService.get_image_schedule_info('pool/image', 'pool')
+            self.assertEqual(info, {
+                'name': 'pool/image',
+                'schedule_source': source,
+                'schedule_interval': [{'interval': schedules[source], 'start_time': None}],
+                'schedule_time': '2026-11-18 18:00:00',
+                'inherited': inherited,
+            })
+
+    def test_image_schedule_info_none(self, send_command):
+        send_command.side_effect = self._schedule_command({'other/': '1h'})
+        self.assertIsNone(RbdMirroringService.get_image_schedule_info('pool/image', 'pool'))
+
     def test_schedule_info_query_error(self, send_command):
         send_command.side_effect = SendCommandError(
             'rbd_support module is not ready, try again',
