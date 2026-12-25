@@ -340,6 +340,7 @@ Configuration
 .. confval:: mgr_standby_modules
 .. confval:: mgr_data
 .. confval:: mgr_tick_period
+.. confval:: mgr_client_register_timeout
 .. confval:: mon_mgr_beacon_grace
 .. confval:: mgr_dispatch_throttle_bytes
 .. confval:: mgr_client_bytes
