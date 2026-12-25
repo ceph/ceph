@@ -7,6 +7,7 @@
 .. confval:: pid_file
 .. confval:: chdir
 .. confval:: fatal_signal_handlers
+.. confval:: fatal_signal_handler_timeout
 .. describe:: max_open_files
 
    If set, when the :term:`Ceph Storage Cluster` starts, Ceph sets

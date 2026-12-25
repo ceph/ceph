@@ -451,6 +451,33 @@ options:
   flags:
   - startup
   with_legacy: true
+- name: fatal_signal_handler_timeout
+  type: secs
+  level: advanced
+  desc: Time that a crashed thread waits for the crash report
+  long_desc: After a fatal signal, the thread crash_handler writes the crash report.
+    The crashed thread waits for the report for this number of seconds. After this
+    time, the crashed thread writes the raw stack frames to stderr if the report
+    does not have them yet, and then ends the process. A lock that the crashed
+    thread holds can prevent the report. A change applies at run time.
+  fmt_desc: The number of seconds that a crashed thread waits for the crash report
+    of the ``crash_handler`` thread. After this time, the crashed thread writes the
+    raw stack frames to stderr if the report does not have them yet, and then ends
+    the process. A change applies at run time.
+  default: 60
+  min: 1
+  tags:
+  - service
+  services:
+  - mon
+  - mgr
+  - osd
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - fatal_signal_handlers
+  - crash_dir
 - name: breakpad
   type: bool
   level: advanced

@@ -213,6 +213,13 @@ add_executable(unittest_safe_io
 add_ceph_unittest(unittest_safe_io)
 target_link_libraries(unittest_safe_io ceph-common)
 
+# unittest_thread_name
+add_executable(unittest_thread_name
+  test_thread_name.cc
+  )
+add_ceph_unittest(unittest_thread_name)
+target_link_libraries(unittest_thread_name ceph-common)
+
 # unittest_url_escape
 add_executable(unittest_url_escape
   test_url_escape.cc
