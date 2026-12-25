@@ -672,6 +672,44 @@ done
         # ~50% of subtrees from the two rank will migrate to another rank
         self.assertLessEqual((count/len(subtrees_old)), (0.5)*1.25) # with 25% overbudget
 
+    def test_ephemeral_pin_dist_missing_rank(self):
+        """
+        That distributed ephemeral pins only use ranks that are in, when
+        max_mds is larger than the number of ranks that came up.  The
+        dirfrags hashed to a missing rank used to stay unpinned.
+        """
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+        # rank 2 (from setUp) has to finish stopping before it is a standby
+        self.wait_until_true(
+            lambda: len(list(self.fs.status().get_standbys())) >= 1, timeout=60)
+        self.status = self.fs.status()
+        standby = [info['name'] for info in self.status.get_standbys()]
+        for name in standby:
+            self.fs.mds_stop(name)
+            self.fs.mds_fail(name)
+            self.addCleanup(self.fs.mds_restart, name)
+        self.fs.set_max_mds(3)
+        time.sleep(10)
+        self.assertEqual(len(list(self.fs.get_ranks())), 2)
+
+        self._setup_tree(distributed=True, count=64)
+        # the distributed pin fragments /tree in the background
+        self.wait_until_true(
+            lambda: len(self.fs.rank_tell(["dirfrag", "ls", "/tree"], rank=0)) > 2,
+            timeout=120)
+        frags = self.fs.rank_tell(["dirfrag", "ls", "/tree"], rank=0)
+
+        def all_pinned():
+            subtrees = self._get_subtrees(rank="all", path="/tree")
+            dist = [s for s in subtrees
+                    if s['distributed_ephemeral_pin'] and s['dir']['path'] == '/tree']
+            log.info(f"{len(dist)} of {len(frags)} dirfrags distributed")
+            return len(dist) == len(frags)
+        self.wait_until_true(all_pinned, timeout=120)
+        for s in self._get_subtrees(rank="all", path="/tree"):
+            self.assertIn(s['export_pin_target'], (-1, 0, 1))
+
     def test_ephemeral_pin_shrink_mds(self):
         """
         That consistent hashing works to reduce the number of migrations.
