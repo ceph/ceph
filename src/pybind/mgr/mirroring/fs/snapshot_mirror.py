@@ -648,11 +648,31 @@ class FSSnapshotMirror:
         log.info(f'disabling mirror for filesystem {filesystem}')
         try:
             with self.lock:
+                # disabling mirroring drops every peer from the fsmap, so clean
+                # up after each one like peer_remove does. otherwise the peer
+                # keeps ceph.mirror.info naming this file system and refuses
+                # to be mirrored back to it later. this is best effort: the
+                # peer may be gone or unreachable (e.g., after a failover), and
+                # disable must still work then.
+                peers = {}
+                for fs in self.fs_map['filesystems']:
+                    if fs['mdsmap']['fs_name'] == filesystem:
+                        peers = fs.get('mirror_info', {}).get('peers', {})
+                for peer_uuid in peers:
+                    try:
+                        self.purge_mirror_info(filesystem, peer_uuid)
+                    except Exception as e:
+                        log.warning(f'failed to remove mirror info from peer {peer_uuid}: {e}')
                 cmd = {'prefix': 'fs mirror disable', 'fs_name': filesystem}
                 r, outs, err = self.mgr.mon_command(cmd)
                 if r < 0:
                     log.error(f'mon command to disable mirror failed: {err}')
                     raise Exception(-errno.EINVAL)
+                for peer_uuid in peers:
+                    try:
+                        self.config_set(FSSnapshotMirror.peer_config_key(filesystem, peer_uuid))
+                    except Exception:
+                        pass
                 return 0, json.dumps({}), ''
         except MirrorException as me:
             return me.args[0], '', me.args[1]
