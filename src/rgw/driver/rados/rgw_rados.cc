@@ -15,6 +15,7 @@
 #include <boost/format.hpp>
 #include <boost/optional.hpp>
 #include <boost/utility/in_place_factory.hpp>
+#include <boost/context/protected_fixedsize_stack.hpp>
 
 #include "common/ceph_json.h"
 
@@ -3829,6 +3830,69 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   return r;
 }
 
+// passes fetched data to the filter of a DataProcessorFactory
+class RGWPutObj_GetFilter : public rgw::sal::DataProcessor
+{
+  RGWGetObj_Filter *filter;
+public:
+  explicit RGWPutObj_GetFilter(RGWGetObj_Filter *filter) : filter(filter) {}
+
+  int process(bufferlist&& data, uint64_t) override {
+    const int r = data.length() ? filter->handle_data(data, 0, data.length())
+                                : filter->flush();
+    if (r == -ERR_INTERNAL_ERROR) {
+      return -EIO; // RGWRESTConn would take it for a failed connection
+    }
+    return std::min(r, 0);
+  }
+};
+
+// re-encrypts an object for sync, with the mode and compression of the source
+class RGWSyncReencryptDPF : public RGWRecompressDPF
+{
+  const rgw_obj& src_obj;
+  const rgw_obj& dest_obj;
+  rgw::kms::KMSCache* kms_cache;
+  RGWCompressionInfo cs_info;
+
+  // sync would skip the object on these errors
+  static int key_error(int r) {
+    return (r == -EPERM || r == -EACCES) ? -EIO : r;
+  }
+
+protected:
+  int get_decrypt_crypt(const DoutPrefixProvider* dpp, optional_yield y,
+                        const rgw::sal::Attrs& src_attrs,
+                        std::unique_ptr<BlockCrypt>* crypt) override {
+    return key_error(rgw_prepare_decrypt_object(
+        dpp, cct, src_attrs, src_obj.bucket.marker, src_obj.key.name,
+        kms_cache, y, crypt));
+  }
+
+  int get_encrypt_crypt(const DoutPrefixProvider* dpp, optional_yield y,
+                        rgw::sal::Attrs& dest_attrs,
+                        std::unique_ptr<BlockCrypt>* crypt) override {
+    return key_error(rgw_prepare_reencrypt_object(
+        dpp, cct, dest_attrs, dest_obj.bucket.marker, dest_obj.key.name,
+        kms_cache, y, crypt));
+  }
+
+  const std::string& get_dest_compression() override {
+    bool compressed = false;
+    rgw_compression_info_from_attrset(src_attrs, compressed, cs_info);
+    return cs_info.compression_type;
+  }
+  bool supports_compress_encrypted() override { return true; }
+  void mark_compressed() override {}
+
+public:
+  RGWSyncReencryptDPF(CephContext* cct, uint64_t& obj_size,
+                      const rgw_obj& src_obj, const rgw_obj& dest_obj,
+                      rgw::kms::KMSCache* kms_cache)
+    : RGWRecompressDPF(cct, obj_size, {}),
+      src_obj(src_obj), dest_obj(dest_obj), kms_cache(kms_cache) {}
+};
+
 class RGWRadosPutObj : public RGWHTTPStreamRWRequest::ReceiveCB
 {
   const DoutPrefixProvider *dpp;
@@ -3840,6 +3904,7 @@ class RGWRadosPutObj : public RGWHTTPStreamRWRequest::ReceiveCB
   boost::optional<rgw::putobj::ChunkProcessor> buffering;
   CompressorRef& plugin;
   rgw::sal::ObjectProcessor *processor;
+  uint64_t obj_size{0};
   void (*progress_cb)(off_t, void *);
   void *progress_data;
   bufferlist extra_data_bl, manifest_bl;
@@ -3985,6 +4050,7 @@ public:
     if (try_etag_verify) {
       ret = rgw::putobj::create_etag_verifier(dpp, cct, filter, manifest_bl,
                                               compression_info,
+                                              get_str_attribute(src_attrs, RGW_ATTR_ETAG),
                                               etag_verifier);
       if (ret < 0) {
         ldpp_dout(dpp, 4) << "failed to initial etag verifier, "
@@ -4000,7 +4066,7 @@ public:
   }
 
   int handle_data(bufferlist& bl, bool *pause) override {
-    if (progress_cb) {
+    if (progress_cb && !need_to_process_attrs) {
       progress_cb(data_len, progress_data);
     }
     if (extra_data_left) {
@@ -4061,6 +4127,19 @@ public:
     return data_len;
   }
 
+  uint64_t get_obj_size() const { return obj_size; }
+
+  // fetch again after attrs_handler stopped the request, through this processor
+  // if there is one
+  void restart(rgw::sal::DataProcessor *reencrypt) {
+    if (reencrypt) {
+      buffering = boost::in_place(reencrypt, 512 * 1024);
+      filter = &*buffering;
+    }
+    extra_data_bl.clear();
+    src_attrs.clear();
+  }
+
   std::string get_verifier_etag() {
     if (etag_verifier) {
       etag_verifier->calculate_etag();
@@ -4086,6 +4165,15 @@ public:
           return -EACCES;
         }
       }
+    }
+
+    // fail here, or the error body would be handled as an object without attrs
+    if (int r = rgw_http_error_to_errno(http_status); r < 0) {
+      return r;
+    }
+
+    if (auto iter = headers.find("RGWX_OBJECT_SIZE"); iter != headers.end()) {
+      obj_size = ceph::parse<uint64_t>(iter->second).value_or(0);
     }
 
     return 0;
@@ -4778,7 +4866,8 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                std::optional<rgw_zone_set_entry> source_trace_entry,
                rgw_zone_set *zones_trace,
                std::optional<uint64_t>* bytes_transferred,
-               bool keep_tags)
+               bool keep_tags,
+               rgw::sal::DataProcessorFactory *dp_factory)
 {
   /* source is in a different zonegroup, copy from there */
 
@@ -4869,8 +4958,40 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
     }
   }
 
+  // the gcm key depends on the bucket marker and object name. to re-encrypt an
+  // object, stop the request at the attrs, look up the keys, and fetch it again.
+  // a lookup in the callback would block the http manager thread that serves it
+  const bool new_identity = src_obj.bucket.marker != dest_obj.bucket.marker ||
+                            src_obj.key.name != dest_obj.key.name;
+  // CopyObject applies the encryption of its request, sync has none to apply
+  const bool request_crypt = dp_factory && dp_factory->need_crypt();
+  // these have to match the data as it was stored
+  auto describes_data = [] (const auto& attr) {
+    return attr.first == RGW_ATTR_ETAG || attr.first == RGW_ATTR_COMPRESSION ||
+           attr.first.starts_with(RGW_ATTR_CRYPT_PREFIX);
+  };
+  uint64_t src_size = 0;
+  rgw::sal::Attrs src_data_attrs;
+  uint64_t reencrypt_size = 0;
+  rgw::sal::Attrs reencrypt_attrs;
+  std::optional<RGWSyncReencryptDPF> sync_dpf;
+  std::optional<RGWPutObj_GetFilter> reencrypt;
+  bool missing_key = false;
+
   RGWRadosPutObj cb(rctx.dpp, cct, plugin, compressor, &processor, progress_cb, progress_data,
                     [&](map<string, bufferlist>& obj_attrs) {
+                      // the filters were set up from the first response, and only
+                      // work for data that was stored the same way
+                      if (reencrypt) {
+                        rgw::sal::Attrs data_attrs = obj_attrs;
+                        std::erase_if(data_attrs, std::not_fn(describes_data));
+                        if (data_attrs != src_data_attrs || cb.get_obj_size() != src_size) {
+                          ldpp_dout(rctx.dpp, 5) << "source changed while fetching "
+                            << fetched_obj << dendl;
+                          return -EBUSY;
+                        }
+                      }
+
                       const rgw_placement_rule *ptail_rule;
 
                       int ret = filter->filter(cct,
@@ -4886,10 +5007,30 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                         return ret;
                       }
 
+                      const auto mode = get_str_attribute(obj_attrs, RGW_ATTR_CRYPT_MODE);
+                      const bool copy_crypt = request_crypt || (dp_factory && !mode.empty());
+                      if (!reencrypt && (copy_crypt || (new_identity && is_aead_mode(mode)))) {
+                        // the data of a cloud-tiered object isn't here to encrypt
+                        if (copy_crypt && !cb.get_obj_size() &&
+                            obj_attrs.count(RGW_ATTR_CLOUD_TIER_TYPE)) {
+                          return -ERR_INVALID_OBJECT_STATE;
+                        }
+                        // only CopyObject has the key of sse-c objects
+                        if (!missing_key && (copy_crypt || mode != "SSE-C-AES256-GCM")) {
+                          reencrypt_attrs = std::move(obj_attrs);
+                          return -EBUSY;
+                        }
+                        if (!obj_attrs.count(RGW_ATTR_CRYPT_ORIGIN_MARKER)) {
+                          ::set_attr(obj_attrs, RGW_ATTR_CRYPT_ORIGIN_MARKER, src_obj.bucket.marker);
+                          ::set_attr(obj_attrs, RGW_ATTR_CRYPT_ORIGIN_OBJECT, src_obj.key.name);
+                        }
+                      }
+
                       processor.set_tail_placement(*ptail_rule);
 
                       const auto& compression_type = svc.zone->get_zone_params().get_compression_type(*ptail_rule);
-                      if (compression_type != "none") {
+                      // dp_factory compresses the data it re-encrypts
+                      if (compression_type != "none" && !reencrypt) {
                         plugin = Compressor::create(cct, compression_type);
                         if (!plugin) {
                           ldpp_dout(rctx.dpp, 1) << "Cannot load plugin for compression type "
@@ -4949,6 +5090,40 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
 
     ret = conn->complete_request(rctx.dpp, in_stream_req, &etag, &set_mtime,
                                  &accounted_size, nullptr, nullptr, rctx.y);
+    if (!reencrypt_attrs.empty() && !reencrypt) {
+      reencrypt_size = src_size = cb.get_obj_size();
+      src_data_attrs = reencrypt_attrs;
+      std::erase_if(src_data_attrs, std::not_fn(describes_data));
+      if (!dp_factory) {
+        // vault transit wraps a key for each object. caching those can exceed the
+        // quota of the kernel keyring, which turns the cache off for all requests
+        auto* cache = reencrypt_attrs.count(RGW_ATTR_CRYPT_DATAKEY) ?
+            nullptr : kms_cache.load();
+        dp_factory = &sync_dpf.emplace(cct, reencrypt_size, src_obj, dest_obj, cache);
+      }
+      dp_factory->set_remote_source(reencrypt_attrs, reencrypt_size);
+      ret = dp_factory->set_writer(&processor, reencrypt_attrs, rctx.dpp, rctx.y);
+      if (sync_dpf && (ret == -ENOENT || ret == -EINVAL)) {
+        // the key doesn't exist, or this gateway has no settings for it. a retry
+        // can't help, so don't hold up sync. the copy can be read once it has the key
+        ldpp_dout(rctx.dpp, 0) << "WARNING: no key to encrypt " << fetched_obj
+            << " again, storing it as it is: " << cpp_strerror(ret) << dendl;
+        missing_key = true;
+        dp_factory = nullptr;
+        reencrypt_attrs.clear();
+        cb.restart(nullptr);
+        tries = -1; // fetch again, with all retries
+        continue;
+      }
+      if (ret < 0) {
+        ldpp_dout(rctx.dpp, 0) << "ERROR: failed to prepare encryption of "
+            << fetched_obj << ": " << cpp_strerror(ret) << dendl;
+        goto set_err_state;
+      }
+      cb.restart(&reencrypt.emplace(dp_factory->get_filter()));
+      tries = -1; // fetch again, with all retries
+      continue;
+    }
     if (ret < 0) {
       if (ret == -ERR_INTERNAL_ERROR && tries < NUM_ENPOINT_IOERROR_RETRIES - 1) {
         ldpp_dout(rctx.dpp, 20) << __func__ << "(): failed to fetch " << fetched_obj
@@ -5089,6 +5264,14 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
     set_copy_attrs(cb.get_attrs(), attrs, attrs_mod);
   } else {
     attrs = cb.get_attrs();
+  }
+
+  if (reencrypt) {
+    std::erase_if(attrs, describes_data);
+    std::erase_if(reencrypt_attrs, std::not_fn(describes_data));
+    attrs.merge(reencrypt_attrs);
+    dp_factory->finalize_attrs(attrs);
+    accounted_size = dp_factory->get_accounted_size(accounted_size);
   }
 
   if (!keep_tags) {
@@ -5336,7 +5519,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     auto& progress_tracker = op->get_progress_tracker();
 
     int ret = 0;
-    boost::asio::spawn(driver->get_io_context(),
+    // encryption needs as much stack as in the frontend
+    boost::asio::spawn(driver->get_io_context(), std::allocator_arg,
+      boost::context::protected_fixedsize_stack{1024*1024},
       [&](boost::asio::yield_context yield) {
         const req_context rctx{dpp, yield, nullptr};
         const rgw_owner remote_user_owner(remote_user);
@@ -5347,7 +5532,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                    if_match, if_nomatch, dest_if_match, dest_if_nomatch,
                    attrs_mod, copy_if_newer, attrs, category,
                    olh_epoch, delete_at, ptag, petag, progress_cb, progress_data, rctx,
-                   nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt);
+                   nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt,
+                   nullptr /* zones_trace */, nullptr /* bytes_transferred */,
+                   true /* keep_tags */, source_zone.empty() ? dp_factory : nullptr);
 
         progress_tracker.done = true;
         progress_tracker.cv.notify_one();
@@ -5922,7 +6109,8 @@ protected:
   {
     return rgw_prepare_reencrypt_object(dpp, cct, dest_attrs,
                                         obj.bucket.bucket_id,
-                                        obj.key.name, y, crypt);
+                                        obj.key.name, nullptr /* kms_cache */,
+                                        y, crypt);
   }
 
   const std::string& get_dest_compression() override { return dest_compression; }
@@ -6059,7 +6247,7 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
     ret = rgw_prepare_decrypt_object(
         dpp, cct, attrs,
         bucket_info.bucket.bucket_id, obj.key.name,
-        y, &decrypt_crypt);
+        nullptr /* kms_cache */, y, &decrypt_crypt);
     if (ret == -ENOTSUP) {
       ldpp_dout(dpp, 10) << __func__ << " cannot decrypt "
           << obj << ", copying as-is" << dendl;

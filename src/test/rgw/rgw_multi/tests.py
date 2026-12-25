@@ -6,20 +6,22 @@ import time
 import logging
 import errno
 import contextlib
+import functools
 import dateutil.parser
 from datetime import datetime, timedelta, timezone
 import threading
 from typing import Dict, List, Any
 
 from itertools import combinations
+from itertools import product
 from itertools import zip_longest
-from io import StringIO
+from io import BytesIO, StringIO
 
 import boto3
 from botocore.exceptions import ClientError
 
 from nose.tools import eq_ as eq
-from nose.tools import assert_not_equal, assert_equal, assert_true, assert_false
+from nose.tools import assert_not_equal, assert_equal, assert_true, assert_false, assert_raises
 from nose.plugins.attrib import attr
 from nose.plugins.skip import SkipTest
 
@@ -5126,6 +5128,7 @@ def test_versioned_lifecycle_deletes():
         assert len(unlinked) == 0
 
 def run_per_zonegroup(func):
+    @functools.wraps(func) # nose finds tests by name
     def wrapper(*args, **kwargs):
         for zonegroup in realm.current_period.zonegroups:
             func(zonegroup, *args, **kwargs)
@@ -5133,6 +5136,7 @@ def run_per_zonegroup(func):
     return wrapper
 
 def allow_bucket_replication(function):
+    @functools.wraps(function)
     def wrapper(*args, **kwargs):
         zonegroup = realm.master_zonegroup()
         if len(zonegroup.zones) < 2:
@@ -5199,6 +5203,86 @@ def test_bucket_replication_normal():
     res = dest.s3_client.get_object(Bucket=dest_bucket.name, Key=objname)
     assert_equal(res['TagCount'], 1)
     assert_equal(res['Body'].read().decode('utf-8'), 'foo')
+
+SSE_C = {
+    'SSECustomerAlgorithm': 'AES256',
+    'SSECustomerKey': 'pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=',
+    'SSECustomerKeyMD5': 'DWygnHRtgiJ77HCm+1rvHw==',
+}
+
+@allow_bucket_replication
+def test_bucket_replication_encrypted():
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+
+    source = zonegroup_conns.non_account_rw_zones[0]
+    dest = zonegroup_conns.non_account_rw_zones[1]
+
+    source_bucket = source.create_bucket(gen_bucket_name())
+    dest_bucket = dest.create_bucket(gen_bucket_name())
+    chain_bucket = source.create_bucket(gen_bucket_name())
+    zonegroup_meta_checkpoint(zonegroup)
+
+    # replicate to dest_bucket, and from there to chain_bucket
+    for src, dst in ((source_bucket, dest_bucket), (dest_bucket, chain_bucket)):
+        response = source.s3_client.put_bucket_replication(
+            Bucket=src.name,
+            ReplicationConfiguration={
+                'Role': '',
+                'Rules': [{
+                    'ID': 'rule1',
+                    'Status': 'Enabled',
+                    'Destination': {
+                        'Bucket': f'arn:aws:s3:::{dst.name}',
+                    }
+                }]
+            }
+        )
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+    zonegroup_meta_checkpoint(zonegroup)
+
+    data = 'A' * 512
+
+    # upload sse-c and sse-kms objects and wait for sync.
+    source.s3_client.put_object(Bucket=source_bucket.name, Key='testobj-sse-c', Body=data, **SSE_C)
+    source.s3_client.put_object(Bucket=source_bucket.name, Key='testobj-sse-kms', Body=data,
+                                ServerSideEncryption='aws:kms', SSEKMSKeyId='testkey-1')
+
+    # upload a multipart sse-kms object
+    mp_data = b'a' * 8 * 1024 * 1024 + b'b' * 100
+    source.s3_client.upload_fileobj(BytesIO(mp_data), source_bucket.name, 'testobj-mp',
+                                    ExtraArgs={'ServerSideEncryption': 'aws:kms', 'SSEKMSKeyId': 'testkey-1'})
+    zone_data_checkpoint(dest.zone, source.zone)
+
+    # read the replicas
+    res = dest.s3_client.get_object(Bucket=dest_bucket.name, Key='testobj-sse-c', **SSE_C)
+    assert_equal(res['Body'].read().decode('ascii'), data)
+    res = dest.s3_client.get_object(Bucket=dest_bucket.name, Key='testobj-sse-kms')
+    assert_equal(res['Body'].read().decode('ascii'), data)
+
+    res = dest.s3_client.get_object(Bucket=dest_bucket.name, Key='testobj-mp')
+    assert_equal(res['ServerSideEncryption'], 'aws:kms')
+    assert res['Body'].read() == mp_data
+
+    listing = dest.s3_client.list_objects_v2(Bucket=dest_bucket.name)
+    sizes = {obj['Key']: obj['Size'] for obj in listing['Contents']}
+    assert_equal(sizes, {'testobj-sse-c': len(data), 'testobj-sse-kms': len(data),
+                         'testobj-mp': len(mp_data)})
+
+    # read the replicas of the replicas
+    zone_data_checkpoint(source.zone, dest.zone)
+    res = source.s3_client.get_object(Bucket=chain_bucket.name, Key='testobj-sse-c', **SSE_C)
+    assert_equal(res['Body'].read().decode('ascii'), data)
+    res = source.s3_client.get_object(Bucket=chain_bucket.name, Key='testobj-mp')
+    assert res['Body'].read() == mp_data
+
+    # copy the sse-c replica
+    dest.s3_client.copy_object(Bucket=dest_bucket.name, Key='testobj-sse-c-copy',
+                               CopySource={'Bucket': dest_bucket.name, 'Key': 'testobj-sse-c'},
+                               **{f'CopySource{k}': v for k, v in SSE_C.items()}, **SSE_C)
+    res = dest.s3_client.get_object(Bucket=dest_bucket.name, Key='testobj-sse-c-copy', **SSE_C)
+    assert_equal(res.get('SSECustomerKeyMD5'), SSE_C['SSECustomerKeyMD5'])
+    assert_equal(res['Body'].read().decode('ascii'), data)
 
 @allow_bucket_replication
 def test_bucket_replication_normal_delete():
@@ -6195,6 +6279,74 @@ def test_copy_obj_between_zonegroups(zonegroup):
             # verify
             response = dest_zone.s3_client.get_object(Bucket=dest_bucket.name, Key=objname)
             assert_equal(response['Body'].read().decode('utf-8'), 'x' * size)
+
+@run_per_zonegroup
+def test_copy_encrypted_obj_between_zonegroups(zonegroup):
+    if len(realm.current_period.zonegroups) < 2:
+        raise SkipTest('need at least 2 zonegroups to run this test')
+
+    source_zone = ZonegroupConns(zonegroup).rw_zones[0]
+    source_bucket = source_zone.create_bucket(gen_bucket_name())
+
+    # the last size is uploaded in two parts
+    sizes = (0, 9000, 8 * 1024 * 1024 + 100)
+    data = b''.join(b'%08d' % i for i in range(sizes[-1] // 8 + 1))
+    sse_kms = {'ServerSideEncryption': 'aws:kms', 'SSEKMSKeyId': 'testkey-1'}
+    copy_source_sse_c = {f'CopySource{k}': v for k, v in SSE_C.items()}
+    for size, (source, args) in product(sizes, (('none', {}), ('kms', sse_kms), ('ssec', SSE_C))):
+        source_zone.s3_client.upload_fileobj(BytesIO(data[:size]), source_bucket.name, f'{source}{size}', ExtraArgs=args)
+
+    for zg in realm.current_period.zonegroups:
+        if zg.name == zonegroup.name:
+            continue
+
+        dest_zone = ZonegroupConns(zg).rw_zones[0]
+        dest_bucket = dest_zone.create_bucket(gen_bucket_name())
+        realm_meta_checkpoint(realm)
+
+        for size, directive in product(sizes, ('COPY', 'REPLACE')):
+            for source, copy_args, get_args in (('none', sse_kms, {}),
+                                                ('none', SSE_C, SSE_C),
+                                                ('kms', sse_kms, {}),
+                                                ('kms', SSE_C, SSE_C),
+                                                ('kms', {}, {}),
+                                                ('ssec', {**copy_source_sse_c, **sse_kms}, {}),
+                                                ('ssec', copy_source_sse_c, {}),
+                                                ('ssec', {**copy_source_sse_c, **SSE_C}, SSE_C)):
+                dest_zone.s3_client.copy_object(Bucket=dest_bucket.name, Key='copy',
+                                                CopySource=f'{source_bucket.name}/{source}{size}',
+                                                MetadataDirective=directive, **copy_args)
+                response = dest_zone.s3_client.get_object(Bucket=dest_bucket.name, Key='copy', **get_args)
+                assert response['Body'].read() == data[:size]
+                assert_equal(response.get('ServerSideEncryption'), copy_args.get('ServerSideEncryption'))
+                assert_equal(response.get('SSECustomerKeyMD5'), get_args.get('SSECustomerKeyMD5'))
+                listing = dest_zone.s3_client.list_objects_v2(Bucket=dest_bucket.name)
+                assert_equal(listing['Contents'][0]['Size'], size)
+
+        # an unencrypted copy of a multipart object can be copied again
+        dest_zone.s3_client.copy_object(Bucket=dest_bucket.name, Key='copy',
+                                        CopySource=f'{source_bucket.name}/kms{sizes[-1]}')
+        source_zone.s3_client.copy_object(Bucket=source_bucket.name, Key='copy',
+                                          CopySource=f'{dest_bucket.name}/copy')
+        response = source_zone.s3_client.get_object(Bucket=source_bucket.name, Key='copy')
+        assert response['Body'].read() == data[:sizes[-1]]
+
+        # an sse-c source needs its key
+        with assert_raises(ClientError) as cm:
+            dest_zone.s3_client.copy_object(Bucket=dest_bucket.name, Key='copy',
+                                            CopySource=f'{source_bucket.name}/ssec{sizes[1]}')
+        assert_equal(cm.exception.response['ResponseMetadata']['HTTPStatusCode'], 400)
+
+        # the default encryption of the destination bucket applies too
+        dest_zone.s3_client.put_bucket_encryption(
+            Bucket=dest_bucket.name,
+            ServerSideEncryptionConfiguration={'Rules': [{'ApplyServerSideEncryptionByDefault': {
+                'SSEAlgorithm': 'aws:kms', 'KMSMasterKeyID': 'testkey-1'}}]})
+        dest_zone.s3_client.copy_object(Bucket=dest_bucket.name, Key='copy',
+                                        CopySource=f'{source_bucket.name}/none{sizes[1]}')
+        response = dest_zone.s3_client.get_object(Bucket=dest_bucket.name, Key='copy')
+        assert response['Body'].read() == data[:sizes[1]]
+        assert_equal(response.get('ServerSideEncryption'), 'aws:kms')
 
 @allow_bucket_replication
 def test_bucket_replication_alt_user_delete_forbidden():

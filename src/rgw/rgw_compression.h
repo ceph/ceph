@@ -81,6 +81,7 @@ protected:
    * source metadata when set_writer() strips crypt attrs.
    */
   rgw::sal::Attrs src_attrs;
+  bool remote_source{false};
 
   DataProcessorFilter cb;
   RGWGetObj_Filter* filter{&cb};
@@ -122,11 +123,20 @@ public:
 
   ~RGWRecompressDPF() override = default;
 
+  void set_remote_source(const rgw::sal::Attrs& attrs, uint64_t size) override {
+    src_attrs = attrs;
+    orig_size = size;
+    remote_source = true;
+  }
+
   int set_writer(rgw::sal::DataProcessor* writer,
                  rgw::sal::Attrs& attrs,
                  const DoutPrefixProvider* dpp,
                  optional_yield y) override
   {
+    // the filters of a remote source don't run on the caller's thread
+    const optional_yield data_y = remote_source ? null_yield : y;
+
     bool src_compressed = false;
     RGWCompressionInfo cs_info;
     int ret = rgw_compression_info_from_attrset(src_attrs, src_compressed,
@@ -264,11 +274,11 @@ public:
             dpp, cct, filter, std::move(decrypt_crypt),
             std::move(decrypt_parts), std::move(decrypt_part_keys),
             static_cast<off_t>(on_disk_size),
-            static_cast<bool>(decomp), y);
+            static_cast<bool>(decomp), data_y);
       } else {
         decrypt_filter = std::make_unique<RGWGetObj_BlockDecrypt>(
             dpp, cct, filter, std::move(decrypt_crypt),
-            std::move(decrypt_parts), y);
+            std::move(decrypt_parts), data_y);
       }
       filter = decrypt_filter.get();
     }
@@ -300,7 +310,7 @@ public:
 
     if (encrypt_crypt) {
       encrypt_filter = std::make_unique<RGWPutObj_BlockEncrypt>(
-          dpp, cct, processor, std::move(encrypt_crypt), y);
+          dpp, cct, processor, std::move(encrypt_crypt), data_y);
       processor = encrypt_filter.get();
 
       // write empty CRYPT_PARTS sentinel for re-encrypted objects
@@ -401,7 +411,7 @@ public:
   }
 
   uint64_t get_accounted_size(uint64_t default_size) override {
-    if (decomp)
+    if (decomp || remote_source)
       return orig_size;
     return default_size;
   }

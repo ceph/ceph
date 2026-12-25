@@ -183,6 +183,12 @@ void RGWRealmReloader::reload()
 
   ldpp_dout(&dp, 1) << "Finishing initialization of new driver" << dendl;
   // finish initializing the new driver
+#ifdef WITH_RADOSGW_RADOS
+  if (env.driver->get_name() == "rados") {
+    auto* store = static_cast<rgw::sal::RadosStore*>(env.driver);
+    store->getRados()->set_kms_cache(env.kms_cache.get());
+  }
+#endif
   ldpp_dout(&dp, 1) << " - REST subsystem init" << dendl;
   rgw_rest_init(cct, env.driver->get_zone()->get_zonegroup());
   ldpp_dout(&dp, 1) << " - usage subsystem init" << dendl;

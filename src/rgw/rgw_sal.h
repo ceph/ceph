@@ -287,6 +287,9 @@ class DataProcessorFactory {
                          Attrs& attrs,
                          const DoutPrefixProvider *dpp,
                          optional_yield y) = 0;
+  // call before set_writer() if the source is fetched from another zone. its
+  // data arrives on another thread, where the filters can't yield
+  virtual void set_remote_source(const Attrs& attrs, uint64_t size) = 0;
   virtual RGWGetObj_Filter* get_filter() = 0;
   virtual bool need_copy_data() = 0;
   // true when the data is decrypted or encrypted
