@@ -1203,6 +1203,8 @@ def bluestore_info(device: str, bluestore_labels: Dict[str, Any]) -> Dict[str, A
             'ceph_fsid': bluestore_labels[device]['ceph_fsid'],
             'device': device,
         })
+        if bluestore_labels[device].get('osdspec_affinity'):
+            result['osdspec_affinity'] = bluestore_labels[device]['osdspec_affinity']
         if bluestore_labels[device].get('db_device_uuid', ''):
             result['db_device_uuid'] = bluestore_labels[device].get('db_device_uuid')
         if bluestore_labels[device].get('wal_device_uuid', ''):

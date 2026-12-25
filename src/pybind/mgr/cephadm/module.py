@@ -2189,9 +2189,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         def run(h: str) -> str:
             with self.async_timeout_handler(h, 'cephadm deploy (osd daemon)'):
                 return self.wait_async(
-                    self.osd_service.deploy_osd_daemons_for_existing_osds(
-                        h, DriveGroupSpec(service_type='osd', service_id='')
-                    )
+                    self.osd_service.deploy_osd_daemons_for_existing_osds(h)
                 )
 
         return HandleCommandResult(stdout='\n'.join(run(host)))

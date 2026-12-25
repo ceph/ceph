@@ -3616,6 +3616,58 @@ Traceback (most recent call last):
             with with_osd_daemon(cephadm_module, _run_cephadm, 'test', 1):
                 pass
 
+    @pytest.mark.parametrize('method,objectstore', [
+        ('lvm', 'bluestore'),
+        ('lvm', 'seastore'),
+        ('raw', 'bluestore'),
+    ])
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_osd_activate_spec_affinity(self, run_cephadm, cephadm_module, method, objectstore):
+        run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        with with_host(cephadm_module, 'test', refresh_hosts=False):
+            fsid = cephadm_module._cluster_fsid
+            for service_id in ('fast', 'retired'):
+                cephadm_module.spec_store.save(DriveGroupSpec(
+                    service_id=service_id, placement=PlacementSpec(hosts=['test']),
+                    data_devices=DeviceSelection(all=True), method=method,
+                    osd_type='crimson', objectstore=objectstore))
+            cephadm_module.spec_store.rm('osd.retired')
+
+            # Only the first OSD belongs to an active drive group.
+            affinities = {1: 'fast', 2: 'retired', 3: 'missing', 4: ''}
+            cephadm_module.mock_store_set('_ceph_get', 'osd_map', {
+                'osds': [{'osd': i, 'up': 0, 'uuid': f'uuid-{i}'} for i in affinities]
+            })
+            lvm, raw = {}, {}
+            for i, affinity in affinities.items():
+                if method == 'lvm':
+                    lvm[str(i)] = [{'type': 'block', 'tags': {
+                        'ceph.cluster_fsid': fsid, 'ceph.osd_fsid': f'uuid-{i}',
+                        'ceph.osdspec_affinity': affinity,
+                    }}]
+                else:
+                    raw[f'uuid-{i}'] = {'ceph_fsid': fsid, 'osd_id': i,
+                                        'osdspec_affinity': affinity}
+
+            if method == 'lvm' and objectstore == 'bluestore':
+                # A WAL LV can precede the block LV. A WAL partition only has a PARTUUID.
+                lvm['1'].insert(0, {'type': 'wal', 'tags': {
+                    'ceph.cluster_fsid': fsid, 'ceph.osd_fsid': 'uuid-1',
+                }})
+                lvm['2'].append({'type': 'wal', 'tags': {'PARTUUID': 'wal-uuid'}})
+
+            with mock.patch.object(CephadmServe, '_run_cephadm_json', side_effect=[lvm, raw]):
+                result = cephadm_module._osd_activate(['test'])
+            assert result.retval == 0
+            deploys = {call.args[1]: json.loads(call.kwargs['stdin'])
+                       for call in run_cephadm.call_args_list if call.args[2] == ['_orch', 'deploy']}
+            assert deploys['osd.1']['meta']['service_name'] == 'osd.fast'
+            assert deploys['osd.1']['config_blobs']['osd_type'] == 'crimson'
+            assert deploys['osd.1']['config_blobs']['objectstore'] == objectstore
+            for name in ('osd.2', 'osd.3', 'osd.4'):
+                assert deploys[name]['meta']['service_name'] == 'osd'
+                assert 'osd_type' not in deploys[name]['config_blobs']
+
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_osd_activate_datadevice_fail(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))

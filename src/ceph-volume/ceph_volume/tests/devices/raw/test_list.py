@@ -231,6 +231,7 @@ class TestList(object):
                 'description': 'main',
                 'ceph_fsid': 'cluster-fsid',
                 'whoami': '0',
+                'osdspec_affinity': 'fast',
                 'type': 'bluestore',
             },
             '/dev/vdc': {
@@ -255,3 +256,4 @@ class TestList(object):
             assert info['device_wal'] == '/dev/vdd'
             assert info['ceph_fsid'] == 'cluster-fsid'
             assert info['osd_id'] == 0
+            assert info['osdspec_affinity'] == 'fast'
