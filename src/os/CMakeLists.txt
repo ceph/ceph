@@ -18,7 +18,7 @@ if(WITH_BLUESTORE)
 endif()
 
 if(WITH_FUSE)
-  add_library(fusestore
+  add_library(fusestore STATIC
     FuseStore.cc)
   target_link_libraries(fusestore
     PRIVATE FUSE::FUSE)
