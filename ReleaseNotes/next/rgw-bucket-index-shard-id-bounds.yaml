@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin` commands that open a specific bucket index shard, for
+          example `bilog list` and `bilog trim` with `--shard-id`, now reject an
+          out-of-range shard id with `EINVAL` instead of treating it as valid.

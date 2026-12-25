@@ -24,6 +24,7 @@
 #include <cmath>
 #include <optional>
 #include <string>
+#include <utility>
 #include "include/encoding.h"
 #include "common/ceph_json.h"
 
@@ -279,6 +280,19 @@ inline bucket_log_layout_generation fifo_log_layout_from_index(
 inline auto matches_gen(uint64_t gen)
 {
   return [gen] (const bucket_log_layout_generation& l) { return l.gen == gen; };
+}
+
+// true when shard_id selects a valid bucket index shard (or all shards if
+// shard_id < 0). num_shards is the layout's normal.num_shards count.
+inline bool is_valid_bucket_index_shard(int shard_id, uint32_t num_shards)
+{
+  if (shard_id < 0) {
+    return true;
+  }
+  if (num_shards == 0) {
+    return shard_id == 0;
+  }
+  return !std::cmp_greater_equal(shard_id, num_shards);
 }
 
 inline bucket_index_layout_generation log_to_index_layout(const bucket_log_layout_generation& log_layout)

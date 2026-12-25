@@ -9,6 +9,7 @@ where those flags can appear, and which inputs it rejects.
 | --- | --- |
 | `test-bucket-exit-codes.sh` | the `bucket` commands |
 | `test-script-exit-codes.sh` | the `script` and `script-package` commands |
+| `test-bilog-exit-codes.sh` | the `bilog` commands |
 | `test-globals.sh` | the ceph global flags, which are stripped before radosgw-admin reads its own |
 
 ## Running them
