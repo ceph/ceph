@@ -1,4 +1,5 @@
 import datetime
+import socket
 from unittest.mock import MagicMock, patch
 import mgr_util
 
@@ -153,3 +154,42 @@ def test_is_valid_digest(digest: str, expected: bool):
 )
 def test_is_valid_container_image_ref(ref: str, expected: bool):
     assert mgr_util.is_valid_container_image_ref(ref) is expected
+
+
+def _port_left_in_time_wait(addr: str) -> int:
+    """Return a port whose only use is a connection in TIME_WAIT.
+
+    The server closes the connection first, like a mgr that is killed
+    while agents are connected, so the TIME_WAIT entry is on the server
+    port. The listener is closed too.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((addr, 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        with socket.create_connection((addr, port)) as client:
+            conn, _ = server.accept()
+            conn.close()
+            # wait for the server's FIN, then close our side
+            assert client.recv(1) == b''
+    return port
+
+
+def test_port_allocation_accepts_port_in_time_wait():
+    addr = '127.0.0.1'
+    port = _port_left_in_time_wait(addr)
+    # cheroot binds with SO_REUSEADDR and can use this port, so the
+    # probe must not report it as in use
+    mgr_util.test_port_allocation(addr, port)
+
+
+def test_port_allocation_rejects_port_with_listener():
+    addr = '127.0.0.1'
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((addr, 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        with pytest.raises(mgr_util.PortAlreadyInUse):
+            mgr_util.test_port_allocation(addr, port)

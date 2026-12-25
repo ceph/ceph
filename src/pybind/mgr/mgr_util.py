@@ -613,9 +613,13 @@ def test_port_allocation(addr: str, port: int) -> None:
     try:
         ip_version = ip_address(addr).version
         addr_family = socket.AF_INET if ip_version == 4 else socket.AF_INET6
-        sock = socket.socket(addr_family, socket.SOCK_STREAM)
-        sock.bind((addr, port))
-        sock.close()
+        with socket.socket(addr_family, socket.SOCK_STREAM) as sock:
+            # Probe the way the servers bind (cheroot sets SO_REUSEADDR).
+            # Without it, connections left in TIME_WAIT by a process that
+            # just exited make a free port look in use for 60 seconds.
+            # A port with a listener is still reported as in use.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((addr, port))
     except socket.error as e:
         if e.errno == errno.EADDRINUSE:
             raise PortAlreadyInUse
