@@ -31,6 +31,14 @@ assert_fails() {
     echo "[nvmeof.assert_fails] '$*' failed as expected (rc=$rc)"
 }
 
+ensure_hostnqn_file() {
+    local nqn
+    if [ ! -s /etc/nvme/hostnqn ]; then
+        nqn=$(sudo nvme gen-hostnqn)
+        echo "$nqn" | sudo tee /etc/nvme/hostnqn
+    fi
+}
+
 # Keep in sync with redeploy_and_wait() in qa/tasks/nvmeof.py
 redeploy_and_wait() {
     local service=$1 before total redeployed i
