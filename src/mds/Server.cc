@@ -491,7 +491,7 @@ void Server::reclaim_session(Session *session, const cref_t<MClientReclaim> &m)
   }
 
   unsigned flags = m->get_flags();
-  if (flags != CEPH_RECLAIM_RESET) { // currently only support reset
+  if (flags != CEPH_RECLAIM_RESET && flags != CEPH_RECLAIM_LOCKS) {
     dout(10) << __func__ << " unsupported flags" << dendl;
     reply->set_result(-EINVAL);
     mds->send_message_client(reply, session);
@@ -510,6 +510,10 @@ void Server::reclaim_session(Session *session, const cref_t<MClientReclaim> &m)
 
     ceph_assert(!target->reclaiming_from);
     ceph_assert(!session->reclaiming_from);
+    if (flags == CEPH_RECLAIM_LOCKS) {
+      hold_session_locks(target, m->get_uuid());
+      session->reclaiming_locks_uuid = m->get_uuid();
+    }
     session->reclaiming_from = target;
     reply->set_addrs(entity_addrvec_t(target->info.inst.addr));
   } else {
@@ -517,9 +521,101 @@ void Server::reclaim_session(Session *session, const cref_t<MClientReclaim> &m)
     mds->sessionmap.dump();
   }
 
-  if (flags & CEPH_RECLAIM_RESET) {
-    finish_reclaim_session(session, reply);
-  } else ceph_assert(0); /* no other flags are handled at this time */
+  // both flags kill the target now
+  finish_reclaim_session(session, reply);
+}
+
+void Server::hold_session_locks(Session *target, std::string_view uuid)
+{
+  client_t client = target->get_client();
+  auto& held = reclaim_locks[std::string(uuid)];
+  // for as long as the session would have been kept, had it gone silent
+  held.expires = clock::now() +
+    std::chrono::seconds(mds->mdsmap->get_session_autoclose().sec());
+  held.clients.insert(client);
+
+  unsigned n = 0;
+  for (auto p = target->caps.begin(); !p.end(); ++p) {
+    CInode *in = (*p)->get_inode();
+    if (!in->has_file_locks_of(client))
+      continue;
+    if (!held.inodes.count(in)) {
+      // The auth pin keeps the inode from being exported: another rank
+      // would get the locks along with it, and nothing to release them.
+      if (!in->is_auth() || !in->can_auth_pin()) {
+	dout(5) << __func__ << " cannot pin " << *in
+		<< ", releasing its locks" << dendl;
+	in->remove_file_locks_of(client);
+	continue;
+      }
+      in->get(CInode::PIN_RECLAIMLOCKS);
+      in->auth_pin(this);
+      held.inodes.insert(in);
+    }
+    ++n;
+  }
+  target->reclaim_locks_held = true;
+  dout(5) << __func__ << " uuid " << uuid << " holding the locks of "
+	  << target->info.inst << " on " << n << " inodes, "
+	  << held.inodes.size() << " inodes of " << held.clients.size()
+	  << " clients in all" << dendl;
+}
+
+void Server::release_reclaim_locks(std::string_view uuid, std::string_view why)
+{
+  auto it = reclaim_locks.find(uuid);
+  if (it == reclaim_locks.end())
+    return;
+
+  dout(5) << __func__ << " uuid " << uuid << " " << why << ", "
+	  << it->second.inodes.size() << " inodes" << dendl;
+  for (auto in : it->second.inodes) {
+    for (auto client : it->second.clients)
+      in->remove_file_locks_of(client);
+    in->auth_unpin(this);
+    in->put(CInode::PIN_RECLAIMLOCKS);
+  }
+  reclaim_locks.erase(it);
+}
+
+void Server::expire_reclaim_locks()
+{
+  auto now = clock::now();
+  for (auto it = reclaim_locks.begin(); it != reclaim_locks.end(); ) {
+    auto cur = it++;
+    if (cur->second.expires <= now) {
+      // the map does not move its other elements
+      std::string uuid = cur->first;
+      release_reclaim_locks(uuid, "timed out");
+    }
+  }
+}
+
+bool Server::take_reclaim_locks(Session *session, CInode *in,
+				ceph_lock_state_t *lock_state,
+				const ceph_filelock& fl)
+{
+  if (reclaim_locks.empty() || !session)
+    return false;
+
+  auto& metadata = session->info.client_metadata;
+  auto p = metadata.find("uuid");
+  if (p == metadata.end())
+    return false;
+
+  auto it = reclaim_locks.find(p->second);
+  if (it == reclaim_locks.end() || !it->second.inodes.count(in))
+    return false;
+
+  bool taken = false;
+  for (auto client : it->second.clients) {
+    if (lock_state->remove_client_range(client, fl.start, fl.length))
+      taken = true;
+  }
+  if (taken)
+    dout(10) << __func__ << " uuid " << p->second << " " << fl
+	     << " replaces held locks on " << *in << dendl;
+  return taken;
 }
 
 void Server::finish_reclaim_session(Session *session, const ref_t<MClientReclaimReply> &reply)
@@ -593,6 +689,14 @@ void Server::handle_client_reclaim(const cref_t<MClientReclaim> &m)
       return;
     }
     finish_reclaim_session(session);
+
+    if (!session->reclaiming_locks_uuid.empty()) {
+      release_reclaim_locks(session->reclaiming_locks_uuid, "finished");
+      session->reclaiming_locks_uuid.clear();
+    }
+    auto& metadata = session->info.client_metadata;
+    if (auto p = metadata.find("uuid"); p != metadata.end())
+      release_reclaim_locks(p->second, "finished");
   } else {
     reclaim_session(session, m);
   }
@@ -1233,6 +1337,8 @@ void Server::find_idle_sessions()
   auto last_cleared_laggy = mds->last_cleared_laggy();
 
   dout(10) << "find_idle_sessions. last cleared laggy state " << last_cleared_laggy << "s ago" << dendl;
+
+  expire_reclaim_locks();
   
   // timeout/stale
   //  (caps go stale, lease die)
@@ -5592,6 +5698,12 @@ void Server::handle_client_file_setlock(const MDRequestRef& mdr)
   } else {
     dout(10) << " lock attempt on " << set_lock << dendl;
     bool deadlock = false;
+    // what the previous session with our uuid held here is ours to take
+    if (take_reclaim_locks(mdr->session, cur, lock_state, set_lock)) {
+      MDSContext::vec waiters;
+      cur->take_waiting(CInode::WAIT_FLOCK, waiters);
+      mds->queue_waiters(waiters);
+    }
     if (mdr->more()->flock_was_waiting &&
 	!lock_state->is_waiting(set_lock)) {
       dout(10) << " was waiting for lock but not anymore, must have been canceled " << set_lock << dendl;

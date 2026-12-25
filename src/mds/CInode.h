@@ -351,6 +351,7 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   static const int PIN_EXPORTINGCAPS =    22;
   static const int PIN_DIRTYPARENT =      23;
   static const int PIN_DIRWAITER =        24;
+  static const int PIN_RECLAIMLOCKS =     25;
 
   // -- dump flags --
   static const int DUMP_INODE_STORE_BASE = (1 << 0);
@@ -1201,6 +1202,8 @@ protected:
     delete flock_locks;
     flock_locks = NULL;
   }
+  bool has_file_locks_of(client_t client) const;
+  void remove_file_locks_of(client_t client);
   void clear_file_locks() {
     clear_fcntl_lock_state();
     clear_flock_lock_state();

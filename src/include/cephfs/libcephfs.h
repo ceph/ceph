@@ -2399,6 +2399,14 @@ mode_t ceph_umask(struct ceph_mount_info *cmount, mode_t mode);
 
 /* state reclaim */
 #define CEPH_RECLAIM_RESET 	1
+/*
+ * Discard the old session as CEPH_RECLAIM_RESET does, but keep the file
+ * locks that it held. They keep conflicting with the locks of other
+ * clients. A lock that the session with the uuid of the old one sets
+ * replaces the kept locks in its range. ceph_finish_reclaim() releases
+ * those that are left.
+ */
+#define CEPH_RECLAIM_LOCKS	2
 
 /**
  * Set ceph client uuid
@@ -2425,15 +2433,21 @@ void ceph_set_session_timeout(struct ceph_mount_info *cmount, unsigned timeout);
  * @param flags flags that control how states get reclaimed
  *
  * Returns 0 success, -EOPNOTSUPP if mds does not support the operation,
- * -ENOENT if CEPH_RECLAIM_RESET is specified and there is no client
- * with the given uuid, -ENOTRECOVERABLE in all other error cases.
+ * -EINVAL if it does not support the flags, -ENOENT if CEPH_RECLAIM_RESET
+ * or CEPH_RECLAIM_LOCKS is specified and there is no client with the given
+ * uuid, -ENOTRECOVERABLE in all other error cases.
  */
 int ceph_start_reclaim(struct ceph_mount_info *cmount,
 		       const char *uuid, unsigned flags);
 
 /**
- * finish reclaiming states of other client (
+ * finish reclaiming states of other client
  * @param cmount the ceph mount handle to use.
+ *
+ * After CEPH_RECLAIM_LOCKS, call this once the locks have been set again:
+ * it may be after ceph_set_uuid() and ceph_mount(). The MDS releases the
+ * locks on its own if this is not called within the session_autoclose of
+ * the file system.
  */
 void ceph_finish_reclaim(struct ceph_mount_info *cmount);
 

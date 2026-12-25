@@ -19556,13 +19556,20 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
 
   // didn't find target session in any mds
   if (reclaim_target_addrs.empty()) {
-    if (flags & CEPH_RECLAIM_RESET)
+    if (flags & (CEPH_RECLAIM_RESET | CEPH_RECLAIM_LOCKS))
       return -ENOENT;
     return -ENOTRECOVERABLE;
   }
 
   if (flags & CEPH_RECLAIM_RESET)
     return 0;
+
+  if (flags & CEPH_RECLAIM_LOCKS) {
+    // the MDS killed the target and holds its file locks for the
+    // session with this uuid, until finish_reclaim()
+    reclaim_locks_held = true;
+    return 0;
+  }
 
   // use blocklist to check if target session was killed
   // (config option mds_session_blocklist_on_evict needs to be true)
@@ -19588,10 +19595,19 @@ int Client::start_reclaim(const std::string& uuid, unsigned flags,
 
 void Client::finish_reclaim()
 {
+  std::scoped_lock l(client_lock);
+
   auto it = metadata.find("reclaiming_uuid");
   if (it == metadata.end()) {
-    for (auto &p : mds_sessions)
+    for (auto &p : mds_sessions) {
       p.second->reclaim_state = MetaSession::RECLAIM_NULL;
+      if (reclaim_locks_held &&
+	  p.second->state == MetaSession::STATE_OPEN) {
+	auto m = make_message<MClientReclaim>("", MClientReclaim::FLAG_FINISH);
+	p.second->con->send_message2(std::move(m));
+      }
+    }
+    reclaim_locks_held = false;
     return;
   }
 

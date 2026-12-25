@@ -408,6 +408,10 @@ public:
   }
 
   Session *reclaiming_from = nullptr;
+  // the file locks outlive the session: see Server::hold_session_locks()
+  bool reclaim_locks_held = false;
+  // the uuid of the sessions whose locks this session asked to be held
+  std::string reclaiming_locks_uuid;
   session_info_t info;                         ///< durable bits
   MDSAuthCaps auth_caps;
 
