@@ -309,6 +309,12 @@ class TestFragmentation(CephFSTestCase):
             mds_bal_split_bits=split_bits,
             mds_bal_fragment_size_max=(split_size * 100)
         )
+        # vstart.sh sets mds_debug_subtrees, which starts a log segment for
+        # every event, and every new segment advances the stray directories
+        # (MDCache::advance_stray()): the empty stray directories split below
+        # would be merged back within seconds, before they are counted.
+        self.config_set('mds', 'mds_debug_subtrees', False)
+        self.addCleanup(self.config_rm, 'mds', 'mds_debug_subtrees')
 
         # manually split/merge
         self.assertEqual(_count_fragmented(), 0)
