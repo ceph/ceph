@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The new option `rgw_crypt_aead_chunk_size` sets the chunk size, in
+          bytes, for objects encrypted with AES-256-GCM. The values are `4096`
+          (the default) and `65536`. Existing objects keep their chunk size. A
+          change of the option needs a restart of RGW.
+    upgrade:
+      notes:
+        - |
+          Upgrade all RGW daemons, in all zones, before you set
+          `rgw_crypt_aead_chunk_size` to `65536`. An RGW of an earlier release
+          cannot decrypt objects written with that chunk size.
