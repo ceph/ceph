@@ -35,6 +35,10 @@ def setup():
     global default_cluster
     default_cluster = defaults.get("cluster")
 
+    # optional: path (or glob pattern) of the admin socket of the RGW
+    global default_asok
+    default_asok = defaults.get("asok")
+
     version = defaults.get("version")
     if version == "v1":
         _, result = admin(['zonegroup', 'modify', '--disable-feature=notification_v2'], default_cluster)
@@ -76,6 +80,10 @@ def get_config_zonegroup():
 def get_config_cluster():
     global default_cluster
     return default_cluster
+
+def get_config_asok():
+    global default_asok
+    return default_asok
 
 def get_access_key():
     global main_access_key

@@ -185,6 +185,22 @@ def configure(ctx, config):
             data=conf_fp.getvalue(),
             )
 
+        # the tests read the perf counters of the RGW from its admin socket
+        # the socket is owned by the user running the RGW, so allow access to it
+        # the tests run as a regular user, that needs to list the directory
+        # of the admin socket and to connect to it. the directory should also
+        # be writable, as commands executed by the tests (e.g. radosgw-admin)
+        # create their own admin sockets there.
+        # the wildcard is expanded as root, as the directory may not be readable
+        asok = bntests_conf['DEFAULT']['asok']
+        remote.run(
+            args=[
+                'sudo', 'sh', '-c',
+                'chmod a+rwx {dir} && chmod a+rw {asok}'.format(
+                    dir=os.path.dirname(asok), asok=asok),
+                ],
+            )
+
         remote.run(
             args=[
                 'cd',
@@ -321,7 +337,10 @@ def task(ctx,config):
         else:
             kerberos_conf = {'service_name': '', 'principal': '', 'keytab': ''}
 
-        cluster_name, _, _ = teuthology.split_role(client)
+        cluster_name, daemon_type, client_id = teuthology.split_role(client)
+        # the admin socket of the RGW, its name holds the pid of the RGW
+        asok = '/var/run/ceph/{cluster}-{type}.{id}.*.asok'.format(
+            cluster=cluster_name, type=daemon_type, id=client_id)
         bntests_conf[client] = ConfigObj(
             indent_type='',
             write_empty_values=True,
@@ -332,7 +351,8 @@ def task(ctx,config):
                     'host':endpoint.dns_name,
                     'zonegroup':ctx.rgw.zonegroup,
                     'cluster':cluster_name,
-                    'version':'v2'
+                    'version':'v2',
+                    'asok':asok
                     },
                 's3 main':{},
                 'kerberos':kerberos_conf
