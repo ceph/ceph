@@ -22222,6 +22222,37 @@ def test_get_multipart_checksum_object_attributes():
         assert obj_part['ChecksumSHA256'] == checksums[partno - 1]
         partno += 1
 
+
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+@pytest.mark.parametrize('checksummed', [(True, False, True), (False, True)],
+                         ids=['missing-middle', 'missing-first'])
+def test_get_multipart_object_attributes_mixed_checksums(checksummed):
+    bucket = get_new_bucket()
+    # Prevent botocore from adding a default CRC32 to unchecked parts.
+    client = get_client(client_config=botocore.config.Config(
+        signature_version='s3v4', request_checksum_calculation='when_required'))
+    key = 'mixed-checksums'
+    upload = client.create_multipart_upload(Bucket=bucket, Key=key)
+    params = dict(Bucket=bucket, Key=key, UploadId=upload['UploadId'])
+    parts = []
+    expected = []
+    for number, with_checksum in enumerate(checksummed, start=1):
+        size = 5 * 1024 * 1024 if number < len(checksummed) else 1024
+        options = {'ChecksumAlgorithm': 'CRC32'} if with_checksum else {}
+        part = client.upload_part(**params, PartNumber=number,
+                                  Body=bytes([number]) * size, **options)
+        parts.append({'PartNumber': number, 'ETag': part['ETag']})
+        expected.append(part['ChecksumCRC32'] if with_checksum else None)
+
+    client.complete_multipart_upload(**params, MultipartUpload={'Parts': parts})
+    response = client.get_object_attributes(Bucket=bucket, Key=key,
+                                            ObjectAttributes=['ObjectParts'])
+    listed = response['ObjectParts']['Parts']
+    assert [part['PartNumber'] for part in listed] == list(range(1, len(parts) + 1))
+    assert [part.get('ChecksumCRC32') for part in listed] == expected
+
+
 @pytest.mark.fails_on_dbstore
 def test_get_multipart_object_attributes():
     bucket_name = get_new_bucket()
