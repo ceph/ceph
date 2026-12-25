@@ -191,6 +191,56 @@ TEST(TestLCConfigurationDecoder, XMLDoc5)
   ASSERT_EQ(filter.get_size_lt(), 65536);
 }
 
+static std::string make_lc_size_range(const char* size_gt, const char* size_lt)
+{
+  return std::string{R"(<Rule>
+        <ID>expire-size-range</ID>
+        <Expiration><Days>365</Days></Expiration>
+        <Filter><And>
+          <ObjectSizeGreaterThan>)"} +
+         size_gt + "</ObjectSizeGreaterThan><ObjectSizeLessThan>" + size_lt +
+         R"(</ObjectSizeLessThan>
+        </And></Filter>
+        <Status>Enabled</Status>
+      </Rule>)";
+}
+
+TEST(TestLCConfigurationDecoder, ValidSizeRangeDiffDigits)
+{
+  // 9..10 is valid numerically but "10" <= "9" lexicographically.
+  const auto xml = make_lc_size_range("9", "10");
+  RGWXMLDecoder::XMLParser parser;
+  ASSERT_TRUE(parser.init());
+  ASSERT_TRUE(parser.parse(xml.data(), xml.size(), 1));
+  LCRule_S3 rule;
+  ASSERT_TRUE(RGWXMLDecoder::decode_xml("Rule", rule, &parser, true));
+  const auto& filter = rule.get_filter();
+  ASSERT_EQ(filter.get_size_gt(), 9);
+  ASSERT_EQ(filter.get_size_lt(), 10);
+}
+
+TEST(TestLCConfigurationDecoder, InvalidSizeRangeDiffDigits)
+{
+  const auto xml = make_lc_size_range("10", "9");
+  RGWXMLDecoder::XMLParser parser;
+  ASSERT_TRUE(parser.init());
+  ASSERT_TRUE(parser.parse(xml.data(), xml.size(), 1));
+  LCRule_S3 rule;
+  ASSERT_THROW(RGWXMLDecoder::decode_xml("Rule", rule, &parser, true),
+               RGWXMLDecoder::err);
+}
+
+TEST(TestLCConfigurationDecoder, InvalidEqualSizeRange)
+{
+  const auto xml = make_lc_size_range("10", "10");
+  RGWXMLDecoder::XMLParser parser;
+  ASSERT_TRUE(parser.init());
+  ASSERT_TRUE(parser.parse(xml.data(), xml.size(), 1));
+  LCRule_S3 rule;
+  ASSERT_THROW(RGWXMLDecoder::decode_xml("Rule", rule, &parser, true),
+               RGWXMLDecoder::err);
+}
+
 struct LCWorkTimeTests : ::testing::Test
 {
    boost::intrusive_ptr<CephContext> cct;
