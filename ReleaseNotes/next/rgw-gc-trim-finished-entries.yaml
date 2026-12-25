@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Garbage collection now removes finished entries from the front of its
+          queue when it reaches `rgw_gc_processor_max_time` or fails to delete an
+          object. Previously it kept the whole batch of up to 100 entries, so each
+          cycle could process the same entries again while the queue kept growing.
