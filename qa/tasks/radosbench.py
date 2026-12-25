@@ -4,6 +4,7 @@ Rados benchmarking
 import contextlib
 import logging
 import shlex
+import time
 
 from teuthology.orchestra import run
 from teuthology import misc as teuthology
@@ -11,6 +12,49 @@ from teuthology.exceptions import CommandFailedError
 
 
 log = logging.getLogger(__name__)
+
+
+def count_objects(manager, pools, tries=3):
+    for i in range(tries):
+        try:
+            return sum(manager.get_pool_df(pool)['objects']
+                       for pool in set(pools))
+        except Exception as e:
+            log.info('cannot read the object count of %s: %s', pools, e)
+            time.sleep(10)
+    return None
+
+
+def wait_for_bench(manager, procs, pools, timeout, window=900):
+    """
+    Wait for the rados bench runs to finish.
+
+    A run's cleanup deletes its objects one by one, which can take longer
+    than 'timeout' while its pool is degraded. Once 'timeout' has passed,
+    keep waiting for as long as the pools lose objects in each 'window'
+    seconds.
+    """
+    procs = list(procs)
+    deadline = time.time() + timeout
+    objects = None
+    while not all(p.finished for p in procs):
+        if time.time() >= deadline:
+            now = count_objects(manager, pools)
+            if now is None:
+                raise RuntimeError(
+                    f'radosbench did not finish within {timeout}s, and the '
+                    f'object count of its pools {pools} could not be read')
+            if objects is not None and now >= objects:
+                raise RuntimeError(
+                    f'radosbench did not finish within {timeout}s, and its '
+                    f'pools {pools} went from {objects} to {now} objects in '
+                    f'the last {window}s')
+            log.info('radosbench is still cleaning up, %d objects left: '
+                     'waiting up to %ds more', now, window)
+            objects = now
+            deadline = time.time() + window
+        time.sleep(6)
+    run.wait(procs)
 
 
 def _validate_pool_config(config):
@@ -159,6 +203,7 @@ def task(ctx, config):
     _validate_pool_config(config)
     
     radosbench = {}
+    pools = []
 
     testdir = teuthology.get_testdir(ctx)
     manager = ctx.managers['ceph']
@@ -302,6 +347,7 @@ def task(ctx, config):
             wait=False
             )
         radosbench[id_] = proc
+        pools.append(pool)
 
     try:
         yield
@@ -309,7 +355,7 @@ def task(ctx, config):
         timeout = config.get('time', 360) * 30 + 300
         log.info('joining radosbench (timing out after %ss)', timeout)
         try:
-            run.wait(radosbench.values(), timeout=timeout)
+            wait_for_bench(manager, radosbench.values(), pools, timeout)
         except CommandFailedError:
             for p in radosbench.values():
                 if p.exitstatus == expected_rc:
