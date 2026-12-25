@@ -18,6 +18,7 @@
 #include "rgw_zone.h"
 #include "rgw_bucket.h"
 #include "rgw_sal_rados.h"
+#include "rgw_multipart_meta_filter.h"
 
 #include "services/svc_zone.h"
 
@@ -1252,6 +1253,29 @@ int RGWRadosList::process_bucket(
       if (!entries_filter.empty() &&
 	  entries_filter.find(entry.key) == entries_filter.cend()) {
 	continue;
+      }
+
+      // skip stat for multipart .meta head objects -- they live in
+      // the extra data pool but stat targets the data pool, causing
+      // a spurious ENOENT. multipart part header correctly
+      // reside in the data pool, so only skip when name ends with
+      // the .meta suffix.
+      rgw_obj_key obj_key(entry.key);
+      if (obj_key.ns == RGW_OBJ_NS_MULTIPART) {
+        if (obj_key.name.size() > MP_META_SUFFIX.size() &&
+            obj_key.name.compare(obj_key.name.size() - MP_META_SUFFIX.size(),
+                                 MP_META_SUFFIX.size(), MP_META_SUFFIX) == 0) {
+          const std::string oid = bucket_info.bucket.marker + "_" + obj_key.get_oid();
+          if (include_rgw_obj_name) {
+            std::cout << oid
+                      << field_separator
+                      << bucket_info.bucket.get_namespaced_name()
+                      << field_separator << obj_key << std::endl;
+          } else {
+            std::cout << oid << std::endl;
+          }
+          continue;
+        }
       }
 
       auto bucket = store->get_bucket(bucket_info);
