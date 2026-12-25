@@ -1319,14 +1319,14 @@ void PG::print(ostream& out) const
 
 void PG::dump_primary(Formatter* f)
 {
+  f->dump_stream("snap_trimq") << snap_trimq;
+  f->dump_unsigned("snap_trimq_len", snap_trimq.size());
   peering_state.dump_peering_state(f);
 
   f->open_array_section("recovery_state");
   PeeringState::QueryState q(f);
   peering_state.handle_event(q, 0);
   f->close_section();
-
-  // TODO: snap_trimq
 
   // Dump scrubber state
   if (is_primary() && is_active()) {
