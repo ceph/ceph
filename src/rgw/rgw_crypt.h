@@ -15,6 +15,8 @@
 #include "rgw_putobj.h"
 #include "common/async/yield_context.h"
 
+namespace rgw::kms { class KMSCache; }
+
 struct rgw_crypt_src_identity {
   std::string bucket_id;
   std::string bucket;
@@ -367,6 +369,7 @@ int rgw_prepare_decrypt_object(const DoutPrefixProvider* dpp,
                                const rgw::sal::Attrs& attrs,
                                const std::string& bucket_id,
                                const std::string& object_name,
+                               rgw::kms::KMSCache* kms_cache,
                                optional_yield y,
                                std::unique_ptr<BlockCrypt>* block_crypt);
 
@@ -380,6 +383,7 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
                                  rgw::sal::Attrs& dest_attrs,
                                  const std::string& bucket_id,
                                  const std::string& object_name,
+                                 rgw::kms::KMSCache* kms_cache,
                                  optional_yield y,
                                  std::unique_ptr<BlockCrypt>* block_crypt);
 

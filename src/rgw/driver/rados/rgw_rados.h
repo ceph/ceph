@@ -65,6 +65,7 @@ struct RGWZoneParams;
 class RGWReshard;
 class RGWReshardWait;
 namespace rgw { class SiteConfig; }
+namespace rgw::kms { class KMSCache; }
 
 struct get_obj_data;
 
@@ -495,6 +496,8 @@ protected:
   bool use_gc{true};
   bool use_datacache{false};
 
+  std::atomic<rgw::kms::KMSCache*> kms_cache{nullptr};
+
   int get_obj_head_ioctx(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, const rgw_obj& obj, librados::IoCtx *ioctx);
 
 public:
@@ -513,6 +516,11 @@ public:
   RGWRados& set_use_datacache(bool status) {
     use_datacache = status;
     return *this;
+  }
+
+  // the cache is created after sync starts, so sync may run without it at first
+  void set_kms_cache(rgw::kms::KMSCache* cache) {
+    kms_cache = cache;
   }
 
   bool get_use_datacache() {
@@ -1272,7 +1280,8 @@ public:
                        std::optional<rgw_zone_set_entry> source_trace_entry,
                        rgw_zone_set *zones_trace = nullptr,
                        std::optional<uint64_t>* bytes_transferred = 0,
-                       bool keep_tags = true);
+                       bool keep_tags = true,
+                       rgw::sal::DataProcessorFactory *dp_factory = nullptr);
   /**
    * Copy an object.
    * dest_obj: the object to copy into

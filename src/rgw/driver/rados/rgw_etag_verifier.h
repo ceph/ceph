@@ -85,6 +85,7 @@ int create_etag_verifier(const DoutPrefixProvider *dpp,
                          CephContext* cct, rgw::sal::DataProcessor* next,
                          const bufferlist& manifest_bl,
                          const std::optional<RGWCompressionInfo>& compression,
+                         std::string_view etag,
                          etag_verifier_ptr& verifier);
 
 } // namespace rgw::putobj

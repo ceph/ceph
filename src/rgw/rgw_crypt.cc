@@ -1845,11 +1845,11 @@ static int get_sse_s3_bucket_key(req_state *s, optional_yield y,
     for (int count = 0; count < 15; ++count) {
       rgw::sal::Attrs attrs = s->bucket->get_attrs();
       attrs[RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID] = key_id_bl;
-      res = s->bucket->merge_and_store_attrs(s, attrs, s->yield);
+      res = s->bucket->merge_and_store_attrs(s, attrs, y);
       if (res != -ECANCELED) {
         break;
       }
-      res = s->bucket->try_refresh_info(s, nullptr, s->yield);
+      res = s->bucket->try_refresh_info(s, nullptr, y);
       if (res != 0) {
         break;
       }
@@ -2493,11 +2493,18 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
 
 
 static void pick_gcm_identity(req_state* s,
+                              const std::map<std::string, bufferlist>& attrs,
                               bool copy_source,
                               const rgw_crypt_src_identity* src_identity,
                               std::string& bucket_id,
                               std::string& object_name)
 {
+  // a copy made by bucket sync without the key still needs the key of its source
+  if (auto marker = get_str_attribute(attrs, RGW_ATTR_CRYPT_ORIGIN_MARKER); !marker.empty()) {
+    bucket_id = std::move(marker);
+    object_name = get_str_attribute(attrs, RGW_ATTR_CRYPT_ORIGIN_OBJECT);
+    return;
+  }
   if (copy_source) {
     if (src_identity && src_identity->valid()) {
       bucket_id = std::string(src_identity->bucket_id);
@@ -2710,7 +2717,7 @@ int rgw_s3_prepare_decrypt(req_state* s, optional_yield y,
     // For CopyObject, use the SOURCE object's identity (not destination)
     std::string bucket_id;
     std::string object_name;
-    pick_gcm_identity(s, copy_source, src_identity, bucket_id, object_name);
+    pick_gcm_identity(s, attrs, copy_source, src_identity, bucket_id, object_name);
     if (!gcm->derive_object_key(
             reinterpret_cast<const uint8_t*>(key_bin.c_str()),
             AES_256_KEYSIZE,
@@ -2808,7 +2815,7 @@ int rgw_s3_prepare_decrypt(req_state* s, optional_yield y,
       return -EIO;
     }
     std::string bucket_id, object_name;
-    pick_gcm_identity(s, copy_source, src_identity, bucket_id, object_name);
+    pick_gcm_identity(s, attrs, copy_source, src_identity, bucket_id, object_name);
     auto* gcm = dynamic_cast<AES_256_GCM*>(aes.get());
     if (!gcm || !gcm->derive_object_key(
             reinterpret_cast<const uint8_t*>(actual_key.c_str()),
@@ -2897,7 +2904,7 @@ int rgw_s3_prepare_decrypt(req_state* s, optional_yield y,
     // For CopyObject, use the SOURCE object's identity (not destination)
     std::string bucket_id;
     std::string object_name;
-    pick_gcm_identity(s, copy_source, src_identity, bucket_id, object_name);
+    pick_gcm_identity(s, attrs, copy_source, src_identity, bucket_id, object_name);
 
     if (!gcm->derive_object_key(
             reinterpret_cast<const uint8_t*>(master_encryption_key.c_str()),
@@ -2982,7 +2989,7 @@ int rgw_s3_prepare_decrypt(req_state* s, optional_yield y,
       return -EIO;
     }
     std::string bucket_id, object_name;
-    pick_gcm_identity(s, copy_source, src_identity, bucket_id, object_name);
+    pick_gcm_identity(s, attrs, copy_source, src_identity, bucket_id, object_name);
     auto* gcm = dynamic_cast<AES_256_GCM*>(aes.get());
     if (!gcm || !gcm->derive_object_key(
             reinterpret_cast<const uint8_t*>(actual_key.c_str()),
@@ -3109,9 +3116,13 @@ static int build_aead_decrypt_crypt(
       reinterpret_cast<const uint8_t*>(user_key.c_str()), AES_256_KEYSIZE,
       reinterpret_cast<const uint8_t*>(salt.c_str()), salt.size(), 0);
   auto* gcm = dynamic_cast<AES_256_GCM*>(aes.get());
+  // set if bucket sync copied the object without the key
+  const std::string marker = get_str_attribute(attrs, RGW_ATTR_CRYPT_ORIGIN_MARKER);
+  const std::string origin = get_str_attribute(attrs, RGW_ATTR_CRYPT_ORIGIN_OBJECT);
   if (!gcm || !gcm->derive_object_key(
           reinterpret_cast<const uint8_t*>(user_key.c_str()), AES_256_KEYSIZE,
-          bucket_id, object_name, 0, domain)) {
+          marker.empty() ? bucket_id : marker,
+          marker.empty() ? object_name : origin, 0, domain)) {
     cleanup();
     ldpp_dout(dpp, 0) << "ERROR: " << domain << " key derivation failed" << dendl;
     return -EIO;
@@ -3126,6 +3137,7 @@ int rgw_prepare_decrypt_object(const DoutPrefixProvider* dpp,
                                const rgw::sal::Attrs& attrs,
                                const std::string& bucket_id,
                                const std::string& object_name,
+                               rgw::kms::KMSCache* kms_cache,
                                optional_yield y,
                                std::unique_ptr<BlockCrypt>* block_crypt)
 {
@@ -3144,7 +3156,7 @@ int rgw_prepare_decrypt_object(const DoutPrefixProvider* dpp,
   if (mode == "SSE-KMS") {
     std::string actual_key;
     auto mutable_attrs = attrs;
-    int r = reconstitute_actual_key_from_kms(dpp, mutable_attrs, nullptr, y, actual_key);
+    int r = reconstitute_actual_key_from_kms(dpp, mutable_attrs, kms_cache, y, actual_key);
     if (r != 0) {
       ldpp_dout(dpp, 10) << "ERROR: failed to retrieve KMS key" << dendl;
       return r;
@@ -3234,7 +3246,7 @@ int rgw_prepare_decrypt_object(const DoutPrefixProvider* dpp,
   if (mode == "SSE-KMS-GCM") {
     std::string actual_key;
     auto mutable_attrs = attrs;
-    int r = reconstitute_actual_key_from_kms(dpp, mutable_attrs, nullptr, y, actual_key);
+    int r = reconstitute_actual_key_from_kms(dpp, mutable_attrs, kms_cache, y, actual_key);
     if (r != 0) {
       ldpp_dout(dpp, 10) << "ERROR: failed to retrieve KMS key" << dendl;
       return r;
@@ -3281,6 +3293,7 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
                                  rgw::sal::Attrs& dest_attrs,
                                  const std::string& bucket_id,
                                  const std::string& object_name,
+                                 rgw::kms::KMSCache* kms_cache,
                                  optional_yield y,
                                  std::unique_ptr<BlockCrypt>* block_crypt)
 {
@@ -3294,38 +3307,32 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
   if (!is_aead_mode(mode)) {
     return rgw_prepare_decrypt_object(dpp, cct, dest_attrs,
                                       bucket_id, object_name,
-                                      y, block_crypt);
+                                      kms_cache, y, block_crypt);
   }
 
   /*
    * For AEAD, stage a fresh salt so that key derivation produces a
    * different per-object key on each re-encrypt. Without this, the
    * same key+salt would reuse GCM IVs across distinct plaintexts
-   * (e.g., after recompression). Roll back on failure so dest_attrs
-   * stays consistent with the on-disk state.
+   * (e.g., after recompression). The new key belongs to the destination,
+   * so drop the source of an earlier copy. Only change dest_attrs on
+   * success, so it stays consistent with the on-disk state.
    */
-  auto saved_iter = dest_attrs.find(RGW_ATTR_CRYPT_SALT);
-  const bool had_salt = (saved_iter != dest_attrs.end());
-  bufferlist saved_bl;
-  if (had_salt) {
-    saved_bl = saved_iter->second;
-  }
+  rgw::sal::Attrs new_attrs = dest_attrs;
+  new_attrs.erase(RGW_ATTR_CRYPT_ORIGIN_MARKER);
+  new_attrs.erase(RGW_ATTR_CRYPT_ORIGIN_OBJECT);
 
   std::string salt(AES_256_GCM_SALT_SIZE, '\0');
   cct->random()->get_bytes(salt.data(), AES_256_GCM_SALT_SIZE);
   bufferlist new_salt_bl;
   new_salt_bl.append(salt);
-  dest_attrs[RGW_ATTR_CRYPT_SALT] = std::move(new_salt_bl);
+  new_attrs[RGW_ATTR_CRYPT_SALT] = std::move(new_salt_bl);
 
-  int r = rgw_prepare_decrypt_object(dpp, cct, dest_attrs,
+  int r = rgw_prepare_decrypt_object(dpp, cct, new_attrs,
                                      bucket_id, object_name,
-                                     y, block_crypt);
-  if (r < 0) {
-    if (had_salt) {
-      dest_attrs[RGW_ATTR_CRYPT_SALT] = std::move(saved_bl);
-    } else {
-      dest_attrs.erase(RGW_ATTR_CRYPT_SALT);
-    }
+                                     kms_cache, y, block_crypt);
+  if (r == 0) {
+    dest_attrs = std::move(new_attrs);
   }
   return r;
 }

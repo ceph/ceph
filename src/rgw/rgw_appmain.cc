@@ -718,6 +718,12 @@ void rgw::AppMain::init_kms_cache()
   }
   env.kms_cache = std::make_unique<rgw::kms::KMSCache>(
       dpp->get_cct(), Keyring::get_best());
+#ifdef WITH_RADOSGW_RADOS
+  if (env.driver->get_name() == "rados") {
+    auto* store = static_cast<rgw::sal::RadosStore*>(env.driver);
+    store->getRados()->set_kms_cache(env.kms_cache.get());
+  }
+#endif
 }
 
 #ifdef WITH_RADOSGW_LANCEDB
