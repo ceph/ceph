@@ -944,6 +944,12 @@ int D4NFilterObject::copy_object(const ACLOwner& owner,
   } else if (attrs_mod == rgw::sal::ATTRSMOD_REPLACE) { /* Replace */
     //ATTRSMOD_REPLACE - new object will have the attributes provided by attrs parameter, source object attributes are not copied;
     baseAttrs.insert(attrs.begin(), attrs.end());
+    if (baseAttrs.find(RGW_ATTR_TAGS) == baseAttrs.end()) {
+      const auto& src_attrs = this->get_attrs();
+      if (auto titer = src_attrs.find(RGW_ATTR_TAGS); titer != src_attrs.end()) {
+        baseAttrs[RGW_ATTR_TAGS] = titer->second;
+      }
+    }
   }
 
 
