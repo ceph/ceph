@@ -667,8 +667,11 @@ std::string get_v4_canonical_qs(const req_info& info, const bool using_qs)
     canonical_qs_map.insert({{aws4_uri_recode(key, true), aws4_uri_recode(val, true)}});
   }
 
-  /* Thanks to the early exist we have the guarantee that canonical_qs_map has
-   * at least one element. */
+  /* a query made only of separators leaves no parameters to canonicalize */
+  if (canonical_qs_map.empty()) {
+    return std::string();
+  }
+
   auto iter = std::begin(canonical_qs_map);
   std::string canonical_qs;
   canonical_qs.append(iter->first)
