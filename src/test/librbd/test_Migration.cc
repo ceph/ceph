@@ -720,6 +720,10 @@ TEST_F(TestMigration, MirroringOtherPoolEnabled)
 
   ASSERT_EQ(0, librbd::api::Mirror<>::image_get_info(m_ictx, &info));
   ASSERT_EQ(RBD_MIRROR_IMAGE_ENABLED, info.state);
+
+  ASSERT_EQ(0, librbd::api::Mirror<>::image_disable(m_ictx, false));
+  ASSERT_EQ(0, librbd::api::Mirror<>::mode_set(_other_pool_ioctx,
+                                               RBD_MIRROR_MODE_DISABLED));
 }
 
 TEST_F(TestMigration, MirroringPool)
@@ -736,6 +740,9 @@ TEST_F(TestMigration, MirroringPool)
 
   ASSERT_EQ(0, librbd::api::Mirror<>::image_get_info(m_ictx, &info));
   ASSERT_EQ(RBD_MIRROR_IMAGE_ENABLED, info.state);
+
+  ASSERT_EQ(0, librbd::api::Mirror<>::mode_set(_other_pool_ioctx,
+                                               RBD_MIRROR_MODE_DISABLED));
 }
 
 TEST_F(TestMigration, Group)

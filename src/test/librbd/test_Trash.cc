@@ -103,6 +103,7 @@ TEST_F(TestTrash, RestoreMirroringSource) {
                                   m_image_name, 0));
   ASSERT_EQ(0, rbd.trash_restore(m_ioctx, image_id.c_str(),
                                  m_image_name.c_str()));
+  ASSERT_EQ(0, rbd.remove(m_ioctx, m_image_name.c_str()));
 }
 
 } // namespace librbd
