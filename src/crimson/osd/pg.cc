@@ -746,6 +746,12 @@ void PG::initiate_snap_trim()
     if (snap_trimq.empty()) {
       return;
     }
+    // as Classic: the snaps stay queued, and are trimmed once the flag
+    // is cleared (the new osdmap gets here through on_active_actmap())
+    if (get_osdmap()->test_flag(CEPH_OSDMAP_NOSNAPTRIM)) {
+      logger().debug("{}: {} nosnaptrim set, not trimming", *this, __func__);
+      return;
+    }
     // Clear only when a new trim run starts. A map can arrive while a
     // failed run is still in trim_snap(), and clearing the flag there
     // makes that run drop the snap. on_change() is the other clearer,
@@ -757,6 +763,14 @@ void PG::initiate_snap_trim()
         [this]() -> interruptible_future<seastar::stop_iteration> {
           if (snap_trimq.empty()
               || peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+            return seastar::make_ready_future<seastar::stop_iteration>(
+              seastar::stop_iteration::yes);
+          }
+          // The flag was set while trimming. The snap being trimmed is
+          // finished (a snap is not left half-trimmed): the next ones wait.
+          if (get_osdmap()->test_flag(CEPH_OSDMAP_NOSNAPTRIM)) {
+            logger().info("{}: nosnaptrim set, pausing snap trim, "
+                          "snap_trimq={}", *this, snap_trimq);
             return seastar::make_ready_future<seastar::stop_iteration>(
               seastar::stop_iteration::yes);
           }
