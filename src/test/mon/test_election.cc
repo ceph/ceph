@@ -1,16 +1,21 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include <initializer_list>
 #include <memory>
 #include <filesystem>
 #include "mon/ElectionLogic.h"
 #include "mon/ConnectionTracker.h"
 #include "mon/MonMap.h"
+#include "mon/MonmapMonitor.h"
+#include "messages/MMonProbe.h"
 #include "mon/Monitor.h"
 #include "mon/MonitorDBStore.h"
 #include "msg/Messenger.h"
 #include "common/dout.h"
+#include "common/JSONFormatter.h"
 
 #include "global/global_context.h"
 #include "global/global_init.h"
@@ -154,6 +159,211 @@ TEST_F(ElectorPingTest, StopProbingRemovedPeer) {
   EXPECT_FALSE(is_dead(2));
 }
 
+class MonProbeTest : public ElectorPingTest {
+protected:
+  using Result = Monitor::ProbeResult;
+
+  auto make_reply(const MonMap& peer) {
+    auto reply = ceph::make_message<MMonProbe>(
+      peer.fsid, MMonProbe::OP_REPLY, "b", true, ceph_release());
+    peer.encode(reply->monmap_bl, CEPH_FEATURES_ALL);
+    return reply;
+  }
+
+  Result probe(const MonMap& peer, std::initializer_list<int32_t> quorum = {}) {
+    auto reply = make_reply(peer);
+    reply->quorum = quorum;
+    return mon->update_monmap_from_probe(*reply);
+  }
+
+  void inject_map(const std::list<std::string>& members = {},
+                  version_t first_committed = 0) {
+    // Match the records written by ceph-mon --inject-monmap.
+    monmap.epoch = 5;
+    bufferlist injected, latest;
+    monmap.encode(injected, CEPH_FEATURES_ALL);
+    encode(version_t(monmap.epoch), latest);
+    encode(injected, latest);
+    auto t = std::make_shared<MonitorDBStore::Transaction>();
+    t->put("monmap", monmap.epoch, injected);
+    t->put("monmap", "latest", latest);
+    t->put("monmap", "last_committed", monmap.epoch);
+    if (first_committed) {
+      t->put("monmap", "first_committed", first_committed);
+    }
+    store->apply_transaction(t);
+    mon->prepare_initial_monmap(members);
+    mon->monmon()->refresh(nullptr);
+  }
+};
+
+TEST_F(MonProbeTest, RepeatedReply) {
+  MonMap peer = monmap;
+  peer.epoch = 5;
+  mon->prepare_initial_monmap({"a", "c"});
+  EXPECT_THAT(monmap.ranks, ::testing::UnorderedElementsAre("a", "c"));
+
+  auto reply = make_reply(peer);
+  reply->quorum = {0, 1};
+  // Bump struct_v to simulate a compatible peer using another encoding.
+  auto& struct_v = reply->monmap_bl.c_str()[0];
+  ++struct_v;
+  ASSERT_EQ(Result::bootstrap, mon->update_monmap_from_probe(*reply));
+  EXPECT_EQ(peer.ranks, monmap.ranks);
+  EXPECT_EQ(Result::proceed, mon->update_monmap_from_probe(*reply));
+  reply->monmap_bl.clear();
+  EXPECT_EQ(Result::ignore, mon->update_monmap_from_probe(*reply));
+
+  // Another quorum peer may know fields the first peer omitted.
+  ++peer.auth_epoch;
+  peer.mon_info.at("b").time_added = ceph::real_clock::from_time_t(1);
+  EXPECT_EQ(Result::proceed, probe(peer, {0, 1}));
+
+  // A changed address matters even if the ranks match.
+  auto addrs = peer.get_addrs("b");
+  addrs.v.front().set_port(3310);
+  peer.set_addrvec("b", addrs);
+  ASSERT_EQ(Result::bootstrap, probe(peer, {0, 1}));
+  EXPECT_EQ(addrs, monmap.get_addrs("b"));
+}
+
+TEST_F(MonProbeTest, QuorumCorrectsStaleRank) {
+  MonMap stale = monmap;
+  stale.epoch = 5;
+  ASSERT_EQ(0, stale.set_rank("b", 0));
+  MonMap current = stale;
+  current.remove("a");
+
+  // A former member can supply a stale rank, but cannot undo a correction.
+  ASSERT_EQ(Result::bootstrap, probe(stale));
+  ASSERT_EQ(Result::bootstrap, probe(current, {0}));
+  EXPECT_EQ(Result::proceed, probe(stale));
+  EXPECT_FALSE(monmap.contains("a"));
+
+  // Interrupted full sync can restore the same stale map without the
+  // injection record. Preserve its ranks until the quorum corrects them.
+  monmap = stale;
+  mon->prepare_initial_monmap({"a"});
+  ASSERT_EQ(stale.ranks, monmap.ranks);
+  ASSERT_EQ(Result::bootstrap, probe(current, {0}));
+  EXPECT_FALSE(monmap.contains("a"));
+
+  mon->has_ever_joined = true;
+  EXPECT_EQ(Result::proceed, probe(stale, {0, 1}));
+}
+
+TEST_F(MonProbeTest, QuorumCorrectsElectionPolicy) {
+  monmap.strategy = MonMap::DISALLOW;
+  monmap.disallowed_leaders.insert("b");
+  inject_map();
+  MonMap peer = monmap;
+  peer.disallowed_leaders.clear();
+  ASSERT_EQ(Result::bootstrap, probe(peer, {1}));
+  EXPECT_TRUE(monmap.disallowed_leaders.empty());
+
+  peer.min_mon_release = ceph_release_t::reef;
+  EXPECT_FALSE(monmap.equivalent_for_bootstrap(peer));
+  peer = monmap;
+  peer.optional_features = ceph::features::mon::FEATURE_PACIFIC;
+  EXPECT_FALSE(monmap.equivalent_for_bootstrap(peer));
+  peer = monmap;
+  peer.tiebreaker_mon = "b";
+  EXPECT_FALSE(monmap.equivalent_for_bootstrap(peer));
+}
+
+TEST_F(MonProbeTest, NewerMapSupersedesInjectedSeed) {
+  monmap.remove("b");
+  inject_map({"b", "c"});
+  EXPECT_THAT(monmap.ranks, ::testing::UnorderedElementsAre("b", "c"));
+
+  // Paxos or an election advanced the map before the first reply.
+  MonMap peer = monmap;
+  ++monmap.epoch;
+  EXPECT_EQ(Result::ignore, probe(peer));
+  peer.epoch = monmap.epoch;
+  peer.remove("c");
+  EXPECT_EQ(Result::proceed, probe(peer));
+}
+
+TEST_F(MonProbeTest, CorrectInjectedMapOnce) {
+  monmap.strategy = MonMap::DISALLOW;
+  inject_map();
+  MonMap peer = monmap;
+  peer.strategy = MonMap::CLASSIC;
+  auto reply = make_reply(peer);
+  reply->has_ever_joined = false;
+  EXPECT_EQ(Result::proceed, mon->update_monmap_from_probe(*reply));
+  ASSERT_EQ(Result::bootstrap, probe(peer));
+  EXPECT_EQ(peer.strategy, monmap.strategy);
+  peer.strategy = MonMap::DISALLOW;
+  EXPECT_EQ(Result::proceed, probe(peer));
+}
+
+TEST_F(MonProbeTest, ConfirmInjectedMapWithHistory) {
+  inject_map({}, 1);
+  MonMap peer = monmap;
+  --peer.epoch;
+  EXPECT_EQ(Result::ignore, probe(peer, {0, 1}));
+
+  // Even an identical reply confirms the injection.
+  EXPECT_EQ(Result::proceed, probe(monmap, {0, 1}));
+  peer.epoch = monmap.epoch;
+  peer.remove("a");
+  EXPECT_EQ(Result::proceed, probe(peer));
+}
+
+TEST_F(MonProbeTest, InjectAfterSyncBeforeJoining) {
+  // Full sync stored e4, then --inject-monmap assigned e5 before on_active().
+  monmap.epoch = 4;
+  MonMap peer = monmap;
+  bufferlist committed;
+  monmap.encode(committed, CEPH_FEATURES_ALL);
+  auto t = std::make_shared<MonitorDBStore::Transaction>();
+  t->put("monmap", 4, committed);
+  store->apply_transaction(t);
+  inject_map({}, 1);
+
+  MonMap stale = peer;
+  --stale.epoch;
+  EXPECT_EQ(Result::ignore, probe(stale, {0, 1}));
+  MonMap conflicting = peer;
+  conflicting.remove("a");
+  EXPECT_EQ(Result::ignore, probe(conflicting, {0}));
+  EXPECT_EQ(5u, store->get("monmap", "last_committed"));
+
+  ++peer.auth_epoch; // retain the original committed bytes
+  ASSERT_EQ(Result::bootstrap, probe(peer, {0, 1}));
+  EXPECT_EQ(0u, monmap.auth_epoch);
+  EXPECT_EQ(4u, mon->monmon()->get_last_committed());
+  EXPECT_EQ(1u, mon->monmon()->get_first_committed());
+  EXPECT_FALSE(store->exists("monmap", "latest"));
+  EXPECT_FALSE(store->exists("monmap", 5));
+  bufferlist restored;
+  ASSERT_EQ(0, mon->monmon()->get_monmap(restored));
+  EXPECT_TRUE(restored.contents_equal(committed));
+}
+
+TEST_F(MonProbeTest, InjectedEpochAheadOfQuorum) {
+  inject_map();
+  MonMap peer = monmap;
+  --peer.epoch;
+  EXPECT_EQ(Result::ignore, probe(peer));
+  ASSERT_EQ(Result::bootstrap, probe(peer, {0, 1}));
+  EXPECT_EQ(peer.epoch, monmap.epoch);
+
+  // Restart after full sync has cleared the store but before its first chunk.
+  ceph::JSONFormatter f(false);
+  mon->sync_force(&f);
+  std::set<std::string> prefixes{"monmap"};
+  store->clear(prefixes);
+  bufferlist backup;
+  ASSERT_EQ(0, store->get("mon_sync", "latest_monmap", backup));
+  monmap.decode(backup);
+  ASSERT_EQ(peer.epoch, monmap.epoch);
+  EXPECT_EQ(Result::proceed, probe(peer, {0, 1}));
+  --peer.epoch;
+  EXPECT_EQ(Result::ignore, probe(peer, {0, 1}));
+}
 
 class Owner;
 struct Election {
