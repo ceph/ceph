@@ -69,7 +69,8 @@ credential to use. Here would be a typical configuration:
 
    export CEPH_CONF=/path/to/ceph.conf
    export CEPH_KEYRING=/path/to/ceph.keyring
-   export CEPH_ARGS='--id myclientid'
+   export CEPH_ID=myclientid
+   # or: export CEPH_ARGS='--id myclientid'
    ./runmyapp
    # or
    sqlite3 -cmd '.load libcephsqlite.so' -cmd '.open file:///foo:bar/baz.db?vfs=ceph'
