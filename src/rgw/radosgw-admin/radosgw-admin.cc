@@ -581,6 +581,7 @@ void usage()
   cout << "   --hide-progress               when specified, per-shard progress details are not printed to stderr\n";
   cout << "\nradoslist options:\n";
   cout << "   --rgw-obj-fs                  the field separator that will separate the rados object name from the rgw object name\n";
+  cout << "   --max-concurrent-ios          set concurrency for head stats and multipart part lookups\n";
   cout << "\nBucket list objects options:\n";
   cout << "   --max-entries                 max number of entries listed (default 1000)\n";
   cout << "   --marker                      object name marker to specify where listing begins (default: start from beginning)\n";
@@ -3630,7 +3631,7 @@ try
   bool num_shards_specified = false;
   std::optional<int> bucket_index_max_shards;
 
-  int max_concurrent_ios = 32;
+  std::optional<int> max_concurrent_ios_arg;
   ceph::timespan min_age = std::chrono::hours(1);
   bool hide_progress = false;
   bool dump_keys = false;
@@ -3982,7 +3983,7 @@ try
         return EINVAL;
       }
     } else if (ceph_argparse_witharg(args, i, &val, "--max-concurrent-ios", (char*)NULL)) {
-      max_concurrent_ios = (int)strict_strtol(val.c_str(), 10, &err);
+      max_concurrent_ios_arg = (int)strict_strtol(val.c_str(), 10, &err);
       if (!err.empty()) {
         cerr << "ERROR: failed to parse max concurrent ios: " << err << std::endl;
         return EINVAL;
@@ -6895,6 +6896,7 @@ try
   bucket_op.set_check_objects(check_objects);
   bucket_op.set_delete_children(delete_child_objects);
   bucket_op.set_fix_index(fix);
+  const int max_concurrent_ios = max_concurrent_ios_arg.value_or(32);
   bucket_op.set_max_aio(max_concurrent_ios);
   bucket_op.set_min_age(min_age);
   bucket_op.set_dump_keys(dump_keys);
@@ -7833,8 +7835,12 @@ try
 
 #ifdef WITH_RADOSGW_RADOS
   if (opt_cmd == OPT::BUCKET_RADOS_LIST) {
+    const size_t max_head_stats = std::max(1, max_concurrent_ios);
+    const size_t max_part_reads = max_concurrent_ios_arg
+      ? max_head_stats
+      : std::max<size_t>(1, g_conf()->rgw_bucket_index_max_aio);
     RGWRadosList lister(static_cast<rgw::sal::RadosStore*>(driver),
-			max_concurrent_ios, orphan_stale_secs, tenant);
+                      max_head_stats, max_part_reads, orphan_stale_secs, tenant);
     if (rgw_obj_fs) {
       lister.set_field_separator(*rgw_obj_fs);
     }
