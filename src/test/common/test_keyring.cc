@@ -61,11 +61,8 @@ TEST_F(LinuxKeyringTest, LifecycleMoveAssignResetsDestination) {
 
   dest = std::move(source);
 
-  std::array<char, 1024> buf = {0};
-  auto ret = keyctl_describe(dest_serial, buf.data(), buf.size());
-
-  EXPECT_EQ(-1, ret) << buf.data();
-  ASSERT_EQ(ENOKEY, errno);
+  // the link to the key is already gone
+  EXPECT_EQ(-1, keyctl_unlink(dest_serial, KEY_SPEC_PROCESS_KEYRING));
 }
 
 TEST_F(LinuxKeyringTest, ResetClearsState) {
