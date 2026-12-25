@@ -5549,9 +5549,10 @@ void CInode::dump(Formatter *f, int flags) const
     f->close_section();
   }
 
+  // Avoid get_subvolume_ino() here: it rebuilds the snap cache, which may
+  // call SnapClient::filter() before SnapClient is synced during replay.
   auto realm = find_snaprealm();
-  inodeno_t subvol_ino = realm->get_subvolume_ino();
-  bool is_subvol = (subvol_ino && subvol_ino == ino());
+  bool is_subvol = realm && realm->inode == this && realm->srnode.is_subvolume();
   f->dump_bool("is_subvolume", is_subvol);
 }
 
