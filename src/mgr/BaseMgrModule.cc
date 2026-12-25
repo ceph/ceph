@@ -569,9 +569,12 @@ ceph_store_set(BaseMgrModule *self, PyObject *args)
   if (value) {
     val = value;
   }
-  without_gil([&] {
-    self->py_modules->set_store(self->this_module->get_name(), key, val);
+  auto [ret, msg] = without_gil([&] {
+    return self->py_modules->set_store(self->this_module->get_name(), key, val);
   });
+  if (ret) {
+    return Py_BuildValue("(is)", ret, msg.c_str());
+  }
   Py_RETURN_NONE;
 }
 
