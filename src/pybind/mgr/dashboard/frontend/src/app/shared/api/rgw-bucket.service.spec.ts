@@ -27,6 +27,15 @@ describe('RgwBucketService', () => {
     expect(service).toBeTruthy();
   });
 
+  it('requests one stats page and passes the opaque marker through HttpParams', () => {
+    service.statsPage(20, 'x/+=:').subscribe();
+    const req = httpTesting.expectOne((r) => r.url === 'ui-api/rgw/bucket/stats_page');
+    expect(req.request.params.get('marker')).toBe('x/+=:');
+    expect(req.request.params.get('limit')).toBe('20');
+    expect(req.request.params.has('daemon_name')).toBe(true);
+    req.flush({ buckets: [], marker: null });
+  });
+
   it('should call list', () => {
     service.list().subscribe();
     const req = httpTesting.expectOne(`api/rgw/bucket?${RgwHelper.DAEMON_QUERY_PARAM}&stats=false`);

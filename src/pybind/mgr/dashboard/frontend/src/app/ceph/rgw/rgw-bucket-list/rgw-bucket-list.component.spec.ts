@@ -4,7 +4,8 @@ import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
 import { RouterTestingModule } from '@angular/router/testing';
 
 import { NgbNavModule } from '@ng-bootstrap/ng-bootstrap';
-import { of } from 'rxjs';
+import { PaginationModule } from 'carbon-components-angular';
+import { of, throwError } from 'rxjs';
 
 import { RgwBucketService } from '~/app/shared/api/rgw-bucket.service';
 import { TableActionsComponent } from '~/app/shared/datatable/table-actions/table-actions.component';
@@ -26,14 +27,15 @@ describe('RgwBucketListComponent', () => {
       RouterTestingModule,
       SharedModule,
       NgbNavModule,
+      PaginationModule,
       HttpClientTestingModule
     ]
   });
 
   beforeEach(() => {
     rgwBucketService = TestBed.inject(RgwBucketService);
-    rgwBucketServiceListSpy = spyOn(rgwBucketService, 'list');
-    rgwBucketServiceListSpy.and.returnValue(of([]));
+    rgwBucketServiceListSpy = spyOn(rgwBucketService, 'statsPage');
+    rgwBucketServiceListSpy.and.returnValue(of({ buckets: [], marker: null }));
     fixture = TestBed.createComponent(RgwBucketListComponent);
     component = fixture.componentInstance;
     spyOn(component, 'setTableRefreshTimeout').and.stub();
@@ -43,6 +45,34 @@ describe('RgwBucketListComponent', () => {
   it('should create', () => {
     expect(component).toBeTruthy();
     expect(rgwBucketServiceListSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches one page at a time and keeps the current page on error', () => {
+    rgwBucketServiceListSpy.and.returnValue(
+      of({ buckets: [{ bucket: 'a', bid: 'a', bucket_quota: {} }], marker: 'next' })
+    );
+    component.getBucketList();
+    fixture.detectChanges();
+    expect(rgwBucketServiceListSpy).toHaveBeenLastCalledWith(20, '');
+    expect(rgwBucketServiceListSpy).toHaveBeenCalledTimes(2);
+    expect(component.pagination.currentPage).toBe(1);
+    rgwBucketServiceListSpy.and.returnValue(throwError(() => new Error('unavailable')));
+    const next = fixture.nativeElement.querySelector(
+      ':scope > cds-pagination .cds--pagination__button--forward'
+    );
+    expect(next.disabled).toBe(false);
+    next.click();
+    expect(rgwBucketServiceListSpy).toHaveBeenLastCalledWith(20, 'next');
+    expect(component.pagination.currentPage).toBe(1);
+    expect(component.buckets[0].bucket).toBe('a');
+    expect(component.table.loadingIndicator).toBe(false);
+    rgwBucketServiceListSpy.and.returnValue(of({ buckets: [], marker: null }));
+    component.getBucketList(undefined, 2);
+    expect(rgwBucketServiceListSpy).toHaveBeenLastCalledWith(20, 'next');
+    expect(component.pagination.currentPage).toBe(2);
+    component.getBucketList(undefined, 1);
+    expect(rgwBucketServiceListSpy).toHaveBeenLastCalledWith(20, '');
+    expect(component.pagination).toBeUndefined();
   });
 
   it('should test all TableActions combinations', () => {
@@ -129,27 +159,30 @@ describe('RgwBucketListComponent', () => {
 
   it('should test if bucket data is transformed correctly', () => {
     rgwBucketServiceListSpy.and.returnValue(
-      of([
-        {
-          bucket: 'bucket',
-          owner: 'testid',
-          usage: {
-            'rgw.main': {
-              size_actual: 4,
-              num_objects: 2
+      of({
+        marker: null,
+        buckets: [
+          {
+            bucket: 'bucket',
+            owner: 'testid',
+            usage: {
+              'rgw.main': {
+                size_actual: 4,
+                num_objects: 2
+              },
+              'rgw.none': {
+                size_actual: 6,
+                num_objects: 6
+              }
             },
-            'rgw.none': {
-              size_actual: 6,
-              num_objects: 6
+            bucket_quota: {
+              max_size: 20,
+              max_objects: 10,
+              enabled: true
             }
-          },
-          bucket_quota: {
-            max_size: 20,
-            max_objects: 10,
-            enabled: true
           }
-        }
-      ])
+        ]
+      })
     );
     component.getBucketList(null);
     expect(rgwBucketServiceListSpy).toHaveBeenCalledTimes(2);
@@ -176,17 +209,20 @@ describe('RgwBucketListComponent', () => {
 
   it('should usage bars only if quota enabled', () => {
     rgwBucketServiceListSpy.and.returnValue(
-      of([
-        {
-          bucket: 'bucket',
-          owner: 'testid',
-          bucket_quota: {
-            max_size: 1024,
-            max_objects: 10,
-            enabled: true
+      of({
+        marker: null,
+        buckets: [
+          {
+            bucket: 'bucket',
+            owner: 'testid',
+            bucket_quota: {
+              max_size: 1024,
+              max_objects: 10,
+              enabled: true
+            }
           }
-        }
-      ])
+        ]
+      })
     );
     component.getBucketList(null);
     expect(rgwBucketServiceListSpy).toHaveBeenCalledTimes(2);
@@ -197,17 +233,20 @@ describe('RgwBucketListComponent', () => {
 
   it('should not show any usage bars if quota disabled', () => {
     rgwBucketServiceListSpy.and.returnValue(
-      of([
-        {
-          bucket: 'bucket',
-          owner: 'testid',
-          bucket_quota: {
-            max_size: 1024,
-            max_objects: 10,
-            enabled: false
+      of({
+        marker: null,
+        buckets: [
+          {
+            bucket: 'bucket',
+            owner: 'testid',
+            bucket_quota: {
+              max_size: 1024,
+              max_objects: 10,
+              enabled: false
+            }
           }
-        }
-      ])
+        ]
+      })
     );
     component.getBucketList(null);
     expect(rgwBucketServiceListSpy).toHaveBeenCalledTimes(2);

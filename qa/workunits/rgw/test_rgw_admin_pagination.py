@@ -251,6 +251,46 @@ class TestRGWAdminBucket(unittest.TestCase):
     def test_original_bucket_list_with_stats(self) -> None:
         self._test_original_bucket_list(stats=True)
 
+    def test_global_bucket_list_invalid_marker(self) -> None:
+        for marker in ('not-a-cursor', '123', '00', 'zz', '6162'):
+            with self.subTest(marker=marker):
+                with self.assertRaises(requests.HTTPError) as error:
+                    self._get_url('/admin/bucket', {'max-entries': 20, 'marker': marker})
+                self.assertEqual(error.exception.response.status_code, 400)
+
+    def test_global_bucket_list(self) -> None:
+        # Global listings follow metadata order. A marker is not a bucket name.
+        original = self._get_url('/admin/bucket', {'stats': False})
+        self.assertIsInstance(original, list)
+        self.assertTrue(set(self.expected_buckets).issubset(original))
+
+        for stats in (False, True):
+            with self.subTest(stats=stats):
+                params = {'stats': stats, 'max-entries': 123}
+                markers = set()
+                names = []
+                while True:
+                    page = self._get_url('/admin/bucket', params)
+                    self.assertEqual(page['count'], len(page['buckets']))
+                    self.assertLessEqual(page['count'], params['max-entries'])
+                    for bucket in page['buckets']:
+                        if stats:
+                            tenant = bucket['tenant']
+                            name = bucket['bucket']
+                            names.append(f'{tenant}/{name}' if tenant else name)
+                        else:
+                            names.append(bucket)
+                    if not page['truncated']:
+                        self.assertNotIn('marker', page)
+                        break
+                    marker = page['marker']
+                    # Repeated URL decoding must preserve the continuation.
+                    self.assertRegex(marker, r'^[A-Za-z0-9._~-]+$')
+                    self.assertNotIn(marker, markers)
+                    markers.add(marker)
+                    params['marker'] = marker
+                self.assertCountEqual(names, original)
+
     def _test_bucket_list_max_entries(self, stats: bool = False) -> None:
         # Expects new format:
         # {

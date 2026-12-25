@@ -1,8 +1,11 @@
 import { Component, NgZone, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
 
+import { PaginationModel } from 'carbon-components-angular';
 import _ from 'lodash';
 import { forkJoin as observableForkJoin, Observable, Subscriber, Subscription } from 'rxjs';
-import { switchMap } from 'rxjs/operators';
+import { distinctUntilChanged, filter, map, skip } from 'rxjs/operators';
+
+import { RgwDaemonService } from '~/app/shared/api/rgw-daemon.service';
 
 import { RgwBucketService } from '~/app/shared/api/rgw-bucket.service';
 import { ListWithDetails } from '~/app/shared/classes/list-with-details.class';
@@ -26,6 +29,7 @@ import { Bucket } from '../models/rgw-bucket';
 import { DeletionImpact } from '~/app/shared/enum/delete-confirmation-modal-impact.enum';
 import { RgwBucketTieringFormComponent } from '../rgw-bucket-tiering-form/rgw-bucket-tiering-form.component';
 
+const PAGE_SIZE = 20;
 const BASE_URL = 'rgw/bucket';
 
 @Component({
@@ -53,7 +57,12 @@ export class RgwBucketListComponent extends ListWithDetails implements OnInit, O
   buckets: Bucket[] = [];
   selection: CdTableSelection = new CdTableSelection();
   declare staleTimeout: number;
-  private subs: Subscription = new Subscription();
+  readonly search = $localize`Search`;
+  readonly pageSearch = $localize`Search this page`;
+  pagination?: PaginationModel;
+  private markers = [''];
+  private request?: Subscription;
+  private daemonChange: Subscription;
   viewUrl = '/rgw/bucket';
 
   constructor(
@@ -61,6 +70,7 @@ export class RgwBucketListComponent extends ListWithDetails implements OnInit, O
     private dimlessBinaryPipe: DimlessBinaryPipe,
     private dimlessPipe: DimlessPipe,
     private rgwBucketService: RgwBucketService,
+    private rgwDaemonService: RgwDaemonService,
     private modalService: ModalCdsService,
     private urlBuilder: URLBuilderService,
     public actionLabels: ActionLabelsI18n,
@@ -148,22 +158,59 @@ export class RgwBucketListComponent extends ListWithDetails implements OnInit, O
       name: this.actionLabels.TIERING
     };
     this.tableActions = [addAction, editAction, tieringAction, deleteAction];
+    this.daemonChange = this.rgwDaemonService.selectedDaemon$
+      .pipe(
+        filter(Boolean),
+        map((daemon) => daemon.id),
+        distinctUntilChanged(),
+        skip(1)
+      )
+      .subscribe(() => {
+        this.pagination = undefined;
+        this.markers = [''];
+        this.buckets = [];
+        this.getBucketList();
+      });
     this.setTableRefreshTimeout();
   }
 
-  getBucketList(context: CdTableFetchDataContext) {
+  getBucketList(context?: CdTableFetchDataContext, page = this.pagination?.currentPage ?? 1) {
+    const marker = this.markers[page - 1];
+    if (marker === undefined) {
+      return;
+    }
     this.setTableRefreshTimeout();
-    this.subs.add(
-      this.rgwBucketService
-        .fetchAndTransformBuckets()
-        .pipe(switchMap(() => this.rgwBucketService.buckets$))
-        .subscribe({
-          next: (buckets) => {
-            this.buckets = buckets;
-          },
-          error: () => context.error()
-        })
-    );
+    this.request?.unsubscribe();
+    this.table.loadingIndicator = true;
+    this.request = this.rgwBucketService.statsPage(PAGE_SIZE, marker).subscribe({
+      next: (result) => {
+        // Only advance after a successful response. A refresh replaces later markers.
+        this.markers.length = page;
+        if (result.marker) {
+          this.markers.push(result.marker);
+        }
+        this.pagination =
+          page > 1 || result.marker
+            ? {
+                currentPage: page,
+                pageLength: PAGE_SIZE,
+                totalDataLength: result.marker
+                  ? page * PAGE_SIZE + 1
+                  : (page - 1) * PAGE_SIZE + result.buckets.length
+              }
+            : undefined;
+        this.buckets = result.buckets.map((bucket) =>
+          this.rgwBucketService.transformBucket(bucket)
+        );
+      },
+      error: () => {
+        if (context) {
+          context.error();
+        } else {
+          this.table.reset();
+        }
+      }
+    });
   }
 
   updateSelection(selection: CdTableSelection) {
@@ -217,6 +264,7 @@ export class RgwBucketListComponent extends ListWithDetails implements OnInit, O
   }
 
   ngOnDestroy() {
-    this.subs.unsubscribe();
+    this.request?.unsubscribe();
+    this.daemonChange.unsubscribe();
   }
 }
