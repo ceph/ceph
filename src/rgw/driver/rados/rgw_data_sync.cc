@@ -16,7 +16,11 @@
 #include "common/perf_counters_key.h"
 #include "common/split.h"
 
+#include "rgw_arn.h"
+#include "rgw_auth.h"
 #include "rgw_common.h"
+#include "rgw_iam_managed_policy.h"
+#include "rgw_role.h"
 #include "rgw_zone.h"
 #include "rgw_sync.h"
 #include "rgw_rest_conn.h"
@@ -2669,7 +2673,87 @@ int RGWDefaultSyncModule::create_instance(const DoutPrefixProvider *dpp, CephCon
   return 0;
 }
 
+// service principal that a replication role's trust policy should allow
+static const std::string replication_service = "s3.amazonaws.com";
+
+// load the replication role, check that its trust policy allows the
+// replication service and load its permission policies
+int RGWUserPermHandler::Init::init_role() {
+  std::unique_ptr<rgw::sal::RGWRole> role = driver->get_role(*role_id);
+  ret = role->load_by_id(dpp, null_yield);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to load replication role id=" << *role_id
+        << ": " << cpp_strerror(ret) << dendl;
+    return ret;
+  }
+  const RGWRoleInfo& role_info = role->get_info();
+
+  auto role_arn = rgw::ARN::parse(role_info.arn);
+  if (!role_arn) {
+    ldpp_dout(dpp, 0) << "ERROR: invalid arn for replication role id=" << *role_id
+        << ": " << role_info.arn << dendl;
+    return -EPERM;
+  }
+
+  const std::string* policy_tenant = nullptr;
+  rgw::auth::RoleApplier::Role r;
+  r.id = role_info.id;
+  r.name = role_info.name;
+  r.path = role_info.path;
+  r.tenant = role_info.tenant;
+  if (!role_info.account_id.empty()) {
+    r.account.emplace();
+    rgw::sal::Attrs attrs;
+    RGWObjVersionTracker objv;
+    ret = driver->load_account_by_id(dpp, null_yield, role_info.account_id,
+                                     *r.account, attrs, objv);
+    if (ret < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: failed to load account " << role_info.account_id
+          << " for replication role " << role_info.arn << ": " << cpp_strerror(ret) << dendl;
+      return ret;
+    }
+  } else {
+    // non-account identity policy is restricted to the role's tenant
+    policy_tenant = &r.tenant;
+  }
+
+  try {
+    const rgw::IAM::Policy trust(cct, nullptr, role_info.trust_policy, false);
+    const rgw::auth::ServiceIdentity service(replication_service);
+    boost::optional<rgw::auth::Principal> principal;
+    if (trust.eval(dpp, rgw::IAM::Environment{}, service, rgw::IAM::stsAssumeRole,
+                   *role_arn, principal) != rgw::IAM::Effect::Allow) {
+      ldpp_dout(dpp, 0) << "ERROR: trust policy of replication role " << role_info.arn
+          << " does not allow " << replication_service << dendl;
+      return -EPERM;
+    }
+
+    // load the role's policies
+    for (const auto& [name, policy] : role_info.perm_policy_map) {  //  inline policies
+      info->user_policies.emplace_back(cct, policy_tenant, policy, false);
+    }
+    for (const auto& arn : role_info.managed_policies.arns) { //  managed policies (AttachRolePolicy)
+      if (auto p = rgw::IAM::get_managed_policy(cct, arn); p) {
+        info->user_policies.push_back(std::move(*p));
+      }
+    }
+  } catch (const rgw::IAM::PolicyParseException& e) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to parse a policy of replication role "
+        << role_info.arn << ": " << e.what() << dendl;
+    return -EPERM;
+  }
+
+  rgw::auth::RoleApplier::TokenAttrs token_attrs;
+  token_attrs.role_session_name = "s3-replication";
+  info->identity = std::make_unique<rgw::auth::RoleApplier>(cct, driver, r, token_attrs);
+  return 0;
+}
+
 int RGWUserPermHandler::Init::operate() {
+  if (role_id) {
+    return init_role();
+  }
+
   auto user = driver->get_user(uid);
   ret = user->load_user(dpp, null_yield);
   if (ret < 0) {
@@ -2922,6 +3006,7 @@ class RGWObjFetchCR : public RGWCoroutine {
   map<string, bufferlist> src_attrs;
 
   std::optional<rgw_user> param_user;
+  std::optional<std::string> param_role_id;
   rgw_sync_pipe_params::Mode param_mode;
 
   std::optional<RGWUserPermHandler> user_perms;
@@ -2964,6 +3049,7 @@ public:
 
           if (!sync_pipe.info.handler.find_basic_info_without_tags(key,
                                                                    &param_user,
+                                                                   &param_role_id,
                                                                    &param_acl_translation,
                                                                    &param_storage_class,
                                                                    &param_mode,
@@ -3014,21 +3100,25 @@ public:
           }
 
           param_user = params.user;
+          param_role_id = params.role_id;
           param_mode = params.mode;
 
           dest_params = params.dest;
         }
 
         if (param_mode == rgw_sync_pipe_params::MODE_USER) {
-          if (!param_user) {
+          if (param_role_id) {
+            user_perms.emplace(sync_env, *param_role_id);
+          } else if (param_user) {
+            user_perms.emplace(sync_env, *param_user);
+          } else {
             ldout(cct, 0) << "ERROR: " << __func__ << ": user level sync but user param not set" << dendl;
             return set_cr_error(-EPERM);
           }
-          user_perms.emplace(sync_env, *param_user);
 
           yield call(user_perms->init_cr(sync_env));
           if (retcode < 0) {
-            ldout(cct, 0) << "ERROR: " << __func__ << ": failed to init user perms manager for uid=" << *param_user << dendl;
+            ldout(cct, 0) << "ERROR: " << __func__ << ": failed to init user perms manager for " << user_perms->identity_str() << dendl;
             return set_cr_error(retcode);
           }
 
@@ -3037,7 +3127,7 @@ public:
                                           sync_pipe.dest_bucket_attrs,
                                           &dest_bucket_perms);
           if (r < 0) {
-            ldout(cct, 0) << "ERROR: " << __func__ << ": failed to init bucket perms manager for uid=" << *param_user << " bucket=" << sync_pipe.source_bucket_info.bucket.get_key() << dendl;
+            ldout(cct, 0) << "ERROR: " << __func__ << ": failed to init bucket perms manager for " << user_perms->identity_str() << " bucket=" << sync_pipe.source_bucket_info.bucket.get_key() << dendl;
             return set_cr_error(retcode);
           }
 

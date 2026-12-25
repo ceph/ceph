@@ -343,19 +343,24 @@ struct rgw_sync_pipe_params {
   } mode{MODE_SYSTEM};
   int32_t priority{0};
   std::optional<rgw_user> user;
+  // IAM role of an S3 replication rule.
+  std::optional<std::string> role_arn;
+  std::optional<std::string> role_id;
 
   void encode(bufferlist& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(source, bl);
     encode(dest, bl);
     encode(priority, bl);
     encode((uint8_t)mode, bl);
     encode(user.value_or(rgw_user()), bl);
+    encode(role_arn, bl);
+    encode(role_id, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(source, bl);
     decode(dest, bl);
     decode(priority, bl);
@@ -368,6 +373,10 @@ struct rgw_sync_pipe_params {
       if (!_user.empty()) {
         user = _user;
       }
+    }
+    if (struct_v >= 2) {
+      decode(role_arn, bl);
+      decode(role_id, bl);
     }
     DECODE_FINISH(bl);
   }

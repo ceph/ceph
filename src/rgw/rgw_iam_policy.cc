@@ -216,6 +216,7 @@ static const actpair actpairs[] =
  { "iam:SimulateCustomPolicy", iamSimulateCustomPolicy},
  { "iam:SimulatePrincipalPolicy", iamSimulatePrincipalPolicy},
  { "iam:GetAccountSummary", iamGetAccountSummary},
+ { "iam:PassRole", iamPassRole },
  { "sts:AssumeRole", stsAssumeRole},
  { "sts:AssumeRoleWithWebIdentity", stsAssumeRoleWithWebIdentity},
  { "sts:GetSessionToken", stsGetSessionToken},
@@ -1835,6 +1836,9 @@ std::string_view action_bit_string(action_t action) {
 
   case iamGetAccountSummary:
     return "iam:GetAccountSummary";
+
+  case iamPassRole:
+    return "iam:PassRole";
 
   case stsAssumeRole:
     return "sts:AssumeRole";

@@ -150,6 +150,7 @@ public:
 
     bool find_basic_info_without_tags(const rgw_obj_key& key,
                                       std::optional<rgw_user> *user,
+                                      std::optional<std::string> *role_id,
                                       std::optional<rgw_user> *acl_translation,
                                       std::optional<std::string> *storage_class,
                                       rgw_sync_pipe_params::Mode *mode,
@@ -187,6 +188,7 @@ public:
     
     bool find_basic_info_without_tags(const rgw_obj_key& key,
                                       std::optional<rgw_user> *user,
+                                      std::optional<std::string> *role_id,
                                       std::optional<rgw_user> *acl_translation,
                                       std::optional<std::string> *storage_class,
                                       rgw_sync_pipe_params::Mode *mode,
@@ -194,7 +196,7 @@ public:
       if (!rules) {
         return false;
       }
-      return rules->find_basic_info_without_tags(key, user, acl_translation, storage_class, mode, need_more_info);
+      return rules->find_basic_info_without_tags(key, user, role_id, acl_translation, storage_class, mode, need_more_info);
     }
 
     bool find_obj_params(const rgw_obj_key& key,
