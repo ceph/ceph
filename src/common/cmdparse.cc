@@ -18,6 +18,7 @@
 #include "common/cmdparse.h"
 #include "common/Formatter.h"
 #include "common/debug.h"
+#include "common/json_nesting.h"
 #include "common/strtol.h"
 #include "include/ceph_assert.h"	// boost clobbers this
 #include "include/container_ios.h"
@@ -323,6 +324,14 @@ void cmdmap_dump(const cmdmap_t &cmdmap, Formatter *f)
 bool
 cmdmap_from_json(const vector<string>& cmd, cmdmap_t *mapp, std::ostream& ss)
 {
+  JsonNestingScan nesting(MAX_COMMAND_JSON_DEPTH);
+  for (const auto& c : cmd) {
+    if (nesting.exceeds(c)) {
+      ss << "JSON nested deeper than " << MAX_COMMAND_JSON_DEPTH << " levels";
+      return false;
+    }
+  }
+
   json_spirit::mValue v;
 
   string fullcmd;

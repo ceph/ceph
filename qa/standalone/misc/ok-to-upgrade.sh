@@ -92,6 +92,12 @@ function TEST_ok_to_upgrade_invalid_args() {
       ! ceph osd ok-to-upgrade $crush_bucket $ver || return 1
     done
 
+    # a version longer than 256 characters is refused before it is matched,
+    # even one of the right format
+    local long_version="$(printf '1%.0s' {1..248}).1.1-1-g0"
+    test ${#long_version} -eq 257 || return 1
+    ! ceph osd ok-to-upgrade $crush_bucket $long_version || return 1
+
     # Invalid max parameter
     max=-20
     ! ceph osd ok-to-upgrade $crush_bucket $ver $max|| return 1

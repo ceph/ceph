@@ -1,0 +1,34 @@
+release-notes:
+  section:
+    mon:
+      notes:
+        - |
+          An argument longer than 65536 characters no longer meets a `regex`
+          argument constraint of a monitor capability: it is not matched against the
+          pattern, so the grant does not allow the command. Among the built-in
+          profiles this affects only `profile bootstrap-rbd` and
+          `profile bootstrap-rbd-mirror`, which can no longer create a key whose
+          `osd` caps are longer than 65536 characters (about 2,200 pool grants).
+        - |
+          The input of `osd new` and the profile string of a layer of an
+          `lrc` erasure-code profile are no longer parsed as JSON when they are
+          nested deeper than eight levels: such text is read as plain `key=value`
+          text, as any other text that is not JSON already is.
+    mgr:
+      notes:
+        - |
+          An argument longer than 65536 characters no longer meets a `regex`
+          argument constraint of a manager capability: it is not matched against the
+          pattern, so the grant does not allow the command. No built-in manager
+          profile carries such a constraint.
+        - |
+          `osd ok-to-upgrade` refuses a `ceph_version` longer than 256
+          characters as malformed (EINVAL) without matching it against the version
+          pattern.
+    rados:
+      notes:
+        - |
+          A command for a monitor, a manager, an OSD or an MDS whose JSON is nested
+          deeper than eight levels is now refused with EINVAL before it is parsed.
+          This includes a complete command followed by such nesting, which used to run
+          because the text after the command's JSON object was ignored.

@@ -93,6 +93,7 @@
 #include "include/stringify.h"
 #include "include/util.h"
 #include "common/cmdparse.h"
+#include "common/json_nesting.h"
 #include "include/str_list.h"
 #include "include/str_map.h"
 #include "include/scope_guard.h"
@@ -12923,7 +12924,9 @@ static int parse_reweights(CephContext *cct,
   }
   std::replace(begin(weights_str), end(weights_str), '\'', '"');
   json_spirit::mValue json_value;
-  if (!json_spirit::read(weights_str, json_value)) {
+  if (ceph::common::json_nesting_exceeds(
+        weights_str, ceph::common::MAX_COMMAND_JSON_DEPTH) ||
+      !json_spirit::read(weights_str, json_value)) {
     return -EINVAL;
   }
   if (json_value.type() != json_spirit::obj_type) {

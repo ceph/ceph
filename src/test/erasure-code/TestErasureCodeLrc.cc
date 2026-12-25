@@ -20,6 +20,7 @@
 #include <memory>
 #include <stdlib.h>
 
+#include "common/json_nesting.h"
 #include "crush/CrushWrapper.h"
 #include "include/stringify.h"
 #include "erasure-code/lrc/ErasureCodeLrc.h"
@@ -273,6 +274,38 @@ TEST(ErasureCodeLrc, layers_description)
     profile["layers"] = description_string;
     EXPECT_EQ(0, lrc.layers_description(profile, &description, &cerr));
   }
+}
+
+// One level past the bound comes first: without the bound it parses, that
+// assertion fails and the test ends before the deep text, which would
+// overflow the stack, is parsed.
+TEST(ErasureCodeLrc, json_nesting)
+{
+  ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
+  const unsigned max = ceph::common::MAX_COMMAND_JSON_DEPTH;
+  auto arrays = [](size_t depth) {
+    return string(depth, '[') + string(depth, ']');
+  };
+  ostringstream ss;
+  ErasureCodeProfile profile;
+  json_spirit::mArray description;
+
+  profile["layers"] = arrays(max);
+  ASSERT_EQ(0, lrc.layers_description(profile, &description, &ss));
+  profile["layers"] = arrays(max + 1);
+  ASSERT_EQ(ERROR_LRC_PARSE_JSON,
+            lrc.layers_description(profile, &description, &ss));
+  profile["layers"] = arrays(1 << 20);
+  ASSERT_EQ(ERROR_LRC_PARSE_JSON,
+            lrc.layers_description(profile, &description, &ss));
+
+  profile.erase("layers");
+  profile["crush-steps"] = arrays(max);
+  ASSERT_EQ(ERROR_LRC_RULE_OP, lrc.parse_rule(profile, &ss));
+  profile["crush-steps"] = arrays(max + 1);
+  ASSERT_EQ(ERROR_LRC_PARSE_JSON, lrc.parse_rule(profile, &ss));
+  profile["crush-steps"] = arrays(1 << 20);
+  ASSERT_EQ(ERROR_LRC_PARSE_JSON, lrc.parse_rule(profile, &ss));
 }
 
 TEST(ErasureCodeLrc, layers_parse)

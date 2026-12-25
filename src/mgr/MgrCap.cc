@@ -213,8 +213,12 @@ bool MgrCapGrant::validate_arguments(
         return false;
       break;
     case MgrCapGrantConstraint::MATCH_TYPE_REGEX:
+      if (q->second.size() > MgrCapGrantConstraint::MAX_REGEX_ARG_LENGTH) {
+        return false;
+      }
       try {
-        std::regex pattern(constraint.value, std::regex::extended);
+        std::regex pattern(constraint.value,
+                           MgrCapGrantConstraint::REGEX_FLAGS);
         if (!std::regex_match(q->second, pattern)) {
           return false;
         }

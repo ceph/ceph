@@ -20,6 +20,7 @@
 
 #include "include/str_map.h"
 #include "common/debug.h"
+#include "common/json_nesting.h"
 #include "crush/CrushWrapper.h"
 #include "osd/osd_types.h"
 #include "include/stringify.h"
@@ -136,6 +137,10 @@ int ErasureCodeLrc::layers_description(const ErasureCodeProfile &profile,
   string str = profile.find("layers")->second;
   try {
     json_spirit::mValue json;
+    if (ceph::common::json_nesting_exceeds(
+          str, ceph::common::MAX_COMMAND_JSON_DEPTH)) {
+      throw json_spirit::Error_position(0, 0, "nested too deeply");
+    }
     json_spirit::read_or_throw(str, json);
 
     if (json.type() != json_spirit::array_type) {
@@ -431,6 +436,10 @@ int ErasureCodeLrc::parse_rule(ErasureCodeProfile &profile,
     json_spirit::mArray description;
     try {
       json_spirit::mValue json;
+      if (ceph::common::json_nesting_exceeds(
+            str, ceph::common::MAX_COMMAND_JSON_DEPTH)) {
+        throw json_spirit::Error_position(0, 0, "nested too deeply");
+      }
       json_spirit::read_or_throw(str, json);
 
       if (json.type() != json_spirit::array_type) {

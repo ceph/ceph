@@ -82,6 +82,13 @@ add_executable(unittest_str_map
 add_ceph_unittest(unittest_str_map)
 target_link_libraries(unittest_str_map ceph-common)
 
+# unittest_cmdparse
+add_executable(unittest_cmdparse
+  test_cmdparse.cc
+  )
+add_ceph_unittest(unittest_cmdparse)
+target_link_libraries(unittest_cmdparse ceph-common)
+
 # unittest_json_formattable
 add_executable(unittest_json_formattable
   test_json_formattable.cc
