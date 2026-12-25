@@ -1342,12 +1342,27 @@ TEST_F(BlueFS_wal, wal_v2_check_feature)
   } while (d_w2 < 1.0);
   cout << "time wal envelope_mode=" << d_w2 << std::endl;
 
-  t0 = mono_clock::now();
-  content.clear();
-  many_small_writes("db.wal", "not-wal.xxx", content, cnt, 1, 1, 1);
-  t1 = mono_clock::now();
-  d_w1 = std::chrono::duration<double>(t1 - t0).count();
+  // Each run is a few thousand fsyncs, so one slow run (other load on
+  // the host, writeback of the temp files) can decide a single
+  // comparison.  Alternate the two modes and compare the best of 3
+  // runs of each.
+  auto timed_writes = [&](const std::string& file) {
+    fs.unlink("db.wal", file);
+    content.clear();
+    auto start = mono_clock::now();
+    many_small_writes("db.wal", file, content, cnt, 1, 1, 1);
+    return std::chrono::duration<double>(mono_clock::now() - start).count();
+  };
+  d_w1 = timed_writes("not-wal.xxx");
   cout << "time wal basic=" << d_w1 << std::endl;
+  for (int i = 1; i < 3; i++) {
+    double d = timed_writes("wal.log");
+    cout << "time wal envelope_mode=" << d << std::endl;
+    d_w2 = std::min(d_w2, d);
+    d = timed_writes("not-wal.xxx");
+    cout << "time wal basic=" << d << std::endl;
+    d_w1 = std::min(d_w1, d);
+  }
   fs.umount();
   //if not 20% faster, its not working
   EXPECT_LT(d_w2 * 1.2, d_w1);
