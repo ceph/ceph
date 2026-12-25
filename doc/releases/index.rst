@@ -143,6 +143,7 @@ receive bug fixes or backports.
 .. _19.2.6: squid#v19-2-6-squid
 .. _19.2.7: squid#v19-2-7-squid
 .. _19.2.8: squid#v19-2-8-squid
+.. _19.2.9: squid#v19-2-9-squid
 
 .. _Reef: reef
 .. _18.2.0: reef#v18-2-0-reef
