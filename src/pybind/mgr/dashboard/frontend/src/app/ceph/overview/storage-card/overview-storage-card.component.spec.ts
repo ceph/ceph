@@ -225,4 +225,18 @@ describe('OverviewStorageCardComponent', () => {
       expect(element.querySelector('cd-overview-stats')?.textContent).toContain('12 GiB/day');
     });
   });
+
+  describe('accessibility', () => {
+    it('should not render the capacity usage text as a heading', () => {
+      component.usedRaw = 1;
+      component.usedRawUnit = 'GiB';
+      component.totalRaw = 10;
+      component.totalRawUnit = 'GiB';
+      fixture.detectChanges();
+
+      const usage = fixture.nativeElement.querySelector('.overview-storage-card-usage-text');
+      expect(usage.textContent).toContain('of 10 GiB used');
+      expect(usage.querySelector('h1, h2, h3, h4, h5, h6')).toBeNull();
+    });
+  });
 });

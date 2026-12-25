@@ -30,6 +30,7 @@ import {
   HealthCardTabSection,
   HealthCardVM,
   HardwareCardVM,
+  SeverityLabelMap,
   buildHardwareCardVM
 } from '~/app/shared/models/overview';
 import { AlertmanagerAlert, AlertState } from '~/app/shared/models/prometheus-alerts';
@@ -91,6 +92,8 @@ export class OverviewHealthCardComponent {
   @Output() activeSectionChange = new EventEmitter<HealthCardTabSection | null>();
 
   activeSection: HealthCardTabSection | null;
+
+  readonly severityLabels = SeverityLabelMap;
 
   healthItems: HealthItemConfig[] = [
     { key: 'mon', label: $localize`Monitor` },
