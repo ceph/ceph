@@ -78,6 +78,25 @@ describe('PrometheusAlertFormatter', () => {
         } as PrometheusCustomAlert
       ]);
     });
+
+    it('converts multiple health detail sub-alerts with distinct dynamic messages', () => {
+      const alert1 = prometheus.createAlert('CephOSDDown');
+      alert1.annotations.description = 'osd.0 is down. 2 OSDs are down.';
+      alert1.labels['message'] = 'osd.0 is down';
+      alert1.fingerprint = 'fp-osd-0';
+
+      const alert2 = prometheus.createAlert('CephOSDDown');
+      alert2.annotations.description = 'osd.1 is down. 2 OSDs are down.';
+      alert2.labels['message'] = 'osd.1 is down';
+      alert2.fingerprint = 'fp-osd-1';
+
+      const result = service.convertToCustomAlerts([alert1, alert2]);
+      expect(result.length).toBe(2);
+      expect(result[0].description).toBe('osd.0 is down. 2 OSDs are down.');
+      expect(result[0].fingerprint).toBe('fp-osd-0');
+      expect(result[1].description).toBe('osd.1 is down. 2 OSDs are down.');
+      expect(result[1].fingerprint).toBe('fp-osd-1');
+    });
   });
 
   it('converts custom alert into notification', () => {
@@ -155,5 +174,81 @@ describe('PrometheusAlertFormatter', () => {
     };
 
     expect(service.convertAlertToNotification(alert)).toEqual(expected);
+  });
+
+  it('converts health detail alert with dynamic message into notification with source link and metadata', () => {
+    const alert: PrometheusCustomAlert = {
+      status: 'active',
+      name: 'CephOSDDown',
+      description: 'osd.0 is down. 1 OSDs are down.',
+      url: 'http://alertmanager:9093/graph?q=CephOSDDown',
+      fingerprint: 'osd-down-0',
+      labels: {
+        alertname: 'CephOSDDown',
+        severity: 'critical',
+        message: 'osd.0 is down',
+        instance: 'ceph-mon-0'
+      }
+    };
+
+    const notification = service.convertAlertToNotification(alert);
+    expect(notification.type).toBe(NotificationType.error);
+    expect(notification.title).toBe('CephOSDDown (active)');
+    expect(notification.message).toContain('osd.0 is down. 1 OSDs are down.');
+    expect(notification.message).toContain('href="http://alertmanager:9093/graph?q=CephOSDDown"');
+    expect(notification['prometheusAlert']).toEqual({
+      alertName: 'CephOSDDown',
+      status: 'active',
+      severity: 'critical',
+      instance: 'ceph-mon-0',
+      job: undefined,
+      description: 'osd.0 is down. 1 OSDs are down.',
+      sourceUrl: 'http://alertmanager:9093/graph?q=CephOSDDown',
+      fingerprint: 'osd-down-0'
+    });
+  });
+
+  it('converts health detail alert with multiline message into notification', () => {
+    const multilineDesc =
+      'DAEMON_OLD: 2 daemons are running an old version\nmon.a on host-1\nmon.b on host-2';
+    const alert: PrometheusCustomAlert = {
+      status: 'active',
+      name: 'CephHealthCheckGeneric',
+      description: multilineDesc,
+      url: 'http://alertmanager:9093/graph?q=CephHealthCheckGeneric',
+      fingerprint: 'generic-daemon-old',
+      labels: {
+        alertname: 'CephHealthCheckGeneric',
+        severity: 'warning',
+        name: 'DAEMON_OLD'
+      }
+    };
+
+    const notification = service.convertAlertToNotification(alert);
+    expect(notification.type).toBe(NotificationType.warning);
+    expect(notification.title).toBe('CephHealthCheckGeneric (active)');
+    expect(notification.message).toContain(multilineDesc);
+    expect(notification['prometheusAlert'].description).toBe(multilineDesc);
+  });
+
+  it('handles alert without url or description gracefully in convertAlertToNotification', () => {
+    const alert: PrometheusCustomAlert = {
+      status: 'active',
+      name: 'CephHealthCheckGeneric',
+      description: undefined,
+      url: undefined,
+      fingerprint: 'gen-1',
+      labels: {
+        alertname: 'CephHealthCheckGeneric',
+        severity: 'warning'
+      }
+    };
+
+    const notification = service.convertAlertToNotification(alert);
+    expect(notification.type).toBe(NotificationType.warning);
+    expect(notification.title).toBe('CephHealthCheckGeneric (active)');
+    expect(notification.message).toBe('');
+    expect(notification['prometheusAlert'].description).toBeUndefined();
+    expect(notification['prometheusAlert'].sourceUrl).toBeUndefined();
   });
 });
