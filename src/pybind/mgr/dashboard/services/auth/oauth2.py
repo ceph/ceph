@@ -3,7 +3,7 @@ import importlib
 import json
 import logging
 import time
-from typing import Dict, List
+from typing import Dict, List, Optional
 from urllib.parse import quote
 
 import cherrypy
@@ -160,16 +160,28 @@ class OAuth2(SSOAuth):
             raise cherrypy.HTTPError(500, 'Failed to verify session')
 
     @classmethod
-    def get_token_iss(cls, token=''):
-        if token:
-            cls.set_token_payload(token)
-        return cls.get_token_payload()['iss']
+    def get_issuer_url(cls) -> Optional[str]:
+        issuer = mgr.get_module_option('sso_oauth2_issuer_url')
+        if issuer:
+            return issuer.rstrip('/')
+        if mgr.get_module_option_ex('orchestrator', 'orchestrator') != 'cephadm':
+            return None
+        from ..orchestrator import OrchClient
+        orch = OrchClient.instance()
+        if not orch.available():
+            return None
+        services, _ = orch.services.list(service_type='oauth2-proxy')
+        for service in services:
+            issuer = service.get('spec', {}).get('oidc_issuer_url')
+            if issuer:
+                return issuer.rstrip('/')
+        return None
 
     @classmethod
     def get_openid_config(cls, iss):
         msg = 'Failed to logout: could not contact IDP'
         try:
-            response = requests.get(f'{iss}/.well-known/openid-configuration')
+            response = requests.get(f'{iss}/.well-known/openid-configuration', timeout=10)
         except requests.exceptions.RequestException:
             raise cherrypy.HTTPError(500, message=msg)
         if response.status_code != 200:
@@ -182,9 +194,13 @@ class OAuth2(SSOAuth):
         return f"{url_prefix}/#/login?access_token={token}"
 
     @classmethod
-    def get_logout_redirect_url(cls, token) -> str:
-        openid_config = OAuth2.get_openid_config(OAuth2.get_token_iss(token))
-        end_session_url = openid_config.get('end_session_endpoint')
-        encoded_end_session_url = quote(end_session_url, safe="")
+    def get_logout_redirect_url(cls) -> str:
         url_prefix = prepare_url_prefix(mgr.get_module_option('url_prefix', default=''))
-        return f'{url_prefix}/oauth2/sign_out?rd={encoded_end_session_url}'
+        sign_out_url = f'{url_prefix}/oauth2/sign_out'
+        issuer = cls.get_issuer_url()
+        if not issuer:
+            return sign_out_url
+        end_session_url = cls.get_openid_config(issuer).get('end_session_endpoint')
+        if not end_session_url:
+            return sign_out_url
+        return f'{sign_out_url}?rd={quote(end_session_url, safe="")}'
