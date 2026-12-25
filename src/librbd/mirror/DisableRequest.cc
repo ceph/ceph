@@ -360,6 +360,7 @@ Context *DisableRequest<I>::handle_remove_snap(int *result,
       ceph_assert(client_id.empty());
       m_current_ops.erase(client_id);
       if (m_ret[client_id] < 0) {
+        *result = m_ret[client_id];
         return m_on_finish;
       }
       locker.unlock();
