@@ -3073,6 +3073,54 @@ def test_replication_status():
     bilog = bilog_list(zone.zone, bucket.name)
     assert(len(bilog) == 0)
 
+def test_replication_status_copy_object():
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+    zone = zonegroup_conns.rw_zones[0]
+
+    bucket = zone.create_bucket(gen_bucket_name())
+    zone.s3_client.put_object(Bucket=bucket.name, Key='src', Body='foo')
+    zone.s3_client.copy_object(Bucket=bucket.name, Key='dst',
+                               CopySource={'Bucket': bucket.name, 'Key': 'src'})
+    zonegroup_meta_checkpoint(zonegroup)
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    head_res = zone.head_object(bucket.name, 'dst')
+    assert(head_res["ReplicationStatus"] == "PENDING")
+
+    bilog_autotrim(zone.zone)
+    zonegroup_data_checkpoint(zonegroup_conns)
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    head_res = zone.head_object(bucket.name, 'dst')
+    assert(head_res["ReplicationStatus"] == "COMPLETED")
+
+def test_replication_status_multipart():
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+    zone = zonegroup_conns.rw_zones[0]
+
+    bucket = zone.create_bucket(gen_bucket_name())
+    obj_name = "a"
+    upload = zone.s3_client.create_multipart_upload(Bucket=bucket.name, Key=obj_name)
+    part = zone.s3_client.upload_part(Bucket=bucket.name, Key=obj_name, PartNumber=1,
+                                      UploadId=upload['UploadId'], Body='foo')
+    zone.s3_client.complete_multipart_upload(
+        Bucket=bucket.name, Key=obj_name, UploadId=upload['UploadId'],
+        MultipartUpload={'Parts': [{'ETag': part['ETag'], 'PartNumber': 1}]})
+    zonegroup_meta_checkpoint(zonegroup)
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    head_res = zone.head_object(bucket.name, obj_name)
+    assert(head_res["ReplicationStatus"] == "PENDING")
+
+    bilog_autotrim(zone.zone)
+    zonegroup_data_checkpoint(zonegroup_conns)
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    head_res = zone.head_object(bucket.name, obj_name)
+    assert(head_res["ReplicationStatus"] == "COMPLETED")
+
 def test_object_acl():
     zonegroup = realm.master_zonegroup()
     zonegroup_conns = ZonegroupConns(zonegroup)
