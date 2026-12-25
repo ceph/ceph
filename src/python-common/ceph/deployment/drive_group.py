@@ -167,8 +167,15 @@ class DriveGroupValidationError(SpecValidationError):
 
     def __init__(self, name: Optional[str], msg: str):
         name = name or "<unnamed>"
+        self.name = name
+        self.msg = msg
         super(DriveGroupValidationError, self).__init__(
             f'Failed to validate OSD spec "{name}": {msg}')
+
+    def __reduce__(self) -> tuple[type, tuple[str, str]]:
+        # pickle rebuilds the exception with cls(*args). args only contains the
+        # formatted message, which does not match this constructor.
+        return (type(self), (self.name, self.msg))
 
 
 class DriveGroupSpec(ServiceSpec):
