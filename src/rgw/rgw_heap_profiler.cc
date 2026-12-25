@@ -25,6 +25,7 @@
 #include "include/str_list.h"
 #include "perfglue/heap_profiler.h"
 #include "rgw_main.h"
+#include "rgw_thread_idle.h"
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -88,6 +89,9 @@ void rgw::AppMain::init_heap_release()
   if (!ceph_using_tcmalloc()) {
     return;
   }
+  // lets the background threads in rgw_common release their thread caches
+  // when they go idle (see rgw_thread_idle.h)
+  rgw::set_thread_idle_hook(ceph_heap_mark_thread_temporarily_idle);
   heap_releaser = std::jthread([dpp = dpp] (std::stop_token stop) {
     ceph_pthread_setname("rgw_heap_rel");
     std::mutex mutex;
