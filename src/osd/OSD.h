@@ -590,7 +590,22 @@ public:
   void queue_for_pg_delete(spg_t pgid, epoch_t e, int64_t num_objects);
   bool try_finish_pg_delete(PG *pg, unsigned old_pg_num);
 
+  /**
+   * The PGs whose last removal transaction has not committed yet. Its
+   * on-commit callback holds the PG, which may be out of its slot by then,
+   * so that OSD::shutdown() cannot find it.
+   */
+  void pg_removal_queued();
+  void pg_removal_released();
+  /// call it while the op threads run, they release the callbacks
+  void wait_for_pg_removals();
+
 private:
+  ceph::mutex pg_removals_lock =
+    ceph::make_mutex("OSDService::pg_removals_lock");
+  ceph::condition_variable pg_removals_cond;
+  unsigned pg_removals = 0;
+
   // -- pg recovery and associated throttling --
   ceph::mutex recovery_lock = ceph::make_mutex("OSDService::recovery_lock");
 
