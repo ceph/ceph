@@ -451,3 +451,16 @@ TEST(KeystoneOwnerCap, NonKeystoneReducedMaskOwnerNotCapped)
   EXPECT_TRUE(verify_owner_permission(local, RGW_PERM_READ, owner,
                                       RGW_PERM_WRITE));
 }
+
+TEST(KeystoneRateLimit, Http429MapsToTooManyRequests)
+{
+  using rgw::keystone::rate_limit_errno;
+  EXPECT_EQ(-ERR_TOO_MANY_REQUESTS,
+            rate_limit_errno(RGWHTTPClient::HTTP_STATUS_TOO_MANY_REQUESTS));
+  EXPECT_EQ(-ERR_TOO_MANY_REQUESTS, rate_limit_errno(429));
+  // Auth failures stay on their existing paths.
+  EXPECT_EQ(0, rate_limit_errno(RGWHTTPClient::HTTP_STATUS_UNAUTHORIZED));
+  EXPECT_EQ(0, rate_limit_errno(RGWHTTPClient::HTTP_STATUS_NOTFOUND));
+  EXPECT_EQ(0, rate_limit_errno(500));
+  EXPECT_EQ(0, rate_limit_errno(0));
+}
