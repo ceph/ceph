@@ -1529,38 +1529,11 @@ public:
       delete_object = false;
     }
 
-    /* notifications */
-    auto& bucket = oc.bucket;
-    auto& obj = oc.obj;
-
-    string etag;
-    ret = obj->load_obj_state(oc.dpp, y, true);
-    if (ret < 0) {
-      return ret;
-    }
-    bufferlist bl;
-    if (obj->get_attr(RGW_ATTR_ETAG, bl)) {
-      etag = rgw_bl_str(bl);
-    }
-    auto size = obj->get_size();
-
     ret = oc.obj->transition_to_cloud(oc.bucket, oc.tier.get(), oc.o,
 				      oc.env.worker->get_cloud_targets(),
 				      oc.cct, !delete_object, oc.dpp, y);
     if (ret < 0) {
       return ret;
-    } else {
-      rgw::notify::EventTypeList event_types;
-      if (bucket->versioned() && oc.o.is_current() &&
-          !oc.o.is_delete_marker()) {
-        event_types.insert(event_types.end(),
-                           {rgw::notify::ObjectTransitionCurrent,
-                            rgw::notify::LifecycleTransition});
-      } else {
-        event_types.push_back(rgw::notify::ObjectTransitionNonCurrent);
-      }
-      send_notification(oc.dpp, y, oc.driver, obj.get(), oc.bucket, etag, size,
-                        oc.o.key.instance, event_types);
     }
 
     if (delete_object) {

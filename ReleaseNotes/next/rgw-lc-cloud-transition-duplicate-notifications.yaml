@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Lifecycle transition to a cloud-s3 storage class no longer sends duplicate
+          bucket notifications. In a versioned bucket,
+          `s3:ObjectLifecycle:Transition:Current` and
+          `s3:ObjectLifecycle:Transition:NonCurrent` events were sent twice. In an
+          unversioned bucket, a `NonCurrent` event was sent as well as the `Current`
+          event. See [issue 84415](https://tracker.ceph.com/issues/84415).
