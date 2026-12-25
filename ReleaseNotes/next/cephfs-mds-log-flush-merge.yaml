@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The MDS now skips a queued journal flush when a later one is
+          already queued behind it, so that client requests that wait
+          for their journal entry share journal writes under load. The
+          new option `mds_log_flush_merge_max_events` (default: `8`)
+          bounds how long a flush can be delayed this way; `0` restores
+          a journal write per flush.
