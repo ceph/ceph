@@ -1,0 +1,58 @@
+# Forced unmounts of a kernel cephfs mount in the middle of EC direct and
+# split reads, with OSDs thrashed: "umount -f" aborts the client's OSD
+# requests while replies are arriving.  The workunit mounts the fs a second
+# time for each round; the suite's mount holds the files and checks them.
+#
+# One node: a single MDS, five OSDs (k=2 m=1, failure-domain=osd), one
+# kernel client.
+overrides:
+  ceph:
+    log-ignorelist:
+      - overall HEALTH_
+      - \(OSD_
+      - \(OSDMAP_FLAGS\)
+      - \(OBJECT_
+      - SLOW_OPS
+      - \(REQUEST_SLOW\)
+      - timeout on replica
+      - late reservation from
+      - \(PG_
+      - \(POOL_
+      - \(CACHE_POOL_
+      - \(MDS_
+      - is_erasure
+      - slow request
+      - wrongly marked me down
+      - evicting unresponsive client
+      - client.* evicted
+roles:
+- [mon.a, mgr.x, mds.a, osd.0, osd.1, osd.2, osd.3, osd.4, client.0]
+tasks:
+- install:
+- ceph:
+- kclient:
+    client.0:
+      mntopts:
+        - ms_mode=crc
+        - read_from_replica=balance
+- exec:
+    client.0:
+      - sudo ceph osd erasure-code-profile set cephfsec k=2 m=1 crush-failure-domain=osd plugin=jerasure technique=reed_sol_van
+      - sudo ceph osd pool create cephfs_ec_data 32 32 erasure cephfsec
+      - sudo ceph osd pool set cephfs_ec_data allow_ec_overwrites true
+      - sudo ceph osd pool set cephfs_ec_data allow_ec_optimizations true
+      - sudo ceph osd pool ls detail | grep cephfs_ec_data | grep -q split_reads
+      - sudo ceph fs add_data_pool cephfs cephfs_ec_data
+- thrashosds:
+    timeout: 1200
+    min_in: 4
+    chance_pgnum_grow: 0
+    chance_pgpnum_fix: 0
+    chance_test_min_size: 0
+- workunit:
+    clients:
+      client.0:
+        - fs/kcephfs_umount_f.sh
+    env:
+      EC_POOL: cephfs_ec_data
+      DURATION: "900"

@@ -1,0 +1,9 @@
+# writes held by "ceph osd set pause" stay held while OSDs are thrashed
+# (with the backoff thrashers: while PGs back off the client and lift it)
+tasks:
+- workunit:
+    clients:
+      client.0:
+        - rbd/krbd_pausewr.sh
+    env:
+      DURATION: "1200"

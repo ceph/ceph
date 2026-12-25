@@ -1,0 +1,18 @@
+# monitors thrashed: clients hunt for a monitor and catch up on osdmaps
+overrides:
+  ceph:
+    conf:
+      mon:
+        # A PG that is being migrated holds I/O until the monitors have a
+        # quorum again, 15 s by default.  "rbd unmap" waits 10 s for udev,
+        # which reads every device it sees, and then fails with EBUSY.
+        mon lease: 2
+        mon election timeout: 2
+    log-ignorelist:
+      - \(MON_DOWN\)
+      - mons down
+      - out of quorum
+tasks:
+- mon_thrash:
+    revive_delay: 20
+    thrash_delay: 1
