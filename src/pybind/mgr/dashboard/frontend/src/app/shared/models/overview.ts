@@ -73,7 +73,7 @@ export interface HealthCardCheckVM {
 }
 
 export interface HealthCardSubStateVM {
-  value: string;
+  value: string[];
   severity: string;
 }
 
@@ -551,14 +551,20 @@ export function buildHealthCardVM(d: HealthSnapshotMap): HealthCardVM {
     clusterHealth,
     resiliencyHealth,
 
-    mon: { value: $localize`Quorum: ${monQuorum}/${monTotal}`, severity: SeverityIconMap[monSev] },
+    mon: {
+      value: [$localize`Quorum: ${monQuorum}/${monTotal}`],
+      severity: SeverityIconMap[monSev]
+    },
     mgr: {
-      value: $localize`${mgrActive} active, ${mgrStandby} standby`,
+      value: [$localize`${mgrActive} active, ${mgrStandby} standby`],
       severity: SeverityIconMap[mgrSev]
     },
-    osd: { value: $localize`${osdIn}/${osdUp} in/up`, severity: SeverityIconMap[osdSev] },
+    osd: {
+      value: [$localize`${osdUp} / ${osdTotal} up`, $localize`${osdIn} / ${osdTotal} in`],
+      severity: SeverityIconMap[osdSev]
+    },
     hosts: {
-      value: $localize`${hostsAvailable} / ${hostsTotal} available`,
+      value: [$localize`${hostsAvailable} / ${hostsTotal} available`],
       severity: SeverityIconMap[hostsSev]
     }
   };

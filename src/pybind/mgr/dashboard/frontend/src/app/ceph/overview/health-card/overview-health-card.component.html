@@ -279,17 +279,20 @@
                   <cd-icon [type]="vm?.[item.key]?.severity"></cd-icon>
                   <span
                     class="cds--type-body-compact-01"
-                    [data-test-id]="item.label"
+                    [attr.data-test-id]="item.label"
                   >
                     {{ item.label }}
                   </span>
                 </span>
-                <p
-                  class="cds--type-label-01 cds-mt-3 cds-mb-0 overview-health-card-secondary-text"
-                  [data-test-id]="item.label + '-value'"
-                >
-                  {{ vm?.[item.key]?.value }}
-                </p>
+                @for (line of vm?.[item.key]?.value; track $index) {
+                  <p
+                    class="cds--type-label-01 cds-mb-0 overview-health-card-secondary-text"
+                    [class.cds-mt-3]="$first"
+                    [attr.data-test-id]="item.label + '-value-' + $index"
+                  >
+                    {{ line }}
+                  </p>
+                }
               </div>
             }
           </div>

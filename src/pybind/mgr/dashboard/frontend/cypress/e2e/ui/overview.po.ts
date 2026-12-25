@@ -22,6 +22,10 @@ export class OverviewPagehelper extends PageHelper {
     cy.get(`[data-test-id="systems-tab"]`).click();
   }
 
+  osdValue(index: number) {
+    return cy.get(`[data-test-id="OSD-value-${index}"]`);
+  }
+
   cardRow(rowName: string) {
     return cy.get(`[data-testid=${rowName}]`);
   }
