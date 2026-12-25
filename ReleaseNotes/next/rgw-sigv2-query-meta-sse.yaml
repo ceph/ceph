@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A request signed with AWS signature version 2 is now refused with
+          AccessDenied when it carries a query parameter that its operation applies
+          but the signature does not cover, or that the signature covers but its
+          operation drops: an `x-amz-server-side-encryption*` query parameter on
+          PutObject, UploadPart, UploadPartCopy or CompleteMultipartUpload; an
+          `x-amz-meta-*` query parameter on those operations or a POST object
+          request when the request is signed in the `Authorization` header; and an
+          `x-amz-meta-*` query parameter on a presigned request for any other
+          operation, such as CreateMultipartUpload or CopyObject.
