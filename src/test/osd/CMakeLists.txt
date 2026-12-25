@@ -118,6 +118,14 @@ add_executable(unittest_scrubber_be
 add_ceph_unittest(unittest_scrubber_be)
 target_link_libraries(unittest_scrubber_be osd os global ${CMAKE_DL_LIBS} mon ${BLKID_LIBRARIES})
 
+# unittest_osd_share_map
+add_executable(unittest_osd_share_map
+  TestOSDShareMap.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_osd_share_map)
+target_link_libraries(unittest_osd_share_map osd os global ${CMAKE_DL_LIBS} mon ${BLKID_LIBRARIES})
+
 # unittest_pglog
 add_executable(unittest_pglog
   TestPGLog.cc
