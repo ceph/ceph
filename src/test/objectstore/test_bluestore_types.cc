@@ -6,6 +6,7 @@
 #include "include/stringify.h"
 #include "common/ceph_time.h"
 #include "os/bluestore/BlueStore.h"
+#include "onode_cache_fixture.h"
 #include "os/bluestore/BlueStore_objects.h"
 #include "os/bluestore/BlueStore_components.h"
 #include "os/bluestore/BlueStore_inlines.h"
@@ -5107,6 +5108,709 @@ TEST_F(UT_bluestore_cache_shards, request_at_last_takes_nothing_from_age_bins) {
   EXPECT_EQ(184 * MiB, v3.data->committed);
   EXPECT_NEAR(t.kv_onode->bytes[PriorityCache::Priority::PRI10] - 59 * MiB,
               v3.kv_onode->bytes[PriorityCache::Priority::PRI10], 4096);
+}
+
+// ---------------------------------------------------------------------------
+// onode cache: what any onode cache type must do, checked on every type
+// ---------------------------------------------------------------------------
+
+class OnodeCacheTypes : public ::testing::TestWithParam<const char*> {};
+
+INSTANTIATE_TEST_SUITE_P(OnodeCache, OnodeCacheTypes,
+                         ::testing::Values("lru", "2q"));
+
+TEST_P(OnodeCacheTypes, added_onode_is_found) {
+  OnodeCacheFixture f(GetParam());
+  f.create(1);
+  EXPECT_TRUE(f.cached(1));
+  EXPECT_FALSE(f.cached(2));
+  EXPECT_EQ(1u, f.stats().onodes);
+  EXPECT_EQ(0u, f.stats().pinned);
+}
+
+TEST_P(OnodeCacheTypes, trim_keeps_the_limit_and_evicts_the_least_recently_used) {
+  OnodeCacheFixture f(GetParam());
+  for (unsigned i = 0; i < 10; i++) {
+    f.create(i);
+  }
+  f.trim_to(4);
+  EXPECT_EQ(4u, f.stats().onodes);
+  for (unsigned i = 0; i < 6; i++) {
+    EXPECT_FALSE(f.cached(i)) << i;
+  }
+  for (unsigned i = 6; i < 10; i++) {
+    EXPECT_TRUE(f.cached(i)) << i;
+  }
+}
+
+TEST_P(OnodeCacheTypes, a_use_saves_an_onode_from_the_next_trim) {
+  OnodeCacheFixture f(GetParam());
+  for (unsigned i = 0; i < 4; i++) {
+    f.create(i);
+  }
+  ASSERT_TRUE(f.access(0));   // the oldest becomes the most recently used
+  f.trim_to(2);
+  EXPECT_TRUE(f.cached(0));
+  EXPECT_FALSE(f.cached(1));
+  EXPECT_FALSE(f.cached(2));
+  EXPECT_TRUE(f.cached(3));
+}
+
+TEST_P(OnodeCacheTypes, add_over_the_limit_evicts_the_least_recently_used) {
+  OnodeCacheFixture f(GetParam());
+  f.oc->set_max(4);
+  for (unsigned i = 0; i < 10; i++) {
+    f.create(i);
+  }
+  f.oc->trim();
+  EXPECT_EQ(4u, f.stats().onodes);
+  EXPECT_FALSE(f.cached(0));
+  EXPECT_TRUE(f.cached(9));
+}
+
+TEST_P(OnodeCacheTypes, held_onode_survives_trim_and_counts_as_pinned) {
+  OnodeCacheFixture f(GetParam());
+  for (unsigned i = 0; i < 4; i++) {
+    f.create(i);
+  }
+  {
+    BlueStore::OnodeRef held = f.get(0);
+    ASSERT_TRUE(held);
+    // pinning is lazy: the trim that meets a held onode takes it off the
+    // list and keeps it
+    f.trim_to(0);
+    EXPECT_EQ(1u, f.stats().onodes);
+    EXPECT_EQ(1u, f.stats().pinned);
+  }
+  // released: unpinned, and back under the limit at the next trim
+  EXPECT_EQ(1u, f.stats().onodes);
+  EXPECT_EQ(0u, f.stats().pinned);
+  f.oc->trim();
+  EXPECT_EQ(0u, f.stats().onodes);
+}
+
+TEST_P(OnodeCacheTypes, pinned_onode_that_no_longer_exists_leaves_on_release) {
+  OnodeCacheFixture f(GetParam());
+  f.create(1);
+  f.create(2);
+  {
+    BlueStore::OnodeRef o = f.get(1);
+    ASSERT_TRUE(o);
+    f.trim_to(1);        // meets the held onode: pinned now
+    ASSERT_EQ(1u, f.stats().pinned);
+    o->exists = false;   // as a remove does
+  }
+  EXPECT_EQ(1u, f.stats().onodes);
+  EXPECT_EQ(0u, f.stats().pinned);
+  EXPECT_FALSE(f.cached(1));
+  EXPECT_TRUE(f.cached(2));
+}
+
+TEST_P(OnodeCacheTypes, pinned_onode_moves_to_another_shard) {
+  OnodeCacheFixture f(GetParam());
+  std::unique_ptr<BlueStore::OnodeCacheShard> to{
+      BlueStore::OnodeCacheShard::create(g_ceph_context, GetParam(), NULL)};
+  to->set_bin_count(64);
+  to->set_max(1ull << 40);
+  f.create(1);
+  f.create(2);
+  {
+    BlueStore::OnodeRef held = f.get(1);
+    ASSERT_TRUE(held);
+    {
+      std::scoped_lock l(f.oc->lock, to->lock);
+      f.oc->_move_pinned(to.get(), held.get());
+      f.coll->onode_space.cache = to.get();   // as split_cache() does
+    }
+    EXPECT_EQ(1u, f.stats().onodes);
+    uint64_t onodes = 0, pinned = 0;
+    to->add_stats(&onodes, &pinned);
+    EXPECT_EQ(1u, onodes);
+    EXPECT_EQ(1u, pinned);
+  }
+  // released into the shard that holds it now
+  uint64_t onodes = 0, pinned = 0;
+  to->add_stats(&onodes, &pinned);
+  EXPECT_EQ(1u, onodes);
+  EXPECT_EQ(0u, pinned);
+  // the fixture clears the collection through its own shard
+  {
+    std::scoped_lock l(f.oc->lock, to->lock);
+    BlueStore::OnodeRef held = f.coll->onode_space.lookup(f.oid(1));
+    to->_move_pinned(f.oc.get(), held.get());
+    f.coll->onode_space.cache = f.oc.get();
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// the 2q onode cache type: probation and promotion
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct TwoQFixture : OnodeCacheFixture {
+  double ratio;
+  uint64_t floor = 1024;
+  explicit TwoQFixture(double probation_ratio)
+    : OnodeCacheFixture("2q"), ratio(probation_ratio) {
+    oc->set_probation(ratio, floor);
+  }
+  void set_ratio(double r) {
+    ratio = r;
+    oc->set_probation(ratio, floor);
+  }
+  void set_floor(uint64_t f) {
+    floor = f;
+    oc->set_probation(ratio, floor);
+  }
+  /// one use of a cached onode: look it up and drop the reference
+  void use(unsigned i) {
+    ASSERT_TRUE(get(i));
+  }
+  /// trim until done: one call evicts only a few onodes
+  void trim_all() {
+    for (uint64_t before = ~0ull; before != oc->_get_num(); ) {
+      before = oc->_get_num();
+      oc->trim();
+    }
+  }
+  struct counts { uint64_t onodes, pinned, probation, ghosts; };
+  counts stats() {
+    counts c{0, 0, 0, 0};
+    oc->add_stats(&c.onodes, &c.pinned);
+    oc->add_probation_stats(&c.probation, &c.ghosts);
+    return c;
+  }
+};
+
+} // anonymous namespace
+
+TEST(OnodeCache2Q, promoted_after_uses_in_two_later_bins) {
+  TwoQFixture f(0.1);
+  f.create(1);
+  auto c = f.stats();
+  EXPECT_EQ(1u, c.onodes);
+  EXPECT_EQ(0u, c.pinned);
+  EXPECT_EQ(1u, c.probation) << "a new onode goes on probation";
+
+  f.use(1);
+  EXPECT_EQ(1u, f.stats().probation) << "a use in the same bin does not count";
+
+  f.oc->shift_bins();
+  f.use(1);
+  EXPECT_EQ(1u, f.stats().probation) << "one later use is not enough";
+  f.use(1);
+  EXPECT_EQ(1u, f.stats().probation) << "nor a second use in that same bin";
+
+  f.oc->shift_bins();
+  f.use(1);
+  c = f.stats();
+  EXPECT_EQ(1u, c.onodes);
+  EXPECT_EQ(0u, c.probation) << "a use in a second later bin promotes";
+}
+
+// A shard starts with probation off, like the block cache's: only BlueStore,
+// which rotates the age bins the rule needs, turns it on.
+TEST(OnodeCache2Q, shard_starts_with_probation_off) {
+  BlueStore store(g_ceph_context, "", 4096);
+  std::unique_ptr<BlueStore::OnodeCacheShard> oc{
+      BlueStore::OnodeCacheShard::create(g_ceph_context, "2q", NULL)};
+  std::unique_ptr<BlueStore::BufferCacheShard> bc{
+      BlueStore::BufferCacheShard::create(&store, "lru", NULL)};
+  oc->set_max(1ull << 40);
+  auto coll = ceph::make_ref<BlueStore::Collection>(&store, oc.get(), bc.get(),
+                                                    coll_t());
+  ghobject_t oid = TwoQFixture::oid(1);
+  {
+    BlueStore::OnodeRef o = new BlueStore::Onode(coll.get(), oid, "");
+    o->exists = true;
+    coll->onode_space.add_onode(oid, o);
+  }
+  uint64_t onodes = 0, pinned = 0, probation = 0, ghosts = 0;
+  oc->add_stats(&onodes, &pinned);
+  oc->add_probation_stats(&probation, &ghosts);
+  EXPECT_EQ(1u, onodes);
+  EXPECT_EQ(0u, probation);
+  coll->onode_space.clear();
+}
+
+TEST(OnodeCache2Q, probation_ratio_zero_admits_at_once) {
+  TwoQFixture f(0);
+  f.create(1);
+  auto c = f.stats();
+  EXPECT_EQ(1u, c.onodes);
+  EXPECT_EQ(0u, c.probation);
+}
+
+// A hot set that is touched every bin while a scan brings in new onodes:
+// probation must be bounded by the scan's arrivals of the last four bins,
+// not by the hot set's touches as well, or the shard lets probation grow by
+// a hot set's worth of scan residue and, once over budget, evicts the hot
+// set to keep it.
+TEST(OnodeCache2Q, scan_beside_hot_set_evicts_the_scan_not_the_hot_set) {
+  const unsigned HOT = 1000;        // per shard, promoted and touched every bin
+  const unsigned PER_BIN = 400;     // scan arrivals per bin
+  const unsigned BINS = 6;          // more than the four probation keeps
+  TwoQFixture f(1e-6);        // ratio term below the floor: the bound
+                                    // is the floor or the recent arrivals
+
+  // promote the hot set: first use, then uses in two later bins
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  auto c = f.stats();
+  ASSERT_EQ(HOT, c.onodes);
+  ASSERT_EQ(0u, c.probation);
+
+  // the scan, with the hot set touched in every bin
+  unsigned next = HOT;
+  for (unsigned b = 0; b < BINS; b++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < PER_BIN; i++) f.create(next++);
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  c = f.stats();
+  ASSERT_EQ(HOT + BINS * PER_BIN, c.onodes);
+  ASSERT_EQ(BINS * PER_BIN, c.probation) << "nothing trimmed under a huge max";
+
+  // a budget far above the shard, with a ratio term of 1: probation is held
+  // to the arrivals of the last four bins. The age bins of those four count
+  // the hot set too, so a bound taken from them would keep every arrival.
+  f.oc->set_max(1 << 20);
+  f.trim_all();
+  c = f.stats();
+  EXPECT_EQ(4 * PER_BIN, c.probation);
+  EXPECT_EQ(HOT, c.onodes - c.probation) << "the hot set is intact";
+
+  // the tuner's budget covers the hot set and the last four bins of arrivals
+  const uint64_t budget = HOT + 4 * PER_BIN;
+  f.oc->set_max(budget);
+  f.oc->trim();
+
+  c = f.stats();
+  EXPECT_EQ(budget, c.onodes);
+  EXPECT_EQ(4 * PER_BIN, c.probation)
+      << "probation keeps the last four bins of arrivals and no more";
+  EXPECT_EQ(HOT, c.onodes - c.probation) << "the hot set is intact";
+  EXPECT_TRUE(f.cached(0));
+  EXPECT_TRUE(f.cached(HOT - 1));
+  EXPECT_FALSE(f.cached(HOT)) << "the oldest scan onode is gone";
+  EXPECT_TRUE(f.cached(next - 1)) << "the newest scan onode is kept";
+}
+
+// The same with a budget short of the hot set plus four bins of arrivals:
+// the promoted set always fits, probation gets what the budget leaves.
+TEST(OnodeCache2Q, short_budget_squeezes_probation_not_the_hot_set) {
+  const unsigned HOT = 1000, PER_BIN = 400, BINS = 6;
+  TwoQFixture f(1e-6);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  unsigned next = HOT;
+  for (unsigned b = 0; b < BINS; b++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < PER_BIN; i++) f.create(next++);
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  const uint64_t budget = HOT + 2 * PER_BIN;  // two bins short of the guarantee
+  f.oc->set_max(budget);
+  f.oc->trim();
+  auto c = f.stats();
+  EXPECT_EQ(budget, c.onodes);
+  EXPECT_EQ(2 * PER_BIN, c.probation) << "probation takes the whole shortfall";
+  EXPECT_EQ(HOT, c.onodes - c.probation) << "the hot set is intact";
+  EXPECT_TRUE(f.cached(0));
+  EXPECT_TRUE(f.cached(next - 1));
+}
+
+// The OSD trims a few onodes on every arrival, while the arriving onode is
+// still pinned. With the budget exactly the hot set, arrivals must come and
+// go through probation without taking anything from the promoted LRU.
+TEST(OnodeCache2Q, arrivals_at_budget_do_not_drain_the_hot_set) {
+  const unsigned HOT = 1000;
+  TwoQFixture f(0.1);  // newcomers' reserve: half the share, 50 here
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  unsigned next = HOT;
+  for (unsigned b = 0; b < 4; b++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < 200; i++) f.create(next++);
+  }
+  f.oc->trim();
+  auto c = f.stats();
+  // over budget, newcomers keep half of probation's share and no more; the
+  // rest of the promoted LRU is intact
+  EXPECT_EQ(HOT / 20, c.probation);
+  EXPECT_EQ(HOT - HOT / 20, c.onodes - c.probation) << "the LRU lost more";
+  EXPECT_TRUE(f.cached(HOT - 1));
+}
+
+// A working set that shifts after the hot set filled the budget: the new
+// objects must be able to prove themselves and replace the old ones, as a
+// plain LRU would, rather than being evicted before their second use.
+TEST(OnodeCache2Q, shifted_working_set_gets_promoted_at_budget) {
+  const unsigned HOT = 1000, NEW = 40;  // NEW within half the share (50)
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + NEW; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = HOT; i < HOT + NEW; i++) f.use(i);
+  }
+  f.oc->trim();  // the last arrival was pinned through its own add's trim
+  auto c = f.stats();
+  EXPECT_EQ(0u, c.probation) << "the new set is promoted";
+  EXPECT_EQ(HOT, c.onodes) << "at budget";
+  EXPECT_TRUE(f.cached(HOT));
+  EXPECT_TRUE(f.cached(HOT + NEW - 1));
+  EXPECT_FALSE(f.cached(0)) << "the least recently used old onodes made room";
+}
+
+// Arrivals older than the four-bin window are kept up to the floor, here
+// with a ratio term of 1 and a budget the shard does not reach.
+TEST(OnodeCache2Q, probation_floor_is_an_option) {
+  TwoQFixture f(1e-6);
+  f.set_floor(200);
+  const unsigned HOT = 100;
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  for (unsigned i = HOT; i < HOT + 1500; i++) f.create(i);
+  for (int b = 0; b < 4; b++) f.oc->shift_bins();
+  f.oc->set_max(1 << 20);
+  f.trim_all();
+  auto c = f.stats();
+  EXPECT_EQ(200u, c.probation);
+  EXPECT_EQ(HOT, c.onodes - c.probation);
+}
+
+TEST(OnodeCache2Q, probation_floor_keeps_the_newest_arrivals) {
+  TwoQFixture f(1e-6);  // the default floor, 1024
+  const unsigned HOT = 100;
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  ASSERT_EQ(0u, f.stats().probation);
+  for (unsigned i = HOT; i < HOT + 1500; i++) f.create(i);
+  // let the arrivals fall out of the four-bin window, so only the floor holds
+  for (int b = 0; b < 4; b++) f.oc->shift_bins();
+  f.oc->set_max(1 << 20);
+  f.trim_all();
+  auto c = f.stats();
+  EXPECT_EQ(1024u, c.probation);
+  EXPECT_EQ(HOT, c.onodes - c.probation) << "the hot set is intact";
+  EXPECT_TRUE(f.cached(0));
+  EXPECT_FALSE(f.cached(HOT)) << "the oldest arrival is gone";
+  EXPECT_TRUE(f.cached(HOT + 1499)) << "the newest is kept";
+}
+
+// A lru that fills the budget leaves probation half its share, whatever
+// the floor: a backfill scan larger than that misses on its pushes, and
+// its two uses do not promote.
+TEST(OnodeCache2Q, scan_and_push_at_budget_are_not_promoted) {
+  const unsigned HOT = 5000, SCAN = 512;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + SCAN; i++) f.create(i);
+  f.trim_all();
+  auto c = f.stats();
+  ASSERT_EQ(HOT / 20, c.probation) << "half of probation's share";
+  const uint64_t promoted = c.onodes - c.probation;
+  f.oc->shift_bins();
+  unsigned hits = 0;
+  for (unsigned i = HOT; i < HOT + SCAN; i++) hits += f.access(i);
+  f.trim_all();
+  c = f.stats();
+  EXPECT_EQ(0u, hits) << "evicted before the push";
+  EXPECT_EQ(promoted, c.onodes - c.probation) << "the pushes promoted nothing";
+  EXPECT_EQ(HOT / 20, c.probation);
+}
+
+// A trim pops a pinned onode off its list but cannot evict it. When its use
+// ends it re-enters probation as a new arrival: the use that was in progress
+// is not a later use, whatever bins rotated meanwhile.
+TEST(OnodeCache2Q, pinned_onode_popped_by_trim_starts_over) {
+  TwoQFixture f(0.1);
+  f.create(1);
+  ASSERT_EQ(1u, f.stats().probation);
+  {
+    BlueStore::OnodeRef held = f.coll->onode_space.lookup(f.oid(1));  // pinned
+    ASSERT_TRUE(held);
+    f.oc->flush();  // pops it; it stays cached, pinned
+    auto c = f.stats();
+    EXPECT_EQ(1u, c.onodes);
+    EXPECT_EQ(1u, c.pinned);
+    f.oc->shift_bins();
+  }  // the use ends: back on probation, as an arrival
+  EXPECT_EQ(1u, f.stats().probation);
+  f.oc->shift_bins();
+  f.use(1);  // first later use
+  EXPECT_EQ(1u, f.stats().probation) << "one later use must not promote";
+  f.oc->shift_bins();
+  f.use(1);  // second later use
+  EXPECT_EQ(0u, f.stats().probation) << "promoted after two later uses";
+}
+
+// A later use earned before the pop is kept: the onode returns to probation
+// where it was, and one more later use promotes it.
+TEST(OnodeCache2Q, pinned_onode_popped_by_trim_keeps_its_later_use) {
+  TwoQFixture f(0.1);
+  f.create(1);
+  f.oc->shift_bins();
+  f.use(1);  // a later use, earned
+  ASSERT_EQ(1u, f.stats().probation);
+  {
+    BlueStore::OnodeRef held = f.coll->onode_space.lookup(f.oid(1));
+    ASSERT_TRUE(held);
+    f.oc->flush();  // popped while pinned
+    f.oc->shift_bins();
+  }  // back on probation
+  EXPECT_EQ(1u, f.stats().probation);
+  f.oc->shift_bins();
+  f.use(1);  // the second later use
+  EXPECT_EQ(0u, f.stats().probation) << "promoted: the earlier later use counts";
+}
+
+// Turning probation off at run time keeps the onodes on it: under budget
+// nothing is trimmed, and each is promoted on its next use.
+TEST(OnodeCache2Q, ratio_set_to_zero_keeps_probation_onodes) {
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < 1500; i++) f.create(i);
+  ASSERT_EQ(1500u, f.stats().probation);
+  f.set_ratio(0);
+  f.oc->trim();
+  auto c = f.stats();
+  EXPECT_EQ(1500u, c.onodes) << "nothing evicted under budget";
+  f.use(7);  // admitted at once now
+  c = f.stats();
+  EXPECT_EQ(1500u, c.onodes);
+  EXPECT_EQ(1499u, c.probation);
+}
+
+TEST(OnodeCache2Q, working_set_larger_than_probation_gets_promoted) {
+  const unsigned HOT = 1000, NEW = 200, PER_BIN = 100;
+  TwoQFixture f(0.1);  // probation keeps 50 beside a full lru
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  unsigned next = 0, hits = 0;
+  for (unsigned b = 0; b < 8; b++) {
+    f.oc->shift_bins();
+    if (b == 6) hits = 0;  // three passes over the new set are done
+    for (unsigned i = 0; i < PER_BIN; i++) hits += f.access(HOT + next++ % NEW);
+  }
+  f.trim_all();
+  auto c = f.stats();
+  EXPECT_EQ(2 * PER_BIN, hits) << "every use of the fourth pass is a hit";
+  EXPECT_EQ(0u, c.probation) << "the new set is promoted";
+  EXPECT_EQ(HOT, c.onodes) << "at budget";
+  EXPECT_FALSE(f.cached(0)) << "the least recently used old onodes made room";
+  EXPECT_TRUE(f.cached(HOT - 1));
+}
+
+TEST(OnodeCache2Q, re_misses_within_one_bin_do_not_promote) {
+  const unsigned HOT = 1000, NEW = 200;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (int pass = 0; pass < 5; pass++) {
+    for (unsigned i = HOT; i < HOT + NEW; i++) f.access(i);
+  }
+  f.trim_all();
+  auto c = f.stats();
+  EXPECT_EQ(HOT / 20, c.probation);
+  EXPECT_EQ(HOT - HOT / 20, c.onodes - c.probation);
+  EXPECT_TRUE(f.cached(HOT / 20)) << "nothing promoted: the old set is intact";
+}
+
+TEST(OnodeCache2Q, re_miss_in_the_bin_of_the_eviction_is_a_later_use) {
+  const unsigned HOT = 1000, N = 50;  // N: what probation keeps here
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) f.create(i);
+  f.oc->shift_bins();
+  for (unsigned i = HOT + N; i < HOT + 2 * N; i++) f.create(i);  // evicts the first N
+  unsigned hits = 0;
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  ASSERT_EQ(0u, hits);
+  auto c = f.stats();
+  const uint64_t promoted = c.onodes - c.probation;
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  EXPECT_EQ(N, hits);
+  c = f.stats();
+  EXPECT_EQ(promoted + N, c.onodes - c.probation)
+      << "promoted at the second later use";
+}
+
+TEST(OnodeCache2Q, re_miss_after_the_age_bins_is_a_first_use) {
+  const unsigned HOT = 1000, N = 50;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) f.create(i);
+  f.oc->shift_bins();
+  // evict the first N: one more arrival than that, since an arrival is
+  // trimmed for at the next one
+  for (unsigned i = HOT + N; i <= HOT + 2 * N; i++) f.create(i);
+  for (int b = 0; b < 64; b++) f.oc->shift_bins();
+  unsigned hits = 0;
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  ASSERT_EQ(0u, hits);
+  auto c = f.stats();
+  const uint64_t promoted = c.onodes - c.probation;
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  EXPECT_EQ(N, hits);
+  c = f.stats();
+  EXPECT_EQ(promoted, c.onodes - c.probation) << "one later use: not promoted";
+}
+
+TEST(OnodeCache2Q, re_missed_lru_onode_skips_probation) {
+  const unsigned HOT = 1000, BUDGET = 500;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(BUDGET);
+  f.oc->trim();
+  ASSERT_EQ(BUDGET, f.stats().onodes);
+  ASSERT_FALSE(f.cached(0)) << "the least recently used half is gone";
+
+  f.create(0);  // a miss on an onode the LRU evicted
+  auto c = f.stats();
+  EXPECT_EQ(0u, c.probation) << "back to the LRU, not on probation";
+  EXPECT_EQ(BUDGET + 1, c.onodes);
+  f.oc->trim();
+  EXPECT_TRUE(f.cached(0)) << "the LRU's tail made room, not the newcomer";
+  EXPECT_FALSE(f.cached(BUDGET)) << "the LRU's tail made room";
+
+  f.create(HOT + 1);  // a miss on an onode never seen
+  c = f.stats();
+  EXPECT_EQ(1u, c.probation) << "on probation as before";
+}
+
+TEST(OnodeCache2Q, ghost_list_is_bounded_by_the_budget) {
+  const unsigned HOT = 1000, BUDGET = 100;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(BUDGET);
+  f.oc->trim();  // evicts onodes 0..899, oldest first; remembers 800..899
+  ASSERT_EQ(BUDGET, f.stats().onodes);
+  EXPECT_EQ(BUDGET, f.stats().ghosts);
+
+  f.create(HOT - 2 * BUDGET - 1);  // the newest of the forgotten evictions
+  EXPECT_EQ(1u, f.stats().probation) << "forgotten: on probation";
+  // the next arrival is over budget by that one: its own add evicts the
+  // LRU's tail (onode 900) first, and that eviction forgets ghost 800
+  f.create(HOT - 2 * BUDGET + 1);  // the oldest remembered one then
+  auto c = f.stats();
+  EXPECT_EQ(1u, c.probation) << "remembered: back to the LRU";
+  EXPECT_EQ(BUDGET + 1, c.onodes);
+  EXPECT_TRUE(f.cached(HOT - 2 * BUDGET - 1)) << "the one on probation";
+  EXPECT_TRUE(f.cached(HOT - 2 * BUDGET + 1));
+  EXPECT_FALSE(f.cached(HOT - BUDGET)) << "the LRU's tail made room";
+}
+
+TEST(OnodeCache2Q, flush_remembers_no_evictions) {
+  const unsigned HOT = 100;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT / 2);
+  f.oc->trim();
+  ASSERT_EQ(HOT / 2, f.stats().ghosts) << "the budget's evictions";
+  f.oc->flush();
+  auto c = f.stats();
+  ASSERT_EQ(0u, c.onodes);
+  EXPECT_EQ(0u, c.ghosts);
+  f.oc->set_max(HOT);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  c = f.stats();
+  EXPECT_EQ(HOT, c.onodes);
+  EXPECT_EQ(HOT, c.probation) << "on probation, not straight back to the LRU";
+}
+
+TEST(OnodeCache2Q, admission_off_remembers_no_evictions) {
+  TwoQFixture f(0);
+  for (unsigned i = 0; i < 10; i++) f.create(i);  // admitted at once
+  f.oc->set_max(5);
+  f.oc->trim();  // evicts 0..4 from the LRU
+  EXPECT_EQ(0u, f.stats().ghosts);
+  f.set_ratio(0.1);
+  f.create(0);
+  EXPECT_EQ(1u, f.stats().probation) << "evicted with admission off: unknown";
+}
+
+TEST(OnodeCache2Q, admission_turned_off_forgets_the_evictions) {
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < 10; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < 10; i++) f.use(i);
+  }
+  f.oc->set_max(5);
+  f.oc->trim();  // evicts 0..4: remembered
+  EXPECT_EQ(5u, f.stats().ghosts);
+  f.set_ratio(0);
+  f.oc->trim();  // forgets them
+  EXPECT_EQ(0u, f.stats().ghosts);
+  f.set_ratio(0.1);
+  f.create(0);
+  EXPECT_EQ(1u, f.stats().probation) << "forgotten: on probation";
 }
 
 int main(int argc, char **argv) {

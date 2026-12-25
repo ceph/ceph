@@ -1085,6 +1085,9 @@ struct C_ReplicatedBackend_OnPullComplete : GenContext<ThreadPool::TPHandle&> {
 
   void finish(ThreadPool::TPHandle &handle) override {
     ReplicatedBackend::RPGHandle *h = bc->_open_recovery_op();
+    // a pull kicked for a waiting op (maybe_kick_recovery) comes back at
+    // its priority: the object is read next
+    h->cache_dont_need = priority != CEPH_MSG_PRIO_HIGH;
     for (auto &&i: to_continue) {
       auto j = bc->pulling.find(i.hoid);
       ceph_assert(j != bc->pulling.end());
@@ -1751,7 +1754,10 @@ void ReplicatedBackend::prepare_pull(
   pull_info.head_ctx = headctx;
   pull_info.recovery_info = op.recovery_info;
   pull_info.recovery_progress = op.recovery_progress;
-  pull_info.cache_dont_need = h->cache_dont_need;
+  // only reads are kept out of the cache: a pull source already reads with
+  // DONTNEED (handle_pull), and this OSD, which serves the reads that follow,
+  // keeps the recovered copy it writes, as before
+  pull_info.cache_dont_need = false;
   pull_info.lock_manager = std::move(lock_manager);
 }
 

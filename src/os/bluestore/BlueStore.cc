@@ -1643,6 +1643,10 @@ void *BlueStore::MempoolThread::entry()
       pcm->insert("kv_onode", binned_kv_onode_cache, true);
     }
   }
+  // the age bins rotate from here on, if the tuner runs: the 2q onode
+  // cache may start its probation
+  store->cache_bins_rotate = (pcm != nullptr);
+  store->_apply_onode_cache_probation();
 
   utime_t next_balance = ceph_clock_now();
   utime_t next_resize = ceph_clock_now();
@@ -1656,6 +1660,7 @@ void *BlueStore::MempoolThread::entry()
     uint32_t cur_config_change = store->config_changed.load();
     if (cur_config_change != prev_config_change) {
       _update_cache_settings();
+      store->_apply_onode_cache_probation();
       prev_config_change = cur_config_change;
     }
 
@@ -1760,6 +1765,9 @@ void *BlueStore::MempoolThread::entry()
   store->_record_allocation_stats();
   stop = false;
   pcm = nullptr;
+  // no rotation any more: probation off, so nothing waits for a bin
+  store->cache_bins_rotate = false;
+  store->_apply_onode_cache_probation();
   return NULL;
 }
 
@@ -1991,6 +1999,8 @@ std::vector<std::string> BlueStore::get_tracked_keys() const noexcept
     "bluestore_cache_meta_age_bins"s,
     "bluestore_cache_data_age_bins"s,
     "bluestore_cache_data_shard_weighted"s,
+    "bluestore_onode_cache_probation_ratio"s,
+    "bluestore_onode_cache_probation_floor"s,
     "bluestore_warn_on_legacy_statfs"s,
     "bluestore_warn_on_no_per_pool_omap"s,
     "bluestore_warn_on_no_per_pg_omap"s,
@@ -2047,6 +2057,10 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
   }
   if (changed.count("bluestore_onode_segment_size")) {
     segment_size = (cct->_conf.get_val<Option::size_t>("bluestore_onode_segment_size"));
+  }
+  if (changed.count("bluestore_onode_cache_probation_ratio") ||
+      changed.count("bluestore_onode_cache_probation_floor")) {
+    config_changed++;  // the mempool thread applies it
   }
   if (changed.count("bluestore_max_blob_size") ||
       changed.count("bluestore_max_blob_size_ssd") ||
@@ -2681,6 +2695,10 @@ void BlueStore::_init_logger()
 	    "Number of onodes in cache");
   b.add_u64(l_bluestore_pinned_onodes, "onodes_pinned",
             "Number of pinned onodes in cache");
+  b.add_u64(l_bluestore_probation_onodes, "onodes_probation",
+            "Number of cached onodes on probation (used only once so far)");
+  b.add_u64(l_bluestore_ghost_onodes, "onodes_ghost",
+            "Number of evicted onodes the onode cache remembers");
   b.add_u64_counter(l_bluestore_onode_hits, "onode_hits",
 		    "Count of onode cache lookup hits",
 		    "o_ht", PerfCountersBuilder::PRIO_USEFUL);
@@ -5692,6 +5710,24 @@ fail:
   return r;
 }
 
+void BlueStore::_apply_onode_cache_probation()
+{
+  // probation needs the age bins to rotate, which the mempool thread does
+  // only for the tuner: off until then (tools open the store without the
+  // thread), off again once it stops, and off while
+  // bluestore_cache_age_bin_interval is 0. With rotation off every onode
+  // would stay on probation.
+  double r = 0;
+  if (cache_bins_rotate && cache_age_bin_interval > 0) {
+    r = cct->_conf.get_val<double>("bluestore_onode_cache_probation_ratio");
+  }
+  uint64_t floor =
+    cct->_conf.get_val<uint64_t>("bluestore_onode_cache_probation_floor");
+  for (auto s : onode_cache_shards) {
+    s->set_probation(r, floor);
+  }
+}
+
 void BlueStore::set_cache_shards(unsigned num)
 {
   dout(10) << __func__ << " " << num << dendl;
@@ -5702,8 +5738,9 @@ void BlueStore::set_cache_shards(unsigned num)
   buffer_cache_shards.resize(num);
   for (unsigned i = oold; i < num; ++i) {
     onode_cache_shards[i] = 
-        OnodeCacheShard::create(cct, cct->_conf->bluestore_cache_type,
-                                 logger);
+        OnodeCacheShard::create(
+          cct, cct->_conf.get_val<std::string>("bluestore_onode_cache_type"),
+          logger);
   }
   for (unsigned i = bold; i < num; ++i) {
     buffer_cache_shards[i] = 
@@ -9001,12 +9038,15 @@ void BlueStore::refresh_perf_counters()
 {
   uint64_t num_onodes = 0;
   uint64_t num_pinned_onodes = 0;
+  uint64_t num_probation_onodes = 0;
+  uint64_t num_ghost_onodes = 0;
   uint64_t num_extents = 0;
   uint64_t num_blobs = 0;
   uint64_t num_buffers = 0;
   uint64_t num_buffer_bytes = 0;
   for (auto c : onode_cache_shards) {
     c->add_stats(&num_onodes, &num_pinned_onodes);
+    c->add_probation_stats(&num_probation_onodes, &num_ghost_onodes);
   }
   for (auto c : buffer_cache_shards) {
     c->add_stats(&num_extents, &num_blobs,
@@ -9014,6 +9054,8 @@ void BlueStore::refresh_perf_counters()
   }
   logger->set(l_bluestore_onodes, num_onodes);
   logger->set(l_bluestore_pinned_onodes, num_pinned_onodes);
+  logger->set(l_bluestore_probation_onodes, num_probation_onodes);
+  logger->set(l_bluestore_ghost_onodes, num_ghost_onodes);
   logger->set(l_bluestore_extents, num_extents);
   logger->set(l_bluestore_blobs, num_blobs);
   logger->set(l_bluestore_buffers, num_buffers);

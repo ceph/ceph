@@ -1,3 +1,13 @@
+# unittest_binned_2q_cache
+add_executable(unittest_binned_2q_cache
+  test_binned_2q_cache.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_binned_2q_cache)
+target_link_libraries(unittest_binned_2q_cache
+  global kv
+  RocksDB::RocksDB)
+
 add_executable(ceph_perf_objectstore 
   ObjectStoreTransactionBenchmark.cc)
 target_link_libraries(ceph_perf_objectstore os osdc global ${UNITTEST_LIBS})
@@ -148,6 +158,12 @@ if(WITH_BLUESTORE)
     )
   add_ceph_unittest(unittest_bluestore_types)
   target_link_libraries(unittest_bluestore_types os global)
+
+  # ceph_bench_onode_cache
+  add_executable(ceph_bench_onode_cache
+    bench_onode_cache.cc
+    )
+  target_link_libraries(ceph_bench_onode_cache os global)
 
   # unittest_bdev
   add_executable(unittest_bdev

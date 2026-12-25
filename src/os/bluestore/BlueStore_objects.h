@@ -156,7 +156,7 @@ namespace bluestore {
 
     friend struct Collection;         // for split_cache()
     friend struct Onode;              // for put()
-    friend struct LruOnodeCacheShard; // for _remove()
+    friend struct OnodeCacheShard;    // for _remove()
     void _remove(const ghobject_t& oid);
   public:
     OnodeSpace(bluestore::OnodeCacheShard* c) : cache(c) {}
@@ -931,6 +931,12 @@ namespace bluestore {
     bool cached;              ///< Onode is logically in the cache
                               /// (it can be pinned and hence physically out
                               /// of it at the moment though)
+    // state of the 2q onode cache type, protected by the cache shard's lock
+    bool cache_promoted = false; ///< in the cache's main LRU, not on probation
+    bool cache_later_hit = false; ///< on probation, and used once in an age bin
+                                  /// later than the one it came in
+    bool cache_popped = false;    ///< unlinked by a trim while pinned: it returns
+                                  /// to its list when the use ends, no arrival
     uint16_t prev_spanning_cnt = 0; /// spanning blobs count
     ExtentMap extent_map;
     BlueStore::BufferSpace bc;             ///< buffer cache
