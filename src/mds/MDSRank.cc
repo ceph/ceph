@@ -1421,7 +1421,8 @@ bool MDSRank::is_stale_message(const cref_t<Message> &m) const
 	dout(5) << "got " << *m << " from old/bad/imposter mds " << m->get_source()
 		<< ", but it's an mdsmap, looking at it" << dendl;
       } else if (m->get_type() == MSG_MDS_CACHEEXPIRE &&
-		 mdsmap->get_addrs(from) == m->get_source_addrs()) {
+		 (mdsmap->is_down(from) ||
+		  mdsmap->get_addrs(from) == m->get_source_addrs())) {
 	dout(5) << "got " << *m << " from down mds " << m->get_source()
 		<< ", but it's a cache_expire, looking at it" << dendl;
       } else {
