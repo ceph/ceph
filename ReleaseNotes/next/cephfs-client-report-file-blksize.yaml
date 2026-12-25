@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          A new `client_report_file_blksize` configuration option allows
+          ceph-fuse and libcephfs clients to override the preferred I/O size
+          reported in `stat()` / `statx()` (`st_blksize` / `stx_blksize`).
+          By default (`0`), clients continue to report
+          `max(stripe_unit, 4096)`, which is typically 4 MiB. Setting a
+          power-of-two value (for example `4096` or `512`) changes only the
+          reported hint; file layout, stripe unit, and `st_blocks` are
+          unchanged. The kernel client is not covered by this option (use a
+          separate `report_blksize=` mount option when available).

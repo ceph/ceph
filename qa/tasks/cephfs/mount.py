@@ -1512,7 +1512,7 @@ class CephFSMountBase(object):
             except OSError as e:
                 sys.exit(e.errno)
 
-            attrs = ["st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime"]
+            attrs = ["st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_blksize", "st_blocks", "st_atime", "st_mtime", "st_ctime"]
             print(json.dumps(
                 dict([(a, getattr(s, a)) for a in attrs]),
                 indent=2))
