@@ -2842,6 +2842,10 @@ Then run the following:
         original_host = host
         host = normalize_hostname(host)
 
+        # an unknown host is never in offline_hosts, so without this check it
+        # would be reported as online below
+        self.inventory.assert_host(host)
+
         # check if host is offline
         host_offline = host in self.offline_hosts
 
