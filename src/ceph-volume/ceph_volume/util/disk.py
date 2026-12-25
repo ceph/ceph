@@ -977,7 +977,6 @@ def get_devices(_sys_block_path='/sys/block', device=''):
         device_slaves = []
         if block[2] != 'part':
             device_slaves = os.listdir(os.path.join(sysdir, 'slaves'))
-            metadata['partitions'] = get_partitions_facts(sysdir)
 
         metadata['device_nodes'] = []
         if device_slaves:
