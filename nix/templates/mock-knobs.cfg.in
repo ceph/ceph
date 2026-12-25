@@ -1,0 +1,9 @@
+config_opts['environment']['SOURCE_DATE_EPOCH'] = '@SOURCE_DATE_EPOCH@'
+config_opts['environment']['CEPH_EXTRA_CMAKE_ARGS'] = '@CEPH_EXTRA_CMAKE_ARGS@'
+config_opts['macros']['%use_source_date_epoch_as_buildtime'] = '1'
+config_opts['macros']['%clamp_mtime_to_source_date_epoch'] = '1'
+config_opts['macros']['%_buildhost'] = '@MOCK_BUILDHOST@'
+config_opts['hostname'] = '@MOCK_BUILDHOST@'
+# mock defaults rpmbuild_networking=False; lancedb needs crates.io and
+# cephadm_bundling pulls PyPI, so keep both off for packaging builds.
+config_opts['rpmbuild_opts'] = '--without lancedb --without cephadm_bundling'
