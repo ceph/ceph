@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Resharding a bucket while a write was in progress could leave
+          the bucket with no bucket index at all. The objects of the
+          bucket stayed intact. See
+          [issue 68749](https://tracker.ceph.com/issues/68749).
