@@ -60,18 +60,33 @@ case for most clusters), its CRUSH location can be specified as follows::
       types suffice for nearly all clusters, but can be customized by
       modifying the CRUSH map.
 
-The CRUSH location for an OSD can be set by adding the ``crush_location``
-option in ``ceph.conf``, example:
+The CRUSH location for an OSD is normally set from the central configuration
+database or from ``ceph.conf``. Daemons read the central store before they
+determine their CRUSH location, so prefer ``ceph config set`` when possible.
 
-   crush_location = root=default row=a rack=a2 chassis=a2a host=a2a1
+Per-OSD example::
 
-When this option has been added, every time the OSD
-starts it verifies that it is in the correct location in the CRUSH map and
-moves itself if it is not. To disable this automatic CRUSH map management, add
-the following to the ``ceph.conf`` configuration file in the ``[osd]``
-section::
+  ceph config set osd.0 crush_location "root=default row=a rack=a2 chassis=a2a host=a2a1"
 
-   osd_crush_update_on_start = false
+For all OSDs on a host, use a host mask::
+
+  ceph config set osd/host:HOSTNAME crush_location "root=default row=a rack=a2 chassis=a2a host=a2a1"
+
+The same value can be set in ``ceph.conf`` in the ``[osd]`` section::
+
+  [osd]
+  crush_location = root=default row=a rack=a2 chassis=a2a host=a2a1
+
+When ``crush_location`` is set, every time the OSD starts it verifies that it
+is in the correct location in the CRUSH map and moves itself if it is not. To
+disable this automatic CRUSH map management, set
+:confval:`osd_crush_update_on_start` to false in the central store or in
+``ceph.conf``::
+
+  ceph config set osd osd_crush_update_on_start false
+
+  [osd]
+  osd_crush_update_on_start = false
 
 Note that this action is unnecessary in most cases.
 
@@ -88,17 +103,31 @@ Custom location hooks
 A custom location hook can be used to generate a more complete CRUSH location,
 on startup.
 
-This is useful when some location fields are not known at the time
-``ceph.conf`` is written (for example, fields ``rack`` or ``datacenter``
-when deploying a single configuration across multiple datacenters).
+This is useful when some location fields are not known when the daemon is
+first deployed (for example, ``rack`` or ``datacenter`` when reusing one
+configuration across sites). It is also useful when a host's physical
+location can change, such as moving a machine to another rack. The hook runs
+only when the daemon starts, not periodically. With
+:confval:`osd_crush_update_on_start` enabled (the default), the OSD updates
+its CRUSH position at the next restart after the hook reports a new location.
 
 If configured, executed, and parsed successfully, the hook's output replaces
 any previously set CRUSH location.
 
-The hook can be enabled in the central configuration store or in the legacy ``ceph.conf`` by providing a path to an
-executable file (often a script), example::
+The hook can be enabled in the central configuration store or in the legacy
+``ceph.conf`` by providing a path to an executable file (often a script).
+Examples::
 
-   crush_location_hook = /path/to/customized-ceph-crush-location
+  ceph config set osd crush_location_hook /path/to/customized-ceph-crush-location
+
+  [osd]
+  crush_location_hook = /path/to/customized-ceph-crush-location
+
+Under :ref:`cephadm`, the OSD runs inside a container, so the hook script must
+be available inside that container at the configured path. One approach is to
+ship the script with ``custom_configs`` in the OSD service specification (see
+:ref:`cephadm-custom-config-files`), mount it at the path referenced by
+``crush_location_hook``, and ensure the file is executable.
 
 This hook is passed several arguments (see below). The hook outputs a single
 line to ``stdout`` that contains the CRUSH location description. The arguments
