@@ -1,0 +1,19 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Files uploaded through Swift FormPost were stored with the owner
+          `anonymous` and a FULL_CONTROL grant to `anonymous`. Anyone who knew a
+          file's URL could read it and change its metadata, including its expiry
+          (`X-Delete-After`), and the container owner's reads were refused. New
+          uploads belong to the container owner. Files uploaded before the upgrade
+          keep their owner: `radosgw-admin bucket list --bucket=<container>` shows
+          them with the owner `anonymous`, and `radosgw-admin bucket chown
+          --bucket=<container> --uid=<owner>` gives them to the container owner. It
+          makes that user the owner of every object in the container, every version
+          of it included, also of objects other users wrote, and removes the grant to
+          each object's previous owner; other grants stay. It stops with "No such file
+          or directory" at the first delete marker of a versioned container, and the
+          objects it has not reached keep their owner. In a container whose S3 object
+          ownership is `BucketOwnerEnforced` it changes only the container's owner.
