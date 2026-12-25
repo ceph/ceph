@@ -1802,9 +1802,9 @@ class RGWSpec(ServiceSpec):
                  zone_endpoints: Optional[str] = None,  # comma separated endpoints list
                  zonegroup_hostnames: Optional[List[str]] = None,
                  data_pool_attributes: Optional[Dict[str, str]] = None,
-                 rgw_user_counters_cache: Optional[bool] = False,
+                 rgw_user_counters_cache: Optional[bool] = None,
                  rgw_user_counters_cache_size: Optional[int] = None,
-                 rgw_bucket_counters_cache: Optional[bool] = False,
+                 rgw_bucket_counters_cache: Optional[bool] = None,
                  rgw_bucket_counters_cache_size: Optional[int] = None,
                  generate_cert: bool = False,
                  disable_multisite_sync_traffic: Optional[bool] = None,
@@ -1893,6 +1893,17 @@ class RGWSpec(ServiceSpec):
         self.metrics_push_interval = metrics_push_interval
         # Max time (in seconds) the job can run before being killed (default: 300)
         self.metrics_push_timeout = metrics_push_timeout
+
+    def to_json(self) -> "OrderedDict[str, Any]":
+        ret = super().to_json()
+        spec = ret.setdefault('spec', OrderedDict())
+        for field in ('rgw_user_counters_cache', 'rgw_bucket_counters_cache'):
+            value = getattr(self, field)
+            if value is not None:
+                spec[field] = value
+        if not spec:
+            del ret['spec']
+        return ret
 
     def get_port_start(self) -> List[int]:
         ports = self.get_port()
