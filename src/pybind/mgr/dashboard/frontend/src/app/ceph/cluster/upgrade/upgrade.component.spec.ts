@@ -221,4 +221,22 @@ describe('UpgradeComponent', () => {
     );
     expect(warningIcon).toBeNull();
   });
+
+  it('should start the upgrade right away when the cluster is healthy', () => {
+    const upgradeService = TestBed.inject(UpgradeService);
+    const startSpy = spyOn(upgradeService, 'start').and.returnValue(of({}));
+    const modalSpy = spyOn(upgradeService, 'startUpgradeModal');
+    component.upgradeNow('18.1.2', 'HEALTH_OK');
+    expect(startSpy).toHaveBeenCalledWith('18.1.2');
+    expect(modalSpy).not.toHaveBeenCalled();
+  });
+
+  it('should ask for confirmation before upgrading an unhealthy cluster', () => {
+    const upgradeService = TestBed.inject(UpgradeService);
+    const startSpy = spyOn(upgradeService, 'start');
+    const modalSpy = spyOn(upgradeService, 'startUpgradeModal');
+    component.upgradeNow('18.1.2', 'HEALTH_WARN');
+    expect(modalSpy).toHaveBeenCalledWith('HEALTH_WARN', '18.1.2');
+    expect(startSpy).not.toHaveBeenCalled();
+  });
 });

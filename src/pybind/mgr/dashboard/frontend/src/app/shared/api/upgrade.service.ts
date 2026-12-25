@@ -100,9 +100,11 @@ export class UpgradeService extends ApiClient {
     return this._listData$;
   }
 
-  startUpgradeModal() {
+  startUpgradeModal(healthStatus?: string, version?: string) {
     return this.modalService.show(UpgradeStartModalComponent, {
-      versions: this._upgradableVersions
+      versions: this._upgradableVersions,
+      healthStatus: healthStatus,
+      selectedVersion: version
     });
   }
 }
