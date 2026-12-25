@@ -48,7 +48,17 @@ void EntityAuth::dump(ceph::Formatter *f) const {
   for (auto const& [entity, cap] : caps) {
     f->open_object_section("cap");
     f->dump_string("service_name", entity);
-    f->dump_string("access_spec", cap.to_str());
+    // each cap is an encoded string: dump the text without its 4-byte length
+    // prefix, which is binary and not always valid UTF-8 (a 172-byte cap
+    // starts with 0xac).  Fall back to the raw bytes if it does not decode.
+    std::string spec;
+    try {
+      auto p = cap.cbegin();
+      ceph::decode(spec, p);
+    } catch (const ceph::buffer::error&) {
+      spec = cap.to_str();
+    }
+    f->dump_string("access_spec", spec);
     f->close_section();
   }
   f->close_section();
