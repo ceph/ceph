@@ -246,6 +246,11 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
     dout(10) << "Migrating any ephemeral distributed pinned inodes" << dendl;
     ephemeral_pin_config_changed = true;
   }
+  if (changed.count("mds_export_ephemeral_distributed_factor")) {
+    update_ephemeral_dist_frag_bits(mdsmap.get_max_mds(), false);
+    dout(10) << "Migrating any ephemeral distributed pinned inodes" << dendl;
+    ephemeral_pin_config_changed = true;
+  }
   if (changed.count("mds_export_ephemeral_random")) {
     export_ephemeral_random_config = g_conf().get_val<bool>("mds_export_ephemeral_random");
     dout(10) << "Migrating any ephemeral random pinned inodes" << dendl;
@@ -15068,29 +15073,30 @@ void MDCache::dump_dir(Formatter *f, CDir *dir, bool dentry_dump) {
   f->close_section();
 }
 
+void MDCache::update_ephemeral_dist_frag_bits(mds_rank_t max_mds, bool max_mds_changed)
+{
+  unsigned n = 0;
+  if (max_mds > 1) {
+    double want = g_conf().get_val<double>("mds_export_ephemeral_distributed_factor");
+    want *= max_mds;
+    while ((1U << n) < want)
+      ++n;
+  }
+  export_ephemeral_dist_frag_bits = n;
+  if (n == 0) {
+    export_ephemeral_dist_table.clear();
+  } else if (export_ephemeral_dist_table.size() != (1U << n) || max_mds_changed) {
+    export_ephemeral_dist_table = build_ephemeral_dist_table(1U << n, max_mds);
+  }
+}
+
 void MDCache::handle_mdsmap(const MDSMap &mdsmap, const MDSMap &oldmap) {
   const mds_rank_t max_mds = mdsmap.get_max_mds();
 
   // update the ephemeral distributed pin split floor before (re)queueing any
   // export pins below, since queue_export_pin() consults it to decide whether
   // a directory needs to be split further
-  if (max_mds <= 1) {
-    export_ephemeral_dist_frag_bits = 0;
-  } else {
-    double want = g_conf().get_val<double>("mds_export_ephemeral_distributed_factor");
-    want *= max_mds;
-    unsigned n = 0;
-    while ((1U << n) < (unsigned)want)
-      ++n;
-    export_ephemeral_dist_frag_bits = n;
-  }
-  if (export_ephemeral_dist_frag_bits == 0) {
-    export_ephemeral_dist_table.clear();
-  } else if (export_ephemeral_dist_table.size() != (1U << export_ephemeral_dist_frag_bits) ||
-             max_mds != oldmap.get_max_mds()) {
-    export_ephemeral_dist_table =
-      build_ephemeral_dist_table(1U << export_ephemeral_dist_frag_bits, max_mds);
-  }
+  update_ephemeral_dist_frag_bits(max_mds, max_mds != oldmap.get_max_mds());
 
   // process export_pin_delayed_queue whenever a new MDSMap received
   auto &q = export_pin_delayed_queue;
