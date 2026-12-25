@@ -818,6 +818,7 @@ class PgAutoscaler(MgrModule):
 
         for root_id in pool_groups_by_root:
             ret_copy = []
+            groups_snapshot = list(pool_groups_by_root[root_id].values())
             final_ratios, pool_pg_targets, final_pool_pg_targets, pools = self._calculate_final_pool_pg_target(
             root_map, root_id, func_pass, pool_groups_by_root[root_id])
 
@@ -836,8 +837,22 @@ class PgAutoscaler(MgrModule):
                    final_pool_pg_target > p['pg_num_target']:
                     dynamic_threshold = self.get_dynamic_threshold(final_pool_pg_target, threshold)
                     adjust = final_pool_pg_target > p['pg_num_target'] * dynamic_threshold
+                    if not adjust:
+                        adjust = self._pool_group_has_pg_target_mismatch(
+                            groups_snapshot,
+                            p['pool_name'],
+                            p['pg_num_target'],
+                            final_pool_pg_target)
                 else:
                     adjust = final_pool_pg_target < p['pg_num_target'] / threshold
+                    if not adjust:
+                        # If identical pools are in the same group, historical
+                        # thresholds should not preserve an outlier indefinitely.
+                        adjust = self._pool_group_has_pg_target_mismatch(
+                            groups_snapshot,
+                            p['pool_name'],
+                            p['pg_num_target'],
+                            final_pool_pg_target)
 
                 if adjust and \
                    final_ratio >= 0.0 and \
@@ -845,7 +860,8 @@ class PgAutoscaler(MgrModule):
                    p['pg_autoscale_mode'] == 'on':
                     adjust = True
                 else:
-                    if final_pool_pg_target != p['pg_num_target']:
+                    if final_pool_pg_target != p['pg_num_target'] and \
+                       p['pg_autoscale_mode'] == 'on':
                         self.log.warning("pool %s won't scale because recommended PG_NUM target"
                                          " value %d varies from current PG_NUM value %d by"
                                          " more than '%f' scaling threshold",
@@ -942,6 +958,45 @@ class PgAutoscaler(MgrModule):
             pool_groups_by_root[root_id][group_key].add(pool_name, p)
 
             self.log.debug("adding pool {} with target {} size {} bias {} bulk {} autoscale {}".format(pool_name, pg_target, p['size'], bias, bulk, autoscale))
+
+    def _pool_group_has_pg_target_mismatch(
+            self,
+            groups_snapshot: List[PoolGroup],
+            pool_name: str,
+            current_pg_target: int,
+            final_pg_target: int,
+    ) -> bool:
+        if final_pg_target == current_pg_target:
+            return False
+        for group in groups_snapshot:
+            if pool_name not in group.pools:
+                continue
+            current = group.pools[pool_name]
+            current_min = current['options'].get('pg_num_min')
+            current_max = current['options'].get('pg_num_max')
+            current_ratio = current['options'].get('target_size_ratio', 0.0)
+            def is_bulk(pool):
+                if pool.get('bulk') is not None:
+                    return pool['bulk']
+                flags = pool.get('flags_names', '')
+                return 'bulk' in flags.split(',')
+            if current_ratio == 0.0 and not is_bulk(current):
+                continue
+            for peer_name, peer in group.pools.items():
+                if peer_name == pool_name:
+                    continue
+                if peer['options'].get('pg_num_min') != current_min or \
+                   peer['options'].get('pg_num_max') != current_max:
+                    continue
+                if peer['options'].get('target_size_ratio', 0.0) != current_ratio:
+                    continue
+                if peer['options'].get('target_size_ratio', 0.0) == 0.0 and \
+                   not is_bulk(peer):
+                    continue
+                if peer['pg_autoscale_mode'] == 'on' and \
+                   peer['pg_num_target'] != current_pg_target:
+                    return True
+        return False
 
     def  _get_pool_status(
             self,

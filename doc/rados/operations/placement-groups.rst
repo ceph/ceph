@@ -226,6 +226,13 @@ from the recommended number. When scaling down, only this configured factor is u
 However, when scaling up, the threshold is dynamically reduced: it's automatically
 set to 1.0 when the recommended NEW PG_NUM is 512 or 1024, and to 2.0 when it is 2048.
 
+Pools that are configured with the same target size ratio or that are both
+``bulk`` pools may override this threshold to converge with other pools in the
+same allocation group.  This exception applies when their PG targets differ
+and they have matching ``pg_num_min`` and ``pg_num_max`` values.  Pools that
+have no target ratio or bulk flag, or that are already at the same PG target,
+continue to use the normal scaling threshold.
+
 The target number of PGs per OSD is determined by the ``mon_target_pg_per_osd``
 parameter (default: 100), which can be adjusted by running the following
 command:
