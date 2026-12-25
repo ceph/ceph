@@ -381,10 +381,12 @@ bool ConfigMonitor::preprocess_command(MonOpRequestRef op)
       } else {
 	f->open_object_section("config");
       }
-      auto p = config.begin();
-      auto q = src.begin();
-      for (; p != config.end(); ++p, ++q) {
+      for (auto p = config.begin(); p != config.end(); ++p) {
 	if (name.size() && p->first != name) {
+	  continue;
+	}
+	auto q = src.find(p->first);
+	if (q == src.end()) {
 	  continue;
 	}
 	if (!f) {
