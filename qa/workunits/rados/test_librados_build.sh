@@ -71,7 +71,7 @@ case $(distro_id) in
     centos|fedora|rhel|rocky|opensuse*|suse|sles)
         install gcc-c++ make libradospp-devel librados-devel;;
     ubuntu)
-        install gcc-11 g++-11 make libradospp-dev librados-dev
+        install g++ make libradospp-dev librados-dev
         export CXX_FLAGS="-std=c++20";;
     debian|devuan|softiron)
         install g++ make libradospp-dev librados-dev;;
