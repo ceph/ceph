@@ -482,7 +482,8 @@ Pool specific commands
   input. With ``--input-file``, the value is read from *file* instead.
 
 :command:`rmomapkey` [ --omap-key-file *file* ] *name* *key*
-  Remove key from the object map of object name.
+  Remove key from the object map of object name. Fails with an error if
+  the key does not exist.
 
 :command:`clearomap` *name* [ *name* ... ]
   Remove all the keys from the object maps of the given objects.
