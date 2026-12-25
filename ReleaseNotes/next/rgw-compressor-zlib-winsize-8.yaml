@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `compressor_zlib_winsize` no longer accepts `8`. With this value, RGW and
+          BlueStore could not read back data that the zlib library had compressed. A
+          daemon that finds `8` in the configuration database or in `ceph.conf` now
+          ignores it. The default is still `-15`. See
+          [issue 82345](https://tracker.ceph.com/issues/82345).
