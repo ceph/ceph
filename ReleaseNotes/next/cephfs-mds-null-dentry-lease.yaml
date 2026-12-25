@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The new MDS option `mds_null_dentry_lease_duration`
+          (default and minimum: `30` seconds, maximum: `86400`) sets
+          how long a client can cache that a name does not exist.
+          The first lease on a missing name still lasts 30 seconds;
+          later lookups get the longer lease. A create of the name
+          revokes the lease, so clients see the new file at once.
