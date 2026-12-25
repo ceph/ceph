@@ -1033,6 +1033,16 @@ You may set values for the following keys:
     :Description: Determines whether omap operations can be performed on a pool. On for replicated and erasure-coded pools with EC optimizations enabled (excluding Crimson pools), off for all other erasure-coded pools.
     :Type: Boolean
 
+.. describe:: supports_sparse_reads
+
+    :Description: Determines whether sparse reads and mapext can be performed on a pool. On for replicated and erasure-coded pools with EC optimizations enabled (excluding Crimson pools), off for all other erasure-coded pools. It is set on new clusters and by ``ceph osd require-osd-release`` with ``vampire`` or a later release.
+    :Type: Boolean
+
+.. describe:: preserve_allocation
+
+    :Description: Determines whether the pool tracks written blocks of zeros so that allocation is preserved during recovery/reconstruction. On for erasure-coded pools with EC optimizations enabled (excluding Crimson pools), off for all other pool types. It is set on new clusters and by ``ceph osd require-osd-release`` with ``vampire`` or a later release.
+    :Type: Boolean
+
 .. describe:: hashpspool
 
    :Description: Sets or unsets the ``HASHPSPOOL`` flag on a given pool.
