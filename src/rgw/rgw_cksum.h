@@ -306,10 +306,12 @@ namespace rgw { namespace cksum {
     return ckd.name_uc;
   }
 
-  static inline Type parse_cksum_type(const char* name)
+  static inline Type parse_cksum_type(const std::string_view name)
   {
     for (const auto& ck : Cksum::checksums) {
-      if (boost::iequals(ck.name, name))
+      /* both operands are ranges carrying an explicit length, so a NUL
+       * embedded in name cannot truncate the comparison */
+      if (boost::iequals(std::string_view(ck.name), name))
 	return ck.type;
     }
     return Type::none;
@@ -332,16 +334,15 @@ namespace rgw { namespace cksum {
   } /* cksum_flags_of */
 
   static inline Type parse_cksum_type_hdr(const std::string_view hdr_name) {
-    auto pos = hdr_name.find("x-amz-checksum-", 0);
-    if (pos == std::string::npos) {
+    static constexpr std::string_view pfx{"x-amz-checksum-"};
+    /* the literal has to PREFIX hdr_name: a containment test combined with
+     * extraction at the fixed offset pfx.size() lets the occurrence that
+     * satisfies the test and the algorithm that is parsed be different parts
+     * of the same name */
+    if (! hdr_name.starts_with(pfx)) {
       return Type::none;
     }
-    constexpr int8_t psz = sizeof("x-amz-checksum-") - 1;
-    if ((hdr_name.size() - psz) > 0 ) {
-      std::string ck_name{hdr_name.substr(psz)};
-      return parse_cksum_type(ck_name.c_str());
-    }
-    return Type::none;
+    return parse_cksum_type(hdr_name.substr(pfx.size()));
   } /* parse_cksum_type_hdr */
 
   static inline bool is_checksum_hdr(const std::string_view hdr_name) {
