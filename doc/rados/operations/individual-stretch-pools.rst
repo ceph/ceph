@@ -277,9 +277,9 @@ I/O.
 Ceph is designed to tolerate multiple component failures. However, if more
 than 25% of the OSDs in the cluster go down, Ceph may stop marking OSDs
 ``out``, which prevents rebalancing and can leave PGs ``inactive``. This
-behavior is controlled by :confval:`mon_osd_min_in_ratio`. The default value
-is ``0.75``: at least 75% of the OSDs in the cluster must be ``in`` for any
-additional OSDs to be marked ``out``. This setting prevents too many OSDs from
+behavior is controlled by :confval:`mon_osd_min_in_ratio`. The default
+value is ``0.75``: at least 75% of the OSDs in the cluster must be ``in`` for
+any additional OSDs to be marked ``out``. This setting prevents too many OSDs from
 being marked ``out``, which could cause cascading failures and a thundering
 herd of data movement, with substantial client impact and long recovery times
 when the OSDs return to service.

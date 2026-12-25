@@ -923,10 +923,10 @@ displayed):
 
 When a directory experiences a configured number of consecutive synchronization failures, the
 mirror daemon marks it as ``failed``. Synchronization for these directories is retried.
-By default, the number of consecutive failures before a directory is marked as failed
-is controlled by ``cephfs_mirror_max_consecutive_failures_per_directory`` configuration
-option (default: ``10``) and the retry interval for failed directories is controlled via
-``cephfs_mirror_retry_failed_directories_interval`` configuration option (default: ``60`` seconds).
+The number of consecutive failures before a directory is marked as failed
+is controlled by :confval:`cephfs_mirror_max_consecutive_failures_per_directory`,
+and the retry interval for failed directories is controlled via
+:confval:`cephfs_mirror_retry_failed_directories_interval`.
 
 E.g., adding a regular file for synchronization would result in failed status::
 
@@ -1200,7 +1200,7 @@ Counters are not updated on every file read or write. Behavior differs by field 
 - **Current sync gauges** (``current_*``, ``crawl_*``, ``datasync_wait_*``, ``dir_state``
   while syncing): refreshed by the :ref:`per-peer tick thread <cephfs_mirror_tick_thread>`
   for each registered directory, on the interval configured by
-  ``cephfs_mirror_tick_interval`` (default ``5`` seconds). Only directories that are
+  :confval:`cephfs_mirror_tick_interval`. Only directories that are
   actively registered for synchronization on this daemon are updated.
 - **Last synced gauges** (``last_*``): updated when a snapshot sync completes and when
   a directory is added for mirroring.

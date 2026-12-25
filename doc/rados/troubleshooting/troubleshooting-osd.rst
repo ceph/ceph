@@ -328,11 +328,11 @@ No Free Drive Space
 If an OSD is full, Ceph prevents data loss by ensuring that no new data is
 written to the OSD. In a properly running cluster, health checks are raised
 when the cluster's OSDs and pools approach certain "fullness" ratios. The
-``mon_osd_full_ratio`` threshold defaults to ``0.95`` (or 95% of capacity):
+:confval:`mon_osd_full_ratio` threshold defaults to ``0.95`` (95% of capacity):
 this is the point above which clients are prevented from writing data. The
-``mon_osd_backfillfull_ratio`` threshold defaults to ``0.90`` (or 90% of
+:confval:`mon_osd_backfillfull_ratio` threshold defaults to ``0.90`` (90% of
 capacity): this is the point above which backfills will not start. The
-``mon_osd_nearfull_ratio`` threshold defaults to ``0.85`` (or 85% of capacity):
+:confval:`mon_osd_nearfull_ratio` threshold defaults to ``0.85`` (85% of capacity):
 this is the point at which it raises the ``OSD_NEARFULL`` health check.
 
 OSDs within a cluster will vary in how much data is allocated to them by Ceph.
@@ -707,7 +707,7 @@ Blocked Requests or Slow Requests
 
 When a ``ceph-osd`` daemon is slow to respond to a request, the cluster log
 receives messages reporting ops that are taking too long. The warning threshold
-defaults to 30 seconds and is configurable via the ``osd_op_complaint_time``
+is configurable via :confval:`osd_op_complaint_time`
 setting.
 
 Legacy versions of Ceph complain about ``old requests``::
@@ -997,6 +997,9 @@ them in ``ceph.conf`` or via ``ceph config set osd <option> <value>``.
 - :confval:`osd_op_complaint_time`: In-flight complaint threshold in
   seconds (type: float, default: 30.0). Used for logging and
   ``dump_blocked_ops``.
+
+.. confval:: osd_op_history_slow_op_size
+.. confval:: osd_op_history_slow_op_threshold
 
 To change a setting at runtime, run:
 

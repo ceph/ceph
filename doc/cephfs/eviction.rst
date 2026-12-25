@@ -34,8 +34,7 @@ There are three situations in which a client may be evicted automatically.
 #. During MDS startup (including on failover), the MDS passes through a
    state called ``reconnect``.  During this state, it waits for all the
    clients to connect to the new MDS daemon.  If any clients fail to do
-   so within the time window (``mds_reconnect_timeout``, 45 seconds by default)
-   then they will be evicted.
+   so within :confval:`mds_reconnect_timeout` seconds, they are evicted.
 
 A warning message is sent to the cluster log if either of these situations
 arises.

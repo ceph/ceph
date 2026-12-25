@@ -41,7 +41,7 @@ a hard link. The fragment's own metadata is stored in the omap header.
 The number of entries in a fragment is therefore the number of keys in one
 object's omap. An object with a very large omap is slow for the OSDs to read,
 recover, and scrub. A deep scrub that finds an object with more than
-``osd_deep_scrub_large_omap_object_key_threshold`` keys (200000 by default)
+:confval:`osd_deep_scrub_large_omap_object_key_threshold` keys
 raises the ``LARGE_OMAP_OBJECTS`` health warning, so the warning appears only
 after a deep scrub of that object's placement group. Splitting a large
 directory into fragments keeps each object small, spreads the directory over
@@ -61,7 +61,7 @@ fragment covers the hash values that start with a given set of bits. The
 fragment ID holds the number of those bits in its top byte and their value in
 its lower three bytes. A directory that has never been split has one fragment,
 written ``*``, which covers every hash value and has the ID ``00000000``. When
-that fragment is split with the default ``mds_bal_split_bits`` of 3, it is
+that fragment is split with the default :confval:`mds_bal_split_bits` of 3, it is
 replaced by eight fragments, written ``000*`` through ``111*``, each of which
 holds the entries whose name hashes start with those three bits. Each box
 below shows a fragment and the object that stores it:
@@ -102,7 +102,7 @@ When an MDS identifies a directory fragment to be split, it does not
 do the split immediately.  Because splitting interrupts metadata I/O,
 a short delay is used to allow short bursts of client I/O to complete
 before the split begins.  This delay is configured with
-``mds_bal_fragment_interval``, which defaults to 5 seconds.
+:confval:`mds_bal_fragment_interval`.
 
 When the split is done, the directory fragment is broken up into
 a power of two number of new fragments.  The number of new
@@ -117,7 +117,7 @@ Size thresholds
 ===============
 
 A directory fragment is eligible for splitting when its size exceeds
-``mds_bal_split_size`` (default 10000 directory entries).  Ordinarily this
+:confval:`mds_bal_split_size` directory entries.  Ordinarily this
 split is delayed by ``mds_bal_fragment_interval``, but if the fragment size
 exceeds a factor of ``mds_bal_fragment_fast_factor`` the split size,
 the split will happen immediately (holding up any client metadata

@@ -103,7 +103,7 @@ ____________
 One or more Monitors are low on storage space. This health check is raised when
 available space on the file system used by the Monitor
 database (normally ``/var/lib/ceph/<fsid>/mon.<monid>``) drops below the
-threshold :confval:`mon_data_avail_warn` (default: 30%).
+threshold :confval:`mon_data_avail_warn`.
 
 This alert might indicate that some other process or user on the system is
 filling up the file system used by the Monitor. It might also indicate that the
@@ -127,7 +127,7 @@ _____________
 One or more Monitors are critically low on storage space. This health check is
 raised if the percentage of available space on the file system used by the
 Monitor database (normally ``/var/lib/ceph/<fsid>/mon.<monid>``) drops below
-the percentage value :confval:`mon_data_avail_crit` (default: 5%).
+the percentage value :confval:`mon_data_avail_crit`.
 See ``MON_DISK_LOW``, above.
 
 MON_DISK_BIG
@@ -135,7 +135,7 @@ ____________
 
 The database size for one or more Monitors is very large. This health check is
 raised if the size of the Monitor database is larger than
-:confval:`mon_data_size_warn` (default: 15 GiB).
+:confval:`mon_data_size_warn`.
 
 A large database is unusual, but does not necessarily indicate a problem.
 Monitor databases might grow in size when there are placement groups that have
@@ -171,7 +171,7 @@ the cluster is provisioned with at least three Ceph Monitors and are using the
 
 To reduce false alarms from transient network issues, detected netsplits are
 not immediately reported as health warnings. Instead, they must persist for at
-least :confval:`mon_netsplit_grace_period` seconds (default: 9 seconds) before
+least :confval:`mon_netsplit_grace_period` seconds before
 being reported. If the network partition resolves within this grace period, no
 health warning is emitted.
 
@@ -198,6 +198,8 @@ To disable the grace period entirely (immediate reporting), set the value to 0:
 .. prompt:: bash #
 
    ceph config set mon mon_netsplit_grace_period 0
+
+.. confval:: mon_netsplit_grace_period
 
 MON_COLOCATED
 _____________
@@ -1636,7 +1638,7 @@ OSD_TOO_MANY_REPAIRS
 ____________________
 
 The count of read repairs has exceeded the config value threshold
-:confval:`mon_osd_warn_num_repaired` (default: ``10``). Because scrub handles errors
+:confval:`mon_osd_warn_num_repaired`. Because scrub handles errors
 only for data at rest, and because any read error that occurs when another
 replica is available is repaired immediately so that the client can get
 the object data, there might exist failing disks that are not registering any
@@ -2314,7 +2316,7 @@ ____________________________________
 
 The two dividing buckets must have weights within a fractional difference 
 when stretch mode is enabled. This is determined by the configuration option
-``mon_stretch_max_bucket_weight_delta`` (default: 0.1).
+:confval:`mon_stretch_max_bucket_weight_delta`.
 
 This is not immediately fatal, however, you can expect Ceph to experience performance bottlenecks
 and imbalanced PG distribution if the aggregate CRUSH weights of the buckets differ significantly,
@@ -2324,6 +2326,10 @@ We encourage you to fix this by making the weights of the dividing buckets more 
 This can be done by making sure the combined weight of the OSDs on each dividing
 bucket are within the fractional difference defined by
 ``mon_stretch_max_bucket_weight_delta``.
+
+.. confval:: mon_osd_warn_num_repaired
+.. confval:: osd_deep_scrub_large_omap_object_key_threshold
+.. confval:: mon_stretch_max_bucket_weight_delta
 
 NONEXISTENT_MON_CRUSH_LOC_STRETCH_MODE
 ______________________________________

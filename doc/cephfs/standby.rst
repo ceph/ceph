@@ -60,7 +60,7 @@ Managing failover
 -----------------
 
 If an MDS daemon stops communicating with the cluster's Monitors, the Monitors
-will wait ``mds_beacon_grace`` seconds (default 15) before marking the daemon as
+will wait :confval:`mds_beacon_grace` seconds before marking the daemon as
 *laggy*.  If a standby MDS is available, the Monitor will immediately replace the
 laggy daemon.
 

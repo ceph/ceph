@@ -524,8 +524,8 @@ at recovery since the existing metadata pool would not be modified.
       cephfs-journal-tool --rank=<fs_name>:0 event recover_dentries list --alternate-pool cephfs_recovery_meta
 
 #. After recovery, some recovered directories will have incorrect statistics.
-   Ensure that the parameters ``mds_verify_scatter`` and
-   ``mds_debug_scatterstat`` are set to false (the default) to prevent the MDS
+   Ensure that the parameters :confval:`mds_verify_scatter` and
+   :confval:`mds_debug_scatterstat` are set to false (the default) to prevent the MDS
    from checking the statistics:
 
    .. prompt:: bash #

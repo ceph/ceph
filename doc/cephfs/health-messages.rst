@@ -33,9 +33,9 @@ state (e.g. ranks currently in *replay* state).
 
 Message: mds *names* are laggy
 Description: The named MDS daemons have failed to send beacon messages
-to the Monitor for at least ``mds_beacon_grace`` (default 15s), while
-they are supposed to send beacon messages every ``mds_beacon_interval``
-(default 4s).  The daemons may have crashed.  The Ceph Monitor will
+to the Monitor for at least :confval:`mds_beacon_grace`, while they are
+supposed to send beacon messages every :confval:`mds_beacon_interval`.
+The daemons may have crashed.  The Ceph Monitor will
 automatically replace laggy daemons with standbys if any are available.
 
 Message: insufficient standby daemons available
@@ -89,7 +89,9 @@ other daemons, please see :ref:`health-checks`.
     can remove (trim) the oldest segments.  If this writeback is happening
     too slowly, or a software bug is preventing trimming, then this health
     message may appear.  The threshold for this message to appear is controlled by
-    the config option ``mds_log_warn_factor``, the default is 2.0.
+    the config option :confval:`mds_log_warn_factor`.
+
+.. confval:: mds_log_warn_factor
 
 ``MDS_HEALTH_CLIENT_LATE_RELEASE``, ``MDS_HEALTH_CLIENT_LATE_RELEASE_MANY``
 ---------------------------------------------------------------------------
@@ -175,7 +177,7 @@ other daemons, please see :ref:`health-checks`.
     cluster is not acknowledging journal writes promptly, or that there is a bug.
     Use the ``ops`` admin socket command to list outstanding metadata operations.
     This message appears if any client requests have taken longer than
-    ``mds_op_complaint_time`` (default 30s).
+    :confval:`mds_op_complaint_time`.
 
 ``MDS_CACHE_OVERSIZED``
 -----------------------
@@ -187,7 +189,7 @@ other daemons, please see :ref:`health-checks`.
     limit set by the administrator.  If the MDS cache becomes too large, the daemon
     may exhaust available memory and crash.  By default, this message appears if
     the actual cache size (in memory) is at least 50% greater than
-    ``mds_cache_memory_limit`` (default 4GB). Modify ``mds_health_cache_threshold``
+    :confval:`mds_cache_memory_limit`. Modify :confval:`mds_health_cache_threshold`
     to set the warning ratio.
 
 ``FS_WITH_FAILED_MDS``

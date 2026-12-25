@@ -118,7 +118,7 @@ size. CRUSH places PGs in proportion to OSD weight, so when OSD sizes vary,
 the number of PG replicas on each OSD varies with them, and the largest OSDs
 hold the most. Set :confval:`mon_max_pg_per_osd` generously enough to allow
 for them: an OSD refuses to create PGs beyond
-:confval:`osd_max_pg_per_osd_hard_ratio` (3 by default) times that value.
+:confval:`osd_max_pg_per_osd_hard_ratio` times that value.
 
 The generated commands
 ======================
@@ -138,3 +138,5 @@ Review the commands before you run them. The PG autoscaler may change these
 ``pg_num`` values later unless you set each pool's ``pg_autoscale_mode`` to
 ``off``. CephFS pools still need ``ceph fs new``, and an erasure-coded RBD pool
 holds image data only, with image metadata in a replicated pool.
+
+.. confval:: mon_max_pg_per_osd

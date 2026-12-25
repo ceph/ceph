@@ -42,7 +42,7 @@ Instead of not keeping full osdmap epochs, we are going to prune some of
 them when we have too many.
 
 Deciding whether we have too many will be dictated by a configurable option
-``mon_osdmap_full_prune_min`` (default: 10000). The pruning algorithm will be
+:confval:`mon_osdmap_full_prune_min`. The pruning algorithm will be
 engaged once we go over this threshold.
 
 We will not remove all ``mon_osdmap_full_prune_min`` full osdmap epochs
@@ -412,4 +412,6 @@ CONDITIONS & INVARIANTS
                   !store.exists_full(v)
                 )
                )
+
+.. confval:: mon_osdmap_full_prune_min
 

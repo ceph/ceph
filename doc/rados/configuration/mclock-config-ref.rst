@@ -336,7 +336,7 @@ operations:
 +----------------------------------------+------------------+----------------+
 
 The above mClock defaults, can be modified only if necessary by enabling
-:confval:`osd_mclock_override_recovery_settings` (default: false). The
+:confval:`osd_mclock_override_recovery_settings`. The
 steps for this is discussed in the
 `Steps to Modify mClock Max Backfills/Recovery Limits`_ section.
 

@@ -252,10 +252,12 @@ To remove an image at once, run ``rbd rm {pool-name}/{image-name}``.
 
 .. warning:: ``rbd rm`` deletes the image and all of its data, and the image
    cannot be restored. The exception is a client or a pool for which the
-   ``rbd_move_to_trash_on_remove`` option is ``true`` (the default is
-   ``false``). There, ``rbd rm`` moves the image to the trash. To keep an
+   :confval:`rbd_move_to_trash_on_remove` option is ``true``. There,
+   ``rbd rm`` moves the image to the trash. To keep an
    image restorable for a time, move it to the trash instead with
    ``rbd trash mv``.
+
+.. confval:: rbd_move_to_trash_on_remove
 
 .. prompt:: bash #
 
