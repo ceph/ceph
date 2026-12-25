@@ -20,7 +20,8 @@ ClientIO::ClientIO(parser_type& parser, bool is_ssl,
     remote_endpoint(remote_endpoint),
     txbuf(*this),
     keepalive(parser.keep_alive()),
-    expect100continue(parser.get()[beast::http::field::expect] == "100-continue")
+    expect100continue(beast::iequals(
+        parser.get()[beast::http::field::expect], "100-continue"))
 {
 }
 
