@@ -11,6 +11,7 @@
 
 #include "common/errno.h"
 #include "common/ceph_json.h"
+#include "include/scope_guard.h"
 #include "include/types.h"
 #include "include/str_list.h"
 
@@ -511,7 +512,7 @@ auto EC2Engine::get_secret_from_keystone(const DoutPrefixProvider* dpp,
                                          const std::string& user_id,
                                          const std::string_view& access_key_id,
                                          optional_yield y) const
-    -> std::pair<boost::optional<std::string>, int>
+    -> boost::optional<std::string>
 {
   /*  Fetch from /users/{USER_ID}/credentials/OS-EC2/{ACCESS_KEY_ID} */
   /* Should return json with response key "credential" which contains entry "secret"*/
@@ -519,7 +520,7 @@ auto EC2Engine::get_secret_from_keystone(const DoutPrefixProvider* dpp,
   /* prepare keystone url */
   std::string keystone_url = config.get_endpoint_url();
   if (keystone_url.empty()) {
-    return make_pair(boost::none, -EINVAL);
+    return boost::none;
   }
 
   keystone_url.append("v3/");
@@ -536,7 +537,7 @@ auto EC2Engine::get_secret_from_keystone(const DoutPrefixProvider* dpp,
   if (ret < 0) {
     ldpp_dout(dpp, 2) << "s3 keystone: cannot get token for keystone access"
                   << dendl;
-    return make_pair(boost::none, ret);
+    return boost::none;
   }
 
   using RGWGetAccessSecret
@@ -558,13 +559,13 @@ auto EC2Engine::get_secret_from_keystone(const DoutPrefixProvider* dpp,
   /* if the supplied access key isn't found, we will get 404 from Keystone */
   if (secret.get_http_status() ==
           decltype(secret)::HTTP_STATUS_NOTFOUND) {
-    return make_pair(boost::none, -ERR_INVALID_ACCESS_KEY);
+    return boost::none;
   }
   // return any other http or connection errors
   if (ret < 0) {
     ldpp_dout(dpp, 2) << "s3 keystone: secret fetching error: "
                   << token_body_bl.c_str() << dendl;
-    return make_pair(boost::none, ret);
+    return boost::none;
   }
 
   /* now parse response */
@@ -573,11 +574,63 @@ auto EC2Engine::get_secret_from_keystone(const DoutPrefixProvider* dpp,
     const auto response = ceph_json::parse(token_body_bl);
     const auto& credential = ceph_json::require_object(response, "credential");
 
-    return make_pair(
-      ceph_json::require<std::string>(credential, "secret"), 0);
+    return ceph_json::require<std::string>(credential, "secret");
   } catch (const JSONDecoder::err& err) {
     ldpp_dout(dpp, 0) << "Keystone credential parse error: " << err.what() << dendl;
-    return make_pair(boost::none, -EINVAL);
+    return boost::none;
+  }
+}
+
+SecretCache::result_t SecretCache::get(const std::string& access_key_id,
+                                       const FetchFn& fetch,
+                                       const VerifyFn& verify,
+                                       optional_yield y)
+{
+  bool refetched = false;
+  for (;;) {
+    auto value = lookup_or_insert(access_key_id);
+    bool fetched = false;
+    auto result = call_once(*value, y, [&] {
+      fetched = true;
+      // retire before the waiters wake, so the next miss starts a new
+      // request instead of replaying this result
+      auto done = make_scope_guard([&] { retire(access_key_id); });
+      auto r = fetch();
+      // keystone validated this request. cache it only when there is a
+      // secret for other requests to verify against
+      if (r && r->secret) {
+        add(access_key_id, value);
+      }
+      return r;
+    });
+    if (fetched) {
+      return result;
+    }
+    // a signature mismatch belongs to the request that fetched
+    if (!result && result.error() != -ERR_SIGNATURE_NO_MATCH) {
+      return result;
+    }
+    const bool has_secret = result && result->secret;
+    if (has_secret && (result->token.expired() || ceph_clock_now() > result->expires)) {
+      remove(access_key_id, value);
+      // share one refetch. if that is stale too, ask keystone alone
+      if (!std::exchange(refetched, true)) {
+        continue;
+      }
+    } else if (has_secret && verify(*result->secret)) {
+      return result;
+    }
+    // the shared result is no use to this request. fetch with its own
+    // signature and drop the entry only if keystone accepts the request
+    auto fresh = std::make_shared<value_t>();
+    result = call_once(*fresh, y, fetch);
+    if (result && result->secret) {
+      // publish the fresh secret unless a newer fetch got there first
+      replace(access_key_id, value, std::move(fresh));
+    } else if (result) {
+      remove(access_key_id, value);
+    }
+    return result;
   }
 }
 
@@ -591,53 +644,32 @@ auto EC2Engine::get_access_token(const DoutPrefixProvider* dpp,
                                  const signature_factory_t& signature_factory,
                                  bool ignore_signature,
                                  optional_yield y) const
-    -> access_token_result
+    -> SecretCache::result_t
 {
-  using server_signature_t = VersionAbstractor::server_signature_t;
-  boost::optional<rgw::keystone::TokenEnvelope> token;
-  boost::optional<std::string> secret;
-  int failure_reason;
+  const auto fetch = [&]() -> SecretCache::result_t {
+    auto [token, ret] = get_from_keystone(dpp, access_key_id,
+                                          string_to_sign, signature, y);
+    if (!token) {
+      return tl::unexpected(ret);
+    }
+    auto secret = get_secret_from_keystone(dpp, token->get_user_id(), access_key_id, y);
+    return SecretCache::secret_entry{std::move(*token), std::move(secret),
+                                     secret_cache.expiry()};
+  };
 
-  /* Get a token from the cache if one has already been stored */
-  boost::optional<boost::tuple<rgw::keystone::TokenEnvelope, std::string>>
-    t = secret_cache.find(std::string(access_key_id));
-
-  /* Check that credentials can correctly be used to sign data */
-  if (t) {
-    /* We should ignore checking signature in cache if caller tells us to which
-     * means we're handling a HTTP OPTIONS call. */
+  const auto verify = [&](const std::string& secret) {
     if (ignore_signature) {
       ldpp_dout(dpp, 20) << "ignore_signature set and found in cache" << dendl;
-      return {t->get<0>(), t->get<1>(), 0};
-    } else {
-      std::string sig(signature);
-      server_signature_t server_signature = signature_factory(cct, t->get<1>(), string_to_sign);
-      if (sig.compare(server_signature) == 0) {
-        return {t->get<0>(), t->get<1>(), 0};
-      } else {
-        ldpp_dout(dpp, 0) << "Secret string does not correctly sign payload, cache miss" << dendl;
-      }
+      return true;
     }
-  } else {
-    ldpp_dout(dpp, 0) << "No stored secret string, cache miss" << dendl;
-  }
-
-  /* No cached token, token expired, or secret invalid: fall back to keystone */
-  std::tie(token, failure_reason) =
-      get_from_keystone(dpp, access_key_id, string_to_sign, signature, y);
-
-  if (token) {
-    /* Fetch secret from keystone for the access_key_id */
-    std::tie(secret, failure_reason) =
-        get_secret_from_keystone(dpp, token->get_user_id(), access_key_id, y);
-
-    if (secret) {
-      /* Add token, secret pair to cache, and set timeout */
-      secret_cache.add(std::string(access_key_id), *token, *secret);
+    const auto server_signature = signature_factory(cct, secret, string_to_sign);
+    if (signature.compare(server_signature) == 0) {
+      return true;
     }
-  }
-
-  return {token, secret, failure_reason};
+    ldpp_dout(dpp, 0) << "Secret string does not correctly sign payload, cache miss" << dendl;
+    return false;
+  };
+  return secret_cache.get(std::string(access_key_id), fetch, verify, y);
 }
 
 EC2Engine::acl_strategy_t
@@ -739,18 +771,18 @@ rgw::auth::Engine::result_t EC2Engine::authenticate(
   /* When we handle a HTTP OPTIONS call we must ignore the signature */
   bool ignore_signature = (s->op_type == RGW_OP_OPTIONS_CORS);
 
-  auto [t, secret_key, failure_reason] =
-    get_access_token(dpp, access_key_id, string_to_sign,
-                     signature, signature_factory, ignore_signature, y);
-  if (! t) {
-    if (failure_reason == -ERR_SIGNATURE_NO_MATCH) {
+  auto result = get_access_token(dpp, access_key_id, string_to_sign,
+                                 signature, signature_factory, ignore_signature, y);
+  if (!result) {
+    if (result.error() == -ERR_SIGNATURE_NO_MATCH) {
       // we looked up a secret but it didn't generate the same signature as
       // the client. since we found this access key in keystone, we should
       // reject the request instead of trying other engines
-      return result_t::reject(failure_reason);
+      return result_t::reject(result.error());
     }
-    return result_t::deny(failure_reason);
+    return result_t::deny(result.error());
   }
+  auto t = &result->token;
 
   /* Verify expiration. */
   if (t->expired()) {
@@ -782,64 +814,7 @@ rgw::auth::Engine::result_t EC2Engine::authenticate(
 
   auto apl = apl_factory->create_apl_remote(cct, s, get_acl_strategy(*t),
                                             get_creds_info(*t, std::string(access_key_id)));
-  return result_t::grant(std::move(apl), completer_factory(secret_key));
-}
-
-bool SecretCache::find(const std::string& token_id,
-                       SecretCache::token_envelope_t& token,
-		       std::string &secret)
-{
-  std::lock_guard<std::mutex> l(lock);
-
-  map<std::string, secret_entry>::iterator iter = secrets.find(token_id);
-  if (iter == secrets.end()) {
-    return false;
-  }
-
-  secret_entry& entry = iter->second;
-  secrets_lru.erase(entry.lru_iter);
-
-  const utime_t now = ceph_clock_now();
-  if (entry.token.expired() || now > entry.expires) {
-    secrets.erase(iter);
-    return false;
-  }
-  token = entry.token;
-  secret = entry.secret;
-
-  secrets_lru.push_front(token_id);
-  entry.lru_iter = secrets_lru.begin();
-
-  return true;
-}
-
-void SecretCache::add(const std::string& token_id,
-                      const SecretCache::token_envelope_t& token,
-		      const std::string& secret)
-{
-  std::lock_guard<std::mutex> l(lock);
-
-  map<string, secret_entry>::iterator iter = secrets.find(token_id);
-  if (iter != secrets.end()) {
-    secret_entry& e = iter->second;
-    secrets_lru.erase(e.lru_iter);
-  }
-
-  const utime_t now = ceph_clock_now();
-  secrets_lru.push_front(token_id);
-  secret_entry& entry = secrets[token_id];
-  entry.token = token;
-  entry.secret = secret;
-  entry.expires = now + s3_token_expiry_length;
-  entry.lru_iter = secrets_lru.begin();
-
-  while (secrets_lru.size() > max) {
-    list<string>::reverse_iterator riter = secrets_lru.rbegin();
-    iter = secrets.find(*riter);
-    assert(iter != secrets.end());
-    secrets.erase(iter);
-    secrets_lru.pop_back();
-  }
+  return result_t::grant(std::move(apl), completer_factory(result->secret));
 }
 
 }; /* namespace keystone */

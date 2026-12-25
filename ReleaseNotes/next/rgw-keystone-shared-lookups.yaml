@@ -1,0 +1,13 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          When the secret of a Keystone access key is not cached or its cache
+          entry has expired, concurrent S3 requests to an RGW daemon that are
+          correctly signed with that key now wait for one Keystone lookup and
+          use the secret it returns. Previously, each request did its own
+          lookup. Concurrent requests to a daemon that need a new Keystone admin
+          token now also share one token request. See
+          [issue 67793](https://tracker.ceph.com/issues/67793) and
+          [issue 80504](https://tracker.ceph.com/issues/80504).
