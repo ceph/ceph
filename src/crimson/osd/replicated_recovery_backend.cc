@@ -783,7 +783,11 @@ ReplicatedRecoveryBackend::read_omap_for_push_op(
     [&max_len, push_op] (std::string_view key, std::string_view value)
   {
     uint64_t entry_size = key.size() + value.length();
-    if (is_too_many_entries_per_chunk(push_op) || entry_size > max_len) {
+    // Always send at least one entry so the recovery cursor can advance.
+    // A key larger than the remaining budget is sent alone. Later keys
+    // stop on the entry-count or byte limit and are left for the next chunk.
+    if (!push_op->omap_entries.empty() &&
+        (is_too_many_entries_per_chunk(push_op) || entry_size > max_len)) {
       return ObjectStore::omap_iter_ret_t::STOP;
     }
 
@@ -798,7 +802,13 @@ ReplicatedRecoveryBackend::read_omap_for_push_op(
     crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_iterate>(
       shard_services.get_store(pg.get_store_index()),
       coll, ghobject_t{oid}, start_from, callback, 0, nullptr
-    ).safe_then([&new_progress](auto ret) {
+    ).safe_then([&new_progress, push_op](auto ret) {
+      // Keys are visited in order. The next push seeks UPPER_BOUND from
+      // omap_recovered_to, so record the last key actually sent.
+      if (!push_op->omap_entries.empty()) {
+        new_progress.omap_recovered_to =
+          std::rbegin(push_op->omap_entries)->first;
+      }
       if (ret == ObjectStore::omap_iter_ret_t::NEXT) {
         new_progress.omap_complete = true;
       } else {
