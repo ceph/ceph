@@ -2194,7 +2194,7 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
     if (req->get_op() == CEPH_MDS_OP_GETATTR)
       issued = req->inode()->caps_issued();
 
-    if (is_hash && S_ISDIR(in->mode) && (!in->fragmap.empty() || !in->frag_repmap.empty())) {
+    if (is_hash && S_ISDIR(in->mode)) {
       frag_t fg = in->dirfragtree[hash];
       if (!req->auth_is_best(issued)) {
         auto repmapit = in->frag_repmap.find(fg);
@@ -2203,14 +2203,23 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
           auto r = ceph::util::generate_random_number<uint64_t>(0, repmap.size()-1);
           mds = repmap.at(r);
         }
-      } else {
+      }
+      if (mds < 0) {
+        // A frag that is not replicated is served by its auth only, so
+        // send there even when any MDS would do (e.g. a lookup).  The
+        // MDS reports the auth only for a frag that is a subtree root;
+        // any other frag is auth where the directory inode is, which
+        // the auth cap names.  The first of the inode caps may come
+        // from an MDS that holds only a replica of the inode, and that
+        // MDS forwards the request.
         auto it = in->fragmap.find(fg);
         if (it != in->fragmap.end()) {
 	  mds = it->second;
 	  if (phash_diri)
 	    *phash_diri = in;
         } else if (in->auth_cap) {
-	  req->send_to_auth = true;
+	  if (req->auth_is_best(issued))
+	    req->send_to_auth = true;
 	  mds = in->auth_cap->session->mds_num;
 	}
       }
