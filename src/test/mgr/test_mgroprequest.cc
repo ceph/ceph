@@ -4,15 +4,24 @@
 #include "TestMgr.h"
 #include "mgr/MgrOpRequest.h"
 #include "common/TrackedOp.h"
+#include "common/JSONFormatter.h"
 #include "messages/MCommand.h"
+
+#include <sstream>
 
 // MgrOpRequest::mark_flag_point_string() and the flag_* constants are private.
 // This accessor is declared a friend of MgrOpRequest so the tests can drive the
 // private string-overload mark path directly (there is currently no public
-// caller of it).
+// caller of it) and assert against the private flag constants.
 struct MgrOpRequestTestAccess {
   static void mark_reached_module(MgrOpRequest* op, const std::string& s) {
     op->mark_flag_point_string(MgrOpRequest::flag_reached_module, s);
+  }
+  static uint8_t flag_start_mon_command() {
+    return MgrOpRequest::flag_start_mon_command;
+  }
+  static uint8_t flag_finish_mon_command() {
+    return MgrOpRequest::flag_finish_mon_command;
   }
 };
 
@@ -23,6 +32,54 @@ TEST_F(MgrOpRequestTestHelper, BasicSetup) {
   auto req = tracker->create_request<MgrOpRequest>(msg);
   ASSERT_TRUE(req);
   ASSERT_EQ(req->get_req(), msg);
+}
+
+// Regression for ReplyOnFinish finish-flag ordering (#83382):
+// mark_finish_mon_command() must set flag_finish_mon_command so dumps report
+// "mon command finished", not the start flag. ReplyOnFinish lives in an
+// anonymous namespace in DaemonServer.cc, so we simulate its lifecycle here:
+// start must not look finished until finish is marked.
+TEST_F(MgrOpRequestTestHelper, MarkFinishMonCommandSetsCorrectFlag) {
+  auto msg = ceph::make_message<MCommand>();
+  auto req = tracker->create_request<MgrOpRequest>(msg);
+  ASSERT_TRUE(req);
+
+  req->mark_start_mon_command();
+  EXPECT_EQ(req->_get_state_string(), "start mon command");
+  EXPECT_EQ(req->state_flag(), MgrOpRequestTestAccess::flag_start_mon_command());
+
+  {
+    // Simulated ReplyOnFinish construction: must NOT mark finish yet.
+    ceph::JSONFormatter f;
+    f.open_object_section("op");
+    req->dump_type(&f);
+    f.close_section();
+    std::ostringstream oss;
+    f.flush(oss);
+    EXPECT_EQ(oss.str().find("mon command finished"), std::string::npos)
+        << "dump must not report finished before mark_finish_mon_command(); got: "
+        << oss.str();
+    EXPECT_NE(oss.str().find("start mon command"), std::string::npos)
+        << "dump should still show start after mark_start_mon_command(); got: "
+        << oss.str();
+  }
+
+  // Simulated ReplyOnFinish::finish(): now mark finished.
+  req->mark_finish_mon_command();
+  EXPECT_EQ(req->_get_state_string(), "mon command finished");
+  EXPECT_EQ(req->state_flag(), MgrOpRequestTestAccess::flag_finish_mon_command());
+
+  {
+    ceph::JSONFormatter f;
+    f.open_object_section("op");
+    req->dump_type(&f);
+    f.close_section();
+    std::ostringstream oss;
+    f.flush(oss);
+    EXPECT_NE(oss.str().find("mon command finished"), std::string::npos)
+        << "dump must report finished after mark_finish_mon_command(); got: "
+        << oss.str();
+  }
 }
 
 // Regression test for https://tracker.ceph.com/issues/81341

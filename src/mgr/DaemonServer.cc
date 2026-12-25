@@ -1039,12 +1039,15 @@ public:
                          MgrOpRequestRef op_)
     : cmdctx(cmdctx_),
       op(op_)
-    {
-       if (op) {
-         op->mark_finish_mon_command();
-       }
-    }
+    {}
   void finish(int r) override {
+    // Mark finished only when the mon command actually completes. Doing this
+    // in the constructor (when ReplyOnFinish is allocated, right after
+    // mark_start_mon_command) falsely reports the op as finished while the
+    // mon command is still in flight.
+    if (op) {
+      op->mark_finish_mon_command();
+    }
     cmdctx->odata.claim_append(from_mon);
     cmdctx->reply(r, outs);
   }
