@@ -108,4 +108,7 @@ class KMSCache {
 
   void disable_cache() { cct->_conf->rgw_crypt_s3_kms_cache_enabled = false; }
 };
+
+// Fetch a KMS secret without the cache, and count errors
+int fetch_uncached(const KMSCache::FetchFn& fetch, std::string& actual_key);
 }  // namespace rgw::kms

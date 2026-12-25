@@ -16,6 +16,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/spawn.hpp>
 #include <boost/asio/use_future.hpp>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <variant>
@@ -31,11 +32,19 @@ class FakeKeyringSecret : public KeyringSecret {
  public:
   std::string key;
   std::string val;
+  std::error_code read_error;
 
-  FakeKeyringSecret(std::string _key, std::string _val)
-      : key(std::move(_key)), val(std::move(_val)) {};
+  FakeKeyringSecret(
+      std::string _key, std::string _val, std::error_code _read_error)
+      : key(std::move(_key)),
+        val(std::move(_val)),
+        read_error(_read_error) {};
 
   std::error_code read(std::string& out) const override {
+    if (read_error) {
+      out.assign(val.size(), '\0');  // like LinuxKeyringSecret
+      return read_error;
+    }
     out = val;
     return {};
   }
@@ -45,9 +54,17 @@ class FakeKeyringSecret : public KeyringSecret {
 
 class FakeKeyring : public Keyring {
  public:
+  std::error_code add_error;
+  std::error_code read_error;
+  int add_count = 0;
+
   tl::expected<std::unique_ptr<KeyringSecret>, std::error_code> add(
       const std::string& key, const std::string& val) noexcept override {
-    return std::make_unique<FakeKeyringSecret>(key, val);
+    ++add_count;
+    if (add_error) {
+      return tl::unexpected(add_error);
+    }
+    return std::make_unique<FakeKeyringSecret>(key, val, read_error);
   }
   bool supported(std::error_code* ec) noexcept override { return true; }
   std::string_view name() const noexcept override { return "fake"; };
@@ -133,11 +150,16 @@ class TestKMSCache : public ::testing::Test {
   const NoDoutPrefix no_dpp{cct, ceph_subsys_rgw};
 
  public:
+  FakeKeyring* keyring = new FakeKeyring;  // owned by uut
   std::unique_ptr<rgw::kms::KMSCache> uut =
       std::make_unique<rgw::kms::KMSCache>(
-          cct, std::make_unique<FakeKeyring>());
+          cct, std::unique_ptr<Keyring>(keyring));
 
-  void TearDown() override { perfcounter->reset(); }
+  void TearDown() override {
+    perfcounter->reset();
+    // keyring errors disable the cache
+    cct->_conf->rgw_crypt_s3_kms_cache_enabled = true;
+  }
 };
 
 TEST_F(TestKMSCache, TransientFetchError) {
@@ -200,6 +222,133 @@ TEST_F(TestKMSCache, Cache) {
   EXPECT_EQ(perfcounter->get(l_rgw_kms_error_secret_store), 0);
   EXPECT_TRUE(cct->_conf->rgw_crypt_s3_kms_cache_enabled);
   ASSERT_EQ(cache_return, test_val);
+}
+
+TEST_F(TestKMSCache, KeyringAddError) {
+  const std::string secret(32, 'k');
+  std::string actual_key;
+  keyring->add_error = std::error_code(EDQUOT, std::system_category());
+  ASSERT_EQ(
+      uut->do_cache(
+          &no_dpp, "testing", "foo",
+          [&](std::string& out) {
+            out = secret;
+            return 0;
+          },
+          actual_key, null_yield),
+      0);
+  EXPECT_EQ(actual_key, secret);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_transient), 0);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_permanent), 0);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_secret_store), 1);
+  EXPECT_FALSE(cct->_conf->rgw_crypt_s3_kms_cache_enabled);
+}
+
+TEST_F(TestKMSCache, KeyringAddErrorWithWaiters) {
+  constexpr int count = 3;
+  const std::string secret(32, 'k');
+  std::array<std::string, count> actual_keys;
+  std::array<int, count> ret;
+  ret.fill(1);
+  int started = 0;
+  int fetches = 0;
+  keyring->add_error = std::error_code(EDQUOT, std::system_category());
+
+  boost::asio::io_context io;
+  for (int i = 0; i < count; ++i) {
+    boost::asio::spawn(
+        io,
+        [&, i](boost::asio::yield_context yield) {
+          ++started;
+          ret[i] = uut->do_cache(
+              &no_dpp, "testing", "foo",
+              [&](std::string& out) -> int {
+                if (++fetches == 1) {
+                  // let the other requests start waiting for this one
+                  boost::asio::post(yield);
+                  EXPECT_EQ(started, count);
+                  EXPECT_EQ(fetches, 1);
+                } else if (i == count - 1) {
+                  return -ENOENT;
+                }
+                out = secret;
+                return 0;
+              },
+              actual_keys[i], yield);
+        },
+        [](std::exception_ptr eptr) {
+          if (eptr) std::rethrow_exception(eptr);
+        });
+  }
+  io.run();
+
+  EXPECT_EQ(fetches, count);
+  EXPECT_EQ(keyring->add_count, 1);
+  EXPECT_EQ(ret[0], 0);
+  EXPECT_EQ(actual_keys[0], secret);
+  EXPECT_EQ(ret[1], 0);
+  EXPECT_EQ(actual_keys[1], secret);
+  EXPECT_EQ(ret[2], -ENOENT);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_transient), 0);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_permanent), 1);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_secret_store), 1);
+}
+
+TEST_F(TestKMSCache, KeyringReadError) {
+  const std::string secret(32, 'k');
+  std::string actual_key;
+  int fetches = 0;
+  const auto fetch = [&](std::string& out) {
+    ++fetches;
+    out = secret;
+    return 0;
+  };
+  keyring->read_error = std::error_code(EACCES, std::system_category());
+
+  // stores the secret
+  ASSERT_EQ(
+      uut->do_cache(&no_dpp, "testing", "foo", fetch, actual_key, null_yield),
+      0);
+  EXPECT_EQ(actual_key, secret);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_secret_store), 0);
+  EXPECT_TRUE(cct->_conf->rgw_crypt_s3_kms_cache_enabled);
+
+  // can't read it back
+  actual_key.clear();
+  ASSERT_EQ(
+      uut->do_cache(&no_dpp, "testing", "foo", fetch, actual_key, null_yield),
+      0);
+  EXPECT_EQ(actual_key, secret);
+  EXPECT_EQ(fetches, 2);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_transient), 0);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_permanent), 0);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_secret_store), 1);
+  EXPECT_FALSE(cct->_conf->rgw_crypt_s3_kms_cache_enabled);
+}
+
+TEST_F(TestKMSCache, KeyringReadErrorThenFetchError) {
+  std::string actual_key;
+  int fetches = 0;
+  const auto fetch = [&](std::string& out) -> int {
+    if (++fetches > 1) {
+      return -EIO;
+    }
+    out = std::string(32, 'k');
+    return 0;
+  };
+  keyring->read_error = std::error_code(EACCES, std::system_category());
+
+  ASSERT_EQ(
+      uut->do_cache(&no_dpp, "testing", "foo", fetch, actual_key, null_yield),
+      0);
+  actual_key.clear();
+  ASSERT_EQ(
+      uut->do_cache(&no_dpp, "testing", "foo", fetch, actual_key, null_yield),
+      -EIO);
+  EXPECT_EQ(fetches, 2);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_transient), 1);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_permanent), 0);
+  EXPECT_EQ(perfcounter->get(l_rgw_kms_error_secret_store), 1);
 }
 
 class TestSSEKMSWithTestingKMS : public ::testing::Test {
