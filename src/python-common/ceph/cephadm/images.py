@@ -37,7 +37,7 @@ class DefaultImages(Enum):
         'quay.io/prometheus/alertmanager:v0.28.1', 'alertmanager'
     )
     GRAFANA = _create_image('quay.io/ceph/grafana:12.3.1', 'grafana')
-    HAPROXY = _create_image('quay.io/ceph/haproxy:2.3', 'haproxy')
+    HAPROXY = _create_image('quay.io/ceph/haproxy:2.6', 'haproxy')
     KEEPALIVED = _create_image('quay.io/ceph/keepalived:2.2.4', 'keepalived')
     NVMEOF = _create_image('quay.io/ceph/nvmeof:2.0', 'nvmeof')
     SNMP_GATEWAY = _create_image(
