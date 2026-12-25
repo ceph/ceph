@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Requests no longer fail with a `500` error when the SSE-KMS key cache
+          can't store or read a key in the kernel keyring, for example because its
+          quota is full. RGW still disables the cache.
