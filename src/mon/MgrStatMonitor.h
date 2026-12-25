@@ -75,7 +75,7 @@ public:
   void on_restart() override;
   void tick() override;
 
-  uint64_t get_last_osd_stat_seq(int osd) {
+  uint64_t get_last_osd_stat_seq(int64_t osd) const {
     return digest.get_last_osd_stat_seq(osd);
   }
 

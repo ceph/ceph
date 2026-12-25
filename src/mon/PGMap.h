@@ -251,10 +251,10 @@ public:
       pg_sum.stats.sum.num_legacy_snapsets == 0;
   }
 
-  uint64_t get_last_osd_stat_seq(int osd) {
-    if (osd < (int)osd_last_seq.size())
-      return osd_last_seq[osd];
-    return 0;
+  uint64_t get_last_osd_stat_seq(int64_t osd) const {
+    if (osd < 0 || osd >= static_cast<int64_t>(osd_last_seq.size()))
+      return 0;
+    return osd_last_seq[osd];
   }
 
   void encode(ceph::buffer::list& bl, uint64_t features) const;
