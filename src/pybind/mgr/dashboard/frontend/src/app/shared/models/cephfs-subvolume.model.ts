@@ -22,7 +22,7 @@ export interface SubvolumeSnapshot {
   info: SubvolumeSnapshotInfo;
 }
 
-export interface SubvolumeSnapshotInfo {
+interface SubvolumeSnapshotInfo {
   created_at?: string;
   has_pending_clones?: string;
   state?: string;

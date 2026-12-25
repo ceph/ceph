@@ -13,12 +13,6 @@ export class DashboardNotFoundError extends DashboardError {
   icon = Icons.warning;
 }
 
-export class DashboardForbiddenError extends DashboardError {
-  header = $localize`Access Denied`;
-  message = $localize`Sorry, you don’t have permission to view this page or resource.`;
-  icon = Icons.lock;
-}
-
 export class DashboardUserDeniedError extends DashboardError {
   header = $localize`User Denied`;
   message = $localize`Sorry, the user does not exist in Ceph.
