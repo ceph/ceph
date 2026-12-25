@@ -138,6 +138,12 @@ void RGWBucketReshard::calculate_preferred_shards(
     std::min(max_dynamic_shards,
 	     std::max({ calculated_num_shards, min_dynamic_shards, min_layout_shards }));
 
+  // the bucket may already be at its minimum
+  if (calculated_num_shards == current_num_shards) {
+    need_resharding = false;
+    return;
+  }
+
   ldpp_dout(dpp, 20) << __func__ << ": reshard " << verb <<
     " suggested; current average (objects/shard) is " <<
     float(num_objs) / current_num_shards << ", which is not within " <<
@@ -1713,8 +1719,10 @@ int RGWReshard::process_entry(const cls_rgw_reshard_entry& entry,
       needs_resharding, &suggested_shard_count);
 
     // if we no longer need resharding or currently need to expand
-    // number of shards, drop this request
-    if (! needs_resharding || suggested_shard_count > current_shard_count) {
+    // number of shards, or if the bucket's minimum was raised above
+    // the queued number of shards, drop this request
+    if (! needs_resharding || suggested_shard_count > current_shard_count ||
+	entry.new_num_shards < min_layout_shards) {
       return clean_up("reshard reduction no longer appropriate");
     }
 
