@@ -187,6 +187,8 @@ public:
   void set_atomic(const rgw_obj& obj, bool atomic);
   void set_prefetch_data(const rgw_obj& obj);
   void invalidate(const rgw_obj& obj);
+  // let a write under 'to' use the state read under 'from'
+  void copy_state(const rgw_obj& from, const rgw_obj& to);
 };
 
 // Enforce at compile time that RGWObjectCtx is neither copyable nor movable
