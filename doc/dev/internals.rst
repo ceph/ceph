@@ -103,6 +103,7 @@ RADOS and Object Store
    crush-msr
    blkin
    libs
+   tso
    osd-class-path
 
 OSD

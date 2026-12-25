@@ -24,6 +24,7 @@ set(lib_mon_srcs
   KVMonitor.cc
   NVMeofGwMon.cc
   NVMeofGwMap.cc
+  TSOMonitor.cc
   ../mds/MDSAuthCaps.cc
   ../mgr/mgr_commands.cc
   ../osd/OSDCap.cc
