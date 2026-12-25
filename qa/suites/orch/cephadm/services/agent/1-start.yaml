@@ -1,0 +1,31 @@
+# Three hosts, each running an agent once use_agent is on from bootstrap,
+# and two mgrs so the tests can fail over the active one (the agents then
+# report to the other mgr's endpoint).
+roles:
+- - host.a
+  - mon.a
+  - mgr.a
+  - osd.0
+  - client.0
+- - host.b
+  - mon.b
+  - mgr.b
+  - osd.1
+- - host.c
+  - mon.c
+  - osd.2
+overrides:
+  ceph:
+    conf:
+      mgr:
+        mgr/cephadm/use_agent: true
+    log-only-match:
+      - CEPHADM_
+    # Deliberately empty: an agent reported down, or a failed or stray
+    # daemon, while agents are redeployed, reconfigured or retargeted is a
+    # regression. Facets that raise health checks on purpose ignore those
+    # in their own overrides.
+    log-ignorelist: []
+tasks:
+- install:
+- cephadm:
