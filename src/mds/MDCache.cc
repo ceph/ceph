@@ -5347,6 +5347,15 @@ void MDCache::handle_cache_rejoin_ack(const cref_t<MMDSCacheRejoin> &ack)
         dout(10) << " got " << *dn << dendl;
       }
     }
+
+    // the auth acks every dentry it has; it dropped the ones left out
+    // because they are in a damaged dirfrag (rejoin_trim_undef_inodes())
+    for (auto it = dir->items.begin(); it != dir->items.end(); ) {
+      CDentry *dn = it->second;
+      ++it;
+      if (dn->state_test(CDentry::STATE_REJOINING))
+	rejoin_drop_unacked_dentry(dn);
+    }
   }
 
   for (const auto& in : refragged_inodes) {
@@ -5506,54 +5515,207 @@ void MDCache::handle_cache_rejoin_ack(const cref_t<MMDSCacheRejoin> &ack)
   }
 }
 
+/*
+ * Is anything but the cache hierarchy itself holding on to dn, or to what
+ * is below it?  remove_dentry(), remove_inode() and close_dirfrag() assert
+ * that nothing does.
+ */
+bool MDCache::rejoin_is_pinned(CDentry *dn)
+{
+  CDentry::linkage_t *dnl = dn->get_linkage();
+  CInode *in = dnl->is_primary() ? dnl->get_inode() : nullptr;
+
+  int refs = dn->get_num_ref() -
+    dn->get_num_ref(CDentry::PIN_REPLICATED) -
+    dn->get_num_ref(CDentry::PIN_DIRTY);
+  if (in && in->get_num_ref())
+    refs -= dn->get_num_ref(CDentry::PIN_INODEPIN);
+  if (refs > 0)
+    return true;
+  return in && rejoin_is_pinned(in);
+}
+
+bool MDCache::rejoin_is_pinned(CInode *in)
+{
+  // there is no one left to gather these for, as in remove_inode()
+  in->clear_scatter_dirty();
+
+  int refs = in->get_num_ref() -
+    in->get_num_ref(CInode::PIN_REPLICATED) -
+    in->get_num_ref(CInode::PIN_DIRTY) -
+    in->get_num_ref(CInode::PIN_DIRTYPARENT) -
+    in->get_num_ref(CInode::PIN_REMOTEPARENT);
+
+  auto&& ls = in->get_dirfrags();
+  for (const auto& dir : ls) {
+    if (dir->is_subtree_root())
+      return true;
+    // a referenced dirfrag pins its inode
+    if (dir->get_num_ref())
+      --refs;
+    if (dir->get_num_ref() -
+	dir->get_num_ref(CDir::PIN_REPLICATED) -
+	dir->get_num_ref(CDir::PIN_DIRTY) -
+	dir->get_num_ref(CDir::PIN_STICKY) -
+	dir->get_num_ref(CDir::PIN_CHILD) > 0)
+      return true;
+    for (const auto& p : dir->items) {
+      if (rejoin_is_pinned(p.second))
+	return true;
+    }
+  }
+  return refs > 0;
+}
+
+/*
+ * Take back what clients hold on dn and on what is below it.  Used by a
+ * survivor whose auth lost them, so there is no rank left to pass the caps
+ * on to: tell the clients that they are gone, as
+ * export_remaining_imported_caps() does.  There is no ack to wait for
+ * either, so nothing of it is rejoining any more.
+ */
+void MDCache::rejoin_drop_client_state(CDentry *dn)
+{
+  dn->state_clear(CDentry::STATE_REJOINING);
+  if (dn->is_any_leases()) {
+    mds->locker->revoke_client_leases(&dn->lock);
+    dn->remove_client_leases(mds->locker);
+  }
+
+  CDentry::linkage_t *dnl = dn->get_linkage();
+  if (!dnl->is_primary())
+    return;
+  CInode *in = dnl->get_inode();
+  in->state_clear(CInode::STATE_REJOINING);
+  while (in->is_any_caps()) {
+    auto& [client, cap] = *in->client_caps.begin();
+    dout(10) << " dropping caps of client." << client << " on " << *in << dendl;
+    auto m = make_message<MClientCaps>(CEPH_CAP_OP_EXPORT, in->ino(), 0,
+				       cap.get_cap_id(), cap.get_mseq(),
+				       mds->get_osd_epoch_barrier());
+    m->set_cap_peer(0, 0, 0, -1, 0);
+    mds->send_message_client_counted(m, cap.get_session());
+    in->remove_client_cap(client);
+  }
+
+  auto&& ls = in->get_dirfrags();
+  for (const auto& dir : ls) {
+    dir->state_clear(CDir::STATE_REJOINING);
+    for (const auto& p : dir->items)
+      rejoin_drop_client_state(p.second);
+  }
+}
+
+/*
+ * The auth of dn left it out of its rejoin ack: it is in a damaged
+ * dirfrag, and the auth dropped it (see rejoin_trim_undef_inodes()).
+ */
+void MDCache::rejoin_drop_unacked_dentry(CDentry *dn)
+{
+  rejoin_drop_client_state(dn);
+
+  if (rejoin_is_pinned(dn)) {
+    // A request holds it.  It is trimmed after that, and the auth ignores
+    // the expire, see is_rejoin_lost().
+    dout(0) << " keeping unacked " << *dn << ", still in use" << dendl;
+    return;
+  }
+
+  dout(10) << " dropping unacked " << *dn << dendl;
+  rejoin_remove_dentry(dn);
+}
+
 /**
  * rejoin_trim_undef_inodes() -- remove REJOINUNDEF flagged inodes
  *
- * FIXME: wait, can this actually happen?  a survivor should generate cache trim
- * messages that clean these guys up...
+ * The inodes left undefined after open_undef_inodes_dirfrags() sit in
+ * damaged dirfrags and can never be loaded.  Drop them, so that the rejoin
+ * ack does not send their empty inode bases to the ranks that replicate
+ * them; those ranks drop the dentries left out of the ack (see
+ * rejoin_drop_unacked_dentry()).
+ *
+ * Returns false if an undef inode has a subtree below it, or is auth pinned
+ * or locked by a request of another rank: it can't be dropped from here.
  */
-void MDCache::rejoin_trim_undef_inodes()
+bool MDCache::rejoin_trim_undef_inodes()
 {
   dout(10) << "rejoin_trim_undef_inodes" << dendl;
 
-  while (!rejoin_undef_inodes.empty()) {
-    auto p = rejoin_undef_inodes.begin();
-    CInode *in = *p;
-    rejoin_undef_inodes.erase(p);
-
-    in->clear_replica_map();
-    
-    // close out dirfrags
-    if (in->is_dir()) {
-      const auto&& dfls = in->get_dirfrags();
-      for (const auto& dir : dfls) {
-	dir->clear_replica_map();
-
-	for (auto &p : dir->items) {
-	  CDentry *dn = p.second;
-	  dn->clear_replica_map();
-
-	  dout(10) << " trimming " << *dn << dendl;
-	  dir->remove_dentry(dn);
-	}
-
-	dout(10) << " trimming " << *dir << dendl;
-	in->close_dirfrag(dir->dirfrag().frag);
-      }
-    }
-    
+  // the outermost undef inodes, the ones below go with them
+  std::vector<CDentry*> dns;
+  for (const auto& in : rejoin_undef_inodes) {
     CDentry *dn = in->get_parent_dn();
-    if (dn) {
-      dn->clear_replica_map();
-      dout(10) << " trimming " << *dn << dendl;
-      dn->dir->remove_dentry(dn);
-    } else {
-      dout(10) << " trimming " << *in << dendl;
-      remove_inode(in);
+    ceph_assert(dn);
+    if (dn->get_dir()->get_inode()->state_test(CInode::STATE_REJOINUNDEF))
+      continue;
+    if (rejoin_is_pinned(dn)) {
+      dout(0) << " cannot trim undef " << *dn << " " << *in
+	      << ", it or something below it is in use" << dendl;
+      return false;
     }
+    dns.push_back(dn);
   }
 
+  for (const auto& dn : dns)
+    rejoin_remove_dentry(dn);
   ceph_assert(rejoin_undef_inodes.empty());
+
+  for (const auto& dir : rejoin_undef_dirfrags) {
+    dout(10) << " leaving undef " << *dir << dendl;
+    dir->state_clear(CDir::STATE_REJOINUNDEF);
+  }
+  rejoin_undef_dirfrags.clear();
+  return true;
+}
+
+/// remove a dentry that is not rejoin_is_pinned(), with all that is below it
+void MDCache::rejoin_remove_dentry(CDentry *dn)
+{
+  dout(10) << " removing " << *dn << dendl;
+  CDir *dir = dn->get_dir();
+  CDentry::linkage_t *dnl = dn->get_linkage();
+  CInode *in = dnl->is_primary() ? dnl->get_inode() : nullptr;
+
+  dn->clear_replica_map();
+  if (!dnl->is_null())
+    dir->unlink_inode(dn, false);
+  if (in)
+    rejoin_remove_inode(in);
+  dir->remove_dentry(dn);
+}
+
+void MDCache::rejoin_remove_inode(CInode *in)
+{
+  dout(10) << " removing " << *in << dendl;
+
+  auto&& dfls = in->get_dirfrags();
+  for (const auto& dir : dfls) {
+    rejoin_undef_dirfrags.erase(dir);
+    dir->clear_replica_map();
+    for (auto it = dir->items.begin(); it != dir->items.end(); ) {
+      CDentry *dn = it->second;
+      ++it;
+      rejoin_remove_dentry(dn);
+    }
+    in->close_dirfrag(dir->get_frag());
+  }
+
+  for (auto it = in->remote_parents.begin(); it != in->remote_parents.end(); ) {
+    CDentry *remote_dn = *it;
+    ++it;
+    remote_dn->unlink_remote(remote_dn->get_linkage());
+  }
+
+  // don't leave a pointer to it for rejoin_send_acks()
+  rejoin_undef_inodes.erase(in);
+  rejoin_potential_updated_scatterlocks.erase(in);
+  for (auto& p : rejoin_unlinked_inodes)
+    p.second.erase(in);
+
+  if (mds->is_rejoin())
+    rejoin_lost_inodes.insert(in->ino());
+  in->clear_replica_map();
+  remove_inode(in);
 }
 
 void MDCache::rejoin_gather_finish() 
@@ -6365,6 +6527,12 @@ bool MDCache::open_undef_inodes_dirfrags()
     CInode *diri = dir->get_inode();
     if (diri->state_test(CInode::STATE_REJOINUNDEF))
       continue;
+    // a complete dirfrag has nothing more to load: it went bad, so
+    // the undef inodes in it can never be opened
+    if (dir->is_complete()) {
+      dout(10) << " skipping complete " << *dir << dendl;
+      continue;
+    }
     if (dir->state_test(CDir::STATE_REJOINUNDEF))
       ceph_assert(diri->dirfragtree.is_leaf(dir->get_frag()));
     if (p.second.first || p.second.second.empty()) {
@@ -6375,7 +6543,23 @@ bool MDCache::open_undef_inodes_dirfrags()
     if (!(++count % mds->heartbeat_reset_grace()))
       mds->heartbeat_reset();
   }
-  ceph_assert(gather.has_subs());
+
+  if (!gather.has_subs()) {
+    dout(0) << "open_undef_inodes_dirfrags " << rejoin_undef_inodes.size()
+	    << " inodes " << rejoin_undef_dirfrags.size()
+	    << " dirfrags under damaged dirfrags cannot be opened" << dendl;
+    mds->clog->warn() << rejoin_undef_inodes.size() << " inodes and "
+		      << rejoin_undef_dirfrags.size() << " dirfrags replicated"
+		      << " by other ranks are in damaged dirfrags and cannot be"
+		      << " opened, dropping them";
+    if (!rejoin_trim_undef_inodes()) {
+      mds->clog->error() << "cannot drop inodes in damaged dirfrags that"
+			 << " a subtree or a request of another rank needs";
+      mds->damaged();
+      ceph_abort();  // unreachable, damaged() respawns us
+    }
+    return false;
+  }
   gather.activate();
   return true;
 }
@@ -8045,6 +8229,11 @@ void MDCache::handle_cache_expire(const cref_t<MCacheExpire> &m)
       CInode *in = get_inode(q.first);
       unsigned nonce = q.second;
       
+      if (!in && is_rejoin_lost(q.first.ino)) {
+	dout(7) << " inode expire on " << q.first << " from mds." << from
+		<< ", lost with its dirfrag, ignoring" << dendl;
+	continue;
+      }
       if (!in) {
 	dout(0) << " inode expire on " << q.first << " from " << from 
 		<< ", don't have it" << dendl;
@@ -8099,6 +8288,11 @@ void MDCache::handle_cache_expire(const cref_t<MCacheExpire> &m)
 	    continue;
 	  }
 	}
+	if (!diri && is_rejoin_lost(q.first.ino)) {
+	  dout(7) << " dir expire on " << q.first << " from mds." << from
+		  << ", lost with its inode, ignoring" << dendl;
+	  continue;
+	}
 	dout(0) << " dir expire on " << q.first << " from " << from
 		<< ", don't have it" << dendl;
 	ceph_assert(dir);
@@ -8126,6 +8320,10 @@ void MDCache::handle_cache_expire(const cref_t<MCacheExpire> &m)
     for (const auto &pd : p.second.dentries) {
       dout(10) << " dn expires in dir " << pd.first << dendl;
       CInode *diri = get_inode(pd.first.ino);
+      if (!diri && is_rejoin_lost(pd.first.ino)) {
+	dout(7) << " lost with their inode, ignoring" << dendl;
+	continue;
+      }
       ceph_assert(diri);
       CDir *dir = diri->get_dirfrag(pd.first.frag);
       
@@ -8150,6 +8348,11 @@ void MDCache::handle_cache_expire(const cref_t<MCacheExpire> &m)
 	  dn = dir->lookup(p.first.first, p.first.second);
 	}
 
+	if (!dn && dir && dir->state_test(CDir::STATE_BADFRAG)) {
+	  dout(7) << "  dentry_expire on " << p.first.first << " from mds."
+		  << from << ", lost in damaged " << *dir << ", ignoring" << dendl;
+	  continue;
+	}
 	if (!dn) { 
 	  if (dir)
 	    dout(0) << "  missing dentry for " << p.first.first << " snap " << p.first.second << " in " << *dir << dendl;
@@ -9592,6 +9795,11 @@ int MDCache::open_ino_traverse_dir(inodeno_t ino, const cref_t<MMDSOpenIno> &m,
 	dn = dir->get_inode()->get_parent_dn();
 	dir = dn->get_dir();
       }
+      if (dir->is_complete()) {
+	dout(10) << " undef " << *diri << " in bad " << *dir << dendl;
+	err = -EIO;
+	break;
+      }
       _open_ino_fetch_dir(ino, m, i == 0, dir, dn->name);
       return 1;
     }
@@ -9626,6 +9834,11 @@ int MDCache::open_ino_traverse_dir(inodeno_t ino, const cref_t<MMDSOpenIno> &m,
       if (dir->is_auth()) {
 	if (dnl && dnl->is_primary() &&
 	    dnl->get_inode()->state_test(CInode::STATE_REJOINUNDEF)) {
+	  if (dir->is_complete()) {
+	    dout(10) << " undef " << *dnl->get_inode() << " in bad " << *dir << dendl;
+	    err = -EIO;
+	    break;
+	  }
 	  dout(10) << " fetching undef " << *dnl->get_inode() << dendl;
 	  _open_ino_fetch_dir(ino, m, i == 0, dir, name);
 	  return 1;
@@ -14849,13 +15062,15 @@ void MDCache::dispatch_lock_path(const MDRequestRef& mdr)
       return;
     }
     lps.in = in;
+
+    // since we have our inode, let's drop all locks from the traversal,
+    // because ideally, we only want to hold the locks from the command.
+    // Not again when acquire_locks() below retries: that would give back
+    // a remote xlock each time that it is granted, and ask for it forever.
+    mds->locker->drop_locks(mdr.get());
+
+    mdr->mark_event("acquired target inode");
   }
-
-  // since we have our inode, let's drop all locks from the traversal,
-  // because ideally, we only want to hold the locks from the command
-  mds->locker->drop_locks(mdr.get());
-
-  mdr->mark_event("acquired target inode");
 
   MutationImpl::LockOpVec lov;
   for (const auto &lock : lps.config.locks) {

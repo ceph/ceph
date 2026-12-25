@@ -740,3 +740,243 @@ class TestDamageExport(CephFSTestCase):
         # Migrator.cc: FAILED ceph_assert(dir->get_projected_version() == dir->get_version())
         self.assertEqual(rank0['gid'], self.fs.get_rank(rank=0)['gid'],
                          "rank 0 restarted while exporting")
+
+
+class TestDamageRejoin(CephFSTestCase):
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 1
+
+    def _assert_dirfrag_damaged(self, ino, rank=0):
+        damage = self.fs.rank_tell(["damage", "ls"], rank=rank)
+        self.assertTrue(any(d['damage_type'] == "dir_frag" and d['ino'] == ino
+                            for d in damage), f"no dir_frag damage entry: {damage}")
+
+    def _setup_replica(self):
+        """
+        Have rank 1 replicate d0/f, which rank 0 is the auth of.
+        Returns the inode numbers of d0 and d0/f.
+        """
+
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        # an empty directory is never exported, so give d1 an entry first
+        self.mount_a.run_shell_payload("mkdir d0 d1 && touch d1/keep")
+        self.mount_a.setfattr("d1", "ceph.dir.pin", "1")
+        self._wait_subtrees([('/d1', 1)], status=status, rank=1)
+
+        # the hard link makes rank 1 replicate d0/f from rank 0
+        self.mount_a.run_shell_payload("touch d0/f && ln d0/f d1/link && stat d1/link")
+        d0_ino = self.mount_a.path_to_ino("d0")
+        f_ino = self.mount_a.path_to_ino("d0/f")
+        self._dump_f(f_ino)
+        return d0_ino, f_ino
+
+    def _dump_f(self, f_ino):
+        return self.fs.rank_tell(["dump", "inode", str(f_ino)], rank=1)
+
+    def _have_f(self, f_ino):
+        try:
+            return bool(self._dump_f(f_ino))
+        except CommandFailedError:
+            return False
+
+    def _flush_rank0(self):
+        self.fs.flush(rank=0)
+        time.sleep(5)
+        self.fs.flush(rank=0)
+
+    def _fail_rank0_missing_dirfrag(self, d0_ino):
+        self.fs.set_joinable(False)
+        self.fs.rank_fail(rank=0)
+        self.wait_until_true(lambda: 0 in self.fs.get_mds_map()['failed'],
+                             timeout=30)
+        self.fs.radosm(["rm", "{0:x}.00000000".format(d0_ino)])
+        self.fs.set_joinable(True)
+
+    def _assert_recovered(self, d0_ino, rank1_gid):
+        self.fs.wait_for_state('up:active', rank=0, timeout=180)
+        # rank 1 has handled the rejoin ack once it answers this
+        self.fs.wait_for_daemons(timeout=60)
+        self.fs.rank_tell(["get", "subtrees"], rank=1)
+        self.assertEqual(rank1_gid, self.fs.get_rank(rank=1)['gid'],
+                         "rank 1 restarted while rank 0 recovered")
+        self._assert_dirfrag_damaged(d0_ino)
+
+    def _drop_rank1_cache(self, f_ino):
+        """
+        Have rank 1 trim d0/f, and so send a cache expire to rank 0.
+        """
+        def trimmed():
+            self.fs.rank_tell(["cache", "drop", "10"], rank=1)
+            return not self._have_f(f_ino)
+        self.fs.flush(rank=1)
+        self.wait_until_true(trimmed, timeout=60)
+
+    def _rejoin_undef_inode_missing_dirfrag(self, prefetch):
+        """
+        That a rank whose dirfrag object is missing can still rejoin when a
+        surviving rank holds replicas of inodes in that dirfrag, so that
+        they are rejoined as undefined inodes that cannot be loaded.
+        """
+
+        self.config_set('mds', 'mds_dir_prefetch', prefetch)
+        d0_ino, _ = self._setup_replica()
+        self.mount_a.umount_wait()
+        self._flush_rank0()
+        gid = self.fs.get_rank(rank=1)['gid']
+        self._fail_rank0_missing_dirfrag(d0_ino)
+
+        # rank 0 crashed on ceph_assert(!is_complete()) in CDir::fetch(), or
+        # kept fetching the missing object, and never got out of up:rejoin;
+        # and rank 1 must not take the empty inode of d0/f from the rejoin
+        # ack of rank 0
+        self._assert_recovered(d0_ino, gid)
+
+        # d0/f is lost with its dirfrag: the hard link to it is dangling
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell_payload("ls d1")
+        p = self.mount_a.run_shell_payload("stat d1/link", timeout=60,
+                                           check_status=False)
+        self.assertNotEqual(p.exitstatus, 0)
+        self.fs.wait_for_daemons(timeout=60)
+
+    def test_rejoin_undef_inode_missing_dirfrag(self):
+        self._rejoin_undef_inode_missing_dirfrag("true")
+
+    def test_rejoin_undef_inode_missing_dirfrag_no_prefetch(self):
+        self._rejoin_undef_inode_missing_dirfrag("false")
+
+    def test_rejoin_undef_inode_client_caps(self):
+        """
+        That a surviving rank can drop its replica of an inode in a missing
+        dirfrag while a client has caps on it.
+        """
+
+        d0_ino, f_ino = self._setup_replica()
+        # a fresh session has no caps from rank 0 on d0/f
+        self.mount_a.remount()
+        p = self.mount_a.open_background("d1/link", write=False)
+        self.wait_until_true(lambda: self._dump_f(f_ino)['client_caps'],
+                             timeout=30)
+        self._flush_rank0()
+        gid = self.fs.get_rank(rank=1)['gid']
+        self._fail_rank0_missing_dirfrag(d0_ino)
+        self._assert_recovered(d0_ino, gid)
+        self.assertFalse(self._have_f(f_ino))
+        # the client's session goes on
+        self.mount_a.run_shell_payload("ls d1 && touch d1/new d0/../new",
+                                       timeout=60)
+        self.mount_a.kill_background(p)
+
+    def test_rejoin_undef_inode_replica_in_use(self):
+        """
+        That a surviving rank keeps its replica of an inode in a missing
+        dirfrag while a request uses it, and that the recovered rank ignores
+        the expire of it later on.
+        """
+
+        d0_ino, f_ino = self._setup_replica()
+        self.mount_a.umount_wait()
+        self._flush_rank0()
+        op = self.fs.rank_tell(["lock", "path", "/d0/f", "auth:r", "--await"],
+                               rank=1)
+        gid = self.fs.get_rank(rank=1)['gid']
+        self._fail_rank0_missing_dirfrag(d0_ino)
+        self._assert_recovered(d0_ino, gid)
+        self.assertTrue(self._have_f(f_ino))
+
+        rank0_gid = self.fs.get_rank(rank=0)['gid']
+        self.fs.kill_op(self._reqid_tostr(op['reqid']), rank=1)
+        self._drop_rank1_cache(f_ino)
+        # a round trip after the expire
+        self.fs.flush(rank=0)
+        self.fs.wait_for_daemons(timeout=60)
+        self.assertEqual(rank0_gid, self.fs.get_rank(rank=0)['gid'],
+                         "rank 0 restarted after the expire")
+
+    def test_rejoin_undef_inode_expire_before_ack(self):
+        """
+        That a rank ignores the expire of an inode that it dropped with its
+        missing dirfrag, but did not leave out of a rejoin ack yet.
+        """
+
+        d0_ino, f_ino = self._setup_replica()
+        self.mount_a.umount_wait()
+        self._flush_rank0()
+        gid = self.fs.get_rank(rank=1)['gid']
+        self.config_set('mds', 'mds_debug_rejoin_ack_delay', 45)
+        self._fail_rank0_missing_dirfrag(d0_ino)
+
+        self.fs.wait_for_state('up:rejoin', rank=0, timeout=60)
+
+        def damaged():
+            damage = self.fs.rank_tell(["damage", "ls"], rank=0)
+            return any(d['ino'] == d0_ino for d in damage)
+        self.wait_until_true(damaged, timeout=30)
+        rank0_gid = self.fs.get_rank(rank=0)['gid']
+        self._drop_rank1_cache(f_ino)
+        self.assertEqual('up:rejoin', self.fs.get_rank(rank=0)['state'],
+                         "the expire came after the rejoin ack")
+        self._assert_recovered(d0_ino, gid)
+        self.assertEqual(rank0_gid, self.fs.get_rank(rank=0)['gid'],
+                         "rank 0 restarted after the expire")
+
+    def test_rejoin_undef_inode_remote_auth_pin(self):
+        """
+        That a rank is marked damaged, instead of every daemon that takes it
+        over crashing, when a request of a surviving rank has auth pinned an
+        inode in its missing dirfrag.
+        """
+
+        d0_ino, _ = self._setup_replica()
+        self.mount_a.umount_wait()
+        self._flush_rank0()
+        op = self.fs.rank_tell(["lock", "path", "/d0/f", "auth:x", "--await"],
+                               rank=1)
+        self._fail_rank0_missing_dirfrag(d0_ino)
+        self.wait_until_true(lambda: 0 in self.fs.get_mds_map()['damaged'],
+                             timeout=120)
+
+        # it can be repaired once the request is gone
+        self.fs.kill_op(self._reqid_tostr(op['reqid']), rank=1)
+        self.run_ceph_cmd('mds', 'repaired', f'{self.fs.name}:0')
+        self.fs.wait_for_state('up:active', rank=0, timeout=180)
+        self.fs.wait_for_daemons(timeout=60)
+        self._assert_dirfrag_damaged(d0_ino)
+
+    def _open_file_missing_dirfrag(self, prefetch):
+        """
+        That a rank recovers when a client holds a file open whose parent
+        dirfrag object is missing.
+        """
+
+        self.config_set('mds', 'mds_dir_prefetch', prefetch)
+        self.fs.set_max_mds(1)
+        self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell_payload("mkdir d")
+        d_ino = self.mount_a.path_to_ino("d")
+        p = self.mount_a.open_background("d/f")
+
+        self.fs.rank_tell(["flush", "journal"], rank=0)
+        time.sleep(5)
+        self.fs.rank_tell(["flush", "journal"], rank=0)
+
+        self.fs.fail()
+        self.fs.radosm(["rm", "{0:x}.00000000".format(d_ino)])
+        self.fs.set_joinable()
+
+        # the open-file prefetch and the client's cap reconnect both open
+        # the file's inode by traversing the missing dirfrag
+        self.fs.wait_for_state('up:active', rank=0, timeout=120)
+        self.fs.wait_for_daemons(timeout=60)
+        self._assert_dirfrag_damaged(d_ino)
+
+        self.mount_a.kill_background(p)
+
+    def test_open_file_missing_dirfrag(self):
+        self._open_file_missing_dirfrag("true")
+
+    def test_open_file_missing_dirfrag_no_prefetch(self):
+        self._open_file_missing_dirfrag("false")

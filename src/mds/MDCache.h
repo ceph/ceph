@@ -1358,7 +1358,17 @@ private:
   void handle_cache_rejoin_ack(const cref_t<MMDSCacheRejoin> &m);
   void rejoin_send_acks();
   void rejoin_send_acks_and_finish();
-  void rejoin_trim_undef_inodes();
+  bool rejoin_trim_undef_inodes();
+  void rejoin_drop_unacked_dentry(CDentry *dn);
+  void rejoin_drop_client_state(CDentry *dn);
+  bool rejoin_is_pinned(CDentry *dn);
+  bool rejoin_is_pinned(CInode *in);
+  void rejoin_remove_dentry(CDentry *dn);
+  void rejoin_remove_inode(CInode *in);
+  /// did the rejoin drop this inode, which other ranks may still replicate?
+  bool is_rejoin_lost(inodeno_t ino) const {
+    return rejoin_lost_inodes.count(ino);
+  }
   void maybe_send_pending_rejoins() {
     rejoin_send_rejoins_if_pending();
   }
@@ -1483,6 +1493,9 @@ private:
   int cap_imports_num_opening = 0;
 
   std::set<CInode*> rejoin_undef_inodes;
+  // dropped by rejoin_trim_undef_inodes().  A replica may still be used and
+  // expired much later, so these are kept.
+  std::set<inodeno_t> rejoin_lost_inodes;
   std::set<CInode*> rejoin_potential_updated_scatterlocks;
   std::set<CDir*>   rejoin_undef_dirfrags;
   std::map<mds_rank_t, std::set<CInode*> > rejoin_unlinked_inodes;
