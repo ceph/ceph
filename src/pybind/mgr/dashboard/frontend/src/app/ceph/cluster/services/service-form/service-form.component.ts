@@ -63,6 +63,15 @@ export class ServiceFormComponent extends CdForm implements OnInit {
   readonly SNMP_ENGINE_ID_PATTERN = /^[0-9A-Fa-f]{10,64}/g;
   readonly INGRESS_SUPPORTED_SERVICE_TYPES = ['rgw', 'nfs'];
   readonly SMB_CONFIG_URI_PATTERN = /^(http:|https:|rados:|rados:mon-config-key:)/;
+  readonly SMB_FORM_SPEC_KEYS = [
+    'cluster_id',
+    'config_uri',
+    'features',
+    'join_sources',
+    'user_sources',
+    'custom_dns',
+    'include_ceph_users'
+  ];
   readonly OAUTH2_ISSUER_URL_PATTERN =
     /^(https?:\/\/)?([a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+)(:[0-9]{1,5})?(\/.*)?$/;
   readonly SSL_CIPHERS_PATTERN = /^[a-zA-Z0-9\-:]+$/;
@@ -134,6 +143,8 @@ export class ServiceFormComponent extends CdForm implements OnInit {
   hostsAndLabels$: Observable<{ hosts: { content: string }[]; labels: { content: string }[] }>;
   currentCertificate: CephServiceCertificate = null;
   currentSpecCertificateSource: string = null;
+  smbPreservedSpec: object = {};
+  smbPreservedFeatures: string[] = [];
 
   constructor(
     public actionLabels: ActionLabelsI18n,
@@ -959,20 +970,17 @@ export class ServiceFormComponent extends CdForm implements OnInit {
               }
               break;
             case 'smb':
-              const smbSpecKeys = [
-                'cluster_id',
-                'config_uri',
-                'features',
-                'join_sources',
-                'user_sources',
-                'custom_dns',
-                'include_ceph_users'
-              ];
-              smbSpecKeys.forEach((key) => {
+              this.smbPreservedSpec = _.omit(response[0].spec ?? {}, this.SMB_FORM_SPEC_KEYS);
+              this.SMB_FORM_SPEC_KEYS.forEach((key) => {
                 if (key === 'features') {
+                  this.smbPreservedFeatures = [];
                   if (response[0].spec?.features) {
-                    response[0].spec.features.forEach((feature) => {
-                      this.serviceForm.get(`features.${feature}`).setValue(true);
+                    response[0].spec.features.forEach((feature: string) => {
+                      if (this.smbFeaturesList.includes(feature)) {
+                        this.serviceForm.get(`features.${feature}`).setValue(true);
+                      } else {
+                        this.smbPreservedFeatures.push(feature);
+                      }
                     });
                   }
                 } else {
@@ -1635,12 +1643,21 @@ export class ServiceFormComponent extends CdForm implements OnInit {
         break;
 
       case 'smb':
+        if (this.editing) {
+          Object.assign(serviceSpec, this.smbPreservedSpec);
+        }
         serviceSpec['cluster_id'] = values['cluster_id']?.trim();
         serviceSpec['config_uri'] = values['config_uri']?.trim();
         for (const feature in values['features']) {
           if (values['features'][feature]) {
             (serviceSpec['features'] = serviceSpec['features'] || []).push(feature);
           }
+        }
+        if (this.editing && this.smbPreservedFeatures.length) {
+          serviceSpec['features'] = [
+            ...(serviceSpec['features'] || []),
+            ...this.smbPreservedFeatures
+          ];
         }
         serviceSpec['custom_dns'] = values['custom_dns']?.map((customDns: string) => {
           return customDns.trim();
