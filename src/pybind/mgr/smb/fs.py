@@ -1,6 +1,7 @@
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
 
 import contextlib
+import errno
 import logging
 import posixpath
 import stat
@@ -9,9 +10,12 @@ import time
 import cephfs
 from mgr_util import CephfsClient, Module_T, open_filesystem
 
-from .proto import MonCommandIssuer
+from .proto import MonCommandIssuer, Simplified
 
 log = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from .resources import Share
 
 
 class AuthorizationGrantError(ValueError):
@@ -48,7 +52,47 @@ class FileSystemAuthorizer:
 
 
 class CephFSSubvolumeResolutionError(KeyError):
-    pass
+    def __init__(
+        self,
+        msg: str,
+        *,
+        resource: Optional['Share'] = None,
+        subvolume_id: str = '',
+        subvolumegroup: str = '',
+    ) -> None:
+        super().__init__(msg)
+        self.msg = msg
+        self.resource = resource
+        self.subvolume_id = subvolume_id
+        self.subvolumegroup = subvolumegroup
+
+    @property
+    def success(self) -> bool:
+        return False
+
+    def to_simplified(self) -> Simplified:
+        result: Simplified = {
+            'msg': self.msg,
+            'success': self.success,
+        }
+        if self.resource is not None:
+            result['cluster_id'] = self.resource.cluster_id
+            result['share_id'] = self.resource.share_id
+        if self.subvolume_id:
+            result['subvolume_id'] = self.subvolume_id
+        if self.subvolumegroup:
+            result['subvolumegroup'] = self.subvolumegroup
+
+        return result
+
+    def mgr_return_value(self) -> int:
+        return -errno.EAGAIN
+
+    def mgr_status_value(self) -> str:
+        return self.msg
+
+    def __str__(self) -> str:
+        return self.msg
 
 
 class _FSHandle:
