@@ -80,6 +80,18 @@ class WebCacheTest : public ::testing::Test {
     }
     return *_uut->_sieve_hand->key;
   }
+  bool sieve_hand_in_queue() const {
+    if (_uut->_sieve_hand == nullptr) {
+      return false;
+    }
+    for (const auto& node : _uut->_sieve_queue) {
+      if (&node == _uut->_sieve_hand) {
+        return true;
+      }
+    }
+    return false;
+  }
+  bool sieve_hand_is_null() const { return _uut->_sieve_hand == nullptr; }
 };
 
 TEST_F(WebCacheTest, AddReturnsGreaterZeroTs) {
@@ -443,6 +455,48 @@ TEST_F(WebCacheTest, SieveAllVisited) {
   _uut->add("a", a_valptr);
   _uut->add("b", a_valptr);
   _uut->add("c", a_valptr);
+
+  // The hand must stay on a real node after visiting the whole queue.
+  ASSERT_THAT(sieve_queue_keys(), ::testing::ElementsAre("c", "b"));
+  ASSERT_TRUE(sieve_hand_in_queue());
+  ASSERT_EQ(sieve_hand_key(), "b");
+
+  _uut->add("b", a_valptr);
+  _uut->add("d", a_valptr);
+  ASSERT_THAT(sieve_queue_keys(), ::testing::ElementsAre("d", "b"));
+  ASSERT_TRUE(sieve_hand_in_queue());
+}
+
+TEST_F(WebCacheTest, SieveEvictHeadWrapsHandToTail) {
+  reset_cache(3);
+  _uut->add("a", a_valptr);
+  _uut->add("b", a_valptr);
+  _uut->add("c", a_valptr);
+  _uut->add("a", a_valptr);
+  _uut->add("b", a_valptr);
+  // Hand walks past the visited tail entries and evicts the head.
+  _uut->add("d", a_valptr);
+
+  ASSERT_THAT(sieve_queue_keys(), ::testing::ElementsAre("d", "b", "a"));
+  ASSERT_TRUE(sieve_hand_in_queue());
+  ASSERT_EQ(sieve_hand_key(), "a");
+}
+
+TEST_F(WebCacheTest, SieveEvictOnlyNodeClearsHand) {
+  reset_cache(1);
+  _uut->add("a", a_valptr);
+  _uut->add("a", a_valptr);
+  _uut->add("b", a_valptr);
+
+  ASSERT_THAT(sieve_queue_keys(), ::testing::ElementsAre("b"));
+  ASSERT_EQ(sieve_hand_key(), "b");
+  ASSERT_TRUE(sieve_hand_is_null());
+
+  _uut->add("b", a_valptr);
+  _uut->add("c", a_valptr);
+  ASSERT_THAT(sieve_queue_keys(), ::testing::ElementsAre("c"));
+  ASSERT_EQ(sieve_hand_key(), "c");
+  ASSERT_TRUE(sieve_hand_is_null());
 }
 
 class WebCacheConcurrencyTest : public WebCacheTest {

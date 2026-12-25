@@ -265,36 +265,39 @@ WebCache<Key, Value>::Node* WebCache<Key, Value>::sieve_evict() {
   if (_sieve_queue.empty()) {
     return nullptr;
   }
-  if (_sieve_hand == nullptr) {
-    _sieve_hand = &_sieve_queue.back();
-  }
-  Node* result = nullptr;
-  const size_t queue_size_before = _sieve_queue.size();
 
-  auto hand = _sieve_queue.iterator_to(*_sieve_hand);
-  const auto rev_it = typename SieveQueue::reverse_iterator(std::next(hand));
-  for (auto it = rev_it; it != _sieve_queue.rend(); ++it) {
-    Node& node = (*it);
-    if (node.visited) {
-      node.visited = false;
-      --hand;
+  const size_t queue_size_before = _sieve_queue.size();
+  auto hand = (_sieve_hand == nullptr)
+      ? std::prev(_sieve_queue.end())
+      : _sieve_queue.iterator_to(*_sieve_hand);
+
+  // Wrap at begin() instead of advancing onto the intrusive list's sentinel.
+  for (size_t scanned = 0;
+       scanned < queue_size_before && hand->visited;
+       ++scanned) {
+    hand->visited = false;
+    if (hand == _sieve_queue.begin()) {
+      hand = std::prev(_sieve_queue.end());
     } else {
-      hand = std::prev(_sieve_queue.erase(std::next(it).base()));
-      result = &node;
-      break;
+      --hand;
     }
   }
-  // every node was visited. we need still need to evict the tail
-  if (result == nullptr) {
-    result = &_sieve_queue.back();
-    _sieve_queue.pop_back();
+
+  Node* const result = &*hand;
+  Node* next_hand = nullptr;
+  if (queue_size_before > 1) {
+    next_hand = (hand == _sieve_queue.begin())
+        ? &_sieve_queue.back()
+        : &*std::prev(hand);
   }
 
+  _sieve_queue.erase(hand);
+  _sieve_hand = next_hand;
+
   ceph_assertf(
-      queue_size_before == 0 || (queue_size_before - _sieve_queue.size()) == 1,
+      (queue_size_before - _sieve_queue.size()) == 1,
       "%d -> %d capacity:%d", queue_size_before, _sieve_queue.size(),
       _capacity);
-  _sieve_hand = (hand == _sieve_queue.begin()) ? &_sieve_queue.back() : &*hand;
   return result;
 }
 
