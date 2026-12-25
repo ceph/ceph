@@ -967,6 +967,16 @@ public:
         drain_all();
 	return set_cr_error(get_ret_status());
       }
+      // a section with no local handler (added in a newer release on the
+      // master) can't be stored here
+      std::erase_if(sections, [this](const string& section) {
+        if (sync_env->store->ctl()->meta.mgr->get_handler(section)) {
+          return false;
+        }
+        tn->log(0, SSTR("WARNING: skipping metadata section " << section
+                        << ": no local handler"));
+        return true;
+      });
       rearrange_sections();
       sections_iter = sections.begin();
       for (; sections_iter != sections.end(); ++sections_iter) {
@@ -1005,13 +1015,9 @@ public:
             tn->log(20, SSTR("list metadata: section=" << *sections_iter << " key=" << *iter));
             string s = *sections_iter + ":" + *iter;
             int shard_id;
-	    rgw::sal::RadosStore* store = sync_env->store;
-            int ret = store->ctl()->meta.mgr->get_shard_id(*sections_iter, *iter, &shard_id);
-            if (ret < 0) {
-              tn->log(0, SSTR("ERROR: could not determine shard id for " << *sections_iter << ":" << *iter));
-              ret_status = ret;
-              break;
-            }
+            // the master's mdlog shard of section:key
+            string oid;
+            rgw_shard_name("", num_shards, s, oid, &shard_id);
             if (!entries_index->append(s, shard_id)) {
               break;
             }
