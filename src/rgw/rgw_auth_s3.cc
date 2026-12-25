@@ -188,6 +188,68 @@ static inline void get_v2_qs_map(const req_info& info,
   }
 }
 
+namespace rgw::auth::s3 {
+
+bool is_v2_string_to_sign_ambiguous(const DoutPrefixProvider* dpp,
+                                    const req_info& info,
+                                    const bool qsr)
+{
+  if (qsr) {
+    /* The date line is Expires as sent, while get_auth_data_v2() reads the
+     * expiry with atoll(), which stops at the first non-digit. Anything after
+     * the digits would read as the x-amz- lines that follow the date line. */
+    const std::string& expires = info.args.get("Expires");
+    if (expires.empty() ||
+        expires.find_first_not_of("0123456789") != std::string::npos) {
+      ldpp_dout(dpp, 5) << "SigV2: Expires is not a decimal number" << dendl;
+      return true;
+    }
+
+    /* Each signed query parameter becomes a decoded "name:value" line. A
+     * colon in the name, or a line break in the name or the value, would let
+     * one parameter read as other lines. */
+    meta_map_t qs_map;
+    get_v2_qs_map(info, qs_map);
+    for (const auto& [name, val] : qs_map) {
+      if (name.find_first_of(":\r\n") != std::string::npos ||
+          val.find_first_of("\r\n") != std::string::npos) {
+        ldpp_dout(dpp, 5) << "SigV2: colon or line break in a signed query "
+                          << "parameter" << dendl;
+        return true;
+      }
+    }
+  }
+
+  /* get_canon_resource() joins the decoded sub-resource values with '&', so
+   * a value holding "&versionId=..." would read as a versionId sub-resource. */
+  const auto is_signed = [](std::string_view name) {
+    return std::any_of(std::begin(signed_subresources),
+                       std::end(signed_subresources),
+                       [name](const char* s) { return name == s; });
+  };
+  for (const auto& [name, val] : info.args.get_sub_resources()) {
+    if (!is_signed(name)) {
+      continue;
+    }
+    for (auto amp = val.find('&'); amp != std::string::npos;
+         amp = val.find('&', amp + 1)) {
+      const auto start = amp + 1;
+      const auto end = val.find_first_of("=&", start);
+      const auto next = std::string_view(val).substr(
+          start, end == std::string::npos ? std::string::npos : end - start);
+      if (is_signed(next)) {
+        ldpp_dout(dpp, 5) << "SigV2: the " << name << " value holds the "
+                          << "sub-resource " << next << dendl;
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+} // namespace rgw::auth::s3
+
 /*
  * get the header authentication  information required to
  * compute a request's signature
