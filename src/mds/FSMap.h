@@ -328,6 +328,12 @@ public:
     erase_if(mds_roles, [&](const auto& r) {
       return std::find(allowed.begin(), allowed.end(), fs_name_from_gid(r.first)) == allowed.end();
     });
+
+    // If the default (legacy) file system was filtered out, don't leave a
+    // dangling fscid behind
+    if (!filesystem_exists(legacy_client_fscid)) {
+      legacy_client_fscid = FS_CLUSTER_ID_NONE;
+    }
   }
 
   void set_enable_multiple(const bool v)
