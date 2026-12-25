@@ -200,12 +200,45 @@ def rm_nonascii_chars(var):
     var = var.replace(b'\xe2\x80\x99', b'\'')
     return var
 
+
+class PipeStdin(object):
+    """
+    The stdin pipe of a command run with stdin=PIPE.  Like teuthology's
+    paramiko ChannelFile, it takes str (written as UTF-8) as well as bytes.
+    """
+    def __init__(self, f):
+        self._f = f
+
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        return self._f.write(data)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def __getattr__(self, name):
+        return getattr(self._f, name)
+
+
 class LocalRemoteProcess(object):
-    def __init__(self, args, subproc, check_status, stdout, stderr, usr_args):
+    def __init__(self, args, subproc, check_status, stdout, stderr, usr_args,
+                 stdin_pipe=False):
         self.args = args
         self.subproc = subproc
-        self.stdin = subproc.stdin
-        self.stdout = stdout
+        # the caller asked for stdin=PIPE and closes it itself
+        self.stdin_pipe = stdin_pipe
+        if stdin_pipe and subproc.stdin is not None:
+            self.stdin = PipeStdin(subproc.stdin)
+        else:
+            self.stdin = subproc.stdin
+        # the caller asked for stdout=PIPE and reads it itself: give it the
+        # pipe, as teuthology does
+        self.stdout_pipe = (stdout is PIPE or
+                            (isinstance(stdout, int) and
+                             stdout == subprocess.PIPE))
+        self.stdout = subproc.stdout if self.stdout_pipe else stdout
         self.stderr = stderr
         self.usr_args = usr_args
         # this variable is meant for instance of this class named fuse_daemon.
@@ -218,6 +251,8 @@ class LocalRemoteProcess(object):
         self.exitstatus = self.returncode = None
 
     def _write_stdout(self, out):
+        if self.stdout_pipe:
+            return
         if isinstance(self.stdout, StringIO):
             self.stdout.write(out.decode(errors='ignore'))
         elif self.stdout is None:
@@ -232,6 +267,18 @@ class LocalRemoteProcess(object):
             pass
         else:
             self.stderr.write(err)
+
+    def _communicate(self, timeout=None):
+        # communicate() would read a piped stdout to its end and leave
+        # nothing for the caller to read
+        if self.stdout_pipe:
+            self.subproc.stdout = None
+        try:
+            out, err = self.subproc.communicate(timeout=timeout)
+        finally:
+            if self.stdout_pipe:
+                self.subproc.stdout = self.stdout
+        return (b'' if out is None else out), err
 
     def _handle_subprocess_output(self, output, stream):
         if isinstance(stream, StringIO):
@@ -254,7 +301,17 @@ class LocalRemoteProcess(object):
             else:
                 return
 
-        out, err = self.subproc.communicate(timeout=timeout)
+        # Like teuthology, leave stdin open while waiting if the caller
+        # asked for stdin=PIPE: communicate() would close it first, and a
+        # command run under stdin-killer takes that EOF as the caller
+        # being gone and is killed 5 seconds later.
+        keep_stdin = self.stdin_pipe and self.stdin is not None
+        if keep_stdin:
+            self.subproc.stdin = None
+        out, err = self._communicate(timeout=timeout)
+        if keep_stdin:
+            self.stdin.close()
+            self.stdin = None
         out = self._handle_subprocess_output(out, self.stdout)
         err = self._handle_subprocess_output(err, self.stderr)
         self._write_stdout(out)
@@ -276,7 +333,7 @@ class LocalRemoteProcess(object):
             return True
 
         if self.subproc.poll() is not None:
-            out, err = self.subproc.communicate()
+            out, err = self._communicate()
             self._write_stdout(out)
             self._write_stderr(err)
 
@@ -510,7 +567,9 @@ sudo() {
 
         proc = LocalRemoteProcess(
             args, subproc, check_status,
-            stdout, stderr, usr_args
+            stdout, stderr, usr_args,
+            stdin_pipe=(stdin is PIPE or
+                        (isinstance(stdin, int) and stdin == subprocess.PIPE))
         )
 
         if wait:
@@ -644,13 +703,20 @@ class LocalCephFSMount():
     def get_keyring_path(self):
         # This is going to end up in a config file, so use an absolute path
         # to avoid assumptions about daemons' pwd
-        keyring_path = "./client.{0}.keyring".format(self.client_id)
-        try:
-            os.stat(keyring_path)
-        except OSError:
-            return os.path.join(os.getcwd(), 'keyring')
-        else:
+        keyring_path = os.path.join(os.getcwd(),
+                                    f"client.{self.client_id}.keyring")
+        if os.path.exists(keyring_path):
             return keyring_path
+        # The cluster keyring holds client.admin and the clients that
+        # LocalContext added.  Any other client gets a file of its own:
+        # a test that writes the client's keyring to this path (e.g.
+        # TestSessionMap._configure_auth) must not overwrite the
+        # cluster keyring, or every later ceph command fails with EACCES.
+        shared_path = os.path.join(os.getcwd(), 'keyring')
+        with open(shared_path) as f:
+            if f"[client.{self.client_id}]" in f.read():
+                return shared_path
+        return keyring_path
 
     @property
     def _prefix(self):
@@ -850,6 +916,21 @@ class LocalCephManager(CephManager):
     def get_ceph_cmd(self, **kwargs):
         return [CEPH_CMD]
 
+    def run_ceph_w(self, watch_channel=None):
+        """
+        CephManager.run_ceph_w() runs "sudo daemon-helper kill ceph ..." and
+        only the first word of a command is looked up in the build's bin/,
+        so it would run an installed ceph, if any, against another cluster.
+        Run the build's ceph.  daemon-helper kills it once the caller
+        closes stdin.
+        """
+        args = ['daemon-helper', 'kill', CEPH_CMD, '-w']
+        if watch_channel is not None:
+            args.append("--watch-channel")
+            args.append(watch_channel)
+        return self.controller.run(args=args, wait=False, stdout=StringIO(),
+                                   stdin=PIPE)
+
     def find_remote(self, daemon_type, daemon_id):
         """
         daemon_type like 'mds', 'osd'
@@ -954,6 +1035,14 @@ class LocalMDSCluster(LocalCephCluster, tasks.cephfs.filesystem.MDSClusterBase):
     @property
     def mds_daemons(self):
         return self._mds_daemons
+
+    def get_config(self, key, service_type=None):
+        # LocalCephCluster.get_config() always asks mds.a, which some tests
+        # stop: ask a running MDS, as MDSClusterBase.get_config() does
+        if service_type == 'mds':
+            return tasks.cephfs.filesystem.MDSClusterBase.get_config(
+                self, key, service_type)
+        return super().get_config(key, service_type)
 
     def clear_firewall(self):
         # FIXME: unimplemented
@@ -1460,12 +1549,18 @@ def exec_test():
 
     # Fire up the Ceph cluster if the user requested it
     if opt_create_cluster or opt_create_cluster_only:
-        log.info("Creating cluster with {0} MDS daemons".format(
-            max_required_mds))
+        # MDSS_REQUIRED counts the daemons a test uses, and tests that
+        # make all of them active (set_max_mds(MDSS_REQUIRED)) need a
+        # standby to replace a rank they kill or fail, else the rank is
+        # never replaced and waits such as wait_for_death() time out.
+        # Start two standby MDS daemons more, as the teuthology clusters
+        # have spare daemons too.
+        num_mds = max_required_mds + 2
+        log.info("Creating cluster with {0} MDS daemons".format(num_mds))
         teardown_cluster()
         vstart_env = os.environ.copy()
         vstart_env["FS"] = "0"
-        vstart_env["MDS"] = max_required_mds.__str__()
+        vstart_env["MDS"] = str(num_mds)
         vstart_env["OSD"] = "4"
         vstart_env["MGR"] = max(max_required_mgr, 1).__str__()
 
