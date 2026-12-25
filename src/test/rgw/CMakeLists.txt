@@ -25,7 +25,9 @@ endif()
 if(WITH_RADOSGW_KAFKA_ENDPOINT)
   # kafka stub library — built whenever RGW links against a dynamic
   # system librdkafka (WITH_SYSTEM_RDKAFKA=ON, or the fallback path
-  # when the bundled submodule is not checked out).
+  # when the bundled submodule is not checked out). Satisfies the
+  # rd_kafka_* symbol references pulled in by rgw_common (via rgw_a)
+  # in test binaries that don't otherwise link librdkafka.
   if(WITH_SYSTEM_RDKAFKA OR NOT EXISTS "${CMAKE_SOURCE_DIR}/src/librdkafka/CMakeLists.txt")
     set(kafka_stub_src
       kafka_stub.cc)
@@ -356,6 +358,26 @@ if(WITH_RADOSGW_AMQP_ENDPOINT)
   target_include_directories(unittest_rgw_amqp
     SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
   target_link_libraries(unittest_rgw_amqp ${rgw_libs})
+endif()
+
+if(WITH_RADOSGW_KAFKA_ENDPOINT)
+  add_executable(unittest_rgw_kafka test_rgw_kafka.cc)
+  add_ceph_unittest(unittest_rgw_kafka)
+  target_include_directories(unittest_rgw_kafka
+    SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+  # unittest_rgw_kafka drives rgw_kafka against librdkafka's in-process
+  # mock cluster (rd_kafka_mock_cluster_new + rd_kafka_mock_topic_set_error,
+  # see <librdkafka/rdkafka_mock.h>), so it links the REAL librdkafka,
+  # not the no-op kafka_stub. The stub and librdkafka define the same
+  # rd_kafka_* symbols so they cannot coexist in one binary: drop
+  # kafka_stub from the lib list if it was added (system / fallback case)
+  # and link RDKafka::RDKafka. Where kafka_stub is absent (bundled
+  # librdkafka submodule present) the mock cluster symbols still come
+  # from RDKafka::RDKafka, while rgw_kafka's own rd_kafka_* calls are
+  # resolved through rgw_a's private link of the bundled rdkafka.
+  set(kafka_test_libs ${rgw_libs})
+  list(REMOVE_ITEM kafka_test_libs kafka_stub)
+  target_link_libraries(unittest_rgw_kafka ${kafka_test_libs} RDKafka::RDKafka)
 endif()
 
 # unittest_rgw_xml
