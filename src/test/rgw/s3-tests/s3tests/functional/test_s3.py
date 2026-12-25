@@ -17132,6 +17132,54 @@ def test_put_bucket_encryption_misspelled_encryption_type():
 def test_put_bucket_encryption_two_rules():
     _test_put_bucket_encryption_malformed('<Rule>' + _sse_s3_by_default + '</Rule><Rule><BlockedEncryptionTypes><EncryptionType>SSE-C</EncryptionType></BlockedEncryptionTypes></Rule>')
 
+def _put_bucket_encryption_xml(client, bucket_name, rules):
+    """PUT a bucket encryption document boto3 will not emit itself."""
+    body = ('<ServerSideEncryptionConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            + rules + '</ServerSideEncryptionConfiguration>').encode()
+    def _set_body(**kwargs):
+        kwargs['params']['body'] = body
+    client.meta.events.register_first('before-call.s3.PutBucketEncryption', _set_body)
+    try:
+        return client.put_bucket_encryption(
+            Bucket=bucket_name,
+            ServerSideEncryptionConfiguration={'Rules': [{}]})
+    finally:
+        client.meta.events.unregister('before-call.s3.PutBucketEncryption', _set_body)
+
+@pytest.mark.bucket_encryption
+def test_put_bucket_encryption_aes256_bucket_key_enabled():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    rules = ('<Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm>'
+             '</ApplyServerSideEncryptionByDefault><BucketKeyEnabled>true</BucketKeyEnabled></Rule>')
+    e = assert_raises(ClientError, _put_bucket_encryption_xml, client, bucket_name, rules)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidArgument'
+    assert 'BucketKeyEnabled' in e.response['Error']['Message']
+
+    e = assert_raises(ClientError, client.get_bucket_encryption, Bucket=bucket_name)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+    assert error_code == 'ServerSideEncryptionConfigurationNotFoundError'
+
+@pytest.mark.bucket_encryption
+def test_put_bucket_encryption_kms_bucket_key_enabled():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    rules = ('<Rule><ApplyServerSideEncryptionByDefault>'
+             '<SSEAlgorithm>aws:kms</SSEAlgorithm>'
+             '<KMSMasterKeyID>testkey-1</KMSMasterKeyID>'
+             '</ApplyServerSideEncryptionByDefault>'
+             '<BucketKeyEnabled>true</BucketKeyEnabled></Rule>')
+    response = _put_bucket_encryption_xml(client, bucket_name, rules)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    response = client.get_bucket_encryption(Bucket=bucket_name)
+    rule = response['ServerSideEncryptionConfiguration']['Rules'][0]
+    assert rule['ApplyServerSideEncryptionByDefault']['SSEAlgorithm'] == 'aws:kms'
+    assert rule['BucketKeyEnabled'] is True
+
 
 @pytest.mark.sse_s3
 def test_get_bucket_encryption_s3():

@@ -6,6 +6,7 @@
 #include "rgw_xml.h"
 #include "common/ceph_json.h"
 
+#include <cerrno>
 #include <initializer_list>
 #include <string_view>
 
@@ -89,4 +90,14 @@ void RGWBucketEncryptionConfig::dump(Formatter *f) const {
     encode_json("bucket_key_enabled", bucket_key_enabled(), f);
     encode_json("blocked_encryption_types", rule.blocked_encryption_types(), f);
   }
+}
+
+int RGWBucketEncryptionConfig::validate(std::string* message) const {
+  if (bucket_key_enabled() && sse_algorithm() != "aws:kms") {
+    if (message) {
+      *message = "BucketKeyEnabled is valid only with SSEAlgorithm aws:kms";
+    }
+    return -EINVAL;
+  }
+  return 0;
 }

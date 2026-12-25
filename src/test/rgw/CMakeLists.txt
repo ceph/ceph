@@ -381,6 +381,14 @@ target_include_directories(unittest_rgw_object_lock
 target_link_libraries(unittest_rgw_object_lock
   rgw_common ${rgw_libs} ${EXPAT_LIBRARIES})
 
+# unittest_rgw_bucket_encryption
+add_executable(unittest_rgw_bucket_encryption test_rgw_bucket_encryption.cc)
+add_ceph_unittest(unittest_rgw_bucket_encryption)
+target_include_directories(unittest_rgw_bucket_encryption
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_bucket_encryption
+  rgw_common ${rgw_libs} ${EXPAT_LIBRARIES})
+
 # unittest_rgw_cksum
 add_executable(unittest_rgw_cksum test_rgw_cksum.cc)
 add_ceph_unittest(unittest_rgw_cksum)
