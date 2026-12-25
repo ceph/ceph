@@ -152,6 +152,7 @@ PeeringState::PeeringState(
     osdmap_ref(curmap),
     pool(_pool),
     pg_whoami(pg_whoami),
+    readable_interval(pool.get_readable_interval(cct->_conf)),
     info(spgid),
     pg_log(cct),
     local_pg_acting_features(supported_pg_acting_features),
