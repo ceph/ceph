@@ -90,6 +90,32 @@ function TEST_default_adjustment() {
     [ "$c" = "true" ] || return 1
 }
 
+# With mclock the OSD overrides its sleep options at boot without applying
+# them, and with osd_debug_shutdown OSD::shutdown applies config changes.
+# Stopping before anything else applied them must not hang the OSD.
+function TEST_shutdown_with_unapplied_overrides() {
+    local dir=$1
+
+    run_mon $dir a || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 \
+            --osd-op-queue=mclock_scheduler \
+            --osd-mclock-skip-benchmark=true \
+            --osd-fast-shutdown=false \
+            --osd-debug-shutdown=true || return 1
+    local pid=$(cat $dir/osd.0.pid)
+    kill -TERM $pid || return 1
+    for ((i = 0; i < 60; i++)); do
+        if ! kill -0 $pid 2>/dev/null; then
+            grep -q 'noting clean unmount' $dir/osd.0.log || return 1
+            return 0
+        fi
+        sleep 1
+    done
+    echo "osd.0 (pid $pid) still runs 60s after SIGTERM"
+    return 1
+}
+
 main osd-config "$@"
 
 # Local Variables:

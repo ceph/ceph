@@ -4744,7 +4744,9 @@ int OSD::shutdown()
     cct->_conf.set_val("debug_filestore", "100");
     cct->_conf.set_val("debug_bluestore", "100");
     cct->_conf.set_val("debug_ms", "100");
-    cct->_conf.apply_changes(nullptr);
+    // set_val() applies debug levels at once. apply_changes() would also
+    // run the observers of any other pending change, and
+    // OSD::handle_conf_change() takes the osd_lock we hold.
   }
 
   // stop MgrClient earlier as it's more like an internal consumer of OSD
