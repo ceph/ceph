@@ -32,7 +32,7 @@
               i18n
               i18n-helperText
               cdRequiredField="Name"
-              [invalid]="notificationForm.controls.id.invalid && notificationForm.controls.id.dirty"
+              [invalid]="showInvalid('id')"
               [invalidText]="nameError"
               [helperText]="helpertext"
               >Topic Name
@@ -44,9 +44,7 @@
                 id="name"
                 autoFocus
                 formControlName="id"
-                [invalid]="
-                  notificationForm.controls.id.invalid && notificationForm.controls.id.dirty
-                "
+                [invalid]="showInvalid('id')"
               />
             </cds-text-label>
             <ng-template #helpertext>
@@ -77,9 +75,7 @@
               i18n-label
               placeholder="Select a topic..."
               i18n-placeholder
-              [invalid]="
-                notificationForm.controls.topic.invalid && notificationForm.controls.topic.dirty
-              "
+              [invalid]="showInvalid('topic')"
               [invalidText]="topicError"
               helperText="This topic will define and control the notification settings"
               i18n-helperText
@@ -120,7 +116,9 @@
           <div cdsCol>
             <cds-combo-box
               cdComboBoxSearchReset
+              cdRequiredField="Event"
               label="Event"
+              i18n-label
               type="multi"
               formControlName="event"
               placeholder="Select event..."
@@ -130,11 +128,20 @@
               cdDynamicInputCombobox
               (updatedItems)="eventOption = $event"
               i18n-placeholder
+              [invalid]="showInvalid('event')"
+              [invalidText]="eventError"
               helperText="Choose the S3 event type that will trigger the notification, such as object creation or deletion"
               i18n-helperText
             >
               <cds-dropdown-list></cds-dropdown-list>
             </cds-combo-box>
+            <ng-template #eventError>
+              @if (notificationForm.showError('event', formDir, 'required')) {
+                <span class="invalid-feedback">
+                  <ng-container i18n>This field is required.</ng-container>
+                </span>
+              }
+            </ng-template>
           </div>
         </div>
         <cd-form-advanced-fieldset class="cd-header">

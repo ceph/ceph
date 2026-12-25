@@ -59,14 +59,13 @@
   #eventTpl
   let-events="data.value"
 >
-  @if (events && events.length) {
-    @for (event of events; track event) {
-      <cds-tag
-        size="sm"
-        class="tag-background-primary"
-      >
-        {{ event }}
-      </cds-tag>
-    }
+  @if (eventLabel(events); as label) {
+    <cds-tag
+      size="sm"
+      class="tag-background-primary notification-event-tag"
+      [title]="label"
+    >
+      {{ label }}
+    </cds-tag>
   }
 </ng-template>

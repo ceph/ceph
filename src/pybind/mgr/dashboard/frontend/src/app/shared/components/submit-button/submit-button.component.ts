@@ -82,6 +82,9 @@ export class SubmitButtonComponent implements OnInit {
     }
 
     if (this.form?.invalid) {
+      // Required-field messages are shown only after a control is dirty or touched.
+      // Mark them here so an invalid submit explains what is missing.
+      this.revealValidationErrors();
       this.focusInvalid();
       return;
     }
@@ -102,5 +105,21 @@ export class SubmitButtonComponent implements OnInit {
     if (target) {
       target.focus();
     }
+  }
+
+  private revealValidationErrors() {
+    const control = this.getFormControl();
+    control?.markAllAsTouched();
+    control?.markAllAsDirty();
+  }
+
+  private getFormControl(): AbstractControl | null {
+    if (!this.form) {
+      return null;
+    }
+    if (this.form instanceof AbstractControl) {
+      return this.form;
+    }
+    return this.form.control;
   }
 }
