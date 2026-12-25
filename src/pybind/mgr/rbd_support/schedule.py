@@ -58,7 +58,7 @@ class LevelSpec:
                 image_id: Optional[str] = None) -> bool:
         if self.pool_id and self.pool_id != pool_id:
             return False
-        if self.namespace and self.namespace != namespace:
+        if self.namespace is not None and self.namespace != namespace:
             return False
         if self.image_id and self.image_id != image_id:
             return False
