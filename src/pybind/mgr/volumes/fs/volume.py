@@ -24,6 +24,8 @@ from .operations.volume import create_volume, delete_volume, rename_volume, \
     get_pending_subvol_deletions_count, get_all_pending_clones_count, get_mds_map
 from .operations.subvolume import open_subvol, create_subvol, remove_subvol, \
     create_clone, open_subvol_in_group, open_subvol_in_vol
+from .operations.clone_index import open_clone_index, PATH_MAX
+from .operations.resolver import resolve_group_and_subvolume_name
 
 from .vol_spec import VolSpec
 from .exception import VolumeException, ClusterError, ClusterTimeout, \
@@ -1233,6 +1235,55 @@ class VolumeClient(CephfsClient["Module"]):
 
         return json.dumps({'status' : status}, indent=2)
 
+    def _get_all_clone_status(self, fs_handle, volname, groupname=None):
+        # Get status of all pending and in-progress clones in a volume.
+        # If groupname is None, only clones in the default _nogroup are shown.
+
+        if groupname == "_nogroup":
+            groupname = None
+
+        try:
+            with open_clone_index(fs_handle, self.volspec) as clone_index:
+                entries = listdir(fs_handle, clone_index_path, filter_files=False)
+                for entry in entries:
+                    entry_path = os.path.join(clone_index.path, entry)
+                    try:
+                        dst_path = fs_handle.readlink(entry_path, PATH_MAX).decode('utf-8')
+                    except cephfs.Error as ce:
+                        # Clone may have completed and its index entry may have been removed concurrently
+                        if ce.args[0] == errno.ENOENT:
+                            continue
+                        raise VolumeException(-ce.args[0], ce.args[1])
+                    resolved = resolve_group_and_subvolume_name(self.volspec, dst_path)
+                    if resolved is None:
+                        log.warning(f"Unable to resolve clone destination path {dst_path}")
+                        continue
+                    dst_group, clone_name = resolved
+
+                    # Applying the optional group filter.
+                    if dst_group != groupname:
+                        continue
+                    
+                    try:
+                        with open_group(fs_handle, self.volspec, dst_group) as group:
+                            with open_subvol(self.mgr, fs_handle, self.volspec, group, clone_name, SubvolumeOpType.CLONE_STATUS) as subvolume:
+                                status = json.loads(self._get_clone_status(fs_handle, group, subvolume))
+                                clones.append({'clone_name' : clone_name,
+                                               'group_name' : dst_group or '_nogroup',
+                                               'status'     : status['status']})
+                    except VolumeException as ve:
+                        # Clone can finish between reading the index and opening its destination subvolume.
+                        if ve.errno == -errno.ENOENT:
+                            log.debug(f"Clone {clone_name} disappeared while collecting status")
+                            continue
+                        raise
+        except VolumeException as ve:
+            # Volume without a clone index has no indexed clone operatiuons.
+            if ve.errno == -errno.ENOENT:
+                return []
+            raise
+        return clones
+
     def clone_status(self, **kwargs):
         ret       = 0, "", ""
         volname   = kwargs['vol_name']
@@ -1241,10 +1292,18 @@ class VolumeClient(CephfsClient["Module"]):
 
         try:
             with open_volume(self, volname) as fs_handle:
-                with open_group(fs_handle, self.volspec, groupname) as group:
-                    with open_subvol(self.mgr, fs_handle, self.volspec, group, clonename, SubvolumeOpType.CLONE_STATUS) as subvolume:
-                        status = self._get_clone_status(fs_handle, group, subvolume)
-                        ret = 0, status, ""
+                if clonename:
+                    with open_group(fs_handle, self.volspec, groupname) as group:
+                        with open_subvol(self.mgr, fs_handle, self.volspec, group, clonename, SubvolumeOpType.CLONE_STATUS) as subvolume:
+                            status = self._get_clone_status(fs_handle, group, subvolume)
+                            ret = 0, status, ""
+                else:
+                    clones = self._get_all_clone_status(fs_handle, volname, groupname)
+                    result = {'volume'          : volname,
+                              'group'           : groupname or '_nogroup',
+                              'total_clones'    : len(clones),
+                              'clones'          : clones}
+                    ret = 0, json.dumps(result, indent=2, sort_keys=True), ""
         except VolumeException as ve:
             ret = self.volume_exception_to_retval(ve)
         return ret

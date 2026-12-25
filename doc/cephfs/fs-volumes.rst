@@ -1107,6 +1107,12 @@ The reason for a clone failure is shown as below:
 #. ``errno``     : error number
 #. ``error_msg`` : failure error string
 
+Run a command of the following form to list the status of clones under a volume/subvolumegroup:
+
+.. prompt:: bash #
+
+   ceph fs clone status <vol_name> [--group_name <group_name>]
+
 Here is an example of an ``in-progress`` clone:
 
 .. prompt:: bash #
