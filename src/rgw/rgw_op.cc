@@ -4893,6 +4893,14 @@ static bool decode_content_md5(std::string_view b64,
   return b64 == std::string_view(canonical, canonical_len);
 }
 
+// RGWMPObj names an upload's meta and part objects "<key>.<upload id>...", so
+// an upload id with a '.' in it would name the objects of another key's upload.
+// The ids radosgw hands out never have one.
+static bool valid_multipart_upload_id(const std::string& upload_id)
+{
+  return upload_id.find('.') == std::string::npos;
+}
+
 void RGWPutObj::execute(optional_yield y)
 {
   char supplied_md5_bin[CEPH_CRYPTO_MD5_DIGESTSIZE + 1];
@@ -4964,6 +4972,10 @@ void RGWPutObj::execute(optional_yield y)
   }
 
   const bool multipart = !multipart_upload_id.empty();
+  if (multipart && !valid_multipart_upload_id(multipart_upload_id)) {
+    op_ret = -ERR_NO_SUCH_UPLOAD;
+    return;
+  }
 
   /* Handle object versioning of Swift API. */
   if (! multipart) {
@@ -7964,6 +7976,10 @@ void RGWCompleteMultipart::execute(optional_yield y)
     return;
   }
 
+  if (!valid_multipart_upload_id(upload_id)) {
+    op_ret = -ERR_NO_SUCH_UPLOAD;
+    return;
+  }
   upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
 
   rgw_placement_rule* dest_placement;
@@ -8325,6 +8341,10 @@ void RGWAbortMultipart::execute(optional_yield y)
   if (upload_id.empty() || rgw::sal::Object::empty(s->object.get()))
     return;
 
+  if (!valid_multipart_upload_id(upload_id)) {
+    op_ret = -ERR_NO_SUCH_UPLOAD;
+    return;
+  }
   upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
   meta_obj = upload->get_meta_obj();
   meta_obj->set_in_extra_data(true);
@@ -8375,6 +8395,10 @@ void RGWListMultipart::execute(optional_yield y)
   if (op_ret < 0)
     return;
 
+  if (!valid_multipart_upload_id(upload_id)) {
+    op_ret = -ERR_NO_SUCH_UPLOAD;
+    return;
+  }
   upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
 
   rgw::sal::Attrs attrs;
