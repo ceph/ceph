@@ -4397,6 +4397,7 @@ written." % (self.name, ret, length))
                 if ret >= 0:
                     break
                 elif ret != -errno.ERANGE:
+                    num_children = 0
                     raise make_ex(ret, 'error listing children.')
 
             return [(decode_cstr(x.pool_name), decode_cstr(x.image_name)) for x
@@ -4894,13 +4895,14 @@ written." % (self.name, ret, length))
         cdef:
             rbd_mirror_image_site_status_t *s_status
             rbd_mirror_image_global_status_t c_status
-        try:
-            with nogil:
-                ret = rbd_mirror_image_get_global_status(self.image, &c_status,
-                                                         sizeof(c_status))
-            if ret != 0:
-                raise make_ex(ret, 'error getting mirror status for image %s' % self.name)
+        with nogil:
+            ret = rbd_mirror_image_get_global_status(self.image, &c_status,
+                                                     sizeof(c_status))
+        if ret != 0:
+            # c_status isn't filled in on error, so there is nothing to clean up
+            raise make_ex(ret, 'error getting mirror status for image %s' % self.name)
 
+        try:
             local_status = None
             site_statuses = []
             for i in range(c_status.site_statuses_count):
@@ -5799,6 +5801,10 @@ cdef class SnapIterator(object):
                 self.num_snaps = ret
                 break
             elif ret != -errno.ERANGE:
+                # rbd_snap_list_end() takes no count, so drop the array here to
+                # keep __dealloc__() from walking it
+                free(self.snaps)
+                self.snaps = NULL
                 raise make_ex(ret, 'error listing snapshots for image %s' % image.name)
 
     def __iter__(self):
