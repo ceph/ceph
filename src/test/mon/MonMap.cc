@@ -24,6 +24,7 @@
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>
 
+#include <set>
 #include <sstream>
 
 #define TEST_DEBUG 20
@@ -237,6 +238,38 @@ TEST(MonMapBuildInitial, build_initial_mon_host_from_dns) {
 TEST(MonMapBuildInitial, build_initial_mon_host_from_dns_fail) {
   boost::intrusive_ptr<CephContext> cct(new CephContext(CEPH_ENTITY_TYPE_MON), false);
   cct->_conf.set_val("mon_host", "ceph.noname");
+  MonMap monmap;
+  int r = monmap.build_initial(cct.get(), false, std::cerr);
+  ASSERT_EQ(r, -EINVAL);
+}
+
+TEST(MonMapBuildInitial, build_initial_mon_host_from_dns_partial_fail) {
+  // A name that doesn't resolve (e.g. a mon that has been replaced) must not
+  // prevent us from using the other entries in mon_host. The .invalid TLD is
+  // guaranteed never to resolve (RFC 6761).
+  boost::intrusive_ptr<CephContext> cct(new CephContext(CEPH_ENTITY_TYPE_MON), false);
+  cct->_conf.set_val("mon_host",
+		     "mon-a.ceph.invalid:6789,127.0.0.1:6789,"
+		     "mon-c.ceph.invalid:6789,127.0.0.2:6789");
+  MonMap monmap;
+  int r = monmap.build_initial(cct.get(), false, std::cerr);
+  ASSERT_EQ(r, 0);
+  ASSERT_EQ(monmap.mon_info.size(), 2u);
+  std::set<std::string> addrs;
+  for (const auto& [name, info] : monmap.mon_info) {
+    std::ostringstream os;
+    os << info.public_addrs;
+    addrs.insert(os.str());
+  }
+  std::set<std::string> expected{"v1:127.0.0.1:6789/0",
+				"v1:127.0.0.2:6789/0"};
+  ASSERT_EQ(addrs, expected);
+}
+
+TEST(MonMapBuildInitial, build_initial_mon_host_from_dns_all_fail) {
+  boost::intrusive_ptr<CephContext> cct(new CephContext(CEPH_ENTITY_TYPE_MON), false);
+  cct->_conf.set_val("mon_host",
+		     "mon-a.ceph.invalid:6789,mon-b.ceph.invalid:6789");
   MonMap monmap;
   int r = monmap.build_initial(cct.get(), false, std::cerr);
   ASSERT_EQ(r, -EINVAL);
