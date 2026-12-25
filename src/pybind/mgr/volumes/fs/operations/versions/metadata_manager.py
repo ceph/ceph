@@ -129,7 +129,7 @@ class MetadataManager(object):
             self.config.add_section(section)
         except configparser.DuplicateSectionError:
             return
-        except:
+        except Exception:
             raise MetadataMgrException(-errno.EINVAL, "error adding section to config")
 
     def remove_option(self, section, key):

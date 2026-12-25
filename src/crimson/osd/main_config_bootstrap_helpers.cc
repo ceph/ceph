@@ -295,7 +295,7 @@ _get_early_config(
  * start a reactor, stop it, and restart it in the same thread
  * without an impractical amount of cleanup in seastar.
  *
- * More unfortunately, starting a reactor in a seperate thread
+ * More unfortunately, starting a reactor in a separate thread
  * and then joining the thread still doesn't avoid all global state,
  * I observed tasks from the previous reactor incarnation nevertheless
  * continuing to run in the new one resulting in a crash as they access
