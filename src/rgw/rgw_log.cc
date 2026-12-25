@@ -220,8 +220,13 @@ static void log_usage(req_state *s, const string& op_name)
   }
 
   bool error = s->err.is_err();
-  if (error && s->err.http_ret == 404) {
-    bucket_name = "-"; /* bucket not found, use the invalid '-' as bucket name */
+  if (error && s->err.http_ret == 404 && !s->bucket_exists) {
+    /* Bucket not found: it has no owner, so log under the requester with the
+     * virtual error bucket '-'. A 404 on an existing bucket (e.g. NoSuchKey)
+     * keeps the real bucket name so usage show --bucket still accounts for it. */
+    user = to_string(s->owner.id);
+    payer.clear();
+    bucket_name = "-";
   }
 
   rgw_usage_log_entry entry(user, payer, bucket_name);
