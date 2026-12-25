@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin bucket sync status --format=json` now returns a single
+          parseable JSON object instead of a partial document for each sync
+          source.
