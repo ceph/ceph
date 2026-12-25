@@ -2592,6 +2592,36 @@ test_v2_peer_establishing_fault(FailoverTest& test) {
 }
 
 seastar::future<>
+test_v2_peer_establishing_fault_connect(FailoverTest& test) {
+  // Only the acceptor has something to send, so after the fault the peer stays
+  // in standby and it is the acceptor that connects, on the same connection
+  // that has dispatched the accept already. It tries to reconnect first, but
+  // the peer has not got the server ident and asks for a session reset.
+  auto bp = Breakpoint{Tag::SERVER_IDENT, bp_type_t::WRITE};
+  TestInterceptor interceptor;
+  interceptor.make_fault(bp);
+  return test.run_suite(
+      fmt::format("test_v2_peer_establishing_fault_connect -- {}", bp),
+      interceptor,
+      policy_t::lossless_peer,
+      policy_t::lossless_peer,
+      [&test] (FailoverSuite& suite) {
+    return seastar::futurize_invoke([&suite] {
+      return suite.send_peer();
+    }).then([&test] {
+      return test.peer_connect_me();
+    }).then([&suite] {
+      return suite.wait_results(1);
+    }).then([] (ConnResults& results) {
+      results[0].assert_state_at(conn_state_t::established);
+      results[0].assert_connect(1, 1, 1, 1);
+      results[0].assert_accept(1, 1, 0, 1);
+      results[0].assert_reset(0, 0);
+    });
+  });
+}
+
+seastar::future<>
 test_v2_peer_connected_fault_reconnect(FailoverTest& test) {
   auto bp = Breakpoint{Tag::MESSAGE, bp_type_t::WRITE};
   TestInterceptor interceptor;
@@ -3827,6 +3857,8 @@ test_v2_protocol(entity_addr_t test_addr,
       return test_v2_peer_accept_fault(*test);
     }).then([test] {
       return test_v2_peer_establishing_fault(*test);
+    }).then([test] {
+      return test_v2_peer_establishing_fault_connect(*test);
     }).then([test] {
       return test_v2_peer_connected_fault_reconnect(*test);
     }).then([test] {
