@@ -1190,9 +1190,21 @@ int RGWPostObj_ObjStore::read_with_boundary(ceph::bufferlist& bl,
                                             bool& reached_boundary,
                                             bool& done)
 {
+  if (in_pre_data && max > pre_data_left) {
+    /* One byte more than is left shows that the limit is exceeded, without
+     * receiving rgw_max_chunk_size of a request that is over it. */
+    max = pre_data_left + 1;
+  }
   uint64_t cl = max + 2 + boundary.size();
 
-  if (max > in_data.length()) {
+  /* Search what is buffered first: appending to in_data makes index_of()
+   * copy all of it into one buffer. Receive when that finds nothing and
+   * fewer than cl bytes are buffered, since a boundary or a line end that
+   * starts before max can end after it. */
+  int skip;
+  int index = index_of(in_data, cl, boundary, check_crlf,
+                       reached_boundary, skip);
+  if (index < 0 && cl > in_data.length()) {
     uint64_t need_to_read = cl - in_data.length();
 
     bufferptr bp(need_to_read);
@@ -1204,12 +1216,11 @@ int RGWPostObj_ObjStore::read_with_boundary(ceph::bufferlist& bl,
       return read_len;
     }
     in_data.append(bp, 0, read_len);
+    index = index_of(in_data, cl, boundary, check_crlf,
+                     reached_boundary, skip);
   }
 
   done = false;
-  int skip;
-  const int index = index_of(in_data, cl, boundary, check_crlf,
-                             reached_boundary, skip);
   if (index >= 0) {
     max = index;
   }
@@ -1237,7 +1248,7 @@ int RGWPostObj_ObjStore::read_with_boundary(ceph::bufferlist& bl,
       if (r < 0) {
         return r;
       }
-      in_data.append(boundary_bp);
+      in_data.append(boundary_bp, 0, r);
     }
     max += skip; // skip boundary for next time
     if (in_data.length() >= max + 2) {
@@ -1252,6 +1263,14 @@ int RGWPostObj_ObjStore::read_with_boundary(ceph::bufferlist& bl,
 	}
       }
     }
+  }
+
+  if (in_pre_data) {
+    if (max > pre_data_left) {
+      err_msg = "Your POST request fields preceding the upload file were too large";
+      return -ERR_MAX_POST_PRE_DATA_LENGTH_EXCEEDED;
+    }
+    pre_data_left -= max;
   }
 
   new_read_data.substr_of(in_data, max, in_data.length() - max);
@@ -1275,7 +1294,6 @@ int RGWPostObj_ObjStore::read_data(ceph::bufferlist& bl,
 {
   return read_with_boundary(bl, max, false, reached_boundary, done);
 }
-
 
 int RGWPostObj_ObjStore::read_form_part_header(struct post_form_part* const part,
                                                bool& done)
@@ -1437,6 +1455,9 @@ int RGWPostObj_ObjStore::get_params(optional_yield y)
   /* Create the boundary. */
   boundary = "--";
   boundary.append(iter->second);
+
+  pre_data_left =
+    s->cct->_conf.get_val<Option::size_t>("rgw_max_post_pre_data_length");
 
   return 0;
 }

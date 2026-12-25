@@ -3381,6 +3381,7 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
     }
 
     if (stringcasecmp(part.name, "file") == 0) { /* beginning of data transfer */
+      in_pre_data = false;
       struct post_part_field& field = part.fields["Content-Disposition"];
       map<string, string>::iterator iter = field.params.find("filename");
       if (iter != field.params.end()) {
@@ -3393,6 +3394,9 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
     bool boundary;
     uint64_t chunk_size = s->cct->_conf->rgw_max_chunk_size;
     r = read_data(part.data, chunk_size, boundary, done);
+    if (r == -ERR_MAX_POST_PRE_DATA_LENGTH_EXCEEDED) {
+      return r;
+    }
     if (r < 0 || !boundary) {
       err_msg = "Couldn't find boundary";
       return -EINVAL;
