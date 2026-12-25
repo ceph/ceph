@@ -1877,12 +1877,16 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
 	} else {
 	  // keep existing dn
 	  dn = olddn;
-	  touch_dn(dn);
 	}
       } else {
 	// new dn
 	dn = link(effective_dir, dname, in, NULL);
       }
+      // Put every dentry of the chunk on top of the LRU: a new one would
+      // otherwise go to its middle, and the cache trim of the next tick
+      // would drop the entries not returned to the caller yet, so that
+      // a stat of each of them sends a LOOKUP.
+      touch_dn(dn);
 
       update_dentry_lease(dn, &dlease, request->sent_stamp, session);
       if (hash_order) {
