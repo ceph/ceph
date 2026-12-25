@@ -16,6 +16,7 @@ up the cluster.
    :hidden:
 
    index_manual
+   upgrading-ceph
    windows-install
    windows-basic-config
    windows-troubleshooting
