@@ -4,6 +4,7 @@
 import contextlib
 import json
 import logging
+import socket
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -107,8 +108,24 @@ class FakeFsMixin(object):
     builtins_open = 'builtins.open'
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
 class ControllerTestCase(helper.CPWebCase):
     _endpoints_cache = {}
+
+    @classmethod
+    def _setup_server(cls, supervisor, conf):
+        # CPWebCase always binds its test server to 127.0.0.1:54583, so two
+        # test runs on the same host (parallel "make check" jobs, for
+        # instance) fail in setup with "Address already in use". Use a free
+        # ephemeral port instead; CPWebCase reads it back from the server
+        # config for the requests the tests make.
+        supervisor.port = _free_port()
+        return super()._setup_server(supervisor, conf)
 
     @classmethod
     def setup_controllers(cls, ctrl_classes, base_url='', cp_config: Dict[str, Any] = None):
