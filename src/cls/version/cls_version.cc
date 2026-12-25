@@ -51,16 +51,14 @@ static int init_version(cls_method_context_t hctx, struct obj_version *objv)
   return set_version(hctx, objv);
 }
 
-/* implicit create should be true only if called from a write operation (set, inc), never from a read operation (read, check) */
-static int read_version(cls_method_context_t hctx, obj_version *objv, bool implicit_create)
+static int read_version(cls_method_ro_context_t hctx, obj_version *objv, bool *exists = nullptr)
 {
   bufferlist bl;
   int ret = cls_cxx_getxattr(hctx, VERSION_ATTR, &bl);
   if (ret == -ENOENT || ret == -ENODATA) {
     objv->ver = 0;
-
-    if (implicit_create) {
-      return init_version(hctx, objv);
+    if (exists) {
+      *exists = false;
     }
     return 0;
   }
@@ -73,6 +71,9 @@ static int read_version(cls_method_context_t hctx, obj_version *objv, bool impli
   } catch (ceph::buffer::error& err) {
     CLS_LOG(0, "ERROR: read_version(): failed to decode version entry\n");
     return -EIO;
+  }
+  if (exists) {
+    *exists = true;
   }
   CLS_LOG(20, "cls_version: read_version %s:%d", objv->tag.c_str(), (int)objv->ver);
 
@@ -158,9 +159,15 @@ static int cls_version_inc(cls_method_context_t hctx, bufferlist *in, bufferlist
   }
 
   obj_version objv;
-  int ret = read_version(hctx, &objv, true);
+  bool exists = false;
+  int ret = read_version(hctx, &objv, &exists);
   if (ret < 0)
     return ret;
+  if (!exists) {
+    ret = init_version(hctx, &objv);
+    if (ret < 0)
+      return ret;
+  }
   
   if (!check_conds(op.conds, objv)) {
     return -ECANCELED;
@@ -174,7 +181,7 @@ static int cls_version_inc(cls_method_context_t hctx, bufferlist *in, bufferlist
   return 0;
 }
 
-static int cls_version_check(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_version_check(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
 
@@ -187,7 +194,7 @@ static int cls_version_check(cls_method_context_t hctx, bufferlist *in, bufferli
   }
 
   obj_version objv;
-  int ret = read_version(hctx, &objv, false);
+  int ret = read_version(hctx, &objv);
   if (ret < 0)
     return ret;
 
@@ -199,12 +206,12 @@ static int cls_version_check(cls_method_context_t hctx, bufferlist *in, bufferli
   return 0;
 }
 
-static int cls_version_read(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_version_read(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   obj_version objv;
 
   cls_version_read_ret read_ret;
-  int ret = read_version(hctx, &read_ret.objv, false);
+  int ret = read_version(hctx, &read_ret.objv);
   if (ret < 0)
     return ret;
 

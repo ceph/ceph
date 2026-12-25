@@ -84,7 +84,7 @@ CLS_NAME(rbd)
 
 namespace {
 
-uint64_t get_encode_features(cls_method_context_t hctx) {
+uint64_t get_encode_features(cls_method_ro_context_t hctx) {
   uint64_t features = 0;
   ceph_release_t require_osd_release = cls_get_required_osd_release(hctx);
   if (require_osd_release >= ceph_release_t::nautilus) {
@@ -122,7 +122,7 @@ bool calc_sparse_extent(const bufferptr &bp, size_t sparse_size,
 
 } // anonymous namespace
 
-static int snap_read_header(cls_method_context_t hctx, bufferlist& bl)
+static int snap_read_header(cls_method_ro_context_t hctx, bufferlist& bl)
 {
   unsigned snap_count = 0;
   uint64_t snap_names_len = 0;
@@ -174,7 +174,7 @@ static snapid_t snap_id_from_key(const string &key) {
 }
 
 template<typename T>
-static int read_key(cls_method_context_t hctx, const string &key, T *out)
+static int read_key(cls_method_ro_context_t hctx, const string &key, T *out)
 {
   bufferlist bl;
   int r = cls_cxx_map_get_val(hctx, key, &bl);
@@ -248,7 +248,7 @@ static bool is_valid_id(const string &id) {
  *
  * @return 0 if the object exists, -ENOENT if it does not, or other error
  */
-static int check_exists(cls_method_context_t hctx)
+static int check_exists(cls_method_ro_context_t hctx)
 {
   uint64_t size;
   time_t mtime;
@@ -264,7 +264,7 @@ namespace image {
  * @param need features needed
  * @return 0 if features are set, negative error (like ENOEXEC) otherwise
  */
-int require_feature(cls_method_context_t hctx, uint64_t need)
+int require_feature(cls_method_ro_context_t hctx, uint64_t need)
 {
   uint64_t features;
   int r = read_key(hctx, "features", &features);
@@ -426,7 +426,7 @@ int set_migration(cls_method_context_t hctx,
   return 0;
 }
 
-int read_migration(cls_method_context_t hctx,
+int read_migration(cls_method_ro_context_t hctx,
                    cls::rbd::MigrationSpec *migration_spec) {
   uint64_t features = 0;
   int r = read_key(hctx, "features", &features);
@@ -526,7 +526,7 @@ int remove_migration(cls_method_context_t hctx) {
 namespace snapshot {
 
 template<typename L>
-int iterate(cls_method_context_t hctx, L& lambda) {
+int iterate(cls_method_ro_context_t hctx, L& lambda) {
   int max_read = RBD_MAX_KEYS_READ;
   string last_read = RBD_SNAP_KEY_PREFIX;
   bool more = false;
@@ -866,7 +866,7 @@ int create(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param incompatible incompatible feature bits
  * @returns 0 on success, negative error code on failure
  */
-int get_features(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_features(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   bool read_only = false;
 
@@ -978,7 +978,7 @@ int set_features(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param size size of the image in bytes for the given snapshot (uint64_t)
  * @returns 0 on success, negative error code on failure
  */
-int get_size(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_size(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   uint64_t snap_id, size;
   uint8_t order;
@@ -1093,7 +1093,7 @@ int set_size(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @returns 0 on success, negative error code on failure
  * @returns -EINVAL if snapid is CEPH_NOSNAP
  */
-int get_protection_status(cls_method_context_t hctx, bufferlist *in,
+int get_protection_status(cls_method_ro_context_t hctx, bufferlist *in,
 			  bufferlist *out)
 {
   snapid_t snap_id;
@@ -1213,7 +1213,7 @@ int set_protection_status(cls_method_context_t hctx, bufferlist *in,
  *
  * @returns 0 on success
  */
-int get_stripe_unit_count(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_stripe_unit_count(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   int r = check_exists(hctx);
   if (r < 0)
@@ -1318,7 +1318,7 @@ int set_stripe_unit_count(cls_method_context_t hctx, bufferlist *in, bufferlist 
   return 0;
 }
 
-int get_create_timestamp(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_create_timestamp(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "get_create_timestamp");
 
@@ -1355,7 +1355,7 @@ int get_create_timestamp(cls_method_context_t hctx, bufferlist *in, bufferlist *
  *
  * @returns 0 on success, negative error code upon failure
  */
-int get_access_timestamp(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_access_timestamp(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "get_access_timestamp");
 
@@ -1392,7 +1392,7 @@ int get_access_timestamp(cls_method_context_t hctx, bufferlist *in, bufferlist *
  *
  * @returns 0 on success, negative error code upon failure
  */
-int get_modify_timestamp(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_modify_timestamp(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "get_modify_timestamp");
 
@@ -1430,7 +1430,7 @@ int get_modify_timestamp(cls_method_context_t hctx, bufferlist *in, bufferlist *
  *
  * @returns 0 on success, negative error code upon failure
  */
-int get_flags(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_flags(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   uint64_t snap_id;
   auto iter = in->cbegin();
@@ -1544,7 +1544,7 @@ int set_flags(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param bitmask of enabled op features (uint64_t)
  * @returns 0 on success, negative error code on failure
  */
-int op_features_get(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int op_features_get(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "op_features_get");
 
@@ -1606,7 +1606,7 @@ int op_features_set(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  *
  * @returns 0 on success or parent does not exist, negative error code on failure
  */
-int get_parent(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_parent(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   uint64_t snap_id;
 
@@ -1731,7 +1731,7 @@ int remove_parent(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param parent spec (cls::rbd::ParentImageSpec)
  * @returns 0 on success, negative error code on failure
  */
-int parent_get(cls_method_context_t hctx, bufferlist *in, bufferlist *out) {
+int parent_get(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out) {
   int r = check_exists(hctx);
   if (r < 0) {
     return r;
@@ -1776,7 +1776,7 @@ int parent_get(cls_method_context_t hctx, bufferlist *in, bufferlist *out) {
  * @param byte overlap of parent image (std::optional<uint64_t>)
  * @returns 0 on success, negative error code on failure
  */
-int parent_overlap_get(cls_method_context_t hctx, bufferlist *in,
+int parent_overlap_get(cls_method_ro_context_t hctx, bufferlist *in,
                        bufferlist *out) {
   uint64_t snap_id;
   auto iter = in->cbegin();
@@ -2058,7 +2058,7 @@ int remove_child(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  *
  * @returns 0 on success, negative error on failure
  */
-int get_children(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_children(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   int r;
   uint64_t p_pool_id;
@@ -2095,7 +2095,7 @@ int get_children(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param snap_ids existing snapshot ids in descending order (vector<uint64_t>)
  * @returns 0 on success, negative error code on failure
  */
-int get_snapcontext(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_snapcontext(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "get_snapcontext");
 
@@ -2142,7 +2142,7 @@ int get_snapcontext(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param object_prefix prefix for data object names (string)
  * @returns 0 on success, negative error code on failure
  */
-int get_object_prefix(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_object_prefix(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "get_object_prefix");
 
@@ -2167,7 +2167,7 @@ int get_object_prefix(cls_method_context_t hctx, bufferlist *in, bufferlist *out
  * @param pool_id (int64_t) of data pool or -1 if none
  * @returns 0 on success, negative error code on failure
  */
-int get_data_pool(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_data_pool(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "get_data_pool");
 
@@ -2192,7 +2192,7 @@ int get_data_pool(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param name (string) of the snapshot
  * @returns 0 on success, negative error code on failure
  */
-int get_snapshot_name(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_snapshot_name(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   uint64_t snap_id;
 
@@ -2230,7 +2230,7 @@ int get_snapshot_name(cls_method_context_t hctx, bufferlist *in, bufferlist *out
  *
  * NOTE: deprecated - remove this method after Luminous is unsupported
  */
-int get_snapshot_timestamp(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_snapshot_timestamp(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   uint64_t snap_id;
 
@@ -2267,7 +2267,7 @@ int get_snapshot_timestamp(cls_method_context_t hctx, bufferlist *in, bufferlist
  * @param snapshot (cls::rbd::SnapshotInfo)
  * @returns 0 on success, negative error code on failure
  */
-int snapshot_get(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int snapshot_get(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   uint64_t snap_id;
 
@@ -2675,7 +2675,7 @@ int snapshot_trash_add(cls_method_context_t hctx, bufferlist *in,
 /**
  * Returns a uint64_t of all the features supported by this class.
  */
-int get_all_features(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_all_features(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   uint64_t all_features = RBD_FEATURES_ALL;
   encode(all_features, *out);
@@ -2781,7 +2781,7 @@ int sparse_copyup(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param id the id stored in the object
  * @returns 0 on success, negative error code on failure
  */
-int get_id(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int get_id(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   uint64_t size;
   int r = cls_cxx_stat(hctx, &size, NULL);
@@ -3047,7 +3047,7 @@ int dir_rename_image(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param id the id of the image
  * @returns 0 on success, negative error code on failure
  */
-int dir_get_id(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int dir_get_id(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   string name;
 
@@ -3081,7 +3081,7 @@ int dir_get_id(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param name the name of the image
  * @returns 0 on success, negative error code on failure
  */
-int dir_get_name(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int dir_get_name(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   string id;
 
@@ -3120,7 +3120,7 @@ int dir_get_name(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param images map from name to id of up to max_return images
  * @returns 0 on success, negative error code on failure
  */
-int dir_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int dir_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   string start_after;
   uint64_t max_return;
@@ -3242,7 +3242,7 @@ int dir_remove_image(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @returns -ENOENT if the state does not match
  * @returns 0 on success, negative error code on failure
  */
-int dir_state_assert(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int dir_state_assert(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   cls::rbd::DirectoryState directory_state = cls::rbd::DIRECTORY_STATE_READY;
   try {
@@ -3322,7 +3322,7 @@ int dir_state_set(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   return 0;
 }
 
-int object_map_read(cls_method_context_t hctx, BitVector<2> &object_map)
+int object_map_read(cls_method_ro_context_t hctx, BitVector<2> &object_map)
 {
   uint64_t size;
   int r = cls_cxx_stat(hctx, &size, NULL);
@@ -3359,7 +3359,7 @@ int object_map_read(cls_method_context_t hctx, BitVector<2> &object_map)
  * @param object map bit vector
  * @returns 0 on success, negative error code on failure
  */
-int object_map_load(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int object_map_load(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   BitVector<2> object_map;
   int r = object_map_read(hctx, object_map);
@@ -3728,7 +3728,7 @@ static const string metadata_name_from_key(const string &key)
  * @param value
  * @returns 0 on success, negative error code on failure
  */
-int metadata_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int metadata_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   string start_after;
   uint64_t max_return;
@@ -3845,7 +3845,7 @@ int metadata_remove(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param metadata value associated with the key
  * @returns 0 on success, negative error code on failure
  */
-int metadata_get(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int metadata_get(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   string key;
   bufferlist value;
@@ -3870,7 +3870,7 @@ int metadata_get(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   return 0;
 }
 
-int snapshot_get_limit(cls_method_context_t hctx, bufferlist *in,
+int snapshot_get_limit(cls_method_ro_context_t hctx, bufferlist *in,
 		       bufferlist *out)
 {
   uint64_t snap_limit;
@@ -4130,7 +4130,7 @@ int child_detach(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param (cls::rbd::ChildImageSpecs) child images
  * @returns 0 on success, negative error code on failure
  */
-int children_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int children_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   uint64_t snap_id;
   try {
@@ -4241,7 +4241,7 @@ int migration_set_state(cls_method_context_t hctx, bufferlist *in,
  *
  * @returns 0 on success, negative error code on failure
  */
-int migration_get(cls_method_context_t hctx, bufferlist *in, bufferlist *out) {
+int migration_get(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out) {
   cls::rbd::MigrationSpec migration_spec;
   int r = image::read_migration(hctx, &migration_spec);
   if (r < 0) {
@@ -4314,7 +4314,7 @@ int assert_snapc_seq(cls_method_context_t hctx, bufferlist *in,
 
 /****************************** Old format *******************************/
 
-int old_snapshots_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int old_snapshots_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   bufferlist bl;
   struct rbd_obj_header_ondisk *header;
@@ -4662,7 +4662,7 @@ std::string mirror_image_map_key(const string& global_image_id) {
   return MIRROR_IMAGE_MAP_KEY_PREFIX + global_image_id;
 }
 
-int uuid_get(cls_method_context_t hctx, std::string *mirror_uuid) {
+int uuid_get(cls_method_ro_context_t hctx, std::string *mirror_uuid) {
   bufferlist mirror_uuid_bl;
   int r = cls_cxx_map_get_val(hctx, mirror::UUID, &mirror_uuid_bl);
   if (r < 0) {
@@ -4676,7 +4676,7 @@ int uuid_get(cls_method_context_t hctx, std::string *mirror_uuid) {
   return 0;
 }
 
-int list_watchers(cls_method_context_t hctx,
+int list_watchers(cls_method_ro_context_t hctx,
                   std::set<entity_inst_t> *entities) {
   obj_list_watch_response_t watchers;
   int r = cls_cxx_list_watchers(hctx, &watchers);
@@ -4695,7 +4695,7 @@ int list_watchers(cls_method_context_t hctx,
   return 0;
 }
 
-int read_peers(cls_method_context_t hctx,
+int read_peers(cls_method_ro_context_t hctx,
                std::vector<cls::rbd::MirrorPeer> *peers) {
   std::string last_read = PEER_KEY_PREFIX;
   int max_read = RBD_MAX_KEYS_READ;
@@ -4730,7 +4730,7 @@ int read_peers(cls_method_context_t hctx,
   return 0;
 }
 
-int read_peer(cls_method_context_t hctx, const std::string &id,
+int read_peer(cls_method_ro_context_t hctx, const std::string &id,
               cls::rbd::MirrorPeer *peer) {
   bufferlist bl;
   int r = cls_cxx_map_get_val(hctx, peer_key(id), &bl);
@@ -4763,7 +4763,7 @@ int write_peer(cls_method_context_t hctx, const cls::rbd::MirrorPeer &peer) {
   return 0;
 }
 
-int check_mirroring_enabled(cls_method_context_t hctx) {
+int check_mirroring_enabled(cls_method_ro_context_t hctx) {
   uint32_t mirror_mode_decode;
   int r = read_key(hctx, mirror::MODE, &mirror_mode_decode);
   if (r < 0 && r != -ENOENT) {
@@ -4937,7 +4937,7 @@ int peer_remove(cls_method_context_t hctx, const std::string& uuid) {
   return 0;
 }
 
-int image_get(cls_method_context_t hctx, const string &image_id,
+int image_get(cls_method_ro_context_t hctx, const string &image_id,
 	      cls::rbd::MirrorImage *mirror_image) {
   bufferlist bl;
   int r = cls_cxx_map_get_val(hctx, image_key(image_id), &bl);
@@ -5096,7 +5096,7 @@ int image_status_set(cls_method_context_t hctx, const string &global_image_id,
   return 0;
 }
 
-int get_remote_image_status_mirror_uuids(cls_method_context_t hctx,
+int get_remote_image_status_mirror_uuids(cls_method_ro_context_t hctx,
                                          const std::string& global_image_id,
                                          std::set<std::string>* mirror_uuids) {
   std::string filter = remote_status_global_key(global_image_id, "");
@@ -5154,7 +5154,7 @@ int image_status_remove(cls_method_context_t hctx,
   return 0;
 }
 
-int image_status_get(cls_method_context_t hctx, const string &global_image_id,
+int image_status_get(cls_method_ro_context_t hctx, const string &global_image_id,
                      const std::string& mirror_uuid, const bufferlist& bl,
                      const std::set<entity_inst_t> &watchers,
                      cls::rbd::MirrorImageStatus* status) {
@@ -5177,7 +5177,7 @@ int image_status_get(cls_method_context_t hctx, const string &global_image_id,
   return 0;
 }
 
-int image_status_get_local(cls_method_context_t hctx,
+int image_status_get_local(cls_method_ro_context_t hctx,
                            const string &global_image_id,
                            const std::set<entity_inst_t> &watchers,
                            cls::rbd::MirrorImageStatus *status) {
@@ -5202,7 +5202,7 @@ int image_status_get_local(cls_method_context_t hctx,
                           bl, watchers, status);
 }
 
-int image_status_get_remote(cls_method_context_t hctx,
+int image_status_get_remote(cls_method_ro_context_t hctx,
                             const string &global_image_id,
                             const std::set<entity_inst_t> &watchers,
                             cls::rbd::MirrorImageStatus *status) {
@@ -5240,7 +5240,7 @@ int image_status_get_remote(cls_method_context_t hctx,
   return 0;
 }
 
-int image_status_get(cls_method_context_t hctx, const string &global_image_id,
+int image_status_get(cls_method_ro_context_t hctx, const string &global_image_id,
                      const std::set<entity_inst_t> &watchers,
                      cls::rbd::MirrorImageStatus *status) {
   status->mirror_image_site_statuses.clear();
@@ -5264,7 +5264,7 @@ int image_status_get(cls_method_context_t hctx, const string &global_image_id,
   return 0;
 }
 
-int image_status_list(cls_method_context_t hctx,
+int image_status_list(cls_method_ro_context_t hctx,
 	const std::string &start_after, uint64_t max_return,
 	map<std::string, cls::rbd::MirrorImage> *mirror_images,
         map<std::string, cls::rbd::MirrorImageStatus> *mirror_statuses) {
@@ -5382,7 +5382,7 @@ cls::rbd::MirrorImageStatusState compute_image_status_summary_state(
 }
 
 int image_status_get_summary(
-    cls_method_context_t hctx,
+    cls_method_ro_context_t hctx,
     cls::rbd::MirrorPeerDirection mirror_peer_direction,
     const std::set<std::string>& tx_peer_mirror_uuids,
     std::map<cls::rbd::MirrorImageStatusState, int32_t> *states) {
@@ -5506,7 +5506,7 @@ int image_status_remove_down(cls_method_context_t hctx) {
   return 0;
 }
 
-int image_instance_get(cls_method_context_t hctx,
+int image_instance_get(cls_method_ro_context_t hctx,
                        const string &global_image_id,
                        const std::set<entity_inst_t> &watchers,
                        entity_inst_t *instance) {
@@ -5542,7 +5542,7 @@ int image_instance_get(cls_method_context_t hctx,
   return 0;
 }
 
-int image_instance_list(cls_method_context_t hctx,
+int image_instance_list(cls_method_ro_context_t hctx,
                         const std::string &start_after,
                         uint64_t max_return,
                         map<std::string, entity_inst_t> *instances) {
@@ -5599,7 +5599,7 @@ int image_instance_list(cls_method_context_t hctx,
   return 0;
 }
 
-int instances_list(cls_method_context_t hctx,
+int instances_list(cls_method_ro_context_t hctx,
                    std::vector<std::string> *instance_ids) {
   std::string last_read = INSTANCE_KEY_PREFIX;
   int max_read = RBD_MAX_KEYS_READ;
@@ -5649,7 +5649,7 @@ int instances_remove(cls_method_context_t hctx, const string &instance_id) {
   return 0;
 }
 
-int mirror_image_map_list(cls_method_context_t hctx,
+int mirror_image_map_list(cls_method_ro_context_t hctx,
                           const std::string &start_after,
                           uint64_t max_return,
                           std::map<std::string, cls::rbd::MirrorImageMap> *image_mapping) {
@@ -5781,7 +5781,7 @@ int image_snapshot_set_copy_progress(cls_method_context_t hctx,
  * @param uuid (std::string)
  * @returns 0 on success, negative error code on failure
  */
-int mirror_uuid_get(cls_method_context_t hctx, bufferlist *in,
+int mirror_uuid_get(cls_method_ro_context_t hctx, bufferlist *in,
                     bufferlist *out) {
   std::string mirror_uuid;
   int r = mirror::uuid_get(hctx, &mirror_uuid);
@@ -5842,7 +5842,7 @@ int mirror_uuid_set(cls_method_context_t hctx, bufferlist *in,
  * @param cls::rbd::MirrorMode (uint32_t)
  * @returns 0 on success, negative error code on failure
  */
-int mirror_mode_get(cls_method_context_t hctx, bufferlist *in,
+int mirror_mode_get(cls_method_ro_context_t hctx, bufferlist *in,
                     bufferlist *out) {
   uint32_t mirror_mode_decode;
   int r = read_key(hctx, mirror::MODE, &mirror_mode_decode);
@@ -5934,7 +5934,7 @@ int mirror_mode_set(cls_method_context_t hctx, bufferlist *in,
   return 0;
 }
 
-int mirror_remote_namespace_get(cls_method_context_t hctx, bufferlist *in,
+int mirror_remote_namespace_get(cls_method_ro_context_t hctx, bufferlist *in,
                                 bufferlist *out) {
   std::string mirror_ns_decode;
   int r = read_key(hctx, mirror::REMOTE_NAMESPACE, &mirror_ns_decode);
@@ -6025,7 +6025,7 @@ int mirror_peer_ping(cls_method_context_t hctx, bufferlist *in,
  * @param std::vector<cls::rbd::MirrorPeer>: collection of peers
  * @returns 0 on success, negative error code on failure
  */
-int mirror_peer_list(cls_method_context_t hctx, bufferlist *in,
+int mirror_peer_list(cls_method_ro_context_t hctx, bufferlist *in,
                      bufferlist *out) {
   std::vector<cls::rbd::MirrorPeer> peers;
   int r = mirror::read_peers(hctx, &peers);
@@ -6214,7 +6214,7 @@ int mirror_peer_set_direction(cls_method_context_t hctx, bufferlist *in,
  * @param std::map<std::string, std::string>: local id to global id map
  * @returns 0 on success, negative error code on failure
  */
-int mirror_image_list(cls_method_context_t hctx, bufferlist *in,
+int mirror_image_list(cls_method_ro_context_t hctx, bufferlist *in,
 		     bufferlist *out) {
   std::string start_after;
   uint64_t max_return;
@@ -6279,7 +6279,7 @@ int mirror_image_list(cls_method_context_t hctx, bufferlist *in,
  * @param std::string - image id
  * @returns 0 on success, negative error code on failure
  */
-int mirror_image_get_image_id(cls_method_context_t hctx, bufferlist *in,
+int mirror_image_get_image_id(cls_method_ro_context_t hctx, bufferlist *in,
                               bufferlist *out) {
   std::string global_id;
   try {
@@ -6311,7 +6311,7 @@ int mirror_image_get_image_id(cls_method_context_t hctx, bufferlist *in,
  * @param cls::rbd::MirrorImage - metadata associated with the image_id
  * @returns 0 on success, negative error code on failure
  */
-int mirror_image_get(cls_method_context_t hctx, bufferlist *in,
+int mirror_image_get(cls_method_ro_context_t hctx, bufferlist *in,
 		     bufferlist *out) {
   string image_id;
   try {
@@ -6443,7 +6443,7 @@ int mirror_image_status_remove(cls_method_context_t hctx, bufferlist *in,
  * @param cls::rbd::MirrorImageStatus - metadata associated with the global_image_id
  * @returns 0 on success, negative error code on failure
  */
-int mirror_image_status_get(cls_method_context_t hctx, bufferlist *in,
+int mirror_image_status_get(cls_method_ro_context_t hctx, bufferlist *in,
 			    bufferlist *out) {
   string global_image_id;
   try {
@@ -6480,7 +6480,7 @@ int mirror_image_status_get(cls_method_context_t hctx, bufferlist *in,
  * @param std::map<std::string, cls::rbd::MirrorImageStatus>: image it to status map
  * @returns 0 on success, negative error code on failure
  */
-int mirror_image_status_list(cls_method_context_t hctx, bufferlist *in,
+int mirror_image_status_list(cls_method_ro_context_t hctx, bufferlist *in,
 			     bufferlist *out) {
   std::string start_after;
   uint64_t max_return;
@@ -6513,7 +6513,7 @@ int mirror_image_status_list(cls_method_context_t hctx, bufferlist *in,
  * @param std::map<cls::rbd::MirrorImageStatusState, int32_t>: states counts
  * @returns 0 on success, negative error code on failure
  */
-int mirror_image_status_get_summary(cls_method_context_t hctx, bufferlist *in,
+int mirror_image_status_get_summary(cls_method_ro_context_t hctx, bufferlist *in,
 				    bufferlist *out) {
   std::vector<cls::rbd::MirrorPeer> peers;
   try {
@@ -6578,7 +6578,7 @@ int mirror_image_status_remove_down(cls_method_context_t hctx, bufferlist *in,
  * @param entity_inst_t - instance
  * @returns 0 on success, negative error code on failure
  */
-int mirror_image_instance_get(cls_method_context_t hctx, bufferlist *in,
+int mirror_image_instance_get(cls_method_ro_context_t hctx, bufferlist *in,
                               bufferlist *out) {
   string global_image_id;
   try {
@@ -6614,7 +6614,7 @@ int mirror_image_instance_get(cls_method_context_t hctx, bufferlist *in,
  * @param std::map<std::string, entity_inst_t>: image id to instance map
  * @returns 0 on success, negative error code on failure
  */
-int mirror_image_instance_list(cls_method_context_t hctx, bufferlist *in,
+int mirror_image_instance_list(cls_method_ro_context_t hctx, bufferlist *in,
                                bufferlist *out) {
   std::string start_after;
   uint64_t max_return;
@@ -6645,7 +6645,7 @@ int mirror_image_instance_list(cls_method_context_t hctx, bufferlist *in,
  * @param std::vector<std::string>: instance ids
  * @returns 0 on success, negative error code on failure
  */
-int mirror_instances_list(cls_method_context_t hctx, bufferlist *in,
+int mirror_instances_list(cls_method_ro_context_t hctx, bufferlist *in,
                           bufferlist *out) {
   std::vector<std::string> instance_ids;
 
@@ -6715,7 +6715,7 @@ int mirror_instances_remove(cls_method_context_t hctx, bufferlist *in,
  * @param std::map<std::string, cls::rbd::MirrorImageMap>: image mapping
  * @returns 0 on success, negative error code on failure
  */
-int mirror_image_map_list(cls_method_context_t hctx, bufferlist *in,
+int mirror_image_map_list(cls_method_ro_context_t hctx, bufferlist *in,
                           bufferlist *out) {
   std::string start_after;
   uint64_t max_return;
@@ -6971,7 +6971,7 @@ std::string snap_id_from_order_key(const string &key) {
   return key.substr(RBD_GROUP_SNAP_ORDER_KEY_PREFIX.size());
 }
 
-int snap_list(cls_method_context_t hctx, cls::rbd::GroupSnapshot start_after,
+int snap_list(cls_method_ro_context_t hctx, cls::rbd::GroupSnapshot start_after,
               uint64_t max_return,
               std::vector<cls::rbd::GroupSnapshot> *group_snaps) {
   int max_read = RBD_MAX_KEYS_READ;
@@ -7014,7 +7014,7 @@ int snap_list(cls_method_context_t hctx, cls::rbd::GroupSnapshot start_after,
   return 0;
 }
 
-static int check_duplicate_snap_name(cls_method_context_t hctx,
+static int check_duplicate_snap_name(cls_method_ro_context_t hctx,
 				     const std::string &snap_name,
 				     const std::string &snap_id)
 {
@@ -7056,7 +7056,7 @@ static int check_duplicate_snap_name(cls_method_context_t hctx,
  * @param map of groups (name, id)
  * @return 0 on success, negative error code on failure
  */
-int group_dir_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int group_dir_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   string start_after;
   uint64_t max_return;
@@ -7273,7 +7273,7 @@ int group_image_remove(cls_method_context_t hctx,
  * @param tuples of descriptions of the images: image_id, pool_id, image reference state.
  * @return 0 on success, negative error code on failure
  */
-int group_image_list(cls_method_context_t hctx,
+int group_image_list(cls_method_ro_context_t hctx,
                      bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "group_image_list");
@@ -7456,7 +7456,7 @@ int image_group_remove(cls_method_context_t hctx,
  * @param GroupSpec
  * @return 0 on success, negative error code on failure
  */
-int image_group_get(cls_method_context_t hctx,
+int image_group_get(cls_method_ro_context_t hctx,
 		    bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "image_group_get");
@@ -7634,7 +7634,7 @@ int group_snap_remove(cls_method_context_t hctx,
  * @param GroupSnapshot the requested snapshot
  * @return 0 on success, negative error code on failure
  */
-int group_snap_get_by_id(cls_method_context_t hctx,
+int group_snap_get_by_id(cls_method_ro_context_t hctx,
 			 bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "group_snap_get_by_id");
@@ -7680,7 +7680,7 @@ int group_snap_get_by_id(cls_method_context_t hctx,
  * @param list of snapshots
  * @return 0 on success, negative error code on failure
  */
-int group_snap_list(cls_method_context_t hctx,
+int group_snap_list(cls_method_ro_context_t hctx,
 		    bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "group_snap_list");
@@ -7705,7 +7705,7 @@ int group_snap_list(cls_method_context_t hctx,
   return 0;
 }
 
-int group_snap_list_order(cls_method_context_t hctx,
+int group_snap_list_order(cls_method_ro_context_t hctx,
                           bufferlist *in, bufferlist *out)
 {
   CLS_LOG(20, "group_snap_list_order");
@@ -7883,7 +7883,7 @@ int trash_remove(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  *
  * @returns 0 on success, negative error code on failure
  */
-int trash_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int trash_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   string start_after;
   uint64_t max_return;
@@ -7945,7 +7945,7 @@ int trash_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  *
  * @returns 0 on success, negative error code on failure
  */
-int trash_get(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int trash_get(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   string id;
   try {
@@ -8122,7 +8122,7 @@ int namespace_remove(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
  * @param data list of namespace names
  * @returns 0 on success, negative error code on failure
  */
-int namespace_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+int namespace_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   string start_after;
   uint64_t max_return;

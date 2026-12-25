@@ -55,7 +55,7 @@ CLS_NAME(hello)
  * returns data to the caller, without depending on the local object
  * content.
  */
-static int say_hello(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int say_hello(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   // see if the input data from the client matches what this method
   // expects to receive.  your class can fill this buffer with what it
@@ -194,7 +194,7 @@ static int write_too_much_return_data(cls_method_context_t hctx, bufferlist *in,
  * This is a read method that will retrieve a previously recorded
  * hello statement.
  */
-static int replay(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int replay(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   // read contents out of the on-disk object.  our behavior can be a
   // function of either the request alone, or the request and the
@@ -268,11 +268,13 @@ static int bad_reader(cls_method_context_t hctx, bufferlist *in, bufferlist *out
 /**
  * example method that does not behave
  *
- * This method is registered as RD but tries to write
+ * This method is registered as RD but tries to write by explicitly bypassing
+ * the compile-time read-only context check to exercise the OSD's run-time
+ * enforcement.
  */
-static int bad_writer(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int bad_writer(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
-  return cls_cxx_write_full(hctx, in);
+  return cls_cxx_write_full(const_cast<cls_method_context_t>(hctx), in);
 }
 
 

@@ -46,7 +46,7 @@ static void get_index_time_prefix(ceph::real_time ts, string& index)
   index = log_index_prefix + buf;
 }
 
-static int read_header(cls_method_context_t hctx, cls::log::header& header)
+static int read_header(cls_method_ro_context_t hctx, cls::log::header& header)
 {
   bufferlist header_bl;
 
@@ -81,7 +81,7 @@ static int write_header(cls_method_context_t hctx, cls::log::header& header)
   return 0;
 }
 
-static void get_index(cls_method_context_t hctx, ceph::real_time ts, string& index)
+static void get_index(cls_method_ro_context_t hctx, ceph::real_time ts, string& index)
 {
   get_index_time_prefix(ts, index);
 
@@ -146,7 +146,7 @@ static int cls_log_add(cls_method_context_t hctx, bufferlist *in, bufferlist *ou
   return 0;
 }
 
-static int cls_log_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_log_list(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
 
@@ -280,7 +280,7 @@ static int cls_log_trim(cls_method_context_t hctx, bufferlist *in, bufferlist *o
   return 0;
 }
 
-static int cls_log_info(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_log_info(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
 

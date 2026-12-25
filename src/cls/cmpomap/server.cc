@@ -76,7 +76,7 @@ static int compare_value(Mode mode, Op op, const bufferlist& input,
   }
 }
 
-static int cmp_vals(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cmp_vals(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   cmp_vals_op op;
   try {

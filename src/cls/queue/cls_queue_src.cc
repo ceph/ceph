@@ -44,7 +44,7 @@ int queue_write_head(cls_method_context_t hctx, cls_queue_head& head)
   return 0;
 }
 
-int queue_read_head(cls_method_context_t hctx, cls_queue_head& head)
+int queue_read_head(cls_method_ro_context_t hctx, cls_queue_head& head)
 {
   uint64_t chunk_size = page_size, start_offset = 0;
 
@@ -137,7 +137,7 @@ int queue_init(cls_method_context_t hctx, const cls_queue_init_op& op)
   return queue_write_head(hctx, head);
 }
 
-int queue_get_capacity(cls_method_context_t hctx, cls_queue_get_capacity_ret& op_ret)
+int queue_get_capacity(cls_method_ro_context_t hctx, cls_queue_get_capacity_ret& op_ret)
 {
   //get head
   cls_queue_head head;
@@ -260,7 +260,7 @@ int queue_enqueue(cls_method_context_t hctx, cls_queue_enqueue_op& op, cls_queue
   return 0;
 }
 
-int queue_list_entries(cls_method_context_t hctx, const cls_queue_list_op& op, cls_queue_list_ret& op_ret, cls_queue_head& head)
+int queue_list_entries(cls_method_ro_context_t hctx, const cls_queue_list_op& op, cls_queue_list_ret& op_ret, cls_queue_head& head)
 {
   // If queue is empty, return from here
   if ((head.front.offset == head.tail.offset) && (head.front.gen == head.tail.gen)) {

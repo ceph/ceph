@@ -19,7 +19,7 @@ CLS_NAME(refcount)
 
 static string wildcard_tag;
 
-static int read_refcount(cls_method_context_t hctx, bool implicit_ref, obj_refcount *objr)
+static int read_refcount(cls_method_ro_context_t hctx, bool implicit_ref, obj_refcount *objr)
 {
   bufferlist bl;
   objr->refs.clear();
@@ -172,7 +172,7 @@ static int cls_rc_refcount_set(cls_method_context_t hctx, bufferlist *in, buffer
   return 0;
 }
 
-static int cls_rc_refcount_read(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int cls_rc_refcount_read(cls_method_ro_context_t hctx, bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
 
