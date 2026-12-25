@@ -2551,10 +2551,11 @@ extern "C" int ceph_ll_get_stripe_osd(class ceph_mount_info *cmount,
 				      Inode *in, uint64_t blockno,
 				      struct ceph_file_layout* layout)
 {
+  // the layout is an input: the caller fills it in (usually from
+  // ceph_ll_file_layout()) and we map blockno through it
   file_layout_t l;
-  int r = (cmount->get_client()->ll_get_stripe_osd(in, blockno, &l));
-  l.to_legacy(layout);
-  return r;
+  l.from_legacy(*layout);
+  return (cmount->get_client()->ll_get_stripe_osd(in, blockno, &l));
 }
 
 extern "C" int ceph_ll_num_osds(class ceph_mount_info *cmount)
