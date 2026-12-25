@@ -204,6 +204,43 @@ TEST(ZstdCompressor, corrupted_decompress)
   ASSERT_LT(r, 0);
 }
 
+TEST(ZstdCompressor, reuse_after_error_and_level_change)
+{
+  // compress() and decompress() reuse one zstd context per thread: a failed
+  // call or a different level must not affect the next call
+  auto compressor = Compressor::create(g_ceph_context, "zstd");
+  ASSERT_TRUE(compressor);
+
+  bufferlist orig;
+  while (orig.length() < 64 * 1024) {
+    orig.append("This is a short string.  There are many strings like it but this one is mine.");
+  }
+  std::optional<int32_t> compressor_message;
+  const auto old_level = g_conf().get_val<int64_t>("compressor_zstd_level");
+  for (auto level : {"1", "19", "-5", "3"}) {
+    g_conf().set_val("compressor_zstd_level", level);
+    bufferlist compressed;
+    ASSERT_EQ(0, compressor->compress(orig, compressed, compressor_message));
+
+    bufferlist corrupted;
+    corrupted.append(compressed);
+    corrupted.rebuild();
+    corrupted.c_str()[4] ^= 0xff;
+    bufferlist out;
+    ASSERT_LT(compressor->decompress(corrupted, out, compressor_message), 0);
+
+    bufferlist truncated;
+    truncated.substr_of(compressed, 0, compressed.length() / 2);
+    out.clear();
+    ASSERT_LT(compressor->decompress(truncated, out, compressor_message), 0);
+
+    out.clear();
+    ASSERT_EQ(0, compressor->decompress(compressed, out, compressor_message));
+    ASSERT_TRUE(orig.contents_equal(out)) << "level " << level;
+  }
+  g_conf().set_val("compressor_zstd_level", std::to_string(old_level));
+}
+
 TEST(ZstdCompressor, trailing_data)
 {
   // Bytes after the end of the zstd frame must be rejected, whether they are
