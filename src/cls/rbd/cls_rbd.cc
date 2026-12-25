@@ -7537,27 +7537,35 @@ int group_snap_set(cls_method_context_t hctx,
       return -EEXIST;
     }
 
-    uint64_t max_order = 0;
-    r = read_key(hctx, group::RBD_GROUP_SNAP_MAX_ORDER_KEY, &max_order);
-    if (r < 0 && r != -ENOENT) {
-      return r;
-    }
+    // Record the creation order only once all OSDs are on tentacle or
+    // later.  Before that the group header can still be served by an older
+    // OSD whose group_snap_remove doesn't know about the order key and would
+    // leave it behind as a stale entry.  Snapshots created without an order
+    // key are listed unsorted, just like the ones created before the key
+    // was introduced.
+    if (cls_get_required_osd_release(hctx) >= ceph_release_t::tentacle) {
+      uint64_t max_order = 0;
+      r = read_key(hctx, group::RBD_GROUP_SNAP_MAX_ORDER_KEY, &max_order);
+      if (r < 0 && r != -ENOENT) {
+        return r;
+      }
 
-    bufferlist bl;
-    encode(++max_order, bl);
-    r = cls_cxx_map_set_val(hctx, group::RBD_GROUP_SNAP_MAX_ORDER_KEY, &bl);
-    if (r < 0) {
-      CLS_ERR("error setting key: %s : %s",
-              group::RBD_GROUP_SNAP_MAX_ORDER_KEY.c_str(),
-              cpp_strerror(r).c_str());
-      return r;
-    }
+      bufferlist bl;
+      encode(++max_order, bl);
+      r = cls_cxx_map_set_val(hctx, group::RBD_GROUP_SNAP_MAX_ORDER_KEY, &bl);
+      if (r < 0) {
+        CLS_ERR("error setting key: %s : %s",
+                group::RBD_GROUP_SNAP_MAX_ORDER_KEY.c_str(),
+                cpp_strerror(r).c_str());
+        return r;
+      }
 
-    r = cls_cxx_map_set_val(hctx, order_key, &bl);
-    if (r < 0) {
-      CLS_ERR("error setting key: %s : %s", order_key.c_str(),
-              cpp_strerror(r).c_str());
-      return r;
+      r = cls_cxx_map_set_val(hctx, order_key, &bl);
+      if (r < 0) {
+        CLS_ERR("error setting key: %s : %s", order_key.c_str(),
+                cpp_strerror(r).c_str());
+        return r;
+      }
     }
   } else {
     bufferlist snap_bl;
