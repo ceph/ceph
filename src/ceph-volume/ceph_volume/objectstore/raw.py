@@ -10,6 +10,7 @@ from ceph_volume.util import nvme as nvme_utils
 from ceph_volume.util.raw_osd_crypt_mappers import RawOsdCryptMappers
 from ceph_volume.api import lvm as lvm_api
 from ceph_volume.devices.lvm.common import rollback_osd
+from ceph_volume.devices.lvm.zap import zap_bluestore
 from ceph_volume.devices.raw.list import direct_report
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
@@ -30,6 +31,7 @@ class Raw(BaseObjectStore):
         self.block_device_path = getattr(self.args, 'data', '')
         self.db_device_path = getattr(self.args, 'block_db', '')
         self.wal_device_path = getattr(self.args, 'block_wal', '')
+        self.mkfs_attempted = False
 
     def prepare_dmcrypt(self) -> None:
         """
@@ -79,6 +81,8 @@ class Raw(BaseObjectStore):
             logger.exception('raw prepare was unable to complete')
             logger.info('will rollback OSD ID creation')
             rollback_osd(self.osd_id)
+            if self.mkfs_attempted:
+                self.wipe_bluestore_labels()
             raise
         dmcrypt_log = 'dmcrypt' if hasattr(args, 'dmcrypt') else 'clear'
         terminal.success("ceph-volume raw {} prepare "
@@ -110,7 +114,31 @@ class Raw(BaseObjectStore):
         self.prepare_osd_req(tmpfs=tmpfs)
 
         # prepare the osd filesystem
+        self.mkfs_attempted = True
         self.osd_mkfs()
+
+    def wipe_bluestore_labels(self) -> None:
+        """
+        Remove the BlueStore labels left behind by a failed mkfs.
+
+        A label written by a failed or interrupted mkfs makes the device look
+        like an OSD to `raw list`, and later attempts to prepare it fail, so
+        the rollback has to clear it as well. Only devices that really carry
+        a label are touched, and a failure here is logged rather than raised
+        so that it does not hide the original error.
+        """
+        for device in (self.block_device_path,
+                       self.db_device_path,
+                       self.wal_device_path):
+            if not device:
+                continue
+            try:
+                if disk.has_bluestore_label(device):
+                    logger.info('wiping BlueStore label left on %s', device)
+                    zap_bluestore(device)
+            except Exception:
+                logger.exception('unable to wipe the BlueStore label on %s',
+                                 device)
 
     def precondition_block_device(self) -> bool:
         """
