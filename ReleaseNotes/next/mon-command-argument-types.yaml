@@ -1,0 +1,42 @@
+release-notes:
+  section:
+    mon:
+      notes:
+        - |
+          A command or `tell` sent to a monitor whose argument has a JSON
+          type other than the one the monitor reads (for example a number for
+          `format` or a list for `prefix`) is now answered with `EINVAL` and the
+          name of the argument.
+          The JSON input of `osd new` is now refused with `EINVAL` when one of
+          its values is not a string. An `lrc` erasure-code profile with a layer
+          whose profile has a value that is not a string is refused too: with
+          `EINVAL` when the layer's profile is a JSON string, with the plugin's
+          configuration error when it is an object.
+          `osd new` now answers `EINVAL` to an empty `cephx_lockbox_secret` or
+          `dmcrypt_key` given with the other, to a cephx key without a secret, to a
+          zero UUID given with an OSD id, and to an OSD id of 2^31 - 1 or more.
+          `osd new` with an OSD id that is at or above both `max_osd` and
+          `mon_max_osd` is now refused with `EINVAL`, as `osd setmaxosd` is;
+          before, it created the OSD and raised `max_osd` to that id + 1. This also
+          applies to a new id named with `ceph-volume --osd-id`.
+          `osd erasure-code-profile set` with `technique=blaum_roth` now answers
+          `EINVAL` when `w` is not an integer, also when it has trailing text
+          such as `6abc`, which an `lrc` profile was stored with before; the
+          health check lists such a stored `w`, trailing text included, instead of
+          reading it as a number.
+          A monitor command that lacks an argument it requires, such as `newmax`
+          of `osd setmaxosd` or `pgid` of `pg map`, is now answered with
+          `EINVAL`.
+          `osd crush rule create-simple`, `create-replicated` and
+          `create-erasure` now refuse an empty or missing rule name with
+          `EINVAL`.
+          A cephx key stored without a secret, which `osd new`, `auth add` and
+          `auth import` accepted before, now fails authentication for its entity
+          with `EACCES` instead of stopping the monitor that checks it. Such keys
+          should still be removed with `auth rm`.
+          `auth add` and `auth import` now refuse a cephx key without a secret
+          with `EINVAL`.
+          A `tell` that reaches a monitor on a session that has not authenticated
+          is now dropped without an answer, as every other message on such a session
+          already is, instead of being answered with `EACCES`. `MonClient` sends a
+          `tell` only once its session has authenticated.

@@ -46,6 +46,14 @@ int get_json_str_map(
 
     json_spirit::mObject o = json.get_obj();
 
+    // get_str() throws on any other type, and the text can be a client's
+    for (const auto& [key, value] : o) {
+      if (value.type() != json_spirit::str_type) {
+	ss << "the value of '" << key << "' must be a JSON string but is of "
+	   << "type " << value.type() << " instead";
+	return -EINVAL;
+      }
+    }
     for (map<string, json_spirit::mValue>::iterator i = o.begin();
 	 i != o.end();
 	 ++i) {

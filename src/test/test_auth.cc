@@ -545,6 +545,21 @@ TEST_F(CephxServiceTicket, accept_long_lifetime)
       cct, keys, mint_fixed(cct, keys, false, nullptr, 30 * 24 * 3600)));
 }
 
+// the general secret of the decoding daemon, stored without a secret (type 2,
+// a zero-length secret, which decodes), is refused rather than used
+TEST_F(CephxServiceTicket, decode_ticket_refuses_secret_without_secret)
+{
+  CryptoKey no_secret;
+  no_secret.decode_base64("AgAAAAAAAAAAAAAA");
+  ASSERT_TRUE(no_secret.empty());
+  keys.add(cct->_conf->name, no_secret);
+  CephXTicketBlob blob;
+  blob.secret_id = (uint64_t)-1;
+  blob.blob.append("x");
+  CephXServiceTicketInfo info;
+  ASSERT_FALSE(cephx_decode_ticket(cct, &keys, svc, blob, info));
+}
+
 // a ticket carrying allow_all is tampered even though it decrypts cleanly
 TEST_F(CephxServiceTicket, reject_allow_all)
 {

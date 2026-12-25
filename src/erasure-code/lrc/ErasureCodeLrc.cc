@@ -213,6 +213,15 @@ int ErasureCodeLrc::layers_parse(const string &description_string,
 	  for (map<string, json_spirit::mValue>::iterator i = o.begin();
 	       i != o.end();
 	       ++i) {
+	    if (i->second.type() != json_spirit::str_type) {
+	      stringstream element;
+	      json_spirit::write(*j, element);
+	      *ss << "the value of '" << i->first << "' in the second element "
+		  << element.str() << " of the entry " << position << " in "
+		  << description_string << " is of type " << i->second.type()
+		  << " instead of string" << std::endl;
+	      return ERROR_LRC_CONFIG_OPTIONS;
+	    }
 	    layer.profile[i->first] = i->second.get_str();
 	  }
 	}

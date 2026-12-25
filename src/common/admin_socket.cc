@@ -136,7 +136,15 @@ void AdminSocketHook::call_async(
   // by default, call the synchronous handler and then finish
   ceph::buffer::list out;
   std::ostringstream errss;
-  int r = call(command, cmdmap, inbl, f, errss, out);
+  int r;
+  try {
+    r = call(command, cmdmap, inbl, f, errss, out);
+  } catch (const bad_cmd_get& e) {
+    // validate_cmd() checks only the arguments a command declares
+    out.clear();
+    errss << e.what();
+    r = -EINVAL;
+  }
   on_finish(r, errss.str(), out);
 }
 

@@ -72,6 +72,14 @@ add_executable(unittest_mon_pgmap
 add_ceph_unittest(unittest_mon_pgmap)
 target_link_libraries(unittest_mon_pgmap mon global)
 
+# unittest_mon_cephx_service_handler
+add_executable(unittest_mon_cephx_service_handler
+  test_cephx_service_handler.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_mon_cephx_service_handler)
+target_link_libraries(unittest_mon_cephx_service_handler mon global)
+
 # unittest_mon_montypes
 add_executable(unittest_mon_montypes
   test_mon_types.cc

@@ -1618,13 +1618,13 @@ int MDSMonitor::filesystem_command(
     mds_gid_t gid;
     if (!cmd_getval(cmdmap, "gid", gid)) {
       ss << "error parsing 'gid' value '"
-         << cmd_vartype_stringify(cmdmap.at("gid")) << "'";
+         << cmd_vartype_stringify(cmdmap, "gid") << "'";
       return -EINVAL;
     }
     MDSMap::DaemonState state;
     if (!cmd_getval(cmdmap, "state", state)) {
       ss << "error parsing 'state' string value '"
-         << cmd_vartype_stringify(cmdmap.at("state")) << "'";
+         << cmd_vartype_stringify(cmdmap, "state") << "'";
       return -EINVAL;
     }
     if (fsmap.gid_exists(gid, op->get_session()->get_allowed_fs_names())) {
@@ -1680,7 +1680,7 @@ int MDSMonitor::filesystem_command(
     mds_gid_t gid;
     if (!cmd_getval(cmdmap, "gid", gid)) {
       ss << "error parsing 'gid' value '"
-         << cmd_vartype_stringify(cmdmap.at("gid")) << "'";
+         << cmd_vartype_stringify(cmdmap, "gid") << "'";
       return -EINVAL;
     }
     if (!fsmap.gid_exists(gid, op->get_session()->get_allowed_fs_names())) {
@@ -1741,7 +1741,7 @@ int MDSMonitor::filesystem_command(
     int64_t f;
     if (!cmd_getval(cmdmap, "feature", f)) {
       ss << "error parsing feature value '"
-         << cmd_vartype_stringify(cmdmap.at("feature")) << "'";
+         << cmd_vartype_stringify(cmdmap, "feature") << "'";
       return -EINVAL;
     }
     auto& default_compat = fsmap.get_default_compat();
@@ -1756,7 +1756,7 @@ int MDSMonitor::filesystem_command(
     int64_t f;
     if (!cmd_getval(cmdmap, "feature", f)) {
       ss << "error parsing feature value '"
-         << cmd_vartype_stringify(cmdmap.at("feature")) << "'";
+         << cmd_vartype_stringify(cmdmap, "feature") << "'";
       return -EINVAL;
     }
     auto& default_compat = fsmap.get_default_compat();

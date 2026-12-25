@@ -1,14 +1,18 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include "common/ceph_releases.h"
 #include "include/rados/librados.h"
 #include "include/rados/librados.hpp"
 #include "include/stringify.h"
+#include "json_spirit/json_spirit.h"
 #include "test/librados/test.h"
 
 #include "gtest/gtest.h"
 #include <errno.h>
+#include <array>
 #include <condition_variable>
+#include <cstdio>
 #include <map>
 #include <sstream>
 #include <string>
@@ -84,6 +88,140 @@ TEST(LibRadosCmd, MonDescribe) {
   ASSERT_EQ(0, rados_mon_command(cluster, (const char **)cmd, 1, "", 0, &buf, &buflen, &st, &stlen));
   ASSERT_LT(0u, buflen);
   //ASSERT_LT(0u, stlen);
+  rados_buffer_free(buf);
+  rados_buffer_free(st);
+  rados_shutdown(cluster);
+}
+
+// The first release of this branch whose monitors answer a command argument
+// of the wrong JSON type with EINVAL. A backport sets its own branch's first
+// fixed release here and changes nothing else.
+static const std::array<int, 3> mon_argument_types_fixed = {22, 0, 0};
+
+// A monitor's release from its metadata, as {major, minor, patch}. A build
+// between two releases ("20.2.5-12-g<sha>") counts as the next release of its
+// branch (20.2.6), and a build without a version ("Development") as the
+// first of its release ("vampire": 22.0.0).
+static bool mon_release(const json_spirit::mObject& md, std::array<int, 3> *v)
+{
+  auto s = md.find("ceph_version_short");
+  if (s == md.end() || s->second.type() != json_spirit::str_type) {
+    return false;
+  }
+  const string& ver = s->second.get_str();
+  int n = 0;
+  if (sscanf(ver.c_str(), "%d.%d.%d%n", &(*v)[0], &(*v)[1], &(*v)[2], &n) == 3) {
+    if (ver.c_str()[n] == '-') {
+      ++(*v)[2];
+    }
+    return true;
+  }
+  auto r = md.find("ceph_release");
+  if (ver != "Development" || r == md.end() ||
+      r->second.type() != json_spirit::str_type) {
+    return false;
+  }
+  ceph_release_t release = ceph_release_from_name(r->second.get_str());
+  if (release == ceph_release_t::unknown) {
+    return false;
+  }
+  *v = {to_integer<int>(release), 0, 0};
+  return true;
+}
+
+static int mon_command_json(rados_t cluster, const string& c,
+                            json_spirit::mValue *out)
+{
+  const char *cmd[] = {c.c_str()};
+  char *buf, *st;
+  size_t buflen, stlen;
+  int r = rados_mon_command(cluster, cmd, 1, "", 0, &buf, &buflen, &st, &stlen);
+  if (r == 0 && !json_spirit::read(string(buf, buflen), *out)) {
+    r = -EINVAL;
+  }
+  rados_buffer_free(buf);
+  rados_buffer_free(st);
+  return r;
+}
+
+TEST(LibRadosCmd, MonArgumentTypes) {
+  rados_t cluster;
+  ASSERT_EQ("", connect_cluster(&cluster));
+  // a monitor that stopped would leave a command waiting for good
+  ASSERT_EQ(0, rados_conf_set(cluster, "rados_mon_op_timeout", "30"));
+
+  char *buf, *st;
+  size_t buflen, stlen;
+  const char *cmd[2] = {nullptr, nullptr};
+
+  json_spirit::mValue quorum;
+  ASSERT_EQ(0, mon_command_json(cluster, "{\"prefix\": \"quorum_status\", \"format\": \"json\"}", &quorum));
+  ASSERT_EQ(json_spirit::obj_type, quorum.type());
+  json_spirit::mObject& q = quorum.get_obj();
+  const string leader = q["quorum_leader_name"].get_str();
+  ASSERT_FALSE(leader.empty());
+  cmd[0] = "{\"prefix\": \"version\"}";
+  EXPECT_EQ(0, rados_mon_command_target(cluster, leader.c_str(), cmd, 1, "", 0, &buf, &buflen, &st, &stlen));
+  rados_buffer_free(buf);
+  rados_buffer_free(st);
+
+  // A monitor without the fix stops on the first command below, and the
+  // client resends a pending command to every other monitor it reaches.
+  string unfixed;
+  for (auto& name : q["quorum_names"].get_array()) {
+    const string id = name.get_str();
+    json_spirit::mValue md;
+    std::array<int, 3> v;
+    int r = mon_command_json(cluster, "{\"prefix\": \"mon metadata\", \"id\": \"" + id + "\", \"format\": \"json\"}", &md);
+    if (r < 0 || md.type() != json_spirit::obj_type || !mon_release(md.get_obj(), &v)) {
+      unfixed = "mon." + id + " reports no release (" + stringify(r) + ")";
+      break;
+    }
+    if (v < mon_argument_types_fixed) {
+      unfixed = "mon." + id + " runs " + md.get_obj()["ceph_version_short"].get_str();
+      break;
+    }
+  }
+  if (!unfixed.empty()) {
+    rados_shutdown(cluster);
+    GTEST_SKIP() << unfixed << ", before " << mon_argument_types_fixed[0] << "."
+                 << mon_argument_types_fixed[1] << "." << mon_argument_types_fixed[2]
+                 << ": not sending arguments of the wrong type";
+  }
+
+  // each argument is present with a JSON type other than the one read
+  const char *mon_cmds[] = {
+    "{\"prefix\": [\"status\"]}",
+    "{\"prefix\": \"osd blocklist ls\", \"format\": 1}",
+    "{\"prefix\": \"config set\", \"who\": \"global\", \"name\": 1, \"value\": \"1\"}",
+    "{\"prefix\": \"status\", \"detail\": 1}",
+    "{\"prefix\": \"health mute\", \"code\": 1}",
+    "{\"prefix\": \"health mute\", \"code\": \"MON_DOWN\", \"sticky\": 1}",
+    "{\"prefix\": \"health unmute\", \"code\": 1}",
+  };
+  for (auto c : mon_cmds) {
+    cmd[0] = c;
+    EXPECT_EQ(-EINVAL, rados_mon_command(cluster, cmd, 1, "", 0, &buf, &buflen, &st, &stlen)) << c;
+    rados_buffer_free(buf);
+    rados_buffer_free(st);
+  }
+  const char *tell_cmds[] = {
+    "{\"prefix\": \"version\", \"caps\": \"x\"}",
+    "{\"prefix\": [\"version\"]}",
+  };
+  for (auto c : tell_cmds) {
+    cmd[0] = c;
+    EXPECT_EQ(-EINVAL, rados_mon_command_target(cluster, leader.c_str(), cmd, 1, "", 0, &buf, &buflen, &st, &stlen)) << c;
+    rados_buffer_free(buf);
+    rados_buffer_free(st);
+  }
+
+  cmd[0] = "{\"prefix\": \"quorum_status\"}";
+  EXPECT_EQ(0, rados_mon_command(cluster, cmd, 1, "", 0, &buf, &buflen, &st, &stlen));
+  rados_buffer_free(buf);
+  rados_buffer_free(st);
+  cmd[0] = "{\"prefix\": \"version\"}";
+  EXPECT_EQ(0, rados_mon_command_target(cluster, leader.c_str(), cmd, 1, "", 0, &buf, &buflen, &st, &stlen));
   rados_buffer_free(buf);
   rados_buffer_free(st);
   rados_shutdown(cluster);
