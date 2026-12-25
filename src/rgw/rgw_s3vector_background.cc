@@ -33,6 +33,7 @@
 #include "common/perf_counters_collection.h"
 #include "rgw_s3vector.h"
 #include "rgw_s3vector_background.h"
+#include "rgw_s3vector_tier.h"
 #include "lancedb.h"
 
 #define dout_subsys ceph_subsys_rgw
@@ -63,6 +64,16 @@ enum {
   l_rgw_s3v_bg_lock_lost,
   l_rgw_s3v_bg_lock_refresh_fail,
   l_rgw_s3v_bg_lock_bucket_load_fail,
+  // Per-tier operation wall-time (add_time_avg: sum + count ⇒ average and rate).
+  // Each measures the LanceDB call for one maintenance primitive, so an operator can
+  // see which tier dominates background cost as a table grows (growth model §4/§5).
+  l_rgw_s3v_bg_t_rebuild,
+  l_rgw_s3v_bg_t_retrain,
+  l_rgw_s3v_bg_t_compact,
+  l_rgw_s3v_bg_t_prune,
+  l_rgw_s3v_bg_t_append,
+  l_rgw_s3v_bg_t_merge,
+  l_rgw_s3v_bg_t_key_refresh,
   l_rgw_s3v_bg_last,
 };
 
@@ -80,7 +91,11 @@ struct rebuild_event_t {
     // A rebuild could not even attempt the lock because the lock-storage bucket
     // failed to load for a reason other than "it was deleted" (-ENOENT). The
     // index will NOT be rebuilt until the underlying problem is resolved.
-    LOCK_BUCKET_LOAD_FAIL
+    LOCK_BUCKET_LOAD_FAIL,
+    // A memory-heavy operation (RETRAIN / full rebuild / first build) was due for
+    // this table but vetoed by rgw_s3vector_index_memory_ceiling_mb. The table keeps
+    // receiving APPEND/MERGE/COMPACT; operator action is needed for the heavy op.
+    MEMORY_CEILING_REACHED
   };
   // Outcome of a FINISH event; NONE for every other event type.
   enum class Result { NONE, SUCCESS, FAILURE, SKIPPED };
@@ -93,6 +108,7 @@ struct rebuild_event_t {
   int max_concurrent = 0;
   int duration_ms = 0;
   Result result = Result::NONE;  // meaningful only for FINISH
+  std::string tier;              // tier executed (FINISH only; may be empty)
   // Coalescing counter: when the same event (type+bucket+index) fires
   // repeatedly, record_event increments this instead of appending a new entry.
   // Only LOCK_REFRESH / LOCK_REFRESH_FAIL are typically coalesced.
@@ -108,6 +124,7 @@ static const char* event_type_to_str(rebuild_event_t::Type t) {
     case rebuild_event_t::Type::LOCK_LOST:         return "lock_lost";
     case rebuild_event_t::Type::LOCK_REFRESH_FAIL: return "lock_refresh_fail";
     case rebuild_event_t::Type::LOCK_BUCKET_LOAD_FAIL: return "lock_bucket_load_fail";
+    case rebuild_event_t::Type::MEMORY_CEILING_REACHED: return "memory_ceiling_reached";
   }
   return "unknown";
 }
@@ -226,6 +243,36 @@ private:
   // (under the distributed lock) without acquiring pending_mutex.
   std::unordered_map<table_name_t, std::atomic<int64_t>,
                      boost::hash<table_name_t>> last_rebuild_epoch;
+  // In-memory drift baselines (Gap C). Protected by pending_mutex (same lock as
+  // last_rebuild_epoch). Zero means no baseline stored (first cycle after restart);
+  // in that case drift defaults to 0.0 and the table follows the APPEND path.
+  //   rows_at_rebuild_: total_rows at the last TRUE full rebuild (fresh K). Reset ONLY
+  //     by a full rebuild. Drives the REBUILD trigger, so steady growth keeps
+  //     accumulating and REBUILD is never starved by intervening RETRAINs.
+  std::unordered_map<table_name_t, uint64_t,
+                     boost::hash<table_name_t>> rows_at_rebuild_;
+  //   rows_at_retrain_: total_rows at the last RETRAIN *or* full rebuild. Reset by
+  //     both. Drives the RETRAIN trigger, so RETRAIN does not re-fire every cycle.
+  std::unordered_map<table_name_t, uint64_t,
+                     boost::hash<table_name_t>> rows_at_retrain_;
+  // Last time (epoch seconds) the memory-ceiling alert was emitted for a table.
+  // Rate-limits the level-0 alert so a blocked table does not log every scan cycle.
+  // Protected by pending_mutex.
+  std::unordered_map<table_name_t, int64_t,
+                     boost::hash<table_name_t>> last_memory_alert_epoch_;
+  // Per-table epoch (seconds) until which discretionary compaction is suppressed after a
+  // long COMPACT (an O(rows) index remap). 0 / absent = no active cooldown. Protected by
+  // pending_mutex. See growth model §6-2 ("compact less at scale") and
+  // rgw_s3vector_index_compact_cooldown_seconds.
+  std::unordered_map<table_name_t, int64_t,
+                     boost::hash<table_name_t>> compact_cooldown_until_;
+  // Per-table epoch (seconds) of the last successful PRUNE. Gates the next PRUNE behind
+  // rgw_s3vector_index_prune_cooldown_seconds (follow-ups §3) so PRUNE does not ride every
+  // COMPACT: a prune can only reclaim versions older than the retention window, so running it
+  // more often than that window re-scans versions for ~zero reclamation. Protected by
+  // pending_mutex. Erased on index REMOVE together with the other per-table state.
+  std::unordered_map<table_name_t, int64_t,
+                     boost::hash<table_name_t>> last_prune_epoch_;
   // guards both `active_locks` together (updated as a pair when a build
   // starts/ends). A short-held plain mutex — never held across I/O.
   std::mutex active_builds_mutex;
@@ -300,7 +347,8 @@ private:
                     int active_rebuilds = 0,
                     int max_concurrent = 0,
                     int duration_ms = 0,
-                    rebuild_event_t::Result result = rebuild_event_t::Result::NONE) {
+                    rebuild_event_t::Result result = rebuild_event_t::Result::NONE,
+                    const std::string& tier = "") {
     // Bump the matching perf counter. The `rebuilds_active` gauge is maintained at
     // the active_rebuild_count inc/dec sites (not here), so its value is exact
     // (record_event(FINISH) runs before the decrement).
@@ -330,6 +378,8 @@ private:
       case rebuild_event_t::Type::LOCK_BUCKET_LOAD_FAIL:
         perf_counters_->inc(l_rgw_s3v_bg_lock_bucket_load_fail);
         break;
+      case rebuild_event_t::Type::MEMORY_CEILING_REACHED:
+        break;  // event-log only; no perf counter
     }
 
     rebuild_event_t ev;
@@ -342,6 +392,7 @@ private:
     ev.max_concurrent = max_concurrent;
     ev.duration_ms = duration_ms;
     ev.result = result;
+    ev.tier = tier;
 
     const size_t max_events = std::max<uint64_t>(
         1, cct->_conf.get_val<uint64_t>("rgw_s3vector_event_log_size"));
@@ -439,6 +490,24 @@ private:
       return -1;
     }
     return stats.num_deleted_rows;
+  }
+
+  // Number of "small" fragments (lancedb: fewer than 100K rows) read from
+  // lancedb_table_stats(). These are the un-compacted per-PutVectors fragments that
+  // COMPACT can still merge, so the count drops after a successful COMPACT (unlike the
+  // total fragment count, which has a floor of ~total_rows/1M on a large table).
+  // Returns -1 when unavailable (e.g. a remote table); callers treat that as "no trigger".
+  int64_t get_small_fragment_count(const LanceDBTable* table) {
+    LanceDBTableStats stats = {};
+    char* error_message = nullptr;
+    const auto err = lancedb_table_stats(table, &stats, &error_message);
+    if (err != LANCEDB_SUCCESS) {
+      ldpp_dout(this, 1) << "ERROR: lancedb_table_stats failed: "
+          << (error_message ? error_message : "unknown") << dendl;
+      lancedb_free_string(error_message);
+      return -1;
+    }
+    return static_cast<int64_t>(stats.fragment_stats.num_small_fragments);
   }
 
   // ============================================================================
@@ -908,8 +977,13 @@ private:
     const char* columns[] = {data_field};
     char* error_message = nullptr;
 
+    const auto _t_start = ceph::coarse_mono_clock::now();
     const LanceDBError result = lancedb_table_create_vector_index(
         table, columns, 1, index_type, &vec_config, &error_message);
+    if (perf_counters_) {
+      perf_counters_->tinc(l_rgw_s3v_bg_t_rebuild,
+                           ceph::coarse_mono_clock::now() - _t_start);
+    }
 
     if (result != LANCEDB_SUCCESS) {
       const bool permanent = (result == LANCEDB_LANCE ||
@@ -923,6 +997,293 @@ private:
       return permanent ? -ENOTSUP : -EIO;
     }
     return 0;
+  }
+
+  // Run lancedb_table_optimize_indices() with the given mode.
+  // For MERGE: num_segments must equal the current num_indices (never pass 0 — that's a no-op).
+  // Returns 0 on success, -ENOTSUP for permanent errors, -EIO for transient errors.
+  int run_optimize_indices(LanceDBTable* table, LanceDBReindexMode mode,
+                           int num_segments = 0) {
+    LanceDBOptimizeIndexOptions opts = lancedb_optimize_index_options_default();
+    opts.mode = mode;
+    if (mode == LANCEDB_REINDEX_MERGE && num_segments > 0) {
+      opts.num_indices_to_merge = num_segments;
+    }
+    char* error_message = nullptr;
+    // Route the wall-time to the matching per-tier perf counter (RETRAIN / APPEND / MERGE).
+    int perf_id = -1;
+    switch (mode) {
+      case LANCEDB_REINDEX_RETRAIN: perf_id = l_rgw_s3v_bg_t_retrain; break;
+      case LANCEDB_REINDEX_APPEND:  perf_id = l_rgw_s3v_bg_t_append;  break;
+      case LANCEDB_REINDEX_MERGE:   perf_id = l_rgw_s3v_bg_t_merge;   break;
+      default: break;
+    }
+    const auto _t_start = ceph::coarse_mono_clock::now();
+    const LanceDBError result = lancedb_table_optimize_indices(table, &opts, &error_message);
+    if (perf_counters_ && perf_id >= 0) {
+      perf_counters_->tinc(perf_id, ceph::coarse_mono_clock::now() - _t_start);
+    }
+    if (result != LANCEDB_SUCCESS) {
+      const bool permanent = (result == LANCEDB_LANCE ||
+                              result == LANCEDB_INVALID_INPUT ||
+                              result == LANCEDB_NOT_SUPPORTED);
+      ldpp_dout(this, 0) << "ERROR: lancedb_table_optimize_indices(mode=" << static_cast<int>(mode)
+          << ") failed (error_code=" << result
+          << ", " << (permanent ? "permanent" : "transient") << "): "
+          << (error_message ? error_message : "unknown") << dendl;
+      lancedb_free_string(error_message);
+      return permanent ? -ENOTSUP : -EIO;
+    }
+    return 0;
+  }
+
+  static constexpr const char* key_index_name = "_key_idx";  // BTREE on the `key` column
+
+  // Rows in fragments that the key (BTREE) index does not cover. Every PutVectors is a
+  // merge_insert on `key`: covered fragments are probed through the index, uncovered ones
+  // are scanned in full. nullopt when the index/stats are unavailable.
+  std::optional<uint64_t> get_key_index_uncovered_rows(const LanceDBTable* table) {
+    LanceDBIndexStats stats = {};
+    char* error_message = nullptr;
+    const auto err = lancedb_table_index_stats(table, key_index_name, &stats, &error_message);
+    if (err != LANCEDB_SUCCESS) {
+      ldpp_dout(this, 5) << "INFO: key index stats unavailable (error_code=" << err << "): "
+          << (error_message ? error_message : "unknown") << dendl;
+    }
+    if (error_message) {
+      lancedb_free_string(error_message);
+    }
+    if (err != LANCEDB_SUCCESS) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(stats.num_unindexed_rows);
+  }
+
+  // Refresh ONLY the key index (cheap: writes a few MB). Best-effort.
+  int run_key_refresh(LanceDBTable* table) {
+    LanceDBOptimizeIndexOptions opts = lancedb_optimize_index_options_default();
+    opts.mode = LANCEDB_REINDEX_APPEND;
+    const char* names[] = {key_index_name};
+    opts.index_names = names;
+    opts.num_index_names = 1;
+    char* error_message = nullptr;
+    const auto _t_start = ceph::coarse_mono_clock::now();
+    const LanceDBError result = lancedb_table_optimize_indices(table, &opts, &error_message);
+    if (perf_counters_) {
+      perf_counters_->tinc(l_rgw_s3v_bg_t_key_refresh,
+                           ceph::coarse_mono_clock::now() - _t_start);
+    }
+    if (result != LANCEDB_SUCCESS) {
+      ldpp_dout(this, 1) << "WARNING: s3vectors key index refresh failed (error_code=" << result
+          << "): " << (error_message ? error_message : "unknown") << dendl;
+      lancedb_free_string(error_message);
+      return -EIO;
+    }
+    return 0;
+  }
+
+  // Run COMPACT to remove tombstoned fragment files left by delete operations.
+  // Returns 0 on success, -EIO on failure (non-fatal: ghost rows remain but
+  // are not a correctness issue, only a performance one).
+  // When `tn` is given and the compaction turns out to be "long" (growth model §6-2),
+  // open a cooldown window for that table so the discretionary compaction paths back off.
+  // materialize_all_deletions: when true, run COMPACT via the configurable action API with
+  // materialize_deletions=1 and materialize_deletions_threshold=0 so EVERY fragment that holds a
+  // deletion is rewritten, physically purging the ghost rows. Only the delete-driven tiers set
+  // this (follow-ups §6) — their purpose is to clear ghosts; discretionary compactions keep
+  // Lance's default 0.1 threshold to avoid rewriting every deletion-bearing fragment (write
+  // amplification). The extra old-version garbage this produces is reclaimed by the following
+  // PRUNE. Use tier::compact_materializes_deletions(tier) at the call sites.
+  int run_compact_table(LanceDBTable* table, const table_name_t* tn = nullptr,
+                        bool materialize_all_deletions = false) {
+    char* error_message = nullptr;
+    const auto _t_start = ceph::coarse_mono_clock::now();
+    LanceDBOptimizeStats stats = {};
+    LanceDBError result;
+    if (materialize_all_deletions) {
+      LanceDBOptimizeConfig config = {};
+      config.action = LANCEDB_OPTIMIZE_COMPACT;
+      config.compaction.set_fields =
+          LANCEDB_COMPACTION_MATERIALIZE_DELETIONS |
+          LANCEDB_COMPACTION_MATERIALIZE_DELETIONS_THRESHOLD;
+      config.compaction.materialize_deletions = 1;
+      config.compaction.materialize_deletions_threshold = 0.0f;
+      result = lancedb_table_optimize_with_action(table, &config, &stats, &error_message);
+    } else {
+      result = lancedb_table_optimize(table, LANCEDB_OPTIMIZE_COMPACT, &error_message);
+    }
+    const auto _elapsed = ceph::coarse_mono_clock::now() - _t_start;
+    if (perf_counters_) {
+      perf_counters_->tinc(l_rgw_s3v_bg_t_compact, _elapsed);
+    }
+    if (result != LANCEDB_SUCCESS) {
+      ldpp_dout(this, 1) << "WARNING: lancedb_table_optimize(COMPACT) failed"
+          << " (error_code=" << result << "): "
+          << (error_message ? error_message : "unknown") << dendl;
+      lancedb_free_string(error_message);
+      return -EIO;
+    }
+    if (materialize_all_deletions && stats.has_compaction) {
+      ldpp_dout(this, 1) << "INFO: DELETE-tier COMPACT materialized deletions (threshold=0)"
+          << (tn ? std::string(" for ") + tn->bucket + "." + tn->index : std::string())
+          << ": fragments_removed=" << stats.compaction.fragments_removed
+          << " fragments_added=" << stats.compaction.fragments_added
+          << " files_removed=" << stats.compaction.files_removed
+          << " files_added=" << stats.compaction.files_added << dendl;
+    }
+    // Record a cooldown window after an expensive (O(rows) remap) COMPACT so the router
+    // does not immediately compact the same table again.
+    if (tn) {
+      const uint64_t cooldown_sec =
+          cct->_conf.get_val<uint64_t>("rgw_s3vector_index_compact_cooldown_seconds");
+      const uint64_t long_ms =
+          cct->_conf.get_val<uint64_t>("rgw_s3vector_index_compact_cooldown_long_ms");
+      const int64_t dur_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(_elapsed).count();
+      if (cooldown_sec > 0 &&
+          tier::compact_is_long(dur_ms, static_cast<int64_t>(long_ms))) {
+        const int64_t until = ceph::coarse_real_clock::to_time_t(
+                                  ceph::coarse_real_clock::now()) +
+                              static_cast<int64_t>(cooldown_sec);
+        std::lock_guard lg(pending_mutex);
+        compact_cooldown_until_[*tn] = until;
+        ldpp_dout(this, 10) << "INFO: COMPACT took " << dur_ms
+            << " ms (>= " << long_ms << "); discretionary compaction for this index "
+            << "on cooldown for " << cooldown_sec << "s" << dendl;
+      }
+    }
+    return 0;
+  }
+
+  // Run PRUNE to delete old MVCC versions.  COMPACT writes a new version but the
+  // previous version's fragment files survive on disk until PRUNE removes them.
+  // The default lancedb PRUNE keeps every version for 7 DAYS, so disk is reclaimed with a
+  // 7-day lag.  S3 Vectors has no time-travel, so that retention is pure cost; we therefore
+  // pass an explicit older_than (rgw_s3vector_index_prune_retention_seconds, default 1 h) via
+  // lancedb_table_optimize_with_action() so superseded versions are reclaimed promptly while
+  // still protecting recent versions and in-flight readers (delete_unverified stays false).
+  // A retention of 0 keeps the lancedb default (7-day) behaviour.  Non-fatal: a PRUNE failure
+  // leaves old files on disk but does not affect correctness or search performance.
+  int run_prune_table(LanceDBTable* table, const table_name_t* tn = nullptr) {
+    const uint64_t retention_sec =
+        cct->_conf.get_val<uint64_t>("rgw_s3vector_index_prune_retention_seconds");
+
+    // PRUNE cooldown (follow-ups §3): do not prune the same index more than once per cooldown
+    // window. A PRUNE only reclaims versions older than the retention window, so a prune fired
+    // right after a COMPACT reclaims nothing newer and merely re-scans the version history.
+    // cooldown -1 → cooldown disabled; 0 → track the retention window (default); >0 → explicit.
+    const int64_t cooldown_cfg =
+        cct->_conf.get_val<int64_t>("rgw_s3vector_index_prune_cooldown_seconds");
+    const int64_t cooldown_sec =
+        cooldown_cfg < 0 ? 0 : (cooldown_cfg > 0 ? cooldown_cfg
+                                                 : static_cast<int64_t>(retention_sec));
+    const int64_t now =
+        ceph::coarse_real_clock::to_time_t(ceph::coarse_real_clock::now());
+    if (tn && cooldown_sec > 0) {
+      std::lock_guard lg(pending_mutex);
+      auto it = last_prune_epoch_.find(*tn);
+      if (it != last_prune_epoch_.end() &&
+          tier::prune_on_cooldown(now, it->second, cooldown_sec)) {
+        ldpp_dout(this, 20) << "INFO: PRUNE skipped for " << tn->bucket << "." << tn->index
+            << " (last prune " << (now - it->second) << "s ago < cooldown "
+            << cooldown_sec << "s)" << dendl;
+        return 0;
+      }
+    }
+
+    LanceDBOptimizeConfig config = {};
+    config.action = LANCEDB_OPTIMIZE_PRUNE;
+    if (retention_sec > 0) {
+      config.prune.set_fields |= LANCEDB_PRUNE_OLDER_THAN;
+      // seconds → nanoseconds, guarding against overflow of int64_t.
+      config.prune.older_than_nanos =
+          static_cast<int64_t>(retention_sec) * 1000000000LL;
+    }
+    // delete_unverified is left 0 (false): never delete files newer than lancedb's safety
+    // margin for in-progress transactions.
+
+    LanceDBOptimizeStats stats = {};
+    char* error_message = nullptr;
+    const auto _t_start = ceph::coarse_mono_clock::now();
+    const LanceDBError result = lancedb_table_optimize_with_action(
+        table, &config, &stats, &error_message);
+    if (perf_counters_) {
+      perf_counters_->tinc(l_rgw_s3v_bg_t_prune,
+                           ceph::coarse_mono_clock::now() - _t_start);
+    }
+    if (result != LANCEDB_SUCCESS) {
+      ldpp_dout(this, 1) << "WARNING: lancedb_table_optimize_with_action(PRUNE) failed"
+          << " (error_code=" << result << "): "
+          << (error_message ? error_message : "unknown") << dendl;
+      lancedb_free_string(error_message);
+      return -EIO;
+    }
+    // Record this successful PRUNE so the cooldown gates the next one for this index.
+    if (tn && cooldown_sec > 0) {
+      std::lock_guard lg(pending_mutex);
+      last_prune_epoch_[*tn] = now;
+    }
+    if (stats.has_prune) {
+      ldpp_dout(this, 10) << "INFO: PRUNE removed " << stats.prune.old_versions
+          << " old version(s), " << stats.prune.bytes_removed << " bytes (older_than="
+          << retention_sec << "s)" << dendl;
+    }
+    return 0;
+  }
+
+  // Gap A: read persisted drift baselines from table metadata (survives RGW restart
+  // and is shared across instances, unlike the in-memory maps). Fills at_rebuild /
+  // at_retrain with 0 when the key is absent or unparsable. Best-effort: on error both
+  // stay 0 and the caller falls back to the in-memory cache.
+  void read_persisted_baselines(LanceDBTable* table, uint64_t& at_rebuild, uint64_t& at_retrain) {
+    at_rebuild = 0;
+    at_retrain = 0;
+    const char* filter[] = {"s3v_rows_at_rebuild", "s3v_rows_at_retrain"};
+    char** keys_out = nullptr;
+    char** vals_out = nullptr;
+    size_t n = 0;
+    char* error_message = nullptr;
+    if (lancedb_table_get_metadata(table, filter, 2, &keys_out, &vals_out, &n, &error_message)
+        != LANCEDB_SUCCESS) {
+      lancedb_free_string(error_message);
+      return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if (!keys_out[i] || !vals_out[i]) continue;
+      const std::string key(keys_out[i]);
+      const std::string val(vals_out[i]);
+      uint64_t v = 0;
+      const auto res = std::from_chars(val.data(), val.data() + val.size(), v);
+      if (res.ec != std::errc()) continue;
+      if (key == "s3v_rows_at_rebuild") at_rebuild = v;
+      else if (key == "s3v_rows_at_retrain") at_retrain = v;
+    }
+    lancedb_free_metadata(keys_out, vals_out, n);
+  }
+
+  // Gap A: persist drift baselines to table metadata. A true full rebuild resets both;
+  // a RETRAIN resets only the retrain baseline (Gap C). Best-effort — a failure leaves
+  // the in-memory cache as the only source until the next successful write. Called under
+  // the distributed lock so the set_metadata commit cannot conflict with another instance.
+  void write_persisted_baselines(LanceDBTable* table, uint64_t rows, bool full_rebuild) {
+    const std::string rows_str = std::to_string(rows);
+    char* error_message = nullptr;
+    LanceDBError result;
+    if (full_rebuild) {
+      const char* keys[] = {"s3v_rows_at_rebuild", "s3v_rows_at_retrain"};
+      const char* vals[] = {rows_str.c_str(), rows_str.c_str()};
+      result = lancedb_table_set_metadata(table, keys, vals, 2, &error_message);
+    } else {
+      const char* keys[] = {"s3v_rows_at_retrain"};
+      const char* vals[] = {rows_str.c_str()};
+      result = lancedb_table_set_metadata(table, keys, vals, 1, &error_message);
+    }
+    if (result != LANCEDB_SUCCESS) {
+      ldpp_dout(this, 1) << "WARNING: s3vectors failed to persist drift baseline metadata"
+          << " (error_code=" << result << "): "
+          << (error_message ? error_message : "unknown") << dendl;
+      lancedb_free_string(error_message);
+    }
   }
 
   // ============================================================================
@@ -942,8 +1303,328 @@ private:
     pending_mutations.insert(table_name);
   }
 
+  // tier_label (optional) receives the tier that was executed, e.g. "INSERT_APPEND" or
+  // "INSERT_APPEND+COMPACT"; it stays empty when the run is skipped before a tier is
+  // chosen. It is per call (not per table) so concurrent calls for the same table
+  // (e.g. a RESULT_ALREADY_BUILDING one) cannot clobber each other.
+  // Config inputs for the maintenance decision, read once per process_table() call and
+  // shared by both evaluate_maintenance() calls (the lock-free pre-check and the
+  // authoritative under-lock re-evaluation) so the two never diverge.
+  struct maintenance_config_t {
+    double insert_ratio_threshold;
+    double delete_ratio_threshold;
+    uint64_t max_unindexed_abs;
+    uint64_t max_ghost_abs;
+    uint64_t segment_threshold;
+    double drift_retrain_threshold;
+    double drift_rebuild_threshold;
+    uint64_t max_small_fragments;
+    uint64_t max_small_frags_per_million;
+    uint64_t memory_ceiling_mb;
+    uint64_t key_refresh_rows;
+    bool compact_before_rebuild;
+  };
+
+  // Result of evaluate_maintenance() when a tier is due: the chosen tier plus the stat
+  // values the dispatch, logging and baseline-write paths consume.
+  struct maintenance_plan_t {
+    tier::RebuildTier tier;
+    uint64_t total_rows = 0;
+    uint64_t unindexed_rows = 0;
+    uint64_t ghost_rows = 0;
+    uint64_t num_segments = 0;
+    bool fragment_trigger = false;
+    double drift_rebuild_ratio = 0.0;
+    double drift_retrain_ratio = 0.0;
+    int64_t small_fragments = -1;
+    uint64_t effective_max_small_fragments = 0;
+    int64_t key_uncovered = -1;
+  };
+
+  // Read the current index stats from `table` and decide which maintenance tier (if any)
+  // is due. It inspects ONLY the handle's current version, so the CALLER controls
+  // freshness: process_table() calls it once lock-free as a cheap gate (to avoid taking
+  // the distributed lock when nothing is due) and again AFTER the lock + checkout_latest
+  // as the authoritative decision on the latest committed version. Returns:
+  //   unexpected(errno) - a genuine stats read failure (transient; caller retries)
+  //   nullopt           - no maintenance due (reason already logged)
+  //   plan              - the tier to run and the stats it was decided from
+  // The memory-ceiling operator alert is emitted here and rate-limited per table, so the
+  // two calls per build do not double-alert.
+  tl::expected<std::optional<maintenance_plan_t>, int> evaluate_maintenance(
+      LanceDBTable* table, const table_name_t& table_name,
+      const maintenance_config_t& cfg) {
+    const auto& bucket_name = table_name.bucket;
+    const auto& index_name = table_name.index;
+
+    // step 4: get index stats(lanceDB index stats are global ground truth, no lock needed, it does not reflect deleted rows)
+    auto stats_result = get_vector_index_stats(table);
+    if (!stats_result) {
+      ldpp_dout(this, 1) << "ERROR: failed to get index stats for "
+          << bucket_name << "." << index_name << dendl;
+      return tl::make_unexpected(-EIO);
+    }
+    const auto& vector_index_status = *stats_result;
+
+    ldpp_dout(this, 1) << "INFO: index stats for " << bucket_name << "." << index_name
+        << ": indexed=" << vector_index_status.num_indexed_rows
+        << " unindexed=" << vector_index_status.num_unindexed_rows
+        << " num_indices=" << vector_index_status.num_indices << dendl;
+
+    // step 4b: minimum row count check
+    const uint64_t min_rows = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_min_rows");
+    const uint64_t total_rows_int = vector_index_status.num_indexed_rows + vector_index_status.num_unindexed_rows;
+    if (total_rows_int < min_rows) {
+      ldpp_dout(this, 5) << "INFO: " << bucket_name << "." << index_name
+          << " has " << total_rows_int << " rows, below minimum " << min_rows
+          << " for index build" << dendl;
+      return std::optional<maintenance_plan_t>{};
+    }
+
+    // step 5: 4-tier routing pre-check (stats are global ground truth, no lock needed).
+    // Ghost count = table-wide deleted-but-not-compacted rows from lancedb_table_stats()
+    // .num_deleted_rows (the per-index deleted-rows stat was removed upstream);
+    // a negative value means "unknown" and is treated as 0 ghosts.
+    // This is authoritative, shared across RGW instances, and self-resets on COMPACT.
+    const double total_rows = static_cast<double>(total_rows_int);
+    const uint64_t unindexed_rows = vector_index_status.num_unindexed_rows;
+    const int64_t deleted_rows_signed = get_deleted_row_count(table);
+    const uint64_t ghost_rows     = (deleted_rows_signed > 0)
+        ? static_cast<uint64_t>(deleted_rows_signed) : 0;
+    const uint64_t num_segments   = vector_index_status.num_indices;
+
+    // Ghost ratio denominator: indexed rows that are either live or deleted (tombstoned).
+    const uint64_t indexed_total = vector_index_status.num_indexed_rows + ghost_rows;
+    const double ghost_ratio = (indexed_total > 0)
+        ? (static_cast<double>(ghost_rows) / static_cast<double>(indexed_total))
+        : 0.0;
+
+    // Insert trigger: dual constraint — either ratio OR absolute count.
+    const double insert_ratio = (total_rows > 0)
+        ? (static_cast<double>(unindexed_rows) / total_rows)
+        : 0.0;
+    const bool insert_trigger =
+        (total_rows > 0) &&
+        ((cfg.insert_ratio_threshold > 0.0 && insert_ratio >= cfg.insert_ratio_threshold) ||
+         (cfg.max_unindexed_abs > 0 && unindexed_rows >= cfg.max_unindexed_abs));
+
+    // Delete trigger: dual constraint — either ratio OR absolute count.
+    const bool delete_trigger =
+        (indexed_total > 0) &&
+        ((cfg.delete_ratio_threshold > 0.0 && ghost_ratio >= cfg.delete_ratio_threshold) ||
+         (cfg.max_ghost_abs > 0 && ghost_rows >= cfg.max_ghost_abs));
+
+    // Segment trigger: too many delta segments degrade recall (benchmark: >8 → recall < 0.90).
+    const bool segment_trigger =
+        (num_segments >= cfg.segment_threshold && cfg.segment_threshold > 0);
+
+    // Fragment trigger: too many SMALL fragment files (one per PutVectors call until
+    // compacted) degrade I/O efficiency. Only small fragments (lancedb: < 100K rows)
+    // are counted, i.e. those COMPACT can still merge. Counting all fragments would
+    // fire forever on large tables (a fully compacted table holds ~total_rows/1M
+    // fragments). The stat is only read when the trigger is enabled.
+    int64_t small_fragments = -1;
+    if (cfg.max_small_fragments > 0) {
+      small_fragments = get_small_fragment_count(table);
+    }
+    // Scale the threshold with table size so large tables compact LESS often (growth
+    // model §6-2): each COMPACT is an O(rows) index remap, while an extra small fragment
+    // costs a PutVectors ~0.13 ms. The absolute value is a floor.
+    const uint64_t effective_max_small_fragments =
+        tier::effective_max_small_fragments(cfg.max_small_fragments, total_rows_int,
+                                            cfg.max_small_frags_per_million);
+    // Discretionary compaction is suppressed for a while after a long (expensive) COMPACT.
+    // Gating via fragment_trigger covers all three discretionary paths at once (the
+    // FRAGMENT_COMPACT tier, the piggy-back COMPACT, and compact-before-rebuild), none of
+    // which should run during the cooldown. DELETE tiers do not depend on fragment_trigger.
+    int64_t compact_cooldown_until = 0;
+    {
+      std::lock_guard lg(pending_mutex);
+      if (auto it = compact_cooldown_until_.find(table_name);
+          it != compact_cooldown_until_.end()) {
+        compact_cooldown_until = it->second;
+      }
+    }
+    const int64_t now_epoch_for_cooldown =
+        ceph::coarse_real_clock::to_time_t(ceph::coarse_real_clock::now());
+    const bool compact_on_cooldown =
+        tier::in_compact_cooldown(now_epoch_for_cooldown, compact_cooldown_until);
+    const bool fragment_trigger = small_fragments >= 0 && !compact_on_cooldown &&
+        tier::small_fragment_trigger(static_cast<uint64_t>(small_fragments),
+                                     effective_max_small_fragments);
+
+    // Key-index lag trigger (only read when the feature is enabled).
+    int64_t key_uncovered = -1;
+    if (cfg.key_refresh_rows > 0) {
+      if (const auto u = get_key_index_uncovered_rows(table)) {
+        key_uncovered = static_cast<int64_t>(*u);
+      }
+    }
+    const bool key_trigger = key_uncovered >= 0 &&
+        tier::key_refresh_trigger(static_cast<uint64_t>(key_uncovered), cfg.key_refresh_rows);
+
+    // Drift uses TWO baselines:
+    //   rows_at_rebuild_ → drift_rebuild_ratio → REBUILD trigger (reset only on a true
+    //     full rebuild, so it keeps accumulating across RETRAINs and is never starved).
+    //   rows_at_retrain_ → drift_retrain_ratio → RETRAIN trigger (reset on RETRAIN too,
+    //     so RETRAIN does not re-fire every maintenance cycle).  [Gap C]
+    // Primary source is persisted table metadata (Gap A — survives RGW restart, shared
+    // across instances); the in-memory maps are a fast fallback when metadata is absent
+    // or unreadable. Zero (nothing persisted yet) ⇒ ratio 0.0 ⇒ no drift action until a
+    // build stores a baseline.
+    uint64_t rows_at_rebuild_val = 0;
+    uint64_t rows_at_retrain_val = 0;
+    read_persisted_baselines(table, rows_at_rebuild_val, rows_at_retrain_val);
+    {
+      std::lock_guard lg(pending_mutex);
+      if (rows_at_rebuild_val == 0) {
+        auto it_rb = rows_at_rebuild_.find(table_name);
+        if (it_rb != rows_at_rebuild_.end()) rows_at_rebuild_val = it_rb->second;
+      }
+      if (rows_at_retrain_val == 0) {
+        auto it_rt = rows_at_retrain_.find(table_name);
+        if (it_rt != rows_at_retrain_.end()) rows_at_retrain_val = it_rt->second;
+      }
+    }
+    // If only one baseline is present (e.g. a legacy entry), fall back to it for both.
+    if (rows_at_retrain_val == 0) rows_at_retrain_val = rows_at_rebuild_val;
+    if (rows_at_rebuild_val == 0) rows_at_rebuild_val = rows_at_retrain_val;
+    const double drift_rebuild_ratio = (rows_at_rebuild_val > 0)
+        ? (static_cast<double>(total_rows_int) - static_cast<double>(rows_at_rebuild_val))
+          / static_cast<double>(rows_at_rebuild_val)
+        : 0.0;
+    const double drift_retrain_ratio = (rows_at_retrain_val > 0)
+        ? (static_cast<double>(total_rows_int) - static_cast<double>(rows_at_retrain_val))
+          / static_cast<double>(rows_at_retrain_val)
+        : 0.0;
+    const bool drift_trigger =
+        (cfg.drift_rebuild_threshold > 0.0 && drift_rebuild_ratio >= cfg.drift_rebuild_threshold) ||
+        (cfg.drift_retrain_threshold > 0.0 && drift_retrain_ratio >= cfg.drift_retrain_threshold);
+
+    ldpp_dout(this, 5) << "INFO: 4-tier routing for " << bucket_name << "." << index_name
+        << ": unindexed=" << unindexed_rows << "(" << insert_ratio << ")"
+        << " ghost=" << ghost_rows << "(" << ghost_ratio << ")"
+        << " segments=" << num_segments
+        << " drift_rebuild=" << drift_rebuild_ratio
+        << " drift_retrain=" << drift_retrain_ratio
+        << " triggers: insert=" << insert_trigger
+        << " delete=" << delete_trigger
+        << " segment=" << segment_trigger
+        << " fragment=" << fragment_trigger
+        << " small_fragments=" << small_fragments
+        << " key_uncovered=" << key_uncovered
+        << dendl;
+
+    if (!insert_trigger && !delete_trigger && !segment_trigger && !fragment_trigger && !drift_trigger &&
+        !key_trigger) {
+      ldpp_dout(this, 1) << "INFO: " << bucket_name << "." << index_name
+          << " below all maintenance thresholds, skipping" << dendl;
+      return std::optional<maintenance_plan_t>{};
+    }
+
+    using tier::RebuildTier;
+
+    // Memory-ceiling guard (Gap B). RETRAIN, a full rebuild and the very first build all
+    // allocate memory roughly proportional to rows x dim (RETRAIN assembles IVF
+    // partitions in RAM without the rebuild's on-disk shuffle, so it is NOT automatically
+    // cheaper) and can OOM the whole radosgw. The estimate is evaluated BEFORE tier
+    // selection, and only when such a heavy operation is actually due, so the schema is
+    // not read on every cycle. If the ceiling is exceeded the heavy tiers become
+    // unavailable for this table, but selection FALLS THROUGH to the cheap tiers
+    // (APPEND / MERGE / COMPACT, whose memory scales with new rows, not table size), so
+    // the table keeps being maintained. Fail-open: if the dimension cannot be read the
+    // guard does not block (availability over the guard for one cycle).
+    const bool drift_heavy_due =
+        (cfg.drift_rebuild_threshold > 0.0 && drift_rebuild_ratio >= cfg.drift_rebuild_threshold) ||
+        (cfg.drift_retrain_threshold > 0.0 && drift_retrain_ratio >= cfg.drift_retrain_threshold);
+    const bool first_build_due = insert_trigger && num_segments == 0;
+    bool memory_blocked = false;
+    uint64_t est_mb = 0;
+    unsigned int vec_dim = 0;
+    if (cfg.memory_ceiling_mb > 0 && (drift_heavy_due || first_build_due)) {
+      if (s3vector::get_vector_dimension(index_name, table, this, vec_dim) == 0 && vec_dim > 0) {
+        est_mb = tier::estimate_peak_memory_mb(total_rows_int, vec_dim);
+        memory_blocked = tier::exceeds_memory_ceiling(est_mb, cfg.memory_ceiling_mb);
+      }
+    }
+
+    // Classify which tier applies (highest priority wins, see tier::select_tier):
+    //   Tier 0: DELETE  — compact ghost rows (+ merge segments if multi-segment)
+    //   Tier 1: DRIFT   — rebuild (>= drift_rebuild) or retrain (>= drift_retrain);
+    //                     skipped (fall through) when memory_blocked
+    //   Tier 2: SEGMENT — merge accumulated delta segments
+    //   Tier 3: INSERT  — append unindexed rows (first build = full rebuild, also
+    //                     subject to the memory ceiling)
+    //   Tier 4: FRAGMENT — compact many small fragment files
+    tier::tier_inputs tier_in;
+    tier_in.delete_trigger = delete_trigger;
+    tier_in.insert_trigger = insert_trigger;
+    tier_in.segment_trigger = segment_trigger;
+    tier_in.fragment_trigger = fragment_trigger;
+    tier_in.key_trigger = key_trigger;
+    tier_in.num_segments = num_segments;
+    tier_in.drift_rebuild_ratio = drift_rebuild_ratio;
+    tier_in.drift_retrain_ratio = drift_retrain_ratio;
+    tier_in.drift_rebuild_threshold = cfg.drift_rebuild_threshold;
+    tier_in.drift_retrain_threshold = cfg.drift_retrain_threshold;
+    tier_in.memory_blocked = memory_blocked;
+    const tier::tier_decision decision = tier::select_tier(tier_in);
+
+    if (decision.heavy_op_blocked) {
+      // Alert the operator (level 0 + event log), rate-limited per table so a blocked
+      // table does not log on every scan cycle.
+      static constexpr int64_t memory_alert_interval_sec = 3600;
+      const int64_t now_s = ceph::coarse_real_clock::to_time_t(ceph::coarse_real_clock::now());
+      bool alert = false;
+      {
+        std::lock_guard lg(pending_mutex);
+        int64_t& last = last_memory_alert_epoch_[table_name];
+        if (tier::alert_due(last, now_s, memory_alert_interval_sec)) {
+          last = now_s;
+          alert = true;
+        }
+      }
+      if (alert) {
+        ldpp_dout(this, 0) << "WARNING: s3vectors memory ceiling reached for "
+            << bucket_name << "." << index_name << ": estimated peak " << est_mb
+            << " MB (rows=" << total_rows_int << " dim=" << vec_dim
+            << ") exceeds rgw_s3vector_index_memory_ceiling_mb=" << cfg.memory_ceiling_mb
+            << " MB. RETRAIN / full rebuild is NOT possible for this table anymore; "
+            << "APPEND/MERGE/COMPACT maintenance continues. Raise the ceiling or run "
+            << "an off-peak/chunked rebuild." << dendl;
+        record_event(rebuild_event_t::Type::MEMORY_CEILING_REACHED,
+                     table_name.ns.name(), bucket_name, index_name);
+      }
+    }
+
+    if (!decision.tier) {
+      ldpp_dout(this, 1) << "INFO: " << bucket_name << "." << index_name
+          << " no actionable tier (" << (decision.heavy_op_blocked
+              ? "memory-heavy operation blocked by memory ceiling, nothing cheaper applies"
+              : "drift only, retrain disabled")
+          << "), skipping" << dendl;
+      // Do NOT restore_pending: avoid a tight re-spawn loop. The table re-enters
+      // naturally on the next mutation.
+      return std::optional<maintenance_plan_t>{};
+    }
+    maintenance_plan_t plan;
+    plan.tier = *decision.tier;
+    plan.total_rows = total_rows_int;
+    plan.unindexed_rows = unindexed_rows;
+    plan.ghost_rows = ghost_rows;
+    plan.num_segments = num_segments;
+    plan.fragment_trigger = fragment_trigger;
+    plan.drift_rebuild_ratio = drift_rebuild_ratio;
+    plan.drift_retrain_ratio = drift_retrain_ratio;
+    plan.small_fragments = small_fragments;
+    plan.effective_max_small_fragments = effective_max_small_fragments;
+    plan.key_uncovered = key_uncovered;
+    return std::optional<maintenance_plan_t>{plan};
+  }
+
   int process_table(const table_name_t& table_name,
-                    boost::asio::yield_context yield) {
+                    boost::asio::yield_context yield,
+                    std::string* tier_label = nullptr) {
     const auto& bucket_name = table_name.bucket;
     const auto& index_name = table_name.index;
 
@@ -958,11 +1639,23 @@ private:
       }
     }
 
-    // step 2: read ratio-based config
-    const double insert_ratio_threshold = cct->_conf.get_val<double>("rgw_s3vector_index_insert_rebuild_ratio");
-    const double delete_ratio_threshold = cct->_conf.get_val<double>("rgw_s3vector_index_delete_rebuild_ratio");
-    if (insert_ratio_threshold <= 0.0 && delete_ratio_threshold <= 0.0) {
-      ldpp_dout(this, 20) << "INFO: automatic index rebuild disabled for "
+    // step 2: read routing config (once; reused by both evaluate_maintenance() calls)
+    maintenance_config_t cfg;
+    cfg.insert_ratio_threshold  = cct->_conf.get_val<double>("rgw_s3vector_index_insert_rebuild_ratio");
+    cfg.delete_ratio_threshold  = cct->_conf.get_val<double>("rgw_s3vector_index_delete_rebuild_ratio");
+    cfg.max_unindexed_abs       = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_max_unindexed_abs");
+    cfg.max_ghost_abs           = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_max_ghost_abs");
+    cfg.segment_threshold       = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_segment_threshold");
+    cfg.drift_retrain_threshold = cct->_conf.get_val<double>("rgw_s3vector_index_drift_retrain_ratio");
+    cfg.drift_rebuild_threshold = cct->_conf.get_val<double>("rgw_s3vector_index_drift_rebuild_ratio");
+    cfg.max_small_fragments     = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_max_small_fragments");
+    cfg.max_small_frags_per_million = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_max_small_fragments_per_million");
+    cfg.memory_ceiling_mb       = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_memory_ceiling_mb");
+    cfg.key_refresh_rows        = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_key_refresh_rows");
+    cfg.compact_before_rebuild  = cct->_conf.get_val<bool>("rgw_s3vector_index_compact_before_rebuild");
+    if (cfg.insert_ratio_threshold <= 0.0 && cfg.delete_ratio_threshold <= 0.0
+        && cfg.max_unindexed_abs == 0 && cfg.max_ghost_abs == 0) {
+      ldpp_dout(this, 20) << "INFO: automatic index maintenance disabled for "
           << bucket_name << "." << index_name << dendl;
       return RESULT_REBUILD_DISABLED;
     }
@@ -1016,79 +1709,25 @@ private:
       }
     } table_guard{table, conn};
 
-    // step 4: get index stats(lanceDB index stats are global ground truth, no lock needed, it does not reflect deleted rows)
-    auto stats_result = get_vector_index_stats(table);
-    if (!stats_result) {
-      ldpp_dout(this, 1) << "ERROR: failed to get index stats for "
-          << bucket_name << "." << index_name << dendl;
-      return -EIO;
-    }
-    const auto& vector_index_status = *stats_result;
-
-    ldpp_dout(this, 1) << "INFO: index stats for " << bucket_name << "." << index_name
-        << ": indexed=" << vector_index_status.num_indexed_rows
-        << " unindexed=" << vector_index_status.num_unindexed_rows
-        << " num_indices=" << vector_index_status.num_indices << dendl;
-
-    // step 4b: minimum row count check
-    const uint64_t min_rows = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_min_rows");
-    const uint64_t total_rows_int = vector_index_status.num_indexed_rows + vector_index_status.num_unindexed_rows;
-    if (total_rows_int < min_rows) {
-      ldpp_dout(this, 5) << "INFO: " << bucket_name << "." << index_name
-          << " has " << total_rows_int << " rows, below minimum " << min_rows
-          << " for index build" << dendl;
-      return RESULT_SKIPPED;
-    }
-
-    // step 5: insert ratio pre-check (stats are global ground truth, no lock needed)
-    const double total_rows = static_cast<double>(total_rows_int);
-    bool insert_rebuild = false;
-    if (total_rows > 0 && insert_ratio_threshold > 0.0) {
-      const double insert_ratio = static_cast<double>(vector_index_status.num_unindexed_rows) / total_rows;
-      insert_rebuild = (insert_ratio >= insert_ratio_threshold);
-      ldpp_dout(this, 5) << "INFO: insert ratio for " << bucket_name << "." << index_name
-          << ": " << insert_ratio << " (threshold=" << insert_ratio_threshold << ")" << dendl;
-    }
-
-    // Evaluate the delete ratio from ground-truth ghost rows. Unlike the old
-    // persisted global_delete_count, num_deleted_rows needs no distributed lock:
-    // it is authoritative, shared across instances, and self-resets on
-    // compaction. Returns false (do not rebuild) when the count is unavailable
-    // (-1), zero, or below threshold.
-    const auto evaluate_delete_rebuild = [&](const char* when) -> bool {
-      if (vector_index_status.num_indexed_rows == 0 || delete_ratio_threshold <= 0.0) {
-        return false;
+    // step 4-5: decide (lock-free) whether any maintenance tier is due on the current
+    // (pre-lock) snapshot. This is only a cheap GATE to avoid taking the distributed
+    // lock when nothing is due; the authoritative decision is re-made under the lock on
+    // the latest version at step 6c. evaluate_maintenance() logs the specific reason
+    // when it returns "nothing due".
+    {
+      auto pre = evaluate_maintenance(table, table_name, cfg);
+      if (!pre) {
+        return pre.error();        // genuine stats read failure (transient, will retry)
       }
-      const int64_t deleted_rows = get_deleted_row_count(table);
-      if (deleted_rows <= 0) {
-        if (deleted_rows < 0) {
-          ldpp_dout(this, 5) << "INFO: deleted-row count unavailable for "
-              << bucket_name << "." << index_name
-              << ", skipping delete-ratio check (" << when << ")" << dendl;
-        }
-        return false;
+      if (!*pre) {
+        return RESULT_SKIPPED;     // below min rows / no trigger / no actionable tier
       }
-      const double delete_ratio = static_cast<double>(deleted_rows)
-          / (static_cast<double>(vector_index_status.num_indexed_rows) + deleted_rows);
-      ldpp_dout(this, 5) << "INFO: delete ratio for " << bucket_name << "." << index_name
-          << ": " << delete_ratio << " (threshold=" << delete_ratio_threshold
-          << ", deleted_rows=" << deleted_rows << ", " << when << ")" << dendl;
-      return delete_ratio >= delete_ratio_threshold;
-    };
-
-    // step 5b: delete ratio pre-check — ground-truth ghost count from LanceDB,
-    // no local counter needed (num_deleted_rows is authoritative across instances).
-    bool delete_rebuild = evaluate_delete_rebuild("pre-check");
-
-    if (!insert_rebuild && !delete_rebuild) {
-      ldpp_dout(this, 1) << "INFO: " << bucket_name << "." << index_name
-          << " below rebuild thresholds, skipping" << dendl;
-      return RESULT_SKIPPED;
     }
 
     // step 6: acquire distributed lock to serialize the rebuild (and its LanceDB
     // metadata commit) against other instances — concurrent commits cause
-    // CommitConflict. The rebuild decision itself is now lock-free (above).
+    // CommitConflict. The decision is made lock-free as a gate (step 4-5) and
+    // re-confirmed authoritatively under the lock on the latest version (step 6c).
     optional_yield y(yield);
     // The lock object lives in the bucket that backs this vector bucket's storage.
     // For the local backend there is no such bucket; value_or keeps the previous
@@ -1144,30 +1783,218 @@ private:
       }
     } lock_guard{this, table_name, mode, bucket_name, index_name, lock_token, y};
 
-    // step 7: re-check the delete ratio under the lock. num_deleted_rows is
-    // ground truth, so if another instance compacted this index between our
-    // lock-free pre-check and acquiring the lock, the ghost count is now lower
-    // and we can skip a now-redundant delete-only rebuild. (An insert-triggered
-    // rebuild proceeds regardless — it re-indexes live rows and clears ghosts.)
-    if (delete_rebuild && !insert_rebuild && !evaluate_delete_rebuild("under-lock")) {
-      ldpp_dout(this, 1) << "INFO: " << bucket_name << "." << index_name
-          << " delete ratio dropped under lock (another instance compacted), "
-             "skipping" << dendl;
-      return RESULT_SKIPPED;
+    // step 6b: now that the distributed lock is held, refresh the table handle to
+    // the latest committed version. The handle opened at step 3 is a snapshot pinned
+    // to the version that was current BEFORE the lock; between that open and here,
+    // another instance (or the write path) may have committed new rows, run a COMPACT,
+    // or finished a prior rebuild. Dropping to the latest version makes the step-6c
+    // re-evaluation and the index build (step 10) operate on the freshest data under the
+    // lock, instead of re-deciding and rebuilding from a stale snapshot. Non-fatal: on
+    // failure we fall back to the pinned snapshot (previous behaviour) — correctness is
+    // still protected by the lock and LanceDB's commit-conflict detection.
+    {
+      char* checkout_error_message = nullptr;
+      if (const LanceDBError cerr = lancedb_table_checkout_latest(table, &checkout_error_message);
+          cerr != LANCEDB_SUCCESS) {
+        ldpp_dout(this, 1) << "WARNING: could not refresh table to latest version for "
+            << bucket_name << "." << index_name << " (error_code=" << cerr << "): "
+            << (checkout_error_message ? checkout_error_message : "unknown")
+            << "; proceeding on the pre-lock snapshot" << dendl;
+      }
+      if (checkout_error_message) {
+        lancedb_free_string(checkout_error_message);
+      }
     }
 
-    // step 9: get distance metric for index config
+    // step 6c: authoritative re-evaluation under the lock, on the version refreshed at
+    // step 6b. Re-running the FULL tier decision (not just the old delete/ghost check)
+    // means that if another instance already performed the equivalent maintenance between
+    // our lock-free pre-check and acquiring the lock - a full/insert rebuild, a RETRAIN, a
+    // segment merge, a fragment compact, a key refresh or a delete compaction - we see the
+    // fresh stats here and skip the now-redundant (and possibly O(N) expensive) work
+    // instead of acting on a stale decision. It also makes the tier choice, the
+    // memory-ceiling estimate and the logged counts consistent with the version the build
+    // actually operates on.
+    auto eval = evaluate_maintenance(table, table_name, cfg);
+    if (!eval) {
+      return eval.error();
+    }
+    if (!*eval) {
+      ldpp_dout(this, 1) << "INFO: " << bucket_name << "." << index_name
+          << " maintenance no longer due on the latest version under the lock "
+             "(another instance already handled it), skipping" << dendl;
+      return RESULT_SKIPPED;
+    }
+    const maintenance_plan_t& plan = **eval;
+    using tier::RebuildTier;
+    const RebuildTier tier           = plan.tier;
+    const uint64_t total_rows_int    = plan.total_rows;
+    const uint64_t unindexed_rows    = plan.unindexed_rows;
+    const uint64_t ghost_rows        = plan.ghost_rows;
+    const uint64_t num_segments      = plan.num_segments;
+    const bool fragment_trigger      = plan.fragment_trigger;
+    const double drift_rebuild_ratio = plan.drift_rebuild_ratio;
+    const double drift_retrain_ratio = plan.drift_retrain_ratio;
+    const int64_t small_fragments = plan.small_fragments;
+    const uint64_t effective_max_small_fragments = plan.effective_max_small_fragments;
+    const int64_t key_uncovered = plan.key_uncovered;
+    const uint64_t key_refresh_rows = cfg.key_refresh_rows;
+    const bool compact_before_rebuild = cfg.compact_before_rebuild;
+
+    // step 9: get distance metric for index config (needed for full rebuild tiers)
     DistanceMetric metric = s3vector::get_distance_metric(table, this);
     LanceDBDistanceType distance_type = to_lancedb_distance(metric);
 
-    // step 10: run the vector index build
-    ldpp_dout(this, 1) << "INFO: starting vector index build for "
-        << bucket_name << "." << index_name
-        << " (unindexed=" << vector_index_status.num_unindexed_rows
-        << ", insert_rebuild=" << insert_rebuild
-        << ", delete_rebuild=" << delete_rebuild << ")" << dendl;
+    // step 10: dispatch to the appropriate maintenance tier
+    if (tier_label) {
+      *tier_label = tier::tier_name(tier);
+    }
+    ldpp_dout(this, 1) << "INFO: starting tier="
+        << tier::tier_name(tier)
+        << " for " << bucket_name << "." << index_name
+        << " (unindexed=" << unindexed_rows
+        << " ghost=" << ghost_rows
+        << " segments=" << num_segments
+        << " drift_rebuild=" << drift_rebuild_ratio
+        << " drift_retrain=" << drift_retrain_ratio << ")" << dendl;
 
-    int build_ret = run_vector_index_build(table, distance_type);
+    int build_ret = 0;
+    bool did_full_rebuild = false;
+    bool compacted_first = false;
+
+    switch (tier) {
+      case RebuildTier::DELETE_MERGE_COMPACT:
+        // MERGE consolidates the delta segments, COMPACT materialises the tombstones.
+        // A MERGE failure must NOT block the COMPACT: the ghost rows are what triggered
+        // this tier and COMPACT alone clears them (it remaps the index). The segments
+        // are left for the SEGMENT tier to retry. num_indices_to_merge must be explicit
+        // (default 0 is a no-op). The result is COMPACT's; PRUNE is best-effort.
+        build_ret = tier::run_delete_merge_compact(
+            [&] { return run_optimize_indices(table, LANCEDB_REINDEX_MERGE,
+                                              static_cast<int>(num_segments)); },
+            [&] { return run_compact_table(table, &table_name,
+                                           tier::compact_materializes_deletions(tier)); },
+            [&] { return run_prune_table(table, &table_name); },
+            [&](int merge_ret) {
+              ldpp_dout(this, 1) << "WARNING: s3vectors MERGE failed (ret=" << merge_ret
+                  << ") in DELETE_MERGE_COMPACT for " << bucket_name << "." << index_name
+                  << "; continuing with COMPACT to clear ghost rows" << dendl;
+            });
+        break;
+      case RebuildTier::DELETE_COMPACT:
+        build_ret = run_compact_table(table, &table_name,
+                                      tier::compact_materializes_deletions(tier));
+        if (build_ret == 0)
+          run_prune_table(table, &table_name);  // best-effort: removes versions older than
+                                   // rgw_s3vector_index_prune_retention_seconds (see run_prune_table)
+        break;
+
+      case RebuildTier::DRIFT_REBUILD:
+        // The rebuild replaces the whole vector index, so compact first: the old index
+        // is then not remapped (cheaper than rebuild + compact, see tier.h).
+        if (tier::should_compact_before_rebuild(tier, fragment_trigger, compact_before_rebuild)) {
+          ldpp_dout(this, 1) << "INFO: COMPACT before DRIFT_REBUILD for " << bucket_name << "."
+              << index_name << " (small_fragments=" << small_fragments << " >= "
+              << effective_max_small_fragments << ")" << dendl;
+          if (run_compact_table(table, &table_name,
+                                tier::compact_materializes_deletions(tier)) == 0) {
+            compacted_first = true;
+            run_prune_table(table, &table_name);
+            if (tier_label) {
+              *tier_label = std::string("COMPACT+") + tier::tier_name(tier);
+            }
+          }
+        }
+        build_ret = run_vector_index_build(table, distance_type);
+        did_full_rebuild = (build_ret == 0);
+        break;
+
+      case RebuildTier::DRIFT_RETRAIN:
+        build_ret = run_optimize_indices(table, LANCEDB_REINDEX_RETRAIN);
+        if (build_ret == 0) {
+          // Treat RETRAIN as a new baseline: centroids were retrained on current data.
+          did_full_rebuild = true;
+        }
+        break;
+
+      case RebuildTier::SEGMENT_MERGE:
+        // num_indices_to_merge must be explicit — default 0 is a silent no-op.
+        build_ret = run_optimize_indices(table, LANCEDB_REINDEX_MERGE,
+                                         static_cast<int>(num_segments));
+        break;
+
+      case RebuildTier::INSERT_REBUILD:
+        // No index exists yet — first build.
+        build_ret = run_vector_index_build(table, distance_type);
+        did_full_rebuild = (build_ret == 0);
+        break;
+
+      case RebuildTier::INSERT_APPEND:
+        // COMPACT is NOT run here unconditionally: it rewrites the tail fragment every
+        // cycle (write amplification; old files are reclaimed by the PRUNE retention).
+        // The small-fragment trigger is honoured by the piggy-back step below.
+        build_ret = run_optimize_indices(table, LANCEDB_REINDEX_APPEND);
+        break;
+
+      case RebuildTier::FRAGMENT_COMPACT:
+        // I/O hygiene: merge many small fragment files into fewer large ones.
+        // No index change — only the data layer is reorganised.
+        build_ret = run_compact_table(table, &table_name,
+                                      tier::compact_materializes_deletions(tier));
+        if (build_ret == 0)
+          run_prune_table(table, &table_name);
+        break;
+
+      case RebuildTier::KEY_REFRESH:
+        // Only the scalar key index lags behind the data (see key_refresh_rows).
+        build_ret = run_key_refresh(table);
+        break;
+    }
+
+    // A full rebuild / RETRAIN leaves the key index as it was: refresh it now so the next
+    // PutVectors does not scan every fragment written since its last refresh.
+    if (build_ret == 0 && key_refresh_rows > 0 && tier::should_refresh_key_after(tier)) {
+      ldpp_dout(this, 1) << "INFO: refreshing key index after tier=" << tier::tier_name(tier)
+          << " for " << bucket_name << "." << index_name << " (key_uncovered=" << key_uncovered
+          << ")" << dendl;
+      run_key_refresh(table);  // best-effort
+    }
+
+    // Keep the small-fragment count bounded: under steady ingest FRAGMENT_COMPACT is
+    // never selected (insert_trigger always wins), so compact here once the trigger fires.
+    // Best-effort: a failure only leaves small files behind and does not fail the tier.
+    if (build_ret == 0 && !compacted_first && tier::should_piggyback_compact(tier, fragment_trigger)) {
+      ldpp_dout(this, 1) << "INFO: piggy-back COMPACT after tier=" << tier::tier_name(tier)
+          << " for " << bucket_name << "." << index_name
+          << " (small_fragments=" << small_fragments
+          << " >= " << effective_max_small_fragments << ")" << dendl;
+      if (run_compact_table(table, &table_name,
+                            tier::compact_materializes_deletions(tier)) == 0) {
+        run_prune_table(table, &table_name);  // best-effort (see run_prune_table)
+        if (tier_label) {
+          *tier_label += "+COMPACT";
+        }
+      }
+    }
+
+    // Record the new drift baseline(s). A RETRAIN refreshes centroids but keeps the same
+    // K and data layout, so it resets ONLY the RETRAIN baseline; the rebuild baseline
+    // keeps accumulating so a steadily-growing table eventually crosses drift_rebuild_ratio
+    // and gets a true rebuild with fresh K (Gap C). A true full rebuild resets BOTH.
+    // Persisted to table metadata (Gap A) so the baselines survive restart and are shared
+    // across instances; the in-memory maps are kept as a fast fallback. The set_metadata
+    // commit runs under the distributed lock still held here.
+    if (did_full_rebuild) {
+      const bool full_rebuild_tier = (tier != RebuildTier::DRIFT_RETRAIN);
+      {
+        std::lock_guard lg(pending_mutex);
+        rows_at_retrain_[table_name] = total_rows_int;
+        if (full_rebuild_tier) {
+          rows_at_rebuild_[table_name] = total_rows_int;
+        }
+      }
+      write_persisted_baselines(table, total_rows_int, full_rebuild_tier);
+    }
 
     // step 11: check if the lock was lost during the build (detected by main-loop refresh)
     bool lock_lost = false;
@@ -1358,6 +2185,16 @@ private:
               std::lock_guard lg(pending_mutex);
               pending_mutations.erase(table_name);
               last_rebuild_epoch.erase(table_name);
+              // Drop ALL per-table in-memory state keyed by this index (follow-ups §5b).
+              // Without this, create/delete churn leaks one map entry per ever-deleted index,
+              // and an index recreated with the same (bucket, index) name would inherit stale
+              // drift baselines / cooldowns from the dropped one. All of these maps are
+              // guarded by pending_mutex, already held here.
+              rows_at_rebuild_.erase(table_name);
+              rows_at_retrain_.erase(table_name);
+              compact_cooldown_until_.erase(table_name);
+              last_memory_alert_epoch_.erase(table_name);
+              last_prune_epoch_.erase(table_name);
               return;
             }
           case message_t::Op::SESSION_CREATE:
@@ -1537,7 +2374,8 @@ private:
           boost::asio::spawn(make_strand(io_context), std::allocator_arg, make_stack_allocator(),
               [this, table_name = name, max_concurrent](boost::asio::yield_context yield) {
             const auto build_start = ceph::coarse_real_clock::now();
-            const int rc = process_table(table_name, yield);
+            std::string finished_tier;
+            const int rc = process_table(table_name, yield, &finished_tier);
             // Update the last-evaluation epoch for every outcome that does NOT
             // put the table back into pending_mutations:
             //   rc == 0  (RESULT_SUCCESS):         successful rebuild
@@ -1576,7 +2414,7 @@ private:
             record_event(rebuild_event_t::Type::FINISH, table_name.ns.name(),
                          table_name.bucket, table_name.index,
                          active_rebuild_count.load(std::memory_order_relaxed),
-                         max_concurrent, duration_ms, result);
+                         max_concurrent, duration_ms, result, finished_tier);
           }, [this, table_name = name] (std::exception_ptr eptr) {
             if (eptr) {
               try {
@@ -1853,6 +2691,7 @@ public:
         info.max_concurrent = e.max_concurrent;
         info.duration_ms = e.duration_ms;
         info.result = event_result_to_str(e.result);
+        info.tier = e.tier;
         info.repeat_count = e.repeat_count;
         result.events.push_back(std::move(info));
       }
@@ -1889,6 +2728,21 @@ public:
                         "Distributed lock refresh failures (transient)");
     pcb.add_u64_counter(l_rgw_s3v_bg_lock_bucket_load_fail, "lock_bucket_load_fail",
                         "Lock-storage bucket load failures that blocked a rebuild (major)");
+    // Per-tier operation durations (avg = sum/count; both are scraped).
+    pcb.add_time_avg(l_rgw_s3v_bg_t_rebuild, "tier_rebuild_time",
+                     "Wall time of a full vector-index build (INSERT_REBUILD / DRIFT_REBUILD)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_retrain, "tier_retrain_time",
+                     "Wall time of a DRIFT_RETRAIN (k-means re-run)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_compact, "tier_compact_time",
+                     "Wall time of a COMPACT (fragment merge + O(rows) index remap)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_prune, "tier_prune_time",
+                     "Wall time of a PRUNE (old-version removal)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_append, "tier_append_time",
+                     "Wall time of an INSERT_APPEND (index delta segment)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_merge, "tier_merge_time",
+                     "Wall time of a SEGMENT_MERGE / delete MERGE");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_key_refresh, "tier_key_refresh_time",
+                     "Wall time of a key (BTREE) index refresh");
     perf_counters_ = pcb.create_perf_counters();
     cct->get_perfcounters_collection()->add(perf_counters_);
   }
