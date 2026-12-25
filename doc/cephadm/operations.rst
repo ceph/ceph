@@ -65,6 +65,10 @@ You can see recent events by running the following command:
 
   ceph log last cephadm
 
+To limit the number of lines, put the count before the channel (for
+example ``ceph log last 100 cephadm``). Do not place the count before
+``last``.
+
 Monitors that cephadm deploys with Podman 2.1.0 or later send these events to
 journald by default. With Docker, or with an older Podman, the events go to
 the Monitor container's stderr. If you enable logging to files (see

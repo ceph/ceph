@@ -563,11 +563,31 @@ Usage::
 log
 ---
 
-Log supplied text to the Monitor log.
+Write a message into the cluster log, or print recent cluster log lines.
+
+Subcommand without ``last`` injects text into the Monitor log.
 
 Usage::
 
     ceph log <logtext> [<logtext>...]
+
+Subcommand ``last`` prints recent lines. Optional arguments are positional
+in this order: ``num``, ``level``, then ``channel``.
+
+Usage::
+
+    ceph log last [num] [level] [channel]
+
+Examples::
+
+    ceph log last
+    ceph log last 100
+    ceph log last warn
+    ceph log last 100 warn cephadm
+
+Do not put ``num`` before ``last`` (for example ``ceph log 100 last``).
+That form is rejected because it would otherwise match the inject-text
+command.
 
 
 mds
