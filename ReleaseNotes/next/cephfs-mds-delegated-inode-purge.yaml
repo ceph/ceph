@@ -1,0 +1,18 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          When a client closes its session with no request in
+          flight, the MDS now returns the delegated inode numbers
+          that the client never used to the inode table. Before, it
+          deleted one object for each of them, and a burst of
+          disconnects could delay the journal writes for up to 30
+          seconds. Set the new option
+          `mds_session_close_free_unused_delegated_inos` to `false`
+          to restore the earlier behavior.
+        - |
+          The MDS now has at most `mds_purge_inodes_max_ops`
+          (default: `512`) deletes in flight for the delegated inode
+          numbers of sessions that are evicted, time out or are
+          killed. Set the new option to `0` to remove the limit.
