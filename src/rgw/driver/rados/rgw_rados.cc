@@ -6427,6 +6427,15 @@ int RGWRados::check_bucket_empty(const DoutPrefixProvider *dpp, RGWBucketInfo& b
     return 0;
   }
 
+  // init_index() creates no index objects for an indexless bucket, so a
+  // listing of those objects fails with ENOENT. DeleteBucket reports that
+  // as NoSuchKey and keeps the bucket. An empty index used to list as
+  // empty, which is what an indexless bucket still means: objects, if any,
+  // are not recorded where this check could see them.
+  if (bucket_info.is_indexless()) {
+    return 0;
+  }
+
   constexpr uint NUM_ENTRIES = 1000u;
 
   rgw_obj_index_key marker;
