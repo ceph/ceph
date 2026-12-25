@@ -40,6 +40,7 @@ To optimize the performance of your cluster, refer to the following:
    Network Settings <network-config-ref>
    Messenger v2 protocol <msgr2>
    Auth Settings <auth-config-ref>
+   TLS Security Profiles <tls-policy>
    Monitor Settings <mon-config-ref>
    mon-lookup-dns
    Heartbeat Settings <mon-osd-interaction>
