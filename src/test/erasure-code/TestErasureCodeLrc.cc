@@ -743,6 +743,57 @@ TEST(ErasureCodeLrc, encode_decode)
   }
 }
 
+TEST(ErasureCodeLrc, encode_decode_single_local_group)
+{
+  // l = k + m: the only local layer spans every chunk, including the
+  // global coding chunk it reads
+  ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
+  ErasureCodeProfile profile;
+  profile["k"] = "2";
+  profile["m"] = "1";
+  profile["l"] = "3";
+  ASSERT_EQ(0, lrc.init(profile, &cerr));
+  ASSERT_EQ(4U, lrc.get_chunk_count());
+  const unsigned chunk_size = 4096;
+  const vector<shard_id_t> &mapping = lrc.get_chunk_mapping();
+  shard_id_map<bufferlist> encoded(lrc.get_chunk_count());
+  shard_id_map<bufferptr> in(lrc.get_chunk_count());
+  shard_id_map<bufferptr> out(lrc.get_chunk_count());
+  for (unsigned i = 0; i < lrc.get_chunk_count(); ++i) {
+    shard_id_t shard = mapping[i];
+    bufferptr ptr(buffer::create_page_aligned(chunk_size));
+    if (i < lrc.get_data_chunk_count()) {
+      memset(ptr.c_str(), 'A' + i, chunk_size);
+      in[shard] = ptr;
+    } else {
+      memset(ptr.c_str(), 0x5a, chunk_size);  // stale content
+      out[shard] = ptr;
+    }
+    encoded[shard].push_back(ptr);
+  }
+  ASSERT_EQ(0, lrc.encode_chunks(in, out));
+
+  // lose a data chunk and the local parity: only the global layer can
+  // rebuild it
+  shard_id_t lost = mapping[0];
+  shard_id_map<bufferlist> chunks(lrc.get_chunk_count());
+  shard_id_set available;
+  for (auto& [shard, bl] : encoded) {
+    if (shard != lost && shard != shard_id_t(3)) {
+      chunks[shard] = bl;
+      available.insert(shard);
+    }
+  }
+  shard_id_set want_to_read;
+  want_to_read.insert(lost);
+  shard_id_set minimum;
+  ASSERT_EQ(0, lrc._minimum_to_decode(want_to_read, available, &minimum));
+  shard_id_map<bufferlist> decoded(lrc.get_chunk_count());
+  ASSERT_EQ(0, lrc._decode(want_to_read, chunks, &decoded));
+  EXPECT_EQ(string(chunk_size, 'A'),
+            string(decoded[lost].c_str(), chunk_size));
+}
+
 TEST(ErasureCodeLrc, encode_decode_2)
 {
   ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
