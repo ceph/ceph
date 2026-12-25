@@ -4654,8 +4654,10 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
     ceph_tid_t flush_tid;
     if (in->auth_cap == &cap && in->dirty_caps) {
       flushing = mark_caps_flushing(in.get(), &flush_tid);
-      if (flags & CHECK_CAPS_SYNCHRONOUS)
+      if (flags & CHECK_CAPS_SYNCHRONOUS) {
 	msg_flags |= MClientCaps::FLAG_SYNC;
+	last_sync_flush_tid = flush_tid;
+      }
     } else {
       flushing = 0;
       flush_tid = 0;
@@ -5594,6 +5596,9 @@ void Client::kick_flushing_caps(Inode *in, MetaSession *session)
   for (auto& p : in->flushing_cap_tids) {
     if (p.second) {
       int msg_flags = p.first < last_snap_flush ? MClientCaps::FLAG_PENDING_CAPSNAP : 0;
+      // a resent flush that a sync waits for must not wait for the MDS tick
+      if (p.first <= last_sync_flush_tid)
+	msg_flags |= MClientCaps::FLAG_SYNC;
       send_cap(in, session, cap, msg_flags, used, wanted, (cap->issued | cap->implemented),
 	       p.second, p.first);
       inc_caps_release();
