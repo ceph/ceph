@@ -1,5 +1,6 @@
 import os
 import json
+import base64
 import time
 import errno
 import random
@@ -4036,6 +4037,67 @@ class TestSubvolumes(TestVolumesHelper):
 
         # clean up
         self.run_ceph_cmd("auth", "rm", "client.guest1")
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--group_name", group)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+    def test_authorize_with_key_type(self):
+        """
+        That the auth ID created by 'fs subvolume authorize' gets a key of the
+        type requested with --key-type.
+        """
+        subvolume = self._gen_subvol_name()
+        group = self._gen_subvol_grp_name()
+        auth_id = "guest1"
+
+        self._fs_cmd("subvolumegroup", "create", self.volname, group)
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--group_name", group)
+
+        self._fs_cmd("subvolume", "authorize", self.volname, subvolume, auth_id,
+                     "--group_name", group, "--tenant_id", "tenant1",
+                     "--key-type", "aes256k")
+
+        out = json.loads(self.get_ceph_cmd_stdout(
+            "auth", "get", f"client.{auth_id}", "--format=json"))
+        # the encoded key starts with the little-endian 16-bit key type
+        # (CEPH_CRYPTO_AES256KRB5 == 0x2)
+        key_type = int.from_bytes(base64.b64decode(out[0]['key'])[:2], 'little')
+        self.assertEqual(key_type, 0x2)
+
+        # clean up
+        self._fs_cmd("subvolume", "deauthorize", self.volname, subvolume, auth_id,
+                     "--group_name", group)
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--group_name", group)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+    def test_authorize_with_invalid_key_type(self):
+        """
+        That 'fs subvolume authorize' with an invalid --key-type fails with
+        EINVAL and does not create the auth ID.
+        """
+        subvolume = self._gen_subvol_name()
+        group = self._gen_subvol_grp_name()
+        auth_id = "guest_bad_key_type"
+
+        self._fs_cmd("subvolumegroup", "create", self.volname, group)
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--group_name", group)
+
+        try:
+            self._fs_cmd("subvolume", "authorize", self.volname, subvolume, auth_id,
+                         "--group_name", group, "--tenant_id", "tenant1",
+                         "--key-type", "bogus")
+        except CommandFailedError as ce:
+            self.assertEqual(ce.exitstatus, errno.EINVAL,
+                             "Invalid error code returned on authorize with invalid key type")
+        else:
+            self.fail("expected the 'fs subvolume authorize' command to fail")
+
+        existing_ids = [a['entity'] for a in self.auth_list()]
+        self.assertNotIn(f"client.{auth_id}", existing_ids)
+
+        # clean up; the failed authorize leaves dirty auth metadata behind,
+        # remove it so it does not interfere with tests reusing the volume
+        self.mount_a.run_shell(['sudo', 'rm', '-f', f'volumes/${auth_id}.meta'],
+                               omit_sudo=False)
         self._fs_cmd("subvolume", "rm", self.volname, subvolume, "--group_name", group)
         self._fs_cmd("subvolumegroup", "rm", self.volname, group)
 

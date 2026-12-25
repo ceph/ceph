@@ -367,12 +367,13 @@ class VolumeClient(CephfsClient["Module"]):
         accesslevel = kwargs['access_level']
         tenant_id   = kwargs['tenant_id']
         allow_existing_id = kwargs['allow_existing_id']
+        key_type = kwargs['key_type']
 
         try:
             with open_volume(self, volname) as fs_handle:
                 with open_group(fs_handle, self.volspec, groupname) as group:
                     with open_subvol(self.mgr, fs_handle, self.volspec, group, subvolname, SubvolumeOpType.ALLOW_ACCESS) as subvolume:
-                        key = subvolume.authorize(authid, accesslevel, tenant_id, allow_existing_id)
+                        key = subvolume.authorize(authid, accesslevel, tenant_id, allow_existing_id, key_type)
                         ret = 0, key, ""
         except VolumeException as ve:
             ret = self.volume_exception_to_retval(ve)
@@ -613,7 +614,7 @@ class VolumeClient(CephfsClient["Module"]):
                     with open_subvol(self.mgr, fs_handle, self.volspec, group, subvol_name, SubvolumeOpType.GETPATH) as subvol:
                         member_parts = member_parts._replace(path=subvol.path.decode('utf-8'))
                         roots.append(urlunsplit(member_parts))
-        
+
         cmd['roots'] = roots
         cmd['prefix'] = 'quiesce db'
 
@@ -1168,7 +1169,7 @@ class VolumeClient(CephfsClient["Module"]):
             if self.mgr.snapshot_clone_no_wait and \
                get_all_pending_clones_count(self, self.mgr, self.volspec) >= self.mgr.max_concurrent_clones:
                 raise(VolumeException(-errno.EAGAIN, "all cloner threads are busy, please try again later"))
-            
+
             with open_volume(self, volname) as fs_handle:
                 with open_group(fs_handle, self.volspec, s_groupname) as s_group:
                     with open_subvol(self.mgr, fs_handle, self.volspec, s_group, s_subvolname, SubvolumeOpType.CLONE_SOURCE) as s_subvolume:
