@@ -118,6 +118,7 @@ using namespace std::literals::string_view_literals;
 
 #include "include/ceph_assert.h"
 #include "include/cephfs/keys_and_values.h"
+#include "include/scope_guard.h"
 #include "include/stat.h"
 
 #include "include/cephfs/ceph_ll_client.h"
@@ -708,6 +709,8 @@ void Client::_finish_init()
     plb.add_u64_avg(l_c_wr_sz_avg, "wr_sz_avg", "Average write size");
     plb.add_u64(l_c_wr_sz_sqsum, "wr_sz_sqsum", "Sum of squares for write size");
     plb.add_u64_counter(l_c_aio_ops, "aio_ops", "Total async IO operations");
+    plb.add_u64_counter(l_c_copy_from_bytes, "copy_from_bytes", "Bytes copied by the OSDs for copy_file_range",
+			NULL, 0, unit_t(UNIT_BYTES));
     plb.add_u64_counter(l_c_aio_completions, "aio_completions", "Total async IO completions");
     plb.add_u64(l_c_aio_in_flight, "aio_in_flight", "Async IO operations in flight");
     plb.add_u64_counter(l_c_aio_in_flight_peak, "aio_in_flight_peak", "Peak async IO operations in flight");
@@ -4981,28 +4984,30 @@ bool Client::_flush(Inode *in, Context *onfinish)
   return objectcacher->flush_set(&in->oset, onfinish);
 }
 
-void Client::_flush_range(Inode *in, int64_t offset, uint64_t size)
+int Client::_flush_range(Inode *in, int64_t offset, uint64_t size)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
   if (!in->oset.dirty_or_tx) {
     ldout(cct, 10) << " nothing to flush" << dendl;
-    return;
+    return 0;
   }
 
   if (size == 0) {
     ldout(cct, 10) << "zero size flush is not supported by OSD" << dendl;
-    return;
+    return 0;
   }
 
   C_SaferCond onflush("Client::_flush_range flock");
   bool ret = objectcacher->file_flush(&in->oset, &in->layout, in->snaprealm->get_snap_context(),
 				      offset, size, &onflush);
-  if (!ret) {
-    // wait for flush
-    client_lock.unlock();
-    onflush.wait();
-    client_lock.lock();
-  }
+  if (ret)
+    return 0;
+
+  // wait for flush
+  client_lock.unlock();
+  int r = onflush.wait();
+  client_lock.lock();
+  return r;
 }
 
 void Client::flush_set_callback(ObjectCacher::ObjectSet *oset)
@@ -19990,6 +19995,427 @@ int Client::fcopyfile(const char *spath, const char *dpath, UserPerm& perms, mod
       return r;
   }
   return 0;
+}
+
+int Client::ll_copy_file_range(Fh *src_fh, int64_t src_off,
+                               Fh *dst_fh, int64_t dst_off,
+                               size_t len, unsigned int flags)
+{
+  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
+  if (!mref_reader.is_state_satisfied())
+    return -ENOTCONN;
+
+  std::unique_lock lock(client_lock);
+  if (!src_fh || !_ll_fh_exists(src_fh) || !dst_fh || !_ll_fh_exists(dst_fh))
+    return -EBADF;
+  return _copy_file_range(src_fh, src_off, dst_fh, dst_off, len, flags);
+}
+
+int Client::copy_file_range(int src_fd, int64_t src_off,
+                            int dst_fd, int64_t dst_off,
+                            size_t len, unsigned int flags)
+{
+  RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
+  if (!mref_reader.is_state_satisfied())
+    return -ENOTCONN;
+
+  std::unique_lock lock(client_lock);
+  Fh *src_fh = get_filehandle(src_fd);
+  Fh *dst_fh = get_filehandle(dst_fd);
+  if (!src_fh || !dst_fh)
+    return -EBADF;
+#if defined(__linux__) && defined(O_PATH)
+  if ((src_fh->flags | dst_fh->flags) & O_PATH)
+    return -EBADF;
+#endif
+  return _copy_file_range(src_fh, src_off, dst_fh, dst_off, len, flags);
+}
+
+/*
+ * Copy up to len bytes, following copy_file_range(2): a copy never goes
+ * past the EOF of the source, and may be shorter than asked for.
+ *
+ * Whole objects are copied by the OSDs where that is possible, see
+ * _copy_objects().  Everything else goes through _read() and _write().
+ */
+int Client::_copy_file_range(Fh *src_fh, int64_t src_off,
+                             Fh *dst_fh, int64_t dst_off,
+                             size_t len, unsigned int flags)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  Inode *src_in = src_fh->inode.get();
+  Inode *dst_in = dst_fh->inode.get();
+
+  ldout(cct, 10) << __func__ << " " << *src_in << " " << src_off << " -> "
+		 << *dst_in << " " << dst_off << " len " << len << dendl;
+  tout(cct) << "copy_file_range" << std::endl;
+  tout(cct) << src_off << std::endl;
+  tout(cct) << dst_off << std::endl;
+  tout(cct) << len << std::endl;
+
+  if (flags != 0 || src_off < 0 || dst_off < 0)
+    return -EINVAL;
+  if (src_in->is_dir() || dst_in->is_dir())
+    return -EISDIR;
+  if (!src_in->is_file() || !dst_in->is_file())
+    return -EINVAL;
+  if (!(src_fh->mode & CEPH_FILE_MODE_RD) ||
+      !(dst_fh->mode & CEPH_FILE_MODE_WR) ||
+      (dst_fh->flags & O_APPEND))
+    return -EBADF;
+  if (dst_in->snapid != CEPH_NOSNAP)
+    return -EROFS;
+
+  /*
+   * The return value is an int, so copy less than 2 GiB at a time.  Whole
+   * objects, for the next call to start as well aligned as this one.
+   */
+  constexpr uint64_t max_len = 1ULL << 30;
+  const uint64_t object_size = dst_in->layout.object_size;
+  len = std::min<uint64_t>(len, std::max(max_len, object_size));
+  len = std::min<uint64_t>(len, INT_MAX);
+  if (src_off > INT64_MAX - (int64_t)len || dst_off > INT64_MAX - (int64_t)len)
+    return -EOVERFLOW;
+  if (len == 0)
+    return 0;
+
+  // client_lock is dropped below, don't let a close() free these
+  src_fh->get();
+  dst_fh->get();
+  auto put_fhs = make_scope_guard([this, src_fh, dst_fh] {
+    _put_fh(src_fh);
+    _put_fh(dst_fh);
+  });
+
+  int r = 0;
+  for (Fh *fh : {src_fh, dst_fh}) {
+    Inode *in = fh->inode.get();
+    if (in->inline_version == 0) {
+      r = _getattr(in, CEPH_STAT_CAP_INLINE_DATA, fh->actor_perms, true);
+      if (r < 0)
+	return r;
+    }
+  }
+
+  if (src_in == dst_in) {
+    r = _getattr(src_in, CEPH_STAT_CAP_SIZE, src_fh->actor_perms);
+    if (r < 0)
+      return r;
+    // the ranges must not overlap, after len is cut to the EOF
+    int64_t left = std::max<int64_t>(src_in->effective_size() - src_off, 0);
+    int64_t count = std::min<int64_t>(len, left);
+    if (src_off < dst_off + count && dst_off < src_off + count)
+      return -EINVAL;
+    if (count == 0)
+      return 0;
+    len = count;
+  }
+
+  uint64_t copied = 0;
+  uint64_t rw_until = 0;  // read and write up to here, the OSDs can't copy it
+  while (copied < len) {
+    const int64_t s = src_off + copied;
+    const int64_t d = dst_off + copied;
+    uint64_t step = len - copied;
+
+    if (_can_copy_objects(src_in, dst_in) && s % object_size == d % object_size) {
+      const uint64_t objoff = d % object_size;
+      /*
+       * The first object of a file also holds its backtrace and layout
+       * xattrs, and a copy-from replaces the xattrs along with the data:
+       * never let the OSDs overwrite that one.
+       */
+      if (copied >= rw_until && objoff == 0 && d > 0 && step >= object_size) {
+	int64_t done = _copy_objects(src_fh, s, dst_fh, d, step / object_size);
+	if (done > 0) {
+	  copied += done;
+	  continue;
+	}
+	if (done != -EOPNOTSUPP && done != 0) {
+	  r = done;
+	  break;
+	}
+	// see what a read and a write of this object make of it
+	rw_until = copied + object_size;
+      }
+      step = std::min(step, object_size - objoff);
+    }
+
+    bufferlist bl;
+    step = std::min<uint64_t>(step, 4 << 20);
+    int64_t got = _read(src_fh, s, step, &bl);
+    if (got <= 0) {
+      r = got;
+      break;
+    }
+    got = bl.length();
+    int64_t wrote = _write(dst_fh, d, got, std::move(bl));
+    if (wrote <= 0) {
+      r = wrote;
+      break;
+    }
+    copied += wrote;
+  }
+
+  ldout(cct, 10) << __func__ << " copied " << copied << " r " << r << dendl;
+  return copied ? (int)copied : r;
+}
+
+/// can the OSDs copy whole objects of src_in to dst_in?
+bool Client::_can_copy_objects(Inode *src_in, Inode *dst_in)
+{
+  const auto& sl = src_in->layout;
+  const auto& dl = dst_in->layout;
+
+  return have_copy_from2 &&
+    src_in->snapid == CEPH_NOSNAP &&
+    // copy-from takes whole objects, which a striped file spreads its
+    // data over in another order
+    sl.stripe_count == 1 && dl.stripe_count == 1 &&
+    sl.stripe_unit == dl.stripe_unit &&
+    sl.object_size == dl.object_size &&
+    // every encrypted file has its own key
+    !src_in->is_fscrypt_enabled() && !dst_in->is_fscrypt_enabled() &&
+    // the data is in the inode, not in the objects
+    src_in->inline_version == CEPH_INLINE_NONE &&
+    dst_in->inline_version == CEPH_INLINE_NONE;
+}
+
+/*
+ * Get Fr on the source and Fw on the destination.
+ *
+ * Waiting for one of them with a reference on the other held can deadlock
+ * against a client that copies the other way round, so only ever wait
+ * without holding any.  Returns -EAGAIN if they can't be had together.
+ */
+int Client::_get_copy_caps(Fh *src_fh, Fh *dst_fh, int64_t dst_end)
+{
+  Inode *src_in = src_fh->inode.get();
+  Inode *dst_in = dst_fh->inode.get();
+
+  for (int i = 0; i < 3; i++) {
+    int have;
+    int r = get_caps(src_fh, CEPH_CAP_FILE_RD, 0, &have, -1);
+    if (r < 0)
+      return r;
+    put_cap_ref(src_in, CEPH_CAP_FILE_RD);
+
+    r = get_caps(dst_fh, CEPH_CAP_FILE_WR | CEPH_CAP_AUTH_SHARED, 0, &have,
+		 dst_end);
+    if (r < 0)
+      return r;
+    put_cap_ref(dst_in, CEPH_CAP_AUTH_SHARED);
+    r = clear_suid_sgid(dst_in, dst_fh->actor_perms);
+    if (r < 0) {
+      put_cap_ref(dst_in, CEPH_CAP_FILE_WR);
+      return r;
+    }
+
+    if (src_in->caps_issued() & CEPH_CAP_FILE_RD) {
+      src_in->get_cap_ref(CEPH_CAP_FILE_RD);
+      return 0;
+    }
+    ldout(cct, 10) << __func__ << " lost Fr on " << *src_in << dendl;
+    put_cap_ref(dst_in, CEPH_CAP_FILE_WR);
+  }
+  return -EAGAIN;
+}
+
+/*
+ * Have the OSDs copy up to num whole objects.  Both offsets are object
+ * aligned.  Returns the number of bytes copied, 0 or -EOPNOTSUPP if the
+ * caller has to read and write the first object itself, or another error.
+ */
+int64_t Client::_copy_objects(Fh *src_fh, int64_t src_off,
+			      Fh *dst_fh, int64_t dst_off, uint64_t num)
+{
+  // the data in flight in the OSDs, for a caller that copies a large file
+  constexpr uint64_t max_objects = 64;
+
+  Inode *src_in = src_fh->inode.get();
+  Inode *dst_in = dst_fh->inode.get();
+  const uint64_t object_size = dst_in->layout.object_size;
+  const utime_t start = mono_clock_now();
+
+  num = std::min(num, max_objects);
+  if (src_off + num * object_size > src_in->size) {
+    // our size may be older than what another client has written since
+    int r = _getattr(src_in, CEPH_STAT_CAP_SIZE, src_fh->actor_perms);
+    if (r < 0)
+      return r;
+  }
+  /*
+   * The MDS truncates the objects only after it has replied to a truncate.
+   * Reads pass the truncate_seq and truncate_size for the OSDs to hide the
+   * old data until then, but a copy-from can't do that for the source.  We
+   * don't know when the objects are truncated, so never let the OSDs copy
+   * what was once cut off.
+   */
+  auto cut_to_valid = [&] {
+    uint64_t end = src_in->size;
+    if (src_in->truncate_seq > 1)
+      end = std::min(end, src_in->truncate_size);
+    uint64_t left = end > (uint64_t)src_off ? end - src_off : 0;
+    num = std::min(num, left / object_size);
+    return num > 0;
+  };
+  if (!cut_to_valid())
+    return -EOPNOTSUPP;
+
+  // the checks of _write()
+  const uint64_t dst_end = dst_off + num * object_size;
+  if (dst_end > mdsmap->get_max_filesize() && dst_end > dst_in->size)
+    return -EOPNOTSUPP;
+  if (objecter->osdmap_pool_full(dst_in->layout.pool_id))
+    return -ENOSPC;
+  if (dst_end > dst_in->size &&
+      is_quota_bytes_exceeded(dst_in, dst_end - dst_in->size,
+			      dst_fh->actor_perms))
+    return -EOPNOTSUPP;  // _write() copies what still fits
+
+  int r = _get_copy_caps(src_fh, dst_fh, dst_end);
+  if (r < 0)
+    return r == -EAGAIN ? -EOPNOTSUPP : r;
+  auto put_caps = make_scope_guard([this, src_in, dst_in] {
+    put_cap_ref(src_in, CEPH_CAP_FILE_RD);
+    put_cap_ref(dst_in, CEPH_CAP_FILE_WR);
+  });
+
+  /*
+   * The OSDs know nothing of what we have cached.  Write back the source
+   * for them to copy it, and the destination for a failed copy to leave it
+   * as it was.
+   */
+  r = _flush_range(src_in, src_off, num * object_size);
+  if (r < 0)
+    return r;
+  r = _flush_range(dst_in, dst_off, num * object_size);
+  if (r < 0)
+    return r;
+
+  // with Fr held, no new truncate of the source can start
+  if (!_can_copy_objects(src_in, dst_in) || !cut_to_valid())
+    return -EOPNOTSUPP;
+
+  struct Batch {
+    ceph::mutex lock = ceph::make_mutex("Client::_copy_objects");
+    ceph::condition_variable cond;
+    uint64_t pending = 0;
+    std::vector<int> results;
+  } batch;
+  batch.results.assign(num, 0);
+
+  auto on_done = [&batch](uint64_t i) {
+    return [&batch, i](boost::system::error_code ec) {
+      std::lock_guard l{batch.lock};
+      batch.results[i] = ceph::from_error_code(ec);
+      if (--batch.pending == 0)
+	batch.cond.notify_all();
+    };
+  };
+  auto wait = [&batch] {
+    std::unique_lock l{batch.lock};
+    batch.cond.wait(l, [&batch] { return batch.pending == 0; });
+  };
+
+  const object_locator_t src_oloc =
+    OSDMap::file_to_object_locator(src_in->layout);
+  const object_locator_t dst_oloc =
+    OSDMap::file_to_object_locator(dst_in->layout);
+  const SnapContext snapc = dst_in->snaprealm->get_snap_context();
+  const auto truncate_seq = dst_in->truncate_seq;
+  const auto truncate_size = dst_in->truncate_size;
+  const auto mtime = ceph::real_clock::now();
+  const uint64_t src_bno = src_off / object_size;
+  const uint64_t dst_bno = dst_off / object_size;
+  const inodeno_t src_ino = src_in->ino;
+  const inodeno_t dst_ino = dst_in->ino;
+
+  client_lock.unlock();
+
+  batch.pending = num;
+  for (uint64_t i = 0; i < num; i++) {
+    ObjectOperation op;
+    op.copy_from2(file_object_t(src_ino, src_bno + i), CEPH_NOSNAP, src_oloc, 0,
+		  CEPH_OSD_COPY_FROM_FLAG_TRUNCATE_SEQ,
+		  truncate_seq, truncate_size,
+		  CEPH_OSD_OP_FLAG_FADVISE_SEQUENTIAL |
+		  CEPH_OSD_OP_FLAG_FADVISE_NOCACHE);
+    objecter->mutate(file_object_t(dst_ino, dst_bno + i), dst_oloc,
+		     std::move(op), snapc, mtime, 0, on_done(i));
+  }
+  wait();
+
+  /*
+   * A hole in the source has no object.  Make it a hole in the destination
+   * too.
+   */
+  std::vector<uint64_t> holes;
+  for (uint64_t i = 0; i < num; i++) {
+    if (batch.results[i] == -ENOENT)
+      holes.push_back(i);
+  }
+  if (!holes.empty()) {
+    batch.pending = holes.size();
+    for (auto i : holes) {
+      ObjectOperation op;
+      op.remove();
+      objecter->mutate(file_object_t(dst_ino, dst_bno + i), dst_oloc,
+		       std::move(op), snapc, mtime, 0, on_done(i));
+    }
+    wait();
+    // -ENOENT is also what we get when the pool is gone
+    const bool have_pool = objecter->with_osdmap(
+      [&](const OSDMap& o) { return o.have_pg_pool(dst_oloc.get_pool()); });
+    for (auto i : holes) {
+      if (batch.results[i] == -ENOENT && have_pool)
+	batch.results[i] = 0;
+    }
+  }
+
+  client_lock.lock();
+
+  /*
+   * The objects are written in parallel, so there may be copied ones after
+   * one that failed.  Only the ones before it are reported, but the size has
+   * to cover all of them: data past the EOF would show up when the file
+   * grows later on.
+   */
+  uint64_t good = num, end = 0;
+  for (uint64_t i = 0; i < num; i++) {
+    r = batch.results[i];
+    if (r == 0) {
+      end = i + 1;
+      // forget what was read into the cache in the meantime, or still is
+      if (cct->_conf->client_oc) {
+	vector<ObjectExtent> ls;
+	Striper::file_to_extents(cct, dst_in->ino, &dst_in->layout,
+				 dst_off + i * object_size, object_size,
+				 dst_in->truncate_size, ls);
+	objectcacher->invalidate_set(&dst_in->oset, ls);
+      }
+      _schedule_invalidate_callback(dst_in, dst_off + i * object_size,
+				    object_size);
+      continue;
+    }
+    ldout(cct, 5) << __func__ << " " << file_object_t(dst_ino, dst_bno + i)
+		  << " got " << cpp_strerror(r) << dendl;
+    if (r == -EOPNOTSUPP && have_copy_from2) {
+      ldout(cct, 1) << __func__ << " the OSDs don't support copy-from2, "
+		    << "disabling copy offload" << dendl;
+      have_copy_from2 = false;
+    }
+    good = std::min(good, i);
+  }
+
+  if (end > 0) {
+    logger->inc(l_c_copy_from_bytes, good * object_size);
+    // before the Fw reference goes, for a snapshot to get the right size
+    _write_success(dst_fh, start, 0, dst_off, end * object_size,
+		   dst_off, end * object_size, dst_in, false);
+  }
+  return good * object_size;
 }
 
 StandaloneClient::StandaloneClient(Messenger *m, MonClient *mc,

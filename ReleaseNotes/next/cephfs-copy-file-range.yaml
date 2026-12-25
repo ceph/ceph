@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          libcephfs has the new function `ceph_copy_file_range()`,
+          ceph-fuse supports the `copy_file_range` system call, and
+          cephfs-shell has the new command `copy_file_range`. For
+          ranges that are aligned to objects, the OSDs copy the data
+          and it does not pass through the client.
