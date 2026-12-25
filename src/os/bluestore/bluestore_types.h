@@ -1157,6 +1157,10 @@ public:
   int verify_csum(uint64_t b_off, const ceph::buffer::list& bl, int* b_bad_off,
 		  uint64_t *bad_csum) const;
 
+  /// crc32c(-1) of [b_off, b_off+len) from the stored crc32c checksums,
+  /// without reading the data; false unless they cover it exactly
+  bool get_crc32c(uint64_t b_off, uint64_t len, uint32_t* crc) const;
+
   bool can_prune_tail() const {
     return
       !is_shared() &&

@@ -621,6 +621,12 @@ static ceph::spinlock debug_lock;
     maybe_inline_memcpy(dest, src, l, 64);
   }
 
+  void buffer::ptr::set_crc32c(uint32_t init, uint32_t crc) const
+  {
+    ceph_assert(_raw);
+    _raw->set_crc({_off, _off + _len}, {init, crc});
+  }
+
   void buffer::ptr::zero(bool crc_reset)
   {
     if (crc_reset)
