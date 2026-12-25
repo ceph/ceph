@@ -6,6 +6,7 @@
 #include "include/ceph_assert.h"
 #include <concepts>
 #include <lua.hpp>
+#include <optional>
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -16,10 +17,39 @@ concept background_numeric_value =
   std::same_as<T, double> ||
   std::same_as<T, long long int>;
 
+int RGWTable::PairsClosure(lua_State *L) {
+  std::ignore = table_name_upvalue(L);
+  lua_pushlightuserdata(L, lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
+  lua_pushcclosure(L, iterator_next, ONE_UPVAL);
+  lua_pushnil(L);
+  lua_pushnil(L);
+  return THREE_RETURNVALS;
+}
+
+int RGWTable::iterator_next(lua_State* L) {
+  const auto map = reinterpret_cast<const BackgroundMap*>(lua_touserdata(L, lua_upvalueindex(FIRST_UPVAL)));
+
+  std::optional<std::string> previous;
+  if (!lua_isnoneornil(L, 2)) {
+    size_t len;
+    const char* prev = luaL_checklstring(L, 2, &len);
+    previous.emplace(prev, len);
+  }
+
+  std::string key;
+  BackgroundMapValue value;
+  if (!map->next(previous ? &*previous : nullptr, key, value)) {
+    lua_pushnil(L);
+    return ONE_RETURNVAL;
+  }
+  pushstring(L, key);
+  std::visit([L](auto&& v) { push_lua_value(L, v); }, value);
+  return TWO_RETURNVALS;
+}
+
 int RGWTable::increment_by(lua_State* L) {
   const auto map = reinterpret_cast<BackgroundMap*>(lua_touserdata(L, lua_upvalueindex(FIRST_UPVAL)));
-  auto& mtx = *reinterpret_cast<std::mutex*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
-  const auto decrement = lua_toboolean(L, lua_upvalueindex(THIRD_UPVAL));
+  const auto decrement = lua_toboolean(L, lua_upvalueindex(SECOND_UPVAL));
 
   const auto args = lua_gettop(L);
   const auto index = lua_checkstring_view(L, 1);
@@ -37,14 +67,12 @@ int RGWTable::increment_by(lua_State* L) {
     }
   }
 
-  std::unique_lock l(mtx);
-
-  const auto it = find_string_map_entry(*map, index);
-  if (it == map->end()) {
+  BackgroundMap::accessor accessor;
+  if (!map->find(accessor, index)) {
     return 0;
   }
 
-  auto& value = it->second;
+  auto& value = *accessor;
   const auto incremented = std::visit([&value]<typename ValueT, typename IncrementT>(
       const ValueT& current,
       const IncrementT& increment) {
@@ -61,7 +89,7 @@ int RGWTable::increment_by(lua_State* L) {
     return 0;
   }
 
-  l.unlock();
+  accessor.release();
   return luaL_error(L, "can increment only numeric values");
 }
 
@@ -154,13 +182,12 @@ std::unique_ptr<lua_state_guard> Background::initialize_lguard_state() {
 
 const BackgroundMapValue Background::empty_table_value;
 
-const BackgroundMapValue& Background::get_table_value(const std::string& key) const {
-  std::unique_lock cond_lock(table_mutex);
-  const auto it = rgw_map.find(key);
-  if (it == rgw_map.end()) {
+BackgroundMapValue Background::get_table_value(const std::string& key) const {
+  BackgroundMap::const_accessor accessor;
+  if (!rgw_map.find(accessor, key)) {
     return empty_table_value;
   }
-  return it->second;
+  return *accessor;
 }
 
 //(1) Loads the script from the object if not paused
@@ -222,7 +249,7 @@ void Background::run() {
 
 void Background::create_background_metatable(lua_State* L) {
   static const char* background_table_name = "RGW";
-  create_metatable<RGWTable>(L, "", background_table_name, true, &rgw_map, &table_mutex);
+  create_metatable<RGWTable>(L, "", background_table_name, true, &rgw_map);
   lua_getglobal(L, background_table_name);
   ceph_assert(lua_istable(L, -1));
 }
