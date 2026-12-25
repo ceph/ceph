@@ -698,6 +698,12 @@ class RGWHandler_REST_S3 : public RGWHandler_REST {
 protected:
   const rgw::auth::StrategyRegistry& auth_registry;
 public:
+  static bool is_common_query_param(std::string_view name);
+  static bool has_unknown_query_param(
+      const DoutPrefixProvider* dpp,
+      const RGWHTTPArgs& args,
+      std::initializer_list<std::string_view> allowed,
+      bool subresources_only = false);
   static int init_from_header(rgw::sal::Driver* driver, req_state *s, RGWFormat default_formatter,
 			      bool configurable_format);
 
