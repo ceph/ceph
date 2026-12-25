@@ -19,6 +19,7 @@ from subprocess import SubprocessError
 from urllib.parse import urlparse, urlunparse
 from xml.sax.saxutils import escape
 
+import rados
 import requests
 
 try:
@@ -2182,6 +2183,22 @@ class RgwMultisite:
                 raise DashboardException(error, http_status_code=500, component='rgw')
 
     def delete_realm(self, realm_name: str):
+        # Deleting a realm only removes the realm itself: its zonegroups and zones would
+        # stay behind without a realm.
+        realm_id = (self.get_realm(realm_name) or {}).get('id')
+        realm_zonegroups = []
+        for zonegroup_name in self.list_zonegroups(realm_name=realm_name).get('zonegroups', []):
+            try:
+                zonegroup = self.get_zonegroup(zonegroup_name, realm_name) or {}
+            except (DashboardException, SubprocessError):
+                continue
+            if zonegroup.get('realm_id') == realm_id:
+                realm_zonegroups.append(zonegroup_name)
+        if realm_zonegroups:
+            raise DashboardException(
+                msg='The realm {} cannot be deleted because it still contains the '
+                    'zonegroups: {}'.format(realm_name, ', '.join(realm_zonegroups)),
+                http_status_code=400, component='rgw')
         rgw_delete_realm_cmd = ['realm', 'rm', '--rgw-realm', realm_name]
         try:
             exit_code, _, _ = mgr.send_rgwadmin_command(rgw_delete_realm_cmd)
@@ -2268,8 +2285,13 @@ class RgwMultisite:
                          realm_name: Optional[str] = None):
         if not realm_name:
             realm_name = self.get_realm_from_zonegroup(zonegroup_name)
-        if delete_pools == 'true':
-            zonegroup_info = self.get_zonegroup(zonegroup_name, realm_name)
+        zonegroup_info = self.get_zonegroup(zonegroup_name, realm_name)
+        # The period of a realm needs a master zonegroup: deleting it leaves the realm
+        # without one, so no further period can be committed and its zones stay orphaned.
+        if str_to_bool((zonegroup_info or {}).get('is_master', False)):
+            raise DashboardException(
+                msg='The master zonegroup {} cannot be deleted'.format(zonegroup_name),
+                http_status_code=400, component='rgw')
         rgw_delete_zonegroup_cmd = ['zonegroup', 'delete', '--rgw-zonegroup', zonegroup_name]
         if realm_name:
             rgw_delete_zonegroup_cmd += ['--rgw-realm', realm_name]
@@ -2282,8 +2304,11 @@ class RgwMultisite:
             raise DashboardException(error, http_status_code=500, component='rgw')
         self.update_period(realm_name=realm_name)
         if delete_pools == 'true':
+            # The zonegroup is gone, so its zones are deleted on their own. The pools are
+            # deleted once at the end, so that a failing pool does not stop the zones.
             for zone in zonegroup_info['zones']:
-                self.delete_zone(zone['name'], 'true', pools, realm_name=realm_name)
+                self.delete_zone(zone['name'], 'false', [], realm_name=realm_name)
+            self.delete_pools(pools)
 
     def modify_zonegroup(self, realm_name: Optional[str], zonegroup_name: str, default: str,
                          master: str,
@@ -3109,6 +3134,15 @@ class RgwMultisite:
 
     def delete_zone(self, zone_name: str, delete_pools: str, pools: List[str],
                     zonegroup_name: str = '', realm_name: Optional[str] = None):
+        if zonegroup_name:
+            zonegroup_info = self.get_zonegroup(zonegroup_name, realm_name) or {}
+            master_zone_id = zonegroup_info.get('master_zone')
+            if master_zone_id and any(
+                    zone.get('id') == master_zone_id and zone.get('name') == zone_name
+                    for zone in zonegroup_info.get('zones', [])):
+                raise DashboardException(
+                    msg='The master zone {} cannot be deleted'.format(zone_name),
+                    http_status_code=400, component='rgw')
         rgw_remove_zone_from_zonegroup_cmd = ['zonegroup', 'remove', '--rgw-zonegroup',
                                               zonegroup_name, '--rgw-zone', zone_name]
         rgw_delete_zone_cmd = ['zone', 'delete', '--rgw-zone', zone_name]
@@ -3136,9 +3170,27 @@ class RgwMultisite:
             self.delete_pools(pools)
 
     def delete_pools(self, pools):
+        """
+        Delete all given pools. A pool that cannot be deleted (e.g. because
+        mon_allow_pool_delete is false or the pool has the nodelete flag) does not
+        stop the deletion of the others; all failures are reported at once.
+        """
+        failed_pools = []
         for pool in pools:
-            if mgr.rados.pool_exists(pool):
-                mgr.rados.delete_pool(pool)
+            try:
+                if mgr.rados.pool_exists(pool):
+                    mgr.rados.delete_pool(pool)
+            except rados.Error as error:
+                logger.error('Unable to delete pool %s: %s', pool, error)
+                failed_pools.append(pool)
+        if failed_pools:
+            raise DashboardException(
+                msg='The multisite entities were deleted, but the following pools could '
+                    'not be deleted: {}. Make sure that the mon_allow_pool_delete '
+                    'configuration option is enabled and that the pools do not have the '
+                    'nodelete flag set, then delete them from the Pools page.'.format(
+                        ', '.join(failed_pools)),
+                http_status_code=400, component='rgw')
 
     def create_system_user(self, userName: str, zoneName: str):
         rgw_user_create_cmd = ['user', 'create', '--uid', userName,

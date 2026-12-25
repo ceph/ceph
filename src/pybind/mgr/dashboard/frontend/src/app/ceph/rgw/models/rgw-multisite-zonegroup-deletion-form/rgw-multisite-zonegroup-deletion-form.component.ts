@@ -1,5 +1,7 @@
 import { AfterViewInit, Component, Inject, OnInit, Optional } from '@angular/core';
 import { UntypedFormControl } from '@angular/forms';
+import _ from 'lodash';
+import { ConfigurationService } from '~/app/shared/api/configuration.service';
 import { PoolService } from '~/app/shared/api/pool.service';
 
 import { RgwZonegroupMeta } from '~/app/ceph/rgw/models/rgw-multisite';
@@ -9,6 +11,7 @@ import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
 import { NotificationType } from '~/app/shared/enum/notification-type.enum';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
 import { CdForm } from '~/app/shared/forms/cd-form';
+import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { NotificationService } from '~/app/shared/services/notification.service';
 
 @Component({
@@ -29,6 +32,10 @@ export class RgwMultisiteZonegroupDeletionFormComponent
   zonegroupForm: CdFormGroup;
   displayText: boolean = false;
   includedPools: Set<string> = new Set<string>();
+  pools: Array<{ pool_name: string; flags_names?: string }> = [];
+  // Pools can only be deleted if mon_allow_pool_delete is enabled. It can only be
+  // checked with config-opt read permission, otherwise the mon decides.
+  monAllowPoolDelete = true;
 
   constructor(
     @Optional() @Inject('zonegroup') public zonegroupInput: RgwZonegroupMeta,
@@ -36,7 +43,9 @@ export class RgwMultisiteZonegroupDeletionFormComponent
     public notificationService: NotificationService,
     private rgwZonegroupService: RgwZonegroupService,
     private poolService: PoolService,
-    private rgwZoneService: RgwZoneService
+    private rgwZoneService: RgwZoneService,
+    private configurationService: ConfigurationService,
+    private authStorageService: AuthStorageService
   ) {
     super();
     this.zonegroup = zonegroupInput;
@@ -46,6 +55,36 @@ export class RgwMultisiteZonegroupDeletionFormComponent
   ngOnInit(): void {
     this.zonegroupData$ = this.rgwZonegroupService.get(this.zonegroup);
     this.poolList$ = this.poolService.getList();
+    if (this.authStorageService.getPermissions()?.configOpt?.read) {
+      this.configurationService.get('mon_allow_pool_delete').subscribe((data: any) => {
+        const monSection = _.find(data?.value, (v) => v.section === 'mon') || { value: false };
+        this.monAllowPoolDelete = monSection.value === 'true';
+      });
+    }
+  }
+
+  get noDeletePools(): string[] {
+    return this.pools
+      .filter(
+        (pool) =>
+          this.includedPools.has(pool.pool_name) &&
+          (pool.flags_names || '').split(',').includes('nodelete')
+      )
+      .map((pool) => pool.pool_name);
+  }
+
+  get poolDeletePrerequisitesMet(): boolean {
+    return this.monAllowPoolDelete && this.noDeletePools.length === 0;
+  }
+
+  // Deleting the zonegroup and its zones is always possible, only deleting
+  // their pools has prerequisites
+  get disableSubmit(): boolean {
+    return (
+      !!this.zonegroupForm.value.deletePools &&
+      this.includedPools.size > 0 &&
+      !this.poolDeletePrerequisitesMet
+    );
   }
 
   ngAfterViewInit(): void {
@@ -91,6 +130,7 @@ export class RgwMultisiteZonegroupDeletionFormComponent
         this.zonesList.push(zone.name);
         this.rgwZoneService.get(zone).subscribe((zonesPools: any) => {
           this.poolList$.subscribe((poolList: any) => {
+            this.pools = poolList;
             for (const zonePool of Object.values(zonesPools)) {
               for (const pool of poolList) {
                 if (typeof zonePool === 'string' && zonePool.includes(pool.pool_name)) {

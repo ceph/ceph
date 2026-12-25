@@ -239,6 +239,101 @@ describe('RgwMultisiteDetailsComponent', () => {
     });
   });
 
+  describe('getDisable scoped to the realm of the node', () => {
+    beforeEach(() => {
+      component.defaultRealmId = 'realm-default';
+      component.realms = [
+        { id: 'realm-default', name: 'default-realm' },
+        { id: 'realm-new', name: 'qa-test' }
+      ] as any;
+      component.zonegroups = [
+        { id: 'zg-1', name: 'zg1', realm_id: 'realm-default', master_zone: 'zone-1' },
+        { id: 'zg-2', name: 'zg2', realm_id: 'realm-new', master_zone: '' }
+      ] as any;
+    });
+
+    it('should not be blocked by a zonegroup without a master zone in another realm', () => {
+      const realmNode = { data: { type: 'realm', name: 'default-realm' } };
+      const zonegroupNode = { data: { type: 'zonegroup', name: 'zg1', parent: 'default-realm' } };
+      expect(component.getDisable('realm', realmNode)).toBe(false);
+      expect(component.getDisable('zonegroup', zonegroupNode)).toBe(false);
+    });
+
+    it('should be blocked by a zonegroup without a master zone in the same realm', () => {
+      const zonegroupNode = { data: { type: 'zonegroup', name: 'zg2', parent: 'qa-test' } };
+      const zoneNode = { data: { type: 'zone', name: 'z', second_parent: 'qa-test' } };
+      expect(component.getDisable('zonegroup', zonegroupNode)).toBe(
+        component.messages.noMasterZone
+      );
+      expect(component.getDisable('zone', zoneNode)).toBe(component.messages.noMasterZone);
+    });
+  });
+  describe('isDeleteDisabled', () => {
+    const node = (data: object) => ({ data }) as any;
+
+    beforeEach(() => {
+      component.realms = [
+        { id: 'realm-a', name: 'a' },
+        { id: 'realm-b', name: 'b' },
+        { id: 'realm-empty', name: 'empty' }
+      ] as any;
+      component.zonegroups = [
+        { id: 'zg-1', realm_id: 'realm-a', is_master: true },
+        { id: 'zg-2', realm_id: 'realm-a', is_master: false },
+        { id: 'zg-3', realm_id: 'realm-b', is_master: true }
+      ] as any;
+      component.zones = [{ id: 'z-1' }, { id: 'z-2' }, { id: 'z-3' }] as any;
+    });
+
+    it('should not allow deleting a realm that still contains zonegroups', () => {
+      const result = component.isDeleteDisabled(node({ type: 'realm', id: 'realm-a' }));
+      expect(result.isDisabled).toBe(true);
+      expect(result.deleteTitle).toContain('still contains zonegroups');
+    });
+
+    it('should allow deleting a realm without zonegroups', () => {
+      const result = component.isDeleteDisabled(node({ type: 'realm', id: 'realm-empty' }));
+      expect(result.isDisabled).toBe(false);
+    });
+
+    it('should not allow deleting a master zonegroup, even if other realms have one', () => {
+      const result = component.isDeleteDisabled(
+        node({ type: 'zonegroup', id: 'zg-1', is_master: true })
+      );
+      expect(result.isDisabled).toBe(true);
+      expect(result.deleteTitle).toBe('You can not delete the master zonegroup');
+    });
+
+    it('should allow deleting a non-master zonegroup', () => {
+      const result = component.isDeleteDisabled(
+        node({ type: 'zonegroup', id: 'zg-2', is_master: false })
+      );
+      expect(result.isDisabled).toBe(false);
+    });
+
+    it('should not allow deleting the default zonegroup', () => {
+      const result = component.isDeleteDisabled(
+        node({ type: 'zonegroup', id: 'zg-2', is_default: true })
+      );
+      expect(result.isDisabled).toBe(true);
+    });
+
+    it('should not allow deleting a master zone, even if its zonegroup has other zones', () => {
+      const result = component.isDeleteDisabled(
+        node({ type: 'zone', id: 'z-1', is_master: true, zone_zonegroup: { zones: [1, 2, 3] } })
+      );
+      expect(result.isDisabled).toBe(true);
+      expect(result.deleteTitle).toBe('You can not delete the master zone');
+    });
+
+    it('should allow deleting a non-master zone', () => {
+      const result = component.isDeleteDisabled(
+        node({ type: 'zone', id: 'z-2', is_master: false })
+      );
+      expect(result.isDisabled).toBe(false);
+    });
+  });
+
   describe('multisite create table actions', () => {
     const createFixture = (rgwPermissions: string[]) => {
       spyOn(TestBed.inject(AuthStorageService), 'getPermissions').and.returnValue(

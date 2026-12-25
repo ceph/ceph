@@ -579,9 +579,17 @@ export class RgwMultisiteDetailsComponent extends CdForm implements OnDestroy, O
   isDeleteDisabled(node: Node): { isDisabled: boolean; deleteTitle: string } {
     let isDisabled: boolean = false;
     let deleteTitle: string = this.deleteTitle;
-    let masterZonegroupCount: number = 0;
-    if (node?.data?.type === 'realm' && node?.data?.is_default && this.realms.length < 2) {
-      isDisabled = true;
+    if (node?.data?.type === 'realm') {
+      // Deleting a realm only removes the realm itself, its zonegroups would be left behind
+      const hasZonegroups = this.zonegroups.some(
+        (zonegroup: RgwZonegroup) => zonegroup.realm_id === node.data.id
+      );
+      if (hasZonegroups) {
+        deleteTitle = 'You can not delete a realm that still contains zonegroups';
+        isDisabled = true;
+      } else if (node?.data?.is_default && this.realms.length < 2) {
+        isDisabled = true;
+      }
     }
 
     if (node?.data?.type === 'zonegroup') {
@@ -592,16 +600,8 @@ export class RgwMultisiteDetailsComponent extends CdForm implements OnDestroy, O
         deleteTitle = 'You can not delete the default zonegroup';
         isDisabled = true;
       } else if (node?.data?.is_master) {
-        for (let zonegroup of this.zonegroups) {
-          if (zonegroup.is_master === true) {
-            masterZonegroupCount++;
-            if (masterZonegroupCount > 1) break;
-          }
-        }
-        if (masterZonegroupCount < 2) {
-          deleteTitle = 'You can not delete the only master zonegroup available';
-          isDisabled = true;
-        }
+        deleteTitle = 'You can not delete the master zonegroup';
+        isDisabled = true;
       }
     }
 
@@ -612,9 +612,8 @@ export class RgwMultisiteDetailsComponent extends CdForm implements OnDestroy, O
       } else if (node?.data?.is_default) {
         deleteTitle = 'You can not delete the default zone';
         isDisabled = true;
-      } else if (node?.data?.is_master && node?.data?.zone_zonegroup.zones.length < 2) {
-        deleteTitle =
-          'You can not delete the master zone as there are no more zones in this zonegroup';
+      } else if (node?.data?.is_master) {
+        deleteTitle = 'You can not delete the master zone';
         isDisabled = true;
       }
     }

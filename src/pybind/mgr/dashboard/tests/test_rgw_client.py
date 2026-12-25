@@ -5,6 +5,8 @@ import errno
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import rados
+
 from .. import mgr
 from ..exceptions import DashboardException
 from ..services.rgw_client import NoRgwDaemonsException, RgwClient, \
@@ -882,6 +884,110 @@ class RgwMultisiteRealmPropagationTest(TestCase):
         cmds = self._cmds(mock_send)
         zone_delete = next(c for c in cmds if c[:2] == ['zone', 'delete'])
         self.assertEqual(zone_delete[zone_delete.index('--rgw-realm') + 1], 'realm1')
+
+    @staticmethod
+    def _fake_admin(responses):
+        """radosgw-admin stub: the first two words of the command select the response."""
+        def fake(cmd, *_args):
+            return (0, responses.get(tuple(cmd[:2]), ''), '')
+        return fake
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_master_zonegroup_is_rejected(self, mock_send):
+        mock_send.side_effect = self._fake_admin({
+            ('zonegroup', 'get'): {'is_master': True, 'zones': [{'name': 'z1'}]}})
+        with self.assertRaises(DashboardException) as ctx:
+            RgwMultisite().delete_zonegroup('zg1', 'true', [], 'realm1')
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertIn('master zonegroup', str(ctx.exception))
+        cmds = self._cmds(mock_send)
+        self.assertFalse(any(c[:2] in (['zonegroup', 'delete'], ['zone', 'delete'])
+                             for c in cmds))
+
+    @patch('dashboard.services.rgw_client.mgr.rados')
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_non_master_zonegroup_with_zones_and_pools(self, mock_send, mock_rados):
+        mock_rados.pool_exists.return_value = True
+        mock_send.side_effect = self._fake_admin({
+            ('zonegroup', 'get'): {'is_master': False, 'zones': [{'name': 'z1'}]}})
+        RgwMultisite().delete_zonegroup('zg1', 'true', ['z1.rgw.log'], 'realm1')
+        order = [c[:2] for c in self._cmds(mock_send)]
+        self.assertLess(order.index(['zonegroup', 'delete']), order.index(['zone', 'delete']))
+        mock_rados.delete_pool.assert_called_once_with('z1.rgw.log')
+
+    @patch('dashboard.services.rgw_client.mgr.rados')
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_non_master_zonegroup_keeps_pools_by_default(self, mock_send, mock_rados):
+        mock_send.side_effect = self._fake_admin({
+            ('zonegroup', 'get'): {'is_master': False, 'zones': [{'name': 'z1'}]}})
+        RgwMultisite().delete_zonegroup('zg1', 'false', ['z1.rgw.log'], 'realm1')
+        cmds = self._cmds(mock_send)
+        self.assertFalse(any(c[:2] == ['zone', 'delete'] for c in cmds))
+        mock_rados.delete_pool.assert_not_called()
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_master_zone_is_rejected(self, mock_send):
+        mock_send.side_effect = self._fake_admin({
+            ('zonegroup', 'get'): {'master_zone': 'id1',
+                                   'zones': [{'id': 'id1', 'name': 'z1'},
+                                             {'id': 'id2', 'name': 'z2'}]}})
+        with self.assertRaises(DashboardException) as ctx:
+            RgwMultisite().delete_zone('z1', 'true', [], 'zg1', 'realm1')
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertIn('master zone', str(ctx.exception))
+        cmds = self._cmds(mock_send)
+        self.assertFalse(any(c[:2] in (['zonegroup', 'remove'], ['zone', 'delete'])
+                             for c in cmds))
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_non_master_zone_is_allowed(self, mock_send):
+        mock_send.side_effect = self._fake_admin({
+            ('zonegroup', 'get'): {'master_zone': 'id1',
+                                   'zones': [{'id': 'id1', 'name': 'z1'},
+                                             {'id': 'id2', 'name': 'z2'}]}})
+        RgwMultisite().delete_zone('z2', 'false', [], 'zg1', 'realm1')
+        self.assertTrue(any(c[:2] == ['zone', 'delete'] for c in self._cmds(mock_send)))
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_realm_with_zonegroups_is_rejected(self, mock_send):
+        mock_send.side_effect = self._fake_admin({
+            ('realm', 'get'): {'id': 'realm-id'},
+            ('zonegroup', 'list'): {'zonegroups': ['zg1', 'other']},
+            ('zonegroup', 'get'): {'realm_id': 'realm-id'}})
+        with self.assertRaises(DashboardException) as ctx:
+            RgwMultisite().delete_realm('realm1')
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertIn('zg1', str(ctx.exception))
+        self.assertFalse(any(c[:2] == ['realm', 'rm'] for c in self._cmds(mock_send)))
+
+    @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
+    def test_delete_realm_ignores_zonegroups_of_other_realms(self, mock_send):
+        # 'zonegroup list' is not scoped to the realm
+        mock_send.side_effect = self._fake_admin({
+            ('realm', 'get'): {'id': 'realm-id'},
+            ('zonegroup', 'list'): {'zonegroups': ['other']},
+            ('zonegroup', 'get'): {'realm_id': 'another-realm-id'}})
+        RgwMultisite().delete_realm('realm1')
+        self.assertTrue(any(c[:2] == ['realm', 'rm'] for c in self._cmds(mock_send)))
+
+    @patch('dashboard.services.rgw_client.mgr.rados')
+    def test_delete_pools_reports_all_pools_that_cannot_be_deleted(self, mock_rados):
+        mock_rados.pool_exists.return_value = True
+        mock_rados.delete_pool.side_effect = [rados.Error('denied', errno=errno.EPERM), None,
+                                              rados.Error('denied', errno=errno.EPERM)]
+        with self.assertRaises(DashboardException) as ctx:
+            RgwMultisite().delete_pools(['p1', 'p2', 'p3'])
+        # every pool is tried, the failures are named in the message
+        self.assertEqual(mock_rados.delete_pool.call_count, 3)
+        self.assertIn('p1, p3', str(ctx.exception))
+        self.assertIn('mon_allow_pool_delete', str(ctx.exception))
+        self.assertNotIn('p2', str(ctx.exception))
+
+    @patch('dashboard.services.rgw_client.mgr.rados')
+    def test_delete_pools_ignores_missing_pools(self, mock_rados):
+        mock_rados.pool_exists.return_value = False
+        RgwMultisite().delete_pools(['p1'])
+        mock_rados.delete_pool.assert_not_called()
 
     @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
     def test_add_or_remove_zone_passes_realm(self, mock_send):
