@@ -118,3 +118,35 @@ Then the tests can be run with::
 To run the only bucket logging tests that do not need extension of rollover time, use::
 
   S3TEST_CONF=your.conf tox -- -m 'bucket_logging and not fails_without_logging_rollover'
+
+==================================
+ AWS Smithy conformance test suite
+==================================
+
+``s3tests/functional/test_smithy_conformance.py`` dynamically generates S3, IAM,
+and STS conformance checks directly from AWS's published Smithy 2.0 models
+(``aws/api-models-aws``). This covers sub-resource dispatch safety for every
+modeled S3 bucket/object sub-resource, RFC 7232 ETag / conditional header
+handling, and modeled error-code surfaces for S3, IAM, and STS.
+
+By default, tests run completely offline against the compact vendored snapshot
+in ``s3tests/smithy/aws_models_snapshot.json``::
+
+  S3TEST_CONF=your.conf pytest s3tests/functional/test_smithy_conformance.py
+
+To pull and run directly against the latest upstream Smithy models from
+``aws/api-models-aws`` (without modifying the repository)::
+
+  S3TEST_CONF=your.conf pytest --smithy-live s3tests/functional/test_smithy_conformance.py
+
+To refresh the vendored snapshot (or check for upstream model drift in CI)::
+
+  python3 -m s3tests.smithy.update --diff
+  python3 -m s3tests.smithy.update --check
+
+You can also point at a specific git ref or a local checkout of
+``aws/api-models-aws`` via ``--smithy-ref <sha>`` / ``--smithy-model-dir <path>``
+(or ``S3TESTS_SMITHY_LIVE=1``, ``S3TESTS_SMITHY_REF``, ``S3TESTS_SMITHY_MODEL_DIR``).
+Offline unit tests for the Smithy extractor and updater run without a cluster::
+
+  pytest s3tests/smithy/test_smithy_model.py
