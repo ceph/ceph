@@ -1186,8 +1186,9 @@ bool test_validate_operations(Objecter::Op *op, const pg_pool_t *pi,
  * This optimization avoids split operation overhead when data can be
  * retrieved from a single shard.
  *
- * An operation that holds ops only the primary may run is left to go to the
- * primary unless the read's shard is the primary's.
+ * An operation that holds ops only the primary may run reads the primary's
+ * copy of the chunk, if the primary holds one, and otherwise is left to go to
+ * the primary.
  *
  * @param op Operation to prepare
  * @param objecter Objecter instance
@@ -1210,15 +1211,23 @@ void SplitOp::prepare_single_op(Objecter::Op *op, Objecter &objecter,
         o.op.op == CEPH_OSD_OP_READ) {
       raw_shard_id_t raw_shard((o.op.extent.offset) / chunk_size % data_chunk_count);
       shard_id_t shard = pi->get_shard(raw_shard);
-      if (shard != shard_id_t::NO_SHARD) {
+      if (shard != shard_id_t::NO_SHARD && has_primary_ops) {
+        // The op goes to the primary whichever copy of the chunk it would
+        // read, so it reads the primary's copy.
+        const shard_id_t primary_shard = target.actual_pgid.shard;
+        bool primary_holds_chunk = false;
+        for (int zone = 0; std::cmp_less(zone, pi->get_num_zones()); ++zone) {
+          primary_holds_chunk |= pi->get_abs_shard(shard, zone) == primary_shard;
+        }
+        shard = primary_holds_chunk ? primary_shard : shard_id_t::NO_SHARD;
+      } else if (shard != shard_id_t::NO_SHARD) {
         std::optional<int> local_zone;
         shard = ECSplitOp::choose_read_shard(
             objecter, cct, target,
             (target.flags & CEPH_OSD_FLAG_LOCALIZE_READS) != 0, shard,
             local_zone);
       }
-      if (shard != shard_id_t::NO_SHARD &&
-          (!has_primary_ops || shard == target.actual_pgid.shard)) {
+      if (shard != shard_id_t::NO_SHARD) {
         op->target.flags |= CEPH_OSD_FLAG_EC_DIRECT_READ;
         op->target.flags |= CEPH_OSD_FLAG_FORCE_OSD;
         target.osd = target.acting[(int)shard];

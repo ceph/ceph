@@ -1136,6 +1136,30 @@ TEST_F(TestSplitOpInit, ECSingleChunkBalanceReadsSkipZoneMissingShard)
   }
 }
 
+// A single-chunk read that also holds ops only the primary may run (here,
+// as for every synchronous librados read, a version request) goes to the
+// primary whatever copy of the chunk a read would choose. It reads the
+// primary's copy directly, from either read flag and client zone.
+TEST_F(TestSplitOpInit, ECSingleChunkReadWithPrimaryOpsReadsPrimaryCopy)
+{
+  for (int flags : {CEPH_OSD_FLAG_BALANCE_READS, CEPH_OSD_FLAG_LOCALIZE_READS}) {
+    for (int zone = 0; zone < 2; zone++) {
+      set_client_zone(zone);
+      for (unsigned seed = 0; seed < 16; seed++) {
+        srand(seed);
+        auto op = make_read_op(ec_pool_id, {}, 0, 4096, flags);
+        SplitOp::prepare_single_op(op, *objecter, g_ceph_context, true);
+        EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ)
+          << "flags " << flags << " zone " << zone << " seed " << seed;
+        EXPECT_EQ(0, op->target.osd)
+          << "flags " << flags << " zone " << zone << " seed " << seed;
+        EXPECT_EQ(shard_id_t(0), op->target.actual_pgid.shard);
+        op->put();
+      }
+    }
+  }
+}
+
 // BALANCE_READS picks the zone of each data shard independently.
 TEST_F(TestSplitOpInit, ECBalanceReadsChooseZonePerShard)
 {
