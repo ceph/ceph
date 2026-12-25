@@ -8,16 +8,38 @@ global
     maxconn     8000
     daemon
     stats socket /var/lib/haproxy/stats
-{% if spec.ssl_cert %}
-  {% if spec.ssl_dh_param %}
-    tune.ssl.default-dh-param {{ spec.ssl_dh_param }}
-  {% endif %}
-  {% if spec.ssl_ciphers %}
-    ssl-default-bind-ciphers {{ spec.ssl_ciphers | join(':') }}
-  {% endif %}
-  {% if spec.ssl_options %}
-    ssl-default-bind-options {{ spec.ssl_options | join(' ') }}
-  {% endif %}
+{% if haproxy_tls.ssl_dh_param %}
+    tune.ssl.default-dh-param {{ haproxy_tls.ssl_dh_param }}
+{% endif %}
+{% if haproxy_tls.bind_ciphers %}
+    ssl-default-bind-ciphers {{ haproxy_tls.bind_ciphers }}
+{% endif %}
+{% if haproxy_tls.bind_ciphersuites %}
+    ssl-default-bind-ciphersuites {{ haproxy_tls.bind_ciphersuites }}
+{% endif %}
+{% if haproxy_tls.bind_curves %}
+    ssl-default-bind-curves {{ haproxy_tls.bind_curves }}
+{% endif %}
+{% if haproxy_tls.bind_sigalgs %}
+    ssl-default-bind-sigalgs {{ haproxy_tls.bind_sigalgs }}
+{% endif %}
+{% if haproxy_tls.bind_options %}
+    ssl-default-bind-options {{ haproxy_tls.bind_options }}
+{% endif %}
+{% if haproxy_tls.server_ciphers %}
+    ssl-default-server-ciphers {{ haproxy_tls.server_ciphers }}
+{% endif %}
+{% if haproxy_tls.server_ciphersuites %}
+    ssl-default-server-ciphersuites {{ haproxy_tls.server_ciphersuites }}
+{% endif %}
+{% if haproxy_tls.server_curves %}
+    ssl-default-server-curves {{ haproxy_tls.server_curves }}
+{% endif %}
+{% if haproxy_tls.server_sigalgs %}
+    ssl-default-server-sigalgs {{ haproxy_tls.server_sigalgs }}
+{% endif %}
+{% if haproxy_tls.server_options %}
+    ssl-default-server-options {{ haproxy_tls.server_options }}
 {% endif %}
 
 defaults
