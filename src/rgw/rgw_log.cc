@@ -203,19 +203,24 @@ static void log_usage(req_state *s, const string& op_name)
   std::string user = to_string(s->owner.id);
   std::string payer;
   string bucket_name = s->bucket_name;
+  const rgw_owner* billed_owner = &s->owner.id;
 
   if (!bucket_name.empty()) {
     user = to_string(s->bucket_owner.id);
+    billed_owner = &s->bucket_owner.id;
 
     // As per https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html#ChargeDetails
     // If the bucket has requester pays enabled,
-    // and the requerster includes x-amz-request-payer in the header (this is checked by verify_requester_payer_permission and results in 403 if not present),
+    // and the requester includes x-amz-request-payer in the header (this is checked by verify_requester_payer_permission and results in 403 if not present),
     // and the status code isn't 403,
     // then the requester is the payer.
     if (!rgw::sal::Bucket::empty(s->bucket.get()) &&
         s->bucket->get_info().requester_pays &&
         s->err.http_ret != 403) {
       payer = s->user->get_id().to_str();
+      if (!payer.empty()) {
+        billed_owner = &s->owner.id;
+      }
     }
   }
 
@@ -244,6 +249,12 @@ static void log_usage(req_state *s, const string& op_name)
 
   entry.add_usage(op_name, data);
   entry.s3select_usage = s->s3select_usage;
+  if (const auto* id = std::get_if<rgw_account_id>(billed_owner);
+      id && !id->empty()) {
+    auto& account = entry.account_usage[*id];
+    account.categories.emplace(op_name, data);
+    account.s3select = s->s3select_usage;
+  }
 
   utime_t ts = ceph_clock_now();
 

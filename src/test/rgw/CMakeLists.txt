@@ -150,6 +150,11 @@ add_executable(unittest_rgw_zone test_rgw_zone.cc)
 add_ceph_unittest(unittest_rgw_zone)
 target_link_libraries(unittest_rgw_zone ${rgw_libs})
 
+add_executable(unittest_rgw_usage test_rgw_usage.cc)
+target_include_directories(unittest_rgw_usage PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+add_ceph_unittest(unittest_rgw_usage)
+target_link_libraries(unittest_rgw_usage ceph-common ${UNITTEST_LIBS})
+
 # unittest_rgw_compression
 add_executable(unittest_rgw_compression
   test_rgw_compression.cc
