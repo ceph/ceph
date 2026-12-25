@@ -84,7 +84,10 @@ Background::Background(
 {}
 
 void Background::shutdown(){
-  stopped = true;
+  {
+    std::lock_guard l(cond_mutex);
+    stopped = true;
+  }
   cond.notify_all();
   if (runner.joinable()) {
     runner.join();
@@ -104,18 +107,29 @@ void Background::start() {
 
 void Background::pause() {
   {
-    std::unique_lock cond_lock(pause_mutex);
+    // pause_mutex orders this with read_script(); cond_mutex with run()
+    std::scoped_lock l(pause_mutex, cond_mutex);
     paused = true;
   }
   cond.notify_all();
 }
 
 void Background::resume(rgw::sal::Driver*) {
-  paused = false;
+  {
+    std::scoped_lock l(pause_mutex, cond_mutex);
+    paused = false;
+  }
   cond.notify_all();
 }
 
 void Background::awaken() {
+  // processing_q is lock-free, so the push cannot be done under cond_mutex.
+  // Passing through cond_mutex after it is enough: run() then either checks
+  // its predicate after this point and sees the new entry, or is already
+  // waiting and gets the notification. Without it, the push and the notify
+  // can both land between run()'s predicate check and its sleep, and the
+  // script waits for the next execute_interval instead.
+  { std::lock_guard l(cond_mutex); }
   cond.notify_all();
 }
 
