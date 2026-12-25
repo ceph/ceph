@@ -1209,8 +1209,12 @@ TransactionManager::alloc_and_copy_data_extents(
   LBAMapping &dst,
   ceph::bufferlist bl)
 {
+  // the loop below copies get_length() bytes into every extent, so each one
+  // is overwritten in its entirety and need not be zero-filled first
+  ceph_assert(bl.length() == length);
   auto extents = co_await alloc_data_extents<ObjectDataBlock>(
-    t, laddr_hint_t::create_as_fixed(dst_key), length, dst
+    t, laddr_hint_t::create_as_fixed(dst_key), length, dst,
+    placement_hint_t::HOT, zero_fill_t::NO
   ).handle_error_interruptible(
     move_region_iertr::pass_further(),
     crimson::ct_error::assert_all("invalid error"));
