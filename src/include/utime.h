@@ -56,7 +56,7 @@ public:
   }
 
   constexpr void normalize() {
-    if (tv.tv_nsec > 1000000000ul) {
+    if (tv.tv_nsec >= 1000000000ul) {
       tv.tv_sec = cap_to_u32_max(tv.tv_sec + tv.tv_nsec / (1000000000ul));
       tv.tv_nsec %= 1000000000ul;
     }
