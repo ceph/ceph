@@ -1310,7 +1310,8 @@ class OSDThrasher(Thrasher):
         3) revives the osd
         """
         self.log('test_bluestore_reshard started')
-        self.kill_osd(mark_down=True, mark_out=True)
+        # revive_osd() does not mark the osd back in, so keep min_in osds in
+        self.kill_osd(mark_down=True, mark_out=len(self.in_osds) > self.minin)
         self.test_bluestore_reshard_action()
         self.revive_osd()
         self.log('test_bluestore_reshard completed')
