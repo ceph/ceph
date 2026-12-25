@@ -54,6 +54,22 @@ StRadosListObjects::
 int StRadosListObjects::
 run()
 {
+  int saw = 0;
+  int retval = list_objects(saw);
+  if (m_midway_sem_post && saw < m_midway_cnt) {
+    // a peer waits for the midway point: release it and fail
+    printf("%s: stopped after %d objects, before the midway point %d\n",
+           get_id_str(), saw, m_midway_cnt);
+    m_midway_sem_post->post();
+    if (retval == 0)
+      retval = -ENOENT;
+  }
+  return retval;
+}
+
+int StRadosListObjects::
+list_objects(int &saw)
+{
   int retval = 0;
   rados_t cl;
   RETURN1_IF_NONZERO(rados_create(&cl, NULL));
@@ -63,12 +79,14 @@ run()
   RETURN1_IF_NONZERO(rados_connect(cl));
   m_pool_setup_sem->wait();
   m_pool_setup_sem->post();
+  // the name may belong to a pool deleted moments ago, and the first map
+  // a lagging peon sends can predate the deletion
+  RETURN1_IF_NONZERO(rados_wait_for_latest_osdmap(cl));
 
   rados_ioctx_t io_ctx;
   rados_pool_create(cl, m_pool_name.c_str());
   RETURN1_IF_NONZERO(rados_ioctx_create(cl, m_pool_name.c_str(), &io_ctx));
 
-  int saw = 0;
   const char *obj_name;
   rados_list_ctx_t h;
   printf("%s: listing objects.\n", get_id_str());
