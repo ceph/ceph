@@ -581,6 +581,96 @@ function TEST_auto_repair_seastore_tag() {
     diff $dir/ORIGINAL $dir/COPY || return 1
     grep scrub_finish $dir/osd.${primary}.log
 }
+# wait for the state of a PG to match a regular expression
+function wait_for_state() {
+    local pgid=$1
+    local expected=$2
+    local st
+
+    for ((i=0; i < 120; i++)); do
+        st=$(ceph pg $pgid query | jq -r '.state')
+        [[ $st =~ $expected ]] && return 0
+        sleep 0.5
+    done
+    echo "PG $pgid: the state is $st. Expected: $expected"
+    return 1
+}
+
+# The user-visible 'repair' state of a PG:
+# - an operator-requested repair is shown as such right from the start;
+# - a deep scrub that is allowed to auto-repair is not shown as a repair, unless
+#   there is something to repair;
+# - in both cases, the state is on until the recovery is done, but no longer. It
+#   should not wait for the deep scrub that follows the repair, as that one might
+#   be delayed (here - by the hours in which scrubbing is allowed).
+#
+# Arguments: the test directory, and the type of scrub - 'operator' or 'auto'
+function check_repair_state() {
+    local dir=$1
+    local scrub_type=$2
+    local repairing='(^|\+)repair(\+|$)'
+    local -A cluster_conf=(
+        ['osds_num']="3"
+        ['pgs_in_pool']="1"
+        ['pool_name']="testpool"
+        ['extras']=" --osd_op_queue=wpq"
+    )
+    crimson_standard_scrub_cluster $dir cluster_conf || return 1
+    local poolname=${cluster_conf['pool_name']}
+
+    echo ABCDEF > $dir/ORIGINAL
+    rados --pool $poolname put SOMETHING $dir/ORIGINAL || return 1
+    objectstore_tool $dir $(get_not_primary $poolname SOMETHING) SOMETHING remove || return 1
+    wait_for_clean || return 1
+    local pgid=$(get_pg $poolname SOMETHING)
+    local primary=$(get_primary $poolname SOMETHING)
+
+    # do not let the recovery start
+    ceph config set osd osd_mclock_override_recovery_settings true || return 1
+    ceph config set osd osd_max_backfills 0 || return 1
+
+    if [ $scrub_type = auto ]; then
+        # fails if 'repair' is seen while scrubbing
+        initiate_and_fetch_state $primary $pgid "3.0" || return 1
+        set_config "osd" $primary "osd_scrub_sleep" "0"
+    else
+        ceph pg repair $pgid || return 1
+    fi
+
+    # the scrub is done, and there is an object to recover
+    wait_for_state $pgid 'recovery_wait' || return 1
+    [[ $(ceph pg $pgid query | jq -r '.state') =~ $repairing ]] || return 1
+
+    # delay the deep scrub that follows the repair, then recover
+    local hour=$(date +%-H)
+    ceph config set osd osd_scrub_begin_hour $(( (hour + 3) % 24 )) || return 1
+    ceph config set osd osd_scrub_end_hour $(( (hour + 4) % 24 )) || return 1
+    ceph config rm osd osd_max_backfills || return 1
+    wait_for_state $pgid '^active\+clean' || return 1
+    sleep 2
+    local st=$(ceph pg $pgid query | jq -r '.state')
+    echo "state after the recovery: $st"
+    [[ $st =~ $repairing ]] && return 1
+    test "$(ceph pg $pgid query | jq '.info.stats.stat_sum.num_objects_repaired')" = "1" || return 1
+
+    # allow the deep scrub that verifies the repair
+    local last_scrub=$(get_last_scrub_stamp $pgid)
+    ceph config rm osd osd_scrub_begin_hour || return 1
+    ceph config rm osd osd_scrub_end_hour || return 1
+    wait_for_scrub $pgid "$last_scrub" || return 1
+    wait_for_state $pgid '^active\+clean$' || return 1
+    rados --pool $poolname get SOMETHING $dir/COPY || return 1
+    diff $dir/ORIGINAL $dir/COPY || return 1
+}
+
+function TEST_repair_state_operator() {
+    check_repair_state $1 operator
+}
+
+function TEST_repair_state_auto_repair() {
+    check_repair_state $1 auto
+}
+
 function TEST_auto_repair_seastore_scrub() {
     local dir=$1
     local poolname=testpool
