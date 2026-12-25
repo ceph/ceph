@@ -123,8 +123,12 @@ function main() {
 
     # tox.ini will take care of this.
     export CEPH_BUILD_DIR=$build_dir
-    # use the wheelhouse prepared by install-deps.sh
-    export PIP_FIND_LINKS="$tox_path/wheelhouse"
+    # use the wheelhouse prepared by install-deps.sh. it is only built for
+    # "make check" (FOR_MAKE_CHECK=true), and pip warns about a find-links
+    # location that does not exist, so point pip at it only if it is there.
+    if [ -d "$tox_path/wheelhouse" ]; then
+        export PIP_FIND_LINKS="$tox_path/wheelhouse"
+    fi
     # CEPH_PYTHON_SYSTEM_SITE (default off): let tox's venvs see system site-packages
     if ${CEPH_PYTHON_SYSTEM_SITE:-false}; then
         export VIRTUALENV_SYSTEM_SITE_PACKAGES=true
