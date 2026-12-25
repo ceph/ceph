@@ -231,19 +231,35 @@ class NFSGaneshaUiControllerTest(ControllerTestCase):
         self.assertStatus(200)
         self.assertJsonBody({'paths': []})
 
+    @patch('dashboard.controllers.nfs.OrchClient.instance')
     @patch('dashboard.controllers.nfs.mgr.remote')
-    def test_status_available(self, mock_remote):
+    def test_status_available(self, mock_remote, mock_orch):
+        mock_orch.return_value.status.return_value = {'available': True, 'message': None}
         mock_remote.return_value = ['cluster1', 'cluster2']
 
         self._get('/ui-api/nfs-ganesha/status')
         self.assertStatus(200)
         self.assertJsonBody({'available': True, 'message': None})
 
-    def test_status_not_available(self):
+    @patch('dashboard.controllers.nfs.OrchClient.instance')
+    def test_status_not_available(self, mock_orch):
+        mock_orch.return_value.status.return_value = {'available': True, 'message': None}
         mgr.remote = Mock(side_effect=RuntimeError('Test'))
         self._get('/ui-api/nfs-ganesha/status')
         self.assertStatus(200)
         self.assertJsonBody({'available': False, 'message': 'Test'})
+
+    @patch('dashboard.controllers.nfs.OrchClient.instance')
+    @patch('dashboard.controllers.nfs.mgr.remote')
+    def test_status_no_orchestrator(self, mock_remote, mock_orch):
+        message = 'Orchestrator is unavailable: No orchestrator configured ' \
+                  '(try `ceph orch set backend`)'
+        mock_orch.return_value.status.return_value = {'available': False, 'message': message}
+
+        self._get('/ui-api/nfs-ganesha/status')
+        self.assertStatus(200)
+        self.assertJsonBody({'available': False, 'message': message})
+        mock_remote.assert_not_called()
 
 
 class NFSGaneshaClusterTest(ControllerTestCase):
