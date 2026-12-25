@@ -121,6 +121,20 @@ private:
   // calls xml_handle_data() on each parsed object
   // passed as static callback to actual parser, passes itself as user_data
   static void call_xml_handle_data(void* user_data, const char *s, int len);
+  // aborts the parse when the document declares a DTD
+  // passed as static callback to actual parser, passes itself as user_data
+  static void call_xml_doctype_decl(void* user_data, const char *doctype_name,
+                                    const char *sysid, const char *pubid,
+                                    int has_internal_subset);
+  // aborts the parse when the document declares an entity
+  // passed as static callback to actual parser, passes itself as user_data
+  static void call_xml_entity_decl(void* user_data, const char *entity_name,
+                                   int is_parameter_entity, const char *value,
+                                   int value_length, const char *base,
+                                   const char *sysid, const char *pubid,
+                                   const char *notation_name);
+  // marks the parse failed and stops the parser from any handler
+  void abort_parse();
 
 protected:
   // if objects are created while parsing, this should be implemented in the derived class
