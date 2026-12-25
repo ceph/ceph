@@ -11,6 +11,7 @@ import pytest
 from ceph.deployment.service_spec import PlacementSpec, ServiceSpec, NvmeofServiceSpec
 from cephadm import CephadmOrchestrator
 from cephadm.upgrade import (
+    AVAILABILITY_TRACKING_OPTION,
     MID_UPGRADE_MUTED_WARNINGS,
     CephadmUpgrade,
     OkToUpgradeMonReport,
@@ -4165,3 +4166,216 @@ def test_staggered_start_keeps_metadata_only_when_prepull_enabled(
                     assert state.target_image_pre_pull_hosts == ['test']
                     assert 'Upgrade: Target is version 19.2.0 (tentacle)' in caplog.text
                     assert 'Upgrade: Target container is' in caplog.text
+
+
+class _FakeMonConfig:
+    """mon config store with the config commands that the upgrade uses"""
+
+    def __init__(self, mon_value: Optional[str] = None, effective: Optional[str] = None,
+                 enoent: bool = False):
+        self.mon_value = mon_value
+        # value from another section (global) or the default
+        self.other = effective if effective is not None else 'false'
+        self.enoent = enoent
+        self.cmds: List[dict] = []
+
+    def __call__(self, cmd: dict) -> Tuple[int, str, str]:
+        self.cmds.append(cmd)
+        prefix = cmd['prefix']
+        if self.enoent and cmd.get('key', cmd.get('name')) == AVAILABILITY_TRACKING_OPTION:
+            raise MonCommandFailed(f'{prefix} failed: unrecognized key retval: {-errno.ENOENT}')
+        if prefix == 'config get':
+            v = self.mon_value if self.mon_value is not None else self.other
+            return 0, v + '\n', ''
+        if prefix == 'config dump':
+            dump = [{'section': 'global', 'name': 'log_to_file', 'value': 'true', 'mask': ''}]
+            if self.mon_value is not None:
+                dump.append({'section': 'mon', 'name': AVAILABILITY_TRACKING_OPTION,
+                             'value': self.mon_value, 'mask': ''})
+            return 0, json.dumps(dump), ''
+        if prefix == 'config set':
+            self.mon_value = cmd['value']
+            return 0, '', ''
+        if prefix == 'config rm':
+            self.mon_value = None
+            return 0, '', ''
+        return 0, '', ''
+
+    def writes(self) -> List[dict]:
+        return [c for c in self.cmds if c['prefix'] in ('config set', 'config rm')]
+
+
+def _start_tracking_test(cephadm_module: CephadmOrchestrator, mon: _FakeMonConfig) -> None:
+    cephadm_module.check_mon_command = mock.MagicMock(side_effect=mon)
+    cephadm_module.upgrade.upgrade_state = UpgradeState('target_image', 'pid')
+
+
+@pytest.mark.parametrize('mon_value, effective, restore', [
+    # set by the operator for the mon section: set the same value again
+    ('true', None, {'prefix': 'config set', 'who': 'mon',
+                    'name': AVAILABILITY_TRACKING_OPTION, 'value': 'true'}),
+    # set in global only: remove the mon section entry that the upgrade added
+    (None, 'true', {'prefix': 'config rm', 'who': 'mon',
+                    'name': AVAILABILITY_TRACKING_OPTION}),
+])
+def test_upgrade_turns_off_availability_tracking_and_stop_restores(
+        cephadm_module: CephadmOrchestrator, mon_value, effective, restore):
+    mon = _FakeMonConfig(mon_value=mon_value, effective=effective)
+    _start_tracking_test(cephadm_module, mon)
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+
+    state = cephadm_module.upgrade.upgrade_state
+    assert state is not None
+    assert state.availability_tracking_disabled is True
+    assert state.availability_tracking_prior_value == mon_value
+    assert mon.mon_value == 'false'
+    assert mon.writes() == [{'prefix': 'config set', 'who': 'mon',
+                             'name': AVAILABILITY_TRACKING_OPTION, 'value': 'false'}]
+    reloaded = UpgradeState.from_json(json.loads(cephadm_module.get_store('upgrade_state')))
+    assert reloaded is not None
+    assert reloaded.availability_tracking_disabled is True
+    assert reloaded.availability_tracking_prior_value == mon_value
+
+    mon.cmds.clear()
+    assert cephadm_module.upgrade.upgrade_stop() == 'Stopped upgrade to target_image'
+    assert mon.writes() == [restore]
+    assert mon.mon_value == mon_value
+
+
+def test_upgrade_complete_restores_availability_tracking(cephadm_module: CephadmOrchestrator):
+    mon = _FakeMonConfig(mon_value='true')
+    _start_tracking_test(cephadm_module, mon)
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    assert mon.mon_value == 'false'
+
+    with mock.patch.object(cephadm_module.upgrade, '_detect_need_upgrade',
+                           return_value=(False, [], [], 0)), \
+            mock.patch.object(cephadm_module.upgrade, '_clear_rotated_daemon_entry'), \
+            mock.patch.object(cephadm_module.version_tracker, 'update_cluster_version_status'):
+        cephadm_module.upgrade._mark_upgrade_complete(['digest'], 'target_image')
+    assert cephadm_module.upgrade.upgrade_state is None
+    assert mon.mon_value == 'true'
+
+
+def test_upgrade_keeps_availability_tracking_off_when_it_was_off(cephadm_module: CephadmOrchestrator):
+    mon = _FakeMonConfig(mon_value='false')
+    _start_tracking_test(cephadm_module, mon)
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    state = cephadm_module.upgrade.upgrade_state
+    assert state is not None
+    assert state.availability_tracking_disabled is False
+    assert state.availability_tracking_skipped is True
+    # the decision is made once per upgrade
+    mon.cmds.clear()
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    assert mon.cmds == []
+    cephadm_module.upgrade.upgrade_stop()
+    assert mon.writes() == []
+    assert mon.mon_value == 'false'
+
+
+def test_upgrade_availability_tracking_opt_out(cephadm_module: CephadmOrchestrator):
+    mon = _FakeMonConfig(mon_value='true')
+    _start_tracking_test(cephadm_module, mon)
+    cephadm_module.availability_tracking_during_upgrade = True
+    try:
+        cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    finally:
+        cephadm_module.availability_tracking_during_upgrade = False
+    state = cephadm_module.upgrade.upgrade_state
+    assert state is not None
+    assert state.availability_tracking_skipped is True
+    assert mon.cmds == []
+    assert mon.mon_value == 'true'
+
+
+def test_new_mgr_does_not_record_false_as_prior_availability_value(
+        cephadm_module: CephadmOrchestrator):
+    mon = _FakeMonConfig(mon_value='true')
+    _start_tracking_test(cephadm_module, mon)
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+
+    # a mgr failover: the new mgr loads the stored upgrade state and runs
+    # _do_upgrade again
+    new = CephadmUpgrade(cephadm_module)
+    assert new.upgrade_state is not None
+    cephadm_module.upgrade = new
+    mon.cmds.clear()
+    new._ensure_availability_tracking_disabled()
+    assert mon.cmds == []
+    new.upgrade_stop()
+    assert mon.mon_value == 'true'
+
+
+def test_upgrade_started_by_older_mgr_turns_off_availability_tracking(
+        cephadm_module: CephadmOrchestrator):
+    # upgrade state stored by a mgr from before these fields existed
+    raw = UpgradeState('target_image', 'pid').to_json()
+    for k in ('availability_tracking_disabled', 'availability_tracking_skipped',
+              'availability_tracking_prior_value'):
+        del raw[k]
+    state = UpgradeState.from_json(raw)
+    assert state is not None
+    mon = _FakeMonConfig(mon_value='true')
+    cephadm_module.check_mon_command = mock.MagicMock(side_effect=mon)
+    cephadm_module.upgrade.upgrade_state = state
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    assert state.availability_tracking_disabled is True
+    assert mon.mon_value == 'false'
+
+
+def test_paused_upgrade_keeps_availability_tracking_off(cephadm_module: CephadmOrchestrator):
+    mon = _FakeMonConfig(mon_value='true')
+    _start_tracking_test(cephadm_module, mon)
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    cephadm_module.upgrade._fail_upgrade('UPGRADE_EXCEPTION', {
+        'severity': 'warning', 'summary': 'test', 'count': 1, 'detail': ['test']})
+    assert mon.mon_value == 'false'
+    cephadm_module.upgrade.upgrade_resume()
+    assert mon.mon_value == 'false'
+    cephadm_module.upgrade.upgrade_stop()
+    assert mon.mon_value == 'true'
+
+
+def test_upgrade_keeps_availability_value_changed_by_operator(cephadm_module: CephadmOrchestrator):
+    mon = _FakeMonConfig(mon_value='true')
+    _start_tracking_test(cephadm_module, mon)
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    mon.mon_value = None  # the operator ran: ceph config rm mon ...
+    mon.cmds.clear()
+    cephadm_module.upgrade.upgrade_stop()
+    assert mon.writes() == []
+    assert mon.mon_value is None
+
+
+def test_upgrade_availability_tracking_unknown_option(cephadm_module: CephadmOrchestrator):
+    mon = _FakeMonConfig(enoent=True)
+    _start_tracking_test(cephadm_module, mon)
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    state = cephadm_module.upgrade.upgrade_state
+    assert state is not None
+    assert state.availability_tracking_skipped is True
+    assert state.availability_tracking_disabled is False
+
+
+def test_upgrade_availability_tracking_retries_after_failure(cephadm_module: CephadmOrchestrator):
+    mon = _FakeMonConfig(mon_value='true')
+    calls = {'n': 0}
+
+    def _flaky(cmd):
+        if cmd['prefix'] == 'config get' and calls['n'] == 0:
+            calls['n'] += 1
+            raise MonCommandFailed(f'config get failed retval: {-errno.EAGAIN}')
+        return mon(cmd)
+
+    cephadm_module.check_mon_command = mock.MagicMock(side_effect=_flaky)
+    cephadm_module.upgrade.upgrade_state = UpgradeState('target_image', 'pid')
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    state = cephadm_module.upgrade.upgrade_state
+    assert state is not None
+    assert state.availability_tracking_disabled is False
+    assert state.availability_tracking_skipped is False
+    # the next pass of _do_upgrade tries again
+    cephadm_module.upgrade._ensure_availability_tracking_disabled()
+    assert state.availability_tracking_disabled is True
+    assert mon.mon_value == 'false'

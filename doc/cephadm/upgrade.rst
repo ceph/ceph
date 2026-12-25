@@ -68,6 +68,21 @@ The automated upgrade process follows Ceph best practices.  For example:
    the upgrade. Setting ``pg_autoscale_during_upgrade`` to ``true`` tells
    cephadm to leave the autoscaler as it is. It does not turn autoscaling on.
 
+.. note::
+
+   The daemon restarts of an upgrade are planned. To keep them out of the
+   pool availability score, cephadm turns off
+   :confval:`enable_availability_tracking` for the duration of the upgrade,
+   and restores the previous setting when the upgrade completes or is
+   stopped. While the upgrade is paused, tracking stays off. In a staggered
+   upgrade, this happens for each upgrade step. If tracking is off before the
+   upgrade, cephadm does not change it. To keep tracking on during upgrades,
+   run:
+
+   .. prompt:: bash #
+
+     ceph config set mgr mgr/cephadm/availability_tracking_during_upgrade true
+
 
 Upgrade image pre-pull
 ======================
