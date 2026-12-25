@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Zonegroups have a new `admin_endpoints` setting for system traffic
+          between zonegroups: period push, requests forwarded from other
+          zonegroups, and `radosgw-admin --remote`. Client redirects keep using
+          `endpoints`. Set it with
+          `radosgw-admin zonegroup modify --admin-endpoints=<list>`.
+        - |
+          When `admin_endpoints` is not set, system traffic between zonegroups
+          falls back to the URLs used before. This fallback is deprecated and
+          will be removed in a future release; set `admin_endpoints` on each
+          zonegroup.
