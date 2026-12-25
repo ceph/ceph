@@ -417,6 +417,14 @@ target_include_directories(unittest_rgw_url
   SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
 target_link_libraries(unittest_rgw_url ${rgw_libs})
 
+# unittest_rgw_crypt_sanitize
+add_executable(unittest_rgw_crypt_sanitize test_rgw_crypt_sanitize.cc
+  $<TARGET_OBJECTS:unit-main>)
+add_ceph_unittest(unittest_rgw_crypt_sanitize)
+target_include_directories(unittest_rgw_crypt_sanitize
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_crypt_sanitize ${rgw_libs})
+
 # unittest_rgw_sync_trace
 add_executable(unittest_rgw_sync_trace test_rgw_sync_trace.cc)
 add_ceph_unittest(unittest_rgw_sync_trace)
