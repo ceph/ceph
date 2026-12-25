@@ -611,6 +611,45 @@ class TestQuiesce(QuiesceTestCase):
         self._wait_for_quiesce_complete(reqid)
         self._verify_quiesce(root=self.subvolume)
 
+    def test_quiesce_parent_dir_split(self):
+        """
+        That a split of the quiesce root's parent directory does not stay
+        freezing for the whole quiesce and block access to the quiesced
+        root.
+        """
+
+        self._configure_subvolume()
+        self.mount_a.run_shell_payload("mkdir -p dir1 && touch dir1/file1")
+        for m in self.mounts:
+            m.remount() # drop all caps
+        self.fs.rank_tell(["cache", "drop"])
+
+        reqid = self.quiesce_and_verify(self.subvolume)
+
+        parent = os.path.dirname(self.subvolume.rstrip('/'))
+        log.info(f"splitting {parent}, the parent of the quiesce root")
+        self.fs.rank_asok(["dirfrag", "split", parent, "0/0", "1"])
+
+        # the split either is refused or completes; it must not stay
+        # in flight, freezing the parent dirfrag, until the quiesce is
+        # released
+        with safe_while(sleep=1, tries=30,
+                        action='wait for the split to leave') as proceed:
+            while proceed():
+                ops = self.fs.get_ops()
+                frags = [op for op in ops['ops']
+                         if 'fragmentdir' in op['description']]
+                log.debug(f"fragmentdir ops: {frags}")
+                if not frags:
+                    break
+
+        # the quiesced root itself is still readable
+        self.mount_a.run_shell_payload('stat . && find -printf ""',
+                                       timeout=60)
+
+        self._wait_for_quiesce_complete(reqid)
+        self._verify_quiesce(root=self.subvolume)
+
     def test_quiesce_dir_fragment(self):
         """
         That quiesce completes with fragmentation in the background.
