@@ -3893,6 +3893,59 @@ Traceback (most recent call last):
                 # Bare "osd" (no matching unmanaged drive-group) must not warn.
                 assert cephadm_module._unmanaged_noop_note('osd') is None
 
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    def test_daemon_action_host_in_maintenance(self, cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, RGWSpec(service_id='myrgw.foobar'),
+                              host='test') as d_names:
+                d_name = d_names[0]
+                cephadm_module.inventory._inventory['test']['status'] = 'maintenance'
+                try:
+                    note = ('NOTE: host test is in maintenance mode. The operation will take'
+                            ' effect only after `ceph orch host maintenance exit test`.')
+                    for action in ('start', 'stop', 'restart', 'redeploy', 'reconfig'):
+                        # force=True so ok_to_stop doesn't reject our single rgw daemon
+                        msg = wait(cephadm_module,
+                                   cephadm_module.daemon_action(action, d_name, force=True))
+                        assert (msg == f"Scheduled to {action} {d_name} on host 'test'"
+                                f'\n{note}')
+                    msg = wait(cephadm_module,
+                               cephadm_module.daemon_action('redeploy', d_name,
+                                                            image='quay.io/ceph/ceph:v20'))
+                    assert msg.startswith(f"Scheduled to redeploy {d_name} on host 'test'")
+                    assert note in msg
+                    # actions are queued: none of them are dropped, they wait
+                    # for the host to exit maintenance
+                    assert cephadm_module.cache.get_scheduled_daemon_action(
+                        'test', d_name) is not None
+                finally:
+                    cephadm_module.inventory._inventory['test']['status'] = ''
+                cephadm_module.cache.rm_scheduled_daemon_action('test', d_name)
+
+                # once out of maintenance the note is gone
+                msg = wait(cephadm_module, cephadm_module.daemon_action('redeploy', d_name))
+                assert msg == f"Scheduled to redeploy {d_name} on host 'test'"
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    def test_check_daemons_skips_maintenance_host(self, cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'test'):
+            with with_service(cephadm_module, RGWSpec(service_id='myrgw.foobar'),
+                              host='test') as d_names:
+                d_name = d_names[0]
+                # e.g. scheduled before the host entered maintenance
+                cephadm_module.cache.schedule_daemon_action('test', d_name, 'redeploy')
+                cephadm_module.inventory._inventory['test']['status'] = 'maintenance'
+                try:
+                    with mock.patch.object(cephadm_module, '_daemon_action') as _daemon_action:
+                        CephadmServe(cephadm_module)._check_daemons()
+                        _daemon_action.assert_not_called()
+                    # kept so it is carried out once maintenance is exited
+                    assert cephadm_module.cache.get_scheduled_daemon_action(
+                        'test', d_name) == 'redeploy'
+                finally:
+                    cephadm_module.inventory._inventory['test']['status'] = ''
+                cephadm_module.cache.rm_scheduled_daemon_action('test', d_name)
+
     def test_inventory_known_hostnames(self, cephadm_module):
         cephadm_module.inventory.add_host(HostSpec('host1', '1.2.3.1'))
         cephadm_module.inventory.add_host(HostSpec('host2', '1.2.3.2'))
