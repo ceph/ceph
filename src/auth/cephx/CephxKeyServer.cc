@@ -192,6 +192,7 @@ bool KeyServerData::get_caps(CephContext *cct, const EntityName& name,
 			     const string& type, AuthCapsInfo& caps_info) const
 {
   caps_info.allow_all = false;
+  caps_info.caps.clear();
 
   ldout(cct, 10) << "get_caps: name=" << name.to_str() << dendl;
   auto iter = secrets.find(name);

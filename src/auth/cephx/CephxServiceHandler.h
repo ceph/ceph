@@ -25,6 +25,25 @@ class KeyServer;
 struct CephXAuthenticate;
 struct CephXServiceTicketInfo;
 
+// Ensures that service tickets are issued against the AUTH ticket only.
+class AuthTicketKeyStore : public KeyStore {
+public:
+  explicit AuthTicketKeyStore(const KeyStore& backing) : backing(backing) {}
+
+  bool get_secret(const EntityName&, CryptoKey&) const override {
+    return false;
+  }
+
+  bool get_service_secret(uint32_t service_id, uint64_t secret_id,
+                          CryptoKey& secret) const override {
+    return service_id == CEPH_ENTITY_TYPE_AUTH &&
+           backing.get_service_secret(service_id, secret_id, secret);
+  }
+
+private:
+  const KeyStore& backing;
+};
+
 class CephxServiceHandler  : public AuthServiceHandler {
   KeyServer *key_server;
   uint64_t server_challenge = 0;
