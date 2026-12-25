@@ -298,6 +298,9 @@ public:
   uint32_t get_referer_perm(const DoutPrefixProvider *dpp, uint32_t current_perm,
                             std::string http_referer,
                             uint32_t perm_mask) const;
+  // true if a referrer grant (a client sends whatever Referer it needs) or a
+  // grant to the user id of unauthenticated requests carries a permission
+  bool has_anonymous_grant() const;
   void encode(bufferlist& bl) const {
     ENCODE_START(4, 3, bl);
     bool maps_initialized = true;
