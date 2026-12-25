@@ -445,7 +445,7 @@ options:
 - name: mds_deny_all_reconnect
   type: bool
   level: advanced
-  desc: flag to deny all client reconnects during failover
+  desc: Flag to deny all client reconnects during failover
   default: false
   services:
   - mds
@@ -454,7 +454,7 @@ options:
 - name: mds_dir_prefetch
   type: bool
   level: advanced
-  desc: flag to prefetch entire dir
+  desc: Flag to prefetch entire dir
   long_desc: When a lookup misses a dentry, load the whole dirfrag instead
     of only that dentry. When the MDS cache has no room for the whole
     dirfrag, only the dentry is loaded.
@@ -501,7 +501,7 @@ options:
 - name: mds_tick_interval
   type: float
   level: advanced
-  desc: time in seconds between upkeep tasks
+  desc: Time in seconds between upkeep tasks
   fmt_desc: How frequently the MDS performs internal periodic tasks.
   default: 5
   services:
@@ -521,7 +521,7 @@ options:
 - name: mds_scatter_nudge_interval
   type: float
   level: advanced
-  desc: minimum interval between scatter lock updates
+  desc: Minimum interval between scatter lock updates
   fmt_desc: How quickly dirstat changes propagate up.
   default: 5
   services:
@@ -530,7 +530,7 @@ options:
 - name: mds_client_prealloc_inos
   type: int
   level: advanced
-  desc: number of unused inodes to pre-allocate to clients for file creation
+  desc: Number of unused inodes to pre-allocate to clients for file creation
   fmt_desc: The number of inode numbers to preallocate per client session.
   default: 1000
   services:
@@ -539,7 +539,7 @@ options:
 - name: mds_client_delegate_inos_pct
   type: uint
   level: advanced
-  desc: percentage of preallocated inos to delegate to client
+  desc: Percentage of preallocated inos to delegate to client
   default: 50
   services:
   - mds
@@ -548,7 +548,7 @@ options:
 - name: mds_early_reply
   type: bool
   level: advanced
-  desc: additional reply to clients that metadata requests are complete but not yet
+  desc: Additional reply to clients that metadata requests are complete but not yet
     durable
   fmt_desc: Determines whether the MDS should allow clients to see request
     results before they commit to the journal.
@@ -559,7 +559,7 @@ options:
 - name: mds_replay_unsafe_with_closed_session
   type: bool
   level: advanced
-  desc: complete all replay requests when MDS is restarted, no matter the session
+  desc: Complete all replay requests when MDS is restarted, no matter the session
     is closed or not
   default: false
   services:
@@ -569,7 +569,7 @@ options:
 - name: mds_default_dir_hash
   type: int
   level: advanced
-  desc: hash function to select directory fragment for dentry name
+  desc: Hash function to select directory fragment for dentry name
   fmt_desc: The function to use for hashing files across directory fragments.
   # CEPH_STR_HASH_RJENKINS
   default: 2
@@ -613,7 +613,7 @@ options:
 - name: mds_log_max_events
   type: int
   level: advanced
-  desc: maximum number of events in the MDS journal (-1 is unlimited)
+  desc: Maximum number of events in the MDS journal (-1 is unlimited)
   fmt_desc: The maximum events in the journal before we initiate trimming.
     Set to ``-1`` to disable limits.
   default: -1
@@ -622,7 +622,7 @@ options:
 - name: mds_log_events_per_segment
   type: uint
   level: advanced
-  desc: maximum number of events in an MDS journal segment
+  desc: Maximum number of events in an MDS journal segment
   default: 1024
   min: 1
   services:
@@ -630,7 +630,7 @@ options:
 - name: mds_log_safe_batch
   type: bool
   level: dev
-  desc: complete journal-safe events in batches under one mds_lock acquisition
+  desc: Complete journal-safe events in batches under one mds_lock acquisition
   long_desc: When enabled, the MDS keeps the completions of journaled events
     in a queue of its own and, when a journal flush commits, completes the
     events it made safe in batches, each under a single acquisition of
@@ -650,7 +650,7 @@ options:
 - name: mds_log_safe_batch_max
   type: uint
   level: dev
-  desc: maximum number of journal-safe events completed under one mds_lock
+  desc: Maximum number of journal-safe events completed under one mds_lock
     acquisition
   long_desc: When a journal flush commits, the MDS completes the events it
     made safe in batches, each under a single acquisition of mds_lock rather
@@ -674,7 +674,7 @@ options:
 - name: mds_log_safe_batch_max_us
   type: uint
   level: dev
-  desc: maximum time in microseconds one batch of journal-safe event
+  desc: Maximum time in microseconds one batch of journal-safe event
     completions may hold mds_lock, 0 for no limit
   long_desc: A batch stops early, and lets other threads take mds_lock,
     once it has held the lock this long, however few events it has
@@ -709,7 +709,7 @@ options:
 - name: mds_log_segment_size
   type: size
   level: advanced
-  desc: size in bytes of each MDS log segment
+  desc: Size in bytes of each MDS log segment
   default: 0
   services:
   - mds
@@ -717,7 +717,7 @@ options:
 - name: mds_log_max_segments
   type: uint
   level: advanced
-  desc: maximum number of segments which may be untrimmed
+  desc: Maximum number of segments which may be untrimmed
   fmt_desc: The maximum number of segments (objects) in the journal before
     we initiate trimming.
   default: 128
@@ -727,7 +727,7 @@ options:
 - name: mds_log_warn_factor
   type: float
   level: advanced
-  desc: trigger MDS_HEALTH_TRIM warning when the mds log is longer than mds_log_max_segments
+  desc: Trigger MDS_HEALTH_TRIM warning when the mds log is longer than mds_log_max_segments
     * mds_log_warn_factor
   default: 2
   services:
@@ -738,7 +738,7 @@ options:
 - name: mds_bal_export_pin
   type: bool
   level: advanced
-  desc: allow setting directory export pins to particular ranks
+  desc: Allow setting directory export pins to particular ranks
   default: true
   services:
   - mds
@@ -747,8 +747,8 @@ options:
 - name: mds_export_ephemeral_random
   type: bool
   level: advanced
-  desc: allow ephemeral random pinning of the loaded subtrees
-  long_desc: probabilistically pin the loaded directory inode and the subtree beneath
+  desc: Allow ephemeral random pinning of the loaded subtrees
+  long_desc: Probabilistically pin the loaded directory inode and the subtree beneath
     it to an MDS based on the consistent hash of the inode number. The higher this
     value the more likely the loaded subtrees get pinned
   default: true
@@ -759,7 +759,7 @@ options:
 - name: mds_export_ephemeral_random_max
   type: float
   level: advanced
-  desc: the maximum percent permitted for random ephemeral pin policy
+  desc: The maximum percent permitted for random ephemeral pin policy
   default: 0.01
   services:
   - mds
@@ -772,8 +772,8 @@ options:
 - name: mds_export_ephemeral_distributed
   type: bool
   level: advanced
-  desc: allow ephemeral distributed pinning of the loaded subtrees
-  long_desc: 'pin the immediate child directories of the loaded directory inode based
+  desc: Allow ephemeral distributed pinning of the loaded subtrees
+  long_desc: 'Pin the immediate child directories of the loaded directory inode based
     on the consistent hash of the child''s inode number. '
   default: true
   services:
@@ -783,7 +783,7 @@ options:
 - name: mds_export_ephemeral_distributed_factor
   type: float
   level: advanced
-  desc: multiple of max_mds for splitting and distributing directory
+  desc: Multiple of max_mds for splitting and distributing directory
   default: 2
   services:
   - mds
@@ -794,7 +794,7 @@ options:
 - name: mds_bal_sample_interval
   type: float
   level: advanced
-  desc: interval in seconds between balancer ticks
+  desc: Interval in seconds between balancer ticks
   fmt_desc: Determines how frequently to sample directory temperature
     (for fragmentation decisions).
   default: 3
@@ -805,7 +805,7 @@ options:
 - name: mds_bal_replicate_threshold
   type: float
   level: advanced
-  desc: hot popularity threshold to replicate a subtree
+  desc: Hot popularity threshold to replicate a subtree
   fmt_desc: The minimum temperature before Ceph attempts to replicate
     metadata to other nodes.
   default: 8000
@@ -816,7 +816,7 @@ options:
 - name: mds_bal_unreplicate_threshold
   type: float
   level: advanced
-  desc: cold popularity threshold to merge subtrees
+  desc: Cold popularity threshold to merge subtrees
   fmt_desc: The minimum temperature before Ceph stops replicating
     metadata to other nodes.
   default: 0
@@ -827,7 +827,7 @@ options:
 - name: mds_bal_split_size
   type: int
   level: advanced
-  desc: minimum size of directory fragment before splitting
+  desc: Minimum size of directory fragment before splitting
   fmt_desc: The maximum directory size before the MDS will split a directory
     fragment into smaller bits.
   default: 10000
@@ -838,7 +838,7 @@ options:
 - name: mds_bal_split_rd
   type: float
   level: advanced
-  desc: hot read popularity threshold for splitting a directory fragment
+  desc: Hot read popularity threshold for splitting a directory fragment
   fmt_desc: The maximum directory read temperature before Ceph splits
     a directory fragment.
   default: 25000
@@ -849,7 +849,7 @@ options:
 - name: mds_bal_split_wr
   type: float
   level: advanced
-  desc: hot write popularity threshold for splitting a directory fragment
+  desc: Hot write popularity threshold for splitting a directory fragment
   fmt_desc: The maximum directory write temperature before Ceph splits
     a directory fragment.
   default: 10000
@@ -860,7 +860,7 @@ options:
 - name: mds_bal_split_bits
   type: int
   level: advanced
-  desc: power of two child fragments for a fragment on split
+  desc: Power of two child fragments for a fragment on split
   fmt_desc: The number of bits by which to split a directory fragment.
   default: 3
   services:
@@ -872,7 +872,7 @@ options:
 - name: mds_bal_merge_size
   type: int
   level: advanced
-  desc: size of fragments where merging should occur
+  desc: Size of fragments where merging should occur
   fmt_desc: The minimum directory size before Ceph tries to merge
     adjacent directory fragments.
   default: 50
@@ -883,7 +883,7 @@ options:
 - name: mds_bal_interval
   type: int
   level: advanced
-  desc: interval between MDS balancer cycles
+  desc: Interval between MDS balancer cycles
   fmt_desc: The frequency (in seconds) of workload exchanges between MDSs.
   default: 10
   services:
@@ -893,7 +893,7 @@ options:
 - name: mds_bal_fragment_interval
   type: int
   level: advanced
-  desc: delay in seconds before interrupting client I/O to perform splits
+  desc: Delay in seconds before interrupting client I/O to perform splits
   fmt_desc: The delay (in seconds) between a fragment being eligible for split
     or merge and executing the fragmentation change.
   default: 5
@@ -905,7 +905,7 @@ options:
 - name: mds_bal_fragment_size_max
   type: int
   level: advanced
-  desc: maximum size of a directory fragment before new creat/links fail
+  desc: Maximum size of a directory fragment before new creat/links fail
   fmt_desc: The maximum size of a fragment before any new entries
     are rejected with ENOSPC.
   default: 100000
@@ -915,7 +915,7 @@ options:
 - name: mds_allow_batched_ops
   type: bool
   level: advanced
-  desc: allow MDS to batch lookup/getattr RPCs
+  desc: Allow MDS to batch lookup/getattr RPCs
   long_desc: >
     The MDS will batch a lookup or getattr RPC on the same inode when
     possible to avoid repetitive locks on metadata and to bypass other
@@ -931,7 +931,7 @@ options:
 - name: mds_bal_fragment_fast_factor
   type: float
   level: advanced
-  desc: ratio of mds_bal_split_size at which fast fragment splitting occurs
+  desc: Ratio of mds_bal_split_size at which fast fragment splitting occurs
   fmt_desc: The ratio by which frags may exceed the split size before
     a split is executed immediately (skipping the fragment interval)
   default: 1.5
@@ -942,7 +942,7 @@ options:
 - name: mds_bal_fragment_dirs
   type: bool
   level: advanced
-  desc: enable directory fragmentation
+  desc: Enable directory fragmentation
   long_desc: Directory fragmentation is a standard feature of CephFS that allows sharding
     directories across multiple objects for performance and stability. Additionally,
     this allows fragments to be distributed across multiple active MDSs to increase
@@ -956,7 +956,7 @@ options:
 - name: mds_bal_idle_threshold
   type: float
   level: advanced
-  desc: idle metadata popularity threshold before rebalancing
+  desc: Idle metadata popularity threshold before rebalancing
   fmt_desc: The minimum temperature before Ceph migrates a subtree
     back to its parent.
   default: 0
@@ -1002,7 +1002,7 @@ options:
 - name: mds_bal_min_rebalance
   type: float
   level: dev
-  desc: amount overloaded over internal target before balancer begins offloading
+  desc: Amount overloaded over internal target before balancer begins offloading
   fmt_desc: The minimum subtree temperature before Ceph migrates.
   default: 0.1
   services:
@@ -1074,7 +1074,7 @@ options:
 - name: mds_bal_target_decay
   type: float
   level: advanced
-  desc: rate of decay for export targets communicated to clients
+  desc: Rate of decay for export targets communicated to clients
   default: 10
   services:
   - mds
@@ -1083,7 +1083,7 @@ options:
 - name: mds_oft_prefetch_dirfrags
   type: bool
   level: advanced
-  desc: prefetch dirfrags recorded in open file table on startup
+  desc: Prefetch dirfrags recorded in open file table on startup
   default: false
   services:
   - mds
@@ -1093,7 +1093,7 @@ options:
 - name: mds_replay_interval
   type: float
   level: advanced
-  desc: time in seconds between replay of updates to journal by standby replay MDS
+  desc: Time in seconds between replay of updates to journal by standby replay MDS
   fmt_desc: The journal poll interval when in standby-replay mode.
     ("hot standby")
   default: 1
@@ -1409,7 +1409,7 @@ options:
 - name: mds_enable_op_tracker
   type: bool
   level: advanced
-  desc: track remote operation progression and statistics
+  desc: Track remote operation progression and statistics
   default: true
   services:
   - mds
@@ -1417,7 +1417,7 @@ options:
 - name: mds_enable_phase_tracker
   type: bool
   level: advanced
-  desc: account for the time mds_lock is held by each kind of upkeep work
+  desc: Account for the time mds_lock is held by each kind of upkeep work
   long_desc: Charge wall time to a phase (client requests, cache trim, client
     recall, subtree export, log trim, ...) so that "ceph tell mds.X perf dump
     mds_phase" and "ceph tell mds.X dump phase times" show where a rank spends
@@ -1438,7 +1438,7 @@ options:
 - name: mds_op_history_size
   type: uint
   level: advanced
-  desc: maximum size for list of historical operations
+  desc: Maximum size for list of historical operations
   default: 20
   services:
   - mds
@@ -1447,7 +1447,7 @@ options:
 - name: mds_op_history_duration
   type: uint
   level: advanced
-  desc: expiration time in seconds of historical operations
+  desc: Expiration time in seconds of historical operations
   default: 600
   services:
   - mds
@@ -1456,7 +1456,7 @@ options:
 - name: mds_op_history_slow_op_size
   type: uint
   level: advanced
-  desc: maximum size for list of historical slow operations
+  desc: Maximum size for list of historical slow operations
   default: 20
   services:
   - mds
@@ -1465,7 +1465,7 @@ options:
 - name: mds_op_history_slow_op_threshold
   type: uint
   level: advanced
-  desc: track the op if over this threshold
+  desc: Track the op if over this threshold
   default: 10
   services:
   - mds
@@ -1474,7 +1474,7 @@ options:
 - name: mds_op_complaint_time
   type: float
   level: advanced
-  desc: time in seconds to consider an operation blocked after no updates
+  desc: Time in seconds to consider an operation blocked after no updates
   default: 30
   services:
   - mds
@@ -1490,7 +1490,7 @@ options:
 - name: mds_snap_min_uid
   type: uint
   level: advanced
-  desc: minimum uid of client to perform snapshots
+  desc: Minimum uid of client to perform snapshots
   default: 0
   services:
   - mds
@@ -1498,7 +1498,7 @@ options:
 - name: mds_snap_max_uid
   type: uint
   level: advanced
-  desc: maximum uid of client to perform snapshots
+  desc: Maximum uid of client to perform snapshots
   default: 4294967294
   services:
   - mds
@@ -1506,7 +1506,7 @@ options:
 - name: mds_snap_rstat
   type: bool
   level: advanced
-  desc: enabled nested rstat for snapshots
+  desc: Enabled nested rstat for snapshots
   default: false
   services:
   - mds
@@ -1536,7 +1536,7 @@ options:
 - name: mds_action_on_write_error
   type: uint
   level: advanced
-  desc: action to take when MDS cannot write to RADOS (0:ignore, 1:read-only, 2:suicide)
+  desc: Action to take when MDS cannot write to RADOS (0:ignore, 1:read-only, 2:suicide)
   default: 1
   services:
   - mds
@@ -1544,7 +1544,7 @@ options:
 - name: mds_mon_shutdown_timeout
   type: float
   level: advanced
-  desc: time to wait for mon to receive damaged MDS rank notification
+  desc: Time to wait for mon to receive damaged MDS rank notification
   default: 5
   services:
   - mds
@@ -1553,7 +1553,7 @@ options:
 - name: mds_max_purge_files
   type: uint
   level: advanced
-  desc: maximum number of deleted files to purge in parallel
+  desc: Maximum number of deleted files to purge in parallel
   default: 64
   services:
   - mds
@@ -1562,7 +1562,7 @@ options:
 - name: mds_max_purge_ops
   type: uint
   level: advanced
-  desc: maximum number of purge operations performed in parallel
+  desc: Maximum number of purge operations performed in parallel
   default: 8_K
   services:
   - mds
@@ -1571,7 +1571,7 @@ options:
 - name: mds_max_purge_ops_per_pg
   type: float
   level: advanced
-  desc: number of parallel purge operations performed per PG
+  desc: Number of parallel purge operations performed per PG
   default: 0.5
   services:
   - mds
@@ -1586,7 +1586,7 @@ options:
 - name: mds_root_ino_uid
   type: int
   level: advanced
-  desc: default uid for new root directory
+  desc: Default uid for new root directory
   default: 0
   services:
   - mds
@@ -1594,7 +1594,7 @@ options:
 - name: mds_root_ino_gid
   type: int
   level: advanced
-  desc: default gid for new root directory
+  desc: Default gid for new root directory
   default: 0
   services:
   - mds
@@ -1602,7 +1602,7 @@ options:
 - name: mds_max_scrub_ops_in_progress
   type: int
   level: advanced
-  desc: maximum number of scrub operations performed in parallel
+  desc: Maximum number of scrub operations performed in parallel
   default: 5
   services:
   - mds
@@ -1610,7 +1610,7 @@ options:
 - name: mds_forward_all_requests_to_auth
   type: bool
   level: advanced
-  desc: always process op on auth mds
+  desc: Always process op on auth mds
   default: false
   services:
   - mds
@@ -1620,7 +1620,7 @@ options:
 - name: mds_damage_table_max_entries
   type: int
   level: advanced
-  desc: maximum number of damage table entries
+  desc: Maximum number of damage table entries
   default: 10000
   services:
   - mds
@@ -1629,7 +1629,7 @@ options:
 - name: mds_client_writeable_range_max_inc_objs
   type: uint
   level: advanced
-  desc: maximum number of objects in writeable range of a file for a client
+  desc: Maximum number of objects in writeable range of a file for a client
   default: 1_K
   services:
   - mds
@@ -1637,14 +1637,14 @@ options:
 - name: mds_min_caps_per_client
   type: uint
   level: advanced
-  desc: minimum number of capabilities a client may hold
+  desc: Minimum number of capabilities a client may hold
   default: 100
   services:
   - mds
 - name: mds_min_caps_working_set
   type: uint
   level: advanced
-  desc: number of capabilities a client may hold without cache pressure warnings generated
+  desc: Number of capabilities a client may hold without cache pressure warnings generated
   default: 10000
   services:
   - mds
@@ -1653,7 +1653,7 @@ options:
 - name: mds_max_caps_per_client
   type: uint
   level: advanced
-  desc: maximum number of capabilities a client may hold
+  desc: Maximum number of capabilities a client may hold
   default: 1_M
   services:
   - mds
@@ -1680,7 +1680,7 @@ options:
 - name: mds_inject_session_open_reply_delay
   type: float
   level: dev
-  desc: delay (in seconds) the reply to a client session open request
+  desc: Delay (in seconds) the reply to a client session open request
   long_desc: Testing only. The session is marked open on the MDS but the
     client is not told so until after this delay.
   default: 0
@@ -1689,7 +1689,7 @@ options:
 - name: mds_inject_rename_forward
   type: bool
   level: dev
-  desc: forward stray renames sent by an MDS instead of handling them
+  desc: Forward stray renames sent by an MDS instead of handling them
   long_desc: Testing only. A rename that an MDS sends to reintegrate or migrate
     a stray, including one this MDS sends to itself, is forwarded as if this MDS
     were not auth for the destination, so the sender gets -EAGAIN.
@@ -1701,14 +1701,14 @@ options:
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
-  desc: rate of decay in seconds for calculating request load average
+  desc: Rate of decay in seconds for calculating request load average
   default: 1_min
   services:
   - mds
 - name: mds_cap_revoke_eviction_timeout
   type: float
   level: advanced
-  desc: number of seconds after which clients which have not responded to cap revoke
+  desc: Number of seconds after which clients which have not responded to cap revoke
     messages by the MDS are evicted.
   default: 0
   services:
@@ -1716,7 +1716,7 @@ options:
 - name: mds_dump_cache_threshold_formatter
   type: size
   level: dev
-  desc: threshold for cache usage to disallow "dump cache" operation to formatter
+  desc: Threshold for cache usage to disallow "dump cache" operation to formatter
   long_desc: Disallow MDS from dumping caches to formatter via "dump cache" command
     if cache usage exceeds this threshold.
   default: 1_G
@@ -1725,7 +1725,7 @@ options:
 - name: mds_dump_cache_threshold_file
   type: size
   level: dev
-  desc: threshold for cache usage to disallow "dump cache" operation to file
+  desc: Threshold for cache usage to disallow "dump cache" operation to file
   long_desc: Disallow MDS from dumping caches to file via "dump cache" command if
     cache usage exceeds this threshold.
   default: 0
@@ -1734,16 +1734,16 @@ options:
 - name: mds_task_status_update_interval
   type: float
   level: dev
-  desc: task status update interval to the Manager
-  long_desc: interval (in seconds) for sending MDS task status to the Manager
+  desc: Task status update interval to the Manager
+  long_desc: Interval (in seconds) for sending MDS task status to the Manager
   default: 2
   services:
   - mds
 - name: mds_max_snaps_per_dir
   type: uint
   level: advanced
-  desc: max snapshots per directory
-  long_desc: maximum number of snapshots that can be created per directory
+  desc: Max snapshots per directory
+  long_desc: Maximum number of snapshots that can be created per directory
   default: 100
   services:
   - mds
@@ -1786,8 +1786,8 @@ options:
 - name: mds_ping_grace
   type: secs
   level: advanced
-  desc: timeout after which an MDS is considered laggy by rank 0 MDS.
-  long_desc: timeout for replying to a ping message sent by rank 0 after which an
+  desc: Timeout after which an MDS is considered laggy by rank 0 MDS.
+  long_desc: Timeout for replying to a ping message sent by rank 0 after which an
     active MDS considered laggy (delayed metrics) by rank 0.
   default: 15
   services:
@@ -1797,8 +1797,8 @@ options:
 - name: mds_ping_interval
   type: secs
   level: advanced
-  desc: interval in seconds for sending ping messages to active MDSs.
-  long_desc: interval in seconds for rank 0 to send ping messages to all active MDSs.
+  desc: Interval in seconds for sending ping messages to active MDSs.
+  long_desc: Interval in seconds for rank 0 to send ping messages to all active MDSs.
   default: 5
   services:
   - mds
@@ -1807,8 +1807,8 @@ options:
 - name: mds_metrics_update_interval
   type: secs
   level: advanced
-  desc: interval in seconds for metrics data update.
-  long_desc: interval in seconds after which active MDSs send client metrics data
+  desc: Interval in seconds for metrics data update.
+  long_desc: Interval in seconds after which active MDSs send client metrics data
     to rank 0.
   default: 2
   services:
@@ -1818,7 +1818,7 @@ options:
 - name: mds_dir_max_entries
   type: uint
   level: advanced
-  desc: maximum number of entries per directory before new creat/links fail
+  desc: Maximum number of entries per directory before new creat/links fail
   long_desc: The maximum number of entries before any new entries
     are rejected with ENOSPC.
   default: 0
@@ -1986,8 +1986,8 @@ options:
 - name: subv_metrics_window_interval
   type: secs
   level: dev
-  desc: subvolume metrics sliding window interval, seconds
-  long_desc: interval in seconds to hold values in sliding window for subvolume metrics
+  desc: Subvolume metrics sliding window interval, seconds
+  long_desc: Interval in seconds to hold values in sliding window for subvolume metrics
   default: 30
   min: 30
   services:
@@ -1995,7 +1995,7 @@ options:
 - name: mds_dmclock_enable
   type: bool
   level: advanced
-  desc: enable MDS dmClock QoS scheduler
+  desc: Enable MDS dmClock QoS scheduler
   log_dest: This option can be configured when reservation, weight, and limit values are
     greater than zero.
   default: false
@@ -2004,7 +2004,7 @@ options:
 - name: mds_dmclock_reservation
   type: float
   level: advanced
-  desc: dmclock reservation for each MDS client
+  desc: Dmclock reservation for each MDS client
   default: 1000.0
   services:
   - mds
@@ -2013,7 +2013,7 @@ options:
 - name: mds_dmclock_weight
   type: float
   level: advanced
-  desc: dmclock weight for each MDS client
+  desc: Dmclock weight for each MDS client
   default: 1000.0
   services:
   - mds
@@ -2022,7 +2022,7 @@ options:
 - name: mds_dmclock_limit
   type: float
   level: advanced
-  desc: dmclock limit for each MDS client
+  desc: Dmclock limit for each MDS client
   default: 1000.0
   services:
   - mds
