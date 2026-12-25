@@ -47,7 +47,9 @@
 #include "Mgr.h"
 #include "DaemonHealthMetric.h" // for accessing DaemonState::daemon_health_metrics
 
+#include <chrono>
 #include <sstream>
+#include <thread>
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mgr
@@ -77,7 +79,8 @@ Mgr::Mgr(MonClient *monc_, const MgrMap& mgrmap,
   audit_clog(audit_clog_),
   initialized(false),
   initializing(false),
-  initialization_start_time(ceph::coarse_mono_clock::zero())
+  initialization_start_time(ceph::coarse_mono_clock::zero()),
+  exceeded_expiration(false)
 {
   cluster_state.set_objecter(objecter);
 }
@@ -89,10 +92,8 @@ Mgr::~Mgr()
 
 void Mgr::shutdown()
 {
-  if (initialized) {
-    AdminSocket *admin_socket = g_ceph_context->get_admin_socket();
-    admin_socket->unregister_commands(this);
-  }
+  AdminSocket *admin_socket = g_ceph_context->get_admin_socket();
+  admin_socket->unregister_commands(this);
 
   finisher.wait_for_empty();
   finisher.stop();
@@ -238,7 +239,6 @@ void Mgr::background_init(Context *completion)
   ceph_assert(!initializing);
   ceph_assert(!initialized);
   initializing = true;
-  initialization_start_time = ceph::coarse_mono_clock::now();
 
   finisher.start();
 
@@ -427,6 +427,19 @@ void Mgr::init()
     }
   }
   
+  // (Testing purposes only): Simulate a laggy init that happens before the python
+  // modules are started, i.e. while PyModuleRegistry::active_modules is still null.
+  // `mgr_init_delay` should always be set to 0 outside of testing scenarios.
+  // See "Test 5" in qa/workunits/mgr/test_mgr_module_loading_time.sh.
+  auto init_delay = g_conf().get_val<std::chrono::milliseconds>("mgr_init_delay");
+  if (init_delay > std::chrono::milliseconds{0}) {
+    dout(4) << "Delaying mgr init by " << init_delay
+            << " before starting python modules (testing only)..." << dendl;
+    lock.unlock();
+    std::this_thread::sleep_for(init_delay);
+    lock.lock();
+  }
+
   // assume finisher already initialized in background_init
   dout(4) << "starting python modules..." << dendl;
   py_module_registry->active_start(
@@ -434,6 +447,9 @@ void Mgr::init()
     pre_init_store, mon_allows_kv_sub,
     *monc, clog, audit_clog, *objecter,
     finisher, server);
+
+  // start clock only after `active_modules` is created
+  initialization_start_time = ceph::coarse_mono_clock::now();
 
   cluster_state.final_init();
 
@@ -722,7 +738,9 @@ Dispatcher::dispatch_result_t Mgr::ms_dispatch2(const ref_t<Message>& m)
 	auto msg = ref_cast<MKVData>(m);
 	monc->sub_got("kv:"s + msg->prefix, msg->version);
 	if (!msg->data.empty()) {
-	  if (initialized) {
+	  // Hand off as soon as ActivePyModules exists. `initialized` is too
+	  // late: pre_init_store is dead once active_start() has copied it.
+	  if (py_module_registry->is_active_running()) {
 	    py_module_registry->update_kv_data(
 	      msg->prefix,
 	      msg->incremental,
@@ -856,28 +874,38 @@ bool Mgr::got_mgr_map(const MgrMap& m)
 
 bool Mgr::exceeded_initialization_expiration()
 {
-  // initialization_start_time=0 when initialization hasn't started yet,
-  // so know we can't have exceeded the time expiration.
+  // initialization_start_time=0 when module loading hasn't started yet,
+  // so we know we can't have exceeded the time expiration.
   if (ceph::coarse_mono_clock::is_zero(initialization_start_time)) {
     return false;
   }
 
-  // Save the amount of time elapsed
-  auto time_elapsed = ceph::coarse_mono_clock::now() - initialization_start_time;
-  dout(20) << "time elapsed since mgr initialization: " << time_elapsed << dendl;
-
-  // Reset start time if the expiration time has been exceeded.
-  // Signal initialization=true so the mgr forcibly sends an "active" beacon
   auto expiration = g_conf().get_val<std::chrono::milliseconds>("mgr_module_load_expiration");
-  bool exceeded_expiration = time_elapsed > expiration;
+  auto time_elapsed = ceph::coarse_mono_clock::now() - initialization_start_time;
+  dout(20) << "time elapsed since mgr module loading began: " << time_elapsed << dendl;
+
+  // Once the expiration is exceeded, we use this latch (exceeded_expiration) to report
+  // accurately in case the runtime config (mgr_module_load_expiration) is adjusted before
+  // the mgr modules are fully initialized (initialized=true).
   if (exceeded_expiration) {
-    std::lock_guard l(lock);
-    initialization_start_time = ceph::coarse_mono_clock::zero();
-    initializing = false;
-    initialized = true;
+    dout(20) << "mgr module loading exceeded " << expiration
+             << "; reporting the mgr as available with modules still pending"
+             << dendl;
+    return true;
   }
 
-  return exceeded_expiration;
+  // Set the "exceeded_expiration" latch so the mgr knows to report itself "available"
+  // even though modules are still pending initialization.
+  if (time_elapsed > expiration) {
+    dout(1) << "mgr module loading exceeded " << expiration
+            << "; reporting the mgr as available with modules still pending"
+            << dendl;
+    std::lock_guard l(lock);
+    exceeded_expiration = true;
+    return true;
+  }
+
+  return false;
 }
 
 void Mgr::handle_mgr_digest(ref_t<MMgrDigest> m)
