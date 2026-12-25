@@ -472,10 +472,23 @@ ClientRequest::process_op(
   }
 
   DEBUGDPP("{}.{}: not completed, about to wait_scrub",
-	   *pg, *this, this_instance_id);
-  co_await ihref.enter_blocker(
-    *this, pg->scrubber, &decltype(pg->scrubber)::wait_scrub,
-    m->get_hobj());
+    *pg, *this, this_instance_id);
+  // A write must be registered with the scrubber synchronously after it passes
+  // wait_scrub() and until its log entry is in the projected log, so that a
+  // scrub reserving the range can wait for it (see ScrubReserveRange::run()).
+  std::optional<scrub::PGScrubber::write_token_t> write_token;
+  for (;;) {
+    co_await ihref.enter_blocker(
+      *this, pg->scrubber, &decltype(pg->scrubber)::wait_scrub,
+      m->get_hobj());
+    if (!op_info.may_write()) {
+      break;
+    }
+    write_token = pg->scrubber.try_enter_write(m->get_hobj());
+    if (write_token) {
+      break;
+    }
+  }
 
   DEBUGDPP("{}.{}: past scrub blocker, getting obc",
 	   *pg, *this, this_instance_id);
@@ -500,7 +513,7 @@ ClientRequest::process_op(
   DEBUGDPP("{}.{}: obc {} loaded and locked, calling do_process",
 	   *pg, *this, this_instance_id, obc_manager.get_obc()->obs);
   co_await do_process(
-    ihref, pg, obc_manager.get_obc(), this_instance_id
+    ihref, pg, obc_manager.get_obc(), this_instance_id, write_token
   );
 }
 
@@ -508,7 +521,8 @@ ClientRequest::interruptible_future<>
 ClientRequest::do_process(
   instance_handle_t &ihref,
   Ref<PG> pg, crimson::osd::ObjectContextRef obc,
-  unsigned this_instance_id)
+  unsigned this_instance_id,
+  std::optional<scrub::PGScrubber::write_token_t> &write_token)
 {
   LOG_PREFIX(ClientRequest::do_process);
   if (m->has_flag(CEPH_OSD_FLAG_PARALLELEXEC)) {
@@ -613,6 +627,7 @@ ClientRequest::do_process(
 	auto rep_tid = pg->shard_services.get_tid();
 	auto version = co_await pg->submit_error_log(
 	  m, op_info, obc, *ret, rep_tid);
+	write_token.reset();
 
 	all_completed = pg->complete_error_log(
 	  rep_tid, version);
@@ -623,6 +638,8 @@ ClientRequest::do_process(
       inb = ox.get_bytes_written();
       std::tie(submitted, all_completed) = co_await pg->submit_executer(
 	std::move(ox), m->ops);
+      // the log entry (if any) is now in projected_log
+      write_token.reset();
       co_await std::move(submitted);
     }
     co_await ihref.enter_stage<interruptor>(
