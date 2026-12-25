@@ -15,10 +15,7 @@ from ..plugins.ttl_cache import ttl_cache, ttl_cache_invalidator
 from ._paginate import ListPaginator
 from .ceph_service import CephService, SendCommandError
 
-try:
-    from typing import Dict, List, Optional
-except ImportError:
-    pass  # For typing only
+from typing import Dict, List, Optional
 
 
 RBD_FEATURES_NAME_MAPPING = {

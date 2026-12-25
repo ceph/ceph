@@ -40,10 +40,7 @@ from .ceph_service import CephService
 from .orchestrator import OrchClient
 from .service import RgwServiceManager
 
-try:
-    from typing import Any, Dict, List, Optional, Tuple, Union
-except ImportError:
-    pass  # For typing only
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -845,16 +842,6 @@ class RgwClient(RestClient):
             result = request(data=tags)  # type: ignore
         except RequestException as e:
             raise DashboardException(msg=str(e), component='rgw')
-        return result
-
-    @staticmethod
-    def _handle_rules(pairs):
-        result = defaultdict(list)
-        for key, value in pairs:
-            if key == 'Rule':
-                result['Rules'].append(value)
-            else:
-                result[key] = value
         return result
 
     @RestClient.api_get('/{bucket_name}?lifecycle')

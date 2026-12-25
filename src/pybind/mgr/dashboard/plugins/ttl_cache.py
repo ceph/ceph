@@ -11,10 +11,7 @@ from threading import RLock
 from time import time
 from typing import Any, Dict
 
-try:
-    from typing import Tuple
-except ImportError:
-    pass  # For typing only
+from typing import Tuple
 
 
 class TTLCache:
