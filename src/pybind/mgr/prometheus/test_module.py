@@ -1,3 +1,4 @@
+from collections import defaultdict
 from typing import Dict
 from unittest import TestCase, mock
 import errno
@@ -513,6 +514,40 @@ MOCK_HW_FULLREPORT = {
         },
     }
 }
+
+
+class OsdMetadataTest(TestCase):
+    def setUp(self):
+        self.module = mock.MagicMock(spec=Module)
+        self.module.log = mock.MagicMock()
+        self.module.metrics = defaultdict(mock.MagicMock)
+        self.module.orch_is_available.return_value = False
+        self.module.get_rgw_zone_ids.return_value = {}
+        self.module.get_service_list.return_value = {}
+        osd = {'weight': 1.0, 'up': 1, 'in': 1,
+               'public_addr': '10.0.0.1:6800/1', 'cluster_addr': '10.0.0.1:6801/1'}
+        data = {
+            'osd_map': {'flags': '', 'pools': [],
+                        'osds': [dict(osd, osd=0), dict(osd, osd=1)]},
+            'osd_map_crush': {'devices': [{'id': 0, 'class': 'ssd'},
+                                          {'id': 1, 'class': 'hdd'}]},
+            # osd.1's metadata has not reached the mgr yet
+            'osd_metadata': {'0': {'hostname': 'host0',
+                                   'osd_objectstore': 'bluestore',
+                                   'bluestore_bdev_dev_node': '/dev/sda',
+                                   'devices': 'sda'}},
+        }
+        self.module.get.side_effect = lambda what, mutable=False: data[what]
+
+    def test_metadata_read_once(self):
+        Module.get_metadata_and_osd_status(self.module)
+        self.module.get_metadata.assert_not_called()
+        self.module.get.assert_any_call('osd_metadata', mutable=True)
+        osd_metadata = self.module.metrics['osd_metadata'].set.call_args_list
+        self.assertEqual([c.args[1][1] for c in osd_metadata], ['osd.0'])
+        self.assertEqual(osd_metadata[0].args[1][3], 'ssd')
+        self.module.metrics['disk_occupation'].set.assert_called_once_with(
+            1, ('osd.0', '/dev/sda', '', '', 'host0', 'sda', 'N/A'))
 
 
 class HardwareMetricsTest(TestCase):
