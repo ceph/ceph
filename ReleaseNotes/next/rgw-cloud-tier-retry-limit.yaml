@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Lifecycle transition to a cloud storage class no longer deletes an
+          object, or replaces it with a stub, without uploading it when
+          `rgw_cloud_tier_retry_limit` is set to certain values above
+          `2147483647`. Such values were read as zero or a negative number. See
+          [issue 84402](https://tracker.ceph.com/issues/84402).
