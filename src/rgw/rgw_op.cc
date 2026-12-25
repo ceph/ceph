@@ -4488,14 +4488,12 @@ void RGWDeleteBucket::execute(optional_yield y)
     return;
   }
 
-  if (own_bucket) {
-    op_ret = rgw_remove_sse_s3_bucket_key(s, y);
-    if (op_ret != 0) {
-        // do nothing; it will already have been logged
-    }
-  }
-
   op_ret = s->bucket->remove(this, false, y);
+  if (op_ret == 0 && own_bucket) {
+    // the objects need the key for as long as the bucket exists. errors are
+    // already logged
+    std::ignore = rgw_remove_sse_s3_bucket_key(s, y);
+  }
   if (op_ret < 0 && op_ret == -ECANCELED) {
       // lost a race, either with mdlog sync or another delete bucket operation.
       // in either case, we've already called ctl.bucket->unlink_bucket()
