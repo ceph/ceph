@@ -2,6 +2,9 @@ overrides:
   ceph:
     log-ignorelist:
       - Replacing daemon mds
+      # TestGhostSessionCleanup netns-kills the holding client; MDS then
+      # logs this when it auto-evicts the unresponsive session.
+      - evicting unresponsive client
 tasks:
 - cephfs_test_runner:
     fail_on_skip: false
