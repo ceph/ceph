@@ -254,6 +254,18 @@ cursorgen(std::optional<std::string> cursor_) {
   return { *gen_id, std::string{cursor} };
 }
 
+/// Return true if `cursor` points into an older generation than `head`.
+///
+/// A listing that starts at `cursor` has to cross at least one generation
+/// boundary before it can reach `head`, so an empty listing from `cursor`
+/// does not mean that everything up to `head` has been listed. A cursor
+/// without a generation prefix, an empty cursor included, refers to
+/// generation 0.
+inline bool cursor_gen_behind(const std::string& cursor,
+                              const std::string& head) {
+  return cursorgen(cursor).first < cursorgen(head).first;
+}
+
 class LazyFIFO {
   neorados::RADOS r;
   const std::string oid;
