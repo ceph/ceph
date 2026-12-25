@@ -3039,7 +3039,33 @@ void MDCache::handle_mds_failure(mds_rank_t who)
   dout(10) << " rejoin_weak_applied " << rejoin_weak_applied << dendl;
   dout(10) << " rejoin_ack_gather " << rejoin_ack_gather << dendl;
 
- 
+  // Forget the caps that the failed mds exported to us. Its replacement sends
+  // its own list, and must not be acked for caps that aren't in there.
+  uint64_t count = 0, dropped = 0;
+  for (auto p = cap_imports.begin(); p != cap_imports.end(); ) {
+    if (!(++count % mds->heartbeat_reset_grace())) {
+      mds->heartbeat_reset();
+    }
+
+    auto& clients = p->second;
+    for (auto q = clients.begin(); q != clients.end(); ) {
+      dropped += q->second.erase(who);
+      if (q->second.empty()) {
+	q = clients.erase(q);
+      } else {
+	++q;
+      }
+    }
+    if (clients.empty()) {
+      p = cap_imports.erase(p);
+    } else {
+      ++p;
+    }
+  }
+  if (dropped) {
+    dout(10) << " dropped " << dropped << " cap imports from mds." << who << dendl;
+  }
+
   // tell the migrator too.
   migrator->handle_mds_failure_or_stop(who);
 
@@ -5630,14 +5656,16 @@ void MDCache::rejoin_open_ino_finish(inodeno_t ino, int ret)
   } else if (ret == mds->get_nodeid()) {
     ceph_assert(get_inode(ino));
   } else {
+    // handle_mds_failure() may have dropped it while we were opening the inode
     auto p = cap_imports.find(ino);
-    ceph_assert(p != cap_imports.end());
-    for (auto q = p->second.begin(); q != p->second.end(); ++q) {
-      ceph_assert(q->second.count(MDS_RANK_NONE));
-      ceph_assert(q->second.size() == 1);
-      rejoin_export_caps(p->first, q->first, q->second[MDS_RANK_NONE], ret);
+    if (p != cap_imports.end()) {
+      for (auto q = p->second.begin(); q != p->second.end(); ++q) {
+	ceph_assert(q->second.count(MDS_RANK_NONE));
+	ceph_assert(q->second.size() == 1);
+	rejoin_export_caps(p->first, q->first, q->second[MDS_RANK_NONE], ret);
+      }
+      cap_imports.erase(p);
     }
-    cap_imports.erase(p);
   }
 
   ceph_assert(cap_imports_num_opening > 0);

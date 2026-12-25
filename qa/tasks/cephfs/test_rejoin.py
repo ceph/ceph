@@ -1,7 +1,8 @@
 """
 Regressions for MDS rejoin across rank recovery:
-https://tracker.ceph.com/issues/80402 (TestRejoinGather) and
-https://tracker.ceph.com/issues/80407 (TestCacheRejoin).
+https://tracker.ceph.com/issues/80402 (TestRejoinGather),
+https://tracker.ceph.com/issues/80407 and
+https://tracker.ceph.com/issues/84510 (TestCacheRejoin).
 """
 import logging
 from io import StringIO
@@ -351,6 +352,130 @@ class TestCacheRejoin(CephFSTestCase):
         # replica it drops instead of acking (debug mds >= 10).
         self.assertGreater(self._mds_log_count(R_RANK, "dropping stale replica"),
                            0, "R never dropped a stale replica, so the race was missed")
+
+    def test_rejoin_ack_stale_cap_imports(self):
+        """
+        Regression test for https://tracker.ceph.com/issues/84510
+
+        A rank that restarts while another rank is in rejoin must not be
+        acked for caps that only its previous instance exported.
+
+        The inode of d is auth on rank 0 and its dirfrag is pinned to rank 1,
+        so the client gets a cap on d from both ranks. Rank 0 is failed and
+        its replacement is held in rejoin. Then rank 1 is failed twice:
+
+        - the first replacement hears about the cap on d from the client and
+          exports it to rank 0,
+        - the client is cut off before the second one comes up, so that one
+          doesn't know about the cap and has nothing to export for d.
+
+        Rank 0 used to hang on to what the first replacement had exported and
+        put d in the rejoin ack for the second one, which then crashed in
+        handle_cache_rejoin_ack() with std::out_of_range.
+        """
+        defer = 'mds_defer_rejoin_send_for_testing'
+
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        # Evicting the client from rank 1 shouldn't take away its session on
+        # rank 0 as well, which is what happens when it gets blocklisted.
+        self.config_set('mds', 'mds_session_blocklist_on_evict', 'false')
+        self.addCleanup(self.config_rm, 'mds', 'mds_session_blocklist_on_evict')
+
+        # Keep d open, a client drops the caps it has no use for when it
+        # reconnects. Only use directories, so that there's no file that
+        # needs its size recovered once the client is gone.
+        holder = self.mount_a.open_dir_background("d")
+        try:
+            # an empty directory isn't exported for a pin
+            self.mount_a.run_shell(["mkdir", "d/sub"])
+            self.mount_a.setfattr("d", "ceph.dir.pin", "1")
+            self._wait_subtrees([('/d', 1)], status=status, rank="all")
+            ino = self.mount_a.path_to_ino("d")
+            client_id = self.mount_a.get_global_id()
+
+            # This one is handled by rank 1 and the reply has the inode of d
+            # in it, and that comes with a cap.
+            self.mount_a.run_shell(["mkdir", "d/sub2"])
+            inode = self.fs.rank_tell(["dump", "inode", str(ino)], rank=1)
+            self.assertFalse(inode['is_auth'])
+            self.assertIn(client_id,
+                          [c['client_id'] for c in inode['client_caps']])
+
+            # Nothing should be left for the client to replay
+            for rank in (0, 1):
+                self.fs.rank_tell(["flush", "journal"], rank=rank)
+
+            # No way to tell which standby picks up rank 0, so set it on all
+            standbys = self.fs.get_standby_daemons()
+            self.assertTrue(standbys)
+            for name in standbys:
+                self.config_set(f'mds.{name}', defer, 'true')
+                self.addCleanup(self.config_rm, f'mds.{name}', defer)
+
+            # With its own rejoins held back, rank 0 takes in the rejoins from
+            # rank 1 but doesn't act on them.
+            self.fs.rank_fail(rank=0)
+            self.fs.wait_for_state('up:rejoin', rank=0, timeout=120)
+            auth = self.fs.get_rank(rank=0)['name']
+            self.assertIn(auth, standbys)
+            self._wait_rejoin_gather(auth)
+            for name in standbys - {auth}:
+                self.config_rm(f'mds.{name}', defer)
+
+            # The first replacement exports the cap on d
+            self.fs.rank_fail(rank=1)
+            self.fs.wait_for_state('up:rejoin', rank=1, timeout=120)
+            self._wait_rejoin_gather(auth)
+            claim = f"claiming cap import {ino:#x} client.{client_id}"
+            self.wait_until_true(lambda: self._mds_log_count(0, claim) > 0,
+                                 timeout=30, period=1)
+            claims = self._mds_log_count(0, claim)
+
+            # The second one can't, since the client doesn't reconnect. Evict
+            # the client to not wait for the reconnect timeout.
+            self.mount_a.kill()
+            self.fs.rank_fail(rank=1)
+            self.fs.wait_for_state('up:reconnect', rank=1, timeout=120)
+            self.fs.rank_asok(['session', 'evict', str(client_id)], rank=1)
+            self.fs.wait_for_state('up:rejoin', rank=1, timeout=120)
+            self._wait_rejoin_gather(auth)
+            self.assertEqual(self._mds_log_count(0, claim), claims,
+                             "the second replacement exported the cap on d too")
+
+            gids = {r['rank']: r['gid'] for r in self.fs.get_ranks()}
+            self.assertEqual(sorted(gids), [0, 1])
+
+            # Let rank 0 go. It acks rank 1, and both should become active.
+            self.config_rm(f'mds.{auth}', defer)
+
+            def recovered():
+                ranks = {r['rank']: r for r in self.fs.get_ranks()}
+                self.assertEqual({k: r['gid'] for k, r in ranks.items()}, gids,
+                                 "an MDS went away when rank 0 sent its rejoin acks")
+                return all(r['state'] == 'up:active' for r in ranks.values())
+            self.wait_until_true(recovered, timeout=180, period=1)
+        finally:
+            # The mount can't be cleaned up as long as it's cut off
+            self.mount_a.resume_netns()
+            self.mount_a.kill_background(holder)
+            self.mount_a.kill_cleanup()
+
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["ls", "d/sub", "d/sub2"])
+
+    def _wait_rejoin_gather(self, name):
+        """
+        Wait for mds.`name`, which is in rejoin, to have the rejoins from all
+        the other ranks.
+        """
+        def gathered():
+            status = self.fs.mds_asok(['status'], mds_id=name)
+            # The FSMap can say rejoin a bit before the MDS gets there
+            rejoin = status.get('rejoin_status')
+            return rejoin is not None and rejoin['rejoin_gather'] == ""
+        self.wait_until_true(gathered, timeout=60, period=1)
 
     def _mds_log_count(self, rank, pattern):
         """
