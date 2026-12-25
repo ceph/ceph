@@ -12,13 +12,18 @@ import { FOO_USERSGROUPS } from '../smb-usersgroups-form/smb-usersgroups-form.co
 import { of } from 'rxjs';
 import { By } from '@angular/platform-browser';
 import { USER } from '~/app/shared/constants/app.constants';
-import { SMB_CEPHFS_CONTEXT, SMB_CONTEXT } from '~/app/shared/constants/smb.constant';
+import {
+  SMB_CEPHFS_CONTEXT,
+  SMB_CONTEXT,
+  SMB_RGW_CONTEXT,
+  SmbContext
+} from '~/app/shared/constants/smb.constant';
 
 describe('SmbClusterFormComponent', () => {
   let component: SmbClusterFormComponent;
   let fixture: ComponentFixture<SmbClusterFormComponent>;
 
-  beforeEach(async () => {
+  const setup = async (ctx: SmbContext = SMB_CEPHFS_CONTEXT) => {
     await TestBed.configureTestingModule({
       imports: [
         BrowserAnimationsModule,
@@ -32,12 +37,16 @@ describe('SmbClusterFormComponent', () => {
         ComboBoxModule
       ],
       declarations: [SmbClusterFormComponent],
-      providers: [{ provide: SMB_CONTEXT, useValue: SMB_CEPHFS_CONTEXT }]
+      providers: [{ provide: SMB_CONTEXT, useValue: ctx }]
     }).compileComponents();
 
     fixture = TestBed.createComponent(SmbClusterFormComponent);
     component = fixture.componentInstance;
     fixture.detectChanges();
+  };
+
+  beforeEach(async () => {
+    await setup();
   });
 
   it('should create', () => {
@@ -129,6 +138,41 @@ describe('SmbClusterFormComponent', () => {
     component.smbForm.get('client_compat').setValue(false);
     const request = (component as any).buildRequest();
     expect(request.cluster_resource.client_compat).toBe(CLIENT_COMPAT.Default);
+  });
+
+  it('should detect cephfs backend', () => {
+    expect(component.isCephfs).toBe(true);
+  });
+
+  describe('rgw smb', () => {
+    beforeEach(async () => {
+      TestBed.resetTestingModule();
+      await setup(SMB_RGW_CONTEXT);
+    });
+
+    it('should detect rgw backend', () => {
+      expect(component.isCephfs).toBe(false);
+    });
+
+    it('should not include client_compat in the request', () => {
+      component.smbForm.get('auth_mode').setValue(AUTHMODE.ActiveDirectory);
+      component.smbForm.get('domain_settings').setValue('test-realm');
+      component.smbForm.get('cluster_id').setValue('cluster-id');
+      const request = (component as any).buildRequest();
+      expect(request.cluster_resource.client_compat).toBeUndefined();
+    });
+
+    it('should preserve client_compat on edit', () => {
+      component.isEdit = true;
+      component.clusterResponse = {
+        client_compat: CLIENT_COMPAT.MacOS
+      } as any;
+      component.smbForm.get('auth_mode').setValue(AUTHMODE.ActiveDirectory);
+      component.smbForm.get('domain_settings').setValue('test-realm');
+      component.smbForm.get('cluster_id').setValue('cluster-id');
+      const request = (component as any).buildRequest();
+      expect(request.cluster_resource.client_compat).toBe(CLIENT_COMPAT.MacOS);
+    });
   });
 
   it('should delete domain', () => {

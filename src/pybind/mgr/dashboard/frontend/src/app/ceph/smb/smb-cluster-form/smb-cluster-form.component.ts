@@ -20,7 +20,7 @@ import {
   ClientCompat
 } from '../smb.model';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
-import { SMB_CONTEXT } from '~/app/shared/constants/smb.constant';
+import { SMB_CONTEXT, StorageBackend } from '~/app/shared/constants/smb.constant';
 import { Icons } from '~/app/shared/enum/icons.enum';
 
 import { FormArray, FormControl, UntypedFormControl, Validators } from '@angular/forms';
@@ -51,6 +51,7 @@ export class SmbClusterFormComponent extends CdForm implements OnInit {
   private readonly ctx = inject(SMB_CONTEXT);
   private readonly clusterPath = `${this.ctx.basePath}/cluster`;
   private readonly usersGroupsPath = `${this.ctx.basePath}/standalone`;
+  readonly isCephfs = this.ctx.backend === StorageBackend.CEPHFS;
   smbForm: CdFormGroup;
   hostsAndLabels$: Observable<{ hosts: any[]; labels: any[] }>;
   hasOrchestrator: boolean;
@@ -379,10 +380,15 @@ export class SmbClusterFormComponent extends CdForm implements OnInit {
       requestModel.cluster_resource.clustering = rawFormValue.clustering.toLowerCase();
     }
 
-    const clientCompat: ClientCompat = rawFormValue.client_compat
-      ? CLIENT_COMPAT.MacOS
-      : CLIENT_COMPAT.Default;
-    requestModel.cluster_resource.client_compat = clientCompat;
+    if (this.isCephfs) {
+      const clientCompat: ClientCompat = rawFormValue.client_compat
+        ? CLIENT_COMPAT.MacOS
+        : CLIENT_COMPAT.Default;
+      requestModel.cluster_resource.client_compat = clientCompat;
+    } else if (this.isEdit && this.clusterResponse?.client_compat) {
+      // Control is hidden on RGW; preserve loaded value so CephFS shares keep macOS compat
+      requestModel.cluster_resource.client_compat = this.clusterResponse.client_compat;
+    }
 
     if (rawFormValue.placement?.count) {
       requestModel.cluster_resource.count = rawFormValue.placement.count;
