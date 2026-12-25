@@ -980,6 +980,10 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         self.ceph_volume: CephVolume = CephVolume(self)
 
         self.last_stray_daemon_check: Optional[datetime.datetime] = None
+        # stray daemon name -> host, as of the last check
+        self.stray_daemons: Dict[str, str] = {}
+        # hosts of the daemons the last check found stray for the first time
+        self.new_stray_daemon_hosts: Set[str] = set()
 
     def shutdown(self) -> None:
         self.log.debug('shutdown')
