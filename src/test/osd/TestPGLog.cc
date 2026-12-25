@@ -4305,6 +4305,41 @@ TEST_F(PGLogTest, reset_complete_to_empty_log_and_need_beyond_head) {
   }
 }
 
+// A PG activates with an empty log and objects older than the tail still
+// missing, then takes writes before they are recovered.
+TEST_F(PGLogTest, recover_got_after_writes_to_empty_log) {
+  for (bool ec : {true, false}) {
+    clear();
+    log.tail = log.head = eversion_t(10, 20);
+    log.skip_can_rollback_to_to_head();
+    std::vector<hobject_t> objs;
+    for (unsigned i = 0; i < 4; ++i) {
+      objs.push_back(mk_obj(i + 1));
+      missing.add(objs.back(), eversion_t(9, 11 + i), eversion_t(), false);
+    }
+    pg_info_t info;
+    info.last_update = eversion_t(10, 20);
+    info.last_complete = eversion_t(9, 10);
+    activate_not_complete(info, ec);
+    for (unsigned i = 0; i < 3; ++i) {
+      info.last_update = eversion_t(10, 21 + i);
+      add(mk_ple_mod(mk_obj(10 + i), info.last_update, eversion_t(9, 1)));
+    }
+    for (unsigned i = 0; i < objs.size(); ++i) {
+      recover_got(objs[i], eversion_t(9, 11 + i), info);
+      // PeeringState::recover_got asserts last_complete == last_update when
+      // complete_to is at the end of a non-empty log
+      EXPECT_EQ(missing.have_missing(), log.complete_to != log.log.end())
+        << "ec " << ec << " recovered " << i + 1;
+      if (missing.have_missing()) {
+        EXPECT_LT(info.last_complete, missing.get_oldest_need());
+      } else {
+        EXPECT_EQ(info.last_update, info.last_complete);
+      }
+    }
+  }
+}
+
 // Rebuilding the missing set of a zone-1 shard with the pool matches
 // written_shards by relative id.
 TEST_F(PGLogTestRebuildMissing, read_log_and_missing_rebuild_zone1_shard) {
