@@ -56,6 +56,26 @@ class SSLCerts:
         root_builder = root_builder.add_extension(
             x509.BasicConstraints(ca=True, path_length=None), critical=True,
         )
+        # Strict X.509 verification (OpenSSL's X509_V_FLAG_X509_STRICT, which
+        # Python enables by default since 3.13) rejects a CA certificate
+        # without a key usage extension or a subject key identifier.
+        root_builder = root_builder.add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        root_builder = root_builder.add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(root_public_key), critical=False,
+        )
 
         self.root_cert = root_builder.sign(
             private_key=self.root_key, algorithm=hashes.SHA256(), backend=default_backend()
@@ -114,6 +134,7 @@ class SSLCerts:
         )
         builder = builder.add_extension(x509.BasicConstraints(
             ca=False, path_length=None), critical=True,)
+        builder = self._add_key_identifiers(builder, public_key)
 
         cert = builder.sign(private_key=self.root_key,
                             algorithm=hashes.SHA256(), backend=default_backend())
@@ -168,6 +189,7 @@ class SSLCerts:
             # Retain the original basic constraints
             basic_constraints = old_certificate.extensions.get_extension_for_class(x509.BasicConstraints)
             builder = builder.add_extension(basic_constraints.value, critical=basic_constraints.critical)
+            builder = self._add_key_identifiers(builder, new_private_key.public_key())
 
             # Sign the new certificate
             renewed_cert = builder.sign(private_key=self.root_key, algorithm=hashes.SHA256(), backend=default_backend())
@@ -184,6 +206,27 @@ class SSLCerts:
 
         except Exception as e:
             raise SSLConfigException(f"Failed to renew certificate: {e}")
+
+    def _add_key_identifiers(
+        self,
+        builder: x509.CertificateBuilder,
+        public_key: Any,
+    ) -> x509.CertificateBuilder:
+        # Strict X.509 verification rejects a certificate signed by another
+        # one unless it names its issuer's key with an authority key
+        # identifier. It has to match the root's subject key identifier, so
+        # reuse that one when the root carries it. A root generated before
+        # roots had one gets the identifier derived from its public key, which
+        # is how SubjectKeyIdentifier.from_public_key() computes it too.
+        try:
+            root_ski = self.root_cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+            aki = x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(root_ski.value)
+        except x509.ExtensionNotFound:
+            aki = x509.AuthorityKeyIdentifier.from_issuer_public_key(self.root_cert.public_key())
+        builder = builder.add_extension(aki, critical=False)
+        builder = builder.add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False)
+        return builder
 
     def get_root_cert(self) -> str:
         try:
