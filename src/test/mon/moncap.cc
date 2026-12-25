@@ -473,6 +473,47 @@ TEST(MonCap, ProfileRBD) {
                               }, true, false, false, {}));
 }
 
+TEST(MonCap, ProfileRBDBlocklist) {
+  EntityName name;
+  name.from_str("client.rbd");
+  const string addr = "192.0.2.10:0/1234";
+
+  struct {
+    const char *command;
+    map<string, string> args;
+    bool allowed;
+  } tests[] = {
+    { "osd blocklist", {{"blocklistop", "add"}, {"addr", addr}}, true },
+    { "osd blacklist", {{"blacklistop", "add"}, {"addr", addr}}, true },
+    { "osd blocklist", {{"blocklistop", "rm"}, {"addr", addr}}, false },
+    { "osd blacklist", {{"blacklistop", "rm"}, {"addr", addr}}, false },
+    { "osd blocklist", {{"blacklistop", "add"}, {"addr", addr}}, false },
+    { "osd blacklist", {{"blocklistop", "add"}, {"addr", addr}}, false },
+    { "osd blocklist", {{"addr", addr}}, false },
+    { "osd blacklist", {{"addr", addr}}, false },
+    { "osd blocklist clear", {}, false },
+    { "osd blacklist clear", {}, false },
+  };
+  for (const char *profile : {"profile rbd", "profile rbd-read-only",
+                              "profile rbd-mirror",
+                              "profile rbd-mirror-peer"}) {
+    MonCap cap;
+    ASSERT_TRUE(cap.parse(profile, NULL));
+    for (const auto& t : tests) {
+      string args;
+      for (const auto& [k, v] : t.args) {
+        args += " " + k + "=" + v;
+      }
+      EXPECT_EQ(t.allowed, cap.is_capable(nullptr, name, "osd", t.command,
+                                          t.args, true, true, false, {}))
+        << profile << ": " << t.command << args;
+    }
+    EXPECT_TRUE(cap.is_capable(nullptr, name, "osd", "osd blocklist ls", {},
+                               true, false, false, {}))
+      << profile;
+  }
+}
+
 TEST(MonCap, ProfileRBDMirror) {
   MonCap cap;
   ASSERT_FALSE(cap.is_allow_all());
