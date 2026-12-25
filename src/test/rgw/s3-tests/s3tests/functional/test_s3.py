@@ -4003,6 +4003,7 @@ def test_bucket_get_location():
     if location_constraint == "":
         location_constraint = None
     assert response['LocationConstraint'] == location_constraint
+    assert response['ResponseMetadata']['HTTPHeaders']['content-type'] == 'application/xml'
 
 @pytest.mark.fails_on_dbstore
 def test_bucket_create_exists_nonowner():
@@ -4086,6 +4087,7 @@ def test_bucket_acl_default():
 
     assert response['Owner']['DisplayName'] == display_name
     assert response['Owner']['ID'] == user_id
+    assert response['ResponseMetadata']['HTTPHeaders']['content-type'] == 'application/xml'
 
     grants = response['Grants']
     check_grants(
@@ -13461,6 +13463,7 @@ def test_set_get_del_bucket_policy():
     response = client.get_bucket_policy(Bucket=bucket_name)
     response_policy = response['Policy']
     assert policy_document == response_policy
+    assert response['ResponseMetadata']['HTTPHeaders']['content-type'] == 'application/json'
 
     client.delete_bucket_policy(Bucket=bucket_name)
 
