@@ -493,10 +493,10 @@ trying to connect to Ceph daemons. For example::
 
 It might also be necessary to add rules to iptables on your Ceph hosts to
 ensure that clients are able to access the TCP ports associated with your
-Monitors (default: port 6789) and OSDs (default: 6800 through 7568). For
-example::
+Monitors (default: ports 3300 and 6789) and OSDs (default: 6800 through 7568).
+For example::
 
-    iptables -A INPUT -m multiport -p tcp -s {ip-address}/{netmask} --dports 6789,6800:7568 -j ACCEPT
+    iptables -I INPUT -m multiport -p tcp -s {ip-address}/{netmask} --dports 3300,6789,6800:7568 -j ACCEPT
 
 
 Monitor Store Failures
@@ -527,7 +527,7 @@ If Monitor backups are enabled, backups can be found in the configured
 
 In containerized deployments, run this from inside the Monitor
 container (``cephadm shell --name mon.<id>``), or install
-``ceph-common`` on the host.
+``ceph-mon`` on the host.
 
 This invokes the RocksDB ``BackupEngine`` to enumerate the logical
 backup versions at the path. Output looks like::
@@ -672,11 +672,14 @@ to recover the Monitors:
 
   # make a backup of the corrupted store.db just in case!  repeat for
   # all Monitors.
-  mv /var/lib/ceph/mon/mon.foo/store.db /var/lib/ceph/mon/mon.foo/store.db.corrupted
+  # In a cephadm cluster, the Monitor directory on the host is
+  # /var/lib/ceph/<fsid>/mon.foo. There, give store.db the owner and
+  # group of that directory, not ceph:ceph.
+  mv /var/lib/ceph/mon/ceph-foo/store.db /var/lib/ceph/mon/ceph-foo/store.db.corrupted
 
   # move rebuild store.db into place.  repeat for all Monitors.
-  mv $ms/store.db /var/lib/ceph/mon/mon.foo/store.db
-  chown -R ceph:ceph /var/lib/ceph/mon/mon.foo/store.db
+  mv $ms/store.db /var/lib/ceph/mon/ceph-foo/store.db
+  chown -R ceph:ceph /var/lib/ceph/mon/ceph-foo/store.db
 
 This script performs the following steps:
 

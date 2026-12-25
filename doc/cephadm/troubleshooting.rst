@@ -572,7 +572,7 @@ from the monmap by following these steps:
    .. prompt:: bash #
 
       ssh {mon-host}
-      cephadm enter --name {mon.hostname}
+      cephadm shell --name {mon.hostname}
 
 #. Follow the steps in :ref:`rados-mon-remove-from-unhealthy`.
 
@@ -788,7 +788,7 @@ packages. To debug a core file captured by systemd, run the following:
 
    .. prompt:: bash #
 
-      cephadm shell --mount /var/lib/system/coredump
+      cephadm shell --mount /var/lib/systemd/coredump
 
 #. From within the shell session, run the following commands:
 
@@ -798,11 +798,14 @@ packages. To debug a core file captured by systemd, run the following:
 
    .. prompt:: bash #
 
-      unzstd /var/lib/systemd/coredump/core.ceph-*.zst
+      unzstd /mnt/coredump/core.ceph-*.zst
 
    .. prompt:: bash #
 
-      gdb /usr/bin/ceph-mon /mnt/coredump/core.ceph-*.zst
+      gdb /usr/bin/ceph-mon /mnt/coredump/<core-file>
+
+   Replace ``<core-file>`` with the name of the decompressed core file, which
+   is the name of the ``.zst`` file without its ``.zst`` suffix.
 
 #. Run debugger commands at gdb's prompt:
 
@@ -857,7 +860,7 @@ previously described, run:
 
 .. prompt:: bash #
 
-    cephadm --image ceph:debugging shell --mount /var/lib/system/coredump
+    cephadm --image ceph:debugging shell --mount /var/lib/systemd/coredump
 
 
 Debugging Live Processes

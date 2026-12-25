@@ -78,9 +78,15 @@ each placement group mapped to the first OSD (see ``ceph pg dump``), you can
 force the first OSD to notice the placement groups it needs by running a
 command of the following form:
 
+.. warning:: This command recreates a lost PG. Ceph then stops trying to
+   recover the data of that PG, and that data is permanently lost. Run it only
+   if you are certain that all copies of the PG are lost.
+
 .. prompt:: bash #
 
-   ceph osd force-create-pg <pgid>
+   ceph osd force-create-pg <pgid> [--yes-i-really-mean-it]
+
+The command is refused unless ``--yes-i-really-mean-it`` is passed.
 
 
 CRUSH Map Errors
@@ -197,7 +203,9 @@ anyway, run a command of the following form:
 
 .. prompt:: bash #
 
-   ceph osd lost 1
+   ceph osd lost {osd-id} [--yes-i-really-mean-it]
+
+The command is refused unless ``--yes-i-really-mean-it`` is passed.
 
 Recovery will proceed.
 
@@ -335,10 +343,10 @@ mark the "unfound" objects as "lost", run a command of the following form:
 
 .. prompt:: bash #
 
-   ceph pg 2.5 mark_unfound_lost revert|delete
+   ceph pg 2.4 mark_unfound_lost {mode}
 
-Here the final argument (``revert|delete``) specifies how the cluster should
-deal with lost objects.
+Here the final argument (``revert`` or ``delete``) specifies how the cluster
+should deal with lost objects.
 
 The ``delete`` option will cause the cluster to forget about them entirely.
 
@@ -779,8 +787,8 @@ OSDs residing on the same host by running the following commands:
 
 .. prompt:: bash #
 
-   ceph osd erasure-code-profile set myprofile crush-failure-domain=osd
-   ceph osd pool create erasurepool erasure myprofile
+   ceph osd erasure-code-profile set myprofile-osd crush-failure-domain=osd
+   ceph osd pool create erasurepool-osd erasure myprofile-osd
 
 
 CRUSH Gives up too Soon

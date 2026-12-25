@@ -863,7 +863,9 @@ ____________
 One or more cluster flags of interest have been set. These flags include:
 
 * ``full``: The cluster is flagged as full and cannot serve writes.
-* ``pauserd``, ``pausewr``: There are paused reads or writes.
+* ``pauserd``, ``pausewr``: There are paused reads or writes. Both flags are
+  set together by ``ceph osd set pause`` and cleared together by
+  ``ceph osd unset pause``.
 * ``noup``: OSDs are not allowed to start.
 * ``nodown``: OSD failure reports are being ignored, which means that the
   monitors will not mark OSDs ``down``.
@@ -873,7 +875,7 @@ One or more cluster flags of interest have been set. These flags include:
   configured interval.
 * ``nobackfill``, ``norecover``, ``norebalance``: Recovery or data
   rebalancing is suspended.
-* ``noscrub``, ``nodeep_scrub``: Scrubbing is disabled.
+* ``noscrub``, ``nodeep-scrub``: Scrubbing is disabled.
 * ``notieragent``: Cache-tiering activity is suspended.
 
 With the exception of ``full``, these flags can be set or cleared by running the
@@ -968,11 +970,8 @@ No pre-Luminous v12.y.z OSDs are running, but the ``sortbitwise`` flag has not
 been set.
 
 The ``sortbitwise`` flag must be set in order for OSDs running Luminous v12.y.z
-or newer to start. To safely set the flag, run the following command:
-
-.. prompt:: bash #
-
-   ceph osd set sortbitwise
+or newer to start. The Monitors set this flag when they create a cluster, and
+``ceph osd set`` no longer accepts it.
 
 OSD_UPGRADE_FINISHED
 ____________________
@@ -1291,13 +1290,19 @@ can lead to the OSD(s) crashing in the future.
 
 The OSDs that have this inconsistency should be destroyed and reprovisioned. Be
 very careful to execute this procedure on only one OSD at a time, so as to
-minimize the risk of losing any data. To execute this procedure, where ``$N``
-is the OSD that has the inconsistency, run the following commands:
+minimize the risk of losing any data. ``ceph osd destroy`` refuses an OSD that
+is not ``down``, so the procedure stops the OSD before it destroys it. On a
+cluster managed by cephadm, do not use this procedure, because
+``ceph-volume lvm create`` runs ``systemctl start ceph-osd@$N``, outside
+cephadm. Instead, run ``ceph orch osd rm $N --replace --zap``. See
+:ref:`cephadm-replacing-an-osd`. On other clusters, run the following
+commands, where ``$N`` is the OSD that has the inconsistency:
 
 .. prompt:: bash #
 
    ceph osd out osd.$N
    while ! ceph osd safe-to-destroy osd.$N ; do sleep 1m ; done
+   systemctl stop ceph-osd@$N
    ceph osd destroy osd.$N
    ceph-volume lvm zap /path/to/device
    ceph-volume lvm create --osd-id $N --data /path/to/device
@@ -2027,7 +2032,7 @@ you can label the pool by running the following low-level command:
 
 .. prompt:: bash #
 
-   ceph osd pool application enable foo
+   ceph osd pool application enable <poolname> foo
 
 For more information, see :ref:`associate-pool-to-application`.
 
@@ -2518,7 +2523,7 @@ To re-enable telemetry (and silence the alert), run the following command:
 
 .. prompt:: bash #
 
-   ceph telemetry on
+   ceph telemetry on --license sharing-1-0
 
 To disable telemetry (and silence the alert), run the following command:
 
@@ -2552,7 +2557,7 @@ form:
 
 .. prompt:: bash #
 
-   ceph auth <entity-name> <daemon-type> <caps> [<daemon-type> <caps> ...]
+   ceph auth caps <entity-name> <daemon-type> <caps> [<daemon-type> <caps> ...]
 
 For more information about auth capabilities, see :ref:`user-management`.
 
