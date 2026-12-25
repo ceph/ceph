@@ -143,7 +143,7 @@ describe('HostsComponent', () => {
           }
         ],
         cpu_count: 2,
-        cpu_cores: 1,
+        cpu_cores: 12,
         memory_total_kb: 1024,
         hdd_count: 4,
         hdd_capacity_bytes: 1024,
@@ -165,7 +165,9 @@ describe('HostsComponent', () => {
     expect(component.hosts[0]['raw_capacity']).toEqual(2048);
     expect(component.hosts[0]['hdd_count']).toEqual(4);
     expect(component.hosts[0]['flash_count']).toEqual(4);
-    expect(component.hosts[0]['cpu_cores']).toEqual(1);
+    expect(component.hosts[0]['cpu_cores']).toEqual(12);
+    // the Cores column shows every core of the host, not the cores of one CPU
+    expect(component.hosts[0]['cpu_cores_total']).toEqual(24);
     expect(component.hosts[0]['nic_count']).toEqual(1);
   });
 
@@ -219,7 +221,7 @@ describe('HostsComponent', () => {
     expect(spans[8].textContent).toBe('-');
   });
 
-  it('should test if memory/raw capacity columns shows N/A if facts are available but in fetching state', () => {
+  it('should test if cores/memory/raw capacity columns show - if facts are available but in fetching state', () => {
     const features = [OrchestratorFeature.HOST_FACTS];
     let hostPayload: any[];
     hostPayload = [
@@ -232,7 +234,7 @@ describe('HostsComponent', () => {
           }
         ],
         cpu_count: 2,
-        cpu_cores: 1,
+        cpu_cores: undefined,
         memory_total_kb: undefined,
         hdd_count: 4,
         hdd_capacity_bytes: undefined,
@@ -248,8 +250,19 @@ describe('HostsComponent', () => {
     fixture.detectChanges();
 
     component.getHosts(new CdTableFetchDataContext(() => undefined));
+    fixture.detectChanges();
+    expect(component.hosts[0]['cpu_cores_total']).toEqual('-');
     expect(component.hosts[0]['memory_total_bytes']).toEqual('-');
     expect(component.hosts[0]['raw_capacity']).toEqual('-');
+
+    // the Cores column of the rendered table shows - instead of a number
+    const columnTitles = Array.from(
+      fixture.debugElement.nativeElement.querySelectorAll('table > thead th')
+    ).map((th: HTMLElement) => th.textContent.trim());
+    const coresIndex = columnTitles.indexOf('Cores');
+    expect(coresIndex).toBeGreaterThan(-1);
+    const cells = fixture.debugElement.nativeElement.querySelectorAll('table > tbody > tr > td');
+    expect(cells[coresIndex].textContent.trim()).toBe('-');
   });
 
   it('should show force maintenance modal when it is safe to stop host', () => {

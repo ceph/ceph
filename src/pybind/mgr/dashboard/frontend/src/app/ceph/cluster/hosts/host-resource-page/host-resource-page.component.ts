@@ -254,7 +254,7 @@ export class HostResourcePageComponent implements OnInit, OnDestroy {
       },
       {
         label: $localize`Cores`,
-        value: host?.cpu_cores,
+        value: this.hostService.getTotalCpuCores(host),
         type: 'text'
       },
       {
