@@ -1,2 +1,2 @@
 # -*- coding: utf-8 -*-
-from . import zfs
+from . import zfs  # noqa: F401
