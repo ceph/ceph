@@ -91,6 +91,21 @@ Service specification
 ``extra_opts``
     Extra arguments passed to ``rgw-gap-list``, for example ``-vv``.
 
+Metrics
+=======
+
+When a Pushgateway is deployed, the first daemon posts
+``rgw-gap-list --promexport`` with HTTP PUT to
+``/metrics/job/rgw-gap-list/service/<service>/namespace/<namespace>/sync_pool/<sync_pool>``
+after a successful scan. The service name and namespace keep two
+scanners that share a sync pool from replacing each other's gauges.
+PUT replaces that group, including gauges that are no longer present.
+A changed target deletes the previous group, as the RGW bucket metrics
+push does. The export uses the scan timeout so a large result set can
+be read. The other daemons still scan. A secured monitoring stack sends
+the CA and client certificate. The scan still finishes if the post does
+not.
+
 Scan status
 ===========
 

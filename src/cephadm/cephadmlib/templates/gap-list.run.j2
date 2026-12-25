@@ -24,6 +24,43 @@ if ! {{ engine }} exec "$CONTAINER" /bin/sh -c 'command -v /usr/bin/rgw-gap-list
     exit 0
 fi
 if {{ engine }} exec -e CEPH_ARGS="{{ ceph_args }}" "$CONTAINER" timeout --kill-after={{ kill_after }}s {{ timeout }}s /usr/bin/rgw-gap-list {{ opts }}; then
+{% if pushgateway_endpoint %}
+    # Same endpoint file as the RGW bucket push. A changed group is
+    # deleted before the new one is written. A failed delete stays on
+    # disk so the next run retries it.
+    ENDPOINT_FILE="{{ endpoint_file }}"
+    OLD_ENDPOINT=""
+    if [ -f "$ENDPOINT_FILE" ]; then
+        OLD_ENDPOINT=$(sed -n 's/^endpoint=//p' "$ENDPOINT_FILE" | head -1)
+    fi
+    DELETE_OK=1
+    if [ -n "$OLD_ENDPOINT" ] && [ "$OLD_ENDPOINT" != {{ pushgateway_endpoint | shellquote }} ]; then
+        HTTP=$({{ engine }} exec "$CONTAINER" curl -sS --connect-timeout 5 --max-time 15 -o /dev/null -w '%{http_code}' -X DELETE {% if pushgateway_args %}{{ pushgateway_args }} {% endif %}"$OLD_ENDPOINT" || true)
+        case "$HTTP" in
+            200|202|404) ;;
+            *)
+                DELETE_OK=0
+                echo "failed to delete previous pushgateway group (http=$HTTP)"
+                ;;
+        esac
+    fi
+    # --promexport reads the stored results. It does not scan.
+    if METRICS=$({{ engine }} exec -e CEPH_ARGS="{{ ceph_args }}" "$CONTAINER" timeout --kill-after={{ kill_after }}s {{ timeout }}s /usr/bin/rgw-gap-list {{ opts }} --promexport); then
+        if printf '%s\n' "$METRICS" | {{ engine }} exec -i "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 15 {% if pushgateway_args %}{{ pushgateway_args }} {% endif %}--data-binary @- -X PUT {{ pushgateway_endpoint | shellquote }}; then
+            if [ "$DELETE_OK" = 1 ]; then
+                {
+                    printf 'endpoint=%s\n' {{ pushgateway_endpoint | shellquote }}
+                    printf 'pushgateway_url=%s\n' {{ pushgateway_url | shellquote }}
+                    printf 'zone_name=%s\n' {{ group_key | shellquote }}
+                } > "$ENDPOINT_FILE"
+            fi
+        else
+            echo "rgw-gap-list metrics post failed"
+        fi
+    else
+        echo "rgw-gap-list --promexport failed"
+    fi
+{% endif %}
     echo "{\"status\": \"ok\", \"ts\": $(date +%s)}" > "$STATUS_FILE"
 else
     RC=$?

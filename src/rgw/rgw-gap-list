@@ -1084,7 +1084,7 @@ class CephGapScanner:
         for (b, k), n in sorted(missing.items()):
             out.append(f'rgw_gap_rados_objects_missing{{bucket="{esc(b)}",kind="{k}"}} {n}')
         out.append("# TYPE rgw_gap_results_mtime_seconds gauge")
-        out.append(f'rgw_gap_results_mtime_seconds{int(newest)}')
+        out.append(f'rgw_gap_results_mtime_seconds {int(newest)}')
 
         states = defaultdict(int)
         last_done = 0

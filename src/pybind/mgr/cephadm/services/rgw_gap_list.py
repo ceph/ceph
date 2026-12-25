@@ -4,6 +4,7 @@ from ceph.deployment.service_spec import (
     RGWGapListSpec, ServiceSpec, SpecValidationError)
 from .service_registry import register_cephadm_service
 from .cephadmservice import CephService, CephadmDaemonDeploySpec, DaemonDeployContext
+from .rgw import RgwService
 import logging
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,7 @@ class RgwGapListService(CephService):
         gap_list_config['pool'] = data_pool
         gap_list_config['sync_pool'] = sync_pool
         gap_list_config['namespace'] = ns
+        gap_list_config['service_name'] = spec.service_name()
         gap_list_config['inflight'] = spec.inflight or D.DEFAULT_INFLIGHT
         if spec.bucket_list:
             gap_list_config['bucket_list'] = spec.bucket_list
@@ -77,6 +79,28 @@ class RgwGapListService(CephService):
             gap_list_config['exclude_list'] = spec.exclude_list
         if spec.extra_opts:
             gap_list_config['extra_opts'] = spec.extra_opts
+
+        # One daemon posts, same election as the RGW bucket metrics.
+        pushgateway_url = RgwService(self.mgr)._get_pushgateway_url()
+        elected = RgwService._elected_metrics_push_daemon(
+            self.mgr, cast(Any, spec))
+        if pushgateway_url and daemon_spec.name() == elected:
+            gap_list_config['pushgateway_url'] = pushgateway_url
+            security_enabled, _, _ = self.mgr._get_security_config()
+            if security_enabled:
+                gap_list_config['root_cert'] = self.mgr.cert_mgr.get_root_ca()
+                self.mgr.cert_mgr.register_self_signed_cert_key_pair(
+                    spec.service_name(), 'gap_list_push')
+                tls_pair = self.get_self_signed_certificates_with_label(
+                    spec, daemon_spec, 'gap_list_push')
+                gap_list_config['client_cert'] = tls_pair.cert
+                gap_list_config['client_key'] = tls_pair.key
+        elif pushgateway_url:
+            # Not the exporter. A later reconfig deletes the saved group
+            # only when this target changes, and keeps it across a handoff.
+            gap_list_config['push_target_url'] = pushgateway_url
+        else:
+            gap_list_config['push_cleanup'] = True
 
         daemon_spec.final_config, daemon_spec.deps = self.generate_config(deploy_ctx)
         daemon_spec.final_config['gap_list'] = gap_list_config
@@ -108,4 +132,17 @@ class RgwGapListService(CephService):
                 deps.append(f'exclude_list:{s.exclude_list}')
             if s.extra_opts:
                 deps.append(f'extra_opts:{s.extra_opts}')
+        security_enabled, _, _ = mgr._get_security_config()
+        deps.append(f'security_enabled:{security_enabled}')
+        for dd in mgr.cache.get_daemons_by_type('pushgateway'):
+            host = dd.ip or (
+                mgr.inventory.get_addr(dd.hostname) if dd.hostname else ''
+            )
+            port = dd.ports[0] if dd.ports else 9091
+            deps.append(f'pushgateway:{dd.name()}:{host}:{port}')
+        if spec:
+            elected = RgwService._elected_metrics_push_daemon(
+                mgr, cast(Any, spec))
+            if elected:
+                deps.append(f'metrics_poster:{elected}')
         return deps
