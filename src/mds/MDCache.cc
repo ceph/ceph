@@ -7316,6 +7316,14 @@ std::pair<bool, uint64_t> MDCache::trim_lru(uint64_t count, expiremap& expiremap
   return std::pair<bool, uint64_t>(throttled, trimmed);
 }
 
+bool MDCache::keep_unloaded_pinned_subtree(CDir *dir) const
+{
+  if (mds->is_stopping() || dir->get_frag_size() == 0)
+    return false;
+  mds_rank_t pin = dir->get_export_pin();
+  return pin >= 0 && pin < mds->mdsmap->get_max_mds();
+}
+
 /*
  * note: only called while MDS is active or stopping... NOT during recovery.
  * however, we may expire a replica whose authority is recovering.
@@ -7361,6 +7369,19 @@ std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
            !(mds->is_active() || mds->is_stopping()) ||
            dir->is_freezing() || dir->is_frozen())
           continue;
+
+        /*
+         * Keep an unloaded pinned subtree, e.g. after a failover, here or
+         * until the balancer moves it to the rank it is pinned to: the
+         * inode auth exports a pinned dirfrag only once some of it is in
+         * its cache. A cache drop or a shutdown (count is UINT64_MAX) and
+         * a too full cache still give it back.
+         */
+        if (count != UINT64_MAX && !cache_toofull() &&
+            keep_unloaded_pinned_subtree(dir)) {
+          dout(20) << "keeping pinned subtree not empty on disk " << *dir << dendl;
+          continue;
+        }
 
         migrator->export_empty_import(dir);
         ++trimmed;

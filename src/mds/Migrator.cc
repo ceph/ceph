@@ -3359,8 +3359,12 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
   // is it empty?
   if (dir->get_num_head_items() == 0 &&
       !dir->inode->is_auth()) {
-    // reexport!
-    export_empty_import(dir);
+    if (mdcache->keep_unloaded_pinned_subtree(dir)) {
+      dout(7) << "keeping pinned import not empty on disk " << *dir << dendl;
+    } else {
+      // reexport!
+      export_empty_import(dir);
+    }
   }
 }
 
