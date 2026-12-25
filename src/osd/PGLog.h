@@ -1058,6 +1058,17 @@ public:
     }
   }
 
+  /// Make last_complete match the missing set. Both cover only the objects up
+  /// to last_backfill, so this is also right for a shard being backfilled.
+  void update_last_complete(pg_info_t &info, bool ec_optimizations_enabled) {
+    if (missing.have_missing()) {
+      reset_complete_to(&info, ec_optimizations_enabled);
+    } else {
+      info.last_complete = info.last_update;
+      reset_recovery_pointers();
+    }
+  }
+
   void activate_not_complete(pg_info_t &info, bool ec_optimizations_enabled) {
     reset_complete_to(&info, ec_optimizations_enabled);
     log.last_requested = 0;
