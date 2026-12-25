@@ -1,0 +1,25 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A Swift TempURL request is now refused with `400` when it carries
+          `multipart-manifest` with a value other than `get`, `extract-archive`
+          without a prefix TempURL, or the `X-Amz-Copy-Source` or
+          `X-Object-Version-Id` header, or uses the `COPY` method. A TempURL
+          signs only the method, the expiry and the path.
+        - |
+          Before this change, a `PUT` TempURL could copy any object that its
+          owner can read into the signed path with `X-Amz-Copy-Source`, also on
+          releases that refuse `X-Copy-From`, or store a static large object
+          manifest that names the owner's objects in other containers; a `GET`
+          TempURL for that path then returned their data. A `DELETE` TempURL
+          with `multipart-manifest=delete` removed the objects that a manifest
+          names, and `extract-archive` wrote one object for each archive entry.
+        - |
+          Objects copied this way and such manifests stay after the upgrade. To
+          look for such requests, read the ops log: a TempURL request has
+          `"temp_url": true`, and `uri` holds its method and query string. A
+          header such as `X-Amz-Copy-Source` is logged only when
+          `rgw_log_http_headers` lists it. See
+          [issue 84345](https://tracker.ceph.com/issues/84345).
