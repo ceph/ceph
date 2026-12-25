@@ -86,7 +86,11 @@ int D4NFilterDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
 
   FilterDriver::initialize(cct, dpp);
 
-  cacheDriver->initialize(dpp);
+  if (int r = cacheDriver->initialize(dpp); r < 0) {
+    ldpp_dout(dpp, 0) << "D4NFilterDriver::" << __func__
+                      << "(): cache driver initialize failed: " << r << dendl;
+    return r;
+  }
   policyDriver->get_cache_policy()->init(cct, dpp, io_context, next);
 
   //setting the connection pool size and other parameters
