@@ -302,8 +302,8 @@ bool JSONFormattable::val_bool() const {
           boost::iequals(value.str, "yes"));
 }
 
-std::list<JSONFormattable> JSONFormattable::generate_test_instances() {
-    std::list<JSONFormattable> o;
+std::vector<JSONFormattable> JSONFormattable::generate_test_instances() {
+    std::vector<JSONFormattable> o;
     o.emplace_back();
     o.emplace_back();
     o.back().set_type(FMT_VALUE);
