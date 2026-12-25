@@ -169,7 +169,7 @@ void env_init()
                                             g_env.site,
                                             false, false, false, false,
                                             false, false, false, false,
-                                            false,
+                                            true, false,
                                             null_yield,
                                             g_env.cfgstore.get(),
                                             false);

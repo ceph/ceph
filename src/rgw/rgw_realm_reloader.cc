@@ -133,6 +133,7 @@ void RGWRealmReloader::reload()
           true,
           true, // run notification thread
           true, // run bucket logging thread
+          true, // set up restore queues
           null_yield, env.cfgstore,
           cct->_conf->rgw_cache_enabled);
     }

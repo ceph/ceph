@@ -1457,6 +1457,7 @@ int main(int argc, char** argv) {
                                           false,  // run_reshard_thread
                                           false,  // run_notification_thread
                                           false,  // run_bucket_logging_thread
+                                          true,   // use_restore
                                           false,  // background_tasks
                                           null_yield,
                                           env.cfgstore.get(),
