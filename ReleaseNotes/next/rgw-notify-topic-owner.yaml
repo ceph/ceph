@@ -1,0 +1,18 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          A bucket notification now delivers events to its topic only while the
+          topic has the same owner as when the notification was configured. The
+          notifications keep delivering when the topic is changed
+          with `SetTopicAttributes`, and when its owner, or any user of the account
+          that owns it, updates it with `CreateTopic` or deletes it and creates it
+          again. They stop delivering when another user creates a topic of the same
+          name after the topic is deleted, or updates the topic with `CreateTopic`
+          and so becomes its owner (a user that the topic's policy
+          allows `sns:CreateTopic`, or a user with the admin flag). They deliver
+          again once the bucket owner configures them again. The same applies when the
+          owner was changed this way before the upgrade. Notifications created while
+          the `notification_v2` zone feature was not enabled are not checked this
+          way; to enable the check, configure them again once the feature is enabled.

@@ -378,6 +378,16 @@ generated. A successful response includes the topic's `ARN`_
 (the "Amazon Resource Name", a unique identifier used to reference the topic).
 To update a topic, use the same command that you used to create it (but when
 updating, use the name of an existing topic and different endpoint values).
+The update replaces all of the topic's attributes, including its policy, with
+the values in the request, and makes the user who sends it the owner of the
+topic (for a user of an account, the owner is the account). Another user can
+update the topic this way when the topic's policy allows that
+user ``sns:CreateTopic``, or when that user has the admin flag. If the update
+changes the owner, the bucket notifications that were configured with the topic
+stop delivering to it until they are configured again. To change an attribute
+and keep the owner, use ``SetTopicAttributes``. A user
+allowed ``sns:CreateTopic`` or ``sns:SetTopicAttributes`` on a topic can change
+its endpoint and its policy.
 Topic names must contain only alphanumeric characters, hyphens, and underscores,
 and must be between 1 and 256 characters long. To relax these requirements, use:
 
@@ -751,6 +761,14 @@ This deletes the specified topic.
       considered an error.
     - Deleting a topic does not automatically delete all notifications associated
       with it.
+    - If the owner of the deleted topic creates it again, the notifications that
+      were configured with the deleted topic deliver to the new one. The owner
+      of a topic of an account is the account, so this is also the case when
+      another user of the account, or its root user, creates it again. If
+      another user creates a topic of the same name, those notifications do not
+      deliver to it until they are configured again. This does not apply to
+      notifications created while the ``notification_v2`` zone feature was not
+      enabled: to enable the check, configure them again once it is enabled.
 
 The response has the following format:
 
