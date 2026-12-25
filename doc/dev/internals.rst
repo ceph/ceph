@@ -116,6 +116,7 @@ OSD
    placement-group
    erasure-coded-pool
    pool-migration-design
+   virtual-pools
    versions
    crimson/index
 
