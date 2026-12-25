@@ -4198,6 +4198,19 @@ int RadosObject::swift_versioning_copy(const ACLOwner& owner, const rgw_user& re
                                         y);
 }
 
+// An empty part's upload writes its head object, but the part's manifest lays
+// out no object. obj_begin() still locates the head.
+static void chain_empty_part_head(const DoutPrefixProvider* dpp, RGWRados* rados,
+                                  const RGWObjManifest& manifest,
+                                  cls_rgw_obj_chain& chain)
+{
+  auto i = manifest.obj_begin(dpp);
+  if (i == manifest.obj_end(dpp)) {
+    rgw_raw_obj raw = i.get_location().get_raw_obj(rados);
+    chain.push_obj(raw.pool.to_str(), cls_rgw_obj_key(raw.oid), raw.loc);
+  }
+}
+
 int RadosMultipartUpload::cleanup_orphaned_parts(const DoutPrefixProvider *dpp,
                                                  CephContext *cct, optional_yield y,
                                                  const rgw_obj& obj,
@@ -4227,18 +4240,17 @@ int RadosMultipartUpload::cleanup_orphaned_parts(const DoutPrefixProvider *dpp,
         auto manifest_prefix = part->info.manifest.get_prefix();
         if (not manifest_prefix.empty() && part_prefixes.find(manifest_prefix) == part_prefixes.end()) {
           store->getRados()->update_gc_chain(dpp, obj, part->info.manifest, &chain);
+          chain_empty_part_head(dpp, store->getRados(), part->info.manifest, chain);
 
           RGWObjManifest::obj_iterator oiter = part->info.manifest.obj_begin(dpp);
-          if (oiter != part->info.manifest.obj_end(dpp)) {
-            rgw_raw_obj raw_head = oiter.get_location().get_raw_obj(store->getRados());
+          rgw_raw_obj raw_head = oiter.get_location().get_raw_obj(store->getRados());
 
-            rgw_obj head_obj;
-            RGWSI_Tier_RADOS::raw_obj_to_obj(bucket->get_key(), raw_head, &head_obj);
+          rgw_obj head_obj;
+          RGWSI_Tier_RADOS::raw_obj_to_obj(bucket->get_key(), raw_head, &head_obj);
 
-            rgw_obj_index_key remove_key;
-            head_obj.key.get_index_key(&remove_key);
-            remove_objs.push_back(remove_key);
-          }
+          rgw_obj_index_key remove_key;
+          head_obj.key.get_index_key(&remove_key);
+          remove_objs.push_back(remove_key);
         }
       }
       cleanup_part_history(dpp, y, part, remove_objs, part_prefixes);
@@ -4263,6 +4275,34 @@ int RadosMultipartUpload::cleanup_orphaned_parts(const DoutPrefixProvider *dpp,
   return 0;
 }
 
+// A part's earlier upload is known only by its prefix, and the manifest of the
+// part's last upload lays out no more of its stripes than that upload has. An
+// upload writes all of its stripes before its part info is recorded, so the
+// earlier upload's further stripes run up to the first name that is missing.
+static void chain_further_part_stripes(const DoutPrefixProvider* dpp,
+                                       optional_yield y, RGWRados* rados,
+                                       const RGWObjManifest& manifest,
+                                       uint64_t part_num, uint64_t stripe,
+                                       cls_rgw_obj_chain& chain)
+{
+  for (;; ++stripe) {
+    rgw_obj_select loc;
+    manifest.get_implicit_location(part_num, stripe, 0, nullptr, &loc);
+    rgw_raw_obj raw = loc.get_raw_obj(rados);
+    uint64_t size = 0;
+    int r = rados->raw_obj_stat(dpp, raw, &size, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, y);
+    if (r < 0) {
+      if (r != -ENOENT) {
+        ldpp_dout(dpp, 0) << "WARNING: failed to stat " << raw
+                          << " of an earlier part upload, ret=" << r << dendl;
+      }
+      return;
+    }
+    chain.push_obj(raw.pool.to_str(), cls_rgw_obj_key(raw.oid), raw.loc);
+  }
+}
+
 int RadosMultipartUpload::cleanup_part_history(const DoutPrefixProvider* dpp,
                                                optional_yield y,
                                                RadosMultipartPart *part,
@@ -4285,12 +4325,15 @@ int RadosMultipartUpload::cleanup_part_history(const DoutPrefixProvider* dpp,
 
     RGWObjManifest manifest = part->get_manifest();
     manifest.set_prefix(ppfx);
+    uint64_t stripes = 0;
     RGWObjManifest::obj_iterator miter = manifest.obj_begin(dpp);
-    for (; miter != manifest.obj_end(dpp); ++miter) {
+    for (; miter != manifest.obj_end(dpp); ++miter, ++stripes) {
       rgw_raw_obj raw_part_obj = miter.get_location().get_raw_obj(store->getRados());
       cls_rgw_obj_key part_key(raw_part_obj.oid);
       chain.push_obj(raw_part_obj.pool.to_str(), part_key, raw_part_obj.loc);
     }
+    chain_further_part_stripes(dpp, y, store->getRados(), manifest,
+                               part->info.num, stripes, chain);
   }
   if (store->getRados()->get_gc() == nullptr) {
     // Delete objects inline if gc hasn't been initialised (in case when bypass gc is specified)
@@ -4365,18 +4408,18 @@ int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct,
 
           auto target = meta_obj->get_obj();
           store->getRados()->update_gc_chain(dpp, target, obj_part->info.manifest, &chain);
+          chain_empty_part_head(dpp, store->getRados(), obj_part->info.manifest, chain);
+
           RGWObjManifest::obj_iterator oiter = obj_part->info.manifest.obj_begin(dpp);
-          if (oiter != obj_part->info.manifest.obj_end(dpp)) {
-            std::unique_ptr<rgw::sal::Object> head = bucket->get_object(rgw_obj_key());
-            rgw_raw_obj raw_head = oiter.get_location().get_raw_obj(store->getRados());
-            dynamic_cast<rgw::sal::RadosObject*>(head.get())->raw_obj_to_obj(raw_head);
+          std::unique_ptr<rgw::sal::Object> head = bucket->get_object(rgw_obj_key());
+          rgw_raw_obj raw_head = oiter.get_location().get_raw_obj(store->getRados());
+          dynamic_cast<rgw::sal::RadosObject*>(head.get())->raw_obj_to_obj(raw_head);
 
-            rgw_obj_index_key key;
-            head->get_key().get_index_key(&key);
-            remove_objs.push_back(key);
+          rgw_obj_index_key key;
+          head->get_key().get_index_key(&key);
+          remove_objs.push_back(key);
 
-            cleanup_part_history(dpp, null_yield, obj_part, remove_objs, it->second);
-          }
+          cleanup_part_history(dpp, y, obj_part, remove_objs, it->second);
         }
         parts_accounted_size += obj_part->info.accounted_size;
       }
@@ -4633,6 +4676,8 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   }
   // AEAD: (S3 part number, GCM salt) per selected part, in manifest-segment order.
   std::vector<std::pair<uint32_t, std::string>> part_keys;
+  // the object's manifest lays out no object of an empty part
+  cls_rgw_obj_chain empty_part_heads;
 
   do {
     ret = list_parts(dpp, cct, max_parts, marker, &marker, &truncated, y);
@@ -4746,6 +4791,7 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
       remove_objs.push_back(remove_key);
 
       cleanup_part_history(dpp, y, part, remove_objs, it->second);
+      chain_empty_part_head(dpp, store->getRados(), obj_part.manifest, empty_part_heads);
 
       ofs += obj_part.size;
       accounted_size += obj_part.accounted_size;
@@ -4839,6 +4885,16 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   ret = obj_op.write_meta(ofs, accounted_size, attrs, rctx, get_trace());
   if (ret < 0)
     return ret;
+
+  // not before the object is written: a refused completion leaves the upload
+  // with its parts
+  if (store->getRados()->get_gc() == nullptr) {
+    store->getRados()->delete_objs_inline(dpp, empty_part_heads, mp_obj.get_upload_id(), y);
+  } else if (auto [r, leftover_chain] = store->getRados()->send_chain_to_gc(empty_part_heads, mp_obj.get_upload_id(), y);
+             r < 0 && leftover_chain) {
+    ldpp_dout(dpp, 5) << __func__ << ": gc->send_chain() returned " << r << dendl;
+    store->getRados()->delete_objs_inline(dpp, *leftover_chain, mp_obj.get_upload_id(), y);
+  }
 
   return ret;
 }

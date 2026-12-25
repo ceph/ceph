@@ -59,37 +59,68 @@ else
 fi
 
 
-# RUN REUPLOAD TEST
-
-$mydir/bin/python3 ${mydir}/test_rgw_s3_mp_reupload.py $bucket $outcome $versioning
-
-
 # ANALYZE FOR ERRORS
 # (NOTE: for now we're choosing not to use the rgw-orphan-list tool)
 
-# force garbage collection to remove extra parts
-radosgw-admin gc process --include-all 2>/dev/null
+check_bucket() {
+    local bucket=$1
 
-marker=$(radosgw-admin metadata get bucket:$bucket 2>/dev/null | grep bucket_id | sed 's/.*: "\(.*\)".*/\1/')
+    # force garbage collection to remove extra parts
+    radosgw-admin gc process --include-all 2>/dev/null
 
-# determine expected rados objects
-radosgw-admin bucket radoslist --bucket=$bucket 2>/dev/null | sort >$radoslist_out
-echo "radosgw-admin bucket radoslist:"
-cat $radoslist_out
+    marker=$(radosgw-admin metadata get bucket:$bucket 2>/dev/null | grep bucket_id | sed 's/.*: "\(.*\)".*/\1/')
 
-# determine found rados objects
-rados ls -p $data_pool 2>/dev/null | grep "^$marker" | sort >$rados_ls_out
-echo "rados ls:"
-cat $rados_ls_out
+    # determine expected rados objects
+    radosgw-admin bucket radoslist --bucket=$bucket 2>/dev/null | sort >$radoslist_out
+    echo "radosgw-admin bucket radoslist:"
+    cat $radoslist_out
 
-# compare expected and found
-diff $radoslist_out $rados_ls_out >$diff_out
-if [ $(cat $diff_out | wc -l) -ne 0 ] ;then
-    error=1
-    echo "ERROR: Found differences between expected and actual rados objects for test bucket."
-    echo "    note: indicators: '>' found but not expected; '<' expected but not found."
-    cat $diff_out
-fi
+    # determine found rados objects
+    rados ls -p $data_pool 2>/dev/null | grep "^$marker" | sort >$rados_ls_out
+    echo "rados ls:"
+    cat $rados_ls_out
+
+    # compare expected and found
+    diff $radoslist_out $rados_ls_out >$diff_out
+    if [ $(cat $diff_out | wc -l) -ne 0 ] ;then
+        error=1
+        echo "ERROR: Found differences between expected and actual rados objects for test bucket."
+        echo "    note: indicators: '>' found but not expected; '<' expected but not found."
+        cat $diff_out
+    fi
+
+    # radoslist also lists the objects of index entries that the upload left
+    # behind, so check that the upload left no entry in the multipart namespace
+    radosgw-admin bi list --bucket=$bucket 2>/dev/null | grep '"idx": "_multipart_' >$diff_out
+    if [ $(cat $diff_out | wc -l) -ne 0 ] ;then
+        error=1
+        echo "ERROR: Found bucket index entries of the multipart upload."
+        cat $diff_out
+    fi
+}
+
+
+# RUN REUPLOAD TEST
+
+$mydir/bin/python3 ${mydir}/test_rgw_s3_mp_reupload.py $bucket $outcome $versioning
+check_bucket $bucket
+
+
+# RUN TESTS OF EARLIER UPLOADS THAT DIFFER IN SIZE FROM THE LAST ONE
+
+# each uploads part 1 once per size, in this order. With a stripe size of
+# 4 MiB or 6 MiB: more stripes than the last upload; an empty last upload;
+# one empty upload; the same size; fewer stripes; the same stripe count
+mib=$((1024 * 1024))
+for sizes in $((9 * mib)),1 $((9 * mib)),0 0 $((9 * mib)),$((9 * mib)) \
+             1,$((9 * mib)) $((9 * mib)),$((17 * mib / 2)) ;do
+    for outcome in 0 1 ;do
+        bucket="reupload-bkt-$((RANDOM % 899999 + 100000))"
+        echo "== PART 1 SIZES $sizes, OUTCOME $outcome (0 aborted, 1 completed) =="
+        $mydir/bin/python3 ${mydir}/test_rgw_s3_mp_reupload.py $bucket $outcome $versioning $sizes
+        check_bucket $bucket
+    done
+done
 
 
 # CLEAN UP
