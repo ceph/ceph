@@ -870,6 +870,82 @@ class TestQuiesceMultiRank(QuiesceTestCase):
         # the quiesce op should be gone
         self.assertFalse(has_quiesce(blocked_on_remote_auth_pin=False))
 
+    def test_authpin_freeze_with_cap_flush(self):
+        """
+        That an inode freezing for a remote auth pin freezes as soon as
+        the lock blocking it is dropped, even when a client cap flush
+        auth pinned the inode while it was freezing.
+        """
+
+        self.mount_a.run_shell_payload("mkdir -p pin0 pin1")
+        self.mount_a.run_shell_payload("touch pin0/export_dummy pin1/export_dummy")
+        self.mount_a.setfattr("pin0", "ceph.dir.pin", "0")
+        self.mount_a.setfattr("pin1", "ceph.dir.pin", "1")
+        self._wait_subtrees([("/pin0", 0), ("/pin1", 1)])
+
+        # Only the periodic tick would flush the journal entry of the
+        # cap flush. Make that slow, so a freeze waiting for it shows.
+        # The exports above are done by the tick too, so do it now.
+        tick = 60
+        self.config_set('mds', 'mds_tick_interval', str(tick))
+        # The tests after this one need the tick for their exports: drop
+        # the setting (cleanups run last-in first-out), then wait for the
+        # tick the MDSs scheduled with the long interval to fire.
+        self.addCleanup(time.sleep, tick + 1)
+        self.addCleanup(self.config_rm, 'mds', 'mds_tick_interval')
+        # the tick in flight still uses the old interval
+        time.sleep(6)
+
+        # The client keeps the size and mtime of this write dirty in its
+        # caps, and flushes them once it releases the caps it wanted.
+        path = "/pin0/thefile"
+        self.mount_a.write_file("pin0/thefile", "I'm ready, doc")
+        ino = self.mount_a.path_to_ino("pin0/thefile")
+
+        # hold the inode's auth pin on rank 0 with a policy xlock
+        op = self.fs.rank_tell("lock", "path", path, "policy:x", "--await", rank=0)
+        policy_reqid = self._reqid_tostr(op['reqid'])
+
+        # the freezing remote auth pin from the replica waits for it
+        op = self.fs.rank_tell("lock", "path", path, "policy:r", "--ap-freeze", rank=1)
+        freeze_reqid = self._reqid_tostr(op['reqid'])
+
+        def cap_wanted():
+            inode = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=0)
+            return [c['wanted'] for c in inode.get('client_caps', [])]
+
+        # wait for the client's cap flush to reach the freezing inode
+        with safe_while(sleep=1, tries=60, action="wait for the cap flush") as proceed:
+            while proceed():
+                wanted = cap_wanted()
+                log.debug(f"client caps wanted: {wanted}")
+                if all(w == '-' for w in wanted):
+                    break
+
+        op = self.fs.rank_tell("op", "get", freeze_reqid, rank=1)
+        self.assertEqual("requesting remote authpins", op['type_data']['flag_point'])
+
+        # drop the policy xlock: the freeze must complete now, not at the
+        # next tick
+        self.fs.kill_op(policy_reqid, rank=0)
+        start = time.monotonic()
+        result = None
+        while time.monotonic() - start < tick / 2:
+            op = self.fs.rank_tell("op", "get", freeze_reqid, rank=1)
+            result = op['type_data']['result']
+            if result is not None:
+                break
+            time.sleep(0.5)
+        elapsed = time.monotonic() - start
+        if result is None:
+            log.info(f"the freeze did not complete {elapsed:.1f}s after the xlock was dropped")
+        else:
+            log.info(f"the freeze completed {elapsed:.1f}s after the xlock was dropped")
+        self.assertEqual(0, result)
+        self.assertLess(elapsed, 5)
+
+        self.fs.kill_op(freeze_reqid, rank=1)
+
     def test_quiesce_block_file_replicated(self):
         """
         That a file inode with quiesce.block is replicated.

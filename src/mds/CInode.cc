@@ -3171,9 +3171,27 @@ void CInode::auth_pin(void *by)
 #endif
 
   dout(10) << "auth_pin by " << by << " on " << *this << " now " << auth_pins << dendl;
-  
+
   if (parent)
     parent->adjust_nested_auth_pins(1, this);
+
+  if (is_freezing_inode()) {
+    /*
+     * The freeze waits for the auth pins to drop.  Its caller flushed
+     * the journal when the freeze started, but this pin is newer: it
+     * belongs to a mutation that bypasses can_auth_pin() (e.g. a client
+     * cap flush, which takes the pin with wrlock_force()) and journals
+     * after this.  Nothing else flushes that entry, so the pin and the
+     * freeze would last until the next periodic journal flush.  Flush
+     * once the caller has submitted its entry.
+     */
+    MDSRank *mds = mdcache->mds;
+    dout(10) << __func__ << " freezing, will flush the journal" << dendl;
+    mds->queue_waiter(new MDSInternalContextWrapper(mds,
+      new LambdaContext([mds](int) {
+        mds->mdlog->flush();
+      })));
+  }
 }
 
 void CInode::auth_unpin(void *by) 
