@@ -109,6 +109,14 @@ add_executable(unittest_osdscrub
 add_ceph_unittest(unittest_osdscrub)
 target_link_libraries(unittest_osdscrub osd os global ${CMAKE_DL_LIBS} mon ${BLKID_LIBRARIES})
 
+# unittest_pg_requeue_order
+add_executable(unittest_pg_requeue_order
+  test_pg_requeue_order.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_pg_requeue_order)
+target_link_libraries(unittest_pg_requeue_order osd os global ${CMAKE_DL_LIBS} mon ${BLKID_LIBRARIES})
+
 # unittest_scrubber_be
 add_executable(unittest_scrubber_be
   test_scrubber_be.cc
@@ -319,6 +327,7 @@ set(OSD_UNITTESTS
   unittest_peeringstate
   unittest_pg_transaction
   unittest_pglog
+  unittest_pg_requeue_order
   unittest_scrubber_be
 )
 

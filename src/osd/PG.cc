@@ -1232,8 +1232,15 @@ void PG::requeue_object_waiters(
 
 void PG::requeue_op(OpRequestRef op, OpWaitingList prev_queue)
 {
+  // The map is checked first, so its waiters are the newest ops. Newer ops
+  // that wait at a gate between the map and prev_queue are older than those,
+  // and this op must go in front of them.
+  const bool newer_ops_past_map =
+    (!waiting_for_readable.empty() && prev_queue >= OpWaitingList::READABLE) ||
+    (coro_op_in_flight && prev_queue >= OpWaitingList::CORO);
+
   auto p = waiting_for_map.find(op->get_source());
-  if (p != waiting_for_map.end()) {
+  if (p != waiting_for_map.end() && !newer_ops_past_map) {
     dout(20) << __func__ << " " << *op->get_req()
              << " (waiting_for_map " << p->first << ")"
              << dendl;

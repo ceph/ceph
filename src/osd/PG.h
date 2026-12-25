@@ -1069,8 +1069,8 @@ protected:
    *     queues because we assume they cannot apply at that time (this is
    *     probably mostly true).
    *
-   *  3. The requeue_ops helper will push ops onto the waiting_for_map std::list if
-   *     it is non-empty.
+   *  3. The requeue_ops helper puts ops onto waiting_for_map if it is non-empty,
+   *     unless newer ops wait for readable or for a coroutine op.
    *
    * These three behaviors are generally sufficient to maintain ordering, with
    * the possible exception of cases where we make an object degraded or
