@@ -9,6 +9,7 @@ import { By } from '@angular/platform-browser';
 import { RouterTestingModule } from '@angular/router/testing';
 
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
+import { ButtonModule, IconModule } from 'carbon-components-angular';
 
 import { Permission } from '~/app/shared/models/permissions';
 import { SharedModule } from '~/app/shared/shared.module';
@@ -27,7 +28,14 @@ describe('IscsiTargetDiscoveryModalComponent', () => {
 
   configureTestBed({
     declarations: [IscsiTargetDiscoveryModalComponent],
-    imports: [HttpClientTestingModule, ReactiveFormsModule, SharedModule, RouterTestingModule],
+    imports: [
+      HttpClientTestingModule,
+      ReactiveFormsModule,
+      ButtonModule,
+      IconModule,
+      SharedModule,
+      RouterTestingModule
+    ],
     providers: [NgbActiveModal]
   });
 

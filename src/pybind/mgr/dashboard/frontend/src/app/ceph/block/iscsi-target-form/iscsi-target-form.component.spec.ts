@@ -4,6 +4,8 @@ import { ReactiveFormsModule } from '@angular/forms';
 import { ActivatedRoute } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
+import { ButtonModule, IconModule } from 'carbon-components-angular';
+
 import { SelectOption } from '~/app/shared/components/select/select-option.model';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
 import { SharedModule } from '~/app/shared/shared.module';
@@ -136,7 +138,14 @@ describe('IscsiTargetFormComponent', () => {
 
   configureTestBed({
     declarations: [IscsiTargetFormComponent],
-    imports: [SharedModule, ReactiveFormsModule, HttpClientTestingModule, RouterTestingModule],
+    imports: [
+      SharedModule,
+      ReactiveFormsModule,
+      ButtonModule,
+      IconModule,
+      HttpClientTestingModule,
+      RouterTestingModule
+    ],
     providers: [
       {
         provide: ActivatedRoute,

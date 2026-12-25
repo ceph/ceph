@@ -80,12 +80,21 @@
             }
           </div>
           <span class="form-group-append">
-            <button
+            <cds-icon-button
+              kind="ghost"
+              size="md"
               type="button"
-              class="btn btn-outline-light btn-password h-100 px-4"
+              description="Toggle password visibility"
+              i18n-description
               cdPasswordButton="password"
-              aria-label="toggle-password"
-            ></button>
+              #passwordVisibility="cdPasswordButton"
+            >
+              <svg
+                [cdsIcon]="passwordVisibility.passwordVisible ? 'view--off' : 'view'"
+                size="16"
+                class="cds--btn__icon"
+              ></svg>
+            </cds-icon-button>
           </span>
         </div>
       </div>

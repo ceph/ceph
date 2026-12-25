@@ -42,6 +42,7 @@ import AddFilled from '@carbon/icons/es/add--filled/32';
 import SubtractFilled from '@carbon/icons/es/subtract--filled/32';
 import Reset from '@carbon/icons/es/reset/32';
 import EyeIcon from '@carbon/icons/es/view/16';
+import EyeOffIcon from '@carbon/icons/es/view--off/16';
 @NgModule({
   imports: [
     CommonModule,
@@ -85,7 +86,15 @@ import EyeIcon from '@carbon/icons/es/view/16';
 })
 export class AuthModule {
   constructor(private iconService: IconService) {
-    this.iconService.registerAll([ChevronDown, Close, AddFilled, SubtractFilled, Reset, EyeIcon]);
+    this.iconService.registerAll([
+      ChevronDown,
+      Close,
+      AddFilled,
+      SubtractFilled,
+      Reset,
+      EyeIcon,
+      EyeOffIcon
+    ]);
   }
 }
 

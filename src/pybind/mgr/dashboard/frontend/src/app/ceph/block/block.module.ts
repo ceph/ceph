@@ -98,6 +98,7 @@ import SubtractAlt from '@carbon/icons/es/subtract--alt/20';
 import ProgressBarRound from '@carbon/icons/es/progress-bar--round/32';
 import Search from '@carbon/icons/es/search/32';
 import Datastore from '@carbon/icons/es/datastore/16';
+import ViewOff from '@carbon/icons/es/view--off/16';
 import { NvmeofGatewaySubsystemComponent } from './nvmeof-gateway-subsystem/nvmeof-gateway-subsystem.component';
 import { NvmeofNamespaceExpandModalComponent } from './nvmeof-namespace-expand-modal/nvmeof-namespace-expand-modal.component';
 import { NvmeGatewayViewComponent } from './nvme-gateway-view/nvme-gateway-view.component';
@@ -227,7 +228,8 @@ export class BlockModule {
       ProgressBarRound,
       SubtractAlt,
       Search,
-      Datastore
+      Datastore,
+      ViewOff
     ]);
   }
 }
