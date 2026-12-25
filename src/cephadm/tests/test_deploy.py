@@ -4,6 +4,8 @@ import pathlib
 import unittest
 from unittest import mock
 
+import pytest
+
 from .fixtures import (
     cephadm_fs,
     import_cephadm,
@@ -748,6 +750,93 @@ def test_deploy_ceph_exporter_container(cephadm_fs, funkypatch):
         assert f.read() == 'XXXXXXX'
     with open(basedir / 'keyring') as f:
         assert f.read() == 'YYYYYY'
+
+
+@pytest.mark.parametrize('memory_limit, expected', [(2147483648, '--memory 2147483648'), (None, None)])
+def test_deploy_fcm_dedup_container_memory_limit(cephadm_fs, funkypatch, memory_limit, expected):
+    _common_patches(funkypatch)
+    funkypatch.patch('cephadmlib.daemons.fcm_dedup.make_run_dir')
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+    with with_cephadm_ctx([]) as ctx:
+        ctx.container_engine = mock_podman()
+        ctx.fsid = fsid
+        ctx.name = 'fcm-dedup.0'
+        ctx.image = 'quay.io/ceph/ceph:latest'
+        ctx.reconfig = False
+        ctx.allow_ptrace = False
+        if memory_limit is not None:
+            ctx.memory_limit = memory_limit
+        ctx.config_blobs = {
+            'config': 'XXXXXXX',
+            'keyring': 'YYYYYY',
+        }
+        _cephadm._common_deploy(ctx)
+
+    basedir = pathlib.Path(f'/var/lib/ceph/{fsid}/fcm-dedup.0')
+    with open(basedir / 'unit.run') as f:
+        run_cmd = f.read().splitlines()[-1]
+    assert '--entrypoint /usr/bin/fcm-dedup' in run_cmd
+    argv = run_cmd.split()
+    if expected:
+        assert expected in run_cmd
+        # exactly one --memory, whose value is the byte count
+        assert argv.count('--memory') == 1
+        assert argv[argv.index('--memory') + 1] == str(memory_limit)
+    else:
+        assert '--memory' not in argv
+    # a bare "-e NAME VALUE" makes podman take VALUE as the image name;
+    # fcm-dedup is not an OSD, so POD_MEMORY_LIMIT is not needed at all
+    assert 'POD_MEMORY_LIMIT' not in run_cmd
+    with open(basedir / 'unit.meta') as f:
+        assert json.load(f)['memory_limit'] == memory_limit
+
+
+def test_deploy_fcm_dedup_container_run_dir(cephadm_fs, funkypatch):
+    # The admin socket must be reachable from the host and sibling
+    # containers: mount the host run dir and recreate it on every start.
+    _common_patches(funkypatch)
+    funkypatch.patch('cephadmlib.daemons.fcm_dedup.make_run_dir')
+    _find_program = funkypatch.patch('cephadm.find_program')
+    _find_program.return_value = '/usr/bin/install'
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+    with with_cephadm_ctx([]) as ctx:
+        ctx.container_engine = mock_podman()
+        ctx.fsid = fsid
+        ctx.name = 'fcm-dedup.0'
+        ctx.image = 'quay.io/ceph/ceph:latest'
+        ctx.reconfig = False
+        ctx.allow_ptrace = False
+        ctx.config_blobs = {
+            'config': 'XXXXXXX',
+            'keyring': 'YYYYYY',
+        }
+        _cephadm._common_deploy(ctx)
+
+    basedir = pathlib.Path(f'/var/lib/ceph/{fsid}/fcm-dedup.0')
+    with open(basedir / 'unit.run') as f:
+        runfile = f.read()
+    run_cmd = runfile.splitlines()[-1]
+    assert f'-v /var/run/ceph/{fsid}:/var/run/ceph:z' in run_cmd
+    assert (
+        f'/usr/bin/install -d -m0770 -o 8765 -g 8765 /var/run/ceph/{fsid}'
+        in runfile.splitlines()
+    )
+
+
+def test_rm_fcm_dedup_removes_leftover_asok(cephadm_fs, funkypatch):
+    funkypatch.patch('cephadmlib.call_wrappers.call_throws').return_value = ('', '', 0)
+    funkypatch.patch('cephadm.terminate_service')
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+    with with_cephadm_ctx([]) as ctx:
+        ctx.fsid = fsid
+        ctx.name = 'fcm-dedup.0'
+        ctx.force_delete_data = True
+        _cephadm.command_rm_daemon(ctx)
+        # with_cephadm_ctx patches cephadm.call for the duration of the block
+        calls = [c.args[1] for c in _cephadm.call.call_args_list]
+
+    asok = f'/var/run/ceph/{fsid}/ceph-client.fcm-dedup.0.asok'
+    assert ['rm', '-f', asok] in calls
 
 
 def test_deploy_and_rm_iscsi(cephadm_fs, funkypatch):

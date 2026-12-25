@@ -1983,6 +1983,43 @@ def test_non_osd_services_do_not_get_default_termination_if_not_provided(spec_da
     spec_section = j.get('spec', {})
     assert 'termination_grace_period_seconds' not in spec_section
 
+
+def test_fcm_dedup_memory_limit_roundtrip():
+    spec = ServiceSpec.from_json(yaml.safe_load("""
+service_type: fcm-dedup
+service_id: dedup
+placement:
+  host_pattern: '*'
+spec:
+  osd_ids: [0, 3]
+  memory_limit: 2GiB
+"""))
+    assert spec.memory_limit == '2GiB'
+    j = spec.to_json()
+    assert j['spec']['memory_limit'] == '2GiB'
+    assert ServiceSpec.from_json(j).memory_limit == '2GiB'
+
+
+def test_fcm_dedup_memory_limit_defaults_to_unset():
+    spec = ServiceSpec.from_json(yaml.safe_load("""
+service_type: fcm-dedup
+placement:
+  host_pattern: '*'
+"""))
+    assert spec.memory_limit is None
+    assert 'memory_limit' not in spec.to_json().get('spec', {})
+
+
+@pytest.mark.parametrize("bad", ['lots', '-1', -5])
+def test_fcm_dedup_memory_limit_invalid(bad):
+    with pytest.raises(SpecValidationError):
+        ServiceSpec.from_json({
+            'service_type': 'fcm-dedup',
+            'placement': {'host_pattern': '*'},
+            'spec': {'memory_limit': bad},
+        })
+
+
 def test_yaml_literal_string_class_represents_multiline_strings_as_literal():
     multiline_string = "test1\ntest2\n"
     dumped = yaml.dump(YamlLiteralString(multiline_string))
