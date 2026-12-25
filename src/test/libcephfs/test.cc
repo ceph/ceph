@@ -3560,6 +3560,53 @@ TEST(LibCephFS, Statxat) {
   ceph_shutdown(cmount);
 }
 
+TEST(LibCephFS, EmptyPath) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(do_ceph_mount(cmount, NULL), 0);
+
+  char dir_path[64];
+  sprintf(dir_path, "/empty_path_%d", getpid());
+  ASSERT_EQ(0, ceph_mkdir(cmount, dir_path, 0755));
+  ASSERT_EQ(0, ceph_chdir(cmount, dir_path));
+
+  // an empty path names nothing, it is not the current directory
+  struct ceph_statx stx;
+  char buf[16];
+  ASSERT_EQ(-ENOENT, ceph_statx(cmount, "", &stx, 0, 0));
+  ASSERT_EQ(-ENOENT, ceph_open(cmount, "", O_RDONLY, 0));
+  ASSERT_EQ(-ENOENT, ceph_mkdir(cmount, "", 0755));
+  ASSERT_EQ(-ENOENT, ceph_mkdirs(cmount, "", 0755));
+  ASSERT_EQ(-ENOENT, ceph_rmdir(cmount, ""));
+  ASSERT_EQ(-ENOENT, ceph_unlink(cmount, ""));
+  ASSERT_EQ(-ENOENT, ceph_link(cmount, "", "empty_path_link"));
+  ASSERT_EQ(-ENOENT, ceph_chmod(cmount, "", 0700));
+  ASSERT_EQ(-ENOENT, ceph_readlink(cmount, "", buf, sizeof(buf)));
+  ASSERT_EQ(-ENOENT, ceph_chdir(cmount, ""));
+  struct ceph_dir_result *dirp;
+  ASSERT_EQ(-ENOENT, ceph_opendir(cmount, "", &dirp));
+
+  // "/" is not empty and still resolves to the root
+  ASSERT_EQ(0, ceph_statx(cmount, "/", &stx, CEPH_STATX_INO, 0));
+  ASSERT_EQ((uint64_t)CEPH_INO_ROOT, stx.stx_ino);
+
+  int fd = ceph_open(cmount, dir_path, O_DIRECTORY | O_RDONLY, 0);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(-ENOENT, ceph_statxat(cmount, fd, "", &stx, 0, 0));
+#if defined(__linux__) && defined(AT_EMPTY_PATH)
+  // with AT_EMPTY_PATH an empty path refers to the fd itself
+  ASSERT_EQ(0, ceph_statxat(cmount, fd, "", &stx, 0, AT_EMPTY_PATH));
+  ASSERT_EQ(stx.stx_mode & S_IFMT, S_IFDIR);
+#endif
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+
+  ASSERT_EQ(0, ceph_chdir(cmount, "/"));
+  ASSERT_EQ(0, ceph_rmdir(cmount, dir_path));
+  ceph_shutdown(cmount);
+}
+
 TEST(LibCephFS, StatxatATFDCWD) {
   struct ceph_mount_info *cmount;
   ASSERT_EQ(ceph_create(&cmount, NULL), 0);
