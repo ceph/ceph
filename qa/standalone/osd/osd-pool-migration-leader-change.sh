@@ -148,7 +148,9 @@ function migrate_reporting_to_mon_a() {
     ceph osd unset nobackfill || return 1
     wait_for_migration src || return 1
     CEPH_ARGS='' ceph --admin-daemon $(get_asok_path mon.a) log flush || return 1
-    test $(grep -c 'preprocess_pg_migrated_pool osd_pg_migrate_pool' $dir/mon.a.log) -ge 4 || return 1
+    # the override only names the monitor an OSD contacts first, so some
+    # reports can reach the leader directly
+    test $(grep -c 'preprocess_pg_migrated_pool osd_pg_migrate_pool' $dir/mon.a.log) -ge 1 || return 1
     for i in $(seq 1 8) ; do
         rados -p src get obj$i $dir/obj || return 1
         cmp $dir/obj /etc/hosts || return 1
