@@ -47,10 +47,133 @@
 #include "messages/MOSDECSubOpWrite.h"
 #include "osd/ECUtil.h"
 #include "osd/ECUtilL.h"
+#include "osd/MissingLoc.h"
+#include "osd/PGLog.h"
+#include "osd/PrimaryLogPG.h"
 
 using namespace std;
 
+TEST(BackfillProbe, LastBackfillBoundary)
+{
+  using Range = PrimaryLogPG::ProbeRange;
+  const hobject_t boundary(object_t("b"), "", CEPH_NOSNAP, 1, 1, "");
+  const auto range = [&](const char* name, snapid_t snap) {
+    const hobject_t oid(object_t(name), "", snap, 1, 1, "");
+    return PrimaryLogPG::backfill_probe_range(oid, boundary);
+  };
+  EXPECT_EQ(Range::skip, range("a", CEPH_NOSNAP));
+  EXPECT_EQ(Range::boundary, range("b", CEPH_NOSNAP));
+  EXPECT_EQ(Range::beyond, range("c", CEPH_NOSNAP));
+  // A clone beyond the boundary still requires ordinary SnapSet recovery.
+  EXPECT_EQ(Range::skip, range("c", 42));
+}
+
 namespace {
+
+class BackfillBoundary : public ::testing::Test, public MissingLoc::MappingInfo {
+protected:
+  const pg_shard_t a{0}, b{1}, c{2};
+  const std::set<pg_shard_t> up{a, b, c};
+  const hobject_t x{object_t("x"), "", CEPH_NOSNAP, 1, 1, ""};
+  const eversion_t have{9, 1}, need{10, 20};
+  NoDoutPrefix dpp{g_ceph_context, ceph_subsys_osd};
+  MissingLoc loc{spg_t(pg_t(0, 1)), this, &dpp, g_ceph_context};
+  pg_info_t primary;
+  pg_missing_t missing;
+  std::map<pg_shard_t, pg_info_t> info;
+  std::map<pg_shard_t, pg_missing_t> reports;
+
+  const std::set<pg_shard_t>& get_upset() const override { return up; }
+  bool is_ec_pg() const override { return false; }
+  int get_pg_size() const override { return 3; }
+
+  void SetUp() override {
+    loc.set_backend_predicates(new ReplicatedBackend::RPCReadPred(a),
+                               new ReplicatedBackend::RPCRecPred);
+    primary.last_update = need;
+    primary.set_last_backfill(hobject_t::get_max());
+    missing.add(x, need, have, false);
+    loc.add_active_missing(missing);
+    for (auto peer : {b, c}) {
+      info[peer].last_update = need;
+      info[peer].set_last_backfill(x);
+      reports.try_emplace(peer);
+    }
+  }
+
+  void rebuild() {
+    loc.rebuild(x, a, up, primary, missing, reports, info);
+  }
+};
+
+TEST_F(BackfillBoundary, OnlyBoundaryCopy)
+{
+  reports[c].add(x, need, have, false);
+  EXPECT_FALSE(loc.add_source_info(b, info[b], reports[b], nullptr));
+  EXPECT_FALSE(loc.add_source_info(c, info[c], reports[c], nullptr));
+  ASSERT_TRUE(loc.is_unfound(x));
+  EXPECT_EQ(PrimaryLogPG::ProbeRange::boundary,
+            PrimaryLogPG::backfill_probe_range(x, info[b].last_backfill));
+  EXPECT_TRUE(loc.get_locations(x).empty());
+
+  // Positive control: the same peer is an ordinary source past X.
+  info[b].set_last_backfill(hobject_t::get_max());
+  EXPECT_TRUE(loc.add_source_info(b, info[b], reports[b], nullptr));
+  EXPECT_EQ(std::set<pg_shard_t>{b}, loc.get_locations(x));
+}
+
+TEST_F(BackfillBoundary, RebuildAfterBoundaryFailure)
+{
+  ASSERT_FALSE(loc.add_source_info(b, info[b], reports[b], nullptr));
+  ASSERT_FALSE(loc.add_source_info(c, info[c], reports[c], nullptr));
+  ASSERT_TRUE(loc.is_unfound(x));
+
+  // Input to rebuild after force_object_missing(b). The other boundary
+  // peer can now supply ordinary recovery without a second probe.
+  reports[b].add(x, need, eversion_t(), false);
+  rebuild();
+  EXPECT_EQ(std::set<pg_shard_t>{c}, loc.get_locations(x));
+  EXPECT_FALSE(loc.is_unfound(x));
+
+  // Moving C outside the completed region must remove that location.
+  info[c].set_last_backfill(hobject_t());
+  rebuild();
+  EXPECT_TRUE(loc.get_locations(x).empty());
+  EXPECT_TRUE(loc.is_unfound(x));
+}
+
+TEST_F(BackfillBoundary, LogCatchupTracksStaleBoundaryCopy)
+{
+  pg_pool_t pool;
+  pool.type = pg_pool_t::TYPE_REPLICATED;
+  mempool::osd_pglog::list<pg_log_entry_t> entries;
+  entries.emplace_back(pg_log_entry_t::MODIFY, x, need, have, 2,
+                       osd_reqid_t(), utime_t(), 0);
+  // The same missed update is tracked at equality, but not beyond it.
+  pg_missing_t beyond;
+  PGLog::append_log_entries_update_missing(
+    hobject_t(), entries, true, nullptr, beyond, nullptr, pool, c.shard, &dpp);
+  EXPECT_FALSE(beyond.is_missing(x));
+  PGLog::append_log_entries_update_missing(
+    info[c].last_backfill, entries, true, nullptr, reports[c], nullptr,
+    pool, c.shard, &dpp);
+  ASSERT_TRUE(reports[c].is_missing(x));
+  const auto& item = reports[c].get_items().at(x);
+  EXPECT_EQ(have, item.have);
+  EXPECT_EQ(need, item.need);
+  rebuild();
+  EXPECT_EQ(std::set<pg_shard_t>{b}, loc.get_locations(x));
+
+  // Model completion on A only. C's outstanding repair must survive it.
+  missing.got(x, need);
+  rebuild();
+  EXPECT_TRUE(loc.needs_recovery(x));
+  EXPECT_TRUE(loc.get_locations(x).count(a));
+  EXPECT_FALSE(loc.get_locations(x).count(c));
+  reports[c].got(x, need);
+  rebuild();
+  EXPECT_FALSE(loc.needs_recovery(x));
+}
 
 // Counts how many genuinely single-zone (num_zones <= 1) parameter
 // instances of MultiZoneWriteThenRead proceed past that test's "is this a

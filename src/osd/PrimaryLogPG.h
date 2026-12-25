@@ -69,6 +69,19 @@ class PrimaryLogPG : public PG,
 public:
   MEMPOOL_CLASS_HELPERS();
 
+  // Only probe heads. Clones require ordinary SnapSet recovery.
+  // MissingLoc::add_source_info excludes the boundary itself, but
+  // backfill resumes strictly after it. Only the latter range can
+  // rely on backfill to repair a failed probe.
+  enum class ProbeRange { skip, boundary, beyond };
+  static ProbeRange backfill_probe_range(const hobject_t& oid,
+                                         const hobject_t& last_backfill) {
+    if (!oid.is_head() || oid < last_backfill) {
+      return ProbeRange::skip;
+    }
+    return oid == last_backfill ? ProbeRange::boundary : ProbeRange::beyond;
+  }
+
   /*
    * state associated with a copy operation
    */
@@ -1136,6 +1149,25 @@ protected:
   void put_snapset_context(SnapSetContext *ssc);
 
   std::map<hobject_t, ObjectContextRef> recovering;
+
+  // PG-local, reset with recovery state. Failed probes are not peer_missing:
+  // objects beyond last_backfill are still owned by the backfill process.
+  struct FailedProbes {
+    eversion_t need;
+    std::set<pg_shard_t> peers;
+  };
+  std::map<hobject_t, FailedProbes> failed_probes;
+  std::map<hobject_t, pg_shard_t> active_probes;
+  std::optional<pg_shard_t> pick_backfill_probe(
+    const hobject_t& oid, eversion_t need) const;
+  std::optional<pg_shard_t> get_backfill_probe(
+    const hobject_t& oid) const override {
+    auto it = active_probes.find(oid);
+    if (it == active_probes.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
 
   /*
    * Backfill
