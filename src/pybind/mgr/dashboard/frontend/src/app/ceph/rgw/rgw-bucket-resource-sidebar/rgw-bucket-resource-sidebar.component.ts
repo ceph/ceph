@@ -44,6 +44,11 @@ export class RgwBucketResourceSidebarComponent implements OnInit, OnDestroy {
     const routePrefix = [this.basePath, this.bid, this.owner];
     this.sidebarItems = [
       {
+        label: $localize`Objects`,
+        route: [...routePrefix, 'objects'],
+        routerLinkActiveOptions: { exact: true }
+      },
+      {
         label: $localize`Configuration`,
         route: [...routePrefix, 'configuration'],
         routerLinkActiveOptions: { exact: true }

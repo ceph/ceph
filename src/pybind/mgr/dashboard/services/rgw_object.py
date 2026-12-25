@@ -39,12 +39,12 @@ class RgwObjects:
             result = instance.proxy('GET', 'bucket', {'bucket': bucket}, None)
             return json_str_to_object(result)
         except (DashboardException, RequestException) as e:
-            response = getattr(e, 'response', None)
-            if isinstance(e, RequestException) and response is not None:
-                http_status_code = getattr(response, 'status_code', 500)
-            else:
-                http_status_code = getattr(e, 'status_code', getattr(e, 'status', None)) or 500
-            raise DashboardException(e, http_status_code=http_status_code, component='rgw')
+            # the status of the RGW response, else the one of the exception itself
+            status = (getattr(getattr(e, 'response', None), 'status_code', None)
+                      or getattr(e, 'status_code', None)
+                      or getattr(e, 'status', None)
+                      or 500)
+            raise DashboardException(e, http_status_code=status, component='rgw')
 
     @staticmethod
     def _get_owner(owner: str, daemon_name: Optional[str]) -> str:

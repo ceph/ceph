@@ -16,12 +16,15 @@ import xml.etree.ElementTree as ET  # noqa: N814
 from collections import defaultdict
 from enum import Enum
 from subprocess import SubprocessError
-from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse, urlunparse
 from xml.sax.saxutils import escape
 
 import requests
-import xmltodict
+
+try:
+    import xmltodict  # type: ignore
+except ModuleNotFoundError:
+    logging.error("Module 'xmltodict' is not installed.")
 
 from mgr_util import build_url, name_to_config_section
 
@@ -36,6 +39,11 @@ from ..tools import dict_contains_path, dict_get, json_str_to_object, str_to_boo
 from .ceph_service import CephService
 from .orchestrator import OrchClient
 from .service import RgwServiceManager
+
+try:
+    from typing import Any, Dict, List, Optional, Tuple, Union
+except ImportError:
+    pass  # For typing only
 
 logger = logging.getLogger(__name__)
 
@@ -655,7 +663,9 @@ class RgwClient(RestClient):
             'next_continuation_token'.
         """
         # pylint: disable=unused-argument
-        params = {'list-type': 2, 'max-keys': max_keys}
+        # RGW's XML listing cannot represent control characters (e.g. U+0001)
+        # in object keys, so the JSON listing is used instead.
+        params = {'list-type': 2, 'max-keys': max_keys, 'format': 'json'}
         if prefix:
             params['prefix'] = prefix
         if delimiter:
@@ -664,25 +674,34 @@ class RgwClient(RestClient):
             params['continuation-token'] = continuation_token
 
         try:
-            content = request(params=params, raw_content=True,
-                              headers={'Accept': 'text/xml'}).decode()  # type: ignore
+            content = request(params=params, raw_content=True).decode()  # type: ignore
         except RequestException as e:
-            raise DashboardException(msg=str(e), http_status_code=e.status_code,
+            raise DashboardException(msg=str(e), http_status_code=e.status_code or 500,
                                      component='rgw')
 
-        result = xmltodict.parse(
-            content, force_list=('Contents', 'CommonPrefixes')
-        ).get('ListBucketResult') or {}
+        def collect_entries(pairs):
+            # RGW repeats the 'Contents' and 'CommonPrefixes' keys once per
+            # entry, and dumps the fields of each entry as a positional array.
+            result: Dict[str, Any] = {}
+            for name, value in pairs:
+                if name in ('Contents', 'CommonPrefixes'):
+                    result.setdefault(name, []).append(value)
+                else:
+                    result[name] = value
+            return result
 
+        result = json.loads(content, object_pairs_hook=collect_entries)
+
+        # Fields of a 'Contents' entry: Key, LastModified, ETag, Size, StorageClass, ...
         return {
             'objects': [{
-                'key': obj.get('Key'),
-                'size': int(obj.get('Size') or 0),
-                'last_modified': obj.get('LastModified'),
-                'etag': (obj.get('ETag') or '').strip('"'),
-                'storage_class': obj.get('StorageClass'),
-            } for obj in result.get('Contents') or []],
-            'common_prefixes': [p.get('Prefix') for p in result.get('CommonPrefixes') or []],
+                'key': obj[0],
+                'size': int(obj[3] or 0),
+                'last_modified': obj[1],
+                'etag': (obj[2] or '').strip('"'),
+                'storage_class': obj[4],
+            } for obj in result.get('Contents', [])],
+            'common_prefixes': [p[0] for p in result.get('CommonPrefixes', [])],
             'is_truncated': str_to_bool(result.get('IsTruncated', 'false')),
             'key_count': int(result.get('KeyCount') or 0),
             'prefix': result.get('Prefix') or '',

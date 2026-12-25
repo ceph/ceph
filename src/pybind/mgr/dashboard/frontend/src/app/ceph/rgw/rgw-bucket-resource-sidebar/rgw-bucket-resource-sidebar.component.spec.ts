@@ -40,6 +40,7 @@ describe('RgwBucketResourceSidebarComponent', () => {
     expect(component.owner).toBe('Account1');
 
     expect(component.sidebarItems.map((item) => item.label)).toEqual([
+      'Objects',
       'Configuration',
       'Permissions',
       'Data management',
@@ -50,7 +51,7 @@ describe('RgwBucketResourceSidebarComponent', () => {
       '/rgw/bucket',
       'test22',
       'Account1',
-      'configuration'
+      'objects'
     ]);
   });
 

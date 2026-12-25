@@ -1,0 +1,12 @@
+<cd-table
+  #table
+  [data]="objects"
+  [columns]="columns"
+  columnMode="flex"
+  [sorts]="sorts"
+  [autoReload]="false"
+  identifier="key"
+  (fetchData)="getObjectsList($event)"
+  [status]="tableStatus"
+>
+</cd-table>
