@@ -209,6 +209,14 @@ target_link_libraries(unittest_rgw_ratelimit ${rgw_libs})
 add_ceph_unittest(unittest_rgw_ratelimit)
 
 if(WITH_RADOSGW_RADOS)
+add_executable(unittest_rgw_bulk_upload_stream test_rgw_bulk_upload_stream.cc)
+add_ceph_unittest(unittest_rgw_bulk_upload_stream)
+target_include_directories(unittest_rgw_bulk_upload_stream
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_bulk_upload_stream unit-main ${rgw_libs})
+endif()
+
+if(WITH_RADOSGW_RADOS)
 # ceph_test_rgw_manifest
 set(test_rgw_manifest_srcs test_rgw_manifest.cc)
 add_executable(ceph_test_rgw_manifest
