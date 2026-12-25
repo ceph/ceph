@@ -31,6 +31,7 @@ import pdb
 from collections import namedtuple
 from collections import defaultdict
 from io import BytesIO
+from urllib.parse import urlsplit
 
 from .utils import assert_raises
 from .utils import generate_random
@@ -7504,6 +7505,72 @@ def test_cors_presigned_put_object_tenant_with_acl():
         method='put_object',
         cannedACL='private',
     )
+
+def _get_with_origin_until_close(url):
+    """
+    Send a GET with an Origin header on a connection of its own, ask the
+    server to close it and read until it does. Check that Content-Length
+    counts every byte that followed the response headers, and return the
+    status code and those bytes.
+
+    boto3 and requests stop reading at Content-Length, so they do not show
+    whether the server sent less or more than that.
+    """
+    parsed = urlsplit(url)
+    is_secure = parsed.scheme == 'https'
+    # botocore leaves a default port out of the host that it signs
+    host = parsed.hostname if parsed.port == (443 if is_secure else 80) else parsed.netloc
+    req = (f'GET {parsed.path}?{parsed.query} HTTP/1.1\r\n'
+           f'Host: {host}\r\n'
+           'Origin: http://example.com\r\n'
+           'Connection: close\r\n\r\n').encode()
+
+    s = socket.create_connection((parsed.hostname, parsed.port), timeout=30)
+    if is_secure:
+        ctx = ssl.create_default_context()
+        if not get_config_ssl_verify():
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(s, server_hostname=parsed.hostname)
+    with s:
+        s.sendall(req)
+        head, _, sent = s.makefile('rb').read().partition(b'\r\n\r\n')
+
+    content_length = re.search(rb'(?im)^content-length: *(\d+)', head).group(1)
+    assert len(sent) == int(content_length)
+    return int(head.split()[1]), sent
+
+def test_cors_origin_no_cors_config_response_body():
+    """
+    An Origin header on a request to a bucket without CORS configuration
+    must not change the response: a GET returns the whole object.
+    """
+    client = get_client()
+    bucket_name = get_new_bucket(client)
+    client.put_object(Bucket=bucket_name, Key='foo', Body='bar')
+
+    url = client.generate_presigned_url(
+        ClientMethod='get_object',
+        Params={'Bucket': bucket_name, 'Key': 'foo'},
+    )
+    assert _get_with_origin_until_close(url) == (200, b'bar')
+
+def test_cors_origin_no_cors_config_error_response_body():
+    """
+    An Origin header on a request that fails must not change the response
+    either: the error document is all that the server sends.
+    """
+    client = get_client()
+    bucket_name = get_new_bucket(client)
+
+    # no lifecycle configuration is set, so this GET fails inside the op
+    url = client.generate_presigned_url(
+        ClientMethod='get_bucket_lifecycle_configuration',
+        Params={'Bucket': bucket_name},
+    )
+    status, sent = _get_with_origin_until_close(url)
+    assert status == 404
+    assert b'<Code>NoSuchLifecycleConfiguration</Code>' in sent
 
 @pytest.mark.tagging
 def test_set_bucket_tagging():
