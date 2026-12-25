@@ -2258,6 +2258,48 @@ TEST(LibCephFS, DirChangeAttrRemoveFile) {
   ceph_shutdown(cmount);
 }
 
+// growing a file must set its mtime to the current time
+TEST(LibCephFS, TruncateGrowMtime) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(ceph_mount(cmount, "/"), 0);
+
+  char name[64];
+  sprintf(name, "/truncate_grow_%d", getpid());
+  int fd = ceph_open(cmount, name, O_RDWR|O_CREAT|O_EXCL, 0666);
+  ASSERT_LE(0, fd);
+  for (int i = 1; i <= 4; i++) {
+    time_t before = time(nullptr);
+    if (i % 2)
+      ASSERT_EQ(0, ceph_ftruncate(cmount, fd, i * 4096));
+    else
+      ASSERT_EQ(0, ceph_truncate(cmount, name, i * 4096));
+    struct ceph_statx stx;
+    ASSERT_EQ(0, ceph_fstatx(cmount, fd, &stx,
+			     CEPH_STATX_SIZE|CEPH_STATX_MTIME, 0));
+    ASSERT_EQ((uint64_t)i * 4096, stx.stx_size);
+    // allow for some skew between the clocks of the client and the MDS
+    ASSERT_NEAR((double)before, (double)stx.stx_mtime.tv_sec, 60);
+  }
+
+  // and with an mtime from the caller, to that
+  struct ceph_statx stx = {};
+  stx.stx_size = 65536;
+  stx.stx_mtime.tv_sec = 1000000000;
+  ASSERT_EQ(0, ceph_fsetattrx(cmount, fd, &stx,
+			      CEPH_SETATTR_SIZE|CEPH_SETATTR_MTIME));
+  ASSERT_EQ(0, ceph_fstatx(cmount, fd, &stx,
+			   CEPH_STATX_SIZE|CEPH_STATX_MTIME, 0));
+  ASSERT_EQ(65536u, stx.stx_size);
+  ASSERT_EQ(1000000000, stx.stx_mtime.tv_sec);
+
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+  ASSERT_EQ(0, ceph_unlink(cmount, name));
+  ceph_shutdown(cmount);
+}
+
 TEST(LibCephFS, SetSize) {
   struct ceph_mount_info *cmount;
   ASSERT_EQ(ceph_create(&cmount, NULL), 0);
