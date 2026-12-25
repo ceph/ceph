@@ -6258,8 +6258,15 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
   }
 
   if (!cb_processed) { 
-    ldpp_dout(dpp, 20) << "Callback not processed, object:" << dest_obj << dendl;
-    return -EIO; 
+    // only an empty object sends no data to run the attrs handler
+    if (!headers.contains("CONTENT_LENGTH") || accounted_size != 0) {
+      ldpp_dout(dpp, 0) << "ERROR: no data received for object:" << dest_obj << dendl;
+      return -EIO;
+    }
+    ret = cb.process_attrs();
+    if (ret < 0) {
+      return ret;
+    }
   }
 
   ret = cb.flush();

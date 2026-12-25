@@ -11285,12 +11285,13 @@ def test_restore_object_permanent():
     
     bucket = get_new_bucket()
     client = get_client()
-    key = 'test_restore_perm'
-    data = 'permanent restore data'
+    objs = {'test_restore_perm': 'permanent restore data',
+            'test_restore_perm_empty': ''}
 
-    # Put object
-    client.put_object(Bucket=bucket, Key=key, Body=data)
-    verify_object(client, bucket, key, data)
+    # Put objects
+    for key, data in objs.items():
+        client.put_object(Bucket=bucket, Key=key, Body=data)
+        verify_object(client, bucket, key, data)
 
     # Transition object to cloud storage class
     rules = [{'ID': 'rule1', 'Transitions': [{'Days': 1, 'StorageClass': cloud_sc}], 'Prefix': '', 'Status': 'Enabled'}]
@@ -11300,21 +11301,25 @@ def test_restore_object_permanent():
     lc_interval = get_lc_debug_interval()
     time.sleep(10 * lc_interval)
 
-    # Verify object is transitioned
-    verify_transition(client, bucket, key, cloud_sc)
+    # Verify objects are transitioned
+    for key in objs:
+        verify_transition(client, bucket, key, cloud_sc)
 
     # delete lifecycle to prevent re-transition post permanent restore
     response = client.delete_bucket_lifecycle(Bucket=bucket)
 
     restore_period = get_restore_processor_period()
-    # Restore object permanently
-    client.restore_object(Bucket=bucket, Key=key, RestoreRequest={})
+    # Restore objects permanently
+    for key in objs:
+        client.restore_object(Bucket=bucket, Key=key, RestoreRequest={})
     time.sleep(3*restore_period)
 
-    # Verify object is restored permanently
-    response = client.head_object(Bucket=bucket, Key=key)
-    assert response['ContentLength'] == len(data)
-    verify_transition(client, bucket, key, 'STANDARD')
+    # Verify objects are restored permanently. A stub is 0 bytes too, so
+    # the storage class is what shows the empty object restored
+    for key, data in objs.items():
+        response = client.head_object(Bucket=bucket, Key=key)
+        assert response['ContentLength'] == len(data)
+        verify_transition(client, bucket, key, 'STANDARD')
 
 @pytest.mark.cloud_restore
 @pytest.mark.fails_on_aws
