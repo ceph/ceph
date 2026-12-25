@@ -3787,6 +3787,41 @@ class TestNFSClusterIngressPlacement:
             mock_apply.assert_called_once()
             assert mock_apply.call_args.kwargs['ingress_placement'] == self.ingress_placement
 
+    def test_create_nfs_cluster_passes_haproxy_health_check_interval(self):
+        """haproxy_health_check_interval must be forwarded to _call_orch_apply_nfs."""
+        mgr = MagicMock()
+        cluster = NFSCluster(mgr)
+        with mock.patch('nfs.cluster.create_ganesha_pool'), \
+                mock.patch.object(cluster, 'create_empty_rados_obj'), \
+                mock.patch('nfs.cluster.available_clusters', return_value=[]), \
+                mock.patch.object(cluster, '_call_orch_apply_nfs') as mock_apply:
+            cluster.create_nfs_cluster(
+                cluster_id=self.cluster_id,
+                placement='host1',
+                virtual_ip=self.virtual_ip,
+                ingress=True,
+                haproxy_health_check_interval='5s',
+            )
+            mock_apply.assert_called_once()
+            assert mock_apply.call_args.kwargs['haproxy_health_check_interval'] == '5s'
+
+    def test_create_nfs_cluster_haproxy_health_check_interval_without_ingress_raises(self):
+        from object_format import ErrorResponse
+        mgr = MagicMock()
+        cluster = NFSCluster(mgr)
+        with mock.patch('nfs.cluster.create_ganesha_pool'), \
+                mock.patch.object(cluster, 'create_empty_rados_obj'), \
+                mock.patch('nfs.cluster.available_clusters', return_value=[]), \
+                mock.patch.object(cluster, '_call_orch_apply_nfs') as mock_apply:
+            with pytest.raises(ErrorResponse, match='must be passed along with --ingress'):
+                cluster.create_nfs_cluster(
+                    cluster_id=self.cluster_id,
+                    placement='host1',
+                    virtual_ip=None,
+                    haproxy_health_check_interval='5s',
+                )
+            mock_apply.assert_not_called()
+
     def test_create_nfs_cluster_passes_enable_nfs_metrics(self):
         """enable_nfs_metrics=True must be forwarded to _call_orch_apply_nfs."""
         mgr = MagicMock()

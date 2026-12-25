@@ -34,6 +34,7 @@ Create NFS-Ganesha Cluster
    ceph nfs cluster create <cluster_id> [<placement>] [--ingress] [--virtual_ip <value>] \
           [--ingress-mode {default|keepalive-only|haproxy-standard|haproxy-protocol}] \
           [--ingress-placement <placement>] [--port <int>] \
+          [--haproxy-health-check-interval <value>] \
           [--enable-rdma] [--rdma_port <int>] [--enable-nfsv3] [--networks <value>...] \
           [-i <spec_file>]
 
@@ -77,6 +78,13 @@ To deploy NFS with a high-availability front-end (virtual IP and load balancer),
 ``--ingress`` flag and specify a virtual IP address. This will deploy a combination
 of Keepalived and HAProxy to provide an high-availability NFS frontend for the NFS
 service.
+
+The interval at which HAProxy health-checks the NFS backends can be set with
+``--haproxy-health-check-interval <value>``, where the value is a number followed by a
+unit of ``s``, ``m`` or ``h`` (e.g., ``--haproxy-health-check-interval 5s``). It can
+only be used together with ``--ingress``. If it is not specified, HAProxy uses a
+default interval of ``30s`` for NFS. In an NFS active-active setup, set the
+interval according to the size of the cluster.
 
 .. note:: Enabling ingress provides a stable virtual IP address for the NFS
 	  service, failover between hosts if a host fails, and load
