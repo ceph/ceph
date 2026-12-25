@@ -175,7 +175,7 @@ describe('MgrModuleService', () => {
 
       expect(service.enable).toHaveBeenCalledWith('mirroring', false);
       expect(service.enable).toHaveBeenCalledWith('snap_schedule', false);
-      expect(service.list).toHaveBeenCalledTimes(1);
+      expect(service.list).toHaveBeenCalledTimes(2);
       expect(notificationService.show).toHaveBeenCalledWith(
         jasmine.any(Number),
         jasmine.any(String)
@@ -183,6 +183,27 @@ describe('MgrModuleService', () => {
       expect(service.updateCompleted$.next).toHaveBeenCalled();
       expect(summaryService.startPolling).toHaveBeenCalled();
       discardPeriodicTasks();
+    }));
+
+    it('should settle with list() after a successful enable before completing', fakeAsync(() => {
+      const summaryService = TestBed.inject(SummaryService);
+      spyOn(service, 'enable').and.returnValue(observableOf(null));
+      spyOn(service, 'list').and.returnValue(observableOf([]));
+      spyOn(notificationService, 'show');
+      spyOn(service.updateCompleted$, 'next');
+
+      service.updateModuleState('mirroring', false, null, '', 'Enabled mirroring module');
+      flush();
+
+      expect(service.enable).toHaveBeenCalledWith('mirroring', false);
+      expect(service.list).toHaveBeenCalledTimes(1);
+      expect(blockUIService.start).not.toHaveBeenCalled();
+      expect(notificationService.show).toHaveBeenCalledWith(
+        jasmine.any(Number),
+        jasmine.any(String)
+      );
+      expect(service.updateCompleted$.next).toHaveBeenCalled();
+      expect(summaryService.startPolling).toHaveBeenCalled();
     }));
 
     it('should not disable module without selecting one', () => {

@@ -125,7 +125,12 @@ export class MgrModuleService {
     const moduleToggle$ = enabled ? this.disable(module) : this.enable(module, force);
 
     return moduleToggle$.pipe(
-      map(() => undefined),
+      switchMap(() =>
+        this.list().pipe(
+          map(() => undefined),
+          catchError(() => this.reconnectAfterModuleToggle(reconnectingMessage))
+        )
+      ),
       catchError(() => this.reconnectAfterModuleToggle(reconnectingMessage))
     );
   }
