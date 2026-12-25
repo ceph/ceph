@@ -1960,6 +1960,48 @@ class TestBootstrap(object):
             retval = _cephadm.command_bootstrap(ctx)
             assert retval == 0
 
+    def test_skip_prepare_host_probes_container_engine(self, cephadm_fs, funkypatch):
+        funkypatch.patch('cephadmlib.systemd.call')
+        conf_file = 'foo'
+        cephadm_fs.create_file(conf_file)
+        cmd = self._get_cmd(
+            '--mon-ip', '192.168.1.1',
+            '--skip-mon-network',
+            '--config', conf_file,
+        )
+        with bootstrap_test_ctx(cmd) as ctx:
+            with mock.patch('cephadm.command_prepare_host') as prep, \
+                    mock.patch(
+                        'cephadm.probe_container_engine',
+                        side_effect=RuntimeError('probed'),
+                    ) as probe:
+                with pytest.raises(RuntimeError, match='probed'):
+                    _cephadm.command_bootstrap(ctx)
+            prep.assert_not_called()
+            probe.assert_called_once_with(ctx)
+
+    def test_prepare_host_runs_when_not_skipped(self, cephadm_fs, funkypatch):
+        funkypatch.patch('cephadmlib.systemd.call')
+        conf_file = 'foo'
+        cephadm_fs.create_file(conf_file)
+        cmd = [
+            'bootstrap',
+            '--allow-mismatched-release',
+            '--skip-dashboard',
+            '--mon-ip', '192.168.1.1',
+            '--skip-mon-network',
+            '--config', conf_file,
+        ]
+        with bootstrap_test_ctx(cmd) as ctx:
+            with mock.patch(
+                'cephadm.command_prepare_host',
+                side_effect=RuntimeError('prepared'),
+            ) as prep, mock.patch('cephadm.probe_container_engine') as probe:
+                with pytest.raises(RuntimeError, match='prepared'):
+                    _cephadm.command_bootstrap(ctx)
+            prep.assert_called_once_with(ctx)
+            probe.assert_not_called()
+
     def test_no_mon_addr(self, cephadm_fs, funkypatch):
         funkypatch.patch('cephadmlib.systemd.call')
 
