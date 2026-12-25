@@ -173,8 +173,10 @@ def lock_timeout_log(lock: Lock, timeout: int = 5) -> Iterator[None]:
         logger.debug("locking {} with {} timeout".format(lock, timeout))
         if lock.acquire(timeout=timeout):
             logger.debug("locked {}".format(lock))
-            yield
-            lock.release()
+            try:
+                yield
+            finally:
+                lock.release()
             break
         now = time.time()
         if not warned and now - start > WARN_AFTER:

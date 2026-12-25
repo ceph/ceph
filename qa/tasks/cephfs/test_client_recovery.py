@@ -837,6 +837,58 @@ class TestClientRecovery(CephFSTestCase):
         self.mount_a.umount_wait(force=True)
 
 
+class TestClientRemovedFS(CephFSTestCase):
+    """
+    The mon sends no more mdsmaps for a removed file system.
+    """
+    CLIENTS_REQUIRED = 1
+
+    def test_requests_fail_when_fs_is_removed(self):
+        """
+        That requests to a file system fail once it is removed, both those
+        an MDS already got and those that wait for an MDS, and that the
+        client can be unmounted.
+        """
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("only the userspace client detects a removed fs")
+
+        # A mount without a name follows the default file system, whichever
+        # that is.
+        self.mount_a.remount(cephfs_name=self.fs.name)
+        self.mount_a.run_shell(["mkdir", "a", "b"])
+
+        def touch(path):
+            return self.mount_a.run_shell(["touch", path], wait=False,
+                                          check_status=False)
+
+        info = self.fs.get_rank()
+        self.fs.mds_signal(info['name'], signal.SIGSTOP)
+        try:
+            sent = touch("a/sent")
+            time.sleep(5)
+            self.assertFalse(sent.finished)
+            self.fs.fail()
+        finally:
+            self.fs.mds_signal(info['name'], signal.SIGCONT)
+        waiting = touch("b/waiting")
+        time.sleep(10)
+        self.assertFalse(sent.finished)
+        self.assertFalse(waiting.finished)
+
+        self.fs.rm()
+        try:
+            self.wait_until_true(lambda: sent.finished and waiting.finished,
+                                 timeout=60)
+        except Exception:
+            # abort the FUSE connection, the processes can't be killed
+            self.mount_a.umount_wait(force=True)
+            raise
+        for proc in (sent, waiting):
+            self.assertEqual(proc.exitstatus, 1)
+
+        self.mount_a.umount_wait(require_clean=True)
+
+
 @unittest.skip("Feature is not maintained and requires a full overhaul (see: "
                 "https://tracker.ceph.com/issues/64563). Testing it further "
                 "serves no purpose, so the entire class is disabled until "

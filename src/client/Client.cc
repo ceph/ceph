@@ -2445,6 +2445,11 @@ int Client::make_request(MetaRequest *request,
       break;
     }
 
+    if (fs_removed) {
+      request->abort(-ENOTCONN);
+      break;
+    }
+
     // set up wait cond
     ceph::condition_variable caller_cond;
     request->caller_cond = &caller_cond;
@@ -3589,6 +3594,37 @@ void Client::handle_fs_map_user(const MConstRef<MFSMapUser>& m)
 
   monclient->sub_got("fsmap.user", fsmap_user->get_epoch());
   signal_cond_list(waiting_for_fsmap);
+
+  if ((is_mounting() || is_mounted()) && !fs_removed &&
+      fscid > FS_CLUSTER_ID_ANONYMOUS &&
+      !fsmap_user->filesystems.contains(fscid)) {
+    lderr(cct) << __func__ << " file system " << fscid
+               << " was removed, aborting all requests" << dendl;
+    fs_removed = true;
+    mount_aborted = true;
+    _abort_mds_sessions(-ENOTCONN);
+  }
+}
+
+/*
+ * The mon sends no further mdsmap once a file system is removed, so a mount
+ * or a request that waits for an MDS would wait forever.  A file system can
+ * only be removed when none of its MDS are up: while that is the case and
+ * something waits, ask for the fsmap to see whether the file system still
+ * exists.
+ */
+void Client::check_fs_removed()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  if (!(is_mounting() || is_mounted()) || fs_removed ||
+      fscid <= FS_CLUSTER_ID_ANONYMOUS || mdsmap->get_num_up_mds() > 0 ||
+      (mds_requests.empty() && waiting_for_mdsmap.empty()))
+    return;
+
+  if (monclient->sub_want("fsmap.user", fsmap_user->get_epoch() + 1,
+                          CEPH_SUBSCRIBE_ONETIME))
+    monclient->renew_subs();
 }
 
 // Cancel all the commands for missing or laggy GIDs
@@ -7341,6 +7377,8 @@ int Client::mount(const std::string &mount_root, const UserPerm& perms,
 
   if (require_mds) {
     while (1) {
+      if (fs_removed)
+        return -ENOENT;
       auto availability = mdsmap->is_cluster_available();
       if (availability == MDSMap::STUCK_UNAVAILABLE) {
         // Error out
@@ -7840,6 +7878,8 @@ void Client::tick()
       }
     }
   }
+
+  check_fs_removed();
 
   renew_and_flush_cap_releases();
 
