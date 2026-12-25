@@ -1,0 +1,16 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          CreateMultipartUpload, CopyObject and POST object now put the
+          `s3:x-amz-acl` condition key in the request context when the request
+          names a canned ACL, with that value: in the `x-amz-acl` header, or for
+          POST object in the form's `acl` field. When the request names none, the
+          key is absent. CreateMultipartUpload and CopyObject also put each
+          `s3:x-amz-grant-*` key whose header the request sends. Policy statements
+          on `s3:PutObject` conditioned on these keys now apply to those
+          operations: a Deny that refused a PutObject now refuses the same ACL sent
+          through them, and an Allow that required a value now matches them when
+          the request carries it. A `Null` condition on `s3:x-amz-acl` tells
+          whether one of these requests named a canned ACL.
