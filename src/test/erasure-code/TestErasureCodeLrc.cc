@@ -25,6 +25,7 @@
 #include "erasure-code/lrc/ErasureCodeLrc.h"
 #include "global/global_context.h"
 #include "common/config_proxy.h"
+#include "log/Log.h"
 #include "gtest/gtest.h"
 
 using namespace std;
@@ -601,6 +602,42 @@ TEST(ErasureCodeLrc, minimum_to_decode)
       EXPECT_EQ(available_chunks, minimum);
     }
   }
+}
+
+TEST(ErasureCodeLrc, minimum_to_decode_not_enough_chunks_is_not_an_error)
+{
+  // The OSD asks minimum_to_decode whether each missing object can be
+  // recovered from the shards it has, many times a second while objects are
+  // unfound. -EIO is an expected answer there, not an error to log.
+  ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
+  ErasureCodeProfile profile;
+  profile["mapping"] = "__DDD__DD";
+  profile["layers"] =
+    "[ "
+    "  [ \"_cDDD_cDD\", \"\" ],"
+    "  [ \"c_DDD____\", \"\" ],"
+    "  [ \"_____cDDD\", \"\" ],"
+    "]";
+  EXPECT_EQ(0, lrc.init(profile, &cerr));
+  shard_id_set want_to_read{shard_id_t(8)};
+  shard_id_set available_chunks{shard_id_t(0), shard_id_t(1), shard_id_t(4),
+                                shard_id_t(5), shard_id_t(6)};
+  shard_id_set minimum;
+  set<int> want_to_read_int{8};
+  set<int> available_chunks_int{0, 1, 4, 5, 6};
+  set<int> minimum_int;
+
+  g_conf().set_val_or_die("err_to_stderr", "true");
+  g_conf().apply_changes(nullptr);
+  testing::internal::CaptureStderr();
+  EXPECT_EQ(-EIO, lrc._minimum_to_decode(want_to_read, available_chunks, &minimum));
+  EXPECT_EQ(-EIO, lrc._minimum_to_decode(want_to_read_int, available_chunks_int,
+                                         &minimum_int));
+  g_ceph_context->_log->flush();
+  std::string err = testing::internal::GetCapturedStderr();
+  g_conf().set_val_or_die("err_to_stderr", "false");
+  g_conf().apply_changes(nullptr);
+  EXPECT_EQ(std::string::npos, err.find("not enough chunks")) << err;
 }
 
 TEST(ErasureCodeLrc, encode_decode)

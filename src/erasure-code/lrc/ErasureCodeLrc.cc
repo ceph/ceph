@@ -759,8 +759,8 @@ int ErasureCodeLrc::_minimum_to_decode(const set<int> &want_to_read,
     }
   }
 
-  derr << __func__ << " not enough chunks in " << available_chunks
-       << " to read " << want_to_read << dendl;
+  dout(20) << __func__ << " not enough chunks in " << available_chunks
+           << " to read " << want_to_read << dendl;
   return -EIO;
 }
 
@@ -918,8 +918,8 @@ int ErasureCodeLrc::_minimum_to_decode(const shard_id_set &want_to_read,
     }
   }
 
-  derr << __func__ << " not enough chunks in " << available_chunks
-       << " to read " << want_to_read << dendl;
+  dout(20) << __func__ << " not enough chunks in " << available_chunks
+           << " to read " << want_to_read << dendl;
   return -EIO;
 }
 
