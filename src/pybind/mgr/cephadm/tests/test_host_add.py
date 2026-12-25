@@ -11,7 +11,7 @@ from .fixtures import wait
 ADDRS = {f'host{i}': f'10.0.0.{i}' for i in range(1, 8)}
 
 
-def _resolve(addr):
+def _resolve(addr, **kwargs):
     return addr
 
 
@@ -190,7 +190,7 @@ class TestApplyHosts:
         one_by_one.assert_not_called()
 
     def test_unresolvable_host_is_reported_as_before(self, _resolve_ip, cephadm_module):
-        def _resolve_or_fail(addr):
+        def _resolve_or_fail(addr, **kwargs):
             if addr == ADDRS['host2']:
                 raise OrchestratorError(f'Cannot resolve ip for host {addr}')
             return addr
