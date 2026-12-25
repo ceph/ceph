@@ -150,6 +150,7 @@ kernel clients are present in the cluster, that column can be ignored.
    * - | ``ceph osd pg-upmap``
        | ``ceph osd rm-pg-upmap``
        | ``ceph osd pg-upmap-items``
+       | ``ceph osd pg-upmap-items-many``
        | ``ceph osd rm-pg-upmap-items``
        | ``ceph osd crush weight-set create`` (per-pool weight sets)
        | balancer ``upmap`` mode
