@@ -215,6 +215,16 @@ TEST_F(PolicyTest, Eval1) {
 
 }
 
+TEST_F(PolicyTest, ParseStringForStatement) {
+  // a string is not a statement, alone or in the Statement array
+  for (const string policy : {
+	 R"({"Version": "2012-10-17", "Statement": "x"})",
+	 R"({"Version": "2012-10-17", "Statement": ["x"]})"}) {
+    EXPECT_THROW(Policy(cct.get(), &arbitrary_tenant, policy, true),
+		 rgw::IAM::PolicyParseException) << policy;
+  }
+}
+
 TEST_F(PolicyTest, Parse2) {
   boost::optional<Policy> p;
 
