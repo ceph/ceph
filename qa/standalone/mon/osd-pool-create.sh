@@ -534,7 +534,10 @@ function TEST_osd_pool_create_migrate_from() {
   echo "Source pool id: $SRC_POOL_ID"
   echo "Target pool id: $TGT_POOL_ID"
 
-  grep "Pool $SRC_POOL_ID has the flag NOPGCHANGE so will be skipped" $dir/mgr.x.log || return 1
+  #the mgr looks at the pools every mgr_tick_period, so the line can come
+  #after this point
+  wait_for_string $dir/mgr.x.log \
+    "Pool $SRC_POOL_ID has the flag NOPGCHANGE so will be skipped" || return 1
 
   teardown $dir || return 1
 }
