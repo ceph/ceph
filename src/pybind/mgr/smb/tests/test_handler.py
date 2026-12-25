@@ -686,6 +686,51 @@ def test_apply_full_cluster_create(thandler):
     assert ssdata['spec']['custom_dns'] == ['192.168.76.204']
 
 
+class _MissingSubvolumeResolver(smb.handler._FakePathResolver):
+    """Path resolver that behaves as if the named subvolume was removed."""
+
+    def __init__(self, missing):
+        self.missing = missing
+
+    def resolve(self, volume, subvolumegroup, subvolume, path):
+        if subvolume == self.missing:
+            raise smb.proto.CephFSSubvolumeResolutionError(
+                f"subvolume '{subvolume}' does not exist"
+            )
+        return super().resolve(volume, subvolumegroup, subvolume, path)
+
+
+def test_apply_remove_share_with_stale_subvolume_share(thandler):
+    test_apply_full_cluster_create(thandler)
+    # the subvolume backing the homedirs share is removed behind our back
+    thandler._path_resolver = _MissingSubvolumeResolver('homedirs')
+    to_apply = [
+        smb.resources.RemovedShare(
+            cluster_id='mycluster1', share_id='archive'
+        )
+    ]
+
+    results = thandler.apply(to_apply)
+    assert not results.success
+    rs = results.to_simplified()
+    errs = [r for r in rs['results'] if not r['success']]
+    assert len(errs) == 1
+    assert errs[0]['resource']['share_id'] == 'homedirs'
+    assert "subvolume 'homedirs'" in errs[0]['msg']
+    assert 'update or remove the share' in errs[0]['msg']
+
+    # removing the stale share itself does not need the subvolume path
+    to_apply = [
+        smb.resources.RemovedShare(
+            cluster_id='mycluster1', share_id='homedirs'
+        )
+    ]
+    results = thandler.apply(to_apply)
+    assert results.success, results.to_simplified()
+    cfdata = thandler.public_store['mycluster1', 'config.smb'].get()
+    assert cfdata['shares'] == {}
+
+
 def test_apply_remove_share(thandler):
     test_apply_full_cluster_create(thandler)
     to_apply = [
