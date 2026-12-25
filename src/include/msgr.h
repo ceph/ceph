@@ -39,6 +39,17 @@
 
 /*
  * messenger V2 features
+ *
+ * Banner bits are allocated in order.  Bits 2 to 5 are reserved for work
+ * in review, so that no two builds ever give a bit two meanings:
+ *   2  KEY_SHARE           ephemeral key exchange
+ *   3  KEY_UPDATE          stream key update
+ *   4  EXTENDED_FEATURES   the extended feature set of
+ *                          include/ceph_features_ext.h
+ *   5  TLS                 TLS connection mode
+ * Banner bits are for the messenger itself.  Other features that peers
+ * must agree on take extended feature numbers (see
+ * doc/dev/feature-registry.rst).
  */
 #define CEPH_MSGR2_INCARNATION_1 (0ull)
 
@@ -52,6 +63,7 @@
 
 DEFINE_MSGR2_FEATURE(0, 1, REVISION_1)   // msgr2.1
 DEFINE_MSGR2_FEATURE(1, 1, COMPRESSION)  // on-wire compression
+DEFINE_MSGR2_FEATURE(4, 1, EXTENDED_FEATURES)  // ceph_features_ext.h
 
 /*
  * Features supported.  Should be everything above.
@@ -59,6 +71,7 @@ DEFINE_MSGR2_FEATURE(1, 1, COMPRESSION)  // on-wire compression
 #define CEPH_MSGR2_SUPPORTED_FEATURES \
 	(CEPH_MSGR2_FEATURE_REVISION_1 | \
 	 CEPH_MSGR2_FEATURE_COMPRESSION | \
+         CEPH_MSGR2_FEATURE_EXTENDED_FEATURES | \
 	 0ULL)
 
 #define CEPH_MSGR2_REQUIRED_FEATURES (0ULL)
