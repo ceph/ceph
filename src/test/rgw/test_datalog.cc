@@ -442,6 +442,61 @@ CORO_TEST_F(DataLogBulky, BulkyCycleRecovery, DataLogBulky) {
   co_return;
 }
 
+// A generation change must not look like the end of the log. Sync polls
+// with the last id of the old generation and a full page must not go idle
+// while a newer generation already has entries.
+CORO_TEST_F(DataLogBulky, ListCrossesGeneration, DataLogBulky) {
+  const BucketGen older{{{"", "gen-boundary-older"}, 1}, 0};
+  const BucketGen newer{{{"", "gen-boundary-newer"}, 2}, 0};
+  co_await add_entry(dpp(), older);
+  co_await datalog->change_format(dpp(), log_type::omap);
+  co_await add_entry(dpp(), newer);
+
+  std::vector<rgw_data_change_log_entry> seen;
+  std::string marker;
+  bool truncated = true;
+  int pages = 0;
+  while (truncated) {
+    std::vector<rgw_data_change_log_entry> entries;
+    std::tie(entries, marker, truncated) =
+      co_await datalog->list_entries(dpp(), 0, 1, marker);
+    ++pages;
+    ASSERT_LE(pages, 4);
+    seen.insert(seen.end(), entries.begin(), entries.end());
+    if (!truncated) {
+      break;
+    }
+    ASSERT_FALSE(marker.empty());
+  }
+  ASSERT_EQ(2u, seen.size());
+  ASSERT_FALSE(seen[0].log_id.empty());
+  ASSERT_FALSE(seen[1].log_id.empty());
+  EXPECT_NE(seen[0].entry.key.find("gen-boundary-older"), std::string::npos);
+  EXPECT_NE(seen[1].entry.key.find("gen-boundary-newer"), std::string::npos);
+  // Generation 0 markers are not prefixed. A later generation is "G<id>@...".
+  EXPECT_NE(seen[0].log_id[0], 'G');
+  EXPECT_EQ(seen[1].log_id[0], 'G');
+
+  // The sync marker stored for an exhausted generation is that entry's id,
+  // not a cursor positioned at the next generation.
+  std::vector<rgw_data_change_log_entry> first_page;
+  std::string resume;
+  bool more = false;
+  std::tie(first_page, resume, more) =
+      co_await datalog->list_entries(dpp(), 0, 1, std::string{});
+  ASSERT_EQ(1u, first_page.size());
+  ASSERT_TRUE(more);
+
+  std::vector<rgw_data_change_log_entry> from_old;
+  std::tie(from_old, resume, more) =
+      co_await datalog->list_entries(dpp(), 0, 10, first_page.front().log_id);
+  ASSERT_EQ(1u, from_old.size());
+  EXPECT_NE(from_old.front().entry.key.find("gen-boundary-newer"),
+            std::string::npos);
+  EXPECT_FALSE(more);
+  co_return;
+}
+
 // trim_entries with max_marker() must not crash on a single-generation cluster.
 CORO_TEST_F(DataLogBulky, TrimWithMaxMarker, DataLogBulky) {
   for (const auto& bg : bulky) {
