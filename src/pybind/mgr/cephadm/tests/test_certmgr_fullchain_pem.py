@@ -18,10 +18,11 @@ import pytest
 from unittest import mock
 from typing import Tuple
 
-from ceph.deployment.service_spec import RGWSpec
+from ceph.deployment.service_spec import CertificateSource, PlacementSpec, RGWSpec
+from orchestrator import OrchestratorError
 
 # Import the wait() helper used throughout cephadm tests to unwrap OrchResult
-from .fixtures import wait
+from .fixtures import _run_cephadm, wait, with_host
 from .pem_fixtures import (
     LEAF_CERT,
     INTERMEDIATE_CA_CERT,
@@ -38,7 +39,10 @@ from .pem_fixtures import (
 )
 
 
-def _generate_ec_cert_key(hostname: str = 'rgw.ec-real-validation.test') -> Tuple[str, str]:
+def _generate_ec_cert_key(
+    hostname: str = 'rgw.ec-real-validation.test',
+    days_valid: int = 365,
+) -> Tuple[str, str]:
     from datetime import datetime, timedelta
 
     from cryptography import x509
@@ -59,8 +63,8 @@ def _generate_ec_cert_key(hostname: str = 'rgw.ec-real-validation.test') -> Tupl
         .issuer_name(issuer)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=365))
+        .not_valid_before(now - timedelta(days=30))
+        .not_valid_after(now + timedelta(days=days_valid))
         .add_extension(
             x509.SubjectAlternativeName([x509.DNSName(hostname)]),
             critical=False,
@@ -980,3 +984,94 @@ class TestGetCertificatesFromSpecFullchain:
 
         assert cert_info.is_valid, cert_info.error_info
         assert not cert_info.is_close_to_expiration
+
+
+# ===========================================================================
+# Tests: certificate validation when a service spec is applied
+# ===========================================================================
+
+class TestApplySpecCertValidation:
+    """User-provided certificates are checked before the spec is stored.
+
+    The certificates are generated on the fly and go through the real
+    cert/key validation, so these tests do not depend on the current date.
+    """
+
+    @staticmethod
+    def _rgw_spec(**kwargs) -> RGWSpec:
+        spec = RGWSpec(
+            service_id='foo',
+            placement=PlacementSpec(hosts=['host1']),
+            ssl=True,
+            **kwargs,
+        )
+        # same as "ceph orch apply -i", this also infers certificate_source
+        spec.validate()
+        return spec
+
+    @staticmethod
+    def _assert_rejected(cephadm_module, spec, match):
+        with pytest.raises(OrchestratorError, match=match):
+            wait(cephadm_module, cephadm_module.apply_rgw(spec))
+        assert 'rgw.foo' not in cephadm_module.spec_store
+
+    @mock.patch('cephadm.serve.CephadmServe._run_cephadm', _run_cephadm('{}'))
+    def test_expired_inline_cert_rejected(self, cephadm_module):
+        cert, key = _generate_ec_cert_key(days_valid=-1)
+        with with_host(cephadm_module, 'host1'):
+            self._assert_rejected(
+                cephadm_module, self._rgw_spec(ssl_cert=cert, ssl_key=key), 'has expired')
+
+    @mock.patch('cephadm.serve.CephadmServe._run_cephadm', _run_cephadm('{}'))
+    def test_inline_key_mismatch_rejected(self, cephadm_module):
+        cert, _ = _generate_ec_cert_key()
+        _, other_key = _generate_ec_cert_key()
+        with with_host(cephadm_module, 'host1'):
+            self._assert_rejected(
+                cephadm_module, self._rgw_spec(ssl_cert=cert, ssl_key=other_key), 'do not match')
+
+    @mock.patch('cephadm.serve.CephadmServe._run_cephadm', _run_cephadm('{}'))
+    def test_expired_rgw_frontend_ssl_certificate_rejected(self, cephadm_module):
+        cert, key = _generate_ec_cert_key(days_valid=-1)
+        with with_host(cephadm_module, 'host1'):
+            self._assert_rejected(
+                cephadm_module,
+                self._rgw_spec(rgw_frontend_ssl_certificate=key + cert),
+                'has expired')
+
+    @mock.patch('cephadm.serve.CephadmServe._run_cephadm', _run_cephadm('{}'))
+    def test_valid_rgw_fullchain_accepted(self, cephadm_module):
+        cert, key = _generate_ec_cert_key()
+        ca_cert, _ = _generate_ec_cert_key('ca.test')
+        spec = self._rgw_spec(rgw_frontend_ssl_certificate=key + cert + ca_cert)
+        with with_host(cephadm_module, 'host1'):
+            out = wait(cephadm_module, cephadm_module.apply_rgw(spec))
+            assert out == 'Scheduled rgw.foo update...'
+            stored = cephadm_module.spec_store['rgw.foo'].spec
+            assert stored.ssl_cert.count('-----BEGIN CERTIFICATE-----') == 2
+
+    @mock.patch('cephadm.serve.CephadmServe._run_cephadm', _run_cephadm('{}'))
+    def test_inline_cert_close_to_expiration_only_warns(self, cephadm_module):
+        cephadm_module.certificate_renewal_threshold_days = 30
+        cert, key = _generate_ec_cert_key(days_valid=10)
+        with with_host(cephadm_module, 'host1'):
+            out = wait(cephadm_module, cephadm_module.apply_rgw(
+                self._rgw_spec(ssl_cert=cert, ssl_key=key)))
+            assert out.startswith('Scheduled rgw.foo update...')
+            assert 'is about to expire' in out
+            assert 'rgw.foo' in cephadm_module.spec_store
+
+    @pytest.mark.parametrize('days_valid, accepted', [(365, True), (-1, False)])
+    @mock.patch('cephadm.serve.CephadmServe._run_cephadm', _run_cephadm('{}'))
+    def test_reference_cert_checked(self, days_valid, accepted, cephadm_module):
+        cert, key = _generate_ec_cert_key(days_valid=days_valid)
+        cm = cephadm_module.cert_mgr
+        cm.save_cert('rgw_ssl_cert', cert, service_name='rgw.foo', user_made=True, editable=True)
+        cm.save_key('rgw_ssl_key', key, service_name='rgw.foo', user_made=True, editable=True)
+        spec = self._rgw_spec(certificate_source=CertificateSource.REFERENCE.value)
+        with with_host(cephadm_module, 'host1'):
+            if accepted:
+                wait(cephadm_module, cephadm_module.apply_rgw(spec))
+                assert 'rgw.foo' in cephadm_module.spec_store
+            else:
+                self._assert_rejected(cephadm_module, spec, 'has expired')
