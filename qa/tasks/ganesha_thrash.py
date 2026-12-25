@@ -34,9 +34,15 @@ class GaneshaDaemon(object):
             'sudo', 'bash', '-c',
             'ENGINE=$(command -v podman || command -v docker) && '
             f'"$ENGINE" kill --signal KILL {self.container}'])
+        # cancel the automatic restart of the unit
+        self._systemctl('stop')
+        # the killed unit is left 'failed', which cephadm reports as a
+        # daemon in error state (CEPHADM_FAILED_DAEMON) if its periodic
+        # refresh comes before the revive, and keeps reporting until the
+        # next refresh, long after the daemon is back
+        self._systemctl('reset-failed', check_status=False)
 
     def stop(self):
-        # after a kill this cancels the automatic restart of the unit
         self._systemctl('stop')
 
     def start(self):
@@ -134,7 +140,8 @@ class GaneshaThrasher(ThrasherGreenlet):
         self.log(f'{action} {daemon.name}')
         if action == 'kill':
             daemon.kill()
-        daemon.stop()
+        else:
+            daemon.stop()
         self.stats[action] += 1
         try:
             delay = self._delay(0.0, self.max_revive_delay)
