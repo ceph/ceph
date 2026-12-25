@@ -399,7 +399,7 @@ void *BlueStore::ClaimRangeStressThread::entry()
       uint64_t off =
         ceph::util::generate_random_number<uint64_t>(0, last) * au;
       PExtentVector exts;
-      uint64_t n = store->alloc->claim_range(off, claim_len, &exts);
+      uint64_t n = store->alloc->claim_range(off, claim_len, alloc_tag_t::unknown(), &exts);
       dout(20) << __func__ << " claimed 0x" << std::hex << n << " of 0x"
                << off << "~" << claim_len << std::dec << dendl;
       if (n == claim_len) {

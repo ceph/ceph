@@ -188,6 +188,7 @@ int64_t StupidAllocator::allocate(
   uint64_t alloc_unit,
   uint64_t max_alloc_size,
   int64_t hint,
+  alloc_tag_t tag,
   PExtentVector *extents)
 {
   uint64_t allocated_size = 0;
@@ -410,7 +411,7 @@ void StupidAllocator::init_rm_free(uint64_t offset, uint64_t length)
   ceph_assert(num_free >= 0);
 }
 
-int64_t StupidAllocator::claim_range(uint64_t offset, uint64_t length, PExtentVector *extents)
+int64_t StupidAllocator::claim_range(uint64_t offset, uint64_t length, alloc_tag_t tag, PExtentVector *extents)
 {
   if (length == 0) {
     return 0;

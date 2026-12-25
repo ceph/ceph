@@ -70,6 +70,7 @@ int64_t Btree2Allocator::allocate(
   uint64_t unit,
   uint64_t max_alloc_size,
   int64_t  hint, // unused and likely unneeded
+  alloc_tag_t tag,
   PExtentVector* extents)
 {
   ldout(cct, 10) << __func__ << std::hex
@@ -104,7 +105,7 @@ int64_t Btree2Allocator::allocate(
 
   auto lock_acquired = mono_clock::now();
 
-  auto ret = _allocate(want, unit, max_alloc_size, hint, extents);
+  auto ret = _allocate(want, unit, max_alloc_size, hint, tag, extents);
 
   logger->tinc_with_max(
       l_bluestore_allocator_alloc_process_lat,
@@ -279,6 +280,7 @@ int64_t Btree2Allocator::_allocate(
   uint64_t unit,
   uint64_t max_alloc_size,
   int64_t  hint, // unused and likely unneeded
+  alloc_tag_t tag,
   PExtentVector* extents)
 {
   uint64_t allocated = 0;
@@ -295,7 +297,7 @@ int64_t Btree2Allocator::_allocate(
     }
     size_t bucket0 = myTraits._get_bucket(want_now);
     int64_t r = __allocate(bucket0, want_now,
-      unit, extents);
+      unit, tag, extents);
     if (r < 0) {
       // Allocation failed.
       break;
@@ -421,6 +423,7 @@ void Btree2Allocator::_try_remove_from_tree(uint64_t start, uint64_t size,
 int64_t Btree2Allocator::claim_range(
   uint64_t offset,
   uint64_t length,
+  alloc_tag_t tag,
   PExtentVector *extents)
 {
   if (length == 0) {
@@ -429,12 +432,13 @@ int64_t Btree2Allocator::claim_range(
   check_claim_range_args(offset, length);
 
   std::lock_guard l(lock);
-  return _claim_range(offset, length, extents);
+  return _claim_range(offset, length, tag, extents);
 }
 
 int64_t Btree2Allocator::_claim_range(
   uint64_t offset,
   uint64_t length,
+  alloc_tag_t tag,
   PExtentVector *extents)
 {
   // release() may park free extents in the lockless cache instead of the
@@ -477,6 +481,7 @@ int64_t Btree2Allocator::__allocate(
   size_t bucket0,
   uint64_t size,
   uint64_t unit,
+  alloc_tag_t tag,
   PExtentVector* extents)
 {
   int64_t allocated = 0;
@@ -520,6 +525,7 @@ int64_t Btree2Allocator::__allocate(
             unit,
             size,
             0,
+            tag,
             extents); // 0 is returned if error were detected.
           allocated += r;
           ceph_assert(size >= (uint64_t)r);
