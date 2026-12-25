@@ -94,9 +94,49 @@ describe('CreateClusterComponent', () => {
     expect(osdServiceSpy).toHaveBeenCalledTimes(0);
   });
 
+  it('should not create OSDs when Create OSDs step was skipped via Next', () => {
+    openTearsheet();
+    const osdServiceSpy = spyOn(osdService, 'create').and.callThrough();
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue({
+      skipped: true,
+      created: false,
+      selectedOption: null,
+      simpleDeployment: true
+    });
+
+    component.onSubmit();
+    fixture.detectChanges();
+
+    expect(component.stepsToSkip['Create OSDs']).toBe(true);
+    expect(osdServiceSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it('should not create OSDs from recommended defaults when step has no explicit intent', () => {
+    openTearsheet();
+    const osdServiceSpy = spyOn(osdService, 'create').and.callThrough();
+    component.selectedOption = { option: 'cost_capacity', encrypted: false };
+    component.simpleDeployment = true;
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue(null);
+
+    component.onSubmit();
+    fixture.detectChanges();
+
+    expect(osdServiceSpy).toHaveBeenCalledTimes(0);
+  });
+
   it('should ensure osd creation did happen when devices are selected', () => {
+    openTearsheet();
     const osdServiceSpy = spyOn(osdService, 'create').and.callThrough();
     osdService.osdDevices['totalDevices'] = 1;
+    const driveGroup = { spec: { service_id: 'dg1' }, setName: jest.fn(), setFeature: jest.fn() };
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue({
+      skipped: false,
+      created: false,
+      simpleDeployment: false,
+      selectedOption: { option: 'cost_capacity', encrypted: false },
+      driveGroup
+    });
+
     component.onSubmit();
     fixture.detectChanges();
     expect(osdServiceSpy).toHaveBeenCalledTimes(1);
@@ -120,22 +160,63 @@ describe('CreateClusterComponent', () => {
     expect(hostServiceSpy).toHaveBeenCalled();
   });
 
-  it('should show skip button in the Create OSDs step', () => {
+  it('should default Create OSDs step to skipped so Next acts as skip', () => {
     const stepFixture = TestBed.createComponent(CreateClusterStep2Component);
     stepFixture.detectChanges();
-    const skipBtn = stepFixture.debugElement.query(By.css('#skipStepBtn')).nativeElement;
-    expect(skipBtn).not.toBe(null);
-    expect(skipBtn.textContent.trim()).toBe('Skip');
+    expect(stepFixture.componentInstance.formGroup.get('skipped').value).toBe(true);
+    expect(stepFixture.componentInstance.formGroup.get('created').value).toBe(false);
   });
 
-  it('should skip the Create OSDs step', () => {
-    openTearsheet();
-    spyOn(component.tearsheet, 'onNext');
+  it('should not render a Skip button in the Create OSDs step', () => {
+    const stepFixture = TestBed.createComponent(CreateClusterStep2Component);
+    stepFixture.detectChanges();
+    expect(stepFixture.debugElement.query(By.css('#skipStepBtn'))).toBeNull();
+  });
 
-    component.onSkipOsdStep();
-    fixture.detectChanges();
+  it('should mark Create OSDs skipped when validating leave without creating', () => {
+    openTearsheet();
+    const stepFixture = TestBed.createComponent(CreateClusterStep2Component);
+    stepFixture.detectChanges();
+    const osdStep = stepFixture.componentInstance;
+    osdStep.formGroup.patchValue({
+      skipped: false,
+      created: false,
+      selectedOption: { option: 'cost_capacity', encrypted: false }
+    });
+    component.osdStep = osdStep;
+
+    component.onValidateStep({ step: 1 });
+
+    expect(osdStep.formGroup.get('skipped').value).toBe(true);
+    expect(osdStep.formGroup.get('selectedOption').value).toBeNull();
+  });
+
+  it('should clear Create OSDs skip when step has explicit create intent', () => {
+    openTearsheet();
+    component.stepsToSkip['Create OSDs'] = true;
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue({
+      skipped: false,
+      created: false,
+      simpleDeployment: true,
+      selectedOption: { option: 'cost_capacity', encrypted: false }
+    });
+
+    component['previousStepIndex'] = 1;
+    component.onStepChanged({ current: 2 });
+
+    expect(component.stepsToSkip['Create OSDs']).toBe(false);
+  });
+
+  it('should mark Create OSDs skipped when leaving step without create intent', () => {
+    openTearsheet();
+    component['previousStepIndex'] = 1;
+    spyOn(component.tearsheet, 'getStepValueByLabel').and.returnValue({
+      skipped: true,
+      created: false
+    });
+
+    component.onStepChanged({ current: 2 });
 
     expect(component.stepsToSkip['Create OSDs']).toBe(true);
-    expect(component.tearsheet.onNext).toHaveBeenCalled();
   });
 });
