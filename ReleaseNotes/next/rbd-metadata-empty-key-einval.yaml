@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rbd:
+      notes:
+        - |
+          Setting image or pool metadata with an empty key now fails with
+          `EINVAL` (for example, `rbd image-meta set <image> "" <value>`).
+          Such a key could be read back but was never listed. An empty key that
+          already exists can still be removed.
