@@ -74,6 +74,8 @@ class AsyncConnection : public Connection {
                             : inactive_timeout_us;
   }
 
+  // true if this incoming connection may take over an existing session
+  bool may_take_over(const AsyncConnection& existing);
   bool is_queued() const;
   void shutdown_socket();
 
