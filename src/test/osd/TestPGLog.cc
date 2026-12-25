@@ -3942,6 +3942,147 @@ TEST_F(PGLogTrimTest, TestCopyAfter2) {
   EXPECT_EQ(7u, copy.dups.size()) << copy;
 }
 
+// Pool migration source: OSD-internal entries (source-deletes) must NOT be
+// kept as dups, while client entries must survive even if older than the
+// version-span window.
+TEST_F(PGLogTrimTest, MigrationSrcInternalOpsNotKeptAsDups)
+{
+  SetUp(5);
+  PGLog::IndexedLog log;
+  log.head = mk_evt(21, 107);
+  log.skip_can_rollback_to_to_head();
+  log.tail = mk_evt(9, 99);
+  log.head = mk_evt(9, 99);
+
+  entity_name_t client = entity_name_t::CLIENT(777);
+  entity_name_t osd_actor = entity_name_t::OSD(1);
+
+  // Three client ops (versions 100, 101, 102).
+  log.add(mk_ple_mod(mk_obj(1), mk_evt(10, 100), mk_evt(9, 99),
+		     osd_reqid_t(client, 8, 1)));
+  log.add(mk_ple_dt(mk_obj(2), mk_evt(15, 101), mk_evt(10, 100),
+		    osd_reqid_t(client, 8, 2)));
+  log.add(mk_ple_mod(mk_obj(3), mk_evt(15, 102), mk_evt(15, 101),
+		     osd_reqid_t(client, 8, 3)));
+  // Four OSD-internal source-delete entries (versions 103-106).
+  log.add(mk_ple_dt(mk_obj(4), mk_evt(20, 103), mk_evt(15, 102),
+		    osd_reqid_t(osd_actor, 0, 10)));
+  log.add(mk_ple_dt(mk_obj(5), mk_evt(20, 104), mk_evt(20, 103),
+		    osd_reqid_t(osd_actor, 0, 11)));
+  log.add(mk_ple_dt(mk_obj(6), mk_evt(20, 105), mk_evt(20, 104),
+		    osd_reqid_t(osd_actor, 0, 12)));
+  log.add(mk_ple_dt(mk_obj(7), mk_evt(21, 106), mk_evt(20, 105),
+		    osd_reqid_t(osd_actor, 0, 13)));
+  // One more client op (version 107) stays in the log.
+  log.add(mk_ple_mod(mk_obj(1), mk_evt(21, 107), mk_evt(21, 106),
+		     osd_reqid_t(client, 8, 4)));
+
+  eversion_t write_from_dups = eversion_t::max();
+
+  // Trim through version 106 (leaving just the last client op).
+  // With migration_src=true, OSD-internal entries must not become dups.
+  log.trim(cct, mk_evt(21, 106), nullptr, nullptr, &write_from_dups,
+	   /*migration_src=*/true);
+
+  EXPECT_EQ(1u, log.log.size()) << log;
+  // Only the 3 client entries become dups; the 4 OSD-internal ones are skipped.
+  EXPECT_EQ(3u, log.dups.size()) << log;
+  for (const auto& d : log.dups) {
+    EXPECT_TRUE(d.reqid.name.is_client())
+      << "OSD-internal dup leaked into dups: " << d;
+  }
+}
+
+// Pool migration source: a client dup older than the version-span window
+// survives because the span cutoff is disabled; only the count cap applies.
+TEST_F(PGLogTrimTest, MigrationSrcClientDupSurvivesVersionSpan)
+{
+  // Track only 4 dups by count.
+  SetUp(4);
+  PGLog::IndexedLog log;
+  log.head = mk_evt(21, 110);
+  log.skip_can_rollback_to_to_head();
+  log.tail = mk_evt(9, 99);
+  log.head = mk_evt(9, 99);
+
+  entity_name_t client = entity_name_t::CLIENT(777);
+  entity_name_t osd_actor = entity_name_t::OSD(1);
+
+  // Client op at version 100 — will be more than dups_tracked=4 versions
+  // behind the head after trimming, so the version-span would normally drop it.
+  log.add(mk_ple_mod(mk_obj(1), mk_evt(10, 100), mk_evt(9, 99),
+		     osd_reqid_t(client, 8, 1)));
+  // Three OSD-internal deletions (101-103).
+  log.add(mk_ple_dt(mk_obj(2), mk_evt(15, 101), mk_evt(10, 100),
+		    osd_reqid_t(osd_actor, 0, 20)));
+  log.add(mk_ple_dt(mk_obj(3), mk_evt(15, 102), mk_evt(15, 101),
+		    osd_reqid_t(osd_actor, 0, 21)));
+  log.add(mk_ple_dt(mk_obj(4), mk_evt(20, 103), mk_evt(15, 102),
+		    osd_reqid_t(osd_actor, 0, 22)));
+  // Three more entries stay in the log.
+  log.add(mk_ple_mod(mk_obj(5), mk_evt(21, 104), mk_evt(20, 103),
+		     osd_reqid_t(client, 8, 2)));
+  log.add(mk_ple_mod(mk_obj(6), mk_evt(21, 108), mk_evt(21, 104),
+		     osd_reqid_t(client, 8, 3)));
+  log.add(mk_ple_mod(mk_obj(7), mk_evt(21, 110), mk_evt(21, 108),
+		     osd_reqid_t(client, 8, 4)));
+
+  eversion_t write_from_dups = eversion_t::max();
+
+  // Trim through 103 (the OSD-internal entries).
+  log.trim(cct, mk_evt(20, 103), nullptr, nullptr, &write_from_dups,
+	   /*migration_src=*/true);
+
+  // 3 entries remain in log (104, 108, 110).
+  EXPECT_EQ(3u, log.log.size()) << log;
+  // Only 1 client entry (version 100) becomes a dup; OSD-internal skipped.
+  // Count cap is 4, so 1 <= 4: the client dup must survive even though
+  // version 110 - 100 = 10 > dups_tracked=4 (which would have dropped it).
+  EXPECT_EQ(1u, log.dups.size()) << log;
+  EXPECT_EQ(osd_reqid_t(client, 8, 1), log.dups.front().reqid);
+}
+
+// Non-migration pool: behaviour is unchanged — version-span cutoff applies
+// and OSD-entity reqids are kept as dups normally.
+TEST_F(PGLogTrimTest, NonMigrationTrimUnchanged)
+{
+  SetUp(5);
+  PGLog::IndexedLog log;
+  log.head = mk_evt(21, 107);
+  log.skip_can_rollback_to_to_head();
+  log.tail = mk_evt(9, 99);
+  log.head = mk_evt(9, 99);
+
+  entity_name_t client = entity_name_t::CLIENT(777);
+
+  log.add(mk_ple_mod(mk_obj(1), mk_evt(10, 100), mk_evt(9, 99),
+		     osd_reqid_t(client, 8, 1)));
+  log.add(mk_ple_dt(mk_obj(2), mk_evt(15, 101), mk_evt(10, 100),
+		    osd_reqid_t(client, 8, 2)));
+  log.add(mk_ple_mod(mk_obj(3), mk_evt(15, 102), mk_evt(15, 101),
+		     osd_reqid_t(client, 8, 3)));
+  log.add(mk_ple_mod(mk_obj(4), mk_evt(20, 103), mk_evt(15, 102),
+		     osd_reqid_t(client, 8, 4)));
+  log.add(mk_ple_mod(mk_obj(5), mk_evt(21, 104), mk_evt(20, 103),
+		     osd_reqid_t(client, 8, 5)));
+  log.add(mk_ple_dt(mk_obj(6), mk_evt(21, 106), mk_evt(21, 104),
+		    osd_reqid_t(client, 8, 6)));
+  log.add(mk_ple_dt(mk_obj(7), mk_evt(21, 107), mk_evt(21, 106),
+		    osd_reqid_t(client, 8, 7)));
+
+  eversion_t write_from_dups = eversion_t::max();
+
+  // Trim through version 104 with migration_src=false (default).
+  // head version is 107, dups_tracked=5: earliest_dup_version = 107-5+1=103.
+  // Entries 100, 101, 102 (< 103) fall outside the span: NOT kept as dups.
+  // Entries 103 and 104 (>= 103) are within the span: kept as dups.
+  log.trim(cct, mk_evt(21, 104), nullptr, nullptr, &write_from_dups);
+
+  EXPECT_EQ(2u, log.log.size()) << log;  // 106 and 107 remain
+  // entries trimmed: 100,101,102,103,104; of these >= 103: 103 and 104.
+  EXPECT_EQ(2u, log.dups.size()) << log;
+}
+
 // Test for merge_log with existing missing list and divergent log
 // This reproduces the issue where missing and rmissing lists become inconsistent
 // Test that merge_log correctly handles epoch changes with out-of-order recovery.

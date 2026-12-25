@@ -1414,6 +1414,18 @@ protected:
   // The migration from ec2_finished_src has finished.
   static constexpr int64_t ec2_finished_src = 8;
   static constexpr int64_t ec4_finished_tgt = 9;
+  // Finished PG of a migration still in progress, and a finished migration,
+  // each with last_force_op_resend at the map's epoch ("resend") or at an
+  // older epoch ("stale"), as a pool change elsewhere (e.g. stretch mode) can
+  // leave them.
+  static constexpr int64_t ec2_pg_resend_src = 10;
+  static constexpr int64_t ec4_pg_resend_tgt = 11;
+  static constexpr int64_t ec2_pg_stale_src = 12;
+  static constexpr int64_t ec4_pg_stale_tgt = 13;
+  static constexpr int64_t ec2_fin_resend_src = 14;
+  static constexpr int64_t ec4_fin_resend_tgt = 15;
+  static constexpr int64_t ec2_fin_stale_src = 16;
+  static constexpr int64_t ec4_fin_stale_tgt = 17;
 
   boost::asio::io_context ioc;
   // Never started; the Objecter's log lines name its messenger.
@@ -1481,6 +1493,41 @@ protected:
              migration_src(make_ec_pool(2, 1, 4096), ec4_finished_tgt, true),
              {0, 1, 2});
     add_pool(map, ec4_finished_tgt, make_ec_pool(4, 2, 4096), {7, 6, 5, 4, 3, 2});
+
+    const std::vector<std::pair<int64_t, int64_t>> pg_pairs = {
+      {ec2_pg_resend_src, ec4_pg_resend_tgt},
+      {ec2_pg_stale_src, ec4_pg_stale_tgt}};
+    for (auto [src, tgt] : pg_pairs) {
+      add_pool(map, src, migration_src(make_ec_pool(2, 1, 4096), tgt, true),
+               {0, 1, 2});
+      add_pool(map, tgt, migration_tgt(make_ec_pool(4, 2, 4096), src),
+               {7, 6, 5, 4, 3, 2});
+    }
+    const std::vector<std::pair<int64_t, int64_t>> fin_pairs = {
+      {ec2_fin_resend_src, ec4_fin_resend_tgt},
+      {ec2_fin_stale_src, ec4_fin_stale_tgt}};
+    for (auto [src, tgt] : fin_pairs) {
+      add_pool(map, src, migration_src(make_ec_pool(2, 1, 4096), tgt, true),
+               {0, 1, 2});
+      add_pool(map, tgt, make_ec_pool(4, 2, 4096), {7, 6, 5, 4, 3, 2});
+    }
+
+    // Objecter::_calc_target() only force-resends when the map's epoch is
+    // exactly the pool's last_force_op_resend, so set it once the final epoch
+    // is known.
+    OSDMap::Incremental inc(map.get_epoch() + 1);
+    inc.fsid = map.get_fsid();
+    for (int64_t id : {ec2_pg_resend_src, ec4_pg_resend_tgt,
+                       ec2_fin_resend_src, ec4_fin_resend_tgt}) {
+      inc.new_pools[id] = *map.get_pg_pool(id);
+      inc.new_pools[id].set_last_force_op_resend(inc.epoch);
+    }
+    for (int64_t id : {ec2_pg_stale_src, ec4_pg_stale_tgt,
+                       ec2_fin_stale_src, ec4_fin_stale_tgt}) {
+      inc.new_pools[id] = *map.get_pg_pool(id);
+      inc.new_pools[id].set_last_force_op_resend(2);
+    }
+    map.apply_incremental(inc);
 
     objecter->start(&map);
   }
@@ -1562,7 +1609,68 @@ TEST_F(TestSplitOpPoolMigration, FinishedSourceDirectReadUsesTargetLayout)
   op->put();
 }
 
+// A forced resend must not change routing: a client whose map epoch is
+// exactly a pool's last_force_op_resend still routes a finished PG to the
+// target, or the resend would be reordered against ops that go straight to the
+// target.  8192~4096 is on shard 0 of the k=2 source and shard 2 of the k=4
+// target.
+TEST_F(TestSplitOpPoolMigration, FinishedPGResendEpochRoutesToTarget)
+{
+  auto op = make_read_op(ec2_pg_resend_src, 8192, 4096);
+  EXPECT_FALSE(create(op));
+  EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ);
+  expect_direct_read_on(op, ec4_pg_resend_tgt, 2);
+  op->put();
+}
+
+// A client that has moved past that epoch routes the same way.
+TEST_F(TestSplitOpPoolMigration, FinishedPGLaterEpochRoutesToTarget)
+{
+  auto op = make_read_op(ec2_pg_stale_src, 8192, 4096);
+  EXPECT_FALSE(create(op));
+  EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ);
+  expect_direct_read_on(op, ec4_pg_stale_tgt, 2);
+  op->put();
+}
+
+TEST_F(TestSplitOpPoolMigration, FinishedMigrationResendEpochRoutesToTarget)
+{
+  auto op = make_read_op(ec2_fin_resend_src, 8192, 4096);
+  EXPECT_FALSE(create(op));
+  EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ);
+  expect_direct_read_on(op, ec4_fin_resend_tgt, 2);
+  op->put();
+}
+
+TEST_F(TestSplitOpPoolMigration, FinishedMigrationLaterEpochRoutesToTarget)
+{
+  auto op = make_read_op(ec2_fin_stale_src, 8192, 4096);
+  EXPECT_FALSE(create(op));
+  EXPECT_TRUE(op->target.flags & CEPH_OSD_FLAG_EC_DIRECT_READ);
+  expect_direct_read_on(op, ec4_fin_stale_tgt, 2);
+  op->put();
+}
+
 // A replicated PG has no shards to read directly.
+// _calc_target records that an op routes to a migration source: ops addressed
+// to ec2_named_tgt go back to ec4_unmigrated_src, whose PG has not migrated.
+TEST_F(TestSplitOpPoolMigration, CalcTargetSetsMigrationSrcFlag)
+{
+  auto op = make_read_op(ec2_named_tgt, 8192, 4096);
+  EXPECT_FALSE(create(op));
+  EXPECT_TRUE(op->target.is_migration_src);
+  op->put();
+}
+
+// ec2_src's PG has migrated, so the op routes to ec4_tgt, which is not a source.
+TEST_F(TestSplitOpPoolMigration, CalcTargetClearsMigrationSrcFlagForTarget)
+{
+  auto op = make_read_op(ec2_src, 8192, 4096);
+  EXPECT_FALSE(create(op));
+  EXPECT_FALSE(op->target.is_migration_src);
+  op->put();
+}
+
 TEST_F(TestSplitOpPoolMigration, ECSourceReplicatedTargetNoDirectRead)
 {
   auto op = make_read_op(ec2_to_rep_src, 4096, 4096);

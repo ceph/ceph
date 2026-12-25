@@ -63,3 +63,5 @@ teuthology:
     - ceph-objectstore-tool
     # the 'injectfull' admin socket command
     - injectfull
+    # 'osd pool migrate': crimson-osd has no pool migration support
+    - pool-migration

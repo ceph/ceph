@@ -4659,6 +4659,34 @@ WRITE_CLASS_ENCODER(pg_log_dup_t)
 std::ostream& operator<<(std::ostream& out, const pg_log_dup_t& e);
 
 /**
+ * pool_migration_dup_t - a pool migration source PG's answer when a target PG
+ * asks whether it already applied a client op, so the target can answer a
+ * resend without applying it again.
+ */
+struct pool_migration_dup_t {
+  eversion_t version;
+  version_t user_version = 0;
+  int32_t return_code = 0;
+  std::vector<pg_log_op_return_item_t> op_returns;
+
+  void encode(ceph::buffer::list &bl) const;
+  void decode(ceph::buffer::list::const_iterator &bl);
+
+  bool operator==(const pool_migration_dup_t &rhs) const {
+    return version == rhs.version &&
+      user_version == rhs.user_version &&
+      return_code == rhs.return_code &&
+      op_returns == rhs.op_returns;
+  }
+
+  friend std::ostream& operator<<(std::ostream& out,
+                                  const pool_migration_dup_t& e);
+};
+WRITE_CLASS_ENCODER(pool_migration_dup_t)
+
+std::ostream& operator<<(std::ostream& out, const pool_migration_dup_t& e);
+
+/**
  * pg_log_t - incremental log of recent pg changes.
  *
  *  serves as a recovery queue for recent changes.
