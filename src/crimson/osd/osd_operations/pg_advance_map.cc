@@ -298,23 +298,17 @@ seastar::future<PGAdvanceMap::merge_result_t> PGAdvanceMap::merge_pg(
   if (pg->pgid.is_merge_source(old_pg_num,
                                new_pg_num,
                                &parent)) {
-    parent.is_split(new_pg_num, old_pg_num, &merge_sources);
-    if (!co_await shard_services.seastore_merge_shards_ok(
-          parent, merge_sources)) {
-      co_return merge_result_t{};
-    }
+    // No shard check: a seastore source on another shard copies itself
+    // to the target's shard in finish_merge_source.
     co_return merge_result_t{merge_role_t::Source, parent};
   } else if (pg->pgid.is_merge_target(old_pg_num,
                                        new_pg_num)) {
     DEBUG("Target PG {} identified. Waiting for sources...", pg->get_pgid());
     pg->pgid.is_split(new_pg_num, old_pg_num, &merge_sources);
 
-    if (!co_await shard_services.seastore_merge_shards_ok(
-          pg->get_pgid(), merge_sources)) {
-      co_return merge_result_t{};
-    }
     // Block until all source PGs (potentially from other shards) arrive
-    // on this PG's rendezvous
+    // on this PG's rendezvous. A seastore source on another shard only
+    // arrives after copying itself here, so it is ready to merge.
     auto sources = co_await pg->collect_merge_sources(merge_sources.size());
     if (sources.empty()) {
       co_return merge_result_t{};
@@ -338,6 +332,24 @@ seastar::future<> PGAdvanceMap::finish_merge_source(
   LOG_PREFIX(PGAdvanceMap::finish_merge_source);
   DEBUG("{}: committing rctx before handoff to target {}", *this, parent);
   co_await pg->complete_rctx(std::move(rctx));
+  // Target not on this OSD: this is a leftover copy of the source
+  // (e.g. pg C on osd.0, which moved to osd.1 and osd.2 where target PG
+  // lives). The merge happens on those OSDs, so delete this copy.
+  if (!co_await shard_services.has_local_pg(parent)) {
+    INFO("{}: target {} not on this OSD; deleting leftover source {}",
+         *this, parent, pg->get_pgid());
+    co_await pg->stop();
+    co_await shard_services.remove_pg(pg->get_pgid());
+    co_await shard_services.remove_collection_fully(
+      pg->get_store_index(), coll_t(pg->get_pgid()));
+    co_return;
+  }
+  // Seastore: if target (e.g. 2.7) is on another shard, copy this PG's
+  // objects there first (2.f_TEMP). This runs on every OSD holding the
+  // PG, replicas too, and target waits in collect_merge_sources until
+  // we register below, so it never merges before the copy is done.
+  co_await shard_services.stage_merge_source_if_cross_shard(
+    pg->get_pgid(), parent, pg->get_store_index(), pg->get_collection_ref());
   co_await pg->stop();
   co_await shard_services.register_merge_source(parent, pg->get_pgid());
 }
