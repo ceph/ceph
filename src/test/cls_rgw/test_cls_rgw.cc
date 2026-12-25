@@ -1224,12 +1224,22 @@ TEST_P(TestClsRgw, gc_defer)
   ASSERT_EQ(0, (int)entries.size());
   ASSERT_EQ(0, truncated);
 
-  /* wait enough */
-  sleep(5);
-  next_marker.clear();
-
-  /* verify list shows deferred entry */
-  ASSERT_EQ(0, gc_list(ioctx, oid, marker, 1, true, entries, truncated, next_marker));
+  /* gc_iterate_entries omits a chain whose time key is >= now, so the
+   * entry is visible only once the OSD clock is strictly past the
+   * deferral. sleep(expiration) can return early, and listing in that
+   * window reports zero entries. Poll until it shows up. */
+  bool expired = false;
+  for (int i = 0; i < 15; ++i) {
+    sleep(1);
+    entries.clear();
+    next_marker.clear();
+    ASSERT_EQ(0, gc_list(ioctx, oid, marker, 1, true, entries, truncated, next_marker));
+    if (entries.size() == 1) {
+      expired = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(expired) << "deferred GC entry was not listed within 15s";
   ASSERT_EQ(1, (int)entries.size());
   ASSERT_EQ(0, truncated);
 
