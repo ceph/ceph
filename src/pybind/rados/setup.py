@@ -18,7 +18,8 @@ import textwrap
 
 
 def filter_unsupported_flags(compiler, flags):
-    args = takewhile(lambda argv: not argv.startswith('-'), [compiler] + flags)
+    # compiler is the full command: CC may be "ccache clang"
+    args = takewhile(lambda argv: not argv.startswith('-'), compiler)
     if any('clang' in arg for arg in args):
         return list(filterfalse(lambda f:
                                 f in ('-mcet',
@@ -38,10 +39,10 @@ def monkey_with_compiler(customize):
         if compiler.compiler_type != 'unix':
             return
         compiler.compiler[1:] = \
-            filter_unsupported_flags(compiler.compiler[0],
+            filter_unsupported_flags(compiler.compiler,
                                      compiler.compiler[1:])
         compiler.compiler_so[1:] = \
-            filter_unsupported_flags(compiler.compiler_so[0],
+            filter_unsupported_flags(compiler.compiler_so,
                                      compiler.compiler_so[1:])
     return patched
 
@@ -67,8 +68,8 @@ def get_python_flags(libs):
         library_dirs=distutils.sysconfig.get_config_vars('LIBDIR', 'LIBPL'),
         libraries=libs + py_libs,
         extra_compile_args=filter_unsupported_flags(
-            compiler.compiler[0],
-            compiler.compiler[1:] + distutils.sysconfig.get_config_var('CFLAGS').split()),
+            compiler.compiler,
+            distutils.sysconfig.get_config_var('CFLAGS').split()),
         extra_link_args=(distutils.sysconfig.get_config_var('LDFLAGS').split() +
                          ldflags))
 
