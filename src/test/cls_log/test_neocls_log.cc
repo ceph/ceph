@@ -549,6 +549,42 @@ CORO_TEST_F(neocls_log, trim_loop_empty_log_by_time, NeoRadosTest)
     rados(), oid, pool(), real_time{}, end_time, asio::use_awaitable);
 }
 
+// A log object that was never created must report ENOENT, not a decoding
+// error. The OSD answers the whole operation with -ENOENT and never calls
+// the class method, so the reply buffer is empty with a zero per-op return
+// code. Decoding that buffer threw `buffer::errc::end_of_buffer` out of the
+// completion handler, and a handler error replaces the return code of the
+// operation, so callers saw EIO instead of ENOENT.
+CORO_TEST_F(neocls_log, info_on_missing_object, NeoRadosTest)
+{
+  static constexpr auto missing = "no-such-log-object"sv;
+
+  error_code ec;
+  try {
+    co_await l::info(rados(), missing, pool(), asio::use_awaitable);
+  } catch (const system_error& e) {
+    ec = e.code();
+  }
+  EXPECT_EQ(boost::system::errc::no_such_file_or_directory, ec);
+}
+
+CORO_TEST_F(neocls_log, list_on_missing_object, NeoRadosTest)
+{
+  static constexpr auto missing = "no-such-log-object"sv;
+
+  std::vector<l::entry> entries{neorados::cls::log::max_list_entries};
+  std::span<l::entry> result;
+  error_code ec;
+  try {
+    co_await list(rados(), missing, pool(), entries, &result,
+		  asio::use_awaitable);
+  } catch (const system_error& e) {
+    ec = e.code();
+  }
+  EXPECT_EQ(boost::system::errc::no_such_file_or_directory, ec);
+  EXPECT_TRUE(result.empty());
+}
+
 #if 0 // Disable until we get rid of GCC11
 TEST(neocls_log_bare, lambdata)
 {
