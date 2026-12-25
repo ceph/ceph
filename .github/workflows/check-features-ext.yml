@@ -1,0 +1,66 @@
+---
+name: "Check the extended feature registry"
+on:
+  pull_request_target:
+    branches:
+      - main
+      - vampire
+      - umbrella
+      - tentacle
+      - squid
+    paths:
+      - 'src/include/ceph_features_ext.h'
+      - 'src/script/check_features_ext.py'
+    types:
+      - opened
+      - synchronize
+      - reopened
+permissions:
+  contents: read
+jobs:
+  check-features-ext:
+    name: "Check the extended feature registry"
+    runs-on: ubuntu-latest
+    if: github.repository == 'ceph/ceph'
+    steps:
+      # The script and main's registry come from main, so a pull request
+      # cannot change the check that judges it.  The pull request's
+      # registry is only read as text.
+      - name: Checkout the script and registry from main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: 'refs/heads/main'
+          path: main
+          sparse-checkout: |
+            src/script/check_features_ext.py
+            src/include/ceph_features_ext.h
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the target branch's registry
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          sparse-checkout: |
+            src/include/ceph_features_ext.h
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the pull request's registry
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pull_request
+          sparse-checkout: |
+            src/include/ceph_features_ext.h
+          sparse-checkout-cone-mode: false
+
+      - name: Check the registry
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -- --old base/src/include/ceph_features_ext.h \
+                 --new pull_request/src/include/ceph_features_ext.h
+          if [ "$BASE_REF" != main ]; then
+            set -- "$@" --reference main/src/include/ceph_features_ext.h
+          fi
+          python3 main/src/script/check_features_ext.py "$@"
