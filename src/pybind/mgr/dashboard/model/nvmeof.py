@@ -103,7 +103,7 @@ class Subsystem(NamedTuple):
     has_dhchap_key: bool
     allow_any_host: bool
     created_without_key: bool = False
-    network_mask: Annotated[List[str], CliFieldTransformer(lambda v: "\n".join(v))] = []
+    network_mask: Annotated[List[str], CliFieldTransformer("\n".join)] = []
     use_group_config_network_masks: Annotated[bool, CliFlags.DROP] = False
 
 
@@ -462,7 +462,7 @@ class SubsystemCached(NamedTuple):
     min_cntlid: Annotated[Optional[int], CliFlags.DROP]
     max_cntlid: Annotated[Optional[int], CliFlags.DROP]
     has_dhchap_key: Optional[bool]
-    network_mask: Annotated[List[str], CliFieldTransformer(lambda v: "\n".join(v))] = []
+    network_mask: Annotated[List[str], CliFieldTransformer("\n".join)] = []
     # nested repeated fields — count namespaces, drop the rest
     namespaces: Annotated[List[Any], CliFieldTransformer(len), CliHeader('Namespace Count')] = []
     listen_addresses: Annotated[List[Any], CliFlags.DROP] = []
