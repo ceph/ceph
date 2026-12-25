@@ -1207,16 +1207,16 @@ EOF
     done
 
     if [ "$crimson" -eq 1 ]; then
-        $CEPH_BIN/ceph osd set-allow-crimson --yes-i-really-mean-it
+        $CEPH_BIN/ceph -c $conf_fn osd set-allow-crimson --yes-i-really-mean-it
     fi
 
     if [ -n "$require_osd_and_client_version" ]; then
-        $CEPH_BIN/ceph osd set-require-min-compat-client $require_osd_and_client_version
-        $CEPH_BIN/ceph osd require-osd-release $require_osd_and_client_version --yes-i-really-mean-it
+        $CEPH_BIN/ceph -c $conf_fn osd set-require-min-compat-client $require_osd_and_client_version
+        $CEPH_BIN/ceph -c $conf_fn osd require-osd-release $require_osd_and_client_version --yes-i-really-mean-it
     fi
 
     if [ -n "$use_crush_tunables" ]; then
-        $CEPH_BIN/ceph osd crush tunables $use_crush_tunables
+        $CEPH_BIN/ceph -c $conf_fn osd crush tunables $use_crush_tunables
     fi
 }
 
@@ -1263,7 +1263,7 @@ do_balance_cpu() {
 
 start_osd() {
     if [ $inc_osd_num -gt 0 ]; then
-        old_maxosd=$($CEPH_BIN/ceph osd getmaxosd | sed -e 's/max_osd = //' -e 's/ in epoch.*//')
+        old_maxosd=$($CEPH_BIN/ceph -c $conf_fn osd getmaxosd | sed -e 's/max_osd = //' -e 's/ in epoch.*//')
         start=$old_maxosd
         end=$(($start-1+$inc_osd_num))
         overwrite_conf=1 # fake wconf
@@ -1401,7 +1401,7 @@ EOF
     fi
     if [ $inc_osd_num -gt 0 ]; then
         # update num osd
-        new_maxosd=$($CEPH_BIN/ceph osd getmaxosd | sed -e 's/max_osd = //' -e 's/ in epoch.*//')
+        new_maxosd=$($CEPH_BIN/ceph -c $conf_fn osd getmaxosd | sed -e 's/max_osd = //' -e 's/ in epoch.*//')
         sed -i "s/num osd = .*/num osd = $new_maxosd/g" $conf_fn
     fi
 }
