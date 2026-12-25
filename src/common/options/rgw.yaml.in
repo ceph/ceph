@@ -402,7 +402,7 @@ options:
 - name: rgw_numa_node
   type: int
   level: advanced
-  desc: set the RGW daemon's CPU affinity to a NUMA node (-1 for none)
+  desc: Set the RGW daemon's CPU affinity to a NUMA node (-1 for none)
   default: -1
   services:
   - rgw
@@ -1527,8 +1527,8 @@ options:
 - name: rgw_nfs_s3_fast_attrs
   type: bool
   level: advanced
-  desc: use fast S3 attrs from bucket index (immutable only)
-  long_desc: use fast S3 attrs from bucket index (assumes NFS mounts are immutable)
+  desc: Use fast S3 attrs from bucket index (immutable only)
+  long_desc: Use fast S3 attrs from bucket index (assumes NFS mounts are immutable)
   default: false
   services:
   - rgw
@@ -1537,7 +1537,7 @@ options:
 - name: rgw_nfs_run_gc_threads
   type: bool
   level: advanced
-  desc: run GC threads in librgw (default off)
+  desc: Run GC threads in librgw (default off)
   default: false
   services:
   - rgw
@@ -1545,7 +1545,7 @@ options:
 - name: rgw_nfs_run_lc_threads
   type: bool
   level: advanced
-  desc: run lifecycle threads in librgw (default off)
+  desc: Run lifecycle threads in librgw (default off)
   default: false
   services:
   - rgw
@@ -1553,7 +1553,7 @@ options:
 - name: rgw_nfs_run_quota_threads
   type: bool
   level: advanced
-  desc: run quota threads in librgw (default on)
+  desc: Run quota threads in librgw (default on)
   default: true
   services:
   - rgw
@@ -1561,7 +1561,7 @@ options:
 - name: rgw_nfs_run_restore_threads
   type: bool
   level: advanced
-  desc: run objects' restore threads in librgw (default off)
+  desc: Run objects' restore threads in librgw (default off)
   default: false
   services:
   - rgw
@@ -1569,7 +1569,7 @@ options:
 - name: rgw_nfs_run_dedup_threads
   type: bool
   level: advanced
-  desc: run dedup threads in librgw (default off)
+  desc: Run dedup threads in librgw (default off)
   default: false
   services:
   - rgw
@@ -1577,7 +1577,7 @@ options:
 - name: rgw_nfs_run_sync_thread
   type: bool
   level: advanced
-  desc: run sync thread in librgw (default off)
+  desc: Run sync thread in librgw (default off)
   default: false
   services:
   - rgw
@@ -1586,7 +1586,7 @@ options:
 - name: rgw_smb_run_gc_threads
   type: bool
   level: advanced
-  desc: run GC threads in librgw/smb (default off)
+  desc: Run GC threads in librgw/smb (default off)
   default: false
   services:
   - rgw
@@ -1594,7 +1594,7 @@ options:
 - name: rgw_smb_run_lc_threads
   type: bool
   level: advanced
-  desc: run lifecycle threads in librgw/smb (default off)
+  desc: Run lifecycle threads in librgw/smb (default off)
   default: false
   services:
   - rgw
@@ -1602,7 +1602,7 @@ options:
 - name: rgw_smb_run_quota_threads
   type: bool
   level: advanced
-  desc: run quota threads in librgw/smb (default on)
+  desc: Run quota threads in librgw/smb (default on)
   default: true
   services:
   - rgw
@@ -1610,7 +1610,7 @@ options:
 - name: rgw_smb_run_restore_threads
   type: bool
   level: advanced
-  desc: run objects' restore threads in librgw/smb (default off)
+  desc: Run objects' restore threads in librgw/smb (default off)
   default: false
   services:
   - rgw
@@ -1618,7 +1618,7 @@ options:
 - name: rgw_smb_run_dedup_threads
   type: bool
   level: advanced
-  desc: run dedup threads in librgw/smb (default off)
+  desc: Run dedup threads in librgw/smb (default off)
   default: false
   services:
   - rgw
@@ -1626,7 +1626,7 @@ options:
 - name: rgw_smb_run_sync_thread
   type: bool
   level: advanced
-  desc: run sync thread in librgw/smb (default off)
+  desc: Run sync thread in librgw/smb (default off)
   default: false
   services:
   - rgw
@@ -1668,7 +1668,7 @@ options:
 - name: rgw_rados_pool_autoscale_bias
   type: float
   level: advanced
-  desc: pg_autoscale_bias value for RGW metadata (omap-heavy) pools
+  desc: The pg_autoscale_bias value for RGW metadata (omap-heavy) pools
   default: 4
   services:
   - rgw
@@ -1677,7 +1677,7 @@ options:
 - name: rgw_rados_pool_recovery_priority
   type: uint
   level: advanced
-  desc: recovery_priority value for RGW metadata (omap-heavy) pools
+  desc: The recovery_priority value for RGW metadata (omap-heavy) pools
   default: 5
   services:
   - rgw
@@ -2969,7 +2969,7 @@ options:
 - name: rgw_sync_data_inject_err_list
   type: str
   level: dev
-  desc: object keys and error codes for data sync error injection
+  desc: Object keys and error codes for data sync error injection
   long_desc: Intended for multisite testing. Accepts a comma-separated list of
     `key=errno` entries. When non-empty, error injection only applies to object
     keys with an exact match in this list, using the corresponding positive
@@ -2998,7 +2998,7 @@ options:
 - name: rgw_inject_delay_sec
   type: float
   level: dev
-  desc: delay duration in seconds for test injection points
+  desc: Delay duration in seconds for test injection points
   long_desc: Intended for integration and stress testing. When set to a positive
     value, this option introduces an artificial delay at specific code paths to
     help deterministically reproduce timing-sensitive scenarios. It is used in
@@ -3013,7 +3013,7 @@ options:
 - name: rgw_inject_delay_pattern
   type: str
   level: dev
-  desc: select which delay injection points are activated
+  desc: Select which delay injection points are activated
   long_desc: Used together with `rgw_inject_delay_sec` to target specific delay
     injection points within the RGW code. The pattern should match a string
     associated with one or more delay locations (e.g., "delay_bucket_full_sync_loop")
@@ -3173,14 +3173,14 @@ options:
 - name: rgw_reshard_progress_judge_interval
   type: uint
   level: dev
-  desc: interval (in seconds) of judging if bucket reshard failed in block state
+  desc: Interval (in seconds) of judging if bucket reshard failed in block state
   default: 120
   services:
   - rgw
 - name: rgw_reshard_progress_judge_ratio
   type: float
   level: dev
-  desc: ratio of reshard progress judge interval to randomly vary
+  desc: Ratio of reshard progress judge interval to randomly vary
   long_desc: Add a random delay to rgw_reshard_progress_judge_interval for deciding when
     to judge the reshard process. The default setting spreads judge time window of
     [1, 1.5] * rgw_reshard_progress_judge_interval.
@@ -3192,7 +3192,7 @@ options:
 - name: rgw_reshardlog_threshold
   type: uint
   level: dev
-  desc: threshold for a shard to record log before blocking writes
+  desc: Threshold for a shard to record log before blocking writes
   default: 30000
   with_legacy: true
   services:
@@ -3248,7 +3248,7 @@ options:
   type: bool
   level: advanced
   default: false
-  desc: enable a rgw perf counters cache for counters with bucket reshard
+  desc: Enable a rgw perf counters cache for counters with bucket reshard
   long desc: If set to true, rgw creates perf counters labeled by bucket for
     bucket resharding and stores them in a perf counters cache.
   see_also:
@@ -3530,56 +3530,56 @@ options:
 - name: rgw_crypt_kmip_addr
   type: str
   level: advanced
-  desc: kmip server address
+  desc: Kmip server address
   services:
   - rgw
   with_legacy: true
 - name: rgw_crypt_kmip_ca_path
   type: str
   level: advanced
-  desc: ca for kmip servers
+  desc: Ca for kmip servers
   services:
   - rgw
   with_legacy: true
 - name: rgw_crypt_kmip_username
   type: str
   level: advanced
-  desc: when authenticating via username
+  desc: When authenticating via username
   services:
   - rgw
   with_legacy: true
 - name: rgw_crypt_kmip_password
   type: str
   level: advanced
-  desc: optional w/ username
+  desc: Optional w/ username
   services:
   - rgw
   with_legacy: true
 - name: rgw_crypt_kmip_client_cert
   type: str
   level: advanced
-  desc: connect using client certificate
+  desc: Connect using client certificate
   services:
   - rgw
   with_legacy: true
 - name: rgw_crypt_kmip_client_key
   type: str
   level: advanced
-  desc: connect using client certificate
+  desc: Connect using client certificate
   services:
   - rgw
   with_legacy: true
 - name: rgw_crypt_kmip_kms_key_template
   type: str
   level: advanced
-  desc: sse-kms; kmip key names
+  desc: Sse-kms; kmip key names
   services:
   - rgw
   with_legacy: true
 - name: rgw_crypt_kmip_s3_key_template
   type: str
   level: advanced
-  desc: sse-s3; kmip key template
+  desc: Sse-s3; kmip key template
   default: $keyid
   services:
   - rgw
@@ -3643,7 +3643,7 @@ options:
 - name: rgw_crypt_sse_s3_key_template
   type: str
   level: advanced
-  desc: template for per-bucket SSE-S3 keys in Vault.
+  desc: Template for per-bucket SSE-S3 keys in Vault.
   long_desc: This is the template for per-bucket sse-s3 keys.
     This string may include %bucket_id which will be expanded out to
     the bucket marker, a unique uuid assigned to that bucket.
@@ -3796,7 +3796,7 @@ options:
 - name: rgw_torrent_createby
   type: str
   level: advanced
-  desc: torrent field created by
+  desc: Torrent field created by
   services:
   - rgw
   with_legacy: true
@@ -3810,14 +3810,14 @@ options:
 - name: rgw_torrent_encoding
   type: str
   level: advanced
-  desc: torrent field encoding
+  desc: Torrent field encoding
   services:
   - rgw
   with_legacy: true
 - name: rgw_data_notify_interval_msec
   type: int
   level: advanced
-  desc: data changes notification interval to followers
+  desc: Data changes notification interval to followers
   long_desc: In multisite, radosgw will occasionally broadcast new entries in its
     data changes log to peer zones, so they can prioritize sync of some
     of the most recent changes. Can be disabled with 0.
@@ -4123,7 +4123,7 @@ options:
 - name: rgw_dmclock_admin_res
   type: float
   level: advanced
-  desc: mclock reservation for admin requests
+  desc: Mclock reservation for admin requests
   default: 100
   services:
   - rgw
@@ -4133,7 +4133,7 @@ options:
 - name: rgw_dmclock_admin_wgt
   type: float
   level: advanced
-  desc: mclock weight for admin requests
+  desc: Mclock weight for admin requests
   default: 100
   services:
   - rgw
@@ -4143,7 +4143,7 @@ options:
 - name: rgw_dmclock_admin_lim
   type: float
   level: advanced
-  desc: mclock limit for admin requests
+  desc: Mclock limit for admin requests
   default: 0
   services:
   - rgw
@@ -4153,7 +4153,7 @@ options:
 - name: rgw_dmclock_auth_res
   type: float
   level: advanced
-  desc: mclock reservation for object data requests
+  desc: Mclock reservation for object data requests
   default: 200
   services:
   - rgw
@@ -4163,7 +4163,7 @@ options:
 - name: rgw_dmclock_auth_wgt
   type: float
   level: advanced
-  desc: mclock weight for object data requests
+  desc: Mclock weight for object data requests
   default: 100
   services:
   - rgw
@@ -4173,7 +4173,7 @@ options:
 - name: rgw_dmclock_auth_lim
   type: float
   level: advanced
-  desc: mclock limit for object data requests
+  desc: Mclock limit for object data requests
   default: 0
   services:
   - rgw
@@ -4183,7 +4183,7 @@ options:
 - name: rgw_dmclock_data_res
   type: float
   level: advanced
-  desc: mclock reservation for object data requests
+  desc: Mclock reservation for object data requests
   default: 500
   services:
   - rgw
@@ -4193,7 +4193,7 @@ options:
 - name: rgw_dmclock_data_wgt
   type: float
   level: advanced
-  desc: mclock weight for object data requests
+  desc: Mclock weight for object data requests
   default: 500
   services:
   - rgw
@@ -4203,7 +4203,7 @@ options:
 - name: rgw_dmclock_data_lim
   type: float
   level: advanced
-  desc: mclock limit for object data requests
+  desc: Mclock limit for object data requests
   default: 0
   services:
   - rgw
@@ -4213,7 +4213,7 @@ options:
 - name: rgw_dmclock_metadata_res
   type: float
   level: advanced
-  desc: mclock reservation for metadata requests
+  desc: Mclock reservation for metadata requests
   default: 500
   services:
   - rgw
@@ -4223,7 +4223,7 @@ options:
 - name: rgw_dmclock_metadata_wgt
   type: float
   level: advanced
-  desc: mclock weight for metadata requests
+  desc: Mclock weight for metadata requests
   default: 500
   services:
   - rgw
@@ -4233,7 +4233,7 @@ options:
 - name: rgw_dmclock_metadata_lim
   type: float
   level: advanced
-  desc: mclock limit for metadata requests
+  desc: Mclock limit for metadata requests
   default: 0
   services:
   - rgw
@@ -4264,7 +4264,7 @@ options:
 - name: rgw_d3n_l1_datacache_persistent_path
   type: str
   level: advanced
-  desc: path for the directory for storing the local cache objects data
+  desc: Path for the directory for storing the local cache objects data
   default: /tmp/rgw_datacache/
   services:
   - rgw
@@ -4272,7 +4272,7 @@ options:
 - name: rgw_d3n_l1_datacache_size
   type: size
   level: advanced
-  desc: datacache maximum size on disk in bytes
+  desc: Datacache maximum size on disk in bytes
   default: 1_G
   services:
   - rgw
@@ -4280,7 +4280,7 @@ options:
 - name: rgw_d3n_l1_evict_cache_on_start
   type: bool
   level: advanced
-  desc: clear the content of the persistent data cache directory on start
+  desc: Clear the content of the persistent data cache directory on start
   default: true
   services:
   - rgw
@@ -4288,8 +4288,8 @@ options:
 - name: rgw_d3n_l1_fadvise
   type: int
   level: advanced
-  desc: posix_fadvise() flag for access pattern of cache files
-  long_desc: for example to bypass the page-cache -
+  desc: The posix_fadvise() flag for access pattern of cache files
+  long_desc: For example to bypass the page-cache -
     POSIX_FADV_DONTNEED=4
   default: 4
   services:
@@ -4298,7 +4298,7 @@ options:
 - name: rgw_d3n_l1_eviction_policy
   type: str
   level: advanced
-  desc: select the d3n cache eviction policy
+  desc: Select the d3n cache eviction policy
   default: lru
   services:
   - rgw
@@ -4309,7 +4309,7 @@ options:
 - name: rgw_d3n_libaio_aio_threads
   type: int
   level: advanced
-  desc: specifies the maximum number of worker threads that may be used by libaio
+  desc: Specifies the maximum number of worker threads that may be used by libaio
   default: 20
   services:
   - rgw
@@ -4319,7 +4319,7 @@ options:
 - name: rgw_d3n_libaio_aio_num
   type: int
   level: advanced
-  desc: specifies the maximum number of simultaneous I/O requests that libaio expects to enqueue
+  desc: Specifies the maximum number of simultaneous I/O requests that libaio expects to enqueue
   default: 64
   services:
   - rgw
@@ -4329,7 +4329,7 @@ options:
 - name: rgw_d4n_l1_datacache_persistent_path
   type: str
   level: advanced
-  desc: path used for storing locally cached object data
+  desc: Path used for storing locally cached object data
   long_desc: One cache backend option for D4N is the local SSD, which uses this path to
     write and read object data. This is the default cache backend chosen by the D4N filter.
     Only the SSD cache backend uses this path for object data storage since the RedisDriver
@@ -4342,7 +4342,7 @@ options:
 - name: rgw_d4n_l1_datacache_disk_reserve
   type: size
   level: advanced
-  desc: amount of disk space to keep free for datacache
+  desc: Amount of disk space to keep free for datacache
   long_desc: The local SSD cache uses this option to determine how much disk space to
     reserve. The cache can grow until disk usage reaches (total disk space - reserved space).
   default: 1_G
@@ -4352,7 +4352,7 @@ options:
 - name: rgw_d4n_l1_evict_cache_on_start
   type: bool
   level: advanced
-  desc: clear the contents of the persistent datacache on start
+  desc: Clear the contents of the persistent datacache on start
   long_desc: The local SSD cache uses this option to clear the contents of the path supplied
     by the rgw_d4n_l1_datacache_persistent_path config option on start. If false, the path's
     contents will be retained.
@@ -4363,7 +4363,7 @@ options:
 - name: rgw_d4n_l1_fadvise
   type: int
   level: advanced
-  desc: posix_fadvise() flag for access pattern of cache files
+  desc: The posix_fadvise() flag for access pattern of cache files
   long_desc: For example, to bypass the page-cache -
     POSIX_FADV_DONTNEED=4
   default: 4
@@ -4373,7 +4373,7 @@ options:
 - name: rgw_d4n_l1_write_open_flags
   type: uint
   level: advanced
-  desc: cache files write 'man 2 open' 'file status flags' modifiers
+  desc: Cache files write 'man 2 open' 'file status flags' modifiers
   long_desc: For example, to configure synchronized I/O, fcntl-linux.h defines (converted from octal)
     O_SYNC = 1052672
     O_DSYNC = 4096
@@ -4388,7 +4388,7 @@ options:
 - name: rgw_d4n_libaio_aio_threads
   type: int
   level: advanced
-  desc: specifies the maximum number of worker threads that may be used by libaio
+  desc: Specifies the maximum number of worker threads that may be used by libaio
   long_desc: This option is used by the SSD cache backend during initialization to set the maximum
     number of worker threads libaio may use. It does not apply to the Redis cache backend.
   default: 20
@@ -4400,7 +4400,7 @@ options:
 - name: rgw_d4n_libaio_aio_num
   type: int
   level: advanced
-  desc: specifies the maximum number of simultaneous I/O requests that libaio expects to enqueue
+  desc: Specifies the maximum number of simultaneous I/O requests that libaio expects to enqueue
   long_desc: This option is used by the SSD cache backend during initialization to set the maximum
     number of simultaneous I/O requests that libaio can expect to enqueue. It
     does not apply to the Redis cache backend.
@@ -4430,7 +4430,7 @@ options:
 - name: rgw_d4n_io_uring_queue_depth
   type: int
   level: advanced
-  desc: io_uring submission queue depth for D4N cache operations.
+  desc: The io_uring submission queue depth for D4N cache operations.
   long_desc: Specifies the number of entries in the io_uring submission queue. A larger
     queue allows more concurrent I/O operations but consumes more kernel memory. This
     option only applies when rgw_d4n_io_backend_type is set to liburing.
@@ -4532,8 +4532,8 @@ options:
 - name: rgw_backend_store
   type: str
   level: advanced
-  desc: experimental Option to set backend store type
-  long_desc: defaults to rados. Other valid values are dbstore and daos (All experimental).
+  desc: Experimental Option to set backend store type
+  long_desc: Defaults to rados. Other valid values are dbstore and daos (All experimental).
   default: rados
   services:
   - rgw
@@ -4556,8 +4556,8 @@ options:
 - name: rgw_filter
   type: str
   level: advanced
-  desc: experimental Option to set a filter
-  long_desc: defaults to none. Other valid values are base and d4n (both experimental).
+  desc: Experimental Option to set a filter
+  long_desc: Defaults to none. Other valid values are base and d4n (both experimental).
   default: none
   services:
   - rgw
@@ -4568,14 +4568,14 @@ options:
 - name: dbstore_db_dir
   type: str
   level: advanced
-  desc: path for the directory for storing the db backend store data
+  desc: Path for the directory for storing the db backend store data
   default: /var/lib/ceph/radosgw
   services:
   - rgw
 - name: dbstore_db_name_prefix
   type: str
   level: advanced
-  desc: prefix to the file names created by db backend store
+  desc: Prefix to the file names created by db backend store
   default: dbstore
   services:
   - rgw
@@ -4600,7 +4600,7 @@ options:
 - name: rgw_posix_base_path
   type: str
   level: advanced
-  desc: experimental Option to set base path for POSIX Driver
+  desc: Experimental Option to set base path for POSIX Driver
   long_desc: Base path for the POSIX driver.  All operations are relative to this path.
     Defaults to /tmp/rgw_posix_driver
   default: /tmp/rgw_posix_driver
@@ -4609,14 +4609,14 @@ options:
 - name: rgw_posix_userdb_dir
   type: str
   level: advanced
-  desc: path for the directory for storing the User db
+  desc: Path for the directory for storing the User db
   default: /var/lib/ceph/radosgw
   services:
   - rgw
 - name: rgw_posix_database_root
   type: str
   level: advanced
-  desc: experimental Path to parent of POSIX Driver LMDB bucket listing cache
+  desc: Experimental Path to parent of POSIX Driver LMDB bucket listing cache
   long_desc: Parent directory of LMDB bucket listing cache databases.
   default: /var/lib/ceph/radosgw
   services:
@@ -4624,28 +4624,28 @@ options:
 - name: rgw_posix_cache_max_buckets
   type: int
   level: advanced
-  desc: experimental Number of buckets to maintain in the ordered listing cache
+  desc: Experimental Number of buckets to maintain in the ordered listing cache
   default: 100
   services:
   - rgw
 - name: rgw_posix_cache_lanes
   type: int
   level: advanced
-  desc: experimental Number of lanes in cache LRU
+  desc: Experimental Number of lanes in cache LRU
   default: 3
   services:
   - rgw
 - name: rgw_posix_cache_partitions
   type: int
   level: advanced
-  desc: experimental Number of partitions in cache AVL
+  desc: Experimental Number of partitions in cache AVL
   default: 3
   services:
   - rgw
 - name: rgw_posix_cache_lmdb_count
   type: int
   level: advanced
-  desc: experimental Number of lmdb partitions in the ordered listing cache
+  desc: Experimental Number of lmdb partitions in the ordered listing cache
   default: 3
   services:
   - rgw
@@ -4732,7 +4732,7 @@ options:
 - name: rgw_d4n_address
   type: str
   level: advanced
-  desc: address for the D4N Redis connection
+  desc: Address for the D4N Redis connection
   long_desc: The current D4N implementation supports one Redis node
     which the D4N directory, policy, and overall filter communicate
     with. This default value is also the address that a Redis server
@@ -4966,7 +4966,7 @@ options:
   type: bool
   level: dev
   default: false
-  desc: enable a rgw perf counters cache for counters with user label
+  desc: Enable a rgw perf counters cache for counters with user label
   long desc: If set to true, rgw creates perf counters with a label for the user and stores them
     in a perf counters cache. This perf counters cache contains only perf counters labeled by user.
   see_also:
@@ -4988,7 +4988,7 @@ options:
   type: bool
   level: dev
   default: false
-  desc: enable a rgw perf counters cache for counters with bucket label
+  desc: Enable a rgw perf counters cache for counters with bucket label
   long desc: If set to true, rgw creates perf counters with a label for the bucket and stores them
     in a perf counters cache. This perf counters cache contains only perf counters labeled by bucket.
   see_also:
@@ -5105,7 +5105,7 @@ options:
 - name: rgw_d4n_local_rgw_address
   type: str
   level: advanced
-  desc: local RGW address
+  desc: Local RGW address
   long_desc: This is the address used to represent the local RGW in a distributed D4N
     system that involves remote RGWs.
   default: 127.0.0.1:8000
@@ -5117,7 +5117,7 @@ options:
 - name: rgw_d4n_l1_datacache_address
   type: str
   level: advanced
-  desc: local Redis cache address
+  desc: Local Redis cache address
   long_desc: This is the address used to configure the Redis cache backend connection. The default
     value is the same address used by Redis without any additional configuration. The SSD cache
     does not use this option.
