@@ -2954,6 +2954,31 @@ const string OSDMapTest::unblocked_ip_addrs[] = { "0.0.0.0", "1.1.1.1", "192.168
   "7001:db7:ffff:ffff:ffff:ffff:ffff:ffff", "7001:db8:0:0:0:0:0:0002"
 };
 
+TEST_F(OSDMapTest, blocklisting_updates_expiration) {
+  set_up_map(6);
+  entity_addr_t addr, range;
+  ASSERT_TRUE(addr.parse(ip_addrs[0]));
+  addr.set_type(entity_addr_t::TYPE_LEGACY);
+  ASSERT_TRUE(range.parse(range_addrs[0]));
+  range.set_type(entity_addr_t::TYPE_CIDR);
+
+  for (const auto& expires : {utime_t(60, 0), utime_t(600, 0), utime_t(30, 0)}) {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.new_blocklist[addr] = expires;
+    inc.new_range_blocklist[range] = expires;
+    ASSERT_EQ(0, osdmap.apply_incremental(inc));
+
+    std::list<std::pair<entity_addr_t, utime_t>> addrs, ranges;
+    osdmap.get_blocklist(&addrs, &ranges);
+    ASSERT_EQ(1u, addrs.size());
+    ASSERT_EQ(1u, ranges.size());
+    EXPECT_EQ(addr, addrs.front().first);
+    EXPECT_EQ(expires, addrs.front().second);
+    EXPECT_EQ(range, ranges.front().first);
+    EXPECT_EQ(expires, ranges.front().second);
+  }
+}
+
 TEST_F(OSDMapTest, blocklisting_ips) {
   set_up_map(6); //whatever
 
