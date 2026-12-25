@@ -3128,6 +3128,149 @@ TEST(bluefs_locked_extents_t, basics) {
   }
 }
 
+TEST(BlueFS, test_migrate_file_multichunk_alignment) {
+  SKIP_IF_NO_LIBAIO();
+  constexpr uint64_t MiB = 1024ULL * 1024;
+  constexpr uint64_t KiB = 1024ULL;
+  constexpr uint64_t PAGE = 4 * KiB;
+  const uint64_t part1_len = 70 * MiB + 64 * KiB; // 0x4610000, not 1 MiB aligned
+  const uint64_t part2_len = 60 * MiB;            // total > 128 MiB MIGRATION_CHUNK
+  const uint64_t total_len = part1_len + part2_len;
+
+  TempBdev bdev_db{256 * MiB};
+  TempBdev bdev_slow{256 * MiB};
+  BlueFS fs(g_ceph_context);
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_DB, bdev_db.path, false));
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_SLOW, bdev_slow.path, false));
+  uuid_d fsid;
+  ASSERT_EQ(0, fs.mkfs(fsid, { BlueFS::BDEV_DB, false, true }));
+  ASSERT_EQ(0, fs.mount());
+  ASSERT_EQ(0, fs.mkdir("db.slow"));
+
+  auto fill_pages = [](uint64_t start_byte, uint64_t len) {
+    bufferptr bp(len);
+    char *p = bp.c_str();
+    for (uint64_t off = 0; off < len; off += PAGE) {
+      uint64_t page_idx = (start_byte + off) / PAGE;
+      std::memset(p + off, static_cast<int>(page_idx & 0xff), PAGE);
+      std::memcpy(p + off, &page_idx, sizeof(page_idx));
+    }
+    bufferlist bl;
+    bl.append(std::move(bp));
+    return bl;
+  };
+
+  // Write part 1, then allocate a spacer file so part 2 lands in a separate extent.
+  BlueFS::FileWriter *w = nullptr;
+  ASSERT_EQ(0, fs.open_for_write("db.slow", "big_sst", &w, false));
+  {
+    bufferlist bl1 = fill_pages(0, part1_len);
+    w->append(bl1);
+  }
+  ASSERT_EQ(0, fs.fsync(w));
+
+  BlueFS::FileWriter *spacer = nullptr;
+  ASSERT_EQ(0, fs.open_for_write("db.slow", "spacer", &spacer, false));
+  std::string sp(64 * KiB, 'S');
+  spacer->append(sp.data(), sp.size());
+  ASSERT_EQ(0, fs.fsync(spacer));
+  fs.close_writer(spacer);
+
+  {
+    bufferlist bl2 = fill_pages(part1_len, part2_len);
+    w->append(bl2);
+  }
+  ASSERT_EQ(0, fs.fsync(w));
+  fs.close_writer(w);
+
+  BlueFS::FileReader *raw_r = nullptr;
+  ASSERT_EQ(0, fs.open_for_read("db.slow", "big_sst", &raw_r));
+  BlueFS::FileRef file = raw_r->file;
+  delete raw_r;
+  ASSERT_EQ(1 * MiB, fs.get_alloc_size(BlueFS::BDEV_DB));
+  ASSERT_GE(file->fnode.extents.size(), 2u);
+  ASSERT_NE(0u, file->fnode.extents[0].length % fs.get_alloc_size(BlueFS::BDEV_DB));
+
+  ASSERT_EQ(0, fs.migrate_file(g_ceph_context, file, BlueFS::BDEV_SLOW, BlueFS::BDEV_DB));
+
+  auto verify_file = [&]() {
+    BlueFS::FileReader *raw_hr = nullptr;
+    ASSERT_EQ(0, fs.open_for_read("db.slow", "big_sst", &raw_hr));
+    std::unique_ptr<BlueFS::FileReader> hr(raw_hr);
+    // Verify every 4 KiB page across the entire file, covering both the source
+    // extent boundary (part1_len) and the 128 MiB MIGRATION_CHUNK boundary.
+    constexpr uint64_t READ_BUF = 4 * MiB;
+    for (uint64_t off = 0; off < total_len; ) {
+      uint64_t len = std::min<uint64_t>(READ_BUF, total_len - off);
+      bufferlist bl;
+      ASSERT_EQ(static_cast<int64_t>(len), fs.read(hr.get(), off, len, &bl, nullptr));
+      const char *data = bl.c_str();
+      for (uint64_t p = 0; p < len; p += PAGE) {
+        uint64_t got_idx = 0;
+        std::memcpy(&got_idx, data + p, sizeof(got_idx));
+        uint64_t expected_idx = (off + p) / PAGE;
+        ASSERT_EQ(expected_idx, got_idx) << "data corrupted at offset 0x"
+                                         << std::hex << (off + p);
+      }
+      off += len;
+    }
+  };
+
+  ASSERT_NO_FATAL_FAILURE(verify_file());
+  fs.umount();
+  ASSERT_EQ(0, fs.mount());
+  ASSERT_NO_FATAL_FAILURE(verify_file());
+  fs.umount();
+}
+
+TEST(BlueFS, test_migrate_file_enospc_no_leak) {
+  SKIP_IF_NO_LIBAIO();
+  constexpr uint64_t MiB = 1024ULL * 1024;
+  constexpr uint64_t KiB = 1024ULL;
+  // DB has enough space for the first 70 MiB batch, but not for the full 130 MiB file.
+  TempBdev bdev_db{100 * MiB};
+  TempBdev bdev_slow{256 * MiB};
+  BlueFS fs(g_ceph_context);
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_DB, bdev_db.path, false));
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_SLOW, bdev_slow.path, false));
+  uuid_d fsid;
+  ASSERT_EQ(0, fs.mkfs(fsid, { BlueFS::BDEV_DB, false, true }));
+  ASSERT_EQ(0, fs.mount());
+  ASSERT_EQ(0, fs.mkdir("db.slow"));
+
+  BlueFS::FileWriter *w = nullptr;
+  ASSERT_EQ(0, fs.open_for_write("db.slow", "too_big", &w, false));
+  std::string chunk(10 * MiB, 'X');
+  for (int i = 0; i < 7; ++i) {
+    w->append(chunk.data(), chunk.size());
+  }
+  ASSERT_EQ(0, fs.fsync(w));
+
+  BlueFS::FileWriter *spacer = nullptr;
+  ASSERT_EQ(0, fs.open_for_write("db.slow", "spacer", &spacer, false));
+  std::string sp(64 * KiB, 'S');
+  spacer->append(sp.data(), sp.size());
+  ASSERT_EQ(0, fs.fsync(spacer));
+  fs.close_writer(spacer);
+
+  for (int i = 0; i < 6; ++i) {
+    w->append(chunk.data(), chunk.size());
+  }
+  ASSERT_EQ(0, fs.fsync(w));
+  fs.close_writer(w);
+
+  BlueFS::FileReader *r = nullptr;
+  ASSERT_EQ(0, fs.open_for_read("db.slow", "too_big", &r));
+  BlueFS::FileRef file = r->file;
+  delete r;
+
+  uint64_t db_free_before = fs.get_free(BlueFS::BDEV_DB);
+  ASSERT_EQ(-ENOSPC, fs.migrate_file(g_ceph_context, file, BlueFS::BDEV_SLOW, BlueFS::BDEV_DB));
+  ASSERT_EQ(db_free_before, fs.get_free(BlueFS::BDEV_DB));
+
+  fs.umount();
+}
+
 int main(int argc, char **argv) {
   auto args = argv_to_vec(argc, argv);
   map<string,string> defaults = {
