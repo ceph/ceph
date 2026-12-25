@@ -63,6 +63,13 @@ int remove_sse_s3_bucket_key(const DoutPrefixProvider *dpp,
                              const std::string& actual_key,
                              optional_yield y);
 
+int wrap_sse_s3_key(const DoutPrefixProvider *dpp,
+                    const std::string& bucket_key,
+                    const std::string& context,
+                    const std::string& actual_key,
+                    optional_yield y,
+                    std::string& wrapped_key);
+
 /**
  * SecretEngine Interface
  * Defining interface here such that we can use both a real implementation

@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          SSE-S3 objects that replicate into another bucket now use the key of that
+          bucket. Previously they could not be read after the source bucket was
+          deleted. Existing replicas still have this problem, and must be written
+          again before the source bucket is deleted.
