@@ -500,7 +500,9 @@ class TestLvm:
                        m_success, m_create_osd_path,
                        monkeypatch, fake_run, fake_call, encrypted, conf_ceph_stub, patch_udevdata):
         conf_ceph_stub('[global]\nfsid=asdf-lkjh')
-        monkeypatch.setattr(system, 'chown', lambda path: 0)
+        chowns = []
+        monkeypatch.setattr(system, 'chown',
+                            lambda path, **kw: chowns.append((path, kw)))
         monkeypatch.setattr('ceph_volume.configuration.load', lambda: None)
         monkeypatch.setattr('ceph_volume.util.system.path_is_mounted', lambda path: False)
         m_create_osd_path.return_value = MagicMock()
@@ -562,7 +564,52 @@ class TestLvm:
                                       'kwargs': {}},
                                       {'args': (['systemctl', 'start', 'ceph-osd@0'],),
                                       'kwargs': {}}]
+        if encrypted == "ceph.encrypted=0":
+            block, db, wal = '/fake-block-path', '/fake-db-path', '/fake-wal-path'
+        else:
+            block, db, wal = ['/dev/mapper/fake-%s-uuid' % t for t in ('block', 'db', 'wal')]
+        nofollow = {'follow_symlinks': False}
+        # nothing in the OSD directory is chowned through a link
+        assert chowns == [('/var/lib/ceph/osd/ceph-0', nofollow),
+                          (block, {}),
+                          ('/var/lib/ceph/osd/ceph-0', nofollow),
+                          (db, {}),
+                          ('/var/lib/ceph/osd/ceph-0/block.db', nofollow),
+                          (wal, {}),
+                          ('/var/lib/ceph/osd/ceph-0/block.wal', nofollow)]
         assert m_success.mock_calls == [call('ceph-volume lvm activate successful for osd ID: 0')]
+
+    @patch('ceph_volume.objectstore.lvm.encryption_utils.write_lockbox_keyring')
+    @patch('ceph_volume.objectstore.lvm.prepare_utils.create_osd_path')
+    @patch('os.unlink')
+    @patch('os.path.lexists', Mock(return_value=True))
+    def test__activate_refuses_linked_osd_path(self,
+                                               m_unlink,
+                                               m_create_osd_path,
+                                               m_write_lockbox_keyring,
+                                               monkeypatch, fake_run, fake_call,
+                                               conf_ceph_stub, patch_udevdata):
+        # a link at the OSD path to a mount point: path_is_mounted() is true
+        conf_ceph_stub('[global]\nfsid=asdf-lkjh')
+        chowns = []
+        monkeypatch.setattr(system, 'chown',
+                            lambda path, **kw: chowns.append(path))
+        monkeypatch.setattr('ceph_volume.configuration.load', lambda: None)
+        monkeypatch.setattr('ceph_volume.util.system.path_is_mounted', lambda path: True)
+        monkeypatch.setattr('ceph_volume.util.prepare.os.path.islink',
+                            lambda path: path == '/var/lib/ceph/osd/ceph-0')
+        lvs = [Volume(lv_name='lv_foo-block',
+                      lv_path='/fake-block-path',
+                      vg_name='vg_foo',
+                      lv_tags='ceph.type=block,ceph.block_uuid=fake-block-uuid,ceph.osd_id=0,ceph.osd_fsid=abcd,ceph.cluster_name=ceph,ceph.encrypted=0',
+                      lv_uuid='fake-block-uuid')]
+        with pytest.raises(RuntimeError):
+            self.lvm._activate(lvs)
+        assert m_unlink.mock_calls == []
+        assert chowns == []
+        assert fake_run.calls == []
+        assert m_create_osd_path.mock_calls == []
+        assert m_write_lockbox_keyring.mock_calls == []
 
     @patch('ceph_volume.systemd.systemctl.osd_is_active', return_value=False)
     def test_activate_all(self,

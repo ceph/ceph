@@ -4,6 +4,7 @@ from typing import Any
 import base64
 import pytest
 import json
+import stat
 
 
 class TestNoWorkqueue:
@@ -134,6 +135,39 @@ class TestDmcryptClose(object):
         file_name = '/path/does/not/exist'
         encryption.dmcrypt_close(file_name)
         assert fake_run.calls == []
+
+
+class TestWriteLockboxKeyring(object):
+
+    def _lstat(self, mode):
+        def lstat(path):
+            assert path == '/var/lib/ceph/osd/ceph-1/lockbox.keyring'
+            if mode is None:
+                raise FileNotFoundError(path)
+            return Mock(st_mode=mode)
+        return lstat
+
+    @pytest.mark.parametrize('mode', [None, stat.S_IFLNK | 0o777])
+    def test_writes_unless_regular_file(self, monkeypatch, mode):
+        monkeypatch.setattr(encryption.conf, 'cluster', 'ceph')
+        written = []
+        monkeypatch.setattr(encryption.os, 'lstat', self._lstat(mode))
+        monkeypatch.setattr(encryption, 'write_keyring',
+                            lambda *a, **kw: written.append((a, kw)))
+        encryption.write_lockbox_keyring('1', 'fsid', 'secret')
+        assert written == [(('1', 'secret'),
+                            {'keyring_name': 'lockbox.keyring',
+                             'name': 'client.osd-lockbox.fsid'})]
+
+    def test_keeps_regular_file(self, monkeypatch):
+        monkeypatch.setattr(encryption.conf, 'cluster', 'ceph')
+        written = []
+        monkeypatch.setattr(encryption.os, 'lstat',
+                            self._lstat(stat.S_IFREG | 0o600))
+        monkeypatch.setattr(encryption, 'write_keyring',
+                            lambda *a, **kw: written.append((a, kw)))
+        encryption.write_lockbox_keyring('1', 'fsid', 'secret')
+        assert written == []
 
 
 class TestDmcryptKey(object):
