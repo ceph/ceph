@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <errno.h>
 #include <iterator>
-#include <regex>
+#include <boost/regex.hpp>
 
 #include "common/errno.h"
 #include "common/Formatter.h"
@@ -58,14 +58,14 @@ static int parse_tags(const DoutPrefixProvider* dpp,
                       std::string& message)
 {
   vector<string> keys, vals;
-  const regex pattern_key("Tags.member.([0-9]+).Key");
-  const regex pattern_value("Tags.member.([0-9]+).Value");
+  const boost::regex pattern_key("Tags[^\\n\\r]member[^\\n\\r]([0-9]+)[^\\n\\r]Key");
+  const boost::regex pattern_value("Tags[^\\n\\r]member[^\\n\\r]([0-9]+)[^\\n\\r]Value");
   for (const auto& v : params) {
     string key_index="", value_index="";
-    for(sregex_iterator it = sregex_iterator(
+    for(boost::sregex_iterator it = boost::sregex_iterator(
         v.first.begin(), v.first.end(), pattern_key);
-        it != sregex_iterator(); it++) {
-        smatch match;
+        it != boost::sregex_iterator(); it++) {
+        boost::smatch match;
         match = *it;
         key_index = match.str(1);
         ldpp_dout(dpp, 20) << "Key index: " << match.str(1) << dendl;
@@ -75,10 +75,10 @@ static int parse_tags(const DoutPrefixProvider* dpp,
           keys.insert(pos, v.second);
         }
     }
-    for(sregex_iterator it = sregex_iterator(
+    for(boost::sregex_iterator it = boost::sregex_iterator(
         v.first.begin(), v.first.end(), pattern_value);
-        it != sregex_iterator(); it++) {
-        smatch match;
+        it != boost::sregex_iterator(); it++) {
+        boost::smatch match;
         match = *it;
         value_index = match.str(1);
         ldpp_dout(dpp, 20) << "Value index: " << match.str(1) << dendl;

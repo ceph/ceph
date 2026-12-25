@@ -745,6 +745,66 @@ TEST_F(PolicyTest, Eval7) {
             Effect::Pass);
 }
 
+TEST_F(PolicyTest, ParseLongPrincipal) {
+  const string name(1 << 20, 'a');
+  const string policy = R"(
+{
+  "Version": "2012-10-17",
+  "Statement": {
+    "Effect": "Allow",
+    "Principal": {"AWS": ["arn:aws:iam:::role/)" + name + R"("]},
+    "Action": "s3:ListBucket",
+    "Resource": "arn:aws:s3:::mybucket/*"
+  }
+}
+)";
+  boost::optional<Policy> p;
+
+  ASSERT_NO_THROW(p = Policy(cct.get(), &arbitrary_tenant, policy, true));
+  ASSERT_TRUE(p);
+  ASSERT_EQ(p->statements.size(), 1U);
+  ASSERT_EQ(p->statements[0].princ.size(), 1U);
+  EXPECT_TRUE(p->statements[0].princ.begin()->is_role());
+  EXPECT_EQ(p->statements[0].princ.begin()->get_account(), "");
+  EXPECT_TRUE(p->statements[0].princ.begin()->get_id() == name);
+}
+
+TEST_F(PolicyTest, ParsePrincipalTypes) {
+  const string policy = R"(
+{
+  "Version": "2012-10-17",
+  "Statement": {
+    "Effect": "Allow",
+    "Principal": {
+      "AWS": ["arn:aws:sts::t:assumed-role/r/session"],
+      "Federated": ["arn:aws:iam::t:oidc-provider/idp.example.com/realm"]
+    },
+    "Action": "s3:ListBucket",
+    "Resource": "arn:aws:s3:::mybucket/*"
+  }
+}
+)";
+  boost::optional<Policy> p;
+
+  ASSERT_NO_THROW(p = Policy(cct.get(), &arbitrary_tenant, policy, true));
+  ASSERT_TRUE(p);
+  ASSERT_EQ(p->statements.size(), 1U);
+  const auto& princ = p->statements[0].princ;
+  ASSERT_EQ(princ.size(), 2U);
+
+  auto role = std::find_if(princ.begin(), princ.end(),
+                           [] (const Principal& p) { return p.is_assumed_role(); });
+  ASSERT_NE(role, princ.end());
+  EXPECT_EQ(role->get_account(), "t");
+  EXPECT_EQ(role->get_id(), "r/session");
+
+  auto idp = std::find_if(princ.begin(), princ.end(),
+                          [] (const Principal& p) { return p.is_oidc_provider(); });
+  ASSERT_NE(idp, princ.end());
+  EXPECT_EQ(idp->get_account(), "t");
+  EXPECT_EQ(idp->get_idp_url(), "idp.example.com/realm");
+}
+
 
 class ManagedPolicyTest : public ::testing::Test {
 protected:
