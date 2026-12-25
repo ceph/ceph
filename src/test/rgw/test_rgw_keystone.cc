@@ -13,9 +13,12 @@
  *
  */
 
+#include <cstdio>
+#include <fstream>
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <boost/intrusive_ptr.hpp>
 #include <boost/optional.hpp>
@@ -450,4 +453,87 @@ TEST(KeystoneOwnerCap, NonKeystoneReducedMaskOwnerNotCapped)
   CappedKeystoneIdentity local("u", RGW_PERM_READ, TYPE_RGW, true /* owns */);
   EXPECT_TRUE(verify_owner_permission(local, RGW_PERM_READ, owner,
                                       RGW_PERM_WRITE));
+}
+
+// ---------------------------------------------------------------------
+// Part 4: the Keystone admin password.
+//
+// read_secret() reads the file rgw_keystone_admin_password_path names.
+// A file that was empty or held only whitespace aborted radosgw in builds
+// with _GLIBCXX_ASSERTIONS; it now reads as an empty secret, and
+// issue_admin_token_request() does not ask Keystone for an admin token
+// with an empty password.
+// ---------------------------------------------------------------------
+
+class KeystoneReadSecret : public ::testing::Test {
+protected:
+  std::vector<std::string> paths;
+
+  std::string path_for(const std::string& name) {
+    return ::testing::TempDir() + "test_rgw_keystone_read_secret_" + name;
+  }
+
+  std::string write(const std::string& name, const std::string& content) {
+    const auto path = path_for(name);
+    std::ofstream(path, std::ios::binary) << content;
+    paths.push_back(path);
+    return path;
+  }
+
+  void TearDown() override {
+    for (const auto& path : paths) {
+      std::remove(path.c_str());
+    }
+  }
+};
+
+TEST_F(KeystoneReadSecret, TrimsSurroundingWhitespace)
+{
+  EXPECT_EQ("pw", rgw::keystone::read_secret(write("newline", "pw\n")));
+  EXPECT_EQ("p w", rgw::keystone::read_secret(write("spaces", " \tp w \r\n")));
+}
+
+TEST_F(KeystoneReadSecret, EmptyFile)
+{
+  EXPECT_EQ("", rgw::keystone::read_secret(write("empty", "")));
+}
+
+TEST_F(KeystoneReadSecret, WhitespaceOnlyFile)
+{
+  EXPECT_EQ("", rgw::keystone::read_secret(write("blank", " \n\t \n")));
+}
+
+TEST_F(KeystoneReadSecret, MissingFile)
+{
+  EXPECT_EQ("", rgw::keystone::read_secret(path_for("missing")));
+}
+
+TEST_F(KeystoneReadSecret, LongerThanOneRead)
+{
+  const std::string secret(3000, 'x');
+  EXPECT_EQ(secret, rgw::keystone::read_secret(write("long", secret + "\n")));
+}
+
+namespace {
+struct EmptyPasswordConfig : rgw::keystone::Config {
+  std::string get_endpoint_url() const noexcept override {
+    return "http://127.0.0.1:1/";
+  }
+  std::string_view get_admin_user() const noexcept override { return "admin"; }
+  std::string get_admin_password() const noexcept override { return ""; }
+  std::string_view get_admin_tenant() const noexcept override { return ""; }
+  std::string_view get_admin_project() const noexcept override { return "service"; }
+  std::string_view get_admin_domain() const noexcept override { return "Default"; }
+};
+} // anonymous namespace
+
+TEST(KeystoneAdminToken, EmptyPasswordIsNotSent)
+{
+  boost::intrusive_ptr<CephContext> cct(new CephContext(CEPH_ENTITY_TYPE_CLIENT),
+                                        false);
+  const NoDoutPrefix ndp(cct.get(), ceph_subsys_rgw);
+  EmptyPasswordConfig config;
+  rgw::keystone::TokenEnvelope t;
+  EXPECT_EQ(-EACCES, rgw::keystone::Service::issue_admin_token_request(
+                         &ndp, config, null_yield, t));
 }
