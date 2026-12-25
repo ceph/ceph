@@ -596,7 +596,10 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_application_list)(
     strncpy(values_p, app_name.c_str(), len);
     values_p += len;
   }
-  *values_p = '\0';
+  // the list's own terminator only if it fits: the length excludes it
+  if (total_len < *values_len) {
+    *values_p = '\0';
+  }
   *values_len = total_len;
   return 0;
 }
@@ -686,10 +689,14 @@ extern "C" int LIBRADOS_C_API_DEFAULT_F(rados_application_metadata_list)(
     strncpy(vals_p, pair.second.c_str(), val_len);
     vals_p += val_len;
   }
-  *keys_p = '\0';
+  if (total_key_len < *keys_len) {
+    *keys_p = '\0';
+  }
   *keys_len = total_key_len;
 
-  *vals_p = '\0';
+  if (total_val_len < *vals_len) {
+    *vals_p = '\0';
+  }
   *vals_len = total_val_len;
   return 0;
 }
