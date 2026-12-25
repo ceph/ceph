@@ -20,6 +20,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <optional>
 #include <ostream>
 #include <set>
 #include <string>
@@ -272,6 +273,15 @@ public:
   version_t inc_push_seq() { return ++cap_push_seq; }
   version_t get_push_seq() const { return cap_push_seq; }
 
+  // A REQUEST_CLOSE that arrives before up:active is parked until the rank
+  // is active.  Remember the push seq it acknowledged on arrival, so that
+  // cap pushes sent while it waits do not make it look stale.
+  void set_deferred_close_seq(version_t seq) { deferred_close_seq = seq; }
+  bool is_deferred_close_seq(version_t seq) const {
+    return deferred_close_seq && *deferred_close_seq == seq;
+  }
+  void clear_deferred_close_seq() { deferred_close_seq.reset(); }
+
   version_t wait_for_flush(MDSContext* c) {
     waitfor_flush[get_push_seq()].push_back(c);
     return get_push_seq();
@@ -404,6 +414,7 @@ public:
     info.clear_meta();
 
     cap_push_seq = 0;
+    deferred_close_seq.reset();
     last_cap_renew = clock::zero();
   }
 
@@ -485,6 +496,7 @@ private:
   // -- caps --
   uint32_t cap_gen = 0;
   version_t cap_push_seq = 0;        // cap push seq #
+  std::optional<version_t> deferred_close_seq; // push seq of a parked close
   std::map<version_t, std::vector<MDSContext*> > waitfor_flush; // flush session messages
 
   // Has completed_requests been modified since the last time we
