@@ -1,9 +1,6 @@
 import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 
-import { cdEncode } from '../decorators/cd-encode';
-
-@cdEncode
 @Injectable({
   providedIn: 'root'
 })
@@ -15,11 +12,13 @@ export class IscsiService {
   }
 
   getTarget(target_iqn: string) {
-    return this.http.get(`api/iscsi/target/${target_iqn}`);
+    return this.http.get(`api/iscsi/target/${encodeURIComponent(target_iqn)}`);
   }
 
   updateTarget(target_iqn: string, target: any) {
-    return this.http.put(`api/iscsi/target/${target_iqn}`, target, { observe: 'response' });
+    return this.http.put(`api/iscsi/target/${encodeURIComponent(target_iqn)}`, target, {
+      observe: 'response'
+    });
   }
 
   status() {
@@ -43,7 +42,9 @@ export class IscsiService {
   }
 
   deleteTarget(target_iqn: string) {
-    return this.http.delete(`api/iscsi/target/${target_iqn}`, { observe: 'response' });
+    return this.http.delete(`api/iscsi/target/${encodeURIComponent(target_iqn)}`, {
+      observe: 'response'
+    });
   }
 
   getDiscovery() {

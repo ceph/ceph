@@ -7,9 +7,7 @@ import { catchError, mapTo, mergeMap } from 'rxjs/operators';
 import { RgwRateLimitConfig } from '~/app/ceph/rgw/models/rgw-rate-limit';
 
 import { RgwDaemonService } from '~/app/shared/api/rgw-daemon.service';
-import { cdEncode } from '~/app/shared/decorators/cd-encode';
 
-@cdEncode
 @Injectable({
   providedIn: 'root'
 })
@@ -59,13 +57,13 @@ export class RgwUserService {
 
   get(uid: string) {
     return this.rgwDaemonService.request((params: HttpParams) => {
-      return this.http.get(`${this.url}/${uid}`, { params: params });
+      return this.http.get(`${this.url}/${encodeURIComponent(uid)}`, { params: params });
     });
   }
 
   getQuota(uid: string) {
     return this.rgwDaemonService.request((params: HttpParams) => {
-      return this.http.get(`${this.url}/${uid}/quota`, { params: params });
+      return this.http.get(`${this.url}/${encodeURIComponent(uid)}/quota`, { params: params });
     });
   }
 
@@ -89,7 +87,7 @@ export class RgwUserService {
         }
         params = params.append(key, args[key]);
       });
-      return this.http.put(`${this.url}/${uid}`, null, { params: params });
+      return this.http.put(`${this.url}/${encodeURIComponent(uid)}`, null, { params: params });
     });
   }
 
@@ -98,13 +96,15 @@ export class RgwUserService {
       _.keys(args).forEach((key) => {
         params = params.append(key, args[key]);
       });
-      return this.http.put(`${this.url}/${uid}/quota`, null, { params: params });
+      return this.http.put(`${this.url}/${encodeURIComponent(uid)}/quota`, null, {
+        params: params
+      });
     });
   }
 
   delete(uid: string) {
     return this.rgwDaemonService.request((params: HttpParams) => {
-      return this.http.delete(`${this.url}/${uid}`, { params: params });
+      return this.http.delete(`${this.url}/${encodeURIComponent(uid)}`, { params: params });
     });
   }
 
@@ -113,13 +113,18 @@ export class RgwUserService {
       _.keys(args).forEach((key) => {
         params = params.append(key, args[key]);
       });
-      return this.http.post(`${this.url}/${uid}/subuser`, null, { params: params });
+      return this.http.post(`${this.url}/${encodeURIComponent(uid)}/subuser`, null, {
+        params: params
+      });
     });
   }
 
   deleteSubuser(uid: string, subuser: string) {
     return this.rgwDaemonService.request((params: HttpParams) => {
-      return this.http.delete(`${this.url}/${uid}/subuser/${subuser}`, { params: params });
+      return this.http.delete(
+        `${this.url}/${encodeURIComponent(uid)}/subuser/${encodeURIComponent(subuser)}`,
+        { params: params }
+      );
     });
   }
 
@@ -127,7 +132,9 @@ export class RgwUserService {
     return this.rgwDaemonService.request((params: HttpParams) => {
       params = params.append('type', type);
       params = params.append('perm', perm);
-      return this.http.post(`${this.url}/${uid}/capability`, null, { params: params });
+      return this.http.post(`${this.url}/${encodeURIComponent(uid)}/capability`, null, {
+        params: params
+      });
     });
   }
 
@@ -135,7 +142,9 @@ export class RgwUserService {
     return this.rgwDaemonService.request((params: HttpParams) => {
       params = params.append('type', type);
       params = params.append('perm', perm);
-      return this.http.delete(`${this.url}/${uid}/capability`, { params: params });
+      return this.http.delete(`${this.url}/${encodeURIComponent(uid)}/capability`, {
+        params: params
+      });
     });
   }
 
@@ -145,7 +154,7 @@ export class RgwUserService {
       _.keys(args).forEach((key) => {
         params = params.append(key, args[key]);
       });
-      return this.http.post(`${this.url}/${uid}/key`, null, { params: params });
+      return this.http.post(`${this.url}/${encodeURIComponent(uid)}/key`, null, { params: params });
     });
   }
 
@@ -153,7 +162,7 @@ export class RgwUserService {
     return this.rgwDaemonService.request((params: HttpParams) => {
       params = params.append('key_type', 's3');
       params = params.append('access_key', accessKey);
-      return this.http.delete(`${this.url}/${uid}/key`, { params: params });
+      return this.http.delete(`${this.url}/${encodeURIComponent(uid)}/key`, { params: params });
     });
   }
 
@@ -174,12 +183,7 @@ export class RgwUserService {
     );
   }
 
-  // Using @cdEncodeNot would be the preferred way here, but this
-  // causes an error: https://tracker.ceph.com/issues/37505
-  // Use decodeURIComponent as workaround.
-  // emailExists(@cdEncodeNot email: string): Observable<boolean> {
   emailExists(email: string): Observable<boolean> {
-    email = decodeURIComponent(email);
     return this.enumerateEmail().pipe(
       mergeMap((resp: any[]) => {
         const index = _.indexOf(resp, email);
@@ -190,13 +194,15 @@ export class RgwUserService {
 
   updateUserRateLimit(uid: string, rateLimitArgs: RgwRateLimitConfig) {
     return this.rgwDaemonService.request((params: HttpParams) => {
-      return this.http.put(`${this.url}/${uid}/ratelimit`, rateLimitArgs, { params });
+      return this.http.put(`${this.url}/${encodeURIComponent(uid)}/ratelimit`, rateLimitArgs, {
+        params
+      });
     });
   }
 
   getUserRateLimit(uid: string) {
     return this.rgwDaemonService.request((params: HttpParams) => {
-      return this.http.get(`${this.url}/${uid}/ratelimit`, { params });
+      return this.http.get(`${this.url}/${encodeURIComponent(uid)}/ratelimit`, { params });
     });
   }
 

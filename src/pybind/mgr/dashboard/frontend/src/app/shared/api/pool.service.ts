@@ -4,11 +4,9 @@ import { Injectable } from '@angular/core';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 
-import { cdEncode } from '../decorators/cd-encode';
 import { RbdConfigurationEntry } from '../models/configuration';
 import { RbdConfigurationService } from '../services/rbd-configuration.service';
 
-@cdEncode
 @Injectable({
   providedIn: 'root'
 })
@@ -53,11 +51,14 @@ export class PoolService {
   }
 
   delete(name: string) {
-    return this.http.delete(`${this.apiPath}/${name}`, { observe: 'response' });
+    return this.http.delete(`${this.apiPath}/${encodeURIComponent(name)}`, {
+      observe: 'response'
+    });
   }
 
   get(poolName: string, stats: boolean = false) {
-    const url = stats ? `${this.apiPath}/${poolName}?stats=true` : `${this.apiPath}/${poolName}`;
+    const pool = encodeURIComponent(poolName);
+    const url = stats ? `${this.apiPath}/${pool}?stats=true` : `${this.apiPath}/${pool}`;
     return this.http.get(url);
   }
 
@@ -66,14 +67,16 @@ export class PoolService {
   }
 
   getConfiguration(poolName: string): Observable<RbdConfigurationEntry[]> {
-    return this.http.get<RbdConfigurationEntry[]>(`${this.apiPath}/${poolName}/configuration`).pipe(
-      // Add static data maintained in RbdConfigurationService
-      map((values) =>
-        values.map((entry) =>
-          Object.assign(entry, this.rbdConfigurationService.getOptionByName(entry.name))
+    return this.http
+      .get<RbdConfigurationEntry[]>(`${this.apiPath}/${encodeURIComponent(poolName)}/configuration`)
+      .pipe(
+        // Add static data maintained in RbdConfigurationService
+        map((values) =>
+          values.map((entry) =>
+            Object.assign(entry, this.rbdConfigurationService.getOptionByName(entry.name))
+          )
         )
-      )
-    );
+      );
   }
 
   getInfo() {
