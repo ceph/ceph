@@ -1186,6 +1186,19 @@ public:
   // The reason why a command waits for the upgrade to be committed.
   static std::string num_zones_upgrade_hint();
 
+  // Every monitor and OSD has POOL_MIGRATION once the upgrade to pools over
+  // zones is committed (stretch_zones), at whichever release brought pool
+  // migration. Why the osdmap refuses to start a pool migration, or empty.
+  static std::string why_pool_migration_refused(const OSDMap& osdmap);
+  // Why the update cannot start to require clients that can follow a pool
+  // migration, or empty if it can.
+  static std::string why_cannot_require_pool_migration(
+    const OSDMap& osdmap, const OSDMap::Incremental& pending_inc);
+  // Why the CRUSH map of newmap, the update of oldmap, needs clients newer
+  // than require_min_compat_client, or empty
+  static std::string why_crush_needs_newer_clients(const OSDMap& oldmap,
+                                                   const OSDMap& newmap);
+
   // The pool creation defaults that the stretch mode commands write: the
   // zone count and replicas per zone, and the zone failure domain unless it
   // is empty.

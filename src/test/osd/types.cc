@@ -204,10 +204,10 @@ TEST_F(PgPoolStretchEncodingTest, FullFeaturesEncodeVersion35) {
   EXPECT_EQ(35u, encoded_struct_v(make_stretch_pool(2, 2, 1), full_features));
 }
 
-// Test a peer without OSD_STRETCH_ZONES gets the version of pool migration,
-// and an earlier release its own
+// Test a peer without OSD_STRETCH_ZONES gets the format from before pool
+// migration, whatever its release, and an earlier release its own
 TEST_F(PgPoolStretchEncodingTest, OlderFeaturesEncodeBeforeVersion35) {
-  EXPECT_EQ(34u, encoded_struct_v(make_stretch_pool(2, 2, 1), older_features));
+  EXPECT_EQ(33u, encoded_struct_v(make_stretch_pool(2, 2, 1), older_features));
   EXPECT_EQ(32u, encoded_struct_v(make_stretch_pool(2, 2, 1),
                                   older_features & ~CEPH_FEATURE_SERVER_UMBRELLA));
 }
@@ -252,16 +252,33 @@ TEST_F(PgPoolStretchEncodingTest, EarlierReleaseWithTheBitEncodesVersion35) {
   EXPECT_EQ(in.migration_root, out.migration_root);
 }
 
-// Test a peer without OSD_STRETCH_ZONES keeps a pool's migration
-TEST_F(PgPoolStretchEncodingTest, OlderFormatKeepsMigration) {
+// Test the migration fields go only to peers with POOL_MIGRATION: a pool is
+// migrated only once every monitor and OSD has it, and the format never
+// depends on SERVER_VAMPIRE, so a release that backports pool migration
+// encodes pools as this one does
+TEST_F(PgPoolStretchEncodingTest, MigrationOnlyWithPoolMigration) {
   pg_pool_t in = make_local_pool(3, 2);
   in.migration_src = 4;
   in.migration_root = 4;
   in.lowest_migrated_pg = 2;
-  const pg_pool_t out = round_trip(in, older_features);
-  EXPECT_EQ(in.migration_src, out.migration_src);
-  EXPECT_EQ(in.migration_root, out.migration_root);
-  EXPECT_EQ(2u, out.lowest_migrated_pg);
+  const uint64_t umbrella = older_features & ~CEPH_FEATURE_SERVER_VAMPIRE;
+  for (uint64_t without_bit : {older_features, umbrella}) {
+    SCOPED_TRACE(HAVE_FEATURE(without_bit, SERVER_VAMPIRE) ? "vampire"
+                                                           : "umbrella");
+    ASSERT_FALSE(HAVE_FEATURE(without_bit, POOL_MIGRATION));
+    EXPECT_EQ(33u, encoded_struct_v(in, without_bit));
+    const pg_pool_t out = round_trip(in, without_bit);
+    EXPECT_FALSE(out.migration_src.has_value());
+    EXPECT_FALSE(out.migration_root.has_value());
+  }
+  for (uint64_t with_bit : {full_features,
+                            umbrella | CEPH_FEATURE_OSD_STRETCH_ZONES}) {
+    EXPECT_EQ(35u, encoded_struct_v(in, with_bit));
+    const pg_pool_t out = round_trip(in, with_bit);
+    EXPECT_EQ(in.migration_src, out.migration_src);
+    EXPECT_EQ(in.migration_root, out.migration_root);
+    EXPECT_EQ(2u, out.lowest_migrated_pg);
+  }
 }
 
 // Test the full format keeps num_zones, replica and the per-zone min_size
