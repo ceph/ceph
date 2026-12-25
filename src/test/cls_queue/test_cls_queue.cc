@@ -670,6 +670,69 @@ TEST_P(TestClsQueue, WrapAround)
   }
 }
 
+static bufferlist queue_entry(size_t total_size)
+{
+  const auto entry_overhead = 10;
+  bufferlist bl;
+  bl.append(std::string(total_size - entry_overhead, 'x'));
+  return bl;
+}
+
+TEST_P(TestClsQueue, ExactFillThenEnqueueInSameOp)
+{
+  const std::string queue_name = "my-queue";
+  const uint64_t queue_size = 1000;
+  librados::ObjectWriteOperation op;
+  op.create(true);
+  cls_queue_init(op, queue_name, queue_size);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  // the first entry fills the queue exactly, so the second must not fit
+  cls_queue_enqueue(op, 0, {queue_entry(queue_size), queue_entry(100)});
+  ASSERT_EQ(-ENOSPC, ioctx.operate(queue_name, &op));
+
+  bool truncated;
+  std::string next_marker;
+  std::vector<cls_queue_entry> entries;
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 10, entries, &truncated, next_marker));
+  ASSERT_EQ(0U, entries.size());
+}
+
+TEST_P(TestClsQueue, ExactFillAfterWrapThenEnqueueInSameOp)
+{
+  const std::string queue_name = "my-queue";
+  const uint64_t queue_size = 1000;
+  librados::ObjectWriteOperation op;
+  op.create(true);
+  cls_queue_init(op, queue_name, queue_size);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  const auto first = queue_entry(500);
+  const auto second = queue_entry(500);
+  cls_queue_enqueue(op, 0, {first});
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+  cls_queue_enqueue(op, 0, {second});
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  // consume the first entry; the tail has wrapped and is now behind the front
+  bool truncated;
+  std::string next_marker;
+  std::vector<cls_queue_entry> entries;
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 1, entries, &truncated, next_marker));
+  ASSERT_EQ(1U, entries.size());
+  cls_queue_remove_entries(op, next_marker);
+  ASSERT_EQ(0, ioctx.operate(queue_name, &op));
+
+  // the first entry fills the freed space exactly, so the second must not fit
+  cls_queue_enqueue(op, 0, {queue_entry(500), queue_entry(100)});
+  ASSERT_EQ(-ENOSPC, ioctx.operate(queue_name, &op));
+
+  entries.clear();
+  ASSERT_EQ(0, cls_queue_list_entries(ioctx, queue_name, "", 10, entries, &truncated, next_marker));
+  ASSERT_EQ(1U, entries.size());
+  ASSERT_EQ(second, entries[0].data);
+}
+
 INSTANTIATE_TEST_SUITE_P(, TestClsQueue,
   ::testing::Values(PoolType::REPLICATED, PoolType::FAST_EC),
   [](const ::testing::TestParamInfo<PoolType>& info) {
