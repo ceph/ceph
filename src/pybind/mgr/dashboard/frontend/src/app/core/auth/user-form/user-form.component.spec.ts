@@ -175,6 +175,19 @@ describe('UserFormComponent', () => {
       userReq.flush({});
       expect(router.navigate).toHaveBeenCalledWith(['/user-management/users']);
     });
+
+    it('should not create user with empty passwords on repeated submit', () => {
+      formHelper.setMultipleValues(
+        { username: 'user0', password: '', confirmpassword: '', roles: ['administrator'] },
+        true
+      );
+
+      component.submit();
+      component.submit();
+
+      httpTesting.expectNone('api/user');
+      expect(form.valid).toBe(false);
+    });
   });
 
   describe('edit mode', () => {
