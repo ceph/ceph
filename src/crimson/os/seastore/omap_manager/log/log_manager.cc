@@ -27,6 +27,25 @@ LogManager::LogManager(
   TransactionManager &tm)
   : tm(tm) {}
 
+LogManager::omap_set_key_iertr::future<laddr_t>
+LogManager::link_new_node_to(Transaction &t, LogNodeRef node)
+{
+  LOG_PREFIX(LogManager::link_new_node_to);
+  if (!node->is_removable()) {
+    co_return node->get_laddr();
+  }
+  // No live entries: nothing will ever remove an entry of the node, so it
+  // would stay in its chain for good. The new node takes its place.
+  DEBUGT("unlink empty {}", t, *node);
+  laddr_t prev = node->get_prev_addr();
+  co_await tm.remove(t, node->get_laddr()
+  ).handle_error_interruptible(
+    omap_set_key_iertr::pass_further{},
+    crimson::ct_error::assert_all("Invalid error in link_new_node_to")
+  );
+  co_return prev;
+}
+
 LogManager::initialize_omap_ret
 LogManager::initialize_omap(
   Transaction &t,
@@ -169,7 +188,7 @@ LogManager::omap_set_keys(
       if (!can_reuse_ow_slot &&
 	  cur->expect_overflow(key, val.length(), false)) {
 	laddr_t dup_addr = cur->get_dup_head_addr();
-	cur = co_await alloc_log_node(cur->get_laddr());
+	cur = co_await alloc_log_node(co_await link_new_node_to(t, cur));
 	cur->set_dup_head_addr(dup_addr);
 	log_root.update(cur->get_laddr(), log_root.depth,
 	  log_root.hint, log_root.type);
@@ -230,7 +249,10 @@ LogManager::omap_set_keys(
       LogNodeRef cur = e;
       if (is_dup_log_key(key)) {
 	if (!dup_e) {
-	  dup_e = co_await alloc_log_node(dup_head);
+	  auto old_head = co_await log_load_extent<LogNode>(
+	    t, dup_head, BEGIN_KEY, END_KEY);
+	  dup_e = co_await alloc_log_node(
+	    co_await link_new_node_to(t, old_head));
 	}
 	cur = dup_e;
       }
@@ -247,7 +269,7 @@ LogManager::omap_set_keys(
 	continue;
       }
       if (cur->expect_overflow(key.size(), val.length())) {
-	cur = co_await alloc_log_node(cur->get_laddr());
+	cur = co_await alloc_log_node(co_await link_new_node_to(t, cur));
 	if (!is_dup_log_key(key)) {
 	  e = cur;
 	  log_root.update(e->get_laddr(), log_root.depth,
@@ -335,6 +357,7 @@ LogManager::_log_set_multi_block_key(omap_root_t &log_root,
   uint16_t idx = 1;
   size_t offset = 0;
   LogNodeRef cur_extent = head;
+  laddr_t link = co_await link_new_node_to(t, head);
 
   while (offset < length) {
     size_t chunk_len = std::min(max_val_length, length - offset);
@@ -350,7 +373,8 @@ LogManager::_log_set_multi_block_key(omap_root_t &log_root,
     DEBUGT("offset={}, chunk_len={}, idx={}, value length={}",
          t, offset, chunk_len, idx, value.length());
     extent->append_multi_block_kv(t, key, chunk, idx);
-    extent->set_prev_addr(cur_extent->get_laddr());
+    extent->set_prev_addr(link);
+    link = extent->get_laddr();
     cur_extent = extent;
     offset += chunk_len;
     idx++;
@@ -407,7 +431,7 @@ LogManager::_log_set_key(omap_root_t &log_root,
     mut->set_dup_head_addr(extent->get_laddr());
   }
   extent->append_kv(t, key, value);
-  extent->set_prev_addr(head->get_laddr());
+  extent->set_prev_addr(co_await link_new_node_to(t, head));
   co_return;
 }
 

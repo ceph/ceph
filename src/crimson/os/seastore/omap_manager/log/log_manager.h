@@ -445,6 +445,11 @@ public:
     const std::optional<std::string> &first,
     const std::optional<std::string> &last,
     std::map<std::string, bufferlist> &kvs);
+  // The address to chain a new node to, in front of node: node itself, or,
+  // if node has no live entries, node's prev after node is removed.
+  omap_set_key_iertr::future<laddr_t>
+  link_new_node_to(Transaction &t, LogNodeRef node);
+
   omap_set_key_ret
   _log_set_multi_block_key(omap_root_t &log_root,
     Transaction &t, LogNodeRef head,
