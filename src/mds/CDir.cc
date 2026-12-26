@@ -1508,6 +1508,8 @@ void CDir::set_fresh_fnode(fnode_const_ptr&& ptr) {
 
   if (state_test(STATE_REJOINUNDEF)) {
     ceph_assert(mdcache->mds->is_rejoin());
+    if (mdcache->inject_stale_undef_dirfrag(this))
+      return;
     state_clear(STATE_REJOINUNDEF);
     mdcache->opened_undef_dirfrag(this);
   }
