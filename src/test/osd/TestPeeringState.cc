@@ -4012,6 +4012,352 @@ TEST_F(PeeringStateTest, RebuildSpanPauseSharesWithReplicasImmediately) {
   }
 }
 
+TEST_F(PeeringStateTest, CompleteWriteAdvancesCommittedToAndUnblocksTrim)
+{
+  dout(0) << "== CompleteWriteAdvancesCommittedToAndUnblocksTrim ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+
+  PeeringState *primary = get_ps(acting_primary);
+  MockPeeringListener *listener = get_listener(acting_primary);
+  const unsigned old_target = listener->target_pg_log_entries;
+  listener->target_pg_log_entries = 2;
+  const auto old_trim_min = g_ceph_context->_conf.get_val<uint64_t>("osd_pg_log_trim_min");
+  g_ceph_context->_conf.set_val_or_die("osd_pg_log_trim_min", "1");
+  g_ceph_context->_conf.apply_changes(nullptr);
+
+  const epoch_t cur_epoch = primary->get_osdmap_epoch();
+  eversion_t last_v = primary->get_info().last_update;
+  for (uint64_t i = 1; i <= 5; ++i) {
+    eversion_t v(cur_epoch, last_v.version + 1);
+    std::vector<pg_log_entry_t> entries;
+    pg_log_entry_t e;
+    e.op = pg_log_entry_t::MODIFY;
+    e.soid = hobject_t(object_t("obj" + std::to_string(i)), "", CEPH_NOSNAP, i, pool_id, "");
+    e.version = v;
+    e.prior_version = last_v;
+    entries.push_back(std::move(e));
+
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::move(entries),
+      eversion_t(),
+      v,
+      v,
+      t,
+      true,
+      false);
+    last_v = v;
+  }
+
+  // Simulate all replica shards reporting last_complete_ondisk (as EC
+  // handle_rep_write_reply() does). Without complete_write() on the primary
+  // (as happened on Crimson EC before this fix), pg_committed_to and primary
+  // last_complete_ondisk stay at 0'0 and calc_trim_to() is clamped to 0'0.
+  for (auto shard : primary->get_actingset()) {
+    if (shard.osd != acting_primary) {
+      primary->update_peer_last_complete_ondisk(shard, last_v);
+    }
+  }
+  EXPECT_EQ(primary->get_pg_committed_to(), eversion_t());
+  primary->update_trim_to();
+  EXPECT_EQ(primary->get_pg_trim_to(), eversion_t());
+
+  // Calling complete_write() on commit advances pg_committed_to and
+  // last_complete_ondisk / min_last_complete_ondisk, unblocking trimming.
+  primary->complete_write(last_v, primary->get_info().last_complete);
+  EXPECT_EQ(primary->get_pg_committed_to(), last_v);
+  primary->update_trim_to();
+  EXPECT_GT(primary->get_pg_trim_to(), eversion_t());
+
+  listener->target_pg_log_entries = old_target;
+  g_ceph_context->_conf.set_val_or_die("osd_pg_log_trim_min", std::to_string(old_trim_min));
+  g_ceph_context->_conf.apply_changes(nullptr);
+}
+
+TEST_F(PeeringStateTest, CompleteWriteClampsTrimToLaggingReplicaAndPreLogLc)
+{
+  dout(0) << "== CompleteWriteClampsTrimToLaggingReplicaAndPreLogLc ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+
+  PeeringState *primary = get_ps(acting_primary);
+  MockPeeringListener *listener = get_listener(acting_primary);
+  const unsigned old_target = listener->target_pg_log_entries;
+  listener->target_pg_log_entries = 1;
+  const auto old_trim_min = g_ceph_context->_conf.get_val<uint64_t>("osd_pg_log_trim_min");
+  g_ceph_context->_conf.set_val_or_die("osd_pg_log_trim_min", "1");
+  g_ceph_context->_conf.apply_changes(nullptr);
+
+  const epoch_t cur_epoch = primary->get_osdmap_epoch();
+  eversion_t last_v = primary->get_info().last_update;
+  std::vector<eversion_t> versions;
+  // Simulate ECBackend::submit_transaction() capturing pre-log_operation
+  // last_complete before appending each entry.
+  std::vector<eversion_t> pre_log_lcs;
+  for (uint64_t i = 1; i <= 4; ++i) {
+    pre_log_lcs.push_back(primary->get_info().last_complete);
+    eversion_t v(cur_epoch, last_v.version + 1);
+    std::vector<pg_log_entry_t> entries;
+    pg_log_entry_t e;
+    e.op = pg_log_entry_t::MODIFY;
+    e.soid = hobject_t(object_t("lag_obj" + std::to_string(i)), "", CEPH_NOSNAP, i, pool_id, "");
+    e.version = v;
+    e.prior_version = last_v;
+    entries.push_back(std::move(e));
+
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::move(entries),
+      eversion_t(),
+      v,
+      v,
+      t,
+      true,
+      false);
+    versions.push_back(v);
+    last_v = v;
+  }
+
+  // First write's pre-log lc is 0'0 -> complete_write(v0, 0'0) advances
+  // pg_committed_to but keeps min_last_complete_ondisk at 0'0.
+  pg_shard_t lagging_peer;
+  for (auto shard : primary->get_actingset()) {
+    if (shard.osd != acting_primary) {
+      if (lagging_peer == pg_shard_t()) {
+        lagging_peer = shard;
+        primary->update_peer_last_complete_ondisk(shard, versions[0]);
+      } else {
+        primary->update_peer_last_complete_ondisk(shard, versions[3]);
+      }
+    }
+  }
+  primary->complete_write(versions[0], pre_log_lcs[0]);
+  EXPECT_EQ(primary->get_pg_committed_to(), versions[0]);
+  primary->update_trim_to();
+  EXPECT_EQ(primary->get_pg_trim_to(), eversion_t());
+
+  // Subsequent writes capture pre-log lc = versions[i-1], so complete_write()
+  // advances primary lcod, but trim_to must remain clamped to lagging_peer's
+  // versions[0] until that peer catches up.
+  primary->complete_write(versions[3], pre_log_lcs[3]); // lc = versions[2]
+  EXPECT_EQ(primary->get_pg_committed_to(), versions[3]);
+  primary->update_trim_to();
+  EXPECT_EQ(primary->get_pg_trim_to(), versions[0]);
+
+  // Once the lagging replica reports versions[3], trim_to advances up to
+  // primary's last_complete_ondisk (versions[2]).
+  primary->update_peer_last_complete_ondisk(lagging_peer, versions[3]);
+  primary->complete_write(versions[3], pre_log_lcs[3]);
+  primary->update_trim_to();
+  EXPECT_EQ(primary->get_pg_trim_to(), versions[2]);
+
+  listener->target_pg_log_entries = old_target;
+  g_ceph_context->_conf.set_val_or_die("osd_pg_log_trim_min", std::to_string(old_trim_min));
+  g_ceph_context->_conf.apply_changes(nullptr);
+}
+
+TEST_F(PeeringStateTest, RollforwardOnlyAppendLogSkipsDirtyInfo)
+{
+  dout(0) << "== RollforwardOnlyAppendLogSkipsDirtyInfo ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+
+  PeeringState *primary = get_ps(acting_primary);
+  MockPeeringListener *listener = get_listener(acting_primary);
+
+  // Flush any peering-time dirty state first.
+  {
+    ObjectStore::Transaction t;
+    primary->write_if_dirty(t);
+  }
+  ASSERT_FALSE(primary->debug_has_dirty_state());
+
+  // Append an entry with transaction_applied=true and roll_forward_to=0
+  // (leaving can_rollback_to behind head).
+  const epoch_t cur_epoch = primary->get_osdmap_epoch();
+  const eversion_t v1(cur_epoch, primary->get_info().last_update.version + 1);
+  {
+    std::vector<pg_log_entry_t> entries;
+    pg_log_entry_t e;
+    e.op = pg_log_entry_t::MODIFY;
+    e.soid = hobject_t(object_t("obj1"), "", CEPH_NOSNAP, 1, pool_id, "");
+    e.version = v1;
+    e.prior_version = primary->get_info().last_update;
+    entries.push_back(std::move(e));
+
+    listener->prepare_write_called = false;
+    listener->last_prepare_write_dirty_info = false;
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::move(entries),
+      eversion_t(),
+      eversion_t(),
+      v1,
+      t,
+      true,
+      false);
+    EXPECT_TRUE(listener->prepare_write_called);
+    EXPECT_TRUE(listener->last_prepare_write_dirty_info);
+    EXPECT_LT(primary->get_pg_log().get_can_rollback_to(), v1);
+    EXPECT_TRUE(primary->get_pg_log().needs_write());
+  }
+
+  // Simulate published stats bookkeeping (e.g. reported_seq bumped between
+  // the write and its rollforward-only dummy op on a live PG).
+  primary->update_stats([](pg_history_t &, pg_stat_t &s) {
+    s.reported_seq++;
+    return false;
+  });
+
+  // Rollforward-only append_log (empty logv, advancing roll_forward_to to v1)
+  // must NOT mark info dirty even though info.stats.reported_seq changed,
+  // while still leaving pg_log dirty for writeout.
+  {
+    listener->prepare_write_called = false;
+    listener->last_prepare_write_dirty_info = true;
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::vector<pg_log_entry_t>{},
+      eversion_t(),
+      v1,
+      v1,
+      t,
+      true,
+      false);
+    EXPECT_TRUE(listener->prepare_write_called);
+    EXPECT_FALSE(listener->last_prepare_write_dirty_info);
+    EXPECT_FALSE(primary->debug_has_dirty_state());
+    EXPECT_EQ(primary->get_pg_log().get_can_rollback_to(), v1);
+    EXPECT_TRUE(primary->get_pg_log().needs_write());
+  }
+}
+
+TEST_F(PeeringStateTest, RollforwardOnlyAppendLogDirtiesInfoWhenInfoChanges)
+{
+  dout(0) << "== RollforwardOnlyAppendLogDirtiesInfoWhenInfoChanges ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+
+  PeeringState *primary = get_ps(acting_primary);
+  MockPeeringListener *listener = get_listener(acting_primary);
+
+  {
+    ObjectStore::Transaction t;
+    primary->write_if_dirty(t);
+  }
+  ASSERT_FALSE(primary->debug_has_dirty_state());
+
+  // Append two entries so trim_to can advance info.log_tail on a subsequent
+  // empty-logv append_log.
+  const epoch_t cur_epoch = primary->get_osdmap_epoch();
+  const eversion_t v1(cur_epoch, primary->get_info().last_update.version + 1);
+  const eversion_t v2(cur_epoch, v1.version + 1);
+  for (const auto &[idx, v] : {std::pair{1, v1}, std::pair{2, v2}}) {
+    std::vector<pg_log_entry_t> entries;
+    pg_log_entry_t e;
+    e.op = pg_log_entry_t::MODIFY;
+    e.soid = hobject_t(object_t("rf_obj" + std::to_string(idx)), "", CEPH_NOSNAP, idx, pool_id, "");
+    e.version = v;
+    e.prior_version = primary->get_info().last_update;
+    entries.push_back(std::move(e));
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::move(entries), eversion_t(), eversion_t(), v, t, true, false);
+  }
+
+  // 1) Empty-logv append_log with trim_to advancing info.log_tail MUST dirty info.
+  {
+    listener->prepare_write_called = false;
+    listener->last_prepare_write_dirty_info = false;
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::vector<pg_log_entry_t>{}, v1, v1, v1, t, true, false);
+    EXPECT_TRUE(listener->prepare_write_called);
+    EXPECT_TRUE(listener->last_prepare_write_dirty_info);
+    EXPECT_EQ(primary->get_info().log_tail, v1);
+  }
+
+  // 2) update_hset() marks dirty_info iff hit_set actually changes, and a
+  //    subsequent empty-logv append_log preserves that dirty_info.
+  {
+    pg_hit_set_history_t same_hset = primary->get_info().hit_set;
+    primary->update_hset(same_hset);
+    EXPECT_FALSE(primary->debug_has_dirty_state());
+
+    pg_hit_set_history_t new_hset = same_hset;
+    new_hset.current_last_update = v2;
+    primary->update_hset(new_hset);
+    EXPECT_TRUE(primary->debug_has_dirty_state());
+
+    listener->prepare_write_called = false;
+    listener->last_prepare_write_dirty_info = false;
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::vector<pg_log_entry_t>{}, eversion_t(), v2, v2, t, true, false);
+    EXPECT_TRUE(listener->prepare_write_called);
+    EXPECT_TRUE(listener->last_prepare_write_dirty_info);
+    EXPECT_FALSE(primary->debug_has_dirty_state());
+  }
+
+  // 3a) Pre-existing dirty_info (e.g. from adjust_purged_snaps) is preserved
+  //     across an empty-logv append_log.
+  {
+    primary->adjust_purged_snaps([](interval_set<snapid_t> &snaps) {
+      snaps.insert(snapid_t(10));
+    });
+    EXPECT_TRUE(primary->debug_has_dirty_state());
+
+    listener->prepare_write_called = false;
+    listener->last_prepare_write_dirty_info = false;
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::vector<pg_log_entry_t>{}, eversion_t(), v2, v2, t, true, false);
+    EXPECT_TRUE(listener->prepare_write_called);
+    EXPECT_TRUE(listener->last_prepare_write_dirty_info);
+    EXPECT_FALSE(primary->debug_has_dirty_state());
+  }
+
+  // 3b) Out-of-band non-stats change (e.g. history updated via update_stats
+  //     without a transaction) is caught by info_equal_ignoring_stats().
+  {
+    primary->update_stats([v2](pg_history_t &h, pg_stat_t &) {
+      h.last_scrub = v2;
+      return false;
+    });
+    EXPECT_FALSE(primary->debug_has_dirty_state());
+
+    listener->prepare_write_called = false;
+    listener->last_prepare_write_dirty_info = false;
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::vector<pg_log_entry_t>{}, eversion_t(), v2, v2, t, true, false);
+    EXPECT_TRUE(listener->prepare_write_called);
+    EXPECT_TRUE(listener->last_prepare_write_dirty_info);
+    EXPECT_FALSE(primary->debug_has_dirty_state());
+  }
+
+  // 4) transaction_applied=false (skip_rollforward / invalidate_pwlc) MUST dirty info.
+  {
+    listener->prepare_write_called = false;
+    listener->last_prepare_write_dirty_info = false;
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::vector<pg_log_entry_t>{}, eversion_t(), v2, v2, t, false, false);
+    EXPECT_TRUE(listener->prepare_write_called);
+    EXPECT_TRUE(listener->last_prepare_write_dirty_info);
+    EXPECT_FALSE(primary->debug_has_dirty_state());
+  }
+}
+
 // ============================================================================
 // Main
 // ============================================================================

@@ -69,6 +69,8 @@ public:
   // tests are unaffected. Tests that need to simulate a primary living in
   // a non-zero zone can set this before constructing/using a ReadPipeline.
   pg_shard_t whoami = pg_shard_t();
+  bool is_primary = false;
+  ceph_tid_t next_tid = 0;
 
   ECListenerStub()
     : pg_log(NULL) {}
@@ -94,7 +96,7 @@ public:
   }
 
   bool pgb_is_primary() const override {
-    return false;
+    return is_primary;
   }
 
   void on_failed_pull(const set<pg_shard_t> &from, const hobject_t &soid, const eversion_t &v) override {
@@ -209,7 +211,7 @@ public:
   }
 
   ceph_tid_t get_tid() override {
-    return 0;
+    return next_tid++;
   }
 
   pg_shard_t whoami_shard() const override {
@@ -2681,4 +2683,537 @@ TEST(ECCommon, get_min_avail_to_read_shards_zones_local_backfill_not_displaced_b
 
   ASSERT_TRUE(read_request.shard_reads.contains(shard_id_t(1)));
   EXPECT_EQ(read_request.shard_reads.at(shard_id_t(1)).pg_shard, local_backfill);
+}
+
+TEST(ECCommon, rmw_pipeline_on_change_clears_inflight_and_unblocks_writes) {
+  const unsigned int k = 2;
+  const unsigned int m = 1;
+  const uint64_t swidth = EC_ALIGN_SIZE * k;
+
+  pg_pool_t pool;
+  pool.size = k + m;
+  ECUtil::stripe_info_t sinfo(k, m, swidth, &pool);
+
+  ECListenerStub listenerStub;
+  for (int i = 0; i < int(k + m); ++i) {
+    listenerStub.acting_recovery_backfill_shards.insert(pg_shard_t(i, shard_id_t(i)));
+    listenerStub.acting_recovery_backfill_shard_id_set.insert(shard_id_t(i));
+  }
+  listenerStub.whoami = pg_shard_t(0, shard_id_t(0));
+  listenerStub.is_primary = true;
+  listenerStub.should_send_op_result = true;
+
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+  TestDpp dpp;
+  FakeECBackendForRMW ec_backend(dpp);
+  ECExtentCache::LRU lru(0);
+  ECCommon::RMWPipeline rmw_pipeline(
+    g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend, lru);
+  ECCommon::ReadPipeline read_pipeline(
+    g_ceph_context, ec_impl, sinfo, &listenerStub);
+
+  // Start an EC write that stays stuck waiting for a lost shard's commit.
+  auto stuck_op = std::make_shared<ECShard0WriteTestOp>(rmw_pipeline);
+  stuck_op->hoid = hobject_t(sobject_t("obj", CEPH_NOSNAP));
+  stuck_op->version = eversion_t(1, 1);
+  stuck_op->tid = listenerStub.get_tid();
+  stuck_op->pipeline = &rmw_pipeline;
+  const ceph_tid_t stuck_tid = stuck_op->tid;
+
+  rmw_pipeline.start_rmw(stuck_op);
+  rmw_pipeline.cache_ready(*stuck_op);
+  rmw_pipeline.pending_roll_forward.insert(shard_id_t(1));
+  ASSERT_EQ(rmw_pipeline.waiting_commit.size(), 1u);
+  ASSERT_TRUE(rmw_pipeline.tid_to_op_map.contains(stuck_tid));
+  ASSERT_FALSE(rmw_pipeline.first_write_in_interval);
+
+  // Simulate acting-set / interval change (mirroring ECBackend::on_actingset_changed).
+  rmw_pipeline.on_change();
+  rmw_pipeline.pending_roll_forward.clear();
+  read_pipeline.on_change();
+  rmw_pipeline.on_change2();
+
+  EXPECT_TRUE(rmw_pipeline.waiting_commit.empty());
+  EXPECT_TRUE(rmw_pipeline.tid_to_op_map.empty());
+  EXPECT_FALSE(rmw_pipeline.tid_to_op_map.contains(stuck_tid));
+  EXPECT_TRUE(rmw_pipeline.pending_roll_forward.empty());
+  EXPECT_TRUE(rmw_pipeline.first_write_in_interval);
+  EXPECT_EQ(rmw_pipeline.committed_to, eversion_t());
+  EXPECT_EQ(rmw_pipeline.completed_to, eversion_t());
+
+  // A subsequent write in the new interval must complete without head-of-line
+  // blocking on the dead-interval op.
+  auto new_op = std::make_shared<ECShard0WriteTestOp>(rmw_pipeline);
+  new_op->hoid = hobject_t(sobject_t("obj", CEPH_NOSNAP));
+  new_op->version = eversion_t(2, 1);
+  new_op->tid = listenerStub.get_tid();
+  new_op->pipeline = &rmw_pipeline;
+  bool committed = false;
+  struct C_MarkCommitted : public Context {
+    bool *flag;
+    explicit C_MarkCommitted(bool *f) : flag(f) {}
+    void finish(int) override { *flag = true; }
+  };
+  new_op->on_all_commit = new C_MarkCommitted(&committed);
+
+  rmw_pipeline.start_rmw(new_op);
+  rmw_pipeline.cache_ready(*new_op);
+  new_op->pending_commits = 0;
+  rmw_pipeline.try_finish_rmw();
+
+  EXPECT_TRUE(committed);
+  EXPECT_TRUE(rmw_pipeline.waiting_commit.empty());
+  EXPECT_EQ(rmw_pipeline.committed_to, eversion_t(2, 1));
+}
+
+TEST(ECCommon, read_pipeline_on_change_clears_inflight_reads_and_cancels_rmw) {
+  const unsigned int k = 2;
+  const unsigned int m = 1;
+  const uint64_t swidth = EC_ALIGN_SIZE * k;
+
+  pg_pool_t pool;
+  pool.size = k + m;
+  ECUtil::stripe_info_t sinfo(k, m, swidth, &pool);
+
+  ECListenerStub listenerStub;
+  for (int i = 0; i < int(k + m); ++i) {
+    listenerStub.acting_shards.insert(pg_shard_t(i, shard_id_t(i)));
+    listenerStub.acting_recovery_backfill_shards.insert(pg_shard_t(i, shard_id_t(i)));
+    listenerStub.acting_recovery_backfill_shard_id_set.insert(shard_id_t(i));
+  }
+  listenerStub.whoami = pg_shard_t(0, shard_id_t(0));
+  listenerStub.is_primary = true;
+  listenerStub.should_send_op_result = true;
+
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+  TestDpp dpp;
+
+  // Wire objects_read_and_reconstruct_for_rmw() to a real ReadPipeline so an
+  // RMW write with an extent-cache read populates both pipelines simultaneously.
+  struct FakeECBackendWithReads : public ECCommon {
+    ECCommon::ReadPipeline *rp = nullptr;
+    explicit FakeECBackendWithReads(const DoutPrefixProvider &dpp)
+      : ECCommon(dpp) {}
+    void handle_sub_write(pg_shard_t, OpRequestRef, ECSubWrite &,
+                          const ZTracer::Trace &, ECListener &) override {}
+    void objects_read_and_reconstruct(
+        const std::map<hobject_t, std::list<ec_align_t>> &reads,
+        bool fast_read, uint64_t object_size,
+        GenContextURef<ec_extents_t &&> &&func) override {
+      rp->objects_read_and_reconstruct(reads, fast_read, object_size,
+                                       std::move(func));
+    }
+    void objects_read_and_reconstruct_for_rmw(
+        std::map<hobject_t, read_request_t> &&to_read,
+        GenContextURef<ec_extents_t &&> &&func) override {
+      rp->objects_read_and_reconstruct_for_rmw(std::move(to_read),
+                                               std::move(func));
+    }
+  };
+
+  FakeECBackendWithReads ec_backend(dpp);
+  ECCommon::ReadPipeline read_pipeline(
+    g_ceph_context, ec_impl, sinfo, &listenerStub);
+  ec_backend.rp = &read_pipeline;
+  ECExtentCache::LRU lru(0);
+  ECCommon::RMWPipeline rmw_pipeline(
+    g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend, lru);
+
+  const hobject_t hoid(sobject_t("obj_read", CEPH_NOSNAP));
+
+  // 1) Start an in-flight client read and track its completion context.
+  bool completed = false;
+  bool destroyed = false;
+  struct TrackedReadCtx : public GenContext<ECCommon::ec_extents_t &&> {
+    bool *completed;
+    bool *destroyed;
+    TrackedReadCtx(bool *c, bool *d) : completed(c), destroyed(d) {}
+    ~TrackedReadCtx() override { *destroyed = true; }
+    void finish(ECCommon::ec_extents_t &&) override { *completed = true; }
+  };
+
+  std::map<hobject_t, std::list<ec_align_t>> reads;
+  reads[hoid].emplace_back(ec_align_t{0, swidth, 0});
+  read_pipeline.objects_read_and_reconstruct(
+    reads, false, swidth,
+    std::make_unique<TrackedReadCtx>(&completed, &destroyed));
+
+  ASSERT_EQ(read_pipeline.tid_to_read_map.size(), 1u);
+  ASSERT_FALSE(read_pipeline.shard_to_read_map.empty());
+  ASSERT_EQ(read_pipeline.in_progress_client_reads.size(), 1u);
+
+  // 2) Also start an RMW write whose extent-cache plan requires a read.
+  auto rmw_op = std::make_shared<ECShard0WriteTestOp>(rmw_pipeline);
+  rmw_op->hoid = hoid;
+  rmw_op->version = eversion_t(1, 1);
+  rmw_op->tid = listenerStub.get_tid();
+  rmw_op->pipeline = &rmw_pipeline;
+  PGTransaction::ObjectOperation pg_op;
+  bufferlist bl;
+  bl.append(std::string(EC_ALIGN_SIZE, 'a'));
+  pg_op.buffer_updates.insert(
+    0, EC_ALIGN_SIZE,
+    PGTransaction::ObjectOperation::BufferUpdate::Write{bl, 0});
+  shard_id_set all_shards;
+  for (int i = 0; i < int(k + m); ++i) {
+    all_shards.insert(shard_id_t(i));
+  }
+  rmw_op->plan.plans.emplace_back(
+    hoid, pg_op, sinfo, all_shards, all_shards, false, swidth,
+    std::nullopt, std::nullopt, 0);
+  ASSERT_TRUE(rmw_op->plan.plans.back().to_read.has_value());
+  ASSERT_FALSE(rmw_op->plan.plans.back().to_read->empty());
+  rmw_pipeline.start_rmw(std::move(rmw_op));
+
+  ASSERT_FALSE(rmw_pipeline.extent_cache.idle());
+  ASSERT_EQ(read_pipeline.tid_to_read_map.size(), 2u);
+  ASSERT_EQ(read_pipeline.in_progress_client_reads.size(), 2u);
+
+  // 3) Run the exact interval-change sequence from ECBackend::on_actingset_changed():
+  //    ec_omap_journal.clear_all() -> rmw_pipeline.on_change() ->
+  //    read_pipeline.on_change() -> rmw_pipeline.on_change2().
+  //    on_change2() asserts objects.empty() && active_ios == 0 && idle().
+  ec_backend.ec_omap_journal.clear_all();
+  rmw_pipeline.on_change();
+  rmw_pipeline.pending_roll_forward.clear();
+  read_pipeline.on_change();
+  rmw_pipeline.on_change2();
+
+  EXPECT_FALSE(completed);
+  EXPECT_TRUE(destroyed);
+  EXPECT_TRUE(read_pipeline.tid_to_read_map.empty());
+  EXPECT_TRUE(read_pipeline.shard_to_read_map.empty());
+  EXPECT_TRUE(read_pipeline.in_progress_client_reads.empty());
+  EXPECT_TRUE(rmw_pipeline.extent_cache.idle());
+
+  // 4) Verify a new read in the next interval can be started cleanly.
+  bool completed2 = false;
+  bool destroyed2 = false;
+  read_pipeline.objects_read_and_reconstruct(
+    reads, false, swidth,
+    std::make_unique<TrackedReadCtx>(&completed2, &destroyed2));
+  EXPECT_EQ(read_pipeline.tid_to_read_map.size(), 1u);
+  EXPECT_EQ(read_pipeline.in_progress_client_reads.size(), 1u);
+  read_pipeline.on_change();
+  EXPECT_TRUE(destroyed2);
+}
+
+TEST(ECCommon, deferred_roll_forward_keeps_first_deadline_and_flushes_idle) {
+  const unsigned int k = 2;
+  const unsigned int m = 1;
+  const uint64_t swidth = EC_ALIGN_SIZE * k;
+
+  pg_pool_t pool;
+  pool.size = k + m;
+  ECUtil::stripe_info_t sinfo(k, m, swidth, &pool);
+
+  ECListenerStub listenerStub;
+  for (int i = 0; i < int(k + m); ++i) {
+    listenerStub.acting_recovery_backfill_shards.insert(pg_shard_t(i, shard_id_t(i)));
+    listenerStub.acting_recovery_backfill_shard_id_set.insert(shard_id_t(i));
+  }
+  listenerStub.whoami = pg_shard_t(0, shard_id_t(0));
+  listenerStub.is_primary = true;
+  listenerStub.should_send_op_result = true;
+
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+  TestDpp dpp;
+  FakeECBackendForRMW ec_backend(dpp);
+  ECExtentCache::LRU lru(0);
+  ECCommon::RMWPipeline pipeline(
+    g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend, lru);
+
+  int scheduled = 0;
+  int cancelled = 0;
+  bool armed = false;
+  pipeline.set_roll_forward_scheduler(
+    [&] { ++scheduled; armed = true; },
+    [&] { ++cancelled; armed = false; });
+
+  auto run_op = [&](uint64_t ver, uint64_t pg_committed) {
+    auto op = std::make_shared<ECShard0WriteTestOp>(pipeline);
+    op->hoid = hobject_t(sobject_t("obj", CEPH_NOSNAP));
+    op->version = eversion_t(1, ver);
+    op->pg_committed_to = pg_committed ? eversion_t(1, pg_committed) : eversion_t();
+    op->tid = listenerStub.get_tid();
+    op->track_roll_forward = true;
+    op->pipeline = &pipeline;
+    pipeline.start_rmw(op);
+    pipeline.cache_ready(*op);
+    op->pending_commits = 0;
+    pipeline.try_finish_rmw();
+  };
+
+  // Op 1 commits while cache goes idle: arms first deadline, no dummy op yet.
+  run_op(1, 0);
+  EXPECT_TRUE(armed);
+  EXPECT_EQ(scheduled, 1);
+  EXPECT_EQ(cancelled, 0);
+  EXPECT_EQ(ec_backend.sub_writes_seen, 1);
+  EXPECT_TRUE(pipeline.waiting_commit.empty());
+  EXPECT_FALSE(pipeline.pending_roll_forward.empty());
+
+  // Op 2 piggybacks pg_committed_to=1,1 WITHOUT cancelling/re-arming the first deadline.
+  run_op(2, 1);
+  EXPECT_TRUE(armed);
+  EXPECT_EQ(scheduled, 1);
+  EXPECT_EQ(cancelled, 0);
+  EXPECT_EQ(ec_backend.sub_writes_seen, 2);
+  EXPECT_EQ(pipeline.completed_to, eversion_t(1, 1));
+  EXPECT_EQ(pipeline.committed_to, eversion_t(1, 2));
+  EXPECT_TRUE(pipeline.waiting_commit.empty());
+
+  // Idle timer fires: emits one ECDummyOp to remaining pending_roll_forward shards.
+  armed = false;
+  pipeline.flush_deferred_roll_forward();
+  EXPECT_EQ(ec_backend.sub_writes_seen, 3);
+  EXPECT_EQ(pipeline.waiting_commit.size(), 1u);
+  EXPECT_EQ(pipeline.waiting_commit.front()->pg_committed_to, eversion_t(1, 2));
+  EXPECT_TRUE(pipeline.pending_roll_forward.empty());
+
+  // Finish the dummy op cleanly.
+  pipeline.waiting_commit.front()->pending_commits = 0;
+  pipeline.try_finish_rmw();
+  EXPECT_TRUE(pipeline.waiting_commit.empty());
+  EXPECT_EQ(pipeline.completed_to, eversion_t(1, 2));
+}
+
+TEST(ECCommon, deferred_roll_forward_bounded_across_inflight_writes_and_on_change) {
+  const unsigned int k = 2;
+  const unsigned int m = 1;
+  const uint64_t swidth = EC_ALIGN_SIZE * k;
+
+  pg_pool_t pool;
+  pool.size = k + m;
+  ECUtil::stripe_info_t sinfo(k, m, swidth, &pool);
+
+  ECListenerStub listenerStub;
+  for (int i = 0; i < int(k + m); ++i) {
+    listenerStub.acting_recovery_backfill_shards.insert(pg_shard_t(i, shard_id_t(i)));
+    listenerStub.acting_recovery_backfill_shard_id_set.insert(shard_id_t(i));
+  }
+  listenerStub.whoami = pg_shard_t(0, shard_id_t(0));
+  listenerStub.is_primary = true;
+  listenerStub.should_send_op_result = true;
+
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+  TestDpp dpp;
+  FakeECBackendForRMW ec_backend(dpp);
+  ECExtentCache::LRU lru(0);
+  ECCommon::RMWPipeline pipeline(
+    g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend, lru);
+
+  int scheduled = 0;
+  bool armed = false;
+  pipeline.set_roll_forward_scheduler(
+    [&] { ++scheduled; armed = true; },
+    [&] { armed = false; });
+
+  auto make_op = [&](uint64_t ver, uint64_t pg_committed) {
+    auto op = std::make_shared<ECShard0WriteTestOp>(pipeline);
+    op->hoid = hobject_t(sobject_t("obj", CEPH_NOSNAP));
+    op->version = eversion_t(1, ver);
+    op->pg_committed_to = pg_committed ? eversion_t(1, pg_committed) : eversion_t();
+    op->tid = listenerStub.get_tid();
+    op->track_roll_forward = true;
+    op->pipeline = &pipeline;
+    return op;
+  };
+
+  // 1) Op 1 arms the first deadline (with shard 1 left pending).
+  auto op1 = make_op(1, 0);
+  pipeline.start_rmw(op1);
+  pipeline.cache_ready(*op1);
+  pipeline.pending_roll_forward.insert(shard_id_t(1));
+  op1->pending_commits = 0;
+  pipeline.try_finish_rmw();
+  EXPECT_TRUE(armed);
+  EXPECT_EQ(scheduled, 1);
+
+  // 2) Start Op 2 and let the first deadline expire WHILE Op 2 is in flight.
+  auto op2 = make_op(2, 1);
+  pipeline.start_rmw(op2);
+  pipeline.cache_ready(*op2);
+  armed = false;
+  const int sub_writes_while_inflight = ec_backend.sub_writes_seen;
+  pipeline.flush_deferred_roll_forward();
+  // Must NOT emit dummy op while op2 is in flight.
+  EXPECT_EQ(ec_backend.sub_writes_seen, sub_writes_while_inflight);
+  EXPECT_EQ(pipeline.waiting_commit.size(), 1u);
+
+  // When Op 2 finishes and cache goes idle, expired deadline forces immediate
+  // dummy op to roll forward remaining skipped shards.
+  op2->pending_commits = 0;
+  pipeline.try_finish_rmw();
+  EXPECT_FALSE(armed);
+  ASSERT_EQ(pipeline.waiting_commit.size(), 1u);
+  EXPECT_EQ(pipeline.waiting_commit.front()->pg_committed_to, eversion_t(1, 2));
+  EXPECT_TRUE(pipeline.pending_roll_forward.empty());
+  pipeline.waiting_commit.front()->pending_commits = 0;
+  pipeline.try_finish_rmw();
+  EXPECT_TRUE(pipeline.waiting_commit.empty());
+
+  // 3) Backfill shards present -> immediate flush without waiting for timer.
+  listenerStub.backfill_shards.insert(pg_shard_t(5, shard_id_t(1)));
+  auto op3 = make_op(3, 2);
+  pipeline.start_rmw(op3);
+  pipeline.cache_ready(*op3);
+  op3->pending_commits = 0;
+  pipeline.try_finish_rmw();
+  EXPECT_FALSE(armed);
+  ASSERT_EQ(pipeline.waiting_commit.size(), 1u);
+  pipeline.waiting_commit.front()->pending_commits = 0;
+  pipeline.try_finish_rmw();
+  listenerStub.backfill_shards.clear();
+
+  // 4) on_change() cancels armed timer and clears expired state.
+  auto op4 = make_op(4, 3);
+  pipeline.start_rmw(op4);
+  pipeline.cache_ready(*op4);
+  op4->pending_commits = 0;
+  pipeline.try_finish_rmw();
+  EXPECT_TRUE(armed);
+  const int sub_writes_before_change = ec_backend.sub_writes_seen;
+  pipeline.on_change();
+  EXPECT_FALSE(armed);
+  pipeline.flush_deferred_roll_forward();
+  EXPECT_EQ(ec_backend.sub_writes_seen, sub_writes_before_change);
+}
+
+TEST(ECCommon, deferred_roll_forward_edge_cases) {
+  const unsigned int k = 2;
+  const unsigned int m = 1;
+  const uint64_t swidth = EC_ALIGN_SIZE * k;
+
+  pg_pool_t pool;
+  pool.size = k + m;
+  ECUtil::stripe_info_t sinfo(k, m, swidth, &pool);
+
+  ECListenerStub listenerStub;
+  for (int i = 0; i < int(k + m); ++i) {
+    listenerStub.acting_recovery_backfill_shards.insert(pg_shard_t(i, shard_id_t(i)));
+    listenerStub.acting_recovery_backfill_shard_id_set.insert(shard_id_t(i));
+  }
+  listenerStub.whoami = pg_shard_t(0, shard_id_t(0));
+  listenerStub.is_primary = true;
+  listenerStub.should_send_op_result = true;
+
+  ErasureCodeInterfaceRef ec_impl(new MockErasureCode(k, k + m));
+  TestDpp dpp;
+  FakeECBackendForRMW ec_backend(dpp);
+  ECExtentCache::LRU lru(0);
+
+  // 1) Classic default (no scheduler configured): finish_rmw() flushes immediately
+  //    when pending_roll_forward is non-empty, and skips dummy op when empty.
+  {
+    ECCommon::RMWPipeline classic_pipe(
+      g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend, lru);
+
+    auto op = std::make_shared<ECShard0WriteTestOp>(classic_pipe);
+    op->hoid = hobject_t(sobject_t("obj_classic", CEPH_NOSNAP));
+    op->version = eversion_t(1, 1);
+    op->tid = listenerStub.get_tid();
+    op->track_roll_forward = true;
+    op->pipeline = &classic_pipe;
+    classic_pipe.start_rmw(op);
+    classic_pipe.cache_ready(*op);
+    op->pending_commits = 0;
+    classic_pipe.try_finish_rmw();
+    ASSERT_EQ(classic_pipe.waiting_commit.size(), 1u);
+    EXPECT_EQ(classic_pipe.waiting_commit.front()->pg_committed_to, eversion_t(1, 1));
+    classic_pipe.waiting_commit.front()->pending_commits = 0;
+    classic_pipe.try_finish_rmw();
+    EXPECT_TRUE(classic_pipe.waiting_commit.empty());
+
+    // When no shards need roll-forward, no dummy op is submitted.
+    auto op_no_rf = std::make_shared<ECShard0WriteTestOp>(classic_pipe);
+    op_no_rf->hoid = hobject_t(sobject_t("obj_classic", CEPH_NOSNAP));
+    op_no_rf->version = eversion_t(1, 2);
+    op_no_rf->tid = listenerStub.get_tid();
+    op_no_rf->track_roll_forward = false;
+    op_no_rf->pipeline = &classic_pipe;
+    classic_pipe.start_rmw(op_no_rf);
+    classic_pipe.cache_ready(*op_no_rf);
+    ASSERT_TRUE(classic_pipe.pending_roll_forward.empty());
+    op_no_rf->pending_commits = 0;
+    classic_pipe.try_finish_rmw();
+    EXPECT_TRUE(classic_pipe.waiting_commit.empty());
+  }
+
+  // 2) Deferred mode edge cases: missing_loc_shards immediate flush,
+  //    non-primary guard on timer expiry, and empty pending_roll_forward cancel.
+  ECCommon::RMWPipeline pipeline(
+    g_ceph_context, ec_impl, sinfo, &listenerStub, ec_backend, lru);
+  bool armed = false;
+  pipeline.set_roll_forward_scheduler(
+    [&] { armed = true; },
+    [&] { armed = false; });
+
+  auto make_op = [&](uint64_t ver, bool track_rf) {
+    auto op = std::make_shared<ECShard0WriteTestOp>(pipeline);
+    op->hoid = hobject_t(sobject_t("obj_edge", CEPH_NOSNAP));
+    op->version = eversion_t(1, ver);
+    op->tid = listenerStub.get_tid();
+    op->track_roll_forward = track_rf;
+    op->pipeline = &pipeline;
+    return op;
+  };
+
+  // 2a) missing_loc_shards present -> immediate flush without deferring.
+  listenerStub.missing_loc_shards[hobject_t(sobject_t("m", CEPH_NOSNAP))].insert(
+    pg_shard_t(1, shard_id_t(1)));
+  {
+    auto op = make_op(1, true);
+    pipeline.start_rmw(op);
+    pipeline.cache_ready(*op);
+    op->pending_commits = 0;
+    pipeline.try_finish_rmw();
+    EXPECT_FALSE(armed);
+    ASSERT_EQ(pipeline.waiting_commit.size(), 1u);
+    pipeline.waiting_commit.front()->pending_commits = 0;
+    pipeline.try_finish_rmw();
+  }
+  listenerStub.missing_loc_shards.clear();
+
+  // 2b) Non-primary when timer fires -> drops deferred_roll_forward cleanly.
+  {
+    auto op = make_op(2, true);
+    pipeline.start_rmw(op);
+    pipeline.cache_ready(*op);
+    op->pending_commits = 0;
+    pipeline.try_finish_rmw();
+    ASSERT_TRUE(armed);
+
+    listenerStub.is_primary = false;
+    armed = false;
+    const int before = ec_backend.sub_writes_seen;
+    pipeline.flush_deferred_roll_forward();
+    EXPECT_EQ(ec_backend.sub_writes_seen, before);
+    EXPECT_TRUE(pipeline.waiting_commit.empty());
+    // Becoming primary again and firing again must not emit stale deferred op.
+    listenerStub.is_primary = true;
+    pipeline.flush_deferred_roll_forward();
+    EXPECT_EQ(ec_backend.sub_writes_seen, before);
+    pipeline.pending_roll_forward.clear();
+  }
+
+  // 2c) If pending_roll_forward is cleared before next finish_rmw(), timer is
+  //     cancelled and no dummy op is emitted.
+  {
+    auto op = make_op(3, true);
+    pipeline.start_rmw(op);
+    pipeline.cache_ready(*op);
+    op->pending_commits = 0;
+    pipeline.try_finish_rmw();
+    ASSERT_TRUE(armed);
+
+    pipeline.pending_roll_forward.clear();
+    auto op2 = make_op(4, false);
+    pipeline.start_rmw(op2);
+    pipeline.cache_ready(*op2);
+    op2->pending_commits = 0;
+    pipeline.try_finish_rmw();
+    EXPECT_FALSE(armed);
+    EXPECT_TRUE(pipeline.waiting_commit.empty());
+  }
 }

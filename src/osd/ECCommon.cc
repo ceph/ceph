@@ -1271,6 +1271,72 @@ void ECCommon::RMWPipeline::try_finish_rmw() {
   }
 }
 
+void ECCommon::RMWPipeline::submit_dummy_roll_forward(
+  const PendingRollForward &pending)
+{
+  if (!next_write_all_shards &&
+      pending_roll_forward.empty() &&
+      get_parent()->get_backfill_shards().empty() &&
+      get_parent()->get_missing_loc_shards().empty()) {
+    return;
+  }
+  dout(20) << __func__ << " kicking rollforward to " << pending.version << dendl;
+  // submit a dummy, transaction-empty op to kick the rollforward
+  const auto tid = get_parent()->get_tid();
+  const auto nop = std::make_shared<ECDummyOp>(*this);
+  nop->hoid = pending.hoid;
+  nop->trim_to = pending.trim_to;
+  nop->pg_committed_to = pending.version;
+  nop->tid = tid;
+  nop->reqid = pending.reqid;
+  nop->pending_cache_ops = 1;
+  nop->pipeline = this;
+
+  tid_to_op_map[tid] = nop;
+  waiting_commit.push_back(nop);
+
+  /* The cache is idle (we checked above) and this IO never blocks for reads
+   * so we can skip the extent cache and immediately call the completion.
+   */
+  nop->cache_ready(nop->hoid, ECUtil::shard_extent_map_t(&sinfo));
+}
+
+void ECCommon::RMWPipeline::flush_deferred_roll_forward()
+{
+  roll_forward_timer_armed = false;
+  if (!get_parent()->pgb_is_primary()) {
+    deferred_roll_forward.reset();
+    roll_forward_deadline_expired = false;
+    return;
+  }
+  if (!extent_cache.idle() || !waiting_commit.empty()) {
+    // A write is in flight when the deadline expired; force a flush the next
+    // time finish_rmw() finds the cache idle so skipped shards stay bounded.
+    roll_forward_deadline_expired = true;
+    return;
+  }
+  roll_forward_deadline_expired = false;
+  if (!deferred_roll_forward) {
+    return;
+  }
+  const PendingRollForward pending = *deferred_roll_forward;
+  deferred_roll_forward.reset();
+  if (pending.version <= get_parent()->get_log().get_can_rollback_to()) {
+    return;
+  }
+  submit_dummy_roll_forward(pending);
+}
+
+void ECCommon::RMWPipeline::cancel_deferred_roll_forward()
+{
+  if (roll_forward_timer_armed && cancel_roll_forward_cb) {
+    cancel_roll_forward_cb();
+  }
+  roll_forward_timer_armed = false;
+  roll_forward_deadline_expired = false;
+  deferred_roll_forward.reset();
+}
+
 void ECCommon::RMWPipeline::finish_rmw(OpRef const &op) {
   dout(20) << __func__ << " op=" << *op << dendl;
 
@@ -1281,34 +1347,44 @@ void ECCommon::RMWPipeline::finish_rmw(OpRef const &op) {
     op->trace.event("ec write all committed");
   }
 
-  if (op->pg_committed_to > completed_to)
+  if (op->pg_committed_to > completed_to) {
     completed_to = op->pg_committed_to;
-  if (op->version > committed_to)
+  }
+  if (op->version > committed_to) {
     committed_to = op->version;
+  }
 
   op->cache_ops.clear();
 
   if (extent_cache.idle()) {
-    if (op->version > get_parent()->get_log().get_can_rollback_to()) {
+    const eversion_t can_rollback_to =
+      get_parent()->get_log().get_can_rollback_to();
+    const bool has_pending_shards =
+      next_write_all_shards ||
+      !pending_roll_forward.empty() ||
+      !get_parent()->get_backfill_shards().empty() ||
+      !get_parent()->get_missing_loc_shards().empty();
+    if (op->version > can_rollback_to && has_pending_shards) {
       dout(20) << __func__ << " cache idle " << op->version << dendl;
-      // submit a dummy, transaction-empty op to kick the rollforward
-      const auto tid = get_parent()->get_tid();
-      const auto nop = std::make_shared<ECDummyOp>(*this);
-      nop->hoid = op->hoid;
-      nop->trim_to = op->trim_to;
-      nop->pg_committed_to = op->version;
-      nop->tid = tid;
-      nop->reqid = op->reqid;
-      nop->pending_cache_ops = 1;
-      nop->pipeline = this;
-
-      tid_to_op_map[tid] = nop;
-      waiting_commit.push_back(nop);
-
-      /* The cache is idle (we checked above) and this IO never blocks for reads
-       * so we can skip the extent cache and immediately call the completion.
-       */
-      nop->cache_ready(nop->hoid, ECUtil::shard_extent_map_t(&sinfo));
+      const PendingRollForward pending{
+        op->hoid, op->trim_to, op->version, op->reqid};
+      const bool must_flush_now =
+        !schedule_roll_forward_cb ||
+        roll_forward_deadline_expired ||
+        !get_parent()->get_backfill_shards().empty() ||
+        !get_parent()->get_missing_loc_shards().empty();
+      if (must_flush_now) {
+        cancel_deferred_roll_forward();
+        submit_dummy_roll_forward(pending);
+      } else {
+        deferred_roll_forward = pending;
+        if (!roll_forward_timer_armed) {
+          roll_forward_timer_armed = true;
+          schedule_roll_forward_cb();
+        }
+      }
+    } else if (!has_pending_shards || op->version == eversion_t()) {
+      cancel_deferred_roll_forward();
     }
   }
 
@@ -1318,6 +1394,7 @@ void ECCommon::RMWPipeline::finish_rmw(OpRef const &op) {
 void ECCommon::RMWPipeline::on_change() {
   dout(10) << __func__ << dendl;
 
+  cancel_deferred_roll_forward();
   completed_to = eversion_t();
   committed_to = eversion_t();
   extent_cache.on_change();
