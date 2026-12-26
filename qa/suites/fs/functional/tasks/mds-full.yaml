@@ -17,7 +17,7 @@ overrides:
     conf:
       mon:
         mon osd nearfull ratio: 0.6
-        mon osd backfillfull ratio: 0.6
+        mon osd backfillfull_ratio: 0.6
         mon osd full ratio: 0.7
       osd:
         osd mon report interval: 5
