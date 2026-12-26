@@ -2173,8 +2173,10 @@ void Server::journal_and_reply(const MDRequestRef& mdr, CInode *in, CDentry *dn,
     // The MDSs that auth pinned an object for us keep it pinned until we
     // commit.  The requests and freezes that wait for those auth pins on
     // other MDSs cannot nudge our log: flush it rather than leave them
-    // waiting for the next tick.
-    if (mdr->is_any_remote_auth_pin())
+    // waiting for the next tick.  A freeze, e.g. of a subtree being
+    // exported, also waits for the auth pins of the request until it is
+    // journaled.
+    if (mdr->is_any_remote_auth_pin() || mdr->has_freezing_auth_pin())
       mdlog->flush();
   } else {
     mdlog->flush();

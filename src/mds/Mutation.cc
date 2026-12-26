@@ -187,6 +187,16 @@ bool MutationImpl::is_auth_pinned(MDSCacheObject *object) const
   return stat_p->auth_pinned || stat_p->remote_auth_pinned != MDS_RANK_NONE;
 }
 
+// Does a local auth pin of ours hold back a freeze?
+bool MutationImpl::has_freezing_auth_pin() const
+{
+  for (const auto& [obj, stat] : object_states) {
+    if (stat.auth_pinned && obj->is_freezing())
+      return true;
+  }
+  return false;
+}
+
 void MutationImpl::auth_pin(MDSCacheObject *object)
 {
   auto &stat = object_states[object];
