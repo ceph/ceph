@@ -1252,6 +1252,17 @@ eagain_ifuture<Ref<tree_cursor_t>>
 InternalNode::lookup_smallest(context_t c)
 {
   impl->validate_non_empty();
+  // A level-tail node may have no keyed slots and still own the tail child.
+  // get_slot(begin()) asserts on that shape, and list/get_next enters the
+  // node through lookup_smallest().
+  if (unlikely(impl->is_keys_empty())) {
+    assert(impl->is_level_tail());
+    const laddr_packed_t* p_child_addr = impl->get_tail_value();
+    return get_or_track_child(c, search_position_t::end(), p_child_addr->value
+    ).si_then([c](auto child) {
+      return child->lookup_smallest(c);
+    });
+  }
   auto position = search_position_t::begin();
   const laddr_packed_t* p_child_addr;
   impl->get_slot(position, nullptr, &p_child_addr);
@@ -1312,8 +1323,16 @@ eagain_ifuture<> InternalNode::do_get_tree_stats(
   return seastar::do_with(
     search_position_t(), (const laddr_packed_t*)(nullptr),
     [this, this_ref, c, &stats](auto& pos, auto& p_child_addr) {
-      pos = search_position_t::begin();
-      impl->get_slot(pos, nullptr, &p_child_addr);
+      if (unlikely(impl->is_keys_empty())) {
+        // Same keyless level-tail shape as lookup_smallest(): the only child
+        // is the tail, and get_slot(begin()) would assert.
+        assert(impl->is_level_tail());
+        pos = search_position_t::end();
+        p_child_addr = impl->get_tail_value();
+      } else {
+        pos = search_position_t::begin();
+        impl->get_slot(pos, nullptr, &p_child_addr);
+      }
       return trans_intr::repeat(
         [this, this_ref, c, &stats, &pos, &p_child_addr]()
         -> eagain_ifuture<seastar::stop_iteration> {
@@ -1431,6 +1450,154 @@ eagain_ifuture<> InternalNode::test_clone_root(
       }
     );
   });
+}
+
+eagain_ifuture<ghobject_t> InternalNode::test_largest_ghobj(
+    context_t c, Ref<Node> node)
+{
+  if (node->level() == 0) {
+    return node->lookup_largest(c
+    ).si_then([c](auto cursor) {
+      return cursor->get_key_view(c.vb.get_header_magic()).to_ghobj();
+    });
+  }
+  auto* internal = static_cast<InternalNode*>(node.get());
+  return internal->test_rightmost_child(c
+  ).si_then([c](auto child) {
+    return test_largest_ghobj(c, std::move(child));
+  });
+}
+
+eagain_ifuture<> InternalNode::test_scan_keyless_walk(
+    context_t c, Ref<Node> node, test_keyless_scan_t& info)
+{
+  if (node->level() == 0) {
+    return eagain_iertr::now();
+  }
+  auto* internal = static_cast<InternalNode*>(node.get());
+  if (internal->impl->is_keys_empty() && internal->impl->is_level_tail()) {
+    info.found = true;
+  }
+  return internal->test_for_each_child(c, [&info, c](Ref<Node> child) {
+    return test_scan_keyless_walk(c, std::move(child), info);
+  });
+}
+
+eagain_ifuture<Ref<Node>> InternalNode::test_rightmost_child(context_t c)
+{
+  if (impl->is_level_tail()) {
+    auto* p_child_addr = impl->get_tail_value();
+    return get_or_track_child(c, search_position_t::end(), p_child_addr->value);
+  }
+  search_position_t pos;
+  const laddr_packed_t* p_child_addr = nullptr;
+  impl->get_largest_slot(&pos, nullptr, &p_child_addr);
+  return get_or_track_child(c, pos, p_child_addr->value);
+}
+
+eagain_ifuture<> InternalNode::test_for_each_child(
+    context_t c, std::function<eagain_ifuture<>(Ref<Node>)> fn)
+{
+  Ref<InternalNode> this_ref = this;
+  if (impl->is_keys_empty()) {
+    assert(impl->is_level_tail());
+    auto* p_child_addr = impl->get_tail_value();
+    return get_or_track_child(c, search_position_t::end(), p_child_addr->value
+    ).si_then([fn = std::move(fn)](auto child) mutable {
+      return fn(std::move(child));
+    });
+  }
+  return seastar::do_with(
+    search_position_t::begin(), (const laddr_packed_t*)nullptr,
+    [this, this_ref, c, fn = std::move(fn)](auto& pos, auto& p_child_addr) mutable {
+      impl->get_slot(pos, nullptr, &p_child_addr);
+      return trans_intr::repeat(
+        [this, this_ref, c, &pos, &p_child_addr, fn]()
+        -> eagain_ifuture<seastar::stop_iteration> {
+        return get_or_track_child(c, pos, p_child_addr->value
+        ).si_then([fn](auto child) {
+          return fn(std::move(child));
+        }).si_then([this, &pos, &p_child_addr] {
+          if (pos.is_end()) {
+            return seastar::stop_iteration::yes;
+          }
+          impl->get_next_slot(pos, nullptr, &p_child_addr);
+          if (pos.is_end()) {
+            if (impl->is_level_tail()) {
+              p_child_addr = impl->get_tail_value();
+              return seastar::stop_iteration::no;
+            }
+            return seastar::stop_iteration::yes;
+          }
+          return seastar::stop_iteration::no;
+        });
+      });
+    });
+}
+
+eagain_ifuture<test_keyless_scan_t> Node::test_scan_keyless(context_t c)
+{
+  if (level() == 0) {
+    return eagain_iertr::make_ready_future<test_keyless_scan_t>();
+  }
+  return static_cast<InternalNode*>(this)->test_scan_keyless_impl(c);
+}
+
+eagain_ifuture<test_keyless_scan_t> InternalNode::test_scan_keyless_impl(context_t c)
+{
+  Ref<InternalNode> this_ref = this;
+  return seastar::do_with(
+    test_keyless_scan_t{},
+    [this, this_ref, c](auto& info) {
+      Ref<Node> root = this;
+      return InternalNode::test_scan_keyless_walk(c, std::move(root), info
+      ).si_then([this, this_ref, c, &info] {
+        // Record the left sibling of the rightmost level-1 node. The tree
+        // test fills that sibling until a keyless tail node cannot merge.
+        Ref<Node> node = this_ref;
+        return seastar::do_with(std::move(node), [c, &info](auto& node) {
+          return trans_intr::repeat([c, &node]()
+            -> eagain_ifuture<seastar::stop_iteration> {
+            if (node->level() <= 1) {
+              return eagain_iertr::make_ready_future<seastar::stop_iteration>(
+                  seastar::stop_iteration::yes);
+            }
+            auto* internal = static_cast<InternalNode*>(node.get());
+            return internal->test_rightmost_child(c
+            ).si_then([&node](auto child) {
+              node = std::move(child);
+              return seastar::stop_iteration::no;
+            });
+          }).si_then([c, &node, &info] {
+            if (node->level() != 1 || node->is_root()) {
+              return eagain_iertr::now();
+            }
+            auto* internal = static_cast<InternalNode*>(node.get());
+            return internal->lookup_smallest(c
+            ).si_then([c, internal, &info](auto cursor) {
+              info.right_tail_smallest =
+                  cursor->get_key_view(c.vb.get_header_magic()).to_ghobj();
+              return internal->parent_info().ptr->get_child_peers(
+                  c, internal->parent_info().position);
+            }).si_then([c, &info](auto peers) {
+              auto& [left, right] = peers;
+              if (!left) {
+                return eagain_iertr::now();
+              }
+              info.left_sibling_present = true;
+              auto* left_internal = static_cast<InternalNode*>(left.get());
+              info.left_sibling_free = left_internal->impl->free_size();
+              return InternalNode::test_largest_ghobj(c, std::move(left)
+              ).si_then([&info](auto key) {
+                info.left_sibling_largest = std::move(key);
+              });
+            });
+          });
+        }).si_then([&info] {
+          return info;
+        });
+      });
+    });
 }
 
 eagain_ifuture<> InternalNode::try_downgrade_root(

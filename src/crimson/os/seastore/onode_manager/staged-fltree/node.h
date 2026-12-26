@@ -4,6 +4,7 @@
 #pragma once
 
 #include <compare>
+#include <functional>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -270,6 +271,16 @@ class tree_cursor_t final
   friend class Node; // get_position(), get_leaf_node()
 };
 
+// Test-only snapshot of a keyless level-tail internal node and the left
+// sibling that merge would try to absorb it into.
+struct test_keyless_scan_t {
+  bool found = false;
+  bool left_sibling_present = false;
+  node_offset_t left_sibling_free = 0;
+  ghobject_t left_sibling_largest;
+  ghobject_t right_tail_smallest;
+};
+
 /**
  * Node
  *
@@ -401,6 +412,7 @@ class Node
   // Only for unit test purposes.
   void test_make_destructable(context_t, NodeExtentMutable&, Super::URef&&);
   virtual eagain_ifuture<> test_clone_root(context_t, RootNodeTracker&) const = 0;
+  eagain_ifuture<test_keyless_scan_t> test_scan_keyless(context_t);
 
  protected:
   virtual eagain_ifuture<> test_clone_non_root(context_t, Ref<InternalNode>) const {
@@ -508,6 +520,7 @@ class InternalNode final : public Node {
   InternalNode& operator=(InternalNode&&) = delete;
 
   eagain_ifuture<Ref<tree_cursor_t>> get_next_cursor(context_t, const search_position_t&);
+  eagain_ifuture<test_keyless_scan_t> test_scan_keyless_impl(context_t);
 
   eagain_ifuture<> apply_child_split(context_t, Ref<Node>&& left, Ref<Node>&& right, bool);
 
@@ -588,6 +601,13 @@ class InternalNode final : public Node {
   eagain_ifuture<> test_clone_root(context_t, RootNodeTracker&) const override;
 
  private:
+  eagain_ifuture<Ref<Node>> test_rightmost_child(context_t);
+  eagain_ifuture<> test_for_each_child(
+      context_t, std::function<eagain_ifuture<>(Ref<Node>)>);
+  static eagain_ifuture<ghobject_t> test_largest_ghobj(context_t, Ref<Node>);
+  static eagain_ifuture<> test_scan_keyless_walk(
+      context_t, Ref<Node>, test_keyless_scan_t&);
+
   eagain_ifuture<> try_downgrade_root(context_t, Ref<Node>&&);
 
   eagain_ifuture<Ref<InternalNode>> insert_or_split(

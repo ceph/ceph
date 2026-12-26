@@ -344,6 +344,12 @@ class Btree {
     return root_tracker->is_clean();
   }
 
+  eagain_ifuture<test_keyless_scan_t> test_scan_keyless(Transaction& t) {
+    return get_root(t).si_then([this, &t](auto root) {
+      return root->test_scan_keyless(get_context(t));
+    });
+  }
+
   eagain_ifuture<> test_clone_from(
       Transaction& t, Transaction& t_from, Btree& from) {
     // Note: assume the tree to clone is tracked correctly in memory.
