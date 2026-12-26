@@ -327,7 +327,9 @@ private:
     }
     bool wait_for_sync();
 
-    int remote_mkdir(const std::string &epath, const struct ceph_statx &stx);
+    // *created tells if this call made the directory, it is empty then
+    int remote_mkdir(const std::string &epath, const struct ceph_statx &stx,
+                     bool *created = nullptr);
   protected:
     PeerReplayer& m_peer_replayer;
     // It's not used in RemoteSync but required to be accessed in datasync threads

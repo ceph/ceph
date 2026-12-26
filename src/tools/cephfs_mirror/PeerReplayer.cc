@@ -1708,7 +1708,8 @@ int PeerReplayer::propagate_snap_renames(
   return 0;
 }
 
-int PeerReplayer::SyncMechanism::remote_mkdir(const std::string &epath, const struct ceph_statx &stx) {
+int PeerReplayer::SyncMechanism::remote_mkdir(const std::string &epath, const struct ceph_statx &stx,
+                                              bool *created) {
   dout(10) << ": remote epath=" << epath << dendl;
 
   int r = ceph_mkdirat(m_remote, m_fh->r_fd_dir_root, epath.c_str(), stx.stx_mode & ~S_IFDIR);
@@ -1716,6 +1717,9 @@ int PeerReplayer::SyncMechanism::remote_mkdir(const std::string &epath, const st
     derr << ": failed to create remote directory=" << epath << ": " << cpp_strerror(r)
          << dendl;
     return r;
+  }
+  if (created) {
+    *created = (r == 0);
   }
 
   r = ceph_chownat(m_remote, m_fh->r_fd_dir_root, epath.c_str(), stx.stx_uid, stx.stx_gid,
@@ -3074,11 +3078,18 @@ int PeerReplayer::RemoteSync::get_entry(std::string *epath, struct ceph_statx *s
 
           m_sync_stack.emplace(SyncEntry(_epath, dirp, cstx));
           dout(20) << ": Added directory to stack =" << _epath << dendl;
-          r = remote_mkdir(_epath, cstx);
+          bool created = false;
+          r = remote_mkdir(_epath, cstx, &created);
           if (r < 0) {
             derr << ": mkdir failed on remote. epath=" << _epath << ": " << cpp_strerror(r)
                << dendl;
             return r;
+          }
+          if (created) {
+            // Nothing can be missing from a directory that was just made.
+            // Do not list it on the remote to find out, that is a few more
+            // requests to the remote MDS for every directory.
+            m_sync_stack.top().set_remote_synced();
           }
           //Fill epath to avoid caller treat this as failure and breaking the loop early.
           *epath = _epath;
