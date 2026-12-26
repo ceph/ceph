@@ -576,12 +576,13 @@ def ceph_crash(ctx, config):
 @contextlib.contextmanager
 def pull_image(ctx, config):
     cluster_name = config['cluster']
-    log.info(f'Pulling image {ctx.ceph[cluster_name].image} on all hosts...')
+    image = ctx.ceph[cluster_name].image
+    log.info(f'Pulling image {image} on all hosts...')
     cmd = [
         'sudo',
         ctx.cephadm,
         '--image',
-        ctx.ceph[cluster_name].image,
+        image,
         'pull',
     ]
     if config.get('registry-login'):
@@ -595,7 +596,21 @@ def pull_image(ctx, config):
             '--registry-password', registry['password'],
         ]
         cmd = login_cmd + [run.Raw('&&')] + cmd
-    run.wait(ctx.cluster.run(args=cmd, wait=False))
+    # shaman reports a build complete minutes before its container image
+    # reaches the registry, and the registry can drop a connection
+    try:
+        with contextutil.safe_while(sleep=30, timeout=600,
+                                    action=f'pull {image}') as proceed:
+            while proceed():
+                try:
+                    run.wait(ctx.cluster.run(args=cmd, wait=False))
+                    break
+                except CommandFailedError:
+                    log.info(f'Pulling {image} failed, retrying')
+    except MaxWhileTries:
+        raise RuntimeError(
+            f'container image {image} could not be pulled on every host '
+            'in 10 minutes')
 
     try:
         yield
