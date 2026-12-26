@@ -1003,8 +1003,11 @@ class TestMirroring(CephFSTestCase):
         self.assertIsNone(cp, f'checkpoint {snap_name} should not be listed')
 
     def start_mirror_daemon(self):
+        # not in the mount point: the daemon outlives the test, and as its
+        # working directory the mount would be busy when it is unmounted
         self.mount_a.run_shell_payload(
-            'nohup cephfs-mirror --id mirror </dev/null >/dev/null 2>&1 &')
+            'nohup cephfs-mirror --id mirror </dev/null >/dev/null 2>&1 &',
+            cwd='/')
 
         @retry_assert(timeout=60, interval=2)
         def wait_ready():
