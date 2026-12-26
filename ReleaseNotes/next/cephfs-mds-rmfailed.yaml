@@ -1,0 +1,19 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          Monitors no longer crash when shrinking an MDS cluster after
+          `ceph mds rmfailed` leaves a rank unassigned. `ceph health detail`
+          lists the unassigned ranks under `FS_DEGRADED`.
+    upgrade:
+      notes:
+        - |
+          Before upgrading the monitors, run `ceph fs dump` and check each
+          file system for ranks listed in `in` but absent from `up`, `failed`,
+          and `damaged`. An earlier `ceph mds rmfailed` can leave ranks in
+          this state. After the upgrade, the monitors report `FS_DEGRADED`
+          for affected file systems. While any file system is degraded,
+          `ceph mds ok-to-stop` returns `EBUSY` for every MDS in the cluster,
+          which can stall cephadm upgrades of MDS daemons serving
+          other file systems.

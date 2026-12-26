@@ -519,8 +519,7 @@ public:
   bool is_followable(mds_rank_t r) const;
   bool is_laggy_gid(mds_gid_t gid) const;
 
-  // degraded = some recovery in process.  fixes active membership and
-  // recovery_set.
+  // A missing, damaged or recovering rank prevents resizing the MDS cluster.
   bool is_degraded() const;
   bool is_any_failed() const {
     return !failed.empty();
@@ -618,11 +617,13 @@ protected:
   /*
    * in: the set of logical mds #'s that define the cluster.  this is the set
    *     of mds's the metadata may be distributed over.
-   * up: map from logical mds #'s to the addrs filling those roles.
+   * up: map from ranks to the global IDs of their assigned daemons.
    * failed: subset of @in that are failed.
+   * damaged: subset of @in marked damaged and awaiting repair.
    * stopped: set of nodes that have been initialized, but are not active.
    *
-   *    @up + @failed = @in.  @in * @stopped = {}.
+   * Normally, @up + @failed + @damaged = @in.  @in * @stopped = {}.
+   * After mds rmfailed, a rank can remain in @in alone.
    */
 
   mds_rank_t max_mds = 1; /* The maximum number of active MDSes. Also, the maximum rank. */
