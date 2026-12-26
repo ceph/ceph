@@ -468,9 +468,7 @@ bool OpTracker::with_slow_ops_in_flight(utime_t* oldest_secs,
       // enough samples of slow ops
       return true;
     }
-    auto time_to_complain = (op.get_initiated() +
-			     complaint_time * op.warn_interval_multiplier);
-    if (time_to_complain >= now) {
+    if (!op.slow_warn_due(now, complaint_time)) {
       // complain later if the op is still in flight
       return true;
     }
@@ -508,7 +506,7 @@ bool OpTracker::check_ops_in_flight(std::string* summary,
        << op.state_string();
     warnings.push_back(ss.str());
     // only those that have been shown will backoff
-    op.warn_interval_multiplier *= 2;
+    op.slow_warn_backoff();
   };
   int slow = 0;
   if (with_slow_ops_in_flight(&oldest_secs, &slow, &warned, warn_on_slow_op) &&

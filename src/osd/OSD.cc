@@ -8229,8 +8229,12 @@ vector<DaemonHealthMetric> OSD::get_health_metrics()
     utime_t oldest_secs;
     const utime_t now = ceph_clock_now();
     auto too_old = now;
-    too_old -= cct->_conf.get_val<double>("osd_op_complaint_time");
+    const double complaint_time =
+      cct->_conf.get_val<double>("osd_op_complaint_time");
+    too_old -= complaint_time;
     int slow = 0;
+    // per-op cluster log lines sent in this report, when not aggregated
+    int warned = 0;
     TrackedOpRef oldest_op;
     OSDMapRef osdmap = get_osdmap();
     // map of slow op counts by slow op event type for an aggregated logging to
@@ -8260,8 +8264,13 @@ vector<DaemonHealthMetric> OSD::get_health_metrics()
               slow_op_pools[poolid]++;
             }
           }
-        } else {
+        } else if (warned < cct->_conf->osd_op_log_threshold &&
+                   op.slow_warn_due(now, complaint_time)) {
+          // at most osd_op_log_threshold lines a report, and each op's line
+          // backs off, as the MDS does
           clog->warn() << ss.str();
+          op.slow_warn_backoff();
+          warned++;
         }
 	slow++;
 	if (!oldest_op || op.get_initiated() < oldest_op->get_initiated()) {
