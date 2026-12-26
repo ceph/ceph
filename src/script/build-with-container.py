@@ -53,6 +53,12 @@ Example 4:
   Then build ceph deb packages.
 
 Example 5:
+  build-with-container.py -d centos9 --no-container -e rpm
+
+  For a CI system that already runs the job inside the build image: run the
+  same steps directly in the current environment, without podman or docker.
+
+Example 6:
   $EDITOR ./my-cool-script.sh && chmod +x ./my-cool-script.sh
   build-with-container.py -d centos9 -b build.hacks -e build -e custom -- /ceph/my-cool-script.sh
 
@@ -299,9 +305,56 @@ def _run(cmd, *args, **kwargs):
     return subprocess.run(cmd, *args, **kwargs)
 
 
+def _ccache_dir(ctx):
+    return str(ctx.cli.ccache_dir).format(
+        homedir=ctx.cli.homedir or "",
+        build_dir=ctx.cli.build_dir or "",
+        distro=ctx.cli.distro or "",
+    )
+
+
+def _host_env(ctx):
+    """Return the variables a container would get from --env-file and -e,
+    for running a step without a container.
+    """
+    env = {}
+    for line in ctx._env_file() or []:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        # a bare name means "pass it through", which a child process of
+        # this script gets anyway
+        if sep:
+            env[key] = value
+    env["HOMEDIR"] = ctx.cli.homedir
+    if ctx.cli.build_dir:
+        env["BUILD_DIR"] = ctx.cli.build_dir
+    if ctx.cli.ccache_dir:
+        env["CCACHE_DIR"] = _ccache_dir(ctx)
+        env["CCACHE_BASEDIR"] = ctx.cli.homedir
+    if ctx.npm_cache_dir:
+        env["NPM_CACHEDIR"] = str(ctx.npm_cache_dir)
+    return env
+
+
+def _host_cmd(ctx, args, *, workdir=None):
+    """Return a command that runs a build step in the current environment.
+    Used with --no-container, when this script already runs inside the
+    build image.
+    """
+    os.environ.update(_host_env(ctx))
+    cmd = list(args)
+    if workdir:
+        cmd = ["sh", "-c", 'cd "$0" && exec "$@"', str(workdir)] + cmd
+    return cmd
+
+
 def _container_cmd(
     ctx, args, *, workdir=None, interactive=False, extra_args=None
 ):
+    if ctx.cli.no_container:
+        return _host_cmd(ctx, args, workdir=workdir)
     rm_container = not ctx.cli.keep_container
     cmd = [
         ctx.container_engine,
@@ -334,12 +387,7 @@ def _container_cmd(
     if ctx.cli.build_dir:
         cmd.append(f"-eBUILD_DIR={ctx.cli.build_dir}")
     if ctx.cli.ccache_dir:
-        ccdir = str(ctx.cli.ccache_dir).format(
-            homedir=ctx.cli.homedir or "",
-            build_dir=ctx.cli.build_dir or "",
-            distro=ctx.cli.distro or "",
-        )
-        cmd.append(f"-eCCACHE_DIR={ccdir}")
+        cmd.append(f"-eCCACHE_DIR={_ccache_dir(ctx)}")
         cmd.append(f"-eCCACHE_BASEDIR={ctx.cli.homedir}")
     token_handling = ctx.github_token_handling()
     if token_handling is not GitHubTokenHandling.DISABLED:
@@ -867,6 +915,9 @@ def npm_cache_dir(ctx):
 @Builder.set(Steps.BUILD_CONTAINER)
 def build_container(ctx):
     """Generate a build environment container image."""
+    if ctx.cli.no_container:
+        log.info("--no-container: not building a container image")
+        return
     ctx.build.wants(Steps.DNF_CACHE, ctx)
     cmd = [
         ctx.container_engine,
@@ -940,6 +991,9 @@ def _check_cached_image(ctx):
 @Builder.set(Steps.CONTAINER)
 def get_container(ctx):
     """Build or fetch a container image that we will build in."""
+    if ctx.cli.no_container:
+        log.info("--no-container: using the current environment")
+        return
     pull_cmd = [
         ctx.container_engine,
         "pull",
@@ -1430,6 +1484,16 @@ def parse_cli(build_step_names):
         help="Select container engine to use (eg. podman, docker)",
     )
     g_container.add_argument(
+        "--no-container",
+        action="store_true",
+        help=(
+            "Run the build steps directly in the current environment"
+            " instead of starting a container. For CI systems that already"
+            " run the job inside the build image. The current directory is"
+            " used as the homedir."
+        ),
+    )
+    g_container.add_argument(
         "--extra",
         "-x",
         action="append",
@@ -1567,6 +1631,12 @@ def main():
     _setup_logging(cli)
 
     os.chdir(cli.cwd or _src_root())
+    if cli.no_container:
+        if cli.overlay_dir:
+            log.error("--overlay-dir can not be used with --no-container")
+            sys.exit(2)
+        # nothing is mounted: the source tree is where we are
+        cli.homedir = str(pathlib.Path(".").absolute())
     ctx = Context(cli)
     ctx.build = builder
     try:

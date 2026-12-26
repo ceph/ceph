@@ -1,0 +1,166 @@
+# Builds the Ceph container image for one commit from the RPMs the
+# ceph-build pipeline published for it.
+#
+#   clone-repository   checkout
+#   wait-packages      wait for that commit's signed packages and repository
+#   container          the Ceph image from container/Containerfile
+#   scan-container     known flaws in that image
+#
+# Start it together with the ceph-build run of the same commit and distro.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ceph-container
+  labels:
+    # Policies can allow or refuse a build by this name.
+    build.appstudio.redhat.com/pipeline: ceph-container
+    pipelines.appstudio.openshift.io/type: build
+spec:
+  params:
+    - name: git-url
+      type: string
+      description: Ceph git repository to build.
+    - name: revision
+      type: string
+      description: Commit to build.
+    - name: branch
+      type: string
+      description: Base branch of that commit, for example main or tentacle.
+      default: main
+    - name: ociStorage
+      type: string
+      description: >-
+        registry/repository:tag, the same value the ceph-build run of this
+        commit and distro got. The packages are read from <tag>.packages and
+        the image is pushed to <tag>.container.
+    - name: repo-file-url
+      type: string
+      description: URL of the .repo file ceph-build's upload Task published.
+    - name: packages-public-key
+      type: string
+      description: >-
+        cosign key the packages must be signed with, for example
+        k8s://openshift-pipelines/public-key. Empty accepts any signature.
+      default: ""
+    - name: wait-minutes
+      type: string
+      description: How long to wait for the packages.
+      default: "720"
+    - name: base-image
+      type: string
+      description: FROM_IMAGE for container/Containerfile.
+    - name: build-args
+      type: array
+      description: Extra build arguments for container/Containerfile.
+      default: []
+    - name: tasks-url
+      type: string
+      description: Repository to read this pipeline's own tasks from.
+      default: https://github.com/ceph/ceph.git
+    - name: tasks-revision
+      type: string
+      description: Revision to read this pipeline's own tasks from.
+      default: main
+  results:
+    - name: IMAGE_URL
+      value: $(tasks.container.results.IMAGE_URL)
+    - name: IMAGE_DIGEST
+      value: $(tasks.container.results.IMAGE_DIGEST)
+    - name: PACKAGES_REF
+      value: $(tasks.wait-packages.results.ref)
+    - name: CHAINS-GIT_URL
+      value: $(tasks.clone-repository.results.url)
+    - name: CHAINS-GIT_COMMIT
+      value: $(tasks.clone-repository.results.commit)
+  tasks:
+    - name: clone-repository
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.revision)
+        # The image is built from container/ alone.
+        - name: submodules
+          value: "false"
+        - name: ociStorage
+          value: $(params.ociStorage).container.git
+      taskRef:
+        resolver: bundles
+        params:
+          - name: name
+            value: git-clone-oci-ta
+          - name: bundle
+            value: quay.io/konflux-ci/tekton-catalog/task-git-clone-oci-ta:0.2.7@sha256:caceec8ef86520059d7ab86b283df07421b47f43071cb5b7c9a43419a74104c9
+          - name: kind
+            value: task
+
+    - name: wait-packages
+      timeout: 13h
+      params:
+        - name: packages-image
+          value: $(params.ociStorage).packages
+        - name: repo-file-url
+          value: $(params.repo-file-url)
+        - name: public-key
+          value: $(params.packages-public-key)
+        - name: minutes
+          value: $(params.wait-minutes)
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.tasks-url)
+          - name: revision
+            value: $(params.tasks-revision)
+          - name: pathInRepo
+            value: .tekton/tasks/ceph-wait-packages.yaml
+
+    - name: container
+      runAfter:
+        - wait-packages
+      params:
+        - name: IMAGE
+          value: $(params.ociStorage).container
+        - name: DOCKERFILE
+          value: container/Containerfile
+        - name: CONTEXT
+          value: container
+        - name: BUILD_ARGS
+          value:
+            - FROM_IMAGE=$(params.base-image)
+            - CEPH_SHA1=$(tasks.clone-repository.results.commit)
+            - CEPH_GIT_REPO=$(params.git-url)
+            - CEPH_REF=$(params.branch)
+            - CUSTOM_CEPH_REPO_URL=$(params.repo-file-url)
+            - $(params.build-args[*])
+        - name: COMMIT_SHA
+          value: $(tasks.clone-repository.results.commit)
+        - name: SOURCE_ARTIFACT
+          value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
+        # The context is the whole source tree, which says nothing about
+        # what is in the image.
+        - name: SBOM_SOURCE_SCAN_ENABLED
+          value: "false"
+      taskRef:
+        resolver: bundles
+        params:
+          - name: name
+            value: buildah-oci-ta
+          - name: bundle
+            value: quay.io/konflux-ci/tekton-catalog/task-buildah-oci-ta:0.16.1@sha256:96ca0d6abad87d3800141592e5f872c50b8836cb2d33f2e1dd12e2ffa964a12c
+          - name: kind
+            value: task
+
+    - name: scan-container
+      params:
+        - name: image
+          value: $(tasks.container.results.IMAGE_REF)
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.tasks-url)
+          - name: revision
+            value: $(params.tasks-revision)
+          - name: pathInRepo
+            value: .tekton/tasks/ceph-scan-image.yaml

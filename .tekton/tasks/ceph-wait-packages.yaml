@@ -1,0 +1,79 @@
+# Waits until a commit's packages are built, signed and published. The
+# container run can then start with the package run and pick them up.
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: ceph-wait-packages
+spec:
+  description: Wait for a commit's packages and their repository.
+  params:
+    - name: packages-image
+      type: string
+      description: The package artifact, as registry/repository:tag.
+    - name: repo-file-url
+      type: string
+      description: URL of the .repo file of the published packages.
+    - name: public-key
+      type: string
+      description: >-
+        cosign key the package artifact must be signed with, for example
+        k8s://openshift-pipelines/public-key. Empty accepts any signature.
+      default: ""
+    - name: minutes
+      type: string
+      description: Give up after this long.
+      default: "720"
+  results:
+    - name: ref
+      description: The package artifact by digest.
+  steps:
+    - name: wait
+      image: quay.io/konflux-ci/task-runner:5.0.0@sha256:dc396062b050229b8dd43964b7c6653146f1ad5936c98b8d8914c5422ca7186f
+      env:
+        - name: PACKAGES_IMAGE
+          value: $(params.packages-image)
+        - name: REPO_FILE_URL
+          value: $(params.repo-file-url)
+        - name: PUBLIC_KEY
+          value: $(params.public-key)
+        - name: MINUTES
+          value: $(params.minutes)
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        REPO=${PACKAGES_IMAGE%:*}
+        select-oci-auth "$PACKAGES_IMAGE" > "$HOME/auth.json"
+        signed() {
+          if [ -n "$PUBLIC_KEY" ]; then
+            cosign verify --key "$PUBLIC_KEY" --insecure-ignore-tlog=true \
+              "$REPO@$1" > /dev/null
+          else
+            oras resolve --registry-config "$HOME/auth.json" \
+              "$REPO:${1/:/-}.sig" > /dev/null
+          fi
+        }
+        END=$(( $(date +%s) + MINUTES * 60 ))
+        SAID=
+        while :; do
+          if ! DIGEST=$(oras resolve --registry-config "$HOME/auth.json" \
+                "$PACKAGES_IMAGE" 2>/dev/null); then
+            WHY="no $PACKAGES_IMAGE yet"
+          elif ! signed "$DIGEST" 2>/dev/null; then
+            WHY="$DIGEST is not signed yet"
+          elif ! curl -fsS -o /dev/null "$REPO_FILE_URL" 2>/dev/null; then
+            WHY="no $REPO_FILE_URL yet"
+          else
+            break
+          fi
+          if [ "$WHY" != "$SAID" ]; then
+            echo "waiting: $WHY"
+            SAID=$WHY
+          fi
+          if [ "$(date +%s)" -ge "$END" ]; then
+            echo "gave up after $MINUTES minutes: $WHY" >&2
+            exit 1
+          fi
+          sleep 60
+        done
+        echo "packages: $REPO@$DIGEST"
+        echo -n "$REPO@$DIGEST" > "$(results.ref.path)"

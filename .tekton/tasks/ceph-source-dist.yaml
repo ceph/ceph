@@ -1,0 +1,74 @@
+# Makes the Ceph source tarball with make-dist, as the ceph-source-dist
+# Jenkins job does, and stores it as a Trusted Artifact for the build.
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: ceph-source-dist
+spec:
+  description: Run make-dist in the build image and store the tarball.
+  params:
+    - name: SOURCE_ARTIFACT
+      type: string
+      description: Trusted Artifact with a full Ceph git checkout.
+    - name: builder-image
+      type: string
+      description: Ceph build image to run make-dist in.
+    - name: tags-url
+      type: string
+      description: >-
+        Repository to fetch release tags from before running git describe.
+        Forks often lack them. Empty skips the fetch.
+      default: https://github.com/ceph/ceph.git
+    - name: ociStorage
+      type: string
+      description: Where to store the tarball, as registry/repository:tag.
+  results:
+    - name: DIST_ARTIFACT
+      description: Trusted Artifact with the tarball and its version and sha1 files.
+    - name: version
+      description: Version in the tarball name, for example 22.0.0-2692-gb186ac9da46.
+  volumes:
+    - name: workdir
+      emptyDir: {}
+  stepTemplate:
+    volumeMounts:
+      - name: workdir
+        mountPath: /var/workdir
+  steps:
+    - name: use-trusted-artifact
+      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:93ffa0e7bd692d2fd05f007b7d5992a55e62fb739a8172fb7f3705f8c0d6535a
+      args:
+        - use
+        - $(params.SOURCE_ARTIFACT)=/var/workdir/source
+    - name: make-dist
+      image: $(params.builder-image)
+      workingDir: /var/workdir/source
+      env:
+        - name: TAGS_URL
+          value: $(params.tags-url)
+      computeResources:
+        requests:
+          cpu: "4"
+          memory: 8Gi
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        git config --global --add safe.directory '*'
+        if [ -n "$TAGS_URL" ]; then
+          git fetch --tags "$TAGS_URL"
+        fi
+        VERSION=$(git describe --abbrev=8 --match 'v*' | sed 's/^v//')
+        ./make-dist "$VERSION"
+        mkdir -p /var/workdir/dist
+        mv "ceph-$VERSION.tar.bz2" /var/workdir/dist/
+        echo "$VERSION" > /var/workdir/dist/version
+        git rev-parse HEAD > /var/workdir/dist/sha1
+        ls -l /var/workdir/dist
+        echo -n "$VERSION" > "$(results.version.path)"
+    - name: create-trusted-artifact
+      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:93ffa0e7bd692d2fd05f007b7d5992a55e62fb739a8172fb7f3705f8c0d6535a
+      args:
+        - create
+        - --store
+        - $(params.ociStorage)
+        - $(results.DIST_ARTIFACT.path)=/var/workdir/dist
