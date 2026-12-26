@@ -428,10 +428,10 @@ class ObjectCacher {
   uint64_t max_dirty, target_dirty, max_size, max_objects;
   // the ObjectCachers that share this one's limits, see set_budget_group()
   const std::vector<ObjectCacher*> *group = nullptr;
-  // in a group, the writers of a member wait for room on its group_cond
-  // under its sleep_lock, a leaf lock taken under a member's lock, so
-  // that room any member frees can wake them (see
-  // _maybe_wait_for_writeback()); a waker holds one at a time
+  // the writers wait for room on group_cond under sleep_lock, a leaf lock
+  // taken under a member's lock, so that room any member of a group frees
+  // can wake them (see _maybe_wait_for_writeback()); a waker holds one at
+  // a time
   ceph::mutex sleep_lock = ceph::make_mutex("ObjectCacher::sleep_lock");
   ceph::condition_variable group_cond;
   // what a member of a group uses, for the others to add up: changed
@@ -439,12 +439,15 @@ class ObjectCacher {
   struct alignas(64) Published {
     std::atomic<uint64_t> clean{0}, clean_bh{0}, dirty{0}, dirty_tx{0},
                           dirty_tx_bh{0}, waiting{0}, waiters{0};
+    std::atomic<uint64_t> rx{0};            // stat_rx
     std::atomic<uint64_t> wb_inflight{0};   // stat_wb_inflight
+    // clean bytes this member ever trimmed for want of room, see trim()
+    std::atomic<uint64_t> trimmed{0};
   };
   Published pub;
   struct Totals {
     uint64_t clean = 0, clean_bh = 0, dirty = 0, dirty_tx = 0,
-             dirty_tx_bh = 0, waiting = 0, waiters = 0;
+             dirty_tx_bh = 0, waiting = 0, waiters = 0, rx = 0;
   };
   void publish();
   Totals group_totals() const;
@@ -500,6 +503,9 @@ class ObjectCacher {
   // flusher looks again before it sleeps: that member holds its own lock
   // and may not wait for ours (see kick_flusher())
   std::atomic<bool> flusher_kicked{false};
+  // the flusher knows that we are beyond target_dirty (_wait_for_write()
+  // woke it for that, or it saw it when it last looked)
+  bool flusher_over = false;
   void kick_flusher();
   bool flusher_stop;
   void flusher_entry();
@@ -530,8 +536,6 @@ class ObjectCacher {
   void close_object(Object *ob);
 
   // bh stats
-  ceph::condition_variable  stat_cond;
-
   loff_t stat_clean;
   loff_t stat_zero;
   loff_t stat_dirty;
@@ -557,13 +561,16 @@ class ObjectCacher {
     uint64_t m = max_writeback.load(std::memory_order_relaxed);
     if (!m || stat_wb_inflight < share(m))
       return false;
-    if (!group)
-      return true;
+    return writeback_inflight() >= m;
+  }
+  // the writes in flight of this cache, or of its group
+  uint64_t writeback_inflight() const {
     uint64_t t = stat_wb_inflight;
-    for (auto o : *group)
-      if (o != this)
-        t += o->pub.wb_inflight.load(std::memory_order_relaxed);
-    return t >= m;
+    if (group)
+      for (auto o : *group)
+        if (o != this)
+          t += o->pub.wb_inflight.load(std::memory_order_relaxed);
+    return t;
   }
   void publish_wb_inflight() {
     if (group)
@@ -573,7 +580,7 @@ class ObjectCacher {
   size_t stat_nr_dirty_waiters;
   // the waiters asleep: those not asleep were woken for room and have not
   // taken the lock again yet (changed under the lock the waiters sleep
-  // with: this cache's, or the group's)
+  // with, sleep_lock)
   std::atomic<size_t> stat_nr_dirty_sleeping{0};
   // no more writers waiting for writeback are woken at once than this
   // (set_max_woken_writers())
@@ -648,7 +655,9 @@ class ObjectCacher {
 			    int64_t *sent_amount = nullptr,
 			    int *sent_count = nullptr);
 
-  void trim();
+  void trim(bool from_flusher = false);
+  uint64_t clean_to_give();
+  uint64_t last_group_trimmed = 0, last_own_trimmed = 0;  // clean_to_give()
   bool flush(ZTracer::Trace *trace, loff_t amount=0, int max_bhs=0,
              ceph::timespan min_age=ceph::timespan::zero(), int batch=0);
 
@@ -898,11 +907,13 @@ private:
   int _wait_for_write(OSDWrite *wr, uint64_t len, ObjectSet *oset,
                       ZTracer::Trace *trace, Context *onfreespace,
                       bool block_writes_upfront, bool *defer_wait);
-  bool _writeback_wait_needed();
+  // @own_len, @own_waiters: what of the waiting is the caller's own
+  bool _writeback_wait_needed(uint64_t own_len = 0, uint64_t own_waiters = 0);
   void _wake_writeback_waiters();
   void _wake_local_waiters();
   void _wake_group_waiters();
   void _notify_writeback_waiters(uint64_t n);
+  size_t next_wake = 0;   // the member _wake_group_waiters() starts at
   uint64_t last_dirty_tx = 0;   // dirty + tx when _wake_group_waiters() last looked
   // enter the read gate: the slot to leave it by (gate_exit()), which is
   // the one entered by even if the thread moves to another CPU, or -1

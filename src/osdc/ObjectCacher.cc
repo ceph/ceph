@@ -1276,6 +1276,7 @@ void ObjectCacher::bh_write_commit(int64_t poolid, sobject_t oid,
 
   // the write is out of flight, whatever its BufferHeads became since
   {
+    uint64_t m = max_writeback.load(std::memory_order_relaxed);
     bool was_full = writeback_full();
     uint64_t len = 0;
     for (const auto& [off, l] : ranges)
@@ -1283,10 +1284,16 @@ void ObjectCacher::bh_write_commit(int64_t poolid, sobject_t oid,
     ceph_assert(stat_wb_inflight >= len);
     stat_wb_inflight -= len;
     publish_wb_inflight();
-    if (was_full && !writeback_full()) {
+    if (was_full && !writeback_full())
       flusher_cond.notify_all();
-      // a member that stopped on the group's total may go on too
-      if (group)
+    if (group && m) {
+      // A member that stopped on the group's total may go on once that is
+      // below the bound, whichever member's writes end, also one within
+      // its share.  The fence: of two that end at once, at least one
+      // counts both.
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      uint64_t t = writeback_inflight();
+      if (t < m && t + len >= m)
         for (auto o : *group)
           if (o != this)
             o->kick_flusher();
@@ -1446,7 +1453,41 @@ bool ObjectCacher::flush(ZTracer::Trace *trace, loff_t amount, int max_bhs,
   return false;
 }
 
-void ObjectCacher::trim()
+/*
+ * The clean bytes this member of a group is to give up to the others.
+ *
+ * A member trims in its own reads and writes, down to its share when the
+ * group is full: alone, that would let the data of a member nobody uses
+ * any more stay forever, and hold the busy ones at their shares.  So the
+ * flusher of each member looks every second at what the group trimmed for
+ * want of room since, and takes over the part of it that is its own part
+ * of what all members hold beyond their shares: the busy ones find room
+ * for their next data then, and idle data goes as they need it.
+ */
+uint64_t ObjectCacher::clean_to_give()
+{
+  ceph_assert(ceph_mutex_is_locked(lock));
+  auto r = std::memory_order_relaxed;
+  uint64_t sh = share(max_size);
+  uint64_t trimmed = 0, beyond = 0;
+  for (auto m : *group) {
+    trimmed += m->pub.trimmed.load(r);
+    uint64_t c = m->pub.clean.load(r);
+    beyond += c > sh ? c - sh : 0;
+  }
+  uint64_t own = pub.trimmed.load(r);
+  uint64_t d_group = trimmed - last_group_trimmed;
+  uint64_t d_own = own - last_own_trimmed;
+  last_group_trimmed = trimmed;
+  last_own_trimmed = own;
+  uint64_t clean = get_stat_clean();
+  if (clean <= sh || !beyond)
+    return 0;
+  uint64_t part = double(d_group) * (clean - sh) / beyond;
+  return part > d_own ? part - d_own : 0;
+}
+
+void ObjectCacher::trim(bool from_flusher)
 {
   ceph_assert(ceph_mutex_is_locked(lock));
   ldout(cct, 10) << "trim  start: bytes: max " << max_size << "  clean "
@@ -1456,16 +1497,19 @@ void ObjectCacher::trim()
   uint64_t max_clean_bh = max_size >> BUFFER_MEMORY_WEIGHT;
   uint64_t nr_clean_bh = bh_lru_rest.lru_get_size() - bh_lru_rest.lru_get_num_pinned();
   // a member of a group trims what is beyond both its share of the limits
-  // and the group's (and nothing within its share)
+  // and the group's (and nothing within its share), and its flusher also
+  // what it is to give up to the others
   uint64_t trim_bytes = UINT64_MAX, trim_bhs = UINT64_MAX;
   if (group) {
     uint64_t clean = get_stat_clean();
     uint64_t ob = clean > share(max_size) ? clean - share(max_size) : 0;
     uint64_t obh = nr_clean_bh > share(max_clean_bh) ?
                    nr_clean_bh - share(max_clean_bh) : 0;
+    uint64_t give = from_flusher ? clean_to_give() : 0;
     if (ob || obh) {
       Totals t = group_totals();
-      ob = std::min<uint64_t>(ob, t.clean > max_size ? t.clean - max_size : 0);
+      ob = std::min<uint64_t>(ob, std::max<uint64_t>(
+             give, t.clean > max_size ? t.clean - max_size : 0));
       obh = std::min<uint64_t>(obh, t.clean_bh > max_clean_bh ?
                                     t.clean_bh - max_clean_bh : 0);
     }
@@ -1504,6 +1548,8 @@ void ObjectCacher::trim()
     trim_bytes -= std::min(trim_bytes, len);
     if (trim_bhs)
       --trim_bhs;
+    if (group && !from_flusher)
+      pub.trimmed.fetch_add(len, std::memory_order_relaxed);
 
     if (ob->complete) {
       ldout(cct, 10) << "trim clearing complete on " << *ob << dendl;
@@ -1767,7 +1813,9 @@ int ObjectCacher::_readx(OSDRead *rd, ObjectSet *oset, Context *onfinish,
 	uint64_t rx_bytes = static_cast<uint64_t>(
 	  stat_rx + bh_it->second->length());
 	bytes_not_in_cache += bh_it->second->length();
-	if (!waitfor_read.empty() || (stat_rx > 0 && rx_bytes > max_size)) {
+	if (!waitfor_read.empty() ||
+	    (stat_rx > 0 && rx_bytes > share(max_size) &&
+	     (!group || group_totals().rx + bh_it->second->length() > max_size))) {
 	  // cache is full with concurrent reads -- wait for rx's to complete
 	  // to constrain memory growth (especially during copy-ups)
 	  if (success) {
@@ -2233,19 +2281,17 @@ void ObjectCacher::_wake_group_waiters()
                                    max_woken_writers.load(std::memory_order_relaxed)});
   n = std::max<uint64_t>(n, 1);
   // round robin over the other members, no more of each than wait there
+  // (from where the last round ended, so that none is always the last)
   std::vector<uint64_t> wake(group->size(), 0);
-  for (bool any = true; n > 0 && any; ) {
-    any = false;
-    size_t i = 0;
-    for (auto m : *group) {
-      if (n == 0)
-        break;
-      if (m != this && wake[i] < m->pub.waiters.load(r)) {
-        ++wake[i];
-        --n;
-        any = true;
-      }
-      ++i;
+  for (size_t idle = 0; n > 0 && idle < group->size(); ) {
+    size_t i = next_wake++ % group->size();
+    auto m = (*group)[i];
+    if (m != this && wake[i] < m->pub.waiters.load(r)) {
+      ++wake[i];
+      --n;
+      idle = 0;
+    } else {
+      ++idle;
     }
   }
   size_t i = 0;
@@ -2260,14 +2306,9 @@ void ObjectCacher::_wake_group_waiters()
 
 void ObjectCacher::_notify_writeback_waiters(uint64_t n)
 {
-  if (group) {
-    std::scoped_lock sl(sleep_lock);
-    while (n--)
-      group_cond.notify_one();
-  } else {
-    while (n--)
-      stat_cond.notify_one();
-  }
+  std::scoped_lock sl(sleep_lock);
+  while (n--)
+    group_cond.notify_one();
 }
 
 void ObjectCacher::_wake_local_waiters()
@@ -2308,7 +2349,7 @@ void ObjectCacher::_wake_local_waiters()
   _notify_writeback_waiters(n);
 }
 
-bool ObjectCacher::_writeback_wait_needed()
+bool ObjectCacher::_writeback_wait_needed(uint64_t own_len, uint64_t own_waiters)
 {
   ceph_assert(ceph_mutex_is_locked(lock));
   //  - wait for dirty and tx bytes (relative to the max_dirty threshold)
@@ -2323,13 +2364,14 @@ bool ObjectCacher::_writeback_wait_needed()
   };
   // a member of a group within its share of the limit does not wait
   bool local = over(get_stat_dirty() + get_stat_tx(), dirty_or_tx_bh.size(),
-                    get_stat_dirty_waiting(), get_stat_nr_dirty_waiters(),
+                    get_stat_dirty_waiting() - own_len,
+                    get_stat_nr_dirty_waiters() - own_waiters,
                     share(max_dirty), share(max_dirty_bh));
   if (!group || !local)
     return local;
   Totals t = group_totals();
-  return over(t.dirty_tx, t.dirty_tx_bh, t.waiting, t.waiters,
-              max_dirty, max_dirty_bh);
+  return over(t.dirty_tx, t.dirty_tx_bh, t.waiting - own_len,
+              t.waiters - own_waiters, max_dirty, max_dirty_bh);
 }
 
 void ObjectCacher::publish()
@@ -2345,6 +2387,7 @@ void ObjectCacher::publish()
   pub.dirty_tx_bh.store(dirty_or_tx_bh.size(), r);
   pub.waiting.store(get_stat_dirty_waiting(), r);
   pub.waiters.store(get_stat_nr_dirty_waiters(), r);
+  pub.rx.store(get_stat_rx(), r);
 }
 
 ObjectCacher::Totals ObjectCacher::group_totals() const
@@ -2359,6 +2402,7 @@ ObjectCacher::Totals ObjectCacher::group_totals() const
     t.dirty_tx_bh += m->pub.dirty_tx_bh.load(r);
     t.waiting += m->pub.waiting.load(r);
     t.waiters += m->pub.waiters.load(r);
+    t.rx += m->pub.rx.load(r);
   }
   return t;
 }
@@ -2384,11 +2428,10 @@ void ObjectCacher::_maybe_wait_for_writeback(uint64_t len,
   int blocked = 0;
   // wait for writeback?
   while (true) {
-    // a member of a group looks at the group's totals and sleeps under
-    // its sleep_lock (see _wake_group_waiters())
-    std::unique_lock<ceph::mutex> gl;
-    if (group)
-      gl = std::unique_lock<ceph::mutex>(sleep_lock);
+    // look at the totals and sleep under sleep_lock: so another member of
+    // a group can wake us (see _wake_group_waiters()), and we count as
+    // awake from when we are, not from when we have the cache's lock back
+    std::unique_lock<ceph::mutex> gl(sleep_lock);
     if (!_writeback_wait_needed())
       break;
 
@@ -2407,12 +2450,7 @@ void ObjectCacher::_maybe_wait_for_writeback(uint64_t len,
       // look again now that the others can see us wait, for room they
       // freed and did not see us waiting for
       std::atomic_thread_fence(std::memory_order_seq_cst);
-      stat_dirty_waiting -= len;
-      --stat_nr_dirty_waiters;
-      bool needed = _writeback_wait_needed();
-      stat_dirty_waiting += len;
-      ++stat_nr_dirty_waiters;
-      if (!needed) {
+      if (!_writeback_wait_needed(len, 1)) {
         stat_dirty_waiting -= len;
         --stat_nr_dirty_waiters;
         publish();
@@ -2421,18 +2459,11 @@ void ObjectCacher::_maybe_wait_for_writeback(uint64_t len,
     }
     ++stat_nr_dirty_sleeping;
     gate_open();
-    if (group) {
-      lock.unlock();
-      group_cond.wait(gl);
-      --stat_nr_dirty_sleeping;
-      gl.unlock();
-      lock.lock();
-    } else {
-      std::unique_lock l{lock, std::adopt_lock};
-      stat_cond.wait(l);
-      --stat_nr_dirty_sleeping;
-      l.release();
-    }
+    lock.unlock();
+    group_cond.wait(gl);
+    --stat_nr_dirty_sleeping;
+    gl.unlock();
+    lock.lock();
     gate_shut();
     stat_dirty_waiting -= len;
     --stat_nr_dirty_waiters;
@@ -2499,8 +2530,17 @@ int ObjectCacher::_wait_for_write(OSDWrite *wr, uint64_t len, ObjectSet *oset,
     }
   }
 
-  // start writeback anyway?
-  if (get_stat_dirty() > 0 && (uint64_t) get_stat_dirty() > target_dirty) {
+  // start writeback anyway?  A member of a group beyond its share of the
+  // target does when the group is beyond it, as its flusher looks at that,
+  // but only once when it gets there: a flusher that every write wakes
+  // sends the blocks that are being rewritten over and over.  While the
+  // group stays beyond the target it looks every second, and when a writer
+  // waits for room.
+  uint64_t dirty = get_stat_dirty();
+  if (dirty > target_dirty ||
+      (group && !flusher_over && dirty > share(target_dirty) &&
+       group_totals().dirty > target_dirty)) {
+    flusher_over = true;
     ldout(cct, 10) << "wait_for_write " << get_stat_dirty() << " > target "
 		   << target_dirty << ", nudging flusher" << dendl;
     flusher_cond.notify_all();
@@ -2535,6 +2575,9 @@ void ObjectCacher::flusher_entry()
     if (read_gate)
       fold_hit_slots();
 
+    if (group)
+      trim(true);   // no read or write of ours may come to do it
+
     loff_t actual = get_stat_dirty() + get_stat_dirty_waiting();
     int actual_bhs = dirty_or_tx_bh.size() + get_stat_nr_dirty_waiters();
     // beyond the target: this cache's, or, for a member of a group, its
@@ -2546,9 +2589,8 @@ void ObjectCacher::flusher_entry()
       over = std::min<loff_t>(over, t.dirty + t.waiting - target_dirty);
       over_bhs = std::min<int>(over_bhs,
                                t.dirty_tx_bh + t.waiters - target_dirty_bh);
-      if (t.clean > max_size || t.clean_bh > (max_size >> BUFFER_MEMORY_WEIGHT))
-        trim();   // as no read or write of ours may come to do it
     }
+    flusher_over = over > 0;
     // only down to the target: leave young data to be rewritten in the
     // cache, unless a writer waits for room (see set_flush_min_age())
     ceph::timespan min_age = ceph::timespan::zero();
