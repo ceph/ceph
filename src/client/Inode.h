@@ -282,17 +282,27 @@ struct Inode : RefCountedObject {
    *
    *   0  the ref counts (nref in RefCountedObject, ll_ref): lookups, opens
    *      and closes write them;
-   *   1  fast_rd_refs: cached reads write it;
-   *   2  what the holders of lock write;
-   *   3  what only an exclusive holder of lock changes: lock's seq and
+   *   1  what the holders of lock write;
+   *   2  what only an exclusive holder of lock changes: lock's seq and
    *      slots, fast_caps, and with them what hardly ever changes;
-   *   4- the inode itself, which the readers read.
+   *   3  the attributes that hardly ever change;
+   *   4  those that a write changes, and layout's stripe_unit;
+   *   5- the rest of the inode, which the readers and writers read;
+   *   last: fast_rd_refs, which cached reads write.
    *
    * So the callers that write nothing (getattr) take no line that another
    * caller writes, and those that write (cached reads, lookups) take
    * none of the lines the others read (ino, snapid, the object set).
-   * The rest of lines 0 and 1 holds members that none of the paths
-   * without client_lock looks at: keep it that way.
+   *
+   * A line of its own is not enough for fast_rd_refs: a CPU that streams
+   * through an inode and then writes it has its hardware prefetcher fetch
+   * the lines after it for writing too, up to the end of the 4K page,
+   * which takes them from every CPU that reads them.  So fast_rd_refs
+   * comes after all that a getattr without any lock reads, and that is
+   * three lines (2 to 4) only.
+   *
+   * The rest of line 0 and of the last one holds members that none of the
+   * paths without client_lock looks at: keep it that way.
    */
 
   // separate ref count for ll client.  Atomic: a file's (not a
@@ -301,21 +311,6 @@ struct Inode : RefCountedObject {
   std::atomic<uint64_t> ll_ref{0};
   xlist<Dentry *> dentries; // if i'm linked to a dentry.
   InodeRef snapdir_parent;  // only if we are a snapdir inode
-
-  // Fr + Fc refs that cached reads (Client::_read_fast()) hold, one each
-  // per reader, counted apart from cap_refs so that the readers of a file
-  // can share Inode::lock: they change it under the lock shared, everyone
-  // else reads it under the lock (exclusive or shared).  Every use of the
-  // Fr/Fc refs counts them (caps_used(), cap_ref_count(), _release()).
-  // Unlike the first Fc ref in cap_refs they take no inode ref: the
-  // reader's Fh keeps the inode.
-  alignas(64) std::atomic<uint32_t> fast_rd_refs{0};
-  mds_rank_t dir_pin = MDS_RANK_NONE;
-  // file locks
-  std::unique_ptr<ceph_lock_state_t> fcntl_locks;
-  std::unique_ptr<ceph_lock_state_t> flock_locks;
-  std::string    symlink;  // symlink content, if it's a symlink
-  utime_t   snap_btime;        // snapshot creation (birth) time
 
   alignas(64) mutable Lock lock;
 
@@ -337,40 +332,40 @@ struct Inode : RefCountedObject {
   Client *client;
   quota_info_t quota;
 
-  alignas(64) ceph::coarse_mono_time hold_caps_until;
-
   // -- the actual inode --
-  inodeno_t ino; // ORDER DEPENDENCY: oset
+  // what hardly ever changes: one full cache line
+  alignas(64) inodeno_t ino; // ORDER DEPENDENCY: oset
   snapid_t  snapid;
   ino_t faked_ino = 0;
-
-  uint32_t   rdev = 0;    // if special file
-
-  // affected by any inode change...
-  utime_t    ctime;   // inode change time
   utime_t    btime;   // birth time
+  uint32_t   rdev = 0;    // if special file
 
   // perm (namespace permissions)
   uint32_t   mode = 0;
   uid_t      uid = 0;
   gid_t      gid = 0;
-  uint32_t   i_flags = 0;
 
   // nlink
   int32_t    nlink = 0;
 
-  // file (data access)
+  uint32_t   i_flags = 0;
   ceph_dir_layout dir_layout{};
-  file_layout_t layout;
+
+  // what a write changes; with layout's stripe_unit, the last that a
+  // getattr without any lock reads
+  alignas(64) utime_t ctime;   // inode change time
+  utime_t    mtime;   // file data modify time.
+  utime_t    atime;   // file data access time.
   uint64_t   size = 0;        // on directory, # dentries
+  uint64_t   change_attr = 0;
+
+  // file (data access)
+  file_layout_t layout;
   uint32_t   truncate_seq = 1;
   // the Fr/Fw that check_pool_perm() allowed for the current layout
   int pool_perm_ok = 0;
   uint64_t   truncate_size = -1;
-  utime_t    mtime;   // file data modify time.
-  utime_t    atime;   // file data access time.
   uint32_t   time_warp_seq = 0;  // count of (potential) mtime/atime timewarps (i.e., utimes())
-  uint64_t   change_attr = 0;
 
   uint64_t max_size = 0;  // max size we can write to
 
@@ -463,6 +458,7 @@ struct Inode : RefCountedObject {
   // so that it shares no line with what the readers read (caps and
   // auth_cap above, shared_gen and snap_caps below).
   xlist<Inode*>::item delay_cap_item, dirty_cap_item;
+  ceph::coarse_mono_time hold_caps_until;
   int64_t cap_dirtier_uid = -1;
   int64_t cap_dirtier_gid = -1;
   unsigned dirty_caps = 0;
@@ -576,6 +572,21 @@ struct Inode : RefCountedObject {
   xlist<MetaRequest*> unsafe_ops;
 
   std::set<Fh*> fhs;
+
+  // Fr + Fc refs that cached reads (Client::_read_fast()) hold, one each
+  // per reader, counted apart from cap_refs so that the readers of a file
+  // can share Inode::lock: they change it under the lock shared, everyone
+  // else reads it under the lock (exclusive or shared).  Every use of the
+  // Fr/Fc refs counts them (caps_used(), cap_ref_count(), _release()).
+  // Unlike the first Fc ref in cap_refs they take no inode ref: the
+  // reader's Fh keeps the inode.
+  alignas(64) std::atomic<uint32_t> fast_rd_refs{0};
+  mds_rank_t dir_pin = MDS_RANK_NONE;
+  // file locks
+  std::unique_ptr<ceph_lock_state_t> fcntl_locks;
+  std::unique_ptr<ceph_lock_state_t> flock_locks;
+  std::string    symlink;  // symlink content, if it's a symlink
+  utime_t   snap_btime;        // snapshot creation (birth) time
 
   Inode() = delete;
   Inode(Client *c, vinodeno_t vino, file_layout_t *newlayout)

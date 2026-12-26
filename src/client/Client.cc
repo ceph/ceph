@@ -16483,7 +16483,8 @@ bool Client::_getattr_fast(Inode *in, unsigned mask, F&& fill)
 
 /*
  * Keep what _getattr_seq() needs of in's caps, under in->lock (shared or
- * not): only for one cap and no snap caps, which is the usual case.
+ * not): only for one cap and no snap caps, which is the usual case, and
+ * not for an encrypted inode, whose size is behind a pointer.
  */
 void Client::_keep_fast_caps(Inode *in)
 {
@@ -16492,7 +16493,8 @@ void Client::_keep_fast_caps(Inode *in)
   auto& fc = in->fast_caps;
   if (fc.seq.load(r) == s)
     return;   // kept for this state already
-  if (in->caps.size() != 1 || in->snap_caps)
+  if (in->caps.size() != 1 || in->snap_caps ||
+      !in->fscrypt_auth.empty() || !in->fscrypt_file.empty())
     return;
   const auto& [mds, cap] = *in->caps.begin();
   fc.mds.store(mds, r);
@@ -16505,8 +16507,7 @@ void Client::_keep_fast_caps(Inode *in)
  * getattr without any lock: from the caps _keep_fast_caps() kept, while
  * Inode::lock's sequence count says nothing changed since, and the
  * attributes copied under that count (see Inode::Lock::read_begin()).
- * Not for an encrypted inode, whose size the copy would follow a pointer
- * for.  Returns false when it cannot tell: the caller locks.
+ * Returns false when it cannot tell: the caller locks.
  */
 template <typename F>
 bool Client::_getattr_seq(Inode *in, unsigned mask, F&& fill)
@@ -16529,8 +16530,6 @@ bool Client::_getattr_seq(Inode *in, unsigned mask, F&& fill)
     if (live.gen.load(r) > gen ||
         int64_t(ceph_clock_now().to_nsec()) >= ttl)
       return false;   // as Inode::cap_is_valid()
-    if (!in->fscrypt_auth.empty() || !in->fscrypt_file.empty())
-      return false;
     fill(true);
     if (in->lock.read_retry(s))
       continue;
