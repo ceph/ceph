@@ -755,19 +755,31 @@ public:
     void rollback(const pg_log_entry_t &entry) override {
       // TODO
     }
-    void rollforward(const pg_log_entry_t &entry) override {
-      // TODO
-    }
-    void trim(const pg_log_entry_t &entry) override {
-      // TODO
-    }
-    void trim_after_remove(const pg_log_entry_t &entry) override {
-      // TODO
-    }
+    void rollforward(const pg_log_entry_t &entry) override;
+    void trim(const pg_log_entry_t &entry) override;
+    void trim_after_remove(const pg_log_entry_t &entry) override;
     void partial_write(pg_info_t *info,
                        eversion_t previous_version,
                        const pg_log_entry_t &entry
       ) override;
+
+    // the backend interface of the visitors in osd/PGLogTrimmer.h
+    PG *get_parent() {
+      return pg;
+    }
+    void trim_rollback_object(
+      const hobject_t &hoid,
+      version_t gen,
+      ceph::os::Transaction *t);
+    const ECUtil::stripe_info_t &ec_get_sinfo();
+    std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid);
+    bool remove_ec_omap_journal_entry(
+      const hobject_t &hoid,
+      const ECOmapJournalEntry &entry);
+    void omap_trim_delete_from_journal(
+      const hobject_t &hoid,
+      const version_t version);
+    bool object_exists(const ghobject_t &oid);
   };
   PGLog::LogEntryHandlerRef get_log_handler(
     ceph::os::Transaction &t) final {

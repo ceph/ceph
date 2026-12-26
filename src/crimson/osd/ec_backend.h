@@ -57,6 +57,24 @@ public:
     const hobject_t& soid,
     std::string&& key) const final;
 
+  // used by PG::PGLogEntryHandler, see osd/PGLogTrimmer.h
+  const ECUtil::stripe_info_t &ec_get_sinfo() const {
+    return sinfo;
+  }
+  std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid) const {
+    return ec_omap_journal.get_generation(hoid);
+  }
+  bool remove_ec_omap_journal_entry(
+    const hobject_t &hoid,
+    const ECOmapJournalEntry &entry) {
+    return ec_omap_journal.remove_entry(hoid, entry);
+  }
+  void omap_trim_delete_from_journal(
+    const hobject_t &hoid,
+    const version_t version) {
+    ec_omap_journal.trim_delete(hoid, version);
+  }
+
 private:
   friend class ECRecoveryBackend;
 

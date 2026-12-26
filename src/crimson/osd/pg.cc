@@ -28,6 +28,7 @@
 #include "messages/MOSDRepOpReply.h"
 
 #include "osd/OSDMap.h"
+#include "osd/PGLogTrimmer.h"
 #include "osd/osd_types_fmt.h"
 
 #include "os/Transaction.h"
@@ -2401,6 +2402,73 @@ void PG::PGLogEntryHandler::remove(const hobject_t &soid) {
   LOG_PREFIX(PG::PGLogEntryHandler::remove);
   DEBUGDPP("remove {} on pglog rollback", *pg, soid);
   pg->remove_maybe_snapmapped_object(*t, soid);
+}
+
+void PG::PGLogEntryHandler::rollforward(const pg_log_entry_t &entry) {
+  LOG_PREFIX(PG::PGLogEntryHandler::rollforward);
+  DEBUGDPP("entry={}", *pg, entry);
+  pg_log_trim::rollforward(this, entry, t);
+}
+
+void PG::PGLogEntryHandler::trim(const pg_log_entry_t &entry) {
+  pg_log_trim::trim(this, entry, t);
+}
+
+void PG::PGLogEntryHandler::trim_after_remove(const pg_log_entry_t &entry) {
+  pg_log_trim::trim_after_remove(this, entry, t);
+}
+
+void PG::PGLogEntryHandler::trim_rollback_object(
+  const hobject_t &hoid,
+  version_t gen,
+  ceph::os::Transaction *t)
+{
+  LOG_PREFIX(PG::PGLogEntryHandler::trim_rollback_object);
+  ceph_assert(!hoid.is_temp());
+  DEBUGDPP("trim {} {}", *pg, hoid, gen);
+  t->remove(
+    pg->coll_ref->get_cid(),
+    ghobject_t{hoid, gen, pg->pg_whoami.shard});
+}
+
+static crimson::osd::ECBackend &get_ec_backend(PG &pg) {
+  // only the log entries of EC pools have rollback info
+  auto* ec_backend = dynamic_cast<crimson::osd::ECBackend*>(&pg.get_backend());
+  ceph_assert(ec_backend);
+  return *ec_backend;
+}
+
+const ECUtil::stripe_info_t &PG::PGLogEntryHandler::ec_get_sinfo() {
+  return get_ec_backend(*pg).ec_get_sinfo();
+}
+
+std::pair<gen_t, bool> PG::PGLogEntryHandler::omap_get_generation(
+  const hobject_t &hoid)
+{
+  return get_ec_backend(*pg).omap_get_generation(hoid);
+}
+
+bool PG::PGLogEntryHandler::remove_ec_omap_journal_entry(
+  const hobject_t &hoid,
+  const ECOmapJournalEntry &entry)
+{
+  return get_ec_backend(*pg).remove_ec_omap_journal_entry(hoid, entry);
+}
+
+void PG::PGLogEntryHandler::omap_trim_delete_from_journal(
+  const hobject_t &hoid,
+  const version_t version)
+{
+  get_ec_backend(*pg).omap_trim_delete_from_journal(hoid, version);
+}
+
+bool PG::PGLogEntryHandler::object_exists(const ghobject_t &oid) {
+  // The trimmer asks this only for an object of a lost delete in the
+  // ECOmapJournal. Crimson does not implement mark_unfound_lost (see
+  // PG::mark_unfound_lost()), so it never makes a lost delete. The
+  // handler is synchronous and cannot stat the store: when crimson
+  // supports lost deletes, it must find out first if the object exists.
+  ceph_abort_msg("crimson does not support lost deletes");
 }
 
 void PG::set_pglog_based_recovery_op(PglogBasedRecovery *op) {

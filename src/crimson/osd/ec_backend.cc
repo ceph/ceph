@@ -394,8 +394,13 @@ ECBackend::handle_sub_write(
   if (!op.temp_added.empty()) {
     add_temp_obj(std::begin(op.temp_added), std::end(op.temp_added));
   }
-  // txn.append(op.t) below requires matching data_features
+  // txn.append(op.t) requires matching data_features
   ceph::os::Transaction txn{op.t.get_data_features()};
+  // As the classic ECBackend::handle_sub_write() does, apply the write
+  // before the log update: rolling the log forward can apply the omap
+  // updates of an older entry to the object that this write stashes
+  // (see pg_log_trim::Trimmer::ec_omap()).
+  txn.append(op.t);
   if (op.backfill_or_async_recovery) {
     for (const auto& obj : op.temp_removed) {
       INFODPP("tid={} hoid={} removing object since we won't get the transaction",
@@ -427,7 +432,6 @@ ECBackend::handle_sub_write(
     !op.backfill_or_async_recovery,
     txn,
     async);
-  txn.append(op.t); // hack warn
   DEBUGDPP("line={}", dpp, __LINE__);
   if (op.at_version != eversion_t()) {
     // dummy rollforward transaction doesn't get at_version
