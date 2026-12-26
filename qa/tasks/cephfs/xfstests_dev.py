@@ -105,16 +105,19 @@ class XFSTestsDev(CephFSTestCase):
 
         src = join(self.xfstests_repo_path, self.RESULTS_DIR)
 
-        if self.mount_a.run_shell(f'sudo stat {src}',
-                check_status=False, omit_sudo=False).returncode != 0:
+        # Don't use mount_a.run_shell() here, it runs in the mount point and
+        # xfstests-dev can have unmounted mount_a.
+        remote = self.mount_a.client_remote
+        if remote.run(args=f'sudo stat {src}', check_status=False,
+                      omit_sudo=False).returncode != 0:
             log.info(f'xfstests-dev repo contains not directory named '
                      f'"{self.RESULTS_DIR}". repo location: {self.xfstests_repo_path}')
             return
 
         std_loc = '/var/log/ceph' # standard location
         dst = join(std_loc, 'xfstests-dev-results')
-        self.mount_a.run_shell(f'sudo mkdir -p {dst}', omit_sudo=False)
-        self.mount_a.run_shell(f'sudo cp -r {src} {dst}', omit_sudo=False)
+        remote.run(args=f'sudo mkdir -p {dst}', omit_sudo=False)
+        remote.run(args=f'sudo cp -r {src} {dst}', omit_sudo=False)
         log.info(f'results dir from xfstests-dev has been saved; it was '
                  f'copied from {self.xfstests_repo_path} to {std_loc}.')
 
