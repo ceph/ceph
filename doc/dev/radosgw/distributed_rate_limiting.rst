@@ -2,8 +2,7 @@
 Distributed RGW Rate Limiting
 =============================
 
-.. warning::
-	This document is a draft, it might not be accurate
+.. warning:: This is a draft proposal and might not match what gets implemented.
 
 This document proposes an optional, eventually consistent rate-limiting
 mode for deployments with more than one RGW instance in a zone. Option
@@ -11,7 +10,7 @@ names and implementation details remain subject to review.
 
 Related discussion: `PR #70008
 <https://github.com/ceph/ceph/pull/70008>`_ and `Tracker #78006
-<http://tracker.ceph.com/issues/78006>`_. User-facing rate-limit behavior
+<https://tracker.ceph.com/issues/78006>`_. User-facing rate-limit behavior
 today is described in :ref:`radosgw-rate-limit-management`. Zone-feature
 migration follows :ref:`radosgw-zone-features`.
 
