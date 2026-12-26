@@ -1,5 +1,5 @@
 import pytest
-from unittest.mock import patch, Mock, call
+from unittest.mock import patch, Mock, call, MagicMock
 from ceph_volume.objectstore.baseobjectstore import BaseObjectStore
 from ceph_volume.util import system
 
@@ -308,6 +308,35 @@ class TestBaseObjectStore:
         bo.enroll_tpm2('/dev/sdz')
         i = captured['cmd'].index('--tpm2-pcrs')
         assert captured['cmd'][i + 1] == '9+12'
+
+    def test_enroll_tpm2_keyfile_in_host_tmp(self, monkeypatch, factory, fake_filesystem):
+        captured: dict = {}
+        key_file = MagicMock()
+        key_file.__enter__.return_value = key_file
+        key_file.name = '/rootfs/tmp/tmpfakekey'
+
+        def fake_named_temp_file(**kw):
+            captured['dir'] = kw.get('dir')
+            return key_file
+
+        def fake_call(cmd, **kwargs):
+            captured['cmd'] = cmd
+            return ([], '', 0)
+
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.baseobjectstore.tempfile.NamedTemporaryFile',
+            fake_named_temp_file)
+        monkeypatch.setattr(
+            'ceph_volume.objectstore.baseobjectstore.process.call', fake_call)
+        fake_filesystem.create_dir('/rootfs')
+        args = factory(with_tpm=True)
+        bo = BaseObjectStore(args)
+        bo.dmcrypt_key = 'sekrit'
+        bo.enroll_tpm2('/dev/sdz')
+        assert captured['dir'] == '/rootfs/tmp'
+        key_file.write.assert_called_once_with('sekrit')
+        i = captured['cmd'].index('--unlock-key-file')
+        assert captured['cmd'][i + 1] == '/tmp/tmpfakekey'
 
     @patch('ceph_volume.objectstore.baseobjectstore.prepare_utils.create_key', Mock(return_value=['AQCee6ZkzhOrJRAAZWSvNC3KdXOpC2w8ly4AZQ==']))
     def setup_method(self, m_create_key):
