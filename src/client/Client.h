@@ -2836,6 +2836,17 @@ private:
     ~SnapUpdate() { client->snap_updates--; }
   };
 
+  /*
+   * The inodes with fw_marking set: writes to them are done (their callers
+   * may have returned) and Fw is not dirty yet, as the thread that is to
+   * mark it waits for client_lock.  Whoever flushes caps for a sync marks
+   * it first.  An inode here stays while client_lock is held.
+   */
+  ceph::mutex fw_markers_lock = ceph::make_mutex("Client::fw_markers_lock");
+  std::set<Inode*> fw_markers;
+  void mark_fast_writes_dirty(Inode *in);
+  void mark_fast_writes_dirty();
+
   std::atomic<uint64_t> fd_gen = 1;  // the write fast path reads it
 
   bool   mount_aborted = false;

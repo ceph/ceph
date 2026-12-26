@@ -6088,9 +6088,36 @@ void Client::adjust_session_flushing_caps(Inode *in, MetaSession *old_s,  MetaSe
  * generally wait on the result of this function (syncfs and umount
  * cases), we set CHECK_CAPS_SYNCHRONOUS on the last check_caps call.
  */
+// a sync must not miss the writes of _write_fast_batch() that are done but
+// not marked yet (see fw_markers)
+void Client::mark_fast_writes_dirty(Inode *in)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+  bool marking;
+  {
+    std::scoped_lock il(in->lock);
+    marking = in->fw_marking;
+  }
+  if (marking)
+    in->mark_caps_dirty(CEPH_CAP_FILE_WR);
+}
+
+void Client::mark_fast_writes_dirty()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+  std::set<Inode*> inodes;
+  {
+    std::scoped_lock l(fw_markers_lock);
+    inodes = fw_markers;
+  }
+  for (auto in : inodes)
+    in->mark_caps_dirty(CEPH_CAP_FILE_WR);
+}
+
 void Client::flush_caps_sync()
 {
   ldout(cct, 10) << __func__ << dendl;
+  mark_fast_writes_dirty();
   for (auto &q : mds_sessions) {
     auto s = q.second;
     xlist<Inode*>::iterator p = s->dirty_list.begin();
@@ -14657,6 +14684,8 @@ void Client::C_nonblocking_fsync_state::advance()
       ldout(clnt->cct, 15) << "using return-valued form of _fsync" << dendl;
     }
 
+    if (!syncdataonly)
+      clnt->mark_fast_writes_dirty(in);
     if (!syncdataonly && in->dirty_caps) {
       clnt->check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
       if (in->flushing_caps)
@@ -14856,6 +14885,8 @@ int Client::_fsync(Inode *in, bool syncdataonly)
     ldout(cct, 15) << "using return-valued form of _fsync" << dendl;
   }
   
+  if (!syncdataonly)
+    mark_fast_writes_dirty(in);
   if (!syncdataonly && in->dirty_caps) {
     check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
     if (in->flushing_caps)
@@ -19617,6 +19648,10 @@ void Client::_write_fast_batch(Inode *in, std::unique_lock<Inode::Lock>& il)
       dirty = true;
     else
       marker = in->fw_marking = true;
+    if (marker) {
+      std::scoped_lock ml(fw_markers_lock);
+      fw_markers.insert(in);
+    }
   }
   // Drop the refs before letting go of Inode::lock: writers of one file
   // queue on it, and taking it again for each ref made three hand-offs
@@ -19642,7 +19677,9 @@ void Client::_write_fast_batch(Inode *in, std::unique_lock<Inode::Lock>& il)
     in->mark_caps_dirty(CEPH_CAP_FILE_WR);
     if (marker) {
       std::scoped_lock l(in->lock);
+      std::scoped_lock ml(fw_markers_lock);
       in->fw_marking = false;
+      fw_markers.erase(in);
     }
     put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
     put_cap_ref(in, CEPH_CAP_FILE_WR);
