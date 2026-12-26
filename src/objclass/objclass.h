@@ -16,6 +16,7 @@
 struct obj_list_watch_response_t;
 class PGLSFilter;
 class object_info_t;
+class ConfigValues;
 
 extern "C" {
 #endif
@@ -143,7 +144,15 @@ extern uint64_t cls_get_features(cls_method_context_t hctx);
 extern uint64_t cls_get_client_features(cls_method_context_t hctx);
 extern ceph_release_t cls_get_required_osd_release(cls_method_context_t hctx);
 extern ceph_release_t cls_get_min_compatible_client(cls_method_context_t hctx);
-extern const ConfigProxy& cls_get_config(cls_method_context_t hctx);
+/**
+ * The OSD's config values.
+ *
+ * A cls module is built once and loaded by both the classic and the crimson
+ * OSD, whose ConfigProxy types differ, so the API gives ConfigValues: it is
+ * the same type in both builds. The values may change while the method
+ * waits for a cls_cxx_*() call; read a value again to get the new one.
+ */
+extern const ConfigValues& cls_get_config_values(cls_method_context_t hctx);
 extern const object_info_t& cls_get_object_info(cls_method_context_t hctx);
 
 /* helpers */

@@ -16,6 +16,7 @@
 #include "objclass/objclass.h"
 #include "cls/rgw/cls_rgw_ops.h"
 #include "cls/rgw/cls_rgw_const.h"
+#include "common/config_values.h"
 #include "common/strtol.h"
 #include "common/escape.h"
 #include "osd/osd_types.h"
@@ -923,8 +924,8 @@ static int guard_bucket_resharding(cls_method_context_t hctx,
                                    const rgw_bucket_dir_header& header,
                                    int error_code = -CLS_RGW_ERR_BUSY_RESHARDING)
 {
-  const ConfigProxy& conf = cls_get_config(hctx);
-  const uint32_t reshardlog_threshold = conf->rgw_reshardlog_threshold;
+  const ConfigValues& conf = cls_get_config_values(hctx);
+  const uint32_t reshardlog_threshold = conf.rgw_reshardlog_threshold;
 
   if (header.resharding_in_progress() ||
       (header.resharding_in_logrecord() && header.reshardlog_entries >= reshardlog_threshold)) {
@@ -938,12 +939,12 @@ static int guard_bucket_resharding(cls_method_context_t hctx,
 
 int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
-  const ConfigProxy& conf = cls_get_config(hctx);
+  const ConfigValues& conf = cls_get_config_values(hctx);
   const object_info_t& oi = cls_get_object_info(hctx);
 
   // bucket index transaction instrumentation
   const bool bitx_inst =
-    conf->rgw_bucket_index_transaction_instrumentation;
+    conf.rgw_bucket_index_transaction_instrumentation;
 
   CLS_LOG_BITX(bitx_inst, 10, "ENTERING %s for object oid=%s key=%s",
 	       __func__, oi.soid.oid.name.c_str(), oi.soid.get_key().c_str());
@@ -1151,12 +1152,12 @@ static int complete_remove_obj(cls_method_context_t hctx,
 
 int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
-  const ConfigProxy& conf = cls_get_config(hctx);
+  const ConfigValues& conf = cls_get_config_values(hctx);
   const object_info_t& oi = cls_get_object_info(hctx);
 
   // bucket index transaction instrumentation
   const bool bitx_inst =
-    conf->rgw_bucket_index_transaction_instrumentation;
+    conf.rgw_bucket_index_transaction_instrumentation;
 
   CLS_LOG_BITX(bitx_inst, 10, "ENTERING %s for object oid=%s key=%s",
 	       __func__, oi.soid.oid.name.c_str(), oi.soid.get_key().c_str());
@@ -2533,12 +2534,12 @@ static int rgw_bucket_clear_olh(cls_method_context_t hctx, bufferlist *in, buffe
 int rgw_dir_suggest_changes(cls_method_context_t hctx,
 			    bufferlist *in, bufferlist *out)
 {
-  const ConfigProxy& conf = cls_get_config(hctx);
+  const ConfigValues& conf = cls_get_config_values(hctx);
   const object_info_t& oi = cls_get_object_info(hctx);
 
   // bucket index transaction instrumentation
   const bool bitx_inst =
-    conf->rgw_bucket_index_transaction_instrumentation;
+    conf.rgw_bucket_index_transaction_instrumentation;
 
   CLS_LOG_BITX(bitx_inst, 10, "ENTERING %s for object oid=%s key=%s",
 	       __func__, oi.soid.oid.name.c_str(), oi.soid.get_key().c_str());
@@ -2559,7 +2560,7 @@ int rgw_dir_suggest_changes(cls_method_context_t hctx,
   }
 
   const uint64_t config_op_expiration =
-    conf->rgw_pending_bucket_index_op_expiration;
+    conf.rgw_pending_bucket_index_op_expiration;
 
   // priority order -- 1) bucket header, 2) global config, 3) DEFAULT;
   // a value of zero indicates go down the list
@@ -3047,7 +3048,7 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
     return -EINVAL;
   }
 
-  const size_t limit = cls_get_config(hctx)->osd_max_omap_entries_per_request;
+  const size_t limit = cls_get_config_values(hctx).osd_max_omap_entries_per_request;
   if (op.entries.size() > limit) {
     int r = -E2BIG;
     CLS_LOG(0, "ERROR: %s: got too many entries (%zu > %zu), returning %d",
@@ -4215,8 +4216,8 @@ static int rgw_user_usage_log_add(cls_method_context_t hctx, bufferlist *in, buf
     return -EINVAL;
   }
 
-  const ConfigProxy& conf = cls_get_config(hctx);
-  const bool key_transition = conf->rgw_usage_log_key_transition;
+  const ConfigValues& conf = cls_get_config_values(hctx);
+  const bool key_transition = conf.rgw_usage_log_key_transition;
 
   rgw_usage_log_info& info = op.info;
 
@@ -4336,8 +4337,8 @@ static int usage_iterate_range_by_user(cls_method_context_t hctx, uint64_t start
 {
   ceph_assert(!user.empty());
 
-  const ConfigProxy& conf = cls_get_config(hctx);
-  const bool key_transition = conf->rgw_usage_log_key_transition;
+  const ConfigValues& conf = cls_get_config_values(hctx);
+  const bool key_transition = conf.rgw_usage_log_key_transition;
 
   if (key_transition &&
       user.starts_with('0') &&
@@ -4523,8 +4524,8 @@ int rgw_user_usage_log_trim(cls_method_context_t hctx, bufferlist *in, bufferlis
 
   string iter;
   bool more;
-  const ConfigProxy& conf = cls_get_config(hctx);
-  usage_trim_param trim_param{false, conf->rgw_usage_log_key_transition};
+  const ConfigValues& conf = cls_get_config_values(hctx);
+  usage_trim_param trim_param{false, conf.rgw_usage_log_key_transition};
 
 #define MAX_USAGE_TRIM_ENTRIES 1000
   ret = usage_iterate_range(hctx, op.start_epoch, op.end_epoch, op.user, op.bucket, iter, MAX_USAGE_TRIM_ENTRIES, more, usage_log_trim_cb, (void *)&trim_param);
