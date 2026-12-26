@@ -16,6 +16,7 @@
 #define MON_NVMEOFGWMAP_H_
 #include <map>
 #include <iostream>
+#include <vector>
 #include "include/encoding.h"
 #include "include/utime.h"
 #include "common/debug.h"
@@ -57,6 +58,12 @@ public:
   uint64_t published_features = 0;
   static constexpr uint64_t FLAG_BEACONDIFF = (1<<0);
   uint64_t ever_enabled_features = 0;
+  // Set when pending OSDMap state contains a gateway blocklist that must be
+  // proposed in the same Paxos transaction as this NVMe-oF map.
+  bool osd_blocklist_pending = false;
+  entity_addrvec_t last_blocklist_addrs;
+  NvmeGwId last_blocklist_gw;
+  epoch_t last_blocklist_epoch = 0;
 
   std::map<NvmeGroupKey, NvmeGwMonStates>  created_gws;
 
@@ -212,6 +219,14 @@ public:
   int blocklist_gw(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     NvmeAnaGrpId ANA_groupid, epoch_t &epoch, bool failover);
+  void snapshot_gw_nonces(NvmeGwMonState& gw_state) const;
+  bool collect_gw_nonce_addrs(
+    const NvmeGwMonState& gw_state, entity_addrvec_t& addr_vect) const;
+  bool gw_nonces_blocklisted(const NvmeGwMonState& gw_state) const;
+  bool blocklist_complete(
+    const Blocklist_data& data, epoch_t last_osd_epoch) const;
+  bool osdmon_writeable() const;
+  bool reconcile_committed_blocklist(bool &propose_pending);
 
   void encode(ceph::buffer::list &bl, uint64_t features) const  {
     using ceph::encode;
