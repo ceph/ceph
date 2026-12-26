@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Lifecycle processing now uses much less memory on a versioned bucket
+          with many lifecycle rules for one prefix and many versions of the same
+          objects.

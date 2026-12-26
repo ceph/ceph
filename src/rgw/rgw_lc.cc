@@ -4,6 +4,7 @@
 #include <fmt/chrono.h>
 #include <string.h>
 #include <iostream>
+#include <list>
 #include <map>
 #include <algorithm>
 #include <tuple>
@@ -503,32 +504,35 @@ struct op_env {
 
   using LCWorker = RGWLC::LCWorker;
 
-  lc_op op;
+  const lc_op& op;
   rgw::sal::Driver* driver;
   LCWorker* worker;
   rgw::sal::Bucket* bucket;
-  LCObjsLister& ol;
 
-  op_env(lc_op& _op, rgw::sal::Driver* _driver, LCWorker* _worker,
-	 rgw::sal::Bucket* _bucket, LCObjsLister& _ol)
-    : op(_op), driver(_driver), worker(_worker), bucket(_bucket),
-      ol(_ol) {}
+  op_env(const lc_op& _op, rgw::sal::Driver* _driver, LCWorker* _worker,
+	 rgw::sal::Bucket* _bucket)
+    : op(_op), driver(_driver), worker(_worker), bucket(_bucket) {}
 }; /* op_env */
+
+// a listed object and what the lister knew about it; the same for every rule
+struct lc_obj_entry {
+  rgw_bucket_dir_entry obj;
+  bool may_have_more_versions;
+  uint64_t num_noncurrent;
+  ceph::real_time effective_mtime;
+};
 
 class LCRuleOp;
 
 struct lc_op_ctx {
   CephContext *cct;
   op_env env;
+  const lc_obj_entry& entry;
   rgw_bucket_dir_entry o;
-  boost::optional<std::string> next_key_name;
-  uint64_t num_noncurrent;
-  ceph::real_time effective_mtime;
 
   rgw::sal::Driver* driver;
   rgw::sal::Bucket* bucket;
-  lc_op& op; // ok--refers to expanded env.op
-  LCObjsLister& ol;
+  const lc_op& op;
 
   std::unique_ptr<rgw::sal::Object> obj;
   const DoutPrefixProvider *dpp;
@@ -538,15 +542,11 @@ struct lc_op_ctx {
   const RGWObjTags* cached_tags{nullptr};
   bool skip_update_olh{false};
 
-  lc_op_ctx(op_env& env, rgw_bucket_dir_entry& o,
-	    boost::optional<std::string> next_key_name,
-	    uint64_t num_noncurrent,
-	    ceph::real_time effective_mtime,
+  lc_op_ctx(const op_env& env, const lc_obj_entry& entry,
 	    const DoutPrefixProvider *dpp,
             LCBatchCounters* batch_counters)
-    : cct(env.driver->ctx()), env(env), o(o), next_key_name(next_key_name),
-      num_noncurrent(num_noncurrent), effective_mtime(effective_mtime),
-      driver(env.driver), bucket(env.bucket), op(env.op), ol(env.ol),
+    : cct(env.driver->ctx()), env(env), entry(entry), o(entry.obj),
+      driver(env.driver), bucket(env.bucket), op(env.op),
       dpp(dpp), batch_counters(batch_counters)
     {
       obj = bucket->get_object(o.key);
@@ -559,11 +559,6 @@ struct lc_op_ctx {
         obj_key.instance = "null";
       }
     }
-
-  bool next_has_same_name(const std::string& key_name) {
-    return (next_key_name && key_name.compare(
-	      boost::get<std::string>(next_key_name)) == 0);
-  }
 
 }; /* lc_op_ctx */
 
@@ -832,9 +827,6 @@ class LCOpRule {
   friend class LCOpAction;
 
   op_env env;
-  boost::optional<std::string> next_key_name;
-  uint64_t num_noncurrent;
-  ceph::real_time effective_mtime;
 
   std::vector<shared_ptr<LCOpFilter> > filters; // n.b., sharing ovhd
   std::vector<shared_ptr<LCOpAction> > actions;
@@ -850,31 +842,26 @@ public:
     return env.op;
   }
 
-  boost::optional<std::string> get_next_key_name() {
-    return next_key_name;
-  }
-
   std::vector<shared_ptr<LCOpAction>>& get_actions() {
     return actions;
   }
 
   void build();
-  void update();
 
-  LCOpAction* evaluate(rgw_bucket_dir_entry& o,
+  LCOpAction* evaluate(const lc_obj_entry& entry,
 		       const DoutPrefixProvider *dpp,
 		       const RGWObjTags* cached_tags,
-		       optional_yield y);
+		       optional_yield y) const;
   int execute(LCOpAction& action,
-	      rgw_bucket_dir_entry& o,
+	      const lc_obj_entry& entry,
 	      const DoutPrefixProvider *dpp,
 	      LCBatchCounters* batch_counters,
 	      const RGWObjTags* cached_tags,
 	      bool skip_update_olh,
-	      optional_yield y);
-  int process(rgw_bucket_dir_entry& o, const DoutPrefixProvider *dpp,
+	      optional_yield y) const;
+  int process(const lc_obj_entry& entry, const DoutPrefixProvider *dpp,
               LCBatchCounters* batch_counters, optional_yield y,
-              const RGWObjTags* cached_tags = nullptr);
+              const RGWObjTags* cached_tags = nullptr) const;
 }; /* LCOpRule */
 
 RGWLC::LCWorker::LCWorker(const DoutPrefixProvider* dpp, CephContext *cct,
@@ -1232,10 +1219,8 @@ public:
       return false;
     }
     if (o.is_delete_marker()) {
-      if (oc.next_has_same_name(o.key.name)) {
-        ldpp_dout(dpp, 7) << __func__ << "(): dm-check SAME: key=" << o.key
-                          << " next_key_name: %%" << *oc.next_key_name << "%%"
-                          << dendl;
+      if (oc.entry.may_have_more_versions) {
+        ldpp_dout(dpp, 7) << __func__ << "(): dm-check SAME: key=" << o.key << dendl;
         return false;
       }
 
@@ -1332,19 +1317,19 @@ public:
     }
 
     int expiration = oc.op.noncur_expiration;
-    bool is_expired = obj_has_expired(dpp, oc.cct, oc.effective_mtime, expiration,
+    bool is_expired = obj_has_expired(dpp, oc.cct, oc.entry.effective_mtime, expiration,
 				      exp_time);
     auto size_check_p = pass_size_limit_checks(dpp, y, oc);
-    auto newer_noncurrent_p = (oc.num_noncurrent > oc.op.newer_noncurrent);
+    auto newer_noncurrent_p = (oc.entry.num_noncurrent > oc.op.newer_noncurrent);
 
     ldpp_dout(dpp, 20) << __func__ << "(): key=" << o.key << ": is_expired="
 		       << is_expired << " " << ": num_noncurrent="
-		       << oc.num_noncurrent << " size_check_p: "
+		       << oc.entry.num_noncurrent << " size_check_p: "
 		       << size_check_p << " newer_noncurrent_p: "
 		       << newer_noncurrent_p << dendl;
 
     return is_expired &&
-      (oc.num_noncurrent > oc.op.newer_noncurrent) && size_check_p &&
+      (oc.entry.num_noncurrent > oc.op.newer_noncurrent) && size_check_p &&
       pass_object_lock_check(oc.driver, oc.obj.get(), dpp, y);
   }
 
@@ -1387,7 +1372,7 @@ public:
     }
     /* don't remove the delete marker if that would expose a non-current
      * version as current */
-    if (oc.next_has_same_name(o.key.name)) {
+    if (oc.entry.may_have_more_versions) {
       ldpp_dout(dpp, 20) << __func__ << "(): key=" << o.key
 			<< ": dm expiration would expose a non-current version, skipping "
 			<< dendl;
@@ -1741,7 +1726,7 @@ protected:
   }
 
   ceph::real_time get_effective_mtime(lc_op_ctx& oc) override {
-    return oc.effective_mtime;
+    return oc.entry.effective_mtime;
   }
 
   int perf_counter() const override { return l_rgw_lc_transition_noncurrent; }
@@ -1781,27 +1766,20 @@ void LCOpRule::build()
   }
 }
 
-void LCOpRule::update()
-{
-  next_key_name = env.ol.next_key_name();
-  num_noncurrent = env.ol.get_num_noncurrent();
-  effective_mtime = env.ol.get_prev_obj().meta.mtime;
-}
-
 /*
  * evaluate() and execute() each construct a fresh lc_op_ctx. If a
  * check() mutates ctx, those mutations are discarded before execute()
  * runs — check() implementations must not stash state in ctx.
  */
-LCOpAction* LCOpRule::evaluate(rgw_bucket_dir_entry& o,
+LCOpAction* LCOpRule::evaluate(const lc_obj_entry& entry,
 			       const DoutPrefixProvider *dpp,
 			       const RGWObjTags* cached_tags,
-			       optional_yield y)
+			       optional_yield y) const
 {
-  lc_op_ctx ctx(env, o, next_key_name, num_noncurrent, effective_mtime, dpp, nullptr);
+  lc_op_ctx ctx(env, entry, dpp, nullptr);
   ctx.cached_tags = cached_tags;
 
-  shared_ptr<LCOpAction> *selected = nullptr; // n.b., req'd by sharing
+  const shared_ptr<LCOpAction> *selected = nullptr; // n.b., req'd by sharing
   real_time exp;
 
   for (auto& a : actions) {
@@ -1836,7 +1814,7 @@ LCOpAction* LCOpRule::evaluate(rgw_bucket_dir_entry& o,
   }
 
   if (!cont) {
-    ldpp_dout(dpp, 20) << __func__ << "(): key=" << o.key
+    ldpp_dout(dpp, 20) << __func__ << "(): key=" << entry.obj.key
 		       << ": no rule match, skipping" << dendl;
     return nullptr;
   }
@@ -1845,41 +1823,41 @@ LCOpAction* LCOpRule::evaluate(rgw_bucket_dir_entry& o,
 }
 
 int LCOpRule::execute(LCOpAction& action,
-		      rgw_bucket_dir_entry& o,
+		      const lc_obj_entry& entry,
 		      const DoutPrefixProvider *dpp,
 		      LCBatchCounters* batch_counters,
 		      const RGWObjTags* cached_tags,
 		      bool skip_update_olh,
-		      optional_yield y)
+		      optional_yield y) const
 {
-  lc_op_ctx ctx(env, o, next_key_name, num_noncurrent, effective_mtime, dpp, batch_counters);
+  lc_op_ctx ctx(env, entry, dpp, batch_counters);
   ctx.cached_tags = cached_tags;
   ctx.skip_update_olh = skip_update_olh;
 
   int r = action.process(ctx, y);
   if (r < 0) {
     ldpp_dout(dpp, 0) << "ERROR: lifecycle action failed on "
-		      << env.bucket << ":" << o.key
+		      << env.bucket << ":" << entry.obj.key
 		      << " rule_id=" << env.op.id
 		      << " " << cpp_strerror(r) << dendl;
     return r;
   }
   ldpp_dout(dpp, 20) << "processed:" << env.bucket << ":"
-		     << o.key << dendl;
+		     << entry.obj.key << dendl;
   return 0;
 }
 
-int LCOpRule::process(rgw_bucket_dir_entry& o,
+int LCOpRule::process(const lc_obj_entry& entry,
 		      const DoutPrefixProvider *dpp,
 		      LCBatchCounters* batch_counters,
 		      optional_yield y,
-		      const RGWObjTags* cached_tags)
+		      const RGWObjTags* cached_tags) const
 {
-  auto* action = evaluate(o, dpp, cached_tags, y);
+  auto* action = evaluate(entry, dpp, cached_tags, y);
   if (!action) {
     return 0;
   }
-  return execute(*action, o, dpp, batch_counters, cached_tags, false, y);
+  return execute(*action, entry, dpp, batch_counters, cached_tags, false, y);
 }
 
 LCObjsLister::LCObjsLister(ILCBucketLister *_backend,
@@ -2150,6 +2128,11 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
    * install the scope guards.
    */
   size_t limit = cct->_conf.get_val<int64_t>("rgw_lc_max_wp_worker");
+
+  // each prefix's rules, shared by its coroutines. declared before the
+  // workpool so they outlive it, in a list so they never move
+  std::list<std::vector<LCOpRule>> rule_sets;
+
   auto workpool = ceph::async::spawn_throttle{yield, limit};
 
   auto perf_counters = rgw::lc_counters::get(bucket->get_name(), bucket_tenant);
@@ -2196,11 +2179,11 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
   rgw::sal::Zone* zone = driver->get_zone();
 
   auto pf = [&bucket_name, &batch_counters](const DoutPrefixProvider* dpp, optional_yield y,
-                           LCOpRule& op_rule, rgw_bucket_dir_entry& o,
+                           const LCOpRule& op_rule, const lc_obj_entry& entry,
                            const RGWObjTags* cached_tags) {
     ldpp_dout(dpp, 20)
-      << __func__ << "(): key=" << o.key << dendl;
-    int ret = op_rule.process(o, dpp, &batch_counters, y, cached_tags);
+      << __func__ << "(): key=" << entry.obj.key << dendl;
+    int ret = op_rule.process(entry, dpp, &batch_counters, y, cached_tags);
     if (ret < 0) {
       ldpp_dout(dpp, 20)
 	<< "ERROR: orule.process() returned ret=" << ret
@@ -2272,10 +2255,10 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
       return ret;
     }
 
-    std::vector<LCOpRule> rules;
+    auto& rules = rule_sets.emplace_back();
     rules.reserve(active_ops.size());
     for (auto* op : active_ops) {
-      op_env oenv(*op, driver, worker, bucket.get(), ol);
+      op_env oenv(*op, driver, worker, bucket.get());
       rules.emplace_back(oenv);
       rules.back().build(); // why can't ctor do it?
     }
@@ -2284,10 +2267,6 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
      * Buffer versions of the same key so versioned deletes can
      * skip redundant OLH updates via rgw::multi_delete::dispatch().
      */
-    struct lc_obj_entry {
-      rgw_bucket_dir_entry obj;
-      std::vector<LCOpRule> rules;
-    };
     std::vector<lc_obj_entry> key_group;
 
     auto flush_key_group = [&] {
@@ -2299,31 +2278,30 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
          */
         for (auto& entry : key_group) {
           // Spawn one coroutine per object to process all rules
-          workpool.spawn([&pf, &batch_counters, dpp=this,
-                          rules_copy=std::move(entry.rules),
-                          obj=std::move(entry.obj), bucket=bucket.get()]
+          workpool.spawn([pf, &batch_counters, &rules, dpp=this,
+                          entry=std::move(entry), bucket=bucket.get()]
                          (boost::asio::yield_context yield) mutable {
             // Fetch tags once per object if any rule needs them
             boost::optional<RGWObjTags> cached_tags;
             const RGWObjTags* cached_tags_ptr = nullptr;
-            if (std::any_of(rules_copy.begin(), rules_copy.end(),
+            if (std::any_of(rules.begin(), rules.end(),
                     [](const LCOpRule& r) { return r.needs_tags(); }))
-              cached_tags_ptr = fetch_obj_tags(dpp, bucket, obj,
+              cached_tags_ptr = fetch_obj_tags(dpp, bucket, entry.obj,
                                                cached_tags, yield);
 
-            for (auto& rule : rules_copy) {
+            for (const auto& rule : rules) {
               if (rule.needs_tags() &&
-                  !obj.is_delete_marker() &&
+                  !entry.obj.is_delete_marker() &&
                   cached_tags_ptr &&
                   !has_all_tags(rule.get_op(), *cached_tags_ptr)) {
                 continue;
               }
               if (rule.needs_tags() &&
-                  !obj.is_delete_marker() &&
+                  !entry.obj.is_delete_marker() &&
                   !cached_tags_ptr) {
                 continue;
               }
-              pf(dpp, yield, rule, obj, cached_tags_ptr);
+              pf(dpp, yield, rule, entry, cached_tags_ptr);
             }
             batch_counters.decrement_pending();
           });
@@ -2336,7 +2314,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
          */
         workpool.spawn(
             [dpp=this, group=std::move(key_group), bucket=bucket.get(),
-             &batch_counters]
+             &batch_counters, &rules]
             (boost::asio::yield_context yield) mutable {
 
               struct action_ref { LCOpAction* a; size_t ei, ri; };
@@ -2350,16 +2328,15 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
 
               for (size_t ei = 0; ei < group.size(); ++ei) {
                 auto& obj = group[ei].obj;
-                if (std::any_of(group[ei].rules.begin(),
-                        group[ei].rules.end(),
+                if (std::any_of(rules.begin(), rules.end(),
                         [](const LCOpRule& r) { return r.needs_tags(); }))
                   tags[ei].ptr = fetch_obj_tags(dpp, bucket, obj,
                                                 tags[ei].buf, yield);
                 bool has_del = false;
                 std::vector<action_ref> entry_non_dels;
-                entry_non_dels.reserve(group[ei].rules.size());
-                for (size_t ri = 0; ri < group[ei].rules.size(); ++ri) {
-                  auto& rule = group[ei].rules[ri];
+                entry_non_dels.reserve(rules.size());
+                for (size_t ri = 0; ri < rules.size(); ++ri) {
+                  const auto& rule = rules[ri];
                   if (rule.needs_tags() &&
                       !obj.is_delete_marker() &&
                       tags[ei].ptr &&
@@ -2370,7 +2347,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
                       !tags[ei].ptr)
                     continue;
                   auto* act = rule.evaluate(
-                      group[ei].obj, dpp, tags[ei].ptr, yield);
+                      group[ei], dpp, tags[ei].ptr, yield);
                   if (!act) continue;
                   if (act->is_delete()) {
                     /*
@@ -2393,8 +2370,8 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
               }
 
               for (auto& r : non_dels)
-                group[r.ei].rules[r.ri].execute(
-                    *r.a, group[r.ei].obj, dpp,
+                rules[r.ri].execute(
+                    *r.a, group[r.ei], dpp,
                     &batch_counters, tags[r.ei].ptr, false, yield);
 
               std::vector<rgw::multi_delete::Item> items;
@@ -2411,8 +2388,8 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
                   [&](const rgw::multi_delete::Item& item,
                       bool skip_olh, boost::asio::yield_context y) {
                     auto& r = dels[item.index];
-                    group[r.ei].rules[r.ri].execute(
-                        *r.a, group[r.ei].obj, dpp,
+                    rules[r.ri].execute(
+                        *r.a, group[r.ei], dpp,
                         &batch_counters, tags[r.ei].ptr, skip_olh, y);
                   },
                   [&](const rgw_obj_key& key, boost::asio::yield_context y) {
@@ -2450,10 +2427,10 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
 
       drop_skipped_key_group();
 
-      // Update all rules to capture current lister state before spawning
-      for (auto& rule : rules) {
-        rule.update();
-      }
+      // capture the lister's state for this object before it moves on
+      lc_obj_entry entry{obj, ol.next_key_name() == obj.key.name,
+                         ol.get_num_noncurrent(),
+                         ol.get_prev_obj().meta.mtime};
 
       // flush on key change, or at 1000 versions to bound memory
       if (!key_group.empty()
@@ -2461,7 +2438,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
               || key_group.size() >= 1000))
         flush_key_group();
 
-      key_group.push_back({obj, rules});
+      key_group.push_back(std::move(entry));
 
       total_objects_scanned++;
 
