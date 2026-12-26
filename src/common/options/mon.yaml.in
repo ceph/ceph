@@ -137,7 +137,7 @@ options:
   type: uint
   level: advanced
   default: 1
-  desc: ok-to-stop GW command checks that there are not more than this number of gateways
+  desc: Ok-to-stop GW command checks that there are not more than this number of gateways
     unavailable to process I/O.
   long_desc: This prevents all gateways being stopped at the same time during an upgrade.
     Set to 0 to disable this check.

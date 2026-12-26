@@ -5,7 +5,7 @@ options:
 - name: osd_numa_prefer_iface
   type: bool
   level: advanced
-  desc: prefer IP on network interface on same NUMA node as storage
+  desc: Prefer IP on network interface on same NUMA node as storage
   default: true
   see_also:
   - osd_numa_auto_affinity
@@ -14,14 +14,14 @@ options:
 - name: osd_numa_auto_affinity
   type: bool
   level: advanced
-  desc: automatically set affinity to NUMA node when storage and network match
+  desc: Automatically set affinity to NUMA node when storage and network match
   default: true
   flags:
   - startup
 - name: osd_numa_node
   type: int
   level: advanced
-  desc: set affinity to a NUMA node (-1 for none)
+  desc: Set affinity to a NUMA node (-1 for none)
   default: -1
   see_also:
   - osd_numa_auto_affinity
@@ -30,7 +30,7 @@ options:
 - name: set_keepcaps
   type: bool
   level: advanced
-  desc: set the keepcaps flag before changing UID, preserving the permitted capability set
+  desc: Retain process capabilities after startup when possible
   long_desc: When Ceph switches from root to the ceph UID, all capabilities in all sets are erased. If
     a component that is capability-aware needs a specific capability, the keepcaps flag maintains
     the permitted capability set, allowing the capabilities in the effective set to be activated as needed.
@@ -86,7 +86,7 @@ options:
 - name: osd_pool_migration_retry_interval
   type: float
   level: advanced
-  desc: how frequently to retry pool migration reservations after being denied (e.g., due
+  desc: How frequently to retry pool migration reservations after being denied (e.g., due
     to a full OSD)
   fmt_desc: The number of seconds a placement group waits before it retries a pool
     migration that was refused or stopped, for example because an OSD is too full.
@@ -99,7 +99,7 @@ options:
 - name: osd_backfill_retry_interval
   type: float
   level: advanced
-  desc: how frequently to retry backfill reservations after being denied (e.g., due
+  desc: How frequently to retry backfill reservations after being denied (e.g., due
     to a full OSD)
   fmt_desc: The number of seconds to wait before retrying backfill requests.
   default: 30
@@ -107,7 +107,7 @@ options:
 - name: osd_recovery_retry_interval
   type: float
   level: advanced
-  desc: how frequently to retry recovery reservations after being denied (e.g., due
+  desc: How frequently to retry recovery reservations after being denied (e.g., due
     to a full OSD)
   default: 30
   with_legacy: true
@@ -567,7 +567,7 @@ options:
 - name: osd_deep_scrub_randomize_ratio
   type: float
   level: advanced
-  desc: deprecated. Has no effect.
+  desc: Deprecated. Has no effect.
   default: 0.15
   with_legacy: true
 - name: osd_deep_scrub_stride
@@ -740,7 +740,7 @@ options:
 - name: osd_agent_max_ops
   type: int
   level: advanced
-  desc: maximum concurrent tiering operations for tiering agent
+  desc: Maximum concurrent tiering operations for tiering agent
   fmt_desc: The maximum number of simultaneous flushing ops per tiering agent
     in the high speed mode.
   default: 4
@@ -748,7 +748,7 @@ options:
 - name: osd_agent_max_low_ops
   type: int
   level: advanced
-  desc: maximum concurrent low-priority tiering operations for tiering agent
+  desc: Maximum concurrent low-priority tiering operations for tiering agent
   fmt_desc: The maximum number of simultaneous flushing ops per tiering agent
     in the low speed mode.
   default: 2
@@ -756,7 +756,7 @@ options:
 - name: osd_agent_min_evict_effort
   type: float
   level: advanced
-  desc: minimum effort to expend evicting clean objects
+  desc: Minimum effort to expend evicting clean objects
   default: 0.1
   min: 0
   max: 0.99
@@ -764,33 +764,33 @@ options:
 - name: osd_agent_quantize_effort
   type: float
   level: advanced
-  desc: size of quantize unit for eviction effort
+  desc: Size of quantize unit for eviction effort
   default: 0.1
   with_legacy: true
 - name: osd_agent_delay_time
   type: float
   level: advanced
-  desc: how long agent should sleep if it has no work to do
+  desc: How long agent should sleep if it has no work to do
   default: 5
   with_legacy: true
 # decay atime and hist histograms after how many objects go by
 - name: osd_agent_hist_halflife
   type: int
   level: advanced
-  desc: halflife of agent atime and temp histograms
+  desc: Halflife of agent atime and temp histograms
   default: 1000
   with_legacy: true
 # decay atime and hist histograms after how many objects go by
 - name: osd_agent_slop
   type: float
   level: advanced
-  desc: slop factor to avoid switching tiering flush and eviction mode
+  desc: Slop factor to avoid switching tiering flush and eviction mode
   default: 0.02
   with_legacy: true
 - name: osd_find_best_info_ignore_history_les
   type: bool
   level: dev
-  desc: ignore last_epoch_started value when peering AND PROBABLY LOSE DATA
+  desc: Ignore last_epoch_started value when peering AND PROBABLY LOSE DATA
   long_desc: THIS IS AN EXTREMELY DANGEROUS OPTION THAT SHOULD ONLY BE USED AT THE
     DIRECTION OF A DEVELOPER.  It makes peering ignore the last_epoch_started value
     when peering, which can allow the OSD to believe an OSD has an authoritative view
@@ -801,7 +801,7 @@ options:
 - name: osd_uuid
   type: uuid
   level: advanced
-  desc: uuid label for a new OSD
+  desc: UUID identifying this OSD
   fmt_desc: The universally unique identifier (UUID) for the Ceph OSD Daemon.
   note: The ``osd_uuid`` applies to a single Ceph OSD Daemon. The ``fsid``
     applies to the entire cluster.
@@ -811,7 +811,7 @@ options:
 - name: osd_data
   type: str
   level: advanced
-  desc: path to OSD data
+  desc: Filesystem path to the OSD data directory
   fmt_desc: The path to the OSDs data. You must create the directory when
     deploying Ceph. You should mount a drive for OSD data at this
     mount point. We do not recommend changing the default.
@@ -822,7 +822,7 @@ options:
 - name: osd_journal
   type: str
   level: advanced
-  desc: path to OSD journal (when FileStore backend is in use)
+  desc: Filesystem path to the OSD journal (legacy file journal)
   fmt_desc: The path to the OSD's journal. This may be a path to a file or a
     block device (such as a partition of an SSD). If it is a file,
     you must create the directory to contain it. We recommend using a
@@ -834,7 +834,7 @@ options:
 - name: osd_journal_size
   type: size
   level: advanced
-  desc: size of FileStore journal (in MiB)
+  desc: Size of FileStore journal (in MiB)
   fmt_desc: The size of the journal in megabytes.
   default: 5_K
   flags:
@@ -843,13 +843,13 @@ options:
 - name: osd_journal_flush_on_shutdown
   type: bool
   level: advanced
-  desc: flush FileStore journal contents during clean OSD shutdown
+  desc: Flush FileStore journal contents during clean OSD shutdown
   default: true
   with_legacy: true
 - name: osd_compact_on_start
   type: bool
   level: advanced
-  desc: compact OSD's object store's OMAP on start
+  desc: Compact OSD's object store's OMAP on start
   default: false
 # flags for specific control purpose during osd mount() process.
 # e.g., can be 1 to skip over replaying journal
@@ -859,7 +859,7 @@ options:
 - name: osd_os_flags
   type: uint
   level: dev
-  desc: flags to skip filestore omap or journal initialization
+  desc: Flags to skip filestore omap or journal initialization
   default: 0
 - name: osd_max_write_size
   type: size
@@ -874,7 +874,7 @@ options:
 - name: osd_max_pgls
   type: uint
   level: advanced
-  desc: maximum number of results when listing objects in a pool
+  desc: Maximum number of results when listing objects in a pool
   fmt_desc: The maximum number of placement groups to list. A client
     requesting a large number can tie up the Ceph OSD Daemon.
   default: 1_K
@@ -891,19 +891,19 @@ options:
 - name: osd_client_message_cap
   type: uint
   level: advanced
-  desc: maximum number of in-flight client requests
+  desc: Maximum number of in-flight client requests
   default: 256
   with_legacy: true
 - name: osd_crush_update_on_start
   type: bool
   level: advanced
-  desc: update OSD CRUSH location on startup
+  desc: Update OSD CRUSH location on startup
   default: true
   with_legacy: true
 - name: osd_class_update_on_start
   type: bool
   level: advanced
-  desc: set OSD device class on startup
+  desc: Set OSD device class on startup
   default: true
   with_legacy: true
 - name: osd_crush_initial_weight
@@ -923,7 +923,7 @@ options:
 - name: osd_allow_recovery_below_min_size
   type: bool
   level: dev
-  desc: allow replicated pools to recover with < min_size active members
+  desc: Allow replicated pools to recover with < min_size active members
   default: true
   services:
   - osd
@@ -1091,7 +1091,7 @@ options:
 - name: osd_op_queue
   type: str
   level: advanced
-  desc: which operation priority queue algorithm to use
+  desc: Which operation priority queue algorithm to use
   long_desc: This sets the type of queue to be used for prioritizing ops within each
     OSD. Both queues feature a strict sub-queue which is dequeued before the normal
     queue. The normal queue is different between implementations. WeightedPriorityQueue
@@ -1313,8 +1313,8 @@ options:
 - name: osd_mclock_scheduler_anticipation_timeout
   type: float
   level: advanced
-  desc: mclock anticipation timeout in seconds
-  long_desc: the amount of time that mclock waits until the unused resource is forfeited
+  desc: Mclock anticipation timeout in seconds
+  long_desc: The amount of time that mclock waits until the unused resource is forfeited
   default: 0
 - name: osd_mclock_max_sequential_bandwidth_hdd
   type: size
@@ -1726,7 +1726,7 @@ options:
 - name: osd_extblkdev_plugins
   type: str
   level: advanced
-  desc: extended block device plugins to load, provide compression feedback at runtime
+  desc: Extended block device plugins to load, provide compression feedback at runtime
   default: vdo fcm
   flags:
   - startup
