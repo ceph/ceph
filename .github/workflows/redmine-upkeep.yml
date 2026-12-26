@@ -45,6 +45,10 @@ on:
 jobs:
   redmine-upkeep:
     runs-on: ubuntu-latest
+    # Secrets come from the ci-secrets environment, which only main can use.
+    environment:
+      name: ci-secrets
+      deployment: false
     if: >
         github.repository == 'ceph/ceph' &&
         (github.event_name != 'pull_request_target' || github.event.action == 'closed')
@@ -136,6 +140,10 @@ jobs:
 
   redmine-upkeep-pr-sync:
     runs-on: ubuntu-latest
+    # Secrets come from the ci-secrets environment, which only main can use.
+    environment:
+      name: ci-secrets
+      deployment: false
     if: >
         github.repository == 'ceph/ceph' &&
         github.event_name == 'pull_request_target' &&
