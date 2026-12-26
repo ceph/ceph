@@ -1045,7 +1045,7 @@ PrimaryLogPG::get_pgls_filter(bufferlist::const_iterator& iter)
 
     const std::string class_name = type.substr(0, dot);
     const std::string filter_name = type.substr(dot + 1);
-    ClassHandler::ClassData *cls = NULL;
+    ClassHandler::ClassData *cls = nullptr;
     int r = ClassHandler::get_instance().open_class(class_name, &cls);
     if (r != 0) {
       derr << "Error opening class '" << class_name << "': "
@@ -1058,7 +1058,7 @@ PrimaryLogPG::get_pgls_filter(bufferlist::const_iterator& iter)
     }
 
     ClassHandler::ClassFilter *class_filter = cls->get_filter(filter_name);
-    if (class_filter == NULL) {
+    if (class_filter == nullptr) {
       derr << "Error finding filter '" << filter_name << "' in class "
            << class_name << dendl;
       return { -EINVAL, nullptr };
@@ -3131,7 +3131,7 @@ PrimaryLogPG::cache_result_t PrimaryLogPG::maybe_handle_manifest_detail(
 	if (p.second.is_missing()) {
 	  auto m = op->get_req<MOSDOp>();
 	  const object_locator_t oloc = m->get_object_locator();
-	  promote_object(obc, obc->obs.oi.soid, oloc, op, NULL);
+          promote_object(obc, obc->obs.oi.soid, oloc, op, nullptr);
 	  return cache_result_t::BLOCKED_PROMOTE;
 	}
       }
@@ -3498,7 +3498,7 @@ struct C_ProxyChunkRead : public Context {
   C_ProxyChunkRead(PrimaryLogPG *p, hobject_t o, epoch_t lpr,
 		   const PrimaryLogPG::ProxyReadOpRef& prd)
     : pg(p), oid(o), last_peering_reset(lpr),
-      tid(0), prdop(prd), start(ceph_clock_now()), obj_op(NULL)
+      tid(0), prdop(prd), start(ceph_clock_now()), obj_op(nullptr)
   {}
   void finish(int r) override {
     if (prdop->canceled)
@@ -3598,7 +3598,7 @@ void PrimaryLogPG::do_proxy_read(OpRequestRef op, ObjectContextRef obc)
 				     prdop);
   ceph_tid_t tid = osd->objecter->read(
     soid.oid, oloc, obj_op,
-    m->get_snapid(), NULL,
+    m->get_snapid(), nullptr,
     flags, new C_OnFinisher(fin, osd->get_objecter_finisher(get_pg_shard())),
     &prdop->user_version,
     &prdop->data_offset,
@@ -3807,7 +3807,7 @@ void PrimaryLogPG::do_proxy_chunked_op(OpRequestRef op, const hobject_t& missing
 				       ObjectContextRef obc, bool write_ordered)
 {
   MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
-  OSDOp *osd_op = NULL;
+  OSDOp *osd_op = nullptr;
   for (unsigned int i = 0; i < m->ops.size(); i++) {
     osd_op = &m->ops[i];
     uint64_t cursor = osd_op->op.extent.offset;
@@ -4082,7 +4082,7 @@ ObjectContextRef PrimaryLogPG::get_prev_clone_obc(ObjectContextRef obc)
     hobject_t cid = obc->obs.oi.soid;
     object_ref_delta_t refs;
     cid.snap = *s_iter;
-    ObjectContextRef cobc = get_object_context(cid, false, NULL);
+    ObjectContextRef cobc = get_object_context(cid, false, nullptr);
     ceph_assert(cobc);
     return cobc;
   }
@@ -4097,7 +4097,7 @@ void PrimaryLogPG::dec_refcount(const hobject_t& soid, const object_ref_delta_t&
     while (dec_ref_count < 0) {
       dout(10) << __func__ << ": decrement reference on offset oid: " << p->first << dendl;
       refcount_manifest(soid, p->first, 
-			refcount_t::DECREMENT_REF, NULL, std::nullopt);
+                        refcount_t::DECREMENT_REF, nullptr, std::nullopt);
       dec_ref_count++;
     }
   }
@@ -4114,7 +4114,7 @@ void PrimaryLogPG::get_adjacent_clones(ObjectContextRef src_obc,
     -> ObjectContextRef {
     hobject_t cid = oi.soid;
     cid.snap = (iter == snapset.clones.end()) ? snapid_t(CEPH_NOSNAP) : *iter;
-    ObjectContextRef obc = get_object_context(cid, false, NULL);
+    ObjectContextRef obc = get_object_context(cid, false, nullptr);
     ceph_assert(obc);
     return obc;
   };
@@ -4182,7 +4182,7 @@ bool PrimaryLogPG::inc_refcount_by_set(OpContext* ctx, object_manifest_t& set_ch
 	hobject_t tgt = p->first;
 	ctx->register_on_commit(
 	    [src, tgt, this](){
-	      refcount_manifest(src, tgt, refcount_t::DECREMENT_REF, NULL, std::nullopt);
+              refcount_manifest(src, tgt, refcount_t::DECREMENT_REF, nullptr, std::nullopt);
 	    });
       }
     }
@@ -4246,7 +4246,7 @@ void PrimaryLogPG::dec_all_refcount_manifest(const object_info_t& oi, OpContext*
     object_ref_delta_t refs;
     ObjectContextRef obc_l, obc_g, obc;
     /* in trim_object, oi and ctx can have different oid */
-    obc = get_object_context(oi.soid, false, NULL);
+    obc = get_object_context(oi.soid, false, nullptr);
     ceph_assert(obc);
     get_adjacent_clones(obc, obc_l, obc_g);
     oi.manifest.calc_refs_to_drop_on_removal(
@@ -4267,7 +4267,7 @@ void PrimaryLogPG::dec_all_refcount_manifest(const object_info_t& oi, OpContext*
     ctx->register_on_commit(
       [oi, this](){
 	refcount_manifest(oi.soid, oi.manifest.redirect_target, 
-			  refcount_t::DECREMENT_REF, NULL, std::nullopt);
+                          refcount_t::DECREMENT_REF, nullptr, std::nullopt);
       });
   }
 }
@@ -4310,7 +4310,7 @@ ceph_tid_t PrimaryLogPG::refcount_manifest(hobject_t src_soid, hobject_t tgt_soi
   }
 
   object_locator_t oloc(tgt_soid);
-  ObjectContextRef src_obc = get_object_context(src_soid, false, NULL);
+  ObjectContextRef src_obc = get_object_context(src_soid, false, nullptr);
   ceph_assert(src_obc);
   auto tid = osd->objecter->mutate(
     tgt_soid.oid, oloc, obj_op, SnapContext(),
@@ -4376,7 +4376,7 @@ void PrimaryLogPG::do_proxy_chunked_read(OpRequestRef op, ObjectContextRef obc, 
 
   ceph_tid_t tid = osd->objecter->read(
     soid.oid, oloc, obj_op,
-    m->get_snapid(), NULL,
+    m->get_snapid(), nullptr,
     flags, new C_OnFinisher(fin, osd->get_objecter_finisher(get_pg_shard())),
     &prdop->user_version,
     &prdop->data_offset,
@@ -4390,7 +4390,7 @@ void PrimaryLogPG::do_proxy_chunked_read(OpRequestRef op, ObjectContextRef obc, 
 bool PrimaryLogPG::can_proxy_chunked_read(OpRequestRef op, ObjectContextRef obc)
 {
   MOSDOp *m = static_cast<MOSDOp*>(op->get_nonconst_req());
-  OSDOp *osd_op = NULL;
+  OSDOp *osd_op = nullptr;
   bool ret = true;
   for (unsigned int i = 0; i < m->ops.size(); i++) {
     osd_op = &m->ops[i];
@@ -4450,7 +4450,7 @@ void PrimaryLogPG::finish_proxy_write(hobject_t oid, ceph_tid_t tid, int r)
   if (q == in_progress_proxy_ops.end()) {
     dout(10) << __func__ << " no in_progress_proxy_ops found" << dendl;
     delete pwop->ctx;
-    pwop->ctx = NULL;
+    pwop->ctx = nullptr;
     return;
   }
   list<OpRequestRef>& in_progress_op = q->second;
@@ -4467,7 +4467,7 @@ void PrimaryLogPG::finish_proxy_write(hobject_t oid, ceph_tid_t tid, int r)
                         pwop->op) != in_progress_op.end()) {
     if (pwop->ctx)
       delete pwop->ctx;
-    pwop->ctx = NULL;
+    pwop->ctx = nullptr;
     dout(20) << __func__ << " " << oid << " tid " << tid
             << " in_progress_op size: "
             << in_progress_op.size() << dendl;
@@ -4477,7 +4477,7 @@ void PrimaryLogPG::finish_proxy_write(hobject_t oid, ceph_tid_t tid, int r)
   osd->logger->inc(l_osd_tier_proxy_write);
 
   auto m = pwop->op->get_req<MOSDOp>();
-  ceph_assert(m != NULL);
+  ceph_assert(m != nullptr);
 
   if (!pwop->sent_reply) {
     // send commit.
@@ -4494,7 +4494,7 @@ void PrimaryLogPG::finish_proxy_write(hobject_t oid, ceph_tid_t tid, int r)
   }
 
   delete pwop->ctx;
-  pwop->ctx = NULL;
+  pwop->ctx = nullptr;
 }
 
 void PrimaryLogPG::cancel_proxy_write(ProxyWriteOpRef pwop,
@@ -4507,7 +4507,7 @@ void PrimaryLogPG::cancel_proxy_write(ProxyWriteOpRef pwop,
   if (pwop->objecter_tid) {
     tids->push_back(pwop->objecter_tid);
     delete pwop->ctx;
-    pwop->ctx = NULL;
+    pwop->ctx = nullptr;
     proxywrite_ops.erase(pwop->objecter_tid);
     pwop->objecter_tid = 0;
   }
@@ -5106,7 +5106,7 @@ void PrimaryLogPG::do_backfill(OpRequestRef op)
 	m->op == MOSDPGBackfill::OP_BACKFILL_PROGRESS,
 	t);
 
-      int tr = osd->store->queue_transaction(ch, std::move(t), NULL);
+      int tr = osd->store->queue_transaction(ch, std::move(t), nullptr);
       ceph_assert(tr == 0);
     }
     break;
@@ -5166,7 +5166,7 @@ void PrimaryLogPG::do_backfill_remove(OpRequestRef op)
     }
     remove_snap_mapped_object(t, p.first);
   }
-  int r = osd->store->queue_transaction(ch, std::move(t), NULL);
+  int r = osd->store->queue_transaction(ch, std::move(t), nullptr);
   ceph_assert(r == 0);
 }
 
@@ -5174,10 +5174,10 @@ int PrimaryLogPG::trim_object(
   bool first, const hobject_t &coid, snapid_t snap_to_trim,
   PrimaryLogPG::OpContextUPtr *ctxp)
 {
-  *ctxp = NULL;
+  *ctxp = nullptr;
 
   // load clone info
-  ObjectContextRef obc = get_object_context(coid, false, NULL);
+  ObjectContextRef obc = get_object_context(coid, false, nullptr);
   if (!obc || !obc->ssc || !obc->ssc->exists) {
     osd->clog->error() << __func__ << ": Can not trim " << coid
       << " repair needed " << (obc ? "(no obc->ssc or !exists)" : "(no obc)");
@@ -6912,7 +6912,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  break;
 	}
 	if (oi.is_dirty()) {
-	  result = start_flush(ctx->op, ctx->obc, false, NULL, std::nullopt);
+          result = start_flush(ctx->op, ctx->obc, false, nullptr, std::nullopt);
 	  if (result == -EINPROGRESS)
 	    result = -EAGAIN;
 	} else {
@@ -8080,7 +8080,7 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	}
 
 	if (oi.is_dirty() || !obs.oi.has_manifest()) {
-	  result = start_flush(ctx->op, ctx->obc, true, NULL, std::nullopt, true);
+          result = start_flush(ctx->op, ctx->obc, true, nullptr, std::nullopt, true);
 	  if (result == -EINPROGRESS)
 	    result = -EAGAIN;
 	} else {
@@ -10274,10 +10274,10 @@ void PrimaryLogPG::_copy_some(ObjectContextRef obc, CopyOpRef cop)
     // list snaps too.
     ceph_assert(cop->src.snap == CEPH_NOSNAP);
     ObjectOperation op;
-    op.list_snaps(&cop->results.snapset, NULL);
+    op.list_snaps(&cop->results.snapset, nullptr);
     ceph_tid_t tid = osd->objecter->read(cop->src.oid, cop->oloc, op,
-				    CEPH_SNAPDIR, NULL,
-				    flags, gather.new_sub(), NULL);
+                                    CEPH_SNAPDIR, nullptr,
+                                    flags, gather.new_sub(), nullptr);
     cop->objecter_tid2 = tid;
   }
 
@@ -10310,11 +10310,11 @@ void PrimaryLogPG::_copy_some(ObjectContextRef obc, CopyOpRef cop)
 				       osd->get_objecter_finisher(get_pg_shard())));
 
   ceph_tid_t tid = osd->objecter->read(cop->src.oid, cop->oloc, op,
-				  cop->src.snap, NULL,
+                                  cop->src.snap, nullptr,
 				  flags,
 				  gather.new_sub(),
 				  // discover the object version if we don't know it yet
-				  cop->results.user_version ? NULL : &cop->results.user_version);
+                                  cop->results.user_version ? nullptr : &cop->results.user_version);
   fin->tid = tid;
   cop->objecter_tid = tid;
   gather.activate();
@@ -10362,7 +10362,7 @@ void PrimaryLogPG::_copy_some_manifest(ObjectContextRef obc, CopyOpRef cop, uint
     uint64_t length = manifest->chunk_map[iter->first].length;
     hobject_t soid = manifest->chunk_map[iter->first].oid;
     object_locator_t oloc(soid);
-    CopyCallback * cb = NULL;
+    CopyCallback * cb = nullptr;
     CopyOpRef sub_cop(std::make_shared<CopyOp>(cb, ObjectContextRef(), cop->src, oloc,
 		       cop->results.user_version, cop->flags, cop->mirror_snapset,
 		       cop->src_obj_fadvise_flags, cop->dest_obj_fadvise_flags));
@@ -10393,11 +10393,11 @@ void PrimaryLogPG::_copy_some_manifest(ObjectContextRef obc, CopyOpRef cop, uint
 
     ceph_tid_t tid = osd->objecter->read(
       soid.oid, oloc, op,
-      sub_cop->src.snap, NULL,
+      sub_cop->src.snap, nullptr,
       flags,
       new C_OnFinisher(fin, osd->get_objecter_finisher(get_pg_shard())),
       // discover the object version if we don't know it yet
-      sub_cop->results.user_version ? NULL : &sub_cop->results.user_version);
+      sub_cop->results.user_version ? nullptr : &sub_cop->results.user_version);
     fin->tid = tid;
     sub_cop->objecter_tid = tid;
 
@@ -12006,7 +12006,7 @@ int PrimaryLogPG::start_flush(
       ceph::real_clock::from_ceph_timespec(oi.mtime),
       (CEPH_OSD_FLAG_IGNORE_OVERLAY |
        CEPH_OSD_FLAG_ENFORCE_SNAPC),
-      NULL /* no callback, we'll rely on the ordering w.r.t the next op */);
+      nullptr /* no callback, we'll rely on the ordering w.r.t the next op */);
   }
 
   FlushOpRef fop(std::make_shared<FlushOp>());
@@ -12334,7 +12334,7 @@ void PrimaryLogPG::cancel_cls_gather(map<hobject_t,CLSGatherOp>::iterator iter, 
   }
   cgop.objecter_tids.clear();
   close_op_ctx(cgop.ctx);
-  cgop.ctx = NULL;
+  cgop.ctx = nullptr;
   if (requeue) {
     if (cgop.op)
       requeue_op(cgop.op, OpWaitingList::IN_PROGRESS);
@@ -12686,7 +12686,7 @@ void PrimaryLogPG::submit_log_entries(
       };
       t.register_on_commit(
 	new OnComplete{this, rep_tid, get_osdmap_epoch()});
-      int r = osd->store->queue_transaction(ch, std::move(t), NULL);
+      int r = osd->store->queue_transaction(ch, std::move(t), nullptr);
       ceph_assert(r == 0);
       op_applied(info.last_update);
     });
@@ -12876,7 +12876,7 @@ ObjectContextRef PrimaryLogPG::create_object_context(const object_info_t& oi,
 						     SnapSetContext *ssc)
 {
   ObjectContextRef obc(object_contexts.lookup_or_create(oi.soid));
-  ceph_assert(obc->destructor_callback == NULL);
+  ceph_assert(obc->destructor_callback == nullptr);
   obc->destructor_callback = new C_PG_ObjectContext(this, obc.get());
   obc->obs.oi = oi;
   obc->obs.exists = false;
@@ -12980,7 +12980,7 @@ ObjectContextRef PrimaryLogPG::get_object_context(
   }
 
   // XXX: Caller doesn't expect this
-  if (obc->ssc == NULL) {
+  if (obc->ssc == nullptr) {
     derr << __func__ << ": obc->ssc not available, not returning context" << dendl;
     return ObjectContextRef();   // -ENOENT!
   }
@@ -13318,7 +13318,7 @@ SnapSetContext *PrimaryLogPG::get_snapset_context(
     if (can_create || p->second->exists) {
       ssc = p->second;
     } else {
-      return NULL;
+      return nullptr;
     }
   } else {
     bufferlist bv;
@@ -13328,26 +13328,28 @@ SnapSetContext *PrimaryLogPG::get_snapset_context(
 	r = pgbackend->objects_get_attr(oid.get_head(), SS_ATTR, &bv);
       }
       if (r < 0 && !can_create)
-	return NULL;
+        return nullptr;
     } else {
       auto it_ss = attrs->find(SS_ATTR);
       ceph_assert(it_ss != attrs->end());
       bv = it_ss->second;
     }
-    ssc = new SnapSetContext(oid.get_snapdir());
-    _register_snapset_context(ssc);
+    // decode before registering the new context: if failing, no context
+    // should be left for later calls to find
+    SnapSet snapset;
     if (bv.length()) {
       bufferlist::const_iterator bvp = bv.begin();
       try {
-	ssc->snapset.decode(bvp);
+        snapset.decode(bvp);
       } catch (const ceph::buffer::error& e) {
         dout(0) << __func__ << " Can't decode snapset: " << e.what() << dendl;
-	return NULL;
+        return nullptr;
       }
-      ssc->exists = true;
-    } else {
-      ssc->exists = false;
     }
+    ssc = new SnapSetContext(oid.get_snapdir());
+    ssc->snapset = std::move(snapset);
+    ssc->exists = (bv.length() > 0);
+    _register_snapset_context(ssc);
   }
   ceph_assert(ssc);
   ssc->ref++;
@@ -15595,7 +15597,7 @@ uint64_t PrimaryLogPG::recover_backfill(
     if (new_last_backfill > pinfo.last_backfill) {
       recovery_state.update_peer_last_backfill(bt, new_last_backfill);
       epoch_t e = get_osdmap_epoch();
-      MOSDPGBackfill *m = NULL;
+      MOSDPGBackfill *m = nullptr;
       if (pinfo.last_backfill.is_max()) {
         m = new MOSDPGBackfill(
 	  MOSDPGBackfill::OP_BACKFILL_FINISH,
@@ -17752,7 +17754,7 @@ void PrimaryLogPG::agent_setup()
 void PrimaryLogPG::agent_clear()
 {
   agent_stop();
-  agent_state.reset(NULL);
+  agent_state.reset(nullptr);
 }
 
 // Return false if no objects operated on since start of object hash space
@@ -17820,7 +17822,7 @@ bool PrimaryLogPG::agent_work(int start_max, int agent_flush_quota)
       osd->logger->inc(l_osd_agent_skip);
       continue;
     }
-    ObjectContextRef obc = get_object_context(*p, false, NULL);
+    ObjectContextRef obc = get_object_context(*p, false, nullptr);
     if (!obc) {
       // we didn't flush; we may miss something here.
       dout(20) << __func__ << " skip (no obc) " << *p << dendl;
@@ -18013,7 +18015,7 @@ bool PrimaryLogPG::agent_maybe_flush(ObjectContextRef& obc)
   };
 
   int result = start_flush(
-    OpRequestRef(), obc, false, NULL,
+    OpRequestRef(), obc, false, nullptr,
     on_flush);
   if (result != -EINPROGRESS) {
     on_flush();
@@ -18699,7 +18701,7 @@ boost::statechart::result PrimaryLogPG::AwaitAsyncWork::react(const DoSnapWork&)
 			 << pg->info.purged_snaps << ", snap_trimq now "
 			 << pg->snap_trimq << dendl;
 
-      int tr = pg->osd->store->queue_transaction(pg->ch, std::move(t), NULL);
+      int tr = pg->osd->store->queue_transaction(pg->ch, std::move(t), nullptr);
       ceph_assert(tr == 0);
 
       pg->recovery_state.share_pg_info();

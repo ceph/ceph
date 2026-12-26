@@ -239,7 +239,7 @@ public:
     osd_reqid_t reqid;
 
     ProxyWriteOp(OpRequestRef _op, hobject_t oid, std::vector<OSDOp>& _ops, osd_reqid_t _reqid)
-      : ctx(NULL), op(_op), soid(oid),
+      : ctx(nullptr), op(_op), soid(oid),
         objecter_tid(0), ops(_ops),
 	user_version(0), sent_reply(false),
 	canceled(false),
@@ -388,7 +388,7 @@ public:
   }
   void queue_transactions(std::vector<ObjectStore::Transaction>& tls,
 			  OpRequestRef op) override {
-    osd->store->queue_transactions(ch, tls, op, NULL);
+    osd->store->queue_transactions(ch, tls, op, nullptr);
   }
   epoch_t get_interval_start_epoch() const override {
     return info.history.same_interval_since;
@@ -815,7 +815,7 @@ public:
       bytes_written(0), bytes_read(0), user_at_version(0),
       current_osd_subop_num(0),
       obc(obc),
-      reply(NULL), pg(_pg),
+      reply(nullptr), pg(_pg),
       num_read(0),
       num_write(0),
       sent_reply(false),
@@ -828,13 +828,13 @@ public:
     }
     OpContext(OpRequestRef _op, osd_reqid_t _reqid,
               std::vector<OSDOp>* _ops, PrimaryLogPG *_pg) :
-      op(_op), reqid(_reqid), ops(_ops), obs(NULL), snapset(0),
+      op(_op), reqid(_reqid), ops(_ops), obs(nullptr), snapset(0),
       modify(false), user_modify(false), undirty(false), cache_operation(false),
       ignore_cache(false), ignore_log_op_stats(false), update_log_only(false),
       pool_migration(false),
       bytes_written(0), bytes_read(0), user_at_version(0),
       current_osd_subop_num(0),
-      reply(NULL), pg(_pg),
+      reply(nullptr), pg(_pg),
       num_read(0),
       num_write(0),
       inflightreads(0),
@@ -1109,7 +1109,7 @@ protected:
 			  ObjectContextRef *pobc,
 			  bool can_create,
 			  bool map_snapid_to_clone=false,
-			  hobject_t *missing_oid=NULL);
+                          hobject_t *missing_oid=nullptr);
 
   void add_object_context_to_pg_stat(ObjectContextRef obc, pg_stat_t *stat);
 
@@ -1612,7 +1612,7 @@ protected:
   // -- proxyread --
   std::map<ceph_tid_t, ProxyReadOpRef> proxyread_ops;
 
-  void do_proxy_read(OpRequestRef op, ObjectContextRef obc = NULL);
+  void do_proxy_read(OpRequestRef op, ObjectContextRef obc = nullptr);
   void finish_proxy_read(hobject_t oid, ceph_tid_t tid, int r);
   void cancel_proxy_read(ProxyReadOpRef prdop, std::vector<ceph_tid_t> *tids);
 
@@ -1621,7 +1621,7 @@ protected:
   // -- proxywrite --
   std::map<ceph_tid_t, ProxyWriteOpRef> proxywrite_ops;
 
-  void do_proxy_write(OpRequestRef op, ObjectContextRef obc = NULL);
+  void do_proxy_write(OpRequestRef op, ObjectContextRef obc = nullptr);
   void finish_proxy_write(hobject_t oid, ceph_tid_t tid, int r);
   void cancel_proxy_write(ProxyWriteOpRef pwop, std::vector<ceph_tid_t> *tids);
 
