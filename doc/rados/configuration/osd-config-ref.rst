@@ -2,6 +2,10 @@
  OSD Config Reference
 ======================
 
+.. meta::
+   :description: Ceph OSD options for scrubbing, operation queues, mClock QoS, backfill, OSD maps, recovery and cache tiering, with how mClock reservations, limits and weights work.
+   :ceph-page-type: reference
+
 .. index:: OSD; configuration
 
 You can configure Ceph OSD Daemons in the Ceph configuration file (or in recent

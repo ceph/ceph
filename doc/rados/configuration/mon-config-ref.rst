@@ -4,6 +4,10 @@
  Monitor Config Reference
 ==========================
 
+.. meta::
+   :description: Ceph Monitor options for initial members, the data store, synchronization, clock drift, pool deletion and store backups, with background on quorum, cluster maps and full ratios.
+   :ceph-page-type: reference
+
 Understanding how to configure a :term:`Ceph Monitor` is an important part of
 building a reliable :term:`Ceph Storage Cluster`. **All Ceph Storage Clusters
 have at least one Monitor**. The Monitor complement usually remains fairly

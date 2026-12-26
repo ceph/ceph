@@ -2,6 +2,10 @@
  RocksDB Config Reference
 ============================
 
+.. meta::
+   :description: The sharded RocksDB block cache of BlueStore OSDs: its shard count option, performance counters, commands that show and reset shard statistics, and how to detect thrashing.
+   :ceph-page-type: reference
+
 .. note:: As of the Tentacle release, two Ceph services use RocksDB: Monitors and OSDs.
    This document focuses on OSD's RocksDB.
 

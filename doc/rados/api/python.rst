@@ -4,6 +4,10 @@
  Librados (Python)
 ===================
 
+.. meta::
+   :description: The rados Python module, a wrapper for librados: its Rados, Ioctx, Object and other classes, with example code to connect, manage pools, and read and write objects and XATTRs.
+   :ceph-page-type: reference
+
 The ``rados`` module is a thin Python wrapper for ``librados``.
 
 Installation

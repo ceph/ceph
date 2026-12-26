@@ -4,6 +4,10 @@
  Ceph SQLite VFS
 ================
 
+.. meta::
+   :description: The Ceph SQLite VFS (libcephsqlite), which stores SQLite databases in RADOS: how to load it, database URIs, user capabilities, tuning PRAGMAs, locks, corruption risks and statistics.
+   :ceph-page-type: reference
+
 This `SQLite VFS`_ may be used for storing and accessing a `SQLite`_ database
 backed by RADOS. This allows you to fully decentralize your database using
 Ceph's object store for improved availability, accessibility, and use of

@@ -4,6 +4,10 @@
  CephX Config Reference
 ========================
 
+.. meta::
+   :description: Enable or disable CephX authentication, upgrade CephX keys to the aes256k cipher and rotate them, and look up the keyring, message signature and ticket lifetime options.
+   :ceph-page-type: procedure
+
 The CephX protocol is enabled by default. The cryptographic authentication that
 CephX provides has some computational costs, though they should generally be
 quite low. If the network environment connecting your client and server hosts

@@ -4,6 +4,10 @@
 Ceph RESTful API
 ================
 
+.. meta::
+   :description: The Ceph RESTful API that the Manager dashboard module provides: its endpoints with their parameters and responses, base URL, token authentication and per-endpoint versioning.
+   :ceph-page-type: reference
+
 Introduction
 ============
 The **Ceph RESTful API** (henceforth **Ceph API**) is provided by the

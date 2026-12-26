@@ -4,6 +4,10 @@
  Pool, PG and CRUSH Config Reference
 ======================================
 
+.. meta::
+   :description: Pool, PG and CRUSH options: the defaults for new pools, such as replica size, PG count and CRUSH rule, and PG limits, warnings and log lengths, with an example configuration file.
+   :ceph-page-type: reference
+
 .. index:: pools; configuration
 
 The number of placement groups that the CRUSH algorithm assigns to each pool is

@@ -2,6 +2,10 @@
  Librados (C)
 ==============
 
+.. meta::
+   :description: The librados C API: functions and data types, with example code to connect, write an object and use asynchronous I/O, and the thread safety rules for a shared I/O context.
+   :ceph-page-type: reference
+
 .. highlight:: c
 
 `librados` provides low-level access to the RADOS service. For an
