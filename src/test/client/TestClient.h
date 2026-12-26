@@ -302,6 +302,22 @@ public:
       }
     }
 
+    // as handle_cap_grant() and handle_quarantine_disable() do
+    void set_quarantine(Inode *in, bool on) {
+      std::scoped_lock l(client_lock);
+      if (on)
+        in->set_quarantine();
+      else
+        in->del_quarantine();
+    }
+
+    // run @f while this thread holds client_lock
+    template <typename F>
+    void with_client_lock(F&& f) {
+      std::scoped_lock l(client_lock);
+      f();
+    }
+
     bool is_data_pool_full(int64_t data_pool) {
       /* check if data pool is reported as full with a specified timeout 
       and period to sleep */
