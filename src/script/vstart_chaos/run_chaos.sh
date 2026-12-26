@@ -24,7 +24,18 @@
 #   -t SECS   wall-clock limit for the chaos phase (default 36000)
 #   -c N      number of cycles, 0 = until failure/limit (default 0)
 #   -n NAME   run name (default chaos-<date>-s<seed>)
-#   -p TYPE   pool type: erasure (default) or replicated
+#   -p TYPE   pool type: erasure (default, or replicated with --crimson) or replicated
+#   -C, --crimson
+#             use crimson-osd with SeaStore instead of classic ceph-osd/BlueStore
+#             (defaults pool type to replicated unless -p is given)
+#   --crimson-smp N
+#             number of Seastar reactor cores per crimson-osd (default 1)
+#   --crimson-memory SIZE
+#             Seastar memory limit per crimson-osd (default 2G)
+#   --pg-log-debug
+#             enable osd_debug_verify_pg_log_keys on OSDs
+#   --osd-count N
+#             number of OSDs in the vstart cluster (default 8)
 #   -z N      zones: 1 (default) or 2.  With 2 the pool spans two datacenters
 #             in stretch mode: a --num_zones 2 pool where the monitors support
 #             it, otherwise global stretch mode (replicated pools only, so
@@ -57,20 +68,47 @@ set -e
 . "$(dirname "$0")/env.sh"
 B=$CEPH_BUILD
 SNAP=
-BUILD_DIR='' SEED='' LIMIT=36000 CYCLES=0 NAME='' STOP=0 YES=0
+BUILD_DIR='' SEED='' LIMIT=36000 CYCLES=0 NAME='' STOP=0 YES=0 POOL_TYPE_SET=0
 export POOL=chaos POOL_TYPE=erasure ZONES=1 K=2 M=1 REPLICAS='' EC_OPT=1 GLOBAL_STRETCH=0 \
-       LOG_LEVELS=default DEBUG_LEVELS=''
-while getopts "s:b:S:t:c:n:p:z:gk:m:r:Ll:D:xyh" o; do
+       LOG_LEVELS=default DEBUG_LEVELS='' \
+       CRIMSON=${CRIMSON:-0} CRIMSON_SMP=${CRIMSON_SMP:-1} CRIMSON_MEM=${CRIMSON_MEM:-2G} \
+       OSD=${OSD:-8} PG_LOG_DEBUG=${PG_LOG_DEBUG:-0}
+
+# Pre-parse long options (preserving -- and everything after it for chaos.py)
+SHORT_ARGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --) SHORT_ARGS+=("$@"); break ;;
+        --crimson) CRIMSON=1; shift ;;
+        --crimson-smp) CRIMSON_SMP=${2:?--crimson-smp requires an argument}; shift 2 ;;
+        --crimson-smp=*) CRIMSON_SMP=${1#*=}; shift ;;
+        --crimson-memory) CRIMSON_MEM=${2:?--crimson-memory requires an argument}; shift 2 ;;
+        --crimson-memory=*) CRIMSON_MEM=${1#*=}; shift ;;
+        --pg-log-debug) PG_LOG_DEBUG=1; shift ;;
+        --osd-count) OSD=${2:?--osd-count requires an argument}; shift 2 ;;
+        --osd-count=*) OSD=${1#*=}; shift ;;
+        --help) SHORT_ARGS+=(-h); shift ;;
+        --*) echo "unknown option: $1"; exit 2 ;;
+        *) SHORT_ARGS+=("$1"); shift ;;
+    esac
+done
+set -- "${SHORT_ARGS[@]}"
+
+while getopts "Cs:b:S:t:c:n:p:z:gk:m:r:Ll:D:xyh" o; do
     case $o in
+        C) CRIMSON=1 ;;
         s) SNAP=$OPTARG ;; b) BUILD_DIR=$OPTARG ;; S) SEED=$OPTARG ;;
         t) LIMIT=$OPTARG ;; c) CYCLES=$OPTARG ;; n) NAME=$OPTARG ;;
-        p) POOL_TYPE=$OPTARG ;; z) ZONES=$OPTARG ;; g) GLOBAL_STRETCH=1 ;; r) REPLICAS=$OPTARG ;;
+        p) POOL_TYPE=$OPTARG; POOL_TYPE_SET=1 ;; z) ZONES=$OPTARG ;; g) GLOBAL_STRETCH=1 ;; r) REPLICAS=$OPTARG ;;
         k) K=$OPTARG ;; m) M=$OPTARG ;; L) EC_OPT=0 ;; x) STOP=1 ;; y) YES=1 ;;
         l) LOG_LEVELS=$OPTARG ;; D) DEBUG_LEVELS=$OPTARG ;;
         h|*) sed -n '2,/^set -e/p' $0 | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
     esac
 done
 shift $((OPTIND - 1))
+if [ "$CRIMSON" = 1 ] && [ "$POOL_TYPE_SET" = 0 ]; then
+    POOL_TYPE=replicated
+fi
 SEED=${SEED:-$((RANDOM * 32768 + RANDOM))}
 NAME=${NAME:-chaos-$(date +%m%d-%H%M)-s$SEED}
 R=$CHAOS_RUNS/$NAME
@@ -84,7 +122,8 @@ running_daemons() {
 }
 
 stop_cluster() {
-    local pids=() p
+    local pids=() p wait_secs=60
+    [ "$CRIMSON" = 1 ] && wait_secs=10
     for f in "$B"/out/*.pid; do
         [ -e "$f" ] || continue
         p=$(cat "$f"); kill -0 "$p" 2>/dev/null && pids+=("$p")
@@ -92,7 +131,7 @@ stop_cluster() {
     [ ${#pids[@]} = 0 ] && return 0
     say "stopping ${#pids[@]} daemons"
     kill "${pids[@]}" 2>/dev/null || true
-    for _ in $(seq 1 60); do
+    for _ in $(seq 1 "$wait_secs"); do
         p=0; for x in "${pids[@]}"; do kill -0 "$x" 2>/dev/null && p=1; done
         [ $p = 0 ] && return 0; sleep 1
     done
@@ -108,6 +147,8 @@ for kv in ${DEBUG_LEVELS//,/ }; do
         { echo "-D: '$kv' is not [osd:|mon:|mgr:]SUBSYS=LEVEL[/MEMLEVEL]"; exit 2; }
 done
 [ -x $B/bin/ceph-mon ] || { echo "no $B/bin/ceph-mon: set CEPH_BUILD to a build dir"; exit 1; }
+OSD_BIN=$([ "$CRIMSON" = 1 ] && echo crimson-osd || echo ceph-osd)
+[ -x "$B/bin/$OSD_BIN" ] || { echo "no $B/bin/$OSD_BIN: build $OSD_BIN first"; exit 1; }
 # setup_cluster.sh runs on $B's monitors whatever -s or -b say
 GLOBAL=
 if [ $ZONES = 2 ]; then
@@ -128,7 +169,9 @@ else
 fi
 CONFIG="$CONFIG zones=$ZONES"
 [ -n "$GLOBAL" ] && CONFIG="$CONFIG global-stretch"
-CONFIG="$CONFIG logs=$LOG_LEVELS${DEBUG_LEVELS:+ debug=$DEBUG_LEVELS}"
+[ "$CRIMSON" = 1 ] && CONFIG="$CONFIG crimson(smp=$CRIMSON_SMP,mem=$CRIMSON_MEM)"
+[ "$PG_LOG_DEBUG" = 1 ] && CONFIG="$CONFIG pg-log-debug"
+CONFIG="$CONFIG osds=$OSD logs=$LOG_LEVELS${DEBUG_LEVELS:+ debug=$DEBUG_LEVELS}"
 if pgrep -f '^python3 [c]haos.py' >/dev/null; then
     echo "a chaos run is already in progress"; exit 1
 fi
@@ -148,7 +191,7 @@ if [ -n "$BUILD_DIR" ]; then
     mkdir -p $CHAOS_SNAPS
     $CHAOS_DIR/make_snapshot.sh $BUILD_DIR $SNAP
 fi
-[ -z "$SNAP" ] || [ -x $SNAP/bin/ceph-osd ] || { echo "no snapshot at $SNAP"; exit 1; }
+[ -z "$SNAP" ] || [ -x "$SNAP/bin/$OSD_BIN" ] || { echo "no snapshot ($OSD_BIN) at $SNAP"; exit 1; }
 # vstart devices are sparse: 8 x (4G block + 512M db + 128M wal) plus logs can
 # grow to ~40G over a long run; chaos.py stops cleanly below 10G free
 # dev/ and out/ can be links to another file system than $B's
@@ -170,10 +213,10 @@ say "run $NAME: binaries ${SNAP:-$B/bin} ($(cat $SNAP/VERSION 2>/dev/null || git
 # --- 1+2. fresh cluster
 stop_cluster
 # vstart.sh -n keeps the daemon logs of the cluster it replaces
-rm -f "$B"/out/{osd,mon,mgr}.*.log "$B"/out/cluster.mon.*.log
+rm -f "$B"/out/{osd,mon,mgr}.*.{log,stdout} "$B"/out/cluster.mon.*.log
 say "creating cluster"
 T0=$(date +%s)
-OSD=8 $CHAOS_DIR/setup_cluster.sh > $R/setup.log 2>&1 || {
+OSD=$OSD $CHAOS_DIR/setup_cluster.sh > $R/setup.log 2>&1 || {
     say "setup failed, see $R/setup.log"; grep '^setup_cluster.sh: ' $R/setup.log; exit 1; }
 
 # --- 3. onto the snapshot
@@ -187,17 +230,19 @@ ceph -s | sed 's/^/    /'
 
 # --- 4. chaos
 say "chaos started (tail -f $R/chaos.out)"
+CHAOS_EXTRA=()
+[ "$CRIMSON" = 1 ] && CHAOS_EXTRA+=(--crimson)
 set +e
 ( cd $CHAOS_DIR && python3 chaos.py --pool $POOL --cycles $CYCLES --duration $LIMIT \
     --seed $SEED --quiesce-every 30 --revive-timeout 2400 --clean-timeout 2400 \
     --read-policies none,localize,balance \
     --zf-variants standard,osds_first,flap,surviving_loss,mon_only \
-    --rundir $R/chaos "$@" > $R/chaos.out 2>&1 )
+    --rundir $R/chaos "${CHAOS_EXTRA[@]}" "$@" > $R/chaos.out 2>&1 )
 rc=$?
 set -e
 if { [ $rc != 0 ] && [ $rc != 124 ]; } || grep -qs DUP_ACTING $R/chaos/findings.log; then
     say "archiving daemon logs to $R/daemon-logs.tar.gz"
-    tar -C $B/out -czf $R/daemon-logs.tar.gz $(cd $B/out && ls osd.*.log mon.*.log mgr.*.log 2>/dev/null) || true
+    tar -C $B/out -czf $R/daemon-logs.tar.gz $(cd $B/out && ls osd.*.log osd.*.stdout mon.*.log mon.*.stdout mgr.*.log mgr.*.stdout 2>/dev/null) || true
 fi
 
 # --- 5. conclusion
@@ -221,7 +266,7 @@ awk '{print $3}' $R/chaos/timeline.log 2>/dev/null | sed 's/\[.*//' | sort | uni
 echo "findings :"
 [ -s $R/chaos/findings.log ] && sed 's/^/    /' $R/chaos/findings.log || echo "    none"
 echo "asserts/aborts in daemon logs:"
-grep -aHE 'FAILED ceph_assert|\*\*\* Caught signal' $B/out/{osd,mon}.*.log 2>/dev/null \
+grep -aHE 'FAILED ceph_assert|\*\*\* Caught signal|ceph_assert\(|Aborting on shard|Got SIG(ABRT|SEGV|BUS|ILL|FPE)|bad_alloc' $B/out/{osd,mon}.*.{log,stdout} 2>/dev/null \
     | sort -u | head -20 | sed 's/^/    /' || true
 echo "health   : $(ceph health 2>/dev/null)"
 echo "diag     : $(ls -d $R/chaos/diag-* 2>/dev/null | tr '\n' ' ')"

@@ -8,7 +8,15 @@ S=${2:?snapshot dir}
 [ -e "$S" ] && { echo "$S exists"; exit 1; }
 P=$(command -v patchelf) || { echo "patchelf not found"; exit 1; }
 mkdir -p $S/bin $S/lib
-cp -a $BUILD/bin/ceph-osd $BUILD/bin/ceph-mon $BUILD/bin/ceph_test_rados \
+OSD_BINS=()
+if [ "${CRIMSON:-0}" = 1 ]; then
+    OSD_BINS+=("$BUILD/bin/crimson-osd")
+    [ -x "$BUILD/bin/ceph-osd" ] && OSD_BINS+=("$BUILD/bin/ceph-osd")
+else
+    OSD_BINS+=("$BUILD/bin/ceph-osd")
+    [ -x "$BUILD/bin/crimson-osd" ] && OSD_BINS+=("$BUILD/bin/crimson-osd")
+fi
+cp -a "${OSD_BINS[@]}" $BUILD/bin/ceph-mon $BUILD/bin/ceph_test_rados \
       $BUILD/bin/ceph_test_rados_io_sequence $BUILD/bin/rados $S/bin/
 cp -a $BUILD/lib/*.so $BUILD/lib/*.so.* $S/lib/ 2>/dev/null
 for f in $S/bin/* $S/lib/*.so*; do

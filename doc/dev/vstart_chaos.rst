@@ -31,8 +31,9 @@ The scripts
 ======================  =======================================================
 
 ``io_route.py`` is a separate check that ``run_chaos.sh`` does not run: it
-reports where the reads of each read policy land. Source ``env.sh`` before
-running it by hand.
+reports where the reads of each read policy land (classic OSDs only, as it
+reads ``tell osd.<id> perf dump``). Source ``env.sh`` before running it by
+hand.
 
 Requirements
 ============
@@ -53,8 +54,9 @@ Requirements
   larger file system, make ``dev`` and ``out`` in ``$CEPH_BUILD`` symbolic
   links to directories there: the checks measure where they point.
 * One run per host: ``run_chaos.sh`` exits if a ``chaos.py`` is running, and
-  the cluster always uses ``CEPH_PORT=30000``. Stop a cluster that a run left
-  in another build directory before you start a run in a new one.
+  the cluster uses ``CEPH_PORT=30000`` by default (override with ``CEPH_PORT``).
+  Stop a cluster that a run left in another build directory before you start a
+  run in a new one.
 
 Environment
 -----------
@@ -83,7 +85,13 @@ From the top of the source tree, with the build in ``build/``::
        -p erasure -k 2 -m 1 -t 7200
 
 This runs the fault phase for up to two hours on an erasure coded 2+1 pool
-with ``allow_ec_optimizations``, in one zone. ``run_chaos.sh``:
+with ``allow_ec_optimizations``, in one zone. To run against Crimson/SeaStore
+instead (replicated by default, or pass ``-p erasure`` for Crimson EC)::
+
+   CEPH_BUILD=$PWD/build src/script/vstart_chaos/run_chaos.sh -C -t 7200
+   CEPH_BUILD=$PWD/build src/script/vstart_chaos/run_chaos.sh -C -p erasure -k 2 -m 1 -t 7200
+
+``run_chaos.sh``:
 
 #. Checks the options. If there is a cluster in ``$CEPH_BUILD``, prints its
    ``ceph-mon --version`` and commit and asks before destroying it.
@@ -133,7 +141,37 @@ run_chaos.sh options
 
 .. option:: -p TYPE
 
-   Pool type: ``erasure`` (default) or ``replicated``.
+   Pool type: ``erasure`` (default for classic OSDs) or ``replicated``
+   (default with ``--crimson`` unless ``-p`` is given).
+
+.. option:: -C, --crimson
+
+   Deploy ``crimson-osd`` with SeaStore instead of classic ``ceph-osd`` and
+   BlueStore. Defaults ``-p`` to ``replicated`` unless ``-p`` is explicitly
+   given (e.g. ``-C -p erasure`` for Crimson EC), enables
+   ``crimson_allow_pg_merge`` on the test pool, passes ``--no-restart
+   --redirect-output`` to ``vstart.sh``, omits unimplemented ops
+   (``rollback`` and ``copy_from`` in ``ceph_test_rados``, ``SEQ15`` in
+   ``ceph_test_rados_io_sequence``, and BlueStore-only ``ioseqrec``), passes
+   ``--max-attr-len 4096`` for SeaStore, skips ``deep_scrub`` on Crimson EC
+   pools (where Crimson does not yet implement EC scrubbing), and watches both
+   ``*.log`` and ``*.stdout`` for Crimson/Seastar abort and OOM signatures.
+
+.. option:: --crimson-smp N
+
+   Number of Seastar reactor cores per ``crimson-osd`` (default 1).
+
+.. option:: --crimson-memory SIZE
+
+   Seastar memory limit per ``crimson-osd`` (default ``2G``).
+
+.. option:: --pg-log-debug
+
+   Enable ``osd_debug_verify_pg_log_keys`` on OSDs.
+
+.. option:: --osd-count N
+
+   Number of OSDs in the vstart cluster (default 8).
 
 .. option:: -z N
 
