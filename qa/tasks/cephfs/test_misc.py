@@ -3,6 +3,7 @@ from io import StringIO
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase, classhook
 from teuthology.exceptions import CommandFailedError
+from teuthology.orchestra.run import Raw
 from textwrap import dedent
 from threading import Thread
 import errno
@@ -405,6 +406,24 @@ class TestMisc(CephFSTestCase):
         td3.join()
         self.mount_a.run_shell(["rm", "-rf", dir_path])
 
+    def _in_dumped_log(self, infos, pattern):
+        """
+        Whether an MDS of infos dumped its in-memory log with a line that
+        matches pattern (an extended regular expression). The dump can have
+        tens of thousands of lines, so search it on the remote.
+        """
+        search_range = "/^--- begin dump of recent events ---$/,/^--- end dump of recent events ---$/p"
+        for info in infos:
+            mds_id = info['name']
+            remote = self.fs.mon_manager.find_remote('mds', mds_id)
+            out = remote.run(args=["sed", "-n", search_range,
+                                   f"/var/log/ceph/{self.mount_a.cluster_name}-mds.{mds_id}.log",
+                                   Raw('|'), "grep", "-m1", "-E", "--", pattern],
+                             stdout=StringIO(), timeout=120, check_status=False)
+            if out.stdout.getvalue().strip():
+                return True
+        return False
+
     def test_dump_inmemory_log_on_client_eviction(self):
         """
         That the in-memory logs are dumped during a client eviction event.
@@ -424,21 +443,9 @@ class TestMisc(CephFSTestCase):
         except:
             pass #continue with grepping the log
 
-        eviction_log = f"Evicting (\(and blocklisting\) )?client session {mount_a_client_id} \(.+:.+/.+\)"
-        search_range = "/^--- begin dump of recent events ---$/,/^--- end dump of recent events ---$/p"
-        for info in infos:
-            mds_id = info['name']
-            try:
-                remote = self.fs.mon_manager.find_remote('mds', mds_id)
-                out = remote.run(args=["sed",
-                                       "-n",
-                                       "{0}".format(search_range),
-                                       f"/var/log/ceph/{self.mount_a.cluster_name}-mds.{mds_id}.log"],
-                                 stdout=StringIO(), timeout=30)
-            except:
-                continue #continue with the next info
-            if out.stdout and re.search(eviction_log, out.stdout.getvalue().strip()):
-                return
+        eviction_log = rf"Evicting (\(and blocklisting\) )?client session {mount_a_client_id} \(.+:.+/.+\)"
+        if self._in_dumped_log(infos, eviction_log):
+            return
         self.assertTrue(False, "Failed to dump in-memory logs during client eviction")
 
     def test_dump_inmemory_log_on_missed_beacon_ack_from_monitors(self):
@@ -467,20 +474,8 @@ class TestMisc(CephFSTestCase):
             self.fs.mon_manager.signal_mon(mon_name, 18)
 
         missed_beacon_ack_log = "missed beacon ack from the monitors"
-        search_range = "/^--- begin dump of recent events ---$/,/^--- end dump of recent events ---$/p"
-        for info in self.fs.status().get_ranks(self.fs.id):
-            mds_id = info['name']
-            try:
-                remote = self.fs.mon_manager.find_remote('mds', mds_id)
-                out = remote.run(args=["sed",
-                                       "-n",
-                                       "{0}".format(search_range),
-                                       f"/var/log/ceph/{self.mount_a.cluster_name}-mds.{mds_id}.log"],
-                                 stdout=StringIO(), timeout=30)
-            except:
-                continue #continue with the next info
-            if out.stdout and (missed_beacon_ack_log in out.stdout.getvalue().strip()):
-                return
+        if self._in_dumped_log(self.fs.status().get_ranks(self.fs.id), missed_beacon_ack_log):
+            return
         self.assertTrue(False, "Failed to dump in-memory logs during missed beacon ack")
 
     def test_dump_inmemory_log_on_missed_internal_heartbeats(self):
@@ -510,21 +505,9 @@ class TestMisc(CephFSTestCase):
             self.fs.mon_manager.signal_mon(mon_name, 18)
 
         missed_internal_heartbeat_log = \
-        "Skipping beacon heartbeat to monitors \(last acked .+s ago\); MDS internal heartbeat is not healthy!"
-        search_range = "/^--- begin dump of recent events ---$/,/^--- end dump of recent events ---$/p"
-        for info in self.fs.status().get_ranks(self.fs.id):
-            mds_id = info['name']
-            try:
-                remote = self.fs.mon_manager.find_remote('mds', mds_id)
-                out = remote.run(args=["sed",
-                                       "-n",
-                                       "{0}".format(search_range),
-                                       f"/var/log/ceph/{self.mount_a.cluster_name}-mds.{mds_id}.log"],
-                                 stdout=StringIO(), timeout=30)
-            except:
-                continue #continue with the next info
-            if out.stdout and re.search(missed_internal_heartbeat_log, out.stdout.getvalue().strip()):
-                return
+        r"Skipping beacon heartbeat to monitors \(last acked .+s ago\); MDS internal heartbeat is not healthy!"
+        if self._in_dumped_log(self.fs.status().get_ranks(self.fs.id), missed_internal_heartbeat_log):
+            return
         self.assertTrue(False, "Failed to dump in-memory logs during missed internal heartbeat")
 
     def _session_client_ls(self, cmd):
