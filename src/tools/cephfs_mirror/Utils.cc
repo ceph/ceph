@@ -31,6 +31,12 @@ int connect(std::string_view client_name, std::string_view cluster_name,
 
   CephContext *cct = common_preinit(iparams, CODE_ENVIRONMENT_LIBRARY,
                                     CINIT_FLAG_UNPRIVILEGED_DAEMON_DEFAULTS);
+  // With client_dirsize_rbytes the client asks the MDS for the recursive
+  // stats of "." and ".." each time a directory is listed, and of every
+  // directory that is stat'ed. The mirror daemon has no use for directory
+  // sizes. This is a startup option, it cannot be set once the context is
+  // initialized. Set as a default, a configured value still wins.
+  cct->_conf.set_val_default("client_dirsize_rbytes", "false");
   if (mon_host.empty()) {
     cct->_conf->cluster = cluster_name;
   }
