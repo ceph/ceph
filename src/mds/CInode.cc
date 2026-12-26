@@ -5277,8 +5277,21 @@ next:
           goto next;
         } else {
 	  ceph_assert(dir->get_version() > 0);
-	  nest_info.add(dir->get_fnode()->accounted_rstat);
-	  dir_info.add(dir->get_fnode()->accounted_fragstat);
+	  // The last gather of a scatterlock added the fragstat/rstat of a
+	  // remote dirfrag to the inode, but it set the accounted_* values
+	  // to them only on the auth of the dirfrag.  Our copy keeps the old
+	  // ones, one version behind the inode, until the next gather.
+	  const auto& pf = dir->get_fnode();
+	  const auto& pi = in->get_inode();
+	  auto counted = [dir](const auto& stat, const auto& accounted,
+			       version_t v) -> const auto& {
+	    return !dir->is_auth() && accounted.version + 1 == v ?
+	      stat : accounted;
+	  };
+	  nest_info.add(counted(pf->rstat, pf->accounted_rstat,
+				pi->rstat.version));
+	  dir_info.add(counted(pf->fragstat, pf->accounted_fragstat,
+			       pi->dirstat.version));
           if (dir->is_auth() && dir->is_dirty())
               has_local_dirty_dirfrag = true;
         }
