@@ -19,7 +19,8 @@ needed.  Rook and Ansible (via the ceph-ansible playbooks) are recommended
 tools for doing this. For clarity, we also show the systemd commands here which
 may be run by the deployment technology if executed on bare-metal.
 
-See `MDS Config Reference`_ for details on configuring metadata servers.
+See :doc:`MDS Config Reference <mds-config-ref>` for details on configuring
+metadata servers.
 
 
 Provisioning Hardware for an MDS
@@ -152,5 +153,3 @@ the following method.
    needs to be passed, else the command will fail. It is not recommended to
    restart an MDS which has these warnings since slow recovery at restart may
    lead to more problems.
-
-.. _MDS Config Reference: ../mds-config-ref

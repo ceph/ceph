@@ -44,6 +44,8 @@ under the user ``teuthology``. The developer nick appears in URL of the
 test results and in the first column of the Pulpito dashboard.  The results are
 also reported on the `ceph-qa mailing list <https://ceph.com/irc/>`_.
 
+.. _teuthology-testing-priority:
+
 Testing Priority
 ----------------
 
@@ -98,6 +100,8 @@ dry run, issue the ``teuthology-suite`` command again without ``--dry-run`` and
 with ``-p`` and an appropriate number as an argument. 
 
 To skip the priority check, use ``--force-priority``. Be considerate of the needs of other developers to run tests, and use ``--force-priority`` only in emergencies. 
+
+.. _teuthology-suites-inventory:
 
 Suites Inventory
 ----------------
@@ -188,6 +192,8 @@ available by running the following command on the teuthology machine:
    teuthology-suite --help
 
 .. _teuthology-suite: https://docs.ceph.com/projects/teuthology/en/latest/commands/teuthology-suite.html
+
+.. _teuthology-how-tests-are-defined:
 
 How integration tests are defined
 ---------------------------------
@@ -587,6 +593,8 @@ adding ``.qa`` symbolic links. A trivial find command may do this for you:
 
    find qa/suites/ -type d -execdir ln -sfT ../.qa/ {}/.qa \;
 
+
+.. _teuthology-filtering-tests:
 
 Filtering tests by their description
 ------------------------------------

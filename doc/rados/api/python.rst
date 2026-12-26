@@ -9,7 +9,8 @@ The ``rados`` module is a thin Python wrapper for ``librados``.
 Installation
 ============
 
-To install Python libraries for Ceph, see `Getting librados for Python`_.
+To install Python libraries for Ceph, see :ref:`Getting librados for
+Python <librados-intro-python>`.
 
 
 Getting Started
@@ -20,7 +21,8 @@ show you how to import the Ceph Python module, connect to a Ceph cluster, and
 perform object operations as a ``client.admin`` user.
 
 .. note:: To use the Ceph Python bindings, you must have access to a
-   running Ceph cluster. To set one up quickly, see `Getting Started`_.
+   running Ceph cluster. To set one up quickly, see :doc:`Getting
+   Started </start/index>`.
 
 First, create a Python source file for your Ceph client.
 
@@ -269,10 +271,11 @@ The ``Rados`` class provides an interface into the Ceph Storage Cluster.
 
 You do not need to be connected to the Ceph Storage Cluster to get and set
 configuration values, read the Ceph configuration file, or parse arguments.
-See `Storage Cluster Configuration`_ for details on settings. Pool operations,
-cluster statistics, and the ``mon_command()``, ``osd_command()``,
-``mgr_command()``, and ``pg_command()`` methods require a connection. The Ceph
-CLI sends its commands through these command methods.
+See :doc:`Storage Cluster Configuration </rados/configuration/index>` for
+details on settings. Pool operations, cluster statistics, and the
+``mon_command()``, ``osd_command()``, ``mgr_command()``, and ``pg_command()``
+methods require a connection. The Ceph CLI sends its commands through these
+command methods.
 
 .. currentmodule:: rados
 
@@ -356,10 +359,3 @@ read and write operations, watches, snapshots, and iteration.
 .. autoclass:: SnapIterator
    :members:
    :special-members: __next__
-
-
-
-
-.. _Getting Started: ../../../start
-.. _Storage Cluster Configuration: ../../configuration
-.. _Getting librados for Python: ../librados-intro#getting-librados-for-python

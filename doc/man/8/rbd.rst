@@ -175,6 +175,8 @@ Parameters
 
    Specifies the limit for the number of snapshots permitted.
 
+.. _man-rbd-commands:
+
 Commands
 ========
 
@@ -761,6 +763,8 @@ The *journal-name* is *image-id*.
 
 You may specify each name individually, using --pool, --namespace, --image, and
 --snap options, but this is discouraged in favor of the above spec syntax.
+
+.. _man-rbd-striping:
 
 Striping
 ========

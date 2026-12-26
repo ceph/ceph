@@ -4,13 +4,13 @@
 Common Settings
 ===============
 
-The `Hardware Recommendations`_ section provides some hardware guidelines for
-configuring a Ceph Storage Cluster. It is possible for a single :term:`Ceph
-Node` to run multiple daemons. For example, a single node with multiple drives
-usually runs one ``ceph-osd`` for each drive. Ideally, each node will be
-assigned to a particular type of process. For example, some nodes might run
-``ceph-osd`` daemons, other nodes might run ``ceph-mds`` daemons, and still
-other nodes might run ``ceph-mon`` daemons.
+The :doc:`Hardware Recommendations </start/hardware-recommendations>` section
+provides some hardware guidelines for configuring a Ceph Storage Cluster. It is
+possible for a single :term:`Ceph Node` to run multiple daemons. For example, a
+single node with multiple drives usually runs one ``ceph-osd`` for each drive.
+Ideally, each node will be assigned to a particular type of process. For
+example, some nodes might run ``ceph-osd`` daemons, other nodes might run
+``ceph-mds`` daemons, and still other nodes might run ``ceph-mon`` daemons.
 
 Each node has a name. The name of a node can be found in its ``host`` setting.
 Clients and daemons find the Monitors through the ``mon_host`` option, which
@@ -37,8 +37,8 @@ minimal settings for each instance of monitor daemons. For example:
 Networks
 ========
 
-For more about configuring a network for use with Ceph, see the `Network
-Configuration Reference`_ .
+For more about configuring a network for use with Ceph, see the :doc:`Network
+Configuration Reference <network-config-ref>` .
 
 
 Temporary Directory
@@ -100,9 +100,8 @@ Authentication
 ==============
 
 Presently, CephX is the default and sole authentication mechanism for Ceph.
-Full documentation should be consulted in `Cephx Config Reference`_.
-
-.. _Cephx Config Reference: ../auth-config-ref
+Full documentation should be consulted in :doc:`Cephx Config
+Reference <auth-config-ref>`.
 
 
 .. _ceph-osd-config:
@@ -135,7 +134,8 @@ the device yourself: use ``ceph-volume`` or ``cephadm`` to prepare it. Those
 tools create the ``osd_data`` directory, populate it, and register the OSD with
 the cluster. See :ref:`ceph-volume` and :ref:`cephadm-deploy-osds`.
 
-For additional configuration details, see `OSD Config Reference`_.
+For additional configuration details, see :doc:`OSD Config
+Reference <osd-config-ref>`.
 
 
 Heartbeats
@@ -146,7 +146,8 @@ and report their findings to the Ceph Monitor. This process does not require
 you to provide any settings. However, if you have network latency issues, you
 might want to modify the default settings.
 
-For additional details, see `Configuring Monitor/OSD Interaction`_.
+For additional details, see :doc:`Configuring Monitor/OSD
+Interaction <mon-osd-interaction>`.
 
 
 .. _ceph-logging-and-debugging:
@@ -155,10 +156,8 @@ Logs / Debugging
 ================
 
 You might sometimes encounter issues with Ceph that require you to use Ceph's
-logging and debugging features. For details on log rotation, see `Debugging and
-Logging`_.
-
-.. _Debugging and Logging: ../../troubleshooting/log-and-debug
+logging and debugging features. For details on log rotation, see :doc:`Debugging
+and Logging </rados/troubleshooting/log-and-debug>`.
 
 
 Example ceph.conf
@@ -210,8 +209,3 @@ deployments cannot be relied upon to accommodate this option.
 If you need to allow multiple clusters to exist on the same host, use
 :ref:`cephadm`, which runs each cluster's daemons in containers and keeps
 their data under the cluster's fsid (``/var/lib/ceph/<fsid>``).
-
-.. _Hardware Recommendations: ../../../start/hardware-recommendations
-.. _Network Configuration Reference: ../network-config-ref
-.. _OSD Config Reference: ../osd-config-ref
-.. _Configuring Monitor/OSD Interaction: ../mon-osd-interaction

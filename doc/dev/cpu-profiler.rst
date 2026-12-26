@@ -35,12 +35,8 @@ Ceph Configuration
 ==================
 
 Ensure that you disable ``lockdep``. Consider setting logging to 
-levels appropriate for a production cluster. See `Ceph Logging and Debugging`_ 
-for details.
+levels appropriate for a production cluster. See :doc:`Ceph Logging and
+Debugging </rados/troubleshooting/log-and-debug>` for details.
 
-.. _Ceph Logging and Debugging: ../../rados/troubleshooting/log-and-debug
-
-See the `CPU Profiling`_ section of the RADOS Troubleshooting documentation for details on using Oprofile.
-
-
-.. _CPU Profiling: ../../rados/troubleshooting/cpu-profiling
+See the :doc:`CPU Profiling </rados/troubleshooting/cpu-profiling>` section of
+the RADOS Troubleshooting documentation for details on using Oprofile.

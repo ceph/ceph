@@ -3,8 +3,8 @@
 Analyzing and Debugging A Teuthology Job
 ========================================
 
-To learn more about how to schedule an integration test, refer to `Scheduling
-Test Run`_.
+To learn more about how to schedule an integration test, refer to
+:ref:`Scheduling Test Run <teuthology-scheduling-test-run>`.
 
 Viewing Test Results
 --------------------
@@ -22,7 +22,7 @@ or ssh into the teuthology server to view the results of the integration test:
 
     ssh <username>@teuthology.front.sepia.ceph.com
 
-and access `teuthology archives`_, as in this example:
+and access :ref:`teuthology archives <teuthology-archives>`, as in this example:
 
   .. prompt:: bash $
 
@@ -40,9 +40,7 @@ combination of daemons and configurations defined in the yaml fragments in
 `qa/suites`_ . Teuthology uses these configurations and runs the tasks listed
 in `qa/tasks`_, which are commands that set up the test environment and test
 Ceph's components. These tasks cover a large subset of use cases and help to
-expose bugs not exposed by `make check`_ testing.
-
-.. _make check: ../tests-integration-testing-teuthology-intro/#make-check
+expose bugs not exposed by :ref:`make check <make-check>` testing.
 
 A job failure might be caused by one or more of the following reasons:
 
@@ -147,9 +145,7 @@ Suggested Resources
   * `Teuthology Training <https://www.youtube.com/playlist?list=PLrBUGiINAakNsOwHaIM27OBGKezQbUdM->`_
   * `Intro to Teuthology <https://www.youtube.com/watch?v=WiEUzoS6Nc4>`_
 
-.. _Scheduling Test Run: ../tests-integration-testing-teuthology-workflow/#scheduling-test-run
 .. _detailed test config: https://docs.ceph.com/projects/teuthology/en/latest/detailed_test_config.html
-.. _teuthology archives: ../tests-integration-testing-teuthology-workflow/#teuthology-archives
 .. _qa/suites: https://github.com/ceph/ceph/tree/master/qa/suites
 .. _qa/tasks: https://github.com/ceph/ceph/tree/master/qa/tasks
 .. _interactive-on-error: https://docs.ceph.com/projects/teuthology/en/latest/detailed_test_config.html#troubleshooting

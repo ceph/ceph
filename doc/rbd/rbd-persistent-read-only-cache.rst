@@ -13,7 +13,8 @@
 .. _shared-read-only-parent-image-cache:
 
 The RBD persistent read-only cache keeps the parent image data of
-`cloned RBD images`_ on a local device of the client host, preferably an SSD.
+:ref:`cloned RBD images <rbd-snapshot-layering>` on a local device of the
+client host, preferably an SSD.
 The ``ceph-immutable-object-cache`` daemon caches the parent content on the
 local device, and later reads of that data on the host are served from the
 cache. This speeds up reads on the caching host and reduces network traffic
@@ -392,4 +393,3 @@ Additional Resources
 - :doc:`rbd-config-ref`
 - :ref:`user-management`
 
-.. _Cloned RBD Images: ../rbd-snapshot/#layering

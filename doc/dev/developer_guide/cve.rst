@@ -21,9 +21,9 @@ private fork for the CVE you are working on, ask Sage McTaggart or
 Gabriella Roman to add you as a collaborator to the parent advisory
 (not the fork itself).
 
-Private CVE forks can be built using the `cve-pipeline
-<https://jenkins.ceph.com/job/cve-pipeline>`_ (404s unless logged in and authorized)
-Jenkins job. Access to this job is limited to Ceph GitHub organization
+Private CVE forks can be built using the ``cve-pipeline`` Jenkins job
+(``https://jenkins.ceph.com/job/cve-pipeline``, which 404s unless logged in
+and authorized). Access to this job is limited to Ceph GitHub organization
 admins and members of the `ceph/security <https://github.com/orgs/ceph/teams/security>`_
 GitHub Team. Again, if you do not have access to see the cve-pipeline
 job, ask Sage or Gabriella for access.
@@ -111,9 +111,8 @@ At this point, you are encouraged to open a Pull Request in the private fork
 even if your changes aren't ready to be merged yet. This allows peer review to
 begin.
 
-Manually trigger the `cve-pipeline
-<https://jenkins.ceph.com/job/cve-pipeline>`_
-Jenkins job.
+Manually trigger the ``cve-pipeline`` Jenkins job
+(``https://jenkins.ceph.com/job/cve-pipeline``).
 
 Unlike regular builds, the resulting artifacts are not published to the public
 chacra or quay repositories:

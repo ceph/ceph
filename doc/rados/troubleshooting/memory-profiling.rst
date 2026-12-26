@@ -17,7 +17,7 @@ this one to install ``google-perftools``:
     sudo apt-get install google-perftools
 
 The profiler dumps output to your ``log file`` directory (``/var/log/ceph``).
-See `Logging and Debugging`_ for details.
+See :doc:`Logging and Debugging <log-and-debug>` for details.
 
 To view the profiler logs with Google's performance tools, run the following
 command:
@@ -199,7 +199,6 @@ For example:
 
    ceph tell osd.0 heap stop_profiler
 
-.. _Logging and Debugging: ../log-and-debug
 .. _Google Heap Profiler: https://goog-perftools.sourceforge.net/doc/heap_profiler.html
 
 Alternative Methods of  Memory Profiling

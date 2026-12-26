@@ -82,20 +82,21 @@ map each maintain a history of their map versions. We call each version an
 "epoch."
 
 When operating your Ceph Storage Cluster, keeping track of these states is an
-important part of your system administration duties. See `Monitoring a Cluster`_
-and `Monitoring OSDs and PGs`_ for additional details.
+important part of your system administration duties. See :doc:`Monitoring a
+Cluster </rados/operations/monitoring>` and :doc:`Monitoring OSDs and
+PGs </rados/operations/monitoring-osd-pg>` for additional details.
 
 .. index:: high availability; quorum
 
 Monitor Quorum
 --------------
 
-The *Configuring Ceph* section provides a trivial `Ceph configuration file`_ that
-provides for one Monitor in the test cluster. A cluster will run fine with a
-single Monitor; however, **a single Monitor is a single-point-of-failure**. To
-ensure high availability in a production Ceph Storage Cluster, you should run
-Ceph with multiple Monitors so that the failure of a single Monitor **WILL NOT**
-bring down your entire cluster.
+The *Configuring Ceph* section provides a trivial :doc:`Ceph configuration
+file <ceph-conf>` that provides for one Monitor in the test cluster. A cluster
+will run fine with a single Monitor; however, **a single Monitor is a
+single-point-of-failure**. To ensure high availability in a production Ceph
+Storage Cluster, you should run Ceph with multiple Monitors so that the failure
+of a single Monitor **WILL NOT** bring down your entire cluster.
 
 When a Ceph Storage Cluster runs multiple Ceph Monitors for high availability,
 Ceph Monitors use `Paxos`_ to establish consensus about the master cluster map.
@@ -168,9 +169,11 @@ settings:
 
 - **Keys**: The Monitor must have secret keys. A deployment tool such as 
   ``cephadm`` usually does this for you, but you may
-  perform this step manually too. See `Monitor Keyrings`_ for details.
+  perform this step manually too. See :ref:`Monitor
+  Keyrings <dev-mon-bootstrap-secret-keys>` for details.
 
-For additional details on bootstrapping, see `Bootstrapping a Monitor`_.
+For additional details on bootstrapping, see :doc:`Bootstrapping a
+Monitor </dev/mon-bootstrap>`.
 
 .. index:: Ceph Monitor; configuring monitors
 
@@ -214,7 +217,7 @@ these under ``[mon]`` or under the entry for a specific Monitor.
 		host = hostname1
 		mon_addr = 10.0.0.10:6789
 
-See the `Network Configuration Reference`_ for details.
+See the :doc:`Network Configuration Reference <network-config-ref>` for details.
 
 .. note:: This minimum configuration for Monitors assumes that a deployment 
    tool generates the ``fsid`` and the ``mon.`` key for you.
@@ -440,7 +443,8 @@ Heartbeat
 Ceph Monitors know about the cluster by requiring reports from each OSD, and by
 receiving reports from OSDs about the status of their neighboring OSDs. Ceph
 provides reasonable default settings for Monitor/OSD interaction; however,  you
-may modify them as needed. See `Monitor/OSD Interaction`_ for details.
+may modify them as needed. See :doc:`Monitor/OSD
+Interaction <mon-osd-interaction>` for details.
 
 
 .. index:: Ceph Monitor; leader, Ceph Monitor; provider, Ceph Monitor; requester, Ceph Monitor; synchronization
@@ -997,11 +1001,4 @@ NVMe-oF Monitor Client
 .. confval:: nvmeof_mon_client_tick_period
 
 .. _Paxos: https://en.wikipedia.org/wiki/Paxos_(computer_science)
-.. _Monitor Keyrings: ../../../dev/mon-bootstrap#secret-keys
-.. _Ceph configuration file: ../ceph-conf/#monitors
-.. _Network Configuration Reference: ../network-config-ref
 .. _ACID: https://en.wikipedia.org/wiki/ACID
-.. _Monitoring a Cluster: ../../operations/monitoring
-.. _Monitoring OSDs and PGs: ../../operations/monitoring-osd-pg
-.. _Bootstrapping a Monitor: ../../../dev/mon-bootstrap
-.. _Monitor/OSD Interaction: ../mon-osd-interaction

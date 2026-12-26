@@ -348,8 +348,6 @@ KMS Secrets Cache Settings
 .. confval:: rgw_crypt_s3_kms_cache_transient_error_ttl
 .. confval:: rgw_crypt_s3_kms_cache_negative_ttl
 
-.. _Encryption: ../encryption
-
 QoS Settings
 ============
 
@@ -379,14 +377,9 @@ implementation of the *dmclock_client* op queue divides RGW ops into admin, auth
 .. confval:: rgw_dmclock_metadata_wgt
 .. confval:: rgw_dmclock_metadata_lim
 
-.. _Architecture: ../../architecture/ceph-protocol#data-striping
 .. _Pool Configuration: ../../rados/configuration/pool-pg-config-ref/
 .. _Cluster Pools: ../../rados/operations/pools
 .. _Rados cluster handles: ../../rados/api/librados-intro/#step-2-configuring-a-cluster-handle
-.. _Barbican: ../barbican
-.. _Encryption: ../encryption
-.. _HTTP Frontends: ../frontends
-.. _RGW_SMB Frontends: ../smb
 
 D4N Settings
 ============
@@ -444,9 +437,8 @@ Bucket Notification Settings
 ============================
 
 HTTP, Kafka, persistency, security, and related notification options are
-documented under Configuration Options in `Bucket Notifications`_.
-
-.. _Bucket Notifications: ../notifications
+documented under Configuration Options in
+:doc:`Bucket Notifications <notifications>`.
 
 Cloud Restore Settings
 ======================
