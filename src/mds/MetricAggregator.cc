@@ -402,6 +402,13 @@ void MetricAggregator::refresh_metrics_for_rank(const entity_inst_t &client,
       m_perf_counters->inc(l_mds_client_metrics_num_clients);
     }
 
+    // should not happen now that the cull frees a culled rank's sets; if one
+    // is still here, free it so the collection can't keep an orphan
+    if (remove_client_perf_counters(client, rank)) {
+      derr << ": dropped stale perf counters for client=" << client
+           << " rank=" << rank << dendl;
+    }
+
     std::string labels = ceph::perf_counters::key_create("mds_client_metrics-" + std::string(mds->mdsmap->get_fs_name()),
 							 {{"client", stringify(client.name)},
 							  {"rank", stringify(rank)}});
@@ -678,13 +685,7 @@ void MetricAggregator::remove_metrics_for_rank(const entity_inst_t &client,
     auto &p = rank_it->second;
     dout(20) << ": rank=" << rank << " has " << p.size() << " connected"
              << " client(s)" << dendl;
-    auto crpair = std::make_pair(client, rank);
-    auto perf_it = client_perf_counters.find(crpair);
-    if (perf_it != client_perf_counters.end()) {
-      m_cct->get_perfcounters_collection()->remove(perf_it->second);
-      delete perf_it->second;
-      client_perf_counters.erase(perf_it);
-    } else {
+    if (!remove_client_perf_counters(client, rank)) {
       dout(5) << ": missing perf counters for client=" << client
               << " rank=" << rank << dendl;
     }
@@ -736,6 +737,18 @@ void MetricAggregator::remove_metrics_for_rank(const entity_inst_t &client,
       }
     }
   }
+}
+
+bool MetricAggregator::remove_client_perf_counters(const entity_inst_t &client,
+                                                   mds_rank_t rank) {
+  auto it = client_perf_counters.find(std::make_pair(client, rank));
+  if (it == client_perf_counters.end()) {
+    return false;
+  }
+  m_cct->get_perfcounters_collection()->remove(it->second);
+  delete it->second;
+  client_perf_counters.erase(it);
+  return true;
 }
 
 void MetricAggregator::handle_mds_metrics(const cref_t<MMDSMetrics> &m) {
@@ -806,6 +819,8 @@ void MetricAggregator::cull_metrics_for_rank(mds_rank_t rank) {
 
   auto &p = clients_by_rank.at(rank);
   for (auto &client : p) {
+    // drop this client's counters for the rank; they are rebuilt if it returns
+    remove_client_perf_counters(client, rank);
     remove_metrics_for_rank(client, rank, false);
   }
 
