@@ -1232,4 +1232,40 @@ describe('CephfsDirectoriesComponent', () => {
       });
     });
   });
+
+  describe('table headers', () => {
+    beforeEach(() => {
+      mockLib.changeId(1);
+    });
+
+    it('should render Quotas and Snapshots Carbon table headers for non-root directory', () => {
+      mockLib.selectNode('/a');
+      fixture.detectChanges();
+
+      const titles = Array.from(
+        fixture.nativeElement.querySelectorAll('h4[cdsTableHeaderTitle]')
+      ).map((el: HTMLElement) => el.textContent?.trim());
+      const descriptions = Array.from(
+        fixture.nativeElement.querySelectorAll('p[cdsTableHeaderDescription]')
+      ).map((el: HTMLElement) => el.textContent?.trim());
+
+      expect(titles).toEqual(['Quotas', 'Snapshots']);
+      expect(descriptions).toEqual(['Create and manage snapshots for the selected directory.']);
+    });
+
+    it('should render only Snapshots header for root directory', () => {
+      mockLib.selectNode('/');
+      fixture.detectChanges();
+
+      const titles = Array.from(
+        fixture.nativeElement.querySelectorAll('h4[cdsTableHeaderTitle]')
+      ).map((el: HTMLElement) => el.textContent?.trim());
+      const descriptions = Array.from(
+        fixture.nativeElement.querySelectorAll('p[cdsTableHeaderDescription]')
+      ).map((el: HTMLElement) => el.textContent?.trim());
+
+      expect(titles).toEqual(['Snapshots']);
+      expect(descriptions).toEqual(['Create and manage snapshots for the selected directory.']);
+    });
+  });
 });
