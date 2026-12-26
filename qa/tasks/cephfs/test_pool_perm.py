@@ -13,11 +13,15 @@ class TestPoolPerm(CephFSTestCase):
         remote_script = dedent("""
             import os
             import errno
+            import mmap
 
-            fd = os.open("{path}", os.O_RDWR | os.O_SYNC)
+            # Read with O_DIRECT: for a buffered read of a FUSE file, newer
+            # kernels return EIO whatever error the file system returned.
+            flags = os.O_DIRECT if {check_read} else 0
+            fd = os.open("{path}", os.O_RDWR | os.O_SYNC | flags)
             try:
                 if {check_read}:
-                    ret = os.read(fd, 1024)
+                    ret = os.readv(fd, [mmap.mmap(-1, 4096)])
                 else:
                     os.pwrite(fd, b'content', 0)
             except OSError as e:
