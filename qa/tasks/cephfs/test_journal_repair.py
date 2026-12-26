@@ -3,8 +3,9 @@
 Test our tools for recovering the content of damaged journals
 """
 
-from io import StringIO
+from io import BytesIO, StringIO
 import re
+import struct
 import json
 import logging
 from textwrap import dedent
@@ -146,6 +147,65 @@ class TestJournalRepair(CephFSTestCase):
 
         # Check that we can do metadata ops in the recovered directory
         self.mount_a.run_shell(["touch", "subdir/subsubdir/subsubdirfile"])
+
+    def _metadata_object_size(self, name):
+        return len(self.fs.radosmo(['get', name, '-'], stdout=BytesIO()))
+
+    def test_recover_dentries_large_objects(self):
+        """
+        That recover_dentries reads the whole root inode and inotable objects
+        when they are larger than 4 MiB.
+        """
+        limit = 4 << 20
+
+        # The root inode keeps one old_inode, with its xattrs, for each
+        # snapshot after which an entry was added to /.
+        self.mount_a.run_shell_payload("""
+            set -e
+            setfattr -n user.note -v $(printf %060000d 0) .
+            for i in $(seq 90); do
+                mkdir .snap/s$i
+                mkdir d$i
+            done
+            """, sudo=True)
+        self.fs.flush()
+        self.assertGreater(self._metadata_object_size('1.00000000.inode'), limit)
+
+        # These are only in the journal
+        self.mount_a.run_shell_payload("mkdir dir && touch dir/file && sync", sudo=True)
+        file_ino = self.mount_a.path_to_ino("dir/file")
+        self.mount_a.umount_wait()
+        self.fs.fail()
+
+        # Split the last free range of the inotable (version, then a versioned
+        # struct with an interval_set) into many small ones.
+        table = self.fs.radosmo(['get', 'mds0_inotable', '-'], stdout=BytesIO())
+        head = struct.Struct('<QBBII')
+        rng = struct.Struct('<QQ')
+        version, v, compat, _, count = head.unpack_from(table)
+        free = [rng.unpack_from(table, head.size + i * rng.size) for i in range(count)]
+        start, length = free.pop()
+        holes = 300000
+        start_holes = start + length - 4 * holes
+        free.append((start, length - 4 * holes))
+        free += [(start_holes + 4 * i + 1, 2) for i in range(holes)]
+        table = head.pack(version, v, compat, 4 + len(free) * rng.size, len(free))
+        table += b''.join(rng.pack(*r) for r in free)
+        self.assertGreater(len(table), limit)
+        self.fs.radosm(['put', 'mds0_inotable', '-'], stdin=BytesIO(table))
+
+        self.fs.journal_tool(['event', 'recover_dentries', 'summary'], 0)
+        self.fs.journal_tool(['journal', 'reset', '--yes-i-really-really-mean-it'], 0)
+        self.fs.data_scan(['scan_links', '--filesystem', self.fs.name])
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+
+        self.assertEqual(self.mount_a.path_to_ino("dir/file"), file_ino)
+        snaps = self.mount_a.run_shell(['ls', '.snap']).stdout.getvalue().split()
+        self.assertEqual(len(snaps), 90)
+        self.mount_a.run_shell_payload("rmdir .snap/*", sudo=True)
 
     def test_reset_trim(self):
         """
