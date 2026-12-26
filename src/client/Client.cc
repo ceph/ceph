@@ -18922,6 +18922,10 @@ bool Client::_ll_open_fast(Inode *in, int flags, Fh **fhp,
 
   {
     std::scoped_lock il(in->lock);
+    // again, now that Inode::set_deleg() cannot be between its look at the
+    // opens and its new delegation
+    if (deleg_used.load(std::memory_order_acquire))
+      return false;
     if (in->is_encrypted() || in->is_fscrypt_enabled())
       return false;
     if (!in->caps_issued_mask(want, false, false))

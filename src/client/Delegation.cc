@@ -87,6 +87,8 @@ void Delegation::reinit(unsigned _type, ceph_deleg_cb_t _recall_cb, void *_priv)
 
     inode->client->get_cap_ref(inode, ceph_deleg_caps_for_type(_type));
     inode->client->put_cap_ref(inode, ceph_deleg_caps_for_type(type));
+    // Inode::is_write_delegated() reads it under Inode::lock alone
+    std::scoped_lock il(inode->lock);
     type = _type;
   }
 
@@ -126,7 +128,11 @@ void Delegation::recall(bool skip_read)
 
   if (!is_recalled()) {
     recall_cb(fh, priv);
-    recall_time = ceph_clock_now();
+    {
+      // as type in reinit(); the callback above runs without the lock
+      std::scoped_lock il(fh->inode->lock);
+      recall_time = ceph_clock_now();
+    }
     arm_timeout();
   }
 }

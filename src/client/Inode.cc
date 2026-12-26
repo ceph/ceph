@@ -976,6 +976,12 @@ int Inode::set_deleg(Fh *fh, unsigned type, ceph_deleg_cb_t cb, void *priv)
     return -EAGAIN;
   }
 
+  // From the check of the opens until the delegation is there: an open
+  // under lock alone (Client::_ll_open_fast()) either counts here or finds
+  // deleg_used set.  put_cap_ref() looks for a write delegation under lock
+  // alone as well: it sees the new one together with its cap refs.
+  std::unique_lock l(lock);
+
   // check vs. currently open files on this inode
   switch (type) {
   case CEPH_DELEGATION_RD:
@@ -1020,6 +1026,7 @@ int Inode::set_deleg(Fh *fh, unsigned type, ceph_deleg_cb_t cb, void *priv)
        d != delegations.end(); ++d) {
     Delegation& deleg = *d;
     if (deleg.get_fh() == fh) {
+      l.unlock();  // it drops cap refs, as ~Delegation() does
       deleg.reinit(type, cb, priv);
       return 0;
     }
@@ -1041,7 +1048,14 @@ void Inode::unset_deleg(Fh *fh)
        d != delegations.end(); ++d) {
     Delegation& deleg = *d;
     if (deleg.get_fh() == fh) {
-      delegations.erase(d);
+      // off the list under lock (see set_deleg()), but destroyed without
+      // it: that drops cap refs, which may flush or wake waiters
+      list<Delegation> gone;
+      {
+        std::scoped_lock l(lock);
+        gone.splice(gone.end(), delegations, d);
+      }
+      gone.clear();
       client->signal_cond_list(waitfor_deleg);
       break;
     }
