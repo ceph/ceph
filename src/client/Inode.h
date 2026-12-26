@@ -68,7 +68,6 @@ public:
     if (!referenced.load(std::memory_order_relaxed))
       referenced.store(true, std::memory_order_relaxed);
   }
-  std::atomic<bool> referenced = false;
 
   void dump(Formatter *f) const;
 
@@ -78,6 +77,8 @@ public:
   unsigned issued = 0;
   unsigned implemented = 0;
   unsigned wanted = 0;   // as known to mds.
+  // see mark_referenced(); here, it fills a hole
+  std::atomic<bool> referenced = false;
   uint64_t seq = 0;
   uint64_t issue_seq = 0;
   __u32 mseq = 0;  // migration seq
@@ -218,8 +219,13 @@ struct Inode : RefCountedObject {
 #endif
     }
   private:
+    /*
+     * The order matters: what the holders write comes first (m to met: one
+     * cache line with a plain mutex), then seq and slots, which the readers
+     * that write nothing here read (see read_begin(), count_in()) and only
+     * an exclusive holder changes.
+     */
     ceph::mutex m = ceph::make_mutex("Client::Inode::lock");
-    int depth = 0;   // changed by the owner only
     // the owner, for the recursion: only the owner can find itself here.
     // A thread is known by its thread pointer, which is a register read,
     // where pthread_self() is a library call; elsewhere, by the address of
@@ -233,9 +239,11 @@ struct Inode : RefCountedObject {
 #endif
     }
     std::atomic<const void*> owner{nullptr};
+    int depth = 0;   // changed by the owner only
     // shared holders, and whether a writer is in or about to be
     std::atomic<uint32_t> readers{0};
     std::atomic<bool> writer{false};
+    std::atomic<uint32_t> met{0};  // readers that found another in readers
     std::atomic<uint32_t> seq{0};  // see read_begin()
     std::atomic<int> spinners{0};
     // the spread counts (see above), once readers met often enough
@@ -249,7 +257,6 @@ struct Inode : RefCountedObject {
       std::unique_ptr<Slot[]> slot;
     };
     std::atomic<Slots*> slots{nullptr};
-    std::atomic<uint32_t> met{0};  // readers that found another in readers
     // the count this thread's shared hold went into: it leaves from the
     // same one (it holds one Inode::lock at most)
     static thread_local std::atomic<uint32_t> *my_count;
@@ -268,13 +275,69 @@ struct Inode : RefCountedObject {
     static inline std::atomic<unsigned> spread_slots{16};
     static inline std::atomic<uint32_t> spread_after{64};
   };
-  // Its own cache line: shared holders (getattr, cached reads of one
-  // file) write its reader count twice per call, which would take the
-  // line from the CPUs reading the fields next to it (ino, snapid, ...)
+  /*
+   * The head of an inode is laid out by who writes it, in cache lines
+   * (each "alignas(64)" starts one; with a plain mutex on x86-64 they
+   * are full, so moving a member in or out of one costs a line):
+   *
+   *   0  the ref counts (nref in RefCountedObject, ll_ref): lookups, opens
+   *      and closes write them;
+   *   1  fast_rd_refs: cached reads write it;
+   *   2  what the holders of lock write;
+   *   3  what only an exclusive holder of lock changes: lock's seq and
+   *      slots, fast_caps, and with them what hardly ever changes;
+   *   4- the inode itself, which the readers read.
+   *
+   * So the callers that write nothing (getattr) take no line that another
+   * caller writes, and those that write (cached reads, lookups) take
+   * none of the lines the others read (ino, snapid, the object set).
+   * The rest of lines 0 and 1 holds members that none of the paths
+   * without client_lock looks at: keep it that way.
+   */
+
+  // separate ref count for ll client.  Atomic: a file's (not a
+  // directory's, nor a snapshot's) may be taken and dropped without
+  // client_lock
+  std::atomic<uint64_t> ll_ref{0};
+  xlist<Dentry *> dentries; // if i'm linked to a dentry.
+  InodeRef snapdir_parent;  // only if we are a snapdir inode
+
+  // Fr + Fc refs that cached reads (Client::_read_fast()) hold, one each
+  // per reader, counted apart from cap_refs so that the readers of a file
+  // can share Inode::lock: they change it under the lock shared, everyone
+  // else reads it under the lock (exclusive or shared).  Every use of the
+  // Fr/Fc refs counts them (caps_used(), cap_ref_count(), _release()).
+  // Unlike the first Fc ref in cap_refs they take no inode ref: the
+  // reader's Fh keeps the inode.
+  alignas(64) std::atomic<uint32_t> fast_rd_refs{0};
+  mds_rank_t dir_pin = MDS_RANK_NONE;
+  // file locks
+  std::unique_ptr<ceph_lock_state_t> fcntl_locks;
+  std::unique_ptr<ceph_lock_state_t> flock_locks;
+  std::string    symlink;  // symlink content, if it's a symlink
+  utime_t   snap_btime;        // snapshot creation (birth) time
+
   alignas(64) mutable Lock lock;
 
-  alignas(64) ceph::coarse_mono_time hold_caps_until;
+  /*
+   * The caps as a getattr under Inode::lock last found them, for a getattr
+   * without any lock (Client::_getattr_seq()), which may not walk caps:
+   * the one cap's mds, gen and issued|implemented bits, good while the
+   * lock's sequence count is still `seq` (odd: none).  Written by readers
+   * that hold the lock shared, all with the same values for one count.
+   * `used`: such a getattr used the cap since trim_caps() last looked.
+   */
+  struct FastCaps {
+    std::atomic<uint64_t> gen{0};
+    std::atomic<uint32_t> seq{1};
+    std::atomic<int32_t> mds{-1};
+    std::atomic<uint32_t> bits{0};
+    std::atomic<bool> used{false};
+  } fast_caps;
   Client *client;
+  quota_info_t quota;
+
+  alignas(64) ceph::coarse_mono_time hold_caps_until;
 
   // -- the actual inode --
   inodeno_t ino; // ORDER DEPENDENCY: oset
@@ -301,6 +364,8 @@ struct Inode : RefCountedObject {
   file_layout_t layout;
   uint64_t   size = 0;        // on directory, # dentries
   uint32_t   truncate_seq = 1;
+  // the Fr/Fw that check_pool_perm() allowed for the current layout
+  int pool_perm_ok = 0;
   uint64_t   truncate_size = -1;
   utime_t    mtime;   // file data modify time.
   utime_t    atime;   // file data access time.
@@ -309,9 +374,6 @@ struct Inode : RefCountedObject {
 
   uint64_t max_size = 0;  // max size we can write to
 
-  // the Fr/Fw that check_pool_perm() allowed for the current layout
-  int pool_perm_ok = 0;
-
   // dirfrag, recursive accountin
   frag_info_t dirstat;
   nest_info_t rstat;
@@ -319,7 +381,6 @@ struct Inode : RefCountedObject {
   // special stuff
   version_t version = 0;           // auth only
   version_t xattr_version = 0;
-  utime_t   snap_btime;        // snapshot creation (birth) time
   std::map<std::string, std::string> snap_metadata;
 
   // inline data
@@ -376,8 +437,6 @@ struct Inode : RefCountedObject {
   // atomic: the data path tests flags without client_lock
   std::atomic<unsigned> flags = 0;
 
-  quota_info_t quota;
-
   bool is_complete_and_ordered() {
     static const unsigned wants = I_COMPLETE | I_DIR_ORDERED;
     return (flags & wants) == wants;
@@ -398,6 +457,12 @@ struct Inode : RefCountedObject {
   // per-mds caps
   std::map<mds_rank_t, Cap> caps;            // mds -> Cap
   Cap *auth_cap = 0;
+  // From here to flushing_cap_tids: only for the holders of client_lock
+  // or of lock (exclusively), and more than a cache line on each side
+  // of fast_writes, which every buffered writer changes with neither,
+  // so that it shares no line with what the readers read (caps and
+  // auth_cap above, shared_gen and snap_caps below).
+  xlist<Inode*>::item delay_cap_item, dirty_cap_item;
   int64_t cap_dirtier_uid = -1;
   int64_t cap_dirtier_gid = -1;
   unsigned dirty_caps = 0;
@@ -435,11 +500,10 @@ struct Inode : RefCountedObject {
   int cache_gen = 0;
   int snap_caps = 0;
   int snap_cap_refs = 0;
-  xlist<Inode*>::item delay_cap_item, dirty_cap_item, flushing_cap_item;
+  xlist<Inode*>::item flushing_cap_item;
 
   SnapRealm *snaprealm = 0;
   xlist<Inode*>::item snaprealm_item;
-  InodeRef snapdir_parent;  // only if we are a snapdir inode
   std::map<snapid_t,CapSnap> cap_snaps;   // pending flush to mds
 
   // opens by mode: a count crosses zero under client_lock and lock, as
@@ -448,44 +512,13 @@ struct Inode : RefCountedObject {
   // client_lock alone may only ask whether a count is zero
   std::array<std::atomic<int>, CEPH_FILE_MODE_NUM> open_by_mode{};
   std::map<int,int> cap_refs;
-  // Fr + Fc refs that cached reads (Client::_read_fast()) hold, one each
-  // per reader, counted apart from cap_refs so that the readers of a file
-  // can share Inode::lock: they change it under the lock shared, everyone
-  // else reads it under the lock (exclusive or shared).  Every use of the
-  // Fr/Fc refs counts them (caps_used(), cap_ref_count(), _release()).
-  // Unlike the first Fc ref in cap_refs they take no inode ref: the
-  // reader's Fh keeps the inode.
-  // Its own cache line too, as the lock (each reader changes it twice)
-  alignas(64) std::atomic<uint32_t> fast_rd_refs{0};
 
-  /*
-   * The caps as a getattr under Inode::lock last found them, for a getattr
-   * without any lock (Client::_getattr_seq()), which may not walk caps:
-   * the one cap's mds, gen and issued|implemented bits, good while the
-   * lock's sequence count is still `seq` (odd: none).  Written by readers
-   * that hold the lock shared, all with the same values for one count.
-   * `used`: such a getattr used the cap since trim_caps() last looked.
-   */
-  struct alignas(64) FastCaps {
-    std::atomic<uint32_t> seq{1};
-    std::atomic<int32_t> mds{-1};
-    std::atomic<uint32_t> bits{0};
-    std::atomic<uint64_t> gen{0};
-    std::atomic<bool> used{false};
-  } fast_caps;
-
-  alignas(64) ObjectCacher::ObjectSet oset; // ORDER DEPENDENCY: ino
+  ObjectCacher::ObjectSet oset; // ORDER DEPENDENCY: ino
 
   uint64_t reported_size = 0;
   uint64_t wanted_max_size = 0;
   uint64_t requested_max_size = 0;
 
-  // separate ref count for ll client.  Atomic: a file's (not a
-  // directory's, nor a snapshot's) may be taken and dropped without
-  // client_lock
-  std::atomic<uint64_t> ll_ref{0};
-  xlist<Dentry *> dentries; // if i'm linked to a dentry.
-  std::string    symlink;  // symlink content, if it's a symlink
   std::map<std::string,bufferptr> xattrs;
   std::map<frag_t,int> fragmap;  // known frag -> mds mappings
   std::map<frag_t, std::vector<mds_rank_t>> frag_repmap; // non-auth mds mappings
@@ -532,10 +565,6 @@ struct Inode : RefCountedObject {
     return was - n;
   }
 
-  // file locks
-  std::unique_ptr<ceph_lock_state_t> fcntl_locks;
-  std::unique_ptr<ceph_lock_state_t> flock_locks;
-
   bool has_any_filelocks() {
     return
       (fcntl_locks && !fcntl_locks->empty()) ||
@@ -547,8 +576,6 @@ struct Inode : RefCountedObject {
   xlist<MetaRequest*> unsafe_ops;
 
   std::set<Fh*> fhs;
-
-  mds_rank_t dir_pin = MDS_RANK_NONE;
 
   Inode() = delete;
   Inode(Client *c, vinodeno_t vino, file_layout_t *newlayout)
