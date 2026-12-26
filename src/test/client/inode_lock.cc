@@ -189,3 +189,62 @@ TEST(PerCpuSlots, SizesAndIndexes)
   unsigned cpu = ceph::cpu_index();
   (void)cpu;   // any value: it is masked by the users
 }
+
+/*
+ * The cache lines at the head of an inode, by who writes them (see
+ * Inode.h): a member added in the wrong place would bring back the false
+ * sharing they avoid, which only a benchmark would show.
+ */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+TEST(InodeLayout, WritersKeepTheirOwnCacheLines)
+{
+  constexpr size_t LINE = 64;
+#define FIRST(m) (offsetof(Inode, m) / LINE)
+#define LAST(m) ((offsetof(Inode, m) + sizeof(Inode::m) - 1) / LINE)
+  EXPECT_EQ(LINE, alignof(Inode));
+  // the ref counts, which lookups, opens and closes write
+  EXPECT_EQ(0u, FIRST(ll_ref));
+  // the holders of lock write its first line
+  EXPECT_EQ(0u, offsetof(Inode, lock) % LINE);
+  EXPECT_LT(LAST(ll_ref), FIRST(lock));
+  // a getattr without any lock reads three lines: lock's sequence count
+  // with fast_caps, what hardly ever changes, what a write changes
+  // (a debug mutex is larger, and moves fast_caps in its line)
+  const size_t attrs = FIRST(ino);
+  EXPECT_LT(FIRST(lock), FIRST(fast_caps));
+#ifndef CEPH_DEBUG_MUTEX
+  EXPECT_EQ(LAST(lock), FIRST(fast_caps));
+  EXPECT_EQ(FIRST(fast_caps), LAST(fast_caps));
+  EXPECT_EQ(LAST(fast_caps) + 1, attrs);
+#endif
+  EXPECT_LT(LAST(fast_caps), attrs);
+#define ON(line, m) EXPECT_EQ(line, FIRST(m)); EXPECT_EQ(line, LAST(m))
+  ON(attrs, ino);
+  ON(attrs, snapid);
+  ON(attrs, faked_ino);
+  ON(attrs, btime);
+  ON(attrs, rdev);
+  ON(attrs, mode);
+  ON(attrs, uid);
+  ON(attrs, gid);
+  ON(attrs, nlink);
+  ON(attrs + 1, ctime);
+  ON(attrs + 1, mtime);
+  ON(attrs + 1, atime);
+  ON(attrs + 1, size);
+  ON(attrs + 1, change_attr);
+  EXPECT_EQ(attrs + 1, (offsetof(Inode, layout) +
+                        offsetof(file_layout_t, stripe_unit)) / LINE);
+#undef ON
+  EXPECT_LT(LAST(fast_caps), FIRST(oset));
+  // cached reads write it: behind all of these, as the prefetcher of the
+  // CPU that writes it takes the lines after it too
+  EXPECT_LT(LAST(oset), FIRST(fast_rd_refs));
+  // buffered writers push to it without a lock
+  EXPECT_LT(LAST(auth_cap), FIRST(fast_writes));
+  EXPECT_LT(LAST(fast_writes), FIRST(shared_gen));
+#undef FIRST
+#undef LAST
+}
+#pragma GCC diagnostic pop

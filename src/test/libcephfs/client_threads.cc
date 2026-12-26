@@ -2607,6 +2607,58 @@ TEST(LibCephFSThreads, CrossClientLockedCounter)
 }
 
 /*
+ * Threads write through a file handle, dropping their cap refs without
+ * client_lock, while another takes and returns a write delegation of the
+ * same handle: dropping the last Fb ref walks the delegations.
+ */
+TEST(LibCephFSThreads, DelegationChangesWhileWriting)
+{
+  Mount a;
+  ASSERT_EQ(0, ceph_set_deleg_timeout(a.cmount, ceph_get_cap_return_timeout(a.cmount) - 1));
+  Inode *dir = a.mkdir(a.root, unique_name("thr_deleg_wr"));
+  ASSERT_NE(nullptr, dir);
+  Inode *in = nullptr;
+  Fh *f = a.create(dir, "f", BLK, &in);
+  ASSERT_NE(nullptr, f);
+  std::atomic<bool> stop{false};
+  std::atomic<int> err{0};
+  std::vector<std::thread> th;
+  for (int t = 0; t < 4; t++) {
+    th.emplace_back([&, t] {
+      std::string v = block('a' + t);
+      for (int i = 0; !stop; i++) {
+        if (ceph_ll_write(a.cmount, f, 0, BLK, v.data()) != BLK)
+          err++;
+        // writes the buffers out: the next refs are the first ones again
+        if (t == 0 && i % 16 == 0 && ceph_ll_fsync(a.cmount, f, 1))
+          err++;
+      }
+    });
+  }
+  int granted = 0;
+  auto end = std::chrono::steady_clock::now() + 3s * scale();
+  while (std::chrono::steady_clock::now() < end) {
+    int r = ceph_ll_delegation(a.cmount, f, CEPH_DELEGATION_WR,
+                               [](Fh *, void *) {}, nullptr);
+    if (r == 0) {
+      granted++;
+      r = ceph_ll_delegation(a.cmount, f, CEPH_DELEGATION_NONE, nullptr, nullptr);
+      EXPECT_EQ(0, r);
+    } else {
+      EXPECT_EQ(-EAGAIN, r);
+    }
+  }
+  stop = true;
+  for (auto& x : th)
+    x.join();
+  EXPECT_EQ(0, err.load());
+  EXPECT_GT(granted, 0);
+  EXPECT_EQ(0, ceph_ll_close(a.cmount, f));
+  ceph_ll_put(a.cmount, in);
+  ceph_ll_put(a.cmount, dir);
+}
+
+/*
  * A client holds a read delegation while its threads open, read and close
  * the file through the fast path; another client opens it for writing,
  * which recalls the delegation: the holder returns it, the writer's open
@@ -2996,5 +3048,105 @@ TEST(LibCephFSThreads, PerfCountersCountEveryOp)
     ceph_ll_close(a.cmount, fhs[t]);
     ceph_ll_put(a.cmount, ins[t]);
   }
+  ceph_ll_put(a.cmount, dir);
+}
+
+/*
+ * The log statements run too: with debug_client at 20 for the log in memory
+ * (nothing is written out), threads create, look up, link, rename and
+ * unlink names of one directory while others read and write.  A statement
+ * that takes an Inode::lock under another one's fails an assert in a build
+ * with CEPH_DEBUG_MUTEX.
+ */
+TEST(LibCephFSThreads, DebugLogOfNamespaceOps)
+{
+  Mount a({{"debug_client", "0/20"}, {"debug_objectcacher", "0/20"}});
+  std::string dname = unique_name("thr_log");
+  Inode *dir = a.mkdir(a.root, dname);
+  ASSERT_NE(nullptr, dir);
+  Inode *sin = nullptr;
+  constexpr int64_t NBLK = 64;
+  Fh *sfh = a.create(dir, "shared", NBLK * BLK, &sin);
+
+  std::atomic<int> bad{0};
+  std::vector<std::thread> th;
+  for (int t = 0; t < 4; t++) {
+    th.emplace_back([&, t] {
+      std::string n = "n" + std::to_string(t);
+      auto check = [&](int r) {
+        if (r != 0)
+          bad++;
+      };
+      for (int i = 0; i < 30 * scale(); i++) {
+        Inode *d = a.mkdir(dir, n + ".d");
+        Inode *in = nullptr;
+        ceph_ll_close(a.cmount, a.create(d, "f", BLK, &in));
+        check(ceph_ll_link(a.cmount, in, d, "l", a.perms));
+        check(ceph_ll_rename(a.cmount, d, "f", dir, (n + ".f").c_str(), a.perms));
+        // a directory that moves: link() takes it from its old parent
+        check(ceph_ll_rename(a.cmount, dir, (n + ".d").c_str(), dir,
+                             (n + ".e").c_str(), a.perms));
+        if (Inode *l = a.lookup(d, "l"))
+          ceph_ll_put(a.cmount, l);
+        else
+          bad++;
+        check(ceph_ll_unlink(a.cmount, d, "l", a.perms));
+        check(ceph_ll_unlink(a.cmount, dir, (n + ".f").c_str(), a.perms));
+        check(ceph_ll_rmdir(a.cmount, dir, (n + ".e").c_str(), a.perms));
+        ceph_ll_put(a.cmount, in);
+        ceph_ll_put(a.cmount, d);
+      }
+    });
+    th.emplace_back([&, t] {
+      for (int i = 0; i < 300 * scale(); i++) {
+        int64_t b = (i % (NBLK / 4)) * 4 + t;
+        std::string d = block('a' + i % 26);
+        if (ceph_ll_write(a.cmount, sfh, b * BLK, BLK, d.data()) != BLK ||
+            a.read(sfh, b * BLK, BLK) != d)
+          bad++;
+      }
+    });
+  }
+  for (auto& x : th)
+    x.join();
+  EXPECT_EQ(0, bad.load());
+
+  // another client moves directories and files that this one has cached to
+  // another directory: this one finds them there under names it has not
+  // seen, and takes a directory from its old parent
+  Mount b;
+  Inode *to = a.mkdir(a.root, dname + ".to");
+  ASSERT_NE(nullptr, to);
+  Inode *bdir = b.lookup(b.root, dname), *bto = b.lookup(b.root, dname + ".to");
+  ASSERT_NE(nullptr, bdir);
+  ASSERT_NE(nullptr, bto);
+  for (int i = 0; i < 10 * scale(); i++) {
+    std::string n = "m" + std::to_string(i), f = "g" + std::to_string(i);
+    Inode *d = a.mkdir(dir, n), *fin = nullptr;
+    ASSERT_NE(nullptr, d);
+    ceph_ll_close(a.cmount, a.create(dir, f, BLK, &fin));
+    ASSERT_EQ(0, ceph_ll_rename(b.cmount, bdir, n.c_str(), bto, n.c_str(), b.perms));
+    ASSERT_EQ(0, ceph_ll_rename(b.cmount, bdir, f.c_str(), bto, f.c_str(), b.perms));
+    Inode *d2 = a.lookup(to, n), *f2 = a.lookup(to, f);
+    EXPECT_EQ(d, d2);
+    EXPECT_EQ(fin, f2);
+    int r = 0;
+    EXPECT_EQ(nullptr, a.lookup(dir, n, &r));
+    EXPECT_EQ(-ENOENT, r);
+    for (Inode *in : {d, fin, d2, f2})
+      if (in)
+        ceph_ll_put(a.cmount, in);
+  }
+  // and with readdir filling in the names
+  struct ceph_dir_result *dirp = nullptr;
+  ASSERT_EQ(0, ceph_ll_opendir(b.cmount, bto, &dirp, b.perms));
+  while (ceph_readdir(b.cmount, dirp))
+    ;
+  EXPECT_EQ(0, ceph_ll_releasedir(b.cmount, dirp));
+  ceph_ll_put(b.cmount, bdir);
+  ceph_ll_put(b.cmount, bto);
+  ceph_ll_put(a.cmount, to);
+  ASSERT_EQ(0, ceph_ll_close(a.cmount, sfh));
+  ceph_ll_put(a.cmount, sin);
   ceph_ll_put(a.cmount, dir);
 }
