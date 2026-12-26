@@ -540,6 +540,143 @@ TEST_P(KVTest, RocksDBColumnFamilyTest) {
   fini();
 }
 
+// capacity of a binned_lru block cache, -1 for none
+static int64_t cache_capacity(std::shared_ptr<PriorityCache::PriCache> c)
+{
+  return c ? c->get_committed_size() : -1;
+}
+
+// A column family whose options give it a block cache of its own, as the
+// default bluestore_rocksdb_cfs does for O, creates it at the size set for
+// it before open. The other column families keep rocksdb_cache_size.
+TEST_P(KVTest, RocksDBColumnFamilyBlockCacheSize) {
+  if (string(GetParam()) != "rocksdb")
+    return;
+  const int64_t rocksdb_cache_size = g_conf()->rocksdb_cache_size;
+  const int64_t default_size = 64 << 20;
+  const int64_t onode_size = 24 << 20;
+  // O has 3 shards, as in bluestore_rocksdb_cfs, and they share one cache
+  const std::string cfs("O(3,0-13)=block_cache={type=binned_lru} "
+			"P=block_cache={type=binned_lru}");
+  ASSERT_EQ(0, db->init(g_conf()->bluestore_rocksdb_options));
+  db->set_cache_size(default_size);
+  ASSERT_EQ(0, db->set_cache_size("O", onode_size));
+  ASSERT_EQ(0, db->create_and_open(cout, cfs));
+  auto onode = db->get_priority_cache("O");
+  ASSERT_TRUE(onode);
+  ASSERT_NE(onode, db->get_priority_cache());
+  ASSERT_EQ(cache_capacity(onode), onode_size);
+  ASSERT_EQ(cache_capacity(db->get_priority_cache("P")), rocksdb_cache_size);
+  ASSERT_EQ(cache_capacity(db->get_priority_cache()), default_size);
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    for (int i = 0; i < 100; i++) {
+      bufferlist v;
+      v.append("value");
+      t->set("O", "key" + stringify(i), v);
+    }
+    ASSERT_EQ(0, db->submit_transaction_sync(t));
+  }
+  fini();
+
+  // an OSD start opens the existing column families and sizes it again
+  init();
+  ASSERT_EQ(0, db->init(g_conf()->bluestore_rocksdb_options));
+  db->set_cache_size(default_size);
+  ASSERT_EQ(0, db->set_cache_size("O", onode_size / 2));
+  ASSERT_EQ(0, db->open(cout, cfs));
+  ASSERT_EQ(cache_capacity(db->get_priority_cache("O")), onode_size / 2);
+  ASSERT_EQ(cache_capacity(db->get_priority_cache("P")), rocksdb_cache_size);
+  for (int i = 0; i < 100; i++) {
+    bufferlist v;
+    ASSERT_EQ(0, db->get("O", "key" + stringify(i), &v));
+  }
+  fini();
+
+  // with no size set for it, it gets rocksdb_cache_size as before
+  init();
+  ASSERT_EQ(0, db->init(g_conf()->bluestore_rocksdb_options));
+  ASSERT_EQ(0, db->open(cout, cfs));
+  ASSERT_EQ(cache_capacity(db->get_priority_cache("O")), rocksdb_cache_size);
+  fini();
+}
+
+// A size in the column family's own block_cache options wins. A column
+// family that shares the default block cache, or a database with no column
+// families, leaves the default block cache at its own size.
+TEST_P(KVTest, RocksDBColumnFamilyBlockCacheSizeKept) {
+  if (string(GetParam()) != "rocksdb")
+    return;
+  const int64_t default_size = 64 << 20;
+  const int64_t onode_size = 24 << 20;
+  auto create = [&](const std::string& cfs) {
+    fini();
+    rm_r("kv_test_temp_dir");
+    ASSERT_EQ(0, ::mkdir("kv_test_temp_dir", 0777));
+    init();
+    ASSERT_EQ(0, db->init(g_conf()->bluestore_rocksdb_options));
+    db->set_cache_size(default_size);
+    ASSERT_EQ(0, db->set_cache_size("O", onode_size));
+    ASSERT_EQ(0, db->create_and_open(cout, cfs));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(
+    create("O(3,0-13)=block_cache={type=binned_lru;size=8M}"));
+  ASSERT_EQ(cache_capacity(db->get_priority_cache("O")), 8 << 20);
+  ASSERT_EQ(cache_capacity(db->get_priority_cache()), default_size);
+
+  // no block_cache options: it uses the default block cache
+  ASSERT_NO_FATAL_FAILURE(create("O(3,0-13)"));
+  ASSERT_FALSE(db->get_priority_cache("O"));
+  ASSERT_EQ(cache_capacity(db->get_priority_cache()), default_size);
+
+  // block_cache options that don't ask for a cache of its own
+  ASSERT_NO_FATAL_FAILURE(create("O(3,0-13)=block_cache={block_size=16384}"));
+  ASSERT_EQ(db->get_priority_cache("O"), db->get_priority_cache());
+  ASSERT_EQ(cache_capacity(db->get_priority_cache()), default_size);
+
+  // no column families
+  ASSERT_NO_FATAL_FAILURE(create(""));
+  ASSERT_FALSE(db->get_priority_cache("O"));
+  ASSERT_EQ(cache_capacity(db->get_priority_cache()), default_size);
+  fini();
+}
+
+// A block cache that isn't binned_lru takes the size too. Its capacity
+// isn't exposed, so fill the column families and look at their usage.
+TEST_P(KVTest, RocksDBColumnFamilyBlockCacheSizeLRU) {
+  if (string(GetParam()) != "rocksdb")
+    return;
+  const int64_t onode_size = 64 << 10;
+  ASSERT_EQ(0, db->init(g_conf()->bluestore_rocksdb_options));
+  ASSERT_EQ(0, db->set_cache_size("O", onode_size));
+  ASSERT_EQ(0, db->create_and_open(cout, "O(3,0-13)=block_cache={type=lru} "
+				   "P=block_cache={type=lru}"));
+  ASSERT_FALSE(db->get_priority_cache("O"));
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    for (int i = 0; i < 4096; i++) {
+      bufferlist v;
+      v.append(gen_random_string(1024));
+      t->set("O", "key" + stringify(i), v);
+      t->set("P", "key" + stringify(i), v);
+    }
+    ASSERT_EQ(0, db->submit_transaction_sync(t));
+  }
+  db->compact();
+  for (int i = 0; i < 4096; i++) {
+    bufferlist o, p;
+    ASSERT_EQ(0, db->get("O", "key" + stringify(i), &o));
+    ASSERT_EQ(0, db->get("P", "key" + stringify(i), &p));
+  }
+  std::cout << "O block cache usage " << db->get_cache_usage("O")
+	    << ", P block cache usage " << db->get_cache_usage("P") << std::endl;
+  ASSERT_GE(db->get_cache_usage("O"), 0);
+  ASSERT_LE(db->get_cache_usage("O"), onode_size);
+  ASSERT_GT(db->get_cache_usage("P"), onode_size);
+  fini();
+}
+
 TEST_P(KVTest, RocksDBIteratorTest) {
   if(string(GetParam()) != "rocksdb")
     return;

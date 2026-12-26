@@ -98,6 +98,8 @@ class RocksDBStore : public KeyValueDB {
 
   uint64_t cache_size = 0;
   bool set_cache_flag = false;
+  /// column family name -> size of the block cache it gets of its own
+  std::unordered_map<std::string, uint64_t> cf_cache_sizes;
   friend class ShardMergeIteratorImpl;
   friend class CFIteratorImpl;
   friend class WholeMergeIteratorImpl;
@@ -548,6 +550,11 @@ err:
   int set_cache_size(uint64_t s) override {
     cache_size = s;
     set_cache_flag = true;
+    return 0;
+  }
+
+  int set_cache_size(const std::string& prefix, uint64_t s) override {
+    cf_cache_sizes[prefix] = s;
     return 0;
   }
 
