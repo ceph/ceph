@@ -1329,18 +1329,24 @@ void Client::update_inode_file_time(Inode *in, int issued, uint64_t time_warp_se
 
 void Client::_fragmap_remove_non_leaves(Inode *in)
 {
-  for (map<frag_t,int>::iterator p = in->fragmap.begin(); p != in->fragmap.end(); )
+  if (!in->rare)
+    return;
+  auto& fragmap = in->rare->fragmap;
+  for (auto p = fragmap.begin(); p != fragmap.end(); )
     if (!in->dirfragtree.is_leaf(p->first))
-      in->fragmap.erase(p++);
+      fragmap.erase(p++);
     else
       ++p;
 }
 
 void Client::_fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds)
 {
-  for (auto p = in->fragmap.begin(); p != in->fragmap.end(); )
+  if (!in->rare)
+    return;
+  auto& fragmap = in->rare->fragmap;
+  for (auto p = fragmap.begin(); p != fragmap.end(); )
     if (p->second == mds)
-      in->fragmap.erase(p++);
+      fragmap.erase(p++);
     else
       ++p;
 }
@@ -1414,7 +1420,8 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
     in->gid = st->gid;
     in->btime = st->btime;
     in->snap_btime = st->snap_btime;
-    in->snap_metadata = st->snap_metadata;
+    if (in->rare || !st->snap_metadata.empty())
+      in->get_rare().snap_metadata = st->snap_metadata;
     {
       std::scoped_lock il(in->lock);
       in->fscrypt_auth = st->fscrypt_auth;
@@ -1849,9 +1856,9 @@ void Client::update_dir_dist(Inode *in, DirStat *dst, mds_rank_t from)
   // auth
   ldout(cct, 20) << "got dirfrag map for " << in->ino << " frag " << dst->frag << " to mds " << dst->auth << dendl;
   if (dst->auth >= 0) {
-    in->fragmap[dst->frag] = dst->auth;
-  } else {
-    in->fragmap.erase(dst->frag);
+    in->get_rare().fragmap[dst->frag] = dst->auth;
+  } else if (in->rare) {
+    in->rare->fragmap.erase(dst->frag);
   }
   if (!in->dirfragtree.is_leaf(dst->frag)) {
     in->dirfragtree.force_to_leaf(cct, dst->frag);
@@ -1862,9 +1869,9 @@ void Client::update_dir_dist(Inode *in, DirStat *dst, mds_rank_t from)
   if (from == dst->auth) {
     in->dir_replicated = !dst->dist.empty();
     if (!dst->dist.empty())
-      in->frag_repmap[dst->frag].assign(dst->dist.begin(), dst->dist.end()) ;
-    else
-      in->frag_repmap.erase(dst->frag);
+      in->get_rare().frag_repmap[dst->frag].assign(dst->dist.begin(), dst->dist.end()) ;
+    else if (in->rare)
+      in->rare->frag_repmap.erase(dst->frag);
   }
 }
 
@@ -2405,18 +2412,19 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
     if (req->get_op() == CEPH_MDS_OP_GETATTR)
       issued = req->inode()->caps_issued();
 
-    if (is_hash && S_ISDIR(in->mode) && (!in->fragmap.empty() || !in->frag_repmap.empty())) {
+    if (is_hash && S_ISDIR(in->mode) && in->rare &&
+	(!in->rare->fragmap.empty() || !in->rare->frag_repmap.empty())) {
       frag_t fg = in->dirfragtree[hash];
       if (!req->auth_is_best(issued)) {
-        auto repmapit = in->frag_repmap.find(fg);
-        if (repmapit != in->frag_repmap.end()) {
+        auto repmapit = in->rare->frag_repmap.find(fg);
+        if (repmapit != in->rare->frag_repmap.end()) {
           auto& repmap = repmapit->second;
           auto r = ceph::util::generate_random_number<uint64_t>(0, repmap.size()-1);
           mds = repmap.at(r);
         }
       } else {
-        auto it = in->fragmap.find(fg);
-        if (it != in->fragmap.end()) {
+        auto it = in->rare->fragmap.find(fg);
+        if (it != in->rare->fragmap.end()) {
 	  mds = it->second;
 	  if (phash_diri)
 	    *phash_diri = in;
@@ -15502,7 +15510,10 @@ int Client::get_snap_info(const char *path, const UserPerm &perms, SnapInfo *sna
   }
 
   snap_info->id = in->snapid;
-  snap_info->metadata = in->snap_metadata;
+  if (in->rare)
+    snap_info->metadata = in->rare->snap_metadata;
+  else
+    snap_info->metadata.clear();
   return 0;
 }
 

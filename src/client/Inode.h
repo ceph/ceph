@@ -376,7 +376,6 @@ struct Inode : RefCountedObject {
   // special stuff
   version_t version = 0;           // auth only
   version_t xattr_version = 0;
-  std::map<std::string, std::string> snap_metadata;
 
   // inline data
   version_t  inline_version = 0;
@@ -516,13 +515,36 @@ struct Inode : RefCountedObject {
   uint64_t requested_max_size = 0;
 
   std::map<std::string,bufferptr> xattrs;
-  std::map<frag_t,int> fragmap;  // known frag -> mds mappings
-  std::map<frag_t, std::vector<mds_rank_t>> frag_repmap; // non-auth mds mappings
+
+  /*
+   * What few inodes ever have (directories with fragments on several
+   * mds, snapshots with metadata, files with delegations): allocated when
+   * first needed and kept until the inode goes, so a pointer or reference
+   * into it stays good.  Changed under client_lock; the pointer and the
+   * delegations under lock too, as put_cap_ref() looks at them under lock
+   * alone.
+   */
+  struct Rare {
+    std::map<frag_t,int> fragmap;  // known frag -> mds mappings
+    std::map<frag_t, std::vector<mds_rank_t>> frag_repmap; // non-auth mds mappings
+    std::map<std::string, std::string> snap_metadata;
+    std::list<Delegation> delegations;
+    std::list<ceph::condition_variable*> waitfor_deleg;
+  };
+  std::unique_ptr<Rare> rare;
+  Rare& get_rare() {
+    if (!rare) {
+      auto r = std::make_unique<Rare>();
+      std::scoped_lock l(lock);
+      rare = std::move(r);
+    }
+    return *rare;
+  }
+  bool has_delegations() const { return rare && !rare->delegations.empty(); }
 
   std::vector<Context*> waitfor_caps;
   std::vector<Context*> waitfor_caps_pending;
   std::vector<Context*> waitfor_commit;
-  std::list<ceph::condition_variable*> waitfor_deleg;
 
   Dentry *get_first_parent() {
     ceph_assert(!dentries.empty());
@@ -566,8 +588,6 @@ struct Inode : RefCountedObject {
       (fcntl_locks && !fcntl_locks->empty()) ||
       (flock_locks && !flock_locks->empty());
   }
-
-  std::list<Delegation> delegations;
 
   xlist<MetaRequest*> unsafe_ops;
 

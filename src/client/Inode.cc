@@ -37,10 +37,10 @@ Inode::~Inode()
     ceph_assert(oset.objects.empty());
   }
 
-  if (!delegations.empty()) {
+  if (has_delegations()) {
     lsubdout(client->cct, client, 0) << __func__ << ": leftover delegations on inode 0x"
       << std::hex << ino << std::dec << dendl;
-    ceph_assert(delegations.empty());
+    ceph_assert(!has_delegations());
   }
 }
 
@@ -714,9 +714,9 @@ void Inode::dump(Formatter *f) const
   if (is_dir()) {
     f->dump_int("dir_hashed", (int)dir_hashed);
     f->dump_int("dir_replicated", (int)dir_replicated);
-    if (dir_replicated) {
+    if (dir_replicated && rare) {
       f->open_array_section("dirfrags");
-      for (const auto &frag : frag_repmap) {
+      for (const auto &frag : rare->frag_repmap) {
         f->open_object_section("frags");
         CachedStackStringStream css;
         *css << std::hex << frag.first.value() << "/" << std::dec << frag.first.bits();
@@ -877,21 +877,21 @@ void Inode::set_async_err(int r)
 
 bool Inode::has_recalled_deleg()
 {
-  if (delegations.empty())
+  if (!has_delegations())
     return false;
 
   // Either all delegations are recalled or none are. Just check the first.
-  Delegation& deleg = delegations.front();
+  Delegation& deleg = rare->delegations.front();
   return deleg.is_recalled();
 }
 
 bool Inode::is_write_delegated()
 {
-  if (delegations.empty()) {
+  if (!has_delegations()) {
     return false;
   }
 
-  for (auto& deleg : delegations) {
+  for (auto& deleg : rare->delegations) {
     if (deleg.is_write_delegated() && !deleg.is_recalled()) {
       return true;
     }
@@ -902,12 +902,12 @@ bool Inode::is_write_delegated()
 
 void Inode::recall_deleg(bool skip_read)
 {
-  if (delegations.empty())
+  if (!has_delegations())
     return;
 
   // Issue any recalls
-  for (list<Delegation>::iterator d = delegations.begin();
-       d != delegations.end(); ++d) {
+  for (list<Delegation>::iterator d = rare->delegations.begin();
+       d != rare->delegations.end(); ++d) {
 
     Delegation& deleg = *d;
     deleg.recall(skip_read);
@@ -916,14 +916,14 @@ void Inode::recall_deleg(bool skip_read)
 
 bool Inode::delegations_broken(bool skip_read)
 {
-  if (delegations.empty()) {
+  if (!has_delegations()) {
     lsubdout(client->cct, client, 10) <<
 	  __func__ << ": delegations empty on " << *this << dendl;
     return true;
   }
 
   if (skip_read) {
-    Delegation& deleg = delegations.front();
+    Delegation& deleg = rare->delegations.front();
     lsubdout(client->cct, client, 10) <<
 	__func__ << ": read delegs only on " << *this << dendl;
     if (deleg.get_type() == CEPH_FILE_MODE_RD) {
@@ -943,7 +943,7 @@ void Inode::break_deleg(bool skip_read)
   recall_deleg(skip_read);
 
   while (!delegations_broken(skip_read))
-    client->wait_on_list(waitfor_deleg);
+    client->wait_on_list(rare->waitfor_deleg);
 }
 
 /**
@@ -1022,6 +1022,7 @@ int Inode::set_deleg(Fh *fh, unsigned type, ceph_deleg_cb_t cb, void *priv)
     return -EAGAIN;
   }
 
+  auto& delegations = get_rare().delegations;
   for (list<Delegation>::iterator d = delegations.begin();
        d != delegations.end(); ++d) {
     Delegation& deleg = *d;
@@ -1044,8 +1045,10 @@ int Inode::set_deleg(Fh *fh, unsigned type, ceph_deleg_cb_t cb, void *priv)
  */
 void Inode::unset_deleg(Fh *fh)
 {
-  for (list<Delegation>::iterator d = delegations.begin();
-       d != delegations.end(); ++d) {
+  if (!rare)
+    return;
+  for (list<Delegation>::iterator d = rare->delegations.begin();
+       d != rare->delegations.end(); ++d) {
     Delegation& deleg = *d;
     if (deleg.get_fh() == fh) {
       // off the list under lock (see set_deleg()), but destroyed without
@@ -1053,10 +1056,10 @@ void Inode::unset_deleg(Fh *fh)
       list<Delegation> gone;
       {
         std::scoped_lock l(lock);
-        gone.splice(gone.end(), delegations, d);
+        gone.splice(gone.end(), rare->delegations, d);
       }
       gone.clear();
-      client->signal_cond_list(waitfor_deleg);
+      client->signal_cond_list(rare->waitfor_deleg);
       break;
     }
   }
