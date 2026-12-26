@@ -118,7 +118,7 @@ static constexpr std::array<__s32, 256> make_ceph_to_hostos_conv() {
         C2H_ERRNO(123, EPERM);   //TODO ENOMEDIUM
         C2H_ERRNO(124, EPERM);   //TODO EMEDIUMTYPE - not used
         C2H_ERRNO(125, ECANCELED);      
-        C2H_ERRNO(126, EPERM);   //TODO ENOKEY
+        C2H_ERRNO(126, ENOKEY);
         C2H_ERRNO(127, EPERM);   //TODO EKEYEXPIRED
         C2H_ERRNO(128, EPERM);   //TODO EKEYREVOKED
         C2H_ERRNO(129, EPERM);   //TODO EKEYREJECTED

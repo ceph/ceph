@@ -200,7 +200,7 @@ __s32 ceph_to_hostos_errno(__s32 r)
       case -125:
         return -ECANCELED;
       case -126:
-        return -EPERM; //TODO ENOKEY
+        return -ENOKEY;
       case -127:
         return -EPERM; //TODO EKEYEXPIRED
       case -128:
