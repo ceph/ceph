@@ -50,7 +50,19 @@ class XFSTestsDev(CephFSTestCase):
     def tearDown(self):
         self.del_users_and_groups()
         self.del_repos()
+        self.cleanup_unmounted_mntpts()
         super(XFSTestsDev, self).tearDown()
+
+    def cleanup_unmounted_mntpts(self):
+        """
+        xfstests-dev unmounts $TEST_DEV by its name, which is "ceph-fuse" for
+        every ceph-fuse mount, so it can unmount the mounts of this test too.
+        Whoever unwinds later skips a mount that is gone already. Remove its
+        mount point here, or teuthology can't remove its test directory.
+        """
+        for m in self.mounts:
+            if not m.is_mounted():
+                m.cleanup()
 
     def del_users_and_groups(self):
         self.mount_a.client_remote.run(args=['sudo', 'userdel', '--force',
