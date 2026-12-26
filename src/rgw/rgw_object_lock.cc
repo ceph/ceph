@@ -126,6 +126,11 @@ list<RGWObjectLock> RGWObjectLock::generate_test_instances() {
 }
 
 void RGWObjectRetention::decode_xml(XMLObj *obj) {
+  XMLObjIter iter = obj->find_first();
+  if (!iter.get_next()) {
+    // an empty Retention element removes the retention
+    return;
+  }
   RGWXMLDecoder::decode_xml("Mode", mode, obj, true);
   if (mode.compare("GOVERNANCE") != 0 && mode.compare("COMPLIANCE") != 0) {
     throw RGWXMLDecoder::err("bad Mode in retention");

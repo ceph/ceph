@@ -179,6 +179,10 @@ public:
     return retain_until_date;
   }
 
+  bool is_empty() const {
+    return mode.empty();
+  }
+
   void encode(bufferlist& bl) const {
     ENCODE_START(2, 1, bl);
     encode(mode, bl);
