@@ -16,6 +16,8 @@
 #include "include/stringify.h"
 #include "NVMeofGwMon.h"
 #include "Monitor.h"
+#include "OSDMonitor.h"
+#include "Paxos.h"
 #include "common/errno.h"
 #include "messages/MMonCommand.h"
 #include "messages/MNVMeofGwBeacon.h"
@@ -84,24 +86,77 @@ void NVMeofGwMon::on_shutdown()
   dout(10) <<  "called " << dendl;
 }
 
+void NVMeofGwMon::maybe_propose_osd_blocklist()
+{
+  if (!pending_map.osd_blocklist_pending) {
+    return;
+  }
+  ceph_assert(mon.osdmon()->is_writeable());
+  dout(4) << "propose OSD blocklist with NVMe-oF map epoch "
+	  << pending_map.epoch << dendl;
+  mon.osdmon()->request_proposal();
+  pending_map.osd_blocklist_pending = false;
+}
+
+bool NVMeofGwMon::maybe_plug_paxos()
+{
+  if (paxos.is_plugged()) {
+    return false;
+  }
+  paxos.plug();
+  return true;
+}
+
+void NVMeofGwMon::maybe_unplug_paxos(bool plugged)
+{
+  if (plugged) {
+    paxos.unplug();
+  }
+}
+
+void NVMeofGwMon::on_active()
+{
+  if (!mon.is_leader() || !is_writeable()) {
+    return;
+  }
+  bool propose = false;
+  bool plugged = maybe_plug_paxos();
+  pending_map.mon = &mon;
+  bool modified = pending_map.reconcile_committed_blocklist(propose);
+  if (pending_map.osd_blocklist_pending) {
+    maybe_propose_osd_blocklist();
+    force_immediate_propose();
+    propose = true;
+  }
+  maybe_unplug_paxos(plugged);
+  if (modified || propose) {
+    dout(4) << "propose reconciled NVMe-oF map" << dendl;
+    propose_pending();
+  }
+}
+
 void NVMeofGwMon::check_beacon_timeout(ceph::coarse_mono_clock::time_point now,
      bool &propose_pending)
 {
   const auto nvmegw_beacon_grace =
 	  g_conf().get_val<std::chrono::seconds>("mon_nvmeofgw_beacon_grace");
-  for (auto &itr : last_beacon) {
-    auto& lb = itr.first;
-    auto last_beacon_time = itr.second;
+  for (auto itr = last_beacon.begin(); itr != last_beacon.end(); ) {
+    auto& lb = itr->first;
+    auto last_beacon_time = itr->second;
     if (last_beacon_time < (now - nvmegw_beacon_grace)) {
       auto diff = now - last_beacon_time;
       int seconds = std::chrono::duration_cast<std::chrono::seconds>(diff).count();
           dout(1) << "beacon timeout for GW " << lb.gw_id << " for "
                   << seconds <<" sec" << dendl;
-      pending_map.process_gw_map_gw_down(lb.gw_id, lb.group_key, propose_pending);
-      last_beacon.erase(lb);
+      int rc = pending_map.process_gw_map_gw_down(lb.gw_id, lb.group_key, propose_pending);
+      if (rc != -EAGAIN) {
+	itr = last_beacon.erase(itr);
+	continue;
+      }
     } else {
       dout(20) << "beacon live for GW " << lb.group_key <<" "<< lb.gw_id << dendl;
     }
+    ++itr;
   }
   last_beacon_check = now;
 
@@ -126,6 +181,13 @@ void NVMeofGwMon::tick()
     return;
   }
   bool _propose_pending = false;
+  bool plugged = maybe_plug_paxos();
+  pending_map.mon = &mon;
+  bool reconcile_propose = false;
+  if (pending_map.reconcile_committed_blocklist(reconcile_propose)) {
+    _propose_pending = true;
+  }
+  _propose_pending |= reconcile_propose;
   
   const auto now = ceph::coarse_mono_clock::now();
   const std::chrono::duration<double>
@@ -189,6 +251,13 @@ void NVMeofGwMon::tick()
   pending_map.handle_abandoned_ana_groups(propose);
   _propose_pending |= propose;
 
+  if (pending_map.osd_blocklist_pending) {
+    maybe_propose_osd_blocklist();
+    force_immediate_propose();
+    _propose_pending = true;
+  }
+  maybe_unplug_paxos(plugged);
+
   if (_propose_pending) {
     dout(10) << "propose pending " <<dendl;
     propose_pending();
@@ -241,6 +310,15 @@ void NVMeofGwMon::restore_pending_map_info(NVMeofGwMap & tmp_map) {
             gw_created_pair.second.beacon_sequence;
       pending_map.created_gws[group_key][gw_id].beacon_sequence_ooo =
             gw_created_pair.second.beacon_sequence_ooo;
+      for (auto& bl : gw_created_pair.second.blocklist_data) {
+	auto pending_bl =
+	  pending_map.created_gws[group_key][gw_id].blocklist_data.find(bl.first);
+	if (pending_bl !=
+	    pending_map.created_gws[group_key][gw_id].blocklist_data.end() &&
+	    pending_bl->second.addrs.size() == 0) {
+	  pending_bl->second.addrs = bl.second.addrs;
+	}
+      }
     }
   }
 }
@@ -249,6 +327,11 @@ void NVMeofGwMon::create_pending()
 {
   NVMeofGwMap tmp_map = pending_map;
   pending_map = map;// deep copy of the object
+  pending_map.mon = map.mon;
+  pending_map.osd_blocklist_pending = false;
+  pending_map.last_blocklist_addrs = entity_addrvec_t();
+  pending_map.last_blocklist_gw.clear();
+  pending_map.last_blocklist_epoch = 0;
   restore_pending_map_info(tmp_map);
   pending_map.epoch++;
   dout(10) << " pending " << pending_map  << dendl;
@@ -426,24 +509,41 @@ bool NVMeofGwMon::preprocess_query(MonOpRequestRef op)
 bool NVMeofGwMon::prepare_update(MonOpRequestRef op)
 {
   auto m = op->get_req<PaxosServiceMessage>();
+  bool r = false;
+  bool plugged = maybe_plug_paxos();
   switch (m->get_type()) {
   case MSG_MNVMEOF_GW_BEACON:
-    return prepare_beacon(op);
+    r = prepare_beacon(op);
+    break;
 
   case MSG_MON_COMMAND:
     try {
-      return prepare_command(op);
+      r = prepare_command(op);
     } catch (const bad_cmd_get& e) {
       bufferlist bl;
       mon.reply_command(op, -EINVAL, e.what(), bl, get_last_committed());
-      return false; /* nothing to propose! */
+      r = false; /* nothing to propose! */
     }
+    break;
 
   default:
     mon.no_reply(op);
     dout(1) << "Unhandled message type " << m->get_type() << dendl;
-    return false; /* nothing to propose! */
+    r = false; /* nothing to propose! */
+    break;
   }
+  if (pending_map.osd_blocklist_pending) {
+    maybe_propose_osd_blocklist();
+    if (r) {
+      force_immediate_propose();
+    } else {
+      // A blocklist was recorded, so the NVMe-oF map must commit with it.
+      r = true;
+      force_immediate_propose();
+    }
+  }
+  maybe_unplug_paxos(plugged);
+  return r;
 }
 
 bool NVMeofGwMon::nvme_gw_show_command(ceph::Formatter* f, bufferlist &rdata, const std::string  &pool,
@@ -718,10 +818,15 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
 		 << pool << " " << group << "  rc " << rc << dendl;
 	err = 0;
 	sstrm.str("");
+      } else if (rc == -EAGAIN) {
+	err = rc;
+	dout(4) << "Error: GW delete deferred until OSDMonitor is writeable "
+		<< id << " " << pool << " " << group << dendl;
+	sstrm.str("");
       }
     }
     // propose pending would be generated by the PaxosService
-    if ((rc != -EEXIST) && (rc != -EINVAL)) {
+    if ((rc != -EEXIST) && (rc != -EINVAL) && (rc != -EAGAIN)) {
       response = true;
     }
   }
@@ -739,7 +844,7 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
              gw_admin_state_t::GW_ADMIN_DISABLED;
     bool propose = false;
     rc = pending_map.cfg_admin_state_change(id, group_key, set, propose);
-    if (rc == -EINVAL) {
+    if (rc == -EINVAL || rc == -EAGAIN) {
       err = rc;
       dout (4) << "Error: GW cannot be set to admin state " << id
           << " " << pool << " " << group << "  rc " << rc << dendl;
@@ -900,6 +1005,11 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
     }
   getline(sstrm, rs);
   if (response == false) {
+    if (err == -EAGAIN) {
+      dout(4) << "OSDMonitor not writeable, retry command later" << dendl;
+      mon.osdmon()->wait_for_writeable(op, new C_RetryMessage(this, op));
+      return false;
+    }
     if (err < 0 && rs.length() == 0) {
       rs = cpp_strerror(err);
       dout(10) << "Error command  err : "<< err  << " rs-len: "
@@ -916,12 +1026,16 @@ bool NVMeofGwMon::prepare_command(MonOpRequestRef op)
 void NVMeofGwMon::process_gw_down(const NvmeGwId &gw_id,
    const NvmeGroupKey& group_key, bool &propose_pending)
 {
+  int rc = pending_map.process_gw_map_gw_down(gw_id, group_key, propose_pending);
+  if (rc == -EAGAIN) {
+    dout(4) << "process_gw_down deferred for GW " << gw_id << dendl;
+    return;
+  }
   LastBeacon lb = {gw_id, group_key};
   auto it = last_beacon.find(lb);
   if (it != last_beacon.end()) {
     last_beacon.erase(it);
   }
-  pending_map.process_gw_map_gw_down(gw_id, group_key, propose_pending);
 }
 
 bool NVMeofGwMon::preprocess_beacon(MonOpRequestRef op)
