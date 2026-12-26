@@ -4889,10 +4889,11 @@ bool OSDMonitor::prepare_beacon(MonOpRequestRef op)
     }
     pending_inc.new_xinfo[from].last_purged_snaps_scrub =
       beacon->last_purged_snaps_scrub;
-    return true;
-  } else {
-    return false; /* nothing to propose */
+    // Don't force a new OSDMap epoch just for the timestamp update.
+    // The change will be included in the next epoch proposed for
+    // other reasons (Fixes: https://tracker.ceph.com/issues/82064).
   }
+  return false;
 }
 
 // ---------------
