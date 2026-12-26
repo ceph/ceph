@@ -281,6 +281,10 @@ bool is_config_key_uri(const std::string& uri);
 int get_config_key(librados::Rados& rados, const std::string& uri,
                    std::string* value);
 
+/// use the connection modes of this client for a connection to another
+/// cluster that is not set up by a configuration file
+void copy_connection_modes(CephContext* cct, CephContext* remote_cct);
+
 } // namespace util
 } // namespace librbd
 

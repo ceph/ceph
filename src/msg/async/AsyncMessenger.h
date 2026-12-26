@@ -19,6 +19,7 @@
 #define CEPH_ASYNCMESSENGER_H
 
 #include <map>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 
@@ -29,11 +30,14 @@
 #include "common/ceph_mutex.h"
 #include "common/Cond.h"
 #include "common/Thread.h"
+#include "common/config_obs.h"
+#include "common/config_proxy.h"
 
 #include "msg/SimplePolicyMessenger.h"
 #include "msg/DispatchQueue.h"
 #include "AsyncConnection.h"
 #include "Event.h"
+#include "msgr2_kex_config.h"
 
 #include "include/ceph_assert.h"
 #include "common/admin_socket.h"
@@ -253,6 +257,28 @@ private:
 
   /// overall lock used for AsyncMessenger data structures
   mutable ceph::mutex lock = ceph::make_mutex("AsyncMessenger::lock");
+
+  /// drops the parsed msgr2 options when one of them changes
+  class KexConfigObserver : public md_config_obs_t {
+    AsyncMessenger& msgr;
+  public:
+    explicit KexConfigObserver(AsyncMessenger& msgr) : msgr(msgr) {}
+    std::vector<std::string> get_tracked_keys() const noexcept override {
+      return Msgr2KexConfig::get_tracked_keys();
+    }
+    void handle_conf_change(const ConfigProxy& conf,
+                            const std::set<std::string>& changed) override {
+      std::lock_guard l{msgr.msgr2_kex_config_lock};
+      msgr.msgr2_kex_config.reset();
+      msgr.msgr2_kex_config_to_mon.reset();
+    }
+  };
+  KexConfigObserver kex_config_observer{*this};
+  ceph::mutex msgr2_kex_config_lock =
+    ceph::make_mutex("AsyncMessenger::msgr2_kex_config_lock");
+  std::shared_ptr<const Msgr2KexConfig> msgr2_kex_config;
+  /// for the connections that we open to monitors
+  std::shared_ptr<const Msgr2KexConfig> msgr2_kex_config_to_mon;
   // AsyncMessenger stuff
   /// approximately unique ID set by the Constructor for use in entity_addr_t
   uint64_t nonce;
@@ -396,6 +422,17 @@ public:
 
   uint64_t get_nonce() const {
     return nonce;
+  }
+
+  /// the key exchange and key update options, parsed on first use and
+  /// again after a change; a connection takes them when it connects
+  std::shared_ptr<const Msgr2KexConfig> get_msgr2_kex_config(bool to_mon) {
+    std::lock_guard l{msgr2_kex_config_lock};
+    auto& conf = to_mon ? msgr2_kex_config_to_mon : msgr2_kex_config;
+    if (!conf) {
+      conf = std::make_shared<const Msgr2KexConfig>(cct, to_mon);
+    }
+    return conf;
   }
 
   /**

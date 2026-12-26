@@ -751,6 +751,16 @@ add_executable(unittest_auth
 add_ceph_unittest(unittest_auth)
 target_link_libraries(unittest_auth global)
 
+# unittest_cephx_service: CephxServiceHandler is in the mon library
+if(NOT WIN32)
+  add_executable(unittest_cephx_service
+    test_cephx_service.cc
+    $<TARGET_OBJECTS:unit-main>
+    )
+  add_ceph_unittest(unittest_cephx_service)
+  target_link_libraries(unittest_cephx_service mon global)
+endif(NOT WIN32)
+
 # unittest_workqueue
 add_executable(unittest_workqueue
   test_workqueue.cc

@@ -150,7 +150,7 @@ private:
   AuthRegistry *auth_registry;
   // not necessarily MonClient's monc_lock: the pinger owns a MonConnection
   // and guards it with its own lock
-  ceph::mutex& auth_lock;
+  [[maybe_unused]] ceph::mutex& auth_lock; // only read by assertions
 };
 
 

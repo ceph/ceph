@@ -37,6 +37,7 @@
 #include <boost/endian/conversion.hpp>
 #include <openssl/aes.h>
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 
 #include <array>
 #include <errno.h>
@@ -977,7 +978,7 @@ public:
       return -EPERM;
     }
 
-    if (memcmp(hmac, inhash.c_str(), sizeof(hmac)) != 0) {
+    if (CRYPTO_memcmp(hmac, inhash.c_str(), sizeof(hmac)) != 0) {
       return -EPERM;
     }
 

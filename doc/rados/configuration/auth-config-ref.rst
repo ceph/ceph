@@ -236,6 +236,56 @@ Note that even when signatures are enabled, data is not encrypted in flight.
 .. confval:: cephx_sign_messages
 
 
+.. index:: challenge response
+
+Challenge Response
+------------------
+
+An entity that authenticates proves to the monitor that it holds its key
+with an HMAC-SHA256 over a random challenge from each side. Older clients
+send this HMAC folded to 64 bits. Current clients and daemons also send the
+full 256-bit HMAC, and the monitors check the full value when it is present.
+
+To make the monitors accept only the full HMAC, set the required CephX
+version to 3:
+
+.. prompt:: bash $
+
+   ceph config set global cephx_require_version 3
+
+The monitors then also send a 128-bit challenge instead of a 64-bit
+one, and expect 128 random bits from the client as well. OSDs, MDSs and
+managers likewise send a 128-bit challenge, instead of a 64-bit one, to
+every entity that opens a connection to them, and refuse an answer to
+only the first 64 bits. Each daemon follows its own setting, so set it
+in ``global`` (a setting in the ``mon`` section reaches the monitors
+only). After that,
+clients that send only the 64-bit value can no longer
+authenticate. These are older releases and kernel clients without the
+matching libceph change. Entities with legacy ``aes`` keys can no longer
+authenticate either, because the full HMAC is defined only for ``aes256k``
+keys. ``cephx_cluster_require_version`` and
+``cephx_service_require_version`` set the same requirement for daemons
+only or for clients only.
+
+Before setting it, make sure that every entity, ``client.admin`` included,
+has an ``aes256k`` key. Otherwise the ``ceph`` command is refused as well,
+and the setting can only be undone through the admin socket of each
+monitor, on its host:
+
+.. prompt:: bash $
+
+   ceph daemon mon.<id> config set cephx_require_version 2
+   ceph config rm global cephx_require_version
+   ceph daemon mon.<id> config unset cephx_require_version
+
+.. confval:: cephx_require_version
+
+.. confval:: cephx_cluster_require_version
+
+.. confval:: cephx_service_require_version
+
+
 Time to Live
 ------------
 

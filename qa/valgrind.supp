@@ -1085,3 +1085,13 @@
    fun:call_init*
    ...
 }
+{
+   OpenSSL reachable leak via the msgr2 key exchange
+   Memcheck:Leak
+   match-leak-kinds: reachable
+   ...
+   obj:*libcrypto*
+   ...
+   fun:*ceph*crypto*onwire*KeyExchange*
+   ...
+}

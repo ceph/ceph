@@ -255,5 +255,15 @@ int get_config_key(librados::Rados& rados, const std::string& uri,
   return 0;
 }
 
+void copy_connection_modes(CephContext* cct, CephContext* remote_cct) {
+  for (auto key : {"ms_client_mode", "ms_mon_client_mode", "ms_pfs",
+                   "ms_pfs_groups"}) {
+    std::string value;
+    int r = cct->_conf.get_val(key, &value);
+    ceph_assert(r == 0);
+    remote_cct->_conf.set_val_or_die(key, value);
+  }
+}
+
 } // namespace util
 } // namespace librbd

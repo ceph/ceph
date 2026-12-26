@@ -21,7 +21,7 @@ from .blocklist import blocklist
 from .notify import Notifier, InstanceWatcher
 from .utils import INSTANCE_ID_PREFIX, MIRROR_OBJECT_NAME, Finisher, \
     AsyncOpTracker, get_metadata_pool, norm_path, connect_to_filesystem, \
-    disconnect_from_filesystem
+    disconnect_from_filesystem, with_connection_modes
 from .metrics.cache import (
     COMPLETE_CACHE_MAX, lru_cache_timeout, PARTIAL_CACHE_MAX,
     metrics_for_dir_and_peers, try_get_from_complete)
@@ -543,7 +543,8 @@ class FSSnapshotMirror:
         remote_conf = self.config_get(FSSnapshotMirror.peer_config_key(local_fs_name, peer_uuid))
         remote_cluster, remote_fs = connect_to_filesystem(client_name,
                                                           rem['cluster_name'],
-                                                          rem['fs_name'], 'remote', conf_dct=remote_conf)
+                                                          rem['fs_name'], 'remote',
+                                                          conf_dct=with_connection_modes(remote_conf, self.rados))
         try:
             remote_fs.removexattr('/', 'ceph.mirror.info')
         except cephfs.Error as e:
@@ -558,7 +559,8 @@ class FSSnapshotMirror:
 
         client_name, cluster_name = FSSnapshotMirror.split_spec(remote_cluster_spec)
         remote_cluster, remote_fs = connect_to_filesystem(client_name, cluster_name, remote_fs_name,
-                                                          'remote', conf_dct=remote_conf)
+                                                          'remote',
+                                                          conf_dct=with_connection_modes(remote_conf, self.rados))
         try:
             local_cluster_id = self.rados.get_fsid()
             remote_cluster_id = remote_cluster.get_fsid()

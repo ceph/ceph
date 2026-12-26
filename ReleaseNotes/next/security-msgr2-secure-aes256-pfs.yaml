@@ -1,0 +1,50 @@
+release-notes:
+  section:
+    security:
+      notes:
+        - |
+          The new msgr2 connection mode `secure-aes256` encrypts
+          with AES-256-GCM, where the mode `secure` uses
+          AES-128-GCM. Add it in front of the other modes of the
+          `ms_*_mode` options, for example `secure-aes256 secure
+          crc`: peers that do not know it use the next mode. Kernel
+          clients use the mount option `ms_mode=secure-aes256` or
+          `ms_mode=prefer-secure-aes256`.
+        - |
+          The new option `ms_pfs` (`off`, `prefer` or `require`;
+          default: `off`) adds forward secrecy to secure msgr2
+          connections: a later compromise of CephX keys does not
+          reveal recorded traffic. It needs OpenSSL 3.5 or later.
+          With `require`, the health warning `MS_PFS_NOT_ENFORCED`
+          tells if unencrypted (crc or msgr1) connections are still
+          allowed. Set `require` only after all daemons and clients
+          are upgraded.
+        - |
+          The new option `ms_pfs_groups` (default:
+          `secp384r1mlkem1024`) lists the key exchange groups for
+          `ms_pfs` in order of preference: `secp384r1mlkem1024`,
+          `mlkem1024` and `secp256r1mlkem768`. All of them are
+          post-quantum or hybrid groups.
+        - |
+          Secure msgr2 connections now replace their stream keys
+          without a new handshake, if both ends support it. The new
+          options `ms_key_update_bytes` (default: 64 GiB) and
+          `ms_key_update_interval` (default: one hour) limit the use
+          of one key.
+    cephx:
+      notes:
+        - |
+          With `cephx_require_version` set to `3`, monitors, OSDs,
+          MDSs and managers now accept only the full 256-bit
+          challenge response and use 128-bit challenges. Older
+          clients, and entities with legacy `aes` keys, can then no
+          longer authenticate. The default stays `2`. See the [CephX
+          configuration
+          reference](https://docs.ceph.com/en/latest/rados/configuration/auth-config-ref/).
+    upgrade:
+      notes:
+        - |
+          Do not make `secure-aes256` the only mode of an
+          `ms_*_mode` option before all daemons and clients are
+          upgraded. Earlier releases do not know the mode and cannot
+          connect.

@@ -1495,6 +1495,7 @@ int Mirror<I>::peer_bootstrap_import(librados::IoCtx& io_ctx,
   auto remote_cct = reinterpret_cast<CephContext*>(remote_rados.cct());
   remote_cct->_conf.set_val("mon_host", remote_mon_host);
   remote_cct->_conf.set_val("key", remote_key);
+  util::copy_connection_modes(cct, remote_cct);
 
   r = remote_rados.connect();
   if (r < 0) {

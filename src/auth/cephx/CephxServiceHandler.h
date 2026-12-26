@@ -28,6 +28,8 @@ struct CephXServiceTicketInfo;
 class CephxServiceHandler  : public AuthServiceHandler {
   KeyServer *key_server;
   uint64_t server_challenge = 0;
+  // the other half of a 128-bit challenge (cephx_require_version 3)
+  uint64_t server_challenge_ext = 0;
 
   ceph::shared_mutex lock = ceph::make_shared_mutex("CephxServiceHandler::lock");
 
@@ -48,6 +50,12 @@ private:
 		       ceph::buffer::list *result_bl,
 		       AuthCapsInfo *caps) override;
 
+  // cephx_require_version 3: only the full-length response is accepted
+  bool full_response_required() const;
+  bool check_challenge_response(CryptoKey& key,
+				CephXAuthenticate& req,
+				bool require_proof,
+				std::string& error);
   int verify_old_ticket(const CephXAuthenticate& req,
 			CephXServiceTicketInfo& old_ticket_info,
 			bool& should_enc_ticket);
