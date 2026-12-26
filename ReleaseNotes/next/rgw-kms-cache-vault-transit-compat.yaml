@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          With `rgw_crypt_vault_secret_engine` set to `transit compat=0` or
+          `transit compat=1`, SSE-KMS reads could fail or return wrong data, and
+          multipart uploads and copies could be stored corrupted. RGW now uses
+          the correct key for each object.
