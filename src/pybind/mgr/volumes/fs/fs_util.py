@@ -15,36 +15,34 @@ def create_pool(mgr, pool_name, **extra_args):
     # create the given pool
     command = extra_args
     command.update({'prefix': 'osd pool create', 'pool': pool_name})
-    return mgr.mon_command(command)
+    return mgr.check_mon_command(command)
 
 def remove_pool(mgr, pool_name):
     command = {'prefix': 'osd pool rm', 'pool': pool_name, 'pool2': pool_name,
                'yes_i_really_really_mean_it': True}
-    return mgr.mon_command(command)
+    return mgr.check_mon_command(command)
 
 def rename_pool(mgr, pool_name, new_pool_name):
     command = {'prefix': 'osd pool rename', 'srcpool': pool_name,
                'destpool': new_pool_name}
-    return mgr.mon_command(command)
+    return mgr.check_mon_command(command)
 
 def create_filesystem(mgr, fs_name, metadata_pool, data_pool):
     command = {'prefix': 'fs new', 'fs_name': fs_name, 'metadata': metadata_pool,
                'data': data_pool}
-    return mgr.mon_command(command)
+    return mgr.check_mon_command(command)
 
 def remove_filesystem(mgr, fs_name):
     command = {'prefix': 'fs fail', 'fs_name': fs_name}
-    r, outb, outs = mgr.mon_command(command)
-    if r != 0:
-        return r, outb, outs
+    mgr.check_mon_command(command)
 
     command = {'prefix': 'fs rm', 'fs_name': fs_name, 'yes_i_really_mean_it': True}
-    return mgr.mon_command(command)
+    return mgr.check_mon_command(command)
 
 def rename_filesystem(mgr, fs_name, new_fs_name):
     command = {'prefix': 'fs rename', 'fs_name': fs_name, 'new_fs_name': new_fs_name,
                'yes_i_really_mean_it': True}
-    return mgr.mon_command(command)
+    return mgr.check_mon_command(command)
 
 def create_mds(mgr, fs_name, placement):
     try:
