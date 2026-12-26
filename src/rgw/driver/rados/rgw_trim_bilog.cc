@@ -1803,8 +1803,14 @@ RGWCoroutine* BucketTrimManager::create_bucket_trim_cr(RGWHTTPManager *http)
                               impl.get(), impl->status_obj, this);
 }
 
-RGWCoroutine* BucketTrimManager::create_admin_bucket_trim_cr(RGWHTTPManager *http)
+RGWCoroutine* BucketTrimManager::create_admin_bucket_trim_cr(
+    RGWHTTPManager *http,
+    const std::optional<std::string>& bucket_instance)
 {
+  if (bucket_instance) {
+    return new BucketTrimInstanceCR(impl->store, http, impl.get(),
+                                    *bucket_instance, this);
+  }
   // return the trim coroutine without any polling
   return new BucketTrimCR(impl->store, http, impl->config,
                           impl.get(), impl->status_obj, this);

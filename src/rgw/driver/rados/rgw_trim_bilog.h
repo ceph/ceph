@@ -17,6 +17,8 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 
 #include "include/common_fwd.h"
@@ -86,8 +88,11 @@ class BucketTrimManager : public BucketChangeObserver, public DoutPrefixProvider
   /// create a coroutine to run the bucket trim process every trim interval
   RGWCoroutine* create_bucket_trim_cr(RGWHTTPManager *http);
 
-  /// create a coroutine to trim buckets directly via radosgw-admin
-  RGWCoroutine* create_admin_bucket_trim_cr(RGWHTTPManager *http);
+  /// create a coroutine to trim buckets directly via radosgw-admin. When
+  /// bucket_instance is set, trim only that bucket.instance metadata key.
+  RGWCoroutine* create_admin_bucket_trim_cr(
+      RGWHTTPManager *http,
+      const std::optional<std::string>& bucket_instance = std::nullopt);
 
   CephContext *get_cct() const override;
   unsigned get_subsys() const;

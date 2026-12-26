@@ -317,7 +317,7 @@ void usage()
   cout << "  bilog list                       list bucket index log\n";
   cout << "  bilog trim                       trim bucket index log (use end-marker); without end-marker, requires --yes-i-really-mean-it\n";
   cout << "  bilog status                     read bucket index log status\n";
-  cout << "  bilog autotrim                   auto trim bucket index log\n";
+  cout << "  bilog autotrim                   auto trim bucket index log (optional --bucket)\n";
   cout << "  datalog list                     list data log\n";
   cout << "  datalog trim                     trim data log\n";
   cout << "  datalog status                   read data log status\n";
@@ -11476,13 +11476,23 @@ next:
     rgw::BucketTrimConfig config;
     configure_bucket_trim(driver->ctx(), config);
 
+    std::optional<std::string> trim_bucket_instance;
+    if (!bucket_name.empty()) {
+      ret = init_bucket(tenant, bucket_name, bucket_id, &bucket);
+      if (ret < 0) {
+        cerr << "ERROR: could not init bucket: " << cpp_strerror(-ret) << std::endl;
+        return -ret;
+      }
+      trim_bucket_instance = bucket->get_info().bucket.get_key();
+    }
+
     rgw::BucketTrimManager trim(static_cast<rgw::sal::RadosStore*>(driver), config);
     ret = trim.init();
     if (ret < 0) {
       cerr << "trim manager init failed with " << cpp_strerror(ret) << std::endl;
       return -ret;
     }
-    ret = crs.run(dpp(), trim.create_admin_bucket_trim_cr(&http));
+    ret = crs.run(dpp(), trim.create_admin_bucket_trim_cr(&http, trim_bucket_instance));
     if (ret < 0) {
       cerr << "automated bilog trim failed with " << cpp_strerror(ret) << std::endl;
       return -ret;

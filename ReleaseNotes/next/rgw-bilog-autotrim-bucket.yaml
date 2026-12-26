@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin bilog autotrim` accepts an optional `--bucket` to trim
+          the bucket index log of a single bucket instance instead of running a
+          global trim pass over all bucket instances.
