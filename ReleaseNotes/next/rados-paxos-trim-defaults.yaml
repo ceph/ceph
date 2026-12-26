@@ -1,0 +1,13 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          The defaults of `paxos_trim_min` and `paxos_service_trim_min` are now
+          500, up from 250, and those of `paxos_trim_max` and
+          `paxos_service_trim_max` are now 1000, up from 500. Monitors trim, and
+          so compact their stores, less often, which reduces Monitor store
+          writes. Each Monitor store keeps up to 250 more versions of the Paxos
+          log and of each map before trimming. Clusters that set these options
+          explicitly, for example with `ceph config set`, keep their values.
+          Clusters that use the defaults get the new values when they upgrade.
