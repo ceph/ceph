@@ -1,0 +1,27 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      - Replacing daemon mds
+      - MDS_TRIM
+      - behind on trimming
+      - MDS_DAMAGE
+      - Metadata damage detected
+      - could not load the xattrs and old inodes
+      - failed to read the xattrs and old inodes
+      - journaled path context could not be filled
+      - MDS_READ_ONLY
+      - MDS in read-only mode
+      - force file system read-only
+      - replayed ESubtreeMap
+      - failed to load the subtree map checkpoint
+      - subtree map checkpoint shard
+      # the recovery tests (recover_dentries, journal reset, data scan)
+      # leave backtraces that were only due in the journal unwritten, and
+      # the scrub repair after them rewrites those of files and
+      # directories
+      - bad backtrace on
+tasks:
+- cephfs_test_runner:
+    fail_on_skip: false
+    modules:
+      - tasks.cephfs.test_journal_context_only

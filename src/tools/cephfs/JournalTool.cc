@@ -13,6 +13,7 @@
  */
 
 
+#include <optional>
 #include <sstream>
 
 #include "common/ceph_argparse.h"
@@ -599,7 +600,7 @@ int JournalTool::main_event(std::vector<const char*> &argv)
     }
 
     // Remove consumed dentries from lost+found.
-    if (other_pool && !dry_run) {
+    if (other_pool && !dry_run && !consumed_inos.empty()) {
       std::set<std::string> found;
 
       for (auto i : consumed_inos) {
@@ -613,7 +614,22 @@ int JournalTool::main_event(std::vector<const char*> &argv)
       object_t frag_oid;
       frag_oid = InodeStore::get_object_name(CEPH_INO_LOST_AND_FOUND,
 					     frag_t(), "");
-      output.omap_rm_keys(frag_oid.name, found);
+      // lost+found is in the alternate pool only if a data scan put it
+      // there: check that it exists first, the OSD must not be asked to
+      // remove keys from a missing object
+      librados::ObjectWriteOperation op;
+      op.assert_exists();
+      op.omap_rm_keys(found);
+      int rm_r = output.operate(frag_oid.name, &op);
+      if (rm_r == -ENOENT) {
+	dout(4) << "no lost+found in the alternate pool" << dendl;
+      } else if (rm_r != 0) {
+	derr << "Error removing " << found.size() << " consumed dentries "
+	     << "from lost+found: " << cpp_strerror(rm_r) << dendl;
+	if (r == 0) {
+	  r = rm_r;
+	}
+      }
     }
   } else if (command == "splice") {
     r = js.scan();
@@ -821,53 +837,6 @@ int JournalTool::recover_dentries(
     // all hardlinks we find.
     version_t old_fnode_version = 0;
 
-    // Update fnode in omap header of dirfrag object
-    bool write_fnode = false;
-    bufferlist old_fnode_bl;
-    r = input.omap_get_header(frag_oid.name, &old_fnode_bl);
-    if (r == -ENOENT) {
-      // Creating dirfrag from scratch
-      dout(4) << "failed to read OMAP header from directory fragment "
-        << frag_oid.name << " " << cpp_strerror(r) << dendl;
-      write_fnode = true;
-      // Note: creating the dirfrag *without* a backtrace, relying on
-      // MDS to regenerate backtraces on read or in FSCK
-    } else if (r == 0) {
-      // Conditionally update existing omap header
-      fnode_t old_fnode;
-      auto old_fnode_iter = old_fnode_bl.cbegin();
-      try {
-        old_fnode.decode(old_fnode_iter);
-        dout(4) << "frag " << frag_oid.name << " fnode old v" <<
-          old_fnode.version << " vs new v" << lump.fnode->version << dendl;
-        old_fnode_version = old_fnode.version;
-        write_fnode = old_fnode_version < lump.fnode->version;
-      } catch (const buffer::error &err) {
-        dout(1) << "frag " << frag_oid.name
-                << " is corrupt, overwriting" << dendl;
-        write_fnode = true;
-      }
-    } else {
-      // Unexpected error
-      dout(4) << "failed to read OMAP header from directory fragment "
-        << frag_oid.name << " " << cpp_strerror(r) << dendl;
-      return r;
-    }
-
-    if ((other_pool || write_fnode) && !dry_run) {
-      dout(4) << "writing fnode to omap header" << dendl;
-      bufferlist fnode_bl;
-      lump.fnode->encode(fnode_bl);
-      if (!other_pool || frag.ino >= MDS_INO_SYSTEM_BASE) {
-	r = output.omap_set_header(frag_oid.name, fnode_bl);
-      }
-      if (r != 0) {
-        derr << "Failed to write fnode for frag object "
-             << frag_oid.name << dendl;
-        return r;
-      }
-    }
-
     std::set<std::string> read_keys;
 
     // Compose list of potentially-existing dentries we would like to fetch
@@ -895,16 +864,78 @@ int JournalTool::recover_dentries(
       read_keys.insert(key);
     }
 
-    // Perform bulk read of existing dentries
+    // Read the fnode in the omap header of the dirfrag object and the
+    // existing dentries in one operation: a journal holds millions of
+    // lumps, and each round trip to the OSD counts.
+    bool write_fnode = false;
+    bufferlist old_fnode_bl;
     std::map<std::string, bufferlist> read_vals;
-    r = input.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
-    if (r == -ENOENT && other_pool) {
-      r = output.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
+    {
+      librados::ObjectReadOperation rop;
+      int header_r = 0, vals_r = 0;
+      rop.omap_get_header(&old_fnode_bl, &header_r);
+      rop.omap_get_vals_by_keys(read_keys, &read_vals, &vals_r);
+      r = input.operate(frag_oid.name, &rop, nullptr);
+      if (r == 0 && header_r < 0)
+        r = header_r;
+      if (r == 0 && vals_r < 0)
+        r = vals_r;
     }
-    if (r != 0) {
+    if (r == -ENOENT) {
+      // Creating dirfrag from scratch
+      dout(4) << "failed to read OMAP header from directory fragment "
+        << frag_oid.name << " " << cpp_strerror(r) << dendl;
+      write_fnode = true;
+      read_vals.clear();
+      // Note: creating the dirfrag *without* a backtrace, relying on
+      // MDS to regenerate backtraces on read or in FSCK
+      r = 0;
+      if (other_pool) {
+        r = output.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
+        if (r == -ENOENT) {
+          read_vals.clear();
+          r = 0;
+        }
+      }
+      if (r != 0) {
+        derr << "unexpected error reading fragment object "
+             << frag_oid.name << ": " << cpp_strerror(r) << dendl;
+        return r;
+      }
+    } else if (r == 0) {
+      // Conditionally update existing omap header
+      fnode_t old_fnode;
+      auto old_fnode_iter = old_fnode_bl.cbegin();
+      try {
+        old_fnode.decode(old_fnode_iter);
+        dout(4) << "frag " << frag_oid.name << " fnode old v" <<
+          old_fnode.version << " vs new v" << lump.fnode->version << dendl;
+        old_fnode_version = old_fnode.version;
+        write_fnode = old_fnode_version < lump.fnode->version;
+      } catch (const buffer::error &err) {
+        dout(1) << "frag " << frag_oid.name
+                << " is corrupt, overwriting" << dendl;
+        write_fnode = true;
+      }
+    } else {
+      // Unexpected error
       derr << "unexpected error reading fragment object "
            << frag_oid.name << ": " << cpp_strerror(r) << dendl;
       return r;
+    }
+
+    // Write the fnode, new and changed dentries and the removal of null
+    // dentries in one operation as well
+    librados::ObjectWriteOperation wop;
+    bool wrote_fnode = false;
+    if ((other_pool || write_fnode) && !dry_run) {
+      dout(4) << "writing fnode to omap header" << dendl;
+      bufferlist fnode_bl;
+      lump.fnode->encode(fnode_bl);
+      if (!other_pool || frag.ino >= MDS_INO_SYSTEM_BASE) {
+	wop.omap_set_header(fnode_bl);
+	wrote_fnode = true;
+      }
     }
 
     // Compose list of dentries we will write back
@@ -918,9 +949,15 @@ int JournalTool::recover_dentries(
       dout(4) << "inspecting fullbit " << frag_oid.name << "/" << fb.dn
         << dendl;
       bool write_dentry = false;
+      // what a context-only fullbit leaves out: keep it from the disk
+      std::optional<InodeStore> on_disk;
       if (read_vals.find(key) == read_vals.end()) {
         dout(4) << "dentry did not already exist, will create" << dendl;
         write_dentry = true;
+        if (fb.is_context_only())
+          dout(0) << "context-only fullbit " << frag_oid.name << "/" << fb.dn
+                  << " has no dentry on disk, writing it without xattrs"
+                  << " and old inodes" << dendl;
       } else {
         dout(4) << "dentry " << key << " existed already" << dendl;
         dout(4) << "dentry exists, checking versions..." << dendl;
@@ -962,6 +999,8 @@ int JournalTool::recover_dentries(
           if (inode.inode->version < fb.inode->version) {
             write_dentry = true;
           }
+          if (fb.is_context_only())
+            on_disk = std::move(inode);
         } else {
           dout(4) << "corrupt dentry in backing store, overwriting from "
             "journal" << dendl;
@@ -987,7 +1026,8 @@ int JournalTool::recover_dentries(
         encode('i', dentry_bl);
         ENCODE_START(2, 1, dentry_bl);
         encode(fb.alternate_name, dentry_bl);
-        encode_fullbit_as_inode(fb, &dentry_bl);
+        encode_fullbit_as_inode(fb, &dentry_bl,
+                                on_disk ? &*on_disk : nullptr);
         ENCODE_FINISH(dentry_bl);
 
         // Record for writing to RADOS
@@ -1103,20 +1143,34 @@ int JournalTool::recover_dentries(
 
     // Write back any new/changed dentries
     if (!write_vals.empty()) {
-      r = output.omap_set(frag_oid.name, write_vals);
-      if (r != 0) {
-	derr << "error writing dentries to " << frag_oid.name
-	     << ": " << cpp_strerror(r) << dendl;
-	return r;
-      }
+      wop.omap_set(write_vals);
     }
 
     // remove any null dentries
+    bool may_be_missing = false;
     if (!null_vals.empty()) {
-      r = output.omap_rm_keys(frag_oid.name, null_vals);
+      // The null dentries were found in the input pool.  In an alternate
+      // pool the dirfrag object is missing when nothing in this operation
+      // creates it, and then there is nothing to remove: check that it
+      // exists first, the OSD must not be asked to remove keys from a
+      // missing object
+      if (other_pool && !wrote_fnode && write_vals.empty()) {
+	wop.assert_exists();
+	may_be_missing = true;
+      }
+      wop.omap_rm_keys(null_vals);
+    }
+
+    if (wop.size() > 0) {
+      r = output.operate(frag_oid.name, &wop);
+      if (r == -ENOENT && may_be_missing) {
+	dout(4) << "no " << frag_oid.name << " in the alternate pool, "
+		<< "no null dentries to remove" << dendl;
+	r = 0;
+      }
       if (r != 0) {
-	derr << "error removing dentries from " << frag_oid.name
-	  << ": " << cpp_strerror(r) << dendl;
+	derr << "error writing fnode and dentries to " << frag_oid.name
+	     << ": " << cpp_strerror(r) << dendl;
 	return r;
       }
     }
@@ -1286,10 +1340,12 @@ int JournalTool::erase_region(JournalScanner const &js, uint64_t const pos, uint
  * @param fb a fullbit extracted from a journal entry
  * @param bare if true, leave out [EN|DE]CODE_START decoration
  * @param out_bl output, write serialized inode to this bufferlist
+ * @param keep if set, take the xattrs and old inodes from it
  */
 void JournalTool::encode_fullbit_as_inode(
   const EMetaBlob::fullbit &fb,
-  bufferlist *out_bl)
+  bufferlist *out_bl,
+  const InodeStore *keep)
 {
   ceph_assert(out_bl != NULL);
 
@@ -1301,6 +1357,11 @@ void JournalTool::encode_fullbit_as_inode(
   new_inode.snap_blob = fb.snapbl;
   new_inode.symlink = fb.symlink;
   new_inode.old_inodes = fb.old_inodes;
+  if (keep) {
+    // a context-only fullbit has no xattrs and old inodes
+    new_inode.xattrs = keep->xattrs;
+    new_inode.old_inodes = keep->old_inodes;
+  }
 
   // Serialize InodeStore
   new_inode.encode(*out_bl, CEPH_FEATURES_SUPPORTED_DEFAULT);

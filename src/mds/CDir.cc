@@ -247,6 +247,14 @@ bool CDir::check_rstats(bool scrub)
             << *this << dendl;
     return !scrub;
   }
+  // _omap_fetched() leaves a damaged dentry out and still marks the
+  // dirfrag complete, so its fragstat and rstat count a dentry that is
+  // not in the cache.  Scrub repairs that; here it is expected.
+  if (!scrub && mdcache->mds->damage_table.has_dentry_damage(this)) {
+    dout(3) << "check_rstats bailing out -- damaged dentries in "
+            << *this << dendl;
+    return true;
+  }
 
   frag_info_t frag_info;
   nest_info_t nest_info;
@@ -3191,6 +3199,7 @@ void CDir::set_dir_auth(const mds_authority_t &a)
 
   // set it.
   dir_auth = a;
+  mdcache->note_subtree_change();
 
   // new subtree root?
   if (!was_subtree && is_subtree_root()) {
