@@ -49,7 +49,14 @@ as follows:
   Re-enable user after suspension.
 
 :command:`user check`
-  Check user info.
+  Check that each bucket in a user's bucket list has resolvable metadata.
+  With :option:`--fix`, remove owner-directory list entries that refer to
+  buckets whose entrypoint and instance metadata are both missing in this
+  zone (ghost entries), and fix owner mismatches by relinking buckets. The
+  repair updates the local owner bucket list only; it does not reconcile
+  metadata across multisite zones. Do not use :option:`--fix` to remove a
+  listing while the bucket entrypoint still exists but the instance object
+  has not yet synced to this zone.
 
 :command:`user stats`
   Show user stats as accounted by the quota subsystem.

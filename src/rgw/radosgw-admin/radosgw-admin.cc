@@ -156,7 +156,7 @@ void usage()
   cout << "  user rm                          remove user\n";
   cout << "  user suspend                     suspend a user\n";
   cout << "  user enable                      re-enable user after suspension\n";
-  cout << "  user check                       check user info\n";
+  cout << "  user check                       check user's bucket list vs metadata\n";
   cout << "  user stats                       show user stats as accounted by quota subsystem\n";
   cout << "  user list                        list users\n";
   cout << "  user policy attach               attach a managed policy\n";
