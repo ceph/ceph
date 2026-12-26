@@ -210,6 +210,54 @@ done
         self.assertEqual(ce.exception.exitstatus, errno.EINVAL)
 
 
+class TestScrubMultiRank(CephFSTestCase):
+    """
+    Scrub of directories with their inode and their dirfrag on different ranks.
+    """
+
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 1
+
+    def _scrub(self, path):
+        out = self.fs.run_scrub(["start", path, "force"])
+        self.assertEqual(out['return_code'], 0)
+        # Only one directory is scrubbed.  Don't poll for the end of it: that
+        # takes long enough for the locks to gather once more, which updates
+        # the stats that this rank has of the remote dirfrag.
+        time.sleep(1)
+
+    def test_scrub_stats_of_remote_dirfrag(self):
+        """
+        That the stats of a healthy directory pass a scrub when its dirfrag is
+        on another rank, once neither the inode nor the dirfrag is dirty.
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(["mkdir", "-p", "parent/dir"])
+        self.mount_a.run_shell(["touch", "parent/dir/file"])
+        self.mount_a.setfattr("parent", "ceph.dir.pin", "0")
+        self.mount_a.setfattr("parent/dir", "ceph.dir.pin", "1")
+        self._wait_subtrees([("/parent", 0), ("/parent/dir", 1)], status=status,
+                            rank=0, path="/parent")
+
+        with self.assert_cluster_log("Scrub error on inode", present=False):
+            for i in range(4):
+                self.mount_a.run_shell(["mkdir", f"parent/dir/subdir{i}"])
+                self.mount_a.run_shell(["touch", f"parent/dir/file{i}"])
+                self.mount_a.run_shell(["sync"])
+                # the rdlocks of the scrub gather the new stats from rank 1
+                self._scrub("/parent/dir")
+                # a mismatch is ignored as long as something is dirty, and for
+                # one more scrub after rank 1 reported a dirty dirfrag
+                self.fs.flush(rank=0)
+                self.fs.flush(rank=1)
+                for _ in range(3):
+                    self._scrub("/parent/dir")
+            self.assertTrue(self.fs.wait_until_scrub_complete(sleep=1,
+                                                              timeout=60))
+
+
 class TestScrubChecks(CephFSTestCase):
     """
     Run flush and scrub commands on the specified files in the filesystem. This
