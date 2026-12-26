@@ -428,6 +428,9 @@ class BinnedLRUCache : public ShardedCache {
     return GetCapacity();
   }
   virtual void shift_bins();
+  void update_perf_counters() override {
+    UpdatePerfCounters();
+  }
   uint64_t sum_bins(uint32_t start, uint32_t end) const;
   uint32_t get_bin_count() const;
   void set_bin_count(uint32_t count);
