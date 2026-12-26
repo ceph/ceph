@@ -159,6 +159,13 @@ ScrubReserveRange::ifut<> ScrubReserveRange::run(PG &pg)
   scrubber.blocked = scrub::blocked_range_t{begin, end};
   blocked_set = true;
 
+  // A client write may have passed wait_scrub() before 'blocked' was installed
+  // above but not yet reached projected_log, so the searches below would miss
+  // it.  Wait for those writes (new ones in the range are now blocked) so that
+  // their log entries are visible and await_update() covers them.
+  co_await interruptor::make_interruptible(
+    scrubber.wait_for_inflight_writes(begin, end));
+
   // Search projected_log first (in-flight writes whose log entries have been
   // assigned but whose transactions haven't yet committed), then fall back to
   // the committed log.  This mirrors classic OSD's search_log_for_updates()
@@ -201,13 +208,27 @@ ScrubScan::ifut<> ScrubScan::run(PG &pg)
   ret.valid_through = pg.get_info().last_update;
 
   DEBUGDPP("begin: {}, end: {}", pg, begin, end);
-  auto [objects, _] = co_await pg.backend->list_objects(begin, end);
 
-  DEBUGDPP("listed {} objects", pg, objects);
-  for (const auto &object: objects) {
-    co_await scan_object(
-      pg,
-      ghobject_t(object, ghobject_t::NO_GEN, pg.get_pgid().shard));
+  // The store may return fewer objects than requested (e.g. AlienStore
+  // ignores the limit and caps results at osd_objectstore_ideal_list_max),
+  // so keep listing from 'next' until the whole [begin, end) range is covered.
+  // Otherwise objects past the first batch are silently skipped and reported
+  // as missing on this shard.
+  hobject_t cur = begin;
+  for (;;) {
+    auto [objects, next] = co_await pg.backend->list_objects(cur, end);
+
+    DEBUGDPP("listed {} objects", pg, objects);
+    for (const auto &object: objects) {
+      co_await scan_object(
+        pg,
+        ghobject_t(object, ghobject_t::NO_GEN, pg.get_pgid().shard));
+    }
+
+    if (next.is_max() || (!end.is_max() && next >= end) || next <= cur) {
+      break;
+    }
+    cur = next;
   }
 
   // Always run scan_snaps on every OSD (both primary and replica) so that
