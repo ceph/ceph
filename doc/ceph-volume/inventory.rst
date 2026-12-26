@@ -2,6 +2,11 @@
 
 ``inventory``
 =============
+
+.. meta::
+   :description: The ceph-volume inventory subcommand, which reports hardware information and metadata on every physical device of a host, or on one device, in plain or JSON format.
+   :ceph-page-type: reference
+
 The ``inventory`` subcommand queries a host's disk inventory and provides
 hardware information and metadata on every physical device.
 

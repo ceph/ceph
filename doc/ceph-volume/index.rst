@@ -2,6 +2,11 @@
 
 ceph-volume
 ===========
+
+.. meta::
+   :description: The ceph-volume tool for deploying OSDs on LVM or physical devices, with its lvm, simple, zfs and inventory subcommands and the migration paths for OSDs that rely on ceph-disk.
+   :ceph-page-type: assembly
+
 Deploy OSDs with different device technologies like LVM or physical devices using
 pluggable tools (:doc:`lvm/index` itself is treated like a plugin) and trying to
 follow a predictable and robust way of preparing, activating, and starting OSDs.

@@ -3,6 +3,10 @@
 ``zfs``
 =======
 
+.. meta::
+   :description: The ceph-volume zfs subcommand for FreeBSD, meant for OSDs that use ZFS pools and zvols as block storage, with links to the pages on inventory, prepare, activate, list and zap.
+   :ceph-page-type: assembly
+
 Implements the functionality needed to deploy OSDs on FreeBSD using ZFS
 pools and zvols as the underlying block storage:
 ``ceph-volume zfs``

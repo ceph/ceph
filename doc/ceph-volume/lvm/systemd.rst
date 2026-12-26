@@ -2,6 +2,11 @@
 
 systemd
 =======
+
+.. meta::
+   :description: How systemd starts an LVM OSD at boot through ceph-volume lvm trigger, which parses the systemd metadata and calls ceph-volume lvm activate to find the logical volume by its LVM tags.
+   :ceph-page-type: concept
+
 Upon startup, it will identify the logical volume using :term:`LVM tags`,
 finding a matching ID and later ensuring it is the right one with
 the :term:`OSD UUID`.

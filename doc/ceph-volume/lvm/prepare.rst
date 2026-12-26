@@ -2,6 +2,11 @@
 
 ``prepare``
 ===========
+
+.. meta::
+   :description: Prepare a logical volume, partition or raw device as a BlueStore OSD with ceph-volume lvm prepare, including encryption, separate DB and WAL devices, and the CRUSH device class.
+   :ceph-page-type: procedure
+
 Before you run ``ceph-volume lvm prepare``, we recommend that you provision a
 logical volume. Then you can run ``prepare`` on that logical volume. 
 

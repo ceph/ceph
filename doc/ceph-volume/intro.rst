@@ -2,6 +2,11 @@
 
 Overview
 --------
+
+.. meta::
+   :description: How ceph-volume deploys and manages OSDs on logical volumes, why it replaced ceph-disk, what it needs from udev, and why not to run it in a default cephadm shell.
+   :ceph-page-type: concept
+
 The ``ceph-volume`` tool deploys and manages OSDs on logical volumes. It
 maintains an API similar to that of the older ``ceph-disk`` tool when
 preparing, activating, and creating OSDs.
