@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Swift API ``401 Unauthorized`` responses now include a
+          ``WWW-Authenticate`` header (``Swift realm=…``, and ``Keystone uri=…``
+          when Keystone is configured), matching OpenStack Swift and RFC 9110.
