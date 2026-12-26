@@ -2,8 +2,9 @@ import json
 import logging
 from asyncio import gather, to_thread
 from collections import Counter
-from threading import Lock
-from typing import List, Dict, Any, Set, Tuple, cast, Optional, TYPE_CHECKING
+from contextlib import contextmanager, nullcontext
+from threading import Condition, Lock
+from typing import Iterator, List, Dict, Any, Set, Tuple, cast, Optional, TYPE_CHECKING
 
 from ceph.deployment import translate
 from ceph.deployment.drive_group import DriveGroupSpec
@@ -32,6 +33,41 @@ logger = logging.getLogger(__name__)
 @register_cephadm_service
 class OSDService(CephService):
     TYPE = 'osd'
+
+    def __init__(self, mgr: "CephadmOrchestrator") -> None:
+        super().__init__(mgr)
+        # hosts with an OSD create running
+        self._creating_hosts: Set[str] = set()
+        self._creating_cond = Condition()
+        self._deferred = False
+
+    @contextmanager
+    def reserve_hosts(self, hosts: List[str], *, wait: bool = True) -> Iterator[bool]:
+        """The CLI waits for all its hosts. The serve loop defers a busy host."""
+        timeout = self.mgr.default_cephadm_command_timeout if wait else 0
+        with self._creating_cond:
+            reserved = self._creating_cond.wait_for(
+                lambda: self._creating_hosts.isdisjoint(hosts), timeout=timeout)
+            if reserved:
+                self._creating_hosts.update(hosts)
+            elif wait:
+                raise OrchestratorError(
+                    f'timed out waiting for OSD creation on {", ".join(hosts)}')
+            else:
+                self._deferred = True
+
+        if not reserved:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            with self._creating_cond:
+                self._creating_hosts.difference_update(hosts)
+                self._creating_cond.notify_all()
+                deferred, self._deferred = self._deferred, False
+            if deferred:
+                self.mgr._kick_serve_loop()
 
     def validate_encryption(self, spec: DriveGroupSpec) -> None:
         if spec.method == 'raw' and spec.encrypted and not spec.tpm2:
@@ -100,6 +136,7 @@ class OSDService(CephService):
         :param force_apply: If True, do not check osdspec_needs_apply(). Used by
             'ceph orch daemon add osd' where the requested devices are not reflected
             in inventory timestamps (and the check only compares timestamps, not spec content).
+            The caller must hold reserve_hosts().
         """
         logger.debug(f"Processing DriveGroup {drive_group}")
         self.validate_encryption(drive_group)
@@ -128,21 +165,27 @@ class OSDService(CephService):
                     drive_group.service_id))
                 return None
 
-            logger.debug('Applying service osd.%s on host %s...' % (
-                drive_group.service_id, host
-            ))
-            start_ts = datetime_now()
-            env_vars: List[str] = [f"CEPH_VOLUME_OSDSPEC_AFFINITY={drive_group.service_id}"]
-            ret_msg = await self.create_single_host(
-                drive_group, host, cmds,
-                replace_osd_ids=osd_id_claims_for_host, env_vars=env_vars,
-                creation_cfg=creation_cfg, post_create_cfg=post_create_cfg
-            )
-            self.mgr.cache.update_osdspec_last_applied(
-                host, drive_group.service_name(), start_ts
-            )
-            self.mgr.cache.save_host(host)
-            return ret_msg
+            # The CLI already reserved its hosts before publishing the spec.
+            reservation = nullcontext(True) if force_apply else self.reserve_hosts([host], wait=False)
+            with reservation as reserved:
+                if not reserved:
+                    logger.info(f'OSD creation in progress on {host}, deferring {drive_group.service_name()}')
+                    return None
+                logger.debug('Applying service osd.%s on host %s...' % (
+                    drive_group.service_id, host
+                ))
+                start_ts = datetime_now()
+                env_vars: List[str] = [f"CEPH_VOLUME_OSDSPEC_AFFINITY={drive_group.service_id}"]
+                ret_msg = await self.create_single_host(
+                    drive_group, host, cmds,
+                    replace_osd_ids=osd_id_claims_for_host, env_vars=env_vars,
+                    creation_cfg=creation_cfg, post_create_cfg=post_create_cfg
+                )
+                self.mgr.cache.update_osdspec_last_applied(
+                    host, drive_group.service_name(), start_ts
+                )
+                self.mgr.cache.save_host(host)
+                return ret_msg
 
         async def all_hosts() -> List[str]:
             futures = [create_from_spec_one(h, ds)
