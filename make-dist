@@ -127,22 +127,48 @@ download_glaze() {
     rm -rf src/glaze
 }
 
+# Put Node.js in $1/bin: the official tarball, checked against its sha256.
+# Architectures without a checksum here use nodeenv.
+install_node() {
+    node_dir=$1
+    node_version=24.19.0
+    case $(uname -m) in
+        x86_64)
+            node_arch=x64
+            node_sha256=14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647
+            ;;
+        aarch64)
+            node_arch=arm64
+            node_sha256=01443c1e1a29e531ccad5a46fefa6df490d2189c49f7955904aecdbb0fe86fdc
+            ;;
+        *)
+            src/tools/setup-virtualenv.sh $node_dir
+            $node_dir/bin/pip install nodeenv
+            $node_dir/bin/nodeenv --verbose -p --node=$node_version
+            return
+            ;;
+    esac
+    node_fname=node-v$node_version-linux-$node_arch.tar.xz
+    download_from $node_fname $node_sha256 https://nodejs.org/dist/v$node_version
+    tar -C $node_dir --strip-components=1 -xJf $node_fname
+    rm $node_fname
+}
+
 build_dashboard_frontend() {
   CURR_DIR=`pwd`
   TEMP_DIR=`mktemp -d`
 
-  $CURR_DIR/src/tools/setup-virtualenv.sh $TEMP_DIR
-  $TEMP_DIR/bin/pip install nodeenv
-  $TEMP_DIR/bin/nodeenv --verbose -p --node=24.19.0
+  install_node $TEMP_DIR
   cd src/pybind/mgr/dashboard/frontend
 
-  . $TEMP_DIR/bin/activate
+  OLD_PATH=$PATH
+  PATH=$TEMP_DIR/bin:$PATH
   NG_CLI_ANALYTICS=false IBM_TELEMETRY_DISABLED=true timeout 1h npm ci
   echo "Building ceph-dashboard frontend with build:localize script";
   # we need to use "--" because so that "--configuration production"
   # survives accross all scripts redirections inside package.json
   DASHBOARD_FRONTEND_LANGS="ALL" npm run build:localize -- --configuration production
-  deactivate
+  PATH=$OLD_PATH
   cd $CURR_DIR
   rm -rf $TEMP_DIR
   tar cf dashboard_frontend.tar $outfile/src/pybind/mgr/dashboard/frontend/dist
