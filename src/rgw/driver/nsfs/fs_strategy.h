@@ -420,6 +420,9 @@ public:
    * code, so it should not reach those deployments.  See
    * RENAME_DESIGN.md. */
   virtual bool can_rename() const { return false; }
+  /* how many PUTs may have a new file open at a time;  0 is no limit
+   * (put_gate.h) */
+  virtual unsigned put_max_open_files() const { return 0; }
 };
 
 class POSIXStrategy : public FSStrategy {
@@ -610,6 +613,8 @@ public:
                     const nsfs::FSIdentity& id = {}) override;
 
   const char* name() const override { return "gpfs"; }
+  /* rgw_nsfs_gpfs_put_max_open_files */
+  unsigned put_max_open_files() const override;
   /* No:  concurrent metadata changes on GPFS collapse past about eight
    * -- a broadcast wake-up in its kernel around the recovery log -- and
    * the pool's eight helpers keep them under it, where the ring, like a

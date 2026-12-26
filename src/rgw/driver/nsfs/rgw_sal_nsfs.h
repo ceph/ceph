@@ -35,6 +35,7 @@
 #include "../posix/qd2_pending.h"
 #include "../posix/posix_io_uring.h"
 #include "fs_strategy.h"
+#include "put_gate.h"
 #include "mpu_records.h"
 #include "mpu_strategy.h"
 #include "xattr_strategy.h"
@@ -980,6 +981,8 @@ protected:
   /* this driver started the listing cache's fill threads (fill_pool.h),
    * and so stops them */
   bool fill_pool_started{false};
+  /* the PUTs that may have a new file open;  made by init_strategies() */
+  std::unique_ptr<nsfs::PutGate> put_gate;
   /* the listing cache's revalidation:  what touches the filesystem */
   std::unique_ptr<file::listing::Revalidation<NSFSBucket>> listing_revalidation;
   std::unique_ptr<nsfs::MultipartCache> multipart_cache;
@@ -2231,6 +2234,7 @@ public:
   nsfs::MultipartCache* get_multipart_cache() { return multipart_cache.get(); }
   UserCache& get_user_cache() { return user_cache; }
   nsfs::FSStrategy* get_fs_strategy() { return fs_strategy.get(); }
+  nsfs::PutGate& get_put_gate() { return *put_gate; }
   nsfs::MPUStrategy* get_mpu_strategy() { return mpu_strategy.get(); }
   nsfs::XattrStrategy* get_xattr_strategy() { return xattr_strategy.get(); }
   nsfs::PathStrategy* get_path_strategy() { return path_strategy.get(); }
@@ -3441,6 +3445,16 @@ private:
    * outlives it */
   nsfs::IdentityPersonality uring_identity{identity};
   std::unique_ptr<UringWriteWindow> uring_write;
+  /* Under a limit on open files (put_gate.h), the data of an object that
+   * has no file yet.  It gets one in complete(), or in process() once it
+   * is larger than MAX_HELD. */
+  static constexpr uint64_t MAX_HELD = 1 << 20;
+  bool holding{false};
+  bufferlist held;
+
+  int open_temp(optional_yield y);
+  int write_data(bufferlist&& data, uint64_t offset);
+  int write_held(optional_yield y);
 
 public:
   int pin_personality(const DoutPrefixProvider* dpp, optional_yield y);

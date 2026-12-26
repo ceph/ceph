@@ -6434,6 +6434,12 @@ void NSFSDriver::init_strategies(const DoutPrefixProvider* dpp,
   }
   ldpp_dout_fmt(dpp, 1, "nsfs: using {} fs strategy", fs_strategy->name());
   nsfs::set_ring_metadata_changes(fs_strategy->ring_metadata_changes());
+  {
+    const unsigned limit = fs_strategy->put_max_open_files();
+    put_gate = std::make_unique<nsfs::PutGate>(limit);
+    ldpp_dout_fmt(dpp, 1, "nsfs: PUTs with a new file open at a time: {}",
+		  limit ? std::to_string(limit) : "no limit");
+  }
   ldpp_dout_fmt(dpp, 1, "nsfs: exclusive access {}",
 		exclusive_access() ? "on" : "off");
   /* Probed unless the caller says otherwise.  The strided layout, the
@@ -20280,6 +20286,13 @@ int NSFSAtomicWriter::prepare(optional_yield y)
   if (identity.active() && obj->get_fsent()) {
     obj->get_fsent()->set_identity(identity);
   }
+  /* under a limit on open files the file waits for the data */
+  holding = driver->get_put_gate().enabled();
+  return holding ? 0 : open_temp(y);
+}
+
+int NSFSAtomicWriter::open_temp(optional_yield y)
+{
   /* the write is into a temp file of its own:  a descriptor an earlier
    * read left open on this entry is closed rather than replaced */
   obj->close();
@@ -20295,7 +20308,38 @@ int NSFSAtomicWriter::prepare(optional_yield y)
   return oret;
 }
 
+/* Give the object its file, and the file what was held for it. */
+int NSFSAtomicWriter::write_held(optional_yield y)
+{
+  holding = false;
+  int ret = open_temp(y);
+  if ((ret == 0) && (held.length() > 0)) {
+    ret = write_data(std::move(held), 0);
+  }
+  held.clear();
+  return ret;
+}
+
 int NSFSAtomicWriter::process(bufferlist&& data, uint64_t offset)
+{
+  if (holding) {
+    if ((data.length() == 0) ||
+	((offset == held.length()) &&
+	 (offset + data.length() <= MAX_HELD))) {
+      held.claim_append(data);
+      return 0;
+    }
+    /* A larger object is written as it arrives, and takes no slot:  one
+     * held while its client sends would let slow clients stop every PUT. */
+    const int ret = write_held(yield);
+    if (ret < 0) {
+      return ret;
+    }
+  }
+  return write_data(std::move(data), offset);
+}
+
+int NSFSAtomicWriter::write_data(bufferlist&& data, uint64_t offset)
 {
   int fd = nsfs_data_file_fd(obj->get_fsent());
   const auto& io = driver->get_io_conf();
@@ -20346,6 +20390,25 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
     return mg.result();
   }
   int ret = 0;
+  /* From here to the close is what the limit on open files counts.  The
+   * slot is taken after the guard above, whose holder may wait for this
+   * PUT, and given back last, once the file is closed. */
+  nsfs::PutGate::Slot slot;
+  auto close_file = make_scope_guard([this, limited = holding] {
+    if (limited) {
+      uring_write.reset();
+      obj->close();
+    }
+  });
+  if (holding) {
+    ret = driver->get_put_gate().acquire(slot, rctx.y);
+    if (ret == 0) {
+      ret = write_held(rctx.y);
+    }
+    if (ret < 0) {
+      return ret;
+    }
+  }
   if (uring_write) {
     ret = uring_write->drain();
     if (ret < 0) {

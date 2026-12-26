@@ -48,6 +48,10 @@
 #include <condition_variable>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <atomic>
 #include <boost/asio/spawn.hpp>
 #include <linux/capability.h>
 #include <sys/syscall.h>
@@ -785,6 +789,12 @@ public:
     : NSFSDriver(nullptr, io), driver_base(_base_path)
   { }
   virtual ~TestDriver() = default;
+
+  /* in place of what init() took from the FSStrategy, so that the limit
+   * is tested on any filesystem */
+  void limit_put_files(unsigned limit) {
+    put_gate = std::make_unique<nsfs::PutGate>(limit);
+  }
 
   int init(const DoutPrefixProvider* dpp,
 	   std::optional<bool> shares_extents = std::nullopt,
@@ -4276,6 +4286,295 @@ TEST_F(NSFSBucketTest, ObjectWrite)
 
   EXPECT_TRUE(sf::exists(tp));
   EXPECT_TRUE(sf::is_regular_file(tp));
+}
+
+/* The limit on PUTs with a new file open (put_gate.h).  The gate alone
+ * first:  never more than the limit, and a slot given back is one that
+ * can be taken again. */
+TEST(NSFSPutGate, NeverMoreThanTheLimit)
+{
+  nsfs::PutGate gate{3};
+  std::atomic<int> inside{0};
+  std::atomic<int> most{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 12; ++t) {
+    threads.emplace_back([&] {
+	for (int i = 0; i < 300; ++i) {
+	  nsfs::PutGate::Slot slot;
+	  EXPECT_EQ(gate.acquire(slot, null_yield), 0);
+	  const int n = ++inside;
+	  int m = most;
+	  while ((n > m) && ! most.compare_exchange_weak(m, n)) {}
+	  std::this_thread::yield();
+	  --inside;
+	}
+      });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  EXPECT_LE(most, 3);
+  EXPECT_EQ(gate.most_used(), 3u);
+  EXPECT_EQ(gate.in_use(), 0u);
+  EXPECT_EQ(gate.waiting(), 0u);
+
+  nsfs::PutGate open{0};
+  nsfs::PutGate::Slot a, b;
+  EXPECT_FALSE(open.enabled());
+  EXPECT_EQ(open.acquire(a, null_yield), 0);
+  EXPECT_EQ(open.acquire(b, null_yield), 0);
+}
+
+/* A coroutine that waits holds no thread.  One thread runs them all, so
+ * the first could never give its slot back if the second kept the thread.
+ * They get it in the order they asked. */
+TEST(NSFSPutGate, AWaitingCoroutineIsSuspended)
+{
+  nsfs::PutGate gate{1};
+  boost::asio::io_context io;
+  std::vector<int> order;
+  for (int i = 0; i < 4; ++i) {
+    boost::asio::spawn(io, [&, i] (boost::asio::yield_context yield) {
+	nsfs::PutGate::Slot slot;
+	ASSERT_EQ(gate.acquire(slot, yield), 0);
+	for (int k = 0; k < 5; ++k) {
+	  boost::asio::post(io, yield);
+	  EXPECT_EQ(gate.in_use(), 1u);
+	}
+	order.push_back(i);
+      }, boost::asio::detached);
+  }
+  io.run_for(std::chrono::seconds(20));
+  EXPECT_EQ(order, (std::vector<int>{0, 1, 2, 3}));
+  EXPECT_EQ(gate.in_use(), 0u);
+}
+
+/* A cancelled wait takes no slot and leaves the queue, and those behind it
+ * are served. */
+TEST(NSFSPutGate, ACancelledWaitLeavesTheQueue)
+{
+  nsfs::PutGate gate{1};
+  boost::asio::io_context io;
+  boost::asio::cancellation_signal cancel;
+  int cancelled = 1;
+  int behind = 1;
+  auto first = std::make_unique<nsfs::PutGate::Slot>();
+  ASSERT_EQ(gate.acquire(*first, null_yield), 0);
+  boost::asio::spawn(io, [&] (boost::asio::yield_context yield) {
+      nsfs::PutGate::Slot slot;
+      cancelled = gate.acquire(slot, yield);
+    }, boost::asio::bind_cancellation_slot(cancel.slot(),
+					   boost::asio::detached));
+  boost::asio::spawn(io, [&] (boost::asio::yield_context yield) {
+      nsfs::PutGate::Slot slot;
+      behind = gate.acquire(slot, yield);
+    }, boost::asio::detached);
+  boost::asio::post(io, [&] {
+      EXPECT_EQ(gate.waiting(), 2u);
+      cancel.emit(boost::asio::cancellation_type::terminal);
+      boost::asio::post(io, [&] {
+	  EXPECT_EQ(gate.waiting(), 1u);
+	  first.reset();
+	});
+    });
+  io.run_for(std::chrono::seconds(20));
+  EXPECT_EQ(cancelled, -ECANCELED);
+  EXPECT_EQ(behind, 0);
+  EXPECT_EQ(gate.in_use(), 0u);
+}
+
+class NSFSPutLimitTest : public NSFSBucketTest {
+protected:
+  struct Put {
+    std::unique_ptr<rgw::sal::Object> obj;
+    std::unique_ptr<rgw::sal::Writer> writer;
+    uint64_t size{0};
+  };
+
+  Put start(const std::string& name) {
+    Put p;
+    p.obj = bucket->get_object(rgw_obj_key(name));
+    p.writer = driver->get_atomic_writer(env->dpp, null_yield, p.obj.get(),
+					 acl_owner, nullptr, 0, testname,
+					 rgw::sal::no_authenticated_user);
+    EXPECT_EQ(p.writer->prepare(null_yield), 0);
+    return p;
+  }
+  int send(Put& p, const std::string& data) {
+    bufferlist bl;
+    bl.append(data);
+    const int ret = p.writer->process(std::move(bl), p.size);
+    p.size += data.size();
+    return ret;
+  }
+  int finish(Put& p, const char* if_nomatch = nullptr) {
+    int ret = p.writer->process({}, p.size);
+    if (ret < 0) {
+      return ret;
+    }
+    ceph::real_time mtime;
+    Attrs attrs;
+    req_context rctx{env->dpp, null_yield, nullptr};
+    return p.writer->complete(p.size, "", &mtime, real_time(), attrs,
+			      std::nullopt, real_time(), nullptr, if_nomatch,
+			      nullptr, nullptr, nullptr, rctx, 0);
+  }
+  std::string on_disk(const std::string& name) {
+    std::ifstream in(bucket_path() / name, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+  }
+  /* this process's descriptors of regular files in the bucket */
+  int open_files() {
+    int n = 0;
+    for (const auto& e : sf::directory_iterator("/proc/self/fd")) {
+      std::error_code ec;
+      const auto to = sf::read_symlink(e.path(), ec).string();
+      struct stat st;
+      if (! ec && to.starts_with(bucket_path().string() + "/") &&
+	  (::stat(e.path().c_str(), &st) == 0) && S_ISREG(st.st_mode) &&
+	  (to.find(nsfs::BUCKET_META_LOCK) == std::string::npos)) {
+	++n;
+      }
+    }
+    return n;
+  }
+};
+
+/* Only GPFS has a limit, and it is the option's. */
+TEST_F(NSFSPutLimitTest, OnlyGPFSHasALimit)
+{
+  EXPECT_EQ(nsfs::POSIXStrategy{}.put_max_open_files(), 0u);
+  const bool gpfs = (driver->get_fs_strategy()->name() == std::string("gpfs"));
+  const auto conf =
+    g_conf().get_val<uint64_t>("rgw_nsfs_gpfs_put_max_open_files");
+  EXPECT_EQ(driver->get_fs_strategy()->put_max_open_files(), gpfs ? conf : 0u);
+  EXPECT_EQ(driver->get_put_gate().enabled(), gpfs && (conf > 0));
+}
+
+/* A PUT whose client is still sending has no file and no slot, so with a
+ * limit of one, one that is started and not finished stops nobody.  The
+ * control is the same without a limit, where each has its file. */
+TEST_F(NSFSPutLimitTest, AnUnfinishedPutHasNoFileAndNoSlot)
+{
+  for (const unsigned limit : {1u, 0u}) {
+    SCOPED_TRACE(limit);
+    driver->limit_put_files(limit);
+    const std::string n = std::to_string(limit);
+    const int before = open_files();
+    Put a = start("a" + n);
+    Put b = start("b" + n);
+    Put c = start("c" + n);
+    EXPECT_EQ(send(a, "one "), 0);
+    EXPECT_EQ(send(b, "bee"), 0);
+    EXPECT_EQ(send(a, "two"), 0);
+    EXPECT_EQ(open_files() - before, limit ? 0 : 3);
+    EXPECT_EQ(driver->get_put_gate().in_use(), 0u);
+
+    /* c is abandoned, as where the client goes away */
+    c.writer.reset();
+    c.obj.reset();
+    EXPECT_EQ(finish(b), 0);
+    EXPECT_EQ(finish(a), 0);
+    if (limit) {
+      /* closed with the slot, not when the request ends */
+      EXPECT_EQ(open_files(), before);
+      EXPECT_EQ(driver->get_put_gate().most_used(), 1u);
+    }
+    EXPECT_EQ(driver->get_put_gate().in_use(), 0u);
+    EXPECT_EQ(on_disk("a" + n), "one two");
+    EXPECT_EQ(on_disk("b" + n), "bee");
+    EXPECT_EQ(a.obj->get_size(), 7u);
+    EXPECT_FALSE(sf::exists(bucket_path() / ("c" + n)));
+
+    Put empty = start("empty" + n);
+    EXPECT_EQ(finish(empty), 0);
+    EXPECT_TRUE(sf::exists(bucket_path() / ("empty" + n)));
+    EXPECT_EQ(on_disk("empty" + n), "");
+  }
+}
+
+/* A PUT that fails gives its slot back and leaves no file open. */
+TEST_F(NSFSPutLimitTest, AFailedPutGivesItsSlotBack)
+{
+  driver->limit_put_files(1);
+  Put first = start("obj");
+  ASSERT_EQ(send(first, "first"), 0);
+  ASSERT_EQ(finish(first), 0);
+  const int before = open_files();
+
+  for (int i = 0; i < 3; ++i) {
+    Put again = start("obj");
+    ASSERT_EQ(send(again, "again"), 0);
+    EXPECT_EQ(finish(again, "*"), -ERR_PRECONDITION_FAILED);
+    EXPECT_EQ(driver->get_put_gate().in_use(), 0u);
+    EXPECT_EQ(open_files(), before);
+  }
+  EXPECT_EQ(on_disk("obj"), "first");
+
+  Put last = start("obj");
+  ASSERT_EQ(send(last, "last"), 0);
+  EXPECT_EQ(finish(last), 0);
+  EXPECT_EQ(on_disk("obj"), "last");
+}
+
+/* More than is held in memory goes to a file as it arrives, all of it and
+ * in order, and takes no slot;  exactly as much as is held does not. */
+TEST_F(NSFSPutLimitTest, ALargeObjectIsWrittenAsItArrives)
+{
+  driver->limit_put_files(1);
+  const int before = open_files();
+  const size_t chunk = 256 * 1024;
+  for (const int chunks : {4, 5, 13}) {
+    SCOPED_TRACE(chunks);
+    const std::string name = "large" + std::to_string(chunks);
+    std::string all;
+    Put p = start(name);
+    for (int i = 0; i < chunks; ++i) {
+      std::string data(chunk, static_cast<char>('a' + i));
+      ASSERT_EQ(send(p, data), 0);
+      all += data;
+    }
+    EXPECT_EQ(open_files() - before, (chunks > 4) ? 1 : 0);
+    EXPECT_EQ(driver->get_put_gate().in_use(), 0u);
+    ASSERT_EQ(finish(p), 0);
+    EXPECT_TRUE(on_disk(name) == all);
+    EXPECT_EQ(p.obj->get_size(), all.size());
+  }
+  /* one buffer larger than what is held */
+  Put p = start("one");
+  const std::string data(3 * 1024 * 1024 + 5, 'z');
+  ASSERT_EQ(send(p, data), 0);
+  ASSERT_EQ(finish(p), 0);
+  EXPECT_TRUE(on_disk("one") == data);
+}
+
+/* Many at once under a small limit:  all are stored, each with its own
+ * data. */
+TEST_F(NSFSPutLimitTest, ManyPutsUnderASmallLimit)
+{
+  driver->limit_put_files(2);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t] {
+	for (int i = 0; i < 25; ++i) {
+	  const std::string name = fmt::format("t{}-{}", t, i);
+	  Put p = start(name);
+	  EXPECT_EQ(send(p, "data of " + name), 0);
+	  EXPECT_EQ(finish(p), 0);
+	}
+      });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  EXPECT_LE(driver->get_put_gate().most_used(), 2u);
+  EXPECT_EQ(driver->get_put_gate().in_use(), 0u);
+  for (int t = 0; t < 8; ++t) {
+    for (int i = 0; i < 25; ++i) {
+      const std::string name = fmt::format("t{}-{}", t, i);
+      EXPECT_EQ(on_disk(name), "data of " + name);
+    }
+  }
 }
 
 class NSFSObjectTest : public NSFSBucketTest {

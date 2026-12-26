@@ -1319,6 +1319,11 @@ GPFSStrategy::~GPFSStrategy()
   }
 }
 
+unsigned GPFSStrategy::put_max_open_files() const
+{
+  return g_conf().get_val<uint64_t>("rgw_nsfs_gpfs_put_max_open_files");
+}
+
 std::unique_ptr<GPFSStrategy> GPFSStrategy::try_create(
   const DoutPrefixProvider* dpp, const std::string& dl_path,
   const std::string& base_path,

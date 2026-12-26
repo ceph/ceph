@@ -5671,6 +5671,26 @@ options:
   default: true
   services:
   - rgw
+- name: rgw_nsfs_gpfs_put_max_open_files
+  type: uint
+  level: advanced
+  desc: PUTs of small objects that may have their new file open at a time on GPFS
+  long_desc: GPFS closes a new file more slowly the more of them are open,
+    so that without a limit the PUT rate falls as the number of clients
+    increases.  An object of up to 1 MiB is received whole and only then
+    created, written and closed, by at most this many PUTs at a time;  the
+    others wait their turn.  Larger objects and the parts of a multipart
+    upload are not limited.  0 is no limit.  Has no effect on other
+    filesystems, which do not slow down this way.  Read once, when the
+    gateway starts.
+  default: 48
+  min: 0
+  max: 4096
+  services:
+  - rgw
+  flags:
+  - startup
+  with_legacy: false
 - name: rgw_luarocks_location
   type: str
   level: advanced
