@@ -5834,6 +5834,41 @@ def test_object_copy_not_owned_object_bucket():
     copy_source = {'Bucket': bucket_name, 'Key': 'foo123bar'}
     alt_client.copy(copy_source, bucket_name, 'bar321foo')
 
+def test_object_copy_public_object_private_bucket():
+    bucket_name = _setup_bucket_object_acl('private', 'public-read')
+    alt_client = get_alt_client()
+    dest_bucket_name = get_new_bucket(alt_client)
+
+    copy_source = {'Bucket': bucket_name, 'Key': 'foo'}
+    alt_client.copy_object(Bucket=dest_bucket_name, CopySource=copy_source, Key='bar')
+
+def test_object_copy_private_object_public_bucket():
+    bucket_name = _setup_bucket_object_acl('public-read', 'private')
+    alt_client = get_alt_client()
+    dest_bucket_name = get_new_bucket(alt_client)
+
+    copy_source = {'Bucket': bucket_name, 'Key': 'foo'}
+    check_access_denied(alt_client.copy_object, Bucket=dest_bucket_name,
+                        CopySource=copy_source, Key='bar')
+
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
+def test_object_copy_version_acl():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    version_id = client.put_object(Bucket=bucket_name, Key='foo')['VersionId']
+    client.put_object(ACL='public-read', Bucket=bucket_name, Key='foo')
+    alt_client = get_alt_client()
+    dest_bucket_name = get_new_bucket(alt_client)
+
+    # the copy checks the ACL of the version it copies
+    copy_source = {'Bucket': bucket_name, 'Key': 'foo', 'VersionId': version_id}
+    check_access_denied(alt_client.copy_object, Bucket=dest_bucket_name,
+                        CopySource=copy_source, Key='bar')
+    copy_source = {'Bucket': bucket_name, 'Key': 'foo'}
+    alt_client.copy_object(Bucket=dest_bucket_name, CopySource=copy_source, Key='bar')
+
 @pytest.mark.fails_on_dbstore
 def test_object_copy_canned_acl():
     bucket_name = get_new_bucket()
@@ -6862,6 +6897,23 @@ def test_list_multipart_upload_owner():
             client2.abort_multipart_upload(Bucket=bucket_name, Key=key2, UploadId=upload2)
     finally:
         client1.abort_multipart_upload(Bucket=bucket_name, Key=key1, UploadId=upload1)
+
+def test_multipart_upload_id_object_acl():
+    # alt may write to the bucket and starts an upload on main's private object
+    bucket_name = _setup_bucket_object_acl('public-read-write', 'private')
+    alt_client = get_alt_client()
+    upload_id = alt_client.create_multipart_upload(
+        Bucket=bucket_name, Key='foo')['UploadId']
+
+    # ListParts checks the upload's ACL
+    alt_client.list_parts(Bucket=bucket_name, Key='foo', UploadId=upload_id)
+
+    # other requests on the object check its ACL, not the upload's
+    def add_upload_id(**kwargs):
+        kwargs['params']['url'] += '&uploadId=' + upload_id
+    alt_client.meta.events.register('before-call.s3.PutObjectAcl', add_upload_id)
+    check_access_denied(alt_client.put_object_acl, Bucket=bucket_name,
+                        Key='foo', ACL='public-read')
 
 def test_multipart_upload_missing_part():
     bucket_name = get_new_bucket()

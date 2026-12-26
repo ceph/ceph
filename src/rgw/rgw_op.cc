@@ -501,8 +501,7 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
                            boost::optional<Policy>& policy,
                            rgw::sal::Bucket* bucket,
                            rgw::sal::Object* object,
-                           optional_yield y,
-                           bool copy_src=false)
+                           optional_yield y)
 {
   string upload_id;
   upload_id = s->info.args.get("uploadId");
@@ -515,9 +514,8 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
     return -ERR_BUCKET_SUSPENDED;
   }
 
-  // when getting policy info for copy-source obj, upload_id makes no sense.
-  // 'copy_src' is used to make this function backward compatible.
-  if (!upload_id.empty() && !copy_src) {
+  // Only ListParts checks the upload's ACL; other requests act on the object.
+  if (!upload_id.empty() && s->op_type == RGW_OP_LIST_MULTIPART) {
     /* multipart upload */
     std::unique_ptr<rgw::sal::MultipartUpload> upload;
     upload = bucket->get_multipart_upload(object->get_name(), upload_id);
@@ -4655,7 +4653,7 @@ int RGWPutObj::verify_permission(optional_yield y)
 
     /* check source object permissions */
     int ret = read_obj_policy(this, driver, s, copy_source_bucket_info, copy_source_bucket_attrs, cs_acl, nullptr,
-                              policy, cs_bucket.get(), cs_object.get(), y, true);
+                              policy, cs_bucket.get(), cs_object.get(), y);
     if (ret < 0) {
       return ret;
     }
@@ -6627,8 +6625,8 @@ int RGWCopyObj::verify_permission(optional_yield y)
         rgw::IAM::s3GetObject :
         rgw::IAM::s3GetObjectVersion;
 
-    if (!verify_bucket_permission(this, s, ARN(s->src_object->get_obj()),
-                                  s->user_acl, src_bucket_acl,
+    if (!verify_object_permission(this, s, s->src_object->get_obj(),
+                                  s->user_acl, src_bucket_acl, src_acl,
                                   src_policy, s->iam_identity_policies,
                                   s->session_policies, action)) {
       return -EACCES;
