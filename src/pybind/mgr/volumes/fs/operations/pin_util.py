@@ -9,11 +9,13 @@ _pin_value = {
     "export": lambda x: int(x),
     "distributed": lambda x: int(strtobool(x)),
     "random": lambda x: float(x),
+    "fragtree": lambda x: int(strtobool(x)),
 }
 _pin_xattr = {
     "export": "ceph.dir.pin",
     "distributed": "ceph.dir.pin.distributed",
     "random": "ceph.dir.pin.random",
+    "fragtree": "ceph.dir.pin.fragtree",
 }
 
 def pin(fs, path, pin_type, pin_setting):

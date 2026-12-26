@@ -2488,6 +2488,116 @@ class TestSubvolumeGroups(TestVolumesHelper):
         if len(subvolumegroupls) > 0:
             raise RuntimeError("Expected the 'fs subvolumegroup ls' command to output an empty list")
 
+    def test_subvolumegroup_pin_fragtree(self):
+        """
+        That "fs subvolumegroup pin ... fragtree" sets ceph.dir.pin.fragtree
+        on the group directory, and that the subvolumes created in the group
+        do not get the policy set on themselves.
+        """
+        group = "pinme"
+        self._fs_cmd("subvolumegroup", "create", self.volname, group)
+        self._fs_cmd("subvolumegroup", "pin", self.volname, group, "fragtree", "True")
+        path = self._get_subvolume_group_path(self.volname, group)
+        xattr = "ceph.dir.pin.fragtree"
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "1")
+
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume, "--group_name", group)
+        subpath = self._get_subvolume_path(self.volname, subvolume, group_name=group)
+        subpath = os.path.dirname(subpath) # get subvolume path
+        self.assertEqual(self.mount_a.getfattr(subpath, xattr), "0")
+
+        self._fs_cmd("subvolumegroup", "pin", self.volname, group, "fragtree", "0")
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "0")
+
+        # remove subvolume and group
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume, group)
+        self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def _fragtree_dist_subtrees(self, path, status):
+        subtrees = self._get_subtrees(status=status, rank="all", path=path)
+        return [s for s in subtrees if s['dir']['path'] == path and
+                                       s['distributed_ephemeral_pin'] and
+                                       s['auth_first'] == s['export_pin_target']]
+
+    def test_subvolumegroup_pin_fragtree_distributes(self):
+        """
+        That the fragtree pin type set on a subvolume group spreads the
+        dirfrags of a large directory in one of its subvolumes over the
+        ranks, that the same directory in a subvolume of an unpinned group
+        stays on one rank, and that clearing the pin gathers the dirfrags
+        back.
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        # remove the options at the end: vstart_runner may keep them past
+        # the config reset of tearDown()
+        for key, value in (('mds_export_ephemeral_distributed', True),
+                           ('mds_bal_split_size', 100),
+                           ('mds_bal_merge_size', 1),
+                           ('mds_bal_fragment_interval', 1)):
+            self.config_set('mds', key, value)
+            self.addCleanup(self.config_rm, 'mds', key)
+
+        bigs = {}
+        for group in ("pinme", "nopin"):
+            self._fs_cmd("subvolumegroup", "create", self.volname, group)
+            if group == "pinme":
+                self._fs_cmd("subvolumegroup", "pin", self.volname, group, "fragtree", "1")
+            subvolume = self._gen_subvol_name()
+            # the test client does not run as root: let it write
+            self._fs_cmd("subvolume", "create", self.volname, subvolume, "--group_name", group,
+                         "--mode=777")
+            path = self._get_subvolume_path(self.volname, subvolume, group_name=group)
+            big = os.path.join(path, "big")
+            self.mount_a.run_shell_payload(f"""
+set -e
+mkdir {big}
+for ((i = 0; i < 1000; i++)); do
+    touch "{big}/f$i"
+done
+""")
+            bigs[group] = (subvolume, "/" + big)
+
+        # the large directory in the pinned group gets spread: its dirfrags
+        # that are not on the rank of its parent become distributed subtrees
+        pinned = bigs["pinme"][1]
+        try:
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    dist = self._fragtree_dist_subtrees(pinned, status)
+                    log.info(f"{pinned}: {len(dist)} distributed subtrees")
+                    if dist:
+                        break
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{pinned} was not distributed") from e
+
+        # not in the unpinned group, nor merely from the split
+        self.assertEqual(self._fragtree_dist_subtrees(bigs["nopin"][1], status), [])
+
+        # clearing the pin gathers the dirfrags back
+        self._fs_cmd("subvolumegroup", "pin", self.volname, "pinme", "fragtree", "0")
+        try:
+            with safe_while(sleep=5, tries=30) as proceed:
+                while proceed():
+                    dist = self._fragtree_dist_subtrees(pinned, status)
+                    log.info(f"{pinned}: {len(dist)} distributed subtrees left")
+                    if not dist:
+                        break
+        except MaxWhileTries as e:
+            raise RuntimeError(f"{pinned} is still distributed") from e
+
+        # remove subvolumes and groups
+        for group, (subvolume, _) in bigs.items():
+            self._fs_cmd("subvolume", "rm", self.volname, subvolume, group)
+            self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+        # verify trash dir is clean: the purge unlinks 2000 files
+        self._wait_for_trash_empty(timeout=300)
+
     def test_subvolumegroup_pin_distributed(self):
         self.fs.set_max_mds(2)
         status = self.fs.wait_for_daemons()
@@ -2529,6 +2639,23 @@ class TestSubvolumeGroups(TestVolumesHelper):
             self._fs_cmd("subvolume", "rm", self.volname, subvolume)
 
         # verify trash dir is clean
+        self._wait_for_trash_empty()
+
+    def test_subvolumegroup_pin_fragtree_default_group(self):
+        """
+        That the fragtree pin type can be set on the default group too.
+        """
+        subvol = self._gen_subvol_name()
+        # create subvolume which will create '_nogroup' directory
+        self._fs_cmd("subvolume", "create", self.volname, subvol)
+        self._fs_cmd("subvolumegroup", "pin", self.volname, "_nogroup", "fragtree", "True")
+        path = os.path.dirname(self._get_subvolume_path(self.volname, subvol))
+        path = os.path.dirname(path)  # the group directory, _nogroup
+        self.assertEqual(self.mount_a.getfattr(path, "ceph.dir.pin.fragtree"), "1")
+        self._fs_cmd("subvolumegroup", "pin", self.volname, "_nogroup", "fragtree", "0")
+        self.assertEqual(self.mount_a.getfattr(path, "ceph.dir.pin.fragtree"), "0")
+
+        self._fs_cmd("subvolume", "rm", self.volname, subvol)
         self._wait_for_trash_empty()
 
     def test_subvolumegroup_charmap(self):
@@ -4464,6 +4591,35 @@ class TestSubvolumes(TestVolumesHelper):
             self._fs_cmd("subvolume", "deauthorize", self.volname, subvolumes[i], auth_id, "--group_name", group)
             self._fs_cmd("subvolume", "rm", self.volname, subvolumes[i], "--group_name", group)
         self._fs_cmd("subvolumegroup", "rm", self.volname, group)
+
+    def test_subvolume_pin_fragtree(self):
+        """
+        That "fs subvolume pin ... fragtree" sets ceph.dir.pin.fragtree on
+        the subvolume and rejects a value that is not a boolean.
+        """
+        subvolume = self._gen_subvol_name()
+        self._fs_cmd("subvolume", "create", self.volname, subvolume)
+        path = self._get_subvolume_path(self.volname, subvolume)
+        path = os.path.dirname(path) # get subvolume path
+        xattr = "ceph.dir.pin.fragtree"
+
+        self._fs_cmd("subvolume", "pin", self.volname, subvolume, "fragtree", "1")
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "1")
+        self._fs_cmd("subvolume", "pin", self.volname, subvolume, "fragtree", "false")
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "0")
+        try:
+            self._fs_cmd("subvolume", "pin", self.volname, subvolume, "fragtree", "foo")
+        except CommandFailedError as ce:
+            self.assertEqual(ce.exitstatus, errno.EINVAL)
+        else:
+            self.fail("expected the fragtree pin with value 'foo' to fail")
+        self.assertEqual(self.mount_a.getfattr(path, xattr), "0")
+
+        # remove subvolume
+        self._fs_cmd("subvolume", "rm", self.volname, subvolume)
+
+        # verify trash dir is clean
+        self._wait_for_trash_empty()
 
     def test_subvolume_pin_random(self):
         self.fs.set_max_mds(2)

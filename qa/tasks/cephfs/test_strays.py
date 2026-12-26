@@ -1661,6 +1661,71 @@ class TestStrayRenameRace(CephFSTestCase):
         See: https://tracker.ceph.com/issues/79321
         """
 
+        self._rename_onto_shared_names()
+
+    def test_rename_onto_shared_names_across_ranks(self):
+        """
+        The same, with the files renamed from a directory of rank 0 onto
+        the names in a directory of rank 1, and the replies of the OSDs
+        to the MDSs delayed.
+
+        The victims go to the stray directories of rank 1, which are
+        split and merged as well, and every rename_prep replicates the
+        stray directory of the victim to rank 0, the witness.  The auth
+        of a directory changes its dirfragtree when it starts a split or
+        merge, but sends the fragment_notify only after the fragment
+        operation is journaled and the new dirfrags are stored, so a
+        rename_prep sent in between carries the new tree.  The replica
+        must keep its open dirfrags leaves of the tree until the notify
+        arrives, or the notify trips verify_dirfrags().  Slowing down
+        the OSD replies widens that window, and splitting and merging one
+        fragment of the stray directories at a time keeps their other
+        fragments open to the renames while it is open.
+        """
+
+        # The delay queue of a connection is set up when the connection
+        # is made, so restart the MDSs with ms_inject_delay_type set.
+        self.config_set('mds', 'ms_inject_delay_type', 'osd')
+        self.config_set('mds', 'ms_inject_delay_max', '0.1')
+        self.config_set('mds', 'ms_inject_delay_probability', '1.0')
+        # Purge one stray at a time, so that the stray directories fill
+        # up and get split and merged.
+        self.config_set('mds', 'mds_max_purge_files', '1')
+        self.fs.mds_fail_restart()
+        self.fs.wait_for_daemons()
+
+        self._rename_onto_shared_names(across_ranks=True)
+
+    def _fragment_strays(self, rank):
+        """
+        Split one fragment of each stray directory of @rank, the others
+        staying unfrozen: the renames that put their victims in those go
+        on, and replicate the stray directory, with the tree of the
+        fragment operation, while it is journaled and stored.  The
+        balancer merges the fragments back (mds_bal_merge_size 2).
+        """
+        for i in range(10):
+            ino = 0x600 + rank * 10 + i     # MDS_INO_STRAY(rank, i)
+            path = f"~mdsdir/stray{i}"
+            try:
+                d = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=rank)
+                splits = {s['frag']: s['children']
+                          for s in d['dirfragtree']['splits']}
+                # No "dirfrag merge" here: the balancer can merge the
+                # fragments between the dump and the command, and a merge
+                # of a fragment below a leaf aborts the MDS.  A split of a
+                # fragment that is gone by then just fails.
+                if '000*' in splits:
+                    continue
+                elif '*' in splits:
+                    cmd = ['dirfrag', 'split', path, '0/3', '1']
+                else:
+                    cmd = ['dirfrag', 'split', path, '0/0', '3']
+                self.fs.rank_asok(cmd, rank=rank)
+            except CommandFailedError:
+                pass
+
+    def _rename_onto_shared_names(self, across_ranks=False):
         duration = 300
         names = 8
         writers = 16  # per client
@@ -1678,6 +1743,14 @@ class TestStrayRenameRace(CephFSTestCase):
         self.mount_a.run_shell(["mkdir", "shared"])
         self.mount_a.run_shell_payload(
             f"for k in $(seq 0 {names - 1}); do echo 0 > shared/f$k; done")
+        tmpdir = "shared"
+        if across_ranks:
+            tmpdir = "src"
+            self.mount_a.run_shell(["mkdir", tmpdir])
+            self.mount_a.setfattr(tmpdir, "ceph.dir.pin", "0")
+            # An empty directory is not exported.
+            self.mount_a.setfattr("shared", "ceph.dir.pin", "1")
+            self._wait_subtrees([("/shared", 1)], rank=1, path="/shared")
 
         def rank_gids():
             return {r['rank']: r['gid'] for r in self.fs.get_ranks()}
@@ -1689,7 +1762,7 @@ class TestStrayRenameRace(CephFSTestCase):
             n=0
             while [ $SECONDS -lt $end ]; do
                 k=$((RANDOM % {names}))
-                t=shared/f$k.tmp.$$.$n
+                t={tmpdir}/f$k.tmp.$$.$n
                 echo $n > $t && mv -f $t shared/f$k || exit 1
                 n=$((n + 1))
             done
@@ -1714,7 +1787,11 @@ class TestStrayRenameRace(CephFSTestCase):
         end = time.time() + duration
         while time.time() < end:
             self.assertEqual(rank_gids(), gids)
-            time.sleep(5)
+            if across_ranks:
+                self._fragment_strays(rank=1)
+                time.sleep(1)
+            else:
+                time.sleep(5)
 
         for p in procs:
             p.stdin.close()
@@ -1727,4 +1804,4 @@ class TestStrayRenameRace(CephFSTestCase):
         log.info(f"directory splits during the run: {splits}")
         self.assertGreater(splits, 0)
 
-        self.mount_a.run_shell(["rm", "-rf", "shared"])
+        self.mount_a.run_shell(["rm", "-rf", "shared", tmpdir])

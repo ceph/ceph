@@ -233,6 +233,13 @@ public:
     encode(in->last, inode_locks);
     encode(nonce, inode_locks);
     encode(bl, inode_locks);
+    // the decision of the auth on the size, see CInode::STATE_DISTTREELARGE
+    if (in->is_dir()) {
+      bool large = in->is_dist_tree_fragmented();
+      if (large)
+	dist_tree_large.insert(in->vino());
+      in->dist_tree_sent_one(large);
+    }
   }
   void add_inode_base(CInode *in, uint64_t features) {
     using ceph::encode;
@@ -319,6 +326,7 @@ public:
     encode(authpinned_dentries, payload);
     encode(xlocked_dentries, payload);
     encode(client_metadata_map, payload);
+    encode(dist_tree_large, payload);
   }
   void decode_payload() override {
     auto p = payload.cbegin();
@@ -345,6 +353,10 @@ public:
     decode(xlocked_dentries, p);
     if (header.version >= 2)
       decode(client_metadata_map, p);
+    if (header.version >= 3) {
+      decode(dist_tree_large, p);
+      has_dist_tree_large = true;
+    }
   }
 
   // -- data --
@@ -379,13 +391,18 @@ public:
   std::map<dirfrag_t, std::map<string_snap_t, std::list<peer_reqid> > > authpinned_dentries;
   std::map<dirfrag_t, std::map<string_snap_t, peer_reqid> > xlocked_dentries;
 
+  // ack: the directories among inode_locks that the auth distributes by
+  // their ceph.dir.pin.fragtree policy, see CInode::STATE_DISTTREELARGE
+  std::set<vinodeno_t> dist_tree_large;
+  bool has_dist_tree_large = false;
+
 private:
   template<class T, typename... Args>
   friend boost::intrusive_ptr<T> ceph::make_message(Args&&... args);
   template<class T, typename... Args>
   friend MURef<T> crimson::make_message(Args&&... args);
 
-  static constexpr int HEAD_VERSION = 2;
+  static constexpr int HEAD_VERSION = 3;
   static constexpr int COMPAT_VERSION = 1;
 
   MMDSCacheRejoin(int o) : MMDSCacheRejoin() { op = o; }

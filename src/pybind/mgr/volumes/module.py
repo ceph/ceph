@@ -386,7 +386,7 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
             'cmd': 'fs subvolumegroup pin'
                    ' name=vol_name,type=CephString'
                    ' name=group_name,type=CephString,req=true'
-                   ' name=pin_type,type=CephChoices,strings=export|distributed|random'
+                   ' name=pin_type,type=CephChoices,strings=export|distributed|random|fragtree'
                    ' name=pin_setting,type=CephString,req=true',
             'desc': "Set MDS pinning policy for subvolumegroup",
             'perm': 'rw'
@@ -551,7 +551,7 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
             'cmd': 'fs subvolume pin'
                    ' name=vol_name,type=CephString'
                    ' name=sub_name,type=CephString'
-                   ' name=pin_type,type=CephChoices,strings=export|distributed|random'
+                   ' name=pin_type,type=CephChoices,strings=export|distributed|random|fragtree'
                    ' name=pin_setting,type=CephString,req=true'
                    ' name=group_name,type=CephString,req=false',
             'desc': "Set MDS pinning policy for subvolume",

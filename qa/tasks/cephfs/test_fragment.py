@@ -309,6 +309,12 @@ class TestFragmentation(CephFSTestCase):
             mds_bal_split_bits=split_bits,
             mds_bal_fragment_size_max=(split_size * 100)
         )
+        # vstart.sh sets mds_debug_subtrees, which starts a log segment for
+        # every event, and every new segment advances the stray directories
+        # (MDCache::advance_stray()): the empty stray directories split below
+        # would be merged back within seconds, before they are counted.
+        self.config_set('mds', 'mds_debug_subtrees', False)
+        self.addCleanup(self.config_rm, 'mds', 'mds_debug_subtrees')
 
         # manually split/merge
         self.assertEqual(_count_fragmented(), 0)
@@ -413,6 +419,41 @@ class TestFragmentation(CephFSTestCase):
 
         self.assertEqual(self.get_merges(), 0)
         self.assertEqual(len(self.get_dir_ino("/splitdir")["dirfrags"]), 2)
+
+    def test_merge_below_leaf(self):
+        """
+        That "dirfrag merge" of a fragment below a leaf of the fragtree
+        leaves the directory alone: no dirfrag lies under that fragment,
+        and the MDS used to abort taking the first of them.  A merge of
+        the balancer can turn a fragment into one below a leaf between
+        a look at the fragtree and the command.
+        """
+        # Keep the balancer from merging the split below back: only the
+        # merges of this test change the fragtree.
+        self._configure(mds_bal_merge_size=0)
+        self.mount_a.run_shell(["mkdir", "mergedir"])
+        self.mount_a.create_n_files("mergedir/file", 10)
+        ino = "0x{:x}".format(self.mount_a.path_to_ino("mergedir"))
+        gid = self.fs.get_rank(rank=0)['gid']
+
+        def frags():
+            return [f['dirfrag'] for f in self.get_dir_ino("/mergedir")['dirfrags']]
+
+        # "*" is the only leaf: 000* lies below it
+        self.assertEqual(frags(), [ino])
+        self.fs.rank_asok(["dirfrag", "merge", "/mergedir", "0/3"])
+        self.assertEqual(frags(), [ino])
+
+        # split by one bit: 000* lies below the leaf 0*
+        self.fs.rank_asok(["dirfrag", "split", "/mergedir", "0/0", "1"])
+        self.wait_until_true(lambda: frags() == [ino + ".0*", ino + ".1*"],
+                             timeout=30)
+        self.fs.rank_asok(["dirfrag", "merge", "/mergedir", "0/3"])
+        self.assertEqual(frags(), [ino + ".0*", ino + ".1*"])
+
+        # the MDS is the same one and still serves the directory
+        self.assertEqual(self.fs.get_rank(rank=0)['gid'], gid)
+        self.assertEqual(len(self.mount_a.ls("mergedir")), 10)
 
     def _run_dir_frag(self, killpoint):
         self._test_oversize(killpoint=killpoint)
