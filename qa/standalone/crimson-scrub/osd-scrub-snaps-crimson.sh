@@ -919,7 +919,8 @@ function _scrub_snaps_multi() {
 EOF
 
 else
-        scruberrors="30"
+        # including the bad snapsets of obj2 & obj15 on the Primary
+        scruberrors="32"
         jq "$jqfilter" << EOF | python3 -c "$sortkeys" > $dir/checkcsjson
 {
     "epoch": 23,

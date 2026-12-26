@@ -114,6 +114,7 @@ enum class OperationTypeCode {
   pgpct_request,
   ecrep_request,
   snap_trim_initiate,
+  backoff_request,
   last_op
 };
 
@@ -144,6 +145,7 @@ static constexpr const char* const OP_NAMES[] = {
   "pgpct_request",
   "ecrep_request",
   "snap_trim_initiate",
+  "backoff_request",
 };
 
 // prevent the addition of OperationTypeCode-s with no matching OP_NAMES entry:

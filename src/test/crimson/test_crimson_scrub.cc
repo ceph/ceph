@@ -935,10 +935,7 @@ INSTANTIATE_TEST_SUITE_P(
   }
 );
 
-/* Tests only valid on head objects.  Replica-only because when the primary
- * has a snapset attr error (SNAPSET_MISSING/CORRUPTED), the implementation
- * routes it through snapset_errors (not object_errors) — that path is
- * covered separately by TestSnapSetPrimaryAttrError below. */
+/* Tests only valid on head objects. */
 INSTANTIATE_TEST_SUITE_P(
   SingleErrorHEAD,
   TestSingleError,
@@ -947,7 +944,7 @@ INSTANTIATE_TEST_SUITE_P(
       test_obj_t::make_head("Small", "foo").set_size(64),
       test_obj_t::make_head("ReplicatedRBD", "foo2").set_size(4<<20)
     ),
-    ::testing::Values(false), // replica only
+    ::testing::Bool(),
     ::testing::ValuesIn(
       test_cases_begin<SingleErrorTestCase::restriction_t::HEAD_ONLY>(),
       test_cases_end<SingleErrorTestCase::restriction_t::HEAD_ONLY>())
@@ -2030,7 +2027,7 @@ TEST(ReplicaSnapsetErrors, BothShardsBadSnapset) {
     "Expected SNAPSET_MISSING in snapset_errors or replica_snapset_errors";
 
   // The head's SNAPSET_MISSING shard errors must appear in object_errors
-  // (promoted by has_replica_snapset_shard_errors).
+  // (any shard error promotes the object).
   EXPECT_GE(ret.object_errors.size(), 1u);
 }
 
@@ -2080,6 +2077,648 @@ TEST(ReplicaSnapsetErrors, SkippedWhenReplicaHasOtherErrors) {
   EXPECT_GE(ret.object_errors.size(), 1u);
 }
 
+// ============================================================================
+// Selecting the authoritative copy, and the shards to repair
+// ============================================================================
+
+/**
+ * ReplicatedCopies
+ *
+ * The copies of one (head) object, as held by the OSDs of a replicated PG.
+ * All are created identical (and correct), to be modified by the tests.
+ * OSD 0 is the Primary.
+ */
+struct ReplicatedCopies {
+  static constexpr uint32_t DATA_DIGEST = 0x11;
+  static constexpr uint32_t OMAP_DIGEST = 0x22;
+  static constexpr const char *USER_ATTR = "_user_attr";
+
+  const std::string name{"voted_obj"};
+  const hobject_t hoid{so_builder_t::make_hoid(name)};
+  /// nullopt: the object is missing on that OSD
+  std::vector<std::optional<so_builder_t>> copies;
+  bool is_repair{false};
+
+  explicit ReplicatedCopies(int replicas) {
+    auto copy = so_builder_t::make_head(name).set_size(64);
+    copy.add_attr(USER_ATTR, 8);
+    copy.digest_present = true;
+    copy.digest = DATA_DIGEST;
+    copy.omap_digest_present = true;
+    copy.omap_digest = OMAP_DIGEST;
+    copy.mut_oi([](auto oi) {
+      oi->version = eversion_t{10, 100};
+      oi->set_data_digest(DATA_DIGEST);
+      oi->set_omap_digest(OMAP_DIGEST);
+      return oi;
+    });
+    copies.assign(replicas, copy);
+  }
+
+  so_builder_t &on(int osd) {
+    return *copies.at(osd);
+  }
+
+  template <typename F>
+  void for_each(F &&f) {
+    for (int osd = 0; osd < std::ssize(copies); ++osd) {
+      f(on(osd), osd);
+    }
+  }
+
+  static void set_version(so_builder_t &copy, version_t v) {
+    copy.mut_oi([v](auto oi) {
+      oi->version = eversion_t{10, v};
+      return oi;
+    });
+  }
+
+  static void set_user_attr(so_builder_t &copy, const std::string &val) {
+    copy.attrs_raw[USER_ATTR] = val;
+  }
+
+  /// the data digest recorded in the object-info does not match the data
+  static void set_stale_recorded_digest(so_builder_t &copy) {
+    copy.mut_oi([](auto oi) {
+      oi->set_data_digest(DATA_DIGEST + 1);
+      return oi;
+    });
+  }
+
+  crimson::osd::scrub::chunk_result_t scrub() const {
+    const crimson::osd::scrub::chunk_validation_policy_t policy {
+      pg_shard_t(0, shard_id_t::NO_SHARD),
+      TEST_MAX_OBJECT_SIZE,
+      std::string{TEST_INTERNAL_NAMESPACE},
+      TEST_OMAP_KEY_LIMIT,
+      TEST_OMAP_BYTES_LIMIT,
+      spg_t{},
+      "deep-scrub",
+      is_repair
+    };
+    crimson::osd::scrub::scrub_map_set_t maps;
+    for (int osd = 0; osd < std::ssize(copies); ++osd) {
+      auto &map = maps[pg_shard_t(osd, shard_id_t::NO_SHARD)];
+      if (copies[osd]) {
+        map.objects[hoid] = copies[osd]->get();
+      }
+    }
+    DoutPrefix dpp(nullptr, ceph_subsys_test, "test_crimson_scrub");
+    return crimson::osd::scrub::validate_chunk(dpp, policy, maps);
+  }
+
+  /// the OSD reported as holding the selected copy. -1 if there is none
+  static int selected_osd(const crimson::osd::scrub::chunk_result_t &res) {
+    int selected = -1;
+    for (const auto &obj_error : res.object_errors) {
+      for (const auto &[shard, shard_info] : obj_error.shards) {
+        if (shard_info.selected_oi) {
+          EXPECT_EQ(selected, -1) << "more than one copy selected";
+          selected = shard.osd;
+        }
+      }
+    }
+    return selected;
+  }
+
+  /// scrub, and verify which copy is selected and which are to be repaired
+  void expect_repair(int source, const std::set<int> &bad_osds) const {
+    const auto res = scrub();
+    ASSERT_EQ(res.object_errors.size(), 1u);
+    EXPECT_EQ(selected_osd(res), source);
+    ASSERT_EQ(res.to_repair.size(), 1u);
+    const auto &repair = res.to_repair.front();
+    EXPECT_EQ(repair.oid, hoid);
+    EXPECT_EQ(repair.source.osd, source);
+    EXPECT_EQ(repair.version,
+              copies.at(source)->get_attr_encoded<object_info_t>(
+                OI_ATTR)->version);
+    std::set<int> to_repair;
+    for (const auto &shard : repair.bad_shards) {
+      to_repair.insert(shard.osd);
+    }
+    EXPECT_EQ(to_repair, bad_osds);
+  }
+
+  /// scrub, and verify that the object is reported, but is not to be repaired
+  void expect_no_repair(int selected) const {
+    const auto res = scrub();
+    EXPECT_EQ(res.object_errors.size(), 1u);
+    EXPECT_EQ(selected_osd(res), selected);
+    EXPECT_TRUE(res.to_repair.empty());
+  }
+};
+
+TEST(ScrubRepairPlan, NothingToRepair) {
+  const auto res = ReplicatedCopies{3}.scrub();
+  EXPECT_TRUE(res.object_errors.empty());
+  EXPECT_TRUE(res.to_repair.empty());
+}
+
+/// no shard-level error is reported for a copy that only differs in its user
+/// attributes. It is to be repaired nevertheless.
+TEST(ScrubRepairPlan, DifferingUserAttr) {
+  ReplicatedCopies objs{3};
+  objs.set_user_attr(objs.on(2), "modified");
+  objs.expect_repair(0, {2});
+}
+
+TEST(ScrubRepairPlan, MissingAndDamaged) {
+  ReplicatedCopies objs{3};
+  objs.copies[1].reset();
+  objs.on(2).size += 1;
+  objs.expect_repair(0, {1, 2});
+}
+
+/// nothing can be recovered if the object-info of the Primary's copy is not
+/// readable: neither that copy, nor those of the replicas (which are pushed
+/// from the Primary)
+TEST(ScrubRepairPlan, PrimaryWithNoObjectInfo) {
+  ReplicatedCopies objs{3};
+  objs.on(0).attrs_raw.erase(OI_ATTR);
+  objs.expect_no_repair(1);
+
+  auto damaged_replica = objs;
+  damaged_replica.on(2).size += 1;
+  damaged_replica.expect_no_repair(1);
+
+  auto missing_replica = objs;
+  missing_replica.copies[2].reset();
+  missing_replica.expect_no_repair(1);
+}
+
+/**
+ * The recovery of a clone requires the snapset of its head. A clone is not
+ * repaired if the metadata of the Primary's copy of the head is not readable.
+ */
+TEST(ScrubRepairPlan, CloneOfUnloadableHead) {
+  const std::string name{"cloned_obj"};
+  const auto clone_hoid = so_builder_t::make_hoid(name, 10);
+  const auto head_hoid = so_builder_t::make_hoid(name);
+  const auto shard = [](int osd) {
+    return pg_shard_t(osd, shard_id_t::NO_SHARD);
+  };
+  const crimson::osd::scrub::chunk_validation_policy_t policy {
+    shard(0),
+    TEST_MAX_OBJECT_SIZE,
+    std::string{TEST_INTERNAL_NAMESPACE},
+    TEST_OMAP_KEY_LIMIT,
+    TEST_OMAP_BYTES_LIMIT,
+    spg_t{},
+    "deep-scrub",
+    true
+  };
+
+  enum class bad_head_t { none, no_info, bad_info, no_snapset, bad_snapset };
+  for (const auto bad_head : {bad_head_t::none, bad_head_t::no_info,
+                              bad_head_t::bad_info, bad_head_t::no_snapset,
+                              bad_head_t::bad_snapset}) {
+    for (const int bad_head_osd : {0, 1}) {
+      // the clone is missing on this one:
+      for (const int no_clone_osd : {0, 2}) {
+        crimson::osd::scrub::scrub_map_set_t maps;
+        for (const int osd : {0, 1, 2}) {
+          auto &objects = maps[shard(osd)].objects;
+          if (osd != no_clone_osd) {
+            objects.insert(make_clone(name, {10, 64}));
+          }
+          auto head = so_builder_t::make_head(name);
+          head.set_attr_encoded(
+            SS_ATTR, std::make_optional(make_snapset({{10, 64}})));
+          if (osd == bad_head_osd) {
+            switch (bad_head) {
+            case bad_head_t::none:
+              break;
+            case bad_head_t::no_info:
+              head.attrs_raw.erase(OI_ATTR);
+              break;
+            case bad_head_t::bad_info:
+              head.set_attr_len(OI_ATTR, 10);
+              break;
+            case bad_head_t::no_snapset:
+              head.attrs_raw.erase(SS_ATTR);
+              break;
+            case bad_head_t::bad_snapset:
+              head.set_attr_len(SS_ATTR, 10);
+              break;
+            }
+          }
+          objects[head_hoid] = head.get();
+        }
+
+        DoutPrefix dpp(nullptr, ceph_subsys_test, "test_crimson_scrub");
+        const auto res =
+          crimson::osd::scrub::validate_chunk(dpp, policy, maps);
+
+        std::map<hobject_t, std::set<pg_shard_t>> expected;
+        if (bad_head == bad_head_t::none || bad_head_osd != 0) {
+          expected[clone_hoid] = {shard(no_clone_osd)};
+          if (bad_head != bad_head_t::none) {
+            expected[head_hoid] = {shard(bad_head_osd)};
+          }
+        }
+        std::map<hobject_t, std::set<pg_shard_t>> to_repair;
+        for (const auto &repair : res.to_repair) {
+          to_repair[repair.oid] = repair.bad_shards;
+        }
+        EXPECT_EQ(to_repair, expected) << fmt::format(
+          "bad head: {} on osd.{}, no clone on osd.{}",
+          static_cast<int>(bad_head), bad_head_osd, no_clone_osd);
+        // the missing clone is reported, repaired or not
+        EXPECT_TRUE(std::ranges::any_of(
+          res.object_errors, [](const auto &obj_error) {
+            return obj_error.object.snap == 10 &&
+              obj_error.union_shards.has_shard_missing();
+          }));
+      }
+    }
+  }
+}
+
+/// the ways in which one copy may differ from all others
+enum class odd_one_t {
+  older_version,
+  newer_version,
+  object_info,
+  size,            ///< both the size on disk and the one in the object-info
+  snapset,
+  data_digest,
+  omap_digest,
+  user_attr,
+  extra_user_attr
+};
+
+void make_odd(so_builder_t &copy, odd_one_t what)
+{
+  switch (what) {
+  case odd_one_t::older_version:
+    ReplicatedCopies::set_version(copy, 99);
+    break;
+  case odd_one_t::newer_version:
+    ReplicatedCopies::set_version(copy, 101);
+    break;
+  case odd_one_t::object_info:
+    copy.mut_oi([](auto oi) {
+      oi->truncate_seq++;
+      return oi;
+    });
+    break;
+  case odd_one_t::size:
+    copy.set_size(copy.size + 1);
+    break;
+  case odd_one_t::snapset:
+    copy.mut_ss([](auto ss) {
+      ss->seq = ss->seq + 1;
+      return ss;
+    });
+    break;
+  case odd_one_t::data_digest:
+    // the recorded digest is modified, too: the copy is self-consistent
+    copy.digest++;
+    copy.mut_oi([&copy](auto oi) {
+      oi->set_data_digest(copy.digest);
+      return oi;
+    });
+    break;
+  case odd_one_t::omap_digest:
+    // not self-consistent
+    copy.omap_digest++;
+    break;
+  case odd_one_t::user_attr:
+    ReplicatedCopies::set_user_attr(copy, "modified");
+    break;
+  case odd_one_t::extra_user_attr:
+    copy.add_attr("_another_attr", 4);
+    break;
+  }
+}
+
+/**
+ * One copy differs from the other two. That copy is the one to be repaired,
+ * whatever the difference, and even if it is the one held by the Primary.
+ */
+class TestScrubVote :
+  public testing::TestWithParam<std::tuple<odd_one_t, int>> {
+};
+
+TEST_P(TestScrubVote, OddCopyIsOutvoted) {
+  const auto [what, odd_osd] = GetParam();
+  ReplicatedCopies objs{3};
+  make_odd(objs.on(odd_osd), what);
+  objs.expect_repair(odd_osd == 0 ? 1 : 0, {odd_osd});
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  OddOneOut,
+  TestScrubVote,
+  ::testing::Combine(
+    ::testing::Values(
+      odd_one_t::older_version, odd_one_t::newer_version,
+      odd_one_t::object_info, odd_one_t::size, odd_one_t::snapset,
+      odd_one_t::data_digest, odd_one_t::omap_digest,
+      odd_one_t::user_attr, odd_one_t::extra_user_attr),
+    ::testing::Values(0, 1, 2)));
+
+/// Two copies that differ: there is no majority. The newest version wins. For
+/// all other attributes, it is the Primary's copy.
+TEST(ScrubVoteTwoCopies, NewestVersionWins) {
+  for (const int newer : {0, 1}) {
+    ReplicatedCopies objs{2};
+    make_odd(objs.on(newer), odd_one_t::newer_version);
+    objs.expect_repair(newer, {1 - newer});
+  }
+}
+
+TEST(ScrubVoteTwoCopies, PrimaryWins) {
+  for (const auto what : {odd_one_t::object_info, odd_one_t::snapset,
+                          odd_one_t::data_digest, odd_one_t::user_attr}) {
+    for (const int odd : {0, 1}) {
+      ReplicatedCopies objs{2};
+      make_odd(objs.on(odd), what);
+      objs.expect_repair(0, {1});
+    }
+  }
+}
+
+/// a self-consistent copy is preferred over the Primary's damaged one
+TEST(ScrubVoteTwoCopies, DamagedPrimaryLoses) {
+  ReplicatedCopies objs{2};
+  make_odd(objs.on(0), odd_one_t::omap_digest);
+  objs.expect_repair(1, {0});
+}
+
+TEST(ScrubVoteTies, ThreeWayTieOnAttr) {
+  ReplicatedCopies objs{3};
+  objs.for_each([&](auto &copy, int osd) {
+    objs.set_user_attr(copy, fmt::format("osd-{}", osd));
+  });
+  objs.expect_repair(0, {1, 2});
+}
+
+TEST(ScrubVoteTies, ThreeWayTieOnVersion) {
+  ReplicatedCopies objs{3};
+  objs.for_each([&](auto &copy, int osd) {
+    // osd 1 holds the newest version
+    objs.set_version(copy, osd == 1 ? 105 : 100 + osd);
+  });
+  objs.expect_repair(1, {0, 2});
+}
+
+TEST(ScrubVoteTies, TwoAgainstTwo) {
+  // the value held by the Primary wins
+  ReplicatedCopies objs{4};
+  for (const int osd : {1, 2}) {
+    objs.set_user_attr(objs.on(osd), "modified");
+  }
+  objs.expect_repair(0, {1, 2});
+}
+
+TEST(ScrubVoteTies, PrimaryIsNotOneOfTheTied) {
+  // 1:2:2 - the first of the two leading values is selected
+  ReplicatedCopies objs{5};
+  objs.for_each([&](auto &copy, int osd) {
+    objs.set_user_attr(copy, fmt::format("value-{}", (osd + 1) / 2));
+  });
+  objs.expect_repair(1, {0, 3, 4});
+}
+
+/// the attributes are examined by order of importance: a copy that was
+/// dropped because of its version has no say regarding the user attributes
+TEST(ScrubVote, DroppedCopiesDoNotVote) {
+  ReplicatedCopies objs{5};
+  // (version, attr): the Primary has the correct version, and is one of
+  // three with that version. Two of the three agree on the attribute.
+  objs.set_version(objs.on(3), 99);
+  objs.set_version(objs.on(4), 98);
+  objs.set_user_attr(objs.on(0), "odd");
+  objs.set_user_attr(objs.on(3), "odd");
+  objs.set_user_attr(objs.on(4), "odd");
+  objs.expect_repair(1, {0, 3, 4});
+}
+
+/// a damaged copy is not considered if there is a clean one, even if the
+/// damaged copies are identical to each other
+TEST(ScrubVote, CleanCopyBeatsDamagedMajority) {
+  for (const int clean : {0, 1, 2}) {
+    ReplicatedCopies objs{3};
+    objs.for_each([&](auto &copy, int osd) {
+      copy.size += (osd == clean) ? 0 : 1;
+    });
+    std::set<int> damaged{0, 1, 2};
+    damaged.erase(clean);
+    objs.expect_repair(clean, damaged);
+  }
+}
+
+/// with no clean copy, the least damaged one is reported as the selected one,
+/// but is never used as a source for repair
+TEST(ScrubVote, LeastDamagedIsOnlyReported) {
+  for (const int least_damaged : {0, 1, 2}) {
+    ReplicatedCopies objs{3};
+    objs.for_each([&](auto &copy, int osd) {
+      copy.size += 1;
+      if (osd != least_damaged) {
+        copy.omap_digest++;
+      }
+    });
+    objs.is_repair = true;
+    const auto res = objs.scrub();
+    ASSERT_EQ(res.object_errors.size(), 1u);
+    EXPECT_EQ(objs.selected_osd(res), least_damaged);
+    EXPECT_TRUE(res.to_repair.empty());
+    EXPECT_TRUE(res.missing_digest.empty());
+  }
+}
+
+/// a missing or a corrupted snapset is reported once, whichever OSD is the one
+/// with the bad copy. It is repaired, unless it is the Primary's: no copy of
+/// the object can be recovered if the Primary cannot load its metadata.
+TEST(ScrubVote, BadSnapset) {
+  for (const bool is_missing : {true, false}) {
+    for (const int bad : {0, 1, 2}) {
+      ReplicatedCopies objs{3};
+      if (is_missing) {
+        objs.on(bad).attrs_raw.erase(SS_ATTR);
+      } else {
+        objs.on(bad).set_attr_len(SS_ATTR, 10);
+      }
+      const auto res = objs.scrub();
+      EXPECT_EQ(res.object_errors.size(), 1u);
+      EXPECT_TRUE(res.snapset_errors.empty());
+      EXPECT_EQ(res.stats.num_shallow_scrub_errors, 1);
+      EXPECT_EQ(res.stats.num_deep_scrub_errors, 0);
+      if (bad == 0) {
+        EXPECT_EQ(objs.selected_osd(res), 1);
+        EXPECT_TRUE(res.to_repair.empty());
+
+        // ... not even if another copy is damaged, too
+        objs.on(2).size += 1;
+        objs.expect_no_repair(1);
+      } else {
+        objs.expect_repair(0, {bad});
+      }
+    }
+  }
+}
+
+TEST(ScrubVote, NoReadableCopy) {
+  ReplicatedCopies objs{3};
+  objs.on(0).read_error = true;
+  objs.on(1).stat_error = true;
+  objs.on(2).set_attr_len(OI_ATTR, 10);
+  const auto res = objs.scrub();
+  ASSERT_EQ(res.object_errors.size(), 1u);
+  EXPECT_EQ(objs.selected_osd(res), -1);
+  EXPECT_TRUE(res.to_repair.empty());
+}
+
+/// "omap_header" is not a user attribute: it takes no part in the vote, and is
+/// not compared
+TEST(ScrubVote, OmapHeaderAttrIsIgnored) {
+  ReplicatedCopies objs{3};
+  for (const int osd : {1, 2}) {
+    objs.on(osd).attrs_raw["omap_header"] = "header";
+  }
+  EXPECT_TRUE(objs.scrub().object_errors.empty());
+
+  objs.set_user_attr(objs.on(2), "modified");
+  objs.expect_repair(0, {2});
+}
+
+/**
+ * All copies agree on the data, but the recorded digest is wrong. A repair
+ * fixes the recorded digest - by rewriting the Primary's object-info on all
+ * shards. That must not happen if the Primary's copy was not the one selected.
+ */
+TEST(ScrubVote, StaleRecordedDigest) {
+  ReplicatedCopies objs{3};
+  objs.is_repair = true;
+  objs.for_each([&](auto &copy, int) { objs.set_stale_recorded_digest(copy); });
+  {
+    const auto res = objs.scrub();
+    ASSERT_EQ(res.missing_digest.size(), 1u);
+    EXPECT_EQ(res.missing_digest.front().data_digest,
+              ReplicatedCopies::DATA_DIGEST);
+    EXPECT_EQ(res.repair_messages.size(), 1u);
+  }
+  objs.expect_repair(0, {1, 2});
+
+  make_odd(objs.on(0), odd_one_t::object_info);
+  {
+    const auto res = objs.scrub();
+    EXPECT_TRUE(res.missing_digest.empty());
+    EXPECT_TRUE(res.repair_messages.empty());
+  }
+  objs.expect_repair(1, {0, 2});
+
+  // nothing is fixed if this is not a repair
+  objs.is_repair = false;
+  const auto res = objs.scrub();
+  EXPECT_TRUE(res.missing_digest.empty());
+  EXPECT_TRUE(res.to_repair.empty());
+}
+
+/**
+ * The data of the only available copy does not match the recorded digest.
+ * Nothing corroborates that data, which might be corrupted: the recorded digest
+ * must not be updated, and the copy must not be used as a source for repairs.
+ */
+TEST(ScrubVote, SoleCopyDoesNotFixDigest) {
+  for (const bool others_unreadable : {false, true}) {
+    for (const int sole_osd : {0, 1, 2}) {
+      ReplicatedCopies objs{3};
+      objs.is_repair = true;
+      objs.for_each([&](auto &copy, int osd) {
+        objs.set_stale_recorded_digest(copy);
+        if (osd == sole_osd) {
+          return;
+        }
+        if (others_unreadable) {
+          copy.read_error = true;
+          copy.digest_present = false;
+        } else {
+          objs.copies[osd].reset();
+        }
+      });
+      const auto res = objs.scrub();
+      ASSERT_EQ(res.object_errors.size(), 1u);
+      EXPECT_TRUE(res.object_errors.front().union_shards
+                    .has_data_digest_mismatch_info());
+      EXPECT_EQ(objs.selected_osd(res), sole_osd);
+      EXPECT_TRUE(res.missing_digest.empty());
+      EXPECT_TRUE(res.repair_messages.empty());
+      EXPECT_TRUE(res.to_repair.empty());
+    }
+  }
+}
+
+/// ... but two copies that agree on the data are enough
+TEST(ScrubVote, TwoCopiesFixDigest) {
+  for (const int missing_osd : {1, 2}) {
+    ReplicatedCopies objs{3};
+    objs.is_repair = true;
+    objs.for_each([&](auto &copy, int) {
+      objs.set_stale_recorded_digest(copy);
+    });
+    objs.copies[missing_osd].reset();
+    const auto res = objs.scrub();
+    ASSERT_EQ(res.missing_digest.size(), 1u);
+    EXPECT_EQ(res.missing_digest.front().data_digest,
+              ReplicatedCopies::DATA_DIGEST);
+    ASSERT_EQ(res.to_repair.size(), 1u);
+    EXPECT_EQ(res.to_repair.front().source.osd, 0);
+    EXPECT_TRUE(res.to_repair.front().bad_shards.contains(
+      pg_shard_t(missing_osd, shard_id_t::NO_SHARD)));
+  }
+}
+
+/// a sole copy that does match its recorded digest is a valid source
+TEST(ScrubVote, SoleCleanCopyIsUsed) {
+  for (const int sole_osd : {0, 1, 2}) {
+    ReplicatedCopies objs{3};
+    objs.is_repair = true;
+    std::set<int> missing{0, 1, 2};
+    missing.erase(sole_osd);
+    for (const int osd : missing) {
+      objs.copies[osd].reset();
+    }
+    objs.expect_repair(sole_osd, missing);
+  }
+}
+
+/**
+ * Only one OSD in the acting set. A recorded digest that does not match the
+ * object is never overwritten, not even when repairing. A digest that was
+ * never recorded is still added.
+ */
+TEST(ScrubVote, SoleOsdDoesNotOverwriteDigests) {
+  for (const bool is_repair : {false, true}) {
+    ReplicatedCopies objs{1};
+    objs.is_repair = is_repair;
+    EXPECT_TRUE(objs.scrub().missing_digest.empty());
+
+    auto stale_data = objs;
+    stale_data.set_stale_recorded_digest(stale_data.on(0));
+    EXPECT_TRUE(stale_data.scrub().missing_digest.empty());
+
+    auto stale_omap = objs;
+    stale_omap.on(0).omap_digest++;
+    EXPECT_TRUE(stale_omap.scrub().missing_digest.empty());
+
+    // the mismatched data digest is not updated along with the added omap one
+    auto no_omap_digest = stale_data;
+    no_omap_digest.on(0).mut_oi([](auto oi) {
+      oi->clear_omap_digest();
+      return oi;
+    });
+    const auto res = no_omap_digest.scrub();
+    ASSERT_EQ(res.missing_digest.size(), 1u);
+    EXPECT_FALSE(res.missing_digest.front().data_digest.has_value());
+    EXPECT_EQ(res.missing_digest.front().omap_digest,
+              ReplicatedCopies::OMAP_DIGEST);
+  }
+}
+
 // Stub definitions for scrub_machine.cc / scrub_reservations.cc symbols that
 // the boost statechart template graph pulls in via the test TU, but are never
 // actually called in these unit tests (which never enter Scrubbing or replica
@@ -2126,6 +2765,10 @@ ScanRange::ScanRange(my_context ctx) : ScrubState(ctx) {}
 sc::result ScanRange::react(const ScrubContext::scan_range_complete_t &)
 { return discard_event(); }
 
+DrainReplMaps::DrainReplMaps(my_context ctx) : ScrubState(ctx) {}
+sc::result DrainReplMaps::react(const ScrubContext::scan_range_complete_t &)
+{ return discard_event(); }
+
 WaitDigestUpdate::WaitDigestUpdate(my_context ctx) : ScrubState(ctx) {}
 sc::result WaitDigestUpdate::react(const ScrubContext::digest_updates_complete_t &)
 { return discard_event(); }
@@ -2166,6 +2809,7 @@ sc::result ReplicaChunkState::react(const events::replica_scan_t &)
 { return discard_event(); }
 sc::result ReplicaChunkState::react(const events::replica_release_t &)
 { return discard_event(); }
+void ReplicaChunkState::exit() {}
 
 } // namespace crimson::osd::scrub
 
@@ -2404,7 +3048,13 @@ public:
     const request_range_result_t &,
     crimson::osd::scrub::chunk_result_t &&) final {}
   void emit_scrub_result(bool, object_stat_sum_t) final {}
+  crimson::osd::scrub::preemption_data_t &get_preemptor() final {
+    return preemptor;
+  }
   DoutPrefixProvider &get_dpp() final { return dpp; }
+
+private:
+  crimson::osd::scrub::preemption_data_t preemptor{[] { return 5; }};
 };
 
 using crimson::osd::scrub::Inactive;
@@ -2455,4 +3105,147 @@ TEST(TestScrubMachine, ScrubEndStartsSnapTrimWhenNotStopping) {
   EXPECT_TRUE(machine.state_downcast<const Inactive *>());
   EXPECT_EQ(ctx.notify_end, 1);
   EXPECT_TRUE(ctx.snaptrim_started);
+}
+
+namespace {
+
+using crimson::osd::scrub::preemption_data_t;
+
+/// simulate one preempted attempt at a chunk. Returns whether the chunk
+/// was indeed preempted.
+bool preempted_attempt(preemption_data_t &pd) {
+  pd.adjust_parameters();
+  const bool preempted = pd.do_preempt();
+  EXPECT_EQ(pd.disable_and_test(), preempted);
+  return preempted;
+}
+
+} // namespace
+
+TEST(TestScrubPreemption, NotPreemptableBeforeFirstChunk) {
+  preemption_data_t pd{[] { return 5; }};
+  EXPECT_FALSE(pd.is_preemptable());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+}
+
+TEST(TestScrubPreemption, FreshChunkIsPreemptable) {
+  preemption_data_t pd{[] { return 5; }};
+  pd.adjust_parameters();
+  EXPECT_TRUE(pd.is_preemptable());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+
+  EXPECT_TRUE(pd.do_preempt());
+  EXPECT_TRUE(pd.was_preempted());
+  // only the first write is the one preempting the chunk
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_TRUE(pd.was_preempted());
+}
+
+TEST(TestScrubPreemption, BudgetIsPerChunkAndDivisorDoubles) {
+  static constexpr uint64_t budget = 3;
+  preemption_data_t pd{[] { return budget; }};
+
+  size_t expected_divisor = 1;
+  for (uint64_t i = 0; i < budget; ++i) {
+    EXPECT_TRUE(preempted_attempt(pd)) << "attempt " << i;
+    // the preemption is charged when the next attempt starts
+    EXPECT_EQ(pd.chunk_divisor(), expected_divisor);
+    expected_divisor *= 2;
+  }
+
+  // the budget is spent: this attempt cannot be preempted
+  pd.adjust_parameters();
+  EXPECT_EQ(pd.chunk_divisor(), 8u);
+  EXPECT_EQ(pd.preemptions_left(), 0u);
+  EXPECT_FALSE(pd.is_preemptable());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.disable_and_test());
+
+  // the chunk is done. The next one starts with a full budget
+  pd.reset();
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+  EXPECT_EQ(pd.preemptions_left(), budget);
+  EXPECT_FALSE(pd.is_preemptable());
+  pd.adjust_parameters();
+  EXPECT_TRUE(pd.is_preemptable());
+}
+
+TEST(TestScrubPreemption, ZeroBudgetIsNeverPreemptable) {
+  preemption_data_t pd{[] { return 0; }};
+  pd.adjust_parameters();
+  EXPECT_FALSE(pd.is_preemptable());
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.was_preempted());
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+}
+
+TEST(TestScrubPreemption, DisableAndTestClosesTheWindow) {
+  preemption_data_t pd{[] { return 5; }};
+  pd.adjust_parameters();
+  ASSERT_TRUE(pd.is_preemptable());
+
+  // all maps are in, and no write showed up
+  EXPECT_FALSE(pd.disable_and_test());
+  EXPECT_FALSE(pd.is_preemptable());
+  // too late to preempt
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.was_preempted());
+}
+
+TEST(TestScrubPreemption, UnpreemptedAttemptIsNotCharged) {
+  preemption_data_t pd{[] { return 5; }};
+  pd.adjust_parameters();
+  EXPECT_FALSE(pd.disable_and_test());
+  // e.g. the chunk was dropped for another reason, and is re-tried
+  pd.adjust_parameters();
+  EXPECT_TRUE(pd.is_preemptable());
+  EXPECT_EQ(pd.preemptions_left(), 5u);
+  EXPECT_EQ(pd.chunk_divisor(), 1u);
+}
+
+TEST(TestScrubPreemption, ResetReadsTheCurrentLimit) {
+  uint64_t limit = 1;
+  preemption_data_t pd{[&limit] { return limit; }};
+  EXPECT_TRUE(preempted_attempt(pd));
+  pd.adjust_parameters();
+  EXPECT_FALSE(pd.is_preemptable());
+
+  limit = 2;
+  pd.reset();
+  EXPECT_EQ(pd.preemptions_left(), 2u);
+  EXPECT_TRUE(preempted_attempt(pd));
+  EXPECT_TRUE(preempted_attempt(pd));
+  EXPECT_FALSE(preempted_attempt(pd));
+}
+
+TEST(TestScrubPreemption, ReplicaPreemptedIsUnconditional) {
+  preemption_data_t pd{[] { return 0; }};
+  pd.adjust_parameters();
+  ASSERT_FALSE(pd.is_preemptable());
+  // a replica reporting a preempted scan dooms the chunk, whatever our state
+  pd.replica_preempted();
+  EXPECT_TRUE(pd.was_preempted());
+  EXPECT_TRUE(pd.disable_and_test());
+}
+
+TEST(TestScrubPreemption, ForcePreemptability) {
+  preemption_data_t pd{[] { return 5; }};
+  // on a replica: as instructed by the primary
+  pd.force_preemptability(false);
+  EXPECT_FALSE(pd.do_preempt());
+  EXPECT_FALSE(pd.was_preempted());
+
+  pd.force_preemptability(true);
+  EXPECT_TRUE(pd.is_preemptable());
+  EXPECT_TRUE(pd.do_preempt());
+  EXPECT_TRUE(pd.was_preempted());
+
+  // a new request clears the previous state
+  pd.force_preemptability(true);
+  EXPECT_FALSE(pd.was_preempted());
 }

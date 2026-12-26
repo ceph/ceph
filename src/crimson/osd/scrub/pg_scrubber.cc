@@ -6,6 +6,7 @@
 #include <fmt/ranges.h>
 #include <seastar/core/sleep.hh>
 
+#include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/osd_operations/scrub_events.h"
@@ -90,7 +91,15 @@ spg_t PGScrubber::get_pg_id() const
   return pg.get_pgid();
 }
 
-PGScrubber::PGScrubber(PG &pg) : pg(pg), dpp(pg), machine(*this, this), m_mode_desc("inactive")
+PGScrubber::PGScrubber(PG &pg)
+  : pg(pg),
+    dpp(pg),
+    machine(*this, this),
+    m_preemption_data([] {
+      return crimson::common::local_conf().get_val<uint64_t>(
+        "osd_scrub_max_preemptions");
+    }),
+    m_mode_desc("inactive")
 {
   m_scrub_job.emplace(pg.pgid, pg.pg_whoami.osd);
 
@@ -157,6 +166,9 @@ void PGScrubber::on_interval_change()
   handle_event(events::reset_t{});
   waiting_for_update = std::nullopt;
   pending_writes.clear();
+  // m_inflight_writes is not cleared here: each registration is owned by a
+  // client request, which is interrupted now, and removes it on its way out.
+  m_inflight_writes_cv.broadcast();
   if (pg.get_info().last_complete > last_applied_durable) {
     last_applied_durable = pg.get_info().last_complete;
   }
@@ -1040,7 +1052,7 @@ void PGScrubber::handle_scrub_message(Message &_m)
     MOSDRepScrub &m = *static_cast<MOSDRepScrub*>(&_m);
     DEBUGDPP("MOSDRepScrub: {}", pg, m);
     handle_event(events::replica_scan_t{
- m.start, m.end, m.scrub_to, m.deep
+	m.start, m.end, m.scrub_to, m.deep, m.allow_preemption
       });
     break;
   }
@@ -1051,7 +1063,7 @@ void PGScrubber::handle_scrub_message(Message &_m)
     auto iter = m.get_data().cbegin();
     ::decode(map, iter);
     handle_event(scan_range_complete_t{
-	m.from, std::move(map)
+	m.from, std::move(map), m.preempted
       });
     break;
   }
@@ -1115,18 +1127,162 @@ void PGScrubber::send_granted_by_reserver(const AsyncScrubResData& res_data)
   handle_event(events::reserver_granted_t{res_data});
 }
 
+void write_admission_t::release()
+{
+  if (!scrubber) {
+    return;
+  }
+  auto &writes = scrubber->m_inflight_writes;
+  writes.erase(writes.iterator_to(*this));
+  // a chunk might be waiting for this write before fixing its version
+  scrubber->m_inflight_writes_cv.broadcast();
+  scrubber = nullptr;
+}
+
+bool PGScrubber::has_inflight_writes(
+  const hobject_t &begin,
+  const hobject_t &end) const
+{
+  auto it = m_inflight_writes.lower_bound(begin);
+  return it != m_inflight_writes.end() && it->hoid < end;
+}
+
+bool PGScrubber::write_blocked_by_scrub(const hobject_t &soid)
+{
+  LOG_PREFIX(PGScrubber::write_blocked_by_scrub);
+  // no chunk is reserved, or the chunk's range was already freed (by an
+  // earlier write preempting the chunk), or the object is not in it
+  if (!blocked || blocked->freed ||
+      soid < blocked->begin || soid >= blocked->end) {
+    return false;
+  }
+
+  if (m_last_scrub_metrics) {
+    m_last_scrub_metrics->inc_write_intersects();
+  }
+  DEBUGDPP("{} can preempt? {} already preempted? {}",
+	   pg, soid, m_preemption_data.is_preemptable(),
+	   m_preemption_data.was_preempted());
+
+  if (m_preemption_data.was_preempted()) {
+    // the chunk is already doomed (a replica reported its scan as
+    // preempted). No reason to hold the write back.
+    return false;
+  }
+
+  if (m_preemption_data.is_preemptable()) {
+    INFODPP("{} preempted (chunk: {}, {})",
+	    pg, soid, *blocked, m_preemption_data);
+
+    // signal the preemption. The scrub machine, and the chunk scans, will
+    // notice at their next step.
+    m_preemption_data.do_preempt();
+
+    // free the range we were scrubbing. Note that the range remains
+    // 'reserved' until the scrub machine is done with the chunk.
+    blocked->freed = true;
+    blocked->p.set_value();
+    // ScrubReserveRange might be waiting for in-flight writes. No need to.
+    m_inflight_writes_cv.broadcast();
+    return false;
+  }
+
+  if (m_last_scrub_metrics) {
+    m_last_scrub_metrics->inc_write_blocked();
+  }
+  DEBUGDPP("{} blocked, waiting for scrub (chunk: {})", pg, soid, *blocked);
+  return true;
+}
+
+bool PGScrubber::try_admit_write(
+  const hobject_t &hoid,
+  write_admission_t &admission)
+{
+  if (write_blocked_by_scrub(hoid)) {
+    return false;
+  }
+  // there must be no suspension point between the check above and the
+  // registration of the write. See write_admission_t.
+  ceph_assert(!admission.is_registered());
+  admission.hoid = hoid;
+  admission.scrubber = this;
+  m_inflight_writes.insert(admission);
+  return true;
+}
+
+PGScrubber::ifut<> PGScrubber::wait_for_chunk(
+  hobject_t hoid,
+  write_admission_t &admission)
+{
+  LOG_PREFIX(PGScrubber::wait_for_chunk);
+  // entered only after try_admit_write() failed, i.e. 'blocked' is set
+  do {
+    co_await interruptor::make_interruptible(blocked->p.get_shared_future());
+    DEBUGDPP("hoid: {} woken up, re-checking", pg, hoid);
+  } while (!try_admit_write(hoid, admission));
+}
+
 PGScrubber::ifut<> PGScrubber::wait_scrub(
   PGScrubber::BlockingEvent::TriggerI&& trigger,
-  const hobject_t &hoid)
+  const hobject_t &hoid,
+  bool write_ordered,
+  write_admission_t *admission)
 {
-  LOG_PREFIX(PGScrubber::wait_scrub);
-  if (blocked && (hoid >= blocked->begin) && (hoid < blocked->end)) {
-    DEBUGDPP("blocked: {}, hoid: {}", pg, *blocked, hoid);
-    return trigger.maybe_record_blocking(
-      blocked->p.get_shared_future(),
-      *this);
-  } else {
+  if (!write_ordered) {
+    // only ops that must be ordered with writes are held back by the
+    // scrubber. The scan itself only reads the store, and the scrubber's
+    // own object updates take the object lock.
     return seastar::now();
+  }
+  ceph_assert(admission);
+  if (try_admit_write(hoid, *admission)) {
+    return seastar::now();
+  }
+  return trigger.maybe_record_blocking(
+    wait_for_chunk(hoid, *admission),
+    *this);
+}
+
+void PGScrubber::on_replica_scan_request(
+  const hobject_t &begin,
+  const hobject_t &end,
+  eversion_t version,
+  bool allow_preemption)
+{
+  LOG_PREFIX(PGScrubber::on_replica_scan_request);
+  m_replica_chunk = replica_chunk_t{begin, end, version};
+  m_preemption_data.reset();
+  m_preemption_data.force_preemptability(allow_preemption);
+  DEBUGDPP("[{}, {}) as of {}. is_preemptable? {}",
+	   pg, begin, end, version, m_preemption_data.is_preemptable());
+}
+
+void PGScrubber::on_replica_scan_done()
+{
+  m_replica_chunk.reset();
+  m_preemption_data.reset();
+}
+
+void PGScrubber::maybe_preempt_replica_scrub(
+  const hobject_t &soid,
+  eversion_t version)
+{
+  if (!m_replica_chunk ||
+      soid < m_replica_chunk->begin || soid >= m_replica_chunk->end) {
+    return;
+  }
+  LOG_PREFIX(PGScrubber::maybe_preempt_replica_scrub);
+  DEBUGDPP("{} ({}) can preempt? {} already preempted? {} (scanning as of {})",
+	   pg, soid, version, m_preemption_data.is_preemptable(),
+	   m_preemption_data.was_preempted(), m_replica_chunk->version);
+
+  if (version <= m_replica_chunk->version) {
+    // one of the writes the scan is waiting for
+    return;
+  }
+  if (m_preemption_data.do_preempt()) {
+    INFODPP("{} ({}) preempted the replica scrub of [{}, {})",
+	    pg, soid, version, m_replica_chunk->begin, m_replica_chunk->end);
   }
 }
 
@@ -1136,6 +1292,7 @@ void PGScrubber::notify_scrub_start(bool deep)
   DEBUGDPP("deep: {}", pg, deep);
   m_is_deep = deep;
   update_op_mode_text();
+  m_preemption_data.reset();
 
   // Dual-store approach matching classic OSD:
   // - Always clear shallow_errors (both shallow and deep scrubs recreate it)
@@ -1239,8 +1396,14 @@ void PGScrubber::release_range()
   DEBUGDPP("blocked: {}, releasing pg background_process_lock (range {} .. {})",
 	   pg, *blocked, blocked->begin, blocked->end);
   pg.background_process_lock.unlock();
-  blocked->p.set_value();
+  if (!blocked->freed) {
+    // (otherwise - the promise was already resolved, when the chunk was
+    // preempted)
+    blocked->p.set_value();
+  }
   blocked = std::nullopt;
+  // the reserve op might still be waiting for in-flight writes
+  m_inflight_writes_cv.broadcast();
 }
 
 void PGScrubber::scan_range(
@@ -1268,7 +1431,9 @@ void PGScrubber::scan_range(
 	start,
 	end,
 	deep,
-	false /* allow preemption -- irrelevant for replicas TODO */,
+	// the replica may abandon its scan (if a write to the range reaches
+	// it) only as long as we, too, are allowed to do so
+	m_preemption_data.is_preemptable(),
 	64 /* priority, TODO */,
 	false /* high_priority TODO */),
       pg.get_osdmap_epoch());
@@ -1848,7 +2013,7 @@ void PGScrubber::emit_chunk_result(
 {
   LOG_PREFIX(PGScrubber::emit_chunk_result);
   ++m_digest_updates_generation;
-  const auto digest_updates_generation = m_digest_updates_generation;
+  m_digest_updates_to_start.clear();
   m_digest_updates_pending = 0;
   if (result.has_errors()) {
     ERRORDPP("Scrub errors found. range: {}, result: {}", pg, range, result);
@@ -1970,9 +2135,8 @@ void PGScrubber::emit_chunk_result(
     m_total_error_count += result.stats.num_scrub_errors;
 
     // If this is a repair scrub, initiate repairs for inconsistent objects
-    // Use the object_hoids map which has the correct hobject_t with hash
     if (m_is_repair) {
-      int fixed = scrub_process_inconsistent(result.object_errors, result.object_hoids);
+      const int fixed = scrub_process_inconsistent(result.to_repair);
       m_fixed_count += fixed;
       m_objects_repaired += fixed;
       DEBUGDPP("Initiated repair for {} object copies", pg, fixed);
@@ -2011,15 +2175,13 @@ void PGScrubber::emit_chunk_result(
   // object_info_t attrs.  This mirrors classic OSD's submit_digest_fixes /
   // PrimaryLogScrub path: after deep scan the authoritative digest is stored
   // persistently in oi so future scrubs (and repair) can compare against it.
+  // The updates are not started here: a digest update of a clone rewrites
+  // that clone's SnapMapper entry, and must not run while the entry is
+  // being checked (see scan_snaps()). start_digest_updates() is called once
+  // the chunk's SnapMapper checks are done.
   if (m_is_deep && pg.is_primary() && !result.missing_digest.empty()) {
-    DEBUGDPP("submitting {} digest write-backs", pg, result.missing_digest.size());
-    m_digest_updates_pending = result.missing_digest.size();
-    for (auto &du : result.missing_digest) {
-      std::ignore = pg.shard_services.start_operation_may_interrupt<
-        interruptor, ScrubDigestUpdate>(
-          &pg, du.oid, du.data_digest, du.omap_digest,
-          digest_updates_generation);
-    }
+    DEBUGDPP("{} digest write-backs to submit", pg, result.missing_digest.size());
+    m_digest_updates_to_start = std::move(result.missing_digest);
   }
 
   // Track the number of objects scrubbed in this chunk
@@ -2034,140 +2196,56 @@ void PGScrubber::on_digest_update_complete(uint64_t generation)
   }
 
   ceph_assert(m_digest_updates_pending > 0);
-  if (--m_digest_updates_pending == 0) {
+  if (--m_digest_updates_pending > 0) {
+    return;
+  }
+
+  // Either the last of the chunk's SnapMapper checks is done, and the
+  // digest updates can now be started; or the digest updates, too, are done.
+  if (!start_digest_updates()) {
     handle_event(ScrubContext::digest_updates_complete_t{});
   }
 }
 
+bool PGScrubber::start_digest_updates()
+{
+  LOG_PREFIX(PGScrubber::start_digest_updates);
+  ceph_assert(m_digest_updates_pending == 0);
+  if (m_digest_updates_to_start.empty()) {
+    return false;
+  }
+
+  const auto updates = std::exchange(m_digest_updates_to_start, {});
+  DEBUGDPP("submitting {} digest write-backs", pg, updates.size());
+  // as in scan_snaps(): the extra one keeps the count from dropping to zero
+  // while we are still here.
+  m_digest_updates_pending = updates.size() + 1;
+  for (const auto &du : updates) {
+    std::ignore = pg.shard_services.start_operation_may_interrupt<
+      interruptor, ScrubDigestUpdate>(
+        &pg, du.oid, du.data_digest, du.omap_digest,
+        m_digest_updates_generation);
+  }
+  return --m_digest_updates_pending > 0;
+}
+
 int PGScrubber::scrub_process_inconsistent(
-  const std::vector<inconsistent_obj_wrapper>& object_errors,
-  const std::map<hobject_t, hobject_t>& object_hoids)
+  const std::vector<object_repair_t>& to_repair)
 {
   LOG_PREFIX(PGScrubber::scrub_process_inconsistent);
   DEBUGDPP("Processing {} inconsistent objects for repair",
-           pg, object_errors.size());
+           pg, to_repair.size());
 
   int fixed_count = 0;
-
-  for (const auto& obj_error : object_errors) {
-    // Find the full hobject_t by matching name + snap + nspace.
-    auto it = std::find_if(
-      object_hoids.begin(), object_hoids.end(),
-      [&obj_error](const auto& kv) {
-        return kv.first.oid.name == obj_error.object.name &&
-               kv.first.snap == snapid_t{obj_error.object.snap} &&
-               kv.first.nspace == obj_error.object.nspace &&
-               kv.first.get_key() == obj_error.object.locator;
-      });
-    if (it == object_hoids.end()) {
-      ERRORDPP("Could not find hobject_t for inconsistent object: name={}",
-               pg, obj_error.object.name);
-      continue;
-    }
-
-    const hobject_t& oid = it->second;
-    DEBUGDPP("Found object {} with hash {:x}", pg, oid, oid.get_hash());
-
-    // Find the authoritative shard and the shards with errors.
-    pg_shard_t auth_shard;
-    const librados::shard_info_t* auth_shard_info = nullptr;
-    std::set<pg_shard_t> bad_shards;
-
-    // Also track clean shards (no errors) to use as fallback repair source
-    // when the selected auth shard itself has errors.
-    pg_shard_t clean_shard;
-    const librados::shard_info_t* clean_shard_info = nullptr;
-
-    // Iterate through all shards to find auth and bad ones
-    for (const auto& [shard_id, shard_info] : obj_error.shards) {
-      pg_shard_t pg_shard(shard_id.osd, shard_id_t(shard_id.shard));
-
-      if (shard_info.selected_oi) {
-        // This is the authoritative shard
-        auth_shard = pg_shard;
-        auth_shard_info = &shard_info;
-      }
-
-      if (!shard_info.has_errors() && !clean_shard_info) {
-        // Track the first clean shard as a potential fallback repair source
-        clean_shard = pg_shard;
-        clean_shard_info = &shard_info;
-      }
-
-      if (shard_info.has_errors()) {
-        // Repairing a primary-local object that is present but has missing/
-        // corrupted OI metadata can currently abort in recovery metadata load.
-        // Skip marking that local copy missing; keep repairing other shards.
-        if (pg_shard == pg.get_pg_whoami() &&
-            (shard_info.has_info_missing() || shard_info.has_info_corrupted())) {
-          DEBUGDPP("Skipping unsafe local repair mark for {} on shard {} (info missing/corrupted)",
-                   pg, oid, pg_shard);
-          continue;
-        }
-        bad_shards.insert(pg_shard);
-      }
-    }
-
-    if (auth_shard_info) {
-      if (auth_shard_info->has_errors() && clean_shard_info) {
-        // The selected auth shard itself has errors (e.g. OMAP_DIGEST_MISMATCH_INFO
-        // set after auth selection because the primary's omap differs from its OI).
-        // It cannot repair itself by copying from itself — use a clean shard as the
-        // actual repair source, and also mark the auth shard as bad so recovery
-        // overwrites it from the clean copy.
-        DEBUGDPP("Auth shard {} has errors, switching repair source to clean shard {}",
-                 pg, auth_shard, clean_shard);
-        auth_shard = clean_shard;
-        auth_shard_info = clean_shard_info;
-      }
-      // Never mark the repair source shard as missing.
-      bad_shards.erase(auth_shard);
-    }
-
-    if (!bad_shards.empty() && auth_shard_info) {
-      // Get the version from the authoritative shard's object_info.
-      // Classic OSD (scrub_backend.cc repair_object()) calls ceph_abort() if
-      // the auth-shard OI cannot be decoded, because auth selection guarantees
-      // a decodable OI.  We log an error and skip instead, but we must NOT
-      // count the object as fixed when that happens — counting before the
-      // decode would falsely satisfy (m_fixed_count == total_errors) and clear
-      // PG_STATE_INCONSISTENT even though no repair was performed.
-      std::optional<eversion_t> repair_version;
-      try {
-        object_info_t oi;
-        auto it = auth_shard_info->attrs.find(OI_ATTR);
-        if (it != auth_shard_info->attrs.end()) {
-          auto bliter = it->second.cbegin();
-          decode(oi, bliter);
-          repair_version = oi.version;
-          DEBUGDPP("Got version {} from authoritative shard {} for object {}, is_data_digest={} data_digest=0x{:x} flags=0x{:x}",
-                   pg, *repair_version, auth_shard, oid, oi.is_data_digest(), oi.data_digest, (uint32_t)oi.flags);
-        } else {
-          ERRORDPP("Authoritative shard {} missing OI_ATTR for object {}",
-                   pg, auth_shard, oid);
-        }
-      } catch (...) {
-        ERRORDPP("Failed to decode object_info for {}, skipping repair for this object",
-                 pg, oid);
-      }
-
-      if (!repair_version.has_value()) {
-        DEBUGDPP("Skipping repair mark for {} due to missing authoritative version", pg, oid);
-        continue;
-      }
-
-      // Mark objects as missing on bad shards and count them as fixed only
-      // after the repair is actually queued (matches scrub_backend.cc:376/383
-      // where fixed_cnt is incremented after repair_object() succeeds).
-      for (const auto& bad_shard : bad_shards) {
-        pg.peering_state.force_object_missing(bad_shard, oid, *repair_version);
-        DEBUGDPP("Marked object {} as missing on shard {} with version {}",
-                 pg, oid, bad_shard, *repair_version);
-      }
-      fixed_count += bad_shards.size();
-    }
+  for (const auto& obj : to_repair) {
+    // the validator never lists the source as one of the shards to repair
+    ceph_assert(!obj.bad_shards.contains(obj.source));
+    DEBUGDPP("Marking object {} as missing on shards {}. Source: {} version: {}",
+             pg, obj.oid, obj.bad_shards, obj.source, obj.version);
+    pg.peering_state.force_object_missing(
+      obj.bad_shards, obj.oid, obj.version);
+    fixed_count += obj.bad_shards.size();
   }
-
   return fixed_count;
 }
 
@@ -2377,6 +2455,11 @@ void PGScrubber::emit_scrub_result(
           // after recovery to get the updated error counts - even if the
           // counts above balanced, as only a scrub can confirm the repair.
           m_after_repair_scrub_required = true;
+          // We know we have a problem, so it's OK to set the user-visible flag
+          // even if we only reached here via auto-repair. The recovery code
+          // counts the repaired objects based on this flag.
+          pg.state_set(PG_STATE_REPAIR);
+          update_op_mode_text();
           DEBUGDPP("{} errors, {} fixed — scheduling after_repair scrub",
                    pg, total_errors, m_fixed_count);
         } else if (pg_stats.stats.sum.num_shallow_scrub_errors +
@@ -2527,19 +2610,19 @@ void PGScrubber::emit_scrub_result(
       // No recovery needed - clear repair state
       m_is_repair = false;
       pg.state_clear(PG_STATE_REPAIR);
+      update_op_mode_text();
       DEBUGDPP("Repair complete with no recovery needed, clearing PG_STATE_REPAIR", pg);
     }
     // Resume snap trimming that was deferred while the PG was scrubbing
     pg.kick_snap_trim("scrub results emitted");
 }
 
-void PGScrubber::scan_snaps(const ScrubMap &map)
+std::vector<PGScrubber::clone_snaps_t> PGScrubber::clones_to_check(
+  const ScrubMap &map) const
 {
-  LOG_PREFIX(PGScrubber::scan_snaps);
+  LOG_PREFIX(PGScrubber::clones_to_check);
   INFODPP("_scan_snaps start", pg);
-  // Parse the scrub map and spawn one ScrubSnapMapperRepair per clone.
-  // The repair op does the blocking KV read + compare + write inside
-  // interruptor::async(), keeping this reactor-thread function non-blocking.
+  std::vector<clone_snaps_t> clones;
 
   hobject_t head;
   SnapSet snapset;
@@ -2578,15 +2661,43 @@ void PGScrubber::scan_snaps(const ScrubMap &map)
         DEBUGDPP("no clone_snaps for {} in {}", pg, hoid, snapset);
         continue;
       }
-      std::set<snapid_t> obj_snaps{p->second.begin(), p->second.end()};
-
-      DEBUGDPP("spawning snap mapper check for {} expected snaps: {}",
-               pg, hoid, obj_snaps);
-      std::ignore = pg.get_shard_services().start_operation_may_interrupt<
-        interruptor, ScrubSnapMapperRepair>(
-          &pg, hoid, obj_snaps);
+      clones.emplace_back(
+        hoid, std::set<snapid_t>{p->second.begin(), p->second.end()});
     }
   }
+  return clones;
+}
+
+void PGScrubber::scan_snaps(const ScrubMap &map)
+{
+  LOG_PREFIX(PGScrubber::scan_snaps);
+  // Start one ScrubSnapMapperRepair per clone. The repair op does the
+  // blocking KV read + compare + write inside interruptor::async(), keeping
+  // this reactor-thread function non-blocking.
+  const auto clones = clones_to_check(map);
+
+  // The chunk must wait for these operations: its range, and the PG's
+  // background_process_lock, are held until WaitDigestUpdate is done. That
+  // keeps both the client writes to the chunk's objects and the snap trimmer
+  // away from the mapper entries being checked. The one other writer of
+  // those entries is the scrub itself: the digest update of a clone goes
+  // through SnapMapper::update_snaps(). That is why the chunk's digest
+  // updates are held back until all the checks are done (see
+  // on_digest_update_complete()).
+  // All are accounted for before any is started. The extra one makes sure
+  // the count cannot drop to zero - and the digest updates be started, or
+  // the scrub machine be notified, while it is still processing the event
+  // that got us here - should operations complete before we are done here.
+  // WaitDigestUpdate checks the count on entry.
+  m_digest_updates_pending += clones.size() + 1;
+  for (const auto &[hoid, obj_snaps] : clones) {
+    DEBUGDPP("spawning snap mapper check for {} expected snaps: {}",
+             pg, hoid, obj_snaps);
+    std::ignore = pg.get_shard_services().start_operation_may_interrupt<
+      interruptor, ScrubSnapMapperRepair>(
+        &pg, hoid, obj_snaps, m_digest_updates_generation);
+  }
+  --m_digest_updates_pending;
 }
 
 std::string_view PGScrubber::registration_state() const
@@ -2643,7 +2754,9 @@ void PGScrubber::clear_pgscrub_state()
 void PGScrubber::reset_internal_state()
 {
   ++m_digest_updates_generation;
+  m_digest_updates_to_start.clear();
   m_digest_updates_pending = 0;
+  m_preemption_data.reset();
   clear_queued_or_active();
   m_objects_scrubbed_in_chunk = 0;
   m_fixed_count = 0;

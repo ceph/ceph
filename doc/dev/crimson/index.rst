@@ -421,5 +421,6 @@ Code Walkthroughs
    SeaStore <seastore>
    PoseidonStore <poseidonstore>
    PG Merge Synchronization <pgmerging>
+   Scrub Preemption <scrub_preemption>
    The Logical Address in SeaStore <seastore_laddr>
    The Logical Bucket Cache in SeaStore <seastore_logical_bucket_cache>

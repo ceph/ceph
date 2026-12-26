@@ -21,6 +21,7 @@
 #include "common/ostream_temp.h"
 #include "include/interval_set.h"
 #include "crimson/net/Fwd.h"
+#include "messages/MOSDBackoff.h"
 #include "messages/MOSDPGPCT.h"
 #include "messages/MOSDRepOpReply.h"
 #include "messages/MOSDOpReply.h"
@@ -40,6 +41,7 @@
 #include "crimson/common/type_helpers.h"
 #include "crimson/os/futurized_collection.h"
 #include "crimson/osd/backfill_state.h"
+#include "crimson/osd/backoff.h"
 #include "crimson/osd/pg_interval_interrupt_condition.h"
 #include "crimson/osd/projected_log.h"
 #include "crimson/osd/ops_executer.h"
@@ -566,6 +568,8 @@ public:
     recovery_finisher = nullptr;
     projected_log.clear();
     snap_trimq_repeat.clear();
+    // as the classic OSD: on a new interval, and when no longer primary
+    release_pg_backoffs();
   }
 
   void queue_check_readable(epoch_t last_peering_reset,
@@ -927,27 +931,20 @@ public:
     peering_state.finish_split_stats(stats, t);
   }
 
+  /**
+   * Split the PG's collection: move the objects that belong to 'child'
+   * into the child's collection, together with their snap mapper keys.
+   */
   seastar::future<> split_colls(
     spg_t child,
     int split_bits,
     int seed,
     const pg_pool_t *pool,
-    ObjectStore::Transaction &t) {
-    coll_t target = coll_t(child);
-    create_pg_collection(t, child, split_bits);
-    coll_t parent_coll = coll_ref->get_cid();
-    t.split_collection(
-      parent_coll,
-      split_bits,
-      seed,
-      target);
-    init_pg_ondisk(t, child, pool);
-    return crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
-      coll_ref, std::move(t));
-  }
+    ObjectStore::Transaction &t);
 
   void split_into(pg_t child_pgid, Ref<PG> child, unsigned split_bits) {
+    // as the classic OSD: the clients send their ops again, to the children
+    release_pg_backoffs();
     peering_state.split_into(child_pgid, &child->peering_state, split_bits);
     child->update_snap_mapper_bits(split_bits);
     child->snap_trimq = snap_trimq;
@@ -1154,6 +1151,40 @@ public:
   interruptible_future<bool> do_recover_missing(
     const hobject_t& soid,
     const osd_reqid_t& reqid);
+  /// start recovering soid, if it needs it and is not being recovered,
+  /// without waiting for it
+  void kick_recovery(const hobject_t& soid);
+
+  // -- backoffs (MOSDBackoff), as in the classic OSD --
+  using BackoffRegistry = BackoffRegistryT<crimson::net::ConnectionXcoreRef>;
+
+  /// whether a backoff may be sent on conn
+  static bool can_back_off(const crimson::net::Connection& conn) {
+    return conn.has_feature(CEPH_FEATURE_RADOS_BACKOFF);
+  }
+  /// A client op on head arrived on conn: true if it is to be dropped. That
+  /// is, if conn can be backed off, and either one of its backoffs covers
+  /// head (the client sends the op again once it is lifted), or the PG
+  /// cannot serve it for now - down, incomplete, or peered but not active;
+  /// or peering, with osd_backoff_on_peering - in which case the PG is
+  /// backed off on conn first
+  bool back_off_client_op(const crimson::net::ConnectionXcoreRef& conn,
+                          const hobject_t& head);
+  /// back off the object head on conn (nothing if a backoff of conn already
+  /// covers it)
+  void add_object_backoff(const crimson::net::ConnectionXcoreRef& conn,
+                          const hobject_t& head);
+  /// lift the backoffs (of all the connections) on [begin, end) (see
+  /// BackoffRegistryT::release()), sending their UNBLOCKs
+  void release_backoffs(const hobject_t& begin, const hobject_t& end);
+  /// lift all the PG's backoffs
+  void release_pg_backoffs();
+  void release_object_backoffs(const hobject_t& soid) final;
+  /// the client acked a backoff of conn (ACK_BLOCK)
+  void handle_backoff_ack(const crimson::net::Connection& conn,
+                          const MOSDBackoff& m);
+  /// the connection conn reset: forget its backoffs
+  void forget_backoffs_of(BackoffRegistry::conn_key_t conn);
 
   // scrub state
   friend class ScrubScan;
@@ -1368,6 +1399,14 @@ private:
 
   PGActivationBlocker wait_for_active_blocker;
   PglogBasedRecovery* pglog_based_recovery_op = nullptr;
+
+  BackoffRegistry backoffs;
+  void add_backoff(const crimson::net::ConnectionXcoreRef& conn,
+                   const hobject_t& begin, const hobject_t& end);
+  /// File this PG in the backoff index of conn, on conn's reactor, for
+  /// OSD::ms_handle_reset() to forget the backoffs of conn. If conn is
+  /// already gone, they are forgotten now.
+  seastar::future<> index_backoff_conn(crimson::net::ConnectionXcoreRef conn);
 
   friend std::ostream& operator<<(std::ostream&, const PG& pg);
   friend class ECRepRequest;

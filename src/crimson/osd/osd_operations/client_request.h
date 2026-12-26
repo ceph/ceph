@@ -241,6 +241,9 @@ public:
 
   interruptible_future<> with_pg_process_interruptible(
     Ref<PG> pgref, const unsigned instance_id, instance_handle_t &ihref);
+  /// true if backed off (the op is dropped)
+  interruptible_future<bool> wait_for_active_or_back_off(
+    instance_handle_t &ihref, PG &pg);
 
   seastar::future<> with_pg_process(Ref<PG> pg);
 
@@ -257,7 +260,8 @@ private:
     instance_handle_t &ihref,
     Ref<PG> pg,
     crimson::osd::ObjectContextRef obc,
-    unsigned this_instance_id);
+    unsigned this_instance_id,
+    scrub::write_admission_t &scrub_admission);
   ::crimson::interruptible::interruptible_future<
     ::crimson::osd::IOInterruptCondition> process_pg_op(
     Ref<PG> pg);

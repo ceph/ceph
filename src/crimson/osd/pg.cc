@@ -46,6 +46,7 @@
 #include "crimson/osd/ops_executer.h"
 #include "crimson/osd/osd_operations/osdop_params.h"
 #include "crimson/osd/osd_operations/peering_event.h"
+#include "crimson/osd/osd_connection_priv.h"
 #include "crimson/osd/osd_operations/background_recovery.h"
 #include "crimson/osd/osd_operations/snaptrim_event.h"
 #include "crimson/osd/pg_recovery.h"
@@ -462,8 +463,15 @@ void PG::on_activate_complete(HBHandle *handle)
   /* Confusingly, on_activate_complete is invoked when the primary and replicas
    * have recorded the current interval.  At that point, the PG may either become
    * ACTIVE or PEERED, depending on whether the acting set is eligible for client
-   * IO.  Only unblock wait_for_active_blocker if we actually became ACTIVE */
+   * IO.  The ops waiting on wait_for_active_blocker check which it is. */
   if (peering_state.is_active()) {
+    wait_for_active_blocker.unblock();
+    // as the classic OSD: the clients send their ops again
+    release_pg_backoffs();
+  } else {
+    // only peered: as the classic OSD (requeueing its ops waiting for the
+    // PG to peer), the ops waiting check again whether to back off, and
+    // wait again otherwise
     wait_for_active_blocker.unblock();
   }
 
@@ -1066,6 +1074,144 @@ PG::interruptible_future<bool> PG::do_recover_missing(
         soid, ver, this, shard_services, get_osdmap_epoch());
     co_await PG::interruptor::make_interruptible(std::move(fut));
     co_return false;
+  }
+}
+
+void PG::kick_recovery(const hobject_t& soid)
+{
+  LOG_PREFIX(PG::kick_recovery);
+  eversion_t ver;
+  auto &missing_loc = peering_state.get_missing_loc();
+  if (!missing_loc.needs_recovery(soid, &ver) ||
+      missing_loc.is_unfound(soid) ||
+      recovery_backend->is_recovering(soid)) {
+    return;
+  }
+  DEBUGDPP("starting recovery of {} version {}", *this, soid, ver);
+  std::ignore = shard_services.start_operation<UrgentRecovery>(
+    soid, ver, this, shard_services, get_osdmap_epoch());
+}
+
+void PG::add_backoff(const crimson::net::ConnectionXcoreRef& conn,
+                     const hobject_t& begin, const hobject_t& end)
+{
+  LOG_PREFIX(PG::add_backoff);
+  const auto key = BackoffRegistry::key_of(conn);
+  const bool first_of_conn = !backoffs.has(key);
+  const auto b = backoffs.add(conn, pgid, next_backoff_id(), begin, end);
+  if (!b) {
+    DEBUGDPP("[{},{}) already backed off on {}", *this, begin, end, *conn);
+    return;
+  }
+  DEBUGDPP("backoff id {} [{},{}) on {}", *this, b->id, begin, end, *conn);
+  shard_services.backoff_sent();
+  std::ignore = conn->send(crimson::make_message<MOSDBackoff>(
+    pgid, get_osdmap_epoch(), CEPH_OSD_BACKOFF_OP_BLOCK, b->id, begin, end));
+  if (!first_of_conn) {
+    return;
+  }
+  std::ignore = index_backoff_conn(conn);
+}
+
+seastar::future<> PG::index_backoff_conn(crimson::net::ConnectionXcoreRef conn)
+{
+  // the PG, and the connection (thus `raw_conn`), are kept alive by the
+  // coroutine's frame
+  const Ref<PG> ref{this};
+  auto* const raw_conn = &*conn;
+  const bool registered = co_await seastar::smp::submit_to(
+    conn.get_owner_shard(), [raw_conn, pgid=pgid] {
+      if (!raw_conn->is_connected()) {
+        return false;
+      }
+      get_osd_priv(raw_conn).backoff_pgs.insert(pgid);
+      return true;
+    });
+  if (!registered) {
+    // the connection is already gone
+    forget_backoffs_of(BackoffRegistry::key_of(conn));
+  }
+}
+
+bool PG::back_off_client_op(const crimson::net::ConnectionXcoreRef& conn,
+                            const hobject_t& head)
+{
+  LOG_PREFIX(PG::back_off_client_op);
+  if (!can_back_off(*conn)) {
+    return false;
+  }
+  if (const auto b = backoffs.find(BackoffRegistry::key_of(conn), head); b) {
+    DEBUGDPP("{} under backoff id {}: dropping the op", *this, head, b->id);
+    shard_services.backoff_op_dropped();
+    return true;
+  }
+  bool back_off =
+    peering_state.is_down() ||
+    peering_state.is_incomplete() ||
+    (!peering_state.is_active() && peering_state.is_peered());
+  if (!back_off && peering_state.is_peering() &&
+      local_conf().get_val<bool>("osd_backoff_on_peering")) {
+    back_off = true;
+  }
+  if (!back_off) {
+    return false;
+  }
+  add_backoff(conn, pgid.pgid.get_hobj_start(),
+              pgid.pgid.get_hobj_end(get_pgpool().info.get_pg_num()));
+  shard_services.backoff_op_dropped();
+  return true;
+}
+
+void PG::add_object_backoff(const crimson::net::ConnectionXcoreRef& conn,
+                            const hobject_t& head)
+{
+  add_backoff(conn, head, head);
+}
+
+void PG::release_backoffs(const hobject_t& begin, const hobject_t& end)
+{
+  LOG_PREFIX(PG::release_backoffs);
+  auto lifted = backoffs.release(begin, end);
+  if (lifted.empty()) {
+    return;
+  }
+  DEBUGDPP("[{},{}): {} backoffs", *this, begin, end, lifted.size());
+  shard_services.backoffs_were_lifted(lifted.size());
+  for (auto& b : lifted) {
+    std::ignore = b.conn->send(crimson::make_message<MOSDBackoff>(
+      pgid, get_osdmap_epoch(), CEPH_OSD_BACKOFF_OP_UNBLOCK, b.id, b.begin,
+      b.end));
+  }
+}
+
+void PG::release_pg_backoffs()
+{
+  if (!backoffs.empty()) {
+    release_backoffs(hobject_t(), hobject_t::get_max());
+  }
+}
+
+void PG::release_object_backoffs(const hobject_t& soid)
+{
+  if (!backoffs.empty()) {
+    release_backoffs(soid, soid);
+  }
+}
+
+void PG::handle_backoff_ack(const crimson::net::Connection& conn,
+                            const MOSDBackoff& m)
+{
+  LOG_PREFIX(PG::handle_backoff_ack);
+  if (!backoffs.ack(&conn, m.id)) {
+    // lifted and forgotten meanwhile (e.g. a new interval)
+    DEBUGDPP("no backoff id {} of {}", *this, m.id, conn);
+  }
+}
+
+void PG::forget_backoffs_of(BackoffRegistry::conn_key_t conn)
+{
+  if (const auto n = backoffs.forget(conn); n) {
+    shard_services.backoffs_were_forgotten(n);
   }
 }
 
@@ -1803,6 +1949,9 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   LOG_PREFIX(PG::handle_rep_op);
   DEBUGDPP("{}", *this, *req);
 
+  // a chunk scan in progress is of no use if it covers the object written
+  scrubber.maybe_preempt_replica_scrub(req->poid, req->version);
+
   ceph::os::Transaction txn;
   auto encoded_txn_p = req->get_middle().cbegin();
   auto encoded_txn_d = req->get_data().cbegin();
@@ -1972,6 +2121,9 @@ PG::interruptible_future<> PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
       return false;
     });
   }
+  // a chunk scan in progress is of no use if it covers the object written
+  scrubber.maybe_preempt_replica_scrub(m->op.soid, m->op.at_version);
+
   auto* ec_backend=dynamic_cast<crimson::osd::ECBackend*>(&get_backend());
   assert(ec_backend);
   const auto tid = m->op.tid;
@@ -2152,6 +2304,11 @@ seastar::future<> PG::stop()
   stopping = true;
 
   context_registry_on_change();
+  // forgotten, not lifted (no UNBLOCK while stopping): as the classic
+  // OSD's on_shutdown(), cleared before clear_primary_state()
+  if (const auto n = backoffs.clear(); n) {
+    shard_services.backoffs_were_forgotten(n);
+  }
   clear_primary_state();
   if (is_primary()) {
     clear_ready_to_merge();
@@ -2426,9 +2583,12 @@ void PG::C_PG_FinishRecovery::finish(int r) {
     DEBUGDPP("raced with delete or repair", pg);
     return;
   }
+  // When recovery is initiated by a repair, that flag is left on
+  peering_state.state_clear(PG_STATE_REPAIR);
   if (this == pg.recovery_finisher) {
     peering_state.purge_strays();
     pg.recovery_finisher = nullptr;
+    pg.publish_stats_to_osd();
     pg.scrubber.recovery_completed();
   } else {
     DEBUGDPP("stale recovery finsher", pg);
@@ -2541,6 +2701,85 @@ unsigned PG::get_scrub_priority()
     crimson::common::local_conf().get_val<uint64_t>("osd_scrub_priority");
 }
 
+seastar::future<> PG::split_colls(
+  spg_t child,
+  int split_bits,
+  int seed,
+  const pg_pool_t *pool,
+  ObjectStore::Transaction &t)
+{
+  LOG_PREFIX(PG::split_colls);
+  using omap_iter_ret_t = ObjectStore::omap_iter_ret_t;
+  auto store = shard_services.get_store(store_index);
+  const coll_t parent_coll = coll_ref->get_cid();
+  const coll_t child_coll{child};
+  const auto parent_mapper_oid = pgid.make_snapmapper_oid();
+  const auto child_mapper_oid = child.make_snapmapper_oid();
+
+  // Each PG has a snap mapper object of its own. The split moves the
+  // clones that belong to the child, and the snap mapper keys of those
+  // clones must follow: otherwise the child is not able to trim them,
+  // while the parent is left with keys of objects it no longer holds.
+  //
+  // The keys are read from the store. So, first wait for the snap mapper
+  // updates that were already submitted to be readable. No new ones are
+  // expected: the split starts a new interval, and the client and the
+  // snap-trim operations of the previous one were interrupted.
+  co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::flush>(store, coll_ref);
+
+  const auto child_prefixes = SnapMapper::make_object_prefixes(
+    split_bits, seed, child.pool(), child.shard);
+  std::map<std::string, ceph::bufferlist> child_keys;
+  auto select = [&](std::string_view key, std::string_view value) {
+    if (SnapMapper::is_key_under_prefixes(key, child_prefixes)) {
+      ceph::bufferlist bl;
+      bl.append(value);
+      child_keys.insert_or_assign(std::string{key}, std::move(bl));
+    }
+    return omap_iter_ret_t::NEXT;
+  };
+  // No 'on_conflict' handler is used, and the keys collected are never
+  // discarded: when the store retries the read, it either continues
+  // from where the previous attempt stopped (SeaStore's btree omap), or
+  // starts over. Both are fine here: the keys are not being modified,
+  // and a key that is seen twice is entered once.
+  co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::omap_iterate>(
+      store,
+      coll_ref,
+      parent_mapper_oid,
+      ObjectStore::omap_iter_seek_t::min_lower_bound(),
+      std::move(select), 0, nullptr
+  ).handle_error(
+    crimson::ct_error::enoent::handle([] {
+      // no snap mapper object: no keys to move
+      return omap_iter_ret_t::NEXT;
+    }),
+    crimson::ct_error::assert_all("snap mapper omap_iterate error"));
+  DEBUGDPP("child {}: moving {} snap mapper keys",
+           *this, child, child_keys.size());
+
+  create_pg_collection(t, child, split_bits);
+  t.split_collection(
+    parent_coll,
+    split_bits,
+    seed,
+    child_coll);
+  init_pg_ondisk(t, child, pool);
+  t.touch(child_coll, child_mapper_oid);
+  if (!child_keys.empty()) {
+    std::set<std::string> moved;
+    for (const auto& [key, _] : child_keys) {
+      moved.insert(key);
+    }
+    t.omap_setkeys(child_coll, child_mapper_oid, child_keys);
+    t.omap_rmkeys(parent_coll, parent_mapper_oid, moved);
+  }
+  co_await crimson::os::with_store_do_transaction(
+    store, coll_ref, std::move(t));
+}
+
 void PG::add_merge_source(
     spg_t source,
     core_id_t birth_shard,
@@ -2600,6 +2839,8 @@ void PG::merge_from(
   std::map<spg_t, PeeringState*> source_states;
   for (auto& [pgid, entry] : sources) {
     auto& src_pg = entry.second;
+    // as the classic OSD: the clients send their ops again, to the target
+    src_pg->release_pg_backoffs();
     source_states.emplace(pgid, &src_pg->peering_state);
   }
 
