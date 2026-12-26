@@ -1375,9 +1375,11 @@ void ObjectCacher::bh_write_commit(int64_t poolid, sobject_t oid,
     }
   }
 
-  // update last_commit.
-  ceph_assert(ob->last_commit_tid < tid);
-  ob->last_commit_tid = tid;
+  // update last_commit.  The writes of an object may end out of order: the
+  // Objecter may be about to complete one that the OSD has acked when a later
+  // one is canceled (op_cancel_writes(), e.g. for a blocklisted client).
+  if (ob->last_commit_tid < tid)
+    ob->last_commit_tid = tid;
 
   // waiters?
   list<Context*> ls;
