@@ -192,6 +192,12 @@ public:
     return get_acting_recovery_backfill();
   }
 
+  std::optional<backfill_osd_space_usage_t> get_local_osd_space_usage() override {
+    // TODO add device space usage report mechinary so Crimson can also support
+    //      space-usage aware backfill priority
+    return std::nullopt;
+  }
+
   spg_t primary_spg_t() const override {
     return spg_t(get_info().pgid.pgid, get_primary().shard);
   }
@@ -476,6 +482,11 @@ public:
       pgid);
   }
 
+  int64_t to_shard_bytes(int64_t num_bytes, int64_t num_objects) final {
+    // TODO
+    return num_bytes;
+  }
+
   void request_remote_recovery_reservation(
     unsigned priority,
     PGPeeringEventURef on_grant,
@@ -731,7 +742,9 @@ public:
 
 
   bool try_reserve_recovery_space(
-    int64_t primary_num_bytes, int64_t local_num_bytes, int64_t num_objects,
+    int64_t primary_num_bytes,
+    int64_t local_num_bytes,
+    int64_t primary_num_objects,
     bool pool_migration) final {
     // TODO
     return true;

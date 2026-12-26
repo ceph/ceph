@@ -1720,17 +1720,28 @@ static int64_t pending_backfill(CephContext *cct, int64_t bf_bytes, int64_t loca
 }
 
 
+std::optional<backfill_osd_space_usage_t> PG::get_local_osd_space_usage()
+{
+  std::lock_guard l{osd->stat_lock};
+  const auto& statfs = osd->osd_stat.statfs;
+  if (statfs.total == 0) {
+    return std::nullopt;
+  }
+  return backfill_osd_space_usage_t{
+    statfs.get_used_raw() + osd->reserved_pg_bytes.load(),
+    statfs.total};
+}
+
 // We can zero the value of primary num_bytes as just an atomic.
 // However, setting above zero reserves space for backfill and requires
 // the OSDService::stat_lock which protects all OSD usage
 bool PG::try_reserve_recovery_space(
-  int64_t primary_bytes, int64_t local_bytes, int64_t num_objects,
+  int64_t primary_bytes,
+  int64_t local_bytes,
+  int64_t primary_num_objects,
   bool pool_migration) {
   // Use tentative_bacfill_full() to make sure enough
   // space is available to handle target bytes from primary.
-
-  // TODO: If we passed num_objects from primary we could account for
-  // an estimate of the metadata overhead.
 
   // TODO: If we had compressed_allocated and compressed_original from primary
   // we could compute compression ratio and adjust accordingly.
@@ -1742,20 +1753,28 @@ bool PG::try_reserve_recovery_space(
   // statfs using ps->primary_bytes.
   uint64_t pending_adjustment = 0;
   if (primary_bytes) {
+    // backfill uses number of objects from the stats, pool migration
+    // tells the target PG how many objects will be migrated
+    int64_t local_num_objects = info.stats.stats.sum.num_objects;
+    if (!primary_num_objects) {
+      // backfill uses number of objects from the stats, pool migration
+      // tells the target PG how many objects will be migrated
+      primary_num_objects = info.stats.stats.sum.num_objects;
+    }
+
     if (pool_migration) {
       // what the source will copy in, on top of the shard's current size;
       // see update_pool_migration_local_bytes()
-      local_bytes = shard_num_bytes(info.stats.stats.sum.num_bytes,
-				    info.stats.stats.sum.num_objects);
-      primary_bytes = local_bytes + shard_num_bytes(primary_bytes, num_objects);
+      local_bytes = shard_num_bytes(info.stats.stats.sum.num_bytes, local_num_objects);
+      primary_bytes = local_bytes + shard_num_bytes(primary_bytes, primary_num_objects);
     } else {
       // backfill: the primary's size and this shard's current size, both
       // rounded up for this shard's number of objects
       if (!num_objects) {
 	num_objects = info.stats.stats.sum.num_objects;
       }
-      primary_bytes = shard_num_bytes(primary_bytes, num_objects);
-      local_bytes = shard_num_bytes(local_bytes, num_objects);
+      primary_bytes = shard_num_bytes(primary_bytes, primary_num_objects);
+      local_bytes = shard_num_bytes(local_bytes, local_num_objects);
     }
     pending_adjustment = pending_backfill(
       cct,
@@ -1777,8 +1796,10 @@ bool PG::try_reserve_recovery_space(
     dout(10) << "backfill reservation rejected: failure injection"
 	     << dendl;
     return false;
-  } else if (!cct->_conf->osd_debug_skip_full_check_in_backfill_reservation &&
-      osd->tentative_backfill_full(this, pending_adjustment, cur_stat)) {
+  } else if (auto adjusted_ratio = osd->compute_adjusted_ratio(
+               cur_stat, pending_adjustment);
+             !cct->_conf->osd_debug_skip_full_check_in_backfill_reservation &&
+             osd->tentative_backfill_full(this, adjusted_ratio)) {
     dout(10) << "backfill reservation rejected: backfill full"
 	     << dendl;
     return false;
@@ -1792,6 +1813,10 @@ bool PG::try_reserve_recovery_space(
       pool_migration_reserved.store(pool_migration);
       primary_num_bytes.store(primary_bytes);
       local_num_bytes.store(local_bytes);
+      if (likely(primary_bytes >= local_bytes)) {
+        std::ignore = osd->reserved_pg_bytes.fetch_add(primary_bytes - local_bytes);
+      }
+      dout(10) << __func__ << " reserved_pg_bytes: " << osd->reserved_pg_bytes.load() << dendl;
     } else {
       unreserve_recovery_space();
     }
@@ -1799,10 +1824,54 @@ bool PG::try_reserve_recovery_space(
   }
 }
 
+void PG::add_local_num_bytes(int64_t num_bytes) {
+  if (num_bytes) {
+    int64_t prev_bytes = local_num_bytes.load();
+    int64_t new_bytes;
+    do {
+      new_bytes = prev_bytes + num_bytes;
+      if (new_bytes < 0)
+        new_bytes = 0;
+    } while(!local_num_bytes.compare_exchange_weak(prev_bytes, new_bytes));
+    // subtract the newly added local bytes from the OSD-scale reserved bytes
+    int64_t delta_bytes = new_bytes - prev_bytes;
+    prev_bytes = osd->reserved_pg_bytes.load();
+    do {
+      new_bytes = prev_bytes - delta_bytes;
+      if (new_bytes < 0)
+        break;
+    } while(!osd->reserved_pg_bytes.compare_exchange_weak(prev_bytes, new_bytes));
+  }
+}
+
+void PG::sub_local_num_bytes(int64_t num_bytes) {
+  ceph_assert(num_bytes >= 0);
+  if (num_bytes) {
+    int64_t prev_bytes = local_num_bytes.load();
+    int64_t new_bytes;
+    do {
+      new_bytes = prev_bytes - num_bytes;
+      if (new_bytes < 0)
+        new_bytes = 0;
+    } while(!local_num_bytes.compare_exchange_weak(prev_bytes, new_bytes));
+    // add the newly subtracted local bytes from the OSD-scale reserved bytes
+    int64_t delta_bytes = prev_bytes - new_bytes;
+    prev_bytes = osd->reserved_pg_bytes.load();
+    do {
+      new_bytes = prev_bytes + delta_bytes;
+    } while(!osd->reserved_pg_bytes.compare_exchange_weak(prev_bytes, new_bytes));
+  }
+}
+
 void PG::unreserve_recovery_space() {
+  auto primary_bytes = primary_num_bytes.load();
+  auto local_bytes = local_num_bytes.load();
   primary_num_bytes.store(0);
   local_num_bytes.store(0);
   pool_migration_reserved.store(false);
+  if (primary_bytes >= local_bytes) {
+    std::ignore = osd->reserved_pg_bytes.fetch_sub(primary_bytes - local_bytes);
+  }
 }
 
 // For an erasure coded pool overestimate by a full stripe per object
