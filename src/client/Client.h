@@ -2822,6 +2822,20 @@ private:
     st.fhs.erase(f);
   }
   std::unordered_set<dir_result_t*> opened_dirs;
+  /*
+   * Snap contexts are changing: from before a realm publishes its new one
+   * until every inode in it has its cap_snap queued.  A buffered write
+   * without client_lock that took the new context in between would put
+   * its bytes, and those it overwrites in the cache, after the snapshot,
+   * which would lose writes done before it.  Set under client_lock.
+   */
+  std::atomic<int> snap_updates{0};
+  struct SnapUpdate {
+    Client *client;
+    explicit SnapUpdate(Client *c) : client(c) { client->snap_updates++; }
+    ~SnapUpdate() { client->snap_updates--; }
+  };
+
   std::atomic<uint64_t> fd_gen = 1;  // the write fast path reads it
 
   bool   mount_aborted = false;

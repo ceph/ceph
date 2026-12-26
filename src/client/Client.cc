@@ -6343,6 +6343,7 @@ void Client::update_snap_trace(MetaSession *session, const bufferlist& bl, SnapR
   SnapRealm *first_realm = NULL;
   ldout(cct, 10) << __func__ << " len " << bl.length() << dendl;
 
+  SnapUpdate updating(this);  // until the cap_snaps are queued, below
   map<SnapRealm*, SnapContext> dirty_realms;
 
   auto p = bl.cbegin();
@@ -6454,6 +6455,7 @@ void Client::_handle_snap(MetaSession *session, const MConstRef<MClientSnap>& m)
 
   got_mds_push(session);
 
+  SnapUpdate updating(this);  // until the cap_snaps are queued, below
   map<Inode*, SnapContext> to_move;
   SnapRealm *realm = 0;
 
@@ -19529,7 +19531,11 @@ void Client::_write_fast_batch(Inode *in, std::unique_lock<Inode::Lock>& il)
       (revoking & CEPH_CAP_FILE_BUFFER))
     return all_slow();
   auto snapc = in->snaprealm->get_published_snap_context();
-  if (!snapc || objecter->osdmap_pool_full(in->layout.pool_id))
+  // After the context: a new one is only there with snap_updates set, or
+  // once our cap_snap was queued (checked above, under Inode::lock).  With
+  // the old one, queue_cap_snap() waits for Inode::lock and finds us.
+  if (!snapc || snap_updates.load() ||
+      objecter->osdmap_pool_full(in->layout.pool_id))
     return all_slow();
 
   // map each range before taking oc_lock, as for reads; one that extends
