@@ -1,7 +1,12 @@
 import itertools
+import json
+import logging
+from textwrap import dedent
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from tasks.cephfs.filesystem import ObjectNotFound
+
+log = logging.getLogger(__name__)
 
 class TestBacktrace(CephFSTestCase):
     def test_backtrace(self):
@@ -320,3 +325,297 @@ class TestBacktrace(CephFSTestCase):
                 kept_pool_id)
         self.mount_a.run_shell(["mkdir", "dir_after"])
         self.fs.rank_tell(["flush", "journal"], timeoutcmd=120)
+
+    def _mds_log(self, key):
+        return self.fs.mds_asok(['perf', 'dump', 'mds_log'])['mds_log'][key]
+
+    def _start_new_segment(self):
+        segadd = self._mds_log('segadd')
+        while self._mds_log('segadd') == segadd:
+            self.mount_a.run_shell(["touch", f"filler/f{next(self._filler)}"])
+
+    def _trim_journal_past(self, pos):
+        """
+        Start new segments until the MDS has trimmed the journal past pos.
+        The MDS expires the oldest segment only while it holds more than
+        mds_log_max_segments, so add one segment at a time, and only when
+        none is waiting to expire.
+        """
+        max_segments = int(self.fs.mds_asok(
+            ['config', 'get', 'mds_log_max_segments'])['mds_log_max_segments'])
+        def trimmed():
+            perf = self.fs.mds_asok(['perf', 'dump', 'mds_log'])['mds_log']
+            if perf['expos'] > pos:
+                return True
+            if perf['seg'] - perf['segexg'] - perf['segexd'] <= max_segments:
+                self._start_new_segment()
+            return False
+        self.wait_until_true(trimmed, timeout=120, period=1)
+
+    def _add_old_pool(self):
+        data_pool = self.fs.get_data_pool_name()
+        extra_data_pool_name = data_pool + '_extra'
+        extra_pool_id = self.fs.add_data_pool(extra_data_pool_name)
+
+        self.mount_a.run_shell(["mkdir", "dir_x", "dir_y", "dir_z", "filler"])
+        self.mount_a.setfattr("dir_x", "ceph.dir.layout.pool", extra_data_pool_name)
+        return data_pool, extra_data_pool_name, extra_pool_id
+
+    def _setup_old_pool(self):
+        data_pool, _, extra_pool_id = self._add_old_pool()
+
+        # Replay starts at a major segment, so the MDS trims its journal
+        # only up to one.  With mds_debug_subtrees, which vstart.sh turns on
+        # and the fs suites don't, every request starts a major segment, so
+        # the journal can be trimmed between the create and the later
+        # update.  Without early replies, a request's update is journaled
+        # and applied before the client sees the reply; sync doesn't wait
+        # for that with ceph-fuse.  Settings made on the running MDS apply
+        # at once and override ceph.conf, where vstart_runner sets
+        # mds_log_max_segments.
+        self.fs.mds_asok(['config', 'set', 'mds_debug_subtrees', 'true'])
+        self.fs.mds_asok(['config', 'set', 'mds_early_reply', 'false'])
+        self._filler = iter(range(10000))
+        return data_pool, extra_pool_id
+
+    def _set_max_segments(self, n):
+        self.fs.mds_asok(['config', 'set', 'mds_log_max_segments', str(n)])
+
+    def _lower_max_segments(self, target):
+        """
+        Lower mds_log_max_segments to target in steps, so that the journal
+        never holds more than twice the limit: past that the MDS warns
+        MDS_TRIM, and "mds fail" refuses.
+        """
+        while True:
+            n = max(target, self._mds_log('seg') // 2 + 1)
+            self._set_max_segments(n)
+            if n == target:
+                return
+            self.wait_until_true(lambda: self._mds_log('seg') <= n,
+                                 timeout=60, period=1)
+
+    def _old_pool_window(self, create, later_op, attempts=3):
+        """
+        Make a file with create(i), which returns its path, run later_op(i)
+        in a later journal segment, and trim the journal past the create,
+        so that only later_op's update is left for replay.  Nothing is
+        trimmed until later_op is journaled, so the create's segment can't
+        expire first, and a few segments in between let the trimming stop
+        short of later_op's segment.  If the MDS still stores the backtrace
+        before the failover, there's nothing to test: check that the inode
+        is still dirtyparent and dirtypool, and start over with a new file
+        if it is not.
+
+        Return (i, ino) of the file to test.
+        """
+        for i in range(attempts):
+            self._set_max_segments(128)
+            self._start_new_segment()
+            path = create(i)
+            ino = self.mount_a.path_to_ino(path)
+            self.mount_a.run_shell(["sync"])
+            create_end = self._mds_log('wrpos')
+
+            for _ in range(4):
+                self._start_new_segment()
+            later_op(i)
+            self.mount_a.run_shell(["sync"])
+
+            # 8 is the minimum since squid
+            self._lower_max_segments(8)
+            self._trim_journal_past(create_end)
+            states = self.fs.mds_asok(['dump', 'inode', hex(ino)])['states']
+            if 'dirtyparent' in states and 'dirtypool' in states:
+                return i, ino
+            log.info(f"backtrace of {ino:#x} stored before the failover "
+                     f"(states {states}), trying again with a new file")
+        self.fail(f"backtrace stored before the failover in all {attempts} attempts")
+
+    def _cold_lookup(self, path, data):
+        """
+        Read path with a cold MDS cache, so that the MDS finds the inode by
+        the backtrace in the first data pool, and check that nothing was
+        recorded as damaged.
+        """
+        self.mount_a.umount_wait()
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        self.assertEqual(self.mount_a.read_file(path), data)
+        self.assertEqual(self.fs.mds_asok(["damage", "ls"]), [])
+
+    def test_backtrace_old_pool_after_rename_and_replay(self):
+        """
+        That a file created in a non-default data pool still gets its
+        backtrace in the default data pool when it is renamed in a later
+        journal segment and the MDS fails over after the create's segment
+        is trimmed but before the rename's segment expires.
+        """
+        data_pool, extra_pool_id = self._setup_old_pool()
+
+        def create(i):
+            self.mount_a.run_shell(["touch", f"dir_x/file_{i}.tmp"])
+            return f"dir_x/file_{i}.tmp"
+
+        def rename(i):
+            # The rename journals the backtrace update in a later segment
+            self.mount_a.run_shell(["mv", f"dir_x/file_{i}.tmp", f"dir_x/file_{i}"])
+
+        i, file_ino = self._old_pool_window(create, rename)
+
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.fs.mds_asok(["flush", "journal"])
+
+        backtrace = self.fs.read_backtrace(file_ino, pool=data_pool)
+        self.assertEqual(backtrace['pool'], extra_pool_id)
+        self.assertEqual([f'file_{i}', 'dir_x'], [a['dname'] for a in backtrace['ancestors']])
+
+    def _journaled_backtrace_updates(self):
+        """
+        Take the file system down, and return the state of each backtrace
+        update in the journal of rank 0, as lists by inode number.
+        """
+        path = "/tmp/journal_backtrace_updates.json"
+        self.fs.fail()
+        self.fs.journal_tool(["event", "get", "json", "--path", path], 0, quiet=True)
+        events = json.loads(self.fs.tool_remote.sh(["cat", path]))
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+
+        updates = {}
+        for event in events:
+            for lump in event.get('metablob', {}).get('lumps', []):
+                for bit in lump['dirlump']['full bits']:
+                    state = bit['state'].split('+')
+                    if 'dirty_parent' in state:
+                        updates.setdefault(bit['inode']['ino'], []).append(state)
+        return updates
+
+    def test_backtrace_old_pool_with_early_reply(self):
+        """
+        That a backtrace update is journaled with DIRTYPOOL even when it
+        follows the create, or a layout pool change, so closely that the MDS
+        has replied to that request but not committed it yet.
+        """
+        _, extra_data_pool_name, _ = self._add_old_pool()
+        files = 20
+
+        # Nothing may be trimmed before the journal is read.  vstart.sh turns
+        # on mds_debug_subtrees, which starts a segment for every request.
+        self.fs.mds_asok(['config', 'set', 'mds_debug_subtrees', 'false'])
+        self._set_max_segments(1000)
+
+        # For the pool change, start with files that are committed and whose
+        # backtraces are stored, so that only the change can set DIRTYPOOL
+        self.mount_a.run_python(dedent(f"""
+            import os
+            os.chdir("{self.mount_a.hostfs_mntpt}")
+            for i in range({files}):
+                open(f"dir_y/layout_{{i}}.tmp", "w").close()
+            """))
+        self.mount_a.run_shell(["sync"])
+        self.fs.mds_asok(["flush", "journal"])
+
+        # One process, so that nothing gives the MDS time to commit.  The
+        # unlinks come last, because the MDS then reintegrates the strays into
+        # dir_y, and a rename there would wait for that.  The fsync of the
+        # directories waits until all updates are journaled.
+        inos = json.loads(self.mount_a.run_python(dedent(f"""
+            import json, os
+            os.chdir("{self.mount_a.hostfs_mntpt}")
+            for i in range({files}):
+                open(f"dir_x/rename_{{i}}.tmp", "w").close()
+                os.rename(f"dir_x/rename_{{i}}.tmp", f"dir_x/rename_{{i}}")
+            for i in range({files}):
+                os.setxattr(f"dir_y/layout_{{i}}.tmp", "ceph.file.layout.pool",
+                            b"{extra_data_pool_name}")
+                os.rename(f"dir_y/layout_{{i}}.tmp", f"dir_y/layout_{{i}}")
+            for i in range({files}):
+                open(f"dir_x/unlink_{{i}}", "w").close()
+                os.link(f"dir_x/unlink_{{i}}", f"dir_y/unlink_{{i}}")
+                os.unlink(f"dir_x/unlink_{{i}}")
+            for d in ("dir_x", "dir_y"):
+                fd = os.open(d, os.O_RDONLY)
+                os.fsync(fd)
+                os.close(fd)
+            print(json.dumps({{name: [os.stat(f"{{name}}_{{i}}").st_ino for i in range({files})]
+                              for name in ("dir_x/rename", "dir_y/layout", "dir_y/unlink")}}))
+            """)))
+
+        updates = self._journaled_backtrace_updates()
+        missing = {}
+        for name, file_inos in inos.items():
+            states = [updates.get(ino, []) for ino in file_inos]
+            # The create or the pool change, and the update that followed it
+            self.assertTrue(all(len(s) >= 2 for s in states), f"{name}: {states}")
+            missing[name] = sum(any('dirty_pool' not in u for u in s) for s in states)
+        log.info(f"files with a backtrace update without dirty_pool, of {files}: {missing}")
+        self.assertEqual(set(missing.values()), {0}, missing)
+
+    def test_backtrace_old_pool_after_rename_with_hardlink(self):
+        """
+        That a file in a non-default data pool, hard linked and renamed in a
+        later journal segment, can still be opened through the hard link
+        with a cold cache after the MDS replays that segment.
+        """
+        data_pool, extra_pool_id = self._setup_old_pool()
+
+        def create(i):
+            self.mount_a.write_file(f"dir_x/file_{i}.tmp", "data")
+            return f"dir_x/file_{i}.tmp"
+
+        def link_and_rename(i):
+            self.mount_a.run_shell(["ln", f"dir_x/file_{i}.tmp", f"dir_y/lnk_{i}"])
+            self.mount_a.run_shell(["mv", f"dir_x/file_{i}.tmp", f"dir_x/file_{i}"])
+
+        i, file_ino = self._old_pool_window(create, link_and_rename)
+
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.fs.mds_asok(["flush", "journal"])
+
+        backtrace = self.fs.read_backtrace(file_ino, pool=data_pool)
+        self.assertEqual(backtrace['pool'], extra_pool_id)
+        self.assertEqual([f'file_{i}', 'dir_x'], [a['dname'] for a in backtrace['ancestors']])
+        self._cold_lookup(f"dir_y/lnk_{i}", "data")
+
+    def test_backtrace_old_pool_after_unlink_to_stray(self):
+        """
+        That a hard-linked file in a non-default data pool, whose primary
+        link is removed in a later journal segment, keeps its backtrace in
+        the default data pool after the MDS replays that segment, so that
+        a remaining hard link can be opened with a cold cache.
+
+        The MDS soon reintegrates the stray into one of the remaining links,
+        and that one can be opened without the backtrace.  So keep two, and
+        open the other one.  They are in different directories because
+        loading a directory also brings the inodes of its primary links
+        into the cache.
+        """
+        data_pool, extra_pool_id = self._setup_old_pool()
+        link_dirs = ["dir_y", "dir_z"]
+
+        def create(i):
+            self.mount_a.write_file(f"dir_x/file_{i}", "data")
+            for d in link_dirs:
+                self.mount_a.run_shell(["ln", f"dir_x/file_{i}", f"{d}/lnk_{i}"])
+            return f"dir_x/file_{i}"
+
+        def unlink_primary(i):
+            self.mount_a.run_shell(["rm", f"dir_x/file_{i}"])
+
+        i, file_ino = self._old_pool_window(create, unlink_primary)
+
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.fs.mds_asok(["flush", "journal"])
+
+        backtrace = self.fs.read_backtrace(file_ino, pool=data_pool)
+        self.assertEqual(backtrace['pool'], extra_pool_id)
+        primary_dir = backtrace['ancestors'][1]['dname']
+        self.assertNotEqual(primary_dir, "dir_x")
+        remote_dir = next(d for d in link_dirs if d != primary_dir)
+        log.info(f"primary link is in {primary_dir}, opening the one in {remote_dir}")
+        self._cold_lookup(f"{remote_dir}/lnk_{i}", "data")
