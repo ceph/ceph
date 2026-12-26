@@ -157,14 +157,20 @@
 %endif
 
 %if ! 0%{?suse_version}
-# use multi-threaded xz compression: xz level 7 using ncpus threads
-%global _source_payload w7T%{_smp_build_ncpus}.xzdio
-%global _binary_payload w7T%{_smp_build_ncpus}.xzdio
+# use multi-threaded xz compression: xz level 7, up to 16 threads a package.
+# rpm compresses many packages at once and each thread takes about 250 MiB.
+%global xz_threads %(n=%{_smp_build_ncpus}; [ $n -gt 16 ] && n=16; echo $n)
+%global _source_payload w7T%{xz_threads}.xzdio
+%global _binary_payload w7T%{xz_threads}.xzdio
 %endif
 
+# jobs that fit in the memory free on the host now, or in the container's
+# limit when that is less
 %define smp_limit_mem_per_job() %( \
   kb_per_job=%1 \
   kb_total=$(head -3 /proc/meminfo | sed -n 's/MemAvailable:\\s*\\(.*\\) kB.*/\\1/p') \
+  limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) \
+  [ "${limit:-max}" != max ] && [ $(( $limit / 1024 )) -lt $kb_total ] && kb_total=$(( $limit / 1024 )) \
   jobs=$(( $kb_total / $kb_per_job )) \
   [ $jobs -lt 1 ] && jobs=1 \
   echo $jobs )
