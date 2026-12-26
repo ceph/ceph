@@ -2426,9 +2426,12 @@ void PG::C_PG_FinishRecovery::finish(int r) {
     DEBUGDPP("raced with delete or repair", pg);
     return;
   }
+  // When recovery is initiated by a repair, that flag is left on
+  peering_state.state_clear(PG_STATE_REPAIR);
   if (this == pg.recovery_finisher) {
     peering_state.purge_strays();
     pg.recovery_finisher = nullptr;
+    pg.publish_stats_to_osd();
     pg.scrubber.recovery_completed();
   } else {
     DEBUGDPP("stale recovery finsher", pg);
