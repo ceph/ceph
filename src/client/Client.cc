@@ -14686,10 +14686,11 @@ void Client::C_nonblocking_fsync_state::advance()
 
     if (!syncdataonly)
       clnt->mark_fast_writes_dirty(in);
-    if (!syncdataonly && in->dirty_caps) {
+    if (!syncdataonly && in->dirty_caps)
       clnt->check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
-      if (in->flushing_caps)
-        flush_tid = clnt->last_flush_tid;
+    // also what somebody else's sync sent, and the MDS has not acked yet
+    if (!syncdataonly && in->flushing_caps) {
+      flush_tid = clnt->last_flush_tid;
     } else {
       ldout(clnt->cct, 10) << "no metadata needs to commit" << dendl;
     }
@@ -14887,11 +14888,13 @@ int Client::_fsync(Inode *in, bool syncdataonly)
   
   if (!syncdataonly)
     mark_fast_writes_dirty(in);
-  if (!syncdataonly && in->dirty_caps) {
+  if (!syncdataonly && in->dirty_caps)
     check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
-    if (in->flushing_caps)
-      flush_tid = last_flush_tid;
-  } else ldout(cct, 10) << "no metadata needs to commit" << dendl;
+  // also what somebody else's sync sent, and the MDS has not acked yet
+  if (!syncdataonly && in->flushing_caps)
+    flush_tid = last_flush_tid;
+  else
+    ldout(cct, 10) << "no metadata needs to commit" << dendl;
 
   if (!syncdataonly && !in->unsafe_ops.empty()) {
     flush_mdlog_sync(in);
