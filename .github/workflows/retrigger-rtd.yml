@@ -19,7 +19,7 @@ jobs:
     steps:
       - name: Trigger Read the Docs build
         run: |
-          curl -X POST \
+          curl --fail-with-body -X POST \
             "https://readthedocs.org/api/v3/projects/ceph/versions/${{ github.event.issue.number }}/builds/" \
             -H "Authorization: Token ${{ secrets.READTHEDOCS_API_TOKEN }}" \
             -H "Content-Type: application/json"
