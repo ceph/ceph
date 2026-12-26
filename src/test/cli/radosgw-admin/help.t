@@ -169,7 +169,7 @@
     bilog list                       list bucket index log
     bilog trim                       trim bucket index log (use end-marker); without end-marker, requires --yes-i-really-mean-it
     bilog status                     read bucket index log status
-    bilog autotrim                   auto trim bucket index log
+    bilog autotrim                   auto trim bucket index log (optional --bucket)
     datalog list                     list data log
     datalog trim                     trim data log
     datalog status                   read data log status

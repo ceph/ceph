@@ -645,8 +645,10 @@ as follows:
 
 :command:`bilog autotrim`
   Trim the bucket index logs once, the way the gateway's integrated log
-  trimming does. In a zone that does not export data, such as an archive zone,
-  it requires --yes-i-really-mean-it.
+  trimming does. Without :option:`--bucket`, run the same trim pass over all
+  bucket instances as the gateway background trim. With :option:`--bucket`,
+  trim only the given bucket's current instance. In a zone that does not export
+  data, such as an archive zone, it requires :option:`--yes-i-really-mean-it`.
 
 :command:`datalog list`
   List data log which is needed for multi-site deployments.
