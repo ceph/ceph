@@ -4085,9 +4085,10 @@ int BlueStore::_open_bluefs(bool create, bool read_only)
     return r;
   }
   BlueFSVolumeSelector* vselector = nullptr;
+  const auto policy = cct->_conf->bluestore_volume_selection_policy;
   if (bluefs_layout.shared_bdev == BlueFS::BDEV_SLOW ||
-      cct->_conf->bluestore_volume_selection_policy == "use_some_extra_enforced" ||
-      cct->_conf->bluestore_volume_selection_policy == "fit_to_fast") {
+      policy == "use_some_extra_enforced" || policy == "fit_to_fast" ||
+      policy == "adaptive") {
 
     string options = cct->_conf->bluestore_rocksdb_options;
     string options_annex = cct->_conf->bluestore_rocksdb_options_annex;
@@ -4108,7 +4109,13 @@ int BlueStore::_open_bluefs(bool create, bool read_only)
     if (r < 0) {
       return r;
     }
-    if (cct->_conf->bluestore_volume_selection_policy == "fit_to_fast") {
+    if (policy == "adaptive") {
+      vselector = new AdaptiveVolumeSelector(
+        bluefs->get_block_device_size(BlueFS::BDEV_WAL) * 95 / 100,
+        bluefs->get_block_device_size(BlueFS::BDEV_DB) * 95 / 100,
+        bluefs->get_block_device_size(BlueFS::BDEV_SLOW) * 95 / 100,
+        rocks_opts.write_buffer_size);
+    } else if (policy == "fit_to_fast") {
       vselector = new FitToFastVolumeSelector(
         bluefs->get_block_device_size(BlueFS::BDEV_WAL) * 95 / 100,
         bluefs->get_block_device_size(BlueFS::BDEV_DB) * 95 / 100,
@@ -4121,7 +4128,7 @@ int BlueStore::_open_bluefs(bool create, bool read_only)
 	rocks_opts.write_buffer_size * rocks_opts.max_write_buffer_number,
 	rocks_opts.max_bytes_for_level_base,
 	rocks_opts.max_bytes_for_level_multiplier,
-	cct->_conf->bluestore_volume_selection_policy.find("use_some_extra") == 0);
+	policy.starts_with("use_some_extra"));
     }    
     vselector->update_from_config(cct);
   }

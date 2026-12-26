@@ -7,6 +7,7 @@
 #include <atomic>
 #include <mutex>
 #include <limits>
+#include <shared_mutex>
 
 #include "bluefs_types.h"
 #include "blk/BlockDevice.h"
@@ -115,6 +116,16 @@ public:
   *
   */
   virtual void* get_hint_by_dir(std::string_view dirname) const = 0;
+
+  virtual void* get_hint_for_file(std::string_view dirname,
+                                  std::string_view filename) const {
+    return get_hint_by_dir(dirname);
+  }
+
+  virtual bool reserves_db_space() const { return false; }
+  virtual uint64_t get_db_reserve(void* hint, uint64_t wal_free) const {
+    return 0;
+  }
 
   /**
   *  Increments stats for a given logical level using provided fnode as a delta,
@@ -353,6 +364,10 @@ public:
     std::atomic_int num_reading;
 
     void* vselector_hint = nullptr;
+    // Changes when opening a writer or replacing the extent mapping.
+    uint64_t migration_epoch = 0;
+    // Readers can use the old mapping during a copy, but not during the swap.
+    std::shared_mutex extent_migration_lock;
     /* lock protects fnode and other the parts that can be modified during read & write operations.
        Does not protect values that are fixed
        Does not need to be taken when doing one-time operations:
@@ -471,6 +486,7 @@ public:
           CEPH_PAGE_SIZE) / CEPH_PAGE_SIZE))
       , envelope_head_filler() {
       ++file->num_writers;
+      ++file->migration_epoch;
       iocv.fill(nullptr);
       dirty_devs.fill(false);
       if (file->fnode.ino == 1) {
@@ -676,6 +692,8 @@ private:
   BlockDevice::aio_callback_t discard_cb[3]; //discard callbacks for each dev
 
   std::unique_ptr<BlueFSVolumeSelector> vselector;
+  // Serializes fast-device allocations with the DB admission check.
+  std::mutex fast_allocation_lock;
 
   bluefs_shared_alloc_context_t* shared_alloc = nullptr;
   unsigned shared_alloc_id = unsigned(-1);
@@ -718,7 +736,8 @@ private:
 		bluefs_fnode_t* node,
                 update_fn_t cb = nullptr,
                 size_t alloc_attempts = 0,
-                bool permit_dev_fallback = true);
+                bool permit_dev_fallback = true,
+                void* file_hint = nullptr);
 
   /* signal replay log to include h->file in nearest log flush */
   int _signal_dirty_to_log_D(FileWriter *h);
@@ -864,12 +883,7 @@ public:
   }
   int fsck();
 
-  int migrate_file(
-    CephContext *cct,
-    FileRef file_ref,
-    int from_bdev,
-    int to_bdev
-  );
+  int migrate_spillover_file(FileRef file_ref);
   int device_migrate_to_new(
     CephContext *cct,
     const std::set<int>& devs_source,
@@ -974,9 +988,10 @@ public:
   int fsync(FileWriter *h);
   int64_t read(FileReader *h, uint64_t offset, size_t len,
 	   ceph::buffer::list *outbl, char *out) {
-    // no need to hold the global lock here; we only touch h and
-    // h->file, and read vs write or delete is already protected (via
-    // atomics and asserts).
+    std::shared_lock l(h->file->extent_migration_lock, std::defer_lock);
+    if (bdev[BDEV_SLOW]) {
+      l.lock();
+    }
     if (h->file->envelope_mode()) {
       return _read_envmode(h, offset, len, outbl, out);
     }
@@ -984,9 +999,10 @@ public:
   }
   int64_t read_random(FileReader *h, uint64_t offset, size_t len,
 		  char *out) {
-    // no need to hold the global lock here; we only touch h and
-    // h->file, and read vs write or delete is already protected (via
-    // atomics and asserts).
+    std::shared_lock l(h->file->extent_migration_lock, std::defer_lock);
+    if (bdev[BDEV_SLOW]) {
+      l.lock();
+    }
     return _read_random(h, offset, len, out);
   }
   void invalidate_cache(FileRef f, uint64_t offset, uint64_t len);
@@ -1005,6 +1021,7 @@ public:
   uint64_t debug_get_dirty_seq(FileWriter *h);
   bool debug_get_is_dev_dirty(FileWriter *h, uint8_t dev);
   debug_point_t<std::function<void(uint32_t)>> tracepoint_async_compact;
+  debug_point_t<std::function<void()>> tracepoint_migration_copy_done;
   void trim_free_space(const std::string& type, std::ostream& outss);
   debug_point_t<std::function<void()>> unittest_inject_delay;
 
@@ -1105,12 +1122,14 @@ private:
   } spillover_cleaner_thread;
 
   struct RebalanceToDB : public SpilloverCleanerLogic {
+    std::mutex stats_lock;
     std::vector<std::pair<std::string, FileRef>> pending;
     std::vector<std::pair<std::string, int>> skipped;
     utime_t last_scan_time;
     std::deque<std::string> history;
     static constexpr size_t max_history = 100;
     size_t idx = 0;
+    bool migrated = false;
     RebalanceToDB()
       : SpilloverCleanerLogic("RebalanceToDB") {}
     SpillOverCleanerAction advance(
@@ -1246,10 +1265,15 @@ class RocksDBBlueFSVolumeSelector : public BlueFSVolumeSelector
       return MaxY;
     }
     void clear() {
-      memset(values, 0, sizeof(values));
+      for (auto& row : values) {
+        for (auto& value : row) {
+          value = 0;
+        }
+      }
     }
   };
 
+protected:
   enum {
     // use 0/nullptr as unset indication
     LEVEL_FIRST = 1,
@@ -1259,6 +1283,11 @@ class RocksDBBlueFSVolumeSelector : public BlueFSVolumeSelector
     LEVEL_SLOW,
     LEVEL_MAX
   };
+  uint64_t get_wal_usage(unsigned dev) const {
+    return per_level_per_dev_usage.at(dev, LEVEL_WAL - LEVEL_FIRST);
+  }
+
+private:
   // add +1 row for per-level actual (taken from file size) total
   // add +1 column for corresponding per-device totals
   typedef matrix_2d<std::atomic<uint64_t>, BlueFS::MAX_BDEV + 1, LEVEL_MAX - LEVEL_FIRST + 1> per_level_per_dev_usage_t;
@@ -1283,6 +1312,12 @@ class RocksDBBlueFSVolumeSelector : public BlueFSVolumeSelector
     OLD_POLICY,
     USE_SOME_EXTRA
   };
+
+  static void update_max(std::atomic<uint64_t>& peak, uint64_t value) {
+    uint64_t previous = peak;
+    while (value > previous && !peak.compare_exchange_weak(previous, value)) {
+    }
+  }
 
 public:
   RocksDBBlueFSVolumeSelector(
@@ -1387,17 +1422,13 @@ public:
     auto& cur = per_level_per_dev_usage.at(extent.bdev, pos);
     auto& max = per_level_per_dev_max.at(extent.bdev, pos);
     uint64_t v = cur.fetch_add(extent.length) + extent.length;
-    while (v > max) {
-      max.exchange(v);
-    }
+    update_max(max, v);
     {
       //update per-device totals
       auto& cur = per_level_per_dev_usage.at(extent.bdev, LEVEL_MAX - LEVEL_FIRST);
       auto& max = per_level_per_dev_max.at(extent.bdev, LEVEL_MAX - LEVEL_FIRST);
       uint64_t v = cur.fetch_add(extent.length) + extent.length;
-      while (v > max) {
-        max.exchange(v);
-      }
+      update_max(max, v);
     }
   }
   void sub_usage(void* hint, const bluefs_extent_t& extent) override {
@@ -1421,9 +1452,7 @@ public:
     auto& cur = per_level_per_dev_usage.at(BlueFS::MAX_BDEV, pos);
     auto& max = per_level_per_dev_max.at(BlueFS::MAX_BDEV, pos);
     uint64_t v = cur.fetch_add(size_more) + size_more;
-    while (v > max) {
-      max.exchange(v);
-    }
+    update_max(max, v);
     if (upd_files) {
       ++per_level_files[pos];
       ++per_level_files[LEVEL_MAX - LEVEL_FIRST];
@@ -1472,6 +1501,36 @@ public:
   }
 };
 
+class AdaptiveVolumeSelector : public RocksDBBlueFSVolumeSelector {
+  const uint64_t min_wal_reserve;
+  const bool dedicated_db;
+  mutable std::mutex wal_usage_lock;
+  uint64_t wal_allocated = 0;
+  uint64_t wal_peak = 0;
+  uint64_t wal_off_device_peak = 0;
+
+public:
+  AdaptiveVolumeSelector(uint64_t wal_total, uint64_t db_total,
+                         uint64_t slow_total, uint64_t min_wal_reserve)
+    : RocksDBBlueFSVolumeSelector(wal_total, db_total, slow_total,
+                                 0, 0, 0, false),
+      min_wal_reserve(min_wal_reserve),
+      dedicated_db(slow_total != 0) {}
+
+  void* get_hint_for_file(std::string_view dirname,
+                          std::string_view filename) const override;
+  uint8_t select_prefer_bdev(void* hint) override;
+  bool reserves_db_space() const override { return dedicated_db; }
+  uint64_t get_db_reserve(void* hint, uint64_t wal_free) const override;
+  using RocksDBBlueFSVolumeSelector::add_usage;
+  using RocksDBBlueFSVolumeSelector::sub_usage;
+  void add_usage(void* hint, const bluefs_extent_t& extent) override;
+  void sub_usage(void* hint, const bluefs_extent_t& extent) override;
+  void dump(std::ostream& sout) override;
+  void reset_history(std::ostream& sout) override;
+  BlueFSVolumeSelector* clone_empty() const override;
+};
+
 /**
  * Directional graph of locks.
  * Vertices - Locks. Edges (directed) - locking progression.
@@ -1488,6 +1547,10 @@ public:
  * dirty      D |           |   | >
  * File       F |
  * 
+ * Extent migration takes its reader lock before L, N, D and F. Fast-device
+ * allocation takes fast_allocation_lock inside L or F and, if it needs to
+ * inspect or publish WAL usage, takes wal_usage_lock last.
+ *
  * Claim: Deadlock is possible IFF graph contains cycles.
  */
 #endif

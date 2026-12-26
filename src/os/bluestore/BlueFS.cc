@@ -17,6 +17,7 @@
 #include "include/buffer_fwd.h"
 #include "include/ceph_assert.h"
 #include "include/intarith.h"
+#include "include/scope_guard.h"
 #include "include/stringify.h"
 #include "common/admin_socket.h"
 #include "os/bluestore/bluefs_types.h"
@@ -1714,7 +1715,7 @@ int BlueFS::_replay(bool noop, bool to_stdout)
 
             vselector->sub_usage(file->vselector_hint, file->fnode);
             file->vselector_hint =
-              vselector->get_hint_by_dir(dirname);
+              vselector->get_hint_for_file(dirname, filename);
             vselector->add_usage(file->vselector_hint, file->fnode);
 
 
@@ -2022,123 +2023,142 @@ int BlueFS::log_dump()
   return r;
 }
 
-int BlueFS::migrate_file(
-  CephContext* cct,
-  FileRef file_ref,
-  int from_bdev,
-  int to_bdev)
+int BlueFS::migrate_spillover_file(FileRef file_ref)
 {
-  vector<byte> buf;
   bool buffered = cct->_conf->bluefs_buffered_io;
-  constexpr uint64_t MIGRATION_CHUNK = 128ull << 20;
-  mempool::bluefs::vector<bluefs_extent_t> old_fnode_extents;
+  constexpr uint64_t migration_chunk = 4ull << 20;
   bluefs_fnode_t new_fnode;
 
   std::unique_lock l(file_ref->lock);
 
-  if (file_ref->deleted)
-    return 0;
-
-  bool rewrite = std::any_of(
-    file_ref->fnode.extents.begin(),
-    file_ref->fnode.extents.end(),
-    [=](auto& ext) {
-      return ext.bdev != to_bdev;
-    });
-
-  if (!rewrite)
-    return 0;
-
-  old_fnode_extents = file_ref->fnode.extents;
-
-  dout(10) << __func__
-          << " start ino " << file_ref->fnode.ino
-          << " size 0x" << std::hex << file_ref->fnode.size
-          << std::dec
-          << " from_bdev " << from_bdev
-          << " to_bdev " << to_bdev
-          << dendl;
-
-  auto it = old_fnode_extents.begin();
-
-  while (it != old_fnode_extents.end()) {
-    bufferlist bl;
-    uint64_t batch = 0;
-    while (it != old_fnode_extents.end() &&
-      (batch == 0 || batch + it->length <= MIGRATION_CHUNK)) {
-
-      buf.resize(it->length);
-      int r = _bdev_read_random(it->bdev,
-        it->offset,
-        it->length,
-        (char*)&buf.at(0),
-        buffered);
-      if (r != 0) {
-        derr << __func__ << " failed to read 0x" << std::hex
-            << it->offset << "~" << it->length << std::dec
-            << " from " << (int)it->bdev << dendl;
-        return -EIO;
-      }
-      bl.append((char*)&buf[0], it->length);
-      batch += it->length;
-      ++it;
-    }
-    bluefs_fnode_t chunk_fnode;
-    auto r = _allocate(to_bdev, bl.length(), 0,
-      &chunk_fnode, nullptr, 0, false);
-    if (r < 0) {
-      dout(10) << __func__ << " unable to allocate len 0x" << std::hex
-          << bl.length() << std::dec << " from " << (int)to_bdev
-          << ": " << cpp_strerror(r) << dendl;
-      return -ENOSPC;
-    }
-
-    uint64_t off = 0;
-    for (auto& i : chunk_fnode.extents) {
-      bufferlist cur;
-      uint64_t cur_len = std::min<uint64_t>(i.length, bl.length() - off);
-      ceph_assert(cur_len > 0);
-      cur.substr_of(bl, off, cur_len);
-      int w = bdev[to_bdev]->write(i.offset, cur, buffered);
-      ceph_assert(w == 0);
-      off += cur_len;
-      vselector->add_usage(file_ref->vselector_hint, i);
-    }
-
-    for (auto& ext : chunk_fnode.extents) {
-      new_fnode.append_extent(ext);
+  if (file_ref->deleted) {
+    return -ENOENT;
+  }
+  if (file_ref->num_writers != 0) {
+    return -EBUSY;
+  }
+  bool spilled = false;
+  for (const auto& ext : file_ref->fnode.extents) {
+    if (ext.bdev == BDEV_SLOW) {
+      spilled = true;
+    } else if (ext.bdev != BDEV_DB) {
+      // Rewriting the whole file must not move extents off the WAL device.
+      return -EXDEV;
     }
   }
-  new_fnode.recalc_allocated();
+  if (!spilled) {
+    return -EALREADY;
+  }
 
-  file_ref->fnode.swap_extents(new_fnode);
+  const auto allocated = file_ref->fnode.get_allocated();
+  const auto epoch = file_ref->migration_epoch;
+  auto* hint = file_ref->vselector_hint;
+  const bool enveloped = file_ref->envelope_mode();
+  uint64_t copy_end = enveloped ? allocated :
+    round_up_to(file_ref->fnode.size, super.block_size);
   l.unlock();
 
+  // Called with the file locked, both before reading and before publishing.
+  auto file_changed = [&] {
+    return file_ref->deleted || file_ref->migration_epoch != epoch ||
+           file_ref->fnode.get_allocated() != allocated ||
+           file_ref->vselector_hint != hint;
+  };
+
+  int r = _allocate(BDEV_DB, allocated, 0, &new_fnode,
+                    nullptr, 0, false, hint);
+  if (r < 0) {
+    return r;
+  }
+
+  auto release_destination = make_scope_guard([&] {
+    std::vector<interval_set<uint64_t>> to_release(MAX_BDEV);
+    for (const auto& ext : new_fnode.extents) {
+      to_release[ext.bdev].insert(ext.offset, ext.length);
+    }
+    _release_pending_allocations(to_release);
+  });
+  if (enveloped) {
+    // Replay can look beyond the recorded size for complete WAL envelopes.
+    // Copy the allocated range and zero any extra space from DB rounding.
+    copy_end = new_fnode.get_allocated();
+  }
+  uint64_t pos = 0;
+  for (const auto& dest : new_fnode.extents) {
+    if (pos == copy_end) {
+      break;
+    }
+    for (uint64_t off = 0; off < dest.length && pos < copy_end;) {
+      uint64_t len = std::min({migration_chunk, dest.length - off, copy_end - pos});
+      bufferlist bl;
+      if (pos < allocated) {
+        // Pin the source for one read. Unlink and reopen need not wait for
+        // destination I/O or for the rest of the file to be copied.
+        std::lock_guard fl(file_ref->lock);
+        if (file_changed()) {
+          return -EAGAIN;
+        }
+        uint64_t src_off;
+        auto src = file_ref->fnode.seek(pos, &src_off);
+        len = std::min(len, src->length - src_off);
+        ceph::bufferptr buf(ceph::buffer::create_page_aligned(len));
+        r = _bdev_read_random(src->bdev, src->offset + src_off, len,
+                             buf.c_str(), buffered);
+        if (r < 0) {
+          return r;
+        }
+        bl.append(std::move(buf));
+      } else {
+        bl.append_zero(len);
+      }
+      r = bdev[BDEV_DB]->write(dest.offset + off, bl, buffered);
+      if (r < 0) {
+        return r;
+      }
+      off += len;
+      pos += len;
+    }
+  }
+  if (pos) {
+    r = bdev[BDEV_DB]->flush();
+    if (r < 0) {
+      return r;
+    }
+  }
+  tracepoint_migration_copy_done();
+
+  uint64_t seq;
   {
+    // Wait for readers without holding the locks needed by foreground
+    // metadata operations. No data I/O is needed in the commit section.
+    std::lock_guard xl(file_ref->extent_migration_lock);
     std::lock_guard ll(log.lock);
-    std::lock_guard l(file_ref->lock);
+    std::lock_guard nl(nodes.lock);
+    std::lock_guard dl(dirty.lock);
+    std::lock_guard fl(file_ref->lock);
+    if (file_changed()) {
+      return -EAGAIN;
+    }
+    for (const auto& ext : file_ref->fnode.extents) {
+      vselector->sub_usage(hint, ext);
+      dirty.pending_release[ext.bdev].insert(ext.offset, ext.length);
+    }
+    for (const auto& ext : new_fnode.extents) {
+      vselector->add_usage(hint, ext);
+    }
+    ++file_ref->migration_epoch;
+    file_ref->fnode.swap_extents(new_fnode);
     log.t.op_file_update(file_ref->fnode);
+    seq = log.seq_live;
+    release_destination.dismiss();
   }
 
-  sync_metadata(false);
-
-  std::vector<interval_set<uint64_t>> to_release(MAX_BDEV);
-
-  for (const auto& old_ext : old_fnode_extents) {
-    vselector->sub_usage(file_ref->vselector_hint, old_ext);
-    to_release[old_ext.bdev].insert(
-      old_ext.offset,
-      old_ext.length);
-  }
-
-  _release_pending_allocations(to_release);
-
+  _flush_and_sync_log_LD(seq);
+  _maybe_compact_log_LNF_NF_LD_D();
   dout(10) << __func__
           << " done ino " << file_ref->fnode.ino
-          << " migrated 0x" << std::hex << file_ref->fnode.allocated
+          << " migrated 0x" << std::hex << allocated
           << std::dec
-          << " from_bdev " << from_bdev
-          << " to_bdev " << to_bdev
           << dendl;
 
   return 0;
@@ -4139,7 +4159,7 @@ int BlueFS::_flush_range_F(FileWriter *h, uint64_t end)
 		      &h->file->fnode,
 		      [&](const bluefs_extent_t& e) {
 		        vselector->add_usage(h->file->vselector_hint, e);
-	              });
+	              }, 0, true, h->file->vselector_hint);
     if (r < 0) {
       derr << __func__ << " allocated: 0x" << std::hex << allocated
            << " for " << h->file->fnode << " end: 0x" << end << std::dec << dendl;
@@ -4625,7 +4645,8 @@ int BlueFS::_allocate(uint8_t id, uint64_t len,
 		      bluefs_fnode_t* node,
                       update_fn_t cb,
                       size_t alloc_attempts,
-                      bool permit_dev_fallback)
+                      bool permit_dev_fallback,
+                      void* file_hint)
 {
   dout(10) << __func__ << " len 0x" << std::hex << len
            << " au 0x" << alloc_unit
@@ -4640,6 +4661,8 @@ int BlueFS::_allocate(uint8_t id, uint64_t len,
   bool shared = is_shared_alloc(id);
   auto shared_unit = shared_alloc ? shared_alloc->alloc_unit : 0;
   bool was_cooldown = false;
+  bool reserved = false;
+  std::unique_lock allocation_guard(fast_allocation_lock, std::defer_lock);
   if (alloc[id]) {
     if (!alloc_unit) {
       alloc_unit = alloc_size[id];
@@ -4660,17 +4683,35 @@ int BlueFS::_allocate(uint8_t id, uint64_t len,
        }
     }
     need = round_up_to(len, alloc_unit);
+    if ((id == BDEV_DB || id == BDEV_WAL) && vselector->reserves_db_space()) {
+      // Account for concurrent WAL allocations before admitting more DB data.
+      allocation_guard.lock();
+      if (id == BDEV_DB && file_hint) {
+        uint64_t wal_free = alloc[BDEV_WAL] ?
+          p2align(alloc[BDEV_WAL]->get_free(), alloc_size[BDEV_WAL]) : 0;
+        uint64_t reserve = vselector->get_db_reserve(file_hint, wal_free);
+        uint64_t free = alloc[id]->get_free();
+        reserved = free < uint64_t(need) || free - need < reserve;
+      }
+    }
     if (!node->extents.empty() && node->extents.back().bdev == id) {
       hint = node->extents.back().end();
     }
     ++alloc_attempts;
-    extents.reserve(4);  // 4 should be (more than) enough for most allocations
-    auto t0 = mono_clock::now();
-    alloc_len = alloc[id]->allocate(need, alloc_unit, hint, &extents);
-    _update_allocate_stats(id, mono_clock::now() - t0);
+    if (!reserved) {
+      extents.reserve(4);  // 4 should be (more than) enough for most allocations
+      auto t0 = mono_clock::now();
+      alloc_len = alloc[id]->allocate(need, alloc_unit, hint, &extents);
+      _update_allocate_stats(id, mono_clock::now() - t0);
+    }
   }
   if (alloc_len < 0 || alloc_len < need) {
-    if (alloc[id]) {
+    if (allocation_guard.owns_lock()) {
+      allocation_guard.unlock();
+    }
+    if (reserved) {
+      dout(20) << __func__ << " reserving DB space for WAL" << dendl;
+    } else if (alloc[id]) {
       if (extents.size()) {
         alloc[id]->release(extents);
 	extents.clear();
@@ -4712,7 +4753,8 @@ int BlueFS::_allocate(uint8_t id, uint64_t len,
                        node,
 		       cb,
                        alloc_attempts,
-                       permit_dev_fallback);
+                       permit_dev_fallback,
+                       file_hint);
     } else if (permit_dev_fallback && id != BDEV_SLOW && alloc[id + 1]) {
       dout(20) << __func__ << " fallback to bdev "
 	       << (int)id + 1
@@ -4726,8 +4768,9 @@ int BlueFS::_allocate(uint8_t id, uint64_t len,
                        node,
 		       cb,
                        alloc_attempts,
-                       permit_dev_fallback);
-    } else {
+                       permit_dev_fallback,
+                       file_hint);
+    } else if (!reserved) {
       derr << __func__ << " allocation failed, needed 0x" << std::hex << need
            << dendl;
     }
@@ -4774,7 +4817,7 @@ int BlueFS::preallocate(FileRef f, uint64_t off, uint64_t len)/*_LF*/
       &f->fnode,
       [&](const bluefs_extent_t& e) {
 	vselector->add_usage(f->vselector_hint, e);
-      });
+      }, 0, true, f->vselector_hint);
     if (r < 0)
       return r;
     log.t.op_file_update_inc(f->fnode);
@@ -4848,6 +4891,7 @@ int BlueFS::open_for_write(
   }
 
   map<string,FileRef>::iterator q = dir->file_map.lower_bound(filename);
+  std::unique_lock<ceph::mutex> file_lock;
   if (q == dir->file_map.end() || q->first != filename) {
     if (overwrite) {
       dout(20) << __func__ << " dir " << dirname << " (" << dir
@@ -4857,7 +4901,7 @@ int BlueFS::open_for_write(
     }
     file = ceph::make_ref<File>();
     file->fnode.ino = ++ino_last;
-    file->vselector_hint = vselector->get_hint_by_dir(dirname);
+    file->vselector_hint = vselector->get_hint_for_file(dirname, filename);
     nodes.file_map[ino_last] = file;
     dir->file_map.emplace_hint(q, string{filename}, file);
     ++file->refs;
@@ -4867,6 +4911,7 @@ int BlueFS::open_for_write(
   } else {
     // overwrite existing file?
     file = q->second;
+    file_lock = std::unique_lock(file->lock);
     if (overwrite) {
       dout(20) << __func__ << " dir " << dirname << " (" << dir
 	       << ") file " << filename
@@ -4910,6 +4955,9 @@ int BlueFS::open_for_write(
   log.t.op_file_update(file->fnode);
   if (create) {
     log.t.op_dir_link(dirname, filename, file->fnode.ino);
+  }
+  if (file_lock.owns_lock()) {
+    file_lock.unlock();
   }
 
   std::lock_guard dl(dirty.lock);
@@ -5183,6 +5231,8 @@ int BlueFS::lock_file(std::string_view dirname, std::string_view filename,
     file = ceph::make_ref<File>();
     file->fnode.ino = ++ino_last;
     file->fnode.mtime = ceph_clock_now();
+    file->vselector_hint = vselector->get_hint_for_file(dirname, filename);
+    vselector->add_usage(file->vselector_hint, file->fnode.size, true);
     nodes.file_map[ino_last] = file;
     dir->file_map.emplace_hint(q, string{filename}, file);
     logger->set(l_bluefs_num_files, nodes.file_map.size());
@@ -5610,7 +5660,9 @@ void *BlueFS::SpilloverCleanerThread::entry() {
               << " interval s=" << dur.count()
               << dendl;
       std::unique_lock l(lock);
-      cond.wait_for(l, dur);
+      if (!stop) {
+        cond.wait_for(l, dur);
+      }
     } else if (action == SpillOverCleanerAction::CONTINUE) {
       double work_ratio =
         std::max(bluefs->cct->_conf->bluefs_spillover_cleaner_work_ratio, 0.01);
@@ -5623,7 +5675,9 @@ void *BlueFS::SpilloverCleanerThread::entry() {
               << " sleep ms=" << dur.count()
               << dendl;
       std::unique_lock l(lock);
-      cond.wait_for(l, dur);
+      if (!stop) {
+        cond.wait_for(l, dur);
+      }
     }
   }
 
@@ -5640,11 +5694,13 @@ void *BlueFS::SpilloverCleanerThread::entry() {
 
 BlueFS::SpillOverCleanerAction BlueFS::RebalanceToDB::advance(BlueFS *fs)
 {
+  std::unique_lock sl(stats_lock);
   if (idx >= pending.size()) {
     last_scan_time = ceph_clock_now();
     pending.clear();
     skipped.clear();
     idx = 0;
+    migrated = false;
     std::unique_lock nl(fs->nodes.lock);
     for (auto& [dir, dir_ref] : fs->nodes.dir_map) {
       for (auto& [fname, file_ref] : dir_ref->file_map) {
@@ -5669,33 +5725,32 @@ BlueFS::SpillOverCleanerAction BlueFS::RebalanceToDB::advance(BlueFS *fs)
   }
   auto& [path, file] = pending[idx++];
   int writers = file->num_writers.load(std::memory_order_relaxed);
-  // MANIFEST is excluded from this check because
-  // RocksDB keeps a writer open to it permanently.
-  if (writers > 0 && !path.ends_with("/MANIFEST")) {
+  if (writers > 0) {
     skipped.push_back({path, writers});
-    return SpillOverCleanerAction::CONTINUE;
+    return idx == pending.size() && !migrated ?
+      SpillOverCleanerAction::SLEEP : SpillOverCleanerAction::CONTINUE;
   }
-  int r = fs->migrate_file(
-    fs->cct,
-    file,
-    BlueFS::BDEV_SLOW,
-    BlueFS::BDEV_DB);
+  sl.unlock();
+  int r = fs->migrate_spillover_file(file);
 
+  sl.lock();
   if (r == 0) {
-    uint64_t migrated;
+    uint64_t allocated;
     uint64_t size;
     {
       std::lock_guard fl(file->lock);
-      migrated = file->fnode.allocated;
+      allocated = file->fnode.allocated;
       size = file->fnode.size;
     }
     append_entry(path,
       size,
-      migrated,
+      allocated,
       BlueFS::BDEV_SLOW,
       BlueFS::BDEV_DB);
+    migrated = true;
   }
-  return SpillOverCleanerAction::CONTINUE;
+  return idx == pending.size() && !migrated ?
+    SpillOverCleanerAction::SLEEP : SpillOverCleanerAction::CONTINUE;
 }
 
 void BlueFS::RebalanceToDB::append_entry(
@@ -5724,6 +5779,7 @@ void BlueFS::RebalanceToDB::append_entry(
 
 void BlueFS::RebalanceToDB::dump_history(Formatter* f)
 {
+  std::lock_guard l(stats_lock);
   f->open_array_section("Files Migrated");
   for (const auto& entry : history) {
     f->dump_string("File", entry);
@@ -5733,6 +5789,7 @@ void BlueFS::RebalanceToDB::dump_history(Formatter* f)
 
 void BlueFS::RebalanceToDB::dump_plan(Formatter* f)
 {
+  std::lock_guard l(stats_lock);
   f->open_array_section("pending_files");
   for (size_t i = idx; i < pending.size(); i++) {
     auto& [path, fileref] = pending[i];
@@ -6001,6 +6058,99 @@ bool RocksDBBlueFSVolumeSelector::compare(BlueFSVolumeSelector* other) {
     equal &= (per_level_files[t] == o->per_level_files[t]);
   }
   return equal;
+}
+
+void* AdaptiveVolumeSelector::get_hint_for_file(
+  std::string_view dirname, std::string_view filename) const
+{
+  // Older stores can keep the RocksDB WAL in db rather than db.wal.
+  if (filename.ends_with(".log")) {
+    return reinterpret_cast<void*>(LEVEL_WAL);
+  }
+  return get_hint_by_dir(dirname);
+}
+
+uint8_t AdaptiveVolumeSelector::select_prefer_bdev(void* hint)
+{
+  auto level = reinterpret_cast<uintptr_t>(hint);
+  if (level == LEVEL_LOG) {
+    return BlueFS::BDEV_WAL;
+  }
+  if (dedicated_db && g_ceph_context->_conf->bluefs_debug_force_slow) {
+    return BlueFS::BDEV_SLOW;
+  }
+  return level == LEVEL_WAL ? BlueFS::BDEV_WAL : BlueFS::BDEV_DB;
+}
+
+uint64_t AdaptiveVolumeSelector::get_db_reserve(void* hint,
+                                               uint64_t wal_free) const
+{
+  auto level = reinterpret_cast<uintptr_t>(hint);
+  if (level != LEVEL_DB && level != LEVEL_SLOW) {
+    return 0;
+  }
+  std::lock_guard l(wal_usage_lock);
+  uint64_t wal_capacity = wal_free + get_wal_usage(BlueFS::BDEV_WAL);
+  uint64_t db_goal = std::max(wal_off_device_peak,
+    wal_peak > wal_capacity ? wal_peak - wal_capacity : 0);
+  // Each allocation uses one device. Free space smaller than a write
+  // buffer may not be usable by the next WAL allocation.
+  if (wal_free < min_wal_reserve) {
+    db_goal = std::max(db_goal, min_wal_reserve);
+  }
+  uint64_t wal_on_db = get_wal_usage(BlueFS::BDEV_DB);
+  return db_goal > wal_on_db ? db_goal - wal_on_db : 0;
+}
+
+void AdaptiveVolumeSelector::add_usage(void* hint, const bluefs_extent_t& extent)
+{
+  if (reinterpret_cast<uintptr_t>(hint) == LEVEL_WAL) {
+    std::lock_guard l(wal_usage_lock);
+    RocksDBBlueFSVolumeSelector::add_usage(hint, extent);
+    wal_allocated += extent.length;
+    wal_peak = std::max(wal_peak, wal_allocated);
+    wal_off_device_peak = std::max(wal_off_device_peak,
+      wal_allocated - get_wal_usage(BlueFS::BDEV_WAL));
+  } else {
+    RocksDBBlueFSVolumeSelector::add_usage(hint, extent);
+  }
+}
+
+void AdaptiveVolumeSelector::sub_usage(void* hint, const bluefs_extent_t& extent)
+{
+  if (reinterpret_cast<uintptr_t>(hint) == LEVEL_WAL) {
+    std::lock_guard l(wal_usage_lock);
+    RocksDBBlueFSVolumeSelector::sub_usage(hint, extent);
+    wal_allocated -= extent.length;
+  } else {
+    RocksDBBlueFSVolumeSelector::sub_usage(hint, extent);
+  }
+}
+
+void AdaptiveVolumeSelector::dump(ostream& sout)
+{
+  {
+    std::lock_guard l(wal_usage_lock);
+    sout << "AdaptiveVolumeSelector"
+         << " wal_allocated=" << byte_u_t(wal_allocated)
+         << " wal_peak=" << byte_u_t(wal_peak)
+         << " wal_off_device_peak=" << byte_u_t(wal_off_device_peak)
+         << " min_wal_reserve=" << byte_u_t(min_wal_reserve) << std::endl;
+  }
+  RocksDBBlueFSVolumeSelector::dump(sout);
+}
+
+void AdaptiveVolumeSelector::reset_history(ostream& sout)
+{
+  std::lock_guard l(wal_usage_lock);
+  wal_peak = wal_allocated;
+  wal_off_device_peak = wal_allocated - get_wal_usage(BlueFS::BDEV_WAL);
+  RocksDBBlueFSVolumeSelector::reset_history(sout);
+}
+
+BlueFSVolumeSelector* AdaptiveVolumeSelector::clone_empty() const
+{
+  return new AdaptiveVolumeSelector(0, 0, 0, 0);
 }
 
 // =======================================================

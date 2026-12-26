@@ -10,11 +10,13 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <random>
+#include <semaphore>
 #include <thread>
 #include <stack>
 #include <gtest/gtest.h>
 #include "common/dout.h"
 #include "common/debug.h"
+#include "common/perf_counters.h"
 #include "global/global_init.h"
 #include "common/ceph_argparse.h"
 #include "include/page.h"
@@ -1118,6 +1120,268 @@ public:
     } while (content.length() < min_size);
   }
 };
+
+TEST_F(BlueFS_wal, adaptive_placement)
+{
+  SKIP_IF_NO_LIBAIO();
+  constexpr uint64_t MiB = 1 << 20;
+  constexpr uint64_t db_size = 64 * MiB;
+  constexpr uint64_t slow_size = 128 * MiB;
+  Create(slow_size, db_size, 0);
+  fs.set_volume_selector(new AdaptiveVolumeSelector(
+    0, db_size, slow_size, 16 * MiB));
+  ASSERT_EQ(0, fs.mount());
+  auto unmount = make_scope_guard([&] { fs.umount(); });
+  ASSERT_EQ(0, fs.mkdir("db.slow"));
+
+  auto slow_used = fs.get_used(BlueFS::BDEV_SLOW);
+  auto db_used = fs.get_used(BlueFS::BDEV_DB);
+  BlueFS::FileWriter* writer;
+  ASSERT_EQ(0, fs.open_for_write("db.slow", "000001.sst", &writer, false));
+  ASSERT_EQ(0, fs.preallocate(writer->file, 0, MiB));
+  fs.close_writer(writer);
+  EXPECT_EQ(slow_used, fs.get_used(BlueFS::BDEV_SLOW));
+  EXPECT_EQ(db_used + MiB, fs.get_used(BlueFS::BDEV_DB));
+}
+
+class BlueFS_adaptive_wal : public BlueFS_wal,
+                           public ::testing::WithParamInterface<uint64_t> {};
+
+TEST_P(BlueFS_adaptive_wal, reserve_and_clean_spillover)
+{
+  SKIP_IF_NO_LIBAIO();
+  constexpr uint64_t MiB = 1 << 20;
+  constexpr uint64_t db_size = 64 * MiB;
+  constexpr uint64_t slow_size = 128 * MiB;
+  const uint64_t wal_size = GetParam() * MiB;
+  const bool wal_fits = wal_size >= 64 * MiB;
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_alloc_size", "1048576");
+  conf.SetVal("bluefs_shared_alloc_size", "65536");
+  conf.SetVal("bluefs_check_volume_selector_on_mount", "true");
+  conf.SetVal("bluefs_check_volume_selector_often", "true");
+  conf.ApplyChanges();
+  Create(slow_size, db_size, wal_size);
+  fs.set_volume_selector(new AdaptiveVolumeSelector(
+    wal_size, db_size, slow_size, 16 * MiB));
+  ASSERT_EQ(0, fs.mount());
+  auto unmount = make_scope_guard([&] { fs.umount(); });
+  ASSERT_EQ(0, fs.mkdir("db"));
+  ASSERT_EQ(0, fs.mkdir("db.wal"));
+  ASSERT_EQ(0, fs.mkdir("db.slow"));
+
+  auto preallocate = [&](const char* dir, const char* name, uint64_t size,
+                         unsigned expected_dev) {
+    BlueFS::FileWriter* writer;
+    ASSERT_EQ(0, fs.open_for_write(dir, name, &writer, false));
+    auto close = make_scope_guard([&] { fs.close_writer(writer); });
+    ASSERT_EQ(0, fs.preallocate(writer->file, 0, size));
+    ASSERT_FALSE(writer->file->fnode.extents.empty());
+    for (const auto& ext : writer->file->fnode.extents) {
+      EXPECT_EQ(expected_dev, ext.bdev);
+    }
+  };
+
+  unsigned wal_dev = wal_fits ? BlueFS::BDEV_WAL : BlueFS::BDEV_DB;
+  // Include a WAL created by a store without a separate db.wal directory.
+  preallocate("db", "000001.log", 10 * MiB, wal_dev);
+  preallocate("db.wal", "000002.log", 12 * MiB, wal_dev);
+  ASSERT_EQ(0, fs.unlink("db", "000001.log"));
+  ASSERT_EQ(0, fs.unlink("db.wal", "000002.log"));
+  fs.sync_metadata(true);
+
+  uint64_t reserve = wal_fits ? 0 : 22 * MiB;
+  uint64_t free = fs.get_free(BlueFS::BDEV_DB);
+  ASSERT_GT(free, reserve + MiB);
+  preallocate("db", "000003.sst", free - reserve - MiB, BlueFS::BDEV_DB);
+  preallocate("db.slow", "000004.sst", MiB, BlueFS::BDEV_DB);
+  ASSERT_EQ(reserve, fs.get_free(BlueFS::BDEV_DB));
+
+  constexpr uint64_t file_allocation = 12 * MiB;
+  constexpr uint64_t payload_size = 5 * MiB + 8193;
+  const auto bytes = gen_buffer(payload_size);
+  const std::string payload(bytes.get(), payload_size);
+  BlueFS::FileWriter* writer;
+  ASSERT_EQ(0, fs.open_for_write("db.slow", "000005.sst", &writer, false));
+  auto close = make_scope_guard([&] { fs.close_writer(writer); });
+  ASSERT_EQ(0, fs.preallocate(writer->file, 0, file_allocation));
+  EXPECT_EQ(-EBUSY, fs.migrate_spillover_file(writer->file));
+  fs.append_try_flush(writer, payload.data(), payload.size());
+  fs.close_writer(writer);
+  close.dismiss();
+
+  BlueFS::FileReader* reader;
+  ASSERT_EQ(0, fs.open_for_read("db.slow", "000005.sst", &reader, true));
+  std::unique_ptr<BlueFS::FileReader> handle(reader);
+  auto expect_contents = [&](BlueFS::FileReader* file) {
+    std::string actual(payload.size(), '\0');
+    ASSERT_EQ(payload.size(),
+              fs.read_random(file, 0, actual.size(), actual.data()));
+    EXPECT_EQ(0, std::memcmp(payload.data(), actual.data(), actual.size()));
+  };
+  auto slow_used = fs.get_used(BlueFS::BDEV_SLOW);
+  ASSERT_GT(slow_used, 0u);
+  EXPECT_EQ(-ENOSPC, fs.migrate_spillover_file(reader->file));
+  EXPECT_EQ(reserve, fs.get_free(BlueFS::BDEV_DB));
+  EXPECT_EQ(slow_used, fs.get_used(BlueFS::BDEV_SLOW));
+  expect_contents(reader);
+
+  // Reproduce the observed WAL load with the DB filled to its reserve.
+  preallocate("db", "000006.log", 10 * MiB, wal_dev);
+  preallocate("db.wal", "000007.log", 12 * MiB, wal_dev);
+  EXPECT_EQ(slow_used, fs.get_used(BlueFS::BDEV_SLOW));
+  ASSERT_EQ(0, fs.unlink("db", "000003.sst"));
+  fs.sync_metadata(true);
+
+  const auto* counters = fs.get_perf_counters();
+  const auto before = counters->get(l_bluefs_read_random_disk_bytes_slow);
+  {
+    std::binary_semaphore copied(0);
+    fs.tracepoint_migration_copy_done = [&] { copied.release(); };
+    fs.spillover_cleaner_start();
+    auto stop = make_scope_guard([&] {
+      fs.spillover_cleaner_stop();
+      fs.tracepoint_migration_copy_done = nullptr;
+    });
+    ASSERT_TRUE(copied.try_acquire_for(std::chrono::seconds(10)));
+  }
+  EXPECT_EQ(0u, fs.get_used(BlueFS::BDEV_SLOW));
+  EXPECT_EQ(file_allocation, reader->file->fnode.get_allocated());
+  const auto block_size = fs.get_block_device(BlueFS::BDEV_DB)->get_block_size();
+  const auto copy_bytes = (payload_size + block_size - 1) / block_size * block_size;
+  EXPECT_EQ(copy_bytes,
+            counters->get(l_bluefs_read_random_disk_bytes_slow) - before);
+  expect_contents(reader);
+  handle.reset();
+  fs.umount();
+  unmount.dismiss();
+
+  // The existing selector can replay the file mapping written by adaptive.
+  fs.set_volume_selector(new RocksDBBlueFSVolumeSelector(
+    wal_size, db_size, slow_size, 16 * MiB, 32 * MiB, 8, false));
+  ASSERT_EQ(0, fs.mount());
+  auto unmount_legacy = make_scope_guard([&] { fs.umount(); });
+  ASSERT_EQ(0, fs.open_for_read("db.slow", "000005.sst", &reader, true));
+  handle.reset(reader);
+  expect_contents(reader);
+  handle.reset();
+  EXPECT_EQ(0u, fs.get_used(BlueFS::BDEV_SLOW));
+}
+
+INSTANTIATE_TEST_SUITE_P(WalDevices, BlueFS_adaptive_wal,
+                         ::testing::Values(0, 8, 64));
+
+TEST_F(BlueFS_wal, spillover_migration_rejects_changed_file)
+{
+  SKIP_IF_NO_LIBAIO();
+  constexpr uint64_t MiB = 1 << 20;
+  Create(128 * MiB, 64 * MiB, 0);
+  ASSERT_EQ(0, fs.mount());
+  auto unmount = make_scope_guard([&] { fs.umount(); });
+  ASSERT_EQ(0, fs.mkdir("db.slow"));
+
+  const std::string original(8193, 'a');
+  const std::string replacement(original.size(), 'b');
+  BlueFS::FileWriter* writer;
+  ASSERT_EQ(0, fs.open_for_write("db.slow", "000001.sst", &writer, false));
+  fs.append_try_flush(writer, original.data(), original.size());
+  auto file = writer->file;
+  fs.close_writer(writer);
+
+  const auto free = fs.get_free(BlueFS::BDEV_DB);
+  const auto slow_used = fs.get_used(BlueFS::BDEV_SLOW);
+  ASSERT_GT(slow_used, 0u);
+  fs.tracepoint_migration_copy_done = [&] {
+    BlueFS::FileWriter* reopened;
+    ASSERT_EQ(0, fs.open_for_write("db.slow", "000001.sst", &reopened, true));
+    fs.append_try_flush(reopened, replacement.data(), replacement.size());
+    fs.close_writer(reopened);
+  };
+  EXPECT_EQ(-EAGAIN, fs.migrate_spillover_file(file));
+  EXPECT_EQ(free, fs.get_free(BlueFS::BDEV_DB));
+  EXPECT_EQ(slow_used, fs.get_used(BlueFS::BDEV_SLOW));
+
+  BlueFS::FileReader* reader;
+  ASSERT_EQ(0, fs.open_for_read("db.slow", "000001.sst", &reader, true));
+  std::unique_ptr<BlueFS::FileReader> handle(reader);
+  std::string actual(replacement.size(), '\0');
+  ASSERT_EQ(actual.size(), fs.read_random(reader, 0, actual.size(), actual.data()));
+  EXPECT_EQ(replacement, actual);
+  handle.reset();
+
+  fs.tracepoint_migration_copy_done = [&] {
+    ASSERT_EQ(0, fs.unlink("db.slow", "000001.sst"));
+    fs.sync_metadata(true);
+  };
+  EXPECT_EQ(-EAGAIN, fs.migrate_spillover_file(file));
+  EXPECT_EQ(free, fs.get_free(BlueFS::BDEV_DB));
+  EXPECT_EQ(0u, fs.get_used(BlueFS::BDEV_SLOW));
+  EXPECT_EQ(-ENOENT, fs.open_for_read("db.slow", "000001.sst", &reader));
+}
+
+TEST_F(BlueFS_wal, spillover_migration_preserves_wal_device)
+{
+  SKIP_IF_NO_LIBAIO();
+  constexpr uint64_t MiB = 1 << 20;
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_alloc_size", "1048576");
+  conf.ApplyChanges();
+  Create(128 * MiB, 64 * MiB, 8 * MiB);
+  ASSERT_EQ(0, fs.mount());
+  auto unmount = make_scope_guard([&] { fs.umount(); });
+  ASSERT_EQ(0, fs.mkdir("db"));
+  ASSERT_EQ(0, fs.mkdir("db.wal"));
+
+  BlueFS::FileWriter* filler;
+  ASSERT_EQ(0, fs.open_for_write("db", "000001.sst", &filler, false));
+  auto close_filler = make_scope_guard([&] { fs.close_writer(filler); });
+  ASSERT_EQ(0, fs.preallocate(filler->file, 0, fs.get_free(BlueFS::BDEV_DB)));
+  fs.close_writer(filler);
+  close_filler.dismiss();
+
+  BlueFS::FileWriter* writer;
+  ASSERT_EQ(0, fs.open_for_write("db.wal", "000002.log", &writer, false));
+  auto close_wal = make_scope_guard([&] { fs.close_writer(writer); });
+  auto file = writer->file;
+  ASSERT_EQ(0, fs.preallocate(file, 0, MiB));
+  ASSERT_EQ(BlueFS::BDEV_WAL, file->fnode.extents.front().bdev);
+  ASSERT_EQ(0, fs.preallocate(file, MiB, fs.get_free(BlueFS::BDEV_WAL) + MiB));
+  ASSERT_EQ(BlueFS::BDEV_SLOW, file->fnode.extents.back().bdev);
+  fs.close_writer(writer);
+  close_wal.dismiss();
+
+  ASSERT_EQ(0, fs.unlink("db", "000001.sst"));
+  fs.sync_metadata(true);
+  ASSERT_GT(fs.get_free(BlueFS::BDEV_DB), file->fnode.get_allocated());
+  EXPECT_EQ(-EXDEV, fs.migrate_spillover_file(file));
+  EXPECT_EQ(BlueFS::BDEV_WAL, file->fnode.extents.front().bdev);
+  EXPECT_EQ(BlueFS::BDEV_SLOW, file->fnode.extents.back().bdev);
+}
+
+TEST_F(BlueFS_wal, adaptive_on_shared_db)
+{
+  SKIP_IF_NO_LIBAIO();
+  constexpr uint64_t MiB = 1 << 20;
+  constexpr uint64_t db_size = 64 * MiB;
+  constexpr uint64_t wal_size = 8 * MiB;
+  Create(0, db_size, wal_size);
+  fs.set_volume_selector(new AdaptiveVolumeSelector(
+    wal_size, db_size, 0, 16 * MiB));
+  ASSERT_EQ(0, fs.mount());
+  auto unmount = make_scope_guard([&] { fs.umount(); });
+  ASSERT_EQ(0, fs.mkdir("db"));
+
+  BlueFS::FileWriter* writer;
+  ASSERT_EQ(0, fs.open_for_write("db", "000001.log", &writer, false));
+  ASSERT_EQ(0, fs.preallocate(writer->file, 0, MiB));
+  EXPECT_EQ(BlueFS::BDEV_WAL, writer->file->fnode.extents.front().bdev);
+  fs.close_writer(writer);
+
+  ASSERT_EQ(0, fs.open_for_write("db", "000002.sst", &writer, false));
+  ASSERT_EQ(0, fs.preallocate(writer->file, 0, fs.get_free(BlueFS::BDEV_DB)));
+  fs.close_writer(writer);
+  EXPECT_EQ(0u, fs.get_free(BlueFS::BDEV_DB));
+}
 
 TEST(BlueFS, test_wal_migrate) {
   SKIP_IF_NO_LIBAIO();
