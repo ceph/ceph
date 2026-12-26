@@ -442,3 +442,12 @@ static inline std::string get_str_attribute(const std::map<std::string, bufferli
 }
 
 int rgw_remove_sse_s3_bucket_key(req_state *s, optional_yield y);
+
+/*
+ * Wrap the data key of an SSE-S3 object with the key of the bucket it is
+ * stored in. Does nothing if attrs already use that key. The object data
+ * doesn't change.
+ */
+int rgw_rewrap_sse_s3_key(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
+                          const RGWBucketInfo& bucket_info,
+                          rgw::sal::Attrs& attrs, optional_yield y);

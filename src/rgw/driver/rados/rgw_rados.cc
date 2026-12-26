@@ -5130,6 +5130,14 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
     }
   }
 
+  // deleting the source bucket removes its sse-s3 key, so don't depend on it
+  ret = rgw_rewrap_sse_s3_key(rctx.dpp, driver, dest_bucket_info, attrs, rctx.y);
+  if (ret < 0) {
+    ldpp_dout(rctx.dpp, 0) << "ERROR: failed to wrap the sse-s3 key of "
+        << fetched_obj << ": " << cpp_strerror(ret) << dendl;
+    goto set_err_state;
+  }
+
 #define MAX_COMPLETE_RETRY 100
   for (i = 0; i < MAX_COMPLETE_RETRY; i++) {
     bool canceled = false;

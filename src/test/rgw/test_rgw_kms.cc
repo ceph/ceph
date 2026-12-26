@@ -222,6 +222,27 @@ TEST_F(TestSSEKMS, test_transit_reconstitutekey){
   ASSERT_EQ(actual_key, from_base64("3xfTra/dsIf3TMa3mAT2IxPpM7YWm/NvUb4gDfSDX4g="));
 }
 
+TEST_F(TestSSEKMS, test_transit_wrapkey)
+{
+  const std::string context = "eyJhd3M6czM6YXJuIjoiZnJlZCJ9";
+  const std::string plaintext = "3xfTra/dsIf3TMa3mAT2IxPpM7YWm/NvUb4gDfSDX4g=";
+  const std::string body = R"({"context":")" + context + R"(","plaintext":")" + plaintext + R"("})";
+  const NoDoutPrefix no_dpp(cct, 1);
+  EXPECT_CALL(*transit_engine, send_request(&no_dpp, StrEq("POST"), StrEq("/encrypt/"), StrEq("my_key"), StrEq(body), _, _))
+      .WillOnce(SetPointedValue(R"({"data": {"ciphertext": "vault:v1:abcd", "key_version": 1}})"))
+      .WillOnce(SetPointedValue(R"({"data": {"key_version": 1}})"))
+      .WillOnce(SetPointedValue(R"({"data": {"ciphertext": ""}})"));
+
+  std::string wrapped_key;
+  ASSERT_EQ(0, transit_engine->wrap_key(&no_dpp, "my_key", context, from_base64(plaintext),
+                                        null_yield, wrapped_key));
+  ASSERT_EQ("vault:v1:abcd", wrapped_key);
+  ASSERT_EQ(-EINVAL, transit_engine->wrap_key(&no_dpp, "my_key", context, from_base64(plaintext),
+                                              null_yield, wrapped_key));
+  ASSERT_EQ(-EINVAL, transit_engine->wrap_key(&no_dpp, "my_key", context, from_base64(plaintext),
+                                              null_yield, wrapped_key));
+}
+
 TEST_F(TestSSEKMS, test_kv_backend){
 
   std::string_view my_key("my_key");
