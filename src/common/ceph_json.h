@@ -630,7 +630,7 @@ protected:
 
   boost::container::flat_multimap<std::string, std::unique_ptr<JSONObj>, std::less<>> children;
 
-  void handle_value(const ceph_json::detail::tree_value& v);
+  void build_children();
 
   // Write out this node's text the first time it is asked for:
   void write_deferred_text() const;
@@ -644,7 +644,7 @@ protected:
      node { &data_in },
      text_deferred { true }
   {
-	handle_value(data_in);
+	build_children();
   }
 
 public:

@@ -136,29 +136,32 @@ ostream& operator<<(ostream &out, const JSONObj &obj) {
 }
 
 // Create a child for every member or element, including repeated member names:
-void JSONObj::handle_value(const ceph_json::detail::tree_value& v)
+void JSONObj::build_children()
 {
-  if (auto *o = v.get_if<ceph_json::detail::tree_value::object_t>()) {
-    children.reserve(o->size());
+  decltype(children)::sequence_type nodes;
+
+  if (auto *o = node->get_if<ceph_json::detail::tree_value::object_t>()) {
+    nodes.reserve(o->size());
 
     for (const auto& [k, v] : *o) {
-      auto child = std::unique_ptr<JSONObj>(new JSONObj(this, k, v));
-      children.emplace(std::pair { k, std::move(child) });
+      nodes.emplace_back(k, std::unique_ptr<JSONObj>(new JSONObj(this, k, v)));
     }
 
-    return;
+    // Sort the members once, rather than shifting them on every insert.
+    // Repeated names keep their input order:
+    if (!std::is_sorted(nodes.begin(), nodes.end(), children.value_comp())) {
+      std::stable_sort(nodes.begin(), nodes.end(), children.value_comp());
+    }
+  } else if (auto *ap = node->get_if<ceph_json::detail::tree_value::array_t>()) {
+    nodes.reserve(ap->size());
+
+    for (const auto& v : *ap) {
+      nodes.emplace_back("", std::unique_ptr<JSONObj>(new JSONObj(this, "", v)));
+    }
   }
 
- if (auto *ap = v.get_if<ceph_json::detail::tree_value::array_t>()) {
-      children.reserve(ap->size());
-
-      for (const auto& kv : *ap) {
-        auto child = std::unique_ptr<JSONObj>(new JSONObj(this, "", kv));
-        children.emplace(std::pair { child->get_name(), std::move(child) });
-      }
- }
-
- // unknown type is not-an-error (as per the original implementation)
+  // unknown type is not-an-error (as per the original implementation)
+  children.adopt_sequence(boost::container::ordered_range, std::move(nodes));
 }
 
 void JSONObj::write_deferred_text() const
@@ -212,7 +215,7 @@ bool JSONParser::parse()
   if (ceph_json::detail::read_json(json_buffer, data, options))
    return false;
 
-  handle_value(data);
+  build_children();
 
   return true;
 }
@@ -229,7 +232,7 @@ bool JSONParser::parse(int len)
   if (ceph_json::detail::read_json(std::string_view {json_buffer}.substr(0, len), data, options))
    return false;
 
-  handle_value(data);
+  build_children();
 
   return true;
 }
@@ -247,7 +250,7 @@ bool JSONParser::parse(std::string_view json_string_view)
    return false; 
 
   // recursively evaluate the result:
-  handle_value(data);
+  build_children();
 
   if (data.is_object() or data.is_array()) 
    return true;
@@ -283,7 +286,7 @@ bool JSONParser::parse_file(const std::filesystem::path file_name)
     return false;
   }
 
-  handle_value(data);
+  build_children();
 
   return true;
 }
