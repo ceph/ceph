@@ -308,6 +308,59 @@ TEST_F(TestClient, LL_OpenAgainWithoutClientLock) {
 }
 
 /*
+ * The files open are counted per CPU: threads that open and close them on
+ * many CPUs leave the counts as they were, and while they do no sum of the
+ * counts comes out below zero (which would be a huge number).
+ */
+TEST_F(TestClient, LL_OpenFilesCountedPerCpu) {
+  Inode *root = client->get_root();
+  ASSERT_NE(nullptr, root);
+  constexpr int THREADS = 16, ROUNDS = 5000;
+  const auto files = client->get_opened_files_rates().first;
+  const auto inodes = client->get_opened_inodes_rates().first;
+  std::atomic<int> running{THREADS}, bad{0};
+  std::vector<std::thread> th;
+  for (int i = 0; i < THREADS; i++) {
+    th.emplace_back([&, i] {
+      auto name = fmt::format("ll_open_count.{}.{}", getpid(), i);
+      Inode *in = nullptr;
+      Fh *first = nullptr;
+      struct ceph_statx stx;
+      if (client->ll_createx(root, name.c_str(), 0600, O_RDWR | O_CREAT,
+                             &in, &first, &stx, 0, 0, myperm) == 0) {
+        for (int r = 0; r < ROUNDS; r++) {
+          Fh *fh = nullptr;
+          if (client->ll_open(in, O_RDWR, &fh, myperm) != 0 ||
+              client->ll_release(fh) != 0)
+            bad++;
+        }
+        client->ll_release(first);
+        client->ll_put(in);
+        client->ll_unlink(root, name.c_str(), myperm);
+      } else {
+        bad++;
+      }
+      running--;
+    });
+  }
+  uint64_t most = 0;
+  while (running > 0) {
+    client->with_client_lock([&] {
+      most = std::max({most, client->get_opened_files_rates().first,
+                       client->get_opened_inodes_rates().first});
+    });
+  }
+  for (auto& t : th)
+    t.join();
+  EXPECT_EQ(0, bad.load());
+  EXPECT_GT(most, files);
+  // a sum may count an open twice whose close it missed, no more than that
+  EXPECT_LT(most, files + 100 * THREADS);
+  EXPECT_EQ(files, client->get_opened_files_rates().first);
+  EXPECT_EQ(inodes, client->get_opened_inodes_rates().first);
+}
+
+/*
  * The object cache is split over several shards: sync_fs() flushes all of
  * them, after which drop_caches() finds nothing unclean in any, and the
  * limits of the cache can be changed at runtime, for all shards, while
