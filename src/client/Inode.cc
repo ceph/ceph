@@ -101,7 +101,7 @@ void Inode::Lock::lock()
   Client::lock_spinning(m, spinners);
   // keep new readers out and wait for those inside: they only look, and
   // leave soon
-  writer.store(true, std::memory_order_seq_cst);
+  writer.store(1, std::memory_order_seq_cst);
   for (int spins = 0; !no_readers(); ++spins) {
     if (spins > Client::lock_spin_tries.load(std::memory_order_relaxed))
       std::this_thread::yield();
@@ -130,7 +130,7 @@ void Inode::Lock::unlock()
   owner.store(nullptr, std::memory_order_relaxed);
   // even again, after all this hold changed
   seq.store(seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
-  writer.store(false, std::memory_order_release);
+  writer.store(0, std::memory_order_release);
   writer.notify_all();   // the readers waiting for us (lock_shared())
   m.unlock();
 }
@@ -152,7 +152,7 @@ void Inode::Lock::lock_shared()
     // queued on the mutex went through it one by one after each writer,
     // and an unlucky one waited for seconds
     c->fetch_sub(1, std::memory_order_release);
-    writer.wait(true, std::memory_order_acquire);
+    writer.wait(1, std::memory_order_acquire);
     c = count_in();
   }
   my_count = c;

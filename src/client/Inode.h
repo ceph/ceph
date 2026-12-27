@@ -242,7 +242,10 @@ struct Inode : RefCountedObject {
     int depth = 0;   // changed by the owner only
     // shared holders, and whether a writer is in or about to be
     std::atomic<uint32_t> readers{0};
-    std::atomic<bool> writer{false};
+    // not a bool: libstdc++ waits for a type that is no futex word through
+    // a proxy that the whole process shares, and each notify_all() writes
+    // that, so that every unlock of any inode would write one cache line
+    std::atomic<uint32_t> writer{0};
     std::atomic<uint32_t> met{0};  // readers that found another in readers
     std::atomic<uint32_t> seq{0};  // see read_begin()
     std::atomic<int> spinners{0};
