@@ -610,12 +610,13 @@ class RGWLCCloudStreamPut
   void handle_headers(const std::map<std::string, std::string>& headers);
   bool get_etag(std::string *petag);
   void set_multipart(const std::string& upload_id, int part_num, uint64_t part_size);
-  int send();
+  int send(bufferlist& first_chunk);
   void add_data(bufferlist& bl) { out_req->add_send_data(bl); }
   bool is_done() { return out_req->is_done(); }
   uint64_t get_pending() { return out_req->get_pending_send_size(); }
   int wait_for_send(uint64_t max_pending);
   int complete_request();
+  void cancel_request();
 };
 
 int RGWLCStreamRead::set_range(off_t _ofs, off_t _end) {
@@ -927,7 +928,8 @@ void RGWLCCloudStreamPut::set_multipart(const string& upload_id, int part_num, u
   multipart.part_size = part_size;
 }
 
-int RGWLCCloudStreamPut::send() {
+int RGWLCCloudStreamPut::send(bufferlist& first_chunk) {
+  out_req->set_outbl(first_chunk);
   int ret = RGWHTTP::send(out_req);
   return ret;
 }
@@ -954,6 +956,13 @@ int RGWLCCloudStreamPut::wait_for_send(uint64_t max_pending) {
 
 int RGWLCCloudStreamPut::complete_request() {
   return conn.complete_request(dpp, out_req, etag, &obj_properties.mtime, y);
+}
+
+void RGWLCCloudStreamPut::cancel_request() {
+  out_req->cancel();
+  out_req->wait(dpp, y); // the http manager may still be using it
+  delete out_req;
+  out_req = nullptr;
 }
 
 static constexpr off_t cloud_chunk_size = 4 * 1024 * 1024;
@@ -994,6 +1003,8 @@ static int cloud_tier_send_data(const DoutPrefixProvider* dpp,
   // the next read starts once this much is left to send
   static constexpr uint64_t min_window = 1 * 1024 * 1024;
   static constexpr uint64_t max_window = 8 * 1024 * 1024;
+  // the first wait must not return before the request has started
+  static_assert(cloud_chunk_size > min_window);
   uint64_t window = min_window;
 
   while (ofs <= end) {
@@ -1038,6 +1049,18 @@ static int cloud_tier_transfer_object(const DoutPrefixProvider* dpp,
   }
   readf->get_range(ofs, end);
   rgw_rest_obj& rest_obj = readf->get_rest_obj();
+
+  // read the first chunk before sending the request, so that a failed read
+  // has nothing to cancel. canceling a request before the http manager has
+  // started it would stop the manager from starting any more
+  bufferlist first_chunk;
+  if (ofs <= end) {
+    ret = cloud_tier_read_chunk(dpp, readf, ofs, end, first_chunk);
+    if (ret < 0) {
+      return ret;
+    }
+  }
+
   if (!sent_attrs) {
     ret = writef->init();
     if (ret < 0) {
@@ -1046,15 +1069,15 @@ static int cloud_tier_transfer_object(const DoutPrefixProvider* dpp,
     }
 
     writef->send_ready(dpp, rest_obj);
-    ret = writef->send();
-    if (ret < 0) {
-      return ret;
-    }
+    ret = writef->send(first_chunk);
     sent_attrs = true;
   }
 
-  ret = cloud_tier_send_data(dpp, readf, writef, ofs, end);
+  if (ret >= 0 && ofs <= end) {
+    ret = cloud_tier_send_data(dpp, readf, writef, ofs, end);
+  }
   if (ret < 0) {
+    writef->cancel_request();
     return ret;
   }
 
