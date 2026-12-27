@@ -5,6 +5,7 @@
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
 #include "common/Formatter.h"
+#include "osd/OSDMap.h"
 
 SET_SUBSYS(osd);
 
@@ -458,6 +459,27 @@ void PGMap::pg_creation_canceled(spg_t pgid)
   promise.set_exception(
     crimson::ct_error::ecanceled::exception_ptr()
   );
+}
+
+void PGMap::cancel_unmapped_pg_creations(const OSDMap& osdmap, int whoami)
+{
+  LOG_PREFIX(PGMap::cancel_unmapped_pg_creations);
+  std::vector<seastar::shared_promise<Ref<PG>>> to_cancel;
+  for (auto it = pgs_creating.begin(); it != pgs_creating.end(); ) {
+    if (!it->second.creating &&
+        !osdmap.is_up_acting_osd_shard(it->first, whoami)) {
+      INFO("canceling wait_for_pg for unmapped pg {}", it->first);
+      to_cancel.push_back(std::move(it->second.promise));
+      it = pgs_creating.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto& promise : to_cancel) {
+    promise.set_exception(
+      crimson::ct_error::ecanceled::exception_ptr()
+    );
+  }
 }
 
 PGMap::~PGMap() {}
