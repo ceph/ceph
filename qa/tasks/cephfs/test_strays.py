@@ -1,6 +1,7 @@
 import json
 import time
 import logging
+import os
 from textwrap import dedent
 import datetime
 import gevent
@@ -1356,20 +1357,36 @@ touch pin/placeholder
         """
 
         LOW_LIMIT = 10
-        # N.B. this test is inherently racy because stray removal may be faster
-        # than slow(er) file creation.
         self.config_set('mds', 'mds_bal_fragment_size_max', LOW_LIMIT)
         time.sleep(10) # for config to reach MDS; async create is fast!!
 
         # Now test the stray directory size is limited and recovers
         strays_before = self.get_mdc_stat("strays_created")
-        try:
-            # 10 stray directories: expect collisions
-            self.mount_a.create_n_files("subdir/file", LOW_LIMIT*10, finaldirsync=True, unlink=True)
-        except CommandFailedError:
-            pass # ENOSPC
-        else:
-            self.fail("fragment size exceeded")
+        # Keep the files open, so that no stray is purged before all the 10 stray
+        # directories are full. The strays are purged when the script ends.
+        script = dedent(f"""
+            import errno
+            import os
+            import sys
+
+            path = "{os.path.join(self.mount_a.hostfs_mntpt, 'subdir')}"
+            os.mkdir(path)
+            dfd = os.open(path, os.O_DIRECTORY)
+            fds = []
+            for i in range({LOW_LIMIT} * 10 + 1):
+                fds.append(os.open(f"{{path}}/file_{{i}}", os.O_CREAT | os.O_WRONLY))
+                os.fsync(dfd)
+                try:
+                    os.unlink(f"{{path}}/file_{{i}}")
+                    os.fsync(dfd) # for an async unlink
+                except OSError as e:
+                    if e.errno != errno.ENOSPC:
+                        raise
+                    print("ENOSPC")
+                    sys.exit(0)
+            """)
+        out = self.mount_a.run_python(script)
+        self.assertIn("ENOSPC", out, "fragment size exceeded")
         strays_after = self.get_mdc_stat("strays_created")
         self.assertGreaterEqual(strays_after-strays_before, LOW_LIMIT)
 
