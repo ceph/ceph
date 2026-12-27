@@ -692,7 +692,8 @@ class TestQuiesceMultiRank(QuiesceTestCase):
         self._configure_subvolume()
         self.mount_a.setfattr(".", "ceph.dir.pin.distributed", "1")
         self._client_background_workload()
-        self._wait_distributed_subtrees(2*2, rank="all", path=self.mntpnt)
+        # the exports wait for the journaled updates of the workload
+        self._wait_distributed_subtrees(2*2, rank="all", path=self.mntpnt, tries=120)
 
         op = self.fs.rank_tell(["quiesce", "path", self.subvolume, '--await'], rank=0, check_status=False)['op']
         self.assertEqual(op['result'], -1) # EPERM
@@ -906,7 +907,8 @@ class TestQuiesceMultiRank(QuiesceTestCase):
         self._configure_subvolume()
         self.mount_a.setfattr(".", "ceph.dir.pin.distributed", "1")
         self._client_background_workload()
-        self._wait_distributed_subtrees(2*2, rank="all", path=self.mntpnt)
+        # the exports wait for the journaled updates of the workload
+        self._wait_distributed_subtrees(2*2, rank="all", path=self.mntpnt, tries=120)
         status = self.fs.status()
 
         sleep(secrets.randbelow(30)+10)

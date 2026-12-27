@@ -398,9 +398,9 @@ class CephFSTestCase(CephTestCase):
                                                  sleep=10, timeout=timeout):
             log.info("timed out waiting for scrub to complete")
 
-    def _wait_distributed_subtrees(self, count, status=None, rank=None, path=None):
+    def _wait_distributed_subtrees(self, count, status=None, rank=None, path=None, tries=20):
         try:
-            with contextutil.safe_while(sleep=5, tries=20) as proceed:
+            with contextutil.safe_while(sleep=5, tries=tries) as proceed:
                 while proceed():
                     subtrees = self._get_subtrees(status=status, rank=rank, path=path)
                     dist = list(filter(lambda s: s['distributed_ephemeral_pin'] == True and
