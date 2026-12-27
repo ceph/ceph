@@ -950,6 +950,107 @@ if(WITH_FRAME_POINTERS)
 endif()
 message(STATUS "frame pointers: ${WITH_FRAME_POINTERS}")
 
+CMAKE_DEPENDENT_OPTION(WITH_CRIMSON_O3 "Build Crimson and Seastar with -O3" OFF
+  "WITH_CRIMSON" OFF)
+CMAKE_DEPENDENT_OPTION(WITH_CRIMSON_LTO "Build Crimson and Seastar with LTO" OFF
+  "WITH_CRIMSON" OFF)
+set(WITH_CRIMSON_PGO "OFF" CACHE STRING
+  "Crimson PGO mode: OFF, GENERATE, or USE")
+set_property(CACHE WITH_CRIMSON_PGO PROPERTY STRINGS OFF GENERATE USE)
+set(CRIMSON_PGO_DIR "${CMAKE_BINARY_DIR}/crimson-pgo-data" CACHE PATH
+  "Directory for Crimson PGO profile data")
+
+string(TOUPPER "${WITH_CRIMSON_PGO}" _crimson_pgo_mode)
+if(NOT _crimson_pgo_mode MATCHES "^(OFF|GENERATE|USE)$")
+  message(FATAL_ERROR
+    "Invalid WITH_CRIMSON_PGO='${WITH_CRIMSON_PGO}'; expected OFF, GENERATE, or USE")
+endif()
+if(NOT WITH_CRIMSON AND NOT _crimson_pgo_mode STREQUAL "OFF")
+  message(WARNING
+    "WITH_CRIMSON_PGO=${WITH_CRIMSON_PGO} ignored because WITH_CRIMSON is OFF")
+  set(_crimson_pgo_mode "OFF")
+endif()
+
+set(CRIMSON_OPT_COMPILE_OPTIONS "")
+set(CRIMSON_OPT_LINK_OPTIONS "")
+if(WITH_CRIMSON)
+  set(_crimson_opt_flags "")
+  if(WITH_CRIMSON_O3)
+    list(APPEND _crimson_opt_flags -O3)
+    list(APPEND CRIMSON_OPT_LINK_OPTIONS -O3)
+  endif()
+  if(WITH_CRIMSON_LTO)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      list(APPEND _crimson_opt_flags -flto=auto)
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS -flto=auto)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      list(APPEND _crimson_opt_flags -flto=thin)
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS -flto=thin)
+    else()
+      message(FATAL_ERROR
+        "WITH_CRIMSON_LTO is only supported with GNU or Clang compilers")
+    endif()
+  endif()
+  if(_crimson_pgo_mode STREQUAL "GENERATE")
+    file(MAKE_DIRECTORY "${CRIMSON_PGO_DIR}")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      list(APPEND _crimson_opt_flags
+        "-fprofile-generate=${CRIMSON_PGO_DIR}"
+        "-fprofile-update=atomic")
+      if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "12.0")
+        list(APPEND _crimson_opt_flags
+          "-fprofile-prefix-path=${CMAKE_BINARY_DIR}")
+      endif()
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS
+        "-fprofile-generate=${CRIMSON_PGO_DIR}")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      list(APPEND _crimson_opt_flags
+        "-fprofile-instr-generate=${CRIMSON_PGO_DIR}/crimson-%p.profraw")
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS
+        "-fprofile-instr-generate=${CRIMSON_PGO_DIR}/crimson-%p.profraw")
+    else()
+      message(FATAL_ERROR
+        "WITH_CRIMSON_PGO is only supported with GNU or Clang compilers")
+    endif()
+  elseif(_crimson_pgo_mode STREQUAL "USE")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      if(NOT IS_DIRECTORY "${CRIMSON_PGO_DIR}")
+        message(FATAL_ERROR
+          "WITH_CRIMSON_PGO=USE requires existing CRIMSON_PGO_DIR directory: ${CRIMSON_PGO_DIR}")
+      endif()
+      list(APPEND _crimson_opt_flags
+        "-fprofile-use=${CRIMSON_PGO_DIR}"
+        "-fprofile-correction"
+        "-Wno-error=coverage-mismatch")
+      if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "12.0")
+        list(APPEND _crimson_opt_flags
+          "-fprofile-prefix-path=${CMAKE_BINARY_DIR}")
+      endif()
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS
+        "-fprofile-use=${CRIMSON_PGO_DIR}")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      if(NOT EXISTS "${CRIMSON_PGO_DIR}/crimson.profdata")
+        message(FATAL_ERROR
+          "WITH_CRIMSON_PGO=USE requires merged profile data file: ${CRIMSON_PGO_DIR}/crimson.profdata")
+      endif()
+      list(APPEND _crimson_opt_flags
+        "-fprofile-instr-use=${CRIMSON_PGO_DIR}/crimson.profdata")
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS
+        "-fprofile-instr-use=${CRIMSON_PGO_DIR}/crimson.profdata")
+    else()
+      message(FATAL_ERROR
+        "WITH_CRIMSON_PGO is only supported with GNU or Clang compilers")
+    endif()
+  endif()
+  foreach(_flag IN LISTS _crimson_opt_flags)
+    list(APPEND CRIMSON_OPT_COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:C,CXX>:${_flag}>")
+  endforeach()
+  unset(_crimson_opt_flags)
+  unset(_flag)
+  message(STATUS "crimson optimization flags: O3=${WITH_CRIMSON_O3} LTO=${WITH_CRIMSON_LTO} PGO=${_crimson_pgo_mode} (dir=${CRIMSON_PGO_DIR})")
+endif()
+unset(_crimson_pgo_mode)
+
 # Jerasure & GF-Complete
 option(WITH_SYSTEM_JERASURE "require and build with system jerasure and gf-complete" OFF)
 if(WITH_SYSTEM_JERASURE)

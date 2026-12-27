@@ -120,14 +120,19 @@ ReplicatedBackend::submit_transaction(
   // obcs sees the new xattrs and omap header
   {
     static_assert(std::is_same_v<ObjectContext::attr_cache_t, attr_map_t>);
-    std::array<tracked_attrs_t, 3> objs;
-    size_t num_objs = 0;
-    for (auto o : {obc.get(), _new_clone.get(), rollback_to.get()}) {
-      if (o) {
-        objs[num_objs++] = {&o->get_oid(), &o->attr_cache, &o->omap_header};
+    if (osd_op_p.pending_meta_attrs && obc && !_new_clone && !rollback_to) {
+      update_attr_cache_meta(
+        obc->attr_cache, std::move(*osd_op_p.pending_meta_attrs));
+    } else {
+      std::array<tracked_attrs_t, 3> objs;
+      size_t num_objs = 0;
+      for (auto o : {obc.get(), _new_clone.get(), rollback_to.get()}) {
+        if (o) {
+          objs[num_objs++] = {&o->get_oid(), &o->attr_cache, &o->omap_header};
+        }
       }
+      update_attr_cache(txn, std::span(objs.data(), num_objs));
     }
-    update_attr_cache(txn, std::span(objs.data(), num_objs));
   }
 
   cancel_pct_update();

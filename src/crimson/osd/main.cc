@@ -33,6 +33,7 @@
 #include "crimson/osd/main_config_bootstrap_helpers.h"
 #include "global/pidfile.h"
 #include "osd.h"
+#include "pgo_dump.h"
 
 SET_SUBSYS(osd);
 
@@ -299,6 +300,7 @@ int main(int argc, const char* argv[])
             osd.start().get();
           }
           INFO("crimson startup completed");
+          crimson::osd::maybe_install_pgo_dump_handler();
 
           should_stop.wait().get();
           INFO("crimson shutting down");

@@ -34,6 +34,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <boost/unordered/unordered_flat_map.hpp>
+
 #ifdef WITH_CRIMSON
 #include <seastar/core/future.hh>
 #include "crimson/os/futurized_store.h"
@@ -169,10 +171,13 @@ public:
    * plus some methods to manipulate it all.
    */
   struct IndexedLog : public pg_log_t {
-    mutable std::unordered_map<hobject_t, pg_log_entry_t*> objects;  // ptrs into log.  be careful!
-    mutable std::unordered_map<osd_reqid_t, pg_log_entry_t*> caller_ops;
+    mutable boost::unordered_flat_map<
+      hobject_t, pg_log_entry_t*, std::hash<hobject_t>> objects;  // ptrs into log.  be careful!
+    mutable boost::unordered_flat_map<
+      osd_reqid_t, pg_log_entry_t*, std::hash<osd_reqid_t>> caller_ops;
     mutable std::unordered_multimap<osd_reqid_t, pg_log_entry_t*> extra_caller_ops;
-    mutable std::unordered_map<osd_reqid_t, pg_log_dup_t*> dup_index;
+    mutable boost::unordered_flat_map<
+      osd_reqid_t, pg_log_dup_t*, std::hash<osd_reqid_t>> dup_index;
 
     // recovery pointers
     std::list<pg_log_entry_t>::iterator complete_to; // not inclusive of referenced item
@@ -392,11 +397,11 @@ public:
       if (!(indexed_data & PGLOG_INDEXED_CALLER_OPS)) {
         index_caller_ops();
       }
-      if (!caller_ops.count(r)) {
+      if (!caller_ops.contains(r)) {
         if (!(indexed_data & PGLOG_INDEXED_EXTRA_CALLER_OPS)) {
           index_extra_caller_ops();
         }
-        return extra_caller_ops.count(r);
+        return !extra_caller_ops.empty() && extra_caller_ops.count(r) > 0;
       }
       return true;
     }
@@ -428,27 +433,29 @@ public:
       if (!(indexed_data & PGLOG_INDEXED_EXTRA_CALLER_OPS)) {
         index_extra_caller_ops();
       }
-      p = extra_caller_ops.find(r);
-      if (p != extra_caller_ops.end()) {
-	uint32_t idx = 0;
-	for (auto i = p->second->extra_reqids.begin();
-	     i != p->second->extra_reqids.end();
-	     ++idx, ++i) {
-	  if (i->first == r) {
-	    *version = p->second->version;
-	    *user_version = i->second;
-	    *return_code = p->second->return_code;
-	    *op_returns = p->second->op_returns;
-	    if (*return_code >= 0) {
-	      auto it = p->second->extra_reqid_return_codes.find(idx);
-	      if (it != p->second->extra_reqid_return_codes.end()) {
-		*return_code = it->second;
+      if (!extra_caller_ops.empty()) {
+        auto ep = extra_caller_ops.find(r);
+        if (ep != extra_caller_ops.end()) {
+	  uint32_t idx = 0;
+	  for (auto i = ep->second->extra_reqids.begin();
+	       i != ep->second->extra_reqids.end();
+	       ++idx, ++i) {
+	    if (i->first == r) {
+	      *version = ep->second->version;
+	      *user_version = i->second;
+	      *return_code = ep->second->return_code;
+	      *op_returns = ep->second->op_returns;
+	      if (*return_code >= 0) {
+	        auto it = ep->second->extra_reqid_return_codes.find(idx);
+	        if (it != ep->second->extra_reqid_return_codes.end()) {
+		  *return_code = it->second;
+	        }
 	      }
+	      return true;
 	    }
-	    return true;
 	  }
-	}
-	ceph_abort_msg("in extra_caller_ops but not extra_reqids");
+	  ceph_abort_msg("in extra_caller_ops but not extra_reqids");
+        }
       }
 
       if (!(indexed_data & PGLOG_INDEXED_DUPS)) {
@@ -515,14 +522,19 @@ public:
       // IndexedLog (and indirectly through assignment operator)
       if (!to_index) return;
 
-      if (to_index & PGLOG_INDEXED_OBJECTS)
+      if (to_index & PGLOG_INDEXED_OBJECTS) {
 	objects.clear();
-      if (to_index & PGLOG_INDEXED_CALLER_OPS)
+	objects.reserve(log.size());
+      }
+      if (to_index & PGLOG_INDEXED_CALLER_OPS) {
 	caller_ops.clear();
+	caller_ops.reserve(log.size());
+      }
       if (to_index & PGLOG_INDEXED_EXTRA_CALLER_OPS)
 	extra_caller_ops.clear();
       if (to_index & PGLOG_INDEXED_DUPS) {
 	dup_index.clear();
+	dup_index.reserve(dups.size());
 	for (auto& i : dups) {
 	  dup_index[i.reqid] = const_cast<pg_log_dup_t*>(&i);
 	}
@@ -579,9 +591,10 @@ public:
 
     void index(pg_log_entry_t& e) {
       if ((indexed_data & PGLOG_INDEXED_OBJECTS) && e.object_is_indexed()) {
-        if (objects.count(e.soid) == 0 ||
-            objects[e.soid]->version < e.version)
-          objects[e.soid] = &e;
+        auto [it, inserted] = objects.emplace(e.soid, &e);
+        if (!inserted && it->second->version < e.version) {
+          it->second = &e;
+        }
       }
       if (indexed_data & PGLOG_INDEXED_CALLER_OPS) {
 	// divergent merge_log indexes new before unindexing old
@@ -589,7 +602,8 @@ public:
 	  caller_ops[e.reqid] = &e;
         }
       }
-      if (indexed_data & PGLOG_INDEXED_EXTRA_CALLER_OPS) {
+      if ((indexed_data & PGLOG_INDEXED_EXTRA_CALLER_OPS) &&
+          !e.extra_reqids.empty()) {
         for (auto j = e.extra_reqids.begin();
 	     j != e.extra_reqids.end();
 	     ++j) {
@@ -621,7 +635,8 @@ public:
             caller_ops.erase(it);
         }
       }
-      if (indexed_data & PGLOG_INDEXED_EXTRA_CALLER_OPS) {
+      if ((indexed_data & PGLOG_INDEXED_EXTRA_CALLER_OPS) &&
+          !e.extra_reqids.empty()) {
         for (auto j = e.extra_reqids.begin();
              j != e.extra_reqids.end();
              ++j) {
@@ -686,7 +701,8 @@ public:
         }
       }
 
-      if (indexed_data & PGLOG_INDEXED_EXTRA_CALLER_OPS) {
+      if ((indexed_data & PGLOG_INDEXED_EXTRA_CALLER_OPS) &&
+          !e.extra_reqids.empty()) {
         for (auto j = e.extra_reqids.begin();
 	     j != e.extra_reqids.end();
 	     ++j) {

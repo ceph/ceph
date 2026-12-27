@@ -2173,10 +2173,10 @@ seastar::future<> SeaStore::Shard::do_transaction_no_callbacks(
   return fut;
 }
 
-ceph::os::Transaction SeaStore::Shard::build_next_batch(
+std::vector<ceph::os::Transaction> SeaStore::Shard::build_next_batch(
   std::vector<seastar::promise<>>& pending_txns_promises)
 {
-  ceph::os::Transaction merged;
+  std::vector<ceph::os::Transaction> batch;
   bool first = true;
   uint64_t batch_features = 0;
   uint64_t batch_bytes = 0;
@@ -2203,18 +2203,16 @@ ceph::os::Transaction SeaStore::Shard::build_next_batch(
     pending_txns.pop_front();
     if (first) {
       batch_features = e.txn.get_data_features();
-      merged = std::move(e.txn);
       first = false;
-    } else {
-      merged.append(e.txn);
     }
+    batch.push_back(std::move(e.txn));
     pending_txns_promises.push_back(std::move(e.pr));
     if (no_batch) {
-      // no_batch runs solo (never is appended)
+      // no_batch runs solo (never is batched)
       break;
     }
   }
-  return merged;
+  return batch;
 }
 
 seastar::future<> SeaStore::Shard::dispatch_batches()
@@ -2222,11 +2220,17 @@ seastar::future<> SeaStore::Shard::dispatch_batches()
   LOG_PREFIX(SeaStoreS::dispatch_batches);
   while (!pending_txns.empty()) {
     std::vector<seastar::promise<>> pending_txns_promises;
-    auto merged = build_next_batch(pending_txns_promises);
+    auto batch = build_next_batch(pending_txns_promises);
+    uint64_t total_ops = 0;
+    uint64_t total_bytes = 0;
+    for (auto& t : batch) {
+      total_ops += t.get_num_ops();
+      total_bytes += t.get_num_bytes();
+    }
     DEBUG("draining {} txns, committing batch ({} ops)",
-          pending_txns_promises.size(), merged.get_num_ops());
-    add_batch_sample(pending_txns_promises.size(), merged.get_num_bytes());
-    co_await run_one_batch(std::move(merged));
+          pending_txns_promises.size(), total_ops);
+    add_batch_sample(pending_txns_promises.size(), total_bytes);
+    co_await run_one_batch(std::move(batch));
     DEBUG("committed batch of {} txns", pending_txns_promises.size());
     for (auto& p : pending_txns_promises) {
       p.set_value();
@@ -2237,15 +2241,22 @@ seastar::future<> SeaStore::Shard::dispatch_batches()
 }
 
 seastar::future<> SeaStore::Shard::run_one_batch(
-  ceph::os::Transaction&& _t)
+  std::vector<ceph::os::Transaction>&& _txns)
 {
   LOG_PREFIX(SeaStoreS::run_one_batch);
   ++(shard_stats.pending_io_num);
   ++(shard_stats.starting_io_num);
 
-  auto flags = _t.get_fadvise_flags();
+  uint32_t flags = 0;
+  std::size_t total_bytes = 0;
+  std::size_t total_ops = 0;
+  for (auto& t : _txns) {
+    flags |= t.get_fadvise_flags();
+    total_bytes += t.get_num_bytes();
+    total_ops += t.get_num_ops();
+  }
   internal_context_t ctx{
-    std::move(_t),
+    std::move(_txns),
     transaction_manager->create_transaction(
       Transaction::src_t::MUTATE,
       "do_transaction",
@@ -2266,44 +2277,44 @@ seastar::future<> SeaStore::Shard::run_one_batch(
 
   co_await with_repeat_trans_intr(
     [&, this] {
-      // Preserve handle and rewind the external iterator before each attempt.
+      // Preserve handle before each retry attempt.
       ctx.reset_preserve_handle(*transaction_manager);
     },
     *ctx.transaction,
-    seastar::coroutine::lambda([&ctx, this, FNAME](auto &t)
+    seastar::coroutine::lambda([&ctx, total_ops, total_bytes, this, FNAME](auto &t)
 			       -> tm_ret {
       ++(shard_stats.repeat_io_num);
 #ifndef NDEBUG
       TRACET(" transaction dump:\n", t);
-      JSONFormatter f(true);
-      f.open_object_section("transaction");
-      ctx.ext_transaction.dump(&f);
-      f.close_section();
-      std::stringstream str;
-      f.flush(str);
-      TRACET("{}", t, str.str());
+      for (auto& ext_t : ctx.ext_transactions) {
+        JSONFormatter f(true);
+        f.open_object_section("transaction");
+        ext_t.dump(&f);
+        f.close_section();
+        std::stringstream str;
+        f.flush(str);
+        TRACET("{}", t, str.str());
+      }
 #endif
 
-      DEBUGT("{} operations, 0x{:x} bytes, {} colls, {} objects ...",
+      DEBUGT("{} txns, {} operations, 0x{:x} bytes ...",
 	     t,
-	     ctx.ext_transaction.get_num_ops(),
-	     ctx.ext_transaction.get_num_bytes(),
-	     ctx.iter.colls.size(),
-	     ctx.iter.objects.size());
+	     ctx.ext_transactions.size(),
+	     total_ops,
+	     total_bytes);
 
-      onode_cache_t onodes;
-
-      // Get the total number of operations from the transaction
-      const size_t total_ops = ctx.ext_transaction.get_num_ops();
+      onode_cache_t onodes(ctx.ext_transactions.size() > 1);
       size_t current_op = 0;
 
       auto build_start = seastar::lowres_clock::now();
-      while (ctx.iter.have_op()) {
-        current_op++;
-
-        DEBUGT("processing op {} of {}", t, current_op, total_ops);
-	co_await _do_transaction_step(
-	  ctx, onodes, ctx.iter);
+      for (auto& ext_t : ctx.ext_transactions) {
+        auto iter = ext_t.begin();
+        onodes.reset_for_txn();
+        while (iter.have_op()) {
+          current_op++;
+          DEBUGT("processing op {} of {}", t, current_op, total_ops);
+          co_await _do_transaction_step(ctx, onodes, iter);
+        }
       }
       ctx.build_time += seastar::lowres_clock::now() - build_start;
 
@@ -2314,7 +2325,9 @@ seastar::future<> SeaStore::Shard::run_one_batch(
     })
   ).handle_error(
     crimson::ct_error::all_same_way([FNAME, &ctx](auto e) {
-      transaction_dump(ctx.ext_transaction);
+      for (auto& ext_t : ctx.ext_transactions) {
+        transaction_dump(ext_t);
+      }
       ceph_abort_msg(fmt::format("{} unexpected error: {}", FNAME, e));
       return seastar::now();
     })
@@ -2454,9 +2467,6 @@ SeaStore::Shard::_do_transaction_step(
     crimson::ct_error::value_too_large>;
   // cid must stay a reference into the iterator: the async lookups outlive a local copy
   const coll_t &cid = i.get_cid(op->cid);
-  const uint64_t cid_key = uint64_t(op->cid) << 32;
-  const uint64_t oid_idx = cid_key | op->oid;
-  const uint64_t dest_oid_idx = cid_key | op->dest_oid;
   auto fut = onode_iertr::make_ready_future<OnodeRef>(OnodeRef());
   bool create = false;
   if (op->op == Transaction::OP_TOUCH ||
@@ -2466,64 +2476,83 @@ SeaStore::Shard::_do_transaction_step(
       op->op == Transaction::OP_ZERO) {
     create = true;
   }
-  if (!onodes[oid_idx]) {
+  OnodeRef& onode_slot = onodes.slot(op->cid, op->oid);
+  if (!onode_slot) {
     const ghobject_t& oid = i.get_oid(op->oid);
-    auto t0 = seastar::lowres_clock::now();
-    if (!create) {
-      DEBUGT("op {}, get oid={} ...",
-             *ctx.transaction, (uint32_t)op->op, oid);
-      fut = onode_manager->get_onode(*ctx.transaction, cid, oid);
+    if (auto cached = onodes.find_cross(cid, oid); cached) {
+      onode_slot = std::move(cached);
     } else {
-      DEBUGT("op {}, get_or_create oid={} ...",
-             *ctx.transaction, (uint32_t)op->op, oid);
-      fut = onode_manager->get_or_create_onode(
-        *ctx.transaction, cid, oid);
+      auto t0 = seastar::lowres_clock::now();
+      if (!create) {
+        DEBUGT("op {}, get oid={} ...",
+               *ctx.transaction, (uint32_t)op->op, oid);
+        fut = onode_manager->get_onode(*ctx.transaction, cid, oid);
+      } else {
+        DEBUGT("op {}, get_or_create oid={} ...",
+               *ctx.transaction, (uint32_t)op->op, oid);
+        fut = onode_manager->get_or_create_onode(
+          *ctx.transaction, cid, oid);
+      }
+      fut = std::move(fut).si_then([&ctx, t0](auto onode) {
+        ctx.get_onode_time += seastar::lowres_clock::now() - t0;
+        return onode_iertr::make_ready_future<OnodeRef>(std::move(onode));
+      });
     }
-    fut = std::move(fut).si_then([&ctx, t0](auto onode) {
-      ctx.get_onode_time += seastar::lowres_clock::now() - t0;
-      return onode_iertr::make_ready_future<OnodeRef>(std::move(onode));
-    });
   }
-  return fut.si_then([&, op, oid_idx, dest_oid_idx, this, FNAME](auto get_onode)
+  return fut.si_then([&, op, this, FNAME](auto get_onode)
                       -> OnodeManager::get_or_create_onode_iertr::future<> {
-    OnodeRef& onode = onodes[oid_idx];
+    OnodeRef& onode = onodes.slot(op->cid, op->oid);
     if (!onode) {
       assert(get_onode);
       onode = get_onode;
+      onodes.put_cross(cid, i.get_oid(op->oid), onode);
     }
-    OnodeRef& d_onode = onodes[dest_oid_idx];
-    if ((op->op == Transaction::OP_CLONE
-	  || op->op == Transaction::OP_COLL_MOVE_RENAME
-	  || op->op == Transaction::OP_CLONERANGE2)
-	&& !d_onode) {
-      const ghobject_t& dest_oid = i.get_oid(op->dest_oid);
-      DEBUGT("op {}, get_or_create dest oid={} ...",
-             *ctx.transaction, (uint32_t)op->op, dest_oid);
-      //TODO: use when_all_succeed after making onode tree
-      //      support parallel extents loading
-      return onode_manager->get_or_create_onode(
-        *ctx.transaction, cid, dest_oid
-      ).si_then([&d_onode](auto dest_onode) {
-	assert(dest_onode);
-	assert(!d_onode);
-	d_onode = dest_onode;
-	return seastar::now();
-      });
-    } else if (op->op == Transaction::OP_TOUCH_TEMP && !d_onode) {
-      const ghobject_t& dest_oid = i.get_oid(op->dest_oid);
-      DEBUGT("op {}, get_onode dest oid={} ...",
-             *ctx.transaction, (uint32_t)op->op, dest_oid);
-      return onode_manager->get_or_create_onode(
-        *ctx.transaction, cid, dest_oid
-      ).si_then([&d_onode](auto target_onode) {
-        d_onode = target_onode;
-      });
-    } else {
-      return OnodeManager::get_or_create_onode_iertr::now();
+    if (op->op == Transaction::OP_CLONE
+	|| op->op == Transaction::OP_COLL_MOVE_RENAME
+	|| op->op == Transaction::OP_CLONERANGE2) {
+      OnodeRef& d_onode = onodes.slot(op->cid, op->dest_oid);
+      if (!d_onode) {
+        const ghobject_t& dest_oid = i.get_oid(op->dest_oid);
+        if (auto cached = onodes.find_cross(cid, dest_oid); cached) {
+          d_onode = std::move(cached);
+          return OnodeManager::get_or_create_onode_iertr::now();
+        }
+        DEBUGT("op {}, get_or_create dest oid={} ...",
+               *ctx.transaction, (uint32_t)op->op, dest_oid);
+        //TODO: use when_all_succeed after making onode tree
+        //      support parallel extents loading
+        return onode_manager->get_or_create_onode(
+          *ctx.transaction, cid, dest_oid
+        ).si_then([&d_onode, &onodes, &cid, &dest_oid](auto dest_onode) {
+          assert(dest_onode);
+          assert(!d_onode);
+          d_onode = dest_onode;
+          onodes.put_cross(cid, dest_oid, d_onode);
+          return seastar::now();
+        });
+      }
+    } else if (op->op == Transaction::OP_TOUCH_TEMP) {
+      OnodeRef& d_onode = onodes.slot(op->cid, op->dest_oid);
+      if (!d_onode) {
+        const ghobject_t& dest_oid = i.get_oid(op->dest_oid);
+        if (auto cached = onodes.find_cross(cid, dest_oid); cached) {
+          d_onode = std::move(cached);
+          return OnodeManager::get_or_create_onode_iertr::now();
+        }
+        DEBUGT("op {}, get_onode dest oid={} ...",
+               *ctx.transaction, (uint32_t)op->op, dest_oid);
+        return onode_manager->get_or_create_onode(
+          *ctx.transaction, cid, dest_oid
+        ).si_then([&d_onode, &onodes, &cid, &dest_oid](auto target_onode) {
+          d_onode = target_onode;
+          onodes.put_cross(cid, dest_oid, d_onode);
+        });
+      }
     }
-  }).si_then([&ctx, &i, &onodes, op, &cid, oid_idx, dest_oid_idx, this, FNAME]() -> tm_ret {
+    return OnodeManager::get_or_create_onode_iertr::now();
+  }).si_then([&ctx, &i, &onodes, op, &cid, this, FNAME]() -> tm_ret {
     const ghobject_t& oid = i.get_oid(op->oid);
-    OnodeRef& onode = onodes[oid_idx];
+    OnodeRef& onode = onodes.slot(op->cid, op->oid);
     assert(onode);
     try {
       switch (op->op) {
@@ -2531,8 +2560,9 @@ SeaStore::Shard::_do_transaction_step(
       {
         DEBUGT("op REMOVE, oid={} ...", *ctx.transaction, oid);
         return _remove(ctx, cid, onode, oid
- ).si_then([&onode] {
+ ).si_then([&onode, &onodes, &cid, &oid] {
    onode.reset();
+   onodes.erase_cross(cid, oid);
  });
       }
       case Transaction::OP_CREATE:
@@ -2552,7 +2582,7 @@ SeaStore::Shard::_do_transaction_step(
                "TOUCH_TEMP",
                oid,
                dest_oid);
-        OnodeRef& d_onode = onodes[dest_oid_idx];
+        OnodeRef& d_onode = onodes.slot(op->cid, op->dest_oid);
         assert(d_onode);
         assert(d_onode->get_hobj() == dest_oid.hobj);
         assert(!dest_oid.hobj.is_temp());
@@ -2725,7 +2755,7 @@ SeaStore::Shard::_do_transaction_step(
       {
         DEBUGT("op CLONE, oid={}, dest oid={} ...",
                *ctx.transaction, oid, i.get_oid(op->dest_oid));
-	return _clone(ctx, *onode, *onodes[dest_oid_idx]);
+	return _clone(ctx, *onode, *onodes.slot(op->cid, op->dest_oid));
       }
       case Transaction::OP_CLONERANGE2:
       {
@@ -2738,7 +2768,7 @@ SeaStore::Shard::_do_transaction_step(
         return _clone_range(
           ctx,
           onode,
-          onodes[dest_oid_idx],
+          onodes.slot(op->cid, op->dest_oid),
           srcoff,
           len,
           dstoff);
@@ -2748,11 +2778,12 @@ SeaStore::Shard::_do_transaction_step(
         DEBUGT("op COLL_MOVE_RENAME, oid={}, dest oid={} ...",
                *ctx.transaction, oid, i.get_oid(op->dest_oid));
 	ceph_assert(op->cid == op->dest_cid);
-        auto &target_onode = onodes[dest_oid_idx];
+        auto &target_onode = onodes.slot(op->cid, op->dest_oid);
 	return _rename(
 	  ctx, cid, onode, target_onode
-	).si_then([&onode] {
+	).si_then([&onode, &onodes, &cid, &oid] {
 	  onode.reset();
+	  onodes.erase_cross(cid, oid);
 	});
       }
       default:

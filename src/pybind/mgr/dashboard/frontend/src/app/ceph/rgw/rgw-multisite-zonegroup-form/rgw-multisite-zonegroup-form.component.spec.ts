@@ -36,6 +36,42 @@ describe('RgwMultisiteZonegroupFormComponent', () => {
   it('should create', () => {
     expect(component).toBeTruthy();
   });
+  describe('master zonegroup per realm', () => {
+    beforeEach(() => {
+      component.action = 'create';
+      component.realmList = [
+        { id: 'realm-default', name: 'default-realm' },
+        { id: 'realm-new', name: 'qa-test' }
+      ] as any;
+      component.zonegroupList = [
+        { id: 'zg-1', name: 'zg1', is_master: true, realm_id: 'realm-default' }
+      ] as any;
+      component.defaultsInfo['defaultRealmName'] = 'default-realm';
+    });
+
+    it('should disable master when the selected realm already has a master zonegroup', () => {
+      component.onRealmChange('default-realm');
+      const control = component.multisiteZonegroupForm.get('master_zonegroup');
+      expect(component.disableMaster).toBe(true);
+      expect(control.value).toBe(false);
+      expect(control.disabled).toBe(true);
+    });
+
+    it('should force master for the first zonegroup of a realm without a master', () => {
+      component.onRealmChange('qa-test');
+      const control = component.multisiteZonegroupForm.get('master_zonegroup');
+      expect(component.disableMaster).toBe(false);
+      expect(control.value).toBe(true);
+      expect(control.disabled).toBe(true);
+    });
+
+    it('should re-evaluate master when the realm selection changes', () => {
+      component.onRealmChange('default-realm');
+      component.onRealmChange('qa-test');
+      expect(component.multisiteZonegroupForm.get('master_zonegroup').value).toBe(true);
+      expect(component.disableMaster).toBe(false);
+    });
+  });
 
   describe('submit form', () => {
     let notificationService: NotificationService;

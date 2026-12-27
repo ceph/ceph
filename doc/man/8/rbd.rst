@@ -708,8 +708,15 @@ Commands
   ``--expires-at`` to set the expiration time of an image after which
   it is allowed to be removed.
 
-:command:`trash purge` [*pool-name*]
-  Remove all expired images from trash.
+:command:`trash purge` [--expired-before <date>] [--threshold <fraction>] [*pool-name*]
+  Remove images from trash whose expiration time is at or before the cutoff.
+  Use ``--expired-before`` to set the cutoff. The cutoff defaults to the
+  current time.
+
+  Use ``--threshold`` to purge images based on pool data usage. Specify the
+  target usage as a fraction from 0.0 to 1.0 (for example, 0.8 for 80%).
+  Images may be purged before their expiration time. When ``--threshold``
+  is specified, ``--expired-before`` is ignored.
 
 :command:`trash restore` *image-id*  
   Restore an image from trash.

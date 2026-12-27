@@ -83,6 +83,9 @@
 %endif
 %endif
 %bcond_without crimson
+%bcond_without crimson_pgo
+%bcond_without crimson_lto
+%bcond_without crimson_o3
 %if 0%{?suse_version} || 0%{?openEuler}
 %bcond_with jaeger
 %else
@@ -1763,6 +1766,7 @@ env | sort
 # TODO: drop this step once we can use `cmake -B`
 mkdir -p %{_vpath_builddir}
 pushd %{_vpath_builddir}
+run_ceph_cmake() {
 cmake .. \
 %if 0%{?suse_version} == 1500
     -DCMAKE_C_COMPILER=gcc-11 \
@@ -1866,6 +1870,12 @@ cmake .. \
 %if 0%{with crimson}
     -DWITH_CRIMSON:BOOL=ON \
     -DWITH_JAEGER:BOOL=OFF \
+%if 0%{with crimson_o3}
+    -DWITH_CRIMSON_O3:BOOL=ON \
+%endif
+%if 0%{with crimson_lto}
+    -DWITH_CRIMSON_LTO:BOOL=ON \
+%endif
 %endif
     -DWITH_GRAFANA:BOOL=ON \
 %if %{with sccache}
@@ -1874,6 +1884,7 @@ cmake .. \
 %if 0%{with pypkg}
     -DWITH_PYPKG:BOOL=ON \
 %endif
+    "$@" \
 %if 0%{with cephadm_bundling}
 %if 0%{with cephadm_pip_deps}
     -DCEPHADM_BUNDLED_DEPENDENCIES=pip
@@ -1882,6 +1893,35 @@ cmake .. \
 %endif
 %else
     -DCEPHADM_BUNDLED_DEPENDENCIES=none
+%endif
+}
+
+%if 0%{with crimson} && 0%{with crimson_pgo}
+if echo "${CEPH_EXTRA_CMAKE_ARGS:-}" | grep -Eq 'CMAKE_BUILD_TYPE(:[A-Za-z]+)?=Debug'; then
+    echo "Skipping Crimson PGO+LTO+O3 on Debug build"
+    run_ceph_cmake \
+        -DWITH_CRIMSON_O3:BOOL=OFF \
+        -DWITH_CRIMSON_LTO:BOOL=OFF \
+        -DWITH_CRIMSON_PGO:STRING=OFF
+else
+    if [ -n "${CRIMSON_PGO_DIR:-}" ] && [ -d "${CRIMSON_PGO_DIR}" ]; then
+        echo "Using pre-collected Crimson PGO profile data from ${CRIMSON_PGO_DIR}"
+    else
+        CRIMSON_PGO_DIR="${PWD}/crimson-pgo-data"
+        run_ceph_cmake \
+            -DWITH_CRIMSON_PGO:STRING=GENERATE \
+            -DCRIMSON_PGO_DIR:PATH="${CRIMSON_PGO_DIR}"
+        cmake --build . --target \
+            crimson-osd ceph-mon ceph-authtool monmaptool rados ceph-conf cython_rados erasure_code_plugins \
+            -- %{_smp_mflags}
+        ../src/script/crimson-pgo-train.sh "${PWD}" "${CRIMSON_PGO_DIR}"
+    fi
+    run_ceph_cmake \
+        -DWITH_CRIMSON_PGO:STRING=USE \
+        -DCRIMSON_PGO_DIR:PATH="${CRIMSON_PGO_DIR}"
+fi
+%else
+run_ceph_cmake
 %endif
 
 %if %{with cmake_verbose_logging}

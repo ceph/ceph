@@ -36,13 +36,15 @@ seastar::future<> ConfigProxy::start()
     return seastar::make_ready_future<>();
   }
   // 'values' may have been modified in place (name, cluster) since the
-  // owner's cache was last emptied
+  // ctor and since the owner's cache was last emptied
+  local_values = *values;
   invalidate_cache();
   return container().invoke_on_others([this](auto& proxy) {
     return values.copy().then([config=local_config.get(),
 			       &proxy](auto foreign_values) {
       proxy.values.reset();
       proxy.values = std::move(foreign_values);
+      proxy.local_values = *proxy.values;
       proxy.remote_config = config;
       proxy.invalidate_cache();
       return seastar::make_ready_future<>();

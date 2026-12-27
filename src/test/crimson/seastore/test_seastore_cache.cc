@@ -342,3 +342,73 @@ TEST_F(cache_test_t, test_alloc_remapped_extent_unaligned_aborts)
     });
   }, "ceph_assert\\(remap_offset");
 }
+
+TEST_F(cache_test_t, test_delta_crc_check_option)
+{
+  run_async([this] {
+    auto verify_mode = [this](bool enabled) {
+      crimson::common::local_conf().set_val(
+        "seastore_delta_crc_check", enabled ? "true" : "false").get();
+      cache->close().unsafe_get();
+      cache.reset();
+      cache = std::make_unique<Cache>(*epm, 0);
+      cache->init();
+      {
+        auto t = get_transaction();
+        with_trans_intr(*t, [&](auto &trans) {
+          return cache->mkfs(trans);
+        }).unsafe_get();
+        submit_transaction(std::move(t)).get();
+      }
+
+      paddr_t addr;
+      checksum_t csum1 = CRC_NULL;
+      {
+        auto t = get_transaction();
+        auto extent = cache->alloc_new_non_data_extent<TestBlockPhysical>(
+          *t,
+          TestBlockPhysical::SIZE,
+          {placement_hint_t::HOT, 0});
+        extent->set_contents('a');
+        csum1 = extent->calc_crc32c();
+        submit_transaction(std::move(t)).get();
+        addr = extent->get_paddr();
+      }
+      {
+        auto t = get_transaction();
+        auto extent = get_extent<TestBlockPhysical>(
+          *t,
+          addr,
+          TestBlockPhysical::SIZE).unsafe_get();
+        extent = cache->duplicate_for_write(*t, extent)->cast<TestBlockPhysical>();
+        extent->set_contents('b');
+        auto csum2 = extent->calc_crc32c();
+        ASSERT_NE(csum1, csum2);
+
+        auto record = cache->prepare_record(*t, JOURNAL_SEQ_NULL, JOURNAL_SEQ_NULL);
+        bool found = false;
+        for (const auto &d : record.deltas) {
+          if (d.type == extent_types_t::TEST_BLOCK_PHYSICAL && d.paddr == addr) {
+            found = true;
+            if (enabled) {
+              ASSERT_EQ(d.prev_crc, csum1);
+              ASSERT_EQ(d.final_crc, csum2);
+            } else {
+              ASSERT_EQ(d.prev_crc, CRC_NULL);
+              ASSERT_EQ(d.final_crc, CRC_NULL);
+            }
+          }
+        }
+        ASSERT_TRUE(found);
+        cache->complete_commit(*t, current, seq);
+      }
+    };
+
+    auto restore = seastar::defer([] {
+      crimson::common::local_conf().set_val(
+        "seastore_delta_crc_check", "false").get();
+    });
+    verify_mode(false);
+    verify_mode(true);
+  });
+}

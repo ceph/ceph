@@ -23,6 +23,9 @@ target_link_libraries(perf-crimson-msgr crimson)
 
 add_executable(perf-async-msgr perf_async_msgr.cc)
 target_link_libraries(perf-async-msgr ceph-common global ${ALLOC_LIBS})
+if(CRIMSON_OPT_LINK_OPTIONS)
+  target_link_options(perf-async-msgr PRIVATE ${CRIMSON_OPT_LINK_OPTIONS})
+endif()
 
 add_executable(perf-staged-fltree perf_staged_fltree.cc)
 if(WITH_TESTS)

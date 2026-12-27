@@ -43,6 +43,7 @@
 #include "crimson/osd/backfill_state.h"
 #include "crimson/osd/backoff.h"
 #include "crimson/osd/pg_interval_interrupt_condition.h"
+#include "crimson/osd/projected_log.h"
 #include "crimson/osd/ops_executer.h"
 #include "crimson/osd/osd_operations/client_request.h"
 #include "crimson/osd/osd_operations/logmissing_request.h"
@@ -565,7 +566,7 @@ public:
   void check_blocklisted_watchers() final;
   void clear_primary_state() final {
     recovery_finisher = nullptr;
-    projected_log = PGLog::IndexedLog();
+    projected_log.clear();
     snap_trimq_repeat.clear();
     // as the classic OSD: on a new interval, and when no longer primary
     release_pg_backoffs();
@@ -758,19 +759,31 @@ public:
     void rollback(const pg_log_entry_t &entry) override {
       // TODO
     }
-    void rollforward(const pg_log_entry_t &entry) override {
-      // TODO
-    }
-    void trim(const pg_log_entry_t &entry) override {
-      // TODO
-    }
-    void trim_after_remove(const pg_log_entry_t &entry) override {
-      // TODO
-    }
+    void rollforward(const pg_log_entry_t &entry) override;
+    void trim(const pg_log_entry_t &entry) override;
+    void trim_after_remove(const pg_log_entry_t &entry) override;
     void partial_write(pg_info_t *info,
                        eversion_t previous_version,
                        const pg_log_entry_t &entry
       ) override;
+
+    // the backend interface of the visitors in osd/PGLogTrimmer.h
+    PG *get_parent() {
+      return pg;
+    }
+    void trim_rollback_object(
+      const hobject_t &hoid,
+      version_t gen,
+      ceph::os::Transaction *t);
+    const ECUtil::stripe_info_t &ec_get_sinfo();
+    std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid);
+    bool remove_ec_omap_journal_entry(
+      const hobject_t &hoid,
+      const ECOmapJournalEntry &entry);
+    void omap_trim_delete_from_journal(
+      const hobject_t &hoid,
+      const version_t version);
+    bool object_exists(const ghobject_t &oid);
   };
   PGLog::LogEntryHandlerRef get_log_handler(
     ceph::os::Transaction &t) final {
@@ -1217,13 +1230,16 @@ public:
   void clear_publish_stats() final;
   /// the stats last published by this PG, or nullopt if there are none
   /// (e.g. at the start of a new interval, before peering publishes them)
-  std::optional<pg_stat_t> get_stats() const;
+  std::optional<pg_stat_t> get_stats();
   void apply_stats(
     const hobject_t &soid,
     const object_stat_sum_t &delta_stats) final;
 
 private:
   std::optional<pg_stat_t> pg_stats;
+  bool stats_publish_dirty = false;
+  seastar::lowres_clock::time_point last_stats_publish =
+    seastar::lowres_clock::time_point::min();
   DynamicPerfStats dp_stats;
 
 public:
@@ -1332,7 +1348,7 @@ public:
     const eversion_t version;
     const int err;
   };
-  PGLog::IndexedLog projected_log;
+  ProjectedLog projected_log;
   interruptible_future<std::optional<complete_op_t>>
   already_complete(const osd_reqid_t& reqid);
   bool check_in_progress_op(

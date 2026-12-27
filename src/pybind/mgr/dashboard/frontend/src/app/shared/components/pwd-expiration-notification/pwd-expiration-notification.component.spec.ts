@@ -1,4 +1,4 @@
-import { HttpClientTestingModule } from '@angular/common/http/testing';
+import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { Component } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Routes } from '@angular/router';
@@ -103,5 +103,15 @@ describe('PwdExpirationNotificationComponent', () => {
       component.ngOnInit();
       expect(component['expirationDays']).toBeUndefined();
     });
+  });
+
+  it('should cancel the pending settings request on destroy', () => {
+    fixture = TestBed.createComponent(PwdExpirationNotificationComponent);
+    fixture.detectChanges();
+    const request = TestBed.inject(HttpTestingController).expectOne('ui-api/standard_settings');
+
+    fixture.destroy();
+
+    expect(request.cancelled).toBe(true);
   });
 });

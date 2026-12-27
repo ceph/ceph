@@ -82,7 +82,7 @@ struct PGFacade final : BackfillState::PGFacade {
     return pg.projected_last_update;
   }
 
-  const PGLog::IndexedLog& get_projected_log() const override {
+  const ProjectedLog& get_projected_log() const override {
     return pg.projected_log;
   }
 

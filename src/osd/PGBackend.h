@@ -628,6 +628,9 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      version_t gen,
      ObjectStore::Transaction *t);
 
+   /// Whether the object is in the store
+   bool object_exists(const ghobject_t &oid);
+
    /// Std::list objects in collection
    int objects_list_partial(
      const hobject_t &begin,

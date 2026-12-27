@@ -217,6 +217,71 @@ class TestClientRecovery(CephFSTestCase):
         self.mount_a.mount_wait()
         self.mount_a.create_destroy()
 
+    def test_session_kill_in_rejoin(self):
+        """
+        That killing a client session while the MDS sits in up:rejoin does
+        not break the size recovery of a file that client had a cap on.
+        """
+
+        # mount_a writes the file and then goes away, so the file needs
+        # recovery after a failover. mount_b only holds a cap on it.
+        writer = self.mount_a.open_background()
+        self.mount_b.wait_for_visible()
+        reader = self.mount_b.open_background(write=False)
+
+        writer_id = self.mount_a.get_global_id()
+        reader_id = self.mount_b.get_global_id()
+        ino = self.mount_b.path_to_ino("background_file")
+
+        def dump_inode(mds_id=None):
+            return self.fs.mds_asok(['dump', 'inode', hex(ino)], mds_id=mds_id)
+
+        def client_ranges(mds_id=None):
+            return [r['client'] for r in dump_inode(mds_id)['client_ranges']]
+
+        def filelock_state(mds_id=None):
+            # a lock that is in sync and not held isn't dumped at all
+            return dump_inode(mds_id)['filelock'].get('state', 'sync')
+
+        # the writer's range has to be in the journal before the MDS goes
+        self.wait_until_true(lambda: writer_id in client_ranges(), timeout=30)
+
+        self.mount_a.suspend_netns()
+        try:
+            self.fs.fail()
+
+            # Keep the MDS in up:rejoin once identify_files_to_recover() has
+            # put the filelock in LOCK_PRE_SCAN, so that the kill gets in
+            # before it asks for up:active.
+            rejoin_hold = 30
+            self.config_set('mds', 'mds_debug_rejoin_ack_delay', rejoin_hold)
+            self.fs.set_joinable()
+
+            # the writer never reconnects, so wait out the reconnect timeout
+            self.fs.wait_for_state('up:rejoin', reject='up:active',
+                                   timeout=MDS_RESTART_GRACE + self.mds_reconnect_timeout * 2)
+            mds_id = self.fs.get_rank()['name']
+            # LOCK_PRE_SCAN is dumped as "*->scan"
+            self.wait_until_true(lambda: filelock_state(mds_id) == '*->scan',
+                                 timeout=30)
+            # default eviction: blocklist the client, then kill the session
+            self.fs.mds_asok(['session', 'kill', "%s" % reader_id], mds_id=mds_id)
+            self.assertEqual(self.fs.get_rank()['state'], 'up:rejoin',
+                             "session kill did not make it before up:active")
+            self.assertEqual(filelock_state(mds_id), '*->scan',
+                             "the session kill moved the filelock out of LOCK_PRE_SCAN")
+
+            self.fs.wait_for_state('up:active',
+                                   timeout=MDS_RESTART_GRACE + rejoin_hold)
+            # The same MDS should recover the file and drop the writer's
+            # range. If it asserted in recovery_done() it won't answer.
+            self.wait_until_true(lambda: not client_ranges(mds_id), timeout=60)
+        finally:
+            self.mount_a.resume_netns() # otherwise the background proc is unkillable
+
+        self.mount_a._kill_background(writer)
+        self.mount_b.kill_background(reader)
+
     def _test_stale_caps(self, write):
         session_timeout = self.fs.get_var("session_timeout")
 

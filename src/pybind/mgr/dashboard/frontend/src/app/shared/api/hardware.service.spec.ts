@@ -117,5 +117,17 @@ describe('HardwareService', () => {
         false
       );
     });
+
+    it('should suppress the error notification when the cephadm module is missing', async () => {
+      const errorResp = { status: 404, preventDefault: jest.fn() };
+      getConfig.mockReturnValue(throwError(() => errorResp));
+
+      const service = createService();
+
+      await expect(service.isHardwareMonitoringEnabled$.pipe(take(1)).toPromise()).resolves.toBe(
+        false
+      );
+      expect(errorResp.preventDefault).toHaveBeenCalled();
+    });
   });
 });

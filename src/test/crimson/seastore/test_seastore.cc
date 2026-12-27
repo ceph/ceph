@@ -1973,6 +1973,115 @@ TEST_P(seastore_test_t, batch_tree_growth_many_collections)
   });
 }
 
+TEST_P(seastore_test_t, batch_same_object_multi_txn)
+{
+  run_async([this] {
+    const auto oid = make_oid(0);
+    std::vector<CTransaction> txns;
+    // Txn 0 runs solo to hold the batch gate while txns 1..3 queue together.
+    txns.push_back(make_write_txn(coll_name, make_oid(99), 4096, 'z'));
+    {
+      CTransaction t;
+      bufferlist d1;
+      d1.append(std::string(4096, 'a'));
+      t.write(coll_name, oid, 0, d1.length(), d1);
+      bufferlist v1;
+      v1.append("v1");
+      t.setattr(coll_name, oid, "k1", v1);
+      txns.push_back(std::move(t));
+    }
+    {
+      CTransaction t;
+      bufferlist d2;
+      d2.append(std::string(4096, 'b'));
+      t.write(coll_name, oid, 4096, d2.length(), d2);
+      bufferlist v2;
+      v2.append("v2");
+      t.setattr(coll_name, oid, "k2", v2);
+      txns.push_back(std::move(t));
+    }
+    {
+      CTransaction t;
+      bufferlist v1_new;
+      v1_new.append("v1_updated");
+      t.setattr(coll_name, oid, "k1", v1_new);
+      std::map<std::string, bufferlist> omap_vals;
+      omap_vals["ok1"].append("ov1");
+      t.omap_setkeys(coll_name, oid, omap_vals);
+      txns.push_back(std::move(t));
+    }
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 2u);
+
+    auto ret = sharded_seastore->read(coll, oid, 0, 8192).unsafe_get();
+    bufferlist expected;
+    expected.append(std::string(4096, 'a'));
+    expected.append(std::string(4096, 'b'));
+    EXPECT_EQ(ret, expected);
+
+    auto attrs = sharded_seastore->get_attrs(coll, oid).unsafe_get();
+    bufferlist exp_k1, exp_k2;
+    exp_k1.append("v1_updated");
+    exp_k2.append("v2");
+    ASSERT_TRUE(attrs.contains("k1"));
+    ASSERT_TRUE(attrs.contains("k2"));
+    EXPECT_EQ(bufferlist{attrs.at("k1")}, exp_k1);
+    EXPECT_EQ(bufferlist{attrs.at("k2")}, exp_k2);
+
+    auto omap_ret = sharded_seastore->omap_get_values(
+      coll, oid, std::set<std::string>{"ok1"}).unsafe_get();
+    bufferlist exp_ov1;
+    exp_ov1.append("ov1");
+    ASSERT_EQ(omap_ret.size(), 1u);
+    EXPECT_EQ(omap_ret.at("ok1"), exp_ov1);
+  });
+}
+
+TEST_P(seastore_test_t, batch_remove_and_recreate_same_object)
+{
+  run_async([this] {
+    const auto oid = make_oid(0);
+    {
+      CTransaction t;
+      bufferlist d0;
+      d0.append(std::string(4096, 'x'));
+      t.write(coll_name, oid, 0, d0.length(), d0);
+      bufferlist old_v;
+      old_v.append("old_val");
+      t.setattr(coll_name, oid, "old_key", old_v);
+      do_transaction(std::move(t));
+    }
+
+    std::vector<CTransaction> txns;
+    // Txn 0 holds the gate so remove + recreate execute in one batch.
+    txns.push_back(make_write_txn(coll_name, make_oid(99), 4096, 'z'));
+    {
+      CTransaction t;
+      t.remove(coll_name, oid);
+      txns.push_back(std::move(t));
+    }
+    {
+      CTransaction t;
+      bufferlist d1;
+      d1.append(std::string(4096, 'y'));
+      t.create(coll_name, oid);
+      t.write(coll_name, oid, 0, d1.length(), d1);
+      bufferlist new_v;
+      new_v.append("new_val");
+      t.setattr(coll_name, oid, "new_key", new_v);
+      txns.push_back(std::move(t));
+    }
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 2u);
+
+    check_contents(oid, 4096, 'y');
+    auto attrs = sharded_seastore->get_attrs(coll, oid).unsafe_get();
+    EXPECT_FALSE(attrs.contains("old_key"));
+    ASSERT_TRUE(attrs.contains("new_key"));
+    bufferlist exp_new;
+    exp_new.append("new_val");
+    EXPECT_EQ(bufferlist{attrs.at("new_key")}, exp_new);
+  });
+}
+
 TEST_P(seastore_test_t, fiemap_empty)
 {
   run_async([this] {
@@ -2117,6 +2226,33 @@ TEST_P(seastore_test_t, clone_range)
     test_obj5.clone_range(*sharded_seastore, test_obj1, 2048, (1 << 18), 2048);
     std::cout << "seastore_test_t.clone_range 7 clone_range" << std::endl;
     test_obj5.read(*sharded_seastore, 0, (1 << 18) + 2048);
+  });
+}
+
+// A generation of the same hobject shares local_object_id and stays an
+// indirect clone. A different object does not: an indirect entry stores
+// only a local_clone_id and cannot name another object id, which is what
+// aborts EC rollback clone_range (tracker 83535). That clone must copy.
+TEST_P(seastore_test_t, clone_range_other_object)
+{
+  run_async([this] {
+    auto &head = get_object(make_oid(0));
+    head.write(*sharded_seastore, 0, 0x21000, 'x');
+
+    ghobject_t gen_oid = head.oid;
+    gen_oid.generation = 8;
+    auto &gen = get_object(gen_oid);
+    gen.clone_range(*sharded_seastore, head, 0, 0x21000, 0);
+    gen.read(*sharded_seastore, 0, 0x21000);
+
+    // Overwriting the head must leave the rollback copy unchanged.
+    head.write(*sharded_seastore, 0, 4096, 'y');
+    gen.read(*sharded_seastore, 0, 0x21000);
+
+    auto &other = get_object(make_oid(1));
+    other.write(*sharded_seastore, 0, 16384, 'z');
+    other.clone_range(*sharded_seastore, head, 4096, 8192, 4096);
+    other.read(*sharded_seastore, 0, 16384);
   });
 }
 

@@ -276,6 +276,39 @@ function TEST_scrub_purged_snaps_command() {
     test "$(count_scrubs_done $dir 0)" = 2 || return 1
 }
 
+# the 'scrub_purged_snaps' command fails if the OSD shuts down before the
+# scrub is done
+function TEST_scrub_purged_snaps_command_shutdown() {
+    local dir=$1
+    local out=$dir/scrub_command.out
+
+    run_mon $dir a --osd_pool_default_size=1 --mon_allow_pool_size_one=true || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 --debug_osd=10 --osd_fast_shutdown=false || return 1
+    create_pool $POOL 8 8 || return 1
+    wait_for_clean || return 1
+    # the scrub started by the OSD itself must be done: the command is
+    # refused while that one is running
+    wait_for_osd_log $dir 0 "scrub_purged_snaps done$" 60 || return 1
+
+    # only the scrub of the command is a long one
+    ceph tell osd.0 config set osd_debug_purged_snaps_scrub_delay 600 || return 1
+    # via the admin socket: the reply to a 'tell' may be lost when the OSD
+    # closes its connections. Note that the admin socket does not pass the
+    # return code. It is only part of the output.
+    CEPH_ARGS='' ceph --admin-daemon $(get_asok_path osd.0) \
+      scrub_purged_snaps > $out 2>&1 &
+    local pid=$!
+    wait_for_osd_log $dir 0 "scrub_purged_snaps delaying" 60 || return 1
+
+    kill_daemons $dir TERM osd.0 >&2 || return 1
+    wait $pid
+    cat $out >&2
+    grep -q "scrub_purged_snaps aborted" $dir/osd.0.log || return 1
+    grep -q "ERROR: (108)" $out || return 1
+    grep -q "scrub did not complete" $out || return 1
+}
+
 main osd-purged-snaps "$@"
 
 # Local Variables:

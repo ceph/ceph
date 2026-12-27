@@ -828,6 +828,7 @@ class TestNFS(MgrTestCase):
                     {
                         "hostname": self._sys_cmd(['hostname']).decode("utf-8").strip(),
                         "port": 2049,
+                        "monitoring_port": 9587,
                         "status": "running"
                     }
                 ],
@@ -835,6 +836,7 @@ class TestNFS(MgrTestCase):
                 "enable_nfsv3": False,
                 "enable_rdma": False,
                 "enable_nfs_metrics": False,
+                "port": 2049,
                 "virtual_ip": None,
             }
         }

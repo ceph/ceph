@@ -3346,7 +3346,10 @@ will start to track new ops received afterwards.";
       queued = queue_purged_snaps_scrub(&scrub_done);
     }
     if (queued) {
-      scrub_done.wait();
+      ret = scrub_done.wait();
+      if (ret < 0) {
+        ss << "the purged_snaps scrub did not complete: the OSD is stopping";
+      }
     } else {
       ret = -EBUSY;
       ss << "a purged_snaps scrub is already running, or the OSD is stopping";
@@ -7624,9 +7627,9 @@ bool OSD::queue_purged_snaps_scrub(Context *on_finish)
   purged_snaps_scrub_running = true;
   purged_snaps_scrub_finisher.queue(new LambdaContext(
     [this, on_finish](int) {
-      scrub_purged_snaps();
+      const int r = scrub_purged_snaps();
       if (on_finish) {
-	on_finish->complete(0);
+        on_finish->complete(r);
       }
     }));
   return true;
@@ -7645,7 +7648,7 @@ void OSD::stop_purged_snaps_scrub()
   dout(10) << __func__ << " done" << dendl;
 }
 
-void OSD::scrub_purged_snaps()
+int OSD::scrub_purged_snaps()
 {
   dout(10) << __func__ << dendl;
   std::unique_lock l{osd_lock};
@@ -7655,7 +7658,7 @@ void OSD::scrub_purged_snaps()
     purged_snaps_scrub_running = false;
   });
   if (is_stopping()) {
-    return;
+    return -ESHUTDOWN;
   }
   SnapMapper::Scrubber s(cct, store.get(), service.meta_ch,
 			 make_snapmapper_oid(),
@@ -7679,7 +7682,7 @@ void OSD::scrub_purged_snaps()
     // stray results are incomplete, and the PGs are about to be shut down
     dout(10) << __func__ << " aborted" << dendl;
     l.lock();
-    return;
+    return -ESHUTDOWN;
   }
   if (s.stray.size()) {
     clog->debug() << "purged_snaps scrub found " << s.stray.size() << " strays";
@@ -7721,7 +7724,7 @@ void OSD::scrub_purged_snaps()
   }
   l.lock();
   if (is_stopping()) {
-    return;
+    return -ESHUTDOWN;
   }
   dout(10) << __func__ << " done queueing pgs, updating superblock" << dendl;
   ObjectStore::Transaction t;
@@ -7733,6 +7736,7 @@ void OSD::scrub_purged_snaps()
     maybe_send_beacon();
   }
   dout(10) << __func__ << " done" << dendl;
+  return 0;
 }
 
 void OSD::probe_smart(const string& only_devid, ostream& ss)

@@ -1,5 +1,7 @@
 import { Component, OnDestroy, OnInit } from '@angular/core';
 
+import { Subscription } from 'rxjs';
+
 import { SettingsService } from '~/app/shared/api/settings.service';
 import { CdPwdExpirationSettings } from '~/app/shared/models/cd-pwd-expiration-settings';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
@@ -15,6 +17,7 @@ export class PwdExpirationNotificationComponent implements OnInit, OnDestroy {
   expirationDays: number;
   pwdExpirationSettings: CdPwdExpirationSettings;
   displayNotification = false;
+  private subs = new Subscription();
 
   constructor(
     private settingsService: SettingsService,
@@ -22,24 +25,27 @@ export class PwdExpirationNotificationComponent implements OnInit, OnDestroy {
   ) {}
 
   ngOnInit() {
-    this.settingsService.getStandardSettings().subscribe((pwdExpirationSettings) => {
-      this.pwdExpirationSettings = new CdPwdExpirationSettings(pwdExpirationSettings);
-      const pwdExpirationDate = this.authStorageService.getPwdExpirationDate();
-      if (pwdExpirationDate) {
-        this.expirationDays = this.getExpirationDays(pwdExpirationDate);
-        if (this.expirationDays <= this.pwdExpirationSettings.pwdExpirationWarning2) {
-          this.alertType = 'danger';
-        } else {
-          this.alertType = 'warning';
+    this.subs.add(
+      this.settingsService.getStandardSettings().subscribe((pwdExpirationSettings) => {
+        this.pwdExpirationSettings = new CdPwdExpirationSettings(pwdExpirationSettings);
+        const pwdExpirationDate = this.authStorageService.getPwdExpirationDate();
+        if (pwdExpirationDate) {
+          this.expirationDays = this.getExpirationDays(pwdExpirationDate);
+          if (this.expirationDays <= this.pwdExpirationSettings.pwdExpirationWarning2) {
+            this.alertType = 'danger';
+          } else {
+            this.alertType = 'warning';
+          }
+          this.displayNotification =
+            this.expirationDays <= this.pwdExpirationSettings.pwdExpirationWarning1;
+          this.authStorageService.isPwdDisplayedSource.next(this.displayNotification);
         }
-        this.displayNotification =
-          this.expirationDays <= this.pwdExpirationSettings.pwdExpirationWarning1;
-        this.authStorageService.isPwdDisplayedSource.next(this.displayNotification);
-      }
-    });
+      })
+    );
   }
 
   ngOnDestroy() {
+    this.subs.unsubscribe();
     this.authStorageService.isPwdDisplayedSource.next(false);
   }
 

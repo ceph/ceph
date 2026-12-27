@@ -1036,9 +1036,9 @@ class RgwClient(RestClient):
         :type bucket_name: str
         :param mode: The lock mode, e.g. `COMPLIANCE` or `GOVERNANCE`.
         :type mode: str
-        :param retention_period_days:
+        :param retention_period_days: `0` means no default retention period.
         :type retention_period_days: int
-        :param retention_period_years:
+        :param retention_period_years: `0` means no default retention period.
         :type retention_period_years: int
         :rtype: None
         """
@@ -1062,17 +1062,19 @@ class RgwClient(RestClient):
         enabled_element = ET.SubElement(locking_configuration,
                                         'ObjectLockEnabled')
         enabled_element.text = 'Enabled'  # Locking can't be disabled.
-        rule_element = ET.SubElement(locking_configuration, 'Rule')
-        default_retention_element = ET.SubElement(rule_element,
-                                                  'DefaultRetention')
-        mode_element = ET.SubElement(default_retention_element, 'Mode')
-        mode_element.text = mode.upper()
-        if retention_period_days:
-            days_element = ET.SubElement(default_retention_element, 'Days')
-            days_element.text = str(retention_period_days)
-        if retention_period_years:
-            years_element = ET.SubElement(default_retention_element, 'Years')
-            years_element.text = str(retention_period_years)
+        # RGW rejects a rule without a retention period, so omit it.
+        if retention_period_days or retention_period_years:
+            rule_element = ET.SubElement(locking_configuration, 'Rule')
+            default_retention_element = ET.SubElement(rule_element,
+                                                      'DefaultRetention')
+            mode_element = ET.SubElement(default_retention_element, 'Mode')
+            mode_element.text = mode.upper()
+            if retention_period_days:
+                days_element = ET.SubElement(default_retention_element, 'Days')
+                days_element.text = str(retention_period_days)
+            if retention_period_years:
+                years_element = ET.SubElement(default_retention_element, 'Years')
+                years_element.text = str(retention_period_years)
 
         data = ET.tostring(locking_configuration, encoding='unicode')
 
@@ -1243,23 +1245,27 @@ class RgwClient(RestClient):
             raise DashboardException(e)
 
     def perform_validations(self, retention_period_days, retention_period_years, mode):
+        is_unspecified = all(period in (None, '')
+                             for period in (retention_period_days, retention_period_years))
         try:
             retention_period_days = int(retention_period_days) if retention_period_days else 0
             retention_period_years = int(retention_period_years) if retention_period_years else 0
             if retention_period_days < 0 or retention_period_years < 0:
                 raise ValueError
         except (TypeError, ValueError):
-            msg = "Retention period must be a positive integer."
+            msg = "Retention period must be a non-negative integer."
             raise DashboardException(msg=msg, component='rgw')
         if retention_period_days and retention_period_years:
             # https://docs.aws.amazon.com/AmazonS3/latest/API/archive-RESTBucketPUTObjectLockConfiguration.html
             msg = "Retention period requires either Days or Years. "\
                 "You can't specify both at the same time."
             raise DashboardException(msg=msg, component='rgw')
-        if not retention_period_days and not retention_period_years:
+        if is_unspecified:
             msg = "Retention period requires either Days or Years. "\
                 "You must specify at least one."
             raise DashboardException(msg=msg, component='rgw')
+        if not retention_period_days and not retention_period_years:
+            return 0, 0
         if not isinstance(mode, str) or mode.upper() not in ['COMPLIANCE', 'GOVERNANCE']:
             msg = "Retention mode must be either COMPLIANCE or GOVERNANCE."
             raise DashboardException(msg=msg, component='rgw')

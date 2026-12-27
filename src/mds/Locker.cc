@@ -1318,7 +1318,8 @@ void Locker::eval_gather(SimpleLock *lock, bool first, bool *pneed_issue, MDSCon
 		 (~lock->gcaps_allowed(CAP_LONER, next) & loner_issued) == 0 &&
 		 (~lock->gcaps_allowed(CAP_XLOCKER, next) & xlocker_issued) == 0)) &&
       lock->get_state() != LOCK_SYNC_MIX2 &&  // these states need an explicit trigger from the auth mds
-      lock->get_state() != LOCK_MIX_SYNC2
+      lock->get_state() != LOCK_MIX_SYNC2 &&
+      lock->get_state() != LOCK_PRE_SCAN      // waits for file_recover(), see identify_files_to_recover()
       ) {
     dout(7) << "eval_gather finished gather on " << *lock
 	    << " on " << *lock->get_parent() << dendl;

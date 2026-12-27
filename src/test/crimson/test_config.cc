@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <vector>
 #include <seastar/core/app-template.hh>
+#include <seastar/core/coroutine.hh>
 #include <seastar/core/sharded.hh>
 #include <seastar/core/smp.hh>
 #include "common/ceph_argparse.h"
@@ -243,6 +244,53 @@ static seastar::future<> test_hashed_keys()
   });
 }
 
+// A cls method keeps the reference from cls_get_config_values() across a
+// wait. The values it refers to must stay at the same address and get every
+// change, legacy members included, made from any shard.
+static seastar::future<> test_local_values()
+{
+  const std::string bool_option =
+    "rgw_bucket_index_transaction_instrumentation";
+  auto& sharded = crimson::common::sharded_conf();
+  co_await sharded.start(EntityName{}, "ceph"sv);
+  std::exception_ptr ep;
+  try {
+    co_await sharded.invoke_on(0, &Config::start);
+    if (seastar::this_smp_shard_count() < 2) {
+      throw std::runtime_error("test_local_values requires --smp >= 2");
+    }
+    const auto addrs = co_await sharded.map([](Config& config) {
+      return &config.get_local_values();
+    });
+    auto check = [&sharded, addrs](bool expected) {
+      return sharded.invoke_on_all([addrs, expected](Config& config) {
+        const auto& values = config.get_local_values();
+        if (&values != addrs[seastar::this_shard_id()]) {
+          throw std::runtime_error("local values moved");
+        }
+        if (values.rgw_bucket_index_transaction_instrumentation != expected ||
+            config->rgw_bucket_index_transaction_instrumentation != expected) {
+          throw std::runtime_error("local values don't match the config");
+        }
+      });
+    };
+    co_await check(false);
+    // from a shard that does not own the values
+    co_await sharded.invoke_on(1, [&bool_option](Config& config) {
+      return config.set_val(bool_option, "true");
+    });
+    co_await check(true);
+    co_await crimson::common::local_conf().set_val(bool_option, "false");
+    co_await check(false);
+  } catch (...) {
+    ep = std::current_exception();
+  }
+  co_await sharded.stop();
+  if (ep) {
+    std::rethrow_exception(ep);
+  }
+}
+
 int main(int argc, char** argv)
 {
   seastar::app_template app{get_smp_opts_from_ctest()};
@@ -251,6 +299,8 @@ int main(int argc, char** argv)
       return test_parse_argv();
     }).then([] {
       return test_hashed_keys();
+    }).then([] {
+      return test_local_values();
     }).then([] {
       std::cout << "All tests succeeded" << std::endl;
     }).handle_exception([] (auto eptr) {

@@ -29,6 +29,7 @@
 #include "erasure-code/ErasureCodePlugin.h"
 #include "OSDMap.h"
 #include "PGLog.h"
+#include "PGLogTrimmer.h"
 #include "common/LogClient.h"
 #include "messages/MOSDPGRecoveryDelete.h"
 #include "messages/MOSDPGRecoveryDeleteReply.h"
@@ -339,170 +340,27 @@ void PGBackend::rollback(
   t->append(vis.t);
 }
 
-struct TrimmerPostRemove : public ObjectModDesc::Visitor {
-  const hobject_t &soid;
-  PGBackend *pg;
-  ObjectStore::Transaction *t;
-  const pg_log_entry_t &entry;
-  TrimmerPostRemove(
-    PGBackend *pg,
-    ObjectStore::Transaction *t,
-    const pg_log_entry_t &entry)
-    : soid(entry.soid), pg(pg), t(t), entry(entry) {}
-  void rmobject(version_t old_version) override {
-    pg->trim_rollback_object(
-      soid,
-      old_version,
-      t);
-
-    if (pg->get_parent()->get_pool().allows_ecoptimizations()
-        && pg->get_parent()->get_pool().supports_omap()) {
-      pg->omap_trim_delete_from_journal(soid, old_version);
-    }
-  }
-  // try_rmobject defaults to rmobject
-  void rollback_extents(
-    const version_t gen,
-    const std::vector<std::pair<uint64_t, uint64_t>> &extents,
-    const uint64_t object_size,
-    const std::vector<shard_id_set> &shards) override {
-    auto dpp = pg->get_parent()->get_dpp();
-    const shard_id_t rel_shard = pg->get_parent()->get_pool().get_relative_shard(
-      pg->get_parent()->whoami_shard().shard);
-    ceph_assert(shards.empty() || shards.size() == extents.size());
-    for (unsigned int i = 0; i < extents.size(); i++) {
-      if (shards.empty() ||
-	  shards[i].empty() ||
-          shards[i].contains(rel_shard)) {
-        ldpp_dout(dpp, 30) << __func__ << " trim " << shards << " "
-			   << pg->get_parent()->whoami_shard().shard << dendl;
-        pg->trim_rollback_object(
-          soid,
-          gen,
-          t);
-	break;
-      } else {
-	ldpp_dout(dpp, 20) << __func__ << " skipping trim " << shards << " "
-			   << pg->get_parent()->whoami_shard().shard << dendl;
-      }
-    }
-  }
-};
-
-struct Trimmer : TrimmerPostRemove {
-  Trimmer(
-    PGBackend *pg,
-    ObjectStore::Transaction *t,
-    const pg_log_entry_t &entry)
-    : TrimmerPostRemove(pg, t, entry) {}
-  void ec_omap(bool clear_omap, std::optional<ceph::buffer::list> omap_header,
-    std::vector<std::pair<OmapUpdateType, ceph::buffer::list>> &omap_updates) override
-  {
-    ceph_assert(pg->get_parent()->get_pool().allows_ecoptimizations());
-    ceph_assert(pg->get_parent()->get_pool().supports_omap());
-
-    auto shard = pg->get_parent()->whoami_shard().shard;
-    spg_t spg = pg->get_parent()->whoami_spg_t();
-    auto sinfo = pg->ec_get_sinfo();
-    const auto [gen, lost_delete] = pg->omap_get_generation(soid);
-
-    if (!sinfo.is_nonprimary_shard(shard)) {
-      // If lost_delete is true, check if the object exists before performing updates
-      bool should_update = true;
-      if (lost_delete) {
-        struct stat st;
-        int r = pg->store->stat(
-          pg->ch,
-          ghobject_t(soid, gen, shard),
-          &st,
-          true);
-        if (r != 0) {
-          // Object doesn't exist on this shard, skip the update
-          should_update = false;
-        }
-      }
-
-      if (should_update) {
-        if (omap_header) {
-          t->omap_setheader(
-            coll_t(spg),
-            ghobject_t(soid, gen, shard),
-            *(omap_header));
-        }
-
-        if (clear_omap) {
-          t->omap_clear(
-            coll_t(spg),
-            ghobject_t(soid, gen, shard));
-        }
-
-        for (auto &&up: omap_updates) {
-          switch (up.first) {
-            case OmapUpdateType::Remove:
-              t->omap_rmkeys(
-                coll_t(spg),
-                ghobject_t(soid, gen, shard),
-                up.second);
-              break;
-            case OmapUpdateType::Insert:
-              t->omap_setkeys(
-                coll_t(spg),
-                ghobject_t(soid, gen, shard),
-                up.second);
-              break;
-            case OmapUpdateType::RemoveRange:
-              t->omap_rmkeyrange(
-                coll_t(spg),
-                ghobject_t(soid, gen, shard),
-                up.second);
-              break;
-          }
-        }
-      }
-    }
-
-    // Only remove journal entry if generation is NO_GEN (object not deleted)
-    // If gen != NO_GEN, the object has been deleted and journal was already cleared
-    if (gen == ghobject_t::NO_GEN && pg->get_parent()->pgb_is_primary()) {
-      const ECOmapJournalEntry to_remove(
-        entry.version, clear_omap,
-        omap_header, omap_updates
-        );
-      pg->remove_ec_omap_journal_entry(soid, to_remove);
-    }
-  }
-};
-
 void PGBackend::rollforward(
   const pg_log_entry_t &entry,
   ObjectStore::Transaction *t)
 {
   auto dpp = get_parent()->get_dpp();
   ldpp_dout(dpp, 20) << __func__ << ": entry=" << entry << dendl;
-  if (!entry.can_rollback())
-    return;
-  Trimmer trimmer(this, t, entry);
-  entry.mod_desc.visit(&trimmer);
+  pg_log_trim::rollforward(this, entry, t);
 }
 
 void PGBackend::trim(
   const pg_log_entry_t &entry,
   ObjectStore::Transaction *t)
 {
-  if (!entry.can_rollback())
-    return;
-  Trimmer trimmer(this, t, entry);
-  entry.mod_desc.visit(&trimmer);
+  pg_log_trim::trim(this, entry, t);
 }
 
 void PGBackend::trim_after_remove(
   const pg_log_entry_t &entry,
   ObjectStore::Transaction *t)
 {
-  if (!entry.can_rollback())
-    return;
-  TrimmerPostRemove trimmer(this, t, entry);
-  entry.mod_desc.visit(&trimmer);
+  pg_log_trim::trim_after_remove(this, entry, t);
 }
 
 void PGBackend::try_stash(
@@ -884,6 +742,12 @@ void PGBackend::rollback_extents(
       length,
       offset);
   }
+}
+
+bool PGBackend::object_exists(const ghobject_t &oid)
+{
+  struct stat st;
+  return store->stat(ch, oid, &st, true) == 0;
 }
 
 void PGBackend::trim_rollback_object(

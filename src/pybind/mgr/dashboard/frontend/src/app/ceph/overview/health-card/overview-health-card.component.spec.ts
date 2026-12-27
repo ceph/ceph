@@ -133,6 +133,22 @@ describe('OverviewHealthCardComponent', () => {
       });
     });
 
+    it('should label sensor based categories as sensors, not physical modules', (done) => {
+      component.hardwareData$.subscribe((hwData) => {
+        const labels = Object.fromEntries(hwData!.sections.flat().map((r) => [r.key, r.label]));
+        expect(labels).toEqual({
+          memory: 'Memory',
+          storage: 'Drive',
+          processors: 'CPU',
+          network: 'Network interface',
+          power: 'Power sensor',
+          fans: 'Fan sensor',
+          temperatures: 'Temperature sensor'
+        });
+        done();
+      });
+    });
+
     it('should build statusCounts with correct ok/warn/critical counts', (done) => {
       component.hardwareData$.subscribe((hwData) => {
         const rows = hwData!.sections.flat();

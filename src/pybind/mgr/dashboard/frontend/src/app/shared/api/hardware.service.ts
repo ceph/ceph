@@ -3,6 +3,7 @@ import { inject, Injectable } from '@angular/core';
 import { Observable, of } from 'rxjs';
 import { catchError, map, shareReplay } from 'rxjs/operators';
 import { MgrModuleService } from './mgr-module.service';
+import { CdHttpErrorResponse } from '../services/api-interceptor.service';
 import { AuthStorageService } from '../services/auth-storage.service';
 import { CompressionStats, HardwareHostResponse, HardwareSummary } from '../enum/hardware.enum';
 
@@ -27,7 +28,10 @@ export class HardwareService {
     this.authStorageService.getPermissions().configOpt?.read
       ? this.mgrModuleService.getConfig('cephadm').pipe(
           map((resp: any) => !!resp?.hw_monitoring),
-          catchError(() => of(false)),
+          catchError((resp: CdHttpErrorResponse) => {
+            resp.preventDefault?.();
+            return of(false);
+          }),
           shareReplay({ bufferSize: 1, refCount: false })
         )
       : of(false);

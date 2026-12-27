@@ -485,6 +485,15 @@ options:
         is equal to or less than the value, otherwise do overwrite based on
         remapping, set to 0 to enforce the remap-based overwrite.
   default: 0
+- name: seastore_delta_crc_check
+  type: bool
+  level: dev
+  desc: Compute and verify full-block CRC32C on every metadata journal delta
+        commit. When false, full-block CRC32C is deferred until full-extent
+        writeout (TRIM_DIRTY / cleaner rewrite); journal record CRC32C still
+        protects deltas on disk. Enable for QA/debugging to catch delta apply
+        divergence on replay.
+  default: false
 - name: seastore_disable_end_to_end_data_protection
   type: bool
   level: dev
