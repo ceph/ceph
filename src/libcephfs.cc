@@ -750,12 +750,13 @@ extern "C" int ceph_readdirplus_r(struct ceph_mount_info *cmount, struct ceph_di
   return cmount->get_client()->readdirplus_r(reinterpret_cast<dir_result_t*>(dirp), de, stx, want, flags, out);
 }
 
-extern "C" int ceph_file_blockdiff_init(struct ceph_mount_info* cmount,
-					const char* root_path,
-					const char* rel_path,
-					const char* snap1,
-					const char* snap2,
-					struct ceph_file_blockdiff_info* out_info)
+static int file_blockdiff_init(struct ceph_mount_info* cmount,
+                               const char* root_path,
+                               const char* rel_path,
+                               const char* snap1,
+                               const char* snap2,
+                               struct ceph_file_blockdiff_info* out_info,
+                               bool ahead)
 {
   if (!cmount->is_mounted()) {
     return -ENOTCONN;
@@ -783,15 +784,39 @@ extern "C" int ceph_file_blockdiff_init(struct ceph_mount_info* cmount,
     return -ENAMETOOLONG;
   }
 
+  // the scans under one root count together when the client scans ahead
   int r = cmount->get_client()->file_blockdiff_init_state(path1, path2,
 							  cmount->default_perms,
-							  (struct scan_state_t **)&(out_info->blockp));
+                                                          (struct scan_state_t **)&(out_info->blockp),
+                                                          root_path, ahead);
   if (r < 0) {
     return r;
   }
 
   out_info->cmount = cmount;
   return 0;
+}
+
+extern "C" int ceph_file_blockdiff_init(struct ceph_mount_info* cmount,
+                                        const char* root_path,
+                                        const char* rel_path,
+                                        const char* snap1,
+                                        const char* snap2,
+                                        struct ceph_file_blockdiff_info* out_info)
+{
+  return file_blockdiff_init(cmount, root_path, rel_path, snap1, snap2,
+                             out_info, false);
+}
+
+extern "C" int ceph_file_blockdiff_prepare(struct ceph_mount_info* cmount,
+                                           const char* root_path,
+                                           const char* rel_path,
+                                           const char* snap1,
+                                           const char* snap2,
+                                           struct ceph_file_blockdiff_info* out_info)
+{
+  return file_blockdiff_init(cmount, root_path, rel_path, snap1, snap2,
+                             out_info, true);
 }
 
 extern "C" int ceph_file_blockdiff(struct ceph_file_blockdiff_info* info,
