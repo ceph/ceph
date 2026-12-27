@@ -459,6 +459,7 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
     cap_misses.resize(percpu_slots);
     sync_in_flight.resize(percpu_slots);
     io_stat_slots.resize(percpu_slots);
+    readahead_counts.resize(percpu_slots);
     fh_stripes.resize(percpu_slots);
     mount_state.resize(percpu_slots);
     initialize_state.resize(percpu_slots);
@@ -1097,6 +1098,8 @@ void Client::update_io_stat_logger()
   int64_t sync = std::max<int64_t>(0, (int64_t)sync_in_flight.get());
   logger->set(l_c_sync_in_flight, sync);
   logger->set_max(l_c_sync_in_flight_peak, sync);
+  if (readahead_logger)
+    readahead_counts.fold(readahead_logger.get());
 }
 // ===================
 // metadata cache stuff
@@ -12063,7 +12066,7 @@ Fh *Client::_create_fh(Inode *in, int flags, int cmode, const UserPerm& perms)
   }
 
   const auto& conf = cct->_conf;
-  f->readahead.set_perf_counters(readahead_logger.get());
+  f->readahead.set_perf_counters(readahead_logger.get(), &readahead_counts);
   f->readahead.set_trigger_requests(1);
   f->readahead.set_min_readahead_size(conf->client_readahead_min);
   uint64_t max_readahead = Readahead::NO_LIMIT;

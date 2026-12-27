@@ -22,6 +22,7 @@
 #include "common/admin_socket.h"
 #include "common/CommandTable.h"
 #include "common/Finisher.h"
+#include "common/Readahead.h"
 #include "common/Timer.h"
 #include "common/ceph_mutex.h"
 #include "common/cmdparse.h"
@@ -2987,6 +2988,8 @@ private:
     IoStats s;
   };
   ceph::PerCpuSlots<IoStatSlot> io_stat_slots{64};
+  // what the Readahead of each Fh saw, see update_io_stat_logger()
+  Readahead::Counts readahead_counts;
   IoStatSlot& io_stat_slot() {
     return io_stat_slots.here();
   }

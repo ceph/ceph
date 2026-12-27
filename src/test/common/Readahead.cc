@@ -16,6 +16,10 @@
 #include "common/Readahead.h"
 #include "common/ceph_context.h"
 #include "common/perf_counters.h"
+#include <atomic>
+#include <thread>
+#include <vector>
+
 #include "gtest/gtest.h"
 #include <stdint.h>
 #include <boost/foreach.hpp>
@@ -164,4 +168,59 @@ TEST(Readahead, perf_counters) {
   EXPECT_EQ(2u, logger->get(l_readahead_sequential)); // 1010, 1020
   EXPECT_EQ(1u, logger->get(l_readahead_issued));
   EXPECT_EQ(20u, logger->get(l_readahead_issued_bytes));
+}
+
+// with Counts, the reads seen go there, from many threads, and fold() adds
+// each of them to the PerfCounters once
+TEST(Readahead, perf_counters_per_cpu) {
+  boost::intrusive_ptr<CephContext> cct{new CephContext(CEPH_ENTITY_TYPE_CLIENT),
+					false};
+  PerfCountersBuilder bld(cct.get(), "readahead", l_readahead_first,
+			  l_readahead_last);
+  bld.add_u64_counter(l_readahead_observes, "observes");
+  bld.add_u64_counter(l_readahead_resets, "resets");
+  bld.add_u64_counter(l_readahead_sequential, "sequential");
+  bld.add_u64_counter(l_readahead_issued, "issued");
+  bld.add_u64_counter(l_readahead_issued_bytes, "issued_bytes");
+  std::unique_ptr<PerfCounters> logger(bld.create_perf_counters());
+
+  constexpr uint64_t THREADS = 8, ROUNDS = 10000;
+  Readahead::Counts counts;
+  std::atomic<bool> stop{false};
+  std::thread folder([&] {
+    while (!stop)
+      counts.fold(logger.get());
+  });
+  std::vector<std::thread> readers;
+  for (uint64_t t = 0; t < THREADS; t++) {
+    readers.emplace_back([&] {
+      Readahead r;
+      r.set_perf_counters(logger.get(), &counts);
+      r.set_trigger_requests(1000000);
+      for (uint64_t i = 0; i < ROUNDS; i++) {
+	r.update(1000, 10, Readahead::NO_LIMIT);  // a reset
+	r.update(1010, 10, Readahead::NO_LIMIT);
+	r.update(1020, 10, Readahead::NO_LIMIT);
+      }
+    });
+  }
+  for (auto& t : readers)
+    t.join();
+  stop = true;
+  folder.join();
+  counts.fold(logger.get());
+  EXPECT_EQ(3 * THREADS * ROUNDS, logger->get(l_readahead_observes));
+  EXPECT_EQ(THREADS * ROUNDS, logger->get(l_readahead_resets));
+  EXPECT_EQ(2 * THREADS * ROUNDS, logger->get(l_readahead_sequential));
+  counts.fold(logger.get());   // nothing new
+  EXPECT_EQ(3 * THREADS * ROUNDS, logger->get(l_readahead_observes));
+
+  // what is issued goes to the PerfCounters at once
+  Readahead r;
+  r.set_perf_counters(logger.get(), &counts);
+  r.set_trigger_requests(1);
+  r.update(1000, 10, Readahead::NO_LIMIT);
+  ASSERT_RA(1020, 10, r.update(1010, 10, Readahead::NO_LIMIT));
+  EXPECT_EQ(1u, logger->get(l_readahead_issued));
+  EXPECT_EQ(10u, logger->get(l_readahead_issued_bytes));
 }

@@ -13,12 +13,12 @@ Readahead::Readahead()
     m_readahead_max_bytes(NO_LIMIT),
     m_alignments(),
     m_nr_consec_read(0),
+    m_pending(0),
     m_consec_read_bytes(0),
     m_last_pos(0),
     m_readahead_pos(0),
     m_readahead_trigger_pos(0),
-    m_readahead_size(0),
-    m_pending(0) {
+    m_readahead_size(0) {
 }
 
 Readahead::~Readahead() {
@@ -50,31 +50,47 @@ Readahead::extent_t Readahead::update(uint64_t offset, uint64_t length, uint64_t
   return extent;
 }
 
-void Readahead::set_perf_counters(PerfCounters *l) {
+void Readahead::Counts::fold(PerfCounters *l) {
+  uint64_t sequential = 0, resets = 0;
+  for (auto& s : slots) {
+    sequential += s.sequential.exchange(0, std::memory_order_relaxed);
+    resets += s.resets.exchange(0, std::memory_order_relaxed);
+  }
+  // each read observed is one or the other
+  if (sequential + resets)
+    l->inc(l_readahead_observes, sequential + resets);
+  if (sequential)
+    l->inc(l_readahead_sequential, sequential);
+  if (resets)
+    l->inc(l_readahead_resets, resets);
+}
+
+void Readahead::set_perf_counters(PerfCounters *l, Counts *counts) {
   m_lock.lock();
   m_logger = l;
+  m_counts = counts;
   m_lock.unlock();
 }
 
 void Readahead::_observe_read(uint64_t offset, uint64_t length) {
-  if (m_logger) {
+  if (m_counts) {
+    auto& s = m_counts->slots.here();
+    (offset == m_last_pos ? s.sequential : s.resets).fetch_add(
+      1, std::memory_order_relaxed);
+  } else if (m_logger) {
     m_logger->inc(l_readahead_observes);
+    m_logger->inc(offset == m_last_pos ? l_readahead_sequential
+                                       : l_readahead_resets);
   }
   if (offset == m_last_pos) {
     m_nr_consec_read++;
     m_consec_read_bytes += length;
-    if (m_logger) {
-      m_logger->inc(l_readahead_sequential);
-    }
   } else {
     m_nr_consec_read = 0;
     m_consec_read_bytes = 0;
     m_readahead_trigger_pos = 0;
     m_readahead_size = 0;
     m_readahead_pos = 0;
-    if (m_logger) {
-      m_logger->inc(l_readahead_resets);
-    }
   }
   m_last_pos = offset + length;
 }
