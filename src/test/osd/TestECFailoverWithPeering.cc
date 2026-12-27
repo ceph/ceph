@@ -17,6 +17,7 @@
 #include <gtest/gtest-spi.h>
 #include <cstring>
 #include "test/osd/ECPeeringTestFixture.h"
+#include "osd/ECInject.h"
 #include "osd/osd_perf_counters.h"
 #include "osd/PrimaryLogPG.h"
 #include "messages/MOSDECSubOpRead.h"
@@ -4426,6 +4427,59 @@ TEST_P(TestECFailoverWithPeering, ExtentCacheGrowthHoleErasedByLineDeath) {
   verify_object("Y", expected_y, 0, sw);
 }
 
+/* The write-drop error inject drops one sub-write to a shard and has the
+ * primary ask the monitor to mark it down. Writes sent before that map
+ * arrived still reached the shard, so its log head moved past the dropped
+ * entry, peering found the shard up to date, and deep scrub later reported
+ * the shard's old object info as inconsistent.
+ */
+class TestECWriteDropInject : public TestECFailoverWithPeering {};
+
+TEST_P(TestECWriteDropInject, LeavesNoLogHole) {
+  ASSERT_TRUE(all_shards_active()) << "Initial peering must complete";
+  const int dropped = k + m - 1;
+  const uint64_t object_size = k * stripe_unit;
+  const std::string obj = "write_drop_inject";
+  create_and_write_verify(obj, std::string(object_size, 'A'));
+
+  const hobject_t hoid = make_test_object(obj);
+  const ghobject_t target(hoid, ghobject_t::NO_GEN, shard_id_t(dropped));
+  {
+    ScopedConfig inject("bluestore_debug_inject_read_err", "true");
+    ECInject::write_error(target, 1, 0, 1);
+    // Neither write completes: the dropped shard never commits the first.
+    ASSERT_EQ(-EINPROGRESS, write(obj, 0, std::string(object_size, 'B'), object_size));
+    EXPECT_EQ(-EINPROGRESS, create_and_write("write_after_drop", std::string(object_size, 'C')))
+      << "a write sent after the dropped one reached shard " << dropped;
+    EXPECT_EQ("no outstanding error injects", ECInject::clear_write_error(target, 1))
+      << "the inject on shard " << dropped << " did not fire";
+    ECInject::clear_write_error(target, 2);
+  }
+  // The monitor applies the mark-down the inject asked for.
+  mark_osd_down(0);
+  ASSERT_TRUE(all_shards_active());
+
+  auto* primary_ps = get_peering_state(get_primary_shard_from_osdmap());
+  std::optional<eversion_t> auth;
+  for (const pg_shard_t& s : primary_ps->get_acting_recovery_backfill()) {
+    if (get_pool().is_nonprimary_shard(s.shard)) {
+      continue;
+    }
+    ceph::buffer::ptr bp;
+    ASSERT_GE(get_osd_fixture(s.osd)->store->getattr(get_test_pg(s)->ch,
+      ghobject_t(hoid, ghobject_t::NO_GEN, s.shard), OI_ATTR, bp), 0) << s;
+    bufferlist bl;
+    bl.push_back(bp);
+    const eversion_t v = object_info_t(bl).version;
+    if (!auth) {
+      auth = v;
+    }
+    EXPECT_EQ(*auth, v) << "shard " << s << " holds another object info";
+  }
+  // Neither write was committed, so peering rolls both back.
+  check_write_rolled_back(obj, object_size);
+}
+
 // ---------------------------------------------------------------------------
 // Partial-page writes queued behind a rollback
 // ---------------------------------------------------------------------------
@@ -4831,6 +4885,23 @@ TEST_P(TestECInvalidateReplay, UnalignedTruncate) {
   delete_object(obj);
   delete_object(other);
 }
+
+// Legacy EC pools have their own write path (ECCommonL).
+const std::vector<BackendConfig> kWriteDropInjectConfigs = [] {
+  std::vector<BackendConfig> configs = kECPeeringConfigs;
+  configs.push_back({PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096, 4, 2, 1, "EC_ISA_NonOpt_k4m2_su4k"});
+  configs.push_back({PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096, 2, 1, 1, "EC_Jerasure_NonOpt_k2m1_su4k"});
+  return configs;
+}();
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECWriteDropInject,
+  ::testing::ValuesIn(kWriteDropInjectConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
 
 INSTANTIATE_TEST_SUITE_P(
   ECConfigs,

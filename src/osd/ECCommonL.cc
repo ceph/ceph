@@ -1005,9 +1005,13 @@ bool ECCommonL::RMWPipeline::try_reads_to_commit()
     if (*i == get_parent()->whoami_shard()) {
       should_write_local = true;
       local_write_op.claim(sop);
-    } else if (cct->_conf->bluestore_debug_inject_read_err &&
-	       ECInject::test_write_error1(ghobject_t(op->hoid,
-		 ghobject_t::NO_GEN, i->shard))) {
+    } else if (inject_dropped_shards.contains(*i) ||
+               (cct->_conf->bluestore_debug_inject_read_err &&
+                ECInject::test_write_error1(ghobject_t(op->hoid,
+                  ghobject_t::NO_GEN, i->shard)))) {
+      // A lost message breaks the connection: the shard must not get the
+      // writes after it either, or its log has a hole that peering misses.
+      inject_dropped_shards.insert(*i);
       dout(0) << " Error inject - Dropping write message to shard " <<
 	i->shard << dendl;
     } else {
@@ -1130,6 +1134,7 @@ void ECCommonL::RMWPipeline::on_change()
     cache.release_write_pin(op.second->pin);
   }
   tid_to_op_map.clear();
+  inject_dropped_shards.clear();
 }
 
 void ECCommonL::RMWPipeline::call_write_ordered(std::function<void(void)> &&cb) {

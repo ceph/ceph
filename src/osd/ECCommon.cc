@@ -1177,10 +1177,14 @@ void ECCommon::RMWPipeline::cache_ready(Op &op) {
       should_write_local = true;
       local_write_op.claim(sop);
 #ifndef WITH_CRIMSON
-    } else if (cct->_conf->bluestore_debug_inject_read_err &&
-      ECInject::test_write_error1(ghobject_t(op.hoid,
-                                             ghobject_t::NO_GEN,
-                                             pg_shard.shard))) {
+    } else if (inject_dropped_shards.contains(pg_shard) ||
+      (cct->_conf->bluestore_debug_inject_read_err &&
+       ECInject::test_write_error1(ghobject_t(op.hoid,
+                                              ghobject_t::NO_GEN,
+                                              pg_shard.shard)))) {
+      // A lost message breaks the connection: the shard must not get the
+      // writes after it either, or its log has a hole that peering misses.
+      inject_dropped_shards.insert(pg_shard);
       dout(0) << " Error inject - Dropping write message to shard " <<
           pg_shard.shard << dendl;
 #endif
@@ -1325,6 +1329,7 @@ void ECCommon::RMWPipeline::on_change() {
   waiting_commit.clear();
   next_write_all_shards = false;
   first_write_in_interval = true;
+  inject_dropped_shards.clear();
 }
 
 void ECCommon::RMWPipeline::on_change2() {

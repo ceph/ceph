@@ -754,6 +754,10 @@ struct ECCommon {
     // https://tracker.ceph.com/issues/73891
     bool first_write_in_interval = false;
 
+    // Shards the write-drop error inject cut off for the rest of the
+    // interval.
+    std::set<pg_shard_t> inject_dropped_shards;
+
     RMWPipeline(CephContext *cct,
                 ceph::ErasureCodeInterfaceRef ec_impl,
                 const ECUtil::stripe_info_t &sinfo,
