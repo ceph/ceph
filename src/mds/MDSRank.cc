@@ -4195,6 +4195,7 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_bal_max_until",
     "mds_bal_merge_size",
     "mds_bal_mode",
+    "mds_bal_pop_interval",
     "mds_bal_replicate_threshold",
     "mds_bal_sample_interval",
     "mds_bal_split_bits",

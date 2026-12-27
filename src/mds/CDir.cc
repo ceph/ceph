@@ -230,6 +230,7 @@ CDir::CDir(CInode *in, frag_t fg, MDCache *mdc, bool auth) :
 
 CDir::~CDir() noexcept
 {
+  mdcache->mds->balancer->forget_dir(this);
   if (is_subtree_root())
     CInode::ancestry_changed();  // no cached subtree root may point here
 }

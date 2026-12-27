@@ -791,6 +791,19 @@ options:
   max: 100
   flags:
   - runtime
+- name: mds_bal_pop_interval
+  type: float
+  level: dev
+  desc: Interval in seconds between updates of the popularity of the ancestors
+    of the directories that requests hit
+  long_desc: Updating every ancestor for every request costs as much as the
+    directory is deep.  The hits are collected for this long, and then added up
+    the tree at once.  With 0 every request updates every ancestor.
+  default: 0.25
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_bal_sample_interval
   type: float
   level: advanced

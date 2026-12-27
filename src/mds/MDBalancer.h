@@ -15,10 +15,12 @@
 #ifndef CEPH_MDBALANCER_H
 #define CEPH_MDBALANCER_H
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "include/types.h"
@@ -26,7 +28,7 @@
 #include "include/cephfs/types.h" // for mds_rank_t
 #include "common/Clock.h"
 #include "common/ref.h"
-#include "mdstypes.h" // for max_mds_bitset_t
+#include "mdstypes.h" // for max_mds_bitset_t, META_NPOP
 
 struct dirfrag_t;
 struct mds_load_t;
@@ -68,6 +70,8 @@ public:
 
   void hit_inode(CInode *in, int type);
   void hit_dir(CDir *dir, int type, double amount=1.0);
+  // dir is going away: pass on to its parent what is still to be added
+  void forget_dir(CDir *dir);
 
   void queue_split(const CDir *dir, bool fast);
   void queue_merge(CDir *dir);
@@ -83,7 +87,7 @@ public:
 
   void handle_mds_failure(mds_rank_t who);
 
-  int dump_loads(Formatter *f, int64_t depth = -1) const;
+  int dump_loads(Formatter *f, int64_t depth = -1);
   int get_rank_mask_bitset(CDir *dir, max_mds_bitset_t& rank_mask_bitset);
   std::string bitmask_to_str(max_mds_bitset_t& bitmask);
   void print_auth_subtrees(std::vector<CDir*> authsubs);
@@ -115,6 +119,32 @@ private:
   //MDSMap is up to date
   void prep_rebalance(int beat);
   int mantle_prep_rebalance();
+
+  /*
+   * What hit_dir() has to add to the nested counters of a dirfrag and of
+   * everything above it.  Doing that for every request costs as much as
+   * the directory is deep, so it is collected here, and added up the tree
+   * once every bal_pop_interval, passing each ancestor only once.
+   */
+  struct pop_delta_t {
+    std::array<double, META_NPOP> nested{};       // pop_nested
+    std::array<double, META_NPOP> subtree{};      // pop_auth_subtree
+    std::array<double, META_NPOP> auth_nested{};  // pop_auth_subtree_nested
+    bool visited = false;                         // for flush_pops()
+
+    void add(const pop_delta_t& o) {
+      for (int i = 0; i < META_NPOP; i++) {
+	nested[i] += o.nested[i];
+	subtree[i] += o.subtree[i];
+	auth_nested[i] += o.auth_nested[i];
+      }
+    }
+  };
+  // add d to dir's counters and make d what its parent has to add
+  static void apply_pop_delta(CDir *dir, pop_delta_t& d);
+  // add d to dir and everything above it, now or with the next flush
+  void add_pop_delta(CDir *dir, pop_delta_t& d);
+  void flush_pops();
 
   mds_load_t get_load();
   int localize_balancer();
@@ -153,6 +183,7 @@ private:
   int64_t bal_max_until;
   int64_t bal_mode;
   bool bal_export_pin;
+  double bal_pop_interval;
   double bal_sample_interval;
   double bal_split_rd;
   double bal_split_wr;
@@ -174,6 +205,8 @@ private:
 
   time last_heartbeat = clock::zero();
   time last_sample = clock::zero();
+  time last_pop_flush = clock::zero();
+  std::unordered_map<CDir*, pop_delta_t> pending_pops;
   time rebalance_time = clock::zero(); //ensure a consistent view of load for rebalance
 
   time last_get_load = clock::zero();

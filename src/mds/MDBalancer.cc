@@ -100,6 +100,7 @@ MDBalancer::MDBalancer(MDSRank *m, Messenger *msgr, MonClient *monc) :
   bal_merge_size = g_conf().get_val<int64_t>("mds_bal_merge_size");
   bal_mode = g_conf().get_val<int64_t>("mds_bal_mode");
   bal_replicate_threshold = g_conf().get_val<double>("mds_bal_replicate_threshold");
+  bal_pop_interval = g_conf().get_val<double>("mds_bal_pop_interval");
   bal_sample_interval = g_conf().get_val<double>("mds_bal_sample_interval");
   bal_split_rd = g_conf().get_val<double>("mds_bal_split_rd");
   bal_split_bits = g_conf().get_val<int64_t>("mds_bal_split_bits");
@@ -131,6 +132,8 @@ void MDBalancer::handle_conf_change(const std::set<std::string>& changed, const 
     bal_mode = g_conf().get_val<int64_t>("mds_bal_mode");
   if (changed.count("mds_bal_replicate_threshold"))
     bal_replicate_threshold = g_conf().get_val<double>("mds_bal_replicate_threshold");
+  if (changed.count("mds_bal_pop_interval"))
+    bal_pop_interval = g_conf().get_val<double>("mds_bal_pop_interval");
   if (changed.count("mds_bal_sample_interval"))
     bal_sample_interval = g_conf().get_val<double>("mds_bal_sample_interval");
   if (changed.count("mds_bal_split_rd"))
@@ -343,6 +346,8 @@ void MDBalancer::tick()
     handle_rank_mask();
   }
 
+  flush_pops();
+
   // sample?
   if (chrono::duration<double>(now-last_sample).count() >
     bal_sample_interval) {
@@ -402,6 +407,7 @@ double mds_load_t::mds_load(int64_t bal_mode) const
 
 mds_load_t MDBalancer::get_load()
 {
+  flush_pops();
   auto now = clock::now();
 
   mds_load_t load{DecayRate()}; /* zero DecayRate! */
@@ -927,6 +933,7 @@ bool MDBalancer::is_fragment_pending(dirfrag_t df) {
 
 void MDBalancer::prep_rebalance(int beat)
 {
+  flush_pops();
   balance_state_t state;
 
   if (g_conf()->mds_thrash_exports) {
@@ -1112,6 +1119,7 @@ void MDBalancer::prep_rebalance(int beat)
 
 int MDBalancer::mantle_prep_rebalance()
 {
+  flush_pops();
   balance_state_t state;
 
   /* refresh balancer if it has changed */
@@ -1585,36 +1593,106 @@ void MDBalancer::hit_dir(CDir *dir, int type, double amount)
     }
   }
 
-  // adjust ancestors
-  bool hit_subtree = dir->is_auth();         // current auth subtree (if any)
-  bool hit_subtree_nested = dir->is_auth();  // all nested auth subtrees
-
-  while (true) {
-    CDir *pdir = dir->inode->get_parent_dir();
-    dir->pop_nested.get(type).hit(amount);
-    if (rd_adj != 0.0)
-      dir->pop_nested.get(META_POP_IRD).adjust(rd_adj);
-
-    if (hit_subtree) {
-      dir->pop_auth_subtree.get(type).hit(amount);
-
-      if (rd_adj != 0.0)
-	dir->pop_auth_subtree.get(META_POP_IRD).adjust(rd_adj);
-
-      if (dir->is_subtree_root())
-	hit_subtree = false;                // end of auth domain, stop hitting auth counters.
-      else if (pdir)
-	pdir->pop_lru_subdirs.push_front(&dir->get_inode()->item_pop_lru);
-    }
-
-    if (hit_subtree_nested) {
-      dir->pop_auth_subtree_nested.get(type).hit(amount);
-      if (rd_adj != 0.0)
-	dir->pop_auth_subtree_nested.get(META_POP_IRD).adjust(rd_adj);
-    }
-    if (!pdir) break;
-    dir = pdir;
+  // this dirfrag now, its ancestors now or later
+  pop_delta_t d;
+  d.nested[type] += amount;
+  d.nested[META_POP_IRD] += rd_adj;
+  if (dir->is_auth()) {
+    d.subtree = d.nested;      // current auth subtree
+    d.auth_nested = d.nested;  // all nested auth subtrees
   }
+  apply_pop_delta(dir, d);
+  dir = dir->inode->get_parent_dir();
+  if (dir)
+    add_pop_delta(dir, d);
+}
+
+void MDBalancer::add_pop_delta(CDir *dir, pop_delta_t& d)
+{
+  if (bal_pop_interval <= 0) {
+    for (; dir; dir = dir->inode->get_parent_dir())
+      apply_pop_delta(dir, d);
+    return;
+  }
+  pending_pops[dir].add(d);
+  if (chrono::duration<double>(clock::now() - last_pop_flush).count() >= bal_pop_interval)
+    flush_pops();
+}
+
+void MDBalancer::forget_dir(CDir *dir)
+{
+  auto it = pending_pops.find(dir);
+  if (it == pending_pops.end())
+    return;
+  pop_delta_t d = it->second;
+  pending_pops.erase(it);
+  if (dir->is_subtree_root())
+    d.subtree.fill(0.0);
+  if (CDir *pdir = dir->inode->get_parent_dir(); pdir)
+    pending_pops[pdir].add(d);
+}
+
+void MDBalancer::apply_pop_delta(CDir *dir, pop_delta_t& d)
+{
+  bool in_subtree = false;
+  for (int i = 0; i < META_NPOP; i++) {
+    if (d.nested[i] != 0.0)
+      dir->pop_nested.get(i).adjust(d.nested[i]);
+    if (d.auth_nested[i] != 0.0)
+      dir->pop_auth_subtree_nested.get(i).adjust(d.auth_nested[i]);
+    if (d.subtree[i] != 0.0) {
+      dir->pop_auth_subtree.get(i).adjust(d.subtree[i]);
+      in_subtree = true;
+    }
+  }
+  if (!in_subtree)
+    return;
+  if (dir->is_subtree_root())
+    d.subtree.fill(0.0);  // end of auth domain, stop hitting auth counters.
+  else if (CDir *pdir = dir->inode->get_parent_dir(); pdir)
+    pdir->pop_lru_subdirs.push_front(&dir->get_inode()->item_pop_lru);
+}
+
+void MDBalancer::flush_pops()
+{
+  if (pending_pops.empty()) {
+    last_pop_flush = clock::now();
+    return;
+  }
+
+  // Find every dirfrag to pass.  Each walk stops where an earlier one has
+  // been, so handling the walks last to first, and each from the bottom up,
+  // handles every dirfrag after all that are below it.
+  std::vector<CDir*> hit;
+  hit.reserve(pending_pops.size());
+  for (const auto& p : pending_pops)
+    hit.push_back(p.first);
+  std::vector<std::vector<CDir*>> walks;
+  for (CDir *dir : hit) {
+    std::vector<CDir*> walk;
+    for (; dir; dir = dir->inode->get_parent_dir()) {
+      auto& d = pending_pops[dir];
+      if (d.visited)
+	break;
+      d.visited = true;
+      walk.push_back(dir);
+    }
+    if (!walk.empty())
+      walks.push_back(std::move(walk));
+  }
+  dout(20) << __func__ << " " << hit.size() << " dirfrags hit, "
+	   << pending_pops.size() << " to update" << dendl;
+
+  for (auto w = walks.rbegin(); w != walks.rend(); ++w) {
+    for (CDir *dir : *w) {
+      pop_delta_t d = pending_pops[dir];
+      apply_pop_delta(dir, d);
+      if (CDir *pdir = dir->inode->get_parent_dir(); pdir)
+	pending_pops[pdir].add(d);
+    }
+  }
+  pending_pops.clear();
+  last_pop_flush = clock::now();
 }
 
 
@@ -1628,6 +1706,7 @@ void MDBalancer::hit_dir(CDir *dir, int type, double amount)
  */
 void MDBalancer::subtract_export(CDir *dir)
 {
+  flush_pops();
   dirfrag_load_vec_t subload = dir->pop_auth_subtree;
 
   while (true) {
@@ -1642,6 +1721,7 @@ void MDBalancer::subtract_export(CDir *dir)
 
 void MDBalancer::add_import(CDir *dir)
 {
+  flush_pops();
   dirfrag_load_vec_t subload = dir->pop_auth_subtree;
 
   while (true) {
@@ -1655,34 +1735,22 @@ void MDBalancer::add_import(CDir *dir)
 
 void MDBalancer::adjust_pop_for_rename(CDir *pdir, CDir *dir, bool inc)
 {
-  bool adjust_subtree_nest = dir->is_auth();
-  bool adjust_subtree = adjust_subtree_nest && !dir->is_subtree_root();
-  CDir *cur = dir;
-  while (true) {
-    if (inc) {
-      pdir->pop_nested.add(dir->pop_nested);
-      if (adjust_subtree) {
-	pdir->pop_auth_subtree.add(dir->pop_auth_subtree);
-	pdir->pop_lru_subdirs.push_front(&cur->get_inode()->item_pop_lru);
-      }
-
-      if (adjust_subtree_nest)
-	pdir->pop_auth_subtree_nested.add(dir->pop_auth_subtree_nested);
-    } else {
-      pdir->pop_nested.sub(dir->pop_nested);
-      if (adjust_subtree)
-	pdir->pop_auth_subtree.sub(dir->pop_auth_subtree);
-
-      if (adjust_subtree_nest)
-	pdir->pop_auth_subtree_nested.sub(dir->pop_auth_subtree_nested);
-    }
-
-    if (pdir->is_subtree_root())
-      adjust_subtree = false;
-    cur = pdir;
-    pdir = pdir->inode->get_parent_dir();
-    if (!pdir) break;
+  // What is still pending at or below dir is in none of the counters taken
+  // here, and goes up through the new parent when it is flushed.
+  const double sign = inc ? 1.0 : -1.0;
+  const bool adjust_subtree_nest = dir->is_auth();
+  const bool adjust_subtree = adjust_subtree_nest && !dir->is_subtree_root();
+  pop_delta_t d;
+  for (int i = 0; i < META_NPOP; i++) {
+    d.nested[i] = sign * dir->pop_nested.get(i).get();
+    if (adjust_subtree)
+      d.subtree[i] = sign * dir->pop_auth_subtree.get(i).get();
+    if (adjust_subtree_nest)
+      d.auth_nested[i] = sign * dir->pop_auth_subtree_nested.get(i).get();
   }
+  if (inc && adjust_subtree)
+    pdir->pop_lru_subdirs.push_front(&dir->get_inode()->item_pop_lru);
+  add_pop_delta(pdir, d);
 }
 
 void MDBalancer::handle_mds_failure(mds_rank_t who)
@@ -1692,8 +1760,9 @@ void MDBalancer::handle_mds_failure(mds_rank_t who)
   }
 }
 
-int MDBalancer::dump_loads(Formatter *f, int64_t depth) const
+int MDBalancer::dump_loads(Formatter *f, int64_t depth)
 {
+  flush_pops();
   std::deque<pair<CDir*, int>> dfs;
   std::deque<CDir*> dfs_root;
   if (mds->mdcache->get_root()) {
