@@ -459,6 +459,8 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
     cap_misses.resize(percpu_slots);
     sync_in_flight.resize(percpu_slots);
     io_stat_slots.resize(percpu_slots);
+    opened_files.resize(percpu_slots);
+    opened_inodes.resize(percpu_slots);
     readahead_counts.resize(percpu_slots);
     fh_stripes.resize(percpu_slots);
     mount_state.resize(percpu_slots);
@@ -1064,6 +1066,17 @@ Client::IoStats Client::get_io_stats()
 // the running averages of the I/O statistics in the perf counters
 void Client::update_io_stat_logger()
 {
+  // what the paths without client_lock read has these two cache lines to
+  // itself (see fd_gen); a member added there must leave it so
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+  static_assert(sizeof(void*) != 8 ||
+                (offsetof(Client, fd_gen) % 64 == 0 &&
+                 offsetof(Client, sync_in_flight) ==
+                   offsetof(Client, fd_gen) + 64 &&
+                 offsetof(Client, io_stats_logged) ==
+                   offsetof(Client, fd_gen) + 128));
+#pragma GCC diagnostic pop
   if (!logger)
     return;
   auto t = get_io_stats();
@@ -1093,9 +1106,8 @@ void Client::update_io_stat_logger()
   logger->set(l_c_rd_sz_sqsum, (uint64_t)t.rd_sz.m2);
   logger->set(l_c_wr_sz_avg, (uint64_t)t.wr_sz.mean);
   logger->set(l_c_wr_sz_sqsum, (uint64_t)t.wr_sz.m2);
-  // the sync I/Os in flight now, and the most seen at a tick; the slots
-  // are not read at one instant, so the sum may come out below zero
-  int64_t sync = std::max<int64_t>(0, (int64_t)sync_in_flight.get());
+  // the sync I/Os in flight now, and the most seen at a tick
+  uint64_t sync = sync_in_flight.get_gauge();
   logger->set(l_c_sync_in_flight, sync);
   logger->set_max(l_c_sync_in_flight_peak, sync);
   if (readahead_logger)

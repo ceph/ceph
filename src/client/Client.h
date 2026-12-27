@@ -1124,13 +1124,13 @@ public:
   }
 
   void inc_opened_files() {
-    ++opened_files;
+    opened_files.inc();
   }
   void dec_opened_files() {
-    --opened_files;
+    opened_files.dec();
   }
   std::pair<uint64_t, uint64_t> get_opened_files_rates() {
-    return std::make_pair(opened_files.load(std::memory_order_relaxed),
+    return std::make_pair(opened_files.get_gauge(),
 			  inode_map.size());
   }
 
@@ -1145,13 +1145,13 @@ public:
   }
 
   void inc_opened_inodes() {
-    ++opened_inodes;
+    opened_inodes.inc();
   }
   void dec_opened_inodes() {
-    --opened_inodes;
+    opened_inodes.dec();
   }
   std::pair<uint64_t, uint64_t> get_opened_inodes_rates() {
-    return std::make_pair(opened_inodes.load(std::memory_order_relaxed),
+    return std::make_pair(opened_inodes.get_gauge(),
 			  inode_map.size());
   }
 
@@ -2829,8 +2829,8 @@ private:
    * without client_lock that took the new context in between would put
    * its bytes, and those it overwrites in the cache, after the snapshot,
    * which would lose writes done before it.  Set under client_lock.
+   * snap_updates is next to fd_gen, with what those writes read.
    */
-  std::atomic<int> snap_updates{0};
   struct SnapUpdate {
     Client *client;
     explicit SnapUpdate(Client *c) : client(c) { client->snap_updates++; }
@@ -2847,8 +2847,6 @@ private:
   std::set<Inode*> fw_markers;
   void mark_fast_writes_dirty(Inode *in);
   void mark_fast_writes_dirty();
-
-  std::atomic<uint64_t> fd_gen = 1;  // the write fast path reads it
 
   bool   mount_aborted = false;
   bool   blocklisted = false;
@@ -2882,10 +2880,6 @@ private:
   std::ofstream traceout;
 
   bool fscrypt_as;
-  // looked up by name on every open and every quota check, which costs a
-  // key normalization and a map lookup: kept here, set by the observer
-  std::atomic<bool> force_lazyio{false};
-  std::atomic<bool> quota_enabled{true};
 
   ceph::condition_variable mount_cond, sync_cond;
 
@@ -2926,6 +2920,11 @@ private:
         n += s.v.load(std::memory_order_relaxed);
       return n;
     }
+    // of a gauge: the slots are not read at one instant, so the sum may
+    // miss an inc() and see its dec(), and come out below zero
+    uint64_t get_gauge() const {
+      return std::max<int64_t>(0, (int64_t)get());
+    }
     // client_percpu_slots, before anyone counts
     void resize(unsigned want) {
       slots.resize(want);
@@ -2937,14 +2936,6 @@ private:
     // a slot per CPU, so concurrent threads rarely share one
     ceph::PerCpuSlots<Slot> slots{64};
   };
-  ShardedCounter cap_hits;
-  ShardedCounter cap_misses;
-  ShardedCounter sync_in_flight;
-
-  // the open and close fast paths change them without client_lock
-  std::atomic<uint64_t> opened_files = 0;
-  uint64_t pinned_icaps = 0;
-  std::atomic<uint64_t> opened_inodes = 0;
 
   // The read/write I/O statistics (latency, size): every I/O adds to
   // them, with or without client_lock.  Each adds to the slot of its CPU
@@ -2987,16 +2978,39 @@ private:
     ceph::spinlock lock;
     IoStats s;
   };
+
+  /*
+   * What the paths without client_lock read on every call, on two cache
+   * lines of their own: hardly anything writes them, and a member that
+   * some call does write would take its line from all the CPUs that read
+   * the others.  The counts are slots elsewhere, here are the pointers.
+   */
+  alignas(64) std::atomic<uint64_t> fd_gen = 1;
+  std::atomic<int> snap_updates{0};   // see SnapUpdate
+  // looked up by name on every open and every quota check, which costs a
+  // key normalization and a map lookup: kept here, set by the observer
+  std::atomic<bool> force_lazyio{false};
+  std::atomic<bool> quota_enabled{true};
+  // whether no auth cap can deny an access (mds_check_access() would
+  // return 0 for every path and mask), which spares open() the path
+  std::atomic<bool> cap_auths_allow_all = true;
+  ShardedCounter cap_hits;
+  ShardedCounter cap_misses;
   ceph::PerCpuSlots<IoStatSlot> io_stat_slots{64};
+  ShardedCounter sync_in_flight;
+  // every open and close changes them
+  ShardedCounter opened_files;
+  ShardedCounter opened_inodes;
   // what the Readahead of each Fh saw, see update_io_stat_logger()
   Readahead::Counts readahead_counts;
+
   IoStatSlot& io_stat_slot() {
     return io_stat_slots.here();
   }
   IoStats get_io_stats();
   void update_io_stat_logger();
   // what update_io_stat_logger() added to the perf counters so far
-  IoStats io_stats_logged;
+  alignas(64) IoStats io_stats_logged;
   // a cached read's hit or miss (l_c_osdc_hit/miss), per CPU
   void count_osdc_read(int r) {
     auto& slot = io_stat_slot();
@@ -3011,12 +3025,9 @@ private:
   std::map<Inode*,int> delay_i_release;
 
   uint64_t nr_metadata_request = 0;
+  uint64_t pinned_icaps = 0;
 
   std::vector<MDSCapAuth> cap_auths;
-  // whether no auth cap can deny an access (mds_check_access() would
-  // return 0 for every path and mask), which spares open() the path;
-  // the open fast path reads it without client_lock
-  std::atomic<bool> cap_auths_allow_all = true;
 
   feature_bitset_t myfeatures;
 
