@@ -624,12 +624,73 @@ options:
 - name: client_file_blockdiff_max_concurrent_object_scans
   type: uint
   level: advanced
-  desc: Maximum number of concurrent object scans
-  long_desc: Maximum number of concurrent listsnaps operations sent to RADOS.
+  desc: Maximum number of concurrent object scans for a file
+  long_desc: Maximum number of concurrent listsnaps operations sent to RADOS
+    for one file. The MDS is asked to scan at most this many objects of the
+    file in one request. If the client scans the objects itself (see
+    client_file_blockdiff_direct_scan) it keeps at most this many listsnaps
+    operations of one file in flight.
   default: 64
   services:
   - mds_client
   min: 1
+  see_also:
+  - client_file_blockdiff_direct_scan
+  - client_file_blockdiff_max_inflight_object_scans
+  flags:
+  - runtime
+- name: client_file_blockdiff_direct_scan
+  type: bool
+  level: advanced
+  desc: Scan the objects of a file for blockdiff from the client
+  long_desc: Find the blocks of a file that changed between two snapshots
+    by listing the snapshots of its objects from the client, in place of
+    asking the MDS to do that. The client keeps listing in the background
+    while the caller works on the blocks it was handed, and it can start
+    on files before their blocks are asked for. The client needs read
+    access to the data pools.
+  default: false
+  services:
+  - mds_client
+  see_also:
+  - client_file_blockdiff_max_concurrent_object_scans
+  - client_file_blockdiff_max_inflight_object_scans
+  - client_file_blockdiff_max_scan_backlog
+  flags:
+  - runtime
+- name: client_file_blockdiff_max_inflight_object_scans
+  type: uint
+  level: advanced
+  desc: Maximum number of concurrent object scans of a client
+  long_desc: Maximum number of listsnaps operations the client keeps in
+    flight for all the files it scans for blockdiff. Used with
+    client_file_blockdiff_direct_scan.
+  default: 128
+  services:
+  - mds_client
+  min: 1
+  see_also:
+  - client_file_blockdiff_direct_scan
+  flags:
+  - runtime
+- name: client_file_blockdiff_max_scan_backlog
+  type: uint
+  level: advanced
+  desc: Maximum results of blockdiff scans started ahead of their use
+  long_desc: The client starts the scan of a file that was prepared for
+    blockdiff before its blocks are asked for, as long as the files scanned
+    ahead under the same root path, plus the changed ranges found in them
+    and not read yet, stay below this number. It bounds the memory held by
+    results nobody has read. A scan whose blocks are asked for is never
+    held back. Used with client_file_blockdiff_direct_scan.
+  default: 1048576
+  services:
+  - mds_client
+  min: 1
+  see_also:
+  - client_file_blockdiff_direct_scan
+  flags:
+  - runtime
 - name: client_inject_write_delay_secs
   type: secs
   level: dev
