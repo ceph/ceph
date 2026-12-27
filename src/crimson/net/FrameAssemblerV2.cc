@@ -397,6 +397,17 @@ FrameAssemblerV2::read_frame_payload(bool allow_aborted)
                        conn, alignment, rx_segments_data.size());
       }
       uint32_t onwire_len = rx_frame_asm.get_segment_onwire_len(seg_idx);
+      if (onwire_len > 4096) {
+        // Use Socket::read() for large segments so Seastar's
+        // input_stream::read_exactly_part() does not allocate a contiguous
+        // buffer and copy every byte off the socket stream.
+        return read<may_cross_core>(onwire_len
+        ).then([this](auto segment) {
+          logger().trace("{} RECV({}) frame segment[{}]",
+                         conn, segment.length(), rx_segments_data.size());
+          rx_segments_data.emplace_back(std::move(segment));
+        });
+      }
       // TODO: create aligned and contiguous buffer from socket
       return read_exactly<may_cross_core>(onwire_len
       ).then([this](auto bptr) {
