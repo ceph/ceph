@@ -45,10 +45,19 @@ void ObjectDataBlock::apply_delta(const ceph::bufferlist &bl) {
   auto biter = bl.begin();
   decltype(delta) deltas;
   decode(deltas, biter);
+  if (!deltas.empty() && get_bptr().raw_nref() > 1) {
+    auto &bp = get_bptr();
+    auto nbp = create_extent_ptr_rand(bp.length());
+    bp.copy_out(0, bp.length(), nbp.c_str());
+    set_bptr(std::move(nbp));
+  }
   for (auto &&d : deltas) {
     auto iter = d.bl.cbegin();
     iter.copy(d.len, get_bptr().c_str() + d.offset);
     modified_region.union_insert(d.offset, d.len);
+  }
+  if (!deltas.empty()) {
+    get_bptr().invalidate_crc();
   }
 }
 
@@ -451,44 +460,50 @@ ObjectDataHandler::write_ret do_write(
   data_t &data)
 {
   assert(data.bl);
-  return ctx.tm.alloc_data_extents<ObjectDataBlock>(
+  auto len = overwrite_range.aligned_end.template get_byte_distance<
+    extent_len_t>(overwrite_range.aligned_begin);
+  bufferlist merged_bl;
+  const bufferlist *src_bl = nullptr;
+  if (!data.headbl && !data.tailbl) {
+    src_bl = &(*data.bl);
+  } else {
+    if (data.headbl) {
+      merged_bl.append(*data.headbl);
+    }
+    merged_bl.append(*data.bl);
+    if (data.tailbl) {
+      merged_bl.append(*data.tailbl);
+    }
+    src_bl = &merged_bl;
+  }
+  assert(src_bl->length() == len);
+
+  auto extents = co_await ctx.tm.alloc_data_extents<ObjectDataBlock>(
     ctx.t,
     laddr_hint_t::create_as_fixed(overwrite_range.aligned_begin),
-    overwrite_range.aligned_end.template get_byte_distance<
-      extent_len_t>(overwrite_range.aligned_begin),
-    std::move(write_pos)
-  ).si_then([&overwrite_range, &data](auto extents) {
-    auto off = overwrite_range.aligned_begin;
-    auto left = overwrite_range.aligned_end.template get_byte_distance<
-      extent_len_t>(overwrite_range.aligned_begin);
-    bufferlist _bl;
-    if (data.headbl) {
-      _bl.append(*data.headbl);
-    }
-    _bl.append(*data.bl);
-    if (data.tailbl) {
-      _bl.append(*data.tailbl);
-    }
-    auto iter = _bl.cbegin();
-    assert(_bl.length() == left);
-    for (auto &extent : extents) {
-      ceph_assert(left >= extent->get_length());
-      if (extent->get_laddr() != off) {
-	logger().debug(
-	  "object_data_handler::do_insertions alloc got addr {},"
-	  " should have been {}",
-	  extent->get_laddr(),
-	  off);
-      }
-      iter.copy(extent->get_length(), extent->get_bptr().c_str());
-      off = (off + extent->get_length()).checked_to_laddr();
-      left -= extent->get_length();
-    }
-    return ObjectDataHandler::write_iertr::now();
-  }).handle_error_interruptible(
+    len,
+    std::move(write_pos),
+    placement_hint_t::HOT,
+    src_bl
+  ).handle_error_interruptible(
     crimson::ct_error::enospc::assert_failure("unexpected enospc"),
     ObjectDataHandler::write_iertr::pass_further{}
   );
+
+  auto off = overwrite_range.aligned_begin;
+  auto left = len;
+  for (auto &extent : extents) {
+    ceph_assert(left >= extent->get_length());
+    if (extent->get_laddr() != off) {
+      logger().debug(
+        "object_data_handler::do_insertions alloc got addr {},"
+        " should have been {}",
+        extent->get_laddr(),
+        off);
+    }
+    off = (off + extent->get_length()).checked_to_laddr();
+    left -= extent->get_length();
+  }
 }
 
 std::ostream& operator<<(std::ostream &out, const edge_t &edge) {
@@ -704,9 +719,7 @@ ObjectDataHandler::merge_into_mapping(
     } else {
       bl.append_zero(overwrite_range.unaligned_len);
     }
-    auto iter = bl.cbegin();
-    auto &ptr = maybe_indirect_extent.extent->get_bptr();
-    iter.copy(bl.length(), ptr.c_str() + offset);
+    maybe_indirect_extent.extent->overwrite_initial_pending(offset, bl);
   });
 }
 
@@ -769,9 +782,7 @@ ObjectDataHandler::merge_into_pending_edge(
 	? overwrite_range.unaligned_begin.template get_byte_distance<
 	    extent_len_t>(edge_mapping.get_key())
 	: 0;
-    auto iter = bl.cbegin();
-    auto &ptr = maybe_indirect_extent.extent->get_bptr();
-    iter.copy(bl.length(), ptr.c_str() + offset);
+    maybe_indirect_extent.extent->overwrite_initial_pending(offset, bl);
     if (edge == edge_t::LEFT) {
       auto new_begin = edge_mapping.get_key() + edge_mapping.get_length();
       overwrite_range.shrink_begin(new_begin.checked_to_laddr());

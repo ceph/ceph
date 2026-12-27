@@ -278,6 +278,7 @@ static ceph::spinlock debug_lock;
 
     raw_static(const char *d, unsigned l) : raw((char*)d, l) { }
     ~raw_static() override {}
+    bool is_adoptable_local() const noexcept override { return false; }
   };
 
   class buffer::raw_claim_buffer : public buffer::raw {
@@ -286,6 +287,7 @@ static ceph::spinlock debug_lock;
     raw_claim_buffer(const char *b, unsigned l, deleter d)
         : raw((char*)b, l), del(std::move(d)) { }
     ~raw_claim_buffer() override {}
+    bool is_adoptable_local() const noexcept override { return false; }
   };
 
   ceph::unique_leakable_ptr<buffer::raw> buffer::copy(const char *c, unsigned len) {
@@ -545,6 +547,8 @@ static ceph::spinlock debug_lock;
   const char *buffer::ptr::raw_c_str() const { ceph_assert(_raw); return _raw->get_data(); }
   unsigned buffer::ptr::raw_length() const { ceph_assert(_raw); return _raw->get_len(); }
   int buffer::ptr::raw_nref() const { ceph_assert(_raw); return _raw->nref; }
+  bool buffer::ptr::is_adoptable_local() const { return _raw && _raw->is_adoptable_local(); }
+  void buffer::ptr::invalidate_crc() const { if (_raw) _raw->invalidate_crc(); }
 
   void buffer::ptr::copy_out(unsigned o, unsigned l, char *dest) const {
     ceph_assert(_raw);
