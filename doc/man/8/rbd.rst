@@ -4,6 +4,10 @@
  rbd -- manage rados block device (RBD) images
 ===============================================
 
+.. meta::
+   :description: The rbd subcommands and options for images, snapshots, clones, groups, mirroring and trash, with the image spec syntax, striping, kernel map options and examples.
+   :ceph-page-type: reference
+
 .. program:: rbd
 
 Synopsis

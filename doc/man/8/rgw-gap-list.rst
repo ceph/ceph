@@ -4,6 +4,10 @@
  rgw-gap-list -- List bucket entries with missing RADOS backing objects
 =============================================================================
 
+.. meta::
+   :description: The rgw-gap-list options that choose buckets and pools to scan for lost object data, verify or clear earlier results, and print JSON or Prometheus output, with examples.
+   :ceph-page-type: reference
+
 .. program:: rgw-gap-list
 
 Synopsis

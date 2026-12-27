@@ -4,6 +4,10 @@
  rbd-fuse -- expose rbd images as files
 =======================================
 
+.. meta::
+   :description: Options of rbd-fuse, which mounts a pool through FUSE so that each RBD image in it appears as a regular file, with the ways to unmount it and a warning against production use.
+   :ceph-page-type: reference
+
 .. program:: rbd-fuse
 
 Synopsis

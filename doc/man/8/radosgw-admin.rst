@@ -6,6 +6,10 @@
  radosgw-admin -- rados REST gateway user administration utility
 =================================================================
 
+.. meta::
+   :description: The radosgw-admin commands and options that manage RADOS Gateway users, keys, accounts, buckets, quotas, rate limits, roles, realms, zones, sync and logs, with examples.
+   :ceph-page-type: reference
+
 .. program:: radosgw-admin
 
 Synopsis

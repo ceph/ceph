@@ -4,6 +4,10 @@
  rbd-replay-prep -- prepare captured rados block device (RBD) workloads for replay
 ====================================================================================
 
+.. meta::
+   :description: Synopsis and options of rbd-replay-prep, which converts a raw RBD trace directory into a replay file for rbd-replay and can anonymize image and snapshot names, with one example.
+   :ceph-page-type: reference
+
 .. program:: rbd-replay-prep
 
 Synopsis

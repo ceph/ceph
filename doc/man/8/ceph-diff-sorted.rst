@@ -4,6 +4,10 @@
  ceph-diff-sorted -- compare two sorted files line by line
 ==========================================================
 
+.. meta::
+   :description: The ceph-diff-sorted arguments, output format, required sort order and exit status codes, with an example, for finding the differences between very large files.
+   :ceph-page-type: reference
+
 .. program:: ceph-diff-sorted
 
 Synopsis

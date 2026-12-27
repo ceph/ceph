@@ -4,6 +4,10 @@
  cephfs-mirror -- Ceph daemon for mirroring CephFS snapshots
 ============================================================
 
+.. meta::
+   :description: The cephfs-mirror options that set the Monitor address, keyring, configuration file, user name and debug log, and that run the snapshot mirroring daemon in the foreground.
+   :ceph-page-type: reference
+
 .. program:: cephfs-mirror
 
 Synopsis

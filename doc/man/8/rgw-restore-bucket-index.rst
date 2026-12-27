@@ -4,6 +4,10 @@
  rgw-restore-bucket-index -- try to restore a bucket's objects to its bucket index
 ==================================================================================
 
+.. meta::
+   :description: Options and warnings of rgw-restore-bucket-index, an experimental last-resort tool that scans the data pool and tries to add objects back to a lost bucket index, with an example.
+   :ceph-page-type: reference
+
 .. program:: rgw-restore-bucket-index
 
 Synopsis

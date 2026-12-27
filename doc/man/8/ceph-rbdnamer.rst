@@ -4,6 +4,10 @@
  ceph-rbdnamer -- udev helper to name RBD devices
 ==================================================
 
+.. meta::
+   :description: Synopsis of ceph-rbdnamer, the command that prints the pool, namespace, image and snapshot names of an RBD device so that udev rules can create its symlinks.
+   :ceph-page-type: reference
+
 .. program:: ceph-rbdnamer
 
 

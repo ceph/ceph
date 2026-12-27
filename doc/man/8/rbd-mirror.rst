@@ -4,6 +4,10 @@
  rbd-mirror -- Ceph daemon for mirroring RBD images
 ===================================================
 
+.. meta::
+   :description: Options of rbd-mirror, the daemon that replays image changes from remote clusters in a local cluster, with the paths searched for remote cluster settings and keyrings.
+   :ceph-page-type: reference
+
 .. program:: rbd-mirror
 
 Synopsis

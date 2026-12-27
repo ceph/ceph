@@ -6,6 +6,10 @@
  ceph-fuse -- FUSE-based client for ceph
 =========================================
 
+.. meta::
+   :description: The ceph-fuse options that set the Monitor address, CephX user, keyring, file system and root directory of a CephFS mount in user space, with the command to unmount it.
+   :ceph-page-type: reference
+
 .. program:: ceph-fuse
 
 Synopsis

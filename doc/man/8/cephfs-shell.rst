@@ -6,6 +6,10 @@
 cephfs-shell -- Shell-like tool talking with CephFS
 ===================================================
 
+.. meta::
+   :description: The cephfs-shell options, its commands for files, directories, snapshots, quotas and extended attributes, a sample configuration file and the exit codes.
+   :ceph-page-type: reference
+
 .. program:: cephfs-shell
 
 Synopsis

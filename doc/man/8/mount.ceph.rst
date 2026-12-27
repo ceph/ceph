@@ -4,6 +4,10 @@
  mount.ceph -- mount a Ceph file system
 ========================================
 
+.. meta::
+   :description: The device string and the basic and advanced mount options of mount.ceph, the helper that mounts CephFS with the Linux kernel client, with examples.
+   :ceph-page-type: reference
+
 .. program:: mount.ceph
 
 Synopsis
