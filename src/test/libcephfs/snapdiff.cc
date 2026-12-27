@@ -71,6 +71,9 @@ public:
   void set_diff_mask(unsigned mask) {
     diff_mask = mask;
   }
+  ceph_mount_info *get_mount() {
+    return cmount;
+  }
   void remount() {
     ceph_shutdown(cmount);
     ceph_create(&cmount, NULL);
@@ -633,6 +636,45 @@ public:
     }
 
     return r;
+  }
+
+  int conf_set(const char *option, const char *value) {
+    return ceph_conf_set(cmount, option, value);
+  }
+
+  // start a blockdiff before its blocks are asked for
+  int file_blockdiff_prepare(const char* relpath, const char* snap1,
+                             const char* snap2, ceph_file_blockdiff_info *info)
+  {
+    auto s1 = make_snap_name(snap1);
+    auto s2 = make_snap_name(snap2);
+    return ceph_file_blockdiff_prepare(cmount, dir_path, relpath,
+                                       s1.c_str(), s2.c_str(), info);
+  }
+
+  // read all the blocks of a blockdiff stream and release it
+  int read_file_blockdiff(ceph_file_blockdiff_info *info,
+                          interval_set<uint64_t> *actual)
+  {
+    actual->clear();
+    uint64_t end = 0;
+    int r = 1;
+    while (r > 0) {
+      ceph_file_blockdiff_changedblocks blocks;
+      r = ceph_file_blockdiff(info, &blocks);
+      if (r < 0) {
+        break;
+      }
+      for (uint64_t i = 0; i < blocks.num_blocks; ++i) {
+        // the blocks come in file order
+        EXPECT_LE(end, blocks.b[i].offset);
+        end = blocks.b[i].offset + blocks.b[i].len;
+        actual->union_insert(blocks.b[i].offset, blocks.b[i].len);
+      }
+      ceph_free_file_blockdiff_buffer(&blocks);
+    }
+    int finish_r = ceph_file_blockdiff_finish(info);
+    return r < 0 ? r : finish_r;
   }
 
   int read_range(const char* relpath, uint64_t offset, uint64_t len,
@@ -2572,7 +2614,16 @@ TEST(LibCephFS, BlockDiffDifferentAuthRanks)
 
   interval_set<uint64_t> expected;
   interval_set<uint64_t> actual;
-  expected.insert(0, 2 * object_size);
+  // The MDS is not auth for both snapshot inodes and reports the whole
+  // file. A client that lists the objects itself reports what changed.
+  char direct_scan[16];
+  ASSERT_EQ(0, test_mount.conf_get("client_file_blockdiff_direct_scan",
+                                   direct_scan, sizeof(direct_scan)));
+  if (std::string(direct_scan) == "true") {
+    expected.insert(object_size, write_length);
+  } else {
+    expected.insert(0, 2 * object_size);
+  }
   ASSERT_EQ(0, test_mount.for_each_file_blockdiff(
                  "old/fileA", "snap1", "snap2", nullptr, &actual));
   ASSERT_EQ(expected, actual);
@@ -3022,6 +3073,353 @@ TEST(LibCephFS, BlockDiffObjectPunchedBetweenSnapshots)
   interval_set<uint64_t> expected;
   expected.insert(obj, obj);
   ASSERT_EQ(expected, changed) << "changed=" << changed;
+}
+
+// What is in @changed has to cover every byte that differs between two
+// versions of a file. Past the end of the older version only data counts:
+// whoever applies the blocks sets the size, and gets zeros there.
+static void verify_blocks_cover_changes(const std::string &older,
+                                        const std::string &newer,
+                                        const interval_set<uint64_t> &changed)
+{
+  for (uint64_t off = 0; off < newer.size(); ++off) {
+    bool differs = off < older.size() ? older[off] != newer[off]
+                                      : newer[off] != '\0';
+    if (differs) {
+      ASSERT_TRUE(changed.contains(off))
+        << "offset " << off << " differs, changed=" << changed;
+    }
+  }
+  if (!changed.empty()) {
+    ASSERT_LE(changed.range_end(), newer.size());
+  }
+}
+
+// The client can find the changed blocks by listing the objects of a file
+// itself (client_file_blockdiff_direct_scan). It has to report what the MDS
+// reports, and that has to cover what really changed.
+TEST(LibCephFS, BlockDiffDirectScanMatchesMDS)
+{
+  TestMount test_mount("BlockDiffDirectScanMatchesMDS");
+  const std::vector<const char*> snaps = {"snap0", "snap1", "snap2", "snap3",
+                                          "snap4", "snap5"};
+  SnapCleanup cleanup{test_mount, snaps};
+  // small objects, so that there are many of them
+  const uint64_t obj = 64 * 1024;
+  const uint64_t max_size = 200 * obj;
+
+  auto seed = std::random_device()();
+  std::cout << "seed=" << seed << std::endl;
+  std::mt19937 rng(seed);
+  auto rnd = [&rng](uint64_t lo, uint64_t hi) {
+    return std::uniform_int_distribution<uint64_t>(lo, hi)(rng);
+  };
+
+  ASSERT_EQ(0, test_mount.create_file_with_layout("fileA", obj));
+  uint64_t size = 0;
+  std::vector<std::string> content;
+  for (size_t i = 0; i < snaps.size(); ++i) {
+    for (auto n = rnd(1, 4); n > 0; --n) {
+      uint64_t off = rnd(0, max_size - 1);
+      uint64_t len = rnd(1, std::min<uint64_t>(5 * obj, max_size - off));
+      ASSERT_LE(0, test_mount.write_random("fileA", 1, len, off));
+      size = std::max(size, off + len);
+    }
+    if (rnd(0, 2) == 0) {
+      // cut a part off
+      size = rnd(0, size);
+      std::cout << "truncate: " << size << std::endl;
+      ASSERT_EQ(0, test_mount.truncate("fileA", size));
+      ASSERT_TRUE(test_mount.wait_for_truncate("fileA", size));
+    }
+    if (rnd(0, 2) == 0) {
+      // grow without data
+      size = rnd(size, max_size);
+      std::cout << "extend: " << size << std::endl;
+      ASSERT_EQ(0, test_mount.truncate("fileA", size));
+    }
+    if (size > 0 && rnd(0, 2) == 0) {
+      uint64_t off = rnd(0, size - 1);
+      uint64_t len = rnd(1, std::min<uint64_t>(4 * obj, size - off));
+      std::cout << "punch: [" << off << "~" << len << "]" << std::endl;
+      ASSERT_EQ(0, test_mount.punch_hole("fileA", off, len));
+    }
+    ASSERT_EQ(0, test_mount.sync());
+    ASSERT_EQ(0, test_mount.mksnap(snaps[i]));
+
+    std::string data;
+    auto snap_file = test_mount.make_snap_path(snaps[i], "fileA");
+    ASSERT_EQ((int)size, test_mount.read_range(snap_file.c_str(), 0, size, &data));
+    content.push_back(std::move(data));
+  }
+
+  int pair = 0;
+  for (size_t i = 0; i < snaps.size(); ++i) {
+    for (size_t j = i + 1; j < snaps.size(); ++j, ++pair) {
+      std::cout << "---------" << snaps[i] << " vs " << snaps[j]
+                << "---------" << std::endl;
+      interval_set<uint64_t> mds, direct;
+      ASSERT_EQ(0, test_mount.conf_set("client_file_blockdiff_direct_scan", "false"));
+      ASSERT_EQ(0, test_mount.for_each_file_blockdiff("fileA", snaps[i], snaps[j],
+                                                      nullptr, &mds));
+      ASSERT_EQ(0, test_mount.conf_set("client_file_blockdiff_direct_scan", "true"));
+      // also with few listings at a time, which then finish out of order
+      // and have to be kept going one by one
+      bool few = pair % 2;
+      ASSERT_EQ(0, test_mount.conf_set(
+                     "client_file_blockdiff_max_concurrent_object_scans",
+                     few ? "3" : "64"));
+      ASSERT_EQ(0, test_mount.conf_set(
+                     "client_file_blockdiff_max_inflight_object_scans",
+                     few ? "5" : "128"));
+      ASSERT_EQ(0, test_mount.for_each_file_blockdiff("fileA", snaps[i], snaps[j],
+                                                      nullptr, &direct));
+      ASSERT_EQ(mds, direct) << "mds=" << mds << " direct=" << direct;
+      verify_blocks_cover_changes(content[i], content[j], direct);
+      if (HasFatalFailure()) {
+        return;
+      }
+    }
+  }
+}
+
+// Blockdiffs can be set up before their blocks are needed. The client then
+// scans ahead as far as it has room.
+TEST(LibCephFS, BlockDiffDirectScanPrepare)
+{
+  TestMount test_mount("BlockDiffDirectScanPrepare");
+  SnapCleanup cleanup{test_mount, {"snap1", "snap2"}};
+  const uint64_t obj = 64 * 1024;
+  const int nfiles = 12;
+
+  auto name = [](int i) { return "file" + std::to_string(i); };
+  auto nobjs = [](int i) { return (uint64_t)(40 + 3 * i); };
+  for (int i = 0; i < nfiles; ++i) {
+    ASSERT_EQ(0, test_mount.create_file_with_layout(name(i).c_str(), obj));
+    ASSERT_LE(0, test_mount.write_random(name(i).c_str(), 1, nobjs(i) * obj, 0));
+  }
+  ASSERT_EQ(0, test_mount.mkdir("dirA"));
+  ASSERT_EQ(0, test_mount.mksnap("snap1"));
+
+  // file i: a block in every (i+2)th object. file 3 is left alone.
+  for (int i = 0; i < nfiles; ++i) {
+    if (i == 3) {
+      continue;
+    }
+    for (uint64_t o = i % 3; o < nobjs(i); o += i + 2) {
+      ASSERT_LE(0, test_mount.write_random(name(i).c_str(), 1, 4096,
+                                           o * obj + 8192));
+    }
+  }
+  // one that grew and one that was cut
+  ASSERT_EQ(0, test_mount.truncate(name(0).c_str(), (nobjs(0) + 3) * obj));
+  ASSERT_EQ(0, test_mount.truncate(name(1).c_str(), 10 * obj + obj / 2));
+  ASSERT_TRUE(test_mount.wait_for_truncate(name(1).c_str(), 10 * obj + obj / 2));
+  ASSERT_LE(0, test_mount.write_random("fileN", 1, obj, 0));
+  ASSERT_EQ(0, test_mount.sync());
+  ASSERT_EQ(0, test_mount.mksnap("snap2"));
+
+  // what the MDS reports
+  ASSERT_EQ(0, test_mount.conf_set("client_file_blockdiff_direct_scan", "false"));
+  std::vector<interval_set<uint64_t>> expected(nfiles);
+  for (int i = 0; i < nfiles; ++i) {
+    ASSERT_EQ(0, test_mount.for_each_file_blockdiff(name(i).c_str(), "snap1",
+                                                    "snap2", nullptr,
+                                                    &expected[i]));
+    if (i == 3) {
+      ASSERT_TRUE(expected[i].empty());
+    } else {
+      ASSERT_FALSE(expected[i].empty());
+    }
+  }
+  // the MDS does nothing ahead
+  ceph_file_blockdiff_info info;
+  ASSERT_EQ(-EOPNOTSUPP, test_mount.file_blockdiff_prepare(name(0).c_str(),
+                                                          "snap1", "snap2",
+                                                          &info));
+
+  // a new client: it holds no caps on the files, as one that only reads
+  // the snapshots
+  test_mount.remount();
+  ASSERT_EQ(0, test_mount.conf_set("client_file_blockdiff_direct_scan", "true"));
+  ASSERT_EQ(-ENOENT, test_mount.file_blockdiff_prepare("fileN", "snap1",
+                                                      "snap2", &info));
+  ASSERT_EQ(-EINVAL, test_mount.file_blockdiff_prepare("dirA", "snap1",
+                                                      "snap2", &info));
+  ASSERT_EQ(-EINVAL, test_mount.file_blockdiff_prepare(name(0).c_str(), "snap2",
+                                                      "snap1", &info));
+
+  std::vector<ceph_file_blockdiff_info> infos(nfiles);
+  auto prepare_all = [&]() {
+    for (int i = 0; i < nfiles; ++i) {
+      ASSERT_EQ(0, test_mount.file_blockdiff_prepare(name(i).c_str(), "snap1",
+                                                     "snap2", &infos[i]));
+    }
+  };
+
+  // all of them scanned ahead
+  prepare_all();
+  if (HasFatalFailure()) {
+    return;
+  }
+  for (int i = 0; i < nfiles; ++i) {
+    interval_set<uint64_t> actual;
+    ASSERT_EQ(0, test_mount.read_file_blockdiff(&infos[i], &actual));
+    ASSERT_EQ(expected[i], actual) << name(i) << " expected=" << expected[i]
+                                   << " actual=" << actual;
+  }
+
+  // Next to no room: one scan runs ahead and one object is listed at a
+  // time. The blocks are asked for in an order that finds most scans not
+  // started.
+  ASSERT_EQ(0, test_mount.conf_set("client_file_blockdiff_max_scan_backlog", "1"));
+  ASSERT_EQ(0, test_mount.conf_set(
+                 "client_file_blockdiff_max_concurrent_object_scans", "1"));
+  ASSERT_EQ(0, test_mount.conf_set(
+                 "client_file_blockdiff_max_inflight_object_scans", "2"));
+  prepare_all();
+  if (HasFatalFailure()) {
+    return;
+  }
+  for (int i = nfiles - 1; i >= 0; --i) {
+    interval_set<uint64_t> actual;
+    ASSERT_EQ(0, test_mount.read_file_blockdiff(&infos[i], &actual));
+    ASSERT_EQ(expected[i], actual) << name(i) << " expected=" << expected[i]
+                                   << " actual=" << actual;
+  }
+
+  // given up while they run, the room goes to the ones that are left
+  ASSERT_EQ(0, test_mount.conf_set("client_file_blockdiff_max_scan_backlog",
+                                   "1048576"));
+  ASSERT_EQ(0, test_mount.conf_set(
+                 "client_file_blockdiff_max_concurrent_object_scans", "64"));
+  ASSERT_EQ(0, test_mount.conf_set(
+                 "client_file_blockdiff_max_inflight_object_scans", "8"));
+  prepare_all();
+  if (HasFatalFailure()) {
+    return;
+  }
+  for (int i = 0; i < nfiles; i += 2) {
+    ASSERT_EQ(0, ceph_file_blockdiff_finish(&infos[i]));
+  }
+  for (int i = 1; i < nfiles; i += 2) {
+    interval_set<uint64_t> actual;
+    ASSERT_EQ(0, test_mount.read_file_blockdiff(&infos[i], &actual));
+    ASSERT_EQ(expected[i], actual) << name(i) << " expected=" << expected[i]
+                                   << " actual=" << actual;
+  }
+
+  // a client that goes away with scans left running
+  prepare_all();
+  if (HasFatalFailure()) {
+    return;
+  }
+  test_mount.remount();
+}
+
+// A snapshot can be taken while a client still holds data it wrote before
+// it. The objects do not show that data until it is written out, so a scan
+// of them has to wait for that, as a read of the snapshot does.
+TEST(LibCephFS, BlockDiffDirectScanUnflushedWriters)
+{
+  TestMount test_mount("BlockDiffDirectScanUnflushedWriters");
+  SnapCleanup cleanup{test_mount, {"snap1", "snap2"}};
+  const uint64_t obj = 4 * 1024 * 1024;
+  const uint64_t blk = 1024 * 1024;
+
+  for (auto f : {"fileA", "fileB", "fileC", "fileD"}) {
+    ASSERT_EQ(0, test_mount.create_file_with_layout(f, obj));
+    ASSERT_LE(0, test_mount.write_random(f, 4, obj, 0));
+  }
+  ASSERT_EQ(0, test_mount.sync());
+  ASSERT_EQ(0, test_mount.mksnap("snap1"));
+
+  // another client, which keeps what it writes until it has to let go
+  struct ceph_mount_info *writer;
+  ASSERT_EQ(0, ceph_create(&writer, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(writer, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(writer, NULL));
+  ASSERT_EQ(0, ceph_conf_set(writer, "client_oc_max_dirty_age", "300"));
+  ASSERT_EQ(0, ceph_mount(writer, NULL));
+
+  std::string data(blk, 'x');
+  std::vector<int> fds;
+  for (auto f : {"fileA", "fileB"}) {
+    int fd = ceph_open(writer, test_mount.make_file_path(f).c_str(), O_WRONLY, 0);
+    ASSERT_LE(0, fd);
+    // a block in the second object, and two objects past the end
+    ASSERT_EQ((int)blk, ceph_write(writer, fd, data.c_str(), blk, obj + blk));
+    ASSERT_EQ((int)blk, ceph_write(writer, fd, data.c_str(), blk, 4 * obj));
+    ASSERT_EQ((int)blk, ceph_write(writer, fd, data.c_str(), blk, 5 * obj + blk));
+    fds.push_back(fd);
+  }
+  // and the client that asks for the blocks does the same to a third file
+  int fd = ceph_open(test_mount.get_mount(),
+                     test_mount.make_file_path("fileC").c_str(), O_WRONLY, 0);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ((int)blk, ceph_write(test_mount.get_mount(), fd, data.c_str(), blk,
+                                 2 * obj));
+  // a file that is only held open for writing
+  int idle_fd = ceph_open(writer, test_mount.make_file_path("fileD").c_str(),
+                          O_WRONLY, 0);
+  ASSERT_LE(0, idle_fd);
+  fds.push_back(idle_fd);
+
+  ASSERT_EQ(0, test_mount.mksnap("snap2"));
+
+  // what is past the objects of the older snapshot is reported as a whole
+  interval_set<uint64_t> expected;
+  expected.insert(obj + blk, blk);
+  expected.insert(4 * obj, obj + 2 * blk);
+  interval_set<uint64_t> expected_c;
+  expected_c.insert(2 * obj, blk);
+
+  // the MDS is asked
+  interval_set<uint64_t> changed;
+  ASSERT_EQ(0, test_mount.conf_set("client_file_blockdiff_direct_scan", "false"));
+  ASSERT_EQ(0, test_mount.for_each_file_blockdiff("fileA", "snap1", "snap2",
+                                                  nullptr, &changed));
+  ASSERT_EQ(expected, changed) << "changed=" << changed;
+
+  // The client scans. A writer starts to write its data out when it sees
+  // the snapshot, so a scan may or may not be started ahead here. Whichever
+  // it is, the data has to show.
+  ASSERT_EQ(0, test_mount.conf_set("client_file_blockdiff_direct_scan", "true"));
+  auto direct_scan = [&](const char *f, interval_set<uint64_t> *actual) {
+    ceph_file_blockdiff_info info;
+    int r = test_mount.file_blockdiff_prepare(f, "snap1", "snap2", &info);
+    std::cout << f << ": prepare r=" << r << std::endl;
+    if (r == 0) {
+      return test_mount.read_file_blockdiff(&info, actual);
+    }
+    EXPECT_EQ(-EAGAIN, r);
+    return test_mount.for_each_file_blockdiff(f, "snap1", "snap2", nullptr,
+                                              actual);
+  };
+  ASSERT_EQ(0, direct_scan("fileB", &changed));
+  ASSERT_EQ(expected, changed) << "changed=" << changed;
+  ASSERT_EQ(0, direct_scan("fileC", &changed));
+  ASSERT_EQ(expected_c, changed) << "changed=" << changed;
+
+  // Nothing says that the idle writer holds no data: the snapshot is a
+  // view of the file it has caps on. That is found out when the blocks are
+  // asked for, and it stays known.
+  ceph_file_blockdiff_info info;
+  ASSERT_EQ(-EAGAIN, test_mount.file_blockdiff_prepare("fileD", "snap1", "snap2",
+                                                      &info));
+  ASSERT_EQ(0, test_mount.for_each_file_blockdiff("fileD", "snap1", "snap2",
+                                                  nullptr, &changed));
+  ASSERT_TRUE(changed.empty()) << "changed=" << changed;
+  ASSERT_EQ(0, test_mount.file_blockdiff_prepare("fileD", "snap1", "snap2",
+                                                 &info));
+  ASSERT_EQ(0, test_mount.read_file_blockdiff(&info, &changed));
+  ASSERT_TRUE(changed.empty()) << "changed=" << changed;
+
+  ASSERT_EQ(0, ceph_close(test_mount.get_mount(), fd));
+  for (auto wfd : fds) {
+    ASSERT_EQ(0, ceph_close(writer, wfd));
+  }
+  ceph_shutdown(writer);
 }
 
 // Large xattrs and varying file counts force overflow at the last entry.
