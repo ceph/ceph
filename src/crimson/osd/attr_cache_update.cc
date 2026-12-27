@@ -42,6 +42,7 @@ void update_attr_cache(
       ceph::bufferlist bl;
       i.decode_bl(bl);
       if (auto attrs = find(i.get_oid(op->oid)); attrs) {
+	detach_oversized_attr_buffer(bl);
 	(*attrs)[std::move(name)] = std::move(bl);
       }
       break;
@@ -51,6 +52,7 @@ void update_attr_cache(
       i.decode_attrset(aset);
       if (auto attrs = find(i.get_oid(op->oid)); attrs) {
 	for (auto& [name, bl] : aset) {
+	  detach_oversized_attr_buffer(bl);
 	  (*attrs)[name] = std::move(bl);
 	}
       }
@@ -111,6 +113,7 @@ void update_attr_cache(
       ceph::bufferlist bl;
       i.decode_bl(bl);
       if (auto header = find_header(i.get_oid(op->oid)); header) {
+	detach_oversized_attr_buffer(bl);
 	*header = std::move(bl);
       }
       break;

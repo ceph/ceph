@@ -68,4 +68,26 @@ void update_attr_cache_meta(
   attr_map_t& attrs,
   pending_meta_attrs_t&& pending);
 
+/// Detach a small cached xattr or omap-header bufferlist from an oversized
+/// backing buffer::raw (e.g. a multi-MiB MOSDOp DATA segment carrying both
+/// WRITEFULL payload and SETXATTR values) so obc->attr_cache does not pin
+/// large receive buffers in the OBC LRU.
+inline void detach_oversized_attr_buffer(ceph::buffer::list& bl)
+{
+  const unsigned len = bl.length();
+  if (len == 0) {
+    if (bl.get_num_buffers() > 0) {
+      bl.clear();
+    }
+    return;
+  }
+  uint64_t raw_bytes = 0;
+  for (const auto& bp : bl.buffers()) {
+    raw_bytes += bp.raw_length();
+  }
+  if (raw_bytes > static_cast<uint64_t>(len) + 4096ull) {
+    bl.rebuild();
+  }
+}
+
 } // namespace crimson::osd
