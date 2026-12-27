@@ -1051,13 +1051,18 @@ bool Condition::eval(const Environment& env, const LogOut& eval_log) const {
 
   if (isruntime) {
     // any of the values may be the ${...} variable that made this a runtime
-    // condition, and the others are not variables
+    // condition, and the others are not variables. a name that is repeated is
+    // resolved once: copying its values again would not change the result
+    flat_set<std::string_view> resolved;
     for (const auto& v : vals) {
       if (v.size() < 3 || !v.starts_with("${") || !v.ends_with('}')) {
         continue;
       }
       const string k = v.substr(2, v.size() - 3);
       const auto& it = env.equal_range(k);
+      if (it.first == it.second || !resolved.insert(it.first->first).second) {
+        continue;
+      }
       for (auto itr = it.first; itr != it.second; itr++) {
         runtime_vals.emplace_back(itr->second);
       }

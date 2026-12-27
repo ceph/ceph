@@ -15,6 +15,8 @@
 
 #include "rgw_iam_policy.h"
 
+#include <cstring>
+#include <sstream>
 #include <string>
 
 #include <boost/intrusive_ptr.hpp>
@@ -248,6 +250,29 @@ TEST_F(PolicyTest, EvalVariableAmongConditionValues) {
   other.emplace("s3:prefix", "bob");
   EXPECT_EQ(p.eval(other, none, s3ListBucket, arn, principal),
             Effect::Pass);
+}
+
+TEST_F(PolicyTest, EvalRepeatedVariableResolvedOnce) {
+  Condition c(TokenID::StringEquals, "s3:prefix", strlen("s3:prefix"), false);
+  c.isruntime = true;
+  c.vals = {"${aws:username}", "x", "${aws:Referer}", "${aws:username}",
+            "${aws:absent}", "${aws:Referer}", "${aws:username}"};
+
+  Environment e;
+  e.emplace("aws:username", "alice");
+  e.emplace("aws:Referer", "page");
+  e.emplace("s3:prefix", "bob");
+
+  // the log shows the values that the request's value is compared with
+  std::ostringstream log;
+  EXPECT_FALSE(c.eval(e, rgw::IAM::LogOut(log)));
+  EXPECT_NE(log.str().find(" against `[alice,page]`"),
+            string::npos) << log.str();
+
+  // the last variable is still resolved
+  e.erase("s3:prefix");
+  e.emplace("s3:prefix", "page");
+  EXPECT_TRUE(c.eval(e, nullptr));
 }
 
 TEST_F(PolicyTest, Parse2) {
