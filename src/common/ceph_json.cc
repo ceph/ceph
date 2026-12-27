@@ -207,36 +207,6 @@ vector<string> JSONObj::get_array_elements()
  return decoded_elements;
 }
 
-// parse the complete internal json_buffer
-bool JSONParser::parse()
-{
-  children.clear();
-
-  if (ceph_json::detail::read_json(json_buffer, data, options))
-   return false;
-
-  build_children();
-
-  return true;
-}
-
-// parse the internal json_buffer up to len
-bool JSONParser::parse(int len)
-{
-  if (0 > len || static_cast<std::size_t>(len) > json_buffer.size()) {
-    return false;
-  }
-
-  children.clear();
-
-  if (ceph_json::detail::read_json(std::string_view {json_buffer}.substr(0, len), data, options))
-   return false;
-
-  build_children();
-
-  return true;
-}
-
 // parse a supplied JSON fragment:
 bool JSONParser::parse(std::string_view json_string_view) 
 {

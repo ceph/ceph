@@ -717,8 +717,6 @@ inline std::ostream& operator<<(std::ostream &out, const JSONObj::data_val& dv) 
 
 class JSONParser final : public JSONObj
 {
-  int buf_len = 0;
-  std::string json_buffer;
   ceph_json::parse_options options;
 
   ceph_json::detail::tree_value data;
@@ -728,10 +726,6 @@ public:
     : options(options) { node = &data; }
 
   ~JSONParser() override = default;
-
-  // operate on the internal buffer:
-  bool parse();
-  bool parse(int len);
 
   // operate on a string/stringlike range or object:
   bool parse(std::string_view sv);
@@ -752,9 +746,6 @@ public:
   }
 
   [[deprecated("this may not be reliable")]] bool parse_file(const std::filesystem::path file_name); 
-
-public:
-  const char *get_json() const noexcept{ return json_buffer.c_str(); }
 };
 
 class JSONDecoder final {
