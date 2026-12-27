@@ -4,6 +4,10 @@
  ceph-volume-systemd -- systemd ceph-volume helper tool
 =======================================================
 
+.. meta::
+   :description: The input format of ceph-volume-systemd, which turns a systemd instance name into a ceph-volume trigger call that activates an OSD, with an example for lvm.
+   :ceph-page-type: reference
+
 .. program:: ceph-volume-systemd
 
 Synopsis

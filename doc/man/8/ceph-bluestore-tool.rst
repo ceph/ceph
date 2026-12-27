@@ -4,6 +4,10 @@
  ceph-bluestore-tool -- bluestore administrative tool
 ======================================================
 
+.. meta::
+   :description: The ceph-bluestore-tool commands that check, repair and reshard a BlueStore OSD, manage BlueFS devices and device labels, and report free space, with the options that they take.
+   :ceph-page-type: reference
+
 .. program:: ceph-bluestore-tool
 
 Synopsis

@@ -4,6 +4,10 @@
  ceph-mon -- ceph monitor daemon
 =================================
 
+.. meta::
+   :description: The ceph-mon options that run a Monitor in the foreground or debug mode, set its user and group, and initialize its data directory from an fsid, a Monitor list and a secret key.
+   :ceph-page-type: reference
+
 .. program:: ceph-mon
 
 Synopsis

@@ -4,6 +4,10 @@
 ceph-objectstore-tool -- modify or examine the state of an OSD
 ==============================================================
 
+.. meta::
+   :description: The operations and options of ceph-objectstore-tool for a stopped OSD, with examples that list objects, find the PG of an object, fix lost objects, and read or edit object data, omap and attributes.
+   :ceph-page-type: reference
+
 Synopsis
 ========
 

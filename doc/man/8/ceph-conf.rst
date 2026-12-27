@@ -4,6 +4,10 @@
  ceph-conf -- ceph conf file tool
 ==================================
 
+.. meta::
+   :description: The ceph-conf actions and options that look up a setting, list or filter sections, and resolve file search lists from local configuration files, not from the Monitors, with examples.
+   :ceph-page-type: reference
+
 .. program:: ceph-conf
 
 Synopsis

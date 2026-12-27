@@ -4,6 +4,10 @@
  ceph-kvstore-tool -- ceph kvstore manipulation tool
 =====================================================
 
+.. meta::
+   :description: The ceph-kvstore-tool commands that list, read, set, remove, copy, compact and repair the key-value pairs of an offline RocksDB or BlueStore store, such as OSD omap data.
+   :ceph-page-type: reference
+
 .. program:: ceph-kvstore-tool
 
 Synopsis

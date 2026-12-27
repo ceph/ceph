@@ -6,6 +6,10 @@
  ceph-mds -- ceph metadata server daemon
 =========================================
 
+.. meta::
+   :description: The ceph-mds options that set the MDS name and ID, the Monitor address, the configuration file, and the user and group, and that run the daemon in the foreground or in debug mode.
+   :ceph-page-type: reference
+
 .. program:: ceph-mds
 
 Synopsis

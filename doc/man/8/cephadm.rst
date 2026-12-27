@@ -4,6 +4,10 @@
  cephadm -- manage the local cephadm host
 =========================================
 
+.. meta::
+   :description: The cephadm subcommands and options that bootstrap a cluster, deploy, adopt and remove daemons on the local host, open container shells, print daemon logs and prepare hosts.
+   :ceph-page-type: reference
+
 .. program:: cephadm
 
 Synopsis
