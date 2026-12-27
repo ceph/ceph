@@ -22,6 +22,7 @@
 
 #include "erasure-code/ErasureCodeInterface.h"
 #include "include/buffer_fwd.h"
+#include <utility>
 #include "include/ceph_assert.h"
 #include "include/encoding.h"
 #include "common/interval_map.h"
@@ -38,7 +39,7 @@ struct bl_split_merge {
   ceph::buffer::list split(
       uint64_t offset,
       uint64_t length,
-      ceph::buffer::list &bl) const {
+      const ceph::buffer::list &bl) const {
     ceph::buffer::list out;
     out.substr_of(bl, offset, length);
     return out;
@@ -959,7 +960,7 @@ public:
 };
 
 class shard_extent_map_t {
-  static const uint64_t invalid_offset = std::numeric_limits<uint64_t>::max();
+  static constexpr uint64_t invalid_offset = std::numeric_limits<uint64_t>::max();
 
 public:
   const stripe_info_t *sinfo;
@@ -1029,6 +1030,29 @@ public:
     start_offset(invalid_offset),
     end_offset(invalid_offset),
     extent_maps(sinfo->get_k_plus_m()) {}
+
+  shard_extent_map_t(const shard_extent_map_t &) = default;
+  shard_extent_map_t &operator=(const shard_extent_map_t &) = default;
+
+  shard_extent_map_t(shard_extent_map_t &&other) noexcept :
+    sinfo(other.sinfo),
+    ro_start(std::exchange(other.ro_start, invalid_offset)),
+    ro_end(std::exchange(other.ro_end, invalid_offset)),
+    start_offset(std::exchange(other.start_offset, invalid_offset)),
+    end_offset(std::exchange(other.end_offset, invalid_offset)),
+    extent_maps(std::move(other.extent_maps)) {}
+
+  shard_extent_map_t &operator=(shard_extent_map_t &&other) noexcept {
+    if (this != &other) {
+      sinfo = other.sinfo;
+      ro_start = std::exchange(other.ro_start, invalid_offset);
+      ro_end = std::exchange(other.ro_end, invalid_offset);
+      start_offset = std::exchange(other.start_offset, invalid_offset);
+      end_offset = std::exchange(other.end_offset, invalid_offset);
+      extent_maps = std::move(other.extent_maps);
+    }
+    return *this;
+  }
 
   shard_extent_map_t(const stripe_info_t *sinfo,
                      shard_id_map<extent_map> &&_extent_maps) :
@@ -1101,10 +1125,14 @@ public:
   shard_extent_map_t intersect(std::optional<shard_extent_set_t> const &other) const;
   shard_extent_map_t intersect(shard_extent_set_t const &other) const;
   void insert_in_shard(shard_id_t shard, uint64_t off, const buffer::list &bl);
+  void insert_in_shard(shard_id_t shard, uint64_t off, buffer::list &&bl);
   void insert_in_shard(shard_id_t shard, uint64_t off, const buffer::list &bl,
+                       uint64_t new_start, uint64_t new_end);
+  void insert_in_shard(shard_id_t shard, uint64_t off, buffer::list &&bl,
                        uint64_t new_start, uint64_t new_end);
   void insert_ro_zero_buffer(uint64_t ro_offset, uint64_t ro_length);
   void insert(shard_extent_map_t const &other);
+  void insert(shard_extent_map_t &&other);
   void append_zeros_to_ro_offset(uint64_t ro_offset);
   void insert_ro_extent_map(const extent_map &host_extent_map);
   extent_set get_extent_superset() const;
