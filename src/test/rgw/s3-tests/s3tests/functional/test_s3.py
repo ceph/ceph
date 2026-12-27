@@ -9617,6 +9617,53 @@ def test_lifecycle_expiration_newer_noncurrent_page_boundary_null_noncurrent():
                                        {'null'}, lc_interval)
     assert remaining == set(ids[:4])
 
+# several tag rules on each of two prefixes, each keeping a different number
+# of noncurrent versions. the versions of a key match different rules
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_expiration
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
+def test_lifecycle_expiration_newer_noncurrent_tags():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    lc_interval = get_lc_debug_interval()
+
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+
+    # v0 is the oldest version and v7 is current
+    ids = {'a/k': [], 'b/k': []}
+    for key in ids:
+        for ix in range(8):
+            tagging = ['color=red', 'color=blue', ''][ix % 3]
+            response = client.put_object(Bucket=bucket_name, Key=key,
+                                         Body='v%d' % ix, Tagging=tagging)
+            ids[key].append(response['VersionId'])
+
+    def rule(prefix, color, newer):
+        expiration = {'NoncurrentDays': 1}
+        if newer:
+            expiration['NewerNoncurrentVersions'] = newer
+        return {
+            'ID': '%s-%s' % (prefix, color),
+            'Filter': {'And': {'Prefix': prefix + '/',
+                               'Tags': [{'Key': 'color', 'Value': color}]}},
+            'NoncurrentVersionExpiration': expiration,
+            'Status': 'Enabled',
+        }
+
+    response = client.put_bucket_lifecycle_configuration(
+        Bucket=bucket_name, LifecycleConfiguration={'Rules': [
+            rule('a', 'red', 1), rule('a', 'blue', 4),
+            rule('b', 'red', 3), rule('b', 'blue', 0)]})
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    # v0, v3 and v6 are red, v1 and v4 are blue, v2 and v5 have no tags
+    for key, expired in (('a/k', {0, 1, 3}), ('b/k', {0, 1, 3, 4})):
+        gone = {ids[key][ix] for ix in expired}
+        remaining = _lc_page_boundary_wait(client, bucket_name, key, gone, lc_interval)
+        assert remaining == set(ids[key]) - gone
+
 def get_byte_buffer(nbytes):
     buf = BytesIO(b"")
     for x in range(nbytes):
