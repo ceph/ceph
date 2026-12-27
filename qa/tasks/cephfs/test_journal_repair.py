@@ -29,6 +29,12 @@ class TestJournalRepair(CephFSTestCase):
         from the journalled dentries.
         """
 
+        # The journal must not be trimmed before the MDS is stopped: that
+        # writes the directories to the backing store. vstart_runner sets a
+        # low mds_log_max_segments in ceph.conf, which takes precedence over
+        # the config database, so set it on the daemon.
+        self.fs.rank_asok(['config', 'set', 'mds_log_max_segments', '1024'])
+
         # Inject metadata operations
         self.mount_a.run_shell(["touch", "rootfile"])
         self.mount_a.run_shell(["mkdir", "subdir"])
