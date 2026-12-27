@@ -1267,6 +1267,8 @@ int RGWRados::init_rados()
     d3n_data_cache->init(cct);
   }
 
+  fifo_bilog_cache_.emplace(cct->_conf.get_val<uint64_t>("rgw_bilog_fifo_cache_size"));
+
   return ret;
 }
 
@@ -11607,11 +11609,9 @@ RGWBILogUpdateBatch RGWRados::get_or_create_fifo_bilog_batch(
   const auto key = std::make_pair(bucket_info.bucket.bucket_id, log_layout.gen);
 
   // cached path
-  {
-    std::shared_lock rl(fifo_bilog_cache_lock_);
-    if (auto it = fifo_bilog_cache_.find(key); it != fifo_bilog_cache_.end()) {
-      return RGWBILogUpdateBatch(dpp, neo, it->second);
-    }
+  std::shared_ptr<RGWBILogFIFO> fifo;
+  if (fifo_bilog_cache_->find(key, fifo)) {
+    return RGWBILogUpdateBatch(dpp, neo, std::move(fifo));
   }
 
   librados::IoCtx log_ioctx;
@@ -11626,19 +11626,14 @@ RGWBILogUpdateBatch RGWRados::get_or_create_fifo_bilog_batch(
 
   neorados::IOContext neo_loc(log_ioctx.get_id());
   const auto& fifo_layout = log_layout.layout.fifo;
-  auto fifo = std::make_shared<RGWBILogFIFO>(
+  fifo = std::make_shared<RGWBILogFIFO>(
       neo, neo_loc,
       bucket_info.bucket.bucket_id,
       log_layout.gen,
       fifo_layout.num_shards);
 
-  {
-    std::unique_lock wl(fifo_bilog_cache_lock_);
-    auto [it, inserted] = fifo_bilog_cache_.emplace(key, fifo);
-    if (!inserted) { // check for racing insertion
-      fifo = it->second;
-    }
-  }
+  // racing writers may each open the FIFO; it supports multiple clients
+  fifo_bilog_cache_->add(key, fifo);
 
   return RGWBILogUpdateBatch(dpp, neo, std::move(fifo));
 }
