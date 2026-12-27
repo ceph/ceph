@@ -5102,6 +5102,26 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_notif_allowed_endpoints
+  type: str
+  level: advanced
+  desc: Hosts that bucket notification topics may use as push endpoints
+  long_desc: A comma-separated list of the hosts that bucket notification topics may
+    use as push endpoints, for example "kafka1.example.com:9092,*.events.example.com".
+    It applies to HTTP, AMQP, and Kafka endpoints, and to each broker in kafka-brokers.
+    If empty, any host is allowed. Each entry is a host or host:port, and may contain
+    the wildcards * and ?. An entry without a port allows any port. An entry with a
+    port only matches an endpoint that specifies that port. Entries are compared with
+    the host as it is written in the topic, not with the address it resolves to. A *
+    also matches dots and letters, so 10.0.0.* matches the host name
+    10.0.0.example.com. List IP addresses in full. IPv6 addresses are written in
+    brackets, and entries for them cannot contain wildcards.
+  services:
+  - rgw
+  flags:
+  - runtime
+  see_also:
+  - rgw_enable_apis
 - name: rgw_d4n_local_rgw_address
   type: str
   level: advanced

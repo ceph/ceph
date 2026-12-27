@@ -351,6 +351,24 @@ HTTPS, or use this only on a trusted private network:
 
 .. confval:: rgw_allow_notification_secrets_in_cleartext
 
+By default, a topic can use any host as its push endpoint. To limit topics to
+known hosts, set this option:
+
+.. confval:: rgw_notif_allowed_endpoints
+
+The list also applies to topics that already exist. If the endpoint of a topic
+is not in the list:
+
+- Events for a persistent topic stay in its queue, even past ``time_to_live``
+  and ``max_retries``, until the endpoint is allowed, the topic is changed to an
+  allowed endpoint, or the topic is deleted. When the queue is full, uploads
+  that would add an event to it are rejected.
+- Events for a topic that is not persistent are lost, and other topics of the
+  same bucket may miss the event too.
+
+Before you set this option, check the endpoints of the existing topics with
+``radosgw-admin topic list``. Run it for each tenant and account that has topics.
+
 Topic naming and publish-policy options used by the REST API are documented
 under `Create a Topic`_.
 
