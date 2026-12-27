@@ -812,8 +812,16 @@ void MDBalancer::queue_split(const CDir *dir, bool fast)
     dout(10) << _func_ << " splitting " << *dir << dendl;
     int bits = bal_split_bits;
     if (dir->inode->is_ephemeral_dist()) {
+      // Split down to the floor at least.  A dirfrag that was split before
+      // and is above a floor that got deeper (a larger max_mds or factor,
+      // or mds_export_ephemeral_distributed_balanced turned on) is split
+      // only down to the floor, unless it is large enough to be split
+      // anyway: splitting it by mds_bal_split_bits would make several
+      // times as many dirfrags, mostly empty ones.
       unsigned min_frag_bits = mdcache->get_ephemeral_dist_frag_bits();
-      if (df.frag.bits() + bits < min_frag_bits)
+      if (df.frag.bits() + bits < min_frag_bits ||
+	  (df.frag.bits() > 0 && df.frag.bits() < min_frag_bits &&
+	   !dir->should_split()))
 	bits = min_frag_bits - df.frag.bits();
     }
     mdcache->split_dir(dir, bits);
