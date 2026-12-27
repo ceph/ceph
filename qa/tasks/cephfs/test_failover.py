@@ -985,14 +985,17 @@ class TestMultiFilesystems(CephFSTestCase):
         # Assert that it's a *different* daemon that has now appeared in the map for fs_a
         self.assertNotEqual(fs_b.get_active_names()[0], original_b)
 
-        # Both of the original active daemons should be gone, and all standbys used up
-        self.assertEqual(self.mds_cluster.get_standby_daemons(), set())
+        # Both of the original active daemons should be gone, and only the standbys
+        # that did not take over be left
+        self.assertEqual(self.mds_cluster.get_standby_daemons(),
+                         expect_standby_daemons - {fs_a.get_active_names()[0],
+                                                   fs_b.get_active_names()[0]})
 
         # Restart the ones I killed, see them reappear as standbys
         self.mds_cluster.mds_restart(original_a)
         self.mds_cluster.mds_restart(original_b)
         self.wait_until_true(
-            lambda: {original_a, original_b} == self.mds_cluster.get_standby_daemons(),
+            lambda: {original_a, original_b} <= self.mds_cluster.get_standby_daemons(),
             timeout=30
         )
 
