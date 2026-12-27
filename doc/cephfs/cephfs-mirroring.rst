@@ -1450,6 +1450,39 @@ Separating crawling from data transfer allows snapshot discovery and
 progress reporting to continue even while large file transfers are in
 flight.
 
+Changed blocks of large files
+-----------------------------
+
+A file that is larger than ``cephfs_mirror_blockdiff_min_file_size`` and that
+exists in the previous snapshot is not copied as a whole. The mirror daemon
+finds the blocks that changed between the two snapshots and copies only those.
+
+The blocks are found by listing the snapshots of the objects of the file. The
+mirror daemon does this from its mount of the source file system, without
+asking the MDS (``client_file_blockdiff_direct_scan``, which the daemon turns
+on for that mount). The listing starts when the crawler finds the file and
+goes on in the background, so the changed blocks of a file are there, or on
+the way, when a data synchronization thread gets to the file, and the threads
+copy while the rest of a file is still being listed. A file that a client
+may still hold unwritten snapshot data of is not listed ahead. Its listing
+starts when a data synchronization thread gets to it, which waits for that
+client first.
+
+The listing can be tuned with these options of the mirror daemon's user:
+
+- ``client_file_blockdiff_max_concurrent_object_scans``: objects listed at
+  the same time for one file.
+- ``client_file_blockdiff_max_inflight_object_scans``: objects listed at the
+  same time for all files.
+- ``client_file_blockdiff_max_scan_backlog``: how far the listing runs ahead
+  of the data synchronization threads of a directory, counted in files and
+  changed ranges that are waiting for a thread.
+
+To have the MDS find the changed blocks, as in earlier releases, turn the
+client-side listing off::
+
+  ceph config set client.mirror client_file_blockdiff_direct_scan false
+
 
 Snapshot Mirroring Checkpoints
 -------------------------------
