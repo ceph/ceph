@@ -1979,7 +1979,7 @@ options:
   level: advanced
   desc: Maximum number of concurrent object scans
   long_desc: Maximum number of concurrent listsnaps operations sent to RADOS.
-  default: 16
+  default: 64
   services:
   - mds
   min: 1
