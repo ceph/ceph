@@ -1151,8 +1151,9 @@ int Session::check_access(std::string_view fs_name, CInode *in, unsigned mask,
     dout(20) << __func__ << " caps not path restricted" << dendl;
   } else if (!path.empty()) {
     dout(20) << __func__ << " stray_prior_path " << path << dendl;
-  } else {
-    in->make_path_string(path, true);
+  } else if (size_t len = auth_caps.get_path_match_len(); len > 0) {
+    // the whole path may be very long, and is_capable() needs only its start
+    in->make_path_prefix(path, true, len + 1);  // with the leading /
     /* Log only 10 final components fo the path to since logging entire
      * path is not useful and also reduces readability. */
     dout(20) << __func__ << " path " << get_trimmed_path_str(path) << dendl;

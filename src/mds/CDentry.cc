@@ -15,6 +15,8 @@
 
 
 
+#include <limits.h>  // for PATH_MAX
+
 #include "CDentry.h"
 #include "CInode.h"
 #include "CDir.h"
@@ -277,6 +279,15 @@ void CDentry::clear_auth()
   if (is_auth()) {
     state_clear(STATE_AUTH);
     dir->adjust_dentry_lru(this);
+  }
+}
+
+void CDentry::make_stray_prior_path(string& s) const
+{
+  dir->inode->make_path_prefix(s, true, PATH_MAX);
+  if (s.length() < PATH_MAX) {
+    s += "/";
+    s.append(name.data(), name.length());
   }
 }
 

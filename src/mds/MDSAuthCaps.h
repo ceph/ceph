@@ -283,6 +283,20 @@ public:
                   bool check_quarantine_access) const;
   bool path_capable(std::string_view inode_path) const;
 
+  /**
+   * How much of an inode's path is_capable() looks at: 0 if no grant is
+   * limited to a path, else the longest path of a grant and the character
+   * after it.
+   */
+  size_t get_path_match_len() const {
+    size_t len = 0;
+    for (const auto& g : grants) {
+      if (!g.match.path.empty())
+	len = std::max(len, g.match.path.length() + 1);
+    }
+    return len;
+  }
+
   bool fs_name_capable(std::string_view fs_name, unsigned mask) const {
     if (allow_all()) {
       return true;

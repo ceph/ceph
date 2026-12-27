@@ -1112,34 +1112,60 @@ void CInode::make_path_string(string& s, bool projected,
 			      const CDentry *use_parent,
 			      int path_comp_count) const
 {
-  if (!use_parent) {
-    use_parent = projected ? get_projected_parent_dn() : parent;
+  // no recursion here: nothing limits how deep a tree is
+  std::vector<const CDentry*> dns;
+  const CInode *in = this;
+  const CDentry *dn = use_parent;
+  if (!dn)
+    dn = projected ? get_projected_parent_dn() : parent;
+  while (dn && path_comp_count != 0) {
+    if (path_comp_count > 0)
+      --path_comp_count;
+    dns.push_back(dn);
+    if (!dn->get_dir())
+      break;
+    in = dn->get_dir()->get_inode();
+    dn = projected ? in->get_projected_parent_dn() : in->parent;
   }
 
-  if (use_parent) {
-    if (path_comp_count == -1) {
-      use_parent->make_path_string(s, projected, path_comp_count);
-    } else if (path_comp_count >= 1) {
-      --path_comp_count;
-      use_parent->make_path_string(s, projected, path_comp_count);
-    } else if (path_comp_count == 0) {
-      // this indicates that path has been shortened.
-      s = "...";
-      return;
-    }
-  } else if (is_root()) {
+  if (dn && path_comp_count == 0) {
+    // this indicates that path has been shortened.
+    s = "...";
+  } else if (dn) {
+    s = "???";
+  } else if (in->is_root()) {
     s = "";
-  } else if (is_mdsdir()) {
+  } else if (in->is_mdsdir()) {
     char t[40];
-    uint64_t eino(ino());
+    uint64_t eino(in->ino());
     eino -= MDS_INO_MDSDIR_OFFSET;
     snprintf(t, sizeof(t), "~mds%" PRId64, eino);
     s = t;
   } else {
     char n[40];
-    uint64_t eino(ino());
+    uint64_t eino(in->ino());
     snprintf(n, sizeof(n), "#%" PRIx64, eino);
     s += n;
+  }
+
+  for (auto it = dns.rbegin(); it != dns.rend(); ++it) {
+    s += "/";
+    s.append((*it)->get_name());
+  }
+}
+
+void CInode::make_path_prefix(string& s, bool projected, size_t len) const
+{
+  std::vector<const CDentry*> dns;
+  const CInode *in = this;
+  while (const CDentry *dn = projected ? in->get_projected_parent_dn() : in->parent) {
+    dns.push_back(dn);
+    in = dn->get_dir()->get_inode();
+  }
+  in->make_path_string(s, projected);
+  for (auto it = dns.rbegin(); it != dns.rend() && s.length() < len; ++it) {
+    s += "/";
+    s.append((*it)->get_name());
   }
 }
 
@@ -1164,13 +1190,24 @@ void CInode::make_trimmed_path_string(string& s, bool projected,
 
 void CInode::make_path(filepath& fp, bool projected, int path_comp_count) const
 {
-  const CDentry *use_parent = projected ? get_projected_parent_dn() : parent;
-  if (use_parent) {
-    ceph_assert(!is_base());
-    use_parent->make_path(fp, projected, path_comp_count);
-  } else {
-    fp = filepath(ino());
+  // no recursion here: nothing limits how deep a tree is
+  std::vector<const CDentry*> dns;
+  const CInode *in = this;
+  const CDentry *dn = projected ? get_projected_parent_dn() : parent;
+  while (dn && path_comp_count != 0) {
+    ceph_assert(!in->is_base());
+    if (path_comp_count > 0)
+      --path_comp_count;
+    dns.push_back(dn);
+    in = dn->get_dir()->get_inode();
+    dn = projected ? in->get_projected_parent_dn() : in->parent;
   }
+  if (dn)
+    fp.set_trimmed();
+  else
+    fp = filepath(in->ino());
+  for (auto it = dns.rbegin(); it != dns.rend(); ++it)
+    fp.push_dentry((*it)->get_name());
 }
 
 void CInode::name_stray_dentry(string& dname)

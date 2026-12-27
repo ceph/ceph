@@ -766,6 +766,9 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   void make_trimmed_path_string(std::string& s, bool projected=false,
 				const CDentry *use_parent=NULL,
 				int path_comp_count=10) const;
+  // the path from the root, cut after the first component that makes it at
+  // least len long
+  void make_path_prefix(std::string& s, bool projected, size_t len) const;
   void make_path(filepath& s, bool projected=false,
 		 int path_comp_count=-1) const;
   void name_stray_dentry(std::string& dname);
