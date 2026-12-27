@@ -34,6 +34,16 @@ RecoverySubRequest::with_pg_interruptible(
   LOG_PREFIX(RecoverySubRequest::with_pg_interruptible);
   DEBUGI("{}: {}", "RecoverySubRequest::with_pg", *this);
 
+  // Keep the order of arrival with the replicated writes, as classic does
+  // with its op queue. See: https://tracker.ceph.com/issues/85711
+  // Exit at once: waiting for the throttle must not block later client writes.
+  if (!pgref->is_primary() &&
+      (m->get_type() == MSG_OSD_PG_PUSH ||
+       m->get_type() == MSG_OSD_PG_RECOVERY_DELETE)) {
+    co_await enter_stage<interruptor>(pgref->repop_pipeline.process);
+    handle.exit();
+  }
+
   // skip throttle for backfill control messages to avoid deadlock:
   // OP_BACKFILL_FINISH/PROGRESS/ACK must not be throttled since
   // primary waits for finish_ack which can never arrive if stuck
