@@ -2548,6 +2548,70 @@ PeerReplayer::SnapDiffSync::SnapDiffSync(PeerReplayer& peer_replayer, std::strin
 }
 
 PeerReplayer::SnapDiffSync::~SnapDiffSync() {
+  // what was prepared for files no data sync thread got to
+  for (auto &[epath, info] : m_prepared) {
+    if (info) {
+      ceph_file_blockdiff_finish(&*info);
+    }
+  }
+}
+
+// Ask the local mount to start on the changed blocks of a file the crawler
+// just found, so that they are there, or on the way, when a data sync thread
+// gets to the file. The mount decides when it has room to start. This is a
+// lookup of the file in the previous snapshot and never waits for more.
+void PeerReplayer::SnapDiffSync::prepare_blockdiff(const std::string &epath,
+                                                   const struct ceph_statx &stx) {
+  if (!m_prepare_blockdiff ||
+      stx.stx_size <= m_peer_replayer.get_blockdiff_min_file_size()) {
+    return;
+  }
+
+  ceph_file_blockdiff_info info;
+  int r = ceph_file_blockdiff_prepare(m_local, m_dir_root.c_str(), epath.c_str(),
+                                      (*m_prev).first.c_str(), m_current.first.c_str(),
+                                      &info);
+  if (r == -EOPNOTSUPP) {
+    // the mount asks the MDS for the blocks, nothing to do ahead
+    dout(10) << ": local mount does not scan for changed blocks itself" << dendl;
+    m_prepare_blockdiff = false;
+    return;
+  }
+  if (r < 0 && r != -ENOENT) {
+    // -EAGAIN when it is not known yet that the snapshot data is all
+    // written out. Whatever it is, the data sync thread sets the blockdiff
+    // up when it gets to the file, and waits or fails there.
+    dout(10) << ": not prepared, epath=" << epath << ": r=" << r << dendl;
+    return;
+  }
+
+  dout(20) << ": epath=" << epath << (r == 0 ? "" : " is a new file") << dendl;
+  std::scoped_lock locker(m_prepared_lock);
+  if (r == 0) {
+    m_prepared[epath] = info;
+  } else {
+    m_prepared[epath] = std::nullopt;
+  }
+}
+
+// Returns true if the crawler prepared the blockdiff of @epath. @r is then
+// what ceph_file_blockdiff_init() would have returned.
+bool PeerReplayer::SnapDiffSync::take_prepared_blockdiff(const std::string &epath,
+                                                         ceph_file_blockdiff_info *info,
+                                                         int *r) {
+  std::scoped_lock locker(m_prepared_lock);
+  auto it = m_prepared.find(epath);
+  if (it == m_prepared.end()) {
+    return false;
+  }
+  if (it->second) {
+    *info = *it->second;
+    *r = 0;
+  } else {
+    *r = -ENOENT;
+  }
+  m_prepared.erase(it);
+  return true;
 }
 
 int PeerReplayer::SnapDiffSync::init_sync() {
@@ -2810,6 +2874,10 @@ int PeerReplayer::SnapDiffSync::get_entry(std::string *epath, struct ceph_statx 
           *stx = estx;
           return r; // New directory added to stack
         } else {
+          if (!pic && S_ISREG(estx.stx_mode)) {
+            // before the entry is queued, a data sync thread may be waiting
+            prepare_blockdiff(_epath, estx);
+          }
           push_dataq_entry(SyncEntry(_epath, estx, !pic));
           dout(10) << ": sync_check=" << *sync_check << " for epath=" << _epath << dendl;
 	}
@@ -2858,8 +2926,11 @@ int PeerReplayer::SnapDiffSync::get_changed_blocks(const std::string &epath,
   }
 
   ceph_file_blockdiff_info info;
-  int r = ceph_file_blockdiff_init(m_local, m_dir_root.c_str(), epath.c_str(),
-                                   (*m_prev).first.c_str(), m_current.first.c_str(), &info);
+  int r;
+  if (!take_prepared_blockdiff(epath, &info, &r)) {
+    r = ceph_file_blockdiff_init(m_local, m_dir_root.c_str(), epath.c_str(),
+                                 (*m_prev).first.c_str(), m_current.first.c_str(), &info);
+  }
   if (r != 0 && r != -ENOENT) {
     derr << ": failed to init file blockdiff: r=" << r << dendl;
     return r;

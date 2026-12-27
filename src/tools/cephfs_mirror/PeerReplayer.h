@@ -17,6 +17,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <optional>
 #include <queue>
 #include <set>
 #include <stack>
@@ -395,8 +396,21 @@ private:
                        const struct ceph_statx &stx, bool pic, SyncEntry *se);
     int next_entry(SyncEntry &entry, std::string *e_name, snapid_t *snapid);
     void fini_directory(SyncEntry &entry);
+    void prepare_blockdiff(const std::string &epath,
+                           const struct ceph_statx &stx);
+    bool take_prepared_blockdiff(const std::string &epath,
+                                 ceph_file_blockdiff_info *info, int *r);
 
     std::map<std::string, std::set<std::string>> m_deleted;
+
+    // Files the crawler asked the local mount to start a blockdiff for,
+    // until a data sync thread takes them. No value: the file is not in
+    // the previous snapshot.
+    ceph::mutex m_prepared_lock =
+      ceph::make_mutex("cephfs::mirror::SnapDiffSync::prepared");
+    std::map<std::string, std::optional<ceph_file_blockdiff_info>> m_prepared;
+    // cleared when the local mount turns out not to scan by itself
+    bool m_prepare_blockdiff = true;
   };
 
   // stats sent to service daemon
