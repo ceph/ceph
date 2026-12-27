@@ -228,7 +228,11 @@ CDir::CDir(CInode *in, frag_t fg, MDCache *mdc, bool auth) :
     state_set(STATE_AUTH);
 }
 
-CDir::~CDir() noexcept = default;
+CDir::~CDir() noexcept
+{
+  if (is_subtree_root())
+    CInode::ancestry_changed();  // no cached subtree root may point here
+}
 
 /**
  * Check the recursive statistics on size for consistency.

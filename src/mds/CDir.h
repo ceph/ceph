@@ -419,6 +419,9 @@ public:
   // see CInode::ancestry_gen
   mutable uint64_t auth_cache_gen = 0;
   mutable mds_authority_t auth_cache;
+  // for MDCache::get_subtree_root(), never null if valid
+  uint64_t root_cache_gen = 0;
+  CDir *root_cache = nullptr;
   void set_dir_auth(const mds_authority_t &a);
   void set_dir_auth(mds_rank_t a) { set_dir_auth(mds_authority_t(a, CDIR_AUTH_UNKNOWN)); }
   bool is_ambiguous_dir_auth() const {
