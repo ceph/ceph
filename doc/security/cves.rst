@@ -2,6 +2,10 @@
 Past vulnerabilities
 ====================
 
+.. meta::
+   :description: Table of published CVEs for Ceph, with columns for publication date, severity, and summary, and a link from each CVE to its details.
+   :ceph-page-type: reference
+
 +------------+-------------------+-------------+---------------------------------------------+
 | Published  | CVE               | Severity    | Summary                                     |
 +------------+-------------------+-------------+---------------------------------------------+
