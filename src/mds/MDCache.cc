@@ -243,6 +243,7 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
   }
   if (changed.count("mds_export_ephemeral_distributed_balanced")) {
     export_ephemeral_distributed_balanced = g_conf().get_val<bool>("mds_export_ephemeral_distributed_balanced");
+    update_ephemeral_dist_frag_bits(mdsmap.get_max_mds(), false);
     dout(10) << "Migrating any ephemeral distributed pinned inodes" << dendl;
     ephemeral_pin_config_changed = true;
   }
@@ -15080,6 +15081,11 @@ void MDCache::update_ephemeral_dist_frag_bits(mds_rank_t max_mds, bool max_mds_c
     double want = g_conf().get_val<double>("mds_export_ephemeral_distributed_factor");
     want *= max_mds;
     while ((1U << n) < want)
+      ++n;
+    // When dealing them out evenly, split one level deeper than the factor
+    // asks for: a directory read in hash order then moves from one rank to
+    // the next twice as often.
+    if (export_ephemeral_distributed_balanced)
       ++n;
   }
   export_ephemeral_dist_frag_bits = n;

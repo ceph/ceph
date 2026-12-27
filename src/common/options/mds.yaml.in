@@ -787,7 +787,8 @@ options:
   long_desc: With more than one active MDS, a directory with
     ceph.dir.pin.distributed is split into at least
     mds_export_ephemeral_distributed_factor times max_mds dirfrags.  With this
-    option every rank gets the same number of them, or one less, from a
+    option it is split one level deeper, into twice as many, and every rank
+    gets the same number of them, or one less, from a
     table that each directory reads in bit-reversed order starting at a
     position picked by its inode number, so that neighboring dirfrags are
     mostly on different ranks, and a dirfrag that is split further stays on the
