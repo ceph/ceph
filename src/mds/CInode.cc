@@ -6013,14 +6013,22 @@ void CInode::maybe_ephemeral_rand(double threshold)
     return;
   }
 
-  /* not precomputed? */
-  if (threshold < 0.0) {
-    threshold = get_ephemeral_rand();
-  }
-  if (threshold <= 0.0) {
+  if (threshold == 0.0) {
     return;
   }
   double n = ceph::util::generate_random_number(0.0, 1.0);
+  /* not precomputed? */
+  if (threshold < 0.0) {
+    /* It is never above the maximum, so most of the time there is no need to
+     * look for a random pin on all the parents. */
+    if (n > mdcache->export_ephemeral_random_max) {
+      return;
+    }
+    threshold = get_ephemeral_rand();
+    if (threshold <= 0.0) {
+      return;
+    }
+  }
 
   dout(15) << __func__ << " rand " << n << " <?= " << threshold
            << " " << *this << dendl;
