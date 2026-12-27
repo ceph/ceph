@@ -130,6 +130,7 @@ std::optional<ceph::timespan> ceph_json::detail::decode_time(JSONObj* obj)
 
 // does not work, FIXME
 ostream& operator<<(ostream &out, const JSONObj &obj) {
+   obj.write_deferred_text();
    out << obj.name << ": " << obj.val;
    return out;
 }
@@ -141,7 +142,7 @@ void JSONObj::handle_value(const ceph_json::detail::tree_value& v)
     children.reserve(o->size());
 
     for (const auto& [k, v] : *o) {
-      auto child = std::make_unique<JSONObj>(this, k, v);
+      auto child = std::unique_ptr<JSONObj>(new JSONObj(this, k, v));
       children.emplace(std::pair { k, std::move(child) });
     }
 
@@ -152,7 +153,7 @@ void JSONObj::handle_value(const ceph_json::detail::tree_value& v)
       children.reserve(ap->size());
 
       for (const auto& kv : *ap) {
-        auto child = std::make_unique<JSONObj>(this, "", kv);
+        auto child = std::unique_ptr<JSONObj>(new JSONObj(this, "", kv));
         children.emplace(std::pair { child->get_name(), std::move(child) });
       }
  }
@@ -160,9 +161,29 @@ void JSONObj::handle_value(const ceph_json::detail::tree_value& v)
  // unknown type is not-an-error (as per the original implementation)
 }
 
+void JSONObj::write_deferred_text() const
+{
+  if (!text_deferred) {
+    return;
+  }
+
+  if (node->is_string()) {
+    val.set(node->get<std::string>(), true);
+  } else {
+    if (auto ec = glz::write_json(*node, val.str); ec) {
+      throw JSONDecoder::err(glz::format_error(ec));
+    }
+
+    // Glaze grows the string to at least 512 bytes, even for "[]":
+    val.str.shrink_to_fit();
+  }
+
+  text_deferred = false;
+}
+
 vector<string> JSONObj::get_array_elements()
 {
- auto *elements = data.get_if<ceph_json::detail::tree_value::array_t>();
+ auto *elements = node->get_if<ceph_json::detail::tree_value::array_t>();
 
  if(!elements)
   return {}; 
@@ -186,6 +207,8 @@ vector<string> JSONObj::get_array_elements()
 // parse the complete internal json_buffer
 bool JSONParser::parse()
 {
+  children.clear();
+
   if (ceph_json::detail::read_json(json_buffer, data, options))
    return false;
 
@@ -200,6 +223,8 @@ bool JSONParser::parse(int len)
   if (0 > len || static_cast<std::size_t>(len) > json_buffer.size()) {
     return false;
   }
+
+  children.clear();
 
   if (ceph_json::detail::read_json(std::string_view {json_buffer}.substr(0, len), data, options))
    return false;
@@ -216,7 +241,9 @@ bool JSONParser::parse(std::string_view json_string_view)
   if (json_string_view.empty())
    return false;
 
-  if (ceph_json::detail::read_json(json_string_view, data, options))
+  // The input may be the text of one of the old nodes, so keep them until it is read:
+  if (const auto old_children = children.extract_sequence();
+      ceph_json::detail::read_json(json_string_view, data, options))
    return false; 
 
   // recursively evaluate the result:
@@ -245,6 +272,7 @@ bool JSONParser::parse_file(const std::filesystem::path file_name)
   const auto path = file_name.string();
 
   // Glaze reuses an existing object value, so start each document afresh:
+  children.clear();
   data = nullptr;
 
   const auto ec = options.validate_trailing_whitespace

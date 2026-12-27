@@ -620,9 +620,11 @@ public:
 protected:
   std::string name; // corresponds to obj_type in XMLObj
 
-  ceph_json::detail::tree_value data;
+  // This node's value, inside the tree that the JSONParser owns:
+  const ceph_json::detail::tree_value *node = nullptr;
 
-  data_val val;
+  mutable data_val val;
+  mutable bool text_deferred{false};
 
   bool data_quoted{false};
 
@@ -630,35 +632,29 @@ protected:
 
   void handle_value(const ceph_json::detail::tree_value& v);
 
-public:
+  // Write out this node's text the first time it is asked for:
+  void write_deferred_text() const;
+
+  // Only a JSONParser creates nodes, because they point into its tree:
   JSONObj() = default;
 
   JSONObj(JSONObj *parent_node, std::string_view name_in, const ceph_json::detail::tree_value& data_in)
    : parent { parent_node },
      name { name_in },
-     data(data_in)
+     node { &data_in },
+     text_deferred { true }
   {
-	handle_value(data);
-	
-	if (data_in.is_string())
-         val.set(data_in.as<std::string>(), true);
-	else {
-         std::string json_data;
-	 if(auto ec = glz::write_json(data, json_data); ec) {
-          throw JSONDecoderErr(fmt::format("failed to parse JSON input: {}", glz::format_error(ec, name)));
-         }
-         val.set(json_data, false);
-        }
-
+	handle_value(data_in);
   }
 
+public:
   virtual ~JSONObj() = default;
 
 public:
   std::string& get_name() noexcept { return name; }
-  data_val& get_data_val() noexcept { return val; }
+  data_val& get_data_val() { write_deferred_text(); return val; }
 
-  const std::string& get_data() const noexcept { return val.str; }
+  const std::string& get_data() const { write_deferred_text(); return val.str; }
 
   bool get_data(std::string_view key, data_val *dest) {
 
@@ -677,7 +673,7 @@ public:
 	if (name != attr_name)
 	 return false;
 
-	attr = val;
+	attr = get_data_val();
 	return true;
  }
 
@@ -707,8 +703,8 @@ public:
   friend std::ostream& operator<<(std::ostream &out,
                                   const JSONObj &obj); // does not work, FIXME
 
-  bool is_array() const noexcept  { return data.is_array(); }
-  bool is_object() const noexcept { return data.is_object(); }
+  bool is_array() const noexcept  { return node->is_array(); }
+  bool is_object() const noexcept { return node->is_object(); }
 
   std::vector<std::string> get_array_elements();
 };
@@ -725,9 +721,11 @@ class JSONParser final : public JSONObj
   std::string json_buffer;
   ceph_json::parse_options options;
 
+  ceph_json::detail::tree_value data;
+
 public:
   explicit JSONParser(ceph_json::parse_options options = {})
-    : options(options) {}
+    : options(options) { node = &data; }
 
   ~JSONParser() override = default;
 

@@ -777,6 +777,59 @@ TEST(formatter, ceph_json_object_tree_compatibility)
   EXPECT_EQ(nullptr, missing);
 }
 
+TEST(formatter, ceph_json_nested_text)
+{
+  JSONParser parser;
+  assert_parse(parser, R"({"outer":{"b":[1,[2,"x"]],"a":{"n":7}}})");
+
+  auto *outer = assert_find(parser, "outer");
+  ASSERT_NE(nullptr, outer);
+  auto *b = assert_find(*outer, "b");
+  ASSERT_NE(nullptr, b);
+
+  // A node's text keeps the members' input order, whichever node is asked first:
+  EXPECT_EQ(R"([1,[2,"x"]])", b->get_data());
+  EXPECT_EQ(R"({"b":[1,[2,"x"]],"a":{"n":7}})", outer->get_data());
+  EXPECT_FALSE(outer->get_data_val().quoted);
+
+  auto *a = assert_find(*outer, "a");
+  ASSERT_NE(nullptr, a);
+  JSONObj::data_val attr;
+  ASSERT_TRUE(a->get_attr("a", attr));
+  EXPECT_EQ(R"({"n":7})", attr.str);
+}
+
+TEST(formatter, ceph_json_parser_reuse)
+{
+  JSONParser parser;
+  assert_parse(parser, R"({"first":[1,2]})");
+  assert_parse(parser, R"({"second":[3]})");
+
+  // The first document's nodes are gone:
+  EXPECT_EQ(nullptr, parser.find_obj("first"));
+  auto *second = assert_find(parser, "second");
+  ASSERT_NE(nullptr, second);
+  EXPECT_EQ("[3]", second->get_data());
+
+  EXPECT_FALSE(parser.parse(string_view {"{"}));
+  EXPECT_TRUE(parser.find_first().end());
+}
+
+TEST(formatter, ceph_json_parse_own_text)
+{
+  JSONParser parser;
+  assert_parse(parser, R"({"nested":{"name":"longer than a short string buffer","n":[7]}})");
+
+  auto *nested = assert_find(parser, "nested");
+  ASSERT_NE(nullptr, nested);
+  ASSERT_TRUE(parser.parse(nested->get_data()));
+
+  EXPECT_EQ(nullptr, parser.find_obj("nested"));
+  auto *name = assert_find(parser, "name");
+  ASSERT_NE(nullptr, name);
+  EXPECT_EQ("longer than a short string buffer", name->get_data());
+}
+
 TEST(formatter, ceph_json_array_elements_compatibility)
 {
   constexpr string_view json =
