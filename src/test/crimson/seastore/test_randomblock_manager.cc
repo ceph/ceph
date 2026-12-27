@@ -3,6 +3,8 @@
 
 #include "test/crimson/gtest_seastar.h"
 
+#include <climits>
+#include <limits>
 #include <random>
 
 #include "crimson/common/log.h"
@@ -186,3 +188,94 @@ TEST_F(rbm_test_t, open_read_write_test)
  });
 }
 
+TEST_F(rbm_test_t, writev_test)
+{
+ run_async([this] {
+   // Multi-buffer scatter-gather writev across 4 contiguous blocks
+   auto b0 = generate_extent(1);
+   auto b1 = generate_extent(2);
+   auto b2 = generate_extent(1);
+   bufferlist expected;
+   expected.append(b0);
+   expected.append(b1);
+   expected.append(b2);
+   ASSERT_EQ(expected.length(), 4 * block_size);
+
+   bufferlist to_write = expected;
+   paddr_t paddr = convert_abs_addr_to_paddr(
+     block_size, rbm_manager->get_device_id());
+   rbm_manager->writev(paddr, std::move(to_write)).unsafe_get();
+
+   auto read_back = bufferptr(ceph::buffer::create_page_aligned(4 * block_size));
+   read(block_size, read_back);
+   bufferlist got;
+   got.append(read_back);
+   ASSERT_EQ(got, expected);
+
+   // Persistence across close/reopen
+   close();
+   open();
+   auto read_back2 = bufferptr(ceph::buffer::create_page_aligned(4 * block_size));
+   read(block_size, read_back2);
+   bufferlist got2;
+   got2.append(read_back2);
+   ASSERT_EQ(got2, expected);
+
+   // Empty bufferlist writev must succeed cleanly as a no-op
+   bufferlist empty;
+   rbm_manager->writev(paddr, std::move(empty)).unsafe_get();
+
+   // Multi-fragment writev crossing IOV_MAX (1024 x 64B + 1 x 4096B = 17 blocks)
+   // exercises both >IOV_MAX buffer counts and sub-block unaligned input ptrs.
+   {
+     bufferlist many_bl;
+     for (int i = 0; i < IOV_MAX; ++i) {
+       std::string chunk(64, static_cast<char>((i * 19 + 3) & 0xff));
+       many_bl.push_back(ceph::buffer::copy(chunk.data(), chunk.size()));
+     }
+     many_bl.push_back(generate_extent(1));
+     ASSERT_EQ(many_bl.get_num_buffers(), static_cast<unsigned>(IOV_MAX + 1));
+     ASSERT_EQ(many_bl.length() % block_size, 0u);
+     const size_t total_len = many_bl.length();
+     bufferlist many_expected = many_bl;
+
+     paddr_t many_paddr = convert_abs_addr_to_paddr(
+       8 * block_size, rbm_manager->get_device_id());
+     rbm_manager->writev(many_paddr, std::move(many_bl)).unsafe_get();
+
+     auto many_read = bufferptr(ceph::buffer::create_page_aligned(total_len));
+     read(8 * block_size, many_read);
+     bufferlist many_got;
+     many_got.append(many_read);
+     ASSERT_EQ(many_got, many_expected);
+   }
+
+   // check_valid_range() overflow and boundary checks
+   {
+     const auto shard_start = device->get_shard_start();
+     const auto shard_end = device->get_shard_end();
+     EXPECT_TRUE(rbm_manager->check_valid_range(shard_start, block_size));
+     EXPECT_TRUE(rbm_manager->check_valid_range(shard_end - block_size, block_size));
+     EXPECT_FALSE(rbm_manager->check_valid_range(shard_end, block_size));
+     EXPECT_FALSE(rbm_manager->check_valid_range(
+       std::numeric_limits<rbm_abs_addr>::max() - block_size + 1, block_size));
+     EXPECT_FALSE(rbm_manager->check_valid_range(
+       shard_start, std::numeric_limits<size_t>::max()));
+   }
+
+   // Out-of-range writev must fail with erange
+   paddr_t oob = convert_abs_addr_to_paddr(
+     size - block_size, rbm_manager->get_device_id());
+   bufferlist oob_bl;
+   oob_bl.append(generate_extent(2));
+   bool got_erange = false;
+   rbm_manager->writev(oob, std::move(oob_bl)).handle_error(
+     crimson::ct_error::erange::handle([&got_erange] {
+       got_erange = true;
+       return seastar::now();
+     }),
+     crimson::ct_error::assert_all("expected erange")
+   ).get();
+   ASSERT_TRUE(got_erange);
+ });
+}

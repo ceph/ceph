@@ -54,6 +54,7 @@ public:
     crimson::ct_error::erange
     >;
   virtual write_ertr::future<> write(paddr_t addr, bufferptr buf) = 0;
+  virtual write_ertr::future<> writev(paddr_t addr, bufferlist bl) = 0;
 
   using open_ertr = crimson::errorator<
     crimson::ct_error::input_output_error,

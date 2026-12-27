@@ -288,18 +288,11 @@ private:
   struct write_info_t {
     paddr_t offset;
     ceph::bufferptr bp;
+    ceph::bufferlist merge_bl;
     RandomBlockManager* rbm;
-    std::list<ceph::bufferptr> mergeable_bps;
 
     extent_len_t get_mergeable_length() const {
-      if (mergeable_bps.size() == 0) {
-	return bp.length();
-      }
-      extent_len_t len = 0;
-      for (auto &p : mergeable_bps) {
-	len += p.length();
-      }
-      return len;
+      return merge_bl.length() ? merge_bl.length() : bp.length();
     }
   };
   alloc_write_iertr::future<> do_write(

@@ -112,16 +112,20 @@ BlockRBManager::open_ertr::future<> BlockRBManager::open()
   return open_ertr::now();
 }
 
-bool BlockRBManager::check_valid_range(rbm_abs_addr addr, bufferptr &bptr) {
+bool BlockRBManager::check_valid_range(rbm_abs_addr addr, size_t len) {
   LOG_PREFIX(BlockRBManager::check_valid_range);
   rbm_abs_addr start = device->get_shard_start();
   rbm_abs_addr end = device->get_shard_end();
-  if (addr < start || addr + bptr.length() > end) {
+  if (addr < start || len > end - start || addr > end - len) {
     ERROR("out of range: start {}, end {}, addr {}, length {}",
-      start, end, addr, bptr.length());
+      start, end, addr, len);
     return false;
   }
   return true;
+}
+
+bool BlockRBManager::check_valid_range(rbm_abs_addr addr, bufferptr &bptr) {
+  return check_valid_range(addr, bptr.length());
 }
 
 BlockRBManager::write_ertr::future<> BlockRBManager::write(
@@ -138,6 +142,25 @@ BlockRBManager::write_ertr::future<> BlockRBManager::write(
   co_return co_await device->write(
     addr,
     std::move(bptr));
+}
+
+BlockRBManager::write_ertr::future<> BlockRBManager::writev(
+  paddr_t paddr,
+  bufferlist bl)
+{
+  ceph_assert(device);
+  if (bl.length() == 0) {
+    co_return;
+  }
+  ceph_assert((bl.length() % get_block_size()) == 0);
+  rbm_abs_addr addr = convert_paddr_to_abs_addr(paddr);
+  if (!check_valid_range(addr, bl.length())) {
+    co_return co_await write_ertr::future<>(
+      crimson::ct_error::erange::make());
+  }
+  co_return co_await device->writev(
+    addr,
+    std::move(bl));
 }
 
 BlockRBManager::read_ertr::future<> BlockRBManager::read(
