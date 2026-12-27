@@ -2086,7 +2086,7 @@ buffer::list::iov_vec_t buffer::list::prepare_iovs() const
 {
   size_t index = 0;
   uint64_t off = 0;
-  iov_vec_t iovs{_num / IOV_MAX + 1};
+  iov_vec_t iovs{_num ? (_num - 1) / IOV_MAX + 1 : 0};
   auto it = iovs.begin();
   for (auto& bp : _buffers) {
     if (index == 0) {

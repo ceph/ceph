@@ -3577,6 +3577,52 @@ TEST(BufferList, SliceCrcCacheConstantPhase) {
   }
 }
 
+TEST(BufferList, PrepareIovsBoundaries) {
+  auto verify_iovs = [](const bufferlist& bl, const bufferlist::iov_vec_t& iovs,
+                        size_t expected_chunks) {
+    ASSERT_EQ(expected_chunks, iovs.size());
+    std::string reconstructed;
+    reconstructed.reserve(bl.length());
+    uint64_t expected_off = 0;
+    for (const auto& chunk : iovs) {
+      EXPECT_EQ(expected_off, chunk.offset);
+      EXPECT_GT(chunk.iov.size(), 0u);
+      EXPECT_LE(chunk.iov.size(), static_cast<size_t>(IOV_MAX));
+      uint64_t chunk_len = 0;
+      for (const auto& v : chunk.iov) {
+        reconstructed.append(static_cast<const char*>(v.iov_base), v.iov_len);
+        chunk_len += v.iov_len;
+      }
+      EXPECT_EQ(chunk.length, chunk_len);
+      expected_off += chunk_len;
+    }
+    EXPECT_EQ(bl.length(), expected_off);
+    EXPECT_EQ(bl.to_str(), reconstructed);
+  };
+
+  // Empty bufferlist must produce 0 iov chunks (not a trailing empty iov)
+  {
+    bufferlist empty;
+    auto iovs = empty.prepare_iovs();
+    EXPECT_TRUE(iovs.empty());
+  }
+
+  // Test 1, IOV_MAX - 1, IOV_MAX, IOV_MAX + 1, and 2 * IOV_MAX buffers
+  for (int count : {1, IOV_MAX - 1, IOV_MAX, IOV_MAX + 1, 2 * IOV_MAX}) {
+    bufferlist bl;
+    for (int i = 0; i < count; ++i) {
+      char buf[2] = {
+        static_cast<char>(i & 0xff),
+        static_cast<char>((i >> 8) & 0xff)
+      };
+      bl.push_back(buffer::copy(buf, sizeof(buf)));
+    }
+    ASSERT_EQ(static_cast<unsigned>(count), bl.get_num_buffers());
+    const size_t expected_chunks = (static_cast<size_t>(count) - 1) / IOV_MAX + 1;
+    verify_iovs(bl, bl.prepare_iovs(), expected_chunks);
+  }
+}
+
 /*
  * Local Variables:
  * compile-command: "cd .. ; make unittest_bufferlist && 
