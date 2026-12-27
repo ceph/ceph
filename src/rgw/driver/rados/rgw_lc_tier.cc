@@ -611,7 +611,10 @@ class RGWLCCloudStreamPut
   bool get_etag(std::string *petag);
   void set_multipart(const std::string& upload_id, int part_num, uint64_t part_size);
   int send();
-  RGWGetDataCB *get_cb();
+  void add_data(bufferlist& bl) { out_req->add_send_data(bl); }
+  bool is_done() { return out_req->is_done(); }
+  uint64_t get_pending() { return out_req->get_pending_send_size(); }
+  int wait_for_send(uint64_t max_pending);
   int complete_request();
 };
 
@@ -929,12 +932,93 @@ int RGWLCCloudStreamPut::send() {
   return ret;
 }
 
-RGWGetDataCB *RGWLCCloudStreamPut::get_cb() {
-  return out_req->get_out_cb();
+int RGWLCCloudStreamPut::wait_for_send(uint64_t max_pending) {
+  static constexpr auto max_delay = std::chrono::milliseconds(20);
+  auto delay = std::chrono::milliseconds(1);
+
+  // the write drain callback isn't called when the request fails, so poll
+  while (!is_done() && get_pending() > max_pending) {
+    // the request may have paused just as the data was added. adding
+    // nothing resumes it, and has no effect if it isn't paused
+    bufferlist empty;
+    out_req->add_send_data(empty);
+
+    int ret = sleep_for(y, delay);
+    if (ret < 0) {
+      return ret;
+    }
+    delay = std::min(delay * 2, max_delay);
+  }
+  return 0;
 }
 
 int RGWLCCloudStreamPut::complete_request() {
   return conn.complete_request(dpp, out_req, etag, &obj_properties.mtime, y);
+}
+
+static constexpr off_t cloud_chunk_size = 4 * 1024 * 1024;
+
+class RGWLCReadChunkCB : public RGWGetDataCB {
+  bufferlist& chunk;
+public:
+  explicit RGWLCReadChunkCB(bufferlist& chunk) : chunk(chunk) {}
+  int handle_data(bufferlist& bl, off_t bl_ofs, off_t bl_len) override {
+    bl.begin(bl_ofs).copy(bl_len, chunk);
+    return 0;
+  }
+};
+
+/* Read the next chunk of the range, and move ofs past it */
+static int cloud_tier_read_chunk(const DoutPrefixProvider* dpp,
+                                 RGWLCStreamRead* readf, off_t& ofs, off_t end,
+                                 bufferlist& chunk) {
+  const off_t len = std::min(cloud_chunk_size, end - ofs + 1);
+  RGWLCReadChunkCB cb(chunk);
+  int ret = readf->read(ofs, ofs + len - 1, &cb);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: fail to read from in_crf, ret = " << ret << dendl;
+    return ret;
+  }
+  if (static_cast<off_t>(chunk.length()) != len) {
+    ldpp_dout(dpp, 0) << "ERROR: short read from in_crf, ofs = " << ofs << dendl;
+    return -EIO;
+  }
+  ofs += len;
+  return 0;
+}
+
+/* Send the range one chunk at a time, once most of the last one was sent */
+static int cloud_tier_send_data(const DoutPrefixProvider* dpp,
+                                RGWLCStreamRead* readf, RGWLCCloudStreamPut* writef,
+                                off_t ofs, off_t end) {
+  // the next read starts once this much is left to send
+  static constexpr uint64_t min_window = 1 * 1024 * 1024;
+  static constexpr uint64_t max_window = 8 * 1024 * 1024;
+  uint64_t window = min_window;
+
+  while (ofs <= end) {
+    int ret = writef->wait_for_send(window);
+    if (ret < 0) {
+      return ret;
+    }
+    if (writef->is_done()) {
+      return 0; // complete_request() returns its error
+    }
+
+    bufferlist chunk;
+    ret = cloud_tier_read_chunk(dpp, readf, ofs, end, chunk);
+    if (ret < 0) {
+      return ret;
+    }
+    if (writef->get_pending() == 0) {
+      // the upload ran dry during the read, so start the next one earlier
+      window = std::min(window * 2, max_window);
+    }
+    writef->add_data(chunk);
+  }
+
+  // complete_request() doesn't resume a paused send, so drain it first
+  return writef->wait_for_send(0);
 }
 
 /* Read local copy and write to Cloud endpoint */
@@ -969,10 +1053,8 @@ static int cloud_tier_transfer_object(const DoutPrefixProvider* dpp,
     sent_attrs = true;
   }
 
-  ret = readf->read(ofs, end, writef->get_cb());
-
+  ret = cloud_tier_send_data(dpp, readf, writef, ofs, end);
   if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: fail to read from in_crf, ret = " << ret << dendl;
     return ret;
   }
 

@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Fixed a bug where lifecycle transitions to a cloud storage class
+          could use up all the memory of an RGW when the cloud endpoint was
+          slow. See [issue 85718](https://tracker.ceph.com/issues/85718).
