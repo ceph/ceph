@@ -1389,6 +1389,7 @@ private:
   template <class T>
   friend class PeeringEvent;
   friend class RepRequest;
+  friend class RecoverySubRequest;
   friend class LogMissingRequest;
   friend class LogMissingRequestReply;
   friend class PGPCTRequest;
