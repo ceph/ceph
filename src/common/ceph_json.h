@@ -570,7 +570,7 @@ concept json_val_seq = requires
 
 class JSONObjIter final {
 
-  using map_iter_t = boost::container::flat_multimap<std::string, std::unique_ptr<JSONObj>, std::less<>>::iterator;
+  using map_iter_t = boost::container::flat_multimap<std::string_view, std::unique_ptr<JSONObj>, std::less<>>::iterator;
 
   map_iter_t cur;
   map_iter_t last;
@@ -628,7 +628,8 @@ protected:
 
   bool data_quoted{false};
 
-  boost::container::flat_multimap<std::string, std::unique_ptr<JSONObj>, std::less<>> children;
+  // The names point into the tree that the JSONParser owns:
+  boost::container::flat_multimap<std::string_view, std::unique_ptr<JSONObj>, std::less<>> children;
 
   void build_children();
 
