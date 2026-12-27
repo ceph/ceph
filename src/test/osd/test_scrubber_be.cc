@@ -11,6 +11,7 @@
 #include <fmt/ranges.h>
 
 #include "common/async/context_pool.h"
+#include "include/crc32c.h"
 #include "common/ceph_argparse.h"
 #include "crush/CrushWrapper.h"
 #include "global/global_context.h"
@@ -21,6 +22,8 @@
 #include "osd/PG.h"
 #include "osd/PGBackend.h"
 #include "osd/PrimaryLogPG.h"
+#include "osd/ECUtil.h"
+#include "osd/ECUtilL.h"
 #include "osd/osd_types.h"
 #include "osd/osd_types_fmt.h"
 #include "osd/scrubber/pg_scrubber.h"
@@ -1197,12 +1200,16 @@ class ECOptimisedPg : public TestPg {
 
   static uint64_t raw(shard_id_t s) { return static_cast<uint64_t>(int8_t(s)); }
 
+  static uint64_t legacy_shard_size(uint64_t logical_size) {
+    uint64_t chunks = (logical_size + STRIPE_WIDTH - 1) / STRIPE_WIDTH;
+    return chunks * CHUNK_SIZE;
+  }
+
   uint64_t logical_to_ondisk_size(uint64_t logical_size,
                                   shard_id_t shard_id,
                                   bool object_is_legacy_ec) const final {
     if (object_is_legacy_ec) {
-      uint64_t chunks = (logical_size + STRIPE_WIDTH - 1) / STRIPE_WIDTH;
-      return chunks * CHUNK_SIZE;
+      return legacy_shard_size(logical_size);
     }
     return shard_size(logical_size, raw(shard_id));
   }
@@ -1424,6 +1431,135 @@ TEST_F(TestPhantomScrubErrors, stripe_aligned_no_phantom_size_but_phantom_snapse
   EXPECT_FALSE(found_size_phantom)
     << "No size phantom expected: all shards have the same on-disk size "
        "for a stripe-aligned object";
+}
+
+// A legacy EC object smaller than a chunk has all shards padded to the chunk
+// size (here 16 KiB). Its Fast EC expected shard size is smaller (aligned to
+// 4 KiB). The zero-data CRC used to unseed the digest map must match the
+// received padded shard length, not the Fast EC expected size.
+class TestLegacyECScrub : public TestTScrubberBe {
+ public:
+  static pg_shard_t PS(int osd, int shard) {
+    return pg_shard_t{osd, shard_id_t{static_cast<int8_t>(shard)}};
+  }
+
+  hobject_t head_hobj;
+  std::unique_ptr<ECOptimisedPg> ec_test_pg;
+
+  pool_conf_t pl{
+    32, 32, 6, 5, "test_ec_pool", pg_pool_t::TYPE_ERASURE,
+    erasure_code_profile_conf_t{
+      "test_ec_profile",
+      {{"k", "4"}, {"m", "2"}, {"plugin", "isa"},
+       {"technique", "reed_sol_van"}, {"stripe_unit", "16384"}}},
+    {shard_id_t{1}, shard_id_t{2}, shard_id_t{3}}
+  };
+
+  TestTScrubberBeParams inject_params() override { return {}; }
+  void SetUp() override { logger.err_count = 0; }
+
+  void build_scenario(uint64_t oi_size);
+};
+
+void TestLegacyECScrub::build_scenario(uint64_t oi_size)
+{
+  logger.err_count = 0;
+
+  osdmap = setup_map(6, pl);
+  pool_id = osdmap->lookup_pg_pool_name("test_ec_pool");
+  const pg_pool_t* pinfo = osdmap->get_pg_pool(pool_id);
+  pool = std::make_shared<PGPool>(osdmap, pool_id, *pinfo, "test_ec_pool");
+
+  i_am = PS(1, 0);
+  acting_shards = {
+    PS(1, 0), PS(5, 1), PS(4, 2), PS(5, 3), PS(3, 4), PS(2, 5)
+  };
+
+  spg = spg_t{pg_t{0xe, static_cast<uint64_t>(pool_id)}, shard_id_t{0}};
+  info.pgid = spg;
+  info.last_user_version = 1;
+  info.last_backfill = hobject_t::get_max();
+
+  test_scrubber = std::make_unique<TestScrubber>(spg, osdmap, logger);
+  ec_test_pg = std::make_unique<ECOptimisedPg>(pool, info, i_am);
+  ec_test_pg->set_stripe_info(ECOptimisedPg::K, 2,
+                              ECOptimisedPg::STRIPE_WIDTH, &pool->info);
+
+  sbe = std::make_unique<TestScrubBackend>(
+      *test_scrubber, *ec_test_pg, i_am,
+      /*repair=*/false, scrub_level_t::deep, acting_shards);
+  sbe->new_chunk();
+
+  head_hobj = hobject_t{
+    object_t{"test_object"}, "", CEPH_NOSNAP,
+    0x12345678u, static_cast<int64_t>(pool_id), ""};
+
+  const eversion_t head_ver{10, 100};
+  const eversion_t prior_ver{10, 99};
+  const eversion_t sv1{8, 80};
+  const eversion_t sv2{7, 70};
+  const eversion_t sv3{6, 60};
+
+  std::map<shard_id_t, eversion_t> auth_shard_versions{
+    {shard_id_t{1}, sv1}, {shard_id_t{2}, sv2}, {shard_id_t{3}, sv3}};
+  std::map<int, eversion_t> correct_sv{{1, sv1}, {2, sv2}, {3, sv3}};
+
+  bufferlist oi_auth = ScrubGenerator::encode_object_info(
+      head_hobj, head_ver, oi_size, prior_ver, auth_shard_versions);
+
+  SnapSet ss;
+  ss.seq = 0;
+  bufferlist ss_bl;
+  encode(ss, ss_bl);
+
+  // Content is zero-filled to the legacy shard length on every shard, so each
+  // shard has the CRC of legacy_size zero bytes.
+  const uint64_t legacy_size = ECOptimisedPg::legacy_shard_size(oi_size);
+  const uint32_t legacy_digest = ceph_crc32c_zeros(-1, legacy_size);
+
+  ECLegacy::ECUtilL::HashInfo hinfo(ECOptimisedPg::K + 2);
+  hinfo.set_total_chunk_size_clear_hash(legacy_size);
+  bufferlist hinfo_bl;
+  encode(hinfo, hinfo_bl);
+
+  auto insert_smap = [&](pg_shard_t ps, bufferlist oi_bl, bool has_ss) {
+    ScrubMap smap;
+    smap.valid_through = eversion_t{1, 1};
+    smap.incr_since = eversion_t{1, 1};
+    ScrubMap::object& obj = smap.objects[head_hobj];
+    obj.size = legacy_size;
+    obj.digest = legacy_digest;
+    obj.digest_present = true;
+    obj.attrs[OI_ATTR] = oi_bl;
+    obj.attrs[ECUtil::get_hinfo_key()] = hinfo_bl;
+    if (has_ss) obj.attrs[SS_ATTR] = ss_bl;
+    sbe->insert_faked_smap(ps, smap);
+  };
+
+  insert_smap(PS(1, 0), oi_auth, true);
+  insert_smap(PS(3, 4), oi_auth, true);
+  insert_smap(PS(2, 5), oi_auth, true);
+
+  const pg_shard_t np_shards[] = {PS(5, 1), PS(4, 2), PS(5, 3)};
+  for (int s : {1, 2, 3}) {
+    bufferlist oi_bl = ScrubGenerator::encode_object_info(
+        head_hobj, correct_sv[s], oi_size, prior_ver,
+        std::map<shard_id_t, eversion_t>{});
+    insert_smap(np_shards[s - 1], std::move(oi_bl), false);
+  }
+}
+
+TEST_F(TestLegacyECScrub, legacy_small_object_deep_scrub_clean)
+{
+  build_scenario(5000);
+  ASSERT_TRUE(sbe);
+
+  logger.set_expected_err_count(0);
+  auto [incons, fix_list] = sbe->scrub_compare_maps(true, *test_scrubber);
+
+  EXPECT_EQ(fix_list.size(), 0u);
+  EXPECT_EQ(incons.size(), 0u);
+  EXPECT_EQ(0, sbe->get_error_counts().deep_errors);
 }
 
 // Local Variables:

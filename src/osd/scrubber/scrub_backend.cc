@@ -850,12 +850,15 @@ void ScrubBackend::setup_ec_digest_map(auth_selection_t& auth_selection,
           return;
         }
 
-        // Create a crc for a zero buffer the size of the auth shard
-        // Which is the size which CRCs for all shards resemble after padding
+        // Create a crc for a zero buffer the size of the auth shard.
+        // Use the received shard length rather than the Fast EC layout size:
+        // legacy shards may be padded to a larger boundary, and the digests
+        // collected above are padded to this length.
         bufferlist crc_bl;
-        uint32_t zero_data_crc = ceph_crc32c_zeros(
-            -1, logical_to_ondisk_size(auth_selection.auth_oi.size,
-                                       auth_selection.auth_shard.shard));
+        const uint64_t auth_length =
+            this_chunk->received_maps[auth_selection.auth_shard]
+                .objects.at(ho).size;
+        uint32_t zero_data_crc = ceph_crc32c_zeros(-1, auth_length);
 
         for (const auto& shard_id : m_pg.get_ec_sinfo().get_data_shards()) {
           for (std::size_t i = 0; i < sizeof(zero_data_crc); i++) {
@@ -1473,11 +1476,13 @@ std::optional<std::set<shard_id_t>> ScrubBackend::ec_stripe_mismatches(
                  digests.begin(), digests.end(),
                  [](const std::pair<const shard_id_t, ceph::bufferlist&>&
                         digest) { return digest.second.length() > 0; })) {
-    // Unseed all buffers in chunks
+    // Unseed all buffers in chunks. Use the received auth shard length,
+    // matching the padding applied when the digest map was collected, rather
+    // than the Fast EC layout size.
+    const uint64_t auth_length =
+        this_chunk->received_maps[auth_sel.auth_shard].objects.at(ho).size;
     for (auto& [srd, bl] : digests) {
-      uint32_t zero_data_crc = ceph_crc32c_zeros(
-          -1, logical_to_ondisk_size(auth_sel.auth_oi.size,
-                                     auth_sel.auth_shard.shard));
+      uint32_t zero_data_crc = ceph_crc32c_zeros(-1, auth_length);
 
       for (uint32_t i = 0; i < sizeof(zero_data_crc); i++) {
         bl.c_str()[i] ^= retrieve_byte(zero_data_crc, i);
