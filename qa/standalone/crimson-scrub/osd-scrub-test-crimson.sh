@@ -749,7 +749,10 @@ function TEST_dump_scrub_schedule() {
     sleep 8
     saved_last_stamp=${sched_data['query_last_stamp']}
 
-    ceph pg scrub $pgid
+    # note: 'ceph pg scrub' must not be used here. An operator-requested scrub
+    # ignores the 'noscrub' flag: it starts immediately, and might be over
+    # before step 3 looks for it.
+    ceph pg $pgid schedule-scrub || return 1
     sleep 1
     sched_data=()
     declare -A expct_scrub_peri_sched=( ['query_is_future']="false" )
