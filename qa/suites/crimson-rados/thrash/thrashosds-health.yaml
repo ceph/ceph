@@ -35,6 +35,10 @@ overrides:
       - \(CACHE_POOL_
       - \(SMALLER_PGP_NUM\)
       - \(OBJECT_
+      # Killing the OSDs that hold the only complete copies, before the
+      # others have recovered, leaves objects unfound until these OSDs are
+      # revived. All other reasons for PG_DAMAGED must still fail the test.
+      - 'Possible data damage: [0-9]+ pgs? recovery_unfound \(PG_DAMAGED\)'
       - SLOW_OPS
       - \(REQUEST_SLOW\)
       - \(TOO_FEW_PGS\)
