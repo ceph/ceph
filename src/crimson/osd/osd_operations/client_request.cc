@@ -466,11 +466,13 @@ ClientRequest::process_op(
     // as the classic OSD: rather than waiting for the recovery of a
     // degraded object (when do_recover_missing() below would), back it
     // off (when enabled), and kick its recovery. Lifted once recovered.
+    // Reads ordered with the writes (RWORDERED) are backed off, too: they
+    // would otherwise be executed before the writes the client sends again.
     const auto& missing_loc = pg->get_peering_state().get_missing_loc();
     if (can_back_off &&
         crimson::common::local_conf().get_val<bool>("osd_backoff_on_degraded") &&
         missing_loc.needs_recovery(head) && !missing_loc.is_unfound(head) &&
-        (op_info.may_write() || pg->is_unreadable_object(head))) {
+        (op_info.rwordered() || pg->is_unreadable_object(head))) {
       DEBUGDPP("{} degraded: backing off", *pg, head);
       pg->add_object_backoff(get_remote_connection(), head);
       pg->kick_recovery(head);
