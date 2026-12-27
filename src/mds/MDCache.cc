@@ -482,7 +482,6 @@ void MDCache::create_unlinked_system_inode(CInode *in, inodeno_t ino, int mode) 
       in->inode_auth = mds_authority_t(mds->get_nodeid(), CDIR_AUTH_UNKNOWN);
     else
       in->inode_auth = mds_authority_t(mds_rank_t(in->ino() - MDS_INO_MDSDIR_OFFSET), CDIR_AUTH_UNKNOWN);
-    CInode::ancestry_changed();
     in->open_snaprealm();  // empty snaprealm
     ceph_assert(!in->snaprealm->parent); // created its own
     in->snaprealm->srnode.seq = 1;
@@ -11603,7 +11602,6 @@ void MDCache::decode_replica_inode(CInode *&in, bufferlist::const_iterator& p, C
       in->inode_auth.first = 0;
     else if (in->is_mdsdir())
       in->inode_auth.first = in->ino() - MDS_INO_MDSDIR_OFFSET;
-    CInode::ancestry_changed();
     dout(10) << __func__ << " added " << *in << dendl;
     if (dn) {
       ceph_assert(dn->get_linkage()->is_null());

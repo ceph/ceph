@@ -3227,30 +3227,117 @@ mds_authority_t CInode::authority() const
     return auth_cache;
   }
 
-  mds_authority_t a = CDIR_AUTH_UNDEF;
-  if (parent)
-    a = parent->dir->authority();
-  // new items that are not yet linked in (in the committed plane) belong
-  // to their first parent.
-  else if (!projected_parent.empty())
-    a = projected_parent.front()->dir->authority();
-
-  if (cache) {
-    auth_cache = a;
-    auth_cache_gen = gen;
+  mds_authority_t a = find_authority(cache, gen);
+  if (cache && verify_ancestry.load(std::memory_order_relaxed)) [[unlikely]] {
+    // the walk may have stopped at the cached value of an ancestor
+    if (mds_authority_t w = authority_walk(); w != a) {
+      derr << __func__ << " found " << a << " != " << w
+	   << " found walking all the way up, on " << ino() << dendl;
+      ceph_abort_msg("stale CInode::authority() cache");
+    }
   }
   return a;
 }
 
-mds_authority_t CInode::authority_walk() const
+/*
+ * Walk up to the first dirfrag or inode that has its own authority, or,
+ * with cache set, to the first one that has a cached value.
+ *
+ * New items that are not yet linked in (in the committed plane) belong to
+ * their first parent, which is what get_oldest_parent_dn() returns.
+ */
+mds_authority_t CInode::find_authority(bool cache, uint64_t gen) const
 {
-  if (inode_auth.first >= 0)
-    return inode_auth;
-  if (parent)
-    return parent->dir->authority_walk();
-  if (!projected_parent.empty())
-    return projected_parent.front()->dir->authority_walk();
-  return CDIR_AUTH_UNDEF;
+  mds_authority_t a = CDIR_AUTH_UNDEF;
+  const CInode *in = this;
+  while (true) {
+    if (in->inode_auth.first >= 0) {
+      a = in->inode_auth;
+      break;
+    }
+    if (cache && in->auth_cache_gen == gen) {
+      a = in->auth_cache;
+      break;
+    }
+    const CDentry *pdn = in->get_oldest_parent_dn();
+    if (!pdn)
+      break;
+    const CDir *dir = pdn->get_dir();
+    if (dir->is_subtree_root()) {
+      a = dir->get_dir_auth();
+      break;
+    }
+    if (cache && dir->auth_cache_gen == gen) {
+      a = dir->auth_cache;
+      break;
+    }
+    in = dir->get_inode();
+  }
+  if (!cache)
+    return a;
+
+  // the same way again, to fill the caches up to where the walk stopped
+  in = this;
+  while (in->inode_auth.first < 0 && in->auth_cache_gen != gen) {
+    in->auth_cache = a;
+    in->auth_cache_gen = gen;
+    const CDentry *pdn = in->get_oldest_parent_dn();
+    if (!pdn)
+      break;
+    const CDir *dir = pdn->get_dir();
+    if (dir->is_subtree_root() || dir->auth_cache_gen == gen)
+      break;
+    dir->auth_cache = a;
+    dir->auth_cache_gen = gen;
+    in = dir->get_inode();
+  }
+  return a;
+}
+
+/*
+ * What authority() and find_snaprealm() return below this inode depends
+ * on get_oldest_parent_dn() only.  Committing a projected link of a new
+ * inode, or projecting another link of an inode that has one, does not
+ * change that.
+ */
+void CInode::parent_changed(const CDentry *old)
+{
+  if (get_oldest_parent_dn() == old)
+    return;
+
+  auth_cache_gen = 0;
+  realm_cache_gen = 0;
+  if (has_inodes_below()) {
+    ancestry_changed();
+    return;
+  }
+  for (const auto& p : dirfrags) {
+    p.second->auth_cache_gen = 0;
+    p.second->root_cache_gen = 0;
+  }
+}
+
+/*
+ * An inode is below a dirfrag if a dentry links to it, or will once a
+ * create commits.  The latter projects the fnode until then.
+ */
+bool CInode::has_inodes_below() const
+{
+  for (const auto& p : dirfrags) {
+    const CDir *dir = p.second;
+    if (dir->get_num_head_items() || dir->get_num_snap_items() ||
+	dir->is_projected())
+      return true;
+  }
+  return false;
+}
+
+// a snaprealm is opened or closed here
+void CInode::realm_changed()
+{
+  realm_cache_gen = 0;
+  if (has_inodes_below())
+    ancestry_changed();
 }
 
 
@@ -3406,8 +3493,7 @@ void CInode::open_snaprealm(bool nosplit)
   if (!snaprealm) {
     SnapRealm *parent = find_snaprealm();
     snaprealm = new SnapRealm(mdcache, this);
-    // the realm of everything below this inode changes
-    CInode::ancestry_changed();
+    realm_changed();
     if (parent) {
       dout(10) << __func__ << " " << *snaprealm
 	       << " parent is " << *parent
@@ -3424,8 +3510,7 @@ void CInode::close_snaprealm(bool nojoin)
 {
   if (snaprealm) {
     dout(15) << __func__ << " " << *snaprealm << dendl;
-    // the realm of everything below this inode changes
-    CInode::ancestry_changed();
+    realm_changed();
     if (snaprealm->parent) {
       snaprealm->parent->open_children.erase(snaprealm);
       //if (!nojoin)
@@ -3470,8 +3555,15 @@ SnapRealm *CInode::find_snaprealm() const
   if (cache) {
     if (verify_ancestry.load(std::memory_order_relaxed)) [[unlikely]]
       verify_realm_cache(r);
-    realm_cache = r;
-    realm_cache_gen = gen;
+    // fill the caches up to where the walk stopped
+    for (cur = this; !cur->snaprealm && cur->realm_cache_gen != gen; ) {
+      cur->realm_cache = r;
+      cur->realm_cache_gen = gen;
+      const CDentry *pdn = cur->get_oldest_parent_dn();
+      if (!pdn)
+	break;
+      cur = pdn->get_dir()->get_inode();
+    }
   }
   return r;
 }
