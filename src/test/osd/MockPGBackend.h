@@ -83,11 +83,6 @@ public:
     return false;
   }
 
-  shard_id_map<bufferlist> ec_encode_acting_set(
-    const bufferlist &in_bl) const override {
-    return {0};
-  }
-
   shard_id_map<bufferlist> ec_decode_acting_set(
     const shard_id_map<bufferlist> &shard_map, int chunk_size) const override {
     return {0};

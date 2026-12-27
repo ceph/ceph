@@ -1483,11 +1483,6 @@ public:
    return get_pgbackend()->ec_can_decode(available_shards);
  }
 
- shard_id_map<bufferlist> ec_encode_acting_set(
-     const bufferlist &in_bl) const final {
-   return get_pgbackend()->ec_encode_acting_set(in_bl);
- }
-
  shard_id_map<bufferlist> ec_decode_acting_set(
      const shard_id_map<bufferlist> &shard_map, int chunk_size) const final {
    return get_pgbackend()->ec_decode_acting_set(shard_map, chunk_size);

@@ -120,33 +120,6 @@ class TestPg : public PgScrubBeListener {
   };
 
   // Fake encode function for erasure code tests in this class.
-  // Just sets parities to sum of data shards.
-  shard_id_map<bufferlist> ec_encode_acting_set(
-      const bufferlist& chunks) const final {
-    shard_id_map<bufferlist> encode_map(get_ec_sinfo().get_k_plus_m());
-    for (shard_id_t i; i < get_ec_sinfo().get_k_plus_m(); ++i) {
-      bufferlist bl;
-      bl.append(buffer::create(get_ec_sinfo().get_chunk_size(), 0));
-      bl.rebuild();
-      encode_map.insert(i, bl);
-    }
-
-    for (shard_id_t i; i < get_ec_sinfo().get_k(); ++i) {
-      for (int j = 0; std::cmp_less(j, get_ec_sinfo().get_chunk_size()); j++) {
-        encode_map.at(i).c_str()[j] =
-            chunks[j + (get_ec_sinfo().get_chunk_size() * i.id)];
-        for (shard_id_t k{static_cast<int8_t>(get_ec_sinfo().get_k_plus_m())};
-             k < get_ec_sinfo().get_k_plus_m(); ++k) {
-          encode_map.at(k).c_str()[j] +=
-              chunks[j + (get_ec_sinfo().get_chunk_size() * i.id)];
-        }
-      }
-    }
-
-    return encode_map;
-  };
-
-  // Fake encode function for erasure code tests in this class.
   // Just sets calculates missing parity by using sum of all data shards =
   // parity Tests using this will only have 1 missing shard.
   shard_id_map<bufferlist> ec_decode_acting_set(

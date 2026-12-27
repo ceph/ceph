@@ -207,7 +207,6 @@ class ECBackend : public ECCommon {
     );
 
   bool ec_can_decode(const shard_id_set &available_shards) const;
-  shard_id_map<bufferlist> ec_encode_acting_set(const bufferlist &in_bl) const;
   shard_id_map<bufferlist> ec_decode_acting_set(
       const shard_id_map<bufferlist> &shard_map, int chunk_size) const;
   ECUtil::stripe_info_t ec_get_sinfo() const;

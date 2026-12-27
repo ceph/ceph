@@ -1486,18 +1486,6 @@ bool ECBackend::ec_can_decode(const shard_id_set &available_shards) const {
   return (r == 0);
 }
 
-shard_id_map<bufferlist> ECBackend::ec_encode_acting_set(
-    const bufferlist &in_bl) const {
-  shard_id_set want_to_encode;
-  for (raw_shard_id_t raw_shard_id;raw_shard_id < ec_impl->get_chunk_count();
-       ++raw_shard_id) {
-    want_to_encode.insert(sinfo.get_shard(raw_shard_id));
-  }
-  shard_id_map<bufferlist> encoded{ec_impl->get_chunk_count()};
-  ec_impl->encode(want_to_encode, in_bl, &encoded);
-  return encoded;
-}
-
 shard_id_map<bufferlist> ECBackend::ec_decode_acting_set(
     const shard_id_map<bufferlist> &shard_map, int chunk_size) const {
   shard_id_set want_to_read;

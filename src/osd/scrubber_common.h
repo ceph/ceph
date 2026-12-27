@@ -292,11 +292,6 @@ struct PgScrubBeListener {
   // If true, EC can decode all shards using the available shards
   virtual bool ec_can_decode(const shard_id_set& available_shards) const = 0;
 
-  // Returns a map of the data + encoded parity shards when supplied with
-  // a bufferlist containing the data shards
-  virtual shard_id_map<bufferlist> ec_encode_acting_set(
-      const bufferlist& in_bl) const = 0;
-
   // Returns a map of all shards when given a map with missing shards that need
   // to be decoded
   virtual shard_id_map<bufferlist> ec_decode_acting_set(
