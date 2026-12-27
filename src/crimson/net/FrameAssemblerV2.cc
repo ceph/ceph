@@ -3,12 +3,16 @@
 
 #include "FrameAssemblerV2.h"
 
+#include <bit>
+
+#include "msg/Message.h"
 #include "Errors.h"
 #include "SocketConnection.h"
 
 using ceph::msgr::v2::FrameAssembler;
 using ceph::msgr::v2::FrameError;
 using ceph::msgr::v2::preamble_block_t;
+using ceph::msgr::v2::SegmentIndex;
 using ceph::msgr::v2::segment_t;
 using ceph::msgr::v2::Tag;
 
@@ -354,6 +358,7 @@ FrameAssemblerV2::read_main_preamble()
 {
   assert(seastar::this_shard_id() == sid);
   rx_preamble.clear();
+  rx_tag.reset();
   return read_exactly<may_cross_core>(
     rx_frame_asm.get_preamble_onwire_len()
   ).then([this](auto bptr) {
@@ -365,6 +370,7 @@ FrameAssemblerV2::read_main_preamble()
       logger().warn("{} read_main_preamble: {}", conn, e.what());
       throw std::system_error(make_error_code(crimson::net::error::negotiation_failure));
     }
+    rx_tag = tag;
 #ifdef UNIT_TESTS_BUILT
     return intercept_frame(tag, false
     ).then([this, tag] {
@@ -397,10 +403,79 @@ FrameAssemblerV2::read_frame_payload(bool allow_aborted)
                        conn, alignment, rx_segments_data.size());
       }
       uint32_t onwire_len = rx_frame_asm.get_segment_onwire_len(seg_idx);
-      if (onwire_len > 4096) {
-        // Use Socket::read() for large segments so Seastar's
-        // input_stream::read_exactly_part() does not allocate a contiguous
-        // buffer and copy every byte off the socket stream.
+      constexpr uint32_t SEASTAR_PAGE_SIZE = 4096;
+      constexpr uint32_t SEASTAR_SMALL_POOL_MAX = 16384;
+      bool need_aligned_contiguous = false;
+      const size_t min_hdr_len = sizeof(ceph_msg_header2) +
+        (is_rev1 ? ceph::msgr::v2::FRAME_CRC_SIZE : 0);
+      if (onwire_len >= SEASTAR_SMALL_POOL_MAX + SEASTAR_PAGE_SIZE &&
+          rx_tag == Tag::MESSAGE &&
+          seg_idx == SegmentIndex::Msg::DATA &&
+          !session_stream_handlers.rx &&
+          !session_comp_handlers.rx &&
+          rx_segments_data.size() > SegmentIndex::Msg::HEADER &&
+          rx_segments_data[SegmentIndex::Msg::HEADER].length() >= min_hdr_len) {
+        ceph_msg_header2 hdr;
+        auto hdr_it = rx_segments_data[SegmentIndex::Msg::HEADER].cbegin();
+        hdr_it.copy(sizeof(hdr), reinterpret_cast<char*>(&hdr));
+        const uint16_t type = hdr.type;
+        if (type == CEPH_MSG_OSD_OP ||
+            type == MSG_OSD_REPOP ||
+            type == MSG_OSD_EC_WRITE) {
+          // Keep large (>= 20 KiB, so the page-aligned bulk prefix exceeds
+          // Seastar's 16 KiB small_pool and uses the page allocator) OSD write
+          // DATA segments contiguous and page-aligned so SeaStore
+          // ObjectDataHandler::do_write() can adopt them zero-copy for
+          // O_DIRECT DMA without allocating or copying a second buffer, and so
+          // Socket's recvfrom() buffer stays L2/L3-hot.
+          need_aligned_contiguous = true;
+        }
+      }
+      if (need_aligned_contiguous) {
+        // Split off any sub-page tail and any small (<= 1/16) overshoot past a
+        // power-of-two boundary (e.g., a 4 MiB write payload followed by
+        // 0.5-16 KiB of SETXATTRs or Transaction::data_misaligned_bl). This
+        // prevents both Seastar buddy-allocator rounding (4 MiB + 500 B ->
+        // 8 MiB span) and small cached metadata/xattrs (obc->attr_cache) from
+        // pinning the multi-MiB data buffer::raw after extent eviction.
+        uint32_t aligned_len = onwire_len & ~(SEASTAR_PAGE_SIZE - 1);
+        if (aligned_len > SEASTAR_SMALL_POOL_MAX) {
+          const uint32_t pow2 = std::bit_floor(aligned_len);
+          if (aligned_len > pow2 && (aligned_len - pow2) <= (pow2 >> 4)) {
+            aligned_len = pow2;
+          }
+        }
+        const uint32_t tail_len = onwire_len - aligned_len;
+        if (tail_len > 0) {
+          return read_exactly<may_cross_core>(aligned_len
+          ).then([this, tail_len](auto bulk_bptr) {
+            if (tail_len > SEASTAR_PAGE_SIZE) {
+              return read<may_cross_core>(tail_len
+              ).then([this, bulk_bptr = std::move(bulk_bptr)](auto tail_bl) mutable {
+                bufferlist segment;
+                segment.append(std::move(bulk_bptr));
+                segment.claim_append(tail_bl);
+                logger().trace("{} RECV({}) frame segment[{}]",
+                               conn, segment.length(), rx_segments_data.size());
+                rx_segments_data.emplace_back(std::move(segment));
+              });
+            }
+            return read_exactly<may_cross_core>(tail_len
+            ).then([this, bulk_bptr = std::move(bulk_bptr)](auto tail_bptr) mutable {
+              bufferlist segment;
+              segment.append(std::move(bulk_bptr));
+              segment.append(std::move(tail_bptr));
+              logger().trace("{} RECV({}) frame segment[{}]",
+                             conn, segment.length(), rx_segments_data.size());
+              rx_segments_data.emplace_back(std::move(segment));
+            });
+          });
+        }
+      }
+      if (onwire_len > 4096 && !need_aligned_contiguous) {
+        // Use Socket::read() for large non-write segments (e.g. EC sub-read
+        // replies) so Seastar's input_stream::read_exactly_part() does not
+        // allocate a contiguous buffer and copy every byte off the stream.
         return read<may_cross_core>(onwire_len
         ).then([this](auto segment) {
           logger().trace("{} RECV({}) frame segment[{}]",
@@ -419,6 +494,7 @@ FrameAssemblerV2::read_frame_payload(bool allow_aborted)
       });
     }
   ).then([this] {
+    rx_tag.reset();
     return read_exactly<may_cross_core>(rx_frame_asm.get_epilogue_onwire_len());
   }).then([this, allow_aborted](auto bptr) -> read_payload_t* {
     logger().trace("{} RECV({}) frame epilogue", conn, bptr.length());
@@ -479,6 +555,7 @@ void FrameAssemblerV2::clear()
   rxbuf.clear();
   txbuf.clear();
   rx_preamble.clear();
+  rx_tag.reset();
   rx_segments_data.clear();
 }
 
