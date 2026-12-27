@@ -537,7 +537,6 @@ private:
     uint32_t flags) = 0;
   write_iertr::future<> _writefull(
     ObjectState& os,
-    off_t truncate_size,
     const bufferlist& bl,
     ceph::os::Transaction& txn,
     osd_op_params_t& osd_op_params,
