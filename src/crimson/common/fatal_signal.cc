@@ -16,6 +16,7 @@
 #include <boost/stacktrace.hpp>
 
 #include <seastar/core/reactor.hh>
+#include <seastar/util/backtrace.hh>
 
 #include "crimson/common/log.h"
 
@@ -110,6 +111,11 @@ void FatalSignal::install_oneshot_signal_handler()
 
   GENERIC_ERROR("{}", pre_backtrace);
   std::cerr << pre_backtrace << std::flush;
+
+  // Print raw addresses immediately before slow addr2line resolution
+  auto raw_bt = fmt::format("{} raw backtrace (decoded backtrace will follow, may take a while): {}", cause, seastar::current_backtrace());
+  GENERIC_ERROR("{}", raw_bt);
+  std::cerr << "\n" << raw_bt << std::endl;
 
   // engine() is null off a reactor thread; calling exit() there faults again
   if (seastar::engine_is_ready()) {
