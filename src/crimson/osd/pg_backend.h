@@ -372,7 +372,7 @@ public:
   ll_read_ierrorator::future<> omap_get_keys(
     const ObjectState& os,
     OSDOp& osd_op,
-    object_stat_sum_t& delta_stats) const;
+    object_stat_sum_t& delta_stats);
   using omap_cmp_ertr =
     crimson::os::FuturizedStore::Shard::read_errorator::extend<
       crimson::ct_error::ecanceled,
@@ -384,15 +384,15 @@ public:
   omap_cmp_iertr::future<> omap_cmp(
     const ObjectState& os,
     OSDOp& osd_op,
-    object_stat_sum_t& delta_stats) const;
+    object_stat_sum_t& delta_stats);
   ll_read_ierrorator::future<> omap_get_vals(
     const ObjectState& os,
     OSDOp& osd_op,
-    object_stat_sum_t& delta_stats) const;
+    object_stat_sum_t& delta_stats);
   ll_read_ierrorator::future<> omap_get_vals_by_keys(
     const ObjectState& os,
     OSDOp& osd_op,
-    object_stat_sum_t& delta_stats) const;
+    object_stat_sum_t& delta_stats);
   using omap_set_errorator = crimson::errorator<
     crimson::ct_error::file_too_large,
     crimson::ct_error::enametoolong>;
@@ -418,7 +418,7 @@ public:
     const std::optional<ceph::bufferlist>& cached_header,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats,
-    uint32_t op_flags = 0) const;
+    uint32_t op_flags = 0);
   omap_set_ierrorator::future<> omap_set_header(
     ObjectState& os,
     const OSDOp& osd_op,
@@ -506,6 +506,31 @@ protected:
   const shard_id_t& get_shard() const {
     return whoami.shard;
   }
+
+  // The omap reads of client ops. An EC backend reads the object of its
+  // shard and adds the updates of its ECOmapJournal.
+  using omap_read_ertr = ll_read_errorator::extend<crimson::ct_error::enodata>;
+  using omap_read_iertr =
+    ::crimson::interruptible::interruptible_errorator<
+      ::crimson::osd::IOInterruptCondition,
+      omap_read_ertr>;
+  using omap_iterate_cb_t =
+    crimson::os::FuturizedStore::Shard::omap_iterate_cb_t;
+  /// enodata if the object has no omap
+  virtual omap_read_iertr::future<ObjectStore::omap_iter_ret_t>
+  omap_iterate(
+    const object_info_t& oi,
+    ObjectStore::omap_iter_seek_t start_from,
+    omap_iterate_cb_t callback);
+  /// enodata if the object has no omap
+  virtual omap_read_iertr::future<
+    crimson::os::FuturizedStore::Shard::omap_values_t>
+  omap_get_values(
+    const object_info_t& oi,
+    const std::set<std::string>& keys);
+  virtual ll_read_ierrorator::future<ceph::bufferlist> omap_get_header(
+    const object_info_t& oi,
+    uint32_t op_flags);
 public:
   struct loaded_object_md_t {
     ObjectState os;
