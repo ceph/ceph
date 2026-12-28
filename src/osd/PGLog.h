@@ -1804,9 +1804,9 @@ public:
 	    if (debug_verify_stored_missing) {
 	      auto miter = missing.get_items().find(i->soid);
 	      if (i->is_delete()) {
-                // remove_missing_object removes the object in a transaction
-                // before the one that clears the entry, so 'have' may still
-                // be the removed version
+                // older versions recovered a delete in two transactions,
+                // removing the object before clearing the entry. If stopped
+                // in between, 'have' may still be the removed version
                 ceph_assert(miter == missing.get_items().end() ||
                             miter->second.need == i->version);
 	      } else {

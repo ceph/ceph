@@ -13469,30 +13469,19 @@ void PrimaryLogPG::remove_missing_object(const hobject_t &soid,
 {
   dout(20) << __func__ << " " << soid << " " << v << dendl;
   ceph_assert(on_complete != nullptr);
-  // delete locally
+
+  // Remove the object and clear its missing entry in one transaction, as
+  // push/pull recovery does: an OSD stop (or a PG reset) must not leave the
+  // object gone with the missing entry still claiming we have it.
   ObjectStore::Transaction t;
   remove_snap_mapped_object(t, soid);
 
   ObjectRecoveryInfo recovery_info;
   recovery_info.soid = soid;
   recovery_info.version = v;
+  on_local_recover(soid, recovery_info, ObjectContextRef(), true, &t);
 
-  epoch_t cur_epoch = get_osdmap_epoch();
-  t.register_on_complete(new LambdaContext(
-     [=, this](int) {
-       std::unique_lock locker{*this};
-       if (!pg_has_reset_since(cur_epoch)) {
-	 ObjectStore::Transaction t2;
-	 on_local_recover(soid, recovery_info, ObjectContextRef(), true, &t2);
-	 t2.register_on_complete(on_complete);
-	 int r = osd->store->queue_transaction(ch, std::move(t2), nullptr);
-	 ceph_assert(r == 0);
-	 locker.unlock();
-       } else {
-	 locker.unlock();
-	 on_complete->complete(-EAGAIN);
-       }
-     }));
+  t.register_on_complete(on_complete);
   int r = osd->store->queue_transaction(ch, std::move(t), nullptr);
   ceph_assert(r == 0);
 }

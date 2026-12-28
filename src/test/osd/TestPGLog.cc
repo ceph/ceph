@@ -4399,8 +4399,8 @@ TEST_F(PGLogTest, indexed_log_flat_maps_and_extra_reqids) {
 }
 
 TEST_F(PGLogTestRebuildMissing, VerifyMissingDeleteRecoveredBeforeMissingUpdate) {
-  // remove_missing_object removes the object and clears its missing entry in
-  // two transactions; the OSD stopped between them
+  // older versions removed the object and cleared its missing entry in two
+  // transactions; the OSD stopped between them
   log.tail = eversion_t(6, 2);
   log.add(mk_ple_dt(nonexistent_oid, eversion_t(7, 5), eversion_t(6, 2)));
   set_missing_may_contain_deletes();
