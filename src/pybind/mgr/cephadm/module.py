@@ -907,10 +907,9 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
 
     def get_nfs_grpc_certs(self, cluster_id: str) -> dict:
         """Return NFS gRPC client certs from cert_mgr. Called via remote() from NFS module."""
-        from cephadm.services.nfs import NFS_GRPC_CLIENT_CERT, NFS_GRPC_CLIENT_KEY, NFS_GRPC_CA_CERT
+        from cephadm.services.nfs import NFSService, NFS_GRPC_CA_CERT
         svc_name = f'nfs.{cluster_id}'
-        client_cert = self.cert_mgr.get_cert(NFS_GRPC_CLIENT_CERT, service_name=svc_name)
-        client_key = self.cert_mgr.get_key(NFS_GRPC_CLIENT_KEY, service_name=svc_name)
+        client_cert, client_key = cast(NFSService, service_registry.get_service('nfs')).get_grpc_client_cert_key(svc_name)
         ca_cert = (self.cert_mgr.get_cert(NFS_GRPC_CA_CERT, service_name=svc_name)
                    or self.cert_mgr.get_root_ca())
         if not (ca_cert and client_cert and client_key):

@@ -730,9 +730,9 @@ class NFSService(CephService):
 
         try:
             svc_name = daemon.service_name()
-            ca_cert = self.mgr.cert_mgr.get_root_ca()
-            client_cert = self.mgr.cert_mgr.get_cert(NFS_GRPC_CLIENT_CERT, service_name=svc_name)
-            client_key = self.mgr.cert_mgr.get_key(NFS_GRPC_CLIENT_KEY, service_name=svc_name)
+            ca_cert = (self.mgr.cert_mgr.get_cert(NFS_GRPC_CA_CERT, service_name=svc_name)
+                       or self.mgr.cert_mgr.get_root_ca())
+            client_cert, client_key = self.get_grpc_client_cert_key(svc_name)
 
             if not (ca_cert and client_cert and client_key):
                 return HandleCommandResult(
