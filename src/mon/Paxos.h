@@ -1300,6 +1300,15 @@ public:
    * @returns true if the lease is still valid; false otherwise.
    */
   bool is_lease_valid();
+  /**
+   * Check if we are an active peon whose lease from the leader has run
+   * out: a newer quorum may have formed without us, so our state may be
+   * stale.
+   *
+   * handle_auth_request calls this without the mon lock, as it reads
+   * last_committed, so the answer may be a moment out of date.
+   */
+  bool is_lease_lapsed() const;
   // write
   /**
    * @defgroup Paxos_h_write_funcs Write-related functions

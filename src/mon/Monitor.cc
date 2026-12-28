@@ -4157,6 +4157,11 @@ void Monitor::handle_command(MonOpRequestRef op)
       waitfor_quorum.push_back(new C_RetryMessage(this, op));
       return;
     }
+    if (!paxos->is_readable()) {
+      dout(10) << " waiting for paxos -> readable" << dendl;
+      paxos->wait_for_readable(op, new C_RetryMessage(this, op));
+      return;
+    }
     _quorum_status(f.get(), ds);
     rdata.append(ds);
     rs = "";
@@ -6789,6 +6794,11 @@ int Monitor::handle_auth_request(
   // the initial keys (e.g., client.admin).
   if (authmon()->get_last_committed() == 0) {
     dout(10) << __func__ << " haven't formed initial quorum, EBUSY" << dendl;
+    return -EBUSY;
+  }
+  // a newer quorum may have changed the auth database without us
+  if (!more && paxos->is_lease_lapsed()) {
+    dout(10) << __func__ << " paxos lease lapsed, EBUSY" << dendl;
     return -EBUSY;
   }
 
