@@ -674,9 +674,9 @@ int Client::handle_auth_request(crimson::net::Connection &conn,
     logger().info("skipping challenge on {}", conn);
     authorizer_challenge = nullptr;
   }
-  if (!active_con) {
-    logger().info("auth request during inactivity period");
-    // let's instruct the client to come back later
+  if (!auth) {
+    // no rotating keys before the first session: let the peer come back
+    logger().info("auth request before the first mon session");
     return -EBUSY;
   }
   bool was_challenge = (bool)auth_meta.authorizer_challenge;
