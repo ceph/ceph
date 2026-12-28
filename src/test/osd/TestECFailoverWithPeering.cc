@@ -4512,6 +4512,41 @@ TEST_P(TestECWriteDropInject, HoldsBackLastUpdateApplied) {
   check_write_rolled_back(obj, object_size);
 }
 
+// Backfill messages travel on the connection the inject broke. Backfill that
+// went on after a drop removed an object the shard's log still held, and the
+// shard became the authoritative log. The harness has no backfill, so the test
+// checks what start_recovery_ops() asks the backend.
+TEST_P(TestECWriteDropInject, ReportsCutOffShard) {
+  ASSERT_TRUE(all_shards_active()) << "Initial peering must complete";
+  const int dropped = k + m - 1;
+  const uint64_t object_size = k * stripe_unit;
+  const std::string obj = "write_drop_backfill";
+  create_and_write_verify(obj, std::string(object_size, 'A'));
+
+  const ghobject_t target(make_test_object(obj), ghobject_t::NO_GEN, shard_id_t(dropped));
+  {
+    ScopedConfig inject("bluestore_debug_inject_read_err", "true");
+    ECInject::write_error(target, 1, 0, 1);
+    ASSERT_EQ(-EINPROGRESS, write(obj, 0, std::string(object_size, 'B'), object_size));
+    ECInject::clear_write_error(target, 1);
+    ECInject::clear_write_error(target, 2);
+  }
+  PeeringState* primary_ps = get_peering_state(get_primary_shard_from_osdmap());
+  for (const pg_shard_t& s : primary_ps->get_acting_recovery_backfill()) {
+    EXPECT_EQ(s.shard == shard_id_t(dropped), get_primary_backend()->inject_cut_off(s))
+      << "shard " << s;
+  }
+
+  mark_osd_down(0);
+  ASSERT_TRUE(all_shards_active());
+  primary_ps = get_peering_state(get_primary_shard_from_osdmap());
+  for (const pg_shard_t& s : primary_ps->get_acting_recovery_backfill()) {
+    EXPECT_FALSE(get_primary_backend()->inject_cut_off(s))
+      << "shard " << s << " is still cut off after the interval change";
+  }
+  check_write_rolled_back(obj, object_size);
+}
+
 // ---------------------------------------------------------------------------
 // Partial-page writes queued behind a rollback
 // ---------------------------------------------------------------------------

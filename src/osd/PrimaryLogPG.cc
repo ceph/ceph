@@ -14698,6 +14698,15 @@ bool PrimaryLogPG::start_recovery_ops(
 	      PeeringState::RequestBackfill())));
       }
       deferred_backfill = true;
+    } else if (std::any_of(get_backfill_targets().begin(),
+                           get_backfill_targets().end(),
+                           [this](const pg_shard_t &bt) {
+                             return pgbackend->inject_cut_off(bt);
+                           })) {
+      // The lost sub-write broke the connection, so backfill must not reach
+      // the shard before the interval changes.
+      dout(0) << "Error inject - deferring backfill to a cut-off shard" << dendl;
+      deferred_backfill = true;
     } else {
       started += recover_backfill(max - started, handle, &work_in_progress);
     }

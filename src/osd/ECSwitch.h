@@ -381,6 +381,13 @@ public:
     return legacy.get_ec_stripe_chunk_size();
   }
 
+  bool inject_cut_off(pg_shard_t shard) const override {
+    if (is_optimized()) {
+      return optimized.inject_cut_off(shard);
+    }
+    return legacy.inject_cut_off(shard);
+  }
+
   bool get_ec_supports_crc_encode_decode() const override {
     if (is_optimized()) {
       return optimized.get_ec_supports_crc_encode_decode();

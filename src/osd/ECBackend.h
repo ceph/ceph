@@ -154,6 +154,10 @@ class ECBackend : public ECCommon {
     return extent_to_shard_extent(off, len).second != 0;
   }
 
+  bool inject_cut_off(pg_shard_t shard) const {
+    return rmw_pipeline.inject_dropped_shards.contains(shard);
+  }
+
   int objects_readv_sync(const hobject_t &hoid,
      std::map<uint64_t, uint64_t>& m,
      uint32_t op_flags,
