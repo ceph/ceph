@@ -259,6 +259,24 @@ TEST(DaemonStateIndex, ResolveRgwKeyById)
   EXPECT_EQ(ceph::to_string(resolve(index, "osd.0")), "osd.0");
 }
 
+TEST(DaemonStateIndex, ResolveRgwKeyOnlyForRgwTypes)
+{
+  DaemonStateIndex index;
+  add_rgw(index, "4590", {{"id", "store.a"}});
+  add_rgw(index, "4612", {{"id", "store.b"}});
+
+  EXPECT_EQ(ceph::to_string(resolve(index, "mon.rgw-node1")), "mon.rgw-node1");
+  EXPECT_EQ(ceph::to_string(resolve(index, "mon.rgw-node1.store.a")),
+	    "mon.rgw-node1.store.a");
+  EXPECT_EQ(ceph::to_string(resolve(index, "mgr.rgw-node1")), "mgr.rgw-node1");
+  EXPECT_EQ(ceph::to_string(resolve(index, "mgr.rgw-node1.store.a")),
+	    "mgr.rgw-node1.store.a");
+
+  EXPECT_EQ(ceph::to_string(resolve(index, "rgw.rgw.store.a")), "rgw.4590");
+  EXPECT_EQ(ceph::to_string(resolve(index, "rgw.rgw")), "rgw.4612");
+  EXPECT_EQ(ceph::to_string(resolve(index, "rgw.4590")), "rgw.4590");
+}
+
 TEST(DaemonStateIndex, ResolveRgwKeySkipsDaemonWithoutId)
 {
   // A client registering an rgw service daemon chooses its metadata and

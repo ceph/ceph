@@ -313,6 +313,9 @@ DaemonStateCollection DaemonStateIndex::get_by_server(
 
 DaemonKey DaemonStateIndex::resolve_rgw_key(const DaemonKey& key) const
 {
+  if (key.type != "client" && key.type != "rgw") {
+    return key;
+  }
   const std::string& name = key.name;
   if (name.find("rgw") == name.npos) {
     return key;
