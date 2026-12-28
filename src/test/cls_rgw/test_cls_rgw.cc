@@ -1600,6 +1600,20 @@ TEST_P(TestClsRgw, bi_log_trim)
     EXPECT_EQ(40u, entries.size());
     EXPECT_FALSE(truncated);
   }
+  // entries logged after a trim past the end of the log are still listed
+  {
+    cls_rgw_obj_key obj{str_int("obj", 10), "inst"};
+    string tag = str_int("tag", 10);
+    string loc = str_int("loc", 10);
+
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, obj, loc);
+    rgw_bucket_dir_entry_meta meta;
+    index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, 1, obj, meta);
+
+    cls_rgw_bi_log_list_ret bilog;
+    ASSERT_EQ(0, bilog_list(ioctx, bucket_oid, &bilog));
+    EXPECT_EQ(2u, bilog.entries.size());
+  }
 }
 
 TEST_P(TestClsRgw, index_racing_removes)

@@ -3950,6 +3950,18 @@ static int rgw_bi_log_list(cls_method_context_t hctx, bufferlist *in, bufferlist
     return -EINVAL;
   }
 
+  // a listing from the start would seek over every entry that was trimmed
+  // and not yet compacted away, so start after the last trimmed one instead
+  if (op.marker.empty()) {
+    rgw_bucket_dir_header header;
+    int rc = read_bucket_header(hctx, &header);
+    if (rc < 0) {
+      CLS_LOG(1, "ERROR: rgw_bi_log_list(): failed to read header\n");
+      return rc;
+    }
+    op.marker = header.trim_marker;
+  }
+
   cls_rgw_bi_log_list_ret op_ret;
   int ret = bi_log_list_entries(hctx, op.marker, op.max, op_ret.entries, &op_ret.truncated);
   if (ret < 0)
@@ -3973,9 +3985,18 @@ static int rgw_bi_log_trim(cls_method_context_t hctx, bufferlist *in, bufferlist
     return -EINVAL;
   }
 
+  rgw_bucket_dir_header header;
+  int rc = read_bucket_header(hctx, &header);
+  if (rc < 0) {
+    CLS_LOG(1, "ERROR: rgw_bi_log_trim(): failed to read header\n");
+    return rc;
+  }
+
+  const bool from_start = op.start_marker.empty();
+
   string key_begin(1, BI_PREFIX_CHAR);
   key_begin.append(bucket_index_prefixes[BI_BUCKET_LOG_INDEX]);
-  key_begin.append(op.start_marker);
+  key_begin.append(from_start ? header.trim_marker : op.start_marker);
 
   string key_end;
   if (op.end_marker.empty()) {
@@ -3994,7 +4015,7 @@ static int rgw_bi_log_trim(cls_method_context_t hctx, bufferlist *in, bufferlist
   std::set<std::string> keys;
   bool more = false;
 
-  int rc = cls_cxx_map_get_keys(hctx, key_begin, max_entries, &keys, &more);
+  rc = cls_cxx_map_get_keys(hctx, key_begin, max_entries, &keys, &more);
   if (rc < 0) {
     CLS_LOG(1, "ERROR: cls_cxx_map_get_keys failed rc=%d", rc);
     return rc;
@@ -4018,6 +4039,17 @@ static int rgw_bi_log_trim(cls_method_context_t hctx, bufferlist *in, bufferlist
   if (rc < 0) {
     CLS_LOG(1, "ERROR: cls_cxx_map_remove_range failed rc=%d", rc);
     return rc;
+  }
+
+  if (from_start) {
+    // remember how far the log is trimmed. new entries get markers above
+    // max_marker, so never record anything past it
+    if (op.end_marker.empty() || op.end_marker > header.max_marker) {
+      header.trim_marker = header.max_marker;
+    } else {
+      header.trim_marker = op.end_marker;
+    }
+    return write_bucket_header(hctx, &header);
   }
   return 0;
 }
