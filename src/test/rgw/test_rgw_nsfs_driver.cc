@@ -25828,12 +25828,179 @@ TEST_F(NSFSBackgroundFillRevalidateTest, KeptNamesOutliveRGWsChanges)
   EXPECT_FALSE(f.names_current(k, "d/", rgw, prov));
   f.own["d/"].set_own(rgw);
   EXPECT_TRUE(f.names_current(k, "d/", rgw, prov));
+  /* seen between two changes of RGW's */
+  EXPECT_TRUE(f.names_current(k, "d/", {7, 1500, 0, 0}, prov));
+  EXPECT_FALSE(f.names_current(k, "d/", {8, 1500, 0, 0}, prov));
   EXPECT_FALSE(f.names_current(k, "d/", other, prov));
   EXPECT_FALSE(f.names_current(k, "e/", rgw, prov));
   /* for the provisional interval, and not where the read was racy */
   EXPECT_FALSE(f.names_current(k, "d/", rgw, 0));
   k.rec.racy = true;
   EXPECT_FALSE(f.names_current(k, "d/", was, prov));
+}
+
+/* A PUT held between its publish and its row in the listing cache. */
+class NSFSOwnChangeTest : public NSFSBackgroundFillRevalidateTest {
+protected:
+  std::thread writer;
+
+  int inject(bool enable, std::map<std::string, std::string>* out = nullptr) {
+    return driver->driver_hint(env->dpp, "inject-hold-after-publish",
+			       {{"bucket", testname},
+				{"enable", enable ? "true" : "false"}}, out);
+  }
+  void begin_put(const std::string& name) {
+    ASSERT_EQ(inject(true), 0);
+    writer = std::thread([this, name] { put(name, "rgw"); });
+    std::map<std::string, std::string> out;
+    for (int i = 0; (i < 5000) && (out["waiting"] != "true"); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      ASSERT_EQ(inject(true, &out), 0);
+    }
+    ASSERT_EQ(out["waiting"], "true");
+  }
+  void end_put() {
+    if (writer.joinable()) {
+      EXPECT_EQ(inject(false), 0);
+      writer.join();
+    }
+  }
+  void TearDown() override {
+    end_put();
+    NSFSBackgroundFillRevalidateTest::TearDown();
+  }
+  /* a listing made while the PUT is held, which goes on after `held` */
+  std::map<std::string, std::string> list_beside(std::chrono::milliseconds held) {
+    std::thread end([this, held] {
+      std::this_thread::sleep_for(held);
+      EXPECT_EQ(inject(false), 0);
+    });
+    auto got = rows(false);
+    end.join();
+    writer.join();
+    return got;
+  }
+};
+
+/* A listing that finds a directory changed by a PUT under way waits for the
+ * PUT's record, and does not read the directory. */
+TEST_F(NSFSOwnChangeTest, AListingDoesNotReadADirectoryForAPutUnderWay)
+{
+  for (int i = 0; i < 20; ++i) {
+    sideload(bucket_path(), fmt::format("d/f{:02}", i), "x");
+  }
+  settle();
+  ASSERT_EQ(rows(false).size(), 20u);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  const uint64_t read = cache()->reconcile_count;
+
+  ASSERT_NO_FATAL_FAILURE(begin_put("d/rgw"));
+  EXPECT_GE(list_beside(std::chrono::milliseconds(200)).size(), 20u);
+  EXPECT_EQ(uint64_t(cache()->reconcile_count), read);
+  EXPECT_EQ(rows(false).size(), 21u);
+  EXPECT_EQ(uint64_t(cache()->reconcile_count), read);
+
+  /* and still sees what is changed outside after it */
+  settle();
+  sideload(bucket_path(), "d/outside", "x");
+  EXPECT_EQ(rows(false).size(), 22u);
+  EXPECT_EQ(uint64_t(cache()->reconcile_count), read + 1);
+}
+
+/* A PUT that hangs holds up a listing for OWN_CHANGE_WAIT and no longer. */
+TEST_F(NSFSOwnChangeTest, AListingDoesNotWaitForAPutThatHangs)
+{
+  sideload(bucket_path(), "d/f", "x");
+  settle();
+  ASSERT_EQ(rows(false).size(), 1u);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  const uint64_t read = cache()->reconcile_count;
+
+  ASSERT_NO_FATAL_FAILURE(begin_put("d/rgw"));
+  sideload(bucket_path(), "d/outside", "x");
+  const auto start = std::chrono::steady_clock::now();
+  const auto got = rows(false);
+  const auto took = std::chrono::steady_clock::now() - start;
+  EXPECT_GE(took, std::chrono::milliseconds(900));
+  EXPECT_LT(took, std::chrono::seconds(10));
+  EXPECT_EQ(got.size(), 3u);
+  EXPECT_EQ(uint64_t(cache()->reconcile_count), read + 1);
+  end_put();
+  EXPECT_EQ(rows(false).size(), 3u);
+}
+
+/* The pages answered during a fill do not read a large directory again for
+ * a PUT under way. */
+TEST_F(NSFSOwnChangeTest, APageDuringAFillKeepsItsNamesBesideAPut)
+{
+  ASSERT_NO_FATAL_FAILURE(start_fill_threads(4));
+  for (int i = 0; i < 4200; ++i) {
+    sideload(bucket_path(), fmt::format("d/f{:04}", i), "x");
+  }
+  settle();
+  hold(1);
+  ASSERT_EQ(rows(false).size(), 4200u);
+  ASSERT_NO_FATAL_FAILURE(reached());
+  ASSERT_NO_FATAL_FAILURE(begin_put("d/rgw"));
+  const auto got = list_beside(std::chrono::milliseconds(200));
+  EXPECT_GE(got.size(), 4200u);
+  EXPECT_EQ(rows(false).size(), 4201u);
+  ASSERT_FALSE(filled());
+  release();
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  EXPECT_EQ(rows(false).size(), 4201u);
+}
+
+/* Listings that find the same directory changed read it once. */
+TEST_F(NSFSOwnChangeTest, ListingsThatFindOneChangeReadTheDirectoryOnce)
+{
+  constexpr int LISTERS = 4;
+  for (int i = 0; i < 20; ++i) {
+    sideload(bucket_path(), fmt::format("d/f{:02}", i), "x");
+  }
+  settle();
+  ASSERT_EQ(rows(false).size(), 20u);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  settle();
+  sideload(bucket_path(), "d/outside", "x");
+  settle();
+
+  /* each stops where it has found the change, until all have */
+  auto m = std::make_shared<std::mutex>();
+  auto cv = std::make_shared<std::condition_variable>();
+  auto found = std::make_shared<int>(0);
+  cache()->fill_hook = [m, cv, found](int stage) {
+    if (stage == 2) {
+      std::unique_lock l{*m};
+      ++*found;
+      cv->notify_all();
+      cv->wait_for(l, std::chrono::seconds(20),
+		   [&] { return *found >= LISTERS; });
+    }
+  };
+  const uint64_t read = cache()->reconcile_count;
+  std::vector<std::thread> listers;
+  std::array<size_t, LISTERS> sizes{};
+  for (int i = 0; i < LISTERS; ++i) {
+    listers.emplace_back([this, i, &sizes] {
+      std::unique_ptr<rgw::sal::Bucket> b;
+      ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &b,
+				    null_yield), 0);
+      rgw::sal::Bucket::ListParams params;
+      rgw::sal::Bucket::ListResults results;
+      ASSERT_EQ(b->list(env->dpp, params, 100, results, null_yield), 0);
+      sizes[i] = results.objs.size();
+    });
+  }
+  for (auto& t : listers) {
+    t.join();
+  }
+  EXPECT_EQ(*found, LISTERS);
+  for (const size_t n : sizes) {
+    EXPECT_EQ(n, 21u);
+  }
+  EXPECT_EQ(uint64_t(cache()->reconcile_count), read + 1);
+  hook();
 }
 
 /* A cache emptied under a fill is filled again, by a fill that owes the

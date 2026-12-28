@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <iostream>
 #include <lmdb.h>
 #include <map>
@@ -122,6 +123,13 @@ inline int64_t revalidation_now_ns() {
     ceph::coarse_mono_clock::now().time_since_epoch()).count();
 }
 
+/* The order of listings' beginnings and directories' reads.  A counter:
+ * the clock above gives what is milliseconds apart one time. */
+inline uint64_t revalidation_seq() {
+  static std::atomic<uint64_t> seq{0};
+  return ++seq;
+}
+
 /* An entry's recorded stat:  the file holding a current object, as it
  * was when the entry was built, and when a listing last compared it.  A
  * value carries one whether or not anything reads it;  an unknown one
@@ -187,6 +195,16 @@ struct DirRecord {
    * cleared by the read;  once older than the provisional interval, the
    * next check reads the directory, for what landed beside RGW's change */
   std::optional<int64_t> provisional_ns;
+  /* when a listing or a fill last began to read the directory, by
+   * revalidation_seq() */
+  uint64_t read_seq{0};
+
+  /* Whether RGW's own change, whose record this is, left the directory as
+   * `s` or later than it. */
+  bool covers(const DirStat& s) const {
+    return (s.ino == st.ino) && (s.vino == st.vino) &&
+      (s.mtime_ns <= st.mtime_ns) && (s.vmtime_ns <= st.vmtime_ns);
+  }
 
   /* the record's stat, taken by a listing:  racy as of now, or not */
   void set(const DirStat& s) {
@@ -201,6 +219,75 @@ struct DirRecord {
     racy = false;
   }
 };
+
+/* RGW's changes to buckets' trees that are under way:  made, or about to
+ * be, and not yet in the directories' records.  A listing that finds a
+ * directory changed waits for those begun before it looked, and then
+ * compares again, so that it does not read the directory for a change of
+ * RGW's.  A change not announced here costs that read, and no more.
+ *
+ * By a hash of the bucket's name:  two buckets that share a shard wait for
+ * each other's, which is harmless. */
+class OwnChanges {
+  struct Shard {
+    std::mutex m;
+    std::condition_variable cv;
+    uint64_t next{0};
+    std::set<uint64_t> active;
+    size_t waiting{0};
+  };
+  std::array<Shard, 64> shards;
+
+  Shard& shard(std::string_view bucket) {
+    return shards[std::hash<std::string_view>{}(bucket) % shards.size()];
+  }
+
+public:
+  class Guard {
+    Shard* s;
+    uint64_t seq;
+  public:
+    explicit Guard(Shard& sh) : s(&sh) {
+      std::lock_guard l{s->m};
+      seq = s->next++;
+      s->active.insert(seq);
+    }
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    ~Guard() { done(); }
+    /* the change is recorded, or was not made */
+    void done() {
+      if (auto* sh = std::exchange(s, nullptr)) {
+	std::lock_guard l{sh->m};
+	sh->active.erase(seq);
+	if (sh->waiting) {
+	  sh->cv.notify_all();
+	}
+      }
+    }
+  };
+
+  /* held from before the change until the cache has its rows */
+  [[nodiscard]] Guard begin(std::string_view bucket) {
+    return Guard{shard(bucket)};
+  }
+
+  /* wait for the changes under way now, not for later ones */
+  void settle(std::string_view bucket, ceph::coarse_mono_time until) {
+    auto& s = shard(bucket);
+    std::unique_lock l{s.m};
+    const uint64_t upto = s.next;
+    ++s.waiting;
+    s.cv.wait_until(l, until, [&] {
+      return s.active.empty() || (*s.active.begin() >= upto);
+    });
+    --s.waiting;
+  }
+};
+
+/* How long a page waits, in all, for changes of RGW's under way.  They
+ * take milliseconds;  one that hangs is not to hold up the listings. */
+inline constexpr std::chrono::seconds OWN_CHANGE_WAIT{1};
 
 template <typename D, typename B,
 	  typename YP = cohort::lru::NullYieldPolicy>
@@ -553,6 +640,7 @@ struct Filling {
     std::shared_ptr<const DirNames> names;
     DirRecord rec;		/* stat'd before they were read */
     int64_t read_ns{0};		/* revalidation_now_ns() */
+    uint64_t read_seq{0};	/* revalidation_seq() */
   };
   std::map<std::string, KeptNames> dirs;
   uint64_t dirs_gen{0};		/* moves where `dirs` is emptied */
@@ -588,9 +676,9 @@ struct Filling {
 	: key.substr(nul + 1)));
   }
   /* Whether kept names are still the directory's, which is now `st`:  it
-   * is as it was when they were read, or as RGW's own change left it.  The
-   * second may hide a change beside RGW's, and so not for longer than the
-   * provisional interval, as in the filled cache.  LOCKED. */
+   * is as it was when they were read, or as RGW's own change left it or
+   * earlier.  The second may hide a change beside RGW's, and so not for
+   * longer than the provisional interval, as in the filled cache.  LOCKED. */
   bool names_current(const KeptNames& k, const std::string& prefix,
 		     const DirStat& st, int64_t prov_ns) const {
     if (!records) {
@@ -603,7 +691,7 @@ struct Filling {
       return !k.rec.racy;
     }
     const auto it = own.find(prefix);
-    return (it != own.end()) && it->second.baseline && (st == it->second.st) &&
+    return (it != own.end()) && it->second.baseline && it->second.covers(st) &&
       ((revalidation_now_ns() - k.read_ns) < prov_ns);
   }
   std::set<std::string> changed_versions(const std::string& name) {
@@ -1001,6 +1089,8 @@ struct BucketCache : public Notifiable
   bool fill_stopping{true};
 
 public:
+  OwnChanges own_changes;
+
   /* what revalidation did, for tests and the curious */
   std::atomic<uint64_t> dir_check_count{0};
   std::atomic<uint64_t> reconcile_count{0};
@@ -1035,7 +1125,8 @@ public:
   }
 
   /* for tests:  called by a background fill before it reads (0), and
-   * before each batch of rows is stored (1) */
+   * before each batch of rows is stored (1);  and by a listing that has
+   * found a directory or an entry changed, before it takes the lock (2) */
   std::function<void(int)> fill_hook;
 
   /* End the background fills and their threads.  Before anything they use
@@ -1241,6 +1332,7 @@ public:
       }
       auto& r = dirs[prefix];
       r.set(st);
+      r.read_seq = revalidation_seq();
       r.baseline = true;
       r.provisional_ns.reset();
     }
@@ -1886,22 +1978,44 @@ public:
     return true;
   }
 
+  /* Whether the directory's record, as it is now, has it as `st`, or as
+   * RGW's own change left it since. */
+  bool recorded(BucketCacheEntry<D, B, YP>* b, const std::string& prefix,
+		const DirStat& st, int64_t prov_ns) {
+    lock_guard lk{b->mtx};
+    const auto it = b->dirs.find(prefix);
+    if (it == b->dirs.end()) {
+      return false;
+    }
+    const auto& r = it->second;
+    if (!r.provisional_ns) {
+      return r.baseline && !r.racy && (st == r.st);
+    }
+    return ((revalidation_now_ns() - *r.provisional_ns) < prov_ns) &&
+      r.baseline && !r.racy && r.covers(st);
+  }
+
   /* The recorded directories the walk enters from the name `after`
    * through `upto` -- every one after `after` where `upto` is none -- and
    * those on the path to `upto` (to `after`, where none).  Each is checked
    * once a page (`checked`):  one stat, compared with its record.  Those
    * changed, gone, or provisional for longer than `prov_ns` are added to
-   * `changed`, to be read. */
+   * `changed`, to be read.
+   *
+   * One read since the page began (`began`) has what was there when the
+   * page was asked for, and is not checked.  Where one has changed, the
+   * change may be RGW's, not recorded yet:  see OwnChanges. */
   void check_dirs(const DoutPrefixProvider* dpp, optional_yield y,
 		  BucketCacheEntry<D, B, YP>* b, B* sal_bucket,
 		  std::string_view after, std::optional<std::string_view> upto,
 		  std::set<std::string>& checked, int64_t prov_ns,
+		  uint64_t began, ceph::coarse_mono_time settle_by,
 		  std::vector<std::string>& changed) {
     std::vector<std::pair<std::string, DirRecord>> due;
     {
       lock_guard lk{b->mtx};
       auto consider = [&](const std::string& prefix, const DirRecord& r) {
-	if (checked.insert(prefix).second) {
+	if (checked.insert(prefix).second && (r.read_seq < began)) {
 	  due.emplace_back(prefix, r);
 	}
       };
@@ -1943,8 +2057,17 @@ public:
       const bool moved = r.baseline && (r.racy || !(st == r.st));
       const bool expired = r.provisional_ns &&
 	((now - *r.provisional_ns) >= prov_ns);
-      if (moved || expired) {
+      if (expired) {
 	changed.push_back(prefix);
+	continue;
+      }
+      if (moved) {
+	if (!recorded(b, prefix, st, prov_ns)) {
+	  own_changes.settle(b->name, settle_by);
+	  if (!recorded(b, prefix, st, prov_ns)) {
+	    changed.push_back(prefix);
+	  }
+	}
 	continue;
       }
       if (!r.baseline) {
@@ -1995,6 +2118,7 @@ public:
 		    const std::string& prefix) {
     using namespace LMDBSafe;
     ++reconcile_count;
+    const uint64_t read_seq = revalidation_seq();
 
     DirStat st;
     int ret = rv->stat_dir(dpp, y, sal_bucket, prefix, st);
@@ -2114,6 +2238,7 @@ public:
     r.set(st);
     r.baseline = true;
     r.provisional_ns.reset();
+    r.read_seq = read_seq;
     txn->commit();
     ldpp_dout(dpp, 10) << "BucketCache: read " << b->name << "/" << prefix
       << ":  " << added.size() << " added, "
@@ -2270,6 +2395,9 @@ public:
       std::chrono::duration_cast<std::chrono::nanoseconds>(
 	rv->provisional_interval()).count();
 
+    const uint64_t began = revalidation_seq();
+    const auto settle_by = ceph::coarse_mono_clock::now() + OWN_CHANGE_WAIT;
+
     std::set<std::string> checked;		/* directories, this page */
     std::set<std::string> entries_checked;	/* names, this page */
     std::vector<Touched> touched;
@@ -2303,14 +2431,14 @@ public:
 	for (;;) {
 	  if (rc != MDB_SUCCESS) {
 	    check_dirs(dpp, y, b, sal_bucket, after, std::nullopt, checked,
-		       prov_ns, changed);
+		       prov_ns, began, settle_by, changed);
 	    done = changed.empty();
 	    break;
 	  }
 	  const std::string_view kv = key.get<std::string_view>();
 	  const std::string_view name = kv.substr(0, kv.find('\0'));
 	  check_dirs(dpp, y, b, sal_bucket, after, name, checked, prov_ns,
-		     changed);
+		     began, settle_by, changed);
 	  if (!changed.empty()) {
 	    break;
 	  }
@@ -2392,12 +2520,20 @@ public:
 	return 0;
       }
 
+      if (fill_hook) {
+	fill_hook(2);
+      }
       unique_lock ulk{b->mtx};
       try {
 	bool refill = !(b->flags & BucketCacheEntry<D, B, YP>::FLAG_FILLED);
 	for (const auto& prefix : changed) {
 	  if (refill) {
 	    break;
+	  }
+	  /* another listing read it while this one waited for the lock */
+	  if (const auto it = b->dirs.find(prefix);
+	      (it != b->dirs.end()) && (it->second.read_seq > began)) {
+	    continue;
 	  }
 	  const int r = reconcile_dir(dpp, y, b, sal_bucket, prefix);
 	  if (r == RECONCILE_REFILL) {

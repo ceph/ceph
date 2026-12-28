@@ -5402,6 +5402,10 @@ struct DirectWalk {
   bool resume_after{false};
   /* how long names kept of a directory RGW changed are trusted */
   int64_t prov_ns{0};
+  /* when the page was asked for, by revalidation_seq() */
+  uint64_t began{0};
+  /* wait for RGW's changes under way:  see OwnChanges */
+  std::function<void()> settle{};
   size_t seen{0};
 
   bool wants(const std::string& key) const {
@@ -5744,15 +5748,24 @@ int Directory::list_direct(const DoutPrefixProvider* dpp, optional_yield y,
       rec.set(directory_stat(dpp, get_fd(), w.f.versions));
     }
     const int64_t now = file::listing::revalidation_now_ns();
+    const uint64_t seq = file::listing::revalidation_seq();
     uint64_t gen;
-    {
-      std::lock_guard l{w.f.m};
-      if (auto it = w.f.dirs.find(kept); (it != w.f.dirs.end()) &&
-	  w.f.names_current(it->second, dir_key, rec.st, w.prov_ns)) {
+    for (bool settled = false;; settled = true) {
+      std::unique_lock l{w.f.m};
+      const auto it = w.f.dirs.find(kept);
+      if ((it != w.f.dirs.end()) &&
+	  ((it->second.read_seq > w.began) ||
+	   w.f.names_current(it->second, dir_key, rec.st, w.prov_ns))) {
 	names = it->second.names;
 	return 0;
       }
       gen = w.f.dirs_gen;
+      if ((it == w.f.dirs.end()) || settled || !w.settle) {
+	break;
+      }
+      /* the change may be RGW's, and not recorded yet */
+      l.unlock();
+      w.settle();
     }
     auto n = std::make_shared<DirNames>();
     int r = read_dir_names(get_fd(), reserved_or_none(reserved_names), *n);
@@ -5774,7 +5787,7 @@ int Directory::list_direct(const DoutPrefixProvider* dpp, optional_yield y,
     if ((names->entries() >= KEEP_NAMES) && !w.f.done &&
 	(w.f.dirs_gen == gen)) {
       w.f.dirs.insert_or_assign(
-	kept, file::listing::Filling::KeptNames{names, rec, now});
+	kept, file::listing::Filling::KeptNames{names, rec, now, seq});
     }
     return 0;
   };
@@ -9208,7 +9221,14 @@ public:
 		       .versions = versions,
 		       .prov_ns = std::chrono::duration_cast<
 			 std::chrono::nanoseconds>(
-			   provisional_interval()).count()};
+			   provisional_interval()).count(),
+		       .began = file::listing::revalidation_seq(),
+		       .settle = [cache = driver->get_bucket_cache(),
+				  name = b->get_name(),
+				  by = ceph::coarse_mono_clock::now() +
+				    file::listing::OWN_CHANGE_WAIT] {
+			 cache->own_changes.settle(name, by);
+		       }};
     if (versions && (nul != std::string::npos)) {
       w.resume = marker;
     }
@@ -13734,6 +13754,7 @@ int NSFSObject::delete_object(const DoutPrefixProvider* dpp,
       return ret;
   }
 
+  const auto own = driver->get_bucket_cache()->own_changes.begin(b->get_name());
   ret = ent->remove(dpp, y, /*delete_children=*/false);
   if (ret < 0)
     return ret;
@@ -14375,6 +14396,7 @@ int NSFSObject::copy_object(const ACLOwner& owner,
     }
   }
   vlock.reset();
+  const auto own = driver->get_bucket_cache()->own_changes.begin(db->get_name());
   const auto source_type = ent->get_type();
   dobj->set_access(identity, /*ro=*/false);
   dobj->make_ent(source_type);
@@ -17744,6 +17766,9 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
     return source->delete_object(dpp, y, flags, nullptr, nullptr);
   }
 
+  const auto own =
+    source->driver->get_bucket_cache()->own_changes.begin(b->get_name());
+
   /* versioned delete with specific versionId */
   if (!req_version_id.empty()) {
     ldpp_dout_fmt(dpp, 10, "delete_obj: version-specific vid={} key={}",
@@ -19334,6 +19359,7 @@ int NSFSMultipartUpload::complete(const DoutPrefixProvider *dpp,
   }
 
   DemoteResult demote;
+  auto own = driver->get_bucket_cache()->own_changes.begin(pb->get_name());
 
   if (versioned && leaf_fd >= 0) {
     auto vlock = version_lock_recovering(dpp, driver, xattr_strategy(),
@@ -19493,6 +19519,8 @@ int NSFSMultipartUpload::complete(const DoutPrefixProvider *dpp,
       bcache->add_entry(dpp, pb->get_name(), bde, &rst);
     }
   }
+
+  own.done();
 
   // remove multipart cache entry and staging directory
   if (auto* mc = driver->get_multipart_cache()) {
@@ -20582,6 +20610,8 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
 			 "flags=0x{:x}", obj->get_name(), versioned,
 			 ver_enabled, binfo.flags);
 
+  auto own = driver->get_bucket_cache()->own_changes.begin(b->get_name());
+
   /* versioned PUT: demote current version to .versions/ before publishing */
   if (versioned) {
     nsfs::Directory* parent = obj->get_fsent()
@@ -20657,6 +20687,8 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
 		       b->default_object_owner(rctx.dpp, rctx.y), dem_bde);
     bcache->add_entry(rctx.dpp, b->get_name(), dem_bde);
   }
+
+  own.done();
 
   /* The object's cached size is stale the moment the file changes, and
    * this is the point where it stopped being so:  link_temp_file() has
