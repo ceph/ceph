@@ -9,6 +9,6 @@ set_target_properties(cephfs_jni PROPERTIES
 add_dependencies(cephfs_jni jni-header)
 include_directories(${JNI_INCLUDE_DIRS} ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(cephfs_jni PRIVATE cephfs ceph-common
-  ${EXTRALIBS} ${JNI_LIBRARIES})
+  ${EXTRALIBS})
 install(TARGETS cephfs_jni
   DESTINATION ${CMAKE_INSTALL_LIBDIR})
