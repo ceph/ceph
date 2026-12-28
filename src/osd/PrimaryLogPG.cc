@@ -5966,6 +5966,29 @@ static int check_offset_and_length(uint64_t offset, uint64_t length,
   return 0;
 }
 
+/// The part of an extent that is in the store, or -ENOENT. The ops of a
+/// request change new_obs at once, but the store only on submission.
+static int64_t stored_length(const PrimaryLogPG::OpContext *ctx,
+			     uint64_t offset, uint64_t length)
+{
+  if (!ctx->obs->exists) {
+    return -ENOENT;
+  }
+  const uint64_t size = ctx->obs->oi.size;
+  return offset < size ? std::min(length, size - offset) : 0;
+}
+
+/// The digest to check what a read has got, if it is the whole object
+static std::optional<uint32_t> stored_digest(
+  const PrimaryLogPG::OpContext *ctx, uint64_t offset, uint64_t length)
+{
+  const object_info_t& oi = ctx->obs->oi;
+  if (oi.is_data_digest() && offset == 0 && length >= oi.size) {
+    return oi.data_digest;
+  }
+  return std::nullopt;
+}
+
 struct FillInVerifyExtent : public Context {
   ceph_le64 *r;
   int32_t *rval;
@@ -6213,19 +6236,22 @@ int PrimaryLogPG::do_checksum(OpContext *ctx, OSDOp& osd_op,
   *bl_it += csum_init_value_size;
 
   if (pool.info.is_erasure() && op.checksum.length > 0) {
-    // If there is a data digest and it is possible we are reading
-    // entire object, pass the digest.
-    std::optional<uint32_t> maybe_crc;
-    if (oi.is_data_digest() && op.checksum.offset == 0 &&
-        op.checksum.length >= oi.size) {
-      maybe_crc = oi.data_digest;
+    const int64_t length =
+      stored_length(ctx, op.checksum.offset, op.checksum.length);
+    if (length < 0) {
+      return length;
+    } else if (static_cast<uint64_t>(length) != op.checksum.length) {
+      dout(10) << __func__ << ": only " << length << " bytes are stored"
+	       << dendl;
+      return -EINVAL;
     }
 
     // async read
     auto& soid = oi.soid;
-    auto checksum_ctx = new C_ChecksumRead(this, osd_op, csum_type,
-					   std::move(init_value_bl), maybe_crc,
-					   oi.size, osd, soid, op.flags);
+    auto checksum_ctx = new C_ChecksumRead(
+      this, osd_op, csum_type, std::move(init_value_bl),
+      stored_digest(ctx, op.checksum.offset, op.checksum.length),
+      ctx->obs->oi.size, osd, soid, op.flags);
 
     ctx->pending_async_reads.push_back({
       {op.checksum.offset, op.checksum.length, op.flags},
@@ -6385,20 +6411,20 @@ int PrimaryLogPG::do_extent_cmp(OpContext *ctx, OSDOp& osd_op)
     dout(20) << __func__ << " object DNE" << dendl;
     return finish_extent_cmp(osd_op, {});
   } else if (pool.info.is_erasure()) {
-    // If there is a data digest and it is possible we are reading
-    // entire object, pass the digest.
-    std::optional<uint32_t> maybe_crc;
-    if (oi.is_data_digest() && op.checksum.offset == 0 &&
-        op.checksum.length >= oi.size) {
-      maybe_crc = oi.data_digest;
+    // what is not stored is compared as zeros
+    const uint64_t length =
+      stored_length(ctx, op.extent.offset, op.extent.length);
+    if (length == 0) {
+      return finish_extent_cmp(osd_op, {});
     }
 
     // async read
     auto& soid = oi.soid;
-    auto extent_cmp_ctx = new C_ExtentCmpRead(this, osd_op, maybe_crc, oi.size,
-					      osd, soid, op.flags);
+    auto extent_cmp_ctx = new C_ExtentCmpRead(
+      this, osd_op, stored_digest(ctx, op.extent.offset, length),
+      ctx->obs->oi.size, osd, soid, op.flags);
     ctx->pending_async_reads.push_back({
-      {op.extent.offset, op.extent.length, op.flags},
+      {op.extent.offset, length, op.flags},
       {&extent_cmp_ctx->read_bl, extent_cmp_ctx}});
 
     dout(10) << __func__ << ": async_read noted for " << soid << dendl;
@@ -6488,17 +6514,14 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     // read size was trimmed to zero and it is expected to do nothing
     // a read operation of 0 bytes does *not* do nothing, this is why
     // the trimmed_read boolean is needed
+  } else if (const int64_t length =
+	       stored_length(ctx, op.extent.offset, op.extent.length);
+	     pool.info.is_erasure() && length <= 0) {
+    // the store has nothing of it, and the shards must not be asked for it
+    op.extent.length = 0;
+    result = length;
   } else if (pool.info.is_erasure()) {
-    // The initialisation below is required to silence a false positive
-    // -Wmaybe-uninitialized warning
-    std::optional<uint32_t> maybe_crc;
-    // If there is a data digest and it is possible we are reading
-    // entire object, pass the digest.  FillInVerifyExtent will
-    // will check the oi.size again.
-    if (oi.is_data_digest() && op.extent.offset == 0 &&
-        op.extent.length >= oi.size)
-      maybe_crc = oi.data_digest;
-
+    op.extent.length = length;
     if (ctx->op->ec_direct_read()) {
       int r = pgbackend->objects_read_local(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata);
@@ -6518,16 +6541,17 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
     } else if (ctx->op->ec_sync_read()) {
       result = pgbackend->objects_read_sync(
         soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
-        oi.size, ctx->op->coro_handles);
+        ctx->obs->oi.size, ctx->op->coro_handles);
       dout(20) << " EC sync read for " << soid << " result=" << result << dendl;
     } else {
       ctx->pending_async_reads.push_back(
         make_pair(
           boost::make_tuple(op.extent.offset, op.extent.length, op.flags),
           make_pair(&osd_op.outdata,
-		    new FillInVerifyExtent(&op.extent.length, &osd_op.rval,
-					   &osd_op.outdata, maybe_crc, oi.size,
-					   osd, soid, op.flags))));
+		    new FillInVerifyExtent(
+		      &op.extent.length, &osd_op.rval, &osd_op.outdata,
+		      stored_digest(ctx, op.extent.offset, op.extent.length),
+		      ctx->obs->oi.size, osd, soid, op.flags))));
       dout(10) << " async_read noted for " << soid << dendl;
 
       ctx->op_finishers[ctx->current_osd_subop_num].reset(
@@ -6540,13 +6564,13 @@ int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
       soid, op.extent.offset, op.extent.length, op.flags, &osd_op.outdata,
       oi.size, ctx->op->coro_handles);
     // whole object?  can we verify the checksum?
-    if (r >= 0 && op.extent.offset == 0 &&
-        (uint64_t)r == oi.size && oi.is_data_digest()) {
+    if (const auto digest = stored_digest(ctx, op.extent.offset, std::max(r, 0));
+        r >= 0 && digest) {
       uint32_t crc = osd_op.outdata.crc32c(-1);
-      if (oi.data_digest != crc) {
+      if (*digest != crc) {
         osd->clog->error() << info.pgid << std::hex
                            << " full-object read crc 0x" << crc
-                           << " != expected 0x" << oi.data_digest
+                           << " != expected 0x" << *digest
                            << std::dec << " on " << soid;
         r = -EIO; // try repair later
       }
@@ -6601,6 +6625,13 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
     // translate sparse read to a normal one if not supported
 
     if (length > 0) {
+      const int64_t r = stored_length(ctx, offset, length);
+      if (r < 0) {
+	return r;
+      }
+      length = r;
+    }
+    if (length > 0) {
       ctx->pending_async_reads.push_back(
         make_pair(
           boost::make_tuple(offset, length, op.flags),
@@ -6646,12 +6677,12 @@ int PrimaryLogPG::do_sparse_read(OpContext *ctx, OSDOp& osd_op) {
     // Maybe at first, there is no much whole objects. With continued use, more
     // and more whole object exist. So from this point, for spare-read add
     // checksum make sense.
-    if ((uint64_t)r == oi.size && oi.is_data_digest()) {
+    if (const auto digest = stored_digest(ctx, 0, r); digest) {
       uint32_t crc = data_bl.crc32c(-1);
-      if (oi.data_digest != crc) {
+      if (*digest != crc) {
         osd->clog->error() << info.pgid << std::hex
           << " full-object read crc 0x" << crc
-          << " != expected 0x" << oi.data_digest
+          << " != expected 0x" << *digest
           << std::dec << " on " << soid;
         r = rep_repair_primary_object(soid, ctx);
         if (r < 0) {

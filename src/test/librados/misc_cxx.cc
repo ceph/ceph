@@ -1156,6 +1156,12 @@ public:
                    int* rval) {
     impl->o.sparse_read(off, len, extents, data, rval);
   }
+  void checksum(uint64_t off, uint64_t len, bufferlist* data, int* rval) {
+    bufferlist init;
+    encode(uint32_t(-1), init);
+    impl->o.checksum(CEPH_OSD_CHECKSUM_OP_TYPE_CRC32C, init, off, len, 0, data,
+                     rval, nullptr);
+  }
 };
 
 // EC pools read asynchronously, and the classic OSD executes the request again
@@ -1216,6 +1222,90 @@ TEST_P(LibRadosMiscPP, LongReadInWriteWithReturnVec) {
   EXPECT_EQ(-EOVERFLOW, rval);
   EXPECT_EQ(0u, read_bl.length());
   EXPECT_TRUE(object_has_data(ioctx, oid, data));
+}
+
+// The ops of a request read what was there before the request, also behind a
+// write. The size and the digest of the new data must not matter.
+static void check_read_behind_write_full(IoCtx& ioctx, bool class_can_read)
+{
+  // small, as a write request returns little data
+  const std::string old_data(32, 'a');
+  for (bool exists : {true, false}) {
+    for (size_t new_size : {32, 20, 20000}) {
+      const std::string new_data(new_size, 'b');
+      const std::string expected = old_data.substr(0, new_size);
+      for (const std::string how :
+             {"read", "sparse_read", "read_behind_end", "checksum", "cmpext",
+              "class"}) {
+        if (how == "class" && !class_can_read) {
+          continue;
+        }
+        const std::string oid = "read_behind_write_full_" + how +
+          (exists ? "_old_" : "_new_") + std::to_string(new_size);
+        SCOPED_TRACE(oid);
+        if (exists) {
+          bufferlist bl = bl_of(old_data);
+          ASSERT_EQ(0, ioctx.write_full(oid, bl));
+        }
+        ReadingWriteOperation op;
+        op.write_full(bl_of(new_data));
+        bufferlist in, out;
+        std::map<uint64_t, uint64_t> extents;
+        int rval = -1;
+        int expected_r = exists ? 0 : -ENOENT;
+        if (how == "read") {
+          op.read(0, old_data.length(), &out, &rval);
+        } else if (how == "sparse_read") {
+          op.sparse_read(0, old_data.length(), &extents, &out, &rval);
+        } else if (how == "read_behind_end") {
+          op.read(8192, 32, &out, &rval);
+          if (new_size < 8192) {
+            expected_r = 0;  // the read is empty, and doesn't get to the store
+          }
+        } else if (how == "checksum") {
+          op.checksum(0, expected.length(), &out, &rval);
+        } else if (how == "cmpext") {
+          // what is not stored is compared as zeros
+          bufferlist cmp = bl_of(exists ? expected : std::string(20, 0));
+          op.cmpext(0, cmp, &rval);
+          expected_r = 0;
+        } else {
+          op.exec(cls::hello::method::replay, in, &out, &rval);
+        }
+        ASSERT_EQ(expected_r,
+                  ioctx.operate(oid, &op, librados::OPERATION_RETURNVEC));
+        if (expected_r < 0) {
+          EXPECT_EQ(expected_r, ioctx.stat(oid, nullptr, nullptr));
+          continue;
+        }
+        EXPECT_EQ(0, rval);
+        if (how == "checksum") {
+          auto p = out.cbegin();
+          uint32_t count, crc;
+          decode(count, p);
+          decode(crc, p);
+          EXPECT_EQ(1u, count);
+          EXPECT_EQ(bl_of(expected).crc32c(-1), crc);
+        } else if (how == "read_behind_end" || how == "cmpext") {
+          EXPECT_EQ(0u, out.length());
+        } else {
+          EXPECT_EQ(expected, out.to_str());
+        }
+        EXPECT_TRUE(object_has_data(ioctx, oid, new_data));
+      }
+    }
+  }
+}
+
+TEST_P(LibRadosMiscPP, ReadBehindWriteFull) {
+  SKIP_IF_CRIMSON();
+  check_read_behind_write_full(ioctx, true);
+}
+
+TEST_P(LibRadosMiscECPP, ReadBehindWriteFull) {
+  SKIP_IF_CRIMSON();
+  // without EC optimizations, a class method can't read the data
+  check_read_behind_write_full(ioctx, fast_ec);
 }
 
 // An omap header read must return the header after all the earlier
