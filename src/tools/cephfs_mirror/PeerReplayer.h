@@ -329,6 +329,11 @@ private:
 
     // The times are left to defer_dir_times().
     int remote_mkdir(const std::string &epath, const struct ceph_statx &stx);
+    // For a directory that is in the previous snapshot, with @pstx there.
+    // The remote has it as it was in that snapshot, so only what differs
+    // is sent.
+    int remote_update_dir(const std::string &epath, const struct ceph_statx &pstx,
+                          const struct ceph_statx &stx);
 
     // An entry that is created or removed changes the mtime of its
     // directory, on the remote as well. So the times of a directory are

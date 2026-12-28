@@ -1723,6 +1723,49 @@ int PeerReplayer::SyncMechanism::remote_mkdir(const std::string &epath, const st
   return 0;
 }
 
+int PeerReplayer::SyncMechanism::remote_update_dir(const std::string &epath,
+                                                   const struct ceph_statx &pstx,
+                                                   const struct ceph_statx &stx) {
+  int r;
+  if (pstx.stx_uid != stx.stx_uid || pstx.stx_gid != stx.stx_gid) {
+    dout(10) << ": owner changed for epath=" << epath << dendl;
+    r = ceph_chownat(m_remote, m_fh->r_fd_dir_root, epath.c_str(), stx.stx_uid, stx.stx_gid,
+                     AT_SYMLINK_NOFOLLOW);
+    if (r < 0) {
+      derr << ": failed to chown remote directory=" << epath << ": " << cpp_strerror(r)
+           << dendl;
+      return r;
+    }
+  }
+
+  if ((pstx.stx_mode & ~S_IFMT) != (stx.stx_mode & ~S_IFMT)) {
+    dout(10) << ": mode changed for epath=" << epath << dendl;
+    r = ceph_chmodat(m_remote, m_fh->r_fd_dir_root, epath.c_str(), stx.stx_mode & ~S_IFMT,
+                     AT_SYMLINK_NOFOLLOW);
+    if (r < 0) {
+      derr << ": failed to chmod remote directory=" << epath << ": " << cpp_strerror(r)
+           << dendl;
+      return r;
+    }
+  }
+
+  auto same = [](const auto &a, const auto &b) {
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+  };
+  // The ctime is checked too. With an entry added or removed and the old
+  // mtime put back, the remote directory got a new mtime from the sync of
+  // that entry and only the ctime tells here.
+  bool ctime_known = (pstx.stx_mask & CEPH_STATX_CTIME) && (stx.stx_mask & CEPH_STATX_CTIME);
+  if (!ctime_known || !same(pstx.stx_ctime, stx.stx_ctime) ||
+      !same(pstx.stx_mtime, stx.stx_mtime) || !same(pstx.stx_atime, stx.stx_atime)) {
+    defer_dir_times(epath, stx);
+  } else {
+    dout(20) << ": nothing to send for epath=" << epath << dendl;
+  }
+
+  return 0;
+}
+
 void PeerReplayer::SyncMechanism::defer_dir_times(const std::string &epath,
                                                   const struct ceph_statx &stx) {
   m_dir_times.push_back({epath, stx.stx_atime, stx.stx_mtime});
@@ -2771,7 +2814,8 @@ int PeerReplayer::SnapDiffSync::get_entry(std::string *epath, struct ceph_statx 
         r = ceph_statxat(m_local, m_fh->c_fd, _epath.c_str(), &estx,
                          CEPH_STATX_INO |
                          CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
-                         CEPH_STATX_SIZE | CEPH_STATX_ATIME | CEPH_STATX_MTIME,
+                         CEPH_STATX_SIZE | CEPH_STATX_ATIME | CEPH_STATX_MTIME |
+                         CEPH_STATX_CTIME,
                          AT_SYMLINK_NOFOLLOW);
         if (r < 0) {
           derr << ": failed to stat epath=" << epath << ", r=" << r << dendl;
@@ -2781,11 +2825,14 @@ int PeerReplayer::SnapDiffSync::get_entry(std::string *epath, struct ceph_statx 
         bool pic = entry.is_purged_or_itype_changed() || m_deleted[entry.epath].contains(e_name);
         if (S_ISDIR(estx.stx_mode)) {
           bool purge_remote = false;
+          struct ceph_statx prev_stx = {};
           if (!pic) {
-            struct ceph_statx prev_stx;
+            // all of it is needed, so no AT_STATX_DONT_SYNC
             r = ceph_statxat(m_fh->p_mnt, m_fh->p_fd, _epath.c_str(), &prev_stx,
-                             CEPH_STATX_INO | CEPH_STATX_MODE,
-                             AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW);
+                             CEPH_STATX_INO | CEPH_STATX_MODE |
+                             CEPH_STATX_UID | CEPH_STATX_GID |
+                             CEPH_STATX_ATIME | CEPH_STATX_MTIME | CEPH_STATX_CTIME,
+                             AT_SYMLINK_NOFOLLOW);
             if (r == -ENOENT) {
               dout(10) << ": directory=" << _epath
                        << " is absent from the previous snapshot; using full traversal"
@@ -2848,13 +2895,23 @@ int PeerReplayer::SnapDiffSync::get_entry(std::string *epath, struct ceph_statx 
 
           m_sync_stack.emplace(se);
           dout(20) << ": Added directory to stack =" << _epath << dendl;
-          r = remote_mkdir(_epath, estx);
-          if (r < 0) {
-            derr << ": mkdir failed on remote. epath=" << _epath << ": " << cpp_strerror(r)
-               << dendl;
-            return r;
+          if (pic) {
+            r = remote_mkdir(_epath, estx);
+            if (r < 0) {
+              derr << ": mkdir failed on remote. epath=" << _epath << ": " << cpp_strerror(r)
+                 << dendl;
+              return r;
+            }
+            defer_dir_times(_epath, estx);
+          } else {
+            // The directory was synced with the previous snapshot. Most
+            // directories of a tree do not change from one snapshot to
+            // the next and need nothing from the remote MDS.
+            r = remote_update_dir(_epath, prev_stx, estx);
+            if (r < 0) {
+              return r;
+            }
           }
-          defer_dir_times(_epath, estx);
           //Fill epath to avoid caller treat this as failure and breaking the loop early.
           *epath = _epath;
           *stx = estx;
