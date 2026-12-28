@@ -6,6 +6,7 @@
 #include "common/Clock.h"
 #include "common/bit_vector.hpp"
 #include "common/ceph_json.h"
+#include "common/json/OSDStructures.h"
 #include "include/rados/librados.hpp"
 #include "include/rbd/object_map_types.h"
 #include "include/rbd_types.h"
@@ -1270,19 +1271,35 @@ TEST_P(TestClsRbd, object_map_update)
 
 }
 
-static int num_up_osds(librados::Rados& rados)
+// the epoch osd came up in, or 0 while it is down
+static epoch_t osd_up_from(librados::Rados& rados, int osd)
 {
   bufferlist out;
-  if (rados.mon_command(R"({"prefix": "osd stat", "format": "json"})", {},
+  if (rados.mon_command(R"({"prefix": "osd dump", "format": "json"})", {},
                         &out, nullptr) < 0) {
-    return -1;
+    return 0;
   }
   JSONParser parser;
-  int up = -1;
-  if (parser.parse(out.c_str(), out.length())) {
-    JSONDecoder::decode_json("num_up_osds", up, &parser);
+  if (!parser.parse(out.c_str(), out.length())) {
+    return 0;
   }
-  return up;
+  JSONObj *osds = parser.find_obj("osds");
+  if (!osds) {
+    return 0;
+  }
+  for (auto it = osds->find_first(); !it.end(); ++it) {
+    int id = -1;
+    int up = 0;
+    epoch_t up_from = 0;
+    JSONDecoder::decode_json("osd", id, *it);
+    if (id != osd) {
+      continue;
+    }
+    JSONDecoder::decode_json("up", up, *it);
+    JSONDecoder::decode_json("up_from", up_from, *it);
+    return up ? up_from : 0;
+  }
+  return 0;
 }
 
 TEST_P(TestClsRbd, object_map_update_while_a_write_reads)
@@ -1291,8 +1308,6 @@ TEST_P(TestClsRbd, object_map_update_while_a_write_reads)
   // write waits for its cmpext read; the update, a CALL, takes its PG log
   // version and yields on its own read; the write's read finishes first,
   // so the write takes a version while the update waits.
-  const int up_before = num_up_osds(rados);
-  ASSERT_LT(0, up_before);
   ioctx.locator_set_key("same_pg");
   string map_oid = get_temp_image_name();
   string data_oid = get_temp_image_name();
@@ -1318,6 +1333,16 @@ TEST_P(TestClsRbd, object_map_update_while_a_write_reads)
   object_map_update(&update, 0, object_count, OBJECT_EXISTS,
                     boost::optional<uint8_t>());
 
+  // a primary that aborts is marked down before the ops are resent and
+  // succeed, so the ops' results alone do not show it. Under thrashing
+  // other OSDs come and go, so only the primary is checked.
+  ceph::messaging::osd::OSDMapReply map_reply;
+  ASSERT_EQ(0, request_osd_map("same_pg", &map_reply));
+  const int primary = map_reply.acting_primary;
+  ASSERT_LE(0, primary);
+  const epoch_t primary_up_from = osd_up_from(rados, primary);
+  ASSERT_LT(0u, primary_up_from);
+
   std::unique_ptr<librados::AioCompletion> write_done{
     librados::Rados::aio_create_completion()};
   std::unique_ptr<librados::AioCompletion> update_done{
@@ -1333,9 +1358,7 @@ TEST_P(TestClsRbd, object_map_update_while_a_write_reads)
   ASSERT_EQ(0, object_map_load(&ioctx, map_oid, &osd_bit_vector));
   ASSERT_EQ(OBJECT_EXISTS, osd_bit_vector[object_count - 1]);
 
-  // a primary that aborts is marked down before the ops are resent and
-  // succeed, so the ops' results alone do not show it
-  ASSERT_EQ(up_before, num_up_osds(rados));
+  ASSERT_EQ(primary_up_from, osd_up_from(rados, primary));
 }
 
 TEST_P(TestClsRbd, object_map_load_enoent)
