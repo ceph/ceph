@@ -845,6 +845,28 @@ ECBackend::handle_rep_write_reply(ECSubWriteReply&& op)
   return write_iertr::now();
 }
 
+// as the classic ECBackend::objects_read_local()
+ECBackend::ll_read_ierrorator::future<ceph::bufferlist>
+ECBackend::_read_local(
+  const hobject_t& hoid,
+  uint64_t off,
+  uint64_t len,
+  uint32_t flags)
+{
+  LOG_PREFIX(ECBackend::_read_local);
+  const auto [shard_off, shard_len] = extent_to_shard_extent(off, len);
+  DEBUGDPP("hoid={} {}~{} shard {}~{}",
+           dpp, hoid, off, len, shard_off, shard_len);
+  if (!shard_len) {
+    // the store would read the whole object for 0~0
+    co_return ceph::bufferlist{};
+  }
+  co_return co_await interruptor::make_interruptible(
+    crimson::os::with_store<&crimson::os::FuturizedStore::Shard::read>(
+      store, coll, ghobject_t{hoid, ghobject_t::NO_GEN, get_shard()},
+      shard_off, shard_len, flags));
+}
+
 ECBackend::ll_read_errorator::future<ceph::bufferlist>
 ECBackend::maybe_chunked_read(
   const hobject_t& obj,

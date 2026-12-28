@@ -243,6 +243,31 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     co_return;
   }
 
+  // as the classic PrimaryLogPG::do_op()
+  if (m->has_flag(CEPH_OSD_FLAG_EC_DIRECT_READ)) {
+    int res = 0;
+    if (!pg.get_pool().allows_ecoptimizations()) {
+      res = -EOPNOTSUPP;
+    } else if (op_info.rwordered()) {
+      res = -EINVAL;
+    } else if (!pg.is_primary() && !pg.get_peering_state().is_nonprimary()) {
+      DEBUGDPP("{}.{}: dropping direct read, not in the acting set",
+               pg, *this, this_instance_id);
+      co_return;
+    } else if (pg.is_missing_head_and_clones(m->get_hobj())) {
+      res = -EAGAIN;
+    } else {
+      res = pg.get_backend().check_direct_read(m->ops);
+    }
+    if (res < 0) {
+      DEBUGDPP("{}.{}: direct read refused: {}",
+               pg, *this, this_instance_id, res);
+      co_await reply_op_error(pgref, res);
+      co_return;
+    }
+    op_info.set_ec_direct_read();
+  }
+
   if (!pg.is_primary()) {
     // primary can handle both normal ops and balanced reads
     if (is_misdirected_replica_read(pg)) {
@@ -723,9 +748,7 @@ bool ClientRequest::is_misdirected_replica_read(const PG& pg) const
 {
   LOG_PREFIX(ClientRequest::is_misdirected_replica_read);
   // otherwise take a closer look
-  if (const int flags = m->get_flags();
-      flags & CEPH_OSD_FLAG_BALANCE_READS ||
-      flags & CEPH_OSD_FLAG_LOCALIZE_READS) {
+  if (m->get_flags() & CEPH_OSD_FLAGS_DIRECT_READ) {
     if (op_info.rwordered()) {
       DEBUGDPP("dropping - reordered with balanced/localize read {}", pg, *this);
       return true;
