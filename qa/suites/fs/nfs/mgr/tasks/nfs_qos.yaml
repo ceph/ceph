@@ -1,0 +1,20 @@
+overrides:
+  install:
+    extra_system_packages:
+      rpm:
+        - fio
+      deb:
+        - fio
+  ceph:
+    log-ignorelist:
+      # the tests apply nfs specs whose cluster_qos_config can't be applied
+      # by cephadm
+      - CEPHADM_APPLY_SPEC_FAIL
+      # the mgr is restarted between the test classes (MgrTestCase) right
+      # after the nfs cluster of the previous class was removed, and
+      # the removed ganesha daemon is then reported as stray
+      - CEPHADM_STRAY_DAEMON
+tasks:
+  - cephfs_test_runner:
+      modules:
+        - tasks.cephfs.test_nfs_qos
