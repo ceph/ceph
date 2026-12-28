@@ -169,7 +169,7 @@ osdc_opvec reads(std::initializer_list<std::pair<uint64_t, uint64_t>> extents) {
 // It rejects operations that:
 //   - lack BALANCE_READS, and LOCALIZE_READS on a multi-zone pool
 //   - are flagged as WRITE
-//   - target a Crimson pool
+//   - target an EC pool of crimson OSDs
 // ===========================================================================
 
 class TestValidateFlags : public ::testing::Test {
@@ -178,6 +178,7 @@ protected:
   pg_pool_t ec_zones_pool;
   pg_pool_t ec_crimson_pool;
   pg_pool_t rep_pool;
+  pg_pool_t rep_crimson_pool;
   CephContext *cct = g_ceph_context;
 
   void SetUp() override {
@@ -186,6 +187,7 @@ protected:
     ec_zones_pool.num_zones = 2;
     ec_crimson_pool = make_ec_pool(4, 2, 4096, pg_pool_t::FLAG_CRIMSON);
     rep_pool       = make_replicated_pool();
+    rep_crimson_pool = make_replicated_pool(3, pg_pool_t::FLAG_CRIMSON);
   }
 };
 
@@ -244,11 +246,18 @@ TEST_F(TestValidateFlags, WritePlusBalanceReadsRejected)
     cct));
 }
 
-// Crimson pool must always be rejected regardless of read flags.
+// An EC pool of crimson OSDs is rejected regardless of read flags.
 TEST_F(TestValidateFlags, CrimsonPoolRejected)
 {
   EXPECT_FALSE(SplitOp::validate_flags(
     &ec_crimson_pool, CEPH_OSD_FLAG_BALANCE_READS, cct));
+}
+
+// A replicated pool of crimson OSDs splits reads.
+TEST_F(TestValidateFlags, CrimsonReplicatedPoolAccepted)
+{
+  EXPECT_TRUE(SplitOp::validate_flags(
+    &rep_crimson_pool, CEPH_OSD_FLAG_BALANCE_READS, cct));
 }
 
 // Replicated pool — same flag rules apply.
