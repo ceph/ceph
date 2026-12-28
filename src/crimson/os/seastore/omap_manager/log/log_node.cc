@@ -153,39 +153,6 @@ std::optional<LogNode::const_iterator> LogNode::get_live_chunk() const
   return iter;
 }
 
-LogNode::get_value_ret LogNode::get_value(const std::string &key, copy_t c)
-{
-  bufferlist bl;
-  bool found = false;
-  for_each_live_entry([&](const auto& ent, uint32_t index) -> bool {
-    const auto k = ent.get_key_view();
-    if (k == key) {
-      if (c == copy_t::SHALLOW) {
-	bl = ent.get_val_shallow();
-      } else {
-	bl = ent.get_val();
-      }
-      found = true;
-      /* If key is time-series log,
-       * duplicate does not exist. In this case, return latest one */
-      if (is_log_key(k)) {
-	found = true;
-	return true;
-      }
-    }
-    return false;
-  });
-  if (bl.length() > 0 || found) {
-    return get_value_ret(
-      interruptible::ready_future_marker{},
-      std::move(bl));
-  }
-
-  return get_value_ret(
-    interruptible::ready_future_marker{},
-    std::nullopt);
-}
-
 bool LogNode::remove_entry(std::string_view key)
 {
   auto iter = iter_begin();
@@ -251,9 +218,11 @@ bool LogNode::log_has_larger_than(std::string_view str) const
 bool LogNode::can_ow()
 {
   // The newest entry must be a live _fastinfo: overwriting a removed one
-  // would leave the new entry removed.
+  // would leave the new entry removed. It must be the whole value, too:
+  // nobody would remove the other chunks of a multi-block value.
   const uint32_t size = get_size();
-  if (size == 0 || get_d_bitmap().is_set(size - 1)) {
+  if (size == 0 || get_d_bitmap().is_set(size - 1) ||
+      iter_rbegin()->get_chunk_idx() > 0) {
     return false;
   }
   return is_ow_key(get_last_key());
