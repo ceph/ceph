@@ -1559,9 +1559,29 @@ void OSDMonitor::prime_pg_temp(
   }
 
   if (next_up == next_acting) {
-    acting.clear();
-    dout(20) << __func__ << " next_up == next_acting now, clear pg_temp"
-	     << dendl;
+    // No pg_temp is in effect in the next map: either there is none, or it
+    // became redundant.  Prime the current acting set only if one of its OSDs
+    // is still usable, but is about to lose the PG (or its EC shard).
+    // Otherwise (e.g. an OSD went down, was purged, or is back) there is
+    // nothing to preserve.
+    bool displaced = false;
+    for (size_t i = 0; pool && !displaced && i < acting.size(); ++i) {
+      const int osd = acting[i];
+      if (osd == CRUSH_ITEM_NONE || !next.is_up(osd)) {
+        continue;
+      }
+      displaced = pool->can_shift_osds() ?
+        std::find(next_up.begin(), next_up.end(), osd) == next_up.end() :
+        (i >= next_up.size() || next_up[i] != osd);
+    }
+    if (!displaced) {
+      if (!osdmap.pg_temp->count(pgid)) {
+        return;  // no pg_temp to clear
+      }
+      acting.clear();
+      dout(20) << __func__ << " next_up == next_acting now, clear pg_temp"
+               << dendl;
+    }
   }
 
   dout(20) << __func__ << " " << pgid << " " << up << "/" << acting
