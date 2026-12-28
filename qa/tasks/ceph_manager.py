@@ -3413,7 +3413,24 @@ class CephManager:
             service = 'ceph-{fsid}@osd.{osd}'.format(fsid=fsid, osd=osd)
             self.log('resetting systemd failed state for %s' % service)
             remote.run(args=['sudo', 'systemctl', 'reset-failed', service])
-        self.ctx.daemons.get_daemon('osd', osd, self.cluster).restart()
+        daemon = self.ctx.daemons.get_daemon('osd', osd, self.cluster)
+        tries = 4 if self.cephadm else 1
+        for attempt in range(1, tries + 1):
+            try:
+                daemon.restart()
+                break
+            except CommandFailedError:
+                if attempt == tries:
+                    raise
+                # https://tracker.ceph.com/issues/83839
+                # systemd can refuse to start the unit with result
+                # 'resources' while a process of its last run is still in
+                # its cgroup; it starts once that process exits
+                self.log('starting osd.{o} failed (attempt {a} of {t}), '
+                         'resetting systemd state for {s} and retrying'.
+                         format(o=osd, a=attempt, t=tries, s=service))
+                time.sleep(10)
+                remote.run(args=['sudo', 'systemctl', 'reset-failed', service])
 
         if not skip_admin_check:
             # wait for dump_ops_in_flight; this command doesn't appear
