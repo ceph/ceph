@@ -2783,6 +2783,81 @@ class TestMirroring(CephFSTestCase):
 
         self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
 
+    def test_cephfs_mirror_directory_attributes(self):
+        """Test that mode, owner and mtime of directories are synced.
+
+        A directory that is the same in two snapshots gets nothing sent to
+        the remote. The times of one that changed are set after its entries
+        are synced, since an entry that is created or removed on the remote
+        changes the mtime of its directory there.
+        """
+        self.setup_mount_b(mds_perm='rw')
+        dir_name = 'd0'
+        subdirs = ('added', 'removed', 'mode', 'owner', 'times', 'restored',
+                   'same', 'same/sub')
+
+        def dir_attrs(mount, snap_name):
+            # not the root of the snapshot, only its mode is synced
+            p = mount.run_shell(['find', '.', '-mindepth', '1', '-type', 'd',
+                                 '-printf', '%p %m %U %G %T@\n'],
+                                cwd=os.path.join(mount.mountpoint, dir_name,
+                                                 '.snap', snap_name))
+            return sorted(p.stdout.getvalue().splitlines())
+
+        def snap_and_verify(snap_name, nr_snaps):
+            self.mount_a.run_shell(['mkdir', f'{dir_name}/.snap/{snap_name}'])
+            self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                                   "client.mirror_remote@ceph", f'/{dir_name}',
+                                   snap_name, nr_snaps)
+            self.verify_snapshot(dir_name, snap_name)
+            src = dir_attrs(self.mount_a, snap_name)
+            dst = dir_attrs(self.mount_b, snap_name)
+            log.debug(f'directories of {snap_name}: source={src} destination={dst}')
+            self.assertEqual(src, dst)
+            return src
+
+        self.mount_a.run_shell(['mkdir', dir_name])
+        for d in subdirs:
+            self.mount_a.run_shell(['mkdir', f'{dir_name}/{d}'])
+            for i in range(4):
+                self.mount_a.write_n_mb(f'{dir_name}/{d}/file.{i}', 1)
+
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.peer_add(self.primary_fs_name, self.primary_fs_id,
+                      "client.mirror_remote@ceph", self.secondary_fs_name)
+        self.add_directory(self.primary_fs_name, self.primary_fs_id, f'/{dir_name}')
+
+        # every directory is new on the remote and gets files created in it
+        first = snap_and_verify('snap0', 1)
+        self.assertEqual(len(first), len(subdirs))
+
+        # entries added and removed, and directories with nothing but
+        # their own attributes changed
+        self.mount_a.write_n_mb(f'{dir_name}/added/file.new', 1)
+        self.mount_a.run_shell(['rm', '-f', f'{dir_name}/removed/file.0'])
+        self.mount_a.run_shell(['chmod', '0750', f'{dir_name}/mode'])
+        self.mount_a.run_shell(['sudo', 'chown', '1234:4321', f'{dir_name}/owner'],
+                               omit_sudo=False)
+        self.mount_a.run_shell(['touch', '-d', '2020-01-02 03:04:05',
+                                f'{dir_name}/times'])
+        # a new entry with the old mtime of the directory put back
+        mtime = self.mount_a.run_shell(
+            ['stat', '-c', '%y', f'{dir_name}/restored']).stdout.getvalue().strip()
+        self.mount_a.write_n_mb(f'{dir_name}/restored/file.new', 1)
+        self.mount_a.run_shell(['touch', '-d', mtime, f'{dir_name}/restored'])
+        self.mount_a.run_shell(['mkdir', f'{dir_name}/new'])
+        self.mount_a.write_n_mb(f'{dir_name}/new/file.0', 1)
+
+        second = snap_and_verify('snap1', 2)
+        self.assertEqual(len(second), len(subdirs) + 1)
+        self.assertNotEqual(first, second)
+
+        # no change at all
+        third = snap_and_verify('snap2', 3)
+        self.assertEqual(second, third)
+
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
     def test_cephfs_mirror_hardlink_snapdiff_visibility(self):
         """Verify snapdiff reports every path of a multiversion hardlink.
 
