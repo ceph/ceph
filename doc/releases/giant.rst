@@ -2,6 +2,10 @@
 Giant
 =====
 
+.. meta::
+   :description: Release notes for Ceph Giant from v0.87 on: notable changes, upgrade notes from Firefly, and earlier development releases and a release candidate.
+   :ceph-page-type: reference
+
 Giant is the 7th stable release of Ceph.  It is named after the giant
 squid (Architeuthis dux).
 

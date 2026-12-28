@@ -5,6 +5,10 @@
 Ceph Releases
 =====================
 
+.. meta::
+   :description: Ceph release series in tables and charts, with versions, release dates, and lifetimes, plus links to the release notes and an explanation of the release cycle and version numbers.
+   :ceph-page-type: reference
+
 .. _active-releases:
 
 Active Releases

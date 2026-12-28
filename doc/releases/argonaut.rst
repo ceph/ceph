@@ -2,6 +2,10 @@
 Argonaut
 ========
 
+.. meta::
+   :description: Release notes for Ceph Argonaut from v0.48 on: notable changes and upgrade notes, including the on-disk format upgrade in v0.48.
+   :ceph-page-type: reference
+
 Argonaut is the first stable release of Ceph.  It is named after a
 genus of octopuses, sometimes also referred to as paper nautiluses.
 

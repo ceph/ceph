@@ -2,6 +2,10 @@
 Emperor
 =======
 
+.. meta::
+   :description: Release notes for Ceph Emperor from v0.72 on: notable changes, upgrade notes from Cuttlefish or Dumpling, and earlier development releases.
+   :ceph-page-type: reference
+
 Emperor is the 5th stable release of Ceph.  It is named after the emperor squid.
 
 

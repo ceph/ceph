@@ -2,6 +2,10 @@
 Squid
 =====
 
+.. meta::
+   :description: Release notes for Ceph Squid from v19.2.0 on: notable changes by component, security fixes, changelogs, and upgrade instructions from Quincy or Reef.
+   :ceph-page-type: reference
+
 Squid is the 19th stable release of Ceph.
 
 v19.2.9 Squid

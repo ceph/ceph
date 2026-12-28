@@ -2,6 +2,10 @@
 Firefly
 =======
 
+.. meta::
+   :description: Release notes for Ceph Firefly from v0.80 on: notable changes, upgrade notes from Dumpling or Emperor, and earlier development releases and a release candidate.
+   :ceph-page-type: reference
+
 Firefly is the 6th stable release of Ceph. It is named after the
 firefly squid (Watasenia scintillans).
 

@@ -2,6 +2,10 @@
 Cuttlefish
 ==========
 
+.. meta::
+   :description: Release notes for Ceph Cuttlefish from v0.61 on: notable changes, upgrade notes from Bobtail, and earlier development releases.
+   :ceph-page-type: reference
+
 Cuttlefish is the 3rd stable release of Ceph. It is named after a type
 of cephalopod (order Sepiida) characterized by a unique internal shell, the
 cuttlebone, which is used for control of buoyancy.

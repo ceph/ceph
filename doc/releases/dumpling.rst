@@ -2,6 +2,10 @@
 Dumpling
 ========
 
+.. meta::
+   :description: Release notes for Ceph Dumpling from v0.67 on: notable changes, upgrade notes from Cuttlefish, and the releases that led up to v0.67.
+   :ceph-page-type: reference
+
 Dumpling is the 4th stable release of Ceph.  It is named after the
 dumpling squid (Euprymna tasmanica).
 

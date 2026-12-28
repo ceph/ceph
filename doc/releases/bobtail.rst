@@ -2,6 +2,10 @@
 Bobtail
 =======
 
+.. meta::
+   :description: Release notes for Ceph Bobtail from v0.56 on: notable changes, key features since Argonaut, compatibility changes, upgrade notes, and an earlier release.
+   :ceph-page-type: reference
+
 Bobtail is the second stable release of Ceph.  It is named after the
 bobtail squid (order Sepiolida), a group of cephalopods closely related to cuttlefish.
 

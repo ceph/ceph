@@ -2,6 +2,10 @@
 Tentacle
 ========
 
+.. meta::
+   :description: Release notes for Ceph Tentacle from v20.2.0 on: notable changes by component, security fixes, changelogs, and upgrade instructions from Reef or Squid.
+   :ceph-page-type: reference
+
 Tentacle is the 20th stable release of Ceph.
 
 .. important::
