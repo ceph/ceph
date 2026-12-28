@@ -1060,7 +1060,8 @@ private:
   virtual boost::optional<std::string>
   get_v4_canonical_headers(const req_info& info,
                            const std::string_view& signedheaders,
-                           const bool using_qs) const;
+                           const bool using_qs,
+                           std::string& err_msg) const;
 
   auth_data_t get_auth_data_v2(const req_state* s) const;
   auth_data_t get_auth_data_v4(const req_state* s, const bool using_qs) const;
@@ -1077,7 +1078,8 @@ class AWSGeneralBoto2Abstractor : public AWSGeneralAbstractor {
   boost::optional<std::string>
   get_v4_canonical_headers(const req_info& info,
                            const std::string_view& signedheaders,
-                           const bool using_qs) const override;
+                           const bool using_qs,
+                           std::string& err_msg) const override;
 
 public:
   using AWSGeneralAbstractor::AWSGeneralAbstractor;

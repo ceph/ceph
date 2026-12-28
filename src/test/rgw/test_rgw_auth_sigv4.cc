@@ -32,6 +32,7 @@
 
 #include <gtest/gtest.h>
 
+#include <ctime>
 #include <map>
 #include <string>
 
@@ -558,6 +559,21 @@ protected:
     strategy.add_engine(Control::SUFFICIENT, engine);
     return apply(strategy, query, extra_env);
   }
+
+  /* A presigned url that is valid now, unlike V4_QUERY. */
+  static std::string
+  fresh_v4_query()
+  {
+    const time_t now = time(nullptr);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    char date[sizeof("20260101T000000Z")];
+    strftime(date, sizeof(date), "%Y%m%dT%H%M%SZ", &tm);
+
+    std::string query = V4_QUERY;
+    const std::string old_date{"20260101T000000Z"};
+    return query.replace(query.find(old_date), old_date.size(), date);
+  }
 };
 
 TEST_F(AuthFailureMessage, MessageReachesTheClient)
@@ -614,6 +630,16 @@ TEST_F(AuthFailureMessage, DisabledPresignedUrl)
   EXPECT_EQ(403, err.http_ret);
   EXPECT_EQ("AccessDenied", err.err_code);
   EXPECT_EQ("Presigned URLs are disabled by admin", err.message);
+}
+
+TEST_F(AuthFailureMessage, UnsignedHeaderIsNamed)
+{
+  const auto err = apply_s3(
+      fresh_v4_query(), {{"HTTP_X_AMZ_META_A", "1"}});
+  EXPECT_EQ(403, err.http_ret);
+  EXPECT_EQ("AccessDenied", err.err_code);
+  EXPECT_EQ("There were headers present in the request which were not signed: "
+            "x-amz-meta-a", err.message);
 }
 
 } // anonymous namespace

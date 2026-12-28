@@ -6711,10 +6711,11 @@ boost::optional<std::string>
 AWSGeneralAbstractor::get_v4_canonical_headers(
   const req_info& info,
   const std::string_view& signedheaders,
-  const bool using_qs) const
+  const bool using_qs,
+  std::string& err_msg) const
 {
   return rgw::auth::s3::get_v4_canonical_headers(cct, info, signedheaders,
-                                                 using_qs, false);
+                                                 using_qs, false, &err_msg);
 }
 
 AWSSignerV4::prepare_result_t
@@ -6895,14 +6896,15 @@ AWSGeneralAbstractor::get_auth_data_v4(const req_state* const s,
   }
 
   /* craft canonical headers */
+  std::string err_msg;
   boost::optional<std::string> canonical_headers = \
-    get_v4_canonical_headers(s->info, signed_hdrs, using_qs);
+    get_v4_canonical_headers(s->info, signed_hdrs, using_qs, err_msg);
   if (canonical_headers) {
     using sanitize = rgw::crypt_sanitize::log_content;
     ldpp_dout(s, 10) << "canonical headers format = "
                       << sanitize{*canonical_headers} << dendl;
   } else {
-    throw -EPERM;
+    throw rgw::auth::DeniedError(-EPERM, err_msg);
   }
 
   bool is_non_s3_op = rgw::auth::s3::is_non_s3_op(s->op_type);
@@ -7148,10 +7150,11 @@ boost::optional<std::string>
 AWSGeneralBoto2Abstractor::get_v4_canonical_headers(
   const req_info& info,
   const std::string_view& signedheaders,
-  const bool using_qs) const
+  const bool using_qs,
+  std::string& err_msg) const
 {
   return rgw::auth::s3::get_v4_canonical_headers(cct, info, signedheaders,
-                                                 using_qs, true);
+                                                 using_qs, true, &err_msg);
 }
 
 

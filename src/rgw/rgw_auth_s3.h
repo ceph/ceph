@@ -713,7 +713,8 @@ get_v4_canonical_headers(CephContext* cct,
                          const req_info& info,
                          const std::string_view& signedheaders,
                          bool using_qs,
-                         bool force_boto2_compat);
+                         bool force_boto2_compat,
+                         std::string* err_msg = nullptr); /* out */
 
 std::string gen_v4_canonical_headers(const req_info& info,
                                      const std::map<std::string, std::string>& extra_headers,
