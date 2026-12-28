@@ -96,7 +96,7 @@ Status and Cache Contents
 ``dump cache [<path>] [<timeout>]``
     Dumps the whole MDS cache. Without ``<path>``, the dump is returned to the
     caller, and the MDS refuses if its cache is larger than
-    ``mds_dump_cache_threshold_formatter`` (1 GiB by default). With
+    :confval:`mds_dump_cache_threshold_formatter`. With
     ``<path>``, the MDS writes the dump to that file on its host, and refuses
     if the file already exists. In a cluster that cephadm manages, the path is
     inside the MDS container. The MDS holds its lock during the dump and stops
@@ -138,15 +138,15 @@ by default. A request ID has the form ``client.<id>:<tid>``, for example
 
 ``dump_blocked_ops``
     Lists the requests that have been in progress for longer than
-    :confval:`mds_op_complaint_time` (30 seconds by default).
+    :confval:`mds_op_complaint_time`.
 
 ``dump_blocked_ops_count``
     Reports only the number of such requests.
 
 ``dump_historic_ops``
     Lists recently completed requests: at most
-    :confval:`mds_op_history_size` (20 by default) from the last
-    :confval:`mds_op_history_duration` seconds (600 by default).
+    :confval:`mds_op_history_size` from the last
+    :confval:`mds_op_history_duration` seconds.
 
 ``dump_historic_ops_by_duration``
     Lists the same requests, longest first.
@@ -350,3 +350,5 @@ the following form on the client host:
 
 ``dump_cache``
     Dumps the client's metadata cache.
+
+.. confval:: mds_dump_cache_threshold_formatter

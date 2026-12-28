@@ -121,11 +121,11 @@ all the way at once. To limit the cost of this work, it stops and leaves the
 change pending at a directory that it cannot lock without waiting, at a
 directory for which another MDS rank is authoritative, and, above the parent
 directory, at a directory whose statistics it updated less than
-:confval:`mds_dirstat_min_interval` seconds ago (default: ``1``).
+:confval:`mds_dirstat_min_interval` seconds ago.
 
-Every :confval:`mds_tick_interval` seconds (default: ``5``), the MDS carries
+Every :confval:`mds_tick_interval` seconds, the MDS carries
 further up the tree each pending change that has waited at least
-:confval:`mds_scatter_nudge_interval` seconds (default: ``5``). The change
+:confval:`mds_scatter_nudge_interval` seconds. The change
 can stop again at a higher directory for the same reasons. Directories close
 to a change therefore reflect it first, and a change deep in a busy tree can
 take seconds to tens of seconds to reach the root of the file system.
@@ -141,7 +141,7 @@ The size (``st_size``) that ``stat(2)`` and ``ls -l`` show for a directory
 depends on the client:
 
 ceph-fuse and libcephfs
-    When :confval:`client_dirsize_rbytes` is ``true`` (the default), the size
+    When :confval:`client_dirsize_rbytes` is ``true``, the size
     of a directory is its ``rbytes``. When it is ``false``, the size is the
     number of entries directly in the directory, the value of
     ``ceph.dir.entries``. The option takes effect when the client mounts the
