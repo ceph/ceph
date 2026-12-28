@@ -166,9 +166,9 @@ previous example. Set three CTDB public address values and a custom placement:
         --domain-realm=MYDOM.EXAMPLE.ORG \
         --domain-join-user-pass=Administrator%Ph0nyPassw0rd \
         --custom-dns=192.168.76.210 \
-        --public-address=192.168.76.110/24 \
-        --public-address=192.168.76.111/24 \
-        --public-address=192.168.76.112/24 \
+        --public-addrs=192.168.76.110/24 \
+        --public-addrs=192.168.76.111/24 \
+        --public-addrs=192.168.76.112/24 \
         --placement="3 label:smb"
 
 Create a cluster for macOS clients with user authentication:
@@ -1173,7 +1173,7 @@ debug_level:
     numbers (``1`` through ``10`` typically) or level names such as ``INFO``
     or ``DEBUG``. The system will translate names to numbers (for ``samba``)
     or vice-versa as needed. Example YAML snippet:
-    ``debug_level: {smb: 8, ctdb: INFO}``.
+    ``debug_level: {samba: 8, ctdb: INFO}``.
 custom_smb_global_options
     Optional mapping. Specify key-value pairs that will be directly added to
     the global ``smb.conf`` options (or equivalent) of a Samba server.  Do
@@ -1783,7 +1783,7 @@ Example:
           password: 3xample101
         - name: steves
           password: F00Bar123
-        groups: []
+      groups: []
 
 
 RGW Credential Resource
@@ -1819,8 +1819,8 @@ Example:
     resource_type: ceph.smb.rgw.credential
     rgw_credential_id: s3user 
     user_id: s3user
-    access_key: AKIAIOSFODNN7EXAMPLE
-    secret_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+    access_key_id: AKIAIOSFODNN7EXAMPLE
+    secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
 
 
 TLS Credential Resource
@@ -2077,8 +2077,8 @@ configuration file. First, create the YAML with the contents:
           qos:
             read_iops_limit: 100
             write_iops_limit: 50
-            read_bw_limit: "10MiB"
-            write_bw_limit: "5MiB"
+            read_bw_limit: "10M"
+            write_bw_limit: "5M"
             read_burst_mult: 20
             write_burst_mult: 15
 
