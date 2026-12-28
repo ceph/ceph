@@ -14,3 +14,4 @@ overrides:
       - RECENT_CRASH
       - MON_DOWN
       - pausewr flag
+      - \(MDS_CACHE_OVERSIZED\)
