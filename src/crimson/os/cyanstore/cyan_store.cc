@@ -326,7 +326,6 @@ CyanStore::Shard::list_objects(
   logger().debug("{} {} {} {} {}",
                  __func__, c->get_cid(), start, end, limit);
   std::vector<ghobject_t> objects;
-  objects.reserve(limit);
   ghobject_t next = ghobject_t::get_max();
   for (const auto& [oid, obj] :
          boost::make_iterator_range(c->object_map.lower_bound(start),
