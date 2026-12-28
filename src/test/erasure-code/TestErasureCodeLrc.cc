@@ -962,31 +962,36 @@ TEST(ErasureCodeLrc, decode_two_erasures_kml)
       want_to_read.insert(shard_id_t(a));
       want_to_read.insert(shard_id_t(b));
       shard_id_set available_chunks;
-      shard_id_map<bufferlist> chunks(chunk_count);
       set<int> legacy_want_to_read = {int(a), int(b)};
       set<int> legacy_available_chunks;
-      map<int, bufferlist> legacy_chunks;
       for (unsigned int i = 0; i < chunk_count; i++) {
 	if (i == a || i == b)
 	  continue;
 	available_chunks.insert(shard_id_t(i));
-	chunks[shard_id_t(i)] = encoded[shard_id_t(i)];
 	legacy_available_chunks.insert(i);
-	legacy_chunks[i] = encoded[shard_id_t(i)];
       }
 
       shard_id_set minimum;
-      EXPECT_EQ(0, lrc._minimum_to_decode(want_to_read, available_chunks,
+      ASSERT_EQ(0, lrc._minimum_to_decode(want_to_read, available_chunks,
 					  &minimum));
       set<int> legacy_minimum;
-      EXPECT_EQ(0, lrc._minimum_to_decode(legacy_want_to_read,
+      ASSERT_EQ(0, lrc._minimum_to_decode(legacy_want_to_read,
 					  legacy_available_chunks,
 					  &legacy_minimum));
+      ASSERT_EQ(minimum, shard_id_set(legacy_minimum));
+      ASSERT_TRUE(available_chunks.includes(minimum));
 
+      // Both decoders must succeed with just the selected inputs.
+      shard_id_map<bufferlist> chunks(chunk_count);
+      map<int, bufferlist> legacy_chunks;
+      for (auto shard : minimum) {
+	chunks[shard] = encoded.at(shard);
+	legacy_chunks[int(shard)] = encoded.at(shard);
+      }
       shard_id_map<bufferlist> decoded(chunk_count);
-      EXPECT_EQ(0, lrc._decode(want_to_read, chunks, &decoded));
+      ASSERT_EQ(0, lrc._decode(want_to_read, chunks, &decoded));
       map<int, bufferlist> legacy_decoded;
-      EXPECT_EQ(0, lrc._decode(legacy_want_to_read, legacy_chunks,
+      ASSERT_EQ(0, lrc._decode(legacy_want_to_read, legacy_chunks,
 			       &legacy_decoded));
       for (unsigned int i : {a, b}) {
 	EXPECT_TRUE(decoded[shard_id_t(i)].contents_equal(
@@ -997,6 +1002,87 @@ TEST(ErasureCodeLrc, decode_two_erasures_kml)
   }
 }
 END_IGNORE_DEPRECATED
+
+TEST(ErasureCodeLrc, direct_repair_skips_unrelated_group)
+{
+  ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
+  ErasureCodeProfile profile{{"k", "4"}, {"m", "2"}, {"l", "3"}};
+  ASSERT_EQ(0, lrc.init(profile, &cerr));
+
+  // Both groups can repair their missing shard, but only 0 is wanted.
+  const shard_id_set want{shard_id_t(0)};
+  const shard_id_set available{shard_id_t(1), shard_id_t(2), shard_id_t(3),
+                               shard_id_t(5), shard_id_t(6), shard_id_t(7)};
+  const shard_id_set expected{shard_id_t(1), shard_id_t(2), shard_id_t(3)};
+  shard_id_set minimum;
+  ASSERT_EQ(0, lrc._minimum_to_decode(want, available, &minimum));
+  EXPECT_EQ(expected, minimum);
+}
+
+TEST(ErasureCodeLrc, direct_repair_does_not_revisit_layers)
+{
+  ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
+  ErasureCodeProfile profile{
+    {"mapping", "DDDD___"},
+    {"layers", R"([["DDDDc__",""],["DD___c_",""],["D_DDDDc",""]])"}
+  };
+  ASSERT_EQ(0, lrc.init(profile, &cerr));
+
+  // After repairing 5, revisiting the last layer would also read 6.
+  // Continuing to the first layer recovers 4 using only data shards.
+  const shard_id_set want{shard_id_t(4), shard_id_t(5)};
+  const shard_id_set available{shard_id_t(0), shard_id_t(1), shard_id_t(2),
+                               shard_id_t(3), shard_id_t(6)};
+  const shard_id_set expected{shard_id_t(0), shard_id_t(1), shard_id_t(2),
+                              shard_id_t(3)};
+  shard_id_set minimum;
+  ASSERT_EQ(0, lrc._minimum_to_decode(want, available, &minimum));
+  EXPECT_EQ(expected, minimum);
+}
+
+TEST(ErasureCodeLrc, decode_intermediate_layers)
+{
+  ErasureCodeLrc lrc(g_conf().get_val<std::string>("erasure_code_dir"));
+  // Recovering 5 requires 4, which in turn requires 3. Neither intermediate
+  // shard has a caller-provided output buffer.
+  ErasureCodeProfile profile{
+    {"mapping", "DDD___"},
+    {"layers", R"([["DDDc__",""],["D__Dc_",""],["DD__Dc",""]])"}
+  };
+  ASSERT_EQ(0, lrc.init(profile, &cerr));
+  const auto count = lrc.get_chunk_count();
+  const unsigned chunk_size = 4096;
+  bufferlist data;
+  for (unsigned i = 0; i < lrc.get_data_chunk_count(); ++i) {
+    data.append(string(chunk_size, 'A' + i));
+  }
+  shard_id_set all;
+  all.insert_range(shard_id_t(0), count);
+  shard_id_map<bufferlist> encoded(count);
+  ASSERT_EQ(0, lrc.encode(all, data, &encoded));
+
+  const shard_id_t target(5);
+  const shard_id_set want{target};
+  shard_id_set available{shard_id_t(0), shard_id_t(1), shard_id_t(2)};
+  shard_id_set minimum;
+  ASSERT_EQ(0, lrc._minimum_to_decode(want, available, &minimum));
+  ASSERT_EQ(available, minimum);
+
+  shard_id_map<bufferptr> in(count), out(count);
+  for (auto shard : minimum) {
+    in[shard] = encoded.at(shard).begin().get_current_ptr();
+  }
+  out[target] = buffer::create_page_aligned(chunk_size);
+  ASSERT_EQ(0, lrc.decode_chunks(want, in, out));
+  EXPECT_EQ(1U, out.size());
+  EXPECT_EQ(0, memcmp(out.at(target).c_str(), encoded.at(target).c_str(),
+                      chunk_size));
+
+  available.erase(shard_id_t(2));
+  in.erase(shard_id_t(2));
+  EXPECT_EQ(-EIO, lrc._minimum_to_decode(want, available, &minimum));
+  EXPECT_EQ(-EIO, lrc.decode_chunks(want, in, out));
+}
 
 // ECUtil puts only the wanted chunks in *out*.
 TEST(ErasureCodeLrc, decode_chunks_unwanted_erasure_kml)

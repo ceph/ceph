@@ -17,6 +17,7 @@
  */
 #include <cerrno>
 #include <algorithm>
+#include <ranges>
 
 #include "include/str_map.h"
 #include "common/debug.h"
@@ -592,351 +593,101 @@ size_t ErasureCodeLrc::get_minimum_granularity()
 
 void p(const shard_id_set &s) { cerr << s; } // for gdb
 
+template <typename OnStep>
+bool ErasureCodeLrc::walk_layers(
+    const shard_id_set& want, const shard_id_set& available,
+    DecodeMode mode, OnStep on_step) const
+{
+  shard_id_set known = available;
+  shard_id_set blocked; // Missing shards of layers skipped during this pass.
+  auto next = layers.rbegin();
+  while (!known.includes(want)) {
+    if (next == layers.rend()) {
+      return false;
+    }
+    const auto& layer = *next++;
+    auto missing = shard_id_set::difference(layer.chunks_as_shard_set, known);
+    if (missing.empty() ||
+        (mode == DecodeMode::direct && (missing & want).empty())) {
+      continue;
+    }
+    if (missing.size() > layer.erasure_code->get_coding_chunk_count()) {
+      if (mode == DecodeMode::iterative) {
+        blocked.insert(missing);
+      }
+      continue;
+    }
+
+    on_step(layer, missing);
+    known.insert(missing);
+    // Restore local priority only if a skipped layer gained an input.
+    if (!(missing & blocked).empty()) {
+      next = layers.rbegin();
+      blocked.clear();
+    }
+  }
+  return true;
+}
+
+std::optional<ErasureCodeLrc::DecodePlan> ErasureCodeLrc::build_decode_plan(
+    const shard_id_set& want, const shard_id_set& available) const
+{
+  DecodePlan plan;
+  auto record_step = [&](const Layer& layer, const shard_id_set& missing) {
+    plan.push_back({layer, missing});
+  };
+  if (!walk_layers(want, available, DecodeMode::iterative, record_step)) {
+    return std::nullopt;
+  }
+  return plan;
+}
+
 [[deprecated]]
 int ErasureCodeLrc::_minimum_to_decode(const set<int> &want_to_read,
-				       const set<int> &available_chunks,
-				       set<int> *minimum)
+                                       const set<int> &available_chunks,
+                                       set<int> *minimum)
 {
-  dout(20) << __func__ << " want_to_read " << want_to_read
-	   << " available_chunks " << available_chunks << dendl;
-  {
-    set<int> erasures_total;
-    set<int> erasures_not_recovered;
-    set<int> erasures_want;
-    for (unsigned int i = 0; i < get_chunk_count(); ++i) {
-      if (available_chunks.count(i) == 0) {
-	erasures_total.insert(i);
-	erasures_not_recovered.insert(i);
-	if (want_to_read.count(i) != 0)
-	  erasures_want.insert(i);
-      }
-    }
-
-    //
-    // Case 1:
-    //
-    // When no chunk is missing there is no need to read more than what
-    // is wanted.
-    //
-    if (erasures_want.empty()) {
-      *minimum = want_to_read;
-      dout(20) << __func__ << " minimum == want_to_read == "
-	       << want_to_read << dendl;
-      return 0;
-    }
-
-    //
-    // Case 2:
-    //
-    // Try to recover erasures with as few chunks as possible.
-    //
-    for (vector<Layer>::reverse_iterator i = layers.rbegin();
-	 i != layers.rend();
-	 ++i) {
-      //
-      // If this layer has no chunk that we want, skip it.
-      //
-      set<int> layer_want;
-      set_intersection(want_to_read.begin(), want_to_read.end(),
-		       i->chunks_as_set.begin(), i->chunks_as_set.end(),
-		       inserter(layer_want, layer_want.end()));
-      if (layer_want.empty())
-	continue;
-      //
-      // Are some of the chunks we want missing ?
-      //
-      set<int> layer_erasures;
-      set_intersection(layer_want.begin(), layer_want.end(),
-		       erasures_want.begin(), erasures_want.end(),
-		       inserter(layer_erasures, layer_erasures.end()));
-      set<int> layer_minimum;
-      if (layer_erasures.empty()) {
-	//
-	// The chunks we want are available, this is the minimum we need
-	// to read.
-	//
-	layer_minimum = layer_want;
-      } else {
-	set<int> erasures;
-	set_intersection(i->chunks_as_set.begin(), i->chunks_as_set.end(),
-			 erasures_not_recovered.begin(), erasures_not_recovered.end(),
-			 inserter(erasures, erasures.end()));
-
-	if (erasures.size() > i->erasure_code->get_coding_chunk_count()) {
-	  //
-	  // There are too many erasures for this layer to recover: skip
-	  // it and hope that an upper layer will be do better.
-	  //
-	  continue;
-	} else {
-	  //
-	  // Get all available chunks in that layer to recover the
-	  // missing one(s).
-	  //
-	  set_difference(i->chunks_as_set.begin(), i->chunks_as_set.end(),
-			 erasures_not_recovered.begin(), erasures_not_recovered.end(),
-			 inserter(layer_minimum, layer_minimum.end()));
-	  //
-	  // Chunks recovered by this layer are removed from the list of
-	  // erasures so that upper levels do not attempt to recover
-	  // them.
-	  //
-	  for (set<int>::const_iterator j = erasures.begin();
-	       j != erasures.end();
-	       ++j) {
-	    erasures_not_recovered.erase(*j);
-	    erasures_want.erase(*j);
-	  }
-	}
-      }
-      minimum->insert(layer_minimum.begin(), layer_minimum.end());
-    }
-    if (erasures_want.empty()) {
-      minimum->insert(want_to_read.begin(), want_to_read.end());
-      for (set<int>::const_iterator i = erasures_total.begin();
-	   i != erasures_total.end();
-	   ++i) {
-	if (minimum->count(*i))
-	  minimum->erase(*i);
-      }
-      dout(20) << __func__ << " minimum = " << *minimum << dendl;
-      return 0;
+  shard_id_set shards;
+  int r = _minimum_to_decode(want_to_read, available_chunks, &shards);
+  if (r == 0) {
+    minimum->clear();
+    for (auto shard : shards) {
+      minimum->insert(int(shard));
     }
   }
-
-  {
-    //
-    // Case 3:
-    //
-    // The previous strategy failed to recover from all erasures.
-    //
-    // Try to recover as many chunks as possible, even from layers
-    // that do not contain chunks that we want, in the hope that it
-    // will help the upper layers.
-    //
-    set<int> erasures_total;
-    for (unsigned int i = 0; i < get_chunk_count(); ++i) {
-      if (available_chunks.count(i) == 0)
-	erasures_total.insert(i);
-    }
-
-    //
-    // Repeat until no layer recovers anything.
-    //
-    bool progress;
-    do {
-      progress = false;
-      for (vector<Layer>::reverse_iterator i = layers.rbegin();
-	   i != layers.rend();
-	   ++i) {
-	set<int> layer_erasures;
-	set_intersection(i->chunks_as_set.begin(), i->chunks_as_set.end(),
-			 erasures_total.begin(), erasures_total.end(),
-			 inserter(layer_erasures, layer_erasures.end()));
-	//
-	// If this layer has no erasure, skip it
-	//
-	if (layer_erasures.empty()) {
-	  continue;
-	}
-
-	if (layer_erasures.size() <= i->erasure_code->get_coding_chunk_count()) {
-	  //
-	  // chunks recovered by this layer are removed from the list of
-	  // erasures so that upper levels know they can rely on their
-	  // availability
-	  //
-	  for (set<int>::const_iterator j = layer_erasures.begin();
-	       j != layer_erasures.end();
-	       ++j) {
-	    erasures_total.erase(*j);
-	  }
-	  progress = true;
-	}
-      }
-    } while (progress && !erasures_total.empty());
-    if (erasures_total.empty()) {
-      //
-      // Do not try to be smart about what chunks are necessary to
-      // recover, use all available chunks.
-      //
-      *minimum = available_chunks;
-      dout(20) << __func__ << " minimum == available_chunks == "
-	       << available_chunks << dendl;
-      return 0;
-    }
-  }
-
-  derr << __func__ << " not enough chunks in " << available_chunks
-       << " to read " << want_to_read << dendl;
-  return -EIO;
+  return r;
 }
 
 int ErasureCodeLrc::_minimum_to_decode(const shard_id_set &want_to_read,
-				       const shard_id_set &available_chunks,
-				       shard_id_set *minimum)
+                                       const shard_id_set &available_chunks,
+                                       shard_id_set *minimum)
 {
   dout(20) << __func__ << " want_to_read " << want_to_read
-	   << " available_chunks " << available_chunks << dendl;
-  {
-    shard_id_set erasures_total;
-    shard_id_set erasures_not_recovered;
-    shard_id_set erasures_want;
-    for (shard_id_t i; i < get_chunk_count(); ++i) {
-      if (available_chunks.count(i) == 0) {
-	erasures_total.insert(i);
-	erasures_not_recovered.insert(i);
-	if (want_to_read.count(i) != 0)
-	  erasures_want.insert(i);
-      }
-    }
+           << " available_chunks " << available_chunks << dendl;
 
-    //
-    // Case 1:
-    //
-    // When no chunk is missing there is no need to read more than what
-    // is wanted.
-    //
-    if (erasures_want.empty()) {
-      *minimum = want_to_read;
-      dout(20) << __func__ << " minimum == want_to_read == "
-	       << want_to_read << dendl;
-      return 0;
+  shard_id_set inputs = want_to_read;
+  auto collect_inputs = [&](const Layer& layer, const shard_id_set&) {
+    inputs.insert(layer.chunks_as_shard_set);
+  };
+  if (walk_layers(want_to_read, available_chunks, DecodeMode::direct,
+                  collect_inputs)) {
+    // Exclude shards supplied by the repairs themselves.
+    *minimum = inputs & available_chunks;
+  } else {
+    // Preserve the fallback policy: require all erasures to be recoverable
+    // and read all available shards.
+    shard_id_set all;
+    all.insert_range(shard_id_t(0), get_chunk_count());
+    if (!walk_layers(all, available_chunks, DecodeMode::iterative,
+                     [](const Layer&, const shard_id_set&) {})) {
+      derr << __func__ << " not enough chunks in " << available_chunks
+           << " to read " << want_to_read << dendl;
+      return -EIO;
     }
-
-    //
-    // Case 2:
-    //
-    // Try to recover erasures with as few chunks as possible.
-    //
-    for (vector<Layer>::reverse_iterator i = layers.rbegin();
-	 i != layers.rend();
-	 ++i) {
-      //
-      // If this layer has no chunk that we want, skip it.
-      //
-      shard_id_set layer_want;
-      layer_want = shard_id_set::intersection(want_to_read, i->chunks_as_shard_set);
-      if (layer_want.empty())
-	continue;
-      //
-      // Are some of the chunks we want missing ?
-      //
-      shard_id_set layer_erasures = shard_id_set::intersection(layer_want, erasures_want);
-
-      shard_id_set layer_minimum;
-      if (layer_erasures.empty()) {
-	//
-	// The chunks we want are available, this is the minimum we need
-	// to read.
-	//
-	layer_minimum = layer_want;
-      } else {
-        shard_id_set erasures = shard_id_set::intersection(i->chunks_as_shard_set, erasures_not_recovered);
-
-	if (erasures.size() > i->erasure_code->get_coding_chunk_count()) {
-	  //
-	  // There are too many erasures for this layer to recover: skip
-	  // it and hope that an upper layer will be do better.
-	  //
-	  continue;
-	} else {
-	  //
-	  // Get all available chunks in that layer to recover the
-	  // missing one(s).
-	  //
-	  layer_minimum = shard_id_set::difference(i->chunks_as_shard_set, erasures_not_recovered);
-	  //
-	  // Chunks recovered by this layer are removed from the list of
-	  // erasures so that upper levels do not attempt to recover
-	  // them.
-	  //
-	  for (shard_id_set::const_iterator j = erasures.begin();
-	       j != erasures.end();
-	       ++j) {
-	    erasures_not_recovered.erase(*j);
-	    erasures_want.erase(*j);
-	  }
-	}
-      }
-      minimum->insert(layer_minimum);
-    }
-    if (erasures_want.empty()) {
-      minimum->insert(want_to_read);
-      for (shard_id_set::const_iterator i = erasures_total.begin();
-	   i != erasures_total.end();
-	   ++i) {
-	if (minimum->count(*i))
-	  minimum->erase(*i);
-      }
-      dout(20) << __func__ << " minimum = " << *minimum << dendl;
-      return 0;
-    }
+    *minimum = available_chunks;
   }
-
-  {
-    //
-    // Case 3:
-    //
-    // The previous strategy failed to recover from all erasures.
-    //
-    // Try to recover as many chunks as possible, even from layers
-    // that do not contain chunks that we want, in the hope that it
-    // will help the upper layers.
-    //
-    shard_id_set erasures_total;
-    for (shard_id_t i; i < get_chunk_count(); ++i) {
-      if (available_chunks.count(i) == 0)
-	erasures_total.insert(i);
-    }
-
-    //
-    // Repeat until no layer recovers anything.
-    //
-    bool progress;
-    do {
-      progress = false;
-      for (vector<Layer>::reverse_iterator i = layers.rbegin();
-	   i != layers.rend();
-	   ++i) {
-	shard_id_set layer_erasures = shard_id_set::intersection(i->chunks_as_shard_set, erasures_total);
-
-	// If this layer has no erasure, skip it
-	//
-	if (layer_erasures.empty()) {
-	  continue;
-	}
-
-	if (layer_erasures.size() <= i->erasure_code->get_coding_chunk_count()) {
-	  //
-	  // chunks recovered by this layer are removed from the list of
-	  // erasures so that upper levels know they can rely on their
-	  // availability
-	  //
-	  for (shard_id_set::const_iterator j = layer_erasures.begin();
-	       j != layer_erasures.end();
-	       ++j) {
-	    erasures_total.erase(*j);
-	  }
-	  progress = true;
-	}
-      }
-    } while (progress && !erasures_total.empty());
-    if (erasures_total.empty()) {
-      //
-      // Do not try to be smart about what chunks are necessary to
-      // recover, use all available chunks.
-      //
-      *minimum = available_chunks;
-      dout(20) << __func__ << " minimum == available_chunks == "
-	       << available_chunks << dendl;
-      return 0;
-    }
-  }
-
-  derr << __func__ << " not enough chunks in " << available_chunks
-       << " to read " << want_to_read << dendl;
-  return -EIO;
+  dout(20) << __func__ << " minimum = " << *minimum << dendl;
+  return 0;
 }
 
 IGNORE_DEPRECATED
@@ -1041,91 +792,47 @@ int ErasureCodeLrc::decode_chunks(const set<int> &want_to_read,
 				  const map<int, bufferlist> &chunks,
 				  map<int, bufferlist> *decoded)
 {
-  set<int> available_chunks;
-  set<int> erasures;
-  for (unsigned int i = 0; i < get_chunk_count(); ++i) {
-    if (chunks.count(i) != 0)
-      available_chunks.insert(i);
-    else
-      erasures.insert(i);
+  shard_id_set available;
+  for (int shard : chunks | std::views::keys) {
+    available.insert(shard_id_t(shard));
   }
-
-  set<int> want_to_read_erasures;
-  set_intersection(erasures.begin(), erasures.end(),
-		   want_to_read.begin(), want_to_read.end(),
-		   inserter(want_to_read_erasures, want_to_read_erasures.end()));
-
-  vector<Layer>::reverse_iterator layer = layers.rbegin();
-  while (layer != layers.rend()) {
-    set<int> layer_erasures;
-    set_intersection(layer->chunks_as_set.begin(), layer->chunks_as_set.end(),
-		     erasures.begin(), erasures.end(),
-		     inserter(layer_erasures, layer_erasures.end()));
-
-    if (layer_erasures.size() >
-	layer->erasure_code->get_coding_chunk_count()) {
-      // skip because there are too many erasures for this layer to recover
-    } else if(layer_erasures.size() == 0) {
-      // skip because all chunks are already available
-    } else {
-      set<int> layer_want_to_read;
-      map<int, bufferlist> layer_chunks;
-      map<int, bufferlist> layer_decoded;
-      int j = 0;
-      for (vector<int>::const_iterator c = layer->chunks.begin();
-	   c != layer->chunks.end();
-	   ++c) {
-	//
-	// Pick chunks from *decoded* instead of *chunks* to re-use
-	// chunks recovered by previous layers. In other words
-	// *chunks* does not change but *decoded* gradually improves
-	// as more layers recover from erasures.
-	//
-	if (erasures.count(*c) == 0)
-	  layer_chunks[j] = (*decoded)[*c];
-	if (want_to_read.count(*c) != 0)
-	  layer_want_to_read.insert(j);
-	layer_decoded[j] = (*decoded)[*c];
-	++j;
-      }
-      int err = layer->erasure_code->decode_chunks(layer_want_to_read,
-						   layer_chunks,
-						   &layer_decoded);
-      if (err) {
-	derr << __func__ << " layer " << layer->chunks_map
-	     << " failed with " << err << " trying to decode "
-	     << layer_want_to_read << " with " << available_chunks << dendl;
-	return err;
-      }
-      j = 0;
-      for (vector<int>::const_iterator c = layer->chunks.begin();
-	   c != layer->chunks.end();
-	   ++c) {
-	(*decoded)[*c] = layer_decoded[j];
-	++j;
-	erasures.erase(*c);
-      }
-      want_to_read_erasures.clear();
-      set_intersection(erasures.begin(), erasures.end(),
-		       want_to_read.begin(), want_to_read.end(),
-		       inserter(want_to_read_erasures, want_to_read_erasures.end()));
-      if (want_to_read_erasures.size() == 0)
-	break;
-      // a skipped layer may now recover
-      layer = layers.rbegin();
-      continue;
-    }
-    ++layer;
-  }
-
-  if (want_to_read_erasures.size() > 0) {
-    derr << __func__ << " want to read " << want_to_read
-	 << " with available_chunks = " << available_chunks
-	 << " end up being unable to read " << want_to_read_erasures << dendl;
+  auto plan = build_decode_plan(want_to_read, available);
+  if (!plan) {
+    derr << __func__ << " not enough chunks in " << available
+         << " to read " << want_to_read << dendl;
     return -EIO;
-  } else {
-    return 0;
   }
+
+  for (const auto& [layer, erasures] : *plan) {
+    set<int> layer_want;
+    map<int, bufferlist> layer_chunks;
+    map<int, bufferlist> layer_decoded;
+    int j = 0;
+    for (int shard : layer.chunks) {
+      // Use decoded for inputs recovered by earlier steps. Request every
+      // output of this step, including intermediate shards.
+      if (erasures.contains(shard_id_t(shard))) {
+        layer_want.insert(j);
+      } else {
+        layer_chunks[j] = (*decoded)[shard];
+      }
+      layer_decoded[j] = (*decoded)[shard];
+      ++j;
+    }
+    int err = layer.erasure_code->decode_chunks(layer_want, layer_chunks,
+                                                 &layer_decoded);
+    if (err) {
+      derr << __func__ << " layer " << layer.chunks_map
+           << " failed with " << err << " trying to decode "
+           << layer_want << " with " << available << dendl;
+      return err;
+    }
+    j = 0;
+    for (int shard : layer.chunks) {
+      (*decoded)[shard] = layer_decoded[j++];
+    }
+  }
+  return 0;
 }
 END_IGNORE_DEPRECATED
 
@@ -1134,7 +841,6 @@ int ErasureCodeLrc::decode_chunks(const shard_id_set &want_to_read,
                                   shard_id_map<bufferptr> &out)
 {
   shard_id_set available_chunks;
-  shard_id_set erasures;
   unsigned int chunk_size = 0;
 
   for (const auto& [shard, ptr] : in) {
@@ -1151,14 +857,15 @@ int ErasureCodeLrc::decode_chunks(const shard_id_set &want_to_read,
     }
   }
 
-  // A layer may need a missing chunk that is not in *out*; decode
-  // those into scratch buffers.
-  shard_id_map<bufferptr> scratch(get_chunk_count());
-  for (shard_id_t i; i < get_chunk_count(); ++i) {
-    if (!available_chunks.contains(i)) {
-      erasures.insert(i);
-    }
+  auto plan = build_decode_plan(want_to_read, available_chunks);
+  if (!plan) {
+    derr << __func__ << " not enough chunks in " << available_chunks
+         << " to read " << want_to_read << dendl;
+    return -EIO;
   }
+
+  // Allocate scratch space lazily for intermediate shards outside out.
+  shard_id_map<bufferptr> scratch(get_chunk_count());
   auto chunk = [&](shard_id_t s) -> bufferptr& {
     if (in.contains(s)) {
       return in[s];
@@ -1172,65 +879,28 @@ int ErasureCodeLrc::decode_chunks(const shard_id_set &want_to_read,
     return scratch[s];
   };
 
-  shard_id_set want_to_read_erasures =
-    shard_id_set::intersection(erasures, want_to_read);
-
-  vector<Layer>::reverse_iterator layer = layers.rbegin();
-  while (layer != layers.rend()) {
-    shard_id_set layer_erasures = shard_id_set::intersection(layer->chunks_as_shard_set, erasures);
-
-    if (layer_erasures.size() >
-	layer->erasure_code->get_coding_chunk_count()) {
-      // skip because there are too many erasures for this layer to recover
-    } else if(layer_erasures.size() == 0) {
-      // skip because all chunks are already available
-    } else {
-      shard_id_set layer_want_to_read;
-      shard_id_map<bufferptr> layer_in(get_chunk_count());
-      shard_id_map<bufferptr> layer_out(get_chunk_count());
-      shard_id_t j;
-      for (vector<int>::const_iterator c = layer->chunks.begin();
-	   c != layer->chunks.end();
-	   ++c)
-      {
-        shard_id_t cs(*c);
-        if (!erasures.contains(cs)) {
-          layer_in[j] = chunk(cs);
-        } else {
-          layer_out[j] = chunk(cs);
-        }
-        ++j;
+  for (const auto& [layer, erasures] : *plan) {
+    shard_id_set layer_want;
+    shard_id_map<bufferptr> layer_in(layer.chunks.size());
+    shard_id_map<bufferptr> layer_out(layer.chunks.size());
+    shard_id_t j;
+    for (int shard : layer.chunks) {
+      shard_id_t s(shard);
+      if (erasures.contains(s)) {
+        layer_want.insert(j);
+        layer_out[j] = chunk(s);
+      } else {
+        layer_in[j] = chunk(s);
       }
-      int err = layer->erasure_code->decode_chunks(layer_want_to_read, layer_in, layer_out);
-      if (err) {
-	derr << __func__ << " layer " << layer->chunks_map
-	     << " failed with " << err << " trying to decode "
-	     << layer_want_to_read << " with " << available_chunks << dendl;
-	return err;
-      }
-
-      for (vector<int>::const_iterator c = layer->chunks.begin();
-	   c != layer->chunks.end();
-	   ++c)
-      {
-	erasures.erase(shard_id_t(*c));
-      }
-      want_to_read_erasures = shard_id_set::intersection(erasures, want_to_read);
-      if (want_to_read_erasures.size() == 0)
-	break;
-      // a skipped layer may now recover
-      layer = layers.rbegin();
-      continue;
+      ++j;
     }
-    ++layer;
+    int err = layer.erasure_code->decode_chunks(layer_want, layer_in, layer_out);
+    if (err) {
+      derr << __func__ << " layer " << layer.chunks_map
+           << " failed with " << err << " trying to decode "
+           << layer_want << " with " << available_chunks << dendl;
+      return err;
+    }
   }
-
-  if (want_to_read_erasures.size() > 0) {
-    derr << __func__ << " want to read " << want_to_read
-	 << " with available_chunks = " << available_chunks
-	 << " end up being unable to read " << want_to_read_erasures << dendl;
-    return -EIO;
-  } else {
-    return 0;
-  }
+  return 0;
 }
