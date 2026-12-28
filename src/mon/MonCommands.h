@@ -1063,7 +1063,7 @@ COMMAND("osd rm-pg-upmap-items "
         "osd", "rw")
 COMMAND("osd pg-upmap-items-many "
 	"name=spec,type=CephString,n=N",
-	"set pg_upmap_items for multiple pgs; each <spec> is '<pgid> <from> <to> ...' (developers only)",
+	"set pg_upmap_items for multiple PGs; each <spec> is '<pgid> <from> <to> ...' (developers only)",
         "osd", "rw")
 COMMAND("osd pg-upmap-primary "
 	"name=pgid,type=CephPgid "
