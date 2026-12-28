@@ -247,10 +247,13 @@ done
             subtrees.append((f"/top/{i:08}", 0))
         self._wait_subtrees(subtrees, status=self.status, timeout=300, rank=1)
 
-        self.assertGreater(getlrg(), lrg)
-
         # flush everything out so ESubtreeMap is the only event in the log
         self.fs.rank_asok(["flush", "journal"], rank=0)
+
+        # The flush journals an ESubtreeMap with all of the subtrees. Without
+        # it the last one can be older than the exports: the next one comes
+        # only with enough other events.
+        self.assertGreater(getlrg(), lrg)
 
         # now do some trivial work on rank 0, verify journaling is not slowed down by thousands of subtrees
         start = time.time()
