@@ -516,7 +516,7 @@ export class ErasureCodeProfileFormModalComponent
     ['name', 'plugin', 'k', 'm'].forEach((controlName) => {
       this.form.get(controlName).disable({ emitEvent: false });
     });
-    this.refreshCrushDevices();
+    this.syncCrushDeviceCountFromForm();
     this.onCrushFailureDomainChane();
   }
 
