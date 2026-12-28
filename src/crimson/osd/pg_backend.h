@@ -108,6 +108,14 @@ public:
     const ObjectState& os,
     OSDOp& osd_op,
     object_stat_sum_t& delta_stats);
+  using sparse_read_result_t =
+    std::pair<std::map<uint64_t, uint64_t>, ceph::bufferlist>;
+  /// an EC direct sparse read: this shard's data within the extent, read
+  /// dense, with its extents in the object
+  direct_read_ierrorator::future<> direct_sparse_read(
+    const ObjectState& os,
+    OSDOp& osd_op,
+    object_stat_sum_t& delta_stats);
   /// -EINVAL if a read of a direct read op holds none of this shard's data
   int check_direct_read(const std::vector<OSDOp>& ops) const;
   read_ierrorator::future<> sparse_read(
@@ -586,6 +594,11 @@ private:
     return true;
   }
   virtual ll_read_ierrorator::future<ceph::bufferlist> _read_local(
+    const hobject_t& hoid,
+    uint64_t off,
+    uint64_t len,
+    uint32_t flags);
+  virtual ll_read_ierrorator::future<sparse_read_result_t> _sparse_read_local(
     const hobject_t& hoid,
     uint64_t off,
     uint64_t len,

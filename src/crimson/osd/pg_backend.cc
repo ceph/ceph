@@ -386,6 +386,40 @@ static uint64_t get_sparse_read_length(
   return adjusted_length;
 }
 
+PGBackend::ll_read_ierrorator::future<PGBackend::sparse_read_result_t>
+PGBackend::_sparse_read_local(const hobject_t&, uint64_t, uint64_t, uint32_t)
+{
+  ceph_abort_msg("only EC pools serve direct reads");
+}
+
+// as the classic PrimaryLogPG::do_sparse_read() with ec_direct_read()
+PGBackend::direct_read_ierrorator::future<>
+PGBackend::direct_sparse_read(const ObjectState& os, OSDOp& osd_op,
+                              object_stat_sum_t& delta_stats)
+{
+  if (!os.exists || os.oi.is_whiteout()) {
+    co_await direct_read_ierrorator::future<>(crimson::ct_error::enoent::make());
+  }
+  sparse_read_result_t result;
+  if (const uint64_t length = get_sparse_read_length(os.oi, osd_op.op);
+      length) {
+    result = co_await _sparse_read_local(
+      os.oi.soid, osd_op.op.extent.offset, length, osd_op.op.flags
+    ).handle_error_interruptible(
+      crimson::ct_error::input_output_error::handle([] {
+        return direct_read_errorator::future<sparse_read_result_t>{
+          crimson::ct_error::eagain::make()};
+      }),
+      ll_read_errorator::pass_further{});
+  }
+  auto& [extents, bl] = result;
+  delta_stats.num_rd_kb += shift_round_up(bl.length(), 10);
+  delta_stats.num_rd++;
+  ceph::encode(extents, osd_op.outdata);
+  encode_destructively(bl, osd_op.outdata);
+  osd_op.rval = 0;
+}
+
 PGBackend::read_ierrorator::future<>
 PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
                 object_stat_sum_t& delta_stats)
@@ -402,7 +436,6 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
                  os.oi.soid, (uint64_t)op.extent.offset, (uint64_t)op.extent.length);
 
   if (is_erasure()) {
-    // TODO: implement sparse read properly for EC pools with direct reads.
     if (!adjusted_length) {
       std::map<uint64_t, uint64_t> extents;
       ceph::encode(extents, osd_op.outdata);
