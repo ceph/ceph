@@ -144,11 +144,12 @@ master zonegroup.
 See :ref:`radosgw-pools` for instructions on creating and tuning pools for the
 Ceph Object Gateway.
 
-A working multi-site deployment does **not** require a sync policy. With the
+A working multi-site deployment does not require a sync policy. With the
 default configuration in this guide, every zone in a zonegroup holds a full
 copy of every bucket. Prefer that model for new deployments, and use the S3
-bucket replication API for replication between buckets. Avoid configuring
-:ref:`Sync Policy Config <radosgw-multisite-sync-policy>` on new sites:
+bucket replication API for replication between buckets. Avoid configuring a
+sync policy (see :ref:`Sync Policy Config <radosgw-multisite-sync-policy>`) on
+new sites:
 ``radosgw-admin`` sync policy is planned for deprecation once S3 bucket
 replication no longer depends on it.
 

@@ -9,7 +9,9 @@ Multisite Sync Policy
 .. warning::
 
    Sync policy configured with ``radosgw-admin sync group`` (and related
-   ``flow`` / ``pipe`` commands) is **not** required for multi-site, and new
+   ``radosgw-admin sync group flow create`` and
+   ``radosgw-admin sync group pipe create`` commands) is not required for
+   multi-site, and new
    deployments should avoid it. Prefer the default zonegroup configuration
    (every zone holds every bucket) and the S3 bucket replication API for
    bucket-to-bucket replication. This admin sync-policy interface is planned
