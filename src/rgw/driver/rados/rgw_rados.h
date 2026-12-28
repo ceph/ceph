@@ -1267,6 +1267,7 @@ public:
                        void *progress_data,
                        const req_context& rctx,
                        RGWFetchObjFilter *filter,
+                       const std::function<int(uint64_t)>& check_size_and_quota,
                        bool stat_follow_olh,
                        const rgw_obj& stat_dest_obj,
                        std::optional<rgw_zone_set_entry> source_trace_entry,

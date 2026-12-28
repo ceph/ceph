@@ -6808,6 +6808,18 @@ void RGWCopyObj::progress_cb_handler()
   }
 }
 
+int RGWCopyObj::check_size_and_quota(uint64_t size, optional_yield y)
+{
+  if (s->system_request) { // no quota enforcement for system requests
+    return 0;
+  }
+  if (size > static_cast<size_t>(s->cct->_conf->rgw_max_put_size)) {
+    return -ERR_TOO_LARGE;
+  }
+  // enforce quota against the destination bucket owner
+  return s->bucket->check_quota(this, quota, size, y);
+}
+
 void RGWCopyObj::pre_exec()
 {
   rgw_bucket_object_pre_exec(s);
@@ -6889,16 +6901,10 @@ void RGWCopyObj::execute(optional_yield y)
     }
 
 
-    if (!s->system_request) { // no quota enforcement for system requests
-      if (s->src_object->get_accounted_size() > static_cast<size_t>(s->cct->_conf->rgw_max_put_size)) {
-        op_ret = -ERR_TOO_LARGE;
-        return;
-      }
-      // enforce quota against the destination bucket owner
-      op_ret = s->bucket->check_quota(this, quota, s->src_object->get_accounted_size(), y);
-      if (op_ret < 0) {
-        return;
-      }
+    // a remote source has size 0 here. fetch_remote_obj() checks the real size
+    op_ret = check_size_and_quota(s->src_object->get_accounted_size(), y);
+    if (op_ret < 0) {
+      return;
     }
   }
 

@@ -812,6 +812,7 @@ int RGWAsyncFetchRemoteObj::_send_request(const DoutPrefixProvider *dpp)
                        NULL, /* void *progress_data*); */
                        rctx,
                        filter.get(),
+                       nullptr, /* check_size_and_quota */
                        stat_follow_olh,
                        stat_dest_obj,
                        source_trace_entry,

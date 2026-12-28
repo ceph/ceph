@@ -1724,6 +1724,7 @@ public:
   int verify_permission(optional_yield y) override;
   void pre_exec() override;
   void execute(optional_yield y) override;
+  int check_size_and_quota(uint64_t size, optional_yield y);
   void progress_cb(off_t ofs);
   void progress_cb_handler();
   ProgressTracker& get_progress_tracker() {

@@ -3745,7 +3745,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   }
   else {
     store->quota_handler->update_stats(meta.bucket_owner, obj.bucket, (orig_exists ? 0 : 1),
-                                     accounted_size, orig_size);
+                                     index_accounted_size, orig_size);
   }
   return 0;
 
@@ -3847,6 +3847,7 @@ class RGWRadosPutObj : public RGWHTTPStreamRWRequest::ReceiveCB
   uint64_t extra_data_left{0};
   bool need_to_process_attrs{true};
   uint64_t data_len{0};
+  uint64_t obj_size{0};
   map<string, bufferlist> src_attrs;
   uint64_t ofs{0};
   uint64_t lofs{0}; /* logical ofs */
@@ -4061,6 +4062,8 @@ public:
     return data_len;
   }
 
+  uint64_t get_obj_size() const { return obj_size; }
+
   std::string get_verifier_etag() {
     if (etag_verifier) {
       etag_verifier->calculate_etag();
@@ -4073,6 +4076,10 @@ public:
   int handle_headers(const map<string, string>& headers, int http_status) override {
     if (http_status == 503) {
       return -EBUSY;
+    }
+
+    if (auto i = headers.find("RGWX_OBJECT_SIZE"); i != headers.end()) {
+      obj_size = ceph::parse<uint64_t>(i->second).value_or(0);
     }
 
     if (src_bucket_perms && http_status != 403 && http_status != 401) {
@@ -4774,6 +4781,7 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                void *progress_data,
                const req_context& rctx,
                RGWFetchObjFilter *filter,
+               const std::function<int(uint64_t)>& check_size_and_quota,
                bool stat_follow_olh,
                const rgw_obj& stat_dest_obj,
                std::optional<rgw_zone_set_entry> source_trace_entry,
@@ -4885,6 +4893,22 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                         ldpp_dout(rctx.dpp, 5) << "Aborting fetch: source " << fetched_obj
                           << " filter returned ret=" << ret << dendl;
                         return ret;
+                      }
+
+                      if (check_size_and_quota) {
+                        uint64_t size = cb.get_obj_size();
+                        rgw_get_aead_original_size(rctx.dpp, obj_attrs, &size);
+                        // compressed and encrypted objects are sent as stored
+                        bool compressed = false;
+                        RGWCompressionInfo cs_info;
+                        rgw_compression_info_from_attrset(obj_attrs, compressed, cs_info);
+                        if (compressed) {
+                          size = cs_info.orig_size;
+                        }
+                        ret = size ? check_size_and_quota(size) : 0;
+                        if (ret < 0) {
+                          return ret;
+                        }
                       }
 
                       processor.set_tail_placement(*ptail_rule);
@@ -5348,7 +5372,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                    if_match, if_nomatch, dest_if_match, dest_if_nomatch,
                    attrs_mod, copy_if_newer, attrs, category,
                    olh_epoch, delete_at, ptag, petag, progress_cb, progress_data, rctx,
-                   nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt);
+                   nullptr /* filter */,
+                   [op] (uint64_t size) { return op->check_size_and_quota(size, null_yield); },
+                   stat_follow_olh, stat_dest_obj, std::nullopt);
 
         progress_tracker.done = true;
         progress_tracker.cv.notify_one();
