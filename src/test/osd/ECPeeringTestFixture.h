@@ -169,7 +169,10 @@ private:
 
 public:
 
-  void update_osdmap_with_peering(std::shared_ptr<OSDMap> new_osdmap);
+  // With grant_up_thru false, the new map is peered once and no further
+  // epochs (up_thru, pg_temp) follow: a new primary stays in WaitUpThru.
+  void update_osdmap_with_peering(std::shared_ptr<OSDMap> new_osdmap,
+                                  bool grant_up_thru = true);
 
   void new_epoch_loop();
   bool new_epoch(bool if_required = false);

@@ -4850,6 +4850,144 @@ INSTANTIATE_TEST_SUITE_P(
   }
 );
 
+// A shard outside the acting set rolls each write forward as it applies it.
+// If it then becomes primary and peers to a log without such a write, it
+// cannot roll the write back: it removes the object and marks it missing.
+// When the interval ends before it activates, its info must not show
+// last_complete == last_update, or the next primary's GetMissing drops the
+// shard's missing set and sends it writes for an object it lacks (ENOENT in
+// BlueStore).
+class TestECRewoundPrimary : public TestECFailoverWithPeering {};
+
+TEST_P(TestECRewoundPrimary, KeepsMissingAcrossNewInterval) {
+  if (m < 2) {
+    GTEST_SKIP() << "requires m >= 2";
+  }
+  ASSERT_TRUE(all_shards_active());
+  ScopedConfig cfg_async_recovery("osd_async_recovery_min_cost", "0");
+
+  std::vector<int> acting;
+  int primary_osd = -1;
+  osdmap->pg_to_acting_osds(pgid, &acting, &primary_osd);
+  const int primary_shard =
+    std::find(acting.begin(), acting.end(), primary_osd) - acting.begin();
+  const int blocked = acting[k + m - 1];
+
+  // The map in which the primary fails, without pg_temp (for optimized EC,
+  // with the pg_temp the monitor grants to put a shard that can be primary
+  // first). Its new primary gets no up_thru, so it stops in WaitUpThru.
+  auto make_failover_map = [&](int *new_primary) {
+    auto map = std::make_shared<OSDMap>();
+    map->deepish_copy_from(*osdmap);
+    std::vector<int> up;
+    {
+      OSDMap probe;
+      probe.deepish_copy_from(*osdmap);
+      OSDMapTestHelpers::mark_osd_down(probe, primary_osd);
+      int up_primary = -1;
+      probe.pg_to_up_acting_osds(pgid, &up, &up_primary, nullptr, nullptr);
+    }
+    const pg_pool_t* pool = map->get_pg_pool(pgid.pool());
+    OSDMap::Incremental inc(map->get_epoch() + 1);
+    inc.fsid = map->get_fsid();
+    inc.new_state[primary_osd] = CEPH_OSD_UP;
+    inc.new_pg_temp[pgid] = mempool::osdmap::vector<int32_t>();
+    if (pool->allows_ecoptimizations()) {
+      auto temp = map->pgtemp_primaryfirst(*pool, up);
+      inc.new_pg_temp[pgid].assign(temp.begin(), temp.end());
+    }
+    map->apply_incremental(inc);
+    std::vector<int> new_acting;
+    map->pg_to_acting_osds(pgid, &new_acting, new_primary);
+    OSDMap::Incremental thru(map->get_epoch() + 1);
+    thru.fsid = map->get_fsid();
+    thru.new_up_thru[*new_primary] = map->get_epoch() - 1;
+    map->apply_incremental(thru);
+    return map;
+  };
+  int target = -1;
+  make_failover_map(&target);
+  ASSERT_NE(target, blocked);
+  ASSERT_NE(target, primary_osd);
+  const int target_shard_id =
+    std::find(acting.begin(), acting.end(), target) - acting.begin();
+  const pg_shard_t target_shard(target, shard_id_t(target_shard_id));
+  const size_t data_size = stripe_unit * k;
+  const std::string pa(data_size, 'A'), pb(data_size, 'B');
+  const hobject_t obj = make_test_object("obj");
+
+  create_and_write_verify("obj", pa);
+  create_and_write_verify("trigger", pa);
+
+  // The target misses a write and rejoins outside the acting set.
+  mark_osd_down(target);
+  write_verify("trigger", 0, pb, data_size);
+  mark_osd_up(target);
+  ASSERT_FALSE(get_peering_state(primary_shard)->is_acting(target_shard));
+
+  // The target applies and rolls forward a write that `blocked` misses.
+  suspend_primary_to_osd(blocked);
+  ASSERT_EQ(-EINPROGRESS, write("obj", 0, pb, data_size));
+  run_recovery("trigger", false, pb);
+  set_stall_recovery_reservations(true);
+
+  // The primary fails and the target, now primary, peers to the blocked
+  // shard's log.
+  int failover_primary = -1;
+  update_osdmap_with_peering(make_failover_map(&failover_primary), false);
+  ASSERT_EQ(target, failover_primary);
+  event_loop->unsuspend_from_to_osd(primary_osd, blocked);
+  event_loop->run_until_idle();
+  {
+    auto* t = get_peering_state(target_shard_id);
+    ASSERT_TRUE(t->is_primary());
+    ASSERT_TRUE(t->get_pg_log().get_missing().is_missing(obj));
+    EXPECT_LT(t->get_info().last_complete,
+              t->get_pg_log().get_missing().get_oldest_need());
+  }
+
+  // The old primary returns and peers up to WaitUpThru, past GetMissing.
+  auto up_map = std::make_shared<OSDMap>();
+  up_map->deepish_copy_from(*osdmap);
+  {
+    OSDMap::Incremental inc(up_map->get_epoch() + 1);
+    inc.fsid = up_map->get_fsid();
+    inc.new_state[primary_osd] = CEPH_OSD_UP;
+    inc.new_pg_temp[pgid] = mempool::osdmap::vector<int32_t>();
+    inc.new_up_thru[primary_osd] = up_map->get_epoch();
+    up_map->apply_incremental(inc);
+  }
+  update_osdmap_with_peering(up_map, false);
+  auto* primary = get_peering_state(primary_shard);
+  ASSERT_TRUE(primary->is_primary());
+  auto pm = primary->get_peer_missing().find(target_shard);
+  ASSERT_NE(pm, primary->get_peer_missing().end());
+  EXPECT_TRUE(pm->second.is_missing(obj))
+    << "GetMissing dropped the missing set of shard " << target_shard
+    << "; a write to obj would hit ENOENT there";
+
+  new_epoch_loop();
+  set_stall_recovery_reservations(false);
+  run_recovery("obj", false, pa);
+}
+
+// Legacy EC pools hit this in teuthology.
+const std::vector<BackendConfig> kRewoundPrimaryConfigs = [] {
+  std::vector<BackendConfig> configs = kECPeeringConfigs;
+  configs.push_back({PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096, 4, 2, 1, "EC_ISA_NonOpt_k4m2_su4k"});
+  configs.push_back({PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096, 4, 2, 1, "EC_Jerasure_NonOpt_k4m2_su4k"});
+  return configs;
+}();
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECRewoundPrimary,
+  ::testing::ValuesIn(kRewoundPrimaryConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
 // ---------------------------------------------------------------------------
 // Instantiate TestECFailoverWithPeering with EC configurations
 // ---------------------------------------------------------------------------

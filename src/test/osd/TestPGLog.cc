@@ -475,7 +475,8 @@ TEST_F(PGLogTest, rewind_divergent_log) {
     EXPECT_EQ(2U, log.log.size());
     EXPECT_TRUE(remove_snap.empty());
     EXPECT_EQ(newhead, info.last_update);
-    EXPECT_EQ(newhead, info.last_complete);
+    // x9 is missing at (1,4), so last_complete drops to the entry before it
+    EXPECT_EQ(eversion_t(1, 1), info.last_complete);
     EXPECT_TRUE(is_dirty());
     EXPECT_TRUE(dirty_info);
     EXPECT_TRUE(dirty_big_info);
@@ -575,6 +576,42 @@ TEST_F(PGLogTest, rewind_divergent_log) {
     pg_log_t log;
     reset_backfill_claim_log(log, &info, &h);
   }
+}
+
+TEST_F(PGLogTest, rewind_rolled_forward_entry_lowers_last_complete) {
+  // A shard outside the acting set (backfill or async recovery) rolls each
+  // write forward as it applies it. When that write turns out to be
+  // divergent it cannot be rolled back: the object is removed and is
+  // missing at its prior version. last_complete must drop below it.
+  // Otherwise the shard reports last_complete == last_update, and a primary
+  // whose log matches clears the shard's missing set in GetMissing and
+  // sends it writes for an object it does not have.
+  clear();
+
+  list<hobject_t> remove_snap;
+  TestHandler h(remove_snap);
+  pg_info_t info;
+  bool dirty_info = false;
+  bool dirty_big_info = false;
+
+  hobject_t other = mk_obj(5);
+  hobject_t obj = mk_obj(9);
+  info.log_tail = log.tail = mk_evt(1, 1);
+  add(mk_ple_mod(other, mk_evt(1, 2), mk_evt(1, 1)));
+  add(mk_ple_mod(obj, mk_evt(1, 3), mk_evt(1, 1)));
+  add(mk_ple_mod_rb(obj, mk_evt(1, 4), mk_evt(1, 3)));
+  info.last_update = info.last_complete = log.head;
+  roll_forward_to(log.head, &info, &h);
+
+  rewind_divergent_log(mk_evt(1, 3), info, &h,
+                       dirty_info, dirty_big_info, false, pg_shard_t(),
+                       test_pool);
+
+  ASSERT_TRUE(missing.is_missing(obj));
+  EXPECT_EQ(mk_evt(1, 3), missing.get_items().at(obj).need);
+  EXPECT_EQ(mk_evt(1, 3), info.last_update);
+  EXPECT_LT(info.last_complete, missing.get_oldest_need());
+  EXPECT_EQ(mk_evt(1, 2), info.last_complete);
 }
 
 TEST_F(PGLogTest, merge_old_entry) {
