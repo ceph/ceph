@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    crimson:
+      notes:
+        - |
+          Pools of Crimson OSDs now support client split reads. On replicated
+          pools and on erasure-coded pools with EC optimizations, a client
+          with balanced reads reads each part of an object directly from the
+          OSD that holds it, as with classic OSDs.
