@@ -360,6 +360,32 @@ PGBackend::direct_read(const ObjectState& os, OSDOp& osd_op,
   delta_stats.num_rd++;
 }
 
+/// the length that a SPARSE_READ reads of the object
+static uint64_t get_sparse_read_length(
+  const object_info_t& oi,
+  const ceph_osd_op& op)
+{
+  /* clients (particularly cephfs) may send truncate operations out of order
+   * w.r.t. reads.  op.extent.truncate_seq and op.extent.truncate_size allow
+   * the OSD to determine whether the client submitted read needs to be
+   * adjusted to compensate for a truncate the OSD hasn't seen yet.
+   */
+  uint64_t adjusted_size = oi.size;
+  const uint64_t offset = op.extent.offset;
+  uint64_t adjusted_length = op.extent.length;
+  if ((oi.truncate_seq < op.extent.truncate_seq) &&
+       (op.extent.offset + op.extent.length > op.extent.truncate_size) &&
+       (adjusted_size > op.extent.truncate_size)) {
+    adjusted_size = op.extent.truncate_size;
+  }
+  if (offset > adjusted_size) {
+    adjusted_length = 0;
+  } else if (offset + adjusted_length > adjusted_size) {
+    adjusted_length = adjusted_size - offset;
+  }
+  return adjusted_length;
+}
+
 PGBackend::read_ierrorator::future<>
 PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
                 object_stat_sum_t& delta_stats)
@@ -370,24 +396,8 @@ PGBackend::sparse_read(const ObjectState& os, OSDOp& osd_op,
   }
 
   const auto& op = osd_op.op;
-  /* clients (particularly cephfs) may send truncate operations out of order
-   * w.r.t. reads.  op.extent.truncate_seq and op.extent.truncate_size allow
-   * the OSD to determine whether the client submitted read needs to be
-   * adjusted to compensate for a truncate the OSD hasn't seen yet.
-   */
-  uint64_t adjusted_size = os.oi.size;
   const uint64_t offset = op.extent.offset;
-  uint64_t adjusted_length = op.extent.length;
-  if ((os.oi.truncate_seq < op.extent.truncate_seq) &&
-       (op.extent.offset + op.extent.length > op.extent.truncate_size) &&
-       (adjusted_size > op.extent.truncate_size)) {
-    adjusted_size = op.extent.truncate_size;
-  }
-  if (offset > adjusted_size) {
-    adjusted_length = 0;
-  } else if (offset + adjusted_length > adjusted_size) {
-    adjusted_length = adjusted_size - offset;
-  }
+  const uint64_t adjusted_length = get_sparse_read_length(os.oi, op);
   logger().trace("sparse_read: {} {}~{}",
                  os.oi.soid, (uint64_t)op.extent.offset, (uint64_t)op.extent.length);
 
