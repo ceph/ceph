@@ -2726,8 +2726,6 @@ void PGScrubber::emit_scrub_result(
       update_op_mode_text();
       DEBUGDPP("Repair complete with no recovery needed, clearing PG_STATE_REPAIR", pg);
     }
-    // Resume snap trimming that was deferred while the PG was scrubbing
-    pg.kick_snap_trim("scrub results emitted");
 }
 
 std::vector<PGScrubber::clone_snaps_t> PGScrubber::clones_to_check(
@@ -2829,6 +2827,17 @@ void PGScrubber::cleanup_on_finish()
   pg.publish_stats_to_osd();
 }
 
+void PGScrubber::clear_queued_or_active()
+{
+  if (m_queued_or_active) {
+    m_queued_or_active = false;
+    // Resume the snap trimming that was deferred while the flag was set.
+    // This might be called from within a transition of the scrub machine.
+    // That is safe, as the trimming is not started synchronously.
+    pg.kick_snap_trim("scrub ended");
+  }
+}
+
 void PGScrubber::notify_scrub_end(bool deep)
 {
   LOG_PREFIX(PGScrubber::notify_scrub_end);
@@ -2837,14 +2846,14 @@ void PGScrubber::notify_scrub_end(bool deep)
   // abort paths (noscrub set mid-scrub, replica reservation rejection,
   // verify_against_abort(), interval change).  emit_scrub_result() only runs
   // on the success path, so without this the scrub-state flags would stay
-  // published and, more importantly, nothing would restart snap trimming:
-  // PG::initiate_snap_trim() refuses to start while PG_STATE_SCRUBBING is
-  // set, so an aborted scrub would strand a non-empty snap_trimq until the
-  // next on_active_actmap().
+  // published.
   pg.state_clear(PG_STATE_SCRUBBING);
   pg.state_clear(PG_STATE_DEEP_SCRUB);
   pg.publish_stats_to_osd();
-  pg.kick_snap_trim("scrub ended");
+  // Also restarts snap trimming (on the success path that was already done,
+  // by cleanup_on_finish()). ~Scrubbing() would have cleared the flag too,
+  // but it is better not to start operations from a destructor.
+  clear_queued_or_active();
 }
 
 void PGScrubber::clear_pgscrub_state()

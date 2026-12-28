@@ -543,12 +543,9 @@ public:
   void set_queued_or_active() {
     m_queued_or_active = true;
   }
-  void clear_queued_or_active()
-  {
-    if (m_queued_or_active) {
-      m_queued_or_active = false;
-    }
-  }
+  /// Clears `m_queued_or_active` and restarts snap-trimming, which is
+  /// deferred for as long as that flag is set
+  void clear_queued_or_active();
 
 private:
   DoutPrefixProvider &get_dpp() override { return dpp; }

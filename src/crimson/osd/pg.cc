@@ -737,10 +737,10 @@ void PG::initiate_snap_trim()
       logger().debug("{}: {} already trimming.", *this, __func__);
       return;
     }
-    // Temporary: defer snap trimming while scrubbing, until the full scrub
-    // scheduling code (including is_scrub_queued_or_active()) is merged.
-    // (mark https://tracker.ceph.com/issues/76428 as solved once fixed).
-    if (peering_state.state_test(PG_STATE_SCRUBBING)) {
+    // Note: testing PG_STATE_SCRUBBING would not do. The scrubber claims the
+    // PG some time before setting that flag, and may yield in between.
+    // The trimming is resumed by PGScrubber::clear_queued_or_active().
+    if (scrubber.is_queued_or_active()) {
       logger().info("{}: {} scrubbing, deferring snap trim", *this, __func__);
       return;
     }
@@ -792,8 +792,9 @@ void PG::initiate_snap_trim()
 
 void PG::kick_snap_trim(std::string_view reason)
 {
-  // Scrub completion may try to resume snaptrim during PG shutdown.
-  if (stopping) {
+  // Scrub completion may try to resume snaptrim during PG shutdown, or
+  // earlier in the OSD shutdown, when no new operation may be started.
+  if (stopping || shard_services.is_stopping()) {
     return;
   }
   if (peering_state.is_active() && peering_state.is_clean()
