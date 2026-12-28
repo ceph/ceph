@@ -1,4 +1,7 @@
 # SHEC plugin with k=4, m=3, c=2
+teuthology:
+  requires:
+    - ec-without-optimizations
 overrides:
   ceph:
     log-ignorelist:

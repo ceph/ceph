@@ -3,6 +3,7 @@
 teuthology:
   requires:
     - ceph-objectstore-tool
+    - ec-hinfo
 roles:
 - - mon.a
   - mon.b

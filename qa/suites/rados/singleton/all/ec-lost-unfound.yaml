@@ -1,3 +1,9 @@
+teuthology:
+  requires:
+    - ec-interval-change
+    - ec-recovery
+    - mark-unfound-lost
+    - ec-scrub-repair
 roles:
 - - mon.a
   - mon.b

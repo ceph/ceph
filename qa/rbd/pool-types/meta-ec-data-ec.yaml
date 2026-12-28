@@ -1,5 +1,9 @@
 # Metadata pool: Erasure Coded
 # Data pool: Erasure Coded
+teuthology:
+  requires:
+    - ec-scrub-repair
+    - ec-omap
 
 tasks:
 - exec:
