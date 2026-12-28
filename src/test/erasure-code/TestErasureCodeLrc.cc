@@ -524,6 +524,19 @@ TEST(ErasureCodeLrc, minimum_to_decode)
       expected_minimum.insert(shard_id_t(4));
       EXPECT_EQ(expected_minimum, minimum);
     }
+    {
+      // Recover 7 from {5, 6, 8}, then 9 from {5, 6, 7, 8}.
+      // The remaining erasures {1, 2, 3} cannot be repaired.
+      const shard_id_set available{shard_id_t(0), shard_id_t(4), shard_id_t(5),
+                                   shard_id_t(6), shard_id_t(8)};
+      shard_id_set want{shard_id_t(9)};
+      shard_id_set minimum;
+      ASSERT_EQ(0, lrc.minimum_to_decode(want, available, minimum));
+      EXPECT_EQ(available, minimum);
+
+      want.insert(shard_id_t(2));
+      EXPECT_EQ(-EIO, lrc.minimum_to_decode(want, available, minimum));
+    }
   }
   // implicit parity required
   {

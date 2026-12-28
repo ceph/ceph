@@ -674,11 +674,9 @@ int ErasureCodeLrc::_minimum_to_decode(const shard_id_set &want_to_read,
     // Exclude shards supplied by the repairs themselves.
     *minimum = inputs & available_chunks;
   } else {
-    // Preserve the fallback policy: require all erasures to be recoverable
-    // and read all available shards.
-    shard_id_set all;
-    all.insert_range(shard_id_t(0), get_chunk_count());
-    if (!walk_layers(all, available_chunks, DecodeMode::iterative,
+    // Read all available shards for indirect repairs. As in decode_chunks(),
+    // unrelated erasures may remain once the requested shards are recovered.
+    if (!walk_layers(want_to_read, available_chunks, DecodeMode::iterative,
                      [](const Layer&, const shard_id_set&) {})) {
       derr << __func__ << " not enough chunks in " << available_chunks
            << " to read " << want_to_read << dendl;
