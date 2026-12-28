@@ -2097,17 +2097,17 @@ struct DemoteResult {
  * exactly where that user may write the object, which is the rule the
  * rest of the tree follows.  A caller with no authenticated user says
  * so by passing {}. */
-static int demote_current_version(const DoutPrefixProvider* dpp,
-				  FSStrategy* fs_strategy,
-				  const nsfs::XattrStrategy* xs,
-				  int parent_fd,
-				  const std::string& leaf,
-				  bool ver_enabled,
-				  DemoteResult& result,
-				  const nsfs::FSIdentity& id,
-				  const nsfs::AccessStrategy* model,
-				  optional_yield y,
-				  const nsfs::XattrStrategy* alt = nullptr)
+static int demote_version_once(const DoutPrefixProvider* dpp,
+			       FSStrategy* fs_strategy,
+			       const nsfs::XattrStrategy* xs,
+			       int parent_fd,
+			       const std::string& leaf,
+			       bool ver_enabled,
+			       DemoteResult& result,
+			       const nsfs::FSIdentity& id,
+			       const nsfs::AccessStrategy* model,
+			       optional_yield y,
+			       const nsfs::XattrStrategy* alt = nullptr)
 {
   ldpp_dout_fmt(dpp, 10, "nsfs: demote enter leaf={} enabled={:d} as={}", leaf,
 			 ver_enabled,
@@ -2184,6 +2184,16 @@ static int demote_current_version(const DoutPrefixProvider* dpp,
   ldpp_dout_fmt(dpp, 10, "nsfs: demote {} -> {} result={}", leaf, ver_name,
 			 (int)sr);
 
+  if (sr == SafeResult::MISMATCH) {
+    /* the entry may be this same file's, of a write that demoted it and then
+     * did not publish:  done, or every write of the name would fail here */
+    struct statx there;
+    if ((nsfs::statx(vfd, ver_name.c_str(), AT_SYMLINK_NOFOLLOW, STATX_INO,
+		     &there) == 0) && (there.stx_ino == cur_stx.stx_ino)) {
+      sr = SafeResult::OK;
+    }
+  }
+
   if (sr == SafeResult::OK) {
     int demoted_fd = openat_as(dpp, id, model, vfd, ver_name.c_str(), O_RDONLY);
     if (demoted_fd >= 0) {
@@ -2224,6 +2234,9 @@ static int demote_current_version(const DoutPrefixProvider* dpp,
     ldpp_dout_fmt(dpp, 4, "version demote failed for {}:  the filesystem "
 			  "denied the writer", leaf);
     return -EACCES;
+  } else if (sr == SafeResult::MISMATCH) {
+    /* replaced since it was looked at, by a writer outside the lock */
+    return -EAGAIN;
   } else if (sr != SafeResult::OK) {
     ldpp_dout_fmt(dpp, 0, "ERROR: version demote failed for {} sr={}", leaf,
 			  (int)sr);
@@ -2231,6 +2244,34 @@ static int demote_current_version(const DoutPrefixProvider* dpp,
   }
 
   return 0;
+}
+
+static int demote_current_version(const DoutPrefixProvider* dpp,
+				  FSStrategy* fs_strategy,
+				  const nsfs::XattrStrategy* xs,
+				  int parent_fd,
+				  const std::string& leaf,
+				  bool ver_enabled,
+				  DemoteResult& result,
+				  const nsfs::FSIdentity& id,
+				  const nsfs::AccessStrategy* model,
+				  optional_yield y,
+				  const nsfs::XattrStrategy* alt = nullptr)
+{
+  for (int attempt = 1;; ++attempt) {
+    const int ret = demote_version_once(dpp, fs_strategy, xs, parent_fd, leaf,
+					ver_enabled, result, id, model, y, alt);
+    if (ret != -EAGAIN) {
+      return ret;
+    }
+    if (attempt >= NSFS_VERSION_RETRIES) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: version demote failed for {}:  it was "
+			    "replaced {} times meanwhile", leaf, attempt);
+      return -ERR_INTERNAL_ERROR;
+    }
+    struct timespec ts = {0, 100000 + (rand() % 500000)};
+    nanosleep(&ts, nullptr);
+  }
 }
 
 /* `.shadow` beside `parent_fd`, made as `.versions` is (n plan D4a):
@@ -2554,6 +2595,23 @@ static void fill_demoted_entry(const std::string& obj_name,
    * that flag is why the entry is rewritten at all */
   bde.flags = rgw_bucket_dir_entry::FLAG_VER;
   set_dir_entry_owner(bde, d.owner_ret, d.owner, bucket_owner);
+}
+
+/* What a change that demoted a version leaves of it in the listing cache.
+ * After the row of the version that is current now, which makes any other of
+ * the name's not current, and before the version lock is let go:  after it,
+ * another request may have deleted the version, and its row would be back. */
+template <typename Cache>
+static void cache_demoted(Cache* bcache, const DoutPrefixProvider* dpp,
+			  const std::string& bucket,
+			  const std::string& obj_name, const DemoteResult& d,
+			  const ACLOwner& bucket_owner)
+{
+  if (d.did_demote) {
+    rgw_bucket_dir_entry bde{};
+    fill_demoted_entry(obj_name, d, bucket_owner, bde);
+    (void) bcache->add_replaced(dpp, bucket, bde);
+  }
 }
 
 static inline int copy_dir_fd(int old_fd)
@@ -3598,6 +3656,23 @@ int FSEnt::make_dir_entry(const DoutPrefixProvider *dpp, optional_yield y,
   if (ret < 0)
     return ret;
 
+  /* The stat may be of the file that had the name before the one that is
+   * open.  A row of both, one's version and the other's size, would stay:
+   * once that version is not current, nothing compares its row again.  An id
+   * made from this very stat says that they are one. */
+  std::string version_id;
+  if (flags & FLAG_LIST_VERSIONS) {
+    version_id = recorded_version_id(get_fd(), xattr_strategy, xattr_fallback);
+    struct statx now;
+    if ((version_id != nsfs_version_id_from_statx(stx)) &&
+	(nsfs::statx(get_fd(), "", AT_EMPTY_PATH, STATX_ALL, &now) == 0) &&
+	S_ISREG(now.stx_mode) &&
+	((now.stx_ino != stx.stx_ino) ||
+	 (statx_mtime_ns(now) != statx_mtime_ns(stx)))) {
+      stx = now;
+    }
+  }
+
   /* A temporary file this gateway just published, under
    * rgw_nsfs_exclusive_access, carries what write_attrs() wrote to it and
    * nothing else, so its row is made from that, named as read_attrs()
@@ -3656,8 +3731,7 @@ int FSEnt::make_dir_entry(const DoutPrefixProvider *dpp, optional_yield y,
   }
 
   if (flags & FLAG_LIST_VERSIONS) {
-    bde.key.instance = recorded_version_id(get_fd(), xattr_strategy,
-					   xattr_fallback);
+    bde.key.instance = version_id;
     bde.flags = rgw_bucket_dir_entry::FLAG_VER |
                 rgw_bucket_dir_entry::FLAG_CURRENT;
     std::string dm_xattr = xattr_strategy->disk_name(RGW_NSFS_ATTR_DELETE_MARKER);
@@ -4427,6 +4501,45 @@ int Directory::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y,
   return -EINVAL;
 }
 
+/* Where a later read of a large directory may start its parts, from the
+ * positions (d_off) of the entries that one read of it gave. */
+struct DirPositions {
+  static constexpr size_t MAX_PARTS = 32;
+
+  size_t split_from;	/* names;  0, no positions are kept */
+  size_t stride{std::max<size_t>(split_from / MAX_PARTS, 1)};
+  size_t count{0};
+  std::vector<int64_t> seen{};		/* every `stride`th */
+
+  void add(int64_t pos) {
+    if (split_from && ((++count % stride) == 0)) {
+      seen.push_back(pos);
+    }
+  }
+  /* of the part of the directory that follows this one */
+  void append(const DirPositions& next) {
+    count += next.count;
+    seen.insert(seen.end(), next.seen.begin(), next.seen.end());
+  }
+  /* none for a small directory, or where positions do not rise */
+  std::vector<int64_t> points() const {
+    std::vector<int64_t> out;
+    if (split_from && (count >= split_from) &&
+	std::ranges::is_sorted(seen, std::ranges::less_equal{},
+			       [](int64_t p) { return uint64_t(p); })) {
+      for (size_t i = 1; i < MAX_PARTS; ++i) {
+	const size_t at = seen.size() * i / MAX_PARTS;
+	if ((at < seen.size()) && seen[at] &&
+	    (out.empty() || (out.back() != seen[at]))) {
+	  out.push_back(seen[at]);
+	}
+      }
+    }
+    return out;
+  }
+};
+
+/* `func` is given each name, and its position too where it takes one */
 template <typename F>
 int Directory::for_each(const DoutPrefixProvider* dpp, const F& func)
 {
@@ -4470,7 +4583,12 @@ int Directory::for_each(const DoutPrefixProvider* dpp, const F& func)
     if (vname == "." || vname == "..")
       continue;
 
-    int r = func(entry->d_name);
+    int r;
+    if constexpr (std::is_invocable_v<const F&, const char*, int64_t>) {
+      r = func(entry->d_name, entry->d_off);
+    } else {
+      r = func(entry->d_name);
+    }
     if (r < 0) {
       ret = r;
       break;
@@ -4903,6 +5021,32 @@ int NooBaaDirectoryObject::link_temp_file(const DoutPrefixProvider* dpp,
   return reject_noobaa_directory_object_change(dpp, parent->get_name());
 }
 
+/* Whether a listing goes on without an entry it could not read:  one that is
+ * gone since its name was read -- the tree changes while it is walked -- or
+ * is no object, or is not the gateway's to read.  Any other error is one of
+ * the walk:  what it has by then is not the listing. */
+static bool listing_skips(const DoutPrefixProvider* dpp, int ret,
+			  const std::string& name, const std::string& dir)
+{
+  switch (-ret) {
+  case ENOENT:
+  case ESTALE:
+  case ENOTDIR:
+  case ELOOP:
+  case EINVAL:
+    ldpp_dout_fmt(dpp, 10, "nsfs: listing skips {} in {}: {}", name, dir,
+			   cpp_strerror(-ret));
+    return true;
+  case EACCES:
+  case EPERM:
+    ldpp_dout_fmt(dpp, 1, "nsfs: listing skips {} in {}, which the gateway "
+			  "cannot read: {}", name, dir, cpp_strerror(-ret));
+    return true;
+  default:
+    return false;
+  }
+}
+
 int Directory::fill_one(const DoutPrefixProvider *dpp, optional_yield y,
 		      const char* name, fill_cache_cb_t &cb, uint32_t flags,
 		      const ACLOwner& bucket_owner,
@@ -4931,17 +5075,12 @@ int Directory::fill_one(const DoutPrefixProvider *dpp, optional_yield y,
     }
   }
 
+  const auto skips = [&](int r) {
+    return listing_skips(dpp, r, name, get_name());
+  };
   int ret = get_ent(dpp, y, name, std::string(), ent);
-  if ((ret == -ENOENT) || (ret == -EINVAL)) {
-    /* Not an object -- a link, or not a file or a directory -- or
-     * removed since readdir returned it.  Ending the walk here would
-     * end the listing here, since the cache keeps what it has. */
-    ldpp_dout_fmt(dpp, 10, "nsfs: listing skips {} in {}: {}", name,
-			   get_name(), cpp_strerror(-ret));
-    return 0;
-  }
   if (ret < 0)
-    return ret;
+    return skips(ret) ? 0 : ret;
 
   ent->stat(dpp);
 
@@ -4955,7 +5094,7 @@ int Directory::fill_one(const DoutPrefixProvider *dpp, optional_yield y,
     ret = ent->make_dir_entry(dpp, y, path_strategy->key_from_name(path_prefix),
 			      flags, bucket_owner, bde);
     if (ret < 0)
-      return ret;
+      return skips(ret) ? 0 : ret;
 
     return cb(dpp, bde);
   }
@@ -4964,7 +5103,7 @@ int Directory::fill_one(const DoutPrefixProvider *dpp, optional_yield y,
     Directory* subdir = static_cast<Directory*>(ent.get());
     ret = subdir->open(dpp);
     if (ret < 0)
-      return ret;
+      return skips(ret) ? 0 : ret;
 
     /* A directory object in NooBaa's format, empty or not:  the
      * directory carries the marker and the object's attributes, so it
@@ -5005,10 +5144,19 @@ int Directory::fill_one(const DoutPrefixProvider *dpp, optional_yield y,
                               sub_prefix, rec);
   }
 
-  ret = ent->fill_cache(dpp, y, cb, flags, bucket_owner, path_prefix, rec);
+  if (ent->get_type() != ObjectType::FILE) {
+    return ent->fill_cache(dpp, y, cb, flags, bucket_owner, path_prefix, rec);
+  }
+  rgw_bucket_dir_entry bde{};
+  file::listing::EntryStat st;
+  ret = ent->build_cache_entry(dpp, y, flags, bucket_owner, path_prefix, bde,
+			       rec ? &st : nullptr);
   if (ret < 0)
-    return ret;
-  return 0;
+    return skips(ret) ? 0 : ret;
+  if (rec) {
+    rec->entry(bde.key.name, st);
+  }
+  return cb(dpp, bde);
 }
 
 /* What a fill thread makes of one name in a directory being filled
@@ -5044,16 +5192,15 @@ void Directory::fill_build(const DoutPrefixProvider* dpp,
   /* no coroutine is this thread's to suspend, and with no identity
    * nothing below asks to */
   std::unique_ptr<FSEnt> ent;
+  const auto failed = [&](int r) {
+    if (!listing_skips(dpp, r, name, get_name())) {
+      out.kind = FillBuilt::Kind::error;
+      out.ret = r;
+    }
+  };
   int ret = get_ent(dpp, null_yield, name, std::string(), ent);
-  if ((ret == -ENOENT) || (ret == -EINVAL)) {
-    /* as fill_one() skips it */
-    ldpp_dout_fmt(dpp, 10, "nsfs: listing skips {} in {}: {}", name,
-			   get_name(), cpp_strerror(-ret));
-    return;
-  }
   if (ret < 0) {
-    out.kind = FillBuilt::Kind::error;
-    out.ret = ret;
+    failed(ret);
     return;
   }
   if (ent->get_type() != ObjectType::FILE) {
@@ -5065,8 +5212,7 @@ void Directory::fill_build(const DoutPrefixProvider* dpp,
   ret = ent->build_cache_entry(dpp, null_yield, flags, bucket_owner,
 			       path_prefix, out.bde, stat ? &out.st : nullptr);
   if (ret < 0) {
-    out.kind = FillBuilt::Kind::error;
-    out.ret = ret;
+    failed(ret);
     return;
   }
   out.kind = FillBuilt::Kind::entry;
@@ -5087,7 +5233,7 @@ int Directory::fill_entries_pooled(const DoutPrefixProvider* dpp,
 				   const ACLOwner& bucket_owner,
 				   const std::string& path_prefix,
 				   file::listing::FillRecorder* rec,
-				   FillPool& pool)
+				   FillPool& pool, DirPositions& positions)
 {
   /* Names to a task:  enough that a task is worth its handoff, few enough
    * that a directory of a few hundred files is read by every thread. */
@@ -5213,7 +5359,8 @@ int Directory::fill_entries_pooled(const DoutPrefixProvider* dpp,
   /* for_each() returns 0 for the callback's limit as for the end of the
    * directory;  this tells them apart */
   bool stopped = false;
-  int ret = for_each(dpp, [&](const char* name) {
+  int ret = for_each(dpp, [&](const char* name, int64_t pos) {
+    positions.add(pos);
     cur->names.emplace_back(name);
     if (cur->names.size() < CHUNK) {
       return 0;
@@ -5338,6 +5485,9 @@ bool Directory::version_row(const DoutPrefixProvider* dpp, optional_yield y,
 
   /* check delete marker */
   int tfd = ::openat(vfd, entry.c_str(), O_RDONLY | O_NOFOLLOW);
+  if ((tfd < 0) && (errno == ENOENT)) {
+    return false;	/* deleted since the stat */
+  }
   if (tfd >= 0) {
     char buf[8];
     std::string dm_xattr = xattr_strategy->disk_name(RGW_NSFS_ATTR_DELETE_MARKER);
@@ -5718,6 +5868,171 @@ int Directory::list_direct_versions(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+int Directory::own_object(const DoutPrefixProvider* dpp, optional_yield y,
+			  uint32_t flags, const ACLOwner& bucket_owner,
+			  const std::string& path_prefix,
+			  std::optional<rgw_bucket_dir_entry>& row)
+{
+  /* as fill_one() makes it, of the marked directory or of the sentinel */
+  PathStrategy::DirectoryObject dobj{};
+  if (!directory_object(dpp, dobj)) {
+    fill_cache_cb_t cb = [&row](const DoutPrefixProvider*,
+				rgw_bucket_dir_entry& bde) {
+      row = bde;
+      return 0;
+    };
+    return fill_one(dpp, y, path_strategy->folder_object_name().c_str(), cb,
+		    flags, bucket_owner, path_prefix, nullptr);
+  }
+  NooBaaDirectoryObject dent(path_strategy->folder_object_name(), this, dobj,
+			     ctx);
+  rgw_bucket_dir_entry bde{};
+  int ret = dent.stat(dpp);
+  if (ret == 0) {
+    ret = dent.make_dir_entry(dpp, y, path_strategy->key_from_name(path_prefix),
+			      flags, bucket_owner, bde);
+  }
+  if (ret < 0) {
+    ldpp_dout_fmt(dpp, 1, "nsfs: not listing the directory object {}:  {}",
+		  path_prefix, cpp_strerror(-ret));
+  } else {
+    row = std::move(bde);
+  }
+  return 0;
+}
+
+int Directory::build_names(const DoutPrefixProvider* dpp, optional_yield y,
+			   uint32_t flags, const ACLOwner& bucket_owner,
+			   const std::string& path_prefix,
+			   std::vector<file::listing::NameRows>& names)
+{
+  using Row = file::listing::NameRows::Row;
+  /* opened here, once:  the threads only use it */
+  int vfd = -1;
+  if (std::ranges::any_of(names, [](const auto& n) {
+	return !n.ids.empty();
+      })) {
+    vfd = ::openat(get_fd(), HIDDEN_VERSIONS_PATH.c_str(),
+		   O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    if ((vfd < 0) && (errno != ENOENT) && (errno != ENOTDIR) &&
+	(errno != ELOOP) && (errno != EACCES)) {
+      return -errno;
+    }
+  }
+  auto close_v = make_scope_guard([vfd] {
+    if (vfd >= 0) {
+      ::close(vfd);
+    }
+  });
+
+  const auto leaf_of = [&](const std::string& key) {
+    std::string fname, ns;
+    rgw_obj_key::parse_index_key(key, &fname, &ns);
+    return fname.substr(std::min(path_prefix.size(), fname.size()));
+  };
+  for (auto& n : names) {
+    if (!path_prefix.empty() && leaf_of(n.name).empty()) {
+      std::optional<rgw_bucket_dir_entry> row;
+      n.ret = own_object(dpp, y, flags, bucket_owner, path_prefix, row);
+      if (row) {
+	n.file = Row{std::move(*row), {}};
+      }
+    }
+  }
+
+  const auto one = [&](size_t i) {
+    auto& n = names[i];
+    try {
+      std::string leaf = leaf_of(n.name);
+      if (leaf.empty()) {
+	leaf = path_strategy->folder_object_name();
+      } else {
+	FillBuilt built;
+	fill_build(dpp, leaf, flags, bucket_owner, path_prefix, true, built);
+	if (built.kind == FillBuilt::Kind::entry) {
+	  n.file = Row{std::move(built.bde), built.st};
+	} else if (built.kind == FillBuilt::Kind::error) {
+	  n.ret = built.ret;
+	  return;
+	}
+      }
+      for (const auto& id : n.ids) {
+	Row row;
+	if ((vfd >= 0) &&
+	    version_row(dpp, null_yield, vfd, fmt::format("{}_{}", leaf, id),
+			leaf.size(), bucket_owner, path_prefix, row.bde)) {
+	  n.versions.push_back(std::move(row));
+	}
+      }
+    } catch (const std::exception&) {
+      n.ret = -EIO;
+    }
+  };
+  FillPool& pool = fill_pool();
+  if ((names.size() > 1) && (pool.size() > 0) &&
+      !nsfs::thread_impersonating()) {
+    pooled_for_each(pool, names.size(), 8, one);
+  } else {
+    for (size_t i = 0; i < names.size(); ++i) {
+      one(i);
+    }
+  }
+  return 0;
+}
+
+int Directory::fill_names(const DoutPrefixProvider* dpp, optional_yield y,
+			  const std::vector<std::string>& names,
+			  fill_cache_cb_t& cb, uint32_t flags,
+			  const ACLOwner& bucket_owner,
+			  const std::string& path_prefix,
+			  file::listing::FillRecorder& rec)
+{
+  /* bounds the rows held ahead of the callback */
+  static constexpr size_t BATCH = 1024;
+
+  FillPool& pool = fill_pool();
+  const bool pooled = (names.size() > 1) && (pool.size() > 0) &&
+    !nsfs::thread_impersonating();
+  int last = 0;
+  std::vector<FillBuilt> built;
+  for (size_t at = 0; at < names.size(); at += built.size()) {
+    built.clear();
+    built.resize(std::min(BATCH, names.size() - at));
+    if (pooled) {
+      pooled_for_each(pool, built.size(), 8, [&](size_t i) {
+	FillBuilt& b = built[i];
+	try {
+	  fill_build(dpp, names[at + i], flags, bucket_owner, path_prefix,
+		     true, b);
+	} catch (const std::exception&) {
+	  b.kind = FillBuilt::Kind::error;
+	  b.ret = -EIO;
+	}
+      });
+    }
+    for (size_t i = 0; i < built.size(); ++i) {
+      const std::string& name = names[at + i];
+      FillBuilt& b = built[i];
+      int ret = 0;
+      if (!pooled || (b.kind == FillBuilt::Kind::walk)) {
+	ret = fill_one(dpp, y, name.c_str(), cb, flags, bucket_owner,
+		       path_prefix, &rec);
+      } else if (b.kind == FillBuilt::Kind::entry) {
+	rec.entry(b.bde.key.name, b.st);
+	ret = cb(dpp, b.bde);
+      } else if (b.kind == FillBuilt::Kind::error) {
+	ret = b.ret;
+      }
+      if (ret < 0) {
+	ldpp_dout_fmt(dpp, 1, "nsfs: listing could not build {}{}: {}",
+		      path_prefix, name, cpp_strerror(-ret));
+	last = ret;
+      }
+    }
+  }
+  return last;
+}
+
 int Directory::list_direct(const DoutPrefixProvider* dpp, optional_yield y,
 			   DirectWalk& w, uint32_t flags,
 			   const ACLOwner& bucket_owner,
@@ -5795,35 +6110,10 @@ int Directory::list_direct(const DoutPrefixProvider* dpp, optional_yield y,
   /* the directory's own object, which sorts before all it holds:  as
    * fill_one() makes it, of the marked directory or of the sentinel */
   if (!path_prefix.empty() && w.wants(dir_key)) {
-    std::vector<rgw_bucket_dir_entry> rows;
-    PathStrategy::DirectoryObject dobj{};
-    if (directory_object(dpp, dobj)) {
-      NooBaaDirectoryObject dent(path_strategy->folder_object_name(), this,
-				 dobj, ctx);
-      rgw_bucket_dir_entry bde{};
-      ret = dent.stat(dpp);
-      if (ret == 0) {
-	ret = dent.make_dir_entry(dpp, y,
-				  path_strategy->key_from_name(path_prefix),
-				  flags, bucket_owner, bde);
-      }
-      if (ret < 0) {
-	ldpp_dout_fmt(dpp, 1, "nsfs: not listing the directory object {}:  {}",
-		      path_prefix, cpp_strerror(-ret));
-      } else {
-	rows.push_back(std::move(bde));
-      }
-    } else {
-      fill_cache_cb_t cb = [&rows](const DoutPrefixProvider*,
-				   rgw_bucket_dir_entry& bde) {
-	rows.push_back(bde);
-	return 0;
-      };
-      ret = fill_one(dpp, y, path_strategy->folder_object_name().c_str(), cb,
-		     flags, bucket_owner, path_prefix, nullptr);
-      if (ret < 0) {
-	return ret;
-      }
+    std::optional<rgw_bucket_dir_entry> row;
+    ret = own_object(dpp, y, flags, bucket_owner, path_prefix, row);
+    if (ret < 0) {
+      return ret;
     }
     if (w.versions) {
       ret = load_names();
@@ -5832,9 +6122,7 @@ int Directory::list_direct(const DoutPrefixProvider* dpp, optional_yield y,
       }
       std::vector<DirectName> dobj_name(1);
       dobj_name[0] = {dir_key, path_strategy->folder_object_name(), true};
-      if (!rows.empty()) {
-	dobj_name[0].current = std::move(rows.front());
-      }
+      dobj_name[0].current = std::move(row);
       while (w.wants(dir_key)) {
 	ret = list_direct_versions(dpp, y, w, flags, bucket_owner, path_prefix,
 				   *names, dobj_name);
@@ -5843,10 +6131,8 @@ int Directory::list_direct(const DoutPrefixProvider* dpp, optional_yield y,
 	}
       }
     } else {
-      for (const auto& bde : rows) {
-	if (!w.emit(bde)) {
-	  return 1;
-	}
+      if (row && !w.emit(*row)) {
+	return 1;
       }
     }
   }
@@ -6045,19 +6331,22 @@ int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
    * running as an identity:  its reads are that identity's, and the fill
    * threads' are the gateway's. */
   FillPool& pool = fill_pool();
+  const size_t split_from = (rec && on_gpfs(get_fd())) ? rec->split_from() : 0;
+  DirPositions positions{split_from}, vpositions{split_from};
   int ret;
   if ((pool.size() > 0) && !nsfs::thread_impersonating()) {
     ret = fill_entries_pooled(dpp, y, cb, flags, bucket_owner, path_prefix,
-			      rec, pool);
+			      rec, pool, positions);
   } else {
-    ret = for_each(dpp, [&](const char *name) {
+    ret = for_each(dpp, [&](const char *name, int64_t pos) {
+      positions.add(pos);
       return fill_one(dpp, y, name, cb, flags, bucket_owner, path_prefix, rec);
     });
   }
 
   if (ret < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: could not list directory {}: {}", get_name(),
-			  cpp_strerror(ret));
+			  cpp_strerror(-ret));
     return ret;
   }
 
@@ -6095,7 +6384,8 @@ int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
       DIR* vdir = fdopendir(vfd);
       if (vdir) {
         struct dirent* de;
-        while ((de = readdir(vdir)) != nullptr) {
+        while ((errno = 0), ((de = readdir(vdir)) != nullptr)) {
+          vpositions.add(de->d_off);
           /* no dot filter:  the parse below rejects ".", ".." and
            * .lock, and filtering on the dot would hide the versions of
            * an object whose own name begins with one */
@@ -6115,13 +6405,26 @@ int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
             break;
           }
         }
+        if ((ret >= 0) && !de && errno) {
+          ret = -errno;
+        }
         closedir(vdir);
+        if ((ret < 0) && (ret != -EAGAIN)) {
+          ldpp_dout_fmt(dpp, 0, "ERROR: could not list the versions in {}: {}",
+				get_name(), cpp_strerror(-ret));
+          return ret;
+        }
       } else {
         ::close(vfd);
+        return -ENOMEM;
       }
     }
   }
 
+  if (split_from) {
+    rec->positions(index_name(path_prefix), positions.points(),
+		   vpositions.points());
+  }
   return 0;
 }
 
@@ -9204,7 +9507,7 @@ public:
 		  const fu2::unique_function<
 		    bool(const rgw_bucket_dir_entry&) const>& each_func,
 		  size_t expect, std::string* skip_to,
-		  bool versions) override {
+		  bool versions, uint64_t began) override {
     int ret = bucket_fd(dpp, b);
     if (ret < 0) {
       return ret;
@@ -9222,7 +9525,7 @@ public:
 		       .prov_ns = std::chrono::duration_cast<
 			 std::chrono::nanoseconds>(
 			   provisional_interval()).count(),
-		       .began = file::listing::revalidation_seq(),
+		       .began = began,
 		       .settle = [cache = driver->get_bucket_cache(),
 				  name = b->get_name(),
 				  by = ceph::coarse_mono_clock::now() +
@@ -9289,19 +9592,88 @@ public:
 	       const std::string& prefix, const std::vector<int64_t>* from,
 	       size_t split_from,
 	       file::listing::ChildNames& children) override {
-    static constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    static constexpr size_t MAX_PARTS = 32;
     const int fd = bucket_fd(dpp, b);
     if (fd < 0) {
       return fd;
     }
     hold(dpp);
     const std::string path = path_of(prefix);
-    const int dfd = ::openat(fd, path.c_str(), FLAGS);
+    const int dfd = ::openat(fd, path.c_str(), READ_FLAGS);
     if (dfd < 0) {
       return ((errno == ENOENT) || (errno == ENOTDIR) || (errno == ELOOP))
 	? -ENOENT : -errno;
     }
+    const std::string iprefix = iprefix_of(path);
+    const auto& rn = driver->get_reserved_names();
+    return read_names(dpp, b, path, dfd, from, split_from, children,
+		      [&](int pfd, const struct dirent64* de, auto& out) {
+      add_child(pfd, de, iprefix, rn, out);
+    });
+  }
+
+  int read_versions(const DoutPrefixProvider* dpp, optional_yield,
+		    NSFSBucket* b, const std::string& prefix,
+		    const std::vector<int64_t>* from, size_t split_from,
+		    file::listing::ChildNames& versions) override {
+    const int fd = bucket_fd(dpp, b);
+    if (fd < 0) {
+      return fd;
+    }
+    hold(dpp);
+    const std::string dir = path_of(prefix);
+    const std::string path = fmt::format("{}/{}", dir,
+					 HIDDEN_VERSIONS_PATH);
+    const int vfd = ::openat(fd, path.c_str(), READ_FLAGS);
+    if (vfd < 0) {
+      versions.chunks.resize(1);
+      /* the fill lists none where it cannot open it */
+      return ((errno == ENOENT) || (errno == ENOTDIR) || (errno == ELOOP) ||
+	      (errno == EACCES)) ? 0 : -errno;
+    }
+    const std::string iprefix = iprefix_of(dir);
+    const auto* paths = b->get_dir()->get_path_strategy();
+    return read_names(dpp, b, path, vfd, from, split_from, versions,
+		      [&](int, const struct dirent64* de, auto& out) {
+      const std::string_view entry{de->d_name};
+      const auto leaf_len = nsfs::version_entry_leaf(entry);
+      if (!leaf_len) {
+	return;
+      }
+      /* the key of its row, as Directory::version_row() has it */
+      const std::string_view leaf = entry.substr(0, *leaf_len);
+      std::string key;
+      if (paths->names_directory_object(leaf)) {
+	if (iprefix.empty()) {
+	  return;
+	}
+      } else if (iprefix.empty() && leaf.starts_with('_')) {
+	key = nsfs::index_name(std::string{leaf});
+      } else {
+	key = leaf;
+      }
+      key += '\0';
+      key += entry.substr(*leaf_len + 1);
+      out.add(iprefix, key, false);
+    });
+  }
+
+private:
+  static constexpr int READ_FLAGS =
+    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
+  /* a name's index key is the directory's and the name, but that a leading
+   * '_' in the bucket's own directory is escaped */
+  static std::string iprefix_of(const std::string& path) {
+    return (path == ".") ? std::string{} : nsfs::index_name(path + "/");
+  }
+
+  /* The names in the directory open at `dfd`, which this closes:  each goes
+   * to `add`, on any thread, with the chunk that it is for. */
+  template <typename Add>
+  int read_names(const DoutPrefixProvider* dpp, NSFSBucket* b,
+		 const std::string& path, int dfd,
+		 const std::vector<int64_t>* from, size_t split_from,
+		 file::listing::ChildNames& children, const Add& add) {
     std::vector<int> fds{dfd};
     auto close_fds = make_scope_guard([&fds] {
       for (const int f : fds) {
@@ -9316,7 +9688,7 @@ public:
     const bool splits = nsfs::on_gpfs(dfd);
     if (splits && from && (nsfs::fill_pool().size() > 1)) {
       while (fds.size() <= from->size()) {
-	const int f = ::openat(dfd, ".", FLAGS);
+	const int f = ::openat(dfd, ".", READ_FLAGS);
 	if (f < 0) {
 	  break;
 	}
@@ -9331,19 +9703,12 @@ public:
     }
 
     struct Part {
-      std::vector<int64_t> positions;
-      size_t count{0};
+      nsfs::DirPositions positions;
       bool rising{true};
       int ret{0};
     };
-    std::vector<Part> parts(fds.size());
+    std::vector<Part> parts(fds.size(), Part{{split_from}});
     children.chunks.resize(fds.size());
-    /* a name's index key is the directory's and the name, but that a leading
-     * '_' in the bucket's own directory is escaped */
-    const std::string iprefix = (path == ".") ? std::string{}
-      : nsfs::index_name(path + "/");
-    const auto& rn = driver->get_reserved_names();
-    const size_t stride = std::max<size_t>(split_from / MAX_PARTS, 1);
 
     const auto read_part = [&](size_t i) {
       static constexpr size_t READ_SIZE = 65536;
@@ -9368,12 +9733,10 @@ public:
 	    buf.get() + pos);
 	  pos += de->d_reclen;
 	  const uint64_t at = de->d_off;
-	  p.rising = p.rising && ((at > last) || (!i && !p.count));
+	  p.rising = p.rising && ((at > last) || (!i && !p.positions.count));
 	  last = at;
-	  if ((++p.count % stride) == 0) {
-	    p.positions.push_back(de->d_off);
-	  }
-	  add_child(fds[i], de, iprefix, rn, out);
+	  p.positions.add(de->d_off);
+	  add(fds[i], de, out);
 	  if (end && (at >= end)) {
 	    return;
 	  }
@@ -9389,7 +9752,7 @@ public:
 	ldpp_dout_fmt(dpp, 1, "nsfs: reading {}/{} in parts failed, reading it "
 			      "whole", b->get_name(), path);
 	children.chunks.assign(1, {});
-	parts.assign(1, {});
+	parts.assign(1, Part{{split_from}});
 	if (::lseek(dfd, 0, SEEK_SET) < 0) {
 	  return -errno;
 	}
@@ -9399,31 +9762,20 @@ public:
       read_part(0);
     }
 
-    size_t count = 0;
-    std::vector<int64_t> positions;
+    nsfs::DirPositions positions{split_from};
     for (const Part& p : parts) {
       if (p.ret < 0) {
 	return p.ret;
       }
-      count += p.count;
-      positions.insert(positions.end(), p.positions.begin(),
-		       p.positions.end());
+      positions.append(p.positions);
     }
-    if (splits && (count >= split_from) &&
-	std::ranges::is_sorted(positions, std::ranges::less_equal{},
-			       [](int64_t p) { return uint64_t(p); })) {
-      for (size_t i = 1; i < MAX_PARTS; ++i) {
-	const size_t at = positions.size() * i / MAX_PARTS;
-	if ((at < positions.size()) && positions[at] &&
-	    (children.positions.empty() ||
-	     (children.positions.back() != positions[at]))) {
-	  children.positions.push_back(positions[at]);
-	}
-      }
+    if (splits) {
+      children.positions = positions.points();
     }
     return 0;
   }
 
+public:
   /* a directory's entry, where listings show it */
   static void add_child(int dfd, const struct dirent64* de,
 			const std::string& iprefix,
@@ -9519,39 +9871,69 @@ public:
     }
   }
 
-  int build(const DoutPrefixProvider* dpp, optional_yield y, NSFSBucket* b,
-	    const std::string& prefix,
-	    const std::vector<std::string>& children,
-	    nsfs::fill_cache_cb_t& cb,
-	    file::listing::FillRecorder& rec) override {
+  /* the directory at `prefix`, reached as the fill reaches it, and the path
+   * its names have before them */
+  static int open_dir(const DoutPrefixProvider* dpp, optional_yield y,
+		      NSFSBucket* b, const std::string& prefix,
+		      std::vector<std::unique_ptr<nsfs::FSEnt>>& chain,
+		      nsfs::Directory*& dir, std::string& fprefix) {
     int ret = bucket_fd(dpp, b);
     if (ret < 0) {
       return ret;
     }
     hold(dpp);
-    /* the directory holding the children, reached as the fill reaches it */
-    nsfs::Directory* dir = b->get_dir();
-    std::vector<std::unique_ptr<nsfs::FSEnt>> chain;
+    dir = b->get_dir();
     const std::string path = path_of(prefix);
-    const std::string fprefix = (path == ".") ? std::string{} : path + "/";
-    if (path != ".") {
-      for (auto part : ceph::split(path, "/")) {
-	std::unique_ptr<nsfs::FSEnt> ent;
-	ret = dir->get_ent(dpp, y, std::string{part}, std::string(), ent);
-	if (ret < 0) {
-	  return ret;
-	}
-	if (ent->get_type() != nsfs::ObjectType::DIRECTORY) {
-	  return -ENOENT;
-	}
-	auto* next = static_cast<nsfs::Directory*>(ent.get());
-	ret = next->open(dpp);
-	if (ret < 0) {
-	  return ret;
-	}
-	chain.push_back(std::move(ent));
-	dir = next;
+    if (path == ".") {
+      return 0;
+    }
+    fprefix = path + "/";
+    for (auto part : ceph::split(path, "/")) {
+      std::unique_ptr<nsfs::FSEnt> ent;
+      ret = dir->get_ent(dpp, y, std::string{part}, std::string(), ent);
+      if (ret < 0) {
+	return ret;
       }
+      if (ent->get_type() != nsfs::ObjectType::DIRECTORY) {
+	return -ENOENT;
+      }
+      auto* next = static_cast<nsfs::Directory*>(ent.get());
+      ret = next->open(dpp);
+      if (ret < 0) {
+	return ret;
+      }
+      chain.push_back(std::move(ent));
+      dir = next;
+    }
+    return 0;
+  }
+
+  int build_names(const DoutPrefixProvider* dpp, optional_yield y,
+		  NSFSBucket* b, const std::string& prefix,
+		  std::vector<file::listing::NameRows>& names) override {
+    std::vector<std::unique_ptr<nsfs::FSEnt>> chain;
+    nsfs::Directory* dir;
+    std::string fprefix;
+    const int ret = open_dir(dpp, y, b, prefix, chain, dir, fprefix);
+    if (ret == -ENOENT) {
+      return 0;		/* and with it what it held */
+    }
+    return (ret < 0) ? ret
+      : dir->build_names(dpp, y, nsfs::FSEnt::FLAG_LIST_VERSIONS,
+			 b->default_object_owner(dpp, y), fprefix, names);
+  }
+
+  int build(const DoutPrefixProvider* dpp, optional_yield y, NSFSBucket* b,
+	    const std::string& prefix,
+	    const std::vector<std::string>& children,
+	    nsfs::fill_cache_cb_t& cb,
+	    file::listing::FillRecorder& rec) override {
+    std::vector<std::unique_ptr<nsfs::FSEnt>> chain;
+    nsfs::Directory* dir;
+    std::string fprefix;
+    int ret = open_dir(dpp, y, b, prefix, chain, dir, fprefix);
+    if (ret < 0) {
+      return ret;
     }
 
     uint32_t flags = nsfs::FSEnt::FLAG_NONE;
@@ -9559,7 +9941,8 @@ public:
       flags |= nsfs::FSEnt::FLAG_LIST_VERSIONS;
     }
     const ACLOwner& owner = b->default_object_owner(dpp, y);
-    int last = 0;
+    std::vector<std::string> leaves;
+    leaves.reserve(children.size());
     for (const auto& child : children) {
       std::string fname, ns;
       rgw_obj_key::parse_index_key(child, &fname, &ns);
@@ -9570,15 +9953,9 @@ public:
       if (leaf.empty() || (leaf.find('/') != std::string::npos)) {
 	continue;
       }
-      ret = dir->fill_one(dpp, y, leaf.c_str(), cb, flags, owner, fprefix,
-			  &rec);
-      if (ret < 0) {
-	ldpp_dout_fmt(dpp, 1, "nsfs: listing could not build {}: {}", child,
-		      cpp_strerror(-ret));
-	last = ret;
-      }
+      leaves.push_back(std::move(leaf));
     }
-    return last;
+    return dir->fill_names(dpp, y, leaves, cb, flags, owner, fprefix, rec);
   }
 
   int stat_entry(const DoutPrefixProvider* dpp, optional_yield, NSFSBucket* b,
@@ -9810,6 +10187,26 @@ if (max <= 0) {
     return 0;
   }
 
+  /* which listing this is a page of (Traversals) */
+  auto& traversals = driver->get_bucket_cache()->traversals;
+  const auto place = [&](const rgw_obj_key& at) {
+    const std::string_view instance = (at.instance == "null")
+      ? std::string_view{} : std::string_view{at.instance};
+    std::string p = get_key().get_key();
+    for (const std::string_view part : {
+	std::string_view{params.ns}, std::string_view{params.prefix},
+	std::string_view{params.delim},
+	std::string_view{params.list_versions ? "v" : ""},
+	std::string_view{at.name}, instance}) {
+      p += '\0';
+      p += part;
+    }
+    return p;
+  };
+  const uint64_t began = marker_key.empty()
+    ? file::listing::revalidation_seq()
+    : traversals.goes_on(place(marker_key));
+
   //params.list_versions
   int ret = driver->get_bucket_cache()->list_bucket(
     dpp, y, this, seek, [&](const rgw_bucket_dir_entry& bde) -> bool
@@ -9947,7 +10344,10 @@ if (max <= 0) {
         }
         return true;
     }, size_t(max) + 1 /* and the marker's */, &skip_to,
-    params.list_versions);
+    params.list_versions, began);
+  if ((ret >= 0) && results.is_truncated) {
+    traversals.ended(place(results.next_marker), began);
+  }
 
   if (ret < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: could not list bucket {}: {}", get_name(),
@@ -14575,7 +14975,9 @@ int NSFSObject::copy_object(const ACLOwner& owner,
       return ret;
     }
   }
-  vlock.reset();
+  /* The version lock is held until the copy has its version id and the
+   * cache its rows:  a write that demoted it before would file it as the
+   * null version. */
   const auto own = driver->get_bucket_cache()->own_changes.begin(db->get_name());
   const auto source_type = ent->get_type();
   dobj->set_access(identity, /*ro=*/false);
@@ -14732,18 +15134,6 @@ int NSFSObject::copy_object(const ACLOwner& owner,
     auto* bcache = driver->get_bucket_cache();
     std::string obj_name = dobj->get_key().get_index_key_name();
 
-    if (demote.did_demote) {
-      cls_rgw_obj_key old_key;
-      old_key.name = obj_name;
-      old_key.instance = demote.demoted_ver_id;
-      bcache->remove_entry(dpp, db->get_name(), old_key);
-
-      rgw_bucket_dir_entry dem_bde{};
-      fill_demoted_entry(obj_name, demote, db->default_object_owner(dpp, y),
-			 dem_bde);
-      bcache->add_entry(dpp, db->get_name(), dem_bde);
-    }
-
     rgw_bucket_dir_entry new_bde{};
     new_bde.key.name = obj_name;
     new_bde.key.instance = new_ver_id;
@@ -14770,6 +15160,8 @@ int NSFSObject::copy_object(const ACLOwner& owner,
                           acl_owner, db->default_object_owner(dpp, y));
     }
     bcache->add_entry(dpp, db->get_name(), new_bde);
+    cache_demoted(bcache, dpp, db->get_name(), obj_name, demote,
+		  db->default_object_owner(dpp, y));
   } else if (dobj->get_fsent()) {
     /* An unversioned destination needs its entry too.
      *
@@ -15563,11 +15955,12 @@ int NSFSObject::NSFSFSIOObject::publish(const DoutPrefixProvider* dpp, uint32_t 
    * non-current.  Declared inside the block it was discarded, so nothing
    * could -- and two NFS writes left two entries flagged current. */
   DemoteResult demote;
+  std::unique_ptr<VersionLockHandle> vlock;	/* until the cache has it */
   if (binfo.versioned() && parent_fd >= 0) {
-    auto vlock = version_lock_recovering(dpp, driver,
-					src_obj->xattr_strategy(),
-					bucket->get_name(), parent_fd,
-					identity);
+    vlock = version_lock_recovering(dpp, driver,
+				    src_obj->xattr_strategy(),
+				    bucket->get_name(), parent_fd,
+				    identity);
 
     /* as the handle's identity, which links the current object as an
      * S3 overwrite's demote does (n plan D4a) */
@@ -15680,19 +16073,9 @@ int NSFSObject::NSFSFSIOObject::publish(const DoutPrefixProvider* dpp, uint32_t 
        * a while because the first listing of a bucket fills from the store,
        * which derives the flags correctly and repairs it -- so only a reader
        * that got there after the cache was already filled ever saw it. */
-      if (demote.did_demote) {
-	std::string obj_name = src_obj->get_key().get_index_key_name();
-
-	cls_rgw_obj_key old_key;
-	old_key.name = obj_name;
-	old_key.instance = demote.demoted_ver_id;
-	bcache->remove_entry(dpp, bucket->get_name(), old_key);
-
-	rgw_bucket_dir_entry dem_bde{};
-	fill_demoted_entry(obj_name, demote,
-			   bucket->default_object_owner(dpp, null_yield), dem_bde);
-	bcache->add_entry(dpp, bucket->get_name(), dem_bde);
-      }
+      cache_demoted(bcache, dpp, bucket->get_name(),
+		    src_obj->get_key().get_index_key_name(), demote,
+		    bucket->default_object_owner(dpp, null_yield));
     }
   }
 
@@ -18296,7 +18679,12 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
     return ret;
   }
 
-  if (has_cond) {
+  /* what the request's conditions, if any, make of the current version:
+   * nullopt to go on */
+  const auto conditions = [&](int ret) -> std::optional<int> {
+    if (!has_cond) {
+      return std::nullopt;
+    }
     if (ret == -ENOENT && source->dm_version_id.empty()) {
       return 0;
     }
@@ -18322,6 +18710,10 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
         return r;
       }
     }
+    return std::nullopt;
+  };
+  if (const auto r = conditions(ret)) {
+    return *r;
   }
 
   /* a key that names a directory has no object, and none can be
@@ -18348,6 +18740,12 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
     dm_leaf = ent->get_name();
   }
 
+  const auto close_dup = [](int* fd) {
+    ::close(*fd);
+    delete fd;
+  };
+  /* parent_fd, where it is this function's */
+  std::unique_ptr<int, decltype(close_dup)> parent_dup{nullptr, close_dup};
   std::vector<std::unique_ptr<nsfs::Directory>> dm_chain;
   if (parent_fd < 0) {
     /* current doesn't exist — resolve path just to get the parent dir */
@@ -18382,6 +18780,44 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
   auto vlock = version_lock_recovering(dpp, source->driver, source->xattr_strategy(),
 				       source->get_bucket()->get_name(),
 				       parent_fd, identity);
+
+  /* The object was looked at before the lock was waited for.  Where another
+   * request has written, replaced or deleted it since, it is that one that
+   * this delete is of:  a marker beside an object that nothing demoted
+   * leaves the object current. */
+  {
+    struct statx now;
+    const bool there = (nsfs::statx(parent_fd, dm_leaf.c_str(),
+				    AT_SYMLINK_NOFOLLOW,
+				    STATX_TYPE | STATX_INO | STATX_MTIME,
+				    &now) == 0) && S_ISREG(now.stx_mode);
+    const bool was = (ret == 0) && ent && ent->exists();
+    if ((there != was) ||
+	(there && ((now.stx_ino != ent->get_stx().stx_ino) ||
+		   (statx_mtime_ns(now) != statx_mtime_ns(ent->get_stx()))))) {
+      /* the directory is the entry's, which goes */
+      const int fd = ::fcntl(parent_fd, F_DUPFD_CLOEXEC, 0);
+      if (fd < 0) {
+	const int err = errno;
+	::close(vfd);
+	return -err;
+      }
+      parent_fd = fd;
+      parent_dup.reset(new int{fd});
+      source->clear_instance();
+      source->ent.reset();
+      ret = source->stat(dpp);
+      if (denied(ret)) {
+	::close(vfd);
+	return ret;
+      }
+      ent = source->get_fsent();
+      if (const auto r = conditions(ret)) {
+	::close(vfd);
+	return *r;
+      }
+    }
+  }
 
   /* determine if current is a null version */
   bool cur_is_null = false;
@@ -18420,8 +18856,7 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
     }
   }
 
-  std::string demoted_ver_id;
-  bool did_demote = false;
+  DemoteResult demoted;
 
   /* demote current to .versions/ with retry on CAS mismatch;
    * skip when suspended and current is null (S3: replace null version) */
@@ -18494,6 +18929,9 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
             return dfd;
           }
           const int r = fsetxattr_as(dpp, as, dfd, ts_x, now_ms, y);
+          demoted.etag = etag_from_fd(dfd, source->xattr_strategy());
+          demoted.owner_ret = owner_from_fd(dfd, source->xattr_strategy(),
+                                            demoted.owner);
           ::close(dfd);
           return r;
         }, y);
@@ -18514,8 +18952,9 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
                       cur_mtime, cur_ino, y, as);
           return (ur == SafeResult::DENIED) ? -EACCES : 0;
         }, y);
-        demoted_ver_id = cur_ver_id;
-        did_demote = true;
+        demoted.demoted_ver_id = cur_ver_id;
+        demoted.stx = cur_stx;
+        demoted.did_demote = true;
         break;
       }
       if (sr == SafeResult::DENIED) {
@@ -18681,48 +19120,9 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
 
   ::close(vfd);
 
-  /* surgical cache update: demoted current → non-current, add delete marker */
+  /* surgical cache update: add delete marker, demoted current → non-current */
   auto* bcache = source->driver->get_bucket_cache();
   std::string obj_name = source->get_key().get_index_key_name();
-
-  if (did_demote) {
-    /* remove old current entry, add non-current entry */
-    cls_rgw_obj_key old_key;
-    old_key.name = obj_name;
-    old_key.instance = demoted_ver_id;
-    bcache->remove_entry(dpp, b->get_name(), old_key);
-
-    rgw_bucket_dir_entry dem_bde{};
-    dem_bde.key.name = obj_name;
-    dem_bde.key.instance = demoted_ver_id;
-    dem_bde.ver.pool = 1;
-    dem_bde.ver.epoch = 1;
-    dem_bde.exists = true;
-    dem_bde.meta.category = RGWObjCategory::Main;
-    dem_bde.meta.size = ent->get_stx().stx_size;
-    dem_bde.meta.accounted_size = ent->get_stx().stx_size;
-    dem_bde.meta.mtime = from_statx_timestamp(ent->get_stx().stx_mtime);
-    dem_bde.meta.storage_class = RGW_STORAGE_CLASS_STANDARD;
-    {
-      /* its own digest, as HEAD reports it;  the synthesized change
-       * token is for objects that carry no etag */
-      bufferlist etag_bl;
-      if (rgw::sal::get_attr(source->get_attrs(), RGW_ATTR_ETAG, etag_bl)) {
-	dem_bde.meta.etag = etag_bl.to_str();
-      } else {
-	dem_bde.meta.etag = synthesize_etag(ent->get_stx());
-      }
-    }
-    dem_bde.flags = rgw_bucket_dir_entry::FLAG_VER;
-    {
-      ACLOwner acl_owner;
-      set_dir_entry_owner(dem_bde,
-                          source->xattr_strategy()->object_owner(
-                              source->get_attrs(), acl_owner),
-                          acl_owner, b->default_object_owner(dpp, y));
-    }
-    bcache->add_entry(dpp, b->get_name(), dem_bde);
-  }
 
   if (!result.version_id.empty()) {
     /* add delete marker entry */
@@ -18759,6 +19159,8 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
     }
     bcache->add_entry(dpp, b->get_name(), dm_bde);
   }
+  cache_demoted(bcache, dpp, b->get_name(), obj_name, demoted,
+		b->default_object_owner(dpp, y));
 
   return 0;
   } /* versioned delete without versionId */
@@ -19541,10 +19943,11 @@ int NSFSMultipartUpload::complete(const DoutPrefixProvider *dpp,
   DemoteResult demote;
   auto own = driver->get_bucket_cache()->own_changes.begin(pb->get_name());
 
+  std::unique_ptr<VersionLockHandle> vlock;	/* until the cache has it */
   if (versioned && leaf_fd >= 0) {
-    auto vlock = version_lock_recovering(dpp, driver, xattr_strategy(),
-					target_obj->get_bucket()->get_name(),
-					leaf_fd, identity);
+    vlock = version_lock_recovering(dpp, driver, xattr_strategy(),
+				    target_obj->get_bucket()->get_name(),
+				    leaf_fd, identity);
 
     int dret = demote_current_version(dpp, driver->get_fs_strategy(),
 			   xattr_strategy(),
@@ -19611,18 +20014,6 @@ int NSFSMultipartUpload::complete(const DoutPrefixProvider *dpp,
       auto* bcache = driver->get_bucket_cache();
       std::string obj_name = target_obj->get_key().get_index_key_name();
 
-      if (demote.did_demote) {
-        cls_rgw_obj_key old_key;
-        old_key.name = obj_name;
-        old_key.instance = demote.demoted_ver_id;
-        bcache->remove_entry(dpp, pb->get_name(), old_key);
-
-        rgw_bucket_dir_entry dem_bde{};
-        fill_demoted_entry(obj_name, demote, pb->default_object_owner(dpp, y),
-                           dem_bde);
-        bcache->add_entry(dpp, pb->get_name(), dem_bde);
-      }
-
       rgw_bucket_dir_entry new_bde{};
       new_bde.key.name = obj_name;
       new_bde.key.instance = new_ver_id;
@@ -19662,8 +20053,11 @@ int NSFSMultipartUpload::complete(const DoutPrefixProvider *dpp,
                             acl_owner, pb->default_object_owner(dpp, y));
       }
       bcache->add_entry(dpp, pb->get_name(), new_bde);
+      cache_demoted(bcache, dpp, pb->get_name(), obj_name, demote,
+		    pb->default_object_owner(dpp, y));
     }
   }
+  vlock.reset();
 
   /* non-versioned: update bucket listing cache after rename */
   if (!versioned && leaf_fd >= 0) {
@@ -20793,6 +21187,7 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
   auto own = driver->get_bucket_cache()->own_changes.begin(b->get_name());
 
   /* versioned PUT: demote current version to .versions/ before publishing */
+  std::unique_ptr<VersionLockHandle> vlock;	/* until the cache has it */
   if (versioned) {
     nsfs::Directory* parent = obj->get_fsent()
       ? obj->get_fsent()->get_parent() : nullptr;
@@ -20807,12 +21202,12 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
     }
 
     if (parent_fd >= 0) {
-      auto vlock = version_lock_recovering(dpp, driver,
-					  static_cast<NSFSBucket*>(
-					    obj->get_bucket())
-					      ->xattr_strategy(),
-					  obj->get_bucket()->get_name(),
-					  parent_fd, identity);
+      vlock = version_lock_recovering(dpp, driver,
+				      static_cast<NSFSBucket*>(
+					obj->get_bucket())
+					  ->xattr_strategy(),
+				      obj->get_bucket()->get_name(),
+				      parent_fd, identity);
 
       int dret = demote_current_version(dpp, driver->get_fs_strategy(),
 					obj->xattr_strategy(),
@@ -20853,20 +21248,12 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
   /* versioned PUT: link_temp_file already set the version_id xattr,
    * set_instance, and added the new current cache entry; handle the
    * demoted entry here */
-  if (versioned && demote.did_demote) {
-    auto* bcache = driver->get_bucket_cache();
-    std::string obj_name = obj->get_key().get_index_key_name();
-
-    cls_rgw_obj_key old_key;
-    old_key.name = obj_name;
-    old_key.instance = demote.demoted_ver_id;
-    bcache->remove_entry(rctx.dpp, b->get_name(), old_key);
-
-    rgw_bucket_dir_entry dem_bde{};
-    fill_demoted_entry(obj_name, demote,
-		       b->default_object_owner(rctx.dpp, rctx.y), dem_bde);
-    bcache->add_entry(rctx.dpp, b->get_name(), dem_bde);
+  if (versioned) {
+    cache_demoted(driver->get_bucket_cache(), rctx.dpp, b->get_name(),
+		  obj->get_key().get_index_key_name(), demote,
+		  b->default_object_owner(rctx.dpp, rctx.y));
   }
+  vlock.reset();
 
   own.done();
 

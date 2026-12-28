@@ -782,6 +782,8 @@ class TestDriver : public NSFSDriver
 {
 public:
   std::string driver_base;
+  /* where its cache is, if not there:  a second gateway's is its own */
+  std::string cache_dir;
 
   TestDriver(std::string _base_path) : NSFSDriver(nullptr), driver_base(_base_path)
   { }
@@ -804,7 +806,8 @@ public:
 	   uint64_t mp_entries = 16, uint64_t mp_lanes = 2,
 	   uint64_t mp_parts = 2, uint64_t mp_budget = 64)
   {
-    std::string cache_base = driver_base + "/cache";
+    std::string cache_base =
+      cache_dir.empty() ? driver_base + "/cache" : cache_dir;
     base_path_ = driver_base + "/root";
 
     /* A database of this test's own.
@@ -9551,6 +9554,9 @@ TEST_F(NSFSBucketTest, AnOutsideChangeAfterAnRGWWriteIsListedAtOnce)
 
   put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "kept", "kept",
 	     "text/plain");
+  /* past the clock tick of the PUT:  a change within it leaves the
+   * directory the same mtime, and shows once the interval is over */
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   ASSERT_TRUE(sf::remove(bucket_path() / "seen"));
   sideload(bucket_path(), "after.txt", "after");
   const auto keys = listed(bucket.get(), env->dpp);
@@ -9651,6 +9657,8 @@ TEST_F(NSFSBucketTest, AStoredChecksumIsReturnedOnlyWhileItsFileIsUnchanged)
   EXPECT_TRUE(read_attrs_of(bucket.get(), env->dpp, "ck")
 	      .contains(RGW_ATTR_CKSUM)) << "an unchanged file lost its checksum";
 
+  /* past the clock tick of the PUT, whose mtime it would have */
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   sideload(bucket_path(), "ck", "rewritten outside");
   EXPECT_FALSE(read_attrs_of(bucket.get(), env->dpp, "ck")
 	       .contains(RGW_ATTR_CKSUM))
@@ -9712,10 +9720,14 @@ TEST_F(NSFSBucketTest, ARacilyRecordedDirectoryIsReadAgain)
 {
   put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "seen", "seen",
 	     "text/plain");
-  /* listed at once:  the fill records the directory within the margin */
-  ASSERT_TRUE(listed(bucket.get(), env->dpp).contains("seen"));
-
+  /* the fill records the directory within the margin, however long after
+   * the PUT it runs:  the mtime is made one ahead of the clock */
   struct stat st{};
+  ASSERT_EQ(::stat(bucket_path().c_str(), &st), 0);
+  st.st_mtim.tv_sec += 3600;
+  const struct timespec ahead[2] = {st.st_atim, st.st_mtim};
+  ASSERT_EQ(::utimensat(AT_FDCWD, bucket_path().c_str(), ahead, 0), 0);
+  ASSERT_TRUE(listed(bucket.get(), env->dpp).contains("seen"));
   ASSERT_EQ(::stat(bucket_path().c_str(), &st), 0);
   ASSERT_TRUE(sf::remove(bucket_path() / "seen"));
   const struct timespec times[2] = {st.st_atim, st.st_mtim};
@@ -25083,7 +25095,7 @@ protected:
     std::map<std::string, std::string> out;
     rgw::sal::Bucket::ListParams params;
     params.list_versions = versions;
-    const int max = versions ? 10000 : 100;
+    const int max = versions ? 1000000 : 100;
     for (int page = 0; page < 1000; ++page) {
       rgw::sal::Bucket::ListResults results;
       const int ret = bucket->list(env->dpp, params, max, results, null_yield);
@@ -25205,6 +25217,55 @@ TEST_F(NSFSFillThreadsTest, TheFillThreadsRevalidateWhatTheWalkDoes)
   EXPECT_EQ(rows(false), pooled);
   ASSERT_NO_FATAL_FAILURE(restart());
   EXPECT_EQ(rows(false), pooled);
+}
+
+/* What others added to a directory since the fill is read on the fill
+ * threads, and listed as a fill would have it:  more files than are built
+ * at a time, objects with attributes, directories beside them, and what is
+ * not an object. */
+TEST_F(NSFSFillThreadsTest, TheFillThreadsReadWhatOthersAdded)
+{
+  ConfSetting on("rgw_nsfs_listing_revalidate", "true");
+  sideload(bucket_path(), "d/first", "x");
+  ASSERT_NO_FATAL_FAILURE(start_fill_threads(8));
+  ASSERT_NO_FATAL_FAILURE(restart());
+  ASSERT_EQ(rows(false).size(), 1u);
+  auto* bc = driver->get_bucket_cache();
+  const uint64_t read = bc->reconcile_count;
+
+  {
+    /* another gateway, with a cache of its own */
+    TestDriver driver2{bp};
+    driver2.cache_dir = bp / "cache2";
+    sf::create_directories(bp / "cache2");
+    ASSERT_EQ(driver2.init(env->dpp), 0);
+    std::unique_ptr<rgw::sal::Bucket> bucket2;
+    ASSERT_EQ(driver2.load_bucket(env->dpp, rgw_bucket{"", testname}, &bucket2,
+				  null_yield), 0);
+    for (int i = 0; i < 60; ++i) {
+      put_object(&driver2, bucket2.get(), env->dpp, acl_owner,
+		 fmt::format("d/obj{:02}", i), std::string(i + 1, 'x'),
+		 "text/plain");
+    }
+  }
+  for (int i = 0; i < 2500; ++i) {
+    sideload(bucket_path(), fmt::format("d/f{:04}", i),
+	     std::string(i % 7, 'a'));
+  }
+  for (int i = 0; i < 40; ++i) {
+    sideload(bucket_path(), fmt::format("d/sub{:02}/f", i), "s");
+  }
+  ASSERT_EQ(::symlink("first", (bucket_path() / "d/link").c_str()), 0);
+
+  const auto added = rows(false);
+  EXPECT_EQ(added.size(), 1u + 60 + 2500 + 40);
+  EXPECT_FALSE(added.contains("d/link []"));
+  EXPECT_GT(uint64_t(bc->reconcile_count), read);
+
+  nsfs::fill_pool().stop();
+  started = false;
+  ASSERT_NO_FATAL_FAILURE(restart());
+  EXPECT_EQ(rows(false), added);
 }
 
 /* A versioned bucket's rows carry each object's version, read from the
@@ -26023,6 +26084,213 @@ TEST_F(NSFSOwnChangeTest, ListingsThatFindOneChangeReadTheDirectoryOnce)
   hook();
 }
 
+/* Traversals:  which listing a page belongs to. */
+TEST(NSFSTraversals, APageGoesOnFromWhereOneEnded)
+{
+  file::listing::Traversals t;
+  const auto now = ceph::coarse_mono_clock::now();
+  const uint64_t one = file::listing::revalidation_seq();
+  const uint64_t two = file::listing::revalidation_seq();
+
+  EXPECT_GT(t.goes_on("a", now), two) << "a place not known begins a listing";
+  t.ended("a", one, now);
+  EXPECT_EQ(t.goes_on("a", now), one);
+  EXPECT_GT(t.goes_on("a", now), two) << "one page ended there, and one went on";
+
+  /* two that end in one place are both the later, in either order */
+  t.ended("a", two, now);
+  t.ended("a", one, now);
+  EXPECT_EQ(t.goes_on("a", now), two);
+  EXPECT_EQ(t.goes_on("a", now), two);
+  EXPECT_GT(t.goes_on("a", now), two);
+
+  /* kept for a while, and not without end */
+  t.ended("a", one, now);
+  EXPECT_GT(t.goes_on("a", now + file::listing::Traversals::KEEP), two);
+  t.ended("a", one, now);
+  t.ended("b", one, now + file::listing::Traversals::KEEP);
+  EXPECT_EQ(t.size(), 1u);
+  for (size_t i = 0; i < file::listing::Traversals::MAX_PLACES + 10; ++i) {
+    t.ended(std::to_string(i), one, now + file::listing::Traversals::KEEP);
+  }
+  EXPECT_EQ(t.size(), file::listing::Traversals::MAX_PLACES);
+}
+
+/* A listing of many pages, in a tree that another program keeps changing. */
+class NSFSTraversalTest : public NSFSOwnChangeTest {
+protected:
+  struct Page {
+    std::set<std::string> names;
+    rgw_obj_key next;
+    bool more{false};
+  };
+  Page page(const rgw_obj_key& marker, int max,
+	    rgw::sal::Bucket::ListParams params = {}) {
+    Page p;
+    params.marker = marker;
+    rgw::sal::Bucket::ListResults results;
+    EXPECT_EQ(bucket->list(env->dpp, params, max, results, null_yield), 0);
+    for (const auto& e : results.objs) {
+      p.names.insert(rgw_obj_key(e.key).name);
+    }
+    for (const auto& [prefix, _] : results.common_prefixes) {
+      p.names.insert(prefix);
+    }
+    p.next = results.next_marker;
+    p.more = results.is_truncated;
+    return p;
+  }
+  void files(int n) {
+    for (int i = 0; i < n; ++i) {
+      sideload(bucket_path(), fmt::format("d/f{:03}", i), "x");
+      sideload(bucket_path(), fmt::format("d/s{:03}/x", i), "x");
+    }
+    (void) rows(false);
+    wait_filled();
+    settle();
+    /* directories filled as they were made are read once more */
+    (void) rows(false);
+  }
+  /* list `d/` in pages of 20 with a file added outside before each:  the
+   * first page reads the directory, and no later one does */
+  void reads_once(rgw::sal::Bucket::ListParams params, const std::string& what);
+};
+
+void NSFSTraversalTest::reads_once(rgw::sal::Bucket::ListParams params,
+				   const std::string& what)
+{
+  SCOPED_TRACE(what);
+  params.prefix = "d/";
+  static int n = 0;
+  std::set<std::string> added, listed;
+  const auto add = [&] {
+    const auto name = fmt::format("d/z{:04}", n++);
+    sideload(bucket_path(), name, "x");
+    settle();
+    return name;
+  };
+  const auto first = add();
+  const uint64_t read = cache()->reconcile_count;
+  rgw_obj_key marker;
+  int pages = 0;
+  for (bool more = true; more; ++pages) {
+    const auto p = page(marker, 20, params);
+    listed.insert(p.names.begin(), p.names.end());
+    marker = p.next;
+    more = p.more;
+    if (more) {
+      added.insert(add());
+    }
+  }
+  EXPECT_GT(pages, 4);
+  EXPECT_EQ(uint64_t(cache()->reconcile_count), read + 1);
+  EXPECT_TRUE(listed.contains(first)) << "there when the listing began";
+
+  /* and the next listing has them all */
+  listed.clear();
+  marker = {};
+  for (bool more = true; more;) {
+    const auto p = page(marker, 20, params);
+    listed.insert(p.names.begin(), p.names.end());
+    marker = p.next;
+    more = p.more;
+  }
+  EXPECT_EQ(uint64_t(cache()->reconcile_count), read + 2);
+  for (const auto& name : added) {
+    EXPECT_TRUE(listed.contains(name)) << name;
+  }
+}
+
+TEST_F(NSFSTraversalTest, AListingReadsAChangingDirectoryOnce)
+{
+  ASSERT_NO_FATAL_FAILURE(files(60));
+  reads_once({}, "objects");
+  rgw::sal::Bucket::ListParams params;
+  params.delim = "/";
+  reads_once(params, "with a delimiter");
+}
+
+TEST_F(NSFSTraversalTest, AListingOfVersionsReadsAChangingDirectoryOnce)
+{
+  ASSERT_NO_FATAL_FAILURE(enable_versions());
+  ASSERT_NO_FATAL_FAILURE(files(60));
+  rgw::sal::Bucket::ListParams params;
+  params.list_versions = true;
+  reads_once(params, "versions");
+}
+
+/* Pages that end on a version RGW wrote are pages of one listing too. */
+TEST_F(NSFSTraversalTest, AListingOfVersionsWithIdsReadsAChangingDirectoryOnce)
+{
+  ASSERT_NO_FATAL_FAILURE(enable_versions());
+  for (int i = 0; i < 40; ++i) {
+    for (int v = 0; v < 3; ++v) {
+      put(fmt::format("d/f{:03}", i), std::string(v + 1, 'x'));
+    }
+  }
+  (void) rows(true);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  settle();
+  ConfSetting overdue("rgw_nsfs_listing_provisional_interval", "0");
+  (void) rows(true);
+  rgw::sal::Bucket::ListParams params;
+  params.list_versions = true;
+  reads_once(params, "versions with ids");
+}
+
+/* What RGW writes and removes shows on the next page, also while the cache
+ * is filled. */
+TEST_F(NSFSTraversalTest, RGWsChangesShowOnTheNextPage)
+{
+  for (int i = 0; i < 300; ++i) {
+    sideload(bucket_path(), fmt::format("d/f{:03}", i), "x");
+  }
+  for (const bool filling : {true, false}) {
+    SCOPED_TRACE(filling ? "while filling" : "filled");
+    if (filling) {
+      hold(1);
+    }
+    const std::string own = filling ? "d/f250-a" : "d/f250-b";
+    const std::string gone = filling ? "d/f260" : "d/f261";
+    auto p = page({}, 100);
+    if (filling) {
+      ASSERT_NO_FATAL_FAILURE(reached());
+    }
+    p = page(p.next, 100);
+    put(own, "x");
+    remove_object(gone);
+    p = page(p.next, 200);
+    EXPECT_TRUE(p.names.contains(own));
+    EXPECT_FALSE(p.names.contains(gone));
+    EXPECT_FALSE(p.more);
+    if (filling) {
+      release();
+      ASSERT_NO_FATAL_FAILURE(wait_filled());
+    }
+  }
+}
+
+/* A listing has what was there when it began, also where another's page
+ * ended in the same place, and also where a client asks for a page twice. */
+TEST_F(NSFSTraversalTest, AListingHasWhatWasThereWhenItBegan)
+{
+  ASSERT_NO_FATAL_FAILURE(files(60));
+  sideload(bucket_path(), "d/z1", "x");
+  settle();
+  const auto a = page({}, 20);		/* reads d/ */
+  sideload(bucket_path(), "d/z2", "x");
+  settle();
+  const auto b = page({}, 20);		/* reads d/ again */
+  ASSERT_EQ(a.next, b.next);
+  EXPECT_TRUE(page(b.next, 1000).names.contains("d/z2"));
+  EXPECT_TRUE(page(a.next, 1000).names.contains("d/z2"));
+
+  /* this is no page of theirs:  both went on */
+  sideload(bucket_path(), "d/z3", "x");
+  settle();
+  EXPECT_TRUE(page(a.next, 1000).names.contains("d/z3"));
+}
+
 /* What differ() lets pass:  a second in a delete marker's time, and nothing
  * else. */
 TEST_F(NSFSOwnChangeTest, RowsDifferByMoreThanADeleteMarkersSecond)
@@ -26074,8 +26342,7 @@ protected:
     }
     NSFSOwnChangeTest::TearDown();
   }
-  /* a read that begins in parts:  the first, which has no positions yet, and
-   * the next.  True where the filesystem allows it. */
+  /* whether the filesystem allows reads in parts */
   bool reads_in_parts() {
     struct statfs sfs;
     return (::statfs(bucket_path().c_str(), &sfs) == 0) &&
@@ -26151,8 +26418,37 @@ TEST_F(NSFSDirectoryReadTest, RGWsChangesDuringAReadInPartsWithVersionsAreKept)
   ASSERT_NO_FATAL_FAILURE(changes_during_a_read(true));
 }
 
-/* A large directory is read in parts, from where an earlier read said they
- * begin, and compared in parts:  what changed outside is listed, and nothing
+/* The flags that a scan takes from a row are those of the entry in it, with
+ * whatever lengths come before them. */
+TEST_F(NSFSDirectoryReadTest, TheFlagsOfARowAreItsEntrys)
+{
+  using Cache = std::remove_pointer_t<decltype(cache())>;
+  using Entry = rgw_bucket_dir_entry;
+  const int flags[] = {0, Entry::FLAG_VER, Entry::FLAG_VER | Entry::FLAG_CURRENT,
+		       Entry::FLAG_VER | Entry::FLAG_CURRENT |
+		       Entry::FLAG_DELETE_MARKER, 0xffff};
+  for (const int f : flags) {
+    for (const size_t len : {0, 1, 42, 300}) {
+      Entry e{}, back{};
+      e.key.name = std::string(len, 'n');
+      e.meta.etag = std::string(len, 'e');
+      e.meta.storage_class = std::string(len, 's');
+      e.flags = f;
+      file::listing::EntryStat st;
+      st.ino = st.size = ~0ull;
+      st.mtime_ns = st.ctime_ns = st.checked_ns = -1;
+      std::string row;
+      ASSERT_EQ(Cache::ser_entry(e, st, row).code, std::errc{0});
+      ASSERT_EQ(Cache::deser_entry(row, back).code, std::errc{0});
+      ASSERT_EQ(back.flags, f);
+      EXPECT_EQ(Cache::row_flags(row), std::optional<uint16_t>(f));
+    }
+  }
+  EXPECT_FALSE(Cache::row_flags("short"));
+}
+
+/* A large directory is read in parts, from where the fill or an earlier read
+ * said they begin, and compared in parts:  what changed outside is listed, and nothing
  * else changes. */
 TEST_F(NSFSDirectoryReadTest, ALargeDirectoryIsReadInParts)
 {
@@ -26202,7 +26498,7 @@ TEST_F(NSFSDirectoryReadTest, ALargeDirectoryIsReadInParts)
     add(fmt::format("d/t{}/y", round));
     settle();
     ASSERT_EQ(listed(), want) << "round " << round;
-    if (round && reads_in_parts()) {
+    if (reads_in_parts()) {
       EXPECT_GE(uint64_t(cache()->split_read_count), split + 2);
     }
   }
@@ -26385,6 +26681,429 @@ TEST_F(NSFSDirectoryReadTest, ReadsInPartsBesideWritersLeaveTheCacheRight)
 {
   split_from(50);
   ASSERT_NO_FATAL_FAILURE(reads_beside_writers());
+}
+
+/* Another program making and removing files while the cache is filled takes
+ * none of the others out of the listing. */
+TEST_F(NSFSBackgroundFillRevalidateTest, AFillBesideAnotherProgramIsWhole)
+{
+  ASSERT_NO_FATAL_FAILURE(start_fill_threads(4));
+  for (int d = 0; d < 4; ++d) {
+    for (int i = 0; i < 150; ++i) {
+      sideload(bucket_path(), fmt::format("d{}/f{:03}", d, i), "x");
+    }
+  }
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> others;
+  for (int t = 0; t < 4; ++t) {
+    others.emplace_back([this, t, &stop] {
+      for (int i = 0; !stop; ++i) {
+	const auto dir = bucket_path() / fmt::format("d{}", t);
+	const auto sub = dir / fmt::format("s{}", i % 5);
+	std::error_code ec;
+	std::ofstream{dir / fmt::format("a{}", i % 50)} << "x";
+	sf::create_directory(sub, ec);
+	std::ofstream{sub / "x"} << "x";
+	sf::remove(dir / fmt::format("a{}", (i + 25) % 50), ec);
+	sf::remove_all(sub, ec);
+      }
+    });
+  }
+  auto end = make_scope_guard([&] {
+    stop = true;
+    for (auto& t : others) {
+      t.join();
+    }
+  });
+  const auto stable = [&] {
+    std::set<std::string> names;
+    rgw::sal::Bucket::ListParams params;
+    rgw::sal::Bucket::ListResults results;
+    EXPECT_EQ(bucket->list(env->dpp, params, 10000, results, null_yield), 0);
+    for (const auto& e : results.objs) {
+      if (e.key.name.find("/f") != std::string::npos) {
+	names.insert(e.key.name);
+      }
+    }
+    return names.size();
+  };
+  for (const char* wait : {"-1", "0"}) {
+    SCOPED_TRACE(wait);
+    ConfSetting how("rgw_nsfs_listing_fill_wait", wait);
+    for (int i = 0; i < 25; ++i) {
+      cache()->invalidate_bucket(env->dpp, testname);
+      ASSERT_EQ(stable(), 600u) << i;
+      ASSERT_NO_FATAL_FAILURE(wait_filled());
+      ASSERT_EQ(stable(), 600u) << i << ", filled";
+    }
+  }
+}
+
+/* A second gateway on the same tree, with a cache of its own. */
+class NSFSTwoGatewaysTest : public NSFSOwnChangeTest {
+protected:
+  struct Gateway {
+    TestDriver* d;
+    rgw::sal::Bucket* b;
+  };
+  std::unique_ptr<TestDriver> driver2;
+  std::unique_ptr<rgw::sal::Bucket> bucket2;
+
+  void SetUp() override {
+    NSFSOwnChangeTest::SetUp();
+    ASSERT_NO_FATAL_FAILURE(enable_versions());
+    ASSERT_NO_FATAL_FAILURE(start_fill_threads(4));
+    driver2 = std::make_unique<TestDriver>(bp);
+    driver2->cache_dir = bp / "cache2";
+    sf::create_directories(bp / "cache2");
+    ASSERT_EQ(driver2->init(env->dpp), 0);
+    ASSERT_EQ(driver2->load_bucket(env->dpp, rgw_bucket{"", testname},
+				   &bucket2, null_yield), 0);
+    ASSERT_TRUE(bucket2->get_info().versioned());
+  }
+  void TearDown() override {
+    bucket2.reset();
+    driver2.reset();
+    NSFSOwnChangeTest::TearDown();
+  }
+  Gateway first() { return {driver.get(), bucket.get()}; }
+  Gateway second() { return {driver2.get(), bucket2.get()}; }
+
+  void put_by(Gateway g, const std::string& key, const std::string& body) {
+    put_object(g.d, g.b, env->dpp, acl_owner, key, body, "text/plain");
+  }
+  int remove_by(Gateway g, const std::string& key,
+		const std::string& version = {}) {
+    auto obj = g.b->get_object(version.empty() ? rgw_obj_key(key)
+			       : rgw_obj_key(key, version));
+    auto del = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    del->params.versioning_status = g.b->get_info().versioning_status();
+    return del->delete_obj(env->dpp, null_yield, 0);
+  }
+  /* each name has one current version, and is there once with each */
+  void one_current(const Rows& rows) {
+    std::map<std::string, int> current;
+    for (const auto& [k, v] : rows) {
+      const auto flags = std::stoul(v.substr(v.rfind(" 0x") + 1), nullptr, 16);
+      current[k.substr(0, k.rfind(" ["))] +=
+	((flags & rgw_bucket_dir_entry::FLAG_CURRENT) ||
+	 !(flags & rgw_bucket_dir_entry::FLAG_VER)) ? 1 : 0;
+    }
+    for (const auto& [name, n] : current) {
+      EXPECT_EQ(n, 1) << name;
+    }
+  }
+  /* the version lock of d/, as a gateway takes it */
+  std::unique_ptr<rgw::sal::nsfs::VersionLockHandle> lock_d() {
+    const int fd = ::open((bucket_path() / "d/.versions/.lock").c_str(),
+			  O_RDWR | O_CREAT | O_CLOEXEC, 0660);
+    EXPECT_GE(fd, 0);
+    return driver->get_fs_strategy()->version_lock(env->dpp, fd);
+  }
+  /* the first one's cache is what a fill makes of the tree */
+  void agrees() {
+    ConfSetting overdue("rgw_nsfs_listing_provisional_interval", "0");
+    settle();
+    const auto cached = rows(true);
+    ConfSetting whole("rgw_nsfs_listing_fill_wait", "-1");
+    cache()->invalidate_bucket(env->dpp, testname);
+    const auto want = rows(true);
+    EXPECT_EQ(differ(cached, want), std::vector<std::string>{});
+    one_current(want);
+  }
+};
+
+/* What another gateway does to versions is listed by reading those versions:
+ * the cache is not filled again. */
+TEST_F(NSFSTwoGatewaysTest, AnothersVersionsAreReadAlone)
+{
+  ConfSetting seldom("rgw_nsfs_listing_entry_interval", "3600");
+  put("else/where", "x");
+  for (const char* dir : {"", "d/"}) {
+    for (const char* name : {"_u", "new", "over", "gone", "back", "keep",
+			     "old", "all"}) {
+      for (int v = 0; v < 3; ++v) {
+	put(fmt::format("{}{}", dir, name), std::string(v + 1, 'x'));
+      }
+    }
+  }
+  put("d/", "");
+  put("d/", "");
+  ASSERT_NO_FATAL_FAILURE(remove_version("back"));
+  ASSERT_NO_FATAL_FAILURE(remove_version("d/back"));
+  settle();
+  ConfSetting overdue("rgw_nsfs_listing_provisional_interval", "0");
+  (void) rows(true);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  settle();
+  (void) rows(true);
+
+  /* written in place, which only a fill sees before the interval is over */
+  std::ofstream{bucket_path() / "else" / "where"} << "not to be seen";
+  for (const std::string dir : {"", "d/"}) {
+    SCOPED_TRACE("in '" + dir + "'");
+    put_by(second(), dir + "over", "by another");
+    put_by(second(), dir + "over", "by another, again");
+    put_by(second(), dir + "_u", "by another");
+    put_by(second(), dir + "fresh", "by another");
+    put_by(second(), dir + "back", "by another");
+    EXPECT_EQ(remove_by(second(), dir + "gone"), 0);
+    EXPECT_EQ(remove_by(second(), dir + "old",
+			versions_of(dir + "old").at(1)), 0);
+    /* the current one:  the next is */
+    EXPECT_EQ(remove_by(second(), dir + "new",
+			versions_of(dir + "new").at(0)), 0);
+    for (const auto& v : versions_of(dir + "all")) {
+      EXPECT_EQ(remove_by(second(), dir + "all", v), 0);
+    }
+  }
+  put_by(second(), "d/", "");
+  settle();
+  const auto got = rows(true);
+  EXPECT_EQ(std::ranges::count_if(got, [](const auto& r) {
+    return r.first.starts_with("else/where [") &&
+      r.second.starts_with("size 1 ");
+  }), 1) << "the cache was filled again";
+  one_current(got);
+  const auto count = [&](const std::string& name) {
+    return std::ranges::count_if(got, [&](const auto& r) {
+      return r.first.starts_with(name + " [");
+    });
+  };
+  for (const std::string dir : {"", "d/"}) {
+    EXPECT_EQ(count(dir + "over"), 5);
+    EXPECT_EQ(count(dir + "fresh"), 1);
+    EXPECT_EQ(count(dir + "back"), 5);
+    EXPECT_EQ(count(dir + "gone"), 4);
+    EXPECT_EQ(count(dir + "old"), 2);
+    EXPECT_EQ(count(dir + "new"), 2);
+    EXPECT_EQ(count(dir + "all"), 0);
+    EXPECT_EQ(count(dir + "keep"), 3);
+  }
+  EXPECT_EQ(count("d/"), 3);
+  put("else/where", "as a fill has it");
+  ASSERT_NO_FATAL_FAILURE(agrees());
+}
+
+/* The other gateway turns versioning on:  the cache, filled before, has the
+ * versions there are since. */
+TEST_F(NSFSTwoGatewaysTest, AnotherTurnsVersioningOn)
+{
+  ConfSetting overdue("rgw_nsfs_listing_provisional_interval", "0");
+  for (const auto g : {first(), second()}) {
+    g.b->get_info().flags &= ~BUCKET_VERSIONED;
+    ASSERT_EQ(g.b->put_info(env->dpp, false, real_time(), null_yield), 0);
+  }
+  for (const char* key : {"d/k", "d/kept", "k"}) {
+    put(key, "before");
+  }
+  cache()->invalidate_bucket(env->dpp, testname);
+  EXPECT_EQ(rows(true).size(), 3u);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  settle();
+  (void) rows(true);
+
+  bucket2->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(bucket2->put_info(env->dpp, false, real_time(), null_yield), 0);
+  put_by(second(), "d/k", "after");
+  put_by(second(), "d/k", "after that");
+  put_by(second(), "k", "after");
+  EXPECT_EQ(remove_by(second(), "k"), 0);
+  ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &bucket,
+				null_yield), 0);
+  ASSERT_TRUE(bucket->get_info().versioned());
+  settle();
+  auto got = rows(true);
+  EXPECT_EQ(got.size(), 3u + 1 + 3);
+  one_current(got);
+  ConfSetting whole("rgw_nsfs_listing_fill_wait", "-1");
+  cache()->invalidate_bucket(env->dpp, testname);
+  auto want = rows(true);
+  /* not written since:  its row is from before, without a version, which a
+   * client is told as the null version either way */
+  EXPECT_EQ(got.erase("d/kept []"), 1u);
+  EXPECT_EQ(want.erase("d/kept [null]"), 1u);
+  EXPECT_EQ(differ(got, want), std::vector<std::string>{});
+}
+
+/* Where both write one key, the cache of each has one current version of it
+ * after its own change, and all of the other's versions at the latest when
+ * the interval is over, though its own changes hide them until then. */
+TEST_F(NSFSTwoGatewaysTest, BothWritingOneKeyLeaveOneCurrentVersion)
+{
+  for (const char* key : {"k", "d/k"}) {
+    put(key, "x");
+  }
+  (void) rows(true);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  for (const std::string key : {"k", "d/k"}) {
+    SCOPED_TRACE(key);
+    for (int i = 0; i < 4; ++i) {
+      put_by(second(), key, "second");
+      put_by(first(), key, "first");
+      ASSERT_NO_FATAL_FAILURE(one_current(rows(true)));
+      put_by(second(), key, "second");
+      ASSERT_NO_FATAL_FAILURE(remove_version(key));
+      ASSERT_NO_FATAL_FAILURE(one_current(rows(true)));
+      EXPECT_EQ(remove_by(second(), key), 0);
+      put_by(first(), key, "first");
+      ASSERT_NO_FATAL_FAILURE(one_current(rows(true)));
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(agrees());
+}
+
+/* Also where both do while the cache is filled, and the fill had read the
+ * version that the other replaced. */
+TEST_F(NSFSTwoGatewaysTest, BothWritingDuringAFillLeaveOneCurrentVersion)
+{
+  for (const char* key : {"d/both", "d/gone", "d/one"}) {
+    put(key, "x");
+  }
+  hold(1);
+  (void) rows(true);
+  ASSERT_NO_FATAL_FAILURE(reached());
+  put_by(second(), "d/both", "second");
+  put_by(first(), "d/both", "first");
+  EXPECT_EQ(remove_by(second(), "d/gone"), 0);
+  put_by(first(), "d/gone", "first");
+  put_by(first(), "d/one", "first");
+  ASSERT_FALSE(filled());
+  release();
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  const auto got = rows(true);
+  one_current(got);
+  EXPECT_EQ(got.size(), 3u + 3 + 2);
+  ASSERT_NO_FATAL_FAILURE(agrees());
+}
+
+/* The same with both at it at once:  no request fails, no listing has a name
+ * twice or without a current version, and the cache ends as a fill has it. */
+TEST_F(NSFSTwoGatewaysTest, BothWritingAtOnceLeaveTheCacheRight)
+{
+  ConfSetting overdue("rgw_nsfs_listing_provisional_interval", "0");
+  const std::vector<std::string> keys{"k0", "k1", "d/k0", "d/k1"};
+  for (const auto& key : keys) {
+    put(key, "x");
+    /* A delete moves the version away and then writes its marker:  between
+     * the two, a name has no current version but an older marker. */
+    ASSERT_NO_FATAL_FAILURE(remove_version(key));
+    put(key, "x");
+  }
+  (void) rows(true);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> failed{0};
+  std::vector<std::thread> threads;
+  for (int w = 0; w < 6; ++w) {
+    threads.emplace_back([&, w] {
+      const Gateway g = (w % 2) ? second() : first();
+      std::unique_ptr<rgw::sal::Bucket> b;
+      ASSERT_EQ(g.d->load_bucket(env->dpp, rgw_bucket{"", testname}, &b,
+				 null_yield), 0);
+      for (int i = 0; !stop; ++i) {
+	const auto& key = keys[(i + w) % keys.size()];
+	if (i % 3) {
+	  put_by({g.d, b.get()}, key, std::string(1 + (i % 7), 'x'));
+	} else if (remove_by({g.d, b.get()}, key) != 0) {
+	  ++failed;
+	}
+      }
+    });
+  }
+  for (int l = 0; l < 2; ++l) {
+    threads.emplace_back([&] {
+      std::unique_ptr<rgw::sal::Bucket> b;
+      ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &b,
+				    null_yield), 0);
+      while (!stop) {
+	rgw::sal::Bucket::ListParams params;
+	params.list_versions = true;
+	rgw::sal::Bucket::ListResults results;
+	ASSERT_EQ(b->list(env->dpp, params, 100000, results, null_yield), 0);
+	std::map<std::string, int> current;
+	std::set<std::string> seen;
+	for (const auto& e : results.objs) {
+	  current[e.key.name] +=
+	    (e.flags & rgw_bucket_dir_entry::FLAG_CURRENT) ? 1 : 0;
+	  EXPECT_TRUE(seen.insert(e.key.name + " " + e.key.instance).second);
+	}
+	EXPECT_EQ(current.size(), keys.size());
+	for (const auto& [name, n] : current) {
+	  EXPECT_EQ(n, 1) << name << " of " << fmt::format("{}", fmt::join(
+	    results.objs | std::views::filter([&](const auto& e) {
+	      return e.key.name == name;
+	    }) | std::views::take(8) | std::views::transform([](const auto& e) {
+	      return fmt::format("{} {:#x}", e.key.instance, e.flags);
+	    }), ", "));
+	}
+      }
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+  stop = true;
+  for (auto& t : threads) {
+    t.join();
+  }
+  EXPECT_EQ(failed, 0);
+  ASSERT_NO_FATAL_FAILURE(agrees());
+}
+
+/* A delete that waited for the version lock is of the object that is there
+ * when it has it. */
+TEST_F(NSFSTwoGatewaysTest, ADeleteIsOfTheObjectThereWhenItHasTheLock)
+{
+  put("d/k", "a version");
+  for (const char* key : {"d/k", "d/none"}) {
+    SCOPED_TRACE(key);
+    if (key == std::string_view{"d/k"}) {
+      put(key, "first");
+    }
+    auto held = lock_d();
+    int ret = -1;
+    std::thread del([&] { ret = remove_by(first(), key); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    /* another program's:  a gateway's would wait for the lock too */
+    std::ofstream{bucket_path() / "d" / "other"} << "the second";
+    sf::rename(bucket_path() / "d" / "other", bucket_path() / key);
+    held.reset();
+    del.join();
+    EXPECT_EQ(ret, 0);
+    EXPECT_FALSE(sf::exists(bucket_path() / key));
+    const auto got = rows(true);
+    EXPECT_EQ(std::ranges::count_if(got, [&](const auto& r) {
+      return r.first.starts_with(fmt::format("{} [", key)) &&
+	r.second.starts_with("size 10 ");
+    }), 1);
+    ASSERT_NO_FATAL_FAILURE(one_current(got));
+  }
+}
+
+/* A signal does not end the wait for the version lock. */
+TEST_F(NSFSTwoGatewaysTest, AnInterruptedWaitForTheVersionLockGoesOn)
+{
+  struct sigaction none{}, was{};
+  none.sa_handler = [](int) {};	/* and no SA_RESTART */
+  ASSERT_EQ(::sigaction(SIGUSR2, &none, &was), 0);
+  put("d/k", "x");
+  put("d/k", "x");
+  auto held = lock_d();
+  std::atomic<bool> has{false};
+  std::thread waiter([&] {
+    auto l = lock_d();
+    has = true;
+  });
+  for (int i = 0; i < 20; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ::pthread_kill(waiter.native_handle(), SIGUSR2);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_FALSE(has) << "two have the lock";
+  held.reset();
+  waiter.join();
+  EXPECT_TRUE(has);
+  ::sigaction(SIGUSR2, &was, nullptr);
 }
 
 /* A cache emptied under a fill is filled again, by a fill that owes the

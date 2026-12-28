@@ -1184,6 +1184,31 @@ int Directory::get_ent(const DoutPrefixProvider *dpp, optional_yield y, const st
   return 0;
 }
 
+/* Whether a listing goes on without an entry it could not read:  one that is
+ * gone since its name was read -- objects are deleted while a directory is
+ * walked -- or is not the gateway's to read.  Any other error is one of the
+ * walk:  what it has by then is not the listing. */
+static bool listing_skips(const DoutPrefixProvider* dpp, int ret,
+                          const std::string& name, const std::string& dir)
+{
+  switch (-ret) {
+  case ENOENT:
+  case ESTALE:
+  case ENOTDIR:
+  case ELOOP:
+    ldpp_dout(dpp, 10) << "listing skips " << name << " in " << dir << ": "
+      << cpp_strerror(ret) << dendl;
+    return true;
+  case EACCES:
+  case EPERM:
+    ldpp_dout(dpp, 1) << "listing skips " << name << " in " << dir
+      << ", which the gateway cannot read: " << cpp_strerror(ret) << dendl;
+    return true;
+  default:
+    return false;
+  }
+}
+
 int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
                           fill_cache_cb_t &cb, uint32_t flags)
 {
@@ -1196,13 +1221,18 @@ int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
     }
 
     int ret = get_ent(dpp, y, name, std::string(), ent);
-    if (ret < 0)
-      return ret;
+    if (ret == -EINVAL) {
+      /* no object:  a socket, or a type this driver did not write */
+      ldpp_dout(dpp, 10) << "listing skips " << name << " in " << get_name()
+        << ", which is no object" << dendl;
+      return 0;
+    }
+    if (ret == 0) {
+      ent->stat(dpp); // Stat the object to get the type
 
-    ent->stat(dpp); // Stat the object to get the type
-
-    ret = ent->fill_cache(dpp, y, cb, FSEnt::FLAG_NONE);
-    if (ret < 0)
+      ret = ent->fill_cache(dpp, y, cb, FSEnt::FLAG_NONE);
+    }
+    if ((ret < 0) && !listing_skips(dpp, ret, name, get_name()))
       return ret;
     return 0;
   });
@@ -2068,7 +2098,7 @@ int VersionedDirectory::fill_cache(const DoutPrefixProvider *dpp, optional_yield
 
     int ret = get_ent(dpp, y, name, std::string(), ent);
     if (ret < 0)
-      return ret;
+      return listing_skips(dpp, ret, name, get_name()) ? 0 : ret;
 
     ent->stat(dpp); // Stat the object to get the type
 
@@ -2085,7 +2115,7 @@ int VersionedDirectory::fill_cache(const DoutPrefixProvider *dpp, optional_yield
         bufferlist bl;
         ret = ent->read_attrs(dpp, y, attrs);
         if (ret < 0) {
-          return ret;
+          return listing_skips(dpp, ret, name, get_name()) ? 0 : ret;
         }
         if (get_attr(attrs, RGW_POSIX_ATTR_DELETE_MARKER, bl)) {
           fill_flags |= FSEnt::FLAG_DELETE_MARKER;
@@ -2093,7 +2123,7 @@ int VersionedDirectory::fill_cache(const DoutPrefixProvider *dpp, optional_yield
       }
 
       ret = ent->fill_cache(dpp, y, cb, fill_flags);
-      if (ret < 0)
+      if ((ret < 0) && !listing_skips(dpp, ret, name, get_name()))
         return ret;
     }
     return 0;

@@ -70,6 +70,9 @@ protected:
   {
     std::string name;
   public:
+    /* a fill ends with this error, after this many entries */
+    int fail{0};
+    int fail_after{0};
     MockSalBucket(const std::string& name)
       : name(name)
       {}
@@ -87,7 +90,11 @@ protected:
 		  << std::endl;
 	exit(1);
       }
+      int n = 0;
       for (const auto& dir_entry : sf::directory_iterator{bp}) {
+	if (fail && (n++ == fail_after)) {
+	  return fail;
+	}
 	rgw_bucket_dir_entry bde{};
 	auto fname = dir_entry.path().filename().string();
 	bde.key.name = fname;
@@ -207,6 +214,34 @@ TEST_F(BucketCacheFixtureDefault, ListEmpty)
   MockSalBucket sb{tdir2};
   std::string marker{bucket1_marker};
   (void) bucket_cache->list_bucket(dpp, null_yield, &sb, marker, func);
+}
+
+/* A fill that fails fails the listing:  what it had read is not listed, by
+ * this listing or by the next, which fills the cache. */
+TEST_F(BucketCacheFixtureDefault, AFailedFillIsNoListing)
+{
+  const std::string name{"failing"};
+  const sf::path tp{sf::path{bucket_root} / name};
+  sf::remove_all(tp);
+  sf::create_directory(tp);
+  for (int i = 0; i < 10; ++i) {
+    std::ofstream{tp / fmt::format("f{}", i)} << "x";
+  }
+  MockSalBucket sb{name};
+  std::string marker;
+  int listed = 0;
+  const auto count = [&](const rgw_bucket_dir_entry&) -> bool {
+    ++listed;
+    return true;
+  };
+  sb.fail = -EMFILE;
+  sb.fail_after = 4;
+  EXPECT_EQ(bucket_cache->list_bucket(dpp, null_yield, &sb, marker, count),
+	    -EMFILE);
+  EXPECT_EQ(listed, 0);
+  sb.fail = 0;
+  EXPECT_EQ(bucket_cache->list_bucket(dpp, null_yield, &sb, marker, count), 0);
+  EXPECT_EQ(listed, 10);
 }
 
 TEST_F(BucketCacheFixtureDefault, ListThreads) /* clocked at 21ms on lemon, and yes,

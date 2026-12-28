@@ -19,6 +19,9 @@
 #include <array>
 #include <iostream>
 #include <filesystem>
+#include <functional>
+#include <set>
+#include <sys/stat.h>
 #include <sys/xattr.h>
 #include <chrono>
 #include <thread>
@@ -1716,6 +1719,52 @@ TEST_F(POSIXObjectTest, BucketListV)
   EXPECT_EQ(key3, obj3->get_key());
 }
 
+/* Objects are deleted while the listing cache is filled:  what is gone is
+ * passed over, as is what is no object, and the rest is all there. */
+TEST_F(POSIXObjectTest, AFillPassesOverWhatIsGone)
+{
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_NE(write_object("k" + std::to_string(i)).get(), nullptr);
+  }
+  const sf::path dir{bp / "root" / testname};
+  ASSERT_EQ(::mkfifo((dir / "a-pipe").c_str(), 0600), 0);
+  auto* pb = static_cast<POSIXBucket*>(bucket.get());
+  const auto fill = [&](const std::function<void(const std::string&)>& first) {
+    std::set<std::string> names;
+    int ret = pb->fill_cache(env->dpp, null_yield,
+      [&](const DoutPrefixProvider*, rgw_bucket_dir_entry& e) {
+	if (names.empty()) {
+	  first(e.key.name);
+	}
+	names.insert(e.key.name);
+	return 0;
+      });
+    EXPECT_EQ(ret, 0);
+    return names;
+  };
+  EXPECT_EQ(fill([](const std::string&) {}).size(), 41u);
+
+  /* the names were read by then */
+  const auto left = fill([&](const std::string& first) {
+    for (int i = 0; i < 40; i += 2) {
+      const std::string name = "k" + std::to_string(i);
+      if (name != first) {
+	sf::remove(dir / name);
+      }
+    }
+  });
+  for (int i = 1; i < 40; i += 2) {
+    EXPECT_TRUE(left.contains("k" + std::to_string(i))) << i;
+  }
+  EXPECT_LE(left.size(), 22u);
+
+  /* an error of the walk itself is returned */
+  EXPECT_EQ(pb->fill_cache(env->dpp, null_yield,
+    [](const DoutPrefixProvider*, rgw_bucket_dir_entry&) {
+      return -EIO;
+    }), -EIO);
+}
+
 TEST_F(POSIXObjectTest, ObjectRead)
 {
   std::unique_ptr<rgw::sal::Object::ReadOp> read_op(object->get_read_op(rgw::sal::no_authenticated_user));
@@ -2697,6 +2746,44 @@ TEST_F(POSIXVerObjectTest, PagedListingsGiveEachRowAndPrefixOnce)
       }
     }
   }
+}
+
+/* As AFillPassesOverWhatIsGone, of an object's versions. */
+TEST_F(POSIXVerObjectTest, AFillPassesOverVersionsThatAreGone)
+{
+  for (int i = 0; i < 12; ++i) {
+    ASSERT_NE(write_version("k").get(), nullptr);
+  }
+  ASSERT_NE(write_version("other").get(), nullptr);
+  const sf::path dir{bp / "root" / testname / "k"};
+  ASSERT_TRUE(sf::is_directory(dir));
+  std::set<std::string> removed;
+  std::set<std::string> rows;
+  bool k_seen = false;
+  ASSERT_EQ(static_cast<POSIXBucket*>(bucket.get())->fill_cache(
+    env->dpp, null_yield,
+    [&](const DoutPrefixProvider*, rgw_bucket_dir_entry& e) {
+      rows.insert(e.key.name + " " + e.key.instance);
+      if ((e.key.name == "k") && !std::exchange(k_seen, true)) {
+	/* all but this one, and the link to the current one */
+	for (const auto& f : sf::directory_iterator(dir)) {
+	  const std::string name = f.path().filename();
+	  if (!f.is_symlink() &&
+	      (name.find(e.key.instance) == std::string::npos)) {
+	    removed.insert(name);
+	  }
+	}
+	for (const auto& name : removed) {
+	  sf::remove(dir / name);
+	}
+      }
+      return 0;
+    }), 0);
+  EXPECT_EQ(removed.size(), 11u);
+  EXPECT_EQ(rows.size(), 2u);
+  EXPECT_EQ(std::ranges::count_if(rows, [](const auto& r) {
+    return r.starts_with("other ");
+  }), 1);
 }
 
 TEST_F(POSIXVerObjectTest, DeleteCurVersion)

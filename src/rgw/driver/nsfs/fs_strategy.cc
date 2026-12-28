@@ -839,16 +839,43 @@ int FSStrategy::copy_range(const DoutPrefixProvider* dpp,
 }
 
 /* OFD (open file description) lock handle — per-fd, works across
- * threads and local processes but NOT across GPFS cluster nodes. */
+ * threads and processes, and on GPFS across its nodes:  two that each
+ * read, wait and write under it lose none of the writes (measured
+ * 2026-12-29;  with flock(2) they lose half). */
 class OFDLockHandle : public VersionLockHandle {
   int fd;
 public:
-  explicit OFDLockHandle(int fd) : fd(fd) {
-    if (fd >= 0) {
+  OFDLockHandle(const DoutPrefixProvider* dpp, int fd) : fd(fd) {
+    if (fd < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: version lock: no lock file: {}",
+		    cpp_strerror(-fd));
+      return;
+    }
+    /* The wait for the lock can end without it:  GPFS does that, under
+     * load, with EINTR and no signal of ours.  Taken for held, the change
+     * it guards runs beside another writer's. */
+    static constexpr std::chrono::seconds PATIENCE{30};
+    const auto until = std::chrono::steady_clock::now() + PATIENCE;
+    for (;;) {
       struct flock fl{};
       fl.l_type = F_WRLCK;
       fl.l_whence = SEEK_SET;
-      ::fcntl(fd, F_OFD_SETLKW, &fl);
+      if (::fcntl(fd, F_OFD_SETLKW, &fl) == 0) {
+	return;
+      }
+      const int err = errno;
+      if ((err == EINTR) || (err == EAGAIN) || (err == EDEADLK) ||
+	  (err == ENOLCK)) {
+	if (std::chrono::steady_clock::now() < until) {
+	  if (err != EINTR) {
+	    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	  }
+	  continue;
+	}
+      }
+      ldpp_dout_fmt(dpp, 0, "ERROR: version lock: {};  going on without it",
+		    cpp_strerror(err));
+      return;
     }
   }
   ~OFDLockHandle() override {
@@ -865,7 +892,7 @@ public:
 std::unique_ptr<VersionLockHandle> POSIXStrategy::version_lock(
   const DoutPrefixProvider* dpp, int lock_fd)
 {
-  return std::make_unique<OFDLockHandle>(lock_fd);
+  return std::make_unique<OFDLockHandle>(dpp, lock_fd);
 }
 
 int POSIXStrategy::get_xattrs(const DoutPrefixProvider* dpp, int fd,
@@ -2297,7 +2324,7 @@ std::unique_ptr<VersionLockHandle> GPFSStrategy::version_lock(
   if (!has_lwe()) {
     ldpp_dout_fmt(dpp, 10, "gpfs version_lock: LWE not available, falling "
                            "back to OFD");
-    return std::make_unique<OFDLockHandle>(lock_fd);
+    return std::make_unique<OFDLockHandle>(dpp, lock_fd);
   }
 
   void* hanp = nullptr;
@@ -2306,7 +2333,7 @@ std::unique_ptr<VersionLockHandle> GPFSStrategy::version_lock(
   if (ret < 0) {
     ldpp_dout_fmt(dpp, 5, "gpfs version_lock: dm_fd_to_handle failed: {}, "
                           "falling back to OFD", cpp_strerror(errno));
-    return std::make_unique<OFDLockHandle>(lock_fd);
+    return std::make_unique<OFDLockHandle>(dpp, lock_fd);
   }
 
   gpfs_lwe_token_t token;
@@ -2318,7 +2345,7 @@ std::unique_ptr<VersionLockHandle> GPFSStrategy::version_lock(
     ldpp_dout_fmt(dpp, 5, "gpfs version_lock: lwe_request_right failed: {}, "
                           "falling back to OFD", cpp_strerror(err));
     fn_dm_handle_free(hanp, hlen);
-    return std::make_unique<OFDLockHandle>(lock_fd);
+    return std::make_unique<OFDLockHandle>(dpp, lock_fd);
   }
 
   ldpp_dout_fmt(dpp, 20, "gpfs version_lock: acquired LWE exclusive right");

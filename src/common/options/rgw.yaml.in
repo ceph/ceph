@@ -5275,7 +5275,7 @@ options:
     is trusted for at most this many seconds after the first such change, and
     the first listing after that reads it, so that a file another process
     created beside the gateway's change is listed within this interval.
-  default: 300
+  default: 30
   services:
   - rgw
   see_also:
@@ -5291,8 +5291,8 @@ options:
     request's own thread stores what they read, in the order it would have
     read them.  With rgw_nsfs_listing_revalidate the same threads compare
     listed objects with their files, and read a large directory that changed,
-    in parts where the filesystem is GPFS, and compare its names with the
-    cache.  The threads are shared by every bucket being filled or listed.
+    in parts where the filesystem is GPFS, compare its names with the cache,
+    and read the files that others added to it.  The threads are shared by every bucket being filled or listed.
     Read once, when the gateway starts.  0 reads on the request's thread, one
     file at a time.
   default: 16

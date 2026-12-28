@@ -271,6 +271,7 @@ class FillPool;
 struct DirectWalk;
 struct DirectName;
 struct FillBuilt;
+struct DirPositions;
 
 class FSEnt {
 protected:
@@ -619,13 +620,24 @@ public:
 			  fill_cache_cb_t& cb, uint32_t flags,
 			  const ACLOwner& bucket_owner,
 			  const std::string& path_prefix,
-			  file::listing::FillRecorder* rec, FillPool& pool);
+			  file::listing::FillRecorder* rec, FillPool& pool,
+			  DirPositions& positions);
   /* What fill_one() would make of `name`, short of the callback:  a
    * file's row, or word that the entry is fill_one()'s.  Safe on any
    * thread while this directory is open;  it changes nothing of it. */
   void fill_build(const DoutPrefixProvider* dpp, const std::string& name,
 		  uint32_t flags, const ACLOwner& bucket_owner,
 		  const std::string& path_prefix, bool stat, FillBuilt& out);
+
+  /* fill_one() of each of these names, which a listing found in this
+   * directory and not in the cache, with the rows of files built on the
+   * fill threads:  another gateway may have added thousands.  One that
+   * fails does not stop the others.  0, or the last error. */
+  int fill_names(const DoutPrefixProvider* dpp, optional_yield y,
+		 const std::vector<std::string>& names, fill_cache_cb_t& cb,
+		 uint32_t flags, const ACLOwner& bucket_owner,
+		 const std::string& path_prefix,
+		 file::listing::FillRecorder& rec);
 
   /* A listing answered from the tree, while the cache is being filled:
    * this directory's rows from `w.pos` on, in the order of the cache's
@@ -643,6 +655,17 @@ public:
 			   const std::string& path_prefix,
 			   const file::listing::DirNames& names,
 			   std::vector<DirectName>& chunk);
+  /* The rows of these names of this directory, one that is empty being the
+   * directory's own object's:  see Revalidation::build_names(). */
+  int build_names(const DoutPrefixProvider* dpp, optional_yield y,
+		  uint32_t flags, const ACLOwner& bucket_owner,
+		  const std::string& path_prefix,
+		  std::vector<file::listing::NameRows>& names);
+  /* the row of the directory's own object, if it has one */
+  int own_object(const DoutPrefixProvider* dpp, optional_yield y,
+		 uint32_t flags, const ACLOwner& bucket_owner,
+		 const std::string& path_prefix,
+		 std::optional<rgw_bucket_dir_entry>& row);
   /* the row of `entry` in this directory's .versions/, open at `vfd`;
    * false where it is gone.  Safe on any thread. */
   bool version_row(const DoutPrefixProvider* dpp, optional_yield y, int vfd,
