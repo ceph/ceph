@@ -18831,7 +18831,7 @@ int PrimaryLogPG::get_internal_versions(const hobject_t& soid,
   }
 
   if (is_primary() && pool.info.is_erasure()) {
-    *out = get_shard_versions(obc->obs.oi, pool.info);
+    *out = obc->obs.oi.get_shard_versions(pool.info);
   } else {
     (*out)[pg_whoami.shard] = obc->obs.oi.version;
   }
@@ -18847,7 +18847,7 @@ int PrimaryLogPG::get_internal_versions_v2(const hobject_t& soid,
   }
 
   if (pool.info.is_erasure()) {
-    *out = get_shard_versions(obc->obs.oi, pool.info);
+    *out = obc->obs.oi.get_shard_versions(pool.info);
   } else {
     (*out)[shard_id_t::NO_SHARD] = obc->obs.oi.version;
   }
