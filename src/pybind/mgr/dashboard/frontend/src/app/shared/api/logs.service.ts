@@ -18,6 +18,18 @@ export type LokiQueryParams = {
   [key: string]: string | number | undefined;
 };
 
+/** One Loki stream: labels plus [nanosecondTimestamp, line] pairs. */
+export type LokiStream = {
+  stream: Record<string, string>;
+  values: [string, string][];
+};
+
+/** Minimal Loki query / query_range response shape. */
+export type LokiQueryResponse = {
+  resultType: string;
+  result: LokiStream[];
+};
+
 @Injectable({
   providedIn: 'root'
 })
@@ -37,8 +49,8 @@ export class LogsService {
   /**
    * Instant Loki query. Proxies to GET /api/loki/query.
    */
-  getLokiQuery(params: LokiQueryParams): Observable<any> {
-    return this.http.get(`${this.lokiBaseURL}/query`, {
+  getLokiQuery(params: LokiQueryParams): Observable<LokiQueryResponse> {
+    return this.http.get<LokiQueryResponse>(`${this.lokiBaseURL}/query`, {
       params: this.toHttpParams(params)
     });
   }
@@ -46,8 +58,8 @@ export class LogsService {
   /**
    * Range Loki query. Proxies to GET /api/loki/query_range.
    */
-  getLokiQueryRange(params: LokiQueryParams): Observable<any> {
-    return this.http.get(`${this.lokiBaseURL}/query_range`, {
+  getLokiQueryRange(params: LokiQueryParams): Observable<LokiQueryResponse> {
+    return this.http.get<LokiQueryResponse>(`${this.lokiBaseURL}/query_range`, {
       params: this.toHttpParams(params)
     });
   }

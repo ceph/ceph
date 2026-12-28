@@ -2,9 +2,11 @@
   [data]="data"
   [columns]="columns"
   columnMode="flex"
-  [autoReload]="-1"
+  identifier="id"
+  [forceIdentifier]="true"
+  [autoReload]="0"
   [hasDetails]="true"
-  (fetchData)="refresh()"
+  (fetchData)="refresh($event)"
   (setExpandedRow)="setExpandedRow($event)"
 >
   @if (expandedRow) {

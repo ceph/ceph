@@ -1,16 +1,24 @@
-import { Component, OnInit } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  ChangeDetectorRef,
+  Component,
+  OnDestroy,
+  OnInit
+} from '@angular/core';
 
-import { forkJoin, of } from 'rxjs';
-import { catchError, map, switchMap } from 'rxjs/operators';
+import { Subscription } from 'rxjs';
 
-import { LogsService, LokiQueryParams } from '~/app/shared/api/logs.service';
+import { LogsService, LokiQueryParams, LokiQueryResponse } from '~/app/shared/api/logs.service';
 import { ListWithDetails } from '~/app/shared/classes/list-with-details.class';
 import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
+import { CdTableFetchDataContext } from '~/app/shared/models/cd-table-fetch-data-context';
 import { CdDatePipe } from '~/app/shared/pipes/cd-date.pipe';
 import { SharedModule } from '~/app/shared/shared.module';
 
 export type CentralizedLogRow = {
+  /** Stable unique key for cd-table (stream + ns timestamp + index). */
+  id: string;
   timestamp: number | string;
   /** Original Loki log line. Never truncated or otherwise mutated. */
   message: string;
@@ -25,18 +33,12 @@ export type CentralizedLogRow = {
   standalone: true,
   imports: [SharedModule],
   templateUrl: './centralized-log.component.html',
-  styleUrl: './centralized-log.component.scss'
+  styleUrl: './centralized-log.component.scss',
+  changeDetection: ChangeDetectionStrategy.OnPush
 })
-export class CentralizedLogComponent extends ListWithDetails implements OnInit {
+export class CentralizedLogComponent extends ListWithDetails implements OnInit, OnDestroy {
   columns: CdTableColumn[] = [];
   data: CentralizedLogRow[] = [];
-
-  /**
-   * Dynamically discovered Loki labels and their values.
-   * Populated from /labels + /label/{name}/values so future table filters
-   * always reflect whatever labels/values Loki currently exposes.
-   */
-  labelValues: Record<string, string[]> = {};
 
   /**
    * Default values used when no selectors are provided to query_range.
@@ -49,11 +51,14 @@ export class CentralizedLogComponent extends ListWithDetails implements OnInit {
    */
   selectedComponent = this.defaultValues.component;
 
+  private logsSub?: Subscription;
+
   // Explicit constructor required for standalone DI when extending ListWithDetails
   // (NG2006: base class has an injectable ctor but no Angular decorator).
   constructor(
     private logsService: LogsService,
-    private cdDatePipe: CdDatePipe
+    private cdDatePipe: CdDatePipe,
+    private cdr: ChangeDetectorRef
   ) {
     super();
   }
@@ -65,16 +70,6 @@ export class CentralizedLogComponent extends ListWithDetails implements OnInit {
         name: $localize`Timestamp`,
         flexGrow: 1,
         pipe: this.cdDatePipe
-      },
-      {
-        prop: 'message',
-        name: $localize`Log Message`,
-        flexGrow: 2,
-        cellTransformation: CellTemplate.truncate,
-        customTemplateConfig: {
-          length: 48,
-          omission: '...'
-        }
       },
       {
         prop: 'level',
@@ -90,51 +85,41 @@ export class CentralizedLogComponent extends ListWithDetails implements OnInit {
           }
         }
       },
+      {
+        prop: 'message',
+        name: $localize`Log Message`,
+        flexGrow: 2,
+        cellTransformation: CellTemplate.truncate,
+        customTemplateConfig: {
+          length: 48,
+          omission: '...'
+        }
+      },
       { prop: 'host', name: $localize`Host`, flexGrow: 1 },
       { prop: 'component', name: $localize`Component`, flexGrow: 1 },
       { prop: 'serviceInstance', name: $localize`Service Instance`, flexGrow: 1 }
     ];
 
-    this.fetchLabelsAndValues();
-    this.fetchLogs();
+    // Initial load is owned by cd-table: autoReload=0 triggers reloadData()
+    // once on init and emits (fetchData) with a CdTableFetchDataContext so
+    // first-render Loki failures surface via context.error().
+    // autoReload=-1 skips table init reloadData(); load once here.
+    // this.fetchLogs();
   }
 
-  /**
-   * Load all Loki label names and their values for upcoming table filters.
-   * Any newly added Loki labels/values are picked up automatically on refresh.
-   */
-  fetchLabelsAndValues(params?: LokiQueryParams) {
-    const requestParams: LokiQueryParams = { since: '24h', ...params };
-    this.logsService
-      .getLokiLabels(requestParams)
-      .pipe(
-        switchMap((labels: string[]) => {
-          if (!labels?.length) {
-            return of({} as Record<string, string[]>);
-          }
-          const requests = labels.reduce(
-            (acc, label) => {
-              acc[label] = this.logsService
-                .getLokiLabelValues(label, requestParams)
-                .pipe(catchError(() => of([] as string[])));
-              return acc;
-            },
-            {} as Record<string, ReturnType<LogsService['getLokiLabelValues']>>
-          );
-          return forkJoin(requests);
-        }),
-        catchError(() => of({} as Record<string, string[]>))
-      )
-      .subscribe((labelValues) => {
-        this.labelValues = labelValues;
-      });
+  ngOnDestroy() {
+    this.logsSub?.unsubscribe();
   }
 
   /**
    * Fetch log lines via query_range and bind them to the table.
    * Falls back to {@link defaultValues} when no label selectors are given.
    */
-  fetchLogs(labels?: Record<string, string>, params?: LokiQueryParams) {
+  fetchLogs(
+    labels?: Record<string, string>,
+    params?: LokiQueryParams,
+    context?: CdTableFetchDataContext
+  ) {
     const queryLabels = this.resolveQueryLabels(labels);
     this.selectedComponent =
       queryLabels.component || this.selectedComponent || this.defaultValues.component;
@@ -147,23 +132,29 @@ export class CentralizedLogComponent extends ListWithDetails implements OnInit {
       query: this.buildLogQLQuery(queryLabels)
     };
 
-    this.logsService
-      .getLokiQueryRange(queryParams)
-      .pipe(
-        map((response) => this.mapStreamsToRows(response)),
-        catchError(() => of([] as CentralizedLogRow[]))
-      )
-      .subscribe((rows) => {
-        this.data = rows;
-      });
+    this.logsSub?.unsubscribe();
+    this.logsSub = this.logsService.getLokiQueryRange(queryParams).subscribe({
+      next: (response) => {
+        this.data = this.mapStreamsToRows(response);
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        if (context) {
+          // Keep previously loaded rows visible; still show the table error panel.
+          context.errorConfig.resetData = false;
+          context.error();
+        }
+        this.cdr.markForCheck();
+      }
+    });
   }
 
   /**
    * Toolbar refresh (same control as pools table): re-query Loki via
-   * query_range and replace the table rows with the newly fetched logs.
+   * query_range using the table fetch context so loading/error state settle.
    */
-  refresh() {
-    this.fetchLogs();
+  refresh(context?: CdTableFetchDataContext) {
+    this.fetchLogs(undefined, undefined, context);
   }
 
   /**
@@ -173,30 +164,9 @@ export class CentralizedLogComponent extends ListWithDetails implements OnInit {
   buildLogQLQuery(labels?: Record<string, string>): string {
     const queryLabels = this.resolveQueryLabels(labels);
     const selector = Object.entries(queryLabels)
-      .map(([key, value]) => `${key}="${value}"`)
+      .map(([key, value]) => `${key}="${this.escapeLogQLValue(value)}"`)
       .join(', ');
     return `{${selector}}`;
-  }
-
-  /**
-   * Return service instance names for every filename eligible for the given
-   * (or currently selected) component. Used by upcoming component filters.
-   *
-   * Eligibility uses the already-known component (user input / selected /
-   * hardcoded default), not filename parsing. Filenames themselves only
-   * contribute the service-instance identity.
-   *
-   * Filenames follow Alloy paths; instance identity is parsed generically, e.g.:
-   * - /var/log/ceph/ceph-osd.0.log -> osd.0
-   * - /var/log/ceph/ceph-client.ceph-exporter.foo.log -> ceph-exporter.foo
-   */
-  getServiceInstancesForComponent(component?: string): string[] {
-    const selected = component || this.selectedComponent || this.defaultValues.component;
-    const filenames = this.labelValues['filename'] || [];
-    const instances = filenames
-      .map((filename) => this.extractServiceInstanceFromFilename(filename))
-      .filter((instance) => this.isServiceInstanceForComponent(instance, selected));
-    return Array.from(new Set(instances)).sort();
   }
 
   /**
@@ -247,6 +217,13 @@ export class CentralizedLogComponent extends ListWithDetails implements OnInit {
   }
 
   /**
+   * Escape a value for use inside a double-quoted LogQL label matcher.
+   */
+  private escapeLogQLValue(value: string): string {
+    return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  }
+
+  /**
    * Prefer the most reliable component source available:
    * 1. Explicit stream label from Loki response
    * 2. Currently selected / user-provided component
@@ -257,50 +234,44 @@ export class CentralizedLogComponent extends ListWithDetails implements OnInit {
   }
 
   /**
-   * A filename-derived service instance belongs to a component when it equals
-   * that component or is namespaced under it (e.g. osd.0 for component=osd).
-   */
-  private isServiceInstanceForComponent(instance: string, component: string): boolean {
-    if (!instance || instance === '-' || !component) {
-      return false;
-    }
-    return instance === component || instance.startsWith(`${component}.`);
-  }
-
-  /**
    * Project Loki streams into table rows without mutating the original response.
    *
-   * level / host / component are taken from each stream's labels.
+   * host / component prefer stream labels.
+   * level prefers stream.level, then falls back to parsing the log line
+   * (managed Alloy pipelines often omit a level label).
    * serviceInstance is derived only from stream.filename when that label exists.
    * message is the original Loki line content (truncation is display-only).
    */
-  private mapStreamsToRows(response: any): CentralizedLogRow[] {
+  private mapStreamsToRows(response: LokiQueryResponse): CentralizedLogRow[] {
     const streams = response?.result ?? [];
     const rows: CentralizedLogRow[] = [];
 
     for (const streamResult of streams) {
       // Do not mutate streamResult / stream / values from the response.
       const stream = streamResult?.stream || {};
-      const level = this.normalizeLevel(stream.level) || '-';
       const host = stream.host || '-';
       const component = this.resolveComponent(stream.component);
       const serviceInstance = stream.filename
         ? this.extractServiceInstanceFromFilename(stream.filename)
         : '-';
+      const streamKey = [component, host, stream.filename || '', serviceInstance].join('|');
 
-      for (const entry of streamResult?.values || []) {
+      (streamResult?.values || []).forEach((entry, index) => {
         // Loki values are [nanosecondTimestamp, logLine].
-        const timestamp = entry?.[0];
+        const nsTimestamp = entry?.[0];
         const message = entry?.[1] ?? '';
+        const level =
+          this.normalizeLevel(stream.level) || this.extractLevelFromMessage(message) || '-';
         rows.push({
-          timestamp: this.toUnixSeconds(timestamp),
+          id: `${streamKey}|${nsTimestamp ?? ''}|${index}`,
+          timestamp: this.toUnixSeconds(nsTimestamp),
           message,
           level,
           host,
           component,
           serviceInstance
         });
-      }
+      });
     }
 
     return rows;
@@ -308,15 +279,32 @@ export class CentralizedLogComponent extends ListWithDetails implements OnInit {
 
   /**
    * Convert Loki nanosecond timestamps to unix seconds for CdDatePipe.
-   * Leaves non-numeric values untouched.
+   * Leaves missing / non-numeric values as '-'.
    */
-  private toUnixSeconds(nsTimestamp: string): number | string {
+  private toUnixSeconds(nsTimestamp?: string): number | string {
+    if (nsTimestamp === undefined || nsTimestamp === null || nsTimestamp === '') {
+      return '-';
+    }
     const seconds = Number(nsTimestamp) / 1e9;
     return Number.isNaN(seconds) ? nsTimestamp : seconds;
   }
 
   /**
-   * Normalize stream level labels to: debug | info | warning | error.
+   * Pull severity from a Ceph/Alloy log line when stream labels omit `level`.
+   * Matches common markers: [ERR], ERR, error, [WRN], WARN, [INF], INFO, DBG, ...
+   */
+  private extractLevelFromMessage(message?: string): string | null {
+    if (!message) {
+      return null;
+    }
+    const match = message.match(
+      /(?:^|[\s\[])(DBG|DEBUG|INF|INFO|WRN|WARN|WARNING|ERR|ERROR)(?:[\s\]]|$)/i
+    );
+    return this.normalizeLevel(match?.[1]);
+  }
+
+  /**
+   * Normalize stream / message level labels to: debug | info | warning | error.
    */
   private normalizeLevel(value?: string): string | null {
     if (!value) {

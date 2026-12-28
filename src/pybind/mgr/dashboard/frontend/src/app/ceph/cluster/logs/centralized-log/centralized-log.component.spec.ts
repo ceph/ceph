@@ -2,6 +2,7 @@ import { HttpClientTestingModule, HttpTestingController } from '@angular/common/
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 
 import { configureTestBed } from '~/testing/unit-test-helper';
+import { CdTableFetchDataContext } from '~/app/shared/models/cd-table-fetch-data-context';
 import { CentralizedLogComponent } from './centralized-log.component';
 
 describe('CentralizedLogComponent', () => {
@@ -23,32 +24,10 @@ describe('CentralizedLogComponent', () => {
     httpTesting.verify();
   });
 
-  const flushInitialRequests = (
-    labels: string[] = ['component', 'host', 'filename'],
-    labelValues: Record<string, string[]> = {
-      component: ['osd', 'mon', 'mgr'],
-      host: ['node-1'],
-      filename: [
-        '/var/log/ceph/ceph-osd.0.log',
-        '/var/log/ceph/ceph-osd.1.log',
-        '/var/log/ceph/ceph-mgr.x.log',
-        '/var/log/ceph/ceph-mon.a.log',
-        '/var/log/ceph/ceph-client.rgw.zone.log'
-      ]
-    },
-    queryRangeResponse: any = { resultType: 'streams', result: [] }
-  ) => {
+  const flushInitialQuery = (queryRangeResponse: any = { resultType: 'streams', result: [] }) => {
+    // autoReload=0 makes cd-table call reloadData() on init, which emits
+    // fetchData with a context (same path as toolbar refresh).
     fixture.detectChanges();
-
-    const labelsReq = httpTesting.expectOne((r) => r.url === 'api/loki/labels');
-    expect(labelsReq.request.method).toBe('GET');
-    labelsReq.flush(labels);
-
-    labels.forEach((label) => {
-      const valuesReq = httpTesting.expectOne((r) => r.url === `api/loki/label/${label}/values`);
-      expect(valuesReq.request.method).toBe('GET');
-      valuesReq.flush(labelValues[label] || []);
-    });
 
     const queryReq = httpTesting.expectOne((r) => r.url === 'api/loki/query_range');
     expect(queryReq.request.method).toBe('GET');
@@ -56,13 +35,23 @@ describe('CentralizedLogComponent', () => {
     queryReq.flush(queryRangeResponse);
   };
 
+  const expectQueryRange = (
+    expectedQuery: string,
+    response: any = { resultType: 'streams', result: [] }
+  ) => {
+    const queryReq = httpTesting.expectOne((r) => r.url === 'api/loki/query_range');
+    expect(queryReq.request.method).toBe('GET');
+    expect(queryReq.request.params.get('query')).toBe(expectedQuery);
+    queryReq.flush(response);
+  };
+
   it('should create', () => {
-    flushInitialRequests();
+    flushInitialQuery();
     expect(component).toBeTruthy();
   });
 
   it('should configure columns in order: timestamp, log message, level, host, component, service instance', () => {
-    flushInitialRequests();
+    flushInitialQuery();
     expect(component.columns.map((c) => c.prop)).toEqual([
       'timestamp',
       'message',
@@ -80,16 +69,15 @@ describe('CentralizedLogComponent', () => {
     expect(component.buildLogQLQuery({ component: 'mon' })).toBe('{component="mon"}');
   });
 
-  it('should fetch labels and values dynamically for future filters', () => {
-    flushInitialRequests(['component', 'job'], {
-      component: ['osd', 'mgr'],
-      job: ['Cluster Logs']
-    });
+  it('should escape LogQL label values that contain quotes or backslashes', () => {
+    expect(component.buildLogQLQuery({ component: 'mgr"x' })).toBe('{component="mgr\\"x"}');
+    expect(component.buildLogQLQuery({ component: 'a\\b' })).toBe('{component="a\\\\b"}');
+  });
 
-    expect(component.labelValues).toEqual({
-      component: ['osd', 'mgr'],
-      job: ['Cluster Logs']
-    });
+  it('should not fan out label/value discovery on init', () => {
+    flushInitialQuery();
+    httpTesting.expectNone((r) => r.url === 'api/loki/labels');
+    httpTesting.expectNone((r) => /api\/loki\/label\/.+\/values/.test(r.url));
   });
 
   it('should map query_range stream labels onto rows without mutating the response', () => {
@@ -113,10 +101,11 @@ describe('CentralizedLogComponent', () => {
       ]
     };
 
-    flushInitialRequests(['component', 'filename'], { component: ['osd'], filename: [] }, response);
+    flushInitialQuery(response);
 
     expect(component.data.length).toBe(2);
     expect(component.data[0]).toEqual({
+      id: 'osd|node-1|/var/log/ceph/ceph-osd.0.log|osd.0|1609459200000000000|0',
       timestamp: 1609459200,
       message: originalMessage,
       level: 'info',
@@ -124,8 +113,8 @@ describe('CentralizedLogComponent', () => {
       component: 'osd',
       serviceInstance: 'osd.0'
     });
-    // Stream labels are attached to every row in the stream.
     expect(component.data[1]).toEqual({
+      id: 'osd|node-1|/var/log/ceph/ceph-osd.0.log|osd.0|1609459260000000000|1',
       timestamp: 1609459260,
       message: 'plain log line',
       level: 'info',
@@ -138,7 +127,39 @@ describe('CentralizedLogComponent', () => {
     expect(component.data[0].message).toBe(originalMessage);
   });
 
-  it('should not derive level/host/component from the log message body', () => {
+  it('should assign unique ids when equal timestamps come from different streams', () => {
+    const response = {
+      resultType: 'streams',
+      result: [
+        {
+          stream: {
+            component: 'osd',
+            host: 'node-1',
+            filename: '/var/log/ceph/ceph-osd.0.log'
+          },
+          values: [['1609459200000000000', 'osd line']]
+        },
+        {
+          stream: {
+            component: 'mon',
+            host: 'node-2',
+            filename: '/var/log/ceph/ceph-mon.a.log'
+          },
+          values: [['1609459200000000000', 'mon line']]
+        }
+      ]
+    };
+
+    flushInitialQuery(response);
+
+    expect(component.data.map((row) => row.id)).toEqual([
+      'osd|node-1|/var/log/ceph/ceph-osd.0.log|osd.0|1609459200000000000|0',
+      'mon|node-2|/var/log/ceph/ceph-mon.a.log|mon.a|1609459200000000000|0'
+    ]);
+    expect(component.data[0].id).not.toBe(component.data[1].id);
+  });
+
+  it('should extract level from the log message when stream.level is absent', () => {
     const response = {
       resultType: 'streams',
       result: [
@@ -152,16 +173,12 @@ describe('CentralizedLogComponent', () => {
       ]
     };
 
-    flushInitialRequests(['component'], { component: ['osd'] }, response);
+    flushInitialQuery(response);
 
-    expect(component.data[0]).toEqual({
-      timestamp: 1609459320,
-      message: 'disk failure [ERR] on device',
-      level: '-',
-      host: 'node-2',
-      component: 'osd',
-      serviceInstance: '-'
-    });
+    expect(component.data[0].level).toBe('error');
+    expect(component.data[0].host).toBe('node-2');
+    expect(component.data[0].component).toBe('osd');
+    expect(component.data[0].serviceInstance).toBe('-');
   });
 
   it('should guard missing filename when resolving service instance', () => {
@@ -179,19 +196,10 @@ describe('CentralizedLogComponent', () => {
       ]
     };
 
-    flushInitialRequests(['component'], { component: ['osd'] }, response);
+    flushInitialQuery(response);
 
     expect(component.data[0].serviceInstance).toBe('-');
     expect(component.data[0].level).toBe('warning');
-  });
-
-  it('should extract service instance names from filenames eligible for a component', () => {
-    flushInitialRequests();
-
-    expect(component.getServiceInstancesForComponent('osd')).toEqual(['osd.0', 'osd.1']);
-    expect(component.getServiceInstancesForComponent('mon')).toEqual(['mon.a']);
-    expect(component.getServiceInstancesForComponent('rgw')).toEqual(['rgw.zone']);
-    expect(component.getServiceInstancesForComponent()).toEqual(['mgr.x']);
   });
 
   it('should extract service instance from filename paths', () => {
@@ -213,16 +221,15 @@ describe('CentralizedLogComponent', () => {
     expect(component.extractServiceInstanceFromFilename(undefined)).toBe('-');
     expect(component.extractServiceInstanceFromFilename('/tmp/unrelated.txt')).toBe('-');
   });
+
   it('should refresh logs via toolbar refresh by calling query_range again', () => {
-    flushInitialRequests();
+    flushInitialQuery();
 
     const refreshedMessage = 'refreshed mgr log line';
-    component.refresh();
+    const context = new CdTableFetchDataContext(() => undefined);
+    component.refresh(context);
 
-    const refreshReq = httpTesting.expectOne((r) => r.url === 'api/loki/query_range');
-    expect(refreshReq.request.method).toBe('GET');
-    expect(refreshReq.request.params.get('query')).toBe('{component="mgr"}');
-    refreshReq.flush({
+    expectQueryRange('{component="mgr"}', {
       resultType: 'streams',
       result: [
         {
@@ -240,5 +247,48 @@ describe('CentralizedLogComponent', () => {
     expect(component.data.length).toBe(1);
     expect(component.data[0].message).toBe(refreshedMessage);
     expect(component.data[0].serviceInstance).toBe('mgr.x');
+  });
+
+  it('should surface Loki errors through the table context without clearing rows', () => {
+    flushInitialQuery({
+      resultType: 'streams',
+      result: [
+        {
+          stream: { component: 'mgr', host: 'node-1', level: 'info' },
+          values: [['1609459400000000000', 'kept row']]
+        }
+      ]
+    });
+    expect(component.data.length).toBe(1);
+
+    const context = new CdTableFetchDataContext(() => undefined);
+    spyOn(context, 'error');
+    component.refresh(context);
+
+    const refreshReq = httpTesting.expectOne((r) => r.url === 'api/loki/query_range');
+    refreshReq.flush({ message: 'boom' }, { status: 500, statusText: 'Server Error' });
+
+    expect(context.errorConfig.resetData).toBe(false);
+    expect(context.error).toHaveBeenCalled();
+    expect(component.data.length).toBe(1);
+    expect(component.data[0].message).toBe('kept row');
+  });
+
+  it('should surface initial Loki failures through the table fetch context', () => {
+    const refreshSpy = spyOn(component, 'refresh').and.callThrough();
+
+    fixture.detectChanges();
+
+    // autoReload=0 → cd-table.reloadData() emits fetchData with a real context.
+    expect(refreshSpy).toHaveBeenCalled();
+    const context = refreshSpy.calls.mostRecent().args[0] as CdTableFetchDataContext;
+    expect(context instanceof CdTableFetchDataContext).toBeTruthy();
+    const errorSpy = spyOn(context, 'error');
+
+    const req = httpTesting.expectOne((r) => r.url === 'api/loki/query_range');
+    req.flush({ message: 'boom' }, { status: 500, statusText: 'Server Error' });
+
+    expect(errorSpy).toHaveBeenCalled();
+    expect(component.data.length).toBe(0);
   });
 });
