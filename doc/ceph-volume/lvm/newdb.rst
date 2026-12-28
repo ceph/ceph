@@ -45,7 +45,10 @@ following steps:
 
    .. prompt:: bash #
 
-      cephadm shell --fsid <cid> --name osd.<osd> -- ceph-bluestore-tool bluefs-bdev-migrate --path /var/lib/ceph/osd/ceph-<osd> --yes-i-really-mean-it --devs-source /var/lib/ceph/osd/ceph-<osd>/block --dev-target /var/lib/ceph/osd/ceph-<osd>/block.db
+      cephadm shell --fsid <cid> --name osd.<osd> -- ceph-bluestore-tool bluefs-bdev-migrate --path /var/lib/ceph/osd/ceph-<osd> [--yes-i-really-mean-it] --devs-source /var/lib/ceph/osd/ceph-<osd>/block --dev-target /var/lib/ceph/osd/ceph-<osd>/block.db
+
+   Without ``--yes-i-really-mean-it``, ``ceph-bluestore-tool`` refuses the
+   command.
 
 #. Restart the OSD:
 

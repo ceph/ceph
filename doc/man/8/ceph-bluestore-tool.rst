@@ -32,9 +32,9 @@ Synopsis
   --dest-file *bluefs file*
 | **ceph-bluestore-tool** bluefs-super-dump --path *osd path*
 | **ceph-bluestore-tool** bluefs-log-dump --path *osd path*
-| **ceph-bluestore-tool** bluefs-bdev-new-wal --path *osd path* --dev-target *new-device*
-| **ceph-bluestore-tool** bluefs-bdev-new-db --path *osd path* --dev-target *new-device*
-| **ceph-bluestore-tool** bluefs-bdev-migrate --path *osd path* --dev-target *new-device* --devs-source *device1* [--devs-source *device2*]
+| **ceph-bluestore-tool** bluefs-bdev-new-wal --path *osd path* --dev-target *new-device* [--yes-i-really-mean-it]
+| **ceph-bluestore-tool** bluefs-bdev-new-db --path *osd path* --dev-target *new-device* [--yes-i-really-mean-it]
+| **ceph-bluestore-tool** bluefs-bdev-migrate --path *osd path* --dev-target *new-device* --devs-source *device1* [--devs-source *device2*] [--yes-i-really-mean-it]
 | **ceph-bluestore-tool** free-dump|free-score|free-fragmentation
   --path *osd path* [ --allocator block/bluefs-wal/bluefs-db ]
 | **ceph-bluestore-tool** bluefs-stats --path *osd path*
