@@ -24,6 +24,7 @@
 #include <fstream>
 #include <filesystem>
 #include <linux/limits.h>
+#include <sys/vfs.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
 #include <climits>
@@ -25501,6 +25502,25 @@ protected:
 	}
       }
     }
+    /* Its time is the gateway's clock when it was written, and its file's
+     * mtime once a fill read it:  a moment apart, which may be two sides of
+     * a second. */
+    static constexpr std::string_view MTIME = " mtime ";
+    const auto seconds = [](const std::string& v) {
+      return std::stoll(v.substr(v.find(MTIME) + MTIME.size()));
+    };
+    for (auto& [k, v] : got) {
+      const auto it = want.find(k);
+      if ((it == want.end()) ||
+	  !(v.ends_with("flags 0x7") || v.ends_with("flags 0x5"))) {
+	continue;
+      }
+      const auto a = seconds(v), b = seconds(it->second);
+      if (std::abs(a - b) == 1) {
+	const auto at = v.find(MTIME) + MTIME.size();
+	v.replace(at, std::to_string(a).size(), std::to_string(b));
+      }
+    }
     std::vector<std::string> out;
     for (const auto& [k, v] : got) {
       if (auto it = want.find(k); (it == want.end()) || (it->second != v)) {
@@ -26003,6 +26023,23 @@ TEST_F(NSFSOwnChangeTest, ListingsThatFindOneChangeReadTheDirectoryOnce)
   hook();
 }
 
+/* What differ() lets pass:  a second in a delete marker's time, and nothing
+ * else. */
+TEST_F(NSFSOwnChangeTest, RowsDifferByMoreThanADeleteMarkersSecond)
+{
+  const auto row = [](int64_t mtime, std::string_view flags, int size = 0) {
+    return Rows{{"k []", fmt::format("size {} etag e owner o mtime {} class "
+				     "STANDARD flags {}", size, mtime, flags)}};
+  };
+  EXPECT_TRUE(differ(row(100, "0x7"), row(99, "0x7")).empty());
+  EXPECT_TRUE(differ(row(99, "0x5"), row(100, "0x5")).empty());
+  EXPECT_FALSE(differ(row(102, "0x7"), row(100, "0x7")).empty());
+  EXPECT_FALSE(differ(row(100, "0x7", 1), row(99, "0x7")).empty());
+  EXPECT_FALSE(differ(row(100, "0x7"), row(99, "0x5")).empty());
+  EXPECT_FALSE(differ(row(100, "0x3"), row(99, "0x3")).empty());
+  EXPECT_FALSE(differ(row(100, "0x7"), Rows{}).empty());
+}
+
 /* A listing reads a directory with the bucket not locked:  what RGW changes
  * meanwhile is done at once, and is in the cache after it. */
 class NSFSDirectoryReadTest : public NSFSOwnChangeTest {
@@ -26021,6 +26058,29 @@ protected:
     EXPECT_EQ(differ(rows(versioned), cached), std::vector<std::string>{});
   }
   void changes_during_a_read(bool versioned);
+  void reads_beside_writers();
+
+  /* directories of this many names are read and compared in parts, by the
+   * fill threads, which TestDriver::init() does not start */
+  void split_from(size_t n) {
+    cache()->split_from = n;
+    nsfs::fill_pool().start(8);
+    started = true;
+  }
+  bool started{false};
+  void TearDown() override {
+    if (started) {
+      nsfs::fill_pool().stop();
+    }
+    NSFSOwnChangeTest::TearDown();
+  }
+  /* a read that begins in parts:  the first, which has no positions yet, and
+   * the next.  True where the filesystem allows it. */
+  bool reads_in_parts() {
+    struct statfs sfs;
+    return (::statfs(bucket_path().c_str(), &sfs) == 0) &&
+      (sfs.f_type == 0x47504653);
+  }
 };
 
 void NSFSDirectoryReadTest::changes_during_a_read(bool versioned)
@@ -26076,6 +26136,111 @@ void NSFSDirectoryReadTest::changes_during_a_read(bool versioned)
 TEST_F(NSFSDirectoryReadTest, RGWsChangesDuringAReadAreKept)
 {
   ASSERT_NO_FATAL_FAILURE(changes_during_a_read(false));
+}
+
+TEST_F(NSFSDirectoryReadTest, RGWsChangesDuringAReadInPartsAreKept)
+{
+  split_from(4);
+  ASSERT_NO_FATAL_FAILURE(changes_during_a_read(false));
+}
+
+TEST_F(NSFSDirectoryReadTest, RGWsChangesDuringAReadInPartsWithVersionsAreKept)
+{
+  split_from(4);
+  ASSERT_NO_FATAL_FAILURE(enable_versions());
+  ASSERT_NO_FATAL_FAILURE(changes_during_a_read(true));
+}
+
+/* A large directory is read in parts, from where an earlier read said they
+ * begin, and compared in parts:  what changed outside is listed, and nothing
+ * else changes. */
+TEST_F(NSFSDirectoryReadTest, ALargeDirectoryIsReadInParts)
+{
+  split_from(100);
+  std::set<std::string> want;
+  const auto add = [&](const std::string& name) {
+    sideload(bucket_path(), name, "x");
+    want.insert(name);
+  };
+  const auto listed = [&] {
+    std::set<std::string> got;
+    for (const auto& [row, _] : rows(false)) {
+      /* an index key's name:  a leading '_' is doubled */
+      got.insert(row.substr(row.starts_with("__") ? 1 : 0).substr(
+	0, row.find(' ') - (row.starts_with("__") ? 1 : 0)));
+    }
+    return got;
+  };
+  /* in the bucket's own directory and below, names around '/', and ones
+   * that index keys escape */
+  for (int i = 0; i < 1000; ++i) {
+    add(fmt::format("f{:04}", i));
+    add(fmt::format("d/f{:04}", i));
+  }
+  for (int i = 0; i < 50; ++i) {
+    add(fmt::format("_u{}", i));
+    add(fmt::format("d/_u{}", i));
+    add(fmt::format("d/s{}/x", i));
+    add(fmt::format("d/s{}-x", i));
+    add(fmt::format("d/s{}a", i));
+  }
+  ASSERT_EQ(listed(), want);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  settle();
+  for (int round = 0; round < 4; ++round) {
+    const uint64_t split = cache()->split_read_count;
+    for (int i = round; i < 1000; i += 97) {
+      for (const char* dir : {"", "d/"}) {
+	const auto name = fmt::format("{}f{:04}", dir, i);
+	sf::remove(bucket_path() / name);
+	want.erase(name);
+	add(fmt::format("{}new{}-{}", dir, round, i));
+      }
+    }
+    sf::remove_all(bucket_path() / fmt::format("d/s{}", round));
+    want.erase(fmt::format("d/s{}/x", round));
+    add(fmt::format("d/t{}/y", round));
+    settle();
+    ASSERT_EQ(listed(), want) << "round " << round;
+    if (round && reads_in_parts()) {
+      EXPECT_GE(uint64_t(cache()->split_read_count), split + 2);
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(agrees_with_a_fill(false));
+}
+
+/* A read in parts that missed names removes no rows for them:  the directory
+ * is read again, whole. */
+TEST_F(NSFSDirectoryReadTest, APartNotReadLosesNothing)
+{
+  split_from(100);
+  for (int i = 0; i < 1000; ++i) {
+    sideload(bucket_path(), fmt::format("d/f{:04}", i), "x");
+  }
+  if (!reads_in_parts()) {
+    GTEST_SKIP() << "directories are read in parts on GPFS only";
+  }
+  ASSERT_EQ(rows(false).size(), 1000u);
+  ASSERT_NO_FATAL_FAILURE(wait_filled());
+  settle();
+  sideload(bucket_path(), "d/one", "x");
+  settle();
+  ASSERT_EQ(rows(false).size(), 1001u);
+
+  size_t dropped = 0;
+  cache()->split_read_hook = [&](file::listing::ChildNames& names) {
+    for (auto& part : names.chunks[1].names) {
+      dropped += part.size();
+      part.clear();
+    }
+  };
+  sideload(bucket_path(), "d/two", "x");
+  sf::remove(bucket_path() / "d/f0500");
+  settle();
+  EXPECT_EQ(rows(false).size(), 1001u);
+  EXPECT_GT(dropped, 0u);
+  cache()->split_read_hook = nullptr;
+  ASSERT_NO_FATAL_FAILURE(agrees_with_a_fill(false));
 }
 
 TEST_F(NSFSDirectoryReadTest, RGWsChangesDuringAReadWithVersionsAreKept)
@@ -26150,7 +26315,7 @@ TEST_F(NSFSDirectoryReadTest, ADirectoryIsReadAgainInTheBackground)
 
 /* Writers, a filesystem client and listings at once, each listing reading
  * what RGW changed:  the cache ends as a fill would have it. */
-TEST_F(NSFSDirectoryReadTest, ReadsBesideWritersLeaveTheCacheRight)
+void NSFSDirectoryReadTest::reads_beside_writers()
 {
   ConfSetting overdue("rgw_nsfs_listing_provisional_interval", "0");
   for (int i = 0; i < 200; ++i) {
@@ -26209,6 +26374,17 @@ TEST_F(NSFSDirectoryReadTest, ReadsBesideWritersLeaveTheCacheRight)
   }
   settle();
   ASSERT_NO_FATAL_FAILURE(agrees_with_a_fill(false));
+}
+
+TEST_F(NSFSDirectoryReadTest, ReadsBesideWritersLeaveTheCacheRight)
+{
+  ASSERT_NO_FATAL_FAILURE(reads_beside_writers());
+}
+
+TEST_F(NSFSDirectoryReadTest, ReadsInPartsBesideWritersLeaveTheCacheRight)
+{
+  split_from(50);
+  ASSERT_NO_FATAL_FAILURE(reads_beside_writers());
 }
 
 /* A cache emptied under a fill is filled again, by a fill that owes the

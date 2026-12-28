@@ -1319,6 +1319,12 @@ GPFSStrategy::~GPFSStrategy()
   }
 }
 
+bool on_gpfs(int fd)
+{
+  struct statfs sfs;
+  return (::fstatfs(fd, &sfs) == 0) && (sfs.f_type == GPFS_SUPER_MAGIC);
+}
+
 unsigned GPFSStrategy::put_max_open_files() const
 {
   return g_conf().get_val<uint64_t>("rgw_nsfs_gpfs_put_max_open_files");

@@ -186,6 +186,9 @@ struct CopyHints {
   std::atomic<uint64_t>* buffered_bytes = nullptr;
 };
 
+/* whether the file open on `fd` is on GPFS */
+bool on_gpfs(int fd);
+
 class FSStrategy {
 public:
   virtual ~FSStrategy() = default;

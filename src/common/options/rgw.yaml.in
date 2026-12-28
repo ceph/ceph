@@ -5290,10 +5290,11 @@ options:
     This many threads read the files of a directory at a time, and the
     request's own thread stores what they read, in the order it would have
     read them.  With rgw_nsfs_listing_revalidate the same threads compare
-    listed objects with their files.  The threads are shared by every bucket
-    being filled or listed.  Read
-    once, when the gateway starts.  0 reads on the request's thread, one file
-    at a time.
+    listed objects with their files, and read a large directory that changed,
+    in parts where the filesystem is GPFS, and compare its names with the
+    cache.  The threads are shared by every bucket being filled or listed.
+    Read once, when the gateway starts.  0 reads on the request's thread, one
+    file at a time.
   default: 16
   min: 0
   max: 256

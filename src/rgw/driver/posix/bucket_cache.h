@@ -24,7 +24,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
+#include <iterator>
 #include <thread>
 #include <filesystem>
 #include <boost/container/flat_map.hpp>
@@ -200,6 +202,8 @@ struct DirRecord {
   /* when a listing or a fill last began to read the directory, by
    * revalidation_seq() */
   uint64_t read_seq{0};
+  /* of a large directory, where the next read may start its parts */
+  std::shared_ptr<const std::vector<int64_t>> positions;
 
   /* Whether RGW's own change, whose record this is, left the directory as
    * `s` or later than it. */
@@ -319,42 +323,170 @@ struct Reading {
   }
 };
 
-/* The names in a directory, and which of them were asked for.  A table of
- * indices, and not a set:  a directory may have millions. */
-class NameTable {
-  std::vector<std::string> names;
-  std::vector<bool> found;
-  std::vector<uint32_t> slots;	/* an index into names, plus one */
+/* Runs f(0) to f(n - 1), on several threads where there are any, and
+ * returns when all have. */
+using parallel_t = std::function<void(size_t n,
+				      const std::function<void(size_t)>& f)>;
 
-  size_t slot(std::string_view n) const {
-    size_t i = XXH64(n.data(), n.size(), 0) & (slots.size() - 1);
-    while (slots[i] && (names[slots[i] - 1] != n)) {
-      i = (i + 1) & (slots.size() - 1);
+/* The names in a directory, as Revalidation::read_dir() gives them:  from
+ * each part of the directory that was read apart a chunk of text, and where
+ * the names are in it, apart by their hash. */
+struct ChildNames {
+  static constexpr unsigned PART_BITS = 6;
+  static constexpr size_t PARTS = 1 << PART_BITS;
+
+  struct Name {
+    uint64_t hash;
+    uint64_t at;
+    uint32_t len;
+  };
+  struct Chunk {
+    std::string text;
+    std::array<std::vector<Name>, PARTS> names;
+
+    /* the name is `prefix`, `leaf` and, of a directory, '/' */
+    void add(std::string_view prefix, std::string_view leaf, bool is_dir) {
+      const size_t at = text.size();
+      text.append(prefix).append(leaf);
+      if (is_dir) {
+	text += '/';
+      }
+      const uint32_t len = text.size() - at;
+      const uint64_t h = hash_of({text.data() + at, len});
+      names[part_of(h)].push_back({h, at, len});
     }
-    return i;
+  };
+
+  static uint64_t hash_of(std::string_view n) {
+    return XXH64(n.data(), n.size(), 0);
+  }
+  static size_t part_of(uint64_t hash) { return hash >> (64 - PART_BITS); }
+
+  std::vector<Chunk> chunks;
+  /* where in the directory a later read may start its parts */
+  std::vector<int64_t> positions;
+};
+
+/* The names in a directory, and which of them were asked for.  Tables of
+ * indices, and not a set:  a directory may have millions.  A table to each
+ * part of the names, so that threads build them apart. */
+class NameTable {
+  struct Name {
+    const char* data;
+    uint32_t len;
+    uint8_t found;
+    std::string_view view() const { return {data, len}; }
+  };
+  struct Slot {
+    uint32_t index;	/* into names, plus one */
+    uint32_t tag;	/* of the hash, which most names differ in */
+  };
+  struct Part {
+    std::vector<Name> names;
+    std::vector<Slot> slots;
+
+    Slot& slot(uint64_t hash, std::string_view n) {
+      const uint32_t tag = hash >> 24;
+      size_t i = hash & (slots.size() - 1);
+      while (slots[i].index && ((slots[i].tag != tag) ||
+				(names[slots[i].index - 1].view() != n))) {
+	i = (i + 1) & (slots.size() - 1);
+      }
+      return slots[i];
+    }
+  };
+
+  std::vector<ChildNames::Chunk> chunks;
+  std::array<Part, ChildNames::PARTS> parts;
+
+  void build(size_t p) {
+    Part& part = parts[p];
+    size_t n = 0;
+    for (const auto& c : chunks) {
+      n += c.names[p].size();
+    }
+    part.names.reserve(n);
+    part.slots.resize(std::bit_ceil((n * 2) + 1));
+    for (auto& c : chunks) {
+      for (const auto& nm : c.names[p]) {
+	const std::string_view v{c.text.data() + nm.at, nm.len};
+	Slot& s = part.slot(nm.hash, v);
+	if (!s.index) {	/* else read twice */
+	  part.names.push_back({v.data(), nm.len, 0});
+	  s = {uint32_t(part.names.size()), uint32_t(nm.hash >> 24)};
+	}
+      }
+      std::vector<ChildNames::Name>{}.swap(c.names[p]);
+    }
   }
 
 public:
-  explicit NameTable(std::vector<std::string>&& v)
-    : names(std::move(v)), found(names.size()),
-      slots(std::bit_ceil((names.size() * 2) + 1)) {
-    for (size_t i = 0; i < names.size(); ++i) {
-      slots[slot(names[i])] = i + 1;
+  NameTable(std::vector<ChildNames::Chunk>&& c, size_t split_from,
+	    const parallel_t& parallel) : chunks(std::move(c)) {
+    size_t n = 0;
+    for (const auto& chunk : chunks) {
+      for (const auto& names : chunk.names) {
+	n += names.size();
+      }
+    }
+    if (n < split_from) {
+      for (size_t p = 0; p < parts.size(); ++p) {
+	build(p);
+      }
+    } else {
+      parallel(parts.size(), [this](size_t p) { build(p); });
     }
   }
-  bool find(std::string_view n) {
-    const auto at = slots[slot(n)];
-    if (at) {
-      found[at - 1] = true;
+  NameTable(const NameTable&) = delete;
+  NameTable& operator=(const NameTable&) = delete;
+
+  size_t size() const {
+    size_t n = 0;
+    for (const auto& p : parts) {
+      n += p.names.size();
     }
-    return at;
+    return n;
+  }
+  /* from any number of threads */
+  bool find(std::string_view n) {
+    const uint64_t hash = ChildNames::hash_of(n);
+    Part& part = parts[ChildNames::part_of(hash)];
+    const Slot& s = part.slot(hash, n);
+    if (s.index) {
+      std::atomic_ref<uint8_t>{part.names[s.index - 1].found}.store(
+	1, std::memory_order_relaxed);
+    }
+    return s.index;
+  }
+  /* up to `n` - 1 of the names, sorted, that divide them about evenly */
+  std::vector<std::string> dividers(size_t n) const {
+    static constexpr size_t SAMPLES = 16;	/* to a divider */
+    std::vector<std::string> some, out;
+    const size_t step = std::max<size_t>(size() / (n * SAMPLES), 1);
+    size_t i = 0;
+    for (const auto& p : parts) {
+      for (; i < p.names.size(); i += step) {
+	some.emplace_back(p.names[i].view());
+      }
+      i -= p.names.size();
+    }
+    std::ranges::sort(some);
+    for (size_t d = 1; d < n; ++d) {
+      const size_t at = some.size() * d / n;
+      if ((at < some.size()) && (out.empty() || (out.back() != some[at]))) {
+	out.push_back(some[at]);
+      }
+    }
+    return out;
   }
   /* those never asked for, sorted */
-  std::vector<std::string> unfound() {
+  std::vector<std::string> unfound() const {
     std::vector<std::string> out;
-    for (size_t i = 0; i < names.size(); ++i) {
-      if (!found[i] && (slots[slot(names[i])] == i + 1)) {
-	out.push_back(names[i]);
+    for (const auto& p : parts) {
+      for (const auto& n : p.names) {
+	if (!n.found) {
+	  out.emplace_back(n.view());
+	}
       }
     }
     std::ranges::sort(out);
@@ -837,10 +969,18 @@ struct Revalidation {
   virtual int stat_dir(const DoutPrefixProvider* dpp, optional_yield y,
 		       B* b, const std::string& prefix, DirStat& st) = 0;
   /* the listable children of a directory:  a file's name, a
-   * subdirectory's prefix */
+   * subdirectory's prefix.  In parts, more than one chunk, where `from` has
+   * the positions of an earlier read and the filesystem allows it.  Of
+   * `split_from` names or more, with positions for the next one. */
   virtual int read_dir(const DoutPrefixProvider* dpp, optional_yield y,
 		       B* b, const std::string& prefix,
-		       std::vector<std::string>& children) = 0;
+		       const std::vector<int64_t>* from, size_t split_from,
+		       ChildNames& children) = 0;
+  /* whether the tree has any of these, as read_dir() names them */
+  virtual bool any_there(const DoutPrefixProvider* dpp, B* b,
+			 const std::vector<std::string>& names) = 0;
+  /* parallel_t */
+  virtual void parallel(size_t n, const std::function<void(size_t)>& f) = 0;
   /* entries for these children of `prefix`, a subdirectory whole, as the
    * fill builds them;  a child gone since is skipped */
   virtual int build(const DoutPrefixProvider* dpp, optional_yield y, B* b,
@@ -1170,6 +1310,12 @@ public:
   std::atomic<uint64_t> reconcile_count{0};
   std::atomic<uint64_t> entry_check_count{0};
   std::atomic<uint64_t> rebuild_count{0};
+  std::atomic<uint64_t> split_read_count{0};
+
+  /* names in a directory from which it is read, and compared, by several
+   * threads;  and, for tests, what such a read found */
+  size_t split_from{100000};
+  std::function<void(ChildNames&)> split_read_hook;
 
   /* `r` outlives the cache;  set once, before the first listing.  The
    * threads of the background fills are made here, as the driver's fill
@@ -2295,98 +2441,41 @@ public:
     return read_changes(dpp, y, b, sal_bucket, prefix, was, *rd, ulk);
   }
 
-  /* refresh_dir()'s read.  Entered with `ulk` not held;  left either way. */
-  int read_changes(const DoutPrefixProvider* dpp, optional_yield y,
-		   BucketCacheEntry<D, B, YP>* b, B* sal_bucket,
-		   const std::string& prefix, const DirRecord& was,
-		   Reading& rd, unique_lock& ulk) {
+  /* The children of `prefix` with rows in the cache that are not in
+   * `disk`, and which of them, `older`, have one from before `rd`.  Marks
+   * the others found.  Of a large directory by several threads, each in
+   * its own transaction:  what is different between those is RGW's change,
+   * and in rd.changed. */
+  void not_there(BucketCacheEntry<D, B, YP>* b, const std::string& prefix,
+		 NameTable& disk, const Reading& rd,
+		 std::vector<std::string>& gone,
+		 std::set<std::string, std::less<>>& older) {
     using namespace LMDBSafe;
-    static constexpr size_t BATCH = 4096;
-    ++reconcile_count;
-
-    DirStat st;
-    int ret = rv->stat_dir(dpp, y, sal_bucket, prefix, st);
-    std::vector<std::string> names;
-    if (ret == 0) {
-      /* A .versions/ changed by someone else:  its entries are versions of
-       * several names, which only the fill's walk assembles. */
-      if (was.baseline && ((st.vino != was.st.vino) ||
-			   (st.vmtime_ns != was.st.vmtime_ns))) {
-	own_changes.settle(b->name, ceph::coarse_mono_clock::now() +
-			   OWN_CHANGE_WAIT);
-	lock_guard lk{b->mtx};
-	const auto it = b->dirs.find(prefix);
-	if ((it == b->dirs.end()) || !it->second.provisional_ns ||
-	    (it->second.st.vino != st.vino) ||
-	    (it->second.st.vmtime_ns < st.vmtime_ns)) {
-	  return RECONCILE_REFILL;
-	}
-      }
-      ret = rv->read_dir(dpp, y, sal_bucket, prefix, names);
-    }
-    if ((ret == -ENOENT) && prefix.empty()) {
-      return RECONCILE_REFILL;
-    }
-    if ((ret < 0) && (ret != -ENOENT)) {
-      return ret;
-    }
-    if (fill_hook) {
-      fill_hook(3);
-    }
-
-    /* The cache was emptied, or filled again, since:  the read is no use.
-     * LOCKED. */
-    const auto superseded = [&] {
-      const auto it = b->dirs.find(prefix);
-      return !(b->flags & BucketCacheEntry<D, B, YP>::FLAG_FILLED) ||
-	(it == b->dirs.end()) || (it->second.read_seq > rd.seq);
-    };
-    const auto superseded_ret = [&] {
-      return (b->flags & BucketCacheEntry<D, B, YP>::FLAG_FILLED)
-	? 0 : RECONCILE_REFILL;
+    static constexpr size_t RANGES = 64;
+    struct Found {
+      std::vector<std::string> gone, older;
     };
 
-    if (ret == -ENOENT) {
-      ulk.lock();
-      if (superseded()) {
-	return superseded_ret();
-      }
-      /* made again by RGW:  its record is RGW's, and the next page's */
-      if (rd.changed.empty()) {
-	auto txn = b->env->getRWTransaction();
-	remove_subtree(txn, b, prefix);
-	txn->commit();
-      }
-      return 0;
-    }
-
-    const size_t on_disk = names.size();
-    NameTable disk{std::move(names)};
-
-    /* what the cache holds directly under `prefix` and the directory does
-     * not:  names with an entry a file backs, and the prefixes of
-     * subdirectories, each subdirectory's range skipped with one seek */
-    std::vector<std::string> gone;
-    /* those of them, where names have versions, with a row from before the
-     * read.  A version RGW wrote since has a row of its own, and does not
-     * replace that one. */
-    std::set<std::string, std::less<>> older;
-    {
+    /* the names from `lo` and before `hi`, or to the end where empty;  each
+     * subdirectory's range is skipped with one seek */
+    const auto scan = [&](const std::string& lo, const std::string& hi,
+			  Found& out) {
       auto txn = b->env->getROTransaction();
       auto cursor = txn->getCursor(b->dbi);
       MDBOutVal key, data;
-      std::string seek{prefix};
+      std::string seek{lo};
       int rc = seek.empty() ? cursor.get(key, data, MDB_FIRST)
 	: cursor.lower_bound(MDBInVal(seek), key, data);
       const auto held = [&](std::string_view child) {
-	if (!disk.find(child) && (gone.empty() || (gone.back() != child))) {
-	  gone.emplace_back(child);
+	if (!disk.find(child) &&
+	    (out.gone.empty() || (out.gone.back() != child))) {
+	  out.gone.emplace_back(child);
 	}
       };
       while (rc == 0) {
 	const std::string_view kv = key.get<std::string_view>();
 	const std::string_view name = kv.substr(0, kv.find('\0'));
-	if (!name.starts_with(prefix)) {
+	if (!name.starts_with(prefix) || (!hi.empty() && (name >= hi))) {
 	  break;
 	}
 	const std::string_view child = Reading::child_of(prefix, name);
@@ -2402,8 +2491,8 @@ public:
 	       std::errc{0}) && file_backed(e)) {
 	    held(child);
 	    if (b->fs_versions && (est.ctime_ns < rd.began_real_ns) &&
-		!gone.empty() && (gone.back() == child)) {
-	      older.emplace(child);
+		!out.gone.empty() && (out.gone.back() == child)) {
+	      out.older.emplace_back(child);
 	    }
 	  }
 	  rc = cursor.get(key, data, MDB_NEXT);
@@ -2414,25 +2503,169 @@ public:
 	  rc = cursor.lower_bound(MDBInVal(seek), key, data);
 	}
       }
+    };
+
+    /* children's names, so that none's entries are in two ranges */
+    std::vector<std::string> bounds{prefix};
+    if (disk.size() >= split_from) {
+      std::ranges::move(disk.dividers(RANGES), std::back_inserter(bounds));
     }
-    /* a subdirectory with a record and no entries is known, not new;  not
-     * by what RGW did since the read began, which `unread` has */
-    ulk.lock();
-    if (superseded()) {
-      return superseded_ret();
+    bounds.emplace_back();
+    std::vector<Found> found(bounds.size() - 1);
+    if (found.size() == 1) {
+      scan(bounds[0], bounds[1], found[0]);
+    } else {
+      rv->parallel(found.size(), [&](size_t i) {
+	scan(bounds[i], bounds[i + 1], found[i]);
+      });
     }
-    for (auto it = b->dirs.upper_bound(prefix);
-	 (it != b->dirs.end()) && it->first.starts_with(prefix);) {
-      std::string child{Reading::child_of(prefix, it->first)};
-      if (!rd.changed.contains(child) && !disk.find(child)) {
-	gone.push_back(child);
+    for (auto& f : found) {
+      std::ranges::move(f.gone, std::back_inserter(gone));
+      older.insert(f.older.begin(), f.older.end());
+    }
+  }
+
+  /* refresh_dir()'s read.  Entered with `ulk` not held;  left either way. */
+  int read_changes(const DoutPrefixProvider* dpp, optional_yield y,
+		   BucketCacheEntry<D, B, YP>* b, B* sal_bucket,
+		   const std::string& prefix, const DirRecord& was,
+		   Reading& rd, unique_lock& ulk) {
+    using namespace LMDBSafe;
+    static constexpr size_t BATCH = 4096;
+    ++reconcile_count;
+
+    DirStat st;
+    int ret = rv->stat_dir(dpp, y, sal_bucket, prefix, st);
+    if (ret == 0) {
+      /* A .versions/ changed by someone else:  its entries are versions of
+       * several names, which only the fill's walk assembles. */
+      if (was.baseline && ((st.vino != was.st.vino) ||
+			   (st.vmtime_ns != was.st.vmtime_ns))) {
+	own_changes.settle(b->name, ceph::coarse_mono_clock::now() +
+			   OWN_CHANGE_WAIT);
+	lock_guard lk{b->mtx};
+	const auto it = b->dirs.find(prefix);
+	if ((it == b->dirs.end()) || !it->second.provisional_ns ||
+	    (it->second.st.vino != st.vino) ||
+	    (it->second.st.vmtime_ns < st.vmtime_ns)) {
+	  return RECONCILE_REFILL;
+	}
       }
-      child.back() = '/' + 1;
-      it = b->dirs.lower_bound(child);
     }
-    std::ranges::sort(gone);
-    gone.erase(std::ranges::unique(gone).begin(), gone.end());
-    ulk.unlock();
+
+    /* The cache was emptied, or filled again, since:  the read is no use.
+     * LOCKED. */
+    const auto superseded = [&] {
+      const auto it = b->dirs.find(prefix);
+      return !(b->flags & BucketCacheEntry<D, B, YP>::FLAG_FILLED) ||
+	(it == b->dirs.end()) || (it->second.read_seq > rd.seq);
+    };
+    const auto superseded_ret = [&] {
+      return (b->flags & BucketCacheEntry<D, B, YP>::FLAG_FILLED)
+	? 0 : RECONCILE_REFILL;
+    };
+
+    std::shared_ptr<const std::vector<int64_t>> positions;
+    std::optional<NameTable> table;
+    size_t nparts = 0;
+    /* what the cache holds directly under `prefix` and the directory does
+     * not:  names with an entry a file backs, and the prefixes of
+     * subdirectories */
+    std::vector<std::string> gone;
+    /* those of them, where names have versions, with a row from before the
+     * read.  A version RGW wrote since has a row of its own, and does not
+     * replace that one. */
+    std::set<std::string, std::less<>> older;
+    for (bool split = true;; split = false) {
+      ChildNames names;
+      if (ret == 0) {
+	ret = rv->read_dir(dpp, y, sal_bucket, prefix,
+			   split ? was.positions.get() : nullptr, split_from,
+			   names);
+      }
+      if ((ret == -ENOENT) && prefix.empty()) {
+	return RECONCILE_REFILL;
+      }
+      if ((ret < 0) && (ret != -ENOENT)) {
+	return ret;
+      }
+      nparts = names.chunks.size();
+      split = nparts > 1;
+      if (split) {
+	++split_read_count;
+	if (split_read_hook) {
+	  split_read_hook(names);
+	}
+      }
+      if (fill_hook) {
+	fill_hook(3);
+      }
+
+      if (ret == -ENOENT) {
+	ulk.lock();
+	if (superseded()) {
+	  return superseded_ret();
+	}
+	/* made again by RGW:  its record is RGW's, and the next page's */
+	if (rd.changed.empty()) {
+	  auto txn = b->env->getRWTransaction();
+	  remove_subtree(txn, b, prefix);
+	  txn->commit();
+	}
+	return 0;
+      }
+
+      positions.reset();
+      if (!names.positions.empty()) {
+	positions = std::make_shared<const std::vector<int64_t>>(
+	  std::move(names.positions));
+      }
+      table.emplace(std::move(names.chunks), split_from,
+		    [this](size_t n, const std::function<void(size_t)>& f) {
+		      rv->parallel(n, f);
+		    });
+      gone.clear();
+      older.clear();
+      not_there(b, prefix, *table, rd, gone, older);
+
+      /* a subdirectory with a record and no entries is known, not new;  not
+       * by what RGW did since the read began, which `unread` has */
+      ulk.lock();
+      if (superseded()) {
+	return superseded_ret();
+      }
+      for (auto it = b->dirs.upper_bound(prefix);
+	   (it != b->dirs.end()) && it->first.starts_with(prefix);) {
+	std::string child{Reading::child_of(prefix, it->first)};
+	if (!rd.changed.contains(child) && !table->find(child)) {
+	  gone.push_back(child);
+	}
+	child.back() = '/' + 1;
+	it = b->dirs.lower_bound(child);
+      }
+      std::ranges::sort(gone);
+      gone.erase(std::ranges::unique(gone).begin(), gone.end());
+      std::vector<std::string> check;
+      if (split) {
+	std::ranges::copy_if(gone, std::back_inserter(check),
+			     [&](const auto& g) {
+			       return !rd.changed.contains(g);
+			     });
+      }
+      ulk.unlock();
+
+      /* Reading in parts relies on positions that the filesystem gave
+       * earlier.  Before a row goes for a name such a read did not find,
+       * ask for the name;  one that is there, which may be new, has the
+       * directory read from its start to its end. */
+      if (check.empty() || !rv->any_there(dpp, sal_bucket, check)) {
+	break;
+      }
+      ldpp_dout(dpp, 5) << "BucketCache: reading " << b->name << "/" << prefix
+	<< " again, whole:  a name not found is there" << dendl;
+    }
+    NameTable& disk = *table;
+    const size_t on_disk = disk.size();
     const std::vector<std::string> added = disk.unfound();
 
     for (size_t i = 0; i < gone.size();) {
@@ -2556,9 +2789,10 @@ public:
       r.provisional_ns.reset();
     }
     r.read_seq = rd.seq;
+    r.positions = std::move(positions);
     ldpp_dout(dpp, 10) << "BucketCache: read " << b->name << "/" << prefix
       << ":  " << on_disk << " there, " << added.size() << " added, "
-      << gone.size() << " gone" << dendl;
+      << gone.size() << " gone;  read in " << nparts << " parts" << dendl;
     return 0;
   }
 

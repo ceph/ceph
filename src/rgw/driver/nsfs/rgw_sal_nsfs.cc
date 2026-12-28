@@ -9286,57 +9286,237 @@ public:
   }
 
   int read_dir(const DoutPrefixProvider* dpp, optional_yield, NSFSBucket* b,
-	       const std::string& prefix,
-	       std::vector<std::string>& children) override {
+	       const std::string& prefix, const std::vector<int64_t>* from,
+	       size_t split_from,
+	       file::listing::ChildNames& children) override {
+    static constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    static constexpr size_t MAX_PARTS = 32;
     const int fd = bucket_fd(dpp, b);
     if (fd < 0) {
       return fd;
     }
     hold(dpp);
     const std::string path = path_of(prefix);
-    const int dfd = ::openat(fd, path.c_str(),
-			     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int dfd = ::openat(fd, path.c_str(), FLAGS);
     if (dfd < 0) {
       return ((errno == ENOENT) || (errno == ENOTDIR) || (errno == ELOOP))
 	? -ENOENT : -errno;
     }
-    DIR* d = ::fdopendir(dfd);
-    if (!d) {
-      const int err = errno;
-      ::close(dfd);
-      return -err;
-    }
-    auto close_d = make_scope_guard([d] { ::closedir(d); });
-    const std::string fprefix = (path == ".") ? std::string{} : path + "/";
-    const auto& rn = driver->get_reserved_names();
-    errno = 0;
-    while (struct dirent* de = ::readdir(d)) {
-      const std::string_view name{de->d_name};
-      if ((name == ".") || (name == "..")) {
-	continue;
+    std::vector<int> fds{dfd};
+    auto close_fds = make_scope_guard([&fds] {
+      for (const int f : fds) {
+	::close(f);
       }
-      /* reserved names, the directory's object's sentinel among them:  a
-       * directory's object is not revalidated */
-      if (is_reserved_name(name, rn)) {
-	continue;
-      }
-      unsigned type = de->d_type;
-      if (type == DT_UNKNOWN) {
-	struct statx stx;
-	if (nsfs::statx(dfd, de->d_name, AT_SYMLINK_NOFOLLOW, STATX_TYPE,
-			&stx) < 0) {
-	  continue;
+    });
+
+    /* A position (d_off) that GPFS gave for an entry stays good as the
+     * directory changes, also once the entry is gone, and positions rise in
+     * the order of a read.  So parts of the directory, each from one
+     * position to the next, are together all of it. */
+    const bool splits = nsfs::on_gpfs(dfd);
+    if (splits && from && (nsfs::fill_pool().size() > 1)) {
+      while (fds.size() <= from->size()) {
+	const int f = ::openat(dfd, ".", FLAGS);
+	if (f < 0) {
+	  break;
 	}
-	type = S_ISDIR(stx.stx_mode) ? DT_DIR
-	  : S_ISREG(stx.stx_mode) ? DT_REG : DT_UNKNOWN;
+	fds.push_back(f);
       }
-      if (type == DT_DIR) {
-	children.push_back(nsfs::index_name(fmt::format("{}{}/", fprefix, name)));
-      } else if (type == DT_REG) {
-	children.push_back(nsfs::index_name(fmt::format("{}{}", fprefix, name)));
+      if (fds.size() <= from->size()) {	/* short of descriptors */
+	while (fds.size() > 1) {
+	  ::close(fds.back());
+	  fds.pop_back();
+	}
+      }
+    }
+
+    struct Part {
+      std::vector<int64_t> positions;
+      size_t count{0};
+      bool rising{true};
+      int ret{0};
+    };
+    std::vector<Part> parts(fds.size());
+    children.chunks.resize(fds.size());
+    /* a name's index key is the directory's and the name, but that a leading
+     * '_' in the bucket's own directory is escaped */
+    const std::string iprefix = (path == ".") ? std::string{}
+      : nsfs::index_name(path + "/");
+    const auto& rn = driver->get_reserved_names();
+    const size_t stride = std::max<size_t>(split_from / MAX_PARTS, 1);
+
+    const auto read_part = [&](size_t i) {
+      static constexpr size_t READ_SIZE = 65536;
+      Part& p = parts[i];
+      auto& out = children.chunks[i];
+      const uint64_t start = i ? (*from)[i - 1] : 0;
+      const uint64_t end = (i + 1 < parts.size()) ? (*from)[i] : 0;
+      if (i && (::lseek(fds[i], start, SEEK_SET) < 0)) {
+	p.ret = -errno;
+	return;
+      }
+      auto buf = std::make_unique_for_overwrite<char[]>(READ_SIZE);
+      uint64_t last = start;
+      for (;;) {
+	const ssize_t len = ::getdents64(fds[i], buf.get(), READ_SIZE);
+	if (len <= 0) {
+	  p.ret = (len < 0) ? -errno : 0;
+	  return;
+	}
+	for (ssize_t pos = 0; pos < len;) {
+	  const auto* de = reinterpret_cast<const struct dirent64*>(
+	    buf.get() + pos);
+	  pos += de->d_reclen;
+	  const uint64_t at = de->d_off;
+	  p.rising = p.rising && ((at > last) || (!i && !p.count));
+	  last = at;
+	  if ((++p.count % stride) == 0) {
+	    p.positions.push_back(de->d_off);
+	  }
+	  add_child(fds[i], de, iprefix, rn, out);
+	  if (end && (at >= end)) {
+	    return;
+	  }
+	}
+      }
+    };
+
+    if (parts.size() > 1) {
+      parallel(parts.size(), read_part);
+      if (std::ranges::any_of(parts, [](const Part& p) {
+	    return !p.rising || (p.ret < 0);
+	  })) {
+	ldpp_dout_fmt(dpp, 1, "nsfs: reading {}/{} in parts failed, reading it "
+			      "whole", b->get_name(), path);
+	children.chunks.assign(1, {});
+	parts.assign(1, {});
+	if (::lseek(dfd, 0, SEEK_SET) < 0) {
+	  return -errno;
+	}
+	read_part(0);
+      }
+    } else {
+      read_part(0);
+    }
+
+    size_t count = 0;
+    std::vector<int64_t> positions;
+    for (const Part& p : parts) {
+      if (p.ret < 0) {
+	return p.ret;
+      }
+      count += p.count;
+      positions.insert(positions.end(), p.positions.begin(),
+		       p.positions.end());
+    }
+    if (splits && (count >= split_from) &&
+	std::ranges::is_sorted(positions, std::ranges::less_equal{},
+			       [](int64_t p) { return uint64_t(p); })) {
+      for (size_t i = 1; i < MAX_PARTS; ++i) {
+	const size_t at = positions.size() * i / MAX_PARTS;
+	if ((at < positions.size()) && positions[at] &&
+	    (children.positions.empty() ||
+	     (children.positions.back() != positions[at]))) {
+	  children.positions.push_back(positions[at]);
+	}
       }
     }
     return 0;
+  }
+
+  /* a directory's entry, where listings show it */
+  static void add_child(int dfd, const struct dirent64* de,
+			const std::string& iprefix,
+			const nsfs::ReservedNames& rn,
+			file::listing::ChildNames::Chunk& out) {
+    const std::string_view name{de->d_name};
+    /* reserved names, the directory's object's sentinel among them:  a
+     * directory's object is not revalidated */
+    if ((name == ".") || (name == "..") || is_reserved_name(name, rn)) {
+      return;
+    }
+    unsigned type = de->d_type;
+    if (type == DT_UNKNOWN) {
+      struct statx stx;
+      if (nsfs::statx(dfd, de->d_name, AT_SYMLINK_NOFOLLOW, STATX_TYPE,
+		      &stx) < 0) {
+	return;
+      }
+      type = S_ISDIR(stx.stx_mode) ? DT_DIR
+	: S_ISREG(stx.stx_mode) ? DT_REG : DT_UNKNOWN;
+    }
+    if ((type != DT_DIR) && (type != DT_REG)) {
+      return;
+    }
+    if (iprefix.empty() && name.starts_with('_')) {
+      out.add({}, nsfs::index_name(std::string{name}), type == DT_DIR);
+    } else {
+      out.add(iprefix, name, type == DT_DIR);
+    }
+  }
+
+  bool any_there(const DoutPrefixProvider* dpp, NSFSBucket* b,
+		 const std::vector<std::string>& names) override {
+    /* of more than this, reading the directory again is as quick */
+    static constexpr size_t MAX_ASKED = 10000;
+    const int fd = bucket_fd(dpp, b);
+    if ((fd < 0) || (names.size() > MAX_ASKED)) {
+      return true;
+    }
+    hold(dpp);
+    return std::ranges::any_of(names, [&](const std::string& name) {
+      struct statx stx;
+      if (nsfs::statx(fd, path_of(name).c_str(), AT_SYMLINK_NOFOLLOW,
+		      STATX_TYPE, &stx) < 0) {
+	return (errno != ENOENT) && (errno != ENOTDIR);
+      }
+      return name.ends_with('/') ? S_ISDIR(stx.stx_mode)
+	: S_ISREG(stx.stx_mode);
+    });
+  }
+
+  /* on the fill threads and this one */
+  void parallel(size_t n, const std::function<void(size_t)>& f) override {
+    std::atomic<size_t> next{0};
+    std::mutex m;
+    std::condition_variable cv;
+    size_t running = 0;
+    std::exception_ptr failed;
+
+    const auto work = [&] {
+      for (size_t i; (i = next.fetch_add(1)) < n;) {
+	try {
+	  f(i);
+	} catch (...) {
+	  std::lock_guard l{m};
+	  failed = std::current_exception();
+	}
+      }
+    };
+    nsfs::FillPool& pool = nsfs::fill_pool();
+    for (size_t t = std::min(pool.size(), n - 1); t > 0; --t) {
+      {
+	std::lock_guard l{m};
+	++running;
+      }
+      if (!pool.submit([&] {
+	    work();
+	    std::lock_guard l{m};
+	    --running;
+	    cv.notify_one();
+	  })) {
+	std::lock_guard l{m};
+	--running;
+	break;
+      }
+    }
+    work();
+    /* each task works in this frame */
+    std::unique_lock l{m};
+    cv.wait(l, [&] { return running == 0; });
+    if (failed) {
+      std::rethrow_exception(failed);
+    }
   }
 
   int build(const DoutPrefixProvider* dpp, optional_yield y, NSFSBucket* b,
