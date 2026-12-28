@@ -65,7 +65,7 @@ Then, use the client builder to create an S3 client:
 		.endpointOverride(new URI("https://endpoint.com"))
 		.credentialsProvider(StaticCredentialsProvider.create(credentials))
 		.serviceConfiguration(srvcConf -> {
-			srvcConf.pathStyleAccessEnabled();
+			srvcConf.pathStyleAccessEnabled(true);
 		})
 		.region(Region.US_EAST_1) // this is not used, but the AWS SDK requires it
 		.build();

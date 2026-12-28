@@ -77,12 +77,7 @@ For example:
    radosgw-admin zonegroup placement modify --rgw-zonegroup default \
                                               --placement-id default-placement \
                                               --storage-class CLOUDTIER \
-                                              --tier-config=endpoint=http://XX.XX.XX.XX:YY,\
-                                              access_key=<access_key>,secret=<secret>, \
-                                              retain_head_object=true, \
-                                              restore_storage_class=COLDTIER, \
-                                              allow_read_through=true, \
-                                              read_through_restore_days=10
+                                              --tier-config=endpoint=http://XX.XX.XX.XX:YY,access_key=<access_key>,secret=<secret>,retain_head_object=true,restore_storage_class=COLDTIER,allow_read_through=true,read_through_restore_days=10
 
 
 
@@ -116,16 +111,8 @@ For example:
                                            --storage-class=CLOUDTIER-GLACIER --tier-type=cloud-s3-glacier
    radosgw-admin zonegroup placement modify --rgw-zonegroup default \
                                               --placement-id default-placement \
-                                              --storage-class CLOUDTIER \
-                                              --tier-config=endpoint=http://XX.XX.XX.XX:YY,\
-                                              access_key=XXXXX,secret=YYYYY, \
-                                              retain_head_object=true, \
-                                              target_storage_class=Glacier, \
-                                              ............ \
-                                              ............ \
-                                              restore_storage_class=COLDTIER, \
-                                              glacier_restore_days=2, \
-                                              glacier_restore_tier_type=Expedited
+                                              --storage-class CLOUDTIER-GLACIER \
+                                              --tier-config=endpoint=http://XX.XX.XX.XX:YY,access_key=XXXXX,secret=YYYYY,retain_head_object=true,target_storage_class=Glacier,restore_storage_class=COLDTIER,glacier_restore_days=2,glacier_restore_tier_type=Expedited
 
 ::
 

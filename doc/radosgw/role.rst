@@ -23,7 +23,7 @@ Create a Role
 
 To create a role, run a command of the following form::
 
-	radosgw-admin role create --role-name={role-name} [--path="{path to the role}"] [--assume-role-policy-doc={trust-policy-document}]
+	radosgw-admin role create --role-name={role-name} [--path="{path to the role}"] --assume-role-policy-doc={trust-policy-document}
 
 Request Parameters
 ~~~~~~~~~~~~~~~~~~
@@ -240,7 +240,7 @@ List Permission Policy Names attached to a Role
 
 To list the names of permission policies attached to a role, execute the following::
 
-	radosgw-admin role policy get --role-name={role-name}
+	radosgw-admin role policy list --role-name={role-name}
 
 Request Parameters
 ~~~~~~~~~~~~~~~~~~

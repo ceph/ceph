@@ -159,8 +159,7 @@ For example, to enable per-bucket targeting with a custom prefix:
    radosgw-admin zonegroup placement modify --rgw-zonegroup default \
                                               --placement-id default-placement \
                                               --storage-class CLOUDTIER \
-                                              --tier-config=target_by_bucket=true,\
-                                              target_by_bucket_prefix=archive-${owner}-${bucket}
+                                              --tier-config='target_by_bucket=true,target_by_bucket_prefix=archive-${owner}-${bucket}'
 
 * ``location_constraint`` (string)
 
@@ -301,11 +300,7 @@ For example:
    radosgw-admin zonegroup placement modify --rgw-zonegroup default \
                                               --placement-id default-placement \
                                               --storage-class CLOUDTIER \
-                                              --tier-config=endpoint=http://XX.XX.XX.XX:YY,\
-                                              access_key=<access_key>,secret=<secret>, \
-                                              multipart_sync_threshold=44432, \
-                                              multipart_min_part_size=44432, \
-                                              retain_head_object=true
+                                              --tier-config=endpoint=http://XX.XX.XX.XX:YY,access_key=<access_key>,secret=<secret>,multipart_sync_threshold=44432,multipart_min_part_size=44432,retain_head_object=true
 
 Nested tier configuration values can be accessed using periods. This notation
 works similarly to how nested fields are accessed in JSON with tools like ``jq``.
@@ -318,12 +313,12 @@ For example:
    radosgw-admin zonegroup placement modify --rgw-zonegroup={zone-group-name} \
                                               --placement-id={placement-id} \
                                               --storage-class={storage-class-name} \
-                                              --tier-config=acls.source_id=${source-id}, \
-                                              acls.dest_id=${dest-id}
+                                              --tier-config=acls.source_id={source-id},acls.dest_id={dest-id}
 
 Configuration array entries can be accessed by specifying the specific entry to
 be referenced enclosed in square brackets, and adding a new array entry can be
-performed with an empty array `[]`.
+performed with an empty array ``[]``. Give every key of one entry the same
+index, because each empty ``[]`` adds a separate entry.
 For example, creating a new ``acl`` array entry:
 
 .. prompt:: bash #
@@ -331,9 +326,7 @@ For example, creating a new ``acl`` array entry:
    radosgw-admin zonegroup placement modify --rgw-zonegroup={zone-group-name} \
                                               --placement-id={placement-id} \
                                               --storage-class={storage-class-name} \
-                                              --tier-config=acls[].source_id=${source-id}, \
-                                              acls[${source-id}].dest_id=${dest-id}, \
-                                              acls[${source-id}].type=email
+                                              --tier-config='acls[0].source_id={source-id},acls[0].dest_id={dest-id},acls[0].type=email'
 
 An entry can be removed by supplying ``--tier-config-rm={key}``.
 
