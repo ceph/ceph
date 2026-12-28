@@ -167,6 +167,14 @@ class TestFormatDmiHostModel:
 
         assert format_dmi_host_model('Unknown', 'OpenStack Nova') == 'OpenStack Nova'
 
+    def test_unknown_family_parses_lenovo_style_product(self):
+        from cephadmlib.host_facts import format_dmi_host_model
+
+        assert format_dmi_host_model(
+            'Unknown',
+            'IBM STORAGE: - [4983-A40]-',
+        ) == 'IBM STORAGE 4983-A40'
+
 
 class TestX86_64IsaLevel:
     """Verify x86-64 microarchitecture level detection from cpu flags"""

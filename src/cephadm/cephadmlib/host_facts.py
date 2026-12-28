@@ -27,25 +27,28 @@ logger = logging.getLogger()
 _DMI_PRODUCT_MTM_RE = re.compile(r'^(.*?)\s*-\s*\[([^\]]+)\]\s*-?\s*$')
 
 
+def _dmi_product_display(product: str) -> str:
+    product = (product or '').strip()
+    if not product:
+        return ''
+    match = _DMI_PRODUCT_MTM_RE.match(product)
+    if not match:
+        return product
+    name = match.group(1).strip().rstrip(':').strip()
+    mtm = match.group(2).strip()
+    return '{} {}'.format(name, mtm)
+
+
 def format_dmi_host_model(family: str, product: str) -> str:
     """Build a host model string from DMI product_family and product_name."""
     family = (family or '').strip()
-    product = (product or '').strip()
-    if family == 'Unknown' and product:
-        return product
-    if not product:
+    product_display = _dmi_product_display(product)
+    if family == 'Unknown':
+        return product_display or family
+    if not product_display:
         return family
-    match = _DMI_PRODUCT_MTM_RE.match(product)
-    if match:
-        name = match.group(1).strip().rstrip(':').strip()
-        mtm = match.group(2).strip()
-        product_display = '{} {}'.format(name, mtm)
-    else:
-        product_display = product
     family_prefix = family.rstrip(':').strip()
     if family_prefix and product_display.upper().startswith(family_prefix.upper()):
-        return product_display
-    if family_prefix and product_display.upper().startswith(family.upper()):
         return product_display
     return '{} ({})'.format(family, product_display)
 
