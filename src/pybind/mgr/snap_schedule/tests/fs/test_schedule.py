@@ -248,3 +248,32 @@ class TestScheduleDB(object):
         s1.store_schedule(db)
         with pytest.raises(sqlite3.IntegrityError):
             s2.store_schedule(db)
+
+    @pytest.mark.parametrize('repeat,start', [
+        ('1h', None),
+        (None, '2026-01-01T00:00:00'),
+        ('1h', '2026-01-01T00:00:00'),
+    ])
+    def test_rm_last_schedule_drops_retention(self, db, repeat, start):
+        args = ('/foo', '1h', 'fs_name', '/foo', '2026-01-01T00:00:00')
+        Schedule(*args).store_schedule(db)
+        Schedule.add_retention(db, '/foo', '2h')
+
+        Schedule.rm_schedule(db, '/foo', repeat, start)
+
+        assert db.execute('SELECT * FROM schedules').fetchall() == []
+
+        # a new schedule on the same path must not inherit the old retention
+        Schedule(*args).store_schedule(db)
+        scheds = Schedule.get_db_schedules('/foo', db, 'fs_name')
+        assert [s.retention for s in scheds] == [{}]
+
+    def test_rm_one_of_many_schedules_keeps_retention(self, db):
+        for schedule in ('1h', '1d'):
+            Schedule('/foo', schedule, 'fs_name', '/foo').store_schedule(db)
+        Schedule.add_retention(db, '/foo', '2h')
+
+        Schedule.rm_schedule(db, '/foo', '1h', None)
+
+        scheds = Schedule.get_db_schedules('/foo', db, 'fs_name')
+        assert [(s.schedule, s.retention) for s in scheds] == [('1d', {'h': 2})]

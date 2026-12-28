@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          `ceph fs snap-schedule remove <path> <repeat>` now also removes the
+          retention policy when it removes the last schedule of the path.
+          Earlier, a schedule added to the path later inherited the old policy.
