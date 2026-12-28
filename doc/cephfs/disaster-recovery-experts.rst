@@ -4,6 +4,10 @@
 Advanced: Metadata repair tools
 ===============================
 
+.. meta::
+   :description: Repair CephFS metadata with expert-level tools that may cause additional damage if used improperly: back up and reset MDS journals, reset MDS tables and the MDS map, and rebuild metadata with cephfs-data-scan.
+   :ceph-page-type: procedure
+
 .. warning::
 
     If you do not have expert knowledge of CephFS internals, you will

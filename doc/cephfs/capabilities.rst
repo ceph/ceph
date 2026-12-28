@@ -1,6 +1,11 @@
 ======================
 Capabilities in CephFS
 ======================
+
+.. meta::
+   :description: How the MDS grants CephFS clients capabilities on an inode: the cap bitmap, what each cap allows, the pAsLsXsFs shorthand in client logs, and how filelock states decide which file caps are issued.
+   :ceph-page-type: concept
+
 When a client wants to operate on an inode, it will query the MDS in various
 ways, which will then grant the client a set of **capabilities**. This
 grants the client permissions to operate on the inode in various ways. One

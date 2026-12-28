@@ -1,6 +1,10 @@
 Mantle
 ======
 
+.. meta::
+   :description: What Mantle is: a programmable MDS metadata balancer driven by Lua policies for research and not for production clusters, how to try it with vstart.sh, and how it works inside the MDS.
+   :ceph-page-type: concept
+
 .. warning::
 
     Mantle is for research and development of metadata balancer algorithms,

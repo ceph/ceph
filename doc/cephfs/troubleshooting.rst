@@ -2,6 +2,10 @@
  Troubleshooting
 =================
 
+.. meta::
+   :description: Troubleshoot slow or stuck CephFS operations and client and MDS problems: an MDS stuck in up:replay, journal trim, kernel and ceph-fuse debugging, mount errors and access lost after an upgrade.
+   :ceph-page-type: procedure
+
 Slow/stuck operations
 =====================
 

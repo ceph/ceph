@@ -1,6 +1,10 @@
 MDS Journaling
 ==============
 
+.. meta::
+   :description: How the CephFS MDS journals metadata events in the metadata pool, the event types that cephfs-journal-tool lists, how journal segments are trimmed, and the options that control them.
+   :ceph-page-type: concept
+
 CephFS Metadata Pool
 --------------------
 
