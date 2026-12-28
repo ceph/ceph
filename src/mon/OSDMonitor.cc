@@ -13684,7 +13684,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       string poolname, mode;
       cmd_getval(cmdmap, "pool", poolname);
       pool = osdmap.lookup_pg_pool_name(poolname.c_str());
-      if (pool < 0) {
+      if (pool < 0 || pending_inc.old_pools.count(pool)) {
 	ss << "pool '" << poolname << "' not found";
 	err = -ENOENT;
 	goto reply_no_propose;
