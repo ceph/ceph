@@ -3,6 +3,10 @@
 Building and Testing a CVE Fix
 ==============================
 
+.. meta::
+   :description: For a vulnerability fix under embargo: develop it in a private fork, build and test it on internal infrastructure, and prepare backport branches for the Release Manager.
+   :ceph-page-type: procedure
+
 Fixes for CVEs (Common Vulnerabilities and Exposures) must be developed under
 embargo. This means the fix cannot be pushed to the public ``ceph/ceph``
 repository, built using the public build infrastructure, or discussed in

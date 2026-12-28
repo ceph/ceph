@@ -3,6 +3,10 @@
 Integration Tests using Teuthology Workflow
 ===========================================
 
+.. meta::
+   :description: For integration tests of your own Ceph branch: push it to ceph-ci to build packages, schedule teuthology tests against them, view the results and logs, and kill or rerun tests.
+   :ceph-page-type: procedure
+
 Infrastructure
 --------------
 

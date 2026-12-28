@@ -2,6 +2,10 @@
 Teuthology User Guide
 =======================
 
+.. meta::
+   :description: Find the chapters of the teuthology guide, from the introduction and the workflow for integration tests to debugging tips and kernel development.
+   :ceph-page-type: assembly
+
 .. rubric:: Contents
 
 .. toctree::

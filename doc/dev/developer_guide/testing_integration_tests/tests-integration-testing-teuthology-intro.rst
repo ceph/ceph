@@ -3,6 +3,10 @@
 Testing - Integration Tests - Introduction
 ==========================================
 
+.. meta::
+   :description: For integration tests, an introduction to teuthology for a beginning Ceph developer: job priority, the suites, how YAML files combine into tests, and how to filter or reduce them.
+   :ceph-page-type: concept
+
 Ceph has two types of tests: :ref:`make check <make-check>` tests and
 integration tests. When a test requires multiple machines, root access, or lasts
 for a long time (for example, to simulate a realistic Ceph workload), it is

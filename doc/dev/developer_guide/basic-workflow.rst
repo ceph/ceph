@@ -3,6 +3,10 @@
 Basic Workflow
 ==============
 
+.. meta::
+   :description: For a new contributor with a bug fix: fork, branch, commit, open a pull request, follow its automated tests, respond to review, and see how it is merged.
+   :ceph-page-type: procedure
+
 The following chart illustrates the basic Ceph development workflow:
 
 .. ditaa::

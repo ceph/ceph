@@ -1,6 +1,10 @@
 Essentials (tl;dr)
 ==================
 
+.. meta::
+   :description: What every Ceph contributor needs to know: the leads, the license, the issue tracker, the mailing lists and chat channels, faster local builds, and the backporting rules.
+   :ceph-page-type: reference
+
 This chapter presents essential information that every Ceph contributor needs
 to know.
 

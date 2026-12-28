@@ -1,6 +1,10 @@
 GDB - The GNU Project Debugger
 ==============================
 
+.. meta::
+   :description: Attach GDB to a running ceph-osd daemon in a development cluster, raise the OSD timeouts that breakpoints might trigger, and analyze teuthology failures with ceph-debug-docker.sh.
+   :ceph-page-type: procedure
+
 `The GNU Project Debugger (GDB) <https://www.sourceware.org/gdb>`_ is
 a powerful tool that allows you to analyze the execution flow
 of a process.

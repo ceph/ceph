@@ -3,6 +3,10 @@
 Testing - unit tests
 ====================
 
+.. meta::
+   :description: For unit tests on a single build machine: what make check means, a script that runs them, how they are declared, and how to test command-line tools and Python modules.
+   :ceph-page-type: reference
+
 The Ceph GitHub repository has two types of tests: unit tests (also called
 ``make check`` tests) and integration tests. Strictly speaking, the
 ``make check`` tests are not "unit tests", but rather tests that can be run
