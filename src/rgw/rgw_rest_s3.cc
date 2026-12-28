@@ -6692,7 +6692,8 @@ AWSGeneralAbstractor::get_auth_data(const req_state* const s) const
       (route == AwsRoute::QUERY_STRING ||
        s->info.args.exists("x-amz-algorithm"))) {
     ldpp_dout(s, 10) << "Presigned URLs are disabled by admin" << dendl;
-    throw -ERR_PRESIGNED_URL_DISABLED;
+    throw rgw::auth::DeniedError(-ERR_PRESIGNED_URL_DISABLED,
+                                 "Presigned URLs are disabled by admin");
   }
   
   if (version == AwsVersion::V2) {
@@ -6886,6 +6887,9 @@ AWSGeneralAbstractor::get_auth_data_v4(const req_state* const s,
 						session_token,
 						using_qs,
                                                 s);
+  if (ret == -ERR_PRESIGNED_URL_EXPIRED) {
+    throw rgw::auth::DeniedError(ret, "The pre-signed URL has expired");
+  }
   if (ret < 0) {
     throw ret;
   }

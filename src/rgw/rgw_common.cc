@@ -85,6 +85,8 @@ rgw_http_errors rgw_http_s3_errors({
     { EPERM, {403, "AccessDenied" }},
     { ERR_AUTHORIZATION, {403, "AuthorizationError" }},
     { ERR_SIGNATURE_NO_MATCH, {403, "SignatureDoesNotMatch" }},
+    { ERR_PRESIGNED_URL_EXPIRED, {403, "AccessDenied" }},
+    { ERR_PRESIGNED_URL_DISABLED, {403, "AccessDenied" }},
     { ERR_INVALID_ACCESS_KEY, {403, "InvalidAccessKeyId" }},
     { ERR_USER_SUSPENDED, {403, "UserSuspended" }},
     { ERR_BUCKET_SUSPENDED, {403, "BucketSuspended" }},

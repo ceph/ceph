@@ -477,6 +477,8 @@ rgw::auth::Strategy::authenticate(const DoutPrefixProvider* dpp, const req_state
       engine_result = engine.authenticate(dpp, s, y);
     } catch (const int err) {
       engine_result = result_t::deny(err);
+    } catch (const DeniedError& e) {
+      engine_result = result_t::deny(e.get_reason(), e.what());
     }
 
     bool try_next = true;
@@ -531,15 +533,8 @@ rgw::auth::Strategy::apply(const DoutPrefixProvider *dpp, const rgw::auth::Strat
        * nullptr inside. */
       ldpp_dout(dpp, 5) << "Failed the auth strategy, reason="
                        << result.get_reason() << dendl;
-      // Special handling for expired pre-signed URL
-      if (result.get_reason() == -ERR_PRESIGNED_URL_EXPIRED) {
-        result = result_t::deny(-EPERM);
-        set_req_state_err(s, -EPERM, "The pre-signed URL has expired");
-      }
-      // Special handling for disabled presigned URL
-      if (result.get_reason() == -ERR_PRESIGNED_URL_DISABLED) {
-        result = result_t::deny(-EPERM);
-        set_req_state_err(s, -EPERM, "Presigned URLs are disabled by admin");
+      if (!result.get_message().empty()) {
+        set_req_state_err(s, result.get_reason(), result.get_message());
       }
       return result.get_reason();
     }

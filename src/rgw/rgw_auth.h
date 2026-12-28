@@ -30,6 +30,22 @@ namespace auth {
 
 using Exception = std::system_error;
 
+/* Thrown to deny a request with a message for the client. Like a thrown int,
+ * it is turned into Engine::AuthResult::deny() by Strategy::authenticate(),
+ * so the remaining engines are still tried. */
+class DeniedError : public std::runtime_error {
+  int reason;
+
+public:
+  DeniedError(const int reason, const std::string& message)
+    : std::runtime_error(message), reason(reason) {
+  }
+
+  int get_reason() const noexcept {
+    return reason;
+  }
+};
+
 
 /* Load information about identity that will be used by RGWOp to authorize
  * any operation that comes from an authenticated user. */
@@ -240,16 +256,20 @@ public:
     struct rejection_mark_t {};
     bool is_rejected = false;
     int reason = 0;
+    /* Optional explanation of the failure. It is sent to the client. */
+    std::string message;
 
     std::pair<IdentityApplier::aplptr_t, Completer::cmplptr_t> result_pair;
 
-    explicit AuthResult(const int reason)
-      : reason(reason) {
+    AuthResult(const int reason, std::string&& message)
+      : reason(reason),
+        message(std::move(message)) {
     }
 
-    AuthResult(rejection_mark_t&&, const int reason)
+    AuthResult(rejection_mark_t&&, const int reason, std::string&& message)
       : is_rejected(true),
-        reason(reason) {
+        reason(reason),
+        message(std::move(message)) {
     }
 
     /* Allow only the reasonable combinations - returning just Completer
@@ -290,6 +310,10 @@ public:
       return reason;
     }
 
+    const std::string& get_message() const {
+      return message;
+    }
+
     IdentityApplier::aplptr_t get_applier() {
       return std::move(result_pair.first);
     }
@@ -298,12 +322,14 @@ public:
       return std::move(result_pair.second);
     }
 
-    static AuthResult reject(const int reason = -EACCES) {
-      return AuthResult(rejection_mark_t(), reason);
+    static AuthResult reject(const int reason = -EACCES,
+                             std::string message = {}) {
+      return AuthResult(rejection_mark_t(), reason, std::move(message));
     }
 
-    static AuthResult deny(const int reason = -EACCES) {
-      return AuthResult(reason);
+    static AuthResult deny(const int reason = -EACCES,
+                           std::string message = {}) {
+      return AuthResult(reason, std::move(message));
     }
 
     static AuthResult grant(IdentityApplier::aplptr_t&& applier) {

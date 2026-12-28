@@ -17,8 +17,11 @@
  *    Please dont "simplify" them away because they look redundant, thats
  *    literally the whole point of them.
  *
- * The rgw_s3_auth_disable_signature_url tests at the end cover the guard
- * that denies presigned urls.
+ * The rgw_s3_auth_disable_signature_url tests cover the guard that denies
+ * presigned urls.
+ *
+ * The AuthFailureMessage tests at the end cover the error message that a
+ * failed authentication returns to the client.
  *
  * This is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -39,6 +42,7 @@
 #include "global/global_context.h"
 #include "global/global_init.h"
 
+#include "rgw_auth.h"
 #include "rgw_auth_s3.h"
 #include "rgw_common.h"
 #include "rgw_process_env.h"
@@ -395,6 +399,8 @@ protected:
       abstractor.get_auth_data(&s);
     } catch (int err) {
       return err;
+    } catch (const rgw::auth::DeniedError& e) {
+      return e.get_reason();
     }
     return 0;
   }
@@ -447,6 +453,167 @@ TEST_F(DisableSignatureUrl, OptionOffDeniesNothing)
   EXPECT_NE(-ERR_PRESIGNED_URL_DISABLED, run({}, V4_QUERY));
   EXPECT_NE(-ERR_PRESIGNED_URL_DISABLED,
             run({{"HTTP_AUTHORIZATION", V4_HEADER}}, V4_QUERY_NO_SIG));
+}
+
+/* An engine that always throws the given error. */
+template <typename Error>
+class ThrowingEngine : public rgw::auth::Engine {
+  Error error;
+
+public:
+  mutable int calls = 0;
+
+  explicit ThrowingEngine(Error error) : error(std::move(error)) {}
+
+  const char* get_name() const noexcept override { return "ThrowingEngine"; }
+
+  result_t
+  authenticate(const DoutPrefixProvider*, const req_state*, optional_yield)
+      const override
+  {
+    ++calls;
+    throw error;
+  }
+};
+
+class TestStrategy : public rgw::auth::Strategy {
+public:
+  using Strategy::add_engine;
+
+  const char* get_name() const noexcept override { return "TestStrategy"; }
+};
+
+/* Runs S3 authentication up to the point where the user would be looked up. */
+class AbstractorEngine : public rgw::auth::Engine {
+  rgw::auth::s3::AWSGeneralAbstractor abstractor{g_ceph_context};
+
+public:
+  const char* get_name() const noexcept override { return "AbstractorEngine"; }
+
+  result_t
+  authenticate(const DoutPrefixProvider*, const req_state* s, optional_yield)
+      const override
+  {
+    abstractor.get_auth_data(s);
+    return result_t::deny(-ERR_SIGNATURE_NO_MATCH);
+  }
+};
+
+class AuthFailureMessage : public ::testing::Test {
+protected:
+  using Control = rgw::auth::Strategy::Control;
+
+  CephContext* cct = g_ceph_context;
+
+  void
+  SetUp() override
+  {
+    set_disable_presigned(false);
+  }
+
+  void
+  TearDown() override
+  {
+    set_disable_presigned(false);
+  }
+
+  void
+  set_disable_presigned(bool on)
+  {
+    cct->_conf.set_val(
+        "rgw_s3_auth_disable_signature_url", on ? "true" : "false");
+    cct->_conf.apply_changes(nullptr);
+  }
+
+  /* Apply the strategy to a request and return the error for the client. */
+  rgw_err
+  apply(const rgw::auth::Strategy& strategy,
+        const std::string& query = {},
+        const std::map<std::string, std::string>& extra_env = {})
+  {
+    RGWEnv env;
+    env.init(cct);
+    env.set("REQUEST_METHOD", "GET");
+    env.set("HTTP_HOST", "rgw.example.com");
+    for (const auto& [key, val] : extra_env) {
+      env.set(key, val);
+    }
+
+    RGWProcessEnv penv;
+    req_state s(cct, penv, &env, 0);
+    if (!query.empty()) {
+      s.info.args.set(query);
+      s.info.args.parse(&s);
+    }
+    EXPECT_GT(0, rgw::auth::Strategy::apply(&s, strategy, &s, null_yield));
+    return s.err;
+  }
+
+  rgw_err
+  apply_s3(const std::string& query,
+           const std::map<std::string, std::string>& extra_env = {})
+  {
+    AbstractorEngine engine;
+    TestStrategy strategy;
+    strategy.add_engine(Control::SUFFICIENT, engine);
+    return apply(strategy, query, extra_env);
+  }
+};
+
+TEST_F(AuthFailureMessage, MessageReachesTheClient)
+{
+  ThrowingEngine engine{rgw::auth::DeniedError{-EPERM, "because"}};
+  TestStrategy strategy;
+  strategy.add_engine(Control::SUFFICIENT, engine);
+
+  const auto err = apply(strategy);
+  EXPECT_EQ(403, err.http_ret);
+  EXPECT_EQ("AccessDenied", err.err_code);
+  EXPECT_EQ("because", err.message);
+}
+
+/* A thrown int has no message, so nothing is set, as before. */
+TEST_F(AuthFailureMessage, NoMessageWithoutOne)
+{
+  ThrowingEngine engine{-EPERM};
+  TestStrategy strategy;
+  strategy.add_engine(Control::SUFFICIENT, engine);
+
+  const auto err = apply(strategy);
+  EXPECT_TRUE(err.err_code.empty());
+  EXPECT_TRUE(err.message.empty());
+}
+
+/* S3 retries with the boto2 workaround as FALLBACK. DeniedError must not stop
+ * that, and the first message has to survive it. */
+TEST_F(AuthFailureMessage, FallbackIsTriedAndKeepsTheMessage)
+{
+  ThrowingEngine first{rgw::auth::DeniedError{-EPERM, "first"}};
+  ThrowingEngine second{rgw::auth::DeniedError{-EPERM, "second"}};
+  TestStrategy strategy;
+  strategy.add_engine(Control::SUFFICIENT, first);
+  strategy.add_engine(Control::FALLBACK, second);
+
+  EXPECT_EQ("first", apply(strategy).message);
+  EXPECT_EQ(1, first.calls);
+  EXPECT_EQ(1, second.calls);
+}
+
+TEST_F(AuthFailureMessage, ExpiredPresignedUrl)
+{
+  const auto err = apply_s3(V4_QUERY);
+  EXPECT_EQ(403, err.http_ret);
+  EXPECT_EQ("AccessDenied", err.err_code);
+  EXPECT_EQ("The pre-signed URL has expired", err.message);
+}
+
+TEST_F(AuthFailureMessage, DisabledPresignedUrl)
+{
+  set_disable_presigned(true);
+  const auto err = apply_s3(V4_QUERY);
+  EXPECT_EQ(403, err.http_ret);
+  EXPECT_EQ("AccessDenied", err.err_code);
+  EXPECT_EQ("Presigned URLs are disabled by admin", err.message);
 }
 
 } // anonymous namespace
