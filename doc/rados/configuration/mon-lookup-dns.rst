@@ -43,7 +43,7 @@ When the DNS search domain is set to *example.com*, a DNS zone file might contai
 
 First, create address records for the Monitors. Clients and daemons look up
 IPv4 (A) records for the SRV targets, or IPv6 (AAAA) records when
-``ms_bind_ipv6`` is ``true`` (the default is ``false``).
+:confval:`ms_bind_ipv6` is ``true``.
 
 ::
 
@@ -80,7 +80,7 @@ Monitor map, so it works with records on either port.
 
 Monitor clients choose a Monitor by referencing the SRV records. They first try
 the Monitors with the lowest priority value: they open connections to up to
-``mon_client_hunt_parallel`` of them at once (3 by default), in an order
+:confval:`mon_client_hunt_parallel` of them at once, in an order
 shuffled by the SRV weight fields, and keep the first that completes
 authentication. The weights decide the split only when
 ``mon_client_hunt_parallel`` is lower than the number of Monitors that share
@@ -90,4 +90,6 @@ For the above example, a client tries mon1 and mon2 together. However, if
 neither of them is reachable, then mon3 will be reconsidered as a fallback.
 
 See also :ref:`msgr2`.
+
+.. confval:: mon_client_hunt_parallel
 

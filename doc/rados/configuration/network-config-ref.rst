@@ -375,7 +375,7 @@ when they first set up the RDMA device.
 
 Before you enable RDMA, check the following:
 
-- The transport. With :confval:`ms_async_rdma_type` set to ``ib``, the default,
+- The transport. With :confval:`ms_async_rdma_type` set to ``ib``,
   for InfiniBand and RoCE, each RDMA connection begins with a TCP connection to
   the peer's messenger address. The two ends use that TCP connection to
   exchange queue pair details, so every daemon must also be reachable over TCP

@@ -507,7 +507,9 @@ and they read ``ceph.conf`` only when they start. The Manager creates the
 
 After bootstrapping, the cluster has a default :term:`CRUSH` map, but no OSDs
 in it. When a new OSD starts, it adds itself to the CRUSH map under its host
-(``osd_crush_update_on_start``, default ``true``).
+(:confval:`osd_crush_update_on_start`).
+
+.. confval:: osd_crush_update_on_start
 
 Create one OSD on each OSD host (``host1702``, ``host1703``, and
 ``host1704``) with either the short form or the long form. With the long
