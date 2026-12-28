@@ -32,6 +32,7 @@ from tasks.thrasher import Thrasher
 
 
 DEFAULT_CONF_PATH = '/etc/ceph/ceph.conf'
+CRUSH_ITEM_NONE = 0x7fffffff
 
 log = logging.getLogger(__name__)
 
@@ -638,6 +639,23 @@ class OSDThrasher(Thrasher):
         self.in_osds.append(osd)
         self.ceph_manager.mark_in_osd(osd)
         self.log("Added osd %s" % (str(osd),))
+
+    def in_osds_for_pgs_below_min_size(self):
+        """
+        Mark every out osd in if a PG that is not active is mapped to fewer
+        osds than its pool's min_size. CRUSH can do that with osds out even
+        when enough are in: a pool created then cannot go active until more
+        osds are in.
+        :returns: True if osds were marked in
+        """
+        pgs = self.ceph_manager.get_pgs_below_min_size()
+        if not pgs or not self.out_osds:
+            return False
+        self.log('PGs %s are mapped to fewer osds than min_size, '
+                 'marking out osds %s in' % (pgs, self.out_osds))
+        for osd in list(self.out_osds):
+            self.in_osd(osd)
+        return True
 
     def reweight_osd_or_by_util(self, osd=None):
         """
@@ -1572,7 +1590,8 @@ class OSDThrasher(Thrasher):
                     self.test_map_discontinuity()
                 else:
                     self.ceph_manager.wait_for_recovery(
-                        timeout=self.config.get('timeout')
+                        timeout=self.config.get('timeout'),
+                        on_stall=self.in_osds_for_pgs_below_min_size
                         )
                 time.sleep(self.clean_wait)
                 if scrubint > 0:
@@ -3183,9 +3202,27 @@ class CephManager:
             time.sleep(3)
         self.log("mgr available!")
 
-    def wait_for_recovery(self, timeout=None):
+    def get_pgs_below_min_size(self):
+        """
+        The PGs that are not active and whose up set has fewer osds than
+        their pool's min_size.
+        """
+        min_size = {pool['pool']: pool['min_size']
+                    for pool in self.get_osd_dump_json()['pools']}
+        pgs = []
+        for pg in self.get_pg_stats():
+            if 'active' in pg['state']:
+                continue
+            up = [osd for osd in pg['up'] if osd != CRUSH_ITEM_NONE]
+            if len(up) < min_size.get(int(pg['pgid'].split('.')[0]), 0):
+                pgs.append(pg['pgid'])
+        return pgs
+
+    def wait_for_recovery(self, timeout=None, on_stall=None):
         """
         Check peering. When this exists, we have recovered.
+        :param on_stall: called when timeout expires without progress; if it
+                         returns True, the timeout starts again
         """
         self.log("waiting for recovery to complete")
         start = time.time()
@@ -3201,10 +3238,13 @@ class CephManager:
                     if now - start >= timeout:
                         if self.is_recovered():
                             break
-                        self.log('dumping pgs not recovered yet')
-                        self.dump_pgs_not_active_clean()
-                        assert now - start < timeout, \
-                            'wait_for_recovery: failed before timeout expired'
+                        if on_stall is not None and on_stall():
+                            start = time.time()
+                        else:
+                            self.log('dumping pgs not recovered yet')
+                            self.dump_pgs_not_active_clean()
+                            assert now - start < timeout, \
+                                'wait_for_recovery: failed before timeout expired'
             cur_active_recovered = self.get_num_active_recovered()
             if cur_active_recovered != num_active_recovered:
                 start = time.time()
