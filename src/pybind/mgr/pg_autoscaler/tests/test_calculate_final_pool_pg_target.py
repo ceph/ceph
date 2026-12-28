@@ -24,6 +24,332 @@ class TestPgAutoscaler(object):
         # a bunch of attributes for testing.
         self.autoscaler = module.PgAutoscaler('module_name', 0, 0)
         self.autoscaler.osd_pool_default_pg_num = 32
+
+    def test_historical_asymmetry_scale_down_override(self):
+        root = RootMapItem(4, 4096, 4096)
+        root.pool_count = 4
+        root.pool_used = 0
+        root.capacity = 1
+
+        pool_names = [
+            "fair_eq_rep_1",
+            "fair_eq_rep_2",
+            "fair_eq_rep_3",
+            "fair_eq_rep_4",
+        ]
+        pools = []
+        pool_metrics = {}
+        for i, pool_name in enumerate(pool_names):
+            pool_id = i + 1
+            pool = {
+                "pool": pool_id,
+                "pool_name": pool_name,
+                "pg_num_target": 512 if i == 0 else 256,
+                "size": 3,
+                "pg_autoscale_mode": "on",
+                "options": {
+                    "target_size_ratio": 0.25,
+                    "pg_num_min": 16,
+                    "pg_num_max": 512,
+                    "pg_autoscale_bias": 1.0,
+                },
+            }
+            pools.append(pool)
+            pool_metrics[pool_id] = {
+                "target_bytes": 0,
+                "raw_used_rate": 1.0,
+                "actual_raw_used": 0,
+                "actual_capacity_ratio": 0.0,
+                "pool_raw_used": 0,
+                "capacity_ratio": 0.0,
+                "target_ratio": 0.25,
+                "bulk": False,
+            }
+
+        group_key = (256, 3, 1, False, True)
+        group = PoolGroup(256, 3, 1.0, True)
+        for pool in pools:
+            group.add(pool["pool_name"], pool)
+
+        final_pg_targets = [256, 256, 256, 256]
+        final_ratios = [0.25, 0.25, 0.25, 0.25]
+        pool_pg_targets = [256, 256, 256, 256]
+        def calculate_and_delete_group(root_map, root_id, func_pass, pool_group):
+            pool_group.clear()
+            return final_ratios, pool_pg_targets, final_pg_targets, pools
+        self.autoscaler._calculate_final_pool_pg_target = mock.Mock(
+            side_effect=calculate_and_delete_group
+        )
+
+        ret = self.autoscaler._get_pool_pg_targets(
+            {0: root},
+            [],
+            3.0,
+            "second",
+            {0: {group_key: group}},
+            pool_metrics,
+        )
+
+        assert ret[0]["pool_name"] == "fair_eq_rep_1"
+        assert ret[0]["would_adjust"]
+        assert not ret[1]["would_adjust"]
+        assert not ret[2]["would_adjust"]
+        assert not ret[3]["would_adjust"]
+
+    def test_historical_asymmetry_override_requires_peer_at_target(self):
+        root = RootMapItem(4, 4096, 4096)
+        root.pool_count = 4
+        root.pool_used = 0
+        root.capacity = 1
+
+        pool_names = [
+            "fair_eq_rep_1",
+            "fair_eq_rep_2",
+            "fair_eq_rep_3",
+            "fair_eq_rep_4",
+        ]
+        pools = []
+        pool_metrics = {}
+        for i, pool_name in enumerate(pool_names):
+            pool_id = i + 1
+            pool = {
+                "pool": pool_id,
+                "pool_name": pool_name,
+                "pg_num_target": 512,
+                "size": 3,
+                "pg_autoscale_mode": "on",
+                "options": {
+                    "target_size_ratio": 0.25,
+                    "pg_num_min": 16,
+                    "pg_num_max": 512,
+                    "pg_autoscale_bias": 1.0,
+                },
+            }
+            pools.append(pool)
+            pool_metrics[pool_id] = {
+                "target_bytes": 0,
+                "raw_used_rate": 1.0,
+                "actual_raw_used": 0,
+                "actual_capacity_ratio": 0.0,
+                "pool_raw_used": 0,
+                "capacity_ratio": 0.0,
+                "target_ratio": 0.25,
+                "bulk": False,
+            }
+
+        group_key = (256, 3, 1, False, True)
+        group = PoolGroup(256, 3, 1.0, True)
+        for pool in pools:
+            group.add(pool["pool_name"], pool)
+
+        final_pg_targets = [256, 256, 256, 256]
+        final_ratios = [0.25, 0.25, 0.25, 0.25]
+        pool_pg_targets = [256, 256, 256, 256]
+        def calculate_and_delete_group(root_map, root_id, func_pass, pool_group):
+            pool_group.clear()
+            return final_ratios, pool_pg_targets, final_pg_targets, pools
+        self.autoscaler._calculate_final_pool_pg_target = mock.Mock(
+            side_effect=calculate_and_delete_group
+        )
+
+        ret = self.autoscaler._get_pool_pg_targets(
+            {0: root},
+            [],
+            3.0,
+            "second",
+            {0: {group_key: group}},
+            pool_metrics,
+        )
+
+        assert all(not result["would_adjust"] for result in ret)
+
+    def test_historical_asymmetry_scale_up_override(self):
+        root = RootMapItem(4, 4096, 4096)
+        root.pool_count = 4
+        root.pool_used = 0
+        root.capacity = 1
+
+        pool_names = [
+            "fair_eq_rep_1",
+            "fair_eq_rep_2",
+            "fair_eq_rep_3",
+            "fair_eq_rep_4",
+        ]
+        pools = []
+        pool_metrics = {}
+        for i, pool_name in enumerate(pool_names):
+            pool_id = i + 1
+            pool = {
+                "pool": pool_id,
+                "pool_name": pool_name,
+                "pg_num_target": 128 if i == 0 else 256,
+                "size": 3,
+                "pg_autoscale_mode": "on",
+                "options": {
+                    "target_size_ratio": 0.25,
+                    "pg_num_min": 16,
+                    "pg_num_max": 512,
+                    "pg_autoscale_bias": 1.0,
+                },
+            }
+            pools.append(pool)
+            pool_metrics[pool_id] = {
+                "target_bytes": 0,
+                "raw_used_rate": 1.0,
+                "actual_raw_used": 0,
+                "actual_capacity_ratio": 0.0,
+                "pool_raw_used": 0,
+                "capacity_ratio": 0.0,
+                "target_ratio": 0.25,
+                "bulk": False,
+            }
+
+        group_key = (256, 3, 1, False, True)
+        group = PoolGroup(256, 3, 1.0, True)
+        for pool in pools:
+            group.add(pool["pool_name"], pool)
+
+        final_pg_targets = [256, 256, 256, 256]
+        final_ratios = [0.25, 0.25, 0.25, 0.25]
+        pool_pg_targets = [256, 256, 256, 256]
+
+        def calculate_and_delete_group(root_map, root_id, func_pass, pool_group):
+            pool_group.clear()
+            return final_ratios, pool_pg_targets, final_pg_targets, pools
+
+        self.autoscaler._calculate_final_pool_pg_target = mock.Mock(
+            side_effect=calculate_and_delete_group
+        )
+
+        ret = self.autoscaler._get_pool_pg_targets(
+            {0: root},
+            [],
+            3.0,
+            "second",
+            {0: {group_key: group}},
+            pool_metrics,
+        )
+
+        assert ret[0]["pool_name"] == "fair_eq_rep_1"
+        assert ret[0]["would_adjust"]
+        assert not ret[1]["would_adjust"]
+        assert not ret[2]["would_adjust"]
+        assert not ret[3]["would_adjust"]
+
+    def test_historical_asymmetry_real_allocator_pass(self):
+        root = RootMapItem(4, 4096, 4096)
+        root.pool_count = 4
+        root.pool_used = 0
+        root.capacity = 1
+
+        pools = []
+        pool_metrics = {}
+        for i, pool_name in enumerate(
+                ["fair_eq_rep_1", "fair_eq_rep_2",
+                 "fair_eq_rep_3", "fair_eq_rep_4"]):
+            pool_id = i + 1
+            pool = {
+                "pool": pool_id,
+                "pool_name": pool_name,
+                "pg_num_target": 512 if i == 0 else 256,
+                "size": 3,
+                "pg_autoscale_mode": "on",
+                "options": {
+                    "target_size_ratio": 0.25,
+                    "pg_num_min": 16,
+                    "pg_num_max": 512,
+                    "pg_autoscale_bias": 1.0,
+                },
+            }
+            pools.append(pool)
+            pool_metrics[pool_id] = {
+                "target_bytes": 0,
+                "raw_used_rate": 1.0,
+                "actual_raw_used": 0,
+                "actual_capacity_ratio": 0.0,
+                "pool_raw_used": 0,
+                "capacity_ratio": 0.25,
+                "target_ratio": 0.25,
+                "bulk": False,
+            }
+
+        group_key = (1024, 3, 1, False, True)
+        group = PoolGroup(1024, 3, 1.0, True)
+        for pool in pools:
+            group.add(pool["pool_name"], pool)
+
+        ret = self.autoscaler._get_pool_pg_targets(
+            {0: root},
+            [],
+            3.0,
+            "second",
+            {0: {group_key: group}},
+            pool_metrics,
+        )
+
+        assert ret[0]["pg_num_final"] == 256
+        assert ret[0]["would_adjust"]
+        assert all(result["pg_num_final"] == 256 for result in ret)
+
+    @pytest.mark.parametrize(
+        "current_pg, peer_pg, current_ratio, peer_ratio, "
+        "current_bulk, peer_bulk, current_min, peer_min, "
+        "current_max, peer_max, peer_mode, expected",
+        [
+            (512, 128, 0.25, 0.25, False, False, 16, 16, 512, 512, "on", True),
+            (512, 512, 0.25, 0.25, False, False, 16, 16, 512, 512, "on", False),
+            (512, 128, 0.25, 0.50, False, False, 16, 16, 512, 512, "on", False),
+            (512, 128, 0.25, 0.25, False, False, 16, 32, 512, 512, "on", False),
+            (512, 128, 0.25, 0.25, False, False, 16, 16, 512, 512, "warn", False),
+            (512, 128, 0.0, 0.0, True, True, 16, 16, 512, 512, "on", True),
+            (512, 128, 0.0, 0.0, False, False, 16, 16, 512, 512, "on", False),
+        ],
+    )
+    def test_historical_asymmetry_helper_qualification(
+            self,
+            current_pg,
+            peer_pg,
+            current_ratio,
+            peer_ratio,
+            current_bulk,
+            peer_bulk,
+            current_min,
+            peer_min,
+            current_max,
+            peer_max,
+            peer_mode,
+            expected):
+        group = PoolGroup(256, 3, 1.0, True)
+        current = {
+            "pool_name": "current",
+            "pg_num_target": current_pg,
+            "pg_autoscale_mode": "on",
+            "options": {
+                "target_size_ratio": current_ratio,
+                "pg_num_min": current_min,
+                "pg_num_max": current_max,
+            },
+            "bulk": current_bulk,
+        }
+        peer = {
+            "pool_name": "peer",
+            "pg_num_target": peer_pg,
+            "pg_autoscale_mode": peer_mode,
+            "options": {
+                "target_size_ratio": peer_ratio,
+                "pg_num_min": peer_min,
+                "pg_num_max": peer_max,
+            },
+            "bulk": peer_bulk,
+        }
+        group.pools = {
+            "current": current,
+            "peer": peer,
+        }
+
+        assert self.autoscaler._pool_group_has_pg_target_mismatch(
+            [group], "current", current_pg, 256) == expected
+
     def create_group(self,
         pools: Dict[str, Any],
         root_map: Dict[int, RootMapItem],
