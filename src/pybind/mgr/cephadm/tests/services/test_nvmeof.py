@@ -196,6 +196,7 @@ fail_io_for_degraded_namespace = True
 resize_degraded_namespace = True
 verify_image_encryption_settings = True
 verify_pool_applications = True
+ignore_unmap_for_encrypted = True
 
 [gateway-logs]
 log_level = INFO
@@ -639,6 +640,7 @@ fail_io_for_degraded_namespace = True
 resize_degraded_namespace = True
 verify_image_encryption_settings = True
 verify_pool_applications = True
+ignore_unmap_for_encrypted = True
 
 [gateway-logs]
 log_level = INFO
@@ -842,6 +844,7 @@ fail_io_for_degraded_namespace = True
 resize_degraded_namespace = True
 verify_image_encryption_settings = True
 verify_pool_applications = True
+ignore_unmap_for_encrypted = True
 
 [gateway-logs]
 log_level = INFO

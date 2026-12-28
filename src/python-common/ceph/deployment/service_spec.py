@@ -2412,6 +2412,7 @@ class NvmeofServiceSpec(ServiceSpec):
                  resize_degraded_namespace: Optional[bool] = True,
                  verify_image_encryption_settings: Optional[bool] = True,
                  verify_pool_applications: Optional[bool] = True,
+                 ignore_unmap_for_encrypted: Optional[bool] = True,
                  allowed_pool_applications: Optional[List[str]] = [],
                  server_key: Optional[str] = None,
                  server_cert: Optional[str] = None,
@@ -2597,6 +2598,8 @@ class NvmeofServiceSpec(ServiceSpec):
         self.verify_image_encryption_settings = verify_image_encryption_settings
         #: ``verify_pool_applications`` verify pool only has allowed applications enabled
         self.verify_pool_applications = verify_pool_applications
+        #: ``ignore_unmap_for_encrypted`` Ignore unmap requests for encrypted namespaces
+        self.ignore_unmap_for_encrypted = ignore_unmap_for_encrypted
         #: ``allowed_pool_applications`` allowed applications on pool
         self.allowed_pool_applications = allowed_pool_applications
         #: ``allowed_consecutive_spdk_ping_failures`` # of ping failures before aborting gateway
@@ -2894,6 +2897,7 @@ class NvmeofServiceSpec(ServiceSpec):
         verify_boolean(self.verify_image_encryption_settings,
                        "Verify namespace encryption settings in the gateway")
         verify_boolean(self.verify_pool_applications, "Verify pool applications")
+        verify_boolean(self.ignore_unmap_for_encrypted, "Ignore unmap for encrypted")
         verify_non_negative_number(self.monitor_timeout, "Monitor timeout")
         verify_non_negative_int(self.port, "Port")
         verify_non_negative_int(self.discovery_port, "Discovery port")

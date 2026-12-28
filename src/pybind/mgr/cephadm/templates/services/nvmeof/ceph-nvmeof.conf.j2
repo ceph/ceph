@@ -66,6 +66,7 @@ verify_pool_applications = {{ spec.verify_pool_applications }}
 {% if spec.allowed_pool_applications %}
 allowed_pool_applications = {{ spec.allowed_pool_applications | join(',') }}
 {% endif %}
+ignore_unmap_for_encrypted = {{ spec.ignore_unmap_for_encrypted }}
 
 [gateway-logs]
 log_level = {{ spec.log_level }}
