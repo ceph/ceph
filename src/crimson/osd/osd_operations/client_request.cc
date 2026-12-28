@@ -248,6 +248,13 @@ ClientRequest::interruptible_future<> ClientRequest::with_pg_process_interruptib
     co_return;
   }
 
+  if (!op_has_sufficient_caps(pg)) {
+    DEBUGDPP("{}.{}: op does not have sufficient caps",
+	     pg, *this, this_instance_id);
+    co_await reply_op_error(pgref, -EPERM);
+    co_return;
+  }
+
   if (!pg.is_primary()) {
     // primary can handle both normal ops and balanced reads
     if (is_misdirected_replica_read(pg)) {
@@ -710,6 +717,41 @@ ClientRequest::do_process(
       get_foreign_connection().send_with_throttling(std::move(reply))
     );
   }
+}
+
+bool ClientRequest::op_has_sufficient_caps(const PG& pg)
+{
+  LOG_PREFIX(ClientRequest::op_has_sufficient_caps);
+  // The connection is foreign at this point (the op has been forwarded to the
+  // pg's core). The caps were parsed and stored on the connection at
+  // authentication time and are immutable afterwards, so reading them here is
+  // safe.
+  auto& priv = get_osd_priv(&get_foreign_connection());
+  if (!priv.authenticated) {
+    DEBUGDPP("{}: no authenticated caps for op, denying", pg, *this);
+    return false;
+  }
+  OSDCap& caps = priv.caps;
+  const auto& pool = pg.get_pgpool();
+
+  const std::string& key = m->get_hobj().get_key().empty() ?
+    m->get_oid().name :
+    m->get_hobj().get_key();
+
+  bool cap = caps.is_capable(
+    pool.name, m->get_hobj().nspace,
+    pool.info.application_metadata,
+    key,
+    op_info.need_read_cap(),
+    op_info.need_write_cap(),
+    op_info.get_classes(),
+    get_foreign_connection().get_peer_socket_addr());
+
+  DEBUGDPP("{}: pool={} ({} {}) need_read_cap={} need_write_cap={} -> {}",
+	   pg, *this, pool.id, pool.name, m->get_hobj().nspace,
+	   op_info.need_read_cap(), op_info.need_write_cap(),
+	   cap ? "yes" : "NO");
+  return cap;
 }
 
 bool ClientRequest::is_misdirected_replica_read(const PG& pg) const

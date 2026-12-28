@@ -11,6 +11,7 @@
 #include "crimson/osd/osd_operations/client_request.h"
 #include "crimson/osd/osd_operations/peering_event.h"
 #include "crimson/osd/osd_operations/replicated_request.h"
+#include "osd/OSDCap.h"
 
 namespace crimson::osd {
 
@@ -26,6 +27,13 @@ struct OSDConnectionPriv : public crimson::net::Connection::user_private_t {
   ConnectionPipeline peering_request_conn_pipeline;
   ConnectionPipeline replicated_request_conn_pipeline;
   crosscore_ordering_t crosscore_ordering;
+
+  // Caps parsed from the peer's authentication (OSD::handle_authentication),
+  // used to authorize client ops (MOSDOp) arriving on this connection. Written
+  // once at authentication time, before any op flows, and only read afterwards.
+  // Defaults to an empty cap (deny-all for client ops) until authenticated.
+  bool authenticated = false;
+  OSDCap caps;
 
   // Per-connection registry of the watches reachable over this connection,
   // used by OSD::ms_handle_reset() to disconnect them on reset. Lazily created

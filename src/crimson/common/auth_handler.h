@@ -6,12 +6,17 @@
 class EntityName;
 class AuthCapsInfo;
 
+namespace crimson::net {
+class Connection;
+}
+
 namespace crimson::common {
 class AuthHandler {
 public:
-  // the peer just got authorized
+  // the peer just got authorized on the given connection
   virtual void handle_authentication(const EntityName& name,
-				     const AuthCapsInfo& caps) = 0;
+				     const AuthCapsInfo& caps,
+				     crimson::net::Connection& conn) = 0;
   virtual ~AuthHandler() = default;
 };
 }

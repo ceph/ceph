@@ -16,7 +16,8 @@ namespace {
 class DummyAuthHandler : public crimson::common::AuthHandler {
 public:
   void handle_authentication(const EntityName& name,
-                             const AuthCapsInfo& caps) final
+                             const AuthCapsInfo& caps,
+                             crimson::net::Connection& conn) final
   {}
 };
 

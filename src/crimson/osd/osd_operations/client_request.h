@@ -282,6 +282,11 @@ private:
 
   bool is_misdirected_replica_read(const PG& pg) const;
 
+  // Check whether the client that sent this op has OSD caps sufficient for it,
+  // given the pool/namespace it targets and the read/write/class access it
+  // needs. Mirrors the classic OSD's PG::op_has_sufficient_caps().
+  bool op_has_sufficient_caps(const PG& pg);
+
   const SnapContext get_snapc(
     PG &pg,
     crimson::osd::ObjectContextRef obc) const;

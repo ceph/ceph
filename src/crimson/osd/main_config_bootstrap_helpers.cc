@@ -52,7 +52,8 @@ seastar::future<> populate_config_from_mon()
   class DummyAuthHandler : public crimson::common::AuthHandler {
   public:
     void handle_authentication(const EntityName& name,
-                               const AuthCapsInfo& caps)
+                               const AuthCapsInfo& caps,
+                               crimson::net::Connection& conn)
     {}
   };
   return seastar::async([] {

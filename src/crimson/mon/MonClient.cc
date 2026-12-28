@@ -675,7 +675,7 @@ int Client::handle_auth_request(crimson::net::Connection &conn,
     &auth_meta.connection_secret,
     authorizer_challenge);
   if (is_valid) {
-    auth_handler.handle_authentication(name, caps_info);
+    auth_handler.handle_authentication(name, caps_info, conn);
     return 1;
   }
   if (!more && !was_challenge && auth_meta.authorizer_challenge) {
