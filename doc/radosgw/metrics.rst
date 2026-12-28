@@ -295,7 +295,7 @@ To retrieve lifecycle metrics from a ``radosgw`` daemon's admin socket, see the
 Lifecycle Counter Cache
 -----------------------
 
-To track lifecycle metrics per bucket, set :confval:`rgw_lc_counters_cache` to ``true``. The default value is ``false``.
+To track lifecycle metrics per bucket, set :confval:`rgw_lc_counters_cache` to ``true``.
 
 Lifecycle metrics are stored as labeled performance counters in memory. All counters are lost when the Ceph Object Gateway restarts or crashes.
 
@@ -656,7 +656,7 @@ To retrieve bucket reshard metrics from a ``radosgw`` daemon's admin socket, see
 Bucket Reshard Counter Cache
 ----------------------------
 
-To track bucket reshard events per bucket, set :confval:`rgw_bucket_reshard_counters_cache` to ``true``. The default value is ``false``.
+To track bucket reshard events per bucket, set :confval:`rgw_bucket_reshard_counters_cache` to ``true``.
 
 Bucket reshard metrics are stored as labeled performance counters in memory. All counters are lost when the Ceph Object Gateway restarts or crashes.
 
@@ -689,6 +689,7 @@ The following Ceph Object Gateway op metrics related settings can be set via ``c
 .. confval:: rgw_bucket_counters_cache_size
 .. confval:: rgw_bucket_reshard_counters_cache
 .. confval:: rgw_bucket_reshard_counters_cache_size
+.. confval:: rgw_lc_counters_cache
 
 The following are notable ceph-exporter related settings can be set via ``ceph config set global CONFIG_VARIABLE VALUE``.
 

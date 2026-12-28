@@ -1022,7 +1022,9 @@ In previous versions, usage log keys for user/payer IDs starting with '0' could 
 with time-based log keys, causing issues with log trimming and iteration. The new key format
 adds a '~' prefix to prevent this conflict.
 
-When ``rgw_usage_log_key_transition`` is enabled (default: ``true``), RGW will:
+.. confval:: rgw_usage_log_key_transition
+
+When :confval:`rgw_usage_log_key_transition` is enabled, RGW will:
 
 - Handle both old and new usage log key formats
 - Automatically migrate old keys to the new format during normal operations
