@@ -8,6 +8,7 @@
 #ifdef WITH_RADOSGW_RADOS
 #include "driver/rados/rgw_rados.h"
 #endif
+#include "common/XMLFormatter.h"
 #include "common/ceph_context.h"
 #include "common/dout.h"
 #include <gtest/gtest.h>
@@ -189,6 +190,42 @@ TEST(TestLCConfigurationDecoder, XMLDoc5)
   const auto& filter = rule.get_filter();
   ASSERT_EQ(filter.get_size_gt(), 1024);
   ASSERT_EQ(filter.get_size_lt(), 65536);
+}
+
+TEST(TestLCConfigurationDecoder, FilterRoundTrip)
+{
+  const char* filters[] = {
+    "",
+    "<Prefix>tax/</Prefix>",
+    "<Tag><Key>env</Key><Value>prod</Value></Tag>",
+    "<ArchiveZone></ArchiveZone>",
+    "<ObjectSizeGreaterThan>1024</ObjectSizeGreaterThan>",
+    "<ObjectSizeLessThan>2048</ObjectSizeLessThan>",
+    "<And><Prefix>tax/</Prefix><Tag><Key>env</Key><Value>prod</Value></Tag></And>",
+    "<And><Tag><Key>env</Key><Value>prod</Value></Tag>"
+    "<ArchiveZone></ArchiveZone></And>",
+    "<And><ObjectSizeGreaterThan>1024</ObjectSizeGreaterThan>"
+    "<ObjectSizeLessThan>2048</ObjectSizeLessThan></And>",
+  };
+
+  for (const char* filter : filters) {
+    SCOPED_TRACE(filter);
+    const std::string xml = std::string("<Rule><ID>expire</ID><Filter>") +
+      filter + "</Filter><Status>Enabled</Status>"
+      "<Expiration><Days>365</Days></Expiration></Rule>";
+
+    RGWXMLDecoder::XMLParser parser;
+    ASSERT_TRUE(parser.init());
+    ASSERT_TRUE(parser.parse(xml.data(), xml.size(), 1));
+    LCRule_S3 rule;
+    ASSERT_TRUE(RGWXMLDecoder::decode_xml("Rule", rule, &parser, true));
+
+    ceph::XMLFormatter formatter;
+    encode_xml("Rule", rule, &formatter);
+    std::stringstream output;
+    formatter.flush(output);
+    EXPECT_EQ(xml, output.str());
+  }
 }
 
 struct LCWorkTimeTests : ::testing::Test
