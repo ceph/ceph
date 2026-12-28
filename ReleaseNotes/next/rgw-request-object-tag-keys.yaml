@@ -1,0 +1,24 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Policies can now use the `s3:RequestObjectTagKeys` condition key for
+          `PutObject` and `CopyObject`. Before, a policy could contain the key,
+          but no request ever had it.
+    upgrade:
+      notes:
+        - |
+          Before the upgrade, check each policy that uses
+          `s3:RequestObjectTagKeys`. A `Deny` statement with `StringEquals` or
+          `ForAnyValue` on this key refused nothing before. It now refuses the
+          `PutObject` and `CopyObject` requests whose tags it names.
+        - |
+          A `ForAllValues` condition on `s3:RequestObjectTagKeys` matched every
+          request before. It no longer matches a `PutObject` or `CopyObject`
+          request with a tag key outside its list: an `Allow` no longer permits
+          that request, and a `Deny` no longer refuses it.
+        - |
+          The gateway does not set `s3:RequestObjectTagKeys` for
+          `CreateMultipartUpload`, POST object and `PutObjectTagging`. Policy
+          conditions on this key work for these requests as they did before.

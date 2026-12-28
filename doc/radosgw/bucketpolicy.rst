@@ -133,6 +133,9 @@ Object Related Operations
 |                             +---------------------------------------------------+-------------------+
 |                             |s3:RequestObjectTag/<tag-key>                      |                   |
 |                             |                                                   |                   |
+|                             +---------------------------------------------------+-------------------+
+|                             |s3:RequestObjectTagKeys                            |PUT & COPY, see    |
+|                             |                                                   |below              |
 +-----------------------------+---------------------------------------------------+-------------------+
 |s3:PutObjectAcl              |s3:x-amz-acl & s3:x-amz-grant-<perm>               |                   |
 |s3:PutObjectVersionAcl       |                                                   |                   |
@@ -157,6 +160,21 @@ Object Related Operations
 |s3:DeleteObjectTagging &     |s3:ExistingObjectTag/<tag-key>                     |                   |
 |s3:DeleteObjectVersionTagging|                                                   |                   |
 +-----------------------------+---------------------------------------------------+-------------------+
+
+``s3:RequestObjectTagKeys`` has one value for each tag key that a PutObject or
+CopyObject request gives the new object. For CopyObject, these are the tags in
+the request or the tags copied from the source object. Use the key with a
+``ForAnyValue`` or ``ForAllValues`` operator. A request without tags does not
+have the key, and a ``ForAllValues`` condition then matches. For example, this
+condition in a ``Deny`` statement for ``s3:PutObject`` refuses a request that
+sets the tag ``project``:
+
+.. code-block:: json
+
+   {"ForAnyValue:StringEquals": {"s3:RequestObjectTagKeys": ["project"]}}
+
+The key is not set for other requests that write tags, for example
+PutObjectTagging and CreateMultipartUpload.
 
 
 Swift

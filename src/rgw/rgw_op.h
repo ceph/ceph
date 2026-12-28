@@ -89,6 +89,11 @@ std::tuple<bool, bool> rgw_check_policy_condition(const DoutPrefixProvider *dpp,
 
 int rgw_iam_add_buckettags(const DoutPrefixProvider *dpp, req_state* s);
 
+/// Add the condition keys for the object tags that a request sets: each tag as
+/// s3:RequestObjectTag/<key>, and each tag key as a value of
+/// s3:RequestObjectTagKeys. An empty tag set adds neither.
+void rgw_iam_add_request_objtags(rgw::IAM::Environment& e, const RGWObjTags& tags);
+
 int select_bucket_placement(const DoutPrefixProvider* dpp,
                             const RGWZoneGroup& zonegroup,
                             const RGWUserInfo& user,

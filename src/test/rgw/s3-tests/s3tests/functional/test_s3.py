@@ -15002,6 +15002,86 @@ def test_bucket_policy_get_obj_acl_existing_tag():
     assert status == 403
 
 
+def _put_request_tag_keys_policy(client, bucket_name, effect, operator, tag_keys):
+    """put a policy on s3:PutObject with a condition on s3:RequestObjectTagKeys"""
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:PutObject", resource, effect=effect,
+                                       conditions={operator: {"s3:RequestObjectTagKeys": tag_keys}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_deny_any_request_tag_key_put():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _put_request_tag_keys_policy(client, bucket_name, "Deny", "ForAnyValue:StringEquals", ["secret"])
+    key = 'testobj'
+
+    check_access_denied(client.put_object, Bucket=bucket_name, Key=key, Body='x', Tagging='secret=1')
+    check_access_denied(client.put_object, Bucket=bucket_name, Key=key, Body='x', Tagging='ok=1&secret=1')
+
+    client.put_object(Bucket=bucket_name, Key=key, Body='x', Tagging='ok=1')
+    client.put_object(Bucket=bucket_name, Key=key, Body='x')
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_deny_any_request_tag_key_copy():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    for name, tagging in (('src-secret', 'secret=1'), ('src-ok', 'ok=1'), ('src-untagged', '')):
+        client.put_object(Bucket=bucket_name, Key=name, Body='x', Tagging=tagging)
+    _put_request_tag_keys_policy(client, bucket_name, "Deny", "ForAnyValue:StringEquals", ["secret"])
+
+    def copy(src, **kwargs):
+        return client.copy_object(Bucket=bucket_name, Key='dst',
+                                  CopySource={'Bucket': bucket_name, 'Key': src}, **kwargs)
+
+    # the tags of the request
+    check_access_denied(copy, 'src-ok', TaggingDirective='REPLACE', Tagging='secret=1')
+    copy('src-secret', TaggingDirective='REPLACE', Tagging='ok=1')
+
+    # the tags copied from the source
+    check_access_denied(copy, 'src-secret')
+    copy('src-ok')
+    copy('src-untagged')
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_deny_all_request_tag_keys_put():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _put_request_tag_keys_policy(client, bucket_name, "Deny", "ForAllValues:StringEquals", ["secret", "private"])
+    key = 'testobj'
+
+    check_access_denied(client.put_object, Bucket=bucket_name, Key=key, Body='x', Tagging='secret=1')
+    check_access_denied(client.put_object, Bucket=bucket_name, Key=key, Body='x', Tagging='private=1&secret=1')
+
+    # the condition holds only when every tag key is in the list
+    client.put_object(Bucket=bucket_name, Key=key, Body='x', Tagging='ok=1&secret=1')
+    client.put_object(Bucket=bucket_name, Key=key, Body='x', Tagging='ok=1')
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_allow_all_request_tag_keys_put():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    alt_client = get_alt_client()
+    _put_request_tag_keys_policy(client, bucket_name, "Allow", "ForAllValues:StringEquals", ["ok", "fine"])
+    key = 'testobj'
+
+    check_access_denied(alt_client.put_object, Bucket=bucket_name, Key=key, Body='x', Tagging='secret=1')
+    check_access_denied(alt_client.put_object, Bucket=bucket_name, Key=key, Body='x', Tagging='ok=1&secret=1')
+
+    alt_client.put_object(Bucket=bucket_name, Key=key, Body='x', Tagging='ok=1')
+    alt_client.put_object(Bucket=bucket_name, Key=key, Body='x', Tagging='fine=1&ok=1')
+    # ForAllValues holds for a request without tags
+    alt_client.put_object(Bucket=bucket_name, Key=key, Body='x')
+
+
 @pytest.mark.object_lock
 @pytest.mark.fails_on_dbstore
 def test_object_lock_put_obj_lock():

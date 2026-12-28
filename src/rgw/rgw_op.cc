@@ -899,6 +899,14 @@ int rgw_iam_add_buckettags(const DoutPrefixProvider *dpp, req_state* s) {
   return rgw_iam_add_buckettags(dpp, s, s->bucket.get());
 }
 
+void rgw_iam_add_request_objtags(rgw::IAM::Environment& e, const RGWObjTags& tags)
+{
+  for (const auto& [key, val] : tags.get_tags()) {
+    rgw_add_to_iam_environment(e, "s3:RequestObjectTag/" + key, val);
+    rgw_add_to_iam_environment(e, "s3:RequestObjectTagKeys", key);
+  }
+}
+
 static void rgw_iam_add_crypt_attrs(rgw::IAM::Environment& e,
                                     const meta_map_t& attrs)
 {
@@ -4691,9 +4699,7 @@ int RGWPutObj::verify_permission(optional_yield y)
 
   rgw_add_to_iam_environment(s->env, "s3:x-amz-acl", s->canned_acl);
 
-  for (const auto& kv: obj_tags.get_tags()) {
-    rgw_add_to_iam_environment(s->env, "s3:RequestObjectTag/"+kv.first, kv.second);
-  }
+  rgw_iam_add_request_objtags(s->env, obj_tags);
 
   // add server-side encryption headers
   rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
@@ -6689,9 +6695,7 @@ int RGWCopyObj::verify_permission(optional_yield y)
   }
 
   if (dest_obj_tags) {
-    for (const auto& kv : dest_obj_tags->get_tags()) {
-      rgw_add_to_iam_environment(s->env, "s3:RequestObjectTag/" + kv.first, kv.second);
-    }
+    rgw_iam_add_request_objtags(s->env, *dest_obj_tags);
   }
 
   if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
