@@ -162,10 +162,11 @@ class CephTestCase(unittest.TestCase, RunCephCmd):
 
         if self.REQUIRE_MEMSTORE:
             objectstore = self.ceph_cluster.get_config("osd_objectstore", "osd")
-            if objectstore != "memstore":
+            # cyanstore is the in-memory store of crimson-osd
+            if objectstore not in ("memstore", "cyanstore"):
                 # You certainly *could* run this on a real OSD, but you don't want to sit
                 # here for hours waiting for the test to fill up a 1TB drive!
-                raise self.skipTest("Require `memstore` OSD backend (test " \
+                raise self.skipTest("Require an in-memory OSD backend (test " \
                         "would take too long on full sized OSDs")
 
         self.ceph_cluster.mon_manager.raw_cluster_cmd("config", "dump")
