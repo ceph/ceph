@@ -328,6 +328,10 @@ private:
   call_errorator::future<> do_assert_ver(
     OSDOp& osd_op,
     const ObjectState& os);
+  call_errorator::future<> do_get_internal_versions(
+    OSDOp& osd_op,
+    const ObjectState& os,
+    bool v2);
 
   using list_snaps_ertr = read_errorator::extend<
     crimson::ct_error::invarg>;
