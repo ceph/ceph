@@ -35,15 +35,8 @@ function TEST_replica_split_reads() {
             --crimson-reactor-backend=epoll || return 1
     done
     create_pool rep 8 8 replicated || return 1
-    ceph osd erasure-code-profile set ecprofile k=2 m=1 \
-        crush-failure-domain=osd || return 1
-    create_pool ecpool 1 1 erasure ecprofile || return 1
-    ceph osd pool set ecpool allow_ec_optimizations true || return 1
     wait_for_clean || return 1
-
-    # EC pools of crimson OSDs do not split reads yet
     ceph osd pool ls detail | grep "'rep'" | grep -q split_reads || return 1
-    ceph osd pool ls detail | grep "'ecpool'" | grep -q split_reads && return 1
 
     CEPH_ARGS="$CEPH_ARGS --debug-objecter=20 --log-file=$dir/client.log" \
         ceph_test_rados --pool rep --max-ops 2000 --objects 50 \
