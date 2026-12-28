@@ -264,6 +264,7 @@ public:
     bool rgwx_stat{false};
     bool sync_manifest{false};
     bool sync_cloudtiered{false};
+    bool copy_object{false}; /* fetch for CopyObject rather than replication */
 
     bool skip_decrypt{true};
     RGWHTTPStreamRWRequest::ReceiveCB *cb{nullptr};
@@ -283,7 +284,7 @@ public:
               uint32_t mod_zone_id, uint64_t mod_pg_ver,
               bool prepend_metadata, bool get_op, bool rgwx_stat, bool sync_manifest,
               bool skip_decrypt, rgw_zone_set_entry *dst_zone_trace, bool sync_cloudtiered,
-              bool send, RGWHTTPStreamRWRequest::ReceiveCB *cb, RGWRESTStreamRWRequest **req);
+              bool copy_object, bool send, RGWHTTPStreamRWRequest::ReceiveCB *cb, RGWRESTStreamRWRequest **req);
   int complete_request(const DoutPrefixProvider* dpp,
                        RGWRESTStreamRWRequest *req,
                        std::string *etag,

@@ -1415,6 +1415,20 @@ int RGWGetObj::verify_permission(optional_yield y)
       return -EACCES;
     }
 
+    // another zonegroup is fetching the object for a user's CopyObject, which
+    // needs the same permission as reading it. the replication action must not
+    // stand in for that
+    if (s->info.args.exists(RGW_SYS_PARAM_PREFIX "copy-object")) {
+      action = s->object_key.instance.empty() ? rgw::IAM::s3GetObject : rgw::IAM::s3GetObjectVersion;
+      if (!verify_object_permission(this, s, action)) {
+        s->err.message = fmt::format("missing {} permission", rgw::IAM::action_bit_string(action));
+        ldpp_dout(this, 4) << "ERROR: fetching object for copy object=" << s->object << " reason=" << s->err.message << dendl;
+
+        return -EACCES;
+      }
+      return 0;
+    }
+
     // check for s3:GetObjectForReplication permission
     // for versioned buckets, sync requests include `versionId`; for non-versioned, they don't.
     // so s3:GetObjectForReplication doesn't help to be introduced as it doesn't add any value.
