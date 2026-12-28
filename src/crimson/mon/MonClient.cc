@@ -70,13 +70,11 @@ class Connection : public seastar::enable_shared_from_this<Connection> {
 public:
   Connection(const AuthRegistry& auth_registry,
              crimson::net::ConnectionRef conn,
-             KeyRing* keyring);
-  enum class auth_result_t {
-    success = 0,
-    failure,
-    canceled
-  };
+             RotatingKeyRing& rotating_keyring);
+  using auth_result_t = Client::auth_result_t;
   seastar::future<> handle_auth_reply(Ref<MAuthReply> m);
+  // send an MAuth and wait for its reply, a null one if the connection closes
+  seastar::future<Ref<MAuthReply>> send_auth(MURef<MAuth> m);
   // v2
   seastar::future<auth_result_t> authenticate_v2();
   auth::AuthClient::auth_request_t
@@ -97,16 +95,14 @@ public:
     return closed;
   }
   bool is_conn(const crimson::net::Connection& c) const;
-  AuthAuthorizer* get_authorizer(entity_type_t peer) const;
-  KeyStore& get_keys();
-  void _wipe_secrets_and_tickets();
-  seastar::future<> renew_tickets();
-  seastar::future<> renew_rotating_keyring();
 
   crimson::net::ConnectionRef get_conn();
   // whether the mon accepted this connection's authentication
   bool is_authenticated() const {
     return authenticated;
+  }
+  std::unique_ptr<AuthClientHandler> take_auth() {
+    return std::move(auth);
   }
 
 private:
@@ -114,12 +110,6 @@ private:
                                                  uint64_t global_id,
                                                  const EntityName& name,
                                                  uint32_t want_keys);
-  enum class request_t {
-    rotating,
-    general,
-  };
-  seastar::future<std::optional<auth_result_t>> do_auth_single(request_t);
-  seastar::future<auth_result_t> do_auth(request_t);
 
 private:
   bool closed = false;
@@ -132,21 +122,18 @@ private:
   std::optional<seastar::promise<auth_result_t>> auth_done;
   const AuthRegistry& auth_registry;
   crimson::net::ConnectionRef conn;
+  // the handshake's handler, which Client takes once the session opens
   std::unique_ptr<AuthClientHandler> auth;
-  std::unique_ptr<RotatingKeyRing> rotating_keyring;
+  RotatingKeyRing& rotating_keyring;
   uint64_t global_id = 0;
-  clock_t::time_point last_rotating_renew_sent;
 };
 
 Connection::Connection(const AuthRegistry& auth_registry,
                        crimson::net::ConnectionRef conn,
-                       KeyRing* keyring)
+                       RotatingKeyRing& rotating_keyring)
   : auth_registry{auth_registry},
     conn{conn},
-    rotating_keyring{
-      std::make_unique<RotatingKeyRing>(nullptr,
-                                        CEPH_ENTITY_TYPE_OSD,
-                                        keyring)}
+    rotating_keyring{rotating_keyring}
 {}
 
 seastar::future<> Connection::handle_auth_reply(Ref<MAuthReply> m)
@@ -156,69 +143,6 @@ seastar::future<> Connection::handle_auth_reply(Ref<MAuthReply> m)
   auth_reply.set_value(m);
   auth_reply = {};
   return seastar::now();
-}
-
-seastar::future<> Connection::renew_tickets()
-{
-  if (auth->need_tickets()) {
-    logger().info("{}: retrieving new tickets", __func__);
-    return do_auth(request_t::general).then([](const auth_result_t r) {
-      if (r == auth_result_t::failure)  {
-        logger().info("renew_tickets: ignoring failed auth reply");
-      }
-    });
-  } else {
-    logger().debug("{}: don't need new tickets", __func__);
-    return seastar::now();
-  }
-}
-
-void Connection::_wipe_secrets_and_tickets() {
-  logger().info("{}: wiping rotating secrets and invalidating tickets", __func__);
-  rotating_keyring->wipe();
-  auth->invalidate_all_tickets();
-}
-
-seastar::future<> Connection::renew_rotating_keyring()
-{
-  auto&& conf = crimson::common::local_conf();
-  auto const service_ticket_ttl = conf.get_val<double>("auth_service_ticket_ttl");
-  auto ttl = std::chrono::seconds{static_cast<long>(service_ticket_ttl)};
-  auto now = clock_t::now();
-  auto cutoff = utime_t{now - std::min(std::chrono::seconds{30}, ttl / 4)};
-  if (!rotating_keyring->need_new_secrets(cutoff)) {
-    logger().debug("renew_rotating_keyring secrets are up-to-date "
-                   "(they expire after {})", cutoff);
-    return seastar::now();
-  } else {
-    logger().info("renew_rotating_keyring renewing rotating keys "
-                  " (they expired before {})", cutoff);
-  }
-  if ((now > last_rotating_renew_sent) &&
-      (now - last_rotating_renew_sent < std::chrono::seconds{1})) {
-    logger().info("renew_rotating_keyring called too often (last: {})",
-                  utime_t{last_rotating_renew_sent});
-    return seastar::now();
-  }
-  last_rotating_renew_sent = now;
-  return do_auth(request_t::rotating).then([](const auth_result_t r) {
-    if (r == auth_result_t::failure)  {
-      logger().info("renew_rotating_keyring: ignoring failed auth reply");
-    }
-  });
-}
-
-AuthAuthorizer* Connection::get_authorizer(entity_type_t peer) const
-{
-  if (auth) {
-    return auth->build_authorizer(peer);
-  } else {
-    return nullptr;
-  }
-}
-
-KeyStore& Connection::get_keys() {
-  return *rotating_keyring;
 }
 
 std::unique_ptr<AuthClientHandler>
@@ -231,7 +155,7 @@ Connection::create_auth(crimson::auth::method_t protocol,
   std::unique_ptr<AuthClientHandler> auth;
   auth.reset(AuthClientHandler::create(&cct,
                                        protocol,
-                                       rotating_keyring.get()));
+                                       &rotating_keyring));
   if (!auth) {
     logger().error("no handler for protocol {}", protocol);
     throw std::system_error(make_error_code(
@@ -243,73 +167,16 @@ Connection::create_auth(crimson::auth::method_t protocol,
   return auth;
 }
 
-seastar::future<std::optional<Connection::auth_result_t>>
-Connection::do_auth_single(Connection::request_t what)
+seastar::future<Ref<MAuthReply>> Connection::send_auth(MURef<MAuth> m)
 {
-  if (!auth) {
-    // the handshake of this connection did not go through
-    // get_auth_request(), see Client::find_pending_conn()
-    logger().error("do_auth_single: no auth handler on {}", *conn);
-    return seastar::make_ready_future<std::optional<auth_result_t>>(
-      auth_result_t::failure);
-  }
-  auto m = crimson::make_message<MAuth>();
-  m->protocol = auth->get_protocol();
-  auth->prepare_build_request();
-  switch (what) {
-  case request_t::rotating:
-    auth->build_rotating_request(m->auth_payload);
-    break;
-  case request_t::general:
-    if (int ret = auth->build_request(m->auth_payload); ret) {
-      logger().error("missing/bad key for '{}'", local_conf()->name);
-      throw std::system_error(make_error_code(
-        crimson::net::error::negotiation_failure));
-    }
-    break;
-  default:
-    assert(0);
-  }
   logger().info("sending {}", *m);
-  return conn->send(std::move(m)).then([this] {
-    logger().info("waiting");
-    return auth_reply.get_shared_future();
-  }).then([this, life_extender=shared_from_this()] (Ref<MAuthReply> m) {
-    if (!m) {
-      ceph_assert(closed);
-      logger().info("do_auth_single: connection closed");
-      return std::make_optional(auth_result_t::canceled);
-    }
-    logger().info("do_auth_single: {} returns {}: {}",
-                  *conn, *m, (int)m->result);
-    auto p = m->result_bl.cbegin();
-    auto ret = auth->handle_response(m->result, p,
-				     nullptr, nullptr);
-    std::optional<Connection::auth_result_t> auth_result;
-    switch (ret) {
-    case -EAGAIN:
-      auth_result = std::nullopt;
-      break;
-    case 0:
-      auth_result = auth_result_t::success;
-      break;
-    default:
-      auth_result = auth_result_t::failure;
-      logger().error(
-        "do_auth_single: got error {} on mon {}",
-        ret, conn->get_peer_addr());
-      break;
-    }
-    return auth_result;
-  });
-}
-
-seastar::future<Connection::auth_result_t>
-Connection::do_auth(Connection::request_t what) {
-  return seastar::repeat_until_value(
-    [this, life_extender=shared_from_this(), what]() {
-    return do_auth_single(what);
-  });
+  auto self = shared_from_this();
+  co_await conn->send(std::move(m));
+  if (closed) {
+    co_return Ref<MAuthReply>{};
+  }
+  logger().info("waiting");
+  co_return co_await auth_reply.get_shared_future();
 }
 
 seastar::future<Connection::auth_result_t> Connection::authenticate_v2()
@@ -473,7 +340,11 @@ Client::mon_command_t::mon_command_t(MURef<MMonCommand> req)
 Client::Client(crimson::net::Messenger& messenger,
                crimson::common::AuthHandler& auth_handler)
   // currently, crimson is OSD-only
-  : want_keys{CEPH_ENTITY_TYPE_MON |
+  : rotating_keyring{
+      std::make_unique<RotatingKeyRing>(nullptr,
+                                        CEPH_ENTITY_TYPE_OSD,
+                                        &keyring)},
+    want_keys{CEPH_ENTITY_TYPE_MON |
               CEPH_ENTITY_TYPE_OSD |
               CEPH_ENTITY_TYPE_MGR},
     timer{[this] { tick(); }},
@@ -534,13 +405,106 @@ seastar::future<> Client::load_keyring()
   }
 }
 
+seastar::future<std::optional<Client::auth_result_t>>
+Client::do_auth_single(request_t what)
+{
+  const auto con = active_con;
+  if (!con || !auth) {
+    logger().error("do_auth_single: no mon session that authenticated");
+    co_return auth_result_t::failure;
+  }
+  auto m = crimson::make_message<MAuth>();
+  m->protocol = auth->get_protocol();
+  auth->prepare_build_request();
+  switch (what) {
+  case request_t::rotating:
+    auth->build_rotating_request(m->auth_payload);
+    break;
+  case request_t::general:
+    if (int ret = auth->build_request(m->auth_payload); ret) {
+      logger().error("missing/bad key for '{}'", local_conf()->name);
+      throw std::system_error(make_error_code(
+        crimson::net::error::negotiation_failure));
+    }
+    break;
+  default:
+    assert(0);
+  }
+  auto reply = co_await con->send_auth(std::move(m));
+  // auth changes only with active_con
+  if (!reply || active_con != con) {
+    logger().info("do_auth_single: connection closed");
+    co_return auth_result_t::canceled;
+  }
+  logger().info("do_auth_single: {} returns {}: {}",
+                *con->get_conn(), *reply, (int)reply->result);
+  auto p = reply->result_bl.cbegin();
+  const auto ret = auth->handle_response(reply->result, p, nullptr, nullptr);
+  switch (ret) {
+  case -EAGAIN:
+    co_return std::nullopt;
+  case 0:
+    co_return auth_result_t::success;
+  default:
+    logger().error("do_auth_single: got error {} on mon {}",
+                   ret, con->get_conn()->get_peer_addr());
+    co_return auth_result_t::failure;
+  }
+}
+
+seastar::future<Client::auth_result_t> Client::do_auth(request_t what)
+{
+  while (true) {
+    if (auto r = co_await do_auth_single(what); r) {
+      co_return *r;
+    }
+  }
+}
+
+seastar::future<> Client::renew_tickets()
+{
+  if (!auth || !auth->need_tickets()) {
+    logger().debug("{}: don't need new tickets", __func__);
+    co_return;
+  }
+  logger().info("{}: retrieving new tickets", __func__);
+  if (co_await do_auth(request_t::general) == auth_result_t::failure) {
+    logger().info("renew_tickets: ignoring failed auth reply");
+  }
+}
+
+seastar::future<> Client::renew_rotating_keyring()
+{
+  using clock_t = seastar::lowres_system_clock;
+  auto&& conf = crimson::common::local_conf();
+  auto const service_ticket_ttl = conf.get_val<double>("auth_service_ticket_ttl");
+  auto ttl = std::chrono::seconds{static_cast<long>(service_ticket_ttl)};
+  auto now = clock_t::now();
+  auto cutoff = utime_t{now - std::min(std::chrono::seconds{30}, ttl / 4)};
+  if (!rotating_keyring->need_new_secrets(cutoff)) {
+    logger().debug("renew_rotating_keyring secrets are up-to-date "
+                   "(they expire after {})", cutoff);
+    co_return;
+  } else {
+    logger().info("renew_rotating_keyring renewing rotating keys "
+                  " (they expired before {})", cutoff);
+  }
+  if ((now > last_rotating_renew_sent) &&
+      (now - last_rotating_renew_sent < std::chrono::seconds{1})) {
+    logger().info("renew_rotating_keyring called too often (last: {})",
+                  utime_t{last_rotating_renew_sent});
+    co_return;
+  }
+  last_rotating_renew_sent = now;
+  if (co_await do_auth(request_t::rotating) == auth_result_t::failure) {
+    logger().info("renew_rotating_keyring: ignoring failed auth reply");
+  }
+}
+
 seastar::future<> Client::_check_auth_tickets()
 {
-  return seastar::when_all_succeed(
-    active_con->renew_tickets(),
-    active_con->renew_rotating_keyring()).then_unpack([] {
-      logger().info("_check_auth_tickets: renewed tickets");
-  });
+  co_await seastar::when_all_succeed(renew_tickets(), renew_rotating_keyring());
+  logger().info("_check_auth_tickets: renewed tickets");
 }
 
 void Client::tick()
@@ -720,7 +684,7 @@ int Client::handle_auth_request(crimson::net::Connection &conn,
   AuthCapsInfo caps_info;
   bool is_valid = ah->verify_authorizer(
     &cct,
-    active_con->get_keys(),
+    *rotating_keyring,
     payload,
     auth_meta.get_connection_secret_length(),
     reply,
@@ -758,7 +722,7 @@ Client::get_auth_request(crimson::net::Connection &conn,
     return (*found)->get_auth_request(entity_name, want_keys);
   } else {
     // generate authorizer from the last mon session that authenticated
-    if (!auth_con) {
+    if (!auth) {
       logger().error("get_auth_request: no mon session has authenticated,"
                      " cannot build an authorizer for {}", conn);
       throw crimson::auth::error("no auth available");
@@ -767,7 +731,7 @@ Client::get_auth_request(crimson::net::Connection &conn,
       logger().info("get_auth_request: no mon session, building the"
                     " authorizer for {} from the last session", conn);
     }
-    auto authorizer = auth_con->get_authorizer(conn.get_peer_type());
+    auto authorizer = auth->build_authorizer(conn.get_peer_type());
     if (!authorizer) {
       logger().error("failed to build_authorizer for type {}",
                      ceph_entity_type_name(conn.get_peer_type()));
@@ -1066,11 +1030,9 @@ seastar::future<> Client::authenticate()
 seastar::future<> Client::_wipe_secrets_and_tickets()
 {
   logger().info("{} wiping rotating secrets and invalidating tickets", __func__);
-  if (auth_con) {
-    auth_con->_wipe_secrets_and_tickets();
-  }
-  if (active_con && active_con != auth_con) {
-    active_con->_wipe_secrets_and_tickets();
+  rotating_keyring->wipe();
+  if (auth) {
+    auth->invalidate_all_tickets();
   }
   if (!active_con) {
     // hunting: the next session authenticates afresh
@@ -1122,7 +1084,7 @@ seastar::future<> Client::do_stop()
   }
   return fut.finally([this] {
     // after the gates close, so that no reopen_session() sets it again
-    auth_con = nullptr;
+    auth.reset();
   });
 }
 
@@ -1161,7 +1123,7 @@ seastar::future<bool> Client::reopen_session(int rank)
     logger().info("connecting to mon.{}", rank);
     auto conn = msgr.connect(peer, CEPH_ENTITY_TYPE_MON);
     auto& mc = pending_conns.emplace_back(
-      seastar::make_shared<Connection>(auth_registry, conn, &keyring));
+      seastar::make_shared<Connection>(auth_registry, conn, *rotating_keyring));
     assert(conn->get_peer_addr().is_msgr2());
     return mc->authenticate_v2().then([mc, this](auto result) {
       if (result == Connection::auth_result_t::success) {
@@ -1207,8 +1169,9 @@ void Client::_finish_auth(const seastar::shared_ptr<Connection>& mc)
   // the `pending_messages` queue.
   active_con = std::move(*found);
   if (active_con->is_authenticated()) {
-    auth_con = active_con;
+    auth = active_con->take_auth();
   }
+  last_rotating_renew_sent = {};
   *found = nullptr;
   session_to_open = true;
   for (auto& conn : pending_conns) {
@@ -1258,7 +1221,7 @@ seastar::future<> Client::on_session_opened()
   // A wait below can end after a newer session has opened, which runs its
   // own on_session_opened(): go on only with the session we were called for.
   const auto con = active_con;
-  co_await con->renew_rotating_keyring();
+  co_await renew_rotating_keyring();
   if (active_con != con) {
     logger().info("on_session_opened {}: connection closed", __LINE__);
     co_return;
