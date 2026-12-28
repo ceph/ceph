@@ -4480,6 +4480,38 @@ TEST_P(TestECWriteDropInject, LeavesNoLogHole) {
   check_write_rolled_back(obj, object_size);
 }
 
+// Scrub waits only for last_update_applied, and the primary applies its own
+// shard of a write the inject kept from another shard. Counting that write let
+// a scrub chunk ask the cut-off shard for a map that lacked it.
+TEST_P(TestECWriteDropInject, HoldsBackLastUpdateApplied) {
+  ASSERT_TRUE(all_shards_active()) << "Initial peering must complete";
+  const int dropped = k + m - 1;
+  const uint64_t object_size = k * stripe_unit;
+  const std::string obj = "write_drop_scrub";
+  create_and_write_verify(obj, std::string(object_size, 'A'));
+
+  PeeringState* primary_ps = get_peering_state(get_primary_shard_from_osdmap());
+  const eversion_t applied = primary_ps->get_last_update_applied();
+  ASSERT_EQ(primary_ps->get_info().last_update, applied);
+
+  const ghobject_t target(make_test_object(obj), ghobject_t::NO_GEN, shard_id_t(dropped));
+  {
+    ScopedConfig inject("bluestore_debug_inject_read_err", "true");
+    ECInject::write_error(target, 1, 0, 1);
+    ASSERT_EQ(-EINPROGRESS, write(obj, 0, std::string(object_size, 'B'), object_size));
+    EXPECT_EQ(-EINPROGRESS, create_and_write("scrub_after_drop", std::string(object_size, 'C')));
+    ECInject::clear_write_error(target, 1);
+    ECInject::clear_write_error(target, 2);
+  }
+  EXPECT_LT(applied, primary_ps->get_info().last_update);
+  EXPECT_EQ(applied, primary_ps->get_last_update_applied())
+    << "scrub would ask shard " << dropped << " for writes it never got";
+
+  mark_osd_down(0);
+  ASSERT_TRUE(all_shards_active());
+  check_write_rolled_back(obj, object_size);
+}
+
 // ---------------------------------------------------------------------------
 // Partial-page writes queued behind a rollback
 // ---------------------------------------------------------------------------
