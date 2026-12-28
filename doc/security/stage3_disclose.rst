@@ -3,6 +3,10 @@
 Stage 3 — Disclose
 ==================
 
+.. meta::
+   :description: Checklist for the Disclose stage of handling a Ceph vulnerability: what to verify before the disclosure date, what to publish on the date, and how to close the case.
+   :ceph-page-type: reference
+
 Before the date
 ---------------
 

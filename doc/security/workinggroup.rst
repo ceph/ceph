@@ -2,6 +2,10 @@
  Security Working Group
 ==========================
 
+.. meta::
+   :description: The group that coordinates security improvements in Ceph: who can join it, and its duties, such as triaging and coordinating fixes and upholding embargoes.
+   :ceph-page-type: concept
+
 In order to fully support Ceph, the security working group
 co-ordinates security improvements. This is essential as industry
 focuses more on security, and Ceph has become a mature software

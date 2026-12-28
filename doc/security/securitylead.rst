@@ -2,6 +2,10 @@
  Security Lead
 ================
 
+.. meta::
+   :description: The role that coordinates the security posture of Ceph: its reports to the Ceph Steering Committee, and its duties, such as the intake, triage, and assignment of vulnerabilities.
+   :ceph-page-type: concept
+
 The Security Lead has responsibility for co-ordinating security posture. The
 Security Lead also keeps the CSC updated about vulnerabilities within Ceph and
 progress toward addressing them. The lead notably drives resolution of critical
