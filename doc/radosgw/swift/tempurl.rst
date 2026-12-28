@@ -2,6 +2,10 @@
  Temp URL Operations
 ====================
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) Swift API temporary URL keys, set on the account with a POST request, and the HMAC-SHA1 signature of a temporary URL, with a Python example.
+   :ceph-page-type: reference
+
 To allow temporary access (for example, for `GET` requests) to objects
 without the need to share credentials, temp url functionality is
 supported by swift endpoint of radosgw. For this functionality,

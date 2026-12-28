@@ -2,6 +2,10 @@
  Container Operations
 ======================
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) Swift API container requests: create and delete a container, list its objects, set its ACLs and metadata, and enable object versioning.
+   :ceph-page-type: reference
+
 A container is a mechanism for storing data objects. An account may
 have many containers, but container names must be unique. This API enables a 
 client to create a container, set access controls and metadata, 

@@ -4,6 +4,10 @@
 S3 Control
 ==========
 
+.. meta::
+   :description: The S3 Control API in the Ceph Object Gateway, added in Umbrella: the account-level PublicAccessBlock actions, the rgw_enable_apis setting, and the wildcard DNS that some clients need.
+   :ceph-page-type: reference
+
 .. versionadded:: Umbrella
 
 The Ceph Object Gateway supports a subset of the `AWS S3 Control API`_ for
