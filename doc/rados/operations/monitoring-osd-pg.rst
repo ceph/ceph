@@ -586,7 +586,9 @@ to your own reporting needs.
   .. code-block:: promql
 
       rate(ceph_recoverystate_perf_pg_vulnerability_duration_sum[1h])
+      / rate(ceph_recoverystate_perf_pg_vulnerability_duration_count[1h])
       - rate(ceph_recoverystate_perf_pg_rebuild_duration_sum[1h])
+      / rate(ceph_recoverystate_perf_pg_rebuild_duration_count[1h])
 
 * Reliability hot-spot triage, showing which OSDs are rebuilding most often.
   Treat this as a triage flag to investigate further, not a verdict on
@@ -594,7 +596,7 @@ to your own reporting needs.
 
   .. code-block:: promql
 
-      topk(5, rate(ceph_recoverystate_perf_pg_vulnerability_duration_count[24h]))
+      topk(5, rate(ceph_recoverystate_perf_pg_rebuild_duration_count[24h]))
 
 Spot-checking a single PG
 -------------------------
