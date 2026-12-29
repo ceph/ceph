@@ -513,6 +513,20 @@ public:
     return -EOPNOTSUPP;
   }
 
+  /// What the store still holds of a key's past, for deciding whether a key that
+  /// is about to be created may later be removed with rm_single_key.
+  enum class key_history_t {
+    UNSUPPORTED, ///< the store can't tell
+    CLEAN,       ///< every earlier put was removed by a single delete
+    POISONED,    ///< a plain delete, merge or unremoved put is still there
+  };
+  virtual key_history_t get_key_history(
+    const std::string &prefix,
+    const char *k,
+    size_t keylen) {
+    return key_history_t::UNSUPPORTED;
+  }
+
   /// LSM shape and compaction counters, for long-running comparisons
   virtual void get_lsm_statistics(ceph::Formatter *f) {}
 

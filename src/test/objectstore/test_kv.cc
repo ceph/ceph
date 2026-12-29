@@ -573,6 +573,42 @@ TEST_P(KVTest, RocksDBSingleDeleteCheck) {
   g_conf().apply_changes(nullptr);
 }
 
+TEST_P(KVTest, RocksDBKeyHistory) {
+  if (string(GetParam()) != "rocksdb")
+    return;
+  ASSERT_EQ(0, db->create_and_open(cout, "O(3)"));
+  bufferlist v;
+  v.append("value");
+  using kh = KeyValueDB::key_history_t;
+  int n = 0;
+  auto history = [&](const std::string& prefix, const std::string& ops) {
+    std::string key = "key" + std::to_string(n++);
+    for (char c : ops) {
+      auto t = db->get_transaction();
+      switch (c) {
+      case 'P': t->set(prefix, key, v); break;
+      case 'D': t->rmkey(prefix, key); break;
+      case 'S': t->rm_single_key(prefix, key); break;
+      }
+      EXPECT_EQ(0, db->submit_transaction_sync(t));
+    }
+    return db->get_key_history(prefix, key.c_str(), key.size());
+  };
+  for (std::string prefix : {"O", "X"}) {
+    EXPECT_EQ(kh::CLEAN, history(prefix, ""));
+    EXPECT_EQ(kh::CLEAN, history(prefix, "PS"));
+    EXPECT_EQ(kh::CLEAN, history(prefix, "PSPS"));
+    EXPECT_EQ(kh::CLEAN, history(prefix, "D"));
+    EXPECT_EQ(kh::POISONED, history(prefix, "P"));
+    EXPECT_EQ(kh::POISONED, history(prefix, "PD"));
+    EXPECT_EQ(kh::POISONED, history(prefix, "PPS"));
+    EXPECT_EQ(kh::CLEAN, history(prefix, "PSD"));
+    EXPECT_EQ(kh::CLEAN, history(prefix, "DPS"));
+    EXPECT_EQ(kh::POISONED, history(prefix, "PSPD"));
+  }
+  db->close();
+}
+
 // Why a key that was ever removed with a plain Delete must not be single-deleted
 // later: the flush drops the Delete under the newer Put, the SingleDelete then
 // removes only the newest Put and the first value comes back.

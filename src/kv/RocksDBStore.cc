@@ -638,6 +638,10 @@ kv_entry kv_entry_of(int type) {
   }
 }
 
+// A probed key with more versions than this counts as poisoned. The probe runs
+// at every onode creation, and an onode name has a few versions at most.
+constexpr size_t key_history_max_versions = 64;
+
 // The types of the newest versions (at most max) of key still in the LSM,
 // newest first. *complete is false when older versions may exist.
 rocksdb::Status read_key_history(rocksdb::DB *db,
@@ -863,6 +867,46 @@ void RocksDBStore::check_single_deletes(rocksdb::WriteBatch &bat)
   }
 }
 
+KeyValueDB::key_history_t RocksDBStore::get_key_history(
+  const std::string &prefix,
+  const char *k,
+  size_t keylen)
+{
+  auto cfh = get_cf_handle(prefix, k, keylen);
+  std::string key;
+  if (cfh) {
+    key.assign(k, keylen);
+  } else {
+    cfh = default_cf;
+    combine_strings(prefix, k, keylen, &key);
+  }
+  std::vector<kv_entry> h;
+  bool complete;
+  auto st = read_key_history(db, cfh, key, key_history_max_versions, &h,
+                             &complete);
+  logger->inc(l_rocksdb_key_history_probes);
+  const char *problem = nullptr;
+  if (!st.ok()) {
+    problem = "could not read the key history";
+  } else if (!complete) {
+    problem = "key history too long";
+  } else if (!h.empty() && h[0] == kv_entry::put) {
+    problem = "key exists";
+  } else {
+    problem = check_older_versions(h, 0);
+  }
+  if (problem) {
+    logger->inc(l_rocksdb_key_history_poisoned);
+    dout(20) << __func__ << " " << prefix << " " << pretty_binary_string(key)
+             << " poisoned: " << problem << " [" << kv_history_str(h) << "]"
+             << dendl;
+    return key_history_t::POISONED;
+  }
+  dout(30) << __func__ << " " << prefix << " " << pretty_binary_string(key)
+           << " clean [" << kv_history_str(h) << "]" << dendl;
+  return key_history_t::CLEAN;
+}
+
 void RocksDBStore::get_lsm_statistics(Formatter *f)
 {
   static const char *int_props[] = {
@@ -967,6 +1011,8 @@ void RocksDBStore::get_lsm_statistics(Formatter *f)
     {"single_delete", l_rocksdb_single_delete},
     {"single_delete_checked", l_rocksdb_sd_checked},
     {"single_delete_violations", l_rocksdb_sd_violations},
+    {"key_history_probes", l_rocksdb_key_history_probes},
+    {"key_history_poisoned", l_rocksdb_key_history_poisoned},
   };
   for (auto& [name, idx] : counters) {
     f->dump_unsigned(name, logger->get(idx));
@@ -1780,6 +1826,10 @@ int RocksDBStore::do_open(ostream &out,
     "Checked SingleDeletes of a key with no versions in the LSM");
   plb.add_u64_counter(l_rocksdb_sd_violations, "single_delete_violations",
     "SingleDeletes that break the SingleDelete contract");
+  plb.add_u64_counter(l_rocksdb_key_history_probes, "key_history_probes",
+    "Key history probes");
+  plb.add_u64_counter(l_rocksdb_key_history_poisoned, "key_history_poisoned",
+    "Key history probes that found a regular delete or unremoved put");
   plb.add_u64_counter(l_rocksdb_compaction_jobs, "compaction_jobs",
     "Compaction jobs completed (flushes excluded)");
   plb.add_u64_counter(l_rocksdb_compaction_input_records, "compaction_input_records",
