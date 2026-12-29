@@ -524,7 +524,8 @@ private:
     CEPH_FEATUREMASK_SERVER_TENTACLE |
     CEPH_FEATUREMASK_SERVER_UMBRELLA |
     CEPH_FEATUREMASK_SERVER_VAMPIRE |
-    CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
+    CEPH_FEATUREMASK_OSD_STRETCH_ZONES |
+    CEPH_FEATUREMASK_CRUSH_MSR;
 
   struct addrs_s {
     mempool::osdmap::vector<std::shared_ptr<entity_addrvec_t> > client_addrs;
