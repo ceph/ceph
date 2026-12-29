@@ -766,6 +766,20 @@ int ECCommonL::ReadPipeline::send_all_remaining_reads(
     dout(10) << __func__ << " want attrs again" << dendl;
   }
 
+  if (shards.empty()) {
+    // The data can be decoded and only the attrs are missing: read a shard
+    // that had no error again, with the attrs.
+    const auto &need = rop.to_read.find(hoid)->second.need;
+    auto good = std::find_if(need.begin(), need.end(), [&](const auto &n) {
+      return !rop.complete[hoid].errors.count(n.first);
+    });
+    if (!want_attrs || good == need.end()) {
+      return -EIO;
+    }
+    dout(10) << __func__ << " reading attrs from " << good->first << dendl;
+    shards.insert(*good);
+  }
+
   rop.to_read.erase(hoid);
   rop.to_read.insert(make_pair(
       hoid,

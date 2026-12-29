@@ -4864,6 +4864,69 @@ INSTANTIATE_TEST_SUITE_P(
 );
 
 /**
+ * TestECRecoveryAttrsReadError
+ *
+ * Recreate for https://tracker.ceph.com/issues/54754: a recovery read asks one
+ * shard for the attrs and that shard fails the read, but the other shards are
+ * enough to decode. Legacy EC completed the read without attrs and asserted in
+ * handle_recovery_read_complete.
+ */
+class TestECRecoveryAttrsReadError : public TestECFailoverWithPeering {};
+
+TEST_P(TestECRecoveryAttrsReadError, RecoveryReadOfAttrsShardFails) {
+  ASSERT_TRUE(all_shards_active()) << "Initial peering must complete";
+
+  const std::string obj_name = "recovery_attrs_shard_eio";
+  const std::string data(k * stripe_unit, 'A');
+  create_and_write_verify(obj_name, data);
+
+  // Move shards 0 to k to new OSDs. The old OSDs stay up with the data, so the
+  // new primary, which has no copy to take the attrs from, reads those k+1
+  // shards from them and asks shard 0 for the attrs.
+  auto new_osdmap = std::make_shared<OSDMap>();
+  new_osdmap->deepish_copy_from(*osdmap);
+  std::vector<int> up, acting;
+  int up_primary, acting_primary;
+  new_osdmap->pg_to_up_acting_osds(pgid, &up, &up_primary, &acting,
+                                   &acting_primary);
+  for (int shard = 0; shard <= k; ++shard) {
+    up[shard] = k + m + shard;
+    OSDMapTestHelpers::add_osd(*new_osdmap, up[shard]);
+    OSDMapTestHelpers::mark_osd_up(*new_osdmap, up[shard]);
+  }
+  OSDMap::Incremental inc(new_osdmap->get_epoch() + 1);
+  inc.fsid = new_osdmap->get_fsid();
+  inc.new_pg_upmap[pgid] = mempool::osdmap::vector<int32_t>(up.begin(), up.end());
+  inc.new_pg_temp[pgid] = mempool::osdmap::vector<int32_t>();
+  new_osdmap->apply_incremental(inc);
+  new_osdmap->crush->finalize();
+  update_osdmap_with_peering(new_osdmap);
+  ASSERT_TRUE(all_shards_active()) << "PG should be active on the new OSDs";
+
+  inject_read_error_for_shard(obj_name, 0, -EIO);
+  run_recovery(obj_name, true, data);
+  verify_object(obj_name);
+}
+
+const std::vector<BackendConfig> kECRecoveryAttrsConfigs = {
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096, 2, 2, 1, "EC_ISA_NonOpt_k2m2_su4k"},
+  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096, 4, 2, 1, "EC_Jerasure_NonOpt_k4m2_su4k"},
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES, 4096, 2, 1, 1, "EC_ISA_NonOpt_k2m1_su4k"},
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS, 4096, 2, 2, 1, "EC_ISA_Opt_k2m2_su4k"},
+  {PGBackendTestFixture::EC, "jerasure", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS, 4096, 4, 2, 1, "EC_Jerasure_Opt_k4m2_su4k"},
+  {PGBackendTestFixture::EC, "isa", "reed_sol_van", pg_pool_t::FLAG_EC_OVERWRITES | pg_pool_t::FLAG_EC_OPTIMIZATIONS, 4096, 2, 1, 1, "EC_ISA_Opt_k2m1_su4k"},
+};
+
+INSTANTIATE_TEST_SUITE_P(
+  ECConfigs,
+  TestECRecoveryAttrsReadError,
+  ::testing::ValuesIn(kECRecoveryAttrsConfigs),
+  [](const ::testing::TestParamInfo<BackendConfig>& info) {
+    return info.param.label;
+  }
+);
+
+/**
  * TestECTruncateMatrix
  *
  * Ops mixing truncates, writes and zeros on optimized EC objects, drawn from
