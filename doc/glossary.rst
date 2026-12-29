@@ -2,6 +2,10 @@
  Ceph Glossary
 ===============
 
+.. meta::
+   :description: Definitions of the terms used throughout the Ceph documentation, including daemons, storage types, release types and abbreviations such as CRUSH, MDS, OSD, PG, RADOS, RBD and RGW.
+   :ceph-page-type: reference
+
 .. glossary::
 
         Application

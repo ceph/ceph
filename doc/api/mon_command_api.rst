@@ -2,6 +2,10 @@
  Monitor Command API
 ====================
 
+.. meta::
+   :description: Monitor, Manager and Manager module commands, generated from the Ceph source, each with its help text, an example command, required permissions, and any parameters and flags.
+   :ceph-page-type: reference
+
 This page lists Monitor and Manager admin commands exposed through
 ``ceph tell`` / ``ceph daemon`` admin socket interfaces. The tables below are
 generated from the command tables in the Ceph source.

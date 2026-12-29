@@ -4,6 +4,10 @@
 SDK for Ceph Object Classes
 ===========================
 
+.. meta::
+   :description: What the SDK for Ceph object classes is, how it lets you build object classes outside the Ceph source tree, where objclass.h is installed, and where to find the cls_sdk example.
+   :ceph-page-type: concept
+
 `Ceph` can be extended by creating shared object classes called `Ceph Object 
 Classes`. The existing framework to build these object classes has dependencies 
 on the internal functionality of `Ceph`, which restricts users to build object 

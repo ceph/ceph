@@ -2,6 +2,10 @@
 CLAY code plugin
 ================
 
+.. meta::
+   :description: The deprecated CLAY (coupled-layer) erasure code plugin: its profile parameters, sub-chunk counts, advice on choosing k, m and d, and a comparison with LRC codes.
+   :ceph-page-type: reference
+
 .. deprecated:: Umbrella
    
 The CLAY plugin is deprecated. Support for this plugin will be removed in

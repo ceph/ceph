@@ -2,6 +2,10 @@
  mClock Config Reference
 ========================
 
+.. meta::
+   :description: The mClock QoS profiles of Ceph OSDs and their IOPS shares, the options they lock or override, and the mClock options, with steps to switch profiles, change backfill limits and benchmark OSDs.
+   :ceph-page-type: reference
+
 .. index:: mclock; configuration
 
 QoS support in Ceph is implemented using a queuing scheduler based on `the

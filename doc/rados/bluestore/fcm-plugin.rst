@@ -2,6 +2,10 @@
  EXTBLKDEV, FCM plugin
 =======================
 
+.. meta::
+   :description: The ExtBlkDev plugins, mainly FCM, that report the physical space of compressing devices to BlueStore: options, health warnings, counters, permissions, discard and CRUSH weight.
+   :ceph-page-type: reference
+
 .. index:: bluestore; extblkdev
 
 ExtBlkDev

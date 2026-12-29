@@ -2,6 +2,10 @@
  BlueStore Configuration Reference 
 ==================================
 
+.. meta::
+   :description: BlueStore options for cache sizing, checksums, compression, RocksDB sharding, throttling, discard (TRIM) and allocation size, with guidance on WAL and DB devices and SPDK.
+   :ceph-page-type: reference
+
 Devices
 =======
 

@@ -2,6 +2,10 @@
  Network Configuration Reference
 =================================
 
+.. meta::
+   :description: Ceph network options for public and cluster networks, daemon addresses, bind ports, TCP, messenger types and RDMA, with iptables rules for Monitor, MDS, Manager and OSD ports.
+   :ceph-page-type: reference
+
 Careful network infrastructure and configuration is critical for building a
 resilient and high-performance :term:`Ceph Storage Cluster`. The Ceph Storage
 Cluster does not perform request routing or dispatching on behalf of

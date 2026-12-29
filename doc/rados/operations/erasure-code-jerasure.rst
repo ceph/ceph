@@ -2,6 +2,10 @@
 Jerasure erasure code plugin
 ============================
 
+.. meta::
+   :description: The Jerasure erasure code plugin, whose library is no longer maintained: the profile command, its k, m, technique, packetsize and CRUSH parameters, and deprecated techniques.
+   :ceph-page-type: reference
+
 Note: Techniques other than ``reed_sol_van`` are deprecated. Support for deprecated techniques will be removed in
 the Vampire release.
 
