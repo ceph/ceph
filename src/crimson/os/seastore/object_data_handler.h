@@ -264,6 +264,14 @@ struct ObjectDataBlock : crimson::os::seastore::LogicalChildNode {
     return TYPE;
   }
 
+  uint32_t calc_crc32c() const final {
+    const auto &bp = get_bptr();
+    if (likely(bp.length() == get_length())) {
+      return bp.crc32c(1u);
+    }
+    return CachedExtent::calc_crc32c();
+  }
+
   void overwrite(extent_len_t offset, bufferlist bl) {
     assert(is_mutation_pending() || is_exist_mutation_pending());
     block_delta_t b {offset, bl.length(), bl};

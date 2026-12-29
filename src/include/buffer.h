@@ -301,6 +301,7 @@ struct error_code;
     unsigned raw_length() const;
     int raw_nref() const;
     bool is_adoptable_local() const;
+    uint32_t crc32c(uint32_t crc) const;
     void invalidate_crc() const;
 
     void copy_out(unsigned o, unsigned l, char *dest) const;

@@ -548,6 +548,27 @@ static ceph::spinlock debug_lock;
   unsigned buffer::ptr::raw_length() const { ceph_assert(_raw); return _raw->get_len(); }
   int buffer::ptr::raw_nref() const { ceph_assert(_raw); return _raw->nref; }
   bool buffer::ptr::is_adoptable_local() const { return _raw && _raw->is_adoptable_local(); }
+  uint32_t buffer::ptr::crc32c(uint32_t crc) const {
+    if (!_len) {
+      return crc;
+    }
+    if (_raw) {
+      std::pair<size_t, size_t> ofs(_off, _off + _len);
+      std::pair<uint32_t, uint32_t> ccrc;
+      if (_raw->get_crc(ofs, &ccrc)) {
+        if (ccrc.first == crc) {
+          return ccrc.second;
+        }
+        return ccrc.second ^ ceph_crc32c(ccrc.first ^ crc, nullptr, _len);
+      }
+    }
+    const uint32_t base = crc;
+    crc = ceph_crc32c(crc, reinterpret_cast<const unsigned char*>(c_str()), _len);
+    if (_raw) {
+      _raw->set_crc({_off, _off + _len}, {base, crc});
+    }
+    return crc;
+  }
   void buffer::ptr::invalidate_crc() const { if (_raw) _raw->invalidate_crc(); }
 
   void buffer::ptr::copy_out(unsigned o, unsigned l, char *dest) const {
