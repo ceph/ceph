@@ -574,3 +574,31 @@ TEST_F(mClockSchedulerTest, TestNonClientRequeueDoesNotBlockForcedYield) {
 
   ASSERT_TRUE(q.empty());
 }
+
+TEST_F(mClockSchedulerTest, TestQoSKeyRemovedAfterProfileChange) {
+  // Remove a custom QoS key from the mon store after osd_mclock_profile
+  // left "custom". The scheduler must drop the custom value without an
+  // OSD restart.
+  auto recovery_limit_inv = [this] {
+    return q.get_internal_client_info(
+      op_scheduler_class::background_recovery)->limit_inv;
+  };
+  auto &conf = g_ceph_context->_conf;
+  std::map<std::string, std::string, std::less<>> mon_vals = {
+    {"osd_mclock_profile", "custom"},
+    {"osd_mclock_scheduler_background_recovery_lim", "0.1"}
+  };
+
+  conf.set_mon_vals(g_ceph_context, mon_vals, nullptr);
+  ASSERT_NE(0.0, recovery_limit_inv());
+
+  // The profile goes first. The key is still set, so the limit stays.
+  mon_vals.erase("osd_mclock_profile");
+  conf.set_mon_vals(g_ceph_context, mon_vals, nullptr);
+  ASSERT_NE(0.0, recovery_limit_inv());
+
+  // The key goes second. The default profile has no recovery limit.
+  mon_vals.erase("osd_mclock_scheduler_background_recovery_lim");
+  conf.set_mon_vals(g_ceph_context, mon_vals, nullptr);
+  ASSERT_EQ(0.0, recovery_limit_inv());
+}

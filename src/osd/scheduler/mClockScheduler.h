@@ -359,6 +359,12 @@ public:
   // Formatted output of the queue
   void dump(ceph::Formatter &f) const final;
 
+  /// Returns the QoS values in use for an internal class (for tests)
+  const crimson::dmclock::ClientInfo *get_internal_client_info(
+    op_scheduler_class c) const {
+    return client_registry.get_info({c, client_profile_id_t(0, 0)});
+  }
+
   void print(std::ostream &ostream) const final {
     ostream << get_op_queue_type_name(get_type());
     ostream << ", cutoff=" << cutoff_priority;
