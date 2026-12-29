@@ -1,6 +1,10 @@
 Running Unit Tests
 ==================
 
+.. meta::
+   :description: For tests on your own machine against a vstart cluster: run s3-tests, the CephFS and Ceph Manager Python tests with vstart_runner.py, and single workunits.
+   :ceph-page-type: procedure
+
 How to run s3-tests locally
 ---------------------------
 

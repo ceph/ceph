@@ -1,6 +1,10 @@
 Introduction
 ============
 
+.. meta::
+   :description: What the developer guide aims to do, what it assumes that you know about Ceph, where to read or watch more first, and how to report a broken link.
+   :ceph-page-type: concept
+
 This guide has two aims. First, it should lower the barrier to entry for
 software developers who wish to get involved in the Ceph project. Second,
 it should serve as a reference for Ceph developers.

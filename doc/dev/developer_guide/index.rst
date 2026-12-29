@@ -2,6 +2,10 @@
 Contributing to Ceph: A Guide for Developers
 ============================================
 
+.. meta::
+   :description: Find the chapters of the developer guide, from the essentials, merging, and the basic workflow to tests, teuthology, the dashboard, and debugging.
+   :ceph-page-type: assembly
+
 :Author: Loic Dachary
 :Author: Nathan Cutler
 :License: Creative Commons Attribution Share Alike 3.0 (CC-BY-SA-3.0)
