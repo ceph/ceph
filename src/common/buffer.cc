@@ -1258,18 +1258,19 @@ static ceph::spinlock debug_lock;
   	      !p->is_n_align_sized(align_size) ||
   	      (offset % align_size) ||
   	      !p->length()));
+      // a run of 0-length bptrs is dropped, aligned or not
+      if (!unaligned.length()) {
+        had_to_rebuild = true;
+        continue;
+      }
       if (!(unaligned.is_contiguous() && unaligned._buffers.front().is_aligned(align_memory))) {
         unaligned.rebuild(
           ptr_node::create(
             buffer::create_aligned(unaligned._len, align_memory)));
         had_to_rebuild = true;
       }
-      if (unaligned.get_num_buffers()) {
-        _buffers.insert_after(p_prev, *ptr_node::create(unaligned._buffers.front()).release());
-        _num += 1;
-      } else {
-        // a bufferlist containing only 0-length bptrs is rebuilt as empty
-      }
+      _buffers.insert_after(p_prev, *ptr_node::create(unaligned._buffers.front()).release());
+      _num += 1;
       ++p_prev;
     }
     return had_to_rebuild;
