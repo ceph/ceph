@@ -33,6 +33,21 @@ TEST(str_map, json) {
   ASSERT_NE(string::npos, ss.str().find("must be a JSON object"));
 }
 
+TEST(str_map, json_parse_error) {
+  str_map_t str_map;
+  stringstream ss;
+  ASSERT_EQ(-EINVAL, get_json_str_map("{\n  \"key\":}", ss, &str_map, false));
+  EXPECT_EQ("JSON parse error at line 2, column 9: not a value", ss.str());
+}
+
+TEST(str_map, json_fallback_to_plain) {
+  str_map_t str_map;
+  stringstream ss;
+  ASSERT_EQ(0, get_json_str_map("key=value", ss, &str_map));
+  EXPECT_EQ("value", str_map.at("key"));
+  EXPECT_TRUE(ss.str().empty());
+}
+
 TEST(str_map, plaintext) {
   {
     map<string,string> str_map;
