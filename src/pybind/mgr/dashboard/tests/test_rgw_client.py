@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from .. import mgr
 from ..exceptions import DashboardException
 from ..services.rgw_client import NoRgwDaemonsException, RgwClient, \
-    RgwMultisite, _determine_rgw_addr, _parse_frontend_config, \
+    RgwMultisite, _determine_rgw_addr, _get_daemons, _parse_frontend_config, \
     append_rgw_realm_zone
 from ..services.service import NoCredentialsException
 from ..settings import Settings
@@ -415,6 +415,23 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
             instance = RgwClient.admin_instance()
         is_reachable.assert_not_called()
         self.assertEqual(instance.daemon.name, 'daemon1')
+
+    def _plant_duplicate_daemon_id(self):
+        daemons = mgr.get('service_map')['services']['rgw']['daemons']
+        daemons['6666'] = {'addr': '203.0.113.9:49774/1534999298',
+                           'metadata': dict(daemons['5297']['metadata'])}
+
+    def test_get_daemons_rejects_duplicate_id(self):
+        self._plant_duplicate_daemon_id()
+        with self.assertRaises(DashboardException) as cm:
+            _get_daemons()
+        self.assertEqual(cm.exception.status, 503)
+
+    def test_admin_instance_rejects_duplicate_id(self):
+        self._plant_duplicate_daemon_id()
+        with self.assertRaises(DashboardException) as cm:
+            RgwClient.admin_instance()
+        self.assertEqual(cm.exception.status, 503)
 
 
 class RgwClientHelperTest(TestCase):

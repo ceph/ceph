@@ -116,12 +116,21 @@ def _get_daemons() -> Dict[str, RgwDaemon]:
     if not dict_contains_path(service_map, ['services', 'rgw', 'daemons']):
         raise NoRgwDaemonsException
 
-    daemons = {}
+    daemons: Dict[str, RgwDaemon] = {}
     daemon_map = service_map['services']['rgw']['daemons']
     for key in daemon_map.keys():
         if dict_contains_path(daemon_map[key], ['metadata', 'frontend_config#0']):
             daemon = _determine_rgw_addr(daemon_map[key])
             daemon.name = daemon_map[key]['metadata']['id']
+            if daemon.name in daemons:
+                # Daemon ids must be unique. Do not guess which of several entries
+                # claiming the same id is the right one.
+                logger.error('Ambiguous RGW service map: multiple entries for daemon id %s',
+                             daemon.name)
+                raise DashboardException(
+                    msg='Ambiguous RGW service map: multiple daemons report the same id '
+                        '"{}"'.format(daemon.name),
+                    http_status_code=503, component='rgw')
             daemon.realm_name = daemon_map[key]['metadata']['realm_name']
             daemon.zonegroup_name = daemon_map[key]['metadata']['zonegroup_name']
             daemon.zonegroup_id = daemon_map[key]['metadata']['zonegroup_id']
