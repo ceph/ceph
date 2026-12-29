@@ -8231,6 +8231,10 @@ int OSDMonitor::normalize_profile(const string& profilename,
   ErasureCodePluginRegistry &instance = ErasureCodePluginRegistry::instance();
   ErasureCodeProfile::const_iterator plugin = profile.find("plugin");
   check_legacy_ec_plugin(plugin->second, profilename);
+  if (profile.find("mapping") != profile.end() && plugin->second != "lrc") {
+    *ss << "profile mapping is only supported for the lrc plugin" << std::endl;
+    return -EINVAL;
+  }
   int err = instance.factory(plugin->second,
 			     g_conf().get_val<std::string>("erasure_code_dir"),
 			     profile, &erasure_code, ss);
