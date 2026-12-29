@@ -3,6 +3,10 @@
 ``migrate``
 ===========
 
+.. meta::
+   :description: The ceph-volume lvm migrate subcommand, which moves BlueFS data from source volumes to a target logical volume, with the rules for which volume the target replaces and example commands.
+   :ceph-page-type: reference
+
 Moves BlueFS data from source volume(s) to the target one. Source volumes
 (except the main, i.e. data or block one) are removed on success.
 

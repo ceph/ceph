@@ -2,6 +2,11 @@
 
 ``simple``
 ==========
+
+.. meta::
+   :description: The ceph-volume simple subcommands that scan and activate OSDs deployed with ceph-disk, so that ceph-volume and systemd start them and the ceph-disk units stay disabled.
+   :ceph-page-type: assembly
+
 Implements the functionality needed to manage OSDs from the ``simple`` subcommand:
 ``ceph-volume simple``
 

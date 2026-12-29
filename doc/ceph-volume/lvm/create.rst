@@ -2,6 +2,11 @@
 
 ``create``
 ===========
+
+.. meta::
+   :description: The ceph-volume lvm create subcommand, which provisions a new OSD in a single call by running prepare and then activate, and when to prefer the two separate steps.
+   :ceph-page-type: reference
+
 This subcommand wraps the two-step process to provision a new OSD (calling
 ``prepare`` first and then ``activate``) into a single
 one. The reason to prefer ``prepare`` and then ``activate`` is to gradually

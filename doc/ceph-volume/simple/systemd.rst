@@ -2,6 +2,11 @@
 
 systemd
 =======
+
+.. meta::
+   :description: How systemd starts a scanned OSD at boot with ceph-volume simple trigger, which calls ceph-volume simple activate to load the JSON file, mount the device and start the OSD.
+   :ceph-page-type: concept
+
 Upon startup, it will identify the logical volume by loading the JSON file in
 ``/etc/ceph/osd/<id>-<uuid>.json`` corresponding to the instance name of the
 systemd unit.

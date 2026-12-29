@@ -3,6 +3,10 @@
 ``new-db``
 ===========
 
+.. meta::
+   :description: Attach a logical volume to an OSD as a DB volume with ceph-volume lvm new-db, and move BlueFS metadata that spilled over to a slow device back to the faster DB device.
+   :ceph-page-type: procedure
+
 Attaches the given logical volume to OSD as a DB.
 Logical volume name format is vg/lv. Fails if OSD has already got attached DB.
 

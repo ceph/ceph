@@ -2,6 +2,11 @@
 
 ``activate``
 ============
+
+.. meta::
+   :description: Activate a scanned OSD by its ID and UUID or by its JSON file with ceph-volume simple activate, which disables the ceph-disk units, mounts the device and starts the OSD.
+   :ceph-page-type: procedure
+
 Once :ref:`ceph-volume-simple-scan` has been completed and all the metadata
 captured for an OSD has been persisted to ``/etc/ceph/osd/<id>-<uuid>.json``,
 the OSD is now ready to get "activated".

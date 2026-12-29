@@ -2,6 +2,11 @@
 
 ``lvm``
 =======
+
+.. meta::
+   :description: The ceph-volume lvm subcommands that prepare, activate, create and list OSDs, migrate BlueFS data, and attach DB and WAL volumes, with links to the systemd units and LVM internals.
+   :ceph-page-type: assembly
+
 Implements the functionality needed to deploy OSDs from the ``lvm`` subcommand:
 ``ceph-volume lvm``
 

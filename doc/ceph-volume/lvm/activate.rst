@@ -3,6 +3,10 @@
 ``activate``
 ============
 
+.. meta::
+   :description: Activate a newly prepared OSD by its ID and UUID, or all inactive OSDs at once, with ceph-volume lvm activate, and see how it uses systemd units and LVM tags to find, mount and start OSDs.
+   :ceph-page-type: procedure
+
 After :ref:`ceph-volume-lvm-prepare` has completed its run, the volume can be
 activated. 
 
