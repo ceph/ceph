@@ -3,6 +3,10 @@
 Stage 1 — Decide: How will this be fixed?
 ==========================================
 
+.. meta::
+   :description: Checklist for the Decide stage of handling a Ceph vulnerability: intake of the report, the rules that pick its handling tier, and the trackers and decision record for the handoff.
+   :ceph-page-type: reference
+
 Intake
 ------
 

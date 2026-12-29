@@ -3,6 +3,10 @@
 Stage 2 — Fix
 =============
 
+.. meta::
+   :description: Checklist for the Fix stage of handling a Ceph vulnerability: root cause, fix, and backports for every tier, then items for unembargoed, deferred disclosure, and embargoed cases.
+   :ceph-page-type: reference
+
 
 Every tier
 ----------

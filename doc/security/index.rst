@@ -2,6 +2,10 @@
  Security
 ==========
 
+.. meta::
+   :description: Links to past CVEs, the handling process, and the security roles, then how to report a vulnerability in Ceph and which releases get security updates.
+   :ceph-page-type: assembly
+
 .. toctree::
    :maxdepth: 1
 

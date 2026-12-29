@@ -1,6 +1,10 @@
 Ceph Vulnerability Handling
 ============================
 
+.. meta::
+   :description: What happens after a vulnerability report: the Decide, Fix, and Disclose stages, the handling tiers from unembargoed to embargoed, and advance notice for downstream stakeholders.
+   :ceph-page-type: reference
+
 If you have discovered a security vulnerability in Ceph, please report it to
 security@ceph.io. Every report is acknowledged within three business days.
 
