@@ -6,6 +6,10 @@
  crushdiff -- ceph crush map test tool
 =======================================
 
+.. meta::
+   :description: The crushdiff commands that export, compare and import a CRUSH map, the options for working from saved cluster data, and a sample report of the PGs, objects and bytes that would move.
+   :ceph-page-type: reference
+
 .. program:: crushdiff
 
 Synopsis

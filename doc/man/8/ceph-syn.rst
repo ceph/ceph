@@ -4,6 +4,10 @@
  ceph-syn -- ceph synthetic workload generator
 ===============================================
 
+.. meta::
+   :description: The ceph-syn options and workloads that put load on a running CephFS file system without mounting it: snapshots, file writes and reads, directory trees and a recursive walk.
+   :ceph-page-type: reference
+
 .. program:: ceph-syn
 
 Synopsis

@@ -4,6 +4,10 @@
  librados-config -- display information about librados
 =======================================================
 
+.. meta::
+   :description: The librados-config options that print the version number and the version code of the librados library.
+   :ceph-page-type: reference
+
 .. program:: librados-config
 
 Synopsis

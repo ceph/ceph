@@ -4,6 +4,10 @@
  ceph-news -- release notes of Ceph
 ======================================
 
+.. meta::
+   :description: The Ceph release notes in ceph-news, grouped by component: any changes that are not in a release yet, then the notes of any releases included, newest first.
+   :ceph-page-type: reference
+
 .. The directive must be at the top level of the document. The parts of
    the release notes then become the top-level sections of the man page.
 

@@ -4,6 +4,10 @@
 ceph-create-keys -- ceph keyring generate tool
 ===============================================
 
+.. meta::
+   :description: The obsolete ceph-create-keys command, which only prints a message because Monitors now create the admin and bootstrap keys, and the ceph auth commands that list and retrieve keys.
+   :ceph-page-type: reference
+
 .. program:: ceph-create-keys
 
 Synopsis

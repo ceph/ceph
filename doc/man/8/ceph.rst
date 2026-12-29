@@ -4,6 +4,10 @@
  ceph -- ceph administration tool
 ==================================
 
+.. meta::
+   :description: The subcommands of the ceph command for keys, configuration, Monitors, Managers, MDS daemons, OSDs, pools, PGs and file systems, with their usage lines, and the global options.
+   :ceph-page-type: reference
+
 .. program:: ceph
 
 Synopsis

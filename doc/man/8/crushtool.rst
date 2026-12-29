@@ -4,6 +4,10 @@
  crushtool -- CRUSH map manipulation tool
 ==========================================
 
+.. meta::
+   :description: The crushtool options that compile, decompile, build and test CRUSH maps, the reports and CSV files that a test run produces, and an example that builds a map for 320 OSDs.
+   :ceph-page-type: reference
+
 .. program:: crushtool
 
 Synopsis

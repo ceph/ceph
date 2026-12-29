@@ -4,6 +4,10 @@
  ceph-post-file -- post files for ceph developers
 ==================================================
 
+.. meta::
+   :description: The ceph-post-file options and examples for uploading logs or directories to ceph.com under a unique tag for a bug report, with a warning about sensitive data.
+   :ceph-page-type: reference
+
 .. program:: ceph-post-file
 
 Synopsis
