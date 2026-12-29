@@ -134,7 +134,8 @@ std::string create_ec_pool(const std::string &pool_name, rados_t *cluster, bool 
     rados_shutdown(*cluster);
     return oss.str();
   }
-    
+  rados_wait_for_latest_osdmap(*cluster);
+
   char *cmd[2];
   cmd[1] = NULL;
 
