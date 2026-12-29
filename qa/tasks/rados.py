@@ -373,6 +373,7 @@ def task(ctx, config):
         "tier_promote",
         "tier_flush",
         "remove_create",
+        "writesame",
         ]:
         if field in op_weights:
             weights[field] = op_weights[field]
