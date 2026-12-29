@@ -1590,6 +1590,33 @@ options:
   default: 1
   services:
   - mon
+- name: nvmeof_mon_client_spdk_rpc_timeout
+  type: millisecs
+  level: advanced
+  desc: Timeout for one SPDK JSON-RPC beacon fetch
+  long_desc: Shared deadline for nvmf_get_subsystems and bdev_get_bdevs
+    on a beacon tick. The Monitor client does not enforce a relation
+    between this timeout and nvmeof_mon_client_tick_period. A timeout
+    at or above the tick period can delay the next beacon.
+  default: 1000
+  min: 1
+  flags:
+  - runtime
+  services:
+  - mon
+- name: nvmeof_mon_client_spdk_fetch_failures
+  type: uint
+  level: advanced
+  desc: Consecutive SPDK beacon fetch failures before GW_UNAVAILABLE
+  long_desc: After this many consecutive failed fetches, the Monitor
+    client reports GW_UNAVAILABLE. Earlier failures reuse the last
+    successful subsystem snapshot and keep GW_AVAILABLE.
+  default: 3
+  min: 1
+  flags:
+  - runtime
+  services:
+  - mon
 - name: enable_availability_tracking
   type: bool
   level: advanced

@@ -13,10 +13,13 @@
 
 #include <boost/algorithm/string/replace.hpp>
 #include <fmt/format.h>
+#include <stdexcept>
+#include <string>
 
 #include "common/errno.h"
 #include "common/signal.h"
 #include "common/ceph_argparse.h"
+#include "common/config_proxy.h"
 #include "include/compat.h"
 
 #include "include/client_t.h"
@@ -33,6 +36,7 @@
 #include "NVMeofGwMonitorClient.h"
 #include "NVMeofGwClient.h"
 #include "NVMeofGwMonitorGroupClient.h"
+#include "NVMeofSpdkRpcClient.h"
 #include "nvmeof/NVMeofGwUtils.h"
 
 #define dout_context g_ceph_context
@@ -58,7 +62,13 @@ NVMeofGwMonitorClient::NVMeofGwMonitorClient(int argc, const char **argv) :
 {
 }
 
-NVMeofGwMonitorClient::~NVMeofGwMonitorClient() = default;
+NVMeofGwMonitorClient::~NVMeofGwMonitorClient()
+{
+  if (config_observer_registered) {
+    g_conf().remove_observer(this);
+    config_observer_registered = false;
+  }
+}
 
 std::string read_file(const std::string& filename) {
     std::ifstream file(filename);
@@ -112,20 +122,33 @@ int NVMeofGwMonitorClient::init()
       client_key = val;
     } else if (ceph_argparse_witharg(args, i, &val, "--client-cert", (char*)NULL)) {
       client_cert = val;
+    } else if (ceph_argparse_witharg(args, i, &val, "--spdk-rpc-socket", (char*)NULL)) {
+      spdk_rpc_socket = val;
     } else {
       ++i;
     }
   }
 
+  if (spdk_rpc_socket.empty()) {
+    spdk_rpc_socket = "/var/tmp/spdk.sock";
+  }
+
+  g_conf().add_observer(this);
+  config_observer_registered = true;
+  apply_spdk_rpc_config();
+
   dout(10) << "gateway name: " << name <<
     " pool:" << pool <<
     " group:" << group <<
-    " address: " << gateway_address << dendl;
+    " address: " << gateway_address <<
+    " spdk rpc socket: " << spdk_rpc_socket << dendl;
   ceph_assert(name != "" && pool != "" && gateway_address != "" && monitor_address != "");
 
   // ensures that either all are empty or all are non-empty.
   ceph_assert((server_cert.empty() == client_key.empty()) && (client_key.empty() == client_cert.empty()));
   init_gw_ssl_opts();
+  spdk_rpc_client = std::make_unique<NVMeofSpdkRpcClient>(spdk_rpc_socket,
+                                                         spdk_rpc_timeout);
 
   init_async_signal_handler();
   register_async_signal_handler(SIGHUP, sighup_handler);
@@ -169,6 +192,9 @@ int NVMeofGwMonitorClient::init()
     client_messenger->wait();
     return r;
   }
+  // monc.init() applies the monitor config. Re-read the SPDK beacon
+  // options so the client starts with the cluster values.
+  apply_spdk_rpc_config();
   dout(10) << "nvmeof Registered monc callback" << dendl;
 
   r = monc.authenticate();
@@ -218,32 +244,69 @@ static bool get_gw_state(const char* desc, const std::map<NvmeGroupKey, NvmeGwMo
   return true;
 }
 
+std::vector<std::string> NVMeofGwMonitorClient::get_tracked_keys() const noexcept
+{
+  return {
+    "nvmeof_mon_client_spdk_fetch_failures",
+    "nvmeof_mon_client_spdk_rpc_timeout",
+  };
+}
+
+void NVMeofGwMonitorClient::handle_conf_change(const ConfigProxy& conf,
+                                               const std::set<std::string>& changed)
+{
+  if (changed.count("nvmeof_mon_client_spdk_rpc_timeout") ||
+      changed.count("nvmeof_mon_client_spdk_fetch_failures")) {
+    dout(1) << "SPDK beacon config changed: " << changed
+            << " timeout " << conf.get_val<std::chrono::milliseconds>(
+                 "nvmeof_mon_client_spdk_rpc_timeout").count()
+            << " ms, fetch failures "
+            << conf.get_val<uint64_t>("nvmeof_mon_client_spdk_fetch_failures")
+            << dendl;
+    apply_spdk_rpc_config();
+  }
+}
+
+void NVMeofGwMonitorClient::apply_spdk_rpc_config()
+{
+  std::lock_guard bl(beacon_lock);
+  spdk_rpc_timeout = g_conf().get_val<std::chrono::milliseconds>(
+    "nvmeof_mon_client_spdk_rpc_timeout");
+  spdk_fetch_failures = static_cast<unsigned>(
+    g_conf().get_val<uint64_t>("nvmeof_mon_client_spdk_fetch_failures"));
+  if (spdk_rpc_client) {
+    spdk_rpc_client->set_timeout(spdk_rpc_timeout);
+  }
+  dout(1) << "SPDK beacon RPC timeout " << spdk_rpc_timeout.count()
+          << " ms, fetch failures " << spdk_fetch_failures << dendl;
+}
+
 void NVMeofGwMonitorClient::send_beacon()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(beacon_lock));
   gw_availability_t gw_availability = gw_availability_t::GW_CREATED;
   BeaconSubsystems current_subsystems;
-  NVMeofGwClient gw_client(
-     grpc::CreateChannel(gateway_address, gw_creds()));
-  subsystems_info gw_subsystems;
-  bool ok = gw_client.get_subsystems(gw_subsystems);
-  if (ok) {
-    for (int i = 0; i < gw_subsystems.subsystems_size(); i++) {
-      const subsystem& sub = gw_subsystems.subsystems(i);
-      BeaconSubsystem bsub;
-      bsub.nqn = sub.nqn();
-      for (int j = 0; j < sub.namespaces_size(); j++) {
-        const auto& ns = sub.namespaces(j);
-        BeaconNamespace bns = {ns.anagrpid(), ns.nonce()};
-        bsub.namespaces.push_back(bns);
-      }
-      for (int k = 0; k < sub.listen_addresses_size(); k++) {
-        const auto& ls = sub.listen_addresses(k);
-        BeaconListener bls = { ls.adrfam(), ls.traddr(), ls.trsvcid() };
-        bsub.listeners.push_back(bls);
-      }
-      current_subsystems.push_back(bsub);
+  BeaconSubsystems fetched;
+  bool fetched_ok = spdk_rpc_client && spdk_rpc_client->get_beacon_subsystems(fetched);
+  bool ok = fetched_ok;
+  if (fetched_ok) {
+    last_spdk_subsystems = fetched;
+    have_spdk_snapshot = true;
+    consecutive_spdk_fetch_failures = 0;
+    current_subsystems = std::move(fetched);
+  } else {
+    ++consecutive_spdk_fetch_failures;
+    if (have_spdk_snapshot) {
+      current_subsystems = last_spdk_subsystems;
     }
+    // Misses below the configured threshold keep the gateway available.
+    // Reaching the threshold reports GW_UNAVAILABLE.
+    ok = consecutive_spdk_fetch_failures < spdk_fetch_failures;
+    dout(1) << "SPDK subsystem fetch failed ("
+            << consecutive_spdk_fetch_failures << " consecutive): "
+            << (spdk_rpc_client ? spdk_rpc_client->last_error() : "no client")
+            << (have_spdk_snapshot ? ", using last snapshot" : "")
+            << dendl;
   }
 
   // Determine change descriptors by comparing with previous beacon's subsystems
@@ -373,6 +436,7 @@ void NVMeofGwMonitorClient::shutdown()
   {
     std::lock_guard bl(beacon_lock);
     timer.shutdown();
+    spdk_rpc_client.reset();
   }
 
   // Stop asio threads, so leftover events won't call into shut down
