@@ -726,7 +726,8 @@ ClientRequest::do_process(
       result,
       pg->get_osdmap_epoch(),
       0,
-      false);
+      false,
+      MOSDOpReply::claim_out_data);
     reply->add_flags(CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK);
     if (obc->obs.exists) {
       reply->set_reply_versions(pg->peering_state.get_info().last_update,

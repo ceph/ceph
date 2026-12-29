@@ -87,21 +87,23 @@ ECBackend::_read(const hobject_t& hoid,
           ceph_abort_msg("implement error handling");
           return;
         }
-	auto range = got.emap.get_containing_range(off, len);
-	ceph_assert(range.first != range.second);
-	ceph_assert(range.first.get_off() <= off);
-        DEBUGDPP("hoid={} offset={}", dpp, hoid, off);
-        DEBUGDPP("hoid={} range_offset={}", dpp, hoid, range.first.get_off());
-        DEBUGDPP("hoid={} length={}", dpp, hoid, len);
-        DEBUGDPP("hoid={} range_length={}", dpp, hoid, range.first.get_len());
-	ceph_assert(
-	  (off + len) <=
-	  (range.first.get_off() + range.first.get_len()));
         ceph::bufferlist clients_bl;
-	clients_bl.substr_of(
-	  range.first.get_val(),
-	  off - range.first.get_off(),
-	  len);
+        if (!got.emap.extract_exact(off, len, clients_bl)) {
+          auto range = got.emap.get_containing_range(off, len);
+          ceph_assert(range.first != range.second);
+          ceph_assert(range.first.get_off() <= off);
+          DEBUGDPP("hoid={} offset={}", dpp, hoid, off);
+          DEBUGDPP("hoid={} range_offset={}", dpp, hoid, range.first.get_off());
+          DEBUGDPP("hoid={} length={}", dpp, hoid, len);
+          DEBUGDPP("hoid={} range_length={}", dpp, hoid, range.first.get_len());
+          ceph_assert(
+            (off + len) <=
+            (range.first.get_off() + range.first.get_len()));
+          clients_bl.substr_of(
+            range.first.get_val(),
+            off - range.first.get_off(),
+            len);
+        }
         promise.set_value(std::move(clients_bl));
       }));
   return ret;

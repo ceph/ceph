@@ -181,6 +181,33 @@ public:
       }
     }
   }
+  struct claim_out_data_t {};
+  static constexpr claim_out_data_t claim_out_data{};
+
+  MOSDOpReply(MOSDOp *req, int r, epoch_t e, int acktype,
+	      bool ignore_out_data, claim_out_data_t)
+    : Message{CEPH_MSG_OSD_OPREPLY, HEAD_VERSION, COMPAT_VERSION},
+      oid(req->hobj.oid), pgid(req->pgid.pgid),
+      bdata_encode(false) {
+
+    set_tid(req->get_tid());
+    result = r;
+    flags =
+      (req->flags & ~(CEPH_OSD_FLAG_ONDISK|CEPH_OSD_FLAG_ONNVRAM|CEPH_OSD_FLAG_ACK)) | acktype;
+    osdmap_epoch = e;
+    user_version = 0;
+    retry_attempt = req->get_retry_attempt();
+    do_redirect = false;
+
+    ops.resize(req->ops.size());
+    for (unsigned i = 0; i < req->ops.size(); i++) {
+      ops[i].op = req->ops[i].op;
+      ops[i].rval = req->ops[i].rval;
+      if (!ignore_out_data) {
+        ops[i].outdata = std::move(req->ops[i].outdata);
+      }
+    }
+  }
 private:
   ~MOSDOpReply() final {}
 

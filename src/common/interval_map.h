@@ -350,6 +350,16 @@ public:
     return std::make_pair(const_iterator(rng.first), const_iterator(rng.second));
   }
 
+  bool extract_exact(K off, K len, V &out) {
+    auto it = m.find(off);
+    if (it != m.end() && it->second.first == len) {
+      out = std::move(it->second.second);
+      m.erase(it);
+      return true;
+    }
+    return false;
+  }
+
   const_iterator get_lower_range(
       K off,
       K len) const {
