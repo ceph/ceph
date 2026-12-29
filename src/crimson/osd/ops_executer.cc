@@ -945,9 +945,10 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     });
 
   default:
+    // as the classic PrimaryLogPG::do_osd_ops(); an exception would leave
+    // the client with no reply
     logger().warn("unknown op {}", ceph_osd_op_name(op.op));
-    throw std::runtime_error(
-      fmt::format("op '{}' not supported", ceph_osd_op_name(op.op)));
+    return crimson::ct_error::operation_not_supported::make();
   }
 }
 

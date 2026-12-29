@@ -21,6 +21,18 @@ class WatchConState;
 
 struct OSDConnectionPriv : public crimson::net::Connection::user_private_t {
   using crosscore_ordering_t = smp_crosscore_ordering_t<crosscore_type_t::ONE_N>;
+  using dispatch_ordering_t = smp_crosscore_ordering_t<crosscore_type_t::ONE>;
+
+  // The pipelines and crosscore_ordering below belong to this core. A
+  // lossless connection can move on reconnect, so ms_dispatch() runs its
+  // messages here. See: https://tracker.ceph.com/issues/74203
+  const core_id_t home_core = seastar::this_shard_id();
+
+  // Runs the messages on home_core in dispatch order. prepare_submit() runs
+  // on the dispatching core, which dispatches one message at a time.
+  dispatch_ordering_t dispatch_ordering;
+  // Whether ms_dispatch() has logged the forwarding since the last move
+  bool forwarding_logged = false;
 
   ConnectionPipeline client_request_conn_pipeline;
   ConnectionPipeline peering_request_conn_pipeline;

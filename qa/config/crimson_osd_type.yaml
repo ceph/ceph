@@ -35,6 +35,12 @@ overrides:
         err to stderr: true
         log flush on exit: true
         log to file: false
+  # no copy-from on crimson: ceph_test_rados aborts on its -EOPNOTSUPP.
+  # --include-unsupported-yet does not undo this; remove it to try copy_from.
+  # See: https://tracker.ceph.com/issues/72512
+  rados:
+    op_weights:
+      copy_from: 0
 # Some of the classic suites' facets exercise features crimson does not
 # have. Such a facet names the feature in its teuthology.requires list, and
 # the lists below drop the crimson variant of its jobs. This fragment is
@@ -52,6 +58,11 @@ teuthology:
     - osd-valgrind
     # the monitor refuses 'osd tier add' for a crimson pool
     - cache-tiering
+    # a crimson EC pool is always optimized; the monitor refuses a profile
+    # that cannot be (OSDMonitor::enable_pool_ec_optimizations())
+    - ec-unoptimized-pool
+    # osd_objectstore_fuse: only the classic OSD has it
+    - objectstore-fuse
   # what crimson lacks for now. teuthology-suite --include-unsupported-yet
   # schedules these jobs too, to find out what has since become available.
   unsupported_yet:
@@ -63,3 +74,10 @@ teuthology:
     - ceph-objectstore-tool
     # the 'injectfull' admin socket command
     - injectfull
+    # 'set_recovery_delay' asok command and osd_recovery_delay_start
+    - recovery-delay
+    # pg_autoscale_mode other than off at pool create: refused for crimson
+    - pg-autoscale-at-create
+    # the copy-from op ('rados cppool' sends it)
+    # See: https://tracker.ceph.com/issues/72512
+    - copy-from
