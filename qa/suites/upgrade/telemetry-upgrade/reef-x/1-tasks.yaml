@@ -18,6 +18,7 @@ overrides:
       - do not have an application enabled
       - is down
       - Telemetry requires re-opt-in
+      - but it is still running
 tasks:
 - install:
     branch: reef
