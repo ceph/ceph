@@ -604,7 +604,15 @@ public:
 
   TrivialEvent(AllReplicasRecovered)
   TrivialEvent(DoRecovery)
-  TrivialEvent(LocalRecoveryReserved)
+  struct LocalRecoveryReserved
+      : boost::statechart::event<LocalRecoveryReserved> {
+    /// the map in which the reservation was requested
+    epoch_t epoch;
+    explicit LocalRecoveryReserved(epoch_t epoch) : epoch(epoch) {}
+    void print(std::ostream *out) const {
+      *out << fmt::format("LocalRecoveryReserved: epoch {}", epoch);
+    }
+  };
   TrivialEvent(AllRemotesReserved)
   TrivialEvent(AllBackfillsReserved)
   TrivialEvent(GoClean)
@@ -1230,7 +1238,9 @@ public:
       boost::statechart::custom_reaction< QueryUnfound >,
       boost::statechart::transition< DoRecovery, WaitLocalRecoveryReserved >,
       boost::statechart::custom_reaction< DeferRecovery >,
-      boost::statechart::custom_reaction< UnfoundRecovery >
+      boost::statechart::custom_reaction< UnfoundRecovery >,
+      boost::statechart::custom_reaction< LocalRecoveryReserved >,
+      boost::statechart::custom_reaction< RemoteRecoveryReserved >
       > reactions;
     explicit NotRecovering(my_context ctx);
     boost::statechart::result react(const QueryUnfound& q);
@@ -1240,6 +1250,14 @@ public:
     }
     boost::statechart::result react(const UnfoundRecovery& evt) {
       /* no-op */
+      return discard_event();
+    }
+    boost::statechart::result react(const LocalRecoveryReserved& evt) {
+      // the grant raced with our cancelling of the reservation
+      return discard_event();
+    }
+    boost::statechart::result react(const RemoteRecoveryReserved& evt) {
+      // the replica's grant raced with our RELEASE
       return discard_event();
     }
     void exit();
@@ -1354,6 +1372,8 @@ public:
       boost::statechart::custom_reaction< RemoteReservationRejectedTooFull >,
       boost::statechart::custom_reaction< RemoteReservationCanceled >
       > reactions;
+    /// the map in which we have requested the reservation
+    const epoch_t request_epoch;
     explicit RepWaitRecoveryReserved(my_context ctx);
     void exit();
     boost::statechart::result react(const RemoteRecoveryReserved &evt);
@@ -1466,24 +1486,39 @@ public:
   struct WaitRemoteRecoveryReserved : boost::statechart::state< WaitRemoteRecoveryReserved, Active >, NamedState {
     typedef boost::mpl::list <
       boost::statechart::custom_reaction< RemoteRecoveryReserved >,
+      boost::statechart::custom_reaction< ActMap >,
+      boost::statechart::custom_reaction< RecoveryTooFull >,
       boost::statechart::transition< AllRemotesReserved, Recovering >
       > reactions;
     std::set<pg_shard_t>::const_iterator remote_recovery_reservation_it;
+    /// the map in which the last request was sent
+    epoch_t request_epoch = 0;
     explicit WaitRemoteRecoveryReserved(my_context ctx);
+    void release_reservations();
     boost::statechart::result react(const RemoteRecoveryReserved &evt);
-    boost::statechart::result react(const AdvMap& ev);
+    boost::statechart::result react(const ActMap &evt);
+    boost::statechart::result react(const RecoveryTooFull &evt);
     void exit();
   };
 
   struct WaitLocalRecoveryReserved : boost::statechart::state< WaitLocalRecoveryReserved, Active >, NamedState {
     typedef boost::mpl::list <
-      boost::statechart::transition< LocalRecoveryReserved, WaitRemoteRecoveryReserved >,
+      boost::statechart::custom_reaction< LocalRecoveryReserved >,
+      boost::statechart::custom_reaction< RemoteRecoveryReserved >,
+      boost::statechart::custom_reaction< ActMap >,
       boost::statechart::custom_reaction< RecoveryTooFull >
       > reactions;
+    /// the map in which we have requested the reservation
+    const epoch_t request_epoch;
     explicit WaitLocalRecoveryReserved(my_context ctx);
     void exit();
+    boost::statechart::result react(const LocalRecoveryReserved &evt);
+    boost::statechart::result react(const RemoteRecoveryReserved &evt) {
+      // a late grant, for a request we have already released
+      return discard_event();
+    }
+    boost::statechart::result react(const ActMap &evt);
     boost::statechart::result react(const RecoveryTooFull &evt);
-    boost::statechart::result react(const AdvMap& ev);
   };
 
   struct Activating : boost::statechart::state< Activating, Active >, NamedState {
@@ -1895,6 +1930,10 @@ public:
   void check_recovery_sources(const OSDMapRef& map);
   void set_last_peering_reset();
   void check_full_transition(OSDMapRef lastmap, OSDMapRef osdmap);
+  /// is any of the OSDs taking part in the recovery marked full?
+  bool is_recovery_toofull() const;
+  /// drop the local reservation, and retry the recovery later
+  void suspend_recovery_toofull();
   bool should_restart_peering(
     int newupprimary,
     int newactingprimary,

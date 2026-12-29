@@ -10,6 +10,7 @@
 
 #include <boost/intrusive_ptr.hpp>
 #include <boost/statechart/event.hpp>
+#include <fmt/format.h>
 
 #include "osd/osd_types.h"
 
@@ -234,13 +235,27 @@ TrivialEvent(RemoteReservationRejectedTooFull)
 TrivialEvent(RemoteReservationRevokedTooFull)
 TrivialEvent(RemoteReservationRevoked)
 TrivialEvent(RemoteReservationCanceled)
-TrivialEvent(RemoteRecoveryReserved)
 TrivialEvent(RecoveryDone)
 TrivialEvent(RemotePoolMigrationReserved)
 TrivialEvent(RemotePoolMigrationRejectedTooFull)
 TrivialEvent(RemotePoolMigrationReservationCanceled)
 TrivialEvent(RemotePoolMigrationRevokedTooFull)
 TrivialEvent(RemotePoolMigrationRevoked)
+
+/**
+ * A recovery reservation was granted: by the replica's reserver (when handled
+ * by the replica), or by the replica (when handled by the primary).
+ */
+struct RemoteRecoveryReserved
+    : boost::statechart::event<RemoteRecoveryReserved> {
+  /// Never older than the map in which the reservation was requested.
+  /// Used to identify late grants, for already cancelled requests.
+  epoch_t epoch;
+  explicit RemoteRecoveryReserved(epoch_t epoch) : epoch(epoch) {}
+  void print(std::ostream *out) const {
+    *out << fmt::format("RemoteRecoveryReserved: epoch {}", epoch);
+  }
+};
 
 struct DeferRecovery : boost::statechart::event<DeferRecovery> {
   float delay;
