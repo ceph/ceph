@@ -1096,7 +1096,9 @@ void MonClient::tick()
       if (cct->_conf->mon_client_ping_timeout > 0 &&
 	  cur_con->has_feature(CEPH_FEATURE_MSGR_KEEPALIVE2)) {
 	utime_t lk = cur_con->get_last_keepalive_ack();
-	utime_t interval = now - lk;
+	// A fast ACK can echo a timestamp sampled after tick() read now.
+	// Clamp its age to zero to avoid unsigned utime_t underflow.
+	const utime_t interval = now > lk ? now - lk : utime_t{};
 	if (interval > cct->_conf->mon_client_ping_timeout) {
 	  ldout(cct, 1) << "no keepalive since " << lk << " (" << interval
 			<< " seconds), reconnecting" << dendl;
