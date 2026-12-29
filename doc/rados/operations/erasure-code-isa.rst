@@ -34,7 +34,9 @@ Where:
 
 :Type: Integer
 :Required: No.
-:Default: 7
+:Default: Values from :confval:`osd_pool_default_erasure_code_profile`
+          when the profile does not set ``k`` (since Tentacle this is
+          ``k=2``, not 7).
 
 ``m={coding-chunks}``
 
@@ -44,7 +46,9 @@ Where:
 
 :Type: Integer
 :Required: No.
-:Default: 3
+:Default: Values from :confval:`osd_pool_default_erasure_code_profile`
+          when the profile does not set ``m`` (since Tentacle this is
+          ``m=2``, not 3).
 
 ``technique={reed_sol_van|cauchy}``
 
