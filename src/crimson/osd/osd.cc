@@ -995,6 +995,9 @@ seastar::future<> OSD::stop()
     // 'gate', through which the scrub is dispatched, is only waited for
     // after the PGs are stopped. Hence a gate of its own.
     co_await purged_snaps_scrub_gate.close();
+    // The mgr stats report reads PG and store stats. Stop new reports and
+    // wait for in-flight reads before stopping the PGs and unmounting.
+    co_await mgrc->stop_stats();
     // No store write may still be in flight when the store is unmounted.
     // Stop the PGs, then wait for the work dispatched through the OSD gate
     // (e.g. the commit of the osdmap transaction in _handle_osd_map(), still
