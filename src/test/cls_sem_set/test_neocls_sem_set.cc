@@ -50,7 +50,6 @@ INSTANTIATE_TEST_SUITE_P(
 /// times. Decrement once more and expect an error.
 CORO_TEST_P(TestNeoClsSemSet, inc_dec)
 {
-  CO_SKIP_IF_OMAP_NOT_SUPPORTED();
   std::string_view oid = "obj";
   co_await create_obj(oid);
 
@@ -123,7 +122,6 @@ CORO_TEST_P(TestNeoClsSemSet, inc_dec_overflow)
 /// coverage to the other two definitions of list.
 CORO_TEST_P(TestNeoClsSemSet, list_small)
 {
-  CO_SKIP_IF_OMAP_NOT_SUPPORTED();
   std::string_view oid = "obj";
   co_await create_obj(oid);
   const auto max = sem_set::max_keys;
@@ -181,7 +179,6 @@ CORO_TEST_P(TestNeoClsSemSet, list_small)
 /// keys we should. Repeat for the other two list functions.
 CORO_TEST_P(TestNeoClsSemSet, list_large)
 {
-  CO_SKIP_IF_OMAP_NOT_SUPPORTED();
   std::string_view oid = "obj";
   co_await create_obj(oid);
   const auto max = sem_set::max_keys;
@@ -244,7 +241,6 @@ CORO_TEST_P(TestNeoClsSemSet, list_large)
 // them all with a time.
 CORO_TEST_P(TestNeoClsSemSet, inc_dec_time)
 {
-  CO_SKIP_IF_OMAP_NOT_SUPPORTED();
   std::string_view oid = "obj";
   co_await create_obj(oid);
 
