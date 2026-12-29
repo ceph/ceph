@@ -457,6 +457,19 @@ option can be changed on a running OSD. BlueStore uses single deletes for these
 keys while :confval:`bluestore_omap_single_delete` is ``true``, which is the
 default. Other object stores use a regular delete.
 
+BlueStore can also remove the onodes of objects that are written once with
+single deletes. Erasure-coded pools create many such objects: an overwrite
+keeps the data that it replaces in a rollback object until the write can no
+longer be rolled back. This is experimental and off by default. The
+:confval:`bluestore_onode_single_delete` option chooses the objects: ``gen``
+for rollback objects, ``gen_temp`` for rollback and temporary objects, or
+``all``. The OSD reads the option at startup, so restart the OSD after you
+change it. Before BlueStore first writes a new object in scope, it reads the
+versions of the object's key that RocksDB still holds. It marks the object for
+a single delete only if no earlier version can come back.
+:confval:`bluestore_onode_single_delete_rewrite` chooses what happens when an
+object in scope is written again.
+
 To see the shape of an OSD's RocksDB database, run the following command:
 
     .. prompt:: bash #
@@ -472,6 +485,8 @@ rocksdb`` counts the single deletes that the OSD has issued.
 
 .. confval:: osd_pg_log_single_delete
 .. confval:: bluestore_omap_single_delete
+.. confval:: bluestore_onode_single_delete
+.. confval:: bluestore_onode_single_delete_rewrite
 
 Throttling
 ==========
