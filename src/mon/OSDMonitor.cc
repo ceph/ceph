@@ -16753,9 +16753,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (source_pool && !migrating_to) {
       bool source_not_legacy_ec = source_pool->get_type() == pg_pool_t::TYPE_REPLICATED ||
         source_pool->allows_ecoptimizations();
-      bool target_is_legacy_ec = (pool_type_explicit &&
-                                  pool_type == pg_pool_t::TYPE_ERASURE &&
-                                  !enable_ec_optimizations);
+      const bool want_ec_optimizations = enable_ec_optimizations ||
+        cct->_conf.get_val<bool>("osd_pool_default_flag_ec_optimizations");
+      bool target_is_legacy_ec = (pool_type == pg_pool_t::TYPE_ERASURE &&
+                                  !want_ec_optimizations);
       if (source_not_legacy_ec && target_is_legacy_ec && !confirm) {
         ss << "You are attempting to migrate to a pool type with less features " <<
           "than the source pool which will result in functionality loss. Perhaps you want to enable " <<
