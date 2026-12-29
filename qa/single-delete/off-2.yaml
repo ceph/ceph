@@ -1,0 +1,6 @@
+overrides:
+  ceph:
+    conf:
+      osd:
+        rocksdb single delete check: true
+        rocksdb single delete check abort: true
