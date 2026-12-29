@@ -82,6 +82,28 @@ class CopyOp : public TestOp<OpType::Copy> {
   std::string to_string(uint64_t block_size) const override;
 };
 
+class AssertNotExistsOp : public TestOp<OpType::AssertNotExists> {
+ public:
+  AssertNotExistsOp();
+  static std::unique_ptr<AssertNotExistsOp> generate();
+  std::string to_string(uint64_t block_size) const override;
+};
+
+class RemoveCreateOp : public TestOp<OpType::RemoveCreate> {
+ public:
+  RemoveCreateOp(uint64_t size);
+  static std::unique_ptr<RemoveCreateOp> generate(uint64_t size);
+  std::string to_string(uint64_t block_size) const override;
+  uint64_t size;
+};
+
+class CompactOsdsOp : public TestOp<OpType::CompactOsds> {
+ public:
+  CompactOsdsOp();
+  static std::unique_ptr<CompactOsdsOp> generate();
+  std::string to_string(uint64_t block_size) const override;
+};
+
 template <OpType opType, int numIOs>
 class ReadWriteOp : public TestOp<opType> {
  public:
