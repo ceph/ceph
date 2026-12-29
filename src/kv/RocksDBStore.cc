@@ -710,6 +710,15 @@ rocksdb::ColumnFamilyHandle *RocksDBStore::cf_handle_by_id(uint32_t id) const
   return nullptr;
 }
 
+void RocksDBStore::log_single_delete_counters(const char *when)
+{
+  dout(1) << when << " single deletes " << logger->get(l_rocksdb_single_delete)
+          << " checked " << logger->get(l_rocksdb_sd_checked)
+          << " violations " << logger->get(l_rocksdb_sd_violations)
+          << " compaction mismatches "
+          << logger->get(l_rocksdb_compaction_sd_mismatch) << dendl;
+}
+
 void RocksDBStore::check_single_deletes(rocksdb::WriteBatch &bat)
 {
   SingleDeleteCollector c;
@@ -758,6 +767,9 @@ void RocksDBStore::check_single_deletes(rocksdb::WriteBatch &bat)
           problem = check_older_versions(h, 1);
         }
         logger->inc(l_rocksdb_sd_checked);
+        if (single_delete_log_due(logger->get(l_rocksdb_sd_checked))) {
+          log_single_delete_counters("so far");
+        }
         if (problem) {
           logger->inc(l_rocksdb_sd_violations);
           derr << __func__ << " single delete contract violation: " << problem
@@ -1758,6 +1770,9 @@ void RocksDBStore::close()
     compaction_listener->set_logger(nullptr);
   }
   if (logger) {
+    if (cct->_conf->rocksdb_single_delete_check) {
+      log_single_delete_counters("close");
+    }
     cct->get_perfcounters_collection()->remove(logger);
     delete logger;
     logger = nullptr;

@@ -405,6 +405,7 @@ private:
   rocksdb::ColumnFamilyHandle *cf_handle_by_id(uint32_t id) const;
   std::vector<rocksdb::ColumnFamilyHandle*> all_cf_handles() const;
   void check_single_deletes(rocksdb::WriteBatch &bat);
+  void log_single_delete_counters(const char *when);
 public:
   int get(
     const std::string &prefix,
