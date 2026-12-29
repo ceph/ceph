@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -301,6 +302,10 @@ class DoubleFailedWriteTruncateOp
   static std::unique_ptr<DoubleFailedWriteTruncateOp> generate(
       uint64_t offset, uint64_t length, uint64_t size1, uint64_t size2);
 };
+
+// The OSD reads an inject's duration as an int64_t
+inline constexpr uint64_t inject_until_cleared =
+    std::numeric_limits<int64_t>::max();
 
 template <ceph::io_exerciser::OpType opType>
 class InjectErrorOp : public TestOp<opType> {

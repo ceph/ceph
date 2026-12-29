@@ -44,7 +44,8 @@ namespace ECInject {
    * @brief Set up a read error inject for an object in an EC pool.
    * @param o Target object for the error inject.
    * @param when Error inject starts after this many object store reads.
-   * @param duration Error inject affects this many object store reads.
+   * @param duration Error inject affects this many object store reads, or
+   * all of them until it is cleared if negative.
    * @param type Type of error inject 0 = EIO, 1 = missing shard.
    * @return string Result of configuring the error inject.
    */
@@ -91,7 +92,8 @@ namespace ECInject {
    * @brief Set up a write error inject for an object in an EC pool.
    * @param o Target object for the error inject.
    * @param when Error inject starts after this many object store reads.
-   * @param duration Error inject affects this many object store reads.
+   * @param duration Error inject affects this many writes, or all of them
+   * until it is cleared if negative. Type 3 only accepts 1.
    * @param type Type of error inject 0 = EIO, 1 = missing shard.
    * @return string Result of configuring the error inect.
    */
@@ -187,6 +189,8 @@ namespace ECInject {
     }
     if (remaining == 0) {
       return "no outstanding error injects";
+    } else if (remaining < 0) {
+      return "ok - inject cleared";
     } else if (remaining == 1) {
       return "ok - 1 inject cleared";
     }
@@ -239,6 +243,8 @@ namespace ECInject {
     }
     if (remaining == 0) {
       return "no outstanding error injects";
+    } else if (remaining < 0) {
+      return "ok - inject cleared";
     } else if (remaining == 1) {
       return "ok - 1 inject cleared";
     }
@@ -276,7 +282,7 @@ namespace ECInject {
         when--;
         return false;
       }
-      if (--duration <= 0) {
+      if (duration >= 0 && --duration <= 0) {
         failures->erase(it);
       }
       return true;
@@ -315,7 +321,7 @@ namespace ECInject {
       if (when > 0) {
         when--;
       } else {
-        if (--duration <= 0) {
+        if (duration >= 0 && --duration <= 0) {
 	  write_failures0.erase(it);
 	  write_failures0_shard.erase(os);
         }
