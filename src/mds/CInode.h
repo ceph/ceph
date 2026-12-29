@@ -665,7 +665,10 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   void put_stickydirs();
 
   void add_need_snapflush(CInode *snapin, snapid_t snapid, client_t client);
-  void remove_need_snapflush(CInode *snapin, snapid_t snapid, client_t client);
+  // unpin_snapin is false when snapin is not the inode add_need_snapflush()
+  // pinned (the head, when the snapped inode is already gone).
+  void remove_need_snapflush(CInode *snapin, snapid_t snapid, client_t client,
+			     bool unpin_snapin=true);
   std::pair<bool,bool> split_need_snapflush(CInode *cowin, CInode *in);
 
   // -- accessors --

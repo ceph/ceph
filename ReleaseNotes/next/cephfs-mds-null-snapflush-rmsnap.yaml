@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The MDS no longer crashes when a client flushes dirty caps for a
+          snapshot that was just removed. The flush could move the snapped
+          inode's range past that snapshot and then trip
+          `ceph_assert(sin->first <= snapid)` in `Locker::_do_null_snapflush`.
+          See [issue 85591](https://tracker.ceph.com/issues/85591).

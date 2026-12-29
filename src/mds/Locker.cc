@@ -3355,9 +3355,32 @@ bool Locker::is_revoking_any_caps_from(client_t client)
   return !it->second.empty();
 }
 
+/*
+ * @client still owes a snapflush that @sin covers. Snaps below sin->first
+ * were removed: journal_cow_dentry() already moved the range past them, and
+ * they must not keep the gathering wrlocks held.
+ */
+static bool client_needs_snapflush(const CInode *head, const CInode *sin,
+				   client_t client)
+{
+  for (const auto& p : head->client_need_snapflush) {
+    if (p.first < sin->first)
+      continue;
+    if (p.first > sin->last)
+      break;
+    if (p.second.count(client))
+      return true;
+  }
+  return false;
+}
+
 void Locker::_do_null_snapflush(CInode *head_in, client_t client, snapid_t last)
 {
   dout(10) << "_do_null_snapflush client." << client << " on " << *head_in << dendl;
+  // Snap inodes whose gathering wrlocks can be dropped once the loop is
+  // done. eval_cap_gather() runs waiters, so it stays outside the loop that
+  // walks client_need_snapflush.
+  std::vector<CInode*> gather_done;
   for (auto p = head_in->client_need_snapflush.begin();
        p != head_in->client_need_snapflush.end() && p->first < last; ) {
     snapid_t snapid = p->first;
@@ -3368,10 +3391,55 @@ void Locker::_do_null_snapflush(CInode *head_in, client_t client, snapid_t last)
       dout(10) << " doing async NULL snapflush on " << snapid << " from client." << client << dendl;
       CInode *sin = mdcache->pick_inode_snap(head_in, snapid - 1);
       ceph_assert(sin);
+      if (sin->first > snapid) {
+	/*
+	 * rmsnap already removed this snap. A cap flush that still follows
+	 * it has been applied to the snapped inode and journal_cow_dentry()
+	 * moved first past snapid ("no snapshot follows"), so sin is now a
+	 * later snap. A null snapflush here would record the removed snap
+	 * against that later range. Drop the tracking instead.
+	 *
+	 * add_need_snapflush() auth-pins the snapped inode, so it is still
+	 * in cache and pick_inode_snap() returns it. The head does not hold
+	 * that pin; if the snapped inode is already gone, only the map
+	 * entry is left.
+	 */
+	dout(10) << " snap " << snapid << " removed, " << *sin
+		 << " does not cover it" << dendl;
+	const bool snapped = (sin != head_in);
+	if (snapped)
+	  sin->get(CInode::PIN_PTRWAITER);
+	head_in->remove_need_snapflush(sin, snapid, client, snapped);
+	if (snapped &&
+	    sin->client_snap_caps.count(client) &&
+	    !client_needs_snapflush(head_in, sin, client)) {
+	  dout(10) << " client_snap_caps " << sin->client_snap_caps << dendl;
+	  sin->client_snap_caps.erase(client);
+	  if (sin->client_snap_caps.empty())
+	    gather_done.push_back(sin);
+	  else
+	    sin->put(CInode::PIN_PTRWAITER);
+	} else if (snapped) {
+	  sin->put(CInode::PIN_PTRWAITER);
+	}
+	continue;
+      }
       ceph_assert(sin->first <= snapid);
       _do_snap_update(sin, snapid, 0, sin->first - 1, client, ref_t<MClientCaps>(), ref_t<MClientCaps>());
       head_in->remove_need_snapflush(sin, snapid, client);
     }
+  }
+
+  for (CInode *sin : gather_done) {
+    for (int i = 0; i < num_cinode_locks; i++) {
+      SimpleLock *lock = sin->get_lock(cinode_lock_info[i].lock);
+      ceph_assert(lock);
+      lock->put_wrlock();
+    }
+    sin->item_open_file.remove_myself();
+    sin->item_to_flush.remove_myself();
+    eval_cap_gather(sin);
+    sin->put(CInode::PIN_PTRWAITER);
   }
 }
 
