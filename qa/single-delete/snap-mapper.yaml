@@ -1,0 +1,7 @@
+overrides:
+  ceph:
+    conf:
+      osd:
+        osd snap mapper single delete: true
+        rocksdb single delete check: true
+        rocksdb single delete check abort: true
