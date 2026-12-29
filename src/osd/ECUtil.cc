@@ -87,6 +87,113 @@ void ECUtil::stripe_info_t::ro_range_to_shards(
 
   uint64_t buffer_shard_start_offset = 0;
 
+  // Fast path when populating shard_extent_map with an exact-sized input
+  // bufferlist: avoid O(N^2) repeated substr_of() scans and, for multi-stripe
+  // writes (chunk_count > k), de-interleave in a single sequential pass into
+  // one contiguous page-aligned bufferptr per data shard. This prevents
+  // per-chunk ptr_node explosion across EC encode, sub-write messaging, and
+  // SeaStore (allowing single-call EC encoding and zero-copy local adoption).
+  if (shard_extent_map && bl && bl->length() == ro_size) {
+    struct shard_target_t {
+      shard_id_t shard;
+      uint64_t off = 0;
+      uint64_t len = 0;
+      bufferptr bp;
+      char *dst = nullptr;
+    };
+    constexpr uint64_t INLINE_SHARDS = 32;
+    shard_target_t inline_targets[INLINE_SHARDS];
+    std::vector<shard_target_t> heap_targets;
+    shard_target_t *targets = inline_targets;
+    if (k > INLINE_SHARDS) {
+      heap_targets.resize(k);
+      targets = heap_targets.data();
+    }
+
+    const bool deinterleave = (k > 1 && chunk_count > k);
+    for (auto i = start_shard; i < end_shard; i++) {
+      raw_shard_id_t raw_shard(i >= k ? i - k : i);
+
+      uint64_t start_adj = 0;
+      uint64_t end_adj = 0;
+      if (raw_shard < start_shard) {
+        start_adj = chunk_size;
+      } else if (int(raw_shard) == int(start_shard)) {
+        start_adj = ro_offset % chunk_size;
+      }
+      if (raw_shard < last_shard) {
+        end_adj = chunk_size;
+      } else if (int(raw_shard) == int(last_shard)) {
+        end_adj = (ro_offset + ro_size - 1) % chunk_size + 1;
+      }
+
+      shard_id_t shard = get_shard(raw_shard);
+      uint64_t off = start + start_adj;
+      uint64_t len = end + end_adj - start - start_adj;
+      if (shard_extent_set) {
+        (*shard_extent_set)[shard].union_insert(off, len);
+      }
+      if (extent_superset) {
+        extent_superset->union_insert(off, len);
+      }
+
+      auto &t = targets[int(raw_shard)];
+      t.shard = shard;
+      t.off = off;
+      t.len = len;
+      if (deinterleave && len > 0) {
+        t.bp = buffer::create_page_aligned(len);
+        t.dst = t.bp.c_str();
+      }
+    }
+
+    auto bl_it = bl->cbegin();
+    if (deinterleave) {
+      uint64_t remaining = ro_size;
+      uint64_t cur_raw = start_shard;
+      uint64_t first_len = std::min(remaining, chunk_size - (ro_offset % chunk_size));
+      bl_it.copy(first_len, targets[cur_raw].dst);
+      targets[cur_raw].dst += first_len;
+      remaining -= first_len;
+      if (++cur_raw == k) {
+        cur_raw = 0;
+      }
+      while (remaining > 0) {
+        uint64_t n = std::min(remaining, chunk_size);
+        bl_it.copy(n, targets[cur_raw].dst);
+        targets[cur_raw].dst += n;
+        remaining -= n;
+        if (++cur_raw == k) {
+          cur_raw = 0;
+        }
+      }
+      for (auto i = start_shard; i < end_shard; i++) {
+        raw_shard_id_t raw_shard(i >= k ? i - k : i);
+        auto &t = targets[int(raw_shard)];
+        ceph_assert(static_cast<uint64_t>(t.dst - t.bp.c_str()) == t.len);
+        buffer::list shard_bl;
+        if (t.len > 0) {
+          shard_bl.push_back(std::move(t.bp));
+        }
+        shard_extent_map->insert_in_shard(t.shard, t.off, std::move(shard_bl),
+                                          ro_offset, ro_offset + ro_size);
+      }
+    } else {
+      // Single chunk per touched shard: shallow zero-copy slice in one pass.
+      for (auto i = start_shard; i < end_shard; i++) {
+        raw_shard_id_t raw_shard(i >= k ? i - k : i);
+        auto &t = targets[int(raw_shard)];
+        buffer::list shard_bl;
+        if (t.len > 0) {
+          bl_it.copy(t.len, shard_bl);
+        }
+        shard_extent_map->insert_in_shard(t.shard, t.off, std::move(shard_bl),
+                                          ro_offset, ro_offset + ro_size);
+      }
+    }
+    return;
+  }
+
   for (auto i = start_shard; i < end_shard; i++) {
     raw_shard_id_t raw_shard(i >= k ? i - k : i);
 
@@ -1065,12 +1172,31 @@ bufferlist shard_extent_map_t::get_ro_buffer(
     uint64_t ro_offset,
     uint64_t ro_length) const {
   bufferlist bl;
+  if (ro_length == 0) {
+    return bl;
+  }
   uint64_t chunk_size = sinfo->get_chunk_size();
   uint64_t stripe_size = sinfo->get_stripe_width();
   int data_chunk_count = sinfo->get_k();
 
   pair read_pair(ro_offset, ro_length);
   auto chunk_aligned_read = sinfo->ro_range_to_chunk_ro_range(read_pair);
+
+  struct shard_cursor {
+    const extent_map *emap = nullptr;
+    std::optional<extent_map::const_iterator> emap_it;
+    bufferlist::const_iterator bl_it;
+    uint64_t bl_pos = 0;
+    bool initialized = false;
+  };
+  constexpr int INLINE_SHARDS = 32;
+  shard_cursor inline_cursors[INLINE_SHARDS];
+  std::vector<shard_cursor> heap_cursors;
+  shard_cursor *cursors = inline_cursors;
+  if (data_chunk_count > INLINE_SHARDS) {
+    heap_cursors.resize(data_chunk_count);
+    cursors = heap_cursors.data();
+  }
 
   raw_shard_id_t raw_shard((ro_offset / chunk_size) % data_chunk_count);
 
@@ -1088,8 +1214,47 @@ bufferlist shard_extent_map_t::get_ro_buffer(
                                       chunk_offset + chunk_size) -
         sub_chunk_offset;
 
-    get_buffer(sinfo->get_shard(raw_shard), sub_chunk_shard_offset,
-               sub_chunk_len, bl);
+    shard_id_t shard = sinfo->get_shard(raw_shard);
+    shard_cursor &cur = cursors[int(raw_shard)];
+    if (!cur.initialized) {
+      cur.emap = &extent_maps.at(shard);
+      cur.emap_it.emplace(cur.emap->get_lower_range(
+          sub_chunk_shard_offset, sub_chunk_len));
+      if (*cur.emap_it != cur.emap->end()) {
+        cur.bl_it = cur.emap_it->get_val().cbegin();
+        cur.bl_pos = 0;
+      }
+      cur.initialized = true;
+    } else {
+      while (*cur.emap_it != cur.emap->end() &&
+             cur.emap_it->get_off() + cur.emap_it->get_len() <=
+               sub_chunk_shard_offset) {
+        ++(*cur.emap_it);
+        if (*cur.emap_it != cur.emap->end()) {
+          cur.bl_it = cur.emap_it->get_val().cbegin();
+          cur.bl_pos = 0;
+        }
+      }
+    }
+
+    if (*cur.emap_it != cur.emap->end() &&
+        cur.emap_it->get_off() <= sub_chunk_shard_offset &&
+        sub_chunk_shard_offset + sub_chunk_len <=
+          cur.emap_it->get_off() + cur.emap_it->get_len()) {
+      uint64_t rel = sub_chunk_shard_offset - cur.emap_it->get_off();
+      if (rel < cur.bl_pos) {
+        cur.bl_it = cur.emap_it->get_val().cbegin();
+        cur.bl_pos = 0;
+      }
+      if (rel > cur.bl_pos) {
+        cur.bl_it += (rel - cur.bl_pos);
+        cur.bl_pos = rel;
+      }
+      cur.bl_it.copy(sub_chunk_len, bl);
+      cur.bl_pos += sub_chunk_len;
+    } else {
+      get_buffer(shard, sub_chunk_shard_offset, sub_chunk_len, bl);
+    }
   }
   return bl;
 }
