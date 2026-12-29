@@ -398,7 +398,7 @@ BuildRequires:	pkgconfig(xmlsec1-openssl)
 BuildRequires:	python3dist(cherrypy)
 BuildRequires:	python3dist(routes)
 %if 0%{?fedora} || 0%{?rhel} || 0%{?openEuler}
-BuildRequires:	golang-github-prometheus
+BuildRequires:	/usr/bin/promtool
 BuildRequires:	libtool-ltdl-devel
 BuildRequires:	xmlsec1
 %ifarch x86_64
