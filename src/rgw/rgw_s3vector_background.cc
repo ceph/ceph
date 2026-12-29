@@ -16,6 +16,7 @@
 #include <boost/context/protected_fixedsize_stack.hpp>
 #include "common/ceph_time.h"
 #include "common/dout.h"
+#include "common/escape.h"
 #include "common/random_string.h"
 #include <chrono>
 #include <charconv>
@@ -679,7 +680,7 @@ private:
     if (!etag.empty()) {
       del_op->params.if_match = etag.c_str();
     } else {
-      ldpp_dout(this, 0) << "CRITICAL: lock object " << lock_key
+      ldpp_dout(this, 0) << "CRITICAL: lock object " << json_stream_escaper(lock_key)
           << " has no ETag — conditional delete protection is disabled."
           << " This should not happen; the lock was likely created without"
           << " RGW_ATTR_ETAG. Proceeding with unconditional delete." << dendl;
@@ -782,7 +783,8 @@ private:
     if (lock_info.ret == 0) {
       lock_body_t existing_lock;
       if (!existing_lock.from_json_str(lock_info.body)) {
-        ldpp_dout(this, 1) << "ERROR: failed to parse lock body for " << bucket_name << "." << index_name << dendl;
+        ldpp_dout(this, 1) << "ERROR: failed to parse lock body for "
+            << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name) << dendl;
         return {};
       }
       auto now = std::chrono::duration_cast<std::chrono::seconds>(
@@ -826,8 +828,8 @@ private:
       return {};
     }
     // genuine failure to create the lock object.
-    ldpp_dout(this, 0) << "ERROR: failed to acquire lock for " << bucket_name
-        << "." << index_name << " ret=" << ret << dendl;
+    ldpp_dout(this, 0) << "ERROR: failed to acquire lock for " << json_stream_escaper(bucket_name)
+        << "." << json_stream_escaper(index_name) << " ret=" << ret << dendl;
     return {.ret = ret};
   }
 
@@ -858,7 +860,8 @@ private:
     // step 2: verify ownership
     lock_body_t existing_lock;
     if (!existing_lock.from_json_str(lock_info.body)) {
-      ldpp_dout(this, 1) << "ERROR: failed to parse lock body for " << bucket_name << "." << index_name << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to parse lock body for "
+          << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name) << dendl;
       return;
     }
     if (existing_lock.token != token) {
@@ -876,8 +879,8 @@ private:
       ldpp_dout(this, 5) << "INFO: lock for " << bucket_name << "." << index_name
           << " was reclaimed between read and delete, not releasing" << dendl;
     } else if (ret < 0 && ret != -ENOENT) {
-      ldpp_dout(this, 1) << "ERROR: failed to release lock for " << bucket_name
-          << "." << index_name << " ret=" << ret << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to release lock for " << json_stream_escaper(bucket_name)
+          << "." << json_stream_escaper(index_name) << " ret=" << ret << dendl;
     }
   }
 
@@ -982,7 +985,7 @@ private:
       StorageMode mode;
       if (int r = get_bucket_storage_mode(this, driver, table_name.ns, bucket_name, mode, null_yield); r < 0) {
         ldpp_dout(this, 1) << "ERROR: failed to read vector bucket storage mode for "
-            << bucket_name << ": " << r << dendl;
+            << json_stream_escaper(bucket_name) << ": " << r << dendl;
         return r;
       }
       backend_config.storage_mode = mode;
@@ -1020,12 +1023,13 @@ private:
     auto stats_result = get_vector_index_stats(table);
     if (!stats_result) {
       ldpp_dout(this, 1) << "ERROR: failed to get index stats for "
-          << bucket_name << "." << index_name << dendl;
+          << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name) << dendl;
       return -EIO;
     }
     const auto& vector_index_status = *stats_result;
 
-    ldpp_dout(this, 1) << "INFO: index stats for " << bucket_name << "." << index_name
+    ldpp_dout(this, 1) << "INFO: index stats for "
+        << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name)
         << ": indexed=" << vector_index_status.num_indexed_rows
         << " unindexed=" << vector_index_status.num_unindexed_rows
         << " num_indices=" << vector_index_status.num_indices << dendl;
@@ -1081,7 +1085,8 @@ private:
     bool delete_rebuild = evaluate_delete_rebuild("pre-check");
 
     if (!insert_rebuild && !delete_rebuild) {
-      ldpp_dout(this, 1) << "INFO: " << bucket_name << "." << index_name
+      ldpp_dout(this, 1) << "INFO: "
+          << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name)
           << " below rebuild thresholds, skipping" << dendl;
       return RESULT_SKIPPED;
     }
@@ -1102,7 +1107,8 @@ private:
         // perf counter) instead of silently skipping, so operators can see that the
         // index is not being rebuilt. The daemon keeps serving every other table.
         ldpp_dout(this, 0) << "ERROR: s3vectors background rebuild cannot access lock "
-            "storage for " << bucket_name << "." << index_name << " (ret="
+            "storage for "
+            << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name) << " (ret="
             << lock_result.ret << "); index will NOT be rebuilt until resolved" << dendl;
         record_event(rebuild_event_t::Type::LOCK_BUCKET_LOAD_FAIL,
                      table_name.ns.name(), bucket_name, index_name);
@@ -1150,7 +1156,8 @@ private:
     // and we can skip a now-redundant delete-only rebuild. (An insert-triggered
     // rebuild proceeds regardless — it re-indexes live rows and clears ghosts.)
     if (delete_rebuild && !insert_rebuild && !evaluate_delete_rebuild("under-lock")) {
-      ldpp_dout(this, 1) << "INFO: " << bucket_name << "." << index_name
+      ldpp_dout(this, 1) << "INFO: "
+          << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name)
           << " delete ratio dropped under lock (another instance compacted), "
              "skipping" << dendl;
       return RESULT_SKIPPED;
@@ -1162,7 +1169,7 @@ private:
 
     // step 10: run the vector index build
     ldpp_dout(this, 1) << "INFO: starting vector index build for "
-        << bucket_name << "." << index_name
+        << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name)
         << " (unindexed=" << vector_index_status.num_unindexed_rows
         << ", insert_rebuild=" << insert_rebuild
         << ", delete_rebuild=" << delete_rebuild << ")" << dendl;
@@ -1181,27 +1188,27 @@ private:
 
     if (lock_lost) {
       ldpp_dout(this, 1) << "WARNING: lock was lost during build for "
-          << bucket_name << "." << index_name << dendl;
+          << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name) << dendl;
     }
 
     if (build_ret == 0) {
       auto post_stats = get_vector_index_stats(table);
       if (post_stats) {
         ldpp_dout(this, 1) << "INFO: vector index build complete for "
-            << bucket_name << "." << index_name
+            << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name)
             << " (indexed=" << post_stats->num_indexed_rows
             << ", unindexed=" << post_stats->num_unindexed_rows << ")" << dendl;
       } else {
         ldpp_dout(this, 1) << "INFO: vector index build complete for "
-            << bucket_name << "." << index_name << dendl;
+            << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name) << dendl;
       }
     } else if (build_ret == -ENOTSUP) {
       ldpp_dout(this, 1) << "WARNING: vector index build not possible for "
-          << bucket_name << "." << index_name
+          << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name)
           << " (permanent error, not retrying)" << dendl;
     } else {
       ldpp_dout(this, 1) << "ERROR: vector index build FAILED for "
-          << bucket_name << "." << index_name
+          << json_stream_escaper(bucket_name) << "." << json_stream_escaper(index_name)
           << " (transient error, will retry)" << dendl;
       restore_pending(table_name);
     }
@@ -1272,7 +1279,7 @@ private:
               std::rethrow_exception(eptr);
             } catch (const std::exception& e) {
               ldpp_dout(this, 0) << "ERROR: lock refresh coroutine exception for "
-                  << name.bucket << "." << name.index << ": " << e.what() << dendl;
+                  << json_stream_escaper(name.bucket) << "." << json_stream_escaper(name.index) << ": " << e.what() << dendl;
             }
           });
     }
@@ -1322,12 +1329,12 @@ private:
       // lock_lost: another instance reclaimed the lock (stolen) while we were refreshing it. mark it lost so the build can skip metadata updates.
       lock.lock_lost = true;
       ldpp_dout(this, 1) << "WARNING: lock lost (stolen) for "
-          << name.bucket << "." << name.index
+          << json_stream_escaper(name.bucket) << "." << json_stream_escaper(name.index)
           << " during active build" << dendl;
       record_event(rebuild_event_t::Type::LOCK_LOST, name.ns.name(), name.bucket, name.index);
     } else {
       ldpp_dout(this, 1) << "WARNING: failed to refresh lock for "
-          << name.bucket << "." << name.index
+          << json_stream_escaper(name.bucket) << "." << json_stream_escaper(name.index)
           << " (ret=" << result.ret << "), will retry" << dendl;
       record_event(rebuild_event_t::Type::LOCK_REFRESH_FAIL, name.ns.name(), name.bucket, name.index);
     }
@@ -1403,7 +1410,8 @@ private:
                 session = lancedb_session_new(options);
               }
               if (!session) {
-                ldpp_dout(this, 1) << "ERROR: failed to create session for bucket: " << session_name.second <<
+                ldpp_dout(this, 1) << "ERROR: failed to create session for bucket: "
+                    << json_stream_escaper(session_name.second) <<
                   " of namespace: " << session_name.first << dendl;
                 return;
               }
@@ -1526,7 +1534,7 @@ private:
                               active_rebuild_count.fetch_add(1, std::memory_order_relaxed) + 1);
 
           ldpp_dout(this, 1) << "INFO: spawning rebuild coroutine for "
-              << name.bucket << "." << name.index
+              << json_stream_escaper(name.bucket) << "." << json_stream_escaper(name.index)
               << " (active_rebuilds=" << active_rebuild_count.load(std::memory_order_relaxed)
               << "/" << max_concurrent << ")" << dendl;
 
@@ -1560,11 +1568,12 @@ private:
                     std::memory_order_relaxed);
               }
             } else if (rc < 0) {
-              ldpp_dout(this, 1) << "ERROR: failed to process table: " << table_name.bucket
-                  << "." << table_name.index << " with error code: " << rc << dendl;
+              ldpp_dout(this, 1) << "ERROR: failed to process table: "
+                  << json_stream_escaper(table_name.bucket)
+                  << "." << json_stream_escaper(table_name.index) << " with error code: " << rc << dendl;
             }
             ldpp_dout(this, 1) << "INFO: rebuild coroutine finished for "
-                << table_name.bucket << "." << table_name.index
+                << json_stream_escaper(table_name.bucket) << "." << json_stream_escaper(table_name.index)
                 << " (active_rebuilds=" << active_rebuild_count.load(std::memory_order_relaxed)
                 << ", rc=" << rc << ")" << dendl;
             const int duration_ms = static_cast<int>(
@@ -1583,7 +1592,7 @@ private:
                 std::rethrow_exception(eptr);
               } catch (const std::exception& e) {
                 ldpp_dout(this, 0) << "ERROR: rebuild coroutine exception for "
-                    << table_name.bucket << "." << table_name.index
+                    << json_stream_escaper(table_name.bucket) << "." << json_stream_escaper(table_name.index)
                     << ": " << e.what() << dendl;
               }
               restore_pending(table_name);

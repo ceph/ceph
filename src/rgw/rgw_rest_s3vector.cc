@@ -9,6 +9,7 @@
 #include "rgw_zone.h"
 #include "common/async/yield_context.h"
 #include "common/ceph_json.h"
+#include "common/escape.h"
 #include "rgw_arn.h"
 #include "rgw_account.h"
 #include "rgw_zone.h"
@@ -92,7 +93,8 @@ protected:
     try {
       decode_json_obj(rest_config, &parser);
     } catch (const JSONDecoder::err& e) {
-      ldpp_dout(this, 1) << "ERROR: failed to decode JSON s3vector payload: " << e.what() << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to decode JSON s3vector payload: "
+          << json_stream_escaper(e.what()) << dendl;
       return -EINVAL;
     }
 
@@ -186,7 +188,8 @@ protected:
       try {
         bucket_acl.decode(iter);
       } catch (buffer::error&) {
-        ldpp_dout(this, 0) << "ERROR: could not decode bucket ACL for " << bucket_name << dendl;
+        ldpp_dout(this, 0) << "ERROR: could not decode bucket ACL for "
+            << json_stream_escaper(bucket_name) << dendl;
         return -EIO;
       }
     } else {
@@ -216,7 +219,8 @@ protected:
       if (ret == -ENOENT) {
         rgw::s3vector::notify_session_delete(this, bucket_ns, bucket_id.name);
       }
-      ldpp_dout(this, 1) << "ERROR: failed to load s3vector bucket " << bucket_id << ". error: " << ret << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to load s3vector bucket "
+          << json_stream_escaper(bucket_id.get_key()) << ". error: " << ret << dendl;
       return ret;
     }
 
@@ -240,7 +244,7 @@ protected:
           s->cct, s->bucket_attrs, bucket_ns.name());
     } catch (const std::exception& e) {
       ldpp_dout(this, 0) << "ERROR: failed to read vector bucket policy: "
-                         << e.what() << dendl;
+                         << json_stream_escaper(e.what()) << dendl;
       return -EACCES;
     }
     return 0;
@@ -445,7 +449,8 @@ private:
       return;
     }
     if (ret != -ENOENT) {
-      ldpp_dout(this, 1) << "ERROR: failed to load s3vector bucket " << bucket_id << ". error: " << ret << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to load s3vector bucket "
+          << json_stream_escaper(bucket_id.get_key()) << ". error: " << ret << dendl;
       op_ret = ret;
       return;
     }
@@ -467,7 +472,8 @@ private:
     if (vector_storage) {
       op_ret = create_bucket_entity(mode, vector_storage, y);
       if (op_ret < 0) {
-        ldpp_dout(this, 1) << "ERROR: failed to create s3vector bucket " << bucket_id << ". error: " << op_ret << dendl;
+        ldpp_dout(this, 1) << "ERROR: failed to create s3vector bucket "
+            << json_stream_escaper(bucket_id.get_key()) << ". error: " << op_ret << dendl;
         return;
       }
     }
@@ -476,12 +482,14 @@ private:
     // leaves no bucket behind.
     op_ret = rgw::s3vector::create_vector_bucket(configuration, driver, bucket_ns, this, y);
     if (op_ret < 0) {
-      ldpp_dout(this, 1) << "ERROR: failed to initialize the backend of s3vector bucket " << bucket_id <<
+      ldpp_dout(this, 1) << "ERROR: failed to initialize the backend of s3vector bucket "
+          << json_stream_escaper(bucket_id.get_key()) <<
         ". error: " << op_ret << dendl;
       // Roll back the native bucket created by this request.
       if (vector_storage) {
         if (const int r = vector_bucket->remove(this, true, y); r < 0) {
-          ldpp_dout(this, 1) << "WARNING: failed to roll back s3vector bucket " << bucket_id
+          ldpp_dout(this, 1) << "WARNING: failed to roll back s3vector bucket "
+              << json_stream_escaper(bucket_id.get_key())
             << " after backend failure. error: " << r << dendl;
         }
       }
@@ -491,7 +499,8 @@ private:
     if (!vector_storage) {
       op_ret = create_bucket_entity(mode, vector_storage, y);
       if (op_ret < 0) {
-        ldpp_dout(this, 1) << "ERROR: failed to create s3vector bucket " << bucket_id << ". error: " << op_ret << dendl;
+        ldpp_dout(this, 1) << "ERROR: failed to create s3vector bucket "
+            << json_stream_escaper(bucket_id.get_key()) << ". error: " << op_ret << dendl;
         return;
       }
     }
@@ -623,7 +632,8 @@ private:
     op_ret = vector_bucket->remove(this, false, y);
     if (op_ret < 0) {
       const rgw_bucket bucket_id(bucket_ns.name(), configuration.rest_config.vector_bucket_name);
-      ldpp_dout(this, 1) << "ERROR: failed to delete s3vector bucket " << bucket_id << ". error: " << op_ret << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to delete s3vector bucket "
+          << json_stream_escaper(bucket_id.get_key()) << ". error: " << op_ret << dendl;
     }
   }
 };
@@ -1050,7 +1060,8 @@ private:
       if (op_ret == -ENOENT) {
         rgw::s3vector::notify_session_delete(this, bucket_ns, bucket_id.name);
       }
-      ldpp_dout(this, 1) << "ERROR: failed to load s3vector bucket " << bucket_id << ". error: " << op_ret << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to load s3vector bucket "
+          << json_stream_escaper(bucket_id.get_key()) << ". error: " << op_ret << dendl;
     }
   }
 
@@ -1159,7 +1170,8 @@ private:
       if (op_ret == -ENOENT) {
         rgw::s3vector::notify_session_delete(this, bucket_ns, bucket_id.name);
       }
-      ldpp_dout(this, 1) << "ERROR: failed to load s3vector bucket " << bucket_id << ". error: " << op_ret << dendl;
+      ldpp_dout(this, 1) << "ERROR: failed to load s3vector bucket "
+          << json_stream_escaper(bucket_id.get_key()) << ". error: " << op_ret << dendl;
       return;
     }
     op_ret = rgw::s3vector::get_index_stats(configuration, driver, s->user.get(), bucket_ns, this, y, reply);
@@ -1465,7 +1477,8 @@ private:
     if (!configuration.rest_config.filter.empty()) {
       filter_parser.emplace();
       if (!filter_parser->parse(configuration.rest_config.filter.c_str(), configuration.rest_config.filter.size())) {
-        ldpp_dout(this, 1) << "ERROR: failed to parse filter JSON: " << configuration.rest_config.filter << dendl;
+        ldpp_dout(this, 1) << "ERROR: failed to parse filter JSON: "
+            << json_stream_escaper(configuration.rest_config.filter) << dendl;
         return -EINVAL;
       }
     }
