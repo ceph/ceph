@@ -2524,6 +2524,283 @@ TEST_F(PeeringStateTest, BackfillTooFullInRepWaitBackfillReserved) {
   EXPECT_TRUE(get_listener(acting[1])->recovery_space_unreserved);
 }
 
+// An OSD is marked full while the primary is waiting for the recovery
+// reservations. See https://tracker.ceph.com/issues/85777
+class RecoveryTooFullTest : public PeeringStateTest {
+protected:
+  static constexpr int primary = 0;
+  static constexpr int granted_replica = 1;
+  static constexpr int recovering_replica = 2;
+
+  const std::string active{"Started/Primary/Active/"};
+  const std::string replica_active{"Started/ReplicaActive/"};
+
+  const std::string& state_of(int osd)
+  {
+    return get_listener(osd)->last_state_entered;
+  }
+
+  // Get to the point where osd.2 needs log-based recovery, with osd
+  // 'stalled_osd' having its events (specifically - the reservation grants)
+  // held. Then release the held events one by one, until that OSD is in 'state'.
+  void peer_until(int stalled_osd, const std::string& state)
+  {
+    create_rep_pool();
+    test_create_peering_state();
+    test_init();
+    test_event_initialize();
+    test_append_log_entry(ss_all, ss({0, 1}));
+    get_listener(stalled_osd)->inject_event_stall = true;
+    test_event_advance_map();
+    test_event_activate_map();
+    dispatch_all();
+    new_epoch(); // for wait_upthru
+    test_event_advance_map();
+    test_event_activate_map();
+    dispatch_all();
+    while (state_of(stalled_osd) != state) {
+      ASSERT_TRUE(dispatch_events(stalled_osd, true, 1))
+        << fmt::format("stuck in {}", state_of(stalled_osd));
+      dispatch_all();
+    }
+    // the grant itself
+    ASSERT_EQ(get_listener(stalled_osd)->stalled_events.size(), 1);
+  }
+
+  // Note: a second call clears the flag (new_state is XORed into the state)
+  void toggle_full(int osd)
+  {
+    OSDMap::Incremental inc(osdmap->get_epoch() + 1);
+    inc.fsid = osdmap->get_fsid();
+    inc.new_state[osd] = CEPH_OSD_FULL;
+    apply_incremental(inc);
+  }
+
+  void process_map()
+  {
+    test_event_advance_map();
+    test_event_activate_map();
+  }
+
+  void verify_toofull()
+  {
+    auto ps = get_ps(primary);
+    EXPECT_EQ(state_of(primary), active + "NotRecovering");
+    EXPECT_TRUE(ps->state_test(PG_STATE_RECOVERY_TOOFULL));
+    EXPECT_FALSE(ps->state_test(PG_STATE_RECOVERY_WAIT));
+    EXPECT_TRUE(get_listener(primary)->io_reservation_cancelled);
+    EXPECT_FALSE(get_listener(primary)->recovery_reserved);
+  }
+
+  // Handle just the scheduled DoRecovery, still holding the older events
+  void retry_recovery()
+  {
+    auto& stalled = get_listener(primary)->stalled_events;
+    ASSERT_FALSE(stalled.empty());
+    auto evt = stalled.back();
+    stalled.pop_back();
+    deliver_peering_event(primary, evt);
+  }
+
+  // The OSD is no longer full. The next retry should succeed.
+  void verify_retry_recovers(int full_osd)
+  {
+    toggle_full(full_osd);
+    process_map();
+    dispatch_all();
+    EXPECT_EQ(state_of(primary), active + "NotRecovering");
+
+    get_listener(primary)->inject_event_stall = false;
+    get_listener(recovering_replica)->inject_event_stall = false;
+    // the scheduled DoRecovery
+    ASSERT_EQ(get_listener(primary)->stalled_events.size(), 1);
+    dispatch_events(primary, true);
+    dispatch_all();
+    verify_primary_active_recovering(primary);
+    EXPECT_FALSE(get_ps(primary)->state_test(PG_STATE_RECOVERY_TOOFULL));
+    EXPECT_FALSE(get_ps(primary)->state_test(PG_STATE_RECOVERY_WAIT));
+    EXPECT_EQ(state_of(granted_replica), replica_active + "RepRecovering");
+    EXPECT_EQ(state_of(recovering_replica), replica_active + "RepRecovering");
+  }
+};
+
+TEST_F(RecoveryTooFullTest, WaitLocalRecoveryReserved) {
+  ASSERT_NO_FATAL_FAILURE(
+    peer_until(primary, active + "WaitLocalRecoveryReserved"));
+  EXPECT_TRUE(get_ps(primary)->state_test(PG_STATE_RECOVERY_WAIT));
+
+  // a new map, but no OSD is full
+  new_epoch(true);
+  process_map();
+  dispatch_all();
+  EXPECT_EQ(state_of(primary), active + "WaitLocalRecoveryReserved");
+
+  toggle_full(recovering_replica);
+  process_map();
+  dispatch_all();
+  verify_toofull();
+
+  // the local grant was already on its way when cancelled
+  dispatch_events(primary, true, 1);
+  dispatch_all();
+  verify_toofull();
+
+  verify_retry_recovers(recovering_replica);
+}
+
+TEST_F(RecoveryTooFullTest, WaitRemoteRecoveryReserved) {
+  ASSERT_NO_FATAL_FAILURE(
+    peer_until(recovering_replica, replica_active + "RepWaitRecoveryReserved"));
+  EXPECT_EQ(state_of(primary), active + "WaitRemoteRecoveryReserved");
+  EXPECT_EQ(state_of(granted_replica), replica_active + "RepRecovering");
+
+  // the primary itself is the full one
+  toggle_full(primary);
+  process_map();
+  dispatch_all();
+  verify_toofull();
+
+  // both the granted and the still queued requests must be released
+  for (auto osd : {granted_replica, recovering_replica}) {
+    EXPECT_EQ(state_of(osd), replica_active + "RepNotRecovering");
+    EXPECT_TRUE(get_listener(osd)->remote_recovery_reservation_cancelled);
+  }
+
+  // the replica's reserver has granted the request before it was cancelled
+  dispatch_events(recovering_replica, true);
+  dispatch_all();
+  EXPECT_EQ(state_of(recovering_replica), replica_active + "RepNotRecovering");
+  verify_toofull();
+
+  verify_retry_recovers(primary);
+}
+
+// The replica's GRANT message crosses the primary's RELEASE
+TEST_F(RecoveryTooFullTest, GrantCrossesRelease) {
+  ASSERT_NO_FATAL_FAILURE(
+    peer_until(recovering_replica, replica_active + "RepWaitRecoveryReserved"));
+  dispatch_events(recovering_replica, true);
+  EXPECT_EQ(state_of(recovering_replica), replica_active + "RepRecovering");
+  EXPECT_EQ(state_of(primary), active + "WaitRemoteRecoveryReserved");
+
+  toggle_full(recovering_replica);
+  process_map();
+  verify_toofull();
+  // deliver the GRANT, then the RELEASE
+  EXPECT_TRUE(dispatch_cluster_messages(recovering_replica, primary));
+  verify_toofull();
+  dispatch_all();
+  EXPECT_EQ(state_of(recovering_replica), replica_active + "RepNotRecovering");
+
+  verify_retry_recovers(recovering_replica);
+}
+
+// In the following tests, a grant for a cancelled request is only handled
+// after the next attempt has started. It must not be mistaken for a grant of
+// the new request.
+
+TEST_F(RecoveryTooFullTest, LateLocalGrant) {
+  ASSERT_NO_FATAL_FAILURE(
+    peer_until(primary, active + "WaitLocalRecoveryReserved"));
+  toggle_full(recovering_replica);
+  process_map();
+  verify_toofull();
+  toggle_full(recovering_replica);
+  process_map();
+  ASSERT_NO_FATAL_FAILURE(retry_recovery());
+  EXPECT_EQ(state_of(primary), active + "WaitLocalRecoveryReserved");
+  ASSERT_EQ(get_listener(primary)->stalled_events.size(), 2);
+
+  // the late grant
+  dispatch_events(primary, true, 1);
+  dispatch_all();
+  EXPECT_EQ(state_of(primary), active + "WaitLocalRecoveryReserved");
+  // the current one
+  dispatch_events(primary, true, 1);
+  dispatch_all();
+  verify_primary_active_recovering(primary);
+}
+
+TEST_F(RecoveryTooFullTest, LateGrantMessage) {
+  ASSERT_NO_FATAL_FAILURE(
+    peer_until(recovering_replica, replica_active + "RepWaitRecoveryReserved"));
+  dispatch_events(recovering_replica, true);
+  auto& messages = get_listener(recovering_replica)->messages;
+  auto late_grant = std::move(messages);
+  messages.clear();
+  toggle_full(recovering_replica);
+  process_map();
+  dispatch_all();
+  verify_toofull();
+
+  toggle_full(recovering_replica);
+  process_map();
+  dispatch_all();
+  get_listener(granted_replica)->inject_event_stall = true;
+  ASSERT_NO_FATAL_FAILURE(retry_recovery());
+  dispatch_all();
+  EXPECT_EQ(state_of(primary), active + "WaitRemoteRecoveryReserved");
+  EXPECT_EQ(state_of(granted_replica),
+            replica_active + "RepWaitRecoveryReserved");
+
+  messages = std::move(late_grant);
+  EXPECT_TRUE(dispatch_cluster_messages(recovering_replica, primary));
+  dispatch_all();
+  // the primary is still waiting for the first replica
+  EXPECT_EQ(state_of(primary), active + "WaitRemoteRecoveryReserved");
+  EXPECT_EQ(state_of(recovering_replica), replica_active + "RepNotRecovering");
+
+  dispatch_events(granted_replica, true);
+  dispatch_all();
+  EXPECT_EQ(state_of(primary), active + "WaitRemoteRecoveryReserved");
+  dispatch_events(recovering_replica, true);
+  dispatch_all();
+  verify_primary_active_recovering(primary);
+}
+
+TEST_F(RecoveryTooFullTest, LateGrantInReplica) {
+  ASSERT_NO_FATAL_FAILURE(
+    peer_until(recovering_replica, replica_active + "RepWaitRecoveryReserved"));
+  toggle_full(recovering_replica);
+  process_map();
+  dispatch_all();
+  verify_toofull();
+  toggle_full(recovering_replica);
+  process_map();
+  dispatch_all();
+  ASSERT_NO_FATAL_FAILURE(retry_recovery());
+  dispatch_all();
+  EXPECT_EQ(state_of(recovering_replica),
+            replica_active + "RepWaitRecoveryReserved");
+  ASSERT_EQ(get_listener(recovering_replica)->stalled_events.size(), 2);
+
+  // the late grant
+  dispatch_events(recovering_replica, true, 1);
+  dispatch_all();
+  EXPECT_EQ(state_of(recovering_replica),
+            replica_active + "RepWaitRecoveryReserved");
+  EXPECT_EQ(state_of(primary), active + "WaitRemoteRecoveryReserved");
+  // the current one
+  dispatch_events(recovering_replica, true, 1);
+  dispatch_all();
+  verify_primary_active_recovering(primary);
+}
+
+// The map that marks an OSD as full also starts a new interval
+TEST_F(RecoveryTooFullTest, FullInNewInterval) {
+  ASSERT_NO_FATAL_FAILURE(
+    peer_until(primary, active + "WaitLocalRecoveryReserved"));
+  get_listener(primary)->inject_event_stall = false;
+
+  toggle_full(recovering_replica);
+  modify_up_acting(1, 9);
+  test_create_peering_state(9, 1);
+  test_init(9);
+  test_event_initialize(9);
+  test_peering();
+  verify_toofull();
+}
+
 
 // ============================================================================
 // Tests for bug fixes

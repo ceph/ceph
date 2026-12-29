@@ -190,6 +190,106 @@ function TEST_recovery_test_simple() {
 }
 
 
+# The number of recovery reservations (held or queued) in an OSD
+function count_reservations() {
+    local osd=$1
+    ceph tell osd.$osd dump_recovery_reservations | \
+        jq '[.. | objects | select(has("item")) | .item] | length'
+}
+
+
+# Wait for an OSD to have the specified number of recovery reservations
+function wait_for_reservations() {
+    local osd=$1
+    local expected=$2
+    local -a delays=($(get_timeout_delays 30 .1))
+    local -i loop=0
+
+    while test "$(count_reservations $osd)" != "$expected" ; do
+        if (( $loop >= ${#delays[*]} )) ; then
+            ceph tell osd.$osd dump_recovery_reservations
+            return 1
+        fi
+        sleep ${delays[$loop]}
+        loop+=1
+    done
+}
+
+
+# Mark an OSD as full while a PG is waiting for its recovery reservations.
+# The PG should give up on its reservations and become recovery_toofull, then
+# recover once the OSD is no longer full.
+#
+# $2: the role ("primary" or "replica") of the OSD that does not grant
+#     reservations. This determines whether the PG is waiting for its local or
+#     for its remote reservation.
+function recovery_toofull_while_waiting() {
+    local dir=$1
+    local blocking=$2
+    local poolname=${poolprefix}1
+    local OSDS=2
+
+    run_mon $dir a || return 1
+    run_mgr $dir x || return 1
+    for osd in $(seq 0 $(expr $OSDS - 1))
+    do
+      run_osd $dir $osd --osd_recovery_retry_interval=5 || return 1
+    done
+
+    create_pool $poolname 1 1
+    ceph osd pool set $poolname size 1 --yes-i-really-mean-it || return 1
+    wait_for_clean || return 1
+    dd if=/dev/urandom of=$dir/datafile bs=1024 count=5
+    for o in $(seq 1 20)
+    do
+      rados -p $poolname put obj$o $dir/datafile || return 1
+    done
+
+    local primary=$(get_primary $poolname obj1)
+    local replica=$(expr 1 - $primary)
+    local blocker=${!blocking}
+
+    # no reservation is granted if below this priority
+    ceph tell osd.$blocker config set osd_min_recovery_priority 255 || return 1
+    ceph osd pool set $poolname size 2 || return 1
+    wait_for_state recovery_wait 60 || return 1
+    # (the PG is already in recovery_wait before the replica gets the request)
+    wait_for_reservations $blocker 1 || return 1
+
+    # full only after the PG has started waiting
+    ceph tell osd.$replica injectfull full || return 1
+    wait_for_health OSD_FULL || return 1
+    wait_for_state recovery_toofull 60 || return 1
+    test "$(get_num_in_state recovery_wait)" = "0" || return 1
+    for osd in $primary $replica
+    do
+      wait_for_reservations $osd 0 || return 1
+    done
+
+    # Still full: no recovery, even if the reservations are now available
+    ceph tell osd.$blocker config set osd_min_recovery_priority 0 || return 1
+    sleep 10
+    flush_pg_stats || return 1
+    test "$(get_num_in_state recovery_toofull)" = "1" || return 1
+
+    ceph tell osd.$replica injectfull none || return 1
+    wait_for_clean || return 1
+
+    delete_pool $poolname
+    kill_daemons $dir || return 1
+}
+
+
+function TEST_recovery_toofull_waiting_for_local() {
+    recovery_toofull_while_waiting $1 primary || return 1
+}
+
+
+function TEST_recovery_toofull_waiting_for_remote() {
+    recovery_toofull_while_waiting $1 replica || return 1
+}
+
+
 main osd-recovery-space "$@"
 
 # Local Variables:
