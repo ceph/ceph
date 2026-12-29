@@ -4568,12 +4568,14 @@ void Objecter::_finish_op(Op *op, int r)
     _session_op_remove(op->session, op);
   }
 
-  logger->dec(l_osdc_op_active);
+  if (op->inflight_accounted) {
+    logger->dec(l_osdc_op_active);
+    ceph_assert(inflight_ops > 0);
+    inflight_ops--;
+    op->inflight_accounted = false;
+  }
 
   ceph_assert(check_latest_map_ops.find(op->tid) == check_latest_map_ops.end());
-
-  ceph_assert(inflight_ops > 0);
-  inflight_ops--;
 
   op->put();
 }
