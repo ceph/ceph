@@ -831,6 +831,21 @@ struct MessageFrame : public Frame<MessageFrame,
     return f;
   }
 
+  static MessageFrame Encode(const ceph_msg_header2 &msg_header,
+                             ceph::bufferlist &&front,
+                             ceph::bufferlist &&middle,
+                             ceph::bufferlist &&data) {
+    MessageFrame f;
+    f.segments[SegmentIndex::Msg::HEADER].append(
+        reinterpret_cast<const char*>(&msg_header), sizeof(msg_header));
+
+    f.segments[SegmentIndex::Msg::FRONT] = std::move(front);
+    f.segments[SegmentIndex::Msg::MIDDLE] = std::move(middle);
+    f.segments[SegmentIndex::Msg::DATA] = std::move(data);
+
+    return f;
+  }
+
   static MessageFrame Decode(segment_bls_t& recv_segments) {
     MessageFrame f;
     // transfer segments' bufferlists. If a MessageFrame contains less

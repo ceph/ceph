@@ -93,7 +93,7 @@ IOHandler::sweep_out_pending_msgs_to_sent(
 
   if (unlikely(require_keepalive)) {
     auto keepalive_frame = KeepAliveFrame::Encode();
-    bl.append(frame_assembler->get_buffer(keepalive_frame));
+    bl.claim_append(frame_assembler->get_buffer(keepalive_frame));
 #ifdef UNIT_TESTS_BUILT
     auto tag = KeepAliveFrame::tag;
     tags.push_back(tag);
@@ -102,7 +102,7 @@ IOHandler::sweep_out_pending_msgs_to_sent(
 
   if (unlikely(maybe_keepalive_ack.has_value())) {
     auto keepalive_ack_frame = KeepAliveFrameAck::Encode(*maybe_keepalive_ack);
-    bl.append(frame_assembler->get_buffer(keepalive_ack_frame));
+    bl.claim_append(frame_assembler->get_buffer(keepalive_ack_frame));
 #ifdef UNIT_TESTS_BUILT
     auto tag = KeepAliveFrameAck::tag;
     tags.push_back(tag);
@@ -111,7 +111,7 @@ IOHandler::sweep_out_pending_msgs_to_sent(
 
   if (require_ack && num_msgs == 0u) {
     auto ack_frame = AckFrame::Encode(in_seq);
-    bl.append(frame_assembler->get_buffer(ack_frame));
+    bl.claim_append(frame_assembler->get_buffer(ack_frame));
 #ifdef UNIT_TESTS_BUILT
     auto tag = AckFrame::tag;
     tags.push_back(tag);
@@ -140,11 +140,21 @@ IOHandler::sweep_out_pending_msgs_to_sent(
                              footer.flags,      header.compat_version,
                              header.reserved};
 
-    auto message = MessageFrame::Encode(header2,
-        msg->get_payload(), msg->get_middle(), msg->get_data());
     logger().debug("{} --> #{} === {} ({})",
 		   conn, msg->get_seq(), *msg, msg->get_type());
-    bl.append(frame_assembler->get_buffer(message));
+    // For lossy connections, msg is discarded right after this loop (never
+    // queued in out_sent_msgs for retransmission), so move its segment
+    // bufferlists directly into MessageFrame to avoid cloning every ptr_node.
+    auto message = (conn.policy.lossy && !msg->has_byte_throttler())
+      ? MessageFrame::Encode(header2,
+                             std::move(msg->get_payload()),
+                             std::move(msg->get_middle()),
+                             std::move(msg->get_data()))
+      : MessageFrame::Encode(header2,
+                             msg->get_payload(),
+                             msg->get_middle(),
+                             msg->get_data());
+    bl.claim_append(frame_assembler->get_buffer(message));
 #ifdef UNIT_TESTS_BUILT
     auto tag = MessageFrame::tag;
     tags.push_back(tag);

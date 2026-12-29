@@ -385,6 +385,9 @@ public:
   void set_byte_throttler(ThrottleInterface *t) {
     byte_throttler = t;
   }
+  bool has_byte_throttler() const {
+    return byte_throttler != nullptr;
+  }
   void set_message_throttler(ThrottleInterface *t) {
     msg_throttler = t;
   }
