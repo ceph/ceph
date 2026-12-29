@@ -2171,6 +2171,54 @@ TEST_F(PeeringStateTest, PoolMigrationDeferWhileDraining) {
                get_ps(acting[0])->get_current_state());
 }
 
+// A revoked reservation must wait before re-requesting, and must not resume
+// before the listener has drained any copies still in flight.
+TEST_F(PeeringStateTest, PoolMigrationRevoked) {
+  dout(0) << "== PoolMigrationRevoked ==" << dendl;
+  migrate_to_ec_pool_source();
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+  EXPECT_TRUE(get_listener(acting[0])->pool_migration_source_reserved);
+  get_ps(acting[0])->state_set(PG_STATE_MIGRATING);
+  get_ps(acting[0])->state_clear(PG_STATE_MIGRATION_TOOFULL);
+  get_ps(acting[0])->state_clear(PG_STATE_MIGRATION_WAIT);
+  verify_all_active_migrating(eversion_t(), eversion_t());
+
+  auto *l = get_listener(acting[0]);
+  const float delay = g_ceph_context->_conf.get_val<double>(
+    "osd_pool_migration_retry_interval");
+
+  // copies in flight: the listener drains them and resumes itself
+  l->pool_migration_drain_pending = true;
+  int scheduled = l->events_scheduled;
+  test_event_stop_pool_migration_revoked();
+  EXPECT_TRUE(l->pool_migration_source_suspended);
+  EXPECT_TRUE(get_ps(acting[0])->state_test(PG_STATE_MIGRATION_WAIT));
+  EXPECT_EQ(delay, l->pool_migration_resume_delay);
+  EXPECT_EQ(scheduled, l->events_scheduled);
+  EXPECT_STREQ("Started/Primary/Active/NotMigrating",
+               get_ps(acting[0])->get_current_state());
+
+  // the drain is done and the listener resumes: the source migrates again
+  l->pool_migration_drain_pending = false;
+  l->pool_migration_source_reserved = false;
+  test_event_do_pool_migration();
+  dispatch_all();
+  EXPECT_TRUE(l->pool_migration_source_reserved);
+  EXPECT_STREQ("Started/Primary/Active/MigratingSource",
+               get_ps(acting[0])->get_current_state());
+
+  // nothing in flight: the state machine schedules the retry itself
+  scheduled = l->events_scheduled;
+  test_event_stop_pool_migration_revoked();
+  EXPECT_EQ(delay, l->pool_migration_resume_delay);
+  EXPECT_EQ(scheduled + 1, l->events_scheduled);
+  EXPECT_STREQ("Started/Primary/Active/NotMigrating",
+               get_ps(acting[0])->get_current_state());
+}
+
 // Multi-OSD test of peering with pool migration too full
 TEST_F(PeeringStateTest, PoolMigrationTooFull) {
   dout(0) << "== PoolMigrationTooFull ==" << dendl;
