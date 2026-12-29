@@ -157,7 +157,7 @@ First release candidate
 - [ ] src/ceph_release: change type to `rc`
 - [ ] opt-in to all telemetry channels, generate telemetry reports, and verify no sensitive details (like pools names) are collected
 - [ ] check if new pool flags exist in pg_pool_t (osd/osd_types.h), and add them to telemetry's basic_pool_flags collection, in case they are not sensitive
-
+- [ ] generate new object corpus for encoding/decoding tests - see :doc:`corpus`
 
 First stable release
 ====================
@@ -166,7 +166,6 @@ First stable release
 - [ ] make sure that the tag commit has ``ReleaseNotes/release/vX.2.0.yaml``, and no note file and no ``prelude.yaml`` in ``ReleaseNotes/next/``. The step that makes the tag commit runs ``ReleaseNotes/generate-release-doc.py release vX.2.0``. See :ref:`dev-release-notes`.
 - [ ] after the tag, in one pull request to ``main``: copy ``ReleaseNotes/release/vX.2.0.yaml`` with ``ReleaseNotes/generate-release-doc.py import vX.2.0``, make ``ReleaseNotes/changelog/vX.2.0.yaml`` from git and the GitHub API with ``ReleaseNotes/generate-release-doc.py changelog vX.2.0`` (set ``GITHUB_TOKEN``), and add ``.. ceph-release-notes:: vX.2.0`` to ``doc/releases/<name>.rst``. See :ref:`dev-release-notes`.
 - [ ] in the branch of that pull request, make the e-mail text and the blog Markdown with ``generate ReleaseNotes/release/vX.2.0.yaml``. They show the changelog as the last section. See :ref:`dev-release-notes`.
-- [ ] generate new object corpus for encoding/decoding tests - see :doc:`corpus`
 - [ ] src/cephadm/cephadmlib/constants.py: update `LATEST_STABLE_RELEASE`
 - [ ] src/cephadm/cephadmlib/constants.py: set DEFAULT_IMAGE 'quay.io/ceph/ceph:vX' (e.g. v21 for Umbrella)
 - [ ] src/cephadm/cephadmlib/constants.py: set DEFAULT_IMAGE_IS_MAIN to False
