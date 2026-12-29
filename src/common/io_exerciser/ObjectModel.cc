@@ -168,6 +168,30 @@ void ObjectModel::applyIoOp(IoOp& op) {
       // Expanding via truncate leaves newly added blocks as 0 (zeroed).
     } break;
 
+    case OpType::AssertNotExists:
+      ceph_assert(!primary_created);
+      ceph_assert(writes.empty());
+      break;
+
+    case OpType::CompactOsds:
+      ceph_assert(reads.empty());
+      ceph_assert(writes.empty());
+      break;
+
+    case OpType::RemoveCreate:
+      ceph_assert(primary_created);
+      ceph_assert(reads.empty());
+      ceph_assert(writes.empty());
+      write_seeds.clear();
+      if (!delete_objects) {
+        const std::string new_primary_oid = primary_oid_base + "_" + std::to_string(++num_objects);
+        set_primary_oid(new_primary_oid);
+      }
+      primary_contents.resize(static_cast<RemoveCreateOp&>(op).size);
+      std::generate(primary_contents.begin(), primary_contents.end(),
+                    generate_random);
+      break;
+
     case OpType::Remove: {
       ceph_assert(primary_created);
       ceph_assert(reads.empty());

@@ -42,7 +42,10 @@ enum class OpType {
   InjectReadError,       // Op to tell OSD to inject read errors
   InjectWriteError,      // Op to tell OSD to inject write errors
   ClearReadErrorInject,  // Op to tell OSD to clear read error injects
-  ClearWriteErrorInject  // Op to tell OSD to clear write error injects
+  ClearWriteErrorInject, // Op to tell OSD to clear write error injects
+  AssertNotExists,       // Stat must fail with ENOENT
+  RemoveCreate,          // Remove and recreate the object in a single op
+  CompactOsds            // Compact the object's OSDs (a barrier)
 };
 
 enum class InjectOpType {
@@ -122,6 +125,12 @@ struct fmt::formatter<ceph::io_exerciser::OpType> {
         return fmt::format_to(ctx.out(), "ClearReadErrorInject");
       case ceph::io_exerciser::OpType::ClearWriteErrorInject:
         return fmt::format_to(ctx.out(), "ClearWriteErrorInject");
+      case ceph::io_exerciser::OpType::AssertNotExists:
+        return fmt::format_to(ctx.out(), "AssertNotExists");
+      case ceph::io_exerciser::OpType::RemoveCreate:
+        return fmt::format_to(ctx.out(), "RemoveCreate");
+      case ceph::io_exerciser::OpType::CompactOsds:
+        return fmt::format_to(ctx.out(), "CompactOsds");
       default:
         ceph_abort_msg("Unknown OpType");
         return fmt::format_to(ctx.out(), "Unknown OpType");

@@ -10,6 +10,7 @@
 #include "common/ceph_json.h"
 #include "common/io_exerciser/IoSequence.h"
 #include "common/json/OSDStructures.h"
+#include "crush/crush.h"
 #include "librados/librados_asio.h"
 
 #include <boost/asio/io_context.hpp>
@@ -111,6 +112,7 @@ bool RadosIo::readyForIoOp(IoOp& op) {
   switch (op.getOpType()) {
     case OpType::Done:
     case OpType::Barrier:
+    case OpType::CompactOsds:
       return outstanding_io == 0;
     default:
       return outstanding_io < threads;
@@ -187,6 +189,50 @@ void RadosIo::applyIoOp(IoOp& op) {
                               std::move(wop), 0, nullptr, remove_cb);
       break;
     }
+
+    case OpType::AssertNotExists: {
+      start_io();
+      librados::ObjectReadOperation rop;
+      rop.stat(nullptr, nullptr, nullptr);
+      auto stat_cb = [this, oid = primary_oid](boost::system::error_code ec,
+                                               version_t ver, bufferlist bl) {
+        if (ec != boost::system::errc::no_such_file_or_directory) {
+          std::cerr << "removed object " << oid << " still exists: "
+                    << ec.message() << std::endl;
+          ceph_abort_msg("removed object exists");
+        }
+        finish_io();
+      };
+      librados::async_operate(asio.get_executor(), io, primary_oid,
+                              std::move(rop), 0, nullptr, stat_cb);
+      break;
+    }
+
+    case OpType::RemoveCreate: {
+      bool remove = delete_objects;
+      if (!delete_objects) {
+        const std::string new_primary_oid = primary_oid_base + "_" + std::to_string(++num_objects);
+        set_primary_oid(new_primary_oid);
+      }
+      start_io();
+      uint64_t opSize = static_cast<RemoveCreateOp&>(op).size;
+      librados::ObjectWriteOperation wop;
+      if (remove) {
+        wop.remove();
+      }
+      wop.write_full(db->generate_data(0, opSize));
+      auto remove_create_cb = [this](boost::system::error_code ec, version_t ver) {
+        ceph_assert(ec == boost::system::errc::success);
+        finish_io();
+      };
+      librados::async_operate(asio.get_executor(), io, primary_oid,
+                              std::move(wop), 0, nullptr, remove_create_cb);
+      break;
+    }
+
+    case OpType::CompactOsds:
+      compact_osds();
+      break;
 
     case OpType::Consistency: {
       start_io();
@@ -581,6 +627,27 @@ void RadosIo::applyWriteTruncateOp(IoOp& op) {
       ceph_abort_msg(
           fmt::format("Unsupported WriteTruncate operation ({})", op.getOpType()));
       break;
+  }
+}
+
+void RadosIo::compact_osds() {
+  bufferlist osdmap_outbl;
+  auto formatter = std::make_unique<JSONFormatter>(false);
+  ceph::messaging::osd::OSDMapRequest osdMapRequest{pool, get_primary_oid(), ""};
+  int rc = send_mon_command(osdMapRequest, rados, "OSDMapRequest", {},
+                            &osdmap_outbl, formatter.get());
+  ceph_assert(rc == 0);
+  JSONParser p;
+  ceph_assert(p.parse(osdmap_outbl.c_str(), osdmap_outbl.length()));
+  ceph::messaging::osd::OSDMapReply reply;
+  reply.decode_json(&p);
+  for (int osd : reply.acting) {
+    if (osd < 0 || osd == CRUSH_ITEM_NONE) {
+      continue;
+    }
+    bufferlist out;
+    // the OSD may be down, which only skips its compaction
+    rados.osd_command(osd, "{\"prefix\": \"compact\"}", {}, &out, nullptr);
   }
 }
 

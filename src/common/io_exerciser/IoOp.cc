@@ -102,6 +102,45 @@ std::unique_ptr<CopyOp> CopyOp::generate() {
 
 std::string CopyOp::to_string(uint64_t block_size) const { return "Copy"; }
 
+ceph::io_exerciser::AssertNotExistsOp::AssertNotExistsOp()
+    : TestOp<OpType::AssertNotExists>() {}
+
+std::unique_ptr<ceph::io_exerciser::AssertNotExistsOp>
+ceph::io_exerciser::AssertNotExistsOp::generate() {
+  return std::make_unique<AssertNotExistsOp>();
+}
+
+std::string ceph::io_exerciser::AssertNotExistsOp::to_string(
+    uint64_t block_size) const {
+  return "AssertNotExists";
+}
+
+ceph::io_exerciser::RemoveCreateOp::RemoveCreateOp(uint64_t size)
+    : TestOp<OpType::RemoveCreate>(), size(size) {}
+
+std::unique_ptr<ceph::io_exerciser::RemoveCreateOp>
+ceph::io_exerciser::RemoveCreateOp::generate(uint64_t size) {
+  return std::make_unique<RemoveCreateOp>(size);
+}
+
+std::string ceph::io_exerciser::RemoveCreateOp::to_string(
+    uint64_t block_size) const {
+  return "RemoveCreate (size=" + value_to_string(size * block_size) + ")";
+}
+
+ceph::io_exerciser::CompactOsdsOp::CompactOsdsOp()
+    : TestOp<OpType::CompactOsds>() {}
+
+std::unique_ptr<ceph::io_exerciser::CompactOsdsOp>
+ceph::io_exerciser::CompactOsdsOp::generate() {
+  return std::make_unique<CompactOsdsOp>();
+}
+
+std::string ceph::io_exerciser::CompactOsdsOp::to_string(
+    uint64_t block_size) const {
+  return "CompactOsds";
+}
+
 template <OpType opType, int numIOs>
 ceph::io_exerciser::ReadWriteOp<opType, numIOs>::ReadWriteOp(
     std::array<uint64_t, numIOs>&& offset,

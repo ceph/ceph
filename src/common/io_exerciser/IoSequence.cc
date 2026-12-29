@@ -73,6 +73,18 @@ std::ostream& ceph::io_exerciser::operator<<(std::ostream& os,
     case Sequence::SEQUENCE_SEQ19:
       os << "SEQUENCE_SEQ19";
       break;
+    case Sequence::SEQUENCE_SEQ20:
+      os << "SEQUENCE_SEQ20";
+      break;
+    case Sequence::SEQUENCE_SEQ21:
+      os << "SEQUENCE_SEQ21";
+      break;
+    case Sequence::SEQUENCE_SEQ22:
+      os << "SEQUENCE_SEQ22";
+      break;
+    case Sequence::SEQUENCE_SEQ23:
+      os << "SEQUENCE_SEQ23";
+      break;
     case Sequence::SEQUENCE_END:
       os << "SEQUENCE_END";
       break;
@@ -134,6 +146,14 @@ std::unique_ptr<IoSequence> IoSequence::generate_sequence(
           "Sequence 18 only supported for erasure coded pools "
           "through the EcIoSequence interface");
       return nullptr;
+    case Sequence::SEQUENCE_SEQ20:
+      return std::make_unique<Seq20>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ21:
+      return std::make_unique<Seq21>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ22:
+      return std::make_unique<Seq22>(obj_size_range, seed, check_consistency);
+    case Sequence::SEQUENCE_SEQ23:
+      return std::make_unique<Seq23>(obj_size_range, seed, check_consistency);
     default:
       break;
   }
@@ -1124,4 +1144,177 @@ std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq18::_next() {
       }
       return BarrierOp::generate();
   }
+}
+
+ceph::io_exerciser::Seq20::Seq20(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : IoSequence(obj_size_range, seed, check_consistency),
+      stage(Stage::READ),
+      count(20) {
+  select_random_object_size();
+}
+
+Sequence ceph::io_exerciser::Seq20::get_id() const {
+  return Sequence::SEQUENCE_SEQ20;
+}
+
+std::string ceph::io_exerciser::Seq20::get_name() const {
+  return "Create, read and remove one object name 20 times";
+}
+
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq20::_next() {
+  barrier = true;
+  switch (stage) {
+    case Stage::READ:
+      stage = Stage::REMOVE;
+      return SingleReadOp::generate(0, obj_size);
+    case Stage::REMOVE:
+      if (--count == 0) {
+        done = true;
+        remove = true;
+        return BarrierOp::generate();
+      }
+      stage = Stage::ASSERT_GONE;
+      return RemoveOp::generate();
+    case Stage::ASSERT_GONE:
+      stage = Stage::CREATE;
+      return AssertNotExistsOp::generate();
+    case Stage::CREATE:
+      select_random_object_size();
+      stage = Stage::READ;
+      return CreateOp::generate(obj_size);
+  }
+  ceph_abort_msg("unknown stage");
+}
+
+ceph::io_exerciser::Seq21::Seq21(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : IoSequence(obj_size_range, seed, check_consistency),
+      stage(Stage::READ),
+      count(20) {
+  select_random_object_size();
+}
+
+Sequence ceph::io_exerciser::Seq21::get_id() const {
+  return Sequence::SEQUENCE_SEQ21;
+}
+
+std::string ceph::io_exerciser::Seq21::get_name() const {
+  return "Remove and recreate an object in a single op 20 times";
+}
+
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq21::_next() {
+  barrier = true;
+  switch (stage) {
+    case Stage::READ:
+      stage = Stage::REWRITE;
+      return SingleReadOp::generate(0, obj_size);
+    case Stage::REWRITE:
+      if (count-- == 0) {
+        done = true;
+        remove = true;
+        return BarrierOp::generate();
+      }
+      select_random_object_size();
+      stage = Stage::READ;
+      return RemoveCreateOp::generate(obj_size);
+  }
+  ceph_abort_msg("unknown stage");
+}
+
+ceph::io_exerciser::Seq22::Seq22(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : IoSequence(obj_size_range, seed, check_consistency),
+      stage(Stage::WRITE),
+      offset(0) {
+  select_random_object_size();
+}
+
+Sequence ceph::io_exerciser::Seq22::get_id() const {
+  return Sequence::SEQUENCE_SEQ22;
+}
+
+std::string ceph::io_exerciser::Seq22::get_name() const {
+  return "1-block overwrites at each offset, recreating the object after "
+         "every 4th";
+}
+
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq22::_next() {
+  barrier = true;
+  switch (stage) {
+    case Stage::WRITE:
+      if (offset >= obj_size) {
+        done = true;
+        remove = true;
+        return BarrierOp::generate();
+      }
+      stage = Stage::READ;
+      return SingleWriteOp::generate(offset, 1);
+    case Stage::READ:
+      offset++;
+      stage = offset % 4 == 0 ? Stage::REMOVE : Stage::WRITE;
+      return SingleReadOp::generate(0, obj_size);
+    case Stage::REMOVE:
+      stage = Stage::ASSERT_GONE;
+      return RemoveOp::generate();
+    case Stage::ASSERT_GONE:
+      stage = Stage::CREATE;
+      return AssertNotExistsOp::generate();
+    case Stage::CREATE:
+      stage = Stage::WRITE;
+      return CreateOp::generate(obj_size);
+  }
+  ceph_abort_msg("unknown stage");
+}
+
+ceph::io_exerciser::Seq23::Seq23(std::pair<int, int> obj_size_range, int seed,
+                                 bool check_consistency)
+    : IoSequence(obj_size_range, seed, check_consistency),
+      stage(Stage::WRITE),
+      count(3) {
+  select_random_object_size();
+}
+
+Sequence ceph::io_exerciser::Seq23::get_id() const {
+  return Sequence::SEQUENCE_SEQ23;
+}
+
+std::string ceph::io_exerciser::Seq23::get_name() const {
+  return "Compact the OSDs after a remove and after a create, 3 times";
+}
+
+std::unique_ptr<ceph::io_exerciser::IoOp> ceph::io_exerciser::Seq23::_next() {
+  barrier = true;
+  switch (stage) {
+    case Stage::WRITE:
+      stage = Stage::REMOVE;
+      return SingleWriteOp::generate(rng(obj_size - 1), 1);
+    case Stage::REMOVE:
+      stage = Stage::COMPACT_REMOVED;
+      return RemoveOp::generate();
+    case Stage::COMPACT_REMOVED:
+      stage = Stage::ASSERT_GONE;
+      return CompactOsdsOp::generate();
+    case Stage::ASSERT_GONE:
+      stage = Stage::CREATE;
+      return AssertNotExistsOp::generate();
+    case Stage::CREATE:
+      if (--count == 0) {
+        done = true;
+        return BarrierOp::generate();
+      }
+      select_random_object_size();
+      stage = Stage::READ;
+      return CreateOp::generate(obj_size);
+    case Stage::READ:
+      stage = Stage::COMPACT;
+      return SingleReadOp::generate(0, obj_size);
+    case Stage::COMPACT:
+      stage = Stage::READ_COMPACTED;
+      return CompactOsdsOp::generate();
+    case Stage::READ_COMPACTED:
+      stage = Stage::WRITE;
+      return SingleReadOp::generate(0, obj_size);
+  }
+  ceph_abort_msg("unknown stage");
 }

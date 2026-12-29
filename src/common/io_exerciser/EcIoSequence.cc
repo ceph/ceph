@@ -51,6 +51,14 @@ std::unique_ptr<IoSequence> EcIoSequence::generate_sequence(
     case Sequence::SEQUENCE_SEQ16:
       [[fallthrough]];
     case Sequence::SEQUENCE_SEQ17:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ20:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ21:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ22:
+      [[fallthrough]];
+    case Sequence::SEQUENCE_SEQ23:
       return std::make_unique<ReadInjectSequence>(obj_size_range, seed,
                                                   sequence, km, mappinglayers, check_consistency);
     case Sequence::SEQUENCE_SEQ10:

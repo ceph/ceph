@@ -55,6 +55,10 @@ enum class Sequence {
   SEQUENCE_SEQ17,
   SEQUENCE_SEQ18,
   SEQUENCE_SEQ19,
+  SEQUENCE_SEQ20,
+  SEQUENCE_SEQ21,
+  SEQUENCE_SEQ22,
+  SEQUENCE_SEQ23,
 
   SEQUENCE_END,
   SEQUENCE_BEGIN = SEQUENCE_SEQ0
@@ -424,6 +428,72 @@ class Seq18 : public IoSequence {
 
  public:
   Seq18(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+  std::unique_ptr<IoOp> _next() override;
+};
+
+/* Sequences that delete and recreate one name, for RocksDB SingleDelete:
+ * a removed object must stay removed, also after a compaction */
+
+// Create, read, remove and check it is gone, many times
+class Seq20 : public IoSequence {
+ private:
+  enum class Stage { READ, REMOVE, ASSERT_GONE, CREATE };
+  Stage stage;
+  int count;
+
+ public:
+  Seq20(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+  std::unique_ptr<IoOp> _next() override;
+};
+
+// Remove and recreate in a single op, many times
+class Seq21 : public IoSequence {
+ private:
+  enum class Stage { READ, REWRITE };
+  Stage stage;
+  int count;
+
+ public:
+  Seq21(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+  std::unique_ptr<IoOp> _next() override;
+};
+
+// 1-block overwrites at every offset, removing and recreating the object
+// after every 4th
+class Seq22 : public IoSequence {
+ private:
+  enum class Stage { WRITE, READ, REMOVE, ASSERT_GONE, CREATE };
+  Stage stage;
+  uint64_t offset;
+
+ public:
+  Seq22(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
+
+  Sequence get_id() const override;
+  std::string get_name() const override;
+  std::unique_ptr<IoOp> _next() override;
+};
+
+// Compact the OSDs after a remove and after a create, then check
+class Seq23 : public IoSequence {
+ private:
+  enum class Stage {
+    WRITE, REMOVE, COMPACT_REMOVED, ASSERT_GONE, CREATE, READ, COMPACT, READ_COMPACTED
+  };
+  Stage stage;
+  int count;
+
+ public:
+  Seq23(std::pair<int, int> obj_size_range, int seed, bool check_consistency);
 
   Sequence get_id() const override;
   std::string get_name() const override;
