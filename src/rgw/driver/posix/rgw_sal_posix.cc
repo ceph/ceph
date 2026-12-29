@@ -22,6 +22,7 @@
 #include "rgw_multi.h"
 #include "include/scope_guard.h"
 #include "common/Clock.h" // for ceph_clock_now()
+#include "common/escape.h"
 #include "common/errno.h"
 #include "rgw_lc.h"
 
@@ -4409,7 +4410,7 @@ int POSIXMultipartUpload::complete(const DoutPrefixProvider *dpp,
       std::string part_etag = rgw_string_unquote(etags_iter->second);
       if (part_etag.compare(part->get_etag()) != 0) {
         ldpp_dout(dpp, 0) << "NOTICE: etag mismatch: part: " << etags_iter->first
-			 << " etag: " << etags_iter->second << dendl;
+			 << " etag: " << json_stream_escaper(etags_iter->second) << dendl;
         ret = -ERR_INVALID_PART;
         return ret;
       }
