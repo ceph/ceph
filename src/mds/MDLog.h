@@ -73,6 +73,7 @@ class LogSegment;
 class ESubtreeMap;
 
 struct BacktraceBatch;
+struct BacktraceOp;
 
 class MDLog {
 public:
@@ -191,9 +192,13 @@ public:
   bool is_trim_slow() const;
 
   // Called from the finisher thread.
-  void queue_backtrace_batch(std::shared_ptr<BacktraceBatch> batch);
-  void backtrace_op_done(std::shared_ptr<BacktraceBatch> batch, size_t idx,
-			 int r);
+  void queue_backtrace_ops(std::vector<std::shared_ptr<BacktraceOp>>&& ops);
+  void backtrace_op_done(std::shared_ptr<BacktraceOp> bop, int r);
+
+  // Under mds_lock.
+  void expire_backtraces(uint64_t seq, std::shared_ptr<BacktraceBatch> batch);
+  void backtrace_unpinned();
+  void backtrace_skipped(std::shared_ptr<BacktraceBatch> const& batch);
 
 protected:
   struct PendingEvent {
@@ -328,8 +333,15 @@ protected:
   // mds_log_expire_backtrace_max_inflight at a time, so that a segment
   // full of new files does not flood the OSDs and hold up the journal.
   // Finisher thread only.
-  std::deque<std::shared_ptr<BacktraceBatch>> backtrace_batches;
+  std::deque<std::shared_ptr<BacktraceOp>> backtrace_ops;
   uint64_t backtrace_inflight = 0;
+
+  // Inodes auth pinned for a backtrace write, and the segments that have
+  // more to pin.  The oldest segment goes first, the journal is trimmed
+  // from there.  Under mds_lock.
+  void pin_backtraces();
+  uint64_t backtrace_pins = 0;
+  std::multimap<uint64_t, std::shared_ptr<BacktraceBatch>> waiting_backtraces;
 
 private:
   friend class C_MaybeExpiredSegment;

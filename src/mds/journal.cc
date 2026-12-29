@@ -83,21 +83,26 @@ using std::vector;
 // LogSegment
 
 /*
- * The backtrace writes of one expiring segment.  MDLog issues them, with
- * those of the other expiring segments, at most
- * mds_log_expire_backtrace_max_inflight at a time.
+ * The backtraces one expiring segment has to store.  The inodes are only
+ * referenced here; MDLog::pin_backtraces() auth pins them shortly before
+ * their write is issued.  All under mds_lock.
  */
 struct BacktraceBatch {
   MDSRank *mds;
   MDSContext *fin;
-  std::vector<CInodeCommitOperations> ops_vec;
-  size_t next = 0;     // next entry of ops_vec to issue
-  size_t pending;      // entries not stored yet, under mds_lock
-  int ret = 0;         // under mds_lock
+  int op_prio;
+  std::vector<CInode*> inodes;
+  size_t next = 0;     // next entry of inodes to pin
+  size_t pending = 0;  // writes and inodes not done yet
+  int ret = 0;
 
-  BacktraceBatch(MDSRank *m, MDSContext *f,
-		 std::vector<CInodeCommitOperations>&& ops) :
-    mds(m), fin(f), ops_vec(std::move(ops)), pending(ops_vec.size()) {}
+  BacktraceBatch(MDSRank *m, int prio) : mds(m), fin(nullptr), op_prio(prio) {}
+};
+
+// A backtrace whose inode is pinned, to be written or in flight.
+struct BacktraceOp {
+  std::shared_ptr<BacktraceBatch> batch;
+  CInodeCommitOperations op;
 };
 
 /*
@@ -107,13 +112,13 @@ struct BacktraceBatch {
  * is expired once its last inode is stored.
  */
 struct C_BacktraceStored : public MDSIOContext {
-  std::shared_ptr<BacktraceBatch> batch;
-  size_t idx;
+  std::shared_ptr<BacktraceOp> bop;
 
-  C_BacktraceStored(std::shared_ptr<BacktraceBatch> b, size_t i) :
-    MDSIOContext(b->mds), batch(std::move(b)), idx(i) {}
+  C_BacktraceStored(MDSRank *m, std::shared_ptr<BacktraceOp> b) :
+    MDSIOContext(m), bop(std::move(b)) {}
   void finish(int r) override {
-    auto &op = batch->ops_vec[idx];
+    auto &op = bop->op;
+    auto &batch = bop->batch;
     // An ENOENT from a deleted pool is not an error of the segment.
     int rr;
     if (op.old_pool >= 0)
@@ -122,6 +127,7 @@ struct C_BacktraceStored : public MDSIOContext {
       rr = op.in->_stored_backtrace(r, op.version, nullptr);
     if (rr < 0 && batch->ret == 0)
       batch->ret = rr;
+    batch->mds->mdlog->backtrace_unpinned();
     ceph_assert(batch->pending > 0);
     if (--batch->pending == 0)
       batch->fin->complete(batch->ret);
@@ -133,44 +139,150 @@ struct C_BacktraceStored : public MDSIOContext {
 
 // Back to the finisher thread, where MDLog keeps its count.
 struct C_BacktraceOpDone : public Context {
-  std::shared_ptr<BacktraceBatch> batch;
-  size_t idx;
-  C_BacktraceOpDone(std::shared_ptr<BacktraceBatch> b, size_t i) :
-    batch(std::move(b)), idx(i) {}
+  MDSRank *mds;
+  std::shared_ptr<BacktraceOp> bop;
+  C_BacktraceOpDone(MDSRank *m, std::shared_ptr<BacktraceOp> b) :
+    mds(m), bop(std::move(b)) {}
   void finish(int r) override {
-    batch->mds->mdlog->backtrace_op_done(batch, idx, r);
+    mds->mdlog->backtrace_op_done(std::move(bop), r);
   }
 };
 
 struct C_BacktraceOpCommitted : public Context {
-  std::shared_ptr<BacktraceBatch> batch;
-  size_t idx;
-  C_BacktraceOpCommitted(std::shared_ptr<BacktraceBatch> b, size_t i) :
-    batch(std::move(b)), idx(i) {}
+  MDSRank *mds;
+  std::shared_ptr<BacktraceOp> bop;
+  C_BacktraceOpCommitted(MDSRank *m, std::shared_ptr<BacktraceOp> b) :
+    mds(m), bop(std::move(b)) {}
   void finish(int r) override {
-    batch->mds->finisher->queue(new C_BacktraceOpDone(std::move(batch), idx), r);
+    mds->finisher->queue(new C_BacktraceOpDone(mds, std::move(bop)), r);
   }
 };
 
 // Queued to the finisher, which always completes it with 0.
-struct BatchCommitBacktrace : public Context {
+struct C_BacktracesPinned : public Context {
   MDSRank *mds;
-  MDSContext *fin;
-  std::vector<CInodeCommitOperations> ops_vec;
+  std::vector<std::shared_ptr<BacktraceOp>> ops;
 
-  BatchCommitBacktrace(MDSRank *m, MDSContext *f,
-		       std::vector<CInodeCommitOperations>&& ops) :
-    mds(m), fin(f), ops_vec(std::move(ops)) {}
+  C_BacktracesPinned(MDSRank *m, std::vector<std::shared_ptr<BacktraceOp>>&& o) :
+    mds(m), ops(std::move(o)) {}
   void finish(int r) override {
-    ceph_assert(!ops_vec.empty());
-    mds->mdlog->queue_backtrace_batch(
-      std::make_shared<BacktraceBatch>(mds, fin, std::move(ops_vec)));
+    mds->mdlog->queue_backtrace_ops(std::move(ops));
   }
 };
 
-void MDLog::queue_backtrace_batch(std::shared_ptr<BacktraceBatch> batch)
+// An inode of the batch that was freezing can be pinned again.
+struct C_BacktraceUnfrozen : public MDSInternalContext {
+  std::shared_ptr<BacktraceBatch> batch;
+  C_BacktraceUnfrozen(MDSRank *m, std::shared_ptr<BacktraceBatch> b) :
+    MDSInternalContext(m), batch(std::move(b)) {}
+  void finish(int r) override {
+    mds->mdlog->backtrace_skipped(batch);
+  }
+};
+
+void MDLog::backtrace_unpinned()
 {
-  backtrace_batches.push_back(std::move(batch));
+  ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
+  ceph_assert(backtrace_pins > 0);
+  --backtrace_pins;
+  // Refill in chunks, before the finisher runs out of pinned inodes.
+  const uint64_t max = g_conf().get_val<uint64_t>(
+    "mds_log_expire_backtrace_max_inflight");
+  if (max == 0 || backtrace_pins <= max + max / 2)
+    pin_backtraces();
+}
+
+void MDLog::expire_backtraces(uint64_t seq,
+			      std::shared_ptr<BacktraceBatch> batch)
+{
+  waiting_backtraces.emplace(seq, std::move(batch));
+  pin_backtraces();
+}
+
+/*
+ * Auth pin the next inodes and hand their backtraces to the finisher.  A
+ * directory with pinned inodes cannot freeze, and creates in it wait for
+ * the freeze, so do not pin inodes whose write would only sit in a queue:
+ * no more than twice the writes in flight, which leaves always a next one
+ * to issue.
+ */
+void MDLog::pin_backtraces()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
+  const uint64_t max = g_conf().get_val<uint64_t>(
+    "mds_log_expire_backtrace_max_inflight");
+  std::vector<std::shared_ptr<BacktraceOp>> ops;
+
+  while (!waiting_backtraces.empty() &&
+	 (max == 0 || backtrace_pins < 2 * max)) {
+    auto it = waiting_backtraces.begin();
+    auto batch = it->second;
+    CInode *in = batch->inodes[batch->next++];
+    if (batch->next == batch->inodes.size())
+      waiting_backtraces.erase(it);
+
+    if (in->is_auth() && in->is_dirty_parent() && in->can_auth_pin()) {
+      auto pool_id = in->get_backtrace_pool();
+      // this is for the default data pool
+      dout(20) << __func__ << ": updating pool=" << pool_id << " " << *in << dendl;
+      auto bop = std::make_shared<BacktraceOp>();
+      bop->batch = batch;
+      in->store_backtrace(bop->op, batch->op_prio, true);
+      ++backtrace_pins;
+      ops.push_back(bop);
+
+      if (in->state_test(CInode::STATE_DIRTYPOOL)) {
+	// dispatch separate ops for backtrace updates for old pools
+	for (auto old_pool : in->get_inode()->old_pools) {
+	  if (old_pool == pool_id)
+	    continue;
+	  in->auth_pin(in); // CInode::_stored_old_pool_backtrace() does auth_unpin()
+	  ++backtrace_pins;
+	  ++batch->pending;
+	  dout(20) << __func__ << ": updating old_pool=" << old_pool << dendl;
+
+	  auto old_bop = std::make_shared<BacktraceOp>();
+	  old_bop->batch = batch;
+	  auto &cco = old_bop->op;
+	  cco.in = in;
+	  // use backtrace from the main pool so as to pickup the main
+	  // pool-id for old pool updates.
+	  cco.bt = bop->op.bt;
+	  cco.ops_vec.emplace_back(batch->op_prio, old_pool);
+	  cco.version = in->get_inode()->backtrace_version;
+	  cco.old_pool = old_pool;
+	  ops.push_back(std::move(old_bop));
+	}
+      }
+    } else {
+      // Stored, exported or freezing since the segment queued it.  In the
+      // last case _maybe_expired() comes back for it after the unfreeze.
+      dout(15) << __func__ << ": skipping " << *in << dendl;
+      const bool wait = in->is_auth() && in->is_dirty_parent();
+      if (wait)
+	in->add_waiter(CInode::WAIT_UNFREEZE, new C_BacktraceUnfrozen(mds, batch));
+      else
+	backtrace_skipped(batch);
+    }
+    in->put(CInode::PIN_PTRWAITER);
+  }
+
+  if (!ops.empty())
+    mds->finisher->queue(new C_BacktracesPinned(mds, std::move(ops)));
+}
+
+void MDLog::backtrace_skipped(std::shared_ptr<BacktraceBatch> const& batch)
+{
+  ceph_assert(batch->pending > 0);
+  // Not inline: it can get back to try_to_expire().
+  if (--batch->pending == 0)
+    mds->queue_waiter(batch->fin);
+}
+
+void MDLog::queue_backtrace_ops(std::vector<std::shared_ptr<BacktraceOp>>&& ops)
+{
+  for (auto &bop : ops)
+    backtrace_ops.push_back(std::move(bop));
   issue_backtraces();
 }
 
@@ -178,16 +290,14 @@ void MDLog::issue_backtraces()
 {
   const uint64_t max = g_conf().get_val<uint64_t>(
     "mds_log_expire_backtrace_max_inflight");
-  while (!backtrace_batches.empty() &&
+  while (!backtrace_ops.empty() &&
 	 (max == 0 || backtrace_inflight < max)) {
-    auto batch = backtrace_batches.front();
-    const size_t idx = batch->next++;
-    auto &op = batch->ops_vec[idx];
-    if (batch->next == batch->ops_vec.size())
-      backtrace_batches.pop_front();
+    auto bop = std::move(backtrace_ops.front());
+    backtrace_ops.pop_front();
     ++backtrace_inflight;
+    auto &op = bop->op;
     C_GatherBuilder gather(g_ceph_context,
-			   new C_BacktraceOpCommitted(batch, idx));
+			   new C_BacktraceOpCommitted(mds, bop));
     op.in->_commit_ops(0, gather, op.ops_vec, op.bt);
     op.ops_vec.clear();
     op.bt.clear();
@@ -196,14 +306,13 @@ void MDLog::issue_backtraces()
   }
 }
 
-void MDLog::backtrace_op_done(std::shared_ptr<BacktraceBatch> batch,
-			      size_t idx, int r)
+void MDLog::backtrace_op_done(std::shared_ptr<BacktraceOp> bop, int r)
 {
   ceph_assert(backtrace_inflight > 0);
   --backtrace_inflight;
   issue_backtraces();
   // Takes mds_lock.
-  (new C_BacktraceStored(std::move(batch), idx))->complete(r);
+  (new C_BacktraceStored(mds, std::move(bop)))->complete(r);
 }
 
 void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int op_prio)
@@ -338,53 +447,19 @@ void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int o
 
   ceph_assert(g_conf()->mds_kill_journal_expire_at != 3);
 
-  std::map<int64_t, std::vector<CInodeCommitOperations>> ops_vec_map;
   // backtraces to be stored/updated
-  for (elist<CInode*>::iterator p = dirty_parent_inodes.begin(); !p.end(); ++p) {
-    CInode *in = *p;
-    ceph_assert(in->is_auth());
-    if (in->can_auth_pin()) {
+  if (!dirty_parent_inodes.empty()) {
+    auto batch = std::make_shared<BacktraceBatch>(mds, op_prio);
+    for (elist<CInode*>::iterator p = dirty_parent_inodes.begin(); !p.end(); ++p) {
+      CInode *in = *p;
+      ceph_assert(in->is_auth());
       dout(15) << "try_to_expire waiting for storing backtrace on " << *in << dendl;
-      auto pool_id = in->get_backtrace_pool();
-
-      // this is for the default data pool
-      dout(20) << __func__ << ": updating pool=" << pool_id << dendl;
-      ops_vec_map[pool_id].push_back(CInodeCommitOperations());
-      in->store_backtrace(ops_vec_map[pool_id].back(), op_prio, true);
-
-
-      if (!in->state_test(CInode::STATE_DIRTYPOOL)) {
-	dout(20) << __func__ << ": no dirtypool" << dendl;
-	continue;
-      }
-
-      // dispatch separate ops for backtrace updates for old pools
-      for (auto _pool_id : in->get_inode()->old_pools) {
-	if (_pool_id == pool_id) {
-	  continue;
-	}
-
-	in->auth_pin(in); // CInode::_stored_old_pool_backtrace() does auth_unpin()
-	dout(20) << __func__ << ": updating old_pool=" << _pool_id << dendl;
-
-	auto cco = CInodeCommitOperations();
-	cco.in = in;
-	// use backtrace from the main pool so as to pickup the main
-	// pool-id for old pool updates.
-	cco.bt = ops_vec_map[pool_id].back().bt;
-	cco.ops_vec.emplace_back(op_prio, _pool_id);
-	cco.version = in->get_inode()->backtrace_version;
-	cco.old_pool = _pool_id;
-	ops_vec_map[_pool_id].push_back(cco);
-      }
-    } else {
-      dout(15) << "try_to_expire waiting for unfreeze on " << *in << dendl;
-      in->add_waiter(CInode::WAIT_UNFREEZE, gather_bld.new_sub());
+      in->get(CInode::PIN_PTRWAITER);
+      batch->inodes.push_back(in);
     }
-  }
-
-  for (auto& [pool_id, ops_vec] : ops_vec_map) {
-    mds->finisher->queue(new BatchCommitBacktrace(mds, gather_bld.new_sub(), std::move(ops_vec)));
+    batch->pending = batch->inodes.size();
+    batch->fin = gather_bld.new_sub();
+    mds->mdlog->expire_backtraces(seq, std::move(batch));
   }
 
   ceph_assert(g_conf()->mds_kill_journal_expire_at != 4);
