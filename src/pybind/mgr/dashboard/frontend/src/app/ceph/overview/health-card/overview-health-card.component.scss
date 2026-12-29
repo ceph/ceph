@@ -8,11 +8,8 @@
     color: var(--cds-support-success);
   }
 
-  // This class colors text only (the icon fill is set in icon.component.scss).
-  // --cds-support-caution-major is only 2.46:1 on white, so use the text token;
-  // the warning state is conveyed by the icon and its accessible name.
   &-status--warningAltFilled {
-    color: var(--cds-text-primary);
+    color: var(--cds-support-caution-major);
   }
 
   &-status--error {
