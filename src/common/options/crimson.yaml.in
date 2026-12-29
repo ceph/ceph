@@ -292,11 +292,6 @@ options:
   level: dev
   desc: The record fullness threshold to flush a journal batch
   default: 0.95
-- name: seastore_default_max_object_size
-  type: uint
-  level: dev
-  desc: default logical address space reservation for SeaStore objects' data
-  default: 16777216
 # TODO: implement sub-extent checksum and deprecate this configuration.
 - name: seastore_full_integrity_check
   type: bool

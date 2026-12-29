@@ -114,6 +114,7 @@ public:
       std::vector<Device*> &data_devices,
       bool is_test,
       uint32_t store_shard_nums,
+      uint32_t max_object_size,
       store_index_t store_index = 0);
     ~Shard() = default;
 
@@ -914,7 +915,7 @@ public:
   uint64_t get_max_object_size() const override final {
     return std::min<uint64_t>(
       crimson::common::local_conf()->osd_max_object_size,
-      crimson::common::get_conf<uint64_t>("seastore_default_max_object_size"_ckey));
+      max_object_size);
   }
 
   std::optional<std::string_view> get_omap_header_attr_name() const override {
@@ -999,6 +1000,8 @@ private:
     backend_type_t btype);
 
 private:
+  static uint32_t init_max_object_size();
+
   class MultiShardStores {
   public:
     std::vector<std::unique_ptr<SeaStore::Shard>> mshard_stores;
@@ -1010,13 +1013,14 @@ private:
                      std::vector<Device*> &cache_devs,
                      std::vector<Device*> &data_devs,
                      bool is_test,
-                     uint32_t store_shard_nums)
+                     uint32_t store_shard_nums,
+                     uint32_t max_object_size)
     : mshard_stores() {
       mshard_stores.reserve(count); // Reserve space for the shards
       for (size_t store_index = 0; store_index < count; ++store_index) {
         mshard_stores.emplace_back(std::make_unique<SeaStore::Shard>(
           root, device, cache_devs, data_devs, is_test,
-          store_shard_nums, store_index));
+          store_shard_nums, max_object_size, store_index));
       }
     }
     ~MultiShardStores() {
@@ -1025,6 +1029,7 @@ private:
   };
   std::string root;
   MDStoreRef mdstore;
+  uint32_t max_object_size = 0;
   Device* primary_device = nullptr; // the lowest-id device in
                                     // cache_devices or data_devices
                                     // if cache_devices is empty.

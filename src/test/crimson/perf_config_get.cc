@@ -187,7 +187,7 @@ void print_row(std::string_view what,
   (PG_LOG_READS(READ, LREAD, conf) +                                    \
    READ(conf, Option::size_t, seastore_data_delta_based_overwrite) +    \
    LREAD(conf, double, osd_failsafe_full_ratio) +                       \
-   READ(conf, uint64_t, seastore_default_max_object_size) +             \
+   LREAD(conf, Option::size_t, osd_max_object_size) +                   \
    READ(conf, bool, osd_skip_data_digest))
 
 // all of the options above, once each
@@ -252,7 +252,7 @@ void run(uint64_t iterations, unsigned repeats, unsigned changes)
   OPTION_ROW(Option::size_t, seastore_data_delta_based_overwrite);
   LEGACY_OPTION_ROW(double, osd_failsafe_full_ratio);
   OPTION_ROW(uint64_t, crimson_osd_max_send_buffers);
-  OPTION_ROW(uint64_t, seastore_default_max_object_size);
+  LEGACY_OPTION_ROW(Option::size_t, osd_max_object_size);
   OPTION_ROW(bool, osd_skip_data_digest);
   OPTION_ROW(bool, seastore_debug_inject_read_err);
 
