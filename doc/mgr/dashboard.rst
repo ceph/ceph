@@ -3,9 +3,6 @@
 Ceph Dashboard
 ==============
 
-Overview
---------
-
 The Ceph Dashboard is a web-based Ceph management-and-monitoring tool that can
 be used to inspect and administer resources in the cluster. It is implemented
 as a :ref:`ceph-manager-daemon` module.
@@ -31,7 +28,7 @@ representation of information and statistics through a web server hosted by
 ``ceph-mgr``.
 
 Feature Overview
-^^^^^^^^^^^^^^^^
+----------------
 
 The dashboard provides the following features:
 
@@ -123,69 +120,99 @@ The Ceph Dashboard offers the following monitoring and management capabilities:
 * **Ceph Manager Modules**: Enable and disable Ceph Manager modules, manage
   module-specific configuration settings.
 
-Overview of the Dashboard Landing Page
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Overview
+--------
 
-The landing page of Ceph Dashboard serves as the home page and features metrics
-such as the overall cluster status, performance, and capacity. It provides real-time
-updates on any changes in the cluster and allows quick access to other sections of the dashboard.
+The *Overview* page is the landing page of the Ceph Dashboard. It shows the
+health of the cluster, active alerts, storage usage and performance at a glance,
+and links to the pages with more detail.
 
 .. note::
 
-   This section describes the landing page of Squid and Tentacle.
-   In Umbrella and later releases, the landing page is the *Overview*
-   page, with health, alerts, storage and performance cards.
+   This section describes the landing page of Umbrella and later releases. For
+   earlier releases, see the documentation of that release.
 
-.. image:: dashboard-landing-page.png
+.. image:: ../images/dashboard/ceph-dashboard-overview.png
+   :alt: The Ceph Dashboard Overview page on a healthy cluster
 
-Details
-"""""""
-Provides an overview of the cluster configuration, displaying various critical aspects of the cluster.
-
-.. image:: details-card.png
+Storage trends, performance charts and alerts require the monitoring stack
+(Prometheus and Alertmanager). See :ref:`dashboard-alerting`.
 
 .. _dashboard-landing-page-status:
 
-Status
-""""""
-Provides a visual indication of cluster health, and displays cluster alerts grouped by severity.
+Health
+^^^^^^
+Shows the state of the cluster as *Healthy*, *Warning* or *Critical*, together with
+the cluster FSID and the Ceph version.
 
-.. image:: status-card-open.png
+If health checks are active, the number of *Health incidents* is displayed. Click
+it to list each health check and its message.
+
+.. image:: ../images/dashboard/ceph-dashboard-health-incidents.png
+   :alt: The Ceph Dashboard Health incidents panel listing active health checks
+
+The tabs of this card show more detail:
+
+* **Systems**: Status of the Monitors, Managers, OSDs and nodes.
+* **Hardware**: Status of the hardware components. This tab is displayed only if
+  :ref:`hardware monitoring <hardware-monitoring>` is enabled.
+* **Data resiliency**: Availability and replication of the data, with the
+  percentage of placement groups that are active and clean and the states that
+  lower it.
+
+.. image:: ../images/dashboard/ceph-dashboard-systems.png
+   :alt: The Systems tab of the Ceph Dashboard Overview page
+
+.. image:: ../images/dashboard/ceph-dashboard-data-resiliency.png
+   :alt: The Data resiliency tab of the Ceph Dashboard Overview page
+
+Click *See all PGs states* in the *Data resiliency* tab to list the number of
+placement groups in each state, and the client and recovery throughput.
+
+.. image:: ../images/dashboard/ceph-dashboard-pg-states.png
+   :alt: The Ceph Dashboard panel listing the state of all placement groups
+
+System Alerts
+^^^^^^^^^^^^^
+Shows the number of active alerts, grouped by severity. Click a severity to open
+the list of active alerts filtered by that severity.
+
+.. image:: ../images/dashboard/ceph-dashboard-alerts.png
+   :alt: The Ceph Dashboard System alerts card with critical and warning alerts
 
 .. _dashboard-landing-page-capacity:
 
-Capacity
-""""""""
-* **Used**: Displays the used capacity out of the total physical capacity provided by storage nodes (OSDs)
-* **Warning**: Displays the ``nearfull`` threshold of the OSDs
-* **Danger**: Displays the ``full`` threshold of the OSDs
+Storage Overview
+^^^^^^^^^^^^^^^^
+* **Used capacity**: Raw capacity used out of the total physical capacity provided
+  by the OSDs, broken down into block, file system, object and system metadata.
+* **High storage usage**: Displayed when the used capacity reaches the ``nearfull``
+  ratio of the OSDs.
+* **Capacity critically low**: Displayed when the used capacity reaches the ``full``
+  ratio of the OSDs.
+* **Consumption trend**: Used capacity over the last seven days.
+* **Estimated time until full** and **Average consumption**: Estimates based on the
+  average daily consumption over the last seven days.
 
-.. image:: capacity-card.png
-
-.. _dashboard-landing-page-inventory:
-
-Inventory
-"""""""""
-An inventory for all assets within the cluster.
-Provides direct access to subpages of the dashboard from each item of this card.
-
-.. image:: inventory-card.png
+.. image:: ../images/dashboard/ceph-dashboard-storage.png
+   :alt: The Ceph Dashboard Storage overview card with the consumption trend
 
 .. _dashboard-landing-page-performance:
 
-Cluster Utilization
-"""""""""""""""""""
-* **Used Capacity**: Total capacity used of the cluster. The maximum value of the chart is the maximum capacity of the cluster.
+Performance
+^^^^^^^^^^^
+Shows reads and writes for a selected time span, from the last 5 minutes to the
+last 30 days:
+
 * **IOPS (Input/Output Operations Per Second)**: Number of read and write operations.
 * **Latency**: Amount of time that it takes to process a read or a write request.
-* **Client Throughput**: Amount of data that clients read or write to the cluster.
-* **Recovery Throughput**: Amount of data per second that the OSDs move during recovery.
+* **Throughput**: Amount of data that is read or written per second.
 
-
-.. image:: cluster-utilization-card.png
+.. image:: ../images/dashboard/ceph-dashboard-performance.png
+   :alt: The Ceph Dashboard IOPS, latency and throughput charts
 
 Supported Browsers
-^^^^^^^^^^^^^^^^^^
+------------------
 
 Ceph Dashboard is primarily tested and developed using the following web
 browsers:
