@@ -222,6 +222,12 @@
           i18n
           >Preserve OSD ID(s) for replacement.</cds-checkbox
         >
+        <div class="cds--form__helper-text cds--pt-1" i18n>
+          Reuse the same OSD id after replacing a failed disk so CRUSH placement
+          for the new daemon stays the same.
+        </div>
+      </div>
+      <div class="form-item cds-pt-3">
         <cds-checkbox
           id="zap"
           formControlName="zap"
@@ -229,6 +235,11 @@
           i18n
           >Wipe OSD disks</cds-checkbox
         >
+        <div class="cds--form__helper-text cds--pt-1" i18n>
+          Securely erase data on the OSD disks. If cephadm manages these OSDs,
+          set the matching OSD service to unmanaged first so wiped disks are not
+          redeployed immediately.
+        </div>
       </div>
     </ng-container>
   </ng-container>
