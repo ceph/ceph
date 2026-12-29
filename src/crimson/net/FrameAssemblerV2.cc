@@ -4,8 +4,11 @@
 #include "FrameAssemblerV2.h"
 
 #include <bit>
+#include <optional>
 
+#include "include/rados_encoder.h"
 #include "msg/Message.h"
+#include "osd/osd_types.h"
 #include "Errors.h"
 #include "SocketConnection.h"
 
@@ -20,6 +23,127 @@ namespace {
 
 seastar::logger& logger() {
   return crimson::get_logger(ceph_subsys_ms);
+}
+
+struct write_span_t {
+  uint32_t head_len = 0;
+  uint32_t bulk_len = 0;
+};
+
+// Inspect a v8/v9 MOSDOp FRONT segment to find a large (>= min_bulk_len),
+// page-aligned WRITE / WRITEFULL op inside the DATA segment.
+// For compound writes such as RGW head-object PUTs (which prepend small
+// setxattr/cmpxattr ops like RGW_ATTR_ID_TAG before a 4 MiB WRITEFULL),
+// splitting off the small prefix keeps the write payload page-aligned and
+// contiguous for zero-copy SeaStore adoption, zero-rebuild EC parity encoding,
+// and O(1) buffer::raw CRC32C cache hits.
+std::optional<write_span_t> find_osdop_large_write_span(
+    const ceph::bufferlist& front_bl,
+    uint16_t version,
+    uint32_t data_len,
+    uint32_t min_bulk_len,
+    uint32_t page_size)
+{
+  if (version < 8 || version > 9) {
+    return std::nullopt;
+  }
+  try {
+    using ceph::decode;
+    // NOTE: Called on RX FRONT before msgr2 verifies segment CRCs in
+    // disassemble_segments(). Skip header fields strictly by wire-length with
+    // bounds checks (no struct decoders that may ceph_assert on corrupted wire
+    // bytes, and no heap allocations).
+    auto skip_bytes = [](ceph::bufferlist::const_iterator& p,
+                         uint64_t n) -> bool {
+      if (p.get_remaining() < n) {
+        return false;
+      }
+      p += static_cast<unsigned>(n);
+      return true;
+    };
+    auto skip_struct = [&](ceph::bufferlist::const_iterator& p,
+                           uint8_t min_v = 1) -> bool {
+      if (p.get_remaining() < 6) {
+        return false;
+      }
+      uint8_t struct_v = 0;
+      uint8_t struct_compat = 0;
+      uint32_t struct_len = 0;
+      decode(struct_v, p);
+      decode(struct_compat, p);
+      decode(struct_len, p);
+      if (struct_v < min_v) {
+        return false;
+      }
+      return skip_bytes(p, struct_len);
+    };
+    auto skip_string = [&](ceph::bufferlist::const_iterator& p) -> bool {
+      if (p.get_remaining() < 4) {
+        return false;
+      }
+      uint32_t slen = 0;
+      decode(slen, p);
+      return skip_bytes(p, slen);
+    };
+
+    auto p = front_bl.cbegin();
+    // spg_t pgid (ENCODE_START(1, 1))
+    if (!skip_struct(p)) {
+      return std::nullopt;
+    }
+    // uint32_t hash + epoch_t osdmap_epoch + uint32_t flags (12 bytes)
+    if (!skip_bytes(p, sizeof(uint32_t) + sizeof(epoch_t) + sizeof(uint32_t))) {
+      return std::nullopt;
+    }
+    // osd_reqid_t reqid (DENC_START_OSD_REQID(2, 2))
+    if (!skip_struct(p)) {
+      return std::nullopt;
+    }
+    // blkin_trace_info (3 x int64_t = 24 bytes)
+    if (!skip_bytes(p, 3 * sizeof(int64_t))) {
+      return std::nullopt;
+    }
+    // v9: opentelemetry jspan_context (ENCODE_START / DECODE_START)
+    if (version >= 9 && !skip_struct(p)) {
+      return std::nullopt;
+    }
+    // int32_t client_inc + utime_t mtime (4 + 8 = 12 bytes)
+    if (!skip_bytes(p, sizeof(int32_t) + 2 * sizeof(uint32_t))) {
+      return std::nullopt;
+    }
+    // object_locator_t (ENCODE_START(6, 3); legacy struct_v < 3 has no len)
+    if (!skip_struct(p, 3)) {
+      return std::nullopt;
+    }
+    // object_t oid (length-prefixed name)
+    if (!skip_string(p)) {
+      return std::nullopt;
+    }
+    if (p.get_remaining() < sizeof(uint16_t)) {
+      return std::nullopt;
+    }
+    uint16_t num_ops = 0;
+    decode(num_ops, p);
+    uint64_t cur_off = 0;
+    for (uint16_t i = 0; i < num_ops; ++i) {
+      ceph_osd_op op;
+      decode(op, p);
+      const uint32_t plen = op.payload_len;
+      if ((op.op == CEPH_OSD_OP_WRITE || op.op == CEPH_OSD_OP_WRITEFULL) &&
+          plen >= min_bulk_len &&
+          (plen & (page_size - 1)) == 0 &&
+          cur_off + plen <= data_len) {
+        return write_span_t{static_cast<uint32_t>(cur_off), plen};
+      }
+      cur_off += plen;
+      if (cur_off > data_len) {
+        return std::nullopt;
+      }
+    }
+  } catch (const ceph::buffer::error&) {
+    return std::nullopt;
+  }
+  return std::nullopt;
 }
 
 } // namespace anonymous
@@ -406,6 +530,7 @@ FrameAssemblerV2::read_frame_payload(bool allow_aborted)
       constexpr uint32_t SEASTAR_PAGE_SIZE = 4096;
       constexpr uint32_t SEASTAR_SMALL_POOL_MAX = 16384;
       bool need_aligned_contiguous = false;
+      std::optional<write_span_t> osdop_span;
       const size_t min_hdr_len = sizeof(ceph_msg_header2) +
         (is_rev1 ? ceph::msgr::v2::FRAME_CRC_SIZE : 0);
       if (onwire_len >= SEASTAR_SMALL_POOL_MAX + SEASTAR_PAGE_SIZE &&
@@ -429,45 +554,77 @@ FrameAssemblerV2::read_frame_payload(bool allow_aborted)
           // O_DIRECT DMA without allocating or copying a second buffer, and so
           // Socket's recvfrom() buffer stays L2/L3-hot.
           need_aligned_contiguous = true;
+          if (type == CEPH_MSG_OSD_OP &&
+              rx_segments_data.size() > SegmentIndex::Msg::FRONT) {
+            osdop_span = find_osdop_large_write_span(
+              rx_segments_data[SegmentIndex::Msg::FRONT],
+              hdr.version,
+              onwire_len,
+              SEASTAR_SMALL_POOL_MAX + SEASTAR_PAGE_SIZE,
+              SEASTAR_PAGE_SIZE);
+          }
         }
       }
       if (need_aligned_contiguous) {
-        // Split off any sub-page tail and any small (<= 1/16) overshoot past a
-        // power-of-two boundary (e.g., a 4 MiB write payload followed by
-        // 0.5-16 KiB of SETXATTRs or Transaction::data_misaligned_bl). This
-        // prevents both Seastar buddy-allocator rounding (4 MiB + 500 B ->
-        // 8 MiB span) and small cached metadata/xattrs (obc->attr_cache) from
-        // pinning the multi-MiB data buffer::raw after extent eviction.
-        uint32_t aligned_len = onwire_len & ~(SEASTAR_PAGE_SIZE - 1);
-        if (aligned_len > SEASTAR_SMALL_POOL_MAX) {
-          const uint32_t pow2 = std::bit_floor(aligned_len);
-          if (aligned_len > pow2 && (aligned_len - pow2) <= (pow2 >> 4)) {
-            aligned_len = pow2;
+        // Split off any small prefix (e.g. RGW_ATTR_ID_TAG setxattr before a
+        // 4 MiB WRITEFULL) and any sub-page tail / small overshoot past a
+        // power-of-two boundary (e.g. trailing SETXATTRs or
+        // Transaction::data_misaligned_bl). This keeps the bulk write payload
+        // page-aligned and contiguous while preventing buddy-allocator
+        // rounding and small cached xattrs from pinning multi-MiB buffers.
+        uint32_t head_len = 0;
+        uint32_t aligned_len = 0;
+        if (osdop_span) {
+          head_len = osdop_span->head_len;
+          aligned_len = osdop_span->bulk_len;
+        } else {
+          aligned_len = onwire_len & ~(SEASTAR_PAGE_SIZE - 1);
+          if (aligned_len > SEASTAR_SMALL_POOL_MAX) {
+            const uint32_t pow2 = std::bit_floor(aligned_len);
+            if (aligned_len > pow2 && (aligned_len - pow2) <= (pow2 >> 4)) {
+              aligned_len = pow2;
+            }
           }
         }
-        const uint32_t tail_len = onwire_len - aligned_len;
-        if (tail_len > 0) {
-          return read_exactly<may_cross_core>(aligned_len
-          ).then([this, tail_len](auto bulk_bptr) {
-            if (tail_len > SEASTAR_PAGE_SIZE) {
-              return read<may_cross_core>(tail_len
-              ).then([this, bulk_bptr = std::move(bulk_bptr)](auto tail_bl) mutable {
-                bufferlist segment;
-                segment.append(std::move(bulk_bptr));
-                segment.claim_append(tail_bl);
+        const uint32_t tail_len = onwire_len - head_len - aligned_len;
+        if (head_len > 0 || tail_len > 0) {
+          auto read_head = head_len == 0
+            ? seastar::make_ready_future<bufferlist>()
+            : (head_len > SEASTAR_PAGE_SIZE
+               ? read<may_cross_core>(head_len)
+               : read_exactly<may_cross_core>(head_len).then([](auto bptr) {
+                   bufferlist bl;
+                   bl.append(std::move(bptr));
+                   return bl;
+                 }));
+          return std::move(read_head).then(
+            [this, aligned_len, tail_len](auto head_bl) mutable {
+            return read_exactly<may_cross_core>(aligned_len
+            ).then([this, head_bl = std::move(head_bl), tail_len](auto bulk_bptr) mutable {
+              bufferlist segment = std::move(head_bl);
+              segment.append(std::move(bulk_bptr));
+              if (tail_len == 0) {
+                logger().trace("{} RECV({}) frame segment[{}]",
+                               conn, segment.length(), rx_segments_data.size());
+                rx_segments_data.emplace_back(std::move(segment));
+                return seastar::now();
+              }
+              if (tail_len > SEASTAR_PAGE_SIZE) {
+                return read<may_cross_core>(tail_len
+                ).then([this, segment = std::move(segment)](auto tail_bl) mutable {
+                  segment.claim_append(tail_bl);
+                  logger().trace("{} RECV({}) frame segment[{}]",
+                                 conn, segment.length(), rx_segments_data.size());
+                  rx_segments_data.emplace_back(std::move(segment));
+                });
+              }
+              return read_exactly<may_cross_core>(tail_len
+              ).then([this, segment = std::move(segment)](auto tail_bptr) mutable {
+                segment.append(std::move(tail_bptr));
                 logger().trace("{} RECV({}) frame segment[{}]",
                                conn, segment.length(), rx_segments_data.size());
                 rx_segments_data.emplace_back(std::move(segment));
               });
-            }
-            return read_exactly<may_cross_core>(tail_len
-            ).then([this, bulk_bptr = std::move(bulk_bptr)](auto tail_bptr) mutable {
-              bufferlist segment;
-              segment.append(std::move(bulk_bptr));
-              segment.append(std::move(tail_bptr));
-              logger().trace("{} RECV({}) frame segment[{}]",
-                             conn, segment.length(), rx_segments_data.size());
-              rx_segments_data.emplace_back(std::move(segment));
             });
           });
         }
