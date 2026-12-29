@@ -2887,6 +2887,10 @@ void PGScrubber::dump_schedule(ceph::Formatter* f) const
   if (m_active_target) {
     f->dump_bool("deep", m_active_target->is_deep());
     f->dump_bool("req_scrub", m_active_target->is_high_priority());
+    f->dump_bool("auto_repair", m_flags.auto_repair);
+    f->dump_bool("check_repair", m_flags.check_repair);
+    f->dump_bool("deep_scrub_on_error", m_flags.deep_scrub_on_error);
+    f->dump_unsigned("priority", m_flags.priority);
     f->dump_string(
         "schedule", m_scrub_job->blocked ? "blocked" : "scrubbing");
     f->dump_named_fmt("urgency", "{}", m_active_target->urgency());
