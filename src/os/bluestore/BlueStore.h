@@ -1489,6 +1489,7 @@ private:
 
   void _init_logger();
   void _shutdown_logger();
+  void _log_single_delete_counters(const char *when);
   int _reload_logger();
 
   int _open_path();

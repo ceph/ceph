@@ -2932,8 +2932,24 @@ int BlueStore::_reload_logger()
   return r;
 }
 
+void BlueStore::_log_single_delete_counters(const char *when)
+{
+  if (!cct->_conf->rocksdb_single_delete_check) {
+    return;
+  }
+  dout(1) << when << " onode single deletes "
+          << logger->get(l_bluestore_onode_single_delete)
+          << " sd rewrites " << logger->get(l_bluestore_onode_sd_rewrite)
+          << " cleared " << logger->get(l_bluestore_onode_sd_cleared)
+          << " probes " << logger->get(l_bluestore_onode_sd_probe)
+          << " ineligible " << logger->get(l_bluestore_onode_sd_ineligible)
+          << " omap single deletes " << logger->get(l_bluestore_omap_single_delete_count)
+          << dendl;
+}
+
 void BlueStore::_shutdown_logger()
 {
+  _log_single_delete_counters(__func__);
   cct->get_perfcounters_collection()->remove(logger);
   delete logger;
 }
@@ -14733,6 +14749,10 @@ uint8_t BlueStore::_rm_onode_key(TransContext *txc, OnodeRef& o)
   if (o->kv_present && o->onode.is_sd_safe() && _onode_sd_in_scope(o->oid)) {
     txc->t->rm_single_key(PREFIX_OBJ, o->key.c_str(), o->key.size());
     logger->inc(l_bluestore_onode_single_delete);
+    if (KeyValueDB::single_delete_log_due(
+          logger->get(l_bluestore_onode_single_delete))) {
+      _log_single_delete_counters("so far");
+    }
     hist = Onode::KV_HIST_CLEAN;
   } else {
     // a delete with no put left under it does not change the history
