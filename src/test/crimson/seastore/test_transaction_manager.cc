@@ -1231,6 +1231,10 @@ struct transaction_manager_test_t :
       }
       EXPECT_GE(stats.data_bytes, SIZE);
       EXPECT_GT(stats.io_depth_stats.num_io, 0U);
+      if (epm->get_main_backend_type() == backend_type_t::RANDOM_BLOCK) {
+	// the check for segments doesn't work with two tiers
+	ASSERT_TRUE(check_usage());
+      }
     });
   }
 

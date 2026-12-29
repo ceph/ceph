@@ -737,6 +737,10 @@ public:
   };
   friend std::ostream &operator<<(std::ostream &, const stat_printer_t &);
 
+  bool can_drop_backref() const {
+    return !tail_include_alloc;
+  }
+
 private:
   bool should_start_trim_dirty() const {
     return get_dirty_tail_target() > journal_dirty_tail;
@@ -744,10 +748,6 @@ private:
 
   bool should_stop_trim_dirty(const journal_seq_t &target) const {
     return target <= journal_dirty_tail;
-  }
-
-  bool can_drop_backref() const {
-    return !tail_include_alloc;
   }
 
   bool should_trim_alloc() const {
@@ -1359,7 +1359,8 @@ public:
 #endif
 
   // test only
-  virtual bool check_usage(bool has_cold_tier) = 0;
+  // has_backref: the store keeps its backref tree up to date
+  virtual bool check_usage(bool has_backref) = 0;
 
   struct stat_printer_t {
     const AsyncCleaner &cleaner;
@@ -1583,7 +1584,7 @@ public:
 
   // Testing interfaces
 
-  bool check_usage(bool has_cold_tier) final;
+  bool check_usage(bool has_backref) final;
 
 private:
   /*
@@ -2042,7 +2043,7 @@ public:
 
   // Testing interfaces
 
-  bool check_usage(bool has_cold_tier) final;
+  bool check_usage(bool has_backref) final;
 
   bool check_usage_is_empty() const final {
     // TODO

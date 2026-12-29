@@ -2096,7 +2096,7 @@ RBMCleaner::mount_ret RBMCleaner::mount()
   });
 }
 
-bool RBMCleaner::check_usage(bool has_cold_tier)
+bool RBMCleaner::check_usage(bool has_backref)
 {
   assert(detailed);
   const auto& rbms = rb_group->get_rb_managers();
@@ -2104,8 +2104,8 @@ bool RBMCleaner::check_usage(bool has_cold_tier)
   extent_callback->with_transaction_weak(
       "check_usage",
       CACHE_HINT_NOCACHE,
-      [this, &tracker, &rbms, has_cold_tier](auto &t) {
-    if (has_cold_tier) {
+      [this, &tracker, &rbms, has_backref](auto &t) {
+    if (has_backref) {
       return backref_manager.scan_mapped_space(
         t,
         [&tracker, &rbms](

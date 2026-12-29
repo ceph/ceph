@@ -1115,8 +1115,9 @@ private:
     // Testing interfaces
 
     bool check_usage() {
-      return main_cleaner->check_usage(has_cold_tier()) &&
-        (!has_cold_tier() || cold_cleaner->check_usage(true));
+      const bool has_backref = !trimmer->can_drop_backref();
+      return main_cleaner->check_usage(has_backref) &&
+        (!has_cold_tier() || cold_cleaner->check_usage(has_backref));
     }
 
     seastar::future<> run_until_halt();
