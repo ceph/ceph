@@ -4,6 +4,7 @@ add_executable(ceph_test_rados
   TestOpStat.cc
   Object.cc
   RadosModel.cc
+  rados_model_checksum.cc
   )
 target_link_libraries(ceph_test_rados
   librados
@@ -349,3 +350,12 @@ add_executable(unittest_io_sequence
   )
 add_ceph_unittest(unittest_io_sequence)
 target_link_libraries(unittest_io_sequence object_io_exerciser global)
+
+# unittest_rados_model
+add_executable(unittest_rados_model
+  test_rados_model_checksum.cc
+  rados_model_checksum.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_rados_model)
+target_link_libraries(unittest_rados_model global)

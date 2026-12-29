@@ -42,6 +42,8 @@ typename T::iterator rand_choose(T &cont) {
   return std::next(std::begin(cont), rand() % cont.size());
 }
 
+#include "rados_model_checksum.h"
+
 enum TestOpType {
   TEST_OP_READ,
   TEST_OP_WRITE,
@@ -1880,17 +1882,8 @@ public:
 	    }
 
 	    uint32_t checksum = 0;
-	    if (checksum_retvals[i] == 0) {
-	      try {
-	        auto bl_it = checksums[i].cbegin();
-	        uint32_t csum_count;
-	        decode(csum_count, bl_it);
-	        decode(checksum, bl_it);
-	      } catch (const buffer::error &err) {
-	        checksum_retvals[i] = -EBADMSG;
-	      }
-	    }
-	    if (checksum_retvals[i] != 0 || checksum != results[i].crc32c(-1)) {
+	    if (!read_checksum_matches(results[i], checksum_retvals[i],
+				       checksums[i], &checksum)) {
 	      std::cerr << num << ": oid " << oid << " checksum " << checksums[i]
 	           << " incorrect, expecting " << results[i].crc32c(-1)
                    << std::endl;
@@ -2612,28 +2605,15 @@ public:
       }
       if (tgt_value.has_contents()) {
 	uint32_t checksum[2] = {0};
-	if (checksum_retvals[1] == 0) {
-	  try {
-	    auto bl_it = checksums[1].cbegin();
-	    uint32_t csum_count;
-	    decode(csum_count, bl_it);
-	    decode(checksum[1], bl_it);
-	  } catch (const buffer::error &err) {
-	    checksum_retvals[1] = -EBADMSG;
-	  }
-	}
-    
-	if (checksum_retvals[1] != 0) {
-	  std::cerr << num << ": oid " << oid << " checksum retvals " << checksums[0]
+	checksum[0] = results[0].crc32c(-1);
+	if (!read_checksum_matches(results[1], checksum_retvals[1], checksums[1],
+				   &checksum[1])) {
+	  std::cerr << num << ": oid " << oid << " checksum retvals " << checksums[1]
 	       << " error " << std::endl;
 	  context->errors++;
-	}
-
-	checksum[0] = results[0].crc32c(-1);
-      
-	if (checksum[0] != checksum[1]) {
+	} else if (checksum[0] != checksum[1]) {
 	  std::cerr << num << ": oid " << oid << " checksum src " << checksum[0]
-	       << " chunksum tgt " << checksum[1] << " incorrect, expecting " 
+	       << " chunksum tgt " << checksum[1] << " incorrect, expecting "
 	       << results[0].crc32c(-1)
 	       << std::endl;
 	  context->errors++;
