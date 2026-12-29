@@ -3195,7 +3195,10 @@ Then run the following:
         """
 
         if yes_i_really_mean_it and not force:
-            raise OrchestratorError("force must be passed with --yes-i-really-mean-it", errno=errno.EINVAL)
+            raise OrchestratorError(
+                "--yes-i-really-mean-it requires --force. "
+                "Use: --force --yes-i-really-mean-it",
+                errno=errno.EINVAL)
 
         if len(self.cache.get_hosts()) == 1 and not yes_i_really_mean_it:
             raise OrchestratorError("Maintenance feature is not supported on single node clusters", errno=errno.ENOTSUP)
@@ -3230,8 +3233,9 @@ Then run the following:
             # and if so, place the host into maintenance by disabling the target
             rc, msg = self._host_ok_to_stop(hostname, force)
             if rc and not yes_i_really_mean_it:
+                bypass_flag = '--yes-i-really-mean-it' if force else '--force'
                 raise OrchestratorError(
-                    msg + '\nNote: Warnings can be bypassed with the --force flag', errno=rc)
+                    msg + f'\nNote: Warnings can be bypassed with the {bypass_flag} flag', errno=rc)
 
             with self._maintenance_noout_before_stop(hostname, host_daemons, yes_i_really_mean_it):
                 if 'nvmeof' in host_daemons:
