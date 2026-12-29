@@ -2,6 +2,10 @@
  Journaler
 ===========
 
+.. meta::
+   :description: The three advanced options of the MDS journaler: how often it writes the journal header, and how many striping periods it prefetches and zeroes ahead.
+   :ceph-page-type: reference
+
 The MDS journaler writes metadata updates into the CephFS metadata pool as a
 segmented journal. Clients and the MDS rely on that journal for recovery after
 a failover. The options below tune how often the journaler updates its write
