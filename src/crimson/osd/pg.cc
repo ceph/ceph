@@ -2458,7 +2458,14 @@ bool PG::PGLogEntryHandler::remove_ec_omap_journal_entry(
   const hobject_t &hoid,
   const ECOmapJournalEntry &entry)
 {
-  return get_ec_backend(*pg).remove_ec_omap_journal_entry(hoid, entry);
+  // The trimmer puts the entry's updates in t. Unlike BlueStore, the
+  // crimson stores do not show t to reads before it commits, so keep the
+  // entry for the reads until then.
+  t->register_on_commit(
+    new LambdaContext([pg=Ref<PG>(pg), hoid, entry](int) {
+      get_ec_backend(*pg).remove_ec_omap_journal_entry(hoid, entry);
+    }));
+  return true;
 }
 
 void PG::PGLogEntryHandler::omap_trim_delete_from_journal(
