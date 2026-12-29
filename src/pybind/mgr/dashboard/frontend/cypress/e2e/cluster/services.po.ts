@@ -126,6 +126,9 @@ export class ServicesPageHelper extends PageHelper {
     cy.get(`${this.pages.create.id}`).within(() => {
       cy.get('#service_type').should('be.disabled');
       cy.get('#service_id').should('be.disabled');
+      // wait for the form to be populated with the existing spec, otherwise
+      // the async response would overwrite the count typed below
+      cy.get('#count').should('not.have.value', '');
       cy.get('#count').clear().type(daemonCount);
       cy.get('cd-submit-button').click();
     });

@@ -81,7 +81,7 @@ check_device_available() {
 
     if [ "$failed" = "true" ]; then
             echo "ERROR: $DEVICE not found. You need to install $DEVICE or \
-    use a different device. Supported devices: chrome (default), chromium, electron or docker."
+    use a different device. Supported devices: chrome, chromium, electron (default) or docker."
         stop 1
     fi
 }
@@ -90,7 +90,7 @@ check_device_available() {
 : ${CYPRESS_CEPH2_URL:=''}
 : ${CYPRESS_LOGIN_PWD:=''}
 : ${CYPRESS_LOGIN_USER:=''}
-: ${DEVICE:="chrome"}
+: ${DEVICE:="electron"}
 : ${NO_COLOR:=1}
 : ${CYPRESS_ARGS:=''}
 : ${REMOTE:='false'}
