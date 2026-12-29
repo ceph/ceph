@@ -237,6 +237,9 @@ LogManager::flush_logs(
   omap_root_t &log_root,
   Transaction &t) 
 {
+  // If conflict handling for TRIM_LOG changes to reset transactions instead of
+  // destroying them, be aware that get_pending_lognode_delta_by_oid()
+  // may return nullopt after a reset.
   auto pending = tm.get_pending_lognode_delta_by_oid(*log_root.associated_oid, t.get_trans_id(), true);
   journal_seq_t flushed_through = JOURNAL_SEQ_NULL;
   transaction_id_t flushed_through_trans_id = TRANS_ID_NULL;
