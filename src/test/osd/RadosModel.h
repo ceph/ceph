@@ -69,7 +69,8 @@ enum TestOpType {
   TEST_OP_TIER_PROMOTE,
   TEST_OP_TIER_FLUSH,
   TEST_OP_SET_CHUNK,
-  TEST_OP_TIER_EVICT
+  TEST_OP_TIER_EVICT,
+  TEST_OP_REMOVE_CREATE
 };
 
 class LogHelper {
@@ -406,6 +407,76 @@ public:
   void set_no_omap(bool value)
   {
     no_omap = value;
+  }
+
+  // start a full compaction on every OSD (BlueStore compacts asynchronously)
+  int compact_osds()
+  {
+    bufferlist outbl;
+    std::string outs;
+    int r = rados.mon_command("{\"prefix\": \"osd ls\", \"format\": \"json\"}",
+                              {}, &outbl, &outs);
+    if (r < 0) {
+      std::cerr << "osd ls failed: " << cpp_strerror(r) << " " << outs << std::endl;
+      return r;
+    }
+    JSONParser osds;
+    if (!osds.parse(outbl.c_str(), outbl.length()) || !osds.is_array()) {
+      std::cerr << "cannot parse osd ls: " << outbl.to_str() << std::endl;
+      return -EINVAL;
+    }
+    for (auto& osd : osds.get_array_elements()) {
+      bufferlist out;
+      std::string s;
+      r = rados.osd_command(std::stoi(osd), "{\"prefix\": \"compact\"}", {}, &out, &s);
+      cout_prefix() << "compact osd." << osd << ": " << cpp_strerror(r) << std::endl;
+    }
+    return 0;
+  }
+
+  // compare the pool listing with the model; returns the number of mismatches
+  int verify_listing()
+  {
+    std::set<std::string> listed;
+    for (auto i = io_ctx.nobjects_begin(); i != io_ctx.nobjects_end(); ++i) {
+      const std::string &name = i->get_oid();
+      if (name.compare(0, prefix.size(), prefix) == 0) {
+        listed.insert(name.substr(prefix.size()));
+      }
+    }
+    std::lock_guard l{state_lock};
+    std::set<std::string> names;
+    for (auto &[snap, objs] : pool_obj_cont) {
+      for (auto &[name, desc] : objs) {
+        names.insert(name);
+      }
+    }
+    int bad = 0, whiteouts = 0;
+    for (auto &name : names) {
+      ObjectDesc desc;
+      ceph_assert(find_object(name, &desc));
+      bool is_listed = listed.erase(name);
+      if (!desc.deleted() && !is_listed) {
+        std::cerr << "Error: " << name << " exists in the model but is not listed" << std::endl;
+        ++bad;
+      } else if (desc.deleted() && is_listed) {
+        // a deleted head with clones stays as a whiteout until the snaps are trimmed
+        if (current_snap == 0) {
+          std::cerr << "Error: deleted object " << name << " is listed" << std::endl;
+          ++bad;
+        } else {
+          ++whiteouts;
+        }
+      }
+    }
+    for (auto &name : listed) {
+      std::cerr << "Error: listed object " << name << " is not in the model" << std::endl;
+      ++bad;
+    }
+    std::cout << "listing verified: " << names.size() << " names, "
+              << whiteouts << " deleted but listed (snapshots), "
+              << bad << " errors" << std::endl;
+    return bad;
   }
 
   void loop(TestOpGenerator *gen)
@@ -1167,17 +1238,22 @@ public:
 
   const bool do_append;
   const bool do_excl;
+  // remove the object in the same op as the first write, so the OSD
+  // deletes and recreates it in one transaction
+  bool do_remove_first;
 
   WriteOp(int n,
 	  RadosTestContext *context,
 	  const std::string &oid,
 	  bool do_append,
 	  bool do_excl,
-	  TestOpStat *stat = 0)
+          TestOpStat *stat = 0,
+          bool do_remove_first = false)
     : TestOp(n, context, stat),
       oid(oid),
       do_append(do_append),
-      do_excl(do_excl)
+      do_excl(do_excl),
+      do_remove_first(do_remove_first)
   {}
 		
   void _begin() override
@@ -1189,6 +1265,13 @@ public:
     std::string prefix = acc.str();
 
     cont = ContDesc(context->seq_num, context->current_snap, context->seq_num, prefix);
+
+    if (do_remove_first && context->get_watch_context(oid)) {
+      do_remove_first = false;
+    }
+    if (do_remove_first) {
+      context->remove_object(oid);
+    }
 
     ContentsGenerator *cont_gen;
     if (do_append) {
@@ -1246,6 +1329,11 @@ public:
 	context->rados.aio_create_completion((void*) cb_arg, &write_callback);
       waiting.insert(completion);
       librados::ObjectWriteOperation op;
+      if (do_remove_first && cb_arg->second->id == last_acked_tid + 1) {
+        op.remove();
+        // the object may not exist
+        op.set_op_flags2(LIBRADOS_OP_FLAG_FAILOK);
+      }
       if (do_append) {
 	op.append(to_write);
       } else {
@@ -1364,7 +1452,7 @@ public:
 
   std::string getType() override
   {
-    return "WriteOp";
+    return do_remove_first ? "RemoveCreateOp" : "WriteOp";
   }
 };
 
@@ -1642,6 +1730,7 @@ public:
   bufferlist header;
 
   std::map<std::string, bufferlist> xattrs;
+  bool head_only = false;
   ReadOp(int n,
 	 RadosTestContext *context,
 	 const std::string &oid,
@@ -1715,7 +1804,7 @@ public:
   void _begin() override
   {
     std::unique_lock state_locker{context->state_lock};
-    if (!(rand() % 4) && !context->snaps.empty()) {
+    if (!head_only && !(rand() % 4) && !context->snaps.empty()) {
       snap = rand_choose(context->snaps)->first;
       in_use = context->snaps_in_use.lookup_or_create(snap, snap);
     } else {

@@ -51,7 +51,7 @@ Synopsis
               rollback|setattr|rmattr|watch|copy_from|hit_set_list|is_dirty|
               undirty|cache_flush|cache_try_flush|cache_evict|append|append_excl|
               set_redirect|unset_redirect|chunk_read|tier_promote|tier_flush|
-              set_chunk|tier_evict> <weight>
+              set_chunk|tier_evict|remove_create> <weight>
         [--op <operation_type> <weight> ...]
         [--pool <pool_name>]
         [--max-ops <op_count>]
@@ -61,6 +61,8 @@ Synopsis
         [--min-stride-size <bytes>]
         [--max-stride-size <bytes>]
         [--max-seconds <seconds>]
+        [--final-verify]
+        [--compact-before-verify]
         [--ec-pool]
         [--no-omap]
         [--no-sparse]
@@ -107,6 +109,18 @@ Core Parameters
 ``--max-seconds <n>``
     Wall-clock time limit in seconds. ``0`` means unlimited (run until
     ``--max-ops`` is exhausted). Default: ``0``.
+
+``--final-verify``
+    After the run, read every object the run used (a deleted object must
+    return ``ENOENT``) and compare the pool listing with the model. A
+    listed object that the model deleted is an error, unless the run took
+    snapshots, which can leave a whiteout. Exits with status 1 on a
+    mismatch.
+
+``--compact-before-verify``
+    Implies ``--final-verify``. Before verifying, ask every OSD to compact
+    its database. Set ``bluestore_async_db_compaction`` to false on the
+    OSDs, or each OSD answers before its compaction is done.
 
 Object Geometry
 ---------------
@@ -350,6 +364,10 @@ weight 50.
    * - ``tier_evict``
      - Yes
      - Evict object to backing tier.
+   * - ``remove_create``
+     - Yes
+     - Remove and rewrite the object in the same op, so the OSD deletes and
+       recreates it in one transaction. The remove may fail with ``ENOENT``.
 
 Environment Variables
 ---------------------

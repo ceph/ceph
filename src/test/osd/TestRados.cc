@@ -399,6 +399,12 @@ private:
 	   << context.current_snap << std::endl;
       return new WriteOp(m_op, &context, oid, true, true, m_stats);
 
+    case TEST_OP_REMOVE_CREATE:
+      oid = *(rand_choose(context.oid_not_in_use));
+      context.cout_prefix() << m_op << ": " << "remove_create oid " << oid
+           << " current snap is " << context.current_snap << std::endl;
+      return new WriteOp(m_op, &context, oid, m_ec_pool, false, m_stats, true);
+
     case TEST_OP_CHUNK_READ:
       oid = *(rand_choose(context.oid_not_in_use));
       context.cout_prefix() << m_op << ": " << "chunk read oid " << oid << " target oid " << oid2 << std::endl;
@@ -465,6 +471,47 @@ private:
   RadosTestContext *context;
 };
 
+// one head read of every object the run used, then stop
+class VerifyGenerator : public TestOpGenerator {
+public:
+  VerifyGenerator(TestOpStat *stats, int objects)
+    : m_stats(stats), m_objects(objects) {}
+  TestOp *next(RadosTestContext &context) override
+  {
+    if (m_names.empty() && !m_listed) {
+      m_listed = true;
+      for (auto &[snap, objs] : context.pool_obj_cont) {
+        for (auto &[name, desc] : objs) {
+          m_names.insert(name);
+        }
+      }
+      for (int n = 1; n <= m_objects; ++n) {
+        m_names.insert(std::to_string(n));
+      }
+      m_pos = m_names.begin();
+    }
+    while (m_pos != m_names.end()) {
+      const std::string &oid = *m_pos++;
+      if (!context.oid_not_in_use.count(oid)) {
+        continue;
+      }
+      auto op = new ReadOp(++m_op, &context, oid, false, false, 0, m_stats);
+      op->head_only = true;
+      return op;
+    }
+    return nullptr;
+  }
+private:
+  TestOpStat *m_stats;
+  int m_objects;
+  // above the run's op numbers, so that the log tells the reads apart
+  static constexpr int first_verify_op = 1000000000;
+  int m_op = first_verify_op;
+  bool m_listed = false;
+  std::set<std::string> m_names;
+  std::set<std::string>::iterator m_pos;
+};
+
 void usage(const char *prog)
 {
   cout << "Usage: " << prog << std::endl;
@@ -472,7 +519,7 @@ void usage(const char *prog)
   cout << "              rollback|setattr|rmattr|watch|copy_from|hit_set_list|is_dirty|" << std::endl;
   cout << "              undirty|cache_flush|cache_try_flush|cache_evict|append|append_excl|" << std::endl;
   cout << "              set_redirect|unset_redirect|chunk_read|tier_promote|tier_flush|" << std::endl;
-  cout << "              set_chunk|tier_evict> <weight>" << std::endl;
+  cout << "              set_chunk|tier_evict|remove_create> <weight>" << std::endl;
   cout << "        [--op <operation_type> <weight> ...]" << std::endl;
   cout << "        [--pool <pool_name>]" << std::endl;
   cout << "        [--max-ops <op_count>]" << std::endl;
@@ -482,6 +529,9 @@ void usage(const char *prog)
   cout << "        [--min-stride-size <bytes>]" << std::endl;
   cout << "        [--max-stride-size <bytes>]" << std::endl;
   cout << "        [--max-seconds <seconds>]" << std::endl;
+  cout << "        [--final-verify]                 after the run, read every object and" << std::endl;
+  cout << "                                         compare the pool listing with the model" << std::endl;
+  cout << "        [--compact-before-verify]        first compact every OSD's database" << std::endl;
   cout << "        [--ec-pool]" << std::endl;
   cout << "        [--no-omap]" << std::endl;
   cout << "        [--no-sparse]" << std::endl;
@@ -521,6 +571,8 @@ int main(int argc, char **argv)
   int64_t size = 4000000; // 4 MB
   int64_t min_stride_size = -1, max_stride_size = -1;
   int max_seconds = 0;
+  bool final_verify = false;
+  bool compact_before_verify = false;
   bool pool_snaps = false;
   bool write_fadvise_dontneed = false;
 
@@ -556,6 +608,7 @@ int main(int argc, char **argv)
     { TEST_OP_TIER_FLUSH, "tier_flush", true },
     { TEST_OP_SET_CHUNK, "set_chunk", true },
     { TEST_OP_TIER_EVICT, "tier_evict", true },
+    { TEST_OP_REMOVE_CREATE, "remove_create", true },
     { TEST_OP_READ /* grr */, NULL },
   };
 
@@ -598,6 +651,12 @@ int main(int argc, char **argv)
       ops = atoi(argv[++i]);
     else if (strcmp(argv[i], "--pool") == 0)
       pool_name = argv[++i];
+    else if (strcmp(argv[i], "--final-verify") == 0)
+      final_verify = true;
+    else if (strcmp(argv[i], "--compact-before-verify") == 0) {
+      final_verify = true;
+      compact_before_verify = true;
+    }
     else if (strcmp(argv[i], "--max-seconds") == 0)
       max_seconds = atoi(argv[++i]);
     else if (strcmp(argv[i], "--objects") == 0)
@@ -832,6 +891,17 @@ int main(int argc, char **argv)
   }
 
   context.loop(&gen);
+  if (final_verify) {
+    if (compact_before_verify) {
+      context.compact_osds();
+    }
+    VerifyGenerator verify(&stats, objects);
+    context.loop(&verify);
+    if (context.verify_listing() > 0) {
+      cerr << "final verification failed" << std::endl;
+      exit(1);
+    }
+  }
   if (enable_dedup) {
     if (!context.check_chunks_refcount(context.low_tier_io_ctx, context.io_ctx)) {
       cerr << " Invalid refcount " << std::endl;
