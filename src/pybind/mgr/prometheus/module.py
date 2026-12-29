@@ -16,8 +16,9 @@ from cherrypy_mgr import CherryPyMgr
 from cherrypy import _cptree
 
 from .cli import PrometheusCLICommand
+from .pg_rebuild import BUCKETS as PG_REBUILD_BUCKETS, PGRebuildTracker, is_rebuilding
 
-from mgr_module import MgrModule, MgrStandbyModule, PG_STATES, Option, ServiceInfoT, HandleCommandResult, _get_localized_key
+from mgr_module import MgrModule, MgrStandbyModule, NotifyType, PG_STATES, Option, ServiceInfoT, HandleCommandResult, _get_localized_key
 from mgr_util import get_default_addr, profile_method, build_url, test_port_allocation, PortAlreadyInUse, verify_tls_files
 from orchestrator import OrchestratorClientMixin, raise_if_exception, OrchestratorError
 from rbd import RBD
@@ -833,6 +834,8 @@ class Module(MgrModule, OrchestratorClientMixin):
             desc='Path to SSL key file'),
     ]
 
+    NOTIFY_TYPES = [NotifyType.pg_summary]
+
     STALE_CACHE_FAIL = 'fail'
     STALE_CACHE_RETURN = 'return'
 
@@ -871,6 +874,7 @@ class Module(MgrModule, OrchestratorClientMixin):
         _global_instance = self
         self.metrics_thread = MetricCollectionThread(_global_instance)
         self.health_history = HealthHistory(self)
+        self.pg_rebuild = PGRebuildTracker()
 
     def _setup_static_metrics(self) -> Dict[str, Metric]:
         metrics = {}
@@ -996,6 +1000,33 @@ class Module(MgrModule, OrchestratorClientMixin):
             'gauge',
             'pg_total',
             'PG Total Count per Pool',
+            ('pool_id',)
+        )
+
+        metrics['pg_rebuild_duration_seconds_bucket'] = Metric(
+            'counter',
+            'pg_rebuild_duration_seconds_bucket',
+            'Number of completed PG rebuilds (recovery/backfill) per pool '
+            'that took at most `le` seconds',
+            ('pool_id', 'le')
+        )
+        metrics['pg_rebuild_duration_seconds_sum'] = Metric(
+            'counter',
+            'pg_rebuild_duration_seconds_sum',
+            'Total duration of completed PG rebuilds per pool',
+            ('pool_id',)
+        )
+        metrics['pg_rebuild_duration_seconds_count'] = Metric(
+            'counter',
+            'pg_rebuild_duration_seconds_count',
+            'Number of completed PG rebuilds per pool',
+            ('pool_id',)
+        )
+        metrics['pg_rebuild_oldest_active_seconds'] = Metric(
+            'gauge',
+            'pg_rebuild_oldest_active_seconds',
+            'Age of the longest running PG rebuild per pool; only exported '
+            'for pools that have a rebuild in progress',
             ('pool_id',)
         )
 
@@ -1490,6 +1521,44 @@ class Module(MgrModule, OrchestratorClientMixin):
                     self.metrics["pg_{}".format(state)].set(num, (pool,))
                 except KeyError:
                     self.log.warning("skipping pg in unknown state {}".format(state))
+
+    def notify(self, notify_type: NotifyType, notify_id: str) -> None:
+        if notify_type != NotifyType.pg_summary:
+            return
+        try:
+            self._update_pg_rebuild()
+        except Exception:
+            self.log.exception('failed to update PG rebuild tracking')
+
+    def _update_pg_rebuild(self) -> None:
+        # Runs on every PG summary notification (a few seconds apart), which
+        # gives the rebuild durations their resolution. pg_summary only holds
+        # per-state counts. The per-PG states are fetched only while a rebuild
+        # is in progress or is starting, so the cost on a healthy cluster does
+        # not depend on the number of PGs.
+        pg_summary = self.get('pg_summary')
+        if not (self.pg_rebuild.has_active()
+                or any(is_rebuilding(s) for s in pg_summary['all'])):
+            return
+        pg_progress = self.get('pg_progress')
+        if pg_progress.get('pg_ready'):
+            self.pg_rebuild.update(
+                {pgid: pg['state'] for pgid, pg in pg_progress['pgs'].items()},
+                time.time())
+
+    @profile_method()
+    def get_pg_rebuild(self) -> None:
+        pools = list(self.get('pg_summary')['by_pool'])
+        hists, oldest = self.pg_rebuild.snapshot(pools, time.time())
+        for pool, (cumulative, total, count) in hists.items():
+            for bound, num in zip(PG_REBUILD_BUCKETS, cumulative):
+                self.metrics['pg_rebuild_duration_seconds_bucket'].set(
+                    num, (pool, str(bound)))
+            self.metrics['pg_rebuild_duration_seconds_bucket'].set(count, (pool, '+Inf'))
+            self.metrics['pg_rebuild_duration_seconds_sum'].set(total, (pool,))
+            self.metrics['pg_rebuild_duration_seconds_count'].set(count, (pool,))
+        for pool, age in oldest.items():
+            self.metrics['pg_rebuild_oldest_active_seconds'].set(age, (pool,))
 
     @profile_method()
     def get_osd_stats(self) -> None:
@@ -2407,6 +2476,7 @@ class Module(MgrModule, OrchestratorClientMixin):
         self.get_mgr_status()
         self.get_metadata_and_osd_status()
         self.get_pg_status()
+        self.get_pg_rebuild()
         self.get_pool_repaired_objects()
         self.get_num_objects()
         self.get_all_daemon_health_metrics()
