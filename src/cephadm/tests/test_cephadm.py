@@ -1651,6 +1651,52 @@ ff792c06d8544b983.scope not found.: OCI runtime error"""
                 ipv6_cluster_network=False
             )
 
+    def test_bootstrap_writes_public_network_before_mon_restart(self, cephadm_fs):
+        mon_id = 'a'
+        mon_network = '192.168.100.0/24'
+        mon_dir = '/var/lib/ceph/mon/ceph-a'
+        conf_path = mon_dir + '/config'
+        cephadm_fs.create_file('/etc/ceph/ceph.conf', contents='[global]\nfsid = x\n')
+        cephadm_fs.create_file(conf_path, contents='[global]\nfsid = x\n')
+        cephadm_fs.create_file('/tmp/ceph.conf', contents='')
+
+        ctx = _cephadm.CephadmContext()
+        ctx.no_minimize_config = False
+        ctx.config = '/etc/ceph/ceph.conf'
+        ctx.output_config = '/tmp/ceph.conf'
+
+        def cli(cmd, mounts=None):
+            return '', '', 0
+
+        def restart(_ctx, cmd):
+            with open(conf_path) as f:
+                text = f.read()
+            assert f'[mon.{mon_id}]' in text
+            assert f'public network = {mon_network}' in text
+            assert cmd[0:2] == ['systemctl', 'restart']
+
+        with mock.patch.object(_cephadm, 'call_throws', side_effect=restart):
+            _cephadm.finish_bootstrap_config(
+                ctx=ctx,
+                fsid=_cephadm.make_fsid(),
+                config='',
+                mon_id=mon_id,
+                mon_dir=mon_dir,
+                mon_network=mon_network,
+                ipv6=False,
+                cli=cli,
+                cluster_network=None,
+                ipv6_cluster_network=False,
+            )
+
+        with open(conf_path) as f:
+            assert f'public network = {mon_network}' in f.read()
+
+        with open(ctx.output_config) as f:
+            output = f.read()
+        assert '[mon.a]' not in output
+        assert 'public network' not in output
+
 
 class TestMaintenance:
     systemd_target = "ceph.00000000-0000-0000-0000-000000c0ffee.target"

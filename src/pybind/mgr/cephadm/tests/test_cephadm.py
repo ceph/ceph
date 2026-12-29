@@ -15,6 +15,7 @@ from cephadm.inventory import (
     SpecDescription,
     SpecStore,
 )
+from cephadm.services.cephadmservice import CephadmDaemonDeploySpec
 from cephadm.services.osd import OSD, OSDRemovalQueue, OsdIdClaims
 from cephadm.services.nvmeof import NvmeofService
 from cephadm.services.service_registry import service_registry
@@ -4775,3 +4776,38 @@ class TestCephadmLogDestination:
                 f'cephadm should be called with --log-dest={dest!r} '
                 f'when cephadm_log_destination is {log_destination!r}'
             )
+
+
+class TestMonPublicNetworkChanged(object):
+    def _spec(self, daemon_type='mon', daemon_id='a'):
+        return CephadmDaemonDeploySpec(
+            host='host1',
+            daemon_id=daemon_id,
+            service_name=daemon_type,
+            daemon_type=daemon_type,
+        )
+
+    def test_ignores_non_mon(self, cephadm_module):
+        cephadm_module.mon_command = mock.Mock()
+        changed = cephadm_module._mon_public_network_changed(self._spec('osd', '0'))
+        assert changed is False
+        cephadm_module.mon_command.assert_not_called()
+
+    @pytest.mark.parametrize('show,expected', [
+        ((1, '', 'timeout'), False),
+        ((0, '', ''), True),
+        ((0, ' \n\t', ''), True),
+        ((0, '192.168.100.0/24\n', ''), False),
+        ((0, '10.0.0.0/8', ''), True),
+    ])
+    def test_show_result(self, cephadm_module, show, expected):
+        def mon_command(cmd):
+            if cmd['prefix'] == 'config get':
+                return 0, '192.168.100.0/24', ''
+            assert cmd['prefix'] == 'config show'
+            assert cmd['who'] == 'mon.a'
+            return show
+
+        cephadm_module.mon_command = mock.Mock(side_effect=mon_command)
+        changed = cephadm_module._mon_public_network_changed(self._spec())
+        assert changed is expected

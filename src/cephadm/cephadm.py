@@ -3457,6 +3457,17 @@ def finish_bootstrap_config(
         # re-read our minimized config
         with open(mon_dir + '/config', 'r') as f:
             config = f.read()
+        # public_network is a startup-only option. Other mons get it in their
+        # local conf via MonService.prepare_create; the bootstrap mon must too,
+        # otherwise `ceph config show` reports an empty runtime value for it.
+        if mon_network:
+            # Keep this out of `config`. That string is the minimal conf
+            # written to ctx.output_config for clients.
+            mon_conf = config + f'\n[mon.{mon_id}]\npublic network = {mon_network}\n'
+            conf_path = mon_dir + '/config'
+            st = os.stat(conf_path)
+            with write_new(conf_path, owner=(st.st_uid, st.st_gid)) as f:
+                f.write(mon_conf)
         logger.info('Restarting the monitor...')
         call_throws(ctx, [
             'systemctl',
