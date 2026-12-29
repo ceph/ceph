@@ -1,0 +1,13 @@
+release-notes:
+  section:
+    build:
+      notes:
+        - |
+          On EL9, the `ceph-common` package does not have the man page
+          `ceph-news`. Read the
+          [release notes online](https://docs.ceph.com/en/latest/releases/).
+          See [issue 85779](https://tracker.ceph.com/issues/85779).
+        - |
+          Packagers: set the new CMake option `WITH_CEPH_NEWS` to `OFF` to
+          build Ceph without the man page `ceph-news`. The build then does not
+          need the Python module `markdown-it-py`.

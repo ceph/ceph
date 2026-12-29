@@ -2,7 +2,12 @@ set(sphinx_input)
 set(sphinx_output)
 set(sphinx_output_dir ${CMAKE_BINARY_DIR}/doc/man)
 
-add_subdirectory(7)
+if(WITH_CEPH_NEWS)
+  add_subdirectory(7)
+else()
+  # man/conf.py reads this tag.
+  set(sphinx_tags -t no_ceph_news)
+endif()
 add_subdirectory(8)
 
 # ceph-news(7) shows the release notes with the Sphinx extension
@@ -24,7 +29,7 @@ list(APPEND sphinx_input
 
 add_custom_command(
   OUTPUT ${sphinx_output}
-  COMMAND ${SPHINX_BUILD} -b man -t man -d ${CMAKE_BINARY_DIR}/doc/doctrees -c ${CMAKE_SOURCE_DIR}/man ${CMAKE_CURRENT_SOURCE_DIR} ${sphinx_output_dir}
+  COMMAND ${SPHINX_BUILD} -b man -t man ${sphinx_tags} -d ${CMAKE_BINARY_DIR}/doc/doctrees -c ${CMAKE_SOURCE_DIR}/man ${CMAKE_CURRENT_SOURCE_DIR} ${sphinx_output_dir}
   DEPENDS ${sphinx_input})
 
 add_custom_target(

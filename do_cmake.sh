@@ -36,6 +36,8 @@ if [ -r /etc/os-release ]; then
               PYBUILD="3.12"
           elif [ "$MAJOR_VER" -ge "9" ] ; then
               PYBUILD="3.9"
+              # EL9 has no package for markdown-it-py, which ceph-news(7) needs.
+              ARGS+=" -DWITH_CEPH_NEWS=OFF"
           elif [ "$MAJOR_VER" -ge "8" ] ; then
               PYBUILD="3.6"
           fi

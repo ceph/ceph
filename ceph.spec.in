@@ -147,6 +147,13 @@
 %bcond_with pypkg
 %endif
 
+# EL9 has no package for markdown-it-py, which ceph-news(7) needs.
+%if 0%{?rhel} && 0%{?rhel} < 10
+%bcond_with ceph_news
+%else
+%bcond_without ceph_news
+%endif
+
 %{!?_udevrulesdir: %global _udevrulesdir /lib/udev/rules.d}
 %{!?tmpfiles_create: %global tmpfiles_create systemd-tmpfiles --create}
 %{!?python3_version_nodots: %global python3_version_nodots 3}
@@ -395,7 +402,9 @@ BuildRequires:  gcc-toolset-%{gts_version}-libubsan-devel
 BuildRequires:  gcc-toolset-%{gts_version}-libasan-devel
 %endif
 %endif
+%if %{with ceph_news}
 BuildRequires:	python3dist(markdown-it-py)
+%endif
 BuildRequires:	python3dist(prettytable)
 BuildRequires:	python3dist(pyyaml)
 BuildRequires:	python3dist(sphinx)
@@ -1785,6 +1794,9 @@ cmake .. \
     -DCMAKE_INSTALL_INCLUDEDIR:PATH=%{_includedir} \
     -DSYSTEMD_SYSTEM_UNIT_DIR:PATH=%{_unitdir} \
     -DWITH_MANPAGE:BOOL=ON \
+%if %{without ceph_news}
+    -DWITH_CEPH_NEWS:BOOL=OFF \
+%endif
     -DWITH_PYTHON3:STRING=%{python3_version} \
     -DWITH_MGR_DASHBOARD_FRONTEND:BOOL=OFF \
 %if 0%{?suse_version}
@@ -2195,7 +2207,9 @@ exit 0
 %dir %{_libdir}/ceph/denc
 %{_libdir}/ceph/denc/denc-mod-*.so
 %{_tmpfilesdir}/ceph-common.conf
+%if %{with ceph_news}
 %{_mandir}/man7/ceph-news.7*
+%endif
 %{_mandir}/man8/ceph-authtool.8*
 %{_mandir}/man8/ceph-conf.8*
 %{_mandir}/man8/ceph-dencoder.8*
