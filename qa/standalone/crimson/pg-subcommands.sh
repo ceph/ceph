@@ -123,6 +123,30 @@ _check_tell_pgid() {
     done
 }
 
+# The time offset of schedule-[deep-]scrub must not be lost, whichever form of
+# the command is used. Crimson reports the faked scrub stamp in its reply.
+_check_schedule_offset() {
+    local pgid=$1
+    local offset=3600
+    local cmd form json stamp age
+
+    for cmd in schedule-scrub schedule-deep-scrub; do
+        for form in tell pg; do
+            json=$(ceph --format json $form $pgid $cmd $offset) || return 1
+            stamp=$(echo "$json" | jq -r '.stamp') || return 1
+            age=$(( $(date +%s) - $(date -d "$stamp" +%s) ))
+            if (( age < offset || age > offset + 60 )); then
+                echo "ceph $form $pgid $cmd $offset: unexpected stamp $stamp"
+                return 1
+            fi
+        done
+        if ceph pg $pgid $cmd not_a_number; then
+            echo "ceph pg $pgid $cmd: an invalid offset was accepted"
+            return 1
+        fi
+    done
+}
+
 function run() {
     local dir=$1
     shift
@@ -205,6 +229,7 @@ function TEST_b_crimson_save_and_compare() {
     _save_outputs $pgid "$OUTDIR/crimson" || return 1
     _check_tell_pgid $pgid || return 1
     ceph tell $pgid scrub_metrics || return 1
+    _check_schedule_offset $pgid || return 1
 
     if [ -f "$OUTDIR/classic/query.json" ]; then
         echo "=== Comparing Classic vs Crimson Outputs ==="

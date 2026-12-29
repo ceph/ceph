@@ -16,6 +16,7 @@
 
 #include "common/errno.h" // for cpp_strerror()
 #include "common/options.h"
+#include "common/strtol.h" // for ceph::parse()
 #include "common/version.h"
 #include "messages/MCommand.h"
 #include "messages/MCommandReply.h"
@@ -106,6 +107,18 @@ auto AdminSocket::parse_cmd(const std::vector<std::string>& cmd)
           cmdmap["offset"] = std::move(*arg);
         } else if (pg_subcmd == "mark_unfound_lost") {
           cmdmap["mulcmd"] = std::move(*arg);
+        } else if (pg_subcmd == "schedule-scrub" ||
+                   pg_subcmd == "schedule-deep-scrub") {
+          // unlike the 'arg' string, 'time' is an integer
+          const auto time_offset = ceph::parse<int64_t>(*arg);
+          if (!time_offset) {
+            ERROR("invalid time offset: {}", cmd);
+            return tell_result_t{
+              -EINVAL,
+              fmt::format("invalid time offset '{}'", *arg),
+              std::move(out)};
+          }
+          cmdmap["time"] = *time_offset;
         }
         cmdmap.erase("arg");
       }
