@@ -666,6 +666,10 @@ void RadosIo::inject_error(const InjectKey& key, S& request) {
       if (write) {
         last_write_inject = key;
       }
+      // The inject went to the primary of the monitor's map, which can be
+      // newer than the map the objecter sends the next ops with
+      rc = rados.wait_for_latest_osdmap();
+      ceph_assert(rc == 0);
       return;
     }
     if (attempt == 60) {
