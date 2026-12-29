@@ -45,6 +45,19 @@ std::string gen_random_string(size_t size) {
   return s;
 }
 
+static constexpr const char *kv_test_temp_dir = "kv_test_temp_dir";
+
+static void recreate_kv_test_temp_dir()
+{
+  std::error_code ec;
+  std::filesystem::remove_all(kv_test_temp_dir, ec);
+  int r = ::mkdir(kv_test_temp_dir, 0777);
+  if (r < 0) {
+    r = -errno;
+    FAIL() << "unable to create " << kv_test_temp_dir << ": " << cpp_strerror(r);
+  }
+}
+
 class KVTest : public ::testing::TestWithParam<const char*> {
 public:
   boost::scoped_ptr<KeyValueDB> db;
@@ -140,18 +153,12 @@ public:
   }
 
   void SetUp() override {
-    int r = ::mkdir("kv_test_temp_dir", 0777);
-    if (r < 0 && errno != EEXIST) {
-      r = -errno;
-      cerr << __func__ << ": unable to create kv_test_temp_dir: "
-	   << cpp_strerror(r) << std::endl;
-      return;
-    }
+    recreate_kv_test_temp_dir();
     init();
   }
   void TearDown() override {
     fini();
-    rm_r("kv_test_temp_dir");
+    rm_r(kv_test_temp_dir);
   }
 };
 
@@ -908,15 +915,9 @@ public:
   void SetUp() override {
     verbose = getenv("VERBOSE") && strcmp(getenv("VERBOSE"), "1") == 0;
 
-    int r = ::mkdir("kv_test_temp_dir", 0777);
-    if (r < 0 && errno != EEXIST) {
-      r = -errno;
-      cerr << __func__ << ": unable to create kv_test_temp_dir: "
-	   << cpp_strerror(r) << std::endl;
-      return;
-    }
+    recreate_kv_test_temp_dir();
     db.reset(KeyValueDB::create(g_ceph_context, "rocksdb",
-				"kv_test_temp_dir"));
+				kv_test_temp_dir));
     ASSERT_EQ(0, db->init(g_conf()->bluestore_rocksdb_options));
     if (verbose)
       cout << "Creating database with sharding: " << GetParam() << std::endl;
@@ -924,7 +925,7 @@ public:
   }
   void TearDown() override {
     db.reset(nullptr);
-    rm_r("kv_test_temp_dir");
+    rm_r(kv_test_temp_dir);
   }
 
   /*
@@ -1229,16 +1230,10 @@ public:
   void SetUp() override {
     verbose = getenv("VERBOSE") && strcmp(getenv("VERBOSE"), "1") == 0;
 
-    int r = ::mkdir("kv_test_temp_dir", 0777);
-    if (r < 0 && errno != EEXIST) {
-      r = -errno;
-      cerr << __func__ << ": unable to create kv_test_temp_dir: "
-	   << cpp_strerror(r) << std::endl;
-      return;
-    }
+    recreate_kv_test_temp_dir();
 
     KeyValueDB* db_kv = KeyValueDB::create(g_ceph_context, "rocksdb",
-					 "kv_test_temp_dir");
+					 kv_test_temp_dir);
     RocksDBStore* db_rocks = dynamic_cast<RocksDBStore*>(db_kv);
     ceph_assert(db_rocks);
     db.reset(db_rocks);
@@ -1246,7 +1241,7 @@ public:
   }
   void TearDown() override {
     db.reset(nullptr);
-    rm_r("kv_test_temp_dir");
+    rm_r(kv_test_temp_dir);
   }
 
   bool verbose;
@@ -1516,15 +1511,9 @@ public:
   void SetUp() override {
     verbose = getenv("VERBOSE") && strcmp(getenv("VERBOSE"), "1") == 0;
 
-    int r = ::mkdir("kv_test_temp_dir", 0777);
-    if (r < 0 && errno != EEXIST) {
-      r = -errno;
-      cerr << __func__ << ": unable to create kv_test_temp_dir: "
-        << cpp_strerror(r) << std::endl;
-      return;
-    }
+    recreate_kv_test_temp_dir();
 
-    KeyValueDB* db_kv = KeyValueDB::create(g_ceph_context, "rocksdb", "kv_test_temp_dir");
+    KeyValueDB* db_kv = KeyValueDB::create(g_ceph_context, "rocksdb", kv_test_temp_dir);
     RocksDBStore* db_rocks = dynamic_cast<RocksDBStore*>(db_kv);
     ceph_assert(db_rocks);
     db.reset(db_rocks);
@@ -1533,7 +1522,7 @@ public:
 
   void TearDown() override {
     db.reset(nullptr);
-    rm_r("kv_test_temp_dir");
+    rm_r(kv_test_temp_dir);
   }
 
   bool is_jenkins() {
