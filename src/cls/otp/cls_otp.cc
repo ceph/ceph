@@ -324,6 +324,20 @@ static int otp_set_op(cls_method_context_t hctx,
     return r;
   }
 
+  set<string> new_ids;
+  for (const auto& entry : op.entries) {
+    new_ids.insert(entry.id);
+  }
+  for (auto id : h.ids) {
+    if (new_ids.count(id) == 0) {
+      r = remove_otp_instance(hctx, id);
+      if (r < 0) {
+        return r;
+      }
+    }
+  }
+  h.ids = std::move(new_ids);
+
   for (auto entry : op.entries) {
     otp_instance instance;
     r = get_otp_instance(hctx, entry.id, &instance);
@@ -342,8 +356,6 @@ static int otp_set_op(cls_method_context_t hctx,
     if (r < 0) {
       return r;
     }
-
-    h.ids.insert(entry.id);
   }
 
   r = write_header(hctx, h);
