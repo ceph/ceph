@@ -2641,7 +2641,9 @@ void Server::set_reply_extra_bl(const cref_t<MClientRequest> &req, inodeno_t ino
 
 void Server::handle_client_request(const cref_t<MClientRequest> &req)
 {
-  dout(4) << "handle_client_request " << *req << dendl;
+  // not at 5 or below: the default debug_mds (1/5) would format every request
+  // under mds_lock just to keep it in memory
+  dout(7) << "handle_client_request " << *req << dendl;
 
   if (mds->logger)
     mds->logger->inc(l_mds_request);
