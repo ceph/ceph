@@ -2086,6 +2086,22 @@ class TestCephadm(object):
             assert all(any(cmd in exp_cmd for exp_cmd in exp_commands)
                        for cmd in out), f'Expected cmds from f{out} in {exp_commands}'
 
+    @mock.patch('cephadm.services.osd.OSDService._run_ceph_volume_command')
+    def test_driveselection_to_ceph_volume_retry(self, run_volume, cephadm_module):
+        spec = DriveGroupSpec(service_id='replace', placement=PlacementSpec(host_pattern='test'),
+                              data_devices=DeviceSelection(paths=[
+                                  {'path': '/dev/sda', 'crush_device_class': 'hdd'},
+                                  {'path': '/dev/sdb', 'crush_device_class': 'ssd'},
+                              ]))
+        selection = DriveSelection(spec, [])
+        service = cephadm_module.osd_service
+        # The first batch was prepared before the previous attempt stopped.
+        run_volume.side_effect = [(['[]'], [], 0), (['[{"data": "/dev/sdb"}]'], [], 0)]
+        first, second = cephadm_module.wait_async(
+            service._plan_lvm_replacements('test', selection, ['17']))
+        assert '--osd-ids' not in first
+        assert '--osd-ids 17' in second
+
     @pytest.mark.parametrize(
         "devices, preview, exp_commands",
         [

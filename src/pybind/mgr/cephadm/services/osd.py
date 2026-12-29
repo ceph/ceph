@@ -121,8 +121,11 @@ class OSDService(CephService):
 
             osd_id_claims_for_host = osd_id_claims.filtered_by_host(host)
 
-            cmds: List[str] = self.driveselection_to_ceph_volume(drive_selection,
-                                                                 osd_id_claims_for_host)
+            if self._needs_lvm_plan(drive_selection, osd_id_claims_for_host):
+                cmds = await self._plan_lvm_replacements(
+                    host, drive_selection, osd_id_claims_for_host, creation_cfg=creation_cfg)
+            else:
+                cmds = self.driveselection_to_ceph_volume(drive_selection, osd_id_claims_for_host)
             if not cmds:
                 logger.debug("No data_devices, skipping DriveGroup: {}".format(
                     drive_group.service_id))
@@ -367,6 +370,26 @@ class OSDService(CephService):
         logger.debug(f"Resulting ceph-volume cmds: {cmds}")
         return cmds
 
+    @staticmethod
+    def _needs_lvm_plan(selection: DriveSelection, claims: List[str]) -> bool:
+        return (bool(claims) and selection.spec.method != 'raw'
+                and len(translate.to_ceph_volume(selection).prepare_devices()) > 1)
+
+    async def _plan_lvm_replacements(self, host: str, selection: DriveSelection,
+                                     claims: List[str], preview: bool = False,
+                                     creation_cfg: Optional[dict[str, str]] = None) -> List[str]:
+        # Only ceph-volume knows how many slots are still free on a retry.
+        batch_sizes = []
+        for cmd in translate.to_ceph_volume(selection, preview=True).run():
+            out, err, code = await self._run_ceph_volume_command(host, cmd, creation_cfg=creation_cfg)
+            if code:
+                raise OrchestratorError(f"Failed to plan OSDs on {host}: {' '.join(err)}")
+            plan = json.loads(' '.join(out))
+            if not isinstance(plan, list):
+                raise OrchestratorError(f"Invalid LVM batch report on {host}")
+            batch_sizes.append(len(plan))
+        return translate.to_ceph_volume(selection, claims, preview).run(batch_sizes)
+
     def get_previews(self, host: str) -> List[Dict[str, Any]]:
         # Find OSDSpecs that match host.
         osdspecs = self.resolve_osdspecs_for_host(host)
@@ -405,10 +428,17 @@ class OSDService(CephService):
             # prepare driveselection
             for host, ds in self.prepare_drivegroup(osdspec, only_host=for_host):
                 # driveselection for host
-                cmds: List[str] = self.driveselection_to_ceph_volume(ds,
-                                                                     osd_id_claims.filtered_by_host(
-                                                                         host),
-                                                                     preview=True)
+                claims = osd_id_claims.filtered_by_host(host)
+                if self._needs_lvm_plan(ds, claims):
+                    try:
+                        with self.mgr.async_timeout_handler(host, 'plan OSDs'):
+                            cmds = self.mgr.wait_async(self._plan_lvm_replacements(
+                                host, ds, claims, preview=True))
+                    except (OrchestratorError, ValueError):
+                        logger.exception("Failed to plan %s on %s", osdspec.service_name(), host)
+                        continue
+                else:
+                    cmds = self.driveselection_to_ceph_volume(ds, claims, preview=True)
                 if not cmds:
                     logger.debug("No data_devices, skipping DriveGroup: {}".format(
                         osdspec.service_name()))
