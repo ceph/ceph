@@ -2481,6 +2481,31 @@ public_network = fd00::/64
 
 class TestShell(object):
 
+    def test_enables_bash_completion(self, cephadm_fs, funkypatch):
+        _call = funkypatch.patch('cephadmlib.call_wrappers.call', force=True)
+        _call.side_effect = lambda *args, **kwargs: ('', '', 0)
+        fsid = '00000000-0000-0000-0000-0000deadbeef'
+
+        cmd = ['shell', '--fsid', fsid]
+        with bootstrap_test_ctx(cmd) as ctx:
+            retval = _cephadm.command_shell(ctx)
+            assert retval == 0
+            bashrc = os.path.join(ctx.data_dir, fsid, 'home', '.bashrc')
+            assert os.path.exists(bashrc)
+            with open(bashrc) as f:
+                contents = f.read()
+            assert _cephadm.SHELL_BASH_COMPLETION_MARKER in contents
+            assert '/etc/bash_completion.d/ceph' in contents
+
+        # Idempotent: running shell again must not duplicate the snippet
+        with bootstrap_test_ctx(cmd) as ctx:
+            retval = _cephadm.command_shell(ctx)
+            assert retval == 0
+            bashrc = os.path.join(ctx.data_dir, fsid, 'home', '.bashrc')
+            with open(bashrc) as f:
+                contents = f.read()
+            assert contents.count(_cephadm.SHELL_BASH_COMPLETION_MARKER) == 1
+
     def test_fsid(self, cephadm_fs, funkypatch):
         _call = funkypatch.patch('cephadmlib.call_wrappers.call', force=True)
         _call.side_effect = lambda *args, **kwargs: ('', '', 0)
