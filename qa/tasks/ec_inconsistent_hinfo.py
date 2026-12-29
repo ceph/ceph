@@ -3,37 +3,22 @@ Inconsistent_hinfo
 """
 import logging
 import time
-from dateutil.parser import parse
 from tasks import ceph_manager
 from tasks.util.rados import rados
 from teuthology import misc as teuthology
 
 log = logging.getLogger(__name__)
 
-def wait_for_deep_scrub_complete(manager, pgid, check_time_now, inconsistent):
-    log.debug("waiting for pg %s deep-scrub complete (check_time_now=%s)" %
-              (pgid, check_time_now))
-    for i in range(300):
-        time.sleep(5)
-        manager.flush_pg_stats([0, 1, 2, 3])
-        pgs = manager.get_pg_stats()
-        pg = next((pg for pg in pgs if pg['pgid'] == pgid), None)
-        log.debug('pg=%s' % pg);
-        assert pg
-
-        last_deep_scrub_time = parse(pg['last_deep_scrub_stamp']).strftime('%s')
-        if last_deep_scrub_time < check_time_now:
-            log.debug('not scrubbed')
-            continue
-
-        status = pg['state'].split('+')
-        if inconsistent:
-            assert 'inconsistent' in status
-        else:
-            assert 'inconsistent' not in status
-        return
-
-    assert False, 'not scrubbed'
+def scrub_and_check(manager, pool, pgid, stype, inconsistent):
+    # do_pg_scrub resends the request, which a messenger failure on the
+    # lossy mgr-to-osd connection can drop
+    manager.flush_pg_stats([0, 1, 2, 3])
+    manager.do_pg_scrub(pool, 0, stype)
+    manager.flush_pg_stats([0, 1, 2, 3])
+    pg = manager.get_single_pg_stats(pgid)
+    log.debug('pg=%s' % pg)
+    assert pg
+    assert ('inconsistent' in pg['state'].split('+')) == inconsistent
 
 
 def wait_for_backfilling_complete(manager, pgid, from_osd, to_osd):
@@ -124,13 +109,8 @@ def task(ctx, config):
 
     manager.objectstore_tool(pool, options='', args='rm-attr hinfo_key',
                              object_name=obj, osd=victim)
-    check_time_now = time.strftime('%s')
-    manager.raw_cluster_cmd('pg', 'deep-scrub', pgid)
-    wait_for_deep_scrub_complete(manager, pgid, check_time_now, True)
-
-    check_time_now = time.strftime('%s')
-    manager.raw_cluster_cmd('pg', 'repair', pgid)
-    wait_for_deep_scrub_complete(manager, pgid, check_time_now, False)
+    scrub_and_check(manager, pool, pgid, 'deep-scrub', True)
+    scrub_and_check(manager, pool, pgid, 'repair', False)
 
     log.info("remove test object hash info from primary osd.%s shard and test backfill"
              % primary)
