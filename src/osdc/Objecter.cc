@@ -3634,63 +3634,37 @@ void Objecter::subsystem_cancel(uint64_t subsystem, bs::error_code ec)
   ldout(cct, 5) << __func__ << ": cancelling subsystem " << subsystem
 		<< " ec=" << ec.message() << dendl;
 
-  auto next_subsystem_op = [subsystem](const decltype(OSDSession::ops)& ops) {
-    auto i = std::find_if(
-      ops.begin(), ops.end(),
-      [subsystem](const auto& el) -> std::optional<ceph_tid_t> {
-	return el.second->subsystem == subsystem;
-      });
-    if (i != ops.cend()) {
-      return std::make_optional(i->second->tid);
+  auto matches = [subsystem](const auto& entry) {
+    return entry.second->subsystem == subsystem;
+  };
+  const int r = ceph::from_error_code(ec);
+  auto cancel_session = [&](OSDSession* s) {
+    ceph_tid_t tid = 0;
+    for (;;) {
+      shared_lock sl(s->lock);
+      // Split parents stay in the session until their posted completion
+      // can acquire rwlock. Resume after the last tid we cancelled.
+      auto it = std::find_if(s->ops.upper_bound(tid), s->ops.end(), matches);
+      if (it == s->ops.end()) {
+        return true;
+      }
+      tid = it->first;
+      sl.unlock();
+      if (op_cancel(s, tid, r, ec) == -ENOENT) {
+        return false;
+      }
     }
-    return std::optional<ceph_tid_t>{std::nullopt};
   };
 
-  // Since we only do this at shutdown, better to have it be slow than
-  // make it fast and introduce another cost per op.
-
 start:
-
-  for (auto siter = osd_sessions.begin();
-       siter != osd_sessions.end(); ++siter) {
-    auto s = siter->second;
-    shared_lock sl(s->lock);
-    while (auto tid = next_subsystem_op(s->ops)) {
-      sl.unlock();
-      auto ret = op_cancel(s, *tid, ceph::from_error_code(ec), ec);
-      if (ret == -ENOENT) {
-	/* oh no! raced, maybe tid moved to another session, restarting */
-	goto start;
-      }
-      sl.lock();
+  for (auto& [osd, session] : osd_sessions) {
+    if (!cancel_session(session)) {
+      // The op may have moved to another session.
+      goto start;
     }
   }
-
-  {
-    // Handle case where the op is in homeless session
-    shared_lock sl(homeless_session->lock);
-    while (auto tid = next_subsystem_op(homeless_session->ops)) {
-      sl.unlock();
-      auto ret = op_cancel(homeless_session, *tid, ceph::from_error_code(ec), ec);
-      if (ret == -ENOENT) {
-        /* oh no! raced, maybe tid moved to another session, restarting */
-        goto start;
-      }
-    }
-    sl.unlock();
-  }
-  {
-    // Handle case where the op is in splitop session
-    shared_lock sl(splitop_session->lock);
-    while (auto tid = next_subsystem_op(splitop_session->ops)) {
-      sl.unlock();
-      auto ret = op_cancel(splitop_session, *tid, ceph::from_error_code(ec), ec);
-      if (ret == -ENOENT) {
-        /* oh no! raced, maybe tid moved to another session, restarting */
-        goto start;
-      }
-    }
-    sl.unlock();
+  if (!cancel_session(homeless_session) || !cancel_session(splitop_session)) {
+    goto start;
   }
 }
 
