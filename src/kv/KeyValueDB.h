@@ -144,6 +144,13 @@ public:
       const std::string &prefix,      ///< [in] Prefix/CF to search for
       const std::string &k	      ///< [in] Key to remove
       ) { return rmkey(prefix, k);}
+    virtual void rm_single_key(
+      const std::string &prefix,
+      const char *k,
+      size_t keylen
+      ) {
+      rm_single_key(prefix, std::string(k, keylen));
+    }
 
     /// Removes keys beginning with prefix
     virtual void rmkeys_by_prefix(
@@ -504,6 +511,9 @@ public:
 				 std::shared_ptr<MergeOperator> mop) {
     return -EOPNOTSUPP;
   }
+
+  /// LSM shape and compaction counters, for long-running comparisons
+  virtual void get_lsm_statistics(ceph::Formatter *f) {}
 
   virtual void get_statistics(ceph::Formatter *f) {
     return;

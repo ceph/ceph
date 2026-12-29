@@ -3946,6 +3946,28 @@ options:
   level: advanced
   default: false
   with_legacy: true
+- name: rocksdb_single_delete_check
+  type: bool
+  level: dev
+  desc: Check every RocksDB SingleDelete against the key's history before writing it
+  long_desc: Before a write batch that contains SingleDeletes is submitted, read the
+    newest versions of each single-deleted key still in the LSM and check the
+    SingleDelete contract (exactly one Put since the previous SingleDelete, no Delete
+    underneath).
+    Violations are logged and counted in the rocksdb perf counters. Expensive; for
+    testing only.
+  default: false
+  with_legacy: true
+  see_also:
+  - rocksdb_single_delete_check_abort
+- name: rocksdb_single_delete_check_abort
+  type: bool
+  level: dev
+  desc: Abort when rocksdb_single_delete_check finds a SingleDelete contract violation
+  default: false
+  with_legacy: true
+  see_also:
+  - rocksdb_single_delete_check
 - name: rocksdb_delete_range_threshold
   type: uint
   level: advanced

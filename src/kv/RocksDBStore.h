@@ -49,6 +49,18 @@ enum {
   l_rocksdb_write_memtable_time,
   l_rocksdb_write_delay_time,
   l_rocksdb_write_pre_and_post_process_time,
+  l_rocksdb_single_delete,
+  l_rocksdb_sd_checked,
+  l_rocksdb_sd_check_absent,
+  l_rocksdb_sd_violations,
+  l_rocksdb_compaction_jobs,
+  l_rocksdb_compaction_input_records,
+  l_rocksdb_compaction_output_records,
+  l_rocksdb_compaction_input_deletes,
+  l_rocksdb_compaction_expired_deletes,
+  l_rocksdb_compaction_records_replaced,
+  l_rocksdb_compaction_sd_mismatch,
+  l_rocksdb_compaction_sd_fallthru,
   l_rocksdb_last,
 };
 
@@ -83,6 +95,7 @@ inline rocksdb::Slice make_slice(const std::optional<std::string>& bound) {
  * Uses RocksDB to implement the KeyValueDB interface
  */
 struct RocksWBHandler;
+class RocksDBCompactionListener;
 class RocksDBStore : public KeyValueDB {
   CephContext *cct;
   PerfCounters *logger;
@@ -98,10 +111,12 @@ class RocksDBStore : public KeyValueDB {
 
   uint64_t cache_size = 0;
   bool set_cache_flag = false;
+  std::shared_ptr<RocksDBCompactionListener> compaction_listener;
   friend class ShardMergeIteratorImpl;
   friend class CFIteratorImpl;
   friend class WholeMergeIteratorImpl;
   friend struct RocksWBHandler;
+  friend class RocksDBCompactionListener;
   /*
    *  See RocksDB's definition of a column family(CF) and how to use it.
    *  The interfaces of KeyValueDB is extended, when a column family is created.
@@ -357,6 +372,10 @@ public:
     void rm_single_key(
       const std::string &prefix,
       const std::string &k) override;
+    void rm_single_key(
+      const std::string &prefix,
+      const char *k,
+      size_t keylen) override;
     void rmkeys_by_prefix(
       const std::string &prefix
       ) override;
@@ -376,6 +395,17 @@ public:
 
   int submit_transaction(KeyValueDB::Transaction t) override;
   int submit_transaction_sync(KeyValueDB::Transaction t) override;
+
+  /// The single delete checker reads at most this many versions of a key.
+  /// Every older single delete of the key was checked when it was issued, so
+  /// the newest versions are enough.
+  static constexpr size_t single_delete_check_max_versions = 256;
+  void get_lsm_statistics(ceph::Formatter *f) override;
+private:
+  rocksdb::ColumnFamilyHandle *cf_handle_by_id(uint32_t id) const;
+  std::vector<rocksdb::ColumnFamilyHandle*> all_cf_handles() const;
+  void check_single_deletes(rocksdb::WriteBatch &bat);
+public:
   int get(
     const std::string &prefix,
     const std::set<std::string> &key,

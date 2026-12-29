@@ -13,6 +13,7 @@
  *
  */
 
+#include <algorithm>
 #include <common/pretty_binary.h>
 #include <stdio.h>
 #include <string.h>
@@ -30,6 +31,10 @@
 #include "common/Cond.h"
 #include "common/errno.h"
 #include "include/stringify.h"
+#include "common/ceph_json.h"
+#include "lsm_counter.h"
+#include "rocksdb/db.h"
+#include "rocksdb/options.h"
 #include <gtest/gtest.h>
 #include <fmt/format.h>
 #include <filesystem>
@@ -485,6 +490,156 @@ TEST_P(KVTest, ShardingRMRange) {
   fini();
 }
 
+// Every SingleDelete is checked against the key's history; histories that can
+// resurrect an old value or make compaction fail are violations.
+TEST_P(KVTest, RocksDBSingleDeleteCheck) {
+  if (string(GetParam()) != "rocksdb")
+    return;
+  g_conf().set_val_or_die("rocksdb_single_delete_check", "true");
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(0, db->create_and_open(cout, "O(3)"));
+  bufferlist v;
+  v.append("value");
+  int n = 0;
+  uint64_t single_deletes = 0;
+  // ops: P = put, D = delete, S = single delete; '|' ends a batch
+  auto run = [&](const std::string& prefix, const std::string& ops) {
+    std::string key = "key" + std::to_string(n++);
+    single_deletes += std::count(ops.begin(), ops.end(), 'S');
+    auto t = db->get_transaction();
+    for (char c : ops) {
+      switch (c) {
+      case 'P': t->set(prefix, key, v); break;
+      case 'D': t->rmkey(prefix, key); break;
+      case 'S': t->rm_single_key(prefix, key); break;
+      case '|':
+        ASSERT_EQ(0, db->submit_transaction_sync(t));
+        t = db->get_transaction();
+        break;
+      }
+    }
+    ASSERT_EQ(0, db->submit_transaction_sync(t));
+  };
+  {
+    // Runs first: the violation cases below leave histories that a flush rejects.
+    // After a full compaction only the newest put is left, so the single delete is fine.
+    std::string key = "compacted";
+    for (int i = 0; i < 2; ++i) {
+      auto t = db->get_transaction();
+      t->set("O", key, v);
+      ASSERT_EQ(0, db->submit_transaction_sync(t));
+    }
+    db->compact();
+    uint64_t base_viol = lsm_counter(db.get(), "single_delete_violations");
+    auto t = db->get_transaction();
+    t->rm_single_key("O", key);
+    ASSERT_EQ(0, db->submit_transaction_sync(t));
+    ASSERT_EQ(base_viol, lsm_counter(db.get(), "single_delete_violations"));
+  }
+  for (std::string prefix : {"O", "X"}) {
+    uint64_t base_viol = lsm_counter(db.get(), "single_delete_violations");
+    uint64_t base_checked = lsm_counter(db.get(), "single_delete_checked");
+    single_deletes = 0;
+    run(prefix, "P|S");
+    run(prefix, "P|S|P|S");
+    run(prefix, "PS");
+    run(prefix, "P|SP|S");   // rewrite as single delete + put
+    {
+      // each rewrite leaves two versions until a flush, so the checker sees
+      // only the newest of them: still valid
+      std::string ops = "P|";
+      for (size_t i = 0; i < RocksDBStore::single_delete_check_max_versions; ++i) {
+        ops += "SP|";
+      }
+      run(prefix, ops + "S");
+      ASSERT_EQ(base_viol, lsm_counter(db.get(), "single_delete_violations"));
+    }
+    run(prefix, "P|D|S");    // delete only, then never touched again
+    ASSERT_EQ(base_viol + 1, lsm_counter(db.get(), "single_delete_violations"));
+    run(prefix, "P|P|S");    // two puts
+    ASSERT_EQ(base_viol + 2, lsm_counter(db.get(), "single_delete_violations"));
+    run(prefix, "PPS");      // two puts in one batch
+    ASSERT_EQ(base_viol + 3, lsm_counter(db.get(), "single_delete_violations"));
+    run(prefix, "P|D|P|S");  // an older incarnation under a delete
+    ASSERT_EQ(base_viol + 4, lsm_counter(db.get(), "single_delete_violations"));
+    run(prefix, "P|S|S");    // second single delete
+    ASSERT_EQ(base_viol + 5, lsm_counter(db.get(), "single_delete_violations"));
+    run(prefix, "D|P|S");    // delete with nothing under it is harmless
+    ASSERT_EQ(base_viol + 5, lsm_counter(db.get(), "single_delete_violations"));
+    ASSERT_EQ(base_checked + single_deletes, lsm_counter(db.get(), "single_delete_checked"));
+  }
+  db->close();
+  g_conf().set_val_or_die("rocksdb_single_delete_check", "false");
+  g_conf().apply_changes(nullptr);
+}
+
+// Why a key that was ever removed with a plain Delete must not be single-deleted
+// later: the flush drops the Delete under the newer Put, the SingleDelete then
+// removes only the newest Put and the first value comes back.
+TEST(RocksDBSingleDelete, ResurrectionAfterDelete) {
+  const std::string dir = "kv_test_sd_resurrection";
+  std::filesystem::remove_all(dir);
+  rocksdb::Options opt;
+  opt.create_if_missing = true;
+  opt.disable_auto_compactions = true;
+  rocksdb::DB* db = nullptr;
+  ASSERT_TRUE(rocksdb::DB::Open(opt, dir, &db).ok());
+  rocksdb::WriteOptions wo;
+  rocksdb::CompactRangeOptions cro;
+  cro.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForce;
+  auto get = [&](const char *k) {
+    std::string out;
+    auto s = db->Get(rocksdb::ReadOptions(), k, &out);
+    return s.ok() ? out : std::string("<none>");
+  };
+  for (const char *k : {"poisoned", "clean"}) {
+    ASSERT_TRUE(db->Put(wo, k, "v1").ok());
+  }
+  ASSERT_TRUE(db->CompactRange(cro, nullptr, nullptr).ok()); // v1 to the last level
+  ASSERT_TRUE(db->Delete(wo, "poisoned").ok());
+  ASSERT_TRUE(db->SingleDelete(wo, "clean").ok());
+  for (const char *k : {"poisoned", "clean"}) {
+    ASSERT_TRUE(db->Put(wo, k, "v3").ok());
+  }
+  ASSERT_TRUE(db->Flush(rocksdb::FlushOptions()).ok());      // drops the hidden Delete
+  for (const char *k : {"poisoned", "clean"}) {
+    ASSERT_TRUE(db->SingleDelete(wo, k).ok());
+  }
+  ASSERT_TRUE(db->Flush(rocksdb::FlushOptions()).ok());
+  std::vector<rocksdb::LiveFileMetaData> files;
+  db->GetLiveFilesMetaData(&files);
+  std::vector<std::string> l0;
+  for (auto& f : files) {
+    if (f.level == 0) {
+      l0.push_back(f.name);
+    }
+  }
+  ASSERT_TRUE(db->CompactFiles(rocksdb::CompactionOptions(), l0, 1).ok());
+  EXPECT_EQ("v1", get("poisoned"));  // resurrected
+  EXPECT_EQ("<none>", get("clean"));
+  delete db;
+  std::filesystem::remove_all(dir);
+}
+
+// A SingleDelete directly over a Delete makes the next flush fail with
+// Corruption, after which RocksDB refuses writes.
+TEST(RocksDBSingleDelete, OverDeleteFailsFlush) {
+  const std::string dir = "kv_test_sd_over_delete";
+  std::filesystem::remove_all(dir);
+  rocksdb::Options opt;
+  opt.create_if_missing = true;
+  rocksdb::DB* db = nullptr;
+  ASSERT_TRUE(rocksdb::DB::Open(opt, dir, &db).ok());
+  rocksdb::WriteOptions wo;
+  ASSERT_TRUE(db->Put(wo, "k", "v").ok());
+  ASSERT_TRUE(db->Delete(wo, "k").ok());
+  ASSERT_TRUE(db->SingleDelete(wo, "k").ok());
+  auto s = db->Flush(rocksdb::FlushOptions());
+  EXPECT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_FALSE(db->Put(wo, "other", "v").ok());
+  delete db;
+  std::filesystem::remove_all(dir);
+}
 
 TEST_P(KVTest, RocksDBColumnFamilyTest) {
   if(string(GetParam()) != "rocksdb")

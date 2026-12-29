@@ -28,6 +28,8 @@
 #include "rocksdb/utilities/convenience.h"
 #include "rocksdb/utilities/table_properties_collectors.h"
 #include "rocksdb/merge_operator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/utilities/debug.h"
 
 #include "common/version.h"
 
@@ -512,6 +514,379 @@ std::shared_ptr<rocksdb::Cache> RocksDBStore::create_block_cache(
   return cache;
 }
 
+class RocksDBCompactionListener : public rocksdb::EventListener {
+  ceph::mutex lock = ceph::make_mutex("RocksDBCompactionListener::lock");
+  PerfCounters *logger = nullptr;
+public:
+  void set_logger(PerfCounters *l) {
+    std::lock_guard l_(lock);
+    logger = l;
+  }
+  void OnCompactionCompleted(rocksdb::DB*,
+                             const rocksdb::CompactionJobInfo& ci) override {
+    std::lock_guard l_(lock);
+    if (!logger || !ci.status.ok()) {
+      return;
+    }
+    const auto& st = ci.stats;
+    logger->inc(l_rocksdb_compaction_jobs);
+    logger->inc(l_rocksdb_compaction_input_records, st.num_input_records);
+    logger->inc(l_rocksdb_compaction_output_records, st.num_output_records);
+    logger->inc(l_rocksdb_compaction_input_deletes, st.num_input_deletion_records);
+    logger->inc(l_rocksdb_compaction_expired_deletes, st.num_expired_deletion_records);
+    logger->inc(l_rocksdb_compaction_records_replaced, st.num_records_replaced);
+    logger->inc(l_rocksdb_compaction_sd_mismatch, st.num_single_del_mismatch);
+    logger->inc(l_rocksdb_compaction_sd_fallthru, st.num_single_del_fallthru);
+  }
+};
+
+namespace {
+
+// rocksdb::ValueType from db/dbformat.h, which is not a public header
+enum class kv_entry { put, del, sd, other };
+
+kv_entry kv_entry_of(int type) {
+  switch (type) {
+  case 0x0:  // kTypeDeletion
+  case 0x14: // kTypeDeletionWithTimestamp
+    return kv_entry::del;
+  case 0x1:  // kTypeValue
+  case 0x11: // kTypeBlobIndex
+  case 0x16: // kTypeWideColumnEntity
+  case 0x18: // kTypeValuePreferredSeqno
+    return kv_entry::put;
+  case 0x7:  // kTypeSingleDeletion
+    return kv_entry::sd;
+  default:   // merge and anything else
+    return kv_entry::other;
+  }
+}
+
+// The types of the newest versions (at most max) of key still in the LSM,
+// newest first. *complete is false when older versions may exist.
+rocksdb::Status read_key_history(rocksdb::DB *db,
+                                 rocksdb::ColumnFamilyHandle *cfh,
+                                 const std::string &key, size_t max,
+                                 std::vector<kv_entry> *h, bool *complete)
+{
+  std::vector<rocksdb::KeyVersion> versions;
+  auto st = rocksdb::GetAllKeyVersions(db, cfh, key, key, max, &versions);
+  for (auto& v : versions) {
+    if (v.user_key == key) {
+      h->push_back(kv_entry_of(v.type));
+    }
+  }
+  *complete = versions.size() < max;
+  return st;
+}
+
+const char *kv_entry_name(kv_entry e) {
+  switch (e) {
+  case kv_entry::put: return "put";
+  case kv_entry::del: return "delete";
+  case kv_entry::sd: return "single_delete";
+  default: return "other";
+  }
+}
+
+// h holds a key's versions newest first. Starting at h[from], every put must sit
+// directly under a single delete that will remove it, and no single delete may sit
+// directly over a delete (compaction reports Corruption) or over another single
+// delete. A delete with nothing unremoved below it is harmless.
+const char *check_older_versions(const std::vector<kv_entry>& h, size_t from)
+{
+  for (size_t i = from; i < h.size(); ++i) {
+    switch (h[i]) {
+    case kv_entry::sd:
+      if (i + 1 == h.size()) {
+        return nullptr;
+      }
+      switch (h[i + 1]) {
+      case kv_entry::put:
+        ++i;
+        break;
+      case kv_entry::del:
+        return "single delete directly over a delete";
+      case kv_entry::sd:
+        return "two single deletes in a row";
+      default:
+        return "single delete over a merge";
+      }
+      break;
+    case kv_entry::put:
+      return "an older put is not removed by a single delete";
+    case kv_entry::del:
+      break;
+    default:
+      return "merge in the key history";
+    }
+  }
+  return nullptr;
+}
+
+std::string kv_history_str(const std::vector<kv_entry>& h)
+{
+  std::string out;
+  for (auto e : h) {
+    if (!out.empty()) {
+      out += ",";
+    }
+    out += kv_entry_name(e);
+  }
+  return out;
+}
+
+struct SingleDeleteCollector : public rocksdb::WriteBatch::Handler {
+  struct op_t {
+    uint32_t cf;
+    std::string key;
+    kv_entry type;
+  };
+  // Most batches have no single delete, so pass 1 only collects the keys that
+  // are single-deleted, and pass 2 the ops on those keys.
+  std::set<std::pair<uint32_t, std::string>> sd_keys;
+  std::vector<op_t> ops;
+  bool collect_ops = false;
+
+  void add(uint32_t cf, const rocksdb::Slice& k, kv_entry type) {
+    if (!collect_ops) {
+      if (type == kv_entry::sd) {
+        sd_keys.emplace(cf, k.ToString());
+      }
+      return;
+    }
+    std::pair<uint32_t, std::string> ck(cf, k.ToString());
+    if (sd_keys.count(ck)) {
+      ops.push_back(op_t{cf, std::move(ck.second), type});
+    }
+  }
+  rocksdb::Status PutCF(uint32_t cf, const rocksdb::Slice& k,
+                        const rocksdb::Slice&) override {
+    add(cf, k, kv_entry::put);
+    return rocksdb::Status::OK();
+  }
+  rocksdb::Status DeleteCF(uint32_t cf, const rocksdb::Slice& k) override {
+    add(cf, k, kv_entry::del);
+    return rocksdb::Status::OK();
+  }
+  rocksdb::Status SingleDeleteCF(uint32_t cf, const rocksdb::Slice& k) override {
+    add(cf, k, kv_entry::sd);
+    return rocksdb::Status::OK();
+  }
+  rocksdb::Status MergeCF(uint32_t cf, const rocksdb::Slice& k,
+                          const rocksdb::Slice&) override {
+    add(cf, k, kv_entry::other);
+    return rocksdb::Status::OK();
+  }
+  rocksdb::Status DeleteRangeCF(uint32_t, const rocksdb::Slice&,
+                                const rocksdb::Slice&) override {
+    return rocksdb::Status::OK();
+  }
+};
+
+} // anonymous namespace
+
+std::vector<rocksdb::ColumnFamilyHandle*> RocksDBStore::all_cf_handles() const
+{
+  std::vector<rocksdb::ColumnFamilyHandle*> handles{default_cf};
+  for (auto& [name, cf] : cf_handles) {
+    handles.insert(handles.end(), cf.handles.begin(), cf.handles.end());
+  }
+  return handles;
+}
+
+rocksdb::ColumnFamilyHandle *RocksDBStore::cf_handle_by_id(uint32_t id) const
+{
+  if (default_cf && default_cf->GetID() == id) {
+    return default_cf;
+  }
+  for (auto& p : cf_handles) {
+    for (auto h : p.second.handles) {
+      if (h->GetID() == id) {
+        return h;
+      }
+    }
+  }
+  return nullptr;
+}
+
+void RocksDBStore::check_single_deletes(rocksdb::WriteBatch &bat)
+{
+  SingleDeleteCollector c;
+  bat.Iterate(&c);
+  if (c.sd_keys.empty()) {
+    return;
+  }
+  c.collect_ops = true;
+  bat.Iterate(&c);
+
+  for (auto& [cf, key] : c.sd_keys) {
+    auto cfh = cf_handle_by_id(cf);
+    if (!cfh) {
+      derr << __func__ << " no column family with id " << cf << dendl;
+      continue;
+    }
+    std::vector<kv_entry> lsm;
+    bool complete;
+    auto st = read_key_history(db, cfh, key, single_delete_check_max_versions,
+                               &lsm, &complete);
+    // the batch's own earlier ops on this key, newest first
+    std::vector<kv_entry> batch;
+    for (auto& op : c.ops) {
+      if (op.cf != cf || op.key != key) {
+        continue;
+      }
+      if (op.type == kv_entry::sd) {
+        std::vector<kv_entry> h(batch.rbegin(), batch.rend());
+        h.insert(h.end(), lsm.begin(), lsm.end());
+        const char *problem = nullptr;
+        if (!complete) {
+          dout(10) << __func__ << " checking the newest " << lsm.size()
+                   << " versions of " << pretty_binary_string(key) << dendl;
+        }
+        if (!st.ok()) {
+          problem = "could not read the key history";
+        } else if (h.empty()) {
+          logger->inc(l_rocksdb_sd_check_absent);
+        } else if (h[0] == kv_entry::del) {
+          problem = "single delete of a deleted key";
+        } else if (h[0] == kv_entry::sd) {
+          problem = "single delete of a single-deleted key";
+        } else if (h[0] != kv_entry::put) {
+          problem = "single delete of a merged key";
+        } else {
+          problem = check_older_versions(h, 1);
+        }
+        logger->inc(l_rocksdb_sd_checked);
+        if (problem) {
+          logger->inc(l_rocksdb_sd_violations);
+          derr << __func__ << " single delete contract violation: " << problem
+               << "; column family " << cfh->GetName()
+               << " key " << pretty_binary_string(key)
+               << " history newest first [" << kv_history_str(h) << "]"
+               << " (" << batch.size() << " from this batch)" << dendl;
+          if (cct->_conf->rocksdb_single_delete_check_abort) {
+            ceph_abort_msg("single delete contract violation");
+          }
+        }
+      }
+      batch.push_back(op.type);
+    }
+  }
+}
+
+void RocksDBStore::get_lsm_statistics(Formatter *f)
+{
+  static const char *int_props[] = {
+    "rocksdb.estimate-num-keys",
+    "rocksdb.total-sst-files-size",
+    "rocksdb.live-sst-files-size",
+    "rocksdb.estimate-live-data-size",
+    "rocksdb.estimate-pending-compaction-bytes",
+    "rocksdb.num-entries-active-mem-table",
+    "rocksdb.num-deletes-active-mem-table",
+    "rocksdb.num-entries-imm-mem-tables",
+    "rocksdb.num-deletes-imm-mem-tables",
+    "rocksdb.cur-size-all-mem-tables",
+    "rocksdb.num-running-compactions",
+  };
+  static const char *table_props[] = {
+    "num_entries", "num_deletions", "num_merge_operands", "num_range_deletions",
+    "raw_key_size", "raw_value_size", "data_size", "index_size", "filter_size",
+  };
+  std::map<std::string, uint64_t> totals;
+  std::vector<uint64_t> level_files;
+  f->open_object_section("rocksdb_lsm");
+  f->open_array_section("column_families");
+  for (auto h : all_cf_handles()) {
+    f->open_object_section("column_family");
+    f->dump_string("name", h->GetName());
+    for (auto prop : int_props) {
+      uint64_t v = 0;
+      if (db->GetIntProperty(h, prop, &v)) {
+        std::string name(prop + strlen("rocksdb."));
+        f->dump_unsigned(name, v);
+        totals[name] += v;
+      }
+    }
+    std::map<std::string, std::string> tp;
+    if (db->GetMapProperty(h, rocksdb::DB::Properties::kAggregatedTableProperties, &tp)) {
+      for (auto name : table_props) {
+        auto i = tp.find(name);
+        if (i != tp.end()) {
+          uint64_t v = strtoull(i->second.c_str(), nullptr, 10);
+          f->dump_unsigned(std::string("sst_") + name, v);
+          totals[std::string("sst_") + name] += v;
+        }
+      }
+    }
+    f->open_array_section("files_per_level");
+    for (int level = 0; level < db->NumberLevels(h); ++level) {
+      std::string v;
+      if (!db->GetProperty(h, "rocksdb.num-files-at-level" + std::to_string(level), &v)) {
+        break;
+      }
+      uint64_t n = strtoull(v.c_str(), nullptr, 10);
+      f->dump_unsigned("files", n);
+      if (level_files.size() <= (size_t)level) {
+        level_files.resize(level + 1);
+      }
+      level_files[level] += n;
+    }
+    f->close_section();
+    f->close_section();
+  }
+  f->close_section();
+  f->open_object_section("totals");
+  for (auto& [name, v] : totals) {
+    f->dump_unsigned(name, v);
+  }
+  f->open_array_section("files_per_level");
+  for (auto n : level_files) {
+    f->dump_unsigned("files", n);
+  }
+  f->close_section();
+  f->close_section();
+  if (dbstats) {
+    static const std::pair<const char*, rocksdb::Tickers> tickers[] = {
+      {"keys_written", rocksdb::NUMBER_KEYS_WRITTEN},
+      {"bytes_written", rocksdb::BYTES_WRITTEN},
+      {"flush_write_bytes", rocksdb::FLUSH_WRITE_BYTES},
+      {"compact_read_bytes", rocksdb::COMPACT_READ_BYTES},
+      {"compact_write_bytes", rocksdb::COMPACT_WRITE_BYTES},
+      {"compaction_key_drop_newer_entry", rocksdb::COMPACTION_KEY_DROP_NEWER_ENTRY},
+      {"compaction_key_drop_obsolete", rocksdb::COMPACTION_KEY_DROP_OBSOLETE},
+      {"compaction_key_drop_range_del", rocksdb::COMPACTION_KEY_DROP_RANGE_DEL},
+      {"compaction_optimized_del_drop_obsolete",
+       rocksdb::COMPACTION_OPTIMIZED_DEL_DROP_OBSOLETE},
+    };
+    f->open_object_section("tickers");
+    for (auto& [name, t] : tickers) {
+      f->dump_unsigned(name, dbstats->getTickerCount(t));
+    }
+    f->close_section();
+  }
+  f->open_object_section("counters");
+  static const std::pair<const char*, int> counters[] = {
+    {"compaction_jobs", l_rocksdb_compaction_jobs},
+    {"compaction_input_records", l_rocksdb_compaction_input_records},
+    {"compaction_output_records", l_rocksdb_compaction_output_records},
+    {"compaction_input_deletes", l_rocksdb_compaction_input_deletes},
+    {"compaction_expired_deletes", l_rocksdb_compaction_expired_deletes},
+    {"compaction_records_replaced", l_rocksdb_compaction_records_replaced},
+    {"compaction_single_delete_mismatch", l_rocksdb_compaction_sd_mismatch},
+    {"compaction_single_delete_fallthru", l_rocksdb_compaction_sd_fallthru},
+    {"single_delete", l_rocksdb_single_delete},
+    {"single_delete_checked", l_rocksdb_sd_checked},
+    {"single_delete_violations", l_rocksdb_sd_violations},
+  };
+  for (auto& [name, idx] : counters) {
+    f->dump_unsigned(name, logger->get(idx));
+  }
+  f->close_section();
+  f->close_section();
+}
+
 int RocksDBStore::load_rocksdb_options(bool create_if_missing, rocksdb::Options& opt)
 {
   rocksdb::Status status;
@@ -527,6 +902,10 @@ int RocksDBStore::load_rocksdb_options(bool create_if_missing, rocksdb::Options&
     dbstats = rocksdb::CreateDBStatistics();
     opt.statistics = dbstats;
   }
+  if (!compaction_listener) {
+    compaction_listener = std::make_shared<RocksDBCompactionListener>();
+  }
+  opt.listeners.push_back(compaction_listener);
 
   opt.create_if_missing = create_if_missing;
   if (kv_options.count("separate_wal_dir")) {
@@ -1303,8 +1682,35 @@ int RocksDBStore::do_open(ostream &out,
   plb.add_time_avg(l_rocksdb_write_delay_time, "rocksdb_write_delay_time", "Rocksdb write delay time");
   plb.add_time_avg(l_rocksdb_write_pre_and_post_process_time, 
       "rocksdb_write_pre_and_post_time", "total time spent on writing a record, excluding write process");
+  plb.add_u64_counter(l_rocksdb_single_delete, "single_delete",
+    "SingleDelete operations queued");
+  plb.add_u64_counter(l_rocksdb_sd_checked, "single_delete_checked",
+    "SingleDeletes checked against the key history");
+  plb.add_u64_counter(l_rocksdb_sd_check_absent, "single_delete_check_absent",
+    "Checked SingleDeletes of a key with no versions in the LSM");
+  plb.add_u64_counter(l_rocksdb_sd_violations, "single_delete_violations",
+    "SingleDeletes that break the SingleDelete contract");
+  plb.add_u64_counter(l_rocksdb_compaction_jobs, "compaction_jobs",
+    "Compaction jobs completed (flushes excluded)");
+  plb.add_u64_counter(l_rocksdb_compaction_input_records, "compaction_input_records",
+    "Records read by compactions");
+  plb.add_u64_counter(l_rocksdb_compaction_output_records, "compaction_output_records",
+    "Records written by compactions");
+  plb.add_u64_counter(l_rocksdb_compaction_input_deletes, "compaction_input_deletes",
+    "Deletion records read by compactions");
+  plb.add_u64_counter(l_rocksdb_compaction_expired_deletes, "compaction_expired_deletes",
+    "Deletion records dropped by compactions");
+  plb.add_u64_counter(l_rocksdb_compaction_records_replaced, "compaction_records_replaced",
+    "Records dropped by compactions because a newer version exists");
+  plb.add_u64_counter(l_rocksdb_compaction_sd_mismatch, "compaction_single_delete_mismatch",
+    "SingleDeletes that compaction found next to something other than a Put");
+  plb.add_u64_counter(l_rocksdb_compaction_sd_fallthru, "compaction_single_delete_fallthru",
+    "SingleDeletes dropped by compaction without meeting a Put");
   logger = plb.create_perf_counters();
   cct->get_perfcounters_collection()->add(logger);
+  if (compaction_listener) {
+    compaction_listener->set_logger(logger);
+  }
 
   if (compact_on_mount) {
     derr << "Compacting rocksdb store..." << dendl;
@@ -1348,6 +1754,9 @@ void RocksDBStore::close()
     compact_queue_lock.unlock();
   }
 
+  if (compaction_listener) {
+    compaction_listener->set_logger(nullptr);
+  }
   if (logger) {
     cct->get_perfcounters_collection()->remove(logger);
     delete logger;
@@ -1596,7 +2005,11 @@ int RocksDBStore::submit_common(rocksdb::WriteOptions& woptions, KeyValueDB::Tra
   RocksWBHandler bat_txc(*this, true);
   _t->bat.Iterate(&bat_txc);
   *_dout << " Rocksdb transaction: " << bat_txc.get_seen() << dendl;
-  
+
+  if (cct->_conf->rocksdb_single_delete_check && _t->bat.HasSingleDelete()) {
+    check_single_deletes(_t->bat);
+  }
+
   rocksdb::Status s = db->Write(woptions, &_t->bat);
   if (!s.ok()) {
     RocksWBHandler rocks_txc(*this, true);
@@ -1754,6 +2167,26 @@ void RocksDBStore::RocksDBTransactionImpl::rm_single_key(const string &prefix,
     bat.SingleDelete(cf, k);
   } else {
     bat.SingleDelete(db->default_cf, combine_strings(prefix, k));
+  }
+  if (db->logger) {
+    db->logger->inc(l_rocksdb_single_delete);
+  }
+}
+
+void RocksDBStore::RocksDBTransactionImpl::rm_single_key(const string &prefix,
+                                                         const char *k,
+                                                         size_t keylen)
+{
+  auto cf = db->get_cf_handle(prefix, k, keylen);
+  if (cf) {
+    bat.SingleDelete(cf, rocksdb::Slice(k, keylen));
+  } else {
+    string key;
+    combine_strings(prefix, k, keylen, &key);
+    bat.SingleDelete(db->default_cf, rocksdb::Slice(key));
+  }
+  if (db->logger) {
+    db->logger->inc(l_rocksdb_single_delete);
   }
 }
 
