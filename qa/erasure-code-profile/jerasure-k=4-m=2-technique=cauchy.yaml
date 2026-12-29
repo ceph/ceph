@@ -1,4 +1,7 @@
 # Jerasure plugin with k=4, m=2, cauchy_good technique
+teuthology:
+  requires:
+    - ec-without-optimizations
 overrides:
   ceph:
     log-ignorelist:

@@ -1,5 +1,8 @@
 # Metadata pool: Replicated (default)
 # Data pool: Erasure Coded
+teuthology:
+  requires:
+    - ec-scrub-repair
 
 tasks:
 - exec:
