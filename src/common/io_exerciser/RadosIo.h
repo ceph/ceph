@@ -107,6 +107,7 @@ class RadosIo : public Model {
   void clear_error(const InjectKey& key, S& request);
   void check_unfailed_write(const IoOp& op);
   void check_failed_read(const IoOp& op, int r);
+  bool pg_clean_for_read_inject(int shard);
   std::optional<ceph::messaging::osd::PGQueryReply> query_pg(
       const std::string& pgid);
 };

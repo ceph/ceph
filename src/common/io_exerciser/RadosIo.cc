@@ -809,6 +809,21 @@ void RadosIo::check_failed_read(const IoOp& op, int r) {
   }
 }
 
+// The OSD's own recovery and backfill reads also see an injected read
+// error, and it marks the shard's copy missing. If no k other shards hold
+// the object then, it is unfound for good, so inject only into a clean PG
+bool RadosIo::pg_clean_for_read_inject(int shard) {
+  std::string pgid = get_osd_map().pgid;
+  auto pg = query_pg(pgid);
+  if (pg && pg->state.find("clean") != std::string::npos) {
+    return true;
+  }
+  dout(0) << "not injecting a read error on shard " << shard << ": pg "
+          << pgid << " is "
+          << (pg ? pg->state : std::string("split or merged")) << dendl;
+  return false;
+}
+
 void RadosIo::applyInjectOp(IoOp& op) {
   switch (op.getOpType()) {
     case OpType::InjectReadError: {
@@ -816,6 +831,9 @@ void RadosIo::applyInjectOp(IoOp& op) {
       InjectKey key{false, static_cast<int>(errorOp.type.value_or(0)),
                     errorOp.shard};
 
+      if (!pg_clean_for_read_inject(errorOp.shard)) {
+        break;
+      }
       if (errorOp.type == 0) {
         ceph::messaging::osd::InjectECErrorRequest<InjectOpType::ReadEIO>
             injectErrorRequest{pool,         primary_oid,          errorOp.shard,
