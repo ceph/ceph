@@ -1288,8 +1288,6 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y)
   // disable reshard thread based on zone/zonegroup support
   run_reshard_thread = run_reshard_thread && svc.zone->can_reshard();
 
-  index_completion_manager = new RGWIndexCompletionManager(this);
-
   /* no point of running sync thread if we don't have a master zone configured
     or there is no rest_master_conn */
   if (!svc.zone->need_to_sync()) {
