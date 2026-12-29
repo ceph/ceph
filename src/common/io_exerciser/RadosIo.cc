@@ -18,6 +18,7 @@
 
 #include <boost/asio/io_context.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 #include <utility>
@@ -294,9 +295,20 @@ void RadosIo::applyReadWriteOp(IoOp& op) {
                readOp.length[i] * block_size, &op_info->bufferlist[i],
                nullptr);
     }
-    auto read_cb = [this, op_info](boost::system::error_code ec, version_t ver,
-                                   bufferlist bl) {
-      ceph_assert(ec == boost::system::errc::success);
+    auto read_cb = [this, op_info, readOp](boost::system::error_code ec,
+                                           version_t ver, bufferlist bl) {
+      int r = -ec.value();
+      while (r != 0) {
+        check_failed_read(readOp, r);
+        librados::ObjectReadOperation retry;
+        for (int i = 0; i < N; i++) {
+          op_info->bufferlist[i].clear();
+          retry.read(op_info->offset[i] * block_size,
+                     op_info->length[i] * block_size, &op_info->bufferlist[i],
+                     nullptr);
+        }
+        r = io.operate(primary_oid, &retry, nullptr);
+      }
       for (int i = 0; i < N; i++) {
         ceph_assert(db->validate(op_info->bufferlist[i], op_info->offset[i],
                                  op_info->length[i], pool,
@@ -618,7 +630,7 @@ ceph::messaging::osd::OSDMapReply RadosIo::get_osd_map() {
 }
 
 // nullopt when a split or merge has moved the object out of pgid
-std::optional<epoch_t> RadosIo::get_same_interval_since(
+std::optional<ceph::messaging::osd::PGQueryReply> RadosIo::query_pg(
     const std::string& pgid) {
   for (int attempt = 1; attempt <= 60; attempt++) {
     if (get_osd_map().pgid != pgid) {
@@ -637,13 +649,13 @@ std::optional<epoch_t> RadosIo::get_same_interval_since(
       ceph_assert(success);
       ceph::messaging::osd::PGQueryReply reply;
       reply.decode_json(&p);
-      return reply.same_interval_since;
+      return reply;
     }
     dout(0) << "pg " << pgid << " query failed: " << cpp_strerror(rc)
             << dendl;
     std::this_thread::sleep_for(std::chrono::seconds(1));
   }
-  return 0;
+  return ceph::messaging::osd::PGQueryReply{"unknown", 0};
 }
 
 template <typename S>
@@ -720,12 +732,13 @@ void RadosIo::check_unfailed_write(const IoOp& op) {
   // In the interval it was injected in, the primary holding the inject
   // fails every write that sends the shard a sub-write
   if (e.shard_on_other_osd) {
-    auto since = get_same_interval_since(e.pgid);
-    if (since && *since <= e.epoch) {
+    auto pg = query_pg(e.pgid);
+    if (pg && pg->same_interval_since <= e.epoch) {
       ceph_abort_msg(fmt::format(
           "{} succeeded with a write error injected on osd.{} at epoch {}, "
           "pg {} same_interval_since {}",
-          op.to_string(block_size), e.osd, e.epoch, e.pgid, *since));
+          op.to_string(block_size), e.osd, e.epoch, e.pgid,
+          pg->same_interval_since));
     }
   }
   dout(0) << op.to_string(block_size)
@@ -748,6 +761,51 @@ void RadosIo::check_unfailed_write(const IoOp& op) {
     bufferlist bl = db->generate_data(0, om->get_primary_size());
     int rc = io.write_full(primary_oid, bl);
     ceph_assert(rc == 0);
+  }
+}
+
+// An injected read error is decoded around only while at least k other
+// shards hold the object. Under thrashing the PG can be active with fewer:
+// after an interval change a new shard can still be waiting for recovery
+void RadosIo::check_failed_read(const IoOp& op, int r) {
+  auto it = std::ranges::find_if(injected_errors, [](const auto& e) {
+    return !std::get<0>(e.first);
+  });
+  if (r != -EIO || it == injected_errors.end()) {
+    ceph_abort_msg(fmt::format("{} failed: {}", op.to_string(block_size),
+                               cpp_strerror(r)));
+  }
+  auto key = it->first;
+  const InjectedError e = it->second;
+  auto pg = query_pg(e.pgid);
+  if (pg && pg->same_interval_since <= e.epoch &&
+      pg->state.find("clean") != std::string::npos) {
+    ceph_abort_msg(fmt::format(
+        "{} failed with a read error injected on shard {} (osd.{} at epoch "
+        "{}), pg {} {} same_interval_since {}",
+        op.to_string(block_size), std::get<2>(key), e.osd, e.epoch, e.pgid,
+        pg->state, pg->same_interval_since));
+  }
+  dout(0) << op.to_string(block_size)
+          << " failed with a read error injected on shard " << std::get<2>(key)
+          << " (osd." << e.osd << " at epoch " << e.epoch << "): pg "
+          << e.pgid << " is "
+          << (pg ? fmt::format("{} since epoch {}", pg->state,
+                               pg->same_interval_since)
+                 : std::string("split or merged"))
+          << ", so fewer than k other shards may hold the object;"
+          << " clearing the inject and reading again" << dendl;
+  if (std::get<1>(key) == 0) {
+    ceph::messaging::osd::InjectECClearErrorRequest<InjectOpType::ReadEIO>
+        request{pool, primary_oid, std::get<2>(key),
+                static_cast<uint64_t>(std::get<1>(key))};
+    clear_error(key, request);
+  } else {
+    ceph::messaging::osd::InjectECClearErrorRequest<
+        InjectOpType::ReadMissingShard>
+        request{pool, primary_oid, std::get<2>(key),
+                static_cast<uint64_t>(std::get<1>(key))};
+    clear_error(key, request);
   }
 }
 

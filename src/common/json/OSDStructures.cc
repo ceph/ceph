@@ -58,6 +58,7 @@ void PGQueryRequest::decode_json(JSONObj* obj) {
 }
 
 void PGQueryReply::dump(Formatter* f) const {
+  encode_json("state", state, f);
   f->open_object_section("info");
   f->open_object_section("history");
   encode_json("same_interval_since", same_interval_since, f);
@@ -66,6 +67,7 @@ void PGQueryReply::dump(Formatter* f) const {
 }
 
 void PGQueryReply::decode_json(JSONObj* obj) {
+  JSONDecoder::decode_json("state", state, obj);
   JSONObj* info = obj->find_obj("info");
   ceph_assert(info);
   JSONObj* history = info->find_obj("history");

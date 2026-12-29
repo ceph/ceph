@@ -48,6 +48,7 @@ struct PGQueryRequest {
 };
 
 struct PGQueryReply {
+  std::string state;
   epoch_t same_interval_since;
 
   void dump(Formatter* f) const;
