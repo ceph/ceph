@@ -848,6 +848,26 @@ seastar::future<> OSDSingletonState::send_alive(const epoch_t want)
   }
 }
 
+seastar::future<> OSDSingletonState::send_reports_again()
+{
+  LOG_PREFIX(OSDSingletonState::send_reports_again);
+  // As the classic OSD::ms_handle_connect(), see OSD::on_mon_session_opened()
+  const epoch_t up_thru = osdmap->exists(whoami) ?
+    osdmap->get_up_thru(whoami) : 0;
+  requeue_pg_temp();
+  clear_sent_ready_to_merge();
+  INFO("new mon session: sending the reports again: "
+       "up_thru_wanted {} up_thru {} pg_temp {} pg_created {}",
+       up_thru_wanted, up_thru, pg_temp_wanted.size(), pg_created.size());
+  if (osdmap->exists(whoami) && up_thru_wanted > up_thru) {
+    co_await monc.send_message(
+      crimson::make_message<MOSDAlive>(osdmap->get_epoch(), up_thru_wanted));
+  }
+  co_await send_pg_temp();
+  co_await send_ready_to_merge();
+  co_await send_pg_created();
+}
+
 std::vector<std::string> OSDSingletonState::get_tracked_keys() const noexcept
 {
   return {

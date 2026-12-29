@@ -681,6 +681,7 @@ seastar::future<> OSD::start()
       }))
   ).then_unpack([this, FNAME] {
     DEBUG("starting mon and mgr clients");
+    monc->set_session_opened_handler([this] { on_mon_session_opened(); });
     return seastar::when_all_succeed(monc->start(),
                                      mgrc->start());
   }).then_unpack([this, FNAME] {    
@@ -731,11 +732,17 @@ seastar::future<> OSD::start_cluster_lanes(uint64_t osd_required)
 
 seastar::future<> OSD::start_boot()
 {
+  LOG_PREFIX(OSD::start_boot);
   pg_shard_manager.set_preboot();
-  return monc->get_version("osdmap").then([this](auto&& ret) {
-    auto [newest, oldest] = ret;
-    return _preboot(oldest, newest);
-  });
+  std::tuple<version_t, version_t> versions;
+  try {
+    versions = co_await monc->get_version("osdmap");
+  } catch (const crimson::common::system_shutdown_exception&) {
+    INFO("the mon client stopped, not booting");
+    co_return;
+  }
+  const auto [newest, oldest] = versions;
+  co_await _preboot(oldest, newest);
 }
 
 seastar::future<> OSD::_preboot(version_t oldest, version_t newest)
@@ -770,6 +777,36 @@ seastar::future<> OSD::_preboot(version_t oldest, version_t newest)
   } else {
     return get_shard_services().osdmap_subscribe(oldest - 1, true);
   }
+}
+
+void OSD::on_mon_session_opened()
+{
+  LOG_PREFIX(OSD::on_mon_session_opened);
+  // MonClient runs on the primary core, as the OSD state does
+  ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
+  // As the classic OSD::ms_handle_connect(): the boot may have been lost
+  // with the previous session. See: https://tracker.ceph.com/issues/84451
+  if (pg_shard_manager.is_booting()) {
+    INFO("new mon session while booting, sending the boot again");
+    gate.dispatch_in_background("resend_boot", *this, [this] {
+      return _send_boot();
+    });
+  } else if (pg_shard_manager.is_active()) {
+    // As the classic OSD::ms_handle_connect(): the reports sent only once
+    // may have been lost with the previous session.
+    // See: https://tracker.ceph.com/issues/84622
+    gate.dispatch_in_background("resend_mon_reports", *this, [this] {
+      return send_mon_reports_again();
+    });
+  }
+}
+
+seastar::future<> OSD::send_mon_reports_again()
+{
+  // not queued with an orderer: the failures and the beacon wait for it
+  co_await get_shard_services().send_reports_again();
+  co_await heartbeat->send_failures_again();
+  co_await send_beacon();
 }
 
 seastar::future<> OSD::_send_boot()
@@ -818,6 +855,11 @@ seastar::future<> OSD::_send_boot()
   auto cache_backend = co_await store.get_cache_backend_type_name();
   if (!cache_backend.empty()) {
     m->metadata["seastore_cache_backend"] = cache_backend;
+  }
+  if (!pg_shard_manager.is_booting()) {
+    // a boot sent before this one was answered, or we are stopping
+    INFO("no longer booting, not sending the boot");
+    co_return;
   }
   co_await monc->send_message(std::move(m));
 }
@@ -986,6 +1028,9 @@ seastar::future<> OSD::stop()
       local_service.stop_cluster_lane();
     });
     auto gate_close_fut = gate.close_all();
+    // Stop the mon client before waiting for the work below
+    // See: https://tracker.ceph.com/issues/84451
+    co_await monc->stop();
     co_await asok->stop();
     co_await heartbeat->stop();
     co_await pg_shard_manager.stop_registries();
@@ -1004,7 +1049,6 @@ seastar::future<> OSD::stop()
     co_await std::move(gate_close_fut);
     co_await store.umount();
     co_await store.stop();
-    co_await monc->stop();
     co_await mgrc->stop();
     co_await shard_services.invoke_on_all([](auto &local_service) {
       return local_service.shutdown_cluster_lane();
@@ -1893,6 +1937,9 @@ seastar::future<> OSD::committed_osd_maps(
   // Drop merge-ready bookkeeping for PGs removed by the map we just
   // consumed, mirroring classic OSD::consume_map().
   co_await get_shard_services().prune_sent_ready_to_merge();
+  // Forget the created PGs of pools that are no longer creating, as classic
+  // OSD::consume_map() does: a new mon session sends the rest again.
+  co_await get_shard_services().prune_pg_created();
 
   if (osdmap->is_up(whoami)) {
     const auto up_from = osdmap->get_up_from(whoami);
