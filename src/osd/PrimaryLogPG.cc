@@ -2289,6 +2289,13 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     return;
   }
 
+  if (const pg_pool_t *pool_info = get_osdmap()->get_pg_pool(poolid);
+      pool_info && pool_info->is_migrating() &&
+      !op->has_features(CEPH_FEATUREMASK_POOL_MIGRATION)) {
+    osd->reply_op_error(op, -EIO);
+    return;
+  }
+
   if (op->includes_pg_op()) {
     return do_pg_op(op, handle);
   }
