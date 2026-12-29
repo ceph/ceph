@@ -702,6 +702,51 @@ will slow considerably and the daemons may even crash or be killed by the Linux
 ``OOM Killer``.
 
 
+.. _rados-troubleshooting-large-pg-log-entries:
+
+Large PG Log Entries
+--------------------
+
+Each OSD keeps the PG logs of its placement groups in memory. The PG log is not
+a cache, so an OSD cannot shrink it to stay within :confval:`osd_memory_target`.
+The length of the log is limited, but the size of each entry is not: a few
+thousand large entries can use gigabytes of memory.
+
+Entries are mostly large in erasure-coded pools, where each entry keeps the
+previous extended attributes (xattrs) of the object so that the write can be
+rolled back. These include the snapshot metadata of the object, which grows with
+the number of snapshots and with small random writes. RBD images that have many
+snapshots and an erasure-coded data pool are a typical case.
+
+When an OSD writes an entry larger than :confval:`osd_pg_log_entry_warn_size`,
+it sends a warning to the cluster log, at most once an hour for each PG::
+
+    pg 2.0s2 has a large pg log entry: 65538 bytes for modify 2:52f896bb:::rbd_data.1.105b747e1862.0000000000000002:head 45'32999 (osd_pg_log_entry_warn_size 65536)
+
+The warning does not change the health status of the cluster. An OSD that finds
+large entries when it starts reports them only in its own log.
+
+To see how many large entries an OSD has written since it started, and how much
+memory its PG logs use, run the following commands:
+
+.. prompt:: bash #
+
+   ceph tell osd.0 perf dump osd | jq .osd.osd_pg_log_large_entries
+   ceph tell osd.0 dump_mempools | jq .mempool.by_pool.osd_pglog
+
+On the primary OSD of a PG, part of this memory can be counted in the
+``buffer_anon`` pool instead of ``osd_pglog``.
+
+To reduce the memory use:
+
+- Remove snapshots that are no longer needed, or avoid storing large xattrs that
+  change often. This makes new entries smaller. Existing entries remain until
+  they are trimmed.
+- Lower :confval:`osd_max_pg_log_entries` and, if needed,
+  :confval:`osd_min_pg_log_entries`. A shorter log means that an OSD that was
+  down is more likely to need backfill instead of the faster log-based recovery.
+
+
 Blocked Requests or Slow Requests
 ---------------------------------
 

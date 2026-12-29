@@ -972,6 +972,26 @@ void PG::prepare_write(
   }
   pglog.write_log_and_missing(
     t, &km, coll, pgmeta_oid, pool.info.require_rollback());
+  const uint64_t warn_size = *osd_pg_log_entry_warn_size;
+  for (const auto& [key, bl] : km) {
+    // log entry keys start with the epoch, all others with a letter or '_'
+    if (warn_size == 0 || bl.length() <= warn_size || !isdigit(key[0])) {
+      continue;
+    }
+    osd->logger->inc(l_osd_pg_log_large_entries);
+    const auto now = ceph::coarse_mono_clock::now();
+    if (!last_large_log_entry_warn ||
+	now - *last_large_log_entry_warn >= std::chrono::hours(1)) {
+      last_large_log_entry_warn = now;
+      pg_log_entry_t e;
+      auto p = bl.cbegin();
+      e.decode_with_checksum(p);
+      osd->clog->warn() << "pg " << pg_id << " has a large pg log entry: "
+			<< bl.length() << " bytes for " << e.get_op_name()
+			<< " " << e.soid << " " << e.version
+			<< " (osd_pg_log_entry_warn_size " << warn_size << ")";
+    }
+  }
   if (!km.empty())
     t.omap_setkeys(coll, pgmeta_oid, km);
   if (!key_to_remove.empty())

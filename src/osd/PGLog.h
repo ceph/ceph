@@ -1654,6 +1654,9 @@ public:
     std::list<pg_log_entry_t> entries;
     std::list<pg_log_dup_t> dups;
     const auto NUM_DUPS_WARN_THRESHOLD = 2*cct->_conf->osd_pg_log_dups_tracked;
+    const uint64_t entry_warn_size =
+      cct->_conf.get_val<Option::size_t>("osd_pg_log_entry_warn_size");
+    bool warned_large_entry = false;
     store->omap_iterate(
       ch, pgmeta_oid, ObjectStore::omap_iter_seek_t::min_lower_bound(),
       [&, NUM_DUPS_WARN_THRESHOLD]
@@ -1709,6 +1712,15 @@ public:
 	} else {
 	  pg_log_entry_t e;
 	  e.decode_with_checksum(bp);
+	  if (entry_warn_size > 0 && value.size() > entry_warn_size &&
+	      !warned_large_entry) {
+	    warned_large_entry = true;
+	    ldpp_dout(dpp, 0) << "read_log_and_missing WARN large pg log entry: "
+			      << value.size() << " bytes for " << e.get_op_name()
+			      << " " << e.soid << " " << e.version
+			      << " (osd_pg_log_entry_warn_size "
+			      << entry_warn_size << ")" << dendl;
+	  }
 	  ldpp_dout(dpp, 20) << "read_log_and_missing " << e << dendl;
 	  if (!entries.empty()) {
 	    pg_log_entry_t last_e(entries.back());

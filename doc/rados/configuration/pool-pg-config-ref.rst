@@ -80,6 +80,7 @@ See :ref:`pg-autoscaler`.
 .. confval:: osd_max_pgls
 .. confval:: osd_min_pg_log_entries
 .. confval:: osd_max_pg_log_entries
+.. confval:: osd_pg_log_entry_warn_size
 .. confval:: osd_default_data_pool_replay_window
 .. confval:: osd_max_pg_per_osd_hard_ratio
 .. confval:: osd_pool_default_flag_ec_optimizations

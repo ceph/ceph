@@ -340,6 +340,10 @@ PerfCounters *build_osd_logger(CephContext *cct) {
     "PG updated its info using fastinfo attr");
   osd_plb.add_u64_counter(
     l_osd_pg_biginfo, "osd_pg_biginfo", "PG updated its biginfo attr");
+  osd_plb.add_u64_counter(
+    l_osd_pg_log_large_entries, "osd_pg_log_large_entries",
+    "PG log entries written that are larger than osd_pg_log_entry_warn_size",
+    NULL, PerfCountersBuilder::PRIO_USEFUL);
 
   // back to "interesting" counters
   osd_plb.set_prio_default(PerfCountersBuilder::PRIO_INTERESTING);
