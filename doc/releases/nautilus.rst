@@ -2,6 +2,10 @@
 Nautilus
 ========
 
+.. meta::
+   :description: Release notes for Ceph Nautilus from v14.2.0 on: notable changes, major changes from Mimic, security fixes, known issues, changelogs, and upgrade instructions from Luminous or Mimic.
+   :ceph-page-type: reference
+
 Nautilus is the 14th stable release of Ceph.  It is named after the
 nautilus, a family of cephalopods characterized by a whorled shell.
 

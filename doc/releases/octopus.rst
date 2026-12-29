@@ -2,6 +2,10 @@
 Octopus
 =======
 
+.. meta::
+   :description: Release notes for Ceph Octopus from v15.2.0 on: notable changes, major changes from Nautilus, security fixes, changelogs, and upgrade instructions from Mimic or Nautilus.
+   :ceph-page-type: reference
+
 Octopus is the 15th stable release of Ceph.  It is named after an
 order of 8-limbed cephalopods.
 

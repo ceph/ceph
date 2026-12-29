@@ -2,6 +2,10 @@
 Umbrella
 ========
 
+.. meta::
+   :description: Release notes for Ceph Umbrella from v21.2.0 on: notable changes by component, security fixes, and changelogs.
+   :ceph-page-type: reference
+
 Umbrella is the 21st stable release of Ceph.
 
 v21.2.2 Umbrella

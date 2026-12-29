@@ -2,6 +2,10 @@
 Luminous
 ========
 
+.. meta::
+   :description: Release notes for Ceph Luminous from v12.2.0 on: notable changes, major changes from Jewel and Kraken, security fixes, changelogs, and upgrade instructions from Jewel or Kraken.
+   :ceph-page-type: reference
+
 Luminous is the 12th stable release of Ceph.  It is named after the
 luminous squid (watasenia scintillans, aka firefly squid).
 

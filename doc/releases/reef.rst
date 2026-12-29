@@ -2,6 +2,10 @@
 Reef
 ====
 
+.. meta::
+   :description: Release notes for Ceph Reef from v18.2.0 on: notable changes, major changes from Quincy, security fixes, known issues, changelogs, and upgrade instructions from Pacific or Quincy.
+   :ceph-page-type: reference
+
 Reef is the 18th stable release of Ceph. It is named after the reef squid (Sepioteuthis).
 
 v18.2.8 Reef

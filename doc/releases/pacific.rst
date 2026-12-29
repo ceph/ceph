@@ -2,6 +2,10 @@
 Pacific
 =======
 
+.. meta::
+   :description: Release notes for Ceph Pacific from v16.2.0 on: notable changes, major changes from Octopus, security fixes, changelogs, and upgrade instructions from Nautilus or Octopus.
+   :ceph-page-type: reference
+
 v16.2.15 Pacific
 ================
 

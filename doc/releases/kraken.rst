@@ -2,6 +2,10 @@
 Kraken
 ======
 
+.. meta::
+   :description: Release notes for Ceph Kraken from v11.2.0 on: notable changes, major changes from Jewel, upgrade notes from Jewel, and an earlier development release.
+   :ceph-page-type: reference
+
 Kraken is the 11th stable release of Ceph.  It is named after the
 mythical kraken, a legendary sea monster in Scandinavian folklore with
 cephalopod-like appearance.

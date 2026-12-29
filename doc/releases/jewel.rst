@@ -2,6 +2,10 @@
 Jewel
 =====
 
+.. meta::
+   :description: Release notes for Ceph Jewel from v10.2.0 on: notable changes, major changes from Hammer and Infernalis, security fixes, and upgrade notes from Firefly, Hammer, or Infernalis.
+   :ceph-page-type: reference
+
 Jewel is the 10th stable release of Ceph. It is named after the jewel
 squid (Histioteuthis reversa).
 

@@ -4,6 +4,10 @@
 Infernalis
 ==========
 
+.. meta::
+   :description: Release notes for Ceph Infernalis from v9.2.0 on: notable changes, major changes from Hammer, upgrade notes from Firefly or Hammer, and earlier development releases and a release candidate.
+   :ceph-page-type: reference
+
 Infernalis is the 9th stable release of Ceph.  It is named after the
 vampire squid (Vampyroteuthis infernalis, the "vampire squid from
 hell").
