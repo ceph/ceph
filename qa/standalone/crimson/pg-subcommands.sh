@@ -97,6 +97,32 @@ _save_outputs() {
     echo "$ujson_offset" > "$outdir/list_unfound_offset.json"
 }
 
+# The new form of the PG commands: 'ceph tell <pgid> <cmd>'. The CLI adds the
+# pgid to the command only after validating the arguments. Thus, the command is
+# rejected by the CLI if the OSD declares the pgid parameter as mandatory.
+_check_tell_pgid() {
+    local pgid=$1
+    local json
+
+    json=$(ceph --format json tell $pgid query) || return 1
+    _assert_pg_json_sane "$pgid" "$json" query || return 1
+    json=$(ceph --format json tell $pgid log) || return 1
+    _assert_pg_json_sane "$pgid" "$json" log || return 1
+    json=$(ceph --format json tell $pgid list_unfound) || return 1
+    _assert_pg_json_sane "$pgid" "$json" list_unfound || return 1
+    json=$(ceph --format json tell $pgid list_unfound '{}') || return 1
+    _assert_pg_json_sane "$pgid" "$json" list_unfound || return 1
+
+    ceph tell $pgid scrub || return 1
+    ceph tell $pgid deep-scrub || return 1
+    local cmd
+    for cmd in schedule-scrub schedule-deep-scrub; do
+        ceph tell $pgid $cmd || return 1
+        # with the optional time offset
+        ceph tell $pgid $cmd 3600 || return 1
+    done
+}
+
 function run() {
     local dir=$1
     shift
@@ -149,6 +175,7 @@ function TEST_a_classic_save_outputs() {
 
     mkdir -p "$OUTDIR/classic"
     _save_outputs $pgid "$OUTDIR/classic" || return 1
+    _check_tell_pgid $pgid || return 1
 
     delete_pool $poolname
 }
@@ -176,6 +203,8 @@ function TEST_b_crimson_save_and_compare() {
 
     mkdir -p "$OUTDIR/crimson"
     _save_outputs $pgid "$OUTDIR/crimson" || return 1
+    _check_tell_pgid $pgid || return 1
+    ceph tell $pgid scrub_metrics || return 1
 
     if [ -f "$OUTDIR/classic/query.json" ]; then
         echo "=== Comparing Classic vs Crimson Outputs ==="
