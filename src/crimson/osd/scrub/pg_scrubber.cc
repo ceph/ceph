@@ -2880,6 +2880,43 @@ void PGScrubber::reset_internal_state()
   m_scrub_start_time.reset();
 }
 
+void PGScrubber::dump_schedule(ceph::Formatter* f) const
+{
+  const auto now_is = ceph_clock_now();
+
+  if (m_active_target) {
+    f->dump_bool("deep", m_active_target->is_deep());
+    f->dump_bool("req_scrub", m_active_target->is_high_priority());
+    f->dump_string(
+        "schedule", m_scrub_job->blocked ? "blocked" : "scrubbing");
+    f->dump_named_fmt("urgency", "{}", m_active_target->urgency());
+  } else {
+    const auto& earliest = m_scrub_job->earliest_target(now_is);
+    f->dump_bool("must_scrub", earliest.is_high_priority());
+    f->dump_bool(
+        "must_deep_scrub", m_scrub_job->deep_target.is_high_priority());
+    f->dump_bool("must_repair", earliest.urgency() == urgency_t::must_repair);
+    f->dump_named_fmt(
+        "sched_time", "{}", earliest.sched_info.schedule.not_before);
+    f->dump_string("schedule", m_scrub_job->scheduling_state(now_is));
+    f->dump_named_fmt("urgency", "{}", earliest.urgency());
+  }
+
+  // the two targets are always listed
+  auto dump_target = [&](std::string_view name, const SchedTarget& trgt) {
+    Formatter::ObjectSection target_section{*f, name};
+    trgt.queued_element().dump(*f);
+    f->dump_bool(
+        "eligible", trgt.queued_element().schedule.not_before <= now_is);
+    f->dump_bool("queued", trgt.queued);
+    f->dump_bool(
+        "active",
+        m_active_target && m_active_target->is_deep() == trgt.is_deep());
+  };
+  dump_target("shallow-target", m_scrub_job->shallow_target);
+  dump_target("deep-target", m_scrub_job->deep_target);
+}
+
 void PGScrubber::dump_scrub_metrics(ceph::Formatter* f)
 {
   LOG_PREFIX(PGScrubber::dump_scrub_metrics);
@@ -2893,6 +2930,7 @@ void PGScrubber::dump_scrub_metrics(ceph::Formatter* f)
   f->dump_bool("active", m_active_target.has_value());
   f->dump_bool("is_reserving_replicas", is_reserving_replicas());
   f->dump_string("mode", m_mode_desc);
+  dump_schedule(f);
 
   if (m_publish_sessions) {
     f->dump_int("test_sequence", m_sessions_counter);

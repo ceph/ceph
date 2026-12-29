@@ -413,6 +413,10 @@ public:
                  ceph::Formatter* f,
                  std::stringstream& ss);
 
+  /// Dump the scheduling state and the two scheduling targets (part of the
+  /// 'scrubber' section of 'pg query'). Matches the Classic OSD fields.
+  void dump_schedule(ceph::Formatter* f) const;
+
   /// Dump scrub metrics (if scrubbing is active)
   void dump_scrub_metrics(ceph::Formatter* f);
 
