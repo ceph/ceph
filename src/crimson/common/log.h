@@ -49,17 +49,47 @@ static inline seastar::log_level to_log_level(int level) {
 #define LOG_PREFIX(x) constexpr auto FNAME = #x
 
 #define GENERIC_LOG(level_, MSG, ...) \
-  LOCAL_LOGGER.log(level_, MSG , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOCAL_LOGGER; \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, MSG , ##__VA_ARGS__); \
+    } \
+  } while (0)
 #define LOG(level_, MSG, ...) \
-  LOCAL_LOGGER.log(level_, "{}: " MSG, FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOCAL_LOGGER; \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{}: " MSG, FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 #define SUBLOG(subname_, level_, MSG, ...) \
-  LOGGER(subname_).log(level_, "{}: " MSG, FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOGGER(subname_); \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{}: " MSG, FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 #define LOGI(level_, MSG, ...) \
-  LOCAL_LOGGER.log(level_, "{} {}: " MSG, \
-    interruptor::get_interrupt_cond(), FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOCAL_LOGGER; \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{} {}: " MSG, \
+        interruptor::get_interrupt_cond(), FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 #define SUBLOGI(subname_, level_, MSG, ...) \
-  LOGGER(subname_).log(level_, "{} {}: " MSG, \
-    interruptor::get_interrupt_cond(), FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOGGER(subname_); \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{} {}: " MSG, \
+        interruptor::get_interrupt_cond(), FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 
 #define TRACE(...) LOG(seastar::log_level::trace, __VA_ARGS__)
 #define TRACEI(...) LOGI(seastar::log_level::trace, __VA_ARGS__)
@@ -91,10 +121,22 @@ static inline seastar::log_level to_log_level(int level) {
 // an operator<< will work as a prefix
 
 #define SUBLOGDPP(subname_, level_, MSG, dpp, ...) \
-  LOGGER(subname_).log(level_, "{} {}: " MSG, dpp, FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOGGER(subname_); \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{} {}: " MSG, dpp, FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 #define SUBLOGDPPI(subname_, level_, MSG, dpp, ...) \
-  LOGGER(subname_).log(level_, "{} {} {}: " MSG,			\
-  interruptor::get_interrupt_cond(), dpp, FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOGGER(subname_); \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{} {} {}: " MSG, \
+        interruptor::get_interrupt_cond(), dpp, FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 #define SUBTRACEDPP(subname_, ...) SUBLOGDPP(subname_, seastar::log_level::trace, __VA_ARGS__)
 #define SUBTRACEDPPI(subname_, ...) SUBLOGDPPI(subname_, seastar::log_level::trace, __VA_ARGS__)
 #define SUBDEBUGDPP(subname_, ...) SUBLOGDPP(subname_, seastar::log_level::debug, __VA_ARGS__)
@@ -107,10 +149,22 @@ static inline seastar::log_level to_log_level(int level) {
 #define SUBERRORDPPI(subname_, ...) SUBLOGDPPI(subname_, seastar::log_level::error, __VA_ARGS__)
 
 #define LOGDPP(level_, MSG, dpp, ...) \
-  LOCAL_LOGGER.log(level_, "{} {}: " MSG, dpp, FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOCAL_LOGGER; \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{} {}: " MSG, dpp, FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 #define LOGDPPI(level_, MSG, dpp, ...) \
-  LOCAL_LOGGER.log(level_, "{} {} {}: " MSG, \
-  interruptor::get_interrupt_cond(), dpp, FNAME , ##__VA_ARGS__)
+  do { \
+    auto &_crimson_log = LOCAL_LOGGER; \
+    const auto _crimson_level = (level_); \
+    if (_crimson_log.is_enabled(_crimson_level)) { \
+      _crimson_log.log(_crimson_level, "{} {} {}: " MSG, \
+        interruptor::get_interrupt_cond(), dpp, FNAME , ##__VA_ARGS__); \
+    } \
+  } while (0)
 #define TRACEDPP(...) LOGDPP(seastar::log_level::trace, __VA_ARGS__)
 #define TRACEDPPI(...) LOGDPPI(seastar::log_level::trace, __VA_ARGS__)
 #define DEBUGDPP(...) LOGDPP(seastar::log_level::debug, __VA_ARGS__)
