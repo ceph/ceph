@@ -534,3 +534,27 @@ TYPED_TEST(IntervalMapTest, move_insert_and_self_move) {
   ASSERT_FALSE(dst.empty());
   ASSERT_EQ(expected, dst);
 }
+
+TYPED_TEST(IntervalMapTest, extract_exact) {
+  USING_NO_MERGE;
+  imap m;
+  val a = gen(5);
+  val b = gen(7);
+  m.insert(0, 5, a);
+  m.insert(10, 7, b);
+
+  val out;
+  ASSERT_FALSE(m.extract_exact(0, 4, out));
+  ASSERT_FALSE(m.extract_exact(1, 4, out));
+  ASSERT_FALSE(m.extract_exact(5, 5, out));
+  ASSERT_EQ(2u, m.ext_count());
+
+  ASSERT_TRUE(m.extract_exact(10, 7, out));
+  ASSERT_EQ(b, out);
+  ASSERT_EQ(1u, m.ext_count());
+  ASSERT_FALSE(m.extract_exact(10, 7, out));
+
+  ASSERT_TRUE(m.extract_exact(0, 5, out));
+  ASSERT_EQ(a, out);
+  ASSERT_TRUE(m.empty());
+}

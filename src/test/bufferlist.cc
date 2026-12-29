@@ -3658,6 +3658,53 @@ TEST(BufferPtr, AdoptableLocalAndInvalidateCrc) {
   empty_bp.invalidate_crc();
 }
 
+TEST(BufferPtr, Crc32cCacheAndSeedAdjust) {
+  auto bp = bufferptr(buffer::create_page_aligned(8192));
+  for (unsigned i = 0; i < bp.length(); ++i) {
+    bp.c_str()[i] = static_cast<char>((i * 31 + 17) & 0xff);
+  }
+  const uint32_t expected_seed1 = ceph_crc32c(
+    1u, reinterpret_cast<const unsigned char*>(bp.c_str()), bp.length());
+  const uint32_t expected_seed_neg1 = ceph_crc32c(
+    ~0u, reinterpret_cast<const unsigned char*>(bp.c_str()), bp.length());
+  const uint32_t expected_seed42 = ceph_crc32c(
+    42u, reinterpret_cast<const unsigned char*>(bp.c_str()), bp.length());
+
+  // Compute with seed 1 (SeaStore) -> cached on buffer::raw -> reused by
+  // bufferptr::crc32c and bufferlist::crc32c with seed -1 (msgr2) and 42.
+  EXPECT_EQ(expected_seed1, bp.crc32c(1u));
+  EXPECT_EQ(expected_seed_neg1, bp.crc32c(~0u));
+  EXPECT_EQ(expected_seed42, bp.crc32c(42u));
+
+  bufferlist bl;
+  bl.append(bp);
+  EXPECT_EQ(expected_seed_neg1, bl.crc32c(~0u));
+
+  // Reverse direction: populate via bufferlist::crc32c(-1), reuse via ptr(1)
+  auto bp2 = bufferptr(buffer::create_page_aligned(4096));
+  memset(bp2.c_str(), 0x5a, bp2.length());
+  bufferlist bl2;
+  bl2.append(bp2);
+  const uint32_t bl2_neg1 = bl2.crc32c(~0u);
+  EXPECT_EQ(ceph_crc32c(~0u, reinterpret_cast<const unsigned char*>(bp2.c_str()), bp2.length()),
+            bl2_neg1);
+  EXPECT_EQ(ceph_crc32c(1u, reinterpret_cast<const unsigned char*>(bp2.c_str()), bp2.length()),
+            bp2.crc32c(1u));
+
+  // Mutate + invalidate_crc must recompute
+  bp2.c_str()[123] ^= 0xff;
+  bp2.invalidate_crc();
+  EXPECT_EQ(ceph_crc32c(1u, reinterpret_cast<const unsigned char*>(bp2.c_str()), bp2.length()),
+            bp2.crc32c(1u));
+
+  // Sub-slice and empty ptr
+  bufferptr sub(bp, 4096, 4096);
+  EXPECT_EQ(ceph_crc32c(1u, reinterpret_cast<const unsigned char*>(sub.c_str()), sub.length()),
+            sub.crc32c(1u));
+  bufferptr empty_bp;
+  EXPECT_EQ(12345u, empty_bp.crc32c(12345u));
+}
+
 /*
  * Local Variables:
  * compile-command: "cd .. ; make unittest_bufferlist && 
