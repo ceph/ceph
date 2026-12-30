@@ -495,6 +495,11 @@ void DaemonServer::maybe_adjust_stats_period() {
       << result.reason_str()
       << ")" << dendl;
 
+    if (result.new_period == stats_autotuner->get_baseline_period()) {
+      drop_tuned_stats_period();
+      return;
+    }
+
     std::stringstream ss;
     int r = cct->_conf.set_val("mgr_stats_period", std::to_string(result.new_period), &ss);
     if (r != 0) {
@@ -504,6 +509,19 @@ void DaemonServer::maybe_adjust_stats_period() {
     stats_autotuner->record_our_change(result.new_period);  // Track that we made this change
     cct->_conf.apply_changes(nullptr);
   }
+}
+
+// Remove our override instead of setting the baseline: an override left behind
+// hides any later change to the configured value.
+void DaemonServer::drop_tuned_stats_period()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(lock));
+  cct->_conf.rm_val("mgr_stats_period");
+  const auto period = g_conf().get_val<int64_t>("mgr_stats_period");
+  dout(10) << "back to the configured mgr_stats_period of " << period
+           << " seconds" << dendl;
+  stats_autotuner->set_baseline_period(period);
+  cct->_conf.apply_changes(nullptr);
 }
 
 // Currently modules do not set health checks in response to events delivered to
@@ -3837,13 +3855,24 @@ std::vector<std::string> DaemonServer::get_tracked_keys() const noexcept
 {
   return {
     "mgr_stats_threshold"s,
-    "mgr_stats_period"s
+    "mgr_stats_period"s,
+    "mgr_stats_period_autotune"s
   };
 }
 
 void DaemonServer::handle_conf_change(const ConfigProxy& conf,
 				      const std::set <std::string> &changed)
 {
+  if (changed.contains("mgr_stats_period_autotune")) {
+    // in the finisher, because tick() can call us with the lock held
+    finisher.queue(new LambdaContext([this](int r) {
+      std::lock_guard l(lock);
+      if (!g_conf().get_val<bool>("mgr_stats_period_autotune") &&
+          stats_autotuner->is_tuned()) {
+        drop_tuned_stats_period();
+      }
+    }));
+  }
 
   if (changed.count("mgr_stats_threshold") || changed.count("mgr_stats_period")) {
     dout(4) << "Updating stats threshold/period on "

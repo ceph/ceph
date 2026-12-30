@@ -199,6 +199,18 @@ Automatic tuning never raises the stats period above 60 seconds. If you set
 :confval:`mgr_stats_period` yourself, that value becomes the new baseline
 and is not capped.
 
+While the period is tuned, the Manager overrides :confval:`mgr_stats_period` in
+its running configuration only. ``ceph config get`` shows the configured value,
+and ``ceph config show`` shows the value in use, which can be a few seconds old.
+For example, if ``ceph mgr stat`` shows that the active Manager is ``x``:
+
+.. prompt:: bash #
+
+   ceph config show mgr.x mgr_stats_period
+
+A new :confval:`mgr_stats_period` that is set during this time is used once the
+load drops, or right away if you disable :confval:`mgr_stats_period_autotune`.
+
 
 Using Modules
 -------------
