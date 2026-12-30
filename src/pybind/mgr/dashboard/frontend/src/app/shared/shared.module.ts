@@ -16,7 +16,6 @@ import { FormlyArrayTypeComponent } from './forms/crud-form/formly-array-type/fo
 import { FormlyObjectTypeComponent } from './forms/crud-form/formly-object-type/formly-object-type.component';
 import { FormlyInputTypeComponent } from './forms/crud-form/formly-input-type/formly-input-type.component';
 import { FormlyTextareaTypeComponent } from './forms/crud-form/formly-textarea-type/formly-textarea-type.component';
-import { BlockUIModule, BlockUIService } from 'ng-block-ui';
 import { TilesModule } from 'carbon-components-angular';
 
 @NgModule({
@@ -36,11 +35,10 @@ import { TilesModule } from 'carbon-components-angular';
       ],
       validationMessages: [{ name: 'required', message: 'This field is required' }]
     }),
-    FormlyBootstrapModule,
-    BlockUIModule.forRoot()
+    FormlyBootstrapModule
   ],
   declarations: [FormlyTextareaTypeComponent],
   exports: [ComponentsModule, PipesModule, DataTableModule, DirectivesModule, TilesModule],
-  providers: [AuthStorageService, AuthGuardService, FormatterService, CssHelper, BlockUIService]
+  providers: [AuthStorageService, AuthGuardService, FormatterService, CssHelper]
 })
 export class SharedModule {}
