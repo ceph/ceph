@@ -31,6 +31,8 @@ class BackgroundMap {
     mutable tbb::spin_rw_mutex mtx;
     BackgroundMapValue value{};
     bool alive = false;
+    bool erased = false;
+    std::uint64_t erased_gen = 0;
   };
 
   struct KeyHash {
@@ -41,11 +43,26 @@ class BackgroundMap {
   };
 
   tbb::concurrent_unordered_map<std::string, backgroundMapEntry, KeyHash> map_;
+  alignas(64) mutable tbb::spin_rw_mutex purge_mtx_;
   alignas(64) std::atomic<std::size_t> live_{0};
+  alignas(64) std::atomic<std::size_t> dead_{0};
+  std::atomic<std::uint64_t> gen_{0};
+
+  void kill(backgroundMapEntry& e) {
+    if (e.alive) {
+      e.alive = false;
+      e.erased = true;
+      e.erased_gen = gen_.load();
+      live_.fetch_sub(1, std::memory_order_relaxed);
+      dead_.fetch_add(1, std::memory_order_relaxed);
+    }
+    e.value = BackgroundMapValue{};
+  }
 
 public:
   // Write to one element
   class accessor {
+    std::shared_lock<tbb::spin_rw_mutex> purge_lock_;
     tbb::spin_rw_mutex::scoped_lock lock_;
     backgroundMapEntry* entry_ = nullptr;
     friend class BackgroundMap;
@@ -58,11 +75,15 @@ public:
         lock_.release();
         entry_ = nullptr;
       }
+      if (purge_lock_.owns_lock()) {
+        purge_lock_.unlock();
+      }
     }
   };
 
   // Read from one element
   class const_accessor {
+    std::shared_lock<tbb::spin_rw_mutex> purge_lock_;
     tbb::spin_rw_mutex::scoped_lock lock_;
     const backgroundMapEntry* entry_ = nullptr;
     friend class BackgroundMap;
@@ -74,18 +95,27 @@ public:
         lock_.release();
         entry_ = nullptr;
       }
+      if (purge_lock_.owns_lock()) {
+        purge_lock_.unlock();
+      }
     }
   };
 
   bool insert(accessor& a, std::string_view key) {
+    std::shared_lock l(purge_mtx_);
     auto it = map_.emplace(std::piecewise_construct,
       std::forward_as_tuple(key), std::forward_as_tuple()).first;
     a.lock_.acquire(it->second.mtx, true);
+    a.purge_lock_ = std::move(l);
     a.entry_ = &it->second;
     bool fresh = !it->second.alive;
     if (fresh) {
       it->second.alive = true;
       live_.fetch_add(1, std::memory_order_relaxed);
+      if (it->second.erased) {
+        it->second.erased = false;
+        dead_.fetch_sub(1, std::memory_order_relaxed);
+      }
     }
     return fresh;
   }
@@ -98,6 +128,7 @@ public:
   }
 
   bool find(accessor& a, std::string_view key) {
+    std::shared_lock l(purge_mtx_);
     auto it = map_.find(key);
     if (it == map_.end()) {
       return false;
@@ -107,11 +138,13 @@ public:
       a.lock_.release();
       return false;
     }
+    a.purge_lock_ = std::move(l);
     a.entry_ = &it->second;
     return true;
   }
 
   bool find(const_accessor& a, std::string_view key) const {
+    std::shared_lock l(purge_mtx_);
     auto it = map_.find(key);
     if (it == map_.end()) {
       return false;
@@ -121,22 +154,20 @@ public:
       a.lock_.release();
       return false;
     }
+    a.purge_lock_ = std::move(l);
     a.entry_ = &it->second;
     return true;
   }
 
   bool erase(std::string_view key) {
+    std::shared_lock pl(purge_mtx_);
     auto it = map_.find(key);
     if (it == map_.end()) {
       return false;
     }
     tbb::spin_rw_mutex::scoped_lock l(it->second.mtx, true);
-    bool was = it->second.alive;
-    it->second.alive = false;
-    it->second.value = BackgroundMapValue{};
-    if (was) {
-      live_.fetch_sub(1, std::memory_order_relaxed);
-    }
+    const bool was = it->second.alive;
+    kill(it->second);
     return was;
   }
 
@@ -145,11 +176,7 @@ public:
     if (!a.entry_) {
       return;
     }
-    if (a.entry_->alive) {
-      a.entry_->alive = false;
-      live_.fetch_sub(1, std::memory_order_relaxed);
-    }
-    a.entry_->value = BackgroundMapValue{};
+    kill(*a.entry_);
     a.release();
   }
 
@@ -161,9 +188,38 @@ public:
     return size() == 0;
   }
 
-  std::size_t capacity_used() const { return map_.size(); }
+  std::size_t dead() const {
+    return dead_.load(std::memory_order_relaxed);
+  }
+
+  std::size_t capacity_used() const {
+    std::shared_lock l(purge_mtx_);
+    return map_.size();
+  }
+
+  std::size_t purge(std::size_t min_dead = 1024) {
+    const auto gen = ++gen_;
+    const auto dead = dead_.load(std::memory_order_relaxed);
+    if (dead <= min_dead || dead <= size()) {
+      return 0;
+    }
+    std::unique_lock l(purge_mtx_);
+    std::size_t removed = 0;
+    for (auto it = map_.begin(); it != map_.end();) {
+      const auto& e = it->second;
+      if (e.erased && e.erased_gen + 2 <= gen) {
+        it = map_.unsafe_erase(it);
+        ++removed;
+      } else {
+        ++it;
+      }
+    }
+    dead_.fetch_sub(removed, std::memory_order_relaxed);
+    return removed;
+  }
 
   bool next(const std::string* prev, std::string& key, BackgroundMapValue& value) const {
+    std::shared_lock pl(purge_mtx_);
     auto it = map_.begin();
     if (prev) {
       it = map_.find(*prev);
@@ -184,6 +240,7 @@ public:
   }
 
   template <typename F> void for_each(F&& f) {
+    std::shared_lock pl(purge_mtx_);
     for (auto& kv : map_) {
       tbb::spin_rw_mutex::scoped_lock l(kv.second.mtx, true);
       if (kv.second.alive) {

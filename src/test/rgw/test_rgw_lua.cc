@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <atomic>
+#include <thread>
 #include "rgw_common.h"
 #include "rgw_process_env.h"
 #include "rgw_sal_rados.h"
@@ -1302,6 +1304,126 @@ TEST(TestRGWLuaBackground, TableIterateWrite)
   const auto rc = lua::request::execute(nullptr, nullptr, &s, nullptr, request_script);
   ASSERT_EQ(rc, 0);
   EXPECT_EQ(lua_background.get_table_value("c"), TestBackground::empty_table_value);
+}
+
+TEST(TestRGWLuaBackground, TableIterateConcurrent)
+{
+  rgw::lua::BackgroundMap map;
+  constexpr int stable = 100;
+  for (int i = 0; i < stable; ++i) {
+    map.insert_or_assign("stable" + std::to_string(i), true);
+  }
+  std::atomic<bool> done = false;
+  std::atomic<int> loops = 0;
+  std::thread writer([&] {
+    int last_purge = 0;
+    for (int i = 0; i < 50000; ++i) {
+      const auto key = std::to_string(i);
+      map.insert_or_assign(key, false);
+      map.erase(key);
+      if (last_purge != loops) {
+        last_purge = loops;
+        map.purge(0);
+      }
+    }
+    done = true;
+  });
+  for (; !done; ++loops) {
+    int found = 0;
+    std::string key;
+    rgw::lua::BackgroundMapValue value;
+    for (bool more = map.next(nullptr, key, value); more; more = map.next(&key, key, value)) {
+      found += std::get<bool>(value);
+    }
+    EXPECT_EQ(found, stable);
+  }
+  writer.join();
+}
+
+TEST(TestRGWLuaBackground, TablePurge)
+{
+  rgw::lua::BackgroundMap map;
+  for (const auto key : {"a", "b", "c"}) {
+    map.insert_or_assign(key, 1LL);
+  }
+  map.erase("a");
+  map.erase("b");
+
+  EXPECT_EQ(map.purge(0), 0u);
+  EXPECT_EQ(map.purge(), 0u);
+  EXPECT_EQ(map.purge(0), 2u);
+  EXPECT_EQ(map.dead(), 0u);
+  rgw::lua::BackgroundMap::const_accessor a;
+  EXPECT_TRUE(map.find(a, "c"));
+}
+
+TEST(TestRGWLuaBackground, TablePurgeSkipsMostlyLive)
+{
+  rgw::lua::BackgroundMap map;
+  map.insert_or_assign("a", 1LL);
+  map.insert_or_assign("b", 1LL);
+  map.erase("a");
+
+  EXPECT_EQ(map.purge(0), 0u);
+  EXPECT_EQ(map.purge(0), 0u);
+  EXPECT_EQ(map.dead(), 1u);
+}
+
+TEST(TestRGWLuaBackground, TablePurgeKeepsRevivedKey)
+{
+  rgw::lua::BackgroundMap map;
+  for (const auto key : {"a", "b", "c"}) {
+    map.insert_or_assign(key, 1LL);
+    map.erase(key);
+  }
+  map.insert_or_assign("a", 2LL);
+  EXPECT_EQ(map.dead(), 2u);
+
+  map.purge(0);
+  EXPECT_EQ(map.purge(0), 2u);
+  rgw::lua::BackgroundMap::const_accessor a;
+  EXPECT_TRUE(map.find(a, "a"));
+}
+
+TEST(TestRGWLuaBackground, TablePurgeWhileIterating)
+{
+  rgw::lua::BackgroundMap map;
+  for (const auto key : {"a", "b", "c"}) {
+    map.insert_or_assign(key, 1LL);
+  }
+  std::string first, second, third;
+  rgw::lua::BackgroundMapValue value;
+  ASSERT_TRUE(map.next(nullptr, first, value));
+  ASSERT_TRUE(map.next(&first, second, value));
+  map.erase(first);
+  map.erase(second);
+  map.purge(0);
+
+  EXPECT_TRUE(map.next(&second, third, value));
+}
+
+TEST(TestRGWLuaBackground, TablePurgeConcurrent)
+{
+  rgw::lua::BackgroundMap map;
+  constexpr std::size_t keys = 50000;
+  std::atomic<bool> done = false;
+  std::thread writer([&] {
+    for (std::size_t i = 0; i < keys; ++i) {
+      const auto key = std::to_string(i);
+      map.insert_or_assign(key, 1LL);
+      map.erase(key);
+    }
+    done = true;
+  });
+  std::size_t removed = 0;
+  while (!done) {
+    removed += map.purge(0);
+  }
+  writer.join();
+
+  EXPECT_GT(removed, 0u);
+  EXPECT_EQ(map.capacity_used() + removed, keys);
+  EXPECT_EQ(map.dead(), map.capacity_used());
 }
 
 TEST(TestRGWLuaBackground, TableIncrement)

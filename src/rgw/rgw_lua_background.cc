@@ -196,6 +196,7 @@ BackgroundMapValue Background::get_table_value(const std::string& key) const {
 void Background::run() {
   ceph_pthread_setname("lua_background");
   const DoutPrefixProvider* const dpp = &dp;
+  auto last_purge = std::chrono::steady_clock::now();
 
   while (!stopped) {
     if (paused) {
@@ -233,6 +234,14 @@ void Background::run() {
       }
       if (perfcounter) {
         perfcounter->inc((failed ? l_rgw_lua_script_fail : l_rgw_lua_script_ok), 1);
+      }
+    }
+    if (const auto now = std::chrono::steady_clock::now();
+        now - last_purge >= std::chrono::seconds(execute_interval)) {
+      last_purge = now;
+      if (const auto removed = rgw_map.purge(); removed > 0) {
+        ldpp_dout(dpp, 20) << "Lua background thread purged " << removed
+                           << " erased entries from the RGW table" << dendl;
       }
     }
     process_scripts();
