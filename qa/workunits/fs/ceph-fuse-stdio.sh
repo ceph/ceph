@@ -6,9 +6,7 @@ set -e
 tmpdir=$(mktemp -d)
 mnt="$tmpdir/mnt"
 cleanup() {
-    if mountpoint -q "$mnt"; then
-        sudo umount "$mnt"
-    fi
+    sudo umount -f -l "$mnt" 2>/dev/null || true
     rm -f "$tmpdir/pid"
     rmdir "$mnt" "$tmpdir"
 }
