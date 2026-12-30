@@ -590,6 +590,13 @@ void Cache::register_metrics(store_index_t store_index)
           {sm::label_instance("shard_store_index", std::to_string(store_index))}
         ),
         sm::make_counter(
+          "trans_read_large",
+          stats.large_read_trans,
+          sm::description("read transactions that tracked more than 1024 "
+                          "extents; the tracking is unbounded"),
+          {sm::label_instance("shard_store_index", std::to_string(store_index))}
+        ),
+        sm::make_counter(
           "successful_read_extents",
           stats.success_read_efforts.read.num,
           sm::description("extents of successful read transactions"),
@@ -1058,44 +1065,8 @@ void Cache::commit_retire_extent(
   remove_extent(ref, &t_src);
 
   ref->dirty_from = JOURNAL_SEQ_NULL;
-  laddr_index_erase(ref);
+  laddr_index_erase(t, ref);
   invalidate_extent(t, *ref);
-}
-
-void Cache::stage_visibility_handoff(
-    Transaction& t,
-    CachedExtentRef next,
-    CachedExtentRef prev)
-{
-  LOG_PREFIX(Cache::stage_visibility_handoff);
-  SUBDEBUGT(seastore_t, "", t);
-  assert(next->get_paddr() == prev->get_paddr() ||
-         // prev is being rewritten by a trim_dirty
-         // or cleaner transaction
-         prev->get_paddr().is_record_relative());
-  assert(next->get_paddr().is_absolute() || next->get_paddr().is_root());
-  assert(next->version == prev->version + 1);
-  const auto t_src = t.get_src();
-  ceph_assert(should_use_no_conflict_publish(t, next->get_type()));
-
-  bool was_stable_dirty = prev->is_stable_dirty();
-  if (!was_stable_dirty) {
-    pinboard->remove(*prev);
-  }
-
-  // Block prev/prior into an io-wait state so anyone waiting on
-  // it will not proceed while we are preparing/publishing the new view.
-  prev->set_io_wait(CachedExtent::extent_state_t::DIRTY, true);
-  ceph_assert(next->committer);
-  ceph_assert(prev->committer);
-  ceph_assert(next->committer == prev->committer);
-
-  // commit_state() is called afer commit, a CLEAN prior may still have NULL_TIME.
-  prev->set_modify_time(next->get_modify_time());
-
-  if (!was_stable_dirty) {
-    add_to_dirty(prev, &t_src);
-  }
 }
 
 void Cache::commit_replace_extent(
@@ -1103,13 +1074,14 @@ void Cache::commit_replace_extent(
     CachedExtentRef next,
     CachedExtentRef prev)
 {
-  assert(next->get_paddr() == prev->get_paddr());
+  // paddrs differ when a rewrite relocates the extent
   assert(next->get_paddr().is_absolute() || next->get_paddr().is_root());
   assert(next->version == prev->version + 1);
   const auto t_src = t.get_src();
 
   if (booting) {
-    extents_index.replace(*next, *prev);
+    extents_index.erase(*prev);
+    extents_index.insert(*next);
   }
 
   if (is_root_type(prev->get_type())) {
@@ -1134,164 +1106,27 @@ void Cache::invalidate_extent(
     Transaction& t,
     CachedExtent& extent)
 {
-  if (!extent.may_conflict()) {
-    assert(extent.read_transactions.empty());
-    extent.set_invalid(t);
-    return;
-  }
-
-  LOG_PREFIX(Cache::invalidate_extent);
-  bool do_conflict_log = true;
-  std::vector<Transaction*> invalidated_trans;
-  for (auto &&i: extent.read_transactions) {
-    if (!i.t->conflicted) {
-      if (do_conflict_log) {
-        SUBDEBUGT(seastore_t, "conflict begin -- {}", t, extent);
-        do_conflict_log = false;
-      }
-      assert(!i.t->is_weak());
-      account_conflict(t.get_src(), i.t->get_src());
-      mark_transaction_conflicted(*i.t, extent);
-      invalidated_trans.emplace_back(i.t);
-    }
-  }
-  for (auto trans : invalidated_trans) {
-    trans->clear_read_set();
-    trans->invalidate_clear_write_set();
-    trans->retired_set.clear();
-    trans->views.clear();
-  }
   extent.set_invalid(t);
-}
-
-void Cache::mark_transaction_conflicted(
-  Transaction& t, CachedExtent& conflicting_extent)
-{
-  LOG_PREFIX(Cache::mark_transaction_conflicted);
-  SUBTRACET(seastore_t, "", t);
-  assert(!t.conflicted);
-  t.conflicted = true;
-  // count is only *sampled* for the user-MUTATE do_transaction path,
-  // where the transaction is reused across retries
-  ++t.num_replays;
-
-  auto& efforts = get_by_src(stats.invalidated_efforts_by_src,
-                             t.get_src());
-  ++efforts.total_trans_invalidated;
-
-  auto& counter = get_by_ext(efforts.num_trans_invalidated,
-                             conflicting_extent.get_type());
-  ++counter;
-
-  io_stat_t read_stat;
-  for (auto &i: t.read_set) {
-    read_stat.increment(i.ref->get_length());
-  }
-  efforts.read.increment_stat(read_stat);
-
-  if (t.get_src() != Transaction::src_t::READ) {
-    io_stat_t retire_stat;
-    for (auto &i: t.retired_set) {
-      retire_stat.increment(i.extent->get_length());
-    }
-    efforts.retire.increment_stat(retire_stat);
-
-    auto& fresh_stat = t.get_fresh_block_stats();
-    efforts.fresh.increment_stat(fresh_stat);
-
-    io_stat_t delta_stat;
-    for (auto &i: t.mutated_block_list) {
-      if (!i->is_valid()) {
-        continue;
-      }
-      efforts.mutate.increment(i->get_length());
-      delta_stat.increment(i->get_delta().length());
-      i->trans_view_hook.unlink();
-    }
-    efforts.mutate_delta_bytes += delta_stat.bytes;
-
-    if (auto pending = t.get_pending_ool(); pending) {
-      // Extents of the in-flight write are freed in do_write().finally() on
-      // completion; the rest (other tiers, or already written) are not under
-      // I/O and are freed now.
-      pending->is_conflicted = true;
-      for (auto &e : t.pre_alloc_list) {
-        if (std::find(pending->pending_extents.begin(),
-                      pending->pending_extents.end(),
-                      e) != pending->pending_extents.end()) {
-          pending->deferred_frees.push_back(e);
-          epm.account_conflict_pending_free(e->get_paddr(), e->get_length());
-        } else {
-          epm.mark_space_free(e->get_paddr(), e->get_length());
-        }
-      }
-    } else {
-      for (auto &i: t.pre_alloc_list) {
-	epm.mark_space_free(i->get_paddr(), i->get_length());
-      }
-    }
-
-    auto& ool_stats = t.get_ool_write_stats();
-    efforts.fresh_ool_written.increment_stat(ool_stats.extents);
-    efforts.num_ool_records += ool_stats.num_records;
-    auto ool_record_bytes = (ool_stats.md_bytes + ool_stats.get_data_bytes());
-    efforts.ool_record_bytes += ool_record_bytes;
-
-    if (is_background_transaction(t.get_src())) {
-      // CLEANER transaction won't contain any onode/omap tree operations
-      assert(t.onode_tree_stats.is_clear());
-      assert(t.omap_tree_stats.is_clear());
-    } else {
-      get_by_src(stats.invalidated_onode_tree_efforts, t.get_src()
-          ).increment(t.onode_tree_stats);
-      get_by_src(stats.invalidated_omap_tree_efforts, t.get_src()
-          ).increment(t.omap_tree_stats);
-    }
-
-    get_by_src(stats.invalidated_lba_tree_efforts, t.get_src()
-        ).increment(t.lba_tree_stats);
-    get_by_src(stats.invalidated_backref_tree_efforts, t.get_src()
-        ).increment(t.backref_tree_stats);
-
-    SUBDEBUGT(seastore_t,
-        "discard {} read, {} fresh, {} delta, {} retire, {}({}B) ool-records",
-        t,
-        read_stat,
-        fresh_stat,
-        delta_stat,
-        retire_stat,
-        ool_stats.num_records,
-        ool_record_bytes);
-  } else {
-    // read transaction won't have non-read efforts
-    assert(t.retired_set.empty());
-    assert(t.get_fresh_block_stats().is_clear());
-    assert(t.mutated_block_list.empty());
-    assert(t.get_ool_write_stats().is_clear());
-    assert(t.onode_tree_stats.is_clear());
-    assert(t.omap_tree_stats.is_clear());
-    assert(t.lba_tree_stats.is_clear());
-    assert(t.backref_tree_stats.is_clear());
-    SUBDEBUGT(seastore_t, "discard {} read", t, read_stat);
-  }
+  ++invalidation_epoch;
 }
 
 void Cache::on_transaction_destruct(Transaction& t)
 {
   LOG_PREFIX(Cache::on_transaction_destruct);
   SUBTRACET(seastore_t, "", t);
-  if (t.get_src() == Transaction::src_t::READ &&
-      t.conflicted == false) {
+  if (t.get_src() == Transaction::src_t::READ) {
     io_stat_t read_stat;
-    for (auto &i: t.read_set) {
-      read_stat.increment(i.ref->get_length());
+    for (auto &e : t.reader_extents) {
+      read_stat.increment(e->get_length());
     }
     SUBDEBUGT(seastore_t, "done {} read", t, read_stat);
 
-    if (!t.is_weak()) {
-      // exclude weak transaction as it is impossible to conflict
+    if (!t.is_weak() && !t.is_reader_stale()) {
       ++stats.success_read_efforts.num_trans;
       stats.success_read_efforts.read.increment_stat(read_stat);
+      if (t.get_num_reader_extents() > LARGE_READER_EXTENTS) {
+        ++stats.large_read_trans;
+      }
     }
 
     // read transaction won't have non-read efforts
@@ -1590,19 +1425,6 @@ record_t Cache::prepare_record(
   auto& efforts = get_by_src(stats.committed_efforts_by_src,
                              trans_src);
 
-  // Should be valid due to interruptible future
-  io_stat_t read_stat;
-  for (auto &i: t.read_set) {
-    if (!i.ref->is_valid()) {
-      SUBERRORT(seastore_t,
-          "read_set got invalid extent, aborting -- {}", t, *i.ref);
-      ceph_abort_msg("no invalid extent allowed in transactions' read_set");
-    }
-    get_by_ext(efforts.read_by_ext,
-               i.ref->get_type()).increment(i.ref->get_length());
-    read_stat.increment(i.ref->get_length());
-  }
-  t.clear_read_set();
   t.write_set.clear();
 
   record_t record(record_type_t::JOURNAL, trans_src);
@@ -1616,11 +1438,8 @@ record_t Cache::prepare_record(
       DEBUGT("invalid mutated extent -- {}", t, *i);
       continue;
     }
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      i->new_committer(t);
-    }
     assert(i->is_exist_mutation_pending() ||
-	   i->prior_instance);
+    i->prior_instance);
     get_by_ext(efforts.mutate_by_ext,
                i->get_type()).increment(i->get_length());
 
@@ -1636,11 +1455,10 @@ record_t Cache::prepare_record(
         t, *i, *i->prior_instance);
       // Rewrite transactions will be change stable extents' versions implicitly,
       // and i->prior_instance->version will become different than i->version + 1.
-      // This won't cause conflicts intentionally because rewrite transactions
-      // only modifies lba/backref addresses.
+      // Rewrites only modify lba/backref addresses.
       //
-      // However, this leads to version mismatch below, thus we reset the
-      // version to i->prior_instance->1 in this case.
+      // This leads to a version mismatch below, thus we resync the
+      // version to i->prior_instance->version + 1 in this case.
       if (i->version != i->prior_instance->version + 1) {
         assert(i->prior_instance->is_stable());
         i->version = i->prior_instance->version + 1;
@@ -1746,21 +1564,14 @@ record_t Cache::prepare_record(
     }
 
     if (i->is_mutation_pending()) {
-      const bool use_no_conflict =
-        should_use_no_conflict_publish(t, i->get_type());
       // Block the new extent readers until the journal commit completes.
-      i->set_io_wait(CachedExtent::extent_state_t::DIRTY, use_no_conflict);
-
-      if (use_no_conflict) {
-        stage_visibility_handoff(t, i, i->prior_instance);
-      } else {
-        commit_replace_extent(t, i, i->prior_instance);
-      }
+      i->set_io_wait(CachedExtent::extent_state_t::DIRTY);
+      commit_replace_extent(t, i, i->prior_instance);
       // else, is_exist_mutation_pending():
       // - it doesn't have prior_instance to replace
       // - handled by add_extent() atomically below
-      }
     }
+  }
 
   // Transaction is now a go, set up in-memory cache state
   // invalidate now invalid blocks
@@ -1776,20 +1587,7 @@ record_t Cache::prepare_record(
     retire_stat.increment(extent->get_length());
     DEBUGT("retired and remove extent {}~0x{:x} -- {}",
 	   t, extent->get_paddr(), extent->get_length(), *extent);
-    if (should_use_no_conflict_publish(t, extent->get_type())) {
-      // avoid extent invalidation on retirement
-      // only adjust dirty bookkeeping
-      // we would invalidate them in complete_commit final stage
-      assert(extent->is_stable());
-      if (extent->is_stable_dirty()) {
-        remove_from_dirty(extent, &trans_src);
-        // set the version to zero because the extent state is now clean
-        // in order to handle this transparently
-        extent->version = 0;
-      }
-    } else {
-      commit_retire_extent(t, extent);
-    }
+    commit_retire_extent(t, extent);
 
     // Note: commit extents and backref allocations in the same place
     if (is_backref_mapped_type(extent->get_type())) {
@@ -1898,20 +1696,9 @@ record_t Cache::prepare_record(
 	  i->get_length(),
 	  i->get_type()));
     }
-    i->set_io_wait(CachedExtent::extent_state_t::CLEAN,
-                   should_use_no_conflict_publish(t, i->get_type()));
+    i->set_io_wait(CachedExtent::extent_state_t::CLEAN);
     // Note, paddr is known until complete_commit(),
     // so add_extent() later.
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      assert(i->get_prior_instance());
-      assert(!i->committer);
-      assert(!i->get_prior_instance()->committer);
-      i->new_committer(t);
-      assert(i->committer);
-      i->get_prior_instance()->set_io_wait(
-        CachedExtent::extent_state_t::CLEAN,
-        should_use_no_conflict_publish(t, i->get_type()));
-    }
   }
 
   for (auto &i: t.ool_block_list) {
@@ -1935,18 +1722,7 @@ record_t Cache::prepare_record(
 	  i->get_length(),
 	  i->get_type()));
     }
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      assert(i->get_prior_instance());
-      assert(!i->committer);
-      assert(!i->get_prior_instance()->committer);
-      i->new_committer(t);
-      assert(i->committer);
-      i->get_prior_instance()->committer = i->committer;
-      i->get_prior_instance()->set_io_wait(
-        CachedExtent::extent_state_t::CLEAN, true);
-    }
-    i->set_io_wait(CachedExtent::extent_state_t::CLEAN,
-                   should_use_no_conflict_publish(t, i->get_type()));
+    i->set_io_wait(CachedExtent::extent_state_t::CLEAN);
     // Note, paddr is (can be) known until complete_commit(),
     // so add_extent() later.
   }
@@ -1994,26 +1770,19 @@ record_t Cache::prepare_record(
       i->state = CachedExtent::extent_state_t::CLEAN;
     } else {
       assert(i->is_exist_mutation_pending());
-      i->set_io_wait(CachedExtent::extent_state_t::DIRTY,
-                     should_use_no_conflict_publish(t, i->get_type()));
+      i->set_io_wait(CachedExtent::extent_state_t::DIRTY);
     }
 
     assert(i->is_logical());
-    if (t.get_src() == transaction_type_t::DEMOTE) {
-      assert(!i->committer);
-      assert(!i->get_prior_instance()->committer);
-      i->new_committer(t);
-      assert(i->committer);
-      i->get_prior_instance()->committer = i->committer;
+    // exist mutation pending extents must be in t.mutated_block_list.
+    // A DEMOTE replacement lands here too: its prior was retired above, so
+    // nothing holds the laddr until this is added.
+    add_extent(i);
+    const auto t_src = t.get_src();
+    if (i->is_stable_dirty()) {
+      add_to_dirty(i, &t_src);
     } else {
-      // exist mutation pending extents must be in t.mutated_block_list
-      add_extent(i);
-      const auto t_src = t.get_src();
-      if (i->is_stable_dirty()) {
-        add_to_dirty(i, &t_src);
-      } else {
-        touch_extent_fully(*i, &t_src, t.get_cache_hint());
-      }
+      touch_extent_fully(*i, &t_src, t.get_cache_hint());
     }
 
     alloc_delta.alloc_blk_ranges.emplace_back(
@@ -2122,13 +1891,12 @@ record_t Cache::prepare_record(
 
   SUBDEBUGT(seastore_t,
       "commit H{} dirty_from={}, alloc_from={}, "
-      "{} read, {} fresh with {} invalid, "
+      "{} fresh with {} invalid, "
       "{} delta, {} retire, {}(md={}B, data={}B) ool-records, "
       "{}B md, {}B data, modify_time={}",
       t, (void*)&t.get_handle(),
       get_oldest_dirty_from().value_or(JOURNAL_SEQ_NULL),
       get_oldest_backref_dirty_from().value_or(JOURNAL_SEQ_NULL),
-      read_stat,
       fresh_stat,
       fresh_invalid_stat,
       delta_stat,
@@ -2242,11 +2010,6 @@ void Cache::complete_commit(
             t, final_block_start, start_seq);
   for (auto &i: t.retired_set) {
     auto &extent = i.extent;
-    if (should_use_no_conflict_publish(t, extent->get_type())) {
-     // retired extents should remain valid through complete_commit().
-     // We only free space post-commit *AFTER* handoff.
-      assert(extent->is_valid());
-    }
     epm.mark_space_free(extent->get_paddr(), extent->get_length());
   }
 
@@ -2272,44 +2035,25 @@ void Cache::complete_commit(
     i->t = nullptr;
     i->on_initial_write();
     const auto t_src = t.get_src();
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      ceph_assert(i->committer);
-      auto &committer = *i->committer;
-      auto &prior = *i->get_prior_instance();
-      ceph_assert(prior.is_valid());
-      TRACET("committing rewritten extent into "
-             "existing, inline={} -- {}, prior={}",
-             t, is_inline, *i, prior);
-      prior.t = nullptr;
-      committer.commit_state();
-      committer.sync_checksum();
-      committer.commit_and_share_paddr();
-      if (is_lba_backref_node(i->get_type())) {
-        committer.commit_data();
-      }
-      if (i->is_logical()) {
-        committer.maybe_sync_copied_lba_key();
-        if (t.get_src() == transaction_type_t::PROMOTE) {
-          committer.commit_shadow_promote(t);
-        }
-      }
-      touch_extent_fully(prior, &t_src, t.get_cache_hint());
-      committer.sync_version();
-      prior.complete_io();
-      i->committer.reset();
-      prior.committer.reset();
-    } else {
-      TRACET("add extent as fresh, inline={} -- {}",
-             t, is_inline, *i);
-      i->invalidate_hints();
-      add_extent(i);
-      touch_extent_fully(*i, &t_src, t.get_cache_hint());
-      // index newly created onode/coll/log nodes and omap roots so the
-      // first read by laddr can skip the LBA walk
-      if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
-        laddr_index_insert(
-          i->cast<LogicalCachedExtent>()->get_laddr(), i);
-      }
+    if (i->is_logical() && t.get_src() == transaction_type_t::PROMOTE) {
+      // the prior keeps the shadow set up by PROMOTE
+      auto &lprior = static_cast<LogicalChildNode&>(*i->get_prior_instance());
+      ceph_assert(lprior.get_pin_state() == extent_pin_state_t::Promoting);
+      auto &lext = static_cast<LogicalChildNode&>(*i);
+      auto shadow = lext.get_shadow();
+      assert(shadow && shadow->is_shadow_extent());
+      lprior.set_shadow(shadow);
+      lprior.set_pin_state(extent_pin_state_t::Fresh);
+    }
+    TRACET("add extent as fresh, inline={} -- {}", t, is_inline, *i);
+    i->invalidate_hints();
+    add_extent(i);
+    touch_extent_fully(*i, &t_src, t.get_cache_hint());
+    // index newly created onode/coll/log nodes and omap roots so the
+    // first read by laddr can skip the LBA walk
+    if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
+      laddr_index_insert(
+        i->cast<LogicalCachedExtent>()->get_laddr(), i);
     }
     i->reset_prior_instance();
     i->complete_io();
@@ -2363,36 +2107,10 @@ void Cache::complete_commit(
     if (i->version == 1 || is_root_type(i->get_type())) {
       i->dirty_from = start_seq;
       DEBUGT("commit extent done, become dirty -- {}", t, *i);
-      if (should_use_no_conflict_publish(t, i->get_type())) {
-        auto &prior = *i->get_prior_instance();
-        prior.dirty_from = start_seq;
-        ceph_assert(i->committer);
-        auto &committer = *i->committer;
-        committer.sync_dirty_from();
-      }
     } else {
       DEBUGT("commit extent done -- {}", t, *i);
     }
     i->on_delta_write(final_block_start);
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      TRACET("committing paddr to prior for {}, prior={}",
-        t, *i, *i->prior_instance);
-      assert(i->committer);
-      auto &committer = *i->committer;
-      committer.commit_state();
-      committer.sync_checksum();
-      auto &prior = *i->prior_instance;
-      prior.t = nullptr;
-      ceph_assert(prior.is_valid());
-      if (is_lba_backref_node(i->get_type())) {
-        committer.commit_data();
-      }
-      committer.sync_version();
-      prior.complete_io();
-      prior.clear_delta();
-      i->committer.reset();
-      prior.committer.reset();
-    }
 
     i->t = nullptr;
     i->reset_prior_instance();
@@ -2407,33 +2125,26 @@ void Cache::complete_commit(
     }
     epm.mark_space_used(i->get_paddr(), i->get_length());
     assert(i->is_logical());
-    auto t_src = t.get_src();
     if (t.get_src() == transaction_type_t::DEMOTE) {
-      assert(i->committer);
-      auto &committer = *i->committer;
-      auto &prior = static_cast<LogicalChildNode&>(
-        *i->get_prior_instance());
-      ceph_assert(prior.is_valid());
-      TRACET("committing rewritten extent into "
-             "existing -- {}, prior={}",
-             t, *i, prior);
-      prior.t = nullptr;
-      if (auto shadow = prior.get_shadow(); shadow) {
-        committer.commit_shadow_demote(t);
+      auto &prior = static_cast<LogicalChildNode&>(*i->get_prior_instance());
+      if (prior.get_shadow()) {
+#ifndef NDEBUG
+        // writers are serialized, so no other transaction can be holding
+        // the shadow through its retired_set
+        for (auto &trans_view : prior.retired_transactions) {
+          assert(!trans_view.t ||
+                 trans_view.t->get_trans_id() == t.get_trans_id());
+        }
+#endif
         prior.reset_shadow();
       }
-      committer.commit_state();
-      committer.sync_checksum();
-      committer.commit_and_share_paddr();
-      touch_extent_fully(prior, &t_src, t.get_cache_hint());
-      committer.sync_version();
-      i->committer.reset();
-      prior.committer.reset();
-    } else if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
-      // An existing extent is new to the cache at a new laddr (for example,
-      // move_region() relocates an omap root or a log node), so it must be
-      // indexed like a fresh extent. Otherwise a later mutation or retire
-      // of it finds it unlinked.
+      i->reset_prior_instance();
+    }
+    // An existing extent is new to the cache, either at a new laddr
+    // (move_region() relocating an omap root or a log node) or replacing a
+    // retired prior (DEMOTE), so it must be indexed like a fresh extent.
+    // Otherwise a later mutation or retire of it finds it unlinked.
+    if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
       laddr_index_insert(
         i->cast<LogicalCachedExtent>()->get_laddr(), i);
     }
@@ -2447,18 +2158,6 @@ void Cache::complete_commit(
   if (!can_drop_backref()) {
     apply_backref_byseq(t.move_backref_entries(), start_seq);
     commit_backref_entries(std::move(backref_entries), start_seq);
-  }
-
-  t.for_each_finalized_fresh_block([&t](const CachedExtentRef &i) {
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-      i->set_invalid(t);
-    }
-  });
-
-  for (auto &i: t.mutated_block_list) {
-    if (should_use_no_conflict_publish(t, i->get_type())) {
-        i->set_invalid(t);
-    }
   }
 
   stats.write_hit_hot += t.write_hit_hot;
@@ -2776,13 +2475,10 @@ Cache::get_next_dirty_extents_ret Cache::get_next_dirty_extents(
 	    ext->wait_io()
 	  ).then_interruptible([FNAME, this, ext, &t, &ret] {
 	    if (!ext->is_valid()) {
-	      ++(get_by_src(stats.trans_conflicts_by_unknown, t.get_src()));
-	      mark_transaction_conflicted(t, *ext);
 	      return;
 	    }
 
 	    DEBUGT("adding dirty extent {}", t, *ext);
-	    t.add_to_read_set(ext);
 	    if (is_root_type(ext->get_type())) {
 	      if (t.root) {
 		assert(&*t.root == &*ext);

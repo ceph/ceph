@@ -421,6 +421,9 @@ struct transaction_manager_test_t :
   struct test_transaction_t {
     TransactionRef t;
     test_extents_t::delta_t mapping_delta;
+    /// held by writers that run concurrently with others, released on
+    /// submit so that the background work that follows can take the gate
+    std::optional<writer_gate_t::units_t> writer_units;
   };
 
   void disable_max_extent_size() {
@@ -436,6 +439,16 @@ struct transaction_manager_test_t :
 
   test_transaction_t create_transaction() {
     return { create_mutate_transaction(), {} };
+  }
+
+  /// A writer holds the writer gate from creation to commit, tests that run
+  /// writers concurrently must take it. Must run in a seastar thread.
+  test_transaction_t create_gated_transaction() {
+    auto units = tm->get_writer_gate().acquire().get();
+    auto t = create_transaction();
+    tm->get_writer_gate().set_holder(*t.t);
+    t.writer_units = std::move(units);
+    return t;
   }
 
   test_transaction_t create_read_test_transaction() {
@@ -609,9 +622,6 @@ struct transaction_manager_test_t :
 	"get_extent got invalid error"
       )
     ).get();
-    if (t.t->is_conflicted()) {
-      return nullptr;
-    }
     if (ext) {
       ceph_assert(ext->is_valid());
       EXPECT_EQ(addr, ext->get_laddr());
@@ -642,9 +652,6 @@ struct transaction_manager_test_t :
 	"get_extent got invalid error"
       )
     ).get();
-    if (t.t->is_conflicted()) {
-      return nullptr;
-    }
     if (ext) {
       ceph_assert(ext->is_valid());
       EXPECT_EQ(addr, ext->get_laddr());
@@ -677,9 +684,6 @@ struct transaction_manager_test_t :
       } else {
 	EXPECT_EQ(addr, ext->get_laddr());
       }
-    }
-    if (t.t->is_conflicted()) {
-      return nullptr;
     }
     return ext;
   }
@@ -836,9 +840,6 @@ struct transaction_manager_test_t :
       return base_iertr::make_ready_future<
 	std::optional<LBAMapping>>();
     }), crimson::ct_error::pass_further_all{}).unsafe_get();
-    if (t.t->is_conflicted()) {
-      return std::nullopt;
-    }
     return pin;
   }
 
@@ -847,11 +848,13 @@ struct transaction_manager_test_t :
     using ret = ertr::future<bool>;
     uint64_t write_seq = 0;
     bool success = submit_transaction_fut_with_seq(*t.t
-    ).safe_then([&write_seq](auto seq) -> ret {
+    ).safe_then([&write_seq, &t](auto seq) -> ret {
       write_seq = seq;
+      t.writer_units.reset();
       return ertr::make_ready_future<bool>(true);
     }).handle_error(
-      [](const crimson::ct_error::eagain &e) {
+      [&t](const crimson::ct_error::eagain &e) {
+	t.writer_units.reset();
 	return seastar::make_ready_future<bool>(false);
       },
       crimson::ct_error::assert_all(
@@ -872,11 +875,6 @@ struct transaction_manager_test_t :
   void submit_transaction(test_transaction_t &&t) {
     bool success = try_submit_transaction(std::move(t));
     EXPECT_TRUE(success);
-  }
-
-  void submit_transaction_expect_conflict(test_transaction_t &&t) {
-    bool success = try_submit_transaction(std::move(t));
-    EXPECT_FALSE(success);
   }
 
   auto allocate_sequentially(const size_t size, const int num, bool run_clean = true) {
@@ -997,7 +995,7 @@ struct transaction_manager_test_t :
         [&](auto) {
           return seastar::async([&] {
             while (writes < 300) {
-              auto t = create_transaction();
+              auto t = create_gated_transaction();
               auto ext = try_get_extent(
                 t,
                 get_random_laddr(BSIZE, TOTAL),
@@ -1222,9 +1220,6 @@ struct transaction_manager_test_t :
     LBAMapping &&opin,
     extent_len_t new_offset,
     extent_len_t new_len) {
-    if (t.t->is_conflicted()) {
-      return std::nullopt;
-    }
     auto o_laddr = opin.get_key();
     bool indirect_opin = opin.is_indirect();
     auto data_laddr = opin.get_intermediate_base();
@@ -1240,9 +1235,6 @@ struct transaction_manager_test_t :
       return base_iertr::make_ready_future<
 	std::optional<LBAMapping>>();
     }), crimson::ct_error::pass_further_all{}).unsafe_get();
-    if (t.t->is_conflicted()) {
-      return {};
-    }
     if (indirect_opin) {
       test_mappings.inc_ref(data_laddr, t.mapping_delta);
     } else {
@@ -1262,8 +1254,7 @@ struct transaction_manager_test_t :
 	EXPECT_TRUE(extent->is_stable_ready());
       }
     } else {
-      ceph_assert(t.t->is_conflicted());
-      return {};
+      ceph_abort_msg("try_read_pin returned null");
     }
     return pin;
   }
@@ -1402,9 +1393,6 @@ struct transaction_manager_test_t :
     extent_len_t new_offset,
     extent_len_t new_len,
     ceph::bufferlist &bl) {
-    if (t.t->is_conflicted()) {
-      return {};
-    }
     auto o_laddr = opin.get_key();
     auto o_paddr = opin.get_val();
     auto o_len = opin.get_length();
@@ -1414,9 +1402,6 @@ struct transaction_manager_test_t :
     }).handle_error(crimson::ct_error::eagain::handle([] {
       return _overwrite_pin_iertr::make_ready_future<overwrite_pin_ret_bare_t>();
     }), crimson::ct_error::pass_further_all{}).unsafe_get();
-    if (t.t->is_conflicted()) {
-      return {};
-    }
     test_mappings.dec_ref(o_laddr, t.mapping_delta);
     EXPECT_FALSE(test_mappings.contains(o_laddr, t.mapping_delta));
     auto &[lpin, ext, rpin] = res;
@@ -1433,8 +1418,7 @@ struct transaction_manager_test_t :
         test_mappings.alloced(lpin->get_key(), *lext, t.mapping_delta);
         EXPECT_TRUE(lext->is_exist_clean());
       } else {
-        ceph_assert(t.t->is_conflicted());
-	return {};
+        ceph_abort_msg("try_read_pin returned null");
       }
     }
     EXPECT_EQ(ext->get_laddr(), o_laddr + new_offset);
@@ -1450,8 +1434,7 @@ struct transaction_manager_test_t :
         test_mappings.alloced(rpin->get_key(), *rext, t.mapping_delta);
         EXPECT_TRUE(rext->is_exist_clean());
       } else {
-        ceph_assert(t.t->is_conflicted());
-	return {};
+        ceph_abort_msg("try_read_pin returned null");
       }
     }
     return res;
@@ -1688,7 +1671,7 @@ struct transaction_manager_test_t :
 	      split_points.insert(p - p % 4);
 	    }
 
-	    auto t = create_transaction();
+	    auto t = create_gated_transaction();
 	    if (!test_mappings.contains(offset, t.mapping_delta)) {
 	      early_exit++;
 	      return;
@@ -1776,7 +1759,7 @@ struct transaction_manager_test_t :
 	    }
             split_points.sort();
 
-	    auto t = create_transaction();
+	    auto t = create_gated_transaction();
             auto pin0 = try_get_pin(t, offset);
 	    if (!pin0 || pin0->get_length() != length) {
 	      early_exit++;
@@ -2012,78 +1995,6 @@ TEST_P(tm_single_device_test_t, mutate)
   });
 }
 
-TEST_P(tm_single_device_test_t, allocate_lba_conflict)
-{
-  constexpr size_t SIZE = 4096;
-  run_async([this] {
-    laddr_t ADDR = get_laddr_hint(0xFF * SIZE);
-    laddr_t ADDR2 = get_laddr_hint(0xFE * SIZE);
-    auto t = create_transaction();
-    auto t2 = create_transaction();
-
-    // These should conflict as they should both modify the lba root
-    auto extent = alloc_extent(
-      t,
-      ADDR,
-      SIZE,
-      'a');
-    ASSERT_EQ(ADDR, extent->get_laddr());
-    check_mappings(t);
-    check();
-
-    auto extent2 = alloc_extent(
-      t2,
-      ADDR2,
-      SIZE,
-      'a');
-    ASSERT_EQ(ADDR2, extent2->get_laddr());
-    check_mappings(t2);
-    extent2.reset();
-
-    submit_transaction(std::move(t2));
-    submit_transaction_expect_conflict(std::move(t));
-  });
-}
-
-TEST_P(tm_single_device_test_t, mutate_lba_conflict)
-{
-  constexpr size_t SIZE = 4096;
-  run_async([this] {
-    {
-      auto t = create_transaction();
-      for (unsigned i = 0; i < 300; ++i) {
-	auto extent = alloc_extent(
-	  t,
-	  get_laddr_hint(i * SIZE),
-	  SIZE);
-      }
-      check_mappings(t);
-      submit_transaction(std::move(t));
-      check();
-    }
-
-    laddr_t ADDR = get_laddr_hint(150 * SIZE);
-    {
-      auto t = create_transaction();
-      auto t2 = create_transaction();
-
-      mutate_addr(t, ADDR, SIZE);
-      mutate_addr(t2, ADDR, SIZE);
-
-      submit_transaction(std::move(t));
-      submit_transaction_expect_conflict(std::move(t2));
-    }
-    check();
-
-    {
-      auto t = create_transaction();
-      mutate_addr(t, ADDR, SIZE);
-      submit_transaction(std::move(t));
-    }
-    check();
-  });
-}
-
 TEST_P(tm_single_device_test_t, concurrent_mutate_lba_no_conflict)
 {
   constexpr size_t SIZE = 4096;
@@ -2113,6 +2024,133 @@ TEST_P(tm_single_device_test_t, concurrent_mutate_lba_no_conflict)
       submit_transaction(std::move(t2));
     }
     check();
+  });
+}
+
+// A READ transaction runs next to the writer. Once a writer commits over an
+// extent the reader accessed, the reader has to see that it is stale.
+TEST_P(tm_single_device_test_t, reader_stale_after_writer_mutates_extent)
+{
+  constexpr size_t SIZE = 4096;
+  run_async([this] {
+    laddr_t ADDR = get_laddr_hint(0xFF * SIZE);
+    {
+      auto t = create_transaction();
+      alloc_extent(t, ADDR, SIZE, 'a');
+      submit_transaction(std::move(t));
+    }
+
+    auto reader = create_read_test_transaction();
+    auto ext = get_extent(reader, ADDR, SIZE);
+    ASSERT_TRUE(ext->is_valid());
+    EXPECT_FALSE(reader.t->is_reader_stale());
+
+    {
+      auto t = create_transaction();
+      mutate_addr(t, ADDR, SIZE);
+      submit_transaction(std::move(t));
+    }
+
+    EXPECT_FALSE(ext->is_valid());
+    EXPECT_TRUE(reader.t->is_reader_stale());
+
+    // a reader that starts after the commit is not affected
+    auto reader2 = create_read_test_transaction();
+    auto ext2 = get_extent(reader2, ADDR, SIZE);
+    EXPECT_TRUE(ext2->is_valid());
+    EXPECT_FALSE(reader2.t->is_reader_stale());
+  });
+}
+
+// Same, for the RootBlock: it is reached through Cache::get_root(), which
+// must put it in the reader's set.
+TEST_P(tm_single_device_test_t, reader_stale_after_writer_mutates_root)
+{
+  run_async([this] {
+    auto reader = create_read_test_transaction();
+    with_trans_intr(*reader.t, [this](auto &trans) {
+      return tm->read_meta_onode_root(trans);
+    }).unsafe_get();
+    auto root = reader.t->peek_root();
+    ASSERT_TRUE(root);
+    ASSERT_TRUE(root->is_valid());
+    EXPECT_FALSE(reader.t->is_reader_stale());
+
+    {
+      auto t = create_transaction();
+      with_trans_intr(*t.t, [this](auto &trans) {
+        return tm->read_meta_onode_root(trans);
+      }).unsafe_get();
+      tm->write_meta_onode_root(*t.t, get_laddr_hint(0));
+      submit_transaction(std::move(t));
+    }
+
+    EXPECT_FALSE(root->is_valid());
+    EXPECT_TRUE(reader.t->is_reader_stale());
+
+    auto reader2 = create_read_test_transaction();
+    with_trans_intr(*reader2.t, [this](auto &trans) {
+      return tm->read_meta_onode_root(trans);
+    }).unsafe_get();
+    EXPECT_FALSE(reader2.t->is_reader_stale());
+  });
+}
+
+// Going stale has to interrupt the reader, not just be observable: the next
+// access returns eagain so that repeat_eagain runs the read again, and the
+// retry reads the committed value instead of the stale one.
+TEST_P(tm_single_device_test_t, stale_reader_is_retried)
+{
+  constexpr size_t SIZE = 4096;
+  run_async([this] {
+    laddr_t ADDR = get_laddr_hint(0xFE * SIZE);
+    {
+      auto t = create_transaction();
+      alloc_extent(t, ADDR, SIZE, 'a');
+      submit_transaction(std::move(t));
+    }
+
+    unsigned attempts = 0;
+    seastar::promise<> tracked;
+    seastar::promise<> mutated;
+    auto reader = repeat_eagain([this, ADDR, &attempts, &tracked, &mutated] {
+      ++attempts;
+      return seastar::do_with(
+        create_read_test_transaction(),
+        [this, ADDR, &attempts, &tracked, &mutated](auto &t) {
+          return with_trans_intr(
+            *t.t,
+            [this, ADDR, &attempts, &tracked, &mutated](auto &trans) {
+              return tm->read_extent<TestBlock>(trans, ADDR, SIZE
+              ).si_then([&attempts, &tracked, &mutated](auto) {
+                // suspend the first attempt while the writer commits
+                if (attempts == 1) {
+                  tracked.set_value();
+                  return trans_intr::make_interruptible(
+                    mutated.get_future());
+                }
+                return trans_intr::make_interruptible(seastar::now());
+              }).si_then([this, ADDR, &trans] {
+                return tm->read_extent<TestBlock>(trans, ADDR, SIZE
+                ).discard_result();
+              });
+            });
+        });
+    }).handle_error(
+      crimson::ct_error::assert_all("reader should have been retried")
+    );
+
+    // the reader tracked the extent, now invalidate it under its feet
+    tracked.get_future().get();
+    {
+      auto t = create_transaction();
+      mutate_addr(t, ADDR, SIZE);
+      submit_transaction(std::move(t));
+    }
+    mutated.set_value();
+    std::move(reader).get();
+
+    EXPECT_EQ(attempts, 2u);
   });
 }
 
@@ -2245,13 +2283,18 @@ TEST_P(tm_single_device_test_t, find_hole_assert_trigger)
   constexpr unsigned max = 10;
   constexpr size_t BSIZE = 4<<10;
   int num = 40;
-  run([&, this] {
-    return seastar::parallel_for_each(
+  run_async([&, this] {
+    seastar::parallel_for_each(
       boost::make_counting_iterator(0u),
       boost::make_counting_iterator(max),
       [&, this](auto idx) {
-        return allocate_sequentially(BSIZE, num);
-    });
+        return seastar::async([&, this] {
+          // a writer holds the gate from creation to commit, background
+          // work would need it too
+          auto units = tm->get_writer_gate().acquire().get();
+          allocate_sequentially(BSIZE, num, false).get();
+        });
+    }).get();
   });
 }
 

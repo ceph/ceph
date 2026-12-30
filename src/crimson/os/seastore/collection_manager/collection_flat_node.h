@@ -151,6 +151,13 @@ struct FlatCollectionNode : CollectionNode {
     decode((base_coll_map_t&)decoded, iter);
   }
 
+  // A rewrite copies only the buffer and never runs on_clean_read(),
+  // so carry the decoded map over from the prior.
+  void do_on_rewrite(Transaction &t, LogicalCachedExtent &extent) final {
+    assert(decoded.empty());
+    decoded = static_cast<FlatCollectionNode&>(extent).decoded;
+  }
+
   void copy_to_node() {
     bufferlist bl;
     encode((base_coll_map_t&)decoded, bl);

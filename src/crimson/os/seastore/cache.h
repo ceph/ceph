@@ -132,19 +132,11 @@ public:
       ++next_id,
       cache_hint)
     );
+    ret->set_invalidation_epoch(&invalidation_epoch);
     SUBDEBUGT(seastore_t, "created name={}, source={}, is_weak={}",
               *ret, name, src, is_weak);
     assert(!is_weak || src == Transaction::src_t::READ);
     return ret;
-  }
-
-  /// Resets transaction preserving
-  void reset_transaction_preserve_handle(Transaction &t) {
-    LOG_PREFIX(Cache::reset_transaction_preserve_handle);
-    if (t.did_reset()) {
-      SUBDEBUGT(seastore_t, "reset", t);
-    }
-    t.reset_preserve_handle();
   }
 
   /// Declare ref retired in t
@@ -887,9 +879,12 @@ public:
   // On retire commit: the extent is no longer reachable by laddr.
   // Shadow copies are never indexed (see laddr_index_insert). Anything
   // reachable by laddr is linked (read, fresh commit, or absent placeholder),
-  // so a retired indexed extent should be linked; assert it, but guard the
-  // unlink so release builds stay safe.
-  void laddr_index_erase(CachedExtentRef ref) {
+  // so a retired indexed extent should be linked. The exception is the prior
+  // of a rewrite, which is retired without having been read by laddr, e.g.
+  // a dirty extent added by replay; the rewritten extent is indexed by
+  // complete_commit().
+  void laddr_index_erase(
+      [[maybe_unused]] const Transaction &t, CachedExtentRef ref) {
     if (!LogicalCachedExtent::can_be_laddr_indexed(ref->get_type()) ||
         ref->is_shadow_extent()) {
       return;
@@ -899,9 +894,12 @@ public:
       assert(!lref.laddr_index_hook.is_linked());
       return;
     }
-    assert(lref.laddr_index_hook.is_linked());
-    // O(1), no laddr re-hash
-    lref.laddr_index_hook.unlink();
+    assert(lref.laddr_index_hook.is_linked() ||
+           is_rewrite_transaction(t.get_src()));
+    if (lref.laddr_index_hook.is_linked()) {
+      // O(1), no laddr re-hash
+      lref.laddr_index_hook.unlink();
+    }
   }
 
   // For tests. O(n): the auto_unlink hooks do not allow a constant-time size.
@@ -1676,6 +1674,7 @@ public:
             SUBDEBUGT(seastore_cache, "extent is not alive, remove extent -- {}", t, *e);
             remove_extent(e, nullptr);
 	    e->set_invalid(t);
+	    ++invalidation_epoch;
           } else {
             SUBDEBUGT(seastore_cache, "extent is alive -- {}", t, *e);
           }
@@ -1956,6 +1955,9 @@ private:
 
   transaction_id_t next_id = 0;
 
+  /// See Transaction::is_reader_stale()
+  uint64_t invalidation_epoch = 0;
+
   const bool force_backref = false;
 
   // Fixed bucket array backing laddr_index. The intrusive set never rehashes,
@@ -2058,6 +2060,10 @@ private:
     }
   };
 
+  /// Reader tracking is not bounded, see Transaction::reader_extents.
+  /// Only counted, to tell whether big readers happen.
+  static constexpr std::size_t LARGE_READER_EXTENTS = 1024;
+
   static constexpr std::size_t NUM_SRC_COMB =
       TRANSACTION_TYPE_MAX * (TRANSACTION_TYPE_MAX + 1) / 2;
 
@@ -2066,6 +2072,8 @@ private:
     counter_by_src_t<commit_trans_efforts_t> committed_efforts_by_src;
     counter_by_src_t<invalid_trans_efforts_t> invalidated_efforts_by_src;
     success_read_trans_efforts_t success_read_efforts;
+    /// READ transactions that tracked more than LARGE_READER_EXTENTS entries
+    uint64_t large_read_trans = 0;
 
     uint64_t dirty_bytes = 0;
     counter_by_extent_t<cache_size_stats_t> dirty_sizes_by_ext;
@@ -2232,25 +2240,8 @@ private:
   */
   void commit_replace_extent(Transaction& t, CachedExtentRef next, CachedExtentRef prev);
 
-  /**
-   * stage_visibility_handoff()
-   * pre-commit staging: publish state to prior (No conflict path).
-   *
-   * Used for should_use_no_conflict_publish transactions.
-   *
-   * Sets up committer + readers of `prev` (the shared prior) so that publish (state/data + paddr share)
-   * can be applied atomically later in complete_commit(). Avoiding readers invalidatation.
- */
-void stage_visibility_handoff(Transaction& t,
-                              CachedExtentRef next,
-                              CachedExtentRef prev);
-
   /// Invalidate extent and mark affected transactions
   void invalidate_extent(Transaction& t, CachedExtent& extent);
-
-  /// Mark a valid transaction as conflicted
-  void mark_transaction_conflicted(
-    Transaction& t, CachedExtent& conflicting_extent);
 
   /// Introspect transaction when it is being destructed
   void on_transaction_destruct(Transaction& t);
@@ -2277,7 +2268,7 @@ void stage_visibility_handoff(Transaction& t,
     assert(is_aligned(offset, get_block_size()));
     assert(is_aligned(length, get_block_size()));
     assert(extent->get_paddr().is_absolute());
-    extent->set_io_wait(extent->state, false);
+    extent->set_io_wait(extent->state);
     auto old_length = extent->get_loaded_length();
     load_ranges_t to_read = extent->load_ranges(offset, length);
     auto new_length = extent->get_loaded_length();
@@ -2412,7 +2403,7 @@ void stage_visibility_handoff(Transaction& t,
         continue;
       }
       if (!extent->is_pending_io()) {
-        extent->set_io_wait(extent->state, false);
+        extent->set_io_wait(extent->state);
       }
       auto old_length = extent->get_loaded_length();
       load_ranges_t to_read = extent->load_ranges(ext.offset, ext.length);

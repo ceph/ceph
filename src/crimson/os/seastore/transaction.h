@@ -6,8 +6,12 @@
 #include <chrono>
 #include <iostream>
 #include <memory_resource>
+#include <optional>
+#include <vector>
 
 #include <boost/intrusive/list.hpp>
+
+#include <seastar/core/semaphore.hh>
 
 #include "crimson/common/log.h"
 #include "crimson/os/seastore/backref_entry.h"
@@ -100,15 +104,6 @@ struct btree_cursor_stats_t {
   }
 };
 
-struct rbm_pending_ool_t {
-  bool is_conflicted = false;
-  // Extents of the in-flight write, all on the issuing writer's tier.
-  std::vector<CachedExtentRef> pending_extents;
-  // On conflict, the pre-allocated extents among pending_extents; freed by
-  // the writer once the write completes.
-  std::vector<CachedExtentRef> deferred_frees;
-};
-
 /**
  * Transaction
  *
@@ -141,19 +136,21 @@ public:
 
   void add_absent_to_retired_set(CachedExtentRef ref) {
     assert(ref->get_paddr().is_absolute());
-    bool added = do_add_to_read_set(ref);
-    ceph_assert(added);
     add_present_to_retired_set(ref);
   }
 
-  using extent_cmp_t = read_set_item_t<Transaction>::extent_cmp_t;
   void add_present_to_retired_set(CachedExtentRef ref) {
     assert(ref->get_paddr().is_real_location());
     assert(!is_weak());
 #ifndef NDEBUG
     auto [result, ext] = do_get_extent(ref->get_paddr());
-    assert(result == get_extent_ret::PRESENT);
-    assert(ext == ref);
+    if (ref->is_stable()) {
+      // no read set: a stable extent is absent, or already retired
+      assert(result != get_extent_ret::PRESENT);
+    } else {
+      assert(result == get_extent_ret::PRESENT);
+      assert(ext == ref);
+    }
 #endif
     if (ref->is_exist_clean() ||
 	ref->is_exist_mutation_pending()) {
@@ -168,7 +165,6 @@ public:
       write_set.erase(*ref);
       assert(ref->prior_instance);
       retired_set.emplace(ref->prior_instance, *this);
-      assert(read_set.count(ref->prior_instance->get_paddr(), extent_cmp_t{}));
       ref->reset_prior_instance();
     } else {
       ceph_assert(ref->is_stable());
@@ -180,11 +176,16 @@ public:
     }
   }
 
-  // Returns true if added, false if already added or weak
   struct maybe_add_readset_ret {
-    bool added;
-    bool is_paddr_known;
+    bool added = false;
+    bool is_paddr_known = true;
   };
+  // Reports whether this is the first access to the extent by this
+  // transaction, which is when the caller touches the LRU. Each extent
+  // remembers the last writer that accessed it: there is one writer at a
+  // time, so for writers this is exact. READ transactions never stamp
+  // (concurrent readers would overwrite each other on the hot shared
+  // extents), so each of their accesses counts as a first one.
   maybe_add_readset_ret maybe_add_to_read_set(CachedExtentRef ref) {
     assert(ref->is_stable());
     assert(ref->get_paddr().is_absolute()
@@ -192,31 +193,67 @@ public:
     if (is_weak()) {
       return {false, true /* meaningless */};
     }
-    if (ref->get_paddr().is_absolute()) {
-      // paddr is known
-      bool added = do_add_to_read_set(ref);
-      return {added, true};
-    } else {
-      // paddr is unknown until wait_io() finished
-      // to call maybe_add_to_read_set_step_2(ref)
-      assert(ref->is_pending_io());
-      ceph_assert(ref->get_paddr().is_record_relative());
-      bool added = maybe_add_to_read_set_step_1(ref);
-      return {added, false};
+    bool is_paddr_known = ref->get_paddr().is_absolute();
+    if (src != src_t::READ) {
+      if (ref->last_access_trans_id == trans_id) {
+        return {false, is_paddr_known};
+      }
+      ref->last_access_trans_id = trans_id;
     }
-  }
-
-  bool is_in_read_set(CachedExtentRef extent) const {
-    return lookup_trans_from_read_extent(extent).first;
+    reader_track(std::move(ref));
+    return {true, is_paddr_known};
   }
 
   void add_to_read_set(CachedExtentRef ref) {
-    if (is_weak()) {
-      return;
+    if (src != src_t::READ) {
+      ref->last_access_trans_id = trans_id;
     }
+    reader_track(std::move(ref));
+  }
+  void maybe_add_to_read_set_step_2(CachedExtentRef ref) {
+    reader_track(std::move(ref));
+  }
 
-    bool added = do_add_to_read_set(ref);
-    ceph_assert(added);
+  /**
+   * Reader validation
+   *
+   * READ transactions run concurrently with the writer. A reader remembers
+   * the extents it accessed and is stale once one got invalidated, then it
+   * is interrupted at its next continuation and retried by repeat_eagain.
+   * Cache's invalidation epoch avoids rescanning until something was
+   * invalidated. Weak transactions are not validated.
+   */
+  bool is_validated_reader() const {
+    return src == src_t::READ && !weak;
+  }
+
+  std::size_t get_num_reader_extents() const {
+    return reader_extents.size();
+  }
+
+  bool is_reader_stale() {
+    if (!is_validated_reader() || !invalidation_epoch) {
+      return false;
+    }
+    if (reader_stale) {
+      return true;
+    }
+    if (*invalidation_epoch == reader_checked_epoch) {
+      return false;
+    }
+    reader_checked_epoch = *invalidation_epoch;
+    for (auto &e : reader_extents) {
+      if (!e->is_valid()) {
+        reader_stale = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void set_invalidation_epoch(const uint64_t *epoch) {
+    invalidation_epoch = epoch;
+    reader_checked_epoch = *epoch;
   }
 
   void add_fresh_extent(
@@ -306,8 +343,6 @@ public:
     ceph_assert(!is_weak());
     assert(ref->get_paddr().is_absolute() ||
            ref->get_paddr().is_root());
-    assert(ref->is_exist_mutation_pending() ||
-	   read_set.count(ref->prior_instance->get_paddr(), extent_cmp_t{}));
     mutated_block_list.push_back(ref);
     if (ref->is_mutation_pending()) {
       write_set.insert(*ref);
@@ -371,53 +406,6 @@ public:
     }
   }
 
-  bool remove_from_retired_set(CachedExtent &ext) {
-    auto it = retired_set.find(ext.get_paddr());
-    if (it == retired_set.end()) {
-      return false;
-    }
-    auto &extent = it->extent;
-    if (extent->get_paddr() != ext.get_paddr()) {
-      return false;
-    } else {
-      assert(ext.get_length() == extent->get_length());
-      retired_set.erase(it);
-      return true;
-    }
-  }
-
-  std::pair<bool, bool> pre_stable_extent_paddr_mod(
-    read_set_item_t<Transaction> &item)
-  {
-    LOG_PREFIX(Transaction::pre_stable_extent_paddr_mod);
-    SUBTRACET(seastore_t, "{}", *this, *item.ref);
-#ifndef NDEBUG
-    auto [existed, it] = lookup_trans_from_read_extent(item.ref);
-    assert(existed);
-    assert(item.ref.get() == it->ref.get());
-    assert(item.t = it->t);
-#endif
-
-    if (!item.is_extent_attached_to_trans()) {
-      return {false, false};
-    }
-    auto &extent = *item.ref;
-    read_set.erase(read_extent_set_t<Transaction>::s_iterator_to(item));
-    auto where1 = retired_set.find(extent.get_paddr());
-    bool retired = (where1 != retired_set.end());
-    if (where1 != retired_set.end()) {
-      retired_set.erase(where1);
-    }
-    return {true, retired};
-  }
-  void post_stable_extent_paddr_mod(
-    read_set_item_t<Transaction> &item,
-    bool retired) {
-    read_set.insert(item);
-    if (retired) {
-      retired_set.emplace(item.ref, *this);
-    }
-  }
   void maybe_update_pending_paddr(
     const paddr_t &old_paddr,
     const paddr_t &new_paddr,
@@ -457,25 +445,6 @@ public:
       write_set.insert(mextent);
     }
   }
-  void remove_shadow_from_write_set(
-    const paddr_t &shadow_paddr, extent_len_t len) {
-    std::vector<CachedExtent*> exts;
-    for (auto [bottom, top] = write_set.get_overlap(shadow_paddr, len);
-         bottom != top;
-         bottom++) {
-      auto &mextent = *bottom;
-      if (mextent.is_initial_pending()) {
-        assert(!mextent.is_shadow_extent());
-        continue;
-      }
-      assert(mextent.is_shadow_extent() && mextent.is_exist_clean());
-      exts.emplace_back(&mextent);
-    }
-    for (auto i :exts) {
-      write_set.erase(*i);
-    }
-  }
-
   template <typename F>
   auto for_each_finalized_fresh_block(F &&f) const {
     std::for_each(ool_block_list.begin(), ool_block_list.end(), f);
@@ -518,20 +487,6 @@ public:
 
   bool is_weak() const {
     return weak;
-  }
-
-  void test_set_conflict() {
-    conflicted = true;
-  }
-
-  bool is_conflicted() const {
-    return conflicted;
-  }
-
-  // Number of times this transaction was conflicted and replayed before
-  // finally committing. do_transaction_no_callbacks() (user MUTATE writes)
-  std::size_t get_num_replays() const {
-    return num_replays;
   }
 
   // Time spent in each sub-phase of submit_transaction, accumulated across retries
@@ -587,55 +542,6 @@ public:
   uint64_t write_hit_cold = 0;
   uint64_t read_hit_hot = 0;
   uint64_t read_hit_cold = 0;
-
-  void reset_preserve_handle() {
-    write_hit_hot = 0;
-    write_hit_cold = 0;
-    read_hit_hot = 0;
-    read_hit_cold = 0;
-    root.reset();
-    omap_roots.clear();
-    offset = 0;
-    delayed_temp_offset = 0;
-    clear_read_set();
-    fresh_backref_extents = 0;
-    invalidate_clear_write_set();
-    mutated_block_list.clear();
-    fresh_block_stats = {};
-    num_delayed_invalid_extents = 0;
-    num_allocated_invalid_extents = 0;
-    delayed_alloc_list.clear();
-    inline_block_list.clear();
-    ool_block_list.clear();
-    inplace_ool_block_list.clear();
-    pre_alloc_list.clear();
-    pending_ool = nullptr;
-    pre_inplace_rewrite_list.clear();
-    retired_set.clear();
-    existing_block_list.clear();
-    existing_block_stats = {};
-    onode_tree_stats = {};
-    omap_tree_stats = {};
-    lba_tree_stats = {};
-    backref_tree_stats = {};
-    ool_write_stats = {};
-    rewrite_stats = {};
-    conflicted = false;
-    force_rewrite_conflict = false;
-    assert(backref_entries.empty());
-    if (!has_reset) {
-      has_reset = true;
-    }
-    get_handle().exit();
-    views.clear();
-    copied_lba_keys.clear();
-    update_copied_lba_key = nullptr;
-    touched_prefix.clear();
-  }
-
-  bool did_reset() const {
-    return has_reset;
-  }
 
   struct tree_stats_t {
     uint64_t depth = 0;
@@ -731,20 +637,6 @@ public:
     return static_cast<T&>(*view);
   }
 
-  // Paired with clear_pending_ool() when the OOL write completes.
-  void set_pending_ool(seastar::lw_shared_ptr<rbm_pending_ool_t> ptr) {
-    assert(!pending_ool);
-    pending_ool = ptr;
-  }
-
-  void clear_pending_ool() {
-    pending_ool = nullptr;
-  }
-
-  seastar::lw_shared_ptr<rbm_pending_ool_t> get_pending_ool() {
-    return pending_ool;
-  }
-
   const auto& get_pre_alloc_list() {
     return pre_alloc_list;
   }
@@ -762,8 +654,6 @@ public:
   }
 
   btree_cursor_stats_t cursor_stats;
-
-  bool force_rewrite_conflict = false;
 
   struct lmapping_t {
     laddr_t dest = L_ADDR_NULL;
@@ -841,11 +731,25 @@ private:
   friend class Cache;
   friend Ref make_test_transaction();
 
-  void clear_read_set() {
-    read_items.clear();
-    assert(read_set.empty());
-    // Automatically unlink this transaction from CachedExtent::read_transactions
+  void reader_track(CachedExtentRef ref) {
+    if (!is_validated_reader()) {
+      return;
+    }
+    // consecutive accesses to the same extent are common
+    if (!reader_extents.empty() && reader_extents.back() == ref) {
+      return;
+    }
+    reader_extents.emplace_back(std::move(ref));
   }
+
+  const uint64_t *invalidation_epoch = nullptr;
+  uint64_t reader_checked_epoch = 0;
+  bool reader_stale = false;
+  // Unbounded on purpose: it is limited by the working set of one client op.
+  // Any cap would either restart long readers forever (the invalidation
+  // epoch moves on every writer commit) or miss invalidations. See
+  // Cache::LARGE_READER_EXTENTS, which only counts big readers.
+  std::vector<CachedExtentRef> reader_extents;
 
   std::pair<get_extent_ret, CachedExtentRef> do_get_extent(paddr_t addr) {
     LOG_PREFIX(Transaction::do_get_extent);
@@ -862,92 +766,9 @@ private:
       return {get_extent_ret::PRESENT, ret};
     } else if (retired_set.count(addr)) {
       return {get_extent_ret::RETIRED, nullptr};
-    } else if (
-      auto iter = read_set.find(addr, extent_cmp_t{});
-      iter != read_set.end()) {
-      auto ret = iter->ref;
-      SUBTRACET(seastore_cache, "{} is present in read_set -- {}",
-                *this, addr, *ret);
-      return {get_extent_ret::PRESENT, ret};
     } else {
       return {get_extent_ret::ABSENT, nullptr};
     }
-  }
-
-  std::pair<bool, read_trans_set_t<Transaction>::iterator>
-  lookup_trans_from_read_extent(CachedExtentRef ref) const {
-    assert(ref->is_valid());
-    assert(!is_weak());
-    auto it = ref->read_transactions.lower_bound(
-      this, read_set_item_t<Transaction>::trans_cmp_t());
-    bool exists =
-      (it != ref->read_transactions.end() && it->t == this);
-    return std::make_pair(exists, it);
-  }
-
-  bool maybe_add_to_read_set_step_1(CachedExtentRef ref) {
-    assert(!is_weak());
-    assert(ref->is_stable());
-    auto [exists, it] = lookup_trans_from_read_extent(ref);
-    if (exists) {
-      // not added
-      return false;
-    }
-
-    // step 1: create read_item and attach transaction to extent
-    // so that transaction invalidation can populate
-    assert(!read_set.count(ref->get_paddr(), extent_cmp_t{}));
-    read_items.emplace_back(this, ref);
-    ref->read_transactions.insert_before(
-      it, read_items.back());
-
-    // added
-    return true;
-  }
-
-  void maybe_add_to_read_set_step_2(CachedExtentRef ref) {
-    // paddr must be known for read_set
-    assert(ref->is_stable_ready());
-    ceph_assert(ref->get_paddr().is_absolute());
-    if (is_weak()) {
-      return;
-    }
-    auto [exists, it] = lookup_trans_from_read_extent(ref);
-    // step 1 must be complete
-    assert(exists);
-    // step 2 may be reordered after wait_io(),
-    // so the extent may already be attached to the transaction.
-    if (it->is_extent_attached_to_trans()) {
-      assert(read_set.count(ref->get_paddr(), extent_cmp_t{}));
-      return;
-    }
-
-    // step 2: attach extent to transaction to become visible
-    assert(!read_set.count(ref->get_paddr(), extent_cmp_t{}));
-    [[maybe_unused]] auto [_, inserted] = read_set.insert(*it);
-    assert(inserted);
-  }
-
-  bool do_add_to_read_set(CachedExtentRef ref) {
-    assert(!is_weak());
-    assert(ref->is_stable());
-    // paddr must be known for read_set
-    assert(ref->get_paddr().is_absolute()
-           || ref->get_paddr().is_root());
-
-    if (!maybe_add_to_read_set_step_1(ref)) {
-      // step 2 must be complete if exist
-      assert(read_set.count(ref->get_paddr(), extent_cmp_t{}));
-      // not added
-      return false;
-    }
-
-    // step 2: attach extent to transaction to become visible
-    [[maybe_unused]] auto [_, inserted] = read_set.insert(read_items.back());
-    assert(inserted);
-
-    // added
-    return true;
   }
 
   void set_backref_entries(backref_entry_refs_t&& entries) {
@@ -960,8 +781,7 @@ private:
   }
 
   /**
-   * If set, *this may not be used to perform writes and will not provide
-   * consistentency allowing operations using to avoid maintaining a read_set.
+   * If set, *this may not be used to perform writes.
    */
   const bool weak;
 
@@ -972,16 +792,6 @@ private:
 
   device_off_t offset = 0; ///< relative offset of next block
   device_off_t delayed_temp_offset = 0;
-
-  /**
-   * read_set
-   *
-   * Holds a reference (with a refcount) to every extent read via *this.
-   * Submitting a transaction mutating any contained extent/addr will
-   * invalidate *this.
-   */
-  read_extent_set_t<Transaction> read_set; ///< set of extents read by paddr
-  std::list<read_set_item_t<Transaction>> read_items;
 
   uint64_t fresh_backref_extents = 0; // counter of new backref extents
 
@@ -1060,13 +870,7 @@ private:
   ool_write_stats_t ool_write_stats;
   rewrite_stats_t rewrite_stats;
 
-  bool conflicted = false;
-
-  std::size_t num_replays = 0;
-
   phase_durations_t phase_durations;
-
-  bool has_reset = false;
 
   OrderingHandle handle;
 
@@ -1076,8 +880,6 @@ private:
 
   transaction_id_t trans_id = TRANS_ID_NULL;
 
-  seastar::lw_shared_ptr<rbm_pending_ool_t> pending_ool;
-
   backref_entry_refs_t backref_entries;
 
   cache_hint_t cache_hint = CACHE_HINT_TOUCH;
@@ -1086,6 +888,78 @@ private:
   update_copied_lba_key_func_t update_copied_lba_key;
 };
 using TransactionRef = Transaction::Ref;
+
+/**
+ * writer_gate_t
+ *
+ * Single writer per shard: every writing transaction (client batches,
+ * write_meta, mkfs and the background transactions) holds the gate from
+ * creation until it commits. READ and weak transactions never take it.
+ *
+ * A gate holder must never wait for background work, since background
+ * transactions need the gate to make progress. Client writers therefore
+ * reserve their projected usage before taking the gate, see
+ * TransactionManager::reserve_writer_usage().
+ *
+ * TODO: an allocation that fails while holding the gate aborts, see
+ * TransactionManager::wait_background_for_alloc(). With a cold tier, hot
+ * space is freed by demote, which needs the gate too, so a demote or
+ * clean turn has to run before starting a writer that wouldn't fit.
+ */
+class writer_gate_t {
+public:
+  /// Owns the gate: clears the holder, then releases the unit.
+  class units_t {
+  public:
+    units_t() = default;
+    units_t(writer_gate_t &gate, seastar::semaphore_units<> units)
+      : gate(&gate), units(std::move(units)) {}
+    units_t(units_t &&other) noexcept
+      : gate(std::exchange(other.gate, nullptr)),
+        units(std::move(other.units)) {}
+    units_t &operator=(units_t &&other) noexcept {
+      std::swap(gate, other.gate);
+      units = std::move(other.units);
+      return *this;
+    }
+    units_t(const units_t &) = delete;
+    units_t &operator=(const units_t &) = delete;
+    ~units_t() {
+      if (gate) {
+        gate->holder = TRANS_ID_NULL;
+      }
+    }
+  private:
+    writer_gate_t *gate = nullptr;
+    seastar::semaphore_units<> units;
+  };
+
+  static bool is_writer(Transaction::src_t src, bool is_weak) {
+    return !is_weak && src != Transaction::src_t::READ;
+  }
+
+  seastar::future<units_t> acquire() {
+    return seastar::get_units(sem, 1
+    ).then([this](auto units) {
+      return units_t(*this, std::move(units));
+    });
+  }
+
+  void set_holder(const Transaction &t) {
+    assert(t.get_trans_id() != TRANS_ID_NULL);
+    holder = t.get_trans_id();
+  }
+
+  bool is_held_by(const Transaction &t) const {
+    return holder != TRANS_ID_NULL && holder == t.get_trans_id();
+  }
+
+private:
+  friend class units_t;
+
+  seastar::semaphore sem{1};
+  transaction_id_t holder = TRANS_ID_NULL;
+};
 
 /// Should only be used with dummy staged-fltree node extent manager
 inline TransactionRef make_test_transaction() {
@@ -1099,33 +973,6 @@ inline TransactionRef make_test_transaction() {
     CACHE_HINT_TOUCH)
   );
 }
-/**
- * should_use_no_conflict_publish()
- *
- * Returns true when this (transaction source, extent type) pair should take
- * the no-conflict publish path (i.e avoid invalidate-and-retry and use the
- * committer + visibility hand-off).
- *
- * Currently true for:
- *  - rewrite (background) transactions, for any non-root extent
- *
- *  To be expanded to:
- *  - user (txn_manager) transactions that mutate LBA nodes
- *  - Onode/Omap nodes
- */
-constexpr bool should_use_no_conflict_publish(const Transaction &t,
-                                              extent_types_t ext_type) {
-  // keep classic handling for ROOT
-  if (is_root_type(ext_type)) {
-    return false;
-  }
-
-  // TODO: Extend this as support grows (e.g. Onode/OMAP nodes).
-  //       is_user_transaction(txn_type) && is_lba_node(ext_type)
-
-  return !t.force_rewrite_conflict && is_rewrite_transaction(t.get_src());
-}
-
 }
 
 #if FMT_VERSION >= 90000
