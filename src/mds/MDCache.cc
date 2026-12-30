@@ -14948,8 +14948,14 @@ void MDCache::handle_mdsmap(const MDSMap &mdsmap, const MDSMap &oldmap) {
     in->queue_export_pin(export_pin);
   }
 
-  if (mdsmap.get_max_mds() != oldmap.get_max_mds()) {
-    dout(10) << "Checking ephemerally pinned directories for redistribute due to max_mds change." << dendl;
+  // a rank usually gets in only after max_mds was raised, see
+  // hash_into_rank_bucket()
+  const auto num_ranks = std::min<int>(max_mds, mdsmap.get_num_in_mds());
+  const auto old_num_ranks = std::min<int>(oldmap.get_max_mds(),
+					   oldmap.get_num_in_mds());
+  if (max_mds != oldmap.get_max_mds() || num_ranks != old_num_ranks) {
+    dout(10) << "Checking ephemerally pinned directories for redistribute due to max_mds"
+	     << " or in ranks change." << dendl;
     /* copy to vector to avoid removals during iteration */
     std::vector<CInode*> migrate;
     migrate.assign(export_ephemeral_pins.begin(), export_ephemeral_pins.end());
