@@ -756,6 +756,96 @@ future<> test_large_fragmented_rw(bool is_fixed_cpu) {
   });
 }
 
+// Exercises input_stream::read_exactly() direct read_into() paths:
+//  - empty-buffer large read_exactly(4 MiB) shortcut
+//  - non-empty-buffer leftover (small header followed by large payload + epilogue)
+//  - boundary sizes around 4 KiB / 8 KiB / 16 KiB / 128 KiB / 1 MiB
+//  - partial mid-stream EOF during large read_exactly()
+future<> test_large_read_exactly(bool is_fixed_cpu) {
+  logger().info("test_large_read_exactly(fixed_cpu={})...", is_fixed_cpu);
+  static constexpr size_t SIZES[] = {
+    4096 * 1024, // 4 MiB with empty _buf -> read_exactly shortcut + read_into
+    32,          // small header -> populates _buf
+    1024 * 1024, // 1 MiB with leftover in _buf -> read_exactly_part + read_into
+    16,          // small epilogue
+    4096,
+    4097,
+    8192,
+    16384,
+    16385,
+    131072,
+    33,
+  };
+  static constexpr size_t PARTIAL_EOF_SEND = 65536;
+  static constexpr size_t PARTIAL_EOF_EXPECT = 262144;
+
+  return SocketFactory::dispatch_sockets(
+    is_fixed_cpu,
+    [](auto cs) {
+      return seastar::do_with(size_t{0}, [cs](size_t& idx) {
+        return seastar::do_until(
+          [&idx] { return idx == std::size(SIZES); },
+          [cs, &idx] {
+            const size_t i = idx++;
+            const size_t sz = SIZES[i];
+            ceph::bufferptr bp = ceph::buffer::create(sz);
+            char* p = bp.c_str();
+            for (size_t k = 0; k < sz; ++k) {
+              p[k] = static_cast<char>(((k * 17) + (i * 53) + 11) & 0xff);
+            }
+            ceph::bufferlist bl;
+            bl.push_back(std::move(bp));
+            return cs->write_flush(std::move(bl));
+          });
+      }).then([cs] {
+        ceph::bufferlist bl;
+        bl.append(std::string(PARTIAL_EOF_SEND, 'E'));
+        return cs->write_flush(std::move(bl));
+      }).then([cs] {
+        cs->shutdown();
+        return seastar::now();
+      });
+    },
+    [](auto ss) {
+      return seastar::do_with(size_t{0}, [ss](size_t& idx) {
+        return seastar::do_until(
+          [&idx] { return idx == std::size(SIZES); },
+          [ss, &idx] {
+            const size_t i = idx++;
+            const size_t sz = SIZES[i];
+            return ss->read_exactly(sz).then([i, sz](ceph::bufferptr bp) {
+              ceph_assert_always(bp.length() == sz);
+              const char* p = bp.c_str();
+              for (size_t k = 0; k < sz; ++k) {
+                char expected = static_cast<char>(((k * 17) + (i * 53) + 11) & 0xff);
+                ceph_assert_always(p[k] == expected);
+              }
+            });
+          });
+      }).then([ss] {
+        // Mid-stream EOF during large read_exactly() must throw read_eof cleanly
+        return ss->read_exactly(PARTIAL_EOF_EXPECT).then([](ceph::bufferptr) {
+          ceph_abort_msg("expected read_eof");
+        }).handle_exception_type([](const std::system_error& e) {
+          ceph_assert_always(e.code() == error::read_eof);
+        }).then([ss] {
+          // Subsequent read_exactly() at immediate EOF must also throw read_eof
+          return ss->read_exactly(65536).then([](ceph::bufferptr) {
+            ceph_abort_msg("expected immediate read_eof");
+          }).handle_exception_type([](const std::system_error& e) {
+            ceph_assert_always(e.code() == error::read_eof);
+          });
+        });
+      });
+    }
+  ).then([] {
+    logger().info("test_large_read_exactly() ok\n");
+  }).handle_exception([](auto eptr) {
+    logger().error("test_large_read_exactly() got unexpected exception {}", eptr);
+    ceph_abort();
+  });
+}
+
 future<> do_test_with_type(bool is_fixed_cpu) {
   return test_bind_same(is_fixed_cpu
   ).then([is_fixed_cpu] {
@@ -764,6 +854,8 @@ future<> do_test_with_type(bool is_fixed_cpu) {
     return test_read_write(is_fixed_cpu);
   }).then([is_fixed_cpu] {
     return test_large_fragmented_rw(is_fixed_cpu);
+  }).then([is_fixed_cpu] {
+    return test_large_read_exactly(is_fixed_cpu);
   }).then([is_fixed_cpu] {
     return test_unexpected_down(is_fixed_cpu);
   }).then([is_fixed_cpu] {
