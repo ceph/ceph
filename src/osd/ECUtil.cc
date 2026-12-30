@@ -2,6 +2,7 @@
 
 #include "ECUtil.h"
 
+#include <cstring>
 #include <sstream>
 
 #include <errno.h>
@@ -147,24 +148,53 @@ void ECUtil::stripe_info_t::ro_range_to_shards(
       }
     }
 
-    auto bl_it = bl->cbegin();
     if (deinterleave) {
-      uint64_t remaining = ro_size;
+      // De-interleave directly from raw bufferptr spans using std::memcpy,
+      // avoiding per-chunk bufferlist::iterator::copy() calls.
       uint64_t cur_raw = start_shard;
-      uint64_t first_len = std::min(remaining, chunk_size - (ro_offset % chunk_size));
-      bl_it.copy(first_len, targets[cur_raw].dst);
-      targets[cur_raw].dst += first_len;
-      remaining -= first_len;
-      if (++cur_raw == k) {
-        cur_raw = 0;
-      }
-      while (remaining > 0) {
-        uint64_t n = std::min(remaining, chunk_size);
-        bl_it.copy(n, targets[cur_raw].dst);
-        targets[cur_raw].dst += n;
-        remaining -= n;
-        if (++cur_raw == k) {
-          cur_raw = 0;
+      uint64_t chunk_rem = chunk_size - (ro_offset % chunk_size);
+      const uint64_t cs = chunk_size;
+      for (const auto &bp : bl->buffers()) {
+        uint64_t avail = bp.length();
+        if (avail == 0) {
+          continue;
+        }
+        const char *src = bp.c_str();
+        while (avail > 0 && (cur_raw != 0 || chunk_rem != cs)) {
+          uint64_t n = std::min(avail, chunk_rem);
+          std::memcpy(targets[cur_raw].dst, src, n);
+          targets[cur_raw].dst += n;
+          src += n;
+          avail -= n;
+          chunk_rem -= n;
+          if (chunk_rem == 0) {
+            chunk_rem = cs;
+            if (++cur_raw == k) {
+              cur_raw = 0;
+            }
+          }
+        }
+        while (avail >= stripe_width) {
+          for (uint64_t r = 0; r < k; ++r) {
+            std::memcpy(targets[r].dst, src, cs);
+            targets[r].dst += cs;
+            src += cs;
+          }
+          avail -= stripe_width;
+        }
+        while (avail > 0) {
+          uint64_t n = std::min(avail, chunk_rem);
+          std::memcpy(targets[cur_raw].dst, src, n);
+          targets[cur_raw].dst += n;
+          src += n;
+          avail -= n;
+          chunk_rem -= n;
+          if (chunk_rem == 0) {
+            chunk_rem = cs;
+            if (++cur_raw == k) {
+              cur_raw = 0;
+            }
+          }
         }
       }
       for (auto i = start_shard; i < end_shard; i++) {
@@ -179,6 +209,7 @@ void ECUtil::stripe_info_t::ro_range_to_shards(
                                           ro_offset, ro_offset + ro_size);
       }
     } else {
+      auto bl_it = bl->cbegin();
       // Single chunk per touched shard: shallow zero-copy slice in one pass.
       for (auto i = start_shard; i < end_shard; i++) {
         raw_shard_id_t raw_shard(i >= k ? i - k : i);
