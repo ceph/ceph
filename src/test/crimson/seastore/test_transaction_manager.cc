@@ -2096,6 +2096,64 @@ TEST_P(tm_single_device_test_t, reader_stale_after_writer_mutates_root)
   });
 }
 
+// Going stale has to interrupt the reader, not just be observable: the next
+// access returns eagain so that repeat_eagain runs the read again, and the
+// retry reads the committed value instead of the stale one.
+TEST_P(tm_single_device_test_t, stale_reader_is_retried)
+{
+  constexpr size_t SIZE = 4096;
+  run_async([this] {
+    laddr_t ADDR = get_laddr_hint(0xFE * SIZE);
+    {
+      auto t = create_transaction();
+      alloc_extent(t, ADDR, SIZE, 'a');
+      submit_transaction(std::move(t));
+    }
+
+    unsigned attempts = 0;
+    seastar::promise<> tracked;
+    seastar::promise<> mutated;
+    auto reader = repeat_eagain([this, ADDR, &attempts, &tracked, &mutated] {
+      ++attempts;
+      return seastar::do_with(
+        create_read_test_transaction(),
+        [this, ADDR, &attempts, &tracked, &mutated](auto &t) {
+          return with_trans_intr(
+            *t.t,
+            [this, ADDR, &attempts, &tracked, &mutated](auto &trans) {
+              return tm->read_extent<TestBlock>(trans, ADDR, SIZE
+              ).si_then([&attempts, &tracked, &mutated](auto) {
+                // suspend the first attempt while the writer commits
+                if (attempts == 1) {
+                  tracked.set_value();
+                  return trans_intr::make_interruptible(
+                    mutated.get_future());
+                }
+                return trans_intr::make_interruptible(seastar::now());
+              }).si_then([this, ADDR, &trans] {
+                return tm->read_extent<TestBlock>(trans, ADDR, SIZE
+                ).discard_result();
+              });
+            });
+        });
+    }).handle_error(
+      crimson::ct_error::assert_all("reader should have been retried")
+    );
+
+    // the reader tracked the extent, now invalidate it under its feet
+    tracked.get_future().get();
+    {
+      auto t = create_transaction();
+      mutate_addr(t, ADDR, SIZE);
+      submit_transaction(std::move(t));
+    }
+    mutated.set_value();
+    std::move(reader).get();
+
+    EXPECT_EQ(attempts, 2u);
+  });
+}
+
 TEST_P(tm_single_device_test_t, create_remove_same_transaction)
 {
   constexpr size_t SIZE = 4096;
