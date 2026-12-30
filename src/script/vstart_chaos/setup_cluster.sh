@@ -16,25 +16,56 @@
 #   EC_OPT     0 to leave allow_ec_optimizations off on a single-zone EC pool
 #   OSD        number of OSDs (default 8)
 #   POOL       pool name (default chaos)
+#   CRIMSON    1 to run crimson-osd with SeaStore instead of classic ceph-osd/BlueStore
+#   CRIMSON_SMP  Seastar reactor cores per crimson-osd (default 1)
+#   CRIMSON_MEM  Seastar memory limit per crimson-osd (default 2G)
+#   SEASTORE_DEV_SIZE  SeaStore device size per OSD (default 4G)
+#   SEASTORE_CBJ_SIZE  SeaStore CBJournal size per OSD (default 512M)
+#   PG_LOG_DEBUG  1 to enable osd_debug_verify_pg_log_keys on OSDs
 #   LOG_LEVELS    daemon log levels: low, default or high (run_chaos.sh -l)
 #   DEBUG_LEVELS  more levels, comma separated [osd:|mon:|mgr:]SUBSYS=LEVEL
 #                 (run_chaos.sh -D)
 set -ex
 . "$(dirname "$0")/env.sh"
-POOL_TYPE=${POOL_TYPE:-erasure} ZONES=${ZONES:-1} POOL=${POOL:-chaos} OSD=${OSD:-8}
+POOL_TYPE=${POOL_TYPE:-erasure} ZONES=${ZONES:-1} POOL=${POOL:-chaos} OSD=${OSD:-8} \
+CRIMSON=${CRIMSON:-0} CRIMSON_SMP=${CRIMSON_SMP:-1} CRIMSON_MEM=${CRIMSON_MEM:-2G} \
+SEASTORE_DEV_SIZE=${SEASTORE_DEV_SIZE:-4G} SEASTORE_CBJ_SIZE=${SEASTORE_CBJ_SIZE:-512M} \
+PG_LOG_DEBUG=${PG_LOG_DEBUG:-0}
 case $POOL_TYPE in erasure|replicated) ;; *) echo "bad POOL_TYPE $POOL_TYPE"; exit 1 ;; esac
 case $ZONES in 1|2) ;; *) echo "ZONES must be 1 or 2"; exit 1 ;; esac
 die() { set +x; echo "setup_cluster.sh: $*" >&2; exit 1; }
 cd $CEPH_BUILD
-env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=30000 CEPH_ARGS='--bluestore_block_size=4294967296 --bluestore_block_wal_size=134217728 --bluestore_block_db_size=536870912' MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
-    -o 'osd_pool_default_pg_autoscale_mode=off'
-# Daemon log levels go in the config database, so that restarted daemons
-# keep them. ceph.conf would override it, so its monitor debug lines go;
-# the running monitors read those at startup and get overrides instead.
-# Other subsystems keep the levels of vstart -d.
-sed -i -E '/^\s*debug (osd|mon|mgr|paxos|auth|monc|mgrc|ms) = /d; s/^(\s*debug client) = [0-9/]+\s*$/\1 = 1\/20/' ceph.conf
-levels="osd:osd=1/20 osd:ms=0/5 osd:bluestore=1/10 osd:bluefs=1/10 osd:bdev=1/10 osd:rocksdb=1/5
-        mon:mon=1/20 mon:ms=0/5 mon:paxos=1/10 mon:osd=1/20 mon:auth=1/20 mon:mgrc=1/20"
+if [ "$CRIMSON" = 1 ]; then
+    vstart_dbg=""
+    [ "${LOG_LEVELS:-default}" = high ] && vstart_dbg="-d"
+    extra_opts=()
+    [ "$PG_LOG_DEBUG" = 1 ] && extra_opts+=(-o 'osd_debug_verify_pg_log_keys=true')
+    env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=${CEPH_PORT:-30000} \
+        MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n $vstart_dbg --without-dashboard \
+        --crimson --seastore --no-restart --redirect-output \
+        --crimson-smp "$CRIMSON_SMP" \
+        --seastore-device-size "$SEASTORE_DEV_SIZE" \
+        -o "seastore_cbjournal_size=$SEASTORE_CBJ_SIZE" \
+        -o "crimson_memory=$CRIMSON_MEM" \
+        -o 'seastore_cachepin_size_pershard=512M' \
+        -o 'osd_pool_default_pg_autoscale_mode=off' \
+        -o 'osd_pool_default_crimson=true' \
+        -o 'mon_debug_no_require_bluestore_for_ec_overwrites=true' \
+        "${extra_opts[@]}"
+    sed -i -E '/^\s*debug (osd|mon|mgr|paxos|auth|monc|mgrc|ms) = /d; s/^(\s*debug client) = [0-9/]+\s*$/\1 = 1\/20/' ceph.conf
+    levels="osd:osd=1/20 osd:ms=0/5
+            mon:mon=1/20 mon:ms=0/5 mon:paxos=1/10 mon:osd=1/20 mon:auth=1/20 mon:mgrc=1/20"
+else
+    env -u CEPH_KEYRING -u CEPH_CONF CEPH_PORT=${CEPH_PORT:-30000} CEPH_ARGS='--bluestore_block_size=4294967296 --bluestore_block_wal_size=134217728 --bluestore_block_db_size=536870912' MON=3 OSD=$OSD MDS=0 MGR=1 RGW=0 ../src/vstart.sh -n -d --without-dashboard \
+        -o 'osd_pool_default_pg_autoscale_mode=off'
+    # Daemon log levels go in the config database, so that restarted daemons
+    # keep them. ceph.conf would override it, so its monitor debug lines go;
+    # the running monitors read those at startup and get overrides instead.
+    # Other subsystems keep the levels of vstart -d.
+    sed -i -E '/^\s*debug (osd|mon|mgr|paxos|auth|monc|mgrc|ms) = /d; s/^(\s*debug client) = [0-9/]+\s*$/\1 = 1\/20/' ceph.conf
+    levels="osd:osd=1/20 osd:ms=0/5 osd:bluestore=1/10 osd:bluefs=1/10 osd:bdev=1/10 osd:rocksdb=1/5
+            mon:mon=1/20 mon:ms=0/5 mon:paxos=1/10 mon:osd=1/20 mon:auth=1/20 mon:mgrc=1/20"
+fi
 case ${LOG_LEVELS:-default} in
     default) ;;
     low) levels="$levels osd:monc=1/10 osd:objecter=1/10 osd:mgrc=1/10 osd:reserver=1/10
@@ -53,7 +84,14 @@ for kv in $levels ${DEBUG_LEVELS//,/ }; do
     done
 done
 ceph config set osd osd_crush_update_on_start false
-ceph config set osd bluestore_debug_inject_read_err true
+if [ "$CRIMSON" = 1 ]; then
+    ceph osd set-allow-crimson --yes-i-really-mean-it
+    if [ "$PG_LOG_DEBUG" = 1 ]; then
+        ceph config set osd osd_debug_verify_pg_log_keys true
+    fi
+else
+    ceph config set osd bluestore_debug_inject_read_err true
+fi
 
 stretch=
 if [ $ZONES = 2 ]; then
@@ -133,6 +171,9 @@ else
     ceph osd pool set $POOL min_size $(( r > 1 ? r - 1 : 1 ))
 fi
 ceph osd pool application enable $POOL rbd
+if [ "$CRIMSON" = 1 ]; then
+    ceph osd pool set $POOL crimson_allow_pg_merge true --yes-i-really-mean-it 2>/dev/null || true
+fi
 if [ "$stretch" = num_zones ]; then
     ceph osd pool create rbd replicated --num_zones 2 --replica 2 --osd_failure_domain osd --pg_num 8
 else

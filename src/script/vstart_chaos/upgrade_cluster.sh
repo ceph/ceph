@@ -37,8 +37,28 @@ for m in a b c; do
     echo "mon.$m -> $(readlink /proc/$(cat $B/out/mon.$m.pid)/exe)"
 done
 for o in $(env -u CEPH_ARGS ceph osd ls); do
-    pid=$(cat $B/out/osd.$o.pid); kill $pid; waitpid_gone $pid
-    env -u CEPH_KEYRING $S/bin/ceph-osd -i $o -c $B/ceph.conf >/dev/null 2>&1
+    pid=$(cat $B/out/osd.$o.pid)
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+    is_crimson=${CRIMSON:-0}
+    case "$exe" in *crimson-osd) is_crimson=1 ;; esac
+    if [ "$is_crimson" = 1 ]; then
+        kill "$pid" 2>/dev/null || true
+        for _ in $(seq 1 15); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+        kill -9 "$pid" 2>/dev/null || true
+        waitpid_gone "$pid"
+        rm -f "$B/out/osd.$o.pid"
+        setsid env -u CEPH_KEYRING $S/bin/crimson-osd -i $o -c $B/ceph.conf >>"$B/out/osd.$o.stdout" 2>&1 </dev/null &
+        for _ in $(seq 1 60); do
+            [ -s "$B/out/osd.$o.pid" ] && kill -0 "$(cat "$B/out/osd.$o.pid")" 2>/dev/null && break
+            sleep 1
+        done
+    else
+        kill $pid; waitpid_gone $pid
+        env -u CEPH_KEYRING $S/bin/ceph-osd -i $o -c $B/ceph.conf >/dev/null 2>&1
+    fi
     sleep 5; clean
     echo "osd.$o -> $(readlink /proc/$(cat $B/out/osd.$o.pid)/exe)"
 done
