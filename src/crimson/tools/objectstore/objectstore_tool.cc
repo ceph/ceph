@@ -3,6 +3,7 @@
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>
 #include <fmt/format.h>
+#include <optional>
 #include <sstream>
 
 #include "common/hobject.h"
@@ -21,6 +22,50 @@ using crimson::os::FuturizedStore;
 namespace crimson {
 namespace tools {
 namespace kvstore {
+
+namespace {
+
+/// read the attribute 'name' of 'oid', and decode it as a T.
+/// Reports the failure and returns nullopt if there is no such attribute,
+/// or if it cannot be decoded.
+template <typename T>
+seastar::future<std::optional<T>> read_and_decode_attr(
+  FuturizedStore::Shard& shard,
+  FuturizedStore::Shard::CollectionRef coll,
+  ghobject_t oid,
+  std::string name)
+{
+  using maybe_bl_t = std::optional<ceph::bufferlist>;
+  auto attr_bl = co_await shard.get_attr(coll, oid, name).safe_then(
+    [](ceph::bufferlist&& bl) {
+      return maybe_bl_t{std::move(bl)};
+    },
+    FuturizedStore::Shard::get_attr_errorator::all_same_way(
+      [&oid, &name](const std::error_code& e) {
+        fmt::println(
+          std::cerr, "Failed to get attribute '{}' of {}: {}",
+          name, oid, e.message());
+        return maybe_bl_t{};
+      })
+  );
+  if (!attr_bl) {
+    co_return std::nullopt;
+  }
+
+  T decoded;
+  try {
+    auto bp = attr_bl->cbegin();
+    decode(decoded, bp);
+  } catch (const ceph::buffer::error& e) {
+    fmt::println(
+      std::cerr, "Failed to decode attribute '{}' of {}: {}",
+      name, oid, e.what());
+    co_return std::nullopt;
+  }
+  co_return decoded;
+}
+
+} // anonymous namespace
 
 seastar::future<> StoreTool::stop()
 {
@@ -618,8 +663,18 @@ seastar::future<bool> StoreTool::clear_data_digest(
       co_return false;
     }
 
+    // the digest is a field of the object info
+    auto oi = co_await read_and_decode_attr<object_info_t>(
+      store->get_sharded_store(), coll, oid, OI_ATTR);
+    if (!oi) {
+      co_return false;
+    }
+    oi->clear_data_digest();
+
+    ceph::bufferlist oi_bl;
+    encode(*oi, oi_bl, -1);  // using full features
     ceph::os::Transaction txn;
-    txn.rmattr(cid, oid, "data_digest");
+    txn.setattr(cid, oid, OI_ATTR, oi_bl);
 
     co_await store->get_sharded_store().do_transaction(coll, std::move(txn));
     co_await store->get_sharded_store().flush(coll);
