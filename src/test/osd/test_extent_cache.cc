@@ -67,9 +67,17 @@ struct Client : public ECExtentCache::BackendReadListener
   optional<shard_extent_set_t> active_reads;
   list<shard_extent_map_t> results;
 
-  Client(uint64_t chunk_size, int k, int m, uint64_t cache_size) :
+  bool see_issued_writes;
+
+  Client(uint64_t chunk_size, int k, int m, uint64_t cache_size,
+         bool see_issued_writes = true) :
     sinfo(k, m, k*chunk_size, vector<shard_id_t>(0)),
-    lru(cache_size), cache(*this, lru, sinfo, g_ceph_context) {};
+    lru(cache_size), cache(*this, lru, sinfo, g_ceph_context),
+    see_issued_writes(see_issued_writes) {};
+
+  bool reads_see_issued_writes() const override {
+    return see_issued_writes;
+  }
 
   void backend_read(hobject_t _oid, const shard_extent_set_t& request,
     uint64_t object_size) override  {
@@ -692,6 +700,62 @@ TEST(ECExtentCache, test_invalidate_lru)
     ASSERT_TRUE(cl.active_reads);
     cl.complete_write(*op5);
     op5.reset();
+  }
+}
+
+/* As crimson: a write is readable only once it commits. The reads of an
+ * invalidate must wait for the earlier writes to commit, and the reads
+ * replayed after it for the invalidating write to commit.
+ */
+TEST(ECExtentCache, test_invalidate_waits_for_commit)
+{
+  for (bool see_issued_writes : {true, false}) {
+    Client cl(4096, 2, 1, 1024*1024, see_issued_writes);
+    auto cb = [&cl] {
+      return [&cl](ECExtentCache::OpRef &op) {
+        cl.cache_ready(op->get_hoid(), op->get_result());
+      };
+    };
+    auto io0 = iset_from_vector({{{0, 4096}}}, cl.get_stripe_info());
+    auto io1 = iset_from_vector({{}, {{0, 4096}}}, cl.get_stripe_info());
+
+    optional op1 = cl.cache.prepare(cl.oid, nullopt, io0, 4096, 4096, false, cb());
+    cl.cache_execute(*op1);
+    ASSERT_FALSE(cl.active_reads);
+    cl.complete_write(*op1);
+
+    // a truncate: reads shard 0 and invalidates the cache
+    optional op2 = cl.cache.prepare(cl.oid, io0, io0, 4096, 2048, true, cb());
+    optional op3 = cl.cache.prepare(cl.oid, io1, io1, 2048, 8192, false, cb());
+    cl.cache_execute(*op2);
+    cl.cache_execute(*op3);
+    if (!see_issued_writes) {
+      ASSERT_FALSE(cl.active_reads);
+      ASSERT_TRUE(cl.results.empty());
+      cl.cache.commit_done(*op1);
+    }
+    ASSERT_EQ(io0, cl.active_reads);
+    cl.complete_read();
+    ASSERT_EQ(1, cl.results.size());
+
+    // op3 reads only once op2 is readable
+    ASSERT_FALSE(cl.active_reads);
+    cl.complete_write(*op2);
+    if (!see_issued_writes) {
+      ASSERT_FALSE(cl.active_reads);
+      cl.cache.commit_done(*op2);
+    }
+    ASSERT_EQ(io1, cl.active_reads);
+    cl.complete_read();
+    ASSERT_EQ(1, cl.results.size());
+    cl.complete_write(*op3);
+
+    cl.cache.on_change();
+    op1.reset();
+    op2.reset();
+    op3.reset();
+    cl.cache.on_change2();
+    ASSERT_TRUE(cl.cache.idle());
   }
 }
 
