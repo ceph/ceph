@@ -380,7 +380,7 @@ To update a topic, use the same command that you used to create it (but when
 updating, use the name of an existing topic and different endpoint values).
 The update replaces all of the topic's attributes, including its policy, with
 the values in the request, and makes the user who sends it the owner of the
-topic (for a user of an account, the owner is the account). Another user can
+topic. For a user of an account, the owner is the account. Another user can
 update the topic this way when the topic's policy allows that
 user ``sns:CreateTopic``, or when that user has the admin flag. If the update
 changes the owner, the bucket notifications that were configured with the topic
