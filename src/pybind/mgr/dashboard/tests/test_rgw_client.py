@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from .. import mgr
 from ..exceptions import DashboardException
 from ..services.rgw_client import NoCredentialsException, \
-    NoRgwDaemonsException, RgwClient, _parse_frontend_config
+    NoRgwDaemonsException, RgwClient, _get_daemons, _parse_frontend_config
 from ..settings import Settings
 from ..tests import CLICommandTestMixin, RgwStub
 
@@ -272,6 +272,23 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
                 retention_period_days=days,
                 retention_period_years=years
             ))
+
+    def _plant_duplicate_daemon_id(self):
+        daemons = mgr.get('service_map')['services']['rgw']['daemons']
+        daemons['6666'] = {'addr': '203.0.113.9:49774/1534999298',
+                           'metadata': dict(daemons['5297']['metadata'])}
+
+    def test_get_daemons_rejects_duplicate_id(self):
+        self._plant_duplicate_daemon_id()
+        with self.assertRaises(DashboardException) as cm:
+            _get_daemons()
+        self.assertEqual(cm.exception.status, 503)
+
+    def test_admin_instance_rejects_duplicate_id(self):
+        self._plant_duplicate_daemon_id()
+        with self.assertRaises(DashboardException) as cm:
+            RgwClient.admin_instance()
+        self.assertEqual(cm.exception.status, 503)
 
 
 class RgwClientHelperTest(TestCase):
