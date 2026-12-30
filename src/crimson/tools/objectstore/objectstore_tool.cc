@@ -637,8 +637,73 @@ seastar::future<bool> StoreTool::set_object_size(
       co_return false;
     }
 
+    if (oid.hobj.is_snapdir()) {
+      fmt::println(std::cerr, "Can't set the size of a snapdir");
+      co_return false;
+    }
+
+    auto& shard = store->get_sharded_store();
+    auto oi = co_await read_and_decode_attr<object_info_t>(
+      shard, coll, oid, OI_ATTR);
+    if (!oi) {
+      co_return false;
+    }
+
+    using maybe_size_t = std::optional<uint64_t>;
+    const auto stored_size = co_await shard.stat(coll, oid).safe_then(
+      [](struct stat st) {
+        return maybe_size_t{st.st_size};
+      },
+      FuturizedStore::Shard::stat_ertr::all_same_way(
+        [&oid](const std::error_code& e) {
+          fmt::println(std::cerr, "Failed to stat {}: {}", oid, e.message());
+          return maybe_size_t{};
+        })
+    );
+    if (!stored_size) {
+      co_return false;
+    }
+
+    // the size of a clone is also kept in the SnapSet of its head
+    ghobject_t head{oid};
+    head.hobj = oid.hobj.get_head();
+    std::optional<SnapSet> snapset;
+    if (oid.hobj.is_snap()) {
+      snapset = co_await read_and_decode_attr<SnapSet>(
+        shard, coll, head, SS_ATTR);
+      if (!snapset) {
+        co_return false;
+      }
+      if (!snapset->clone_size.contains(oid.hobj.snap)) {
+        fmt::println(
+          std::cerr, "SnapSet is missing clone_size for snap {}",
+          oid.hobj.snap);
+        co_return false;
+      }
+    }
+
+    if (*stored_size == size && oi->size == size &&
+        (!snapset || snapset->clone_size.at(oid.hobj.snap) == size)) {
+      fmt::println(std::cout, "Size of object is already {}", size);
+      co_return true;
+    }
+
     ceph::os::Transaction txn;
-    txn.truncate(cid, oid, size);
+    if (*stored_size != size) {
+      txn.truncate(cid, oid, size);
+      // the digest does not match the modified data
+      oi->clear_data_digest();
+    }
+    oi->size = size;
+    ceph::bufferlist oi_bl;
+    encode(*oi, oi_bl, -1);  // using full features
+    txn.setattr(cid, oid, OI_ATTR, oi_bl);
+    if (snapset) {
+      snapset->clone_size[oid.hobj.snap] = size;
+      ceph::bufferlist ss_bl;
+      encode(*snapset, ss_bl);
+      txn.setattr(cid, head, SS_ATTR, ss_bl);
+    }
 
     co_await store->get_sharded_store().do_transaction(coll, std::move(txn));
     co_await store->get_sharded_store().flush(coll);
