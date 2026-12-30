@@ -792,7 +792,7 @@ PGBackend::write_iertr::future<> PGBackend::write(
   return seastar::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::write_same(
+PGBackend::write_iertr::future<> PGBackend::write_same(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
@@ -807,7 +807,10 @@ PGBackend::interruptible_future<> PGBackend::write_same(
   if (op.writesame.data_length == 0 ||
       len % op.writesame.data_length != 0 ||
       op.writesame.data_length != osd_op.indata.length()) {
-    throw crimson::osd::invalid_argument();
+    return crimson::ct_error::invarg::make();
+  }
+  if (!is_offset_and_length_valid(op.writesame.offset, len)) {
+    return crimson::ct_error::file_too_large::make();
   }
   // Repeat the pattern into one buffer. Appending osd_op.indata again and
   // again adds a buffer::ptr per repetition. A seastar packet holds at most
