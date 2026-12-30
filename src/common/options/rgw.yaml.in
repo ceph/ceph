@@ -5641,16 +5641,16 @@ options:
 - name: rgw_nsfs_gpfs_lwe_locking
   type: bool
   level: advanced
-  desc: Use GPFS LWE for cluster-wide version and bucket metadata locking (experimental)
+  desc: Use GPFS LWE rights for version and bucket metadata locking (experimental)
   long_desc: >
     When enabled, versioned object operations (PUT, DELETE with version
     demote/promote) and writes of a bucket's metadata (its attributes
     and bucket info, under the bucket's .bucket_meta_lock) use GPFS
     Lightweight Event (LWE) exclusive rights for locking instead of
-    Linux OFD locks.  LWE rights are coordinated
-    by the GPFS token manager across all nodes mounting the filesystem,
-    which is required for correctness when multiple RGW gateways share
-    a GPFS filesystem.  OFD locks only serialize within a single kernel.
+    Linux OFD locks.  Both exclude gateways on other nodes that mount the
+    filesystem, as GPFS coordinates OFD locks between its nodes too, so
+    this is not required when multiple RGW gateways share a GPFS
+    filesystem.
     Requires libdmapi.so for DMAPI handle conversion.  Falls back to
     OFD locks when disabled, when LWE/DMAPI symbols are unavailable,
     or when LWE operations fail at runtime.

@@ -372,7 +372,8 @@ public:
   /* acquire an exclusive lock for versioned object operations.
    * lock_fd is an open fd on the .versions/.lock file.
    *
-   * POSIX: OFD write lock (per-fd, single-node).
+   * POSIX: OFD write lock (per-fd).  On GPFS it excludes other
+   *   nodes too.
    * GPFS/LWE: cluster-wide exclusive right via the GPFS token
    *   manager, falling back to OFD on failure.
    *

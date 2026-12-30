@@ -1422,10 +1422,10 @@ std::unique_ptr<GPFSStrategy> GPFSStrategy::try_create(
   /* LWE cluster-wide locking.
    *
    * GPFS Lightweight Events (LWE) provide cluster-wide exclusive
-   * access rights coordinated by the GPFS token manager.  Unlike
-   * OFD/POSIX locks which only serialize within a single kernel,
-   * LWE rights are enforced across all nodes mounting the same
-   * GPFS filesystem — required for multi-gateway deployments.
+   * access rights coordinated by the GPFS token manager.  They are
+   * an alternative to OFD locks, which GPFS enforces across all
+   * nodes mounting the filesystem as well (see OFDLockHandle), and
+   * not required for multi-gateway deployments.
    *
    * We dlopen libdmapi.so for dm_fd_to_handle/dm_handle_free
    * (converts an fd to the opaque DMAPI handle that LWE APIs

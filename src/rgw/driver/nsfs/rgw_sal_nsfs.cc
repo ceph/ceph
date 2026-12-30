@@ -200,8 +200,8 @@ static constexpr int NSFS_VERSION_RETRIES = 5;
 static const std::string VERSIONS_LOCKFILE = ".versions/.lock";
 
 /* version locking is now handled by FSStrategy::version_lock(),
- * which returns an RAII VersionLockHandle — OFD on POSIX,
- * LWE cluster-wide right on GPFS. */
+ * which returns an RAII VersionLockHandle — an OFD lock, or an
+ * LWE right on GPFS with rgw_nsfs_gpfs_lwe_locking. */
 
 const std::string mp_ns = "multipart";
 /* Object naming -- the file name for a key, its inverse, the bucket

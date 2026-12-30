@@ -38,8 +38,9 @@ number of attributes an object carries.
 - **`gpfs_lwe_create_session` / `request_right` / `release_right` /
   `destroy_session`** -- cluster-wide locking.
   `FSStrategy::version_lock()` returns an RAII handle:  an OFD lock on
-  POSIX, an LWE right on GPFS.  A file lock does not span nodes, and
-  NooBaa binds no cluster-wide primitive.
+  POSIX, and on GPFS an LWE right where `rgw_nsfs_gpfs_lwe_locking` is
+  set.  The OFD lock spans the nodes of GPFS as well (measured
+  2026-12-30;  `flock(2)` does not).  NooBaa binds none of these.
 
 ## Bound only by NooBaa
 
