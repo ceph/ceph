@@ -1,0 +1,162 @@
+rule_files:
+  - ../prometheus_alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: CephNFSTargetDown firing, multi-instance, and recovery
+    interval: 1m
+    input_series:
+      - series: 'up{cluster="mycluster",instance="ceph-node-00",job="nfs"}'
+        values: '0+0x4 1+0x5'
+      - series: 'up{cluster="mycluster",instance="ceph-node-01",job="nfs"}'
+        values: '1+0x9'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: CephNFSTargetDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: CephNFSTargetDown
+        exp_alerts:
+          - exp_labels:
+              cluster: mycluster
+              instance: ceph-node-00
+              job: nfs
+              severity: critical
+              type: ceph_default
+            exp_annotations:
+              summary: NFS-Ganesha metrics target ceph-node-00 is down on cluster mycluster
+              description: Prometheus cannot scrape the NFS-Ganesha metrics endpoint on ceph-node-00 for more than 1 minute. Check the NFS daemon status and monitoring configuration.
+      - eval_time: 5m
+        alertname: CephNFSTargetDown
+        exp_alerts: []
+
+  - name: CephNFSTargetDown missing target does not fire
+    interval: 1m
+    input_series:
+      - series: 'up{cluster="mycluster",instance="ceph-node-00",job="ceph"}'
+        values: '1+0x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CephNFSTargetDown
+        exp_alerts: []
+
+  - name: CephNFSRestarted detects uptime reset and ignores new deployment
+    interval: 1m
+    input_series:
+      - series: 'ganesha_uptime_seconds{cluster="mycluster",instance="ceph-node-00",job="nfs"}'
+        values: '0+60x20'
+      - series: 'ganesha_uptime_seconds{cluster="mycluster",instance="ceph-node-01",job="nfs"}'
+        values: '60 120 180 240 0 60 120 180 240 300 360 420 480 540 600 660 720 780 840 900'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CephNFSRestarted
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: CephNFSRestarted
+        exp_alerts:
+          - exp_labels:
+              cluster: mycluster
+              instance: ceph-node-01
+              job: nfs
+              severity: warning
+              type: ceph_default
+            exp_annotations:
+              summary: NFS-Ganesha daemon on ceph-node-01 restarted on cluster mycluster
+              description: NFS-Ganesha uptime on ceph-node-01 reset within the last 10 minutes, indicating a daemon restart or crash.
+      - eval_time: 16m
+        alertname: CephNFSRestarted
+        exp_alerts: []
+
+  - name: CephNFSHighOpErrorRate fires on server errors, ignores benign statuses, and recovers
+    interval: 1m
+    input_series:
+      - series: 'nfsv4__op_count{cluster="mycluster",instance="ceph-node-00",job="nfs",op="WRITE",status="NFS4ERR_IO"}'
+        values: '0+120x12 1440+0x10'
+      - series: 'nfsv4__op_count{cluster="mycluster",instance="ceph-node-01",job="nfs",op="LOOKUP",status="NFS4ERR_NOENT"}'
+        values: '0+600x22'
+      - series: 'nfsv4__op_count{cluster="mycluster",instance="ceph-node-01",job="nfs",op="OPEN",status="NFS4ERR_ACCESS"}'
+        values: '0+600x22'
+      - series: 'nfsv4__op_count{cluster="mycluster",instance="ceph-node-01",job="nfs",op="READ",status="NFS4_OK"}'
+        values: '0+600x22'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CephNFSHighOpErrorRate
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: CephNFSHighOpErrorRate
+        exp_alerts:
+          - exp_labels:
+              cluster: mycluster
+              instance: ceph-node-00
+              severity: warning
+              type: ceph_default
+            exp_annotations:
+              summary: High NFSv4 server error rate on ceph-node-00 on cluster mycluster
+              description: "NFS-Ganesha on ceph-node-00 has exceeded 1 server-side NFSv4 errors/sec over the last 5 minutes (current: 2.00/s)."
+      - eval_time: 18m
+        alertname: CephNFSHighOpErrorRate
+        exp_alerts: []
+
+  - name: CephNFSHighOpLatency fires above 100ms, ignores idle and below-threshold, and recovers
+    interval: 1m
+    input_series:
+      # ceph-node-00: 150ms avg (9000ms / 60 ops per min) for 12m, then 20ms avg (1200ms / 60 ops per min)
+      - series: 'nfsv4__op_latency_sum{cluster="mycluster",instance="ceph-node-00",job="nfs",op="READ",status="NFS4_OK"}'
+        values: '0+9000x12 108000+1200x10'
+      - series: 'nfsv4__op_latency_count{cluster="mycluster",instance="ceph-node-00",job="nfs",op="READ",status="NFS4_OK"}'
+        values: '0+60x22'
+      # ceph-node-01: 50ms avg (3000ms / 60 ops per min)
+      - series: 'nfsv4__op_latency_sum{cluster="mycluster",instance="ceph-node-01",job="nfs",op="READ",status="NFS4_OK"}'
+        values: '0+3000x22'
+      - series: 'nfsv4__op_latency_count{cluster="mycluster",instance="ceph-node-01",job="nfs",op="READ",status="NFS4_OK"}'
+        values: '0+60x22'
+      # ceph-node-02: idle workload (0 ops)
+      - series: 'nfsv4__op_latency_sum{cluster="mycluster",instance="ceph-node-02",job="nfs",op="READ",status="NFS4_OK"}'
+        values: '0+0x22'
+      - series: 'nfsv4__op_latency_count{cluster="mycluster",instance="ceph-node-02",job="nfs",op="READ",status="NFS4_OK"}'
+        values: '0+0x22'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CephNFSHighOpLatency
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: CephNFSHighOpLatency
+        exp_alerts:
+          - exp_labels:
+              cluster: mycluster
+              instance: ceph-node-00
+              severity: warning
+              type: ceph_default
+            exp_annotations:
+              summary: High NFSv4 operation latency on ceph-node-00 on cluster mycluster
+              description: "Average NFSv4 operation latency on ceph-node-00 has exceeded 100 ms over the last 5 minutes (current: 150.00 ms)."
+      - eval_time: 18m
+        alertname: CephNFSHighOpLatency
+        exp_alerts: []
+
+  - name: CephNFSLockWaitersHigh fires above threshold, respects boundary, and recovers
+    interval: 1m
+    input_series:
+      - series: 'locks__count{cluster="mycluster",instance="ceph-node-00",job="nfs",lock_type="waiters"}'
+        values: '15+0x8 0+0x5'
+      - series: 'locks__count{cluster="mycluster",instance="ceph-node-01",job="nfs",lock_type="waiters"}'
+        values: '10+0x13'
+      - series: 'locks__count{cluster="mycluster",instance="ceph-node-01",job="nfs",lock_type="holders"}'
+        values: '50+0x13'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CephNFSLockWaitersHigh
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CephNFSLockWaitersHigh
+        exp_alerts:
+          - exp_labels:
+              cluster: mycluster
+              instance: ceph-node-00
+              severity: warning
+              type: ceph_default
+            exp_annotations:
+              summary: High NFS lock contention on ceph-node-00 on cluster mycluster
+              description: "NFS-Ganesha on ceph-node-00 has more than 10 lock waiters for 5 minutes (current: 15)."
+      - eval_time: 10m
+        alertname: CephNFSLockWaitersHigh
+        exp_alerts: []

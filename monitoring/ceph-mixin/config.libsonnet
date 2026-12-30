@@ -28,5 +28,10 @@
     HWTempDIMMWarning: 80,
     HWTempProcessorWarning: 80,
     HWTempNVMeWarning: 70,
+    //
+    // Provisional NFS alert thresholds (require workload calibration)
+    NFSHighOpErrorRate: 1,
+    NFSHighOpLatencyMs: 100,
+    NFSHighLockWaiters: 10,
   },
 }

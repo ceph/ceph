@@ -1253,5 +1253,60 @@
         },
       ],
     },
+    {
+      name: 'nfs',
+      rules: [
+        {
+          alert: 'CephNFSTargetDown',
+          'for': '1m',
+          expr: 'up{job="nfs"} == 0',
+          labels: { severity: 'critical', type: 'ceph_default' },
+          annotations: {
+            summary: 'NFS-Ganesha metrics target {{ $labels.instance }} is down%(cluster)s' % $.MultiClusterSummary(),
+            description: 'Prometheus cannot scrape the NFS-Ganesha metrics endpoint on {{ $labels.instance }} for more than 1 minute. Check the NFS daemon status and monitoring configuration.',
+          },
+        },
+        {
+          alert: 'CephNFSRestarted',
+          'for': '0m',
+          expr: 'resets(ganesha_uptime_seconds{job="nfs"}[10m]) > 0',
+          labels: { severity: 'warning', type: 'ceph_default' },
+          annotations: {
+            summary: 'NFS-Ganesha daemon on {{ $labels.instance }} restarted%(cluster)s' % $.MultiClusterSummary(),
+            description: 'NFS-Ganesha uptime on {{ $labels.instance }} reset within the last 10 minutes, indicating a daemon restart or crash.',
+          },
+        },
+        {
+          alert: 'CephNFSHighOpErrorRate',
+          'for': '5m',
+          expr: 'sum by (cluster, instance) (rate(nfsv4__op_count{status=~"NFS4ERR_IO|NFS4ERR_SERVERFAULT|NFS4ERR_RESOURCE|NFS4ERR_STALE|NFS4ERR_DELAY"}[5m])) > %.2f' % [$._config.NFSHighOpErrorRate],
+          labels: { severity: 'warning', type: 'ceph_default' },
+          annotations: {
+            summary: 'High NFSv4 server error rate on {{ $labels.instance }}%(cluster)s' % $.MultiClusterSummary(),
+            description: 'NFS-Ganesha on {{ $labels.instance }} has exceeded %(NFSHighOpErrorRate)d server-side NFSv4 errors/sec over the last 5 minutes (current: {{ $value | printf "%%.2f" }}/s).' % $._config,
+          },
+        },
+        {
+          alert: 'CephNFSHighOpLatency',
+          'for': '5m',
+          expr: '(sum by (cluster, instance) (rate(nfsv4__op_latency_sum[5m])) / sum by (cluster, instance) (rate(nfsv4__op_latency_count[5m]))) > %.2f' % [$._config.NFSHighOpLatencyMs],
+          labels: { severity: 'warning', type: 'ceph_default' },
+          annotations: {
+            summary: 'High NFSv4 operation latency on {{ $labels.instance }}%(cluster)s' % $.MultiClusterSummary(),
+            description: 'Average NFSv4 operation latency on {{ $labels.instance }} has exceeded %(NFSHighOpLatencyMs)d ms over the last 5 minutes (current: {{ $value | printf "%%.2f" }} ms).' % $._config,
+          },
+        },
+        {
+          alert: 'CephNFSLockWaitersHigh',
+          'for': '5m',
+          expr: 'sum by (cluster, instance) (locks__count{lock_type="waiters"}) > %.2f' % [$._config.NFSHighLockWaiters],
+          labels: { severity: 'warning', type: 'ceph_default' },
+          annotations: {
+            summary: 'High NFS lock contention on {{ $labels.instance }}%(cluster)s' % $.MultiClusterSummary(),
+            description: 'NFS-Ganesha on {{ $labels.instance }} has more than %(NFSHighLockWaiters)d lock waiters for 5 minutes (current: {{ $value }}).' % $._config,
+          },
+        },
+      ],
+    },
   ],
 }

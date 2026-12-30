@@ -1165,3 +1165,50 @@ groups:
           oid: "1.3.6.1.4.1.50495.1.2.1.15.2"
           severity: "warning"
           type: "ceph_default"
+  - name: "nfs"
+    rules:
+      - alert: "CephNFSTargetDown"
+        annotations:
+          description: "Prometheus cannot scrape the NFS-Ganesha metrics endpoint on {{ $labels.instance }} for more than 1 minute. Check the NFS daemon status and monitoring configuration."
+          summary: "NFS-Ganesha metrics target {{ $labels.instance }} is down on cluster {{ $labels.cluster }}"
+        expr: "up{job=\"nfs\"} == 0"
+        for: "1m"
+        labels:
+          severity: "critical"
+          type: "ceph_default"
+      - alert: "CephNFSRestarted"
+        annotations:
+          description: "NFS-Ganesha uptime on {{ $labels.instance }} reset within the last 10 minutes, indicating a daemon restart or crash."
+          summary: "NFS-Ganesha daemon on {{ $labels.instance }} restarted on cluster {{ $labels.cluster }}"
+        expr: "resets(ganesha_uptime_seconds{job=\"nfs\"}[10m]) > 0"
+        for: "0m"
+        labels:
+          severity: "warning"
+          type: "ceph_default"
+      - alert: "CephNFSHighOpErrorRate"
+        annotations:
+          description: "NFS-Ganesha on {{ $labels.instance }} has exceeded 1 server-side NFSv4 errors/sec over the last 5 minutes (current: {{ $value | printf \"%.2f\" }}/s)."
+          summary: "High NFSv4 server error rate on {{ $labels.instance }} on cluster {{ $labels.cluster }}"
+        expr: "sum by (cluster, instance) (rate(nfsv4__op_count{status=~\"NFS4ERR_IO|NFS4ERR_SERVERFAULT|NFS4ERR_RESOURCE|NFS4ERR_STALE|NFS4ERR_DELAY\"}[5m])) > 1.00"
+        for: "5m"
+        labels:
+          severity: "warning"
+          type: "ceph_default"
+      - alert: "CephNFSHighOpLatency"
+        annotations:
+          description: "Average NFSv4 operation latency on {{ $labels.instance }} has exceeded 100 ms over the last 5 minutes (current: {{ $value | printf \"%.2f\" }} ms)."
+          summary: "High NFSv4 operation latency on {{ $labels.instance }} on cluster {{ $labels.cluster }}"
+        expr: "(sum by (cluster, instance) (rate(nfsv4__op_latency_sum[5m])) / sum by (cluster, instance) (rate(nfsv4__op_latency_count[5m]))) > 100.00"
+        for: "5m"
+        labels:
+          severity: "warning"
+          type: "ceph_default"
+      - alert: "CephNFSLockWaitersHigh"
+        annotations:
+          description: "NFS-Ganesha on {{ $labels.instance }} has more than 10 lock waiters for 5 minutes (current: {{ $value }})."
+          summary: "High NFS lock contention on {{ $labels.instance }} on cluster {{ $labels.cluster }}"
+        expr: "sum by (cluster, instance) (locks__count{lock_type=\"waiters\"}) > 10.00"
+        for: "5m"
+        labels:
+          severity: "warning"
+          type: "ceph_default"
