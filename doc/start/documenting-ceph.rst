@@ -85,13 +85,13 @@ this, you must:
 
    .. prompt:: bash $
 
-    sudo yum install git
+    sudo dnf install git
 
    In CentOS/RHEL, run the following command:
 
    .. prompt:: bash $
 
-    sudo yum install git
+    sudo dnf install git
 
 #. Make sure that your ``.gitconfig`` file has been configured to include your
    name and email address:
@@ -257,12 +257,7 @@ source tree, so it reports most of them as broken.  Use ``:ref:`` or
 ``:doc:`` to link to other pages in this documentation.
 
 Running ``admin/build-doc`` creates a ``build-doc`` directory under
-``ceph``.  You may need to create a directory under ``ceph/build-doc`` for
-Javadoc file output:
-
-.. prompt:: bash $
-
-    mkdir -p output/html/api/libcephfs-java/javadoc
+``ceph``.
 
 The build script ``build-doc`` produces output partially consisting of errors
 and warnings.  You MUST fix errors in documents you modified before committing
@@ -319,14 +314,14 @@ required:
     </td><td><h3>Fedora</h3>
 
 - gcc
-- python-devel
-- python-pip
-- python-docutils
-- python-jinja2
-- python-pygments
-- python-sphinx
+- python3-devel
+- python3-pip
+- python3-docutils
+- python3-jinja2
+- python3-pygments
+- python3-sphinx
 - libxml2-devel
-- libxslt1-devel
+- libxslt-devel
 - doxygen
 - graphviz
 - ant
@@ -337,14 +332,14 @@ required:
     </td><td><h3>CentOS/RHEL</h3>
 
 - gcc
-- python-devel
-- python-pip
-- python-docutils
-- python-jinja2
-- python-pygments
-- python-sphinx
-- libxml2-dev
-- libxslt1-dev
+- python3-devel
+- python3-pip
+- python3-docutils
+- python3-jinja2
+- python3-pygments
+- python3-sphinx
+- libxml2-devel
+- libxslt-devel
 - doxygen
 - graphviz
 - ant
@@ -359,7 +354,7 @@ distributions, run the following commands:
 
 .. prompt:: bash $
 
-    sudo apt-get install gcc python-dev python3-pip libxml2-dev libxslt-dev doxygen graphviz ant ditaa
+    sudo apt-get install gcc python3-dev python3-pip libxml2-dev libxslt1-dev doxygen graphviz ant ditaa
     sudo apt-get install python3-sphinx python3-venv cython3
 
 For Fedora distributions, run the following commands:
@@ -480,7 +475,7 @@ For Fedora/CentOS/RHEL, execute:
 
 .. prompt:: bash $
 
-    sudo yum install gitk git-gui
+    sudo dnf install gitk git-gui
 
 Then, execute:
 
