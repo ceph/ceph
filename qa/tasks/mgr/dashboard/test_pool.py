@@ -433,4 +433,6 @@ class PoolTest(DashboardTestCase):
             'used_profiles': JObj({}, allow_unknown=True),
             'nodes': JList(JObj({}, allow_unknown=True)),
             'ec_optimizations_default': bool,
+            'require_min_compat_client': str,
+            'require_osd_release': str,
         }))
