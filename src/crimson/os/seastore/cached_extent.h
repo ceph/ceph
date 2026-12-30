@@ -33,6 +33,7 @@ using CachedExtentRef = boost::intrusive_ptr<CachedExtent>;
 class SegmentedAllocator;
 class TransactionManager;
 class ExtentPlacementManager;
+class ObjectDataHandler;
 
 // #define DEBUG_CACHED_EXTENT_REF
 #ifdef DEBUG_CACHED_EXTENT_REF
@@ -44,16 +45,44 @@ void intrusive_ptr_release(CachedExtent *);
 
 // Note: BufferSpace::to_full_ptr() also creates extent ptr.
 
-inline ceph::bufferptr create_extent_ptr_rand(extent_len_t len) {
-  assert(is_aligned(len, CEPH_PAGE_SIZE));
-  assert(len > 0);
+inline ceph::bufferptr create_extent_ptr_uninit(extent_len_t len) {
+  // ceph_assert_always, not assert: the teuthology builds that exercise this
+  // are RelWithDebInfo with -DNDEBUG, so a plain assert() is compiled out and
+  // a violation here becomes a silently misaligned or zero-length extent
+  // buffer instead of a diagnosable abort.
+  ceph_assert_always(is_aligned(len, CEPH_PAGE_SIZE));
+  ceph_assert_always(len > 0);
   return ceph::bufferptr(alloc_dma_or_page_aligned(len));
 }
 
+inline ceph::bufferptr create_extent_ptr_rand(extent_len_t len) {
+  return create_extent_ptr_uninit(len);
+}
+
 inline ceph::bufferptr create_extent_ptr_zero(extent_len_t len) {
-  auto bp = create_extent_ptr_rand(len);
+  auto bp = create_extent_ptr_uninit(len);
   bp.zero();
   return bp;
+}
+
+/**
+ * invalidate_bptr_crc
+ *
+ * Drop the crc32c that ceph::buffer caches inside the raw.
+ *
+ * A raw can carry a crc32c computed by bufferlist::crc32c(): msgr2 does it
+ * for every received segment, and the journal does it for records.  Writing
+ * through ptr::c_str() bypasses the invalidation that ptr::copy_in() performs,
+ * so a later crc32c() over a bufferlist referencing the same range would
+ * return the stale value -- a peer would reject the reply with "bad segment
+ * crc".
+ *
+ * buffer::ptr offers no direct accessor for this; zeroing an empty range
+ * invalidates the raw's cached crc and memsets nothing.
+ */
+inline void invalidate_bptr_crc(ceph::bufferptr &bp) {
+  ceph_assert_always(bp.length() > 0);
+  bp.zero(0, 0, true /* crc_reset */);
 }
 
 template <typename T>
@@ -490,24 +519,14 @@ public:
     return true;
   }
 
+  /// Make this fresh extent a copy of [o, o + get_length()) of e.
   void rewrite(Transaction &t, CachedExtent &e, extent_len_t o, bool may_modify) {
-    assert(is_initial_pending());
-    assert(e.is_valid());
-    if (e.is_stable()) {
-      set_prior_instance(&e);
-    } else {
-      assert(e.has_mutation());
-      set_prior_instance(e.prior_instance);
-    }
+    rewrite_init(e);
     e.get_bptr().copy_out(
       o,
       get_length(),
-      get_bptr().c_str());
-    set_modify_time(e.get_modify_time());
-    if (!may_modify) {
-      set_last_committed_crc(e.get_last_committed_crc());
-    }
-    on_rewrite(t, e, o);
+      get_mutable_bptr().c_str());
+    rewrite_fini(t, e, o, may_modify);
   }
 
   /**
@@ -754,6 +773,27 @@ public:
   virtual const bufferptr &get_bptr() const {
     assert(ptr.has_value());
     return *ptr;
+  }
+
+  /**
+   * get_mutable_bptr
+   *
+   * Like get_bptr(), but for callers that are about to write through
+   * c_str().  Every in-place write to an extent that may have adopted an
+   * externally owned buffer must go through this rather than get_bptr(), so
+   * that the sharing check in prepare_inplace_modify() cannot be forgotten.
+   *
+   * Non-data extents (btree nodes, root blocks, ...) never adopt and keep
+   * using get_bptr(): their duplicate_for_write() already deep copies, and
+   * the copy-on-write below would call on_set_bptr() on them, re-pointing
+   * layout buffers that live iterators may still refer to.
+   */
+  virtual bufferptr &get_mutable_bptr() {
+    // CachedExtent::get_bptr(), not the virtual one: prepare_inplace_modify()
+    // operates on `ptr`, and a subclass overriding get_bptr() may return a
+    // view of the data instead.  Such a subclass must override this too.
+    prepare_inplace_modify();
+    return CachedExtent::get_bptr();
   }
 
   /// Compare by paddr
@@ -1199,6 +1239,107 @@ protected:
     on_set_bptr();
   }
 
+  /// rewrite() around installing the data
+  void rewrite_init(CachedExtent &e) {
+    ceph_assert_always(is_initial_pending());
+    ceph_assert_always(e.is_valid());
+    if (e.is_stable()) {
+      set_prior_instance(&e);
+    } else {
+      ceph_assert_always(e.has_mutation());
+      set_prior_instance(e.prior_instance);
+    }
+  }
+  void rewrite_fini(
+      Transaction &t, CachedExtent &e, extent_len_t o, bool may_modify) {
+    set_modify_time(e.get_modify_time());
+    if (!may_modify) {
+      set_last_committed_crc(e.get_last_committed_crc());
+    }
+    // on_rewrite() reads the data back (e.g. FixedKVNode refreshes its node
+    // meta), so it must run after the data has been installed
+    on_rewrite(t, e, o);
+  }
+
+  /**
+   * prepare_inplace_modify
+   *
+   * Makes this extent's buffer safe to write through in place.  Callers get
+   * here via get_mutable_bptr(); do not call it directly.
+   *
+   * An extent's raw may be shared with holders that still read it -- the
+   * bufferlist a read reply was built from and handed to the messenger, a
+   * bufferlist some caller appended our bufferptr to.  Seastore never adopts
+   * foreign memory into an extent (see populate_extent_bptr() and
+   * alloc_and_copy_data_extents()), but it does hand extent memory out, and
+   * which of those holders are still alive cannot be tracked from either side
+   * of the sharing, so decide from the raw's refcount:
+   *
+   * - if anybody other than the known holders references the raw, copy the
+   *   data into a private buffer first (copy-on-write) so that they do not
+   *   see it change under them;
+   * - otherwise write in place, but drop the crc32c cached in the raw, which
+   *   a bare write through c_str() would leave stale.  See
+   *   invalidate_bptr_crc().
+   *
+   * Note that refcounting is per-raw while aliasing is per-range, so this is
+   * conservative: N extents carved out of one large write buffer occupy
+   * disjoint ranges yet all share a refcount, and modifying any of them
+   * copies.  Extents loaded from disk own their raw outright (nref == 1), so
+   * the steady-state in-place overwrite path is unaffected.
+   *
+   * A mutation pending extent deliberately shares the raw with its prior
+   * instance (see the share_buffer_t constructor): modifying the data in
+   * place is how the prior receives the new data.  Those two count as one
+   * holder, and on copy the new buffer is installed in both.  This only
+   * applies while has_mutation() -- CachedExtent::rewrite() also sets
+   * prior_instance on a fresh extent, and there committing does not hand the
+   * buffer to the prior, so the prior is an ordinary foreign holder.
+   */
+  void prepare_inplace_modify() {
+    // not get_bptr(): it is virtual, and a subclass may return a view of the
+    // data (e.g. ObjectDataBlock with pending overwrites) rather than the
+    // buffer which is going to be modified
+    if (!ptr.has_value() || ptr->length() == 0) {
+      // partially loaded (BufferSpace buffers are private), or the root
+      return;
+    }
+    auto &bp = *ptr;
+    CachedExtent *prior = nullptr;
+    if (has_mutation() &&
+        prior_instance &&
+        prior_instance->ptr &&
+        prior_instance->ptr->c_str() == bp.c_str() &&
+        prior_instance->ptr->length() == bp.length()) {
+      prior = prior_instance.get();
+    }
+    const int known_holders = prior ? 2 : 1;
+    if (bp.raw_nref() > known_holders) {
+      // Copying installs a new buffer via set_bptr(), which calls
+      // on_set_bptr().  For a btree/omap/log node that re-points the layout
+      // pointers its accessors and any live iterator are built on, so taking
+      // this branch for a non-data extent corrupts whoever is mid-traversal.
+      //
+      // No non-data extent should get here: a fresh one comes from
+      // create_extent_ptr_zero() with nref == 1, and a mutation pending one
+      // shares its raw only with its prior instance, which is counted above.
+      // That is an argument, not a guarantee, and the failure mode if it is
+      // wrong is silent corruption surfacing much later in unrelated code --
+      // so check it for real rather than with an assert() that -DNDEBUG
+      // deletes from exactly the builds where this has bitten us.
+      ceph_assert_always(
+        get_extent_category(get_type()) == data_category_t::DATA);
+      auto nbp = create_extent_ptr_uninit(bp.length());
+      bp.copy_out(0, bp.length(), nbp.c_str());
+      if (prior) {
+        prior->set_bptr(nbp);
+      }
+      set_bptr(std::move(nbp));
+    } else {
+      invalidate_bptr_crc(bp);
+    }
+  }
+
   /**
    * maybe_generate_relative
    *
@@ -1267,6 +1408,7 @@ protected:
 
   friend class crimson::os::seastore::SegmentedAllocator;
   friend class crimson::os::seastore::TransactionManager;
+  friend class crimson::os::seastore::ObjectDataHandler;
   friend class crimson::os::seastore::ExtentPlacementManager;
   friend class LBAMapping;
   friend class ::btree_lba_manager_test;
