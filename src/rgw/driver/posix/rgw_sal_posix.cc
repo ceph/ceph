@@ -2152,6 +2152,7 @@ int POSIXBucket::rename(const DoutPrefixProvider* dpp, optional_yield y, Object*
 {
   int ret;
   posix::Directory* dst_dir = dir->get_parent();
+  posix::VersionsLock vlock;
 
   info.bucket.name = target_obj->get_key().get_oid();
   ns.reset();
@@ -2164,7 +2165,13 @@ int POSIXBucket::rename(const DoutPrefixProvider* dpp, optional_yield y, Object*
       ldpp_dout(dpp, 0) << "ERROR: could not open target obj " << to->get_name() << dendl;
       return ret;
     }
-    dst_dir = static_cast<posix::Directory *>(to->get_fsent());
+    auto* vdir = static_cast<posix::VersionedDirectory *>(to->get_fsent());
+    ret = vdir->lock(dpp, /*create=*/true, vlock);
+    if (ret < 0) {
+      return ret;
+    }
+    dst_dir = vdir;
+    return dir->rename(dpp, null_yield, dst_dir, get_fname());
   }
 
   return dir->rename(dpp, y, dst_dir, get_fname());
@@ -2229,6 +2236,16 @@ int POSIXObject::delete_object(const DoutPrefixProvider* dpp,
 
   bool update_cur_version = false;
   std::string remove_ver_id = ent->get_instance();
+
+  /* Until the listing cache has the change too, as POSIXObject::link_temp_file() */
+  posix::VersionsLock vlock;
+  if (ent->get_type() == posix::ObjectType::VERSIONED) {
+    ret = vd_ent->lock(dpp, /*create=*/remove_ver_id.empty(), vlock);
+    if (ret < 0) {
+      return ret;
+    }
+    y = null_yield;
+  }
 
   std::unique_ptr<posix::FSEnt> old_cur_ent;
   // The cur version exists
@@ -2809,7 +2826,12 @@ int POSIXObject::set_cur_version(const DoutPrefixProvider *dpp)
   }
   posix::VersionedDirectory* vdir = static_cast<posix::VersionedDirectory*>(ent.get());
   std::unique_ptr<posix::FSEnt> child;
-  int ret = vdir->get_ent(dpp, null_yield, get_fname(true), std::string(), child);
+  posix::VersionsLock vlock;
+  int ret = vdir->lock(dpp, /*create=*/false, vlock);
+  if (ret < 0) {
+    return ret;
+  }
+  ret = vdir->get_ent(dpp, null_yield, get_fname(true), std::string(), child);
   if (ret < 0) {
     return ret;
   }
@@ -2966,7 +2988,18 @@ int POSIXObject::open(const DoutPrefixProvider* dpp, bool create, bool temp_file
 int POSIXObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y, bool excl)
 {
   std::string temp_fname = gen_temp_fname();
-  int ret = ent->link_temp_file(dpp, y, temp_fname, excl);
+  int ret = 0;
+  /* Until the listing cache has the change too:  a version that a delete
+   * takes meanwhile is not to be added again after it */
+  posix::VersionsLock vlock;
+  if (ent->get_type() == posix::ObjectType::VERSIONED) {
+    ret = static_cast<posix::VersionedDirectory*>(ent.get())->lock(
+        dpp, /*create=*/true, vlock);
+    if (ret < 0) {
+      return ret;
+    }
+  }
+  ret = ent->link_temp_file(dpp, y, temp_fname, excl);
   if (ret < 0)
     return ret;
 
@@ -3949,7 +3982,16 @@ int POSIXMultipartUpload::complete(const DoutPrefixProvider *dpp,
     return ret;
   }
 
+  posix::VersionsLock vlock;
   if (sb->versioned()) {
+    if (auto* ent = to->get_fsent();
+        ent && (ent->get_type() == posix::ObjectType::VERSIONED)) {
+      ret = static_cast<posix::VersionedDirectory*>(ent)->lock(
+          dpp, /*create=*/false, vlock);
+      if (ret < 0) {
+        return ret;
+      }
+    }
     ret = to->set_cur_version(dpp);
     if (ret < 0) {
       return ret;

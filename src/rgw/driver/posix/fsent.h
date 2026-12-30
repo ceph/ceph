@@ -518,11 +518,35 @@ public:
   virtual int fill_cache(const DoutPrefixProvider* dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags) override;
 };
 
+/* The lock of a key's versions, VersionedDirectory::lock()'s.  A flock(2) of
+ * the directory that holds them, which goes with the directory when the last
+ * version is deleted.  Threads wait for it, so nothing yields while it is
+ * held:  the one to resume the holder could be waiting too. */
+class VersionsLock {
+  int fd{-1};
+  bool* held{nullptr};	/* VersionedDirectory::locked */
+
+public:
+  VersionsLock() = default;
+  VersionsLock(const VersionsLock&) = delete;
+  VersionsLock& operator=(const VersionsLock&) = delete;
+  ~VersionsLock() { release(); }
+
+  int take(int dir_fd, bool& locked);
+  void release();
+};
+
 class VersionedDirectory : public Directory {
 protected:
   std::string instance_id;
   std::unique_ptr<FSEnt> cur_version;
   bool cur_is_dm{false};
+  bool locked{false};	/* by a VersionsLock */
+
+  int open_dir(const DoutPrefixProvider* dpp, bool create, bool* made);
+  int open_cur_version(const DoutPrefixProvider* dpp);
+  int copy_version(const DoutPrefixProvider* dpp, optional_yield y,
+                   VersionedDirectory* dest, const std::string& dst_name);
 
 public:
   VersionedDirectory(std::string _name, Directory* _parent, CephContext* _ctx) : Directory(_name, _parent, _ctx)
@@ -554,6 +578,7 @@ public:
   virtual ObjectType get_type() override { return ObjectType::VERSIONED; };
   virtual int create(const DoutPrefixProvider *dpp, bool* existed = nullptr, bool temp_file = false) override;
   virtual int open(const DoutPrefixProvider *dpp) override;
+  virtual int close() override;
   virtual int stat(const DoutPrefixProvider *dpp, bool force = false) override;
   virtual int read_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& attrs) override;
   virtual int write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& attrs, Attrs* extra_attrs) override;
@@ -564,7 +589,14 @@ public:
   virtual std::string get_cur_version() override;
   virtual std::string get_instance() override { return instance_id; };
   std::string get_new_instance();
-  int remove_symlink(const DoutPrefixProvider *dpp, optional_yield y, std::string match = "");
+  /* Take the lock that every change of the key's versions, or of the link to
+   * the current one, is made under.  This directory is open then, and the one
+   * that the key has:  where a delete of the last version has removed it, it
+   * is made again with `create`, `made` telling so, and -ENOENT without.
+   * Under a lock taken here before, which goes on, nothing is done. */
+  int lock(const DoutPrefixProvider* dpp, bool create, VersionsLock& lock,
+           bool* made = nullptr);
+  bool is_cur_version(const std::string& name);
   int add_file(const DoutPrefixProvider *dpp, std::unique_ptr<FSEnt>&& file, bool* existed = nullptr, bool temp_file = false);
   int add_delete_marker(const DoutPrefixProvider* dpp, optional_yield y, std::unique_ptr<File>& marker, const std::string &name);
   FSEnt* get_cur_version_ent() { return cur_version.get(); };

@@ -3043,6 +3043,305 @@ TEST_F(POSIXVerObjectTest, CopyVersion)
   EXPECT_EQ(sf::read_symlink(ops), vfname1);
 }
 
+/* Versions of one key written and deleted all at once:  no write or delete
+ * fails, and every version whose write succeeded is there until its own
+ * delete. */
+class POSIXVersionsAtOnceTest : public POSIXVerObjectTest {
+protected:
+  std::mutex m;
+  std::map<std::string, int> failed;
+  std::atomic<int> writes{0}, lost{0};
+  const std::string key{"key"};
+
+  void count(const char* what, int r) {
+    std::lock_guard l(m);
+    ++failed[fmt::format("{} {}", what, r)];
+  }
+
+  std::unique_ptr<rgw::sal::Bucket> open_bucket() {
+    std::unique_ptr<rgw::sal::Bucket> b;
+    EXPECT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &b,
+				  null_yield), 0);
+    b->get_info().flags |= BUCKET_VERSIONED;
+    return b;
+  }
+
+  /* the version written, or none */
+  std::string put(rgw::sal::Bucket* b) {
+    ++writes;
+    auto obj = b->get_object(rgw_obj_key(key));
+    obj->gen_rand_obj_instance_name();
+    auto writer = driver->get_atomic_writer(env->dpp, null_yield, obj.get(),
+					    acl_owner, nullptr, 0, "put",
+					    rgw::sal::no_authenticated_user);
+    int r = writer->prepare(null_yield);
+    if (r < 0) {
+      count("prepare", r);
+      return {};
+    }
+    bufferlist bl;
+    bl.append("body");
+    if ((r = writer->process(std::move(bl), 0)) < 0 ||
+	(r = writer->process({}, 4)) < 0) {
+      count("process", r);
+      return {};
+    }
+    Attrs attrs;
+    add_attr(attrs, ATTR1, ATTR1);
+    add_attr(attrs, RGW_ATTR_ETAG, "etag");
+    add_attr(attrs, RGW_ATTR_ACL, "");
+    ceph::real_time mtime;
+    std::string etag;
+    req_context rctx{env->dpp, null_yield, nullptr};
+    r = writer->complete(4, etag, &mtime, real_time(), attrs, std::nullopt,
+			 real_time(), nullptr, nullptr, nullptr, nullptr,
+			 nullptr, rctx, 0);
+    if (r < 0) {
+      count("complete", r);
+      return {};
+    }
+    return obj->get_instance();
+  }
+
+  bool there(const std::string& version) {
+    return sf::exists(bp / "root" / testname / key /
+		      ("_%3A" + version + "_" + key));
+  }
+
+  void del(rgw::sal::Bucket* b, const std::string& version) {
+    lost += !there(version);
+    auto obj = b->get_object(rgw_obj_key(key, version));
+    auto op = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    if (const int r = op->delete_obj(env->dpp, null_yield, 0); r < 0) {
+      count("delete", r);
+    }
+  }
+
+  /* the versions listed are those on disk */
+  void expect_listed() {
+    std::set<std::string> listed, on_disk;
+    auto b = open_bucket();
+    rgw::sal::Bucket::ListParams params;
+    params.list_versions = true;
+    rgw::sal::Bucket::ListResults results;
+    ASSERT_EQ(b->list(env->dpp, params, 100000, results, null_yield), 0);
+    for (const auto& e : results.objs) {
+      listed.insert("_%3A" + e.key.instance + "_" + key);
+    }
+    const auto dir = bp / "root" / testname / key;
+    if (sf::exists(dir)) {
+      for (const auto& e : sf::directory_iterator(dir)) {
+	if (!e.is_symlink()) {
+	  on_disk.insert(e.path().filename());
+	}
+      }
+    }
+    std::vector<std::string> gone, unlisted;
+    std::set_difference(listed.begin(), listed.end(), on_disk.begin(),
+			on_disk.end(), std::back_inserter(gone));
+    std::set_difference(on_disk.begin(), on_disk.end(), listed.begin(),
+			listed.end(), std::back_inserter(unlisted));
+    EXPECT_EQ(gone.size(), 0u) << "listed, and not on disk";
+    EXPECT_EQ(unlisted.size(), 0u) << "on disk, and not listed, of "
+				   << on_disk.size();
+  }
+
+  void run(int writers, bool own_deletes, int deleters) {
+    const auto until = std::chrono::steady_clock::now() +
+      std::chrono::seconds(2);
+    std::mutex qm;
+    std::vector<std::string> q;
+    std::vector<std::thread> threads;
+    for (int w = 0; w < writers; ++w) {
+      threads.emplace_back([&] {
+	auto b = open_bucket();
+	while (std::chrono::steady_clock::now() < until) {
+	  const auto v = put(b.get());
+	  if (v.empty()) {
+	    continue;
+	  }
+	  if (own_deletes) {
+	    del(b.get(), v);
+	  } else {
+	    std::lock_guard l(qm);
+	    q.push_back(v);
+	  }
+	}
+      });
+    }
+    for (int d = 0; d < deleters; ++d) {
+      threads.emplace_back([&] {
+	auto b = open_bucket();
+	while (std::chrono::steady_clock::now() < until) {
+	  std::vector<std::string> now;
+	  {
+	    std::lock_guard l(qm);
+	    now.swap(q);
+	  }
+	  for (const auto& v : now) {
+	    del(b.get(), v);
+	  }
+	}
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    for (const auto& v : q) {
+      lost += !there(v);
+    }
+    EXPECT_GT(writes, 0);
+    EXPECT_EQ(lost, 0) << "of " << writes << " versions were gone";
+    expect_listed();
+    for (const auto& [what, n] : failed) {
+      ADD_FAILURE() << n << " failed:  " << what << ", of " << writes
+		    << " writes";
+    }
+  }
+};
+
+TEST_F(POSIXVersionsAtOnceTest, WritersOnly)
+{
+  run(4, false, 0);
+}
+
+TEST_F(POSIXVersionsAtOnceTest, AWriterBesideADeleter)
+{
+  run(1, false, 1);
+}
+
+TEST_F(POSIXVersionsAtOnceTest, WritersThatDeleteTheirOwn)
+{
+  run(4, true, 0);
+}
+
+TEST_F(POSIXVersionsAtOnceTest, AReaderAlwaysFindsAVersion)
+{
+  auto kept = open_bucket();
+  ASSERT_FALSE(put(kept.get()).empty());
+  std::atomic<bool> stop{false};
+  std::atomic<int> reads{0};
+  std::thread reader([&] {
+    auto b = open_bucket();
+    while (!stop) {
+      auto obj = b->get_object(rgw_obj_key(key));
+      auto op = obj->get_read_op(rgw::sal::no_authenticated_user);
+      ++reads;
+      if (const int r = op->prepare(null_yield, env->dpp); r < 0) {
+	count("read", r);
+      }
+    }
+  });
+  std::thread timer([&] {
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    stop = true;
+  });
+  run(2, true, 0);
+  timer.join();
+  reader.join();
+  EXPECT_GT(reads, 0);
+  for (const auto& [what, n] : failed) {
+    ADD_FAILURE() << n << " failed:  " << what << ", of " << reads << " reads";
+  }
+}
+
+TEST_F(POSIXVersionsAtOnceTest, CompletionsThatDeleteTheirOwn)
+{
+  std::atomic<int> uploads{0};
+  const auto until = std::chrono::steady_clock::now() +
+    std::chrono::seconds(2);
+  std::vector<std::thread> threads;
+  for (int w = 0; w < 4; ++w) {
+    threads.emplace_back([&] {
+      auto b = open_bucket();
+      while (std::chrono::steady_clock::now() < until) {
+	++writes;
+	auto upload = b->get_multipart_upload(
+	  key, rgw::sal::no_authenticated_user,
+	  fmt::format("c0ffee{}", uploads.fetch_add(1)));
+	rgw_placement_rule placement;
+	Attrs attrs;
+	int r = upload->init(env->dpp, null_yield, acl_owner, placement, attrs);
+	if (r < 0) {
+	  count("init", r);
+	  continue;
+	}
+	auto writer = upload->get_writer(env->dpp, null_yield, nullptr,
+					 acl_owner, &placement, 1, "part",
+					 rgw::sal::no_authenticated_user);
+	bufferlist bl;
+	bl.append(std::string(64, 'x'));
+	ceph::real_time mtime;
+	req_context rctx{env->dpp, null_yield, nullptr};
+	const std::string etag{"part-00001"};
+	if ((r = writer->prepare(null_yield)) < 0 ||
+	    (r = writer->process(std::move(bl), 0)) < 0 ||
+	    (r = writer->process({}, 64)) < 0 ||
+	    (r = writer->complete(64, etag, &mtime, real_time(), attrs,
+				  std::nullopt, real_time(), nullptr, nullptr,
+				  nullptr, nullptr, nullptr, rctx, 0)) < 0) {
+	  count("part", r);
+	  continue;
+	}
+	std::map<int, std::string> parts{{1, etag}};
+	std::list<rgw_obj_index_key> remove_objs;
+	bool compressed = false;
+	RGWCompressionInfo cs_info;
+	auto obj = b->get_object(rgw_obj_key(key));
+	off_t ofs{0};
+	uint64_t accounted{0};
+	std::string tag;
+	ACLOwner own = acl_owner;
+	rgw::sal::MultipartUpload::prefix_map_t processed;
+	r = upload->complete(env->dpp, null_yield, get_pointer(env->cct), parts,
+			     remove_objs, accounted, compressed, cs_info, ofs,
+			     tag, own, 0, obj.get(), processed);
+	if (r < 0) {
+	  count("completion", r);
+	  continue;
+	}
+	del(b.get(), obj->get_instance());
+      }
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  EXPECT_EQ(lost, 0) << "of " << writes << " versions were gone";
+  for (const auto& [what, n] : failed) {
+    ADD_FAILURE() << n << " failed:  " << what << ", of " << writes;
+  }
+}
+
+TEST_F(POSIXVersionsAtOnceTest, TheNewestVersionLeftIsCurrent)
+{
+  auto b = open_bucket();
+  std::vector<std::string> versions;
+  const auto write = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      versions.push_back(put(b.get()));
+      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+  };
+  write(60);
+  /* leaves room among the old for the new */
+  for (int i = 0; i < 20; ++i) {
+    del(b.get(), versions[i * 2]);
+    versions[i * 2].clear();
+  }
+  std::erase(versions, std::string{});
+  write(20);
+  int wrong = 0;
+  const auto total = versions.size();
+  while (versions.size() > 1) {
+    del(b.get(), versions.back());
+    versions.pop_back();
+    wrong += sf::read_symlink(bp / "root" / testname / key / key) !=
+      sf::path("_%3A" + versions.back() + "_" + key);
+  }
+  EXPECT_EQ(wrong, 0) << "of " << total << " versions left another current";
+}
+
 class POSIXVerMPObjectTest : public POSIXVerObjectTest {
 protected:
   std::unique_ptr<rgw::sal::MultipartUpload> upload;
