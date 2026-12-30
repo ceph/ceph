@@ -14933,6 +14933,185 @@ TEST_F(NSFSBucketTest, APruneReadsADirectoryPastItsFirstRead)
       << "a directory of links was not read to its end";
 }
 
+/* A prune that finds an object leaves the directory as it was:  the
+ * temporary names in it may be writes that are being published, and the
+ * links are the filesystem client's.  They come before the object here
+ * where a directory lists in the order its entries were made. */
+TEST_F(NSFSBucketTest, APruneOfADirectoryInUseRemovesNothing)
+{
+  const sf::path d = bucket_path() / "dir1";
+  sf::create_directories(d);
+  std::vector<sf::path> there;
+  for (int i = 0; i < 40; ++i) {
+    there.push_back(d / fmt::format("{}7@another_{:016x}_{}",
+				    nsfs::TMP_LINK_PREFIX, i * 7919, i));
+    write_file(there.back(), "being written");
+    there.push_back(d / fmt::format("link-{}", i));
+    sf::create_symlink("nowhere", there.back());
+  }
+  write_file(d / "content", "content");
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "dir1/gone",
+	     "gone", "text/plain");
+  auto obj = bucket->get_object(rgw_obj_key("dir1/gone"));
+  auto op = obj->get_delete_op(rgw::sal::no_authenticated_user);
+  ASSERT_EQ(op->delete_obj(env->dpp, null_yield, 0), 0);
+  EXPECT_FALSE(sf::exists(d / "gone"));
+  EXPECT_EQ(read_all(d / "content"), "content");
+  size_t gone = 0;
+  for (const auto& p : there) {
+    gone += !sf::exists(sf::symlink_status(p));
+  }
+  EXPECT_EQ(gone, 0u) << "of " << there.size();
+}
+
+/* A temporary name that was made just now is a write being published:  the
+ * prune leaves it and its directory, also with nothing else there.  It does
+ * not keep a bucket that is deleted. */
+TEST_F(NSFSBucketTest, AWriteBeingPublishedKeepsItsDirectory)
+{
+  const sf::path d = bucket_path() / "dir1";
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "dir1/gone",
+	     "gone", "text/plain");
+  const sf::path temp = d / nsfs::temp_name(nsfs::TMP_LINK_PREFIX);
+  write_file(temp, "being written");
+  auto obj = bucket->get_object(rgw_obj_key("dir1/gone"));
+  auto op = obj->get_delete_op(rgw::sal::no_authenticated_user);
+  ASSERT_EQ(op->delete_obj(env->dpp, null_yield, 0), 0);
+  EXPECT_FALSE(sf::exists(d / "gone"));
+  EXPECT_TRUE(sf::exists(temp));
+
+  sf::remove_all(d);
+  write_file(bucket_path() / nsfs::temp_name(nsfs::TMP_LINK_PREFIX), "left");
+  EXPECT_EQ(bucket->remove(env->dpp, false, null_yield,
+			   rgw::sal::no_authenticated_user), 0);
+  EXPECT_FALSE(sf::exists(bucket_path()));
+}
+
+/* Four writers, each writing an object of a directory and deleting it, all at
+ * once:  the delete of the last one there takes the directory, with its
+ * parent, and no write fails for it.  Each `write` returns the key that it
+ * wrote, or an error. */
+class NSFSPruneBesideWritesTest : public NSFSBucketTest {
+protected:
+  static constexpr uint32_t VERSIONS = BUCKET_VERSIONED;
+
+  int put(rgw::sal::Bucket* b, rgw::sal::Object* obj) {
+    auto writer = driver->get_atomic_writer(env->dpp, null_yield, obj,
+					    acl_owner, nullptr, 0, "put",
+					    rgw::sal::no_authenticated_user);
+    int r = writer->prepare(null_yield);
+    if (r < 0) {
+      return r;
+    }
+    bufferlist bl;
+    bl.append("body");
+    if ((r = writer->process(std::move(bl), 0)) < 0 ||
+	(r = writer->process({}, 4)) < 0) {
+      return r;
+    }
+    Attrs attrs;
+    add_attr(attrs, RGW_ATTR_ACL, "");
+    ceph::real_time mtime;
+    std::string etag;
+    req_context rctx{env->dpp, null_yield, nullptr};
+    return writer->complete(4, etag, &mtime, real_time(), attrs, std::nullopt,
+			    real_time(), nullptr, nullptr, nullptr, nullptr,
+			    nullptr, rctx, 0);
+  }
+
+  using Write = std::function<int(rgw::sal::Bucket*, rgw::sal::Object*)>;
+
+  void run(uint32_t flags, const Write& write) {
+    std::mutex m;
+    std::map<int, int> failed;
+    std::atomic<int> writes{0}, lost{0};
+    std::vector<std::thread> threads;
+    const auto until = std::chrono::steady_clock::now() +
+      std::chrono::seconds(2);
+    for (int w = 0; w < 4; ++w) {
+      threads.emplace_back([&, w] {
+	std::unique_ptr<rgw::sal::Bucket> b;
+	ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &b,
+				      null_yield), 0);
+	b->get_info().flags |= flags;
+	const auto key = fmt::format("dir1/sub/w{}", w);
+	while (std::chrono::steady_clock::now() < until) {
+	  auto obj = b->get_object(rgw_obj_key(key));
+	  const int r = write(b.get(), obj.get());
+	  ++writes;
+	  if (r < 0) {
+	    std::lock_guard l(m);
+	    ++failed[r];
+	    continue;
+	  }
+	  if (!flags) {
+	    lost += !sf::exists(bucket_path() / key);
+	  }
+	  auto del = b->get_object(rgw_obj_key(key, obj->get_instance()));
+	  auto op = del->get_delete_op(rgw::sal::no_authenticated_user);
+	  EXPECT_EQ(op->delete_obj(env->dpp, null_yield, 0), 0);
+	}
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    EXPECT_GT(writes, 0);
+    EXPECT_EQ(lost, 0) << "of " << writes << " objects were not there";
+    for (const auto& [r, n] : failed) {
+      ADD_FAILURE() << n << " of " << writes << " writes failed with " << r;
+    }
+  }
+};
+
+TEST_F(NSFSPruneBesideWritesTest, NoPutFails)
+{
+  run(0, [this](auto* b, auto* obj) { return put(b, obj); });
+}
+
+TEST_F(NSFSPruneBesideWritesTest, NoPutOfAVersionFails)
+{
+  run(VERSIONS, [this](auto* b, auto* obj) { return put(b, obj); });
+}
+
+TEST_F(NSFSPruneBesideWritesTest, NoCopyFails)
+{
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "source",
+	     "body", "text/plain");
+  run(0, [this](auto* b, auto* obj) {
+    auto src = b->get_object(rgw_obj_key("source"));
+    Attrs attrs;
+    add_attr(attrs, RGW_ATTR_ACL, "");
+    std::string etag, tag;
+    return src->copy_object(
+      acl_owner, rgw_user(), rgw::sal::no_authenticated_user, nullptr,
+      rgw_zone_id(), obj, b, b, rgw_placement_rule(), nullptr, nullptr,
+      nullptr, nullptr, false, nullptr, nullptr, ATTRSMOD_NONE, false, attrs,
+      RGWObjCategory::Main, 0, boost::none, nullptr, &tag, &etag, nullptr,
+      nullptr, nullptr, env->dpp, null_yield);
+  });
+}
+
+TEST_F(NSFSPruneBesideWritesTest, NoMultipartCompletionFails)
+{
+  std::atomic<int> uploads{0};
+  run(0, [this, &uploads](auto* b, auto* obj) {
+    const auto name = obj->get_name();
+    auto upload = b->get_multipart_upload(
+      name, rgw::sal::no_authenticated_user,
+      fmt::format("c0ffee{}", uploads.fetch_add(1)));
+    rgw_placement_rule placement;
+    Attrs attrs;
+    int r = upload->init(env->dpp, null_yield, acl_owner, placement, attrs);
+    if (r < 0) {
+      return r;
+    }
+    std::map<int, std::string> etags;
+    etags[1] = write_mp_part(upload.get(), acl_owner, &placement, 1, "body");
+    return complete_mp(b, upload.get(), acl_owner.id, name, etags);
+  });
+}
+
 /* An upload in progress does not keep its bucket, and deleting the
  * bucket aborts it, as RADOS does (check_bucket_empty(),
  * RadosBucket::remove()).  The control is the same bucket with an

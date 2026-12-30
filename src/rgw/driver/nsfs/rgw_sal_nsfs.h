@@ -586,6 +586,13 @@ public:
   virtual int stat(const DoutPrefixProvider *dpp, bool force = false) override;
   int stat_open(const DoutPrefixProvider* dpp);
   virtual int remove(const DoutPrefixProvider* dpp, optional_yield y, bool delete_children) override;
+  /* remove() of a key's directory after a delete in it, which another
+   * request may be writing to:  -ENOTEMPTY if one is */
+  int prune(const DoutPrefixProvider* dpp, optional_yield y);
+private:
+  int remove_dir(const DoutPrefixProvider* dpp, optional_yield y,
+		 bool delete_children, bool writes_keep_it);
+public:
   template <typename F>
     int for_each(const DoutPrefixProvider* dpp, const F& func);
   virtual int rename(const DoutPrefixProvider* dpp, optional_yield y, Directory* dst_dir, std::string dst_name);
@@ -804,6 +811,14 @@ int resolve_path(const DoutPrefixProvider* dpp,
                  std::string& leaf_name,
                  const FSIdentity& id,
                  const AccessStrategy* model);
+
+/* Open the directories of `dir_chain`, each in the one before, again by
+ * their names, and make those that are gone.  The delete of the last object
+ * of a directory removes it, also while a write holds it open.  The entries
+ * stay, so what points at one as its parent goes on.  1 if one is another
+ * directory now, 0 if none is, or -errno. */
+int remake_dirs(const DoutPrefixProvider* dpp, CephContext* cct,
+		const std::vector<std::unique_ptr<Directory>>& dir_chain);
 
 /* Resolve a client's S3 key to its path:  the one way a key reaches the
  * tree.  `key_path` is the key's on-disk name (object_name()).
@@ -3076,6 +3091,10 @@ public:
 
   int stat_fsio_view(const DoutPrefixProvider* dpp, struct stat* st,
 		     Attrs* attrs, uint32_t flags) override;
+
+  /* the directories that this object is in, where a delete removed them
+   * under a write;  nsfs::remake_dirs() */
+  int remake_dirs(const DoutPrefixProvider* dpp);
 
   /* resolve this object's parent directory, opening the chain from the
    * bucket root;  see the definition for why ent->get_parent() will not

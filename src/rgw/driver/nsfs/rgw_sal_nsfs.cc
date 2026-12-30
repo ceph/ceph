@@ -2015,9 +2015,24 @@ version_lock_recovering(const DoutPrefixProvider* dpp, NSFSDriver* driver,
 			const nsfs::FSIdentity& id,
 			int* recovery_ret = nullptr)
 {
-  auto vlock = driver->get_fs_strategy()->version_lock(
-    dpp, open_versions_lockfile(dpp, parent_fd, id,
-				driver->get_access_strategy()));
+  std::unique_ptr<VersionLockHandle> vlock;
+  for (int attempt = 1;; ++attempt) {
+    const int lfd = open_versions_lockfile(dpp, parent_fd, id,
+					   driver->get_access_strategy());
+    vlock = driver->get_fs_strategy()->version_lock(dpp, lfd);
+    /* A delete that emptied the directory removed the lock file with
+     * .versions/, holding it:  who waited for it has the lock of a file
+     * that nobody else opens.  Take that of the one there now. */
+    struct statx held, there;
+    if ((lfd < 0) || (attempt >= NSFS_VERSION_RETRIES) ||
+	(nsfs::statx(lfd, "", AT_EMPTY_PATH, STATX_INO, &held) < 0) ||
+	((nsfs::statx(parent_fd, VERSIONS_LOCKFILE.c_str(),
+		      AT_SYMLINK_NOFOLLOW, STATX_INO, &there) == 0) ?
+	 (held.stx_ino == there.stx_ino) : (errno != ENOENT))) {
+      break;
+    }
+    vlock.reset();
+  }
   if (recovery_ret) {
     *recovery_ret = 0;
   }
@@ -2460,16 +2475,30 @@ int resolve_key_path(const DoutPrefixProvider* dpp,
   return ret;
 }
 
-int resolve_path(const DoutPrefixProvider* dpp,
-                 Directory* root,
-                 const std::string& key_path,
-                 bool create_dirs,
-                 CephContext* cct,
-                 std::vector<std::unique_ptr<Directory>>& dir_chain,
-                 Directory*& leaf_dir,
-                 std::string& leaf_name,
-                 const FSIdentity& id,
-                 const AccessStrategy* model)
+/* How often an operation starts again where the delete of the last object of
+ * a directory removed the directory meanwhile. */
+static constexpr int PRUNED_RETRIES = 20;
+
+/* Before trying again:  at once at first, and then after up to 2 ms, for a
+ * removal that is still going on. */
+static void wait_for_prune(int attempt)
+{
+  if (attempt > 2) {
+    struct timespec ts = {0, attempt * 100000L};
+    nanosleep(&ts, nullptr);
+  }
+}
+
+static int walk_path(const DoutPrefixProvider* dpp,
+                     Directory* root,
+                     const std::string& key_path,
+                     bool create_dirs,
+                     CephContext* cct,
+                     std::vector<std::unique_ptr<Directory>>& dir_chain,
+                     Directory*& leaf_dir,
+                     std::string& leaf_name,
+                     const FSIdentity& id,
+                     const AccessStrategy* model)
 {
   leaf_dir = root;
   leaf_name = key_path;
@@ -2508,6 +2537,103 @@ int resolve_path(const DoutPrefixProvider* dpp,
 
   leaf_name = key_path.substr(pos);
   return 0;
+}
+
+int resolve_path(const DoutPrefixProvider* dpp,
+                 Directory* root,
+                 const std::string& key_path,
+                 bool create_dirs,
+                 CephContext* cct,
+                 std::vector<std::unique_ptr<Directory>>& dir_chain,
+                 Directory*& leaf_dir,
+                 std::string& leaf_name,
+                 const FSIdentity& id,
+                 const AccessStrategy* model)
+{
+  const size_t had = dir_chain.size();
+  for (int attempt = 1;; ++attempt) {
+    const int ret = walk_path(dpp, root, key_path, create_dirs, cct, dir_chain,
+			      leaf_dir, leaf_name, id, model);
+    /* a directory found or just made, and gone with the next step */
+    if (!create_dirs || (ret != -ENOENT) || (attempt >= PRUNED_RETRIES)) {
+      return ret;
+    }
+    dir_chain.resize(had);
+    wait_for_prune(attempt);
+  }
+}
+
+int remake_dirs(const DoutPrefixProvider* dpp, CephContext* cct,
+		const std::vector<std::unique_ptr<Directory>>& dir_chain)
+{
+  int remade = 0;
+  for (const auto& d : dir_chain) {
+    /* held while the name is opened again, so that a directory made
+     * meanwhile cannot have its inode number */
+    const int was = (d->get_fd() < 0) ? -1
+      : ::fcntl(d->get_fd(), F_DUPFD_CLOEXEC, 0);
+    auto close_was = make_scope_guard([was] {
+      if (was >= 0) {
+	::close(was);
+      }
+    });
+    d->close();
+    int ret = d->open(dpp);
+    if (ret == -ENOENT) {
+      /* its name is of more than one directory where they were opened as
+       * one (resolve_key_path()) */
+      std::vector<std::unique_ptr<Directory>> made;
+      Directory* leaf_dir;
+      std::string leaf_name;
+      ret = resolve_path(dpp, d->get_parent(), d->get_name() + "/",
+			 /*create_dirs=*/true, cct, made, leaf_dir, leaf_name,
+			 d->get_identity(), d->get_access_model());
+      if (ret == 0) {
+	ret = d->open(dpp);
+      }
+    }
+    if (ret < 0) {
+      return ret;
+    }
+    struct statx before, now;
+    if (nsfs::statx(d->get_fd(), "", AT_EMPTY_PATH, STATX_INO | STATX_NLINK,
+		    &now) < 0) {
+      return -errno;
+    }
+    if (now.stx_nlink == 0) {
+      return -ENOENT;	/* being removed:  the name goes after the directory */
+    }
+    if ((was < 0) ||
+	(nsfs::statx(was, "", AT_EMPTY_PATH, STATX_INO, &before) < 0) ||
+	(before.stx_ino != now.stx_ino)) {
+      remade = 1;
+    }
+  }
+  return remade;
+}
+
+/* `step`, which writes in the last of a key's directories, again where a
+ * prune took the directory from under it.  `remake` is remake_dirs() of
+ * them.  In a directory that was removed, ext4 fails an O_TMPFILE with
+ * EPERM, and a cluster filesystem may fail with ESTALE. */
+template <typename Step, typename Remake>
+static int past_prunes(const Step& step, const Remake& remake)
+{
+  for (int attempt = 1;; ++attempt) {
+    const int ret = step();
+    if (((ret != -ENOENT) && (ret != -EPERM) && (ret != -ESTALE)) ||
+	(attempt >= PRUNED_RETRIES)) {
+      return ret;
+    }
+    int again;
+    do {
+      wait_for_prune(attempt);
+      again = remake();		/* -ENOENT:  gone again on the way */
+    } while ((again == -ENOENT) && (++attempt < PRUNED_RETRIES));
+    if (again <= 0) {
+      return ret;		/* the directory is there:  not that */
+    }
+  }
 }
 
 } // namespace nsfs
@@ -3027,7 +3153,8 @@ static const char* absent_log_prefix(int err)
 
 static int delete_directory(int parent_fd, const char* dname, bool delete_children,
 		     const DoutPrefixProvider* dpp,
-		     const nsfs::ReservedNames& rn);
+		     const nsfs::ReservedNames& rn,
+		     bool writes_keep_it = false);
 
 /* The entries of the directory open on `fd`, which this takes and
  * closes, read with getdents64(2).
@@ -3091,6 +3218,24 @@ private:
  * the name may already identify a replacement. */
 static constexpr int DIRECTORY_ALREADY_REMOVED = 1;
 
+/* Is `name` a temporary name that a write or a delete still needs?  One is
+ * there for the moment between a link and a rename, so one older than this
+ * was left by a gateway that stopped. */
+static bool is_temp_in_use(int dir_fd, std::string_view name)
+{
+  static constexpr int64_t IN_USE_SECS = 60;
+  if (!name.starts_with(nsfs::TMP_LINK_PREFIX) &&
+      !name.starts_with(nsfs::UNLINK_TMP_PREFIX)) {
+    return false;
+  }
+  struct statx stx;
+  if (nsfs::statx(dir_fd, std::string(name).c_str(), AT_SYMLINK_NOFOLLOW,
+		  STATX_CTIME, &stx) < 0) {
+    return errno == ENOENT;	/* renamed into place since it was read */
+  }
+  return (::time(nullptr) - stx.stx_ctime.tv_sec) < IN_USE_SECS;
+}
+
 /* Everything in the directory open on `dir_fd`, which this takes, and
  * not the directory itself:  delete_directory() is this and the
  * directory's removal from its parent.  Apart because a bucket in the
@@ -3099,15 +3244,48 @@ static constexpr int DIRECTORY_ALREADY_REMOVED = 1;
 static int delete_directory_entries(int dir_fd, const char* dname,
 				    bool delete_children,
 				    const DoutPrefixProvider* dpp,
-				    const nsfs::ReservedNames& rn)
+				    const nsfs::ReservedNames& rn,
+				    bool writes_keep_it = false)
 {
   int ret;
   DirEntries dir(dir_fd, delete_children);
   const struct dirent64* entry;
 
-  while ((entry = dir.next()) != nullptr) {
+  auto remove_entry = [&](const char* name) -> int {
     struct statx stx;
+    int ret = nsfs::statx(dir_fd, name, AT_SYMLINK_NOFOLLOW, STATX_ALL, &stx);
+    if (ret < 0) {
+      ret = errno;
+      ldpp_dout_fmt(dpp, removal_log_level(ret), "{}could not stat object {}: "
+						 "{}", removal_log_prefix(ret),
+						 name, cpp_strerror(ret));
+      return -ret;
+    }
 
+    if (S_ISDIR(stx.stx_mode)) {
+      /* Recurse */
+      return delete_directory(dir_fd, name, true, dpp, rn);
+    }
+
+    /* Otherwise, unlink */
+    ret = unlinkat(dir_fd, name, 0);
+    if (ret < 0) {
+      ret = errno;
+      ldpp_dout_fmt(dpp, removal_log_level(ret), "{}could not remove file {}: "
+						 "{}", removal_log_prefix(ret),
+						 name, cpp_strerror(ret));
+      return -ret;
+    }
+    return 0;
+  };
+
+  /* Scaffolding is removed with the directory;  content blocks the
+   * removal unless the caller asked to recurse.  See entry_is_content.
+   * So nothing is removed before all of it is read:  in a directory that
+   * stays, a temporary name may be a write that is being published. */
+  std::vector<std::string> scaffolding;
+
+  while ((entry = dir.next()) != nullptr) {
     if ((entry->d_name[0] == '.' && entry->d_name[1] == '\0') ||
         (entry->d_name[0] == '.' && entry->d_name[1] == '.' &&
          entry->d_name[2] == '\0')) {
@@ -3115,42 +3293,18 @@ static int delete_directory_entries(int dir_fd, const char* dname,
       continue;
     }
 
-    /* scaffolding is removed with the directory;  content blocks the
-     * removal unless the caller asked to recurse.  See entry_is_content. */
-    if (!delete_children && entry_is_content(dir_fd, entry->d_name, rn)) {
-      return -ENOTEMPTY;
-    }
-
-    ret = nsfs::statx(dir_fd, entry->d_name, AT_SYMLINK_NOFOLLOW, STATX_ALL,
-		      &stx);
-    if (ret < 0) {
-      ret = errno;
-      ldpp_dout_fmt(dpp, removal_log_level(ret), "{}could not stat object {}: "
-						 "{}", removal_log_prefix(ret),
-						 entry->d_name,
-						 cpp_strerror(ret));
-      return -ret;
-    }
-
-    if (S_ISDIR(stx.stx_mode)) {
-      /* Recurse */
-      ret = delete_directory(dir_fd, entry->d_name, true, dpp, rn);
-      if (ret < 0) {
-        return ret;
+    if (!delete_children) {
+      if (entry_is_content(dir_fd, entry->d_name, rn) ||
+	  (writes_keep_it && is_temp_in_use(dir_fd, entry->d_name))) {
+	return -ENOTEMPTY;
       }
-
+      scaffolding.emplace_back(entry->d_name);
       continue;
     }
 
-    /* Otherwise, unlink */
-    ret = unlinkat(dir_fd, entry->d_name, 0);
+    ret = remove_entry(entry->d_name);
     if (ret < 0) {
-      ret = errno;
-      ldpp_dout_fmt(dpp, removal_log_level(ret), "{}could not remove file {}: "
-						 "{}", removal_log_prefix(ret),
-						 entry->d_name,
-						 cpp_strerror(ret));
-      return -ret;
+      return ret;
     }
   }
   if (dir.error() == -ENOENT) {
@@ -3163,12 +3317,22 @@ static int delete_directory_entries(int dir_fd, const char* dname,
 					       dname, cpp_strerror(ret));
     return -ret;
   }
+  for (const auto& name : scaffolding) {
+    /* a .versions/ may have got a version since */
+    if (entry_is_content(dir_fd, name, rn)) {
+      return -ENOTEMPTY;
+    }
+    ret = remove_entry(name.c_str());
+    if ((ret < 0) && (ret != -ENOENT)) {
+      return ret;
+    }
+  }
   return 0;
 }
 
 static int delete_directory(int parent_fd, const char* dname, bool delete_children,
 		     const DoutPrefixProvider* dpp,
-		     const nsfs::ReservedNames& rn)
+		     const nsfs::ReservedNames& rn, bool writes_keep_it)
 {
   int ret;
   int dir_fd = openat(parent_fd, dname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -3180,7 +3344,8 @@ static int delete_directory(int parent_fd, const char* dname, bool delete_childr
 						  dname, cpp_strerror(dir_fd));
     return -dir_fd;
   }
-  ret = delete_directory_entries(dir_fd, dname, delete_children, dpp, rn);
+  ret = delete_directory_entries(dir_fd, dname, delete_children, dpp, rn,
+				 writes_keep_it);
   if (ret == DIRECTORY_ALREADY_REMOVED) {
     return 0;
   }
@@ -4462,6 +4627,18 @@ int Directory::stat_open(const DoutPrefixProvider* dpp)
 
 int Directory::remove(const DoutPrefixProvider* dpp, optional_yield y, bool delete_children)
 {
+  return remove_dir(dpp, y, delete_children, /*writes_keep_it=*/false);
+}
+
+int Directory::prune(const DoutPrefixProvider* dpp, optional_yield y)
+{
+  return remove_dir(dpp, y, /*delete_children=*/false,
+		    /*writes_keep_it=*/true);
+}
+
+int Directory::remove_dir(const DoutPrefixProvider* dpp, optional_yield y,
+			  bool delete_children, bool writes_keep_it)
+{
   /* AT_FDCWD with no parent, as FSEnt::stat() has it:  a parentless
    * directory's name is an absolute path, which is how a bucket served
    * from a stored path is built. */
@@ -4475,11 +4652,13 @@ int Directory::remove(const DoutPrefixProvider* dpp, optional_yield y, bool dele
 						RAISED_KEYDIR_CAPS,
 						[&]() -> int {
       return delete_directory(at, fname.c_str(), false, dpp,
-			      reserved_or_none(reserved_names));
+			      reserved_or_none(reserved_names),
+			      writes_keep_it);
     }, y);
   }
   return delete_directory(at, fname.c_str(), delete_children, dpp,
-			  reserved_or_none(reserved_names));
+			  reserved_or_none(reserved_names),
+			  writes_keep_it);
 }
 
 int Directory::write(int64_t ofs, bufferlist& bl, const DoutPrefixProvider* dpp,
@@ -14362,7 +14541,7 @@ int NSFSObject::delete_object(const DoutPrefixProvider* dpp,
   }
 
   for (auto it = dir_chain.rbegin(); it != dir_chain.rend(); ++it) {
-    int r = (*it)->remove(dpp, y, /*delete_children=*/false);
+    int r = (*it)->prune(dpp, y);
     if (r < 0)
       break;
   }
@@ -17190,6 +17369,11 @@ int NSFSObject::stat(const DoutPrefixProvider* dpp)
   return 0;
 }
 
+int NSFSObject::remake_dirs(const DoutPrefixProvider* dpp)
+{
+  return nsfs::remake_dirs(dpp, driver->ctx(), dir_chain);
+}
+
 int NSFSObject::make_ent(ObjectType type, bool use_version)
 {
   if (!use_version && !get_instance().empty()) {
@@ -19200,8 +19384,10 @@ int NSFSObject::copy(const DoutPrefixProvider *dpp, optional_yield y,
   if (ret < 0)
     return ret;
 
-  return ent->copy(dpp, y, dst_leaf_dir, dst_leaf_name, hints,
-		   copy_source_as_gateway());
+  return nsfs::past_prunes([&] {
+    return ent->copy(dpp, y, dst_leaf_dir, dst_leaf_name, hints,
+		     copy_source_as_gateway());
+  }, [&] { return nsfs::remake_dirs(dpp, driver->ctx(), dst_chain); });
 }
 
 void NSFSMPObj::init_gen(NSFSDriver* driver, const std::string& _oid, ACLOwner& _owner)
@@ -19944,31 +20130,42 @@ int NSFSMultipartUpload::complete(const DoutPrefixProvider *dpp,
   auto own = driver->get_bucket_cache()->own_changes.begin(pb->get_name());
 
   std::unique_ptr<VersionLockHandle> vlock;	/* until the cache has it */
-  if (versioned && leaf_fd >= 0) {
-    vlock = version_lock_recovering(dpp, driver, xattr_strategy(),
-				    target_obj->get_bucket()->get_name(),
-				    leaf_fd, identity);
+  bool demote_failed = false;
+  ret = nsfs::past_prunes([&]() -> int {
+    /* also again after a prune:  the lock was of the directory that went */
+    vlock.reset();
+    leaf_fd = leaf_dir->get_fd();
+    if (versioned && leaf_fd >= 0) {
+      vlock = version_lock_recovering(dpp, driver, xattr_strategy(),
+				      target_obj->get_bucket()->get_name(),
+				      leaf_fd, identity);
 
-    int dret = demote_current_version(dpp, driver->get_fs_strategy(),
-			   xattr_strategy(),
-				      leaf_fd, leaf_name,
-				      ver_enabled, demote, identity,
-				      driver->get_access_strategy(), y,
-				      xattr_fallback());
-    if (dret < 0) {
-      return dret;
+      demote = DemoteResult{};
+      int dret = demote_current_version(dpp, driver->get_fs_strategy(),
+					xattr_strategy(),
+					leaf_fd, leaf_name,
+					ver_enabled, demote, identity,
+					driver->get_access_strategy(), y,
+					xattr_fallback());
+      demote_failed = (dret < 0);
+      if (dret < 0) {
+	return dret;
+      }
     }
 
     /* As the authenticated user:  the assembled file leaves the uploader's
      * staging (DECISIONS.md 2026-10-23), as NooBaa's completion moves
      * it.  Under the version lock. */
-    ret = renameat_as(dpp, identity, driver->get_access_strategy(),
-		      staging_fd, assembled_name.c_str(),
-		      leaf_fd, leaf_name.c_str());
-  } else {
-    ret = renameat_as(dpp, identity, driver->get_access_strategy(),
-		      staging_fd, assembled_name.c_str(),
-		      leaf_fd, leaf_name.c_str());
+    return renameat_as(dpp, identity, driver->get_access_strategy(),
+		       staging_fd, assembled_name.c_str(),
+		       leaf_fd, leaf_name.c_str());
+  }, [&] {
+    /* .versions/ alone may have gone */
+    return nsfs::remake_dirs(dpp, driver->ctx(), dir_chain) ?:
+      int(demote_failed);
+  });
+  if (demote_failed) {
+    return ret;
   }
 
   if (ret < 0) {
@@ -20898,7 +21095,9 @@ int NSFSAtomicWriter::open_temp(optional_yield y)
   /* the write is into a temp file of its own:  a descriptor an earlier
    * read left open on this entry is closed rather than replaced */
   obj->close();
-  const int oret = obj->open(dpp, y, true, true);
+  const int oret = nsfs::past_prunes(
+    [&] { return obj->open(dpp, y, true, true); },
+    [&] { return obj->remake_dirs(dpp); });
   /* Under rgw_nsfs_exclusive_access the O_TMPFILE carries nothing until
    * complete() writes its set, nothing in this writer writes an
    * attribute on it any other way that is not noted, and nothing outside
@@ -21188,8 +21387,11 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
 
   /* versioned PUT: demote current version to .versions/ before publishing */
   std::unique_ptr<VersionLockHandle> vlock;	/* until the cache has it */
-  if (versioned) {
-    nsfs::Directory* parent = obj->get_fsent()
+  bool demote_failed = false;
+  ret = nsfs::past_prunes([&]() -> int {
+    /* also again after a prune:  the lock was of the directory that went */
+    vlock.reset();
+    nsfs::Directory* parent = (versioned && obj->get_fsent())
       ? obj->get_fsent()->get_parent() : nullptr;
     int parent_fd = -1;
 
@@ -21209,6 +21411,7 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
 				      obj->get_bucket()->get_name(),
 				      parent_fd, identity);
 
+      demote = DemoteResult{};
       int dret = demote_current_version(dpp, driver->get_fs_strategy(),
 					obj->xattr_strategy(),
 					parent_fd,
@@ -21216,16 +21419,18 @@ int NSFSAtomicWriter::complete(size_t accounted_size, const std::string& etag,
 					ver_enabled, demote, identity,
 					driver->get_access_strategy(), rctx.y,
 					obj->xattr_fallback());
+      demote_failed = (dret < 0);
       if (dret < 0) {
         return dret;
       }
-
-      ret = obj->link_temp_file(rctx.dpp, rctx.y, excl_publish);
-    } else {
-      ret = obj->link_temp_file(rctx.dpp, rctx.y, excl_publish);
     }
-  } else {
-    ret = obj->link_temp_file(rctx.dpp, rctx.y, excl_publish);
+    return obj->link_temp_file(rctx.dpp, rctx.y, excl_publish);
+  }, [&] {
+    /* .versions/ alone may have gone */
+    return obj->remake_dirs(dpp) ?: int(demote_failed);
+  });
+  if (demote_failed) {
+    return ret;
   }
 
   if (ret == -EEXIST && excl_publish) {
