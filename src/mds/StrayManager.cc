@@ -454,12 +454,49 @@ void StrayManager::queue_delayed(CDentry *dn)
   }
 }
 
+class C_IO_AdvanceDelayed : public StrayManagerIOContext {
+public:
+  explicit C_IO_AdvanceDelayed(StrayManager *sm_) : StrayManagerIOContext(sm_) {}
+  void finish(int r) override {
+    sm->advance_delayed_queued = false;
+    sm->advance_delayed();
+  }
+  void print(ostream& out) const override {
+    out << "advance_delayed_strays";
+  }
+};
+
+void StrayManager::kick_delayed()
+{
+  if (!advance_delayed_queued) {
+    advance_delayed_queued = true;
+    mds->finisher->queue(new C_IO_AdvanceDelayed(this));
+  }
+}
+
 void StrayManager::advance_delayed()
 {
   if (!started)
     return;
 
-  while (!delayed_eval_stray.empty()) {
+  // Unlinking many files queues thousands of strays, and every request
+  // waits while they are evaluated.  Do a few per turn of mds_lock, and let
+  // the finisher go on behind whoever waits for it.
+  //
+  // How often the finisher gets to it depends on what else it has to do, so
+  // do more per turn the more are waiting.  Otherwise strays may be queued
+  // faster than they are evaluated.
+  static constexpr uint64_t min_evals = 16;
+  static constexpr uint64_t backlog_turns = 128;
+  const uint64_t max_evals =
+    std::max(min_evals, num_strays_delayed / backlog_turns);
+
+  for (uint64_t n = 0; !delayed_eval_stray.empty(); ++n) {
+    if (n == max_evals) {
+      kick_delayed();
+      break;
+    }
+
     CDentry *dn = delayed_eval_stray.front();
     dn->item_stray.remove_myself();
     num_strays_delayed--;
