@@ -64,10 +64,11 @@ class FakeInventory:
 
 
 class FakeNFSServiceSpec:
-    def __init__(self, port):
+    def __init__(self, port, enable_nfs_metrics=True):
         self.monitoring_port = None
         self.monitoring_ip_addrs = None
         self.monitoring_networks = None
+        self.enable_nfs_metrics = enable_nfs_metrics
 
 
 class FakeIngressServiceSpec:
@@ -270,6 +271,54 @@ class TestServiceDiscovery:
 
         # check content
         assert cfg[0]['targets'] == ['1.2.3.4:9587']
+        assert cfg[0]['labels'] == {'instance': 'node0', 'service_name': 'nfs'}
+
+    def test_get_sd_config_nfs_metrics_disabled(self):
+        mgr = FakeMgr()
+        mgr.spec_store._specs['nfs'].spec.enable_nfs_metrics = False
+        root = Root(mgr)
+        cfg = root.get_sd_config('nfs')
+        assert cfg == []
+
+    def test_get_sd_config_nfs_missing_spec(self):
+        mgr = FakeMgr()
+        del mgr.spec_store._specs['nfs']
+        root = Root(mgr)
+        cfg = root.get_sd_config('nfs')
+        assert cfg == []
+
+    def test_get_sd_config_nfs_ports_and_colocated_services(self):
+        mgr = FakeMgr()
+        mgr.spec_store._specs['nfs.a'] = FakeSpecDescription('nfs', 9587)
+        mgr.spec_store._specs['nfs.a'].spec.monitoring_port = 9590
+        mgr.spec_store._specs['nfs.b'] = FakeSpecDescription('nfs', 9587)
+        mgr.spec_store._specs['nfs.c'] = FakeSpecDescription('nfs', 9587)
+        mgr.spec_store._specs['nfs.c'].spec.enable_nfs_metrics = False
+
+        mgr.cache.get_daemons_by_type = lambda daemon_type: [
+            FakeDaemonDescription('1.2.3.4', [2049], 'node0', 'nfs.a', 'nfs', 'a.node0.0'),
+            FakeDaemonDescription('1.2.3.4', [3049, 9588, 31312], 'node0', 'nfs.b', 'nfs', 'b.node0.0'),
+            FakeDaemonDescription('1.2.3.5', [2049, 9587, 31311], 'node1', 'nfs.b', 'nfs', 'b.node1.0'),
+            FakeDaemonDescription('1.2.3.4', [4049, 9589, 31313], 'node0', 'nfs.c', 'nfs', 'c.node0.0'),
+        ]
+
+        root = Root(mgr)
+        cfg = root.get_sd_config('nfs')
+
+        assert cfg == [
+            {
+                'targets': ['1.2.3.4:9590'],
+                'labels': {'instance': 'node0', 'service_name': 'nfs.a'},
+            },
+            {
+                'targets': ['1.2.3.4:9588'],
+                'labels': {'instance': 'node0', 'service_name': 'nfs.b'},
+            },
+            {
+                'targets': ['1.2.3.5:9587'],
+                'labels': {'instance': 'node1', 'service_name': 'nfs.b'},
+            },
+        ]
 
     def test_get_sd_config_smb(self):
         mgr = FakeMgr()
