@@ -365,8 +365,8 @@ class Module(MgrModule):
                 == {"testkey"} | existing_keys)
 
     def _self_test_perf_counters(self) -> None:
-        # osd.op is a u64 counter with PRIO_CRITICAL, so it is always above
-        # mgr_stats_threshold and every report from osd.0 carries it.
+        # osd.op is a u64 counter with PRIO_CRITICAL, so with the default
+        # mgr_stats_threshold every report from osd.0 carries it.
         path = "osd.op"
 
         schemas = self.get_unlabeled_perf_schema("osd", "0")
