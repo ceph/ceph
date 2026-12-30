@@ -57,6 +57,7 @@ set(crimson_seastore_srcs
   journal/circular_journal_space.cc
   journal.cc
   device.cc
+  device_lock.cc
   segment_manager_group.cc
   record_scanner.cc
   journal/circular_bounded_journal.cc

@@ -18,6 +18,17 @@ target_link_libraries(
   crimson-seastore)
 avoid_asan_uar_slowdown(unittest-transaction-manager)
 
+add_executable(unittest-seastore-device-lock
+  test_device_lock.cc
+  ../gtest_seastar.cc)
+add_ceph_unittest(unittest-seastore-device-lock
+  --memory 256M --smp 1)
+target_link_libraries(
+  unittest-seastore-device-lock
+  crimson::gtest
+  ${CMAKE_DL_LIBS}
+  crimson-seastore)
+
 add_executable(unittest-omap-manager
   test_omap_manager.cc
   ../gtest_seastar.cc)
