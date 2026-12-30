@@ -50,16 +50,30 @@ namespace posix {
  * per-open-file-description rather than per-process, so they work
  * correctly across threads that open independent fds to the same
  * inode.  Used to serialise xattr writes against concurrent readers
- * on the same directory or file. */
+ * on the same file.  Not for a directory:  a write lock needs a
+ * descriptor open for writing, so who writes a directory's attributes
+ * beside others holds a lock of its own (POSIXBucket::write_attrs(),
+ * VersionsLock). */
 struct OFDLockGuard {
   int fd;
+  int err{0};	/* why it is not held */
   OFDLockGuard(int _fd, short type) : fd(_fd) {
     struct flock fl{};
     fl.l_type = type;
     fl.l_whence = SEEK_SET;
-    fcntl(fd, F_OFD_SETLKW, &fl);
+    while (fcntl(fd, F_OFD_SETLKW, &fl) < 0) {
+      if (errno != EINTR) {
+	err = -errno;
+	break;
+      }
+    }
   }
+  OFDLockGuard(const OFDLockGuard&) = delete;
+  OFDLockGuard& operator=(const OFDLockGuard&) = delete;
   ~OFDLockGuard() {
+    if (err < 0) {
+      return;
+    }
     struct flock fl{};
     fl.l_type = F_UNLCK;
     fl.l_whence = SEEK_SET;
@@ -164,7 +178,7 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
     vallen = fgetxattr(fd, keyptr, valbuf, sizeof(valbuf));
     vp = valbuf;
 
-    if (vallen < 0 && errno == ERANGE) {
+    while (vallen < 0 && errno == ERANGE) { /* again where it has grown since */
       vallen = fgetxattr(fd, keyptr, nullptr, 0);
       // A zero-sized fgetxattr only queries the size. Accept an empty value here.
       if (vallen > 0) {
@@ -172,6 +186,13 @@ static int get_x_attrs(optional_yield y, const DoutPrefixProvider* dpp, int fd,
         vp = value.data();
         vallen = fgetxattr(fd, keyptr, value.data(), vallen);
       }
+    }
+
+    if (vallen < 0 && errno == ENODATA) {
+      /* removed since the names were listed */
+      buflen -= keylen;
+      keyptr += keylen;
+      continue;
     }
 
     if (vallen < 0) {
@@ -335,8 +356,13 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
    * attributes to snapshot.  A PUT writes its new object's attributes
    * just so, before publishing it. */
   std::optional<OFDLockGuard> lock;
-  if (!unlinked_temp) {
+  if (!unlinked_temp && !dynamic_cast<Directory*>(this)) {
     lock.emplace(fd, F_WRLCK);
+    if (lock->err < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: could not lock " << get_name()
+	<< " to write its attributes: " << cpp_strerror(-lock->err) << dendl;
+      return lock->err;
+    }
   }
   const bool fresh = unlinked_temp && !temp_attrs_written;
   if (unlinked_temp) {
@@ -351,8 +377,9 @@ int FSEnt::write_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& a
   attrs[RGW_POSIX_ATTR_OBJECT_TYPE] = type_bl;
 
   /* Snapshot old xattrs so we can remove genuinely stale ones after
-   * writing — covered by the OFD write lock above, or by nothing else
-   * being able to reach an unlinked temporary file. */
+   * writing — covered by the OFD write lock above, by the caller's lock
+   * of a directory, or by nothing else being able to reach an unlinked
+   * temporary file. */
   Attrs old_attrs;
   int old_ret = fresh ? 0 : get_x_attrs(y, dpp, fd, old_attrs, get_name());
 
@@ -396,7 +423,15 @@ int FSEnt::read_attrs(const DoutPrefixProvider* dpp, optional_yield y, Attrs& at
     return ret;
   }
 
-  OFDLockGuard lock(get_fd(), F_RDLCK);
+  std::optional<OFDLockGuard> lock;
+  if (!dynamic_cast<Directory*>(this)) {
+    lock.emplace(get_fd(), F_RDLCK);
+    if (lock->err < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: could not lock " << get_name()
+	<< " to read its attributes: " << cpp_strerror(-lock->err) << dendl;
+      return lock->err;
+    }
+  }
   return get_x_attrs(y, dpp, get_fd(), attrs, get_name());
 }
 

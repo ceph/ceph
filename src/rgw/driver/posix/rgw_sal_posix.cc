@@ -14,12 +14,14 @@
  */
 
 #include "rgw_sal_posix.h"
+#include "merge_bucket_info.h"
 #include "rgw_rest_user.h"
 #include "sync_policy.h"
 #include "rgw_rest_driver_hint.h"
 #include "rgw_pubsub_push.h"
 #include "rgw_pubsub.h"
 #include "rgw_s3_filter.h"
+#include <sys/file.h>
 #include <sys/statvfs.h>
 #include <cstdint>
 #include "rgw_multi.h"
@@ -1856,10 +1858,13 @@ int POSIXBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
   if (ret < 0) {
     // TODO dang: fake info up (UID to owner conversion?)
     info = bak_info;
+    loaded_info.reset();
   } else {
     // Don't leave info visible in attributes
     attrs.erase(RGW_POSIX_ATTR_BUCKET_INFO);
+    loaded_info = info;
   }
+  loaded_attrs = attrs;
 
   return 0;
 }
@@ -1970,6 +1975,19 @@ int POSIXBucket::put_info(const DoutPrefixProvider* dpp, bool exclusive, ceph::r
   return write_attrs(dpp, y);
 }
 
+/* Write what this handle changed of the bucket's settings, and leave the
+ * rest as the directory has it now.
+ *
+ * A request loads the bucket, changes one thing and writes.  Writing back
+ * all that it loaded undid what another request wrote in between:  a new
+ * policy removed new tags, or turned versioning back off.  So what the
+ * directory holds is read again, and the changes merged into it, under a
+ * lock.  A bucket not loaded, one just created, is written whole.
+ *
+ * The lock is a flock(2) of the bucket's directory, as a write lock of
+ * fcntl(2) needs a descriptor open for writing, which a directory has not.
+ * It is taken on a descriptor of its own, that nothing else shares.
+ * Threads wait for it, so nothing yields while it is held. */
 int POSIXBucket::write_attrs(const DoutPrefixProvider* dpp, optional_yield y)
 {
   int ret = dir->open(dpp);
@@ -1977,12 +1995,71 @@ int POSIXBucket::write_attrs(const DoutPrefixProvider* dpp, optional_yield y)
     return ret;
   }
 
+  const int lock_fd = ::openat(dir->get_fd(), ".",
+			       O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (lock_fd < 0) {
+    ret = -errno;
+    ldpp_dout(dpp, 0) << "ERROR: could not open bucket " << get_name()
+      << " to lock it: " << cpp_strerror(-ret) << dendl;
+    return ret;
+  }
+  /* and the lock goes with it */
+  auto unlock = make_scope_guard([lock_fd] { ::close(lock_fd); });
+  while (::flock(lock_fd, LOCK_EX) < 0) {
+    if (errno != EINTR) {
+      ret = -errno;
+      ldpp_dout(dpp, 0) << "ERROR: could not lock bucket " << get_name()
+	<< ": " << cpp_strerror(-ret) << dendl;
+      return ret;
+    }
+  }
+
+  Attrs merged = attrs;
+  RGWBucketInfo out = info;
+  if (loaded_attrs) {
+    Attrs disk;
+    ret = dir->read_attrs(dpp, null_yield, disk);
+    if (ret < 0) {
+      return ret;
+    }
+    RGWBucketInfo cur;
+    if (loaded_info &&
+	(posix::decode_attr(disk, RGW_POSIX_ATTR_BUCKET_INFO, cur) >= 0)) {
+      out = merge_bucket_info(dpp, get_name(), *loaded_info, info, cur);
+    }
+
+    merged = std::move(disk);
+    for (const auto& [name, bl] : attrs) {
+      auto was = loaded_attrs->find(name);
+      if ((was == loaded_attrs->end()) || !was->second.contents_equal(bl)) {
+	merged[name] = bl;
+      }
+    }
+    for (const auto& [name, bl] : *loaded_attrs) {
+      if (!attrs.contains(name)) {
+	merged.erase(name);
+      }
+    }
+  }
+  /* written from `out` */
+  merged.erase(RGW_POSIX_ATTR_BUCKET_INFO);
+
   bufferlist bl;
-  encode(info, bl);
+  encode(out, bl);
   Attrs extra_attrs;
   extra_attrs[RGW_POSIX_ATTR_BUCKET_INFO] = bl;
 
-  return dir->write_attrs(dpp, y, attrs, &extra_attrs);
+  ret = dir->write_attrs(dpp, null_yield, merged, &extra_attrs);
+  if (ret < 0) {
+    return ret;
+  }
+
+  /* what the next write of this handle is compared with */
+  attrs = merged;
+  loaded_attrs = std::move(merged);
+  info = out;
+  loaded_info = std::move(out);
+  return 0;
 }
 
 int POSIXBucket::check_empty(const DoutPrefixProvider* dpp, optional_yield y)

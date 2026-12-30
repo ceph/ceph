@@ -610,6 +610,11 @@ private:
   RGWAccessControlPolicy acls;
   std::optional<std::string> ns{std::nullopt};
   std::unique_ptr<posix::Directory> dir;
+  /* the attributes and the info as last read from or written to the
+   * directory, none where it was neither:  what write_attrs() tells this
+   * handle's own changes by */
+  std::optional<Attrs> loaded_attrs;
+  std::optional<RGWBucketInfo> loaded_info;
 
 public:
   POSIXBucket(POSIXDriver *_dr, posix::Directory* _p_dir, const rgw_bucket& _b, std::optional<std::string> _ns = std::nullopt)
@@ -640,7 +645,9 @@ public:
     StoreBucket(_b),
     driver(_b.driver),
     acls(_b.acls),
-    ns(_b.ns)
+    ns(_b.ns),
+    loaded_attrs(_b.loaded_attrs),
+    loaded_info(_b.loaded_info)
     {
       dir = _b.dir->clone_dir();
     }

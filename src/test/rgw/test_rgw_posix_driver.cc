@@ -1496,6 +1496,139 @@ TEST_F(POSIXBucketTest, Object)
 
 }
 
+/* Writers of one bucket's settings, each on its own handle, as concurrent
+ * requests are.  Each changes one thing, and none may undo another's. */
+class POSIXBucketSettingsTest : public POSIXBucketTest {
+protected:
+  std::unique_ptr<rgw::sal::Bucket> handle() {
+    std::unique_ptr<rgw::sal::Bucket> h;
+    EXPECT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &h,
+				  null_yield), 0);
+    return h;
+  }
+
+  static Attrs one(const std::string& key, const std::string& v) {
+    bufferlist bl;
+    bl.append(v);
+    return {{key, bl}};
+  }
+};
+
+TEST_F(POSIXBucketSettingsTest, AWriteKeepsAnotherHandlesAttribute)
+{
+  auto a = handle();
+  auto b = handle();
+  auto tags = one(RGW_ATTR_TAGS, "tags");
+  ASSERT_EQ(a->merge_and_store_attrs(env->dpp, tags, null_yield), 0);
+  auto policy = one(RGW_ATTR_IAM_POLICY, "policy");
+  ASSERT_EQ(b->merge_and_store_attrs(env->dpp, policy, null_yield), 0);
+
+  auto fresh = handle();
+  EXPECT_TRUE(fresh->get_attrs().contains(RGW_ATTR_TAGS));
+  EXPECT_TRUE(fresh->get_attrs().contains(RGW_ATTR_IAM_POLICY));
+}
+
+TEST_F(POSIXBucketSettingsTest, AWriteKeepsAnotherHandlesVersioning)
+{
+  auto a = handle();
+  auto b = handle();
+  ASSERT_FALSE(a->versioned());
+  a->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(a->put_info(env->dpp, false, real_time(), null_yield), 0);
+  auto tags = one(RGW_ATTR_TAGS, "tags");
+  ASSERT_EQ(b->merge_and_store_attrs(env->dpp, tags, null_yield), 0);
+
+  auto fresh = handle();
+  EXPECT_TRUE(fresh->get_attrs().contains(RGW_ATTR_TAGS));
+  EXPECT_TRUE(fresh->versioned());
+}
+
+TEST_F(POSIXBucketSettingsTest, ARemovalStillRemoves)
+{
+  auto tags = one(RGW_ATTR_TAGS, "tags");
+  ASSERT_EQ(handle()->merge_and_store_attrs(env->dpp, tags, null_yield), 0);
+
+  auto a = handle();
+  auto b = handle();
+  auto policy = one(RGW_ATTR_IAM_POLICY, "policy");
+  ASSERT_EQ(a->merge_and_store_attrs(env->dpp, policy, null_yield), 0);
+  b->get_attrs().erase(RGW_ATTR_TAGS);
+  ASSERT_EQ(b->put_info(env->dpp, false, real_time(), null_yield), 0);
+
+  auto fresh = handle();
+  EXPECT_FALSE(fresh->get_attrs().contains(RGW_ATTR_TAGS));
+  EXPECT_TRUE(fresh->get_attrs().contains(RGW_ATTR_IAM_POLICY));
+}
+
+/* The same handle again:  its second write is compared with its first. */
+TEST_F(POSIXBucketSettingsTest, AHandleWritesMoreThanOnce)
+{
+  auto a = handle();
+  auto tags = one(RGW_ATTR_TAGS, "tags");
+  ASSERT_EQ(a->merge_and_store_attrs(env->dpp, tags, null_yield), 0);
+  a->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(a->put_info(env->dpp, false, real_time(), null_yield), 0);
+  a->get_attrs().erase(RGW_ATTR_TAGS);
+  a->get_info().flags &= ~BUCKET_VERSIONED;
+  ASSERT_EQ(a->put_info(env->dpp, false, real_time(), null_yield), 0);
+
+  auto fresh = handle();
+  EXPECT_FALSE(fresh->get_attrs().contains(RGW_ATTR_TAGS));
+  EXPECT_FALSE(fresh->versioned());
+}
+
+/* Each thread changes a setting of its own:  two of them fields of the one
+ * value that holds many, one an attribute that it sets and removes. */
+TEST_F(POSIXBucketSettingsTest, WritersAtOnceLoseNothing)
+{
+  constexpr int THREADS = 8;
+  constexpr int ROUNDS = 100;
+  std::atomic<int> failed{0}, lost{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < THREADS; ++t) {
+    threads.emplace_back([&, t] {
+      const std::string key = fmt::format("{}test-{}", RGW_ATTR_PREFIX, t);
+      for (int i = 0; i < ROUNDS; ++i) {
+	const std::string v = std::to_string(i);
+	auto h = handle();
+	int r;
+	if (t == 0) {
+	  h->get_info().flags ^= BUCKET_VERSIONED;
+	  r = h->put_info(env->dpp, false, real_time(), null_yield);
+	} else if (t == 1) {
+	  h->get_info().requester_pays = !(i % 2);
+	  r = h->put_info(env->dpp, false, real_time(), null_yield);
+	} else if ((t == 2) && (i % 2)) {
+	  h->get_attrs().erase(key);
+	  r = h->put_info(env->dpp, false, real_time(), null_yield);
+	} else {
+	  auto mine = one(key, v);
+	  r = h->merge_and_store_attrs(env->dpp, mine, null_yield);
+	}
+	if (r < 0) {
+	  ++failed;
+	}
+	auto now = handle();
+	if (t == 0) {
+	  lost += (now->versioned() != !(i % 2));
+	} else if (t == 1) {
+	  lost += (now->get_info().requester_pays != !(i % 2));
+	} else if ((t == 2) && (i % 2)) {
+	  lost += now->get_attrs().contains(key);
+	} else {
+	  auto it = now->get_attrs().find(key);
+	  lost += (it == now->get_attrs().end()) || (it->second.to_str() != v);
+	}
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  EXPECT_EQ(failed, 0);
+  EXPECT_EQ(lost, 0) << "of " << (THREADS * ROUNDS) << " writes";
+}
+
 TEST_F(POSIXBucketTest, ObjectWrite)
 {
   sf::path tp{bp / "root" / testname / testname};
