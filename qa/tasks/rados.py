@@ -84,6 +84,31 @@ def io_sequence_pool_args(pool_dump):
     return []
 
 
+def crimson_job(job_config):
+    """
+    True when the ceph task runs crimson-osd (crimson_compat, which
+    qa/osd_type/crimson sets through overrides).
+    """
+    if job_config.get('overrides', {}).get('ceph', {}).get('crimson_compat'):
+        return True
+    for t in job_config.get('tasks', []):
+        if (t.get('ceph') or {}).get('crimson_compat'):
+            return True
+    return False
+
+
+def io_sequence_args(args, crimson):
+    """
+    crimson-osd has no EC error injects, so --testrecovery would fail on
+    its first inject; run the same sequences without them.
+    """
+    if crimson and '--testrecovery' in args:
+        log.info('crimson-osd has no EC error injects: '
+                 'running io_sequence without --testrecovery')
+        return [a for a in args if a != '--testrecovery']
+    return args
+
+
 @contextlib.contextmanager
 def task(ctx, config):
     """
@@ -417,7 +442,8 @@ def task(ctx, config):
             '--allow_pool_balancer',
             '--allow_pool_scrubbing',
             '--allow_pool_deep_scrubbing',
-        ] + [str(a) for a in io_sequence.get('args', [])]
+        ] + io_sequence_args([str(a) for a in io_sequence.get('args', [])],
+                             crimson_job(ctx.config))
         
 
     def thread():
