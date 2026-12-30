@@ -20,6 +20,7 @@ std::ostream &operator<<(std::ostream &out,
   return out << "cbj_header_t(" 
 	     << "dirty_tail=" << header.dirty_tail
 	     << ", alloc_tail=" << header.alloc_tail
+             << ", log_tail=" << header.log_tail
 	     << ", magic=" << header.magic
              << ")";
 }
@@ -102,6 +103,7 @@ CircularJournalSpace::open_ret CircularJournalSpace::open(bool is_mkfs) {
 	  get_records_start(),
 	  device->get_device_id())};
     head.alloc_tail = head.dirty_tail;
+    head.log_tail = head.dirty_tail;
     auto meta = device->get_meta();
     head.magic = calc_new_nonce(
       std::rand() % std::numeric_limits<uint32_t>::max(),

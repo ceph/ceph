@@ -2600,6 +2600,7 @@ Cache::replay_delta(
 {
   LOG_PREFIX(Cache::replay_delta);
   assert(dirty_tail != JOURNAL_SEQ_NULL);
+  assert(log_tail != JOURNAL_SEQ_NULL);
   if (!can_drop_backref()) {
     assert(alloc_tail != JOURNAL_SEQ_NULL);
   }
