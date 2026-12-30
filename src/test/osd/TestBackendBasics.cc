@@ -45,6 +45,7 @@
 #include "test/osd/TestCommon.h"
 #include "crush/CrushWrapper.h"
 #include "messages/MOSDECSubOpWrite.h"
+#include "osd/Coroutines.h"
 #include "osd/ECUtil.h"
 #include "osd/ECUtilL.h"
 
@@ -1647,3 +1648,80 @@ TEST_F(TestECStretchBackend, FastReadZone1PrimaryWithReadsInFlight) {
   ASSERT_GE(read_object(obj, 0, data.size(), out, data.size(), true), 0);
   ASSERT_EQ(out.to_str(), data);
 }
+
+// ---------------------------------------------------------------------------
+// TestECSyncRead: ECBackend::objects_read_sync() must follow the pool's
+// fast_read setting.
+//
+// Redundant sub-reads are only safe when the pool has fast_read set, because
+// ECBackend::handle_sub_read() only suppresses the cluster log error for a
+// stale redundant sub-read in that case. objects_read_sync() used to ask for
+// redundant reads unconditionally.
+// ---------------------------------------------------------------------------
+
+class TestECSyncRead : public PGBackendTestFixture {
+public:
+  TestECSyncRead() : PGBackendTestFixture(PGBackendTestFixture::EC) {}
+
+  void SetUp() override {
+    PGBackendTestFixture::SetUp();
+    initialize_scrub_infra();
+  }
+
+  // Runs ECSwitch::objects_read_sync() on the primary from a coroutine, as
+  // PrimaryLogPG does for a cls CALL op, and drives the event loop until the
+  // coroutine has finished.
+  int sync_read(const std::string& obj, uint64_t len, bufferlist& out) {
+    hobject_t hoid = make_test_object(obj);
+    auto* ec_switch = dynamic_cast<ECSwitch*>(get_primary_backend());
+    ceph_assert(ec_switch != nullptr);
+
+    int result = -1;
+    bool done = false;
+    std::shared_ptr<resume_token_t> resumer;
+    resumer = std::make_shared<resume_token_t>(
+      [&](yield_token_t& yield) {
+        result = ec_switch->objects_read_sync(
+          hoid, 0, len, 0, &out, len, CoroHandles{yield, resumer});
+        done = true;
+      });
+    resume_coroutine(resumer);
+    event_loop->run_until_idle();
+    ceph_assert(done);
+    return result;
+  }
+
+  // Number of MSG_OSD_EC_READ sub-reads the primary sends for a sync read of
+  // the whole object on a pool with the given fast_read setting.
+  int sync_read_sub_reads(const std::string& obj, const std::string& data,
+                          bool fast_read) {
+    create_and_write_verify(obj, data);
+    get_primary_listener()->pool.info.fast_read = fast_read;
+    get_primary_listener()->sent_messages_with_dest.clear();
+
+    bufferlist out;
+    EXPECT_GE(sync_read(obj, data.size(), out), 0);
+    EXPECT_EQ(out.to_str(), data);
+
+    int sub_reads = 0;
+    for (auto& [osd, msg] : get_primary_listener()->sent_messages_with_dest) {
+      sub_reads += msg->get_type() == MSG_OSD_EC_READ;
+    }
+    return sub_reads;
+  }
+};
+
+// With fast_read=false the sync read must not be redundant: only the k shards
+// needed to serve it are read, so no sub-read can outlive the read.
+TEST_F(TestECSyncRead, NoRedundantSubReadsWithoutFastRead) {
+  const std::string data(k * stripe_unit, 'A');
+  EXPECT_EQ(sync_read_sub_reads("sync_read_no_fast_read", data, false), k);
+}
+
+// Control: with fast_read=true the same read is redundant, so the flag is
+// what drives the difference above.
+TEST_F(TestECSyncRead, RedundantSubReadsWithFastRead) {
+  const std::string data(k * stripe_unit, 'A');
+  EXPECT_GT(sync_read_sub_reads("sync_read_fast_read", data, true), k);
+}
+
