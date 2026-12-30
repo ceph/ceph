@@ -164,6 +164,11 @@ private:
     std::map<hobject_t, read_request_t> &&to_read,
     GenContextURef<ec_extents_t&&> &&func) override;
 
+  // A crimson store shows a transaction only once it commits
+  bool reads_see_issued_writes() const final {
+    return false;
+  }
+
   ceph::ErasureCodeInterfaceRef ec_impl;
   const ECUtil::stripe_info_t sinfo;
 
