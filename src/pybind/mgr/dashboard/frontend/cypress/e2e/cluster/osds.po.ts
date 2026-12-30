@@ -15,7 +15,11 @@ export class OSDsPageHelper extends PageHelper {
 
   create(deviceType: 'hdd' | 'ssd', hostname?: string) {
     cy.get('cd-osd-form').within(() => {
-      cy.get('cds-radio[value="manual"] input[type="radio"]').check({ force: true });
+      // The radio is disabled until the inventory is loaded and a forced click
+      // on a disabled input never reaches the form.
+      cy.get('cds-radio[value="manual"] input[type="radio"]')
+        .should('be.enabled')
+        .check({ force: true });
       cy.get('cds-progress-indicator').contains('Select data devices').click();
 
       cy.get('cd-osd-devices-selection-groups[name="Primary"]').within(() => {
