@@ -302,6 +302,14 @@ A clone of an encrypted image is always encrypted. Unless you format the clone
 explicitly, it is encrypted with the format and secret of its parent. You
 cannot format a clone back to plaintext.
 
+.. warning::
+   Encrypted images can be stored on any replicated pool, or on an EC pool
+   that supports preserve allocation. These pools track whether storage has been
+   allocated and differentiate between a written block that encrypted to all
+   zeros and a block that has never been written. Formatting an image whose
+   data pool is an erasure-coded pool that does not give this guarantee will
+   now fail with ``-EINVAL``, old releases did not implement this check.
+
 Encryption Load
 ===============
 

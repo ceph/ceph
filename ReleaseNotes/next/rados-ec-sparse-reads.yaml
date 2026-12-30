@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          Sparse reads and `mapext` on erasure-coded pools with EC
+          optimizations are enabled by `ceph osd require-osd-release` with
+          `vampire` or a later release.
+    rbd:
+      notes:
+        - |
+          `rbd encryption format` now fails with `-EINVAL` for an image whose
+          data pool is an erasure-coded pool without EC overwrites, EC
+          optimizations or preserve allocation.

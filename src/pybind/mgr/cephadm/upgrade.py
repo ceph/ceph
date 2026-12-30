@@ -2621,7 +2621,10 @@ class CephadmUpgrade:
         osdmap = self.mgr.get("osd_map")
         osd_min_name = osdmap.get("require_osd_release", "argonaut")
         osd_min = ceph_release_to_major(osd_min_name)
-        if osd_min < int(target_major):
+        # Also run when require_osd_release already equals the target: some
+        # features (e.g. sparse reads) are enabled by require-osd-release
+        # even if it is already set to the current release.
+        if osd_min <= int(target_major):
             logger.info(
                 f'Upgrade: Setting require_osd_release to {target_major} {target_major_name}')
             try:
