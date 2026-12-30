@@ -7657,6 +7657,18 @@ void Client::_unmount(bool abort)
     }
   } else {
     flush_caps_sync();
+
+    /*
+     * flush_caps_sync() asks the MDS to flush its journal only along with
+     * the last dirty inode.  Caps that are already being flushed, e.g. since
+     * the unclosed files were released above, are not on the dirty list any
+     * more, and their flushes came after the flush_mdlog_sync() at the start.
+     * Without another one the acks wait for the next tick of the MDS.
+     */
+    for (auto &p : mds_sessions) {
+      if (!p.second->flushing_caps_tids.empty())
+        flush_mdlog(p.second.get());
+    }
     wait_sync_caps(last_flush_tid);
   }
 

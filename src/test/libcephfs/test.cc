@@ -44,7 +44,10 @@
 #endif
 
 #include <fmt/format.h>
+#include <algorithm>
+#include <chrono>
 #include <map>
+#include <string>
 #include <vector>
 #include <thread>
 #include <random>
@@ -4283,6 +4286,38 @@ TEST(LibCephFS, Utimensat) {
   ASSERT_EQ(0, ceph_unlink(cmount, file_path));
   ASSERT_EQ(0, ceph_rmdir(cmount, dir_path));
   ceph_shutdown(cmount);
+}
+
+// An unmount with a file still open flushes the caps of the file last.  It must
+// not wait for the next tick of the MDS (mds_tick_interval, 5 s) to get the
+// ack.  An unmount that does ends right after a tick, so that all but the first
+// one here would take a whole interval.
+TEST(LibCephFS, UnmountOpenFileNoStall) {
+  auto fastest = std::chrono::steady_clock::duration::max();
+
+  for (int i = 0; i < 3; i++) {
+    struct ceph_mount_info *cmount;
+    ASSERT_EQ(0, ceph_create(&cmount, NULL));
+    ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+    ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+    ASSERT_EQ(0, do_ceph_mount(cmount, NULL));
+
+    std::string path = "/unmount_open_" + std::to_string(getpid());
+    ASSERT_LE(0, ceph_open(cmount, path.c_str(), O_CREAT|O_RDWR, 0666));
+
+    // dirties the Ax and Fx caps, which are not flushed before the unmount
+    struct timespec times[2];
+    get_current_time_timespec(times);
+    ASSERT_EQ(0, ceph_utimensat(cmount, CEPHFS_AT_FDCWD, path.c_str(), times, 0));
+    ASSERT_EQ(0, ceph_unlink(cmount, path.c_str()));
+
+    auto start = std::chrono::steady_clock::now();
+    ASSERT_EQ(0, ceph_unmount(cmount));
+    fastest = std::min(fastest, std::chrono::steady_clock::now() - start);
+    ASSERT_EQ(0, ceph_release(cmount));
+  }
+
+  ASSERT_LT(fastest, std::chrono::seconds(3));
 }
 
 TEST(LibCephFS, UtimensatATFDCWD) {
