@@ -21,6 +21,7 @@
 #include "rgw_pubsub.h"
 #include "rgw_s3_filter.h"
 #include <sys/statvfs.h>
+#include "rgw_s3vector.h"
 #include <cstdint>
 #include "rgw_multi.h"
 #include "include/scope_guard.h"
@@ -529,6 +530,20 @@ int POSIXDriver::load_bucket(const DoutPrefixProvider* dpp, const rgw_bucket& b,
   return (*bucket)->load_bucket(dpp, y);
 }
 
+/* S3Vectors - load_vector_bucket */
+int POSIXDriver::load_vector_bucket(const DoutPrefixProvider* dpp, const rgw_bucket& b, std::unique_ptr<VectorBucket>* bucket, optional_yield y)
+{
+  // Use the bucket's tenant (which contains account ID for account-owned buckets)
+  // as the namespace to isolate vector buckets by account.
+  // When tenant is empty (no account), use "s3vector" as the default namespace.
+  std::optional<std::string> vector_ns = b.tenant.empty() ?
+    std::optional<std::string>{"s3vector"} :
+    std::optional<std::string>{b.tenant};
+  *bucket = std::make_unique<POSIXVectorBucket>(this, root_dir.get(), b, vector_ns);
+  return (*bucket)->load_bucket(dpp, y);
+}
+/* S3Vectors - load_vector_bucket */
+
 std::unique_ptr<Bucket> POSIXDriver::get_bucket(const RGWBucketInfo& i)
 {
   /* Don't need to fetch the bucket info, use the provided one */
@@ -653,11 +668,84 @@ std::unique_ptr<Notification> POSIXDriver::get_notification(
       _bucket, _user_id, _user_tenant, _req_id);
 }
 
+namespace {
+/* Per-bucket-kind traits supplying the only three things that differ between
+ * listing regular and vector buckets: how a directory entry is matched and
+ * decoded into a bucket name (accept()), how the matched bucket is loaded so
+ * its owner can be checked (load_owner()), and the log label (type_label).
+ * The shared POSIXDriver::list_buckets_impl() template below is parameterised
+ * on these traits so the listing loop lives in one place. */
+struct RegularBucketList {
+  static constexpr const char* type_label = "buckets";
+
+  /* Regular buckets are plain directories; dotfiles are skipped. The display
+   * name is the url-decoded entry name. Returns false to skip the entry. */
+  static bool accept(const std::string& /*tenant*/, const char* dname,
+                     std::string& name_out)
+  {
+    if (dname[0] == '.') {
+      return false;
+    }
+    name_out = url_decode(dname);
+    return true;
+  }
+
+  static int load_owner(POSIXDriver* driver, const DoutPrefixProvider* dpp,
+                        const std::string& /*tenant*/, const char* dname,
+                        const std::string& /*name*/, rgw_owner& owner_out)
+  {
+    std::unique_ptr<Bucket> bucket;
+    int ret = driver->load_bucket(dpp, rgw_bucket("", dname), &bucket, null_yield);
+    if (ret < 0) {
+      return ret;
+    }
+    owner_out = bucket->get_owner();
+    return 0;
+  }
+};
+
+struct VectorBucketList {
+  static constexpr const char* type_label = "vector buckets";
+
+  /* Vector buckets live under a namespace prefix (e.g. .s3vector_ or
+   * .<tenant>_); only entries carrying that prefix are accepted and the
+   * display name is the url-decoded remainder. Returns false to skip. */
+  static bool accept(const std::string& tenant, const char* dname,
+                     std::string& name_out)
+  {
+    const std::string prefix = tenant.empty() ? ".s3vector_" : "." + tenant + "_";
+    std::string_view dv(dname);
+    if (!dv.starts_with(prefix)) {
+      return false;
+    }
+    name_out = url_decode(dname + prefix.length());
+    return true;
+  }
+
+  static int load_owner(POSIXDriver* driver, const DoutPrefixProvider* dpp,
+                        const std::string& tenant, const char* /*dname*/,
+                        const std::string& name, rgw_owner& owner_out)
+  {
+    std::unique_ptr<VectorBucket> bucket;
+    int ret = driver->load_vector_bucket(dpp, rgw_bucket(tenant, name), &bucket,
+                                         null_yield);
+    if (ret < 0) {
+      return ret;
+    }
+    owner_out = bucket->get_owner();
+    return 0;
+  }
+};
+} // namespace
+
 // TODO: marker and other params
-int POSIXDriver::list_buckets(const DoutPrefixProvider* dpp, const rgw_owner& owner,
-			     const std::string& tenant, const std::string& marker,
-			     const std::string& end_marker, uint64_t max,
-			     bool need_stats, BucketList &result, optional_yield y)
+template <typename Meta>
+int POSIXDriver::list_buckets_impl(const DoutPrefixProvider* dpp,
+                                   const rgw_owner& owner,
+                                   const std::string& tenant,
+                                   const std::string& marker,
+                                   const std::string& end_marker, uint64_t max,
+                                   BucketList& result, optional_yield y)
 {
   DIR* dir;
   struct dirent* entry;
@@ -714,13 +802,16 @@ int POSIXDriver::list_buckets(const DoutPrefixProvider* dpp, const rgw_owner& ow
       errno = 0;
       continue;
     }
-    if (entry->d_name[0] == '.') {
-      /* Skip dotfiles */
+
+    std::string bucket_name;
+    if (!Meta::accept(tenant, entry->d_name, bucket_name)) {
       errno = 0;
       continue;
     }
-    std::unique_ptr<Bucket> bucket;
-    ret = load_bucket(dpp, rgw_bucket("", entry->d_name), &bucket, null_yield);
+
+    rgw_owner bucket_owner;
+    ret = Meta::load_owner(this, dpp, tenant, entry->d_name, bucket_name,
+                           bucket_owner);
     if (ret < 0) {
       if (ret == -ENOENT) {
 	errno = 0;
@@ -728,11 +819,11 @@ int POSIXDriver::list_buckets(const DoutPrefixProvider* dpp, const rgw_owner& ow
       }
       return ret;
     }
-    if (bucket->get_owner() != owner) {
+    if (bucket_owner != owner) {
       continue;
     }
     RGWBucketEnt ent;
-    ent.bucket.name = url_decode(entry->d_name);
+    ent.bucket.name = bucket_name;
     ent.creation_time = ceph::real_clock::from_time_t(stx.stx_btime.tv_sec);
     // TODO: ent.size and ent.count
 
@@ -745,18 +836,54 @@ int POSIXDriver::list_buckets(const DoutPrefixProvider* dpp, const rgw_owner& ow
   }
   ret = errno;
   if (ret != 0) {
-    ldpp_dout(dpp, 0) << "ERROR: could not list buckets for " << owner << ": "
-      << cpp_strerror(ret) << dendl;
+    ldpp_dout(dpp, 0) << "ERROR: could not list " << Meta::type_label << " for "
+      << owner << ": " << cpp_strerror(ret) << dendl;
     return -ret;
   }
 
   return 0;
 }
 
-int POSIXBucket::create(const DoutPrefixProvider* dpp,
-			const CreateParams& params,
-			optional_yield y,
-			const rgw_owner& authenticated_user)
+int POSIXDriver::list_buckets(const DoutPrefixProvider* dpp, const rgw_owner& owner,
+			     const std::string& tenant, const std::string& marker,
+			     const std::string& end_marker, uint64_t max,
+			     bool need_stats, BucketList &result, optional_yield y)
+{
+  return list_buckets_impl<RegularBucketList>(dpp, owner, tenant, marker,
+                                              end_marker, max, result, y);
+}
+
+/* S3Vectors - list_vector_buckets */
+int POSIXDriver::list_vector_buckets(const DoutPrefixProvider* dpp, const rgw_owner& owner,
+                             const std::string& tenant, const std::string& marker,
+                             const std::string& end_marker, uint64_t max,
+                             BucketList &result, optional_yield y)
+{
+  return list_buckets_impl<VectorBucketList>(dpp, owner, tenant, marker,
+                                             end_marker, max, result, y);
+}
+/* S3Vectors - list_vector_buckets */
+
+namespace {
+/* Per-bucket-kind traits supplying the only two compile-time differences
+ * between a regular and a vector bucket: the log label (type_name) and the
+ * metadata xattr key (info_attr). The shared *_impl() method templates below
+ * are parameterised on these traits so the method bodies live in one place. */
+struct POSIXBucketMeta {
+  static constexpr const char* type_name = "POSIXBucket";
+  static constexpr const char* info_attr = RGW_POSIX_ATTR_BUCKET_INFO;
+};
+struct POSIXVectorBucketMeta {
+  static constexpr const char* type_name = "POSIXVectorBucket";
+  static constexpr const char* info_attr = RGW_POSIX_ATTR_VECTOR_BUCKET_INFO;
+};
+} // namespace
+
+template <typename Meta>
+int POSIXBucket::create_impl(const DoutPrefixProvider* dpp,
+                             const CreateParams& params,
+                             optional_yield y,
+                             const rgw_owner& authenticated_user)
 {
   info.owner = params.owner;
 
@@ -796,13 +923,34 @@ int POSIXBucket::create(const DoutPrefixProvider* dpp,
   }
 
   bool existed = false;
-  ret = create(dpp, y, &existed);
+  ret = create_dir_impl<Meta>(dpp, y, &existed);
   if (ret < 0) {
     return ret;
   }
 
   return 0;
 }
+
+int POSIXBucket::create(const DoutPrefixProvider* dpp,
+			const CreateParams& params,
+			optional_yield y,
+			const rgw_owner& authenticated_user)
+{
+  return create_impl<POSIXBucketMeta>(dpp, params, y, authenticated_user);
+}
+
+/* S3Vectors - POSIXVectorBucket */
+POSIXVectorBucket::~POSIXVectorBucket() = default;
+
+/* S3Vectors - create */
+int POSIXVectorBucket::create(const DoutPrefixProvider* dpp,
+                        const CreateParams& params,
+                        optional_yield y,
+                        const rgw_owner& authenticated_user)
+{
+  return create_impl<POSIXVectorBucketMeta>(dpp, params, y, authenticated_user);
+}
+/* S3Vectors - create */
 
 int POSIXUser::load_user_from_cache_or_db(const DoutPrefixProvider* dpp, bool& cache_hit)
 {
@@ -1720,10 +1868,48 @@ int POSIXBucket::remove(const DoutPrefixProvider* dpp,
     return ret;
   }
 
-  driver->get_bucket_cache()->invalidate_bucket(dpp, get_name());
+  driver->get_bucket_cache()->invalidate_bucket(dpp, get_fname());
 
   return ret;
 }
+
+/* S3Vectors - remove */
+int POSIXVectorBucket::remove(const DoutPrefixProvider* dpp,
+                        bool delete_children,
+                        optional_yield y,
+                        const rgw_owner& authenticated_user)
+{
+  // Vector buckets are stored in .s3vector_<name> directories (due to namespace),
+  // which are separate from backing S3 buckets stored in <name> directories.
+  // When delete_children=true, also delete all indexes from the backing bucket.
+
+  int ret = 0;
+  if (delete_children) {
+    // Delete all indexes stored in the backing bucket via LanceDB
+    rgw::s3vector::bucket_namespace_t ns;
+    ns.tenant = info.bucket.tenant;
+    ns.account = ""; // POSIX driver embeds account info in tenant field, not stored separately
+    ret = rgw::s3vector::remove_indexes(dpp, driver, ns, get_name(), true, y);
+    if (ret < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: failed to remove indexes for vector bucket "
+                        << get_name() << ": " << cpp_strerror(ret) << dendl;
+      return ret;
+    }
+  }
+
+  ret = dir->remove(dpp, y, delete_children, nullptr);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to remove vector bucket directory "
+                      << get_name() << ": " << cpp_strerror(ret) << dendl;
+    return ret;
+  }
+
+  driver->get_bucket_cache()->invalidate_bucket(dpp, get_fname());
+
+  ldpp_dout(dpp, 10) << "Successfully removed vector bucket " << get_name() << dendl;
+  return 0;
+}
+/* S3Vectors - remove */
 
 int POSIXBucket::remove_bypass_gc(int concurrent_max,
 				  bool keep_index_consistent,
@@ -1733,7 +1919,8 @@ int POSIXBucket::remove_bypass_gc(int concurrent_max,
   return remove(dpp, true, y, rgw::sal::no_authenticated_user);
 }
 
-int POSIXBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
+template <typename Meta>
+int POSIXBucket::load_bucket_impl(const DoutPrefixProvider* dpp, optional_yield y)
 {
   int ret;
 
@@ -1760,17 +1947,29 @@ int POSIXBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
   }
 
   RGWBucketInfo bak_info = info;;
-  ret = posix::decode_attr(attrs, RGW_POSIX_ATTR_BUCKET_INFO, info);
+  ret = posix::decode_attr(attrs, Meta::info_attr, info);
   if (ret < 0) {
     // TODO dang: fake info up (UID to owner conversion?)
     info = bak_info;
   } else {
     // Don't leave info visible in attributes
-    attrs.erase(RGW_POSIX_ATTR_BUCKET_INFO);
+    attrs.erase(Meta::info_attr);
   }
 
   return 0;
 }
+
+int POSIXBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
+{
+  return load_bucket_impl<POSIXBucketMeta>(dpp, y);
+}
+
+/* S3Vectors - load_bucket */
+int POSIXVectorBucket::load_bucket(const DoutPrefixProvider* dpp, optional_yield y)
+{
+  return load_bucket_impl<POSIXVectorBucketMeta>(dpp, y);
+}
+/* S3Vectors - load_bucket */
 
 int POSIXBucket::set_acl(const DoutPrefixProvider* dpp,
 			 RGWAccessControlPolicy& acl,
@@ -1878,20 +2077,37 @@ int POSIXBucket::put_info(const DoutPrefixProvider* dpp, bool exclusive, ceph::r
   return write_attrs(dpp, y);
 }
 
-int POSIXBucket::write_attrs(const DoutPrefixProvider* dpp, optional_yield y)
+template <typename Meta>
+int POSIXBucket::write_attrs_impl(const DoutPrefixProvider* dpp, optional_yield y)
 {
   int ret = dir->open(dpp);
   if (ret < 0) {
     return ret;
   }
 
+  // Meta::info_attr selects the metadata xattr key: regular S3 buckets use
+  // RGW_POSIX_ATTR_BUCKET_INFO, vector buckets RGW_POSIX_ATTR_VECTOR_BUCKET_INFO.
+  // The distinct keys let the two kinds share physical directories in RGW
+  // backend mode without metadata conflicts.
   bufferlist bl;
   encode(info, bl);
   Attrs extra_attrs;
-  extra_attrs[RGW_POSIX_ATTR_BUCKET_INFO] = bl;
+  extra_attrs[Meta::info_attr] = bl;
 
   return dir->write_attrs(dpp, y, attrs, &extra_attrs);
 }
+
+int POSIXBucket::write_attrs(const DoutPrefixProvider* dpp, optional_yield y)
+{
+  return write_attrs_impl<POSIXBucketMeta>(dpp, y);
+}
+
+/* S3Vectors - write_attrs */
+int POSIXVectorBucket::write_attrs(const DoutPrefixProvider* dpp, optional_yield y)
+{
+  return write_attrs_impl<POSIXVectorBucketMeta>(dpp, y);
+}
+/* S3Vectors - write_attrs */
 
 int POSIXBucket::check_empty(const DoutPrefixProvider* dpp, optional_yield y)
 {
@@ -2041,15 +2257,44 @@ int POSIXBucket::abort_multiparts(const DoutPrefixProvider* dpp, CephContext* cc
   return 0;
 }
 
-int POSIXBucket::create(const DoutPrefixProvider* dpp, optional_yield y, bool* existed)
+template <typename Meta>
+int POSIXBucket::create_dir_impl(const DoutPrefixProvider* dpp, optional_yield y, bool* existed)
 {
   int ret = dir->create(dpp, existed);
   if (ret < 0) {
     return ret;
   }
 
-  return write_attrs(dpp, y);
+  // Ensure directory is open before writing attrs
+  ret = dir->open(dpp);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: " << Meta::type_name << " failed to open directory after create: "
+                       << get_fname() << " : " << cpp_strerror(-ret) << dendl;
+    return ret;
+  }
+
+  // write_attrs() is virtual; it writes the correct metadata xattr for the
+  // concrete bucket type (regular vs vector).
+  ret = write_attrs(dpp, y);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: " << Meta::type_name << " write_attrs failed for: " << get_fname()
+                       << " : " << cpp_strerror(-ret) << dendl;
+  }
+
+  return ret;
 }
+
+int POSIXBucket::create(const DoutPrefixProvider* dpp, optional_yield y, bool* existed)
+{
+  return create_dir_impl<POSIXBucketMeta>(dpp, y, existed);
+}
+
+/* S3Vectors - create */
+int POSIXVectorBucket::create(const DoutPrefixProvider* dpp, optional_yield y, bool* existed)
+{
+  return create_dir_impl<POSIXVectorBucketMeta>(dpp, y, existed);
+}
+/* S3Vectors - create */
 
 std::string POSIXBucket::get_fname()
 {
@@ -2105,7 +2350,7 @@ int POSIXObject::delete_object(const DoutPrefixProvider* dpp,
     if (ret < 0) {
       return ret;
     }
-    driver->get_bucket_cache()->remove_entry(dpp, b->get_name(), key);
+    driver->get_bucket_cache()->remove_entry(dpp, b->get_fname(), key);
     driver->get_quota_handler()->update_stats(b->get_owner(), b->get_key(),
                                               -1, 0, state.accounted_size);
     return 0;
@@ -2162,7 +2407,7 @@ int POSIXObject::delete_object(const DoutPrefixProvider* dpp,
 
   if ((ent->get_type() == posix::ObjectType::VERSIONED) && !remove_ver_id.empty())  {
     // key.instance will be the same as ent->instance_id
-    driver->get_bucket_cache()->remove_entry(dpp, b->get_name(), key);
+    driver->get_bucket_cache()->remove_entry(dpp, b->get_fname(), key);
   }
 
 
@@ -2170,7 +2415,7 @@ int POSIXObject::delete_object(const DoutPrefixProvider* dpp,
   if (!key.instance.empty() && !ent->exists()) {
     /* Remove the non-versioned key as well */
     key.instance.clear();
-    driver->get_bucket_cache()->remove_entry(dpp, b->get_name(), key);
+    driver->get_bucket_cache()->remove_entry(dpp, b->get_fname(), key);
     driver->get_quota_handler()->update_stats(b->get_owner(), b->get_key(),
                                             -1, 0, state.accounted_size);
     return 0;
@@ -2194,7 +2439,7 @@ int POSIXObject::delete_object(const DoutPrefixProvider* dpp,
         }
         old_cur_ent->fill_cache( dpp, null_yield,
           [&](const DoutPrefixProvider *dpp, rgw_bucket_dir_entry &bde) -> int {
-          driver->get_bucket_cache()->add_entry(dpp, b->get_name(), bde);
+          driver->get_bucket_cache()->add_entry(dpp, b->get_fname(), bde);
           return 0;
         }, fill_flags);
       }
@@ -2220,7 +2465,7 @@ int POSIXObject::delete_object(const DoutPrefixProvider* dpp,
         }
         cur_ent->fill_cache( dpp, null_yield,
           [&](const DoutPrefixProvider *dpp, rgw_bucket_dir_entry &bde) -> int {
-          driver->get_bucket_cache()->add_entry(dpp, b->get_name(), bde);
+          driver->get_bucket_cache()->add_entry(dpp, b->get_fname(), bde);
         return 0;
       }, fill_flags);
 
@@ -2898,7 +3143,7 @@ int POSIXObject::link_temp_file(const DoutPrefixProvider *dpp, optional_yield y,
 
   fill_cache(dpp, null_yield,
       [&](const DoutPrefixProvider *dpp, rgw_bucket_dir_entry &bde) -> int {
-	driver->get_bucket_cache()->add_entry(dpp, b->get_name(), bde);
+	driver->get_bucket_cache()->add_entry(dpp, b->get_fname(), bde);
 	return 0;
       });
   return 0;
@@ -3857,7 +4102,7 @@ int POSIXMultipartUpload::complete(const DoutPrefixProvider *dpp,
   to->stat(dpp);
   to->fill_cache( nullptr, null_yield,
       [&](const DoutPrefixProvider *dpp, rgw_bucket_dir_entry &bde) -> int {
-	driver->get_bucket_cache()->add_entry(dpp, sb->get_name(), bde);
+	driver->get_bucket_cache()->add_entry(dpp, sb->get_fname(), bde);
 	return 0;
       });
 
