@@ -27072,22 +27072,31 @@ protected:
     ASSERT_EQ(remove_by(g, "d/" + key, v[at].id), 0);
     v.erase(v.begin() + at);
   }
-  /* the disk has the newest version as the current one, and `g` says so.
-   * A delete marker may be there as a file, once a newer version went. */
+  /* the disk has the newest version as the current one, or no current file
+   * where that is a delete marker, and `g` says so */
   void check(Gateway g, const std::string& key) {
     const auto& v = model[key];
     const bool is_there = !v.empty() && !v.back().marker;
-    if (is_there || v.empty()) {
-      ASSERT_EQ(sf::exists(bucket_path() / "d" / key), is_there) << key;
-    }
-    if (sf::exists(bucket_path() / "d" / key)) {
+    ASSERT_EQ(sf::exists(bucket_path() / "d" / key), is_there) << key;
+    if (is_there) {
       ASSERT_EQ(current_id(key), v.back().id) << key;
     }
-    auto obj = g.b->get_object(rgw_obj_key("d/" + key));
-    if (is_there || !sf::exists(bucket_path() / "d" / key)) {
-      ASSERT_EQ(obj->load_obj_state(env->dpp, null_yield),
-		is_there ? 0 : -ENOENT) << key;
+    reads(g, key, is_there ? 0 : -ENOENT);
+    if (!v.empty() && v.back().marker) {
+      ASSERT_TRUE(sf::exists(versions() / (key + "_" + v.back().id))) << key;
     }
+  }
+  /* what a request for the object, whichever its version, gets */
+  void reads(Gateway g, const std::string& key, int want) {
+    auto obj = g.b->get_object(rgw_obj_key("d/" + key));
+    ASSERT_EQ(obj->load_obj_state(env->dpp, null_yield), want) << key;
+    ASSERT_EQ(obj->load_obj_state(env->dpp, null_yield), want) << key;
+    if (want < 0) {
+      ASSERT_EQ(obj->is_delete_marker(), !model[key].empty()) << key;
+    }
+    auto read = g.b->get_object(rgw_obj_key("d/" + key));
+    auto op = read->get_read_op(rgw::sal::no_authenticated_user);
+    ASSERT_EQ(op->prepare(null_yield, env->dpp), want) << key;
   }
   int missing(Gateway g) {
     return g.b->get_object(rgw_obj_key("d/none"))->load_obj_state(
@@ -27099,6 +27108,57 @@ protected:
     put(first(), "k");
   }
 };
+
+/* An object whose newest version is a delete marker is deleted, however the
+ * marker became the newest. */
+class NSFSNewestMarkerTest : public NSFSVersionsIndexTest {};
+
+TEST_F(NSFSNewestMarkerTest, StaysInVersionsAndTheObjectIsDeleted)
+{
+  mark(first(), "k");
+  mark(first(), "k");
+  put(first(), "k");
+  ASSERT_EQ(rows(true).size(), 5u);
+  /* the current version goes, and then the newer marker */
+  for (int i = 0; i < 2; ++i) {
+    remove(first(), "k", model["k"].size() - 1);
+    ASSERT_NO_FATAL_FAILURE(check(first(), "k"));
+    ASSERT_NO_FATAL_FAILURE(check(second(), "k"));
+    EXPECT_TRUE(rows(false).empty());
+    agrees();
+  }
+  remove(first(), "k", model["k"].size() - 1);
+  ASSERT_NO_FATAL_FAILURE(check(first(), "k"));
+  EXPECT_EQ(rows(false).size(), 1u);
+  agrees();
+}
+
+/* as gateways left it that made the marker the current file */
+TEST_F(NSFSNewestMarkerTest, AsTheCurrentFileReadsAsDeleted)
+{
+  const auto place = [this] {
+    mark(first(), "k");
+    sf::rename(versions() / ("k_" + model["k"].back().id),
+	       bucket_path() / "d/k");
+  };
+  place();
+  ASSERT_NO_FATAL_FAILURE(reads(first(), "k", -ENOENT));
+  /* a PUT and a DELETE keep it as a version */
+  const auto marker = model["k"].back().id;
+  put(first(), "k");
+  ASSERT_NO_FATAL_FAILURE(check(first(), "k"));
+  EXPECT_TRUE(sf::exists(versions() / ("k_" + marker)));
+  place();
+  const auto second_marker = model["k"].back().id;
+  mark(first(), "k");
+  ASSERT_NO_FATAL_FAILURE(check(first(), "k"));
+  EXPECT_TRUE(sf::exists(versions() / ("k_" + second_marker)));
+  /* and it can be deleted, which gives the object back */
+  remove(first(), "k", model["k"].size() - 1);
+  remove(first(), "k", model["k"].size() - 1);
+  ASSERT_NO_FATAL_FAILURE(check(first(), "k"));
+  EXPECT_EQ(model["k"].size(), 4u);
+}
 
 TEST_F(NSFSVersionsIndexTest, OwnChangesNeedOneRead)
 {

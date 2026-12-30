@@ -1307,6 +1307,9 @@ static std::string newest_version_entry(const DoutPrefixProvider* dpp,
  * fgetxattr() it would otherwise repeat. */
 struct PromoteResult {
   bool promoted{false};
+  /* the newest version is a delete marker, version_id, and stays where it
+   * is:  the object is deleted */
+  bool marker{false};
   std::string version_id;
   std::string etag;
 };
@@ -1434,7 +1437,21 @@ static int promote_version(int parent_fd, const std::string& leaf,
     }
 
     SafeResult sr = SafeResult::ERROR;
+    bool marker = false;
     auto publish = [&]() -> int {
+      /* A delete marker is the newest version from .versions/, where a
+       * delete puts it and NooBaa leaves it.  As the current file it would
+       * be an empty object. */
+      const int cfd = ::openat(vfd, max_name.c_str(), O_RDONLY | O_NOFOLLOW);
+      if (cfd >= 0) {
+        char buf[8];
+        const std::string dm_x = xs->disk_name(RGW_NSFS_ATTR_DELETE_MARKER);
+        marker = nsfs::fgetxattr(cfd, dm_x.c_str(), buf, sizeof(buf)) > 0;
+        ::close(cfd);
+        if (marker) {
+          return 0;
+        }
+      }
       /* CAS link: .versions/candidate → current path */
       sr = fs_strategy->safe_link(dpp, vfd, max_name,
                                   parent_fd, leaf,
@@ -1488,6 +1505,19 @@ static int promote_version(int parent_fd, const std::string& leaf,
       ::close(vfd);
       return aret;
     }
+    auto stays = [&] {
+      ldpp_dout_fmt(dpp, 10, "promote_version: {} is deleted by {}", leaf,
+			     max_name);
+      if (out) {
+        out->marker = true;
+        out->version_id = max_name.substr(leaf.size() + 1);
+      }
+      ::close(vfd);
+      return 0;
+    };
+    if (marker) {
+      return stays();
+    }
 
     /* The ladder's last rung.  No identity record names this file's
      * owner -- a version written over NFS or SMB, where there is no
@@ -1517,6 +1547,9 @@ static int promote_version(int parent_fd, const std::string& leaf,
         ldpp_dout_fmt(dpp, 0, "ERROR: promote_version: {} could not be "
 			      "published with capabilities raised: {}", leaf,
 			      cpp_strerror(-rret));
+      }
+      if (marker) {
+        return stays();
       }
     }
 
@@ -16635,9 +16668,33 @@ bool NSFSObject::is_sync_completed(const DoutPrefixProvider* dpp, optional_yield
   return false;
 }
 
+/* Before promote_version() left delete markers in .versions/, one that
+ * became the newest version was made the current file.  Such a tree has them
+ * still. */
+int NSFSObject::deleted_by_current(const DoutPrefixProvider* dpp)
+{
+  if (!state.exists || !state.is_dm) {
+    return 0;
+  }
+  if (ent->get_fd() < 0) {
+    ent->open(dpp);
+  }
+  const int fd = ent->get_fd();
+  dm_version_id = (fd >= 0)
+    ? recorded_version_id(fd, xattr_strategy(), xattr_fallback())
+    : nsfs_version_id_from_statx(ent->get_stx());
+  state.exists = false;
+  state.accounted_size = state.size = 0;
+  return -ENOENT;
+}
+
 int NSFSObject::load_obj_state(const DoutPrefixProvider* dpp, optional_yield y, bool follow_olh)
 {
+  const bool any_version = names_no_version();
   int ret = stat(dpp);
+  if ((ret == 0) && any_version) {
+    ret = deleted_by_current(dpp);
+  }
   if (ret < 0) {
     if (state.is_dm && !dm_version_id.empty()) {
       state.obj.key.instance = dm_version_id;
@@ -17841,7 +17898,11 @@ int NSFSObject::NSFSReadOp::prepare(optional_yield y, const DoutPrefixProvider* 
     source->set_access(identity, /*read_only=*/true);
   }
 
+  const bool any_version = source->names_no_version();
   int ret = source->stat(dpp);
+  if ((ret == 0) && any_version) {
+    ret = source->deleted_by_current(dpp);
+  }
   if (ret < 0)
     return ret;
 
@@ -18406,7 +18467,7 @@ static void cache_promoted_current(NSFSDriver* driver,
   }
 
   std::string promoted_ver = promoted.version_id;
-  if (!promoted.promoted) {
+  if (!promoted.promoted && !promoted.marker) {
     /* promote_version() promoted nothing -- a current version already
      * existed, so another writer won -- so describe what is on disk.  An
      * empty instance would make a *distinct* cache key and add a row
@@ -18420,7 +18481,7 @@ static void cache_promoted_current(NSFSDriver* driver,
     /* the record, as everywhere an id is reported */
     promoted_ver = is_null ? NULL_VERSION_ID : vit->second.to_str();
   }
-  if (promoted.etag.empty()) {
+  if (promoted.etag.empty() && !promoted.marker) {
     auto eit = pattrs.find(RGW_ATTR_ETAG);
     if (eit != pattrs.end()) {
       promoted.etag = eit->second.to_str();
@@ -18443,7 +18504,7 @@ static void cache_promoted_current(NSFSDriver* driver,
   bde.flags = rgw_bucket_dir_entry::FLAG_VER |
               rgw_bucket_dir_entry::FLAG_CURRENT;
   auto dit = pattrs.find(RGW_NSFS_ATTR_DELETE_MARKER);
-  if (dit != pattrs.end() && dit->second.length() > 0) {
+  if (promoted.marker || (dit != pattrs.end() && dit->second.length() > 0)) {
     bde.flags |= rgw_bucket_dir_entry::FLAG_DELETE_MARKER;
   }
   ACLOwner acl_owner;
@@ -18452,6 +18513,42 @@ static void cache_promoted_current(NSFSDriver* driver,
 
   const auto rst = file::listing::EntryStat::of(pstx);
   driver->get_bucket_cache()->add_entry(dpp, bucket_name, bde, &rst);
+}
+
+/* What is the current version after promote_version(), for the listing
+ * cache:  the current file, or the delete marker in .versions/ */
+static void cache_after_promote(NSFSDriver* driver,
+				const nsfs::XattrStrategy* xs,
+				const DoutPrefixProvider* dpp,
+				const ACLOwner& bucket_owner,
+				const std::string& bucket_name,
+				const std::string& obj_name,
+				int parent_fd, const std::string& leaf,
+				PromoteResult& promoted,
+				const nsfs::FSIdentity& id,
+				const nsfs::AccessStrategy* model)
+{
+  int dir_fd = parent_fd;
+  std::string name = leaf;
+  if (promoted.marker) {
+    dir_fd = openat_as(dpp, id, model, parent_fd, HIDDEN_VERSIONS_PATH.c_str(),
+		       O_RDONLY | O_DIRECTORY);
+    if (dir_fd < 0) {
+      ldpp_dout_fmt(dpp, 4, "delete_obj: {}:  {} not opened: {}", leaf,
+			    HIDDEN_VERSIONS_PATH, cpp_strerror(-dir_fd));
+      return;
+    }
+    name = nsfs_ver_entry(leaf, promoted.version_id);
+  }
+  struct statx pstx;
+  if (nsfs::statx(dir_fd, name.c_str(), AT_SYMLINK_NOFOLLOW, STATX_ALL,
+		  &pstx) == 0) {
+    cache_promoted_current(driver, xs, dpp, bucket_owner, bucket_name,
+			   obj_name, dir_fd, name, promoted, pstx);
+  }
+  if (promoted.marker) {
+    ::close(dir_fd);
+  }
 }
 
 int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
@@ -18735,15 +18832,12 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
 			  source->xattr_strategy(),
 			  source->driver->get_identity_db(), identity, model, y,
 			  &promoted);
-          struct statx pstx;
-          if (nsfs::statx(promote_fd, promote_leaf.c_str(),
-                    AT_SYMLINK_NOFOLLOW, STATX_ALL, &pstx) == 0) {
-            cache_promoted_current(source->driver, source->xattr_strategy(),
-                                   dpp, b->default_object_owner(dpp, y),
-                                   b->get_name(),
-                                   source->get_key().get_index_key_name(),
-                                   promote_fd, promote_leaf, promoted, pstx);
-          }
+          cache_after_promote(source->driver, source->xattr_strategy(),
+                              dpp, b->default_object_owner(dpp, y),
+                              b->get_name(),
+                              source->get_key().get_index_key_name(),
+                              promote_fd, promote_leaf, promoted,
+                              identity, model);
           ::close(promote_fd);
         }
         return 0;
@@ -18888,15 +18982,12 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
 			  source->driver->get_identity_db(), identity, model, y,
 			  &promoted);
           /* update cache for the promoted version */
-          struct statx pstx;
-          if (nsfs::statx(parent_fd, leaf_name.c_str(),
-                    AT_SYMLINK_NOFOLLOW, STATX_ALL, &pstx) == 0) {
-            cache_promoted_current(source->driver, source->xattr_strategy(),
-                                   dpp, b->default_object_owner(dpp, y),
-                                   b->get_name(),
-                                   source->get_key().get_index_key_name(),
-                                   parent_fd, leaf_name, promoted, pstx);
-          }
+          cache_after_promote(source->driver, source->xattr_strategy(),
+                              dpp, b->default_object_owner(dpp, y),
+                              b->get_name(),
+                              source->get_key().get_index_key_name(),
+                              parent_fd, leaf_name, promoted,
+                              identity, model);
         }
         return 0;
       }

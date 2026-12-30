@@ -2868,6 +2868,15 @@ private:
   std::map<std::string, int64_t> parts;
   std::unique_ptr<rgw::sal::Bucket> pinned_bucket;
   std::string dm_version_id;
+  /* Does the caller ask for the object, and not for one version of it?
+   * The id that load_obj_state() gave a deleted one is not the caller's. */
+  bool names_no_version() const {
+    return state.obj.key.instance.empty() ||
+      (state.obj.key.instance == dm_version_id);
+  }
+  /* After a stat() of the object:  -ENOENT where its current file is a
+   * delete marker. */
+  int deleted_by_current(const DoutPrefixProvider* dpp);
   /* the last stat() found a directory under a key without the trailing
    * '/', which has no object (stat()) */
   bool names_directory{false};
