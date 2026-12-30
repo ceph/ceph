@@ -382,20 +382,26 @@ class Module(MgrModule):
         history = self.get_unlabeled_counter("osd", "0", path)[path]
         assert len(history) > 0
         last_t = 0.0
+        last_v = 0
         for point in history:
             assert len(point) == 2, point
             t, v = point
             assert isinstance(t, float) and t > 0.0, point
-            assert isinstance(v, int) and v >= 0, point
-            assert t >= last_t, history
+            assert isinstance(v, int), point
+            # osd.op only ever goes up.
+            assert t >= last_t and v >= last_v, history
             last_t = t
+            last_v = v
 
         # A new report may land between the two calls, so the latest point
         # can only be newer than the last one seen above, never older.
         latest = self.get_latest_unlabeled_counter("osd", "0", path)[path]
         assert len(latest) == 2, latest
-        assert latest[0] >= history[-1][0], (latest, history[-1])
-        assert self.get_unlabeled_counter_latest("osd", "0", path) >= 0
+        assert latest[0] >= last_t and latest[1] >= last_v, (latest, history[-1])
+        # Compare with the point read above: this getter returns 0 when there
+        # is no data, so a plain ">= 0" would never fail.
+        value = self.get_unlabeled_counter_latest("osd", "0", path)
+        assert value >= latest[1], (value, latest)
 
         counters = self.get_unlabeled_perf_counters(services=("osd",))
         assert "osd.0" in counters, counters.keys()
@@ -405,7 +411,7 @@ class Module(MgrModule):
                 assert info["priority"] >= self.PRIO_USEFUL, (svc, counter_path, info)
                 assert "value" in info, (svc, counter_path, info)
         op = counters["osd.0"][path]
-        assert isinstance(op["value"], int) and op["value"] >= 0, op
+        assert isinstance(op["value"], int) and op["value"] >= value, (op, value)
 
     def _self_test_misc(self) -> None:
         self.set_uri("http://this.is.a.test.com")
