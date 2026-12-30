@@ -1058,6 +1058,27 @@ TEST_F(NSFSDriverTest, Bucket)
   EXPECT_FALSE(bucket->versioning_enabled());
 }
 
+/* No usage is kept, and the callers read on until told that there is no
+ * more. */
+TEST_F(NSFSDriverTest, ReadingTheUsageEnds)
+{
+  std::map<rgw_user_bucket, rgw_usage_log_entry> usage;
+  RGWUsageIter iter;
+
+  bool truncated = true;
+  EXPECT_EQ(driver->read_all_usage(env->dpp, 0, UINT64_MAX, 1000, &truncated,
+				   iter, usage), 0);
+  EXPECT_FALSE(truncated);
+
+  truncated = true;
+  /* the driver's own, not the TestUser */
+  auto user = driver->NSFSDriver::get_user(rgw_user{"usage"});
+  EXPECT_EQ(user->read_usage(env->dpp, 0, UINT64_MAX, 1000, &truncated, iter,
+			     usage), 0);
+  EXPECT_FALSE(truncated);
+  EXPECT_TRUE(usage.empty());
+}
+
 TEST_F(NSFSDriverTest, BucketCreate)
 {
   std::unique_ptr<rgw::sal::Bucket> bucket;

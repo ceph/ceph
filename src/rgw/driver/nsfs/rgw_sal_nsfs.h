@@ -1822,7 +1822,10 @@ public:
   virtual int read_all_usage(const DoutPrefixProvider *dpp, uint64_t start_epoch, uint64_t end_epoch,
 			     uint32_t max_entries, bool* is_truncated,
 			     RGWUsageIter& usage_iter,
-			     std::map<rgw_user_bucket, rgw_usage_log_entry>& usage) override { return 0; }
+			     std::map<rgw_user_bucket, rgw_usage_log_entry>& usage) override {
+    *is_truncated = false;
+    return 0;
+  }
   virtual int trim_all_usage(const DoutPrefixProvider *dpp, uint64_t start_epoch, uint64_t end_epoch, optional_yield y) override { return 0; }
   virtual int get_config_key_val(std::string name, bufferlist* bl) override { return -ENOTSUP; }
   virtual int meta_list_keys_init(const DoutPrefixProvider *dpp, const std::string& section, const std::string& marker, void** phandle) override;
