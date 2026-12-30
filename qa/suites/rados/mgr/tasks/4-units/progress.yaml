@@ -13,6 +13,7 @@ overrides:
       - \(FS_DEGRADED\)
       - \(OSDMAP_FLAGS\)
       - slow requests
+      - \(SLOW_OPS\)
 
 tasks:
   - cephfs_test_runner:
