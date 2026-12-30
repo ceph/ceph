@@ -2767,6 +2767,230 @@ TEST_P(tm_single_device_test_t, zero_cow_onode_and_lba)
   });
 }
 
+TEST_P(tm_single_device_test_t, zero_cow_undo_cap_and_metrics)
+{
+  using onode::SeastoreNodeExtent;
+  run_async([this] {
+    laddr_t onode_laddr = get_laddr_hint(0x300 * 4096);
+    std::vector<char> orig_onode;
+    checksum_t orig_crc = 0;
+    {
+      auto t = create_transaction();
+      auto ext = with_trans_intr(*t.t, [&](auto &trans) {
+        return tm->alloc_non_data_extent<SeastoreNodeExtent>(
+          trans, laddr_hint_t{onode_laddr}, 16384);
+      }).unsafe_get();
+      onode_laddr = ext->get_laddr();
+      for (size_t i = 0; i < 16384; ++i) {
+        ext->get_bptr().c_str()[i] = static_cast<char>('A' + (i % 26));
+      }
+      orig_onode.assign(ext->get_bptr().c_str(), ext->get_bptr().c_str() + 16384);
+      orig_crc = ext->calc_crc32c();
+      submit_transaction(std::move(t));
+    }
+
+    // 1. Incremental mutations exceeding extent_len / 2 trigger UNDO_CAP detach
+    {
+      auto before = cache->get_zero_cow_stats();
+      auto tw = create_transaction();
+      auto prior = with_trans_intr(*tw.t, [&](auto &trans) {
+        return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+      }).unsafe_get().extent;
+      auto mut = cache->duplicate_for_write(*tw.t, prior)->cast<SeastoreNodeExtent>();
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+      const char *borrowed_ptr = mut->get_bptr().c_str();
+      ASSERT_EQ(borrowed_ptr, prior->get_bptr().c_str());
+      ASSERT_EQ(cache->get_zero_cow_stats().borrowed, before.borrowed + 1);
+
+      auto nem = mut->get_mutable();
+      // First 4096B mutation is below 8192B cap -> stays borrowed
+      nem.set_relative(0, 'X', 4096);
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+      ASSERT_GT(cache->get_undo_arena_used_bytes(), 0u);
+      ASSERT_EQ(cache->get_zero_cow_stats().detached_undo_cap,
+                before.detached_undo_cap);
+
+      // Next 4096B mutation pushes recorded_bytes + sizeof(node_t) + 4096 > 8192
+      // -> detaches prior with undo replayed, keeps mut buffer at same address
+      nem.set_relative(4096, 'Y', 4096);
+      ASSERT_FALSE(mut->is_borrowed_buffer());
+      ASSERT_EQ(mut->get_bptr().c_str(), borrowed_ptr);
+      ASSERT_NE(prior->get_bptr().c_str(), borrowed_ptr);
+      ASSERT_EQ(cache->get_zero_cow_stats().detached_undo_cap,
+                before.detached_undo_cap + 1);
+      // UndoArena must reclaim immediately while tw is still open
+      ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+
+      // Prior must be bit-for-bit restored; mut must contain both 'X' and 'Y'
+      ASSERT_EQ(std::memcmp(orig_onode.data(), prior->get_bptr().c_str(), 16384), 0);
+      ASSERT_EQ(prior->calc_crc32c(), orig_crc);
+      ASSERT_EQ(mut->get_bptr().c_str()[0], 'X');
+      ASSERT_EQ(mut->get_bptr().c_str()[4095], 'X');
+      ASSERT_EQ(mut->get_bptr().c_str()[4096], 'Y');
+      ASSERT_EQ(mut->get_bptr().c_str()[8191], 'Y');
+      ASSERT_EQ(mut->get_bptr().c_str()[8192], orig_onode[8192]);
+
+      // Further mutations after detach proceed cleanly on mut without affecting prior
+      nem.set_relative(8192, 'Z', 4096);
+      ASSERT_EQ(std::memcmp(orig_onode.data(), prior->get_bptr().c_str(), 16384), 0);
+      ASSERT_EQ(mut->get_bptr().c_str()[8192], 'Z');
+      // Drop tw without committing -> undo_arena must reset cleanly
+    }
+    ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+
+    // 2. Full-extent get_write() immediately detaches via UNDO_CAP with 0 arena alloc
+    {
+      auto before = cache->get_zero_cow_stats();
+      auto tw = create_transaction();
+      auto prior = with_trans_intr(*tw.t, [&](auto &trans) {
+        return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+      }).unsafe_get().extent;
+      auto mut = cache->duplicate_for_write(*tw.t, prior)->cast<SeastoreNodeExtent>();
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+      auto nem = mut->get_mutable();
+      char *w = nem.get_write();
+      ASSERT_FALSE(mut->is_borrowed_buffer());
+      ASSERT_EQ(cache->get_zero_cow_stats().detached_undo_cap,
+                before.detached_undo_cap + 1);
+      ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+      std::memset(w, 'F', 16384);
+      ASSERT_EQ(std::memcmp(orig_onode.data(), prior->get_bptr().c_str(), 16384), 0);
+      ASSERT_EQ(prior->calc_crc32c(), orig_crc);
+    }
+    ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+
+    // 3. Verify reader, concurrent-txn, and abort/retire counters
+    {
+      auto before = cache->get_zero_cow_stats();
+      // Reader materialization counter
+      {
+        auto tw = create_transaction();
+        auto prior = with_trans_intr(*tw.t, [&](auto &trans) {
+          return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+        }).unsafe_get().extent;
+        auto mut = cache->duplicate_for_write(*tw.t, prior)->cast<SeastoreNodeExtent>();
+        mut->get_mutable().set_relative(128, 'R', 64);
+        auto tr = create_read_test_transaction();
+        (void)with_trans_intr(*tr.t, [&](auto &trans) {
+          return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+        }).unsafe_get();
+        ASSERT_FALSE(mut->is_borrowed_buffer());
+        ASSERT_EQ(cache->get_zero_cow_stats().materialized_reader,
+                  before.materialized_reader + 1);
+        // UndoArena must reclaim immediately while tw is still open
+        ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+      }
+      ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+
+      // Retire counter + no double-count on subsequent abort
+      {
+        auto b_ret = cache->get_zero_cow_stats();
+        auto tw = create_transaction();
+        auto prior = with_trans_intr(*tw.t, [&](auto &trans) {
+          return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+        }).unsafe_get().extent;
+        auto mut = cache->duplicate_for_write(*tw.t, prior)->cast<SeastoreNodeExtent>();
+        mut->get_mutable().set_relative(64, 'T', 64);
+        cache->retire_extent(*tw.t, mut);
+        ASSERT_FALSE(mut->is_borrowed_buffer());
+        ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+        ASSERT_EQ(cache->get_zero_cow_stats().undone_abort_retire,
+                  b_ret.undone_abort_retire + 1);
+        // Abort tw -> must NOT double-count undone_abort_retire
+        tw.t.reset();
+        ASSERT_EQ(cache->get_zero_cow_stats().undone_abort_retire,
+                  b_ret.undone_abort_retire + 1);
+      }
+
+      // Multi-extent borrow: detaching one must NOT reset arena while another is still borrowed
+      {
+        laddr_t onode_laddr2 = L_ADDR_NULL;
+        std::vector<char> orig_onode2;
+        {
+          auto t = create_transaction();
+          auto ext2 = with_trans_intr(*t.t, [&](auto &trans) {
+            return tm->alloc_non_data_extent<SeastoreNodeExtent>(
+              trans, laddr_hint_t::create_global_md_hint(), 16384);
+          }).unsafe_get();
+          onode_laddr2 = ext2->get_laddr();
+          std::memset(ext2->get_bptr().c_str(), 'M', 16384);
+          orig_onode2.assign(ext2->get_bptr().c_str(), ext2->get_bptr().c_str() + 16384);
+          submit_transaction(std::move(t));
+        }
+        {
+          auto tw = create_transaction();
+          auto p1 = with_trans_intr(*tw.t, [&](auto &trans) {
+            return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+          }).unsafe_get().extent;
+          auto p2 = with_trans_intr(*tw.t, [&](auto &trans) {
+            return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr2, 16384);
+          }).unsafe_get().extent;
+          auto m1 = cache->duplicate_for_write(*tw.t, p1)->cast<SeastoreNodeExtent>();
+          auto m2 = cache->duplicate_for_write(*tw.t, p2)->cast<SeastoreNodeExtent>();
+          ASSERT_TRUE(m1->is_borrowed_buffer());
+          ASSERT_TRUE(m2->is_borrowed_buffer());
+          m1->get_mutable().set_relative(0, '1', 4096);
+          m2->get_mutable().set_relative(0, '2', 128);
+          // Detach m1 via UNDO_CAP while m2 stays borrowed
+          m1->get_mutable().set_relative(4096, '3', 4096);
+          ASSERT_FALSE(m1->is_borrowed_buffer());
+          ASSERT_TRUE(m2->is_borrowed_buffer());
+          ASSERT_GT(cache->get_undo_arena_used_bytes(), 0u);
+          // Abort tw -> m2 must still undo cleanly from the surviving arena
+        }
+        ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+        auto tr = create_read_test_transaction();
+        auto e2 = with_trans_intr(*tr.t, [&](auto &trans) {
+          return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr2, 16384);
+        }).unsafe_get().extent;
+        ASSERT_EQ(std::memcmp(orig_onode2.data(), e2->get_bptr().c_str(), 16384), 0);
+      }
+
+      // Concurrent weak READ counter
+      {
+        auto tw = create_transaction();
+        auto prior = with_trans_intr(*tw.t, [&](auto &trans) {
+          return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+        }).unsafe_get().extent;
+        auto mut = cache->duplicate_for_write(*tw.t, prior)->cast<SeastoreNodeExtent>();
+        mut->get_mutable().set_relative(256, 'C', 64);
+        auto tw_weak = tm->create_transaction(
+          Transaction::src_t::READ, "test_weak_metric", CACHE_HINT_TOUCH, true);
+        ASSERT_FALSE(mut->is_borrowed_buffer());
+        ASSERT_EQ(cache->get_zero_cow_stats().materialized_concurrent,
+                  before.materialized_concurrent + 1);
+      }
+      ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+
+      // Abort counter
+      {
+        auto b_abort = cache->get_zero_cow_stats();
+        {
+          auto tw = create_transaction();
+          auto prior = with_trans_intr(*tw.t, [&](auto &trans) {
+            return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+          }).unsafe_get().extent;
+          auto mut = cache->duplicate_for_write(*tw.t, prior)->cast<SeastoreNodeExtent>();
+          mut->get_mutable().set_relative(384, 'U', 64);
+        }
+        ASSERT_EQ(cache->get_zero_cow_stats().undone_abort_retire,
+                  b_abort.undone_abort_retire + 1);
+      }
+      ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+    }
+
+    // 4. Verify prior remained bit-for-bit intact across all tests
+    {
+      auto tr = create_read_test_transaction();
+      auto ext = with_trans_intr(*tr.t, [&](auto &trans) {
+        return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+      }).unsafe_get().extent;
+      ASSERT_EQ(std::memcmp(orig_onode.data(), ext->get_bptr().c_str(), 16384), 0);
+      ASSERT_EQ(ext->calc_crc32c(), orig_crc);
+    }
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   transaction_manager_test,
   tm_single_device_test_t,

@@ -48,6 +48,8 @@ Cache::Cache(
        "seastore_cachepin_size_pershard"),
       &epm))
 {
+  zero_cow_ctx.on_detach_cb = &Cache::on_borrowed_extent_detached;
+  zero_cow_ctx.on_detach_ctx = this;
   register_metrics(store_index);
   segment_providers_by_device_id.resize(DEVICE_ID_MAX, nullptr);
 }
@@ -55,6 +57,7 @@ Cache::Cache(
 Cache::~Cache()
 {
   LOG_PREFIX(Cache::~Cache);
+  ceph_assert(borrowed_mutating_extents.empty());
   for (auto &i: extents_index) {
     ERROR("extent is still alive -- {}", i);
   }
@@ -123,6 +126,7 @@ void Cache::register_metrics(store_index_t store_index)
   DEBUG("");
 
   stats = {};
+  zero_cow_ctx.metrics = {};
   last_dirty_io = {};
   last_dirty_io_by_src_ext = {};
   last_trim_rewrites = {};
@@ -897,6 +901,42 @@ void Cache::register_metrics(store_index_t store_index)
         sm::description("sum of the version from rewrite-demote extents"),
         {sm::label_instance("shard_store_index", std::to_string(store_index))}
       ),
+      sm::make_counter(
+        "zero_cow_borrowed",
+        zero_cow_ctx.metrics.borrowed,
+        sm::description("total extents duplicated in borrowed-buffer zero-COW mode"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "zero_cow_materialized_reader",
+        zero_cow_ctx.metrics.materialized_reader,
+        sm::description("borrowed extents lazily materialized by a concurrent READ"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "zero_cow_materialized_concurrent",
+        zero_cow_ctx.metrics.materialized_concurrent,
+        sm::description("borrowed extents eagerly materialized by weak READ or concurrent writer"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "zero_cow_detached_structural",
+        zero_cow_ctx.metrics.detached_structural,
+        sm::description("borrowed extents detached due to structural key/child-ptr shift"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "zero_cow_detached_undo_cap",
+        zero_cow_ctx.metrics.detached_undo_cap,
+        sm::description("borrowed extents detached due to per-extent undo byte cap"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
+      sm::make_counter(
+        "zero_cow_undone_abort_retire",
+        zero_cow_ctx.metrics.undone_abort_retire,
+        sm::description("borrowed extents undone on transaction abort or extent retirement"),
+        {sm::label_instance("shard_store_index", std::to_string(store_index))}
+      ),
     }
   );
 }
@@ -1112,10 +1152,12 @@ void Cache::invalidate_extent(
 
 void Cache::materialize_all_borrowed_extents()
 {
-  for (auto &ext : borrowed_mutating_extents) {
-    ext->detach_borrowed_buffer();
+  while (!borrowed_mutating_extents.empty()) {
+    auto &front = borrowed_mutating_extents.front();
+    assert(front.is_borrowed_buffer());
+    front.detach_borrowed_buffer(
+      CachedExtent::borrow_detach_reason_t::CONCURRENT_TXN);
   }
-  borrowed_mutating_extents.clear();
   undo_arena.reset();
 }
 
@@ -1127,10 +1169,10 @@ void Cache::undo_and_release_borrowed_extent(CachedExtent &ext)
   ext.undo_borrowed_mutations(prior->get_bptr().c_str());
   prior->borrowed_by = nullptr;
   ext.clear_borrowed_undo();
+  ext.borrowed_ctx = nullptr;
   ext.borrowed_buffer = false;
-  std::erase_if(borrowed_mutating_extents, [&ext](const CachedExtentRef &e) {
-    return e.get() == &ext || !e->is_borrowed_buffer();
-  });
+  ext.borrowed_hook.unlink();
+  ++zero_cow_ctx.metrics.undone_abort_retire;
   if (borrowed_mutating_extents.empty()) {
     undo_arena.reset();
   }
@@ -1150,18 +1192,16 @@ void Cache::on_transaction_destruct(Transaction& t)
   } else {
     assert(active_write_transactions > 0);
     --active_write_transactions;
-    if (!borrowed_mutating_extents.empty()) {
-      for (auto &ext : t.mutated_block_list) {
-        if (ext->is_borrowed_buffer()) {
-          undo_and_release_borrowed_extent(*ext);
-        }
+    for (auto it = borrowed_mutating_extents.begin();
+         it != borrowed_mutating_extents.end(); ) {
+      auto &e = *it++;
+      if (e.t == &t) {
+        assert(e.is_borrowed_buffer());
+        undo_and_release_borrowed_extent(e);
       }
-      std::erase_if(borrowed_mutating_extents, [&t](const CachedExtentRef &e) {
-        return e->t == &t;
-      });
-      if (borrowed_mutating_extents.empty()) {
-        undo_arena.reset();
-      }
+    }
+    if (borrowed_mutating_extents.empty()) {
+      undo_arena.reset();
     }
   }
   if (t.get_src() == Transaction::src_t::READ) {
@@ -1447,7 +1487,9 @@ CachedExtentRef Cache::duplicate_for_write(
     ret = i->duplicate_for_write_borrowed(t, undo_arena);
     if (ret) {
       ret->borrowed_buffer = true;
-      borrowed_mutating_extents.push_back(ret);
+      ret->borrowed_ctx = &zero_cow_ctx;
+      ++zero_cow_ctx.metrics.borrowed;
+      borrowed_mutating_extents.push_back(*ret);
     }
   }
   if (!ret) {
@@ -1501,22 +1543,21 @@ record_t Cache::prepare_record(
                              trans_src);
 
   t.write_set.clear();
-  if (!borrowed_mutating_extents.empty()) {
-    for (auto &e : borrowed_mutating_extents) {
-      if (e->t == &t && e->is_borrowed_buffer()) {
-        if (e->prior_instance && e->prior_instance->borrowed_by == e.get()) {
-          e->prior_instance->borrowed_by = nullptr;
-        }
-        e->clear_borrowed_undo();
-        e->borrowed_buffer = false;
+  for (auto it = borrowed_mutating_extents.begin();
+       it != borrowed_mutating_extents.end(); ) {
+    auto &e = *it++;
+    if (e.t == &t && e.is_borrowed_buffer()) {
+      if (e.prior_instance && e.prior_instance->borrowed_by == &e) {
+        e.prior_instance->borrowed_by = nullptr;
       }
+      e.clear_borrowed_undo();
+      e.borrowed_ctx = nullptr;
+      e.borrowed_buffer = false;
+      e.borrowed_hook.unlink();
     }
-    std::erase_if(borrowed_mutating_extents, [&t](const CachedExtentRef &e) {
-      return e->t == &t;
-    });
-    if (borrowed_mutating_extents.empty()) {
-      undo_arena.reset();
-    }
+  }
+  if (borrowed_mutating_extents.empty()) {
+    undo_arena.reset();
   }
 
   record_t record(record_type_t::JOURNAL, trans_src);

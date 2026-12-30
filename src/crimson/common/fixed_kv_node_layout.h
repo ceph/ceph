@@ -339,19 +339,45 @@ public:
   struct undo_buffer_t {
     crimson::common::UndoArena *arena = nullptr;
     undo_node_t *head = nullptr;
+    uint32_t recorded_bytes = 0;
+    uint32_t max_bytes = 0;
+    void (*detach_cb)(void*) = nullptr;
+    void *detach_ctx = nullptr;
 
-    void set_arena(crimson::common::UndoArena *a) {
+    void set_arena(crimson::common::UndoArena *a,
+                   uint32_t cap = 0,
+                   void (*cb)(void*) = nullptr,
+                   void *ctx = nullptr) {
       arena = a;
+      recorded_bytes = 0;
+      max_bytes = cap;
+      detach_cb = cb;
+      detach_ctx = ctx;
     }
     bool empty() const { return head == nullptr; }
     void clear() {
       head = nullptr;
       arena = nullptr;
+      recorded_bytes = 0;
+      max_bytes = 0;
+      detach_cb = nullptr;
+      detach_ctx = nullptr;
     }
 
     void push(const undo_entry_t &e) {
-      assert(arena != nullptr);
+      if (!arena) {
+        return;
+      }
+      if (max_bytes > 0 &&
+          recorded_bytes + sizeof(undo_node_t) > max_bytes &&
+          detach_cb) {
+        auto cb = detach_cb;
+        auto ctx = detach_ctx;
+        cb(ctx);
+        return;
+      }
       head = arena->make<undo_node_t>(undo_node_t{head, e});
+      recorded_bytes += sizeof(undo_node_t);
     }
 
     void record_update(uint16_t idx, const VINT &old_val) {

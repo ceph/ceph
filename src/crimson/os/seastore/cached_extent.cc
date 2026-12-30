@@ -120,6 +120,8 @@ bool trans_spec_view_t::cmp_t::operator()(
 CachedExtent::~CachedExtent()
 {
   assert(!borrowed_buffer);
+  assert(!borrowed_hook.is_linked());
+  assert(borrowed_ctx == nullptr);
   assert(borrowed_by == nullptr);
   assert(active_readers == 0);
   if (parent_index) {

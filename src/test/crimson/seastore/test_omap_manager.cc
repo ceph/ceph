@@ -2392,6 +2392,142 @@ TEST_P(omap_manager_test_t, zero_cow_rm_range_and_value_resize_abort)
   });
 }
 
+TEST_P(omap_manager_test_t, zero_cow_undo_cap_detach)
+{
+  run_async([this] {
+    auto restore = seastar::defer([] {
+      crimson::common::local_conf().set_val(
+        "seastore_delta_crc_check", "false").get();
+    });
+    crimson::common::local_conf().set_val(
+      "seastore_delta_crc_check", "true").get();
+    replay();
+
+    omap_root_t omap_root = initialize();
+    // Populate keys whose combined values exceed half of the leaf extent size
+    // while still fitting in a single OMapLeafNode.
+    {
+      auto t = create_mutate_transaction();
+      for (int i = 0; i < 6; ++i) {
+        set_key(omap_root, *t, fmt::format("capk{:02d}", i),
+                std::string(512, static_cast<char>('a' + i)));
+      }
+      submit_transaction(std::move(t));
+    }
+    check_mappings(omap_root);
+
+    auto leaf_addr = omap_root.get_location();
+    extent_len_t leaf_len = 0;
+    std::vector<char> orig_bytes;
+    checksum_t orig_crc = 0;
+    {
+      auto tr = create_read_transaction();
+      auto ext = with_trans_intr(*tr, [&](auto &trans) {
+        return tm->read_extent<omap_manager::OMapLeafNode>(trans, leaf_addr, 0x10000);
+      }).unsafe_get().extent;
+      leaf_len = ext->get_length();
+      orig_bytes.assign(ext->get_bptr().c_str(), ext->get_bptr().c_str() + leaf_len);
+      orig_crc = ext->calc_crc32c();
+    }
+
+    // Repeatedly update keys in one borrowed OMapLeafNode until undo bytes > leaf_len / 2
+    {
+      auto before = cache->get_zero_cow_stats();
+      auto tw = create_mutate_transaction();
+      auto ext = with_trans_intr(*tw, [&](auto &trans) {
+        return tm->read_extent<omap_manager::OMapLeafNode>(trans, leaf_addr, leaf_len);
+      }).unsafe_get().extent;
+      auto mut = cache->duplicate_for_write(*tw, ext)->cast<omap_manager::OMapLeafNode>();
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+
+      // Each update records old_val (512B + key + header ~540B).
+      // Enough rounds are guaranteed to exceed leaf_len / 2 even for 64 KiB leaves.
+      int rounds = static_cast<int>((leaf_len / 2) / 400) + 4;
+      for (int r = 0; r < rounds; ++r) {
+        std::string k = fmt::format("capk{:02d}", r % 6);
+        bufferlist v;
+        v.append(std::string(512, static_cast<char>('A' + (r % 26))));
+        mut->journal_leaf_update(
+          mut->find_string_key(k), k, v,
+          mut->maybe_get_delta_buffer(), mut->maybe_get_undo_buffer());
+      }
+      ASSERT_FALSE(mut->is_borrowed_buffer());
+      ASSERT_EQ(cache->get_zero_cow_stats().detached_undo_cap,
+                before.detached_undo_cap + 1);
+      // UndoArena must reclaim immediately while tw is still open
+      ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+      // Prior must be bit-for-bit identical to original
+      ASSERT_EQ(std::memcmp(orig_bytes.data(), ext->get_bptr().c_str(), leaf_len), 0);
+      ASSERT_EQ(ext->calc_crc32c(), orig_crc);
+      // Abort tw
+    }
+    ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+
+    // Mid-range UNDO_CAP inside journal_leaf_remove_range must pre-check
+    // total range bytes and detach before pushing any entries for [fiter, liter)
+    {
+      auto before = cache->get_zero_cow_stats();
+      auto tw = create_mutate_transaction();
+      auto ext = with_trans_intr(*tw, [&](auto &trans) {
+        return tm->read_extent<omap_manager::OMapLeafNode>(trans, leaf_addr, leaf_len);
+      }).unsafe_get().extent;
+      auto mut = cache->duplicate_for_write(*tw, ext)->cast<omap_manager::OMapLeafNode>();
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+
+      // Record updates until just under leaf_len / 2 (leaving room for < 2 keys
+      // of a 5-key remove_range so the range crosses the cap mid-range).
+      size_t cap = leaf_len / 2;
+      size_t per_upd = omap_manager::OMapLeafNode::undo_leaf_buffer_t::entry_alloc_bytes(6, 512);
+      int pre_rounds = static_cast<int>((cap - per_upd - 128) / per_upd);
+      for (int r = 0; r < pre_rounds; ++r) {
+        std::string k = fmt::format("capk{:02d}", r % 6);
+        bufferlist v;
+        v.append(std::string(512, static_cast<char>('a' + (r % 26))));
+        mut->journal_leaf_update(
+          mut->find_string_key(k), k, v,
+          mut->maybe_get_delta_buffer(), mut->maybe_get_undo_buffer());
+      }
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+      ASSERT_GT(cache->get_undo_arena_used_bytes(), 0u);
+
+      // Removing [capk00, capk05) (~5 * 544B > remaining budget) triggers UNDO_CAP
+      mut->journal_leaf_remove_range(
+        mut->find_string_key("capk00"),
+        mut->find_string_key("capk05"),
+        mut->maybe_get_delta_buffer(), mut->maybe_get_undo_buffer());
+      ASSERT_FALSE(mut->is_borrowed_buffer());
+      ASSERT_EQ(cache->get_zero_cow_stats().detached_undo_cap,
+                before.detached_undo_cap + 1);
+      ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+      // Prior must be bit-for-bit identical (no duplicate keys / overflow)
+      ASSERT_EQ(std::memcmp(orig_bytes.data(), ext->get_bptr().c_str(), leaf_len), 0);
+      ASSERT_EQ(ext->calc_crc32c(), orig_crc);
+      // Mut must have removed capk00..capk04 and kept capk05
+      ASSERT_EQ(mut->find_string_key("capk00"), mut->iter_end());
+      ASSERT_NE(mut->find_string_key("capk05"), mut->iter_end());
+      // Abort tw
+    }
+    ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+
+    // Now do the same via full BtreeOMapManager API and COMMIT + replay
+    {
+      auto before = cache->get_zero_cow_stats();
+      auto tw = create_mutate_transaction();
+      int rounds = static_cast<int>((leaf_len / 2) / 400) + 4;
+      for (int r = 0; r < rounds; ++r) {
+        set_key(omap_root, *tw, fmt::format("capk{:02d}", r % 6),
+                std::string(512, static_cast<char>('0' + (r % 10))));
+      }
+      ASSERT_GE(cache->get_zero_cow_stats().detached_undo_cap,
+                before.detached_undo_cap + 1);
+      submit_transaction(std::move(tw));
+    }
+    ASSERT_EQ(cache->get_undo_arena_used_bytes(), 0u);
+    replay();
+    check_mappings(omap_root);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   omap_manager_test,
   omap_manager_test_t,

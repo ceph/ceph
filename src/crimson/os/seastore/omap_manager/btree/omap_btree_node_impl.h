@@ -443,7 +443,11 @@ struct OMapLeafNode
     Transaction&, crimson::common::UndoArena &arena) final {
     assert(delta_buffer.empty());
     auto ret = new OMapLeafNode(*this, CachedExtent::share_buffer_t{});
-    ret->undo_buffer.set_arena(&arena);
+    ret->undo_buffer.set_arena(
+      &arena,
+      get_length() / 2,
+      &CachedExtent::detach_borrowed_undo_cap_cb,
+      static_cast<CachedExtent*>(ret));
     return CachedExtentRef(ret);
   }
 

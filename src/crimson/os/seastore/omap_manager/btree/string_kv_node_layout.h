@@ -1155,21 +1155,61 @@ public:
   struct undo_leaf_buffer_t {
     crimson::common::UndoArena *arena = nullptr;
     undo_leaf_node_t *head = nullptr;
+    uint32_t recorded_bytes = 0;
+    uint32_t max_bytes = 0;
+    void (*detach_cb)(void*) = nullptr;
+    void *detach_ctx = nullptr;
 
-    void set_arena(crimson::common::UndoArena *a) {
+    void set_arena(crimson::common::UndoArena *a,
+                   uint32_t cap = 0,
+                   void (*cb)(void*) = nullptr,
+                   void *ctx = nullptr) {
       arena = a;
+      recorded_bytes = 0;
+      max_bytes = cap;
+      detach_cb = cb;
+      detach_ctx = ctx;
     }
     bool empty() const { return head == nullptr; }
     void clear() {
       head = nullptr;
       arena = nullptr;
+      recorded_bytes = 0;
+      max_bytes = 0;
+      detach_cb = nullptr;
+      detach_ctx = nullptr;
+    }
+
+    static constexpr size_t align_up_undo(size_t n) {
+      constexpr size_t a = alignof(undo_leaf_node_t);
+      return (n + a - 1) & ~(a - 1);
+    }
+
+    static constexpr size_t entry_alloc_bytes(size_t key_len, size_t val_len) {
+      return align_up_undo(sizeof(undo_leaf_node_t) + key_len + val_len);
+    }
+
+    bool maybe_detach_for_bytes(size_t needed_bytes) {
+      if (!arena) {
+        return true;
+      }
+      if (max_bytes > 0 && recorded_bytes + needed_bytes > max_bytes && detach_cb) {
+        auto cb = detach_cb;
+        auto ctx = detach_ctx;
+        cb(ctx);
+        return true;
+      }
+      return false;
     }
 
     void record_op(undo_leaf_node_t::op_t op,
                    std::string_view key,
                    std::string_view val) {
-      assert(arena != nullptr);
       size_t total = sizeof(undo_leaf_node_t) + key.size() + val.size();
+      size_t alloc_bytes = align_up_undo(total);
+      if (maybe_detach_for_bytes(alloc_bytes)) {
+        return;
+      }
       void *raw = arena->alloc(total, alignof(undo_leaf_node_t));
       auto *n = new (raw) undo_leaf_node_t{
         head,
@@ -1184,6 +1224,7 @@ public:
         std::memcpy(n->val_data(), val.data(), val.size());
       }
       head = n;
+      recorded_bytes += static_cast<uint32_t>(alloc_bytes);
     }
 
     void record_insert(std::string_view key) {
@@ -1288,8 +1329,15 @@ public:
     auto fiter = iterator(this, _fiter.index);
     auto liter = iterator(this, _liter.index);
     if (undo) {
+      size_t range_bytes = 0;
       for (auto iter = fiter; iter != liter; iter++) {
-        undo->record_remove(iter->get_key_view(), iter->get_val_view());
+        range_bytes += undo_leaf_buffer_t::entry_alloc_bytes(
+          iter->get_key_view().size(), iter->get_val_view().size());
+      }
+      if (!undo->maybe_detach_for_bytes(range_bytes)) {
+        for (auto iter = fiter; iter != liter; iter++) {
+          undo->record_remove(iter->get_key_view(), iter->get_val_view());
+        }
       }
     }
     if (recorder) {

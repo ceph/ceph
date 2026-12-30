@@ -228,11 +228,38 @@ class CachedExtent
   friend class onode::DummyNodeExtent;
   friend class onode::TestReplayExtent;
 
+  using borrowed_hook_t = boost::intrusive::list_member_hook<
+    boost::intrusive::link_mode<boost::intrusive::auto_unlink>>;
+  borrowed_hook_t borrowed_hook;
+
+  struct borrowed_metrics_t {
+    uint64_t borrowed = 0;
+    uint64_t materialized_reader = 0;
+    uint64_t materialized_concurrent = 0;
+    uint64_t detached_structural = 0;
+    uint64_t detached_undo_cap = 0;
+    uint64_t undone_abort_retire = 0;
+  };
+  struct borrowed_context_t {
+    borrowed_metrics_t metrics;
+    void (*on_detach_cb)(void *) = nullptr;
+    void *on_detach_ctx = nullptr;
+  };
+  enum class borrow_detach_reason_t : uint8_t {
+    READER,
+    CONCURRENT_TXN,
+    STRUCTURAL,
+    UNDO_CAP,
+  };
+
   uint32_t last_committed_crc = 0;
   bool borrowed_buffer = false;
   // On a stable prior_instance, points to the MUTATION_PENDING child that
   // currently borrows this extent's bufferptr (nullptr otherwise).
   CachedExtent *borrowed_by = nullptr;
+  // Optional pointer to Cache's borrowed-buffer context while borrowed_buffer
+  // is true (used for metrics and O(1) UndoArena reset when list empties).
+  borrowed_context_t *borrowed_ctx = nullptr;
   // Number of live validated READ transactions referencing this extent in
   // Transaction::reader_extents.
   uint32_t active_readers = 0;
@@ -326,16 +353,24 @@ public:
   /// buffer, lazily materialize this extent's pre-mutation buffer now.
   void materialize_if_borrowed() {
     if (__builtin_expect(borrowed_by != nullptr, 0)) {
-      borrowed_by->detach_borrowed_buffer();
+      borrowed_by->detach_borrowed_buffer(borrow_detach_reason_t::READER);
     }
+  }
+
+  /// Static trampoline for undo loggers to detach when exceeding per-extent
+  /// undo byte cap. ctx MUST be static_cast<CachedExtent*>(ext).
+  static void detach_borrowed_undo_cap_cb(void *ctx) {
+    static_cast<CachedExtent*>(ctx)->detach_borrowed_buffer(
+      borrow_detach_reason_t::UNDO_CAP);
   }
 
   /// Materialize prior_instance's buffer with undo replayed and detach from
   /// borrowed-buffer mode. Used when a concurrent reader accesses prior, when
-  /// another write/weak transaction arrives, or when a ParentNode is about to
+  /// another write/weak transaction arrives, when a ParentNode is about to
   /// shift keys/indices (insert/remove/replace) that prior_instance's
-  /// children[] array depends on.
-  void detach_borrowed_buffer() {
+  /// children[] array depends on, or when per-extent undo bytes reach the cap.
+  void detach_borrowed_buffer(
+    borrow_detach_reason_t reason = borrow_detach_reason_t::STRUCTURAL) {
     if (!borrowed_buffer) {
       return;
     }
@@ -348,8 +383,30 @@ public:
     if (prior->borrowed_by == this) {
       prior->borrowed_by = nullptr;
     }
+    auto *ctx = borrowed_ctx;
+    borrowed_ctx = nullptr;
+    if (ctx) {
+      switch (reason) {
+      case borrow_detach_reason_t::READER:
+        ++ctx->metrics.materialized_reader;
+        break;
+      case borrow_detach_reason_t::CONCURRENT_TXN:
+        ++ctx->metrics.materialized_concurrent;
+        break;
+      case borrow_detach_reason_t::STRUCTURAL:
+        ++ctx->metrics.detached_structural;
+        break;
+      case borrow_detach_reason_t::UNDO_CAP:
+        ++ctx->metrics.detached_undo_cap;
+        break;
+      }
+    }
     clear_borrowed_undo();
     borrowed_buffer = false;
+    borrowed_hook.unlink();
+    if (ctx && ctx->on_detach_cb) {
+      ctx->on_detach_cb(ctx->on_detach_ctx);
+    }
   }
 
   /**

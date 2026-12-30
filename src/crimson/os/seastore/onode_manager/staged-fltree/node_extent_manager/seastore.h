@@ -97,7 +97,11 @@ class SeastoreNodeExtent final: public NodeExtent {
   CachedExtentRef duplicate_for_write_borrowed(
     Transaction&, crimson::common::UndoArena &arena) override {
     auto ret = new SeastoreNodeExtent(*this, CachedExtent::share_buffer_t{});
-    ret->undo_log.init(&arena);
+    ret->undo_log.init(
+      &arena,
+      get_length() / 2,
+      &CachedExtent::detach_borrowed_undo_cap_cb,
+      static_cast<CachedExtent*>(ret));
     return CachedExtentRef(ret);
   }
   void undo_borrowed_mutations(char *buf) final {

@@ -31,19 +31,28 @@ struct extent_undo_log_t {
 
   crimson::common::UndoArena *arena = nullptr;
   node_t *head = nullptr;
+  uint32_t recorded_bytes = 0;
+  uint32_t max_bytes = 0;
+  void (*detach_cb)(void*) = nullptr;
+  void *detach_ctx = nullptr;
   bool active = false;
-  bool full_snapshot = false;
 
-  void init(crimson::common::UndoArena *a) {
+  void init(crimson::common::UndoArena *a,
+            uint32_t cap = 0,
+            void (*cb)(void*) = nullptr,
+            void *ctx = nullptr) {
     arena = a;
     head = nullptr;
+    recorded_bytes = 0;
+    max_bytes = cap;
+    detach_cb = cb;
+    detach_ctx = ctx;
     active = true;
-    full_snapshot = false;
   }
 
   void record(uint32_t offset, const void* cur_bytes, uint32_t len,
-              const char* base, uint32_t extent_len) {
-    if (!active || full_snapshot || len == 0) {
+              uint32_t extent_len) {
+    if (!active || len == 0) {
       return;
     }
     assert(arena != nullptr);
@@ -52,18 +61,20 @@ struct extent_undo_log_t {
         head->offset + head->length >= offset + len) {
       return;
     }
-    if (head == nullptr && len == extent_len) {
-      void *raw = arena->alloc(sizeof(node_t) + extent_len, alignof(node_t));
-      auto *n = new (raw) node_t{nullptr, 0, extent_len};
-      std::memcpy(n->bytes(), base, extent_len);
-      head = n;
-      full_snapshot = true;
+    constexpr size_t a = alignof(node_t);
+    size_t total = sizeof(node_t) + len;
+    size_t alloc_bytes = (total + a - 1) & ~(a - 1);
+    if (max_bytes > 0 && recorded_bytes + alloc_bytes > max_bytes && detach_cb) {
+      auto cb = detach_cb;
+      auto ctx = detach_ctx;
+      cb(ctx);
       return;
     }
-    void *raw = arena->alloc(sizeof(node_t) + len, alignof(node_t));
+    void *raw = arena->alloc(total, alignof(node_t));
     auto *n = new (raw) node_t{head, offset, len};
     std::memcpy(n->bytes(), cur_bytes, len);
     head = n;
+    recorded_bytes += static_cast<uint32_t>(alloc_bytes);
   }
 
   void replay_reverse(char* buf) const {
@@ -75,7 +86,10 @@ struct extent_undo_log_t {
   void clear() {
     head = nullptr;
     arena = nullptr;
-    full_snapshot = false;
+    recorded_bytes = 0;
+    max_bytes = 0;
+    detach_cb = nullptr;
+    detach_ctx = nullptr;
     active = false;
   }
 };
@@ -180,7 +194,7 @@ class NodeExtentMutable {
     if (undo_log && undo_log->active) {
       uint32_t off = static_cast<uint32_t>(
         static_cast<const char*>(dst) - base_start);
-      undo_log->record(off, dst, len, base_start, extent_length);
+      undo_log->record(off, dst, len, extent_length);
     }
   }
 
