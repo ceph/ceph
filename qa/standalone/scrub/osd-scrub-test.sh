@@ -1313,6 +1313,101 @@ function TEST_scrub_invalid_stats_keeps_deep_errors() {
 }
 
 
+# Wait for the published scrub-scheduling status of a PG to report (or to stop
+# reporting) that the PG's scrub is blocked by a locked object.
+#
+# $1: PG id
+# $2: 'true' - wait for a 'blocked' status. 'false' - wait for any other status
+# $3: max seconds to wait
+function wait_scrub_blocked_status() {
+    local pgid=$1
+    local expected=$2
+    local -i max_wait=$3
+    local sched blocked
+
+    for ((i=0; i < max_wait; i++)); do
+        sched=$(ceph pg dump pgs --format=json 2>/dev/null | \
+            jq -r --arg pg "$pgid" '.pg_stats[] | select(.pgid == $pg) | .scrub_schedule')
+        if [[ "$sched" == Blocked* ]]; then blocked=true; else blocked=false; fi
+        if [[ -n "$sched" && "$blocked" == "$expected" ]]; then
+            echo "$pgid: scrub schedule: $sched"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "$pgid: scrub schedule: '$sched'. Expected 'blocked' to be $expected"
+    return 1
+}
+
+# A scrub that waits for a locked object for too long is reported as blocked.
+# Verify that:
+# - the OSD and the PG are still responsive after the scrub is reported as
+#   blocked;
+# - the PG is no longer reported as blocked once the object is available, or
+#   if the scrub is aborted by an interval change;
+# - the PG's scrub can be blocked more than once.
+#
+# Note: 'scrubdebug block' also shortens the grace period to 4 seconds.
+function TEST_scrub_blocked_range() {
+    local dir=$1
+    local -A cluster_conf=(
+        ['osds_num']="3"
+        ['pgs_in_pool']="1"
+        ['pool_name']="test"
+    )
+    local TIMEOUT=60
+
+    standard_scrub_cluster $dir cluster_conf || return 1
+    local poolname=${cluster_conf['pool_name']}
+    local pgid="${cluster_conf['pool_id']}.0"
+
+    local testdata_file=$(file_with_random_data 1032)
+    for i in $(seq 1 20); do
+        rados -p $poolname put obj${i} $testdata_file || return 1
+    done
+    rm -f $testdata_file
+
+    local primary=$(get_primary $poolname obj1)
+    local asok=$(get_asok_path osd.$primary)
+    local last_scrub schedule
+    local warning_re="log_channel(cluster) log \\[WRN\\].*blocked on an object for too long"
+    local -i warnings=0
+
+    for ending in unblock unblock interval; do
+        echo "Blocking the scrub of $pgid. To be ended by: $ending"
+        wait_for_pg_clean $pgid || return 1
+        last_scrub=$(get_last_scrub_stamp $pgid)
+        CEPH_ARGS='' timeout 20 ceph daemon $asok scrubdebug $pgid block || return 1
+        ceph tell $pgid scrub || return 1
+
+        # wait for this specific instance to be reported
+        warnings+=1
+        for ((i=0; i < 30; i++)); do
+            test $(grep -c "$warning_re" $dir/osd.$primary.log) -ge $warnings && break
+            sleep 1
+        done
+        test $(grep -c "$warning_re" $dir/osd.$primary.log) -eq $warnings || return 1
+        wait_scrub_blocked_status $pgid true 30 || return 1
+
+        # requires the PG lock
+        schedule=$(timeout 20 ceph pg $pgid query --format=json | jq -r '.scrubber.schedule')
+        test "$schedule" = "blocked" || return 1
+
+        if [[ "$ending" == "interval" ]]; then
+            ceph osd down $primary || return 1
+            wait_for_osd up $primary || return 1
+        fi
+        # (following an interval change: cancel the blocking of the next scrubs)
+        CEPH_ARGS='' timeout 20 ceph daemon $asok scrubdebug $pgid unblock || return 1
+        wait_scrub_blocked_status $pgid false 30 || return 1
+        wait_for_pg_clean $pgid || return 1
+        if [[ "$ending" == "interval" ]]; then
+            ceph tell $pgid scrub || return 1
+        fi
+        wait_for_scrub $pgid "$last_scrub" || return 1
+    done
+}
+
 main osd-scrub-test "$@"
 
 # Local Variables:
