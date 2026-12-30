@@ -72,6 +72,7 @@ class MDSRank;
 class LogSegment;
 class ESubtreeMap;
 
+class CDir;
 struct BacktraceBatch;
 struct BacktraceOp;
 
@@ -196,6 +197,9 @@ public:
   void backtrace_op_done(std::shared_ptr<BacktraceOp> bop, int r);
 
   // Under mds_lock.
+  // Commit a directory that keeps a segment from expiring.  The upkeep
+  // thread does it, a few directories per turn of mds_lock.
+  void expire_dir(CDir *dir, MDSContext *fin, int op_prio);
   void expire_backtraces(uint64_t seq, std::shared_ptr<BacktraceBatch> batch);
   void backtrace_unpinned();
   void backtrace_skipped(std::shared_ptr<BacktraceBatch> const& batch);
@@ -362,7 +366,17 @@ private:
   void write_head(MDSContext *onfinish);
 
   void trim();
+  void commit_open_file_table();
+  void commit_expiring_dirs();
   void log_trim_upkeep(void);
+
+  struct ExpiringDir {
+    std::vector<MDSContext*> waiters;
+    int op_prio = 0;
+  };
+  // directories to commit, auth pinned; protected by mds_lock
+  std::map<CDir*, ExpiringDir> expiring_dirs;
+  CDir *last_expiring_dir = nullptr; // only compared, may be gone
 
   bool debug_subtrees;
   std::atomic_uint64_t event_large_threshold; // accessed by submit thread
