@@ -4320,6 +4320,79 @@ TEST(LibCephFS, UnmountOpenFileNoStall) {
   ASSERT_LT(fastest, std::chrono::seconds(3));
 }
 
+// An unmount must release the inodes it drops at once, not at the next tick of
+// the client.  Unmount right after creating a snapshot of the directory, or
+// after writing a file there.
+static void unmount_no_tick(const std::string& dir, bool write)
+{
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(0, ceph_create(&cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(cmount, "client_tick_interval", "20"));
+  // let any user remove the snapshot of the root
+  ASSERT_EQ(0, ceph_conf_set(cmount, "client_permissions", "false"));
+  ASSERT_EQ(0, do_ceph_mount(cmount, NULL));
+
+  const std::string snap = "unmount_" + std::to_string(getpid());
+  const std::string snap_path = dir + "/.snap/" + snap;
+  const std::string file = dir + "/" + snap;
+  if (write) {
+    int fd = ceph_open(cmount, file.c_str(), O_CREAT|O_RDWR, 0666);
+    ASSERT_LE(0, fd);
+    std::string data(1 << 20, 'x');
+    for (int i = 0; i < 16; i++)
+      ASSERT_EQ((int)data.size(), ceph_write(cmount, fd, data.data(), data.size(), -1));
+    ASSERT_EQ(0, ceph_close(cmount, fd));
+  } else {
+    ASSERT_EQ(0, ceph_mkdir(cmount, snap_path.c_str(), 0777));
+  }
+
+  auto start = std::chrono::steady_clock::now();
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  auto elapsed = std::chrono::steady_clock::now() - start;
+
+  ASSERT_EQ(0, do_ceph_mount(cmount, NULL));
+  if (write)
+    ASSERT_EQ(0, ceph_unlink(cmount, file.c_str()));
+  else
+    ASSERT_EQ(0, ceph_rmdir(cmount, snap_path.c_str()));
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  ASSERT_EQ(0, ceph_release(cmount));
+
+  std::cout << "unmount took " << std::chrono::duration_cast<
+    std::chrono::milliseconds>(elapsed).count() << " ms" << std::endl;
+  ASSERT_LT(elapsed, std::chrono::seconds(10));
+}
+
+// the snapdir inode holds a reference on the inode of its directory
+TEST(LibCephFS, UnmountSnapdirNoStall) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(0, ceph_create(&cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, do_ceph_mount(cmount, NULL));
+
+  const std::string dir = "/unmount_snapdir_" + std::to_string(getpid());
+  ASSERT_EQ(0, ceph_mkdir(cmount, dir.c_str(), 0777));
+  unmount_no_tick(dir, false);
+  ASSERT_EQ(0, ceph_rmdir(cmount, dir.c_str()));
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  ASSERT_EQ(0, ceph_release(cmount));
+}
+
+// the MDS sends a snap message for the root, whose handler drops the last
+// reference of the snapped root inode while unmount() waits for it
+TEST(LibCephFS, UnmountRootSnapNoStall) {
+  for (int i = 0; i < 5 && !HasFatalFailure(); i++)
+    unmount_no_tick("", false);
+}
+
+// the writeback of the data drops the last references of the inode
+TEST(LibCephFS, UnmountDirtyDataNoStall) {
+  unmount_no_tick("", true);
+}
+
 TEST(LibCephFS, UtimensatATFDCWD) {
   pid_t mypid = getpid();
 
