@@ -7,7 +7,7 @@ import { RouterTestingModule } from '@angular/router/testing';
 import { FormArray, ReactiveFormsModule, Validators } from '@angular/forms';
 
 import { ComboBoxModule, GridModule, InputModule, SelectModule } from 'carbon-components-angular';
-import { AUTHMODE, CLIENT_COMPAT } from '../smb.model';
+import { AUTHMODE, CLIENT_COMPAT, DEBUG_LEVEL } from '../smb.model';
 import { FOO_USERSGROUPS } from '../smb-usersgroups-form/smb-usersgroups-form.component.spec';
 import { of } from 'rxjs';
 import { By } from '@angular/platform-browser';
@@ -129,6 +129,56 @@ describe('SmbClusterFormComponent', () => {
     component.smbForm.get('client_compat').setValue(false);
     const request = (component as any).buildRequest();
     expect(request.cluster_resource.client_compat).toBe(CLIENT_COMPAT.Default);
+  });
+
+  it('should have debug level control defaulting to null', () => {
+    expect(component.smbForm.get('debug_level').value).toBeNull();
+  });
+
+  it('should omit debug_level from request by default', () => {
+    component.smbForm.get('auth_mode').setValue(AUTHMODE.ActiveDirectory);
+    component.smbForm.get('domain_settings').setValue('test-realm');
+    component.smbForm.get('cluster_id').setValue('cluster-id');
+    const request = (component as any).buildRequest();
+    expect(request.cluster_resource.debug_level).toBeUndefined();
+  });
+
+  it('should include samba debug_level in request when set', () => {
+    component.smbForm.get('auth_mode').setValue(AUTHMODE.ActiveDirectory);
+    component.smbForm.get('domain_settings').setValue('test-realm');
+    component.smbForm.get('cluster_id').setValue('cluster-id');
+    component.smbForm.get('debug_level').setValue('10');
+    const request = (component as any).buildRequest();
+    expect(request.cluster_resource.debug_level).toEqual({
+      samba: '10'
+    });
+  });
+
+  it('should map named debug levels to tier highs and keep numeric values', () => {
+    expect((component as any).normalizeDebugLevel('0')).toBe('0');
+    expect((component as any).normalizeDebugLevel('3')).toBe('3');
+    expect((component as any).normalizeDebugLevel('8')).toBe('8');
+    expect((component as any).normalizeDebugLevel('10')).toBe('10');
+    expect((component as any).normalizeDebugLevel('INFO')).toBe('8');
+    expect((component as any).normalizeDebugLevel(DEBUG_LEVEL.Notice)).toBe('4');
+  });
+
+  it('should build one debug level option per tier', () => {
+    expect(component.debugLevelOptions).toEqual([
+      { value: '0', label: 'Error' },
+      { value: '2', label: 'Warning' },
+      { value: '4', label: 'Notice' },
+      { value: '8', label: 'Info' },
+      { value: '10', label: 'Debug' }
+    ]);
+  });
+
+  it('should add a custom debug level option for non-tier values', () => {
+    (component as any).ensureDebugLevelOption('3');
+    expect(component.debugLevelOptions).toContainEqual({
+      value: '3',
+      label: 'Notice (3)'
+    });
   });
 
   it('should delete domain', () => {
