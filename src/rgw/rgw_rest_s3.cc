@@ -5051,6 +5051,53 @@ void RGWAbortMultipart_ObjStore_S3::send_response()
   end_header(s, this);
 }
 
+void RGWGetPart_ObjStore_S3::send_response()
+{
+  // The first data callback sends headers. complete() also calls this for
+  // empty parts and failures before the first byte.
+  if (sent_header) {
+    return;
+  }
+  sent_header = true;
+  if (op_ret < 0) {
+    set_req_state_err(s, op_ret);
+    dump_errno(s);
+    if (op_ret == -ERANGE) {
+      dump_header(s, "Content-Range", fmt::format("bytes */{}", s->obj_size));
+    }
+    end_header(s, this);
+    return;
+  }
+
+  set_req_state_err(s, range_str ? STATUS_PARTIAL_CONTENT : 0);
+  dump_errno(s);
+  if (range_str) {
+    dump_range(s, start, end, s->obj_size);
+  }
+  dump_etag(s, etag);
+  const bool completed = upload_state == UploadState::COMPLETED;
+  dump_header(s, "x-amz-multipart-upload-status", completed ? "COMPLETED" : "IN_PROGRESS");
+  if (completed) {
+    dump_header_if_nonempty(s, "x-amz-version-id", s->object->get_instance());
+  }
+  dump_header(s, "x-amz-storage-class",
+              rgw_placement_rule::get_canonical_storage_class(storage_class));
+  if (cksum) {
+    dump_header(s, cksum->header_name(), cksum->to_armor());
+  }
+  for (const auto& [name, value] : crypt_http_responses) {
+    dump_header(s, name, value);
+  }
+  end_header(s, this, "application/octet-stream", total_len);
+}
+
+int RGWGetPart_ObjStore_S3::send_response_data(bufferlist& bl, off_t ofs, off_t len)
+{
+  send_response();
+  int ret = dump_body(s, bl.c_str() + ofs, len);
+  return ret < 0 ? ret : 0;
+}
+
 void RGWListMultipart_ObjStore_S3::send_response()
 {
   if (op_ret)
@@ -5767,6 +5814,8 @@ RGWOp *RGWHandler_REST_Obj_S3::op_get()
 {
   if (is_acl_op()) {
     return new RGWGetACLs_ObjStore_S3;
+  } else if (s->info.args.sub_resource_exists("part")) {
+    return new RGWGetPart_ObjStore_S3;
   } else if (s->info.args.exists("uploadId")) {
     return new RGWListMultipart_ObjStore_S3;
   } else if (s->info.args.exists("layout")) {

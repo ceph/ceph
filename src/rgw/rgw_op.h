@@ -38,6 +38,7 @@
 #include "rgw_cksum.h"
 #include "rgw_common.h"
 #include "rgw_dmclock.h"
+#include "rgw_op_type.h"
 
 struct rgw_crypt_src_identity;
 #include "rgw_sal.h"
@@ -2197,6 +2198,62 @@ public:
   const char* name() const override { return "list_multipart"; }
   std::string canonical_name() const override { return fmt::format("REST.{}.UPLOAD", s->info.method); }
   RGWOpType get_type() override { return RGW_OP_LIST_MULTIPART; }
+  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
+};
+
+class RGWGetPart : public RGWOp {
+protected:
+  std::string upload_id;
+  std::unique_ptr<rgw::sal::MultipartUpload> upload;
+  int part_number{0}; // 1-10,000
+  const char* range_str{nullptr};
+  int64_t start{0};
+  int64_t end{-1};
+  uint64_t total_len{0};
+
+  std::string etag;
+  std::string storage_class;
+  std::map<std::string, std::string> crypt_http_responses;
+  bool checksum_mode{false};
+  std::optional<rgw::cksum::Cksum> cksum;
+
+  enum class UploadState {
+    UNRESOLVED,
+    IN_PROGRESS,
+    COMPLETED
+  };
+
+  UploadState upload_state = UploadState::UNRESOLVED;
+  std::optional<bool> versioning_enabled_at_initiation;
+
+  int find_completed_upload_version(std::unique_ptr<rgw::sal::Object>& candidate,
+                                    std::optional<bool>& versioning_enabled,
+                                    optional_yield y);
+  int parse_range();
+  int stream_part(rgw::sal::Object::ReadOp& reader,
+                  rgw::sal::Object::ReadOp::PartReadResult& part, optional_yield y);
+  virtual int send_response_data(bufferlist& bl, off_t ofs, off_t len) = 0;
+
+public:
+  RGWGetPart() {}
+
+  virtual int init_processing(optional_yield y) override;
+  int verify_permission(optional_yield y) override;
+  void pre_exec() override;
+  void execute(optional_yield y) override;
+
+  virtual int get_params(optional_yield y) = 0;
+  void send_response() override = 0;
+
+  const char* name() const override { return "get_part"; }
+
+  std::string canonical_name() const override
+  {
+    return fmt::format("REST.{}.PART", s->info.method);
+  }
+
+  RGWOpType get_type() override { return RGW_OP_GET_PART; }
+
   uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
 };
 

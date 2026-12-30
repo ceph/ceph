@@ -65,6 +65,7 @@ using rgw::IAM::s3GetBucketRequestPayment;
 using rgw::IAM::s3GetBucketTagging;
 using rgw::IAM::s3GetBucketVersioning;
 using rgw::IAM::s3GetBucketWebsite;
+using rgw::IAM::s3GetIncompleteUpload;
 using rgw::IAM::s3GetLifecycleConfiguration;
 using rgw::IAM::s3GetObject;
 using rgw::IAM::s3GetObjectAcl;
@@ -377,6 +378,7 @@ TEST_F(PolicyTest, Parse3) {
   act2[s3GetBucketLogging] = 1;
   act2[s3GetBucketTagging] = 1;
   act2[s3GetBucketWebsite] = 1;
+  act2[s3GetIncompleteUpload] = 1;
   act2[s3GetLifecycleConfiguration] = 1;
   act2[s3GetReplicationConfiguration] = 1;
   act2[s3GetObjectTagging] = 1;
@@ -453,6 +455,7 @@ TEST_F(PolicyTest, Eval3) {
   s3allow[s3GetBucketLogging] = 1;
   s3allow[s3GetBucketTagging] = 1;
   s3allow[s3GetBucketWebsite] = 1;
+  s3allow[s3GetIncompleteUpload] = 1;
   s3allow[s3GetLifecycleConfiguration] = 1;
   s3allow[s3GetReplicationConfiguration] = 1;
   s3allow[s3GetObjectTagging] = 1;
@@ -863,6 +866,7 @@ TEST_F(ManagedPolicyTest, AmazonS3ReadOnlyAccess)
   act[s3GetBucketLogging] = 1;
   act[s3GetBucketTagging] = 1;
   act[s3GetBucketWebsite] = 1;
+  act[s3GetIncompleteUpload] = 1;
   act[s3GetLifecycleConfiguration] = 1;
   act[s3GetReplicationConfiguration] = 1;
   act[s3GetObjectTagging] = 1;
@@ -1104,6 +1108,45 @@ class DumbUser : public rgw::sal::StoreUser {
     return -ENOTSUP;
   }
 };
+
+TEST_F(PolicyTest, GetIncompleteUploadRequiresIAM) {
+  RGWProcessEnv penv;
+  RGWEnv env;
+  req_state s(cct.get(), penv, &env, 0);
+  const rgw_user reader("reader");
+  s.auth.identity = std::make_unique<rgw::auth::LocalApplier>(
+      cct.get(), std::make_unique<DumbUser>(reader), std::nullopt,
+      std::vector<Policy>{}, rgw::auth::LocalApplier::NO_SUBUSER,
+      std::nullopt, rgw::auth::LocalApplier::NO_ACCESS_KEY);
+  s.perm_mask = RGW_PERM_FULL_CONTROL;
+  rgw_bucket bucket;
+  bucket.name = "example-bucket";
+  const rgw_obj object(bucket, "video.mp4");
+  ACLGrant grant;
+  grant.set_canon(reader, "reader", RGW_PERM_FULL_CONTROL);
+  s.object_acl.get_acl().add_grant(grant);
+
+  auto allowed = [&](rgw::IAM::action_t action) {
+    return verify_object_permission(&s, &s, object, s.user_acl, s.bucket_acl,
+                                    s.object_acl, s.iam_policy, s.iam_identity_policies,
+                                    s.session_policies, action);
+  };
+  EXPECT_TRUE(allowed(s3GetObject));
+  EXPECT_TRUE(allowed(s3GetObjectVersion));
+  EXPECT_FALSE(allowed(s3GetIncompleteUpload));
+
+  s.iam_identity_policies.emplace_back(cct.get(), nullptr, R"({
+    "Statement": [{"Effect":"Allow", "Action":"s3:GetIncompleteUpload",
+                   "Resource":"arn:aws:s3:::example-bucket/video.mp4"}]
+  })", true);
+  EXPECT_TRUE(allowed(s3GetIncompleteUpload));
+
+  s.iam_identity_policies.emplace_back(cct.get(), nullptr, R"({
+    "Statement": [{"Effect":"Deny", "Action":"s3:GetIncompleteUpload",
+                   "Resource":"*"}]
+  })", true);
+  EXPECT_FALSE(allowed(s3GetIncompleteUpload));
+}
 
 TEST_F(IPPolicyTest, IPEnvironment) {
   RGWProcessEnv penv;

@@ -931,7 +931,7 @@ int RGWLC::handle_multipart_expiration(rgw::sal::Bucket* target,
       meta_obj->set_in_extra_data(true);
       const ceph::timespan dur = std::chrono::seconds(
         cct->_conf.get_val<int64_t>("rgw_mp_lock_max_time"));
-      auto serializer = meta_obj->get_serializer(this, y, "RGWCompleteMultipart");
+      auto serializer = meta_obj->get_serializer(this, y, rgw::sal::MPSerializer::completion_lock_name);
       ret = serializer->try_lock(this, dur, y);
       if (ret < 0) {
         ldpp_dout(this, 5) << "not aborting multipart upload " << obj.key

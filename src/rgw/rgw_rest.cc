@@ -29,6 +29,9 @@
 #include "rgw_resolve.h"
 
 #include "rgw_ratelimit.h"
+#include <cerrno>
+#include <cstdlib>
+#include <execution>
 #include <numeric>
 
 #define dout_subsys ceph_subsys_rgw
@@ -1595,6 +1598,39 @@ int RGWListMultipart_ObjStore::get_params(optional_yield y)
   return op_ret;
 }
 
+int RGWGetPart_ObjStore::get_params(optional_yield y)
+{
+  upload_id = s->info.args.get("uploadId");
+
+  if (upload_id.empty()) {
+    return -EINVAL;
+  }
+
+  string part_number_str = s->info.args.get("partNumber");
+  string err;
+  part_number = strict_strtol(part_number_str, 10, &err);
+  if (!err.empty()) {
+    ldpp_dout(s, 10) << "bad part number: " << part_number_str << ": " << err << dendl;
+    return -EINVAL;
+  }
+  if (part_number < 1 || part_number > 10000) {
+    ldpp_dout(s, 10) << "part number out of range: " << part_number << dendl;
+    return -EINVAL;
+  }
+
+  if (s->info.env->exists_prefix("HTTP_X_AMZ_SERVER_SIDE_ENCRYPTION")) {
+    return -ERR_INVALID_REQUEST;
+  }
+  if (auto mode = s->info.env->get_optional("HTTP_X_AMZ_CHECKSUM_MODE")) {
+    if (!boost::algorithm::iequals(*mode, "ENABLED")) {
+      return -EINVAL;
+    }
+    checksum_mode = true;
+  }
+  range_str = s->info.env->get("HTTP_RANGE");
+  return 0;
+}
+
 int RGWListBucketMultiparts_ObjStore::get_params(optional_yield y)
 {
   delimiter = s->info.args.get("delimiter");
@@ -1870,7 +1906,7 @@ int RGWHandler_REST::read_permissions(RGWOp* op_obj, optional_yield y)
   switch (s->op) {
   case OP_HEAD:
   case OP_GET:
-    only_bucket = false;
+    only_bucket = (op_obj->get_type() == RGW_OP_GET_PART);
     break;
   case OP_PUT:
   case OP_POST:

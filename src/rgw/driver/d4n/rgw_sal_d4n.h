@@ -150,6 +150,7 @@ class D4NFilterObject : public FilterObject {
     bool delete_marker{false};
     bool exists_in_cache{false};
     bool load_from_store{false};
+    bool part_source{false};
     bool attrs_read_from_cache{false};
     bool cache_request{false};
 
@@ -202,12 +203,15 @@ class D4NFilterObject : public FilterObject {
 	virtual ~D4NFilterReadOp() = default;
 
 	virtual int prepare(optional_yield y, const DoutPrefixProvider* dpp) override;
+	int prepare_part(int part_num, PartReadResult& result, optional_yield y,
+	                 const DoutPrefixProvider* dpp) override;
 	virtual int iterate(const DoutPrefixProvider* dpp, int64_t ofs, int64_t end,
 			     RGWGetDataCB* cb, optional_yield y) override;
 	virtual int get_attr(const DoutPrefixProvider* dpp, const char* name,
 			      bufferlist& dest, optional_yield y) override;
 
       private:
+	bool part_prepared{false};
 	RGWGetDataCB* client_cb;
 	std::unique_ptr<D4NFilterGetCB> cb;
         std::unique_ptr<rgw::Aio> aio;
@@ -276,6 +280,7 @@ class D4NFilterObject : public FilterObject {
     virtual int set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs,
                             Attrs* delattrs, optional_yield y, uint32_t flags) override;
     virtual int get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp) override;
+    int get_part_source_attrs(optional_yield y, const DoutPrefixProvider* dpp) override;
     virtual int modify_obj_attrs(const char* attr_name, bufferlist& attr_val,
                                optional_yield y, const DoutPrefixProvider* dpp,
 			       uint32_t flags = rgw::sal::FLAG_LOG_OP) override;

@@ -144,6 +144,8 @@ Internally, S3 operations are mapped to ACL permissions thus:
 +---------------------------------------+---------------+
 | ``s3:GetObjectVersionTagging``        | ``READ``      |
 +---------------------------------------+---------------+
+| ``s3:GetIncompleteUpload``            | IAM only      |
++---------------------------------------+---------------+
 | ``s3:ListAllMyBuckets``               | ``READ``      |
 +---------------------------------------+---------------+
 | ``s3:ListBucket``                     | ``READ``      |

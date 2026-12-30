@@ -518,6 +518,8 @@ class RadosObject : public StoreObject {
       RadosReadOp(RadosObject *_source, RGWObjectCtx *_rctx);
 
       virtual int prepare(optional_yield y, const DoutPrefixProvider* dpp) override;
+      int prepare_part(int part_num, PartReadResult& result, optional_yield y,
+                       const DoutPrefixProvider* dpp) override;
 
       /*
        * Both `read` and `iterate` read up through index `end`
@@ -904,6 +906,8 @@ public:
   virtual const ACLOwner& get_owner() const override { return owner; }
   virtual ceph::real_time& get_mtime() override { return mtime; }
   virtual std::unique_ptr<rgw::sal::Object> get_meta_obj() override;
+  int open_part(int part_num, std::unique_ptr<Object>& part,
+                optional_yield y, const DoutPrefixProvider* dpp) override;
   virtual bool supports_crypt_part_salts() const override { return true; }
   virtual int init(const DoutPrefixProvider* dpp, optional_yield y, ACLOwner& owner, rgw_placement_rule& dest_placement, rgw::sal::Attrs& attrs) override;
   virtual int list_parts(const DoutPrefixProvider* dpp, CephContext* cct,

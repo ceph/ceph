@@ -1000,6 +1000,10 @@ int D4NFilterObject::copy_object(const ACLOwner& owner,
   bl_val.append(*etag);
   baseAttrs[RGW_ATTR_ETAG] = std::move(bl_val);
   baseAttrs[RGW_ATTR_ACL] = std::move(attrs[RGW_ATTR_ACL]);
+  if (source_zone.empty()) {
+    // The cache assembles its own destination attributes for CopyObject.
+    baseAttrs.erase(RGW_ATTR_COMPLETED_MPU_INFO);
+  }
 
   bufferlist bl_data;
   dest_version = d4n_dest_object->get_object_version();
@@ -1720,6 +1724,17 @@ bool D4NFilterObject::check_head_exists_in_cache_get_oid(const DoutPrefixProvide
   return found_in_cache;
 }
 
+int D4NFilterObject::get_part_source_attrs(optional_yield y, const DoutPrefixProvider* dpp)
+{
+  // Part reads bypass whole-object cache blocks. Resolve the upload ID,
+  // tags and ACL against the same backend object used for the part.
+  if (cache_request) {
+    return -ENOENT;
+  }
+  part_source = true;
+  return FilterObject::get_part_source_attrs(y, dpp);
+}
+
 int D4NFilterObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp)
 {
   bool is_latest_version = true;
@@ -1912,6 +1927,10 @@ void D4NFilterDriver::shutdown()
 
 std::unique_ptr<Object::ReadOp> D4NFilterObject::get_read_op()
 {
+  // Keep cache-only requests on the D4N path so prepare_part() rejects them.
+  if (part_source && !cache_request) {
+    return FilterObject::get_read_op();
+  }
   std::unique_ptr<ReadOp> r = next->get_read_op();
   return std::make_unique<D4NFilterReadOp>(std::move(r), this);
 }
@@ -1924,6 +1943,7 @@ std::unique_ptr<Object::DeleteOp> D4NFilterObject::get_delete_op()
 
 int D4NFilterObject::D4NFilterReadOp::prepare(optional_yield y, const DoutPrefixProvider* dpp)
 {
+  part_prepared = false;
   //set a flag to show that incoming instance has no version specified
   bool is_latest_version = true;
   if (source->have_instance()) {
@@ -2057,6 +2077,20 @@ int D4NFilterObject::D4NFilterReadOp::prepare(optional_yield y, const DoutPrefix
   return 0;
 }
 
+int D4NFilterObject::D4NFilterReadOp::prepare_part(int part_num, PartReadResult& result,
+                                                  optional_yield y, const DoutPrefixProvider* dpp)
+{
+  part_prepared = false;
+  // D4N cache blocks use whole-object offsets. A cache-only request cannot
+  // be satisfied with part-relative offsets and must not reach the backend.
+  if (source->is_cache_request()) {
+    return -ENOENT;
+  }
+  int ret = FilterReadOp::prepare_part(part_num, result, y, dpp);
+  part_prepared = (ret == 0);
+  return ret;
+}
+
 void D4NFilterObject::D4NFilterReadOp::cancel() {
   aio->drain();
 }
@@ -2168,6 +2202,10 @@ int D4NFilterObject::D4NFilterReadOp::flush(const DoutPrefixProvider* dpp, rgw::
 int D4NFilterObject::D4NFilterReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs, int64_t end,
                         RGWGetDataCB* cb, optional_yield y) 
 {
+  if (part_prepared) {
+    return FilterReadOp::iterate(dpp, ofs, end, cb, y);
+  }
+
   //special handling in case object size is zero
   if (source->get_size() == 0) {
     return 0;
@@ -2349,6 +2387,10 @@ int D4NFilterObject::D4NFilterReadOp::iterate(const DoutPrefixProvider* dpp, int
 
 int D4NFilterObject::D4NFilterReadOp::get_attr(const DoutPrefixProvider* dpp, const char* name, bufferlist& dest, optional_yield y)
 {
+  if (part_prepared) {
+    return FilterReadOp::get_attr(dpp, name, dest, y);
+  }
+
   rgw::sal::Attrs& attrs = source->get_attrs();
   if (attrs.empty()) {
     auto ret = source->get_obj_attrs(y, dpp);

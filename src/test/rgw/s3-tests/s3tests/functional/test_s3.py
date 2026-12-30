@@ -31,6 +31,7 @@ import pdb
 from collections import namedtuple
 from collections import defaultdict
 from io import BytesIO
+from urllib.parse import urlencode
 
 from .utils import assert_raises
 from .utils import generate_random
@@ -6900,6 +6901,563 @@ def test_multipart_upload_incorrect_etag():
     status, error_code = _get_status_and_error_code(e.response)
     assert status == 400
     assert error_code == 'InvalidPart'
+
+@pytest.fixture(params=[False, True], ids=['unversioned', 'versioned'])
+def get_part_bucket(request):
+    owner = get_client()
+    if not hasattr(owner, 'get_part'):
+        pytest.skip('GetPart requires a botocore S3 model with GetPart support')
+
+    bucket = get_new_bucket()
+    if request.param:
+        check_configure_versioning_retry(bucket, 'Enabled', 'Enabled')
+    return owner, bucket, request.param
+
+
+@pytest.fixture
+def get_part_upload(get_part_bucket):
+    owner, bucket, versioned = get_part_bucket
+    key = 'video.mp4'
+    upload_id, data, parts = _multipart_upload(bucket, key, 1024, client=owner)
+    upload = dict(Bucket=bucket, Key=key, UploadId=upload_id)
+    return owner, upload, data.encode(), parts, versioned
+
+
+def _set_get_part_policy(owner, upload, user_id, allow, deny=(), condition=None):
+    statements = []
+    for effect, actions in [('Allow', allow), ('Deny', deny)]:
+        if actions:
+            statements.append({
+                'Effect': effect,
+                'Principal': {'AWS': f'arn:aws:iam:::user/{user_id}'},
+                'Action': actions,
+                'Resource': f"arn:aws:s3:::{upload['Bucket']}/{upload['Key']}",
+            })
+            if condition:
+                statements[-1]['Condition'] = condition
+    policy = {'Version': '2012-10-17', 'Statement': statements}
+    owner.put_bucket_policy(Bucket=upload['Bucket'], Policy=json.dumps(policy))
+
+
+def _check_get_part(reader, upload, data, state, allowed):
+    if not allowed:
+        error = assert_raises(ClientError, reader.get_part, **upload, PartNumber=1)
+        assert _get_status_and_error_code(error.response) == (403, 'AccessDenied')
+        return
+    response = reader.get_part(**upload, PartNumber=1)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert response['MultipartUploadStatus'] == state
+    assert response['Body'].read() == data
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+@pytest.mark.parametrize('grants,deny,active_allowed,completed_allowed', [
+    ('', '', False, False),
+    ('read', '', False, True),
+    ('other', '', False, False),
+    ('incomplete', '', False, False),
+    ('read other', '', False, True),
+    ('read incomplete', '', True, True),
+    ('other incomplete', '', False, False),
+    ('read other incomplete', '', True, True),
+    ('wildcard', '', True, True),
+    ('wildcard', 'read', False, False),
+    ('wildcard', 'incomplete', False, True),
+])
+def test_get_part_permissions(get_part_upload, grants, deny, active_allowed, completed_allowed):
+    """Read the same upload before and after completion as a non-owner."""
+    owner, upload, data, parts, versioned = get_part_upload
+    reader = get_alt_client()
+    actions = {
+        'read': 's3:GetObjectVersion' if versioned else 's3:GetObject',
+        'other': 's3:GetObject' if versioned else 's3:GetObjectVersion',
+        'incomplete': 's3:GetIncompleteUpload',
+        'wildcard': 's3:Get*',
+    }
+    if grants:
+        _set_get_part_policy(owner, upload, get_alt_user_id(),
+                             [actions[name] for name in grants.split()],
+                             [actions[deny]] if deny else [])
+
+    _check_get_part(reader, upload, data, 'IN_PROGRESS', active_allowed)
+    owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+    _check_get_part(reader, upload, data, 'COMPLETED', completed_allowed)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_get_part_owner_acl(get_part_upload):
+    """The owner ACL supplies the base read but cannot grant GetIncompleteUpload."""
+    owner, upload, data, parts, _ = get_part_upload
+    _check_get_part(owner, upload, data, 'IN_PROGRESS', False)
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    _check_get_part(owner, upload, data, 'IN_PROGRESS', True)
+    owner.delete_bucket_policy(Bucket=upload['Bucket'])
+    owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+    _check_get_part(owner, upload, data, 'COMPLETED', True)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.versioning
+@pytest.mark.fails_on_dbstore
+def test_get_part_versioning_change(get_part_upload):
+    """The required read action follows versioning at initiation, even after completion."""
+    owner, upload, data, parts, versioned = get_part_upload
+    reader = get_alt_client()
+    status = 'Suspended' if versioned else 'Enabled'
+    check_configure_versioning_retry(upload['Bucket'], status, status)
+
+    for state in ['IN_PROGRESS', 'COMPLETED']:
+        if state == 'COMPLETED':
+            owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+        for action, allowed in [('s3:GetObject', not versioned), ('s3:GetObjectVersion', versioned)]:
+            grants = [action]
+            if state == 'IN_PROGRESS':
+                grants.append('s3:GetIncompleteUpload')
+            _set_get_part_policy(owner, upload, get_alt_user_id(), grants)
+            _check_get_part(reader, upload, data, state, allowed)
+
+
+def _assert_get_part_missing(client, upload, code='NoSuchUpload', number=1):
+    error = assert_raises(ClientError, client.get_part, **upload, PartNumber=number)
+    assert _get_status_and_error_code(error.response) == (404, code)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_get_part_missing_and_aborted(get_part_upload):
+    owner, upload, data, _, _ = get_part_upload
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    _check_get_part(owner, upload, data, 'IN_PROGRESS', True)
+    _assert_get_part_missing(owner, upload, 'NoSuchPart', 2)
+    _assert_get_part_missing(owner, dict(upload, Key='wrong-key'))
+    unknown = dict(upload, UploadId=upload['UploadId'] + 'unknown')
+    _assert_get_part_missing(owner, unknown)
+
+    # A reader without ListBucket must not learn whether an upload exists.
+    _set_get_part_policy(owner, upload, get_alt_user_id(), ['s3:Get*'])
+    reader = get_alt_client()
+    _check_get_part(reader, upload, data, 'IN_PROGRESS', True)
+    _check_get_part(reader, unknown, data, 'IN_PROGRESS', False)
+    owner.abort_multipart_upload(**upload)
+    _assert_get_part_missing(owner, upload)
+    _check_get_part(reader, upload, data, 'IN_PROGRESS', False)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_get_part_overlapping_uploads(get_part_upload):
+    owner, first, data, parts, versioned = get_part_upload
+    _set_get_part_policy(owner, first, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    bucket, key = first['Bucket'], first['Key']
+    upload_id, other, other_parts = _multipart_upload(bucket, key, 512, client=owner)
+    second = dict(first, UploadId=upload_id)
+    _check_get_part(owner, first, data, 'IN_PROGRESS', True)
+    _check_get_part(owner, second, other.encode(), 'IN_PROGRESS', True)
+
+    result = owner.complete_multipart_upload(**first, MultipartUpload={'Parts': parts})
+    _check_get_part(owner, first, data, 'COMPLETED', True)
+    _assert_get_part_missing(owner, first, 'NoSuchPart', 2)
+    _check_get_part(owner, second, other.encode(), 'IN_PROGRESS', True)
+    owner.complete_multipart_upload(**second, MultipartUpload={'Parts': other_parts})
+    _check_get_part(owner, second, other.encode(), 'COMPLETED', True)
+
+    if versioned:
+        # A delete marker hides the current key but leaves both versions readable.
+        owner.delete_object(Bucket=bucket, Key=key)
+        historical = owner.get_part(**first, PartNumber=1)
+        assert historical['VersionId'] == result['VersionId']
+        assert historical['Body'].read() == data
+        _check_get_part(owner, second, other.encode(), 'COMPLETED', True)
+        owner.delete_object(Bucket=bucket, Key=key, VersionId=result['VersionId'])
+    _assert_get_part_missing(owner, first)
+
+
+@pytest.mark.fails_on_dbstore
+def test_get_part_copy_and_overwrite(get_part_upload):
+    owner, upload, data, parts, versioned = get_part_upload
+    bucket, key = upload['Bucket'], upload['Key']
+    owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+    owner.copy_object(Bucket=bucket, Key='copy', CopySource={'Bucket': bucket, 'Key': key})
+    _assert_get_part_missing(owner, dict(upload, Key='copy'))
+    _check_get_part(owner, upload, data, 'COMPLETED', True)
+    owner.put_object(Bucket=bucket, Key=key, Body=b'replacement')
+    if versioned:
+        _check_get_part(owner, upload, data, 'COMPLETED', True)
+    else:
+        _assert_get_part_missing(owner, upload)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_get_part_nonconsecutive_completion(get_part_bucket):
+    owner, bucket, _ = get_part_bucket
+    upload = dict(Bucket=bucket, Key='gap')
+    upload['UploadId'] = owner.create_multipart_upload(**upload)['UploadId']
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    # Complete with only part 3. The resulting object cannot be addressed by GetPart.
+    part = owner.upload_part(**upload, PartNumber=3, Body=b'third')
+    response = owner.get_part(**upload, PartNumber=3)
+    assert response['Body'].read() == b'third'
+    parts = [{'PartNumber': 3, 'ETag': part['ETag']}]
+    owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+    _assert_get_part_missing(owner, upload, number=3)
+
+
+def _check_part_data(owner, upload, number, state, data, etag, byte_range=None):
+    args = {}
+    if byte_range:
+        value, first, last = byte_range
+        args['Range'] = value
+    response = owner.get_part(**upload, PartNumber=number, **args)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == (206 if byte_range else 200)
+    assert response['MultipartUploadStatus'] == state
+    assert response['ETag'] == etag
+    if byte_range:
+        assert response['ContentRange'] == f'bytes {first}-{last}/{len(data)}'
+        data = data[first:last + 1]
+    else:
+        assert 'ContentRange' not in response
+    assert response['ContentLength'] == len(data)
+    assert response['Body'].read() == data
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_get_part_data_and_ranges(get_part_bucket):
+    owner, bucket, _ = get_part_bucket
+    upload = dict(Bucket=bucket, Key='video.mp4')
+    upload['UploadId'] = owner.create_multipart_upload(**upload)['UploadId']
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+
+    first = bytes(range(251)) * 21000  # Larger than the 5 MiB minimum for non-final parts.
+    second = b'0123456789abcdefghij'
+    part1 = owner.upload_part(**upload, PartNumber=1, Body=first)
+    old = owner.upload_part(**upload, PartNumber=2, Body=b'old')
+    _check_part_data(owner, upload, 2, 'IN_PROGRESS', b'old', old['ETag'])
+    part2 = owner.upload_part(**upload, PartNumber=2, Body=second)
+    parts = [{'PartNumber': 1, 'ETag': part1['ETag']},
+             {'PartNumber': 2, 'ETag': part2['ETag']}]
+
+    for state in ['IN_PROGRESS', 'COMPLETED']:
+        if state == 'COMPLETED':
+            owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+        _check_part_data(owner, upload, 1, state, first, part1['ETag'])
+        _check_part_data(owner, upload, 2, state, second, part2['ETag'])
+        # Cross the default 4 MiB stripe boundary.
+        _check_part_data(owner, upload, 1, state, first, part1['ETag'],
+                         ('bytes=4194300-4194308', 4194300, 4194308))
+        # Offsets must be relative to part 2 even after completion.
+        for byte_range in [('bytes=3-7', 3, 7), ('bytes=-4', 16, 19),
+                           ('bytes=2-', 2, 19), ('bytes=15-999', 15, 19),
+                           ('bytes=-100', 0, 19)]:
+            _check_part_data(owner, upload, 2, state, second, part2['ETag'], byte_range)
+        for value in ['bytes=20-', 'bytes=8-3', 'bytes=-0', 'bytes=0-1,4-6', 'bad']:
+            error = assert_raises(ClientError, owner.get_part, **upload, PartNumber=2, Range=value)
+            assert _get_status_and_error_code(error.response) == (416, 'InvalidRange')
+            headers = error.response['ResponseMetadata']['HTTPHeaders']
+            assert headers['content-range'] == f'bytes */{len(second)}'
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_get_part_empty(get_part_bucket):
+    owner, bucket, _ = get_part_bucket
+    upload = dict(Bucket=bucket, Key='empty')
+    upload['UploadId'] = owner.create_multipart_upload(**upload)['UploadId']
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    part = owner.upload_part(**upload, PartNumber=1, Body=b'')
+    parts = [{'PartNumber': 1, 'ETag': part['ETag']}]
+    for state in ['IN_PROGRESS', 'COMPLETED']:
+        if state == 'COMPLETED':
+            owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+        _check_part_data(owner, upload, 1, state, b'', part['ETag'])
+        error = assert_raises(ClientError, owner.get_part, **upload, PartNumber=1, Range='bytes=0-')
+        assert _get_status_and_error_code(error.response) == (416, 'InvalidRange')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_get_part_validation(get_part_upload):
+    owner, upload, data, _, _ = get_part_upload
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    _check_get_part(owner, upload, data, 'IN_PROGRESS', True)
+
+    def check_invalid(changes, headers=None, code='InvalidArgument'):
+        # Modify the request after SDK validation but before signing it.
+        def change_request(request, **kwargs):
+            query = dict(uploadId=upload['UploadId'], partNumber=1)
+            query.update(changes)
+            params = {k: v for k, v in query.items() if v is not None}
+            request.url = request.url.partition('?')[0] + '?part&' + urlencode(params)
+            for name, value in (headers or {}).items():
+                if name in request.headers:
+                    del request.headers[name]
+                request.headers[name] = value
+
+        event = 'before-sign.s3.GetPart'
+        owner.meta.events.register(event, change_request)
+        try:
+            error = assert_raises(ClientError, owner.get_part, **upload, PartNumber=1)
+            assert _get_status_and_error_code(error.response) == (400, code), (changes, headers)
+        finally:
+            owner.meta.events.unregister(event, change_request)
+
+    for value in [None, '']:
+        check_invalid({'uploadId': value})
+    for value in [None, '', '0', '-1', '10001', 'abc', '1x']:
+        check_invalid({'partNumber': value})
+    check_invalid({'versionId': 'unexpected'})
+    check_invalid({}, {'x-amz-checksum-mode': 'invalid'})
+    check_invalid({}, {'x-amz-server-side-encryption': 'AES256'}, 'InvalidRequest')
+
+    owner.upload_part(**upload, PartNumber=10000, Body=b'last')
+    response = owner.get_part(**upload, PartNumber=10000)
+    assert response['Body'].read() == b'last'
+    owner.abort_multipart_upload(**upload)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_get_part_routing(get_part_upload):
+    owner, upload, data, parts, _ = get_part_upload
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    # GET with uploadId alone must still dispatch to ListParts.
+    listing = owner.list_parts(**upload)
+    assert listing['UploadId'] == upload['UploadId']
+    assert [part['PartNumber'] for part in listing['Parts']] == [1]
+    _check_get_part(owner, upload, data, 'IN_PROGRESS', True)
+    owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+    _check_get_part(owner, upload, data, 'COMPLETED', True)
+
+    # GET with partNumber alone must still dispatch to GetObject.
+    response = owner.get_object(Bucket=upload['Bucket'], Key=upload['Key'], PartNumber=1)
+    assert response['PartsCount'] == 1
+    assert response['Body'].read() == data
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.checksum
+@pytest.mark.fails_on_dbstore
+def test_get_part_checksum(get_part_bucket):
+    owner, bucket, _ = get_part_bucket
+    upload = dict(Bucket=bucket, Key='checksum')
+    upload['UploadId'] = owner.create_multipart_upload(**upload, ChecksumAlgorithm='SHA256')['UploadId']
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    data = b'payload with a part checksum'
+    checksum = base64.b64encode(hashlib.sha256(data).digest()).decode()
+    part = owner.upload_part(**upload, PartNumber=1, Body=data, ChecksumSHA256=checksum)
+    parts = [{'PartNumber': 1, 'ETag': part['ETag'], 'ChecksumSHA256': checksum}]
+
+    for state in ['IN_PROGRESS', 'COMPLETED']:
+        if state == 'COMPLETED':
+            owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+        response = owner.get_part(**upload, PartNumber=1, ChecksumMode='ENABLED')
+        assert response['MultipartUploadStatus'] == state
+        assert response['Body'].read() == data
+        assert response['ChecksumSHA256'] == checksum
+
+        response = owner.get_part(**upload, PartNumber=1, ChecksumMode='ENABLED', Range='bytes=2-7')
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
+        assert response['Body'].read() == data[2:8]
+        assert 'ChecksumSHA256' not in response
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.encryption
+@pytest.mark.fails_on_dbstore
+@pytest.mark.parametrize('mode', ['aws:kms', pytest.param('AES256', marks=pytest.mark.sse_s3)])
+def test_get_part_encrypted(get_part_bucket, mode):
+    owner, bucket, _ = get_part_bucket
+    encryption = dict(ServerSideEncryption=mode)
+    if mode == 'aws:kms':
+        key_id = get_main_kms_keyid()
+        if key_id is None:
+            pytest.skip('[s3 main] section missing kms_keyid')
+        encryption['SSEKMSKeyId'] = key_id
+
+    upload = dict(Bucket=bucket, Key='encrypted')
+    upload['UploadId'] = owner.create_multipart_upload(**upload, **encryption)['UploadId']
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    data = bytes(range(251)) * 40
+    part = owner.upload_part(**upload, PartNumber=1, Body=data)
+    parts = [{'PartNumber': 1, 'ETag': part['ETag']}]
+    for state in ['IN_PROGRESS', 'COMPLETED']:
+        if state == 'COMPLETED':
+            owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+        response = owner.get_part(**upload, PartNumber=1)
+        assert response['MultipartUploadStatus'] == state
+        assert response['ServerSideEncryption'] == mode
+        assert response['Body'].read() == data
+        _check_part_data(owner, upload, 1, state, data, part['ETag'],
+                         ('bytes=4090-4110', 4090, 4110))
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.encryption
+@pytest.mark.fails_on_dbstore
+def test_get_part_rejects_sse_c(get_part_bucket):
+    owner, bucket, _ = get_part_bucket
+    upload = dict(Bucket=bucket, Key='customer-key')
+    encryption = dict(SSECustomerAlgorithm='AES256', SSECustomerKey=os.urandom(32))
+    upload['UploadId'] = owner.create_multipart_upload(**upload, **encryption)['UploadId']
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    part = owner.upload_part(**upload, PartNumber=1, Body=b'private', **encryption)
+    parts = [{'PartNumber': 1, 'ETag': part['ETag']}]
+    for state in ['IN_PROGRESS', 'COMPLETED']:
+        if state == 'COMPLETED':
+            owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+        error = assert_raises(ClientError, owner.get_part, **upload, PartNumber=1)
+        assert _get_status_and_error_code(error.response) == (400, 'InvalidRequest')
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+@pytest.mark.parametrize('tag_key', ['s3:ExistingObjectTag/color', 's3:ResourceTag/color'])
+def test_get_part_tag_conditions(get_part_bucket, tag_key):
+    """Use the requested upload's tags even when another upload shares the key."""
+    owner, bucket, versioned = get_part_bucket
+    reader = get_alt_client()
+    key = 'colors'
+    owner.put_object(Bucket=bucket, Key=key, Body=b'original', Tagging='color=blue')
+    uploads = {}
+    for color in ['red', 'green']:
+        upload_id, data, parts = _multipart_upload(bucket, key, 1024, client=owner,
+                                                   tagging='color=' + color)
+        upload = dict(Bucket=bucket, Key=key, UploadId=upload_id)
+        uploads[color] = upload, data.encode(), parts
+
+    actions = ['s3:GetObjectVersion' if versioned else 's3:GetObject', 's3:GetIncompleteUpload']
+    red, red_data, red_parts = uploads['red']
+    green, green_data, _ = uploads['green']
+    for state in ['IN_PROGRESS', 'COMPLETED']:
+        if state == 'COMPLETED':
+            owner.complete_multipart_upload(**red, MultipartUpload={'Parts': red_parts})
+        for allowed_color in ['blue', 'red', 'green']:
+            condition = {'StringEquals': {tag_key: allowed_color}}
+            _set_get_part_policy(owner, red, get_alt_user_id(), actions, condition=condition)
+            _check_get_part(reader, red, red_data, state, allowed_color == 'red')
+            _check_get_part(reader, green, green_data, 'IN_PROGRESS', allowed_color == 'green')
+    owner.abort_multipart_upload(**green)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.versioning
+@pytest.mark.fails_on_dbstore
+def test_get_part_version_pagination():
+    owner = get_client()
+    reader = get_alt_client()
+    if not hasattr(reader, 'get_part'):
+        pytest.skip('GetPart requires a botocore S3 model with GetPart support')
+    bucket = get_new_bucket()
+    check_configure_versioning_retry(bucket, 'Enabled', 'Enabled')
+    key = 'history'
+    upload_id, data, parts = _multipart_upload(bucket, key, 1024, client=owner)
+    upload = dict(Bucket=bucket, Key=key, UploadId=upload_id)
+    result = owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+
+    # GetPart scans versions in pages of 100. Push the target beyond the first page.
+    for i in range(101):
+        owner.put_object(Bucket=bucket, Key=key, Body=str(i).encode())
+    _set_get_part_policy(owner, upload, get_alt_user_id(), ['s3:GetObjectVersion'])
+    response = reader.get_part(**upload, PartNumber=1)
+    assert response['VersionId'] == result['VersionId']
+    assert response['MultipartUploadStatus'] == 'COMPLETED'
+    assert response['Body'].read() == data.encode()
+
+    _set_get_part_policy(owner, upload, get_alt_user_id(), ['s3:GetObject'])
+    _check_get_part(reader, upload, data.encode(), 'COMPLETED', False)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+def test_get_part_during_upload(get_part_bucket):
+    owner, bucket, _ = get_part_bucket
+    upload = dict(Bucket=bucket, Key='transmitting')
+    upload['UploadId'] = owner.create_multipart_upload(**upload)['UploadId']
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    url = owner.generate_presigned_url('upload_part', Params=dict(upload, PartNumber=1))
+    paused = threading.Event()
+    resume = threading.Event()
+    data = b'first half' * 1024 + b'second half' * 1024
+
+    class PausedBody:
+        def __len__(self):
+            return len(data)
+
+        def __iter__(self):
+            yield data[:8192]
+            paused.set()
+            assert resume.wait(timeout=30)
+            yield data[8192:]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        put = pool.submit(requests.put, url, data=PausedBody(),
+                          verify=get_config_ssl_verify(), timeout=60)
+        try:
+            assert paused.wait(timeout=15)
+            _assert_get_part_missing(owner, upload, 'NoSuchPart')
+        finally:
+            resume.set()
+        assert put.result().status_code == 200
+    _check_get_part(owner, upload, data, 'IN_PROGRESS', True)
+    owner.abort_multipart_upload(**upload)
+
+
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+@pytest.mark.parametrize('operation', ['complete', 'abort', 'replace'])
+def test_get_part_concurrent_change(get_part_upload, operation):
+    owner, upload, data, parts, _ = get_part_upload
+    _set_get_part_policy(owner, upload, get_main_user_id(), ['s3:GetIncompleteUpload'])
+    _check_get_part(owner, upload, data, 'IN_PROGRESS', True)
+    # Observe a busy upload directly instead of transparently retrying a 503.
+    reader = get_client(botocore.config.Config(signature_version='s3v4', retries={'max_attempts': 0}))
+    replacement = b'replacement' * 512
+    barrier = threading.Barrier(4, timeout=15)
+
+    def read_part():
+        barrier.wait()
+        try:
+            response = reader.get_part(**upload, PartNumber=1)
+        except ClientError as error:
+            status = _get_status_and_error_code(error.response)
+            if operation in ('complete', 'abort') and status == (503, 'ServiceUnavailable'):
+                return
+            if operation == 'abort' and status == (404, 'NoSuchUpload'):
+                return
+            raise
+        body = response['Body'].read()
+        state = response['MultipartUploadStatus']
+        # Either side of the race is valid, but a partial or mixed body is not.
+        if operation == 'replace':
+            assert state == 'IN_PROGRESS'
+            assert body in (data, replacement)
+        else:
+            assert body == data
+            assert state == 'IN_PROGRESS' or (operation == 'complete' and state == 'COMPLETED')
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        reads = [pool.submit(read_part) for _ in range(3)]
+        barrier.wait()
+        if operation == 'complete':
+            owner.complete_multipart_upload(**upload, MultipartUpload={'Parts': parts})
+        elif operation == 'abort':
+            owner.abort_multipart_upload(**upload)
+        else:
+            owner.upload_part(**upload, PartNumber=1, Body=replacement)
+        for read in reads:
+            read.result()
+
+    if operation == 'complete':
+        _check_get_part(owner, upload, data, 'COMPLETED', True)
+    elif operation == 'abort':
+        _assert_get_part_missing(owner, upload)
+    else:
+        _check_get_part(owner, upload, replacement, 'IN_PROGRESS', True)
+        owner.abort_multipart_upload(**upload)
+
 
 def _test_multipart_get_part(storage_class=None):
     bucket_name = get_new_bucket()

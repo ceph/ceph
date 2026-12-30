@@ -1260,6 +1260,12 @@ int FilterObject::FilterReadOp::prepare(optional_yield y, const DoutPrefixProvid
   return 0;
 }
 
+int FilterObject::FilterReadOp::prepare_part(int part_num, PartReadResult& result,
+                                            optional_yield y, const DoutPrefixProvider* dpp)
+{
+  return next->prepare_part(part_num, result, y, dpp);
+}
+
 int FilterObject::FilterReadOp::read(int64_t ofs, int64_t end, bufferlist& bl,
 				     optional_yield y, const DoutPrefixProvider* dpp)
 {
@@ -1305,6 +1311,18 @@ std::unique_ptr<rgw::sal::Object> FilterMultipartUpload::get_meta_obj()
   std::unique_ptr<Object> no = next->get_meta_obj();
 
   return std::make_unique<FilterObject>(std::move(no), bucket);
+}
+
+int FilterMultipartUpload::open_part(int part_num, std::unique_ptr<Object>& part,
+                                     optional_yield y, const DoutPrefixProvider* dpp)
+{
+  std::unique_ptr<Object> obj;
+  int ret = next->open_part(part_num, obj, y, dpp);
+  if (ret < 0) {
+    return ret;
+  }
+  part = std::make_unique<FilterObject>(std::move(obj), bucket);
+  return 0;
 }
 
 int FilterMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y,

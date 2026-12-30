@@ -39,6 +39,7 @@ static const auto signed_subresources = {
   "location",
   "logging",
   "notification",
+  "part",
   "partNumber",
   "policy",
   "policyStatus",

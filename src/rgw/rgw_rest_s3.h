@@ -546,6 +546,14 @@ public:
   void send_response() override;
 };
 
+class RGWGetPart_ObjStore_S3 : public RGWGetPart_ObjStore {
+  bool sent_header{false};
+
+public:
+  void send_response() override;
+  int send_response_data(bufferlist& bl, off_t ofs, off_t len) override;
+};
+
 class RGWListBucketMultiparts_ObjStore_S3 : public RGWListBucketMultiparts_ObjStore {
 public:
   RGWListBucketMultiparts_ObjStore_S3() {

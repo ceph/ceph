@@ -4014,6 +4014,66 @@ int RadosObject::RadosReadOp::prepare(optional_yield y, const DoutPrefixProvider
   return ret;
 }
 
+// Inherit encryption parameters, but keep the part's own size and boundaries.
+static void inherit_part_crypt_attrs(const Attrs& parent, Attrs& part)
+{
+  for (const auto& [name, value] : parent) {
+    if (name.starts_with(RGW_ATTR_CRYPT_PREFIX) &&
+        name != RGW_ATTR_CRYPT_ORIGINAL_SIZE && name != RGW_ATTR_CRYPT_PARTS) {
+      part.try_emplace(name, value);
+    }
+  }
+}
+
+int RadosObject::RadosReadOp::prepare_part(int part_num, PartReadResult& result,
+                                          optional_yield y, const DoutPrefixProvider* dpp)
+{
+  if (part_num <= 0) {
+    return -EINVAL;
+  }
+
+  auto* store = op_target.get_store();
+  auto& bucket_info = op_target.get_bucket_info();
+  RGWObjStateManifest* parent = nullptr;
+  int ret = store->get_obj_state(dpp, octx, bucket_info, source->get_obj(),
+                                 &parent, true, y);
+  if (ret < 0) {
+    return ret;
+  }
+  if (!parent->state.exists) {
+    return -ENOENT;
+  }
+  // Cloud transition replaces the local data with a zero-size tier manifest.
+  if (parent->manifest && parent->manifest->is_tier_type_s3() &&
+      parent->state.size == 0) {
+    return -ERR_INVALID_OBJECT_STATE;
+  }
+
+  RGWObjState* part = nullptr;
+  RGWObjManifest* manifest = parent->manifest ? &*parent->manifest : nullptr;
+  ret = RGWRados::get_part_obj_state(dpp, y, store, bucket_info, octx, manifest,
+                                     part_num, nullptr, false, &part, &manifest,
+                                     RGWRados::PartReadMode::Strict);
+  if (ret < 0) {
+    return ret;
+  }
+
+  // Bind both read() and iterate() to the cached part head. Preparing it
+  // directly avoids GetObject's part-1 fallback and object ETag substitution.
+  op_target.get_obj() = part->obj;
+  parent_op.params = {};
+  parent_op.conds = {};
+  ret = parent_op.prepare(y, dpp);
+  if (ret < 0) {
+    return ret;
+  }
+
+  result.stored_size = part->size;
+  result.attrs = part->attrset;
+  inherit_part_crypt_attrs(parent->state.attrset, result.attrs);
+  return 0;
+}
+
 int RadosObject::RadosReadOp::read(int64_t ofs, int64_t end, bufferlist& bl, optional_yield y, const DoutPrefixProvider* dpp)
 {
   return parent_op.read(ofs, end, bl, y, dpp);
@@ -4424,6 +4484,120 @@ int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct,
 std::unique_ptr<rgw::sal::Object> RadosMultipartUpload::get_meta_obj()
 {
   return bucket->get_object(rgw_obj_key(get_meta(), string(), mp_ns));
+}
+
+int RadosMultipartUpload::open_part(int part_num, std::unique_ptr<Object>& part,
+                                    optional_yield y, const DoutPrefixProvider* dpp)
+{
+  if (part_num <= 0) {
+    return -EINVAL;
+  }
+  // Eligible uploads use the fixed-width keys written by MultipartObjectProcessor.
+  if (!is_v2_upload_id(get_upload_id())) {
+    return -EOPNOTSUPP;
+  }
+
+  auto* rados = store->getRados();
+  auto& bucket_info = bucket->get_info();
+  auto meta = get_meta_obj();
+  meta->set_in_extra_data(true);
+  rgw_raw_obj raw;
+  if (!rados->obj_to_raw(bucket_info.placement_rule, meta->get_obj(), &raw)) {
+    return -EIO;
+  }
+  rgw_rados_ref ref;
+  int ret = rados->get_raw_obj_ref(dpp, raw, &ref);
+  if (ret < 0) {
+    return ret;
+  }
+
+  // Inspect the completion/abort lock in the same read as the published
+  // part. This checks selection only, without holding a lock while streaming.
+  const auto key = fmt::format("part.{:08d}", part_num);
+  std::map<std::string, bufferlist> entries;
+  Attrs meta_attrs;
+  bufferlist lock_info;
+  int lock_ret = 0;
+  librados::ObjectReadOperation op;
+  op.omap_get_vals_by_keys({key}, &entries, nullptr);
+  op.getxattrs(&meta_attrs, nullptr);
+  rados::cls::lock::get_lock_info_start(&op, MPSerializer::completion_lock_name,
+                                        &lock_info, &lock_ret);
+  ret = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), nullptr, y);
+  if (ret < 0) {
+    return ret == -ENOENT ? -ERR_NO_SUCH_UPLOAD : ret;
+  }
+  if (lock_ret < 0) {
+    return lock_ret;
+  }
+  auto p = lock_info.cbegin();
+  std::map<rados::cls::lock::locker_id_t, rados::cls::lock::locker_info_t> lockers;
+  ret = rados::cls::lock::get_lock_info_finish(&p, &lockers, nullptr, nullptr);
+  if (ret < 0) {
+    return ret;
+  }
+  if (!lockers.empty()) {
+    return -EBUSY;
+  }
+
+  auto entry = entries.find(key);
+  if (entry == entries.end()) {
+    return -ERR_INVALID_PART;
+  }
+
+  RGWUploadPartInfo info;
+  try {
+    auto p = entry->second.cbegin();
+    decode(info, p);
+  } catch (const buffer::error&) {
+    return -EIO;
+  }
+
+  // A re-upload can have a randomized prefix. Resolve its head from the
+  // published manifest, never from the upload ID and part number alone.
+  auto& layout = info.manifest;
+  RGWObjManifestRule rule;
+  if (info.num != static_cast<uint32_t>(part_num) || info.etag.empty() ||
+      info.size != layout.get_obj_size() || layout.get_obj().key.name != get_key() ||
+      !layout.get_rule(0, &rule) || rule.start_part_num != info.num ||
+      rule.stripe_max_size == 0) {
+    return -EIO;
+  }
+  auto head = layout.obj_begin(dpp).get_location().get_head_obj();
+  if (!head || head->bucket != bucket_info.bucket || head->key.ns != RGW_OBJ_NS_MULTIPART) {
+    return -EIO;
+  }
+
+  // Keep the reconstructed stripe manifest in the returned object's read context.
+  auto obj = std::make_unique<RadosObject>(store, head->key, bucket);
+  RGWObjState* state = nullptr;
+  RGWObjManifest* part_manifest = nullptr;
+  ret = RGWRados::get_part_obj_state(dpp, y, rados, bucket_info, &obj->get_ctx(),
+                                     &layout, part_num, nullptr, false, &state,
+                                     &part_manifest, RGWRados::PartReadMode::Strict);
+  if (ret < 0) {
+    // The OMAP entry exists. An inconsistent layout is not an unpublished part.
+    return ret == -ERR_INVALID_PART ? -EIO : ret;
+  }
+  const auto etag = state->attrset.find(RGW_ATTR_ETAG);
+  if (state->obj != *head || state->size != info.size ||
+      etag == state->attrset.end() || etag->second.to_str() != info.etag) {
+    return -EIO;
+  }
+
+  inherit_part_crypt_attrs(meta_attrs, state->attrset);
+  // UploadPart stores the data placement in its OMAP manifest.
+  const auto& placement = layout.get_tail_placement().placement_rule;
+  set_attr(state->attrset, RGW_ATTR_STORAGE_CLASS, placement.get_storage_class());
+  if (!info.crypt_salt.empty()) {
+    // Use the same (number, salt) encoding as a completed multipart object.
+    std::vector<std::pair<uint32_t, std::string>> keys{{info.num, info.crypt_salt}};
+    bufferlist bl;
+    ceph::encode(keys, bl);
+    state->attrset[RGW_ATTR_CRYPT_PART_NUMS] = std::move(bl);
+  }
+  part = std::move(obj);
+  return 0;
 }
 
 int RadosMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y, ACLOwner& owner, rgw_placement_rule& dest_placement, rgw::sal::Attrs& attrs)

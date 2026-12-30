@@ -5,6 +5,7 @@
 #include <array>
 #include <concepts>
 #include <optional>
+#include <semaphore>
 #include <cstdlib>
 #include <system_error>
 #include <span>
@@ -29,11 +30,13 @@
 #include "common/utf8.h"
 #include "common/ceph_json.h"
 #include "common/static_ptr.h"
+#include "common/strtol.h"
 #include "common/perf_counters_key.h"
 #include "rgw_cksum.h"
 #include "rgw_cksum_digest.h"
 #include "rgw_common.h"
 #include "common/split.h"
+#include "rgw_iam_policy.h"
 #include "rgw_tracer.h"
 
 #include "rgw_zone.h"
@@ -491,7 +494,73 @@ static int read_bucket_policy(const DoutPrefixProvider *dpp,
   return ret;
 }
 
-static int read_obj_policy(const DoutPrefixProvider *dpp, 
+static int check_object_bucket_suspension(const DoutPrefixProvider* dpp,
+                                          req_state* s,
+                                          const RGWBucketInfo& bucket_info)
+{
+  if (!s->auth.identity->is_admin() && bucket_info.bucket_suspended()) {
+    ldpp_dout(dpp, 0) << "NOTICE: bucket " << bucket_info.bucket.name
+                      << " is suspended" << dendl;
+    return -ERR_BUCKET_SUSPENDED;
+  }
+  return 0;
+}
+
+// Only disclose a missing resource to admins or callers who can list this key.
+static int handle_missing_resource(const DoutPrefixProvider* dpp,
+                                   rgw::sal::Driver* driver, req_state* s,
+                                   RGWBucketInfo& bucket_info,
+                                   map<string, bufferlist>& bucket_attrs,
+                                   boost::optional<Policy>& policy,
+                                   rgw::sal::Bucket* bucket,
+                                   const string& listing_prefix,
+                                   int missing_error, optional_yield y)
+{
+  RGWAccessControlPolicy bucket_policy;
+  int ret = rgw_op_get_bucket_policy_from_attr(dpp, s->cct, driver, bucket_info.owner,
+                                               bucket_attrs, bucket_policy, y);
+  if (ret < 0) {
+    return ret;
+  }
+  if (s->auth.identity->is_admin()) {
+    return missing_error;
+  }
+
+  s->env.emplace("s3:prefix", listing_prefix);
+  if (verify_bucket_permission(dpp, s, bucket->get_key(), s->user_acl,
+                               bucket_policy, policy, s->iam_identity_policies,
+                               s->session_policies, rgw::IAM::s3ListBucket)) {
+    return missing_error;
+  }
+  return -EACCES;
+}
+
+// The caller selects the ACL object. Its internal name may differ from the S3 key.
+static int load_object_policy(const DoutPrefixProvider* dpp,
+                              rgw::sal::Driver* driver, req_state* s,
+                              RGWBucketInfo& bucket_info,
+                              map<string, bufferlist>& bucket_attrs,
+                              RGWAccessControlPolicy& acl,
+                              string* storage_class,
+                              boost::optional<Policy>& policy,
+                              rgw::sal::Bucket* bucket,
+                              rgw::sal::Object* object,
+                              const string& listing_prefix,
+                              optional_yield y)
+{
+  policy = get_iam_policy_from_attr(s->cct, bucket_attrs, s->bucket_tenant);
+
+  int ret = get_obj_policy_from_attr(dpp, s->cct, driver, s->bucket_owner,
+				     acl, storage_class, object, s->yield);
+  if (ret == -ENOENT) {
+    return handle_missing_resource(dpp, driver, s, bucket_info, bucket_attrs,
+                                   policy, bucket, listing_prefix, -ENOENT, y);
+  }
+
+  return ret;
+}
+
+static int read_obj_policy(const DoutPrefixProvider *dpp,
                            rgw::sal::Driver* driver,
                            req_state *s,
                            RGWBucketInfo& bucket_info,
@@ -504,58 +573,23 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
                            optional_yield y,
                            bool copy_src=false)
 {
-  string upload_id;
-  upload_id = s->info.args.get("uploadId");
-  std::unique_ptr<rgw::sal::Object> mpobj;
-  rgw_obj obj;
-
-  if (!s->auth.identity->is_admin() && bucket_info.bucket_suspended()) {
-    ldpp_dout(dpp, 0) << "NOTICE: bucket " << bucket_info.bucket.name
-        << " is suspended" << dendl;
-    return -ERR_BUCKET_SUSPENDED;
+  int ret = check_object_bucket_suspension(dpp, s, bucket_info);
+  if (ret < 0) {
+    return ret;
   }
 
-  // when getting policy info for copy-source obj, upload_id makes no sense.
-  // 'copy_src' is used to make this function backward compatible.
+  const auto& upload_id = s->info.args.get("uploadId");
+  std::unique_ptr<rgw::sal::Object> mpobj;
+  // The destination upload ID does not apply to a copy source.
   if (!upload_id.empty() && !copy_src) {
-    /* multipart upload */
-    std::unique_ptr<rgw::sal::MultipartUpload> upload;
-    upload = bucket->get_multipart_upload(object->get_name(), upload_id);
+    auto upload = bucket->get_multipart_upload(object->get_name(), upload_id);
     mpobj = upload->get_meta_obj();
     mpobj->set_in_extra_data(true);
     object = mpobj.get();
   }
-  policy = get_iam_policy_from_attr(s->cct, bucket_attrs, s->bucket_tenant);
-
-  int ret = get_obj_policy_from_attr(dpp, s->cct, driver, s->bucket_owner,
-				     acl, storage_class, object, s->yield);
-  if (ret == -ENOENT) {
-    // the object doesn't exist, but we can't expose that information to clients
-    // that don't have permission to list the bucket and learn that for
-    // themselves. in that case, return -EACCES instead
-    RGWAccessControlPolicy bucket_policy;
-    ret = rgw_op_get_bucket_policy_from_attr(dpp, s->cct, driver, bucket_info.owner,
-                                             bucket_attrs, bucket_policy, y);
-    if (ret < 0) {
-      return ret;
-    }
-
-    if (s->auth.identity->is_admin()) {
-      return -ENOENT;
-    }
-
-    s->env.emplace("s3:prefix", object->get_name());
-
-    if (verify_bucket_permission(dpp, s, bucket->get_key(), s->user_acl,
-                                 bucket_policy, policy, s->iam_identity_policies,
-                                 s->session_policies, rgw::IAM::s3ListBucket)) {
-      return -ENOENT;
-    } else {
-      return -EACCES;
-    }
-  }
-
-  return ret;
+  return load_object_policy(dpp, driver, s, bucket_info, bucket_attrs, acl,
+                            storage_class, policy, bucket, object,
+                            object->get_name(), y);
 }
 
 // try to read swift account acls from the owning user
@@ -7688,6 +7722,10 @@ void RGWInitMultipart::execute(optional_yield y)
   encode_obj_tags_attr(obj_tags, attrs);
   rgw_cond_decode_objtags(s, attrs);
 
+  bufferlist versioning_bl;
+  encode(s->bucket->versioning_enabled(), versioning_bl);
+  attrs[RGW_ATTR_MPU_INIT_VERSIONING] = std::move(versioning_bl);
+
   std::unique_ptr<rgw::sal::MultipartUpload> upload;
   upload = s->bucket->get_multipart_upload(s->object->get_name(),
 				       upload_id);
@@ -7939,7 +7977,7 @@ void RGWCompleteMultipart::execute(optional_yield y)
     s->cct->_conf.get_val<int64_t>("rgw_mp_lock_max_time");
   const ceph::timespan dur = std::chrono::seconds(max_lock_secs_mp);
 
-  serializer = meta_obj->get_serializer(this, y, "RGWCompleteMultipart");
+  serializer = meta_obj->get_serializer(this, y, rgw::sal::MPSerializer::completion_lock_name);
   op_ret = serializer->try_lock(this, dur, y);
   if (op_ret == -ENOENT) {
     // CompleteMultipartUpload should be idempotent - return success if the
@@ -8047,7 +8085,37 @@ void RGWCompleteMultipart::execute(optional_yield y)
     cksum->encode(cksum_bl);
     target_attrs.emplace(RGW_ATTR_CKSUM, std::move(cksum_bl));
   } /* cksum */
+  std::optional<bool> versioning_enabled;
+  auto attr = target_attrs.extract(RGW_ATTR_MPU_INIT_VERSIONING);
 
+  if (!attr.empty()) {
+    try {
+      auto iter = attr.mapped().cbegin();
+      bool enabled;
+      decode(enabled, iter);
+      versioning_enabled = enabled;
+    } catch (const buffer::error&) {
+      op_ret = -EIO;
+      return;
+    }
+  }
+  const auto& completed_parts = parts->parts;
+  const bool consecutive =
+      completed_parts.begin()->first == 1 &&
+      completed_parts.rbegin()->first ==
+          static_cast<int>(completed_parts.size()); // This works because parts->parts
+  // is a sorted std::map<int, std::string> with unique keys, and completion has already rejected an empty parts map.
+
+  if (versioning_enabled.has_value() && consecutive) {
+    completed_multipart_upload_info info;
+    info.upload_id = upload_id;
+    info.versioning_enabled_at_initiation = *versioning_enabled;
+
+    bufferlist bl;
+    encode(info, bl);
+
+    target_attrs[RGW_ATTR_COMPLETED_MPU_INFO] = std::move(bl);
+  }
   s->object->set_attrs(target_attrs);
 
   // make reservation for notification if needed
@@ -8273,7 +8341,7 @@ void RGWAbortMultipart::execute(optional_yield y)
   int max_lock_secs_mp =
     s->cct->_conf.get_val<int64_t>("rgw_mp_lock_max_time");
   const ceph::timespan dur = std::chrono::seconds(max_lock_secs_mp);
-  auto serializer = meta_obj->get_serializer(this, y, "RGWCompleteMultipart");
+  auto serializer = meta_obj->get_serializer(this, y, rgw::sal::MPSerializer::completion_lock_name);
   op_ret = serializer->try_lock(this, dur, y);
   if (op_ret < 0) {
     if (op_ret == -ENOENT) {
@@ -8342,6 +8410,501 @@ void RGWListMultipart::execute(optional_yield y)
     return;
 
   op_ret = upload->list_parts(this, s->cct, max_parts, marker, NULL, &truncated, y);
+}
+
+// A missing object, missing attribute or different upload ID is a lookup miss.
+// Keep storage and decoding failures distinct from a miss.
+static int match_completed_upload(const DoutPrefixProvider* dpp,
+                                  rgw::sal::Object& candidate,
+                                  const std::string& upload_id,
+                                  std::optional<bool>& versioning_enabled,
+                                  optional_yield y)
+{
+  versioning_enabled.reset();
+  candidate.set_atomic(true);
+  int ret = candidate.get_part_source_attrs(y, dpp);
+  if (ret == -ENOENT) {
+    return 0;
+  }
+  if (ret < 0) {
+    return ret;
+  }
+
+  const auto& attrs = candidate.get_attrs();
+  auto attr = attrs.find(RGW_ATTR_COMPLETED_MPU_INFO);
+  if (attr == attrs.end()) {
+    return 0;
+  }
+
+  completed_multipart_upload_info info;
+  try {
+    auto p = attr->second.cbegin();
+    decode(info, p);
+  } catch (const buffer::error&) {
+    return -EIO;
+  }
+  if (info.upload_id == upload_id) {
+    versioning_enabled = info.versioning_enabled_at_initiation;
+  }
+  return 0;
+}
+
+// On a miss both outputs are empty. The caller already checked the current object.
+int RGWGetPart::find_completed_upload_version(
+    std::unique_ptr<rgw::sal::Object>& candidate,
+    std::optional<bool>& versioning_enabled, optional_yield y)
+{
+  candidate.reset();
+  versioning_enabled.reset();
+  if (!s->bucket->versioned()) {
+    return 0;
+  }
+
+  // This lookup runs before normal request rate limiting. Bound concurrent
+  // scans without blocking RGW workers waiting for a slot.
+  static constexpr int max_scans = 16;
+  static std::counting_semaphore<max_scans> slots{max_scans};
+  if (!slots.try_acquire()) {
+    return -ERR_RATE_LIMITED;
+  }
+  auto release = make_scope_guard([] { slots.release(); });
+
+  constexpr int page_size = 100;
+  rgw::sal::Bucket::ListParams params;
+  params.prefix = s->object->get_name();
+  params.list_versions = true;
+  for (;;) {
+    // Some SAL drivers advance params.marker in list().
+    const auto previous = params.marker;
+    rgw::sal::Bucket::ListResults page;
+    int ret = s->bucket->list(this, params, page_size, page, y);
+    if (ret < 0) {
+      return ret;
+    }
+    for (const auto& entry : page.objs) {
+      rgw_obj_key key = entry.key;
+      // Ordered listings group exact matches before longer keys with this prefix.
+      if (key.name != params.prefix || !key.ns.empty()) {
+        return 0;
+      }
+      if (entry.is_delete_marker() || entry.is_current()) {
+        continue;
+      }
+      // An empty instance would resolve the latest object instead.
+      if (key.instance.empty()) {
+        key.instance = "null";
+      }
+      auto version = s->bucket->get_object(key);
+      ret = match_completed_upload(this, *version, upload_id, versioning_enabled, y);
+      if (ret < 0) {
+        return ret;
+      }
+      if (versioning_enabled.has_value()) {
+        candidate = std::move(version);
+        return 0;
+      }
+    }
+    if (!page.is_truncated) {
+      return 0;
+    }
+    if (page.next_marker.empty() || page.next_marker == previous) {
+      return -EIO;
+    }
+    params.marker = page.next_marker;
+  }
+}
+
+int RGWGetPart::init_processing(optional_yield y)
+{
+  int ret = get_params(y);
+  if (ret < 0) {
+    ldpp_dout(this, 20) << "get_params() returned ret=" << ret << dendl;
+    return ret;
+  }
+
+  // GetPart defers object policy loading until it has selected the ACL object.
+  ret = check_object_bucket_suspension(this, s, s->bucket->get_info());
+  if (ret < 0) {
+    return ret;
+  }
+
+  // Completion publishes the object before removing the upload metadata.
+  // Probe separately so a miss does not bind the request to another version.
+  if (s->info.args.exists("versionId")) {
+    return -EINVAL;
+  }
+  auto candidate = s->bucket->get_object(s->object->get_key());
+  std::optional<bool> completed_versioning;
+  ret = match_completed_upload(this, *candidate, upload_id, completed_versioning, y);
+  if (ret < 0) {
+    return ret;
+  }
+  // Read IAM tags from the same resource as the ACL. For an active upload,
+  // the current object at this key may have unrelated tags.
+  auto load_resolved_policy = [&](rgw::sal::Object& resource) -> int {
+    int result = load_object_policy(this, driver, s, s->bucket->get_info(),
+                                    s->bucket_attrs, s->object_acl, nullptr,
+                                    s->iam_policy, s->bucket.get(), &resource,
+                                    s->object->get_name(), y);
+    if (result < 0) {
+      return result;
+    }
+
+    auto [existing, resource_tag] = rgw_check_policy_condition(this, s);
+    if (existing || resource_tag) {
+      auto& attrs = resource.get_attrs();
+      auto tags = attrs.find(RGW_ATTR_TAGS);
+      if (tags != attrs.end()) {
+        return rgw_iam_add_tags_from_bl(s, tags->second, existing, resource_tag);
+      }
+    }
+    return 0;
+  };
+
+  auto use_completed = [&]() -> int {
+    int result = load_resolved_policy(*candidate);
+    if (result < 0) {
+      return result;
+    }
+    s->object = std::move(candidate);
+    versioning_enabled_at_initiation = completed_versioning;
+    upload_state = UploadState::COMPLETED;
+    return RGWOp::init_processing(y);
+  };
+  if (completed_versioning.has_value()) {
+    return use_completed();
+  }
+
+  auto missing_upload = [&]() {
+    return handle_missing_resource(this, driver, s, s->bucket->get_info(),
+                                   s->bucket_attrs, s->iam_policy, s->bucket.get(),
+                                   s->object->get_name(), -ERR_NO_SUCH_UPLOAD, y);
+  };
+
+  upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
+  auto upload_meta_obj = upload->get_meta_obj();
+  upload_meta_obj->set_in_extra_data(true);
+
+  const int meta_ret = upload_meta_obj->get_obj_attrs(y, this);
+  if (meta_ret < 0 && meta_ret != -ENOENT) {
+    ldpp_dout(this, 10) << "ERROR: failed to retrieve multipart upload metadata, ret="
+                        << meta_ret << dendl;
+    return meta_ret;
+  }
+  if (meta_ret == -ENOENT) {
+    // Completion may have published the object and removed .meta since
+    // the first probe. Use a fresh handle to avoid its cached result.
+    candidate = s->bucket->get_object(s->object->get_key());
+    ret = match_completed_upload(this, *candidate, upload_id, completed_versioning, y);
+    if (ret < 0) {
+      return ret;
+    }
+    if (completed_versioning.has_value()) {
+      return use_completed();
+    }
+  }
+
+  // Completion can leave .meta behind if cleanup fails. A later write can
+  // make the completed version noncurrent, so check it before using .meta.
+  ret = find_completed_upload_version(candidate, completed_versioning, y);
+  if (ret < 0) {
+    return ret;
+  }
+  if (completed_versioning.has_value()) {
+    return use_completed();
+  }
+  if (meta_ret == -ENOENT) {
+    return missing_upload();
+  }
+
+  const auto& attrs = upload_meta_obj->get_attrs();
+  auto iter = attrs.find(RGW_ATTR_MPU_INIT_VERSIONING);
+  if (iter == attrs.end()) {
+    // Uploads without initiation metadata are unavailable to GetPart.
+    return missing_upload();
+  }
+  try {
+    auto p = iter->second.cbegin();
+    bool enabled;
+    decode(enabled, p);
+    versioning_enabled_at_initiation = enabled;
+  } catch (const buffer::error&) {
+    return -EIO;
+  }
+  ret = load_resolved_policy(*upload_meta_obj);
+  if (ret < 0) {
+    ldpp_dout(this, 10) << "ERROR: failed to load multipart upload policy, ret="
+                        << ret << dendl;
+    return ret;
+  }
+  upload_state = UploadState::IN_PROGRESS;
+  return RGWOp::init_processing(y);
+}
+
+int RGWGetPart::verify_permission(optional_yield y)
+{
+  if (upload_state == UploadState::UNRESOLVED ||
+      !versioning_enabled_at_initiation.has_value()) {
+    ldpp_dout(this, 0) << "ERROR: GetPart upload resolution incomplete" << dendl;
+    return -ERR_INTERNAL_ERROR;
+  }
+
+  auto require_permission = [this](rgw::IAM::action_t action) {
+    if (verify_object_permission(this, s, action)) {
+      return 0;
+    }
+    // Naming the denied action in the response would reveal upload state.
+    ldpp_dout(this, 10) << "GetPart permission check failed for "
+                        << rgw::IAM::action_bit_string(action) << dendl;
+    return -EACCES;
+  };
+
+  if (upload_state == UploadState::IN_PROGRESS) {
+    int ret = require_permission(rgw::IAM::s3GetIncompleteUpload);
+    if (ret < 0) {
+      return ret;
+    }
+  }
+
+  return require_permission(*versioning_enabled_at_initiation
+                            ? rgw::IAM::s3GetObjectVersion
+                            : rgw::IAM::s3GetObject);
+}
+
+void RGWGetPart::pre_exec()
+{
+  rgw_bucket_object_pre_exec(s);
+}
+
+int RGWGetPart::parse_range()
+{
+  if (!range_str) {
+    end = static_cast<int64_t>(s->obj_size) - 1;
+    return 0;
+  }
+  if (!s->obj_size || strncasecmp(range_str, "bytes=", 6) != 0) {
+    return -ERANGE;
+  }
+
+  // Require a single range. ceph::parse rejects trailing characters and overflow.
+  const std::string_view range{range_str + 6};
+  const auto dash = range.find('-');
+  if (dash == std::string_view::npos) {
+    return -ERANGE;
+  }
+  const auto last = range.substr(dash + 1);
+  if (dash == 0) {
+    auto suffix = ceph::parse<uint64_t>(last);
+    if (!suffix || *suffix == 0) {
+      return -ERANGE;
+    }
+    start = -static_cast<int64_t>(std::min(*suffix, s->obj_size));
+  } else {
+    auto first = ceph::parse<uint64_t>(range.substr(0, dash));
+    if (!first || *first >= s->obj_size) {
+      return -ERANGE;
+    }
+    start = *first;
+    if (!last.empty()) {
+      auto limit = ceph::parse<uint64_t>(last);
+      if (!limit || *limit < *first) {
+        return -ERANGE;
+      }
+      end = std::min(*limit, s->obj_size - 1);
+    }
+  }
+  return s->object->range_to_ofs(s->obj_size, start, end);
+}
+
+int RGWGetPart::stream_part(rgw::sal::Object::ReadOp& reader,
+                            rgw::sal::Object::ReadOp::PartReadResult& part,
+                            optional_yield y)
+{
+  auto& attrs = part.attrs;
+  if (get_str_attribute(attrs, RGW_ATTR_CRYPT_MODE).starts_with("SSE-C")) {
+    s->err.message = "GetPart does not support SSE-C.";
+    return -ERR_INVALID_REQUEST;
+  }
+  etag = get_str_attribute(attrs, RGW_ATTR_ETAG);
+  if (etag.empty() || part.stored_size > INT64_MAX) {
+    return -EIO;
+  }
+  const auto& storage_attrs = upload_state == UploadState::COMPLETED
+      ? s->object->get_attrs() : attrs;
+  storage_class = get_str_attribute(storage_attrs, RGW_ATTR_STORAGE_CLASS);
+
+  // A stored checksum covers the entire part, not a byte range within it.
+  if (checksum_mode && !range_str) {
+    if (auto it = attrs.find(RGW_ATTR_CKSUM); it != attrs.end()) {
+      if (decode_bl(it->second, cksum.emplace()) < 0 ||
+          cksum->type == rgw::cksum::Type::none ||
+          cksum->type >= rgw::cksum::Type::COUNT) {
+        return -EIO;
+      }
+    }
+  }
+
+  RGWCompressionInfo cs_info;
+  bool compressed = false;
+  int ret = rgw_compression_info_from_attrset(attrs, compressed, cs_info);
+  if (ret < 0) {
+    return ret;
+  }
+  // HTTP offsets refer to this part's plaintext. Keep the authorized object's
+  // size intact and project a separate range onto the stored bytes below.
+  s->obj_size = part.stored_size;
+  if (compressed) {
+    s->obj_size = cs_info.orig_size;
+  } else if (attrs.contains(RGW_ATTR_CRYPT_MODE)) {
+    uint64_t size = 0;
+    if (rgw_calc_aead_obj_size(this, attrs, part.stored_size, false, &size)) {
+      s->obj_size = size;
+    }
+  }
+  if (s->obj_size > INT64_MAX) {
+    return -EIO;
+  }
+  ret = parse_range();
+  if (ret < 0) {
+    return ret;
+  }
+  total_len = end - start + 1;
+
+  struct PartCallback final : RGWGetObj_Filter {
+    RGWGetPart& op;
+    uint64_t remaining;
+
+    explicit PartCallback(RGWGetPart& op) : op(op), remaining(op.total_len) {}
+
+    int handle_data(bufferlist& bl, off_t ofs, off_t len) override {
+      if (len == 0) {
+        return 0;
+      }
+      if (ofs < 0 || len < 0 || static_cast<uint64_t>(len) > remaining ||
+          static_cast<uint64_t>(ofs) + len > bl.length()) {
+        return -EIO;
+      }
+      int ret = op.send_response_data(bl, ofs, len);
+      if (ret < 0) {
+        return ret;
+      }
+      remaining -= len;
+      return 0;
+    }
+  } cb(*this);
+
+  RGWGetObj_Filter* filter = &cb;
+  std::unique_ptr<RGWGetObj_Filter> lua;
+  ret = make_lua_data_filter<rgw::lua::RGWGetObjFilter>(
+      s, this, rgw::lua::context::getData, lua, filter);
+  if (ret < 0) {
+    return ret;
+  }
+  if (lua) {
+    filter = lua.get();
+  }
+  std::optional<RGWGetObj_Decompress> decompress;
+  if (compressed) {
+    decompress.emplace(s->cct, &cs_info, range_str != nullptr, filter);
+    filter = &*decompress;
+  }
+  // The reader already spans one part. Never use the whole object's manifest
+  // for decryption or range projection.
+  std::unique_ptr<RGWGetObj_Filter> decrypt;
+  ret = ::get_decrypt_filter(&decrypt, filter, s, attrs, nullptr,
+                             &crypt_http_responses, false, part_number, part.stored_size);
+  if (ret < 0) {
+    return ret;
+  }
+  if (decrypt) {
+    filter = decrypt.get();
+  } else if (attrs.contains(RGW_ATTR_CRYPT_MODE)) {
+    return -EIO;
+  }
+  if (total_len == 0) {
+    return 0;
+  }
+
+  off_t first = start;
+  off_t last = end;
+  ret = filter->fixup_range(first, last);
+  if (ret < 0) {
+    return ret;
+  }
+  if (first < 0 || last < first || static_cast<uint64_t>(last) >= part.stored_size) {
+    return -EIO;
+  }
+  ret = reader.iterate(this, first, last, filter, y);
+  if (ret < 0) {
+    return ret;
+  }
+  ret = filter->flush();
+  if (ret < 0) {
+    return ret;
+  }
+  return cb.remaining == 0 ? 0 : -EIO;
+}
+
+void RGWGetPart::execute(optional_yield y)
+{
+  const bool cache_only = s->info.env->exists("HTTP_X_RGW_CACHE_REQUEST");
+  // The reader borrows its source, so keep the active part alive through streaming.
+  std::unique_ptr<rgw::sal::Object> active_part;
+  std::unique_ptr<rgw::sal::Object::ReadOp> read_op;
+  rgw::sal::Object::ReadOp::PartReadResult part;
+
+  switch (upload_state) {
+  case UploadState::UNRESOLVED:
+    op_ret = -ERR_INTERNAL_ERROR;
+    return;
+  case UploadState::IN_PROGRESS:
+    // Active parts have no whole-object cache entry.
+    if (cache_only) {
+      op_ret = -ENOENT;
+      return;
+    }
+    op_ret = upload->open_part(part_number, active_part, y, this);
+    if (op_ret < 0) {
+      break;
+    }
+    read_op = active_part->get_read_op();
+    op_ret = read_op->prepare(y, this);
+    if (op_ret < 0) {
+      break;
+    }
+    part.stored_size = active_part->get_size();
+    part.attrs = active_part->get_attrs();
+    break;
+  case UploadState::COMPLETED:
+    // init_processing() bound s->object to the version whose ACL was checked.
+    if (cache_only) {
+      s->object->set_cache_request();
+    }
+    read_op = s->object->get_read_op();
+    op_ret = read_op->prepare_part(part_number, part, y, this);
+    break;
+  }
+
+  if (op_ret < 0) {
+    switch (op_ret) {
+    case -ERR_INVALID_PART:
+      op_ret = -ERR_NO_SUCH_PART;
+      break;
+    case -ENOENT:
+      // open_part() reports a missing upload explicitly. Only a missing
+      // completed source implies NoSuchUpload here, and never a cache miss.
+      if (upload_state == UploadState::COMPLETED && !cache_only) {
+        op_ret = -ERR_NO_SUCH_UPLOAD;
+      }
+      break;
+    case -EOPNOTSUPP:
+      op_ret = -ERR_NOT_IMPLEMENTED;
+      break;
+    }
+    return;
+  }
+
+  op_ret = stream_part(*read_op, part, y);
 }
 
 int RGWListBucketMultiparts::verify_permission(optional_yield y)

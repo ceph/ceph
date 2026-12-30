@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
 #include <optional>
 #include <boost/intrusive_ptr.hpp>
@@ -1188,7 +1189,7 @@ class Object {
 
       virtual ~ReadOp() = default;
 
-      /** Prepare the Read op.  Must be called first */
+      /** Prepare a normal read, including GetObject's optional part selection. */
       virtual int prepare(optional_yield y, const DoutPrefixProvider* dpp) = 0;
 
       /** Synchronous read. Read from @a ofs to @a end (inclusive)
@@ -1204,6 +1205,28 @@ class Object {
 
       /** Get an attribute by name */
       virtual int get_attr(const DoutPrefixProvider* dpp, const char* name, bufferlist& dest, optional_yield y) = 0;
+
+      struct PartReadResult {
+        uint64_t stored_size{0}; ///< Bytes before decryption and decompression.
+        Attrs attrs; ///< Part ETag, optional checksum and attributes needed to read it.
+      };
+
+      /**
+       * Prepare a single part of a completed multipart object instead of calling
+       * prepare(). Use the explicit part number, not params.part_num. On success,
+       * read() and iterate() use offsets relative to the part. Leave the source
+       * object's version, size and attributes intact. Never fall back to the
+       * whole object, even for part 1.
+       *
+       * Return 0 and populate result on success, -ERR_INVALID_PART for a part
+       * absent from a valid multipart manifest, -ENOENT for a missing source,
+       * or -EOPNOTSUPP if strict part reads are unsupported. Propagate other
+       * storage errors. Only use result and read data after success.
+       */
+      virtual int prepare_part(int part_num, PartReadResult& result,
+                               optional_yield y, const DoutPrefixProvider* dpp) {
+        return -EOPNOTSUPP;
+      }
     };
 
     /**
@@ -1315,6 +1338,11 @@ class Object {
     virtual int set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, Attrs* delattrs, optional_yield y, uint32_t flags) = 0;
     /** Get attributes for this object */
     virtual int get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp) = 0;
+    /** Resolve a completed GetPart candidate. Subsequent policy reads must
+     * use the same source as ReadOp::prepare_part(). */
+    virtual int get_part_source_attrs(optional_yield y, const DoutPrefixProvider* dpp) {
+      return get_obj_attrs(y, dpp);
+    }
     /** Modify attributes for this object. */
     virtual int modify_obj_attrs(const char* attr_name, bufferlist& attr_val, optional_yield y, const DoutPrefixProvider* dpp,
                                  uint32_t flags = rgw::sal::FLAG_LOG_OP) = 0;
@@ -1580,6 +1608,18 @@ public:
   /** Get the Object that represents this upload */
   virtual std::unique_ptr<rgw::sal::Object> get_meta_obj() = 0;
 
+  /**
+   * Open the currently published part of an active upload for reading.
+   * Keep the returned object alive for the lifetime of its ReadOp. A normal
+   * prepare() on that reader exposes the part's size and attributes.
+   * Return -ERR_NO_SUCH_UPLOAD for a missing upload, -ERR_INVALID_PART for
+   * an unpublished part, or -EOPNOTSUPP when the store cannot open parts.
+   */
+  virtual int open_part(int part_num, std::unique_ptr<Object>& part,
+                        optional_yield y, const DoutPrefixProvider* dpp) {
+    return -EOPNOTSUPP;
+  }
+
   /** True if this store persists per-part GCM salts; gates AEAD UploadPart salt emission. */
   virtual bool supports_crypt_part_salts() const { return false; }
 
@@ -1678,6 +1718,8 @@ public:
  */
 class MPSerializer : public Serializer {
 public:
+  static constexpr char completion_lock_name[] = "RGWCompleteMultipart";
+
   MPSerializer() = default;
   virtual ~MPSerializer() = default;
 

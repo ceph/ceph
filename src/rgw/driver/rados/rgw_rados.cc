@@ -4133,6 +4133,10 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
     }
     break;
   }
+
+  // Only the object created by CompleteMultipartUpload owns the upload ID.
+  // A copy may share its data stripes, but cannot inherit that identity.
+  attrs.erase(RGW_ATTR_COMPLETED_MPU_INFO);
 }
 
 int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, const DoutPrefixProvider *dpp, optional_yield y)
@@ -8343,17 +8347,19 @@ int RGWRados::get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y
 				 RGWRados* store, RGWBucketInfo& bucket_info,
 				 RGWObjectCtx* rctx, RGWObjManifest* manifest,
 				 int part_num, int* parts_count, bool prefetch,
-				 RGWObjState** pstate, RGWObjManifest** pmanifest)
+				 RGWObjState** pstate, RGWObjManifest** pmanifest,
+				 PartReadMode mode)
 {
+  const bool strict = mode == PartReadMode::Strict;
   if (!manifest) {
-    return -ERR_INVALID_PART;
+    return strict ? -EOPNOTSUPP : -ERR_INVALID_PART;
   }
   // navigate to the requested part in the manifest
   RGWObjManifest::obj_iterator end = manifest->obj_end(dpp);
   const int last_part_id = end.get_cur_part_id();
   if (last_part_id == 0) { // not multipart
     ldpp_dout(dpp, 20) << "object does not have a multipart manifest" << dendl;
-    return -ERR_INVALID_PART;
+    return strict ? -EOPNOTSUPP : -ERR_INVALID_PART;
   }
   if (parts_count) {
     // when a multipart upload only contains a single part, the last part id
@@ -8363,16 +8369,26 @@ int RGWRados::get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y
   ldpp_dout(dpp, 20) << "seeking to part #" << part_num
       << " in the object manifest" << dendl;
   RGWObjManifest::obj_iterator iter = manifest->obj_find_part(dpp, part_num);
-  if (iter == end) { // part number not found
-    ldpp_dout(dpp, 20) << "failed to find part #" << part_num
-        << " in the object manifest" << dendl;
-    return -ERR_INVALID_PART;
+  if (iter == end) {
+    // A zero-byte final part has no stripes. Only an explicit rule starting
+    // at EOF can distinguish it from the ordinary one-past-the-last part.
+    RGWObjManifestRule rule;
+    if (!strict || last_part_id != part_num ||
+        !manifest->get_rule(end.get_ofs(), &rule) ||
+        rule.start_ofs != end.get_ofs() || rule.part_size != 0) {
+      ldpp_dout(dpp, 20) << "failed to find part #" << part_num
+          << " in the object manifest" << dendl;
+      return -ERR_INVALID_PART;
+    }
   }
   auto head_obj = iter.get_location().get_head_obj();
   if (!head_obj) { // iterator points to a tail object
     ldpp_dout(dpp, 20) << "object manifest for part #" << part_num
         << " points to a tail object" << dendl;
-    return -ERR_INVALID_PART;
+    return strict ? -EIO : -ERR_INVALID_PART;
+  }
+  if (strict && head_obj->key.ns != RGW_OBJ_NS_MULTIPART) {
+    return -EIO;
   }
   const auto part_offset = iter.get_ofs();
 
@@ -8403,11 +8419,23 @@ int RGWRados::get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y
     }
   }
 
+  // A missing or incomplete head is different from an absent part number.
+  if (strict) {
+    const auto etag = sm->state.attrset.find(RGW_ATTR_ETAG);
+    if (!sm->state.exists || etag == sm->state.attrset.end() ||
+        etag->second.length() == 0 || (iter == end && sm->state.size != 0)) {
+      return -EIO;
+    }
+  }
   *pstate = &sm->state;
 
   // if the part has its own manifest, use it directly
   if (sm->manifest) {
     *pmanifest = &*sm->manifest;
+    return 0;
+  }
+  if (iter == end) {
+    *pmanifest = nullptr; // no stripes to reconstruct for an empty final part
     return 0;
   }
 

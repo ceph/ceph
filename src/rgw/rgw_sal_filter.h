@@ -756,6 +756,8 @@ public:
     virtual ~FilterReadOp() = default;
 
     virtual int prepare(optional_yield y, const DoutPrefixProvider* dpp) override;
+    int prepare_part(int part_num, PartReadResult& result, optional_yield y,
+                     const DoutPrefixProvider* dpp) override;
     virtual int read(int64_t ofs, int64_t end, bufferlist& bl, optional_yield y,
 		     const DoutPrefixProvider* dpp) override;
     virtual int iterate(const DoutPrefixProvider* dpp, int64_t ofs, int64_t end,
@@ -835,6 +837,9 @@ public:
   virtual int set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs,
 			    Attrs* delattrs, optional_yield y, uint32_t flags) override;
   virtual int get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp) override;
+  int get_part_source_attrs(optional_yield y, const DoutPrefixProvider* dpp) override {
+    return next->get_part_source_attrs(y, dpp);
+  }
   virtual int modify_obj_attrs(const char* attr_name, bufferlist& attr_val,
 			       optional_yield y, const DoutPrefixProvider* dpp,
 			       uint32_t flags = rgw::sal::FLAG_LOG_OP) override;
@@ -989,6 +994,8 @@ public:
   virtual jspan_context& get_trace() override { return next->get_trace(); }
 
   virtual std::unique_ptr<rgw::sal::Object> get_meta_obj() override;
+  int open_part(int part_num, std::unique_ptr<Object>& part,
+                optional_yield y, const DoutPrefixProvider* dpp) override;
 
   virtual bool supports_crypt_part_salts() const override { return next->supports_crypt_part_salts(); }
 

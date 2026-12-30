@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <ranges>
 #include <string_view>
 #include <unordered_map>
@@ -88,8 +89,10 @@ using ceph::crypto::MD5;
 #define RGW_ATTR_RATELIMIT	RGW_ATTR_PREFIX "ratelimit"
 #define RGW_ATTR_LC		RGW_ATTR_PREFIX "lc"
 #define RGW_ATTR_CORS		RGW_ATTR_PREFIX "cors"
-#define RGW_ATTR_ETAG RGW_ATTR_PREFIX "etag"
+#define RGW_ATTR_ETAG           RGW_ATTR_PREFIX "etag"
 #define RGW_ATTR_CKSUM          RGW_ATTR_PREFIX "cksum"
+#define RGW_ATTR_MPU_INIT_VERSIONING RGW_ATTR_PREFIX "mpu-init-versioning"
+#define RGW_ATTR_COMPLETED_MPU_INFO RGW_ATTR_PREFIX "completed-mpu-info"
 #define RGW_ATTR_BLAKE3         RGW_ATTR_PREFIX "blake3"
 #define RGW_ATTR_BUCKETS	RGW_ATTR_PREFIX "buckets"
 #define RGW_ATTR_META_PREFIX	RGW_ATTR_PREFIX RGW_AMZ_META_PREFIX
@@ -332,6 +335,7 @@ inline constexpr const char* RGW_REST_STS_XMLNS =
 #define ERR_INVALID_RETENTION_PERIOD 2047
 #define ERR_NO_SUCH_BUCKET_ENCRYPTION_CONFIGURATION 2048
 #define ERR_NO_SUCH_PUBLIC_ACCESS_BLOCK_CONFIGURATION 2049
+#define ERR_NO_SUCH_PART         2050
 #define ERR_USER_SUSPENDED       2100
 #define ERR_BUCKET_SUSPENDED     2101
 #define ERR_INTERNAL_ERROR       2200
@@ -448,7 +452,7 @@ class RGWHTTPArgs {
   }
   bool exist_obj_excl_sub_resource() const {
     const char* const obj_sub_resource[] = {"append", "torrent", "uploadId",
-                                            "partNumber", "versionId"};
+                                            "part", "partNumber", "versionId"};
     for (unsigned i = 0; i != std::size(obj_sub_resource); i++) {
       if (sub_resource_exists(obj_sub_resource[i])) return true;
     }
@@ -1651,6 +1655,28 @@ struct multipart_upload_info
   }
 };
 WRITE_CLASS_ENCODER(multipart_upload_info)
+
+struct completed_multipart_upload_info {
+  std::string upload_id;
+  bool versioning_enabled_at_initiation{false};
+
+  void encode(bufferlist& bl) const
+  {
+    ENCODE_START(1, 1, bl);
+    encode(upload_id, bl);
+    encode(versioning_enabled_at_initiation, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(bufferlist::const_iterator& bl)
+  {
+    DECODE_START(1, bl);
+    decode(upload_id, bl);
+    decode(versioning_enabled_at_initiation, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(completed_multipart_upload_info)
 
 static inline int rgw_str_to_bool(const char *s, int def_val)
 {

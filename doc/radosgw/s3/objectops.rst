@@ -306,6 +306,83 @@ The following HTTP response may be returned:
 | **404**       | NoSuchUpload   | Specified upload-id does not match any initiated upload on this object   |
 +---------------+----------------+--------------------------------------------------------------------------+
 
+.. _rgw-s3-get-part:
+
+Get Part
+--------
+
+``GetPart`` retrieves one part of an in-progress or completed multipart upload.
+Use the upload ID returned when you initiated the upload. For an in-progress
+upload, a part becomes available after its upload succeeds. Uploading the same
+part number again replaces its contents.
+
+Syntax
+~~~~~~
+
+::
+
+    GET /{bucket}/{object}?part&partNumber={number}&uploadId={id} HTTP/1.1
+
+Specify the full object key and a part number from 1 through 10,000.
+Include the ``part`` subresource. A GET with only ``uploadId`` lists parts.
+For a completed upload, RGW uses the upload ID to locate the matching object
+version, even if a newer version exists. Omit ``versionId``.
+
+Permissions
+~~~~~~~~~~~
+
+The bucket's versioning state **when the upload was initiated** determines
+the required read permission. Later changes to versioning do not change it.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Versioning at initiation
+     - In progress
+     - Completed
+   * - Disabled or suspended
+     - ``s3:GetObject`` and ``s3:GetIncompleteUpload``
+     - ``s3:GetObject``
+   * - Enabled
+     - ``s3:GetObjectVersion`` and ``s3:GetIncompleteUpload``
+     - ``s3:GetObjectVersion``
+
+An IAM policy must grant ``s3:GetIncompleteUpload``. An ACL alone cannot grant
+this permission. Tag conditions use the upload's tags while it is in progress
+and the matching object version's tags after completion.
+
+Request and response
+~~~~~~~~~~~~~~~~~~~~
+
+To read the first 100 bytes of part 3, use a single byte range relative to
+the start of that part::
+
+    GET /movies/video.mp4?part&partNumber=3&uploadId=example-id HTTP/1.1
+    Range: bytes=0-99
+
+RGW returns ``200 OK`` for a full part or ``206 Partial Content`` with
+``Content-Range`` for a valid range. The body contains the requested bytes.
+The ``ETag`` identifies the part. The ``x-amz-multipart-upload-status`` header
+is ``IN_PROGRESS`` or ``COMPLETED``. For a completed versioned object, RGW
+also returns ``x-amz-version-id``.
+
+Send ``x-amz-checksum-mode: ENABLED`` to request a stored part checksum.
+RGW omits the full-part checksum from range responses.
+
+RGW returns ``404 NoSuchPart`` for a missing part of a known upload and
+``416 InvalidRange`` for an unsatisfiable range. A missing upload returns
+``404 NoSuchUpload`` if the caller may list the key or is an administrator.
+Otherwise, RGW returns ``403 AccessDenied``.
+
+Limitations
+~~~~~~~~~~~
+
+* Uploads initiated before RGW began recording the required upload metadata
+  are ineligible. Completed uploads also require part numbers starting at 1
+  with no gaps. For these completed objects, use ``GetObject`` instead.
+* ``GetPart`` does not support server-side encryption with customer-provided
+  keys (SSE-C).
+
 List Multipart Upload Parts
 ---------------------------
 

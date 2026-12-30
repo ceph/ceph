@@ -1019,6 +1019,8 @@ int Directory::copy(const DoutPrefixProvider *dpp, optional_yield y,
     ldpp_dout(dpp, 0) << "ERROR: could not read attrs from " << get_name() << dendl;
     return ret;
   }
+  // The directory copy writes xattrs before POSIXObject merges metadata.
+  attrs.erase(RGW_ATTR_COMPLETED_MPU_INFO);
   ret = dest->write_attrs(dpp, y, attrs, nullptr);
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: could not write attrs to " << dest->get_name() << dendl;
@@ -1651,6 +1653,7 @@ int VersionedDirectory::copy(const DoutPrefixProvider *dpp, optional_yield y,
     ldpp_dout(dpp, 0) << "ERROR: could not read attrs from " << get_name() << dendl;
     return ret;
   }
+  attrs.erase(RGW_ATTR_COMPLETED_MPU_INFO);
   ret = dest->write_attrs(dpp, y, attrs, nullptr);
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: could not write attrs to " << dest->get_name() << dendl;
@@ -3365,12 +3368,14 @@ int POSIXObject::copy_object(const ACLOwner& owner,
                           << dendl;
         return ret;
     }
+    dobj->state.attrset.erase(RGW_ATTR_COMPLETED_MPU_INFO);
   }
   dobj->make_ent(ent->get_type());
 
   /* Set up attributes for destination */
   Attrs src_attrs = state.attrset;
   /* Come attrs are never copied */
+  src_attrs.erase(RGW_ATTR_COMPLETED_MPU_INFO);
   src_attrs.erase(RGW_ATTR_DELETE_AT);
   src_attrs.erase(RGW_ATTR_OBJECT_RETENTION);
   src_attrs.erase(RGW_ATTR_OBJECT_LEGAL_HOLD);

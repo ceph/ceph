@@ -95,6 +95,7 @@ rgw_http_errors rgw_http_s3_errors({
     { ERR_NO_SUCH_BUCKET, {404, "NoSuchBucket" }},
     { ERR_NO_SUCH_WEBSITE_CONFIGURATION, {404, "NoSuchWebsiteConfiguration" }},
     { ERR_NO_SUCH_UPLOAD, {404, "NoSuchUpload" }},
+    { ERR_NO_SUCH_PART, {404, "NoSuchPart" }},
     { ERR_NOT_FOUND, {404, "NotFound"}},
     { ERR_NO_SUCH_LC, {404, "NoSuchLifecycleConfiguration"}},
     { ERR_NO_SUCH_BUCKET_POLICY, {404, "NoSuchBucketPolicy"}},
@@ -949,6 +950,7 @@ void RGWHTTPArgs::append(const string& name, const string& val)
       (name.compare("lifecycle") == 0) ||
       (name.compare("delete") == 0) ||
       (name.compare("uploads") == 0) ||
+      (name.compare("part") == 0) ||
       (name.compare("partNumber") == 0) ||
       (name.compare("uploadId") == 0) ||
       (name.compare("versionId") == 0) ||
@@ -1687,6 +1689,12 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, struct perm_state_b
   }
   if (effect == Effect::Allow) {
     return true;
+  }
+
+  // An ACL may grant the base read, but only IAM can grant the additional
+  // permission to read uncommitted multipart data.
+  if (op == rgw::IAM::s3GetIncompleteUpload) {
+    return false;
   }
 
   const auto perm = op_to_perm(op);
