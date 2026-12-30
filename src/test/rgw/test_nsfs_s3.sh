@@ -462,6 +462,44 @@ if [ "$VERBOSE" -eq 1 ]; then
   echo "$XATTRS" | sed 's/^/    /'
 fi
 
+# --- delete markers ---
+
+log "delete markers"
+if [ "$HAVE_AWS" -eq 0 ]; then
+  skip 8 "delete markers (aws CLI not found)"
+else
+  VB="$BUCKET-versions"
+  # refused <status> <s3api arguments...>:  the call fails, and with this HTTP status.  It is
+  # read from the debug log:  some aws versions cannot parse an error without a message
+  refused() {
+    local status="$1" out
+    shift
+    if out=$(aws --debug --endpoint-url "$AWS_ENDPOINT" s3api "$@" 2>&1); then return 1; fi
+    grep -qE "\"[A-Z]+ [^\"]* HTTP/1.1\" $status " <<< "$out"
+  }
+  vobj() {
+    awsapi s3api "$1" --bucket "$VB" --key obj --output text --query VersionId "${@:2}" || true
+  }
+  awsapi s3api create-bucket --bucket "$VB" > /dev/null || true
+  awsapi s3api put-bucket-versioning --bucket "$VB" --versioning-configuration Status=Enabled || true
+  V1=$(vobj put-object)
+  MARKER=$(vobj delete-object)
+  V2=$(vobj put-object)
+  vobj delete-object --version-id "$V2" > /dev/null
+  # the newest version that is left is the marker
+  check "HEAD of a deleted object is 404" 'refused 404 head-object --bucket "$VB" --key obj'
+  check "GET of a deleted object is 404" 'refused 404 get-object --bucket "$VB" --key obj /dev/null'
+  check "copy of a deleted object is 404" 'refused 404 copy-object --bucket "$VB" --key copy --copy-source "$VB/obj"'
+  check "HEAD of the delete marker is 405" 'refused 405 head-object --bucket "$VB" --key obj --version-id "$MARKER"'
+  check "GET of the delete marker is 405" 'refused 405 get-object --bucket "$VB" --key obj --version-id "$MARKER" /dev/null'
+  check "copy of the delete marker is 400" 'refused 400 copy-object --bucket "$VB" --key copy --copy-source "$VB/obj?versionId=$MARKER"'
+  check "the older version can be read" '[ "$(vobj head-object --version-id "$V1")" = "$V1" ]'
+  vobj delete-object --version-id "$MARKER" > /dev/null
+  check "deleting the marker brings the object back" '[ "$(vobj head-object)" = "$V1" ]'
+  vobj delete-object --version-id "$V1" > /dev/null
+  awsapi s3api delete-bucket --bucket "$VB" || true
+fi
+
 # --- filesystem layout dump ---
 
 if [ "$VERBOSE" -eq 1 ]; then

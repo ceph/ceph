@@ -2953,6 +2953,16 @@ void RGWGetObj::execute(optional_yield y)
   if (op_ret < 0)
     goto done_err;
 
+  /* The request names a delete marker by its version id:  a deleted object
+   * asked for without one is not found.  Not refused in prepare(), which the
+   * permission check of the marker's own DELETE calls too. */
+  if (s->object->is_delete_marker()) {
+    dump_header(s, "x-amz-delete-marker", "true");
+    dump_last_modified(s, lastmod);
+    op_ret = -ERR_METHOD_NOT_ALLOWED;
+    goto done_err;
+  }
+
   /* STAT ops don't need data, and do no i/o */
   if (get_type() == RGW_OP_STAT_OBJ) {
     return;

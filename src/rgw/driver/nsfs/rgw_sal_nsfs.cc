@@ -15111,6 +15111,12 @@ int NSFSObject::copy_object(const ACLOwner& owner,
 			  cpp_strerror(ret));
     return -ret;
   }
+  if (state.is_dm) {
+    /* named by its version id, and holds nothing to copy */
+    ldpp_dout_fmt(dpp, 4, "nsfs: copy of {}:  the version is a delete marker",
+			  get_name());
+    return -EINVAL;
+  }
   if (identity.active() && ent) {
     ent->set_identity(identity);
   }
