@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          RGW now supports S3 `GetPart` for multipart uploads initiated
+          after the upgrade. Clients can retrieve a part by upload ID and
+          part number before or after completion. In-progress uploads
+          require `s3:GetIncompleteUpload` in addition to the applicable
+          read permission. Completed uploads must have consecutive part
+          numbers starting at 1.
