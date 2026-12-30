@@ -78,6 +78,15 @@ jobs:
               return;
             }
 
+            // GitHub Apps can't be collaborators, so the permission lookup
+            // below always fails for them.  PRs opened by the Jenkins app
+            // (release PRs) are trusted by login, which only the app can use.
+            const trustedApps = ['ceph-jenkins-ci[bot]'];
+            if (pr.user.type === 'Bot' && trustedApps.includes(author)) {
+              console.log(`${author} is a trusted app; CI runs automatically.`);
+              return;
+            }
+
             let permission = 'none';
             try {
               const response = await github.rest.repos.getCollaboratorPermissionLevel({
