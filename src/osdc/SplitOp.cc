@@ -1469,9 +1469,9 @@ bool SplitOp::validate_flags(const pg_pool_t *pi, int flags, CephContext *cct) {
     return false;
   }
 
-  if (pi->has_flag(pg_pool_t::FLAG_CRIMSON)) {
+  if (pi->is_erasure() && pi->has_flag(pg_pool_t::FLAG_CRIMSON)) {
     ldout(cct, DBG_LVL) << __func__ <<" ABORT: Crimson doesn't support"
-                                      " direct reads" << dendl;
+                                      " EC direct reads" << dendl;
     return false;
   }
 
