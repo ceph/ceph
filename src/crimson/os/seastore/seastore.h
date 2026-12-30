@@ -25,6 +25,7 @@
 #include "crimson/os/futurized_store.h"
 
 #include "crimson/os/seastore/device.h"
+#include "crimson/os/seastore/device_lock.h"
 #include "crimson/os/seastore/transaction.h"
 #include "crimson/os/seastore/transaction_interruptor.h"
 #include "crimson/os/seastore/onode_manager.h"
@@ -980,6 +981,12 @@ private:
     device_type_t dtype,
     backend_type_t btype);
 
+  /// lock the device, unless it does not exist yet (see lock_new_devices())
+  seastar::future<> lock_device(const std::string &path);
+  /// create the missing device files, and lock them
+  Device::access_ertr::future<> lock_new_devices();
+  seastar::future<> unlock_devices();
+
 private:
   class MultiShardStores {
   public:
@@ -1012,6 +1019,9 @@ private:
                                     // if cache_devices is empty.
   std::vector<DeviceRef> cache_devices;
   std::vector<DeviceRef> data_devices;
+  /// by device path. Held from start() (or, for a device that is created by
+  /// mkfs(), from its creation) to stop().
+  std::map<std::string, DeviceLock> device_locks;
   seastar::sharded<SeaStore::MultiShardStores> shard_stores;
   uint32_t store_shard_nums = 0;
 

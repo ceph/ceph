@@ -586,6 +586,58 @@ static void check_spdk_single_device(std::size_t existing_devices)
   }
 }
 
+seastar::future<> SeaStore::lock_device(const std::string &path)
+{
+  LOG_PREFIX(SeaStore::lock_device);
+  const auto device_path = normalize_device_path(path);
+  if (device_locks.contains(device_path)) {
+    co_return;
+  }
+  if (!get_conf<std::string>("seastore_spdk_transport_id").empty()) {
+    WARN("{}: devices accessed via SPDK cannot be locked. Nothing prevents "
+         "another process from using the store", device_path);
+    co_return;
+  }
+  if (!co_await seastar::file_exists(device_path)) {
+    DEBUG("{} does not exist yet", device_path);
+    co_return;
+  }
+  device_locks.emplace(device_path, co_await DeviceLock::acquire(device_path));
+}
+
+Device::access_ertr::future<> SeaStore::lock_new_devices()
+{
+  std::vector<Device*> devices;
+  for (auto &dev : cache_devices) {
+    devices.push_back(dev.get());
+  }
+  for (auto &dev : data_devices) {
+    devices.push_back(dev.get());
+  }
+  for (auto *dev : devices) {
+    const std::string path = dev->get_device_path();
+    if (device_locks.contains(path)) {
+      continue;
+    }
+    // Device::mkfs() would have created the file, but would also have
+    // written to it, before it is locked.
+    if (get_conf<bool>("seastore_block_create") &&
+        dev->get_device_type() != device_type_t::ZBD) {
+      co_await check_create_device(
+        path, get_conf<Option::size_t>("seastore_device_size"));
+    }
+    co_await lock_device(path);
+  }
+}
+
+seastar::future<> SeaStore::unlock_devices()
+{
+  auto locks = std::exchange(device_locks, {});
+  for (auto &[path, lock] : locks) {
+    co_await lock.release();
+  }
+}
+
 seastar::future<> SeaStore::create_cache_device(
   std::string &cache_dev_path,
   device_type_t dtype,
@@ -594,6 +646,7 @@ seastar::future<> SeaStore::create_cache_device(
   check_spdk_single_device(cache_devices.size() + data_devices.size());
   co_await seastar::make_directory(cache_dev_path);
   std::string path = fmt::format("{}/block", cache_dev_path);
+  co_await lock_device(path);
   DeviceRef cache_dev = co_await Device::make_device(path, dtype, btype, 0);
   ceph_assert(cache_dev);
   auto *p_cache_dev = cache_dev.get();
@@ -630,6 +683,7 @@ seastar::future<> SeaStore::start_cache_devices()
       device_id_t id = *p;
       std::string path = fmt::format("{}/{}", cache_dev_path, entry.name);
       check_spdk_single_device(cache_devices.size() + data_devices.size());
+      co_await lock_device(path);
       DeviceRef cache_dev = co_await Device::make_device(
         path, dtype, btype, id);
       ceph_assert(cache_dev);
@@ -656,6 +710,7 @@ seastar::future<> SeaStore::create_data_device(
 {
   std::string path = fmt::format("{}/block", root);
   check_spdk_single_device(cache_devices.size() + data_devices.size());
+  co_await lock_device(path);
   DeviceRef data_dev = co_await Device::make_device(
     path, dtype, btype, cache_devices.size());
   ceph_assert(data_dev);
@@ -695,6 +750,7 @@ seastar::future<> SeaStore::start_data_devices()
     }
     device_id_t id = *p;
     check_spdk_single_device(cache_devices.size() + data_devices.size());
+    co_await lock_device(path);
     DeviceRef data_dev = co_await Device::make_device(
       path, dtype, btype, id);
     ceph_assert(data_dev);
@@ -728,11 +784,27 @@ seastar::future<uint32_t> SeaStore::start()
   bool is_test = false;
 #endif
   ceph_assert(root != "");
-  co_await start_cache_devices();
-  // initialize data devices
-  co_await start_data_devices();
+  std::exception_ptr failure;
+  try {
+    co_await start_cache_devices();
+    // initialize data devices
+    co_await start_data_devices();
 
-  co_await shard_stores_start(is_test);
+    co_await shard_stores_start(is_test);
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  if (failure) {
+    // e.g. a device is locked by another process. The caller does not call
+    // stop() after a failed start(), and destroying a seastar::sharded<> that
+    // was started and not stopped asserts.
+    ERROR("failed: {}", failure);
+    co_await stop();
+    primary_device = nullptr;
+    cache_devices.clear();
+    data_devices.clear();
+    std::rethrow_exception(failure);
+  }
   INFO("done");
   co_return store_shard_nums;
 }
@@ -783,6 +855,7 @@ seastar::future<> SeaStore::stop()
     co_await data_dev->stop();
   }
   co_await shard_stores_stop();
+  co_await unlock_devices();
   INFO("done");
 }
 
@@ -1057,6 +1130,15 @@ Device::access_ertr::future<> SeaStore::_mkfs(uuid_d new_osd_fsid)
   }
   DEBUG("mkfs_done does not exist, starting mkfs");
   ceph_assert(!root.empty());
+
+  // The existing devices were locked by start()
+  co_await lock_new_devices();
+  // Another mkfs may have completed while we were waiting for the lock
+  std::tie(done, value) = co_await read_meta("mkfs_done");
+  if (done == 0) {
+    DEBUG("mkfs_done exists now, Skipping mkfs");
+    co_return;
+  }
 
   device_set_t cds;
   magic_t magic = (magic_t)std::rand();

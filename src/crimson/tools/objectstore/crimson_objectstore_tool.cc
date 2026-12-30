@@ -1445,11 +1445,27 @@ int main(int argc, const char* argv[])
               }
             }
 
+            if (!local_conf().get_val<std::string>(
+                  "seastore_spdk_transport_id").empty()) {
+              // there is no way to tell whether an OSD is using the device
+              fmt::println(std::cerr,
+                "Stores accessed via SPDK (seastore_spdk_transport_id) are not supported");
+              return EXIT_FAILURE;
+            }
+
             auto store = crimson::os::FuturizedStore::create(
               metadata_type.empty() ? config.type : metadata_type,
               config.data_path,
               local_conf().get_config_values());
-            store->start().get();
+            try {
+              store->start().get();
+            } catch (const std::system_error &e) {
+              if (e.code().value() != EWOULDBLOCK) {
+                throw;
+              }
+              fmt::println(std::cerr, "OSD has the store locked");
+              return EXIT_FAILURE;
+            }
             store->mount().handle_error(
               crimson::stateful_ec::assert_failure(
                 "error mounting object store in {}",
