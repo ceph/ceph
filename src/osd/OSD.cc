@@ -5573,11 +5573,12 @@ PGRef OSD::handle_pg_create_info(const OSDMapRef& osdmap,
 
   const pg_pool_t* pp = startmap->get_pg_pool(pgid.pool());
   if (pp->has_flag(pg_pool_t::FLAG_EC_OVERWRITES) &&
-      store->get_type() != "bluestore") {
+      !store->supports_ec_overwrites()) {
     clog->warn() << "pg " << pgid
 		 << " is at risk of silent data corruption: "
-		 << "the pool allows ec overwrites but is not stored in "
-		 << "bluestore, so deep scrubbing will not detect bitrot";
+		 << "the pool allows ec overwrites but the object store does not "
+		 << "verify its own checksums on read, so deep scrubbing will not "
+		 << "detect bitrot";
   }
   PeeringCtx rctx;
   create_pg_collection(
