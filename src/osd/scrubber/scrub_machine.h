@@ -645,12 +645,16 @@ struct ActiveScrubbing
 
 struct RangeBlocked : sc::state<RangeBlocked, ActiveScrubbing>, NamedSimply {
   explicit RangeBlocked(my_context ctx);
+  ~RangeBlocked();
   using reactions = mpl::list<
     sc::custom_reaction<RangeBlockedAlarm>,
     sc::transition<Unblocked, PendingTimer>>;
 
   ScrubTimePoint entered_at = ScrubClock::now();
   ScrubMachine::timer_event_token_t m_timeout_token;
+  /// set once the alarm was handled, i.e. set_scrub_blocked() was called. The
+  /// 'blocked' indications must then be cleared when exiting this state.
+  bool m_reported_blocked{false};
   sc::result react(const RangeBlockedAlarm&);
 };
 
