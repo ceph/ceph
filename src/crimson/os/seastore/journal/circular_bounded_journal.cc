@@ -362,6 +362,14 @@ Journal::replay_ret CircularBoundedJournal::replay(
     return replay_ertr::make_ready_future<bool>(true);
   };
   co_await scan_valid_record_delta(std::move(find_tail), tail);
+
+  // Older version journals may not have log_tail.
+  if (get_log_tail() == JOURNAL_SEQ_NULL) {
+    ceph_assert(get_dirty_tail() != JOURNAL_SEQ_NULL);
+    cjs.update_journal_tail_on_startup(
+      get_dirty_tail(), get_alloc_tail(), get_dirty_tail());
+  }
+
   // The second pass to build the paddr->journal_seq_t map
   // from extent allocations
   alloc_map_t map = co_await scan_alloc_map();
