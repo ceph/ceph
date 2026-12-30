@@ -2257,21 +2257,6 @@ void OSDMonitor::get_versions(std::map<string, list<string>> &versions)
   }
 }
 
-int OSDMonitor::get_osd_objectstore_type(int osd, string *type)
-{
-  map<string, string> metadata;
-  int r = load_metadata(osd, metadata, nullptr);
-  if (r < 0)
-    return r;
-
-  auto it = metadata.find("osd_objectstore");
-  if (it == metadata.end())
-    return -ENOENT;
-  *type = it->second;
-  return 0;
-}
-
-
 bool OSDMonitor::is_pool_currently_all_bluestore(int64_t pool_id,
 						 const pg_pool_t &pool,
 						 ostream *err)
@@ -2286,10 +2271,30 @@ bool OSDMonitor::is_pool_currently_all_bluestore(int64_t pool_id,
     for (int osd : up) {
       if (checked_osds.find(osd) != checked_osds.end())
 	continue;
-      string objectstore_type;
-      int r = get_osd_objectstore_type(osd, &objectstore_type);
+      map<string, string> metadata;
+      int r = load_metadata(osd, metadata, nullptr);
       // allow with missing metadata, e.g. due to an osd never booting yet
-      if (r < 0 || objectstore_type == "bluestore") {
+      if (r < 0) {
+	checked_osds.insert(osd);
+	continue;
+      }
+
+      auto supports = metadata.find("osd_supports_ec_overwrites");
+      bool supported = supports != metadata.end() &&
+	supports->second == "1";
+
+      string objectstore_type = "unknown";
+      auto objectstore = metadata.find("osd_objectstore");
+      if (objectstore != metadata.end())
+	objectstore_type = objectstore->second;
+
+      if (supports == metadata.end()) {
+	// This name check is only a fallback for OSDs from releases that do not
+	// send the key; it is needed during upgrades.
+	supported = objectstore == metadata.end() ||
+	  objectstore_type == "bluestore";
+      }
+      if (supported) {
 	checked_osds.insert(osd);
 	continue;
       }
