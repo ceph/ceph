@@ -113,9 +113,9 @@ class CheckCounter(Task):
                     log.warning("No response from {0}, skipping".format(daemon_id))
                     continue
 
-                minval = ''
-                expected_val = ''
                 for counter in counters:
+                    minval = ''
+                    expected_val = ''
                     if isinstance(counter, dict):
                         name = counter['name']
                         if 'min' in counter:
