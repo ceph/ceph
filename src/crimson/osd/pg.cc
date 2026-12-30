@@ -81,22 +81,6 @@ namespace crimson::osd {
 
 using crimson::common::local_conf;
 
-class RecoverablePredicate : public IsPGRecoverablePredicate {
-public:
-  bool operator()(const set<pg_shard_t> &have) const override {
-    return !have.empty();
-  }
-};
-
-class ReadablePredicate: public IsPGReadablePredicate {
-  pg_shard_t whoami;
-public:
-  explicit ReadablePredicate(pg_shard_t whoami) : whoami(whoami) {}
-  bool operator()(const set<pg_shard_t> &have) const override {
-    return have.count(whoami);
-  }
-};
-
 PG::PG(
   spg_t pgid,
   pg_shard_t pg_shard,
@@ -169,9 +153,10 @@ PG::PG(
     wait_for_active_blocker(this)
 {
   scrubber.initiate();
+  // MissingLoc takes ownership of the predicates.
   peering_state.set_backend_predicates(
-    new ReadablePredicate(pg_whoami),
-    new RecoverablePredicate());
+    backend->get_is_readable_predicate(),
+    backend->get_is_recoverable_predicate());
   osdmap_gate.got_map(osdmap->get_epoch());
 }
 
@@ -442,6 +427,20 @@ void PG::on_removal(ceph::os::Transaction &t) {
 void PG::clear_log_entry_maps()
 {
   log_entry_update_waiting_on.clear();
+}
+
+void PG::on_local_recover(
+  const hobject_t &oid,
+  const ObjectRecoveryInfo &recovery_info,
+  ObjectContextRef obc,
+  bool is_delete,
+  ceph::os::Transaction *t)
+{
+  // Only the EC recovery backend gets here; its handle_push() waits for this
+  // before it commits *t. See: https://tracker.ceph.com/issues/84440
+  static_cast<ECRecoveryBackend&>(*recovery_backend).add_local_recover(
+    get_recovery_handler()->on_local_recover(
+      oid, recovery_info, is_delete, *t));
 }
 
 void PG::on_activate(interval_set<snapid_t> snaps)
@@ -1372,6 +1371,7 @@ PG::submit_transaction(
   ObjectContextRef&& obc,
   ObjectContextRef&& new_clone,
   ObjectContextRef&& rollback_to,
+  ObjectContextRef&& head_obc,
   ceph::os::Transaction&& txn,
   osd_op_params_t&& osd_op_p,
   std::vector<pg_log_entry_t>&& log_entries)
@@ -1405,6 +1405,7 @@ PG::submit_transaction(
       std::move(obc),
       std::move(new_clone),
       std::move(rollback_to),
+      std::move(head_obc),
       std::move(txn),
       std::move(osd_op_p),
       peering_state.get_last_peering_reset(),
@@ -1500,6 +1501,12 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   // as with submit_executer, need to ensure that log numbering and submission
   // are atomic
   co_await interruptor::make_interruptible(submit_lock.lock());
+  // EC: keep this entry after an earlier local sub-write. Hold the units
+  // until t is submitted, or a crash could leave a hole in the log.
+  std::optional<seastar::semaphore_units<>> ec_log_order;
+  if (auto *ec_backend = dynamic_cast<crimson::osd::ECBackend*>(&get_backend())) {
+    ec_log_order = co_await ec_backend->order_local_log();
+  }
   LOG_PREFIX(PG::submit_error_log);
   DEBUGDPP("{} rep_tid: {} error: {}",
 	   *this, *m, rep_tid, e);
@@ -1568,11 +1575,14 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
 	get_osdmap_epoch()));
   }
 
-  co_await interruptor::make_interruptible(
+  auto committed = interruptor::make_interruptible(
     crimson::os::with_store_do_transaction(
       shard_services.get_store(store_index),
       get_collection_ref(), std::move(t)
     ));
+  // t is submitted: let the next local sub-write go
+  ec_log_order.reset();
+  co_await std::move(committed);
 
   peering_state.update_trim_to();
   co_return projected_last_update;
@@ -1968,7 +1978,8 @@ void PG::handle_rep_op_reply(const MOSDRepOpReply& m)
   }
 }
 
-PG::interruptible_future<> PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
+PG::interruptible_future<PG::handle_rep_write_op_ret>
+PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
 {
   logger().debug("{}", __func__);
   if (!is_primary()) {
@@ -1983,24 +1994,26 @@ PG::interruptible_future<> PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
   auto* ec_backend=dynamic_cast<crimson::osd::ECBackend*>(&get_backend());
   assert(ec_backend);
   const auto tid = m->op.tid;
-  return ec_backend->handle_rep_write_op(
+  auto [committed] = co_await ec_backend->handle_rep_write_op(
     std::move(m),
-    *this
-  ).si_then([this, then_lcod=peering_state.get_info().last_complete, tid] {
-    logger().debug("{} sending response", "handle_rep_write_op");
-    peering_state.update_last_complete_ondisk(then_lcod);
-    auto r = crimson::make_message<MOSDECSubOpWriteReply>();
-    r->pgid = spg_t(peering_state.get_info().pgid.pgid, get_primary().shard);
-    r->map_epoch = get_osdmap_epoch();
-    r->min_epoch = peering_state.get_info().history.same_interval_since;
-    r->op.tid = tid;
-    r->op.last_complete = then_lcod;
-    r->op.committed = true;
-    r->op.applied = true;
-    r->op.from = pg_whoami;
-    r->set_priority(CEPH_MSG_PRIO_HIGH);
-    return shard_services.send_to_osd(get_primary().osd, std::move(r), get_osdmap_epoch());
-  }).handle_error_interruptible(crimson::ct_error::assert_all("unexpected error"));
+    *this);
+  // as handle_rep_op() does, once this sub-write is in the log
+  const auto then_lcod = peering_state.get_info().last_complete;
+  auto r = crimson::make_message<MOSDECSubOpWriteReply>();
+  r->pgid = spg_t(peering_state.get_info().pgid.pgid, get_primary().shard);
+  r->map_epoch = get_osdmap_epoch();
+  r->min_epoch = peering_state.get_info().history.same_interval_since;
+  r->op.tid = tid;
+  r->op.last_complete = then_lcod;
+  r->op.committed = true;
+  r->op.applied = true;
+  r->op.from = pg_whoami;
+  r->set_priority(CEPH_MSG_PRIO_HIGH);
+  co_return handle_rep_write_op_ret(
+    std::move(committed).then_interruptible([this, then_lcod] {
+      peering_state.update_last_complete_ondisk(then_lcod);
+    }),
+    std::move(r));
 }
 
 PG::interruptible_future<> PG::handle_rep_write_reply(Ref<MOSDECSubOpWriteReply> m)
@@ -2539,6 +2552,7 @@ void PG::send_message_osd_cluster(int osd, MOSDPGPush* msg, epoch_t from_epoch)
   logger().debug("{}: MOSDPGPush from_epoch {} to osd.{}",
                  __func__, from_epoch, osd);
   if (whoami_shard().osd == osd) {
+    // the rest of handle_push() may finish after this returns
     std::ignore =
       static_cast<ECRecoveryBackend&>(*recovery_backend).handle_push(msg);
   } else {
@@ -2566,8 +2580,9 @@ void PG::PGLogEntryHandler::partial_write(pg_info_t *info,
                  previous_version);
   const pg_pool_t &pool = pg->get_pool();
   for (shard_id_t shard : pool.nonprimary_shards) {
+    // written_shards holds relative shard ids
     auto pwlc_iter = info->partial_writes_last_complete.find(shard);
-    if (!entry.is_written_shard(shard)) {
+    if (!entry.is_written_shard(pool.get_relative_shard(shard))) {
       if (pwlc_iter == info->partial_writes_last_complete.end()) {
 	// 1st partial write since all logs were updated
 	info->partial_writes_last_complete[shard] =

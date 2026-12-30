@@ -76,6 +76,38 @@ PGBackend::create(pg_t pgid,
   }
 }
 
+namespace {
+
+// The replicated rules: an object is recoverable if any shard has it and
+// readable if this OSD has it.
+class RecoverablePredicate : public IsPGRecoverablePredicate {
+public:
+  bool operator()(const std::set<pg_shard_t> &have) const override {
+    return !have.empty();
+  }
+};
+
+class ReadablePredicate : public IsPGReadablePredicate {
+  pg_shard_t whoami;
+public:
+  explicit ReadablePredicate(pg_shard_t whoami) : whoami(whoami) {}
+  bool operator()(const std::set<pg_shard_t> &have) const override {
+    return have.count(whoami);
+  }
+};
+
+}
+
+IsPGRecoverablePredicate *PGBackend::get_is_recoverable_predicate() const
+{
+  return new RecoverablePredicate();
+}
+
+IsPGReadablePredicate *PGBackend::get_is_readable_predicate() const
+{
+  return new ReadablePredicate(whoami);
+}
+
 PGBackend::PGBackend(pg_shard_t whoami,
                      CollectionRef coll,
                      crimson::osd::ShardServices &shard_services,

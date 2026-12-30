@@ -284,34 +284,6 @@ public:
 
   PGBackend::Listener *get_parent() const { return parent; }
 
-  /**
-   * ECRecPred
-   *
-   * Determines whether _have is sufficient to recover an object
-   */
-  class ECRecPred : public IsPGRecoverablePredicate {
-    shard_id_set want;
-    const ECUtil::stripe_info_t *sinfo;
-    ceph::ErasureCodeInterfaceRef ec_impl;
-
-   public:
-    explicit ECRecPred(const ECUtil::stripe_info_t *sinfo,
-                       ceph::ErasureCodeInterfaceRef ec_impl) :
-      sinfo(sinfo), ec_impl(ec_impl) {
-      want.insert_range(shard_id_t(0), sinfo->get_k_plus_m());
-    }
-
-    bool operator()(const std::set<pg_shard_t> &_have) const override {
-      shard_id_set have;
-      for (pg_shard_t p: _have) {
-        have.insert(sinfo->get_rel_shard(p.shard));
-      }
-      shard_id_set min;
-
-      return ec_impl->minimum_to_decode(want, have, min) == 0;
-    }
-  };
-
   std::unique_ptr<ECRecPred> get_is_recoverable_predicate() const {
     return std::make_unique<ECRecPred>(&sinfo, ec_impl);
   }
@@ -343,26 +315,6 @@ public:
     shard_id_t abs = get_parent()->whoami_shard().shard;
     return sinfo.get_shard(sinfo.get_raw_shard(abs));
   }
-
-  /**
-   * ECReadPred
-   *
-   * Determines the whether _have is sufficient to read an object
-   */
-  class ECReadPred : public IsPGReadablePredicate {
-    pg_shard_t whoami;
-    ECRecPred rec_pred;
-
-   public:
-    ECReadPred(
-        pg_shard_t whoami,
-        const ECUtil::stripe_info_t *sinfo,
-        ceph::ErasureCodeInterfaceRef ec_impl) : whoami(whoami), rec_pred(sinfo, ec_impl) {}
-
-    bool operator()(const std::set<pg_shard_t> &_have) const override {
-      return _have.count(whoami) && rec_pred(_have);
-    }
-  };
 
   std::unique_ptr<ECReadPred>
   get_is_readable_predicate(pg_shard_t whoami) const {

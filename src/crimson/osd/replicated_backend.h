@@ -52,6 +52,7 @@ private:
     crimson::osd::ObjectContextRef&& obc,
     crimson::osd::ObjectContextRef&& new_clone,
     crimson::osd::ObjectContextRef&& rollback_to,
+    crimson::osd::ObjectContextRef&& head_obc,
     ceph::os::Transaction&& txn,
     osd_op_params_t&& osd_op_p,
     epoch_t min_epoch, epoch_t max_epoch,

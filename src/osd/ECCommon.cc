@@ -883,7 +883,24 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct(
   }
 
   map<hobject_t, read_request_t> for_read_op;
-  for (auto &&[hoid, to_read]: reads) {
+  for (auto &&[hoid, to_read_asked]: reads) {
+    // Clip at the end of the object, as a store read: the shard reads and
+    // zero padding (read_mask, zero_mask) stop there.
+    std::list<ec_align_t> to_read;
+    for (const auto &read: to_read_asked) {
+      if (read.offset < object_size && read.size > 0) {
+        to_read.emplace_back(ec_align_t{
+          read.offset, std::min(read.size, object_size - read.offset),
+          read.flags});
+      }
+    }
+    if (to_read.empty()) {
+      dout(20) << __func__ << ": nothing to read for " << hoid
+               << " below object_size " << object_size << dendl;
+      in_progress_client_reads.back().complete_object(
+        hoid, 0, extent_map(), ECUtil::shard_extent_map_t(&sinfo));
+      continue;
+    }
     ECUtil::shard_extent_set_t want_shard_reads(sinfo.get_k_plus_m());
 #ifndef WITH_CRIMSON
     if (cct->_conf->bluestore_debug_inject_read_err &&
@@ -907,6 +924,10 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct(
     ceph_assert(r == 0);
 
     for_read_op.insert(make_pair(hoid, read_request));
+  }
+  if (for_read_op.empty()) {
+    kick_reads();
+    return;
   }
 
   start_read_op(
@@ -1578,8 +1599,9 @@ void ECCommon::RecoveryBackend::handle_recovery_read_complete(
 
   if (res.attrs) {
     op.xattrs.swap(*(res.attrs));
-    const auto empty_obc = !op.obc;
+    const auto empty_obc = !op.obc_current;
     maybe_load_obc(op.xattrs, op);
+    op.obc_current = true;
 #ifdef WITH_CRIMSON
     ceph_assert(hoid == op.hoid);
 #endif
@@ -1750,7 +1772,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
        */
       uint64_t available = get_recovery_chunk_size();
       uint64_t read_size = available;
-      if (op.obc) {
+      if (op.obc_current) {
         uint64_t aligned_size = ECUtil::align_next(op.obc->obs.oi.size);
         uint64_t read_to_end = 0;
 
@@ -1775,7 +1797,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
         want.erase(shard);
       }
 
-      if (op.recovery_progress.first && op.obc) {
+      if (op.recovery_progress.first && op.obc_current) {
         op.xattrs = op.obc->attr_cache;
       }
 
@@ -1783,7 +1805,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
 #ifdef WITH_CRIMSON
         op.recovery_progress.first && op.xattrs.count(OI_ATTR) == 0
 #else
-        op.recovery_progress.first && !op.obc
+        op.recovery_progress.first && !op.obc_current
 #endif
       ) ? WantAttrs::Yes : WantAttrs::No;
       const auto want_omap_header = (op.recovery_progress.first && !op.recovery_progress.omap_complete)
@@ -1798,7 +1820,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
       if (want_omap_keys == WantOmapKeys::Yes) {
         ceph_assert(get_parent()->get_pool().supports_omap());
       }
-      const auto chunk_size = op.obc ? op.obc->obs.oi.size : get_recovery_chunk_size();
+      const auto chunk_size = op.obc_current ? op.obc->obs.oi.size : get_recovery_chunk_size();
       read_request_t read_request(
         std::move(want),
         want_attrs,
@@ -1996,9 +2018,12 @@ ECCommon::RecoveryBackend::recover_object(
   op.v = v;
   op.hoid = hoid;
   op.obc = obc;
+  // crimson passes the primary's obc even when the primary is missing the
+  // object. See: https://tracker.ceph.com/issues/84620
+  op.obc_current = obc && !get_parent()->is_missing_object(hoid);
   op.recovery_info.soid = hoid;
   op.recovery_info.version = v;
-  if (obc) {
+  if (op.obc_current) {
     op.recovery_info.size = obc->obs.oi.size;
     op.recovery_info.oi = obc->obs.oi;
   }
@@ -2038,7 +2063,7 @@ ECCommon::RecoveryBackend::recover_object(
   if (!get_parent()->get_pool().supports_omap()) {
     op.recovery_progress.omap_complete = true;
   } else {
-    if (!obc) {
+    if (!op.obc_current) {
       op.recovery_progress.omap_complete = false;
     } else {
       op.recovery_progress.omap_complete = !(
