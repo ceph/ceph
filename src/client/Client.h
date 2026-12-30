@@ -953,6 +953,7 @@ public:
   void get_cap_ref(Inode *in, int cap);
   void put_cap_ref(Inode *in, int cap);
   void submit_sync_caps(Inode *in, ceph_tid_t want, Context *onfinish);
+  ceph_tid_t flush_caps_for_fsync(Inode *in);
   void wait_sync_caps(Inode *in, ceph_tid_t want);
   void wait_sync_caps(ceph_tid_t want);
   void queue_cap_snap(Inode *in, const SnapContext &old_snapc);

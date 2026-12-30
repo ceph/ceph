@@ -5536,6 +5536,26 @@ void Client::flush_caps_sync()
   }
 }
 
+/*
+ * Flush the dirty caps of an inode for an fsync.  Returns the tid that the
+ * fsync has to wait for, or 0 if no metadata is on its way to the MDS.
+ *
+ * Caps that are not dirty any more may still be flushing, since the last tick
+ * or for another fsync.  That metadata is not safe until the MDS acks it.
+ */
+ceph_tid_t Client::flush_caps_for_fsync(Inode *in)
+{
+  if (in->dirty_caps) {
+    check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
+  } else if (in->flushing_caps && in->auth_cap) {
+    // They may have been sent without FLAG_SYNC: do not wait for the next
+    // tick of the MDS to get the ack.
+    flush_mdlog(in->auth_cap->session);
+  }
+
+  return in->flushing_caps ? last_flush_tid : 0;
+}
+
 void Client::wait_sync_caps(Inode *in, ceph_tid_t want)
 {
   while (in->flushing_caps) {
@@ -13696,13 +13716,10 @@ void Client::C_nonblocking_fsync_state::advance()
       ldout(clnt->cct, 15) << "using return-valued form of _fsync" << dendl;
     }
 
-    if (!syncdataonly && in->dirty_caps) {
-      clnt->check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
-      if (in->flushing_caps)
-        flush_tid = clnt->last_flush_tid;
-    } else {
+    if (!syncdataonly)
+      flush_tid = clnt->flush_caps_for_fsync(in);
+    if (!flush_tid)
       ldout(clnt->cct, 10) << "no metadata needs to commit" << dendl;
-    }
 
     ldout(clnt->cct, 10) << __func__ <<": in->unsafe_ops=" << in->unsafe_ops.size() << dendl;
 
@@ -13892,11 +13909,10 @@ int Client::_fsync(Inode *in, bool syncdataonly)
     ldout(cct, 15) << "using return-valued form of _fsync" << dendl;
   }
   
-  if (!syncdataonly && in->dirty_caps) {
-    check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
-    if (in->flushing_caps)
-      flush_tid = last_flush_tid;
-  } else ldout(cct, 10) << "no metadata needs to commit" << dendl;
+  if (!syncdataonly)
+    flush_tid = flush_caps_for_fsync(in);
+  if (!flush_tid)
+    ldout(cct, 10) << "no metadata needs to commit" << dendl;
 
   if (!syncdataonly && !in->unsafe_ops.empty()) {
     flush_mdlog_sync(in);
