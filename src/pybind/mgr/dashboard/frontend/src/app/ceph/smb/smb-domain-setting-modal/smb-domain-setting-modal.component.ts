@@ -1,4 +1,11 @@
-import { ChangeDetectorRef, Component, Inject, OnInit, Optional } from '@angular/core';
+import {
+  ChangeDetectorRef,
+  Component,
+  Inject,
+  OnInit,
+  Optional,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { FormArray, FormControl, FormGroup, UntypedFormControl, Validators } from '@angular/forms';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 import { ActionLabelsI18n, URLVerbs } from '~/app/shared/constants/app.constants';
@@ -18,6 +25,7 @@ import { Router } from '@angular/router';
   selector: 'cd-smb-domain-setting-modal',
   templateUrl: './smb-domain-setting-modal.component.html',
   styleUrls: ['./smb-domain-setting-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SmbDomainSettingModalComponent extends CdForm implements OnInit {

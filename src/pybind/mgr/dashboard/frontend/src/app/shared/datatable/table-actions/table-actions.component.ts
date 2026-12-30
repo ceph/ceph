@@ -1,4 +1,11 @@
-import { Component, Input, OnChanges, OnInit, SimpleChanges } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnChanges,
+  OnInit,
+  SimpleChanges,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import _ from 'lodash';
 
@@ -11,6 +18,7 @@ import { Permission } from '~/app/shared/models/permissions';
   selector: 'cd-table-actions',
   templateUrl: './table-actions.component.html',
   styleUrls: ['./table-actions.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class TableActionsComponent implements OnChanges, OnInit {

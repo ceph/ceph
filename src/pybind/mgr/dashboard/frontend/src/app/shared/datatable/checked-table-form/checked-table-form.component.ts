@@ -1,4 +1,11 @@
-import { Component, Input, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { CdTableColumn } from '../../models/cd-table-column';
 import { CdFormGroup } from '../../forms/cd-form-group';
 import _ from 'lodash';
@@ -7,6 +14,7 @@ import _ from 'lodash';
   selector: 'cd-checked-table-form',
   templateUrl: './checked-table-form.component.html',
   styleUrls: ['./checked-table-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CheckedTableFormComponent implements OnInit {

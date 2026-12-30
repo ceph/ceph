@@ -1,4 +1,12 @@
-import { Component, inject, Input, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  inject,
+  Input,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Observable, BehaviorSubject, of } from 'rxjs';
 import { switchMap, catchError, map } from 'rxjs/operators';
 import { TableComponent } from '~/app/shared/datatable/table/table.component';
@@ -30,6 +38,7 @@ interface SMBShareRow extends SMBShare {
   selector: 'cd-smb-share-list',
   templateUrl: './smb-share-list.component.html',
   styleUrls: ['./smb-share-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SmbShareListComponent implements OnInit {

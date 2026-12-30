@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, NavigationEnd, Router } from '@angular/router';
 import { Subscription, merge, of, timer } from 'rxjs';
 import { filter, switchMap, tap } from 'rxjs/operators';
@@ -28,6 +28,7 @@ const TAB_ROUTES = [
   templateUrl: './nvmeof-tabs.component.html',
   styleUrls: ['./nvmeof-tabs.component.scss'],
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   providers: [NvmeofStateService]
 })
 export class NvmeofTabsComponent implements OnInit, OnDestroy {

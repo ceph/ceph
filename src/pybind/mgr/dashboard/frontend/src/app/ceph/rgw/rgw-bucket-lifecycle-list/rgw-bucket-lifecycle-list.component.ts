@@ -1,4 +1,12 @@
-import { Component, EventEmitter, Input, OnInit, Output, ViewChild } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  OnInit,
+  Output,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Bucket } from '../models/rgw-bucket';
 import { RgwBucketService } from '~/app/shared/api/rgw-bucket.service';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
@@ -23,6 +31,7 @@ import { Lifecycle, Rule } from '../models/rgw-bucket-lifecycle';
   selector: 'cd-rgw-bucket-lifecycle-list',
   templateUrl: './rgw-bucket-lifecycle-list.component.html',
   styleUrls: ['./rgw-bucket-lifecycle-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwBucketLifecycleListComponent implements OnInit {

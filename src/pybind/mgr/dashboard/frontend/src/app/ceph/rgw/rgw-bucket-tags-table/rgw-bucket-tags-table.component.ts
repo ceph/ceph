@@ -7,7 +7,8 @@ import {
   Output,
   TemplateRef,
   ViewChild,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 
 import { tap } from 'rxjs/operators';
@@ -37,6 +38,7 @@ interface BucketTagRow {
   templateUrl: './rgw-bucket-tags-table.component.html',
   styleUrls: ['./rgw-bucket-tags-table.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwBucketTagsTableComponent implements OnInit, OnChanges {

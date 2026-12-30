@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { Router } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -14,6 +14,7 @@ import { TelemetryNotificationService } from '~/app/shared/services/telemetry-no
   selector: 'cd-telemetry-notification',
   templateUrl: './telemetry-notification.component.html',
   styleUrls: ['./telemetry-notification.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class TelemetryNotificationComponent implements OnInit, OnDestroy {

@@ -2,7 +2,7 @@
     Use of this source code is governed by an MIT-style license that
     can be found in the LICENSE file at https://github.com/ngx-formly/ngx-formly/blob/main/LICENSE */
 
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { FieldArrayType } from '@ngx-formly/core';
 import { forEach } from 'lodash';
 import { Icons } from '~/app/shared/enum/icons.enum';
@@ -11,6 +11,7 @@ import { Icons } from '~/app/shared/enum/icons.enum';
   selector: 'cd-formly-array-type',
   templateUrl: './formly-array-type.component.html',
   styleUrls: ['./formly-array-type.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class FormlyArrayTypeComponent extends FieldArrayType implements OnInit {

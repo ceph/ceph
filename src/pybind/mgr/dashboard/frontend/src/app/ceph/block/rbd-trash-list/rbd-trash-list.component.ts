@@ -1,4 +1,4 @@
-import { Component, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import { Component, OnInit, TemplateRef, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 
 import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 import _ from 'lodash';
@@ -33,6 +33,7 @@ import { ModalCdsService } from '~/app/shared/services/modal-cds.service';
   templateUrl: './rbd-trash-list.component.html',
   styleUrls: ['./rbd-trash-list.component.scss'],
   providers: [TaskListService],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdTrashListComponent implements OnInit {

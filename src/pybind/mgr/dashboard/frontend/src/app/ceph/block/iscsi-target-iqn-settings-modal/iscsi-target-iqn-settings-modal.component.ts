@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl } from '@angular/forms';
 
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -12,6 +12,7 @@ import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
   selector: 'cd-iscsi-target-iqn-settings-modal',
   templateUrl: './iscsi-target-iqn-settings-modal.component.html',
   styleUrls: ['./iscsi-target-iqn-settings-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class IscsiTargetIqnSettingsModalComponent implements OnInit {

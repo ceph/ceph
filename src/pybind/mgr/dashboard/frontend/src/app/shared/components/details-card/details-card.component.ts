@@ -1,4 +1,11 @@
-import { Component, EventEmitter, Input, Output, TemplateRef } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  Output,
+  TemplateRef,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 type DetailValue = any;
 type DetailTemplateContext = { $implicit: DetailValue; detail: DetailItem };
@@ -16,6 +23,7 @@ export interface DetailItem {
   selector: 'cd-details-card',
   templateUrl: './details-card.component.html',
   styleUrls: ['./details-card.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DetailsCardComponent {

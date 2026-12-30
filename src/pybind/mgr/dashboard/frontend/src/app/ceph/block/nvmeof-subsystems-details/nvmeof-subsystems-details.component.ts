@@ -1,4 +1,4 @@
-import { Component, Input, OnChanges } from '@angular/core';
+import { Component, Input, OnChanges, ChangeDetectionStrategy } from '@angular/core';
 import { NvmeofSubsystem } from '~/app/shared/models/nvmeof';
 import { Permissions } from '~/app/shared/models/permissions';
 
@@ -6,6 +6,7 @@ import { Permissions } from '~/app/shared/models/permissions';
   selector: 'cd-nvmeof-subsystems-details',
   templateUrl: './nvmeof-subsystems-details.component.html',
   styleUrls: ['./nvmeof-subsystems-details.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofSubsystemsDetailsComponent implements OnChanges {

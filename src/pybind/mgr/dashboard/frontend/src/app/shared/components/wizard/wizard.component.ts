@@ -1,4 +1,12 @@
-import { Component, Input, OnChanges, OnDestroy, OnInit, SimpleChanges } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnChanges,
+  OnDestroy,
+  OnInit,
+  SimpleChanges,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Step } from 'carbon-components-angular';
 
 import * as _ from 'lodash';
@@ -11,6 +19,7 @@ import { WizardStepsService } from '~/app/shared/services/wizard-steps.service';
   selector: 'cd-wizard',
   templateUrl: './wizard.component.html',
   styleUrls: ['./wizard.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class WizardComponent implements OnInit, OnDestroy, OnChanges {

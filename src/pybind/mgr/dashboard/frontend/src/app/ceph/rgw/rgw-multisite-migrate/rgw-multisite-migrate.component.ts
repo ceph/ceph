@@ -1,4 +1,4 @@
-import { Component, EventEmitter, OnInit, Output } from '@angular/core';
+import { Component, EventEmitter, OnInit, Output, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, Validators } from '@angular/forms';
 import { NgbActiveModal, NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 import _ from 'lodash';
@@ -19,6 +19,7 @@ import { RgwDaemonService } from '~/app/shared/api/rgw-daemon.service';
   selector: 'cd-rgw-multisite-migrate',
   templateUrl: './rgw-multisite-migrate.component.html',
   styleUrls: ['./rgw-multisite-migrate.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwMultisiteMigrateComponent implements OnInit {

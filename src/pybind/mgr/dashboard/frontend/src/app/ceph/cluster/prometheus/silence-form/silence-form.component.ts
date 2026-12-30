@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, ChangeDetectionStrategy } from '@angular/core';
 import { Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -31,6 +31,7 @@ import { SilenceMatcherModalComponent } from '../silence-matcher-modal/silence-m
   selector: 'cd-prometheus-form',
   templateUrl: './silence-form.component.html',
   styleUrls: ['./silence-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SilenceFormComponent {

@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 import { Icons } from '../../enum/icons.enum';
 import { HelperType } from '../../enum/cd-helper.enum';
 
@@ -6,6 +6,7 @@ import { HelperType } from '../../enum/cd-helper.enum';
   selector: 'cd-helper',
   templateUrl: './helper.component.html',
   styleUrls: ['./helper.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class HelperComponent {

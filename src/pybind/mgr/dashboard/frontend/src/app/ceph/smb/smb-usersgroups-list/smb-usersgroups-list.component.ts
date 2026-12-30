@@ -1,4 +1,11 @@
-import { Component, inject, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  inject,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { catchError, switchMap, map } from 'rxjs/operators';
 import { BehaviorSubject, Observable, of } from 'rxjs';
 
@@ -36,6 +43,7 @@ import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
       deps: [SMB_CONTEXT]
     }
   ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SmbUsersgroupsListComponent extends ListWithDetails implements OnInit {

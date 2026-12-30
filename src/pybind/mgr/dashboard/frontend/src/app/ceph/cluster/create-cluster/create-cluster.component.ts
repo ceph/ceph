@@ -4,7 +4,8 @@ import {
   OnInit,
   TemplateRef,
   ViewChild,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -44,6 +45,7 @@ const STEP_LABELS = {
   templateUrl: './create-cluster.component.html',
   styleUrls: ['./create-cluster.component.scss'],
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class CreateClusterComponent implements OnInit, OnDestroy {

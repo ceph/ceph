@@ -1,4 +1,11 @@
-import { Component, Inject, OnInit, Optional, AfterViewInit } from '@angular/core';
+import {
+  Component,
+  Inject,
+  OnInit,
+  Optional,
+  AfterViewInit,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormControl } from '@angular/forms';
 import { PoolService } from '~/app/shared/api/pool.service';
 import { RgwZoneService } from '~/app/shared/api/rgw-zone.service';
@@ -13,6 +20,7 @@ import { RgwZoneTreeNode } from '../rgw-multisite';
   selector: 'cd-rgw-multisite-zone-deletion-form',
   templateUrl: './rgw-multisite-zone-deletion-form.component.html',
   styleUrls: ['./rgw-multisite-zone-deletion-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwMultisiteZoneDeletionFormComponent extends CdForm implements OnInit, AfterViewInit {

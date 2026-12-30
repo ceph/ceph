@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import { AuthService } from '~/app/shared/api/auth.service';
 import { Icons } from '~/app/shared/enum/icons.enum';
@@ -8,6 +8,7 @@ import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
   selector: 'cd-identity',
   templateUrl: './identity.component.html',
   styleUrls: ['./identity.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class IdentityComponent implements OnInit {

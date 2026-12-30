@@ -1,4 +1,11 @@
-import { Component, Input, OnChanges, OnInit, SimpleChanges } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnChanges,
+  OnInit,
+  SimpleChanges,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { BehaviorSubject, Observable, forkJoin, of } from 'rxjs';
 import { catchError, shareReplay, switchMap, tap } from 'rxjs/operators';
 import { CephfsSubvolumeGroupService } from '~/app/shared/api/cephfs-subvolume-group.service';
@@ -34,6 +41,7 @@ import { getUnmanagedDisable } from '../cephfs-utils';
   selector: 'cd-cephfs-subvolume-snapshots-list',
   templateUrl: './cephfs-subvolume-snapshots-list.component.html',
   styleUrls: ['./cephfs-subvolume-snapshots-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsSubvolumeSnapshotsListComponent implements OnInit, OnChanges {

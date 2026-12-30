@@ -1,10 +1,11 @@
-import { Component, Input, OnChanges } from '@angular/core';
+import { Component, Input, OnChanges, ChangeDetectionStrategy } from '@angular/core';
 import { rgwEncryptionConfigKeys } from '~/app/shared/models/rgw-encryption-config-keys';
 
 @Component({
   selector: 'cd-rgw-config-details',
   templateUrl: './rgw-config-details.component.html',
   styleUrls: ['./rgw-config-details.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwConfigDetailsComponent implements OnChanges {

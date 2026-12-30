@@ -1,5 +1,12 @@
 import { Location } from '@angular/common';
-import { Component, EventEmitter, Input, OnInit, Output } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  OnInit,
+  Output,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
 
@@ -7,6 +14,7 @@ import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
   selector: 'cd-back-button',
   templateUrl: './back-button.component.html',
   styleUrls: ['./back-button.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class BackButtonComponent implements OnInit {

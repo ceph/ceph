@@ -4,7 +4,8 @@ import {
   Component,
   Inject,
   OnInit,
-  Optional
+  Optional,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { FormControl, Validators } from '@angular/forms';
 import { OperatorFunction, Observable, of } from 'rxjs';
@@ -26,6 +27,7 @@ const DEBOUNCE_TIMER = 300;
   selector: 'cd-cephfs-auth-modal',
   templateUrl: './cephfs-auth-modal.component.html',
   styleUrls: ['./cephfs-auth-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsAuthModalComponent extends CdForm implements OnInit, AfterViewInit {

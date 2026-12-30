@@ -1,4 +1,12 @@
-import { Component, ElementRef, Input, OnChanges, OnInit, ViewChild } from '@angular/core';
+import {
+  Component,
+  ElementRef,
+  Input,
+  OnChanges,
+  OnInit,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import _ from 'lodash';
 import moment from 'moment';
@@ -11,6 +19,7 @@ import { ChartTooltip } from '~/app/shared/models/chart-tooltip';
   selector: 'cd-cephfs-chart',
   templateUrl: './cephfs-chart.component.html',
   styleUrls: ['./cephfs-chart.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsChartComponent implements OnChanges, OnInit {

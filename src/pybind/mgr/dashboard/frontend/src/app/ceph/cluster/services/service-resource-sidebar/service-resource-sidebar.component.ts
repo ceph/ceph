@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -11,6 +11,7 @@ import { ServiceResourceStateService } from '~/app/shared/services/service-resou
   templateUrl: './service-resource-sidebar.component.html',
   styleUrls: ['./service-resource-sidebar.component.scss'],
   providers: [ServiceResourceStateService],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class ServiceResourceSidebarComponent implements OnInit, OnDestroy {

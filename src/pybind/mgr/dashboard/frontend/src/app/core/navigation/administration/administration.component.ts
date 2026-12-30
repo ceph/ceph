@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, ChangeDetectionStrategy } from '@angular/core';
 
 import { Permission } from '~/app/shared/models/permissions';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
@@ -7,6 +7,7 @@ import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
   selector: 'cd-administration',
   templateUrl: './administration.component.html',
   styleUrls: ['./administration.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class AdministrationComponent {

@@ -1,4 +1,4 @@
-import { Component, NgZone, OnInit, ViewChild } from '@angular/core';
+import { Component, NgZone, OnInit, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import _ from 'lodash';
 
 import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
@@ -29,6 +29,7 @@ const BASE_URL = 'rgw/destination';
   templateUrl: './rgw-topic-list.component.html',
   styleUrls: ['./rgw-topic-list.component.scss'],
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwTopicListComponent extends ListWithDetails implements OnInit {

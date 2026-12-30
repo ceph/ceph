@@ -6,7 +6,8 @@ import {
   OnChanges,
   OnInit,
   SimpleChanges,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
@@ -38,6 +39,7 @@ import { RgwZonegroup } from '../models/rgw-multisite';
   selector: 'cd-rgw-account-roles-list',
   templateUrl: './rgw-account-roles-list.component.html',
   styleUrls: ['./rgw-account-roles-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwAccountRolesListComponent implements OnInit, OnChanges {

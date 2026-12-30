@@ -1,4 +1,4 @@
-import { Component, OnInit, ViewChild } from '@angular/core';
+import { Component, OnInit, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import { AbstractControl, FormGroup, ValidationErrors, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -42,6 +42,7 @@ import { ComboBoxItem } from '~/app/shared/models/combo-box.model';
   selector: 'cd-rgw-user-form',
   templateUrl: './rgw-user-form.component.html',
   styleUrls: ['./rgw-user-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwUserFormComponent extends CdForm implements OnInit {

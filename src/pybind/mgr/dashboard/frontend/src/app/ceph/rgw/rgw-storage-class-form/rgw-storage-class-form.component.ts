@@ -1,4 +1,4 @@
-import { ChangeDetectorRef, Component, OnInit } from '@angular/core';
+import { ChangeDetectorRef, Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import {
   AbstractControl,
   FormArray,
@@ -86,6 +86,7 @@ import { BucketTieringUtils } from '../utils/rgw-bucket-tiering';
   selector: 'cd-rgw-storage-class-form',
   templateUrl: './rgw-storage-class-form.component.html',
   styleUrls: ['./rgw-storage-class-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwStorageClassFormComponent extends CdForm implements OnInit {

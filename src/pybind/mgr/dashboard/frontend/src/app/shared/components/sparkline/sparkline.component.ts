@@ -5,7 +5,8 @@ import {
   OnChanges,
   OnInit,
   SimpleChanges,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 
 import { BaseChartDirective } from 'ng2-charts';
@@ -16,6 +17,7 @@ import { DimlessBinaryPipe } from '~/app/shared/pipes/dimless-binary.pipe';
   selector: 'cd-sparkline',
   templateUrl: './sparkline.component.html',
   styleUrls: ['./sparkline.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SparklineComponent implements OnInit, OnChanges {

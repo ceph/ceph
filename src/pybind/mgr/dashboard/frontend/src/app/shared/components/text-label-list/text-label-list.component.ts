@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 
 import { ControlValueAccessor, NG_VALUE_ACCESSOR, ReactiveFormsModule } from '@angular/forms';
 import { ButtonModule, GridModule, IconModule, InputModule } from 'carbon-components-angular';
@@ -16,6 +16,7 @@ import { ComponentsModule } from '../components.module';
   ],
   templateUrl: './text-label-list.component.html',
   styleUrl: './text-label-list.component.scss',
+  changeDetection: ChangeDetectionStrategy.Eager,
   providers: [
     {
       provide: NG_VALUE_ACCESSOR,

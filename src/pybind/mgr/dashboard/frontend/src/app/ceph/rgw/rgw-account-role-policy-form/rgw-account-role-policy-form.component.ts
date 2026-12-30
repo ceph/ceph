@@ -1,4 +1,4 @@
-import { Component, Inject, Optional } from '@angular/core';
+import { Component, Inject, Optional, ChangeDetectionStrategy } from '@angular/core';
 import { Validators } from '@angular/forms';
 import { BaseModal } from 'carbon-components-angular';
 import { CdFormBuilder } from '~/app/shared/forms/cd-form-builder';
@@ -11,6 +11,7 @@ import { NotificationType } from '~/app/shared/enum/notification-type.enum';
 @Component({
   selector: 'cd-rgw-account-role-policy-form',
   templateUrl: './rgw-account-role-policy-form.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwAccountRolePolicyFormComponent extends BaseModal {

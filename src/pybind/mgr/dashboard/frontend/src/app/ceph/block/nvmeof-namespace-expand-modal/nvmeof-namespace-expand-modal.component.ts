@@ -1,4 +1,4 @@
-import { Component, OnInit, ViewChild } from '@angular/core';
+import { Component, OnInit, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import { combineLatest } from 'rxjs';
 
 import { UntypedFormControl, Validators } from '@angular/forms';
@@ -18,6 +18,7 @@ import { FormatterService } from '~/app/shared/services/formatter.service';
   selector: 'cd-nvmeof-namespace-expand-modal',
   templateUrl: './nvmeof-namespace-expand-modal.component.html',
   styleUrls: ['./nvmeof-namespace-expand-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofNamespaceExpandModalComponent implements OnInit {

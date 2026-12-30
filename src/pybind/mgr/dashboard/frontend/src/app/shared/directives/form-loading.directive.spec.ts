@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { ChangeDetectionStrategy, Component } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 
@@ -10,6 +10,7 @@ import { SharedModule } from '../shared.module';
 import { FormLoadingDirective } from './form-loading.directive';
 
 @Component({
+  changeDetection: ChangeDetectionStrategy.Eager,
   selector: 'cd-test-cmp',
   template: '<span *cdFormLoading="loading">foo</span>',
   standalone: false

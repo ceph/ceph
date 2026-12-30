@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ValidatorFn, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -18,6 +18,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-mgr-module-form',
   templateUrl: './mgr-module-form.component.html',
   styleUrls: ['./mgr-module-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class MgrModuleFormComponent extends CdForm implements OnInit {

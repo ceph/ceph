@@ -1,4 +1,11 @@
-import { Component, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  OnDestroy,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Router } from '@angular/router';
 
 import { Observable, Subscriber, Subscription } from 'rxjs';
@@ -23,6 +30,7 @@ const BASE_URL = '/block/mirroring';
   selector: 'cd-mirroring-pools',
   templateUrl: './pool-list.component.html',
   styleUrls: ['./pool-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class PoolListComponent implements OnInit, OnDestroy {

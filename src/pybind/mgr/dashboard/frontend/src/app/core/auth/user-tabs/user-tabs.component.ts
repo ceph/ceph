@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { Router } from '@angular/router';
 
 enum TABS {
@@ -12,6 +12,7 @@ const BASE_PATH = '/user-management';
   selector: 'cd-user-tabs',
   templateUrl: './user-tabs.component.html',
   styleUrls: ['./user-tabs.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class UserTabsComponent implements OnInit {

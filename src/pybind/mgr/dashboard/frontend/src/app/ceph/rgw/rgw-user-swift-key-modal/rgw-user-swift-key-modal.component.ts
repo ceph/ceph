@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, ChangeDetectionStrategy } from '@angular/core';
 
 import { BaseModal } from 'carbon-components-angular';
 
@@ -8,6 +8,7 @@ import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
   selector: 'cd-rgw-user-swift-key-modal',
   templateUrl: './rgw-user-swift-key-modal.component.html',
   styleUrls: ['./rgw-user-swift-key-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwUserSwiftKeyModalComponent extends BaseModal {

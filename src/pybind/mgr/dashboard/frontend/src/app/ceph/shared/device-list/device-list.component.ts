@@ -1,5 +1,13 @@
 import { DatePipe } from '@angular/common';
-import { Component, Input, OnChanges, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnChanges,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { HostService } from '~/app/shared/api/host.service';
 import { OsdService } from '~/app/shared/api/osd.service';
@@ -11,6 +19,7 @@ import { CdDevice } from '~/app/shared/models/devices';
   selector: 'cd-device-list',
   templateUrl: './device-list.component.html',
   styleUrls: ['./device-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DeviceListComponent implements OnChanges, OnInit {

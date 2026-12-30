@@ -12,7 +12,8 @@ import {
   QueryList,
   TemplateRef,
   ViewChild,
-  ViewChildren
+  ViewChildren,
+  ChangeDetectionStrategy
 } from '@angular/core';
 
 import _ from 'lodash';
@@ -46,6 +47,7 @@ import { DeletionImpact } from '~/app/shared/enum/delete-confirmation-modal-impa
   selector: 'cd-service-daemon-list',
   templateUrl: './service-daemon-list.component.html',
   styleUrls: ['./service-daemon-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class ServiceDaemonListComponent implements OnInit, OnChanges, AfterViewInit, OnDestroy {

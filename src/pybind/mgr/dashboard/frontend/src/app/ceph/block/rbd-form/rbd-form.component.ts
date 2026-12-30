@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, ValidatorFn, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -46,6 +46,7 @@ class ExternalData {
   selector: 'cd-rbd-form',
   templateUrl: './rbd-form.component.html',
   styleUrls: ['./rbd-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdFormComponent extends CdForm implements OnInit {

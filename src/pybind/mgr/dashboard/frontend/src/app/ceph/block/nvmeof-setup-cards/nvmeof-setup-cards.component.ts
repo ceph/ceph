@@ -1,4 +1,4 @@
-import { Component, Input, ViewEncapsulation } from '@angular/core';
+import { Component, Input, ViewEncapsulation, ChangeDetectionStrategy } from '@angular/core';
 import { RouterModule } from '@angular/router';
 import { LayoutModule, LayerModule, TilesModule } from 'carbon-components-angular';
 import { ProductiveCardComponent } from '~/app/shared/components/productive-card/productive-card.component';
@@ -10,6 +10,7 @@ import { SetupStepCardComponent } from '~/app/shared/components/setup-step-card/
   styleUrls: ['./nvmeof-setup-cards.component.scss'],
   standalone: true,
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     RouterModule,
     LayoutModule,

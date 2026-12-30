@@ -1,4 +1,4 @@
-import { Component, EventEmitter, OnInit, Output } from '@angular/core';
+import { Component, EventEmitter, OnInit, Output, ChangeDetectionStrategy } from '@angular/core';
 import { AbstractControl, Validators } from '@angular/forms';
 
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -23,6 +23,7 @@ import { KmipConfig, VaultConfig } from '~/app/shared/models/rgw-encryption-conf
   selector: 'cd-rgw-config-modal',
   templateUrl: './rgw-config-modal.component.html',
   styleUrls: ['./rgw-config-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwConfigModalComponent implements OnInit {

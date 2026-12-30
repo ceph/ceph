@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import { BaseModal } from 'carbon-components-angular';
 
@@ -17,6 +17,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
   selector: 'cd-rbd-trash-purge-modal',
   templateUrl: './rbd-trash-purge-modal.component.html',
   styleUrls: ['./rbd-trash-purge-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdTrashPurgeModalComponent extends BaseModal implements OnInit {

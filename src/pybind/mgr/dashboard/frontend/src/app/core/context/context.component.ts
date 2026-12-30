@@ -1,5 +1,5 @@
 import { AsyncPipe } from '@angular/common';
-import { Component, Input, OnDestroy, OnInit } from '@angular/core';
+import { Component, Input, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { Event, NavigationEnd, Router } from '@angular/router';
 
 import { NgbDropdownModule } from '@ng-bootstrap/ng-bootstrap';
@@ -22,6 +22,7 @@ import { TimerService } from '~/app/shared/services/timer.service';
   templateUrl: './context.component.html',
   styleUrls: ['./context.component.scss'],
   standalone: true,
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [AsyncPipe, NgbDropdownModule, TagModule]
 })
 export class ContextComponent implements OnInit, OnDestroy {

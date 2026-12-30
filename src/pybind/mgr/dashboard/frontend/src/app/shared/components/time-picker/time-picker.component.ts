@@ -1,4 +1,11 @@
-import { Component, EventEmitter, Input, OnInit, Output } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  OnInit,
+  Output,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { DropdownModule, ListItem } from 'carbon-components-angular';
 
 @Component({
@@ -6,6 +13,7 @@ import { DropdownModule, ListItem } from 'carbon-components-angular';
   standalone: true,
   templateUrl: './time-picker.component.html',
   styleUrl: './time-picker.component.scss',
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [DropdownModule]
 })
 export class TimePickerComponent implements OnInit {

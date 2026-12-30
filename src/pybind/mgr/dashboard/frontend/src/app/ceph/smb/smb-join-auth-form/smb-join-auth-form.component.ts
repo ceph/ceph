@@ -1,4 +1,4 @@
-import { Component, inject, OnInit } from '@angular/core';
+import { Component, inject, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { FormControl, Validators } from '@angular/forms';
 import { ActivatedRoute } from '@angular/router';
 import { SmbService } from '~/app/shared/api/smb.service';
@@ -18,6 +18,7 @@ import { Location } from '@angular/common';
   selector: 'cd-smb-join-auth-form',
   templateUrl: './smb-join-auth-form.component.html',
   styleUrls: ['./smb-join-auth-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SmbJoinAuthFormComponent extends CdForm implements OnInit {

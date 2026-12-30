@@ -1,4 +1,11 @@
-import { Component, EventEmitter, Input, OnInit, Output } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  OnInit,
+  Output,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormControl, Validators } from '@angular/forms';
 
 import _ from 'lodash';
@@ -18,6 +25,7 @@ import { RbdConfigurationService } from '~/app/shared/services/rbd-configuration
   selector: 'cd-rbd-configuration-form',
   templateUrl: './rbd-configuration-form.component.html',
   styleUrls: ['./rbd-configuration-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdConfigurationFormComponent implements OnInit {

@@ -1,4 +1,4 @@
-import { Component, ViewChild, ElementRef } from '@angular/core';
+import { Component, ViewChild, ElementRef, ChangeDetectionStrategy } from '@angular/core';
 import { FieldType, FieldTypeConfig } from '@ngx-formly/core';
 import { TextAreaJsonFormatterService } from '~/app/shared/services/text-area-json-formatter.service';
 
@@ -6,6 +6,7 @@ import { TextAreaJsonFormatterService } from '~/app/shared/services/text-area-js
   selector: 'cd-formly-textarea-type',
   templateUrl: './formly-textarea-type.component.html',
   styleUrls: ['./formly-textarea-type.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class FormlyTextareaTypeComponent extends FieldType<FieldTypeConfig> {

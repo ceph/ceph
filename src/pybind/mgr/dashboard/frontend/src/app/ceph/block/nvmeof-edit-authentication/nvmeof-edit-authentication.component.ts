@@ -6,7 +6,8 @@ import {
   Inject,
   OnInit,
   Output,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { FormGroup } from '@angular/forms';
 import { forkJoin } from 'rxjs';
@@ -34,6 +35,7 @@ export const GROUP_NAME_TOKEN = 'groupName';
   selector: 'cd-nvmeof-edit-authentication',
   templateUrl: './nvmeof-edit-authentication.component.html',
   styleUrls: ['./nvmeof-edit-authentication.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofEditAuthenticationComponent extends BaseModal implements OnInit, AfterViewInit {

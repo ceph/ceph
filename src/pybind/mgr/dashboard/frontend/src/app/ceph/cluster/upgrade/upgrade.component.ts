@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { Observable, ReplaySubject, Subscription, of } from 'rxjs';
 import { catchError, shareReplay, switchMap } from 'rxjs/operators';
 import { DaemonService } from '~/app/shared/api/daemon.service';
@@ -21,6 +21,7 @@ import { VERSION_PREFIX } from '~/app/shared/constants/app.constants';
   selector: 'cd-upgrade',
   templateUrl: './upgrade.component.html',
   styleUrls: ['./upgrade.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class UpgradeComponent implements OnInit, OnDestroy {

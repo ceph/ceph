@@ -1,4 +1,11 @@
-import { Component, EventEmitter, Input, OnInit, Output } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  OnInit,
+  Output,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 import { BaseModal } from 'carbon-components-angular';
@@ -21,6 +28,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-cephfs-clients',
   templateUrl: './cephfs-clients.component.html',
   styleUrls: ['./cephfs-clients.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsClientsComponent extends BaseModal implements OnInit {

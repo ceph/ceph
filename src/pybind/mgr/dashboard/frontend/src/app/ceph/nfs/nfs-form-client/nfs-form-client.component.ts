@@ -1,4 +1,11 @@
-import { Component, ContentChild, Input, OnInit, TemplateRef } from '@angular/core';
+import {
+  Component,
+  ContentChild,
+  Input,
+  OnInit,
+  TemplateRef,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormArray, UntypedFormControl, NgForm, Validators } from '@angular/forms';
 
 import _ from 'lodash';
@@ -13,6 +20,7 @@ import { CdValidators } from '~/app/shared/forms/cd-validators';
   selector: 'cd-nfs-form-client',
   templateUrl: './nfs-form-client.component.html',
   styleUrls: ['./nfs-form-client.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NfsFormClientComponent implements OnInit {
