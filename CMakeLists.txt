@@ -121,6 +121,7 @@ if(WITH_SCCACHE)
 endif(WITH_SCCACHE)
 
 option(WITH_MANPAGE "Build man pages." ON)
+option(WITH_CEPH_NEWS "Build the man page ceph-news(7). It needs markdown-it-py." ON)
 if(WITH_MANPAGE)
   find_program(SPHINX_BUILD
     NAMES sphinx-build sphinx-build-3
@@ -165,7 +166,9 @@ if(WITH_MANPAGE)
       endif()
     endif()
   endif()
-  if(NOT sphinx_build_python)
+  if(NOT WITH_CEPH_NEWS)
+    message(STATUS "The man page ceph-news(7) is not built")
+  elseif(NOT sphinx_build_python)
     message(WARNING
       "Cannot find the Python interpreter of ${SPHINX_BUILD}. Thus the "
       "configuration does not check the Python modules of the man page "
@@ -182,7 +185,7 @@ if(WITH_MANPAGE)
         "The Python interpreter of ${SPHINX_BUILD} (${sphinx_build_interpreter}) "
         "cannot import the modules markdown_it and yaml. The man page "
         "ceph-news(7) needs them. Install the packages markdown-it-py and "
-        "PyYAML for that interpreter, or set WITH_MANPAGE=OFF.")
+        "PyYAML for that interpreter, or set WITH_CEPH_NEWS=OFF.")
     endif()
   endif()
 endif(WITH_MANPAGE)
