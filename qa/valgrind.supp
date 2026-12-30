@@ -883,7 +883,7 @@
   obj:*libcrypto*
   ...
   fun:EVP_DecryptFinal_ex
-  fun:*ceph*crypto*onwire*AES128GCM_OnWireRxHandler*authenticated_decrypt_update_final*
+  fun:*ceph*crypto*onwire*AESGCM_OnWireRxHandler*authenticated_decrypt_update_final*
   ...
 }
 {
