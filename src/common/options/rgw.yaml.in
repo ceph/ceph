@@ -5280,6 +5280,25 @@ options:
   - rgw
   see_also:
   - rgw_nsfs_listing_revalidate
+- name: rgw_nsfs_versions_index_max_entries
+  type: uint
+  level: advanced
+  desc: Object versions the gateway remembers the names of, in all
+  long_desc: The versions of all the objects of a folder are in one directory,
+    and which of an object's is the newest is found by reading all of it.  A
+    delete of an object's current version needs that, and so does a request
+    for an object that has none.  The gateway remembers what a read of a
+    large directory found, 24 bytes a version, until something else than
+    this gateway changes the directory, or, unless rgw_nsfs_exclusive_access
+    is set, for rgw_nsfs_listing_provisional_interval after its own first
+    change.  Beyond this many versions, the directories used longest ago are
+    forgotten.  0 reads the directory each time.
+  default: 10000000
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_provisional_interval
+  - rgw_nsfs_exclusive_access
 - name: rgw_nsfs_listing_fill_threads
   type: uint
   level: advanced

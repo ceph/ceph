@@ -14,6 +14,7 @@
 
 #include "acconfig.h"
 #include "rgw_sal_nsfs.h"
+#include <random>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <algorithm>
@@ -27012,6 +27013,236 @@ protected:
     one_current(want);
   }
 };
+
+/* The index of a large .versions/:  what a gateway answers from memory is
+ * what reading the directory gives, whoever changes it. */
+class NSFSVersionsIndexTest : public NSFSTwoGatewaysTest {
+protected:
+  using Index = rgw::sal::nsfs::VersionsIndex;
+  struct Version {
+    std::string id;
+    bool marker{false};
+  };
+  std::map<std::string, std::vector<Version>> model;	/* the newest last */
+
+  sf::path versions() const { return bucket_path() / "d/.versions"; }
+  Index& index(Gateway g) { return g.d->get_fs_strategy()->versions_index; }
+
+  /* versions of other keys, enough for an index */
+  void fill(int from, int to) {
+    for (int i = from; i < to; ++i) {
+      std::ofstream(versions() / fmt::format("fill{}_mtime-dny{}-ino-1{}", i, i,
+					     i));
+    }
+  }
+  static void tick() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  /* the version id that the current file has recorded;  empty without one */
+  std::string current_id(const std::string& key) const {
+    const auto path = bucket_path() / "d" / key;
+    char names[4096], id[256];
+    const ssize_t len = ::listxattr(path.c_str(), names, sizeof(names));
+    for (const char* n = names; n < names + std::max<ssize_t>(len, 0);
+	 n += strlen(n) + 1) {
+      if (std::string_view(n).ends_with("version_id")) {
+	const ssize_t r = ::getxattr(path.c_str(), n, id, sizeof(id));
+	return std::string(id, std::max<ssize_t>(r, 0));
+      }
+    }
+    return {};
+  }
+  void put(Gateway g, const std::string& key) {
+    tick();
+    put_by(g, "d/" + key, "body");
+    const auto id = current_id(key);
+    ASSERT_TRUE(id.starts_with("mtime-")) << key << ": " << id;
+    model[key].push_back({id});
+  }
+  void mark(Gateway g, const std::string& key) {
+    tick();
+    auto obj = g.b->get_object(rgw_obj_key("d/" + key));
+    auto del = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    del->params.versioning_status = g.b->get_info().versioning_status();
+    ASSERT_EQ(del->delete_obj(env->dpp, null_yield, 0), 0);
+    model[key].push_back({del->result.version_id, true});
+  }
+  void remove(Gateway g, const std::string& key, size_t at) {
+    auto& v = model[key];
+    ASSERT_EQ(remove_by(g, "d/" + key, v[at].id), 0);
+    v.erase(v.begin() + at);
+  }
+  /* the disk has the newest version as the current one, and `g` says so.
+   * A delete marker may be there as a file, once a newer version went. */
+  void check(Gateway g, const std::string& key) {
+    const auto& v = model[key];
+    const bool is_there = !v.empty() && !v.back().marker;
+    if (is_there || v.empty()) {
+      ASSERT_EQ(sf::exists(bucket_path() / "d" / key), is_there) << key;
+    }
+    if (sf::exists(bucket_path() / "d" / key)) {
+      ASSERT_EQ(current_id(key), v.back().id) << key;
+    }
+    auto obj = g.b->get_object(rgw_obj_key("d/" + key));
+    if (is_there || !sf::exists(bucket_path() / "d" / key)) {
+      ASSERT_EQ(obj->load_obj_state(env->dpp, null_yield),
+		is_there ? 0 : -ENOENT) << key;
+    }
+  }
+  int missing(Gateway g) {
+    return g.b->get_object(rgw_obj_key("d/none"))->load_obj_state(
+      env->dpp, null_yield);
+  }
+  void SetUp() override {
+    NSFSTwoGatewaysTest::SetUp();
+    put(first(), "k");
+    put(first(), "k");
+  }
+};
+
+TEST_F(NSFSVersionsIndexTest, OwnChangesNeedOneRead)
+{
+  fill(0, 1500);
+  tick();
+  for (int i = 0; i < 30; ++i) {
+    put(first(), fmt::format("a{}", i % 3));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const auto before = index(first()).reads();
+  EXPECT_EQ(missing(first()), -ENOENT);
+  for (int i = 0; i < 3; ++i) {
+    const auto key = fmt::format("a{}", i);
+    mark(first(), key);
+    check(first(), key);
+    while (!model[key].empty()) {
+      remove(first(), key, model[key].size() - 1);
+      check(first(), key);
+    }
+    put(first(), key);
+    check(first(), key);
+  }
+  EXPECT_EQ(index(first()).reads(), before + 1);
+  EXPECT_GT(index(first()).hits(), 30);
+}
+
+/* as NooBaa, or a program, would:  no lock taken, and nobody told */
+TEST_F(NSFSVersionsIndexTest, AnOutsideChangeIsSeen)
+{
+  fill(0, 1500);
+  put(first(), "k");
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(missing(first()), -ENOENT);
+  check(first(), "k");
+  /* the version that would be next goes */
+  auto& v = model["k"];
+  ASSERT_EQ(v.size(), 3);
+  sf::remove(versions() / ("k_" + v[1].id));
+  v.erase(v.begin() + 1);
+  remove(first(), "k", 1);
+  check(first(), "k");
+  /* and one comes that this gateway has not seen */
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(missing(first()), -ENOENT);
+  auto& w = model["w"];
+  put(second(), "w");
+  put(second(), "w");
+  sf::rename(bucket_path() / "d/w", versions() / ("w_" + w.back().id));
+  remove(first(), "w", 0);
+  check(first(), "w");
+  check(second(), "k");
+}
+
+TEST_F(NSFSVersionsIndexTest, FewVersionsAreNotKept)
+{
+  fill(0, 100);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(missing(first()), -ENOENT);
+  EXPECT_EQ(missing(first()), -ENOENT);
+  EXPECT_EQ(index(first()).hits(), 0);
+}
+
+/* both gateways and an outsider, in any order, on a few keys */
+TEST_F(NSFSVersionsIndexTest, AnyOrderOfChangesLeavesTheNewestCurrent)
+{
+  fill(0, 1200);
+  std::mt19937 rnd(43);
+  auto pick = [&rnd](int n) { return int(rnd() % n); };
+  int filled = 1200;
+  for (int i = 0; i < 700; ++i) {
+    /* mostly the first one, so that its index is used */
+    const auto g = pick(12) ? first() : second();
+    const auto key = fmt::format("r{}", pick(4));
+    auto& v = model[key];
+    const int what = pick(20);
+    if ((what < 7) || v.empty()) {
+      put(g, key);
+    } else if (what < 10) {
+      mark(g, key);
+    } else if (what < 16) {
+      remove(g, key, v.size() - 1);
+    } else if (what < 19) {
+      remove(g, key, pick(v.size()));
+    } else if ((v.size() > 1) && !v.back().marker) {
+      sf::remove(versions() / (key + "_" + v[v.size() - 2].id));
+      v.erase(v.end() - 2);
+      fill(filled, filled + 1);
+      ++filled;
+    }
+    ASSERT_NO_FATAL_FAILURE(check(first(), key)) << "after change " << i;
+    if (!pick(4)) {
+      ASSERT_NO_FATAL_FAILURE(check(second(), key)) << "after change " << i;
+    }
+  }
+  EXPECT_GT(index(first()).hits(), 100);
+}
+
+/* requests of one gateway at once, each on a key of its own */
+TEST_F(NSFSVersionsIndexTest, ChangesAtOnceLeaveTheNewestCurrent)
+{
+  fill(0, 5000);
+  std::atomic<int> wrong{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t] {
+      const auto leaf = fmt::format("t{}", t);
+      const auto key = "d/" + leaf;
+      std::unique_ptr<rgw::sal::Bucket> b;
+      if (driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &b,
+			      null_yield) < 0) {
+	++wrong;
+	return;
+      }
+      const Gateway g{driver.get(), b.get()};
+      auto current = [&]() -> std::string {
+	auto obj = b->get_object(rgw_obj_key(key));
+	return (obj->load_obj_state(env->dpp, null_yield) == 0)
+	  ? current_id(leaf) : std::string{};
+      };
+      for (int i = 0; i < 25; ++i) {
+	std::vector<std::string> ids;
+	for (int n = 0; n < 3; ++n) {
+	  tick();
+	  put_by(g, key, "body");
+	  ids.push_back(current());
+	}
+	while (!ids.empty()) {
+	  if (remove_by(g, key, ids.back()) < 0) {
+	    ++wrong;
+	  }
+	  ids.pop_back();
+	  if (current() != (ids.empty() ? std::string{} : ids.back())) {
+	    ++wrong;
+	  }
+	}
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  EXPECT_EQ(wrong, 0);
+  EXPECT_GT(index(first()).hits(), 0);
+}
 
 /* What another gateway does to versions is listed by reading those versions:
  * the cache is not filled again. */

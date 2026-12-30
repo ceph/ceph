@@ -30,6 +30,7 @@
 #include "gpfs/gpfs.h"
 
 #include "impersonate.h"
+#include "versions_index.h"
 
 class DoutPrefixProvider;
 
@@ -192,6 +193,9 @@ bool on_gpfs(int fd);
 class FSStrategy {
 public:
   virtual ~FSStrategy() = default;
+
+  /* what the large .versions/ of this filesystem hold */
+  VersionsIndex versions_index;
 
   /* atomically publish a temp file (O_TMPFILE fd) to a directory entry,
    * replacing any existing entry with that name */

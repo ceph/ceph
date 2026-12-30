@@ -1158,6 +1158,147 @@ static int renameat_as(const DoutPrefixProvider* dpp,
   }, null_yield);
 }
 
+namespace nsfs {
+static std::optional<size_t> version_entry_leaf(std::string_view entry);
+}
+
+static std::string version_id_of(const VersionRec& r)
+{
+  return r.is_null() ? std::string(NULL_VERSION_ID)
+    : fmt::format("mtime-{}-ino-{}", to_base36(r.mtime_ns), to_base36(r.ino));
+}
+
+/* nullopt where the id is none, or is not one that version_id_of() gives */
+static std::optional<VersionRec> version_rec(std::string_view leaf,
+					     const std::string& version_id)
+{
+  VersionRec r{.leaf = VersionRec::hash(leaf)};
+  if (version_id == NULL_VERSION_ID) {
+    r.mtime_ns = r.ino = VersionRec::NULL_VERSION;
+    return r;
+  }
+  nsfs_version_info vi;
+  if (!nsfs_parse_version_id(version_id, vi)) {
+    return std::nullopt;
+  }
+  r.mtime_ns = vi.mtime_ns;
+  r.ino = vi.ino;
+  if (r.is_null() || (version_id_of(r) != version_id)) {
+    return std::nullopt;
+  }
+  return r;
+}
+
+/* What this gateway does to a .versions/, for the index of it. */
+class OwnVersionsChange {
+  VersionsIndex::OwnChange change;
+public:
+  OwnVersionsChange(FSStrategy* fs, int vfd) : change(fs->versions_index, vfd) {}
+  void added(const std::string& leaf, const std::string& version_id) {
+    const auto r = version_rec(leaf, version_id);
+    r ? change.added(*r) : change.unknown();
+  }
+  void removed(const std::string& leaf, const std::string& version_id) {
+    const auto r = version_rec(leaf, version_id);
+    r ? change.removed(*r) : change.unknown();
+  }
+  void unknown() { change.unknown(); }
+};
+
+/* The entry of the newest of `leaf`'s versions, delete markers included, in
+ * the .versions/ open on `vfd`, which a caller opens for this;  empty where
+ * it has none.  From the index where that holds the directory, otherwise by
+ * reading all of it.  A caller that does not find the entry calls
+ * versions_index.forget(), and asks again. */
+static std::string newest_version_entry(const DoutPrefixProvider* dpp,
+					FSStrategy* fs, int vfd,
+					const std::string& leaf)
+{
+  uint64_t max_mtime = 0;
+  std::string max_id;
+  auto see = [&](const std::string& vid, uint64_t mtime_ns) {
+    if (vid == NULL_VERSION_ID) {
+      struct statx nstx;
+      if (nsfs::statx(vfd, nsfs_ver_entry(leaf, vid).c_str(),
+		      AT_SYMLINK_NOFOLLOW, STATX_MTIME, &nstx) < 0) {
+	return;
+      }
+      mtime_ns = statx_mtime_ns(nstx);
+    }
+    if ((mtime_ns > max_mtime) || max_id.empty()) {
+      max_mtime = mtime_ns;
+      max_id = vid;
+    }
+  };
+  auto entry = [&] {
+    return max_id.empty() ? std::string{} : nsfs_ver_entry(leaf, max_id);
+  };
+
+  /* what others do beside this gateway's own changes shows within the
+   * interval that it does in a listing */
+  std::optional<std::chrono::seconds> max_age;
+  if (!g_conf()->rgw_nsfs_exclusive_access) {
+    max_age = std::chrono::seconds(std::max<int64_t>(0,
+      g_conf().get_val<int64_t>("rgw_nsfs_listing_provisional_interval")));
+  }
+  if (const auto found = fs->versions_index.find(vfd, leaf, max_age)) {
+    if (found->newest) {
+      see(version_id_of(*found->newest), found->newest->mtime_ns);
+    }
+    if (found->has_null) {
+      see(NULL_VERSION_ID, 0);
+    }
+    return entry();
+  }
+
+  fs->versions_index.count_read();
+  VersionsIndex::Read keep(fs->versions_index, vfd);
+  static constexpr size_t READ_SIZE = 256 * 1024;
+  const auto buf = std::make_unique_for_overwrite<char[]>(READ_SIZE);
+  bool all_known = true;
+  ssize_t n = (::lseek(vfd, 0, SEEK_SET) < 0) ? -1 : 0;
+  while ((n >= 0) && ((n = ::getdents64(vfd, buf.get(), READ_SIZE)) > 0)) {
+    for (ssize_t pos = 0; pos < n; ) {
+      const auto* de = reinterpret_cast<const struct dirent64*>(buf.get() + pos);
+      pos += de->d_reclen;
+      /* no dot filter:  ".", ".." and .lock are no version's names, and
+       * filtering on the dot would hide the versions of an object whose own
+       * name begins with one */
+      const std::string_view name(de->d_name);
+      const auto len = nsfs::version_entry_leaf(name);
+      if (!len) {
+	continue;
+      }
+      const auto of = name.substr(0, *len);
+      if (!keep && (of != leaf)) {
+	continue;
+      }
+      const std::string vid(name.substr(*len + 1));
+      nsfs_version_info vi;
+      if (!nsfs_parse_version_id(vid, vi)) {
+	continue;
+      }
+      if (of == leaf) {
+	see(vid, vi.mtime_ns);
+      }
+      if (keep) {
+	if (const auto rec = version_rec(of, vid)) {
+	  keep.add(*rec);
+	} else {
+	  all_known = false;
+	}
+      }
+    }
+  }
+  if (n < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: reading the versions of {}: {}", leaf,
+			  cpp_strerror(errno));
+  } else if (all_known) {
+    keep.done();
+  }
+  return entry();
+}
+
 /* What promote_version() promoted, for a caller that has to describe the
  * new current version.  Both fields are free here:  the version id is the
  * suffix of the .versions/ entry name, and the etag is read from the
@@ -1213,45 +1354,9 @@ static int promote_version(int parent_fd, const std::string& leaf,
       return err == ENOENT ? 0 : -err;
     }
 
-    /* find newest version entry for this key (including delete markers) */
-    uint64_t max_mtime = 0;
-    std::string max_name;
-    DIR* vdir = fdopendir(dup(vfd));
-    if (vdir) {
-      struct dirent* de;
-      while ((de = readdir(vdir)) != nullptr) {
-        /* no dot filter:  the key match below rejects ".", ".." and
-         * .lock, and filtering on the dot would hide the versions of
-         * an object whose own name begins with one */
-        std::string vn(de->d_name);
-        if (vn.size() <= leaf.size() + 1 ||
-            vn.compare(0, leaf.size(), leaf) != 0 ||
-            vn[leaf.size()] != '_') {
-          continue;
-        }
-        std::string vid = vn.substr(leaf.size() + 1);
-        nsfs_version_info vi;
-        if (!nsfs_parse_version_id(vid, vi)) {
-          continue;
-        }
-        uint64_t entry_mtime;
-        if (vid == NULL_VERSION_ID) {
-          struct statx nstx;
-          if (nsfs::statx(vfd, de->d_name, AT_SYMLINK_NOFOLLOW,
-                    STATX_MTIME, &nstx) < 0) {
-            continue;
-          }
-          entry_mtime = statx_mtime_ns(nstx);
-        } else {
-          entry_mtime = vi.mtime_ns;
-        }
-        if (entry_mtime > max_mtime || max_name.empty()) {
-          max_mtime = entry_mtime;
-          max_name = vn;
-        }
-      }
-      closedir(vdir);
-    }
+    /* the newest version entry for this key, a delete marker included */
+    const std::string max_name = newest_version_entry(dpp, fs_strategy, vfd,
+						      leaf);
 
     if (max_name.empty()) {
       ldpp_dout_fmt(dpp, 10, "promote_version: {} no versions to promote",
@@ -1265,6 +1370,9 @@ static int promote_version(int parent_fd, const std::string& leaf,
     if (nsfs::statx(vfd, max_name.c_str(), AT_SYMLINK_NOFOLLOW,
               STATX_ALL, &cand_stx) < 0) {
       int err = errno;
+      if (err == ENOENT) {
+        fs_strategy->versions_index.forget(vfd);
+      }
       ::close(vfd);
       if (err == ENOENT) {
         /* the entry went while the scan was running, so another
@@ -1340,7 +1448,10 @@ static int promote_version(int parent_fd, const std::string& leaf,
       /* unlink the .versions/ entry.  The inode is under both names
        * until this returns, so a failure here lists the object
        * twice, once current and once not. */
-      if (::unlinkat(vfd, max_name.c_str(), 0) < 0) {
+      OwnVersionsChange own(fs_strategy, vfd);
+      if (::unlinkat(vfd, max_name.c_str(), 0) == 0) {
+        own.removed(leaf, max_name.substr(leaf.size() + 1));
+      } else {
         ldpp_dout_fmt(dpp, 0, "ERROR: promote_version: {} promoted, but {} "
 			      "stays in {}: {};  the object lists twice", leaf,
 			      max_name, HIDDEN_VERSIONS_PATH,
@@ -1418,6 +1529,7 @@ static int promote_version(int parent_fd, const std::string& leaf,
       return 0;
     }
 
+    fs_strategy->versions_index.forget(vfd);
     ::close(vfd);
     if ((sr == SafeResult::ERROR) || (sr == SafeResult::DENIED)) {
       /* The link failed, and a retry fails the same way --
@@ -2137,6 +2249,7 @@ static int demote_version_once(const DoutPrefixProvider* dpp,
     return vfd;
   }
   auto close_vfd = make_scope_guard([vfd] { ::close(vfd); });
+  OwnVersionsChange own(fs_strategy, vfd);
 
   if (!ver_enabled) {
     std::string null_name = nsfs_ver_entry(leaf, NULL_VERSION_ID);
@@ -2146,6 +2259,7 @@ static int demote_version_once(const DoutPrefixProvider* dpp,
 			    null_name, cpp_strerror(-uret));
       return uret;
     }
+    own.removed(leaf, NULL_VERSION_ID);
   }
 
   struct statx cur_stx;
@@ -2208,6 +2322,11 @@ static int demote_version_once(const DoutPrefixProvider* dpp,
 		     &there) == 0) && (there.stx_ino == cur_stx.stx_ino)) {
       sr = SafeResult::OK;
     }
+  }
+  if (sr == SafeResult::OK) {
+    own.added(leaf, cur_ver_id);
+  } else if (sr == SafeResult::ERROR) {
+    own.unknown();
   }
 
   if (sr == SafeResult::OK) {
@@ -6928,6 +7047,8 @@ void NSFSDriver::init_strategies(const DoutPrefixProvider* dpp,
   if (!fs_strategy) {
     fs_strategy = std::make_unique<nsfs::POSIXStrategy>();
   }
+  fs_strategy->versions_index.set_max_entries(
+    g_conf().get_val<uint64_t>("rgw_nsfs_versions_index_max_entries"));
   ldpp_dout_fmt(dpp, 1, "nsfs: using {} fs strategy", fs_strategy->name());
   nsfs::set_ring_metadata_changes(fs_strategy->ring_metadata_changes());
   {
@@ -17177,51 +17298,20 @@ int NSFSObject::stat(const DoutPrefixProvider* dpp)
           const int vfd = (vdir_ent.open(dpp) == 0)
             ? ::dup(vdir_ent.get_fd()) : -1;
           if (vfd >= 0) {
-            /* find the newest version entry for this key */
-            DIR* vdir = fdopendir(dup(vfd));
-            if (vdir) {
-              uint64_t max_mtime = 0;
-              std::string max_name;
-              struct dirent* de;
-              while ((de = readdir(vdir)) != nullptr) {
-                /* no dot filter:  the key match below rejects ".", ".."
-                 * and .lock, and filtering on the dot would hide the
-                 * versions of an object whose name begins with one */
-                std::string vname(de->d_name);
-                /* match entries for this key: "leafname_..." */
-                if (vname.size() <= leaf_name.size() + 1 ||
-                    vname.compare(0, leaf_name.size(), leaf_name) != 0 ||
-                    vname[leaf_name.size()] != '_') {
-                  continue;
-                }
-                std::string vid = vname.substr(leaf_name.size() + 1);
-                nsfs_version_info vinfo;
-                if (!nsfs_parse_version_id(vid, vinfo)) {
-                  continue;
-                }
-                uint64_t entry_mtime;
-                if (vid == NULL_VERSION_ID) {
-                  struct statx nstx;
-                  if (nsfs::statx(vfd, de->d_name, AT_SYMLINK_NOFOLLOW,
-                            STATX_MTIME, &nstx) < 0) {
-                    continue;
-                  }
-                  entry_mtime = statx_mtime_ns(nstx);
-                } else {
-                  entry_mtime = vinfo.mtime_ns;
-                }
-                if (entry_mtime > max_mtime || max_name.empty()) {
-                  max_mtime = entry_mtime;
-                  max_name = vname;
-                }
-              }
-              closedir(vdir);
-
+            /* the newest version entry for this key:  twice, where what the
+             * index gave is not there */
+            for (int attempt = 0; attempt < 2; ++attempt) {
+              const std::string max_name = newest_version_entry(
+                dpp, driver->get_fs_strategy(), vfd, leaf_name);
               if (!max_name.empty()) {
                 /* check if it's a delete marker */
                 int dm_fd = openat_as(dpp, pending_identity,
                                       driver->get_access_strategy(), vfd,
                                       max_name.c_str(), O_RDONLY);
+                if (dm_fd == -ENOENT) {
+                  driver->get_fs_strategy()->versions_index.forget(vfd);
+                  continue;
+                }
                 if (dm_fd >= 0) {
                   char buf[8];
                   std::string dm_xattr =
@@ -17243,6 +17333,7 @@ int NSFSObject::stat(const DoutPrefixProvider* dpp)
                   ::close(dm_fd);
                 }
               }
+              break;
             }
             ::close(vfd);
 
@@ -18604,7 +18695,27 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
             }
           }
         }
-        ret = source->delete_object(dpp, y, flags, nullptr, nullptr);
+        {
+          /* a delete marker that is the newest version is found as the
+           * current one, and is an entry of .versions/ */
+          int vfd = -1;
+          std::optional<OwnVersionsChange> own;
+          if ((promote_fd >= 0) && (ent->get_name() != promote_leaf)) {
+            vfd = open_versions_dir(dpp, promote_fd, identity, model);
+            if (vfd >= 0) {
+              own.emplace(source->driver->get_fs_strategy(), vfd);
+            }
+          }
+          ret = source->delete_object(dpp, y, flags, nullptr, nullptr);
+          if (own) {
+            (ret < 0) ? own->unknown()
+              : own->removed(promote_leaf, req_version_id);
+            own.reset();
+          }
+          if (vfd >= 0) {
+            ::close(vfd);
+          }
+        }
         if (ret < 0) {
           ldpp_dout_fmt(dpp, 10, "delete_obj: delete_object failed ret={}",
 				 ret);
@@ -18748,8 +18859,12 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
         ::close(ver_fd);
 
         {
+          OwnVersionsChange own(source->driver->get_fs_strategy(), vfd);
           const int uret = unlinkat_as(dpp, identity, model, vfd,
                                        ver_name.c_str());
+          if ((uret == 0) || (uret == -ENOENT)) {
+            own.removed(leaf_name, req_version_id);
+          }
           if ((uret < 0) && (uret != -ENOENT)) {
             ldpp_dout_fmt(dpp, 4, "delete_obj: unlinking {}: {}", ver_name,
 				  cpp_strerror(-uret));
@@ -18962,6 +19077,10 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
     }
   }
 
+  /* one change, from here until the marker has its name */
+  std::optional<OwnVersionsChange> own_change;
+  own_change.emplace(source->driver->get_fs_strategy(), vfd);
+
   /* in suspended mode, remove any existing _null from .versions/ */
   if (!ver_enabled) {
     std::string null_name = nsfs_ver_entry(dm_leaf, NULL_VERSION_ID);
@@ -18972,6 +19091,7 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
       ::close(vfd);
       return uret;
     }
+    own_change->removed(dm_leaf, NULL_VERSION_ID);
   }
 
   if (ret == -ENOENT) {
@@ -19032,6 +19152,7 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
         return (sr == SafeResult::DENIED) ? -EACCES : 0;
       }, y);
       if (sr == SafeResult::OK) {
+        own_change->added(dm_leaf, cur_ver_id);
         /* when it stopped being current, for NooBaa's lifecycle and
          * (D5) RGW's:  on the demoted file, which is the authenticated
          * user's, and a `user.*` write is checked against the calling
@@ -19099,6 +19220,7 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
         return -EACCES;
       }
       if (sr == SafeResult::ERROR) {
+        own_change->unknown();
         break;
       }
       if (sr == SafeResult::MISMATCH && cur_is_null) {
@@ -19242,6 +19364,8 @@ int NSFSObject::NSFSDeleteOp::delete_obj(const DoutPrefixProvider* dpp,
         return rret;
       }
     }
+    own_change->added(dm_leaf, dm_ver_id);
+    own_change.reset();
 
     result.delete_marker = true;
     result.version_id = dm_ver_id;
