@@ -232,7 +232,8 @@ export abstract class PageHelper {
       this.searchTable(content);
       return cy.contains('[cdstablerow] [cdstabledata]', content);
     } else {
-      return cy.get('[cdstablerow] [cdstabledata]').first();
+      // Skip the 'No data' row that is shown until the data is loaded
+      return cy.get('[cdstablerow] [cdstabledata]:not(.no-data)').first();
     }
   }
 
