@@ -1,7 +1,7 @@
 import { PageHelper } from '../page-helper.po';
 
 export class OverviewPagehelper extends PageHelper {
-  pages = { index: { url: '#/overview', id: 'cd-overview' } };
+  pages = { index: { url: '#/overview', id: 'cd-dashboard' } };
 
   cardTitle(index: number) {
     return cy.get('.card-title').its(index).text();

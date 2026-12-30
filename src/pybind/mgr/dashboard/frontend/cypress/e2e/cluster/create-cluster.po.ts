@@ -16,7 +16,7 @@ export class OnboardingHelper extends PageHelper {
     cy.get('[aria-label="View cluster overview"]').first().click({ force: true });
     cy.contains('cd-modal button', 'Continue').click();
 
-    cy.get('cd-overview').should('exist');
+    cy.get('cd-dashboard').should('exist');
     const notification = new NotificationSidebarPageHelper();
     notification.open();
     notification.getNotifications().should('contain', 'Storage setup skipped by user');
