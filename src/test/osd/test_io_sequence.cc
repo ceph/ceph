@@ -8,6 +8,7 @@
 #include <new>
 #include <vector>
 
+#include "common/io_exerciser/EcIoSequence.h"
 #include "common/io_exerciser/IoOp.h"
 #include "common/io_exerciser/IoSequence.h"
 
@@ -153,6 +154,43 @@ TEST(IoSequence, NoReadWhileWholeObjectWriteInFlight) {
             break;
         }
       }
+    }
+  }
+}
+
+// Error injects last until cleared, so every inject a sequence sets must be
+// cleared on the object it was set on before the sequence ends. Seq15
+// creates a second object after a swap but removes only the first.
+TEST(ReadInjectSequence, ClearsEveryInjectOnItsObject) {
+  using ceph::io_exerciser::EcIoSequence;
+  using ceph::io_exerciser::ReadInjectSequence;
+  for (Sequence seq = Sequence::SEQUENCE_SEQ0;
+       seq <= Sequence::SEQUENCE_SEQ17; ++seq) {
+    for (int seed = 1; seed <= 4; seed++) {
+      auto sequence = EcIoSequence::generate_sequence(
+          seq, {1, 32}, std::make_pair(2, 2), std::nullopt, seed, false);
+      if (!dynamic_cast<ReadInjectSequence*>(sequence.get())) {
+        break;
+      }
+      int object = 0;
+      std::vector<int> injected;
+      size_t steps = 0;
+      for (auto op = sequence->next(); op->getOpType() != OpType::Done;
+           op = sequence->next()) {
+        if (op->getOpType() == OpType::Swap) {
+          object = 1 - object;
+        } else if (op->getOpType() == OpType::InjectReadError) {
+          EXPECT_TRUE(injected.empty())
+              << sequence->get_name_with_seqseed() << " step " << steps
+              << ": a second inject while one is set";
+          injected.push_back(object);
+        } else if (op->getOpType() == OpType::ClearReadErrorInject) {
+          std::erase(injected, object);
+        }
+        ASSERT_LT(++steps, 1000000u) << sequence->get_name_with_seqseed();
+      }
+      EXPECT_TRUE(injected.empty())
+          << sequence->get_name_with_seqseed() << ": inject never cleared";
     }
   }
 }

@@ -215,7 +215,14 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
   std::unique_ptr<IoOp> child_op = child_sequence->next();
 
   switch (child_op->getOpType()) {
+    case OpType::Swap:
+      on_secondary = !on_secondary;
+      break;
     case OpType::Remove:
+      if (injected_object != on_secondary) {
+        break;
+      }
+      injected_object.reset();
       next_op.swap(child_op);
       ceph_assert(shard_to_inject.has_value());
       switch (inject_op_type) {
@@ -234,6 +241,10 @@ std::unique_ptr<IoOp> ReadInjectSequence::next() {
       }
       break;
     case OpType::Create:
+      if (injected_object) {
+        break;
+      }
+      injected_object = on_secondary;
       switch (inject_op_type) {
         case InjectOpType::ReadEIO:
           next_op = InjectReadErrorOp::generate(
