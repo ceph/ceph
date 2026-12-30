@@ -5,11 +5,12 @@ import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
 import { RouterTestingModule } from '@angular/router/testing';
 import { CheckboxModule, NumberModule, RadioModule } from 'carbon-components-angular';
 
-import { BehaviorSubject, of } from 'rxjs';
+import { BehaviorSubject, of, Subject } from 'rxjs';
 
 import { InventoryDevice } from '~/app/ceph/cluster/inventory/inventory-devices/inventory-device.model';
 import { InventoryDevicesComponent } from '~/app/ceph/cluster/inventory/inventory-devices/inventory-devices.component';
 import { HostService } from '~/app/shared/api/host.service';
+import { OsdService } from '~/app/shared/api/osd.service';
 import { OrchestratorService } from '~/app/shared/api/orchestrator.service';
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
 import {
@@ -378,5 +379,35 @@ describe('OsdFormComponent', () => {
         });
       });
     });
+  });
+
+  it('preserves manual selection when deployment options arrive later', () => {
+    const options = new Subject<DeploymentOptions>();
+    spyOn(TestBed.inject(OsdService), 'getDeploymentOptions').and.returnValue(
+      options.asObservable()
+    );
+    spyOn(orchService, 'status').and.returnValue(of({ available: true }));
+    spyOn(hostService, 'inventoryDeviceList').and.returnValue(of(devices));
+    fixture.detectChanges();
+
+    form.get('deploymentMode').setValue('manual');
+    fixture.detectChanges();
+    options.next({
+      ...deploymentOptions,
+      recommended_option: OsdDeploymentOptions.COST_CAPACITY
+    });
+    options.complete();
+    fixture.detectChanges();
+
+    expect(form.get('deploymentMode').value).toBe('manual');
+    expect(form.get('deploymentOption').value).toBe(OsdDeploymentOptions.COST_CAPACITY);
+    expect(component.simpleDeployment).toBe(false);
+    expect(component.tearsheet.stepContents.length).toBe(4);
+
+    component.tearsheet.onStepSelect({ step: component.steps[1], index: 1 });
+    fixture.detectChanges();
+    expect(
+      fixture.nativeElement.querySelector('cd-osd-devices-selection-groups[name="Primary"]')
+    ).toBeTruthy();
   });
 });
