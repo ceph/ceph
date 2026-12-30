@@ -14002,11 +14002,10 @@ success:
     int64_t r1;
     // the fsync may wait for the Fb refs to go away, ours included
     append_guard.done();
-    client_lock.unlock();
-    r1 = _fsync(f, false);
+    // _fsync() drops and takes back client_lock itself while it waits
+    r1 = _fsync(f, syncdataonly);
     if (r1 < 0)
       r = r1;
-    client_lock.lock();
   }
 
 done:
