@@ -2,6 +2,10 @@
  Configuring Monitor/OSD Interaction
 =====================================
 
+.. meta::
+   :description: How OSDs check each other's heartbeats and report failures and their own status to the Monitors, when an OSD is marked down, and the Monitor and OSD options that control this.
+   :ceph-page-type: concept
+
 .. index:: heartbeat
 
 After you have completed your initial Ceph configuration, you may deploy and run

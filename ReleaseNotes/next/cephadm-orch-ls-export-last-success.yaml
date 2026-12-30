@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    cephadm:
+      notes:
+        - |
+          `ceph orch ls --export --last-success` shows the last
+          specification of each service that cephadm applied successfully. Plain
+          `ceph orch ls --export` shows the most recently submitted specification,
+          even if applying it failed. See "Last successfully applied specification"
+          in the cephadm service documentation for what counts as success.

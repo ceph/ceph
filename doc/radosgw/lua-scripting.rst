@@ -2,6 +2,10 @@
 Lua Scripting
 =============
 
+.. meta::
+   :description: The RGW Lua scripting contexts and limits, the radosgw-admin script and script-package commands, the experimental Request fields, the RGW table, counters and code samples.
+   :ceph-page-type: reference
+
 .. versionadded:: Pacific
 
 .. contents::

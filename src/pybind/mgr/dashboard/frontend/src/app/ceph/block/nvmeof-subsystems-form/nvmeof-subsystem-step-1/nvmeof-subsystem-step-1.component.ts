@@ -1,5 +1,6 @@
 import { Component, Input, OnInit } from '@angular/core';
 import { forkJoin, of } from 'rxjs';
+import { shareReplay } from 'rxjs/operators';
 import { UntypedFormControl, Validators } from '@angular/forms';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 
@@ -10,7 +11,8 @@ import { CdValidators } from '~/app/shared/forms/cd-validators';
 import { NvmeofService } from '~/app/shared/api/nvmeof.service';
 import { TearsheetStep } from '~/app/shared/models/tearsheet-step';
 import { Host } from '~/app/shared/models/host.interface';
-import { ListenerItem } from '~/app/shared/models/nvmeof';
+import { LISTENER_MODE, ListenerItem } from '~/app/shared/models/nvmeof';
+import { CephServiceSpec } from '~/app/shared/models/service.interface';
 
 @Component({
   selector: 'cd-nvmeof-subsystem-step-one',
@@ -33,10 +35,9 @@ export class NvmeofSubsystemsStepOneComponent implements OnInit, TearsheetStep {
   };
 
   hosts: ListenerItem[] = [];
-  LISTENER_MODE = {
-    AUTO_FETCH: 'auto-fetch',
-    MANUAL: 'manual'
-  };
+  gwGroupNetworkMasks: string[] = [];
+  hasGroupNetworkMask = false;
+  LISTENER_MODE = LISTENER_MODE;
   listenerMode: string = this.LISTENER_MODE.AUTO_FETCH;
 
   constructor(
@@ -63,14 +64,21 @@ export class NvmeofSubsystemsStepOneComponent implements OnInit, TearsheetStep {
   }
 
   setHosts() {
-    const hosts$ = this.nvmeofService.getHostsForGroup(this.group);
+    const groups$ =
+      this.group && !this.listenersOnly
+        ? this.nvmeofService.listGatewayGroups().pipe(shareReplay(1))
+        : of(null);
+    const hosts$ = this.nvmeofService.getHostsForGroup(
+      this.group,
+      this.listenersOnly ? undefined : groups$
+    );
     const listeners$ =
       this.listenersOnly && this.subsystemNQN
         ? this.nvmeofService.listListeners(this.subsystemNQN, this.group)
         : of(null);
 
-    forkJoin([hosts$, listeners$]).subscribe(
-      ([nvmeofGwNodes, existingListeners]: [Host[], any]) => {
+    forkJoin([hosts$, listeners$, groups$]).subscribe(
+      ([nvmeofGwNodes, existingListeners, gatewayGroups]: [Host[], any, CephServiceSpec[][]]) => {
         const listeners = Array.isArray(existingListeners)
           ? existingListeners
           : existingListeners?.listeners || [];
@@ -78,13 +86,39 @@ export class NvmeofSubsystemsStepOneComponent implements OnInit, TearsheetStep {
         this.hosts = nvmeofGwNodes
           .map((h) => ({ content: h.hostname, addr: h.addr }))
           .filter((h) => !consumedHosts.has(h.content));
+
+        if (this.listenersOnly) {
+          return;
+        }
+
+        const currentGroup = gatewayGroups?.[0]?.find(
+          (g: CephServiceSpec) => g?.spec?.group === this.group
+        );
+        const masks = currentGroup?.spec?.listener_network_masks;
+        if (masks && masks.length > 0) {
+          this.gwGroupNetworkMasks = masks;
+          this.hasGroupNetworkMask = true;
+          this.formGroup.get('useGroupNetworkMask')?.setValue(true);
+          this.formGroup.get('groupNetworkMasks')?.setValue(this.gwGroupNetworkMasks);
+        } else {
+          this.gwGroupNetworkMasks = [];
+          this.hasGroupNetworkMask = false;
+          this.formGroup.get('useGroupNetworkMask')?.setValue(false);
+          this.formGroup.get('groupNetworkMasks')?.setValue([]);
+        }
       }
     );
   }
 
   createForm() {
     const subnetMaskValidators = [
-      CdValidators.composeIf({ listenerMode: this.LISTENER_MODE.AUTO_FETCH }, [Validators.required])
+      CdValidators.composeIf(
+        {
+          listenerMode: this.LISTENER_MODE.AUTO_FETCH,
+          useGroupNetworkMask: false
+        },
+        [Validators.required, CdValidators.cidrNetwork()]
+      )
     ];
     // Empty array is a valid value for Validators.required in some paths; require
     // at least one selected listener when Add manually is active.
@@ -97,8 +131,11 @@ export class NvmeofSubsystemsStepOneComponent implements OnInit, TearsheetStep {
     ];
 
     if (this.listenersOnly) {
+      this.listenerMode = this.LISTENER_MODE.MANUAL;
       this.formGroup = new CdFormGroup({
-        listenerMode: new UntypedFormControl(this.LISTENER_MODE.AUTO_FETCH),
+        listenerMode: new UntypedFormControl(this.LISTENER_MODE.MANUAL),
+        useGroupNetworkMask: new UntypedFormControl(false),
+        groupNetworkMasks: new UntypedFormControl([]),
         subnetMask: new UntypedFormControl('', subnetMaskValidators),
         listeners: new UntypedFormControl([], listenersValidators)
       });
@@ -124,6 +161,8 @@ export class NvmeofSubsystemsStepOneComponent implements OnInit, TearsheetStep {
           ]
         }),
         listenerMode: new UntypedFormControl(this.LISTENER_MODE.AUTO_FETCH),
+        useGroupNetworkMask: new UntypedFormControl(false),
+        groupNetworkMasks: new UntypedFormControl([]),
         subnetMask: new UntypedFormControl('', subnetMaskValidators),
         listeners: new UntypedFormControl([], listenersValidators)
       });
@@ -131,6 +170,11 @@ export class NvmeofSubsystemsStepOneComponent implements OnInit, TearsheetStep {
 
     this.formGroup.get('listenerMode').valueChanges.subscribe((mode: string) => {
       this.listenerMode = mode;
+      this.formGroup.get('subnetMask')?.updateValueAndValidity();
+    });
+
+    this.formGroup.get('useGroupNetworkMask')?.valueChanges.subscribe(() => {
+      this.formGroup.get('subnetMask')?.updateValueAndValidity();
     });
   }
 

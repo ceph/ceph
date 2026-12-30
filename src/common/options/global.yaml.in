@@ -3692,6 +3692,14 @@ options:
   type: int
   level: dev
   default: 0
+- name: osd_debug_pool_migration_hold_source_delete
+  type: float
+  level: dev
+  desc: Hold a read lock on the next object that a pool migration deletes from
+    its source for this many seconds, then reset to 0
+  default: 0
+  flags:
+  - runtime
 - name: osd_debug_misdirected_ops
   type: bool
   level: dev
@@ -4478,6 +4486,22 @@ options:
   level: advanced
   default: 125
   with_legacy: true
+- name: bdev_sort_io
+  type: str
+  level: advanced
+  desc: Submit each batch of asynchronous I/Os in disk offset order
+  long_desc: Sorting a batch by disk offset lets the block layer merge
+    physically adjacent requests, so fewer and larger requests reach the
+    device. Reads and writes are both sorted. 'auto' sorts on devices the
+    kernel reports as rotational, and on devices whose type cannot be
+    determined. It does not follow bluestore_debug_enforce_settings.
+  default: auto
+  enum_values:
+  - auto
+  - 'on'
+  - 'off'
+  flags:
+  - runtime
 - name: bdev_block_size
   type: size
   level: advanced

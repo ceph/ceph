@@ -2,6 +2,11 @@
 
 systemd
 =======
+
+.. meta::
+   :description: How ceph-volume systemd units named for the OSD ID and UUID activate OSDs at boot, and the two environment variables that set the number of tries and the wait between them.
+   :ceph-page-type: concept
+
 As part of the activation process (either with :ref:`ceph-volume-lvm-activate`
 or :ref:`ceph-volume-simple-activate`), systemd units will get enabled that
 will use the OSD ID and UUID as part of their name. These units will be run

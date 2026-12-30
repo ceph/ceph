@@ -2,6 +2,11 @@
 
 ``list``
 ========
+
+.. meta::
+   :description: The ceph-volume lvm list subcommand, which reports the logical volumes and devices associated with Ceph, grouped by OSD ID, for a host or for one volume or device, in pretty or JSON format.
+   :ceph-page-type: reference
+
 This subcommand will list any devices (logical and physical) that may be
 associated with a Ceph cluster, as long as they contain enough metadata to
 allow for that discovery.

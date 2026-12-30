@@ -8,9 +8,14 @@
    :description: Deploy a Ceph cluster by hand without cephadm: bootstrap the first Monitor, then add a Manager, OSDs, a Metadata Server, and a RADOS Gateway.
    :ceph-page-type: procedure
 
+.. important::
+
+   Manual deployment is for developers building external installers or for
+   environments where :term:`cephadm` cannot be used. For new production
+   clusters on supported Linux hosts, it is strongly recommended to use :ref:`cephadm <cephadm_deploying_new_cluster>`.
+
 Deploy a Ceph cluster by hand, without :term:`cephadm`, when you develop a
-deployment tool or cannot use cephadm. For production clusters, use the
-recommended method, :ref:`cephadm <cephadm_deploying_new_cluster>`.
+deployment tool or cannot use cephadm.
 :ref:`install-overview` lists all methods.
 
 Prerequisites

@@ -4,6 +4,10 @@
  Integrating with OpenStack Keystone
 =====================================
 
+.. meta::
+   :description: Integrate the Ceph Object Gateway (RGW) with OpenStack Keystone to authenticate Swift and S3 users: gateway options, reader and implicit-deny roles, object-store endpoints and service tokens.
+   :ceph-page-type: procedure
+
 It is possible to integrate the Ceph Object Gateway with Keystone, the OpenStack
 identity service. This sets up the gateway to accept Keystone as the users
 authority. A user that Keystone authorizes to access the gateway will also be

@@ -3,6 +3,10 @@
 Encryption
 ==========
 
+.. meta::
+   :description: How ceph-volume lvm encrypts the logical volumes of an OSD with dmcrypt and LUKS, which keys it sends to the Monitors, and how activation decrypts the volumes before the OSD starts.
+   :ceph-page-type: concept
+
 Logical volumes can be encrypted using ``dmcrypt`` by specifying the
 ``--dmcrypt`` flag when creating OSDs. When using LVM, logical volumes can be
 encrypted in different ways. ``ceph-volume`` does not offer as many options as

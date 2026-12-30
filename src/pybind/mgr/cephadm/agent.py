@@ -188,11 +188,12 @@ class AgentEndpoint:
 
     def _get_agent_certificates(self) -> TLSCredentials:
         host = self.mgr.get_hostname()
-        tls_creds = self.mgr.cert_mgr.get_self_signed_tls_credentials(CephadmAgent.TYPE, host)
-        if not tls_creds:
-            tls_creds = self.mgr.cert_mgr.generate_cert(host, self.mgr.get_mgr_ip(), duration_in_days=CEPHADM_AGENT_CERT_DURATION)
-            self.mgr.cert_mgr.save_self_signed_cert_key_pair(CephadmAgent.TYPE, tls_creds, host=host)
-        return tls_creds
+        # get/check/generate/save under the cert manager's pair lock, so the
+        # listener and the client context cannot end up with a cert and key
+        # from different generations
+        return self.mgr.cert_mgr.get_or_create_self_signed_cert(
+            CephadmAgent.TYPE, host, None, host, self.mgr.get_mgr_ip(),
+            duration_in_days=CEPHADM_AGENT_CERT_DURATION)
 
     def get_client_ssl_context(self) -> ssl.SSLContext:
         """Return the TLS context the mgr uses to connect to the agents.

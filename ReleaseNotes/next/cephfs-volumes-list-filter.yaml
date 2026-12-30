@@ -1,0 +1,7 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          Added support to search using filter for the commands used for listing the
+          volumes, subvolumes, subvolumegroups, snapshots.

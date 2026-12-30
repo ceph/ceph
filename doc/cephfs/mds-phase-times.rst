@@ -4,6 +4,10 @@
 MDS Phase Times
 ================
 
+.. meta::
+   :description: The MDS phase tracker: how to turn it on, read the dump phase times output and mds_phase perf counters, what each phase of mds_lock time covers, what a breakdown means, and its cost.
+   :ceph-page-type: reference
+
 An MDS rank does almost all of its work under a single lock, ``mds_lock``.
 Client requests dispatched by the messenger threads, journal completions run by
 the finisher, the periodic tick, cache trimming, client recall and log trimming

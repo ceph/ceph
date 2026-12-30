@@ -4,6 +4,10 @@
  ceph-authtool -- ceph keyring manipulation tool
 =================================================
 
+.. meta::
+   :description: The ceph-authtool options that create a keyring file, list its contents, generate keys and set capabilities, with the OSD capability grammar, the caps file format and examples.
+   :ceph-page-type: reference
+
 .. program:: ceph-authtool
 
 Synopsis

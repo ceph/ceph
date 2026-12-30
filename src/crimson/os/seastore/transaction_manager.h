@@ -342,9 +342,10 @@ public:
     }
     auto ret = co_await this->read_pin<T>(
       t, std::move(pin), std::move(maybe_init));
-    if (!ret.is_indirect()) {
-      cache->laddr_index_insert(offset, ret.extent);
-    }
+    // Index the extent by its own (direct) laddr. A read through an
+    // indirect mapping (a clone's omap tree) can mark the direct extent as
+    // an omap root, so it must be linked too.
+    cache->laddr_index_insert(ret.extent->get_laddr(), ret.extent);
     co_return ret;
   }
 
@@ -376,9 +377,10 @@ public:
     }
     auto ret = co_await this->read_pin<T>(
       t, std::move(pin), std::move(maybe_init));
-    if (!ret.is_indirect()) {
-      cache->laddr_index_insert(offset, ret.extent);
-    }
+    // Index the extent by its own (direct) laddr. A read through an
+    // indirect mapping (a clone's omap tree) can mark the direct extent as
+    // an omap root, so it must be linked too.
+    cache->laddr_index_insert(ret.extent->get_laddr(), ret.extent);
     co_return ret;
   }
 
@@ -875,6 +877,22 @@ public:
     LBAMapping pos,
     LBAMapping mapping,
     bool updateref);
+
+  /**
+   * copy_extent_range
+   *
+   * Copy clone_len bytes of mapping, starting at clone_offset, into a new
+   * direct mapping at dst_laddr. Used when clone_range cannot share the
+   * source extent, because an indirect mapping can only name another
+   * snapshot of the same object. Returns the mapping after the copy.
+   */
+  clone_iertr::future<LBAMapping> copy_extent_range(
+    Transaction &t,
+    LBAMapping mapping,
+    LBAMapping pos,
+    laddr_t dst_laddr,
+    extent_len_t clone_offset,
+    extent_len_t clone_len);
 
   using move_region_iertr = base_iertr;
   using move_region_ret = move_region_iertr::future<>;

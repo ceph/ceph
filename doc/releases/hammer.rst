@@ -2,6 +2,10 @@
 Hammer
 ======
 
+.. meta::
+   :description: Release notes for Ceph Hammer from v0.94 on: notable changes, upgrade notes from Firefly or Giant, and earlier development releases and a release candidate.
+   :ceph-page-type: reference
+
 Hammer is the 8th stable release of Ceph.  It is named after the
 hammer octopus (Octopus australis).
 

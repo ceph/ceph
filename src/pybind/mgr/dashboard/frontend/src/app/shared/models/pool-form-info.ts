@@ -13,6 +13,7 @@ export class PoolFormInfo {
   crush_rules_erasure: CrushRule[];
   pg_autoscale_default_mode: string;
   pg_autoscale_modes: string[];
+  ec_optimizations_default: boolean;
   erasure_code_profiles: ErasureCodeProfile[];
   used_rules: { [rule_name: string]: string[] };
   used_profiles: { [profile_name: string]: string[] };

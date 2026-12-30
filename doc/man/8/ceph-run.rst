@@ -4,6 +4,10 @@
  ceph-run -- restart daemon on core dump
 =========================================
 
+.. meta::
+   :description: Synopsis of ceph-run, a wrapper that starts a crashed daemon again, with the signals that count as a crash and the foreground option that Ceph daemons need.
+   :ceph-page-type: reference
+
 .. program:: ceph-run
 
 Synopsis

@@ -6,6 +6,10 @@
  ceph-osd -- ceph object storage daemon
 ========================================
 
+.. meta::
+   :description: The ceph-osd options that run an OSD, set its data path, user and group, create its object store and secret key, and print the cluster and OSD fsids, with journal options that only Filestore used.
+   :ceph-page-type: reference
+
 .. program:: ceph-osd
 
 Synopsis

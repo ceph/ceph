@@ -587,3 +587,39 @@ std::pair<gen_t, bool> ECOmapJournal::get_generation(const hobject_t &hoid) cons
   }
   return {static_cast<gen_t>(ghobject_t::NO_GEN), false};
 }
+
+bool ec_omap::should_be_removed(
+  const ECOmapJournal::RangeMapType &removed_ranges,
+  const std::string_view key) {
+  if (removed_ranges.empty()) {
+    return false;
+  }
+  
+  // Find range that comes after this key
+  auto it = removed_ranges.upper_bound(std::string(key));
+
+  // If all ranges start after the key, it can't be in any range
+  if (it == removed_ranges.begin()) {
+    return false;
+  }
+
+  // Go back to the previous range
+  --it;
+  // If this range contains the key, return true
+  const auto& end_opt = it->second;
+  if (!end_opt || key < *end_opt) {
+    return true;
+  }
+
+  // No ranges contain the key, return false
+  return false;
+}
+
+void ec_omap::remove_keys_in_ranges(
+  const ECOmapJournal::RangeMapType &removed_ranges,
+  std::map<std::string, ceph::buffer::list> *out) {
+  for (const auto& [start, end] : removed_ranges) {
+    out->erase(out->lower_bound(start),
+               end ? out->lower_bound(*end) : out->end());
+  }
+}

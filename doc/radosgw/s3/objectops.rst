@@ -1,6 +1,10 @@
 Object Operations
 =================
 
+.. meta::
+   :description: The Ceph Object Gateway S3 object operations, such as put, get, copy, append and remove, object ACLs, multipart uploads, retention and legal hold, with their syntax, headers and responses.
+   :ceph-page-type: reference
+
 Put Object
 ----------
 Adds an object to a bucket. You must have write permissions on the bucket to perform this operation.
@@ -44,28 +48,28 @@ Syntax
 Request Headers
 ~~~~~~~~~~~~~~~
 
-+--------------------------------------+-------------------------------------------------+------------------------+------------+
-| Name                                 | Description                                     | Valid Values           | Required   |
-+======================================+=================================================+========================+============+
-| **x-amz-copy-source**                | The source bucket name + object name.           | {bucket}/{obj}         | Yes        |
-+--------------------------------------+-------------------------------------------------+------------------------+------------+
-| **x-amz-acl**                        | A canned ACL.                                   | ``private``,           | No         |
-|                                      |                                                 | ``public-read``,       |            |
-|                                      |                                                 | ``public-read-write``, |            |
-|                                      |                                                 | ``authenticated-read`` |            |
-+--------------------------------------+-------------------------------------------------+------------------------+------------+
-| **x-amz-copy-if-modified-since**     |  Copies only if modified since the timestamp.   |   Timestamp            | No         |
-+--------------------------------------+-------------------------------------------------+------------------------+------------+
-| **x-amz-copy-if-unmodified-since**   |  Copies only if unmodified since the timestamp. |   Timestamp            | No         |
-+--------------------------------------+-------------------------------------------------+------------------------+------------+
-| **x-amz-copy-if-match**              |  Copies only if object ETag matches ETag.       |   Entity Tag           | No         |
-+--------------------------------------+-------------------------------------------------+------------------------+------------+
-| **x-amz-copy-if-none-match**         |  Copies only if object ETag doesn't match.      |   Entity Tag           | No         |
-+--------------------------------------+-------------------------------------------------+------------------------+------------+
-| **If-Match**                         |  Copies only if the destination ETag matches.   |   Entity Tag           | No         |
-+--------------------------------------+-------------------------------------------------+------------------------+------------+
-| **If-None-Match**                    |  Copies only if destination ETag doesn't match. |   ``*`` or Entity Tag  | No         |
-+--------------------------------------+-------------------------------------------------+------------------------+------------+
++--------------------------------------------+-------------------------------------------------+------------------------+------------+
+| Name                                       | Description                                     | Valid Values           | Required   |
++============================================+=================================================+========================+============+
+| **x-amz-copy-source**                      | The source bucket name + object name.           | {bucket}/{obj}         | Yes        |
++--------------------------------------------+-------------------------------------------------+------------------------+------------+
+| **x-amz-acl**                              | A canned ACL.                                   | ``private``,           | No         |
+|                                            |                                                 | ``public-read``,       |            |
+|                                            |                                                 | ``public-read-write``, |            |
+|                                            |                                                 | ``authenticated-read`` |            |
++--------------------------------------------+-------------------------------------------------+------------------------+------------+
+| **x-amz-copy-source-if-modified-since**    |  Copies only if modified since the timestamp.   |   Timestamp            | No         |
++--------------------------------------------+-------------------------------------------------+------------------------+------------+
+| **x-amz-copy-source-if-unmodified-since**  |  Copies only if unmodified since the timestamp. |   Timestamp            | No         |
++--------------------------------------------+-------------------------------------------------+------------------------+------------+
+| **x-amz-copy-source-if-match**             |  Copies only if object ETag matches ETag.       |   Entity Tag           | No         |
++--------------------------------------------+-------------------------------------------------+------------------------+------------+
+| **x-amz-copy-source-if-none-match**        |  Copies only if object ETag doesn't match.      |   Entity Tag           | No         |
++--------------------------------------------+-------------------------------------------------+------------------------+------------+
+| **If-Match**                               |  Copies only if the destination ETag matches.   |   Entity Tag           | No         |
++--------------------------------------------+-------------------------------------------------+------------------------+------------+
+| **If-None-Match**                          |  Copies only if destination ETag doesn't match. |   ``*`` or Entity Tag  | No         |
++--------------------------------------------+-------------------------------------------------+------------------------+------------+
 
 Response Entities
 ~~~~~~~~~~~~~~~~~
@@ -501,6 +505,8 @@ It is used to upload files in appending mode. The type of the objects created by
 operation is Appendable Object, and the type of the objects uploaded with the Put Object operation is Normal Object.
 **Append Object can't be used if bucket versioning is enabled or suspended.**
 **Synced object will become normal in multisite, but you can still append to the original object.**
+**Copied object will become normal too, but you can still append to the source object.**
+**Rewriting an object, transitioning it within RADOS or restoring it from a cloud tier makes it normal.**
 **Compression and encryption features are disabled for Appendable objects.**
 
 Syntax

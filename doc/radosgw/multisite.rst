@@ -144,8 +144,14 @@ master zonegroup.
 See :ref:`radosgw-pools` for instructions on creating and tuning pools for the
 Ceph Object Gateway.
 
-See :ref:`Sync Policy Config <radosgw-multisite-sync-policy>` for instructions
-on defining fine-grained bucket sync policy rules.
+A working multi-site deployment does not require a sync policy. With the
+default configuration in this guide, every zone in a zonegroup holds a full
+copy of every bucket. Prefer that model for new deployments, and use the S3
+bucket replication API for replication between buckets. Avoid configuring a
+sync policy (see :ref:`Sync Policy Config <radosgw-multisite-sync-policy>`) on
+new sites:
+``radosgw-admin`` sync policy is planned for deprecation once S3 bucket
+replication no longer depends on it.
 
 .. _radosgw-multisite-cephadm:
 
@@ -324,13 +330,19 @@ Delete Default Zonegroup and Zone
       no data. DO NOT DELETE the ``default`` pools if you are already using
       them to store data.
 
+   Pool deletion is disabled by default. To delete the pools, first set
+   :confval:`mon_allow_pool_delete` to ``true``, and set it back to ``false``
+   afterward:
+
    .. prompt:: bash #
    
+      ceph config set mon mon_allow_pool_delete true
       ceph osd pool rm default.rgw.control default.rgw.control --yes-i-really-really-mean-it
       ceph osd pool rm default.rgw.data.root default.rgw.data.root --yes-i-really-really-mean-it
       ceph osd pool rm default.rgw.gc default.rgw.gc --yes-i-really-really-mean-it
       ceph osd pool rm default.rgw.log default.rgw.log --yes-i-really-really-mean-it
       ceph osd pool rm default.rgw.users.uid default.rgw.users.uid --yes-i-really-really-mean-it
+      ceph config set mon mon_allow_pool_delete false
 
 Create a System User
 --------------------
@@ -492,15 +504,20 @@ Delete the default zone if needed:
 
    radosgw-admin zone delete --rgw-zone=default
 
-Finally, delete the default pools in your Ceph storage cluster if needed:
+Finally, delete the default pools in your Ceph storage cluster if needed. Pool
+deletion is disabled by default. To delete the pools, first set
+:confval:`mon_allow_pool_delete` to ``true``, and set it back to ``false``
+afterward:
 
 .. prompt:: bash #
 
+   ceph config set mon mon_allow_pool_delete true
    ceph osd pool rm default.rgw.control default.rgw.control --yes-i-really-really-mean-it
    ceph osd pool rm default.rgw.data.root default.rgw.data.root --yes-i-really-really-mean-it
    ceph osd pool rm default.rgw.gc default.rgw.gc --yes-i-really-really-mean-it
    ceph osd pool rm default.rgw.log default.rgw.log --yes-i-really-really-mean-it
    ceph osd pool rm default.rgw.users.uid default.rgw.users.uid --yes-i-really-really-mean-it
+   ceph config set mon mon_allow_pool_delete false
    
 Updating the Ceph Configuration File
 ------------------------------------
@@ -548,7 +565,7 @@ the following form:
 
 .. prompt:: bash #
 
-   ceph orch apply rgw <name> --realm=<realm> --zone=<zone> --placement --port
+   ceph orch apply rgw <name> --realm=<realm> --zone=<zone> --placement="<num-daemons> [<host1> ...]" --port=<port>
 
 Checking Synchronization Status
 -------------------------------
@@ -1172,10 +1189,9 @@ To list the details of each zonegroup, run this command:
 
 .. prompt:: bash #
    
-   radosgw-admin zonegroup-map get
+   radosgw-admin period get
 
-.. note:: If you receive a ``failed to read zonegroup map`` error, run
-   ``radosgw-admin zonegroup-map update`` as ``root`` first.
+The ``period_map`` section of the output lists the zonegroups.
 
 Getting a Zonegroup
 ~~~~~~~~~~~~~~~~~~~~
@@ -1377,14 +1393,16 @@ The following JSON object is an example of a default zonegroup map:
         }
     }
 
-#. To set a zonegroup map, run the following command:
+#. To set the zonegroups of a zonegroup map, save the ``val`` object of each
+   zonegroup to a file and run the following command once for each file:
 
    .. prompt:: bash #
    
-      radosgw-admin zonegroup-map set --infile zonegroupmap.json
+      radosgw-admin zonegroup set --infile zonegroup.json
 
-   In this command, ``zonegroupmap.json`` is the JSON file you created. Ensure
-   that you have zones created for the ones specified in the zonegroup map.
+   In this command, ``zonegroup.json`` is a file that holds one ``val``
+   object. Ensure that you have zones created for the ones specified in each
+   zonegroup.
 
 #. Update the period:
 
@@ -1420,7 +1438,7 @@ with the zonegroup name.
 .. prompt:: bash #
    
    radosgw-admin zone create --rgw-zone=<name> \
-                               [--zonegroup=<zonegroup-name] \
+                               [--rgw-zonegroup=<zonegroup-name>] \
                                [--endpoints=<endpoint>[,<endpoint>] \
                                [--master] [--default] \
                                --access-key $SYSTEM_ACCESS_KEY \
@@ -1439,8 +1457,8 @@ To delete a zone, first remove it from the zonegroup:
 
 .. prompt:: bash #
    
-   radosgw-admin zonegroup remove --zonegroup=<name> \
-                                    --zone=<name>
+   radosgw-admin zonegroup remove --rgw-zonegroup=<name> \
+                                    --rgw-zone=<name>
 
 Then, update the period:
 
@@ -1452,7 +1470,7 @@ Next, delete the zone:
 
 .. prompt:: bash #
    
-   radosgw-admin zone delete --rgw-zone<name>
+   radosgw-admin zone delete --rgw-zone=<name>
 
 Finally, update the period:
 
@@ -1614,7 +1632,7 @@ instance.
 +-------------------------------------+-----------------------------------+---------+-----------------------+
 | ``rgw_zone_root_pool``              | The root pool for the zone.       | String  | ``.rgw.root``         |
 +-------------------------------------+-----------------------------------+---------+-----------------------+
-| ``rgw_default_zone_group_info_oid`` | The OID for storing the default   | String  | ``default.zonegroup`` |
+| ``rgw_default_zonegroup_info_oid``  | The OID for storing the default   | String  | ``default.zonegroup`` |
 |                                     | zonegroup. We do not recommend    |         |                       |
 |                                     | changing this setting.            |         |                       |
 +-------------------------------------+-----------------------------------+---------+-----------------------+

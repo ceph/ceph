@@ -102,6 +102,9 @@ struct CInodeCommitOperations {
   inode_backtrace_t bt;
   version_t version;
   CInode *in;
+  // -1 for the write to the inode's own backtrace pool, else the old pool
+  // that this write goes to
+  int64_t old_pool = -1;
 };
 
 /**
@@ -797,7 +800,8 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   void store_backtrace(CInodeCommitOperations &op, int op_prio,
 		       bool ignore_old_pools=false);
   void store_backtrace(MDSContext *fin, int op_prio=-1);
-  void _stored_backtrace(int r, version_t v, Context *fin);
+  int _stored_backtrace(int r, version_t v, Context *fin);
+  int _stored_old_pool_backtrace(int r, int64_t pool);
   void fetch_backtrace(Context *fin, ceph::buffer::list *backtrace);
 
   void mark_dirty_parent(LogSegmentRef const& ls, bool dirty_pool=false);

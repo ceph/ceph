@@ -63,6 +63,10 @@ add_ceph_unittest(unittest-seastar-config
   --memory 256M --smp 4)
 target_link_libraries(unittest-seastar-config crimson)
 
+add_executable(perf-crimson-config
+  perf_config_get.cc)
+target_link_libraries(perf-crimson-config crimson)
+
 add_executable(unittest-seastar-monc
   test_monc.cc)
 target_link_libraries(unittest-seastar-monc crimson)
@@ -212,3 +216,8 @@ add_executable(unittest-crimson-operation-throttler
 target_link_libraries(unittest-crimson-operation-throttler
   crimson::gtest crimson-common Boost::MPL dmclock::dmclock)
 add_ceph_unittest(unittest-crimson-operation-throttler --memory 256M --smp 1)
+
+add_executable(unittest-crimson-projected-log
+  test_projected_log.cc)
+add_ceph_unittest(unittest-crimson-projected-log)
+target_link_libraries(unittest-crimson-projected-log crimson GTest::Main)

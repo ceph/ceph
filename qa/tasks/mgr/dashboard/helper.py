@@ -214,7 +214,15 @@ class DashboardTestCase(MgrTestCase):
         cls._token = token
 
     @classmethod
+    def _reset_class_config(cls):
+        cls.mgr_cluster.mon_manager.raw_cluster_cmd(
+            'config', 'reset', str(cls.ctx.conf_epoch))
+
+    @classmethod
     def setUpClass(cls):
+        # a class cleanup also runs if setUpClass() fails or a subclass
+        # does not chain tearDownClass()
+        cls.addClassCleanup(cls._reset_class_config)
         # setup_mgrs() assigns the dashboard port (MODULE_PORTS) while
         # the mgrs are down, so no second _assign_ports() bounce is
         # needed here
@@ -272,6 +280,10 @@ class DashboardTestCase(MgrTestCase):
 
     def setUp(self):
         super(DashboardTestCase, self).setUp()
+        # Keep what setUpClass() configured, e.g. the dashboard ports, when
+        # tearDown() resets the config: a mgr that respawns in a later test
+        # would otherwise come up on the default port.
+        self.conf_epoch = self.mgr_cluster.mon_manager.get_conf_epoch()
         if not self._loggedin and self.AUTO_AUTHENTICATE:
             self.login('admin', 'admin')
         self.wait_for_health_clear(self.TIMEOUT_HEALTH_CLEAR)

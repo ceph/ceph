@@ -4,6 +4,10 @@
 S3 Vectors
 ==========
 
+.. meta::
+   :description: The S3 Vectors API of the Ceph Object Gateway (RGW), added in Vampire: vector bucket, index and vector actions with their limits, metadata filter syntax, storage backends and policy actions.
+   :ceph-page-type: reference
+
 .. versionadded:: Vampire
 
 .. contents::

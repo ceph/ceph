@@ -1,6 +1,10 @@
 CLI API Commands Module
 =======================
 
+.. meta::
+   :description: Enable the Manager cli_api module, call the ceph-mgr Python API with ceph mgr cli commands, benchmark a call, and flush an entry of the Manager map cache.
+   :ceph-page-type: procedure
+
 The CLI API module exposes most of the ceph-mgr Python API via CLI commands.
 This API can be benchmarked.
 

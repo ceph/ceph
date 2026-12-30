@@ -2,6 +2,10 @@
 Archive Sync Module
 ===================
 
+.. meta::
+   :description: How the Ceph Object Gateway (RGW) archive sync module keeps successive object versions from other zones in an archive zone, and the command that creates an archive zone.
+   :ceph-page-type: concept
+
 The Archive Sync module uses the RGW versioning feature of S3 objects to
 maintain an archive zone that captures successive versions of objects
 as they are updated in other zones.  Archive zone objects can

@@ -3,6 +3,10 @@
 Ceph Dashboard Developer Documentation
 ======================================
 
+.. meta::
+   :description: Develop the Ceph Dashboard's front end and back end: development environments, tests, interface style, translation, accessibility, controllers, asynchronous tasks, and plug-ins.
+   :ceph-page-type: reference
+
 .. contents:: Table of Contents
 
 Feature Design

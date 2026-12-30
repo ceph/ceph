@@ -521,7 +521,6 @@ PGBackend::stat(
 
 PGBackend::write_iertr::future<> PGBackend::_writefull(
   ObjectState& os,
-  off_t truncate_size,
   const bufferlist& bl,
   ceph::os::Transaction& txn,
   osd_op_params_t& osd_op_params,
@@ -532,13 +531,8 @@ PGBackend::write_iertr::future<> PGBackend::_writefull(
   if (existing && is_erasure()) {
     txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, 0);
   } else if (existing && bl.length() < os.oi.size) {
-
+    // update_size_and_usage() below needs the old size
     txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, bl.length());
-    truncate_update_size_and_usage(delta_stats, os.oi, truncate_size);
-
-    osd_op_params.clean_regions.mark_data_region_dirty(
-      bl.length(),
-      os.oi.size - bl.length());
   }
   if (bl.length()) {
     txn.write(
@@ -549,7 +543,7 @@ PGBackend::write_iertr::future<> PGBackend::_writefull(
   // must be refreshed even for a zero-length write (which truncates the
   // object to 0).  Matches PrimaryLogPG's CEPH_OSD_OP_WRITEFULL, where this
   // is done outside the length check.
-  if (!local_conf().get_val<bool>("osd_skip_data_digest")) {
+  if (!local_conf().get_val<bool>("osd_skip_data_digest"_ckey)) {
     os.oi.set_data_digest(bl.crc32c(-1));
   } else {
     os.oi.clear_data_digest();
@@ -732,7 +726,7 @@ PGBackend::write_iertr::future<> PGBackend::write(
       } else {
 	// truncate
 	auto len = os.oi.size - offset;
-	buf.splice(len, length);
+	buf.splice(len, length - len);
 	length = len;
       }
     }
@@ -741,34 +735,36 @@ PGBackend::write_iertr::future<> PGBackend::write(
     if (os.exists && !os.oi.is_whiteout()) {
       txn.truncate(coll->get_cid(),
                    ghobject_t{os.oi.soid}, op.extent.truncate_size);
-      if (op.extent.truncate_size != os.oi.size) {
-        os.oi.size = length;
-        if (op.extent.truncate_size < os.oi.size) {
-          interval_set<uint64_t> trim;
-          trim.insert(op.extent.truncate_size,
-            os.oi.size - op.extent.truncate_size);
-          osd_op_params.modified_ranges.union_of(trim);
-          osd_op_params.clean_regions.mark_data_region_dirty(
-            op.extent.truncate_size, os.oi.size - op.extent.truncate_size);
-          os.oi.clear_data_digest();
-        }
+      if (op.extent.truncate_size < os.oi.size) {
+        interval_set<uint64_t> trim;
+        trim.insert(op.extent.truncate_size,
+          os.oi.size - op.extent.truncate_size);
+        osd_op_params.modified_ranges.union_of(trim);
+        osd_op_params.clean_regions.mark_data_region_dirty(
+          op.extent.truncate_size, os.oi.size - op.extent.truncate_size);
       }
-      truncate_update_size_and_usage(delta_stats, os.oi, op.extent.truncate_size);
+      if (op.extent.truncate_size != os.oi.size) {
+        truncate_update_size_and_usage(
+          delta_stats, os.oi, op.extent.truncate_size);
+        os.oi.clear_data_digest();
+      }
     }
     os.oi.truncate_seq = op.extent.truncate_seq;
     os.oi.truncate_size = op.extent.truncate_size;
   }
   maybe_create_new_object(os, txn, delta_stats);
   if (length == 0) {
-    if (offset > os.oi.size) {
+    // an old write that arrives after a truncate must not extend the object
+    if (offset > os.oi.size && op.extent.truncate_seq >= os.oi.truncate_seq) {
       txn.truncate(coll->get_cid(), ghobject_t{os.oi.soid}, op.extent.offset);
       truncate_update_size_and_usage(delta_stats, os.oi, op.extent.offset);
+      os.oi.clear_data_digest();
     } else {
       txn.nop();
     }
   } else {
     // Compute data digest before the write consumes buf
-    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
+    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest"_ckey);
     if (offset == 0 && length >= os.oi.size && !skip_data_digest) {
       // Writing whole object from start: fresh digest
       os.oi.set_data_digest(buf.crc32c(-1));
@@ -820,7 +816,7 @@ PGBackend::interruptible_future<> PGBackend::write_same(
   maybe_create_new_object(os, txn, delta_stats);
 
   // Compute data digest before the write consumes repeated_indata
-  bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
+  bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest"_ckey);
   const uint64_t offset = op.writesame.offset;
   if (offset == 0 && len >= os.oi.size && !skip_data_digest) {
     // Writing whole object from start: fresh digest
@@ -863,7 +859,6 @@ PGBackend::write_iertr::future<> PGBackend::writefull(
 
   return _writefull(
     os,
-    op.extent.truncate_size,
     osd_op.indata,
     txn,
     osd_op_params,
@@ -925,13 +920,22 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     //    backend copies the xattrs of the clone obc to the attr_cache of
     //    the head.
     rollback_to = resolved_obc;
-    //    Copy clone obc.os.oi to os.oi
-    os.oi.clear_flag(object_info_t::FLAG_WHITEOUT);
+    //    Copy clone obc.os.oi to os.oi, including the size
+    const uint64_t old_size = os.oi.size;
+    if (os.oi.is_whiteout()) {
+      delta_stats.num_whiteouts--;
+    }
+    if (os.oi.is_omap()) {
+      delta_stats.num_objects_omap--;
+    }
+    if (resolved_obc->obs.oi.is_omap()) {
+      delta_stats.num_objects_omap++;
+    }
     os.oi.copy_user_bits(resolved_obc->obs.oi);
-    delta_stats.num_bytes -= os.oi.size;
-    delta_stats.num_bytes += resolved_obc->obs.oi.size;
+    delta_stats.num_bytes -= old_size;
+    delta_stats.num_bytes += os.oi.size;
     osd_op_params.clean_regions.mark_data_region_dirty(0,
-      std::max(os.oi.size, resolved_obc->obs.oi.size));
+      std::max(old_size, os.oi.size));
     osd_op_params.clean_regions.mark_omap_dirty();
 
     // 3) Calculate clone_overlaps by following overlaps
@@ -940,13 +944,13 @@ PGBackend::rollback_iertr::future<> PGBackend::rollback(
     auto iter = clone_overlap.lower_bound(snapid);
     ceph_assert(iter != clone_overlap.end());
     interval_set<uint64_t> overlaps = iter->second;
-    for (const auto&i: clone_overlap) {
-      overlaps.intersection_of(i.second);
+    for (; iter != clone_overlap.end(); ++iter) {
+      overlaps.intersection_of(iter->second);
     }
 
-    if (os.oi.size > 0) {
+    if (old_size > 0) {
       interval_set<uint64_t> modified;
-      modified.insert(0, os.oi.size);
+      modified.insert(0, old_size);
       overlaps.intersection_of(modified);
       modified.subtract(overlaps);
       osd_op_params.modified_ranges.union_of(modified);
@@ -995,7 +999,7 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
     // Compute data digest before the write consumes osd_op.indata.
     // Append always writes at the current end of the object (offset == os.oi.size),
     // so follow the same branch logic as write() with offset == os.oi.size.
-    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
+    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest"_ckey);
     if (os.oi.is_data_digest() && !skip_data_digest) {
       // Incrementally extend an existing digest
       os.oi.set_data_digest(osd_op.indata.crc32c(os.oi.data_digest));
@@ -1004,13 +1008,15 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
       os.oi.clear_data_digest();
     }
 
+    // update_size_and_usage() changes the size
+    const uint64_t offset = os.oi.size;
     txn.write(coll->get_cid(), ghobject_t{os.oi.soid},
-              os.oi.size /* offset */, op.extent.length,
+              offset, op.extent.length,
               std::move(osd_op.indata), op.flags);
     update_size_and_usage(delta_stats,
                           osd_op_params.modified_ranges,
-                          os.oi, os.oi.size, op.extent.length);
-    osd_op_params.clean_regions.mark_data_region_dirty(os.oi.size,
+                          os.oi, offset, op.extent.length);
+    osd_op_params.clean_regions.mark_data_region_dirty(offset,
                                                        op.extent.length);
   }
   return seastar::now();
@@ -1468,40 +1474,23 @@ PGBackend::rm_xattr(
   return rm_xattr_iertr::now();
 }
 
-using get_omap_ertr =
-  crimson::os::FuturizedStore::Shard::read_errorator::extend<
-    crimson::ct_error::enodata>;
-using get_omap_iertr =
-  ::crimson::interruptible::interruptible_errorator<
-    ::crimson::osd::IOInterruptCondition,
-    get_omap_ertr>;
-static
-get_omap_iertr::future<
+PGBackend::omap_read_iertr::future<
   crimson::os::FuturizedStore::Shard::omap_values_t>
-maybe_get_omap_vals_by_keys(
-  crimson::os::BackendStore store,
-  const crimson::os::CollectionRef& coll,
+PGBackend::omap_get_values(
   const object_info_t& oi,
-  const std::set<std::string>& keys_to_get)
+  const std::set<std::string>& keys)
 {
   if (oi.is_omap()) {
     return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_get_values>(
-      store, coll, ghobject_t{oi.soid}, keys_to_get, 0);
+      store, coll, ghobject_t{oi.soid}, keys, 0);
   } else {
     logger().error("{} on {}: backend has no OMAP support",__func__, oi.soid);
     return crimson::ct_error::enodata::make();
   }
 }
 
-using get_omap_iterate_ertr =
-  crimson::os::FuturizedStore::Shard::read_errorator::extend<
-    crimson::ct_error::enodata>;
-using omap_iterate_cb_t = crimson::os::FuturizedStore::Shard::omap_iterate_cb_t;
-static
-get_omap_iterate_ertr::future<ObjectStore::omap_iter_ret_t>
-maybe_do_omap_iterate(
-  crimson::os::BackendStore store,
-  const crimson::os::CollectionRef& coll,
+PGBackend::omap_read_iertr::future<ObjectStore::omap_iter_ret_t>
+PGBackend::omap_iterate(
   const object_info_t& oi,
   ObjectStore::omap_iter_seek_t start_from,
   omap_iterate_cb_t callback)
@@ -1513,6 +1502,14 @@ maybe_do_omap_iterate(
     logger().error("{} on {}: backend has no OMAP support",__func__, oi.soid);
     return crimson::ct_error::enodata::make();
   }
+}
+
+PGBackend::ll_read_ierrorator::future<ceph::bufferlist>
+PGBackend::omap_get_header(
+  const object_info_t& oi,
+  uint32_t op_flags)
+{
+  return omap_get_header(coll, ghobject_t{oi.soid}, op_flags);
 }
 
 PGBackend::ll_read_ierrorator::future<ceph::bufferlist>
@@ -1537,7 +1534,7 @@ PGBackend::omap_get_header(
   const std::optional<ceph::bufferlist>& cached_header,
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats,
-  uint32_t op_flags) const
+  uint32_t op_flags)
 {
   if (os.oi.is_omap() && cached_header) {
     osd_op.outdata = *cached_header;
@@ -1546,7 +1543,7 @@ PGBackend::omap_get_header(
     return seastar::now();
   } else if (os.oi.is_omap()) {
     return omap_get_header(
-      coll, ghobject_t{os.oi.soid}, CEPH_OSD_OP_FLAG_FADVISE_DONTNEED
+      os.oi, CEPH_OSD_OP_FLAG_FADVISE_DONTNEED
     ).safe_then_interruptible(
       [&delta_stats, &osd_op] (ceph::bufferlist&& header) {
         osd_op.outdata = std::move(header);
@@ -1566,7 +1563,7 @@ PGBackend::ll_read_ierrorator::future<>
 PGBackend::omap_get_keys(
   const ObjectState& os,
   OSDOp& osd_op,
-  object_stat_sum_t& delta_stats) const
+  object_stat_sum_t& delta_stats)
 {
   if (!os.exists || os.oi.is_whiteout()) {
     logger().debug("object does not exist: {}", os.oi.soid);
@@ -1602,8 +1599,8 @@ PGBackend::omap_get_keys(
     return ObjectStore::omap_iter_ret_t::NEXT;
   };
 
-  co_await maybe_do_omap_iterate(store, coll, os.oi, start_from, callback
-  ).safe_then([&delta_stats, &osd_op, &result, &num, &truncated](auto ret){
+  co_await omap_iterate(os.oi, start_from, callback
+  ).safe_then_interruptible([&delta_stats, &osd_op, &result, &num, &truncated](auto ret){
     if (ret != ObjectStore::omap_iter_ret_t::STOP) {
       logger().warn("omap_iterate not meet a stop condition");
     }
@@ -1612,7 +1609,7 @@ PGBackend::omap_get_keys(
     encode(truncated, osd_op.outdata);
     delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
     delta_stats.num_rd++;
-  }).handle_error(
+  }).handle_error_interruptible(
     crimson::ct_error::enodata::handle([&osd_op] {
       uint32_t num = 0;
       bool truncated = false;
@@ -1661,7 +1658,7 @@ PGBackend::omap_cmp_iertr::future<>
 PGBackend::omap_cmp(
   const ObjectState& os,
   OSDOp& osd_op,
-  object_stat_sum_t& delta_stats) const
+  object_stat_sum_t& delta_stats)
 {
   if (!os.exists || os.oi.is_whiteout()) {
     logger().debug("object does not exist: {}", os.oi.soid);
@@ -1682,9 +1679,12 @@ PGBackend::omap_cmp(
     for (auto &i: assertions) {
       to_get.insert(i.first);
     }
-    return crimson::os::with_store<&crimson::os::FuturizedStore::Shard::omap_get_values>(
-      store, coll, ghobject_t{os.oi.soid}, to_get, 0)
-      .safe_then([=, &osd_op] (auto&& out) -> omap_cmp_iertr::future<> {
+    return omap_get_values(os.oi, to_get
+    ).handle_error_interruptible(
+      // is_omap() is checked above
+      crimson::ct_error::enodata::assert_failure("omap_cmp: no omap"),
+      ll_read_errorator::pass_further{}
+    ).safe_then_interruptible([=, &osd_op] (auto&& out) -> omap_cmp_iertr::future<> {
       osd_op.rval = 0;
       return  do_omap_val_cmp(out, assertions);
     });
@@ -1697,7 +1697,7 @@ PGBackend::ll_read_ierrorator::future<>
 PGBackend::omap_get_vals(
   const ObjectState& os,
   OSDOp& osd_op,
-  object_stat_sum_t& delta_stats) const
+  object_stat_sum_t& delta_stats)
 {
   if (!os.exists || os.oi.is_whiteout()) {
     logger().debug("object does not exist: {}", os.oi.soid);
@@ -1745,8 +1745,8 @@ PGBackend::omap_get_vals(
     return ObjectStore::omap_iter_ret_t::NEXT;
   };
 
-  co_await maybe_do_omap_iterate(store, coll, os.oi, start_from, callback
-  ).safe_then([&osd_op, &delta_stats, &result, &num, &truncated](auto ret) {
+  co_await omap_iterate(os.oi, start_from, callback
+  ).safe_then_interruptible([&osd_op, &delta_stats, &result, &num, &truncated](auto ret) {
     if (ret != ObjectStore::omap_iter_ret_t::STOP) {
       logger().warn("omap_iterate not meet a stop condition");
     }
@@ -1755,7 +1755,7 @@ PGBackend::omap_get_vals(
     encode(truncated, osd_op.outdata);
     delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
     delta_stats.num_rd++;
-  }).handle_error(
+  }).handle_error_interruptible(
     crimson::ct_error::enodata::handle([&osd_op] {
       encode(uint32_t{0} /* num */, osd_op.outdata);
       encode(bool{false} /* truncated */, osd_op.outdata);
@@ -1770,7 +1770,7 @@ PGBackend::ll_read_ierrorator::future<>
 PGBackend::omap_get_vals_by_keys(
   const ObjectState& os,
   OSDOp& osd_op,
-  object_stat_sum_t& delta_stats) const
+  object_stat_sum_t& delta_stats)
 {
   std::set<std::string> keys_to_get;
   try {
@@ -1781,7 +1781,7 @@ PGBackend::omap_get_vals_by_keys(
   }
   delta_stats.num_rd_kb += shift_round_up(osd_op.outdata.length(), 10);
   delta_stats.num_rd++;
-  return maybe_get_omap_vals_by_keys(store, coll, os.oi, keys_to_get)
+  return omap_get_values(os.oi, keys_to_get)
   .safe_then_interruptible(
     [&osd_op] (crimson::os::FuturizedStore::Shard::omap_values_t&& vals) {
       encode(vals, osd_op.outdata);
@@ -1925,12 +1925,17 @@ PGBackend::omap_set_header(
   });
 }
 
-PGBackend::interruptible_future<> PGBackend::omap_remove_range(
+PGBackend::omap_remove_iertr::future<>
+PGBackend::omap_remove_range(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
   object_stat_sum_t& delta_stats)
 {
+  if (!os.exists || os.oi.is_whiteout()) {
+    logger().debug("{}: {} DNE", __func__, os.oi.soid);
+    return crimson::ct_error::enoent::make();
+  }
   std::string key_begin, key_end;
   try {
     auto p = osd_op.indata.cbegin();
@@ -1942,16 +1947,21 @@ PGBackend::interruptible_future<> PGBackend::omap_remove_range(
   txn.omap_rmkeyrange(coll->get_cid(), ghobject_t{os.oi.soid}, key_begin, key_end);
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
-  return seastar::now();
+  return omap_remove_iertr::now();
 }
 
-PGBackend::interruptible_future<> PGBackend::omap_remove_key(
+PGBackend::omap_remove_iertr::future<>
+PGBackend::omap_remove_key(
   ObjectState& os,
   const OSDOp& osd_op,
   ceph::os::Transaction& txn,
   osd_op_params_t &osd_op_params,
   object_stat_sum_t &delta_stats)
 {
+  if (!os.exists || os.oi.is_whiteout()) {
+    logger().debug("{}: {} DNE", __func__, os.oi.soid);
+    return crimson::ct_error::enoent::make();
+  }
   ceph::bufferlist to_rm_bl;
   try {
     auto p = osd_op.indata.cbegin();
@@ -1963,7 +1973,7 @@ PGBackend::interruptible_future<> PGBackend::omap_remove_key(
   osd_op_params.clean_regions.mark_omap_dirty();
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
-  return seastar::now();
+  return omap_remove_iertr::now();
 }
 
 PGBackend::omap_clear_iertr::future<>
@@ -1986,6 +1996,7 @@ PGBackend::omap_clear(
   delta_stats.num_wr++;
   os.oi.clear_omap_digest();
   os.oi.clear_flag(object_info_t::FLAG_OMAP);
+  delta_stats.num_objects_omap--;
   return omap_clear_ertr::now();
 }
 
@@ -2027,7 +2038,6 @@ PGBackend::write_iertr::future<> PGBackend::tmapput(
     auto bl = std::move(ret.value());
     return _writefull(
       os,
-      bl.length(),
       std::move(bl),
       txn,
       osd_op_params,
@@ -2080,7 +2090,6 @@ PGBackend::tmapup_iertr::future<> PGBackend::tmapup(
       os.oi.soid, result.value().length());
     return _writefull(
       os,
-      result.value().length(),
       result.value(),
       txn,
       osd_op_params,
@@ -2121,18 +2130,25 @@ void PGBackend::set_metadata(
   const hobject_t &obj,
   object_info_t &oi,
   const SnapSet *ss /* non-null iff head */,
-  ceph::os::Transaction& txn)
+  ceph::os::Transaction& txn,
+  pending_meta_attrs_t* pending_attrs)
 {
   ceph_assert((obj.is_head() && ss) || (!obj.is_head() && !ss));
   {
     ceph::bufferlist bv;
     oi.encode(bv, CEPH_FEATURES_ALL);
     txn.setattr(coll->get_cid(), ghobject_t{obj}, OI_ATTR, bv);
+    if (pending_attrs) {
+      pending_attrs->oi = std::move(bv);
+    }
   }
   if (ss) {
     ceph::bufferlist bss;
     encode(*ss, bss);
     txn.setattr(coll->get_cid(), ghobject_t{obj}, SS_ATTR, bss);
+    if (pending_attrs) {
+      pending_attrs->ss = std::move(bss);
+    }
   }
 }
 

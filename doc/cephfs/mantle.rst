@@ -1,6 +1,10 @@
 Mantle
 ======
 
+.. meta::
+   :description: What Mantle is: a programmable MDS metadata balancer driven by Lua policies for research and not for production clusters, how to try it with vstart.sh, and how it works inside the MDS.
+   :ceph-page-type: concept
+
 .. warning::
 
     Mantle is for research and development of metadata balancer algorithms,
@@ -75,15 +79,16 @@ Mantle with `vstart.sh`
 
    ::
 
-    bin/rados put --pool=cephfs_metadata_a greedyspill.lua ../src/mds/balancers/greedyspill.lua
+    bin/rados put --pool=cephfs.a.meta greedyspill.lua ../src/mds/balancers/greedyspill.lua
 
 
 #. Activate Mantle:
 
    ::
 
-    bin/ceph fs set cephfs max_mds 5
-    bin/ceph fs set cephfs_a balancer greedyspill.lua
+    bin/ceph fs set a max_mds 5
+    bin/ceph fs set a balancer greedyspill.lua
+    bin/ceph fs set a balance_automate true
 
 
 #. Mount CephFS in another window:

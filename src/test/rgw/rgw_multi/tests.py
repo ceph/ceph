@@ -1122,7 +1122,7 @@ def test_versioned_object_incremental_sync():
     for _, bucket in zone_bucket:
         zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
 
-def test_null_version_id_delete():
+def _test_null_version_id_delete(delete_null_version):
     zonegroup = realm.master_zonegroup()
     zonegroup_conns = ZonegroupConns(zonegroup)
 
@@ -1154,12 +1154,25 @@ def test_null_version_id_delete():
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
 
     # delete null version
-    zone.s3_client.delete_object(Bucket=bucket.name, Key=obj, VersionId='null')
+    response = delete_null_version(zone.s3_client, bucket.name, obj)
+    assert not response.get('Errors'), response
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
 
     # delete version 2
     zone.s3_client.delete_object(Bucket=bucket.name, Key=obj, VersionId=version_id_2)
 
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+def test_null_version_id_delete():
+    _test_null_version_id_delete(
+        lambda client, bucket_name, key: client.delete_object(
+            Bucket=bucket_name, Key=key, VersionId='null'))
+
+def test_null_version_id_multi_delete():
+    _test_null_version_id_delete(
+        lambda client, bucket_name, key: client.delete_objects(
+            Bucket=bucket_name,
+            Delete={'Objects': [{'Key': key, 'VersionId': 'null'}]}))
 
 def test_concurrent_versioned_object_incremental_sync():
     zonegroup = realm.master_zonegroup()
@@ -1939,6 +1952,72 @@ def test_versioned_bucket_sync_disable_enable_object_delete():
 
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
 
+@attr('bucket_sync_disable')
+def test_versioned_bucket_full_sync_null_version():
+    zonegroup = realm.master_zonegroup()
+    zonegroup_conns = ZonegroupConns(zonegroup)
+
+    primary = zonegroup_conns.rw_zones[0]
+    secondary = zonegroup_conns.rw_zones[1]
+
+    # create a non-versioned bucket
+    bucket = primary.create_bucket(gen_bucket_name())
+    log.debug('created bucket=%s', bucket.name)
+    zonegroup_meta_checkpoint(zonegroup)
+
+    # upload the null versions
+    for obj in ('obj', 'nullonly'):
+        primary.s3_client.put_object(Bucket=bucket.name, Key=obj, Body='null')
+
+    # enable versioning
+    primary.s3_client.put_bucket_versioning(
+        Bucket=bucket.name,
+        VersioningConfiguration={'Status': 'Enabled'}
+    )
+    zonegroup_meta_checkpoint(zonegroup)
+
+    # 'obj' gets a newer version, 'nullonly' keeps only its null version
+    version_id = primary.s3_client.put_object(Bucket=bucket.name, Key='obj', Body='v1')['VersionId']
+    resp = primary.s3_client.put_object(Bucket=bucket.name, Key='nullonly', Body='v1')
+    primary.s3_client.delete_object(Bucket=bucket.name, Key='nullonly', VersionId=resp['VersionId'])
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    # remove the null versions from the secondary only, so full sync restores
+    # them: 'obj' under a head that only holds the olh, 'nullonly' without a head
+    log.debug(f"Disabling bucket sync for bucket:{bucket.name}")
+    disable_bucket_sync(realm.meta_master_zone(), bucket.name)
+    zonegroup_meta_checkpoint(zonegroup)
+
+    for obj in ('obj', 'nullonly'):
+        cmd = ['object', 'rm', '--bucket', bucket.name, '--object', obj, '--object-version', 'null']
+        secondary.zone.cluster.admin(cmd + secondary.zone.zone_args())
+
+    log.debug(f"Enabling bucket sync for bucket:{bucket.name}")
+    enable_bucket_sync(realm.meta_master_zone(), bucket.name)
+
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    def secondary_versions(key):
+        resp = secondary.s3_client.list_object_versions(Bucket=bucket.name, Prefix=key)
+        return sorted((v['VersionId'], v['IsLatest'])
+                      for v in resp.get('Versions', []) if v['Key'] == key)
+
+    for obj in ('obj', 'nullonly'):
+        resp = secondary.s3_client.get_object(Bucket=bucket.name, Key=obj, VersionId='null')
+        assert resp['Body'].read() == b'null'
+    assert secondary_versions('obj') == sorted([('null', False), (version_id, True)])
+    assert secondary_versions('nullonly') == [('null', True)]
+
+    # deleting the null versions removes them from the secondary as well, and
+    # the newer version of 'obj' stays current
+    for obj in ('obj', 'nullonly'):
+        primary.s3_client.delete_object(Bucket=bucket.name, Key=obj, VersionId='null')
+
+    zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    assert secondary_versions('obj') == [(version_id, True)]
+    assert secondary_versions('nullonly') == []
+
 def test_multipart_object_sync():
     zonegroup = realm.master_zonegroup()
     zonegroup_conns = ZonegroupConns(zonegroup)
@@ -2494,6 +2573,34 @@ def test_bucket_log_trim_new_bucket_entrypoint_not_synced():
             zonegroup_meta_checkpoint(zonegroup)
 
 
+def reshard_bucket_retrying_cancel(zone_conn, bucket_name, num_shards, retries=5):
+    """Reshard, retrying a transient -ECANCELED.
+
+    On a secondary zone, metadata sync can apply another zone's reshard of the
+    same bucket while this command writes the bucket instance. radosgw-admin
+    then exits 125 (-ECANCELED). The reshard state machine treats that as
+    "someone else won"; once that writer finishes, trying again succeeds.
+    """
+    # Linux errno ECANCELED, which radosgw-admin returns as a positive status.
+    ecanceled = errno.ECANCELED
+    last = None
+    for attempt in range(retries):
+        _, last = zone_conn.zone.cluster.admin(
+            ['bucket', 'reshard',
+             '--bucket', bucket_name,
+             '--num-shards', str(num_shards),
+             '--yes-i-really-mean-it'],
+            check_retcode=False)
+        if last == 0:
+            return
+        if last != ecanceled or attempt + 1 == retries:
+            break
+        log.info('bucket reshard canceled (-ECANCELED), retry %s/%s bucket=%s',
+                 attempt + 1, retries, bucket_name)
+        time.sleep(2)
+    assert last == 0, 'bucket reshard failed with status %s' % last
+
+
 @attr('bucket_reshard')
 def test_bucket_reshard_incremental():
     zonegroup = realm.master_zonegroup()
@@ -2509,12 +2616,10 @@ def test_bucket_reshard_incremental():
         zone.s3_client.put_object(Bucket=bucket.name, Key=objname, Body='foo')
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
 
-    # reshard in each zone
+    # reshard in each zone. The secondary races metadata sync of the primary
+    # reshard and can fail once with -ECANCELED.
     for z in zonegroup_conns.rw_zones:
-        z.zone.cluster.admin(['bucket', 'reshard',
-            '--bucket', bucket.name,
-            '--num-shards', '3',
-            '--yes-i-really-mean-it'])
+        reshard_bucket_retrying_cancel(z, bucket.name, 3)
 
     # upload more objects
     for objname in ('e', 'f', 'g', 'h'):
@@ -4406,6 +4511,17 @@ def test_topic_notification_sync():
         assert_equal(len(topic_list), len(topic_arns))
         for topic_arn_map in topic_list:
             assert_true(topic_arn_map['TopicArn'] in topic_arns)
+
+    # verify the queue of each persistent topic exists in all zones. topics
+    # created on another zone reach this one through metadata sync, and
+    # "topic dump" fails if any of the queue shards is missing
+    for conn in zonegroup_conns.zones:
+        for topic_arn in topic_arns:
+            topic_name = topic_arn.split(':')[-1]
+            cmd = ['topic', 'dump', '--topic', topic_name,
+                   '--account-id', user.account] + conn.zone.zone_args()
+            _, retcode = conn.zone.cluster.admin(cmd, check_retcode=False, read_only=True)
+            assert_equal(retcode, 0, 'topic dump failed for zone=%s topic=%s' % (conn.name, topic_name))
 
     # create a bucket
     bucket = zonegroup_conns.rw_zones[0].create_bucket(gen_bucket_name())

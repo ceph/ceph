@@ -20,6 +20,7 @@
 #include "crimson/common/log.h"
 
 #include "common/safe_io.h"
+#include "common/Thread.h"
 #include "include/scope_guard.h"
 
 SET_SUBSYS(osd);
@@ -64,7 +65,13 @@ static void reraise_fatal(const int signum)
   siginfo_t* const info,
   void*)
 {
-  if (static std::atomic_bool handled{false}; handled.exchange(true)) {
+  static std::atomic<pid_t> handler_tid{0};
+  if (pid_t expected = 0;
+      !handler_tid.compare_exchange_strong(expected, ceph_gettid())) {
+    if (expected == ceph_gettid()) {
+      // the handler itself faulted: fall back to the default action (core dump)
+      ::signal(signum, SIG_DFL);
+    }
     return;
   }
   assert(info);
@@ -104,7 +111,10 @@ void FatalSignal::install_oneshot_signal_handler()
   GENERIC_ERROR("{}", pre_backtrace);
   std::cerr << pre_backtrace << std::flush;
 
-  seastar::engine().exit(1);
+  // engine() is null off a reactor thread; calling exit() there faults again
+  if (seastar::engine_is_ready()) {
+    seastar::engine().exit(1);
+  }
 
   std::string backtrace = fmt::format("{} on shard {}  \nBacktrace:\n {}",
     cause,

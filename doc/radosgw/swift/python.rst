@@ -4,6 +4,10 @@
 Python Swift Examples
 =====================
 
+.. meta::
+   :description: The Python code examples for the Ceph Object Gateway (RGW) Swift API with swiftclient: connect, create, list and delete containers and objects, and download objects.
+   :ceph-page-type: reference
+
 Create a Connection
 ===================
 
@@ -88,7 +92,7 @@ This downloads the object ``hello.txt`` and saves it in
 .. code-block:: python
 
 	obj_tuple = conn.get_object(container_name, 'hello.txt')
-	with open('my_hello.txt', 'w') as my_hello:
+	with open('my_hello.txt', 'wb') as my_hello:
 		my_hello.write(obj_tuple[1])
 
 

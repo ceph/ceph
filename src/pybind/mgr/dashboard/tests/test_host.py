@@ -496,12 +496,20 @@ class HostControllerTest(ControllerTestCase):
         orch_hosts = [
             HostSpec('node0')
         ]
-        with patch_orch(True, hosts=orch_hosts):
+        with patch_orch(True, hosts=orch_hosts) as fake_client:
             self._put('{}/node0'.format(self.URL_HOST), {'drain': True},
                       version=APIVersion(0, 1))
             self.assertStatus(200)
             self.assertHeader('Content-Type',
                               'application/vnd.ceph.api.v0.1+json')
+            fake_client.hosts.drain.assert_called_once_with('node0', False)
+
+        with patch_orch(True, hosts=orch_hosts) as fake_client:
+            self._put('{}/node0'.format(self.URL_HOST),
+                      {'drain': True, 'zap_osd_devices': True},
+                      version=APIVersion(0, 1))
+            self.assertStatus(200)
+            fake_client.hosts.drain.assert_called_once_with('node0', True)
 
         # maintenance without orchestrator service
         with patch_orch(False):

@@ -7489,19 +7489,30 @@ def _test_multipart_get_part(storage_class=None):
         check_parts_count(response['ObjectParts'], part_count)
         assert [part['Size'] for part in response['ObjectParts']['Parts']] == part_sizes
 
+    ofs = 0
     for part, size in zip(parts, part_sizes):
+        # a partNumber read reports the part's byte range within the whole
+        # object and a 206 status, the same as a Range request
+        expected_range = 'bytes %d-%d/%d' % (ofs, ofs + size - 1, total_size)
+
         response = client.head_object(Bucket=bucket_name, Key=key, PartNumber=part['PartNumber'])
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
         assert response['PartsCount'] == part_count
         assert response['ETag'] == res['ETag']
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
 
         response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=part['PartNumber'])
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
         assert response['PartsCount'] == part_count
         assert response['ETag'] == res['ETag']
         assert response['ContentLength'] == size
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
         # compare contents
         for chunk in response['Body'].iter_chunks():
             assert chunk.decode() == data[0:len(chunk)]
             data = data[len(chunk):]
+
+        ofs += size
 
     # request PartNumber out of range
     e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key=key, PartNumber=5)
@@ -7524,13 +7535,16 @@ def test_multipart_get_part_storage_class():
 
 @pytest.mark.encryption
 @pytest.mark.fails_on_dbstore
-def test_multipart_sse_c_get_part():
+@pytest.mark.parametrize('part_size,last_part_size', [
+    (5*1024*1024, 1*1024*1024),
+    (5*1024*1024 + 517, 1*1024*1024 + 123),  # sizes not a multiple of the AEAD chunk
+])
+def test_multipart_sse_c_get_part(part_size, last_part_size):
     bucket_name = get_new_bucket()
     client = get_client()
     key = "mymultipart"
 
-    part_size = 5*1024*1024
-    part_sizes = 3 * [part_size] + [1*1024*1024]
+    part_sizes = 3 * [part_size] + [last_part_size]
     part_count = len(part_sizes)
     total_size = sum(part_sizes)
 
@@ -7557,19 +7571,30 @@ def test_multipart_sse_c_get_part():
     res = client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id, MultipartUpload={'Parts': parts})
     assert len(parts) == part_count
 
+    ofs = 0
     for part, size in zip(parts, part_sizes):
+        # an encrypted partNumber read carries the same Content-Range and 206
+        # status as an unencrypted one
+        expected_range = 'bytes %d-%d/%d' % (ofs, ofs + size - 1, total_size)
+
         response = client.head_object(Bucket=bucket_name, Key=key, PartNumber=part['PartNumber'], **get_args)
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
         assert response['PartsCount'] == part_count
         assert response['ETag'] == res['ETag']
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
 
         response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=part['PartNumber'], **get_args)
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 206
         assert response['PartsCount'] == part_count
         assert response['ETag'] == res['ETag']
         assert response['ContentLength'] == size
+        assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
         # compare contents
         for chunk in response['Body'].iter_chunks():
             assert chunk.decode() == data[0:len(chunk)]
             data = data[len(chunk):]
+
+        ofs += size
 
     # request PartNumber out of range
     e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key=key, PartNumber=5)
@@ -7654,12 +7679,14 @@ def test_multipart_single_get_part():
     assert error_code == 'InvalidPart'
 
 @pytest.mark.fails_on_dbstore
-def test_non_multipart_get_part():
+@pytest.mark.parametrize('body_size', [4, 3*1024*1024])
+def test_non_multipart_get_part(body_size):
     bucket_name = get_new_bucket()
     client = get_client()
     key = "singlepart"
 
-    response = client.put_object(Bucket=bucket_name, Key=key, Body='body')
+    body = 'a' * body_size
+    response = client.put_object(Bucket=bucket_name, Key=key, Body=body)
     etag = response['ETag']
 
     # request for PartNumber > 1 results in InvalidPart
@@ -7668,10 +7695,18 @@ def test_non_multipart_get_part():
     assert status == 400
     assert error_code == 'InvalidPart'
 
-    # request for PartNumber = 1 gives back the entire object
+    # partNumber=1 gives back the entire object with a 206 and a full-object
+    # Content-Range, by GET and HEAD
+    size = len(body)
+    expected_range = 'bytes 0-%d/%d' % (size - 1, size)
     response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=1)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 206
     assert response['ETag'] == etag
-    assert _get_body(response) == 'body'
+    assert _get_body(response) == body
+    assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
+    response = client.head_object(Bucket=bucket_name, Key=key, PartNumber=1)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 206
+    assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == expected_range
 
 @pytest.mark.encryption
 @pytest.mark.fails_on_dbstore
@@ -7695,10 +7730,16 @@ def test_non_multipart_sse_c_get_part():
     assert status == 400
     assert error_code == 'InvalidPart'
 
-    # request for PartNumber = 1 gives back the entire object
+    # partNumber=1 returns the whole object with a 206 and a full-object
+    # Content-Range, by GET and HEAD
     response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=1, **sse_args)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 206
     assert response['ETag'] == etag
     assert _get_body(response) == 'body'
+    assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == 'bytes 0-3/4'
+    response = client.head_object(Bucket=bucket_name, Key=key, PartNumber=1, **sse_args)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 206
+    assert response['ResponseMetadata']['HTTPHeaders']['content-range'] == 'bytes 0-3/4'
 
 
 def _simple_http_req_100_cont(host, port, is_secure, method, resource):
@@ -8907,6 +8948,127 @@ def test_versioning_obj_suspended_copy():
 
     client.delete_object(Bucket=bucket_name2, Key=key1)
     client.delete_bucket(Bucket=bucket_name2)
+
+def _add_version_id_param(client, operation, version_id):
+    # these writes take no VersionId parameter, so add the query param that
+    # a client can still send
+    def add_param(**kwargs):
+        url = kwargs['params']['url']
+        sep = '&' if '?' in url else '?'
+        kwargs['params']['url'] = url + sep + 'versionId=' + version_id
+    client.meta.events.register('before-call.s3.' + operation, add_param)
+
+def _write_with_version_id(bucket_name, key, how, version_id, body):
+    # a separate client, so that only this write sends the param
+    client = get_client()
+    if how == 'put':
+        if version_id is not None:
+            _add_version_id_param(client, 'PutObject', version_id)
+        client.put_object(Bucket=bucket_name, Key=key, Body=body)
+    elif how == 'copy':
+        # copy from a noncurrent version in another bucket, so the source's
+        # version id can't be mistaken for the destination's, and losing it
+        # would copy the wrong data
+        src_bucket = get_new_bucket()
+        check_configure_versioning_retry(src_bucket, "Enabled", "Enabled")
+        src_version = client.put_object(Bucket=src_bucket, Key='src', Body=body)['VersionId']
+        client.put_object(Bucket=src_bucket, Key='src', Body='newer source')
+        if version_id is not None:
+            _add_version_id_param(client, 'CopyObject', version_id)
+        client.copy_object(Bucket=bucket_name, Key=key,
+                           CopySource={'Bucket': src_bucket, 'Key': 'src', 'VersionId': src_version})
+    else:
+        upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key)['UploadId']
+        etag = client.upload_part(Bucket=bucket_name, Key=key, UploadId=upload_id,
+                                  PartNumber=1, Body=body)['ETag']
+        if version_id is not None:
+            _add_version_id_param(client, 'CompleteMultipartUpload', version_id)
+        client.complete_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id,
+                                         MultipartUpload={'Parts': [{'ETag': etag, 'PartNumber': 1}]})
+
+def _create_suspended_versions(client, bucket_name, key):
+    # a null version, then two named versions, then suspend
+    client.put_object(Bucket=bucket_name, Key=key, Body='null version')
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    v1 = client.put_object(Bucket=bucket_name, Key=key, Body='version 1')['VersionId']
+    v2 = client.put_object(Bucket=bucket_name, Key=key, Body='version 2')['VersionId']
+    check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+    return v1, v2
+
+def _check_suspended_write(client, bucket_name, key, v1, v2, body):
+    # the write replaced the null version, and the named versions kept their data
+    assert _get_body(client.get_object(Bucket=bucket_name, Key=key, VersionId=v1)) == 'version 1'
+    assert _get_body(client.get_object(Bucket=bucket_name, Key=key, VersionId=v2)) == 'version 2'
+    assert _get_body(client.get_object(Bucket=bucket_name, Key=key, VersionId='null')) == body
+    assert _get_body(client.get_object(Bucket=bucket_name, Key=key)) == body
+
+    versions = client.list_object_versions(Bucket=bucket_name, Prefix=key)['Versions']
+    assert sorted(v['VersionId'] for v in versions) == sorted([v1, v2, 'null'])
+    assert [v['VersionId'] for v in versions if v['IsLatest']] == ['null']
+
+# aws doesn't document a versionId param on these writes
+@pytest.mark.fails_on_aws
+@pytest.mark.versioning
+@pytest.mark.parametrize('how', ['put', 'copy', 'multipart'])
+@pytest.mark.parametrize('name', ['v1', 'null'])
+def test_versioning_obj_suspended_write_ignores_version_id(how, name):
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'testobj'
+    v1, v2 = _create_suspended_versions(client, bucket_name, key)
+
+    version_id = v1 if name == 'v1' else 'null'
+    _write_with_version_id(bucket_name, key, how, version_id, 'written')
+
+    _check_suspended_write(client, bucket_name, key, v1, v2, 'written')
+
+# aws doesn't document a versionId param on these writes
+@pytest.mark.fails_on_aws
+@pytest.mark.versioning
+@pytest.mark.parametrize('how', ['put', 'copy', 'multipart'])
+@pytest.mark.parametrize('version_id', ['junk', 'null'])
+def test_versioning_obj_unversioned_write_ignores_version_id(how, version_id):
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'testobj'
+    client.put_object(Bucket=bucket_name, Key=key, Body='original')
+
+    _write_with_version_id(bucket_name, key, how, version_id, 'written')
+
+    assert _get_body(client.get_object(Bucket=bucket_name, Key=key)) == 'written'
+    versions = client.list_object_versions(Bucket=bucket_name, Prefix=key)['Versions']
+    assert [v['VersionId'] for v in versions] == ['null']
+
+    # nothing is left behind once the object is deleted
+    client.delete_object(Bucket=bucket_name, Key=key)
+    assert 'Versions' not in client.list_object_versions(Bucket=bucket_name)
+    client.delete_bucket(Bucket=bucket_name)
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
+@pytest.mark.parametrize('version_id', [
+    None,
+    # aws doesn't document a versionId param on CompleteMultipartUpload
+    pytest.param('null', marks=pytest.mark.fails_on_aws)])
+def test_versioning_obj_suspended_multipart_existing_tag_policy(version_id):
+    bucket_name = get_new_bucket()
+    client = get_client()
+    key = 'testobj'
+    v1, v2 = _create_suspended_versions(client, bucket_name, key)
+
+    # the tag condition belongs to an unrelated statement, but makes
+    # CompleteMultipartUpload read the destination's tags
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:GetObject", resource, effect="Deny",
+                                       conditions={"StringEquals": {
+                                           "s3:ExistingObjectTag/security": "secret"}})
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    _write_with_version_id(bucket_name, key, 'multipart', version_id, 'written')
+
+    _check_suspended_write(client, bucket_name, key, v1, v2, 'written')
 
 @pytest.mark.versioning
 def test_versioning_obj_create_versions_remove_all():
@@ -10129,6 +10291,100 @@ def test_lifecycle_expiration_size_lt():
     assert objects[0]['Key'] == "myobject_big"
 
 @pytest.mark.lifecycle
+@pytest.mark.lifecycle_expiration
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
+def test_lifecycle_noncur_expiration_size_null_version():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    # null versions, written before versioning is enabled
+    client.put_object(Bucket=bucket_name, Key='big', Body=get_byte_buffer(3000))
+    client.put_object(Bucket=bucket_name, Key='small', Body=get_byte_buffer(1000))
+
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+
+    # current versions with the opposite sizes
+    client.put_object(Bucket=bucket_name, Key='big', Body=get_byte_buffer(1000))
+    client.put_object(Bucket=bucket_name, Key='small', Body=get_byte_buffer(3000))
+
+    # expire noncurrent versions smaller than 2000 bytes. each null version
+    # must be sized by itself, not by the current version of its key
+    lifecycle_config = {
+        'Rules': [
+            {
+                'NoncurrentVersionExpiration': {
+                    'NoncurrentDays': 1
+                },
+                'ID': 'noncur_lt',
+                'Filter': {
+                    'Prefix': '',
+                    'ObjectSizeLessThan': 2000
+                },
+                'Status': 'Enabled',
+            },
+        ]
+    }
+
+    response = client.put_bucket_lifecycle_configuration(
+        Bucket=bucket_name, LifecycleConfiguration=lifecycle_config)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    lc_interval = get_lc_debug_interval()
+    time.sleep(10*lc_interval)
+
+    # only the small null version expired
+    response = client.list_object_versions(Bucket=bucket_name)
+    null_keys = [v['Key'] for v in response['Versions'] if v['VersionId'] == 'null']
+    assert null_keys == ['big']
+    assert len(response['Versions']) == 3
+
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_expiration
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_lifecycle_expiration_size_gt_compressed():
+    sc = configured_storage_classes()
+    if len(sc) < 2:
+        pytest.skip('requires a storage class other than STANDARD')
+
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    # the rgw/lifecycle suite compresses this storage class, so the big object
+    # is stored in far fewer than 2000 bytes. the filter must use its size
+    client.put_object(Bucket=bucket_name, Key='big', Body=get_byte_buffer(1024*1024), StorageClass=sc[1])
+    client.put_object(Bucket=bucket_name, Key='small', Body=get_byte_buffer(1000), StorageClass=sc[1])
+
+    lifecycle_config = {
+        'Rules': [
+            {
+                'Expiration': {
+                    'Days': 1
+                },
+                'ID': 'object_gt',
+                'Filter': {
+                    'Prefix': '',
+                    'ObjectSizeGreaterThan': 2000
+                },
+                'Status': 'Enabled',
+            },
+        ]
+    }
+
+    response = client.put_bucket_lifecycle_configuration(
+        Bucket=bucket_name, LifecycleConfiguration=lifecycle_config)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    lc_interval = get_lc_debug_interval()
+    time.sleep(10*lc_interval)
+
+    # only the big object expired
+    response = client.list_objects(Bucket=bucket_name)
+    assert _get_keys(response) == ['small']
+
+@pytest.mark.lifecycle
 def test_lifecycle_id_too_long():
     bucket_name = get_new_bucket()
     client = get_client()
@@ -10201,6 +10457,50 @@ def test_lifecycle_set_invalid_date():
     e = assert_raises(ClientError, client.put_bucket_lifecycle_configuration, Bucket=bucket_name, LifecycleConfiguration=lifecycle)
     status, error_code = _get_status_and_error_code(e.response)
     assert status == 400
+
+def _set_lifecycle_content_md5(client, mangle):
+    # boto3 won't send a Content-MD5 of our choosing, so derive one from the body it sends
+    def add_md5(**kwargs):
+        digest = mangle(hashlib.md5(kwargs['params']['body']).digest())
+        kwargs['params']['headers']['Content-MD5'] = base64.b64encode(digest).decode()
+    client.meta.events.register('before-call.s3.PutBucketLifecycleConfiguration', add_md5)
+
+@pytest.mark.lifecycle
+def test_lifecycle_set_content_md5():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _set_lifecycle_content_md5(client, lambda digest: digest)
+
+    rules=[{'ID': 'rule1', 'Expiration': {'Days': 1}, 'Prefix': 'test1/', 'Status':'Enabled'}]
+    client.put_bucket_lifecycle_configuration(Bucket=bucket_name, LifecycleConfiguration={'Rules': rules})
+    response = client.get_bucket_lifecycle_configuration(Bucket=bucket_name)
+    assert response['Rules'] == rules
+
+def _test_lifecycle_set_bad_content_md5(mangle):
+    bucket_name = get_new_bucket()
+    client = get_client()
+    rules=[{'ID': 'rule1', 'Expiration': {'Days': 1}, 'Prefix': 'test1/', 'Status':'Enabled'}]
+    client.put_bucket_lifecycle_configuration(Bucket=bucket_name, LifecycleConfiguration={'Rules': rules})
+
+    _set_lifecycle_content_md5(client, mangle)
+    new_rules=[{'ID': 'rule2', 'Expiration': {'Days': 2}, 'Prefix': 'test2/', 'Status':'Enabled'}]
+    e = assert_raises(ClientError, client.put_bucket_lifecycle_configuration, Bucket=bucket_name,
+                      LifecycleConfiguration={'Rules': new_rules})
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'InvalidDigest'
+
+    # the configuration stored before is unchanged
+    response = client.get_bucket_lifecycle_configuration(Bucket=bucket_name)
+    assert response['Rules'] == rules
+
+@pytest.mark.lifecycle
+def test_lifecycle_set_content_md5_extra_byte():
+    _test_lifecycle_set_bad_content_md5(lambda digest: digest + b'\x00')
+
+@pytest.mark.lifecycle
+def test_lifecycle_set_content_md5_truncated():
+    _test_lifecycle_set_bad_content_md5(lambda digest: digest[:15])
 
 @pytest.mark.lifecycle
 @pytest.mark.lifecycle_expiration
@@ -11573,6 +11873,92 @@ def test_restore_object_permanent():
     response = client.head_object(Bucket=bucket, Key=key)
     assert response['ContentLength'] == len(data)
     verify_transition(client, bucket, key, 'STANDARD')
+
+@pytest.mark.cloud_restore
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_restore_object_temporary_copy():
+    cloud_sc = get_cloud_storage_class()
+    if cloud_sc is None:
+        pytest.skip('[s3 cloud] section missing cloud_storage_class')
+
+    bucket = get_new_bucket()
+    client = get_client()
+    key = 'test_restore_temp_copy'
+    # larger than the head object, so the restored copy has a tail
+    data = 'x' * (6 * 1024 * 1024)
+
+    client.put_object(Bucket=bucket, Key=key, Body=data)
+
+    # Transition object to cloud storage class
+    rules = [{'ID': 'rule1', 'Transitions': [{'Days': 1, 'StorageClass': cloud_sc}], 'Prefix': '', 'Status': 'Enabled'}]
+    client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={'Rules': rules})
+    time.sleep(10 * get_lc_debug_interval())
+    verify_transition(client, bucket, key, cloud_sc)
+
+    # delete lifecycle to prevent re-transition before the copies
+    client.delete_bucket_lifecycle(Bucket=bucket)
+
+    client.restore_object(Bucket=bucket, Key=key, RestoreRequest={'Days': 20})
+    time.sleep(3 * get_restore_processor_period())
+    response = client.head_object(Bucket=bucket, Key=key)
+    assert response['ContentLength'] == len(data)
+
+    copy_source = {'Bucket': bucket, 'Key': key}
+    for directive in ['COPY', 'REPLACE']:
+        copy_key = key + '_' + directive.lower()
+        client.copy_object(Bucket=bucket, Key=copy_key, CopySource=copy_source,
+                           MetadataDirective=directive)
+
+        # the copy is a regular object with the data, not a restored one
+        response = client.head_object(Bucket=bucket, Key=copy_key)
+        assert 'Restore' not in response
+        verify_object(client, bucket, copy_key, data)
+
+        e = assert_raises(ClientError, client.restore_object, Bucket=bucket, Key=copy_key,
+                          RestoreRequest={'Days': 1})
+        status, error_code = _get_status_and_error_code(e.response)
+        assert status == 403
+        assert error_code == 'InvalidObjectState'
+
+@pytest.mark.cloud_restore
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_lifecycle_cloud_stub_tagging_stays_cloudtiered():
+    cloud_sc = get_cloud_storage_class()
+    if cloud_sc is None:
+        pytest.skip('[s3 cloud] section missing cloud_storage_class')
+
+    bucket = get_new_bucket()
+    client = get_client()
+    key = 'test_stub_tagging'
+    data = 'cloud stub data'
+
+    client.put_object(Bucket=bucket, Key=key, Body=data)
+
+    # Transition object to cloud storage class
+    lc_interval = get_lc_debug_interval()
+    rules = [{'ID': 'rule1', 'Transitions': [{'Days': 1, 'StorageClass': cloud_sc}], 'Prefix': '', 'Status': 'Enabled'}]
+    client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={'Rules': rules})
+    time.sleep(10 * lc_interval)
+    verify_transition(client, bucket, key, cloud_sc)
+
+    # tag the stub before any restore; restore attrs would otherwise keep it cloud tiered
+    client.put_object_tagging(Bucket=bucket, Key=key, Tagging={'TagSet': [{'Key': 'k', 'Value': 'v'}]})
+
+    # lifecycle must skip the stub instead of transitioning it to a non-cloud storage class
+    rules = [{'ID': 'rule1', 'Transitions': [{'Days': 1, 'StorageClass': 'STANDARD'}], 'Prefix': '', 'Status': 'Enabled'}]
+    client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={'Rules': rules})
+    time.sleep(10 * lc_interval)
+    verify_transition(client, bucket, key, cloud_sc)
+
+    # delete lifecycle to prevent re-transition before restore check
+    client.delete_bucket_lifecycle(Bucket=bucket)
+
+    # the stub can still be restored with its original payload
+    client.restore_object(Bucket=bucket, Key=key, RestoreRequest={'Days': 20})
+    time.sleep(3 * get_restore_processor_period())
+    verify_object(client, bucket, key, data, cloud_sc)
 
 @pytest.mark.cloud_restore
 @pytest.mark.fails_on_aws
@@ -13928,6 +14314,76 @@ def test_post_object_tags_authenticated_request():
     body = _get_body(response)
     assert body == 'bar'
 
+_misspelled_tagging = ('<Taggin xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet>'
+                       '<Tag><Key>2</Key><Value>2</Value></Tag></TagSet></Taggin>')
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_dbstore
+def test_put_obj_tagging_misspelled_root():
+    key = 'testputtags'
+    bucket_name = _create_key_with_random_content(key)
+    client = get_client()
+
+    input_tagset = _create_simple_tagset(2)
+    client.put_object_tagging(Bucket=bucket_name, Key=key, Tagging=input_tagset)
+
+    # boto3 always writes a Tagging root, so swap in the raw body
+    lf = (lambda **kwargs: kwargs['params'].update(body=_misspelled_tagging.encode()))
+    client.meta.events.register_first('before-call.s3.PutObjectTagging', lf)
+    e = assert_raises(ClientError, client.put_object_tagging, Bucket=bucket_name, Key=key,
+                      Tagging=input_tagset)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'MalformedXML'
+
+    # the existing tags are kept
+    response = client.get_object_tagging(Bucket=bucket_name, Key=key)
+    assert response['TagSet'] == input_tagset['TagSet']
+
+@pytest.mark.tagging
+def test_put_bucket_tagging_misspelled_root():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    input_tagset = _create_simple_tagset(2)
+    client.put_bucket_tagging(Bucket=bucket_name, Tagging=input_tagset)
+
+    lf = (lambda **kwargs: kwargs['params'].update(body=_misspelled_tagging.encode()))
+    client.meta.events.register_first('before-call.s3.PutBucketTagging', lf)
+    e = assert_raises(ClientError, client.put_bucket_tagging, Bucket=bucket_name,
+                      Tagging=input_tagset)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'MalformedXML'
+
+    response = client.get_bucket_tagging(Bucket=bucket_name)
+    assert response['TagSet'] == input_tagset['TagSet']
+
+@pytest.mark.tagging
+@pytest.mark.fails_on_dbstore
+def test_post_object_tags_misspelled_root():
+    bucket_name = get_new_bucket_name()
+    client = get_client()
+    url = _get_post_url(bucket_name)
+    client.create_bucket(ACL='public-read-write', Bucket=bucket_name)
+
+    payload = OrderedDict([
+        ("key" , "foo.txt"),
+        ("acl" , "public-read"),
+        ("Content-Type" , "text/plain"),
+        ("tagging", _misspelled_tagging),
+        ('file', ('bar')),
+    ])
+
+    r = requests.post(url, files=payload, verify=get_config_ssl_verify())
+    assert r.status_code == 400
+
+    # no object was created
+    e = assert_raises(ClientError, client.get_object, Bucket=bucket_name, Key='foo.txt')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+    assert error_code == 'NoSuchKey'
+
 
 @pytest.mark.tagging
 @pytest.mark.fails_on_dbstore
@@ -14256,6 +14712,47 @@ def test_bucket_policy_get_obj_existing_tag():
     assert status == 403
 
     e = assert_raises(ClientError, alt_client.get_object, Bucket=bucket_name, Key='invalidtag')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.versioning
+@pytest.mark.fails_on_dbstore
+# aws doesn't support s3:ExistingObjectTag for DeleteObject
+@pytest.mark.fails_on_aws
+def test_bucket_policy_delete_obj_existing_tag_versioned():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+
+    key = 'foo'
+    v1 = client.put_object(Bucket=bucket_name, Key=key, Body='one', Tagging='security=public')['VersionId']
+    v2 = client.put_object(Bucket=bucket_name, Key=key, Body='two', Tagging='security=public')['VersionId']
+
+    tag_conditional = {"StringEquals": {
+        "s3:ExistingObjectTag/security" : "public"
+    }}
+
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    policy_document = make_json_policy("s3:DeleteObject",
+                                       resource,
+                                       conditions=tag_conditional)
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    alt_client = get_alt_client()
+
+    # a delete without VersionId adds a delete marker and keeps both versions
+    response = alt_client.delete_object(Bucket=bucket_name, Key=key)
+    assert response.get('DeleteMarker') == True
+    assert response['VersionId'] not in (v1, v2)
+
+    response = client.list_object_versions(Bucket=bucket_name)
+    assert sorted(v['VersionId'] for v in response['Versions']) == sorted([v1, v2])
+    assert len(response['DeleteMarkers']) == 1
+
+    # s3:DeleteObject doesn't allow deleting a specific version
+    e = assert_raises(ClientError, alt_client.delete_object, Bucket=bucket_name, Key=key, VersionId=v2)
     status, error_code = _get_status_and_error_code(e.response)
     assert status == 403
 
@@ -15850,6 +16347,42 @@ def test_object_lock_changing_mode_from_compliance():
     assert status == 403
     assert error_code == 'AccessDenied'
 
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_changing_mode_from_compliance_after_expiry():
+    bucket_name = get_new_bucket_name()
+    key = 'file1'
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    # upload object with mode=COMPLIANCE and let the retention expire
+    retain_until = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=3)
+    client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='COMPLIANCE',
+                      ObjectLockRetainUntilDate=retain_until)
+    time.sleep(5)
+    # change mode to GOVERNANCE
+    retain_until = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=10)
+    retention = {'Mode':'GOVERNANCE', 'RetainUntilDate':retain_until}
+    response = client.put_object_retention(Bucket=bucket_name, Key=key, Retention=retention)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+@pytest.mark.object_lock
+@pytest.mark.fails_on_dbstore
+def test_object_lock_changing_mode_from_governance_after_expiry():
+    bucket_name = get_new_bucket_name()
+    key = 'file1'
+    client = get_client()
+    client.create_bucket(Bucket=bucket_name, ObjectLockEnabledForBucket=True)
+    # upload object with mode=GOVERNANCE and let the retention expire
+    retain_until = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=3)
+    client.put_object(Bucket=bucket_name, Body='abc', Key=key, ObjectLockMode='GOVERNANCE',
+                      ObjectLockRetainUntilDate=retain_until)
+    time.sleep(5)
+    # change mode to COMPLIANCE without bypass
+    retain_until = datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=10)
+    retention = {'Mode':'COMPLIANCE', 'RetainUntilDate':retain_until}
+    response = client.put_object_retention(Bucket=bucket_name, Key=key, Retention=retention)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
 def _object_lock_retain_until(seconds):
     return datetime.datetime.now(pytz.utc) + datetime.timedelta(seconds=seconds)
 
@@ -16713,6 +17246,45 @@ def test_put_public_block():
     assert resp['PublicAccessBlockConfiguration']['IgnorePublicAcls'] == access_conf['IgnorePublicAcls']
     assert resp['PublicAccessBlockConfiguration']['RestrictPublicBuckets'] == access_conf['RestrictPublicBuckets']
 
+def _test_put_public_block_malformed(elements):
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    access_conf = {'BlockPublicAcls': True,
+                   'IgnorePublicAcls': False,
+                   'BlockPublicPolicy': True,
+                   'RestrictPublicBuckets': False}
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
+
+    # boto3 won't serialize elements outside its model, so swap in the raw body
+    body = ('<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            + elements + '</PublicAccessBlockConfiguration>').encode()
+    lf = (lambda **kwargs: kwargs['params'].update(body=body))
+    client.meta.events.register_first('before-call.s3.PutPublicAccessBlock', lf)
+    e = assert_raises(ClientError, client.put_public_access_block, Bucket=bucket_name,
+                      PublicAccessBlockConfiguration=access_conf)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == 'MalformedXML'
+
+    # the configuration stored before is unchanged
+    resp = client.get_public_access_block(Bucket=bucket_name)
+    assert resp['PublicAccessBlockConfiguration'] == access_conf
+
+def test_put_public_block_misspelled():
+    _test_put_public_block_malformed('<BlockPublicAcl>true</BlockPublicAcl>')
+
+def test_put_public_block_wrong_case():
+    _test_put_public_block_malformed('<blockPublicAcls>true</blockPublicAcls>')
+
+def test_put_public_block_unknown_element():
+    _test_put_public_block_malformed('<BlockPublicAcls>true</BlockPublicAcls>'
+                                     '<BlockEverything>true</BlockEverything>')
+
+def test_put_public_block_duplicate():
+    _test_put_public_block_malformed('<BlockPublicAcls>false</BlockPublicAcls>'
+                                     '<BlockPublicAcls>true</BlockPublicAcls>')
+
 
 def test_block_public_put_bucket_acls():
     #client = get_svc_client(svc='s3control', client_config=Config(s3={'addressing_style': 'path'}))
@@ -16769,6 +17341,95 @@ def test_block_public_object_canned_acls():
     assert 403 == _get_status(e.response)
 
     client.put_object(Bucket=bucket_name, Key='foo4', Body='', ACL='private')
+
+
+def _put_public_access_block(client, bucket_name):
+    access_conf = {'BlockPublicAcls': True,
+                   'IgnorePublicAcls': False,
+                   'BlockPublicPolicy': False,
+                   'RestrictPublicBuckets': False}
+    client.put_public_access_block(Bucket=bucket_name, PublicAccessBlockConfiguration=access_conf)
+
+
+def test_block_public_object_grant_acls():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _put_public_access_block(client, bucket_name)
+
+    all_users = 'uri="http://acs.amazonaws.com/groups/global/AllUsers"'
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Key='foo1', Body='', GrantRead=all_users)
+    assert 403 == _get_status(e.response)
+
+    e = assert_raises(ClientError, client.put_object, Bucket=bucket_name, Key='foo2', Body='', GrantFullControl=all_users)
+    assert 403 == _get_status(e.response)
+
+    client.put_object(Bucket=bucket_name, Key='foo3', Body='', ACL='private')
+
+
+def test_block_public_copy_object():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    client.put_object(Bucket=bucket_name, Key='src', Body='foo')
+    _put_public_access_block(client, bucket_name)
+    copy_source = {'Bucket': bucket_name, 'Key': 'src'}
+
+    e = assert_raises(ClientError, client.copy_object, Bucket=bucket_name, Key='dst1', CopySource=copy_source, ACL='public-read')
+    assert 403 == _get_status(e.response)
+
+    all_users = 'uri="http://acs.amazonaws.com/groups/global/AllUsers"'
+    e = assert_raises(ClientError, client.copy_object, Bucket=bucket_name, Key='dst2', CopySource=copy_source, GrantRead=all_users)
+    assert 403 == _get_status(e.response)
+
+    client.copy_object(Bucket=bucket_name, Key='dst3', CopySource=copy_source, ACL='private')
+
+
+def test_block_public_multipart_upload():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _put_public_access_block(client, bucket_name)
+
+    e = assert_raises(ClientError, client.create_multipart_upload, Bucket=bucket_name, Key='mpu1', ACL='public-read')
+    assert 403 == _get_status(e.response)
+
+    all_users = 'uri="http://acs.amazonaws.com/groups/global/AllUsers"'
+    e = assert_raises(ClientError, client.create_multipart_upload, Bucket=bucket_name, Key='mpu2', GrantRead=all_users)
+    assert 403 == _get_status(e.response)
+
+    response = client.create_multipart_upload(Bucket=bucket_name, Key='mpu3', ACL='private')
+    client.abort_multipart_upload(Bucket=bucket_name, Key='mpu3', UploadId=response['UploadId'])
+
+
+def test_block_public_post_object():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    _put_public_access_block(client, bucket_name)
+
+    url = _get_post_url(bucket_name)
+    utc = pytz.utc
+    expires = datetime.datetime.now(utc) + datetime.timedelta(seconds=+6000)
+    aws_secret_access_key = get_main_aws_secret_key()
+    aws_access_key_id = get_main_aws_access_key()
+
+    def post_with_acl(acl, key):
+        policy_document = {"expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "conditions": [
+            {"bucket": bucket_name},
+            ["starts-with", "$key", "foo"],
+            {"acl": acl},
+            ["content-length-range", 0, 1024]
+            ]}
+        policy = base64.b64encode(bytes(json.JSONEncoder().encode(policy_document), 'utf-8'))
+        signature = base64.b64encode(hmac.new(bytes(aws_secret_access_key, 'utf-8'), policy, hashlib.sha1).digest())
+        payload = OrderedDict([("key", key), ("AWSAccessKeyId", aws_access_key_id),
+            ("acl", acl), ("signature", signature), ("policy", policy),
+            ('file', ('bar'))])
+        return requests.post(url, files=payload, verify=get_config_ssl_verify())
+
+    r = post_with_acl("public-read", "foo_public.txt")
+    assert r.status_code == 403
+
+    r = post_with_acl("private", "foo_private.txt")
+    assert r.status_code == 204
 
 
 def test_block_public_policy():
@@ -17116,6 +17777,36 @@ def test_delete_bucket_encryption_kms():
         response_code = e.response['Error']['Code']
 
     assert response_code == 'ServerSideEncryptionConfigurationNotFoundError'
+
+def _test_put_bucket_encryption_invalid(by_default, expected_code):
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    conf = {'Rules': [{'ApplyServerSideEncryptionByDefault': by_default}]}
+    e = assert_raises(ClientError, client.put_bucket_encryption, Bucket=bucket_name,
+                      ServerSideEncryptionConfiguration=conf)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 400
+    assert error_code == expected_code
+
+    # nothing was stored
+    e = assert_raises(ClientError, client.get_bucket_encryption, Bucket=bucket_name)
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 404
+    assert error_code == 'ServerSideEncryptionConfigurationNotFoundError'
+
+@pytest.mark.bucket_encryption
+def test_put_bucket_encryption_unknown_sse_algorithm():
+    _test_put_bucket_encryption_invalid({'SSEAlgorithm': 'foo'}, 'MalformedXML')
+
+@pytest.mark.bucket_encryption
+def test_put_bucket_encryption_empty_sse_algorithm():
+    _test_put_bucket_encryption_invalid({'SSEAlgorithm': ''}, 'MalformedXML')
+
+@pytest.mark.bucket_encryption
+def test_put_bucket_encryption_s3_with_kms_key_id():
+    by_default = {'SSEAlgorithm': 'AES256', 'KMSMasterKeyID': 'testkey-1'}
+    _test_put_bucket_encryption_invalid(by_default, 'InvalidArgument')
 
 def _put_bucket_blocked_encryption_types(client, bucket_name, types):
     """
@@ -19401,10 +20092,15 @@ def test_put_bucket_logging_errors():
         assert e.response['Error']['Code'] == 'InvalidArgument'
 
     # log bucket is encrypted
-    _put_bucket_encryption_s3(client, log_bucket_name1)
+    # (use a fresh bucket: log_bucket_name1 is already a log target and
+    # cannot be encrypted)
+    log_bucket_name_enc = get_new_bucket_name()
+    log_bucket_enc = get_new_bucket_resource(name=log_bucket_name_enc)
+    _set_log_bucket_policy(client, log_bucket_name_enc, [src_bucket_name], [prefix])
+    _put_bucket_encryption_s3(client, log_bucket_name_enc)
     try:
         response = client.put_bucket_logging(Bucket=src_bucket_name, BucketLoggingStatus={
-            'LoggingEnabled': {'TargetBucket': log_bucket_name1, 'TargetPrefix': prefix},
+            'LoggingEnabled': {'TargetBucket': log_bucket_name_enc, 'TargetPrefix': prefix},
         })
         assert False, 'expected failure'
     except ClientError as e:
@@ -19459,6 +20155,34 @@ def test_put_bucket_logging_blocked_encryption_target():
         'LoggingEnabled': {'TargetBucket': log_bucket_name, 'TargetPrefix': prefix},
     })
     assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+
+@pytest.mark.bucket_logging
+def test_put_bucket_encryption_on_logging_target():
+    src_bucket_name = get_new_bucket_name()
+    src_bucket = get_new_bucket_resource(name=src_bucket_name)
+    log_bucket_name = get_new_bucket_name()
+    log_bucket = get_new_bucket_resource(name=log_bucket_name)
+    client = get_client()
+    prefix = 'log/'
+
+    _set_log_bucket_policy(client, log_bucket_name, [src_bucket_name], [prefix])
+    response = client.put_bucket_logging(Bucket=src_bucket_name, BucketLoggingStatus={
+        'LoggingEnabled': {'TargetBucket': log_bucket_name, 'TargetPrefix': prefix},
+    })
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    # default encryption on a bucket that is already a log bucket is refused
+    try:
+        _put_bucket_encryption_s3(client, log_bucket_name)
+        assert False, 'expected failure'
+    except ClientError as e:
+        assert e.response['Error']['Code'] == 'InvalidArgument'
+
+    # once no bucket logs into it anymore, encryption is allowed again
+    response = client.put_bucket_logging(Bucket=src_bucket_name, BucketLoggingStatus={})
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+    _put_bucket_encryption_s3(client, log_bucket_name)
 
 
 def _verify_access_denied(client, src_bucket_name, log_bucket_name, prefix):

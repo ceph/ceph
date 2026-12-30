@@ -3,6 +3,10 @@
 ``zap``
 =======
 
+.. meta::
+   :description: Zap logical volumes, partitions or raw devices for reuse with ceph-volume lvm zap, destroy any volume groups and logical volumes on a raw device, or select devices by OSD ID or FSID.
+   :ceph-page-type: procedure
+
 This subcommand is used to zap LVs, partitions, or raw devices that have been used
 by Ceph OSDs so that they may be reused. If given a path to a logical
 volume, it must be in the format of vg/lv. Any file systems present

@@ -1,4 +1,4 @@
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpParams } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { Observable, of } from 'rxjs';
 import { catchError, map } from 'rxjs/operators';
@@ -56,16 +56,17 @@ export class CephfsSnapshotScheduleService {
     subvol,
     group
   }: Record<string, any>): Observable<any> {
-    let deleteUrl = `${this.baseURL}/snapshot/schedule/${fs}/${encodeURIComponent(
-      path
-    )}/delete_snapshot?schedule=${schedule}&start=${encodeURIComponent(start)}`;
+    let params = new HttpParams().set('schedule', schedule).set('start', start);
     if (retentionPolicy) {
-      deleteUrl += `&retention_policy=${retentionPolicy}`;
+      params = params.set('retention_policy', retentionPolicy);
     }
     if (subvol && group) {
-      deleteUrl += `&subvol=${encodeURIComponent(subvol)}&group=${encodeURIComponent(group)}`;
+      params = params.set('subvol', subvol).set('group', group);
     }
-    return this.http.delete(deleteUrl);
+    return this.http.delete(
+      `${this.baseURL}/snapshot/schedule/${fs}/${encodeURIComponent(path)}/delete_snapshot`,
+      { params }
+    );
   }
 
   checkScheduleExists(
@@ -175,5 +176,38 @@ export class CephfsSnapshotScheduleService {
     return Object.entries(retention).map(([frequency, interval]) =>
       $localize`${interval} ${RetentionFrequencyCopy[frequency]}`.toLocaleLowerCase()
     );
+  }
+
+  buildRetentionPolicyParam(retention?: Record<string, number> | string | null): string | null {
+    if (!retention || retention === '-') {
+      return null;
+    }
+
+    const validFrequency = /^[nmhdwMy]$/;
+    const parts: string[] = [];
+
+    if (typeof retention === 'string') {
+      retention.split(/\s+/).forEach((token) => {
+        if (!token || token === '-') {
+          return;
+        }
+        const frequency = token.slice(-1);
+        const interval = token.slice(0, -1);
+        if (interval && /^\d+$/.test(interval) && validFrequency.test(frequency)) {
+          parts.push(`${interval}-${frequency}`);
+        }
+      });
+    } else {
+      Object.entries(retention).forEach(([frequency, interval]) => {
+        if (interval === null || interval === undefined) {
+          return;
+        }
+        if (validFrequency.test(frequency)) {
+          parts.push(`${interval}-${frequency}`);
+        }
+      });
+    }
+
+    return parts.length ? parts.join('|') : null;
   }
 }

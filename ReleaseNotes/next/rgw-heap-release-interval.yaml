@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          RGW can now return free TCMalloc memory to the OS periodically. It is
+          off by default. Set `rgw_heap_release_interval` to a number of seconds to
+          enable it. `rgw_heap_release_bytes` (64 MiB by default) sets how much it
+          tries to return each time; a pass is skipped while less than that is free.

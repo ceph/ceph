@@ -41,8 +41,8 @@ Feature: Grafana panels
 
   Scenario Outline: RGW per Daemon Performance
     Given I am on the "rgw daemons" page
-    When I expand the row "<name>"
-    And I go to the "Performance Details" tab
+    When I open the resource page of the row "<name>"
+    And I go to the "Performance" sidebar item
     Then I should see the grafana panel "<panel>"
     When I view the grafana panel "<panel>"
     Then I should not see No Data in the graph "<panel>"

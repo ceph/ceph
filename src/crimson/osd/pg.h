@@ -5,6 +5,9 @@
 
 #include <memory>
 #include <optional>
+#include <set>
+#include <span>
+#include <string_view>
 #include <boost/smart_ptr/intrusive_ref_counter.hpp>
 
 #include <seastar/core/future.hh>
@@ -25,6 +28,7 @@
 #include "osd/ECCommon.h"
 #include "osd/osd_types.h"
 #include "osd/osd_types_fmt.h"
+#include "osd/purged_snaps.h"
 #include "crimson/osd/object_context.h"
 #include "osd/PeeringState.h"
 #include "osd/SnapMapper.h"
@@ -37,6 +41,7 @@
 #include "crimson/os/futurized_collection.h"
 #include "crimson/osd/backfill_state.h"
 #include "crimson/osd/pg_interval_interrupt_condition.h"
+#include "crimson/osd/projected_log.h"
 #include "crimson/osd/ops_executer.h"
 #include "crimson/osd/osd_operations/client_request.h"
 #include "crimson/osd/osd_operations/logmissing_request.h"
@@ -559,7 +564,8 @@ public:
   void check_blocklisted_watchers() final;
   void clear_primary_state() final {
     recovery_finisher = nullptr;
-    projected_log = PGLog::IndexedLog();
+    projected_log.clear();
+    snap_trimq_repeat.clear();
   }
 
   void queue_check_readable(epoch_t last_peering_reset,
@@ -707,7 +713,7 @@ public:
     recovery_handler->on_pool_migration_target_suspended(toofull);
   }
   void pool_migration_request_target_reservation() final {
-    // TODO Jamie - Crimson stub - not implemented yet
+    // TODO - Crimson stub - not implemented yet
     ceph_abort("pool_migration_request_target_reservation not implemented in crimson");
   }
   void pool_migration_release_target_reservation() final {
@@ -725,7 +731,8 @@ public:
 
 
   bool try_reserve_recovery_space(
-    int64_t primary_num_bytes, int64_t local_num_bytes, int64_t num_objects) final {
+    int64_t primary_num_bytes, int64_t local_num_bytes, int64_t num_objects,
+    bool pool_migration) final {
     // TODO
     return true;
   }
@@ -748,19 +755,31 @@ public:
     void rollback(const pg_log_entry_t &entry) override {
       // TODO
     }
-    void rollforward(const pg_log_entry_t &entry) override {
-      // TODO
-    }
-    void trim(const pg_log_entry_t &entry) override {
-      // TODO
-    }
-    void trim_after_remove(const pg_log_entry_t &entry) override {
-      // TODO
-    }
+    void rollforward(const pg_log_entry_t &entry) override;
+    void trim(const pg_log_entry_t &entry) override;
+    void trim_after_remove(const pg_log_entry_t &entry) override;
     void partial_write(pg_info_t *info,
                        eversion_t previous_version,
                        const pg_log_entry_t &entry
       ) override;
+
+    // the backend interface of the visitors in osd/PGLogTrimmer.h
+    PG *get_parent() {
+      return pg;
+    }
+    void trim_rollback_object(
+      const hobject_t &hoid,
+      version_t gen,
+      ceph::os::Transaction *t);
+    const ECUtil::stripe_info_t &ec_get_sinfo();
+    std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid);
+    bool remove_ec_omap_journal_entry(
+      const hobject_t &hoid,
+      const ECOmapJournalEntry &entry);
+    void omap_trim_delete_from_journal(
+      const hobject_t &hoid,
+      const version_t version);
+    bool object_exists(const ghobject_t &oid);
   };
   PGLog::LogEntryHandlerRef get_log_handler(
     ceph::os::Transaction &t) final {
@@ -920,30 +939,22 @@ public:
     peering_state.finish_split_stats(stats, t);
   }
 
+  /**
+   * Split the PG's collection: move the objects that belong to 'child'
+   * into the child's collection, together with their snap mapper keys.
+   */
   seastar::future<> split_colls(
     spg_t child,
     int split_bits,
     int seed,
     const pg_pool_t *pool,
-    ObjectStore::Transaction &t) {
-    coll_t target = coll_t(child);
-    create_pg_collection(t, child, split_bits);
-    coll_t parent_coll = coll_ref->get_cid();
-    t.split_collection(
-      parent_coll,
-      split_bits,
-      seed,
-      target);
-    init_pg_ondisk(t, child, pool);
-    return crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
-      coll_ref, std::move(t));
-  }
+    ObjectStore::Transaction &t);
 
   void split_into(pg_t child_pgid, Ref<PG> child, unsigned split_bits) {
     peering_state.split_into(child_pgid, &child->peering_state, split_bits);
     child->update_snap_mapper_bits(split_bits);
     child->snap_trimq = snap_trimq;
+    child->snap_trimq_repeat = snap_trimq_repeat;
   }
 
   static hobject_t get_oid(const hobject_t& hobj);
@@ -1070,6 +1081,17 @@ public:
     osd_op_params_t&& oop,
     std::vector<pg_log_entry_t>&& log_entries);
 
+  /// Trim again snaps that were already purged, but still have clones
+  /// mapped to them (as found by the OSD's purged-snaps scrub).
+  /// Ignored unless the PG is an active primary.
+  void queue_snap_retrim(std::span<const snapid_t> snaps);
+  /// the snaps that were purged (according to 'purged'), but still have
+  /// clones mapped to them in this PG's snap-mapper. Sorted and unique.
+  /// Mappings of clones that are not in this PG (left behind by a PG
+  /// split) are ignored.
+  seastar::future<std::vector<snapid_t>> find_purged_strays(
+    const ceph::osd::purged_snaps::index_t& purged);
+
 private:
   interruptible_future<> repair_object(
     const hobject_t& oid,
@@ -1079,11 +1101,19 @@ private:
   interruptible_future<seastar::stop_iteration> trim_snap(
     snapid_t to_trim,
     bool needs_pause);
-  /// Re-trigger snap trimming after scrub completion. Snap trimming is
-  /// deferred while the PG is scrubbing; call this from notify_scrub_end()
-  /// to resume. Spawns a SnapTrimInitiate operation to avoid nesting
-  /// interrupt conditions.
-  void kick_snap_trim();
+  /// record a trimmed snap in the PG's info.purged_snaps (persisted,
+  /// and shared with the replicas)
+  interruptible_future<> mark_snap_purged(snapid_t snap);
+  /// remove from info.purged_snaps the snaps that the monitor marked as
+  /// purged in this osdmap (as Classic's PG::on_active_advmap()). Without
+  /// this, the snaps recorded by mark_snap_purged() are never removed.
+  /// The change is persisted with the peering context of the map advance.
+  void drop_purged_snaps(const OSDMap &osdmap);
+  /// Re-trigger snap trimming, e.g. after scrub completion (snap trimming
+  /// is deferred while the PG is scrubbing) or after new snaps were
+  /// queued for trimming. Spawns a SnapTrimInitiate operation to avoid
+  /// nesting interrupt conditions.
+  void kick_snap_trim(std::string_view reason);
   /// Initiate the snap trim loop with all state checks. Called from
   /// SnapTrimInitiate and on_active_actmap().
   void initiate_snap_trim();
@@ -1158,13 +1188,16 @@ public:
   void clear_publish_stats() final;
   /// the stats last published by this PG, or nullopt if there are none
   /// (e.g. at the start of a new interval, before peering publishes them)
-  std::optional<pg_stat_t> get_stats() const;
+  std::optional<pg_stat_t> get_stats();
   void apply_stats(
     const hobject_t &soid,
     const object_stat_sum_t &delta_stats) final;
 
 private:
   std::optional<pg_stat_t> pg_stats;
+  bool stats_publish_dirty = false;
+  seastar::lowres_clock::time_point last_stats_publish =
+    seastar::lowres_clock::time_point::min();
   DynamicPerfStats dp_stats;
 
 public:
@@ -1273,7 +1306,7 @@ public:
     const eversion_t version;
     const int err;
   };
-  PGLog::IndexedLog projected_log;
+  ProjectedLog projected_log;
   interruptible_future<std::optional<complete_op_t>>
   already_complete(const osd_reqid_t& reqid);
   bool check_in_progress_op(
@@ -1347,6 +1380,7 @@ private:
   template <class T>
   friend class PeeringEvent;
   friend class RepRequest;
+  friend class RecoverySubRequest;
   friend class LogMissingRequest;
   friend class LogMissingRequestReply;
   friend class PGPCTRequest;
@@ -1412,9 +1446,16 @@ private:
   std::map<ceph_tid_t, log_update_t> log_entry_update_waiting_on;
   // snap trimming
   interval_set<snapid_t> snap_trimq;
+  /// snaps in snap_trimq that were queued again by queue_snap_retrim().
+  /// The monitor has already purged them: once trimmed, they are not to
+  /// be reported as purged (i.e. added to info.purged_snaps).
+  /// Note that such a snap is usually no longer in info.purged_snaps:
+  /// on activation, that set is limited to the snaps that are still in
+  /// the pool's removed_snaps_queue.
+  std::set<snapid_t> snap_trimq_repeat;
 
   std::optional<hobject_t> consider_updating_migration_watermark(
-    std::set<hobject_t> &deleted) override;
+    std::set<hobject_t> &deleted, const eversion_t &version) override;
 };
 
 struct PG::do_osd_ops_params_t {

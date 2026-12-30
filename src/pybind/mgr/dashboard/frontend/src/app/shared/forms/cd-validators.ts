@@ -74,6 +74,35 @@ export class CdValidators {
     };
   }
 
+  static ipv4CidrOrIp(): ValidatorFn {
+    // prettier-ignore
+    const cidrOrIpRgx =
+      /^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(\/(([0-9]|[12][0-9]|3[0-2])))?$/;
+    return (control: AbstractControl): ValidationErrors | null => {
+      if (!control.value) {
+        return null;
+      }
+      return cidrOrIpRgx.test(control.value) ? null : { pattern: true };
+    };
+  }
+
+  /**
+   * IPv4 network address. Same format as ipv4Cidr, and host bits must be zero.
+   */
+  static ipv4Network(): ValidatorFn {
+    const cidr = CdValidators.ipv4Cidr();
+    return (control: AbstractControl): ValidationErrors | null => {
+      const error = cidr(control);
+      if (error || !control.value) {
+        return error;
+      }
+      const [addr, prefixText] = String(control.value).split('/');
+      const prefix = Number(prefixText);
+      const ip = addr.split('.').reduce((sum, octet) => sum * 256 + Number(octet), 0);
+      return ip % 2 ** (32 - prefix) === 0 ? null : { hostBitsSet: true };
+    };
+  }
+
   /**
    * Validator function in order to validate numbers.
    * @returns {ValidatorFn} A validator function that returns an error map containing `pattern`
@@ -285,6 +314,34 @@ export class CdValidators {
       }
       return null;
     };
+  }
+
+  /**
+   * Validate a single CIDR network (e.g. 192.168.1.0/24).
+   * Empty values are allowed so this can be paired with Validators.required.
+   */
+  static cidrNetwork(): ValidatorFn {
+    return CdValidators.custom('cidrNetwork', (value: string | null | undefined) => {
+      const trimmed = (value || '').trim();
+      return trimmed !== '' && !validator.isIPRange(trimmed);
+    });
+  }
+
+  /**
+   * Validate a list of CIDR networks (e.g. listener_network_masks).
+   * Empty lists and empty strings are allowed; every non-empty entry must be a
+   * valid IPv4/IPv6 CIDR range such as 192.168.1.0/24.
+   */
+  static cidrNetworkList(): ValidatorFn {
+    return CdValidators.custom('cidrNetworkList', (masks: string[] | null | undefined) => {
+      if (!masks?.length) {
+        return false;
+      }
+      return masks.some((mask) => {
+        const value = (mask || '').trim();
+        return value !== '' && !validator.isIPRange(value);
+      });
+    });
   }
 
   /**
@@ -810,7 +867,7 @@ export class CdValidators {
       try {
         JSON.parse(control.value);
         return null;
-      } catch (e) {
+      } catch {
         return { invalidJson: true };
       }
     };
@@ -845,7 +902,7 @@ export class CdValidators {
         try {
           JSON.parse(control.value);
           return null;
-        } catch (e) {
+        } catch {
           return { invalidJson: true };
         }
       }

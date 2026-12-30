@@ -2384,6 +2384,37 @@ TEST_P(tm_single_device_test_t, test_overwrite_pin_concurrent)
   test_overwrite_pin_concurrent();
 }
 
+TEST_P(tm_single_device_test_t, delta_crc_check_replay)
+{
+  constexpr size_t SIZE = 4096;
+  run_async([this] {
+    auto restore = seastar::defer([] {
+      crimson::common::local_conf().set_val(
+        "seastore_delta_crc_check", "false").get();
+    });
+    crimson::common::local_conf().set_val(
+      "seastore_delta_crc_check", "true").get();
+    replay();
+
+    for (int i = 0; i < 8; ++i) {
+      laddr_t addr = get_laddr_hint((0x100 + i) * SIZE);
+      auto t = create_transaction();
+      auto extent = alloc_extent(t, addr, SIZE, static_cast<char>('a' + i));
+      ASSERT_EQ(addr, extent->get_laddr());
+      submit_transaction(std::move(t));
+    }
+    for (int i = 0; i < 8; ++i) {
+      laddr_t addr = get_laddr_hint((0x100 + i) * SIZE);
+      auto t = create_transaction();
+      auto ext = get_extent(t, addr, SIZE);
+      mutate_extent(t, ext);
+      submit_transaction(std::move(t));
+    }
+    replay();
+    check();
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   transaction_manager_test,
   tm_single_device_test_t,

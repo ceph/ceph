@@ -128,9 +128,8 @@
               @if (disableMaster && action === actionLabels.CREATE) {
                 <span>
                   <cd-helper i18n
-                    >Multiple master zonegroups can't be configured. If you want to create a new
-                    zonegroup and make it the master zonegroup, you must delete the default
-                    zonegroup.</cd-helper
+                    >The selected realm already has a master zonegroup. Multiple master zonegroups
+                    can't be configured in the same realm.</cd-helper
                   >
                 </span>
               }

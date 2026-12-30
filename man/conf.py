@@ -8,6 +8,20 @@ release = 'dev'
 
 exclude_patterns = ['**/.#*', '**/*~']
 
+# The extension ceph_release_notes gives the directive of ceph-news(7).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                'doc', '_ext'))
+extensions = ['ceph_release_notes']
+# The build sets this tag if WITH_CEPH_NEWS is OFF, for a distribution
+# without markdown-it-py, which the extension needs.
+without_ceph_news = tags.has('no_ceph_news')
+if without_ceph_news:
+    extensions = []
+    exclude_patterns.append('7/ceph-news.rst')
+# Show the target URL of each link. Without this setting, an old Sphinx
+# writes only the text of a link.
+man_show_urls = True
+
 
 def _get_description(fname, base):
     with open(fname) as f:
@@ -45,6 +59,8 @@ def _get_manpages():
             if ext != '.rst':
                 continue
             if base == 'index':
+                continue
+            if without_ceph_news and base == 'ceph-news':
                 continue
             path = os.path.join(section_dir, filename)
             try:

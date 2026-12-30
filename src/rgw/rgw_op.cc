@@ -912,7 +912,10 @@ static int rgw_iam_add_objtags(const DoutPrefixProvider *dpp, req_state* s, rgw:
 
 static int rgw_iam_add_objtags(const DoutPrefixProvider *dpp, req_state* s, bool has_existing_obj_tag, bool has_resource_tag) {
   if (!rgw::sal::Object::empty(s->object.get())) {
-    return rgw_iam_add_objtags(dpp, s, s->object.get(), has_existing_obj_tag, has_resource_tag);
+    // get_obj_attrs() sets the resolved version as the instance. read the
+    // tags through a clone so s->object keeps the instance from the request
+    auto obj = s->object->clone();
+    return rgw_iam_add_objtags(dpp, s, obj.get(), has_existing_obj_tag, has_resource_tag);
   }
   return 0;
 }
@@ -2882,6 +2885,8 @@ void RGWGetObj::execute(optional_yield y)
   encrypted_obj_size = s->obj_size;
   attrs = s->object->get_attrs();
   multipart_parts_count = read_op->params.parts_count;
+  multipart_part_ofs = read_op->params.part_ofs;
+  multipart_full_obj_size = read_op->params.full_obj_size;
   if (op_ret < 0)
     goto done_err;
 
@@ -4557,6 +4562,10 @@ void RGWDeleteBucket::execute(optional_yield y)
 }
 
 int RGWPutObj::init_processing(optional_yield y) {
+  // writes don't target the version named by a versionId param. execute()
+  // gives versioning-enabled buckets a new version, others get the null version
+  s->object->clear_instance();
+
   copy_source = url_decode(s->info.env->get("HTTP_X_AMZ_COPY_SOURCE", ""));
   copy_source_range = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE_RANGE");
   size_t pos;
@@ -4564,8 +4573,8 @@ int RGWPutObj::init_processing(optional_yield y) {
 
   /* handle x-amz-copy-source */
   std::string_view cs_view(copy_source);
-  if (! cs_view.empty()) {
-    if (cs_view[0] == '/')
+  if (s->info.env->exists("HTTP_X_AMZ_COPY_SOURCE")) {
+    if (cs_view.starts_with('/'))
       cs_view.remove_prefix(1);
     copy_source_bucket_name = std::string(cs_view);
     pos = copy_source_bucket_name.find("/");
@@ -4653,18 +4662,14 @@ int RGWPutObj::init_processing(optional_yield y) {
     }
   } /* copy_source */
 
-  // reject public canned acls
-  if (s->public_access_block.BlockPublicAcls &&
-      (s->canned_acl == "public-read" ||
-       s->canned_acl == "public-read-write" ||
-       s->canned_acl == "authenticated-read")) {
-    return -EACCES;
-  }
-
   ret = get_params(y);
   if (ret < 0) {
     ldpp_dout(this, 20) << "get_params() returned ret=" << ret << dendl;
     return ret;
+  }
+
+  if (s->public_access_block.BlockPublicAcls && policy.is_public(this)) {
+    return -EACCES;
   }
 
   return RGWOp::init_processing(y);
@@ -5067,6 +5072,12 @@ void RGWPutObj::execute(optional_yield y)
 	s->object->gen_rand_obj_instance_name();
         version_id = s->object->get_instance();
       }
+    } else {
+      // get_obj_attrs() sets the current version as the instance, so reading
+      // the attrs (for a notification metadata filter, or for policy tag
+      // conditions) may have pinned it. without versioning enabled, write
+      // the null version
+      s->object->clear_instance();
     }
     processor = driver->get_atomic_writer(this, s->yield, s->object.get(),
 					 s->owner,
@@ -5081,7 +5092,9 @@ void RGWPutObj::execute(optional_yield y)
 		      << dendl;
     return;
   }
-  if ((! copy_source.empty()) && !copy_source_range) {
+  fst = copy_source_range_fst;
+  lst = copy_source_range_lst;
+  if (!copy_source.empty()) {
     auto bucket = driver->get_bucket(copy_source_bucket_info);
     auto obj = bucket->get_object(rgw_obj_key(copy_source_object_name,
                                               copy_source_version_id));
@@ -5096,7 +5109,9 @@ void RGWPutObj::execute(optional_yield y)
       RGWObjManifest m;
       try{
         decode(m, bl);
-        if (m.is_tier_type_s3()) {
+        // a temporarily restored object keeps the cloud tier type, but only
+        // the stub left by a transition has no data
+        if (m.is_tier_type_s3() && obj->get_size() == 0) {
           op_ret = -ERR_INVALID_OBJECT_STATE;
           s->err.message = "This object was transitioned to cloud-s3";
           ldpp_dout(this, 4) << "Cannot copy cloud tiered object. Failing with "
@@ -5115,11 +5130,10 @@ void RGWPutObj::execute(optional_yield y)
       op_ret = -ENOENT;
       return;
     }
-    lst = obj->get_accounted_size() - 1;
-  } else {
-    lst = copy_source_range_lst;
+    if (!copy_source_range) {
+      lst = obj->get_accounted_size() - 1;
+    }
   }
-  fst = copy_source_range_fst;
 
   // no filters by default
   rgw::sal::DataProcessor *filter = processor.get();
@@ -5532,6 +5546,11 @@ int RGWPostObj::init_processing(optional_yield y)
     return ret;
   }
 
+  // the POST form's acl is parsed into policy, not s->canned_acl
+  if (s->public_access_block.BlockPublicAcls && policy.is_public(this)) {
+    return -EACCES;
+  }
+
   return RGWOp::init_processing(y);
 }
 
@@ -5561,15 +5580,6 @@ void RGWPostObj::execute(optional_yield y)
   CompressorRef plugin;
   std::string supplied_md5;
   supplied_md5.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
-
-  // make reservation for notification if needed
-  std::unique_ptr<rgw::sal::Notification> res
-    = driver->get_notification(s->object.get(), s->src_object.get(), s,
-			       rgw::notify::ObjectCreatedPost, y);
-  op_ret = res->publish_reserve(this);
-  if (op_ret < 0) {
-    return;
-  }
 
   /* Start iteration over data fields. It's necessary as Swift's FormPost
    * is capable to handle multiple files in single form. */
@@ -5602,6 +5612,17 @@ void RGWPostObj::execute(optional_yield y)
 		     s->bucket->get_object(rgw_obj_key(get_current_filename()));
     if (s->bucket->versioning_enabled()) {
       obj->gen_rand_obj_instance_name();
+    }
+
+    // make reservation for notification if needed
+    std::unique_ptr<rgw::sal::Object> notify_obj =
+		     s->bucket->get_object(rgw_obj_key(get_current_filename()));
+    std::unique_ptr<rgw::sal::Notification> res
+      = driver->get_notification(notify_obj.get(), s->src_object.get(), s,
+                                 rgw::notify::ObjectCreatedPost, y);
+    op_ret = res->publish_reserve(this);
+    if (op_ret < 0) {
+      return;
     }
 
     std::unique_ptr<rgw::sal::Writer> processor;
@@ -5781,7 +5802,8 @@ void RGWPostObj::execute(optional_yield y)
     }
 
     const req_context rctx{this, s->yield, s->trace.get()};
-    op_ret = processor->complete(s->obj_size, etag, nullptr, real_time(),
+    real_time mtime;
+    op_ret = processor->complete(s->obj_size, etag, &mtime, real_time(),
 				 attrs, cksum,
 				 (delete_at ? *delete_at : real_time()),
 				 nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -5790,16 +5812,16 @@ void RGWPostObj::execute(optional_yield y)
       return;
     }
 
+    // send request to notification manager
+    int ret = res->publish_commit(this, ofs, mtime, etag, obj->get_instance());
+    if (ret < 0) {
+      ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
+      // too late to rollback operation, hence op_ret is not set here
+    }
+
     /* XXX shouldn't we have an op-counter update here? */
 
   } while (is_next_file_to_upload());
-
-  // send request to notification manager
-  int ret = res->publish_commit(this, ofs, s->object->get_mtime(), etag, s->object->get_instance());
-  if (ret < 0) {
-    ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
-    // too late to rollback operation, hence op_ret is not set here
-  }
 } /* RGWPostObj::execute() */
 
 void RGWPutMetadataAccount::filter_out_temp_url(map<string, bufferlist>& add_attrs,
@@ -6004,6 +6026,19 @@ void RGWPutMetadataObject::execute(optional_yield y)
   if (need_object_expiration() && s->object->is_expired()) {
     op_ret = -ENOENT;
     return;
+  }
+
+  // this rewrites the metadata of an existing version in place, so refuse it
+  // while object lock protects the version. swift has no way to bypass
+  // governance mode
+  if (s->bucket->get_info().obj_lock_enabled()) {
+    op_ret = verify_object_lock(this, s->object->get_attrs(), false, false);
+    if (op_ret < 0) {
+      if (op_ret == -EACCES) {
+        s->err.message = "forbidden by object lock";
+      }
+      return;
+    }
   }
 
   /* Filter currently existing attributes. */
@@ -6555,6 +6590,9 @@ bool RGWCopyObj::parse_copy_location(const std::string_view& url_src,
 
 int RGWCopyObj::init_processing(optional_yield y)
 {
+  // see RGWPutObj::init_processing()
+  s->object->clear_instance();
+
   op_ret = RGWOp::init_processing(y);
   if (op_ret < 0) {
     return op_ret;
@@ -6738,6 +6776,12 @@ int RGWCopyObj::init_common()
       return op_ret;
     }
     unmod_ptr = &unmod_time;
+  }
+
+  // outside verify_permission(), where admin requests can override -EACCES
+  if (s->public_access_block.BlockPublicAcls && dest_policy.is_public(this)) {
+    op_ret = -EACCES;
+    return op_ret;
   }
 
   bufferlist aclbl;
@@ -7341,6 +7385,12 @@ void RGWPutLC::execute(optional_yield y)
       op_ret = -ERR_BAD_DIGEST;
       return;
     }
+    if (content_md5_bin->size() != CEPH_CRYPTO_MD5_DIGESTSIZE) {
+      s->err.message = "The Content-MD5 you specified is not valid.";
+      ldpp_dout(this, 5) << s->err.message << dendl;
+      op_ret = -ERR_INVALID_DIGEST;
+      return;
+    }
   }
 
   if (!parser.init()) {
@@ -7696,6 +7746,12 @@ void RGWInitMultipart::execute(optional_yield y)
     return;
   }
 
+  // the acl set here is applied to the completed object
+  if (s->public_access_block.BlockPublicAcls && policy.is_public(this)) {
+    op_ret = -EACCES;
+    return;
+  }
+
   if (rgw::sal::Object::empty(s->object.get()))
     return;
 
@@ -7747,6 +7803,14 @@ void RGWInitMultipart::execute(optional_yield y)
   multipart_trace->UpdateName(tracing::rgw::MULTIPART + upload_id);
 
 } /* RGWInitMultipart::execute() */
+
+int RGWCompleteMultipart::init_processing(optional_yield y)
+{
+  // see RGWPutObj::init_processing()
+  s->object->clear_instance();
+
+  return RGWOp::init_processing(y);
+}
 
 int RGWCompleteMultipart::verify_permission(optional_yield y)
 {
@@ -8034,6 +8098,9 @@ void RGWCompleteMultipart::execute(optional_yield y)
       s->object->gen_rand_obj_instance_name();
       version_id = s->object->get_instance();
     }
+  } else {
+    // see RGWPutObj::execute()
+    s->object->clear_instance();
   }
 
   auto& target_attrs = meta_obj->get_attrs();
@@ -9134,6 +9201,7 @@ void RGWDeleteMultiObj::handle_individual_object(const RGWMultiDelObject& object
   del_op->params.obj_owner = s->owner;
   del_op->params.bucket_owner = s->bucket_owner.id;
   del_op->params.marker_version_id = version_id;
+  del_op->params.null_verid = (instance == "null");
   del_op->params.last_mod_time_match = object.get_last_mod_time();
   del_op->params.if_match = object.get_if_match();
   del_op->params.size_match = object.get_size_match();
@@ -10639,22 +10707,29 @@ void RGWPutObjRetention::execute(optional_yield y)
       op_ret = -EIO;
       return;
     }
-    if (ceph::real_clock::to_time_t(obj_retention.get_retain_until_date()) < ceph::real_clock::to_time_t(old_obj_retention.get_retain_until_date())) {
-      if (old_obj_retention.get_mode().compare("GOVERNANCE") != 0 || !bypass_perm || !bypass_governance_mode) {
-	  s->err.message = "proposed retain-until date shortens an existing retention period and governance bypass check failed";
-        op_ret = -EACCES;
-        return;
+    const auto old_until = ceph::real_clock::to_time_t(old_obj_retention.get_retain_until_date());
+    // an expired retention no longer restricts changes
+    if (old_until > ceph_clock_now()) {
+      const bool bypass = bypass_perm && bypass_governance_mode;
+      if (ceph::real_clock::to_time_t(obj_retention.get_retain_until_date()) < old_until) {
+        if (old_obj_retention.get_mode() != "GOVERNANCE" || !bypass) {
+          s->err.message = "proposed retain-until date shortens an existing retention period and governance bypass check failed";
+          op_ret = -EACCES;
+          return;
+        }
       }
-    } else if (old_obj_retention.get_mode() == obj_retention.get_mode()) {
-      // ok if retention mode doesn't change
-    } else if (obj_retention.get_mode() == "GOVERNANCE") {
-      s->err.message = "can't change retention mode from COMPLIANCE to GOVERNANCE";
-      op_ret = -EACCES;
-      return;
-    } else if (!bypass_perm || !bypass_governance_mode) {
-      s->err.message = "can't change retention mode from GOVERNANCE without governance bypass";
-      op_ret = -EACCES;
-      return;
+      if (old_obj_retention.get_mode() != obj_retention.get_mode()) {
+        if (obj_retention.get_mode() == "GOVERNANCE") {
+          s->err.message = "can't change retention mode from COMPLIANCE to GOVERNANCE";
+          op_ret = -EACCES;
+          return;
+        }
+        if (!bypass) {
+          s->err.message = "can't change retention mode from GOVERNANCE without governance bypass";
+          op_ret = -EACCES;
+          return;
+        }
+      }
     }
   }
 
@@ -10917,6 +10992,7 @@ void RGWPutBucketPublicAccessBlock::execute(optional_yield y)
   } catch (RGWXMLDecoder::err &err) {
     ldpp_dout(this, 5) << "unexpected xml:" << err << dendl;
     op_ret = -ERR_MALFORMED_XML;
+    s->err.message = err.what();
     return;
   }
 
@@ -11055,6 +11131,25 @@ void RGWPutBucketEncryption::execute(optional_yield y)
   } catch (RGWXMLDecoder::err& err) {
     ldpp_dout(this, 5) << "unexpected xml:" << err << dendl;
     op_ret = -ERR_MALFORMED_XML;
+    return;
+  }
+  if (!bucket_encryption_conf.kms_master_key_id().empty() &&
+      bucket_encryption_conf.sse_algorithm() != "aws:kms") {
+    s->err.message = "KMSMasterKeyID is not applicable if SSEAlgorithm is not aws:kms";
+    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+    op_ret = -EINVAL;
+    return;
+  }
+
+  // a bucket logging target must not have default encryption: PutBucketLogging
+  // refuses such a target, and records for an encrypted target are dropped
+  if (!bucket_encryption_conf.sse_algorithm().empty() &&
+      rgw::bucketlogging::is_logging_target(this, s->bucket->get_attrs())) {
+    ldpp_dout(this, 1) << "ERROR: bucket '" << s->bucket->get_key()
+      << "' is a bucket logging target and cannot be configured with encryption" << dendl;
+    s->err.message = fmt::format("Bucket '{}' is a bucket logging target and cannot be configured with encryption",
+                                 s->bucket->get_name());
+    op_ret = -EINVAL;
     return;
   }
 

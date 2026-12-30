@@ -2,12 +2,11 @@
   "extends": "../tsconfig.json",
   "exclude": [],
   "include": [
-    "**/*.ts",
-    "plugins/index.js"
+    "**/*.ts"
   ],
   "compilerOptions": {
-    "module": "commonjs",
-    "moduleResolution": "node",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
     "typeRoots": [
       "../node_modules",
       "../node_modules/@types"

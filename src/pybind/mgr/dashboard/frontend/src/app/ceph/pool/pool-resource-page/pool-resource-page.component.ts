@@ -23,6 +23,7 @@ import {
 } from '../pool';
 import { PoolStat, PoolStats } from '../pool-stat';
 import { PoolOverviewModel } from '~/app/shared/models/pool-overview.model';
+import { ENABLED_DISABLED_LABELS } from '~/app/shared/constants/app.constants';
 
 type PoolResourceResult = [Pool, RbdConfigurationEntry[], ErasureCodeProfile[], Pool[]];
 type RatePoint = [number, number] | number;
@@ -244,6 +245,17 @@ export class PoolResourcePageComponent implements OnInit, OnDestroy {
         values: mapPoolApplications(poolData.application_metadata || []),
         type: 'tags'
       },
+      ...(poolData.type === PoolType.ERASURE
+        ? [
+            {
+              label: $localize`EC optimizations`,
+              helperText: $localize`Enables performance and capacity optimizations for this erasure-coded pool. Cannot be disabled once set.`,
+              value: (poolData.flags_names || '').includes('ec_optimizations')
+                ? ENABLED_DISABLED_LABELS.enabled
+                : ENABLED_DISABLED_LABELS.disabled
+            }
+          ]
+        : []),
       {
         label: $localize`PG Status`,
         value: transformPgStatus(poolData.pg_status)

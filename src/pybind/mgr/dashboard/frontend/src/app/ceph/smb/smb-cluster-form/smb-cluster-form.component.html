@@ -46,18 +46,20 @@
             }
           </ng-template>
         </div>
-        <!-- Client Compatibility -->
-        <div class="form-item">
-          <cds-checkbox
-            id="client_compat"
-            formControlName="client_compat"
-            i18n
-            >macOS Compatibility
-          </cds-checkbox>
-          <cd-help-text i18n>
-            Enable macOS-specific SMB compatibility features (AAPL extensions, fruit VFS module).
-          </cd-help-text>
-        </div>
+        <!-- Client Compatibility (CephFS only) -->
+        @if (isCephfs) {
+          <div class="form-item">
+            <cds-checkbox
+              id="client_compat"
+              formControlName="client_compat"
+              i18n
+              >macOS Compatibility
+            </cds-checkbox>
+            <cd-help-text i18n>
+              Enable macOS-specific SMB compatibility features (AAPL extensions, fruit VFS module).
+            </cd-help-text>
+          </div>
+        }
         <!-- Auth Mode -->
         <div class="form-item">
           <cds-select
@@ -282,7 +284,7 @@
                   value="label"
                   i18n
                 >
-                  Labels
+                  Label
                 </option>
               </cds-select>
             </div>
@@ -292,16 +294,15 @@
                 <div class="form-item">
                   <cds-combo-box
                     cdComboBoxSearchReset
-                    type="multi"
+                    type="single"
                     selectionFeedback="top-after-reopen"
                     label="Label"
                     formControlName="label"
                     id="label"
-                    placeholder="Select labels..."
+                    placeholder="Select a label..."
                     [appendInline]="true"
                     [items]="data.labels"
                     i18n-placeholder
-                    (selected)="multiSelector($event, 'label')"
                     [invalid]="smbForm.controls.label.invalid && smbForm.controls.label.dirty"
                     [invalidText]="labelError"
                     cdRequiredField="Label"
@@ -334,7 +335,7 @@
                     i18n-placeholder
                     [appendInline]="true"
                     [items]="data.hosts"
-                    (selected)="multiSelector($event, 'hosts')"
+                    (selected)="multiSelector($event)"
                     i18n
                   >
                     <cds-dropdown-list></cds-dropdown-list>

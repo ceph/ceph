@@ -4,6 +4,10 @@
  ceph-volume -- Ceph OSD deployment and inspection tool
 =======================================================
 
+.. meta::
+   :description: The ceph-volume subcommands inventory, lvm and simple, with usage and options to list devices, create and activate OSDs, move BlueFS data, zap volumes and scan legacy OSDs.
+   :ceph-page-type: reference
+
 .. program:: ceph-volume
 
 Synopsis

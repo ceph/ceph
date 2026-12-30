@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Lifecycle transition, cloud restore, `radosgw-admin object rewrite`,
+          `radosgw-admin bucket rewrite` and multisite sync of a bucket between zones
+          no longer add the bucket's default object lock retention to an object that
+          has none. Previously they could lock an object, or its replica in another
+          zone, that was uploaded before the bucket had a default retention. See
+          [issue 83192](https://tracker.ceph.com/issues/83192).

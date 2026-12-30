@@ -1547,7 +1547,7 @@ void CInode::store_backtrace(CInodeCommitOperations &op, int op_prio,
   _store_backtrace(op.ops_vec, op.bt, op_prio, ignore_old_pools);
 }
 
-void CInode::_stored_backtrace(int r, version_t v, Context *fin)
+int CInode::_stored_backtrace(int r, version_t v, Context *fin)
 {
   if (r == -ENOENT) {
     const int64_t pool = get_backtrace_pool();
@@ -1575,7 +1575,7 @@ void CInode::_stored_backtrace(int r, version_t v, Context *fin)
     mdcache->mds->handle_write_error(r);
     if (fin)
       fin->complete(r);
-    return;
+    return r;
   }
 
   dout(10) << __func__ << " v " << v <<  dendl;
@@ -1585,6 +1585,45 @@ void CInode::_stored_backtrace(int r, version_t v, Context *fin)
     clear_dirty_parent();
   if (fin)
     fin->complete(0);
+  return 0;
+}
+
+/*
+ * LogSegment::try_to_expire() writes the backtrace to the old pools apart
+ * from the one in the inode's own pool.  Such a write only drops its pin:
+ * dirty parent is cleared by the write to the inode's own pool, which may
+ * still be in flight, and scrub passes a missing backtrace there only while
+ * the inode is dirty parent.  Like _stored_backtrace(), returns 0 for an
+ * ENOENT from a deleted pool, else r.
+ */
+int CInode::_stored_old_pool_backtrace(int r, int64_t pool)
+{
+  if (r == -ENOENT) {
+    bool exists = mdcache->mds->objecter->with_osdmap(
+        [pool](const OSDMap &osd_map) {
+          return osd_map.have_pg_pool(pool);
+        });
+    if (!exists) {
+      dout(4) << __func__ << " got ENOENT: old pool " << pool
+	      << " was deleted beneath us!" << dendl;
+      r = 0;
+    }
+  }
+
+  if (r < 0) {
+    dout(1) << "store backtrace in old pool " << pool << " error " << r
+	    << dendl;
+    mdcache->mds->clog->error() << "failed to store backtrace on ino "
+				<< ino() << " object"
+				<< ", pool " << pool
+				<< ", errno " << r;
+    mdcache->mds->handle_write_error(r);
+    return r;
+  }
+
+  dout(10) << __func__ << " pool " << pool << dendl;
+  auth_unpin(this);
+  return 0;
 }
 
 void CInode::fetch_backtrace(Context *fin, bufferlist *backtrace)

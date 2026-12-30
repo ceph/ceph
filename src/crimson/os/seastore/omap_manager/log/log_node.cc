@@ -1,5 +1,6 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 smarttab
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -18,12 +19,8 @@ void delta_t::replay(LogKVNodeLayout &l) {
   } else if (op == op_t::ADD_DUP_ADDR) {
     l.set_dup_head(prev);
   } else if (op == op_t::INIT) {
-    l.set_last_pos(0); 
-    l.set_size(0);
-    l.set_prev_node(L_ADDR_NULL);
-    l.set_reserved_len(0);
-    l.set_reserved_size(0);
-    l.init_bitmap();
+    // as LogNode::set_init_vars() applies it
+    l.init_vars();
   } else if (op == op_t::REMOVE) {
     d_bitmap_t bitmap;
     auto biter = val.cbegin();
@@ -40,63 +37,50 @@ void LogNode::append_multi_block_kv(Transaction &t, const std::string &key,
   _append_multi_block_kv(key, val, idx);
 }
 
+// A changed LogNode has its own buffer (see the copy constructor), so each
+// change below goes into the buffer at once; while the node is changed in a
+// transaction, it is also recorded for the journal.
+
 void LogNode::append_kv(Transaction &t, const std::string &key,
     const ceph::bufferlist &val) {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    journal_append(key, val, p);
-    return;
+  if (auto p = maybe_get_delta_buffer()) {
+    p->insert_append(key, val);
   }
   append(key, val);
-
 }
 
 void LogNode::overwrite_kv(Transaction &t, const std::string &key,
     const ceph::bufferlist &val) {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    int gap = ow_gap_from_last_entry(key.size(), val.length());
-    journal_overwrite(key, val, p);
-    if (gap > 0) {
-      reserved_len += gap;
-    }
-    return;
+  if (auto p = maybe_get_delta_buffer()) {
+    p->insert_overwrite(key, val);
   }
   overwrite(key, val);
 }
 
 void LogNode::set_prev_addr(laddr_t l) {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    journal_append_prev_addr(l, p);
-    return;
+  if (auto p = maybe_get_delta_buffer()) {
+    p->insert_prev_addr(l);
   }
   set_prev_node(l);
 }
 
 void LogNode::set_dup_head_addr(laddr_t l) {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    journal_append_dup_head_addr(l, p);
-    return;
+  if (auto p = maybe_get_delta_buffer()) {
+    p->insert_dup_head_addr(l);
   }
   set_dup_head(l);
 }
 
 void LogNode::set_init_vars() {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    journal_append_init(p);
-    return;
+  if (auto p = maybe_get_delta_buffer()) {
+    p->insert_init();
   }
   init_vars();
 }
 
 void LogNode::append_remove(ceph::bufferlist bl) {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    journal_append_remove(p, bl);
-    return;
+  if (auto p = maybe_get_delta_buffer()) {
+    p->insert_remove(bl);
   }
   d_bitmap_t bitmap;
   auto biter = bl.cbegin();
@@ -105,22 +89,11 @@ void LogNode::append_remove(ceph::bufferlist bl) {
 }
 
 bool LogNode::is_removable() {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    auto ret = p->get_latest_d_bitmap();
-    if (ret) {
-      d_bitmap_t bitmap;
-      auto biter = (*ret).cbegin();
-      decode(bitmap, biter);
-      return bitmap.is_all_set(get_size() + get_reserved_size());
-    }
-  }
-  auto bitmap = get_d_bitmap();
-  return bitmap.is_all_set(get_size());
+  return get_d_bitmap().is_all_set(get_size());
 }
 
 void LogNode::set_cur_bitmap(uint32_t begin, uint32_t end) {
-  d_bitmap_t bitmap = get_live_bitmap();
+  d_bitmap_t bitmap = get_d_bitmap();
   bitmap.set_bitmap_range(begin, end);
   bufferlist bl;
   encode(bitmap, bl);
@@ -131,17 +104,6 @@ void LogNode::set_bitmap(d_bitmap_t map) {
   bufferlist bl;
   encode(map, bl);
   append_remove(bl);
-}
-
-d_bitmap_t LogNode::get_live_bitmap() const {
-  d_bitmap_t bitmap = get_d_bitmap();
-  if (auto p = maybe_get_delta_buffer()) {
-    if (auto ret = p->get_latest_d_bitmap()) {
-      auto it = (*ret).cbegin();
-      decode(bitmap, it);
-    }
-  }
-  return bitmap;
 }
 
 void LogNode::list(const std::optional<std::string> &first,
@@ -220,9 +182,7 @@ bool LogNode::remove_entry(std::string_view key)
 
 void LogNode::remove_last_entry()
 {
-  // appends journaled in this transaction are counted in reserved_size,
-  // not in get_size(), until the delta is applied
-  const uint32_t size = get_size() + get_reserved_size();
+  const uint32_t size = get_size();
   assert(size > 0);
   set_cur_bitmap(size - 1, size - 1);
 }
@@ -233,7 +193,7 @@ bool LogNode::log_less_than(std::string_view str) const
     return false;
   }
   // the live log keys of a node are in order, so a live last key is enough
-  d_bitmap_t bitmap = get_live_bitmap();
+  d_bitmap_t bitmap = get_d_bitmap();
   std::string_view last_key = iter_rbegin()->get_key_view();
   if (!bitmap.is_set(get_size() - 1) && is_log_key(last_key)) {
     return last_key < str;
@@ -267,19 +227,13 @@ bool LogNode::log_has_larger_than(std::string_view str) const
 
 bool LogNode::can_ow()
 {
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    auto ret = p->get_latest_write_delta();
-    if (ret && (*ret).key == get_ow_key()) {
-      return true;
-    } else if (ret && (*ret).key != get_ow_key()) {
-      return false;
-    }
+  // The newest entry must be a live _fastinfo: overwriting a removed one
+  // would leave the new entry removed.
+  const uint32_t size = get_size();
+  if (size == 0 || get_d_bitmap().is_set(size - 1)) {
+    return false;
   }
-  if (is_ow_key(get_last_key())) {
-    return true;
-  }
-  return false;
+  return is_ow_key(get_last_key());
 }
 
 int LogKVNodeLayout::_ow_gap_from_last_entry(const size_t key, const size_t val)
@@ -291,11 +245,6 @@ int LogKVNodeLayout::_ow_gap_from_last_entry(const size_t key, const size_t val)
     - get_entry_size(last.key_len, last.val_len);
 }
 
-void LogKVNodeLayout::journal_append_remove(
-  delta_buffer_t *recorder, 
-  ceph::bufferlist bl) {
-  recorder->insert_remove(bl);
-}
 
 bool LogNode::expect_overflow(const std::string &key,
   size_t vsize, bool can_ow) {
@@ -303,39 +252,23 @@ bool LogNode::expect_overflow(const std::string &key,
   if (can_ow) { 
     // Reserve only the additional space required by the overwrite.
     int gap = ow_gap_from_last_entry(ksize, vsize);
-    return gap > 0 &&
-      free_space() < static_cast<size_t>(gap) + reserved_len;
-  } else if (get_size() + reserved_size + 1 > d_bitmap_t::MAX_ENTRY) {
+    return gap > 0 && free_space() < static_cast<size_t>(gap);
+  } else if (get_size() + 1 > d_bitmap_t::MAX_ENTRY) {
     return true;
   } else if (is_ow_key(key) && !can_ow) {
     // guess there is enough space to store further entry in this node.
     // this makes sure that the last entry of this node is non-ow entry,
     // leading to reducing garbage collection for _fastinfo
-    size_t next_expected_size = get_entry_size(ksize, vsize) + reserved_len;
-    return free_space() < 
-      get_entry_size(ksize, vsize) + reserved_len + next_expected_size;
+    size_t next_expected_size = get_entry_size(ksize, vsize);
+    return free_space() < get_entry_size(ksize, vsize) + next_expected_size;
   }
-  return free_space() < get_entry_size(ksize, vsize) + reserved_len;
+  return free_space() < get_entry_size(ksize, vsize);
 }
 
+// The space an overwrite of the newest entry (the _fastinfo) by an entry of
+// this size needs in addition to the entry it replaces; 0 if it needs none.
 int LogNode::ow_gap_from_last_entry(const size_t key, const size_t val) {
-  int gap = 0;
-  auto p = maybe_get_delta_buffer();
-  if (p) {
-    auto ret = p->get_latest_write_delta();
-    if (ret && (*ret).key == get_ow_key()) {
-      auto old_size = get_entry_size((*ret).key.size(), (*ret).val.length());
-      auto new_size = get_entry_size(key, val);
-      if (new_size > old_size) {
-        gap = new_size - old_size;
-      }
-    } else {
-      gap = _ow_gap_from_last_entry(key, val);
-    }
-  } else {
-    gap = _ow_gap_from_last_entry(key, val);
-  }
-  return gap;
+  return std::max(_ow_gap_from_last_entry(key, val), 0);
 }
 
 LogNode::range_t LogNode::has_between(const std::optional<std::string>& start,

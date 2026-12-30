@@ -54,6 +54,8 @@ private:
   interval_set<uint64_t> debug_inflight;
 
   std::atomic<bool> io_since_flush = {false};
+  enum class sort_io_t : uint8_t { AUTO, ON, OFF };
+  std::atomic<sort_io_t> sort_io_mode = {sort_io_t::AUTO};  ///< bdev_sort_io
   ceph::mutex flush_mutex = ceph::make_mutex("KernelDevice::flush_mutex");
 
   std::unique_ptr<io_queue_t> io_queue;
@@ -101,6 +103,7 @@ private:
 
   int _aio_start();
   void _aio_stop();
+  void _update_sort_io(const ConfigProxy& conf);
 
   void _discard_update_threads(bool discard_stop = false);
   void _discard_stop();

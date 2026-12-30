@@ -94,11 +94,11 @@ The ``app_id`` in the condition above must match the 'aud' claim of the incoming
 
 An example of a policy that uses the 'sub' claim in the condition is of the form::
 
-    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Federated\":[\"arn:aws:iam:::oidc-provider/<URL of IDP>\"]},\"Action\":[\"sts:AssumeRoleWithWebIdentity\"],\"Condition\":{\"StringEquals\":{\"<URL of IDP> :sub\":\"<sub>\"\}\}\}\]\}"
+    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Federated\":[\"arn:aws:iam:::oidc-provider/<URL of IDP>\"]},\"Action\":[\"sts:AssumeRoleWithWebIdentity\"],\"Condition\":{\"StringEquals\":{\"<URL of IDP>:sub\":\"<sub>\"}}}]}"
 
 Similarly, an example of a policy that uses 'azp' claim in the condition is of the form::
 
-    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Federated\":[\"arn:aws:iam:::oidc-provider/<URL of IDP>\"]},\"Action\":[\"sts:AssumeRoleWithWebIdentity\"],\"Condition\":{\"StringEquals\":{\"<URL of IDP> :azp\":\"<azp>\"\}\}\}\]\}"
+    "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Federated\":[\"arn:aws:iam:::oidc-provider/<URL of IDP>\"]},\"Action\":[\"sts:AssumeRoleWithWebIdentity\"],\"Condition\":{\"StringEquals\":{\"<URL of IDP>:azp\":\"<azp>\"}}}]}"
 
 A shadow user is created corresponding to every federated user. The user ID is derived from the ``sub`` field of the incoming web token.
 The user is created in a separate namespace ``oidc`` such that the user ID doesn't clash with any other user IDs in RGW. The format of the user ID
@@ -157,11 +157,12 @@ Clients must request new temporary credentials.
 Examples
 ========
 
-#. In order to get the example to work, make sure that the user ``TESTER`` has the ``roles`` capability assigned:
+#. In order to get the example to work, make sure that the user ``TESTER`` has
+   the ``roles`` and ``oidc-provider`` capabilities assigned:
 
    .. prompt:: bash #
 
-    radosgw-admin caps add --uid="TESTER" --caps="roles=*"
+    radosgw-admin caps add --uid="TESTER" --caps="roles=*;oidc-provider=*"
 
 #. The following is an example of the AssumeRole API call, which shows steps to create a role, assign a policy to it
    (that allows access to S3 resources), assuming a role to get temporary credentials and accessing S3 resources using

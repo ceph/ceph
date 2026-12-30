@@ -145,6 +145,16 @@ describe('CephfsMirroringFsMirrorPathsComponent', () => {
     const snapshotScheduleServiceMock = {
       getSnapshotSchedule: jest.fn(),
       parseScheduleCopy: jest.fn((schedule: string) => schedule),
+      buildRetentionPolicyParam: jest.fn((retention?: Record<string, number> | string | null) => {
+        if (!retention || typeof retention === 'string') {
+          return null;
+        }
+        const retentionPolicy = Object.entries(retention)
+          .filter(([, interval]) => interval !== null && interval !== undefined)
+          .map(([frequency, interval]) => `${interval}-${frequency}`)
+          .join('|');
+        return retentionPolicy || null;
+      }),
       delete: jest.fn()
     };
 
@@ -896,7 +906,7 @@ describe('CephfsMirroringFsMirrorPathsComponent', () => {
           schedule: '1h',
           start: '2024-01-01T00:00:00Z',
           fs: 'test-fs',
-          retentionPolicy: undefined,
+          retentionPolicy: null,
           subvol: undefined,
           group: undefined
         });
@@ -1220,23 +1230,6 @@ describe('CephfsMirroringFsMirrorPathsComponent', () => {
       });
     });
 
-    describe('buildRetentionPolicyString', () => {
-      it('should build retention policy string for API delete calls', () => {
-        const result = component['buildRetentionPolicyString']({ h: 24, d: 7 });
-
-        expect(result).toBe('24-h|7-d');
-      });
-
-      it('should return undefined for string retention values', () => {
-        expect(component['buildRetentionPolicyString']('-')).toBeUndefined();
-      });
-
-      it('should return undefined for empty retention', () => {
-        expect(component['buildRetentionPolicyString'](undefined)).toBeUndefined();
-        expect(component['buildRetentionPolicyString']({})).toBeUndefined();
-      });
-    });
-
     describe('buildRetentionCopy', () => {
       it('should build retention copy for hourly retention', () => {
         const retention = { h: 24 };
@@ -1364,6 +1357,7 @@ describe('CephfsMirroringFsMirrorPathsComponent', () => {
     it('should delete snapshot schedules before removing the mirror path', () => {
       const modalService = TestBed.inject(ModalCdsService) as any;
       const snapshotScheduleService = TestBed.inject(CephfsSnapshotScheduleService) as any;
+      const taskWrapper = TestBed.inject(TaskWrapperService) as any;
       snapshotScheduleService.getSnapshotSchedule.mockReturnValue(
         of([
           {
@@ -1377,6 +1371,7 @@ describe('CephfsMirroringFsMirrorPathsComponent', () => {
           }
         ])
       );
+      snapshotScheduleService.buildRetentionPolicyParam.mockReturnValue(null);
       snapshotScheduleService.delete.mockReturnValue(of({}));
       cephfsService.removeMirrorDirectory.mockReturnValue(of({}));
       component.selection = new CdTableSelection([{ path: '/path1' }]);
@@ -1385,16 +1380,76 @@ describe('CephfsMirroringFsMirrorPathsComponent', () => {
       component.removePathModal();
       modalService.show.mock.calls[0][1].submitActionObservable().subscribe();
 
+      expect(snapshotScheduleService.getSnapshotSchedule).toHaveBeenCalledWith(
+        '/path1',
+        'test-fs',
+        true
+      );
+      expect(taskWrapper.wrapTaskAroundCall).toHaveBeenCalledWith(
+        expect.objectContaining({
+          task: expect.objectContaining({
+            name: 'cephfs/snapshot/schedule/delete',
+            metadata: { path: '/volumes/group/subvol/uuid/..' }
+          })
+        })
+      );
       expect(snapshotScheduleService.delete).toHaveBeenCalledWith({
         path: '/volumes/group/subvol/uuid/..',
         schedule: '1h',
         start: '2024-01-01T00:00:00Z',
         fs: 'test-fs',
-        retentionPolicy: undefined,
+        retentionPolicy: null,
         subvol: 'subvol',
         group: 'group'
       });
       expect(cephfsService.removeMirrorDirectory).toHaveBeenCalledWith('test-fs', '/path1');
+    });
+
+    it('should only delete schedules that exactly match the removed path', () => {
+      const modalService = TestBed.inject(ModalCdsService) as any;
+      const snapshotScheduleService = TestBed.inject(CephfsSnapshotScheduleService) as any;
+      snapshotScheduleService.getSnapshotSchedule.mockReturnValue(
+        of([
+          {
+            path: '/data',
+            rel_path: '/data',
+            schedule: '1h',
+            start: '2024-01-01T00:00:00Z',
+            fs: 'test-fs'
+          },
+          {
+            path: '/data/sub',
+            rel_path: '/data/sub',
+            schedule: '1d',
+            start: '2024-01-02T00:00:00Z',
+            fs: 'test-fs'
+          },
+          {
+            path: '/data2',
+            rel_path: '/data2',
+            schedule: '1w',
+            start: '2024-01-03T00:00:00Z',
+            fs: 'test-fs'
+          }
+        ])
+      );
+      snapshotScheduleService.buildRetentionPolicyParam.mockReturnValue(null);
+      snapshotScheduleService.delete.mockReturnValue(of({}));
+      cephfsService.removeMirrorDirectory.mockReturnValue(of({}));
+      component.selection = new CdTableSelection([{ path: '/data' }]);
+      component.fsName = 'test-fs';
+
+      component.removePathModal();
+      modalService.show.mock.calls[0][1].submitActionObservable().subscribe();
+
+      expect(snapshotScheduleService.delete).toHaveBeenCalledTimes(1);
+      expect(snapshotScheduleService.delete).toHaveBeenCalledWith(
+        expect.objectContaining({
+          path: '/data',
+          schedule: '1h'
+        })
+      );
+      expect(cephfsService.removeMirrorDirectory).toHaveBeenCalledWith('test-fs', '/data');
     });
   });
 });

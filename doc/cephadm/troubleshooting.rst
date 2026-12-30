@@ -2,6 +2,10 @@
 Troubleshooting
 ===============
 
+.. meta::
+   :description: Find out why a cephadm command failed or a service stopped running: pause cephadm, read events and logs, fix SSH errors, restore the Monitor quorum, deploy a Manager or OSD by hand, and use gdb.
+   :ceph-page-type: procedure
+
 This section explains how to investigate why a cephadm command failed or why a
 certain service no longer runs properly.
 

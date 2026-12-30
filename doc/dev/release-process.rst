@@ -38,6 +38,7 @@ A hotfix release has a couple differences.
 
 #. Check out the most recent tag. For example, if we're releasing a hotfix on top of 19.2.1, ``git checkout -f -B squid-release tags/v19.2.1``.
 #. ``git cherry-pick -x`` the necessary hotfix commits (Note: only "cherry-pick" must be used).
+#. If the branch has ``ReleaseNotes/generate-release-doc.py``, commit ``ReleaseNotes/next/prelude.yaml`` with the prelude of the hotfix release and ``standard-sentence: false`` (see :ref:`dev-release-notes` for an example). Without this file, the prelude starts with the standard sentence of a backport release. Put the same commit in the RC branch in ``ceph-ci``.
 #. ``git push -f origin squid-release``.
 #. Verify the commits in the hotfix branch:
 
@@ -79,6 +80,14 @@ no longer match what was tested.
 
       git checkout -f -B squid-release private/$BRANCH_NAME
 
+#. Optional: if the release branch has
+   ``ReleaseNotes/generate-release-doc.py``, and the release notes need
+   more text after the standard sentence of the prelude, write the file
+   ``ReleaseNotes/next/prelude.yaml`` (see :ref:`dev-release-notes`). Commit
+   only this file on the release branch. The commit does not change the
+   tested code. Do not open a public pull request for the prelude: it
+   shows the release before the announcement.
+
 #. Push the release branch to ceph-private:
 
    .. prompt:: bash $
@@ -118,6 +127,14 @@ Once QE has determined a stopping point in the working (e.g., ``squid``)
 branch, notify the :doc:`Ceph Release Manager (CRM) <crm>` that the release
 branch is ready so the CRM can freeze the branch under release branch
 protection rules.
+
+The ``release`` command starts the prelude of the release notes with a
+standard sentence, for example "This is the second backport release in the
+Umbrella series." The sentence comes from the version and from the release
+name in ``src/ceph_release``. For more text in the prelude, add the file
+``ReleaseNotes/next/prelude.yaml`` before the build starts. Open a pull
+request against the release branch with only this file. The branch is
+frozen, so the CRM merges the pull request. See :ref:`dev-release-notes`.
 
 2a. Starting the build
 ======================
@@ -196,6 +213,45 @@ Packages take hours to build. Use those hours to create the Release Notes and An
 #. E-mail announcement
 
 See `the Ceph Tracker wiki page that explains how to write the release notes <https://tracker.ceph.com/projects/ceph-releases/wiki/HOWTO_write_the_release_notes>`_.
+
+The developers write the "Notable Changes" as note files in
+``ReleaseNotes/next/``. The step that makes the release tag commit runs
+``ReleaseNotes/generate-release-doc.py release vX.Y.Z``. For a stable
+release ``vX.2.Z``, that command merges the note files and the prelude into
+``ReleaseNotes/release/vX.Y.Z.yaml`` and deletes the note files and the
+prelude file. It starts the prelude with the standard sentence. It writes
+no other file. For a development release or a release candidate, the
+command writes no file, and the notes stay in ``ReleaseNotes/next/`` as a
+preview of the stable release.
+
+The ``import`` and ``changelog`` commands need the tag ``vX.Y.Z``. During
+the build, the tag is only in the private ``ceph-releases`` repository. The
+"push ceph release tag" stage pushes it to ``ceph/ceph``. Run ``import``
+and ``changelog`` after that stage. Before that stage, fetch the tag from
+``ceph-releases`` instead of ``ceph/ceph``.
+
+Make one pull request to ``main``. In its branch, copy the merged note file
+from the tag with the ``import`` command. Make the changelog file
+``ReleaseNotes/changelog/vX.Y.Z.yaml`` from git and the GitHub API with
+the ``changelog`` command. The clone must have the full history, the tag
+of the release and the tag of the previous release. The command needs the
+network. A GitHub token with read access in ``GITHUB_TOKEN`` is optional
+but recommended: without a token, GitHub permits only 60 requests an hour,
+and the command writes a warning. If GitHub asks the command to wait, the
+command waits and tries again. Show the notes and the changelog in
+``doc/releases/`` with the directive ``ceph-release-notes``. In the same
+branch, make the text for the e-mail and the Markdown for the blog from the
+merged note file. These documents show the changelog as the last section.
+See :ref:`dev-release-notes` for the full procedure:
+
+.. prompt:: bash $
+
+   git fetch <remote> main --tags
+   ReleaseNotes/generate-release-doc.py import vX.Y.Z
+   export GITHUB_TOKEN=<token>
+   ReleaseNotes/generate-release-doc.py changelog vX.Y.Z
+   ReleaseNotes/generate-release-doc.py generate ReleaseNotes/release/vX.Y.Z.yaml -f text -o notes.txt
+   ReleaseNotes/generate-release-doc.py generate ReleaseNotes/release/vX.Y.Z.yaml -f md -o notes.md
 
 .. _Signing and Publishing the Build:
 

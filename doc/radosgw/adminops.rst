@@ -4,6 +4,10 @@
  Admin Operations
 ==================
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) Admin Operations REST API and the operations it supports for usage, accounts, users, keys, buckets, capabilities, quotas, rate limits and dedup, with their parameters.
+   :ceph-page-type: reference
+
 An admin API request will be done on a URI that starts with the configurable 'admin'
 resource entry point. Authorization for the admin API duplicates the S3 authorization
 mechanism. Some operations require that the user holds special administrative capabilities.
@@ -838,7 +842,7 @@ Get Account Info
 
 Get account info. Either an ``id`` or a ``name`` must be provided.
 
-:caps: accounts=write
+:caps: accounts=read
 
 Syntax
 ~~~~~~
@@ -1013,7 +1017,7 @@ Remove Account
 ==============
 .. versionadded:: Squid
 
-Remove an existing account. Either ``id``, ``name``, or ``email`` must be provided.
+Remove an existing account. Either ``id`` or ``name`` must be provided.
 
 :caps: accounts=write
 
@@ -1048,13 +1052,6 @@ Request Parameters
 :Description: The name of the account to be removed.
 :Type: String
 :Example: ``account_name``
-:Required: No
-
-``email``
-
-:Description: The email address associated with the account to be removed.
-:Type: String
-:Example: ``foo@bar.com``
 :Required: No
 
 
@@ -1731,7 +1728,7 @@ Request Parameters
 :Example: True [False]
 :Required: No
 
-``secret``
+``secret-key``
 
 :Description: Specify secret key.
 :Type: String
@@ -2884,8 +2881,8 @@ permission. ::
 Get Bucket Rate Limit
 ~~~~~~~~~~~~~~~~~~~~~
 
-To get a rate limit, the user must have ``users`` capability set with ``read``
-permission. ::
+To get a rate limit, the user must have ``ratelimit`` capability set with
+``read`` permission. ::
 
 	GET /{admin}/ratelimit?bucket=<bucket>&ratelimit-scope=bucket
 

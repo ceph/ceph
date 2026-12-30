@@ -4,7 +4,12 @@
  Ceph Object Gateway Swift API
 ===============================
 
-Ceph supports a RESTful API that is compatible with the basic data access model of the `Swift API`_.
+.. meta::
+   :description: Which OpenStack Swift features the Ceph Object Gateway supports, with links to its Swift operations, tutorial, and client examples.
+   :ceph-page-type: reference
+
+The :term:`Ceph Object Gateway` supports a RESTful API that is compatible
+with the basic data access model of the `Swift API`_.
 
 API
 ---
@@ -22,11 +27,8 @@ API
    Python <swift/python>
    Ruby <swift/ruby>
 
-
 Features Support
 ----------------
-
-The following table describes the support status for current Swift functional features:
 
 +---------------------------------+-----------------+----------------------------------------+
 | Feature                         | Status          | Remarks                                |
@@ -73,7 +75,19 @@ The following table describes the support status for current Swift functional fe
 +---------------------------------+-----------------+----------------------------------------+
 | **Object Versioning**           | Partial Support | No support for ``X-History-Location``  |
 +---------------------------------+-----------------+----------------------------------------+
-| **CORS**                        | Not Supported   |                                        |
+| **CORS**                        | Supported       | Set through container metadata         |
 +---------------------------------+-----------------+----------------------------------------+
 
-.. _Swift API: https://developer.openstack.org/api-ref/object-store/index.html
+.. note:: Swift object versioning is off by default. A request that
+   sets ``X-Versions-Location`` on a container fails with HTTP status 412
+   unless :confval:`rgw_swift_versioning_enabled` is ``true``.
+
+Additional Resources
+--------------------
+
+- :ref:`S3 API <radosgw s3>`
+- :ref:`radosgw-keystone`
+- :ref:`radosgw-user-management`
+- :ref:`radosgw-config-ref`
+
+.. _Swift API: https://docs.openstack.org/api-ref/object-store/index.html

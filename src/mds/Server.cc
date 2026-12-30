@@ -2168,10 +2168,17 @@ void Server::journal_and_reply(const MDRequestRef& mdr, CInode *in, CDentry *dn,
 
     mdr->set_queued_next_replay_op();
     mds->queue_one_replay();
-  } else if (mdr->did_early_reply)
+  } else if (mdr->did_early_reply) {
     mds->locker->handle_locks_for_early_reply(mdr.get());
-  else
+    // The MDSs that auth pinned an object for us keep it pinned until we
+    // commit.  The requests and freezes that wait for those auth pins on
+    // other MDSs cannot nudge our log: flush it rather than leave them
+    // waiting for the next tick.
+    if (mdr->is_any_remote_auth_pin())
+      mdlog->flush();
+  } else {
     mdlog->flush();
+  }
 }
 
 void Server::submit_mdlog_entry(LogEvent *le, MDSLogContextBase *fin, const MDRequestRef& mdr,
@@ -10102,6 +10109,16 @@ void Server::_rename_finish(const MDRequestRef& mdr, CDentry *srcdn, CDentry *de
   // did we import srci?  if so, explicitly ack that import that, before we unlock and reply.
 
   ceph_assert(g_conf()->mds_kill_rename_at != 7);
+
+  // A stray that another rank migrated to us (migrate_stray()) loses its
+  // state bits on the way. Set them as prepare_stray_dentry() and
+  // scan_stray_dir() do, so that the stray is evaluated again when it loses
+  // a reference, e.g. when a client closes the unlinked file.
+  if (destdnl->is_primary() && destdn->get_dir()->get_inode()->is_stray()) {
+    destdn->state_set(CDentry::STATE_STRAY);
+    if (in->is_auth() && in->get_inode()->nlink == 0)
+      in->state_set(CInode::STATE_ORPHAN);
+  }
 
   // clean up?
   // evaluate stray before dropping locks to avoid racing with

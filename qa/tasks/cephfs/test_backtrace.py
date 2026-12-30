@@ -182,6 +182,65 @@ class TestBacktrace(CephFSTestCase):
                 self.fail("no backtrace for %s (0x%x)" % (name, ino))
             self.assertEqual(backtrace['ancestors'][0]['dname'], name)
 
+    def _list_inos(self, *dirs):
+        """
+        Map the path of every file under dirs to its inode number.
+        """
+        p = self.mount_a.run_shell(["find", *dirs, "-type", "f",
+                                    "-printf", "%i %p\\n"])
+        files = {}
+        for line in p.stdout.getvalue().splitlines():
+            ino, path = line.split(" ", 1)
+            files[path] = int(ino)
+        return files
+
+    def _check_backtraces(self, files):
+        for path, ino in files.items():
+            backtrace = self.fs.read_backtrace(ino)
+            self.assertEqual(list(reversed(path.split('/'))),
+                             [a['dname'] for a in backtrace['ancestors']],
+                             f"backtrace of {path} ({ino:#x})")
+
+    def test_backtrace_expire_max_inflight(self):
+        """
+        That the backtraces of the inodes created or moved in expiring
+        journal segments are all written when
+        mds_log_expire_backtrace_max_inflight limits how many of those
+        writes are in flight, also when many segments expire together and
+        when the limit is changed or removed at runtime.
+        """
+        nfiles = 50
+
+        # Small segments, so that a journal flush expires many at once.
+        self.config_set('mds', 'mds_log_events_per_segment', 10)
+        self.config_set('mds', 'mds_log_expire_backtrace_max_inflight', 1)
+
+        for d in ["bt_a", "bt_b", "bt_c/sub"]:
+            self.mount_a.create_n_files(f"{d}/file", nfiles)
+        # A moved inode gets its backtrace written again.
+        for i in range(0, nfiles, 5):
+            self.mount_a.run_shell(["mv", f"bt_a/file_{i}",
+                                    f"bt_c/sub/moved_{i}"])
+        self.fs.flush()
+        files = self._list_inos("bt_a", "bt_b", "bt_c")
+        self.assertEqual(len(files), 3 * nfiles)
+        self._check_backtraces(files)
+
+        # Raise the limit, then remove it, with segments to expire.
+        self.config_set('mds', 'mds_log_expire_backtrace_max_inflight', 4)
+        self.mount_a.create_n_files("bt_d/file", nfiles)
+        self.config_set('mds', 'mds_log_expire_backtrace_max_inflight', 0)
+        self.mount_a.create_n_files("bt_e/file", nfiles)
+        self.fs.flush()
+        files = self._list_inos("bt_d", "bt_e")
+        self.assertEqual(len(files), 2 * nfiles)
+        self._check_backtraces(files)
+
+        # The MDS still serves requests and trims its journal.
+        self.mount_a.run_shell(["touch", "bt_a/after"])
+        self.fs.flush()
+        self._check_backtraces(self._list_inos("bt_a"))
+
     def test_backtrace_flush_on_deleted_data_pool(self):
         """
         that the MDS does not go read-only when handling backtrace update errors
@@ -207,3 +266,57 @@ class TestBacktrace(CephFSTestCase):
         # quick test to check if the mds has handled backtrace update failure
         # on the deleted data pool without going read-only.
         self.mount_a.run_shell(["mkdir", "dir_y"])
+
+    def test_backtrace_flush_on_pool_deleted_from_osdmap(self):
+        """
+        That the MDS does not go read-only when a data pool is deleted from
+        the OSD map while the segment of an inode that has its backtrace
+        there is still to expire, whether that pool is an old pool of the
+        inode or its own pool, and that the backtraces in the pools that
+        are left are written.
+        """
+        data_pool = self.fs.get_data_pool_name()
+        deleted_pool = data_pool + '_deleted'
+        kept_pool = data_pool + '_kept'
+        self.fs.add_data_pool(deleted_pool)
+        self.fs.add_data_pool(kept_pool)
+        deleted_pool_id = self.fs.mon_manager.get_pool_num(deleted_pool)
+        kept_pool_id = self.fs.mon_manager.get_pool_num(kept_pool)
+
+        # own_pool_file: in deleted_pool, old pool: data_pool.
+        # old_pool_file: in kept_pool, old pools: data_pool and deleted_pool.
+        self.mount_a.run_shell(["mkdir", "dir_d"])
+        self.mount_a.setfattr("dir_d", "ceph.dir.layout.pool", deleted_pool)
+        self.mount_a.run_shell(["touch", "dir_d/own_pool_file",
+                                "dir_d/old_pool_file"])
+        self.mount_a.setfattr("dir_d/old_pool_file", "ceph.file.layout.pool",
+                              kept_pool)
+        self.mount_a.run_shell(["setfattr", "-x", "ceph.dir.layout", "dir_d"])
+        own_ino = self.mount_a.path_to_ino("dir_d/own_pool_file")
+        old_ino = self.mount_a.path_to_ino("dir_d/old_pool_file")
+
+        # The segments are still to expire: no backtrace written yet.
+        for ino in (own_ino, old_ino):
+            with self.assertRaises(ObjectNotFound):
+                self.fs.read_backtrace(ino, pool=data_pool)
+        with self.assertRaises(ObjectNotFound):
+            self.fs.read_backtrace(old_ino, pool=kept_pool)
+
+        self.run_ceph_cmd("fs", "rm_data_pool", self.fs.name, deleted_pool)
+        self.run_ceph_cmd("osd", "pool", "rm", deleted_pool, deleted_pool,
+                          "--yes-i-really-really-mean-it")
+
+        # The writes to deleted_pool get ENOENT.  A read-only MDS never
+        # finishes the flush.
+        self.fs.rank_tell(["flush", "journal"], timeoutcmd=120)
+
+        # The backtraces in the pools that are left point at the pool of
+        # each inode, and the MDS still serves requests and trims its journal.
+        self.assertEqual(self.fs.read_backtrace(own_ino, pool=data_pool)['pool'],
+                         deleted_pool_id)
+        for pool in (data_pool, kept_pool):
+            self.assertEqual(
+                self.fs.read_backtrace(old_ino, pool=pool)['pool'],
+                kept_pool_id)
+        self.mount_a.run_shell(["mkdir", "dir_after"])
+        self.fs.rank_tell(["flush", "journal"], timeoutcmd=120)

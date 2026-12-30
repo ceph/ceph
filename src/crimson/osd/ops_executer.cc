@@ -515,6 +515,32 @@ OpsExecuter::call_errorator::future<> OpsExecuter::do_assert_ver(
   return seastar::now();
 }
 
+// as the classic PrimaryLogPG::get_internal_versions{,_v2}()
+OpsExecuter::call_errorator::future<> OpsExecuter::do_get_internal_versions(
+  OSDOp& osd_op,
+  const ObjectState& os,
+  bool v2)
+{
+  if (!os.exists) {
+    return crimson::ct_error::enoent::make();
+  }
+  const pg_pool_t& pool = pg->get_pool();
+  std::map<shard_id_t, eversion_t> versions;
+  if (pool.is_erasure() && (v2 || pg->is_primary())) {
+    versions = os.oi.get_shard_versions(pool);
+  } else if (v2) {
+    versions[shard_id_t::NO_SHARD] = os.oi.version;
+  } else {
+    versions[pg->get_pg_whoami().shard] = os.oi.version;
+  }
+  if (v2) {
+    encode(internal_versions_v2_response_t{versions}, osd_op.outdata);
+  } else {
+    encode(versions, osd_op.outdata);
+  }
+  return seastar::now();
+}
+
 OpsExecuter::list_snaps_iertr::future<> OpsExecuter::do_list_snaps(
   OSDOp& osd_op,
   const ObjectState& os,
@@ -637,6 +663,16 @@ OpsExecuter::do_execute_op(OSDOp& osd_op)
     "handling op {} on object {}",
     ceph_osd_op_name(osd_op.op.op),
     get_target());
+  // alter a -1 truncate to a 0 truncate, taken from
+  // PrimaryLogPG::do_osd_ops(). cephfs sends truncate_seq 1 and
+  // truncate_size -1 for a file that was never truncated.
+  if (ceph_osd_op& op = osd_op.op;
+      ceph_osd_op_uses_extent(op.op) &&
+      op.extent.truncate_seq == 1 &&
+      op.extent.truncate_size == (-1ULL)) {
+    op.extent.truncate_size = 0;
+    op.extent.truncate_seq = 0;
+  }
   // Best-effort capacity gate (failsafe): drop data-allocating ops before a
   // transaction is created if the store that will receive the write is full.
   // This is Crimson's analog to classic's osd_failsafe_full_ratio check
@@ -665,9 +701,34 @@ OpsExecuter::do_execute_op(OSDOp& osd_op)
   return do_execute_op_body(osd_op);
 }
 
+namespace {
+constexpr bool is_pure_data_or_read_op(uint16_t op) {
+  switch (op) {
+  case CEPH_OSD_OP_READ:
+  case CEPH_OSD_OP_SYNC_READ:
+  case CEPH_OSD_OP_SPARSE_READ:
+  case CEPH_OSD_OP_CHECKSUM:
+  case CEPH_OSD_OP_CMPEXT:
+  case CEPH_OSD_OP_STAT:
+  case CEPH_OSD_OP_WRITE:
+  case CEPH_OSD_OP_WRITEFULL:
+  case CEPH_OSD_OP_APPEND:
+  case CEPH_OSD_OP_ZERO:
+  case CEPH_OSD_OP_TRUNCATE:
+  case CEPH_OSD_OP_SETALLOCHINT:
+    return true;
+  default:
+    return false;
+  }
+}
+} // anonymous namespace
+
 OpsExecuter::interruptible_errorated_future<OpsExecuter::osd_op_errorator>
 OpsExecuter::do_execute_op_body(OSDOp& osd_op)
 {
+  if (!is_pure_data_or_read_op(osd_op.op.op)) {
+    attr_cache_fast_path = false;
+  }
   switch (const ceph_osd_op& op = osd_op.op; op.op) {
 
   case CEPH_OSD_OP_SYNC_READ:
@@ -741,6 +802,12 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       return backend.append(os, osd_op, txn, *osd_op_params, delta_stats);
     });
+  case CEPH_OSD_OP_TRIMTRUNC:
+    // a trimtrunc is a truncate to truncate_size, taken from
+    // PrimaryLogPG::do_osd_ops(). the mds sends it for every object of a
+    // file it truncates (Filer::truncate()).
+    osd_op.op.extent.offset = osd_op.op.extent.truncate_size;
+    [[fallthrough]];
   case CEPH_OSD_OP_TRUNCATE:
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       // FIXME: rework needed. Move this out to do_write_op(), introduce
@@ -898,6 +965,14 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     return do_read_op([this, &osd_op](auto&, const auto& os) {
       return do_assert_ver(osd_op, os);
     });
+  case CEPH_OSD_OP_GET_INTERNAL_VERSIONS:
+    return do_read_op([this, &osd_op](auto&, const auto& os) {
+      return do_get_internal_versions(osd_op, os, false);
+    });
+  case CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2:
+    return do_read_op([this, &osd_op](auto&, const auto& os) {
+      return do_get_internal_versions(osd_op, os, true);
+    });
   case CEPH_OSD_OP_LIST_SNAPS:
     return do_snapset_op([this, &osd_op](const auto &os, const auto &ss) {
       return do_list_snaps(osd_op, os, ss);
@@ -1036,11 +1111,16 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
     }
 
     obc->ssc->exists = true;
+    pending_meta_attrs_t* pending_attrs = nullptr;
+    if (attr_cache_fast_path && !cloning_ctx && !rollback_to) {
+      pending_attrs = &osd_op_params->pending_meta_attrs.emplace();
+    }
     pg->get_backend().set_metadata(
       obc->obs.oi.soid,
       obc->obs.oi,
       obc->obs.oi.soid.is_head() ? &(obc->ssc->snapset) : nullptr,
-      txn);
+      txn,
+      pending_attrs);
   } else {
     // reset cached ObjectState without enforcing eviction
     obc->obs.oi = object_info_t(obc->obs.oi.soid);

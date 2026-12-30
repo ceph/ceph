@@ -3,6 +3,10 @@
 Disaster recovery
 =================
 
+.. meta::
+   :description: Respond to CephFS data pool and metadata damage: find the files affected by lost data pool PGs with cephfs-data-scan, and list or remove damaged dentries with first-damage.py.
+   :ceph-page-type: procedure
+
 Metadata damage and repair
 --------------------------
 
@@ -101,7 +105,9 @@ Using first-damage.py
    
    .. prompt:: bash #
 
-      cephfs-journal-tool --rank=<fs_name>:0 journal reset --yes-i-really-mean-it
+      cephfs-journal-tool --rank=<fs_name>:0 journal reset [--yes-i-really-really-mean-it]
+
+   The command is refused unless ``--yes-i-really-really-mean-it`` is passed.
 
 #. Run ``first-damage.py`` to list damaged dentries:
 

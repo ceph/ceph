@@ -4,6 +4,10 @@
  ceph-clsinfo -- show class object information
 ===============================================
 
+.. meta::
+   :description: Synopsis and options of ceph-clsinfo, which prints the name, version and architecture of the object class in a given file.
+   :ceph-page-type: reference
+
 .. program:: ceph-clsinfo
 
 Synopsis

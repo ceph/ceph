@@ -4,6 +4,10 @@
  Role
 ======
 
+.. meta::
+   :description: The radosgw-admin role commands and REST API calls that create, get, list, update and delete Ceph Object Gateway (RGW) roles, their trust and permission policies, and role tags.
+   :ceph-page-type: reference
+
 A role is similar to a user. It has permission policies attached to it that
 determine what it can do and what it cannot do. A role can be assumed by any
 identity that needs it. When a user assumes a role, a set of
@@ -19,7 +23,7 @@ Create a Role
 
 To create a role, run a command of the following form::
 
-	radosgw-admin role create --role-name={role-name} [--path="{path to the role}"] [--assume-role-policy-doc={trust-policy-document}]
+	radosgw-admin role create --role-name={role-name} [--path="{path to the role}"] --assume-role-policy-doc={trust-policy-document}
 
 Request Parameters
 ~~~~~~~~~~~~~~~~~~
@@ -236,7 +240,7 @@ List Permission Policy Names attached to a Role
 
 To list the names of permission policies attached to a role, execute the following::
 
-	radosgw-admin role policy get --role-name={role-name}
+	radosgw-admin role policy list --role-name={role-name}
 
 Request Parameters
 ~~~~~~~~~~~~~~~~~~

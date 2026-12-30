@@ -4,6 +4,10 @@
  ceph-monstore-tool -- ceph monstore manipulation tool
 ======================================================
 
+.. meta::
+   :description: The ceph-monstore-tool commands that extract cluster maps and keys from an offline Monitor store, copy or rebuild the store, dump Paxos transactions, and replay trace files.
+   :ceph-page-type: reference
+
 .. program:: ceph-monstore-tool
 
 Synopsis

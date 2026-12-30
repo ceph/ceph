@@ -548,6 +548,9 @@ Useful Queries
   # Average read latency of each image, in nanoseconds
   rate(ceph_rbd_read_latency_sum[30s]) / rate(ceph_rbd_read_latency_count[30s])
 
+  # Average write latency of each image, in nanoseconds
+  rate(ceph_rbd_write_latency_sum[30s]) / rate(ceph_rbd_write_latency_count[30s])
+
 
 Hardware Monitoring
 ===================

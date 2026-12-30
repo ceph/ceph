@@ -4,6 +4,10 @@
 cephfs-tool
 ===========
 
+.. meta::
+   :description: The cephfs-tool bench command, a standalone C++ libcephfs benchmark that runs without FUSE or kernel client overhead: how to build it, its options and defaults, and example output.
+   :ceph-page-type: reference
+
 ``cephfs-tool`` is a standalone C++ utility designed to interact directly with
 ``libcephfs``. The initial implementation focuses on a ``bench`` command to
 measure library performance. This allows developers and administrators to

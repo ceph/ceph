@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `GetObject` and `HeadObject` requests with `partNumber` now return
+          `206 Partial Content` and a `Content-Range` header, to match AWS S3.
+          Previously they returned `200` without the header, and part downloads with
+          the AWS SDK for Ruby failed. See
+          [issue 83398](https://tracker.ceph.com/issues/83398).

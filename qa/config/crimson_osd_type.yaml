@@ -52,6 +52,11 @@ teuthology:
     - osd-valgrind
     # the monitor refuses 'osd tier add' for a crimson pool
     - cache-tiering
+    # crimson EC pools have the EC optimizations, which keep no hinfo_key
+    - ec-hinfo
+    # crimson supports only the optimized EC, which the clay, lrc, shec and
+    # jerasure cauchy plugins do not have
+    - ec-without-optimizations
   # what crimson lacks for now. teuthology-suite --include-unsupported-yet
   # schedules these jobs too, to find out what has since become available.
   unsupported_yet:
@@ -63,3 +68,14 @@ teuthology:
     - ceph-objectstore-tool
     # the 'injectfull' admin socket command
     - injectfull
+    # PG::mark_unfound_lost is a stub
+    - mark-unfound-lost
+    - ec-rollback
+    # partial_writes_last_complete (ec_optimizations)
+    - ec-pwlc
+    - ec-interval-change
+    - ec-recovery
+    - ec-backfill
+    - ec-scrub-repair
+    # omap on EC pools
+    - ec-omap

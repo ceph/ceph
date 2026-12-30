@@ -140,6 +140,9 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
   // Display the column visibility toggle button in the toolbar?
   @Input()
   showColumnToggle? = true;
+  // Custom settings template rendered in the toolbar settings overflow menu.
+  @Input()
+  settingsTemplate?: TemplateRef<any>;
   // Placeholder text shown inside the Carbon toolbar search field.
   @Input()
   searchPlaceholder = $localize`Search`;
@@ -628,10 +631,13 @@ export class TableComponent implements AfterViewInit, OnInit, OnChanges, OnDestr
 
               const newValue = column.pipe ? pipeTransform() : rowValue;
 
+              if (existingCell) {
+                existingCell.data.row = val;
+              }
+
               if (existingCell && !_.isEqual(oldValue, newValue)) {
                 // here i am updating value in place
                 existingCell.data.value = newValue;
-                existingCell.data.row = val;
                 existingCell.data.column = { ...column, ...val };
 
                 if (colIndex === 0 && this.hasDetails) {

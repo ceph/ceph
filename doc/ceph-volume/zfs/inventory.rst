@@ -3,6 +3,10 @@
 ``inventory``
 =============
 
+.. meta::
+   :description: The ceph-volume zfs inventory subcommand, which reports the physical devices of a FreeBSD host through GEOM, with its output formats and example reports.
+   :ceph-page-type: reference
+
 The ``inventory`` subcommand queries a host's disk inventory through GEOM and
 provides hardware information and metadata on every physical device.
 

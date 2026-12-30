@@ -7,8 +7,8 @@ Swift API requests that require authentication must contain an
 The token may be retrieved from RADOS Gateway, or from another authenticator.
 To obtain a token from RADOS Gateway, you must create a user. For example:: 
 
-    sudo radosgw-admin user create --subuser="{username}:{subusername}" --uid="{username}" 
-    --display-name="{Display Name}" --key-type=swift --secret="{password}" --access=full
+    sudo radosgw-admin user create --subuser="{username}:{subusername}" --uid="{username}" \
+        --display-name="{Display Name}" --key-type=swift --secret="{password}" --access=full
 
 For details on RADOS Gateway administration, see :ref:`man-radosgw-admin`. 
 

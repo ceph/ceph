@@ -1,0 +1,21 @@
+release-notes:
+  section:
+    build:
+      notes:
+        - highlight: true
+          text: |
+            The release notes now come with Ceph. Run `man ceph-news` on a host
+            that has the `ceph-common` package to read the notable changes of
+            the installed release, without a network connection. Packagers:
+            the build of the man pages now needs the Python module
+            `markdown-it-py`.
+        - highlight: true
+          text: |
+            The release notes are now more complete and easier to maintain. Each
+            change carries its own note. The note of a change that is backported
+            thus goes with the change, and appears in each release that gets
+            the change. The same notes make the release page of the
+            documentation, the release announcement and the `ceph-news` man
+            page. Developers: see
+            [Release Notes](https://docs.ceph.com/en/latest/dev/release-notes/)
+            for how to add a note.

@@ -27,6 +27,7 @@
 #include "crimson/osd/scrub/scrub_reservations.h"
 #include "scrub_validator.h"
 #include "scrub_metrics.h"
+#include "scrub_preemption.h"
 
 namespace crimson::osd {
   class PG;
@@ -56,7 +57,6 @@ inline void on_event_discard(const char*) {}
  * - Leaving SnapMapper validation to later work
  *   - Note, each replica should validate and repair locally as the SnapMapper
  *     is meant to be a local index of the local object contents
- * - Leaving preemption for later
  * - Leaving scheduling for later, for now the only way to trigger a scrub
  *   is via the ceph tell <pgid> [deep_]scrub command
  */
@@ -212,15 +212,21 @@ struct ScrubContext {
   struct scan_range_value_t {
     pg_shard_t from;
     ScrubMap map;
+    /// the scan was cut short, as the chunk was preempted. The map is
+    /// not to be used.
+    bool preempted;
 
     template <typename Map>
     scan_range_value_t(
       pg_shard_t from,
-      Map &&map) : from(from), map(std::forward<Map>(map)) {}
+      Map &&map,
+      bool preempted = false)
+      : from(from), map(std::forward<Map>(map)), preempted(preempted) {}
 
     auto to_pair() const { return std::make_pair(from, map); }
     auto fmt_print_ctx(auto &ctx) const -> decltype(ctx.out()) {
-      return fmt::format_to(ctx.out(), "from: {}", from);
+      return fmt::format_to(
+        ctx.out(), "from: {}{}", from, preempted ? " (preempted)" : "");
     }
   };
   VALUE_EVENT(scan_range_complete_t, scan_range_value_t);
@@ -249,6 +255,9 @@ struct ScrubContext {
   virtual void emit_scrub_result(
     bool deep,
     object_stat_sum_t scrub_stats) = 0;
+
+  /// the preemption state (and budget) of the chunk being scrubbed
+  virtual preemption_data_t &get_preemptor() = 0;
 
   /// get dpp instance for logging
   virtual DoutPrefixProvider &get_dpp() = 0;
@@ -306,6 +315,8 @@ struct replica_scan_event_t {
   hobject_t end;
   eversion_t version;
   bool deep = false;
+  /// may the scan be abandoned if a write to the range arrives?
+  bool allow_preemption = false;
 
   replica_scan_event_t() = default;
 
@@ -313,12 +324,16 @@ struct replica_scan_event_t {
     hobject_t start,
     hobject_t end,
     eversion_t version,
-    bool deep) : start(start), end(end), version(version), deep(deep) {}
+    bool deep,
+    bool allow_preemption)
+    : start(start), end(end), version(version), deep(deep),
+      allow_preemption(allow_preemption) {}
 
   auto fmt_print_ctx(auto &ctx) const -> decltype(ctx.out()) {
     return fmt::format_to(
-      ctx.out(), "start: {}, end: {}, version: {}, deep: {}",
-      start, end, version, deep);
+      ctx.out(),
+      "start: {}, end: {}, version: {}, deep: {}, allow_preemption: {}",
+      start, end, version, deep, allow_preemption);
   }
 };
 VALUE_EVENT(replica_scan_t, replica_scan_event_t);
@@ -455,6 +470,7 @@ struct Inactive : ScrubState<Inactive, ScrubMachine> {
     //   - ScrubReserveRange   -> reserve_range_complete_t
     //   - await_update        -> await_update_complete_t
     //   - ScrubScan (local)   -> scan_range_complete_t
+    //   - MSG_OSD_REP_SCRUBMAP -> scan_range_complete_t
     //   - ScrubDigestUpdate   -> digest_updates_complete_t
     //   - replica ScrubScan   -> generate_and_submit_chunk_result_complete_t
     //   - async reserver      -> reserver_granted_t
@@ -826,6 +842,20 @@ struct ChunkState : ScrubState<ChunkState, Scrubbing, GetRange> {
   /// version of last update for the reserved chunk
   eversion_t version;
 
+  /// the number of chunk scans requested (one per shard, the primary
+  /// included) that have not reported yet.
+  /// As a scan result does not identify the chunk it was created for, a
+  /// chunk - even a preempted one - must not be left (to be re-tried, or
+  /// for the next chunk) before all of its scans have reported.
+  unsigned waiting_on = 0;
+
+  /// note the preemption of this attempt at scrubbing the chunk
+  void on_preempted() {
+    if (auto *metrics = context<Scrubbing>().get_metrics()) {
+      metrics->inc_preempted();
+    }
+  }
+
   void exit() {
     if (range_reserved) {
       get_scrub_context().release_range();
@@ -847,6 +877,15 @@ struct WaitUpdate;
 struct GetRange : ScrubState<GetRange, ChunkState> {
   static constexpr std::string_view state_name = "GetRange";
   explicit GetRange(my_context ctx) : ScrubState(ctx) {
+    LOG_PREFIX(GetRange::GetRange);
+    // A new attempt at a chunk: either a new chunk, or - following a
+    // preemption - a second go at the one just abandoned. In the latter
+    // case, the preemption is now charged to the chunk's budget, and the
+    // chunk to be selected will be smaller.
+    // (the classic scrubber does the same in its NewChunk state)
+    auto &preemptor = get_scrub_context().get_preemptor();
+    preemptor.adjust_parameters();
+    SUBDEBUGDPP(osd, "preemption data: {}", dpp, preemptor);
     get_scrub_context().request_range(context<Scrubbing>().current);
   }
 
@@ -861,6 +900,7 @@ struct GetRange : ScrubState<GetRange, ChunkState> {
 };
 
 struct ScanRange;
+struct DrainReplMaps;
 struct WaitUpdate : ScrubState<WaitUpdate, ChunkState> {
   static constexpr std::string_view state_name = "WaitUpdate";
   explicit WaitUpdate(my_context ctx);
@@ -879,7 +919,28 @@ struct ScanRange : ScrubState<ScanRange, ChunkState> {
   explicit ScanRange(my_context ctx);
 
   scrub_map_set_t maps;
-  unsigned waiting_on = 0;
+
+  using reactions = boost::mpl::list<
+    sc::custom_reaction<ScrubContext::scan_range_complete_t>
+    >;
+
+  sc::result react(const ScrubContext::scan_range_complete_t &);
+};
+
+/**
+ * DrainReplMaps
+ *
+ * The chunk was preempted while some of its scans were still in progress.
+ * The chunk is to be re-tried, but not before all the outstanding scans
+ * have reported: their maps (which are discarded here) would otherwise be
+ * taken for the results of the next scans requested.
+ *
+ * The equivalent of the classic scrubber's state of the same name. Note
+ * that here the scan we are waiting for might be the primary's own.
+ */
+struct DrainReplMaps : ScrubState<DrainReplMaps, ChunkState> {
+  static constexpr std::string_view state_name = "DrainReplMaps";
+  explicit DrainReplMaps(my_context ctx);
 
   using reactions = boost::mpl::list<
     sc::custom_reaction<ScrubContext::scan_range_complete_t>
@@ -1016,6 +1077,8 @@ struct ReplicaChunkState : ScrubState<ReplicaChunkState, ReplicaActive, ReplicaW
   sc::result react(const events::replica_scan_t &event);
   sc::result react(const events::replica_release_t &event);
 
+  /// the chunk scan requested by the primary is done with
+  void exit();
 };
 
 struct ReplicaScanChunk;

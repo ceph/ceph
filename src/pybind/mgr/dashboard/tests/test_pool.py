@@ -62,6 +62,33 @@ class PoolControllerTest(ControllerTestCase):
         self.assertEqual(_get.call_count, 2)
         NotificationQueue.stop()
 
+    @mock.patch('dashboard.controllers.pool.RbdConfiguration')
+    @mock.patch('dashboard.controllers.pool.Pool._wait_for_pgs')
+    @mock.patch('dashboard.controllers.pool.Pool._get')
+    @mock.patch('dashboard.services.ceph_service.CephService.send_command')
+    def test_create_ec_pool_flags(self, send_command, _get, *_):
+        _get.return_value = {'options': {}}
+        NotificationQueue.start_queue()
+        TaskManager.init()
+        self._task_post('/api/pool', {
+            'pool': 'ec-pool',
+            'pool_type': 'erasure',
+            'pg_num': 32,
+            'erasure_code_profile': 'ecp',
+            'flags': ['ec_overwrites', 'ec_optimizations']
+        })
+        NotificationQueue.stop()
+        self.assertStatus(201)
+        send_command.assert_any_call('mon', 'osd pool create', pool='ec-pool', pg_num=32,
+                                     pgp_num=32, pool_type='erasure', erasure_code_profile='ecp',
+                                     rule=None, enable_ec_optimizations=True)
+        send_command.assert_any_call('mon', 'osd pool set', pool='ec-pool',
+                                     var='allow_ec_overwrites', val='true')
+        self.assertNotIn(
+            mock.call('mon', 'osd pool set', pool='ec-pool', var='allow_ec_optimizations',
+                      val='true'),
+            send_command.call_args_list)
+
     @mock.patch('dashboard.controllers.pool.Pool._get')
     def test_wait_for_pgs_without_waiting(self, _get):
         _get.side_effect = [{

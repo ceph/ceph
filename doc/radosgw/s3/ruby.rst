@@ -3,6 +3,10 @@
 Ruby `AWS::SDK`_ Examples (aws-sdk gem ~>2)
 ===========================================
 
+.. meta::
+   :description: The Ruby code examples for the Ceph Object Gateway S3 API with the aws-sdk or aws-s3 gem: connect, create, list and delete buckets, even non-empty ones, manage objects and ACLs, and get download URLs.
+   :ceph-page-type: reference
+
 Settings
 ---------------------
 
@@ -71,8 +75,8 @@ modified date.
 
 .. code-block:: ruby
 
-	s3_client.get_objects(bucket: 'my-new-bucket').contents.each do |object|
-		puts "#{object.key}\t#{object.size}\t#{object.last-modified}"
+	s3_client.list_objects(bucket: 'my-new-bucket').contents.each do |object|
+		puts "#{object.key}\t#{object.size}\t#{object.last_modified}"
 	end
 
 The output will look something like this if the bucket has some files::

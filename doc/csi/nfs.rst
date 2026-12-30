@@ -4,6 +4,10 @@
  NFS with Ceph-CSI
 ===================
 
+.. meta::
+   :description: Prepare Ceph for the Ceph-CSI NFS driver, which needs no Ceph client on the worker nodes: set up CephFS, create an NFS-Ganesha cluster with the NFS Manager module, and define a StorageClass.
+   :ceph-page-type: procedure
+
 The NFS driver (``nfs.csi.ceph.com``) provisions CephFS subvolumes and
 exports them through an NFS-Ganesha cluster that is managed by the Ceph
 :ref:`NFS manager module<mgr-nfs>`. Exports are created and deleted

@@ -4,6 +4,10 @@
 D3N RGW Data Cache
 ==================
 
+.. meta::
+   :description: Enable the D3N data cache on Ceph Object Gateway (RGW) daemons so that repeated reads from a data lake come from a local SSD, with its requirements, limitations, logs and settings.
+   :ceph-page-type: procedure
+
 .. contents::
 
 Datacenter-Data-Delivery Network (D3N) uses high-speed storage such as NVMe flash or DRAM to cache

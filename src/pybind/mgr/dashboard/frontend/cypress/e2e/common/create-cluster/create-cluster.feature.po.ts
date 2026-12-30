@@ -1,4 +1,4 @@
-import { Given, Then } from 'cypress-cucumber-preprocessor/steps';
+import { Given, Then } from '@badeball/cypress-cucumber-preprocessor';
 
 Given('I am on the {string} section', (page: string) => {
   cy.get('cd-tearsheet cds-progress-indicator').contains(page).click();

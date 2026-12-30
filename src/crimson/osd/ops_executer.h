@@ -204,6 +204,7 @@ private:
   /// reads use this value with attr_cache, so they see the object as it
   /// was before the request, as on the classic OSD.
   const bool initial_obs_exists;
+  bool attr_cache_fast_path = true;
 
   SnapContext snapc; // writer snap context
   struct CloningContext {
@@ -327,6 +328,10 @@ private:
   call_errorator::future<> do_assert_ver(
     OSDOp& osd_op,
     const ObjectState& os);
+  call_errorator::future<> do_get_internal_versions(
+    OSDOp& osd_op,
+    const ObjectState& os,
+    bool v2);
 
   using list_snaps_ertr = read_errorator::extend<
     crimson::ct_error::invarg>;

@@ -1,6 +1,16 @@
+.. _cephfs-api-java:
+
 ===================
 Libcephfs (Javadoc)
 ===================
+
+.. meta::
+   :description: Find the Javadoc of the CephFS Java bindings, which Java applications use to access CephFS through libcephfs.
+   :ceph-page-type: reference
+
+The Javadoc of the :term:`CephFS` Java bindings documents the API for
+developers who write Java applications that use CephFS through
+``libcephfs``. It covers the ``com.ceph.fs`` and ``com.ceph.crush`` packages.
 
 .. warning::
 

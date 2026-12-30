@@ -3,6 +3,10 @@
 PHP S3 Examples
 ===============
 
+.. meta::
+   :description: The PHP code examples for the Ceph Object Gateway S3 API with the AWS PHP SDK: install it, connect, manage buckets, create, download and delete objects, set ACLs, and generate download URLs.
+   :ceph-page-type: reference
+
 Installing AWS PHP SDK
 ----------------------
 
@@ -12,7 +16,7 @@ This installs AWS PHP SDK using composer (see here_ how to install composer).
   
 .. code-block:: bash
 
-	$ composer install aws/aws-sdk-php
+	$ composer require aws/aws-sdk-php
 
 Creating a Connection
 ---------------------

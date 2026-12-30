@@ -2,6 +2,10 @@
 Bucket Policies
 ===============
 
+.. meta::
+   :description: The subset of the S3 bucket policy language that the Ceph Object Gateway (RGW) supports: setting a policy with s3cmd, how policies and ACLs combine, the size limit, and the condition keys.
+   :ceph-page-type: reference
+
 The Ceph Object Gateway supports a subset of the Amazon S3 policy
 language applied to buckets.
 

@@ -2,6 +2,11 @@
 
 ``scan``
 ========
+
+.. meta::
+   :description: The ceph-volume simple scan command, which captures the metadata of running ceph-disk OSDs, an OSD directory or a data partition as JSON, and what the JSON file contains.
+   :ceph-page-type: reference
+
 Scanning allows to capture any important details from an already-deployed OSD
 so that ``ceph-volume`` can manage it without the need of any other startup
 workflows or tools (like ``udev`` or ``ceph-disk``). Encryption with LUKS or

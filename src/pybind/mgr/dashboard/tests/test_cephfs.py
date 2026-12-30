@@ -6,6 +6,7 @@ import urllib.parse
 from collections import defaultdict
 
 import cephfs
+from ceph.deployment.service_spec import PlacementSpec
 
 try:
     from mock import Mock, patch
@@ -14,8 +15,8 @@ except ImportError:
 
 from .. import mgr
 from ..controllers.cephfs import CephFS, CephFSClients, CephFSMirror, \
-    CephFSMirrorStatus, CephFSSubvolume, CephFSSubvolumeGroups, \
-    CephFSSubvolumeSnapshots
+    CephFSMirrorStatus, CephFSSnapshotSchedule, CephFSSubvolume, \
+    CephFSSubvolumeGroups, CephFSSubvolumeSnapshots
 from ..exceptions import DashboardException
 from ..services.ceph_service import SendCommandError
 from ..services.cephfs import ensure_mirroring_client_caps, \
@@ -61,6 +62,53 @@ class CephFsTest(ControllerTestCase):
         self.cephFs._append_mds_metadata(mds_versions, 'foo')
         self.assertEqual(len(mds_versions), 1)
         self.assertEqual(mds_versions['bar'], ['foo'])
+
+
+class CephFSCreateTest(ControllerTestCase):
+    @classmethod
+    def setup_server(cls):
+        cls.setup_controllers([CephFS])
+
+    def setUp(self):
+        patcher = patch('dashboard.mgr.remote', Mock(return_value=(0, '', '')))
+        self.remote = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _create(self, placement):
+        self._post('/api/cephfs', {
+            'name': VOL_NAME,
+            'service_spec': {'placement': placement, 'unmanaged': False}
+        })
+
+    def _mds_placement(self):
+        module, cmd, _, args = self.remote.call_args[0]
+        self.assertEqual((module, cmd), ('volumes', '_cmd_fs_volume_create'))
+        return PlacementSpec.from_string(args['placement'])
+
+    def test_placement(self):
+        cases = [
+            ({'label': 'mds'}, PlacementSpec(label='mds')),
+            ({'hosts': ['host1', 'host2']}, PlacementSpec(hosts=['host1', 'host2'])),
+            ({'hosts': ['node-1.example.com']}, PlacementSpec(hosts=['node-1.example.com'])),
+            ({'hosts': []}, PlacementSpec(count=1)),
+            ({}, PlacementSpec(count=1)),
+        ]
+        for placement, expected in cases:
+            with self.subTest(placement=placement):
+                self.remote.reset_mock()
+                self._create(placement)
+                self.assertStatus(201)
+                self.assertEqual(self._mds_placement(), expected)
+
+    def test_invalid_placement_is_rejected(self):
+        for placement in ({'label': ['mds']}, {'hosts': 'host1'}, {'label': []},
+                          {'hosts': {}}, {'hosts': [1]},
+                          {'label': 'mds', 'hosts': ['host1']}):
+            with self.subTest(placement=placement):
+                self.remote.reset_mock()
+                self._create(placement)
+                self.assertStatus(400)
+                self.remote.assert_not_called()
 
 
 class HasMirroringMdsCapsTest(unittest.TestCase):
@@ -852,3 +900,89 @@ class CephFSMirrorStatusTest(ControllerTestCase):
             response = self.json_body()
             self.assertFalse(response.get('available'))
             self.assertIn('Cephfs mirror module is not enabled', response.get('message', ''))
+
+
+class CephFSSnapshotScheduleTest(ControllerTestCase):
+
+    @classmethod
+    def setup_server(cls):
+        cls.setup_controllers([CephFSSnapshotSchedule])
+
+    def tearDown(self):
+        # Avoid leaking side_effect onto shared mgr.remote for later test modules.
+        mgr.remote = Mock()
+        super().tearDown()
+
+    def _delete_snapshot_url(self, fs='test_fs', path='/e2e_data', schedule='1d',
+                             start='2024-01-01T00:00:00', retention_policy=None):
+        encoded_path = urllib.parse.quote(path, safe='')
+        url = (f'/api/cephfs/snapshot/schedule/{fs}/{encoded_path}/delete_snapshot'
+               f'?schedule={schedule}&start={urllib.parse.quote(start)}')
+        if retention_policy is not None:
+            url += f'&retention_policy={urllib.parse.quote(retention_policy)}'
+        return url
+
+    def _schedule_list_json(self, schedules=None, path='/e2e_data'):
+        schedules = schedules if schedules is not None else ['1d']
+        return json.dumps({
+            'path': path,
+            'schedule': schedules,
+            'retention': [{} for _ in schedules],
+        })
+
+    def test_delete_snapshot_skips_invalid_retention_spec(self):
+        def remote_side_effect(_module, cmd, *_args):
+            if cmd == 'snap_schedule_list':
+                return 0, self._schedule_list_json(), ''
+            if cmd == 'snap_schedule_rm':
+                return 0, 'Schedule removed for path /e2e_data', ''
+            if cmd == 'snap_schedule_retention_rm':
+                self.fail('invalid retention spec should not be sent to snap_schedule')
+            return 0, '', ''
+
+        mgr.remote = Mock(side_effect=remote_side_effect)
+
+        self._delete(self._delete_snapshot_url(retention_policy='--'))
+        self.assertStatus(200)
+        self.assertIn('deleted successfully', self.json_body())
+        self.assertTrue(
+            any(call.args[1] == 'snap_schedule_rm' for call in mgr.remote.call_args_list)
+        )
+
+    def test_delete_snapshot_continues_when_retention_remove_fails(self):
+        def remote_side_effect(_module, cmd, *_args):
+            if cmd == 'snap_schedule_list':
+                return 0, self._schedule_list_json(), ''
+            if cmd == 'snap_schedule_retention_rm':
+                return 22, '', 'Retention spec is invalid'
+            if cmd == 'snap_schedule_rm':
+                return 0, 'Schedule removed for path /e2e_data', ''
+            return 0, '', ''
+
+        mgr.remote = Mock(side_effect=remote_side_effect)
+
+        self._delete(self._delete_snapshot_url(retention_policy='7-d'))
+        self.assertStatus(200)
+        self.assertIn('deleted successfully', self.json_body())
+        self.assertTrue(
+            any(call.args[1] == 'snap_schedule_rm' for call in mgr.remote.call_args_list)
+        )
+
+    def test_delete_snapshot_continues_when_schedule_list_fails(self):
+        def remote_side_effect(_module, cmd, *_args):
+            if cmd == 'snap_schedule_list':
+                return 22, '', 'list failed'
+            if cmd == 'snap_schedule_rm':
+                return 0, 'Schedule removed for path /e2e_data', ''
+            if cmd == 'snap_schedule_retention_rm':
+                self.fail('retention cleanup should be skipped when list fails')
+            return 0, '', ''
+
+        mgr.remote = Mock(side_effect=remote_side_effect)
+
+        self._delete(self._delete_snapshot_url(retention_policy='7-d'))
+        self.assertStatus(200)
+        self.assertIn('deleted successfully', self.json_body())
+        self.assertTrue(
+            any(call.args[1] == 'snap_schedule_rm' for call in mgr.remote.call_args_list)
+        )

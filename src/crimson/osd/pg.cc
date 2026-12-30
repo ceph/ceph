@@ -3,6 +3,7 @@
 
 #include "pg.h"
 
+#include <algorithm>
 #include <functional>
 
 #include <boost/range/adaptor/filtered.hpp>
@@ -13,6 +14,7 @@
 #include <boost/range/numeric.hpp>
 #include <fmt/format.h>
 #include <fmt/ostream.h>
+#include <fmt/ranges.h>
 
 #include <seastar/util/defer.hh>
 
@@ -26,6 +28,7 @@
 #include "messages/MOSDRepOpReply.h"
 
 #include "osd/OSDMap.h"
+#include "osd/PGLogTrimmer.h"
 #include "osd/osd_types_fmt.h"
 
 #include "os/Transaction.h"
@@ -213,6 +216,8 @@ bool PG::try_flush_or_schedule_async() {
 void PG::publish_stats_to_osd()
 {
   LOG_PREFIX(PG::publish_stats_to_osd);
+  stats_publish_dirty = false;
+  last_stats_publish = seastar::lowres_clock::now();
   if (!is_primary())
     return;
 
@@ -264,10 +269,14 @@ void PG::publish_stats_to_osd()
 void PG::clear_publish_stats()
 {
   pg_stats.reset();
+  stats_publish_dirty = false;
 }
 
-std::optional<pg_stat_t> PG::get_stats() const
+std::optional<pg_stat_t> PG::get_stats()
 {
+  if (stats_publish_dirty && pg_stats.has_value()) {
+    publish_stats_to_osd();
+  }
   return pg_stats;
 }
 
@@ -277,7 +286,14 @@ void PG::apply_stats(
 {
   peering_state.apply_op_stats(soid, delta_stats);
   scrubber.handle_op_stats(soid, delta_stats);
-  publish_stats_to_osd();
+  if (is_primary()) {
+    stats_publish_dirty = true;
+    if (!pg_stats.has_value() ||
+        seastar::lowres_clock::now() - last_stats_publish >=
+          std::chrono::milliseconds(500)) {
+      publish_stats_to_osd();
+    }
+  }
 }
 
 void PG::queue_check_readable(epoch_t last_peering_reset, ceph::timespan delay)
@@ -390,10 +406,10 @@ unsigned PG::get_target_pg_log_entries() const
 {
   const unsigned local_num_pgs = shard_services.get_num_local_pgs();
   const unsigned local_target =
-    local_conf().get_val<uint64_t>("osd_target_pg_log_entries_per_osd") /
+    local_conf()->osd_target_pg_log_entries_per_osd /
     seastar::this_smp_shard_count();
   const unsigned min_pg_log_entries =
-    local_conf().get_val<uint64_t>("osd_min_pg_log_entries");
+    local_conf()->osd_min_pg_log_entries;
   if (local_num_pgs > 0 && local_target > 0) {
     // target an even spread of our budgeted log entries across all
     // PGs.  note that while we only get to control the entry count
@@ -401,7 +417,7 @@ unsigned PG::get_target_pg_log_entries() const
     // primary and replica PGs (for the same pool(s) even), so this
     // will work out.
     const unsigned max_pg_log_entries =
-      local_conf().get_val<uint64_t>("osd_max_pg_log_entries");
+      local_conf()->osd_max_pg_log_entries;
     return std::clamp(local_target / local_num_pgs,
 		      min_pg_log_entries,
 		      max_pg_log_entries);
@@ -432,6 +448,7 @@ void PG::on_activate(interval_set<snapid_t> snaps)
 {
   logger().debug("{}: {} snaps={}", *this, __func__, snaps);
   snap_trimq = std::move(snaps);
+  snap_trimq_repeat.clear();
   projected_last_update = peering_state.get_info().last_update;
 }
 
@@ -657,11 +674,50 @@ PG::interruptible_future<seastar::stop_iteration> PG::trim_snap(
           seastar::stop_iteration::yes);
       })
     );
-  }).then_interruptible([this, trimmed=to_trim] {
+  }).then_interruptible([this, trimmed=to_trim]
+                        -> interruptible_future<seastar::stop_iteration> {
+    // Trim failed (corrupt clone or ENOENT). Leave the snap queued and
+    // stop. Classic snap trimming goes to NotTrimming and keeps the error.
+    if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+      logger().debug("{}: snaptrim_error, leaving snap {} queued",
+                     *this, trimmed);
+      return interruptor::make_ready_future<seastar::stop_iteration>(
+        seastar::stop_iteration::yes);
+    }
     logger().debug("{}: trimmed snap={}", *this, trimmed);
     snap_trimq.erase(trimmed);
-    return seastar::make_ready_future<seastar::stop_iteration>(
-      seastar::stop_iteration::no);
+    if (snap_trimq_repeat.erase(trimmed) ||
+        peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+      // a re-trimmed snap was already purged by the monitor: not to be
+      // reported as purged again
+      return interruptor::make_ready_future<seastar::stop_iteration>(
+        seastar::stop_iteration::no);
+    }
+    return mark_snap_purged(trimmed).then_interruptible([] {
+      return seastar::stop_iteration::no;
+    });
+  });
+}
+
+PG::interruptible_future<> PG::mark_snap_purged(snapid_t snap)
+{
+  // as Classic: the monitor considers a snap purged once all PGs of the
+  // pool report it in their purged_snaps
+  peering_state.adjust_purged_snaps([snap](auto& purged_snaps) {
+    if (!purged_snaps.contains(snap)) {
+      purged_snaps.insert(snap);
+    }
+  });
+  logger().debug("{}: purged_snaps now {}, snap_trimq now {}",
+                 *this, peering_state.get_info().purged_snaps, snap_trimq);
+  ceph::os::Transaction t;
+  peering_state.write_if_dirty(t);
+  return interruptor::make_interruptible(
+    crimson::os::with_store_do_transaction(
+      shard_services.get_store(store_index),
+      coll_ref, std::move(t))
+  ).then_interruptible([this] {
+    peering_state.share_pg_info();
   });
 }
 
@@ -674,7 +730,6 @@ void PG::on_active_actmap()
 void PG::initiate_snap_trim()
 {
   logger().debug("{}: {} snap_trimq={}", *this, __func__, snap_trimq);
-  peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
 
   // Kick snap trim if active and clean
   if (peering_state.is_active() && peering_state.is_clean()) {
@@ -682,16 +737,21 @@ void PG::initiate_snap_trim()
       logger().debug("{}: {} already trimming.", *this, __func__);
       return;
     }
-    // Temporary: defer snap trimming while scrubbing, until the full scrub
-    // scheduling code (including is_scrub_queued_or_active()) is merged.
-    // (mark https://tracker.ceph.com/issues/76428 as solved once fixed).
-    if (peering_state.state_test(PG_STATE_SCRUBBING)) {
+    // Note: testing PG_STATE_SCRUBBING would not do. The scrubber claims the
+    // PG some time before setting that flag, and may yield in between.
+    // The trimming is resumed by PGScrubber::clear_queued_or_active().
+    if (scrubber.is_queued_or_active()) {
       logger().info("{}: {} scrubbing, deferring snap trim", *this, __func__);
       return;
     }
     if (snap_trimq.empty()) {
       return;
     }
+    // Clear only when a new trim run starts. A map can arrive while a
+    // failed run is still in trim_snap(), and clearing the flag there
+    // makes that run drop the snap. on_change() is the other clearer,
+    // and it interrupts the run.
+    peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
     Ref<PG> pg_ref = this;
     std::ignore = interruptor::with_interruption([this] {
       return interruptor::repeat(
@@ -711,7 +771,12 @@ void PG::initiate_snap_trim()
         logger().debug("{}: PG::initiate_snap_trim() finished trimming",
                        *this);
         peering_state.state_clear(PG_STATE_SNAPTRIM);
-        peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
+        // Leave SNAPTRIM_ERROR set. It was cleared when this attempt
+        // started, and a clean finish does not set it.
+        if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+          logger().info("{}: snap trimming stopped with snaptrim_error",
+                        *this);
+        }
         return seastar::now();
       });
     }, [this](std::exception_ptr eptr) {
@@ -725,18 +790,164 @@ void PG::initiate_snap_trim()
   }
 }
 
-void PG::kick_snap_trim()
+void PG::kick_snap_trim(std::string_view reason)
 {
-  // Scrub completion may try to resume snaptrim during PG shutdown.
-  if (stopping) {
+  // Scrub completion may try to resume snaptrim during PG shutdown, or
+  // earlier in the OSD shutdown, when no new operation may be started.
+  if (stopping || shard_services.is_stopping()) {
     return;
   }
   if (peering_state.is_active() && peering_state.is_clean()
       && !snap_trimq.empty()
       && !peering_state.state_test(PG_STATE_SNAPTRIM)) {
-    logger().info("{}: scrub complete, retriggering snap trim", *this);
+    logger().info("{}: {}, retriggering snap trim", *this, reason);
     (void) shard_services.start_operation<SnapTrimInitiate>(this);
   }
+}
+
+void PG::queue_snap_retrim(std::span<const snapid_t> snaps)
+{
+  if (stopping || !is_active() || !is_primary()) {
+    logger().debug("{}: {} not an active primary", *this, __func__);
+    return;
+  }
+  const auto queued_before = snap_trimq.size();
+  std::ranges::for_each(snaps, [this](snapid_t snap) {
+    if (!snap_trimq.contains(snap)) {
+      snap_trimq.insert(snap);
+      // already purged by the monitor: see snap_trimq_repeat
+      snap_trimq_repeat.insert(snap);
+    }
+  });
+  if (snap_trimq.size() == queued_before) {
+    logger().debug("{}: {} all of {} already queued",
+                   *this, __func__, snaps);
+    return;
+  }
+  logger().info("{}: {} requeued purged snaps {}, snap_trimq now {}",
+                *this, __func__, snaps, snap_trimq);
+  kick_snap_trim("purged snaps requeued");
+}
+
+seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
+  const ceph::osd::purged_snaps::index_t& purged)
+{
+  namespace purged_snaps = ceph::osd::purged_snaps;
+  using omap_iter_ret_t = ObjectStore::omap_iter_ret_t;
+  LOG_PREFIX(PG::find_purged_strays);
+
+  std::vector<snapid_t> strays;
+  if (purged.pool_view(pgid.pool()).empty()) {
+    DEBUGDPP("no purged snaps in pool {}", *this, pgid.pool());
+    co_return strays;
+  }
+
+  // The mapping keys are sorted by snap, and each snap is looked up
+  // once. The keys are read in chunks, to keep each of the store's read
+  // transactions short (and less likely to conflict with snap trimming
+  // or with clones being created).
+  constexpr std::size_t keys_per_chunk = 1024;
+  // The snap-mapper object may hold keys of clones that are not in this
+  // PG: a PG split leaves the keys of the clones that moved to the child
+  // in the parent's object. Snap trimming never sees such keys (it only
+  // looks under the PG's hash prefixes), so they must not be reported.
+  // Hence, a snap is a stray only if one of its keys is under one of the
+  // PG's prefixes.
+  struct snap_state_t {
+    std::optional<snapid_t> snap;  ///< the snap of the last key seen
+    bool purged{false};            ///< is that snap a purged one?
+    bool recorded{false};          ///< was it already added to 'strays'?
+  };
+  snap_state_t prev;
+  std::string last_key{purged_snaps::mapping_prefix};
+  std::size_t total_keys = 0;
+  // the OSD stops the store before stopping the PGs: also check the
+  // OSD's state between chunks
+  for (bool more = true; more && !stopping && !shard_services.is_stopping();) {
+    // the state at the start of the chunk, for restarting it on a conflict
+    const auto strays_at_start = strays.size();
+    const auto prev_at_start = prev;
+    // a copy, as the callback may run outside of the reactor thread, and
+    // a split might update the prefixes between the chunks
+    const auto& own_prefixes = snap_mapper.get_object_prefixes();
+    const std::vector<std::string> prefixes(
+      own_prefixes.begin(), own_prefixes.end());
+    std::string chunk_last_key = last_key;
+    std::size_t keys = 0;
+    // the callbacks may run on the store's core or thread: they only
+    // collect the malformed keys, which are logged once the chunk is done
+    std::size_t malformed = 0;
+    std::string first_malformed;
+
+    auto check = [&](std::string_view key, std::string_view) {
+      if (!key.starts_with(purged_snaps::mapping_prefix)) {
+        more = false;
+        return omap_iter_ret_t::STOP;
+      }
+      chunk_last_key = key;
+      if (const auto mapping = purged_snaps::parse_mapping_key(key); !mapping) {
+        if (malformed++ == 0) {
+          first_malformed = key;
+        }
+      } else {
+        if (mapping->snap != prev.snap) {
+          prev = snap_state_t{
+            mapping->snap,
+            purged.find(mapping->pool, mapping->snap).has_value()};
+        }
+        if (prev.purged && !prev.recorded) {
+          const auto object = purged_snaps::mapping_key_object(key);
+          if (std::ranges::any_of(prefixes, [object](const auto& prefix) {
+                return object.starts_with(prefix);
+              })) {
+            strays.push_back(mapping->snap);
+            prev.recorded = true;
+          }
+        }
+      }
+      return ++keys < keys_per_chunk ? omap_iter_ret_t::NEXT
+                                     : omap_iter_ret_t::STOP;
+    };
+    auto restart = [&] {
+      strays.resize(strays_at_start);
+      prev = prev_at_start;
+      chunk_last_key = last_key;
+      keys = 0;
+      malformed = 0;
+      first_malformed.clear();
+      more = true;
+      return omap_iter_ret_t::NEXT;
+    };
+
+    const auto ret = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::omap_iterate>(
+        shard_services.get_store(get_store_index()),
+        coll_ref,
+        pgid.make_snapmapper_oid(),
+        ObjectStore::omap_iter_seek_t{
+          last_key,
+          ObjectStore::omap_iter_seek_t::UPPER_BOUND},
+        std::move(check), 0, std::move(restart)
+    ).handle_error(
+      crimson::ct_error::enoent::handle([] {
+        // no snap-mapper object (yet, or anymore)
+        return omap_iter_ret_t::NEXT;
+      }),
+      crimson::ct_error::assert_all("snap-mapper omap_iterate error"));
+    if (ret == omap_iter_ret_t::NEXT) {
+      more = false;  // reached the end of the omap
+    }
+    if (malformed > 0) {
+      WARNDPP("ignoring {} malformed mapping key(s), the first: '{}'",
+              *this, malformed, first_malformed);
+    }
+    total_keys += keys;
+    last_key = std::move(chunk_last_key);
+  }
+
+  DEBUGDPP("{} mapping keys checked, {} purged snaps with clones: {}",
+           *this, total_keys, strays.size(), strays);
+  co_return strays;
 }
 
 void PG::on_active_advmap(const OSDMapRef &osdmap)
@@ -762,6 +973,39 @@ void PG::on_active_advmap(const OSDMapRef &osdmap)
                   *this, __func__, it->second, snap_trimq);
     assert(!bad || !local_conf().get_val<bool>("osd_debug_verify_cached_snaps"));
   }
+  drop_purged_snaps(*osdmap);
+}
+
+void PG::drop_purged_snaps(const OSDMap &osdmap)
+{
+  LOG_PREFIX(PG::drop_purged_snaps);
+  const auto& new_purged_snaps = osdmap.get_new_purged_snaps();
+  const auto it = new_purged_snaps.find(get_pgid().pool());
+  if (it == new_purged_snaps.end()) {
+    return;
+  }
+  for (const auto& [first, len] : it->second) {
+    if (peering_state.get_info().purged_snaps.contains(first, len)) {
+      peering_state.adjust_purged_snaps([first, len](auto& purged) {
+        purged.erase(first, len);
+      });
+      continue;
+    }
+    // As Classic: this may happen in the normal course of events. Adding
+    // a snap to purged_snaps neither bumps the PG version nor adds a log
+    // entry, so the addition may not reach a new primary.
+    interval_set<snapid_t> rm, overlap;
+    rm.insert(first, len);
+    overlap.intersection_of(peering_state.get_info().purged_snaps, rm);
+    INFODPP("purged_snaps does not contain {}, only {}", *this, rm, overlap);
+    if (!overlap.empty()) {
+      peering_state.adjust_purged_snaps([&overlap](auto& purged) {
+        purged.subtract(overlap);
+      });
+    }
+  }
+  DEBUGDPP("new purged snaps {}, purged_snaps now {}",
+           *this, it->second, peering_state.get_info().purged_snaps);
 }
 
 PG::interruptible_future<bool> PG::do_recover_missing(
@@ -1195,12 +1439,23 @@ PG::BackgroundProcessLock::lock() noexcept
 }
 
 // We may need to rollback the ObjectContext on failed op execution.
-// Copy the current obc data before mutating it in order to recover on failures.
-std::pair<ObjectState, SnapSetContextRef>
+// Snapshot obs and snapset by value (avoiding a per-op heap allocation of
+// SnapSetContext and hobject_t copy); allocate a fresh SnapSetContext only
+// on the rare rollback path.
+struct obc_backup_t {
+  ObjectState obs;
+  std::optional<SnapSet> snapset;
+  bool ssc_exists = false;
+};
+
+obc_backup_t
 duplicate_obc_data(const ObjectContextRef &obc) {
-  ObjectState os = obc->obs;
-  SnapSetContextRef ssc = new SnapSetContext(*obc->ssc);
-  return {os, ssc};
+  obc_backup_t backup{obc->obs, std::nullopt, false};
+  if (obc->ssc) {
+    backup.snapset.emplace(obc->ssc->snapset);
+    backup.ssc_exists = obc->ssc->exists;
+  }
+  return backup;
 }
 
 PG::interruptible_future<> PG::complete_error_log(const ceph_tid_t& rep_tid,
@@ -1333,7 +1588,13 @@ PG::run_executer_fut PG::run_executer(
   auto rollbacker = ox.create_rollbacker(
     [FNAME, obc_data = duplicate_obc_data(obc), &ox, this](auto &obc) mutable {
       // First, revert the OBC state
-      obc->update_from(obc_data);
+      obc->obs = std::move(obc_data.obs);
+      if (obc_data.snapset && obc->ssc) {
+        SnapSetContextRef restored = new SnapSetContext(obc->ssc->oid);
+        restored->snapset = std::move(*obc_data.snapset);
+        restored->exists = obc_data.ssc_exists;
+        obc->ssc = std::move(restored);
+      }
       // Then clean up any prepared clone OBCs
       if (ox.has_cloning_ctx()) {
         const auto coid = ox.get_cloning_coid();
@@ -1544,6 +1805,9 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   LOG_PREFIX(PG::handle_rep_op);
   DEBUGDPP("{}", *this, *req);
 
+  // a chunk scan in progress is of no use if it covers the object written
+  scrubber.maybe_preempt_replica_scrub(req->poid, req->version);
+
   ceph::os::Transaction txn;
   auto encoded_txn_p = req->get_middle().cbegin();
   auto encoded_txn_d = req->get_data().cbegin();
@@ -1557,18 +1821,37 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   const eversion_t last_log_version =
     log_entries.empty() ? eversion_t{} : log_entries.rbegin()->version;
 
-  co_await update_snap_map(
-    log_entries,
-    txn);
+  // A non-empty txn means the primary considers us at/before last_backfill
+  // and not async-missing this object (see should_send_op()). Otherwise we
+  // only get the log entries; the object (and its snap mappings) arrive
+  // later via push. Must be computed before update_snap_map() appends to txn.
+  const bool transaction_applied = !txn.empty();
+
+  // flag set to true during async recovery
+  bool async = false;
+  if (is_missing_object(req->poid)) {
+    async = true;
+    DEBUGDPP("{} is missing locally, async recovery target", *this, req->poid);
+    for (const auto &e : log_entries) {
+      DEBUGDPP("add_next_event entry {} is_delete {}", *this, e, e.is_delete());
+      add_local_next_event(e);
+    }
+  }
+
+  if (transaction_applied) {
+    co_await update_snap_map(
+      log_entries,
+      txn);
+  }
 
   log_operation(std::move(log_entries),
-                std::nullopt,
+                req->updated_hit_set_history,
                 req->pg_trim_to,
                 req->version,
                 req->pg_committed_to,
-                !txn.empty(),
+                transaction_applied,
                 txn,
-                false);
+                async);
   DEBUGDPP("{} do_transaction", *this, *req);
 
   // Notify the scrubber that this transaction is in-flight before
@@ -1636,12 +1919,9 @@ void PG::log_operation(
   if (hset_history) {
     peering_state.update_hset(*hset_history);
   }
-  auto last = logv.rbegin();
-  if (is_primary() && last != logv.rend()) {
+  if (is_primary() && !logv.empty()) {
     DEBUGDPP("on primary, trimming projected log", *this);
-    projected_log.skip_can_rollback_to_to_head();
-    projected_log.trim(shard_services.get_cct(), last->version,
-                       nullptr, nullptr, nullptr);
+    projected_log.trim(logv.back().version);
   }
 
   if (!is_primary()) { // && !is_ec_pg()
@@ -1661,8 +1941,8 @@ void PG::log_operation(
                            roll_forward_to,
                            pg_committed_to,
                            txn,
-                           !txn.empty(),
-                           false);
+                           transaction_applied,
+                           async);
 }
 
 void PG::clear_repop_obc(
@@ -1697,6 +1977,9 @@ PG::interruptible_future<> PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
       return false;
     });
   }
+  // a chunk scan in progress is of no use if it covers the object written
+  scrubber.maybe_preempt_replica_scrub(m->op.soid, m->op.at_version);
+
   auto* ec_backend=dynamic_cast<crimson::osd::ECBackend*>(&get_backend());
   assert(ec_backend);
   const auto tid = m->op.tid;
@@ -2006,7 +2289,10 @@ bool PG::is_degraded_or_backfilling_object(const hobject_t& soid) const {
     // This will not block the op and the object is async recovered later.
     if (peer_missing_entry != peering_state.get_peer_missing().end() &&
 	peer_missing_entry->second.get_items().count(soid)) {
-	return true;
+      if (peering_state.is_async_recovery_target(peer)) {
+	continue;
+      }
+      return true;
     }
     // Object is degraded if after last_backfill AND
     // we are backfilling it
@@ -2125,6 +2411,80 @@ void PG::PGLogEntryHandler::remove(const hobject_t &soid) {
   pg->remove_maybe_snapmapped_object(*t, soid);
 }
 
+void PG::PGLogEntryHandler::rollforward(const pg_log_entry_t &entry) {
+  LOG_PREFIX(PG::PGLogEntryHandler::rollforward);
+  DEBUGDPP("entry={}", *pg, entry);
+  pg_log_trim::rollforward(this, entry, t);
+}
+
+void PG::PGLogEntryHandler::trim(const pg_log_entry_t &entry) {
+  pg_log_trim::trim(this, entry, t);
+}
+
+void PG::PGLogEntryHandler::trim_after_remove(const pg_log_entry_t &entry) {
+  pg_log_trim::trim_after_remove(this, entry, t);
+}
+
+void PG::PGLogEntryHandler::trim_rollback_object(
+  const hobject_t &hoid,
+  version_t gen,
+  ceph::os::Transaction *t)
+{
+  LOG_PREFIX(PG::PGLogEntryHandler::trim_rollback_object);
+  ceph_assert(!hoid.is_temp());
+  DEBUGDPP("trim {} {}", *pg, hoid, gen);
+  t->remove(
+    pg->coll_ref->get_cid(),
+    ghobject_t{hoid, gen, pg->pg_whoami.shard});
+}
+
+static crimson::osd::ECBackend &get_ec_backend(PG &pg) {
+  // only the log entries of EC pools have rollback info
+  auto* ec_backend = dynamic_cast<crimson::osd::ECBackend*>(&pg.get_backend());
+  ceph_assert(ec_backend);
+  return *ec_backend;
+}
+
+const ECUtil::stripe_info_t &PG::PGLogEntryHandler::ec_get_sinfo() {
+  return get_ec_backend(*pg).ec_get_sinfo();
+}
+
+std::pair<gen_t, bool> PG::PGLogEntryHandler::omap_get_generation(
+  const hobject_t &hoid)
+{
+  return get_ec_backend(*pg).omap_get_generation(hoid);
+}
+
+bool PG::PGLogEntryHandler::remove_ec_omap_journal_entry(
+  const hobject_t &hoid,
+  const ECOmapJournalEntry &entry)
+{
+  // The trimmer puts the entry's updates in t. Unlike BlueStore, the
+  // crimson stores do not show t to reads before it commits, so keep the
+  // entry for the reads until then.
+  t->register_on_commit(
+    new LambdaContext([pg=Ref<PG>(pg), hoid, entry](int) {
+      get_ec_backend(*pg).remove_ec_omap_journal_entry(hoid, entry);
+    }));
+  return true;
+}
+
+void PG::PGLogEntryHandler::omap_trim_delete_from_journal(
+  const hobject_t &hoid,
+  const version_t version)
+{
+  get_ec_backend(*pg).omap_trim_delete_from_journal(hoid, version);
+}
+
+bool PG::PGLogEntryHandler::object_exists(const ghobject_t &oid) {
+  // The trimmer asks this only for an object of a lost delete in the
+  // ECOmapJournal. Crimson does not implement mark_unfound_lost (see
+  // PG::mark_unfound_lost()), so it never makes a lost delete. The
+  // handler is synchronous and cannot stat the store: when crimson
+  // supports lost deletes, it must find out first if the object exists.
+  ceph_abort_msg("crimson does not support lost deletes");
+}
+
 void PG::set_pglog_based_recovery_op(PglogBasedRecovery *op) {
   ceph_assert(!pglog_based_recovery_op);
   pglog_based_recovery_op = op;
@@ -2148,9 +2508,12 @@ void PG::C_PG_FinishRecovery::finish(int r) {
     DEBUGDPP("raced with delete or repair", pg);
     return;
   }
+  // When recovery is initiated by a repair, that flag is left on
+  peering_state.state_clear(PG_STATE_REPAIR);
   if (this == pg.recovery_finisher) {
     peering_state.purge_strays();
     pg.recovery_finisher = nullptr;
+    pg.publish_stats_to_osd();
     pg.scrubber.recovery_completed();
   } else {
     DEBUGDPP("stale recovery finsher", pg);
@@ -2263,6 +2626,85 @@ unsigned PG::get_scrub_priority()
     crimson::common::local_conf().get_val<uint64_t>("osd_scrub_priority");
 }
 
+seastar::future<> PG::split_colls(
+  spg_t child,
+  int split_bits,
+  int seed,
+  const pg_pool_t *pool,
+  ObjectStore::Transaction &t)
+{
+  LOG_PREFIX(PG::split_colls);
+  using omap_iter_ret_t = ObjectStore::omap_iter_ret_t;
+  auto store = shard_services.get_store(store_index);
+  const coll_t parent_coll = coll_ref->get_cid();
+  const coll_t child_coll{child};
+  const auto parent_mapper_oid = pgid.make_snapmapper_oid();
+  const auto child_mapper_oid = child.make_snapmapper_oid();
+
+  // Each PG has a snap mapper object of its own. The split moves the
+  // clones that belong to the child, and the snap mapper keys of those
+  // clones must follow: otherwise the child is not able to trim them,
+  // while the parent is left with keys of objects it no longer holds.
+  //
+  // The keys are read from the store. So, first wait for the snap mapper
+  // updates that were already submitted to be readable. No new ones are
+  // expected: the split starts a new interval, and the client and the
+  // snap-trim operations of the previous one were interrupted.
+  co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::flush>(store, coll_ref);
+
+  const auto child_prefixes = SnapMapper::make_object_prefixes(
+    split_bits, seed, child.pool(), child.shard);
+  std::map<std::string, ceph::bufferlist> child_keys;
+  auto select = [&](std::string_view key, std::string_view value) {
+    if (SnapMapper::is_key_under_prefixes(key, child_prefixes)) {
+      ceph::bufferlist bl;
+      bl.append(value);
+      child_keys.insert_or_assign(std::string{key}, std::move(bl));
+    }
+    return omap_iter_ret_t::NEXT;
+  };
+  // No 'on_conflict' handler is used, and the keys collected are never
+  // discarded: when the store retries the read, it either continues
+  // from where the previous attempt stopped (SeaStore's btree omap), or
+  // starts over. Both are fine here: the keys are not being modified,
+  // and a key that is seen twice is entered once.
+  co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::omap_iterate>(
+      store,
+      coll_ref,
+      parent_mapper_oid,
+      ObjectStore::omap_iter_seek_t::min_lower_bound(),
+      std::move(select), 0, nullptr
+  ).handle_error(
+    crimson::ct_error::enoent::handle([] {
+      // no snap mapper object: no keys to move
+      return omap_iter_ret_t::NEXT;
+    }),
+    crimson::ct_error::assert_all("snap mapper omap_iterate error"));
+  DEBUGDPP("child {}: moving {} snap mapper keys",
+           *this, child, child_keys.size());
+
+  create_pg_collection(t, child, split_bits);
+  t.split_collection(
+    parent_coll,
+    split_bits,
+    seed,
+    child_coll);
+  init_pg_ondisk(t, child, pool);
+  t.touch(child_coll, child_mapper_oid);
+  if (!child_keys.empty()) {
+    std::set<std::string> moved;
+    for (const auto& [key, _] : child_keys) {
+      moved.insert(key);
+    }
+    t.omap_setkeys(child_coll, child_mapper_oid, child_keys);
+    t.omap_rmkeys(parent_coll, parent_mapper_oid, moved);
+  }
+  co_await crimson::os::with_store_do_transaction(
+    store, coll_ref, std::move(t));
+}
+
 void PG::add_merge_source(
     spg_t source,
     core_id_t birth_shard,
@@ -2350,7 +2792,7 @@ void PG::merge_from(
 }
 
 std::optional<hobject_t> PG::consider_updating_migration_watermark(
-  std::set<hobject_t> &deleted) {
+  std::set<hobject_t> &deleted, const eversion_t &version) {
   // TODO: Implement migration watermark logic
   return std::nullopt;  // For now, return empty
 }

@@ -156,10 +156,73 @@ unset(compiler_launcher)
 unset(language)
 
 option(WITH_MANPAGE "Build man pages." ON)
+option(WITH_CEPH_NEWS "Build the man page ceph-news(7). It needs markdown-it-py." ON)
 if(WITH_MANPAGE)
   find_program(SPHINX_BUILD
     NAMES sphinx-build sphinx-build-3
     REQUIRED)
+  # The man page ceph-news(7) needs the Python modules of the Sphinx
+  # extension ceph_release_notes. Examine the Python interpreter that
+  # runs sphinx-build: it is in the first line of the script. For a long
+  # path or a path with a space, pip writes "#!/bin/sh" in the first line,
+  # and the line '''exec' <python> "$0" "$@" below it. The path of a
+  # <python> with a space has double quotes.
+  file(STRINGS ${SPHINX_BUILD} sphinx_build_lines LIMIT_COUNT 2)
+  list(LENGTH sphinx_build_lines sphinx_build_line_count)
+  set(sphinx_build_python)
+  if(sphinx_build_line_count GREATER 0)
+    list(GET sphinx_build_lines 0 sphinx_build_shebang)
+  else()
+    set(sphinx_build_shebang)
+  endif()
+  if(sphinx_build_shebang MATCHES "^#!(.+)$")
+    string(STRIP "${CMAKE_MATCH_1}" sphinx_build_interpreter)
+    separate_arguments(sphinx_build_python UNIX_COMMAND "${sphinx_build_interpreter}")
+    # For "#!/usr/bin/env <program>", examine the program.
+    list(GET sphinx_build_python 0 sphinx_build_program)
+    get_filename_component(sphinx_build_program "${sphinx_build_program}" NAME)
+    list(LENGTH sphinx_build_python sphinx_build_word_count)
+    if(sphinx_build_program STREQUAL "env" AND sphinx_build_word_count GREATER 1)
+      list(GET sphinx_build_python 1 sphinx_build_program)
+      get_filename_component(sphinx_build_program "${sphinx_build_program}" NAME)
+    endif()
+    if(sphinx_build_program MATCHES "^(sh|bash|dash|ksh|zsh)$")
+      set(sphinx_build_python)
+      if(sphinx_build_line_count GREATER 1)
+        list(GET sphinx_build_lines 1 sphinx_build_exec)
+        # Do not join the two tests with OR: CMake evaluates both, and a
+        # test that does not match clears CMAKE_MATCH_1.
+        if(sphinx_build_exec MATCHES "^'''exec' \"([^\"]+)\" ")
+          set(sphinx_build_python "${CMAKE_MATCH_1}")
+        elseif(sphinx_build_exec MATCHES "^'''exec' ([^ \"]+) ")
+          set(sphinx_build_python "${CMAKE_MATCH_1}")
+        endif()
+        set(sphinx_build_interpreter "${sphinx_build_python}")
+      endif()
+    endif()
+  endif()
+  if(NOT WITH_CEPH_NEWS)
+    message(STATUS "The man page ceph-news(7) is not built")
+  elseif(NOT sphinx_build_python)
+    message(WARNING
+      "Cannot find the Python interpreter of ${SPHINX_BUILD}. Thus the "
+      "configuration does not check the Python modules of the man page "
+      "ceph-news(7). The man page needs the packages markdown-it-py and "
+      "PyYAML for the Python interpreter of sphinx-build.")
+  else()
+    execute_process(
+      COMMAND ${sphinx_build_python} -c "import markdown_it, yaml"
+      RESULT_VARIABLE sphinx_build_import_result
+      OUTPUT_QUIET
+      ERROR_QUIET)
+    if(NOT sphinx_build_import_result EQUAL 0)
+      message(FATAL_ERROR
+        "The Python interpreter of ${SPHINX_BUILD} (${sphinx_build_interpreter}) "
+        "cannot import the modules markdown_it and yaml. The man page "
+        "ceph-news(7) needs them. Install the packages markdown-it-py and "
+        "PyYAML for that interpreter, or set WITH_CEPH_NEWS=OFF.")
+    endif()
+  endif()
 endif(WITH_MANPAGE)
 
 include_directories(
@@ -890,6 +953,107 @@ if(WITH_FRAME_POINTERS)
 endif()
 message(STATUS "frame pointers: ${WITH_FRAME_POINTERS}")
 
+CMAKE_DEPENDENT_OPTION(WITH_CRIMSON_O3 "Build Crimson and Seastar with -O3" OFF
+  "WITH_CRIMSON" OFF)
+CMAKE_DEPENDENT_OPTION(WITH_CRIMSON_LTO "Build Crimson and Seastar with LTO" OFF
+  "WITH_CRIMSON" OFF)
+set(WITH_CRIMSON_PGO "OFF" CACHE STRING
+  "Crimson PGO mode: OFF, GENERATE, or USE")
+set_property(CACHE WITH_CRIMSON_PGO PROPERTY STRINGS OFF GENERATE USE)
+set(CRIMSON_PGO_DIR "${CMAKE_BINARY_DIR}/crimson-pgo-data" CACHE PATH
+  "Directory for Crimson PGO profile data")
+
+string(TOUPPER "${WITH_CRIMSON_PGO}" _crimson_pgo_mode)
+if(NOT _crimson_pgo_mode MATCHES "^(OFF|GENERATE|USE)$")
+  message(FATAL_ERROR
+    "Invalid WITH_CRIMSON_PGO='${WITH_CRIMSON_PGO}'; expected OFF, GENERATE, or USE")
+endif()
+if(NOT WITH_CRIMSON AND NOT _crimson_pgo_mode STREQUAL "OFF")
+  message(WARNING
+    "WITH_CRIMSON_PGO=${WITH_CRIMSON_PGO} ignored because WITH_CRIMSON is OFF")
+  set(_crimson_pgo_mode "OFF")
+endif()
+
+set(CRIMSON_OPT_COMPILE_OPTIONS "")
+set(CRIMSON_OPT_LINK_OPTIONS "")
+if(WITH_CRIMSON)
+  set(_crimson_opt_flags "")
+  if(WITH_CRIMSON_O3)
+    list(APPEND _crimson_opt_flags -O3)
+    list(APPEND CRIMSON_OPT_LINK_OPTIONS -O3)
+  endif()
+  if(WITH_CRIMSON_LTO)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      list(APPEND _crimson_opt_flags -flto=auto)
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS -flto=auto)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      list(APPEND _crimson_opt_flags -flto=thin)
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS -flto=thin)
+    else()
+      message(FATAL_ERROR
+        "WITH_CRIMSON_LTO is only supported with GNU or Clang compilers")
+    endif()
+  endif()
+  if(_crimson_pgo_mode STREQUAL "GENERATE")
+    file(MAKE_DIRECTORY "${CRIMSON_PGO_DIR}")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      list(APPEND _crimson_opt_flags
+        "-fprofile-generate=${CRIMSON_PGO_DIR}"
+        "-fprofile-update=atomic")
+      if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "12.0")
+        list(APPEND _crimson_opt_flags
+          "-fprofile-prefix-path=${CMAKE_BINARY_DIR}")
+      endif()
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS
+        "-fprofile-generate=${CRIMSON_PGO_DIR}")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      list(APPEND _crimson_opt_flags
+        "-fprofile-instr-generate=${CRIMSON_PGO_DIR}/crimson-%p.profraw")
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS
+        "-fprofile-instr-generate=${CRIMSON_PGO_DIR}/crimson-%p.profraw")
+    else()
+      message(FATAL_ERROR
+        "WITH_CRIMSON_PGO is only supported with GNU or Clang compilers")
+    endif()
+  elseif(_crimson_pgo_mode STREQUAL "USE")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      if(NOT IS_DIRECTORY "${CRIMSON_PGO_DIR}")
+        message(FATAL_ERROR
+          "WITH_CRIMSON_PGO=USE requires existing CRIMSON_PGO_DIR directory: ${CRIMSON_PGO_DIR}")
+      endif()
+      list(APPEND _crimson_opt_flags
+        "-fprofile-use=${CRIMSON_PGO_DIR}"
+        "-fprofile-correction"
+        "-Wno-error=coverage-mismatch")
+      if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "12.0")
+        list(APPEND _crimson_opt_flags
+          "-fprofile-prefix-path=${CMAKE_BINARY_DIR}")
+      endif()
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS
+        "-fprofile-use=${CRIMSON_PGO_DIR}")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      if(NOT EXISTS "${CRIMSON_PGO_DIR}/crimson.profdata")
+        message(FATAL_ERROR
+          "WITH_CRIMSON_PGO=USE requires merged profile data file: ${CRIMSON_PGO_DIR}/crimson.profdata")
+      endif()
+      list(APPEND _crimson_opt_flags
+        "-fprofile-instr-use=${CRIMSON_PGO_DIR}/crimson.profdata")
+      list(APPEND CRIMSON_OPT_LINK_OPTIONS
+        "-fprofile-instr-use=${CRIMSON_PGO_DIR}/crimson.profdata")
+    else()
+      message(FATAL_ERROR
+        "WITH_CRIMSON_PGO is only supported with GNU or Clang compilers")
+    endif()
+  endif()
+  foreach(_flag IN LISTS _crimson_opt_flags)
+    list(APPEND CRIMSON_OPT_COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:C,CXX>:${_flag}>")
+  endforeach()
+  unset(_crimson_opt_flags)
+  unset(_flag)
+  message(STATUS "crimson optimization flags: O3=${WITH_CRIMSON_O3} LTO=${WITH_CRIMSON_LTO} PGO=${_crimson_pgo_mode} (dir=${CRIMSON_PGO_DIR})")
+endif()
+unset(_crimson_pgo_mode)
+
 # Jerasure & GF-Complete
 option(WITH_SYSTEM_JERASURE "require and build with system jerasure and gf-complete" OFF)
 if(WITH_SYSTEM_JERASURE)
@@ -1030,6 +1194,7 @@ add_subdirectory(src)
 
 add_subdirectory(qa)
 add_subdirectory(doc)
+add_subdirectory(ReleaseNotes)
 if(WITH_MANPAGE)
   add_subdirectory(man)
 endif(WITH_MANPAGE)

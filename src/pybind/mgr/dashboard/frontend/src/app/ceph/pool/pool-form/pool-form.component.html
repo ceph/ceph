@@ -299,12 +299,17 @@
             >
               <div cdsCol>
                 <cds-checkbox
-                  id="ec-overwrites"
-                  formControlName="ecOverwrites"
+                  id="ec-optimizations"
+                  formControlName="ecOptimizations"
+                  [readOnly]="ecOptimizationsLocked"
+                  [helperText]="
+                    ecOptimizationsSetByCluster
+                      ? ecOptimizationsHelperTpl
+                      : ecOptimizationsHelperText
+                  "
+                  i18n
+                  >EC optimizations</cds-checkbox
                 >
-                  <ng-container i18n> Flags </ng-container>
-                  <cd-help-text i18n> EC Overwrites </cd-help-text>
-                </cds-checkbox>
               </div>
             </div>
           }
@@ -1156,3 +1161,41 @@
     </form>
   </ng-container>
 </div>
+
+<ng-template #ecOptimizationsHelperTpl>
+  {{ ecOptimizationsHelperText }}&nbsp;
+  @if (permissions?.configOpt?.update) {
+    <a
+      id="ec-optimizations-disable"
+      cdsLink
+      [inline]="true"
+      size="sm"
+      tabindex="0"
+      (click)="disableEcOptimizationsForCluster()"
+      (keydown.enter)="disableEcOptimizationsForCluster()"
+      i18n
+      >Turn off</a
+    >
+  }
+</ng-template>
+
+<ng-template #ecOptimizationsDisableTpl>
+  <div
+    cdsStack="vertical"
+    [gap]="5"
+  >
+    <p
+      class="cds--type-body-01"
+      i18n
+    >
+      New erasure-coded pools will no longer get EC optimizations automatically. You can still turn
+      them on for each pool when you create it.
+    </p>
+    <p
+      class="cds--type-body-01"
+      i18n
+    >
+      This changes the cluster's pool creation default. Existing pools are not affected.
+    </p>
+  </div>
+</ng-template>

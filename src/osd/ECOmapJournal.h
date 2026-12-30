@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "include/buffer.h"
+#include "os/ObjectStore.h"
 
 #include "osd_types.h"
 
@@ -104,6 +105,7 @@ class ECOmapHeader {
 };
 
 class ECOmapJournal {
+ public:
   using UpdateMapType = std::map<std::string, ECOmapValue>;
   using RangeMapType = std::map<std::string, std::optional<std::string>>;
  private:
@@ -147,3 +149,105 @@ class ECOmapJournal {
   void trim_delete(const hobject_t &hoid, const version_t version);
   std::pair<gen_t, bool> get_generation(const hobject_t &hoid) const;
 };
+
+namespace ec_omap {
+
+/// Whether key is in one of the ranges that the journal removed
+bool should_be_removed(
+  const ECOmapJournal::RangeMapType &removed_ranges,
+  std::string_view key);
+
+/// Erase from out the keys in the ranges that the journal removed
+void remove_keys_in_ranges(
+  const ECOmapJournal::RangeMapType &removed_ranges,
+  std::map<std::string, ceph::buffer::list> *out);
+
+/**
+ * One iteration over the omap of an object, as the client must see it:
+ * the keys in the store, with the updates of the journal that the store
+ * does not have yet.
+ *
+ * Give each key and value of the store, in order, to on_store_entry(),
+ * and call finish() once the store has no more keys. f is called for
+ * each key and value of the result, in order, until it returns STOP.
+ */
+template <typename F>
+class IterateMerger {
+  ECOmapJournal::UpdateMapType update_map;
+  ECOmapJournal::RangeMapType removed_ranges;
+  // non-const: bufferlist::c_str() may rebuild the buffer
+  ECOmapJournal::UpdateMapType::iterator journal_it;
+  F f;
+  bool stopped = false;
+
+  ObjectStore::omap_iter_ret_t call(
+    const std::string &key,
+    ceph::buffer::list &value) {
+    const auto r = f(key, std::string_view(value.c_str(), value.length()));
+    if (r == ObjectStore::omap_iter_ret_t::STOP) {
+      stopped = true;
+    }
+    return r;
+  }
+
+public:
+  IterateMerger(
+    std::tuple<ECOmapJournal::UpdateMapType,
+               ECOmapJournal::RangeMapType> &&updates,
+    const ObjectStore::omap_iter_seek_t &start_from,
+    F f)
+    : update_map(std::move(std::get<0>(updates))),
+      removed_ranges(std::move(std::get<1>(updates))),
+      f(std::move(f)) {
+    // as the store does: UPPER_BOUND skips seek_position itself
+    journal_it =
+      start_from.seek_type == ObjectStore::omap_iter_seek_t::UPPER_BOUND ?
+      update_map.upper_bound(start_from.seek_position) :
+      update_map.lower_bound(start_from.seek_position);
+  }
+
+  // Updates in update_map take priority over removed_ranges
+  ObjectStore::omap_iter_ret_t on_store_entry(
+    std::string_view store_key,
+    std::string_view store_value) {
+    bool found_store_key_in_journal = false;
+    while (journal_it != update_map.end() && journal_it->first <= store_key) {
+      if (journal_it->first == store_key) {
+        found_store_key_in_journal = true;
+      }
+      if (journal_it->second.value.has_value()) {
+        if (call(journal_it->first, *journal_it->second.value) ==
+            ObjectStore::omap_iter_ret_t::STOP) {
+          return ObjectStore::omap_iter_ret_t::STOP;
+        }
+      }
+      ++journal_it;
+    }
+    if (found_store_key_in_journal) {
+      return ObjectStore::omap_iter_ret_t::NEXT;
+    }
+    if (should_be_removed(removed_ranges, store_key)) {
+      return ObjectStore::omap_iter_ret_t::NEXT;
+    }
+    const auto r = f(store_key, store_value);
+    if (r == ObjectStore::omap_iter_ret_t::STOP) {
+      stopped = true;
+    }
+    return r;
+  }
+
+  /// The keys of the journal after the last key of the store.
+  /// Returns STOP if f stopped the iteration.
+  ObjectStore::omap_iter_ret_t finish() {
+    while (!stopped && journal_it != update_map.end()) {
+      if (journal_it->second.value.has_value()) {
+        call(journal_it->first, *journal_it->second.value);
+      }
+      ++journal_it;
+    }
+    return stopped ? ObjectStore::omap_iter_ret_t::STOP
+                   : ObjectStore::omap_iter_ret_t::NEXT;
+  }
+};
+
+} // namespace ec_omap

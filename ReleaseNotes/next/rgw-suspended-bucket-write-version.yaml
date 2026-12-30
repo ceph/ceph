@@ -1,0 +1,17 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `PutObject`, `CopyObject` and `CompleteMultipartUpload` now ignore a
+          `versionId` query parameter on a bucket that does not have versioning
+          enabled, and write the null version. Previously, on a bucket with
+          suspended versioning, such a request overwrote the version that it
+          named. See [issue 83184](https://tracker.ceph.com/issues/83184).
+        - |
+          On a bucket with suspended versioning, `PutObject` could overwrite the
+          current version instead of the null version when a bucket notification
+          had a metadata filter. `CompleteMultipartUpload` could do the same when
+          a policy had an `s3:ExistingObjectTag` or `s3:ResourceTag` condition.
+          Both now write the null version. See
+          [issue 83184](https://tracker.ceph.com/issues/83184).

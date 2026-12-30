@@ -473,11 +473,11 @@ private:
             topic_info.dest.push_endpoint, topic_info.dest.arn_topic,
             RGWHTTPArgs(topic_info.dest.push_endpoint_args, this), cct);
         ldpp_dout(this, 20)
-            << "INFO: push endpoint created: " << topic_info.dest.push_endpoint
+            << "INFO: push endpoint created for topic: " << topic_info.dest.arn_topic
             << dendl;
       } catch (const RGWPubSubEndpoint::configuration_error& e) {
-        ldpp_dout(this, 5) << "WARNING: failed to create push endpoint: "
-                           << topic_info.dest.push_endpoint
+        ldpp_dout(this, 5) << "WARNING: failed to create push endpoint for topic: "
+                           << topic_info.dest.arn_topic
                            << ". error: " << e.what()
                            << " (will retry sending events) " << dendl;
         continue;
@@ -1011,6 +1011,7 @@ static inline void populate_event(reservation_t& res,
   event.eventTime = mtime;
   event.eventName = to_event_string(event_type);
   event.userIdentity = res.user_id;    // user that triggered the change
+  event.sourceIPAddress = res.source_ip;
   event.x_amz_request_id = res.req_id; // request ID of the original change
   event.x_amz_id_2 = res.store->getRados()->host_id; // RGW on which the change was made
   // configurationId is filled from notification configuration
@@ -1309,8 +1310,8 @@ int publish_commit(rgw::sal::Object* obj,
 	  topic.cfg.dest.arn_topic,
 	  RGWHTTPArgs(topic.cfg.dest.push_endpoint_args, dpp),
 	  dpp->get_cct());
-        ldpp_dout(res.dpp, 20) << "INFO: push endpoint created: "
-			       << topic.cfg.dest.push_endpoint << dendl;
+        ldpp_dout(res.dpp, 20) << "INFO: push endpoint created for topic: "
+			       << topic.cfg.dest.arn_topic << dendl;
         const auto ret = push_endpoint->send(dpp, event_entry.event, res.yield);
         if (ret < 0) {
           ldpp_dout(dpp, 1)
@@ -1431,6 +1432,9 @@ reservation_t::reservation_t(const DoutPrefixProvider* _dpp,
   yield(y)
 {
   filter_amz_meta(x_meta_map, _s->info.x_meta_map);
+  if (auto i = _s->env.find("aws:SourceIp"); i != _s->env.end()) {
+    source_ip = i->second;
+  }
 }
 
 reservation_t::reservation_t(const DoutPrefixProvider* _dpp,

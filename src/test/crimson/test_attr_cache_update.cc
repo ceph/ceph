@@ -14,7 +14,9 @@
 using crimson::osd::attr_map_t;
 using crimson::osd::omap_header_t;
 using crimson::osd::tracked_attrs_t;
+using crimson::osd::pending_meta_attrs_t;
 using crimson::osd::update_attr_cache;
+using crimson::osd::update_attr_cache_meta;
 
 namespace {
 
@@ -392,4 +394,47 @@ TEST_F(AttrCacheUpdate, CloneFromUntrackedObjectAborts)
   ceph::os::Transaction t;
   t.clone(cid, g(other), g(head));
   EXPECT_DEATH(apply(t), "");
+}
+
+TEST_F(AttrCacheUpdate, FastPathMetaMatchesTransactionHead)
+{
+  head_attrs = attrs_of({{"_", "oi1"}, {"snapset", "ss1"}, {"_user", "keep"}});
+  head_header = bl_of("hdr");
+  attr_map_t fast_attrs = head_attrs;
+
+  ceph::os::Transaction t;
+  t.write(cid, g(head), 0, 4, bl_of("data"));
+  setattr(t, head, "_", "oi2");
+  setattr(t, head, "snapset", "ss2");
+  apply(t);
+
+  pending_meta_attrs_t pending{bl_of("oi2"), bl_of("ss2")};
+  update_attr_cache_meta(fast_attrs, std::move(pending));
+
+  expect_attrs(head_attrs, fast_attrs);
+  expect_header("hdr", head_header);
+}
+
+TEST_F(AttrCacheUpdate, FastPathMetaMatchesTransactionNonHead)
+{
+  head_attrs = attrs_of({{"_", "oi1"}, {"_user", "keep"}});
+  attr_map_t fast_attrs = head_attrs;
+
+  ceph::os::Transaction t;
+  setattr(t, head, "_", "oi2");
+  apply(t);
+
+  pending_meta_attrs_t pending{bl_of("oi2"), std::nullopt};
+  update_attr_cache_meta(fast_attrs, std::move(pending));
+
+  expect_attrs(head_attrs, fast_attrs);
+}
+
+TEST_F(AttrCacheUpdate, FastPathMetaInsertsIntoEmptyCache)
+{
+  attr_map_t fast_attrs;
+  pending_meta_attrs_t pending{bl_of("oi1"), bl_of("ss1")};
+  update_attr_cache_meta(fast_attrs, std::move(pending));
+
+  expect_attrs(attrs_of({{"_", "oi1"}, {"snapset", "ss1"}}), fast_attrs);
 }

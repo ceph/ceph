@@ -2,6 +2,10 @@
 Quincy
 ======
 
+.. meta::
+   :description: Release notes for Ceph Quincy from v17.2.0 on: notable changes, major changes from Pacific, security fixes, changelogs, and upgrade instructions from Octopus or Pacific.
+   :ceph-page-type: reference
+
 Quincy is the 17th stable release of Ceph. It is named after Squidward
 Quincy Tentacles from Spongebob Squarepants.
 

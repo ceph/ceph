@@ -2,6 +2,10 @@
 LDAP Authentication
 ===================
 
+.. meta::
+   :description: Authenticate Ceph Object Gateway S3 users against an LDAP or Active Directory server: set the rgw_ldap options and search filters, generate tokens with radosgw-token, and migrate to STS.
+   :ceph-page-type: procedure
+
 You can delegate the Ceph Object Gateway authentication to an LDAP server.
 
 How it works

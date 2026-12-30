@@ -4,6 +4,10 @@
  ceph-dencoder -- ceph encoder/decoder utility
 ==============================================
 
+.. meta::
+   :description: The ceph-dencoder commands that import, decode, encode and export Ceph data structures and print them as JSON, with examples for an object attribute and a CephFS metadata object.
+   :ceph-page-type: reference
+
 .. program:: ceph-dencoder
 
 Synopsis

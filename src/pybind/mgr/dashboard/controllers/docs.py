@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union, get_args, get_origin
 
 import cherrypy
 
@@ -143,6 +143,15 @@ class Docs(BaseController):
         return parameters
 
     @classmethod
+    def _gen_map_schema(cls, map_type: Any) -> Dict[str, Any]:
+        """ Generates the schema of a map with arbitrary keys. """
+        schema: Dict[str, Any] = {'type': str(SchemaType.OBJECT)}
+        type_args = get_args(map_type)
+        if type_args:  # a bare Dict has none
+            schema['additionalProperties'] = {'type': cls._type_to_str(type_args[1])}
+        return schema
+
+    @classmethod
     def _gen_schema_for_content(cls, params: List[Any]) -> Dict[str, Any]:
         """
         Generates information to the content-object in OpenAPI Spec.
@@ -159,8 +168,10 @@ class Docs(BaseController):
             if param['required']:
                 required_params.append(param['name'])
 
-            props = {}
-            if 'type' in param:
+            props: Dict[str, Any] = {}
+            if 'type' in param and get_origin(param['type']) is dict:  # e.g. Dict[str, str]
+                props = cls._gen_map_schema(param['type'])
+            elif 'type' in param:
                 props['type'] = cls._type_to_str(param['type'])
                 if 'nested_params' in param:
                     if props['type'] == str(SchemaType.ARRAY):  # dict in array

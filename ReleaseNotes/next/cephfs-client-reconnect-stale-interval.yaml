@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The new `client_reconnect_stale_interval` option sets how often a
+          client with `client_reconnect_stale` may reconnect by itself after being
+          blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
+          now means no limit. The first such reconnect is always allowed.

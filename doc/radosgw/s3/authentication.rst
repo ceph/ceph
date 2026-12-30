@@ -2,6 +2,10 @@
  Authentication and ACLs
 =========================
 
+.. meta::
+   :description: S3 authentication and ACLs in the Ceph Object Gateway (RGW): AWS Signature v4 and v2, presigned URLs, Keystone, and the ACL permission each S3 and SNS operation needs.
+   :ceph-page-type: reference
+
 Requests to the RADOS Gateway (RGW) can be either authenticated or 
 unauthenticated. RGW assumes unauthenticated requests are sent by an anonymous 
 user. RGW supports canned ACLs.

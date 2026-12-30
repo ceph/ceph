@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `s3:ObjectCreated:Post` notifications now report the uploaded object's
+          modification time in `eventTime` and, when versioning is enabled on the
+          bucket, its version ID in `versionId`. Previously `eventTime` could be
+          `0.000000` and `versionId` could be empty. See
+          [issue 83166](https://tracker.ceph.com/issues/83166).
+        - |
+          A Swift form POST now sends an `s3:ObjectCreated:Post` notification for
+          each uploaded file, with the key of the object written for that file.
+          Previously it sent at most one notification for the whole form, with an
+          empty object key.

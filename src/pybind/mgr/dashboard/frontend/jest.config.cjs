@@ -23,15 +23,14 @@ const jestConfig = {
     'node_modules/(?!.*\\.mjs$|lodash-es|carbon-components-angular|@angular/localize|' + esModules.join('|') + ')'
   ],
   transform: {
-    '^.+\\.(ts|html|mjs)$': [
+    '^.+\\.(ts|js|mjs|html)$': [
       'jest-preset-angular',
       {
         useESM: true,
         stringifyContentPathRegex: '\\.(html|svg)$',
         tsconfig: '<rootDir>/tsconfig.spec.json',
       }
-    ],
-    '^.+\\.(js)$': 'babel-jest'
+    ]
   },
   setupFiles: ['jest-canvas-mock'],
   coverageReporters: ['cobertura', 'html'],

@@ -4,6 +4,10 @@
 Damaged Ranks
 =============
 
+.. meta::
+   :description: Inspect damaged CephFS ranks and the MDS damage table, tell rank damage from metadata damage, and clear the damaged flag with ceph mds repaired once the cause is fixed.
+   :ceph-page-type: procedure
+
 A file system rank is marked *damaged* when an MDS daemon encounters
 unrecoverable errors while reading the rank's metadata from the
 metadata pool: for example, a journal that cannot be replayed or

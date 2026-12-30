@@ -3,14 +3,20 @@
 
 #pragma once
 
+#include <algorithm>
+#include <deque>
 #include <ranges>
+#include <string_view>
 #include <type_traits>
+#include <vector>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/sharded.hh>
 #include "common/config.h"
 #include "common/config_obs.h"
 #include "common/config_obs_mgr.h"
 #include "common/errno.h"
+#include "include/ceph_assert.h"
+#include "crimson/common/config_key.h"
 
 namespace ceph {
 class Formatter;
@@ -36,8 +42,67 @@ class ConfigProxy : public seastar::peering_sharded_service<ConfigProxy>
   md_config_t* remote_config = nullptr;
   std::unique_ptr<md_config_t> local_config;
 
+  // A copy of *values that this shard owns, at the same address for the
+  // life of the shard, see get_local_values(). Updated whenever values is.
+  ConfigValues local_values;
+
   using ConfigObserver = ceph::md_config_obs_impl<ConfigProxy>;
   ObserverMgr<ConfigObserver> obs_mgr;
+
+  // The effective values of the options that were read by a hashed key
+  // (see conf_key_t), indexed by that hash. Filled on first use, and
+  // emptied whenever this shard's 'values' is replaced.
+  //
+  // An open-addressing table, its size a power of two: a hit is one masked
+  // index and, nearly always, one probe. The values live in a deque, so
+  // that a reference to one stays valid while the table grows.
+  struct cached_val_t {
+    std::string_view name;
+    Option::value_t value;
+  };
+  struct cache_slot_t {
+    uint64_t hash = 0;
+    cached_val_t* val = nullptr;   // null: the slot is free
+  };
+  static constexpr std::size_t val_cache_initial_slots = 64;
+  mutable std::vector<cache_slot_t> val_cache_slots =
+    std::vector<cache_slot_t>(val_cache_initial_slots);
+  mutable std::deque<cached_val_t> val_cache_store;
+
+  void invalidate_cache() noexcept {
+    if (val_cache_store.empty()) {
+      return;
+    }
+    std::ranges::fill(val_cache_slots, cache_slot_t{});
+    val_cache_store.clear();
+  }
+
+  // the slot holding 'hash', or the free one where it should go
+  cache_slot_t& find_cache_slot(uint64_t hash) const noexcept {
+    const std::size_t mask = val_cache_slots.size() - 1;
+    for (std::size_t i = hash & mask; ; i = (i + 1) & mask) {
+      auto& slot = val_cache_slots[i];
+      if (slot.hash == hash || !slot.val) {
+        return slot;
+      }
+    }
+  }
+
+  cached_val_t& cache_value(conf_key_t key, Option::value_t&& value) const {
+    // at most half full, so that probe sequences stay short (and end)
+    if ((val_cache_store.size() + 1) * 2 > val_cache_slots.size()) {
+      std::vector<cache_slot_t> old(val_cache_slots.size() * 2);
+      old.swap(val_cache_slots);
+      for (const auto& slot : old) {
+        if (slot.val) {
+          find_cache_slot(slot.hash) = slot;
+        }
+      }
+    }
+    auto& val = val_cache_store.emplace_back(key.name, std::move(value));
+    find_cache_slot(key.hash) = cache_slot_t{key.hash, &val};
+    return val;
+  }
 
   const md_config_t& get_config() const {
     return remote_config ? *remote_config : * local_config;
@@ -62,6 +127,8 @@ class ConfigProxy : public seastar::peering_sharded_service<ConfigProxy>
       auto apply_and_propagate = [&owner, new_values]() {
         ObserverMgr<ConfigObserver>::rev_obs_map rev_obs;
         owner.values.reset(new_values);
+        owner.local_values = *owner.values;
+        owner.invalidate_cache();
         std::map<std::string, bool> changes_present;
         for (const auto& change : owner.values->changed) {
           std::string dummy;
@@ -82,6 +149,8 @@ class ConfigProxy : public seastar::peering_sharded_service<ConfigProxy>
             [foreign_values = seastar::make_foreign(new_values)](ConfigProxy& proxy) mutable {
               proxy.values.reset();
               proxy.values = std::move(foreign_values);
+              proxy.local_values = *proxy.values;
+              proxy.invalidate_cache();
 
               std::map<std::string, bool> changes_present;
               for (const auto& change : proxy.values->changed) {
@@ -124,6 +193,14 @@ public:
   }
   const ConfigValues get_config_values() {
      return *values.get();
+  }
+  // The values of this shard, at an address that stays valid for the life
+  // of the shard. A config change replaces the object behind operator->()
+  // and frees the old one, so code that keeps a reference across a wait
+  // (cls methods run in a seastar::thread and wait for reads) must use this.
+  // A change that lands during the wait updates these values in place.
+  const ConfigValues& get_local_values() const noexcept {
+    return local_values;
   }
   ConfigValues* operator->() noexcept {
     return values.get();
@@ -175,6 +252,36 @@ public:
   template<typename T>
   const T get_val(std::string_view key) const {
     return get_config().template get_val<T>(*values, key);
+  }
+  /**
+   * The value of an option named by a hashed key, e.g.
+   * get_val<uint64_t>("osd_max_pgls"_ckey).
+   *
+   * Much cheaper than the by-name flavour, as the effective value is taken
+   * from this shard's cache. The first read of an option after a
+   * configuration change takes the by-name path, and refills the cache.
+   *
+   * The reference is valid until the next configuration change: do not
+   * hold on to it across a point where the reactor may run something else.
+   *
+   * As with the by-name flavour, std::bad_variant_access is thrown for an
+   * unknown option, or one that is not of type T.
+   */
+  template<typename T>
+  const T& get_val(conf_key_t key) const {
+    const auto& slot = find_cache_slot(key.hash);
+    if (!slot.val) [[unlikely]] {
+      return std::get<T>(
+        cache_value(
+          key,
+          Option::value_t{
+            std::in_place_type<T>,
+            get_config().template get_val<T>(*values, key.name)}).value);
+    }
+    // two option names with the same hash?
+    ceph_assert(slot.val->name.data() == key.name.data() ||
+                slot.val->name == key.name);
+    return std::get<T>(slot.val->value);
   }
 
   int get_all_sections(std::vector<std::string>& sections) const {
@@ -250,7 +357,14 @@ inline ConfigProxy::ShardedConfig& sharded_conf() {
 }
 
 template<typename T>
-const T get_conf(const std::string& key) {
+const T get_conf(std::string_view key) {
+  return local_conf().template get_val<T>(key);
+}
+
+/// the cheap flavour: get_conf<T>("option_name"_ckey).
+/// See ConfigProxy::get_val(conf_key_t) for the lifetime of the reference.
+template<typename T>
+const T& get_conf(conf_key_t key) {
   return local_conf().template get_val<T>(key);
 }
 

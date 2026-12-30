@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The STS `AssumeRole` and `AssumeRoleWithWebIdentity` actions now consult
+          identity policy according to the AWS same-account and cross-account policy
+          evaluation rules. They had previously only consulted the role's trust policy.
+          This means that account users will now require an Allow from identity policy
+          to assume roles in other accounts.

@@ -5363,7 +5363,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 // Test the shard versions of an object of a pool over two zones: the shards
 // of each zone have the versions of the first zone's shards
-TEST(PrimaryLogPG, get_shard_versions_over_zones)
+TEST(object_info_t, get_shard_versions_over_zones)
 {
   pg_pool_t pool;
   pool.type = pg_pool_t::TYPE_ERASURE;
@@ -5375,7 +5375,7 @@ TEST(PrimaryLogPG, get_shard_versions_over_zones)
   oi.shard_versions[shard_id_t(1)] = eversion_t(1, 3);
   oi.shard_versions[shard_id_t(2)] = eversion_t(1, 5);
 
-  const auto versions = PrimaryLogPG::get_shard_versions(oi, pool);
+  const auto versions = oi.get_shard_versions(pool);
   ASSERT_EQ(6u, versions.size());
   for (int zone = 0; zone < 2; ++zone) {
     EXPECT_EQ(eversion_t(1, 5), versions.at(shard_id_t(zone * 3)));

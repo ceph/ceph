@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          In a multisite configuration, changes to the tags, ACL, object lock
+          retention or legal hold of an object that was permanently restored from a
+          cloud tier now replicate to other zones. Previously a zone that already had
+          the restored object did not receive these changes. See
+          [issue 83164](https://tracker.ceph.com/issues/83164).

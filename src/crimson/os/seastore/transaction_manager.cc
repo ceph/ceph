@@ -728,20 +728,14 @@ TransactionManager::update_lba_mappings(
         // CLEANER trnasactions, because the crc of the original extent may
         // be reused.
         // also see rewrite_logical_extent()
-	if (!extent->get_last_committed_crc()) {
-	  if (get_checksum_needed(extent->get_paddr())) {
-	    extent->set_last_committed_crc(extent->calc_crc32c());
-	  } else {
-	    extent->set_last_committed_crc(CRC_NULL);
-	  }
-	}
-#ifndef NDEBUG
 	if (get_checksum_needed(extent->get_paddr())) {
+	  if (!extent->get_last_committed_crc()) {
+	    extent->set_last_committed_crc(extent->calc_crc32c());
+	  }
 	  assert(extent->get_last_committed_crc() == extent->calc_crc32c());
 	} else {
-	  assert(extent->get_last_committed_crc() == CRC_NULL);
+	  extent->set_last_committed_crc(CRC_NULL);
 	}
-#endif
         lextents.emplace_back(extent->template cast<LogicalChildNode>());
       } else {
         assert(is_physical_type(extent->get_type()));
@@ -1006,14 +1000,23 @@ TransactionManager::rewrite_logical_extent(
 
     DEBUGT("rewriting meta -- {} to {}", t, *extent, *nextent);
 
-#ifndef NDEBUG
-    if (get_checksum_needed(extent->get_paddr())) {
-      assert(extent->get_last_committed_crc() == extent->calc_crc32c());
-    } else {
-      assert(extent->get_last_committed_crc() == CRC_NULL);
+    auto crc = extent->get_last_committed_crc();
+    if (crc != CRC_NULL && get_checksum_needed(extent->get_paddr())) {
+      assert(crc == extent->calc_crc32c());
     }
-#endif
-    nextent->set_last_committed_crc(extent->get_last_committed_crc());
+    if (nextent->get_paddr().is_delayed()) {
+      // Delayed OOL rewrite: update_lba_mappings() will compute (or clear)
+      // last_committed_crc using the final destination paddr.
+      nextent->set_last_committed_crc(
+        get_checksum_needed(extent->get_paddr()) ? crc : CRC_NULL);
+    } else if (get_checksum_needed(nextent->get_paddr())) {
+      if (crc == CRC_NULL) {
+        crc = nextent->calc_crc32c();
+      }
+      nextent->set_last_committed_crc(crc);
+    } else {
+      nextent->set_last_committed_crc(CRC_NULL);
+    }
     /* This update_mapping is, strictly speaking, unnecessary for delayed_alloc
      * extents since we're going to do it again once we either do the ool write
      * or allocate a relative inline addr.  TODO: refactor AsyncCleaner to
@@ -2094,6 +2097,54 @@ TransactionManagerRef make_transaction_manager(
     shard_stats);
 }
 
+TransactionManager::clone_iertr::future<LBAMapping>
+TransactionManager::copy_extent_range(
+  Transaction &t,
+  LBAMapping mapping,
+  LBAMapping pos,
+  laddr_t dst_laddr,
+  extent_len_t clone_offset,
+  extent_len_t clone_len)
+{
+  LOG_PREFIX(TransactionManager::copy_extent_range);
+  ceph_assert(mapping.get_extent_type() ==
+              extent_types_t::OBJECT_DATA_BLOCK);
+  ceph_assert(clone_offset + clone_len <= mapping.get_length());
+  SUBDEBUGT(seastore_tm,
+    "copy {} 0x{:x}~0x{:x} -> {}",
+    t, mapping, clone_offset, clone_len, dst_laddr);
+  auto read = co_await read_pin<ObjectDataBlock>(
+    t, mapping, clone_offset, clone_len);
+  auto bl = read.get_range(clone_offset, clone_len);
+  ceph_assert(bl.length() == clone_len);
+  auto exts = co_await alloc_data_extents<ObjectDataBlock>(
+    t,
+    laddr_hint_t::create_as_fixed(dst_laddr, get_block_size()),
+    clone_len,
+    std::move(pos)
+  ).handle_error_interruptible(
+    clone_iertr::pass_further{},
+    crimson::ct_error::enospc::assert_failure(
+      "unexpected enospc during cross-object clone_range")
+  );
+  auto iter = bl.cbegin();
+  extent_len_t copied = 0;
+  for (auto &extent : exts) {
+    ceph_assert(extent->get_laddr() ==
+                (dst_laddr + copied).checked_to_laddr());
+    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+    copied += extent->get_length();
+  }
+  ceph_assert(copied == clone_len);
+  auto last = co_await get_pin(t, *exts.back()
+  ).handle_error_interruptible(
+    clone_iertr::pass_further{},
+    crimson::ct_error::enoent::assert_failure(
+      "cloned extent missing")
+  );
+  co_return co_await last.next();
+}
+
 TransactionManager::clone_ret TransactionManager::clone_range(
   Transaction &t,
   laddr_t src_base,
@@ -2121,20 +2172,36 @@ TransactionManager::clone_ret TransactionManager::clone_range(
     extent_len_t clone_len = mapping.get_length() - clone_offset;
     clone_len = std::min(clone_len, left);
     left -= clone_len;
+    auto dst_laddr = (dst_base + cloned_to).checked_to_laddr();
     if (!mapping.is_indirect() && mapping.get_val().is_zero()) {
       auto r = co_await reserve_region(
- t,
- std::move(pos),
- (dst_base + cloned_to).checked_to_laddr(),
- clone_len,
- mapping.get_extent_type()
+        t,
+        std::move(pos),
+        dst_laddr,
+        clone_len,
+        mapping.get_extent_type()
       ).handle_error_interruptible(
- clone_iertr::pass_further{},
- crimson::ct_error::assert_all("unexpected error")
+        clone_iertr::pass_further{},
+        crimson::ct_error::assert_all("unexpected error")
       );
-      assert((dst_base + cloned_to).checked_to_laddr() == r.get_key());
+      assert(dst_laddr == r.get_key());
       cloned_to += clone_len;
       pos = co_await r.next();
+      mapping = co_await mapping.next();
+      continue;
+    }
+    // An indirect mapping records only a local_clone_id. Rebuilding its
+    // source laddr (pladdr_t::build_laddr) keeps the destination's object
+    // id, so it can point at another snapshot of the same object and at
+    // nothing else. EC rollback clones a head ghobject onto a generation
+    // ghobject; those get different local_object_ids, and the rebuilt key
+    // falls outside the source extent (get_intermediate_offset asserts).
+    // Copy the bytes into a direct mapping instead of sharing.
+    if (mapping.get_key().get_object_prefix() !=
+        dst_laddr.get_object_prefix()) {
+      pos = co_await copy_extent_range(
+        t, mapping, std::move(pos), dst_laddr, clone_offset, clone_len);
+      cloned_to += clone_len;
       mapping = co_await mapping.next();
       continue;
     }

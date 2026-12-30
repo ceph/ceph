@@ -2,6 +2,10 @@
 Purge Queue
 ============
 
+.. meta::
+   :description: How the MDS purge queue deletes files in the background, the four options that throttle it and when to raise them, and the purge_queue perf counters that show its backlog.
+   :ceph-page-type: concept
+
 MDS maintains a data structure known as **Purge Queue** which is responsible
 for managing and executing the parallel deletion of files.
 There is a purge queue for every MDS rank. Purge queues consist of purge items

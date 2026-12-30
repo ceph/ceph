@@ -120,14 +120,19 @@ ReplicatedBackend::submit_transaction(
   // obcs sees the new xattrs and omap header
   {
     static_assert(std::is_same_v<ObjectContext::attr_cache_t, attr_map_t>);
-    std::array<tracked_attrs_t, 3> objs;
-    size_t num_objs = 0;
-    for (auto o : {obc.get(), _new_clone.get(), rollback_to.get()}) {
-      if (o) {
-        objs[num_objs++] = {&o->get_oid(), &o->attr_cache, &o->omap_header};
+    if (osd_op_p.pending_meta_attrs && obc && !_new_clone && !rollback_to) {
+      update_attr_cache_meta(
+        obc->attr_cache, std::move(*osd_op_p.pending_meta_attrs));
+    } else {
+      std::array<tracked_attrs_t, 3> objs;
+      size_t num_objs = 0;
+      for (auto o : {obc.get(), _new_clone.get(), rollback_to.get()}) {
+        if (o) {
+          objs[num_objs++] = {&o->get_oid(), &o->attr_cache, &o->omap_header};
+        }
       }
+      update_attr_cache(txn, std::span(objs.data(), num_objs));
     }
-    update_attr_cache(txn, std::span(objs.data(), num_objs));
   }
 
   cancel_pct_update();
@@ -178,7 +183,11 @@ ReplicatedBackend::submit_transaction(
       m = new_repop_msg(
 	pg_shard, hoid, encoded_txn_p_bl, encoded_txn_d_bl, osd_op_p,
 	min_epoch, map_epoch, log_entries, false, tid);
-      if (pg.is_missing_on_peer(pg_shard, hoid)) {
+      // Explicit pushes/deletes are only needed for backfill targets.
+      // Async recovery targets already got these log entries added to
+      // their peer_missing (and missing_loc) by pre_submit_op().
+      if (pg.is_backfill_target(pg_shard) &&
+        pg.is_missing_on_peer(pg_shard, hoid)) {
 	if (_new_clone) {
 	  // The head is in the push queue but hasn't been pushed yet.
 	  // We need to ensure that the newly created clone will be

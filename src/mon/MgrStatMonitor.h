@@ -26,6 +26,8 @@ struct Subscription;
   std::map<std::string,ProgressEvent> pending_progress_events;
   ceph::buffer::list pending_service_map_bl;
   std::map<uint64_t, PoolAvailability> pending_pool_availability;
+  // committed version that pending_pool_availability is based on
+  version_t pending_pool_availability_version = 0;
 
 public:
   MgrStatMonitor(Monitor &mn, Paxos &p, const std::string& service_name);
@@ -70,6 +72,7 @@ public:
   void send_digests();
 
   void on_active() override;
+  void on_restart() override;
   void tick() override;
 
   uint64_t get_last_osd_stat_seq(int osd) {

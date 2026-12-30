@@ -3,6 +3,10 @@
 Issue Tracker
 =============
 
+.. meta::
+   :description: What Ceph developers use the tracker for, how to show that you have started work on an issue, and what the common issue statuses mean.
+   :ceph-page-type: reference
+
 See `Redmine Issue Tracker`_ for a brief introduction to the Ceph Issue
 Tracker.
 

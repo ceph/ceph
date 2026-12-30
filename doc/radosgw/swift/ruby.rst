@@ -4,6 +4,10 @@
  Ruby Swift Examples
 =====================
 
+.. meta::
+   :description: The Ruby code examples for the Ceph Object Gateway (RGW) Swift API with cloudfiles: connect, create, list and delete containers and objects, and download objects.
+   :ceph-page-type: reference
+
 Create a Connection
 ===================
 
@@ -100,11 +104,11 @@ This downloads the object ``hello.txt`` and saves it in
 Delete an Object
 ================
 
-This deletes the object ``goodbye.txt``:
+This deletes the object ``hello.txt``:
 
 .. code-block:: ruby
 
-	container.delete_object('goodbye.txt')
+	container.delete_object('hello.txt')
 	
 
 Delete a Container
@@ -116,4 +120,4 @@ Delete a Container
 
 .. code-block:: ruby
 
-	container.delete_container('my-new-container')
+	conn.delete_container('my-new-container')

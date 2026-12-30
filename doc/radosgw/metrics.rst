@@ -2,6 +2,10 @@
 Metrics
 =======
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) performance counters for operations, lifecycle and bucket resharding, their per-user and per-bucket caches and options, PromQL examples, and how they reach Prometheus.
+   :ceph-page-type: reference
+
 The Ceph Object Gateway uses :ref:`Perf Counters` to track metrics. The counters can be labeled (:ref:`Labeled Perf Counters`). When counters are labeled, they are stored in the Ceph Object Gateway specific caches.
 
 These metrics can be sent to the time series database Prometheus to visualize a cluster-wide view of usage data (for example, number of S3 put operations on a specific bucket) over time.
@@ -187,7 +191,9 @@ To track op metrics by user the Ceph Object Gateway the config value ``rgw_user_
 
 To track op metrics by bucket the Ceph Object Gateway the config value ``rgw_bucket_counters_cache`` must be set to ``true``. 
 
-These config values are set in Ceph via the command ``ceph config set client.rgw rgw_{user,bucket}_counters_cache true``
+These config values are set in Ceph via the commands
+``ceph config set client.rgw rgw_user_counters_cache true`` and
+``ceph config set client.rgw rgw_bucket_counters_cache true``
 
 Since the op metrics are labeled perf counters, they live in memory. If the Ceph Object Gateway is restarted or crashes, all counters in the Ceph Object Gateway, whether in a cache or not, are lost.
 
@@ -390,7 +396,7 @@ Cumulative count of objects examined by LC for this bucket since the RGW process
 
   .. code-block:: bash
 
-      ceph daemon radosgw.<id>.asok counter dump \
+      ceph daemon /var/run/ceph/ceph-client.rgw.<id>.<pid>.<cctid>.asok counter dump \
         | jq '.rgw_lc_per_bucket[]
               | select(.labels.bucket == "mybucket")
               | .counters.objects_scanned'

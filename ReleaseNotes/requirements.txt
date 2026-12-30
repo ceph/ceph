@@ -1,0 +1,11 @@
+# The Python modules of generate-release-doc.py, of its tests and of the tests
+# of the Sphinx extension doc/_ext/ceph_release_notes.py, with exact
+# versions. The CI workflow and the developers install them with this command:
+#     pip install -r ReleaseNotes/requirements.txt
+# These versions need Python 3.10 or later. Sphinx 8.1.3 is the last version
+# of Sphinx that supports Python 3.10.
+PyYAML==6.0.5
+docutils==0.21.2
+markdown-it-py==4.4.0
+pytest==9.2.0
+Sphinx==8.1.3

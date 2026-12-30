@@ -2,6 +2,10 @@
 Mimic
 =====
 
+.. meta::
+   :description: Release notes for Ceph Mimic from v13.2.0 on: notable changes, major changes from Luminous, security fixes, changelogs, and upgrade instructions from Luminous.
+   :ceph-page-type: reference
+
 Mimic is the 13th stable release of Ceph.  It is named after the Mimic
 Octopus (Thaumoctopus mimicus).
 

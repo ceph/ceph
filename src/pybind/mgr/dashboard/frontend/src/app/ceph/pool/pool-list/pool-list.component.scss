@@ -1,19 +1,21 @@
 @use './src/styles/vendor/variables' as vv;
 
-::ng-deep cd-pool-list {
-  .pg-clean {
-    color: vv.$success;
-  }
+.pool-pg-status-col {
+  min-width: 20rem;
+}
 
-  .pg-working {
-    color: vv.$primary;
-  }
+.pg-clean {
+  color: vv.$success;
+}
 
-  .pg-warning {
-    color: vv.$warning;
-  }
+.pg-working {
+  color: vv.$primary;
+}
 
-  .pg-unknown {
-    color: vv.$danger;
-  }
+.pg-warning {
+  color: vv.$warning;
+}
+
+.pg-unknown {
+  color: vv.$danger;
 }

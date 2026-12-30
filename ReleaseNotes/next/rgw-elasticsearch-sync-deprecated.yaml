@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The Elasticsearch sync module is deprecated in Vampire and will
+          be removed in the X release. People wanting to continue using
+          Elasticsearch can populate it with bucket notifications. The
+          upcoming S3 Inventory feature also covers some of the use case.

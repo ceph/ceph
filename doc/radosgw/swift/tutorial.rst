@@ -2,6 +2,10 @@
  Tutorial
 ==========
 
+.. meta::
+   :description: Choose Java, Python or Ruby example code for the Ceph Object Gateway (RGW) Swift API, which connects to RGW, creates and lists containers and objects, adds and reads object metadata, and deletes them.
+   :ceph-page-type: assembly
+
 The Swift-compatible API tutorials follow a simple container-based object 
 lifecycle. The first step requires you to set up a connection between your
 client and the RADOS Gateway server. Then, you may follow a natural 

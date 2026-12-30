@@ -2,6 +2,10 @@
 ISA erasure code plugin
 =======================
 
+.. meta::
+   :description: The ISA erasure code plugin, which encapsulates the ISA-L library: the command that creates a profile, and its k, m, technique and CRUSH parameters.
+   :ceph-page-type: reference
+
 The *isa* plugin is the default for Ceph erasure coded pools.
 The *isa* plugin encapsulates the `ISA
 <https://www.intel.com/content/www/us/en/developer/tools/isa-l/overview.html>`_

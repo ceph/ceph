@@ -160,6 +160,26 @@ describe('CephfsTabsComponent', () => {
     expect(component.clients).not.toBe(oldClients);
   });
 
+  it('should keep default values on tab change before the api response', () => {
+    component['subscribeInterval'] = () => undefined;
+    selectFs(2, 'otherMds');
+    const { clients, details } = component;
+    expect(() => component.softRefresh()).not.toThrow();
+    expect(component.clients).toBe(clients);
+    expect(component.details).toBe(details);
+    expect(component.clients.data).toEqual([]);
+  });
+
+  it('should not show data of the previous file system on tab change', () => {
+    selectFs(2, 'otherMds');
+    expect(component.details.name).toBe('someFs');
+    component['subscribeInterval'] = () => undefined;
+    selectFs(3, 'anotherMds');
+    component.softRefresh();
+    expect(component.details.name).toBe('');
+    expect(component.clients.data).toEqual([]);
+  });
+
   describe('handling of id change', () => {
     beforeEach(() => {
       setReload(); // Clears rxjs timer subscription

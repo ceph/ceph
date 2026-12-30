@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Changing `rgw_dynamic_resharding` used to turn queuing buckets
+          for reshard on or off while not affecting resharding itself until the
+          next realm reload. Now changes to `rgw_dynamic_resharding` require a
+          restart. Running RGWs will ignore the change.

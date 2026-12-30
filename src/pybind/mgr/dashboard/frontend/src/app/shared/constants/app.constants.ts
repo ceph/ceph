@@ -406,3 +406,8 @@ export const CEPHFS_MIRRORING_PAGE_HEADER = {
   subtitle: $localize`Manage snapshot-based replication for CephFS across clusters.`,
   description: $localize`Configure mirroring between filesystems and monitor replication status.`
 };
+
+export const ENABLED_DISABLED_LABELS = {
+  enabled: $localize`Enabled`,
+  disabled: $localize`Disabled`
+};

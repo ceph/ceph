@@ -15,6 +15,8 @@ def install_cherrypy_mock():
                  'cherrypy.process.servers',
                  'cherrypy._cptree',
                  'cheroot',
+                 'cheroot.errors',
+                 'cheroot.makefile',
                  'cheroot.server',
                  'cheroot.wsgi',
                  'cheroot.ssl',

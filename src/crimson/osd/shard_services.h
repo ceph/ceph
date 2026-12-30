@@ -88,6 +88,12 @@ class PerShardState {
     return per_shard_superblock.cluster_osdmap_trim_lower_bound;
   }
 
+  // the epochs of the osdmaps in the store. There may be gaps in them: see
+  // OSD::_handle_osd_map()
+  interval_set<epoch_t> get_stored_osdmap_epochs() const {
+    return per_shard_superblock.get_maps();
+  }
+
   // Op Management
   OSDOperationRegistry registry;
   OperationThrottler throttler;
@@ -357,6 +363,8 @@ private:
 
   epoch_t up_thru_wanted = 0;
   seastar::future<> send_alive(epoch_t want);
+  /// send again the reports to the mon that are sent only once
+  seastar::future<> send_reports_again();
 
   std::vector<std::string> get_tracked_keys() const noexcept final;
   void handle_conf_change(
@@ -373,8 +381,13 @@ private:
                     epoch_t e, bufferlist&& bl);
   void store_inc_map_bl(ceph::os::Transaction& t,
                     epoch_t e, bufferlist&& bl);
-  seastar::future<> store_maps(ceph::os::Transaction& t,
-                               epoch_t start, Ref<MOSDMap> m);
+  /// store the maps of 'm' (from 'start'), and collect the snaps they
+  /// report as newly purged into 'new_purged'
+  seastar::future<> store_maps(
+    ceph::os::Transaction& t,
+    epoch_t start,
+    Ref<MOSDMap> m,
+    ceph::osd::purged_snaps::by_epoch_t& new_purged);
   void trim_maps(ceph::os::Transaction& t, OSDSuperblock& superblock);
 
   // -- PG merging --
@@ -625,6 +638,19 @@ public:
   // owning reactor.
   seastar::future<bool> is_storage_full(store_index_t store_index) const;
 
+  /// the OSD is shutting down
+  bool is_stopping() const {
+    return local_state.osd_state.is_stopping();
+  }
+
+  /**
+   * scan the snap-mappers of the local active primary PGs for clones
+   * still mapped to purged snaps, and requeue those snaps for trimming.
+   * \returns the number of (PG, snap) pairs requeued
+   */
+  seastar::future<std::size_t> scrub_purged_snaps(
+    const ceph::osd::purged_snaps::index_t& purged);
+
   struct shard_stats_t {
     double reactor_utilization;
   };
@@ -813,6 +839,8 @@ public:
   FORWARD_TO_OSD_SINGLETON(send_ready_to_merge)
   FORWARD_TO_OSD_SINGLETON(clear_sent_ready_to_merge)
   FORWARD_TO_OSD_SINGLETON(prune_sent_ready_to_merge)
+  FORWARD_TO_OSD_SINGLETON(prune_pg_created)
+  FORWARD_TO_OSD_SINGLETON(send_reports_again)
 
   FORWARD_TO_OSD_SINGLETON(get_pool_info)
   FORWARD(get_throttle, get_throttle, local_state.throttler)
@@ -836,6 +864,7 @@ public:
   FORWARD_TO_LOCAL(get_hb_stamps)
   FORWARD_TO_LOCAL(update_shard_superblock)
   FORWARD_TO_LOCAL(get_osdmap_tlb)
+  FORWARD_TO_LOCAL_CONST(get_stored_osdmap_epochs)
 
   FORWARD(pg_created, pg_created, local_state.pg_map)
 

@@ -2,6 +2,11 @@
 
 ``batch``
 ===========
+
+.. meta::
+   :description: The ceph-volume lvm batch subcommand that creates multiple OSDs from a list of devices, with its layout reports, DB and WAL sizing options, and behavior when it is run again.
+   :ceph-page-type: reference
+
 The subcommand allows to create multiple OSDs at the same time given
 an input of devices. The ``batch`` subcommand is closely related to
 drive-groups. One individual drive group specification translates to a single

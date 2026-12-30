@@ -2,6 +2,10 @@
  Temp URL Operations
 ====================
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) Swift API temporary URL keys, set on the account with a POST request, and the HMAC-SHA1 signature of a temporary URL, with a Python example.
+   :ceph-page-type: reference
+
 To allow temporary access (for example, for `GET` requests) to objects
 without the need to share credentials, temp url functionality is
 supported by swift endpoint of radosgw. For this functionality,
@@ -92,7 +96,7 @@ A sample python script to demonstrate the above is given below:
    path = '/v1/your-bucket/your-object'
    key = 'secret'
    hmac_body = '%s\n%s\n%s' % (method, expires, path)
-   sig = hmac.new(key, hmac_body, sha1).hexdigest()
+   sig = hmac.new(key.encode(), hmac_body.encode(), sha1).hexdigest()
    rest_uri = "{host}{path}?temp_url_sig={sig}&temp_url_expires={expires}".format(
 		host=host, path=path, sig=sig, expires=expires)
    print(rest_uri)

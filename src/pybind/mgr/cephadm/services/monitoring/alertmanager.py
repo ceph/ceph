@@ -24,6 +24,8 @@ class AlertmanagerService(CephadmService):
     DEFAULT_SERVICE_PORT = 9093
     USER_CFG_KEY = 'alertmanager/web_user'
     PASS_CFG_KEY = 'alertmanager/web_password'
+    # the two keys above are read and written as one pair, under this name
+    WEB_CREDENTIALS_LOCK = 'alertmanager/web_credentials'
 
     @property
     def needs_monitoring(self) -> bool:

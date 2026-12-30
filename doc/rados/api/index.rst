@@ -4,6 +4,10 @@
  Ceph Storage Cluster APIs
 ===========================
 
+.. meta::
+   :description: The Ceph Storage Cluster APIs: an introduction to librados, its C, C++ and Python interfaces, the libcephsqlite library for SQLite, and the SDK for Ceph object classes.
+   :ceph-page-type: assembly
+
 The :term:`Ceph Storage Cluster` has a messaging layer protocol that enables
 clients to interact with a :term:`Ceph Monitor` and a :term:`Ceph OSD Daemon`.
 ``librados`` provides this functionality to :term:`Ceph Client`\s in the form of

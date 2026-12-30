@@ -1318,7 +1318,8 @@ void Locker::eval_gather(SimpleLock *lock, bool first, bool *pneed_issue, MDSCon
 		 (~lock->gcaps_allowed(CAP_LONER, next) & loner_issued) == 0 &&
 		 (~lock->gcaps_allowed(CAP_XLOCKER, next) & xlocker_issued) == 0)) &&
       lock->get_state() != LOCK_SYNC_MIX2 &&  // these states need an explicit trigger from the auth mds
-      lock->get_state() != LOCK_MIX_SYNC2
+      lock->get_state() != LOCK_MIX_SYNC2 &&
+      lock->get_state() != LOCK_PRE_SCAN      // waits for file_recover(), see identify_files_to_recover()
       ) {
     dout(7) << "eval_gather finished gather on " << *lock
 	    << " on " << *lock->get_parent() << dendl;
@@ -4368,7 +4369,12 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
 							      ack, client));
   if (need_flush && !*need_flush &&
       ((change_max && new_max) || // max INCREASE
-       _need_flush_mdlog(in, dirty)))
+       _need_flush_mdlog(in, dirty) ||
+       // a client range released while the filelock changes state, e.g.
+       // in answer to a revoke: the change waits for the wrlock held
+       // above until this update is journaled.  Dirty Fx/Fw is covered
+       // by _need_flush_mdlog(), as that wrlock is already taken.
+       (change_max && !in->filelock.is_stable())))
     *need_flush = true;
 
   return true;
@@ -5287,6 +5293,14 @@ void Locker::simple_lock(SimpleLock *lock, bool *need_issue)
     lock->set_state(LOCK_LOCK);
     lock->finish_waiters(ScatterLock::WAIT_XLOCK|ScatterLock::WAIT_WR|ScatterLock::WAIT_STABLE);
   }
+
+  // The gather also waits for the locks held here, often by requests that
+  // were early-replied and drop them only once journaled.  The requests
+  // that wait for this lock may all be on the replicas, where nudge_log()
+  // cannot reach our log: flush it rather than wait for the next tick, as
+  // the replicas do when they get LOCK_AC_LOCK.
+  if (lock->is_unstable_and_locked())
+    mds->mdlog->flush();
 }
 
 

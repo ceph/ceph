@@ -1,6 +1,9 @@
 # crimson has no legacy performance baseline to protect: always build it
 # (and all its subdirectories) with frame pointers, for every build type.
 add_compile_options(${FRAME_POINTER_COMPILE_OPTIONS})
+if(CRIMSON_OPT_COMPILE_OPTIONS)
+  add_compile_options(${CRIMSON_OPT_COMPILE_OPTIONS})
+endif()
 
 add_library(crimson::cflags INTERFACE IMPORTED)
 set(crimson_cflag_definitions "WITH_CRIMSON=1")
@@ -14,6 +17,10 @@ endif()
 set_target_properties(crimson::cflags PROPERTIES
   INTERFACE_COMPILE_DEFINITIONS "${crimson_cflag_definitions}"
   INTERFACE_LINK_LIBRARIES Seastar::seastar)
+if(CRIMSON_OPT_LINK_OPTIONS)
+  set_property(TARGET crimson::cflags APPEND PROPERTY
+    INTERFACE_LINK_OPTIONS "${CRIMSON_OPT_LINK_OPTIONS}")
+endif()
 
 set(crimson_common_srcs
   common/assert.cc

@@ -14,6 +14,7 @@
  */
 
 #include <iomanip>  // for std::setfill, std::setw
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 #include "test/unit.cc"
 
@@ -1418,7 +1419,7 @@ TEST(ecbackend_remove_keys_in_ranges, removes_contiguous_block)
     {"k02", "k05"},  // -> erases k02, k03, k04
   };
 
-  ECBackend::remove_keys_in_ranges(removed, &out);
+  ec_omap::remove_keys_in_ranges(removed, &out);
 
   std::vector<std::string> remaining;
   for (const auto &[k, v] : out) {
@@ -1666,4 +1667,151 @@ TEST(ecomapjournal, remove_processed_range_by_version_cleans_up_removed_ranges_n
   journal.remove_entry_by_version(hoid, entry.version);
 
   EXPECT_FALSE(journal.has_omap_updates(hoid));
+}
+
+namespace {
+
+ceph::buffer::list to_bl(std::string_view s)
+{
+  ceph::buffer::list bl;
+  bl.append(s);
+  return bl;
+}
+
+// Iterate as a store would: the keys of store after start_from, given
+// to the merger in order until it stops. Returns the keys and values
+// that the client sees, and whether the iteration was stopped.
+std::pair<std::vector<std::pair<std::string, std::string>>, bool>
+merge_iterate(
+  const std::map<std::string, std::string> &store,
+  ECOmapJournal::UpdateMapType updates,
+  ECOmapJournal::RangeMapType removed,
+  const ObjectStore::omap_iter_seek_t &start_from,
+  size_t max_keys = 1000)
+{
+  std::vector<std::pair<std::string, std::string>> got;
+  auto f = [&got, max_keys](std::string_view key, std::string_view value) {
+    if (got.size() >= max_keys) {
+      return ObjectStore::omap_iter_ret_t::STOP;
+    }
+    got.emplace_back(key, value);
+    return ObjectStore::omap_iter_ret_t::NEXT;
+  };
+  ec_omap::IterateMerger merger(
+    std::make_tuple(std::move(updates), std::move(removed)), start_from, f);
+  auto it =
+    start_from.seek_type == ObjectStore::omap_iter_seek_t::UPPER_BOUND ?
+    store.upper_bound(start_from.seek_position) :
+    store.lower_bound(start_from.seek_position);
+  for (; it != store.end(); ++it) {
+    if (merger.on_store_entry(it->first, it->second) ==
+        ObjectStore::omap_iter_ret_t::STOP) {
+      return {got, true};
+    }
+  }
+  return {got, merger.finish() == ObjectStore::omap_iter_ret_t::STOP};
+}
+
+} // anonymous namespace
+
+TEST(ec_omap_iterate_merger, merges_updates_and_removals_in_order)
+{
+  const eversion_t v(1, 1);
+  ECOmapJournal::UpdateMapType updates;
+  updates.emplace("a", ECOmapValue(v, to_bl("new a")));  // only in the journal
+  updates.emplace("c", ECOmapValue(v, to_bl("new c")));  // replaces the store's
+  updates.emplace("d", ECOmapValue(v, std::nullopt));    // removed
+  updates.emplace("z", ECOmapValue(v, to_bl("new z")));  // after the store's keys
+  ECOmapJournal::RangeMapType removed = {{"e", "g"}};    // removes e and f
+  const std::map<std::string, std::string> store = {
+    {"b", "b"}, {"c", "c"}, {"d", "d"}, {"e", "e"}, {"f", "f"}, {"g", "g"}};
+
+  auto [got, stopped] = merge_iterate(
+    store, updates, removed, ObjectStore::omap_iter_seek_t::min_lower_bound());
+  EXPECT_FALSE(stopped);
+  const std::vector<std::pair<std::string, std::string>> expected = {
+    {"a", "new a"}, {"b", "b"}, {"c", "new c"}, {"g", "g"}, {"z", "new z"}};
+  EXPECT_EQ(expected, got);
+}
+
+// omap_get_keys and omap_get_vals list the keys after start_after
+TEST(ec_omap_iterate_merger, upper_bound_skips_the_start_key)
+{
+  const eversion_t v(1, 1);
+  ECOmapJournal::UpdateMapType updates;
+  updates.emplace("k2", ECOmapValue(v, to_bl("j2")));
+  updates.emplace("k3", ECOmapValue(v, to_bl("j3")));
+  const std::map<std::string, std::string> store = {{"k1", "s1"}, {"k4", "s4"}};
+
+  auto [got, stopped] = merge_iterate(
+    store, updates, {},
+    ObjectStore::omap_iter_seek_t{
+      .seek_position = "k2",
+      .seek_type = ObjectStore::omap_iter_seek_t::UPPER_BOUND});
+  EXPECT_FALSE(stopped);
+  const std::vector<std::pair<std::string, std::string>> expected = {
+    {"k3", "j3"}, {"k4", "s4"}};
+  EXPECT_EQ(expected, got);
+
+  std::tie(got, stopped) = merge_iterate(
+    store, updates, {},
+    ObjectStore::omap_iter_seek_t{
+      .seek_position = "k2",
+      .seek_type = ObjectStore::omap_iter_seek_t::LOWER_BOUND});
+  const std::vector<std::pair<std::string, std::string>> expected_lower = {
+    {"k2", "j2"}, {"k3", "j3"}, {"k4", "s4"}};
+  EXPECT_EQ(expected_lower, got);
+}
+
+// a listing in pages returns each key once
+TEST(ec_omap_iterate_merger, pages_return_each_key_once)
+{
+  const eversion_t v(1, 1);
+  ECOmapJournal::UpdateMapType updates;
+  std::map<std::string, std::string> store;
+  std::vector<std::string> all;
+  for (int i = 0; i < 20; ++i) {
+    const auto key = fmt::format("k{:02}", i);
+    if (i % 3 == 0) {
+      updates.emplace(key, ECOmapValue(v, to_bl("j")));
+    } else {
+      store.emplace(key, "s");
+    }
+    all.push_back(key);
+  }
+  std::vector<std::string> listed;
+  std::string start_after;
+  for (bool more = true; more;) {
+    auto [got, stopped] = merge_iterate(
+      store, updates, {},
+      ObjectStore::omap_iter_seek_t{
+        .seek_position = start_after,
+        .seek_type = ObjectStore::omap_iter_seek_t::UPPER_BOUND},
+      3);
+    for (auto &[key, value] : got) {
+      listed.push_back(key);
+    }
+    ASSERT_FALSE(got.empty() && stopped);
+    more = stopped;
+    if (!got.empty()) {
+      start_after = got.back().first;
+    }
+  }
+  EXPECT_EQ(all, listed);
+}
+
+TEST(ec_omap_iterate_merger, stop_in_the_journal_keys)
+{
+  const eversion_t v(1, 1);
+  ECOmapJournal::UpdateMapType updates;
+  updates.emplace("x", ECOmapValue(v, to_bl("x")));
+  updates.emplace("y", ECOmapValue(v, to_bl("y")));
+  const std::map<std::string, std::string> store = {{"a", "a"}};
+
+  auto [got, stopped] = merge_iterate(
+    store, updates, {}, ObjectStore::omap_iter_seek_t::min_lower_bound(), 2);
+  EXPECT_TRUE(stopped);
+  const std::vector<std::pair<std::string, std::string>> expected = {
+    {"a", "a"}, {"x", "x"}};
+  EXPECT_EQ(expected, got);
 }

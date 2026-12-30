@@ -2,6 +2,10 @@
 STS Lite
 =========
 
+.. meta::
+   :description: The STS Lite GetSessionToken API of the Ceph Object Gateway, deprecated since Tentacle: its parameters, the settings that pair it with Keystone or LDAP, and a boto3 example.
+   :ceph-page-type: reference
+
 .. deprecated:: Tentacle
 
 Ceph Object Gateway provides support for a subset of Amazon Secure Token Service

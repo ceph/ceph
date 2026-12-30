@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    dashboard:
+      notes:
+        - |
+          The OSD delete and host drain dialogs now have a "Wipe OSD disks"
+          option, which erases all data on the disks of the removed OSDs. The
+          option is off by default. See
+          [issue 84093](https://tracker.ceph.com/issues/84093).

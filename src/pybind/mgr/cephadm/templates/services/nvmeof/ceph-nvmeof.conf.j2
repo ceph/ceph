@@ -66,6 +66,7 @@ verify_pool_applications = {{ spec.verify_pool_applications }}
 {% if spec.allowed_pool_applications %}
 allowed_pool_applications = {{ spec.allowed_pool_applications | join(',') }}
 {% endif %}
+ignore_unmap_for_encrypted = {{ spec.ignore_unmap_for_encrypted }}
 
 [gateway-logs]
 log_level = {{ spec.log_level }}
@@ -141,6 +142,9 @@ enable_dsa_acceleration = {{ spec.enable_dsa_acceleration }}
 rbd_with_crc32c = {{ spec.rbd_with_crc32c }}
 {% if spec.tgt_cmd_extra_args %}
 tgt_cmd_extra_args = {{ spec.tgt_cmd_extra_args }}
+{% endif %}
+{% if spec.librbd_core_mask %}
+librbd_core_mask = {{ spec.librbd_core_mask }}
 {% endif %}
 {% if iobuf_options %}
 iobuf_options = {{ iobuf_options }}

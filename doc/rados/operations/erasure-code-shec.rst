@@ -2,6 +2,10 @@
 SHEC erasure code plugin
 ========================
 
+.. meta::
+   :description: The deprecated SHEC (Shingled Erasure Code) plugin: its profile command and parameters, and how k, m and c affect space efficiency, durability and recovery efficiency.
+   :ceph-page-type: reference
+
 .. deprecated:: Umbrella
    
 The SHEC plugin is deprecated. Support for this plugin will be removed in

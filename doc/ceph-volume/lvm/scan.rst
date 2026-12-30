@@ -1,9 +1,12 @@
 scan
 ====
-This subcommand will allow to discover Ceph volumes previously set up by the
-tool by looking into the system's logical volumes and their tags.
 
-As part of the :ref:`ceph-volume-lvm-prepare` process, the logical volumes are assigned
-a few tags with important pieces of information.
+.. meta::
+   :description: The status of the ceph-volume lvm scan subcommand, which is not yet implemented, and the commands to use instead to inspect volumes prepared by ceph-volume lvm prepare.
+   :ceph-page-type: reference
 
-.. note:: This subcommand is not yet implemented.
+.. note::
+
+   This subcommand is **not yet implemented**. Use ``ceph-volume lvm list``
+   and LVM tooling (``lvs -o+lv_tags``) to inspect volumes prepared by
+   :ref:`ceph-volume-lvm-prepare`.

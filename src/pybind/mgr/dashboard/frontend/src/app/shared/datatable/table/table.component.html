@@ -338,6 +338,39 @@
           </ng-template>
         }
         <!-- end show hide columns -->
+        <!-- table settings -->
+        @if (settingsTemplate) {
+          <button
+            cdsButton="ghost"
+            class="toolbar-action"
+            type="button"
+            data-testid="table-settings-button"
+            title="Table settings"
+            i18n-title
+            aria-label="Table settings"
+            i18n-aria-label
+            [cdsOverflowMenu]="tableSettingsMenuRef"
+            placement="bottom"
+            [flip]="true"
+            [offset]="{ x: 3, y: 0 }"
+          >
+            <cd-icon
+              type="deepCheck"
+              customClass="cds--toolbar-action__icon"
+            ></cd-icon>
+          </button>
+          <ng-template #tableSettingsMenuRef>
+            <div
+              [cdsTheme]="theme"
+              (click)="$event.stopPropagation()"
+              tabindex="0"
+              (keydown.enter)="$event.stopPropagation()"
+            >
+              <ng-container *ngTemplateOutlet="settingsTemplate"></ng-container>
+            </div>
+          </ng-template>
+        }
+        <!-- end table settings -->
         <!-- actions -->
         <ng-content select=".table-actions"></ng-content>
         <!-- end actions -->

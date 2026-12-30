@@ -1506,6 +1506,29 @@ public:
   // Unlinked when not indexed; while linked, the key is get_laddr().
   laddr_index_hook_t laddr_index_hook;
 
+  // Extent types whose extents can be in Cache's laddr index.
+  static constexpr bool can_be_laddr_indexed(extent_types_t type) {
+    switch (type) {
+    case extent_types_t::COLL_BLOCK:
+    case extent_types_t::ONODE_BLOCK_STAGED:
+    case extent_types_t::LOG_NODE:
+    case extent_types_t::OMAP_INNER:
+    case extent_types_t::OMAP_LEAF:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  // Whether this extent belongs in Cache's laddr index. Cache keeps each
+  // stable extent for which this is true linked: it is linked when it is
+  // read by laddr, when it commits as a fresh extent, and as an absent
+  // retire placeholder, and replace and erase assert that it is linked.
+  // The value must not change while the extent is linked.
+  virtual bool is_laddr_indexed() const {
+    return can_be_laddr_indexed(get_type());
+  }
+
   LogicalCachedExtent(const LogicalCachedExtent& other)
     : CachedExtent(other),
      seen_by_users(other.seen_by_users) {}

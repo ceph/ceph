@@ -4348,3 +4348,52 @@ TEST_F(PGLogTestRebuildMissing, read_log_and_missing_rebuild_zone1_shard) {
   EXPECT_EQ(eversion_t(6, 3), missing.get_items().at(written).need);
   EXPECT_FALSE(missing.is_missing(skipped));
 }
+TEST_F(PGLogTest, indexed_log_flat_maps_and_extra_reqids) {
+  hobject_t obj1 = mk_obj(11);
+  hobject_t obj2 = mk_obj(12);
+  osd_reqid_t r1(entity_name_t::CLIENT(1), 1, 1);
+  osd_reqid_t r2(entity_name_t::CLIENT(1), 1, 2);
+  osd_reqid_t r_extra(entity_name_t::CLIENT(2), 1, 10);
+
+  // Lazy index with empty extra_caller_ops
+  add(mk_ple_mod(obj1, eversion_t(1, 1), eversion_t(0, 0), r1));
+  add(mk_ple_mod(obj1, eversion_t(1, 2), eversion_t(1, 1), r2));
+  EXPECT_TRUE(get_log().logged_object(obj1));
+  EXPECT_FALSE(get_log().logged_object(obj2));
+  auto obj_it = get_log().objects.find(obj1);
+  ASSERT_NE(obj_it, get_log().objects.end());
+  EXPECT_EQ(obj_it->second->version, eversion_t(1, 2));
+  EXPECT_TRUE(get_log().logged_req(r1));
+  EXPECT_FALSE(get_log().logged_req(r_extra));
+
+  eversion_t v;
+  version_t uv = 0;
+  int rc = 0;
+  vector<pg_log_op_return_item_t> op_returns;
+  EXPECT_TRUE(get_log().get_request(r1, &v, &uv, &rc, &op_returns));
+  EXPECT_EQ(v, eversion_t(1, 1));
+  EXPECT_FALSE(get_log().get_request(r_extra, &v, &uv, &rc, &op_returns));
+
+  // Add entry with extra_reqids after index was already built
+  pg_log_entry_t e3 = mk_ple_mod(obj2, eversion_t(1, 3), eversion_t(0, 0),
+                                 osd_reqid_t(entity_name_t::CLIENT(1), 1, 3));
+  e3.extra_reqids.emplace_back(r_extra, 77);
+  e3.extra_reqid_return_codes.emplace(0u, -EIO);
+  add(e3);
+  EXPECT_TRUE(get_log().logged_req(r_extra));
+  EXPECT_TRUE(get_log().get_request(r_extra, &v, &uv, &rc, &op_returns));
+  EXPECT_EQ(v, eversion_t(1, 3));
+  EXPECT_EQ(uv, 77u);
+  EXPECT_EQ(rc, -EIO);
+
+  // Trim moves trimmed entries to dups & dup_index and unindexes extra_caller_ops
+  pg_info_t info;
+  info.last_update = eversion_t(1, 3);
+  info.last_complete = eversion_t(1, 3);
+  LogHandler h;
+  roll_forward_to(eversion_t(1, 3), &info, &h);
+  trim(eversion_t(1, 3), info, true, false);
+  EXPECT_TRUE(get_log().get_request(r1, &v, &uv, &rc, &op_returns));
+  EXPECT_TRUE(get_log().get_request(r_extra, &v, &uv, &rc, &op_returns));
+  EXPECT_EQ(rc, -EIO);
+}

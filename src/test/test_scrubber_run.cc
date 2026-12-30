@@ -9,6 +9,7 @@
 // the collector against keys it must not read.
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <tuple>
 #include <vector>
@@ -75,8 +76,14 @@ protected:
   bool mounted = false;
   CephContext *cct = g_ceph_context;
 
+  // the store to test on. Overridden by the fixtures that need more than
+  // a plain MemStore
+  virtual std::unique_ptr<ObjectStore> make_store() {
+    return ObjectStore::create(cct, "memstore", "");
+  }
+
   void SetUp() override {
-    store = ObjectStore::create(cct, "memstore", "");
+    store = make_store();
     ASSERT_TRUE(store);
     ASSERT_EQ(0, store->mkfs());
     ASSERT_EQ(0, store->mount());
@@ -634,4 +641,160 @@ TEST_F(ScrubberRunTest, ForeignKeyUnderPurgedSnapsObject) {
   m["QSN_garbage"] = garbage;
   raw_omap_set(purged_snaps_hoid, std::move(m));
   expect_strays({stray_of(1, 15), stray_of(3, 35)}, scrub());
+}
+
+TEST_F(ScrubberRunTest, NotAbortedWhenNotRequested) {
+  // an abort flag that stays clear changes nothing
+  make_purged(1, {{snapid_t(10), snapid_t(20)}});
+  make_mappings({{snapid_t(15), mk_hobj(1, "a")},
+                 {snapid_t(25), mk_hobj(1, "b")}});
+  std::atomic<bool> abort_requested{false};
+  SnapMapper::Scrubber s(cct, store.get(), ch, mapping_hoid,
+                         purged_snaps_hoid, &abort_requested);
+  s.run();
+  EXPECT_FALSE(s.aborted);
+  expect_strays({stray_of(1, 15)}, s.stray);
+}
+
+TEST_F(ScrubberRunTest, AbortedBeforeRun) {
+  // the OSD sets the flag when it is shutting down: run() stops at the
+  // first key, and reports that it did not scan everything
+  make_purged(1, {{snapid_t(10), snapid_t(20)}});
+  make_mappings({{snapid_t(15), mk_hobj(1, "a")}});
+  std::atomic<bool> abort_requested{true};
+  SnapMapper::Scrubber s(cct, store.get(), ch, mapping_hoid,
+                         purged_snaps_hoid, &abort_requested);
+  s.run();
+  EXPECT_TRUE(s.aborted);
+  EXPECT_TRUE(s.stray.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Aborting in mid-walk: the flag is raised while run() is going over
+// the keys of one of its two objects.
+// ---------------------------------------------------------------------------
+
+// A MemStore that - once armed - counts the keys that omap_iterate()
+// hands to its caller, per object, and raises a flag after a set number
+// of keys of one of the objects.
+class AbortingMemStore : public MemStore {
+public:
+  using MemStore::MemStore;
+
+  // raise 'flag' once 'after_keys' keys of 'oid' were handed to (and
+  // handled by) the caller of omap_iterate()
+  void arm(const ghobject_t &oid, int after_keys, std::atomic<bool> *flag) {
+    armed_oid = oid;
+    abort_after_keys = after_keys;
+    abort_flag = flag;
+    keys_seen.clear();
+  }
+
+  // how many of the object's keys were handed out since arm()
+  int seen(const ghobject_t &oid) const {
+    auto it = keys_seen.find(oid);
+    return it == keys_seen.end() ? 0 : it->second;
+  }
+
+  int omap_iterate(
+    CollectionHandle &c,
+    const ghobject_t &oid,
+    omap_iter_seek_t start_from,
+    std::function<omap_iter_ret_t(std::string_view, std::string_view)> f)
+    override {
+    if (!abort_flag) {
+      return MemStore::omap_iterate(c, oid, start_from, std::move(f));
+    }
+    return MemStore::omap_iterate(
+      c, oid, start_from,
+      [this, &oid, &f] (std::string_view key, std::string_view value) {
+        const auto ret = f(key, value);
+        if (++keys_seen[oid] == abort_after_keys && oid == armed_oid) {
+          *abort_flag = true;
+        }
+        return ret;
+      });
+  }
+
+private:
+  ghobject_t armed_oid;
+  int abort_after_keys = 0;
+  std::atomic<bool> *abort_flag = nullptr;
+  std::map<ghobject_t, int> keys_seen;
+};
+
+class ScrubberAbortTest : public ScrubberRunTest {
+protected:
+  std::unique_ptr<ObjectStore> make_store() override {
+    auto s = std::make_unique<AbortingMemStore>(cct, "");
+    aborting_store = s.get();
+    return s;
+  }
+
+  // owned by 'store'
+  AbortingMemStore *aborting_store = nullptr;
+};
+
+TEST_F(ScrubberAbortTest, AbortedInPurgedSnapsWalk) {
+  // three purged rows, and the flag is raised after the first of them:
+  // run() must stop at the second row, and never get to the mappings
+  make_purged(1, {{snapid_t(10), snapid_t(20)}});
+  make_purged(2, {{snapid_t(10), snapid_t(20)}});
+  make_purged(3, {{snapid_t(10), snapid_t(20)}});
+  ASSERT_EQ(3u, get_purged_rows().size());
+  make_mappings({{snapid_t(15), mk_hobj(1, "a")}});
+
+  std::atomic<bool> abort_requested{false};
+  aborting_store->arm(purged_snaps_hoid, 1, &abort_requested);
+  SnapMapper::Scrubber s(cct, store.get(), ch, mapping_hoid,
+                         purged_snaps_hoid, &abort_requested);
+  s.run();
+  EXPECT_TRUE(s.aborted);
+  EXPECT_TRUE(s.stray.empty());
+  // the row that had the flag raised, and the one that noticed it
+  EXPECT_EQ(2, aborting_store->seen(purged_snaps_hoid));
+  EXPECT_EQ(0, aborting_store->seen(mapping_hoid));
+}
+
+TEST_F(ScrubberAbortTest, AbortedInMappingWalk) {
+  // four strays, in the order of their keys, and the flag is raised
+  // after the first of them: run() must stop at the second mapping. The
+  // stray found by then is kept.
+  make_purged(1, {{snapid_t(10), snapid_t(20)}});
+  make_mappings({{snapid_t(11), mk_hobj(1, "a")},
+                 {snapid_t(12), mk_hobj(1, "b")},
+                 {snapid_t(13), mk_hobj(1, "c")},
+                 {snapid_t(14), mk_hobj(1, "d")}});
+
+  std::atomic<bool> abort_requested{false};
+  aborting_store->arm(mapping_hoid, 1, &abort_requested);
+  SnapMapper::Scrubber s(cct, store.get(), ch, mapping_hoid,
+                         purged_snaps_hoid, &abort_requested);
+  s.run();
+  EXPECT_TRUE(s.aborted);
+  expect_strays({stray_of(1, 11)}, s.stray);
+  // the mapping that had the flag raised, and the one that noticed it
+  EXPECT_EQ(2, aborting_store->seen(mapping_hoid));
+}
+
+TEST_F(ScrubberAbortTest, NotAbortedOnThisStore) {
+  // the control: on the same store and keys, with the flag never
+  // raised, run() goes over all of the mappings and finds all four strays
+  make_purged(1, {{snapid_t(10), snapid_t(20)}});
+  make_mappings({{snapid_t(11), mk_hobj(1, "a")},
+                 {snapid_t(12), mk_hobj(1, "b")},
+                 {snapid_t(13), mk_hobj(1, "c")},
+                 {snapid_t(14), mk_hobj(1, "d")}});
+
+  std::atomic<bool> abort_requested{false};
+  std::atomic<bool> unused{false};
+  // armed to raise a flag that the scrubber does not look at
+  aborting_store->arm(mapping_hoid, 1, &unused);
+  SnapMapper::Scrubber s(cct, store.get(), ch, mapping_hoid,
+                         purged_snaps_hoid, &abort_requested);
+  s.run();
+  EXPECT_FALSE(s.aborted);
+  expect_strays({stray_of(1, 11), stray_of(1, 12), stray_of(1, 13),
+                 stray_of(1, 14)}, s.stray);
+  EXPECT_EQ(4, aborting_store->seen(mapping_hoid));
 }

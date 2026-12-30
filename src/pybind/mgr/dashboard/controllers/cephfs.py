@@ -2,6 +2,7 @@
 # pylint: disable=too-many-lines
 import errno
 import json
+import logging
 import os
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
@@ -21,6 +22,8 @@ from ..tools import ViewCache, str_to_bool
 from . import APIDoc, APIRouter, CreatePermission, DeletePermission, Endpoint, \
     EndpointDoc, ReadPermission, RESTController, UIRouter, UpdatePermission, \
     allow_empty_body
+
+logger = logging.getLogger(__name__)
 
 GET_QUOTAS_SCHEMA = {
     'max_bytes': (int, ''),
@@ -178,15 +181,22 @@ class CephFS(RESTController):
         data_pool: Optional[str] = None,
         metadata_pool: Optional[str] = None
     ):
-        service_spec_str = '1 '
-        if 'labels' in service_spec['placement']:
-            for label in service_spec['placement']['labels']:
-                service_spec_str += f'label:{label},'
-            service_spec_str = service_spec_str[:-1]
-        if 'hosts' in service_spec['placement']:
-            for host in service_spec['placement']['hosts']:
-                service_spec_str += f'{host} '
-            service_spec_str = service_spec_str[:-1]
+        placement = service_spec.get('placement') or {}
+        label = placement.get('label', '')
+        hosts = placement.get('hosts', [])
+        if not isinstance(label, str) or not isinstance(hosts, list) \
+                or not all(isinstance(host, str) for host in hosts) \
+                or (label and hosts):
+            raise DashboardException(
+                msg=f'Invalid placement {placement}: set either a label string '
+                    'or a list of host names',
+                component='cephfs')
+        if label:
+            service_spec_str = f'label:{label}'
+        elif hosts:
+            service_spec_str = ' '.join(hosts)
+        else:
+            service_spec_str = '1'
 
         error_code, _, err = mgr.remote(
             'volumes',
@@ -1340,34 +1350,44 @@ class CephFSSnapshotSchedule(RESTController):
     def delete_snapshot(self, fs: str, path: str, schedule: str, start: str,
                         retention_policy=None, subvol=None, group=None):
         if retention_policy:
-            # check if there are other snap schedules for this exact same path
             error_code, out, err = mgr.remote('snap_schedule', 'snap_schedule_list',
-                                              path, False, fs, subvol, group, 'plain')
-
+                                              path, False, fs, subvol, group, 'json')
             if error_code != 0:
-                raise DashboardException(
-                    f'Failed to get snapshot schedule list for path {path}: {err}'
+                logger.warning(
+                    'Failed to list snapshot schedules for path %s while cleaning '
+                    'retention: %s', path, err
                 )
-            # only remove the retention policies if there no other snap schedules for this path
-            snapshot_schedule_list = out.split('\n')
-            if len(snapshot_schedule_list) <= 1:
-                retention_policies = retention_policy.split('|')
-                for retention in retention_policies:
-                    retention_count = retention.split('-')[0]
-                    retention_spec_or_period = retention.split('-')[1]
-                    error_code, _, err = mgr.remote('snap_schedule',
-                                                    'snap_schedule_retention_rm',
-                                                    path,
-                                                    retention_spec_or_period,
-                                                    retention_count,
-                                                    fs,
-                                                    subvol,
-                                                    group)
-                    if error_code != 0:
-                        raise DashboardException(
-                            f'Failed to remove retention policy for path {path}: {err}'
+            else:
+                try:
+                    schedule_data = json.loads(out or '{}')
+                except (TypeError, ValueError) as e:
+                    logger.warning(
+                        'Failed to parse snapshot schedule list for path %s while '
+                        'cleaning retention: %s', path, e
+                    )
+                    schedule_data = {}
+                schedules = schedule_data.get('schedule') or []
+                if len(schedules) <= 1:
+                    for retention in retention_policy.split('|'):
+                        parts = retention.split('-')
+                        if len(parts) != 2 or not parts[0] or not parts[1]:
+                            continue
+                        retention_count, retention_spec_or_period = parts
+                        error_code_retention, _, err_retention = mgr.remote(
+                            'snap_schedule',
+                            'snap_schedule_retention_rm',
+                            path,
+                            retention_spec_or_period,
+                            retention_count,
+                            fs,
+                            subvol,
+                            group
                         )
-        # remove snap schedule
+                        if error_code_retention != 0:
+                            logger.warning(
+                                'Failed to remove retention policy %s for path %s: %s',
+                                retention, path, err_retention
+                            )
         error_code, _, err = mgr.remote('snap_schedule',
                                         'snap_schedule_rm',
                                         path,

@@ -2,6 +2,10 @@
 Application best practices for distributed file systems
 =======================================================
 
+.. meta::
+   :description: How applications should use CephFS as a distributed file system: costly ls -l and stat calls, very large directories, hard links, and MDS cache and CPU sizing for metadata-heavy workloads.
+   :ceph-page-type: concept
+
 CephFS is POSIX compatible, and therefore should work with any existing
 applications that expect a POSIX file system.  However, because it is a
 network file system (unlike e.g. XFS) and it is highly consistent (unlike

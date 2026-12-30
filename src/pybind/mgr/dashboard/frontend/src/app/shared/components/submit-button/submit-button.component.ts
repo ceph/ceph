@@ -2,6 +2,7 @@ import { Component, ElementRef, EventEmitter, Input, OnInit, Output } from '@ang
 import { AbstractControl, UntypedFormGroup, FormGroupDirective, NgForm } from '@angular/forms';
 
 import _ from 'lodash';
+import { Subscription } from 'rxjs';
 
 import { Icons } from '~/app/shared/enum/icons.enum';
 
@@ -58,6 +59,8 @@ export class SubmitButtonComponent implements OnInit {
   loading = false;
   icons = Icons;
 
+  private pendingSubmitSub: Subscription;
+
   constructor(private elRef: ElementRef) {}
 
   ngOnInit() {
@@ -81,7 +84,32 @@ export class SubmitButtonComponent implements OnInit {
       (<FormGroupDirective>this.form).onSubmit($event);
     }
 
-    if (this.form?.invalid) {
+    // Only enforce when a form is bound; some callers omit `[form]`.
+    if (!this.form) {
+      this.loading = true;
+      this.submitAction.emit();
+      return;
+    }
+
+    // Angular reports PENDING before child INVALID, so `invalid` can be false
+    // Do not use `!form.valid` here: that permanently rejects PENDING
+    // and breaks forms/e2e with unique/async validators.
+    if (this.form.pending) {
+      if (this.pendingSubmitSub && !this.pendingSubmitSub.closed) {
+        return;
+      }
+      // Avoid `.pipe(...)` on `UntypedFormGroup | NgForm` statusChanges: the
+      // Observable union collapses pipe() to the 0-arg overload (TS2554).
+      this.pendingSubmitSub = this.form.statusChanges.subscribe((status) => {
+        if (status !== 'PENDING') {
+          this.pendingSubmitSub.unsubscribe();
+          this.submit($event);
+        }
+      });
+      return;
+    }
+
+    if (this.form.invalid) {
       this.focusInvalid();
       return;
     }

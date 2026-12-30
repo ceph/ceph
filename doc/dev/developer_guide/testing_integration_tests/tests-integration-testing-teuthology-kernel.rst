@@ -3,6 +3,10 @@
 Integration Tests for Kernel Development
 ========================================
 
+.. meta::
+   :description: For integration tests of a kernel branch: see which kernels the fs suite runs for CephFS, and test your own branch with a YAML override passed to teuthology-suite.
+   :ceph-page-type: procedure
+
 
 .. _kernel-cephfs:
 

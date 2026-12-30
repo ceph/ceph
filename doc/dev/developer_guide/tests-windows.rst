@@ -4,6 +4,10 @@
 Testing - Windows
 =================
 
+.. meta::
+   :description: For tests on Windows: what the continuous integration job does for each pull request, where its logs and reports are, how to read them, and why it can fail when others pass.
+   :ceph-page-type: reference
+
 Since Pacific, the Ceph client tools and libraries can be natively used on
 Windows. This allows Windows nodes to consume Ceph without additional layers
 such as iSCSI gateways or SMB shares.

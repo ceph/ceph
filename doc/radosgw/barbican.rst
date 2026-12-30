@@ -4,6 +4,10 @@
 OpenStack Barbican Integration
 ==============================
 
+.. meta::
+   :description: Use OpenStack Barbican as the key management service for Ceph Object Gateway (RGW) server-side encryption: create a Keystone user, create a key and grant access to it, and configure RGW.
+   :ceph-page-type: procedure
+
 OpenStack `Barbican`_ can be used as a secure key management service for
 :ref:`Server-Side Encryption <radosgw-encryption>`.
 
@@ -50,11 +54,10 @@ Example request::
    Accept: */*
    Content-Type: application/json
    X-Auth-Token: 7f7d588dd29b44df983bc961a6b73a10
-   Content-Length: 299
+   Content-Length: 251
    
    {
        "name": "my-key",
-       "expiration": "2016-12-28T19:14:44.180394",
        "algorithm": "aes",
        "bit_length": 256,
        "mode": "cbc",

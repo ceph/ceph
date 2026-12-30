@@ -4,6 +4,10 @@
 S3 Bucket Notifications Compatibility
 =====================================
 
+.. meta::
+   :description: The differences between Ceph Object Gateway bucket notifications and the AWS S3 API: supported destinations, unsupported XML tags, REST API extensions, event types and topic actions.
+   :ceph-page-type: reference
+
 Ceph's :ref:`radosgw-notifications` API follows `AWS S3 Bucket Notifications API`_.
 However, some differences exist, as listed below.
 
@@ -72,7 +76,8 @@ Unsupported Fields in the Event Record
 
 The records sent for bucket notification follows the format described in:
 `Event Message Structure`_.
-However, the ``requestParameters.sourceIPAddress`` field will be sent empty.
+However, the ``requestParameters.sourceIPAddress`` field is sent empty for events
+not triggered by a client request (e.g. lifecycle).
 
 
 Event Types

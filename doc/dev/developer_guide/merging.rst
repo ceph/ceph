@@ -3,6 +3,10 @@
 Commit merging:  scope and cadence
 ==================================
 
+.. meta::
+   :description: Which commits are merged, into which branch, and when, in each phase of the Ceph release lifecycle, from development releases to stable releases.
+   :ceph-page-type: reference
+
 Commits are merged into branches according to criteria specific to each phase
 of the Ceph release lifecycle. This chapter codifies these criteria.
 

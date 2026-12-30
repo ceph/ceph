@@ -8,6 +8,7 @@ import subprocess
 import socket
 import time
 import os
+import errno
 import io
 import string
 import sys
@@ -1183,6 +1184,38 @@ def test_topic_with_secret():
 
 
 @pytest.mark.basic_test
+def test_topic_credential_pair():
+    """ test that topic user-name and password must be provided together """
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+    topic_name = gen_bucket_name() + TOPIC_SUFFIX
+    host = '127.0.0.1:9092'
+
+    def assert_invalid(func, *args):
+        with pytest.raises(ClientError) as e:
+            func(*args)
+        assert e.value.response['Error']['Code'] == 'InvalidArgument'
+
+    try:
+        for endpoint_args in [
+                'push-endpoint=kafka://'+host+'&user-name=alice',
+                'push-endpoint=kafka://'+host+'&password=alice-secret',
+                'push-endpoint=kafka://alice@'+host,
+                'push-endpoint=kafka://alice:alice-secret@'+host+'&password=']:
+            topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+            assert_invalid(topic_conf.set_config)
+
+        # a url with only a user is rejected when set on an existing topic
+        topic_conf = PSTopicS3(conn, topic_name, zonegroup,
+                               endpoint_args='push-endpoint=kafka://'+host)
+        topic_conf.set_config()
+        assert_invalid(topic_conf.set_attributes, 'push-endpoint', 'kafka://alice@'+host)
+    finally:
+        if topic_conf.topic_arn:
+            topic_conf.del_config()
+
+
+@pytest.mark.basic_test
 def test_notification_configuration():
     """ test notification set/get/deleter """
     notification_configuration(False)
@@ -2001,6 +2034,60 @@ def test_notification_cloudevents():
 
 
 @pytest.mark.http_test
+def test_notification_source_ip():
+    """ test that the source ip of the request is set in the notification """
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+
+    # the address the client connects from
+    s = socket.create_connection((get_config_host(), int(get_config_port())))
+    expected_ip = s.getsockname()[0]
+    s.close()
+
+    host = get_ip()
+    port = random.randint(10000, 20000)
+    http_server = HTTPServerWithEvents((host, port))
+
+    bucket_name = gen_bucket_name()
+    bucket = conn.create_bucket(bucket_name)
+    topic_name = bucket_name + TOPIC_SUFFIX
+
+    endpoint_args = 'push-endpoint=http://'+host+':'+str(port)
+    topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+    topic_arn = topic_conf.set_config()
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+    topic_conf_list = [{'Id': notification_name,
+                        'TopicArn': topic_arn,
+                        'Events': []
+                       }]
+    s3_notification_conf = PSNotificationS3(conn, bucket_name, topic_conf_list)
+    response, status = s3_notification_conf.set_config()
+    assert status/100 == 2
+
+    number_of_objects = 3
+    for i in range(number_of_objects):
+        key = bucket.new_key(str(i))
+        key.set_contents_from_string('bar')
+
+    print('wait for 5sec for the messages...')
+    time.sleep(5)
+
+    events = http_server.get_and_reset_events()
+    assert len(events) >= number_of_objects
+    for event in events:
+        for record in event['Records']:
+            assert record['requestParameters']['sourceIPAddress'] == expected_ip
+
+    # cleanup
+    for key in bucket.list():
+        key.delete()
+    topic_conf.del_config()
+    s3_notification_conf.del_config(notification=notification_name)
+    conn.delete_bucket(bucket_name)
+    http_server.close()
+
+
+@pytest.mark.http_test
 def test_opaque_data():
     """ test that opaque id set in topic, is sent in notification """
     hostname = get_ip()
@@ -2523,6 +2610,8 @@ def test_post_object_upload_amqp():
     url = resp['url']
 
     bucket = conn1.create_bucket(ACL='public-read-write', Bucket=bucket_name)
+    conn1.put_bucket_versioning(Bucket=bucket_name,
+                                VersioningConfiguration={'Status': 'Enabled'})
 
     # start amqp receivers
     exchange = 'ex1'
@@ -2555,11 +2644,17 @@ def test_post_object_upload_amqp():
     events = receiver1.get_and_reset_events()
     assert len(events) == 1
 
+    # the event describes the uploaded version. LastModified has second precision
+    record = events[0]['Records'][0]
+    head = conn1.head_object(Bucket=bucket_name, Key=key_name)
+    assert record['s3']['object']['versionId'] == head['VersionId']
+    assert parser.parse(record['eventTime']).replace(microsecond=0) == head['LastModified']
+
     # cleanup
     stop_amqp_receiver(receiver1, task1)
     s3_notification_conf.del_config()
     topic_conf1.del_config()
-    conn1.delete_object(Bucket=bucket_name, Key=key_name)
+    conn1.delete_object(Bucket=bucket_name, Key=key_name, VersionId=head['VersionId'])
     # delete the bucket
     conn1.delete_bucket(Bucket=bucket_name)
 
@@ -2771,6 +2866,66 @@ def metadata_filter(endpoint_type, conn):
     # delete the bucket
     conn.delete_bucket(bucket_name)
 
+
+
+@pytest.mark.basic_test
+def test_metadata_filter_suspended_versioning():
+    """ test that a metadata filter doesn't redirect a write on a versioning-suspended bucket """
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+    client = boto3.client('s3',
+                          endpoint_url='http://'+conn.host+':'+str(conn.port),
+                          aws_access_key_id=conn.aws_access_key_id,
+                          aws_secret_access_key=conn.aws_secret_access_key,
+                          config=Config(s3={'addressing_style': 'path'}))
+
+    # create bucket with a null version, then a named version that stays
+    # current after suspending
+    bucket_name = gen_bucket_name()
+    conn.create_bucket(bucket_name)
+    key = 'foo'
+    client.put_object(Bucket=bucket_name, Key=key, Body='null version')
+    client.put_bucket_versioning(Bucket=bucket_name, VersioningConfiguration={'Status': 'Enabled'})
+    v1 = client.put_object(Bucket=bucket_name, Key=key, Body='version 1')['VersionId']
+    client.put_bucket_versioning(Bucket=bucket_name, VersioningConfiguration={'Status': 'Suspended'})
+
+    # create topic and notification. the filter never matches, so nothing is
+    # sent, but it makes the write read the object's metadata
+    topic_name = bucket_name + TOPIC_SUFFIX
+    endpoint_args = 'push-endpoint=http://127.0.0.1:9001'
+    topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+    topic_arn = topic_conf.set_config()
+    notification_name = bucket_name + NOTIFICATION_SUFFIX
+    topic_conf_list = [{'Id': notification_name,
+                        'TopicArn': topic_arn,
+                        'Events': ['s3:ObjectCreated:*'],
+                        'Filter': {
+                            'Metadata': {
+                                'FilterRules': [{'Name': 'x-amz-meta-foo', 'Value': 'bar'}]
+                            }
+                        }
+                       }]
+    s3_notification_conf = PSNotificationS3(conn, bucket_name, topic_conf_list)
+    _, status = s3_notification_conf.set_config()
+    assert status/100 == 2
+
+    client.put_object(Bucket=bucket_name, Key=key, Body='written')
+
+    # the write replaced the null version, and v1 kept its data
+    response = client.get_object(Bucket=bucket_name, Key=key, VersionId=v1)
+    assert response['Body'].read() == b'version 1'
+    response = client.get_object(Bucket=bucket_name, Key=key, VersionId='null')
+    assert response['Body'].read() == b'written'
+    versions = client.list_object_versions(Bucket=bucket_name, Prefix=key)['Versions']
+    assert sorted(v['VersionId'] for v in versions) == sorted([v1, 'null'])
+    assert [v['VersionId'] for v in versions if v['IsLatest']] == ['null']
+
+    # cleanup
+    s3_notification_conf.del_config()
+    topic_conf.del_config()
+    for v in versions:
+        client.delete_object(Bucket=bucket_name, Key=key, VersionId=v['VersionId'])
+    conn.delete_bucket(bucket_name)
 
 
 @pytest.mark.http_test
@@ -6268,18 +6423,25 @@ def test_persistent_topic_dump_pagination():
     assert len([count for count in entries_per_shard if count > 0]) > 1
 
     # a marker that is not "<shard>#<queue marker>", a shard that does not
-    # exist, a position that is not a queue marker, and a position that the
-    # shard does not hold, are all rejected
+    # exist, and a position that is not a queue marker, are all rejected
     for bad_marker in ['0',
                        'not-a-marker',
                        str(num_shards) + '#',
                        '-1#',
                        'shard#',
-                       '0#not-a-queue-marker',
-                       '0#0/99999999']:
+                       '0#not-a-queue-marker']:
         result = admin(['topic', 'dump', '--topic', topic_name,
                         '--marker', bad_marker], get_config_cluster())
         assert result[1] != 0, 'marker "' + bad_marker + '" was not rejected'
+
+    # find a shard with events, since shard 0 can be empty
+    shard_with_entries = next(shard for shard, count
+                              in enumerate(entries_per_shard) if count > 0)
+    bad_marker = str(shard_with_entries) + '#0/99999999'
+    result = admin(['topic', 'dump', '--topic', topic_name,
+                    '--marker', bad_marker], get_config_cluster())
+    assert result[1] == errno.EINVAL, \
+        'marker "' + bad_marker + '" was not rejected: ' + str(result[1])
 
     # cleanup
     s3_notification_conf.del_config()

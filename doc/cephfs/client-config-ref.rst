@@ -1,6 +1,10 @@
 Client Configuration
 ====================
 
+.. meta::
+   :description: The CephFS client options for cache, readahead, mounting, fscrypt and FUSE, the internal developer options, and the ceph config commands that check and change them at runtime.
+   :ceph-page-type: reference
+
 Updating Client Configuration
 -----------------------------
 

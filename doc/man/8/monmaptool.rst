@@ -4,6 +4,10 @@
  monmaptool -- ceph monitor cluster map manipulation tool
 ==========================================================
 
+.. meta::
+   :description: The monmaptool options that create, print and edit a monmap file, add or remove Monitors, and set the fsid, features, minimum release and authentication ciphers, with examples.
+   :ceph-page-type: reference
+
 .. program:: monmaptool
 
 Synopsis

@@ -553,6 +553,7 @@ export class ServiceFormComponent extends CdForm implements OnInit {
       ],
       certificateType: [CertificateType.internal],
       custom_sans: [null],
+      listener_network_masks: [[], [CdValidators.cidrNetworkList()]],
       virtual_host_enabled: [false],
       zonegroup_hostnames: [null],
       wildcard_enabled: [true],
@@ -835,6 +836,11 @@ export class ServiceFormComponent extends CdForm implements OnInit {
               break;
             case 'nvmeof':
               this.serviceForm.get('group').setValue(response[0].spec.group);
+              if (response[0].spec?.listener_network_masks) {
+                this.serviceForm
+                  .get('listener_network_masks')
+                  .setValue(response[0].spec.listener_network_masks);
+              }
               this.serviceForm.get('enable_mtls').setValue(response[0].spec?.enable_auth);
               if (response[0].spec?.enable_auth) {
                 if (response[0].spec?.certificate_source !== 'cephadm-signed') {
@@ -1357,14 +1363,18 @@ export class ServiceFormComponent extends CdForm implements OnInit {
     return ['mds', 'rgw', 'nfs', 'iscsi', 'nvmeof', 'smb', 'ingress'].includes(serviceType);
   }
 
-  setServiceId(serviceId: string): void {
-    const requiresServiceId: boolean = this.requiresServiceId(serviceId);
-    if (requiresServiceId && serviceId === 'nvmeof') {
+  setServiceId(serviceType: string): void {
+    const serviceIdCtrl = this.serviceForm.get('service_id');
+    if (!this.requiresServiceId(serviceType)) {
+      serviceIdCtrl.setValue(serviceType);
+      serviceIdCtrl.disable({ emitEvent: false });
+      return;
+    }
+    serviceIdCtrl.enable({ emitEvent: false });
+    if (serviceType === 'nvmeof') {
       this.setNvmeServiceId();
-    } else if (requiresServiceId) {
-      this.serviceForm.get('service_id').setValue(null);
     } else {
-      this.serviceForm.get('service_id').setValue(serviceId);
+      serviceIdCtrl.setValue(null);
     }
   }
 
@@ -1570,7 +1580,7 @@ export class ServiceFormComponent extends CdForm implements OnInit {
 
     const serviceId: string = values['service_id'];
     let serviceName: string = serviceType;
-    if (_.isString(serviceId) && !_.isEmpty(serviceId)) {
+    if (this.requiresServiceId(serviceType) && _.isString(serviceId) && !_.isEmpty(serviceId)) {
       serviceName = `${serviceType}.${serviceId}`;
       serviceSpec['service_id'] = serviceId;
     }
@@ -1594,6 +1604,11 @@ export class ServiceFormComponent extends CdForm implements OnInit {
 
       case 'nvmeof':
         serviceSpec['group'] = values['group'];
+        if (values['listener_network_masks']?.length > 0) {
+          serviceSpec['listener_network_masks'] = values['listener_network_masks'];
+        } else if (this.editing) {
+          serviceSpec['listener_network_masks'] = null;
+        }
         serviceSpec['enable_auth'] = values['enable_mtls'];
         if (values['enable_mtls']) {
           serviceSpec['ssl'] = true;
@@ -1856,12 +1871,7 @@ export class ServiceFormComponent extends CdForm implements OnInit {
   }
 
   get isPrefixedNamedService(): boolean {
-    return (
-      this.serviceForm.controls.service_type?.value &&
-      ['mds', 'rgw', 'nfs', 'iscsi', 'nvmeof', 'smb', 'ingress'].includes(
-        this.serviceForm.controls.service_type?.value
-      )
-    );
+    return this.requiresServiceId(this.serviceForm.controls.service_type?.value);
   }
 
   get showExternalSslCert(): boolean {

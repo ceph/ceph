@@ -2,6 +2,10 @@
 cephfs-journal-tool
 ===================
 
+.. meta::
+   :description: The cephfs-journal-tool syntax for experts, a dangerous tool that edits CephFS journals: its journal, header and event modes, event filters and output modes, options and examples.
+   :ceph-page-type: reference
+
 Purpose
 -------
 
@@ -53,8 +57,10 @@ This should be your starting point to assess the state of a journal.
   the FSID check. The export operation may not work reliably for journals which are damaged (missing
   objects).
 
-* ``reset`` truncates a journal, discarding any information within it. Using ``--force`` does a
-  hard reset without trying to recover from on-disk.
+* ``reset`` truncates a journal, discarding any information within it. It
+  requires the ``--yes-i-really-really-mean-it`` flag. Using ``--force`` does
+  a hard reset without trying to recover from on-disk. Pass ``--force`` before
+  ``--yes-i-really-really-mean-it``.
 
 
 Example: journal inspect

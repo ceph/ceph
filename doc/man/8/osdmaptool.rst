@@ -6,6 +6,10 @@
  osdmaptool -- ceph osd cluster map manipulation tool
 ======================================================
 
+.. meta::
+   :description: The osdmaptool options that create and print OSD maps, import or export the CRUSH map, test PG mappings, and simulate upmap and read balancing, with sample output.
+   :ceph-page-type: reference
+
 .. program:: osdmaptool
 
 Synopsis

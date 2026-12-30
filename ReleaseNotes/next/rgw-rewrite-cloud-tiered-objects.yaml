@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin object rewrite` and `radosgw-admin bucket rewrite` now
+          refuse to rewrite a cloud-tiered stub or a temporarily restored copy of a
+          cloud-tiered object. Previously a rewritten stub became an ordinary empty
+          object, a rewritten copy became empty when its restore expired, and
+          neither could then be restored from the cloud. See
+          [issue 83178](https://tracker.ceph.com/issues/83178).

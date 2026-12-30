@@ -539,9 +539,11 @@ ceph_release_t cls_get_min_compatible_client(cls_method_context_t hctx)
   return ox->get_require_min_compat_client();
 }
 
-const ConfigProxy& cls_get_config(cls_method_context_t hctx)
+const ConfigValues& cls_get_config_values(cls_method_context_t hctx)
 {
-  return crimson::common::local_conf();
+  // not *local_conf().operator->(): a config change frees that object, and
+  // the method can keep the reference across a wait
+  return crimson::common::local_conf().get_local_values();
 }
 
 const object_info_t& cls_get_object_info(cls_method_context_t hctx)

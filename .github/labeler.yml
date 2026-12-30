@@ -24,8 +24,8 @@ documentation:
   - CONTRIBUTING.rst
   - COPYING*
   - CodingStyle
-  - PendingReleaseNotes
   - README.*
+  - ReleaseNotes/**
   - SubmittingPatches*
   - doc/**
   - doc_deps.deb.txt

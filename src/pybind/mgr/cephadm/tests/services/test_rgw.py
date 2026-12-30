@@ -3,6 +3,7 @@ from unittest.mock import call, patch, MagicMock
 
 from orchestrator import OrchestratorError
 
+from cephadm import utils
 from cephadm.services.rgw import RgwService
 from cephadm.services.service_registry import service_registry
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext
@@ -116,6 +117,33 @@ class TestRGWService:
                     'key': 'rgw_frontends',
                 })
                 assert f == expected
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    def test_rgw_service_unique_id(self, cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'host1'):
+            s = RGWSpec(service_id='foo', placement=PlacementSpec(hosts=['host1']))
+            with with_service(cephadm_module, s) as _:
+                def prepare() -> CephadmDaemonDeploySpec:
+                    return service_registry.get_service('rgw').prepare_create(
+                        DaemonDeployContext(CephadmDaemonDeploySpec(
+                            host='host1',
+                            daemon_type='rgw',
+                            daemon_id='foo.host1.0',
+                            service_name=s.service_name(),
+                            ports=[80],
+                        )))
+
+                daemon_spec = prepare()
+                # written to the daemon's ceph.conf under its own section; keep
+                # the format pinned so a change that would alter every RGW's id
+                # is caught here.
+                section = utils.name_to_config_section(daemon_spec.name())
+                expected = (f'[{section}]\n'
+                            f'service_unique_id = '
+                            f'{cephadm_module._cluster_fsid}.{daemon_spec.name()}')
+                assert expected in daemon_spec.final_config['config']
+                # deterministic: a redeploy produces the same id
+                assert expected in prepare().final_config['config']
 
     @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
     def test_rgw_http_port_ips_with_explicit_ip(self, cephadm_module: CephadmOrchestrator):

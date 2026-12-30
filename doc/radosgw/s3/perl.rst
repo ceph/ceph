@@ -3,6 +3,10 @@
 Perl S3 Examples
 ================
 
+.. meta::
+   :description: The Perl code examples for the Ceph Object Gateway S3 API with the Amazon::S3 module: connect, manage buckets, objects and ACLs, and generate download URLs with the Muck::FS::S3 module.
+   :ceph-page-type: reference
+
 Creating a Connection
 ---------------------
 

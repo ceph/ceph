@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from .. import mgr
 from ..exceptions import DashboardException
 from ..services.rgw_client import NoRgwDaemonsException, RgwClient, \
-    RgwMultisite, _determine_rgw_addr, _parse_frontend_config, \
+    RgwMultisite, _determine_rgw_addr, _get_daemons, _parse_frontend_config, \
     append_rgw_realm_zone
 from ..services.service import NoCredentialsException
 from ..settings import Settings
@@ -258,13 +258,13 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
     def test_set_bucket_locking_error(self):
         instance = RgwClient.admin_instance()
         test_params = [
-            ('COMPLIANCE', 'null', None, 'must be a positive integer'),
-            ('COMPLIANCE', None, 'null', 'must be a positive integer'),
-            ('COMPLIANCE', -1, None, 'must be a positive integer'),
-            ('COMPLIANCE', None, -1, 'must be a positive integer'),
+            ('COMPLIANCE', 'null', None, 'must be a non-negative integer'),
+            ('COMPLIANCE', None, 'null', 'must be a non-negative integer'),
+            ('COMPLIANCE', -1, None, 'must be a non-negative integer'),
+            ('COMPLIANCE', None, -1, 'must be a non-negative integer'),
             ('COMPLIANCE', 1, 1, 'You can\'t specify both at the same time'),
             ('COMPLIANCE', None, None, 'You must specify at least one'),
-            ('COMPLIANCE', 0, 0, 'You must specify at least one'),
+            ('COMPLIANCE', '', '', 'You must specify at least one'),
             (None, 1, 0, 'must be either COMPLIANCE or GOVERNANCE'),
             ('', 1, 0, 'must be either COMPLIANCE or GOVERNANCE'),
             ('FAKE_MODE', 1, 0, 'must be either COMPLIANCE or GOVERNANCE')
@@ -297,6 +297,26 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
                 retention_period_days=days,
                 retention_period_years=years
             ))
+
+    @patch('dashboard.rest_client.RestClient.do_request')
+    def test_set_bucket_locking_rule(self, do_request):
+        instance = RgwClient.admin_instance()
+        test_params = [
+            ('COMPLIANCE', 0, None, False),
+            ('COMPLIANCE', '0', None, False),
+            ('COMPLIANCE', 0, 0, False),
+            (None, '0', None, False),
+            ('COMPLIANCE', '1', None, True),
+            ('COMPLIANCE', '0', '1', True),
+        ]
+        for mode, days, years, has_rule in test_params:
+            with self.subTest(mode=mode, days=days, years=years):
+                do_request.reset_mock()
+                instance.set_bucket_locking('test', mode, days, years)
+                do_request.assert_called_once()
+                self.assertIn('<ObjectLockEnabled>Enabled</ObjectLockEnabled>',
+                              str(do_request.call_args))
+                self.assertEqual('<Rule>' in str(do_request.call_args), has_rule)
 
     def test_set_rgw_hostname(self):
         result = self.exec_cmd(
@@ -395,6 +415,23 @@ class RgwClientTest(TestCase, CLICommandTestMixin):
             instance = RgwClient.admin_instance()
         is_reachable.assert_not_called()
         self.assertEqual(instance.daemon.name, 'daemon1')
+
+    def _plant_duplicate_daemon_id(self):
+        daemons = mgr.get('service_map')['services']['rgw']['daemons']
+        daemons['6666'] = {'addr': '203.0.113.9:49774/1534999298',
+                           'metadata': dict(daemons['5297']['metadata'])}
+
+    def test_get_daemons_rejects_duplicate_id(self):
+        self._plant_duplicate_daemon_id()
+        with self.assertRaises(DashboardException) as cm:
+            _get_daemons()
+        self.assertEqual(cm.exception.status, 503)
+
+    def test_admin_instance_rejects_duplicate_id(self):
+        self._plant_duplicate_daemon_id()
+        with self.assertRaises(DashboardException) as cm:
+            RgwClient.admin_instance()
+        self.assertEqual(cm.exception.status, 503)
 
 
 class RgwClientHelperTest(TestCase):

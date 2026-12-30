@@ -4,6 +4,10 @@
  ceph-debugpack -- ceph debug packer utility
 =============================================
 
+.. meta::
+   :description: Synopsis and configuration file option of ceph-debugpack, which builds a tarball of core files, Ceph configuration and a cluster report to share with developers after a crash.
+   :ceph-page-type: reference
+
 .. program:: ceph-debugpack
 
 Synopsis

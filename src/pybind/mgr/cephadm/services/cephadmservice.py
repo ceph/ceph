@@ -23,7 +23,6 @@ from orchestrator._interface import daemon_type_to_service
 from cephadm import utils
 from cephadm.tlsobject_types import TLSObjectScope, TLSCredentials, EMPTY_TLS_CREDENTIALS
 from ceph.deployment.tls_utils import (
-    extract_ips_and_fqdns_from_cert,
     parse_tls_pem_bundle,
     contains_private_key,
     contains_multiple_pem_blocks,
@@ -415,11 +414,8 @@ class CephadmService(metaclass=ABCMeta):
         svc_name = svc_spec.service_name()
         ip = ip_addr or self.mgr.inventory.get_addr(daemon_spec.host)
         host_fqdn = self.mgr.get_fqdn(daemon_spec.host)
-        tls_creds = self.mgr.cert_mgr.get_self_signed_tls_credentials(svc_name, daemon_spec.host, label)
-        if not tls_creds:
-            tls_creds = self.mgr.cert_mgr.generate_cert(host_fqdn, ip)
-            self.mgr.cert_mgr.save_self_signed_cert_key_pair(svc_name, tls_creds, host=daemon_spec.host, label=label)
-        return tls_creds
+        return self.mgr.cert_mgr.get_or_create_self_signed_cert(
+            svc_name, daemon_spec.host, label, host_fqdn, ip)
 
     def _get_certificates_from_spec_ssl_certificates(
         self,
@@ -585,10 +581,11 @@ class CephadmService(metaclass=ABCMeta):
         # Save TLS credentials
         if needs_ca:
             assert ca_cert_name and ca_cert
-            self.mgr.cert_mgr.save_cert(ca_cert_name, ca_cert, service_name, host, user_made=True)
         assert cert and key
-        self.mgr.cert_mgr.save_cert(cert_name, cert, service_name, host, user_made=True)
-        self.mgr.cert_mgr.save_key(key_name, key, service_name, host, user_made=True)
+        self.mgr.cert_mgr.save_cert_key_pair(
+            cert_name, key_name, cert, key,
+            ca_cert_name=ca_cert_name if needs_ca else None, ca_cert=ca_cert if needs_ca else None,
+            service_name=service_name, host=host)
         return TLSCredentials(cert=cert, key=key, ca_cert=ca_cert)
 
     def _get_certificates_from_certmgr_store(
@@ -612,11 +609,13 @@ class CephadmService(metaclass=ABCMeta):
 
         service_name = svc_spec.service_name()
         for host in hosts:
-            cert = self.mgr.cert_mgr.get_cert(cert_name, service_name, host)
-            key = self.mgr.cert_mgr.get_key(key_name, service_name, host)
+            # read as a pair: another daemon of this service may be saving the
+            # same entries right now, and cert/key/CA fetched one by one could
+            # come from either side of that save
+            cert, key, ca_cert = self.mgr.cert_mgr.get_cert_key_pair(
+                cert_name, key_name, service_name, host, ca_cert_name=ca_cert_name)
             if not (cert and key):
                 continue
-            ca_cert = self.mgr.cert_mgr.get_cert(ca_cert_name, service_name, host) if ca_cert_name else ''
             if ca_cert_name and not ca_cert:
                 logger.error(f'Failed to get CA cert {ca_cert_name} for service {service_name} host: {host} from the certmgr store.')
                 return EMPTY_TLS_CREDENTIALS
@@ -638,19 +637,12 @@ class CephadmService(metaclass=ABCMeta):
         custom_sans = custom_sans or svc_spec.custom_sans or []
         ips = ips or [self.mgr.inventory.get_addr(daemon_spec.host)]
         fqdns = fqdns or [self.mgr.get_fqdn(daemon_spec.host)]
-        tls_creds = self.mgr.cert_mgr.get_self_signed_tls_credentials(svc_spec.service_name(), daemon_spec.host)
-        if tls_creds:
-            combined_fqdns = sorted(set(s.lower() for s in fqdns + custom_sans))
-            cert_ips, cert_fqdns = extract_ips_and_fqdns_from_cert(tls_creds.cert)
-            if sorted(cert_ips) == sorted(ips) and sorted(cert_fqdns) == sorted(combined_fqdns):
-                # Nothing has changed, use the stored certifiactes
-                return tls_creds
 
-        # Either there were not certs or ips/fqdns have changed generate new cets
-        tls_creds = self.mgr.cert_mgr.generate_cert(fqdns, ips, custom_sans)
-        self.mgr.cert_mgr.save_self_signed_cert_key_pair(svc_spec.service_name(), tls_creds, host=daemon_spec.host)
-
-        return tls_creds
+        # this is the daemon's server certificate: reuse the stored one while
+        # its SANs still cover exactly these ips/fqdns, regenerate otherwise
+        return self.mgr.cert_mgr.get_or_create_self_signed_cert(
+            svc_spec.service_name(), daemon_spec.host, None, fqdns, ips,
+            custom_san_list=custom_sans, regenerate_on_san_change=True)
 
     def allow_colo(self) -> bool:
         """
@@ -1112,18 +1104,40 @@ class CephadmService(metaclass=ABCMeta):
 
 class CephService(CephadmService):
 
+    # daemon types that expose a stable, per-instance identifier via
+    # PerfCounters (service_unique_id). Currently RGW only, extend as needed.
+    SERVICE_UNIQUE_ID_TYPES = {'rgw'}
+
     def generate_config(
             self,
             deploy_ctx: DaemonDeployContext,
     ) -> Tuple[Dict[str, Any], List[str]]:
         daemon_spec = deploy_ctx.daemon_spec
         spec = deploy_ctx.service_spec
+
+        extra_ceph_config = daemon_spec.ceph_conf
+        if daemon_spec.daemon_type in self.SERVICE_UNIQUE_ID_TYPES:
+            # Give the daemon a stable, cluster-wide unique id that it reads from
+            # its local ceph.conf at startup (the option is no_mon_update) and
+            # exposes via PerfCounters. Deriving it from the fsid and the daemon
+            # name keeps it identical across restarts and redeploys, and unique
+            # across clusters, without having to persist it separately. Write it
+            # under the daemon's own section so it is not swallowed by whatever
+            # section the preceding config happens to end in.
+            unique_id = f'{self.mgr._cluster_fsid}.{daemon_spec.name()}'
+            section = utils.name_to_config_section(daemon_spec.name())
+            extra_ceph_config = (
+                f'{extra_ceph_config or ""}\n'
+                f'[{section}]\n'
+                f'service_unique_id = {unique_id}\n'
+            )
+
         cephadm_config = self.get_config_and_keyring(
             daemon_spec.daemon_type,
             daemon_spec.daemon_id,
             host=daemon_spec.host,
             keyring=daemon_spec.keyring,
-            extra_ceph_config=daemon_spec.ceph_conf)
+            extra_ceph_config=extra_ceph_config)
 
         if daemon_spec.config_get_files():
             cephadm_config.update({'files': daemon_spec.config_get_files()})

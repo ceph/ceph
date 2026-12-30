@@ -1,3 +1,11 @@
+teuthology:
+  requires:
+    - ec-rollback
+    - ec-interval-change
+    - ec-recovery
+    - ec-backfill
+    - ec-pwlc
+    - ec-scrub-repair
 overrides:
   ceph:
     log-ignorelist:
