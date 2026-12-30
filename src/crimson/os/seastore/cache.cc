@@ -1774,15 +1774,15 @@ record_t Cache::prepare_record(
     }
 
     assert(i->is_logical());
-    if (t.get_src() != transaction_type_t::DEMOTE) {
-      // exist mutation pending extents must be in t.mutated_block_list
-      add_extent(i);
-      const auto t_src = t.get_src();
-      if (i->is_stable_dirty()) {
-        add_to_dirty(i, &t_src);
-      } else {
-        touch_extent_fully(*i, &t_src, t.get_cache_hint());
-      }
+    // exist mutation pending extents must be in t.mutated_block_list.
+    // A DEMOTE replacement lands here too: its prior was retired above, so
+    // nothing holds the laddr until this is added.
+    add_extent(i);
+    const auto t_src = t.get_src();
+    if (i->is_stable_dirty()) {
+      add_to_dirty(i, &t_src);
+    } else {
+      touch_extent_fully(*i, &t_src, t.get_cache_hint());
     }
 
     alloc_delta.alloc_blk_ranges.emplace_back(
@@ -2138,11 +2138,13 @@ void Cache::complete_commit(
 #endif
         prior.reset_shadow();
       }
-    } else if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
-      // An existing extent is new to the cache at a new laddr (for example,
-      // move_region() relocates an omap root or a log node), so it must be
-      // indexed like a fresh extent. Otherwise a later mutation or retire
-      // of it finds it unlinked.
+      i->reset_prior_instance();
+    }
+    // An existing extent is new to the cache, either at a new laddr
+    // (move_region() relocating an omap root or a log node) or replacing a
+    // retired prior (DEMOTE), so it must be indexed like a fresh extent.
+    // Otherwise a later mutation or retire of it finds it unlinked.
+    if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
       laddr_index_insert(
         i->cast<LogicalCachedExtent>()->get_laddr(), i);
     }
