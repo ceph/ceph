@@ -807,7 +807,6 @@ seastar::future<int> run_tool(StoreTool& st, objectstore_config_t& config) {
 
   // Resolve object and pgid before executing operations
   if (config.operation->op != operation_type_t::LIST_PGS &&
-      config.operation->op != operation_type_t::DUMP_SUPERBLOCK &&
       config.operation->op != operation_type_t::GC) {
     bool resolved = co_await resolve_operation_parameters(st, config);
     if (!resolved) {
@@ -827,18 +826,6 @@ seastar::future<int> run_tool(StoreTool& st, objectstore_config_t& config) {
       for (const auto& pgid_str : pgid_strs) {
         fmt::println(std::cout, "{}", pgid_str);
       }
-      break;
-    }
-
-    case operation_type_t::DUMP_SUPERBLOCK: {
-      SeastoreMetaReader reader(
-          config.data_path, config.device_type, config.dev_path);
-      auto sb_result = reader.load_seastore_superblock();
-      if (!sb_result) {
-        fmt::println(std::cerr, "{}", sb_result.error());
-        co_return EXIT_FAILURE;
-      }
-      dump_superblock(*formatter.get(), *sb_result);
       break;
     }
 
@@ -1354,11 +1341,18 @@ int main(int argc, const char* argv[])
     return EXIT_FAILURE;
   }
 
-  // dump-superblock with --dev-path: no store mount needed
-  if (config.operation->op == operation_type_t::DUMP_SUPERBLOCK &&
-      vm.count("dev-path")) {
+  if (!vm.count("dev-path") && !vm.count("data-path")) {
+    fmt::println(std::cerr, "Must provide --data-path");
+    print_usage(desc);
+    return EXIT_FAILURE;
+  }
+
+  // dump-superblock only reads the start of the device. The store is not
+  // opened, and may be in use by an OSD.
+  if (config.operation->op == operation_type_t::DUMP_SUPERBLOCK) {
     std::unique_ptr<Formatter> formatter(Formatter::create(config.format));
-    SeastoreMetaReader reader({}, config.device_type, config.dev_path);
+    SeastoreMetaReader reader(
+      config.data_path, config.device_type, config.dev_path);
     auto sb_result = reader.load_seastore_superblock();
     if (!sb_result) {
       fmt::println(std::cerr, "{}", sb_result.error());
@@ -1366,12 +1360,6 @@ int main(int argc, const char* argv[])
     }
     dump_superblock(*formatter.get(), *sb_result);
     return EXIT_SUCCESS;
-  }
-
-  if (!vm.count("data-path")) {
-    fmt::println(std::cerr, "Must provide --data-path");
-    print_usage(desc);
-    return EXIT_FAILURE;
   }
 
   auto seastar_args_result = get_seastar_args_from_storage(config);
