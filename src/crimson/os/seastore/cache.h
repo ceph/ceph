@@ -1354,8 +1354,7 @@ public:
     auto result = epm.alloc_new_non_data_extent(t, T::TYPE, length, opt);
     if (!result) {
       if (epm.is_full()) {
-        SUBERRORT(seastore_cache, "insufficient space", t);
-        std::rethrow_exception(crimson::ct_error::enospc::exception_ptr());
+        abort_on_full_device(t, T::TYPE, length);
       } else {
         SUBERRORT(seastore_cache, "insufficient space, wait for demoting", t);
         std::rethrow_exception(crimson::ct_error::eagain::exception_ptr());
@@ -1396,8 +1395,7 @@ public:
     auto results = epm.alloc_new_data_extents(t, T::TYPE, length, opt);
     if (results.empty()) {
       if (epm.is_full()) {
-        SUBERRORT(seastore_cache, "insufficient space", t);
-        std::rethrow_exception(crimson::ct_error::enospc::exception_ptr());
+        abort_on_full_device(t, T::TYPE, length);
       } else {
         SUBERRORT(seastore_cache, "insufficient space, wait for demoting", t);
         std::rethrow_exception(crimson::ct_error::eagain::exception_ptr());
@@ -2242,6 +2240,11 @@ private:
 
   /// Invalidate extent and mark affected transactions
   void invalidate_extent(Transaction& t, CachedExtent& extent);
+
+  /// Nobody can go on without the extent, and an error that the caller
+  /// doesn't expect would only end the writes of the shard
+  [[noreturn]] void abort_on_full_device(
+    Transaction& t, extent_types_t type, extent_len_t length);
 
   /// Introspect transaction when it is being destructed
   void on_transaction_destruct(Transaction& t);

@@ -509,26 +509,6 @@ struct transaction_manager_test_t :
     return exts;
   }
 
-  void alloc_extents_deemed_fail(
-    test_transaction_t &t,
-    laddr_t addr,
-    extent_len_t len,
-    char contents)
-  {
-    std::cout << __func__ << std::endl;
-    auto fut = with_trans_intr(*(t.t), [&](auto& trans) {
-      laddr_hint_t hint;
-      hint.addr = addr;
-      hint.condition = laddr_conflict_condition_t::all_at_object_content;
-      hint.policy = laddr_conflict_policy_t::gen_random;
-      hint.block_size = laddr_t::UNIT_SIZE;
-      return tm->alloc_data_extents<TestBlock>(trans, hint, len);
-    });
-    fut.unsafe_wait();
-    assert(fut.failed());
-    (void)fut.get_exception();
-  }
-
   TestBlockRef alloc_extent(
     test_transaction_t &t,
     laddr_t hint,
@@ -2026,7 +2006,17 @@ TEST_P(tm_random_block_device_test_t, scatter_allocation)
       logger().info("scatter_allocation: {}", i);
       auto extents = alloc_extents(t, (ADDR + i * 16384).checked_to_laddr(), 16384, 'a');
     }
-    alloc_extents_deemed_fail(t, (ADDR + 1958 * 16384).checked_to_laddr(), 16384, 'a');
+    // The space is used up. The OSD stops if an allocation fails then, so ask
+    // only the device.
+    EXPECT_TRUE(epm->is_full());
+    ExtentPlacementManager::alloc_option_t opt{
+      placement_hint_t::HOT, INIT_GENERATION, false};
+    int left = 0;
+    while (!epm->alloc_new_data_extents(
+             *t.t, TestBlock::TYPE, 16384, opt).empty()) {
+      ++left;
+    }
+    EXPECT_LE(left, 1);
     check_mappings(t);
     check();
   });

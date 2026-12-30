@@ -1891,8 +1891,10 @@ public:
     return st;
   }
 
+  // Of the space for extents, which the journal is not part of
   double get_alive_ratio() const final {
-    return stats.used_bytes / (double)get_total_bytes();
+    return get_used_bytes() /
+      (double)(get_total_bytes() - get_journal_bytes());
   }
 
   void print(std::ostream &, bool is_detailed) const final;

@@ -1,9 +1,13 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <unistd.h>
+
 #include <string>
 #include <iostream>
 #include <sstream>
+
+#include <seastar/core/with_timeout.hh>
 
 #include "test/crimson/gtest_seastar.h"
 
@@ -118,6 +122,50 @@ struct seastore_test_t :
     bufferlist expected;
     expected.append(std::string(len, fill));
     EXPECT_EQ(ret, expected);
+  }
+
+  /// Take all space of a random block device, without extents, which would
+  /// need as much memory
+  void fill_device() {
+    auto &tm = seastore_shard().get_transaction_manager();
+    auto t = tm.create_transaction(transaction_type_t::MUTATE, "fill_device");
+    for (extent_len_t len : {1 << 16, 1 << 12}) {
+      ExtentPlacementManager::alloc_option_t opt{
+        placement_hint_t::HOT, INIT_GENERATION, false};
+      while (!tm.get_epm()->alloc_new_data_extents(
+               *t, extent_types_t::OBJECT_DATA_BLOCK, len, opt).empty()) {}
+    }
+  }
+
+  /// Runs in the child process of a death test
+  void remove_on_full_device(const ghobject_t &oid) {
+    run_async([this, &oid] {
+      // The mappings of the object need several nodes of the lba tree. They
+      // are merged when the object is removed, and that needs new nodes.
+      for (int i = 0; i < 100; ++i) {
+        bufferlist bl;
+        bl.append(std::string(4096, 'a'));
+        CTransaction t;
+        t.write(coll_name, oid, i * 8192, bl.length(), bl);
+        do_transaction(std::move(t));
+      }
+      fill_device();
+
+      CTransaction t;
+      t.remove(coll_name, oid);
+      std::string result = "the delete was done";
+      try {
+        seastar::with_timeout(
+          seastar::lowres_clock::now() + std::chrono::seconds(10),
+          sharded_seastore->do_transaction(coll, std::move(t))).get();
+      } catch (const seastar::timed_out_error&) {
+        result = "the delete hangs";
+      } catch (...) {
+        result = "the delete failed, but the OSD goes on";
+      }
+      std::cerr << result << std::endl;
+      ::_exit(1);
+    });
   }
 
   void set_meta(
@@ -2841,6 +2889,20 @@ TEST_P(seastore_test_t, pglog_rm_discontinuous_keys)
       test_obj.check_omap_key(*sharded_seastore, key.first);
     }
   });
+}
+
+// No function on the way expects that an allocation fails while mappings are
+// removed
+TEST_P(seastore_test_t, remove_on_full_device)
+{
+  if (std::string(std::get<0>(GetParam())) != "circularbounded") {
+    GTEST_SKIP() << "segmented devices block the io instead";
+  }
+  // see test_alloc_remapped_extent_unaligned_aborts
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_DEATH(
+    remove_on_full_device(make_oid(0)),
+    "the device is full");
 }
 
 INSTANTIATE_TEST_SUITE_P(

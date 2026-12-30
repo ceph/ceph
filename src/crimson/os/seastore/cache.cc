@@ -1110,6 +1110,14 @@ void Cache::invalidate_extent(
   ++invalidation_epoch;
 }
 
+void Cache::abort_on_full_device(
+  Transaction& t, extent_types_t type, extent_len_t length)
+{
+  LOG_PREFIX(Cache::abort_on_full_device);
+  ERRORT("cannot allocate 0x{:x}B for {}", t, length, type);
+  ceph_abort_msg("the device is full");
+}
+
 void Cache::on_transaction_destruct(Transaction& t)
 {
   LOG_PREFIX(Cache::on_transaction_destruct);
