@@ -915,7 +915,9 @@ bool Migrator::export_try_grab_locks(CDir *dir, MutationRef& mut)
 
 /** export_dir(dir, dest)
  * public method to initiate an export.
- * will fail if the directory is freezing, frozen, unpinnable, or root. 
+ * will fail if the directory is freezing, frozen, unpinnable, or a system
+ * directory. A dirfrag of the root directory can be exported only if the
+ * file system has the incompat feature for root dirfrags.
  */
 void Migrator::export_dir(CDir *dir, mds_rank_t dest)
 {
@@ -938,7 +940,12 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
   } else if (mds->is_cluster_degraded()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": cluster degraded" << dendl;
     return;
-  } else if (dir->inode->is_system()) {
+  } else if (dir->inode->is_root() && !mdcache->allows_root_dirfrags()) {
+    dout(7) << "Cannot export to mds." << dest << " " << *dir
+            << ": the file system does not have the incompat feature "
+            << MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS << dendl;
+    return;
+  } else if (dir->inode->is_system() && !dir->inode->is_root()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": is a system directory" << dendl;
     return;
   } else if (dir->is_frozen() || dir->is_freezing()) {
@@ -1200,7 +1207,8 @@ void Migrator::dispatch_export_dir(const MDRequestRef& mdr, int count)
     return;
   }
 
-  if (!dir->inode->get_parent_dn()) {
+  // the root has no parent dentry
+  if (!dir->inode->is_root() && !dir->inode->get_parent_dn()) {
     dout(7) << "waiting for dir to become stable before export: " << *dir << dendl;
     dir->add_waiter(CDir::WAIT_CREATED, new C_M_ExportDirWait(this, mdr, 1));
     return;

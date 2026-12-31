@@ -148,6 +148,7 @@ private:
   bool test_rank_mask(mds_rank_t rank);
 
   bool bal_fragment_dirs;
+  bool bal_fragment_root;
   int64_t bal_fragment_interval;
   int64_t bal_interval;
   int64_t bal_max_until;
