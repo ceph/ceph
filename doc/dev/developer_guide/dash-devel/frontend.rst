@@ -8,13 +8,36 @@ Frontend Development
    :description: Build, lint and structure the Ceph Dashboard Angular frontend, reuse shared components, handle errors, and add branding.
    :ceph-page-type: reference
 
-Before you can start the dashboard from within a development environment, you
-will need to generate the frontend code and either use a compiled and running
-Ceph cluster (e.g. started by ``vstart.sh``) or the standalone development web
-server.
+The frontend is an `Angular <https://angular.dev/>`_ application written in
+TypeScript. It is in ``src/pybind/mgr/dashboard/frontend``. Run the commands on
+this page in that directory. For the current versions of Angular, Carbon and the
+other packages, see ``package.json``.
 
-The build process is based on `Node.js <https://nodejs.org/>`_ and requires the
-`Node Package Manager <https://www.npmjs.com/>`_ ``npm`` to be installed.
+Find your way in the code
+-------------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Directory
+     - Content
+   * - ``src/app/ceph``
+     - The pages, by area: ``cluster``, ``block``, ``cephfs``, ``rgw`` and so on
+   * - ``src/app/core``
+     - Sign-in, navigation, users and roles, and error pages
+   * - ``src/app/shared``
+     - Everything that several pages use: ``api`` (services that call the REST
+       API), ``components``, ``datatable``, ``pipes``, ``forms`` and ``enum``
+   * - ``src/styles``
+     - Global styles and themes
+   * - ``src/testing``
+     - Helpers for unit tests
+   * - ``cypress/e2e``
+     - End-to-end tests
+
+Look in ``src/app/shared`` before you write something new. The component, pipe
+or service that you need often exists already.
 
 Prerequisites
 -------------
@@ -52,62 +75,12 @@ Run the following commands to add/update a package::
   npm install <PACKAGE_NAME>
   npm ci
 
-Setting up a Development Server
--------------------------------
-
-Create the ``proxy.conf.json`` file based on ``proxy.conf.json.sample``.
-
-Run ``npm start`` for a dev server.
-Navigate to ``http://localhost:4200/``. The app will automatically
-reload if you change any of the source files.
-
 Code Scaffolding
 ----------------
 
 Run ``ng generate component component-name`` to generate a new
 component. You can also use
 ``ng generate directive|pipe|service|class|guard|interface|enum|module``.
-
-Build the Project
------------------
-
-Run ``npm run build`` to build the project. The build artifacts will be
-stored in the ``dist/browser/`` directory. Use the ``--configuration=production`` flag for a
-production build (``npm run build -- --configuration=production``). Navigate to ``https://localhost:8443``.
-
-Build the Code Documentation
-----------------------------
-
-Run ``npm run doc-build`` to generate code docs in the ``documentation/``
-directory. To make them accessible locally for a web browser, run
-``npm run doc-serve`` and they will become available at ``http://localhost:8444``.
-With ``npm run compodoc -- <opts>`` you may
-`fully configure it <https://compodoc.app/guides/usage.html>`_.
-
-Code linting and formatting
----------------------------
-
-We use the following tools to lint and format the code in all our TS, SCSS and
-HTML files:
-
-- `codelyzer <http://codelyzer.com/>`_
-- `html-linter <https://github.com/chinchiheather/html-linter>`_
-- `htmllint-cli <https://github.com/htmllint/htmllint-cli>`_
-- `Prettier <https://prettier.io/>`_
-- `ESLint <https://eslint.org/>`_
-- `stylelint <https://stylelint.io/>`_
-
-We added 2 npm scripts to help run these tools:
-
-- ``npm run lint``, will check frontend files against all linters
-- ``npm run fix``, will try to fix all the detected linting errors
-
-Further Help
-------------
-
-To get more help on the Angular CLI use ``ng help`` or go check out the
-`Angular CLI
-README <https://github.com/angular/angular-cli/blob/master/README.md>`__.
 
 Example of a Generator
 ----------------------
@@ -127,45 +100,56 @@ Example of a Generator
     or, alternatively:
     src/app> ng generate component core/auth/login -m=core/auth
 
-Frontend Typescript Code Style Guide Recommendations
-----------------------------------------------------
+Build the Project
+-----------------
 
-Group the imports based on its source and separate them with a blank
-line.
+Run ``npm run build`` to build the project. The build artifacts will be
+stored in the ``dist/browser/`` directory. Use the ``--configuration=production`` flag for a
+production build (``npm run build -- --configuration=production``).
 
-The source groups can be either from Angular, external or internal.
+Build the Code Documentation
+----------------------------
 
-Example:
+Run ``npm run doc-build`` to generate code docs in the ``documentation/``
+directory. To make them accessible locally for a web browser, run
+``npm run doc-serve`` and they will become available at ``http://localhost:8444``.
+With ``npm run compodoc -- <opts>`` you may
+`fully configure it <https://compodoc.app/guides/usage.html>`_.
 
-.. code:: javascript
+Lint and format the code
+------------------------
 
-    import { Component } from '@angular/core';
-    import { Router } from '@angular/router';
+* ``npm run lint`` checks all files with `ESLint <https://eslint.org/>`_,
+  `Prettier <https://prettier.io/>`_, `stylelint <https://stylelint.io/>`_ and
+  the TypeScript compiler.
+* ``npm run fix`` repairs what can be repaired automatically.
 
-    import { ToastrManager } from 'ngx-toastr';
+To run one check only, use for example ``npm run lint:eslint`` or
+``npm run lint:scss``.
 
-    import { Credentials } from '../../../shared/models/credentials.model';
-    import { HostService } from './services/host.service';
+Code style
+----------
 
-Frontend components
--------------------
+* Use the current Angular syntax in new code, such as ``@if`` and ``@for``
+  instead of ``*ngIf`` and ``*ngFor``.
+* Give everything a type. Avoid ``any``.
+* Mark every text that the user can see for translation, see
+  :ref:`dashdevel-i18n`.
+* Check the user's permissions before you show an action. The backend checks them
+  too, see `How to restrict access to a controller?
+  <../backend/#how-to-restrict-access-to-a-controller>`_.
+* Group the imports by source, with a blank line between the groups: Angular,
+  other packages, and our own code.
 
-There are several components that can be reused on different pages.
-This components are declared on the components module:
-`src/pybind/mgr/dashboard/frontend/src/app/shared/components`.
+  .. code-block:: typescript
 
-Helper
-------
+     import { Component } from '@angular/core';
+     import { Router } from '@angular/router';
 
-This component should be used to provide additional information to the user.
+     import { Observable } from 'rxjs';
 
-Example:
-
-.. code:: html
-
-    <cd-helper>
-      Some <strong>helper</strong> html text
-    </cd-helper>
+     import { HostService } from '~/app/shared/api/host.service';
+     import { Permissions } from '~/app/shared/models/permissions';
 
 Terminology and wording
 -----------------------
@@ -176,8 +160,8 @@ CephFS, Object over RGW). Nevertheless, as Ceph-Dashboard cannot completely hide
 the Ceph internals, some Ceph-specific names might remain visible.
 
 Regarding the wording for action labels and other textual elements (form titles,
-buttons, etc.), the chosen approach is to follow `these guidelines
-<https://www.patternfly.org/content-design/grammar/terminology#glossary>`_.
+buttons, etc.), follow the `Carbon content guidelines
+<https://carbondesignsystem.com/guidelines/content/action-labels/>`_.
 As a rule of thumb, 'Create' and 'Delete' are the proper wording for most forms,
 instead of 'Add' and 'Remove', unless some already created item is either added
 or removed to/from a set of items (e.g.: 'Add permission' to a user vs. 'Create
@@ -185,6 +169,19 @@ or removed to/from a set of items (e.g.: 'Add permission' to a user vs. 'Create
 
 In order to enforce the use of this wording, a service ``ActionLabelsI18n`` has
 been created, which provides translated labels for use in UI elements.
+
+Error Handling
+--------------
+
+For handling front-end errors, there is a generic Error Component which can be
+found in ``./src/pybind/mgr/dashboard/frontend/src/app/core/error``. For
+reporting a new error, you can simply extend the ``DashboardError`` class
+in ``error.ts`` file and add specific header and message for the new error. Some
+generic error classes are already in place such as ``DashboardNotFoundError``
+and ``DashboardForbiddenError`` which can be called and reused in different
+scenarios.
+
+For example - ``throw new DashboardNotFoundError()``.
 
 Frontend branding
 -----------------
@@ -209,11 +206,11 @@ example look like this:
 
 To serve or build the branded user interface run:
 
-    $ npm run start -- --prod
+    $ npm run start -- --configuration=production
 
 or
 
-    $ npm run build -- --prod
+    $ npm run build -- --configuration=production
 
 Unfortunately it's currently not possible to use multiple configurations when
 serving or building the UI at the same time. That means a configuration just
@@ -233,16 +230,3 @@ To change the variable defaults or add your own ones you can overwrite them in
 Just reassign the variable you want to change, for example ``$color-primary: teal;``
 To overwrite or extend the default CSS, you can add your own styles in
 ``./frontend/src/styles/vendor/_style-overrides.scss``.
-
-Error Handling
---------------
-
-For handling front-end errors, there is a generic Error Component which can be
-found in ``./src/pybind/mgr/dashboard/frontend/src/app/core/error``. For
-reporting a new error, you can simply extend the ``DashboardError`` class
-in ``error.ts`` file and add specific header and message for the new error. Some
-generic error classes are already in place such as ``DashboardNotFoundError``
-and ``DashboardForbiddenError`` which can be called and reused in different
-scenarios.
-
-For example - ``throw new DashboardNotFoundError()``.
