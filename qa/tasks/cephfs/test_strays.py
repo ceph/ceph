@@ -935,6 +935,141 @@ touch pin/placeholder
 
         self.mount_a.kill_background(p)
 
+    def test_no_stray_migration_to_stopping_rank(self):
+        """
+        That rank 0 migrates no stray to rank 1 after the MDSMap shows rank 1
+        in up:stopping, and that the stop ends.
+
+        Clients make a file, make a hard link to it, and unlink the primary
+        name, in directories of rank 1. The stop of rank 1 migrates the
+        strays to rank 0. Rank 1 then reintegrates a stray of rank 0 into
+        its remote link, and rank 0 caches the remote link as the peer of
+        that rename. Before, rank 0 then migrated the stray back to rank 1,
+        the auth rank of the remote link, also while rank 1 stopped.
+
+        A stop does not reach this state each time. The counter
+        strays_migration_deferred of rank 0 counts each time that
+        StrayManager::_eval_stray_remote() keeps a stray for the stopping
+        rank. The test repeats the cycle (two ranks, load, stop) until the
+        counter increases during a stop.
+        """
+        load = dedent("""
+            import os, sys
+            d, stop = sys.argv[1], sys.argv[2]
+            pid = os.getpid()
+            i = 0
+            err = 0
+            errs_in_sequence = 0
+            while not os.path.exists(stop) and os.path.isdir(d):
+                h = "%s/h.%d.%d" % (d, pid, i)
+                link = "%s/l.%d.%d" % (d, pid, i)
+                try:
+                    with open(h, "w") as f:
+                        f.write("%d %d" % (pid, i))
+                    os.link(h, link)
+                    os.unlink(h)
+                    if i % 10 != 0:
+                        os.unlink(link)
+                    errs_in_sequence = 0
+                except OSError as e:
+                    print("error: %s" % e, file=sys.stderr)
+                    err += 1
+                    errs_in_sequence += 1
+                    if errs_in_sequence >= 20:
+                        break
+                i += 1
+            print("ops=%d err=%d" % (i, err))
+            """)
+        cycles = 5
+        dirs = [f"mig{n}" for n in range(4)]
+        # an export pin moves only a directory with entries
+        self.mount_a.run_shell_payload(
+            " && ".join(f"mkdir {d} && touch {d}/keep" for d in dirs))
+        script = self.mount_a.client_remote.mktemp(data=load)
+
+        def rank1_stopping_epoch():
+            """
+            Return the epoch of the MDSMap of the file system if rank 1 is
+            in up:stopping or stopped, else None. "status" of the MDS gives
+            this epoch as mdsmap_epoch. The epoch of the FSMap can be
+            higher, for example after a change of a standby. Read the map
+            one time: rank 1 can leave it between two reads.
+            """
+            mdsmap = self.fs.get_mds_map()
+            if 1 in mdsmap['stopped']:
+                return mdsmap['epoch']
+            for info in mdsmap['info'].values():
+                if info['rank'] == 1 and info['state'] == 'up:stopping':
+                    return mdsmap['epoch']
+            return None
+
+        for cycle in range(cycles):
+            self.fs.set_max_mds(2)
+            status = self.fs.wait_for_daemons()
+            rank_0_id = self.fs.get_rank(rank=0, status=status)['name']
+            for d in dirs:
+                self._force_migrate(d)
+            self.mount_a.run_shell_payload("rm -f stop_load")
+            loads = [self.mount_a.run_shell_payload(
+                f"python3 {script} {d} stop_load", wait=False)
+                for d in dirs for _ in range(2)]
+            try:
+                time.sleep(8)
+                deferred = self.get_mdc_stat("strays_migration_deferred",
+                                             mds_id=rank_0_id)
+                before = self.get_mdc_stat("strays_migrated",
+                                           mds_id=rank_0_id)
+                self.fs.set_max_mds(1)
+                epochs = []
+
+                def stopping_seen():
+                    epochs.append(rank1_stopping_epoch())
+                    return epochs[-1] is not None
+                self.wait_until_true(stopping_seen, timeout=60, period=0.2)
+                epoch = epochs[-1]
+                # Rank 0 can migrate a stray until it has the MDSMap.
+                self.wait_until_true(
+                    lambda: self.fs.rank_tell(["status"],
+                                              rank=0)['mdsmap_epoch']
+                    >= epoch, timeout=30, period=0.2)
+                migrated = self.get_mdc_stat("strays_migrated",
+                                             mds_id=rank_0_id)
+                # The loads continue during the stop: the migrations need
+                # them. Then a stop can take some minutes.
+                self.wait_until_true(lambda: self._is_stopped(1),
+                                     timeout=600)
+                after = self.get_mdc_stat("strays_migrated",
+                                          mds_id=rank_0_id)
+                deferred = self.get_mdc_stat("strays_migration_deferred",
+                                             mds_id=rank_0_id) - deferred
+            finally:
+                self.mount_a.run_shell_payload("touch stop_load", timeout=30,
+                                               check_status=False)
+                self.wait_until_true(
+                    lambda: all(p.finished for p in loads), timeout=60)
+            for p in loads:
+                p.wait()
+                out = p.stdout.getvalue().strip()
+                log.info(f"load: {out}")
+                self.assertRegex(out, r"^ops=[1-9][0-9]* err=0$")
+            log.info(f"cycle {cycle}: strays that rank 0 migrated: {before} "
+                     f"before the stop, {migrated - before} before rank 0 "
+                     f"saw up:stopping, {after - migrated} during the stop; "
+                     f"rank 0 kept a stray for the stopping rank {deferred} "
+                     f"times")
+            self.assertEqual(after, migrated,
+                             "rank 0 migrated strays to the stopping rank 1")
+            self.mount_a.run_shell_payload(
+                "for f in mig*/l.*; do n=${f##*/l.}; "
+                "test \"$(cat $f)\" = \"${n%.*} ${n##*.}\" || exit 1; done")
+            if deferred > 0:
+                break
+            self.mount_a.run_shell_payload(
+                f"find {' '.join(dirs)} -type f ! -name keep -delete")
+        else:
+            self.fail(f"no stop of {cycles} made rank 0 keep a stray "
+                      f"for the stopping rank")
+
     def test_migration_target_stops_and_restarts(self):
         """
         That when the rank a stray is migrated to stops and starts again
