@@ -171,7 +171,9 @@ Then apply this yaml document:
   ceph orch apply -i myrgw.yaml
 
 Note the value of ``rgw_frontend_ssl_certificate`` is a literal string as
-indicated by a ``|`` character preserving newline characters.
+indicated by a ``|`` character preserving newline characters. Put the private
+key and leaf certificate in this field, followed by any intermediate CA
+certificates. RGW receives the complete PEM bundle.
 
 Setting up HTTPS with Wildcard SANs
 -----------------------------------
