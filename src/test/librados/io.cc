@@ -229,6 +229,28 @@ TEST_F(LibRadosIo, RmXattr) {
   ASSERT_EQ(-ENOENT, rados_rmxattr(ioctx, "foo_rmxattr", attr2));
 }
 
+TEST_F(LibRadosIo, OmapRmRangeDNE) {
+  // removing an omap key range from an object that does not exist fails and
+  // does not create the object
+  auto rm_range = [this](const char *oid) {
+    rados_write_op_t op = rados_create_write_op();
+    rados_write_op_omap_rm_range2(op, "key0", 4, "key9", 4);
+    int r = rados_write_op_operate(op, ioctx, oid, nullptr, 0);
+    rados_release_write_op(op);
+    return r;
+  };
+  ASSERT_EQ(-ENOENT, rm_range("foo_omap_dne"));
+  uint64_t size;
+  time_t mtime;
+  ASSERT_EQ(-ENOENT, rados_stat(ioctx, "foo_omap_dne", &size, &mtime));
+
+  // nor from a removed object
+  ASSERT_EQ(0, rados_write(ioctx, "foo_omap_rm", "x", 1, 0));
+  ASSERT_EQ(0, rm_range("foo_omap_rm"));
+  ASSERT_EQ(0, rados_remove(ioctx, "foo_omap_rm"));
+  ASSERT_EQ(-ENOENT, rm_range("foo_omap_rm"));
+}
+
 TEST_F(LibRadosIo, XattrIter) {
   char buf[128];
   char attr1[] = "attr1";
