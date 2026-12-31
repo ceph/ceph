@@ -14,6 +14,10 @@
  */
 
 
+#include <memory>
+#include <set>
+
+#include "include/frag.h"
 #include "include/rados/librados.hpp"
 
 #include "MDSUtility.h"
@@ -86,6 +90,28 @@ class RecoveryDriver {
     virtual int check_roots(bool *result) = 0;
 
     /**
+     * Make the fragment tree of the root directory agree with the
+     * dirfrag objects of the root, and create a blank dirfrag for each
+     * leaf of the tree that has no dirfrag object. If the inode object of
+     * the root is missing or corrupt, print a message and return 0: the
+     * repair of the other dirfrags does not need it.
+     */
+    virtual int repair_root_fragtree() = 0;
+
+    /**
+     * Examine the root directory before an injection: the inode object of
+     * the root decodes, and each leaf of its fragment tree has a dirfrag
+     * object with a readable fnode. Print a message on stderr for each
+     * problem, with the command that repairs it. Do not change anything.
+     *
+     * @returns 0 if the root is ready for injections, -EINVAL if the inode
+     *          object of the root is missing or corrupt, -EUCLEAN if a
+     *          leaf of the fragment tree has no readable fnode, else the
+     *          error of a read.
+     */
+    virtual int check_root_fragtree() = 0;
+
+    /**
      * Helper to compose dnames for links to lost+found
      * inodes.
      */
@@ -139,6 +165,10 @@ class LocalFileDriver : public RecoveryDriver
     int init_roots(int64_t data_pool_id) override;
 
     int check_roots(bool *result) override;
+
+    int repair_root_fragtree() override;
+
+    int check_root_fragtree() override;
 };
 
 /**
@@ -190,6 +220,52 @@ class MetadataTool
    *          if the object is corrupt, else another error code.
    */
   int read_base_inode(inodeno_t ino, InodeStore *inode);
+
+  /**
+   * Read the fnode of a dirfrag.
+   *
+   * @param read_version output: the version of the object, or 0 if the
+   *                     object does not exist
+   * @returns 0 if the fnode is readable, -ENOENT if the object does not
+   *          exist, -ENODATA if the object has no omap header (for
+   *          example the dirfrag 0/0 after a split), -EINVAL if the
+   *          fnode is corrupt, else another error code.
+   */
+  int probe_fnode(inodeno_t ino, frag_t frag, uint64_t *read_version);
+
+  /**
+   * Examine each leaf of a fragment tree of the root directory: the leaf
+   * must have a dirfrag object with a readable fnode. Print a message on
+   * stderr for each leaf that has no readable fnode, and then the command
+   * that repairs the root directory. Do not change anything.
+   *
+   * @param tree the fragment tree in the inode object of the root
+   * @param leaf_missing if not null, set to true if the object of a leaf
+   *                     does not exist, else to false
+   * @returns 0 if each leaf has a readable fnode, -EUCLEAN if a leaf has
+   *          no readable fnode, else the error of a read. The read errors
+   *          do not include -EUCLEAN.
+   */
+  int check_root_leaves(const fragtree_t &tree, bool *leaf_missing = nullptr);
+
+  /**
+   * Build the fragment tree of a base inode from the dirfrag objects of
+   * the inode in the metadata pool. A dirfrag with a readable fnode is a
+   * leaf. A dirfrag with a corrupt fnode (an omap header that does not
+   * decode) is also a leaf, if no dirfrag below it has an fnode: its
+   * dentries can be current. An object with no omap header, for example
+   * the dirfrag 0/0 after a split, is not a leaf. The result is the
+   * smallest fragment tree in which each of these dirfrags is a leaf. If
+   * there is no such dirfrag, the result is the single leaf 0/0.
+   *
+   * @param tree output: the fragment tree
+   * @param readable output: the dirfrags with a readable fnode
+   * @param corrupt output: the leaves with a corrupt fnode
+   * @returns 0 on success, else an error code
+   */
+  int build_fragtree_from_dirfrags(inodeno_t ino, fragtree_t *tree,
+                                   std::set<frag_t> *readable,
+                                   std::set<frag_t> *corrupt);
 };
 
 /**
@@ -198,6 +274,17 @@ class MetadataTool
 class MetadataDriver : public RecoveryDriver, public MetadataTool
 {
   protected:
+    // The dirfrags of the root that an injection did not use, with a
+    // message on stderr. Print the message one time for each dirfrag.
+    std::set<frag_t> unusable_root_frags;
+
+    // The inode of the root directory, after check_root_fragtree() or
+    // repair_root_fragtree() found that each leaf of its fragment tree
+    // has a readable fnode. get_frag_of() uses it, so that it does not
+    // read the inode object for each entry of the root. The tools do not
+    // change the fragment tree of the root after the check or the repair.
+    std::unique_ptr<InodeStore> root_inode;
+
     /**
      * Create a .inode object, i.e. root or mydir
      */
@@ -208,10 +295,48 @@ class MetadataDriver : public RecoveryDriver, public MetadataTool
      * trying to go ahead and inject metadata.
      */
     int root_exists(inodeno_t ino, bool *result);
+
+    /**
+     * Make sure that a dirfrag object exists with a readable fnode before
+     * an injection into the dirfrag. Write a blank fnode if the object is
+     * missing, or if its fnode is corrupt and force_corrupt is set.
+     *
+     * A dirfrag of the root directory is an exception: only "init" and
+     * "scan_frags" create one (create_missing_leaves()), because the
+     * fragment tree of the root in the inode object can be older than the
+     * dirfrag objects. For a dirfrag of the root with no readable fnode,
+     * print a message on stderr and return -ENOENT.
+     */
     int find_or_create_dirfrag(
         inodeno_t ino,
         frag_t fragment,
         bool *created);
+
+    /**
+     * Write a blank fnode into a dirfrag object.
+     *
+     * @param read_version the version of the object when the caller read
+     *                     it, or 0 if the object did not exist. The write
+     *                     fails if another process changed the object.
+     * @param created output: true if this call wrote the fnode
+     */
+    int write_blank_fnode(
+        inodeno_t ino,
+        frag_t fragment,
+        uint64_t read_version,
+        bool *created);
+
+    /**
+     * Create a blank dirfrag for each leaf of the fragment tree of a base
+     * inode that has no readable fnode. Do not change a dirfrag with a
+     * corrupt fnode unless force_corrupt is set. Examine each leaf before
+     * the first write: if the function stops at a leaf, it writes nothing.
+     *
+     * @param force_cmd the command that overwrites a corrupt fnode, for
+     *                  the message
+     */
+    int create_missing_leaves(inodeno_t ino, const fragtree_t &tree,
+                              std::string_view force_cmd);
 
 
     /**
@@ -230,6 +355,9 @@ class MetadataDriver : public RecoveryDriver, public MetadataTool
         unsigned depth = 0);
 
   public:
+
+    // Defined where InodeStore is a complete type
+    ~MetadataDriver() override;
 
     // Implement RecoveryDriver interface
     int init(
@@ -253,6 +381,10 @@ class MetadataDriver : public RecoveryDriver, public MetadataTool
     int init_roots(int64_t data_pool_id) override;
 
     int check_roots(bool *result) override;
+
+    int repair_root_fragtree() override;
+
+    int check_root_fragtree() override;
 
     int load_table(MDSTable *table);
     int save_table(MDSTable *table);
