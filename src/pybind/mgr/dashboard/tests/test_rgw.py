@@ -1,13 +1,15 @@
 
 # pylint: disable=too-many-lines
 import json
+import unittest
 from unittest.mock import Mock, call, patch
 
 from .. import mgr
 from ..controllers.rgw import Rgw, RgwBucket, RgwBucketUi, RgwDaemon, RgwTopic, RgwUser
 from ..exceptions import DashboardException
 from ..rest_client import RequestException
-from ..services.rgw_client import RgwClient, RgwMultisite
+from ..services.rgw_client import RgwClient, RgwMultisite, \
+    validate_notification_endpoint_password
 from ..tests import ControllerTestCase, RgwStub
 
 
@@ -864,6 +866,89 @@ class TestRgwTopicController(ControllerTestCase):
         result = controller.delete(key='RGW22222222222222222:HttpTest')
         mock_delete_topic.assert_called_with(key='RGW22222222222222222:HttpTest')
         self.assertEqual(result, None)
+
+    def test_create_topic_rejects_password_special_characters(self):
+        self._post('/test/api/rgw/topic', {
+            'name': 'AmqpTest',
+            'owner': 'dashboard',
+            'push_endpoint': 'amqps://guest:p@ss@mq.example.com:5671/'
+        })
+        self.assertStatus(400)
+        self.assertIn(
+            'Special characters are not allowed in the password',
+            self.json_body()['detail'])
+
+    def test_create_topic_rejects_password_containing_slash(self):
+        self._post('/test/api/rgw/topic', {
+            'name': 'AmqpTest',
+            'owner': 'dashboard',
+            'push_endpoint': 'amqps://guest:p/ss@mq.example.com:5671/'
+        })
+        self.assertStatus(400)
+        self.assertIn(
+            'Special characters are not allowed in the password',
+            self.json_body()['detail'])
+
+    @patch('dashboard.controllers.rgw.RgwClient.instance')
+    @patch('dashboard.controllers.rgw._get_owner', return_value='dashboard')
+    def test_create_topic_allows_percent_encoded_password(self, _owner, mock_instance):
+        mock_instance.return_value.create_topic.return_value = {}
+        self._post('/test/api/rgw/topic', {
+            'name': 'KafkaTest',
+            'owner': 'dashboard',
+            'push_endpoint': 'kafka://user:Secret%2D123@broker:9092'
+        })
+        self.assertStatus(200)
+        self.assertEqual(
+            mock_instance.return_value.create_topic.call_args.kwargs['push_endpoint'],
+            'kafka://user:Secret%2D123@broker:9092')
+
+
+class TestNotificationEndpointPassword(unittest.TestCase):
+
+    def test_rejects_special_characters(self):
+        endpoints = [
+            'amqps://guest:p@ss@mq.example.com:5671/',
+            'amqp://guest:p#ss@mq.example.com:5672/',
+            'amqp://guest:p%ss@mq.example.com:5672/',
+            'amqp://guest:p^ss@mq.example.com:5672/',
+            'amqp://guest:p&ss@mq.example.com:5672/',
+            'kafka://user:p*ss@broker:9092',
+            'amqps://guest:p/ss@mq.example.com:5671/',
+            'kafka://user:Secret%ZZ@broker:9092',
+            'kafka://user:Secret%@broker:9092',
+            'amqps://guest:p%2Fss@mq.example.com:5671/',
+        ]
+        for endpoint in endpoints:
+            with self.assertRaises(DashboardException) as ctx:
+                validate_notification_endpoint_password(endpoint)
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertIn(
+                'Special characters are not allowed in the password',
+                str(ctx.exception))
+
+    def test_allows_url_safe_passwords(self):
+        validate_notification_endpoint_password(
+            'amqps://guest:Secret123@mq.example.com:5671/')
+        validate_notification_endpoint_password(
+            'kafka://user:Secret-123@broker:9092')
+        validate_notification_endpoint_password(
+            'kafka://user:Secret_123@broker:9092')
+        validate_notification_endpoint_password(
+            'amqps://guest:Secret.123@mq.example.com:5671/')
+        validate_notification_endpoint_password(
+            'kafka://user:Secret%2D123@broker:9092')
+        validate_notification_endpoint_password(
+            'amqps://guest:Secret%5F123@mq.example.com:5671/my@vhost')
+
+    def test_ignores_endpoints_without_a_password(self):
+        validate_notification_endpoint_password('amqp://mq.example.com:5672/')
+        validate_notification_endpoint_password('amqp://guest@mq.example.com:5672/')
+        validate_notification_endpoint_password(
+            'amqp://mq.example.com:5672/my@vhost')
+        validate_notification_endpoint_password('http://user:p@ss@example.com')
+        validate_notification_endpoint_password(None)
+        validate_notification_endpoint_password('')
 
 
 class RgwBucketControllerTestCase(ControllerTestCase):
