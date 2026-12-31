@@ -1263,12 +1263,17 @@ void OSD::ms_handle_remote_reset(crimson::net::ConnectionRef conn)
 }
 
 void OSD::handle_authentication(const EntityName& name,
-				const AuthCapsInfo& caps_info)
+				const AuthCapsInfo& caps_info,
+				crimson::net::Connection& conn)
 {
   LOG_PREFIX(OSD::handle_authentication);
-  // TODO: store the parsed cap and associate it with the connection
+  // Parse and store the caps on the connection so that client ops arriving
+  // on it can be authorized later (see ClientRequest::op_has_sufficient_caps).
+  auto& priv = get_osd_priv(&conn);
+  priv.authenticated = true;
   if (caps_info.allow_all) {
     DEBUG("{} has all caps", name);
+    priv.caps.set_allow_all();
     return;
   }
   if (caps_info.caps.length() > 0) {
@@ -1280,8 +1285,7 @@ void OSD::handle_authentication(const EntityName& name,
       WARN("{} failed to decode caps string", name);
       return;
     }
-    OSDCap caps;
-    if (caps.parse(str)) {
+    if (priv.caps.parse(str)) {
       DEBUG("{} has caps {}", name, str);
     } else {
       WARN("{} failed to parse caps {}", name, str);

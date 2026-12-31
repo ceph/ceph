@@ -172,7 +172,8 @@ class OSD final : public crimson::net::Dispatcher,
 
   // AuthHandler methods
   void handle_authentication(const EntityName& name,
-			     const AuthCapsInfo& caps) final;
+			     const AuthCapsInfo& caps,
+			     crimson::net::Connection& conn) final;
 
   seastar::sharded<PGShardMapping> pg_to_shard_mappings;
   seastar::sharded<OSDSingletonState> osd_singleton_state;
