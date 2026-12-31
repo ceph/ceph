@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          In a bucket with versioning enabled, deleting the `null` version of an
+          object with `DeleteObjects` now also removes that version from the other
+          zones of a multisite configuration, as `DeleteObject` already did.
+          Previously the other zones kept it and could add a delete marker, which
+          made the object look deleted there. See
+          [issue 83183](https://tracker.ceph.com/issues/83183).
