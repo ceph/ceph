@@ -44,7 +44,7 @@ from .api import PSTopicS3, \
     MultipartUpload
 
 from nose import SkipTest
-from nose.tools import assert_not_equal, assert_equal, assert_in, assert_not_in, assert_true
+from nose.tools import assert_not_equal, assert_equal, assert_in, assert_not_in, assert_true, assert_raises
 
 # configure logging for the tests module
 class LogWrapper:
@@ -971,6 +971,38 @@ def test_ps_s3_topic_with_secret_on_master():
 
     # delete topics
     result = topic_conf.del_config()
+
+
+@attr('basic_test')
+def test_topic_credential_pair():
+    """ test that topic user-name and password must be provided together """
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+    topic_name = gen_bucket_name() + TOPIC_SUFFIX
+    host = '127.0.0.1:9092'
+
+    def assert_invalid(func, *args):
+        with assert_raises(ClientError) as e:
+            func(*args)
+        assert_equal(e.exception.response['Error']['Code'], 'InvalidArgument')
+
+    try:
+        for endpoint_args in [
+                'push-endpoint=kafka://'+host+'&user-name=alice',
+                'push-endpoint=kafka://'+host+'&password=alice-secret',
+                'push-endpoint=kafka://alice@'+host,
+                'push-endpoint=kafka://alice:alice-secret@'+host+'&password=']:
+            topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+            assert_invalid(topic_conf.set_config)
+
+        # a url with only a user is rejected when set on an existing topic
+        topic_conf = PSTopicS3(conn, topic_name, zonegroup,
+                               endpoint_args='push-endpoint=kafka://'+host)
+        topic_conf.set_config()
+        assert_invalid(topic_conf.set_attributes, 'push-endpoint', 'kafka://alice@'+host)
+    finally:
+        if topic_conf.topic_arn:
+            topic_conf.del_config()
 
 
 @attr('basic_test')
