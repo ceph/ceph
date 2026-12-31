@@ -22,6 +22,7 @@ nothing else to install on your computer.
    Block storage <dashboard/block>
    File storage <dashboard/file>
    Object storage <dashboard/object>
+   Alerts and logs <dashboard/observability>
    Services, upgrades and settings <dashboard/administration>
 
 .. toctree::
@@ -60,6 +61,8 @@ What do you want to do?
      - :ref:`dashboard-file`
    * - Manage buckets, users, tiering and multisite
      - :ref:`dashboard-object`
+   * - Look into an alert, silence it, or read the logs
+     - :ref:`dashboard-observability`
    * - Deploy a service, upgrade, or connect several clusters
      - :ref:`dashboard-administration`
    * - Give people access
