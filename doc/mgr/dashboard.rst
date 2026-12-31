@@ -20,6 +20,7 @@ nothing else to install on your computer.
    Check cluster health <dashboard/overview>
    Hosts, disks, OSDs and pools <dashboard/cluster>
    Block storage <dashboard/block>
+   File storage <dashboard/file>
    Services, upgrades and settings <dashboard/administration>
 
 .. toctree::
@@ -54,6 +55,8 @@ What do you want to do?
      - :ref:`dashboard-manage-cluster`
    * - Create RBD images, mirror them, or share them over NVMe/TCP
      - :ref:`dashboard-block`
+   * - Create file systems, mirror them, or share them over NFS or SMB
+     - :ref:`dashboard-file`
    * - Deploy a service, upgrade, or connect several clusters
      - :ref:`dashboard-administration`
    * - Give people access
