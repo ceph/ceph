@@ -252,11 +252,19 @@ public:
       );
     }).safe_then([&logger, &target_shard_services, &opref](Ref<PG> pgref) {
       logger.debug("{}: have_pg", opref);
-      return opref.with_pg(target_shard_services, pgref);
+      const bool absent = !pgref;
+      return opref.with_pg(target_shard_services, pgref
+      ).then([absent, &target_shard_services, pgid=opref.get_pgid()] {
+        return absent ?
+          target_shard_services.release_pg_count_if_absent(pgid) :
+          seastar::now();
+      });
     }).handle_error(
-      crimson::ct_error::ecanceled::handle([&logger, &opref](auto) {
+      crimson::ct_error::ecanceled::handle(
+        [&logger, &target_shard_services, &opref](auto) {
         logger.debug("{}: pg creation canceled, dropping", opref);
-        return seastar::now();
+        return target_shard_services.release_pg_count_if_absent(
+          opref.get_pgid());
       })
     ).then([op=std::move(op)] {});
   }
@@ -294,6 +302,7 @@ public:
             opref.get_pgid(), target_shard_services.local_state.whoami)) {
         logger.debug("pg {} for {} is no longer here, discarding",
                      opref.get_pgid(), opref);
+        co_await target_shard_services.release_pg_count_if_absent(pgid);
         if (osdmap->get_epoch() > opref.get_epoch_sent_at()) {
           co_await target_shard_services.send_incremental_map(
             std::ref(opref.get_foreign_connection()),
@@ -314,6 +323,7 @@ public:
           return seastar::make_ready_future<Ref<PG>>();
         }));
       if (!pgref) {
+        co_await target_shard_services.release_pg_count_if_absent(pgid);
         co_return;
       }
     }
@@ -385,6 +395,13 @@ public:
   }
 
   seastar::future<> broadcast_map_to_pgs(epoch_t epoch);
+
+  /**
+   * Remove the mappings of released pgs (see
+   * PGShardMapping::release_pg_count()) whose pool is gone from the current
+   * osdmap. Must be called after every shard has that osdmap.
+   */
+  seastar::future<> remove_uncounted_pgs_of_deleted_pools();
 
   template <typename F>
   auto with_pg(spg_t pgid, F &&f) {

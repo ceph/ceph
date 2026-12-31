@@ -1940,6 +1940,7 @@ seastar::future<> OSD::committed_osd_maps(
   // Forget the created PGs of pools that are no longer creating, as classic
   // OSD::consume_map() does: a new mon session sends the rest again.
   co_await get_shard_services().prune_pg_created();
+  co_await pg_shard_manager.remove_uncounted_pgs_of_deleted_pools();
 
   if (osdmap->is_up(whoami)) {
     const auto up_from = osdmap->get_up_from(whoami);
