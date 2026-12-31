@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          A rank other than 0 in `up:stopping` now accepts a new client
+          session while it owns a subtree. Before, a new mount, a forwarded
+          request or a session reclaim for that rank waited until the stop
+          ended.
