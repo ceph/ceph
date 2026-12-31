@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab expandtab
 
+#include <seastar/core/sleep.hh>
+
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
 
@@ -605,6 +607,17 @@ ClientRequest::do_process(
 	     obc->obs.oi.soid);
     co_await reply_op_error(pg, -EOLDSNAPC);
     co_return;
+  }
+
+  if (replica_read_bound) {
+    // for tests: a write can come in before this read
+    const auto delay = crimson::common::local_conf().get_val<double>(
+      "crimson_osd_debug_replica_read_delay");
+    if (delay > 0) {
+      co_await interruptor::make_interruptible(seastar::sleep(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::duration<double>(delay))));
+    }
   }
 
   OpsExecuter ox(pg, obc, op_info, *m, get_remote_connection(), snapc);

@@ -229,6 +229,17 @@ options:
   - osd
   - mon
 
+- name: crimson_osd_debug_replica_read_delay
+  type: float
+  level: dev
+  default: 0
+  desc: Seconds a non-primary OSD waits between loading the object and
+        reading it, for tests
+  services:
+  - osd
+  flags:
+  - runtime
+
 # Bluestore options:
 
 - name: crimson_bluestore_num_threads
