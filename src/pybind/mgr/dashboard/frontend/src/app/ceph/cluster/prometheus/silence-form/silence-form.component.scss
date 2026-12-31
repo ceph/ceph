@@ -1,3 +1,30 @@
+@use '@carbon/colors';
+@use '@carbon/layout';
+
 textarea {
+  inline-size: 100%;
   resize: vertical;
+}
+
+.cds-matcher-operator {
+  align-items: center;
+  background-color: colors.$gray-10;
+  border-bottom: 1px solid colors.$gray-50;
+  color: colors.$gray-100;
+  display: inline-flex;
+  flex-shrink: 0;
+  font-weight: 600;
+  height: layout.$spacing-08;
+  justify-content: center;
+  min-width: layout.$spacing-08;
+  padding-inline: layout.$spacing-03;
+}
+
+.cds-matcher-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.cds-date-popover {
+  padding: layout.$spacing-04;
 }

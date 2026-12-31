@@ -30,7 +30,8 @@ import {
   LayerModule,
   AccordionModule,
   MenuButtonModule,
-  ContextMenuModule
+  ContextMenuModule,
+  PopoverModule
 } from 'carbon-components-angular';
 import Analytics from '@carbon/icons/es/analytics/16';
 import CloseFilled from '@carbon/icons/es/close--filled/16';
@@ -158,7 +159,8 @@ import { TextInputListComponent } from '~/app/shared/components/text-input-list/
     LayerModule,
     AccordionModule,
     MenuButtonModule,
-    ContextMenuModule
+    ContextMenuModule,
+    PopoverModule
   ],
   declarations: [
     MonitorComponent,

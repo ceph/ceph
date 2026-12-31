@@ -4,7 +4,7 @@ import { ReactiveFormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, Routes } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
-import { NgbPopoverModule, NgbTooltipModule } from '@ng-bootstrap/ng-bootstrap';
+import { PopoverModule } from 'carbon-components-angular';
 import _ from 'lodash';
 import moment from 'moment';
 
@@ -62,8 +62,7 @@ describe('SilenceFormComponent', () => {
       HttpClientTestingModule,
       RouterTestingModule.withRoutes(routes),
       SharedModule,
-      NgbTooltipModule,
-      NgbPopoverModule,
+      PopoverModule,
       ReactiveFormsModule
     ],
     providers: [
@@ -363,6 +362,35 @@ describe('SilenceFormComponent', () => {
         flush();
       }));
     });
+
+    describe('date-time popovers', () => {
+      it('opens start popover on click and closes end popover', () => {
+        component.endPopoverOpen = true;
+        fixtureH.clickElement('#starts-at');
+        expect(component.startPopoverOpen).toBe(true);
+        expect(component.endPopoverOpen).toBe(false);
+      });
+
+      it('opens end popover on click and closes start popover', () => {
+        component.startPopoverOpen = true;
+        fixtureH.clickElement('#ends-at');
+        expect(component.endPopoverOpen).toBe(true);
+        expect(component.startPopoverOpen).toBe(false);
+      });
+
+      it('closes open popovers on outside click but keeps them open for flatpickr clicks', () => {
+        component.startPopoverOpen = true;
+        const flatpickrEl = document.createElement('div');
+        flatpickrEl.className = 'flatpickr-calendar';
+        document.body.appendChild(flatpickrEl);
+        component.onDocumentClick({ target: flatpickrEl } as unknown as MouseEvent);
+        expect(component.startPopoverOpen).toBe(true);
+        flatpickrEl.remove();
+
+        component.onDocumentClick({ target: document.body } as unknown as MouseEvent);
+        expect(component.startPopoverOpen).toBe(false);
+      });
+    });
   });
 
   it('should have a creator field', () => {
@@ -438,6 +466,7 @@ describe('SilenceFormComponent', () => {
       fixture.detectChanges();
       fixtureH.expectFormFieldToBe('#matcher-name-0', 'alertname');
       fixtureH.expectFormFieldToBe('#matcher-value-0', 'alert.*');
+      expect(fixtureH.getText('.cds-matcher-operator')).toBe('~');
       expectMatch(null);
     });
 
