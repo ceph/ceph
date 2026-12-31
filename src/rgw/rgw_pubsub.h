@@ -142,7 +142,7 @@ struct rgw_pubsub_s3_event {
   std::string eventName;
   // user that sent the request
   std::string userIdentity;
-  // IP address of source of the request (not implemented)
+  // IP address of source of the request (empty for non-request events)
   std::string sourceIPAddress;
   // request ID (not implemented)
   std::string x_amz_request_id;
