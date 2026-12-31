@@ -555,6 +555,13 @@ void FSMap::reset_filesystem(fs_cluster_id_t fscid)
   new_fs.mds_map.cas_pool = fs.mds_map.cas_pool;
   new_fs.mds_map.fs_name = fs.mds_map.fs_name;
   new_fs.mds_map.compat = default_compat;
+  // The feature describes the metadata pool, which the reset keeps. The
+  // stored default set of an upgraded cluster does not have it, and an
+  // MDS without the feature cannot recover rank 0 of a fragmented root.
+  const auto& root_dirfrags = MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS;
+  if (fs.mds_map.compat.incompat.contains(root_dirfrags)) {
+    new_fs.mds_map.compat.incompat.insert(root_dirfrags);
+  }
   new_fs.mds_map.created = ceph_clock_now();
   new_fs.mds_map.modified = ceph_clock_now();
   new_fs.mds_map.standby_count_wanted = fs.mds_map.standby_count_wanted;
