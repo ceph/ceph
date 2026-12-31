@@ -831,6 +831,30 @@ class DrainTestCase(CephFSTestCase):
         return ([f"{prefix}f{i}" for i in range(1, count + 1)] +
                 [f"{prefix}d{i}" for i in range(1, count + 1)])
 
+    # mount_b (a test class with CLIENTS_REQUIRED = 2)
+
+    def _remount_b(self):
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait()
+
+    def _stat_b(self, path, limit=30):
+        """
+        Run "stat" of `path` on mount_b, and wait at most `limit` seconds
+        until it ends. Return the time that it took. "timeout" cannot stop
+        a request that waits in FUSE, so the stat runs in the background:
+        a stat that does not end makes the test fail and not hang.
+        """
+        start = time.time()
+        p = self.mount_b.run_shell(["stat", path], wait=False,
+                                   check_status=False)
+        while not p.finished and time.time() - start < limit:
+            time.sleep(0.5)
+        took = time.time() - start
+        self.assertTrue(p.finished, f"stat of {path} did not end in {limit}s")
+        p.wait()
+        self.assertEqual(p.exitstatus, 0, f"stat of {path} failed")
+        return took
+
     def _check_root_entries(self, names, mount=None):
         """
         Check that a readdir of the root gives each name one time, and that
@@ -5603,28 +5627,6 @@ class TestDrainQuiesce(DrainTestCase):
 
     # new sessions with a held draining rank
 
-    def _remount_b(self):
-        self.mount_b.umount_wait()
-        self.mount_b.mount_wait()
-
-    def _stat_b(self, path, limit=30):
-        """
-        Run "stat" of `path` on mount_b, and wait at most `limit` seconds
-        until it ends. Return the time that it took. "timeout" cannot stop
-        a request that waits in FUSE, so the stat runs in the background:
-        a stat that does not end makes the test fail and not hang.
-        """
-        start = time.time()
-        p = self.mount_b.run_shell(["stat", path], wait=False,
-                                   check_status=False)
-        while not p.finished and time.time() - start < limit:
-            time.sleep(0.5)
-        took = time.time() - start
-        self.assertTrue(p.finished, f"stat of {path} did not end in {limit}s")
-        p.wait()
-        self.assertEqual(p.exitstatus, 0, f"stat of {path} failed")
-        return took
-
     def test_new_session_on_held_draining_rank(self):
         """
         A rank in up:draining accepts a new client session while it has a
@@ -5755,3 +5757,292 @@ class TestDrainQuiesce(DrainTestCase):
         log.info(f"rank 1 drained {time.time() - start:.1f}s after the "
                  f"release, after {n} mounts")
         self.mount_b.run_shell_payload("test $(cat d1/other/f1) = 1")
+
+
+class TestDrainRedirect(DrainTestCase):
+    """
+    Redirect sessions. At the end of its drain, a rank other than 0 accepts
+    no new client session. With mds_drain_redirect_session_open (the
+    default), the rank answers the session open request with OPEN, but
+    keeps the session closed and out of its SessionMap and its journal.
+    The rank forwards each request of the session to rank 0, and it closes
+    each such session before it requests down:drained.
+
+    mds_inject_drain_hold keeps rank 1 in up:draining after the last pass
+    of its drain. A ceph-fuse client does not send a request to a rank that
+    leaves when it has no session with the rank, but a kernel client can
+    choose the rank at random. client_debug_target_mds makes mount_b send
+    each request to rank 1. The tests set it through the admin socket after
+    the mount, so that the mount itself does not depend on rank 1.
+
+    These cases have no test: the drop of a request after
+    Server::REDIRECT_MAX_FORWARDS forwards (only a loop of forwards between
+    two ranks makes it), the CLOSE after a forward when the rank already
+    requested down:drained (the report must be held after the last sweep),
+    and a reconnect of the messenger, which keeps the redirect session
+    (ms_inject_socket_failures does not fail the connection of a given
+    client at a given time).
+    """
+
+    # mount_b makes the new client sessions
+    CLIENTS_REQUIRED = 2
+
+    COUNTERS = ("redirect_session_open", "redirect_request_forward",
+                "redirect_request_drop", "redirect_request_loop_drop",
+                "redirect_session_close", "redirect_sessions")
+
+    def _need_fuse_b(self):
+        if not isinstance(self.mount_b, FuseMount):
+            self.skipTest("client_debug_target_mds is an option of ceph-fuse")
+
+    def _counters(self, rank=1):
+        """
+        Return the redirect counters of the rank. A daemon with no
+        redirect sessions has no such counters: give 0, so that a test on
+        such a daemon fails at its first check of the behavior.
+        """
+        perf = self.fs.rank_asok(['perf', 'dump', 'mds_server'],
+                                 rank=rank)['mds_server']
+        return {name: perf.get(name, 0) for name in self.COUNTERS}
+
+    def _change(self, before, rank=1):
+        """
+        Return the change of each counter since `before`, and the value of
+        the gauge redirect_sessions.
+        """
+        now = self._counters(rank)
+        change = {name: now[name] - before[name] for name in self.COUNTERS}
+        change['redirect_sessions'] = now['redirect_sessions']
+        log.info(f"redirect counters of rank {rank}: {change}")
+        return change
+
+    def _hold_end_of_drain(self, hold=1):
+        """
+        Make r0 and r2 with files, pinned to ranks 0 and 2. Set
+        mds_inject_drain_hold, drain rank 1, and wait until rank 1 has no
+        subtree: its MDS directory leaves at the end of the last pass, after
+        the cap of the journal. Then rank 1 drops each session open request.
+        """
+        self._setup_ranks(3)
+        for rank in (0, 2):
+            self._make_dir(f"r{rank}", files=10)
+            self._pin(f"r{rank}", rank)
+        self._config_set('mds', 'mds_inject_drain_hold', str(hold))
+        self._drain(1)
+        self._wait_rank_state(1, "up:draining")
+        self.wait_until_true(
+            lambda: self.fs.rank_asok(['get', 'subtrees'], rank=1) == [],
+            timeout=DRAIN_TIMEOUT, period=1)
+        self.assertEqual(self._rank_state(1), "up:draining")
+
+    def _end_hold(self):
+        """
+        Remove mds_inject_drain_hold, so that rank 1 ends its drain. A
+        request of mount_b that waits for rank 1 ends at the MDSMap with
+        rank 1 drained.
+        """
+        self.config_rm('mds', 'mds_inject_drain_hold')
+
+    def _target_b(self, rank):
+        self.mount_b.admin_socket(['config', 'set', 'client_debug_target_mds',
+                                   str(rank)])
+
+    def _session_b(self, rank):
+        """
+        Return the entry of `rank` in "mds_sessions" of mount_b, or None.
+        """
+        for s in self.mount_b.admin_socket(['mds_sessions'])['sessions']:
+            if s['mds'] == rank:
+                return s
+        return None
+
+    def test_requests_of_redirect_session(self):
+        """
+        Rank 1 answers the session open of mount_b, and it forwards each
+        request of the session to rank 0. Each stat ends in 30 s, the rank
+        lists no session, and the client lists an open session with rank 1.
+        The client renews its caps: the cap_ttl of the session is set. An
+        unmount ends in 10 s: the rank answers REQUEST_CLOSE. Before, rank
+        1 dropped the open, and each stat waited until rank 1 was drained.
+        """
+        self._need_fuse_b()
+        self._hold_end_of_drain()
+        try:
+            self._remount_b()
+            before = self._counters()
+            self._target_b(1)
+            for n in range(1, 11):
+                path = f"r{0 if n % 2 else 2}/f{n}"
+                took = self._stat_b(path)
+                log.info(f"stat of {path} took {took:.1f}s")
+            change = self._change(before)
+            self.assertEqual(change['redirect_session_open'], 1)
+            self.assertGreaterEqual(change['redirect_request_forward'], 10)
+            self.assertEqual(change['redirect_request_drop'], 0)
+            self.assertEqual(change['redirect_request_loop_drop'], 0)
+            self.assertEqual(change['redirect_sessions'], 1)
+            self.assertEqual(self.fs.rank_asok(['session', 'ls'], rank=1), [])
+            session = self._session_b(1)
+            log.info(f"session of mount_b with rank 1: {session}")
+            self.assertIsNotNone(session)
+            self.assertEqual(session['state'], "open")
+            # utime_t prints a time near 0 as seconds, for example "0.000000"
+            self.wait_until_true(
+                lambda: not self._session_b(1)['cap_ttl'].startswith("0."),
+                timeout=30, period=1)
+            self.assertEqual(self._rank_state(1), "up:draining")
+
+            before = self._counters()
+            start = time.time()
+            self.mount_b.umount_wait()
+            took = time.time() - start
+            log.info(f"umount took {took:.1f}s")
+            self.assertLess(took, 10)
+            change = self._change(before)
+            self.assertEqual(change['redirect_session_close'], 1)
+            self.assertEqual(change['redirect_sessions'], 0)
+        finally:
+            self._end_hold()
+        self._wait_drained(1)
+
+    def test_sweep_closes_redirect_sessions(self):
+        """
+        With mds_inject_drain_hold 2, rank 1 runs the end of its drain at
+        each tick, but does not request down:drained. Each time, it closes
+        its redirect sessions: the session of mount_b with rank 1 ends in
+        20 s (the tick is 5 s), and rank 1 stays in up:draining.
+        """
+        self._need_fuse_b()
+        self._hold_end_of_drain(hold=2)
+        try:
+            self._remount_b()
+            self._target_b(1)
+            before = self._counters()
+            self._stat_b("r0/f1")
+            self.assertGreaterEqual(
+                self._change(before)['redirect_session_open'], 1)
+            self._target_b(-1)
+            self.wait_until_true(lambda: self._session_b(1) is None,
+                                 timeout=20, period=1)
+            change = self._change(before)
+            self.assertGreaterEqual(change['redirect_session_close'], 1)
+            self.assertEqual(change['redirect_sessions'], 0)
+            self.assertEqual(self._rank_state(1), "up:draining")
+        finally:
+            self._end_hold()
+        self._wait_drained(1)
+
+    def test_blocklist_closes_redirect_session(self):
+        """
+        An eviction of mount_b on rank 0 blocklists the client. Rank 1 then
+        closes the connection of the redirect session of the client and
+        forgets the session.
+        """
+        self._need_fuse_b()
+        self._hold_end_of_drain()
+        try:
+            self._remount_b()
+            self._target_b(1)
+            before = self._counters()
+            self._stat_b("r0/f1")
+            self.assertEqual(self._change(before)['redirect_sessions'], 1)
+            client_id = self.mount_b.get_global_id()
+            self.fs.rank_tell(['client', 'evict', f'id={client_id}'], rank=0)
+            self.wait_until_true(
+                lambda: self._counters()['redirect_sessions'] == 0,
+                timeout=30, period=1)
+            self.assertEqual(self._change(before)['redirect_session_close'], 0)
+            self.assertEqual(self._rank_state(1), "up:draining")
+        finally:
+            self._end_hold()
+        self._wait_drained(1)
+        # the client is blocklisted: unmount it as test_volumes.py does
+        self.mount_b.umount_wait()
+
+    def test_failover_with_redirect_session(self):
+        """
+        The daemon of rank 1 fails while mount_b has a redirect session with
+        it. One standby daemon recovers the rank: it finds no metadata and
+        requests down:drained (MDSRank::rejoin_done()). It has no session
+        of mount_b. Rank 1 ends drained, mount_b has no session with it,
+        and a stat ends in 30 s.
+        """
+        self._need_fuse_b()
+        self._hold_end_of_drain()
+        try:
+            self._remount_b()
+            self._target_b(1)
+            before = self._counters()
+            self._stat_b("r0/f1")
+            self.assertEqual(self._change(before)['redirect_sessions'], 1)
+            old_gid = self._rank_gid(1)
+            first_epoch = self._fsmap_epoch()
+            self.fs.rank_fail(rank=1)
+            self._wait_drained(1)
+            # A drained rank has no daemon: read the new daemon from the
+            # FSMap history.
+            history = self._rank_history(1, first_epoch)
+            new_gids = {gid for _, gid, _ in history
+                        if gid is not None and gid != old_gid}
+            self.assertEqual(len(new_gids), 1, f"daemons of rank 1: {history}")
+            self.wait_until_true(lambda: self._session_b(1) is None,
+                                 timeout=30, period=1)
+            self._stat_b("r2/f1")
+        finally:
+            self._end_hold()
+        self.assertTrue(self._is_drained(1))
+
+    def test_reclaim_with_redirect_session(self):
+        """
+        A libcephfs client that reclaims the state of an earlier client
+        opens a session with each up rank (Client::start_reclaim()). Rank 1
+        answers the open and the reclaim, so the reclaim does not wait for
+        the end of the drain. The test runs the program
+        ceph_test_libcephfs_reclaim with the test LibCephFS.ReclaimReset,
+        with a limit of 60 s. The program uses no FUSE mount.
+        """
+        self._hold_end_of_drain()
+        try:
+            before = self._counters()
+            # "timeout" ends the process group: the program forks a client
+            p = self.mount_a.client_remote.run(
+                args=["timeout", "60", "ceph_test_libcephfs_reclaim",
+                      "--gtest_filter=LibCephFS.ReclaimReset"],
+                timeout=120, stdout=StringIO(), stderr=StringIO(),
+                check_status=False)
+            log.info(f"ceph_test_libcephfs_reclaim: {p.stdout.getvalue()}")
+            self.assertEqual(p.exitstatus, 0, p.stderr.getvalue())
+            change = self._change(before)
+            self.assertGreaterEqual(change['redirect_session_open'], 2)
+            self.assertEqual(self._rank_state(1), "up:draining")
+        finally:
+            self._end_hold()
+        self._wait_drained(1)
+
+    def test_no_redirect_with_option_false(self):
+        """
+        With mds_drain_redirect_session_open false, rank 1 drops the session
+        open of mount_b: a stat does not end while rank 1 is held, and it
+        ends after rank 1 is drained.
+        """
+        self._need_fuse_b()
+        self._config_set('mds', 'mds_drain_redirect_session_open', 'false')
+        self._hold_end_of_drain()
+        try:
+            self._remount_b()
+            self._target_b(1)
+            before = self._counters()
+            stat = self.mount_b.run_shell(["stat", "r0/f1"], wait=False,
+                                          check_status=False)
+            time.sleep(10)
+            self.assertFalse(stat.finished, "the stat ended")
+            change = self._change(before)
+            self.assertEqual(change['redirect_session_open'], 0)
+            self.assertEqual(change['redirect_sessions'], 0)
+            self.assertEqual(self._rank_state(1), "up:draining")
+        finally:
+            self._end_hold()
+        self._wait_drained(1)
+        self.wait_until_true(lambda: stat.finished, timeout=60, period=1)
+        stat.wait()
+        self.assertEqual(stat.exitstatus, 0)
