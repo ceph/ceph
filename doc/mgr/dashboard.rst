@@ -19,6 +19,7 @@ nothing else to install on your computer.
    Get started <dashboard/getting-started>
    Check cluster health <dashboard/overview>
    Hosts, disks, OSDs and pools <dashboard/cluster>
+   Block storage <dashboard/block>
    Services, upgrades and settings <dashboard/administration>
 
 .. toctree::
@@ -51,6 +52,8 @@ What do you want to do?
      - :ref:`dashboard-overview`
    * - Add hosts, replace a disk, create a pool
      - :ref:`dashboard-manage-cluster`
+   * - Create RBD images, mirror them, or share them over NVMe/TCP
+     - :ref:`dashboard-block`
    * - Deploy a service, upgrade, or connect several clusters
      - :ref:`dashboard-administration`
    * - Give people access
