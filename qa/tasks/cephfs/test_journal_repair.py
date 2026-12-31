@@ -208,6 +208,52 @@ class TestJournalRepair(CephFSTestCase):
         # Validate that the journal flush has trimmed the old journal objects
         self.assertGreater(len(journal_objs_before_reset), len(journal_objs_after_reset))
 
+    def test_reset_flush_before_session(self):
+        """
+        That the MDS replays its journal after a journal reset and a reset
+        of the session table, when the log segment of the reset expired
+        before the log segment of the first client session.
+        """
+        self.mount_a.run_shell_payload(
+            "mkdir dir && echo a > dir/file1 && echo b > file2 && sync")
+        self.mount_a.umount_wait()
+        self.fs.rank_asok(["flush", "journal"], rank=0)
+
+        # Reset the journal and the session table of rank 0
+        self.fs.fail()
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 0)
+        self.fs.table_tool([f"{self.fs.name}:0", "reset", "session"])
+
+        # It may have incorrect dir stats
+        self.config_set('mds', 'mds_verify_scatter', 'false')
+        self.addCleanup(self.config_rm, 'mds', 'mds_verify_scatter')
+        self.config_set('mds', 'mds_debug_scatterstat', 'false')
+        self.addCleanup(self.config_rm, 'mds', 'mds_debug_scatterstat')
+
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons()
+
+        # Expire the segment of the reset before a client opens a session
+        self.fs.rank_asok(["flush", "journal"], rank=0)
+
+        # Journal a client session and an inode allocation in later segments
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell_payload("echo c > file3 && sync")
+        self.mount_a.umount_wait()
+
+        # Replay the journal again
+        self.fs.fail()
+        self.fs.set_joinable(True)
+        self.fs.wait_for_daemons(timeout=120)
+        self.assertEqual(self.fs.get_rank(rank=0)['state'], "up:active")
+        stopped = [mds_id for mds_id, daemon in self.fs.mds_daemons.items()
+                   if not daemon.running()]
+        self.assertEqual(stopped, [])
+
+        self.mount_a.mount_wait()
+        out = self.mount_a.run_shell(["cat", "dir/file1", "file2", "file3"])
+        self.assertEqual(out.stdout.getvalue().split(), ["a", "b", "c"])
+
     def test_cephfs_journal_tool_recover_dentries_with_huge_journal(self):
         """
         That after having a pile of unflushed dentries and mds crashed,
