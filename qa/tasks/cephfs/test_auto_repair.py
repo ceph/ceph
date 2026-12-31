@@ -5,6 +5,7 @@ Exercise the MDS's auto repair functions
 
 import logging
 import time
+from textwrap import dedent
 
 from teuthology.exceptions import CommandFailedError
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
@@ -51,6 +52,40 @@ class TestMDSAutoRepair(CephFSTestCase):
 
         # check if backtrace exists
         self.fs.radosm(["getxattr", dir_objname, "parent"])
+
+    def test_append_readonly(self):
+        """
+        That an O_APPEND write fails with EROFS when the MDS is read-only,
+        also when the client does not hold the caps for it.
+        """
+        proc = self.mount_a._run_python(dedent(f"""
+            import errno, os, time
+            os.chdir("{self.mount_a.hostfs_mntpt}")
+            fd = os.open("append", os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)
+            os.write(fd, b"a")
+            os.fsync(fd)
+            # until the MDS is read-only
+            while True:
+                try:
+                    os.mkdir("probe")
+                    os.rmdir("probe")
+                except OSError as e:
+                    assert e.errno == errno.EROFS, e
+                    break
+                time.sleep(0.5)
+            # the caps for writing are revoked by then
+            time.sleep(5)
+            try:
+                os.write(fd, b"b")
+                os.fsync(fd)
+            except OSError as e:
+                assert e.errno == errno.EROFS, e
+            else:
+                raise RuntimeError("the write did not fail")
+            """), timeout=90)
+        self.mount_a.run_shell(["sh", "-c", "until [ -s append ]; do sleep 1; done"])
+        self.fs.mds_asok(['force_readonly'])
+        proc.wait()
 
     def test_mds_readonly(self):
         """
