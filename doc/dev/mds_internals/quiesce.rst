@@ -149,3 +149,52 @@ can start again after the release: the balancer tries an export pin again on
 each tick, and it splits or merges a directory again when the directory gets
 new hits. The quiesce of a quarantine holds no auth pins, so it does not stop
 these operations.
+
+
+Quiesce Database Cluster and Stopping Ranks
+-------------------------------------------
+
+The Monitors calculate the quiesce database cluster of each file system from
+its MDS map (``MDSMap::calc_quiesce_db_cluster()``). The members are the MDS
+daemons in ``up:active``, and the MDS daemons in ``up:stopping`` that quiesce
+their metadata (``mds_info_t::quiesces_when_stopping()``). A daemon of an
+older release in ``up:stopping`` is not a member. It resets its quiesce
+agent, and its inactive responder acknowledges a quiesce without the roots.
+The leader counts a root that an acknowledgement does not list as
+``QUIESCING``, so such a member would keep each set in ``QUIESCING`` until the
+timeout.
+
+The leader is the member in ``up:active`` with the lowest rank. A member in
+``up:stopping`` is the leader only if no member is in ``up:active``, because
+it leaves the cluster when its rank is stopped. Then the member in
+``up:stopping`` with the lowest rank is the leader.
+
+A member in ``up:stopping`` keeps its quiesce agent and executes
+``quiesce_path`` requests like an active rank. It does not export a dirfrag on
+the path of a quiesce root or a dirfrag of a quiesced inode. Thus the stop of
+a rank that owns such a dirfrag, or metadata below a quiesce root, waits until
+the set ends: it is released, canceled, expired, or timed out, or it fails.
+
+A stopping rank can leave with nothing to quiesce
+(``MDCache::is_leaving_with_nothing_to_quiesce()``). This is true when the
+rank has no import in progress, all its strays left the rank, and:
+
+- the rank of the root directory (``MDSMap::get_root()``) has no client
+  session that is not closed. This rank keeps its subtrees: it does not
+  export them in a stop. This rank stops only as the last rank.
+- each other rank exported all its subtrees, and it has no auth subtree
+  other than its MDS directory. The dirfrag of a directory in a stray
+  directory does not count.
+
+Such a rank completes a new ``quiesce_path`` request at once, with no
+traverse. It also drops the locks and the pins of each complete
+``quiesce_path`` request (``MDCache::quiesce_path_drop_holds()``), so that it
+can empty its cache. The request stays active, and the agent continues to
+report the root as ``QUIESCED``. At the release, the agent cancels the
+request.
+
+A rank other than the rank of the root directory has one more case. If it has
+no auth subtree other than its MDS directory, no client session, and no root
+inode in its cache, it completes a request for a path from the root directory
+at once, also while it migrates its strays. Without this case, the traverse
+cannot discover the root inode, and the set fails with ``-ESTALE``.

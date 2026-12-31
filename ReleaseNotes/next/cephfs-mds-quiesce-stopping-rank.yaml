@@ -1,0 +1,25 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          An MDS daemon in `up:stopping` now takes part in a quiesce of
+          `ceph fs quiesce`. Before, clients on a stopping rank could write
+          while the set was `QUIESCED`. MDS daemons of older releases do not
+          take part.
+        - |
+          A quiesce set now delays the stop of a rank after a reduction of
+          `max_mds`, until the set ends. For example, the set ends when it is
+          released, canceled or expired.
+        - |
+          With `ceph fs set <fs_name> down true`, each rank other than 0
+          waits for a quiesce set before it stops. Rank 0 stops last without
+          a wait, and evicts and by default blocklists its clients. The set
+          does not exist after the file system is down.
+    upgrade:
+      notes:
+        - |
+          By default, `cephadm` lowers `max_mds` to 1 during an upgrade and
+          waits until the other ranks stop. A quiesce set can delay this step
+          until the set ends. With the `fail_fs` option, the upgrade runs
+          `ceph fs fail` instead.
